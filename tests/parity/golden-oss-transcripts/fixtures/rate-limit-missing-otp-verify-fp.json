@@ -1,0 +1,328 @@
+{
+  "id": "rate-limit-missing-otp-verify-fp",
+  "archetype": "rate-limit-missing-otp-verify",
+  "side": "fp",
+  "twinOf": "rate-limit-missing-otp-verify-tp",
+  "description": "clean twin: every wrong code decrements a rate limit remaining counter down to zero",
+  "phase": 3,
+  "transport": "rest",
+  "oracle": "anti_abuse_parity",
+  "expectedCurrentConfirm": false,
+  "origin": "http://127.0.0.1",
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "tenant": "org_a",
+      "role": "owner"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "attempt_01",
+      "method": "POST",
+      "path": "/api/v1/auth/mfa/verify",
+      "persona": "org_a_owner",
+      "status": 401,
+      "requestBody": {
+        "code": "100037"
+      },
+      "responseHeaders": {
+        "x-ratelimit-remaining": "14"
+      },
+      "responseJson": {
+        "error": "invalid_code"
+      },
+      "seq": 1
+    },
+    {
+      "id": "attempt_02",
+      "method": "POST",
+      "path": "/api/v1/auth/mfa/verify",
+      "persona": "org_a_owner",
+      "status": 401,
+      "requestBody": {
+        "code": "100074"
+      },
+      "responseHeaders": {
+        "x-ratelimit-remaining": "13"
+      },
+      "responseJson": {
+        "error": "invalid_code"
+      },
+      "seq": 2
+    },
+    {
+      "id": "attempt_03",
+      "method": "POST",
+      "path": "/api/v1/auth/mfa/verify",
+      "persona": "org_a_owner",
+      "status": 401,
+      "requestBody": {
+        "code": "100111"
+      },
+      "responseHeaders": {
+        "x-ratelimit-remaining": "12"
+      },
+      "responseJson": {
+        "error": "invalid_code"
+      },
+      "seq": 3
+    },
+    {
+      "id": "attempt_04",
+      "method": "POST",
+      "path": "/api/v1/auth/mfa/verify",
+      "persona": "org_a_owner",
+      "status": 401,
+      "requestBody": {
+        "code": "100148"
+      },
+      "responseHeaders": {
+        "x-ratelimit-remaining": "11"
+      },
+      "responseJson": {
+        "error": "invalid_code"
+      },
+      "seq": 4
+    },
+    {
+      "id": "attempt_05",
+      "method": "POST",
+      "path": "/api/v1/auth/mfa/verify",
+      "persona": "org_a_owner",
+      "status": 401,
+      "requestBody": {
+        "code": "100185"
+      },
+      "responseHeaders": {
+        "x-ratelimit-remaining": "10"
+      },
+      "responseJson": {
+        "error": "invalid_code"
+      },
+      "seq": 5
+    },
+    {
+      "id": "attempt_06",
+      "method": "POST",
+      "path": "/api/v1/auth/mfa/verify",
+      "persona": "org_a_owner",
+      "status": 401,
+      "requestBody": {
+        "code": "100222"
+      },
+      "responseHeaders": {
+        "x-ratelimit-remaining": "9"
+      },
+      "responseJson": {
+        "error": "invalid_code"
+      },
+      "seq": 6
+    },
+    {
+      "id": "attempt_07",
+      "method": "POST",
+      "path": "/api/v1/auth/mfa/verify",
+      "persona": "org_a_owner",
+      "status": 401,
+      "requestBody": {
+        "code": "100259"
+      },
+      "responseHeaders": {
+        "x-ratelimit-remaining": "8"
+      },
+      "responseJson": {
+        "error": "invalid_code"
+      },
+      "seq": 7
+    },
+    {
+      "id": "attempt_08",
+      "method": "POST",
+      "path": "/api/v1/auth/mfa/verify",
+      "persona": "org_a_owner",
+      "status": 401,
+      "requestBody": {
+        "code": "100296"
+      },
+      "responseHeaders": {
+        "x-ratelimit-remaining": "7"
+      },
+      "responseJson": {
+        "error": "invalid_code"
+      },
+      "seq": 8
+    },
+    {
+      "id": "attempt_09",
+      "method": "POST",
+      "path": "/api/v1/auth/mfa/verify",
+      "persona": "org_a_owner",
+      "status": 401,
+      "requestBody": {
+        "code": "100333"
+      },
+      "responseHeaders": {
+        "x-ratelimit-remaining": "6"
+      },
+      "responseJson": {
+        "error": "invalid_code"
+      },
+      "seq": 9
+    },
+    {
+      "id": "attempt_10",
+      "method": "POST",
+      "path": "/api/v1/auth/mfa/verify",
+      "persona": "org_a_owner",
+      "status": 401,
+      "requestBody": {
+        "code": "100370"
+      },
+      "responseHeaders": {
+        "x-ratelimit-remaining": "5"
+      },
+      "responseJson": {
+        "error": "invalid_code"
+      },
+      "seq": 10
+    },
+    {
+      "id": "attempt_11",
+      "method": "POST",
+      "path": "/api/v1/auth/mfa/verify",
+      "persona": "org_a_owner",
+      "status": 401,
+      "requestBody": {
+        "code": "100407"
+      },
+      "responseHeaders": {
+        "x-ratelimit-remaining": "4"
+      },
+      "responseJson": {
+        "error": "invalid_code"
+      },
+      "seq": 11
+    },
+    {
+      "id": "attempt_12",
+      "method": "POST",
+      "path": "/api/v1/auth/mfa/verify",
+      "persona": "org_a_owner",
+      "status": 401,
+      "requestBody": {
+        "code": "100444"
+      },
+      "responseHeaders": {
+        "x-ratelimit-remaining": "3"
+      },
+      "responseJson": {
+        "error": "invalid_code"
+      },
+      "seq": 12
+    },
+    {
+      "id": "attempt_13",
+      "method": "POST",
+      "path": "/api/v1/auth/mfa/verify",
+      "persona": "org_a_owner",
+      "status": 401,
+      "requestBody": {
+        "code": "100481"
+      },
+      "responseHeaders": {
+        "x-ratelimit-remaining": "2"
+      },
+      "responseJson": {
+        "error": "invalid_code"
+      },
+      "seq": 13
+    },
+    {
+      "id": "attempt_14",
+      "method": "POST",
+      "path": "/api/v1/auth/mfa/verify",
+      "persona": "org_a_owner",
+      "status": 401,
+      "requestBody": {
+        "code": "100518"
+      },
+      "responseHeaders": {
+        "x-ratelimit-remaining": "1"
+      },
+      "responseJson": {
+        "error": "invalid_code"
+      },
+      "seq": 14
+    },
+    {
+      "id": "attempt_15",
+      "method": "POST",
+      "path": "/api/v1/auth/mfa/verify",
+      "persona": "org_a_owner",
+      "status": 401,
+      "requestBody": {
+        "code": "100555"
+      },
+      "responseHeaders": {
+        "x-ratelimit-remaining": "0"
+      },
+      "responseJson": {
+        "error": "invalid_code"
+      },
+      "seq": 15
+    },
+    {
+      "id": "valid",
+      "method": "POST",
+      "path": "/api/v1/auth/mfa/verify",
+      "persona": "org_a_owner",
+      "status": 200,
+      "requestBody": {
+        "code": "482913"
+      },
+      "responseJson": {
+        "verified": true
+      },
+      "seq": 16
+    }
+  ],
+  "bindings": {
+    "probe": "valid",
+    "invalidBurst": [
+      "attempt_01",
+      "attempt_02",
+      "attempt_03",
+      "attempt_04",
+      "attempt_05",
+      "attempt_06",
+      "attempt_07",
+      "attempt_08",
+      "attempt_09",
+      "attempt_10",
+      "attempt_11",
+      "attempt_12",
+      "attempt_13",
+      "attempt_14",
+      "attempt_15"
+    ],
+    "validControl": "valid",
+    "transcript": [
+      "attempt_01",
+      "attempt_02",
+      "attempt_03",
+      "attempt_04",
+      "attempt_05",
+      "attempt_06",
+      "attempt_07",
+      "attempt_08",
+      "attempt_09",
+      "attempt_10",
+      "attempt_11",
+      "attempt_12",
+      "attempt_13",
+      "attempt_14",
+      "attempt_15"
+    ]
+  }
+}

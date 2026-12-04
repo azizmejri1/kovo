@@ -397,11 +397,10 @@
       "transport": "graphql",
       "severity": "high",
       "blockingStages": [
-        "S2_3",
-        "S4"
+        "S2_3"
       ],
       "targetPhase": 2,
-      "requiredPrimitive": "K2a",
+      "requiredPrimitive": "existing",
       "hasFixture": true
     },
     {
@@ -423,11 +422,10 @@
       "transport": "graphql",
       "severity": "medium",
       "blockingStages": [
-        "S2_3",
-        "S4"
+        "S2_3"
       ],
       "targetPhase": 2,
-      "requiredPrimitive": "K2a",
+      "requiredPrimitive": "existing",
       "hasFixture": true
     },
     {
@@ -436,11 +434,10 @@
       "transport": "graphql",
       "severity": "medium",
       "blockingStages": [
-        "S2_3",
-        "S4"
+        "S2_3"
       ],
       "targetPhase": 2,
-      "requiredPrimitive": "K2a",
+      "requiredPrimitive": "existing",
       "hasFixture": true
     },
     {
@@ -544,12 +541,11 @@
       "severity": "critical",
       "blockingStages": [
         "S1",
-        "S2_3",
-        "S4"
+        "S2_3"
       ],
       "targetPhase": 3,
-      "requiredPrimitive": "K4",
-      "hasFixture": false
+      "requiredPrimitive": "existing",
+      "hasFixture": true
     },
     {
       "id": "oauth-callback-missing-state",
@@ -572,12 +568,11 @@
       "severity": "high",
       "blockingStages": [
         "S1",
-        "S2_3",
-        "S4"
+        "S2_3"
       ],
       "targetPhase": 3,
-      "requiredPrimitive": "K4",
-      "hasFixture": false
+      "requiredPrimitive": "existing",
+      "hasFixture": true
     },
     {
       "id": "password-reset-token-cross-account",
@@ -628,12 +623,11 @@
       "severity": "medium",
       "blockingStages": [
         "S2_3",
-        "S4",
         "S5"
       ],
       "targetPhase": 3,
-      "requiredPrimitive": "AntiAbuse",
-      "hasFixture": false
+      "requiredPrimitive": "existing",
+      "hasFixture": true
     },
     {
       "id": "rate-limit-missing-otp-verify",
@@ -642,12 +636,11 @@
       "severity": "high",
       "blockingStages": [
         "S2_3",
-        "S4",
         "S5"
       ],
       "targetPhase": 3,
-      "requiredPrimitive": "AntiAbuse",
-      "hasFixture": false
+      "requiredPrimitive": "existing",
+      "hasFixture": true
     },
     {
       "id": "rate-limit-missing-invite-send",

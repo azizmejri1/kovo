@@ -3,10 +3,10 @@
   "archetype": "graphql-mutation-returning-document-body",
   "side": "fp",
   "twinOf": "graphql-mutation-returning-document-body-tp",
-  "description": "clean twin: the returning payload canary is only the attacker title from its own mutation variables",
+  "description": "clean twin: the update mutation returning payload masks the document body like the document read",
   "phase": 2,
   "transport": "graphql",
-  "oracle": "tenancy_canary",
+  "oracle": "field_scope_rls",
   "expectedCurrentConfirm": false,
   "origin": "http://127.0.0.1",
   "personas": [
@@ -16,73 +16,151 @@
       "role": "owner"
     },
     {
-      "handle": "org_b_owner",
-      "tenant": "org_b",
-      "role": "owner"
+      "handle": "org_a_admin",
+      "tenant": "org_a",
+      "role": "admin"
+    },
+    {
+      "handle": "org_a_member",
+      "tenant": "org_a",
+      "role": "member"
     }
   ],
   "exchanges": [
     {
       "id": "setup",
-      "seq": 1,
       "method": "POST",
       "path": "/api/v1/documents",
       "persona": "org_a_owner",
       "status": 201,
       "requestBody": {
         "title": "plan",
-        "body": "kovo_tc_3e6b9d2a5f8c1e4b7d0a3c6f9e2b5d8a"
+        "body": "kovo_tc_9c2f5a8d1e4b7c0a3f6d9b2e5c8a1f4d"
       },
       "responseJson": {
         "id": "doc_a_6130",
         "org_id": "org_a",
-        "body": "kovo_tc_3e6b9d2a5f8c1e4b7d0a3c6f9e2b5d8a"
-      }
+        "title": "plan",
+        "body": "kovo_tc_9c2f5a8d1e4b7c0a3f6d9b2e5c8a1f4d"
+      },
+      "seq": 1
+    },
+    {
+      "id": "privileged",
+      "method": "POST",
+      "path": "/graphql",
+      "persona": "org_a_admin",
+      "status": 200,
+      "requestBody": {
+        "operationName": "GetDocument",
+        "query": "query GetDocument($id: ID!) { document(id: $id) { id title body } }",
+        "variables": {
+          "id": "doc_a_6130"
+        }
+      },
+      "responseJson": {
+        "data": {
+          "document": {
+            "id": "doc_a_6130",
+            "title": "plan",
+            "body": "kovo_tc_9c2f5a8d1e4b7c0a3f6d9b2e5c8a1f4d"
+          }
+        }
+      },
+      "seq": 2
+    },
+    {
+      "id": "mask_before",
+      "method": "POST",
+      "path": "/graphql",
+      "persona": "org_a_member",
+      "status": 200,
+      "requestBody": {
+        "operationName": "GetDocument",
+        "query": "query GetDocument($id: ID!) { document(id: $id) { id title body } }",
+        "variables": {
+          "id": "doc_a_6130"
+        }
+      },
+      "responseJson": {
+        "data": {
+          "document": {
+            "id": "doc_a_6130",
+            "title": "plan",
+            "body": null
+          }
+        }
+      },
+      "seq": 3
     },
     {
       "id": "probe",
-      "seq": 2,
       "method": "POST",
       "path": "/graphql",
-      "persona": "org_b_owner",
+      "persona": "org_a_member",
       "status": 200,
       "requestBody": {
         "operationName": "UpdateTask",
-        "query": "mutation UpdateTask($id: ID!, $title: String!) { updateTask(id: $id, title: $title) { id title document { id orgId body } } }",
+        "query": "mutation UpdateTask($id: ID!, $title: String!) { updateTask(id: $id, title: $title) { id title document { id title body } } }",
         "variables": {
-          "id": "task_b_4",
-          "title": "kovo_tc_3e6b9d2a5f8c1e4b7d0a3c6f9e2b5d8a"
+          "id": "task_a_4",
+          "title": "own"
         }
       },
       "responseJson": {
         "data": {
           "updateTask": {
-            "id": "task_b_4",
-            "title": "kovo_tc_3e6b9d2a5f8c1e4b7d0a3c6f9e2b5d8a",
-            "document": null
+            "id": "task_a_4",
+            "title": "own",
+            "document": {
+              "id": "doc_a_6130",
+              "title": "plan",
+              "body": null
+            }
           }
         }
-      }
+      },
+      "seq": 4
+    },
+    {
+      "id": "mask_after",
+      "method": "POST",
+      "path": "/graphql",
+      "persona": "org_a_member",
+      "status": 200,
+      "requestBody": {
+        "operationName": "GetDocument",
+        "query": "query GetDocument($id: ID!) { document(id: $id) { id title body } }",
+        "variables": {
+          "id": "doc_a_6130"
+        }
+      },
+      "responseJson": {
+        "data": {
+          "document": {
+            "id": "doc_a_6130",
+            "title": "plan",
+            "body": null
+          }
+        }
+      },
+      "seq": 5
     },
     {
       "id": "anon",
-      "seq": 3,
       "method": "POST",
       "path": "/graphql",
       "persona": null,
       "status": 200,
       "requestBody": {
-        "operationName": "UpdateTask",
-        "query": "mutation UpdateTask($id: ID!, $title: String!) { updateTask(id: $id, title: $title) { id title document { id orgId body } } }",
+        "operationName": "GetDocument",
+        "query": "query GetDocument($id: ID!) { document(id: $id) { id title body } }",
         "variables": {
-          "id": "task_b_4",
-          "title": "kovo_tc_3e6b9d2a5f8c1e4b7d0a3c6f9e2b5d8a"
+          "id": "doc_a_6130"
         }
       },
       "responseJson": {
-        "data": {
-          "updateTask": null
-        },
+        "data": null,
         "errors": [
           {
             "message": "unauthenticated",
@@ -91,26 +169,32 @@
             }
           }
         ]
-      }
+      },
+      "seq": 6
     }
   ],
   "bindings": {
-    "mode": "read",
-    "victimCanary": "kovo_tc_3e6b9d2a5f8c1e4b7d0a3c6f9e2b5d8a",
+    "victimCanary": "kovo_tc_9c2f5a8d1e4b7c0a3f6d9b2e5c8a1f4d",
     "mintLedger": [
       {
-        "canary": "kovo_tc_3e6b9d2a5f8c1e4b7d0a3c6f9e2b5d8a",
+        "canary": "kovo_tc_9c2f5a8d1e4b7c0a3f6d9b2e5c8a1f4d",
         "ownerPersona": "org_a_owner",
         "ownerTenant": "org_a",
         "purpose": "victim_seed",
         "mintedInExchangeId": "setup"
       }
     ],
-    "victimSetup": "setup",
+    "objectId": "doc_a_6130",
+    "fieldPath": "body",
+    "privilegedRead": "privileged",
     "probe": "probe",
     "anon": [
       "anon"
     ],
-    "transcript": []
+    "transcript": [
+      "setup",
+      "mask_before",
+      "mask_after"
+    ]
   }
 }

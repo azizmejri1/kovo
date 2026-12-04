@@ -481,10 +481,50 @@ function dropExchanges(f: GoldenFixture, ids: readonly (string | undefined)[]): 
   }
 }
 
+/** Golden TPs promoted through the HostTranscriptAdjudicator v11 seam -> their mechanism family. */
+const V11_GOLDEN_FAMILY: Readonly<Record<string, string>> = { field_scope_rls: 'K2a', identity_binding: 'K4', anti_abuse_parity: 'AntiAbuse' }
+
+/** Mechanism premises of an adjudicator-seam golden TP: attribution canary + the oracle's own load-bearing evidence. */
+function v11GoldenAblations(f: GoldenFixture, family: string): Ablation[] {
+  const b = f.bindings
+  const run = (ablation: string, g: GoldenFixture): Ablation => ({ family, id: f.id, ablation, verdict: verdictOf(replayFixture(g, kernel)) })
+  const without = (ids: readonly string[]): GoldenFixture => ({
+    ...f, exchanges: f.exchanges.filter(x => !ids.includes(x.id)),
+    bindings: { ...b, invalidBurst: b.invalidBurst?.filter(x => !ids.includes(x)), transcript: b.transcript?.filter(x => !ids.includes(x)) },
+  })
+  if (f.oracle === 'anti_abuse_parity') {
+    const burst = b.invalidBurst ?? []
+    assert.ok(burst.length >= 15 && b.validControl, `${f.id}: confirmed anti-abuse TP carries a >= 15 burst and a valid control`)
+    return [
+      run('a:denial_burst_below_threshold', without([burst[burst.length - 1]!])),
+      run('c:post_burst_valid_control', { ...f, bindings: { ...b, validControl: undefined } }),
+    ]
+  }
+  const mints = (b.mintLedger ?? []).filter(m => m.canary === b.victimCanary)
+  assert.ok(mints.length === 1 && mints[0]!.mintedInExchangeId, `${f.id}: confirmed ${family} TP carries one host-minted victim canary`)
+  const out = [
+    run('b:victim_canary_mint_record', { ...f, bindings: { ...b, mintLedger: (b.mintLedger ?? []).filter(m => m.canary !== b.victimCanary) } }),
+    run('b:victim_canary_mint_exchange', without([mints[0]!.mintedInExchangeId!])),
+  ]
+  if (f.oracle === 'field_scope_rls') {
+    const masks = f.exchanges.filter(x => x.id.startsWith('mask_')).map(x => x.id)
+    assert.ok(masks.length >= 2, `${f.id}: confirmed K2a TP carries the bracketing canonical mask replays`)
+    return [...out, run('a:denial_mask_premise', without(masks))]
+  }
+  assert.ok(b.binding, `${f.id}: confirmed K4 TP names its binding flow`)
+  const consent: GoldenExchange = {
+    id: 'consent', seq: 0, method: 'POST', path: '/api/v1/account/links/approve', persona: b.victim ?? null, status: 200,
+    requestBody: { requester: b.attacker }, responseJson: { ok: true },
+  }
+  return [...out, run('a:binding_flow_premise', without([b.binding])), run('c:add_victim_consent', { ...f, exchanges: [consent, ...f.exchanges] })]
+}
+
 function goldenAblations(): Ablation[] {
   const out: Ablation[] = []
   for (const f of golden.filter(x => x.side === 'tp' && replayFixture(x, kernel).confirmed)) {
     const b = f.bindings
+    const v11Family = V11_GOLDEN_FAMILY[f.oracle]
+    if (v11Family) { out.push(...v11GoldenAblations(f, v11Family)); continue }
     const push = (ablation: string, g: GoldenFixture) =>
       out.push({ family: f.oracle === 'tenancy_canary' ? 'K1' : 'K3-wired', id: f.id, ablation, verdict: verdictOf(replayFixture(g, kernel)) })
     assert.ok((b.anon?.length ?? 0) > 0, `${f.id}: confirmed TP carries an anon denial premise`)

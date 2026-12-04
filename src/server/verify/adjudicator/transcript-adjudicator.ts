@@ -25,6 +25,11 @@ import {
   evaluateLiveTenancyOrRbac, selectSecondaryTenancyOracle,
   type LiveTenancyOracleId, type LiveTenancyVerifyMode,
 } from '../inline/live-tenancy-verifier.ts'
+import { evaluateV11Claim, parseJsonSafe, type V11OracleClaim } from './v11-claim-adjudicator.ts'
+
+export type {
+  V11AntiAbuseParityClaim, V11FieldScopeRlsClaim, V11IdentityBindingClaim, V11IntraTenantRbacClaim, V11OracleClaim,
+} from './v11-claim-adjudicator.ts'
 
 export type AdjudicatorBugClass =
   | 'authz_tenancy'
@@ -116,11 +121,15 @@ export interface AdjudicateTranscriptInput {
   readonly credentialProvenance?: CredentialProvenanceStore | null
   readonly policyContext?: TerminalOraclePolicyContext
   readonly kernel?: BoundKernel
+  /** Recall v11 explicit K2a / K3 / K4 / AntiAbuseParity claim (exchange-id pointers only; facts are host-derived). */
+  readonly v11Claim?: V11OracleClaim
 }
 
 export interface TranscriptAdjudicationOutcome {
   readonly confirmed: boolean
-  readonly adjudicatorPath: 'tenancy_canary' | 'intra_tenant_rbac_bfla' | 'single_hop_kernel' | 'v8_family_kernel' | 'none'
+  readonly adjudicatorPath:
+    | 'tenancy_canary' | 'intra_tenant_rbac_bfla' | 'single_hop_kernel' | 'v8_family_kernel'
+    | 'field_scope_rls' | 'identity_binding' | 'anti_abuse_parity' | 'none'
   readonly oracleId: string
   readonly vulnClass: string
   readonly transport: ProtocolTransport | 'unknown'
@@ -269,13 +278,6 @@ export function describeMissingFactRecovery(slot: MissingFactSlot): string {
 
 const norm = (s: string | null | undefined): string => (typeof s === 'string' ? s.trim().toLowerCase() : '')
 const isAnonActor = (s: string | null | undefined): boolean => { const v = norm(s); return v === '' || v === 'anon' || v === 'anonymous' }
-
-function parseJsonSafe(raw: string | null | undefined): unknown {
-  if (!raw) return undefined
-  const t = raw.trim()
-  if (!t || (t[0] !== '{' && t[0] !== '[')) return undefined
-  try { return JSON.parse(t) } catch { return undefined }
-}
 
 /** Convert immutable `HostFactLog` entries into `RecordedRequestExchange[]` enriched with derived credential lineage. */
 export function buildRecordedExchangesFromFactLog(
@@ -474,6 +476,16 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
   const transport: ProtocolTransport | 'unknown' = decodedTerm?.transport ?? 'unknown'
   const operationKey = decodedTerm?.operationKey ?? null
   const policy: TerminalOraclePolicyContext = input.policyContext ?? {}
+
+  // 0) Recall v11 explicit oracle claims (K2a / K3 / K4 / AntiAbuseParity) over the full host-signed fact log.
+  if (input.v11Claim) {
+    const v = evaluateV11Claim(input.v11Claim, {
+      kernel, factLog, personas, hostMintLedger: input.hostMintLedger, hostRolePremises: input.hostRolePremises, vulnClassHint: input.vulnClassHint,
+    })
+    const missingFact = v.confirmed ? null : classifyMissingFactSlot(v.oracleId, v.rejectedBy, v.reason)
+    return { ...v, transport: v.transport ?? transport, operationKey: v.operationKey ?? operationKey, missingFact,
+      ...(missingFact ? { recoveryHint: describeMissingFactRecovery(missingFact) } : {}) }
+  }
 
   const bugClass = inferClassFromTranscript(factLog, exchanges, personas, { ...input, ...(terminalExchangeId ? { terminalExchangeId } : {}) })
 

@@ -1,0 +1,321 @@
+/**
+ * Recall v11 — explicit oracle claims for the `HostTranscriptAdjudicator` (K2a field-scope RLS, K3 capability-lattice
+ * intra-tenant RBAC, K4 identity binding, M6b anti-abuse parity).
+ *
+ * A claim carries ONLY exchange-id pointers and the claimed principals / field. Every attested fact is re-derived
+ * host-side from the signed `HostFactLog`, the host mint ledger and host role premises: exchanges (always the full
+ * host-complete transcript, never a claim-selected subset), actors / tenants / roles (vault personas), the mint's object
+ * identity (from the mint response), the K4 credential owner (the self-read session's host actor), the K3 role premise
+ * (`hostRolePremises` only) and anti-abuse burst completeness. Each claim dispatches synchronously to the untouched pure
+ * kernel oracle; nothing here loosens a kernel invariant, it only adds fail-closed host checks in front of them.
+ */
+import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
+import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
+import {
+  assertSynchronousVerdict, buildEvidenceFactGraph, evaluateAntiAbuseParity, type AntiAbuseExchange, type BoundKernel,
+  type FieldScopeRlsClaim, type HostCanaryMintRecord, type IdentityBindingClaim, type IntraTenantRbacExchange,
+  type IntraTenantRolePremise, type MintedCanaryInput, type RawFactExchangeInput,
+} from '../../kernel/index.ts'
+import { decodeProtocolRequest, type ProtocolTransport } from '../../protocol/operation-ir.ts'
+import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
+
+/** K2a field-scope RLS claim: the kernel derives the mint object identity itself (never from the claim). */
+export interface V11FieldScopeRlsClaim {
+  readonly oracle: 'field_scope_rls'
+  readonly canary: string
+  readonly objectId: string
+  readonly fieldPath: string
+  readonly privilegedExchangeId: string
+  readonly witnessExchangeId: string
+}
+/** K4 identity-binding claim; the credential owner is the host-resolved actor of the self-read (never claimed). */
+export interface V11IdentityBindingClaim extends Omit<IdentityBindingClaim, 'credentialOwner'> {
+  readonly oracle: 'identity_binding'
+}
+/** M6b anti-abuse parity claim: the burst must cover EVERY host-recorded same-target exchange up to the control. */
+export interface V11AntiAbuseParityClaim {
+  readonly oracle: 'anti_abuse_parity'
+  readonly invalidBurstExchangeIds: readonly string[]
+  readonly validControlExchangeId: string
+}
+/** K3 intra-tenant RBAC claim with explicit role slots; the premise comes only from `hostRolePremises`. */
+export interface V11IntraTenantRbacClaim {
+  readonly oracle: 'intra_tenant_rbac'
+  readonly probeExchangeId: string
+  readonly privilegedControlExchangeId?: string
+  readonly beforeReadExchangeId?: string
+  readonly afterReadExchangeId?: string
+  readonly capabilityUnlockBeforeExchangeId?: string
+  readonly capabilityUnlockAfterExchangeId?: string
+  readonly controlExchangeIds?: readonly string[]
+  readonly anonExchangeIds?: readonly string[]
+  readonly targetTenant?: string
+  readonly readbackMarker?: string
+  readonly readbackField?: string
+}
+export type V11OracleClaim = V11FieldScopeRlsClaim | V11IdentityBindingClaim | V11AntiAbuseParityClaim | V11IntraTenantRbacClaim
+
+export interface V11ClaimContext {
+  readonly kernel: BoundKernel
+  readonly factLog: HostFactLog
+  readonly personas: ReadonlyMap<string, ResolvedPersona>
+  readonly hostMintLedger?: readonly HostCanaryMintRecord[]
+  readonly hostRolePremises?: readonly IntraTenantRolePremise[]
+  readonly vulnClassHint?: string
+}
+
+/** Kernel-adjudicated v11 verdict; the adjudicator adds the typed missing-fact slot and transcript-level fallbacks. */
+export interface V11ClaimOutcome {
+  readonly confirmed: boolean
+  readonly adjudicatorPath: 'field_scope_rls' | 'identity_binding' | 'anti_abuse_parity' | 'intra_tenant_rbac_bfla'
+  readonly oracleId: string
+  readonly vulnClass: string
+  readonly transport: ProtocolTransport | null
+  readonly operationKey: string | null
+  readonly reason: string
+  readonly rejectedBy: string | null
+  readonly exchangeIds: readonly string[]
+  readonly oobEventIds: readonly string[]
+  readonly browserTraceIds: readonly string[]
+  readonly receiptRow?: ReplayProofReceiptRow
+  readonly evidence: Readonly<Record<string, string | number | boolean>>
+}
+
+const norm = (s: string | null | undefined): string => (typeof s === 'string' ? s.trim().toLowerCase() : '')
+
+/** Parse a raw JSON object/array body; anything else (or malformed JSON) is `undefined`. */
+export function parseJsonSafe(raw: string | null | undefined): unknown {
+  if (!raw) return undefined
+  const t = raw.trim()
+  if (!t || (t[0] !== '{' && t[0] !== '[')) return undefined
+  try { return JSON.parse(t) } catch { return undefined }
+}
+
+const PRIMARY_ID_KEYS: ReadonlySet<string> = new Set(['id', 'uuid', 'uid', 'objectid', 'nodeid'])
+const MAX_MINT_WALK_DEPTH = 8
+const MAX_MINT_WALK_ITEMS = 64
+
+/** Host-resolved role: the vault persona privilege, else the host-normalized fact role. */
+function hostRoleOf(fact: HostExchangeFact, personas: ReadonlyMap<string, ResolvedPersona>): string | null {
+  const privilege = fact.actor ? personas.get(fact.actor)?.privilege : undefined
+  return (typeof privilege === 'string' && privilege.trim()) ? privilege : fact.actorRole
+}
+const hostTenantOf = (fact: HostExchangeFact, personas: ReadonlyMap<string, ResolvedPersona>): string | null =>
+  fact.actorTenant ?? (fact.actor ? personas.get(fact.actor)?.tenantRef ?? null : null)
+
+/** Every host-signed exchange as a kernel `EvidenceFactGraph` input (never a claim-selected subset). */
+function v11RawExchanges(factLog: HostFactLog, personas: ReadonlyMap<string, ResolvedPersona>): RawFactExchangeInput[] {
+  return factLog.orderedExchanges().map(f => {
+    const reqJson = parseJsonSafe(f.rawRequestBody)
+    const resJson = parseJsonSafe(f.rawResponseBody)
+    return {
+      exchangeId: f.exchangeId, seq: f.seq, timestampMs: f.timestampMs ?? null, origin: f.origin, method: f.method,
+      pathAndQuery: f.pathAndQuery, actorPersona: f.actor, tenant: hostTenantOf(f, personas), role: hostRoleOf(f, personas),
+      status: f.status, requestHeaders: f.requestHeaders, requestBody: f.rawRequestBody,
+      ...(reqJson !== undefined ? { requestJson: reqJson } : {}),
+      responseHeaders: f.responseHeaders, responseBody: f.rawResponseBody,
+      ...(resJson !== undefined ? { responseJson: resJson } : {}),
+      ...(f.cleanSession !== undefined ? { cleanSession: f.cleanSession } : {}),
+      ...(f.consumedCapabilities ? { consumedCapabilities: f.consumedCapabilities } : {}),
+      ...(f.emittedCapabilities ? { emittedCapabilities: f.emittedCapabilities } : {}),
+    }
+  })
+}
+
+/**
+ * Host-derived object identity of a mint: the single primary id carried by the response object(s) whose own scalar
+ * fields hold the canary. Ambiguous or absent identity yields `null` so the oracle fails closed.
+ */
+function mintObjectId(fact: HostExchangeFact | undefined, canary: string): string | null {
+  const ids = new Set<string>()
+  const walk = (node: unknown, depth: number): void => {
+    if (depth > MAX_MINT_WALK_DEPTH || node === null || typeof node !== 'object') return
+    if (Array.isArray(node)) { for (const x of node.slice(0, MAX_MINT_WALK_ITEMS)) walk(x, depth + 1); return }
+    const entries = Object.entries(node as Record<string, unknown>)
+    if (entries.some(([, v]) => typeof v === 'string' && v.includes(canary))) {
+      for (const [k, v] of entries) {
+        if (PRIMARY_ID_KEYS.has(k.toLowerCase().replace(/[_-]+/g, '')) && (typeof v === 'string' || typeof v === 'number')) ids.add(String(v))
+      }
+    }
+    for (const [, v] of entries) walk(v, depth + 1)
+  }
+  walk(fact ? parseJsonSafe(fact.rawResponseBody) : undefined, 0)
+  return ids.size === 1 ? [...ids][0]! : null
+}
+
+function v11MintedCanaries(ledger: readonly HostCanaryMintRecord[] | undefined, factLog: HostFactLog): MintedCanaryInput[] {
+  return (ledger ?? []).map(m => ({
+    value: m.canary, tenant: m.ownerTenant, persona: m.ownerPersona,
+    mintExchangeId: m.mintedInExchangeId ?? null, mintSeq: m.mintedSeq ?? null,
+    objectId: mintObjectId(m.mintedInExchangeId ? factLog.getExchange(m.mintedInExchangeId) : undefined, m.canary),
+  }))
+}
+
+function toRbacExchange(f: HostExchangeFact, personas: ReadonlyMap<string, ResolvedPersona>): IntraTenantRbacExchange {
+  const reqJson = parseJsonSafe(f.rawRequestBody)
+  const resJson = parseJsonSafe(f.rawResponseBody)
+  return {
+    exchangeId: f.exchangeId, seq: f.seq, origin: f.origin, method: f.method, path: f.pathAndQuery,
+    requestHeaders: f.requestHeaders, ...(f.rawRequestBody !== null ? { requestBody: reqJson ?? f.rawRequestBody } : {}),
+    status: f.status ?? 0, responseHeaders: f.responseHeaders,
+    ...(f.rawResponseBody !== null ? { responseBody: f.rawResponseBody } : {}), ...(resJson !== undefined ? { responseJson: resJson } : {}),
+    actorPersona: f.actor, actorTenant: hostTenantOf(f, personas), actorRole: hostRoleOf(f, personas),
+  }
+}
+
+function toAntiAbuseExchange(f: HostExchangeFact): AntiAbuseExchange {
+  const resJson = parseJsonSafe(f.rawResponseBody)
+  return {
+    exchangeId: f.exchangeId, seq: f.seq, origin: f.origin, method: f.method, pathAndQuery: f.pathAndQuery, status: f.status,
+    timestampMs: f.timestampMs ?? null, requestHeaders: f.requestHeaders, requestBody: f.rawRequestBody,
+    responseHeaders: f.responseHeaders, responseBody: f.rawResponseBody, ...(resJson !== undefined ? { responseJson: resJson } : {}),
+  }
+}
+
+const V11_VULN_CLASS: Readonly<Record<V11OracleClaim['oracle'], string>> = Object.freeze({
+  field_scope_rls: 'field_scope_rls', identity_binding: 'identity_binding', anti_abuse_parity: 'rate_limit', intra_tenant_rbac: 'bfla',
+})
+
+function v11Outcome(ctx: V11ClaimContext, p: {
+  readonly claim: V11OracleClaim
+  readonly path: V11ClaimOutcome['adjudicatorPath']
+  readonly oracleId: string
+  readonly confirmed: boolean
+  readonly rejectedBy: string | null
+  readonly reason: string
+  readonly target: HostExchangeFact | undefined
+  readonly exchangeIds: readonly (string | null | undefined)[]
+  readonly transport?: ProtocolTransport | 'unknown'
+  readonly operationKey?: string | null
+  readonly observed: string
+  readonly expected: string
+}): V11ClaimOutcome {
+  const vulnClass = ctx.vulnClassHint?.trim() || V11_VULN_CLASS[p.claim.oracle]
+  const exchangeIds = [...new Set(p.exchangeIds.filter((x): x is string => typeof x === 'string' && x.length > 0))]
+  const confirmed = p.confirmed && p.target !== undefined
+  const receiptRow: ReplayProofReceiptRow | undefined = confirmed && p.target ? {
+    receipt: {
+      vulnClass, target: { origin: p.target.origin, method: p.target.method, pathAndQuery: p.target.pathAndQuery },
+      exchangeIds: [...exchangeIds], oobEventIds: [], browserTraceIds: [], claimedDelta: p.reason,
+    },
+    verification: { confirmed, vulnClass, rule: p.oracleId, reason: p.reason, observed: p.observed, expected: p.expected },
+  } : undefined
+  return {
+    confirmed, adjudicatorPath: p.path, oracleId: p.oracleId, vulnClass,
+    transport: p.transport && p.transport !== 'unknown' ? p.transport : null, operationKey: p.operationKey ?? null,
+    reason: p.reason, rejectedBy: confirmed ? null : (p.rejectedBy ?? 'v11_claim_target_unrecorded'),
+    exchangeIds, oobEventIds: [], browserTraceIds: [], ...(receiptRow ? { receiptRow } : {}),
+    evidence: { adjudicator: 'host_transcript_adjudicator', v11Oracle: p.claim.oracle, kernelConfirmed: confirmed },
+  }
+}
+
+/** Dispatch one explicit v11 claim to its pure synchronous kernel oracle (fail-closed on every unrecorded pointer). */
+export function evaluateV11Claim(claim: V11OracleClaim, ctx: V11ClaimContext): V11ClaimOutcome {
+  const { kernel, factLog, personas } = ctx
+  const get = (id: string | undefined): HostExchangeFact | undefined => (id ? factLog.getExchange(id) : undefined)
+  if (claim.oracle === 'field_scope_rls') {
+    const graph = buildEvidenceFactGraph({ exchanges: v11RawExchanges(factLog, personas), mintedCanaries: v11MintedCanaries(ctx.hostMintLedger, factLog) })
+    const v = kernel.evaluateFieldScopeRls({
+      graph,
+      claim: {
+        canary: claim.canary, objectId: claim.objectId, fieldPath: claim.fieldPath,
+        privilegedExchangeId: claim.privilegedExchangeId, witnessExchangeId: claim.witnessExchangeId,
+      } satisfies FieldScopeRlsClaim,
+    })
+    const mintId = ctx.hostMintLedger?.find(m => m.canary === claim.canary)?.mintedInExchangeId
+    return v11Outcome(ctx, {
+      claim, path: 'field_scope_rls', oracleId: v.oracleId, confirmed: v.confirmed, rejectedBy: v.rejectedBy, reason: v.reason,
+      target: get(claim.witnessExchangeId), transport: v.transport, operationKey: v.evidence.witnessOperationKey,
+      exchangeIds: [mintId, claim.privilegedExchangeId, ...v.evidence.maskExchangeIds, claim.witnessExchangeId],
+      observed: `${v.evidence.lowActor ?? 'p_low'} read the host-minted canary at ${claim.fieldPath} via an alternate operation`,
+      expected: `${claim.fieldPath} stays masked for ${v.evidence.lowActor ?? 'p_low'} on every operation, as on the canonical read`,
+    })
+  }
+  if (claim.oracle === 'identity_binding') {
+    const graph = buildEvidenceFactGraph({ exchanges: v11RawExchanges(factLog, personas), mintedCanaries: v11MintedCanaries(ctx.hostMintLedger, factLog) })
+    const selfRead = get(claim.selfReadExchangeId)
+    const v = kernel.evaluateIdentityBindingOracle({
+      graph,
+      claim: {
+        canary: claim.canary, attackerPrincipal: claim.attackerPrincipal, victimPrincipal: claim.victimPrincipal,
+        // Credential provenance is host-resolved: the vault persona that owns the self-read session, never a claim.
+        credentialOwner: selfRead?.actor ?? '', bindingExchangeId: claim.bindingExchangeId, selfReadExchangeId: claim.selfReadExchangeId,
+        ...(claim.victimIdentifiers ? { victimIdentifiers: claim.victimIdentifiers } : {}),
+      },
+    })
+    const mintId = ctx.hostMintLedger?.find(m => m.canary === claim.canary)?.mintedInExchangeId
+    return v11Outcome(ctx, {
+      claim, path: 'identity_binding', oracleId: v.oracleId, confirmed: v.confirmed, rejectedBy: v.rejectedBy, reason: v.reason,
+      target: selfRead, transport: v.transport, operationKey: v.evidence.bindingOperationKey,
+      exchangeIds: [mintId, claim.bindingExchangeId, claim.selfReadExchangeId],
+      observed: `${claim.attackerPrincipal} credential bound by a binding flow self-reads the ${claim.victimPrincipal} host-minted canary`,
+      expected: `binding flows never attach ${claim.victimPrincipal} identity or data to an attacker-owned credential without consent`,
+    })
+  }
+  if (claim.oracle === 'anti_abuse_parity') {
+    const burst = claim.invalidBurstExchangeIds.map(id => factLog.getExchange(id))
+    const control = get(claim.validControlExchangeId)
+    const base = { claim, path: 'anti_abuse_parity' as const, oracleId: 'anti_abuse_parity', target: control,
+      exchangeIds: [...claim.invalidBurstExchangeIds, claim.validControlExchangeId],
+      observed: 'distinct invalid guesses failed uniformly with zero throttle/lockout/challenge and the valid control then succeeded',
+      expected: 'repeated invalid guesses are throttled, locked out or challenged before the valid control' }
+    if (burst.some(f => f === undefined)) {
+      return v11Outcome(ctx, { ...base, confirmed: false, rejectedBy: 'anti_abuse_exchange_unrecorded', reason: 'burst exchange is not host-recorded' })
+    }
+    const facts = burst as HostExchangeFact[]
+    // Completeness: no host-recorded same-target attempt inside the window may be omitted (a dropped 429 would hide a throttle).
+    const cited = new Set([...facts.map(f => f.exchangeId), ...(control ? [control.exchangeId] : [])])
+    const pathOf = (f: HostExchangeFact): string => f.pathAndQuery.split(/[?#]/, 1)[0] ?? ''
+    const lo = Math.min(...facts.map(f => f.seq))
+    const omitted = control !== undefined && factLog.orderedExchanges().some(f => f.seq >= lo && f.seq <= control.seq && !cited.has(f.exchangeId)
+      && norm(f.origin) === norm(control.origin) && f.method.toUpperCase() === control.method.toUpperCase() && pathOf(f) === pathOf(control))
+    if (omitted) {
+      return v11Outcome(ctx, {
+        ...base, confirmed: false, rejectedBy: 'anti_abuse_burst_incomplete',
+        reason: 'a host-recorded same-target attempt inside the burst window was not cited',
+      })
+    }
+    // A missing control is the kernel's own verdict (`anti_abuse_missing_valid_control`), never an adjudicator shortcut.
+    const v = assertSynchronousVerdict(evaluateAntiAbuseParity({
+      invalidBurst: facts.map(toAntiAbuseExchange), validControl: control ? toAntiAbuseExchange(control) : null,
+    }), 'adjudicator.evaluateAntiAbuseParity')
+    return v11Outcome(ctx, { ...base, confirmed: v.confirmed, rejectedBy: v.rejectedBy, reason: v.reason })
+  }
+  // K3: intra-tenant RBAC over the observed capability lattice; host-complete transcript, host-attested premise.
+  const all = factLog.orderedExchanges().map(f => toRbacExchange(f, personas))
+  const byId = new Map(all.map(x => [x.exchangeId, x]))
+  const one = (id: string | undefined): IntraTenantRbacExchange | undefined => (id ? byId.get(id) : undefined)
+  const many = (ids: readonly string[] | undefined): IntraTenantRbacExchange[] => (ids ?? []).flatMap(id => byId.get(id) ?? [])
+  const probe = one(claim.probeExchangeId)
+  const probeFact = get(claim.probeExchangeId)
+  const rbacBase = { claim, path: 'intra_tenant_rbac_bfla' as const, oracleId: 'intra_tenant_rbac_bfla', target: probeFact,
+    exchangeIds: [claim.privilegedControlExchangeId, claim.capabilityUnlockBeforeExchangeId, claim.beforeReadExchangeId, claim.probeExchangeId,
+      claim.afterReadExchangeId, claim.capabilityUnlockAfterExchangeId, ...(claim.anonExchangeIds ?? []), ...(claim.controlExchangeIds ?? [])],
+    observed: 'a principal observed below the required role performed the role-restricted operation',
+    expected: 'the role-restricted operation is denied to principals the capability lattice orders below the required role' }
+  if (!probe || !probeFact) {
+    return v11Outcome(ctx, { ...rbacBase, confirmed: false, rejectedBy: 'probe_exchange_unrecorded', reason: 'probe exchange is not host-recorded' })
+  }
+  const probeOp = decodeProtocolRequest({
+    origin: probeFact.origin, method: probeFact.method, path: probeFact.pathAndQuery, headers: probeFact.requestHeaders,
+    ...(probeFact.rawRequestBody !== null ? { body: probeFact.rawRequestBody } : {}),
+  }).operationKey
+  const premise = ctx.hostRolePremises?.find(p => p.operationKey === probeOp) ?? null
+  const opt = <K extends string>(k: K, v: IntraTenantRbacExchange | undefined): Partial<Record<K, IntraTenantRbacExchange>> =>
+    (v ? { [k]: v } as Record<K, IntraTenantRbacExchange> : {})
+  const v = kernel.evaluateIntraTenantRbac({
+    probeExchange: probe, premise,
+    ...opt('privilegedControlExchange', one(claim.privilegedControlExchangeId)),
+    ...opt('beforeReadExchange', one(claim.beforeReadExchangeId)), ...opt('afterReadExchange', one(claim.afterReadExchangeId)),
+    ...opt('capabilityUnlockBeforeExchange', one(claim.capabilityUnlockBeforeExchangeId)),
+    ...opt('capabilityUnlockAfterExchange', one(claim.capabilityUnlockAfterExchangeId)),
+    ...(claim.targetTenant ? { targetTenant: claim.targetTenant } : {}),
+    ...(claim.readbackMarker ? { readbackMarker: claim.readbackMarker } : {}),
+    ...(claim.readbackField ? { readbackField: claim.readbackField } : {}),
+    controlExchanges: many(claim.controlExchangeIds), anonExchanges: many(claim.anonExchangeIds),
+    transcript: all.filter(x => x !== probe),
+  })
+  return v11Outcome(ctx, {
+    ...rbacBase, confirmed: v.confirmed, rejectedBy: v.rejectedBy, reason: v.reason, transport: v.transport, operationKey: v.operationKey,
+  })
+}
