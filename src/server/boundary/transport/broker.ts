@@ -70,6 +70,7 @@ import { createH1Transport } from './transports/h1.ts'
 import { createH2Transport } from './transports/h2.ts'
 import { createWsTransport } from './transports/ws.ts'
 import { bodyPreviewLimit, withAbort } from './wire-helpers.ts'
+import { isIdentitySessionCookieName } from './session-cookie-names.ts'
 import { err, ok, unwrapOrThrow, type BrokerRejection, type Result } from '../../core/fx/index.ts'
 export { websocketResultToExchange } from './wire-helpers.ts'
 
@@ -667,11 +668,6 @@ const crossOriginSensitiveHeaders = new Set([
 ])
 const postToGetContentHeaders = new Set(['content-type', 'content-encoding', 'content-length'])
 const canaryUrlRegex = /^\/c\/kovo-canary-[a-f0-9]{24}$/i
-/**
- * Cookie names that carry a server-side session handle. Excludes CSRF/tracking names: a stateless
- * double-submit token may legitimately repeat across identities, while a session id may not.
- */
-const sessionCookieNameRegex = /^(?![_.-]*(?:csrf|xsrf|_ga|_gid|amplitude|sentry))(?=[^=]*(?:sid|session|sess|jwt|auth|access_token|refresh_token|id_token))[A-Za-z0-9_.-]{1,64}$/i
 
 interface JarCookieEntry {
   key: string
@@ -2301,7 +2297,7 @@ export class RequestBroker implements BrokerPort {
     let owners = this.personaSessionOwnersByRun.get(runKey)
     let shared = false
     for (const [name, value] of input.cookies) {
-      if (!sessionCookieNameRegex.test(name) || value.length < 8) continue
+      if (!isIdentitySessionCookieName(name) || value.length < 8) continue
       if (!owners) {
         owners = new Map<string, string>()
         this.personaSessionOwnersByRun.set(runKey, owners)
