@@ -28,6 +28,8 @@ import type {
   ServiceOriginMapping,
 } from '../graph/program-graph.ts'
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
+import { operationSuffixOf, transportPathOf } from '../graph/nest-graphql-resolvers.ts'
+import { enumerateWorkspaceFiles, selectWorkspaceFiles, workspaceEnumerationCeiling } from '../workspace-file-budget.ts'
 import { resolvePhase0RequestTimeoutMs } from './phase0-timeout.ts'
 import { createPhase0Semaphore, mapOriginsWithConcurrency, runBoundedPool } from './phase0-concurrency.ts'
 import { resolveTargetLoadPolicy } from '../../target-load-policy.ts'
@@ -989,6 +991,9 @@ function recordTruncationEntry(
 const COMPOSE_BASENAME_RE = /^(?:docker-)?compose(?:[._-][^/]*)?\.ya?ml$/i
 const INGRESS_BASENAME_RE = /^ingress[^/]*\.ya?ml$/i
 
+const isGraphInputFilename = (name: string): boolean => GRAPH_SOURCE_EXTENSIONS.has(extname(name).toLowerCase())
+  || COMPOSE_BASENAME_RE.test(name) || INGRESS_BASENAME_RE.test(name) || /^(?:dockerfile(?:\.[^/]*)?|package\.json)$/i.test(name) || /\.ya?ml$/i.test(name)
+
 /**
  * Bounded walk of the mounted `/repos` tree collecting Program Graph inputs. Symlinks are never
  * followed and file sizes are capped, so graph extraction can run on an untrusted mount.
@@ -1015,75 +1020,49 @@ function collectRepoGraphInputs(reposDir: string, maxFiles = MAX_REPO_GRAPH_FILE
   inputs.mountedRepos = listMountedRepos(reposDir)
     .map(mounted => mounted.replace(/^\/repos\//, ''))
     .filter(mounted => mounted && (existsSync(join(rootReal, mounted)) || !mounted.includes('/')))
-  const stack: string[] = [rootReal]
-  let visited = 0
-  let filesOverflowed = 0
   let dockerfilesObserved = 0
   let manifestsObserved = 0
   let composeObserved = 0
   let ingressObserved = 0
-  while (stack.length > 0) {
-    const dir = stack.pop()!
-    let entries: string[]
-    try {
-      entries = readdirSync(dir)
-    } catch {
-      continue
+  // Prioritized fair-share selection shared with StaticWorkspaceSnapshot: one huge sibling package never starves the server tree.
+  const { entries } = enumerateWorkspaceFiles(rootReal, {
+    maxEntries: workspaceEnumerationCeiling(maxFiles),
+    includeDir: name => !SKIP_DIRS.has(name) && !name.startsWith('.git'),
+    includeFile: (name, _rel, size) => size <= 256 * 1024 && !name.startsWith('.git') && isGraphInputFilename(name),
+  })
+  const selection = selectWorkspaceFiles(entries, maxFiles)
+  for (const { name, full, rel } of selection.selected) {
+    const base = name.toLowerCase()
+    const ext = extname(name).toLowerCase()
+    const isCompose = COMPOSE_BASENAME_RE.test(name)
+    const isDockerfile = /^dockerfile(?:\.[^/]*)?$/i.test(name)
+    const isManifest = base === 'package.json'
+    const looksIngress = INGRESS_BASENAME_RE.test(name)
+    const isYaml = ext === '.yaml' || ext === '.yml'
+    const content = readRepoRegularFile(full)
+    if (content === null) continue
+    if (GRAPH_SOURCE_EXTENSIONS.has(ext)) inputs.sourceFiles.push({ path: rel, content })
+    if (isDockerfile) {
+      dockerfilesObserved += 1
+      if (inputs.dockerfiles.length < MAX_REPO_DOCKERFILES) inputs.dockerfiles.push({ path: rel, content })
     }
-    for (const name of entries) {
-      if (SKIP_DIRS.has(name) || name.startsWith('.git')) continue
-      const full = join(dir, name)
-      let st
-      try {
-        st = lstatSync(full)
-      } catch {
-        continue
-      }
-      if (st.isSymbolicLink()) continue
-      if (st.isDirectory()) {
-        if (visited < maxFiles && isRealPathUnder(rootReal, full)) stack.push(full)
-        continue
-      }
-      if (!st.isFile() || st.size > 256 * 1024) continue
-      if (visited >= maxFiles) {
-        filesOverflowed += 1
-        continue
-      }
-      visited += 1
-      const rel = relative(rootReal, full).split(sep).join('/')
-      const base = name.toLowerCase()
-      const ext = extname(name).toLowerCase()
-      const isCompose = COMPOSE_BASENAME_RE.test(name)
-      const isDockerfile = /^dockerfile(?:\.[^/]*)?$/i.test(name)
-      const isManifest = base === 'package.json'
-      const looksIngress = INGRESS_BASENAME_RE.test(name)
-      const isYaml = ext === '.yaml' || ext === '.yml'
-      if (!GRAPH_SOURCE_EXTENSIONS.has(ext) && !isCompose && !isDockerfile && !isManifest && !looksIngress && !isYaml) continue
-      const content = readRepoRegularFile(full)
-      if (content === null) continue
-      if (GRAPH_SOURCE_EXTENSIONS.has(ext)) inputs.sourceFiles.push({ path: rel, content })
-      if (isDockerfile) {
-        dockerfilesObserved += 1
-        if (inputs.dockerfiles.length < MAX_REPO_DOCKERFILES) inputs.dockerfiles.push({ path: rel, content })
-      }
-      if (isManifest) {
-        manifestsObserved += 1
-        if (inputs.manifests.length < MAX_REPO_MANIFESTS) inputs.manifests.push({ path: rel, content })
-      }
-      if (isCompose) {
-        composeObserved += 1
-        if (inputs.composeFiles.length < MAX_REPO_COMPOSE_FILES) inputs.composeFiles.push({ path: rel, content })
-        if (inputs.compose === undefined) inputs.compose = content
-      }
-      const hasIngressKind = isYaml && content.slice(0, 8000).includes('kind: Ingress')
-      if (looksIngress || hasIngressKind) {
-        ingressObserved += 1
-        if (inputs.ingressFiles.length < MAX_REPO_INGRESS_FILES) inputs.ingressFiles.push({ path: rel, content })
-        if (inputs.ingress === undefined) inputs.ingress = content
-      }
+    if (isManifest) {
+      manifestsObserved += 1
+      if (inputs.manifests.length < MAX_REPO_MANIFESTS) inputs.manifests.push({ path: rel, content })
+    }
+    if (isCompose) {
+      composeObserved += 1
+      if (inputs.composeFiles.length < MAX_REPO_COMPOSE_FILES) inputs.composeFiles.push({ path: rel, content })
+      if (inputs.compose === undefined) inputs.compose = content
+    }
+    const hasIngressKind = isYaml && content.slice(0, 8000).includes('kind: Ingress')
+    if (looksIngress || hasIngressKind) {
+      ingressObserved += 1
+      if (inputs.ingressFiles.length < MAX_REPO_INGRESS_FILES) inputs.ingressFiles.push({ path: rel, content })
+      if (inputs.ingress === undefined) inputs.ingress = content
     }
   }
-  if (filesOverflowed > 0) recordTruncationEntry(inputs.truncations, 'repo_graph_files', maxFiles, visited + filesOverflowed)
+  recordTruncationEntry(inputs.truncations, 'repo_graph_files', maxFiles, selection.observed)
   recordTruncationEntry(inputs.truncations, 'repo_dockerfiles', MAX_REPO_DOCKERFILES, dockerfilesObserved)
   recordTruncationEntry(inputs.truncations, 'repo_manifests', MAX_REPO_MANIFESTS, manifestsObserved)
   recordTruncationEntry(inputs.truncations, 'repo_compose_files', MAX_REPO_COMPOSE_FILES, composeObserved)
@@ -1149,7 +1128,7 @@ function routeParamsFromGraph(route: ProgramRoute): StaticExtractedRoute['params
     out.push({ name: clean, location, isObjectId: location === 'path' || OBJECT_ID_PARAM_RE.test(clean) })
   }
   for (const name of route.input.params) push(name, 'path')
-  for (const name of extractDynamicPathParams(route.path)) push(name.name, 'path')
+  for (const name of extractDynamicPathParams(transportPathOf(route.path))) push(name.name, 'path')
   for (const name of route.input.query) push(name, 'query')
   for (const name of route.input.body) push(name, 'json')
   return out
@@ -1267,6 +1246,8 @@ function collectGraphExtractionInputs(input: {
     }
     const pkgManifests = snap.manifests
       .filter(m => m.name.toLowerCase() === 'package.json' || m.name.toLowerCase().endsWith('/package.json'))
+    // Prioritized snapshot selection still drops files past its budget: surface it instead of truncating silently.
+    if (snap.walkStats.maxFiles !== undefined) recordTruncationEntry(truncations, 'repo_graph_files', snap.walkStats.maxFiles, snap.walkStats.filesObserved ?? 0)
     recordTruncationEntry(truncations, 'repo_manifests', MAX_REPO_MANIFESTS, pkgManifests.length)
     recordTruncationEntry(truncations, 'repo_compose_files', MAX_REPO_COMPOSE_FILES, composeObserved)
     recordTruncationEntry(truncations, 'repo_ingress_files', MAX_REPO_INGRESS_FILES, ingressObserved)
@@ -1318,7 +1299,8 @@ function finalizeRepoProgramGraphExtraction(
   const routeOrigins: Record<string, RouteOriginResolution> = {}
   const routes: StaticExtractedRoute[] = []
   for (const route of graph.routes) {
-    const pathTemplate = normalizeDiscoveryTemplate(route.path)
+    // Multiplexed protocol operations (`POST /graphql#gql:query:x`) keep their operation identity on the static route key.
+    const pathTemplate = normalizeDiscoveryTemplate(route.path) + operationSuffixOf(route.path)
     const guards = route.guards.length ? route.guards : globalGuards
     const authClass = authClassFromGuards(guards)
     const authRequirement = authRequirementFromGuards(guards, authClass)
@@ -4599,18 +4581,18 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
         scopeRevision,
         origin,
         method: route.method,
-        pathTemplate: route.pathTemplate,
+        pathTemplate: transportPathOf(route.pathTemplate), // one shared transport row per multiplexed GraphQL endpoint
         source: 'repo_ast',
         framework: route.framework,
-        authRequirement: route.authRequirement,
-        ownershipGuard: route.ownershipGuard,
+        authRequirement: operationSuffixOf(route.pathTemplate) ? null : route.authRequirement, // per-operation guards never relabel the shared endpoint
+        ownershipGuard: operationSuffixOf(route.pathTemplate) ? null : route.ownershipGuard,
         sinkKinds: route.sinkKinds,
         riskScore: route.riskScore,
         codeLocation: route.codeLocation,
       })
       endpointsDiscovered += 1
-      dynamicPaths.add(route.pathTemplate)
-      for (const p of route.params) {
+      dynamicPaths.add(transportPathOf(route.pathTemplate))
+      for (const p of operationSuffixOf(route.pathTemplate) ? [] : route.params) { // operation args are GraphQL variables, not top-level JSON params
         if (!p.name || hasPrototypePollutionSegment(p.name)) continue
         storage.upsertEndpointParam({
           runId,

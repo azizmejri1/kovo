@@ -15,6 +15,7 @@ import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
 import { stripNextAppRouterUrlLessPath } from '../../core/url/next-app-route.ts'
 import type { StaticWorkspaceSnapshot } from '../../static-workspace-snapshot.ts'
 import { backfillUnresolvedHandlers } from './code-graph-port.ts'
+import { extractNestGraphqlResolvers, transportPathOf } from './nest-graphql-resolvers.ts'
 
 export type ProgramFramework =
   | 'express'
@@ -552,7 +553,7 @@ function joinPathsBounded(
 function routeParamNames(path: string): string[] {
   const names: string[] = []
   const seen = new Set<string>()
-  for (const match of path.matchAll(/:([A-Za-z_][A-Za-z0-9_]{0,63})/g)) {
+  for (const match of transportPathOf(path).matchAll(/:([A-Za-z_][A-Za-z0-9_]{0,63})/g)) {
     const param = match[1]
     if (param && !seen.has(param)) {
       seen.add(param)
@@ -2341,7 +2342,7 @@ function extractFile(file: string, content: string, remainingRouteBudget = MAX_R
 
   if (lang === 'js') {
     if (extractNext(normalized, content, out, ctx)) return out
-    if (extractNest(file, content, out, ctx)) return out
+    if ([extractNest(file, content, out, ctx), extractNestGraphqlResolvers(file, content, ctx)].some(Boolean)) return out
     extractExpressLike(file, content, out, ctx)
     if (/(?:^|\/)middleware\.[jt]sx?$/.test(normalized)) out.globalMiddleware.push('middleware')
     return out
@@ -2806,8 +2807,7 @@ function buildGraph(
     if (nsFiles.length) namespaceImportsByFile.set(file.path, [...new Set(nsFiles)])
   }
 
-  // Call graph edges: same-file first, then explicit import target, then namespace imports,
-  // then unambiguous repo-wide matches.
+  // Call graph edges: same-file first, then explicit import target, then namespace imports, then unambiguous repo-wide matches.
   let edgeCount = 0
   for (const fn of functions) {
     const fileImports = importsByFile.get(fn.file)
