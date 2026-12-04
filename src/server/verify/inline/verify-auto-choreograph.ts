@@ -62,6 +62,12 @@ export interface ChoreographResponse {
 /** Persona-brokered send callback; if the caller did not already record the exchange into `factLog`, choreography records it. */
 export type ChoreographSendAsPersona = (persona: string, req: ChoreographRequest) => Promise<ChoreographResponse>
 
+/** Thrown by a live sender when the host broker declined the send (scope / persona-origin policy / quarantined host): step skipped fail-closed. */
+export class ChoreographStepUnsent extends Error {
+  readonly code: string
+  constructor(code: string) { super(`choreography step unsent: ${code}`); this.name = 'ChoreographStepUnsent'; this.code = code }
+}
+
 export interface ChoreographMissingControlsInput {
   readonly slot: MissingFactSlot
   readonly oracleId: string
@@ -427,7 +433,11 @@ export async function choreographMissingControls(input: ChoreographMissingContro
   const dispatch = async (label: string, persona: string, req: ChoreographRequest): Promise<DispatchedStep | null> => {
     if (exchangesSent >= budget) return null
     exchangesSent += 1
-    const res = await input.sendAsPersona(persona, req)
+    let res: ChoreographResponse
+    try { res = await input.sendAsPersona(persona, req) } catch (err) {
+      if (!(err instanceof ChoreographStepUnsent)) throw err
+      steps.push(`${label}_unsent:${persona}:${req.method}`); return null
+    }
     const pRec = isAnonHandle(persona) ? undefined : input.personas.get(persona)
     const pathAndQuery = mergePathAndQuery(req.path, req.query)
     const rawResponseBody = res.body ?? (res.json !== undefined ? JSON.stringify(res.json) : null)
@@ -689,6 +699,96 @@ export async function runChoreographedAdjudication(params: RunChoreographedAdjud
     evidence: {
       ...second.evidence, autoChoreographed: true, choreographedExchanges: choreo.exchangesSent,
       ...(choreo.latticeDominanceObserved ? { k3LatticeWitnessConfirmed: true } : {}),
+    },
+  }
+}
+
+/** Structural live-seam broker send (`Option7HttpTransport`): scope-checked, budgeted, recorded into the run's brokered transcript. */
+export type LiveChoreographTransport = (req: {
+  readonly origin: string; readonly method: string; readonly path: string; readonly headers: Readonly<Record<string, string>>
+  readonly body?: string; readonly principalId?: string
+}) => Promise<{ readonly status: number; readonly exchangeId: string; readonly headers?: Readonly<Record<string, string>>; readonly bodyText?: string }>
+
+/** Structural discovered-route catalog entry (`GridRoute`). */
+export interface LiveChoreographRoute {
+  readonly origin: string; readonly method: string; readonly pathTemplate: string
+  readonly isMutation?: boolean; readonly isAuthInfra?: boolean
+}
+
+/** Host-only raw transcript row (`RecordedRequestExchange`) for the exchange the live transport just recorded. */
+export interface LiveChoreographRecordedExchange {
+  readonly exchangeId: string; readonly responseHeaders?: Readonly<Record<string, string>>; readonly responseBody?: string; readonly responseJson?: unknown
+}
+
+export interface LiveChoreographySeamParams {
+  readonly transport: LiveChoreographTransport
+  readonly recordedExchanges: readonly LiveChoreographRecordedExchange[]
+  readonly routes?: readonly LiveChoreographRoute[]
+  /** Run-stop errors (abort / deadline / budget) propagate; every other broker refusal skips the step fail-closed. */
+  readonly isRunStop: (err: unknown) => boolean
+  readonly env?: Readonly<Record<string, string | undefined>>
+}
+
+export interface LiveChoreographyArgs {
+  readonly sendAsPersona: ChoreographSendAsPersona
+  readonly privilegedWitnessCandidates: readonly ExperimentArm[]
+}
+
+export interface LiveChoreographySeam {
+  /** `null` when `KOVO_V11_CONTROL_CHOREOGRAPHY` is off or this terminal/oracle pair was already choreographed this run. */
+  argsFor(terminalExchangeId: string, origin: string, oracleId: string, terminalPath?: string): LiveChoreographyArgs | null
+}
+
+const PRIVILEGED_SURFACE_RE = /(?:^|[/._-])(?:admin|settings|billing|members?|roles?|permissions?|audit|invites?|team|manage|security|api[-_]?keys?|webhooks?)(?:$|[/._-])/i
+const UNSAFE_WITNESS_RE = /(?:^|[/._-])(?:log[-_]?out|sign[-_]?out|logoff|sessions?|login|sign[-_]?in|oauth|callback|delete|remove|revoke|reset|verify|confirm|unsubscribe)(?:$|[/._-])/i
+
+/**
+ * Bounded K3 witness candidates from the run's discovered route catalog: same-origin, concrete (no path params),
+ * read-only GETs on privileged-looking surfaces. Never auto-replays mutations or session-affecting routes.
+ */
+export function selectLiveWitnessCandidates(routes: readonly LiveChoreographRoute[] | undefined, origin: string, terminalPath?: string): ExperimentArm[] {
+  const originLc = norm(origin).replace(/\/+$/, ''), out: ExperimentArm[] = [], seen = new Set<string>(terminalPath ? [basePathOf(terminalPath)] : [])
+  for (const r of routes ?? []) {
+    if (out.length >= MAX_WITNESS_CANDIDATES) break
+    const path = r.pathTemplate.trim()
+    if (norm(r.origin).replace(/\/+$/, '') !== originLc || r.method.toUpperCase() !== 'GET' || r.isMutation || r.isAuthInfra) continue
+    if (!path.startsWith('/') || /[{}:*?#]/.test(path) || seen.has(path) || !PRIVILEGED_SURFACE_RE.test(path) || UNSAFE_WITNESS_RE.test(path)) continue
+    seen.add(path)
+    out.push({ role: 'privileged_control', origin: r.origin, method: 'GET', path })
+  }
+  return out
+}
+
+/** Live `RequestBroker` persona sender + route-catalog K3 witness candidates for `adjudicateTranscriptWithChoreography`. */
+export function createLiveChoreographySeam(params: LiveChoreographySeamParams): LiveChoreographySeam {
+  const done = new Set<string>()
+  const sendAsPersona: ChoreographSendAsPersona = async (persona, req) => {
+    let res: Awaited<ReturnType<LiveChoreographTransport>>
+    try {
+      res = await params.transport({
+        origin: req.origin, method: req.method, path: mergePathAndQuery(req.path, req.query), headers: req.headers ?? {},
+        ...(req.body !== undefined ? { body: req.body } : {}), ...(isAnonHandle(persona) ? {} : { principalId: persona }),
+      })
+    } catch (err) {
+      if (params.isRunStop(err)) throw err
+      throw new ChoreographStepUnsent(err instanceof Error ? err.name : 'broker_error')
+    }
+    if (!res.exchangeId) throw new ChoreographStepUnsent('missing_exchange_id')
+    // Kernel facts read the host-only raw capture the live transport recorded (never the model-visible redacted body).
+    const rec = [...params.recordedExchanges].reverse().find(x => x.exchangeId === res.exchangeId)
+    const body = rec?.responseBody ?? res.bodyText
+    return {
+      exchangeId: res.exchangeId, status: res.status, headers: rec?.responseHeaders ?? res.headers ?? {},
+      ...(body !== undefined ? { body } : {}), ...(rec?.responseJson !== undefined ? { json: rec.responseJson } : {}),
+    }
+  }
+  return {
+    argsFor(terminalExchangeId, origin, oracleId, terminalPath) {
+      if (!isV11ControlChoreographyEnabled(params.env ?? process.env)) return null
+      const key = `${terminalExchangeId}|${oracleId}`
+      if (done.has(key)) return null
+      done.add(key)
+      return { sendAsPersona, privilegedWitnessCandidates: selectLiveWitnessCandidates(params.routes, origin, terminalPath) }
     },
   }
 }

@@ -662,9 +662,9 @@ export function isGenuineMultiHopDraft(draft: Pick<CompiledReplayDraft, 'causalE
   return draft.causalEdges.some(e => { const from = hops.get(e.fromHopId), to = hops.get(e.toHopId); return e.kind === 'derived_crypto_binding' || (!!from && !!to && who(from.personaId) === actor && stage(from) !== stage(to) && (e.kind !== 'value_binding' || MUTATING_METHODS.has(from.method.toUpperCase()))) })
 }
 /** Structured adjudicator `missingFacts` (verifier evidence first, else the typed slot of the kernel reason) so the agent knows the exact next request. */
-const missingFactFields = (v: Option7VerifyVerdict): { readonly missingFacts?: readonly MissingFactSlot[] } => { const slot = (typeof v.evidence?.missingFact === 'string' ? v.evidence.missingFact as MissingFactSlot : null) ?? classifyMissingFactSlot(undefined, undefined, v.reason); return slot ? { missingFacts: [slot] } : {} }
+const missingFactFields = (v: Option7VerifyVerdict): { readonly missingFacts?: readonly MissingFactSlot[] } => { const slot = (typeof v.evidence?.missingFact === 'string' ? v.evidence.missingFact as MissingFactSlot : null) ?? classifyMissingFactSlot(undefined, undefined, v.reason); return slot ? { missingFacts: [slot] } : {} }; const v11ChoreoFields = (v: Option7VerifyVerdict) => v.evidence?.autoChoreographed === true ? { autoChoreographed: true, choreographedSteps: String(v.evidence.choreographedSteps ?? '').split(',').filter(Boolean) } : {} // verifier-side KOVO_V11_CONTROL_CHOREOGRAPHY pass
 const AUTHZ_ORACLE_BY_CLASS: Readonly<Record<string, LiveTenancyOracleId>> = { authz_tenancy: 'tenancy_canary', authz_rbac: 'intra_tenant_rbac_bfla' }
-/** `submit_verify_script` hits `claims_missing` only when the reproducer's OWN host transcript was empty: re-judge the run's recorded brokered exchanges through the same direct-oracle HostTranscriptAdjudicator seam as `verify_chain({ oracle })` (zero extra wire traffic), else return typed `exchange_capture_missing` — `claims_missing` never reaches the agent. */
+/** `submit_verify_script` hits `claims_missing` only when the reproducer's OWN host transcript was empty: re-judge the run's recorded brokered exchanges through the same direct-oracle HostTranscriptAdjudicator seam as `verify_chain({ oracle })` (zero extra wire traffic unless `KOVO_V11_CONTROL_CHOREOGRAPHY` auto-choreographs a typed missing control), else return typed `exchange_capture_missing` — `claims_missing` never reaches the agent. */
 export function withRecordedTranscriptAdjudication(handler: SubmitVerifyScriptHandler, verifier: Option7Verifier, exchanges: readonly RecordedRequestExchange[], personas: ReadonlyMap<string, ResolvedPersona>): SubmitVerifyScriptHandler {
   return Object.assign(async (args: Parameters<SubmitVerifyScriptHandler>[0]): Promise<SubmitVerifyScriptOutcome> => {
     const res = await handler(args)
@@ -738,9 +738,9 @@ async function executeVerifyChain(ctx: Option7ToolContext, branchId: string, ass
     const invariant = pickInvariantForDraft(asset, draft, preferredInv, false)
     const oracleHints: VerifyChainOracleHints = { oracle, ...(mode ? { mode } : {}), ...(ownerExId ? { ownerExchangeId: ctx.resolveHostExchangeId(ownerExId) } : {}), ...(ctrlExId ? { controlExchangeId: ctx.resolveHostExchangeId(ctrlExId) } : {}), terminalExchangeId: ctx.resolveHostExchangeId(termEx.exchangeId) }
     const firstVerdict = await ctx.deps.verifier({ draft, asset, invariant, replay: ctx.deps.transport, oracleHints } as Option7VerifyRequest & { readonly oracleHints?: VerifyChainOracleHints })
-    const choreo = firstVerdict.verified ? null : await autoChoreographDirectOracleVerify({ ctx, asset, invariant, oracle, termEx, draft, oracleHints, firstVerdict, buildDraft: buildMinimalTenancyDraftStub, isRunStop: err => isRunStopError(ctx, err) })
+    const v11Choreo = v11ChoreoFields(firstVerdict), choreo = firstVerdict.verified || v11Choreo.autoChoreographed ? null : await autoChoreographDirectOracleVerify({ ctx, asset, invariant, oracle, termEx, draft, oracleHints, firstVerdict, buildDraft: buildMinimalTenancyDraftStub, isRunStop: err => isRunStopError(ctx, err) })
     const verdict = choreo ? choreo.verdict : firstVerdict, finalDraft = choreo ? choreo.draft : draft, finalTerm = choreo ? choreo.termEx : termEx
-    const choreoFields = choreo?.choreographed ? { autoChoreographed: true, choreographedSteps: choreo.steps } : {}
+    const choreoFields = choreo?.choreographed ? { autoChoreographed: true, choreographedSteps: choreo.steps } : v11Choreo // v11 verifier-side choreography supersedes the v10 pass (never stacked)
     const principalId = finalTerm.personaId ?? 'unknown'
     if (!verdict.verified) {
       recordVerifyChainNonRecoverableReject(ctx.confirmedEndpoints, { origin: finalDraft.terminal.origin, method: finalDraft.terminal.method, path: finalDraft.terminal.path, operationKey: exOperationKey(finalTerm), oracle, reason: verdict.reason, ...(verdict.evidence ? { evidence: verdict.evidence } : {}) })
@@ -789,7 +789,7 @@ async function executeVerifyChain(ctx: Option7ToolContext, branchId: string, ass
   if (!verdict.verified) {
     const rec = recordControlLessVerifyRejection(ctx.verifyDedup, verifyCap.key, verifyCap.controlLess, verdict.reason), srec = recordStructuralVerifyReject(ctx.verifyDedup, structuralCap.key, verdict.reason)
     const nextActionHint = rec.hint ?? srec.hint ?? buildVerifyRecoveryHint(verdict.reason)
-    return outcomeSummary({ compiled: true, draftId, verified: false, reason: verdict.reason, ...missingFactFields(verdict), ...(rec.count > 0 ? { attackerProvenanceRejects: rec.count } : {}), ...(srec.count > 0 ? { structuralRejects: srec.count } : {}), ...(nextActionHint !== undefined ? { nextActionHint } : {}) })
+    return outcomeSummary({ compiled: true, draftId, verified: false, reason: verdict.reason, ...missingFactFields(verdict), ...v11ChoreoFields(verdict), ...(rec.count > 0 ? { attackerProvenanceRejects: rec.count } : {}), ...(srec.count > 0 ? { structuralRejects: srec.count } : {}), ...(nextActionHint !== undefined ? { nextActionHint } : {}) })
   }
   const finding: Option7ConfirmedFinding = { findingId: `v9_finding_${ctx.confirmed.length + 1}`, assetId: asset.assetId, invariantKind: invariant.kind, principalId, draftId, summary: verdict.reason, terminal: { origin: draft.terminal.origin, method: draft.terminal.method, path: draft.terminal.path, impactTier: draft.terminal.impactTier }, verifierReason: verdict.reason }
   ctx.confirmed.push(finding)
