@@ -20,6 +20,7 @@ import { isV10LeadMarketEnabled } from './spend-controller.ts'
 import type { NamedSecret } from '../redact.ts'
 import type { ResourceSampleRow } from '../resource-harvest.ts'
 import { computeV9DeadlineMs, type V9WebSocketTransport } from './live-adapters.ts'
+import { applySeedSurface, scopeAuthXRayToSeedSurface, seedSurfaceOnlySeam, type AppliedSeedSurface } from './seed-surface.ts'
 import { createV9DurableTranscriptWriter, recordPipelineTurns, type V9DurableTranscriptWriter } from './live-transcript-writer.ts'
 import { runOption7V9Engine } from './option7-coordinator.ts'
 import { hydratePersonaLedgerFromStorage, PersonaObjectLedger } from './persona-object-ledger.ts'
@@ -60,6 +61,8 @@ export type { ContextMessage, ContextMessageRole, ForkBranch, ForkBranchResult }
 export { assertV9ModelConfigured, buildV9LiveSeam, bootstrapV9Routes, computeV9DeadlineMs, executeV9BrokerWebSocket, resolveV9RepoDir, toBrokerRequest, V9_MODEL_REQUIRED_CODE, vulnClassForInvariant } from './live-adapters.ts'
 export type { V9CoverageEntry, V9CoverageRecorder, V9CsrfMode, V9EgressCtx, V9EngineHttpRequest, V9LiveMetrics, V9LiveSeamHost, V9TerminationReason, V9WebSocketCapableBroker, V9WebSocketRequest, V9WebSocketTransport } from './live-adapters.ts'
 export { executeGrepSource, executeReadSource } from './source-tools.ts'
+export { armedRunSeedSurface, armRunSeedSurface, disarmRunSeedSurface, MAX_SEED_SURFACE_LEADS, parseSeedSurfaceLeads } from './seed-surface.ts'
+export type { SeedSurfaceConfig, SeedSurfaceLead } from './seed-surface.ts'
 export type { GrepSourceArgs, ReadSourceArgs } from './source-tools.ts'
 export { correlateServiceOrigins, renderPersonaWorldState } from './prompt-views.ts'
 export type { PersonaWorldStateInput } from './prompt-views.ts'
@@ -643,23 +646,27 @@ async function closeV9RepoBash(seam: V9Option7ExecutionSeam, runId: string): Pro
 }
 
 /** White-box pre-pass + full Option 7 engine run for `maybeRunV9Option7Engine` (the caller owns `repo_bash` teardown). */
-async function runV9EngineBody(seam: V9Option7ExecutionSeam, runRef: V9Option7RunRef, startedAt: number): Promise<{ result: Option7RunResult; codeAuditHypothesesCount: number }> {
-  const routes = seam.routes ?? routesFromEndpoints(seam.storage.listEndpoints(runRef.id, { limit: 400 }))
+async function runV9EngineBody(rawSeam: V9Option7ExecutionSeam, runRef: V9Option7RunRef, startedAt: number): Promise<{ result: Option7RunResult; codeAuditHypothesesCount: number }> {
+  const baseRoutes = rawSeam.routes ?? routesFromEndpoints(rawSeam.storage.listEndpoints(runRef.id, { limit: 400 }))
+  const seed = applySeedSurface(rawSeam.storage, runRef.id, baseRoutes, resolveAllowedOriginsForPlan(rawSeam, baseRoutes))
+  const seam = seed?.only ? seedSurfaceOnlySeam(rawSeam, seed) : rawSeam
+  const routes = seed ? seed.routes : baseRoutes
   const principals = seam.principals ?? principalsFromApproved(seam.storage.run(runRef.id).approvedPersonaIds ?? [])
   const repoDir = typeof seam.v9RepoDir === 'string' && seam.v9RepoDir.trim().length > 0 ? seam.v9RepoDir.trim() : null
   // The durable transcript opens BEFORE the white-box pre-pass: its LLM turns are billed run turns too, so they must be
   // durable (turnsUsed > 0 => durableTranscriptTurns > 0) even when the pre-pass consumes the run before the engine starts.
   const transcript = openV9Transcript(seam, runRef.id)
   try {
-    return await runV9EngineWithTranscript(seam, runRef, startedAt, routes, principals, repoDir, transcript)
+    return await runV9EngineWithTranscript(seam, runRef, startedAt, routes, principals, repoDir, transcript, seed)
   } finally {
     await transcript?.close()
+    if (seed?.only) { try { seam.storage.event(runRef.id, 'v11.seed_surface.finished', `Seed-surface-only run settled ${seed.gatedHunterTurns} background hunter turn(s) without an LLM call.`, { gatedHunterTurns: seed.gatedHunterTurns }) } catch { /* ignore */ } }
   }
 }
 
 async function runV9EngineWithTranscript(
   seam: V9Option7ExecutionSeam, runRef: V9Option7RunRef, startedAt: number, routes: Option7EngineDeps['routes'], principals: Option7EngineDeps['principals'],
-  repoDir: string | null, transcript: V9DurableTranscriptWriter | null,
+  repoDir: string | null, transcript: V9DurableTranscriptWriter | null, seed: AppliedSeedSurface | null,
 ): Promise<{ result: Option7RunResult; codeAuditHypothesesCount: number }> {
   const recordedOnTurn = composeOnTurn(transcript, seam.onTurn)
   const prePass = recordPipelineTurns(seam.v9TurnDriver!, {
@@ -675,6 +682,7 @@ async function runV9EngineWithTranscript(
       precomputedAuthXRay = analyzeRepoAuthXRay(repoDir, knownLivePaths.length > 0 ? { knownLivePaths } : {})
     } catch { precomputedAuthXRay = null }
   }
+  if (seed?.only && precomputedAuthXRay) precomputedAuthXRay = scopeAuthXRayToSeedSurface(precomputedAuthXRay, seed)
   const runtimeServerActions = seam.runtimeServerActions ?? loadRuntimeServerActionsFromStorage(seam.storage, runRef.id)
   let plannedHypotheses: readonly CodeAuditHypothesis[] = []
   let plannedWorkflowPlans: readonly WorkflowPlan[] = []
@@ -698,7 +706,7 @@ async function runV9EngineWithTranscript(
     deferredScaResults = wbPlan.deferredScaResults
   }
   const storedHypotheses = seam.codeAuditHypotheses === undefined ? loadCodeAuditHypothesesFromStorage(seam.storage, runRef.id) : []
-  const codeAuditHypotheses = seam.codeAuditHypotheses ?? [...plannedHypotheses, ...storedHypotheses]
+  const codeAuditHypotheses = [...(seed?.hypotheses ?? []), ...(seam.codeAuditHypotheses ?? [...plannedHypotheses, ...storedHypotheses])]
   const workflowPlans = seam.workflowPlans ?? plannedWorkflowPlans
   const dataAccessObligations = seam.dataAccessObligations ?? plannedObligations
   const runBudget = resolveV9RunBudget(seam, runRef.id, startedAt)
