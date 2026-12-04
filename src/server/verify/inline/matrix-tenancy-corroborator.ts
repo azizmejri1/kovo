@@ -11,6 +11,7 @@ import { createHash } from 'node:crypto'
 import { personaHandle, type Finding, type HttpMethod } from '../../../domain.ts'
 import { httpChainReplaySpecSchema, type DeclarativeReplaySpec } from '../../../replay-spec.ts'
 import { resolveVulnTaxonomy } from '../../../vuln-taxonomy.ts'
+import { normalizeEndpointTemplate, normalizeOrigin } from '../../core/dedup/finding-fingerprint.ts'
 import {
   createKernel,
   type IntraTenantRbacExchange,
@@ -280,6 +281,43 @@ export function matrixTenancyFindingId(
   return `mxs-${sha256Hex(`${runId}|${outcome.oracleId}|${outcome.origin.toLowerCase()}|${outcome.method.toUpperCase()}|${cleanPath}`).slice(0, 24)}`
 }
 
+/** Page size for the run endpoint-inventory scan; the scan pages until exhausted (no silent truncation). */
+const ENDPOINT_SCAN_PAGE = 500
+
+/**
+ * Resolve the run's endpoint-inventory row for a confirmed matrix finding: an exact `(origin, method, pathTemplate)`
+ * row first, then any row whose template shape matches the concrete path (`/surveys/:surveyId` ≡ `/surveys/<cuid>`),
+ * else register a `surface_probe` row under the normalized template. Never returns without an endpoint id.
+ */
+export function resolveMatrixTenancyEndpoint(
+  storage: Pick<Store, 'listEndpoints' | 'upsertEndpoint'>,
+  run: Pick<Run, 'id' | 'scopeRevision'>,
+  outcome: Pick<MatrixTenancyCorroborationOutcome, 'origin' | 'method' | 'path' | 'vulnClass'>,
+): { readonly endpointId: string; readonly method: HttpMethod; readonly path: string; readonly pathTemplate: string } {
+  const method = safeMethod(outcome.method)
+  const rawPath = (outcome.path.split(/[?#]/, 1)[0] ?? '') || '/'
+  const path = rawPath.startsWith('/') ? rawPath : `/${rawPath}`
+  const origin = normalizeOrigin(outcome.origin)
+  const shape = normalizeEndpointTemplate(path)
+  let shapeMatch: { readonly id: string; readonly pathTemplate: string } | undefined
+  for (let offset = 0; ; offset += ENDPOINT_SCAN_PAGE) {
+    const page = storage.listEndpoints(run.id, { method, orderBy: 'updated', limit: ENDPOINT_SCAN_PAGE, offset })
+    for (const ep of page) {
+      if (normalizeOrigin(ep.origin) !== origin) continue
+      if (ep.pathTemplate === path) return { endpointId: ep.id, method, path, pathTemplate: ep.pathTemplate }
+      if (!shapeMatch && normalizeEndpointTemplate(ep.pathTemplate) === shape) shapeMatch = ep
+    }
+    if (page.length < ENDPOINT_SCAN_PAGE) break
+  }
+  if (shapeMatch) return { endpointId: shapeMatch.id, method, path, pathTemplate: shapeMatch.pathTemplate }
+  const row = storage.upsertEndpoint({
+    runId: run.id, scopeRevision: run.scopeRevision, origin: outcome.origin, method,
+    pathTemplate: normalizeEndpointTemplate(path, { preserveCase: true }), source: 'surface_probe',
+    testedClasses: [outcome.vulnClass],
+  })
+  return { endpointId: row.id, method, path, pathTemplate: row.pathTemplate }
+}
+
 function buildMatrixTenancyReplaySpec(
   outcome: MatrixTenancyCorroborationOutcome,
   secrets: readonly NamedSecret[],
@@ -366,9 +404,14 @@ export function persistMatrixTenancyFinding(opts: {
     run, assignment, findingId, spec, [outcome.origin],
     { initialAttemptCount: 1, verifiedInline: true, proof: proofRecord },
   )
-  const finding: Finding = {
+  // Bind the confirmed finding to its endpoint-inventory row so exports never serialize `endpoint: null`.
+  const resolved = resolveMatrixTenancyEndpoint(storage, run, outcome)
+  const finding: Finding & { readonly endpointId: string; readonly endpoint: string; readonly method: HttpMethod } = {
     id: findingId,
     origin: outcome.origin,
+    endpointId: resolved.endpointId,
+    endpoint: redact(resolved.path, secrets),
+    method: resolved.method,
     title: outcome.title.slice(0, 200),
     status: 'confirmed',
     severity: outcome.severity,
