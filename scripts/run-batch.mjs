@@ -18,6 +18,15 @@
  *    `[run-batch] HANDOFF_IMMEDIATE job=<name> exit=42 dur=<dur> log=<log>` to stderr.
  *  - `--job-timeout-sec <n>` kills a wedged job's process group (SIGTERM, then SIGKILL) -> exit 124.
  *
+ * Load-aware pacing (`--pool auto|local|remote`, default `auto` unless `--max-parallel` is given):
+ * instead of a blind static cap, each launch asks `scripts/pool-scheduler.mjs` (`selectNode`) for the
+ * node with the most live + predicted headroom; when every eligible node is saturated the batch
+ * waits (admission backpressure) and re-probes every `--pool-poll-sec`. A batch with nothing running
+ * always starts its next job (progress floor). Jobs run with KOVO_POOL_NODE / KOVO_POOL_HOST /
+ * KOVO_POOL_REMOTE / KOVO_POOL_JOB_KIND in their env. Only a jobs-file entry with a `remoteCmd`
+ * may be placed on a remote node; run-batch never builds SSH commands itself. `remoteCmd` owns the
+ * secret-free transport (e.g. `foundry/scripts/remote-lab-exec.sh --host "$KOVO_POOL_HOST" ...`).
+ *
  * Zero dependencies. Exit code: 0 when every job exited 0; otherwise the first failing job's exit
  * code (in completion order); 42 when the only non-zero exits are 42 (dispatch-worker handoffs).
  */
@@ -27,6 +36,7 @@ import { closeSync, mkdirSync, openSync, readFileSync, readSync, statSync } from
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { DEFAULT_JOB_KIND, JOB_PROFILES, PoolConfigError, inflightLoad, loadPoolConfig, probePool, selectNode } from './pool-scheduler.mjs'
 
 export const HANDOFF_EXIT_CODE = 42
 export const USAGE_EXIT_CODE = 2
@@ -36,6 +46,12 @@ export const TIMEOUT_EXIT_CODE = 124
 export const MAX_JOB_TIMEOUT_SEC = 7 * 24 * 3600
 /** At batch end, wait at most this long for still-running --on-job-done hooks before exiting. */
 export const HOOK_DRAIN_MS = 30_000
+export const POOL_MODES = Object.freeze(['auto', 'local', 'remote', 'off'])
+export const DEFAULT_POOL_POLL_SEC = 5
+/** Reuse one pool probe for launches within this window (inflight accounting covers new jobs). */
+export const POOL_PROBE_TTL_MS = 2000
+/** Exit code of a job no pool node can ever run (capability missing / every node offline). */
+export const POOL_UNAVAILABLE_EXIT_CODE = 69
 const STATUS_LINE_RE = /^(?:\[[\w.-]+\] DONE\b|merge-stream: [A-Z_]+\b)/
 
 export const USAGE = `Usage: node scripts/run-batch.mjs [options] --job '<name>=<shell command>' [--job ...] [--jobs-file <json>]
@@ -44,8 +60,19 @@ Run jobs in parallel; print ONE summary table when all are done (one coordinator
 
 Options:
   --job '<name>=<cmd>'   A job (bash -c <cmd>, cwd = current dir). Repeatable.
-  --jobs-file <path>     JSON array of {"name": "...", "cmd": "...", "cwd"?: "..."}.
-  --max-parallel <n>     Max concurrently running jobs (default: all).
+  --jobs-file <path>     JSON array of {"name", "cmd", "cwd"?, "kind"?, "remoteCmd"?}. remoteCmd (run locally
+                         with KOVO_POOL_HOST set) is used instead of cmd when the pool places the job remotely.
+  --max-parallel <n>     Hard cap on concurrently running jobs. Passing it alone keeps the legacy
+                         static mode (--pool off); combine with --pool auto to keep it as a ceiling.
+  --pool <mode>          auto | local | remote | off. Default: auto when --max-parallel is omitted.
+                         Launch pacing follows live + predicted headroom from scripts/pool-scheduler.mjs:
+                         a job starts on the node with the highest headroom, and the batch waits while
+                         every eligible node is saturated (<15%). A batch with nothing running always
+                         starts its next job. local = this host only; remote = remote nodes only (every
+                         job needs remoteCmd); auto = local, plus remote nodes for jobs with remoteCmd.
+  --job-kind <kind>      Predicted cost profile for jobs without their own "kind" (default: ${DEFAULT_JOB_KIND}):
+                         ${Object.keys(JOB_PROFILES).join(' | ')}.
+  --pool-poll-sec <n>    Re-probe interval while the pool is saturated (default: ${DEFAULT_POOL_POLL_SEC}).
   --fail-fast            On the first failing job (exit != 0 and != ${HANDOFF_EXIT_CODE}), print the table now,
                          kill the other running jobs (process groups), skip pending ones, exit non-zero.
   --keep-running         With --fail-fast: leave the other running jobs running (detached) instead.
@@ -62,6 +89,8 @@ Options:
 Output: table NAME | EXIT | DUR | LAST (status line or last non-empty output line) | LOG,
 then the last <= ${FAILED_TAIL_LINES} log lines of each failed job. A job exiting ${HANDOFF_EXIT_CODE} prints
 [run-batch] HANDOFF_IMMEDIATE job=<name> exit=${HANDOFF_EXIT_CODE} dur=<dur> log=<log> to stderr right away.
+Pool env per job: KOVO_POOL_NODE, KOVO_POOL_HOST (empty locally), KOVO_POOL_REMOTE (0|1), KOVO_POOL_JOB_KIND.
+A job no pool node can run exits ${POOL_UNAVAILABLE_EXIT_CODE}. Pool config: KOVO_COMPUTE_POOL or ~/.config/kovo/compute-pool.json.
 Exit: 0 all ok; else first failing exit code; ${HANDOFF_EXIT_CODE} if the only non-zero exits are ${HANDOFF_EXIT_CODE}; ${USAGE_EXIT_CODE} usage error.
 SIGTERM/SIGINT kill every job's process group.
 `
@@ -77,12 +106,21 @@ function addJob(jobs, job) {
   if (typeof job.cmd !== 'string' || !job.cmd.trim()) throw new BatchUsageError(`job "${job.name}" has an empty command`)
   if (job.cwd !== undefined && (typeof job.cwd !== 'string' || !job.cwd.trim())) throw new BatchUsageError(`job "${job.name}" has an invalid cwd`)
   if (jobs.some((j) => j.name === job.name)) throw new BatchUsageError(`duplicate job name "${job.name}"`)
-  jobs.push({ name: job.name, cmd: job.cmd, ...(job.cwd ? { cwd: resolve(job.cwd) } : {}) })
+  if (job.kind !== undefined && !Object.hasOwn(JOB_PROFILES, job.kind)) throw new BatchUsageError(`job "${job.name}" has an unknown kind ${JSON.stringify(job.kind)}`)
+  if (job.remoteCmd !== undefined && (typeof job.remoteCmd !== 'string' || !job.remoteCmd.trim())) throw new BatchUsageError(`job "${job.name}" has an empty remoteCmd`)
+  jobs.push({
+    name: job.name,
+    cmd: job.cmd,
+    ...(job.cwd ? { cwd: resolve(job.cwd) } : {}),
+    ...(job.kind ? { kind: job.kind } : {}),
+    ...(job.remoteCmd ? { remoteCmd: job.remoteCmd } : {}),
+  })
 }
 
 /** Parse argv (without node/script). `readFile` is injectable for tests. */
 export function parseArgs(argv, { readFile = (p) => readFileSync(p, 'utf8') } = {}) {
   const opts = { jobs: [], maxParallel: Infinity, failFast: false, keepRunning: false, logDir: undefined, onJobDone: undefined, jobTimeoutSec: undefined, help: false }
+  let maxParallelGiven = false
   const value = (i, flag) => {
     if (i + 1 >= argv.length) throw new BatchUsageError(`${flag} requires a value`)
     return argv[i + 1]
@@ -113,6 +151,25 @@ export function parseArgs(argv, { readFile = (p) => readFileSync(p, 'utf8') } = 
         const v = take()
         if (!/^[1-9]\d{0,3}$/.test(v)) throw new BatchUsageError(`--max-parallel must be a positive integer (got "${v}")`)
         opts.maxParallel = Number(v)
+        maxParallelGiven = true
+        break
+      }
+      case '--pool': {
+        const v = take()
+        if (!POOL_MODES.includes(v)) throw new BatchUsageError(`--pool must be one of ${POOL_MODES.join('|')} (got "${v}")`)
+        opts.pool = v
+        break
+      }
+      case '--job-kind': {
+        const v = take()
+        if (!Object.hasOwn(JOB_PROFILES, v)) throw new BatchUsageError(`--job-kind must be one of ${Object.keys(JOB_PROFILES).join('|')} (got "${v}")`)
+        opts.jobKind = v
+        break
+      }
+      case '--pool-poll-sec': {
+        const v = take()
+        if (!/^[1-9]\d{0,3}$/.test(v)) throw new BatchUsageError(`--pool-poll-sec must be an integer 1..9999 (got "${v}")`)
+        opts.poolPollSec = Number(v)
         break
       }
       case '--log-dir':
@@ -157,6 +214,11 @@ export function parseArgs(argv, { readFile = (p) => readFileSync(p, 'utf8') } = 
   }
   if (!opts.help && opts.jobs.length === 0) throw new BatchUsageError('at least one --job or --jobs-file entry is required')
   if (opts.keepRunning && !opts.failFast) throw new BatchUsageError('--keep-running only applies with --fail-fast')
+  opts.pool ??= maxParallelGiven ? 'off' : 'auto'
+  if (opts.pool === 'remote') {
+    const local = opts.jobs.filter((j) => !j.remoteCmd).map((j) => j.name)
+    if (local.length) throw new BatchUsageError(`--pool remote needs a remoteCmd (jobs-file) for every job; missing: ${local.join(', ')}`)
+  }
   return opts
 }
 
@@ -213,7 +275,7 @@ function clip(s, n) {
 }
 
 /** Render the final summary (header line, aligned table, failed-job tails). */
-export function formatTable(jobs, { exitCode, startedAt, now = Date.now(), logDir, reason } = {}) {
+export function formatTable(jobs, { exitCode, startedAt, now = Date.now(), logDir, reason, pool } = {}) {
   const count = (pred) => jobs.filter(pred).length
   const ok = count((j) => j.state === 'done' && j.exit === 0)
   const handoff = count((j) => j.state === 'done' && j.exit === HANDOFF_EXIT_CODE)
@@ -221,7 +283,8 @@ export function formatTable(jobs, { exitCode, startedAt, now = Date.now(), logDi
   const other = (state) => count((j) => j.state === state)
   const header = `[run-batch] ${reason ? `${reason} ` : ''}DONE jobs=${jobs.length} ok=${ok} failed=${failed} handoff=${handoff}` +
     `${other('killed') ? ` killed=${other('killed')}` : ''}${other('running') ? ` running=${other('running')}` : ''}` +
-    `${other('pending') ? ` skipped=${other('pending')}` : ''} exit=${exitCode} dur=${formatDuration(now - startedAt)} logs=${logDir}`
+    `${other('pending') ? ` skipped=${other('pending')}` : ''} exit=${exitCode} dur=${formatDuration(now - startedAt)} logs=${logDir}` +
+    (pool ? ` pool=${pool} nodes=${poolPlacementSummary(jobs) || '-'}` : '')
   const rows = jobs.map((j) => {
     const exit = j.state === 'done' ? String(j.exit) : j.state === 'pending' ? 'skipped' : j.state
     const dur = j.startedAt ? formatDuration((j.endedAt ?? now) - j.startedAt) : '-'
@@ -237,6 +300,13 @@ export function formatTable(jobs, { exitCode, startedAt, now = Date.now(), logDi
     for (const l of nonEmptyLines(j.tail ?? '').slice(-FAILED_TAIL_LINES)) out.push(`  ${clip(l, 240)}`)
   }
   return `${out.join('\n')}\n`
+}
+
+/** `local:3,kovo-worker-1:2` (jobs launched per node, pool order of first launch). */
+export function poolPlacementSummary(jobs) {
+  const counts = new Map()
+  for (const j of jobs) if (j.node) counts.set(j.node, (counts.get(j.node) ?? 0) + 1)
+  return [...counts].map(([n, c]) => `${n}:${c}`).join(',')
 }
 
 function clearJobTimers(job) {
@@ -266,12 +336,58 @@ export function handoffLine(job) {
 /** Env passed to the --on-job-done hook. */
 export function jobDoneEnv(job, env = process.env) {
   const durMs = Math.max(0, (job.endedAt ?? Date.now()) - (job.startedAt ?? job.endedAt ?? Date.now()))
-  return { ...env, JOB_NAME: job.name, JOB_EXIT: String(job.exit), JOB_LOG: job.logPath ?? '', JOB_DUR_SEC: String(Math.round(durMs / 1000)) }
+  return {
+    ...env,
+    JOB_NAME: job.name,
+    JOB_EXIT: String(job.exit),
+    JOB_LOG: job.logPath ?? '',
+    JOB_DUR_SEC: String(Math.round(durMs / 1000)),
+    ...(job.node ? { JOB_NODE: job.node } : {}),
+  }
+}
+
+/** Env added to a pool-placed job. */
+export function poolJobEnv(node, kind) {
+  return { KOVO_POOL_NODE: node.name, KOVO_POOL_HOST: node.local ? '' : node.host ?? node.name, KOVO_POOL_REMOTE: node.local ? '0' : '1', KOVO_POOL_JOB_KIND: kind }
+}
+
+/**
+ * Pool planner for one batch: which nodes each job may use, plus a TTL-cached probe of the union.
+ * Jobs without remoteCmd only see the local node (added implicitly when the registry omits it).
+ */
+export function createPoolPlanner(opts, mode, deps = {}) {
+  const registry = deps.poolNodes ?? loadPoolConfig({ env: deps.env })
+  const localNode = registry.find((n) => n.local) ?? { name: 'local', local: true, interactive: true }
+  const remotes = registry.filter((n) => !n.local)
+  const probe = deps.probePool ?? ((nodes) => probePool({ nodes, sshTimeoutMs: deps.sshTimeoutMs }))
+  const nodesFor = (job) => {
+    if (mode === 'local' || !job.remoteCmd) return mode === 'remote' ? [] : [localNode]
+    return mode === 'remote' ? remotes : [localNode, ...remotes]
+  }
+  let cache
+  return {
+    pollMs: deps.poolPollMs ?? (opts.poolPollSec ?? DEFAULT_POOL_POLL_SEC) * 1000,
+    invalidate() {
+      cache = undefined
+    },
+    async state(pendingJobs) {
+      const needed = [...new Map(pendingJobs.flatMap(nodesFor).map((n) => [n.name, n])).values()]
+      const fresh = cache && Date.now() - cache.at < POOL_PROBE_TTL_MS && needed.every((n) => cache.state.nodes.some((s) => s.name === n.name))
+      if (!fresh) cache = { at: Date.now(), state: await probe(needed) }
+      return cache.state
+    },
+    view(state, job) {
+      const allowed = new Set(nodesFor(job).map((n) => n.name))
+      return state.nodes.filter((n) => allowed.has(n.name))
+    },
+  }
 }
 
 /**
  * Run the batch. deps: { env, stdout, stderr, now, signalTarget, killGraceMs, hookDrainMs } (signalTarget:
  * EventEmitter receiving 'SIGTERM'/'SIGINT'; defaults to `process`). Resolves `{ exitCode, jobs, table }`.
+ * Pool mode (opts.pool auto|local|remote) also takes deps { poolNodes, probePool(nodes), poolPollMs,
+ * sshTimeoutMs } (defaults: loadPoolConfig(), pool-scheduler probePool, --pool-poll-sec).
  */
 export function runBatch(opts, deps = {}) {
   const env = deps.env ?? process.env
@@ -285,6 +401,8 @@ export function runBatch(opts, deps = {}) {
   const startedAt = Date.now()
   const stamp = new Date(startedAt).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z')
   const jobs = opts.jobs.map((j) => ({ ...j, state: 'pending', exit: null, last: '', logPath: join(logDir, `batch-${stamp}-${process.pid}-${j.name}.log`) }))
+  const poolMode = opts.pool && opts.pool !== 'off' ? opts.pool : undefined
+  const pool = poolMode ? createPoolPlanner(opts, poolMode, { ...deps, env }) : undefined
 
   return new Promise((resolveBatch) => {
     let finished = false
@@ -294,6 +412,7 @@ export function runBatch(opts, deps = {}) {
       signalTarget.off?.('SIGTERM', onSigterm)
       signalTarget.off?.('SIGINT', onSigint)
       for (const j of jobs) clearJobTimers(j)
+      if (waitTimer) clearTimeout(waitTimer)
       const running = jobs.filter((j) => j.state === 'running')
       if (killOthers && running.length > 0) {
         for (const j of running) {
@@ -319,9 +438,10 @@ export function runBatch(opts, deps = {}) {
         await Promise.race([Promise.all([...hooks]), new Promise((r) => setTimeout(r, drainMs).unref?.())])
       }
       let exitCode = batchExitCode(jobs)
+      if (reason === 'POOL-ERROR' && exitCode === 0) exitCode = 1
       if (reason === 'SIGTERM') exitCode = 143
       else if (reason === 'SIGINT') exitCode = 130
-      const table = formatTable(jobs, { exitCode, startedAt, logDir, reason: reason === 'all' ? '' : reason === 'fail-fast' ? 'FAIL-FAST' : reason })
+      const table = formatTable(jobs, { exitCode, startedAt, logDir, pool: poolMode, reason: reason === 'all' ? '' : reason === 'fail-fast' ? 'FAIL-FAST' : reason })
       stdout.write(table)
       resolveBatch({ exitCode, jobs, table, logDir })
     }
@@ -330,8 +450,93 @@ export function runBatch(opts, deps = {}) {
     signalTarget.on?.('SIGTERM', onSigterm)
     signalTarget.on?.('SIGINT', onSigint)
 
+    // ---- pool mode: load-aware placement with admission backpressure ----
+    let waitTimer
+    let scheduling = false
+    let again = false
+    let waiting = false
+    const running = () => jobs.filter((j) => j.state === 'running')
+    const failUnplaceable = (job, decision) => {
+      job.state = 'done'
+      job.exit = POOL_UNAVAILABLE_EXIT_CODE
+      job.startedAt = job.endedAt = Date.now()
+      const why = decision.rejected?.map((r) => `${r.node}=${r.reason}`).join(',') || decision.reason
+      job.last = `[run-batch] POOL no eligible node for kind=${job.kind} (${why})`
+      job.tail = job.last
+      job.closed = Promise.resolve()
+      onJobDone(job)
+    }
+    const placePending = async () => {
+      const pending = jobs.filter((j) => j.state === 'pending')
+      if (pending.length === 0) {
+        if (running().length === 0) finish('all')
+        return
+      }
+      if (running().length >= opts.maxParallel) return
+      const state = await pool.state(pending)
+      if (finished) return
+      for (const job of pending) {
+        if (finished || job.state !== 'pending') continue
+        const live = running()
+        if (live.length >= opts.maxParallel) return
+        job.kind ??= opts.jobKind ?? DEFAULT_JOB_KIND
+        const view = pool.view(state, job)
+        const decision = selectNode(view, job.kind, inflightLoad(live.map((j) => ({ node: j.node, kind: j.kind, startedAt: j.startedAt }))))
+        let node = decision.action === 'place' ? decision.node : undefined
+        if (!node && live.length === 0) {
+          if (decision.reason !== 'pool_saturated') {
+            failUnplaceable(job, decision)
+            continue
+          }
+          node = decision.bestNode // progress floor: an idle batch always runs one job
+          stderr.write(`[run-batch] POOL_FLOOR job=${job.name} node=${node} headroom=${Math.round(decision.bestHeadroom * 100)}% (pool saturated; batch idle)\n`)
+        }
+        if (!node) {
+          if (!waiting) {
+            const best = decision.bestNode ? ` best=${decision.bestNode}:${Math.round(decision.bestHeadroom * 100)}%` : ''
+            stderr.write(`[run-batch] POOL_WAIT reason=${decision.reason}${best} running=${live.length} pending=${jobs.filter((j) => j.state === 'pending').length} retry=${pool.pollMs / 1000}s\n`)
+          }
+          waiting = true
+          if (!waitTimer) {
+            waitTimer = setTimeout(() => {
+              waitTimer = undefined
+              pool.invalidate()
+              schedulePool()
+            }, pool.pollMs)
+          }
+          return
+        }
+        waiting = false
+        const target = view.find((n) => n.name === node)
+        start(job, { node: target })
+      }
+    }
+    const schedulePool = async () => {
+      if (finished) return
+      if (scheduling) {
+        again = true
+        return
+      }
+      scheduling = true
+      try {
+        do {
+          again = false
+          await placePending()
+        } while (again && !finished)
+      } catch (err) {
+        stderr.write(`[run-batch] POOL-ERROR scheduling failed: ${err?.message ?? err}\n`)
+        finish('POOL-ERROR')
+      } finally {
+        scheduling = false
+      }
+    }
+
     const startNext = () => {
       if (finished) return
+      if (pool) {
+        schedulePool()
+        return
+      }
       const runningCount = jobs.filter((j) => j.state === 'running').length
       if (runningCount >= opts.maxParallel) return
       const next = jobs.find((j) => j.state === 'pending')
@@ -343,9 +548,16 @@ export function runBatch(opts, deps = {}) {
       startNext()
     }
 
-    const start = (job) => {
+    const start = (job, { node } = {}) => {
       job.state = 'running'
       job.startedAt = Date.now()
+      let cmd = job.cmd
+      let jobEnv = env
+      if (node) {
+        job.node = node.name
+        if (!node.local) cmd = job.remoteCmd
+        jobEnv = { ...env, ...poolJobEnv(node, job.kind) }
+      }
       let fd
       try {
         fd = openSync(job.logPath, 'a', 0o600)
@@ -364,7 +576,7 @@ export function runBatch(opts, deps = {}) {
         resolveClosed = r
       })
       try {
-        job.child = spawn('bash', ['-c', job.cmd], { cwd: job.cwd ?? process.cwd(), env, detached: true, stdio: ['ignore', fd, fd] })
+        job.child = spawn('bash', ['-c', cmd], { cwd: job.cwd ?? process.cwd(), env: jobEnv, detached: true, stdio: ['ignore', fd, fd] })
       } catch (err) {
         closeSync(fd)
         job.state = 'done'
@@ -466,6 +678,16 @@ async function main() {
   if (opts.help) {
     process.stdout.write(USAGE)
     return
+  }
+  if (opts.pool !== 'off') {
+    try {
+      loadPoolConfig() // fail fast on a malformed KOVO_COMPUTE_POOL / compute-pool.json
+    } catch (err) {
+      if (!(err instanceof PoolConfigError)) throw err
+      process.stderr.write(`[run-batch] error: ${err.message}\n`)
+      process.exitCode = USAGE_EXIT_CODE
+      return
+    }
   }
   const { exitCode } = await runBatch(opts)
   process.exitCode = exitCode
