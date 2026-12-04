@@ -1302,7 +1302,7 @@ test('12: V9-B7 loadCodeAuditHypothesesFromStorage bridges Store suspects into W
     const seenOrder: string[] = []
     const promptByAsset = new Map<string, string>()
     const ok = await maybeRunV9Option7Engine({
-      leadMarketEnabled: false,
+      leadMarketEnabled: false, worldBuilderEnabled: false,
       storage,
       v9RepoDir: dataDir,
       v9RunCodeAudit: async () => { throw new Error('simulated transient code-audit timeout') },

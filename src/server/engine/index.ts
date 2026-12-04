@@ -126,6 +126,7 @@ export interface V9Option7ExecutionSeam {
   readonly hasReasoningPool?: boolean
   readonly leadMarketEnabled?: boolean
   readonly matrixSweepEnabled?: Option7EngineDeps['matrixSweepEnabled']
+  readonly worldBuilderEnabled?: Option7EngineDeps['worldBuilderEnabled']
   readonly onMatrixConfirmed?: Option7EngineDeps['onMatrixConfirmed']
   readonly policyLeads?: Option7EngineDeps['policyLeads']
   readonly sdlOperations?: Option7EngineDeps['sdlOperations']
@@ -736,6 +737,7 @@ async function runV9EngineWithTranscript(
       ...(seam.hasReasoningPool !== undefined ? { hasReasoningPool: seam.hasReasoningPool } : {}),
       ...(seam.leadMarketEnabled !== undefined ? { leadMarketEnabled: seam.leadMarketEnabled } : {}),
       ...(seam.matrixSweepEnabled !== undefined ? { matrixSweepEnabled: seam.matrixSweepEnabled } : {}),
+      ...(seam.worldBuilderEnabled !== undefined ? { worldBuilderEnabled: seam.worldBuilderEnabled } : {}),
       ...(seam.onMatrixConfirmed ? { onMatrixConfirmed: seam.onMatrixConfirmed } : {}),
       ...(seam.policyLeads?.length ? { policyLeads: seam.policyLeads } : {}),
       ...(seam.sdlOperations?.length ? { sdlOperations: seam.sdlOperations } : {}),

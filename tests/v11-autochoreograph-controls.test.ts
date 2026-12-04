@@ -13,7 +13,7 @@
  *      victim anchor + attacker baseline + anon -> CONFIRMS; clean twin + shared-object twin -> REJECT (0 FP).
  *   5. Next.js Server Action (`Next-Action` header): attacker-only probe -> auto-choreographs victim anchor + anon ->
  *      CONFIRMS; clean twin -> REJECTS (0 FP).
- *   6. Default-OFF env gate (`KOVO_V11_CONTROL_CHOREOGRAPHY`) and `executeExperimentPlan` clean 2x replay parity.
+ *   6. Default-ON env gate (`KOVO_V11_CONTROL_CHOREOGRAPHY`, explicit `0|false|off|no` opt-out) and `executeExperimentPlan` clean 2x replay parity.
  */
 import assert from 'node:assert/strict'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
@@ -586,9 +586,10 @@ test('5: Next.js Server Action (`Next-Action`) auto-choreographs victim anchor +
   }
 })
 
-test('6: KOVO_V11_CONTROL_CHOREOGRAPHY defaults OFF (Live Public + UI Dogfood Gate)', () => {
-  assert.equal(isV11ControlChoreographyEnabled({}), false)
-  assert.equal(isV11ControlChoreographyEnabled({ [KOVO_V11_CONTROL_CHOREOGRAPHY_ENV]: '0' }), false)
+test('6: KOVO_V11_CONTROL_CHOREOGRAPHY defaults ON (Layer 1 + Layer 2 certified); explicit 0|false|off|no opts out', () => {
+  assert.equal(isV11ControlChoreographyEnabled({}), true)
+  assert.equal(isV11ControlChoreographyEnabled({ [KOVO_V11_CONTROL_CHOREOGRAPHY_ENV]: '' }), true)
+  for (const v of ['0', 'false', 'off', 'no', ' FALSE ']) assert.equal(isV11ControlChoreographyEnabled({ [KOVO_V11_CONTROL_CHOREOGRAPHY_ENV]: v }), false, v)
   assert.equal(isV11ControlChoreographyEnabled({ [KOVO_V11_CONTROL_CHOREOGRAPHY_ENV]: '1' }), true)
   assert.equal(isV11ControlChoreographyEnabled({ [KOVO_V11_CONTROL_CHOREOGRAPHY_ENV]: 'true' }), true)
 })

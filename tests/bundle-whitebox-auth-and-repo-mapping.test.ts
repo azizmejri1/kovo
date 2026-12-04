@@ -1746,7 +1746,7 @@ describe('sandboxed repo_bash over the read-only repos mount', () => {
       const records: Option7TurnRecord[] = []
       const seenToolNames: string[][] = []
       const result = await runOption7V9Engine({
-        runId: 'run_v9_repo_bash', routes, principals, repoDir: root, repoBash, leadMarketEnabled: false,
+        runId: 'run_v9_repo_bash', routes, principals, repoDir: root, repoBash, leadMarketEnabled: false, worldBuilderEnabled: false,
         transport: async () => ({ status: 200, exchangeId: 'ex_1', bodyText: '{"ok":true}' }),
         verifier: async () => ({ verified: false, reason: 'clean control' }),
         onTurn: record => { records.push(record) },

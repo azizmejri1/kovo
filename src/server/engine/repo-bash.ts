@@ -28,7 +28,7 @@ import type { HostTimeoutBreaker, sendThroughHostBreaker } from './host-timeout-
 import { resolveMatrixSweepActors } from './matrix-sweep-confirm.ts'
 import type { Option7BrowserLaunch } from './option7-coordinator.ts'
 import type { GridPrincipal } from './proxy-grid.ts'
-import { isDefaultOnFlagEnabled } from './spend-controller.ts'
+import { isDefaultOnFlagEnabled } from '../core/fx/runtime-env.ts'
 
 export const REPO_BASH_TOOL_NAME = 'repo_bash'
 export const REPO_BASH_MAX_OUTPUT_BYTES = 16 * 1024

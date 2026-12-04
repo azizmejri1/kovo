@@ -130,7 +130,7 @@ export interface Option7EngineDeps {
   /** V10-P2 (default-OFF `KOVO_V10_MATRIX_SWEEP`) deterministic path/ID matrix inputs; absent keeps the engine byte-identical. */
   readonly wireCatalog?: import('./wire-template-catalog.ts').WireTemplateCatalog | null; readonly personaLedger?: import('./persona-object-ledger.ts').PersonaObjectLedger | null; readonly workflowPlans?: readonly import('./workflow-synthesizer.ts').WorkflowPlan[]; readonly matrixSweepEnabled?: boolean; readonly onMatrixConfirmed?: (outcome: import('../verify/inline/matrix-tenancy-corroborator.ts').MatrixTenancyCorroborationOutcome) => { readonly findingId: string; readonly created: boolean } | void
   readonly initialWorldState?: string; readonly renderWorldState?: (() => string) | null // live Persona World State, re-read every turn
-  /** v11 Stage 0.5 World Builder (default-OFF `KOVO_V11_WORLD_BUILDER`); `credentialProvenance` receives derived-credential lineage (run-scoped store when absent). */
+  /** v11 Stage 0.5 World Builder (default-ON; `KOVO_V11_WORLD_BUILDER=0` opts out); `credentialProvenance` receives derived-credential lineage (run-scoped store when absent). */
   readonly worldBuilderEnabled?: boolean; readonly credentialProvenance?: CredentialProvenanceStore | null; readonly personaGrants?: ReadonlyMap<string, AppTenantPersonaGrant> | null; readonly fullDuplexHunters?: boolean // fullDuplexHunters: default `KOVO_V11_FULL_DUPLEX_HUNTERS` (OFF); personaGrants: live `grant.personas` (or ride on `verifier.personaGrants`): attested app tenants backfill missing `tenantRef`s
 }
 

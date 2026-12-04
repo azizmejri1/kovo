@@ -790,8 +790,8 @@ test('live choreography seam exposes probe_boundary over the broker sender; exch
       assert.deepEqual(fixture.requests.map(r => r.persona).slice(0, 2), ['victim', 'attacker'])
     })
   }
-  const offSeam = createLiveChoreographySeam({ transport: seamTransport(), recordedExchanges: [], routes: [], isRunStop: () => false, env: {} })
-  assert.equal(offSeam.argsFor('term_1', 'http://x.test', 'tenancy_canary'), null, 'default OFF: no seam args without the choreography flag')
+  const offSeam = createLiveChoreographySeam({ transport: seamTransport(), recordedExchanges: [], routes: [], isRunStop: () => false, env: { KOVO_V11_CONTROL_CHOREOGRAPHY: '0' } })
+  assert.equal(offSeam.argsFor('term_1', 'http://x.test', 'tenancy_canary'), null, 'explicit opt-out: no seam args with KOVO_V11_CONTROL_CHOREOGRAPHY=0')
 })
 
 test('probeBoundaryOverSender re-throws run stops instead of folding them into a transport_error screen', async () => {

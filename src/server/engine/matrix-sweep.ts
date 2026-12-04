@@ -16,7 +16,7 @@ import { buildProtocolSlotWireFallback, findLeafRouteEntry, inferIdSlotFromReque
 import { buildTenantHeaderBaselineHeaders, harvestExemplarTenantHeaders, planTenantHeaderSwapSlots, type TenantHeaderSwapMeta } from './matrix-sweep-tenant-headers.ts'
 import { parsePersonaIdentity, SECONDARY_FK_SLOTS, type PersonaObjectEntry, type PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
-import { isDefaultOnFlagEnabled } from './spend-controller.ts'
+import { isDefaultOnFlagEnabled } from '../core/fx/runtime-env.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import type { RedactedBodySkeleton, WireExemplar, WireTemplateCatalog } from './wire-template-catalog.ts'
 

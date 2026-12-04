@@ -9,6 +9,7 @@
  *
  * Single-profile (Flash-only) runs widen branch concurrency to 8–12 so the lead queue drains in parallel.
  */
+import { isDefaultOnFlagEnabled } from '../core/fx/runtime-env.ts'
 
 /** Feature gate env var for the v10 Lead Market + SpendController path (default-ON; `=0|false|off|no` opts out). */
 export const KOVO_V10_LEAD_MARKET_ENV = 'KOVO_V10_LEAD_MARKET'
@@ -89,17 +90,6 @@ export const FLASH_ONLY_MIN_CONCURRENCY = 8
 export const FLASH_ONLY_MAX_CONCURRENCY = 12
 export const HYBRID_MIN_CONCURRENCY = 4
 export const HYBRID_MAX_CONCURRENCY = 8
-
-/** Explicit opt-out values for the certified default-ON v10 feature flags (case/whitespace-insensitive). */
-export const DEFAULT_ON_FLAG_OPT_OUT_VALUES: ReadonlySet<string> = new Set(['0', 'false', 'off', 'no'])
-
-/**
- * Shared parser for every certified default-ON v10 flag (lead market, matrix sweep, policy leads, browser discovery):
- * unset/empty/any other value => ON; only an explicit `0|false|off|no` opts out (A/B arms + rollback).
- */
-export function isDefaultOnFlagEnabled(raw: string | undefined): boolean {
-  return !DEFAULT_ON_FLAG_OPT_OUT_VALUES.has((raw ?? '').trim().toLowerCase())
-}
 
 /** Default-ON (Layer 1 + Layer 2 + OSS KVM certified); `KOVO_V10_LEAD_MARKET=0|false|off|no` opts out. */
 export function isV10LeadMarketEnabled(env: Readonly<Record<string, string | undefined>> = process.env): boolean {

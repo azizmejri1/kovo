@@ -299,11 +299,11 @@ test('S2 verify_claim routes through the shared host choreography seam: broker-d
   const claim = { oracle: 'intra_tenant_rbac', probeExchangeId: 'ex_probe', targetTenant: 'org-a' } as const
   const prev = process.env[KOVO_V11_CONTROL_CHOREOGRAPHY_ENV]
   try {
-    delete process.env[KOVO_V11_CONTROL_CHOREOGRAPHY_ENV]
+    process.env[KOVO_V11_CONTROL_CHOREOGRAPHY_ENV] = '0'
     const off = await handlers.submitVerifyScript!.adjudicateClaim!(claim, recorded)
     assert.equal(off.confirmed, false)
     assert.equal(off.missingFact, 'privileged_control')
-    assert.equal(sends.length, 0, 'gate off: zero outbound choreography')
+    assert.equal(sends.length, 0, 'explicit opt-out: zero outbound choreography')
     process.env[KOVO_V11_CONTROL_CHOREOGRAPHY_ENV] = '1'
     const on = await handlers.submitVerifyScript!.adjudicateClaim!(claim, recorded)
     assert.equal(on.confirmed, false, on.reason)
