@@ -3,6 +3,7 @@
   "archetype": "graphql-project-cross-tenant-write",
   "side": "tp",
   "description": "org_b owner renames an org_a project through a graphql mutation and the owner readback shows it",
+  "phase": 1,
   "transport": "graphql",
   "oracle": "tenancy_canary",
   "expectedCurrentConfirm": true,

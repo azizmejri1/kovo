@@ -3,6 +3,7 @@
   "archetype": "rest-task-secondary-fk-write",
   "side": "tp",
   "description": "org_b owner creates a task attached to an org_a team id and the readback keeps the foreign team",
+  "phase": 1,
   "transport": "rest",
   "oracle": "tenancy_canary",
   "expectedCurrentConfirm": true,

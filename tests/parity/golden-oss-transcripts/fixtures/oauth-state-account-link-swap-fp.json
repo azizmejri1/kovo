@@ -4,6 +4,7 @@
   "side": "fp",
   "twinOf": "oauth-state-account-link-swap-tp",
   "description": "clean twin: the callback rejects a state minted for another session and links nothing",
+  "phase": 3,
   "transport": "redirect",
   "oracle": "tenancy_canary",
   "expectedCurrentConfirm": false,

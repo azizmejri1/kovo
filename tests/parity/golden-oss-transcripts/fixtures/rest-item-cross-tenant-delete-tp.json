@@ -3,6 +3,7 @@
   "archetype": "rest-item-cross-tenant-delete",
   "side": "tp",
   "description": "org_b owner deletes an org_a item and the org_a owner readback is not found",
+  "phase": 1,
   "transport": "rest",
   "oracle": "tenancy_canary",
   "expectedCurrentConfirm": true,

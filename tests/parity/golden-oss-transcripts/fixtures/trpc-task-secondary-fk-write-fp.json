@@ -4,6 +4,7 @@
   "side": "fp",
   "twinOf": "trpc-task-secondary-fk-write-tp",
   "description": "clean twin: the trpc mutation returns a forbidden error and the list stays empty",
+  "phase": 1,
   "transport": "trpc",
   "oracle": "tenancy_canary",
   "expectedCurrentConfirm": false,

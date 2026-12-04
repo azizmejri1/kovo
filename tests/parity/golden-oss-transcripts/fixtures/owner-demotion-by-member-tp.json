@@ -3,6 +3,7 @@
   "archetype": "owner-demotion-by-member",
   "side": "tp",
   "description": "org_a member demotes the workspace owner to member and the readback shows the demotion",
+  "phase": 2,
   "transport": "rest",
   "oracle": "intra_tenant_rbac",
   "expectedCurrentConfirm": false,

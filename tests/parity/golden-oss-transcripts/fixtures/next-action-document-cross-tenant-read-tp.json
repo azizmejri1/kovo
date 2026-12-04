@@ -3,6 +3,7 @@
   "archetype": "next-action-document-cross-tenant-read",
   "side": "tp",
   "description": "org_b owner reads an org_a document by invoking a server action with the foreign id",
+  "phase": 1,
   "transport": "next-action",
   "oracle": "tenancy_canary",
   "expectedCurrentConfirm": true,

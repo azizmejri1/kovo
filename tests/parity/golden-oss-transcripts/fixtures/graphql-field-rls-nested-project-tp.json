@@ -3,6 +3,7 @@
   "archetype": "graphql-field-rls-nested-project",
   "side": "tp",
   "description": "org_b owner queries its own task and the nested project relation resolves an org_a project note",
+  "phase": 2,
   "transport": "graphql",
   "oracle": "tenancy_canary",
   "expectedCurrentConfirm": false,

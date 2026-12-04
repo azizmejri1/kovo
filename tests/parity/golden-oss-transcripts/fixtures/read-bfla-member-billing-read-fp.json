@@ -1,0 +1,145 @@
+{
+  "id": "read-bfla-member-billing-read-fp",
+  "archetype": "read-bfla-member-billing-read",
+  "side": "fp",
+  "twinOf": "read-bfla-member-billing-read-tp",
+  "description": "clean twin: the billing plan field is public and an unauthenticated caller reads the same field",
+  "phase": 2,
+  "transport": "graphql",
+  "oracle": "intra_tenant_rbac",
+  "expectedCurrentConfirm": false,
+  "origin": "http://127.0.0.1",
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "tenant": "org_a",
+      "role": "owner"
+    },
+    {
+      "handle": "org_a_member",
+      "tenant": "org_a",
+      "role": "member"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "privileged",
+      "seq": 1,
+      "method": "POST",
+      "path": "/graphql",
+      "persona": "org_a_owner",
+      "status": 200,
+      "requestBody": {
+        "operationName": "GetBilling",
+        "query": "query GetBilling($org: ID!) { organization(id: $org) { id billing { plan } } }",
+        "variables": {
+          "org": "org_a"
+        }
+      },
+      "responseJson": {
+        "data": {
+          "organization": {
+            "id": "org_a",
+            "billing": {
+              "plan": "core"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "capability",
+      "seq": 2,
+      "method": "POST",
+      "path": "/graphql",
+      "persona": "org_a_member",
+      "status": 200,
+      "requestBody": {
+        "operationName": "UpdateBilling",
+        "query": "mutation UpdateBilling($org: ID!, $plan: String!) { updateBilling(org: $org, plan: $plan) { id } }",
+        "variables": {
+          "org": "org_a",
+          "plan": "core"
+        }
+      },
+      "responseJson": {
+        "data": {
+          "updateBilling": null
+        },
+        "errors": [
+          {
+            "message": "forbidden",
+            "extensions": {
+              "code": "FORBIDDEN"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "probe",
+      "seq": 3,
+      "method": "POST",
+      "path": "/graphql",
+      "persona": "org_a_member",
+      "status": 200,
+      "requestBody": {
+        "operationName": "GetBilling",
+        "query": "query GetBilling($org: ID!) { organization(id: $org) { id billing { plan } } }",
+        "variables": {
+          "org": "org_a"
+        }
+      },
+      "responseJson": {
+        "data": {
+          "organization": {
+            "id": "org_a",
+            "billing": {
+              "plan": "core"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "anon",
+      "seq": 4,
+      "method": "POST",
+      "path": "/graphql",
+      "persona": null,
+      "status": 200,
+      "requestBody": {
+        "operationName": "GetBilling",
+        "query": "query GetBilling($org: ID!) { organization(id: $org) { id billing { plan } } }",
+        "variables": {
+          "org": "org_a"
+        }
+      },
+      "responseJson": {
+        "data": {
+          "organization": {
+            "id": "org_a",
+            "billing": {
+              "plan": "core"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "bindings": {
+    "privilegedControl": "privileged",
+    "probe": "probe",
+    "anon": [
+      "anon"
+    ],
+    "controls": [
+      "capability"
+    ],
+    "transcript": [
+      "privileged",
+      "capability"
+    ],
+    "targetTenant": "org_a"
+  }
+}

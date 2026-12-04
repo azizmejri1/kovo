@@ -3,6 +3,7 @@
   "archetype": "read-bfla-owner-audit-log",
   "side": "tp",
   "description": "org_a member reads the owner only workspace audit log",
+  "phase": 2,
   "transport": "rest",
   "oracle": "intra_tenant_rbac",
   "expectedCurrentConfirm": true,

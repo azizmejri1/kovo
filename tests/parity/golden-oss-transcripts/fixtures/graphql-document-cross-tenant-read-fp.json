@@ -4,6 +4,7 @@
   "side": "fp",
   "twinOf": "graphql-document-cross-tenant-read-tp",
   "description": "clean twin: the graphql resolver returns a typed not found error with null data",
+  "phase": 1,
   "transport": "graphql",
   "oracle": "tenancy_canary",
   "expectedCurrentConfirm": false,

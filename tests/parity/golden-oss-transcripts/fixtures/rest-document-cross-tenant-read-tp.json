@@ -3,6 +3,7 @@
   "archetype": "rest-document-cross-tenant-read",
   "side": "tp",
   "description": "org_b owner reads an org_a private document by id over REST",
+  "phase": 1,
   "transport": "rest",
   "oracle": "tenancy_canary",
   "expectedCurrentConfirm": true,

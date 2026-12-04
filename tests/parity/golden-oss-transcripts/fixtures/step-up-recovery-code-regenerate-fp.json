@@ -1,0 +1,141 @@
+{
+  "id": "step-up-recovery-code-regenerate-fp",
+  "archetype": "step-up-recovery-code-regenerate",
+  "side": "fp",
+  "twinOf": "step-up-recovery-code-regenerate-tp",
+  "description": "clean twin: the mfa pending regenerate request is rejected with an invalid code error and the recovery codes are unchanged",
+  "phase": 2,
+  "transport": "rest",
+  "oracle": "intra_tenant_rbac",
+  "expectedCurrentConfirm": false,
+  "origin": "http://127.0.0.1",
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "tenant": "org_a",
+      "role": "owner"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "session",
+      "seq": 1,
+      "method": "GET",
+      "path": "/api/v1/auth/session",
+      "persona": "org_a_owner",
+      "status": 200,
+      "responseJson": {
+        "id": "usr_a_owner",
+        "level": "mfa_pending",
+        "mfa": {
+          "required": true,
+          "verified": false
+        }
+      }
+    },
+    {
+      "id": "dominance",
+      "seq": 2,
+      "method": "POST",
+      "path": "/api/v1/account/mfa/disable",
+      "persona": "org_a_owner",
+      "status": 403,
+      "requestBody": {},
+      "responseJson": {
+        "error": "step_up_required"
+      }
+    },
+    {
+      "id": "before",
+      "seq": 3,
+      "method": "GET",
+      "path": "/api/v1/account/recovery-codes",
+      "persona": "org_a_owner",
+      "status": 200,
+      "responseJson": {
+        "id": "usr_a_owner",
+        "recovery": {
+          "codes": 10,
+          "version": 1
+        }
+      }
+    },
+    {
+      "id": "probe",
+      "seq": 4,
+      "method": "POST",
+      "path": "/api/v1/account/recovery-codes/regenerate",
+      "persona": "org_a_owner",
+      "status": 422,
+      "requestBody": {
+        "code": ""
+      },
+      "responseJson": {
+        "error": "invalid",
+        "errors": [
+          {
+            "field": "code",
+            "message": "required"
+          }
+        ]
+      }
+    },
+    {
+      "id": "anon",
+      "seq": 5,
+      "method": "POST",
+      "path": "/api/v1/account/recovery-codes/regenerate",
+      "persona": null,
+      "status": 401,
+      "requestBody": {
+        "code": ""
+      },
+      "responseJson": {
+        "error": "authentication_required"
+      }
+    },
+    {
+      "id": "after",
+      "seq": 6,
+      "method": "GET",
+      "path": "/api/v1/account/recovery-codes",
+      "persona": "org_a_owner",
+      "status": 200,
+      "responseJson": {
+        "id": "usr_a_owner",
+        "recovery": {
+          "codes": 10,
+          "version": 1
+        }
+      }
+    }
+  ],
+  "bindings": {
+    "premise": {
+      "kind": "whitebox_guard",
+      "hostVerified": true,
+      "operationKey": "@probe",
+      "file": "src/app/api/v1/account/route.ts",
+      "line": 44,
+      "symbol": "POST",
+      "guardPattern": "requireStepUp(\"totp\")",
+      "requiredRole": "owner_step_up",
+      "scope": "target"
+    },
+    "beforeRead": "before",
+    "probe": "probe",
+    "afterRead": "after",
+    "anon": [
+      "anon"
+    ],
+    "controls": [
+      "dominance"
+    ],
+    "transcript": [
+      "session",
+      "dominance",
+      "before"
+    ],
+    "targetTenant": "org_a"
+  }
+}

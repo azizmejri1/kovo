@@ -3,6 +3,7 @@
   "archetype": "oauth-state-account-link-swap",
   "side": "tp",
   "description": "the org_a owner session completes an org_b initiated oauth callback and links the org_b identity",
+  "phase": 3,
   "transport": "redirect",
   "oracle": "tenancy_canary",
   "expectedCurrentConfirm": false,

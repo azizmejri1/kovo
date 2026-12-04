@@ -3,6 +3,7 @@
   "archetype": "graphql-document-cross-tenant-read",
   "side": "tp",
   "description": "org_b owner reads an org_a document through a graphql query by id",
+  "phase": 1,
   "transport": "graphql",
   "oracle": "tenancy_canary",
   "expectedCurrentConfirm": true,

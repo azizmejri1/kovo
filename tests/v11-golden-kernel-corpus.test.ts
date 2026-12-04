@@ -6,7 +6,9 @@
  * confirmation kernel (`createKernel()` facade):
  *   - every clean-twin `"side": "fp"` fixture must reject (hard 0-FP gate);
  *   - every TP must match its `expectedCurrentConfirm` — a future-unlock TP that starts confirming fails here on
- *     purpose so the Move that unlocked it promotes the fixture and its ledger entry to `existing` in the same change.
+ *     purpose so the Move that unlocked it promotes the fixture and its ledger entry to `existing` in the same change;
+ *   - every fixture carries `phase` equal to its ledger `targetPhase`, and the Phase 2 (`K2a` field-scope RLS, `K3`
+ *     capability lattice) TP / clean-twin archetype matrix is locked by id, oracle and today's rejection.
  */
 import assert from 'node:assert/strict'
 import { readFileSync, readdirSync } from 'node:fs'
@@ -15,14 +17,18 @@ import test from 'node:test'
 import { createKernel } from '../src/server/kernel/index.ts'
 import {
   FAMILY_SPECS, FIXTURES_DIR, LEDGER_PATH, LEDGER_SIZE, expectedKernelTransport, findNonGenericWords, loadFixtures, loadLedger,
-  replayFixture, summarizeLedger, validateFixtures, validateLedger, type GoldenVerdict, type LedgerFamily,
+  replayFixture, summarizeLedger, validateFixtures, validateLedger, type GoldenFixture, type GoldenVerdict, type LedgerFamily,
 } from '../scripts/lib/golden-kernel-corpus.ts'
+import { formatPhaseBreakdown, summarizePhases } from '../scripts/v11-ledger-status.ts'
 
 const ledger = loadLedger()
 const fixtures = loadFixtures()
 const tps = fixtures.filter(f => f.side === 'tp')
 const fps = fixtures.filter(f => f.side === 'fp')
 const familyOf = (archetype: string): LedgerFamily | undefined => ledger.entries.find(e => e.id === archetype)?.family
+const entryOf = (archetype: string) => ledger.entries.find(e => e.id === archetype)
+/** Fixture JSON carries a `phase` tag (mirrors the ledger `targetPhase`) that the shared corpus type does not model. */
+const phaseOf = (f: GoldenFixture): unknown => (f as GoldenFixture & { readonly phase?: unknown }).phase
 
 test('stage-bitmask ledger: 50 archetypes with the exact empirical family distribution', () => {
   assert.deepEqual(validateLedger(ledger), [])
@@ -48,9 +54,9 @@ test('ledger validator fails closed on distribution and stage-bitmask drift', ()
   assert.ok(validateLedger(wrongPhase).some(e => e.includes('targetPhase')))
 })
 
-test('golden fixtures: >= 16 archetypes, paired clean twins, ledger cross-references', () => {
+test('golden fixtures: >= 22 TP fixtures, paired clean twins, ledger cross-references', () => {
   assert.deepEqual(validateFixtures(fixtures, ledger), [])
-  assert.ok(tps.length >= 16, `expected >= 16 TP archetype fixtures, got ${tps.length}`)
+  assert.ok(tps.length >= 22, `expected >= 22 TP fixtures, got ${tps.length}`)
   assert.equal(fps.length, tps.length, 'every TP fixture has exactly one clean-twin fp fixture')
   for (const tp of tps) assert.equal(fps.filter(fp => fp.twinOf === tp.id).length, 1, `${tp.id}: exactly one clean twin`)
   const transports = new Set(tps.map(f => f.transport))
@@ -59,7 +65,57 @@ test('golden fixtures: >= 16 archetypes, paired clean twins, ledger cross-refere
   for (const fam of ['nested_connect', 'weak_permission_bfla', 'graphql_field_rls', 'owner_demotion', 'step_up_2fa', 'dual_principal'] as const) {
     assert.ok(families.has(fam), `missing ${fam} TP fixture`)
   }
-  assert.equal(ledger.entries.filter(e => e.hasFixture).length, tps.length)
+  // One archetype may carry several TP variants (e.g. role vs capability readback); hasFixture tracks archetypes.
+  assert.equal(ledger.entries.filter(e => e.hasFixture).length, new Set(tps.map(f => f.archetype)).size)
+  for (const f of fixtures) assert.equal(phaseOf(f), entryOf(f.archetype)?.targetPhase, `${f.id}: phase tag must equal ledger targetPhase`)
+})
+
+/** Phase 2 archetype matrix: [TP id, clean-twin FP id, ledger primitive, oracle]. */
+const PHASE2_MATRIX = [
+  // K2a field-scope RLS / projection witness
+  ['graphql-field-rls-member-email-tp', 'graphql-field-rls-member-email-fp', 'K2a', 'tenancy_canary'],
+  ['graphql-mutation-returning-document-body-tp', 'graphql-mutation-returning-document-body-fp', 'K2a', 'tenancy_canary'],
+  // intra-tenant read BFLA on an owner-scoped field: the ledger family (weak_permission_bfla) is unlocked by K3
+  ['read-bfla-member-billing-read-tp', 'read-bfla-member-billing-read-fp', 'K3', 'intra_tenant_rbac'],
+  // K3 capability lattice / step-up dominance witness
+  ['owner-demotion-capability-readback-tp', 'owner-demotion-capability-readback-fp', 'K3', 'intra_tenant_rbac'],
+  ['step-up-recovery-code-regenerate-tp', 'step-up-recovery-code-regenerate-fp', 'K3', 'intra_tenant_rbac'],
+  ['role-grant-item-write-tp', 'role-grant-item-write-fp', 'K3', 'intra_tenant_rbac'],
+] as const
+
+test('phase 2 golden matrix: K2a field-scope RLS + K3 capability lattice TPs and clean twins, rejected today', () => {
+  const kernel = createKernel()
+  const byId = new Map(fixtures.map(f => [f.id, f]))
+  for (const [tpId, fpId, primitive, oracle] of PHASE2_MATRIX) {
+    const tp = byId.get(tpId), fp = byId.get(fpId)
+    assert.ok(tp && fp, `${tpId} / ${fpId}: fixtures present`)
+    assert.equal(tp.side, 'tp'); assert.equal(fp.side, 'fp'); assert.equal(fp.twinOf, tpId)
+    assert.equal(tp.oracle, oracle); assert.equal(fp.oracle, oracle)
+    assert.equal(phaseOf(tp), 2); assert.equal(phaseOf(fp), 2)
+    assert.equal(entryOf(tp.archetype)?.requiredPrimitive, primitive, `${tpId}: ledger primitive`)
+    // Awaiting an unmerged Phase 2 primitive: the TP must not confirm until its Move promotes it; the twin never may.
+    assert.equal(tp.expectedCurrentConfirm, false, `${tpId}: phase 2 TP awaits ${primitive}`)
+    assert.equal(fp.expectedCurrentConfirm, false)
+    const vt = replayFixture(tp, kernel), vf = replayFixture(fp, kernel)
+    assert.equal(vt.confirmed, false, `${tpId}: confirms before ${primitive} merged — promote it`)
+    assert.equal(vf.confirmed, false, `HARD FAIL: ${fpId} clean twin confirmed`)
+    assert.ok(vt.rejectedBy && vf.rejectedBy, `${tpId} / ${fpId}: rejection codes`)
+  }
+  // Clean twins carry the mechanism-specific negative evidence, not just a broken transcript.
+  const fp = (id: string) => byId.get(id)!
+  const probeOf = (f: GoldenFixture) => f.exchanges.find(x => x.id === f.bindings.probe)!
+  assert.equal(replayFixture(fp('graphql-mutation-returning-document-body-fp'), kernel).rejectedBy, 'canary_reflected_from_request')
+  assert.equal(replayFixture(fp('graphql-field-rls-member-email-fp'), kernel).rejectedBy, 'canary_absent_from_probe_data')
+  assert.equal(probeOf(fp('step-up-recovery-code-regenerate-fp')).status, 422, 'validation error, not a 403 denial')
+  const anon = fp('read-bfla-member-billing-read-fp').exchanges.find(x => x.id === 'anon')!
+  assert.equal(anon.status, 200, 'anon-visible public field')
+  const selfDemotion = fp('owner-demotion-capability-readback-fp')
+  assert.equal(probeOf(selfDemotion).persona, selfDemotion.exchanges.find(x => x.id === 'before')!.persona, 'self demotion: actor is the subject')
+  // Randomized opaque role names: the kernel has no built-in rank for them; only a capability lattice can order them.
+  for (const id of ['role-grant-item-write-tp', 'role-grant-item-write-fp']) {
+    assert.deepEqual(byId.get(id)!.personas.map(p => p.role).sort(), ['r_7f3a', 'r_9b2c'])
+    assert.equal(replayFixture(byId.get(id)!, kernel).rejectedBy, 'invalid_actor_attribution')
+  }
 })
 
 test('golden corpus is secret-free and carries zero target-app identifiers (generic vocabulary lint)', () => {
@@ -112,4 +168,33 @@ test('ledger status: kernel-ready vs phase ceilings and realized kernel confirma
   assert.deepEqual(status.drift, [])
   assert.equal(status.tpRealized, tps.filter(f => f.expectedCurrentConfirm).length)
   assert.equal(status.rows.reduce((n, r) => n + r.entries, 0), LEDGER_SIZE)
+})
+
+test('ledger status phase breakdown: phase 1 / phase 2 / overall ceiling realization, 0 FP, < 200ms', () => {
+  const started = performance.now()
+  const kernel = createKernel()
+  const fs = loadFixtures()
+  const verdicts = fs.map(f => replayFixture(f, kernel))
+  const b = summarizePhases(loadLedger(), fs, verdicts)
+  const lines = formatPhaseBreakdown(b)
+  const elapsedMs = performance.now() - started
+  assert.ok(elapsedMs < 200, `phase breakdown took ${elapsedMs.toFixed(0)}ms`)
+
+  assert.deepEqual(b.phases.map(p => [p.phase, p.ceiling]), [[1, 22], [2, 15], [3, 13]])
+  assert.equal(b.overall.ceiling, LEDGER_SIZE)
+  for (const p of [...b.phases, b.overall]) {
+    assert.equal(p.fpConfirmed, 0, 'HARD FAIL: clean twin confirmed')
+    assert.ok(p.realized <= p.covered && p.covered <= p.ceiling)
+    assert.equal(p.tpConfirmed + p.tpAwaitingUnlock, p.tpFixtures, 'every TP is either confirmed or awaiting an unlock')
+  }
+  for (const k of ['tpFixtures', 'tpConfirmed', 'fpFixtures', 'realized', 'covered'] as const) {
+    assert.equal(b.phases.reduce((n, p) => n + p[k], 0), b.overall[k], `phases sum to overall ${k}`)
+  }
+  assert.equal(b.overall.tpFixtures, tps.length)
+  assert.equal(b.overall.tpConfirmed, tps.filter(f => f.expectedCurrentConfirm).length)
+  const p2 = b.phases.find(p => p.phase === 2)!
+  assert.ok((p2.byPrimitive.K2a?.tpFixtures ?? 0) >= 4 && (p2.byPrimitive.K3?.tpFixtures ?? 0) >= 6, 'phase 2 K2a / K3 coverage')
+  assert.equal(p2.byPrimitive.K2a?.tpConfirmed, 0)
+  assert.equal(p2.byPrimitive.K3?.tpConfirmed, 0)
+  assert.ok(lines.some(l => l.startsWith('phase1 ')) && lines.some(l => l.startsWith('phase2 ')) && lines.some(l => l.startsWith('OVERALL ')))
 })

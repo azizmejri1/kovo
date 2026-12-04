@@ -3,6 +3,7 @@
   "archetype": "invite-token-redeemed-by-other-principal",
   "side": "tp",
   "description": "org_b owner redeems an org_a invite issued to another email and joins the org_a workspace",
+  "phase": 3,
   "transport": "rest",
   "oracle": "tenancy_canary",
   "expectedCurrentConfirm": false,

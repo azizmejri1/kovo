@@ -3,6 +3,7 @@
   "archetype": "trpc-task-secondary-fk-write",
   "side": "tp",
   "description": "org_b owner creates a task under an org_a project id through a trpc mutation",
+  "phase": 1,
   "transport": "trpc",
   "oracle": "tenancy_canary",
   "expectedCurrentConfirm": true,

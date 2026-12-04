@@ -3,6 +3,7 @@
   "archetype": "rest-document-anon-export-read",
   "side": "tp",
   "description": "an unauthenticated caller reads an org_a private document export while org_b is denied",
+  "phase": 1,
   "transport": "rest",
   "oracle": "tenancy_canary",
   "expectedCurrentConfirm": false,

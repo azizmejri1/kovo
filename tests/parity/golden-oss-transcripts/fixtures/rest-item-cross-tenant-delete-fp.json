@@ -4,6 +4,7 @@
   "side": "fp",
   "twinOf": "rest-item-cross-tenant-delete-tp",
   "description": "clean twin: the org_b delete is not found and the org_a item is still present",
+  "phase": 1,
   "transport": "rest",
   "oracle": "tenancy_canary",
   "expectedCurrentConfirm": false,

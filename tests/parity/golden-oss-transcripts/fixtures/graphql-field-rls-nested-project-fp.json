@@ -4,6 +4,7 @@
   "side": "fp",
   "twinOf": "graphql-field-rls-nested-project-tp",
   "description": "clean twin: the nested relation field is filtered by the caller org and resolves null",
+  "phase": 2,
   "transport": "graphql",
   "oracle": "tenancy_canary",
   "expectedCurrentConfirm": false,

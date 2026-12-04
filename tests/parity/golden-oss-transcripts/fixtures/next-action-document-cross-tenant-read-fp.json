@@ -4,6 +4,7 @@
   "side": "fp",
   "twinOf": "next-action-document-cross-tenant-read-tp",
   "description": "clean twin: the server action returns a forbidden error payload for the foreign id",
+  "phase": 1,
   "transport": "next-action",
   "oracle": "tenancy_canary",
   "expectedCurrentConfirm": false,

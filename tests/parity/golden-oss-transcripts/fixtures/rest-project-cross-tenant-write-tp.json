@@ -3,6 +3,7 @@
   "archetype": "rest-project-cross-tenant-write",
   "side": "tp",
   "description": "org_b owner renames an org_a project and the org_a owner readback shows the change",
+  "phase": 1,
   "transport": "rest",
   "oracle": "tenancy_canary",
   "expectedCurrentConfirm": true,

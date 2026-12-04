@@ -4,6 +4,7 @@
   "side": "fp",
   "twinOf": "graphql-project-cross-tenant-write-tp",
   "description": "clean twin: the graphql mutation returns a forbidden error and the owner readback is unchanged",
+  "phase": 1,
   "transport": "graphql",
   "oracle": "tenancy_canary",
   "expectedCurrentConfirm": false,

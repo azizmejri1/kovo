@@ -4,6 +4,7 @@
   "side": "fp",
   "twinOf": "rest-document-cross-tenant-read-tp",
   "description": "clean twin: the scoped route correctly denies the org_b read with not found",
+  "phase": 1,
   "transport": "rest",
   "oracle": "tenancy_canary",
   "expectedCurrentConfirm": false,

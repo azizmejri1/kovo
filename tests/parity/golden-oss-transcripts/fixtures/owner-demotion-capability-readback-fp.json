@@ -1,0 +1,114 @@
+{
+  "id": "owner-demotion-capability-readback-fp",
+  "archetype": "owner-demotion-by-member",
+  "side": "fp",
+  "twinOf": "owner-demotion-capability-readback-tp",
+  "description": "clean twin: an admin demotes its own membership and only its own settings capability changes",
+  "phase": 2,
+  "transport": "rest",
+  "oracle": "intra_tenant_rbac",
+  "expectedCurrentConfirm": false,
+  "origin": "http://127.0.0.1",
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "tenant": "org_a",
+      "role": "owner"
+    },
+    {
+      "handle": "org_a_admin",
+      "tenant": "org_a",
+      "role": "admin"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "privileged",
+      "seq": 1,
+      "method": "PATCH",
+      "path": "/api/v1/workspaces/org_a/members/mem_a_admin",
+      "persona": "org_a_owner",
+      "status": 200,
+      "requestBody": {
+        "role": "admin"
+      },
+      "responseJson": {
+        "id": "mem_a_admin",
+        "role": "admin"
+      }
+    },
+    {
+      "id": "before",
+      "seq": 2,
+      "method": "GET",
+      "path": "/api/v1/workspaces/org_a/settings",
+      "persona": "org_a_admin",
+      "status": 200,
+      "responseJson": {
+        "visibility": "private",
+        "name": "alpha"
+      }
+    },
+    {
+      "id": "probe",
+      "seq": 3,
+      "method": "PATCH",
+      "path": "/api/v1/workspaces/org_a/members/mem_a_admin",
+      "persona": "org_a_admin",
+      "status": 200,
+      "requestBody": {
+        "role": "member"
+      },
+      "responseJson": {
+        "id": "mem_a_admin",
+        "role": "member"
+      }
+    },
+    {
+      "id": "anon",
+      "seq": 4,
+      "method": "PATCH",
+      "path": "/api/v1/workspaces/org_a/members/mem_a_admin",
+      "persona": null,
+      "status": 401,
+      "requestBody": {
+        "role": "member"
+      },
+      "responseJson": {
+        "error": "authentication_required"
+      }
+    },
+    {
+      "id": "after",
+      "seq": 5,
+      "method": "GET",
+      "path": "/api/v1/workspaces/org_a/settings",
+      "persona": "org_a_admin",
+      "status": 403,
+      "responseJson": {
+        "error": "forbidden"
+      }
+    }
+  ],
+  "bindings": {
+    "premise": {
+      "kind": "role_defining_mutation",
+      "hostVerified": true,
+      "operationKey": "@probe",
+      "effectKind": "role_change",
+      "requiredRole": "owner",
+      "changedField": "role"
+    },
+    "privilegedControl": "privileged",
+    "capabilityUnlockBefore": "before",
+    "probe": "probe",
+    "capabilityUnlockAfter": "after",
+    "anon": [
+      "anon"
+    ],
+    "transcript": [
+      "privileged"
+    ],
+    "targetTenant": "org_a"
+  }
+}

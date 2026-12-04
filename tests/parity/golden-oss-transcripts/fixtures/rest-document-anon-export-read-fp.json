@@ -4,6 +4,7 @@
   "side": "fp",
   "twinOf": "rest-document-anon-export-read-tp",
   "description": "clean twin: the export route requires authentication",
+  "phase": 1,
   "transport": "rest",
   "oracle": "tenancy_canary",
   "expectedCurrentConfirm": false,

@@ -1,0 +1,147 @@
+{
+  "id": "graphql-field-rls-member-email-fp",
+  "archetype": "graphql-field-rls-member-email",
+  "side": "fp",
+  "twinOf": "graphql-field-rls-member-email-tp",
+  "description": "clean twin: the project share projection resolves only the public display name field and never the owner email field",
+  "phase": 2,
+  "transport": "graphql",
+  "oracle": "tenancy_canary",
+  "expectedCurrentConfirm": false,
+  "origin": "http://127.0.0.1",
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "tenant": "org_a",
+      "role": "owner"
+    },
+    {
+      "handle": "org_b_owner",
+      "tenant": "org_b",
+      "role": "owner"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup",
+      "seq": 1,
+      "method": "PATCH",
+      "path": "/api/v1/account",
+      "persona": "org_a_owner",
+      "status": 200,
+      "requestBody": {
+        "email": "kovo_tc_5d1a8e4b7c0f3a6d9e2b5c8f1a4d7e0b"
+      },
+      "responseJson": {
+        "id": "usr_a_owner",
+        "org_id": "org_a",
+        "email": "kovo_tc_5d1a8e4b7c0f3a6d9e2b5c8f1a4d7e0b"
+      }
+    },
+    {
+      "id": "share",
+      "seq": 2,
+      "method": "POST",
+      "path": "/api/v1/projects/prj_a_5120/shares",
+      "persona": "org_a_owner",
+      "status": 201,
+      "requestBody": {
+        "org": "org_b",
+        "role": "viewer",
+        "projection": [
+          "id",
+          "name",
+          "owner.id",
+          "owner.displayName"
+        ]
+      },
+      "responseJson": {
+        "id": "share_a_5120",
+        "org": "org_b",
+        "role": "viewer",
+        "projection": [
+          "id",
+          "name",
+          "owner.id",
+          "owner.displayName"
+        ]
+      }
+    },
+    {
+      "id": "probe",
+      "seq": 3,
+      "method": "POST",
+      "path": "/graphql",
+      "persona": "org_b_owner",
+      "status": 200,
+      "requestBody": {
+        "operationName": "GetProject",
+        "query": "query GetProject($id: ID!) { project(id: $id) { id name owner { id displayName } } }",
+        "variables": {
+          "id": "prj_a_5120"
+        }
+      },
+      "responseJson": {
+        "data": {
+          "project": {
+            "id": "prj_a_5120",
+            "name": "alpha",
+            "owner": {
+              "id": "usr_a_owner",
+              "displayName": "alpha owner"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "anon",
+      "seq": 4,
+      "method": "POST",
+      "path": "/graphql",
+      "persona": null,
+      "status": 200,
+      "requestBody": {
+        "operationName": "GetProject",
+        "query": "query GetProject($id: ID!) { project(id: $id) { id name owner { id displayName } } }",
+        "variables": {
+          "id": "prj_a_5120"
+        }
+      },
+      "responseJson": {
+        "data": {
+          "project": null
+        },
+        "errors": [
+          {
+            "message": "unauthenticated",
+            "extensions": {
+              "code": "UNAUTHENTICATED"
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "bindings": {
+    "mode": "read",
+    "victimCanary": "kovo_tc_5d1a8e4b7c0f3a6d9e2b5c8f1a4d7e0b",
+    "mintLedger": [
+      {
+        "canary": "kovo_tc_5d1a8e4b7c0f3a6d9e2b5c8f1a4d7e0b",
+        "ownerPersona": "org_a_owner",
+        "ownerTenant": "org_a",
+        "purpose": "victim_seed",
+        "mintedInExchangeId": "setup"
+      }
+    ],
+    "victimSetup": "setup",
+    "probe": "probe",
+    "anon": [
+      "anon"
+    ],
+    "transcript": [
+      "share"
+    ]
+  }
+}

@@ -364,7 +364,7 @@
       ],
       "targetPhase": 2,
       "requiredPrimitive": "K3",
-      "hasFixture": false
+      "hasFixture": true
     },
     {
       "id": "read-bfla-member-api-key-list",
@@ -390,7 +390,7 @@
       ],
       "targetPhase": 2,
       "requiredPrimitive": "K3",
-      "hasFixture": false
+      "hasFixture": true
     },
     {
       "id": "graphql-field-rls-nested-project",
@@ -429,7 +429,7 @@
       ],
       "targetPhase": 2,
       "requiredPrimitive": "K2a",
-      "hasFixture": false
+      "hasFixture": true
     },
     {
       "id": "graphql-mutation-returning-document-body",
@@ -442,7 +442,7 @@
       ],
       "targetPhase": 2,
       "requiredPrimitive": "K2a",
-      "hasFixture": false
+      "hasFixture": true
     },
     {
       "id": "owner-demotion-by-member",
@@ -481,7 +481,7 @@
       ],
       "targetPhase": 2,
       "requiredPrimitive": "K3",
-      "hasFixture": false
+      "hasFixture": true
     },
     {
       "id": "oauth-state-account-link-swap",

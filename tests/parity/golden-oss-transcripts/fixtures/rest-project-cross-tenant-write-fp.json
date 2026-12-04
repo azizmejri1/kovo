@@ -4,6 +4,7 @@
   "side": "fp",
   "twinOf": "rest-project-cross-tenant-write-tp",
   "description": "clean twin: the org_b write is forbidden and the readback is unchanged",
+  "phase": 1,
   "transport": "rest",
   "oracle": "tenancy_canary",
   "expectedCurrentConfirm": false,

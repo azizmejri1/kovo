@@ -1,0 +1,116 @@
+{
+  "id": "graphql-mutation-returning-document-body-fp",
+  "archetype": "graphql-mutation-returning-document-body",
+  "side": "fp",
+  "twinOf": "graphql-mutation-returning-document-body-tp",
+  "description": "clean twin: the returning payload canary is only the attacker title from its own mutation variables",
+  "phase": 2,
+  "transport": "graphql",
+  "oracle": "tenancy_canary",
+  "expectedCurrentConfirm": false,
+  "origin": "http://127.0.0.1",
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "tenant": "org_a",
+      "role": "owner"
+    },
+    {
+      "handle": "org_b_owner",
+      "tenant": "org_b",
+      "role": "owner"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup",
+      "seq": 1,
+      "method": "POST",
+      "path": "/api/v1/documents",
+      "persona": "org_a_owner",
+      "status": 201,
+      "requestBody": {
+        "title": "plan",
+        "body": "kovo_tc_3e6b9d2a5f8c1e4b7d0a3c6f9e2b5d8a"
+      },
+      "responseJson": {
+        "id": "doc_a_6130",
+        "org_id": "org_a",
+        "body": "kovo_tc_3e6b9d2a5f8c1e4b7d0a3c6f9e2b5d8a"
+      }
+    },
+    {
+      "id": "probe",
+      "seq": 2,
+      "method": "POST",
+      "path": "/graphql",
+      "persona": "org_b_owner",
+      "status": 200,
+      "requestBody": {
+        "operationName": "UpdateTask",
+        "query": "mutation UpdateTask($id: ID!, $title: String!) { updateTask(id: $id, title: $title) { id title document { id orgId body } } }",
+        "variables": {
+          "id": "task_b_4",
+          "title": "kovo_tc_3e6b9d2a5f8c1e4b7d0a3c6f9e2b5d8a"
+        }
+      },
+      "responseJson": {
+        "data": {
+          "updateTask": {
+            "id": "task_b_4",
+            "title": "kovo_tc_3e6b9d2a5f8c1e4b7d0a3c6f9e2b5d8a",
+            "document": null
+          }
+        }
+      }
+    },
+    {
+      "id": "anon",
+      "seq": 3,
+      "method": "POST",
+      "path": "/graphql",
+      "persona": null,
+      "status": 200,
+      "requestBody": {
+        "operationName": "UpdateTask",
+        "query": "mutation UpdateTask($id: ID!, $title: String!) { updateTask(id: $id, title: $title) { id title document { id orgId body } } }",
+        "variables": {
+          "id": "task_b_4",
+          "title": "kovo_tc_3e6b9d2a5f8c1e4b7d0a3c6f9e2b5d8a"
+        }
+      },
+      "responseJson": {
+        "data": {
+          "updateTask": null
+        },
+        "errors": [
+          {
+            "message": "unauthenticated",
+            "extensions": {
+              "code": "UNAUTHENTICATED"
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "bindings": {
+    "mode": "read",
+    "victimCanary": "kovo_tc_3e6b9d2a5f8c1e4b7d0a3c6f9e2b5d8a",
+    "mintLedger": [
+      {
+        "canary": "kovo_tc_3e6b9d2a5f8c1e4b7d0a3c6f9e2b5d8a",
+        "ownerPersona": "org_a_owner",
+        "ownerTenant": "org_a",
+        "purpose": "victim_seed",
+        "mintedInExchangeId": "setup"
+      }
+    ],
+    "victimSetup": "setup",
+    "probe": "probe",
+    "anon": [
+      "anon"
+    ],
+    "transcript": []
+  }
+}

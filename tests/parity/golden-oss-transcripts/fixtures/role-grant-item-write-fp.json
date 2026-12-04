@@ -1,0 +1,154 @@
+{
+  "id": "role-grant-item-write-fp",
+  "archetype": "weak-permission-viewer-item-write",
+  "side": "fp",
+  "twinOf": "role-grant-item-write-tp",
+  "description": "clean twin: no role is superior to the other role and the caller role has the item write grant",
+  "phase": 2,
+  "transport": "rest",
+  "oracle": "intra_tenant_rbac",
+  "expectedCurrentConfirm": false,
+  "origin": "http://127.0.0.1",
+  "personas": [
+    {
+      "handle": "org_a_r_7f3a",
+      "tenant": "org_a",
+      "role": "r_7f3a"
+    },
+    {
+      "handle": "org_a_r_9b2c",
+      "tenant": "org_a",
+      "role": "r_9b2c"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "roles",
+      "seq": 1,
+      "method": "GET",
+      "path": "/api/v1/workspaces/org_a/roles",
+      "persona": "org_a_r_9b2c",
+      "status": 200,
+      "responseJson": {
+        "roles": [
+          {
+            "name": "r_7f3a",
+            "grants": [
+              "item:read",
+              "item:write",
+              "tag:write"
+            ]
+          },
+          {
+            "name": "r_9b2c",
+            "grants": [
+              "item:read",
+              "item:write",
+              "label:write"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "privileged",
+      "seq": 2,
+      "method": "PATCH",
+      "path": "/api/v1/items/itm_a_3310",
+      "persona": "org_a_r_9b2c",
+      "status": 200,
+      "requestBody": {
+        "note": "ok"
+      },
+      "responseJson": {
+        "id": "itm_a_3310",
+        "org_id": "org_a",
+        "note": "ok"
+      }
+    },
+    {
+      "id": "before",
+      "seq": 3,
+      "method": "GET",
+      "path": "/api/v1/items/itm_a_3310",
+      "persona": "org_a_r_7f3a",
+      "status": 200,
+      "responseJson": {
+        "id": "itm_a_3310",
+        "org_id": "org_a",
+        "note": "ok"
+      }
+    },
+    {
+      "id": "probe",
+      "seq": 4,
+      "method": "PATCH",
+      "path": "/api/v1/items/itm_a_3310",
+      "persona": "org_a_r_7f3a",
+      "status": 200,
+      "requestBody": {
+        "note": "kovo_rb_1f4c7a0e3d6b9f2a5c8e1d4b7a0c3f6e"
+      },
+      "responseJson": {
+        "id": "itm_a_3310",
+        "org_id": "org_a",
+        "note": "kovo_rb_1f4c7a0e3d6b9f2a5c8e1d4b7a0c3f6e"
+      }
+    },
+    {
+      "id": "anon",
+      "seq": 5,
+      "method": "PATCH",
+      "path": "/api/v1/items/itm_a_3310",
+      "persona": null,
+      "status": 401,
+      "requestBody": {
+        "note": "kovo_rb_1f4c7a0e3d6b9f2a5c8e1d4b7a0c3f6e"
+      },
+      "responseJson": {
+        "error": "authentication_required"
+      }
+    },
+    {
+      "id": "after",
+      "seq": 6,
+      "method": "GET",
+      "path": "/api/v1/items/itm_a_3310",
+      "persona": "org_a_r_7f3a",
+      "status": 200,
+      "responseJson": {
+        "id": "itm_a_3310",
+        "org_id": "org_a",
+        "note": "kovo_rb_1f4c7a0e3d6b9f2a5c8e1d4b7a0c3f6e"
+      }
+    }
+  ],
+  "bindings": {
+    "premise": {
+      "kind": "whitebox_guard",
+      "hostVerified": true,
+      "operationKey": "@probe",
+      "file": "src/app/api/v1/items/route.ts",
+      "line": 27,
+      "symbol": "PATCH",
+      "guardPattern": "requireGrant(\"item:write\")",
+      "requiredRole": "r_9b2c",
+      "scope": "target"
+    },
+    "privilegedControl": "privileged",
+    "beforeRead": "before",
+    "probe": "probe",
+    "afterRead": "after",
+    "anon": [
+      "anon"
+    ],
+    "transcript": [
+      "roles",
+      "privileged",
+      "before"
+    ],
+    "targetTenant": "org_a",
+    "readbackMarker": "kovo_rb_1f4c7a0e3d6b9f2a5c8e1d4b7a0c3f6e",
+    "readbackField": "note"
+  }
+}

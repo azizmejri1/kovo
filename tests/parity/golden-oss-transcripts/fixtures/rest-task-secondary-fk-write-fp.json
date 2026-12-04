@@ -4,6 +4,7 @@
   "side": "fp",
   "twinOf": "rest-task-secondary-fk-write-tp",
   "description": "clean twin: the server rejects the foreign team id and the readback has no new task",
+  "phase": 1,
   "transport": "rest",
   "oracle": "tenancy_canary",
   "expectedCurrentConfirm": false,

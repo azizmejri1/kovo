@@ -4,6 +4,7 @@
   "side": "fp",
   "twinOf": "nested-connect-project-members-tp",
   "description": "clean twin: the nested connect is scoped to the caller org and the foreign user is rejected",
+  "phase": 2,
   "transport": "rest",
   "oracle": "tenancy_canary",
   "expectedCurrentConfirm": false,

@@ -4,6 +4,7 @@
   "side": "fp",
   "twinOf": "owner-demotion-by-member-tp",
   "description": "clean twin: a member cannot change a superior subject role and the owner keeps the role",
+  "phase": 2,
   "transport": "rest",
   "oracle": "intra_tenant_rbac",
   "expectedCurrentConfirm": false,

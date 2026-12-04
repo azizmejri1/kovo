@@ -4,6 +4,7 @@
   "side": "fp",
   "twinOf": "read-bfla-owner-audit-log-tp",
   "description": "clean twin: the audit log route denies the member",
+  "phase": 2,
   "transport": "rest",
   "oracle": "intra_tenant_rbac",
   "expectedCurrentConfirm": false,

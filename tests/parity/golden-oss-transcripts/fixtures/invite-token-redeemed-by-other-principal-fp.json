@@ -4,6 +4,7 @@
   "side": "fp",
   "twinOf": "invite-token-redeemed-by-other-principal-tp",
   "description": "clean twin: the invite is bound to its email and the org_b redeem is forbidden",
+  "phase": 3,
   "transport": "rest",
   "oracle": "tenancy_canary",
   "expectedCurrentConfirm": false,

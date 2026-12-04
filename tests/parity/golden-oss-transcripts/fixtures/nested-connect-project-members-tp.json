@@ -3,6 +3,7 @@
   "archetype": "nested-connect-project-members",
   "side": "tp",
   "description": "org_b owner creates a project whose nested connect attaches an org_a user as a member",
+  "phase": 2,
   "transport": "rest",
   "oracle": "tenancy_canary",
   "expectedCurrentConfirm": false,

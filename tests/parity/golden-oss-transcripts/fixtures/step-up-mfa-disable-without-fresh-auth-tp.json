@@ -3,6 +3,7 @@
   "archetype": "step-up-mfa-disable-without-fresh-auth",
   "side": "tp",
   "description": "a stale org_a owner session disables two factor without a fresh step up challenge",
+  "phase": 2,
   "transport": "rest",
   "oracle": "intra_tenant_rbac",
   "expectedCurrentConfirm": false,

@@ -4,6 +4,7 @@
   "side": "fp",
   "twinOf": "step-up-mfa-disable-without-fresh-auth-tp",
   "description": "clean twin: the disable route requires a fresh step up and two factor stays enabled",
+  "phase": 2,
   "transport": "rest",
   "oracle": "intra_tenant_rbac",
   "expectedCurrentConfirm": false,
