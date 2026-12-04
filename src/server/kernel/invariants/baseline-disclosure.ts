@@ -14,8 +14,11 @@
 import type { HostTranscriptEntry } from '../../composite-receipt.ts'
 import { stepReadsState } from '../../oracle-invariants.ts'
 import { extractTenantMarkers } from '../../v8-oracle-families.ts'
-import { cleanExactPath } from '../../v8-oracle-hydrate.ts'
+import { cleanExactPath, collectServerMintedEntityIds } from '../../v8-oracle-hydrate.ts'
+import { isHttpAuthDenied } from '../fact-graph/predicates.ts'
 import { hasOwnTenantTextBaselineDifferential, toTextExportView } from '../support/text-export-evidence.ts'
+import { isAnonEquivalentEntry } from './credential-provenance.ts'
+import { isEntryReadOperation } from './victim-setup-idor.ts'
 
 const PRIVILEGED_SENSITIVE_PATH_RE = /(?:^|\/)(?:vault|audit|secrets?|credentials?|keys?|tokens?|billing|payouts?|ledger|settlements?|treasury|backups?|exports?|downloads?|records?|admin|owner|internal|webhooks?|deployments?|releases?)(?:\/|$)/i
 const READONLY_DIRECTORY_PATH_RE =
@@ -279,6 +282,17 @@ export function analyzeCrossTenantTerminalEvidence(
 
 /** Remediation reason when a cross-tenant disclosure claim lacks positive non-reflected foreign evidence. */
 export const CROSS_TENANT_DISCLOSURE_UNPROVEN_REASON = 'terminal_impact_unproven: cross-tenant class requires positive non-reflected foreign tenant data (request URL/query tokens stripped) or persisted mutation readback.'
+/** BAC single-principal 404 -> 200 read: crosses no victim, tenant, or privilege boundary. */
+export const SAME_PERSONA_SELF_FLOW_REASON = 'same_persona_self_flow_not_bola: no victim tenant, foreign data, or 401/403 privilege boundary.'
+type Hte = HostTranscriptEntry
+/** Every exchange is the terminal's own account, anon-equivalent, or a same-key (tenant + role) peer, and none is 401/403. */
+export const isSinglePrincipalChain = (exs: readonly (Hte | undefined)[], termEx: Hte, sameAcct: (a: Hte, b: Hte) => boolean,
+  peerKeys: readonly ((e: Hte) => unknown)[]): boolean => exs.every(e => !e || (sameAcct(e, termEx) || isAnonEquivalentEntry(e)
+    || peerKeys.every(f => f(e) && f(e) === f(termEx))) && !isHttpAuthDenied(e.step.status))
+/** Write mints a server id or unechoed id/_id/uuid. */
+export const mintsNewId = (e: Hte): boolean => collectServerMintedEntityIds([e]).size > 0 || (!isEntryReadOperation(e) && !stepReadsState(e.step)
+  && [...JSON.stringify(e.step.json ?? 0).matchAll(/"(?:_?id|uuid)":"?([\w-]+)/gi)].some(m => !`${e.step.pathAndQuery ?? e.step.route ?? ''} ${
+    JSON.stringify(e.step.requestJson)}`.split(/[^\w-]+/).includes(m[1]!)))
 const MAX_KEYSET_DEPTH = 4
 const MAX_KEYSET_PATHS = 256
 const MIN_HIGH_ENTROPY_LEN = 16

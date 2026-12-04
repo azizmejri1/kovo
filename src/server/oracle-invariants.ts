@@ -648,9 +648,7 @@ function isCreateShapedProbe(step: ImpactStep): boolean {
 
 
 
-// ---------------------------------------------------------------------------
-// Impact classification (title / category / CWE descriptors only)
-// ---------------------------------------------------------------------------
+// --- Impact classification (title / category / CWE descriptors only) ---
 
 const CSRF_RE = /\bcsrf\b|cross[- ]site\s+request\s+forgery|CWE-352/i
 const MASS_ASSIGN_RE = /mass[- ]?assign|over[- ]?post|CWE-915/i
@@ -750,9 +748,7 @@ export function classifyImpactDescriptor(parts: {
   return 'other'
 }
 
-// ---------------------------------------------------------------------------
-// Field-level persistence
-// ---------------------------------------------------------------------------
+// --- Field-level persistence ---
 
 const PROTECTED_FIELD_RE = /^(?:[a-z0-9]+[_-])*(?:tenant(?:_?id)?|owner(?:_?id)?|role|roles|permissions?|privileges?|is_?admin|admin|is_?owner|price(?:_?cents)?|amount(?:_?cents)?|seat_?limit|seat_?count|seats?|seats_used|credits?|balance|plan(?:_?id)?|tier|visibility|private|shared|secret|api_?key|access_?token|email|password|hash|store|scope|acting(?:_?as)?|account(?:_?id)?|org(?:anization)?(?:_?id)?|identity|impersonat\w*)$/i
 /**
@@ -1017,9 +1013,7 @@ export function collectCatalogPrices(steps: readonly ImpactStep[]): number[] {
   return [...prices]
 }
 
-// ---------------------------------------------------------------------------
-// Readback / persistence discovery
-// ---------------------------------------------------------------------------
+// --- Readback / persistence discovery ---
 
 function step_isCleanRead(after: ImpactStep, probe: ImpactStep): boolean {
   return isReadMethod(after.method) && after.id !== probe.id && (after.arm === 'control' || after.actor.handle !== probe.actor.handle)
@@ -1252,9 +1246,7 @@ export function findVictimDisclosedFingerprints(args: {
   return matched
 }
 
-// ---------------------------------------------------------------------------
-// Authorization / BFLA
-// ---------------------------------------------------------------------------
+// --- Authorization / BFLA ---
 
 export interface AuthorizationAssessment extends ImpactAssessment {
   evidence: {
@@ -1967,9 +1959,7 @@ export function assessReadDisclosure(args: {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Mass assignment
-// ---------------------------------------------------------------------------
+// --- Mass assignment ---
 
 export interface MassAssignmentAssessment extends ImpactAssessment {
   evidence: { injected: string[]; persisted: string[]; protectedFields: string[]; catalogSuppressed: string[] }
@@ -2073,9 +2063,7 @@ export function assessMassAssignmentImpact(input: ImpactInput): MassAssignmentAs
   }
 }
 
-// ---------------------------------------------------------------------------
-// Business logic / workflow integrity
-// ---------------------------------------------------------------------------
+// --- Business logic / workflow integrity ---
 
 export interface BusinessLogicAssessment extends ImpactAssessment {
   evidence: {
@@ -3290,9 +3278,7 @@ export function assessBusinessLogicImpact(input: ImpactInput): BusinessLogicAsse
   }
 }
 
-// ---------------------------------------------------------------------------
-// Boolean differential — delegated to src/server/proof-kernel/boolean-differential.ts (R3-17)
-// ---------------------------------------------------------------------------
+// --- Boolean differential — delegated to src/server/proof-kernel/boolean-differential.ts (R3-17) ---
 
 /** Evaluate explicit boolean predicate truth via `proof-kernel/boolean-differential.ts` (`R3-17`). */
 export function booleanPredicateTruth(raw: string | null): boolean | null {
@@ -3307,9 +3293,7 @@ export function booleanPredicateTruth(raw: string | null): boolean | null {
   return null
 }
 
-// ---------------------------------------------------------------------------
-// Injection family (SQL/NoSQL/template/command/XXE/traversal)
-// ---------------------------------------------------------------------------
+// --- Injection family (SQL/NoSQL/template/command/XXE/traversal) ---
 
 export type InjectionFamily = 'sqli' | 'nosqli' | 'ssti' | 'cmdi' | 'xxe' | 'traversal' | 'injection'
 
@@ -3785,9 +3769,7 @@ export function assessInjectionImpact(input: ImpactInput): ImpactAssessment {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Markup / script execution (`R2-C-5`)
-// ---------------------------------------------------------------------------
+// --- Markup / script execution (`R2-C-5`) ---
 
 export interface MarkupAssessment extends ImpactAssessment {
   evidence: {
@@ -4083,9 +4065,7 @@ export function assessMarkupImpact(input: ImpactInput): MarkupAssessment {
   }
 }
 
-// ---------------------------------------------------------------------------
-// CSRF
-// ---------------------------------------------------------------------------
+// --- CSRF ---
 
 export interface CsrfAssessment extends ImpactAssessment {
   evidence: { ambient: AmbientAuth; sameSite: string | null; crossSite: boolean; persisted: boolean; oracleDeclared: boolean }
@@ -4151,9 +4131,7 @@ export function assessCsrfImpact(input: ImpactInput & { targetOrigin?: string | 
   return { required: true, satisfied: true, reason: `Cross-site form POST carried the ambient SameSite=${labels.sameSite ?? 'unspecified'} cookie, the csrf_state_change oracle is declared, and ${persistence.reason}.`, evidence: labels }
 }
 
-// ---------------------------------------------------------------------------
-// Dispatcher
-// ---------------------------------------------------------------------------
+// --- Dispatcher ---
 
 export function assessImpactEvidence(input: ImpactInput): ImpactAssessment {
   switch (input.impactClass) {
@@ -4218,9 +4196,7 @@ export function knownOracleEvent(event: string): boolean {
   ].includes(event)
 }
 
-// ---------------------------------------------------------------------------
-// Universal boundary control (default-deny)
-// ---------------------------------------------------------------------------
+// --- Universal boundary control (default-deny) ---
 
 /**
  * Authentication/identity claims describe a gate being circumvented. A 2xx from a request that was
@@ -4708,9 +4684,7 @@ function assessBoundaryForClass(input: BoundaryInput, boundaryClass: BoundaryCla
   }
 }
 
-// ---------------------------------------------------------------------------
-// v8 Extended Oracle Invariant Families (unified re-exports)
-// ---------------------------------------------------------------------------
+// --- v8 Extended Oracle Invariant Families (unified re-exports) ---
 
 export {
   evaluateV8OracleFamily,
