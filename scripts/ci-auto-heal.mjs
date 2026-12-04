@@ -320,7 +320,7 @@ function collectSuspects(exec, root, headSha, lastGreenSha) {
   })
 }
 
-const VERDICT_FLIP_RE = /verdict[- ]flip/i
+export const VERDICT_FLIP_RE = /FAILED:\s*verdict[- ]flip|check-verdict-flip\b[^\n]*:\s*FAIL\b|verdict[- ]flip guard FAILED|(?:missing|without an?)\s+"?Verdict-flip\b[^\n]*trailer/
 
 /** Bounded tail scan of merge-stream's own log for a verdict-flip rejection (never surfaced). */
 function logMentionsVerdictFlip(logPath) {
