@@ -197,6 +197,7 @@
       "beforeExchangeId": "baseline_bal",
       "afterExchangeId": "post_bal",
       "controlExchangeIds": [
+        "burst_1",
         "serial_1",
         "serial_2"
       ]

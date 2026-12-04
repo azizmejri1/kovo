@@ -1135,6 +1135,8 @@ export class HostFactLog {
       secretMatches: fact.secretMatches && fact.secretMatches.length > 0 ? [...fact.secretMatches] : undefined,
       evidenceRole: evidenceRole || undefined,
       durationMs: fact.durationMs,
+      startedAt: fact.startedAt,
+      endedAt: fact.endedAt,
     })
   }
 

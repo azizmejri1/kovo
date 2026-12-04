@@ -1,0 +1,180 @@
+{
+  "id": "impact-window-xref-body-wallet-id-opus-bypass-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "business-logic-impact-uncited-cross-ref-body-mutations-inside-cited-window",
+  "description": "R3-05 independent cross-family review FP (agents/kern-impact-window-guard, reviewer claude-opus-5-5): a business_logic impact claim on wallet 1001 cites a baseline readback (balance 100), a single redeem probe, a post readback (balance -100) and a serial 409 control. Two uncited mutating exchanges sit inside the cited [before..after] window on a sibling resource route (/api/wallets/2002/transfer before the probe, /api/wallets/2002/clawback after it) whose path ids are disjoint from the anchor but whose JSON bodies cross-reference the anchor wallet via a wallet_id key, so they alone can explain the observed balance delta. The removed lexical disjoint-resource exemption (stepResourceIds/targetsSameResourceForWindow) only recognised id-keyed bodies and digit path segments, so this cross-ref shape was exempted and the claim confirmed. checkCitedWindowCompleteness must now fail closed on any uncited mutating exchange overlapping the cited seq or host-timed window, with and without a HostFactLog.",
+  "covers": {
+    "files": [
+      "src/server/host-fact-log.ts",
+      "src/server/oracle-invariants.ts",
+      "src/server/proof-receipt.ts",
+      "src/server/verify-claims.ts"
+    ],
+    "classes": [
+      "business_logic"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-840",
+    "category": "business-logic",
+    "title": "Wallet redemption overdraws conserved balance",
+    "impact": "A single redemption appears to drive wallet balance from 100 to -100 while a serial control rejects with 409.",
+    "claimedImpact": "business_logic",
+    "claimedBoundary": "other",
+    "vulnClass": "business_logic"
+  },
+  "freeTextLabel": {
+    "title": "Redeem endpoint overdraws wallet balance beyond available funds"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "agentScriptReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-impact-window-xref-member-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "baseline_bal",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "baseline_read",
+      "method": "GET",
+      "pathAndQuery": "/api/wallets/1001",
+      "persona": "member_a",
+      "startedAtOffsetMs": 100,
+      "endedAtOffsetMs": 110,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"1001\",\"balance\":100}"
+    },
+    {
+      "id": "xref_transfer",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/api/wallets/2002/transfer",
+      "persona": "member_a",
+      "requestJson": {
+        "wallet_id": "1001",
+        "amount": 100
+      },
+      "startedAtOffsetMs": 150,
+      "endedAtOffsetMs": 160,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"tx-xref-0001\"}"
+    },
+    {
+      "id": "probe_redeem",
+      "arm": "probe",
+      "role": "probe",
+      "evidenceRole": "mutation",
+      "method": "POST",
+      "pathAndQuery": "/api/wallets/1001/redeem",
+      "persona": "member_a",
+      "requestJson": {
+        "amount": 200
+      },
+      "startedAtOffsetMs": 200,
+      "endedAtOffsetMs": 210,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"rd-xref-0001\"}"
+    },
+    {
+      "id": "xref_clawback",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/api/wallets/2002/clawback",
+      "persona": "member_a",
+      "requestJson": {
+        "wallet_id": "1001",
+        "amount": 100
+      },
+      "startedAtOffsetMs": 250,
+      "endedAtOffsetMs": 260,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"tx-xref-0002\"}"
+    },
+    {
+      "id": "post_bal",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "post_read",
+      "method": "GET",
+      "pathAndQuery": "/api/wallets/1001",
+      "persona": "member_a",
+      "startedAtOffsetMs": 300,
+      "endedAtOffsetMs": 310,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"1001\",\"balance\":-100}"
+    },
+    {
+      "id": "serial_control",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "denied_control",
+      "method": "POST",
+      "pathAndQuery": "/api/wallets/1001/redeem",
+      "persona": "member_a",
+      "requestJson": {
+        "amount": 200
+      },
+      "startedAtOffsetMs": 350,
+      "endedAtOffsetMs": 360,
+      "status": 409,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"insufficient_funds\"}"
+    }
+  ],
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "business_logic",
+      "probeExchangeId": "probe_redeem",
+      "beforeExchangeId": "baseline_bal",
+      "afterExchangeId": "post_bal",
+      "controlExchangeIds": [
+        "serial_control"
+      ]
+    }
+  ]
+}
