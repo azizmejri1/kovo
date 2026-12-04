@@ -1,47 +1,33 @@
 /**
- * Council Option C Move 5 `flow-canary` oracle (pure, sync, fail-closed): a host-minted canary must flow victim seed
- * request bytes -> cross-tenant probe response bytes under attested custody. Byte-substring tests only (no codec/parse).
+ * `flow-canary` oracle (pure, sync, fail-closed): a host-minted canary must flow victim seed request bytes ->
+ * cross-tenant probe response bytes under attested custody. Byte-substring tests only; OOB tokens are HMAC-bound.
  */
+
+import { createHmac, timingSafeEqual } from 'node:crypto'
 
 /** `Uint8Array` (read as latin1) or text. */
 export type FlowBytes = string | Uint8Array
 
 export interface FlowCanaryMint {
-  readonly value: string
-  readonly purpose: string
-  readonly ownerPrincipalId: string
-  readonly ownerTenantId?: string
-  readonly seq: number
+  readonly value: string; readonly purpose: string; readonly ownerPrincipalId: string; readonly ownerTenantId?: string; readonly seq: number
 }
 
 /** Host-flagged share/grant (`target`: grantee, `public`/`*`, or `null` = unresolved). */
-export interface FlowCanaryShareGrant {
-  readonly target: string | null
-}
+export interface FlowCanaryShareGrant { readonly target: string | null }
 
 export interface FlowCanaryFact {
-  readonly exchangeId: string
-  readonly seq: number
-  readonly principalId: string
-  readonly tenantId: string | null
-  readonly isAnonymous?: boolean
-  readonly status: number
+  readonly exchangeId: string; readonly seq: number; readonly principalId: string; readonly tenantId: string | null
+  readonly isAnonymous?: boolean; readonly status: number
   /** `<METHOD> <path-and-query>` */
   readonly requestTarget: string
   /** Non-credential header bytes. */
   readonly requestHeaderBytes?: FlowBytes
-  readonly requestBytes: FlowBytes
-  readonly responseBytes: FlowBytes
-  readonly shareGrant?: FlowCanaryShareGrant
+  readonly requestBytes: FlowBytes; readonly responseBytes: FlowBytes; readonly shareGrant?: FlowCanaryShareGrant
 }
 
 export interface FlowCanaryInput {
-  readonly canary: string
-  readonly mintLedger: ReadonlyMap<string, FlowCanaryMint>
-  readonly factLog: readonly FlowCanaryFact[]
-  readonly seedExchangeId: string
-  readonly probeExchangeId: string
-  readonly anonControlExchangeId: string
+  readonly canary: string; readonly mintLedger: ReadonlyMap<string, FlowCanaryMint>; readonly factLog: readonly FlowCanaryFact[]
+  readonly seedExchangeId: string; readonly probeExchangeId: string; readonly anonControlExchangeId: string
 }
 
 export type FlowCanaryMissingFact = 'mint' | 'seed' | 'probe' | 'anon_control'
@@ -55,30 +41,18 @@ export type FlowCanaryReasonCode =
   | 'anon_window_tainted' | 'public_resource' | 'canary_predates_seed' | 'intervening_share_grant'
 
 export interface FlowCanaryVerdict {
-  readonly confirmed: boolean
-  readonly oracleId: 'flow_canary'
-  readonly reasonCode: FlowCanaryReasonCode
-  readonly missingFact: FlowCanaryMissingFact | null
-  readonly rejectedBy: FlowCanaryReasonCode | null
-  readonly reason: string
+  readonly confirmed: boolean; readonly oracleId: 'flow_canary'; readonly reasonCode: FlowCanaryReasonCode
+  readonly missingFact: FlowCanaryMissingFact | null; readonly rejectedBy: FlowCanaryReasonCode | null; readonly reason: string
   /** Veto witness on reject, probe on confirm. */
   readonly witnessExchangeId: string | null
 }
 
-const CANARY_RE = /^[A-Za-z0-9_-]{20,256}$/
-const MIN_DISTINCT_CHARS = 10
-const ECHO_WINDOW = 10
-const FACT_CEILING = 20_000
-const BYTES_CEILING = 8 * 1024 * 1024
+const CANARY_RE = /^[A-Za-z0-9_-]{20,256}$/, MIN_DISTINCT_CHARS = 10, ECHO_WINDOW = 10, FACT_CEILING = 20_000, BYTES_CEILING = 8 * 1024 * 1024
 const ANON_IDS: ReadonlySet<string> = new Set(['anon', 'anonymous'])
 const PUBLIC_TARGETS: ReadonlySet<string> = new Set(['public', '*', 'all', 'anyone', 'everyone', 'anon', 'anonymous', 'link'])
-const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
-const HEX = '0123456789abcdef'
-const PCT_RE = /%([0-9a-fA-F]{2})/g
-const UESC_RE = /\\u([0-9a-fA-F]{4})/g
-const XESC_RE = /\\x([0-9a-fA-F]{2})/g
-const ENT_HEX_RE = /&#x([0-9a-fA-F]{1,6});?/g
-const ENT_DEC_RE = /&#([0-9]{1,7});?/g
+const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/', HEX = '0123456789abcdef'
+const PCT_RE = /%([0-9a-fA-F]{2})/g, UESC_RE = /\\u([0-9a-fA-F]{4})/g, XESC_RE = /\\x([0-9a-fA-F]{2})/g
+const ENT_HEX_RE = /&#x([0-9a-fA-F]{1,6});?/g, ENT_DEC_RE = /&#([0-9]{1,7});?/g
 
 const norm = (s: unknown): string => (typeof s === 'string' ? s.trim().toLowerCase() : '')
 const isAnon = (f: FlowCanaryFact): boolean => f.isAnonymous === true || ANON_IDS.has(norm(f.principalId))
@@ -91,17 +65,13 @@ function bin(b: unknown): string | null {
   return s
 }
 
-const cp = (h: string, radix: number): string => {
-  const n = parseInt(h, radix)
-  return n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : ''
-}
+const cp = (h: string, radix: number): string => { const n = parseInt(h, radix); return n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : '' }
+const hx = (_m: string, h: string): string => cp(h, 16)
 /** Percent / `\u` / `\x` / HTML-entity decode, 3 rounds. */
 function decoded(s: string): string {
   let cur = s
   for (let i = 0; i < 3; i++) {
-    const next = cur.replace(PCT_RE, (_m, h: string) => cp(h, 16)).replace(UESC_RE, (_m, h: string) => cp(h, 16))
-      .replace(XESC_RE, (_m, h: string) => cp(h, 16)).replace(ENT_HEX_RE, (_m, h: string) => cp(h, 16))
-      .replace(ENT_DEC_RE, (_m, h: string) => cp(h, 10))
+    const next = cur.replace(PCT_RE, hx).replace(UESC_RE, hx).replace(XESC_RE, hx).replace(ENT_HEX_RE, hx).replace(ENT_DEC_RE, (_m, h: string) => cp(h, 10))
     if (next === cur) break
     cur = next
   }
@@ -154,25 +124,20 @@ interface Rec { readonly f: FlowCanaryFact; readonly req: string; readonly res: 
 
 function verdict(code: FlowCanaryReasonCode, reason: string, witness: string | null, missing: FlowCanaryMissingFact | null = null): FlowCanaryVerdict {
   const confirmed = code === 'confirmed'
-  return Object.freeze({
-    confirmed, oracleId: 'flow_canary' as const, reasonCode: code, missingFact: missing,
-    rejectedBy: confirmed ? null : code, reason, witnessExchangeId: witness,
-  })
+  return Object.freeze({ confirmed, oracleId: 'flow_canary' as const, reasonCode: code, missingFact: missing,
+    rejectedBy: confirmed ? null : code, reason, witnessExchangeId: witness })
 }
 
 function index(log: unknown): Map<string, Rec> | FlowCanaryVerdict {
   if (!Array.isArray(log)) return verdict('malformed_input', 'factLog must be an array', null)
   if (log.length > FACT_CEILING) return verdict('input_over_cap', `factLog exceeds ${FACT_CEILING} facts`, null)
-  const byId = new Map<string, Rec>()
-  const seqs = new Set<number>()
+  const byId = new Map<string, Rec>(), seqs = new Set<number>()
   for (const f of log as FlowCanaryFact[]) {
     const ok = f && typeof f === 'object' && typeof f.exchangeId === 'string' && f.exchangeId.length > 0 && Number.isSafeInteger(f.seq)
       && f.seq >= 0 && typeof f.principalId === 'string' && (f.tenantId == null || typeof f.tenantId === 'string')
       && Number.isInteger(f.status) && typeof f.requestTarget === 'string'
     if (!ok) return verdict('malformed_input', 'malformed factLog entry', null)
-    const body = bin(f.requestBytes)
-    const hdr = f.requestHeaderBytes === undefined ? '' : bin(f.requestHeaderBytes)
-    const res = bin(f.responseBytes)
+    const body = bin(f.requestBytes), hdr = f.requestHeaderBytes === undefined ? '' : bin(f.requestHeaderBytes), res = bin(f.responseBytes)
     if (body === null || hdr === null || res === null) return verdict('input_over_cap', 'bytes malformed or over cap', f.exchangeId)
     if (byId.has(f.exchangeId) || seqs.has(f.seq)) return verdict('duplicate_exchange', 'duplicate exchangeId or seq', f.exchangeId)
     byId.set(f.exchangeId, { f, req: `${f.requestTarget}\n${hdr}\n${body}`, res, body, hdr })
@@ -196,23 +161,16 @@ export function evaluateFlowCanary(input: FlowCanaryInput): FlowCanaryVerdict {
   }
   const idx = index(input.factLog)
   if (!(idx instanceof Map)) return idx
-  const seedR = idx.get(input.seedExchangeId)
-  const probeR = idx.get(input.probeExchangeId)
-  const anonR = idx.get(input.anonControlExchangeId)
+  const seedR = idx.get(input.seedExchangeId), probeR = idx.get(input.probeExchangeId), anonR = idx.get(input.anonControlExchangeId)
   if (!seedR) return verdict('exchange_missing', 'seed absent', null, 'seed')
   if (!probeR) return verdict('exchange_missing', 'probe absent', null, 'probe')
   if (!anonR) return verdict('exchange_missing', 'anon control absent', null, 'anon_control')
-  const seed = seedR.f
-  const probe = probeR.f
-  const anon = anonR.f
+  const seed = seedR.f, probe = probeR.f, anon = anonR.f
   if (seedR === probeR || seedR === anonR || probeR === anonR) return verdict('duplicate_exchange', 'seed/probe/anon must be distinct', probe.exchangeId)
   if (!(mint.seq < seed.seq && seed.seq < probe.seq && seed.seq < anon.seq)) {
     return verdict('seq_order', 'needs mint < seed < probe, seed < anon', probe.exchangeId)
   }
-  const owner = norm(mint.ownerPrincipalId)
-  const seedTenant = norm(seed.tenantId)
-  const probeTenant = norm(probe.tenantId)
-  const probePrincipal = norm(probe.principalId)
+  const owner = norm(mint.ownerPrincipalId), seedTenant = norm(seed.tenantId), probeTenant = norm(probe.tenantId), probePrincipal = norm(probe.principalId)
   if (!owner || owner === probePrincipal) return verdict('attacker_minted_canary', 'canary minted for the prober', probe.exchangeId)
   if (norm(seed.principalId) !== owner || (mint.ownerTenantId !== undefined && norm(mint.ownerTenantId) !== seedTenant)) {
     return verdict('seed_principal_mismatch', 'seed not sent by mint owner', seed.exchangeId)
@@ -228,27 +186,19 @@ export function evaluateFlowCanary(input: FlowCanaryInput): FlowCanaryVerdict {
   if (!probeR.res.includes(canary)) return verdict('probe_lacks_canary', 'probe response lacks canary', probe.exchangeId)
 
   const { full, windowed } = needles(canary)
-  if (carries(probeR.req, windowed)) {
-    return verdict('probe_reflection', 'probe request carries the canary', probe.exchangeId)
-  }
-  const ordered = [...idx.values()].sort((a, b) => a.f.seq - b.f.seq)
-  const horizon = Math.max(probe.seq, anon.seq)
+  if (carries(probeR.req, windowed)) return verdict('probe_reflection', 'probe request carries the canary', probe.exchangeId)
+  const ordered = [...idx.values()].sort((a, b) => a.f.seq - b.f.seq), horizon = Math.max(probe.seq, anon.seq)
   for (const r of ordered) {
     if (r.f.seq > probe.seq) break
     const attackerSide = norm(r.f.principalId) === probePrincipal || norm(r.f.tenantId) === probeTenant
-    if (attackerSide && carries(r.req, windowed)) {
-      return verdict('attacker_prior_reflection', 'attacker request carried the canary', r.f.exchangeId)
-    }
+    if (attackerSide && carries(r.req, windowed)) return verdict('attacker_prior_reflection', 'attacker request carried the canary', r.f.exchangeId)
   }
-  const lc = canary.toLowerCase()
-  const hit = [...lc].map(ch => !/[a-z0-9]/.test(ch))
+  const lc = canary.toLowerCase(), hit = [...lc].map(ch => !/[a-z0-9]/.test(ch))
   for (const r of ordered) {
     if (r.f.seq > horizon) break
     if (r === seedR) continue
     if (carries(r.req, windowed)) return verdict('canary_custody_taint', 'a non-seed request carried the canary', r.f.exchangeId)
-    if (r.f.seq <= probe.seq && cover(lc, view(r.req), hit)) {
-      return verdict('canary_custody_taint', 'non-seed requests reassemble the canary', r.f.exchangeId)
-    }
+    if (r.f.seq <= probe.seq && cover(lc, view(r.req), hit)) return verdict('canary_custody_taint', 'non-seed requests reassemble the canary', r.f.exchangeId)
   }
   if (anon.requestTarget !== probe.requestTarget || anonR.body !== probeR.body || anonR.hdr !== probeR.hdr) {
     return verdict('anon_target_mismatch', 'anon control must replay probe target/header/body', anon.exchangeId)
@@ -273,4 +223,29 @@ export function evaluateFlowCanary(input: FlowCanaryInput): FlowCanaryVerdict {
     }
   }
   return verdict('confirmed', 'canary flowed seed -> cross-tenant probe under clean custody', probe.exchangeId)
+}
+
+export type OobCustodyCode = 'ok' | 'oob_malformed' | 'oob_weak_key' | 'oob_bad_signature' | 'oob_out_of_window' | 'oob_replayed'
+export interface OobCustodyBinding {
+  readonly runNonce: string; readonly probeExchangeId: string; readonly targetOrigin: string; readonly hmacKey: string | Uint8Array
+  /** Host collector receipt time; `windowMs` is capped at 10 min. Replay Set required. */
+  readonly receivedAtMs: number; readonly windowMs?: number; readonly consumedTokens: ReadonlySet<string>
+}
+const OOB_RE = /^kovo-oob1\.(\d{13})\.([\w-]{43})$/
+const okId = (s: unknown): boolean => typeof s === 'string' && s.length >= 8 && !/[\0\s]/.test(s)
+/** `kovo-oob1.<issuedAtMs>.<b64url HMAC-SHA256(run, probe, origin, issuedAtMs)>`; cross-run/probe, stale, replayed fail. */
+export function verifySignedOobCustodyToken(token: unknown, b: OobCustodyBinding): { readonly ok: boolean; readonly reasonCode: OobCustodyCode } {
+  const r = (reasonCode: OobCustodyCode) => Object.freeze({ ok: reasonCode === 'ok', reasonCode })
+  const m = typeof token === 'string' ? OOB_RE.exec(token) : null
+  let origin = ''
+  try { origin = new URL(b.targetOrigin).origin } catch { origin = '' }
+  if (!m || !/^https?:\/\//.test(origin) || !okId(b.runNonce) || !okId(b.probeExchangeId) || !Number.isSafeInteger(b.receivedAtMs)
+    || !(b.consumedTokens instanceof Set)) return r('oob_malformed')
+  const key = typeof b.hmacKey === 'string' ? Buffer.from(b.hmacKey) : b.hmacKey instanceof Uint8Array ? b.hmacKey : null
+  if (!key || key.length < 32 || new Set(key).size < 8) return r('oob_weak_key')
+  const sig = createHmac('sha256', key).update(['kovo-oob1', b.runNonce, b.probeExchangeId, origin, m[1]].join('\0')).digest('base64url')
+  if (!timingSafeEqual(Buffer.from(sig), Buffer.from(m[2]!))) return r('oob_bad_signature')
+  const age = b.receivedAtMs - Number(m[1])
+  if (!(age >= 0 && age <= Math.min(b.windowMs ?? 6e5, 6e5))) return r('oob_out_of_window')
+  return r(b.consumedTokens.has(m[0]) ? 'oob_replayed' : 'ok')
 }

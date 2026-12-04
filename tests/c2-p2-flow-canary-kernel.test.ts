@@ -277,6 +277,6 @@ test('flow-canary static guard: oracle has zero protocol / parser imports and ne
   const resolved = specifiers.map(s => (s.startsWith('.') ? resolve(dirname(ORACLE_PATH), s) : s))
   const protocolDir = join(ROOT, 'src', 'server', 'protocol')
   assert.deepEqual(resolved.filter(s => s.startsWith(protocolDir) || s.startsWith('<')), [], 'no src/server/protocol/ or dynamic imports')
-  assert.deepEqual(specifiers, [], 'the byte-level oracle is import-free (no codec, parser, or fact-graph dependency)')
+  assert.deepEqual(specifiers, ['node:crypto'], 'the byte-level oracle imports only node:crypto (OOB custody HMAC): no codec, parser, or fact-graph dependency')
   assert.deepEqual(calls.filter(c => c === 'JSON.parse'), [], 'never parses structured bodies')
 })

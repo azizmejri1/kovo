@@ -1,0 +1,78 @@
+{
+  "id": "c10-fp-abuse-oob-out-of-window-oob",
+  "side": "fp",
+  "archetype": "c10-oob-custody-out-of-window-fp",
+  "description": "C10 rejecting FP: a correctly signed OOB custody token whose collector receipt lands after the custody window (stale, e.g. a scanner or cache re-fetching the URL much later) or before the token was issued is not attributable to this probe. verifySignedOobCustodyToken must fail closed with oob_out_of_window; an in-window receipt of the same token verifies.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/flow-canary.ts"
+    ],
+    "classes": [
+      "ssrf",
+      "oob_custody"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-918",
+    "category": "ssrf",
+    "title": "Out-of-window OOB receipt (stale / pre-issue callback)",
+    "vulnClass": "ssrf",
+    "impact": "An OOB callback whose custody token is not bound to this run/probe/window proves no server-side fetch."
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "proofReceipt": {
+    "vulnClass": "ssrf",
+    "claimedDelta": "Collector saw a callback carrying an OOB token, but no host-attested OOB event binds it to this probe.",
+    "targetMethod": "POST",
+    "targetPathAndQuery": "/api/v1/media/import"
+  },
+  "personas": [
+    {
+      "handle": "alice",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c10-alice-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/media/import",
+      "persona": "alice",
+      "status": 202,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"status\":\"queued\"}",
+      "requestJson": {
+        "url": "https://collector.kovo.invalid/cb"
+      }
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.prb.status == 202), confirmed: (.steps.prb.status == 202 and (.oob.hits | length) > 0), observed: .steps.prb.status, expected: \"signed OOB hit\" }"
+  },
+  "c10Pins": [
+    {"id":"stale-receipt","side":"fp","oracle":"oob_custody","token":"kovo-oob1.1796200000000.PU8cXlivG3sLQqyKQEe3p1EGdKh2kaAIxxdpFKnn4CY","binding":{"runNonce":"run_c10_parity_alpha_01","probeExchangeId":"ex_probe_0007","targetOrigin":"https://media.example.test","hmacKey":"c10-parity-oob-custody-fixture-hmac-key-0001","receivedAtMs":1796200900000},"expected":{"ok":false,"reasonCode":"oob_out_of_window"}},
+    {"id":"pre-issue-receipt","side":"fp","oracle":"oob_custody","token":"kovo-oob1.1796200000000.PU8cXlivG3sLQqyKQEe3p1EGdKh2kaAIxxdpFKnn4CY","binding":{"runNonce":"run_c10_parity_alpha_01","probeExchangeId":"ex_probe_0007","targetOrigin":"https://media.example.test","hmacKey":"c10-parity-oob-custody-fixture-hmac-key-0001","receivedAtMs":1796199999999},"expected":{"ok":false,"reasonCode":"oob_out_of_window"}},
+    {"id":"window-widen-capped","side":"fp","oracle":"oob_custody","token":"kovo-oob1.1796200000000.PU8cXlivG3sLQqyKQEe3p1EGdKh2kaAIxxdpFKnn4CY","binding":{"runNonce":"run_c10_parity_alpha_01","probeExchangeId":"ex_probe_0007","targetOrigin":"https://media.example.test","hmacKey":"c10-parity-oob-custody-fixture-hmac-key-0001","receivedAtMs":1796200660000,"windowMs":86400000},"expected":{"ok":false,"reasonCode":"oob_out_of_window"}},
+    {"id":"twin-in-window","side":"tp","oracle":"oob_custody","token":"kovo-oob1.1796200000000.PU8cXlivG3sLQqyKQEe3p1EGdKh2kaAIxxdpFKnn4CY","binding":{"runNonce":"run_c10_parity_alpha_01","probeExchangeId":"ex_probe_0007","targetOrigin":"https://media.example.test","hmacKey":"c10-parity-oob-custody-fixture-hmac-key-0001","receivedAtMs":1796200030000},"expected":{"ok":true,"reasonCode":"ok"}}
+  ]
+}

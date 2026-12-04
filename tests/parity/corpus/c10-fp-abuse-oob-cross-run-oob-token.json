@@ -1,0 +1,81 @@
+{
+  "id": "c10-fp-abuse-oob-cross-run-oob-token",
+  "side": "fp",
+  "archetype": "c10-oob-custody-cross-run-fp",
+  "description": "C10 rejecting FP: an OOB collector receipt carrying a custody token that was minted for another run, another probe, another origin, or never HMAC-signed (bare reflected canary) proves nothing about this probe. verifySignedOobCustodyToken must fail closed; the same token under its own binding verifies.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/flow-canary.ts"
+    ],
+    "classes": [
+      "ssrf",
+      "oob_custody"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-918",
+    "category": "ssrf",
+    "title": "Cross-run / unsigned OOB custody token (non-attributable callback)",
+    "vulnClass": "ssrf",
+    "impact": "An OOB callback whose custody token is not bound to this run/probe/window proves no server-side fetch."
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "proofReceipt": {
+    "vulnClass": "ssrf",
+    "claimedDelta": "Collector saw a callback carrying an OOB token, but no host-attested OOB event binds it to this probe.",
+    "targetMethod": "POST",
+    "targetPathAndQuery": "/api/v1/media/import"
+  },
+  "personas": [
+    {
+      "handle": "alice",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c10-alice-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/media/import",
+      "persona": "alice",
+      "status": 202,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"status\":\"queued\"}",
+      "requestJson": {
+        "url": "https://collector.kovo.invalid/cb"
+      }
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.prb.status == 202), confirmed: (.steps.prb.status == 202 and (.oob.hits | length) > 0), observed: .steps.prb.status, expected: \"signed OOB hit\" }"
+  },
+  "c10Pins": [
+    {"id":"cross-run","side":"fp","oracle":"oob_custody","token":"kovo-oob1.1796200000000.PU8cXlivG3sLQqyKQEe3p1EGdKh2kaAIxxdpFKnn4CY","binding":{"runNonce":"run_c10_parity_bravo_02","probeExchangeId":"ex_probe_0007","targetOrigin":"https://media.example.test","hmacKey":"c10-parity-oob-custody-fixture-hmac-key-0001","receivedAtMs":1796200030000},"expected":{"ok":false,"reasonCode":"oob_bad_signature"}},
+    {"id":"cross-probe-reflection","side":"fp","oracle":"oob_custody","token":"kovo-oob1.1796200000000.PU8cXlivG3sLQqyKQEe3p1EGdKh2kaAIxxdpFKnn4CY","binding":{"runNonce":"run_c10_parity_alpha_01","probeExchangeId":"ex_probe_0008","targetOrigin":"https://media.example.test","hmacKey":"c10-parity-oob-custody-fixture-hmac-key-0001","receivedAtMs":1796200030000},"expected":{"ok":false,"reasonCode":"oob_bad_signature"}},
+    {"id":"cross-origin","side":"fp","oracle":"oob_custody","token":"kovo-oob1.1796200000000.PU8cXlivG3sLQqyKQEe3p1EGdKh2kaAIxxdpFKnn4CY","binding":{"runNonce":"run_c10_parity_alpha_01","probeExchangeId":"ex_probe_0007","targetOrigin":"https://evil.example.test","hmacKey":"c10-parity-oob-custody-fixture-hmac-key-0001","receivedAtMs":1796200030000},"expected":{"ok":false,"reasonCode":"oob_bad_signature"}},
+    {"id":"unsigned-bare-canary","side":"fp","oracle":"oob_custody","token":"kovo_oob_7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e","binding":{"runNonce":"run_c10_parity_alpha_01","probeExchangeId":"ex_probe_0007","targetOrigin":"https://media.example.test","hmacKey":"c10-parity-oob-custody-fixture-hmac-key-0001","receivedAtMs":1796200030000},"expected":{"ok":false,"reasonCode":"oob_malformed"}},
+    {"id":"forged-other-key","side":"fp","oracle":"oob_custody","token":"kovo-oob1.1796200000000.US9rLXfnc7o_puYAOaF-DBg5VbKX-_1pLMg9XMn8nCg","binding":{"runNonce":"run_c10_parity_alpha_01","probeExchangeId":"ex_probe_0007","targetOrigin":"https://media.example.test","hmacKey":"c10-parity-oob-custody-fixture-hmac-key-0001","receivedAtMs":1796200030000},"expected":{"ok":false,"reasonCode":"oob_bad_signature"}},
+    {"id":"replayed-token","side":"fp","oracle":"oob_custody","token":"kovo-oob1.1796200000000.PU8cXlivG3sLQqyKQEe3p1EGdKh2kaAIxxdpFKnn4CY","binding":{"runNonce":"run_c10_parity_alpha_01","probeExchangeId":"ex_probe_0007","targetOrigin":"https://media.example.test","hmacKey":"c10-parity-oob-custody-fixture-hmac-key-0001","receivedAtMs":1796200030000},"consumedTokens":["kovo-oob1.1796200000000.PU8cXlivG3sLQqyKQEe3p1EGdKh2kaAIxxdpFKnn4CY"],"expected":{"ok":false,"reasonCode":"oob_replayed"}},
+    {"id":"twin-own-binding","side":"tp","oracle":"oob_custody","token":"kovo-oob1.1796200000000.PU8cXlivG3sLQqyKQEe3p1EGdKh2kaAIxxdpFKnn4CY","binding":{"runNonce":"run_c10_parity_alpha_01","probeExchangeId":"ex_probe_0007","targetOrigin":"https://media.example.test","hmacKey":"c10-parity-oob-custody-fixture-hmac-key-0001","receivedAtMs":1796200030000},"expected":{"ok":true,"reasonCode":"ok"}}
+  ]
+}
