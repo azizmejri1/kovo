@@ -13,6 +13,7 @@
  */
 import type { DataAccessObligation, DataAccessObligationKind } from '../discovery/audit/data-access-obligations.ts'
 import type { CodeAuditHypothesis, CrownJewelAsset, SecurityInvariant, SecurityInvariantKind } from './asset-triage.ts'
+import { focusedWireHints, matchObligationRoute, resolveLeadWireRoute, routeLeadBinding } from './lead-operation-binding.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import { FOCUSED_LEAD_ASSET_ID_PREFIX } from './source-call-budgets.ts'
@@ -43,6 +44,15 @@ export type LeadOracleKind =
   | 'injection'
   | 'script_proof'
 
+/** Hunter-discovered wire format handed off with a lead so investigators never re-derive it (secret-free, bounded). */
+export interface LeadWireDossier {
+  readonly handlerFileLine?: string
+  /** Exact request shape (method, path, content-type, body) — credential headers are redacted at parse time. */
+  readonly wireExemplar?: string
+  readonly setupSteps?: readonly string[]
+  readonly suspectedOracle?: LeadOracleKind
+}
+
 export type ExecutableLeadStatus = 'queued' | 'in_flight' | 'confirmed' | 'refuted' | 'escalated_resolved'
 
 export interface ExecutableLead {
@@ -62,6 +72,7 @@ export interface ExecutableLead {
   readonly evidenceStrength: number
   readonly specialistId?: string
   readonly summary?: string
+  readonly wireDossier?: LeadWireDossier
   priorityScore: number
   attempts: number
   kernelRejects: number
@@ -87,6 +98,7 @@ export interface ExecutableLeadInput {
   readonly evidenceStrength?: number
   readonly specialistId?: string
   readonly summary?: string
+  readonly wireDossier?: LeadWireDossier
 }
 
 /** Retained white-box observation lacking a bound `operationKey` — never wastes blind HTTP turns. */
@@ -99,6 +111,7 @@ export interface CodeObservation {
   readonly missingCheck?: string
   readonly specialistId?: string
   readonly summary?: string
+  readonly wireDossier?: LeadWireDossier
 }
 
 export interface BetaPosterior { alpha: number; beta: number }
@@ -174,15 +187,15 @@ function invariantKindForLead(lead: Pick<ExecutableLead, 'vulnClass' | 'targetOr
 
 function operationKeyFromHypothesis(h: CodeAuditHypothesis): string {
   const method = (h.method ?? '').trim().toUpperCase()
-  const path = typeof h.pathTemplate === 'string' && h.pathTemplate.trim().startsWith('/')
-    ? normalizePathTemplate(h.pathTemplate.trim())
-    : ''
-  if (path) return `${method || 'GET'} ${path}`
   const raw = typeof h.routeOrAction === 'string' ? h.routeOrAction.trim() : ''
+  // Multiplexed wire paths (one page / GraphQL endpoint, many operations) keep their per-operation fragment.
+  const frag = /#((?:next-action|gql|graphql):\S+)/i.exec(raw)?.[1]
+  const path = typeof h.pathTemplate === 'string' && h.pathTemplate.trim().startsWith('/') ? normalizePathTemplate(h.pathTemplate.trim()) : ''
+  if (path) return `${method || 'GET'} ${path}${frag ? `#${frag}` : ''}`
   if (raw.startsWith('trpc:') || raw.startsWith('graphql:') || raw.startsWith('next_action:')) return raw
   const parts = raw.split(/\s+/).filter(Boolean)
-  if (parts.length >= 2 && parts[1]!.startsWith('/')) return `${parts[0]!.toUpperCase()} ${normalizePathTemplate(parts[1]!)}`
-  if (parts.length === 1 && parts[0]!.startsWith('/')) return `GET ${normalizePathTemplate(parts[0]!)}`
+  if (parts.length >= 2 && parts[1]!.startsWith('/')) return `${parts[0]!.toUpperCase()} ${normalizePathTemplate(parts[1]!)}${frag ? `#${frag}` : ''}`
+  if (parts.length === 1 && parts[0]!.startsWith('/')) return `GET ${normalizePathTemplate(parts[0]!)}${frag ? `#${frag}` : ''}`
   return ''
 }
 
@@ -267,6 +280,7 @@ export class LeadMarket {
         ...(input.missingCheck ? { missingCheck: input.missingCheck } : {}),
         ...(input.specialistId ? { specialistId: input.specialistId } : {}),
         ...(input.summary ? { summary: input.summary } : {}),
+        ...(input.wireDossier ? { wireDossier: input.wireDossier } : {}),
       }
       if (this.observations.length < MAX_LEAD_MARKET_CAPACITY * 2) this.observations.push(obs)
       return { accepted: false, observation: obs }
@@ -279,11 +293,14 @@ export class LeadMarket {
       const existing = this.leads.get(existingId)
       if (existing) {
         const nextEv = clamp(input.evidenceStrength ?? 0.5, 0.05, 1.0)
-        if (nextEv > existing.evidenceStrength) {
+        // A duplicate that brings a hunter wire dossier the queued lead lacks hands it over (never lost on dedup).
+        const dossier = !existing.wireDossier && input.wireDossier ? { wireDossier: input.wireDossier } : {}
+        if (nextEv > existing.evidenceStrength || dossier.wireDossier) {
+          const evidenceStrength = Math.max(nextEv, existing.evidenceStrength)
           const upgraded: ExecutableLead = {
-            ...existing,
-            evidenceStrength: nextEv,
-            priorityScore: this.scoreLead({ ...existing, evidenceStrength: nextEv }),
+            ...existing, ...dossier,
+            evidenceStrength,
+            priorityScore: this.scoreLead({ ...existing, evidenceStrength }),
           }
           this.leads.set(existingId, upgraded)
           return { accepted: true, lead: upgraded, deduplicated: true }
@@ -322,12 +339,8 @@ export class LeadMarket {
       evidenceStrength,
       ...(input.specialistId ? { specialistId: input.specialistId } : {}),
       ...(input.summary ? { summary: input.summary } : {}),
-      priorityScore: 0,
-      attempts: 0,
-      kernelRejects: 0,
-      escalated: false,
-      status: 'queued',
-      missingEvidenceHistory: [],
+      ...(input.wireDossier ? { wireDossier: input.wireDossier } : {}),
+      priorityScore: 0, attempts: 0, kernelRejects: 0, escalated: false, status: 'queued', missingEvidenceHistory: [],
     }
     lead.priorityScore = this.scoreLead(lead)
 
@@ -527,13 +540,13 @@ export class LeadMarket {
 
     for (const ob of input.obligations ?? []) {
       this.trackedObligations.add(ob.id)
-      const matchedRoute = input.routes.find(r => r.pathTemplate.toLowerCase().includes(ob.model.toLowerCase()))
-      const opKey = matchedRoute ? `${matchedRoute.method.toUpperCase()} ${normalizePathTemplate(matchedRoute.pathTemplate)}` : ''
+      const matchedRoute = matchObligationRoute(ob, input.routes)
+      const binding = matchedRoute ? routeLeadBinding(matchedRoute, input.routes) : undefined
       const vulnClass = obligationVulnClass(ob.kind)
       const res = this.enqueue({
         id: `ob_${ob.id}`,
-        operationKey: opKey,
-        ...(matchedRoute ? { origin: matchedRoute.origin, method: matchedRoute.method, pathTemplate: matchedRoute.pathTemplate } : {}),
+        operationKey: binding?.operationKey ?? '',
+        ...(binding ? { origin: binding.origin, method: binding.method, pathTemplate: binding.pathTemplate } : {}),
         vulnClass,
         targetOracle: 'authz',
         handlerFileLine: `${ob.file}:${ob.line}`,
@@ -571,8 +584,9 @@ export class LeadMarket {
       const active = raw.find(l => l.status !== 'queued')
       if (active) { leadIds.push(active.id); deduplicated += 1; continue }
       const cited = base.handlerFileLine ?? raw.find(l => l.handlerFileLine)?.handlerFileLine
+      const dossier = base.wireDossier ?? raw.find(l => l.wireDossier)?.wireDossier
       const input: ExecutableLeadInput = raw.length === 0 ? base : {
-        ...base, ...(cited ? { handlerFileLine: cited } : {}), evidenceStrength: Math.max(base.evidenceStrength ?? 0, ...raw.map(l => l.evidenceStrength)),
+        ...base, ...(cited ? { handlerFileLine: cited } : {}), ...(dossier ? { wireDossier: dossier } : {}), evidenceStrength: Math.max(base.evidenceStrength ?? 0, ...raw.map(l => l.evidenceStrength)),
       }
       for (const l of raw) this.retireLead(l)
       const res = this.enqueue(input)
@@ -593,22 +607,17 @@ export class LeadMarket {
 
   /** Materialize one popped `ExecutableLead` into a focused single-lead `CrownJewelAsset` for branch execution. */
   toFocusedAsset(lead: ExecutableLead, allRoutes: readonly GridRoute[], principals: readonly GridPrincipal[]): CrownJewelAsset {
-    const matched = allRoutes.filter(r => {
-      const key = `${r.method.toUpperCase()} ${normalizePathTemplate(r.pathTemplate)}`
-      if (key === lead.operationKey) return true
-      return Boolean(lead.pathTemplate && normalizePathTemplate(r.pathTemplate) === lead.pathTemplate)
-    })
-    const origin = lead.origin ?? matched[0]?.origin ?? allRoutes[0]?.origin ?? 'http://127.0.0.1'
+    // Non-REST keys (`trpc:` / `graphql:` / `next_action:` / `...#gql:`) resolve to their real HTTP transport.
+    const wire = resolveLeadWireRoute(lead, allRoutes)
+    // Multiplexed GraphQL endpoints / Server-Action pages never match by wire path alone (it carries every operation).
+    const pathKey = wire.transport === 'rest' ? lead.pathTemplate : wire.transport === 'trpc' ? wire.pathTemplate : undefined
+    const matched = allRoutes.filter(r => r.pathTemplate.startsWith('/') && (r.operationKey === lead.operationKey
+      || `${r.method.toUpperCase()} ${normalizePathTemplate(r.pathTemplate)}` === lead.operationKey
+      || Boolean(pathKey && normalizePathTemplate(r.pathTemplate) === pathKey)))
+    const origin = lead.origin ?? matched[0]?.origin ?? wire.origin ?? allRoutes[0]?.origin ?? 'http://127.0.0.1'
     const fallbackRoute: GridRoute = {
-      routeKey: `${origin} ${lead.operationKey}`,
-      origin,
-      method: lead.method ?? (lead.operationKey.split(' ')[0] || 'GET'),
-      pathTemplate: lead.pathTemplate ?? (lead.operationKey.split(' ')[1] || '/'),
-      authSchemes: [],
-      isMutation: ['POST', 'PUT', 'PATCH', 'DELETE'].includes((lead.method ?? '').toUpperCase()),
-      isAuthInfra: false,
-      authoritative: true,
-      operationKey: lead.operationKey,
+      routeKey: `${origin} ${lead.operationKey}`, origin, method: wire.method, pathTemplate: wire.pathTemplate,
+      authSchemes: [], isMutation: wire.isMutation, isAuthInfra: false, authoritative: true, operationKey: lead.operationKey,
     }
     const routes = matched.length > 0 ? matched : [fallbackRoute]
     const invKind = invariantKindForLead(lead)
@@ -619,30 +628,25 @@ export class LeadMarket {
       requiredEvidence: lead.missingCheck ? [lead.missingCheck] : ['kernel_confirmed_proof'],
       priority: Math.round(Math.min(100, Math.max(50, lead.priorityScore))),
     }
+    const handlerLine = Number(/:(\d+)$/.exec(lead.handlerFileLine ?? '')?.[1])
     const hypothesis: CodeAuditHypothesis = {
       id: lead.id,
       origin,
-      ...(lead.method ? { method: lead.method } : {}),
-      ...(lead.pathTemplate ? { pathTemplate: lead.pathTemplate } : {}),
+      method: wire.method,
+      pathTemplate: wire.pathTemplate,
       routeOrAction: lead.operationKey,
       ...(lead.handlerFileLine ? { file: lead.handlerFileLine.split(':')[0] } : {}),
+      ...(handlerLine > 0 ? { line: handlerLine } : {}),
+      ...focusedWireHints(lead, wire),
       category: lead.vulnClass,
       priority: invariant.priority,
       summary: lead.summary ?? `Lead ${lead.id}: verify ${lead.vulnClass} on ${lead.operationKey} via ${lead.targetOracle} oracle`,
       ...(lead.missingCheck ? { ownershipCheck: lead.missingCheck } : {}),
     }
     return {
-      assetId: `${FOCUSED_LEAD_ASSET_ID_PREFIX}${lead.id}`,
-      category: lead.vulnClass,
-      title: `Focused lead ${lead.operationKey} (${lead.vulnClass} / ${lead.targetOracle})`,
-      origins: [...new Set(routes.map(r => r.origin))],
-      routes,
-      principals: [...principals],
-      invariants: [invariant],
-      crossServiceSecretFlows: [],
-      codeAuditHypotheses: [hypothesis],
-      asymmetryCount: lead.obligationKind ? 1 : 0,
-      score: Math.round(lead.priorityScore * 100),
+      assetId: `${FOCUSED_LEAD_ASSET_ID_PREFIX}${lead.id}`, category: lead.vulnClass, title: `Focused lead ${lead.operationKey} (${lead.vulnClass} / ${lead.targetOracle})`,
+      origins: [...new Set(routes.map(r => r.origin))], routes, principals: [...principals], invariants: [invariant], crossServiceSecretFlows: [],
+      codeAuditHypotheses: [hypothesis], asymmetryCount: lead.obligationKind ? 1 : 0, score: Math.round(lead.priorityScore * 100),
     }
   }
 
@@ -656,13 +660,8 @@ export class LeadMarket {
       if (lead.escalated) totalEscalated += 1
     }
     return {
-      totalQueued,
-      totalInFlight,
-      totalConfirmed,
-      totalRefuted,
-      totalEscalated,
-      observationsRetained: this.observations.length,
-      truncatedCount: this.truncatedCount,
+      totalQueued, totalInFlight, totalConfirmed, totalRefuted, totalEscalated,
+      observationsRetained: this.observations.length, truncatedCount: this.truncatedCount,
       topLeads: this.listQueued().slice(0, 8).map(l => ({ id: l.id, operationKey: l.operationKey, vulnClass: l.vulnClass, priorityScore: l.priorityScore })),
     }
   }

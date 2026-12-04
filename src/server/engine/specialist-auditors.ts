@@ -13,7 +13,8 @@ import type { CodeAuditHypothesis, CrownJewelAsset } from './asset-triage.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
 import { HIGH_CONFIDENCE_LEAD_EVIDENCE, LeadMarket, obligationVulnClass, type CodeObservation, type ExecutableLead, type ExecutableLeadInput, type LeadMarketSnapshot, type LeadOracleKind } from './lead-market.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
-import { applyReachabilitySkeptic, reHuntSiblings, runMultiLensHunters, type DomainTopologyManifest, type HunterSessionSummary, type HunterSourceExecutor, type MultiLensHuntInput } from './multi-lens-hunters.ts'
+import { matchObligationRoute, renderWireDossier, routeLeadBinding } from './lead-operation-binding.ts'
+import { applyReachabilitySkeptic, reHuntSiblings, runMultiLensHunters, type DomainTopologyManifest, type HunterLiveExecutor, type HunterSessionSummary, type HunterSourceExecutor, type MultiLensHuntInput } from './multi-lens-hunters.ts'
 import type { Option7TurnDriver } from './option7-coordinator.ts'
 import { escalateStuckLead, isLeadEligibleForEscalation, type FailedTraceEntry, type ProofSynthesisSubmitVerdict } from './proof-synthesizer.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
@@ -58,6 +59,9 @@ export interface SpecialistAuditorRunInput {
   /** Host-side repo-jailed source executor + offered source tools for the hunters (white-box runs only). */
   readonly executeSourceTool?: HunterSourceExecutor | null
   readonly sourceToolNames?: readonly string[]
+  /** Full-duplex hunters: host-side live wire / verification executor + offered live tools (absent => source-only). */
+  readonly executeLiveTool?: HunterLiveExecutor | null
+  readonly liveToolNames?: readonly string[]
   /**
    * Streaming sink for reachability-kept leads: the deterministic seeds synchronously during the call (before its first
    * await), then each hunter lead on the hunter turn that accepted it. The returned aggregate is unchanged by streaming.
@@ -140,13 +144,9 @@ export function resolveSpecialistModelPool(profiles: readonly ResolvedModelProfi
   return { role: 'reasoning', pool: reasoningPool, hasDedicatedReasoning: hasExplicitReasoning }
 }
 
-function routeForObligation(ob: DataAccessObligation, routes: readonly GridRoute[]): GridRoute | undefined {
-  const modelLower = ob.model.trim().toLowerCase()
-  const symLower = ob.enclosingSymbol.trim().toLowerCase()
-  return routes.find(r => {
-    const p = r.pathTemplate.toLowerCase()
-    return (modelLower.length >= 3 && p.includes(modelLower)) || (symLower.length >= 4 && p.includes(symLower))
-  })
+/** ORM obligation -> live operation (REST path, GraphQL SDL op, tRPC procedure, Server Action) via the shared matcher. */
+export function routeForObligation(ob: DataAccessObligation, routes: readonly GridRoute[]): GridRoute | undefined {
+  return matchObligationRoute(ob, routes)
 }
 
 function deterministicLeadsForSpecialist(
@@ -177,13 +177,13 @@ function deterministicLeadsForSpecialist(
         })
         continue
       }
-      const normPath = normalizePathTemplate(matched.pathTemplate)
+      const binding = routeLeadBinding(matched, input.routes)
       leads.push({
         id: `spec_${spec.id}_${ob.id}`,
-        operationKey: `${matched.method.toUpperCase()} ${normPath}`,
-        origin: matched.origin,
-        method: matched.method,
-        pathTemplate: normPath,
+        operationKey: binding.operationKey,
+        origin: binding.origin,
+        method: binding.method,
+        pathTemplate: binding.pathTemplate,
         vulnClass,
         targetOracle: spec.defaultOracle,
         handlerFileLine: `${ob.file}:${ob.line}`,
@@ -299,6 +299,7 @@ function hunterInputOf(input: SpecialistAuditorRunInput): MultiLensHuntInput {
     ...(input.obligations ? { obligations: input.obligations } : {}), ...(input.authXRay !== undefined ? { authXRay: input.authXRay } : {}),
     ...(input.codeAuditHypotheses ? { codeAuditHypotheses: input.codeAuditHypotheses } : {}), ...(input.turnDriver ? { turnDriver: input.turnDriver } : {}),
     ...(input.executeSourceTool ? { executeSourceTool: input.executeSourceTool } : {}), ...(input.sourceToolNames ? { sourceToolNames: input.sourceToolNames } : {}),
+    ...(input.executeLiveTool ? { executeLiveTool: input.executeLiveTool } : {}), ...(input.liveToolNames ? { liveToolNames: input.liveToolNames } : {}),
     ...(input.spendController ? { spendController: input.spendController } : {}), ...(input.signal ? { signal: input.signal } : {}), ...(input.shouldStop ? { shouldStop: input.shouldStop } : {}),
   }
 }
@@ -375,10 +376,10 @@ export function buildUncoveredFrontierLeads(input: Pick<LeadMarketSweepInput, 'r
   const obligationByOp = new Map<string, DataAccessObligation>()
   for (const ob of input.obligations ?? []) {
     const r = routeForObligation(ob, input.routes)
-    if (r) obligationByOp.set(`${r.method.toUpperCase()} ${normalizePathTemplate(r.pathTemplate)}`, ob)
+    if (r) obligationByOp.set(routeLeadBinding(r, input.routes).operationKey, ob)
   }
   for (const r of input.routes) {
-    const method = r.method.toUpperCase(), pathTemplate = normalizePathTemplate(r.pathTemplate), operationKey = `${method} ${pathTemplate}`
+    const { method, pathTemplate, operationKey } = routeLeadBinding(r, input.routes)
     if (seen.has(operationKey) || attemptedOperations.has(operationKey)) continue
     seen.add(operationKey)
     const ob = obligationByOp.get(operationKey)
@@ -434,6 +435,9 @@ export interface LeadMarketSweepInput {
   /** Host-side repo-jailed source executor + offered source tools for hunters and the sibling re-hunter. */
   readonly executeSourceTool?: HunterSourceExecutor | null
   readonly sourceToolNames?: readonly string[]
+  /** Full-duplex hunters: live wire / verification executor + offered live tools (absent => hunters stay source-only). */
+  readonly executeLiveTool?: HunterLiveExecutor | null
+  readonly liveToolNames?: readonly string[]
 }
 
 /** Consecutive zero-turn focused branches that prove the turn driver is exhausted (halts the drain, leads stay queued). */
@@ -472,7 +476,7 @@ function resolveLeadHandlerSlice(
   if (typeof resolved === 'string' && resolved.trim().length > 0) {
     return resolved.trim().slice(0, MAX_LEAD_HANDLER_SLICE_CHARS)
   }
-  const parts: string[] = []
+  const parts: string[] = lead.wireDossier ? [renderWireDossier(lead.wireDossier)] : []
   const fileLoc = lead.handlerFileLine?.trim()
   const normLeadPath = lead.pathTemplate ? normalizePathTemplate(lead.pathTemplate) : ''
   for (const ob of input.obligations ?? []) {
@@ -542,6 +546,7 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
     spendController: spend,
     ...(input.signal ? { signal: input.signal } : {}), ...(input.shouldStop ? { shouldStop: input.shouldStop } : {}),
     ...(input.executeSourceTool ? { executeSourceTool: input.executeSourceTool } : {}), ...(input.sourceToolNames ? { sourceToolNames: input.sourceToolNames } : {}),
+    ...(input.executeLiveTool ? { executeLiveTool: input.executeLiveTool } : {}), ...(input.liveToolNames ? { liveToolNames: input.liveToolNames } : {}),
   }
   // No waterfall barrier: deterministic seeds land at T=0 and the hunters stream reachability-kept leads into the live
   // market while the drain below verifies them; the hunters keep cooking in the background.
@@ -575,7 +580,8 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
           vulnClass: lead.vulnClass, targetOracle: lead.targetOracle, ...(lead.handlerFileLine ? { handlerFileLine: lead.handlerFileLine } : {}), ...(lead.missingCheck ? { antipattern: lead.missingCheck } : {}) },
         knownOperationKeys: confirmedOperations, routes: input.routes, principals: input.principals, allowedOrigins: input.allowedOrigins,
         ...(input.turnDriver ? { turnDriver: input.turnDriver } : {}), ...(input.executeSourceTool ? { executeSourceTool: input.executeSourceTool } : {}),
-        ...(input.sourceToolNames ? { sourceToolNames: input.sourceToolNames } : {}), spendController: spend, ...(input.signal ? { signal: input.signal } : {}), ...(input.shouldStop ? { shouldStop: input.shouldStop } : {}),
+        ...(input.sourceToolNames ? { sourceToolNames: input.sourceToolNames } : {}), ...(input.executeLiveTool ? { executeLiveTool: input.executeLiveTool } : {}),
+        ...(input.liveToolNames ? { liveToolNames: input.liveToolNames } : {}), spendController: spend, ...(input.signal ? { signal: input.signal } : {}), ...(input.shouldStop ? { shouldStop: input.shouldStop } : {}),
       })
       let added = 0
       for (const sib of applyReachabilitySkeptic(res.leads, input.routes).kept) { const r = market.enqueue(sib); if (r.accepted && !r.deduplicated) added += 1 }
@@ -751,7 +757,7 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
     huntResult = await hunt.cancel(haltReason ?? 'lead_market_finished')
   }
   const hunterSummaries = huntResult.hunterSummaries
-  for (const h of hunterSummaries) input.onNote?.(`hunter ${h.lensId}: ${h.turns} turn(s), ${h.sourceCalls} source call(s), ${h.leadsEmitted} lead(s), stop=${h.stopReason}${h.streamError ? ` streamError=${h.streamError}` : ''}`)
+  for (const h of hunterSummaries) input.onNote?.(`hunter ${h.lensId}: ${h.turns} turn(s), ${h.sourceCalls} source call(s), ${h.liveCalls ? `${h.liveCalls} live call(s) (${h.liveConfirmations ?? 0} verified), ` : ''}${h.leadsEmitted} lead(s), stop=${h.stopReason}${h.streamError ? ` streamError=${h.streamError}` : ''}`)
   if (hunt.streamedLeads() > 0) input.onNote?.(`hunters streamed ${hunt.streamedLeads()} lead(s) into the live market (first after ${hunt.firstLeadAtMs() ?? 0}ms)`)
   if (huntResult.skepticDropped > 0) input.onNote?.(`reachability skeptic dropped ${huntResult.skepticDropped} test-only unreachable lead(s)`)
 
