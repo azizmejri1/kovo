@@ -695,25 +695,6 @@ export function wrapConfirmedSubmitVerifyScript<
   return Object.assign(wrapped, extra) as ((args: TArgs) => Promise<TRes>) & TExtra
 }
 
-/** Count `METHOD <origin><pathTemplate>` keys in `mutation2xx` that are NOT already confirmed in `ledger`. */
-export function countUnconfirmedMutationKeys(ledger: ConfirmedEndpointLedger, mutation2xx: ReadonlySet<string>): number {
-  if (mutation2xx.size === 0 || ledger.size === 0) return mutation2xx.size
-  let unconfirmed = 0
-  for (const key of mutation2xx) {
-    const sp = key.indexOf(' ')
-    if (sp <= 0) { unconfirmed += 1; continue }
-    const method = key.slice(0, sp)
-    const rawUrl = key.slice(sp + 1)
-    try {
-      const u = new URL(rawUrl)
-      if (!ledger.match({ origin: u.origin, method, path: u.pathname, implicitInvariant: true })) unconfirmed += 1
-    } catch {
-      unconfirmed += 1
-    }
-  }
-  return unconfirmed
-}
-
 function upsertDigestBlock(content: string, digest: string): string {
   if (digest.length === 0) return content
   const idx = content.indexOf(DIGEST_HEADER)

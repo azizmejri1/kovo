@@ -16,7 +16,7 @@
 import type { z } from 'zod'
 import type { httpChainReplaySpecSchema } from '../../replay-spec.ts'
 import type { CausalEdgeBinding } from '../composite-receipt.ts'
-import { buildReplaySpec, buildSnippet, clampText, compareStr, pathAndQueryOf, selectStatefulPrerequisites } from './causal-autocompiler-emit.ts'
+import { buildReplaySpec, buildSnippet, compareStr, pathAndQueryOf, selectStatefulPrerequisites } from './causal-autocompiler-emit.ts'
 import { CANONICAL_SYNTHETIC_SENTINEL_AUTHORIZATION, carriesAnonSyntheticSentinel, isAnonReplayPersona, isAnonSyntheticSentinelHeader } from './replay-header-policy.ts'
 import { nextActionHeadersAgree, nextActionRequestBodiesAgree } from '../core/http/next-flight.ts'
 import { decodeProtocolRequest, decodeProtocolResponse, isProtocolReadOperation, isSemanticDenial, isSemanticSuccess, type DecodedRequest, type DecodedResponse } from '../protocol/index.ts'

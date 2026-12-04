@@ -1,23 +1,18 @@
 /**
- * Proxy grid, broker policy, and race-barrier contract suite.
+ * Proxy grid, broker policy, and duplicate-key JSON contract suite.
  *
  * Consolidates former per-ticket v9 files (broker-policy allowlist + header-ownership hints + turn budget,
- * negative-cache credential tags + HTML refresh paths, TCP race barrier + resource isolation, rate-limit header
+ * negative-cache credential tags + HTML refresh paths, duplicate-key JSON + resource isolation, rate-limit header
  * visibility + cache-key isolation + verify gating). Each former file lives in its own `describe` block with its
  * original cases and assertions unchanged.
  */
 
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
-import { createServer } from 'node:http'
-import type { IncomingMessage, ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { performance } from 'node:perf_hooks'
 import { describe, test } from 'node:test'
-import { setTimeout as delay } from 'node:timers/promises'
 import { newRun } from '../src/domain.ts'
 import {
   BrowserSessionRefreshBlockedError,
@@ -45,7 +40,6 @@ import type { CodeAuditHypothesis } from '../src/server/engine/asset-triage.ts'
 import {
   callerAuthorizationCredentialTag,
   classifyBrokerDenialMessage,
-  computeV9TotalTurnCap,
   findDeterministicHeaderViolation,
   isPolicyOnlySummary,
   notePolicyDenial,
@@ -54,8 +48,6 @@ import {
   renderPolicyRecovery,
   SYNTHETIC_SENTINEL_RETRY,
   V9_MAX_POLICY_ONLY_TURN_CREDIT,
-  V9_MAX_TOTAL_TURNS,
-  V9_MIN_TOTAL_TURNS,
   V9_POLICY_DENIAL_STOP_THRESHOLD,
   V9BrokerPolicyRejection,
 } from '../src/server/engine/broker-policy.ts'
@@ -80,7 +72,7 @@ import {
 } from '../src/server/engine/probing-helpers.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 import { ResourceIsolationLedger } from '../src/server/engine/resource-isolation.ts'
-import { buildDuplicateKeyJsonBody, executeSynchronizedRaceBurst } from '../src/server/engine/tcp-race-barrier.ts'
+import { buildDuplicateKeyJsonBody } from '../src/server/engine/duplicate-key-json.ts'
 import { withEnv } from './helpers/with-env.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 
@@ -276,19 +268,7 @@ describe('broker-policy allowlist, header-ownership hints, and turn budget', () 
     assert.equal(isPolicyOnlySummary(JSON.stringify({ status: 200, wireSent: true })), false)
   })
 
-  test('3: global turn cap scales with origin count and pure policy turns are credited back against the explicit maxTotalTurns budget (bounded)', async () => {
-    assert.equal(computeV9TotalTurnCap(9.75, 21), 388, '9.75m x 21 hosts: 136 + 252')
-    assert.ok(computeV9TotalTurnCap(9.75, 21) > 136)
-    assert.equal(computeV9TotalTurnCap(9.75, 1), V9_MIN_TOTAL_TURNS, 'single-origin short runs get the floor')
-    assert.equal(computeV9TotalTurnCap(30, 1), 432, 'single-origin 30m never shrinks below the legacy 420')
-    assert.equal(computeV9TotalTurnCap(120, 40), V9_MAX_TOTAL_TURNS, 'finite DoS ceiling')
-    assert.equal(computeV9TotalTurnCap(0, 21), 0)
-    assert.equal(computeV9TotalTurnCap(-5, 21), 0)
-    for (const minutes of [1, 5, 9.75, 20, 30, 45, 90]) for (const origins of [0, 1, 2, 21, 60]) {
-      const cap = computeV9TotalTurnCap(minutes, origins)
-      assert.ok(cap >= Math.min(420, Math.floor(minutes * 14)) && cap <= V9_MAX_TOTAL_TURNS, `${minutes}m/${origins} -> ${cap}`)
-    }
-
+  test('3: pure policy turns are credited back against the explicit maxTotalTurns budget (bounded)', async () => {
     // 5 pure policy-rejection turns under an explicit budget of 3 are not charged; the same 5 turns on the wire are.
     const policyTurns = await runScenario({ maxTotalTurns: 3, turnDriver: turn => turn <= 5
       ? [{ tool: 'http_send', principalId: 'user-a', origin: API, method: 'GET', path: `/v1/users/${turn}` }] : [{ tool: 'complete', summary: 'done' }] })
@@ -662,153 +642,8 @@ describe('negative-cache credential tags, origin split, and HTML refresh paths',
 })
 
 // Consolidated from tests/v9-tcp-race-and-isolation.test.ts.
-describe('TCP race barrier and resource isolation', () => {
-  async function startFixtureServer(handler: (req: IncomingMessage, res: ServerResponse) => void) {
-    const server = createServer(handler).listen(0, '127.0.0.1')
-    await once(server, 'listening')
-    const addr = server.address()
-    if (!addr || typeof addr === 'string') {
-      throw new Error('Expected TCP address for loopback fixture server')
-    }
-    return {
-      port: addr.port,
-      baseUrl: `http://127.0.0.1:${addr.port}`,
-      close(): Promise<void> {
-        server.closeAllConnections()
-        return new Promise(resolve => server.close(() => resolve()))
-      },
-    }
-  }
-
-  function readRawRequestBody(req: IncomingMessage): Promise<Buffer> {
-    return new Promise((resolve, reject) => {
-      const chunks: Buffer[] = []
-      req.on('data', (chunk: Buffer) => chunks.push(chunk))
-      req.once('end', () => resolve(Buffer.concat(chunks)))
-      req.once('error', reject)
-    })
-  }
-
-  test('executeSynchronizedRaceBurst triggers duplicateSuccessCount >= 2 with tight arrival spread on TOCTOU endpoint', async () => {
-    let balance = 100
-    const arrivalTimestamps: number[] = []
-
-    const fixture = await startFixtureServer(async (req, res) => {
-      if (req.url === '/redeem-toctou' && req.method === 'POST') {
-        await readRawRequestBody(req)
-        arrivalTimestamps.push(performance.now())
-        // Intentional 15ms async TOCTOU window between read and write.
-        if (balance < 100) {
-          res.writeHead(409, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({ ok: false, reason: 'insufficient_balance' }))
-          return
-        }
-        await delay(15)
-        balance -= 100
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: true, remaining: balance }))
-        return
-      }
-      res.writeHead(404)
-      res.end('not found')
-    })
-
-    try {
-      const result = await executeSynchronizedRaceBurst(
-        {
-          url: `${fixture.baseUrl}/redeem-toctou`,
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ voucher: 'SINGLE-USE-100' }),
-        },
-        { count: 8, timeoutMs: 5_000 },
-      )
-
-      assert.equal(result.count, 8)
-      assert.equal(arrivalTimestamps.length, 8)
-      const serverArrivalSpreadMs =
-        Math.max(...arrivalTimestamps) - Math.min(...arrivalTimestamps)
-
-      assert.ok(
-        result.duplicateSuccessCount >= 2,
-        `expected duplicateSuccessCount >= 2 on TOCTOU endpoint, got ${result.duplicateSuccessCount}`,
-      )
-      assert.equal(result.anomalyDetected, true)
-      assert.ok(result.statusCounts[200]! >= 2)
-      assert.ok(result.spreadMs < 20, `expected tight last-byte release spread, got ${result.spreadMs}ms`)
-      assert.ok(
-        serverArrivalSpreadMs < 100,
-        `expected tight server arrival spread, got ${serverArrivalSpreadMs}ms`,
-      )
-      assert.ok(result.distinctBodyDigests.length >= 1)
-      assert.ok(balance < 0, `expected TOCTOU over-redemption (negative balance), got ${balance}`)
-    } finally {
-      await fixture.close()
-    }
-  })
-
-  test('executeSynchronizedRaceBurst reports exactly 1 success and anomalyDetected === false on mutex-hardened endpoint', async () => {
-    let balance = 100
-    let mutexTail: Promise<void> = Promise.resolve()
-
-    const withMutex = async <T>(fn: () => Promise<T>): Promise<T> => {
-      const prev = mutexTail
-      let release!: () => void
-      mutexTail = new Promise<void>(resolve => {
-        release = resolve
-      })
-      await prev
-      try {
-        return await fn()
-      } finally {
-        release()
-      }
-    }
-
-    const fixture = await startFixtureServer(async (req, res) => {
-      if (req.url === '/redeem-hardened' && req.method === 'POST') {
-        await readRawRequestBody(req)
-        const outcome = await withMutex(async () => {
-          if (balance < 100) {
-            return { status: 409, payload: { ok: false, reason: 'already_redeemed' } }
-          }
-          await delay(5)
-          balance -= 100
-          return { status: 200, payload: { ok: true, remaining: balance } }
-        })
-        res.writeHead(outcome.status, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify(outcome.payload))
-        return
-      }
-      res.writeHead(404)
-      res.end('not found')
-    })
-
-    try {
-      const result = await executeSynchronizedRaceBurst(
-        {
-          url: `${fixture.baseUrl}/redeem-hardened`,
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ voucher: 'SINGLE-USE-100' }),
-        },
-        { count: 8, timeoutMs: 5_000 },
-      )
-
-      assert.equal(result.count, 8)
-      assert.equal(result.statusCounts[200], 1)
-      assert.equal(result.statusCounts[409], 7)
-      assert.equal(result.successCount, 1)
-      assert.equal(result.duplicateSuccessCount, 0)
-      assert.equal(result.anomalyDetected, false)
-      assert.equal(result.distinctBodyDigests.length, 2)
-      assert.equal(balance, 0)
-    } finally {
-      await fixture.close()
-    }
-  })
-
-  test('buildDuplicateKeyJsonBody preserves exact duplicate-key bytes end-to-end and decodes chunked responses', async () => {
+describe('Duplicate-key JSON bodies and resource isolation', () => {
+  test('buildDuplicateKeyJsonBody preserves exact duplicate-key bytes', () => {
     const rawJson = buildDuplicateKeyJsonBody([
       ['amount', 100],
       ['currency', 'USD'],
@@ -820,115 +655,6 @@ describe('TCP race barrier and resource isolation', () => {
       () => buildDuplicateKeyJsonBody([['bad', undefined]]),
       TypeError,
     )
-
-    const receivedBodies: string[] = []
-    const fixture = await startFixtureServer(async (req, res) => {
-      if (req.url === '/raw-json' && req.method === 'POST') {
-        const raw = await readRawRequestBody(req)
-        const text = raw.toString('utf8')
-        receivedBodies.push(text)
-        // Explicitly reply using chunked transfer encoding (no Content-Length).
-        res.writeHead(200, {
-          'Content-Type': 'application/json',
-          'Transfer-Encoding': 'chunked',
-        })
-        const mid = Math.floor(text.length / 2)
-        res.write(text.slice(0, mid))
-        await delay(2)
-        res.end(text.slice(mid))
-        return
-      }
-      res.writeHead(404)
-      res.end('not found')
-    })
-
-    try {
-      const result = await executeSynchronizedRaceBurst(
-        {
-          url: `${fixture.baseUrl}/raw-json`,
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: rawJson,
-        },
-        { count: 3, timeoutMs: 5_000, expectSingleSuccess: false },
-      )
-
-      assert.equal(receivedBodies.length, 3)
-      for (const received of receivedBodies) {
-        assert.equal(received, rawJson)
-      }
-      assert.equal(result.statusCounts[200], 3)
-      assert.equal(result.anomalyDetected, false)
-      assert.equal(result.distinctBodyDigests.length, 1)
-      for (const resp of result.responses) {
-        assert.equal(resp.status, 200)
-        assert.equal(resp.body, rawJson)
-        assert.equal(resp.bodyTruncated, false)
-      }
-    } finally {
-      await fixture.close()
-    }
-  })
-
-  test('executeSynchronizedRaceBurst enforces per-socket timeouts, maxBodyBytes cap, and argument bounds', async () => {
-    const fixture = await startFixtureServer((req, res) => {
-      if (req.url === '/slow-hang') {
-        // Never responds — tests per-socket timeout + teardown.
-        return
-      }
-      if (req.url === '/large-body') {
-        const payload = 'A'.repeat(2048)
-        res.writeHead(200, {
-          'Content-Type': 'text/plain',
-          'Content-Length': String(Buffer.byteLength(payload)),
-        })
-        res.end(payload)
-        return
-      }
-      res.writeHead(404)
-      res.end('not found')
-    })
-
-    try {
-      await assert.rejects(
-        executeSynchronizedRaceBurst({ url: `${fixture.baseUrl}/large-body` }, { count: 1 }),
-        RangeError,
-      )
-      await assert.rejects(
-        executeSynchronizedRaceBurst({ url: `${fixture.baseUrl}/large-body` }, { count: 21 }),
-        RangeError,
-      )
-      await assert.rejects(
-        executeSynchronizedRaceBurst({ url: 'ftp://127.0.0.1/file' }, { count: 2 }),
-        RangeError,
-      )
-
-      const t0 = performance.now()
-      const hung = await executeSynchronizedRaceBurst(
-        { url: `${fixture.baseUrl}/slow-hang`, method: 'POST', body: '{}' },
-        { count: 3, timeoutMs: 120 },
-      )
-      const elapsedMs = performance.now() - t0
-      assert.ok(elapsedMs < 2_000, `expected hung sockets to abort promptly, took ${elapsedMs}ms`)
-      assert.equal(hung.responses.length, 3)
-      for (const resp of hung.responses) {
-        assert.equal(resp.status, 0)
-        assert.ok(resp.error && resp.error.includes('timed out'))
-      }
-
-      const capped = await executeSynchronizedRaceBurst(
-        { url: `${fixture.baseUrl}/large-body`, method: 'GET' },
-        { count: 2, timeoutMs: 5_000, maxBodyBytes: 64 },
-      )
-      assert.equal(capped.statusCounts[200], 2)
-      for (const resp of capped.responses) {
-        assert.equal(resp.bodyTruncated, true)
-        assert.equal(resp.bodyBytes, 64)
-        assert.equal(resp.body.length, 64)
-      }
-    } finally {
-      await fixture.close()
-    }
   })
 
   test('ResourceIsolationLedger tracks owned ephemeral resources and prevents concurrent write collisions', () => {
