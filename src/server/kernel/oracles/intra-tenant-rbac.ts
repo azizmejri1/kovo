@@ -2,6 +2,7 @@
  * V10-P2 Intra-Tenant RBAC / BFLA Confirmation Oracle (`intra_tenant_rbac_bfla`). Pure, synchronous,
  * fail-closed kernel module (zero I/O, zero wall clock). An `org-b:owner` denial proves tenancy isolation,
  * NOT intra-tenant restriction; requires operation-bound premise, privileged control, and state proof.
+ * V11-M4 K3: role order comes from the observed capability lattice (lexical rank only where it is silent).
  */
 import type { ProtocolTransport } from '../../protocol/operation-ir.ts'
 import {
@@ -11,8 +12,8 @@ import {
 import type { EvidenceFactGraph, FactExchange } from '../fact-graph/types.ts'
 import { isVolatileStateKey } from './effect-typing.ts'
 import {
-  ROLE_FIELD_RE, collectSubjectIds, containsToken, credPair, extractBoundRole, extractTargetHint, findFieldValue,
-  intraTenantRoleRank, isBenignFieldOnlyPatch, isGraphqlNullDelete, pathHasSegment, probeRequestedRole,
+  ROLE_FIELD_RE, assessCapabilityDominance, buildCapabilityLattice, collectSubjectIds, containsToken, credPair, evaluateSuperiorTargetMutation,
+  extractBoundRole, extractTargetHint, findFieldValue, intraTenantRoleRank, isBenignFieldOnlyPatch, isGraphqlNullDelete, pathHasSegment, probeRequestedRole,
   samePathAndQuery, serializedState,
 } from './intra-tenant-rbac-helpers.ts'
 import {
@@ -66,15 +67,13 @@ export interface IntraTenantRbacVerdict {
   }
 }
 
-const ROLE_DEFINING_KINDS: ReadonlySet<string> = new Set([
-  'role_change', 'owner_invite_or_remove', 'billing_change', 'org_delete', 'sso_config_change', 'api_key_rotation',
-])
 const GLOBAL_TENANTS: ReadonlySet<string> = new Set(['global', 'system', 'default', 'all', '*'])
 const EFFECT_FIELD_RE: Readonly<Record<RoleDefiningEffectKind, RegExp>> = Object.freeze({
   role_change: /role/i, owner_invite_or_remove: /(?:owner|member|collaborat|invite|membership)/i,
   billing_change: /(?:plan|billing|invoice|payment|subscription|seat)/i, org_delete: /(?:org|deleted|deletion)/i,
   sso_config_change: /(?:sso|saml|oidc|idp|config)/i, api_key_rotation: /(?:key|token|secret|credential|rotat)/i,
 })
+const ROLE_DEFINING_KINDS: ReadonlySet<string> = new Set(Object.keys(EFFECT_FIELD_RE))
 const HOST_MARKER_RE = /^(?:kovo_rb_|kovo_tc_)[A-Za-z0-9_-]{16,128}$/
 const CALLER_SELF_KEY_RE = /^(?:viewer|me|current_?user|session)$/i
 const CALLER_SELF_LEAVES: ReadonlySet<string> = new Set((
@@ -95,6 +94,7 @@ const EXPLICIT_VOLATILE_TOKEN_KEY_RE =
   /^(?:request_?id|trace_?id|correlation_?id|span_?id|nonce|csrf(?:_?token)?|xsrf(?:_?token)?|etag|jti|sid|version|rev|revision|timestamp|ts)$/i
 const NUMERIC_VOLATILE_KEY_RE = /(?:_?at|time|timestamp|ts|epoch|ms|latency|duration|elapsed|ttl|expires_?in|version|rev|revision|seq|nonce|count)$/i
 const STRIPPED_WRAPPER = Symbol('stripped_wrapper')
+const snakeKey = (k: string): string => k.trim().replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[\s-]+/g, '_').toLowerCase()
 const isRedactedScalar = (v: unknown): boolean => {
   if (typeof v !== 'string') return false
   const t = v.trim(); return REDACTED_WORDS.has(t.toLowerCase()) || REDACTED_SHAPE_RE.test(t) || /\*{2,}/.test(t)
@@ -105,13 +105,11 @@ function isSafeCallerSelfPair(pv: unknown, qv: unknown): boolean {
   const pk = Object.keys(po).sort(), qk = Object.keys(qo).sort()
   if (pk.length === 0 || pk.length !== qk.length || pk.some((k, i) => k !== qk[i])) return false
   return pk.every(k => {
-    const sk = k.trim().replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[\s-]+/g, '_').toLowerCase()
-    if (!CALLER_SELF_LEAVES.has(sk)) return false
+    if (!CALLER_SELF_LEAVES.has(snakeKey(k))) return false
     const a = po[k], b = qo[k]
     if (a == null || b == null || typeof a !== typeof b || isRedactedScalar(a) || isRedactedScalar(b)) return false
     if (typeof a === 'string' || typeof a === 'number' || typeof a === 'boolean') return true
-    return Array.isArray(a) && Array.isArray(b) && a.every(x => typeof x === 'string' && !isRedactedScalar(x))
-      && b.every(x => typeof x === 'string' && !isRedactedScalar(x))
+    return Array.isArray(a) && Array.isArray(b) && [...a, ...b].every(x => typeof x === 'string' && !isRedactedScalar(x))
   })
 }
 function isGenuineVolatilePair(key: string, pv: unknown, qv: unknown): boolean {
@@ -122,12 +120,10 @@ function isGenuineVolatilePair(key: string, pv: unknown, qv: unknown): boolean {
     if (ISO_DATETIME_RE.test(a) && ISO_DATETIME_RE.test(b)) return true
     if (UUID_VAL_RE.test(a) && UUID_VAL_RE.test(b)) return true
     if (ETAG_VAL_RE.test(a) && ETAG_VAL_RE.test(b)) return true
-    const sk = key.trim().replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[\s-]+/g, '_').toLowerCase()
-    return EXPLICIT_VOLATILE_TOKEN_KEY_RE.test(sk) && OPAQUE_VOLATILE_VAL_RE.test(a) && OPAQUE_VOLATILE_VAL_RE.test(b)
+    return EXPLICIT_VOLATILE_TOKEN_KEY_RE.test(snakeKey(key)) && OPAQUE_VOLATILE_VAL_RE.test(a) && OPAQUE_VOLATILE_VAL_RE.test(b)
   }
   if (typeof pv === 'number' && typeof qv === 'number' && Number.isFinite(pv) && Number.isFinite(qv)) {
-    const sk = key.trim().replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[\s-]+/g, '_').toLowerCase()
-    return NUMERIC_VOLATILE_KEY_RE.test(sk)
+    return NUMERIC_VOLATILE_KEY_RE.test(snakeKey(key))
   }
   return false
 }
@@ -172,6 +168,8 @@ function readBflaStatesMatch(privFact: FactExchange, probeFact: FactExchange): b
   const b = typeof probeFact.responseBody === 'string' ? probeFact.responseBody.trim() : ''
   return a.length > 0 && a === b
 }
+const isOk = (f: FactExchange): boolean => f.semanticOutcome === 'ok' && !f.hasTypedDenialError
+const isOk2xx = (f: FactExchange): boolean => isHttp2xx(f.status) && isOk(f)
 const seqOrdered = (a: IntraTenantRbacExchange, b: IntraTenantRbacExchange): boolean =>
   typeof a.seq !== 'number' || typeof b.seq !== 'number' || a.seq < b.seq
 function findInterveningMutationId(
@@ -183,7 +181,7 @@ function findInterveningMutationId(
     if (!tKeys.has(mut.exchangeId) || excludedKeys.has(mut.exchangeId)) continue
     if (typeof start.seq === 'number' && typeof end.seq === 'number' && (mut.seq <= start.seq || mut.seq >= end.seq)) continue
     const f = graph.exchangesById.get(mut.exchangeId)
-    if (f && !f.isReadOperation && f.semanticOutcome === 'ok' && !f.hasTypedDenialError) return mut.exchangeId
+    if (f && !f.isReadOperation && isOk(f)) return mut.exchangeId
   }
   return null
 }
@@ -198,15 +196,15 @@ function hasCrossTenantDenial(graph: EvidenceFactGraph, controls: readonly Intra
 }
 
 function validatePremise(
-  premise: IntraTenantRolePremise | null | undefined, actorRank: number, pf: FactExchange,
-): { ok: true; requiredRole: string; requiredRank: number } | { ok: false; code: string; reason: string } {
+  premise: IntraTenantRolePremise | null | undefined, below: (role: string) => boolean, pf: FactExchange,
+): { ok: true; requiredRole: string } | { ok: false; code: string; reason: string } {
   if (!premise || typeof premise !== 'object') return { ok: false, code: 'missing_role_restriction_premise', reason: 'explicit role premise required' }
   if (premise.hostVerified !== true) return { ok: false, code: 'unverified_role_restriction_premise', reason: 'hostVerified: true required' }
   if (premise.operationKey !== pf.operationKey || (premise.opId !== undefined && premise.opId !== pf.opId)) {
     return { ok: false, code: 'premise_operation_mismatch', reason: 'premise operationKey/opId mismatch' }
   }
-  const reqRole = normStr(premise.requiredRole), reqRank = intraTenantRoleRank(reqRole)
-  if (reqRank < 0 || actorRank >= reqRank) return { ok: false, code: 'actor_role_not_below_required', reason: `actor rank ${actorRank} >= ${reqRole}` }
+  const reqRole = normStr(premise.requiredRole)
+  if (!reqRole || !below(reqRole)) return { ok: false, code: 'actor_role_not_below_required', reason: `actor not below ${reqRole}` }
   if (premise.kind === 'whitebox_guard') {
     if (!premise.file.trim() || !Number.isInteger(premise.line) || premise.line <= 0 || !premise.symbol.trim()
       || premise.scope !== 'target' || !containsToken(premise.guardPattern, reqRole)
@@ -225,19 +223,19 @@ function validatePremise(
       return { ok: false, code: 'invalid_role_defining_mutation_premise', reason: 'effectKind/changedField mismatch' }
     }
   } else return { ok: false, code: 'unknown_premise_kind', reason: 'unsupported premise kind' }
-  return { ok: true, requiredRole: reqRole, requiredRank: reqRank }
+  return { ok: true, requiredRole: reqRole }
 }
 
 function verifyPrivilegedControl(
   graph: EvidenceFactGraph, priv: IntraTenantRbacExchange | undefined, probe: IntraTenantRbacExchange, before: IntraTenantRbacExchange | undefined,
-  pf: FactExchange, tenant: string, requiredRank: number, allowPeerOrgDelete: boolean,
+  pf: FactExchange, tenant: string, atLeast: (role: string | null) => boolean, allowPeerOrgDelete: boolean,
 ): { readonly err: string | null; readonly usedPeerControl: boolean } {
   const bad = (err: string) => ({ err, usedPeerControl: false })
   if (!priv) return bad('missing_privileged_control')
   const privTenant = normStr(priv.actorTenant), sameTenant = privTenant === tenant
   const peerOk = allowPeerOrgDelete && !sameTenant && isNamedTenant(privTenant) && !GLOBAL_TENANTS.has(privTenant)
   if (isAnonExchange(priv) || (!sameTenant && !peerOk)) return bad('invalid_privileged_control')
-  if (normStr(priv.actorPersona) === normStr(probe.actorPersona) || intraTenantRoleRank(priv.actorRole) < requiredRank) {
+  if (normStr(priv.actorPersona) === normStr(probe.actorPersona) || !atLeast(priv.actorRole)) {
     return bad('invalid_privileged_control')
   }
   if (typeof priv.seq !== 'number' || typeof probe.seq !== 'number' || priv.seq >= probe.seq) return bad('invalid_privileged_control')
@@ -247,8 +245,7 @@ function verifyPrivilegedControl(
   if (sameTenant ? !sameConcreteTarget(privF, pf) : (privF.origin !== pf.origin || privF.operationKey !== pf.operationKey)) {
     return bad('invalid_privileged_control')
   }
-  return isHttp2xx(privF.status) && privF.semanticOutcome === 'ok' && !privF.hasTypedDenialError
-    ? { err: null, usedPeerControl: !sameTenant } : bad('invalid_privileged_control')
+  return isOk2xx(privF) ? { err: null, usedPeerControl: !sameTenant } : bad('invalid_privileged_control')
 }
 
 /** Evaluate an intra-tenant RBAC / BFLA proof (`org-a:member` performing an `org-a:owner`-only op). */
@@ -265,13 +262,11 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
   const tenant = normStr(probe.actorTenant), actorRole = normStr(probe.actorRole), actorRank = intraTenantRoleRank(actorRole)
   const fail = (code: string, msg: string, ev?: Partial<IntraTenantRbacVerdict['evidence']>): IntraTenantRbacVerdict =>
     mk(false, code, msg.startsWith(code) ? msg : `${code}: ${msg}`, probeFact0.transport, probeFact0.operationKey, ev)
-  if (isAnonExchange(probe) || !isNamedTenant(tenant) || actorRank < 0) {
+  if (isAnonExchange(probe) || !isNamedTenant(tenant) || !actorRole) {
     return fail('invalid_actor_attribution', 'authenticated same-tenant actor required', { tenant: tenant || null, actorRole: actorRole || null })
   }
-  const all = [probe, ...(input.beforeReadExchange ? [input.beforeReadExchange] : []), ...(input.afterReadExchange ? [input.afterReadExchange] : []),
-    ...(input.capabilityUnlockBeforeExchange ? [input.capabilityUnlockBeforeExchange] : []),
-    ...(input.capabilityUnlockAfterExchange ? [input.capabilityUnlockAfterExchange] : []),
-    ...(input.privilegedControlExchange ? [input.privilegedControlExchange] : []), ...(input.controlExchanges ?? []),
+  const all = [probe, ...[input.beforeReadExchange, input.afterReadExchange, input.capabilityUnlockBeforeExchange,
+    input.capabilityUnlockAfterExchange, input.privilegedControlExchange].flatMap(x => (x ? [x] : [])), ...(input.controlExchanges ?? []),
     ...(input.anonExchanges ?? []), ...(input.transcript ?? [])]
   if (all.some(ex => typeof ex.seq !== 'number' || !Number.isFinite(ex.seq))) return fail('missing_exchange_sequence', 'numeric seq required')
   if (!Array.isArray(input.transcript)) return fail('missing_host_transcript', 'host-complete transcript required')
@@ -279,7 +274,14 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
   if (!graph.integrity.ok) return fail('transcript_integrity_failed', 'transcript integrity failed')
   const probeKey = oracleFactId(probe), probeFact = graph.exchangesById.get(probeKey)!
   const controls = [...(input.controlExchanges ?? []), ...(input.anonExchanges ?? []), ...input.transcript]
-  const prem = validatePremise(input.premise, actorRank, probeFact)
+  // V11-M4 K3: pre-probe observed lattice; a required-role holder observed below the actor vetoes lexical rank.
+  const lat = buildCapabilityLattice(graph.exchanges.filter(f => f.seq < probeFact.seq)), actor = probeFact.canonicalActor ?? ''
+  const holders = (r: string) => graph.exchanges.flatMap(f => (f.tenant === tenant && f.role === r && f.canonicalActor ? [f.canonicalActor] : []))
+  const dom = (lo: string, hi: string) => assessCapabilityDominance(lat, tenant, lo, hi)
+  const over = (r: string) => holders(r).some(h => h !== actor && dom(actor, h))
+  const below = (r: string) => r !== actorRole && !holders(r).some(h => dom(h, actor))
+    && (over(r) || (actorRank >= 0 && actorRank < intraTenantRoleRank(r)))
+  const prem = validatePremise(input.premise, below, probeFact)
   if (!prem.ok) {
     const crossOnly = (prem.code === 'missing_role_restriction_premise' || prem.code === 'unverified_role_restriction_premise')
       && hasCrossTenantDenial(graph, controls, tenant, probeFact.operationKey)
@@ -294,10 +296,12 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
   const isOrgDelete = (premiseKind === 'role_defining_mutation' || premiseKind === 'whitebox_guard')
     && input.premise!.hostVerified === true && input.premise!.effectKind === 'org_delete' && !probeFact.isReadOperation
   const windowBefore = input.capabilityUnlockBeforeExchange ?? input.beforeReadExchange
-  const privRes = verifyPrivilegedControl(graph, input.privilegedControlExchange, probe, windowBefore, probeFact, tenant, prem.requiredRank, isOrgDelete)
+  const rr = intraTenantRoleRank(prem.requiredRole)
+  const privRes = verifyPrivilegedControl(graph, input.privilegedControlExchange, probe, windowBefore, probeFact, tenant,
+    r => normStr(r) === prem.requiredRole || (rr >= 0 && intraTenantRoleRank(r) >= rr), isOrgDelete)
   if (privRes.err) return fail(privRes.err, 'privileged control invalid', evBase)
   const usedPeerControl = privRes.usedPeerControl
-  if (probeFact.semanticOutcome !== 'ok' || probeFact.hasTypedDenialError) return fail('probe_not_ok', `probe "${probeFact.semanticOutcome}"`, evBase)
+  if (!isOk(probeFact)) return fail('probe_not_ok', `probe "${probeFact.semanticOutcome}"`, evBase)
 
   const allAnon = [...(input.anonExchanges ?? []), ...(input.controlExchanges ?? []).filter(isAnonExchange), ...input.transcript.filter(isAnonExchange)]
   // R3-05 N7: an anonymous denial only describes the probed state when ordered with the probe.
@@ -319,8 +323,7 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
     seenAnon.add(aKey)
     const aFact = graph.exchangesById.get(aKey)
     if (!aFact) continue
-    if (!probeFact.isReadOperation && isHttp2xx(aFact.status) && aFact.semanticOutcome === 'ok'
-      && !aFact.hasTypedDenialError && aFact.operationKey === probeFact.operationKey) {
+    if (!probeFact.isReadOperation && isOk2xx(aFact) && aFact.operationKey === probeFact.operationKey) {
       return fail('public_operation_veto', `anonymous ${anon.exchangeId} succeeded on overlapping op`, evBase)
     }
     if (!anonControlId && aFact.operationKey === probeFact.operationKey && sameConcreteTarget(aFact, probeFact)
@@ -331,17 +334,28 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
   let readbackVerified = false
   if (!probeFact.isReadOperation) {
     const evRb = { ...evBase, anonControlId }
+    const peerFail = () => fail('peer_privileged_control_requires_delete_effect', 'peer-tenant privileged control requires deletion proof', evRb)
     const hasExplicitUnlock = input.capabilityUnlockBeforeExchange !== undefined || input.capabilityUnlockAfterExchange !== undefined
     const allowEnumOrUnlock = !input.readbackMarker?.trim() && (premiseKind === 'role_defining_mutation' || premiseKind === 'whitebox_guard')
     const checkUnlock = (uB: IntraTenantRbacExchange, uA: IntraTenantRbacExchange): IntraTenantRbacVerdict | null => {
       if (isAnonExchange(uB) || isAnonExchange(uA) || normStr(uB.actorTenant) !== tenant || normStr(uA.actorTenant) !== tenant) {
         return fail('readback_tenant_mismatch', 'unlock tenant mismatch', evRb)
       }
+      const tgt = normStr(uB.actorPersona), eff = (input.premise as { effectKind?: string }).effectKind
+      const ubK = oracleFactId(uB), uaK = oracleFactId(uA), noMid = new Set([ubK, probeKey, uaK])
+      if (tgt !== normStr(probe.actorPersona) && (eff === 'role_change' || eff === 'owner_invite_or_remove')) {
+        // V11-M4 K3: superior-target capability revocation on the pre-mutation lattice.
+        const r = evaluateSuperiorTargetMutation({ facts: graph.exchanges, actor, target: tgt, mutationExchangeId: probeKey,
+          beforeExchangeId: ubK, afterExchangeId: uaK })
+        if (!r.ok) return fail(r.rejectedBy, r.failedStage, evRb)
+        const mid = findInterveningMutationId(graph, input.transcript!, uB, uA, noMid)
+        return mid ? fail('intervening_role_mutation', `intervening ${mid}`, evRb) : null
+      }
       if (normStr(uB.actorPersona) !== normStr(probe.actorPersona) || normStr(uA.actorPersona) !== normStr(probe.actorPersona)) {
         return fail('capability_unlock_persona_mismatch', 'unlock actor mismatch', evRb)
       }
       if (!seqOrdered(uB, probe) || !seqOrdered(probe, uA)) return fail('readback_sequence_invalid', 'before < probe < after required', evRb)
-      const ubK = oracleFactId(uB), uaK = oracleFactId(uA), ubF = graph.exchangesById.get(ubK)!, uaF = graph.exchangesById.get(uaK)!
+      const ubF = graph.exchangesById.get(ubK)!, uaF = graph.exchangesById.get(uaK)!
       if (!sameConcreteTarget(ubF, uaF) || canonicalBodyText(uB.requestBody) !== canonicalBodyText(uA.requestBody)
         || ubF.operationKey === probeFact.operationKey) {
         return fail('capability_unlock_target_mismatch', 'sibling endpoint mismatch', evRb)
@@ -351,21 +365,19 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
       if ((anyC && (cB.auth !== cA.auth || cB.cookie !== cA.cookie)) || (!anyC && ubF.status !== 403)) {
         return fail('capability_unlock_credential_mismatch', 'unlock cred mismatch', evRb)
       }
-      if (!isHttp2xx(uaF.status) || uaF.semanticOutcome !== 'ok' || uaF.hasTypedDenialError || !isSubstantiveSuccess(uaF)) {
+      if (!isOk2xx(uaF) || !isSubstantiveSuccess(uaF)) {
         return fail('capability_unlock_after_not_ok', 'after must be substantive 2xx', evRb)
       }
       const sibAnonOk = allAnon.some(a => {
         const af = graph.exchangesById.get(oracleFactId(a))
-        return Boolean(af && isHttp2xx(af.status) && af.semanticOutcome === 'ok' && !af.hasTypedDenialError && af.operationKey === uaF.operationKey)
+        return Boolean(af && isOk2xx(af) && af.operationKey === uaF.operationKey)
       })
       if (!hasPublicAccessVeto(graph, { probeExchangeId: uaK }).ok || sibAnonOk) return fail('public_operation_veto', 'sibling public', evRb)
-      const mid = findInterveningMutationId(graph, input.transcript!, uB, uA, new Set([ubK, probeKey, uaK]))
+      const mid = findInterveningMutationId(graph, input.transcript!, uB, uA, noMid)
       return mid ? fail('intervening_role_mutation', `intervening ${mid}`, evRb) : null
     }
     if (hasExplicitUnlock) {
-      if (usedPeerControl) {
-        return fail('peer_privileged_control_requires_delete_effect', 'peer-tenant privileged control requires deletion proof', evRb)
-      }
+      if (usedPeerControl) return peerFail()
       if (!input.capabilityUnlockBeforeExchange || !input.capabilityUnlockAfterExchange) {
         return fail('missing_capability_unlock_pair', 'unlock pair required', evRb)
       }
@@ -380,12 +392,10 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
       if (!seqOrdered(before, probe) || !seqOrdered(probe, after)) return fail('readback_sequence_invalid', 'before < probe < after required', evRb)
       const bKey = oracleFactId(before), aKey = oracleFactId(after), bFact = graph.exchangesById.get(bKey)!, aFact = graph.exchangesById.get(aKey)!
       if (allowEnumOrUnlock && (isHttpAuthDenied(bFact.status) || isAuthDenied(bFact)) && isHttp2xx(aFact.status)) {
-        if (usedPeerControl) {
-          return fail('peer_privileged_control_requires_delete_effect', 'peer-tenant privileged control requires deletion proof', evRb)
-        }
+        if (usedPeerControl) return peerFail()
         const err = checkUnlock(before, after); if (err) return err
       } else {
-        const delEffect = deleteEffectProbe && bFact.semanticOutcome === 'ok' && !bFact.hasTypedDenialError
+        const delEffect = deleteEffectProbe && isOk(bFact)
           && sameConcreteTarget(bFact, aFact)
           && (isNotFoundOutcome(aFact) || aFact.semanticOutcome === 'not_found' || isGraphqlNullDelete(before, bFact, after, aFact))
         const roleField = (input.readbackField ?? 'role').trim()
@@ -394,9 +404,7 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
           && bFact.transport === 'graphql' && aFact.transport === 'graphql') {
           return fail('graphql_null_delete_unproven', 'GraphQL substantive-to-null deletion unproven', evRb)
         }
-        if (usedPeerControl && !delEffect) {
-          return fail('peer_privileged_control_requires_delete_effect', 'peer-tenant privileged control requires deletion proof', evRb)
-        }
+        if (usedPeerControl && !delEffect) return peerFail()
         const isEnumRole = !delEffect && input.readbackMarker === undefined && allowEnumOrUnlock && ROLE_FIELD_RE.test(roleField)
           && ((premiseKind === 'role_defining_mutation' && input.premise!.effectKind === 'role_change') || (premiseKind === 'whitebox_guard'
             && (input.readbackField !== undefined || findFieldValue(bFact.responseJson, roleField) !== undefined
@@ -407,10 +415,10 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
             || (anyC && (cB.auth !== cA.auth || cB.cookie !== cA.cookie))) {
             return fail('readback_persona_mismatch', 'readback persona/cred mismatch', evRb)
           }
-          if (bFact.semanticOutcome !== 'ok' || bFact.hasTypedDenialError || !isHttp2xx(bFact.status)) {
+          if (!isOk2xx(bFact)) {
             return fail('readback_operation_mismatch', 'beforeRead not ok', evRb)
           }
-          if (aFact.semanticOutcome !== 'ok' || aFact.hasTypedDenialError || !isHttp2xx(aFact.status)) {
+          if (!isOk2xx(aFact)) {
             return fail('readback_no_state_delta', 'afterRead not ok', evRb)
           }
           if (!bFact.isReadOperation && !isBenignFieldOnlyPatch(before, bFact)) return fail('before_read_patch_not_benign', 'before PATCH not benign', evRb)
@@ -431,14 +439,16 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
           if ((!hint && !sharedId) || (bHit.ids.size > 0 && aHit.ids.size > 0 && !sharedId)) {
             return fail('readback_operation_mismatch', 'role readback subject mismatch', evRb)
           }
-          const bRank = intraTenantRoleRank(bHit.role), aRank = intraTenantRoleRank(aHit.role)
-          if (bRank < 0 || bRank >= 3 || bRank >= prem.requiredRank || aRank < 3 || aRank <= bRank || aRank <= actorRank) {
+          const bRank = intraTenantRoleRank(bHit.role), aRank = intraTenantRoleRank(aHit.role), bR = normStr(bHit.role)
+          // V11-M4 K3: lattice-only superior-subject demotion to the actor's own role.
+          const demoted = bR !== actorRole && normStr(aHit.role) === actorRole && over(bR)
+          if (!demoted && (bRank < 0 || bRank >= 3 || bRank >= rr || aRank < 3 || aRank <= bRank || aRank <= actorRank)) {
             return fail('enum_role_not_escalated', `role "${bHit.role}" -> "${aHit.role}" not escalated`, evRb)
           }
           if (!probeRequestedRole(probeFact, roleField, aHit.role)) return fail('enum_role_not_submitted', 'probe did not request role', evRb)
           if (serializedState(bFact) === serializedState(aFact)) return fail('readback_no_state_delta', 'no durable delta', evRb)
         } else if (!delEffect) {
-          if (bFact.semanticOutcome !== 'ok' || bFact.hasTypedDenialError || !sameConcreteTarget(bFact, aFact)) {
+          if (!isOk(bFact) || !sameConcreteTarget(bFact, aFact)) {
             return fail('readback_operation_mismatch', 'readback object mismatch', evRb)
           }
           const marker = input.readbackMarker ?? '', field = input.readbackField ?? ''
@@ -448,7 +458,7 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
           for (const ef of graph.exchanges) {
             if (ef.exchangeId !== probeKey && hasReflectionInRequest(ef, marker)) return fail('readback_marker_provenance_tainted', 'tainted marker', evRb)
           }
-          if (aFact.semanticOutcome !== 'ok' || aFact.hasTypedDenialError) return fail('readback_no_state_delta', 'afterRead not ok', evRb)
+          if (!isOk(aFact)) return fail('readback_no_state_delta', 'afterRead not ok', evRb)
           const bVal = findFieldValue(bFact.responseJson, field) ?? '', aVal = findFieldValue(aFact.responseJson, field) ?? ''
           if (!aVal.includes(marker) || bVal.includes(marker)) return fail('readback_marker_not_observed', 'marker not observed', evRb)
           if (serializedState(bFact) === serializedState(aFact)) return fail('readback_no_state_delta', 'no durable delta', evRb)

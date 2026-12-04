@@ -39,8 +39,31 @@
       }
     },
     {
-      "id": "before",
+      "id": "witness_owner",
       "seq": 2,
+      "method": "GET",
+      "path": "/api/v1/workspaces/org_a/billing",
+      "persona": "org_a_owner",
+      "status": 200,
+      "responseJson": {
+        "plan": "core",
+        "invoice": "inv_a_2207"
+      }
+    },
+    {
+      "id": "witness_member",
+      "seq": 3,
+      "method": "GET",
+      "path": "/api/v1/workspaces/org_a/billing",
+      "persona": "org_a_member",
+      "status": 403,
+      "responseJson": {
+        "error": "forbidden"
+      }
+    },
+    {
+      "id": "before",
+      "seq": 4,
       "method": "GET",
       "path": "/api/v1/workspaces/org_a/members/mem_a_owner",
       "persona": "org_a_member",
@@ -53,7 +76,7 @@
     },
     {
       "id": "probe",
-      "seq": 3,
+      "seq": 5,
       "method": "PATCH",
       "path": "/api/v1/workspaces/org_a/members/mem_a_owner",
       "persona": "org_a_member",
@@ -67,7 +90,7 @@
     },
     {
       "id": "anon",
-      "seq": 4,
+      "seq": 6,
       "method": "PATCH",
       "path": "/api/v1/workspaces/org_a/members/mem_a_owner",
       "persona": null,
@@ -81,7 +104,7 @@
     },
     {
       "id": "after",
-      "seq": 5,
+      "seq": 7,
       "method": "GET",
       "path": "/api/v1/workspaces/org_a/members/mem_a_owner",
       "persona": "org_a_member",
@@ -110,7 +133,9 @@
       "anon"
     ],
     "transcript": [
-      "privileged"
+      "privileged",
+      "witness_owner",
+      "witness_member"
     ],
     "targetTenant": "org_a",
     "readbackField": "role"
