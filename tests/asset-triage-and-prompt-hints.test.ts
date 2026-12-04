@@ -57,7 +57,6 @@ import type { InvestigatorAction } from '../src/server/engine/index.ts'
 import { runOption7V9Engine } from '../src/server/engine/option7-coordinator.ts'
 import { buildVerifyRecoveryHint } from '../src/server/engine/option7-tools.ts'
 import {
-  isAssetFullyConfirmedForWave2,
   isHeaderPresenceOrGatewayHypothesis,
   isStructuralVerifyReject,
   MAX_IDENTICAL_STRUCTURAL_VERIFY_REJECTS,
@@ -775,9 +774,6 @@ describe('anon sentinel and corroborated-verify prompt hints', () => {
    *   3. `renderVerifyCorroboratedReminder` (unit + live `http_send` verifyHint + turn-10 nudge) prints concrete
    *      `(advisoryId, packageName)` pairs verbatim from `sca_config` leads plus concrete `signed_url_upload_policy` and
    *      `xff_ratelimit_bypass` example calls.
-   *   4. Multi-origin Wave-2 continuation (`isAssetFullyConfirmedForWave2` + live `runOption7V9Engine`) does NOT drop a
-   *      multi-origin card after 1 origin confirms when another origin on that card still has unconfirmed leads, while
-   *      single-origin cards and fully-confirmed multi-origin cards are excluded cleanly.
    *
    * Synthetic benign fixtures only; zero source-text assertions.
    */
@@ -983,28 +979,6 @@ describe('anon sentinel and corroborated-verify prompt hints', () => {
       assert.ok(verifyHints.some(h => h.includes('CVE-2026-99999') && h.includes('acme-pkg')), JSON.stringify(verifyHints.slice(0, 2)))
       assert.ok(nudges.length > 0 && nudges.every(n => n.includes('CVE-2026-99999') && n.includes('acme-pkg')), JSON.stringify(nudges))
     })
-  })
-
-  describe('CA-W1 4: multi-origin Wave-2 continuation stays eligible after 1 origin confirms', () => {
-    test('isAssetFullyConfirmedForWave2 excludes confirmed single-origin cards and fully-confirmed multi-origin cards, but retains multi-origin cards with unconfirmed leads', () => {
-      const leadA: CodeAuditHypothesis = { id: 'la', origin: ORIGIN_A, method: 'POST', pathTemplate: '/api/docs', summary: 'lead a' }
-      const leadB: CodeAuditHypothesis = { id: 'lb', origin: ORIGIN_B, method: 'POST', pathTemplate: '/api/files', summary: 'lead b' }
-      const single = makeAsset([ORIGIN_A], [makeRoute(ORIGIN_A, 'POST', '/api/docs')], [leadA])
-      const multi = makeAsset([ORIGIN_A, ORIGIN_B], [makeRoute(ORIGIN_A, 'POST', '/api/docs'), makeRoute(ORIGIN_B, 'POST', '/api/files')], [leadA, leadB])
-
-      assert.equal(isAssetFullyConfirmedForWave2(single, []), false)
-      assert.equal(isAssetFullyConfirmedForWave2(single, [{ assetId: single.assetId, terminal: { origin: ORIGIN_A } }]), true, 'single-origin card excluded once confirmed')
-      assert.equal(isAssetFullyConfirmedForWave2(multi, [{ assetId: multi.assetId, terminal: { origin: ORIGIN_A } }]), false, 'multi-origin card stays eligible while ORIGIN_B still has unconfirmed lead')
-      assert.equal(
-        isAssetFullyConfirmedForWave2(multi, [
-          { assetId: multi.assetId, terminal: { origin: ORIGIN_A } },
-          { assetId: multi.assetId, terminal: { origin: ORIGIN_B } },
-        ]),
-        true,
-        'multi-origin card excluded once every lead origin is confirmed',
-      )
-    })
-
   })
 })
 

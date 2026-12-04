@@ -11,7 +11,6 @@ import test from 'node:test'
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import type { DataAccessObligation } from '../src/server/discovery/audit/data-access-obligations.ts'
 import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
-import { computeBudgetGovernedTurnCap, computeV9TotalTurnCap } from '../src/server/engine/broker-policy.ts'
 import { DEEP_RUN_MAX_ASSETS, resolveDeepRunMaxAssets, resolveLeadMarketBreadth } from '../src/server/engine/deep-run-breadth.ts'
 import { HIGH_CONFIDENCE_LEAD_EVIDENCE, LeadMarket, leadEscalationRejectThreshold, MAX_LEAD_MARKET_CAPACITY } from '../src/server/engine/lead-market.ts'
 import { OPTION7_PI_TOOLS } from '../src/server/engine/live-turn-driver.ts'
@@ -430,16 +429,12 @@ test('5: source tools carry no consecutive/total cap; only identical zero-progre
   }
 })
 
-test('6: deep-run-breadth and broker-policy retire 12-card / 900-turn caps when Lead Market is enabled while keeping defaults unchanged', async () => {
+test('6: deep-run-breadth retires the 12-card cap when Lead Market is enabled while keeping defaults unchanged', async () => {
   assert.equal(DEEP_RUN_MAX_ASSETS, 12)
   assert.equal(resolveDeepRunMaxAssets({ endpoints: 50, origins: 1, budgetUsd: 10, deadlineMinutes: 30 }), 12)
   assert.equal(resolveLeadMarketBreadth({ endpoints: 50, origins: 1, budgetUsd: 10, deadlineMinutes: 30, leadMarketEnabled: false }), 12)
   const widened = resolveLeadMarketBreadth({ endpoints: 50, origins: 1, budgetUsd: 10, deadlineMinutes: 30, leadCount: 80, leadMarketEnabled: true })
   assert.ok(typeof widened === 'number' && widened >= 80 && widened <= 250, `expected widened breadth in [80,250], got ${widened}`)
-
-  assert.equal(computeBudgetGovernedTurnCap({ minutes: 30, originCount: 2, budgetUsd: 20, leadMarketEnabled: false }), computeV9TotalTurnCap(30, 2))
-  const widenedTurns = computeBudgetGovernedTurnCap({ minutes: 30, originCount: 2, budgetUsd: 20, leadMarketEnabled: true })
-  assert.ok(widenedTurns > computeV9TotalTurnCap(30, 2) && widenedTurns <= 2400)
 
   // Full Lead Market coordinator run (gated on via leadMarketEnabled: true)
   const res = await runOption7V9Engine({

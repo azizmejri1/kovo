@@ -267,40 +267,5 @@ export function isPolicyOnlySummary(summary: string): boolean {
   } catch { return false }
 }
 
-/** Global Wave 1 + Wave 2 turn scaling: per run-minute, per approved origin, a floor, and a finite DoS ceiling. */
-export const V9_TOTAL_TURNS_PER_MINUTE = 14
-export const V9_TOTAL_TURNS_PER_ORIGIN = 12
-export const V9_MIN_TOTAL_TURNS = 220
-/** Finite DoS ceiling; 900 so 40-60m deep single-origin audits keep Wave-2 headroom past Wave-1's ~220-turn spend. */
-export const V9_MAX_TOTAL_TURNS = 900
 /** Finite credit for turns whose every tool call was a pure policy rejection (never charged against the turn cap up to this). */
 export const V9_MAX_POLICY_ONLY_TURN_CREDIT = 64
-
-/** `min(900, max(220, floor(minutes * 14) + origins * 12))`; `0` once the window is exhausted. Never below the legacy minutes-only scaling. */
-export function computeV9TotalTurnCap(minutes: number, originCount: number): number {
-  if (!Number.isFinite(minutes) || minutes <= 0) return 0
-  const origins = Number.isFinite(originCount) ? Math.max(0, Math.floor(originCount)) : 0
-  return Math.min(V9_MAX_TOTAL_TURNS, Math.max(V9_MIN_TOTAL_TURNS, Math.floor(minutes * V9_TOTAL_TURNS_PER_MINUTE) + origins * V9_TOTAL_TURNS_PER_ORIGIN))
-}
-
-/** Finite DoS ceiling for v10 budget-governed Lead Market runs (prevents unbounded turn loops even on large USD ceilings). */
-export const V10_LEAD_MARKET_MAX_TURNS = 2400
-
-/**
- * Budget-governed turn ceiling for v10 Lead Market runs: preserves `computeV9TotalTurnCap` verbatim when
- * `leadMarketEnabled` is false, and widens proportionally to `budgetUsd` (bounded by `V10_LEAD_MARKET_MAX_TURNS`)
- * when the Lead Market + SpendController governs run termination.
- */
-export function computeBudgetGovernedTurnCap(input: {
-  readonly minutes: number
-  readonly originCount: number
-  readonly budgetUsd?: number
-  readonly leadMarketEnabled?: boolean
-}): number {
-  const base = computeV9TotalTurnCap(input.minutes, input.originCount)
-  if (base === 0 || input.leadMarketEnabled !== true) return base
-  const budget = typeof input.budgetUsd === 'number' && Number.isFinite(input.budgetUsd) && input.budgetUsd > 0 ? input.budgetUsd : 0
-  if (budget <= 0) return base
-  const budgetScaled = Math.max(base, Math.floor(base + budget * 45))
-  return Math.min(V10_LEAD_MARKET_MAX_TURNS, budgetScaled)
-}
