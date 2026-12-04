@@ -3,6 +3,11 @@
  * investigator loop with bounded per-turn stall timeouts (derived from `resolveProviderRuntimePolicy`
  * `noTokenWatchdogMs`, never the 180s worker ceiling) and full-turn failover across all candidate
  * profiles (including mid-stream SSE stalls after `start` / partial deltas).
+ *
+ * Provider health is RUN-scoped (`runProviderCircuit`): every parallel hunter / planner / asset turn of a
+ * run shares one circuit, so a sibling's stall / 429 / repeated 5xx cools that profile for everyone. Each
+ * failover hop re-routes through the shared circuit (a profile cooled mid-turn is skipped in 0ms), and a
+ * stall trip preempts sibling attempts still waiting on the same profile without any streamed content.
  */
 import type { JsonObject, Message, Tool } from '@earendil-works/pi-ai'
 import { arr, map, num, obj, opt, str, unknown } from '@earendil-works/pi-schema'
@@ -16,7 +21,8 @@ import { CASSETTE_PLAYBACK_ENV, CASSETTE_RECORD_ENV, createCassettePlayer, creat
 import type { ContextMessage } from './context-fork.ts'
 import { attachAssistantOutput } from './live-transcript-writer.ts'
 import type { InvestigatorAction, Option7TurnDriver, Option7TurnRequest } from './option7-coordinator.ts'
-import { ProviderCircuitBreakerRouter, type ProviderCircuitFailureKind } from './provider-circuit-breaker.ts'
+import type { ProviderCircuitFailureKind } from './provider-circuit-breaker.ts'
+import { runProviderCircuit } from './run-provider-circuit.ts'
 
 export interface V9TurnTimeoutOverrides {
   readonly firstEventTimeoutMs?: number
@@ -228,6 +234,18 @@ function toCircuitFailureKind(typed: ProviderFailureError | null): ProviderCircu
   return 'other'
 }
 
+/** One in-flight provider attempt, tracked so a sibling's stall trip can preempt it. */
+interface InFlightAttempt {
+  readonly controller: AbortController
+  readonly startedAtMs: number
+  readonly preemptible: boolean
+  /** True once the stream produced any content/tool/thinking event (a live stream is never preempted). */
+  live: boolean
+  preempted: boolean
+}
+
+const PREEMPTED_MESSAGE = 'Preempted: a sibling turn observed this provider stall; failing over early.'
+
 interface CandidateAttemptOutcome {
   readonly ok: boolean
   readonly terminated: boolean
@@ -239,6 +257,7 @@ interface CandidateAttemptOutcome {
   readonly retryAfterMs?: number | null
   readonly hard?: boolean
   readonly profileFailureRecorded?: boolean
+  readonly preempted?: boolean
   readonly elapsedMs: number
 }
 
@@ -249,12 +268,16 @@ async function runCandidateAttempt(
   sessionKey: string,
   remainingMs: number,
   assertTurnBudget: () => void,
+  attempt: InFlightAttempt,
 ): Promise<CandidateAttemptOutcome> {
-  const attemptStartMs = Date.now()
+  const attemptStartMs = attempt.startedAtMs
   const oneShotPlanner = isOneShotPlannerRequest(req)
   const effectiveRole = req.role === 'reasoning' ? 'reasoning' : 'tactical'
   const timeouts = resolveV9TurnTimeouts(candidate, remainingMs, deps.turnTimeouts, { isOneShotPlanner: oneShotPlanner, role: effectiveRole })
-  const turnController = new AbortController()
+  const turnController = attempt.controller
+  const preemptedOutcome = (elapsedMs: number): CandidateAttemptOutcome => ({
+    ok: false, terminated: false, failureKind: 'stall_timeout', failureMessage: PREEMPTED_MESSAGE, retryable: true, hard: false, preempted: true, elapsedMs,
+  })
   const hardGuardMs = Math.max(100, Math.min(remainingMs, timeouts.totalTimeoutMs + 500))
   const hardTimer = setTimeout(() => {
     turnController.abort(new ProviderFailureError('The v9 model turn timed out.', { kind: 'stall', emitted: false, retryable: true, hard: false, profileId: candidate.id }))
@@ -284,7 +307,10 @@ async function runCandidateAttempt(
     const allowedTools = new Set(req.toolNames)
     const activeTools = req.toolNames.length === 0 ? [] : OPTION7_PI_TOOLS.filter(t => allowedTools.has(t.name))
     const stream = models.stream(model, { systemPrompt, messages: piMessages, ...(activeTools.length > 0 ? { tools: activeTools } : {}) }, { sessionId: sessionKey, signal: attemptSignal })
-    for await (const _ev of stream) { /* drain */ }
+    for await (const ev of stream) {
+      const type = (ev as { type?: unknown }).type
+      if (!attempt.live && type !== 'start' && type !== 'error' && type !== 'done') attempt.live = true
+    }
     const result = await stream.result()
     const elapsedMs = Date.now() - attemptStartMs
     if (result.stopReason === 'aborted') {
@@ -292,6 +318,7 @@ async function runCandidateAttempt(
         if (deps.metrics.terminationReason === 'completed') deps.metrics.terminationReason = Date.now() >= deps.deadlineMs ? 'timed_out' : 'aborted'
         return { ok: false, terminated: true, elapsedMs }
       }
+      if (attempt.preempted) return preemptedOutcome(elapsedMs)
       return { ok: false, terminated: false, failureKind: 'stall_timeout', failureMessage: 'The v9 model turn timed out.', retryable: true, hard: false, profileFailureRecorded, elapsedMs }
     }
     if (result.stopReason === 'error') {
@@ -310,6 +337,7 @@ async function runCandidateAttempt(
     const elapsedMs = Date.now() - attemptStartMs
     if (err instanceof BudgetExceededError) { deps.metrics.terminationReason = 'budget_exhausted'; return { ok: false, terminated: true, elapsedMs } }
     if (deps.signal.aborted || Date.now() >= deps.deadlineMs) { deps.metrics.terminationReason = Date.now() >= deps.deadlineMs ? 'timed_out' : 'aborted'; return { ok: false, terminated: true, elapsedMs } }
+    if (attempt.preempted) return preemptedOutcome(elapsedMs)
     const typed = err instanceof ProviderFailureError ? err : classifyProviderFailure(err, { profileId: candidate.id })
     const rawMsg = err instanceof Error ? err.message : String(err)
     return {
@@ -345,7 +373,31 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
   const cassetteOrigins = (playbackPath || recordPath) ? resolveCassetteOrigins(deps) : []
   const player = playbackPath ? createCassettePlayer(playbackPath, cassetteOrigins) : null
   const recorder = recordPath ? createCassetteRecorder(recordPath, { knownOrigins: cassetteOrigins, secrets: deps.secrets }) : null
-  const circuitRouter = new ProviderCircuitBreakerRouter()
+  const circuitRouter = runProviderCircuit(deps.run.id)
+  const inFlight = new Map<string, Set<InFlightAttempt>>()
+  /** Abort sibling attempts still silently waiting on a profile that just tripped on a stall. */
+  const preemptSilentSiblings = (profileId: string, tripAtMs: number): number => {
+    let preempted = 0
+    for (const sibling of inFlight.get(profileId) ?? []) {
+      if (!sibling.preemptible || sibling.live || sibling.preempted || sibling.startedAtMs >= tripAtMs) continue
+      sibling.preempted = true
+      preempted += 1
+      sibling.controller.abort(new ProviderFailureError(PREEMPTED_MESSAGE, { kind: 'stall', emitted: false, retryable: true, hard: false, profileId }))
+    }
+    return preempted
+  }
+  let lastAllCoolingEventMs = 0
+  const noteAllCooling = (req: Option7TurnRequest, profileIds: readonly string[]): void => {
+    const now = Date.now()
+    if (now - lastAllCoolingEventMs < 30_000) return
+    lastAllCoolingEventMs = now
+    try {
+      deps.storage.event(deps.run.id, 'v9.option7.provider_cooldown_all_open', `Option 7 v9: every provider profile is cooling down; routing ${req.asset.assetId} turn ${req.turn} to the earliest-expiring profile.`, {
+        assetId: req.asset.assetId, turn: req.turn, profileIds: [...profileIds],
+        cooldownRemainingMs: profileIds.map(id => circuitRouter.cooldownRemainingMs(id)),
+      })
+    } catch { /* telemetry is additive */ }
+  }
   const turnWindowMs = deps.maxDurationMs ?? Math.max(0, deps.deadlineMs - Date.now())
   const turnBudgetUsd = deps.budgetUsd ?? Number(deps.run.budgetUsd)
   const maxGlobalTurns = computeV9MaxGlobalTurns(turnWindowMs, turnBudgetUsd)
@@ -378,19 +430,48 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
     const sessionKey = oneShotPlanner
       ? `kovo:${deps.run.id}:v9:${req.asset.assetId}:${req.branchId}`
       : `kovo:${deps.run.id}:v9:${req.asset.assetId}`
-    const { ordered } = circuitRouter.orderCandidates(activePool, oneShotPlanner ? undefined : { sessionId: sessionKey })
-    const plan = ordered.length === 1 ? [ordered[0]!, ordered[0]!] : ordered
+    const { ordered, allOpenFallback } = circuitRouter.orderCandidates(activePool, oneShotPlanner ? undefined : { sessionId: sessionKey })
+    if (allOpenFallback && ordered.length > 1) noteAllCooling(req, ordered.map(c => c.id))
+    const single = ordered.length === 1
+    const plan = single ? [ordered[0]!, ordered[0]!] : [...ordered]
     const failureSummaries: string[] = []
 
     for (let i = 0; i < plan.length; i += 1) {
       if (deps.checkRunLimit() !== null) return []
       const remainingMs = deps.deadlineMs - Date.now()
       if (remainingMs <= 0) { deps.metrics.terminationReason = 'timed_out'; return [] }
+      if (i > 0 && !single && !allOpenFallback) {
+        // Re-route the remaining hops through the shared run circuit: a sibling may have cooled one of them
+        // while this turn's previous hop was in flight. All-cooling keeps ONE earliest-expiry hop (fail-available).
+        const remaining = plan.slice(i)
+        const rerouted = circuitRouter.orderCandidates(remaining)
+        const next = rerouted.allOpenFallback ? rerouted.ordered.slice(0, 1) : rerouted.ordered
+        const skipped = remaining.filter(c => !next.includes(c))
+        if (skipped.length > 0) {
+          try {
+            deps.storage.event(deps.run.id, 'v9.option7.provider_cooldown_skip', `Option 7 v9 skipped ${skipped.length} cooling profile(s) on ${req.asset.assetId} turn ${req.turn}.`, {
+              assetId: req.asset.assetId, turn: req.turn, skippedProfileIds: skipped.map(c => c.id),
+              cooldownRemainingMs: skipped.map(c => circuitRouter.cooldownRemainingMs(c.id)), allCooling: rerouted.allOpenFallback,
+            })
+          } catch { /* telemetry is additive */ }
+        }
+        plan.splice(i, plan.length - i, ...next)
+        if (i >= plan.length) break
+      }
       const candidate = plan[i]!
-      const outcome = await runCandidateAttempt(deps, candidate, req, sessionKey, remainingMs, assertTurnBudget)
+      const attempt: InFlightAttempt = { controller: new AbortController(), startedAtMs: Date.now(), preemptible: !oneShotPlanner, live: false, preempted: false }
+      const siblings = inFlight.get(candidate.id) ?? new Set<InFlightAttempt>()
+      inFlight.set(candidate.id, siblings.add(attempt))
+      let outcome: CandidateAttemptOutcome
+      try {
+        outcome = await runCandidateAttempt(deps, candidate, req, sessionKey, remainingMs, assertTurnBudget, attempt)
+      } finally {
+        siblings.delete(attempt)
+        if (siblings.size === 0 && inFlight.get(candidate.id) === siblings) inFlight.delete(candidate.id)
+      }
       if (outcome.terminated) return []
       if (outcome.ok && outcome.actions) {
-        circuitRouter.recordSuccess(candidate.id, oneShotPlanner ? undefined : sessionKey)
+        circuitRouter.recordSuccess(candidate.id, oneShotPlanner ? undefined : sessionKey, { startedAtMs: attempt.startedAtMs })
         if (recorder) { try { recorder.recordTurn(req, outcome.actions, 'stop') } catch { /* never disrupt live turns */ } }
         return outcome.actions
       }
@@ -399,12 +480,16 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
       // A single stall/timeout on a large one-shot white-box planner turn must fail over for that call ONLY
       // without tripping the shared circuit breaker or degrading the primary provider for normal exploration turns.
       const isolatePlannerFailure = oneShotPlanner && (!outcome.hard || kind === 'stall_timeout' || kind === 'stall' || kind === 'stream_drop' || kind === 'context_overflow')
-      if (!isolatePlannerFailure) {
+      // A preempted attempt is the sibling's stall evidence, already recorded: never double-count it.
+      let siblingsPreempted = 0
+      if (!isolatePlannerFailure && !outcome.preempted) {
+        const failureAtMs = Date.now()
         circuitRouter.recordFailure(candidate.id, {
           kind, status: outcome.status ?? null, retryAfterMs: outcome.retryAfterMs ?? null,
           ...(kind === 'stall_timeout' ? { isStallTimeout: true, stallDurationMs: outcome.elapsedMs } : {}),
           hard: outcome.hard ?? false,
         }, sessionKey)
+        if (kind === 'stall_timeout' && circuitRouter.getProviderState(candidate.id) === 'OPEN') siblingsPreempted = preemptSilentSiblings(candidate.id, failureAtMs)
         if (!outcome.profileFailureRecorded) {
           try { recordProfileFailure(candidate.id, cleanMsg, outcome.hard ?? false, deps.storage) } catch { /* ignore */ }
         }
@@ -419,6 +504,8 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
             toProfileId: nextCandidate.id, toProfileName: nextCandidate.name, failureKind: kind,
             attemptElapsedMs: outcome.elapsedMs, reason: cleanMsg,
             ...(isolatePlannerFailure ? { oneShotPlannerIsolated: true } : {}),
+            ...(outcome.preempted ? { preemptedBySiblingStall: true } : {}),
+            ...(siblingsPreempted > 0 ? { siblingsPreempted } : {}),
           })
         } catch { /* ignore */ }
       }
