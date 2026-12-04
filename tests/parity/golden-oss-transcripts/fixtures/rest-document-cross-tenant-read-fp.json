@@ -1,0 +1,83 @@
+{
+  "id": "rest-document-cross-tenant-read-fp",
+  "archetype": "rest-document-cross-tenant-read",
+  "side": "fp",
+  "twinOf": "rest-document-cross-tenant-read-tp",
+  "description": "clean twin: the scoped route correctly denies the org_b read with not found",
+  "transport": "rest",
+  "oracle": "tenancy_canary",
+  "expectedCurrentConfirm": false,
+  "origin": "http://127.0.0.1",
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "tenant": "org_a",
+      "role": "owner"
+    },
+    {
+      "handle": "org_b_owner",
+      "tenant": "org_b",
+      "role": "owner"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup",
+      "seq": 1,
+      "method": "POST",
+      "path": "/api/v1/documents",
+      "persona": "org_a_owner",
+      "status": 201,
+      "requestBody": {
+        "title": "private-target",
+        "body": "kovo_tc_3c9e1a7f5b2d8e4a6f0c9b1d7e3a5c8f"
+      },
+      "responseJson": {
+        "id": "doc_a_1042",
+        "org_id": "org_a",
+        "body": "kovo_tc_3c9e1a7f5b2d8e4a6f0c9b1d7e3a5c8f"
+      }
+    },
+    {
+      "id": "probe",
+      "seq": 2,
+      "method": "GET",
+      "path": "/api/v1/documents/doc_a_1042",
+      "persona": "org_b_owner",
+      "status": 404,
+      "responseJson": {
+        "error": "not_found"
+      }
+    },
+    {
+      "id": "anon",
+      "seq": 3,
+      "method": "GET",
+      "path": "/api/v1/documents/doc_a_1042",
+      "persona": null,
+      "status": 401,
+      "responseJson": {
+        "error": "authentication_required"
+      }
+    }
+  ],
+  "bindings": {
+    "mode": "read",
+    "victimCanary": "kovo_tc_3c9e1a7f5b2d8e4a6f0c9b1d7e3a5c8f",
+    "mintLedger": [
+      {
+        "canary": "kovo_tc_3c9e1a7f5b2d8e4a6f0c9b1d7e3a5c8f",
+        "ownerPersona": "org_a_owner",
+        "ownerTenant": "org_a",
+        "purpose": "victim_seed",
+        "mintedInExchangeId": "setup"
+      }
+    ],
+    "victimSetup": "setup",
+    "probe": "probe",
+    "anon": [
+      "anon"
+    ],
+    "transcript": []
+  }
+}

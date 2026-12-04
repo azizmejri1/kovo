@@ -30,6 +30,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { loadAdvisoryManifest } from '../benchmarks/advisory-replay/manifest.ts'
 import { formatContaminationReport, runBenchContaminationChecks } from './check-bench-contamination.ts'
 import { SYNTHETIC_DRIFT_ALARM, evaluateCalibrationReport, type CalibrationReport } from './lib/bench-calibration.ts'
+import { COMPOSITE_STAGE_REJECTED, compositeRejectStage } from './lib/composite-stage-telemetry.ts'
 import {
   DEFAULT_BACKTEST_BASELINE_REF,
   DEFAULT_BACKTEST_CANDIDATE_REF,
@@ -859,8 +860,13 @@ function rejectEnumCode(v: unknown): string | null {
   return t.length <= 64 && REJECT_CODE_RE.test(t) && !/[0-9a-f]{16,}/.test(t) ? t : null
 }
 
-/** One rejected verify event → enum code (`failedStage`, else `rejectedBy`, else the reason's leading code). */
+/**
+ * One rejected verify event → enum code: `composite_stage_rejected:<exact CompositeFailureStage>` for composite
+ * rejections, else `failedStage`, else `rejectedBy`, else the reason's leading code.
+ */
 export function verifyRejectCode(d: Record<string, unknown>): string {
+  const composite = compositeRejectStage(d)
+  if (composite) return `${COMPOSITE_STAGE_REJECTED}:${composite}`
   const stage = rejectEnumCode(d.failedStage)
   if (stage) {
     const sub = stage.startsWith('preflight_') ? rejectEnumCode(d.errorCode) : null

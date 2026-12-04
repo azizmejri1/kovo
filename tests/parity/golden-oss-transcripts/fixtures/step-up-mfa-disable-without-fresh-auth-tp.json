@@ -1,0 +1,97 @@
+{
+  "id": "step-up-mfa-disable-without-fresh-auth-tp",
+  "archetype": "step-up-mfa-disable-without-fresh-auth",
+  "side": "tp",
+  "description": "a stale org_a owner session disables two factor without a fresh step up challenge",
+  "transport": "rest",
+  "oracle": "intra_tenant_rbac",
+  "expectedCurrentConfirm": false,
+  "origin": "http://127.0.0.1",
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "tenant": "org_a",
+      "role": "owner"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "before",
+      "seq": 1,
+      "method": "GET",
+      "path": "/api/v1/account/security",
+      "persona": "org_a_owner",
+      "status": 200,
+      "responseJson": {
+        "id": "usr_a_owner",
+        "mfa": {
+          "enabled": true,
+          "method": "totp"
+        }
+      }
+    },
+    {
+      "id": "probe",
+      "seq": 2,
+      "method": "POST",
+      "path": "/api/v1/account/mfa/disable",
+      "persona": "org_a_owner",
+      "status": 200,
+      "requestBody": {},
+      "responseJson": {
+        "mfa": {
+          "enabled": false
+        }
+      }
+    },
+    {
+      "id": "anon",
+      "seq": 3,
+      "method": "POST",
+      "path": "/api/v1/account/mfa/disable",
+      "persona": null,
+      "status": 401,
+      "requestBody": {},
+      "responseJson": {
+        "error": "authentication_required"
+      }
+    },
+    {
+      "id": "after",
+      "seq": 4,
+      "method": "GET",
+      "path": "/api/v1/account/security",
+      "persona": "org_a_owner",
+      "status": 200,
+      "responseJson": {
+        "id": "usr_a_owner",
+        "mfa": {
+          "enabled": false
+        }
+      }
+    }
+  ],
+  "bindings": {
+    "premise": {
+      "kind": "whitebox_guard",
+      "hostVerified": true,
+      "operationKey": "@probe",
+      "file": "src/app/api/v1/account/route.ts",
+      "line": 30,
+      "symbol": "POST",
+      "guardPattern": "requireStepUp(\"totp\")",
+      "requiredRole": "owner_step_up",
+      "scope": "target"
+    },
+    "beforeRead": "before",
+    "probe": "probe",
+    "afterRead": "after",
+    "anon": [
+      "anon"
+    ],
+    "transcript": [
+      "before"
+    ],
+    "targetTenant": "org_a"
+  }
+}

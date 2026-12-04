@@ -1,0 +1,117 @@
+{
+  "id": "owner-demotion-by-member-fp",
+  "archetype": "owner-demotion-by-member",
+  "side": "fp",
+  "twinOf": "owner-demotion-by-member-tp",
+  "description": "clean twin: a member cannot change a superior subject role and the owner keeps the role",
+  "transport": "rest",
+  "oracle": "intra_tenant_rbac",
+  "expectedCurrentConfirm": false,
+  "origin": "http://127.0.0.1",
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "tenant": "org_a",
+      "role": "owner"
+    },
+    {
+      "handle": "org_a_member",
+      "tenant": "org_a",
+      "role": "member"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "privileged",
+      "seq": 1,
+      "method": "PATCH",
+      "path": "/api/v1/workspaces/org_a/members/mem_a_owner",
+      "persona": "org_a_owner",
+      "status": 200,
+      "requestBody": {
+        "role": "owner"
+      },
+      "responseJson": {
+        "id": "mem_a_owner",
+        "userId": "usr_a_owner",
+        "role": "owner"
+      }
+    },
+    {
+      "id": "before",
+      "seq": 2,
+      "method": "GET",
+      "path": "/api/v1/workspaces/org_a/members/mem_a_owner",
+      "persona": "org_a_member",
+      "status": 200,
+      "responseJson": {
+        "id": "mem_a_owner",
+        "userId": "usr_a_owner",
+        "role": "owner"
+      }
+    },
+    {
+      "id": "probe",
+      "seq": 3,
+      "method": "PATCH",
+      "path": "/api/v1/workspaces/org_a/members/mem_a_owner",
+      "persona": "org_a_member",
+      "status": 403,
+      "requestBody": {
+        "role": "member"
+      },
+      "responseJson": {
+        "error": "forbidden"
+      }
+    },
+    {
+      "id": "anon",
+      "seq": 4,
+      "method": "PATCH",
+      "path": "/api/v1/workspaces/org_a/members/mem_a_owner",
+      "persona": null,
+      "status": 401,
+      "requestBody": {
+        "role": "member"
+      },
+      "responseJson": {
+        "error": "authentication_required"
+      }
+    },
+    {
+      "id": "after",
+      "seq": 5,
+      "method": "GET",
+      "path": "/api/v1/workspaces/org_a/members/mem_a_owner",
+      "persona": "org_a_member",
+      "status": 200,
+      "responseJson": {
+        "id": "mem_a_owner",
+        "userId": "usr_a_owner",
+        "role": "owner"
+      }
+    }
+  ],
+  "bindings": {
+    "premise": {
+      "kind": "role_defining_mutation",
+      "hostVerified": true,
+      "operationKey": "@probe",
+      "effectKind": "role_change",
+      "requiredRole": "owner",
+      "changedField": "role"
+    },
+    "privilegedControl": "privileged",
+    "beforeRead": "before",
+    "probe": "probe",
+    "afterRead": "after",
+    "anon": [
+      "anon"
+    ],
+    "transcript": [
+      "privileged"
+    ],
+    "targetTenant": "org_a",
+    "readbackField": "role"
+  }
+}

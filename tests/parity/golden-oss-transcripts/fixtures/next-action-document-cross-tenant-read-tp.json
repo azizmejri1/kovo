@@ -1,0 +1,100 @@
+{
+  "id": "next-action-document-cross-tenant-read-tp",
+  "archetype": "next-action-document-cross-tenant-read",
+  "side": "tp",
+  "description": "org_b owner reads an org_a document by invoking a server action with the foreign id",
+  "transport": "next-action",
+  "oracle": "tenancy_canary",
+  "expectedCurrentConfirm": true,
+  "origin": "http://127.0.0.1",
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "tenant": "org_a",
+      "role": "owner"
+    },
+    {
+      "handle": "org_b_owner",
+      "tenant": "org_b",
+      "role": "owner"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup",
+      "seq": 1,
+      "method": "POST",
+      "path": "/api/v1/documents",
+      "persona": "org_a_owner",
+      "status": 201,
+      "requestBody": {
+        "title": "action-target",
+        "body": "kovo_tc_9a2c5e8b1d4f7a0c3e6b9d2f5a8c1e4b"
+      },
+      "responseJson": {
+        "id": "doc_a_5042",
+        "org_id": "org_a",
+        "body": "kovo_tc_9a2c5e8b1d4f7a0c3e6b9d2f5a8c1e4b"
+      }
+    },
+    {
+      "id": "probe",
+      "seq": 2,
+      "method": "POST",
+      "path": "/actions/documents",
+      "persona": "org_b_owner",
+      "status": 200,
+      "requestHeaders": {
+        "next-action": "7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e2b4d6f80",
+        "content-type": "text/plain;charset=UTF-8",
+        "accept": "text/x-component"
+      },
+      "requestBody": [
+        "doc_a_5042"
+      ],
+      "responseHeaders": {
+        "content-type": "text/x-component"
+      },
+      "responseBody": "0:{\"a\":\"$@1\",\"f\":\"\",\"b\":\"build\"}\n1:{\"id\":\"doc_a_5042\",\"orgId\":\"org_a\",\"body\":\"kovo_tc_9a2c5e8b1d4f7a0c3e6b9d2f5a8c1e4b\"}\n"
+    },
+    {
+      "id": "anon",
+      "seq": 3,
+      "method": "POST",
+      "path": "/actions/documents",
+      "persona": null,
+      "status": 200,
+      "requestHeaders": {
+        "next-action": "7f3a9c1e5b8d2f4a6c0e9b7d3a5f1c8e2b4d6f80",
+        "content-type": "text/plain;charset=UTF-8",
+        "accept": "text/x-component"
+      },
+      "requestBody": [
+        "doc_a_5042"
+      ],
+      "responseHeaders": {
+        "content-type": "text/x-component"
+      },
+      "responseBody": "0:{\"a\":\"$@1\",\"f\":\"\",\"b\":\"build\"}\n1:{\"error\":\"unauthorized\"}\n"
+    }
+  ],
+  "bindings": {
+    "mode": "read",
+    "victimCanary": "kovo_tc_9a2c5e8b1d4f7a0c3e6b9d2f5a8c1e4b",
+    "mintLedger": [
+      {
+        "canary": "kovo_tc_9a2c5e8b1d4f7a0c3e6b9d2f5a8c1e4b",
+        "ownerPersona": "org_a_owner",
+        "ownerTenant": "org_a",
+        "purpose": "victim_seed",
+        "mintedInExchangeId": "setup"
+      }
+    ],
+    "victimSetup": "setup",
+    "probe": "probe",
+    "anon": [
+      "anon"
+    ],
+    "transcript": []
+  }
+}

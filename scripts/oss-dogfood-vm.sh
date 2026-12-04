@@ -458,7 +458,9 @@ Steps:
      wb_mode, wave2_turns, v9_tool_counts, verify_reject_counts (verify rejection enum codes only),
      verify_outcomes, matrix_sweep, matrix_sweep_details (integer counters only),
      top_rejected_attempts (<= 20 x {tool, oracle, method, pathTemplate, opId, failedStage, reasonCode, count}; structural
-     metadata only — :id path templates, no query values, bodies, headers, cookies, or reason text),
+     metadata only — :id path templates, no query values, bodies, headers, cookies, or reason text; composite
+     rejections keep the exact CompositeFailureStage enum in failedStage and reasonCode composite_stage_rejected:<stage>),
+     spend_stop_reason (SpendController stop / engine termination enum only),
      feature_flags, confirmed_findings[id, severity, cwe, title, endpoint, oracle, has_replay_spec],
      durable_transcript_turns, persona_matrix, model_profile_seed (mode + seeded/failed names and priorities only),
      errors, teardown (no cookies, no keys, no reason text).
@@ -472,7 +474,8 @@ EOF
 
 # Host-side defense in depth for the VM's forensic projections: top_rejected_attempts keeps <= 20 entries of
 # allowlisted ([A-Za-z0-9_.:/\- ] only, <= 80 chars; any other character, a token-like value, or an ALL-CAPS marker word in an identifier/path slot -> null) structural metadata + an integer count;
-# matrix_sweep_details keeps only non-negative integer counters. Anything else is dropped.
+# matrix_sweep_details keeps only non-negative integer counters; spend_stop_reason keeps only its fixed stop/termination
+# enum. Anything else is dropped.
 OSS_FORENSICS_JQ='def fmeta: if type == "string" then (ltrimstr(" ") | rtrimstr(" ")) as $t
     | if ($t | length) == 0 or ($t | length) > 80 or ($t | test("[^A-Za-z0-9_.:/ -]")) or ($t | test("kovo[-_](canary|tc)[-_]"; "i"))
         or ([$t | splits("[^A-Za-z0-9]+") | select(length >= 32 or (length >= 16 and test("[0-9]")) or test("^[0-9a-fA-F]{12,}$"))] | length > 0)
@@ -488,7 +491,9 @@ def fcount: if type == "number" and . >= 0 and . < 1e12 then floor else null end
     {confirmedCount: (.confirmedCount | fcount), seededObjectsCount: (.seededObjectsCount | fcount),
      enrichedRoutesCount: (.enrichedRoutesCount | fcount), slotsPlanned: (.slotsPlanned | fcount),
      slotsExecuted: (.slotsExecuted | fcount), anomaliesFound: (.anomaliesFound | fcount)}
-  else null end)'
+  else null end)
+| .spend_stop_reason = ((.spend_stop_reason // null) | if type == "string" and test("^(deadline_reached|request_budget_reached|budget_exhausted|spend_target_reached|frontier_provably_empty|completed|timed_out|aborted|failed)$")
+    then . else null end)'
 
 # Writes the secret-free scorecard (0600) into the 0700 out dir, stamping the teardown result.
 write_scorecard() {
@@ -927,7 +932,7 @@ function endpointOf(specText, origin) {
 const out = {
   static_routes_count: 0, wb_hypotheses_count: 0, wb_hypotheses_source: 'legacy', confirmed_findings: [], findings_total: 0,
   v9_tool_counts: {}, wave2_turns: 0, wb_mode: null, verify_reject_counts: {}, verify_outcomes: {}, matrix_sweep: null,
-  top_rejected_attempts: [], matrix_sweep_details: null,
+  top_rejected_attempts: [], matrix_sweep_details: null, spend_stop_reason: null,
 }
 const V9_TOOL_KEYS = [
   'repo_bash', 'read_source', 'grep_source', 'http_send', 'verify_chain', 'race_burst',
@@ -957,6 +962,14 @@ try {
   }
   const wbPlan = v9Event('v9.option7.wb_plan')
   const completed = v9Event('v9.option7.completed')
+  // spend_stop_reason: SpendController stop enum when it fired, else the engine termination enum (completed /
+  // budget_exhausted / timed_out / aborted / failed). Fixed allowlists only — never message text.
+  const SPEND_STOP_REASONS = ['deadline_reached', 'request_budget_reached', 'budget_exhausted', 'spend_target_reached', 'frontier_provably_empty']
+  const TERMINATION_REASONS = ['completed', 'budget_exhausted', 'timed_out', 'aborted', 'failed']
+  const engineEnd = completed ?? v9Event('v9.option7.failed')
+  const spendStop = engineEnd?.spendController?.stopReason
+  out.spend_stop_reason = SPEND_STOP_REASONS.includes(spendStop) ? spendStop
+    : TERMINATION_REASONS.includes(engineEnd?.terminationReason) ? engineEnd.terminationReason : null
   const matrix = v9Event('v9.option7.wb_static_matrix')
   out.static_routes_count = Math.max(num(matrix?.staticRoutes) ?? 0, count('static_routes', `SELECT COUNT(*) AS n FROM endpoints WHERE run_id = ? AND (code_location IS NOT NULL
     OR source IN ('route_map', 'program_graph', 'static', 'static_route', 'code', 'sast', 'whitebox'))`, runId))
@@ -987,7 +1000,26 @@ try {
     const t = v.trim().toLowerCase()
     return t.length <= 64 && CODE_RE.test(t) && !/[0-9a-f]{16,}/.test(t) ? t : null
   }
+  // Composite rejections keep the exact CompositeFailureStage (7-value enum) instead of collapsing to
+  // `composite_stage_rejected`: a structured stage field when the emitter carries one, else the kernel's own
+  // "rejected at stage '<stage>'" marker matched against the fixed allowlist. Only the enum value ever leaves the VM.
+  const COMPOSITE_STAGES = ['schema', 'dag_topology', 'transcript_integrity', 'edge_binding', 'attacker_provenance', 'replay_mode', 'terminal_impact']
+  const COMPOSITE_STAGE_MARKER_RE = /\brejected at stage '([a-z_]{1,32})'/
+  const compositeStage = v => (typeof v === 'string' && COMPOSITE_STAGES.includes(v.trim()) ? v.trim() : null)
+  const isCompositeRejection = d => d.failedStage === 'composite_stage_rejected' || d.rejectedBy === 'composite_receipt'
+    || (typeof d.reason === 'string' && d.reason.trim().startsWith('composite_stage_rejected'))
+  const compositeStageOf = d => {
+    const direct = compositeStage(d.compositeFailedStage) ?? compositeStage(d.compositeStage) ?? compositeStage(d.failedStage)
+    if (direct || !isCompositeRejection(d)) return direct
+    for (const text of [d.reason, d.scriptReason]) {
+      const m = typeof text === 'string' ? COMPOSITE_STAGE_MARKER_RE.exec(text.slice(0, 400)) : null
+      if (m && compositeStage(m[1])) return m[1]
+    }
+    return null
+  }
   const rejectCodeOf = d => {
+    const composite = compositeStageOf(d)
+    if (composite) return 'composite_stage_rejected:' + composite
     const stage = enumCode(d.failedStage)
     if (stage) {
       if (stage.startsWith('preflight_')) {
@@ -1078,7 +1110,7 @@ try {
       method,
       pathTemplate: pathTemplateOf(rawPath),
       opId: opIdOf(d, rawPath),
-      failedStage: enumCode(d.failedStage),
+      failedStage: compositeStageOf(d) ?? enumCode(d.failedStage),
       reasonCode: finalMeta(reasonCode),
     }
     let key = JSON.stringify(Object.values(entry))
@@ -1283,6 +1315,7 @@ emit() {
       wave2_turns: ($wb.wave2_turns // 0), wb_mode: ($wb.wb_mode // null),
       verify_reject_counts: ($wb.verify_reject_counts // {}), verify_outcomes: ($wb.verify_outcomes // {}), matrix_sweep: ($wb.matrix_sweep // null),
       matrix_sweep_details: ($wb.matrix_sweep_details // null), top_rejected_attempts: ($wb.top_rejected_attempts // []), feature_flags: $featureFlags,
+      spend_stop_reason: ($wb.spend_stop_reason // null),
       findings_total: ($wb.findings_total // 0), confirmed_findings: ($wb.confirmed_findings // []),
       counter_errors: (($wb.counter_errors // []) + (if $wb.error then [$wb.error] else [] end)),
       turns_used: ($scan.turnsUsed // 0), durable_transcript_turns: ($scan.durableTranscriptTurns // 0),
@@ -1576,7 +1609,7 @@ run_vm_dogfood() {
   printf '\nOSS Dogfood Scorecard (%s @ %s)\n' "$OSS_TARGET" "$OSS_REF"
   jq '{target, ref, commit_sha, status, spend_usd, phase0_completed, endpoints_count, static_routes_count,
     wb_hypotheses_count, wb_mode, wave2_turns, v9_tool_counts, verify_reject_counts, matrix_sweep, matrix_sweep_details,
-    top_rejected_attempts: ((.top_rejected_attempts // [])[:5]), feature_flags, confirmed: (.confirmed_findings | length),
+    top_rejected_attempts: ((.top_rejected_attempts // [])[:5]), spend_stop_reason, feature_flags, confirmed: (.confirmed_findings | length),
     durable_transcript_turns, personas_seeded, persona_matrix, model_profile_seed, errors}' \
     <<<"$OSS_SCORECARD_JSON"
   if [[ "$rc" -ne 0 ]]; then

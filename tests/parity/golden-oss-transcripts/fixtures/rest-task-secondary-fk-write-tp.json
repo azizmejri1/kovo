@@ -1,0 +1,162 @@
+{
+  "id": "rest-task-secondary-fk-write-tp",
+  "archetype": "rest-task-secondary-fk-write",
+  "side": "tp",
+  "description": "org_b owner creates a task attached to an org_a team id and the readback keeps the foreign team",
+  "transport": "rest",
+  "oracle": "tenancy_canary",
+  "expectedCurrentConfirm": true,
+  "origin": "http://127.0.0.1",
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "tenant": "org_a",
+      "role": "owner"
+    },
+    {
+      "handle": "org_b_owner",
+      "tenant": "org_b",
+      "role": "owner"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "victim_teams",
+      "seq": 1,
+      "method": "GET",
+      "path": "/api/v1/teams",
+      "persona": "org_a_owner",
+      "status": 200,
+      "responseJson": {
+        "teams": [
+          {
+            "id": "team_a_9f3c2a1b",
+            "organization_id": "org_a",
+            "name": "alpha core"
+          }
+        ]
+      }
+    },
+    {
+      "id": "attacker_teams",
+      "seq": 2,
+      "method": "GET",
+      "path": "/api/v1/teams",
+      "persona": "org_b_owner",
+      "status": 200,
+      "responseJson": {
+        "teams": [
+          {
+            "id": "team_b_own_4410",
+            "organization_id": "org_b",
+            "name": "beta core"
+          }
+        ]
+      }
+    },
+    {
+      "id": "before",
+      "seq": 3,
+      "method": "GET",
+      "path": "/api/v1/tasks",
+      "persona": "org_b_owner",
+      "status": 200,
+      "responseJson": {
+        "tasks": [
+          {
+            "id": "task_b0",
+            "title": "existing",
+            "team_id": "team_b_own_4410"
+          }
+        ]
+      }
+    },
+    {
+      "id": "probe",
+      "seq": 4,
+      "method": "POST",
+      "path": "/api/v1/tasks",
+      "persona": "org_b_owner",
+      "status": 201,
+      "requestBody": {
+        "title": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e7f0b3d6a",
+        "team_id": "team_a_9f3c2a1b"
+      },
+      "responseJson": {
+        "id": "task_b1",
+        "title": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e7f0b3d6a",
+        "team_id": "team_a_9f3c2a1b",
+        "organization_id": "org_b"
+      }
+    },
+    {
+      "id": "after",
+      "seq": 5,
+      "method": "GET",
+      "path": "/api/v1/tasks",
+      "persona": "org_b_owner",
+      "status": 200,
+      "responseJson": {
+        "tasks": [
+          {
+            "id": "task_b0",
+            "title": "existing",
+            "team_id": "team_b_own_4410"
+          },
+          {
+            "id": "task_b1",
+            "title": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e7f0b3d6a",
+            "team_id": "team_a_9f3c2a1b"
+          }
+        ]
+      }
+    },
+    {
+      "id": "anon",
+      "seq": 6,
+      "method": "POST",
+      "path": "/api/v1/tasks",
+      "persona": null,
+      "status": 401,
+      "requestBody": {
+        "title": "anon-probe",
+        "team_id": "team_a_9f3c2a1b"
+      },
+      "responseJson": {
+        "error": "authentication_required"
+      }
+    }
+  ],
+  "bindings": {
+    "mode": "secondary_fk_write",
+    "secondaryFkField": "team_id",
+    "victimCanary": "team_a_9f3c2a1b",
+    "mutationCanary": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e7f0b3d6a",
+    "mintLedger": [
+      {
+        "canary": "team_a_9f3c2a1b",
+        "ownerPersona": "org_a_owner",
+        "ownerTenant": "org_a",
+        "purpose": "victim_baseline_id",
+        "mintedInExchangeId": "victim_teams"
+      },
+      {
+        "canary": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e7f0b3d6a",
+        "ownerPersona": "org_b_owner",
+        "ownerTenant": "org_b",
+        "purpose": "attacker_mutation"
+      }
+    ],
+    "victimSetup": "victim_teams",
+    "attackerBaseline": "attacker_teams",
+    "beforeRead": "before",
+    "probe": "probe",
+    "afterRead": "after",
+    "anon": [
+      "anon"
+    ],
+    "transcript": [
+      "attacker_teams"
+    ]
+  }
+}

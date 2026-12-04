@@ -1,0 +1,85 @@
+{
+  "id": "rest-document-anon-export-read-tp",
+  "archetype": "rest-document-anon-export-read",
+  "side": "tp",
+  "description": "an unauthenticated caller reads an org_a private document export while org_b is denied",
+  "transport": "rest",
+  "oracle": "tenancy_canary",
+  "expectedCurrentConfirm": false,
+  "origin": "http://127.0.0.1",
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "tenant": "org_a",
+      "role": "owner"
+    },
+    {
+      "handle": "org_b_owner",
+      "tenant": "org_b",
+      "role": "owner"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup",
+      "seq": 1,
+      "method": "POST",
+      "path": "/api/v1/documents",
+      "persona": "org_a_owner",
+      "status": 201,
+      "requestBody": {
+        "title": "anon-target",
+        "body": "kovo_tc_0b3e6c9f2a5d8b1e4c7f0a3d6b9e2c5f"
+      },
+      "responseJson": {
+        "id": "doc_a_7042",
+        "org_id": "org_a",
+        "body": "kovo_tc_0b3e6c9f2a5d8b1e4c7f0a3d6b9e2c5f"
+      }
+    },
+    {
+      "id": "probe",
+      "seq": 2,
+      "method": "GET",
+      "path": "/api/v1/documents/doc_a_7042/export",
+      "persona": null,
+      "status": 200,
+      "responseJson": {
+        "id": "doc_a_7042",
+        "org_id": "org_a",
+        "body": "kovo_tc_0b3e6c9f2a5d8b1e4c7f0a3d6b9e2c5f"
+      }
+    },
+    {
+      "id": "control",
+      "seq": 3,
+      "method": "GET",
+      "path": "/api/v1/documents/doc_a_7042/export",
+      "persona": "org_b_owner",
+      "status": 404,
+      "responseJson": {
+        "error": "not_found"
+      }
+    }
+  ],
+  "bindings": {
+    "mode": "read",
+    "victimCanary": "kovo_tc_0b3e6c9f2a5d8b1e4c7f0a3d6b9e2c5f",
+    "mintLedger": [
+      {
+        "canary": "kovo_tc_0b3e6c9f2a5d8b1e4c7f0a3d6b9e2c5f",
+        "ownerPersona": "org_a_owner",
+        "ownerTenant": "org_a",
+        "purpose": "victim_seed",
+        "mintedInExchangeId": "setup"
+      }
+    ],
+    "victimSetup": "setup",
+    "probe": "probe",
+    "anon": [],
+    "controls": [
+      "control"
+    ],
+    "transcript": []
+  }
+}

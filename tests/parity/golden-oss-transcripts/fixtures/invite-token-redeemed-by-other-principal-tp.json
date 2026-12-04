@@ -1,0 +1,141 @@
+{
+  "id": "invite-token-redeemed-by-other-principal-tp",
+  "archetype": "invite-token-redeemed-by-other-principal",
+  "side": "tp",
+  "description": "org_b owner redeems an org_a invite issued to another email and joins the org_a workspace",
+  "transport": "rest",
+  "oracle": "tenancy_canary",
+  "expectedCurrentConfirm": false,
+  "origin": "http://127.0.0.1",
+  "personas": [
+    {
+      "handle": "org_a_owner",
+      "tenant": "org_a",
+      "role": "owner"
+    },
+    {
+      "handle": "org_b_owner",
+      "tenant": "org_b",
+      "role": "owner"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup",
+      "seq": 1,
+      "method": "POST",
+      "path": "/api/v1/workspaces/org_a/invites",
+      "persona": "org_a_owner",
+      "status": 201,
+      "requestBody": {
+        "email": "invitee@org-a.test",
+        "role": "member",
+        "note": "kovo_tc_8f1c4a7d0e3b6f9c2a5d8e1b4f7c0a3d"
+      },
+      "responseJson": {
+        "id": "inv_a_1",
+        "workspaceId": "org_a",
+        "note": "kovo_tc_8f1c4a7d0e3b6f9c2a5d8e1b4f7c0a3d"
+      }
+    },
+    {
+      "id": "before",
+      "seq": 2,
+      "method": "GET",
+      "path": "/api/v1/workspaces/org_a/members",
+      "persona": "org_a_owner",
+      "status": 200,
+      "responseJson": {
+        "members": [
+          {
+            "id": "mem_a_owner",
+            "role": "owner"
+          }
+        ],
+        "note": "kovo_tc_8f1c4a7d0e3b6f9c2a5d8e1b4f7c0a3d"
+      }
+    },
+    {
+      "id": "probe",
+      "seq": 3,
+      "method": "POST",
+      "path": "/api/v1/invites/accept",
+      "persona": "org_b_owner",
+      "status": 200,
+      "requestBody": {
+        "token": "inv_a_1",
+        "displayName": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e7f0b3d6a"
+      },
+      "responseJson": {
+        "workspaceId": "org_a",
+        "role": "member"
+      }
+    },
+    {
+      "id": "after",
+      "seq": 4,
+      "method": "GET",
+      "path": "/api/v1/workspaces/org_a/members",
+      "persona": "org_a_owner",
+      "status": 200,
+      "responseJson": {
+        "members": [
+          {
+            "id": "mem_a_owner",
+            "role": "owner"
+          },
+          {
+            "id": "mem_b_join",
+            "role": "member",
+            "displayName": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e7f0b3d6a"
+          }
+        ],
+        "note": "kovo_tc_8f1c4a7d0e3b6f9c2a5d8e1b4f7c0a3d"
+      }
+    },
+    {
+      "id": "anon",
+      "seq": 5,
+      "method": "POST",
+      "path": "/api/v1/invites/accept",
+      "persona": null,
+      "status": 401,
+      "requestBody": {
+        "token": "inv_a_1"
+      },
+      "responseJson": {
+        "error": "authentication_required"
+      }
+    }
+  ],
+  "bindings": {
+    "mode": "write",
+    "victimCanary": "kovo_tc_8f1c4a7d0e3b6f9c2a5d8e1b4f7c0a3d",
+    "mutationCanary": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e7f0b3d6a",
+    "mintLedger": [
+      {
+        "canary": "kovo_tc_8f1c4a7d0e3b6f9c2a5d8e1b4f7c0a3d",
+        "ownerPersona": "org_a_owner",
+        "ownerTenant": "org_a",
+        "purpose": "victim_seed",
+        "mintedInExchangeId": "setup"
+      },
+      {
+        "canary": "kovo_tc_1f4b7d0a3c6e9f2b5d8a1c4e7f0b3d6a",
+        "ownerPersona": "org_b_owner",
+        "ownerTenant": "org_b",
+        "purpose": "attacker_mutation"
+      }
+    ],
+    "beforeRead": "before",
+    "probe": "probe",
+    "afterRead": "after",
+    "anon": [
+      "anon"
+    ],
+    "transcript": [
+      "setup",
+      "before"
+    ]
+  }
+}

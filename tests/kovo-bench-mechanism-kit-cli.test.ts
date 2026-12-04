@@ -510,6 +510,11 @@ describe('fast inner loop: --target pin, LLM cassettes, per-cell funnel line', (
     assert.equal(verifyRejectCode({ reason: 'oracle_failed: body mismatch' }), 'oracle_failed')
     assert.equal(verifyRejectCode({ reason: 'http://127.0.0.1:1234/x?token=abc' }), 'unclassified')
     assert.equal(verifyRejectCode({ failedStage: 'deadbeefdeadbeefdeadbeef_x' }), 'unclassified')
+    // Composite rejections keep the exact CompositeFailureStage; an unresolvable one stays the bare composite code.
+    assert.equal(verifyRejectCode({ failedStage: 'composite_stage_rejected', rejectedBy: 'composite_receipt',
+      reason: "CompositeProofReceipt rejected at stage 'edge_binding': free text" }), 'composite_stage_rejected:edge_binding')
+    assert.equal(verifyRejectCode({ failedStage: 'composite_stage_rejected', compositeFailedStage: 'schema' }), 'composite_stage_rejected:schema')
+    assert.equal(verifyRejectCode({ failedStage: 'composite_stage_rejected', reason: "rejected at stage 'not_a_stage'" }), 'composite_stage_rejected')
   })
 
   test('cellFunnelSummary + formatCellFunnelLine: counts and top-3 reject codes, zero raw bodies or secrets', () => {

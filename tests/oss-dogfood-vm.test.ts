@@ -8,6 +8,8 @@ import test from 'node:test'
 import {
   FAILOVER_ENABLED_ORDER, FAILOVER_FIXTURE_PROFILES, FAILOVER_SECRETS, seedFailoverDataDir,
 } from './helpers/failover-profiles-data-dir.ts'
+import { COMPOSITE_FAILURE_STAGES, compositeRejectStage } from '../scripts/lib/composite-stage-telemetry.ts'
+import type { CompositeFailureStage as KernelCompositeFailureStage } from '../src/server/composite-receipt.ts'
 
 const ROOT = resolve(import.meta.dirname, '..')
 const SCRIPT_PATH = join(ROOT, 'scripts', 'oss-dogfood-vm.sh')
@@ -876,6 +878,73 @@ test('findings_js leaves top_rejected_attempts empty and matrix_sweep_details nu
   assert.equal(out.counter_errors, undefined)
 })
 
+// Compile-time (tsc) two-way exhaustiveness between the telemetry stage table and the kernel's CompositeFailureStage.
+type TelemetryStage = (typeof COMPOSITE_FAILURE_STAGES)[number]
+const STAGE_TABLE_EXHAUSTIVE: [Exclude<KernelCompositeFailureStage, TelemetryStage> | Exclude<TelemetryStage, KernelCompositeFailureStage>] extends [never]
+  ? true : never = true
+
+test('findings_js keeps the exact CompositeFailureStage and an enum-only spend_stop_reason', () => {
+  assert.equal(STAGE_TABLE_EXHAUSTIVE, true)
+  const home = tempDir()
+  const dataDir = join(home, 'data')
+  mkdirSync(dataDir)
+  const db = new DatabaseSync(join(dataDir, 'kovo.sqlite'))
+  db.exec(`
+    CREATE TABLE endpoints (run_id TEXT, source TEXT, code_location TEXT);
+    CREATE TABLE chain_steps (run_id TEXT, category TEXT, skills TEXT, title TEXT, hypothesis TEXT);
+    CREATE TABLE facts (run_id TEXT, kind TEXT);
+    CREATE TABLE findings (id TEXT, run_id TEXT, finding TEXT, replay_spec_id TEXT);
+    CREATE TABLE replay_specs (id TEXT, spec TEXT, proof_kind TEXT);
+    CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, kind TEXT, message TEXT, detail TEXT);
+  `)
+  const ev = db.prepare('INSERT INTO events (run_id, kind, message, detail) VALUES (?, ?, ?, ?)')
+  const add = (runId: string, kind: string, detail: Record<string, unknown>) => ev.run(runId, kind, 'SECRETMESSAGE', JSON.stringify(detail))
+  const composite = { verified: false, failedStage: 'composite_stage_rejected', rejectedBy: 'composite_receipt' }
+  // Every kernel stage survives via the structured field; the submit path recovers it from the kernel's stage marker.
+  for (const stage of COMPOSITE_FAILURE_STAGES) add('run1', 'v9.option7.verify_result', { ...composite, compositeFailedStage: stage, reason: 'SECRETREASON' })
+  add('run1', 'v9.option7.submit_verify_script', { ...composite, confirmed: false,
+    reason: "CompositeProofReceipt rejected at stage 'attacker_provenance': SECRETREASON cookie=SECRETCOOKIE" })
+  add('run1', 'v9.option7.verify_result', { ...composite, reason: "SECRETREASON rejected at stage 'SECRET_stage'" })
+  add('run1', 'v9.option7.verify_result', { ...composite, reason: "rejected at stage 'not_a_stage'" })
+  // A non-composite rejection never reads a stage out of reason text.
+  add('run1', 'v9.option7.verify_result', { verified: false, failedStage: 'oracle_failed', reason: "rejected at stage 'edge_binding'" })
+  add('run1', 'v9.option7.completed', { spendController: { stopReason: 'frontier_provably_empty' }, terminationReason: 'completed' })
+  add('run2', 'v9.option7.completed', { spendController: { stopReason: null }, terminationReason: 'timed_out' })
+  add('run3', 'v9.option7.failed', { terminationReason: 'aborted' })
+  add('run4', 'v9.option7.completed', { spendController: { stopReason: 'SECRETSTOP' }, terminationReason: 'SECRET reason text' })
+  db.close()
+  const js = sourceAndRun('findings_js', home)
+  assert.equal(js.status, 0, js.stderr)
+  const runFor = (runId: string) => {
+    const res = spawnSync(process.execPath, ['--input-type=module', '-e', js.stdout.replace('const FORENSIC_TOP = 20', 'const FORENSIC_TOP = 100')], {
+      encoding: 'utf8', env: { PATH: process.env.PATH ?? '', OSS_DATA_DIR: dataDir, OSS_RUN_ID: runId },
+    })
+    assert.equal(res.status, 0, res.stderr)
+    assert.doesNotMatch(res.stdout, /SECRET|cookie/i)
+    return JSON.parse(res.stdout.trim().split('\n').pop() ?? '{}')
+  }
+  const out = runFor('run1')
+  const top = out.top_rejected_attempts as Array<Record<string, unknown>>
+  for (const entry of top) assertForensicEntryShape(entry)
+  const stageOf = (e: Record<string, unknown>) => `${String(e.failedStage)}|${String(e.reasonCode)}`
+  const tally: Record<string, number> = {}
+  for (const e of top) tally[stageOf(e)] = (tally[stageOf(e)] ?? 0) + (e.count as number)
+  assert.deepEqual(top.find(e => e.tool === 'submit_verify_script')?.failedStage, 'attacker_provenance')
+  const expected: Record<string, number> = Object.fromEntries(COMPOSITE_FAILURE_STAGES.map(s => [`${s}|composite_stage_rejected:${s}`, 1]))
+  expected['attacker_provenance|composite_stage_rejected:attacker_provenance'] = 2
+  expected['composite_stage_rejected|composite_stage_rejected'] = 2
+  expected['oracle_failed|oracle_failed'] = 1
+  assert.deepEqual(tally, expected)
+  assert.equal(out.verify_reject_counts['composite_stage_rejected:edge_binding'], 1)
+  assert.equal(out.verify_reject_counts.composite_stage_rejected, 2)
+  // Parity with the kovo-bench funnel resolver (scripts/lib/composite-stage-telemetry.ts).
+  assert.equal(compositeRejectStage({ ...composite, reason: "CompositeProofReceipt rejected at stage 'attacker_provenance': x" }), 'attacker_provenance')
+  assert.equal(out.spend_stop_reason, 'frontier_provably_empty')
+  assert.equal(runFor('run2').spend_stop_reason, 'timed_out')
+  assert.equal(runFor('run3').spend_stop_reason, 'aborted')
+  assert.equal(runFor('run4').spend_stop_reason, null)
+})
+
 test('driver emit() forwards forensics and write_scorecard re-sanitizes top_rejected_attempts / matrix_sweep_details', () => {
   const home = tempDir()
   const gen = sourceAndRun('OSS_TARGET=twenty; load_target_plugin; vm_driver_sh', home)
@@ -890,10 +959,11 @@ test('driver emit() forwards forensics and write_scorecard re-sanitizes top_reje
     'TARGET_NAME=twenty; TARGET_TENANCY_MODEL=x; REF=r; KOVO_IMAGE=i; BUDGET_USD=5.00; commit_sha=""; run_id=""',
     `cli_exit=0; target_health=200; personas_ok=false; seed_meta='{}'; seed_ok=false; scan='{}'; errors='[]'`,
     'wb="$WB"; emit complete',
-  ].join('\n')], { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', WB: JSON.stringify({ top_rejected_attempts: [entry], matrix_sweep_details: details }) } })
+  ].join('\n')], { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', WB: JSON.stringify({ top_rejected_attempts: [entry], matrix_sweep_details: details, spend_stop_reason: 'budget_exhausted' }) } })
   assert.equal(emitted.status, 0, emitted.stderr)
   const card = JSON.parse(emitted.stdout)
   assert.deepEqual(card.top_rejected_attempts, [entry])
+  assert.equal(card.spend_stop_reason, 'budget_exhausted')
   assert.deepEqual(card.matrix_sweep_details, details)
   const bare = spawnSync('bash', ['-c', [
     'set -euo pipefail', addError, emit,
@@ -903,6 +973,7 @@ test('driver emit() forwards forensics and write_scorecard re-sanitizes top_reje
   assert.equal(bare.status, 0, bare.stderr)
   assert.deepEqual(JSON.parse(bare.stdout).top_rejected_attempts, [])
   assert.equal(JSON.parse(bare.stdout).matrix_sweep_details, null)
+  assert.equal(JSON.parse(bare.stdout).spend_stop_reason, null)
 
   // A poisoned driver payload (e.g. a future regression inside the VM) is re-allowlisted on the host before it hits disk.
   const poisoned = [
@@ -920,7 +991,8 @@ test('driver emit() forwards forensics and write_scorecard re-sanitizes top_reje
     `WORKDIR=""; OSS_OUT_DIR=${JSON.stringify(outDir)}; OSS_TARGET=twenty; OSS_REF=r; OSS_SCORECARD_JSON="$POISON"; cleanup 0`,
     home,
     { POISON: JSON.stringify({ target: 'twenty', status: 'complete', top_rejected_attempts: poisoned,
-      matrix_sweep_details: { ...details, slotsPlanned: 'SECRETSTRING', anomaliesFound: -3, extra: 'SECRETEXTRA' } }) },
+      matrix_sweep_details: { ...details, slotsPlanned: 'SECRETSTRING', anomaliesFound: -3, extra: 'SECRETEXTRA' },
+      spend_stop_reason: 'SECRETSTOP budget_exhausted' }) },
   )
   assert.equal(res.status, 0, res.stderr)
   const raw = readFileSync(join(outDir, 'scorecard.json'), 'utf8')
@@ -936,6 +1008,7 @@ test('driver emit() forwards forensics and write_scorecard re-sanitizes top_reje
     tool: 'verify_chain', oracle: null, method: 'POST', pathTemplate: null, opId: null, failedStage: 'stage_x', reasonCode: 'code_y', count: 1,
   })
   assert.deepEqual(written.matrix_sweep_details, { ...details, slotsPlanned: null, anomaliesFound: null })
+  assert.equal(written.spend_stop_reason, null)
 })
 
 // ---------------------------------------------------------------------------------------------
