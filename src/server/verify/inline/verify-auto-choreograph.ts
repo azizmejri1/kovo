@@ -12,6 +12,7 @@ import type { AdjudicateTranscriptInput, ExperimentArm, ExperimentArmRole, Missi
 import { parseJsonSafe, type V11IntraTenantRbacClaim, type V11OracleClaim } from '../adjudicator/v11-claim-adjudicator.ts'
 import { isCleanEmptyQueryGet, mintHostTenancyCanary } from './live-tenancy-baseline-helpers.ts'
 import { findReusablePrivilegedControl, privilegedReplayWithConflictRetry } from './priv-control-reuse.ts'
+import { probeBoundaryOverSender, type ProbeBoundaryOverSenderResult, type ProbeBoundarySpec } from './probe-boundary-macro.ts'
 
 export const KOVO_V11_CONTROL_CHOREOGRAPHY_ENV = 'KOVO_V11_CONTROL_CHOREOGRAPHY'
 export function isV11ControlChoreographyEnabled(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
@@ -27,8 +28,7 @@ export interface ChoreographResponse {
 }
 export type ChoreographSendAsPersona = (persona: string, req: ChoreographRequest) => Promise<ChoreographResponse>
 export class ChoreographStepUnsent extends Error {
-  readonly code: string
-  constructor(code: string) { super(`choreography step unsent: ${code}`); this.name = 'ChoreographStepUnsent'; this.code = code }
+  readonly code: string; constructor(code: string) { super(`choreography step unsent: ${code}`); this.name = 'ChoreographStepUnsent'; this.code = code }
 }
 export interface PersonaTenantContext {
   readonly hostTenant: string; readonly primary: string | null; readonly byKind: ReadonlyMap<string, string>; readonly allIds: readonly string[]
@@ -758,7 +758,7 @@ export type LiveChoreographTransport = (req: { readonly origin: string; readonly
 export interface LiveChoreographRoute { readonly origin: string; readonly method: string; readonly pathTemplate: string; readonly isMutation?: boolean; readonly isAuthInfra?: boolean }
 export interface LiveChoreographRecordedExchange { readonly exchangeId: string; readonly responseHeaders?: Readonly<Record<string, string>>; readonly responseBody?: string; readonly responseJson?: unknown }
 export interface LiveChoreographySeamParams { readonly transport: LiveChoreographTransport; readonly recordedExchanges: readonly LiveChoreographRecordedExchange[]; readonly routes?: readonly LiveChoreographRoute[]; readonly isRunStop: (err: unknown) => boolean; readonly env?: Readonly<Record<string, string | undefined>> }
-export interface LiveChoreographyArgs { readonly sendAsPersona: ChoreographSendAsPersona; readonly privilegedWitnessCandidates: readonly ExperimentArm[] }
+export interface LiveChoreographyArgs { readonly sendAsPersona: ChoreographSendAsPersona; readonly privilegedWitnessCandidates: readonly ExperimentArm[]; readonly probeBoundary: (spec: ProbeBoundarySpec) => Promise<ProbeBoundaryOverSenderResult> }
 export interface LiveChoreographySeam { argsFor(terminalExchangeId: string, origin: string, oracleId: string, terminalPath?: string): LiveChoreographyArgs | null }
 
 const PRIVILEGED_SURFACE_RE = /(?:^|[/._-])(?:admin|settings|billing|members?|roles?|permissions?|audit|invites?|team|manage|security|api[-_]?keys?|webhooks?)(?:$|[/._-])/i
@@ -794,7 +794,7 @@ export function createLiveChoreographySeam(params: LiveChoreographySeamParams): 
       if (!isV11ControlChoreographyEnabled(params.env ?? process.env)) return null
       const key = `${terminalExchangeId}|${oracleId}`
       if (done.has(key)) return null; done.add(key)
-      return { sendAsPersona, privilegedWitnessCandidates: selectLiveWitnessCandidates(params.routes, origin, terminalPath) }
+      return { sendAsPersona, privilegedWitnessCandidates: selectLiveWitnessCandidates(params.routes, origin, terminalPath), probeBoundary: spec => probeBoundaryOverSender(spec, sendAsPersona, err => !(err instanceof ChoreographStepUnsent)) }
     },
   }
 }
