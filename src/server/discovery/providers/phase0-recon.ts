@@ -59,7 +59,8 @@ import {
   type ExtractedHtmlSurface,
 } from '../../runtime/sandbox/untrusted-compute-pool.ts'
 import { runPhase0SiblingVerbPass, type SiblingVerbOriginSnapshot } from './phase0-sibling-verbs.ts'
-import { runPhase0DiscoverySpi, type Phase0DiscoverySpiSummary } from './index.ts'
+import { finalizePhase0DiscoverySurface, type Phase0DiscoverySpiSummary, type Phase0SurfaceClassifier, type Phase0SurfacePersisted } from './index.ts'
+import { repoQualifiedPath, repoRelativeCodeLocation } from './code-routes.ts'
 export { extractHtmlLinksAndScripts, parseJsonOrYaml, parseYamlLikeDocument }
 import {
   classifySurface,
@@ -194,7 +195,7 @@ export interface Phase0ReconResult {
   /** Structured truncation telemetry whenever a finite Phase-0 discovery cap was reached. */
   truncations?: Phase0TruncationRecord[]
   /** Discovery SPI pass (`DISCOVERY_PROVIDERS` + `DETECTORS` over the run's `DiscoveryEnv`): counts only. */
-  discoverySpi?: Phase0DiscoverySpiSummary
+  discoverySpi?: Phase0DiscoverySpiSummary & { persisted: Phase0SurfacePersisted }
 }
 
 export type EdgeProtectionVendor = 'vercel_deployment_protection' | 'cloudflare_access' | 'edge_auth_wall'
@@ -257,6 +258,8 @@ export interface CrawlStateGraphParams {
   assetOrigins?: readonly string[]
   interactiveTraversal?: boolean
   readOnlyMode?: boolean
+  /** Bundle-AST verified read-only APQ hashes, forwarded on every visit for the WireTap `apqVerifiedReadOnlyHashes` site. */
+  apqVerifiedReadOnlyHashes?: ReadonlySet<string>
 }
 
 export interface CrawlStateGraphResult {
@@ -315,6 +318,7 @@ export interface StaticExtractedRoute {
 
 const CSRF_PARAM_RE = /^(?:_csrf|csrf[_-]?token|xsrf[_-]?token|csrfmiddlewaretoken|__requestverificationtoken|authenticity_token|_token)$/i
 const OBJECT_ID_PARAM_RE = /^(?:id|uuid|[a-z0-9_]*_?id)$/i
+const PHASE0_SURFACE_CLASSIFIER: Phase0SurfaceClassifier = { riskOf: (m, p) => scoreEndpointRisk(m, p), isCsrf: n => CSRF_PARAM_RE.test(n), isObjectId: n => OBJECT_ID_PARAM_RE.test(n), isUseful: (n, l) => isUsefulParamForLocation(n, l) }
 const STATIC_ASSET_RE = /\.(?:css|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|eot|mp4|webm|mp3|zip|tar|gz|pdf)(?:\?|$)/i
 // SQL/query fragments that surface as quoted literals in source (for example DB helpers named like
 // HTTP verbs). They are never route paths, so structural route extraction must reject them.
@@ -1023,8 +1027,7 @@ function collectRepoGraphInputs(reposDir: string, maxFiles = MAX_REPO_GRAPH_FILE
   } catch {
     return null
   }
-  inputs.mountedRepos = listMountedRepos(reposDir)
-    .map(mounted => mounted.replace(/^\/repos\//, ''))
+  inputs.mountedRepos = phase0MountedRepos(reposDir, undefined)
     .filter(mounted => mounted && (existsSync(join(rootReal, mounted)) || !mounted.includes('/')))
   let dockerfilesObserved = 0
   let manifestsObserved = 0
@@ -1140,10 +1143,13 @@ function routeParamsFromGraph(route: ProgramRoute): StaticExtractedRoute['params
   return out
 }
 
-/** Longest mounted-repo prefix that owns a route file. */
-function repoForRouteFile(file: string, mountedRepos: readonly string[]): string {
-  const owner = [...mountedRepos].sort((a, b) => b.length - a.length).find(mounted => file === mounted || file.startsWith(`${mounted}/`))
-  return owner ?? file.split('/')[0] ?? 'repo'
+/** Mounted repos as `owner/repo` (snapshot list when present, else the repos-dir listing without the `/repos/` mount root). */
+function phase0MountedRepos(reposDir: string | undefined, snapshot: StaticWorkspaceSnapshot | undefined): readonly string[] {
+  return snapshot?.mountedRepos ?? (reposDir ? listMountedRepos(reposDir).map(mounted => mounted.replace(/^\/repos\//, '')) : []) // `owner/repo`
+}
+
+function withRepoRelativeCodeLocations<T extends { routes: StaticExtractedRoute[] }>(extracted: T, mountedRepos: readonly string[]): T {
+  return { ...extracted, routes: extracted.routes.map(r => ({ ...r, codeLocation: { ...r.codeLocation, ...repoRelativeCodeLocation(repoQualifiedPath(r.codeLocation), mountedRepos) } })) }
 }
 
 interface RouteOriginResolution {
@@ -1328,9 +1334,8 @@ function finalizeRepoProgramGraphExtraction(
       sinkKinds: sinkMeta.sinkKinds,
       riskScore: scoreEndpointRisk(route.method, pathTemplate, sinkMeta.sinkKinds, authClass === 'unguarded' ? 'none' : null),
       params: routeParamsFromGraph(route),
-      codeLocation: {
-        repo: repoForRouteFile(route.file, inputs.mountedRepos),
-        file: route.file,
+      codeLocation: { // repo-relative file: `${repo}/${file}` never doubles the opaque `local/<hash>/` mount prefix
+        ...repoRelativeCodeLocation(route.file, inputs.mountedRepos),
         startLine: Math.max(1, route.handlerLine ?? route.line),
         endLine: Math.max(1, route.handlerLine ?? route.line) + 3,
       },
@@ -1617,7 +1622,7 @@ export function mergeStaticRouteExtractions(input: {
   const keyOf = (route: StaticExtractedRoute) =>
     `${(route.origin ?? (route.originConfidence === 'unmapped' ? 'unmapped' : input.defaultOrigin)).toLowerCase()}|${route.method.toUpperCase()}|${route.pathTemplate}`
   const fileRouteKeyOf = (route: StaticExtractedRoute) =>
-    `${route.codeLocation.file}|${route.method.toUpperCase()}|${route.pathTemplate}`
+    `${repoQualifiedPath(route.codeLocation)}|${route.method.toUpperCase()}|${route.pathTemplate}`
   for (const route of input.astRoutes) {
     const key = keyOf(route)
     astFileRoutes.add(fileRouteKeyOf(route))
@@ -4384,7 +4389,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
   const frameworksDetected = new Set<string>()
   const techFingerprint = new Set<string>()
   const dynamicPaths = new Set<string>()
-  const dynamicParams = new Set<string>()
+  const dynamicParams = new Set<string>(), apqReadOnlyHashes = new Set<string>() // bundle-AST verified read-only APQ hashes (C14 WireTap)
   // Structured runtime catalogs for grey-box / black-box InvariantSynthesizer parity.
   const runtimeOpenApiMap = new Map<string, RuntimeOpenApiOperation>()
   const runtimeSpaMap = new Map<string, RuntimeSpaRoute>()
@@ -4553,7 +4558,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
   if ((params.reposDir || staticSnapshot) && normalizedOrigins.length > 0) {
     emitPhase0Stage('static_ast', 'Extracting static routes & workspace program graph.', { hostsDone: 0, hostsTotal: normalizedOrigins.length, force: true })
     const primaryOrigin = normalizedOrigins[0]!
-    const regexExtracted = extractStaticFrameworkRoutes(params.reposDir ?? '', staticSnapshot)
+    const regexExtracted = withRepoRelativeCodeLocations(extractStaticFrameworkRoutes(params.reposDir ?? '', staticSnapshot), phase0MountedRepos(params.reposDir, staticSnapshot))
     let graphExtraction: RepoProgramGraphExtraction | null = null
     try {
       graphExtraction = await extractRepoProgramGraphInWorker({
@@ -4570,7 +4575,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
     const regexRoutesWithOrigins = normalizedOrigins.length > 1 && graphExtraction?.originMappings.length
       ? regexExtracted.routes.map(route => {
           if (route.origin || route.originConfidence) return route
-          const resolved = resolveRouteOrigin(route.codeLocation.file, graphExtraction.originMappings, normalizedOrigins)
+          const resolved = resolveRouteOrigin(repoQualifiedPath(route.codeLocation), graphExtraction.originMappings, normalizedOrigins)
           return {
             ...route,
             ...(resolved.service ? { service: resolved.service } : {}),
@@ -5661,9 +5666,9 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
         httpCalls?: Array<{ url?: string; method?: string; bodyKeys?: string[] }>
         graphqlDocs?: Array<{ kind?: string; name?: string }>
         nextActions?: Array<{ id?: string }>
-        scriptChunks?: string[]
+        scriptChunks?: string[]; apiSurface?: { trpcBases?: string[]; readOnlyApqHashes?: string[] } // worker TS-AST surface
       }
-
+      for (const hash of harvested.apiSurface?.readOnlyApqHashes ?? []) if (/^[a-f0-9]{64}$/.test(hash)) apqReadOnlyHashes.add(hash)
       const seenJsRoutes = new Map<string, string>()
       const addJsEndpoint = (method: string, rawPath: string, bodyKeys: string[] = []): string | null => {
         const clean = sanitizePathCandidate(rawPath, origin)
@@ -5743,7 +5748,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
         mergeRuntimeSpaRoute(spaRoute)
       }
       // tRPC procedures: batched GET uses a query `input`, mutations POST a JSON `input`.
-      const trpcProcs = harvestTrpcProcedures(ex.body)
+      const trpcProcs = (harvested.apiSurface?.trpcBases?.length ?? 0) > 0 ? [] : harvestTrpcProcedures(ex.body) // AST-bound bases already emitted their calls
       trpcProcsObserved = Math.max(trpcProcsObserved, trpcProcs.length)
       for (const proc of trpcProcs.slice(0, MAX_TRPC_PROCS_PER_CHUNK)) {
         const trpcPath = `/trpc/${proc.router}.${proc.procedure}`
@@ -6465,7 +6470,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
               budgetRemaining: crawlBudget,
               browser: params.browser!,
               grant,
-              signal,
+              signal, apqVerifiedReadOnlyHashes: apqReadOnlyHashes,
               assignmentId: params.assignmentId,
               ...(params.assetOrigins ? { assetOrigins: params.assetOrigins } : {}),
               ...(params.interactiveTraversal !== undefined ? { interactiveTraversal: params.interactiveTraversal } : {}),
@@ -7007,8 +7012,9 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
     ...(skippedBrowserNonHtml > 0 ? { skippedBrowserNonHtml } : {}),
     ...(truncations.length > 0 ? { truncations } : {}),
   })
+  // Ledger + SPI surface (RouteGuardIR) land in `endpoints` BEFORE Phase-0 is marked complete.
+  const discoverySpi = signal.aborted ? undefined : await finalizePhase0DiscoverySurface({ storage, scopeRevision, classify: PHASE0_SURFACE_CLASSIFIER, mountedRepos: phase0MountedRepos(params.reposDir, staticSnapshot), runId, origins: normalizedOrigins, broker, grant, signal, maxRequests: perOriginCap * normalizedOrigins.length - requestsUsed, graph: phase0ProgramGraph, browser: params.browser, personas: params.personas, assignmentId: params.assignmentId, requestTimeoutMs, ...(params.reposDir ? { repoRoot: params.reposDir } : {}), ...(staticSnapshot ? { sourceFiles: staticSnapshot.sourceByPath } : {}) })
   storage.updateRunPhase0Completed(runId, Date.now())
-  const discoverySpi = signal.aborted ? undefined : await runPhase0DiscoverySpi({ runId, origins: normalizedOrigins, broker, grant, signal, maxRequests: perOriginCap * normalizedOrigins.length - requestsUsed, graph: phase0ProgramGraph, browser: params.browser, personas: params.personas, assignmentId: params.assignmentId, requestTimeoutMs, ...(params.reposDir ? { repoRoot: params.reposDir } : {}), ...(staticSnapshot ? { sourceFiles: staticSnapshot.sourceByPath } : {}) })
   return {
     requestsUsed,
     perOriginCap,
@@ -7290,6 +7296,7 @@ export async function crawlStateGraph(params: CrawlStateGraphParams): Promise<Cr
           readOnlyMode: params.readOnlyMode !== false,
           ...(params.assetOrigins ? { assetOrigins: params.assetOrigins } : {}),
           ...(params.onExchange ? { onExchange: params.onExchange } : {}),
+          ...(params.apqVerifiedReadOnlyHashes?.size ? { apqVerifiedReadOnlyHashes: params.apqVerifiedReadOnlyHashes } : {}),
         }
         const pooledBrowser = browser as unknown as { visitPages?: ScopedBrowser['visitPages'] }
         if (typeof pooledBrowser.visitPages === 'function') {

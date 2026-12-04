@@ -10,7 +10,7 @@
  * Origin attribution mirrors `program-graph`: records are attributed only to a single approved origin; multi- or
  * zero-origin targets report the unattributed count as truncation telemetry. Extraction ceilings are forwarded
  * as structured truncation records. With the flag off, `codeRoutesProviders` returns no provider, so default
- * Phase-0 discovery is byte-for-byte unchanged.
+ * Phase-0 discovery is byte-for-byte unchanged. `1|true|on|yes` (case-insensitive) enable the flag.
  */
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
 import type { SurfaceParamLocation } from '../../probes/context.ts'
@@ -30,6 +30,7 @@ import { canonicalHttpOrigin } from './env.ts'
 
 const CODE_ROUTES_PROVIDER_ID = 'code-routes'
 const ROUTE_IR_V2_FLAG = 'KOVO_ROUTE_IR_V2'
+const ROUTE_IR_V2_ON_RE = /^(?:1|true|on|yes)$/i
 
 const SLOT_LOCATION: Readonly<Record<RouteIRParamLocation, SurfaceParamLocation>> = { path: 'path', query: 'query', body: 'json', input: 'json' }
 
@@ -84,10 +85,27 @@ function createCodeRoutesProvider(source: CodeRoutesSource): DiscoveryProvider {
 }
 
 /**
- * Extra discovery providers contributed by the route IR: `[code-routes]` only when `KOVO_ROUTE_IR_V2=1` and a
+ * Extra discovery providers contributed by the route IR: `[code-routes]` only when `KOVO_ROUTE_IR_V2` is on and a
  * repository source is attached, else `[]` (default behavior unchanged).
  */
 export function codeRoutesProviders(source: CodeRoutesSource, env: Readonly<Record<string, string | undefined>> = process.env): DiscoveryProvider[] {
-  if (env[ROUTE_IR_V2_FLAG] !== '1' || (!source.files && !source.root)) return []
+  if (!ROUTE_IR_V2_ON_RE.test((env[ROUTE_IR_V2_FLAG] ?? '').trim()) || (!source.files && !source.root)) return []
   return [createCodeRoutesProvider(source)]
+}
+
+/**
+ * Repo-relative code location: `qualifiedFile` is a workspace path under the repos dir (`<owner>/<repo>/apps/…`,
+ * e.g. the opaque `local/<hash>/` mount). The longest mounted repo owning it becomes `repo` and is stripped from
+ * `file`, so `${repo}/${file}` (reports, SARIF, twin scorers) never doubles the mount prefix. Files outside any
+ * mount keep their path and fall back to the first segment as `repo` (legacy attribution).
+ */
+export function repoRelativeCodeLocation(qualifiedFile: string, mountedRepos: readonly string[]): { repo: string; file: string } {
+  const owner = [...mountedRepos].filter(Boolean).sort((a, b) => b.length - a.length).find(m => qualifiedFile.startsWith(`${m}/`))
+  if (owner) return { repo: owner, file: qualifiedFile.slice(owner.length + 1) }
+  return { repo: qualifiedFile.split('/')[0] || 'repo', file: qualifiedFile }
+}
+
+/** Inverse of {@link repoRelativeCodeLocation}: the workspace path (`repo/file`) without doubling a legacy prefix. */
+export function repoQualifiedPath(loc: { readonly repo: string; readonly file: string }): string {
+  return !loc.repo || loc.file === loc.repo || loc.file.startsWith(`${loc.repo}/`) ? loc.file : `${loc.repo}/${loc.file}`
 }
