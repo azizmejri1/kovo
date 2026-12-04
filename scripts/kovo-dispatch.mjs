@@ -35,7 +35,10 @@
  * writes `--out`, prints `[kovo-dispatch] HANDOFF_IMMEDIATE` for rescued remote handoffs, and with
  * `--auto-merge` runs `bash scripts/merge-stream.sh agents/<stream> --remote-gate auto` under a
  * repo-wide merge lock (`<git-common-dir>/kovo-dispatch-merge.lock`), so parallel completions — and
- * concurrent kovo-dispatch runs — never collide.
+ * concurrent kovo-dispatch runs — never collide. A `--batch` with >= 2 auto-merge implement jobs
+ * defers those per-job merges instead: once every job finished, the green branches land through ONE
+ * `node scripts/merge-batch.mjs <b1> <b2> ... --remote-gate auto --json` (one combined gate, parallel
+ * O(log N) bisect on failure); exactly one green branch still goes through merge-stream.sh.
  *
  * Zero dependencies. Pure helpers are exported for hermetic tests; the CLI runs only when executed.
  * Exit: 0 all clean; 42 when the only failures are exit-42 handoffs; 2 usage; else first failure.
@@ -86,6 +89,9 @@ export const MERGE_LOCK_ORPHAN_MS = 60_000
 /** run-batch waits this long for job-done hooks (serialized merges) before printing the batch summary. */
 export const HOOK_DRAIN_MS = MERGE_LOCK_TIMEOUT_MS
 export const MERGE_REMOTE_GATE = 'auto'
+export const MERGE_BATCH_SCRIPT = 'scripts/merge-batch.mjs'
+/** merge-batch.mjs per-branch statuses that count as landed. */
+export const MERGE_BATCH_OK = Object.freeze(['MERGED', 'WOULD_MERGE', 'NOOP'])
 
 export const RESULT_MARKER = '[kovo-dispatch] RESULT b64='
 export const RESCUE_MARKER = '[kovo-dispatch] RESCUE '
@@ -118,7 +124,10 @@ scripts/dispatch-worker.mjs (pinned-model watchdog, 12G MemoryMax, exit-42 hando
                          paths resolve against the manifest's directory. Unknown keys are rejected.
   --pool <mode>          auto (default; local under CI / KOVO_POOL_OFF=1) | local | remote.
   --auto-merge           implement jobs that exit 0: bash scripts/merge-stream.sh agents/<stream>
-                         --remote-gate ${MERGE_REMOTE_GATE}, serialized by a repo-wide merge lock.
+                         --remote-gate ${MERGE_REMOTE_GATE}, serialized by a repo-wide merge lock. A --batch
+                         with >= 2 implement jobs lands every green branch through ONE
+                         node ${MERGE_BATCH_SCRIPT} <branches...> --remote-gate ${MERGE_REMOTE_GATE} (one gate,
+                         O(log N) bisect) after the batch; a single green branch uses merge-stream.sh.
   --timeout-sec <n>      Kill a job still running after n seconds (exit ${TIMEOUT_EXIT_CODE}).
   --dry-run              Print the JSON plan (placement candidates, worker argv, remote bundle
                          transport, pull-back refspec, merge wiring); spawn nothing, probe nothing.
@@ -354,6 +363,10 @@ export function buildMergeCommand(branch) {
   return ['bash', 'scripts/merge-stream.sh', branch, '--remote-gate', MERGE_REMOTE_GATE]
 }
 
+export function buildMergeBatchCommand(branches) {
+  return ['node', MERGE_BATCH_SCRIPT, ...branches, '--remote-gate', MERGE_REMOTE_GATE, '--json']
+}
+
 /** Why an implement job must stay local (null = remote-eligible). */
 export function localPinReason(job, ctx) {
   if (!ctx.selfInHead) return `${SELF_REL} is not committed in HEAD (remote worktrees would lack it)`
@@ -433,7 +446,7 @@ export function buildJobPlan(job, ctx, { prompt, pool = 'auto', autoMerge = fals
 }
 
 export function buildDispatchPlan(opts, ctx, { readFile = (p) => readFileSync(p, 'utf8') } = {}) {
-  const jobs = opts.jobs.map((job) => {
+  const planned = opts.jobs.map((job) => {
     let prompt
     try {
       prompt = readFile(job.promptFile)
@@ -442,12 +455,17 @@ export function buildDispatchPlan(opts, ctx, { readFile = (p) => readFileSync(p,
     }
     return buildJobPlan(job, ctx, { prompt, pool: opts.pool, autoMerge: opts.autoMerge })
   })
+  // >= 2 auto-merge implement jobs: defer every per-job merge to ONE merge-batch.mjs run after the batch.
+  const mergeBranches = planned.filter((j) => j.autoMerge).map((j) => j.branch)
+  const batchMerge = mergeBranches.length >= 2 ? { cmd: buildMergeBatchCommand(mergeBranches), minGreen: 2, singleFallback: 'merge-stream.sh', lock: ctx.mergeLockDir } : null
+  const jobs = batchMerge ? planned.map((j) => (j.autoMerge ? { ...j, autoMerge: { ...j.autoMerge, deferred: 'batch' } } : j)) : planned
   return {
     dryRun: Boolean(opts.dryRun),
     repoRoot: ctx.repoRoot,
     baseSha: ctx.headSha,
     pool: opts.pool,
     autoMerge: opts.autoMerge,
+    batchMerge,
     timeoutSec: opts.timeoutSec ?? null,
     mergeLock: ctx.mergeLockDir,
     jobs,
@@ -590,6 +608,68 @@ export async function withMergeLock(lockDir, fn, deps = {}) {
   } finally {
     rmSync(lockDir, { recursive: true, force: true })
   }
+}
+
+/** Last `<prefix>` line (else the last non-empty line) of a merge command's combined output, clipped. */
+function mergeStatusLine(r, prefix) {
+  const text = `${r.stdout ?? ''}\n${r.stderr ?? ''}`
+  const line = text.split('\n').filter((l) => l.startsWith(prefix)).pop() ?? text.trim().split('\n').pop() ?? ''
+  return line.slice(0, 400)
+}
+
+/** Map one merge-batch.mjs `--json` run to `{ [branch]: { exit, status, line } }` (unparseable -> every branch fails). */
+export function parseMergeBatchResult(r, branches) {
+  let summary = null
+  try {
+    summary = JSON.parse(String(r.stdout ?? '').trim().split('\n').pop() || 'null')
+  } catch {
+    summary = null
+  }
+  const out = {}
+  for (const b of branches) {
+    const row = Array.isArray(summary?.results) ? summary.results.find((x) => x?.branch === b) : undefined
+    if (!row) {
+      out[b] = { exit: r.status || 1, status: 'UNKNOWN', line: `merge-batch: no verdict for ${b} (exit ${r.status ?? 'signal'}) ${mergeStatusLine(r, 'merge-batch:')}`.slice(0, 400) }
+      continue
+    }
+    const ok = MERGE_BATCH_OK.includes(row.status)
+    out[b] = { exit: ok ? 0 : 1, status: row.status, line: `merge-batch: ${row.status} ${b}${row.sha ? ` ${String(row.sha).slice(0, 8)}` : ''}${row.note ? ` — ${row.note}` : ''}`.slice(0, 400) }
+  }
+  return out
+}
+
+/**
+ * Land the green branches of a deferred --batch --auto-merge run under the repo-wide merge lock:
+ * >= 2 -> ONE merge-batch.mjs (one gate + O(log N) bisect); 1 -> merge-stream.sh. When the repo has no
+ * merge-batch.mjs yet, falls back to serial merge-stream.sh calls with an explicit MERGE_BATCH_UNAVAILABLE.
+ * Returns `{ [branch]: { exit, line, status? } }`.
+ */
+export async function runDeferredMerges(branches, { repoRoot, lockDir, env = process.env, spawnSync: spawn = spawnSync, exists = existsSync, say = () => {}, lockDeps } = {}) {
+  if (branches.length === 0) return {}
+  const run = (cmd) => spawn(cmd[0] === 'node' ? process.execPath : cmd[0], cmd.slice(1), { cwd: repoRoot, env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+  const serial = () => {
+    const out = {}
+    for (const b of branches) {
+      const cmd = buildMergeCommand(b)
+      say(`[kovo-dispatch] MERGE_START branch=${b} cmd=${cmd.join(' ')}`)
+      const r = run(cmd)
+      out[b] = { exit: r.status ?? 1, line: mergeStatusLine(r, 'merge-stream:') }
+    }
+    return out
+  }
+  return withMergeLock(lockDir, () => {
+    if (branches.length < 2) return serial()
+    if (!exists(join(repoRoot, MERGE_BATCH_SCRIPT))) {
+      say(`[kovo-dispatch] MERGE_BATCH_UNAVAILABLE ${MERGE_BATCH_SCRIPT} missing in ${repoRoot}; falling back to ${branches.length} serial merge-stream.sh runs`)
+      return serial()
+    }
+    const cmd = buildMergeBatchCommand(branches)
+    say(`[kovo-dispatch] MERGE_BATCH_START branches=${branches.length} cmd=${cmd.join(' ')}`)
+    const r = run(cmd)
+    const out = parseMergeBatchResult(r, branches)
+    say(`[kovo-dispatch] MERGE_BATCH_DONE exit=${r.status ?? 'signal'} landed=${Object.values(out).filter((m) => m.exit === 0).length}/${branches.length}`)
+    return out
+  }, { ...lockDeps, onWait: () => say(`[kovo-dispatch] MERGE_WAIT batch=${branches.length} lock=${lockDir}`) })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -790,14 +870,15 @@ export async function runJobDone(argv, deps = {}) {
   const branchMissing = job.mode === 'implement' && result.exit === 0 && job.branch && (deps.git ?? defaultGit)(ctx.repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${job.branch}`]).code !== 0
   if (branchMissing) result.detail = 'no-commits'
 
-  if (result.exit === 0 && job.autoMerge && !branchMissing) {
+  if (result.exit === 0 && job.autoMerge && !branchMissing && job.deferMerge) {
+    result.mergePending = true
+    say(`[kovo-dispatch] MERGE_DEFERRED job=${job.stream} branch=${job.branch} (lands with the batch via ${MERGE_BATCH_SCRIPT})`)
+  } else if (result.exit === 0 && job.autoMerge && !branchMissing) {
     const cmd = buildMergeCommand(job.branch)
     const merged = await withMergeLock(ctx.mergeLockDir, () => {
       say(`[kovo-dispatch] MERGE_START job=${job.stream} cmd=${cmd.join(' ')}`)
       const r = (deps.spawnSync ?? spawnSync)(cmd[0], cmd.slice(1), { cwd: ctx.repoRoot, env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
-      const text = `${r.stdout ?? ''}\n${r.stderr ?? ''}`
-      const line = text.split('\n').filter((l) => l.startsWith('merge-stream:')).pop() ?? text.trim().split('\n').pop() ?? ''
-      return { exit: r.status ?? 1, line: line.slice(0, 400) }
+      return { exit: r.status ?? 1, line: mergeStatusLine(r, 'merge-stream:') }
     }, { onWait: () => say(`[kovo-dispatch] MERGE_WAIT job=${job.stream} lock=${ctx.mergeLockDir}`) })
     result.merge = merged
     say(`[kovo-dispatch] MERGE_DONE job=${job.stream} exit=${merged.exit} ${merged.line}`)
@@ -876,7 +957,7 @@ export async function runKovoDispatch(argv, deps = {}) {
   const jobCtx = Object.fromEntries(
     plan.jobs.map((j) => [
       j.stream,
-      { stream: j.stream, mode: j.mode, branch: j.branch, baseSha: j.baseSha, localWorktree: j.local.worktree, out: j.out ?? null, autoMerge: Boolean(j.autoMerge) },
+      { stream: j.stream, mode: j.mode, branch: j.branch, baseSha: j.baseSha, localWorktree: j.local.worktree, out: j.out ?? null, autoMerge: Boolean(j.autoMerge), deferMerge: Boolean(j.autoMerge?.deferred) },
     ]),
   )
   writeFileSync(ctxFile, JSON.stringify({ repoRoot: plan.repoRoot, mergeLockDir: plan.mergeLock, resultsDir, jobs: jobCtx }), { mode: 0o600 })
@@ -902,8 +983,23 @@ export async function runKovoDispatch(argv, deps = {}) {
         logText = ''
       }
       const exit = hook ? hook.exit : resolveJobExit(bj.exit ?? 1, parseJobLog(logText))
-      return { stream: bj.name, mode: p.mode, model: p.model, node: bj.node ?? hook?.node, exit, detail: hook?.detail ?? null, merge: hook?.merge ?? null, out: hook?.out ?? null, worktree: hook?.worktree ?? null, log: bj.logPath, tail: bj.tail ?? '' }
+      return { stream: bj.name, mode: p.mode, model: p.model, branch: p.branch, mergePending: Boolean(hook?.mergePending), node: bj.node ?? hook?.node, exit, detail: hook?.detail ?? null, merge: hook?.merge ?? null, out: hook?.out ?? null, worktree: hook?.worktree ?? null, log: bj.logPath, tail: bj.tail ?? '' }
     })
+    const pending = rows.filter((r) => r.mergePending && r.exit === 0)
+    if (pending.length > 0) {
+      const merges = await runDeferredMerges(
+        pending.map((r) => r.branch),
+        { repoRoot: plan.repoRoot, lockDir: plan.mergeLock, env, spawnSync: deps.mergeSpawnSync, exists: deps.mergeScriptExists, say: (l) => stderr.write(`${l}\n`) },
+      )
+      for (const r of pending) {
+        r.merge = merges[r.branch] ?? { exit: 1, line: 'merge: no result' }
+        stderr.write(`[kovo-dispatch] MERGE_DONE job=${r.stream} exit=${r.merge.exit} ${r.merge.line}\n`)
+        if (r.merge.exit !== 0) {
+          r.exit = r.merge.exit
+          r.detail = 'merge-failed'
+        }
+      }
+    }
     const order = [...rows].sort((a, b) => (jobs.find((j) => j.name === a.stream)?.endedAt ?? 0) - (jobs.find((j) => j.name === b.stream)?.endedAt ?? 0))
     const exitCode = finalExitCode(order.map((r) => r.exit))
     stdout.write(formatSummary(rows, exitCode))

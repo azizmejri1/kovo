@@ -12,6 +12,10 @@
  *     unreviewed confirmation-kernel branch is excluded (`TRAIN_SKIP_KERNEL`) — never gated around.
  *  4. Warm merge slots: fixed `flock`-guarded slot reused across runs, reset to a clean tree while
  *     keeping `.kovo/` caches; a busy slot falls back to a throw-away mktemp worktree.
+ *  5. Plan J2b: `main` moving while the gate runs (BASE_MOVED) re-merges + re-gates ONCE
+ *     (`KOVO_MERGE_BASE_MOVED_RETRIES=0` disables it), the CAS fast-forward runs under the short
+ *     `<git-common-dir>/kovo-ref-update.lock` flock, and a successful landing fires
+ *     `scripts/sync-remote-main.mjs --async` (skipped under `KOVO_NO_REMOTE_SYNC=1`).
  *
  * All repos are hermetic temp repos with stub check scripts (no 600-file suite, no network).
  */
@@ -312,7 +316,8 @@ function createTrainRepo(t: TestCtx) {
 
 function runMergeStream(repo: string, args: string[], env: Record<string, string>): Promise<SpawnResult> {
   // Progress assertions below need the full stream (merge-stream.sh is quiet by default).
-  const fullEnv: NodeJS.ProcessEnv = { ...process.env, KOVO_MERGE_STREAM_VERBOSE: '1', ...env }
+  // KOVO_NO_REMOTE_SYNC=1: never fire a real post-landing pool sync from a test (overridable per test).
+  const fullEnv: NodeJS.ProcessEnv = { ...process.env, KOVO_MERGE_STREAM_VERBOSE: '1', KOVO_NO_REMOTE_SYNC: '1', ...env }
   delete fullEnv.KOVO_MAIN_GUARD_OVERRIDE
   delete fullEnv.KOVO_GATE_FULL
   return spawnAsync('bash', [MERGE_STREAM_SH, ...args], { cwd: repo, env: fullEnv, timeout: 120_000 })
@@ -491,5 +496,107 @@ describe('VELOCITY c: merge-stream.sh --train + warm merge slots', { concurrency
     assert.equal(res.status, 1)
     assert.equal((JSON.parse(res.stdout) as { status: string }).status, 'BLOCKED_RED_MAIN')
     assert.equal(git('rev-parse', 'main'), baseSha)
+  })
+})
+
+// ================================================================================================
+// Plan J2b: BASE_MOVED auto-retry, ref-update flock, post-landing remote sync hook
+// ================================================================================================
+
+/**
+ * Train repo with `main` detached in the primary checkout (so landings go through the flock-guarded
+ * `git update-ref` path) plus `feat/sibling`, which the gate command lands "concurrently" exactly once
+ * (first gate run) via an audited main-guard override — simulating another merge winning the race.
+ */
+function createRaceRepo(t: TestCtx) {
+  const ctx = createTrainRepo(t)
+  const { repo, git } = ctx
+  git('checkout', '-q', '-b', 'feat/sibling', 'main')
+  commitFile(git, repo, 'sibling.txt', 'sibling\n', 'sibling: lands while the gate runs')
+  git('checkout', '-q', '--detach', 'main')
+  const dir = makeTempDir(t, 'vel-race-')
+  const env = {
+    KOVO_GATE_STATE_DIR: dir,
+    KOVO_MERGE_WARM_SLOTS: '0',
+    RACE_REPO: repo,
+    RACE_MARK: join(dir, 'raced'),
+    RACE_COUNT: join(dir, 'gate-runs'),
+    RACE_SIBLING: git('rev-parse', 'feat/sibling'),
+    RACE_BASE: ctx.baseSha,
+  }
+  const gateCmd = [
+    'echo run >> "$RACE_COUNT"',
+    'if [ ! -e "$RACE_MARK" ]; then : > "$RACE_MARK"; KOVO_MAIN_GUARD_OVERRIDE=1 KOVO_MAIN_GUARD_OVERRIDE_REASON=race-test git -C "$RACE_REPO" update-ref refs/heads/main "$RACE_SIBLING" "$RACE_BASE"; fi',
+    'test ! -e bad.txt',
+  ].join('; ')
+  const gateRuns = () => (existsSync(env.RACE_COUNT) ? readFileSync(env.RACE_COUNT, 'utf8').trim().split('\n').length : 0)
+  return { ...ctx, env, gateCmd, gateRuns }
+}
+
+describe('Plan J2b: merge-stream.sh BASE_MOVED retry + remote sync hook', { concurrency: true }, () => {
+  test('main moving during the gate re-merges onto the new main and re-gates once, landing a gated tip', async (t) => {
+    const { repo, git, env, gateCmd, gateRuns } = createRaceRepo(t)
+    // Quiet (default) mode: the re-exec must restore stdout/stderr from the merge-log redirection.
+    const logDir = join(env.KOVO_GATE_STATE_DIR, 'merge-logs')
+    const res = await runMergeStream(
+      repo,
+      ['feat/b', '--base', 'main', '--skip-ci-check', '--skip-kernel-review', '--gate-cmd', gateCmd, '--json'],
+      { ...env, KOVO_MERGE_STREAM_VERBOSE: '0', KOVO_MERGE_LOG_DIR: logDir },
+    )
+    const out = `${res.stdout}\n${res.stderr}`
+    assert.equal(res.status, 0, `BASE_MOVED must auto-retry and PASS:\n${out}`)
+    assert.match(res.stderr, /BASE_MOVED retry 1\/1: re-merging 'feat\/b' onto the new 'main' and re-gating/)
+    assert.equal(gateRuns(), 2, 'the re-merged tree is gated again (never landed ungated)')
+    const parsed = JSON.parse(res.stdout.trim()) as { status: string; oldSha: string; newSha: string }
+    assert.equal(parsed.status, 'PASS')
+    assert.equal(parsed.oldSha, env.RACE_SIBLING, 'the retry merged onto the moved main')
+    assert.equal(git('rev-parse', 'main'), parsed.newSha)
+    assert.equal(git('show', 'main:sibling.txt'), 'sibling')
+    assert.equal(git('show', 'main:b.txt'), 'b')
+    assert.ok(noteIsValid(git, parsed.newSha), 'retried landing carries a valid merge-gate note')
+    const common = git('rev-parse', '--path-format=absolute', '--git-common-dir')
+    assert.ok(existsSync(join(common, 'kovo-ref-update.lock')), 'fast-forward ran under the repo-wide ref-update flock')
+    assert.equal(readdirSync(logDir).filter((f) => f.endsWith('.log')).length, 2, 'one quiet log per attempt')
+  })
+
+  test('KOVO_MERGE_BASE_MOVED_RETRIES=0 reports BASE_MOVED and leaves the moved main untouched', async (t) => {
+    const { repo, git, env, gateCmd, gateRuns } = createRaceRepo(t)
+    const res = await runMergeStream(
+      repo,
+      ['feat/b', '--base', 'main', '--skip-ci-check', '--skip-kernel-review', '--gate-cmd', gateCmd, '--json'],
+      { ...env, KOVO_MERGE_BASE_MOVED_RETRIES: '0' },
+    )
+    assert.equal(res.status, 1, `${res.stdout}\n${res.stderr}`)
+    assert.equal((JSON.parse(res.stdout.trim()) as { status: string }).status, 'BASE_MOVED')
+    assert.doesNotMatch(res.stderr, /BASE_MOVED retry/)
+    assert.equal(gateRuns(), 1)
+    assert.equal(git('rev-parse', 'main'), env.RACE_SIBLING)
+  })
+
+  test('a successful landing fires scripts/sync-remote-main.mjs --async for the new main (skipped under KOVO_NO_REMOTE_SYNC=1)', async (t) => {
+    const { repo, git } = createTrainRepo(t)
+    const stateDir = makeTempDir(t, 'vel-sync-')
+    const mark = join(stateDir, 'sync-argv')
+    // Stub committed on main so the merged repo carries it; records its argv instead of touching the pool.
+    git('config', 'core.hooksPath', '/dev/null')
+    commitFile(git, repo, 'scripts/sync-remote-main.mjs', "import { appendFileSync } from 'node:fs'\nappendFileSync(process.env.SYNC_MARK, process.argv.slice(2).join(' ') + '\\n')\n", 'add sync stub')
+    git('config', 'core.hooksPath', '.githooks')
+    const gate = ['--base', 'main', '--skip-ci-check', '--skip-kernel-review', '--gate-cmd', 'true', '--json']
+    const base = { KOVO_GATE_STATE_DIR: stateDir, KOVO_MERGE_WARM_SLOTS: '0', SYNC_MARK: mark }
+
+    const quiet = await runMergeStream(repo, ['feat/b', ...gate], { ...base, KOVO_NO_REMOTE_SYNC: '1' })
+    assert.equal(quiet.status, 0, `${quiet.stdout}\n${quiet.stderr}`)
+    assert.equal(existsSync(mark), false, 'KOVO_NO_REMOTE_SYNC=1 skips the hook')
+
+    const res = await runMergeStream(repo, ['feat/a', ...gate], { ...base, KOVO_NO_REMOTE_SYNC: '' })
+    assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`)
+    const landed = (JSON.parse(res.stdout.trim()) as { newSha: string }).newSha
+    assert.equal(git('rev-parse', 'main'), landed)
+    assert.equal(readFileSync(mark, 'utf8'), `--async --branch main --sha ${landed}\n`)
+
+    // No movement (already merged) -> no sync.
+    const noop = await runMergeStream(repo, ['feat/a', ...gate], { ...base, KOVO_NO_REMOTE_SYNC: '' })
+    assert.equal(noop.status, 0, `${noop.stdout}\n${noop.stderr}`)
+    assert.equal(readFileSync(mark, 'utf8').trim().split('\n').length, 1)
   })
 })
