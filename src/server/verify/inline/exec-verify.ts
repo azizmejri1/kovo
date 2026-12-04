@@ -1392,9 +1392,8 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
       }
       if (!carrier) {
         try {
-          const found = this.storage.searchExchanges(runId, subscription.token, { approvedOrigins: approved, limit: 10 })
-            .find(ex => [ex.pathAndQuery, JSON.stringify(ex.reqHeaders ?? {})]
-              .some(text => String(text).includes(subscription.token)))
+          // C7: SQL-pushed request-side carrier lookup over the whole run (no 100-row FTS/LIKE window).
+          const [found] = this.storage.findingsRepo.findExchangesWithRequestCarrier(runId, subscription.token, { approvedOrigins: approved, limit: 1 })
           if (found) {
             carrier = {
               id: found.id,
