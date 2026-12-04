@@ -5,6 +5,7 @@
  */
 import { createHash } from 'node:crypto'
 import { normalizeCwe } from '../../../finding-keys.ts'
+import { splitOperationSuffix, withOperationSuffix } from '../../protocol/operation-key.ts'
 
 export { ORIGIN_WIDE_CWE_KEYS, isOriginWideCwe, normalizeCwe } from '../../../finding-keys.ts'
 
@@ -25,6 +26,12 @@ export interface FindingFingerprintInput {
   endpoint?: string | null
   authState?: string | null
   specKind?: string | null
+  /**
+   * Decoded protocol opId of the probed operation (Operation IR `DecodedRequest.opId`, e.g. `gql:mutation:deleteUser`,
+   * `next-action:<id>`). Appended as the endpoint's `#<opId>` suffix when the endpoint carries none; REST opIds are
+   * ignored so REST fingerprints stay byte-identical.
+   */
+  opId?: string | null
   /** HTTP verb of the probed step. Defaults to `any` so findings without a method never fragment. */
   method?: string | null
   /** Primary injectable/read parameter (query/body/header name). Empty when the route itself is the unit. */
@@ -92,24 +99,28 @@ export function normalizeOrigin(origin: string): string {
  * fingerprints must be host-case-insensitive; callers that build *request* paths (recon) pass
  * `preserveCase` so case-sensitive route segments (Next.js server actions, capitalized REST
  * resources) are not corrupted.
+ *
+ * C8-S4: a multiplexed protocol opId suffix (`#gql:` / `#trpc:` / `#next-action:` / `#jsonrpc:` / `#msg:`, see
+ * `protocol/operation-key.ts`) is part of the operation identity and is kept verbatim (never segment-folded or
+ * lowercased: a 40-hex Server Action id must not collapse to `:id`). Any other `#fragment` is still dropped, so
+ * plain REST templates stay byte-identical.
  */
 export function normalizeEndpointTemplate(endpoint?: string | null, options?: { preserveCase?: boolean }): string {
   const preserveCase = options?.preserveCase === true
-  const raw = (endpoint ?? '').trim()
-  if (!raw) return '/'
+  const { path: raw, opId } = splitOperationSuffix((endpoint ?? '').trim())
+  const opSuffix = opId ? `#${opId}` : ''
+  if (!raw) return `/${opSuffix}`
 
   let pathname = raw
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(pathname)) {
     try {
-      pathname = new URL(raw).pathname || '/'
+      pathname = new URL(pathname).pathname || '/'
     } catch {
-      pathname = raw
+      // Keep the raw value: an unparseable absolute URL is still a stable template.
     }
   }
   const qIdx = pathname.indexOf('?')
   if (qIdx >= 0) pathname = pathname.slice(0, qIdx)
-  const hIdx = pathname.indexOf('#')
-  if (hIdx >= 0) pathname = pathname.slice(0, hIdx)
 
   if (!pathname.startsWith('/')) pathname = '/' + pathname
   pathname = pathname.replace(/\/{2,}/g, '/')
@@ -146,7 +157,7 @@ export function normalizeEndpointTemplate(endpoint?: string | null, options?: { 
   })
 
   const normalized = segments.join('/')
-  return normalized || '/'
+  return (normalized || '/') + opSuffix
 }
 
 const MUTATED_KINDS: ReadonlySet<MutatedInputKind> = new Set(['param', 'header', 'graphql', 'rpc'])
@@ -194,7 +205,7 @@ function legacyMutationToken(input: Pick<FindingFingerprintInput, 'param' | 'gra
 export function computeFindingFingerprint(input: FindingFingerprintInput): ComputedFindingFingerprint {
   const origin = normalizeOrigin(input.origin)
   const cwe = normalizeCwe(input.cwe, input.category)
-  const normalizedEndpoint = normalizeEndpointTemplate(input.endpoint)
+  const normalizedEndpoint = withOperationSuffix(normalizeEndpointTemplate(input.endpoint), input.opId)
   const method = (input.method?.trim().toUpperCase() || 'ANY')
   const mutated = normalizeMutatedInput(input.mutated)
   const handler = normalizeHandlerRef(input.handler?.trim() ? input.handler : input.verifiedEndpoint)
