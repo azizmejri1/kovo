@@ -24,6 +24,8 @@ export type RouteIRFramework =
   | 'nestjs'
   | 'trpc'
   | 'graphql'
+  // polyglot backends (`polyglot/`): Python, Go, Java, Ruby, PHP, Rust
+  | 'fastapi' | 'django' | 'flask' | 'gin' | 'chi' | 'echo' | 'net-http' | 'spring' | 'rails' | 'laravel' | 'axum' | 'actix'
 
 export type RouteIRProvenance = 'proven' | 'inferred'
 

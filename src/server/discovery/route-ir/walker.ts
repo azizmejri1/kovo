@@ -27,9 +27,9 @@ export const DEFAULT_ROUTE_IR_BUDGET: RouteIRBudget = Object.freeze({
   maxRecords: MAX_ROUTE_IR_RECORDS,
 })
 
-const SOURCE_EXTS: readonly string[] = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']
+const SOURCE_EXTS: readonly string[] = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.java', '.rb', '.php', '.rs']
 const CONFIG_NAMES: ReadonlySet<string> = new Set(['tsconfig.json', 'jsconfig.json'])
-const PRUNED_DIRS: ReadonlySet<string> = new Set(['node_modules', '.git', '.next', '.turbo', '.nuxt', '.svelte-kit', '.vercel', 'dist', 'build', 'out', 'coverage', '.cache'])
+const PRUNED_DIRS: ReadonlySet<string> = new Set(['node_modules', '.git', '.next', '.turbo', '.nuxt', '.svelte-kit', '.vercel', 'dist', 'build', 'out', 'coverage', '.cache', 'vendor', '__pycache__', '.venv', 'venv', 'site-packages'])
 
 export interface RouteIRWalkResult {
   readonly files: RouteIRSourceFile[]
@@ -38,7 +38,7 @@ export interface RouteIRWalkResult {
   readonly truncated: RouteIRTruncation[]
 }
 
-/** True for a parseable JS/TS source path (declaration files and minified bundles excluded). */
+/** True for a parseable JS/TS or polyglot (py/go/java/rb/php/rs) source path (declarations, minified bundles excluded). */
 function isRouteIRSourcePath(path: string): boolean {
   if (path.endsWith('.d.ts') || path.endsWith('.d.mts') || path.endsWith('.d.cts') || path.includes('.min.')) return false
   const segments = path.split('/')

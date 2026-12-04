@@ -7,11 +7,17 @@
  *   2. lexical `ImportGraph` (relative, `tsconfig` `paths`, barrels, CommonJS);
  *   3. per-file facts (`extractFileFacts`), then cross-file linking: HTTP mount chains, tRPC router trees
  *      (`#trpc:<path>`), and `'use server'` actions bound to the page routes that import them;
- *   4. deterministic, deduplicated `RouteGuardIRRecord[]` with `proven` / `inferred` provenance.
+ *   4. polyglot sources (Python / Go / Java / Ruby / PHP / Rust) from the SAME walk: `polyglot/backend.ts` tokens ->
+ *      per-file unit / route / mount / handler facts -> `linkPolyglot` (cross-file mount chains, controller guards);
+ *   5. deterministic, deduplicated `RouteGuardIRRecord[]` with `proven` / `inferred` provenance.
  */
 import ts from 'typescript'
 import { MAX_MOUNT_DEPTH, buildImportGraph, joinRoutePath, linkHttpMounts } from './import-graph.ts'
 import type { ImportGraph, ParsedSource } from './import-graph.ts'
+import { createPolyglotBackend, normalizePolyPath, polyglotLanguageOf } from './polyglot/backend.ts'
+import type { PolyExtractor, PolyFileFacts, PolyHandler, PolyMount, PolyRef, PolyRoute, PolyUnit, PolyglotBackendOptions, PolyglotLanguage } from './polyglot/backend.ts'
+import { PY_GO_JAVA_EXTRACTORS } from './polyglot/py-go-java.ts'
+import { RB_PHP_RUST_EXTRACTORS } from './polyglot/rb-php-rust.ts'
 import { extractFileFacts } from './ts-extractors.ts'
 import type { FileFacts, TrpcChain, TrpcEntry, TrpcRouterFact } from './ts-extractors.ts'
 import type {
@@ -34,6 +40,9 @@ const INFERRED_CONFIDENCE = 0.6
 const MAX_ACTION_BIND_DEPTH = 3
 const MAX_TRPC_NEST_DEPTH = 32
 const ABORT_CHECK_EVERY = 256
+/** Controller / view inheritance hops followed when collecting handler guards. */
+const MAX_HANDLER_PARENT_DEPTH = 16
+const POLYGLOT_EXTRACTORS: Readonly<Record<PolyglotLanguage, PolyExtractor>> = { ...PY_GO_JAVA_EXTRACTORS, ...RB_PHP_RUST_EXTRACTORS }
 
 export interface ExtractRouteGuardIROptions {
   /** Repository root to walk (ignored when `files` is given). */
@@ -42,6 +51,8 @@ export interface ExtractRouteGuardIROptions {
   readonly files?: Iterable<RouteIRSourceFile> | ReadonlyMap<string, string>
   readonly budget?: Partial<RouteIRBudget>
   readonly signal?: AbortSignal
+  /** Polyglot parser backend (optional SHA-256-pinned WASM grammars); default: built-in lexical scanner. */
+  readonly polyglot?: PolyglotBackendOptions
 }
 
 interface Draft {
@@ -169,6 +180,102 @@ function bindServerActions(facts: readonly FileFacts[], graph: ImportGraph, sink
   return unbound
 }
 
+interface PolyFile { readonly file: string; readonly language: PolyglotLanguage; readonly facts: PolyFileFacts }
+/** Routes / mounts merged in through an alias unit keep their declaring `file`. */
+interface PolyUnitNode { readonly id: string; readonly file: string; readonly unit: PolyUnit; readonly routes: Array<PolyRoute & { file?: string }>; readonly mounts: Array<PolyMount & { file?: string }> }
+interface PolyHandlerNode extends PolyHandler { readonly file: string }
+
+/** Module hint (`app.routers.users`, `api::v1`, `api/v1`) matches a file stem or its directory, suffix-wise. */
+function moduleMatches(file: string, module: string | undefined): boolean {
+  if (!module) return true
+  const want = module.split(/::|[./\\]/).filter(seg => seg && seg !== 'crate' && seg !== 'super' && seg !== 'self').map(seg => seg.toLowerCase())
+  const stem = file.slice(0, file.lastIndexOf('.')).toLowerCase().split('/')
+  if (stem[stem.length - 1] === '__init__' || stem[stem.length - 1] === 'mod') stem.pop()
+  const suffixOf = (have: readonly string[]): boolean => want.length <= have.length && want.every((w, k) => have[have.length - want.length + k] === w)
+  return suffixOf(stem) || suffixOf(stem.slice(0, -1))
+}
+
+/** Unique same-language candidate for `ref` (same-file wins ties); null when unresolved or ambiguous. */
+function resolvePolyRef<T extends { readonly file: string }>(index: ReadonlyMap<string, readonly T[]>, from: PolyFile, ref: PolyRef): T | null {
+  const hits = (index.get(`${from.language}:${ref.name}`) ?? []).filter(c => moduleMatches(c.file, ref.module))
+  return hits.length === 1 ? hits[0]! : (hits.find(c => c.file === from.file) ?? null)
+}
+
+/** Link polyglot facts: mount chains (prefix + guards) across files, controller / view guards, two-tier provenance. */
+function linkPolyglot(files: readonly PolyFile[], sink: RecordSink): { unresolved: number; depthDropped: number } {
+  const langOf = new Map(files.map(f => [f.file, f] as const))
+  const units = new Map<string, PolyUnitNode>()
+  const unitIndex = new Map<string, PolyUnitNode[]>()
+  const handlerIndex = new Map<string, PolyHandlerNode[]>()
+  for (const f of files) {
+    for (const u of f.facts.units) {
+      const node: PolyUnitNode = { id: `${f.file}::${u.name}`, file: f.file, unit: u, routes: [], mounts: [] }
+      units.set(node.id, node)
+      unitIndex.set(`${f.language}:${u.name}`, [...(unitIndex.get(`${f.language}:${u.name}`) ?? []), node])
+    }
+    for (const h of f.facts.handlers) handlerIndex.set(`${f.language}:${h.name}`, [...(handlerIndex.get(`${f.language}:${h.name}`) ?? []), { file: f.file, ...h }])
+  }
+  for (const f of files) {
+    for (const r of f.facts.routes) if (r.unit !== null) units.get(`${f.file}::${r.unit}`)?.routes.push(r)
+    for (const m of f.facts.mounts) units.get(`${f.file}::${m.parent}`)?.mounts.push(m)
+  }
+  const handlerGuards = (from: PolyFile, ref: PolyRef | undefined): string[] => {
+    if (!ref) return []
+    const lineage: PolyHandlerNode[] = []
+    for (let h = resolvePolyRef(handlerIndex, from, ref); h && lineage.length < MAX_HANDLER_PARENT_DEPTH && !lineage.includes(h);) {
+      lineage.unshift(h)
+      const parent = h.parents[0]
+      h = parent ? resolvePolyRef(handlerIndex, langOf.get(h.file)!, { name: parent }) : null
+    }
+    const out: string[] = []
+    for (const g of lineage.flatMap(h => h.guards)) {
+      const applies = (!g.only || (ref.member !== undefined && g.only.includes(ref.member))) && (!g.except || ref.member === undefined || !g.except.includes(ref.member))
+      if (!applies) continue
+      const at = out.indexOf(g.guard)
+      if (g.skip) { if (at >= 0) out.splice(at, 1) } else if (at < 0) out.push(g.guard)
+    }
+    return out
+  }
+  const draft = (f: PolyFile, r: PolyRoute, chain: readonly string[], guards: readonly string[], proven: boolean): void => {
+    const mountChain = chain.filter(p => p.length > 0).map(p => normalizePolyPath(p))
+    const path = [...mountChain, normalizePolyPath(r.path)].reduce((acc, p) => joinRoutePath(acc, p), '')
+    const guardChain = [...new Set([...guards, ...r.guards, ...handlerGuards(f, r.handler)])]
+    sink.add({ protocol: 'http', framework: r.framework, method: r.method.toUpperCase(), path, file: f.file, line: r.line, mountChain, guardChain, slots: r.slots, proven: proven && r.proven })
+  }
+  const children = new Set<string>()
+  const roots = new Set<string>()
+  let unresolved = 0
+  for (const n of units.values()) {
+    const target = n.unit.alias ? resolvePolyRef(unitIndex, langOf.get(n.file)!, n.unit.alias) : null
+    if (!target || target === n) continue
+    target.routes.push(...n.routes.map(r => ({ ...r, file: n.file })))
+    target.mounts.push(...n.mounts.map(m => ({ ...m, file: n.file })))
+    n.routes.length = 0
+    n.mounts.length = 0
+    children.add(n.id)
+  }
+  const resolveMount = (n: PolyUnitNode, m: PolyMount & { file?: string }): PolyUnitNode | null => resolvePolyRef(unitIndex, langOf.get(m.file ?? n.file)!, m.child)
+  for (const n of units.values()) for (const m of n.mounts) { const c = resolveMount(n, m); if (c) children.add(c.id); else if (!m.optional) unresolved++ }
+  for (const f of files) for (const ref of f.facts.rootRefs) { const u = resolvePolyRef(unitIndex, f, ref); if (u) roots.add(u.id) }
+  let depthDropped = 0
+  const emit = (n: PolyUnitNode, outer: readonly string[], guards: readonly string[], proven: boolean, stack: ReadonlySet<string>, ownPrefix = true): void => {
+    if (stack.has(n.id)) return
+    if (stack.size >= MAX_MOUNT_DEPTH) { depthDropped++; return }
+    const f = langOf.get(n.file)!
+    const next = new Set(stack).add(n.id)
+    const chain = ownPrefix ? [...outer, n.unit.prefix] : outer
+    const inner = [...guards, ...n.unit.guards]
+    for (const r of n.routes) draft(r.file ? langOf.get(r.file)! : f, r, chain, inner, proven)
+    for (const m of n.mounts) {
+      const c = resolveMount(n, m)
+      if (c) emit(c, [...chain, m.prefix], [...inner, ...m.guards], proven && m.proven, next, !(m.overridePrefix && m.prefix))
+    }
+  }
+  for (const id of [...units.keys()].sort()) if (!children.has(id)) emit(units.get(id)!, [], [], units.get(id)!.unit.root || roots.has(id), new Set())
+  for (const f of files) for (const r of f.facts.routes) if (r.unit === null) draft(f, r, r.mountChain ?? [], [], true)
+  return { unresolved, depthDropped }
+}
+
 /** Extract the unified route + guard IR for a repository root or an in-memory source set. */
 export function extractRouteGuardIR(options: ExtractRouteGuardIROptions): RouteIRResult {
   const budget: RouteIRBudget = { ...DEFAULT_ROUTE_IR_BUDGET, ...options.budget }
@@ -177,10 +284,14 @@ export function extractRouteGuardIR(options: ExtractRouteGuardIROptions): RouteI
     : options.root ? walkRouteIRFiles(options.root, budget, signal)
       : { files: [], configs: [], truncated: [] }
   const parsed: ParsedSource[] = []
+  const polyFiles: PolyFile[] = []
+  const backend = createPolyglotBackend(options.polyglot)
   let parseFailures = 0
   input.files.forEach((file, i) => {
     if (i % ABORT_CHECK_EVERY === 0 && signal?.aborted) throw signal.reason ?? new DOMException('route-ir extraction aborted', 'AbortError')
+    const language = polyglotLanguageOf(file.path)
     try {
+      if (language) { polyFiles.push({ file: file.path, language, facts: POLYGLOT_EXTRACTORS[language](file.path, backend.tokenize(language, file.content)) }); return }
       parsed.push({ path: file.path, sf: ts.createSourceFile(file.path, file.content, ts.ScriptTarget.Latest, true, scriptKind(file.path)) })
     } catch {
       parseFailures++
@@ -204,15 +315,17 @@ export function extractRouteGuardIR(options: ExtractRouteGuardIROptions): RouteI
   for (const r of http.routes) sink.add({ protocol: 'http', framework: r.framework, method: r.method, path: r.path, file: r.file, line: r.line, mountChain: r.mountChain, guardChain: r.guardChain, slots: r.slots, proven: r.proven })
   const trpc = linkTrpc(facts, graph, sink)
   const unboundServerActions = bindServerActions(facts, graph, sink)
+  const poly = linkPolyglot(polyFiles, sink)
   const truncated: RouteIRTruncation[] = [...input.truncated]
   if (sink.dropped > 0) truncated.push({ budget: 'maxRecords', limit: budget.maxRecords, dropped: sink.dropped })
   if (http.depthDropped > 0) truncated.push({ budget: 'mountDepth', limit: MAX_MOUNT_DEPTH, dropped: http.depthDropped, reason: 'http mount chain' })
+  if (poly.depthDropped > 0) truncated.push({ budget: 'mountDepth', limit: MAX_MOUNT_DEPTH, dropped: poly.depthDropped, reason: 'polyglot mount chain' })
   if (trpc.depthDropped > 0) truncated.push({ budget: 'mountDepth', limit: MAX_TRPC_NEST_DEPTH, dropped: trpc.depthDropped, reason: 'trpc router nesting' })
   const records = [...sink.byKey.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).map(([, r]) => r)
   return {
     records,
-    filesScanned: parsed.length,
+    filesScanned: parsed.length + polyFiles.length,
     truncated,
-    diagnostics: { unresolvedMounts: http.unresolvedMounts, unboundServerActions, unresolvedTrpcRefs: trpc.unresolved, parseFailures },
+    diagnostics: { unresolvedMounts: http.unresolvedMounts + poly.unresolved, unboundServerActions, unresolvedTrpcRefs: trpc.unresolved, parseFailures },
   }
 }
