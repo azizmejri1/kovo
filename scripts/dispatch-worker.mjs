@@ -40,6 +40,13 @@
  *    (`[dispatch-worker] DONE status=... exit=... log=...`). `--stream` restores full passthrough.
  *    The live watchdog inspects frames independently of where they are echoed.
  *
+ *  - Memory caps (scripts/lib/worker-memcap.mjs): every worker child (claude + the opencode fallback)
+ *    runs in its own transient `systemd-run --user --scope` unit (`kovo-worker-<slug>-<ts>-<pid>`)
+ *    under `kovo-workers.slice` with MemoryMax (default 12G; `--mem-tier heavy` 32G; slice total 64G)
+ *    and MemorySwapMax=0, so one runaway kills only its own scope — never the room pane's scope.
+ *    A cap kill reports `status=oom exit=137` (no handoff/escalation; worktree preserved); every
+ *    DONE line carries `mem_peak=<bytes|-> mem_cap=<size|off>`. No user bus -> warn once, run uncapped.
+ *
  *  - Live status: real dispatches upsert `worker-registry.json` (running -> done |
  *    handoff | failed) and refresh the AUTO:LIVE block of `priorities.md` via
  *    `scripts/sync-priorities.mjs` (best-effort; never blocks or fails a dispatch).
@@ -59,6 +66,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { kovoStateDir, readJson, reconcileRegistry, writeFileAtomic } from './sync-priorities.mjs'
+import { buildScopeArgs, createMemCap, memCapToken, MEM_TIERS, OOM_EXIT_CODE, resolveMemCapConfig, WORKERS_SLICE } from './lib/worker-memcap.mjs'
 
 export const HANDOFF_EXIT_CODE = 42
 export const USAGE_EXIT_CODE = 2
@@ -130,8 +138,12 @@ Options:
   --stream, --verbose                  Pass the raw claude stream-json / opencode output through to
                                        stdout/stderr (pre-quiet behavior). Default: quiet — raw stream
                                        goes to the log; stdout gets a <= ${SUMMARY_MAX_LINES}-line summary whose first line is
-                                       [dispatch-worker] DONE status=<clean|handoff|opencode|error> exit=<n> ... log=<path>
-  --dry-run                            Print the JSON plan; spawn nothing, write nothing.
+                                       [dispatch-worker] DONE status=<clean|handoff|opencode|oom|error> exit=<n> ...
+                                       mem_peak=<bytes|-> mem_cap=<size|off> log=<path>
+  --mem-max <size>                     Per-worker memory cap (systemd MemoryMax, e.g. 12G, 4096M; swap off).
+                                       Default \$KOVO_WORKER_MEM_MAX or 12G. Beats --mem-tier.
+  --mem-tier <standard|heavy>          heavy = 32G for benchmark / VM / dogfood jobs (default: standard).
+  --dry-run                            Print the JSON plan (incl. the systemd-run wrapper); spawn nothing.
   -h, --help                           Show this help.
 
 Env overrides: KOVO_DISPATCH_CLAUDE_BIN, KOVO_DISPATCH_OPENCODE_BIN,
@@ -139,8 +151,12 @@ KOVO_DISPATCH_LOG_DIR (worker log dir, default \${KOVO_STATE_DIR:-~/.config/kovo
 KOVO_DISPATCH_RESEARCH_HANDOFF_DIR (research-mode handoff dir, default $TMPDIR/${RESEARCH_HANDOFF_DIRNAME}),
 KOVO_DISPATCH_FAST_TEST_JOBS (worker KOVO_FAST_TEST_JOBS, default ${WORKER_FAST_TEST_JOBS}),
 KOVO_STATE_DIR (worker-registry.json + priorities.md dir, default ~/.config/kovo),
-KOVO_WORKER_REGISTRY=0 (skip the worker registry + priorities.md auto-sync).
-Exit codes: 0 clean, ${USAGE_EXIT_CODE} usage error, ${HANDOFF_EXIT_CODE} handoff to Gemini Neon, else OpenCode's exit code.
+KOVO_WORKER_REGISTRY=0 (skip the worker registry + priorities.md auto-sync),
+KOVO_WORKER_MEM_MAX (per-worker cap, default 12G), KOVO_WORKERS_MEM_MAX (${WORKERS_SLICE} total, default 64G),
+KOVO_WORKER_MEM_CAP=0 (run uncapped; capping also falls back to uncapped, with one warning, when
+systemd-run --user is unavailable: no user bus, CI, macOS).
+Exit codes: 0 clean, ${USAGE_EXIT_CODE} usage error, ${HANDOFF_EXIT_CODE} handoff to Gemini Neon, ${OOM_EXIT_CODE} worker
+killed by its memory cap (status=oom), else OpenCode's exit code.
 `
 
 export class DispatchUsageError extends Error {
@@ -163,6 +179,8 @@ export const DEFAULT_OPTIONS = Object.freeze({
   preamble: true,
   stream: false,
   log: undefined,
+  memMax: undefined,
+  memTier: undefined,
 })
 
 const VALUE_FLAGS = new Map([
@@ -174,6 +192,8 @@ const VALUE_FLAGS = new Map([
   ['--mode', 'mode'],
   ['--fallback', 'fallback'],
   ['--log', 'log'],
+  ['--mem-max', 'memMax'],
+  ['--mem-tier', 'memTier'],
 ])
 
 function assertChoice(flag, value, choices) {
@@ -253,6 +273,12 @@ export function validateOptions(input) {
   }
   if (opts.log !== undefined && (typeof opts.log !== 'string' || !opts.log.trim())) {
     throw new DispatchUsageError('--log must be a non-empty path')
+  }
+  if (opts.memTier !== undefined) assertChoice('--mem-tier', opts.memTier, MEM_TIERS)
+  try {
+    resolveMemCapConfig({ memMax: opts.memMax, memTier: opts.memTier }, {}) // flag syntax only; env sizes are checked at dispatch
+  } catch (err) {
+    throw new DispatchUsageError(err.message)
   }
   return opts
 }
@@ -699,7 +725,7 @@ export function terminateChild(child, graceMs = DEFAULT_KILL_GRACE_MS) {
 }
 
 /** Build the structured `--dry-run` plan (pure). */
-export function buildPlan(opts, { worktree, prompt, workerPrompt = prompt, velocity = null, claudeBin = 'claude', opencodeBin = 'opencode', baseEnv = process.env } = {}) {
+export function buildPlan(opts, { worktree, prompt, workerPrompt = prompt, velocity = null, claudeBin = 'claude', opencodeBin = 'opencode', baseEnv = process.env, memCap = null } = {}) {
   const common = {
     tier: opts.tier,
     mode: opts.mode,
@@ -714,6 +740,8 @@ export function buildPlan(opts, { worktree, prompt, workerPrompt = prompt, veloc
       : { preambleChars: 0, headroom: [] },
   }
   const opencode = buildOpencodeInvocation({ worktree, prompt: workerPrompt, mode: opts.mode, baseEnv, opencodeBin })
+  const claudeInv = opts.tier === 'security-adjacent' ? null : buildClaudeInvocation({ mode: opts.mode, worktree, prompt: workerPrompt, baseEnv, claudeBin })
+  common.memCap = buildMemCapPlan(memCap, claudeInv ?? opencode, claudeInv ? null : 'opencode')
   const handoffBase = {
     tier: opts.tier,
     worktree,
@@ -730,7 +758,7 @@ export function buildPlan(opts, { worktree, prompt, workerPrompt = prompt, veloc
     }
     return { ...common, action: 'handoff', command: null, args: [], envOverrides: {}, handoffPreview, exitCode: HANDOFF_EXIT_CODE }
   }
-  const claude = buildClaudeInvocation({ mode: opts.mode, worktree, prompt: workerPrompt, baseEnv, claudeBin })
+  const claude = claudeInv
   return {
     ...common,
     action: 'spawn-claude',
@@ -747,12 +775,34 @@ export function buildPlan(opts, { worktree, prompt, workerPrompt = prompt, veloc
   }
 }
 
+/** `plan.memCap`: the exact `systemd-run` wrapper argv for the first worker child (or why it is uncapped). */
+export function buildMemCapPlan(memCap, inv, role = null) {
+  if (!memCap) return { enabled: false, reason: 'not-resolved' }
+  const { config } = memCap
+  const base = { memMax: config.memMax, memMaxBytes: config.memMaxBytes, source: config.source, memTier: config.memTier, slice: config.slice, sliceMax: config.sliceMax }
+  if (!memCap.enabled) return { enabled: false, reason: memCap.reason, ...base }
+  const unit = memCap.unitFor(role ?? undefined)
+  return {
+    enabled: true,
+    ...base,
+    unit,
+    sliceNeedsSet: Boolean(memCap.probe?.sliceNeedsSet),
+    command: 'systemd-run',
+    args: buildScopeArgs({ unit, config, command: inv.command, args: inv.args }),
+  }
+}
+
 function resolveWorktree(dir) {
   const worktree = resolve(dir ?? process.cwd())
   if (!existsSync(worktree) || !statSync(worktree).isDirectory()) {
     throw new DispatchUsageError(`--worktree ${worktree} is not a directory`)
   }
   return worktree
+}
+
+function maxPeak(a, b) {
+  const vals = [a, b].filter((v) => Number.isFinite(v))
+  return vals.length ? Math.max(...vals) : null
 }
 
 function writeLine(stream, text) {
@@ -840,6 +890,7 @@ export function truncateResultText(text, { maxChars = SUMMARY_RESULT_MAX_CHARS, 
 
 /** Map a dispatch result to the summary status keyword. */
 export function summaryStatus(res) {
+  if (res.oom) return 'oom'
   if (res.action === 'claude' && res.exitCode === 0) return 'clean'
   if (res.action === 'handoff') return 'handoff'
   if (res.action === 'handoff+opencode') return res.exitCode === HANDOFF_EXIT_CODE ? 'handoff' : 'opencode'
@@ -855,32 +906,38 @@ function formatDuration(ms) {
  * The compact stdout summary (<= SUMMARY_MAX_LINES lines). Line 1 is machine-readable:
  * `[dispatch-worker] DONE status=<clean|handoff|opencode|error> exit=<n> mode=<m> model=<..> branch=<b> head=<sha> dur=<d> log=<path>`.
  */
-export function formatDispatchSummary({ res, mode, models = [], branch, head, durationMs = 0, logPath, resultText }) {
+export function formatDispatchSummary({ res, mode, models = [], branch, head, durationMs = 0, logPath, resultText, memCap = 'off' }) {
   const one = (v) => String(v ?? '').replace(/\s+/g, '_') || '-'
+  const memPeak = Number.isFinite(res.memPeak) ? String(res.memPeak) : '-'
   const lines = [
-    `[dispatch-worker] DONE status=${summaryStatus(res)} exit=${res.exitCode} mode=${one(mode)} model=${models.length ? models.map(one).join(',') : 'none'} branch=${one(branch)} head=${one(head)} dur=${formatDuration(durationMs)} log=${logPath ?? '-'}`,
+    `[dispatch-worker] DONE status=${summaryStatus(res)} exit=${res.exitCode} mode=${one(mode)} model=${models.length ? models.map(one).join(',') : 'none'} branch=${one(branch)} head=${one(head)} dur=${formatDuration(durationMs)} mem_peak=${memPeak} mem_cap=${one(memCap)} log=${logPath ?? '-'}`,
   ]
+  if (res.oom) {
+    lines.push(`oom: worker scope ${res.oomUnit ?? '-'} killed at MemoryMax=${one(memCap)} (${res.oomEvidence ?? 'oom'}); worktree preserved, no escalation — split the task or re-dispatch with --mem-tier heavy / --mem-max`)
+  }
   if (res.handoffPath) lines.push(`handoff: ${res.handoffPath} reason=${String(res.reason ?? '').slice(0, 300)}`)
-  else if (res.reason && res.action !== 'claude') lines.push(`reason: ${String(res.reason).slice(0, 300)}`)
+  else if (res.reason && res.action !== 'claude' && !res.oom) lines.push(`reason: ${String(res.reason).slice(0, 300)}`)
   const body = truncateResultText(resultText, { maxLines: SUMMARY_MAX_LINES - lines.length - 1 })
   if (body) lines.push('--- result ---', ...body.split('\n'))
   return `${lines.slice(0, SUMMARY_MAX_LINES).join('\n')}\n`
 }
 
-function runOpencode({ worktree, prompt, mode, env, opencodeBin, spawnImpl, stderr, rawOut, rawErr, onOutput, signal }) {
-  const inv = buildOpencodeInvocation({ worktree, prompt, mode, baseEnv: env, opencodeBin })
-  writeLine(stderr, `[dispatch-worker] tertiary: ${inv.command} run -m ${OPENCODE_MODEL} --auto --archived <prompt> (cwd ${worktree})`)
+function runOpencode({ worktree, prompt, mode, env, opencodeBin, spawnImpl, stderr, rawOut, rawErr, onOutput, signal, memCap }) {
+  const base = buildOpencodeInvocation({ worktree, prompt, mode, baseEnv: env, opencodeBin })
+  const { inv, scope } = memCap?.wrap(base, 'opencode') ?? { inv: base, scope: null }
+  writeLine(stderr, `[dispatch-worker] tertiary: ${base.command} run -m ${OPENCODE_MODEL} --auto --archived <prompt> (cwd ${worktree}${scope ? `, scope ${scope.unit}` : ''})`)
   return new Promise((resolvePromise) => {
     let settled = false
-    const done = (code) => {
+    const done = (code, sig = null) => {
       if (!settled) {
         settled = true
-        resolvePromise(code)
+        resolvePromise({ exitCode: code, signal: sig, scope })
       }
     }
     let child
     try {
       child = spawnImpl(inv.command, inv.args, { cwd: inv.cwd, env: inv.env, stdio: ['ignore', 'pipe', 'pipe'] })
+      scope?.tracker.start()
     } catch (err) {
       writeLine(stderr, `[dispatch-worker] opencode spawn failed (${err?.code ?? err?.message}); falling back to Gemini Neon handoff`)
       done(HANDOFF_EXIT_CODE)
@@ -899,13 +956,14 @@ function runOpencode({ worktree, prompt, mode, env, opencodeBin, spawnImpl, stde
     })
     child.on('close', (code, sig) => {
       signal?.removeEventListener?.('abort', onAbort)
-      done(typeof code === 'number' ? code : sig ? 1 : 0)
+      done(typeof code === 'number' ? code : sig ? 1 : 0, sig ?? null)
     })
   })
 }
 
-function runClaude({ worktree, prompt, opts, env, claudeBin, spawnImpl, stderr, rawOut, rawErr, killGraceMs, signal }) {
-  const inv = buildClaudeInvocation({ mode: opts.mode, worktree, prompt, baseEnv: env, claudeBin })
+function runClaude({ worktree, prompt, opts, env, claudeBin, spawnImpl, stderr, rawOut, rawErr, killGraceMs, signal, memCap }) {
+  const base = buildClaudeInvocation({ mode: opts.mode, worktree, prompt, baseEnv: env, claudeBin })
+  const { inv, scope } = memCap?.wrap(base) ?? { inv: base, scope: null }
   const parser = createStreamParser(opts.expectedModel)
   return new Promise((resolvePromise) => {
     let settled = false
@@ -913,12 +971,13 @@ function runClaude({ worktree, prompt, opts, env, claudeBin, spawnImpl, stderr, 
     const finish = (result) => {
       if (!settled) {
         settled = true
-        resolvePromise({ ...result, state: parser.state })
+        resolvePromise({ signal: null, ...result, state: parser.state, scope })
       }
     }
     let child
     try {
       child = spawnImpl(inv.command, inv.args, { cwd: inv.cwd, env: inv.env, stdio: ['pipe', 'pipe', 'pipe'] })
+      scope?.tracker.start()
     } catch (err) {
       finish({ violation: { reason: `claude-spawn-error:${err?.code ?? err?.message}` }, exitCode: null })
       return
@@ -966,14 +1025,16 @@ function runClaude({ worktree, prompt, opts, env, claudeBin, spawnImpl, stderr, 
           violation = { reason: 'claude-no-result-frame' }
         }
       }
-      finish({ violation, exitCode: typeof code === 'number' ? code : null })
+      finish({ violation, exitCode: typeof code === 'number' ? code : null, signal: sig ?? null })
     })
   })
 }
 
 /**
  * Run a dispatch. Returns `{ exitCode, action, reason?, handoffPath? }`.
- * deps: { claudeBin, opencodeBin, spawnImpl, stdout, stderr, env, killGraceMs, signal, onWorkerStart }
+ * deps: { claudeBin, opencodeBin, spawnImpl, stdout, stderr, env, killGraceMs, signal, onWorkerStart,
+ *         memCapRun, platform, memCapReadFile, cgroupRoot } (memCap* = scripts/lib/worker-memcap.mjs seams)
+ * A memory-cap kill returns `{ exitCode: 137, action: 'oom', oom: true, oomUnit, memPeak }` (no handoff).
  * Returns also `{ logPath, summary }` for real (non-dry-run) dispatches; `summary` is what was
  * printed to stdout (quiet mode: the ONLY stdout output).
  * `onWorkerStart({ worktree, opts })` fires once a real (non-dry-run) worker lifecycle begins.
@@ -990,6 +1051,7 @@ export async function runDispatch(options, deps = {}) {
   let opts
   let worktree
   let prompt
+  let memConfig
   try {
     opts = Array.isArray(options) ? parseArgs(options) : validateOptions(options)
     if (opts.help) {
@@ -998,6 +1060,11 @@ export async function runDispatch(options, deps = {}) {
     }
     worktree = resolveWorktree(opts.worktree)
     prompt = resolvePrompt(opts)
+    try {
+      memConfig = resolveMemCapConfig({ memMax: opts.memMax, memTier: opts.memTier }, env)
+    } catch (err) {
+      throw new DispatchUsageError(err.message) // invalid KOVO_WORKER_MEM_MAX / KOVO_WORKERS_MEM_MAX
+    }
   } catch (err) {
     if (err instanceof DispatchUsageError) {
       writeLine(stderr, `[dispatch-worker] error: ${err.message}\n\n${USAGE}`)
@@ -1013,14 +1080,28 @@ export async function runDispatch(options, deps = {}) {
     writeLine(stderr, `[dispatch-worker] velocity preamble injected (${velocity.headroom.length} size-ratchet file(s), ${tight} tight)`)
   }
 
+  const startedAt = Date.now()
+  const branch = gitOut(worktree, ['rev-parse', '--abbrev-ref', 'HEAD'])
+  const memCap = createMemCap({
+    config: memConfig,
+    env,
+    ...(deps.memCapRun ? { run: deps.memCapRun } : {}),
+    ...(deps.platform ? { platform: deps.platform } : {}),
+    ...(deps.memCapReadFile ? { readFile: deps.memCapReadFile } : {}),
+    ...(deps.cgroupRoot ? { cgroupRoot: deps.cgroupRoot } : {}),
+    branch,
+    worktree,
+    now: startedAt,
+    apply: !opts.dryRun, // dry-run never mutates the shared slice
+    warn: (text) => writeLine(stderr, text),
+  })
+
   if (opts.dryRun) {
-    const plan = buildPlan(opts, { worktree, prompt, workerPrompt, velocity, claudeBin, opencodeBin, baseEnv: env })
+    const plan = buildPlan(opts, { worktree, prompt, workerPrompt, velocity, claudeBin, opencodeBin, baseEnv: env, memCap })
     stdout.write(`${JSON.stringify(plan, null, 2)}\n`)
     return { exitCode: 0, action: 'dry-run', plan }
   }
 
-  const startedAt = Date.now()
-  const branch = gitOut(worktree, ['rev-parse', '--abbrev-ref', 'HEAD'])
   const quiet = !opts.stream
   const log = quiet || opts.log ? createLogSink(resolveWorkerLogPath({ opts, worktree, branch, env, now: startedAt })) : null
   const rawOut = quiet ? log : teeStreams(stdout, log)
@@ -1030,7 +1111,7 @@ export async function runDispatch(options, deps = {}) {
     if (!quiet) writeLine(stderr, text)
     log?.write(`${text}\n`)
   }
-  writeLine(stderr, `[dispatch-worker] start tier=${opts.tier} mode=${opts.mode} model=${opts.expectedModel} log=${log?.path ?? '-'}${quiet ? '' : ' (stream)'}`)
+  writeLine(stderr, `[dispatch-worker] start tier=${opts.tier} mode=${opts.mode} model=${opts.expectedModel} mem_cap=${memCapToken(memCap)} log=${log?.path ?? '-'}${quiet ? '' : ' (stream)'}`)
 
   let opencodeTail = ''
   const captureOpencode = (chunk) => {
@@ -1047,17 +1128,24 @@ export async function runDispatch(options, deps = {}) {
     prompt,
     promptFile: opts.promptFile,
   }
+  let memPeak = null
+  const oomResult = (mem) => {
+    writeLine(stderr, `[dispatch-worker] oom: scope ${mem.unit} hit MemoryMax=${memCap.config.memMax} (${mem.evidence}, peak ${mem.memPeak ?? '?'}B); worktree preserved, no handoff`)
+    return { exitCode: OOM_EXIT_CODE, oom: true, oomUnit: mem.unit, oomEvidence: mem.evidence, memPeak: maxPeak(memPeak, mem.memPeak) }
+  }
   const escalate = async (record) => {
     const handoffPath = writeHandoff(worktree, record, resolveHandoffPath({ mode: opts.mode, worktree, env }))
     writeLine(stderr, `[dispatch-worker] handoff written: ${handoffPath} (reason: ${record.reason})`)
     if (opts.fallback === 'opencode') {
-      const exitCode = await runOpencode({
-        worktree, prompt: workerPrompt, mode: opts.mode, env, opencodeBin, spawnImpl, stderr, rawOut, rawErr, onOutput: captureOpencode, signal: deps.signal,
+      const oc = await runOpencode({
+        worktree, prompt: workerPrompt, mode: opts.mode, env, opencodeBin, spawnImpl, stderr, rawOut, rawErr, onOutput: captureOpencode, signal: deps.signal, memCap,
       })
-      return { exitCode, action: 'handoff+opencode', reason: record.reason, handoffPath }
+      const mem = memCap.finish(oc.scope, oc)
+      const out = { exitCode: oc.exitCode, action: 'handoff+opencode', reason: record.reason, handoffPath, memPeak: maxPeak(memPeak, mem.memPeak) }
+      return mem.oom ? { ...out, ...oomResult(mem) } : out
     }
     note(`[dispatch-worker] exit ${HANDOFF_EXIT_CODE}: coordinator should spawn a ${NEXT_TIER} worker on the preserved worktree`)
-    return { exitCode: HANDOFF_EXIT_CODE, action: 'handoff', reason: record.reason, handoffPath }
+    return { exitCode: HANDOFF_EXIT_CODE, action: 'handoff', reason: record.reason, handoffPath, memPeak }
   }
 
   const lifecycle = async () => {
@@ -1072,7 +1160,8 @@ export async function runDispatch(options, deps = {}) {
       return escalate(buildHandoffRecord({ ...handoffBase, reason: SECURITY_ADJACENT_REASON }))
     }
 
-    const { violation, exitCode, state } = await runClaude({
+    const { violation, exitCode, signal: childSignal, state, scope } = await runClaude({
+      memCap,
       worktree,
       prompt: workerPrompt,
       opts,
@@ -1086,13 +1175,16 @@ export async function runDispatch(options, deps = {}) {
       signal: deps.signal,
     })
     claudeState = state
+    const mem = memCap.finish(scope, { exitCode, signal: childSignal })
+    memPeak = mem.memPeak
+    if (mem.oom) return { action: 'oom', reason: `oom-kill:${mem.unit}`, ...oomResult(mem) }
     if (!violation) {
       note(`[dispatch-worker] clean ${opts.expectedModel} session (models: ${state.detectedModels.join(', ') || 'none'})`)
-      return { exitCode: 0, action: 'claude' }
+      return { exitCode: 0, action: 'claude', memPeak }
     }
     if (violation.reason === 'dispatcher-aborted') {
       writeLine(stderr, '[dispatch-worker] aborted; worktree preserved, no handoff written')
-      return { exitCode: 130, action: 'aborted', reason: violation.reason }
+      return { exitCode: 130, action: 'aborted', reason: violation.reason, memPeak }
     }
     return escalate(
       buildHandoffRecord({
@@ -1122,6 +1214,7 @@ export async function runDispatch(options, deps = {}) {
     durationMs: Date.now() - startedAt,
     logPath: log?.path ?? null,
     resultText,
+    memCap: memCapToken(memCap),
   })
   stdout.write(summary)
   return { ...res, logPath: log?.path ?? null, summary }
@@ -1140,7 +1233,8 @@ export function workerRegistryPath(env = process.env) {
 }
 
 /** Map a dispatch exit code to a registry status. */
-export function registryExitStatus(exitCode) {
+export function registryExitStatus(exitCode, action) {
+  if (action === 'oom') return 'oom'
   if (exitCode === 0) return 'done'
   if (exitCode === HANDOFF_EXIT_CODE) return 'handoff'
   return 'failed'
@@ -1191,11 +1285,11 @@ export function registerWorkerStart({ worktree, opts }, { env = process.env, std
 }
 
 /** Record a worker exit (done / handoff / failed) and synchronously refresh priorities.md. */
-export function registerWorkerExit(handle, exitCode, { stderr = process.stderr } = {}) {
+export function registerWorkerExit(handle, exitCode, { stderr = process.stderr, oom = false } = {}) {
   if (!handle) return
   try {
     upsertWorkerRegistry(handle.path, handle.stream, {
-      status: registryExitStatus(exitCode),
+      status: registryExitStatus(exitCode, oom ? 'oom' : undefined),
       exitCode,
       finishedAt: new Date().toISOString(),
       headSha: gitOut(handle.worktree, ['rev-parse', '--short', 'HEAD']),
@@ -1213,15 +1307,16 @@ async function main() {
   process.once('SIGTERM', onSignal)
   let handle = null
   let exitCode = 1
+  let oom = false
   try {
-    ;({ exitCode } = await runDispatch(process.argv.slice(2), {
+    ;({ exitCode, oom = false } = await runDispatch(process.argv.slice(2), {
       signal: controller.signal,
       onWorkerStart: (info) => {
         handle = registerWorkerStart(info)
       },
     }))
   } finally {
-    registerWorkerExit(handle, exitCode)
+    registerWorkerExit(handle, exitCode, { oom })
   }
   process.exitCode = exitCode
 }
