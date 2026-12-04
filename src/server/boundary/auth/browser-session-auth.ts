@@ -62,6 +62,7 @@ import type {
 } from '../custody/vault.ts'
 import { personas } from '../../storage/schema.ts'
 import { createOrderedRefreshTeardown, normalizeRefreshAbortError, throwIfRefreshAborted } from './refresh-abort.ts'
+import { assertBrowserSessionLive, normalizeVerifyPath, wireTruthStorageBearer } from './session-liveness.ts'
 import type { Store } from '../../store.ts'
 
 export type {
@@ -282,6 +283,8 @@ export interface RefreshBrowserSessionOptions {
   priorObservedHeadersByOrigin?: Record<string, Record<string, string>>
   /** Optional path to persist updated BrowserStorageBundle back to disk (mode 0600). */
   persistBundlePath?: string
+  /** Vault revocation-epoch check: a revoked persona is a `dead` liveness verdict, never `refreshed`. */
+  isRevoked?: () => boolean
   signal?: AbortSignal
   /** Injectable browser launcher / DNS resolver for deterministic testing. */
   launchBrowser?: (opts: BrowserSessionChromiumLaunchOptions) => Promise<PlaywrightBrowserLike>
@@ -348,15 +351,6 @@ function normalizeTargetOrigin(raw: string, allowLocalLab: boolean): URL {
   }
   assertAllowedBrowserHost(parsed.hostname, allowLocalLab, 'targetOrigin')
   return parsed
-}
-
-function normalizeVerifyPath(raw?: string): string {
-  const trimmed = (raw ?? '/').trim()
-  if (!trimmed) return '/'
-  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) {
-    throw new Error('verifyPath must be a relative path starting with "/".')
-  }
-  return trimmed.slice(0, 512)
 }
 
 export function browserSessionChromiumArgs(
@@ -2288,7 +2282,7 @@ export async function refreshBrowserSession(
     throwIfRefreshAborted(signal, 'during page setup')
     page.on?.('request', onRequest)
 
-    await page.goto(visitUrl, { waitUntil: 'domcontentloaded', timeout: timeoutMs })
+    const navResponse = await page.goto(visitUrl, { waitUntil: 'domcontentloaded', timeout: timeoutMs })
     throwIfRefreshAborted(signal, 'during navigation')
 
     // Wait briefly for networkidle + client-side JS SDK background token refresh (e.g. Clerk/Auth0/Supabase/NextAuth).
@@ -2297,6 +2291,8 @@ export async function refreshBrowserSession(
     }
     await page.waitForTimeout(Math.min(settleMs, 1_500))
     throwIfRefreshAborted(signal, 'while settling')
+    // Behavioral liveness: login redirect / login shell / 401 / GraphQL UNAUTHENTICATED / MFA never yield `refreshed`.
+    await assertBrowserSessionLive({ page, navResponse, verifyPath, isRevoked: options.isRevoked })
 
     const rawFreshState = await context.storageState()
     throwIfRefreshAborted(signal, 'while reading storage state')
@@ -2313,7 +2309,9 @@ export async function refreshBrowserSession(
       priorObservedHeadersByOrigin: options.priorObservedHeadersByOrigin,
       freshObservedHeaders: observedHeaders,
       freshObservedHeadersByOrigin: observedHeadersByOrigin,
-      storageJwt: () => findJwtInStorage(freshStorageState, observedOrigins),
+      storageJwt: () => wireTruthStorageBearer({ targetOrigin: targetUrl.origin, origins: observedOrigins, freshStorage: freshStorageState,
+        priorStorage: filteredInputStorageState, freshHeaders: observedHeadersByOrigin[targetUrl.origin] ?? {},
+        priorHeaders: options.priorObservedHeadersByOrigin?.[targetUrl.origin] ?? options.priorObservedHeaders }),
     })
 
     const updatedBundle = normalizeBrowserStorageBundle(

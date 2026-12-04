@@ -5,8 +5,9 @@ import { createHmac } from 'node:crypto'
 import { BrowserRefreshAbortedError, isBrowserRefreshAbortedError, isPersonaRefreshCancellation } from './refresh-abort.ts'
 import { collectRunModifiedPaths } from './run-modified-paths.ts'
 import { detectSoft200SessionExpiry, poolRefreshToReauthOutcome, reauthErrorClass, reauthSucceeded, type ReauthOutcome, type SessionExpiryResponseInput, type SessionExpirySignal } from './session-expiry.ts'
-import { bindBearerToOrigin, cookieRecordsFromHeader, credentialOriginHeaders, mergeBundleCookies, parseSetCookieLine, promoteFlatSessionBundle } from './persona-cookie-jar.ts'
+import { cookieRecordsFromHeader, credentialOriginHeaders, mergeBundleCookies, parseSetCookieLine, promoteFlatSessionBundle } from './persona-cookie-jar.ts'
 import { latestPersonaRefreshToken, personaRefreshFlightKey, recordPersonaRefreshToken, runPersonaRefreshFlight } from './persona-refresh-flight.ts'
+import { bindWireTruthBearers, harvestStorageTokenCandidates, observeWireBearer, selectLoginWireTruthBearers, SessionLivenessError } from './session-liveness.ts'
 export { cookieRecordsFromHeader }
 import {
   BrowserSessionRefreshBlockedError,
@@ -57,12 +58,15 @@ import {
   extractScrubbableCookieMapNeedles,
   frameForSessionOrigin,
   isBrowserSessionConfig,
+  isPersonaRevoked,
   isSessionExpired,
   normalizeClerkClientCookie,
   normalizePersonaBundle,
+  personaRevocationEpoch,
   personaSecrets,
   readBrowserSessionCredentialFile,
   resolveRunPersonas,
+  revokePersona,
   writePersonaSessionFile,
 } from '../custody/vault.ts'
 import type {
@@ -700,53 +704,6 @@ export function importHar(input: unknown, allowlist: readonly string[]): { sessi
 
 function isJwtLike(value: string): boolean {
   return value.length > 40 && value.length < 8192 && JWT_SHAPE.test(value) && value.startsWith('eyJ')
-}
-
-/** Harvest Bearer JWTs from `localStorage` / `sessionStorage` in the authenticated page. */
-async function harvestBrowserTokens(page: PlaywrightFormPage): Promise<string[]> {
-  try {
-    const tokens = await page.evaluate(() => {
-      const shape = /^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*$/
-      const looksJwt = (v: string) => v.length > 40 && v.length < 8192 && shape.test(v) && v.startsWith('eyJ')
-      const keyHint = /(?:token|jwt|auth|access|id_token|session)/i
-      const out: string[] = []
-      const stores: Storage[] = []
-      try { stores.push(window.localStorage) } catch { /* blocked */ }
-      try { stores.push(window.sessionStorage) } catch { /* blocked */ }
-      const visit = (value: unknown, depth: number) => {
-        if (depth > 3 || value === null || value === undefined) return
-        if (typeof value === 'string') {
-          const trimmed = value.trim()
-          if (looksJwt(trimmed)) out.push(trimmed)
-          else if ((trimmed.startsWith('{') || trimmed.startsWith('"')) && trimmed.length < 4096) {
-            try { visit(JSON.parse(trimmed), depth + 1) } catch { /* not JSON */ }
-          }
-          return
-        }
-        if (Array.isArray(value)) {
-          for (const item of value.slice(0, 32)) visit(item, depth + 1)
-          return
-        }
-        if (typeof value === 'object') {
-          for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-            if (typeof v === 'string' && looksJwt(v) && (keyHint.test(k) || v.startsWith('eyJ'))) out.push(v)
-            else if (typeof v === 'object') visit(v, depth + 1)
-          }
-        }
-      }
-      for (const store of stores) {
-        for (let i = 0; i < store.length && i < 200; i += 1) {
-          const key = store.key(i)
-          if (!key) continue
-          visit(store.getItem(key), 0)
-        }
-      }
-      return [...new Set(out)].slice(0, 8)
-    })
-    return Array.isArray(tokens) ? tokens.filter((t): t is string => typeof t === 'string') : []
-  } catch {
-    return []
-  }
 }
 
 /** Capture localStorage/sessionStorage for the final (allowlisted) page origin. */
@@ -2499,6 +2456,7 @@ export class PersonaAuthManager {
       : undefined
 
     const flightKey = personaRefreshFlightKey('browser_session', persona)
+    const revocationRunKey = runId ?? `project:${projectId}`
     const runRefreshOnce = (innerSignal?: AbortSignal) => {
       this.killSwitch.assertAllowed(effectiveTenantId)
       if (innerSignal?.aborted) {
@@ -2518,6 +2476,7 @@ export class PersonaAuthManager {
             runId,
           )
           const verifyPathModifiedByRun = isVerifyPathModifiedByRun(verifyPath, targetOrigin, modifiedPaths)
+          const revocationEpoch = personaRevocationEpoch(revocationRunKey, persona.id)
           const refreshed = await refreshBrowserSession({
             storageState: bundle.storageState,
             targetOrigin,
@@ -2532,6 +2491,7 @@ export class PersonaAuthManager {
             priorObservedHeaders: bundle.observedHeaders,
             priorObservedHeadersByOrigin: bundle.observedHeadersByOrigin,
             ...(persist ? { persistBundlePath: persona.secretPath! } : {}),
+            isRevoked: () => isPersonaRevoked(revocationRunKey, persona.id, revocationEpoch),
             signal: ksBound.signal,
             ...(this.launchBrowserSession ? { launchBrowser: this.launchBrowserSession } : {}),
             resolveHost: this.resolveHost,
@@ -2541,6 +2501,11 @@ export class PersonaAuthManager {
         } catch (err) {
           if (err instanceof KillSwitchTrippedError) throw err
           if (err instanceof BrowserSessionRefreshBlockedError) throw err
+          // Proven-dead session: bump the vault epoch so concurrent holders fail closed; typed verdict is never relabelled.
+          if (err instanceof SessionLivenessError) {
+            if (err.verdict.status === 'dead') revokePersona(revocationRunKey, persona.id)
+            throw err
+          }
           if (this.killSwitch.isActive(effectiveTenantId)) this.killSwitch.assertAllowed(effectiveTenantId)
           if (isBrowserRefreshAbortedError(err) || err instanceof PersonaAuthError) throw err // never re-labelled AUTH_FAILED
           throw new PersonaAuthError(
@@ -3541,6 +3506,7 @@ export class PersonaAuthManager {
     let loopbackProxy: EgressLoopbackProxy | undefined
     let captchaRouteHit = false
     const interceptedBearer = new Set<string>()
+    const wireBearers = new Map<string, Record<string, string>>()
 
     const captchaVisible = async (p: PlaywrightFormPage): Promise<boolean> => {
       if (captchaRouteHit) return true
@@ -3591,8 +3557,7 @@ export class PersonaAuthManager {
       await this.installFormContextEgressGuards(context, allowedOrigins, scopeForSubresources)
       await context.route('**/*', async route => {
         const reqUrl = route.request().url()
-        const requestHeaders = route.request().headers?.()
-        const bearer = extractBearerToken(requestHeaders?.authorization ?? requestHeaders?.Authorization)
+        const bearer = observeWireBearer(wireBearers, reqUrl, route.request().headers?.(), origin => isOriginInScope(origin, persona.originAllowlist))
         if (bearer) interceptedBearer.add(bearer)
         if (CAPTCHA_PATTERN.test(reqUrl)) {
           captchaRouteHit = true
@@ -3719,8 +3684,8 @@ export class PersonaAuthManager {
           ...(typeof cookie.expires === 'number' && cookie.expires > 0 ? { expires: Math.floor(cookie.expires * 1000) } : {}),
         })
       }
-      const storageTokens = await harvestBrowserTokens(page)
-      const bearerToken = [...storageTokens, ...interceptedBearer].find(token => isJwtLike(token))
+      const loginBearers = selectLoginWireTruthBearers(targetOrigin, wireBearers, await harvestStorageTokenCandidates(page))
+      const { storageTokens, primary: bearerToken } = loginBearers
       const headersByOrigin = new Map<string, Record<string, string>>()
       if (ext.headers && typeof ext.headers === 'object') {
         for (const origin of allowlistOrigins(persona.originAllowlist)) {
@@ -3744,7 +3709,7 @@ export class PersonaAuthManager {
           scrubTokens: [bearerToken, ...storageTokens, ...interceptedBearer],
         }
       } else {
-        if (isOriginInScope(targetOrigin, persona.originAllowlist)) bindBearerToOrigin(headersByOrigin, targetOrigin, bearerToken)
+        bindWireTruthBearers(headersByOrigin, loginBearers.byOrigin, origin => isOriginInScope(origin, persona.originAllowlist))
         const imported = buildImportedBundle({ cookies: cookieRecords, headersByOrigin, storageByOrigin, allowlist: persona.originAllowlist, fallbackOrigin: loginTarget.url.origin })
         session = { ...imported.session, adapterUsed: 'form' }
         if (bearerToken) session.scrubTokens = [...new Set([...(session.scrubTokens ?? []), bearerToken, ...storageTokens, ...interceptedBearer])]
@@ -3927,6 +3892,7 @@ export class PersonaAuthManager {
     let loopbackProxy: EgressLoopbackProxy | undefined
     let captchaRouteHit = false
     const interceptedBearer = new Set<string>()
+    const wireBearers = new Map<string, Record<string, string>>()
 
     const assertNoCaptchaInPage = async (p: PlaywrightFormPage) => {
       if (captchaRouteHit) {
@@ -3988,8 +3954,7 @@ export class PersonaAuthManager {
       await this.installFormContextEgressGuards(context, allowedOrigins, scopeForSubresources)
       await context.route('**/*', async route => {
         const reqUrl = route.request().url()
-        const requestHeaders = route.request().headers?.()
-        const bearer = extractBearerToken(requestHeaders?.authorization ?? requestHeaders?.Authorization)
+        const bearer = observeWireBearer(wireBearers, reqUrl, route.request().headers?.(), origin => isOriginInScope(origin, persona.originAllowlist))
         if (bearer) interceptedBearer.add(bearer)
         if (CAPTCHA_PATTERN.test(reqUrl)) {
           captchaRouteHit = true
@@ -4115,10 +4080,10 @@ export class PersonaAuthManager {
         })
       }
 
-      // Harvest Bearer JWTs from storage + intercepted XHR Authorization headers (SPA logins).
-      const storageTokens = await harvestBrowserTokens(page)
-      const harvested = [...storageTokens, ...interceptedBearer]
-      const bearerToken = harvested.find(token => isJwtLike(token))
+      // Wire-truth bearers (intercepted XHR Authorization, opaque or JWT) beat storage tokens (access > id_token).
+      const loginBearers = selectLoginWireTruthBearers(targetOrigin, wireBearers, await harvestStorageTokenCandidates(page))
+      const harvested = [...loginBearers.storageTokens, ...interceptedBearer]
+      const bearerToken = loginBearers.primary
 
       if (cookieMap.size === 0 && !bearerToken) {
         throw new PersonaAuthError('INVALID_CREDENTIALS', `Form login on ${validatedLoginUrl} produced no session cookies or Bearer JWT for allowlisted origins.`)
@@ -4150,7 +4115,7 @@ export class PersonaAuthManager {
       // the browser session (the legacy Cookie value is kept for single-header consumers).
       const imported = buildImportedBundle({
         cookies: cookieRecords,
-        headersByOrigin: bindBearerToOrigin(new Map(), isOriginInScope(targetOrigin, persona.originAllowlist) ? targetOrigin : null, bearerToken),
+        headersByOrigin: bindWireTruthBearers(new Map(), loginBearers.byOrigin, origin => isOriginInScope(origin, persona.originAllowlist)),
         storageByOrigin: await captureStorageSnapshot(page, persona.originAllowlist),
         allowlist: persona.originAllowlist,
         fallbackOrigin: (() => {
