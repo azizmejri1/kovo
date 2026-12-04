@@ -93,5 +93,13 @@ Before writing a fix for any bug, benchmark drop, or audit finding, classify the
 
 ## User decision prompts (cohesive action cards)
 
-- **One cohesive decision per message:** Never split tightly coupled choices across two separate tagged questions (especially when one answer overrides or contradicts another, such as prerelease vs. `:latest`). Combine coupled knobs into one self-contained tagged line (`TAG: a (...) | b (...) | c (...)`) with natural alphabetical ordering and `(Recommended)` inline.
-- **Independent questions only:** Only emit a second distinct tag when decisions are genuinely independent, and keep illustrative/proposed example tags inside fenced code blocks so chat UIs never parse examples as active action cards.
+- **Prefer `<pino-action>` XML cards:** unambiguous and parsed natively by Pino (legacy `TAG: a (...) | b (...)` lines remain a fallback only). Shape (illustrative; real cards go unfenced):
+  ```xml
+  <pino-action tag="RELEASE" question="Ship channel?" supersedes="OLD-TAG">
+    <option key="a" recommended>Prerelease only, keep :latest</option>
+    <option key="b">Promote to :latest</option>
+  </pino-action>
+  ```
+- **One cohesive decision per message:** never split tightly coupled choices across two cards (especially when one answer overrides or contradicts another, such as prerelease vs. `:latest`); fold coupled knobs into one card of self-contained, mutually exclusive options with natural alphabetical keys (`a`, `b`, `c`) and the `recommended` attribute on the recommended option.
+- **Retire stale cards:** when a new card replaces an open one (or the user answered it in prose), set `supersedes="OLD-TAG"` in the same message.
+- **Independent questions only:** emit a second `<pino-action>` block only for a genuinely independent decision, and keep illustrative/proposed examples inside fenced code blocks so chat UIs never parse them as live action cards.

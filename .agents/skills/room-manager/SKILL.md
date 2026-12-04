@@ -188,15 +188,46 @@ carries the `Reviewed-by:` trailer; `scripts/merge-stream.sh` enforces it.
 
 ## 5. Short tagged decisions
 
-- Ask the user with **one cohesive uppercase tag line** of self-contained,
-  mutually exclusive options, e.g. `TAG: a (...) | b (...) | c (...)`, natural
-  alphabetical order, `(Recommended)` inline.
-- Never split coupled knobs across two tags; use a second tag only for a
-  genuinely independent decision, and keep illustrative tags inside fenced code
-  blocks.
-- When a new question replaces an open card (or the user answered it in prose),
-  retire it in the same message: `SUPERSEDES: OLD-TAG` (or inline
-  `(supersedes OLD-TAG)`).
+Ask the user with **one cohesive `<pino-action>` XML card** — Pino parses it
+natively. The legacy `TAG: a (...) | b (...) | c (...)` line (with
+`(Recommended)` inline and `SUPERSEDES: OLD-TAG`) remains a fallback only.
+The examples below are illustrative, so they stay fenced; emit real cards
+unfenced.
+
+- **Choice:** self-contained, mutually exclusive options, natural alphabetical
+  keys, `recommended` on the recommended option.
+
+  ```xml
+  <pino-action tag="RELEASE" question="Ship channel?">
+    <option key="a" recommended>Prerelease only, keep :latest</option>
+    <option key="b">Promote to :latest</option>
+  </pino-action>
+  ```
+
+- **Supersede:** when a new card replaces an open one (or the user answered it
+  in prose), retire it in the same message with `supersedes="OLD-TAG"`.
+
+  ```xml
+  <pino-action tag="RELEASE-2" question="Ship channel?" supersedes="RELEASE">
+    <option key="a" recommended>Prerelease now, :latest after soak</option>
+    <option key="b">Hold the release</option>
+  </pino-action>
+  ```
+
+- **Link / command options:** `kind="link" url="..."` opens a URL;
+  `kind="command" cmd="..."` proposes a shell command for the user to run.
+
+  ```xml
+  <pino-action tag="MERGE" question="Merge agents/foo?">
+    <option key="a" recommended kind="command" cmd="scripts/merge-stream.sh agents/foo">Merge now</option>
+    <option key="b" kind="link" url="https://github.com/kovo-sh/kovo/pull/123">Review PR first</option>
+    <option key="c">Hold</option>
+  </pino-action>
+  ```
+
+- Never split coupled knobs across two cards; emit a second `<pino-action>`
+  block only for a genuinely independent decision, and keep illustrative cards
+  inside fenced code blocks.
 
 ## 6. Orchestration cadence: consult, parallelize, pulse
 
