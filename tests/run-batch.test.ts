@@ -5,7 +5,7 @@
 import { describe, it, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -136,7 +136,8 @@ describe('run-batch: execution', () => {
     writeFileSync(join(dir, 'jobs.json'), JSON.stringify([{ name: 'where', cmd: 'pwd', cwd: work }]))
     const r = runCli(['--jobs-file', join(dir, 'jobs.json')])
     assert.equal(r.status, 0, r.stderr)
-    assert.ok(r.stdout.includes(work))
+    // `pwd` prints the physical path; run-fast-tests.sh points TMPDIR at a /tmp symlink, so compare realpaths.
+    assert.ok(r.stdout.includes(realpathSync(work)), r.stdout)
   })
 
   it('--fail-fast prints immediately, kills running jobs, skips pending ones', () => {
