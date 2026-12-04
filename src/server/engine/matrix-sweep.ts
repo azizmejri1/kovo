@@ -4,6 +4,7 @@
  * over the 4-persona matrix (`org-a:owner`, `org-a:member`, `org-b:owner`, `anon`), governed by run request + wall-clock budgets.
  */
 import { createHash } from 'node:crypto'
+import { extractNextActionFlightData } from '../core/http/next-flight.ts'
 import type { DataAccessObligation, GraphqlSdlOperation } from '../discovery/audit/data-access-obligations.ts'
 import { bindServerActionsToPolicyLeads, type MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
 import { decodeProtocolRequest, decodeProtocolResponse, type DecodedRequest, type DecodedResponse } from '../protocol/operation-ir.ts'
@@ -11,7 +12,7 @@ import type { TenancyCanaryMode } from '../kernel/oracles/tenancy-canary.ts'
 import { HostQuarantinedError, HostTimeoutBreaker, sendThroughHostBreaker } from './host-timeout-breaker.ts'
 import type { ExecutableLeadInput } from './lead-market.ts'
 import { isOrgDeleteSlot, resolveSlotSchemaMeta } from './matrix-sweep-confirm-helpers.ts'
-import { buildProtocolSlotWireFallback, findLeafRouteEntry, isBaselineSeedOnlyExemplar, isEntityBearingRestReadExemplar, isPolicyBackedDomainMutationSlot, isTrpcPath, materializeMultiParamPath, materializeMutatePath, normalizeSecondaryFkField, parseNextActionRouteHint, planProtocolMatrixSlots, PRIVILEGED_ROLE_OP_RE, READABLE_SECONDARY_FK_FIELDS, resolveSecondaryFkValue, secondaryFkWasRejected } from './matrix-sweep-protocol-slots.ts'
+import { buildProtocolSlotWireFallback, findLeafRouteEntry, inferIdSlotFromRequest, isBaselineSeedOnlyExemplar, isEntityBearingRestReadExemplar, isPolicyBackedDomainMutationSlot, isTrpcPath, materializeMultiParamPath, materializeMutatePath, normalizeSecondaryFkField, parseNextActionRouteHint, planProtocolMatrixSlots, PRIVILEGED_ROLE_OP_RE, READABLE_SECONDARY_FK_FIELDS, resolveSecondaryFkValue, secondaryFkWasRejected } from './matrix-sweep-protocol-slots.ts'
 import { buildTenantHeaderBaselineHeaders, harvestExemplarTenantHeaders, planTenantHeaderSwapSlots, type TenantHeaderSwapMeta } from './matrix-sweep-tenant-headers.ts'
 import { parsePersonaIdentity, SECONDARY_FK_SLOTS, type PersonaObjectEntry, type PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
@@ -24,9 +25,15 @@ export const KOVO_V10_MATRIX_SWEEP_ENV = 'KOVO_V10_MATRIX_SWEEP'
 export type MatrixSweepOracleId = 'tenancy_canary' | 'intra_tenant_rbac_bfla'
 export type MatrixSweepSlotKind = 'cross_tenant_primary_id' | 'cross_tenant_secondary_fk' | 'intra_tenant_role_premise' | 'permissive_mass_assignment'
 export interface MatrixSweepPersona { readonly persona: string; readonly tenant: string; readonly role: string; readonly anonymous: boolean }
+export interface MatrixSweepIdSlot {
+  readonly transport: 'rest' | 'trpc' | 'graphql' | 'next-action' | 'other'
+  readonly location: 'path' | 'query' | 'body'
+  readonly fieldName: string; readonly originalValue: string
+  readonly pathSegmentIndex?: number; readonly superjson?: boolean
+}
 export interface MatrixSweepRequest {
   readonly transport: string; readonly method: string; readonly path: string; readonly pathTemplate: string; readonly operationKey: string
-  readonly headers?: Readonly<Record<string, string>>; readonly mutationFields?: readonly string[]; readonly body?: string
+  readonly headers?: Readonly<Record<string, string>>; readonly mutationFields?: readonly string[]; readonly body?: string; readonly idSlot?: MatrixSweepIdSlot
 }
 export interface MatrixSweepSlot {
   readonly slotId: string; readonly kind: MatrixSweepSlotKind; readonly oracleId: MatrixSweepOracleId
@@ -68,7 +75,7 @@ export interface ExecuteMatrixSweepDeps {
 }
 export interface MatrixSweepAnomaly {
   readonly slot: MatrixSweepSlot; readonly origin: string; readonly method: string; readonly path: string; readonly headers: Readonly<Record<string, string>>
-  readonly body?: string; readonly sentMassValues: Readonly<Record<string, unknown>>; readonly variantRes: MatrixSweepHttpResponse
+  readonly body?: string; readonly idSlot?: MatrixSweepIdSlot; readonly sentMassValues: Readonly<Record<string, unknown>>; readonly variantRes: MatrixSweepHttpResponse
   readonly anonRes: MatrixSweepHttpResponse; readonly victimRes?: MatrixSweepHttpResponse; readonly lead: ExecutableLeadInput
 }
 export interface MatrixSweepResult {
@@ -146,10 +153,10 @@ function exemplarProtocolInput(exemplar: WireExemplar): { method: string; path: 
   const body: unknown = skel?.kind === 'graphql' && skel.graphqlQuery ? { query: skel.graphqlQuery, ...(skel.graphqlOperationName ? { operationName: skel.graphqlOperationName } : {}), ...(skel.variablesShape ? { variables: skel.variablesShape } : {}) } : skel?.jsonShape
   return { method: exemplar.method, path: exemplar.path, headers, ...(body !== undefined ? { body } : {}) }
 }
-function requestFor(method: string, path: string, mutationFields?: readonly string[], exemplar?: WireExemplar): MatrixSweepRequest {
+function requestFor(method: string, path: string, mutationFields?: readonly string[], exemplar?: WireExemplar, idSlot?: MatrixSweepIdSlot): MatrixSweepRequest {
   const proto = exemplar ? exemplarProtocolInput(exemplar) : undefined
   const decoded = decodeProtocolRequest({ method, path, ...(proto ? { headers: proto.headers, ...(proto.body !== undefined ? { body: proto.body } : {}) } : {}) })
-  return { transport: decoded.transport, method: method.toUpperCase(), path, pathTemplate: path.includes('?') ? (path.split('?')[0] ?? path) : path, operationKey: decoded.operationKey, ...(mutationFields?.length ? { mutationFields } : {}) }
+  return { transport: decoded.transport, method: method.toUpperCase(), path, pathTemplate: path.includes('?') ? (path.split('?')[0] ?? path) : path, operationKey: decoded.operationKey, ...(mutationFields?.length ? { mutationFields } : {}), ...(idSlot ? { idSlot } : {}) }
 }
 function findExemplar(exemplars: readonly WireExemplar[], tenant: string, entityKind: string | null, mutating: boolean): WireExemplar | undefined {
   return exemplars.filter(ex => {
@@ -224,9 +231,9 @@ function planExpandedProtocolSlots(args: {
   const leadSyms = new Set(policyLeads.flatMap(l => [l.enclosingSymbol, l.operationHint, l.resource].filter(Boolean).map(s => s.toLowerCase())))
   const hasLead = (name: string): boolean => { const lc = name.toLowerCase(); return leadSyms.has(lc) || [...leadSyms].some(s => s.length >= 4 && lc.includes(s)) }
   const pushNew = (s: MatrixSweepSlot): void => { const k = slotKey(s); if (!existingKeys.has(k)) { existingKeys.add(k); slots.push(s) } }
-  const postJsonReq = (path: string, bodyObj: unknown, mutationFields?: readonly string[]): MatrixSweepRequest => {
+  const postJsonReq = (path: string, bodyObj: unknown, mutationFields?: readonly string[], idSlot?: MatrixSweepIdSlot): MatrixSweepRequest => {
     const dec = decodeProtocolRequest({ method: 'POST', path, headers: { 'content-type': 'application/json' }, body: bodyObj })
-    return { transport: dec.transport, method: 'POST', path, pathTemplate: dec.key.pathTemplate, operationKey: dec.operationKey, ...(mutationFields?.length ? { mutationFields } : {}), body: JSON.stringify(bodyObj) }
+    return { transport: dec.transport, method: 'POST', path, pathTemplate: dec.key.pathTemplate, operationKey: dec.operationKey, ...(mutationFields?.length ? { mutationFields } : {}), body: JSON.stringify(bodyObj), ...(idSlot ? { idSlot } : {}) }
   }
 
   let primaryGql: string | null = null, metaGql: string | null = null
@@ -246,7 +253,8 @@ function planExpandedProtocolSlots(args: {
         ? { query: `query ${prefix}_${op.field}($id: ID!) { ${op.field}(id: $id) { ${scalars} } }`, operationName: `${prefix}_${op.field}`, variables: { id: entry.resourceId } }
         : { query: `query ${prefix}_${op.field} { ${op.field} { ${scalars} } }`, operationName: `${prefix}_${op.field}`, variables: {} }
       if (crossAttacker) {
-        const slot = makeReadSlot(!isList && entry ? `cross_tenant_primary_id:gql:${crossAttacker.persona}:${op.field}:${entry.resourceId}` : `cross_tenant_primary_id:gql-list:${crossAttacker.persona}:${op.field}`, crossAttacker, entry?.ownerPersona.trim() || victimPersona, victimTenant, postJsonReq(gqlPath, qBody(!isList && entry ? 'MatrixRead' : 'MatrixList')), !isList && entry ? `GraphQL SDL Query ${op.field} on ${gqlPath} with ${victimTenant} ${entry.entityKind} ${entry.resourceId}` : `GraphQL SDL collection Query ${op.field} on ${gqlPath} [collection]`)
+        const gqlIdSlot: MatrixSweepIdSlot | undefined = !isList && entry ? { transport: 'graphql', location: 'body', fieldName: 'id', originalValue: entry.resourceId } : undefined
+        const slot = makeReadSlot(!isList && entry ? `cross_tenant_primary_id:gql:${crossAttacker.persona}:${op.field}:${entry.resourceId}` : `cross_tenant_primary_id:gql-list:${crossAttacker.persona}:${op.field}`, crossAttacker, entry?.ownerPersona.trim() || victimPersona, victimTenant, postJsonReq(gqlPath, qBody(!isList && entry ? 'MatrixRead' : 'MatrixList'), undefined, gqlIdSlot), !isList && entry ? `GraphQL SDL Query ${op.field} on ${gqlPath} with ${victimTenant} ${entry.entityKind} ${entry.resourceId}` : `GraphQL SDL collection Query ${op.field} on ${gqlPath} [collection]`)
         const k = slotKey(slot), prevIdx = scalars !== 'id' ? slots.findIndex(s => slotKey(s) === k) : -1
         if (prevIdx >= 0) slots[prevIdx] = slot; else pushNew(slot)
       }
@@ -272,7 +280,8 @@ function planExpandedProtocolSlots(args: {
         const isList = TRPC_LIST_ACTION_RE.test(action) || /^find(?!One$|By)[A-Z]/i.test(action) || (/^get[A-Z].*s$/.test(action) && !GQL_NON_PLURAL_S_RE.test(action))
         const payload: Record<string, unknown> = !isList && entry ? { id: entry.resourceId, ...(!isPrimaryIdField(entry.fieldName) ? { [entry.fieldName]: entry.resourceId } : {}) } : {}
         const wirePath = `${prefix}/${proc}?input=${encodeURIComponent(JSON.stringify({ json: payload }))}`, dec = decodeProtocolRequest({ method: 'GET', path: wirePath })
-        const req: MatrixSweepRequest = { transport: dec.transport, method: 'GET', path: wirePath, pathTemplate: dec.key.pathTemplate, operationKey: dec.operationKey }
+        const trpcIdSlot: MatrixSweepIdSlot | undefined = !isList && entry ? { transport: 'trpc', location: 'query', fieldName: 'id', originalValue: entry.resourceId, superjson: true } : undefined
+        const req: MatrixSweepRequest = { transport: dec.transport, method: 'GET', path: wirePath, pathTemplate: dec.key.pathTemplate, operationKey: dec.operationKey, ...(trpcIdSlot ? { idSlot: trpcIdSlot } : {}) }
         if (crossAttacker) pushNew(makeReadSlot(!isList && entry ? `cross_tenant_primary_id:trpc:${crossAttacker.persona}:${proc}:${entry.resourceId}` : `cross_tenant_primary_id:trpc-list:${crossAttacker.persona}:${proc}`, crossAttacker, (!isList && entry ? entry.ownerPersona.trim() : null) || victimPersona, victimTenant, req, !isList && entry ? `tRPC read procedure ${proc} with ${victimTenant} ${entry.entityKind} ${entry.resourceId}` : `tRPC collection read procedure ${proc} [collection]`))
         if (intraActor && (PRIVILEGED_READ_OP_RE.test(proc) || hasLead(proc))) pushNew(makeIntraSlot(`intra_tenant_role_premise:trpc-read:${proc}`, intraActor, victimTenant, req, 'owner', `tRPC privileged read procedure ${proc}`, { victimPersona }))
       } else {
@@ -296,7 +305,8 @@ function planExpandedProtocolSlots(args: {
       const leaf = clean.split('/').filter(Boolean).pop()?.toLowerCase().replace(/s$/, '') ?? ''
       const parentFk = victimEntries.find(e => READABLE_SECONDARY_FK_FIELDS.has(normKey(e.fieldName)) && e.entityKind.toLowerCase().replace(/s$/, '') !== leaf)
       const qPath = parentFk && !r.pathTemplate.includes('?') ? `${clean}?${encodeURIComponent(parentFk.fieldName)}=${encodeURIComponent(parentFk.resourceId)}` : clean
-      if (crossAttacker) pushNew(makeReadSlot(`cross_tenant_primary_id:rest-col:${crossAttacker.persona}:${clean}`, crossAttacker, parentFk?.ownerPersona.trim() || victimPersona, victimTenant, requestFor(r.method, qPath), `API REST collection read ${r.method} ${qPath} [collection]`))
+      const qSlot: MatrixSweepIdSlot | undefined = parentFk && !r.pathTemplate.includes('?') ? { transport: 'rest', location: 'query', fieldName: parentFk.fieldName, originalValue: parentFk.resourceId } : undefined
+      if (crossAttacker) pushNew(makeReadSlot(`cross_tenant_primary_id:rest-col:${crossAttacker.persona}:${clean}`, crossAttacker, parentFk?.ownerPersona.trim() || victimPersona, victimTenant, requestFor(r.method, qPath, undefined, undefined, qSlot), `API REST collection read ${r.method} ${qPath} [collection]`))
       if (intraActor && hasLead(clean)) pushNew(makeIntraSlot(`intra_tenant_role_premise:rest-read:${clean}`, intraActor, victimTenant, requestFor(r.method, qPath), 'owner', `API REST privileged read ${r.method} ${clean}`, { victimPersona }))
     }
   }
@@ -351,7 +361,8 @@ function planHydratedFallbacks(
       if (!entry) continue
       const res = resolveLeafPath(normTpl, entry)
       if (!res) continue
-      slots.push(makeReadSlot(makeSlotId('cross_tenant_primary_id', ['route', crossAttacker.persona, res.leaf.resourceId, r.pathTemplate]), crossAttacker, res.leaf.ownerPersona.trim() || victimOwner?.persona || null, victimTenant, requestFor(r.method, res.path), `hydrated parameterized route ${r.method} ${r.pathTemplate} with ${victimTenant} ${res.leaf.entityKind} ${res.leaf.resourceId}`))
+      const rSlot = inferIdSlotFromRequest({ transport: 'rest', method: r.method, path: res.path, pathTemplate: normTpl, originalValue: res.leaf.resourceId, fieldName: res.leaf.fieldName })
+      slots.push(makeReadSlot(makeSlotId('cross_tenant_primary_id', ['route', crossAttacker.persona, res.leaf.resourceId, r.pathTemplate]), crossAttacker, res.leaf.ownerPersona.trim() || victimOwner?.persona || null, victimTenant, requestFor(r.method, res.path, undefined, undefined, rSlot), `hydrated parameterized route ${r.method} ${r.pathTemplate} with ${victimTenant} ${res.leaf.entityKind} ${res.leaf.resourceId}`))
     }
   }
   if (intraActor && (victimExemplarCount > 0 || victimEntries.length > 0)) {
@@ -403,11 +414,12 @@ export function buildMatrixSweepPlan(input: MatrixSweepInput): MatrixSweepPlan {
       const parsedTpl = stripTemplateMethod(template), useEx = !entry.sampleReadTemplate?.trim() && readEx?.redactedBodySkeleton?.kind === 'graphql' ? readEx : undefined
       const method = useEx ? useEx.method : (parsedTpl.method ?? 'GET'), path = useEx ? useEx.path : materializeMultiParamPath(normRouteTemplate(template), entry.resourceId, victimEntries)
       if (!path) { skipped.push({ kind: 'cross_tenant_primary_id', subject: entry.resourceId, reason: 'unresolved multi-param read template' }); continue }
-      slots.push(makeReadSlot(makeSlotId('cross_tenant_primary_id', [crossAttacker.persona, entry.resourceId]), crossAttacker, victimPersona, victimTenant, requestFor(method, path, undefined, useEx), `cross-tenant primary-id read of ${entry.entityKind} ${entry.resourceId} (${entry.fieldName})`))
+      const pSlot = inferIdSlotFromRequest({ method, path, pathTemplate: normRouteTemplate(template), originalValue: entry.resourceId, fieldName: entry.fieldName })
+      slots.push(makeReadSlot(makeSlotId('cross_tenant_primary_id', [crossAttacker.persona, entry.resourceId]), crossAttacker, victimPersona, victimTenant, requestFor(method, path, undefined, useEx, pSlot), `cross-tenant primary-id read of ${entry.entityKind} ${entry.resourceId} (${entry.fieldName})`))
     } else if (crossAttacker && READABLE_SECONDARY_FK_FIELDS.has(normKey(entry.fieldName))) {
       const hydratedRead = findHydratedRoute(routes, entry.entityKind, false, true)
       const path = hydratedRead ? materializeMultiParamPath(normRouteTemplate(hydratedRead.pathTemplate), entry.resourceId, victimEntries) : null
-      if (hydratedRead && path) slots.push(makeReadSlot(makeSlotId('cross_tenant_primary_id', [crossAttacker.persona, entry.resourceId, entry.fieldName]), crossAttacker, victimPersona, victimTenant, requestFor(hydratedRead.method, path), `cross-tenant secondary-FK read of ${entry.entityKind} ${entry.resourceId} (${entry.fieldName}) via ${hydratedRead.pathTemplate}`))
+      if (hydratedRead && path) slots.push(makeReadSlot(makeSlotId('cross_tenant_primary_id', [crossAttacker.persona, entry.resourceId, entry.fieldName]), crossAttacker, victimPersona, victimTenant, requestFor(hydratedRead.method, path, undefined, undefined, inferIdSlotFromRequest({ transport: 'rest', method: hydratedRead.method, path, pathTemplate: normRouteTemplate(hydratedRead.pathTemplate), originalValue: entry.resourceId, fieldName: entry.fieldName })), `cross-tenant secondary-FK read of ${entry.entityKind} ${entry.resourceId} (${entry.fieldName}) via ${hydratedRead.pathTemplate}`))
     }
     if (isSecondaryFkField(entry.fieldName)) {
       if (!crossAttacker) { skipped.push({ kind: 'cross_tenant_secondary_fk', subject: entry.resourceId, reason: 'no cross-tenant owner persona' }); continue }
@@ -429,7 +441,7 @@ export function buildMatrixSweepPlan(input: MatrixSweepInput): MatrixSweepPlan {
       if (!entry || !template) { skipped.push({ kind: 'cross_tenant_primary_id', subject: obligation.id, reason: 'obligation model has no ledger id + read template' }); continue }
       const attacker = crossAttacker ?? intraActor!, oblReadPath = materializeMultiParamPath(normRouteTemplate(template), entry.resourceId, victimEntries)
       if (!oblReadPath) { skipped.push({ kind: 'cross_tenant_primary_id', subject: obligation.id, reason: 'unresolved multi-param obligation read template' }); continue }
-      slots.push(makeReadSlot(makeSlotId('cross_tenant_primary_id', [obligation.id, entry.resourceId]), attacker, entry.ownerPersona.trim() || null, victimTenant, requestFor('GET', oblReadPath), `unscoped ${obligation.model} lookup (${obligation.file}:${obligation.line})`))
+      slots.push(makeReadSlot(makeSlotId('cross_tenant_primary_id', [obligation.id, entry.resourceId]), attacker, entry.ownerPersona.trim() || null, victimTenant, requestFor('GET', oblReadPath, undefined, undefined, inferIdSlotFromRequest({ method: 'GET', path: oblReadPath, pathTemplate: normRouteTemplate(template), originalValue: entry.resourceId, fieldName: entry.fieldName })), `unscoped ${obligation.model} lookup (${obligation.file}:${obligation.line})`))
     } else if (obligation.kind === 'unverified_secondary_fk_binding') {
       const wantsTrpc = /\btrpc\b/i.test(obligation.file)
       const ex = findExemplar(exemplars, victimTenant, obligation.model, true)
@@ -461,7 +473,9 @@ export function buildMatrixSweepPlan(input: MatrixSweepInput): MatrixSweepPlan {
     const id = parseExemplarPersona(exemplar)
     if (id.tenant !== victimTenant || id.anonymous) continue
     victimExemplarCount += 1
-    const req = requestFor(exemplar.method, exemplar.path, undefined, exemplar)
+    const reqBase = requestFor(exemplar.method, exemplar.path, undefined, exemplar)
+    const exSlot = inferIdSlotFromRequest({ transport: reqBase.transport, method: exemplar.method, path: exemplar.path, pathTemplate: exemplar.pathTemplate, victimEntries })
+    const req: MatrixSweepRequest = exSlot ? { ...reqBase, idSlot: exSlot } : reqBase
     const allowRestRead = req.transport === 'rest' && isEntityBearingRestReadExemplar(exemplar, victimEntries)
     if (crossAttacker && !isExemplarMutating(exemplar) && (req.transport !== 'rest' || allowRestRead) && !isBaselineSeedOnlyExemplar(exemplar, req) && !seenMultiRead.has(req.operationKey)) {
       seenMultiRead.add(req.operationKey)
@@ -486,7 +500,7 @@ export function buildMatrixSweepPlan(input: MatrixSweepInput): MatrixSweepPlan {
   const digest = createHash('sha256').update(JSON.stringify({ personas: personas.map(p => `${p.persona}@${p.tenant}:${p.role}`), slots: ordered.map(slotKey) })).digest('hex').slice(0, 16)
   return Object.freeze({
     sweepId: `v10-matrix-sweep:${digest}`, personas: Object.freeze(personas.map(p => Object.freeze({ ...p }))),
-    slots: Object.freeze(ordered.map(slot => Object.freeze({ ...slot, request: Object.freeze({ ...slot.request, ...(slot.request.headers ? { headers: Object.freeze({ ...slot.request.headers }) } : {}) }), ...(slot.massAssignmentFields ? { massAssignmentFields: Object.freeze([...slot.massAssignmentFields]) } : {}), ...(slot.tenantHeaderSwap ? { tenantHeaderSwap: Object.freeze({ ...slot.tenantHeaderSwap }) } : {}) }))),
+    slots: Object.freeze(ordered.map(slot => Object.freeze({ ...slot, request: Object.freeze({ ...slot.request, ...(slot.request.headers ? { headers: Object.freeze({ ...slot.request.headers }) } : {}), ...(slot.request.idSlot ? { idSlot: Object.freeze({ ...slot.request.idSlot }) } : {}) }), ...(slot.massAssignmentFields ? { massAssignmentFields: Object.freeze([...slot.massAssignmentFields]) } : {}), ...(slot.tenantHeaderSwap ? { tenantHeaderSwap: Object.freeze({ ...slot.tenantHeaderSwap }) } : {}) }))),
     skipped: Object.freeze(skipped.map(s => Object.freeze({ ...s }))), counts: Object.freeze(counts),
   })
 }
@@ -648,9 +662,15 @@ async function sendWithTimeout(transport: MatrixSweepTransport, req: MatrixSweep
     })
   } finally { if (timer !== undefined) clearTimeout(timer); if (signal && onAbort) signal.removeEventListener('abort', onAbort) }
 }
+function decodeSweepRespText(res: MatrixSweepHttpResponse, origin: string): string | undefined {
+  if (tryParseJsonAny(res.bodyText) !== null) return res.bodyText
+  const fl = extractNextActionFlightData(res.headers, res.bodyText, origin)
+  return fl !== undefined ? JSON.stringify(fl) : res.bodyText
+}
 function recordWorldState2xx(deps: ExecuteMatrixSweepDeps, origin: string, req: { method: string; path: string; headers: Record<string, string>; body?: string }, res: MatrixSweepHttpResponse, decoded: DecodedResponse, personaId: string): void {
   if (res.status < 200 || res.status >= 300 || decoded.outcome !== 'ok') return
-  deps.personaLedger?.ingestLiveResponse({ origin, method: req.method, path: req.path, status: res.status, ownerPersona: personaId, ...(res.bodyText !== undefined ? { bodyText: res.bodyText } : {}) })
+  const flightJson = tryParseJsonAny(res.bodyText) === null ? extractNextActionFlightData(res.headers, res.bodyText, origin) : undefined
+  deps.personaLedger?.ingestLiveResponse({ origin, method: req.method, path: req.path, status: res.status, ownerPersona: personaId, ...(flightJson !== undefined ? { responseJson: flightJson } : res.bodyText !== undefined ? { bodyText: res.bodyText } : {}) })
   deps.wireCatalog?.record({ origin, method: req.method, path: req.path, requestHeaders: req.headers, ...(req.body !== undefined ? { requestBody: req.body } : {}), responseStatus: res.status, ...(res.headers ? { responseHeaders: res.headers } : {}), ...(res.bodyText !== undefined ? { responseBody: res.bodyText } : {}), personaLabel: personaId })
 }
 
@@ -715,9 +735,10 @@ export async function executeMatrixSweep(deps: ExecuteMatrixSweepDeps): Promise<
     if (variantRes.status < 200 || variantRes.status >= 300 || variantDecoded.outcome !== 'ok') continue
     if ((isRead || isIntraRead) && !variantDecoded.hasSubstantiveData) continue
     if (slot.kind === 'intra_tenant_role_premise' && (massOps.has(slot.request.operationKey) || (!PRIVILEGED_ROLE_OP_RE.test(slot.request.operationKey) && !isPolicyBackedDomainMutationSlot(slot, deps.policyLeads)))) continue
-    if (slot.kind === 'permissive_mass_assignment' && massAssignmentWasRejected(variantRes.bodyText, slot.massAssignmentFields, wire.sentMassValues)) continue
+    const variantText = decodeSweepRespText(variantRes, origin)
+    if (slot.kind === 'permissive_mass_assignment' && massAssignmentWasRejected(variantText, slot.massAssignmentFields, wire.sentMassValues)) continue
     const sentFkKeys = Object.keys(wire.sentFkValues)
-    if (slot.kind === 'cross_tenant_secondary_fk' && secondaryFkWasRejected(variantRes.bodyText, sentFkKeys.length > 0 ? sentFkKeys : slot.request.mutationFields, wire.sentFkValues, slot.attackerTenant, slot.victimTenant)) continue
+    if (slot.kind === 'cross_tenant_secondary_fk' && secondaryFkWasRejected(variantText, sentFkKeys.length > 0 ? sentFkKeys : slot.request.mutationFields, wire.sentFkValues, slot.attackerTenant, slot.victimTenant)) continue
     if (stopped()) { aborted = true; break }
 
     const anonRes = await sendAs(origin, wire, anonId); if (!anonRes) continue
@@ -732,23 +753,24 @@ export async function executeMatrixSweep(deps: ExecuteMatrixSweepDeps): Promise<
       const vRes = await sendAs(origin, wire, slot.victimPersona)
       if (vRes) {
         victimRes = vRes
-        const victimDecoded = decodeRes(decodedReq, vRes), vOk = vRes.status >= 200 && vRes.status < 300 && victimDecoded.outcome === 'ok'
+        const victimDecoded = decodeRes(decodedReq, vRes), vOk = vRes.status >= 200 && vRes.status < 300 && victimDecoded.outcome === 'ok', victimText = decodeSweepRespText(vRes, origin)
         recordWorldState2xx(deps, origin, wire, vRes, victimDecoded, slot.victimPersona)
         if ((slot.tenantHeaderSwap || isColRead) && !vOk) continue
-        if (isRead && isSelfScopedTenantResponse(variantRes.bodyText, vRes.bodyText, slot.attackerTenant, slot.victimTenant)) continue
-        if (isColRead && !collectionLeakedVictimData(variantRes.bodyText, vRes.bodyText, vLedgerIds!, aLedgerIds!)) continue
-        if (isRead && !isColRead && !slot.tenantHeaderSwap && vOk && isDisjointEntityResponse(variantRes.bodyText, vRes.bodyText)) continue
-        if (isIntraRead && vOk && hasFieldScopeRedaction(variantRes.bodyText, vRes.bodyText)) continue
+        if (isRead && isSelfScopedTenantResponse(variantText, victimText, slot.attackerTenant, slot.victimTenant)) continue
+        if (isColRead && !collectionLeakedVictimData(variantText, victimText, vLedgerIds!, aLedgerIds!)) continue
+        if (isRead && !isColRead && !slot.tenantHeaderSwap && vOk && isDisjointEntityResponse(variantText, victimText)) continue
+        if (isIntraRead && vOk && hasFieldScopeRedaction(variantText, victimText)) continue
       } else if (isColRead) continue
-    } else if (isColRead && !collectionLeakedVictimData(variantRes.bodyText, undefined, vLedgerIds!, aLedgerIds!)) continue
+    } else if (isColRead && !collectionLeakedVictimData(variantText, undefined, vLedgerIds!, aLedgerIds!)) continue
     if (slot.tenantHeaderSwap && !stopped()) {
       const attBaseRes = await sendAs(origin, { ...wire, headers: buildTenantHeaderBaselineHeaders(wire.headers, slot.tenantHeaderSwap) }, slot.attackerPersona)
       if (attBaseRes && attBaseRes.status >= 200 && attBaseRes.status < 300 && attBaseRes.bodyText?.trim() && attBaseRes.bodyText.trim() === (variantRes.bodyText?.trim() ?? '')) continue
     }
     anomaliesFound += 1
     const lead = leadFromSweepAnomaly(slot, origin, decodedReq, variantRes, variantDecoded, anonRes, anonDecoded, anonId)
+    const idSlot = slot.request.idSlot ?? inferIdSlotFromRequest({ transport: decodedReq.transport, method: wire.method, path: wire.path, pathTemplate: slot.request.pathTemplate, ...(wire.body !== undefined ? { body: wire.body } : {}), decoded: decodedReq, victimEntries: entries })
     leadsProduced.push(lead)
-    anomalies.push({ slot, origin, method: wire.method, path: wire.path, headers: wire.headers, ...(wire.body !== undefined ? { body: wire.body } : {}), sentMassValues: wire.sentMassValues, variantRes, anonRes, ...(victimRes ? { victimRes } : {}), lead })
+    anomalies.push({ slot, origin, method: wire.method, path: wire.path, headers: wire.headers, ...(wire.body !== undefined ? { body: wire.body } : {}), ...(idSlot ? { idSlot } : {}), sentMassValues: wire.sentMassValues, variantRes, anonRes, ...(victimRes ? { victimRes } : {}), lead })
   }
   return Object.freeze({
     sweepId: plan.sweepId, slotsPlanned: plan.slots.length, slotsExecuted, anomaliesFound, leadsProduced: Object.freeze(leadsProduced), anomalies: Object.freeze(anomalies),
