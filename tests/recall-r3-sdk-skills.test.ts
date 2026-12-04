@@ -9,7 +9,7 @@
  *   4. Blank/whitespace `headerName` is omitted when unused and rejected with an actionable diagnostic when load-bearing.
  *   5. Every SDK preflight rejection is reported as structured host telemetry (stderr line + result.json fields)
  *      without weakening the rejection itself (no RPC is sent, the call still throws).
- *   6. Skill contracts: the negative-effect (`temporal_revocation`) skill recipe behaves as documented when executed.
+ *   (The loadSkill-routed negative-effect recipe execution case was retired with the unwired `skills.ts` loader, Purge D1a.)
  */
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -17,13 +17,10 @@ import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
-import ts from 'typescript'
-import { clearSkillsCache, loadSkill } from '../src/server/runtime/tools/skills.ts'
 import {
   KovoSdkPreflightError,
   SDK_PREFLIGHT_STDERR_TAG,
   VerifyContext,
-  accessDifferential,
   normalizeHeaderName,
   preflightCapabilityInjection,
   preflightHttpShape,
@@ -313,44 +310,4 @@ test('runVerification reports preflight telemetry in result.json for uncaught (r
   assert.equal(caught.error, undefined)
   assert.equal((caught.claims as unknown[]).length, 1)
   assert.deepEqual((caught.sdkPreflight as SdkPreflightRecord[]).map(r => `${r.op}.${r.field}:${r.code}`), ['http.capability:empty_capability_handle'])
-})
-
-// ---------------------------------------------------------------------------
-// 6. Skill contracts
-// ---------------------------------------------------------------------------
-test('multihop-chains negative-effect recipe executes end to end: temporal_revocation slots in order, connected value_binding DAG, zero ablation edges', async t => {
-  clearSkillsCache()
-  const skill = loadSkill('multihop-chains')
-  assert.ok(skill)
-  const section = skill.content.slice(skill.content.indexOf('## 5. Negative-Effect Transitions'))
-  const start = section.indexOf('```ts\n') + '```ts\n'.length, code = section.slice(start, section.indexOf('```', start))
-  assert.ok(code.includes('ctx.'), 'negative-effect section carries an executable ctx snippet')
-  const body = code.split('\n').filter(l => !l.startsWith('import ')).join('\n')
-  const js = ts.transpileModule(`globalThis.__r3Recipe = async (ctx: any, accessDifferential: any) => {\n${body}\n}`, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText
-  new Function(js)()
-  const recipe = (globalThis as Record<string, unknown>).__r3Recipe as (ctx: VerifyContext, ad: typeof accessDifferential) => Promise<unknown>
-  t.after(() => { delete (globalThis as Record<string, unknown>).__r3Recipe })
-
-  const host = await startMockHost(t)
-  await recipe(host.ctx, accessDifferential)
-  assert.equal(host.receipts.length, 1, 'recipe submits exactly one composite receipt')
-  const receipt = host.receipts[0] as { terminalVulnClass: string; hops: Array<{ hopId: string }>; causalEdges: Array<{ kind: string; fromHopId: string; toHopId: string }>; terminalImpact: { terminalHopId: string; oracleFamily?: string; oracleInput?: Record<string, string> } }
-  assert.equal(receipt.terminalVulnClass, 'temporal_revocation')
-  assert.equal(receipt.terminalImpact.oracleFamily, 'temporal_revocation')
-  assert.deepEqual(receipt.hops.map(h => h.hopId), ['hop_1', 'hop_2'])
-  assert.deepEqual(receipt.causalEdges.map(e => `${e.kind}:${e.fromHopId}->${e.toHopId}`), ['value_binding:hop_1->hop_2'])
-  assert.equal(receipt.causalEdges.some(e => e.kind === 'state_transition_binding'), false, 'revocation defects never use ablation')
-
-  const oi = receipt.terminalImpact.oracleInput!
-  const slots = ['preRevocationBaselineExchangeId', 'revocationEventExchangeId', 'primaryDeniedCheckExchangeId', 'secondarySuccessExchangeId'].map(k => oi[k]!)
-  assert.equal(new Set(slots).size, 4, 'four distinct exchanges')
-  const seqOf = (id: string): number => Number(id.replace('ex_', ''))
-  assert.deepEqual(slots.map(seqOf), slots.map(seqOf).sort((a, b) => a - b), 'baseline -> revocation -> control -> variant chronology')
-  assert.deepEqual(slots.map(id => host.exchanges.get(id)), [
-    { path: '/api/v1/resource', method: 'GET', status: 200 },
-    { path: '/api/v1/tokens/current', method: 'DELETE', status: 200 },
-    { path: '/api/v1/resource', method: 'GET', status: 403 },
-    { path: '/api/v1/export', method: 'GET', status: 200 },
-  ], 'accepted baseline, mutating revocation, clean denied control, accepted variant on a distinct surface')
-  assert.equal(oi.credentialKind, 'token')
 })

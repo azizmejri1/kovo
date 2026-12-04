@@ -23,7 +23,6 @@ import {
 } from '../src/server/runtime/sandbox/untrusted-compute-pool.ts'
 import { prepareVerifySdkMount, readVerifySdkFiles } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { readPtcClientSource } from '../src/server/runtime/tools/ptc-rpc.ts'
-import { listSkills } from '../src/server/runtime/tools/skills.ts'
 import { verifyScript } from '../src/server/verify/script/verify-runner.ts'
 import { makeLabGrant, makeStore, setupApprovedRun, withEnv } from './v4-tier-helpers.ts'
 import { withEnv as withScopedEnv } from './helpers/with-env.ts'
@@ -39,7 +38,6 @@ const CRITICAL_RUNTIME_ASSETS: ReadonlyArray<{ rel: string; kind: 'file' | 'dir'
   { rel: 'worker/kovo_verify/kovo_verify.ts', kind: 'file' },
   { rel: 'worker/ptc_client.ts', kind: 'file' },
   { rel: 'worker/analyzers.ts', kind: 'file' },
-  { rel: 'src/skills', kind: 'dir' },
 ]
 
 function withoutAppRootEnv<T>(fn: () => T): T {
@@ -75,7 +73,7 @@ describe('resolveAppAsset from a simulated Vite bundle chunk', () => {
     assert.throws(() => resolveAppAsset('src\0x', bundleChunkUrl), /NUL/)
     assert.throws(() => resolveAppAsset('  ', bundleChunkUrl), /non-empty/)
     // Inner `..` that stays inside the root is normalized, not rejected.
-    assert.equal(resolveAppAsset('worker/../src/skills', bundleChunkUrl), join(repoRoot, 'src/skills'))
+    assert.equal(resolveAppAsset('worker/../src/server', bundleChunkUrl), join(repoRoot, 'src/server'))
   })
 
   test('recognizes an app root by src/server + worker markers when package.json is absent', t => {
@@ -138,11 +136,10 @@ describe('runtime consumers succeed from the simulated bundle location', () => {
     assert.ok(readPtcClientSource(ptcPath).length > 0)
   })
 
-  test('default SDK/PTC/skills resolution works with KOVO_APP_ROOT pointing at the app root (Docker ENV)', async () => {
+  test('default SDK/PTC resolution works with KOVO_APP_ROOT pointing at the app root (Docker ENV)', async () => {
     await withEnv({ KOVO_APP_ROOT: repoRoot, KOVO_VERIFY_SDK_DIR: undefined, KOVO_PTC_CLIENT_PATH: undefined }, () => {
       assert.ok(readVerifySdkFiles().some(file => file.name === 'kovo_verify.ts'))
       assert.ok(readPtcClientSource().length > 0)
-      assert.ok(listSkills().length > 0, 'skills directory must resolve to bundled markdown skills')
     })
   })
 })

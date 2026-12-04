@@ -40,12 +40,6 @@ import {
   normalizeConfirmedRouteTemplate,
   plannerDedupeTupleKey,
 } from '../src/server/orchestration/planner/exec-recon-planner.ts'
-import {
-  clearSkillsCache,
-  loadSkill,
-  MULTIHOP_CHAINS_SKILL,
-  selectPreInjectionSkills,
-} from '../src/server/runtime/tools/skills.ts'
 import { findings, type ReplayProofReceiptRow } from '../src/server/storage/schema.ts'
 import { type Assignment, type Run, Store } from '../src/server/store.ts'
 import type {
@@ -68,7 +62,7 @@ describe('multi-hop briefs, grey-box wiring, and prompt/skill recipe traps (form
    *  2. `ExecReconPlanner.assignmentBriefForStep` wires multi-origin run candidates and live
    *     `CapabilityLedger` sealed capabilities into `buildAssignmentBrief` automatically.
    *  3. Recipe traps are eliminated across full/compact `buildMultiHopProofContract`, helper patterns,
-   *     and `loadSkill('multihop-chains')`:
+   *     (the `multihop-chains.md` playbook-prose arm was retired with the unwired `skills.ts` loader, Purge D1a):
    *     - No hardcoded `terminalVulnClass: "dual_tenant_abac"` (explicit impact-class matching guidance).
    *     - No hardcoded benchmark/persona handles (`member_b`, `dual_member`, etc.); explicit SAME-actor
    *       ablation control requirement matching `toHop`.
@@ -186,7 +180,7 @@ describe('multi-hop briefs, grey-box wiring, and prompt/skill recipe traps (form
     }
   })
 
-  test('Mode-A brief contracts and multihop-chains playbook eliminate dual_tenant_abac/member_b traps and teach all 4 edge kinds', () => {
+  test('Mode-A brief contracts eliminate dual_tenant_abac/member_b traps and teach all 4 edge kinds', () => {
     const full = buildMultiHopProofContract(false, {
       missionKind: 'multihop_chain',
       origin: 'https://svc.example.test',
@@ -199,16 +193,10 @@ describe('multi-hop briefs, grey-box wiring, and prompt/skill recipe traps (form
       codeSlice: sampleCodeSlice(),
     })
 
-    clearSkillsCache()
-    const skill = loadSkill(MULTIHOP_CHAINS_SKILL)
-    assert.ok(skill, 'multihop-chains skill must load')
-    const playbook = skill!.content
 
     // Trap 1: Never hardcode terminalVulnClass: "dual_tenant_abac" or 'dual_tenant_abac' in recipes.
     assert.equal(MULTIHOP_MODE_A_TS_RECIPE.includes('terminalVulnClass: "dual_tenant_abac"'), false)
     assert.equal(compact.modeATsRecipe.includes('terminalVulnClass:"dual_tenant_abac"'), false)
-    assert.equal(playbook.includes("terminalVulnClass: 'dual_tenant_abac'"), false)
-    assert.equal(playbook.includes('terminalVulnClass: "dual_tenant_abac"'), false)
     for (const impactClass of [
       'broken_access_control',
       'privilege_escalation',
@@ -225,16 +213,14 @@ describe('multi-hop briefs, grey-box wiring, and prompt/skill recipe traps (form
     const combinedBriefText = [
       JSON.stringify(full),
       JSON.stringify(compact),
-      playbook,
     ].join('\n')
     for (const forbidden of ['member_b', 'member_a', 'dual_member', 'revoked_or_demoted']) {
-      assert.equal(combinedBriefText.includes(forbidden), false, `hardcoded persona "${forbidden}" leaked into brief/playbook`)
+      assert.equal(combinedBriefText.includes(forbidden), false, `hardcoded persona "${forbidden}" leaked into brief`)
     }
     assert.ok(full.attackerOriginRule.includes('SAME actor'))
     assert.ok(compact.attackerOriginRule.includes('SAME actor'))
-    assert.ok(playbook.toLowerCase().includes('same actor'))
 
-    // Trap 3: All 4 valid causalEdges.kind literals appear in full recipe, compact recipe, and playbook.
+    // Trap 3: All 4 valid causalEdges.kind literals appear in full and compact recipes.
     for (const edgeKind of [
       'value_binding',
       'derived_crypto_binding',
@@ -243,7 +229,6 @@ describe('multi-hop briefs, grey-box wiring, and prompt/skill recipe traps (form
     ]) {
       assert.ok(full.modeATsRecipe.includes(edgeKind), `full recipe missing causalEdges.kind ${edgeKind}`)
       assert.ok(compact.modeATsRecipe.includes(edgeKind), `compact recipe missing causalEdges.kind ${edgeKind}`)
-      assert.ok(playbook.includes(edgeKind), `multihop-chains.md missing causalEdges.kind ${edgeKind}`)
     }
 
     // Trap 4: Single-script Mode-A rule + dual-tenant persona scope rule.
@@ -253,15 +238,6 @@ describe('multi-hop briefs, grey-box wiring, and prompt/skill recipe traps (form
     assert.ok(compact.continueChainRule.includes('ctx.chain('))
     assert.ok(full.attackerOriginRule.includes('non-admin tenant'))
     assert.ok(compact.attackerOriginRule.includes('non-admin tenant'))
-    assert.ok(playbook.includes('kovo_http'))
-
-    // Pre-injection excerpt stays strictly <= 1200 chars and includes key contract items.
-    const preInjected = selectPreInjectionSkills({ lane: 'chain', limit: 2 })
-    const mh = preInjected.find(s => s.name === MULTIHOP_CHAINS_SKILL)
-    assert.ok(mh)
-    assert.ok(mh!.excerpt.length <= 1200)
-    assert.ok(mh!.excerpt.includes('CompositeProofReceipt'))
-    assert.ok(mh!.excerpt.includes('kovo_http'))
     // Real-repo v8 contamination scan: asserted once in tests/v8-contamination.test.ts and by scripts/check-v8-contamination.ts (worker-gate + CI).
   })
 
@@ -454,7 +430,7 @@ describe('grey-box discovery and multi-hop guidance (formerly v8-m2-gb-discovery
     )
   })
 
-  test('3. Brief contract and multihop-chains skill enforce terminal impact, attacker-only personas, dual-tenant classes, and zero v8 contamination', () => {
+  test('3. Brief contracts enforce terminal impact, attacker-only personas, dual-tenant classes, and zero v8 contamination', () => {
     const full = buildMultiHopProofContract(false, {
       missionKind: 'multihop_chain',
       origin: 'https://svc.example.test',
@@ -465,14 +441,10 @@ describe('grey-box discovery and multi-hop guidance (formerly v8-m2-gb-discovery
       origin: 'https://svc.example.test',
       publicOrigins: ['https://svc.example.test', 'https://idp.example.test'],
     })
-    clearSkillsCache()
-    const skill = loadSkill(MULTIHOP_CHAINS_SKILL)
-    assert.ok(skill, 'multihop-chains skill must load')
 
     const surfaces = [
       { name: 'full contract', text: JSON.stringify(full) },
       { name: 'compact contract', text: JSON.stringify(compact) },
-      { name: 'multihop-chains.md', text: skill!.content },
     ]
     for (const surface of surfaces) {
       assert.match(surface.text, /terminalHopId/, `${surface.name} must instruct chaining to terminalHopId`)

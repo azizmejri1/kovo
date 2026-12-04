@@ -136,17 +136,6 @@
     "src/server/runtime/sandbox/worker-backend.ts::dockerCliRunner",
     "src/server/runtime/sandbox/worker-backend.ts::prepareVerifySdkMount",
     "src/server/runtime/sandbox/worker-backend.ts::workerProcessSessionId",
-    "src/server/runtime/tools/skills.ts::MULTIHOP_CHAINS_SKILL",
-    "src/server/runtime/tools/skills.ts::clearSkillsCache",
-    "src/server/runtime/tools/skills.ts::isMultiHopChainAssignment",
-    "src/server/runtime/tools/skills.ts::listSkillTags",
-    "src/server/runtime/tools/skills.ts::listSkills",
-    "src/server/runtime/tools/skills.ts::loadSkill",
-    "src/server/runtime/tools/skills.ts::resolveSkillName",
-    "src/server/runtime/tools/skills.ts::resolveSkillsForProfile",
-    "src/server/runtime/tools/skills.ts::searchSkills",
-    "src/server/runtime/tools/skills.ts::selectPreInjectionSkills",
-    "src/server/runtime/tools/skills.ts::skillsByTag",
     "src/server/static-workspace-snapshot.ts::getOrBuildStaticWorkspaceSnapshot",
     "src/server/storage/artifact-ttl.ts::DEFAULT_ZDR_TTL_POLICY",
     "src/server/storage/oob-relay.ts::summarizeOobRelayStatus",
@@ -344,54 +333,6 @@
     {
       "key": "src/server/runtime/sandbox/worker-backend.ts::buildWarmPoolPolicy",
       "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/runtime/tools/skills.ts::isMultiHopChainAssignment",
-      "owner": "kill-dead-tier-a",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/runtime/tools/skills.ts::listSkills",
-      "owner": "kill-dead-tier-a",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/runtime/tools/skills.ts::loadSkill",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/runtime/tools/skills.ts::MULTIHOP_CHAINS_SKILL",
-      "owner": "kill-dead-tier-a",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/runtime/tools/skills.ts::resolveSkillName",
-      "owner": "kill-dead-tier-a",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/runtime/tools/skills.ts::searchSkills",
-      "owner": "kill-dead-tier-a",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/runtime/tools/skills.ts::selectPreInjectionSkills",
-      "owner": "kill-v8-stage2",
-      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
-      "expires": "2026-12-16"
-    },
-    {
-      "key": "src/server/runtime/tools/skills.ts::skillsByTag",
-      "owner": "kill-dead-tier-a",
       "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
       "expires": "2026-12-16"
     },

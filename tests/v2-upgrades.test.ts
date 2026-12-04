@@ -22,7 +22,6 @@ import {
   reportHighlights,
 } from '../src/report-summary.ts'
 import { classifyHostTier } from '../src/server/runtime/agent/agent-session.ts'
-import { loadSkill, skillsByTag } from '../src/server/runtime/tools/skills.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Grant, PublicAddress } from '../src/server/boundary/transport/broker.ts'
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
@@ -695,7 +694,7 @@ test('verifyReplaySpec & retestReplaySpec verify race_burst and browser_chain sp
 // 6. Priority #6 & #3: Header Hygiene Collapse, (origin, cwe) Dedup, 80/20 Budgeting, BOLA Queue & Skills
 // ============================================================================
 
-test('Header hygiene noise collapse, (origin, cwe) chain dedup, 80/20 crown-jewel budgeting, BOLA queue, and defensive playbooks', async t => {
+test('Header hygiene noise collapse, (origin, cwe) chain dedup, 80/20 crown-jewel budgeting, and BOLA queue', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'kovo-rollup-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const storage = new Store(dir)
@@ -992,14 +991,4 @@ test('Header hygiene noise collapse, (origin, cwe) chain dedup, 80/20 crown-jewe
   assert.equal(resFact.kind, 'object_ref')
   assert.equal(resFact.data.subkind, 'persona_resource')
 
-  // --- 6E. New Defensive Playbooks Load Cleanly ---
-  for (const name of ['source-first-audit', 'bola-idor-race', 'cross-host-chaining', 'oob-ssrf-browser-chain']) {
-    const skill = loadSkill(name)
-    assert.ok(skill, `Expected skill "${name}" to load`)
-    assert.ok(skill.content.length > 200)
-  }
-  assert.ok(skillsByTag('source-audit').some(s => s.name === 'source-first-audit'))
-  assert.ok(skillsByTag('bola').some(s => s.name === 'bola-idor-race'))
-  assert.ok(skillsByTag('cross-host').some(s => s.name === 'cross-host-chaining'))
-  assert.ok(skillsByTag('canary').some(s => s.name === 'oob-ssrf-browser-chain'))
 })

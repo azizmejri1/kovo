@@ -1362,7 +1362,8 @@ describe('W2-C runtime/tools and runtime/agent module moves', () => {
   /**
    * Wave 2 stream W2-C — runtime/tools + runtime/agent module moves.
    *
-   *  1. Pure `export *` shim retirement parity for the 5 moved flat modules.
+   *  1. Pure `export *` shim retirement parity for the 4 surviving moved flat modules
+   *     (`skills` was deleted outright by Purge D1a — the unwired playbook loader — and its ledger entry retired).
    *  2. Scoped W2-C move-ledger entries (`runtime/tools/**`, `runtime/agent/**` only).
    *
    * The tool-surface SPI (`runtime/tools/spi.ts`, `catalog.ts`, `agent-tool-registry.ts`,
@@ -1376,10 +1377,10 @@ describe('W2-C runtime/tools and runtime/agent module moves', () => {
   const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
   const MOVED = [
-    ['ptc-rpc', 'tools'], ['skills', 'tools'], ['agent-session', 'agent'], ['agent-prompts', 'agent'], ['agent-trace', 'agent'],
+    ['ptc-rpc', 'tools'], ['agent-session', 'agent'], ['agent-prompts', 'agent'], ['agent-trace', 'agent'],
   ] as const
 
-  describe('5. Shim retirement (W4-D) for the 5 moved flat modules', () => {
+  describe('5. Shim retirement (W4-D) for the 4 surviving moved flat modules', () => {
     for (const [name, dir] of MOVED) {
       test(`src/server/${name}.ts D3=A shim is retired and the canonical module carries the runtime exports`, async () => {
         assert.equal(existsSync(join(REPO_ROOT, 'src/server', `${name}.ts`)), false, `${name}: flat D3=A shim must be deleted after W4-D`)
@@ -1392,7 +1393,7 @@ describe('W2-C runtime/tools and runtime/agent module moves', () => {
   })
 
   describe('6. Scoped W2-C move-ledger entries', () => {
-    test('exactly the 5 runtime/tools + runtime/agent W2 moves, all resolvable and shim-expiring at W4-D', () => {
+    test('exactly the 4 surviving runtime/tools + runtime/agent W2 moves, all resolvable and shim-expiring at W4-D', () => {
       const ledger = loadRepoMoveLedger(REPO_ROOT)
       const mine = ledger.moves.filter(m => m.wave === 'W2' && (m.to.startsWith('src/server/runtime/tools/') || m.to.startsWith('src/server/runtime/agent/')))
       assert.deepEqual(
