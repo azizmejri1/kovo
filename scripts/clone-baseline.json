@@ -107,17 +107,6 @@
       ]
     },
     {
-      "hash": "6b8fac33c13cca6b",
-      "lines": 9,
-      "files": [
-        "src/server/discovery/providers/phase0-recon.ts",
-        "src/server/static-workspace-snapshot.ts"
-      ],
-      "sampleNames": [
-        "isRealPathUnder"
-      ]
-    },
-    {
       "hash": "6d3ee105e378fdd6",
       "lines": 6,
       "files": [
