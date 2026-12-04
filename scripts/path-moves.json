@@ -272,7 +272,7 @@
       "wave": "W2",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "3f30ab850409ec0e178d109935430291575af180eeef67fcbaa8a2fb19d8d839"
+      "astFingerprint": "0fa61a9cec74e1f840a2113320448da8e4e7bc5f55afbd313f2739338666f6bd"
     },
     {
       "from": "src/server/request-admission.ts",
