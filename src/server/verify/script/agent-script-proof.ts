@@ -38,6 +38,7 @@ import {
   VerifyRpcServer,
   verifyScript,
   type VerifyAttemptSession,
+  type VerifyRpcSessionOptions,
   type VerifyReason,
   type VerifyTranscriptRecord,
   type VerifyVerdict,
@@ -140,6 +141,8 @@ export interface AgentScriptProofParams {
   compositeVerifyOptions?: Omit<CompositeVerifyOptions, 'signingKey'>
   /** Explicit opt-in to run Attempt 2 and compare cross-attempt fingerprints (default: false — 1x clean host-signed replay). */
   doubleReplay?: boolean
+  /** Run-scoped tenancy mint ledger: script `ctx.canary.mint({ purpose })` mints land where the transcript adjudicator reads them (session-local when omitted). */
+  hostMintLedger?: VerifyRpcSessionOptions['hostMintLedger']
 }
 
 export type AgentScriptVerifyReason = VerifyReason | RetestFailureReason
@@ -757,6 +760,7 @@ export async function runAgentScriptProof(params: AgentScriptProofParams): Promi
       capabilityVault: vault,
       ...(rpcHostDir ? { hostDir: rpcHostDir } : {}),
       ...(params.canaryBroker ? { canary: params.canaryBroker } : {}),
+      ...(params.hostMintLedger ? { hostMintLedger: params.hostMintLedger } : {}),
       ...(effectiveCompositeVerifyOptions ? { compositeVerifyOptions: effectiveCompositeVerifyOptions } : {}),
     })
     try {

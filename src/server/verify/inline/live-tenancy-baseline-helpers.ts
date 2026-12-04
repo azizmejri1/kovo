@@ -465,6 +465,31 @@ export function hasSecondaryFkWriteSignal(params: {
   return params.hostMintLedger.some(m => m.purpose === 'attacker_mutation' && TENANCY_MUT_CANARY_RE.test(m.canary) && bodyStr.includes(m.canary))
 }
 
+const isReadEx = (ex: TenancyCanaryExchange): boolean => decodeProtocolRequest({
+  origin: ex.origin, method: ex.method, path: ex.path, ...(ex.query ? { query: ex.query } : {}), ...(ex.requestHeaders ? { headers: ex.requestHeaders } : {}),
+}).isReadOperation
+
+/**
+ * Victim-tenant before/after readback pair for `secondary_fk_write` (the kernel's `isVictimReadback` arm): the same
+ * victim persona reads the same concrete target after the victim anchor and before the probe WITHOUT the attacker's
+ * mutation canary, then again after the probe WITH it. Selection only — every binding/veto stays in the kernel oracle.
+ */
+function findVictimReadbackPair(
+  allExchanges: readonly TenancyCanaryExchange[], anchor: TenancyCanaryExchange, probe: TenancyCanaryExchange,
+  victimTenant: string, mutationCanary: string,
+): { beforeRead?: TenancyCanaryExchange; afterRead?: TenancyCanaryExchange } {
+  const probeSeq = probe.seq ?? 0, anchorSeq = anchor.seq ?? 0
+  const isVictimRead = (ex: TenancyCanaryExchange): boolean => ex.actorPersona !== null && isNamedTenant(victimTenant)
+    && norm(ex.actorTenant) === victimTenant && ex.status >= 200 && ex.status < 300 && isReadEx(ex)
+  const before = allExchanges.filter(ex => isVictimRead(ex) && (ex.seq ?? 0) >= anchorSeq && (ex.seq ?? 0) < probeSeq && !exHasToken(ex, mutationCanary, 'res'))
+  const after = allExchanges.filter(ex => isVictimRead(ex) && (ex.seq ?? 0) > probeSeq && exHasToken(ex, mutationCanary, 'res'))
+  for (const b of [...before].reverse()) {
+    const a = after.find(cand => norm(cand.actorPersona) === norm(b.actorPersona) && sameConcretePathAndQuery(b as IntraTenantRbacExchange, cand as IntraTenantRbacExchange))
+    if (a) return { beforeRead: b, afterRead: a }
+  }
+  return {}
+}
+
 /** Resolve host-derived `secondary_fk_write` evidence from a recorded exchange transcript (fail-closed, zero LLM trust). */
 export function resolveSecondaryFkWritePlan(params: {
   readonly allExchanges: readonly TenancyCanaryExchange[]
@@ -515,6 +540,7 @@ export function resolveSecondaryFkWritePlan(params: {
       const a = attReadsAfter.find(cand => norm(cand.actorPersona) === norm(b.actorPersona) && sameConcretePathAndQuery(b as IntraTenantRbacExchange, cand as IntraTenantRbacExchange))
       if (a) { beforeRead = b; afterRead = a; break }
     }
+    if (!beforeRead && anchor) ({ beforeRead, afterRead } = findVictimReadbackPair(allExchanges, anchor, probe, norm(mint.ownerTenant), mutMint.canary))
     const plan: SecondaryFkWritePlan = {
       victimMint: mint, secondaryFkField: field, mutationCanary: mutMint.canary,
       ...(anchor ? { victimSetupExchange: anchor } : {}),
