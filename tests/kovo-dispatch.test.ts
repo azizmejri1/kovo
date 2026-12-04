@@ -14,6 +14,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const SCRIPT = join(REPO_ROOT, 'scripts', 'kovo-dispatch.mjs')
 const DISPATCH_WORKER = join(REPO_ROOT, 'scripts', 'dispatch-worker.mjs')
+const RUN_BATCH = join(REPO_ROOT, 'scripts', 'run-batch.mjs')
 
 type Fn = (...args: any[]) => any
 const mod = (await import(pathToFileURL(SCRIPT).href)) as Record<string, any> & {
@@ -31,6 +32,7 @@ const mod = (await import(pathToFileURL(SCRIPT).href)) as Record<string, any> & 
   buildRunBatchOptions: Fn
 }
 const dw = (await import(pathToFileURL(DISPATCH_WORKER).href)) as Record<string, any>
+const rb = (await import(pathToFileURL(RUN_BATCH).href)) as { runBatch: Fn }
 
 const tmpRoots: string[] = []
 after(() => {
@@ -389,18 +391,43 @@ process.stdin.on('end', () => {
     } as Record<string, string>
   }
 
+  /**
+   * Hermetic pool probe. The real probeLocal() checks `claude` against the test runner's own PATH (not
+   * the fake-claude PATH in `env`; CI runners have no claude -> requires_claude -> exit 69) and reads
+   * live loadavg/MemAvailable (a busy 2-vCPU runner -> pool_saturated). Each probed node instead reports
+   * an idle, claude-capable 8-core / 16 GB box, so placement is deterministic on any host; the real
+   * selectNode + inflight accounting + launch path still run.
+   */
+  const IDLE_NODE = { online: true, load1: 0, load5: 0, nproc: 8, memTotalKb: 16 * 1024 * 1024, memAvailKb: 16 * 1024 * 1024, hasClaude: true, hasDocker: false, hasKvm: false, heavyProcs: null }
+  function dispatch(argv: string[], env: Record<string, string>, cwd: string) {
+    const io = { stdout: '', stderr: '', probes: [] as string[][] }
+    const runBatch = (opts: unknown, deps: Record<string, unknown>) =>
+      rb.runBatch(opts, {
+        ...deps,
+        probePool: async (nodes: Array<Record<string, unknown>>) => {
+          io.probes.push(nodes.map((n) => String(n.name)))
+          return { probedAt: Date.now(), nodes: nodes.map((n) => ({ ...n, ...IDLE_NODE })) }
+        },
+      })
+    return mod
+      .runKovoDispatch(argv, {
+        env,
+        cwd,
+        runBatch,
+        stdout: { write: (c: string) => ((io.stdout += c), true) },
+        stderr: { write: (c: string) => ((io.stderr += c), true) },
+      })
+      .then((code: number) => {
+        assert.deepEqual(io.probes, [['local']], 'placement went through the (hermetic) pool probe exactly once')
+        return { code, ...io }
+      })
+  }
+
   it('fable research seat: placed by the pool, pinned fable, result written to --out', async () => {
     const { root, repo, brief } = makeRepo({ linkScripts: true })
     const env = fakeEnv(root)
     const out = join(root, 'out', 'seat.md')
-    let stdout = ''
-    let stderr = ''
-    const code = await mod.runKovoDispatch(['--stream', 'seat-fable', '--prompt-file', brief, '--model', 'fable', '--mode', 'research', '--out', out, '--pool', 'local'], {
-      env,
-      cwd: repo,
-      stdout: { write: (c: string) => ((stdout += c), true) },
-      stderr: { write: (c: string) => ((stderr += c), true) },
-    })
+    const { code, stdout, stderr } = await dispatch(['--stream', 'seat-fable', '--prompt-file', brief, '--model', 'fable', '--mode', 'research', '--out', out, '--pool', 'local'], env, repo)
     assert.equal(code, 0, `${stdout}\n${stderr}`)
     assert.match(readFileSync(out, 'utf8'), /^REPORT alias=fable brief=\d+/)
     assert.match(stdout, /\[kovo-dispatch\] DONE exit=0 jobs=1 ok=1/)
@@ -412,14 +439,7 @@ process.stdin.on('end', () => {
     const { root, repo, brief } = makeRepo({ linkScripts: true })
     const env = fakeEnv(root, { FAKE_FORCE_MODEL: 'claude-opus-5-5' })
     const out = join(root, 'out', 'seat.md')
-    let stdout = ''
-    let stderr = ''
-    const code = await mod.runKovoDispatch(['--stream', 'seat-x', '--prompt-file', brief, '--model', 'fable', '--mode', 'research', '--out', out, '--pool', 'local'], {
-      env,
-      cwd: repo,
-      stdout: { write: (c: string) => ((stdout += c), true) },
-      stderr: { write: (c: string) => ((stderr += c), true) },
-    })
+    const { code, stdout, stderr } = await dispatch(['--stream', 'seat-x', '--prompt-file', brief, '--model', 'fable', '--mode', 'research', '--out', out, '--pool', 'local'], env, repo)
     assert.equal(code, 42, `${stdout}\n${stderr}`)
     assert.match(stderr, /HANDOFF_IMMEDIATE job=seat-x exit=42/)
     assert.ok(!existsSync(out))
@@ -428,14 +448,7 @@ process.stdin.on('end', () => {
   it('local implement: wt-new worktree at <worktrees>/<stream>, commits land on agents/<stream>', async () => {
     const { root, repo, head, brief } = makeRepo({ linkScripts: true })
     const env = fakeEnv(root)
-    let stdout = ''
-    let stderr = ''
-    const code = await mod.runKovoDispatch(['--stream', 'impl-z', '--prompt-file', brief, '--pool', 'local'], {
-      env,
-      cwd: repo,
-      stdout: { write: (c: string) => ((stdout += c), true) },
-      stderr: { write: (c: string) => ((stderr += c), true) },
-    })
+    const { code, stdout, stderr } = await dispatch(['--stream', 'impl-z', '--prompt-file', brief, '--pool', 'local'], env, repo)
     assert.equal(code, 0, `${stdout}\n${stderr}`)
     const wt = join(root, 'worktrees', 'impl-z')
     assert.ok(existsSync(join(wt, 'feature.txt')))
