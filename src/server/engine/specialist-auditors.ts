@@ -13,11 +13,11 @@ import type { CodeAuditHypothesis, CrownJewelAsset } from './asset-triage.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
 import { HIGH_CONFIDENCE_LEAD_EVIDENCE, LeadMarket, obligationVulnClass, type CodeObservation, type ExecutableLead, type ExecutableLeadInput, type LeadMarketSnapshot, type LeadOracleKind } from './lead-market.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
-import { applyReachabilitySkeptic, reHuntSiblings, runMultiLensHunters, type DomainTopologyManifest, type HunterSessionSummary, type HunterSourceExecutor } from './multi-lens-hunters.ts'
+import { applyReachabilitySkeptic, reHuntSiblings, runMultiLensHunters, type DomainTopologyManifest, type HunterSessionSummary, type HunterSourceExecutor, type MultiLensHuntInput } from './multi-lens-hunters.ts'
 import type { Option7TurnDriver } from './option7-coordinator.ts'
 import { escalateStuckLead, isLeadEligibleForEscalation, type FailedTraceEntry, type ProofSynthesisSubmitVerdict } from './proof-synthesizer.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
-import { SpendController, type SpendControllerTelemetry } from './spend-controller.ts'
+import { SpendController, type SpendControllerTelemetry, type SpendFrontierSnapshot } from './spend-controller.ts'
 import type { WorkflowPlan } from './workflow-synthesizer.ts'
 
 export type SpecialistAuditorId =
@@ -58,6 +58,11 @@ export interface SpecialistAuditorRunInput {
   /** Host-side repo-jailed source executor + offered source tools for the hunters (white-box runs only). */
   readonly executeSourceTool?: HunterSourceExecutor | null
   readonly sourceToolNames?: readonly string[]
+  /**
+   * Streaming sink for reachability-kept leads: the deterministic seeds synchronously during the call (before its first
+   * await), then each hunter lead on the hunter turn that accepted it. The returned aggregate is unchanged by streaming.
+   */
+  readonly onLead?: (lead: ExecutableLeadInput) => void
 }
 
 export interface SpecialistRunSummary {
@@ -264,25 +269,100 @@ function deterministicLeadsForSpecialist(
 
 /**
  * Deterministic specialist seeds (zero LLM) plus, when a turn driver is present, the 5 uncuffed multi-lens hunters.
- * All leads pass the recall-biased reachability skeptic before any live probe turn is spent.
+ * All leads pass the recall-biased reachability skeptic before any live probe turn is spent. With `onLead`, kept leads
+ * stream out as they appear (seeds at call time, hunter leads per turn) so callers verify live while the hunt runs.
  */
 export async function runSpecialistAuditors(input: SpecialistAuditorRunInput): Promise<SpecialistAuditorsResult> {
+  const det = runDeterministicSpecialists(input)
+  const streamKept = (leads: readonly ExecutableLeadInput[]): void => { if (input.onLead) for (const kept of applyReachabilitySkeptic(leads, input.routes).kept) input.onLead(kept) }
+  streamKept(det.leads)
+  const hunt = await runMultiLensHunters({ ...hunterInputOf(input), ...(input.onLead ? { onLead: (lead: ExecutableLeadInput) => streamKept([lead]) } : {}) })
+  const skeptic = applyReachabilitySkeptic([...det.leads, ...hunt.leads], input.routes)
+  return {
+    leads: skeptic.kept, observations: [...det.observations, ...hunt.observations], summaries: det.summaries,
+    hunterSummaries: hunt.summaries, topology: hunt.topology, skepticDropped: skeptic.dropped.length,
+  }
+}
+
+/** The four deterministic specialist seeds (zero LLM, synchronous): the `--no-llm` floor, available at T=0. */
+function runDeterministicSpecialists(input: SpecialistAuditorRunInput): { readonly leads: readonly ExecutableLeadInput[]; readonly observations: readonly CodeObservation[]; readonly summaries: readonly SpecialistRunSummary[] } {
   const perSpec = SPECIALIST_AUDITORS.map(spec => {
     const det = deterministicLeadsForSpecialist(spec, input)
     return { ...det, summary: { specialistId: spec.id, leadsEmitted: det.leads.length, observationsRetained: det.observations.length, llmInvoked: false } satisfies SpecialistRunSummary }
   })
-  const hunt = await runMultiLensHunters({
+  return { leads: perSpec.flatMap(r => r.leads), observations: perSpec.flatMap(r => r.observations), summaries: perSpec.map(r => r.summary) }
+}
+
+function hunterInputOf(input: SpecialistAuditorRunInput): MultiLensHuntInput {
+  return {
     routes: input.routes, principals: input.principals, allowedOrigins: input.allowedOrigins,
     ...(input.obligations ? { obligations: input.obligations } : {}), ...(input.authXRay !== undefined ? { authXRay: input.authXRay } : {}),
     ...(input.codeAuditHypotheses ? { codeAuditHypotheses: input.codeAuditHypotheses } : {}), ...(input.turnDriver ? { turnDriver: input.turnDriver } : {}),
     ...(input.executeSourceTool ? { executeSourceTool: input.executeSourceTool } : {}), ...(input.sourceToolNames ? { sourceToolNames: input.sourceToolNames } : {}),
     ...(input.spendController ? { spendController: input.spendController } : {}), ...(input.signal ? { signal: input.signal } : {}), ...(input.shouldStop ? { shouldStop: input.shouldStop } : {}),
-  })
-  const skeptic = applyReachabilitySkeptic([...perSpec.flatMap(r => r.leads), ...hunt.leads], input.routes)
-  return {
-    leads: skeptic.kept, observations: [...perSpec.flatMap(r => r.observations), ...hunt.observations], summaries: perSpec.map(r => r.summary),
-    hunterSummaries: hunt.summaries, topology: hunt.topology, skepticDropped: skeptic.dropped.length,
   }
+}
+
+/** Live handle on the background hunters streaming into the Lead Market (see `startStreamingHunters`). */
+interface StreamingHunt {
+  /** True until every hunter session has ended (settled, stalled, budget-stopped, or cancelled). */
+  active(): boolean
+  /** Resolves on the next streamed lead admission, hunt completion, cancellation, or run abort. */
+  waitForWork(): Promise<void>
+  /** Wake every waiting drain worker and run the `onWork` hook (lead arrival / halt / abort). */
+  notify(): void
+  /** Hook run on every notify (the drain pass uses it to grow its worker pool as the queue grows). */
+  onWork: () => void
+  /** Stop the hunters at their next turn boundary and await the authoritative specialist + hunter aggregate (idempotent). */
+  cancel(reason: string): Promise<SpecialistAuditorsResult>
+  streamedLeads(): number
+  firstLeadAtMs(): number | null
+}
+
+/**
+ * v11 no-waterfall: run `runSpecialistAuditors` in the background. The deterministic seeds are admitted synchronously
+ * (T=0), and every lead a hunter turn accepts is admitted into the live `LeadMarket` immediately, so focused live
+ * verification (`http_send`, kernel verdicts, proof scripts) runs in parallel with the hunt instead of after it. The
+ * hunters share the run's spend / deadline / host-stop predicates and are cancelled cleanly (turn boundary) when the
+ * sweep finishes or aborts.
+ */
+function startStreamingHunters(
+  specInput: SpecialistAuditorRunInput,
+  admit: (lead: ExecutableLeadInput) => boolean,
+  opts: { readonly now: () => number },
+): StreamingHunt {
+  let done = false, seeding = true, cancelReason: string | null = null, streamed = 0, firstLeadAt: number | null = null
+  let wakers: Array<() => void> = []
+  const startedAt = opts.now()
+  const handle: StreamingHunt = {
+    active: () => !done,
+    waitForWork: () => (done ? Promise.resolve() : new Promise<void>(resolve => { wakers.push(resolve) })),
+    notify: () => { const w = wakers; wakers = []; for (const wake of w) wake(); handle.onWork() },
+    onWork: () => undefined,
+    cancel: reason => { cancelReason ??= reason; return promise },
+    streamedLeads: () => streamed,
+    firstLeadAtMs: () => firstLeadAt,
+  }
+  const onAbort = (): void => handle.notify()
+  specInput.signal?.addEventListener('abort', onAbort, { once: true })
+  const promise: Promise<SpecialistAuditorsResult> = runSpecialistAuditors({
+    ...specInput,
+    shouldStop: () => cancelReason ?? specInput.shouldStop?.() ?? null,
+    onLead: lead => {
+      if (!admit(lead) || seeding) return
+      streamed += 1
+      if (firstLeadAt === null) firstLeadAt = Math.max(0, opts.now() - startedAt)
+      handle.notify()
+    },
+  }).finally(() => {
+    done = true
+    specInput.signal?.removeEventListener('abort', onAbort)
+    handle.notify()
+  })
+  seeding = false // deterministic seeds were admitted synchronously above; later admissions are streamed hunter leads
+  // A hunt failure is rethrown where the sweep awaits `cancel()`; mark it handled so it cannot fire as an unhandled rejection mid-drain.
+  promise.catch(() => undefined)
+  return handle
 }
 
 /**
@@ -423,6 +503,10 @@ export interface LeadMarketSweepResult {
   /** Leads enqueued by the live-feedback sibling re-hunter after confirmations. */
   readonly siblingLeadsEnqueued: number
   readonly closedLoopPasses: number
+  /** Hunter leads admitted into the live market while the hunt was still running (streaming, not waterfall). */
+  readonly hunterLeadsStreamed: number
+  /** Milliseconds from hunt start to the first streamed hunter lead (absent when none streamed). */
+  readonly firstHunterLeadMs?: number
 }
 
 /**
@@ -447,7 +531,7 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
     ...(input.hasReasoningPool !== undefined ? { hasReasoningPool: input.hasReasoningPool } : {}),
   })
   const market = new LeadMarket()
-  const specRes = await runSpecialistAuditors({
+  const specInput: SpecialistAuditorRunInput = {
     routes: input.routes,
     principals: input.principals,
     allowedOrigins: input.allowedOrigins,
@@ -458,10 +542,11 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
     spendController: spend,
     ...(input.signal ? { signal: input.signal } : {}), ...(input.shouldStop ? { shouldStop: input.shouldStop } : {}),
     ...(input.executeSourceTool ? { executeSourceTool: input.executeSourceTool } : {}), ...(input.sourceToolNames ? { sourceToolNames: input.sourceToolNames } : {}),
-  })
-  for (const h of specRes.hunterSummaries) input.onNote?.(`hunter ${h.lensId}: ${h.turns} turn(s), ${h.sourceCalls} source call(s), ${h.leadsEmitted} lead(s), stop=${h.stopReason}`)
-  if (specRes.skepticDropped > 0) input.onNote?.(`reachability skeptic dropped ${specRes.skepticDropped} test-only unreachable lead(s)`)
-  for (const lead of specRes.leads) market.enqueue(lead)
+  }
+  // No waterfall barrier: deterministic seeds land at T=0 and the hunters stream reachability-kept leads into the live
+  // market while the drain below verifies them; the hunters keep cooking in the background.
+  const admit = (lead: ExecutableLeadInput): boolean => { const r = market.enqueue(lead); return r.accepted && !r.deduplicated }
+  const hunt = startStreamingHunters(specInput, admit, { now: input.now ?? Date.now })
   market.seedFromDiscovery({
     routes: input.routes,
     principals: input.principals,
@@ -475,6 +560,8 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
     }
   }
   for (const lead of input.seedLeads ?? []) market.enqueue(lead)
+  /** An active hunt keeps the frontier open: an empty queue is "waiting for streamed leads", never provable exhaustion. */
+  const frontier = (): SpendFrontierSnapshot => { const f = market.frontierState(); return hunt.active() ? { ...f, unresolvedOperations: Math.max(1, f.unresolvedOperations) } : f }
 
   const executedAssets: CrownJewelAsset[] = []
   // Run-wide halt latch: once the turn driver is provably exhausted no worker pops another lead (no zombie empty turns).
@@ -514,6 +601,8 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
   const halt = (reason: string): void => {
     if (haltReason !== null) return
     haltReason = reason
+    void hunt.cancel(reason)
+    hunt.notify()
     spend.noteStop(reason === 'aborted' ? 'aborted' : reason.includes('turn driver') || reason === 'turn_driver_exhausted' ? 'turn_driver_exhausted'
       : reason === 'deadline_reached' || reason === 'request_budget_reached' || reason === 'budget_exhausted' ? reason : 'host_stop', reason)
     input.onNote?.(`lead-market halted: ${reason} (${market.listQueued().length} lead(s) left queued, not refuted)`)
@@ -525,7 +614,6 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
     if (idx >= 0) executedAssets.splice(idx, 1)
   }
   const runDrainPass = async (): Promise<void> => {
-    const concurrency = Math.min(Math.max(1, market.listQueued().length), spend.recommendedConcurrency(market.listQueued().length))
     const worker = async (): Promise<void> => {
       while (true) {
         if (haltReason !== null) return
@@ -536,13 +624,17 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
           input.onNote?.(`lead-market stopped: ${hostStop}`)
           return
         }
-        const stop = spend.evaluateStop(market.frontierState())
+        const stop = spend.evaluateStop(frontier())
         if (stop.shouldStop) {
           input.onNote?.(`lead-market stopped: ${stop.reason}`)
           return
         }
         const lead = market.popNext()
-        if (!lead) return
+        if (!lead) {
+          if (!hunt.active()) return
+          await hunt.waitForWork()
+          continue
+        }
         const asset = market.toFocusedAsset(lead, input.routes, input.principals)
         executedAssets.push(asset); attemptedOperations.add(lead.operationKey)
         try {
@@ -613,41 +705,66 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
         }
       }
     }
-    await Promise.all(Array.from({ length: concurrency }, () => worker()))
+    // Elastic pool: sized from the live queue (`SpendController.recommendedConcurrency`) and grown as hunters stream leads.
+    const running = new Set<Promise<void>>()
+    const grow = (): void => {
+      const queued = market.listQueued().length
+      const target = Math.min(Math.max(1, queued), spend.recommendedConcurrency(queued))
+      while (running.size < target) { const p: Promise<void> = worker().finally(() => { running.delete(p) }); running.add(p) }
+    }
+    hunt.onWork = () => { if (haltReason === null && running.size > 0) grow() }
+    grow()
+    try { while (running.size > 0) await Promise.all([...running]) } finally { hunt.onWork = () => undefined }
   }
 
-  await runDrainPass()
   // Closed loop: while operator budget remains, re-queue deepenable leads plus every still-uncovered live operation.
   // Exits only on budget / deadline / abort / host stop, or a pass that adds zero new work (provable exhaustion).
   let closedLoopPass = 0
-  while (haltReason === null && !input.signal?.aborted && (input.shouldStop?.() ?? null) === null && spend.shouldEnterClosedLoop(market.frontierState())) {
-    let deepened = 0, swept = 0
-    for (const cand of market.listDeepeningCandidates()) if (market.reopenForDeepening(cand.id)) deepened += 1
-    for (const lead of buildUncoveredFrontierLeads(input, attemptedOperations)) {
-      const res = market.enqueue(lead)
-      if (res.accepted && !res.deduplicated) swept += 1
-      else if (res.accepted && res.lead && res.lead.status !== 'queued' && res.lead.status !== 'in_flight') attemptedOperations.add(lead.operationKey!)
+  const runClosedLoop = async (): Promise<void> => {
+    while (haltReason === null && !input.signal?.aborted && (input.shouldStop?.() ?? null) === null && spend.shouldEnterClosedLoop(market.frontierState())) {
+      let deepened = 0, swept = 0
+      for (const cand of market.listDeepeningCandidates()) if (market.reopenForDeepening(cand.id)) deepened += 1
+      for (const lead of buildUncoveredFrontierLeads(input, attemptedOperations)) {
+        const res = market.enqueue(lead)
+        if (res.accepted && !res.deduplicated) swept += 1
+        else if (res.accepted && res.lead && res.lead.status !== 'queued' && res.lead.status !== 'in_flight') attemptedOperations.add(lead.operationKey!)
+      }
+      if (deepened + swept === 0) {
+        spend.noteStop('frontier_provably_empty')
+        input.onNote?.(`lead-market frontier exhausted after ${closedLoopPass} closed-loop pass(es): no uncovered operations or deepenable leads remain`)
+        break
+      }
+      closedLoopPass = spend.noteClosedLoopPass()
+      input.onNote?.(`lead-market closed-loop pass #${closedLoopPass} (${deepened} deepened, ${swept} uncovered operation(s) queued)`)
+      await runDrainPass()
     }
-    if (deepened + swept === 0) {
-      spend.noteStop('frontier_provably_empty')
-      input.onNote?.(`lead-market frontier exhausted after ${closedLoopPass} closed-loop pass(es): no uncovered operations or deepenable leads remain`)
-      break
-    }
-    closedLoopPass = spend.noteClosedLoopPass()
-    input.onNote?.(`lead-market closed-loop pass #${closedLoopPass} (${deepened} deepened, ${swept} uncovered operation(s) queued)`)
-    await runDrainPass()
   }
-  const finalStop = activeStopReason()
-  if (finalStop !== null && haltReason === null) halt(finalStop)
+
+  let huntResult: SpecialistAuditorsResult
+  try {
+    await runDrainPass() // waits on streamed hunter leads until the hunt ends or the run stops
+    await runClosedLoop()
+    const finalStop = activeStopReason()
+    if (finalStop !== null && haltReason === null) halt(finalStop)
+  } finally {
+    // Cancel background hunters cleanly (turn boundary) whether the sweep finished, stopped, or threw.
+    huntResult = await hunt.cancel(haltReason ?? 'lead_market_finished')
+  }
+  const hunterSummaries = huntResult.hunterSummaries
+  for (const h of hunterSummaries) input.onNote?.(`hunter ${h.lensId}: ${h.turns} turn(s), ${h.sourceCalls} source call(s), ${h.leadsEmitted} lead(s), stop=${h.stopReason}${h.streamError ? ` streamError=${h.streamError}` : ''}`)
+  if (hunt.streamedLeads() > 0) input.onNote?.(`hunters streamed ${hunt.streamedLeads()} lead(s) into the live market (first after ${hunt.firstLeadAtMs() ?? 0}ms)`)
+  if (huntResult.skepticDropped > 0) input.onNote?.(`reachability skeptic dropped ${huntResult.skepticDropped} test-only unreachable lead(s)`)
 
   return {
     assets: executedAssets,
     market: market.snapshot(),
     spend: spend.snapshot(market.listQueued().length),
-    specialistSummaries: specRes.summaries,
-    hunterSummaries: specRes.hunterSummaries,
-    topology: specRes.topology,
-    skepticDropped: specRes.skepticDropped,
+    specialistSummaries: huntResult.summaries,
+    hunterSummaries,
+    topology: huntResult.topology,
+    skepticDropped: huntResult.skepticDropped,
+    hunterLeadsStreamed: hunt.streamedLeads(),
+    ...(hunt.firstLeadAtMs() !== null ? { firstHunterLeadMs: hunt.firstLeadAtMs()! } : {}),
     siblingLeadsEnqueued,
     closedLoopPasses: closedLoopPass,
   }

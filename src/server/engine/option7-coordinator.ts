@@ -18,7 +18,7 @@ import { CausalChainAutoCompiler, type BrokerExchangeRecord, type CapabilityNode
 import type { NamedSecret } from '../redact.ts'
 import { ContextForkManager, type ContextMessage } from './context-fork.ts'
 import { compactBranchDeltaMessages } from './branch-compaction.ts'
-import { assistantOutputOf, createTurnEmitter, toTurnEntry, type Option7TurnEntry, type Option7TurnRecord } from './live-transcript-writer.ts'
+import { assistantOutputOf, createTurnEmitter, failedTurnEntry, toTurnEntry, type Option7TurnEntry, type Option7TurnRecord } from './live-transcript-writer.ts'
 import { EvidenceBus, type EvidenceBusStats } from './evidence-bus.ts'
 import { NegativeKnowledgeCache, normalizePathTemplate } from './negative-knowledge.ts'
 import { createBranchSecondPersonaTracker } from './idor-prompt-helpers.ts'
@@ -159,7 +159,7 @@ export interface Option7RunResult {
   readonly browserEndpointsDiscovered: number; readonly circuitBreakerSnapshot: ProviderCircuitRouterSnapshot
   readonly busStats: EvidenceBusStats; readonly turnsExecuted: number; readonly notes: readonly string[]; readonly wave2?: Option7Wave2Stats
   readonly leadMarket?: LeadMarketSnapshot; readonly spendController?: SpendControllerTelemetry; readonly matrixSweep?: MatrixSweepResult
-  readonly hunters?: { readonly summaries: readonly HunterSessionSummary[]; readonly topology: DomainTopologyManifest; readonly skepticDropped: number; readonly siblingLeadsEnqueued: number; readonly closedLoopPasses: number }
+  readonly hunters?: { readonly summaries: readonly HunterSessionSummary[]; readonly topology: DomainTopologyManifest; readonly skepticDropped: number; readonly siblingLeadsEnqueued: number; readonly closedLoopPasses: number; readonly leadsStreamed: number; readonly firstLeadMs?: number }
   readonly world?: MaterializedWorld
 }
 
@@ -221,7 +221,7 @@ class Option7Engine implements Option7ToolContext {
   private readonly mintedValues = new Set<string>(); private readonly hunterAssets = new Map<string, CrownJewelAsset>(); private serviceOriginMap: Record<string, readonly string[]> = {}
   private authXRayState: AuthXRayState = { report: null, brief: '', error: undefined }
   readonly credentialProvenance: CredentialProvenanceStore; private worldResult?: MaterializedWorld; private worldDigest = ''
-  private browserEndpointCount = 0; private exchangeSeq = 0; private capabilitySeq = 0; private callSeq = 0; private worldStateFailed = false
+  private browserEndpointCount = 0; private exchangeSeq = 0; private capabilitySeq = 0; private callSeq = 0; private failedTurns = 0; private worldStateFailed = false
   private readonly emitTurn = createTurnEmitter(() => this.deps.onTurn, note => this.notes.push(note))
 
   constructor(deps: Option7EngineDeps) {
@@ -299,7 +299,7 @@ class Option7Engine implements Option7ToolContext {
           },
         })
         this.leadMarketResult = sweep.market; this.spendResult = sweep.spend
-        this.huntersResult = { summaries: sweep.hunterSummaries, topology: sweep.topology, skepticDropped: sweep.skepticDropped, siblingLeadsEnqueued: sweep.siblingLeadsEnqueued, closedLoopPasses: sweep.closedLoopPasses }
+        this.huntersResult = { summaries: sweep.hunterSummaries, topology: sweep.topology, skepticDropped: sweep.skepticDropped, siblingLeadsEnqueued: sweep.siblingLeadsEnqueued, closedLoopPasses: sweep.closedLoopPasses, leadsStreamed: sweep.hunterLeadsStreamed, ...(sweep.firstHunterLeadMs !== undefined ? { firstLeadMs: sweep.firstHunterLeadMs } : {}) }
         return this.buildResult(sweep.assets.length > 0 ? sweep.assets : assets, browserSnapshot)
       }
       let assetsSucceeded = 0, nextIdx = 0
@@ -501,11 +501,10 @@ class Option7Engine implements Option7ToolContext {
       const branch = this.forks.getBranch(branchId)
       if (!branch || branch.status !== 'active') return
       const messages = this.withLiveWorldState(this.forks.materializeMessages(branchId), 'system', branchId, asset)
-      const actions = this.deps.turnDriver
-        ? await this.deps.turnDriver({ asset, branchId, turn, messages, toolNames: this.activeToolNames })
-        : await this.modelTurn(systemOf(messages), messages)
+      const actions = await this.durableTurn({ assetId: asset.assetId, branchId, turn }, () => this.deps.turnDriver
+        ? this.deps.turnDriver({ asset, branchId, turn, messages, toolNames: this.activeToolNames }) : this.modelTurn(systemOf(messages), messages))
       this.counts.turnsExecuted += 1
-      const assistant = assistantOutputOf(actions), entries: Option7TurnEntry[] = [], base = { assetId: asset.assetId, branchId, turn, turnsExecuted: this.counts.turnsExecuted, entries }
+      const assistant = assistantOutputOf(actions), entries: Option7TurnEntry[] = [], base = { assetId: asset.assetId, branchId, turn, turnsExecuted: this.counts.turnsExecuted + this.failedTurns, entries }
       if (actions.length === 0) { this.emitTurn(base, assistant ?? EMPTY_TURN_NOTE); break }
       let progress = false
       for (const action of actions) {
@@ -740,10 +739,12 @@ class Option7Engine implements Option7ToolContext {
     const confirmedDigest = into === 'user' || branchId === undefined || this.branchDigestVersion.get(branchId) !== this.confirmedEndpoints.version ? this.renderConfirmedDigest(asset) : ''
     return applyLiveWorldStateAndDigest({ messages, into, initialWorldState, liveWorldState, worldStateHeader: WORLD_STATE_HEADER, confirmedDigest })
   }
-  /** Lead-market specialist + proof-synthesizer LLM turns count in `turnsExecuted` and reach `onTurn`, so turnsUsed > 0 => durable transcript turns > 0. */
+  /** A driver throw (every provider failed) may already be billed: persist a `turn_error` row, then rethrow (turnsUsed > 0 => durable turns > 0). */
+  private async durableTurn(at: { assetId: string; branchId: string; turn: number }, run: () => Promise<readonly InvestigatorAction[]>): Promise<readonly InvestigatorAction[]> { try { return await run() } catch (err) { this.emitTurn({ ...at, turnsExecuted: this.counts.turnsExecuted + ++this.failedTurns, entries: [failedTurnEntry(`call_${++this.callSeq}`, err)] }, undefined); throw err } }
+  /** Lead-market hunter / specialist / proof-synthesizer LLM turns count in `turnsExecuted` and reach `onTurn`, so turnsUsed > 0 => durable transcript turns > 0. */
   private recordedLeadMarketDriver(driver: Option7TurnDriver): Option7TurnDriver {
     return async req => {
-      const actions = await driver({ ...req, messages: this.withLiveWorldState(req.messages, 'user', req.branchId, req.asset) }), turnsExecuted = ++this.counts.turnsExecuted, entries = actions.map(a => { const { tool, callId, ...args } = a as { tool: string; callId?: string } & Record<string, unknown>; return toTurnEntry(callId ?? `call_${++this.callSeq}`, tool, args, req.toolNames.includes(tool) ? LEAD_MARKET_TURN_RESULT : leadMarketNotOfferedResult(tool)) })
+      const actions = await this.durableTurn({ assetId: req.asset.assetId, branchId: req.branchId, turn: req.turn }, () => driver({ ...req, messages: this.withLiveWorldState(req.messages, 'user', req.branchId, req.asset) })), turnsExecuted = ++this.counts.turnsExecuted + this.failedTurns, entries = actions.map(a => { const { tool, callId, ...args } = a as { tool: string; callId?: string } & Record<string, unknown>; return toTurnEntry(callId ?? `call_${++this.callSeq}`, tool, args, req.toolNames.includes(tool) ? LEAD_MARKET_TURN_RESULT : leadMarketNotOfferedResult(tool)) })
       this.emitTurn({ assetId: req.asset.assetId, branchId: req.branchId, turn: req.turn, turnsExecuted, entries }, assistantOutputOf(actions) ?? EMPTY_TURN_NOTE); return actions
     }
   }
