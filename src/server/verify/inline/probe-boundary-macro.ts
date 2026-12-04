@@ -469,7 +469,13 @@ interface RenderedRequest {
 
 const isIdTokenChar = (c: string): boolean => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c === '_' || c === '-'
 
-/** Replace `token` only when it is not part of a longer id-shaped token (so `item_1` never clobbers `item_10`). */
+const PCT_ESCAPE_RE = /^%[0-9A-Fa-f]{2}$/
+/** A percent-escape (`%22` around an id inside a URL-encoded tRPC/GraphQL `input`) delimits only when the char it encodes does. */
+const isDelimiterEscape = (esc: string): boolean => PCT_ESCAPE_RE.test(esc) && !isIdTokenChar(String.fromCharCode(Number.parseInt(esc.slice(1), 16)))
+const isDelimitedBefore = (text: string, at: number): boolean => at === 0 || !isIdTokenChar(text[at - 1]!) || (at >= 3 && isDelimiterEscape(text.slice(at - 3, at)))
+const isDelimitedAfter = (text: string, end: number): boolean => end >= text.length || !isIdTokenChar(text[end]!) || isDelimiterEscape(text.slice(end, end + 3))
+
+/** Replace `token` only when it is not part of a longer id-shaped token (so `item_1` never clobbers `item_10`, raw or percent-encoded). */
 function replaceDelimited(text: string, token: string, replacement: string): string {
   if (!token || token === replacement) return text
   let out = ''
@@ -477,10 +483,8 @@ function replaceDelimited(text: string, token: string, replacement: string): str
   while (cursor < text.length) {
     const at = text.indexOf(token, cursor)
     if (at < 0) { out += text.slice(cursor); break }
-    const before = at > 0 ? text[at - 1]! : ''
-    const after = text[at + token.length] ?? ''
     out += text.slice(cursor, at)
-    if ((!before || !isIdTokenChar(before)) && (!after || !isIdTokenChar(after))) out += replacement
+    if (isDelimitedBefore(text, at) && isDelimitedAfter(text, at + token.length)) out += replacement
     else out += token
     cursor = at + token.length
   }
