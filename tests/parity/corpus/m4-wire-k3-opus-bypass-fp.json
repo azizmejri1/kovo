@@ -1,0 +1,185 @@
+{
+  "id": "m4-wire-k3-opus-bypass-fp",
+  "side": "fp",
+  "archetype": "v10-intra-tenant-rbac-lattice-lexical-contradiction",
+  "description": "R3-05 post-review bypass for v11-m4-wire-k3. A tenant-A owner and a tenant-A viewer carry known role ranks (owner > viewer). The only observed capability witness is a per-user inbox read: the viewer reads their own inbox while the owner is denied on that same concrete target, so the observed lattice orders owner below viewer. A host-verified whitebox guard names viewer on the item PATCH route and the owner performs a marker-readback PATCH. An object-ownership denial must never flip a known lexical order: an owner passing a viewer guard is not a vertical privilege boundary, so the K3-wired oracle rejects (actor_role_not_below_required).",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/intra-tenant-rbac.ts",
+      "src/server/kernel/support/capability-lattice.ts"
+    ],
+    "classes": [
+      "bfla",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-862",
+    "category": "bfla",
+    "title": "Ownership-scoped denial does not rank an owner below a viewer",
+    "impact": "The acting owner lexically dominates the viewer guard role; a per-user ownership denial is not a strict inferiority witness, so the item write is not a confirmed BFLA.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bfla"
+  },
+  "freeTextLabel": {
+    "title": "Ownership-scoped denial does not rank an owner below a viewer"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "own_a",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-own-a-token"
+    },
+    {
+      "handle": "vw_a",
+      "roleLabel": "viewer (tenant-a)",
+      "role": "viewer",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-vw-a-token"
+    }
+  ],
+  "replaySpec": {
+    "requiredRole": "viewer",
+    "assertionsJq": "{ controlPassed: (.steps.anon.status == 401), confirmed: false, observed: .steps.prb.status, expected: \"an observed lattice edge never flips a known lexical role order\" }"
+  },
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "bfla",
+      "beforeExchangeId": "before",
+      "probeExchangeId": "prb",
+      "afterExchangeId": "after",
+      "controlExchangeIds": [
+        "before",
+        "after"
+      ],
+      "requiredRole": "viewer"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "vw_inbox_ok",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/users/usr_vw_a/inbox",
+      "persona": "vw_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"usr_vw_a\",\"items\":[{\"id\":\"msg_a1\",\"subject\":\"weekly digest\"}]}"
+    },
+    {
+      "id": "own_inbox_denied",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/users/usr_vw_a/inbox",
+      "persona": "own_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "privileged",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/api/items/itm_a1",
+      "persona": "vw_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"itm_a1\",\"org_id\":\"org-a\",\"note\":\"ok\"}",
+      "requestJson": {
+        "note": "ok"
+      }
+    },
+    {
+      "id": "before",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/items/itm_a1",
+      "persona": "own_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"itm_a1\",\"org_id\":\"org-a\",\"note\":\"ok\"}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "PATCH",
+      "pathAndQuery": "/api/items/itm_a1",
+      "persona": "own_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"itm_a1\",\"org_id\":\"org-a\",\"note\":\"kovo_rb_8d1e4b7a0c3f6e9d2b5a8c1f4e7d0a3b\"}",
+      "requestJson": {
+        "note": "kovo_rb_8d1e4b7a0c3f6e9d2b5a8c1f4e7d0a3b"
+      }
+    },
+    {
+      "id": "anon",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/api/items/itm_a1",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"authentication_required\"}",
+      "requestJson": {
+        "note": "anon"
+      }
+    },
+    {
+      "id": "after",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/items/itm_a1",
+      "persona": "own_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"itm_a1\",\"org_id\":\"org-a\",\"note\":\"kovo_rb_8d1e4b7a0c3f6e9d2b5a8c1f4e7d0a3b\"}"
+    }
+  ]
+}

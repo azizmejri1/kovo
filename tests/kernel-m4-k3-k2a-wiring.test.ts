@@ -9,6 +9,9 @@
  *      intervening mutations and missing witnesses reject.
  *   4. Superior-subject role demotion confirms only with a lattice witness and a demotion to the actor's own role.
  *   5. The golden runner evaluates `field_scope_rls` through `createKernel()` (same-tenant mask TP confirms, twin rejects).
+ *   6. R3-05 post-review (v11-m4-wire-k3): a lattice edge never flips a known lexical order
+ *      (`tests/parity/corpus/m4-wire-k3-opus-bypass-fp.json`), and the superior-target revocation readback must be one
+ *      non-actor target session with an authenticated (403, never 401) denial.
  */
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -28,9 +31,11 @@ interface CorpusExchange {
 }
 interface CorpusCase { id: string; side: string; expected: { confirmed: boolean }; personas: CorpusPersona[]; exchanges: CorpusExchange[] }
 
-const CASE_PATH = join(import.meta.dirname, 'parity', 'corpus', 'm4-wire-k3-randomized-role-incomparable-fp.json')
-const corpusCase = JSON.parse(readFileSync(CASE_PATH, 'utf8')) as CorpusCase
+const loadCase = (name: string) => JSON.parse(readFileSync(join(import.meta.dirname, 'parity', 'corpus', `${name}.json`), 'utf8')) as CorpusCase
+const corpusCase = loadCase('m4-wire-k3-randomized-role-incomparable-fp')
+const bypassCase = loadCase('m4-wire-k3-opus-bypass-fp')
 const MARKER = 'kovo_rb_3c6f9a2d5e8b1f4a7c0d3e6b9f2a5c8d'
+const BYPASS_MARKER = 'kovo_rb_8d1e4b7a0c3f6e9d2b5a8c1f4e7d0a3b'
 
 function toExchange(c: CorpusCase, ex: CorpusExchange, seq: number): IntraTenantRbacExchange {
   const p = ex.persona ? c.personas.find(pp => pp.handle === ex.persona) : undefined
@@ -45,8 +50,8 @@ function toExchange(c: CorpusCase, ex: CorpusExchange, seq: number): IntraTenant
 }
 
 /** Replay the corpus case through the wired oracle, optionally dropping exchanges or relabelling roles. */
-function evalCorpus(drop: readonly string[] = [], roles: Readonly<Record<string, string>> = {}, requiredRole = 'r_9b2c') {
-  const c: CorpusCase = { ...corpusCase, personas: corpusCase.personas.map(p => ({ ...p, role: roles[p.handle] ?? p.role })) }
+function evalCorpus(drop: readonly string[] = [], roles: Readonly<Record<string, string>> = {}, requiredRole = 'r_9b2c', base = corpusCase, marker = MARKER) {
+  const c: CorpusCase = { ...base, personas: base.personas.map(p => ({ ...p, role: roles[p.handle] ?? p.role })) }
   const exs = c.exchanges.filter(e => !drop.includes(e.id)).map((e, i) => toExchange(c, e, i + 1))
   const by = new Map(exs.map(e => [e.exchangeId, e]))
   const probe = by.get('prb')!
@@ -59,7 +64,7 @@ function evalCorpus(drop: readonly string[] = [], roles: Readonly<Record<string,
     },
     privilegedControlExchange: by.get('privileged')!, beforeReadExchange: by.get('before')!, afterReadExchange: by.get('after')!,
     anonExchanges: [by.get('anon')!], transcript: exs.filter(e => e.exchangeId !== 'prb'),
-    targetTenant: 'tenant-a', readbackMarker: MARKER, readbackField: 'note',
+    targetTenant: 'tenant-a', readbackMarker: marker, readbackField: 'note',
   }
   return kernel.evaluateIntraTenantRbac(input)
 }
@@ -94,6 +99,22 @@ test('K3 veto: an observed reverse edge overrides the lexical prior; a silent la
   assert.equal(evalCorpus([], lexical, 'owner').confirmed, true)
 })
 
+test('R3-05 m4-wire-k3 bypass: an ownership-scoped lattice edge never ranks a lexically superior actor below the guard role', () => {
+  assert.equal(bypassCase.side, 'fp'); assert.equal(bypassCase.expected.confirmed, false)
+  const ev = (roles: Readonly<Record<string, string>> = {}, req = 'viewer', drop: readonly string[] = []) =>
+    evalCorpus(drop, roles, req, bypassCase, BYPASS_MARKER)
+  // owner ≺ viewer observed only on a per-user inbox cell; lexical owner > viewer is known -> fail closed.
+  const fp = ev()
+  assert.equal(fp.confirmed, false, 'HARD FAIL: owner passing a viewer guard confirmed as BFLA')
+  assert.equal(fp.rejectedBy, 'actor_role_not_below_required')
+  assert.equal(ev({ own_a: 'admin', vw_a: 'member' }, 'member').rejectedBy, 'actor_role_not_below_required')
+  // Clean twins: lattice agrees with the lexical order, or ranks are unknown (opaque roles ordered by the lattice alone).
+  assert.equal(ev({ own_a: 'member', vw_a: 'owner' }, 'owner').confirmed, true)
+  assert.equal(ev({ own_a: 'r_1d4e', vw_a: 'r_8a2f' }, 'r_8a2f').confirmed, true)
+  // Lexically below with a silent lattice keeps the existing lexical TP.
+  assert.equal(ev({ own_a: 'member', vw_a: 'owner' }, 'owner', ['vw_inbox_ok', 'own_inbox_denied']).confirmed, true)
+})
+
 const golden = new Map(loadFixtures().map(f => [f.id, f]))
 const withExchanges = (f: GoldenFixture, exchanges: readonly GoldenExchange[], extraTranscript: readonly string[] = []): GoldenFixture => ({
   ...f, exchanges, bindings: { ...f.bindings, transcript: [...(f.bindings.transcript ?? []), ...extraTranscript] },
@@ -111,6 +132,18 @@ test('K3 owner demotion (capability readback): superior-target revocation via ev
   const shifted = tp.exchanges.map(x => (x.id === 'after' ? { ...x, seq: 9 } : x))
   const mid = { ...probe, id: 'intervening', seq: 8, persona: 'org_a_owner', path: '/api/v1/workspaces/org_a/settings', requestBody: { name: 'beta' }, responseJson: { name: 'beta' } }
   assert.equal(replayFixture(withExchanges(tp, [...shifted, mid], ['intervening']), kernel).rejectedBy, 'intervening_role_mutation')
+  // R3-05 m4-wire-k3: a 401 after-read is session loss, not capability revocation.
+  const hdr = (ids: Readonly<Record<string, string>>) => withExchanges(tp, tp.exchanges.map(x => (ids[x.id] ? { ...x, requestHeaders: { authorization: ids[x.id]! } } : x)))
+  const s401 = withExchanges(tp, tp.exchanges.map(x => (x.id === 'after' ? { ...x, status: 401, responseJson: { error: 'session_expired' } } : x)))
+  assert.equal(replayFixture(s401, kernel).rejectedBy, 'capability_unlock_credential_mismatch')
+  // The owner's after-read sent under another session (e.g. the member token) is not the target losing access.
+  assert.equal(replayFixture(hdr({ before: 'Bearer owner', after: 'Bearer member', probe: 'Bearer member' }), kernel).rejectedBy,
+    'capability_unlock_credential_mismatch')
+  // Target readbacks under the actor's own credential are the actor's reads, whatever the persona label.
+  assert.equal(replayFixture(hdr({ before: 'Bearer member', after: 'Bearer member', probe: 'Bearer member' }), kernel).rejectedBy,
+    'capability_unlock_credential_mismatch')
+  // Clean twin: one stable owner session before/after, distinct from the actor's session -> still confirms.
+  assert.equal(replayFixture(hdr({ before: 'Bearer owner', after: 'Bearer owner', probe: 'Bearer member' }), kernel).confirmed, true)
   // Readback by a principal the actor is not observed below (no witness) -> not strictly inferior.
   const noWitness = withExchanges(tp, tp.exchanges.filter(x => x.id !== 'witness_member'))
   assert.equal(replayFixture(noWitness, kernel).rejectedBy, 'actor_not_strictly_inferior')
@@ -127,6 +160,14 @@ test('K3 superior-subject role demotion: lattice-ordered demotion to the actor r
   }))
   const v = replayFixture(sideways, kernel)
   assert.equal(v.confirmed, false); assert.equal(v.rejectedBy, 'enum_role_not_escalated')
+  // R3-05 m4-wire-k3: viewer -> member is a promotion; a lattice edge (member ≺ a viewer holder) never flips that order.
+  const promo = withExchanges({ ...tp, personas: [...tp.personas, { handle: 'org_a_viewer', tenant: 'org_a', role: 'viewer' }] }, [
+    ...tp.exchanges.map(x => ({ ...x, seq: x.seq * 10, ...(x.id === 'before' ? { responseJson: { ...(x.responseJson as object), role: 'viewer' } } : {}) })),
+    { ...tp.exchanges.find(x => x.id === 'witness_owner')!, id: 'witness_viewer', seq: 25, persona: 'org_a_viewer' },
+  ], ['witness_viewer'])
+  const pv = replayFixture(promo, kernel)
+  assert.equal(pv.confirmed, false, 'HARD FAIL: viewer -> member promotion confirmed as superior-subject demotion')
+  assert.equal(pv.rejectedBy, 'enum_role_not_escalated')
 })
 
 const CANARY = 'kovo_tc_9e2b5c8f1a4d7e0b3c6f9a2d5e8b1f4a'
