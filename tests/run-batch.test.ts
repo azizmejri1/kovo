@@ -19,6 +19,7 @@ interface Job { name: string; state: string; exit: number | null; endedAt?: numb
 interface BatchOpts {
   jobs: Array<{ name: string; cmd: string; cwd?: string }>
   maxParallel: number
+  pool?: string
   failFast: boolean
   keepRunning: boolean
   logDir?: string
@@ -26,7 +27,7 @@ interface BatchOpts {
   jobTimeoutSec?: number
 }
 interface BatchModule {
-  parseArgs(argv: string[], deps?: { readFile?: (p: string) => string }): BatchOpts
+  parseArgs(argv: string[], deps?: { readFile?: (p: string) => string; env?: NodeJS.ProcessEnv }): BatchOpts
   batchExitCode(jobs: Job[]): number
   statusLine(text: string): string
   runBatch(
@@ -48,9 +49,15 @@ function tmp(prefix = 'kovo-run-batch-'): string {
   return d
 }
 
-function runCli(args: string[], logDir = tmp()) {
+/**
+ * CLI runs stay hermetic and fast: KOVO_POOL_OFF=1 keeps the default pool mode off so no test waits on
+ * an SSH ConnectTimeout to an unreachable pool node (pool placement is covered in pool-scheduler.test.ts).
+ */
+const CLI_ENV = { ...process.env, KOVO_POOL_OFF: '1' }
+
+function runCli(args: string[], logDir = tmp(), env: NodeJS.ProcessEnv = CLI_ENV) {
   const started = Date.now()
-  const r = spawnSync(process.execPath, [SCRIPT, '--log-dir', logDir, ...args], { encoding: 'utf8', timeout: 30_000 })
+  const r = spawnSync(process.execPath, [SCRIPT, '--log-dir', logDir, ...args], { encoding: 'utf8', timeout: 30_000, env })
   return { ...r, logDir, ms: Date.now() - started }
 }
 
@@ -95,6 +102,30 @@ describe('run-batch: argument parsing', () => {
     const o = mod.parseArgs(['--job', 'a=x', '--on-job-done', 'echo "$JOB_NAME"', '--job-timeout-sec=90'])
     assert.equal(o.onJobDone, 'echo "$JOB_NAME"')
     assert.equal(o.jobTimeoutSec, 90)
+  })
+
+  it('pool default: off under --max-parallel, CI, or KOVO_POOL_OFF=1; explicit --pool always wins', () => {
+    const pool = (argv: string[], env: NodeJS.ProcessEnv = {}) => mod.parseArgs(['--job', 'a=x', ...argv], { env }).pool
+    assert.equal(pool([]), 'auto')
+    assert.equal(pool([], { CI: 'false', KOVO_POOL_OFF: '0' }), 'auto')
+    assert.equal(pool(['--max-parallel', '2']), 'off')
+    for (const env of [{ CI: 'true' }, { CI: '1' }, { KOVO_POOL_OFF: '1' }]) {
+      assert.equal(pool([], env), 'off', JSON.stringify(env))
+      assert.equal(pool(['--pool', 'auto'], env), 'auto', JSON.stringify(env))
+      assert.equal(pool(['--pool', 'local', '--max-parallel', '2'], env), 'local', JSON.stringify(env))
+    }
+  })
+
+  it('CLI under CI=true never touches the pool unless --pool is explicit', () => {
+    // A malformed pool config fails fast (exit 2) only when the pool is consulted, so it proves
+    // CI=true skips the pool entirely while an explicit --pool auto still routes through it.
+    const env = { ...process.env, CI: 'true', KOVO_POOL_OFF: '', KOVO_COMPUTE_POOL: '{not json' }
+    const off = runCli(['--job', 'a=true'], tmp(), env)
+    assert.equal(off.status, 0, off.stderr)
+    assert.doesNotMatch(off.stdout, / pool=/)
+    const auto = runCli(['--pool', 'auto', '--job', 'a=true'], tmp(), env)
+    assert.equal(auto.status, 2, auto.stdout)
+    assert.match(auto.stderr, /KOVO_COMPUTE_POOL: invalid JSON/)
   })
 
   it('exit-code policy: first failure wins; 42 only when no other failure; 0 when all ok', () => {
@@ -201,7 +232,7 @@ describe('run-batch: execution', () => {
   it('SIGTERM kills every job process group and still prints the table', async () => {
     const logDir = tmp()
     const marker = join(tmp(), 'pids')
-    const child = spawn(process.execPath, [SCRIPT, '--log-dir', logDir, '--job', `a=echo $$ >> ${marker}; sleep 20`, '--job', `b=echo $$ >> ${marker}; sleep 20`], { stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(process.execPath, [SCRIPT, '--log-dir', logDir, '--job', `a=echo $$ >> ${marker}; sleep 20`, '--job', `b=echo $$ >> ${marker}; sleep 20`], { stdio: ['ignore', 'pipe', 'pipe'], env: CLI_ENV })
     let out = ''
     child.stdout.setEncoding('utf8').on('data', (d: string) => { out += d })
     const deadline = Date.now() + 5000
@@ -219,7 +250,7 @@ describe('run-batch: execution', () => {
 /** Spawn the CLI asynchronously and timestamp every stderr chunk (to prove streaming, not end-of-batch). */
 function runCliAsync(args: string[], logDir = tmp()) {
   const started = Date.now()
-  const child = spawn(process.execPath, [SCRIPT, '--log-dir', logDir, ...args], { stdio: ['ignore', 'pipe', 'pipe'] })
+  const child = spawn(process.execPath, [SCRIPT, '--log-dir', logDir, ...args], { stdio: ['ignore', 'pipe', 'pipe'], env: CLI_ENV })
   let stdout = ''
   let stderr = ''
   const stderrAt: Array<{ ms: number; text: string }> = []

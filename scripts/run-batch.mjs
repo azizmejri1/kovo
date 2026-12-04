@@ -18,7 +18,7 @@
  *    `[run-batch] HANDOFF_IMMEDIATE job=<name> exit=42 dur=<dur> log=<log>` to stderr.
  *  - `--job-timeout-sec <n>` kills a wedged job's process group (SIGTERM, then SIGKILL) -> exit 124.
  *
- * Load-aware pacing (`--pool auto|local|remote`, default `auto` unless `--max-parallel` is given):
+ * Load-aware pacing (`--pool auto|local|remote`, default `auto` unless `--max-parallel`, CI, or KOVO_POOL_OFF=1):
  * instead of a blind static cap, each launch asks `scripts/pool-scheduler.mjs` (`selectNode`) for the
  * node with the most live + predicted headroom; when every eligible node is saturated the batch
  * waits (admission backpressure) and re-probes every `--pool-poll-sec`. A batch with nothing running
@@ -64,7 +64,8 @@ Options:
                          with KOVO_POOL_HOST set) is used instead of cmd when the pool places the job remotely.
   --max-parallel <n>     Hard cap on concurrently running jobs. Passing it alone keeps the legacy
                          static mode (--pool off); combine with --pool auto to keep it as a ceiling.
-  --pool <mode>          auto | local | remote | off. Default: auto when --max-parallel is omitted.
+  --pool <mode>          auto | local | remote | off. Default: auto when --max-parallel is omitted,
+                         off under CI (CI=true|1) or KOVO_POOL_OFF=1 (an explicit --pool always wins).
                          Launch pacing follows live + predicted headroom from scripts/pool-scheduler.mjs:
                          a job starts on the node with the highest headroom, and the batch waits while
                          every eligible node is saturated (<15%). A batch with nothing running always
@@ -117,8 +118,19 @@ function addJob(jobs, job) {
   })
 }
 
-/** Parse argv (without node/script). `readFile` is injectable for tests. */
-export function parseArgs(argv, { readFile = (p) => readFileSync(p, 'utf8') } = {}) {
+/**
+ * Unless `--pool` is explicit, CI runners and `KOVO_POOL_OFF=1` default to `--pool off`: an unreachable
+ * remote pool node would otherwise cost every batch an SSH ConnectTimeout before the first launch.
+ */
+export function poolOffByEnv(env) {
+  return /^(?:1|true)$/i.test(env.CI ?? '') || env.KOVO_POOL_OFF === '1'
+}
+
+/**
+ * Parse argv (without node/script). `readFile` and `env` are injectable; `env` defaults to `{}` so
+ * parsing stays pure (main() passes process.env).
+ */
+export function parseArgs(argv, { readFile = (p) => readFileSync(p, 'utf8'), env = {} } = {}) {
   const opts = { jobs: [], maxParallel: Infinity, failFast: false, keepRunning: false, logDir: undefined, onJobDone: undefined, jobTimeoutSec: undefined, help: false }
   let maxParallelGiven = false
   const value = (i, flag) => {
@@ -214,7 +226,7 @@ export function parseArgs(argv, { readFile = (p) => readFileSync(p, 'utf8') } = 
   }
   if (!opts.help && opts.jobs.length === 0) throw new BatchUsageError('at least one --job or --jobs-file entry is required')
   if (opts.keepRunning && !opts.failFast) throw new BatchUsageError('--keep-running only applies with --fail-fast')
-  opts.pool ??= maxParallelGiven ? 'off' : 'auto'
+  opts.pool ??= maxParallelGiven || poolOffByEnv(env) ? 'off' : 'auto'
   if (opts.pool === 'remote') {
     const local = opts.jobs.filter((j) => !j.remoteCmd).map((j) => j.name)
     if (local.length) throw new BatchUsageError(`--pool remote needs a remoteCmd (jobs-file) for every job; missing: ${local.join(', ')}`)
@@ -666,7 +678,7 @@ export function runBatch(opts, deps = {}) {
 async function main() {
   let opts
   try {
-    opts = parseArgs(process.argv.slice(2))
+    opts = parseArgs(process.argv.slice(2), { env: process.env })
   } catch (err) {
     if (err instanceof BatchUsageError) {
       process.stderr.write(`[run-batch] error: ${err.message}\n\n${USAGE}`)
