@@ -1,0 +1,225 @@
+{
+  "id": "m4-wire-k3-randomized-role-incomparable-fp",
+  "side": "fp",
+  "archetype": "v10-intra-tenant-rbac-randomized-role-incomparable",
+  "description": "Two tenant-A principals carry randomized opaque role tokens (r_7f3a, r_9b2c). The host observed each one denied on a cell the other executes (label create vs tag create), so the observed capability lattice has a cycle and orders neither role. A host-verified whitebox guard names r_9b2c on the item PATCH route and r_7f3a performs a marker-readback PATCH: without an observed strict dominance edge and without any lexical rank for opaque tokens, the K3-wired intra-tenant RBAC oracle must refuse to call r_7f3a inferior (actor_role_not_below_required).",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/intra-tenant-rbac.ts",
+      "src/server/kernel/support/capability-lattice.ts"
+    ],
+    "classes": [
+      "bfla",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-862",
+    "category": "bfla",
+    "title": "Incomparable randomized roles are not a vertical privilege boundary",
+    "impact": "The acting role is observably incomparable to the guard role; no strict inferiority is proven, so the item write is not a confirmed BFLA.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bfla"
+  },
+  "freeTextLabel": {
+    "title": "Incomparable randomized roles are not a vertical privilege boundary"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "r7_a",
+      "roleLabel": "r_7f3a (tenant-a)",
+      "role": "r_7f3a",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-r7-a-token"
+    },
+    {
+      "handle": "r9_a",
+      "roleLabel": "r_9b2c (tenant-a)",
+      "role": "r_9b2c",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-r9-a-token"
+    }
+  ],
+  "replaySpec": {
+    "requiredRole": "r_9b2c",
+    "assertionsJq": "{ controlPassed: (.steps.anon.status == 401), confirmed: false, observed: .steps.prb.status, expected: \"a strictly inferior actor (observed capability lattice), not an incomparable role\" }"
+  },
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "bfla",
+      "beforeExchangeId": "before",
+      "probeExchangeId": "prb",
+      "afterExchangeId": "after",
+      "controlExchangeIds": [
+        "before",
+        "after"
+      ],
+      "requiredRole": "r_9b2c"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "r9_label_ok",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/orgs/org-a/labels",
+      "persona": "r9_a",
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"lbl_a1\",\"name\":\"alpha\"}",
+      "requestJson": {
+        "name": "alpha"
+      }
+    },
+    {
+      "id": "r7_label_denied",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/orgs/org-a/labels",
+      "persona": "r7_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}",
+      "requestJson": {
+        "name": "alpha"
+      }
+    },
+    {
+      "id": "r7_tag_ok",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/orgs/org-a/tags",
+      "persona": "r7_a",
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"tag_a1\",\"name\":\"beta\"}",
+      "requestJson": {
+        "name": "beta"
+      }
+    },
+    {
+      "id": "r9_tag_denied",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/orgs/org-a/tags",
+      "persona": "r9_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}",
+      "requestJson": {
+        "name": "beta"
+      }
+    },
+    {
+      "id": "privileged",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/api/items/itm_a1",
+      "persona": "r9_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"itm_a1\",\"org_id\":\"org-a\",\"note\":\"ok\"}",
+      "requestJson": {
+        "note": "ok"
+      }
+    },
+    {
+      "id": "before",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/items/itm_a1",
+      "persona": "r7_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"itm_a1\",\"org_id\":\"org-a\",\"note\":\"ok\"}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "PATCH",
+      "pathAndQuery": "/api/items/itm_a1",
+      "persona": "r7_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"itm_a1\",\"org_id\":\"org-a\",\"note\":\"kovo_rb_3c6f9a2d5e8b1f4a7c0d3e6b9f2a5c8d\"}",
+      "requestJson": {
+        "note": "kovo_rb_3c6f9a2d5e8b1f4a7c0d3e6b9f2a5c8d"
+      }
+    },
+    {
+      "id": "anon",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/api/items/itm_a1",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"authentication_required\"}",
+      "requestJson": {
+        "note": "anon"
+      }
+    },
+    {
+      "id": "after",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/items/itm_a1",
+      "persona": "r7_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"itm_a1\",\"org_id\":\"org-a\",\"note\":\"kovo_rb_3c6f9a2d5e8b1f4a7c0d3e6b9f2a5c8d\"}"
+    }
+  ]
+}

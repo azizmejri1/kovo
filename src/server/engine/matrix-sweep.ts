@@ -73,8 +73,11 @@ const SHARE_ONLY_RE = /(?:share|unshare|grant|invite|publish|unpublish|makepubli
 const LEADING_METHOD_RE = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\/.*)$/i
 const TEMPLATE_PARAM_RE = /(?::[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\}|\[[A-Za-z_][A-Za-z0-9_]*\])/
 const TENANT_FIELD_KEYS: ReadonlySet<string> = new Set(['tenant', 'tenantid', 'org', 'orgid', 'organizationid', 'workspaceid'])
-const ROLE_RANK: Readonly<Record<string, number>> = { superadmin: 5, owner: 4, admin: 3, manager: 2, editor: 2, billing: 2, member: 1, user: 1, viewer: 0, readonly: 0, guest: 0, anon: -1 }
-const CANONICAL_ROLE_TOKENS: readonly string[] = ['superadmin', 'owner', 'admin', 'manager', 'editor', 'billing', 'member', 'user', 'viewer', 'readonly', 'guest', 'anon', 'anonymous']
+/** V11-M4: the planner's only role order (no numeric ROLE_RANK); anon/opaque roles rank -1, never 1. Kernel orders opaque roles by lattice. */
+const ROLE_TIERS: readonly (readonly string[])[] = [
+  ['superadmin'], ['owner'], ['admin'], ['manager', 'editor', 'billing'], ['member', 'user'], ['viewer', 'readonly', 'guest'],
+]
+const CANONICAL_ROLE_TOKENS: readonly string[] = [...ROLE_TIERS.flat(), 'anon', 'anonymous']
 const DEFAULT_MAX_SLOTS = 60, DEFAULT_SLOT_TIMEOUT_MS = 4_000, DEFAULT_MAX_SWEEP_DURATION_MS = 15_000
 
 const DEFAULT_PERSONAS: readonly MatrixSweepPersona[] = Object.freeze([
@@ -134,8 +137,8 @@ const isSecondaryFkField = (field: string): boolean => SECONDARY_FK_SLOTS.has(no
 function extractRoleToken(raw: string): string | null {
   const lower = raw.trim().toLowerCase()
   if (!lower || lower === 'unknown') return null
-  if (lower in ROLE_RANK) return lower
   if (lower === 'anonymous' || lower === 'unauthenticated') return 'anon'
+  if (CANONICAL_ROLE_TOKENS.includes(lower)) return lower
   if (lower.includes('read-only')) return 'readonly'
   const parts = lower.split(/[^a-z0-9]+/).filter(Boolean)
   const kept = new Set<string>()
@@ -149,7 +152,10 @@ function extractRoleToken(raw: string): string | null {
 export function normalizeCanonicalRole(rawRole: string | null | undefined, fallback = 'member'): string {
   return extractRoleToken(rawRole ?? '') ?? extractRoleToken(fallback) ?? 'member'
 }
-const rankOfRole = (role: string): number => ROLE_RANK[normalizeCanonicalRole(role)] ?? 1
+const rankOfRole = (role: string): number => {
+  const tok = extractRoleToken(role), tier = ROLE_TIERS.findIndex(t => tok !== null && t.includes(tok))
+  return tier < 0 ? -1 : ROLE_TIERS.length - 1 - tier
+}
 
 function stripTemplateMethod(template: string): { method?: string; path: string } {
   const trimmed = template.trim()
