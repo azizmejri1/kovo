@@ -46,14 +46,31 @@ export interface NextServerActionBinding {
   readonly pagePath?: string; readonly pageRoute?: string; readonly origin?: string
 }
 export interface MissingRoleGuardLead {
+  /** v11: guard strength observed on the handler (sibling-divergence leads are always unguarded => `none`). */
+  readonly guardStrengthTier?: GuardStrengthTier
   readonly id: string; readonly language: PolicyLanguage; readonly resource: string; readonly file: string; readonly line: number
   readonly enclosingSymbol: string; readonly operationHint: string; readonly requiredRoles: readonly string[]; readonly guardedSiblings: readonly string[]
   readonly confidence: 'high' | 'medium'; readonly reason: 'role_defining_mutation' | 'privileged_sibling_divergence'
   readonly routeHint?: string; readonly nextActionId?: string; readonly rolePremise: ExtractedRolePremise
 }
+/**
+ * v11 recall-biased guard strength ladder per handler (weakest first). Upstream lead signal ONLY: it never creates or
+ * relaxes a kernel `whitebox_guard` / sibling role premise (those stay conservative in `rolePremises`).
+ */
+export type GuardStrengthTier = 'none' | 'authn_only' | 'weak_perm' | 'role_perm' | 'owner_only'
+/** One sensitive handler (privileged action / privileged read / mutation) whose guard is weaker than a role check. */
+export interface GuardLevelLead {
+  readonly id: string; readonly language: PolicyLanguage; readonly resource: string; readonly file: string; readonly line: number
+  readonly enclosingSymbol: string; readonly operationHint: string; readonly verb: string; readonly guardStrengthTier: GuardStrengthTier
+  readonly sensitivity: 'privileged_action' | 'privileged_read' | 'mutation'; readonly routeHint?: string; readonly nextActionId?: string
+}
 export interface PolicyModel {
   readonly rules: readonly PolicyRule[]; readonly roleHierarchy: readonly string[]; readonly resourcePolicies: readonly ResourcePolicySummary[]
   readonly missingGuardLeads: readonly MissingRoleGuardLead[]; readonly rolePremises: readonly ExtractedRolePremise[]
+  /** v11 recall leads: weakly guarded sensitive handlers incl. privileged reads (never kernel premises). */
+  readonly guardLevelLeads: readonly GuardLevelLead[]
+  /** Handler count per guard strength tier (every handler, incl. reads), for recall telemetry. */
+  readonly guardTierCounts: Readonly<Record<GuardStrengthTier, number>>
   readonly truncated: boolean; readonly filesScanned: number
 }
 
@@ -499,6 +516,39 @@ function collectRoutes(f: RepoSourceFile, lang: PolicyLanguage, into: Map<string
 
 // ---- assembly ---------------------------------------------------------------------------------------------------
 
+const emptyTierCounts = (): Record<GuardStrengthTier, number> => ({ none: 0, authn_only: 0, weak_perm: 0, role_perm: 0, owner_only: 0 })
+const OWNER_ONLY_ROLES: ReadonlySet<string> = new Set(['owner', 'superadmin'])
+/**
+ * Authentication-only markers (session / login / JWT checks that carry no role or permission). Guard detection drops
+ * them on purpose (they are not role guards for the sibling-divergence premises); they only lift a `none` tier to
+ * `authn_only` for the recall-lead tiering below.
+ */
+const AUTHN_MARKER_RE = /\bIsAuthenticated\b|\blogin_required\b|\bLoginRequiredMixin\b|\bauthenticate_user!|\brequire_login\b|\brequireAuth\b|\bensureAuthenticated\b|\bisAuthenticated\b|\bprotectedProcedure\b|\bJwtAuthGuard\b|\bAuthGuard\b|\bget_current_user\b|\bcurrent_active_user\b|\bgetServerSession\b|\bwithAuth\b/
+const CLASS_MEMBER_START_RE = /^\s+@|^\s+(?:async\s+)?def\s|^\s+(?:(?:public|private|protected|static|async)\s+)*\w+\s*\([^)]*\)\s*(?::[^={]+)?\{\s*$/
+/** True when the handler (its decorators / body) or its enclosing class header carries an authentication-only marker. */
+function hasAuthnMarker(lines: readonly string[] | undefined, u: Pick<Unit, 'deco' | 'start' | 'end' | 'cls'>): boolean {
+  if (!lines) return false
+  const from = Math.max(0, Math.min(u.deco, u.start) - 1), to = Math.min(lines.length, u.end)
+  for (let i = from; i < to; i += 1) if (AUTHN_MARKER_RE.test(lines[i] ?? '')) return true
+  if (!u.cls) return false
+  const classIdx = lines.findIndex(l => l.includes(`class ${u.cls}`))
+  if (classIdx < 0) return false
+  for (let i = classIdx - 1; i >= Math.max(0, classIdx - 6) && (lines[i] ?? '').trim().startsWith('@'); i -= 1) if (AUTHN_MARKER_RE.test(lines[i] ?? '')) return true
+  for (let i = classIdx; i < Math.min(lines.length, from, classIdx + 40); i += 1) {
+    if (i > classIdx && CLASS_MEMBER_START_RE.test(lines[i] ?? '')) break
+    if (AUTHN_MARKER_RE.test(lines[i] ?? '')) return true
+  }
+  return false
+}
+/** Guard strength of one handler's resolved guards (strongest guard wins). */
+function guardStrengthTierOf(guards: readonly { readonly kind: PolicyGuardKind; readonly roles: readonly string[] }[]): GuardStrengthTier {
+  if (guards.length === 0) return 'none'
+  const priv = privRoles(guards.flatMap(g => g.roles))
+  if (priv.length > 0) return priv.every(r => OWNER_ONLY_ROLES.has(r)) ? 'owner_only' : 'role_perm'
+  if (guards.some(g => g.roles.length > 0 || g.kind === 'permission_decorator' || g.kind === 'permission_class' || g.kind === 'ability_check' || g.kind === 'policy_authorize' || g.kind === 'policy_method')) return 'weak_perm'
+  return 'authn_only'
+}
+
 const verbOf = (name: string): string => {
   const n = name.toLowerCase()
   if (/delete|destroy|remove|purge|revoke/.test(n)) return 'delete'
@@ -564,7 +614,7 @@ export function extractPolicyModel(input: {
 }): PolicyModel {
   const lim = resolvePolicyModelScanBudget({ env: input.env ?? process.env, ...(input.limits ? { overrides: input.limits } : {}) })
   const index = input.index ?? (input.repoRoot ? buildRepoSourceIndex(input.repoRoot, lim.walk) : undefined)
-  if (!index) return { rules: [], roleHierarchy: [], resourcePolicies: [], missingGuardLeads: [], rolePremises: [], truncated: false, filesScanned: 0 }
+  if (!index) return { rules: [], roleHierarchy: [], resourcePolicies: [], missingGuardLeads: [], rolePremises: [], guardLevelLeads: [], guardTierCounts: emptyTierCounts(), truncated: false, filesScanned: 0 }
   const parsed: ParsedFile[] = [], routes = new Map<string, RouteEntry[]>()
   let truncated = index.truncated
   for (const f of index.files) {
@@ -694,10 +744,33 @@ export function extractPolicyModel(input: {
       }
       if (missingGuardLeads.length >= lim.maxLeads) { truncated = true; break }
       pushPremise(rolePremise)
-      missingGuardLeads.push({ id: `rbac_${fnv(`${c.file}:${c.start}:${c.name}`)}`, language: c.lang, resource: c.resource, file: c.file, line: c.start,
+      missingGuardLeads.push({ guardStrengthTier: 'none', id: `rbac_${fnv(`${c.file}:${c.start}:${c.name}`)}`, language: c.lang, resource: c.resource, file: c.file, line: c.start,
         enclosingSymbol: c.name, operationHint, requiredRoles, guardedSiblings: names, confidence, reason, ...(c.routeHint ? { routeHint: c.routeHint } : {}),
         ...(c.nextActionId ? { nextActionId: c.nextActionId } : {}), rolePremise,
       })
+    }
+  }
+  // v11 recall leads: tier every handler; weakly guarded sensitive handlers (incl. privileged reads) become upstream leads.
+  const guardTierCounts = emptyTierCounts(), guardLevelLeads: GuardLevelLead[] = [], leadIds = new Set(missingGuardLeads.map(l => `${l.file}:${l.line}`))
+  const fileText = new Map(index.files.map(f => [f.rel, f.text])), fileLines = new Map<string, readonly string[]>()
+  const linesOf = (rel: string): readonly string[] | undefined => {
+    let ls = fileLines.get(rel)
+    if (!ls) { const text = fileText.get(rel); if (text === undefined) return undefined; ls = text.split('\n'); fileLines.set(rel, ls) }
+    return ls
+  }
+  for (const hs of groups.values()) {
+    for (const u of hs) {
+      const guardTier = guardStrengthTierOf(u.guards)
+      const tier: GuardStrengthTier = guardTier === 'none' && hasAuthnMarker(linesOf(u.file), u) ? 'authn_only' : guardTier
+      guardTierCounts[tier] += 1
+      if (tier === 'role_perm' || tier === 'owner_only' || u.ambiguous || u.denySignal || leadIds.has(`${u.file}:${u.start}`)) continue
+      const verb = verbOf(u.name), privileged = isPriv(u)
+      const sensitivity = privileged ? 'privileged_action' as const : verb === 'read' && PRIV_OBJECT_RE.test(`${u.name} ${u.resource}`) && !SELF_SERVICE_RE.test(u.name) ? 'privileged_read' as const : isMutation(u) ? 'mutation' as const : undefined
+      if (!sensitivity) continue
+      if (guardLevelLeads.length >= lim.maxLeads) { truncated = true; break }
+      guardLevelLeads.push({ id: `guard_${fnv(`${u.file}:${u.start}:${u.name}`)}`, language: u.lang, resource: u.resource, file: u.file, line: u.start, enclosingSymbol: u.name,
+        operationHint: u.routeHint ?? `${verb} ${u.resource} (${u.name})`, verb, guardStrengthTier: tier, sensitivity,
+        ...(u.routeHint ? { routeHint: u.routeHint } : {}), ...(u.nextActionId ? { nextActionId: u.nextActionId } : {}) })
     }
   }
   // CanCanCan ability rows (`can :manage, Project if user.admin?`) are rules without a handler unit.
@@ -716,6 +789,6 @@ export function extractPolicyModel(input: {
   }
   return {
     rules, roleHierarchy: rankRoles(rules.map(r => r.role).filter(r => ROLE_RANK.includes(r))), resourcePolicies, missingGuardLeads, rolePremises,
-    truncated, filesScanned: index.files.length,
+    guardLevelLeads, guardTierCounts, truncated, filesScanned: index.files.length,
   }
 }

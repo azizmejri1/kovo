@@ -131,7 +131,8 @@ test('flag OFF (explicit KOVO_V10_POLICY_LEADS=0|false|off opt-out): zero policy
     const unset = await run(join(KIT, app, 'vulnerable'), {})
     const on = await run(join(KIT, app, 'vulnerable'), ON)
     assert.deepEqual(stable(unset), stable(on), `${app}: unset env equals explicit ON (default-ON)`)
-    assert.deepEqual(on.hypotheses.filter(h => h.rolePremise === undefined).map(h => h.id), off.hypotheses.map(h => h.id))
+    // v11: flag ON also adds premise-free guard-strength recall dossiers (same single policy pass, same flag).
+    assert.deepEqual(on.hypotheses.filter(h => h.rolePremise === undefined && !h.authCheck?.startsWith('guard strength')).map(h => h.id), off.hypotheses.map(h => h.id))
   }
 })
 

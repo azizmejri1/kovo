@@ -208,7 +208,7 @@ test('2b: code_graph JSON schema is registered and the live seam binds the run r
   }
 })
 
-test('3a: lead-market specialist turns are counted, recorded via onTurn, and read the live world state in the user brief', async () => {
+test('3a: lead-market hunter turns are counted, recorded via onTurn, and read the live world state in the user brief', async () => {
   const observed: Option7TurnRecord[] = []
   const specialistReqs: Option7TurnRequest[] = []
   const res = await runOption7V9Engine(baseDeps({
@@ -216,13 +216,13 @@ test('3a: lead-market specialist turns are counted, recorded via onTurn, and rea
     renderWorldState: () => `${HEADER}\n- env_live_for_specialists`,
     onTurn: r => { observed.push(r) },
     turnDriver: async req => {
-      if (req.branchId.startsWith('specialist_')) { specialistReqs.push(req); return [{ tool: 'complete', summary: 'no leads' }] }
+      if (req.branchId.startsWith('hunter_')) { specialistReqs.push(req); return [{ tool: 'complete', summary: 'no leads' }] }
       return [{ tool: 'complete', summary: 'lead swept' }]
     },
   }))
-  const specialistRecords = observed.filter(r => r.branchId.startsWith('specialist_'))
-  assert.equal(specialistReqs.length, 4, 'all 4 specialist auditors ran')
-  assert.equal(specialistRecords.length, 4, 'every specialist LLM turn reaches the durable-transcript hook')
+  const specialistRecords = observed.filter(r => r.branchId.startsWith('hunter_'))
+  assert.equal(specialistReqs.length, 5, 'all 5 multi-lens hunters ran (v11: replaces the 4 one-turn specialists)')
+  assert.equal(specialistRecords.length, 5, 'every hunter LLM turn reaches the durable-transcript hook')
   assert.ok(specialistRecords.every(r => r.entries[0]?.tool === 'complete' && r.entries[0]?.isError !== true))
   assert.deepEqual(observed.map(r => r.turnsExecuted), observed.map((_, i) => i + 1), 'turnsExecuted is exact and strictly increasing')
   assert.equal(res.turnsExecuted, observed.length, 'turnsUsed equals the number of durable transcript records')
@@ -276,12 +276,12 @@ test('4: maybeRunV9Option7Engine threads dataAccessObligations to Option7Engine 
       v9Transport: async () => ({ status: 404, exchangeId: 'ex-1', headers: {}, bodyText: '{"error":"not_found"}' }),
       v9Verifier: async () => ({ verified: false, reason: 'clean' }),
       v9TurnDriver: async req => {
-        if (req.branchId.startsWith('specialist_')) seenSpecialistUsers.push(lastUserOf(req))
+        if (req.branchId.startsWith('hunter_')) seenSpecialistUsers.push(lastUserOf(req))
         return [{ tool: 'complete', summary: 'done' }]
       },
     }, { id: 'run-obl-thread' })
     assert.equal(ok, true)
-    assert.ok(seenSpecialistUsers.some(u => u.includes('server/graphql.ts') || u.includes('Project')), 'dataAccessObligations must reach LeadMarket specialists')
+    assert.ok(seenSpecialistUsers.some(u => u.includes('server/graphql.ts') || u.includes('Project')), 'dataAccessObligations must reach the LeadMarket hunters')
     assert.ok(completedDetail && typeof completedDetail === 'object', 'v9.option7.completed event must be emitted')
     assert.ok(completedDetail!.matrixSweep && typeof completedDetail!.matrixSweep === 'object', 'completed event must include matrixSweep counts')
     assert.ok(completedDetail!.leadMarket && typeof completedDetail!.leadMarket === 'object', 'completed event must include leadMarket counts')

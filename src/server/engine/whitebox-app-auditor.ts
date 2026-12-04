@@ -1,8 +1,9 @@
 /**
  * V9-WB3 Sharded Per-App White-Box LLM Auditor & Code-Guided Verification Dossiers.
- * Bounded-parallel per-App-Unit white-box shards with optional WB-1/WB-2 typed inputs, generous
- * per-app budgets (24 files / 48K chars) + USD-scaled org ceilings & truncation telemetry,
- * up to 4 (hard 6) jailed `grep_source` / `read_app_files` / `read_source` follow-up turns (single-turn compatible), and deterministic
+ * Bounded-parallel per-App-Unit white-box shards with optional WB-1/WB-2 typed inputs, per-app packing at the byte
+ * (OOM) ceilings (64 files / 120K chars; v11 retired the 24-file / 48K defaults and the USD-proportional org shrink)
+ * with truncation telemetry, stall-governed jailed `grep_source` / `read_app_files` / `read_source` follow-up turns (v11:
+ * no 4-turn cap — a shard traces until it finalizes or repeats only already-answered requests), and deterministic
  * promotion of high-confidence `sibling_diff` and `confirmed_config_match` SCA leads.
  * Strictly defensive QA framing; zero raw `fetch()`, zero `RegExp`, zero prose regexes.
  */
@@ -23,7 +24,7 @@ import { applyBasePath, applyBasePathToRouteToken, normalizeBasePath } from './p
 import { deduplicateAndSelectDossiers, driveTurnWithRetry, resolveShardedHypothesisCap } from './whitebox-hypothesis-selection.ts'
 
 import { belongsToApp, normalizeOrigins, parseRouteToken, policyLeadsEnabled, promoteDeterministicHypotheses } from './whitebox-deterministic-promotion.ts'
-import { extractPolicyModel, type ExtractedRolePremise, type MissingRoleGuardLead, type NextServerActionBinding } from '../discovery/audit/policy-model-extractor.ts'
+import { extractPolicyModel, type ExtractedRolePremise, type GuardLevelLead, type MissingRoleGuardLead, type NextServerActionBinding } from '../discovery/audit/policy-model-extractor.ts'
 
 export { READ_APP_FILES_TOOL_NAME }
 export { parseRouteToken, promoteDeterministicHypotheses } from './whitebox-deterministic-promotion.ts'
@@ -124,12 +125,15 @@ export interface ResolvedShardedBudgets {
 }
 interface PackedAppSource { readonly relPaths: readonly string[]; readonly packedSource: string; readonly sourceChars: number; readonly unreadFiles: readonly string[]; readonly walkTruncated: boolean; readonly packTruncated: boolean }
 
-const DEFAULT_MAX_FILES_PER_APP = 24, HARD_MAX_FILES_PER_APP = 64
-const DEFAULT_MAX_CHARS_PER_APP = 48_000, HARD_MAX_CHARS_PER_APP = 120_000, DEFAULT_PER_FILE_CHARS = 12_000
+const HARD_MAX_FILES_PER_APP = 64, DEFAULT_MAX_FILES_PER_APP = HARD_MAX_FILES_PER_APP
+const HARD_MAX_CHARS_PER_APP = 120_000, DEFAULT_MAX_CHARS_PER_APP = HARD_MAX_CHARS_PER_APP, DEFAULT_PER_FILE_CHARS = 12_000
 const DEFAULT_MAX_APP_SHARDS = 24, HARD_MAX_APP_SHARDS = 48, HARD_ORG_MAX_FILES = 480, HARD_ORG_MAX_CHARS = 960_000
 const DEFAULT_SHARD_CONCURRENCY = 4, SHARD_CONCURRENCY_CEILING = 8
-/** Bounded follow-up source turns per app shard (enough to grep entrypoints, then read guards + sinks). */
-const DEFAULT_MAX_FOLLOWUP_TURNS = 4, HARD_MAX_FOLLOWUP_TURNS = 6
+/**
+ * Follow-up source turns per app shard: no work cap. A shard stops tracing when it finalizes or when a follow-up turn
+ * repeats only already-answered requests (identical-call stall guard); 64 is the transcript OOM backstop only.
+ */
+const HARD_MAX_FOLLOWUP_TURNS = 64, DEFAULT_MAX_FOLLOWUP_TURNS = HARD_MAX_FOLLOWUP_TURNS
 const MAX_UNREAD_INDEX_FILES = 40, MAX_LINE_CHARS = 240, MAX_STATIC_CONTEXT_CHARS = 6_000
 
 const APP_CONTAINER_DIRS: readonly string[] = ['apps', 'services']
@@ -285,15 +289,14 @@ export function resolveShardedAuditBudgets(input: {
   readonly env?: Readonly<Record<string, string | undefined>>
 }): ResolvedShardedBudgets {
   const env = input.env ?? process.env, n = Math.max(1, Math.floor(input.appCount))
-  const usd = typeof input.budgetUsd === 'number' && Number.isFinite(input.budgetUsd) && input.budgetUsd > 0 ? input.budgetUsd : undefined
   const maxFilesPerApp = clampInt(input.maxFilesPerApp ?? parseBoundedBudgetEnv('KOVO_WB_PER_APP_FILES', env), 1, HARD_MAX_FILES_PER_APP, DEFAULT_MAX_FILES_PER_APP)
   const maxCharsPerApp = clampInt(input.maxCharsPerApp ?? parseBoundedBudgetEnv('KOVO_WB_PER_APP_CHARS', env), 4_000, HARD_MAX_CHARS_PER_APP, DEFAULT_MAX_CHARS_PER_APP)
-  const defaultShards = usd !== undefined ? Math.min(DEFAULT_MAX_APP_SHARDS, Math.max(4, Math.floor(usd * 4))) : DEFAULT_MAX_APP_SHARDS
+  const defaultShards = DEFAULT_MAX_APP_SHARDS
   const maxAppShards = clampInt(input.maxAppShards ?? parseBoundedBudgetEnv('KOVO_WB_MAX_APP_SHARDS', env), 1, HARD_MAX_APP_SHARDS, defaultShards)
   const scaledOrgFiles = Math.min(HARD_ORG_MAX_FILES, Math.max(96, Math.min(n, maxAppShards) * maxFilesPerApp))
-  const orgMaxFiles = clampInt(parseBoundedBudgetEnv('KOVO_WB_ORG_MAX_FILES', env), 1, HARD_ORG_MAX_FILES, Math.min(scaledOrgFiles, usd !== undefined ? Math.max(48, Math.floor(usd * 48)) : HARD_ORG_MAX_FILES))
+  const orgMaxFiles = clampInt(parseBoundedBudgetEnv('KOVO_WB_ORG_MAX_FILES', env), 1, HARD_ORG_MAX_FILES, scaledOrgFiles)
   const scaledOrgChars = Math.min(HARD_ORG_MAX_CHARS, Math.max(160_000, Math.min(n, maxAppShards) * maxCharsPerApp))
-  const orgMaxChars = clampInt(parseBoundedBudgetEnv('KOVO_WB_ORG_MAX_CHARS', env), 4_000, HARD_ORG_MAX_CHARS, Math.min(scaledOrgChars, usd !== undefined ? Math.max(96_000, Math.floor(usd * 96_000)) : HARD_ORG_MAX_CHARS))
+  const orgMaxChars = clampInt(parseBoundedBudgetEnv('KOVO_WB_ORG_MAX_CHARS', env), 4_000, HARD_ORG_MAX_CHARS, scaledOrgChars)
   const rawFollow = input.maxFollowUpTurns !== undefined
     ? input.maxFollowUpTurns
     : (env.KOVO_WB_AUDITOR_FOLLOWUP_TURNS?.trim() === '0' ? 0 : parseBoundedBudgetEnv('KOVO_WB_AUDITOR_FOLLOWUP_TURNS', env))
@@ -515,7 +518,8 @@ async function runOneAppShard(params: {
   const appAbsRoot = params.unit.relRoot ? join(params.repoRoot, params.unit.relRoot) : params.repoRoot
   const messages: ContextMessage[] = [{ role: 'system', content: systemPrompt }, { role: 'user', content: userPrompt }]
   const followUpFilesRead: string[] = [], followUpDeniedPaths: string[] = []
-  let followUpTurns = 0, followUpGreps = 0, followUpBash = 0, repairAttempted = false, driverRetries = 0
+  let followUpTurns = 0, followUpGreps = 0, followUpBash = 0, repairAttempted = false, driverRetries = 0, stalled = false
+  const answeredRequests = new Set<string>()
   const followUpToolNames = params.repoBash ? [PLANNER_TOOL_NAME, ...AUDITOR_FOLLOWUP_TOOL_NAMES, REPO_BASH_TOOL_NAME] : [PLANNER_TOOL_NAME, ...AUDITOR_FOLLOWUP_TOOL_NAMES]
   const onRetry = (): void => { driverRetries += 1 }
   // v10: unsatisfied obligations / unmapped routers withhold the planner tool on turn 1 (trace first).
@@ -527,7 +531,7 @@ async function runOneAppShard(params: {
     let extracted: ReturnType<typeof extractHypothesesFromActions> = { items: [], source: 'empty', parseFailure: 'no turn executed' }
     for (let step = 0; step <= params.maxFollowUpTurns; step += 1) {
       if (params.signal?.aborted) return { hypotheses: [], result: makeResult({ status: 'aborted', followUpTurns, followUpFilesRead, followUpDeniedPaths, error: 'aborted' }) }
-      const allowFollowUp = step < params.maxFollowUpTurns
+      const allowFollowUp = step < params.maxFollowUpTurns && !stalled
       const toolNames = !allowFollowUp ? [PLANNER_TOOL_NAME] : step === 0 && mustTrace ? followUpToolNames.filter(t => t !== PLANNER_TOOL_NAME) : followUpToolNames
       const actions = await driveTurnWithRetry(params.turnDriver, { asset: params.plannerAsset, branchId, turn: params.shardIndex + step, messages, toolNames }, params.signal, onRetry)
       if (params.signal?.aborted) return { hypotheses: [], result: makeResult({ status: 'aborted', followUpTurns, followUpFilesRead, followUpDeniedPaths, error: 'aborted' }) }
@@ -542,6 +546,10 @@ async function runOneAppShard(params: {
       if (submitted) { extracted = maybeHypotheses; break }
       if (allowFollowUp) {
         if (reqs.reads.length > 0 || reqs.greps.length > 0 || bashes.length > 0) {
+          // Identical-call stall guard: a turn that only re-asks already-answered requests makes zero progress -> finalize next.
+          const keys = [...reqs.reads.map(r => JSON.stringify(['r', r])), ...reqs.greps.map(g => JSON.stringify(['g', g])), ...bashes.map(b => JSON.stringify(['b', b]))]
+          if (keys.every(k => answeredRequests.has(k))) { stalled = true; messages.push({ role: 'user', content: 'Those exact follow-up requests were already answered above. Submit your hypotheses now.' }); continue }
+          for (const k of keys) answeredRequests.add(k)
           followUpTurns += 1
           const fulfilled = fulfillFollowUps(appAbsRoot, params.unit.relRoot, reqs, `wb${params.shardIndex}_f${followUpTurns}`, { workspaceUnitRoots: params.workspaceUnitRoots ?? [], closureRoots: params.unit.closureRoots ?? [] })
           const bashed = params.repoBash && bashes.length > 0 ? await fulfillRepoBashFollowUps(params.repoBash, params.unit.relRoot, bashes, `wb${params.shardIndex}_f${followUpTurns}`) : { messages: [], calls: 0 }
@@ -605,8 +613,8 @@ export async function runShardedAppAudit(input: ShardedAppAuditInput): Promise<S
   const rankedUnits = [...allUnits].sort((a, b) => unitSignalScore(b) - unitSignalScore(a) || (a.appId < b.appId ? -1 : a.appId > b.appId ? 1 : 0))
   const selectedUnits = rankedUnits.slice(0, budgets.maxAppShards), droppedAppIds = rankedUnits.slice(budgets.maxAppShards).map(u => u.appId)
   // v10 P3 (default OFF behind KOVO_V10_POLICY_LEADS): whole-app policy model -> sibling RBAC divergence leads with explicit role premises.
-  const policy = policyLeadsEnabled(input.env ?? process.env) ? extractPolicyLeadsFailSafe(repoRoot, input.env ?? process.env, input.runtimeServerActions) : { leads: [] }
-  const policyLeads = policy.leads
+  const policy = policyLeadsEnabled(input.env ?? process.env) ? extractPolicyLeadsFailSafe(repoRoot, input.env ?? process.env, input.runtimeServerActions) : { leads: [], guardLevelLeads: [] }
+  const policyLeads = policy.leads, guardLevelDossiers = guardLevelRecallDossiers(policy.guardLevelLeads, normOrigins)
   const deterministicHypotheses = promoteDeterministicHypotheses({
     units: allUnits, guardAnomalies: input.guardAnomalies, scaLeads: input.scaLeads, obligations: input.obligations, staticRoutes: input.staticRoutes, allowedOrigins: normOrigins, policyLeads,
   })
@@ -679,7 +687,8 @@ export async function runShardedAppAudit(input: ShardedAppAuditInput): Promise<S
   // v10: promoted role-premise RBAC policy leads (`sibling_diff` + `rolePremise`) are host-derived code-audit work too, so they scale the cap.
   const scaledDeterministicDossiers = deterministicHypotheses.filter(h => h.evidenceSource === 'data_access_obligation' || Boolean(h.rolePremise)).length
   const hypothesisCap = resolveShardedHypothesisCap({ appCount: allUnits.length, budgetUsd: input.budgetUsd, explicit: input.maxHypotheses, env: input.env, obligationCount: scaledDeterministicDossiers })
-  const merged = deduplicateAndSelectDossiers([...deterministicHypotheses, ...outcomes.flatMap(o => o.hypotheses)], hypothesisCap, allUnits.length > 1, deterministicHypotheses.length)
+  // v11: guard-level recall dossiers (weakly guarded sensitive handlers) compete as `static_matrix` leads, never as kernel premises.
+  const merged = deduplicateAndSelectDossiers([...deterministicHypotheses, ...outcomes.flatMap(o => o.hypotheses), ...guardLevelDossiers], hypothesisCap, allUnits.length > 1, deterministicHypotheses.length)
   const obligationsPromoted = merged.hypotheses.filter(h => h.evidenceSource === 'data_access_obligation').length
   const budgetTelemetry: ShardedAuditBudgetTelemetry = {
     maxFilesPerApp: budgets.maxFilesPerApp, maxCharsPerApp: budgets.maxCharsPerApp, orgMaxFiles: budgets.orgMaxFiles,
@@ -709,10 +718,35 @@ function extractPolicyLeadsFailSafe(
   repoRoot: string,
   env: Readonly<Record<string, string | undefined>>,
   runtimeServerActions?: readonly NextServerActionBinding[],
-): { readonly leads: readonly MissingRoleGuardLead[]; readonly error?: string } {
+): { readonly leads: readonly MissingRoleGuardLead[]; readonly guardLevelLeads: readonly GuardLevelLead[]; readonly error?: string } {
   try {
-    return { leads: extractPolicyModel({ repoRoot, env, ...(runtimeServerActions?.length ? { runtimeServerActions } : {}) }).missingGuardLeads }
+    const model = extractPolicyModel({ repoRoot, env, ...(runtimeServerActions?.length ? { runtimeServerActions } : {}) })
+    return { leads: model.missingGuardLeads, guardLevelLeads: model.guardLevelLeads }
   } catch (err) {
-    return { leads: [], error: (err instanceof Error ? err.message : String(err)).slice(0, 220) }
+    return { leads: [], guardLevelLeads: [], error: (err instanceof Error ? err.message : String(err)).slice(0, 220) }
   }
+}
+
+/**
+ * Recall band (evidence 0.55 / 0.50 / 0.45 in the Lead Market; recall-only categories carry the default class weight):
+ * guard-level leads widen the frontier but never outrank role-premise, workflow, obligation, or code-traced leads (the
+ * uncapped closed loop still works every one of them).
+ */
+const GUARD_TIER_PRIORITY: Readonly<Record<string, number>> = { none: 55, authn_only: 50, weak_perm: 45 }
+
+/**
+ * v11 recall-biased guard-level dossiers from the same single policy pass: weakly guarded privileged actions, privileged
+ * reads, and mutations. They carry NO `rolePremise`, so the conservative kernel `whitebox_guard` premises are untouched.
+ */
+export function guardLevelRecallDossiers(leads: readonly GuardLevelLead[], origins: readonly string[]): CodeGuidedHypothesis[] {
+  return leads.map(l => {
+    const route = l.routeHint ? parseRouteToken(l.routeHint) : {}
+    return {
+      id: l.id, ...(route.method ? { method: route.method } : {}), ...(route.pathTemplate ? { pathTemplate: route.pathTemplate } : {}),
+      ...(route.origin ? { origin: route.origin } : origins[0] ? { origin: origins[0] } : {}), routeOrAction: l.operationHint,
+      file: l.file, line: l.line, category: l.sensitivity === 'privileged_read' ? 'privileged_read_bola' : 'weak_guard_bfla', evidenceSource: 'static_matrix' as const,
+      authCheck: `guard strength ${l.guardStrengthTier}`, priority: GUARD_TIER_PRIORITY[l.guardStrengthTier] ?? 45,
+      summary: `${l.sensitivity.replace('_', ' ')} ${l.enclosingSymbol} on ${l.resource} is guarded only at '${l.guardStrengthTier}' strength`,
+    }
+  })
 }

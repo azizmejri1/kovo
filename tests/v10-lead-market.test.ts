@@ -19,9 +19,8 @@ import { runOption7V9Engine, type InvestigatorAction, type Option7TurnRequest } 
 import { escalateStuckLead, isLeadEligibleForEscalation, validateSynthesizedVerifyScript } from '../src/server/engine/proof-synthesizer.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 import {
-  consumeSourceCallSlot, createSourceCallBudgetState, FOCUSED_LEAD_SOURCE_CALLS_PER_BRANCH, FOCUSED_LEAD_TOTAL_SOURCE_CALLS_PER_BRANCH,
-  isSourceCallTool, isSourceCallBudgetBlocked, MAX_SOURCE_CALLS_PER_ASSET, MAX_TOTAL_SOURCE_CALLS_PER_ASSET, recordSourceBudgetWireProgress,
-  resolveSourceCallBudgetLimits, setSourceCallBudgetLimit, SOURCE_CALL_TOOLS, WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET,
+  consumeSourceCallSlot, createSourceCallBudgetState, FOCUSED_LEAD_ASSET_ID_PREFIX, IDENTICAL_SOURCE_CALL_REPEAT_LIMIT,
+  isSourceCallTool, MAX_SOURCE_CALLS_PER_ASSET, recordSourceBudgetWireProgress, SOURCE_CALL_TOOLS,
 } from '../src/server/engine/source-call-budgets.ts'
 import {
   detectLeadSetupWall, EMPTY_BRANCH_EXHAUSTION_STREAK, executeLeadMarketSweep, resolveSpecialistModelPool, runSpecialistAuditors, SPECIALIST_AUDITORS,
@@ -80,12 +79,15 @@ test('1: SpendController enforces 35/55/10 pool allocation, Flash-only concurren
   const early = hybrid.evaluateStop({ queuedLeads: 20, inFlightLeads: 0, unresolvedOperations: 20, unresolvedObligations: 5 })
   assert.equal(early.shouldStop, false)
 
-  // At >= 65% spend ($13.00 of $20), stop condition fires
+  // v11: no premature spend-target halt — 65% ($13.00 of $20) keeps going; only the full operator budget stops the run
   hybrid.recordSpend('tactical', 10.75, 50)
   hybrid.recordSpend('reasoning', 2.0, 10)
-  const targetHit = hybrid.evaluateStop({ queuedLeads: 5, inFlightLeads: 0, unresolvedOperations: 5, unresolvedObligations: 1 })
-  assert.equal(targetHit.shouldStop, true)
-  assert.equal(targetHit.reason, 'spend_target_reached')
+  const midRun = hybrid.evaluateStop({ queuedLeads: 5, inFlightLeads: 0, unresolvedOperations: 5, unresolvedObligations: 1 })
+  assert.equal(midRun.shouldStop, false)
+  hybrid.recordSpend('tactical', 7.0, 1)
+  const budgetHit = hybrid.evaluateStop({ queuedLeads: 5, inFlightLeads: 0, unresolvedOperations: 5, unresolvedObligations: 1 })
+  assert.equal(budgetHit.shouldStop, true)
+  assert.equal(budgetHit.reason, 'budget_exhausted')
 
   // Provably-empty frontier stops cleanly even when well below 65% spend
   const emptyRun = new SpendController({ budgetUsd: 10, deadlineMs: nowMs + 30 * 60_000, startedAtMs: nowMs, now: () => nowMs })
@@ -95,12 +97,17 @@ test('1: SpendController enforces 35/55/10 pool allocation, Flash-only concurren
   assert.equal(emptyStop.reason, 'frontier_provably_empty')
   assert.equal(emptyRun.snapshot(0).truncated, false)
 
-  // Closed-loop trigger fires when primary queue is drained and >25% USD & wall-clock remain
+  // Closed-loop trigger fires when the primary queue drained and operator budget remains (no remaining-fraction floor)
   assert.equal(
     emptyRun.shouldEnterClosedLoop({ queuedLeads: 0, inFlightLeads: 0, unresolvedOperations: 2, unresolvedObligations: 0 }),
     true,
   )
-  nowMs += 24 * 60_000 // only 20% wall-clock remaining -> must NOT enter closed-loop
+  nowMs += 24 * 60_000 // only 20% wall-clock remaining -> v11 still works the frontier until the deadline itself
+  assert.equal(
+    emptyRun.shouldEnterClosedLoop({ queuedLeads: 0, inFlightLeads: 0, unresolvedOperations: 2, unresolvedObligations: 0 }),
+    true,
+  )
+  nowMs += 7 * 60_000 // past the operator deadline -> stop
   assert.equal(
     emptyRun.shouldEnterClosedLoop({ queuedLeads: 0, inFlightLeads: 0, unresolvedOperations: 2, unresolvedObligations: 0 }),
     false,
@@ -212,7 +219,7 @@ test('2b: LeadMarket caps ACTIVE (queued + in_flight) leads, so resolved leads n
   assert.equal(new LeadMarket().hardCapacity, 1000)
 })
 
-test('3: SpecialistAuditors route to reasoning pool with tactical fallback, run 4 parallel specialists, and ProofSynthesizer escalates stuck leads', async () => {
+test('3: deterministic specialist seeds + 5 Flash-native hunters on the tactical pool, and ProofSynthesizer escalates stuck leads', async () => {
   assert.equal(SPECIALIST_AUDITORS.length, 4)
   const reasoningProfile = makeProfile({ id: 'p-reason', name: 'Reasoner', roleAffinity: 'reasoning', priority: 90 })
   const tacticalProfile = makeProfile({ id: 'p-flash', name: 'Flash', roleAffinity: 'tactical', priority: 100 })
@@ -252,7 +259,7 @@ test('3: SpecialistAuditors route to reasoning pool with tactical fallback, run 
     obligations,
     turnDriver: async (req: Option7TurnRequest): Promise<readonly InvestigatorAction[]> => {
       rolesSeen.push(req.role ?? 'unset')
-      if (req.asset.assetId === 'asset_specialist_ssrf_injection_xss_storage') {
+      if (req.asset.assetId === 'asset_hunter_sinks_parsers_injection') {
         return [{
           tool: 'submit_specialist_leads',
           leads: [
@@ -265,8 +272,10 @@ test('3: SpecialistAuditors route to reasoning pool with tactical fallback, run 
     },
   })
 
-  assert.equal(rolesSeen.length, 4)
-  assert.ok(rolesSeen.every(r => r === 'reasoning'), `every specialist turn must request reasoning role, got ${JSON.stringify(rolesSeen)}`)
+  // v11: 5 parallel hunters; the sinks hunter submits then is asked again (zero new leads twice => stall), the rest settle.
+  assert.ok(rolesSeen.length >= 5, `every hunter lens runs at least one turn, got ${rolesSeen.length}`)
+  assert.ok(rolesSeen.every(r => r === 'tactical'), `hunters run Flash-native on the tactical pool, got ${JSON.stringify(rolesSeen)}`)
+  assert.equal(specOut.hunterSummaries.length, 5)
   assert.ok(specOut.leads.some(l => l.operationKey === 'GET /api/surveys/:id' && l.obligationKind === 'unscoped_entity_lookup'))
   assert.ok(specOut.leads.some(l => l.operationKey === 'POST /api/webhooks/test' && l.targetOracle === 'oob'))
   assert.ok(specOut.observations.length >= 2, 'unmapped obligation + unmapped LLM finding must be retained as CodeObservations')
@@ -368,20 +377,22 @@ test('4: OPTION7_PI_TOOLS exposes mint_canary, check_canary, browser_verify, and
   assert.equal(result.confirmedFindings[0]!.findingId, 'finding_v10_oob')
 })
 
-test('5: source-call-budgets preserves 8/12 limits for consecutive stalls but never blocks at call #9 when wire progress occurs', async () => {
-  assert.equal(MAX_SOURCE_CALLS_PER_ASSET, 12)
-  assert.equal(WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET, 8)
-
-  // Unit level: 8 consecutive calls saturate, wire progress resets stall counter so call #9 succeeds
-  const budget = createSourceCallBudgetState(WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET)
-  for (let i = 0; i < 8; i += 1) assert.equal(consumeSourceCallSlot(budget).allowed, true)
-  assert.equal(consumeSourceCallSlot(budget).allowed, false)
+test('5: source tools carry no consecutive/total cap; only identical zero-progress repeats are refused', async () => {
+  // Unit level: 40 distinct consecutive source calls all succeed (retired 8/12/24 caps); an identical repeat past the
+  // stall limit is refused until live wire progress resets the repeat window.
+  const budget = createSourceCallBudgetState()
+  for (let i = 0; i < 40; i += 1) assert.equal(consumeSourceCallSlot(budget, 'read_source', `read_source|path=f${i}.ts`).allowed, true)
+  for (let i = 0; i < IDENTICAL_SOURCE_CALL_REPEAT_LIMIT; i += 1) assert.equal(consumeSourceCallSlot(budget, 'grep_source', 'grep_source|query=x').allowed, true)
+  const refused = consumeSourceCallSlot(budget, 'grep_source', 'grep_source|query=x')
+  assert.equal(refused.allowed, false)
+  assert.equal(refused.cappedBy, 'identical_call_stall')
+  assert.equal(budget.stallRefusals, 1)
   assert.equal(recordSourceBudgetWireProgress(budget), true)
-  const ninth = consumeSourceCallSlot(budget)
-  assert.equal(ninth.allowed, true, 'call #9 must succeed after live wire progress resets consecutive streak')
-  assert.equal(ninth.totalUsed, 9)
+  assert.equal(consumeSourceCallSlot(budget, 'grep_source', 'grep_source|query=x').allowed, true, 'wire progress resets the repeat window')
+  assert.equal(consumeSourceCallSlot(budget, 'http_send', 'x').allowed, true, 'non-source tools are never charged')
+  assert.equal(MAX_SOURCE_CALLS_PER_ASSET, 12, 'prompt pacing figure only (not enforced)')
 
-  // Coordinator integration: 6 source calls -> 1 live http_send -> 4 more source calls (10 total, all succeed!)
+  // Coordinator integration: 6 distinct source reads -> 1 live http_send -> 4 more distinct reads (10 total, all succeed)
   const repoDir = mkdtempSync(join(tmpdir(), 'kovo-v10-src-budget-'))
   try {
     writeFileSync(join(repoDir, 'handler.ts'), 'export function pay() { return 1 }\n', 'utf8')
@@ -404,13 +415,13 @@ test('5: source-call-budgets preserves 8/12 limits for consecutive stalls but ne
         if (last?.role === 'tool') {
           try { toolResults.push(JSON.parse(last.content) as Record<string, unknown>) } catch { /* ignore */ }
         }
-        if (req.turn <= 6) return [{ tool: 'read_source', path: 'handler.ts', startLine: 1, endLine: 2 }]
+        if (req.turn <= 6) return [{ tool: 'read_source', path: 'handler.ts', startLine: 1, endLine: req.turn + 1 }]
         if (req.turn === 7) return [{ tool: 'http_send', principalId: 'org_a_member', origin: ORIGIN, method: 'POST', path: '/api/pay', body: '{}' }]
-        if (req.turn <= 11) return [{ tool: 'read_source', path: 'handler.ts', startLine: 1, endLine: 2 }]
+        if (req.turn <= 11) return [{ tool: 'read_source', path: 'handler.ts', startLine: 1, endLine: req.turn + 1 }]
         return [{ tool: 'complete', summary: 'done' }]
       },
     })
-    const blocked = toolResults.filter(r => r.errorCode === 'SOURCE_READ_BUDGET_REACHED')
+    const blocked = toolResults.filter(r => r.errorCode === 'SOURCE_READ_BUDGET_REACHED' || r.errorCode === 'SOURCE_CALL_IDENTICAL_REPEAT')
     const okReads = toolResults.filter(r => r.ok === true && r.tool === 'read_source')
     assert.equal(blocked.length, 0, 'interleaved wire progress must prevent SOURCE_READ_BUDGET_REACHED on calls #9..#10')
     assert.equal(okReads.length, 10, `expected all 10 read_source calls to succeed, got ${okReads.length}`)
@@ -494,38 +505,25 @@ test('W3-2: releaseUnattempted returns a never-run in-flight lead to the queue u
   assert.equal(market.releaseUnattempted(popped.id), null, 'resolved leads are never reopened by release')
 })
 
-test('W3-3: canonical source-call classification includes code_graph and focused lead branches get the tight 4 / 8 profile', () => {
+test('W3-3: canonical source-call classification includes code_graph and focused lead branches are no longer gagged', () => {
   for (const tool of ['read_source', 'grep_source', 'repo_bash', 'code_graph']) assert.equal(isSourceCallTool(tool), true, tool)
   for (const tool of ['http_send', 'verify_chain', 'race_burst', 'complete']) assert.equal(isSourceCallTool(tool), false, tool)
   assert.equal(SOURCE_CALL_TOOLS.size, 4)
-  assert.equal(FOCUSED_LEAD_SOURCE_CALLS_PER_BRANCH, 4)
-  assert.equal(FOCUSED_LEAD_TOTAL_SOURCE_CALLS_PER_BRANCH, 8)
 
-  // Focus is recognized from the LeadMarket focused-asset ID (single prefix source of truth).
+  // v11: a focused `asset_lead_*` branch interleaves code_graph + read_source freely (the retired 4 / 8 gag is gone).
   const market = new LeadMarket()
   const lead = market.enqueue({ operationKey: 'GET /api/projects/:id', vulnClass: 'bola', targetOracle: 'authz' }).lead!
-  const asset = market.toFocusedAsset(lead, [], PRINCIPALS)
-  assert.deepEqual(resolveSourceCallBudgetLimits({ assetId: asset.assetId, whiteboxPrimed: true }), { limit: 4, totalCeiling: 8 })
-  assert.deepEqual(resolveSourceCallBudgetLimits({ whiteboxPrimed: true }), { limit: WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET, totalCeiling: MAX_TOTAL_SOURCE_CALLS_PER_ASSET })
-  assert.deepEqual(resolveSourceCallBudgetLimits({}), { limit: MAX_SOURCE_CALLS_PER_ASSET, totalCeiling: MAX_TOTAL_SOURCE_CALLS_PER_ASSET })
-
-  // Profile form bounds a focused branch at 8 total source calls even with continuous wire progress.
+  assert.ok(market.toFocusedAsset(lead, [], PRINCIPALS).assetId.startsWith(FOCUSED_LEAD_ASSET_ID_PREFIX))
   const state = createSourceCallBudgetState()
-  setSourceCallBudgetLimit(state, { focusedLead: true })
   let allowed = 0
   for (let i = 0; i < 20; i += 1) {
-    if (consumeSourceCallSlot(state, i % 2 === 0 ? 'code_graph' : 'read_source').allowed) allowed += 1
-    if (i % 4 === 3) recordSourceBudgetWireProgress(state)
+    const tool = i % 2 === 0 ? 'code_graph' : 'read_source'
+    if (consumeSourceCallSlot(state, tool, `${tool}|i=${i}`).allowed) allowed += 1
   }
-  assert.equal(allowed, 8, 'code_graph + read_source share the focused 8-call total ceiling')
-  assert.equal(isSourceCallBudgetBlocked(state), true)
-  // Non-source tools never consume a slot, even once capped.
-  assert.equal(consumeSourceCallSlot(state, 'http_send').allowed, true)
-  assert.equal(state.totalCalls, 8)
-  // Legacy number form is unchanged.
-  const legacy = createSourceCallBudgetState()
-  setSourceCallBudgetLimit(legacy, WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET)
-  assert.deepEqual([legacy.limit, legacy.totalCeiling], [8, 24])
+  assert.equal(allowed, 20, 'distinct code_graph + read_source calls are never capped')
+  assert.equal(state.totalCalls, 20)
+  assert.equal(consumeSourceCallSlot(state, 'http_send', 'http').allowed, true)
+  assert.equal(state.totalCalls, 20, 'non-source tools never consume a slot')
 })
 
 test('W3-4: detectLeadSetupWall fires only for high-confidence, no-confirm leads with >= 2 live attempts and a reject or all-failing probes', () => {

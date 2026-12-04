@@ -1,14 +1,13 @@
 /**
  * V10 Phase 2 — Budget-Driven SpendController.
  *
- * Replaces static work-bounded caps (`WAVE2_MAX_ROUNDS = 3`, `$0.25`-spend 12-card Flash lattice) with a
- * budget- and frontier-governed controller across 3 dynamic pools:
- *   - 35% `reasoning`: 4 parallel specialist auditors + Tier-2 stuck-lead escalation (`ProofSynthesizer`)
- *   - 55% `tactical`:  parallel focused lead investigators (pop next lead on confirm/refute)
- *   - 10% `closed_loop`: targeted follow-up pass when >25% USD & wall-clock remain after queue drain
+ * Budget- and frontier-governed controller (v11 Move 3a: zero arbitrary halts). The run stops ONLY on the operator's
+ * explicit budgets (`--budget-usd`, `--budget-requests`, `--timeout-sec` deadline), host stop / abort, a provably
+ * exhausted turn driver, or a provably exhausted frontier — never on a spend-target ratio, a per-pool share, a
+ * closed-loop pass count, or a remaining-fraction floor. Pool attribution (35/55/10 reasoning / tactical / closed_loop,
+ * or 0/90/10 Flash-only) is telemetry only: any pool may spend while the run-wide USD budget has headroom.
  *
- * Single-profile (Flash-only) fallback widens branch concurrency to 8–12 and reallocates the reasoning share
- * into tactical so the full lead queue drains cleanly instead of stalling early.
+ * Single-profile (Flash-only) runs widen branch concurrency to 8–12 so the lead queue drains in parallel.
  */
 
 /** Feature gate env var for the v10 Lead Market + SpendController path (default-ON; `=0|false|off|no` opts out). */
@@ -20,8 +19,10 @@ export type SpendStopReason =
   | 'deadline_reached'
   | 'request_budget_reached'
   | 'budget_exhausted'
-  | 'spend_target_reached'
   | 'frontier_provably_empty'
+  | 'aborted'
+  | 'host_stop'
+  | 'turn_driver_exhausted'
 
 export interface SpendPoolAllocation {
   readonly reasoning: number
@@ -44,9 +45,6 @@ export interface SpendControllerInput {
   readonly now?: () => number
   readonly requestBudget?: number
   readonly hasReasoningPool?: boolean
-  readonly targetSpendRatio?: number
-  readonly closedLoopMinRemainingFraction?: number
-  readonly maxClosedLoopPasses?: number
 }
 
 export interface SpendStopDecision {
@@ -66,7 +64,6 @@ export interface SpendStopDecision {
 export interface SpendControllerTelemetry {
   readonly budgetUsd: number
   readonly spentUsd: number
-  readonly targetSpendRatio: number
   readonly hasReasoningPool: boolean
   readonly allocationsUsd: SpendPoolAllocation
   readonly poolSpendUsd: SpendPoolAllocation
@@ -75,6 +72,8 @@ export interface SpendControllerTelemetry {
   readonly recommendedConcurrency: number
   readonly closedLoopPasses: number
   readonly stopReason: SpendStopReason | null
+  /** Short secret-free detail for host stops (e.g. the host's stop label); absent for budget / frontier stops. */
+  readonly stopDetail?: string
   readonly truncated: boolean
   readonly remainingUsdFraction: number
   readonly remainingWallFraction: number
@@ -86,14 +85,10 @@ export const SPEND_POOL_DEFAULT_SHARES: SpendPoolAllocation = {
   closed_loop: 0.10,
 }
 
-export const SPEND_TARGET_UTILIZATION_RATIO = 0.65
-export const CLOSED_LOOP_MIN_REMAINING_FRACTION = 0.25
 export const FLASH_ONLY_MIN_CONCURRENCY = 8
 export const FLASH_ONLY_MAX_CONCURRENCY = 12
 export const HYBRID_MIN_CONCURRENCY = 4
 export const HYBRID_MAX_CONCURRENCY = 8
-/** Finite ceiling on closed-loop follow-up passes (each pass is also bounded by USD, wall-clock, abort, and host stop). */
-export const MAX_CLOSED_LOOP_PASSES = 24
 
 /** Explicit opt-out values for the certified default-ON v10 feature flags (case/whitespace-insensitive). */
 export const DEFAULT_ON_FLAG_OPT_OUT_VALUES: ReadonlySet<string> = new Set(['0', 'false', 'off', 'no'])
@@ -119,9 +114,6 @@ export class SpendController {
   readonly startedAtMs: number
   readonly requestBudget: number
   readonly hasReasoningPool: boolean
-  readonly targetSpendRatio: number
-  readonly closedLoopMinRemainingFraction: number
-  readonly maxClosedLoopPasses: number
 
   private readonly now: () => number
   private readonly spentProbe?: () => number
@@ -133,6 +125,7 @@ export class SpendController {
   private requestsUsed = 0
   private closedLoopPasses = 0
   private lastStopReason: SpendStopReason | null = null
+  private lastStopDetail: string | undefined
 
   constructor(input: SpendControllerInput = {}) {
     this.now = input.now ?? (() => Date.now())
@@ -144,15 +137,6 @@ export class SpendController {
     this.deadlineMs = typeof input.deadlineMs === 'number' && Number.isFinite(input.deadlineMs) ? input.deadlineMs : 0
     this.requestBudget = finitePositive(input.requestBudget)
     this.hasReasoningPool = input.hasReasoningPool !== false
-    const rawTarget = finitePositive(input.targetSpendRatio)
-    this.targetSpendRatio = rawTarget > 0 && rawTarget <= 1 ? rawTarget : SPEND_TARGET_UTILIZATION_RATIO
-    const rawClosedLoop = finitePositive(input.closedLoopMinRemainingFraction)
-    this.closedLoopMinRemainingFraction = rawClosedLoop > 0 && rawClosedLoop < 1 ? rawClosedLoop : CLOSED_LOOP_MIN_REMAINING_FRACTION
-    const rawPasses = finitePositive(input.maxClosedLoopPasses)
-    // Budgeted runs deepen across `maxDynamicRounds()` closed-loop passes (6..24); unbudgeted runs keep a conservative 2.
-    this.maxClosedLoopPasses = rawPasses >= 1
-      ? Math.min(MAX_CLOSED_LOOP_PASSES, Math.floor(rawPasses))
-      : (this.budgetUsd > 0 ? Math.min(MAX_CLOSED_LOOP_PASSES, this.maxDynamicRounds()) : 2)
   }
 
   /** Pool share fractions: 35/55/10 with a reasoning pool, or 0/90/10 in Flash-only fallback. */
@@ -161,7 +145,7 @@ export class SpendController {
     return { reasoning: 0, tactical: 0.90, closed_loop: 0.10 }
   }
 
-  /** USD ceiling assigned to each pool (0 when the run carries no positive USD budget). */
+  /** Telemetry-only USD attribution target per pool (0 when the run carries no positive USD budget); never a ceiling. */
   allocationsUsd(): SpendPoolAllocation {
     const shares = this.poolShares()
     return {
@@ -205,21 +189,13 @@ export class SpendController {
     if (delta > 0) this.requestsUsed += Math.floor(delta)
   }
 
-  /** Remaining USD headroom for a specific pool (`Infinity` when no USD budget is configured). */
-  poolRemainingUsd(pool: SpendPoolKind): number {
-    if (this.budgetUsd <= 0) return Number.POSITIVE_INFINITY
-    const alloc = this.allocationsUsd()[pool]
-    return Math.max(0, alloc - this.poolSpend[pool])
-  }
-
-  /** Whether `pool` has enough budget headroom for an upcoming call of `estimatedUsd`. */
-  canSpendFromPool(pool: SpendPoolKind, estimatedUsd = 0.01): boolean {
+  /**
+   * Whether an upcoming call of `estimatedUsd` fits the run-wide USD budget. Pool shares never gate spend (a drained
+   * `reasoning` / `closed_loop` attribution target must not starve hunters or escalations while the run has headroom).
+   */
+  canSpendFromPool(_pool: SpendPoolKind, estimatedUsd = 0.01): boolean {
     if (this.budgetUsd <= 0) return true
-    const totalLeft = Math.max(0, this.budgetUsd - this.currentSpentUsd())
-    if (totalLeft < finitePositive(estimatedUsd)) return false
-    if (pool === 'reasoning' && !this.hasReasoningPool) return this.poolRemainingUsd('tactical') >= finitePositive(estimatedUsd)
-    const poolLeft = this.poolRemainingUsd(pool)
-    return poolLeft >= finitePositive(estimatedUsd) || (pool === 'tactical' && !this.hasReasoningPool)
+    return Math.max(0, this.budgetUsd - this.currentSpentUsd()) >= finitePositive(estimatedUsd)
   }
 
   /** Remaining USD fraction in [0, 1] (`1` when unbounded). */
@@ -252,13 +228,7 @@ export class SpendController {
     return Math.max(HYBRID_MIN_CONCURRENCY, Math.min(HYBRID_MAX_CONCURRENCY, desired))
   }
 
-  /** Dynamic continuation round limit (replaces fixed `WAVE2_MAX_ROUNDS = 3` in Lead Market mode). */
-  maxDynamicRounds(): number {
-    if (this.budgetUsd <= 0) return 8
-    return Math.max(6, Math.min(24, Math.ceil(this.budgetUsd * 2)))
-  }
-
-  /** Evaluate the budget / deadline / request-cap / provably-empty-frontier stop predicate. */
+  /** Evaluate the operator budget (USD / requests / deadline) and provably-empty-frontier stop predicate. */
   evaluateStop(frontier?: SpendFrontierSnapshot): SpendStopDecision {
     const now = this.now()
     const elapsedMs = Math.max(0, now - this.startedAtMs)
@@ -276,10 +246,9 @@ export class SpendController {
     if (this.deadlineMs > 0 && now >= this.deadlineMs) reason = 'deadline_reached'
     else if (this.requestBudget > 0 && this.requestsUsed >= this.requestBudget) reason = 'request_budget_reached'
     else if (this.budgetUsd > 0 && spentUsd >= this.budgetUsd) reason = 'budget_exhausted'
-    else if (this.budgetUsd > 0 && spentUsd >= this.budgetUsd * this.targetSpendRatio) reason = 'spend_target_reached'
     else if (frontierEmpty) reason = 'frontier_provably_empty'
 
-    if (reason !== null) this.lastStopReason = reason
+    if (reason !== null) this.noteStop(reason)
     return {
       shouldStop: reason !== null,
       reason,
@@ -295,15 +264,21 @@ export class SpendController {
     }
   }
 
-  /** True when primary queue is drained and >25% USD & wall-clock remain for a closed-loop follow-up pass. */
+  /**
+   * True when the primary queue drained but operator budget remains: the caller keeps working the uncovered frontier
+   * (it exits on its own when a pass adds zero new work = provable frontier exhaustion). No pass cap, no fraction floor.
+   */
   shouldEnterClosedLoop(frontier: SpendFrontierSnapshot): boolean {
-    if (this.closedLoopPasses >= this.maxClosedLoopPasses) return false
     if (frontier.queuedLeads > 0 || frontier.inFlightLeads > 0) return false
-    const stop = this.evaluateStop({ ...frontier, unresolvedOperations: Math.max(1, frontier.unresolvedOperations) })
-    if (stop.shouldStop) return false
-    return stop.remainingUsdFraction > this.closedLoopMinRemainingFraction
-      && stop.remainingWallFraction > this.closedLoopMinRemainingFraction
+    return !this.evaluateStop({ ...frontier, unresolvedOperations: Math.max(1, frontier.unresolvedOperations) }).shouldStop
       && this.canSpendFromPool('closed_loop', 0.01)
+  }
+
+  /** Record the exact reason the run stopped (first terminal reason wins; host stops carry a short detail label). */
+  noteStop(reason: SpendStopReason, detail?: string): void {
+    if (this.lastStopReason !== null && this.lastStopReason !== 'frontier_provably_empty') return
+    this.lastStopReason = reason
+    this.lastStopDetail = detail ? detail.slice(0, 120) : undefined
   }
 
   /** Mark entry into a closed-loop follow-up pass. */
@@ -317,7 +292,6 @@ export class SpendController {
     return {
       budgetUsd: this.budgetUsd,
       spentUsd: Math.round(this.currentSpentUsd() * 1_000_000) / 1_000_000,
-      targetSpendRatio: this.targetSpendRatio,
       hasReasoningPool: this.hasReasoningPool,
       allocationsUsd: this.allocationsUsd(),
       poolSpendUsd: {
@@ -330,6 +304,7 @@ export class SpendController {
       recommendedConcurrency: this.recommendedConcurrency(queuedLeads),
       closedLoopPasses: this.closedLoopPasses,
       stopReason: this.lastStopReason,
+      ...(this.lastStopDetail ? { stopDetail: this.lastStopDetail } : {}),
       truncated: this.lastStopReason !== null && this.lastStopReason !== 'frontier_provably_empty',
       remainingUsdFraction: this.remainingUsdFraction(),
       remainingWallFraction: this.remainingWallFraction(),

@@ -466,7 +466,7 @@ describe('static route sealing, Server Action page routes, and shared-origin lea
   }
 
   test('C9-A Bug 3: deterministic-first comparator orders sca_config, sibling_diff by severity (missing guard hop first), then priority', () => {
-    const llmHigh = dossier({ id: 'llm', appId: 'repo-b', summary: 'LLM: coupon stacking', evidenceSource: 'llm_audit', priority: 99, pathTemplate: '/api/coupons' })
+    const llmHigh = dossier({ id: 'llm', appId: 'repo-b', summary: 'LLM: coupon stacking', evidenceSource: 'llm_audit', priority: 99, pathTemplate: '/api/coupons', line: undefined }) // untraced speculation (v11 traced dossiers rank 2.5)
     const matrix = dossier({ id: 'mtx', appId: 'repo-b', summary: 'matrix: tenant read', evidenceSource: 'static_matrix', priority: 80, pathTemplate: '/api/reports' })
     const sibMedium = dossier({ id: 'sib_m', appId: 'repo-a', summary: 'weak guard', evidenceSource: 'sibling_diff', anomalyKind: 'weak_guard_vs_siblings', priority: 90, pathTemplate: '/api/a' })
     const sibHighAdmin = dossier({ id: 'sib_h_admin', appId: 'repo-a', summary: 'missing admin', evidenceSource: 'sibling_diff', anomalyKind: 'missing_admin_vs_siblings', priority: 96, pathTemplate: '/api/b' })
@@ -1005,50 +1005,6 @@ describe('anon sentinel and corroborated-verify prompt hints', () => {
       )
     })
 
-    test('live runOption7V9Engine does not drop a multi-origin card from Wave-2 after 1 origin confirms while another origin still has unconfirmed leads', async () => {
-      const startedAt = 1_700_000_000_000
-      let nowMs = startedAt
-      const wave2Prompts: string[] = []
-      const leadA: CodeAuditHypothesis = { id: 'mo_a', origin: ORIGIN_A, method: 'POST', pathTemplate: '/api/docs', category: 'documents_storage', priority: 90, summary: 'doc lead on alpha' }
-      const leadB: CodeAuditHypothesis = { id: 'mo_b', origin: ORIGIN_B, method: 'POST', pathTemplate: '/api/files', category: 'documents_storage', priority: 90, summary: 'file lead on beta' }
-      const result = await runOption7V9Engine({
-        leadMarketEnabled: false,
-        runId: 'run_ca_w1_multi_origin_wave2',
-        allowedOrigins: [ORIGIN_A, ORIGIN_B],
-        routes: [makeRoute(ORIGIN_A, 'POST', '/api/docs'), makeRoute(ORIGIN_B, 'POST', '/api/files')],
-        principals: [ANON_PRINCIPAL],
-        codeAuditHypotheses: [leadA, leadB],
-        maxAssets: 1,
-        maxTurnsPerBranch: 14,
-        assetConcurrency: 1,
-        now: () => nowMs,
-        deadlineMs: startedAt + 30 * 60_000,
-        runStartedAtMs: startedAt,
-        transport: async req => ({ status: 200, exchangeId: `w_${req.origin}_${req.path}`, bodyText: '{"ok":true}' }),
-        verifier: async req => ({
-          verified: req.draft.terminal.origin === ORIGIN_A,
-          reason: req.draft.terminal.origin === ORIGIN_A ? 'confirmed on alpha' : 'unconfirmed on beta',
-        }),
-        turnDriver: async req => {
-          nowMs += 1_000
-          const cont = req.messages.find(m => m.role === 'user' && m.content.startsWith('Wave-2 deep-dive continuation'))
-          if (cont) {
-            if (req.turn === 1) wave2Prompts.push(cont.content)
-            if (req.turn === 1) return [{ tool: 'http_send', principalId: 'anon', origin: ORIGIN_B, method: 'POST', path: '/api/files', body: '{}' }]
-            return [{ tool: 'complete', summary: 'wave-2 done' }]
-          }
-          if (req.turn === 1) return [{ tool: 'http_send', principalId: 'anon', origin: ORIGIN_A, method: 'POST', path: '/api/docs', body: '{}' }]
-          if (req.turn === 2) return [{ tool: 'verify_chain', terminalExchangeId: 'ex_1', invariant: 'privilege_boundary' }]
-          return [{ tool: 'complete', summary: 'wave-1 done' }]
-        },
-      })
-      assert.equal(result.assets.length, 1, 'both origins must share one multi-origin card')
-      assert.equal(result.confirmedFindings.length, 1, 'ORIGIN_A confirmed in Wave-1')
-      assert.equal(result.confirmedFindings[0]?.terminal.origin, ORIGIN_A)
-      assert.ok((result.wave2?.rounds ?? 0) >= 1, `Wave-2 must not drop multi-origin card after 1 origin confirms: ${JSON.stringify(result.wave2)}`)
-      assert.ok(wave2Prompts.length >= 1, 'Wave-2 continuation prompt must be issued for the remaining unconfirmed origin')
-      assert.ok(wave2Prompts[0]!.includes(ORIGIN_B), `Wave-2 prompt should surface unprobed ORIGIN_B: ${wave2Prompts[0]}`)
-    })
   })
 })
 

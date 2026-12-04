@@ -64,6 +64,10 @@
     "src/server/discovery/providers/phase0-recon.ts::paramDiscoveryConfidence",
     "src/server/discovery/surface/subdomain-discovery.ts::extractCtCandidates",
     "src/server/discovery/surface/subdomain-discovery.ts::rankDiscoveredAssets",
+    "src/server/engine/broker-policy.ts::computeBudgetGovernedTurnCap",
+    "src/server/engine/confirmed-endpoint-ledger.ts::countUnconfirmedMutationKeys",
+    "src/server/engine/probing-helpers.ts::isAssetFullyConfirmedForWave2",
+    "src/server/engine/tcp-race-barrier.ts::executeSynchronizedRaceBurst",
     "src/server/frontier-scheduler.ts::MAX_DEAD_END_WASTE_RATE",
     "src/server/github-auth.ts::DEFAULT_GITHUB_PAT_PATH",
     "src/server/github-auth.ts::resolveGithubPatPath",
@@ -152,7 +156,6 @@
     "src/server/tier3-approval.ts::bindBatchApprovalDecision",
     "src/server/tier3-approval.ts::registerBatchStateChangeGrants",
     "src/server/unified-diff.ts::validateUnifiedDiff",
-    "src/server/engine/tcp-race-barrier.ts::executeSynchronizedRaceBurst",
     "src/server/verify-claims.ts::VERIFY_RESULT_MARKER",
     "src/server/verify/floor/floor-recipe-engine.ts::buildReplayReceipt",
     "src/server/verify/floor/floor-recipe-engine.ts::planFloorCandidates",
@@ -257,6 +260,30 @@
       "owner": "kill-v8-stage2",
       "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
       "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/engine/broker-policy.ts::computeBudgetGovernedTurnCap",
+      "owner": "v11-m3a-uncuffed-hunters",
+      "ticket": "V11-M3A-WAVE2-RETIREMENT-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/engine/confirmed-endpoint-ledger.ts::countUnconfirmedMutationKeys",
+      "owner": "v11-m3a-uncuffed-hunters",
+      "ticket": "V11-M3A-WAVE2-RETIREMENT-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/engine/probing-helpers.ts::isAssetFullyConfirmedForWave2",
+      "owner": "v11-m3a-uncuffed-hunters",
+      "ticket": "V11-M3A-WAVE2-RETIREMENT-ORPHANS",
+      "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/engine/tcp-race-barrier.ts::executeSynchronizedRaceBurst",
+      "owner": "bughunt-xhigh-batch-01",
+      "ticket": "S02-V9-RACE-BURST-RAW-SOCKET-RETIRE",
+      "expires": "2026-12-15"
     },
     {
       "key": "src/server/graph-coordinator.ts::decideNext",
@@ -395,12 +422,6 @@
       "owner": "tierb-trim-det-engine",
       "ticket": "TIERB-N4-DET-ENGINE-CASCADE-ORPHANS",
       "expires": "2026-12-17"
-    },
-    {
-      "key": "src/server/engine/tcp-race-barrier.ts::executeSynchronizedRaceBurst",
-      "owner": "bughunt-xhigh-batch-01",
-      "ticket": "S02-V9-RACE-BURST-RAW-SOCKET-RETIRE",
-      "expires": "2026-12-15"
     },
     {
       "key": "src/server/verify/floor/floor-recipe-engine.ts::buildReplayReceipt",

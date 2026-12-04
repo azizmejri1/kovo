@@ -954,7 +954,7 @@ test('12: V9-B4 triage ranks auth-asymmetry & business assets ahead of pure tele
   }
 })
 
-test('13: V9-B5 pre-inlines jailed Auth X-Ray handler slices, caps white-box-primed per-asset source reads at 4, nudges at turn 10, emits verifyHint, and drops paygrid health/metrics', async () => {
+test('13: V9-B5 pre-inlines jailed Auth X-Ray handler slices, no longer caps white-box-primed per-asset source reads, nudges at turn 10, emits verifyHint, and drops paygrid health/metrics', async () => {
   await withLocalLabEnv(async () => {
   // 1. Real paygrid multi-origin + auth-xray (ALL /health, /health/history, /metrics) drops domain_health & domain_metrics
   const paygridSrc = join(REPO_ROOT, 'tests', 'fixtures', 'multihop-compat', 'apps', 'paygrid', 'src')
@@ -1014,7 +1014,7 @@ test('13: V9-B5 pre-inlines jailed Auth X-Ray handler slices, caps white-box-pri
     assert.equal(jailedSlices[0]!.file, 'api.ts')
     assert.ok(!jailedSlices[0]!.code.includes('MUST_NEVER_BE_INLINED'))
 
-    // 3. Per-asset SOURCE_READ_BUDGET_REACHED after the primed (8) source-call cap, Turn-10 nudge (with adjacency intact), verifyHint, and verify_chain optional args
+    // 3. v11: 9 distinct source calls all execute (retired primed 8-call cap), Turn-10 nudge (with adjacency intact), verifyHint, and verify_chain optional args
     const origin = 'http://127.0.0.1:43010'
     const routes: GridRoute[] = [
       { routeKey: `${origin} POST /v1/payouts/:id/approve`, origin, method: 'POST', pathTemplate: '/v1/payouts/:id/approve', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
@@ -1049,10 +1049,10 @@ test('13: V9-B5 pre-inlines jailed Auth X-Ray handler slices, caps white-box-pri
         }
         if (req.messages.some(m => m.role === 'user' && m.content.includes('Action nudge:'))) sawTurn10Nudge = true
 
-        // On first asset (financial_ledger): issue 9 source calls across turns 1..9, 1 GET on turn 10 -> triggers SOURCE_READ_BUDGET_REACHED on turn 9 & turn-10 nudge before turn 11!
+        // On first asset (financial_ledger): issue 9 distinct source calls across turns 1..9 (all execute), 1 GET on turn 10 -> turn-10 nudge before turn 11!
         if (req.asset.assetId === 'asset_financial_ledger') {
-          if (req.turn <= 5) return [{ tool: 'read_source', path: 'api.ts', startLine: 1, endLine: 4 }]
-          if (req.turn <= 9) return [{ tool: 'grep_source', query: 'approved' }]
+          if (req.turn <= 5) return [{ tool: 'read_source', path: 'api.ts', startLine: 1, endLine: req.turn }]
+          if (req.turn <= 9) return [{ tool: 'grep_source', query: `approved${req.turn}` }]
           if (req.turn === 10) return [{ tool: 'http_send', principalId: 'member_a', origin, method: 'GET', path: '/v1/health-check' }]
           if (req.turn === 11) return [{ tool: 'http_send', principalId: 'member_a', origin, method: 'POST', path: '/v1/payouts/p1/approve', body: '{}' }]
           if (req.turn === 12) {
@@ -1069,12 +1069,8 @@ test('13: V9-B5 pre-inlines jailed Auth X-Ray handler slices, caps white-box-pri
     })
 
     const finResults = seenToolResults.get('asset_financial_ledger') ?? []
-    const budgetErr = finResults.find(r => r.errorCode === 'SOURCE_READ_BUDGET_REACHED')
-    assert.ok(budgetErr, `expected SOURCE_READ_BUDGET_REACHED once the white-box-primed cap (8) is spent, got: ${JSON.stringify(finResults.slice(0, 10))}`)
-    assert.equal(budgetErr.limit, 8, 'pre-inlined Auth X-Ray slices on Turn 1 tighten the combined source-read cap to 8 (12 without)')
-    assert.ok(String(budgetErr.message ?? '').includes('Source-read cap (8) reached'), `expected structured source-cap nudge, got: ${String(budgetErr.message)}`)
-    assert.ok(String(budgetErr.hint ?? '').includes('already inspected 8 source slice'), `expected actionable source budget hint, got: ${String(budgetErr.hint)}`)
-    assert.equal(finResults.filter(r => r.ok === true && (r.tool === 'read_source' || r.tool === 'grep_source')).length <= 8, true, 'at most 8 source reads may execute')
+    assert.equal(finResults.filter(r => r.errorCode === 'SOURCE_READ_BUDGET_REACHED' || r.errorCode === 'SOURCE_CALL_IDENTICAL_REPEAT').length, 0, `distinct source calls are never capped: ${JSON.stringify(finResults.slice(0, 10))}`)
+    assert.equal(finResults.filter(r => r.ok === true && (r.tool === 'read_source' || r.tool === 'grep_source')).length, 9, 'all 9 distinct source reads execute (retired primed 8-call cap)')
     assert.equal(sawTurn10Nudge, true, 'expected turn-10 live-execution nudge after 10 turns with 0 mutations and 0 verify_chain calls')
     assert.equal(sawPreInlinedSnippet, true, 'expected white-box Turn 1 system prompt to pre-inline handler snippets')
     const postRes = finResults.find(r => typeof r.verifyHint === 'string')
@@ -1968,103 +1964,6 @@ const c2Route = (origin: string, method: string, pathTemplate: string): GridRout
 })
 const C2_PRINCIPALS: GridPrincipal[] = [{ id: 'member_a', tenantId: 'org_a', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false }]
 
-interface Wave2ScenarioOpts {
-  readonly deadlineMinutes?: number; readonly elapsedMinutes?: number; readonly maxTurnsPerBranch?: number
-  readonly budgetUsd?: number; readonly spentUsd?: number; readonly verifierConfirms?: boolean; readonly maxTotalTurns?: number
-}
-
-async function runWave2Scenario(opts: Wave2ScenarioOpts) {
-  const startedAt = 1_700_000_000_000
-  let nowMs = startedAt + (opts.elapsedMinutes ?? 0) * 60_000
-  const continuationPrompts: string[] = []
-  const wave2Turns: number[] = []
-  let verifierCalls = 0
-  const result = await runOption7V9Engine({
-    leadMarketEnabled: false,
-    runId: 'run_v9_c2_wave2',
-    allowedOrigins: [C2_PRIMARY, C2_SECONDARY],
-    routes: [c2Route(C2_PRIMARY, 'POST', '/v1/payouts/:id/approve'), c2Route(C2_SECONDARY, 'POST', '/oauth/token')],
-    principals: C2_PRINCIPALS,
-    maxTurnsPerBranch: opts.maxTurnsPerBranch ?? 24,
-    assetConcurrency: 1,
-    now: () => nowMs,
-    ...(opts.deadlineMinutes !== undefined ? { deadlineMs: startedAt + opts.deadlineMinutes * 60_000, runStartedAtMs: startedAt } : {}),
-    ...(opts.budgetUsd !== undefined ? { budgetUsd: opts.budgetUsd, spentUsd: () => opts.spentUsd ?? 0 } : {}),
-    ...(opts.maxTotalTurns !== undefined ? { maxTotalTurns: opts.maxTotalTurns } : {}),
-    transport: async req => ({ status: req.method === 'POST' ? 200 : 404, exchangeId: `w_${req.method}_${req.path}`, bodyText: '{"ok":true}' }),
-    verifier: async () => {
-      verifierCalls += 1
-      return opts.verifierConfirms === true
-        ? { verified: true, reason: 'confirmed via test verifier' }
-        : { verified: false, reason: 'missing cross-principal differential control' }
-    },
-    turnDriver: async (req): Promise<readonly InvestigatorAction[]> => {
-      nowMs += 1_000
-      const continuation = req.messages.find(m => m.role === 'user' && m.content.startsWith('Wave-2 deep-dive continuation'))
-      if (continuation) {
-        if (req.turn === 1) continuationPrompts.push(continuation.content)
-        wave2Turns.push(req.turn)
-        if (req.turn === 1) return [{ tool: 'http_send', principalId: 'member_a', origin: C2_SECONDARY, method: 'POST', path: '/oauth/token', body: '{}' }]
-        return [{ tool: 'complete', summary: 'wave-2 slice done' }]
-      }
-      if (req.turn === 1) return [{ tool: 'http_send', principalId: 'member_a', origin: C2_PRIMARY, method: 'POST', path: '/v1/payouts/p1/approve', body: '{}' }]
-      if (req.turn === 2) return [{ tool: 'verify_chain', terminalExchangeId: 'ex_1', invariant: 'privilege_boundary' }]
-      return [{ tool: 'complete', summary: 'wave-1 done' }]
-    },
-  })
-  return { result, continuationPrompts, wave2Turns, verifierCalls }
-}
-
-test('21: V9-C2 Wave-2 continuation re-enters high-signal unconfirmed branches when wall-clock & USD remain, and skips cleanly when tight', async () => {
-  // 30m run, ~1m used, $1 of $10 spent: high-signal (2xx mutation + verify reject) unconfirmed asset gets a Wave-2 slice.
-  const live = await runWave2Scenario({ deadlineMinutes: 30, maxTurnsPerBranch: 24, budgetUsd: 10, spentUsd: 1 })
-  const w2 = live.result.wave2!
-  assert.ok(w2, 'run result must carry wave2 telemetry')
-  assert.equal(w2.skippedReason, undefined, `wave-2 must not be skipped: ${JSON.stringify(w2)} notes=${JSON.stringify(live.result.notes)}`)
-  assert.ok(w2.rounds >= 1 && w2.rounds <= 3, `expected 1..3 wave-2 rounds, got ${w2.rounds}`)
-  assert.ok(w2.slices >= 1 && w2.slices <= w2.rounds * 4, `expected bounded wave-2 slices, got ${w2.slices}`)
-  assert.ok(w2.turns > 0 && w2.turns === live.wave2Turns.length, `wave-2 turns must be accounted (${w2.turns} vs ${live.wave2Turns.length})`)
-  assert.equal(w2.turnCap, 444, '30-minute, 2-origin run scales the global turn ceiling to 30*14 + 2*12 = 444 (computeV9TotalTurnCap)')
-  assert.ok(live.result.turnsExecuted <= 444)
-  assert.ok(Math.max(...live.wave2Turns) <= 20, 'wave-2 slices are capped at min(20, maxTurnsPerBranch) turns')
-  const prompt = live.continuationPrompts[0] ?? ''
-  assert.ok(prompt.includes('Do NOT restart discovery'), 'continuation prompt must resume rather than restart')
-  assert.ok(prompt.includes('Prior verify_chain rejects') && prompt.includes('missing cross-principal differential control'), `continuation prompt must summarize verify_chain rejects:\n${prompt}`)
-  assert.ok(prompt.includes(`NOT probed yet`) && prompt.includes(C2_SECONDARY), `continuation prompt must surface unprobed secondary origins:\n${prompt}`)
-  assert.ok(prompt.includes('POST https://app.example.test/v1/payouts/p1/approve -> 200'), `continuation prompt must list prior live exchanges:\n${prompt}`)
-  // Round 2+ only re-enters assets whose signal grew: round 1's new secondary-origin 2xx qualifies; round 2 merely repeats it, so no round 3.
-  assert.equal(w2.rounds, 2, `repeating an identical mutation must not earn another round: ${JSON.stringify(w2)}`)
-  assert.equal(live.result.confirmedFindings.length, 0)
-
-  // Tight runs skip cleanly and instantly.
-  const noDeadline = await runWave2Scenario({ maxTurnsPerBranch: 24 })
-  assert.equal(noDeadline.result.wave2?.rounds, 0)
-  assert.equal(noDeadline.result.wave2?.skippedReason, 'no wall-clock deadline configured')
-  assert.equal(noDeadline.continuationPrompts.length, 0)
-
-  const tightTurns = await runWave2Scenario({ deadlineMinutes: 30, maxTurnsPerBranch: 4 })
-  assert.ok(String(tightTurns.result.wave2?.skippedReason).includes('maxTurnsPerBranch 4'), JSON.stringify(tightTurns.result.wave2))
-  assert.equal(tightTurns.continuationPrompts.length, 0)
-
-  const lateClock = await runWave2Scenario({ deadlineMinutes: 30, elapsedMinutes: 25 })
-  assert.ok(String(lateClock.result.wave2?.skippedReason).includes('remaining wall-clock'), JSON.stringify(lateClock.result.wave2))
-  assert.equal(lateClock.continuationPrompts.length, 0)
-
-  const expired = await runWave2Scenario({ deadlineMinutes: 30, elapsedMinutes: 31 })
-  assert.equal(expired.result.wave2?.skippedReason, 'no wall-clock time remaining')
-
-  const spent = await runWave2Scenario({ deadlineMinutes: 30, budgetUsd: 10, spentUsd: 8.5 })
-  assert.ok(String(spent.result.wave2?.skippedReason).includes('remaining USD budget 15%'), JSON.stringify(spent.result.wave2))
-  assert.equal(spent.continuationPrompts.length, 0)
-
-  const turnCapped = await runWave2Scenario({ deadlineMinutes: 30, maxTotalTurns: 2 })
-  assert.ok(String(turnCapped.result.wave2?.skippedReason).includes('global turn cap 2'), JSON.stringify(turnCapped.result.wave2))
-
-  const confirmed = await runWave2Scenario({ deadlineMinutes: 30, verifierConfirms: true })
-  assert.ok(confirmed.result.confirmedFindings.length >= 1)
-  assert.equal(confirmed.result.wave2?.skippedReason, 'no high-signal unconfirmed branches', 'confirmed assets never get a Wave-2 slice')
-})
-
 test('22: V9-C2 Turn-1 kickoff carries a compact, deduplicated Exact Known Routes by Origin directory covering secondary origins + X-Ray routes', async () => {
   const billing = 'https://billing.example.test', idp = 'https://idp.example.test', quiet = 'https://quiet.example.test'
   const jailRoot = mkdtempSync(join(tmpdir(), 'kovo-v9-c2-routes-'))
@@ -2115,7 +2014,7 @@ test('22: V9-C2 Turn-1 kickoff carries a compact, deduplicated Exact Known Route
   }
 })
 
-test('23: V9-C2 combined read_source + grep_source cap tightens to 8 with white-box hypotheses on Turn 1 (12 without) and returns a structured live-execution nudge', async () => {
+test('23: v11 source tools carry no per-asset cap (retired 8 / 12) — only identical zero-progress repeats get a structured nudge', async () => {
   const jailRoot = mkdtempSync(join(tmpdir(), 'kovo-v9-c2-srccap-'))
   try {
     writeFileSync(join(jailRoot, 'api.ts'), 'export function approve() {\n  return true\n}\n', 'utf8')
@@ -2126,7 +2025,7 @@ test('23: V9-C2 combined read_source + grep_source cap tightens to 8 with white-
         leadMarketEnabled: false,
         runId: `run_v9_c2_srccap_${withHypotheses ? 'wb' : 'plain'}`, allowedOrigins: [C2_PRIMARY],
         routes: [c2Route(C2_PRIMARY, 'POST', '/v1/payouts/:id/approve')], principals: C2_PRINCIPALS, repoDir: jailRoot,
-        maxAssets: 1, maxTurnsPerBranch: 16, assetConcurrency: 1,
+        maxAssets: 1, maxTurnsPerBranch: 24, assetConcurrency: 1,
         ...(withHypotheses ? { codeAuditHypotheses: [{ id: 'h1', method: 'POST', pathTemplate: '/v1/payouts/:id/approve', summary: 'approve handler lacks an ownership check', priority: 95 }] } : {}),
         transport: async () => ({ status: 200, exchangeId: 'w_ok', bodyText: '{}' }),
         verifier: async () => ({ verified: false, reason: 'n/a' }),
@@ -2136,26 +2035,25 @@ test('23: V9-C2 combined read_source + grep_source cap tightens to 8 with white-
             if (m.role !== 'tool' || !m.name || byCall.has(m.name)) continue
             try { byCall.set(m.name, JSON.parse(m.content) as Record<string, unknown>) } catch { byCall.set(m.name, { raw: true }) }
           }
-          if (req.turn <= 14) return [req.turn % 2 === 0 ? { tool: 'grep_source', query: 'approve' } : { tool: 'read_source', path: 'api.ts', startLine: 1, endLine: 3 }]
+          // 14 distinct source calls, then the same read three times (2 allowed, the 3rd is an identical zero-progress repeat).
+          if (req.turn <= 14) return [req.turn % 2 === 0 ? { tool: 'grep_source', query: `approve${req.turn}` } : { tool: 'read_source', path: 'api.ts', startLine: 1, endLine: req.turn }]
+          if (req.turn <= 17) return [{ tool: 'read_source', path: 'api.ts', startLine: 2, endLine: 3 }]
           return [{ tool: 'complete', summary: 'done' }]
         },
       })
       return { outputs: [...byCall.values()], kickoff }
     }
-    const wb = await runCapScenario(true)
-    const capped = wb.outputs.filter(o => o.errorCode === 'SOURCE_READ_BUDGET_REACHED')
-    assert.equal(wb.outputs.length, 14, `all 14 source call results are observed: ${JSON.stringify(wb.outputs.map(o => o.errorCode ?? o.ok ?? Object.keys(o).join('|')))}`)
-    assert.equal(capped.length, 6, 'with white-box hypotheses only 8 of 14 source calls may execute')
-    assert.equal(capped[0]!.limit, 8)
-    assert.equal(capped[0]!.message, 'Source-read cap (8) reached — use the routes/hypotheses already in context and execute live http_send / hmac_sign / race_burst / verify_chain calls now.')
-    assert.equal(capped[0]!.wireSent, false)
-    assert.ok(wb.kickoff.includes('Source-read budget: 8 combined read_source/grep_source call(s)'), `kickoff must announce the tight budget:\n${wb.kickoff}`)
-
-    const plain = await runCapScenario(false)
-    const plainCapped = plain.outputs.filter(o => o.errorCode === 'SOURCE_READ_BUDGET_REACHED')
-    assert.equal(plainCapped.length, 2, 'without white-box context the wider 12-call cap applies')
-    assert.equal(plainCapped[0]!.limit, 12)
-    assert.ok(!plain.kickoff.includes('Source-read budget:'))
+    for (const withHypotheses of [true, false]) {
+      const run = await runCapScenario(withHypotheses)
+      assert.equal(run.outputs.length, 17, `all 17 source call results are observed: ${JSON.stringify(run.outputs.map(o => o.errorCode ?? o.ok ?? Object.keys(o).join('|')))}`)
+      assert.equal(run.outputs.filter(o => o.errorCode === 'SOURCE_READ_BUDGET_REACHED').length, 0, 'no per-asset source cap')
+      const repeats = run.outputs.filter(o => o.errorCode === 'SOURCE_CALL_IDENTICAL_REPEAT')
+      assert.equal(repeats.length, 1, 'only the 3rd identical repeat is refused')
+      assert.equal(repeats[0]!.wireSent, false)
+      assert.equal(repeats[0]!.repeatLimit, 2)
+      assert.ok(run.kickoff.includes('have no per-asset quota'), `kickoff must announce the uncapped source tools:\n${run.kickoff}`)
+      assert.ok(!run.kickoff.includes('Source-read budget:'))
+    }
   } finally {
     rmSync(jailRoot, { recursive: true, force: true })
   }
