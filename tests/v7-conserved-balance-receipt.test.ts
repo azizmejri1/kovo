@@ -995,4 +995,52 @@ test('R9: async.awaitResult multi-attempt POST and uncited browser op fail close
   const leakRecs = rpcRaceLeak.transcript.list().filter(r => r.op === 'race' && r.error)
   assert.equal(leakRecs.length, 2, 'both burst items must be recorded with full elapsed duration covering slow sibling')
   assert.ok(leakRecs.every(r => r.durationMs >= 180), 'recorded error duration must span until slow sibling settled')
+
+  // 7. R12 parity across verifyReceipt + cited-confounder guard on single-step business_logic overdraft:
+  //    (a) uncited mutating exchange inside [before..after] MUST fail closed in verifyReceipt (matching evaluateClaims)
+  //    (b) citing the confounding sibling mutation in receipt.exchangeIds or controlExchangeIds MUST ALSO fail closed!
+  const blLog = new HostFactLog()
+  const blPersona = { actor: 'member_a', actorRole: 'member' as const, actorTenant: 'tenant-a', ambientAuth: 'bearer' as const }
+  blLog.recordExchange({ exchangeId: 'bl_pre', seq: 1, method: 'GET', origin: ORIGIN, pathAndQuery: '/api/wallets/1001', status: 200, requestHeaders: {}, rawRequestBody: null, responseHeaders: { 'content-type': 'application/json' }, rawResponseBody: '{"id":"1001","balance":100}', ...blPersona, arm: 'control', evidenceRole: 'baseline_read', durationMs: 5, timestampMs: 1000, cleanSession: true })
+  blLog.recordExchange({ exchangeId: 'bl_xref1', seq: 2, method: 'POST', origin: ORIGIN, pathAndQuery: '/api/wallets/2002/transfer', status: 200, requestHeaders: {}, rawRequestBody: '{"wallet_id":"1001","amount":100}', responseHeaders: { 'content-type': 'application/json' }, rawResponseBody: '{"id":"tx-1"}', ...blPersona, arm: 'setup', durationMs: 5, timestampMs: 1050, cleanSession: true })
+  blLog.recordExchange({ exchangeId: 'bl_probe', seq: 3, method: 'POST', origin: ORIGIN, pathAndQuery: '/api/wallets/1001/redeem', status: 200, requestHeaders: {}, rawRequestBody: '{"amount":200}', responseHeaders: { 'content-type': 'application/json' }, rawResponseBody: '{"id":"rd-1"}', ...blPersona, arm: 'probe', evidenceRole: 'mutation', durationMs: 5, timestampMs: 1100, cleanSession: true })
+  blLog.recordExchange({ exchangeId: 'bl_post', seq: 4, method: 'GET', origin: ORIGIN, pathAndQuery: '/api/wallets/1001', status: 200, requestHeaders: {}, rawRequestBody: null, responseHeaders: { 'content-type': 'application/json' }, rawResponseBody: '{"id":"1001","balance":-100}', ...blPersona, arm: 'control', evidenceRole: 'post_read', durationMs: 5, timestampMs: 1200, cleanSession: true })
+  blLog.recordExchange({ exchangeId: 'bl_ctl', seq: 5, method: 'POST', origin: ORIGIN, pathAndQuery: '/api/wallets/1001/redeem', status: 409, requestHeaders: {}, rawRequestBody: '{"amount":200}', responseHeaders: { 'content-type': 'application/json' }, rawResponseBody: '{"error":"insufficient_funds"}', ...blPersona, arm: 'control', evidenceRole: 'denied_control', durationMs: 5, timestampMs: 1300, cleanSession: true })
+  const blTx = blLog.toReceiptTranscript()
+  // (a) Uncited confounder rejected in verifyReceipt:
+  const uncitedReceipt = buildProofReceipt({ vulnClass: 'business_logic', target: { origin: ORIGIN, method: 'POST', pathAndQuery: '/api/wallets/1001/redeem' }, exchangeIds: ['bl_pre', 'bl_probe', 'bl_post', 'bl_ctl'], claimedDelta: 'balance 100 -> -100' })
+  const uncitedV = verifyReceipt(uncitedReceipt, blTx)
+  assert.equal(uncitedV.confirmed, false, 'verifyReceipt must reject uncited mutating exchange inside [before..after]')
+  assert.equal((uncitedV.evidence as { citedWindowIncomplete?: boolean } | undefined)?.citedWindowIncomplete, true)
+  // (b) Cited confounder ALSO rejected in verifyReceipt (even when all 5 exchanges are cited!):
+  const citedReceipt = buildProofReceipt({ vulnClass: 'business_logic', target: { origin: ORIGIN, method: 'POST', pathAndQuery: '/api/wallets/1001/redeem' }, exchangeIds: ['bl_pre', 'bl_xref1', 'bl_probe', 'bl_post', 'bl_ctl'], claimedDelta: 'balance 100 -> -100' })
+  assert.equal(verifyReceipt(citedReceipt, blTx).confirmed, false, 'verifyReceipt must reject single-step overdraft confounded by a cited setup/different-route mutation')
+
+  // (c) R12 untimed-transcript reordering guard: citing confounder FIRST or LAST on an untimed transcript
+  //     MUST fail closed in BOTH verifyReceipt and evaluateClaims (host seq determines window membership).
+  const untimedLog = new HostFactLog()
+  untimedLog.recordExchange({ exchangeId: 'u_pre', seq: 1, method: 'GET', origin: ORIGIN, pathAndQuery: '/api/wallets/1001', status: 200, requestHeaders: {}, rawRequestBody: null, responseHeaders: { 'content-type': 'application/json' }, rawResponseBody: '{"id":"1001","balance":100}', ...blPersona, arm: 'control', evidenceRole: 'baseline_read', cleanSession: true })
+  untimedLog.recordExchange({ exchangeId: 'u_xref', seq: 2, method: 'POST', origin: ORIGIN, pathAndQuery: '/api/wallets/2002/transfer', status: 200, requestHeaders: {}, rawRequestBody: '{"wallet_id":"1001","amount":100}', responseHeaders: { 'content-type': 'application/json' }, rawResponseBody: '{"id":"tx-1"}', ...blPersona, arm: 'setup', cleanSession: true })
+  untimedLog.recordExchange({ exchangeId: 'u_probe', seq: 3, method: 'POST', origin: ORIGIN, pathAndQuery: '/api/wallets/1001/redeem', status: 200, requestHeaders: {}, rawRequestBody: '{"amount":200}', responseHeaders: { 'content-type': 'application/json' }, rawResponseBody: '{"id":"rd-1"}', ...blPersona, arm: 'probe', evidenceRole: 'mutation', cleanSession: true })
+  untimedLog.recordExchange({ exchangeId: 'u_post', seq: 4, method: 'GET', origin: ORIGIN, pathAndQuery: '/api/wallets/1001', status: 200, requestHeaders: {}, rawRequestBody: null, responseHeaders: { 'content-type': 'application/json' }, rawResponseBody: '{"id":"1001","balance":-100}', ...blPersona, arm: 'control', evidenceRole: 'post_read', cleanSession: true })
+  untimedLog.recordExchange({ exchangeId: 'u_ctl', seq: 5, method: 'POST', origin: ORIGIN, pathAndQuery: '/api/wallets/1001/redeem', status: 409, requestHeaders: {}, rawRequestBody: '{"amount":200}', responseHeaders: { 'content-type': 'application/json' }, rawResponseBody: '{"error":"insufficient_funds"}', ...blPersona, arm: 'control', evidenceRole: 'denied_control', cleanSession: true })
+  const uTx = untimedLog.toReceiptTranscript()
+  for (const [label, ids] of [
+    ['confounder-first', ['u_xref', 'u_pre', 'u_probe', 'u_post', 'u_ctl']],
+    ['confounder-last', ['u_pre', 'u_probe', 'u_post', 'u_ctl', 'u_xref']],
+  ] as const) {
+    const r = buildProofReceipt({ vulnClass: 'business_logic', target: { origin: ORIGIN, method: 'POST', pathAndQuery: '/api/wallets/1001/redeem' }, exchangeIds: [...ids], claimedDelta: 'balance 100 -> -100' })
+    assert.equal(verifyReceipt(r, uTx).confirmed, false, `untimed verifyReceipt (${label}) must reject`)
+  }
+  const uStore = new TranscriptStore(Buffer.from('r12-untimed-reorder'))
+  const usPre = recRead(uStore, '/api/wallets/1001', '{"id":"1001","balance":100}', 0, 'setup')
+  const usXref = recPost(uStore, '/api/wallets/2002/transfer', '{"wallet_id":"1001","amount":100}', 200, '{"id":"tx-1"}', 0, 'control')
+  const usProbe = recPost(uStore, '/api/wallets/1001/redeem', '{"amount":200}', 200, '{"id":"rd-1"}', 0, 'probe')
+  const usPost = recRead(uStore, '/api/wallets/1001', '{"id":"1001","balance":-100}', 0, 'control')
+  const usCtl = recPost(uStore, '/api/wallets/1001/redeem', '{"amount":200}', 409, '{"error":"insufficient_funds"}', 0, 'control')
+  for (const ctlIds of [[usXref.exchangeId, usCtl.exchangeId], [usCtl.exchangeId, usXref.exchangeId]]) {
+    const c = [{ kind: 'impact' as const, impactClass: 'business_logic' as const, beforeExchangeId: usPre.exchangeId, probeExchangeId: usProbe.exchangeId, afterExchangeId: usPost.exchangeId, controlExchangeIds: ctlIds }]
+    assert.equal(evaluateClaims(uStore, c, { claimedImpact: 'business_logic' }).passed, false, 'evaluateClaims must reject cited confounder regardless of controlExchangeIds order')
+    assert.equal(evaluateClaims(uStore, c, { claimedImpact: 'business_logic', factLog: HostFactLog.fromTranscriptStore(uStore) }).passed, false, 'evaluateClaims (factLog) must reject cited confounder regardless of order')
+  }
 })

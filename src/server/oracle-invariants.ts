@@ -3061,8 +3061,7 @@ export function assessBusinessLogicImpact(input: ImpactInput): BusinessLogicAsse
   labels.protectedFields = labels.changedFields.filter(path => isProtectedField(path))
   labels.oracleDeclared = hasOracle(input.oracleEvents, ['invariant_violation', 'workflow_skip', 'race_double_spend', 'state_delta', 'privilege_escalation'])
 
-  // A creator step can establish ownership of a fresh resource id for *attribution* only (binding
-  // the delta to this replay rather than a concurrent writer). `resourceBound` is never impact.
+  // Creator step establishes ownership for attribution only (`resourceBound` is never impact).
   const createdResourceIds = new Set<string>()
   for (const step of steps) {
     if (step === mutatingProbe || steps.indexOf(step) >= steps.indexOf(mutatingProbe) ||
@@ -3089,8 +3088,7 @@ export function assessBusinessLogicImpact(input: ImpactInput): BusinessLogicAsse
   }
   const beforeFields = beforeRead?.json !== undefined ? flattenJson(beforeRead.json) : new Map<string, string>()
   const afterFields = afterRead?.json !== undefined ? flattenJson(afterRead.json) : new Map<string, string>()
-  // Raw body substring attribution matches only non-trivial (>=8 char) tokens so short numeric
-  // operands (e.g. `amount: 25` or `qty: 1`) never falsely match inside unrelated values like `125`.
+  // Raw body substring attribution uses >=8 char tokens only.
   const attributable = labels.changedFields.some(path => {
     const afterVal = afterFields.get(path)
     if (afterVal === undefined) return false
@@ -3135,8 +3133,7 @@ export function assessBusinessLogicImpact(input: ImpactInput): BusinessLogicAsse
     sameRoute(control, mutatingProbe) &&
     !isBogusIdSelectivity404(control, mutatingProbe, steps) && !isUnprovenEntityControl(control, mutatingProbe, steps) &&
     steps.indexOf(control) < steps.indexOf(mutatingProbe))
-  // Cross-tenant control read must bind to an object ID on the same object route (never a parent
-  // collection prefix) and be corroborated by a victim readback.
+  // Cross-tenant control read binds to an object ID on the same route with victim readback.
   const probeIsObjectScoped = isObjectScopedRequest(mutatingProbe)
   const crossTenantControlRead = probeIsObjectScoped && resourceTenant !== null && probeTenants.size > 0 &&
     !probeTenants.has(resourceTenant) && steps.some(control =>
@@ -3159,10 +3156,7 @@ export function assessBusinessLogicImpact(input: ImpactInput): BusinessLogicAsse
     }
   }
 
-  // Verified repeated terminal transition (`R4-C-4`): existing resource ID + mandatory pre-first,
-  // intermediate, and post-second readbacks + equal-magnitude double effect + complete cited window
-  // + host-recorded refusal/boundary control OR crossed host-declared bound (field names alone
-  // classify only and NEVER satisfy the proof!).
+  // Verified repeated terminal transition (R4-C-4): existing resource, 3 readbacks, double effect, complete window, control/bound.
   const repeated = findVerifiedRepeatedTransition(steps, combinedHostFields, labels.oracleDeclared, input.allTranscriptSteps)
   if (repeated.citedWindowIncomplete) {
     labels.citedWindowIncomplete = true
@@ -3197,9 +3191,7 @@ export function assessBusinessLogicImpact(input: ImpactInput): BusinessLogicAsse
       evidence: labels,
     }
   }
-  // R4-C-4: A repeated equal-magnitude transition on a named field WITHOUT a refusal/boundary
-  // control or crossed host-declared bound (e.g. normal add-to-cart, wallet deposit, quantity
-  // increment twice) MUST reject here and never fall through to single-step protected-field shortcuts.
+  // R4-C-4: Repeated transition without refusal/boundary control or bound must reject.
   if (repeated.verified && !repeatedControl.satisfied) {
     return {
       required: true,
@@ -3209,47 +3201,37 @@ export function assessBusinessLogicImpact(input: ImpactInput): BusinessLogicAsse
     }
   }
 
-  // Single-step host-declared bound violation (e.g., single overdraft crossing floor=0 or cap),
-  // or refusal-control-backed conservation overdraft driving a conserved balance negative.
-  // Both paths enforce probe attribution (`attributable || oracleDeclared` or exact probe-operand
-  // arithmetic attribution) so an unrelated concurrent/background writer can never satisfy them.
-  if (labels.persisted) {
-    const singleBound = checkSingleStepBoundCrossed({
-      mutatingProbe,
-      beforeFields,
-      afterFields,
-      changedFields: labels.changedFields,
-      invariantBounds: input.invariantBounds,
-      baseAttributable: attributable,
-      oracleDeclared: labels.oracleDeclared,
-    })
-    if (singleBound.crossed) {
-      labels.boundCrossed = true
-      return {
-        required: true,
-        satisfied: true,
-        reason: singleBound.reason,
-        evidence: labels,
-      }
+  // Single-step bound / refusal overdraft (reject if another mutating/browser step confounds [beforeRead..afterRead]).
+  const order = input.allTranscriptSteps?.length ? new Map(input.allTranscriptSteps.map((s, i) => [s.id, i + 1])) : undefined
+  const bIdx = beforeRead ? steps.indexOf(beforeRead) : -1, aIdx = afterRead ? steps.indexOf(afterRead) : -1
+  const bSeq = beforeRead ? stepSeqOf(beforeRead, order) : null, aSeq = afterRead ? stepSeqOf(afterRead, order) : null, pSeq = stepSeqOf(mutatingProbe, order)
+  const pIv = stepIntervalOf(mutatingProbe), bIv = beforeRead ? stepIntervalOf(beforeRead) : null, aIv = afterRead ? stepIntervalOf(afterRead) : null
+  const confounded = labels.persisted && bIdx >= 0 && aIdx > bIdx && steps.some((s, idx) => {
+    const br = (s.method ?? '').toUpperCase() === 'BROWSER'
+    if (s === mutatingProbe || (!stepMutatesState(s) && !br) || (!isSuccess(s.status) && s.status !== null && !br)) return false
+    const sSeq = stepSeqOf(s, order), sIv = stepIntervalOf(s)
+    const inSeq = bSeq !== null && aSeq !== null && sSeq !== null && sSeq > bSeq && sSeq < aSeq
+    const inTime = Boolean(bIv && aIv && sIv && sIv.start <= aIv.end && sIv.end >= bIv.start)
+    const inWin = inSeq || inTime || ((bSeq === null || aSeq === null || sSeq === null) && idx > bIdx && idx < aIdx)
+    const disjointProbe = sIv && pIv ? (sIv.end < pIv.start || sIv.start > pIv.end) : (sSeq !== null && pSeq !== null && sSeq !== pSeq)
+    return inWin && (!sameRoute(s, mutatingProbe) || s.arm === 'setup' || disjointProbe)
+  })
+  if (labels.persisted && !confounded) {
+    const sbArgs = {
+      mutatingProbe, beforeFields, afterFields, changedFields: labels.changedFields, baseAttributable: attributable, oracleDeclared: labels.oracleDeclared,
     }
-    const refusalOverdraft = findSingleStepRefusalBackedOverdraft({
-      steps,
-      mutatingProbe,
-      beforeFields,
-      afterFields,
-      changedFields: labels.changedFields,
-      baseAttributable: attributable,
-      oracleDeclared: labels.oracleDeclared,
-    })
-    if (refusalOverdraft.satisfied) {
-      labels.refusalControl = true
-      labels.boundCrossed = true
-      return {
-        required: true,
-        satisfied: true,
-        reason: refusalOverdraft.reason,
-        evidence: labels,
-      }
+    const sb = checkSingleStepBoundCrossed({ ...sbArgs, invariantBounds: input.invariantBounds })
+    if (sb.crossed) { labels.boundCrossed = true; return { required: true, satisfied: true, reason: sb.reason, evidence: labels } }
+    const ro = findSingleStepRefusalBackedOverdraft({ ...sbArgs, steps })
+    if (ro.satisfied) {
+      labels.refusalControl = true; labels.boundCrossed = true
+      return { required: true, satisfied: true, reason: ro.reason, evidence: labels }
+    }
+  }
+  if (confounded) {
+    return {
+      required: true, satisfied: false, evidence: labels,
+      reason: 'Single-step business-logic transition is confounded by another mutating exchange inside the cited [before..after] window.',
     }
   }
 
@@ -3261,9 +3243,7 @@ export function assessBusinessLogicImpact(input: ImpactInput): BusinessLogicAsse
       evidence: labels,
     }
   }
-  // A create-time caller-chosen *money* value (invoice amount, price) is not an invariant: the app
-  // may legitimately accept it, and no control arm binds it. Require the endpoint's declared
-  // invariant event for price/amount-only persistences on create-shaped probes.
+  // Create-time caller-chosen money value requires declared invariant event.
   const priceOnly = labels.protectedFields.length > 0 && labels.protectedFields.every(isPriceField)
   if (labels.persisted && priceOnly && !labels.oracleDeclared) {
     return {
