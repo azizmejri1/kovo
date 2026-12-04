@@ -47,6 +47,15 @@ export const CITING_COLUMNS: readonly EvidenceCitingColumn[] = Object.freeze([
     scopedToProtectedExchanges: true,
   },
   {
+    /** C3-P1 S6: redacted request-body artifact; same exchange-scoped lifecycle as the response body. */
+    table: 'broker_exchanges',
+    column: 'req_body_artifact_id',
+    encoding: 'scalar_id',
+    protectInTtl: true,
+    directArtifactColumn: true,
+    scopedToProtectedExchanges: true,
+  },
+  {
     table: 'replay_specs',
     column: 'proof_artifact_id',
     encoding: 'scalar_id',

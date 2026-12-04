@@ -14,6 +14,7 @@ import {
 } from '../domain.ts'
 import { purgeExpiredArtifacts } from './storage/artifact-ttl.ts'
 import type { ArtifactTtlPolicy, ArtifactTtlPurgeResult } from './storage/artifact-ttl.ts'
+import type { NamedSecret } from './redact.ts'
 import { CapabilityLedger, initCapabilityLedgerSchema, type CapabilityLedgerOptions } from './capability-ledger.ts'
 import { SqliteNonceLedgerPersistence } from './storage/repos/nonces.ts'
 import { validateCitingColumnsAgainstTables } from './evidence-citations.ts'
@@ -27,37 +28,11 @@ import { FindingsRepository } from './storage/repos/findings.ts'
 import { ProjectsRepository } from './storage/store-projects.ts'
 import { RunsRepository } from './storage/repos/runs.ts'
 import {
-  DEFAULT_EXCHANGE_RETENTION_DAYS,
-  DEFAULT_FTS_MAX_BODY_BYTES,
-  DEFAULT_FTS_MODE,
-  DEFAULT_MAX_FULL_FTS_DB_BYTES,
-  FtsModeRefusedError,
-  InvariantError,
-  MAX_FTS_MAX_BODY_BYTES,
-  MIN_FTS_MAX_BODY_BYTES,
-  SQLITE_DEFAULT_BUSY_TIMEOUT_MS,
-  SQLITE_JOURNAL_SIZE_LIMIT_BYTES,
-  STORE_SCHEMA_VERSION,
-  StoreSession,
-  TenantIsolationError,
-  TenantScopedSession,
-  assertConfirmedVerificationClass,
-  assessmentAssignments,
-  dataDirectory,
-  ftsModes,
-  openSqliteDatabase,
-  replayVerdictConfirmsRuntime,
-  resolvePageLimit,
-  resolvePageOffset,
-  runSqliteMigrations,
-  safeFileSize,
-  verificationClassForFinding,
-  type DbSession,
-  type FtsMode,
-  type MigrationContext,
-  type MigrationRunReport,
-  type MigrationStep,
-  type StoreOptions,
+  DEFAULT_EXCHANGE_RETENTION_DAYS, DEFAULT_FTS_MAX_BODY_BYTES, DEFAULT_FTS_MODE, DEFAULT_MAX_FULL_FTS_DB_BYTES, FtsModeRefusedError, InvariantError,
+  MAX_FTS_MAX_BODY_BYTES, MIN_FTS_MAX_BODY_BYTES, SQLITE_DEFAULT_BUSY_TIMEOUT_MS, SQLITE_JOURNAL_SIZE_LIMIT_BYTES, STORE_SCHEMA_VERSION, StoreSession,
+  TenantIsolationError, TenantScopedSession, assertConfirmedVerificationClass, assessmentAssignments, capUtf8Bytes, dataDirectory, ftsModes,
+  openSqliteDatabase, replayVerdictConfirmsRuntime, resolvePageLimit, resolvePageOffset, runSqliteMigrations, safeFileSize, verificationClassForFinding,
+  type DbSession, type FtsMode, type MigrationContext, type MigrationRunReport, type MigrationStep, type StoreOptions,
 } from './storage/store-session.ts'
 
 export {
@@ -111,15 +86,8 @@ export {
   type FactKind,
   type FindingProvenanceOptions,
   type FtsMode,
-  type GraphDigest,
-  type GraphEdge,
-  type JsonValue,
-  type LabContainerRow,
-  type LabTelemetryRow,
-  type MessageRow,
-  type PaginationOptions,
-  type PatchProposal,
-  type Project,
+  type GraphDigest, type GraphEdge, type JsonValue, type LabContainerRow, type LabTelemetryRow,
+  type MessageRow, type PaginationOptions, type PatchProposal, type Project,
   type ProjectSpec,
   type ProjectSpecSummary,
   type PruneExchangesOptions,
@@ -166,6 +134,15 @@ const ALLOWED_LAZY_RUNTIME_COLUMNS: Readonly<Record<string, ReadonlySet<string>>
     'fail_safe_reason',
   ]),
 }
+
+/** C3-P1 KIS: diagnostic-only, secret-free kernel-input snapshots (read offline by `scripts/kovo-why.ts`). */
+const KERNEL_INPUT_SNAPSHOTS_DDL = `CREATE TABLE IF NOT EXISTS kernel_input_snapshots (id TEXT PRIMARY KEY NOT NULL,
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, attempt_index INTEGER NOT NULL, oracle TEXT NOT NULL, op_id TEXT,
+  outcome TEXT NOT NULL, reason_code TEXT, snapshot_json TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS kernel_input_snapshots_run ON kernel_input_snapshots (run_id, attempt_index);`
+/** Finite per-exchange cap on persisted (already redacted) request bodies; truncation is reported to the caller. */
+const REQ_BODY_ARTIFACT_MAX_BYTES = 256 * 1024
+export type KernelInputSnapshotRow = typeof tables.kernelInputSnapshots.$inferSelect
 
 /**
  * Probe SQLite JSON1 (`json_extract` + `json_type`) capability once cleanly instead of catching
@@ -381,6 +358,8 @@ function repairKnownSchemaDrift(client: DatabaseSync, jsonSupported: boolean): v
     ctx.ensureColumn('personas', 'privilege', 'TEXT')
   }
   if (ctx.tableExists('runs')) ctx.ensureColumn('runs', 'allow_web_search', 'INTEGER NOT NULL DEFAULT 1')
+  if (ctx.tableExists('broker_exchanges')) ctx.ensureColumn('broker_exchanges', 'req_body_artifact_id', 'TEXT') // C3-P1 S6/KIS (additive)
+  if (ctx.tableExists('runs')) client.exec(KERNEL_INPUT_SNAPSHOTS_DDL)
   // Always ensure confirmation triggers match the current strict R2-12 SQL definition.
   installConfirmationGuards(ctx, jsonSupported)
 }
@@ -1927,6 +1906,27 @@ export class Store {
   addArtifact(...args: Parameters<FindingsRepository['addArtifact']>) { return this.findingsRepo.addArtifact(...args) }
   recordExchange(...args: Parameters<FindingsRepository['recordExchange']>) { return this.findingsRepo.recordExchange(...args) }
   getExchange(...args: Parameters<FindingsRepository['getExchange']>) { return this.findingsRepo.getExchange(...args) }
+  /** C3-P1 S6: persist a redacted (named secrets + credential shapes), capped request body as an artifact on an exchange. */
+  recordExchangeRequestBody(runId: string, exchangeId: string, body: string, secrets: readonly NamedSecret[] = []) {
+    if (!body) return { artifactId: null, truncated: false }
+    const capped = capUtf8Bytes(body, REQ_BODY_ARTIFACT_MAX_BYTES), artifactId = this.session.writeBlob(capped, secrets, runId, false).id
+    this.client.prepare('UPDATE broker_exchanges SET req_body_artifact_id = ? WHERE id = ? AND run_id = ?').run(artifactId, exchangeId, runId)
+    return { artifactId, truncated: capped.length < body.length }
+  }
+  insertKernelInputSnapshot(r: Omit<KernelInputSnapshotRow, 'id' | 'createdAt'> & { id?: string; createdAt?: string }): KernelInputSnapshotRow {
+    const row = { ...r, id: r.id ?? randomUUID(), createdAt: r.createdAt ?? new Date().toISOString() }
+    this.client.prepare('INSERT INTO kernel_input_snapshots (id, run_id, attempt_index, oracle, op_id, outcome, reason_code, snapshot_json, created_at) '
+      + 'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(row.id, row.runId, row.attemptIndex, row.oracle, row.opId, row.outcome, row.reasonCode, row.snapshotJson, row.createdAt)
+    return row
+  }
+  listKernelInputSnapshots(runId?: string): KernelInputSnapshotRow[] {
+    const cols = 'id, run_id AS runId, attempt_index AS attemptIndex, oracle, op_id AS opId, outcome, reason_code AS reasonCode, '
+      + 'snapshot_json AS snapshotJson, created_at AS createdAt FROM kernel_input_snapshots'
+    const q = runId === undefined ? this.client.prepare(`SELECT ${cols} ORDER BY run_id, attempt_index`)
+      : this.client.prepare(`SELECT ${cols} WHERE run_id = ? ORDER BY attempt_index`)
+    return (runId === undefined ? q.all() : q.all(runId)) as unknown as KernelInputSnapshotRow[]
+  }
   searchExchanges(...args: Parameters<FindingsRepository['searchExchanges']>) { return this.findingsRepo.searchExchanges(...args) }
   pruneExchanges(...args: Parameters<FindingsRepository['pruneExchanges']>) { return this.findingsRepo.pruneExchanges(...args) }
   prune(...args: Parameters<FindingsRepository['prune']>) { return this.findingsRepo.prune(...args) }
