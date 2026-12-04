@@ -31,7 +31,6 @@ import { serializeTrivyRunner } from '../src/server/engine/sca-lockfile-scanner.
 import { diffSiblingGuards } from '../src/server/engine/sibling-guard-diff.ts'
 import {
   MAX_SOURCE_CALLS_PER_ASSET,
-  WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET,
 } from '../src/server/engine/source-call-budgets.ts'
 import { executeReadSource, extractAuthXRayCodeSlices } from '../src/server/engine/source-tools.ts'
 import { buildStaticRouteMatrix } from '../src/server/engine/static-route-matrix.ts'
@@ -1348,8 +1347,11 @@ describe('sharded white-box auditor', () => {
       assert.ok(promptsByApp.get('web')?.includes("'use server'"), 'full server action file must be packed intact')
       assert.ok(promptsByApp.get('cms')?.includes('CREATE POLICY open_read'), 'SQL migration must be packed intact')
       assert.ok(promptsByApp.get('agent')?.includes('Deploy Agent Skill'), 'agent skill .md must be packed intact')
-      assert.equal(res.hypotheses.length, 4)
-      assert.ok(res.hypotheses.every(h => h.evidenceSource === 'llm_audit' && h.verificationHint?.controlVsVariant))
+      // v11: guard-level recall dossiers (weakly guarded sensitive handlers, no role premise) ride alongside the shard dossiers.
+      const recall = res.hypotheses.filter(h => h.authCheck?.startsWith('guard strength'))
+      assert.ok(recall.every(h => h.evidenceSource === 'static_matrix' && h.rolePremise === undefined))
+      assert.equal(res.hypotheses.length - recall.length, 4)
+      assert.ok(res.hypotheses.filter(h => !recall.includes(h)).every(h => h.evidenceSource === 'llm_audit' && h.verificationHint?.controlVsVariant))
 
       // Tight org budget & maxAppShards emit explicit truncation telemetry while fair-sharing remaining apps
       const tight = await runShardedAppAudit({
@@ -1564,7 +1566,7 @@ describe('sharded white-box auditor', () => {
       // Failures are surfaced in telemetry, AND both deterministic leads survive cleanly
       assert.equal(res.appShardsSucceeded, 0)
       assert.equal(res.deterministicPromotedCount, 2)
-      assert.equal(res.hypotheses.length, 2)
+      assert.equal(res.hypotheses.filter(h => !h.authCheck?.startsWith('guard strength')).length, 2, 'v11 guard-level recall dossiers excluded')
       const diffHyp = res.hypotheses.find(h => h.evidenceSource === 'sibling_diff')!
       const scaHyp = res.hypotheses.find(h => h.evidenceSource === 'sca_config')!
       assert.equal(diffHyp.origin, 'https://web.example.test')
@@ -1974,11 +1976,11 @@ describe('white-box exploration mode and authenticated SPA capture', () => {
       assert.ok(registered.has(name), `${name} must be in OPTION7_PI_TOOLS or models.stream silently drops it`)
     }
     assert.deepEqual([...AUDITOR_FOLLOWUP_TOOL_NAMES].sort(), ['grep_source', 'read_app_files', 'read_source'])
-    assert.equal(resolveShardedAuditBudgets({ appCount: 1, env: {} }).maxFollowUpTurns, 4, 'default 4 bounded follow-up turns')
-    assert.equal(resolveShardedAuditBudgets({ appCount: 1, env: {}, maxFollowUpTurns: 50 }).maxFollowUpTurns, 6, 'hard ceiling')
+    assert.equal(resolveShardedAuditBudgets({ appCount: 1, env: {} }).maxFollowUpTurns, 64, 'v11: stall-governed follow-ups; 64 is the transcript OOM backstop only')
+    assert.equal(resolveShardedAuditBudgets({ appCount: 1, env: {}, maxFollowUpTurns: 500 }).maxFollowUpTurns, 64, 'OOM backstop')
+    assert.equal(resolveShardedAuditBudgets({ appCount: 1, env: {}, maxFollowUpTurns: 3 }).maxFollowUpTurns, 3, 'operator override wins')
     assert.equal(resolveShardedAuditBudgets({ appCount: 1, env: { KOVO_WB_AUDITOR_FOLLOWUP_TURNS: '0' } }).maxFollowUpTurns, 0)
     assert.equal(MAX_SOURCE_CALLS_PER_ASSET, 12)
-    assert.equal(WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET, 8)
   })
 
   test('Bug #2: grep_source follow-ups are jailed to the app root (traversal, absolute, symlink escape) and parse from JSON text', () => {

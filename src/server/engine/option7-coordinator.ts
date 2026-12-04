@@ -1,16 +1,15 @@
 /** V9-B Option 7 Coordinator — Crown-Jewel / v10 Lead Market engine over ProxyGrid, ContextForkManager, EvidenceBus & confirmation kernel. */
 import { createHash } from 'node:crypto'
-import { countNextActionsByOrigin, normalizeEdgeProtectedOrigins, rankWave2Candidates } from './wave2-priority.ts'
 import { triageCrownJewelAssets, type CodeAuditHypothesis, type CrownJewelAsset, type SecurityInvariant, type SecurityInvariantKind } from './asset-triage.ts'
 import { analyzeRepoAuthXRay, renderAuthXRayBrief, type AuthXRayReport } from './auth-xray.ts'
 import { buildBrowserDiscoverySessionOptions, createProxyWiredBrowserSession, type BrowserAuthCookie, type BrowserCaptureSnapshot } from './browser-proxy-bridge.ts'
-import { computeBudgetGovernedTurnCap, isPolicyOnlySummary, V9_MAX_POLICY_ONLY_TURN_CREDIT, V9BrokerPolicyRejection } from './broker-policy.ts'
+import { isPolicyOnlySummary, V9_MAX_POLICY_ONLY_TURN_CREDIT, V9BrokerPolicyRejection } from './broker-policy.ts'
 import type { DataAccessObligation, GraphqlSdlOperation } from '../discovery/audit/data-access-obligations.ts'
 import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
 import { isV10MatrixSweepEnabled, type MatrixSweepResult } from './matrix-sweep.ts'
 import { resolveMatrixSweepActors, runOption7MatrixSweepPipeline } from './matrix-sweep-confirm.ts'
 import { renderOriginRouteDirectory, type ExecutableLeadInput, type LeadMarketSnapshot } from './lead-market.ts'
-import { applyLiveWorldStateAndDigest, ConfirmedEndpointLedger, countUnconfirmedMutationKeys, renderConfirmedStatusDigest, wrapConfirmedSubmitVerifyScript } from './confirmed-endpoint-ledger.ts'
+import { applyLiveWorldStateAndDigest, ConfirmedEndpointLedger, renderConfirmedStatusDigest, wrapConfirmedSubmitVerifyScript } from './confirmed-endpoint-ledger.ts'
 import { executeOracleToolAction, isOracleToolAction, type Option7OracleHandlers } from './oracle-tool-handlers.ts'
 import { executeLeadMarketSweep } from './specialist-auditors.ts'
 import { isV10LeadMarketEnabled, type SpendControllerTelemetry } from './spend-controller.ts'
@@ -23,14 +22,16 @@ import { assistantOutputOf, createTurnEmitter, toTurnEntry, type Option7TurnEntr
 import { EvidenceBus, type EvidenceBusStats } from './evidence-bus.ts'
 import { NegativeKnowledgeCache, normalizePathTemplate } from './negative-knowledge.ts'
 import { createBranchSecondPersonaTracker } from './idor-prompt-helpers.ts'
-import { createVerifyDedupLedger, extractNextActionResponseCapture, isAssetFullyConfirmedForWave2, renderVerifyCorroboratedReminder, type RuntimeServerAction } from './probing-helpers.ts'
+import { createVerifyDedupLedger, extractNextActionResponseCapture, renderVerifyCorroboratedReminder, type RuntimeServerAction } from './probing-helpers.ts'
 import { ProxyGrid, type GridPrincipal, type GridRoute, type PrincipalScopePolicy } from './proxy-grid.ts'
 import { createResponsesModelClient } from './option7-model-client.ts'
 import { correlateServiceOrigins, renderAssetOwnerSystemPrompt, renderEvidenceBusDigest } from './prompt-views.ts'
 import { ProviderCircuitBreakerRouter, type ProviderCircuitRouterSnapshot } from './provider-circuit-breaker.ts'
 import { ResourceIsolationLedger } from './resource-isolation.ts'
 import { extractAuthXRayCodeSlices } from './source-tools.ts'
-import { consumeSourceCallSlot, createSourceCallBudgetState, isSourceCallBudgetBlocked, MAX_SOURCE_CALLS_PER_ASSET, recordSourceBudgetWireProgress, renderSourceCapNudge, setSourceCallBudgetLimit, SOURCE_CALL_TOOLS, type SourceCallBudgetState } from './source-call-budgets.ts'
+import { consumeSourceCallSlot, createSourceCallBudgetState, IDENTICAL_SOURCE_CALL_REPEAT_LIMIT, recordSourceBudgetWireProgress, renderSourceCapNudge, SOURCE_CALL_TOOLS, sourceCallSignature, type SourceCallBudgetState } from './source-call-budgets.ts'
+import { OPTION7_BRANCH_STALL_TURNS, OPTION7_UNBUDGETED_BRANCH_TURN_BACKSTOP } from '../run-safety-budgets.ts'
+import type { DomainTopologyManifest, HunterSessionSummary } from './multi-lens-hunters.ts'
 import { bindingForTransport, extractMintedCandidates, selectAutoVerifyCandidates, type GridCapabilityTransport } from './option7-helpers.ts'
 import { executeInvestigatorAction, isRunStopError, type AuthXRayState, type Option7ToolContext, type Option7ToolCounts } from './option7-tools.ts'
 
@@ -123,6 +124,7 @@ export interface Option7EngineDeps {
   readonly initialWorldState?: string; readonly renderWorldState?: (() => string) | null // live Persona World State, re-read every turn
 }
 
+/** Retired Wave-2 continuation stats (kept for result-shape compatibility; Lead Market owns continuation). */
 export interface Option7Wave2Stats { readonly rounds: number; readonly slices: number; readonly turns: number; readonly turnCap: number | null; readonly skippedReason?: string; readonly policyOnlyTurns?: number }
 
 export interface Option7ConfirmedFinding {
@@ -151,22 +153,25 @@ export interface Option7RunResult {
   readonly browserEndpointsDiscovered: number; readonly circuitBreakerSnapshot: ProviderCircuitRouterSnapshot
   readonly busStats: EvidenceBusStats; readonly turnsExecuted: number; readonly notes: readonly string[]; readonly wave2?: Option7Wave2Stats
   readonly leadMarket?: LeadMarketSnapshot; readonly spendController?: SpendControllerTelemetry; readonly matrixSweep?: MatrixSweepResult
+  readonly hunters?: { readonly summaries: readonly HunterSessionSummary[]; readonly topology: DomainTopologyManifest; readonly skepticDropped: number; readonly siblingLeadsEnqueued: number; readonly closedLoopPasses: number }
 }
 
 const BASE_TOOL_NAMES: readonly string[] = ['http_send', 'hmac_sign', 'race_burst', 'fork_branch', 'verify_chain', 'verify_corroborated', 'complete']
 const ORACLE_TOOL_NAMES: readonly string[] = ['mint_canary', 'check_canary', 'browser_verify', 'submit_verify_script', 'code_graph']
 const WHITEBOX_TOOL_NAMES: readonly string[] = [...BASE_TOOL_NAMES, 'read_source', 'grep_source'], REPO_BASH_TOOL_NAMES: readonly string[] = [...WHITEBOX_TOOL_NAMES, 'repo_bash']
-const DEFAULT_ASSET_CONCURRENCY = 4, DEFAULT_TURNS_PER_BRANCH = 8, MAX_TRACE_BYTES = 16 * 1024, DELTA_COMPACT_THRESHOLD = 16
-const WAVE2_MIN_WALL_FRACTION = 0.25, WAVE2_MIN_USD_FRACTION = 0.2, WAVE2_MAX_BRANCHES = 4, WAVE2_MAX_SLICE_TURNS = 20, WAVE2_MAX_ROUNDS = 3
-const WAVE2_MIN_TURNS_PER_BRANCH = 12, WORLD_STATE_HEADER = '## Persona World State', EMPTY_TURN_NOTE = { text: '[host] model turn returned no tool calls.' }, LEAD_MARKET_TURN_RESULT = '{"ok":true,"handledBy":"lead_market"}'
+const DEFAULT_ASSET_CONCURRENCY = 4, MAX_TRACE_BYTES = 16 * 1024, DELTA_COMPACT_THRESHOLD = 16
+const WAVE2_RETIRED_REASON = 'retired: Lead Market closed loop owns continuation', WORLD_STATE_HEADER = '## Persona World State', EMPTY_TURN_NOTE = { text: '[host] model turn returned no tool calls.' }, LEAD_MARKET_TURN_RESULT = '{"ok":true,"handledBy":"lead_market"}'
 /** Tools outside a lead-market turn's offered vocabulary are never executed; the durable transcript must say so, never a fabricated success. */
 const leadMarketNotOfferedResult = (tool: string): string => JSON.stringify({ ok: false, error: 'TOOL_NOT_OFFERED', handledBy: 'lead_market', detail: `${tool.slice(0, 64)} is not offered on this lead-market turn; it was ignored and not executed` })
-type AssetActivity = { sourceBudget: SourceCallBudgetState; mutations: number; verifyCalls: number; nudged: boolean; verifyRejects: string[]
-  mutation2xx: Set<string>; minted: Set<string>; origins: Set<string>; raceAnomalies: number; recent: string[]; wave2Slices: number; scoreAtLastSlice: number; authBoundary: Set<string> }
+/** Per-asset live activity; `origins` = canonical HTTP origins any of the asset's branches recorded an exchange on (origin-coverage frontier). */
+type AssetActivity = { sourceBudget: SourceCallBudgetState; mutations: number; verifyCalls: number; nudged: boolean; verifyRejects: string[]; origins: Set<string> }
+const canonicalOrigin = (raw: unknown): string | null => { if (typeof raw !== 'string') return null; try { const o = new URL(raw.trim()).origin.toLowerCase(); return o.startsWith('http://') || o.startsWith('https://') ? o : null } catch { return null } }
 const finiteNum = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
 const pushBounded = (list: string[], item: string, max: number): void => { list.push(item); if (list.length > max) list.splice(0, list.length - max) }
-const splitOrigin = (raw: string): { origin: string; path: string } => { try { const u = new URL(raw.trim()); return { origin: u.origin.toLowerCase(), path: u.pathname } } catch { return { origin: '', path: '' } } }
 const MUTATION_VERBS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+/** Verdict-bearing tools whose `verified: false` outcomes are kernel rejects (compiled drafts AND direct-oracle verdicts). */
+const VERDICT_TOOLS: ReadonlySet<string> = new Set(['verify_chain', 'verify_corroborated', 'submit_verify_script'])
+const MAX_RECORDED_REJECTS = 8
 const valueDigest = (value: string): string => `sha256:${createHash('sha256').update(value, 'utf8').digest('hex').slice(0, 12)}`
 
 function normalizeApprovedOrigins(deps: Option7EngineDeps): readonly string[] {
@@ -202,12 +207,11 @@ class Option7Engine implements Option7ToolContext {
   private readonly activeToolNames: readonly string[]; private readonly pendingBranchHints = new Map<string, string[]>()
   private readonly assetActivity = new Map<string, AssetActivity>(); private readonly policyBlockedCaps = new Set<string>()
   private readonly assetPrefixes = new Map<string, readonly ContextMessage[]>(); private readonly branchDigestVersion = new Map<string, number>()
-  private liveRoutes: readonly GridRoute[] = []; private matrixRemainingLeads: readonly ExecutableLeadInput[] = []; private startedAtMs = 0; private turnCeiling = Number.POSITIVE_INFINITY; private policyOnlyTurns = 0
-  private wave2: { rounds: number; slices: number; turns: number; turnCap: number | null; skippedReason?: string } = { rounds: 0, slices: 0, turns: 0, turnCap: null }
-  private leadMarketResult?: LeadMarketSnapshot; private spendResult?: SpendControllerTelemetry; private matrixSweepResult?: MatrixSweepResult
+  private liveRoutes: readonly GridRoute[] = []; private matrixRemainingLeads: readonly ExecutableLeadInput[] = []; private startedAtMs = 0; private policyOnlyTurns = 0
+  private leadMarketResult?: LeadMarketSnapshot; private spendResult?: SpendControllerTelemetry; private matrixSweepResult?: MatrixSweepResult; private huntersResult?: Option7RunResult['hunters']
   private readonly succeededGets = new Map<string, Map<string, { status: number; exchangeId: string }>>()
   private readonly verifiedExchangeIds = new Set<string>(); private readonly hostExchangeIds = new Map<string, string>()
-  private readonly mintedValues = new Set<string>(); private serviceOriginMap: Record<string, readonly string[]> = {}
+  private readonly mintedValues = new Set<string>(); private readonly hunterAssets = new Map<string, CrownJewelAsset>(); private serviceOriginMap: Record<string, readonly string[]> = {}
   private authXRayState: AuthXRayState = { report: null, brief: '', error: undefined }
   private browserEndpointCount = 0; private exchangeSeq = 0; private capabilitySeq = 0; private callSeq = 0; private worldStateFailed = false
   private readonly emitTurn = createTurnEmitter(() => this.deps.onTurn, note => this.notes.push(note))
@@ -278,7 +282,7 @@ class Option7Engine implements Option7ToolContext {
           startedAtMs: finiteNum(this.deps.runStartedAtMs) ?? this.startedAtMs, now: this.now, ...(this.deps.requestBudget !== undefined ? { requestBudget: this.deps.requestBudget } : {}),
           ...(this.deps.hasReasoningPool !== undefined ? { hasReasoningPool: this.deps.hasReasoningPool } : {}), ...(this.deps.signal ? { signal: this.deps.signal } : {}),
           ...(this.deps.shouldStop ? { shouldStop: this.deps.shouldStop } : {}), ...(this.deps.oracleHandlers?.submitVerifyScript ? { submitVerifyScript: wrapConfirmedSubmitVerifyScript(this.deps.oracleHandlers.submitVerifyScript, this.confirmedEndpoints, () => `v10_script_${this.confirmed.length + 1}`) } : {}),
-          onNote: n => this.notes.push(n),
+          onNote: n => this.notes.push(n), ...(this.hasSourceTools ? { executeSourceTool: (sessionId: string, action: InvestigatorAction) => this.executeHunterSourceTool(sessionId, action), sourceToolNames: this.activeToolNames.filter(t => SOURCE_CALL_TOOLS.has(t)) } : {}),
           runFocusedAsset: async focusedAsset => {
             const cBefore = this.confirmed.length, exBefore = this.exchanges.length; await this.runAssetOwner(focusedAsset)
             const act = this.assetActivity.get(focusedAsset.assetId)
@@ -286,6 +290,7 @@ class Option7Engine implements Option7ToolContext {
           },
         })
         this.leadMarketResult = sweep.market; this.spendResult = sweep.spend
+        this.huntersResult = { summaries: sweep.hunterSummaries, topology: sweep.topology, skepticDropped: sweep.skepticDropped, siblingLeadsEnqueued: sweep.siblingLeadsEnqueued, closedLoopPasses: sweep.closedLoopPasses }
         return this.buildResult(sweep.assets.length > 0 ? sweep.assets : assets, browserSnapshot)
       }
       let assetsSucceeded = 0, nextIdx = 0
@@ -296,6 +301,7 @@ class Option7Engine implements Option7ToolContext {
           const asset = assets[nextIdx++]!
           try {
             await this.runAssetOwner(asset)
+            await this.runOriginCoverage(asset)
             assetsSucceeded += 1
             this.emitFact({
               kind: 'note', origin: this.preferredOriginForAsset(asset),
@@ -311,7 +317,6 @@ class Option7Engine implements Option7ToolContext {
         }
       }
       await Promise.all(Array.from({ length: Math.min(assets.length, this.assetConcurrency()) }, () => worker()))
-      if (this.checkStopReason() === null) await this.runWave2(assets)
       if (assetsSucceeded === 0 && this.counts.turnsExecuted === 0 && assetErrors.length > 0 && this.checkStopReason() === null) throw assetErrors[0]!.error
       return this.buildResult(assets, browserSnapshot)
     } finally {
@@ -379,11 +384,8 @@ class Option7Engine implements Option7ToolContext {
       ...(this.deps.runtimeServerActions?.length ? { runtimeServerActions: this.deps.runtimeServerActions } : {}),
       preInlinedCodeSlices, browserEndpointsCount: this.browserEndpointCount,
     })
-    const act = this.activityFor(asset.assetId)
-    const whiteboxPrimed = this.hasSourceTools && ((asset.codeAuditHypotheses?.length ?? 0) > 0 || (preInlinedCodeSlices?.length ?? 0) > 0)
-    setSourceCallBudgetLimit(act.sourceBudget, { whiteboxPrimed, assetId: asset.assetId })
     const kickoffLines = [`Begin the defensive verification sweep for asset '${asset.assetId}'. Falsify or refute each listed invariant with differential probes, then settle.`]
-    if (whiteboxPrimed) kickoffLines.push(`Source-read budget: ${act.sourceBudget.limit} combined ${this.activeToolNames.includes('repo_bash') ? 'read_source/grep_source/repo_bash' : 'read_source/grep_source'} call(s) for this asset — the white-box hypotheses and code slices above are already inlined, so spend turns on live http_send / hmac_sign / race_burst / verify_chain.`)
+    if (this.hasSourceTools) kickoffLines.push(`Source tools (${this.activeToolNames.filter(t => SOURCE_CALL_TOOLS.has(t)).join('/')}) have no per-asset quota: interleave them freely with live http_send / race_burst / browser_verify probes. Only an identical call repeated ${IDENTICAL_SOURCE_CALL_REPEAT_LIMIT}x with no new evidence is refused.`)
     if (this.activeToolNames.includes('code_graph')) kickoffLines.push('code_graph answers definitions / callers / route_handler / middleware_chain / stats in one bounded call — use it before multi-turn grep_source or repo_bash scans.')
     const directory = this.renderRouteDirectory(asset); if (directory.length > 0) kickoffLines.push(directory)
     const statusDigest = this.renderConfirmedDigest(asset); if (statusDigest.length > 0) kickoffLines.push(statusDigest)
@@ -397,54 +399,94 @@ class Option7Engine implements Option7ToolContext {
     }
   }
 
+  /**
+   * Origin-coverage frontier exhaustion (classic investigator path). An asset owner runs ONE root branch, so a multi-origin
+   * asset (e.g. sibling vhosts of one domain category) can settle after probing a single origin. Once the asset is engaged
+   * (>= 1 recorded exchange), the first approved HTTP origin of the asset that none of its branches touched gets a focused
+   * continuation branch over the same cached prefix, repeated while that frontier remains. A continuation that probes no new
+   * origin exhausts its target, so every iteration strictly shrinks the frontier: bounded by the asset's own origin set, no
+   * turn/round micro-cap; operator budgets, `shouldStop`, and the identical-action stall guard still govern every branch.
+   */
+  private async runOriginCoverage(asset: CrownJewelAsset): Promise<void> {
+    const prefix = this.assetPrefixes.get(asset.assetId), act = this.assetActivity.get(asset.assetId)
+    const origins = [...new Set(asset.origins.map(canonicalOrigin).filter((o): o is string => o !== null && this.allowedOrigins.includes(o)))]
+    if (!prefix || !act || act.origins.size === 0 || origins.length < 2) return
+    const exhausted = new Set<string>(), next = (): string | undefined => origins.find(o => !act.origins.has(o) && !exhausted.has(o))
+    for (let origin = next(); origin !== undefined; origin = next()) {
+      if (this.checkStopReason() !== null || this.totalTurnBudgetReached()) return
+      const probedBefore = act.origins.size
+      this.notes.push(`origin coverage: '${asset.assetId}' continuation on unprobed origin ${origin} (${act.origins.size}/${origins.length} probed)`)
+      const branch = this.forks.createRootBranch(asset.assetId, prefix)
+      this.branchDigestVersion.set(branch.branchId, this.confirmedEndpoints.version)
+      const directory = this.renderRouteDirectory(asset)
+      this.forks.appendDelta(branch.branchId, { role: 'user', content: [
+        `Origin-coverage continuation for asset '${asset.assetId}': approved origin ${origin} belongs to this asset but no branch has probed it yet (already probed: ${[...act.origins].join(', ')}).`,
+        `Run the same differential verification against ${origin} (controls first, then the cross-principal variant) and call verify_chain on the terminal exchange, or call complete if the invariant holds there.`,
+        ...(directory.length > 0 ? [directory] : []),
+      ].join('\n') })
+      try { await this.runBranchLoop(branch.branchId, asset, this.maxTurns()) } finally {
+        this.pendingBranchHints.delete(branch.branchId); this.branchDigestVersion.delete(branch.branchId)
+        if (this.forks.getBranch(branch.branchId)?.status === 'active') this.forks.pruneBranch(branch.branchId, 'origin-coverage continuation ended')
+      }
+      if (act.origins.size === probedBefore) exhausted.add(origin)
+    }
+  }
+
   private activityFor(assetId: string): AssetActivity {
     let act = this.assetActivity.get(assetId)
-    if (!act) this.assetActivity.set(assetId, act = { sourceBudget: createSourceCallBudgetState(MAX_SOURCE_CALLS_PER_ASSET), mutations: 0, verifyCalls: 0, nudged: false,
-      verifyRejects: [], mutation2xx: new Set(), minted: new Set(), origins: new Set(), raceAnomalies: 0, recent: [], wave2Slices: 0, scoreAtLastSlice: 0, authBoundary: new Set() })
+    if (!act) this.assetActivity.set(assetId, act = { sourceBudget: createSourceCallBudgetState(), mutations: 0, verifyCalls: 0, nudged: false, verifyRejects: [], origins: new Set() })
     return act
   }
 
+  /** Source tools carry no per-asset quota: the identical-call stall guard runs before dispatch (`runBranchLoop` / hunters). */
   consumeSourceReadBudget(assetId: string): { allowed: boolean; used: number; limit: number } {
-    const res = consumeSourceCallSlot(this.activityFor(assetId).sourceBudget)
-    return { allowed: res.allowed, used: res.used, limit: res.limit }
+    return { allowed: true, used: this.activityFor(assetId).sourceBudget.totalCalls, limit: Number.MAX_SAFE_INTEGER }
   }
 
-  /** Attribute structured (JSON) tool outcomes to the asset so Wave 2 can rank high-signal, unconfirmed branches. */
+  /** Dispatch one hunter source-tool call (repo-jailed, host-side) under the same identical-call stall guard. */
+  private async executeHunterSourceTool(sessionId: string, action: InvestigatorAction): Promise<string> {
+    if (!SOURCE_CALL_TOOLS.has(action.tool) || !this.activeToolNames.includes(action.tool)) return JSON.stringify({ ok: false, errorCode: 'TOOL_NOT_OFFERED', tool: action.tool })
+    const asset = this.hunterAssets.get(sessionId) ?? this.hunterAssets.set(sessionId, { assetId: `asset_hunter_${sessionId}`, category: sessionId, title: `Hunter ${sessionId}`, origins: [...this.allowedOrigins], routes: [], principals: [...this.deps.principals], invariants: [], crossServiceSecretFlows: [], asymmetryCount: 0, score: 100 }).get(sessionId)!
+    const { tool: _t, callId: _c, ...args } = action as unknown as Record<string, unknown>
+    const signature = sourceCallSignature(action.tool, args), decision = consumeSourceCallSlot(this.activityFor(asset.assetId).sourceBudget, action.tool, signature)
+    if (!decision.allowed) return renderSourceCapNudge(action.tool, this.activityFor(asset.assetId).sourceBudget, signature)
+    this.toolCounts[action.tool as 'read_source'] += 1
+    return isOracleToolAction(action)
+      ? await executeOracleToolAction({ allowedOrigins: this.allowedOrigins, oracleHandlers: this.deps.oracleHandlers, confirmed: this.confirmed, confirmedEndpoints: this.confirmedEndpoints, notes: this.notes }, asset, action)
+      : await executeInvestigatorAction(this, `hunter_${sessionId}`, asset, action)
+  }
+
+  /**
+   * Attribute structured (JSON) tool outcomes to the asset: EVERY `verified: false` verdict is a kernel reject eligible
+   * for repair / Tier-2 escalation — compiled-draft rejects AND direct-oracle rejects (`compiled: false`), which the
+   * pre-v11 `compiled === true` filter silently dropped. Live wire sends reset the source-call stall window.
+   */
   private recordSignal(act: AssetActivity, action: InvestigatorAction, summary: string): void {
-    if (action.tool !== 'http_send' && action.tool !== 'race_burst' && action.tool !== 'verify_chain') return
+    const verdictTool = VERDICT_TOOLS.has(action.tool)
+    if (!verdictTool && action.tool !== 'http_send' && action.tool !== 'race_burst') return
     let out: Record<string, unknown>
     try { const parsed: unknown = JSON.parse(summary); if (!parsed || typeof parsed !== 'object') return; out = parsed as Record<string, unknown> } catch { return }
-    if (action.tool === 'verify_chain') {
+    if (verdictTool) {
       if (out.alreadyConfirmed === true) { act.verifyCalls = Math.max(0, act.verifyCalls - 1); return }
-      if (out.compiled === true && out.verified === false) pushBounded(act.verifyRejects, String(out.reason ?? 'rejected').slice(0, 160), 4)
+      if (out.verified === false) {
+        const oracle = typeof out.directOracle === 'string' ? `${out.directOracle}: ` : out.compiled === true ? 'compiled: ' : ''
+        pushBounded(act.verifyRejects, `${oracle}${String(out.reason ?? out.errorCode ?? 'rejected')}`.slice(0, 160), MAX_RECORDED_REJECTS)
+      }
       return
     }
-    if (out.wireSent !== true) return
-    recordSourceBudgetWireProgress(act.sourceBudget)
-    const target = action.tool === 'http_send' ? { origin: splitOrigin(String(action.origin ?? '')).origin, path: String(action.path ?? '') } : splitOrigin(String(action.url ?? ''))
-    if (target.origin) act.origins.add(target.origin)
-    const method = String(action.method ?? (action.tool === 'race_burst' ? 'POST' : 'GET')).trim().toUpperCase()
-    const status = finiteNum(out.status) ?? 0
-    const ok2xx = action.tool === 'http_send' ? status >= 200 && status < 300 : (finiteNum(out.successCount) ?? 0) > 0
-    if (MUTATION_VERBS.has(method) && ok2xx) act.mutation2xx.add(`${method} ${target.origin}${normalizePathTemplate(target.path)}`)
-    if (action.tool === 'http_send' && (status === 401 || status === 201) && act.authBoundary.size < 32) act.authBoundary.add(`${status} ${method} ${target.origin}${normalizePathTemplate(target.path)}`)
-    if (out.anomalyDetected === true) act.raceAnomalies += 1
-    if (Array.isArray(out.mintedCapabilities)) for (const id of out.mintedCapabilities) if (typeof id === 'string') act.minted.add(id)
-    const exchangeId = typeof out.exchangeId === 'string' ? out.exchangeId : Array.isArray(out.exchangeIds) && typeof out.exchangeIds[0] === 'string' ? out.exchangeIds[0] : ''
-    if (exchangeId) pushBounded(act.recent, `${method} ${target.origin}${target.path} -> ${action.tool === 'race_burst' ? `race ${finiteNum(out.successCount) ?? 0}x2xx` : status} (${exchangeId})`, 8)
-  }
-
-  private signalScore(act: AssetActivity): number {
-    return act.verifyRejects.length * 3 + act.raceAnomalies * 3 + countUnconfirmedMutationKeys(this.confirmedEndpoints, act.mutation2xx) * 2 + act.minted.size * 2 + Math.max(0, act.origins.size - 1) * 2 + (act.verifyCalls > 0 ? 1 : 0)
+    if (out.wireSent === true) recordSourceBudgetWireProgress(act.sourceBudget)
+    const ids = [out.exchangeId, ...(Array.isArray(out.exchangeIds) ? out.exchangeIds : [])].filter((id): id is string => typeof id === 'string')
+    for (const id of ids) { const origin = canonicalOrigin(this.exchanges.findLast(ex => ex.exchangeId === id)?.origin); if (origin) act.origins.add(origin) }
   }
 
   async runBranchLoop(branchId: string, asset: CrownJewelAsset, maxTurns: number): Promise<void> {
     const act = this.activityFor(asset.assetId), confirmedBefore = this.confirmed.length, branchStartIndex = this.exchanges.length
     const secondPersonaNudge = createBranchSecondPersonaTracker({ principals: this.deps.principals, allowedPrincipalIds: this.allowedPrincipalIds() })
-    let settled = false
+    let settled = false, stallTurns = 0
+    const seenActions = new Set<string>()
     for (let turn = 1; turn <= maxTurns; turn += 1) {
       if (this.checkStopReason() !== null) return
-      if (this.chargedTurns() >= this.turnCeiling) break
+      if (this.totalTurnBudgetReached()) { this.notes.push(`explicit maxTotalTurns budget ${this.deps.maxTotalTurns} reached`); break }
       const unread = this.bus.drainForAsset(asset.assetId)
       if (unread.length > 0) { const digest = renderEvidenceBusDigest(unread); if (digest.length > 0) this.forks.appendDelta(branchId, { role: 'user', content: digest }) }
       const branch = this.forks.getBranch(branchId)
@@ -456,19 +498,23 @@ class Option7Engine implements Option7ToolContext {
       this.counts.turnsExecuted += 1
       const assistant = assistantOutputOf(actions), entries: Option7TurnEntry[] = [], base = { assetId: asset.assetId, branchId, turn, turnsExecuted: this.counts.turnsExecuted, entries }
       if (actions.length === 0) { this.emitTurn(base, assistant ?? EMPTY_TURN_NOTE); break }
+      let progress = false
       for (const action of actions) {
         const callId = action.callId ?? `call_${++this.callSeq}`
         if (action.tool in this.toolCounts) this.toolCounts[action.tool as keyof Option7ToolMixCounts] += 1
         if ((action.tool === 'http_send' && MUTATION_VERBS.has(String(action.method ?? '').trim().toUpperCase())) || (action.tool === 'race_burst' && MUTATION_VERBS.has(String(action.method ?? 'POST').trim().toUpperCase()))) act.mutations += 1
         if (action.tool === 'verify_chain' || action.tool === 'verify_corroborated') act.verifyCalls += 1
-        const sourceCapped = this.hasSourceTools && SOURCE_CALL_TOOLS.has(action.tool) && isSourceCallBudgetBlocked(act.sourceBudget)
+        const { tool: _t, callId: _c, ...cleanArgs } = action as Record<string, unknown>
+        const signature = sourceCallSignature(action.tool, cleanArgs)
+        if (!seenActions.has(signature)) { seenActions.add(signature); progress = true }
+        const sourceCapped = this.hasSourceTools && SOURCE_CALL_TOOLS.has(action.tool) && !consumeSourceCallSlot(act.sourceBudget, action.tool, signature).allowed
         const summary = sourceCapped
-          ? renderSourceCapNudge(action.tool, act.sourceBudget)
+          ? renderSourceCapNudge(action.tool, act.sourceBudget, signature)
           : isOracleToolAction(action)
             ? await executeOracleToolAction({ allowedOrigins: this.allowedOrigins, oracleHandlers: this.deps.oracleHandlers, confirmed: this.confirmed, confirmedEndpoints: this.confirmedEndpoints, notes: this.notes, onWireProgress: () => { recordSourceBudgetWireProgress(act.sourceBudget) } }, asset, action)
             : await executeInvestigatorAction(this, branchId, asset, action)
         this.recordSignal(act, action, summary); secondPersonaNudge.observe(action, summary, turn)
-        const { tool: _t, callId: _c, ...cleanArgs } = action as Record<string, unknown>
+        if (!progress && (VERDICT_TOOLS.has(action.tool) || summary.includes('"wireSent":true'))) progress = true // live evidence is progress even when repeated
         this.forks.appendDelta(branchId, { role: 'assistant', name: callId, content: JSON.stringify({ tool: action.tool, arguments: cleanArgs }) })
         this.forks.appendDelta(branchId, { role: 'tool', name: callId, content: summary })
         entries.push(toTurnEntry(callId, action.tool, cleanArgs, summary))
@@ -488,6 +534,9 @@ class Option7Engine implements Option7ToolContext {
       const crossAcctNudge = !settled && this.confirmed.length === confirmedBefore ? secondPersonaNudge.consumeNudge(turn) : undefined
       if (crossAcctNudge) this.forks.appendDelta(branchId, { role: 'user', content: crossAcctNudge })
       if (settled) break
+      // Identical-action stall guard: consecutive turns that only repeat already-answered calls make zero progress.
+      stallTurns = progress ? 0 : stallTurns + 1
+      if (stallTurns >= OPTION7_BRANCH_STALL_TURNS) { this.notes.push(`branch ${branchId} ended: ${stallTurns} consecutive identical-action turn(s) (stall guard)`); break }
       const current = this.forks.getBranch(branchId)
       // Delta-only compaction (prefix never passed in) that keeps a bounded recorded-exchangeId index for later verify_* citations.
       if (current && current.deltaMessages.length > DELTA_COMPACT_THRESHOLD) current.deltaMessages = compactBranchDeltaMessages(branchId, current.deltaMessages, 8)
@@ -516,100 +565,17 @@ class Option7Engine implements Option7ToolContext {
     if (settled) this.forks.completeBranch(branchId, 'investigator settled the asset sweep')
   }
 
+  /** Explicit operator turn budget (`maxTotalTurns`); pure policy-rejection turns are credited back (bounded). */
+  private totalTurnBudgetReached(): boolean {
+    const cap = finiteNum(this.deps.maxTotalTurns)
+    return cap !== undefined && cap > 0 && this.counts.turnsExecuted - this.policyOnlyTurns >= Math.floor(cap)
+  }
+
   enqueueBranchHint(branchId: string, content: string): void {
     if (!content) return
     const list = this.pendingBranchHints.get(branchId)
     if (list) list.push(content)
     else this.pendingBranchHints.set(branchId, [content])
-  }
-
-  /** Remaining wall-clock fraction in [0, 1]; `null` when no deadline is configured (Wave 2 then stays disarmed). */
-  private remainingWallFraction(): number | null {
-    const deadline = finiteNum(this.deps.deadlineMs)
-    if (deadline === undefined) return null
-    const total = deadline - (finiteNum(this.deps.runStartedAtMs) ?? this.startedAtMs)
-    return total <= 0 ? 0 : Math.max(0, Math.min(1, (deadline - this.now()) / total))
-  }
-  /** Remaining USD fraction in [0, 1]; 1 when the run carries no positive USD ceiling. */
-  private remainingUsdFraction(): number {
-    const budget = finiteNum(this.deps.budgetUsd)
-    if (budget === undefined || budget <= 0 || !this.deps.spentUsd) return 1
-    try { return Math.max(0, Math.min(1, (budget - (finiteNum(this.deps.spentUsd()) ?? 0)) / budget)) } catch (err) { this.notes.push(`spentUsd probe failed: ${err instanceof Error ? err.message : String(err)}`); return 0 }
-  }
-  private totalTurnCap(): number | null {
-    const explicit = finiteNum(this.deps.maxTotalTurns), deadline = finiteNum(this.deps.deadlineMs)
-    if (explicit !== undefined && explicit > 0) return Math.floor(explicit)
-    return deadline === undefined ? null : computeBudgetGovernedTurnCap({ minutes: (deadline - (finiteNum(this.deps.runStartedAtMs) ?? this.startedAtMs)) / 60_000, originCount: this.allowedOrigins.length, ...(this.deps.budgetUsd !== undefined ? { budgetUsd: this.deps.budgetUsd } : {}), leadMarketEnabled: this.deps.leadMarketEnabled ?? isV10LeadMarketEnabled() })
-  }
-  /** Turns charged against the global cap: pure policy-rejection turns are credited back (bounded by `V9_MAX_POLICY_ONLY_TURN_CREDIT`). */
-  private chargedTurns(): number { return this.counts.turnsExecuted - this.policyOnlyTurns }
-  private wave2Gate(cap: number): string | null {
-    const wall = this.remainingWallFraction()
-    if (wall === null || wall <= 0) return wall === null ? 'no wall-clock deadline configured' : 'no wall-clock time remaining'
-    if (wall < WAVE2_MIN_WALL_FRACTION) return `remaining wall-clock ${Math.round(wall * 100)}% < ${WAVE2_MIN_WALL_FRACTION * 100}%`
-    const usd = this.remainingUsdFraction(); if (usd < WAVE2_MIN_USD_FRACTION) return `remaining USD budget ${Math.round(usd * 100)}% < ${WAVE2_MIN_USD_FRACTION * 100}%`
-    if (this.chargedTurns() >= cap) return `global turn cap ${cap} reached`
-    return null
-  }
-
-  /** Wave-2 deep-dive: with >= 25% wall-clock and >= 20% USD left, re-enter the top min(4, assets) high-signal unconfirmed assets for
-   *  min(20, maxTurnsPerBranch) more turns; repeat (<= 3 rounds) only for assets that gained new signal, under the global turn ceiling (C11-A: `rankWave2Candidates`). */
-  private async runWave2(assets: readonly CrownJewelAsset[]): Promise<void> {
-    const skip = (reason: string): void => { this.wave2.skippedReason = reason; this.notes.push(`wave-2 continuation skipped: ${reason}`) }
-    if (assets.length === 0) return skip('no assets triaged')
-    if (this.maxTurns() < WAVE2_MIN_TURNS_PER_BRANCH) return skip(`maxTurnsPerBranch ${this.maxTurns()} < ${WAVE2_MIN_TURNS_PER_BRANCH}`)
-    const cap = this.totalTurnCap()
-    this.wave2.turnCap = cap
-    if (cap === null) return skip('no wall-clock deadline configured')
-    const sliceTurns = Math.min(WAVE2_MAX_SLICE_TURNS, this.maxTurns()), wave1Turns = this.counts.turnsExecuted
-    try {
-      for (let round = 1; round <= WAVE2_MAX_ROUNDS; round += 1) {
-        const gate = this.checkStopReason() ?? this.wave2Gate(cap)
-        if (gate !== null) { if (round === 1) skip(gate); else this.notes.push(`wave-2 ended after ${round - 1} round(s): ${gate}`); return }
-        const candidates = assets.map((asset, idx) => ({ asset, idx, act: this.assetActivity.get(asset.assetId) })).filter((c): c is { asset: CrownJewelAsset; idx: number; act: AssetActivity } => c.act !== undefined && this.assetPrefixes.has(c.asset.assetId) && !isAssetFullyConfirmedForWave2(c.asset, this.confirmed))
-          .map(c => ({ ...c, score: this.signalScore(c.act), wave2Slices: c.act.wave2Slices, scoreAtLastSlice: c.act.scoreAtLastSlice, touchedOrigins: c.act.origins, authBoundaryResponses: c.act.authBoundary.size }))
-        const picks = rankWave2Candidates(candidates, { edgeProtected: normalizeEdgeProtectedOrigins(this.deps.edgeProtectedOrigins), nextActionsByOrigin: countNextActionsByOrigin(this.deps.runtimeServerActions), maxPicks: Math.min(WAVE2_MAX_BRANCHES, assets.length) })
-        if (picks.length === 0) { if (round === 1) skip('no high-signal unconfirmed branches'); return }
-        this.turnCeiling = cap
-        this.wave2.rounds += 1
-        this.notes.push(`wave-2 round ${round}: continuing ${picks.map(p => `${p.asset.assetId}(signal ${p.score}${p.boost > 0 ? ` +wb ${p.boost}` : ''}${p.edgeShare > 0 ? ` edge ${Math.round(p.edgeShare * 100)}%` : ''})`).join(', ')} for <= ${sliceTurns} turn(s) each (turn cap ${cap})`)
-        let next = 0
-        const worker = async (): Promise<void> => {
-          while (next < picks.length) {
-            if (this.checkStopReason() !== null || this.chargedTurns() >= cap) return
-            const pick = picks[next++]!
-            try { await this.runContinuation(pick.asset, pick.act, pick.score, sliceTurns, round) } catch (err) {
-              if (isRunStopError(this, err)) return; this.notes.push(`wave-2 '${pick.asset.assetId}' isolated error: ${(err instanceof Error ? err.message : String(err)).slice(0, 200)}`) }
-          }
-        }
-        await Promise.all(Array.from({ length: Math.min(picks.length, this.assetConcurrency()) }, () => worker()))
-      }
-    } finally { this.wave2.turns = this.counts.turnsExecuted - wave1Turns }
-  }
-
-  private async runContinuation(asset: CrownJewelAsset, act: AssetActivity, score: number, turns: number, round: number): Promise<void> {
-    const prefix = this.assetPrefixes.get(asset.assetId)!
-    act.wave2Slices += 1; act.scoreAtLastSlice = score; this.wave2.slices += 1
-    const branch = this.forks.createRootBranch(asset.assetId, prefix)
-    this.forks.appendDelta(branch.branchId, { role: 'user', content: this.renderContinuationPrompt(asset, act, turns, round) })
-    try { await this.runBranchLoop(branch.branchId, asset, turns) } finally {
-      this.pendingBranchHints.delete(branch.branchId)
-      if (this.forks.getBranch(branch.branchId)?.status === 'active') this.forks.pruneBranch(branch.branchId, 'wave-2 continuation slice ended')
-    }
-  }
-
-  private renderContinuationPrompt(asset: CrownJewelAsset, act: AssetActivity, turns: number, round: number): string {
-    const wall = this.remainingWallFraction()
-    const lines = [`Wave-2 deep-dive continuation (round ${round}) for asset '${asset.assetId}': ${turns} extra turn(s) granted because Wave 1 produced high-signal evidence without a confirmed finding${wall !== null ? ` (~${Math.round(wall * 100)}% of the wall-clock budget left)` : ''}.`,
-      'Do NOT restart discovery or re-read source. Resume the most promising multi-hop chain from the evidence below, execute the missing hop(s), then call verify_chain on the terminal exchange (or complete if refuted).']
-    if (act.verifyRejects.length > 0) lines.push('Prior verify_chain rejects (add the missing differential/hop; do not resubmit unchanged):', ...act.verifyRejects.map(r => `- ${r}`))
-    if (act.minted.size > 0) lines.push(`Minted capabilities still usable via capabilityId: ${[...act.minted].slice(0, 8).join(', ')}`)
-    if (act.raceAnomalies > 0) lines.push(`Race anomalies observed: ${act.raceAnomalies} — verify_chain the duplicate-success exchange with invariant state_conservation.`)
-    if (act.recent.length > 0) lines.push('Recent live exchanges:', ...act.recent.map(r => `- ${r}`))
-    const unprobed = this.allowedOrigins.filter(o => !act.origins.has(o))
-    if (unprobed.length > 0) lines.push(`Approved origins this asset has NOT probed yet (cross-service hops likely live here): ${unprobed.join(', ')}`)
-    const directory = this.renderRouteDirectory(asset); if (directory.length > 0) lines.push(directory)
-    return lines.join('\n')
   }
 
   private renderRouteDirectory(asset: CrownJewelAsset): string {
@@ -734,7 +700,12 @@ class Option7Engine implements Option7ToolContext {
     }
   }
 
-  maxTurns(): number { return typeof this.deps.maxTurnsPerBranch === 'number' && Number.isFinite(this.deps.maxTurnsPerBranch) ? Math.max(1, Math.floor(this.deps.maxTurnsPerBranch)) : DEFAULT_TURNS_PER_BRANCH }
+  /** Operator `maxTurnsPerBranch` when set; otherwise no per-branch cap (budgets + stall guard govern), with a finite backstop only for fully unbudgeted runs. */
+  maxTurns(): number {
+    if (typeof this.deps.maxTurnsPerBranch === 'number' && Number.isFinite(this.deps.maxTurnsPerBranch)) return Math.max(1, Math.floor(this.deps.maxTurnsPerBranch))
+    const budgeted = finiteNum(this.deps.deadlineMs) !== undefined || (finiteNum(this.deps.budgetUsd) ?? 0) > 0 || (finiteNum(this.deps.requestBudget) ?? 0) > 0 || (finiteNum(this.deps.maxTotalTurns) ?? 0) > 0 || this.deps.shouldStop !== undefined
+    return budgeted ? Number.POSITIVE_INFINITY : OPTION7_UNBUDGETED_BRANCH_TURN_BACKSTOP
+  }
   private assetConcurrency(): number { const raw = this.deps.assetConcurrency; return typeof raw === 'number' && Number.isFinite(raw) ? Math.min(8, Math.max(1, Math.floor(raw))) : DEFAULT_ASSET_CONCURRENCY }
   private preferredOriginForAsset(asset: CrownJewelAsset): string { return asset.origins.find(o => o.startsWith('http://') || o.startsWith('https://')) ?? this.allowedOrigins[0] ?? 'http://127.0.0.1' }
   private emitFact(fact: Option7FactRecord): void { try { this.deps.onFact?.(fact) } catch { /* ignore */ } }
@@ -785,8 +756,9 @@ class Option7Engine implements Option7ToolContext {
       policyDenials: this.counts.policyDenials, toolCounts: { ...this.toolCounts }, authXRaySummary,
       browserEndpointsDiscovered: browserSnapshot?.endpoints.length ?? 0,
       circuitBreakerSnapshot: this.circuit.getSnapshot(), busStats: this.bus.getStats(),
-      turnsExecuted: this.counts.turnsExecuted, notes: [...this.notes], wave2: { ...this.wave2, policyOnlyTurns: this.policyOnlyTurns },
+      turnsExecuted: this.counts.turnsExecuted, notes: [...this.notes], wave2: { rounds: 0, slices: 0, turns: 0, turnCap: null, skippedReason: WAVE2_RETIRED_REASON, policyOnlyTurns: this.policyOnlyTurns },
       ...(this.leadMarketResult ? { leadMarket: this.leadMarketResult } : {}), ...(this.spendResult ? { spendController: this.spendResult } : {}), ...(this.matrixSweepResult ? { matrixSweep: this.matrixSweepResult } : {}),
+      ...(this.huntersResult ? { hunters: this.huntersResult } : {}),
     }
   }
 }

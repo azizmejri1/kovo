@@ -28,7 +28,8 @@ const obligation = (i: number, over: Partial<CodeGuidedHypothesis> = {}): CodeGu
   dossier(`dao${i}`, 'data_access_obligation', { priority: 94, ...over })
 const rbacLead = (i: number): CodeGuidedHypothesis =>
   dossier(`rbac${i}`, 'sibling_diff', { priority: 90, anomalyKind: 'intra_tenant_rbac_bfla', rolePremise: { kind: 'sibling_handler_premise' } as unknown as CodeGuidedHypothesis['rolePremise'] })
-const llmLead = (i: number, over: Partial<CodeGuidedHypothesis> = {}): CodeGuidedHypothesis => dossier(`llm${i}`, 'llm_audit', { priority: 80 - (i % 20), ...over })
+// Untraced model speculation (no `file:line` citation): v11 code-traced dossiers bypass the LLM quota (see uncuffed-hunters).
+const llmLead = (i: number, over: Partial<CodeGuidedHypothesis> = {}): CodeGuidedHypothesis => dossier(`llm${i}`, 'llm_audit', { priority: 80 - (i % 20), line: undefined, ...over })
 const count = (hs: readonly CodeGuidedHypothesis[], pred: (h: CodeGuidedHypothesis) => boolean): number => hs.filter(pred).length
 const isObligation = (h: CodeGuidedHypothesis): boolean => h.evidenceSource === 'data_access_obligation'
 const isRbac = (h: CodeGuidedHypothesis): boolean => h.evidenceSource === 'sibling_diff'
@@ -36,17 +37,17 @@ const isLlm = (h: CodeGuidedHypothesis): boolean => h.evidenceSource === 'llm_au
 
 // ---- 1. budget scale ------------------------------------------------------------------------------------------------
 
-test('obligation cap: $3.50 scales to 56 (not the old 21 clamp), $5.00 reaches the finite 80 ceiling', () => {
-  assert.equal(WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_DEFAULTS.perUsd, 16)
-  assert.equal(WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_DEFAULTS.ceiling, 80, 'finite OOM/DoS ceiling stays intact')
-  const at350 = resolveObligationScaledHypothesisCap({ baseCap: 10, obligationCount: 81, budgetUsd: 3.5, env: {} })
-  assert.equal(at350.cap, 56)
-  assert.equal(at350.truncated, true, 'structured truncation telemetry still fires')
-  assert.equal(resolveObligationScaledHypothesisCap({ baseCap: 10, obligationCount: 81, budgetUsd: 5, env: {} }).cap, 80)
-  assert.equal(resolveObligationScaledHypothesisCap({ baseCap: 10, obligationCount: 500, budgetUsd: 100, env: {} }).cap, 80, 'never exceeds the default ceiling')
+test('v11 obligation cap: no budget-proportional truncation (retired $3.50 -> 56 / default 80); only the 150 OOM ceiling bounds it', () => {
+  assert.equal(WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_DEFAULTS.ceiling, 150, 'default ceiling is the finite OOM/DoS ceiling')
+  assert.equal(resolveObligationScaledHypothesisCap({ baseCap: 10, obligationCount: 81, budgetUsd: 3.5, env: {} }).cap, 91, '$3.50 no longer truncates 81 obligations to 56')
+  assert.equal(resolveObligationScaledHypothesisCap({ baseCap: 10, obligationCount: 81, budgetUsd: 3.5, env: {} }).truncated, false)
+  const huge = resolveObligationScaledHypothesisCap({ baseCap: 10, obligationCount: 500, budgetUsd: 100, env: {} })
+  assert.equal(huge.cap, 150, 'never exceeds the OOM ceiling')
+  assert.equal(huge.truncated, true, 'structured truncation telemetry still fires')
+  assert.equal(resolveObligationScaledHypothesisCap({ baseCap: 10, obligationCount: 500, env: { KOVO_WB_MAX_OBLIGATION_HYPOTHESES: '40' } }).cap, 40, 'operator env ceiling wins')
   assert.equal(resolveObligationScaledHypothesisCap({ baseCap: 10, obligationCount: 20, budgetUsd: 3.5, env: {} }).cap, 30, 'small obligation counts stay base + obligations')
   // End to end through the sharded resolver (Twenty: 81 obligations, single app, $3.50).
-  assert.equal(resolveShardedHypothesisCap({ appCount: 1, budgetUsd: 3.5, obligationCount: 81, env: {} }), 56)
+  assert.equal(resolveShardedHypothesisCap({ appCount: 1, budgetUsd: 3.5, obligationCount: 81, env: {} }), 91)
   assert.equal(resolveShardedHypothesisCap({ appCount: 1, budgetUsd: 3.5, obligationCount: 81, explicit: 12, env: {} }), 12, 'explicit cap still wins over obligation scaling')
 })
 

@@ -348,7 +348,7 @@ test('hypothesis cap scales with obligations up to the OOM ceiling and stays put
   assert.ok(huge.cap <= 150, 'hard OOM ceiling bounds the env override')
   assert.equal(huge.truncated, true)
   assert.equal(resolveObligationScaledHypothesisCap({ baseCap: 30, obligationCount: 40, explicit: 12, env: {} }).cap, 30, 'explicit caps are never widened')
-  assert.equal(resolveObligationScaledHypothesisCap({ baseCap: 30, obligationCount: 40, budgetUsd: 1, env: {} }).cap, 30, 'tiny budgets do not scale')
+  assert.equal(resolveObligationScaledHypothesisCap({ baseCap: 30, obligationCount: 40, budgetUsd: 1, env: {} }).cap, 70, 'v11: no USD bound — the run budget governs spend at runtime, not lead pre-truncation')
 })
 
 test('selection: obligation dossiers rank first and sca_config demotes below llm_audit when obligations exist', () => {

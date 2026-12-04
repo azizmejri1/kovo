@@ -23,7 +23,6 @@ import {
   type HostRecordedExchange, type HostScaLeadRecord, type ModernSaasCorroboratorHost,
 } from '../src/server/verify/inline/modern-saas-corroborator.ts'
 import { extractScaLeadsFromResults } from '../src/server/engine/corroborated-verify.ts'
-import { rankWave2Candidates, WAVE2_BOOST_WEIGHTS, wave2BoostOf, wave2WhiteboxSignal, type Wave2CandidateInput } from '../src/server/engine/wave2-priority.ts'
 import type { CodeAuditHypothesis, CrownJewelAsset } from '../src/server/engine/asset-triage.ts'
 
 const put = (root: string, rel: string, content: string): void => {
@@ -234,20 +233,4 @@ const hyp = (id: string, leadSignal: CodeAuditHypothesis['leadSignal']): CodeAud
 const card = (assetId: string, hyps: readonly CodeAuditHypothesis[]): CrownJewelAsset => ({
   assetId, category: 'identity_access', title: assetId, origins: [LIVE], routes: [], principals: [], invariants: [], crossServiceSecretFlows: [],
   codeAuditHypotheses: [...hyps], asymmetryCount: 0, score: 1,
-})
-const cand = (asset: CrownJewelAsset, idx: number, score = 0): Wave2CandidateInput => ({
-  asset, idx, score, wave2Slices: 0, scoreAtLastSlice: 0, touchedOrigins: new Set(), authBoundaryResponses: 0,
-})
-
-test('Wave 2: confirmed SCA leads weigh zero; behavioral leads keep the slots', () => {
-  assert.equal(WAVE2_BOOST_WEIGHTS.scaConfirmed, 0)
-  const scaHeavy = card('asset_sca', [hyp('s1', 'confirmed_config_match'), hyp('s2', 'confirmed_config_match'), hyp('s3', 'confirmed_config_match')])
-  const behavioral = card('asset_behavioral', [hyp('b1', 'high_sibling_diff')])
-  const sig = wave2WhiteboxSignal(scaHeavy, new Map(), 0)
-  assert.equal(sig.scaConfirmed, 3, 'still counted for telemetry')
-  assert.equal(wave2BoostOf(sig), 0)
-  const opts = { edgeProtected: new Set<string>(), nextActionsByOrigin: new Map<string, number>(), maxPicks: 1 }
-  assert.deepEqual(rankWave2Candidates([cand(scaHeavy, 0), cand(behavioral, 1)], opts).map(p => p.asset.assetId), ['asset_behavioral'])
-  assert.deepEqual(rankWave2Candidates([cand(scaHeavy, 0, 2), cand(behavioral, 1, 2)], opts).map(p => p.asset.assetId), ['asset_behavioral'],
-    'equal dynamic signal: the behavioral card wins the single slot')
 })

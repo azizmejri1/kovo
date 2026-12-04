@@ -2059,7 +2059,7 @@ describe('sandboxed repo_bash over the read-only repos mount', () => {
     { routeKey: `${ORIGIN} POST /payouts/:id/approve`, origin: ORIGIN, method: 'POST', pathTemplate: '/payouts/:id/approve', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
   ]
 
-  test('6: the Option 7 investigator runs repo_bash, counts it, and charges the per-asset source budget', async () => {
+  test('6: the Option 7 investigator runs repo_bash, counts it, and refuses only identical zero-progress repeats (no per-asset cap)', async () => {
     const root = mkdtempSync(join(tmpdir(), 'kovo-v9-repo-bash-o7-'))
     try {
       writeFileSync(join(root, 'server.ts'), 'export const header = "x-sig"\n', 'utf8')
@@ -2075,18 +2075,21 @@ describe('sandboxed repo_bash over the read-only repos mount', () => {
         onTurn: record => { records.push(record) },
         turnDriver: async (req): Promise<readonly InvestigatorAction[]> => {
           seenToolNames.push([...req.toolNames])
-          if (req.turn === 1) return Array.from({ length: overBudget }, (_, i) => ({ tool: 'repo_bash', command: `rg -n x-sig . | head -${i + 1}` }) as InvestigatorAction)
+          // 14 distinct commands (past the retired 12-call cap) + the same command 3 more times (3rd identical repeat refused).
+          if (req.turn === 1) return [...Array.from({ length: overBudget }, (_, i) => ({ tool: 'repo_bash', command: `rg -n x-sig . | head -${i + 1}` }) as InvestigatorAction),
+            ...Array.from({ length: 3 }, () => ({ tool: 'repo_bash', command: 'rg -n x-sig .' }) as InvestigatorAction)]
           return [{ tool: 'complete', summary: 'done' }]
         },
       })
       assert.ok(seenToolNames[0]!.includes('repo_bash'), 'white-box investigators see repo_bash when wired')
-      assert.equal(result.toolCounts.repo_bash % overBudget, 0, 'every repo_bash call is counted')
-      assert.ok(result.toolCounts.repo_bash >= overBudget)
+      assert.equal(result.toolCounts.repo_bash % (overBudget + 3), 0, 'every repo_bash call is counted')
+      assert.ok(result.toolCounts.repo_bash >= overBudget + 3)
       const first = records.find(r => r.entries.some(e => e.tool === 'repo_bash'))!
       const results = first.entries.filter(e => e.tool === 'repo_bash').map(e => JSON.parse(e.result) as Record<string, unknown>)
-      assert.equal(results.filter(r => r.exit_code === 0).length, MAX_SOURCE_CALLS_PER_ASSET, 'calls within the source budget run in the sandbox')
-      assert.equal(results.filter(r => r.errorCode === 'SOURCE_READ_BUDGET_REACHED').length, 2, 'calls beyond the per-asset source budget are refused')
-      assert.equal(executed.length, MAX_SOURCE_CALLS_PER_ASSET * (result.toolCounts.repo_bash / overBudget), 'the executor never runs past the budget')
+      assert.equal(results.filter(r => r.exit_code === 0).length, overBudget + 2, 'every distinct call (and the first identical repeat) runs in the sandbox')
+      assert.equal(results.filter(r => r.errorCode === 'SOURCE_CALL_IDENTICAL_REPEAT').length, 1, 'only the identical zero-progress repeat is refused')
+      assert.equal(results.filter(r => r.errorCode === 'SOURCE_READ_BUDGET_REACHED').length, 0, 'no per-asset source budget')
+      assert.equal(executed.length, (overBudget + 2) * (result.toolCounts.repo_bash / (overBudget + 3)), 'the executor never runs a refused repeat')
 
       const plain: string[][] = []
       await runOption7V9Engine({

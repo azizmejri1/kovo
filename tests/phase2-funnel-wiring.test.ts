@@ -13,7 +13,7 @@ import {
   DATA_ACCESS_OBLIGATION_SCAN_DEFAULTS, DATA_ACCESS_OBLIGATION_SCAN_HARD_CEILINGS, resolveDataAccessObligationScanBudgets,
 } from '../src/server/run-safety-budgets.ts'
 import {
-  consumeSourceCallSlot, createSourceCallBudgetState, MAX_SOURCE_CALLS_PER_ASSET, MAX_TOTAL_SOURCE_CALLS_PER_ASSET, recordSourceBudgetWireProgress,
+  consumeSourceCallSlot, createSourceCallBudgetState, IDENTICAL_SOURCE_CALL_REPEAT_LIMIT, recordSourceBudgetWireProgress,
 } from '../src/server/engine/source-call-budgets.ts'
 import { bindObligationToStaticRoute } from '../src/server/engine/obligation-route-binding.ts'
 import {
@@ -41,18 +41,16 @@ test('data-access obligation walk defaults to 20k files with headroom above the 
 
 // ---- 2. per-asset source-call ceiling ------------------------------------------------------------------------
 
-test('per-asset total source-call ceiling is 24 (two consecutive windows) even with continuous wire progress', () => {
-  assert.equal(MAX_TOTAL_SOURCE_CALLS_PER_ASSET, 24)
-  assert.equal(MAX_TOTAL_SOURCE_CALLS_PER_ASSET, MAX_SOURCE_CALLS_PER_ASSET * 2)
+test('v11: no per-asset total source-call ceiling — only identical zero-progress repeats stop a source loop', () => {
   const state = createSourceCallBudgetState()
   let allowed = 0
-  for (let i = 0; i < 100; i += 1) {
-    const d = consumeSourceCallSlot(state)
-    if (!d.allowed) { assert.equal(d.cappedBy, 'total_ceiling'); break }
-    allowed += 1
-    recordSourceBudgetWireProgress(state) // every call followed by wire progress: only the total ceiling can stop it
-  }
-  assert.equal(allowed, 24)
+  for (let i = 0; i < 100; i += 1) if (consumeSourceCallSlot(state, 'read_source', `read_source|path=f${i}.ts`).allowed) allowed += 1
+  assert.equal(allowed, 100, 'the retired 24-call total ceiling no longer gags distinct source reads')
+  let identical = 0
+  for (let i = 0; i < 10; i += 1) if (consumeSourceCallSlot(state, 'read_source', 'read_source|path=same.ts').allowed) identical += 1
+  assert.equal(identical, IDENTICAL_SOURCE_CALL_REPEAT_LIMIT, 'identical repeats are refused once the stall limit is reached')
+  recordSourceBudgetWireProgress(state)
+  assert.equal(consumeSourceCallSlot(state, 'read_source', 'read_source|path=same.ts').allowed, true)
 })
 
 // ---- 3. obligation -> static route pre-binding ---------------------------------------------------------------

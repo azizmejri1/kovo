@@ -621,14 +621,14 @@ export function resolveWhiteBoxHypothesisCap(input: {
 }
 
 /**
- * v10 obligation-scaled white-box hypothesis cap: unsatisfied data-access obligations are code-audit work the
- * repo-scaled 10..30 cap would otherwise starve, so the cap grows with them (`base + obligations`) up to a default
- * ceiling of 80 (`KOVO_WB_MAX_OBLIGATION_HYPOTHESES`, hard OOM ceiling 150), bounded by `budgetUsd * 16` when a run
- * budget is known (`$3.50` -> 56, `$5.00` reaches the 80 ceiling; the old `* 6` clamped every large monorepo to 21 at
- * `$3.50`). An explicit caller cap or `KOVO_WB_MAX_HYPOTHESES` always wins (operator intent). `truncated` is structured
- * truncation telemetry: obligations existed beyond the resolved cap.
+ * v10/v11 obligation-scaled white-box hypothesis cap: unsatisfied data-access obligations are code-audit work the
+ * repo-scaled 10..30 cap would otherwise starve, so the cap grows with them (`base + obligations`) up to the OOM
+ * ceiling (150; `KOVO_WB_MAX_OBLIGATION_HYPOTHESES` may lower it). v11 retired the `budgetUsd * 16` bound (`$3.50` ->
+ * 56) and the 80 default: run spend is governed at runtime by the operator budget, never by pre-truncating leads. An
+ * explicit caller cap or `KOVO_WB_MAX_HYPOTHESES` always wins (operator intent). `truncated` is structured truncation
+ * telemetry: obligations existed beyond the resolved cap.
  */
-export const WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_DEFAULTS = { perObligation: 1, perUsd: 16, ceiling: 80 } as const
+export const WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_DEFAULTS = { perObligation: 1, ceiling: 150 } as const
 /**
  * v10 balanced white-box evidence quotas (`deduplicateAndSelectDossiers`): when the candidate pool overflows a cap of at
  * least `minCap`, reserve up to `siblingRbacShare * cap` slots for `sibling_diff` / role-premise RBAC policy leads and up
@@ -637,6 +637,8 @@ export const WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_DEFAULTS = { perObligation: 1, p
  * buckets, so single-bucket pools (and pools that fit the cap) lose zero slots.
  */
 export const WHITEBOX_EVIDENCE_QUOTA_DEFAULTS = { minCap: 6, siblingRbacShare: 0.25, llmAuditShare: 0.25 } as const
+// v11: `llmAuditShare` is a FLOOR for untraced model speculation only; code-traced model dossiers (`isCodeTracedDossier`)
+// are reserved alongside host evidence and never compete for this share.
 export const WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_HARD_CEILINGS = { maxHypotheses: 150 } as const
 export const WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_ENV_KEYS = { ceiling: 'KOVO_WB_MAX_OBLIGATION_HYPOTHESES' } as const
 
@@ -653,9 +655,7 @@ export function resolveObligationScaledHypothesisCap(input: {
   const operatorCap = input.explicit !== undefined || parseBoundedBudgetEnv(WHITEBOX_HYPOTHESIS_CAP_ENV_KEYS.maxHypotheses, env) !== undefined
   if (obligations === 0 || operatorCap) return { cap: base, requested, truncated: obligations > 0 && requested > base, source: 'base' }
   const ceiling = resolveBoundedBudgetCap(undefined, WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_ENV_KEYS.ceiling, d.ceiling, WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_HARD_CEILINGS.maxHypotheses, env)
-  const usd = finiteNonNegative(input.budgetUsd)
-  const budgetBound = usd > 0 ? Math.max(base, Math.floor(usd * d.perUsd)) : Number.POSITIVE_INFINITY
-  const cap = Math.max(base, Math.min(requested, ceiling, budgetBound))
+  const cap = Math.max(base, Math.min(requested, ceiling))
   return { cap, requested, truncated: requested > cap, source: 'obligation_scaled' }
 }
 
@@ -1199,6 +1199,24 @@ export function resolveV9GlobalTurnBudget(input: { readonly maxDurationMs?: numb
   const maxTurns = Math.max(durationScaled, Math.min(bound, requested))
   return { maxTurns, source: maxTurns > durationScaled ? 'budget_scaled' : 'duration', durationScaled, truncated: requested > bound && requested > durationScaled }
 }
+
+// ---------------------------------------------------------------------------
+// v11 Move 3a: Option 7 branch runaway backstop (unbudgeted runs only)
+// ---------------------------------------------------------------------------
+
+/**
+ * Investigator branches have NO per-branch turn cap: a branch runs until the model settles, the identical-action stall
+ * guard fires, or the operator budgets (USD / requests / deadline / explicit `maxTurnsPerBranch`) stop the run. Only a
+ * run carrying none of those budgets falls back to this finite runaway / OOM backstop per branch, matching the live
+ * driver's global `minTurns` runaway floor ({@link V9_GLOBAL_TURN_BUDGET_DEFAULTS}), so an unbudgeted run still ends.
+ */
+export const OPTION7_UNBUDGETED_BRANCH_TURN_BACKSTOP = V9_GLOBAL_TURN_BUDGET_DEFAULTS.minTurns
+/**
+ * Consecutive zero-progress turns that end a branch as stalled. A turn makes progress when it issues any new distinct
+ * call, sends a live request on the wire (identical live probes are legitimate rate-limit / race evidence), or runs a
+ * verifier; only turns that repeat already-answered source calls or refused requests count toward the stall.
+ */
+export const OPTION7_BRANCH_STALL_TURNS = 3
 
 // ---------------------------------------------------------------------------
 // v10 Wave 5: Budget-scaled Tier-2 `submit_verify_script` per-run submission cap

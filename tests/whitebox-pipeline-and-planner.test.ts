@@ -41,8 +41,6 @@ import { renderAssetOwnerSystemPrompt } from '../src/server/engine/prompt-views.
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 import type { TrivyRunner } from '../src/server/engine/sca-lockfile-scanner.ts'
 import { executeReadSource } from '../src/server/engine/source-tools.ts'
-import { rankWave2Candidates, wave2BoostOf, wave2WhiteboxSignal } from '../src/server/engine/wave2-priority.ts'
-import type { Wave2CandidateInput } from '../src/server/engine/wave2-priority.ts'
 import {
   discoverAppAuditUnits,
   promoteDeterministicHypotheses,
@@ -345,26 +343,6 @@ describe('multi-repo origin routing, sibling binding, and high-signal split', ()
   const card = (assetId: string, origins: readonly string[], hyps: readonly CodeAuditHypothesis[]): CrownJewelAsset => ({
     assetId, category: assetId, title: assetId, origins, routes: [], principals: [], invariants: [], crossServiceSecretFlows: [],
     codeAuditHypotheses: hyps, asymmetryCount: 0, score: 0,
-  })
-  const cand = (asset: CrownJewelAsset, idx: number): Wave2CandidateInput => ({
-    asset, idx, score: 0, wave2Slices: 0, scoreAtLastSlice: 0, touchedOrigins: new Set(), authBoundaryResponses: 0,
-  })
-
-  test('CA-W1 Wave-2: corroborated and header-presence cards qualify with zero Wave-1 signal; plain cards do not', () => {
-    const opts = { edgeProtected: new Set<string>(), nextActionsByOrigin: new Map<string, number>(), maxPicks: 8 }
-    const signed = card('signed', [UP_IMAGE], [signedUrl(UP_IMAGE)]), xffCard = card('xff', [BILLING], [xff(BILLING)])
-    const hdr = card('hdr', [UP_LOGS], [headerOnly(UP_LOGS)]), none = card('plain', [APP], [plain(APP)])
-    const sig = wave2WhiteboxSignal(signed, opts.nextActionsByOrigin, 0)
-    assert.equal(sig.corroboratedLeads, 1)
-    assert.ok(wave2BoostOf(sig) >= 3)
-    assert.ok(wave2BoostOf(wave2WhiteboxSignal(hdr, opts.nextActionsByOrigin, 0)) >= 3)
-    const picks = rankWave2Candidates([cand(none, 0), cand(hdr, 1), cand(signed, 2), cand(xffCard, 3)], opts).map(p => p.asset.assetId)
-    assert.deepEqual(new Set(picks), new Set(['signed', 'xff', 'hdr']))
-    assert.equal(picks.includes('plain'), false)
-    // A `high_sibling_diff` header-presence lead is boosted once (as highSiblingDiff), never double-counted.
-    const promoted = card('promoted', [UP_LOGS], [{ ...headerOnly(UP_LOGS), leadSignal: 'high_sibling_diff' }])
-    const promotedSig = wave2WhiteboxSignal(promoted, opts.nextActionsByOrigin, 0)
-    assert.equal(promotedSig.highSiblingDiff, 1); assert.equal(promotedSig.headerPresenceLeads, 0)
   })
 })
 

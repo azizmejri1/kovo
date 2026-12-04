@@ -1,21 +1,20 @@
 /**
- * V10 Phase 2 — 4 Parallel `'reasoning'` Specialist Auditors.
+ * Lead Market driver: deterministic specialist seeds + v11 uncuffed multi-lens Flash hunters.
  *
- * Each specialist focuses on one orthogonal vulnerability domain with a stable prompt-cache prefix
- * (zero volatile per-run data in the system prompt) and routes to Kovo's `'reasoning'` model pool
- * (`resolveProfilePoolForRole('reasoning', profiles)`, falling back to `'tactical'` only when no
- * reasoning profile is configured). Every emitted candidate MUST bind to a concrete `operationKey`;
- * findings without an `operationKey` are retained strictly as `CodeObservation`s and never waste
- * blind HTTP turns.
+ * The four deterministic specialist seeds (`SPECIALIST_AUDITORS`) turn host-derived static evidence (data-access
+ * obligations, Auth X-Ray guard asymmetries, sink hypotheses) into `operationKey`-bound leads with zero LLM calls (the
+ * `--no-llm` floor). Agentic runs add the 5 parallel class-agnostic hunters (`multi-lens-hunters.ts`), which read the
+ * repository freely and replace the retired 1-turn zero-code specialist prompts. Leads without an `operationKey` are
+ * retained as `CodeObservation`s and never waste blind HTTP turns.
  */
 import type { DataAccessObligation, DataAccessObligationKind } from '../discovery/audit/data-access-obligations.ts'
 import { resolveProfilePoolForRole, type ResolvedModelProfile } from '../runtime/llm/model-settings.ts'
 import type { CodeAuditHypothesis, CrownJewelAsset } from './asset-triage.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
-import type { ContextMessage } from './context-fork.ts'
 import { HIGH_CONFIDENCE_LEAD_EVIDENCE, LeadMarket, obligationVulnClass, type CodeObservation, type ExecutableLead, type ExecutableLeadInput, type LeadMarketSnapshot, type LeadOracleKind } from './lead-market.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
-import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinator.ts'
+import { applyReachabilitySkeptic, reHuntSiblings, runMultiLensHunters, type DomainTopologyManifest, type HunterSessionSummary, type HunterSourceExecutor } from './multi-lens-hunters.ts'
+import type { Option7TurnDriver } from './option7-coordinator.ts'
 import { escalateStuckLead, isLeadEligibleForEscalation, type FailedTraceEntry, type ProofSynthesisSubmitVerdict } from './proof-synthesizer.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import { SpendController, type SpendControllerTelemetry } from './spend-controller.ts'
@@ -35,8 +34,6 @@ export interface SpecialistAuditorConfig {
   readonly defaultVulnClass: string
   readonly defaultOracle: LeadOracleKind
   readonly allowedOracles: readonly LeadOracleKind[]
-  /** Stable, cache-friendly system prompt prefix (constant per specialist ID). */
-  readonly systemPromptPrefix: string
 }
 
 export interface ResolvedSpecialistPool {
@@ -57,6 +54,10 @@ export interface SpecialistAuditorRunInput {
   readonly turnDriver?: Option7TurnDriver | null
   readonly spendController?: SpendController | null
   readonly signal?: AbortSignal
+  readonly shouldStop?: () => string | null
+  /** Host-side repo-jailed source executor + offered source tools for the hunters (white-box runs only). */
+  readonly executeSourceTool?: HunterSourceExecutor | null
+  readonly sourceToolNames?: readonly string[]
 }
 
 export interface SpecialistRunSummary {
@@ -71,6 +72,10 @@ export interface SpecialistAuditorsResult {
   readonly leads: readonly ExecutableLeadInput[]
   readonly observations: readonly CodeObservation[]
   readonly summaries: readonly SpecialistRunSummary[]
+  readonly hunterSummaries: readonly HunterSessionSummary[]
+  readonly topology: DomainTopologyManifest
+  /** Leads the reachability skeptic proved dead (test-only handler, no live operation). */
+  readonly skepticDropped: number
 }
 
 export const SPECIALIST_AUDITORS: readonly SpecialistAuditorConfig[] = [
@@ -82,12 +87,6 @@ export const SPECIALIST_AUDITORS: readonly SpecialistAuditorConfig[] = [
     defaultVulnClass: 'cross_tenant_data_access',
     defaultOracle: 'authz',
     allowedOracles: ['authz', 'script_proof'],
-    systemPromptPrefix: [
-      'You are Kovo Specialist Auditor #1: Tenant Isolation & Secondary-FK BOLA (defensive verification).',
-      'Audit unscoped primary-key reads/updates/deletes and caller-supplied secondary foreign-key bindings (environmentId, projectId, segmentId, organizationId, workspaceId) across TypeScript, Python, Ruby, Go, and Java handlers.',
-      'Emit ONLY structured leads via `submit_specialist_leads` bound to an exact concrete `operationKey` (`METHOD /path/template`, `trpc:...`, `graphql:...`, or `next_action:...`).',
-      'If a code defect has no reachable live `operationKey`, omit `operationKey` so it is retained as a code observation instead of wasting blind HTTP turns.',
-    ].join('\n'),
   },
   {
     id: 'rbac_bfla_authn',
@@ -97,11 +96,6 @@ export const SPECIALIST_AUDITORS: readonly SpecialistAuditorConfig[] = [
     defaultVulnClass: 'bfla',
     defaultOracle: 'authz',
     allowedOracles: ['authz', 'crypto', 'script_proof'],
-    systemPromptPrefix: [
-      'You are Kovo Specialist Auditor #2: Intra-Tenant RBAC, BFLA, AuthN & Token-Scope (defensive verification).',
-      'Identify routes where low-privilege members (`org_a_member`) can invoke owner/admin mutations (`org_a_owner`), where auth or 2FA checks are enforced only in UI/client code, or where sibling routes enforce a guard that the target route omits.',
-      'Emit ONLY structured leads via `submit_specialist_leads` bound to an exact concrete `operationKey`. Retain unmapped findings without `operationKey` as code observations.',
-    ].join('\n'),
   },
   {
     id: 'ssrf_injection_xss_storage',
@@ -111,11 +105,6 @@ export const SPECIALIST_AUDITORS: readonly SpecialistAuditorConfig[] = [
     defaultVulnClass: 'ssrf',
     defaultOracle: 'oob',
     allowedOracles: ['oob', 'browser', 'redirect', 'injection', 'script_proof'],
-    systemPromptPrefix: [
-      'You are Kovo Specialist Auditor #3: SSRF, Injection, Storage, XSS & PDF Sinks (defensive verification).',
-      'Map outbound URL/webhook fetchers and PDF/HTML renderers to `oob` (`mint_canary` + `check_canary`), DOM/stored/reflected HTML & CSRF flows to `browser` (`browser_verify`), open redirects to `redirect`, and query/template/path sinks to `injection`.',
-      'Emit ONLY structured leads via `submit_specialist_leads` bound to an exact concrete `operationKey`. Retain unmapped sink notes without `operationKey` as code observations.',
-    ].join('\n'),
   },
   {
     id: 'state_machine_mass_assignment',
@@ -125,11 +114,6 @@ export const SPECIALIST_AUDITORS: readonly SpecialistAuditorConfig[] = [
     defaultVulnClass: 'mass_assignment',
     defaultOracle: 'state_conservation',
     allowedOracles: ['state_conservation', 'authz', 'script_proof'],
-    systemPromptPrefix: [
-      'You are Kovo Specialist Auditor #4: State-Machine & Mass-Assignment (defensive verification).',
-      'Audit permissive schema validators (`z.looseObject`, `permit!`, `extra="allow"`, raw body binding into ORM updates) and multi-step approval, billing, credit, redemption, or invite state-machine transitions susceptible to step-skipping or concurrent double-spend.',
-      'Emit ONLY structured leads via `submit_specialist_leads` bound to an exact concrete `operationKey`. Retain unmapped observations without `operationKey`.',
-    ].join('\n'),
   },
 ]
 
@@ -288,196 +272,54 @@ function deterministicLeadsForSpecialist(
   return { leads, observations }
 }
 
-function buildSpecialistUserBrief(spec: SpecialistAuditorConfig, input: SpecialistAuditorRunInput): string {
-  const routesSample = input.routes.slice(0, 40).map(r => `- ${r.method.toUpperCase()} ${normalizePathTemplate(r.pathTemplate)} (${r.origin})`)
-  const obsSlice = (input.obligations ?? [])
-    .filter(o => spec.obligationKinds.length === 0 || spec.obligationKinds.includes(o.kind))
-    .slice(0, 24)
-    .map(o => `- [${o.kind}] ${o.model} at ${o.file}:${o.line} (${o.enclosingSymbol}): missing=${o.missingPredicates.join(',') || o.secondaryFkFields.join(',')}`)
-  const personas = input.principals.map(p => `${p.id}(${p.role}/${p.privilegeTier})`).join(', ')
-  return [
-    `Specialist task: ${spec.title}`,
-    `Focus: ${spec.focusSummary}`,
-    `Personas: ${personas || 'anon'}`,
-    `Known routes (${routesSample.length} of ${input.routes.length}):`,
-    ...(routesSample.length > 0 ? routesSample : ['- (no routes discovered yet)']),
-    ...(obsSlice.length > 0 ? [`Relevant data-access obligations (${obsSlice.length}):`, ...obsSlice] : []),
-    'Call `submit_specialist_leads` with your concrete operationKey-bound leads (or `complete` if none apply).',
-  ].join('\n')
-}
-
-function parseSpecialistActions(
-  spec: SpecialistAuditorConfig,
-  actions: readonly InvestigatorAction[],
-  personas: readonly string[],
-  defaultOrigin?: string,
-): { leads: ExecutableLeadInput[]; observations: CodeObservation[] } {
-  const leads: ExecutableLeadInput[] = []
-  const observations: CodeObservation[] = []
-  let idx = 0
-  for (const action of actions) {
-    if (action.tool !== 'submit_specialist_leads') continue
-    const rawLeads = Array.isArray(action.leads) ? action.leads : []
-    for (const item of rawLeads) {
-      if (!item || typeof item !== 'object') continue
-      const opKey = typeof item.operationKey === 'string' ? item.operationKey.trim() : ''
-      const vulnClass = typeof item.vulnClass === 'string' && item.vulnClass.trim() ? item.vulnClass.trim().toLowerCase() : spec.defaultVulnClass
-      const targetOracle = normalizeOracle(item.targetOracle, spec.defaultOracle)
-      const handlerFileLine = typeof item.handlerFileLine === 'string' && item.handlerFileLine.trim() ? item.handlerFileLine.trim() : undefined
-      const missingCheck = typeof item.missingCheck === 'string' && item.missingCheck.trim() ? item.missingCheck.trim() : undefined
-      const summary = typeof item.summary === 'string' && item.summary.trim() ? item.summary.trim() : undefined
-      idx += 1
-      if (!opKey) {
-        observations.push({
-          id: `obs_${spec.id}_llm_${idx}`,
-          vulnClass,
-          targetOracle,
-          ...(handlerFileLine ? { handlerFileLine } : {}),
-          ...(missingCheck ? { missingCheck } : {}),
-          specialistId: spec.id,
-          ...(summary ? { summary } : {}),
-        })
-        continue
-      }
-      const parts = opKey.split(/\s+/)
-      const method = parts.length >= 2 && parts[1]!.startsWith('/') ? parts[0]!.toUpperCase() : undefined
-      const pathTemplate = parts.length >= 2 && parts[1]!.startsWith('/') ? normalizePathTemplate(parts[1]!) : undefined
-      leads.push({
-        id: `spec_${spec.id}_llm_${idx}`,
-        operationKey: opKey,
-        ...(typeof item.origin === 'string' && item.origin.trim() ? { origin: item.origin.trim().toLowerCase() } : defaultOrigin ? { origin: defaultOrigin } : {}),
-        ...(method ? { method } : {}),
-        ...(pathTemplate ? { pathTemplate } : {}),
-        vulnClass,
-        targetOracle,
-        ...(handlerFileLine ? { handlerFileLine } : {}),
-        ...(typeof item.obligationKind === 'string' && item.obligationKind.trim() ? { obligationKind: item.obligationKind.trim() } : {}),
-        ...(missingCheck ? { missingCheck } : {}),
-        requiredPersonas: Array.isArray(item.requiredPersonas) && item.requiredPersonas.length > 0
-          ? item.requiredPersonas.filter((p: unknown): p is string => typeof p === 'string' && p.trim().length > 0)
-          : personas,
-        evidenceStrength: typeof item.confidence === 'number' && Number.isFinite(item.confidence) ? item.confidence : 0.8,
-        specialistId: spec.id,
-        ...(summary ? { summary } : {}),
-      })
-    }
-  }
-  return { leads, observations }
-}
-
-function syntheticSpecialistAsset(spec: SpecialistAuditorConfig, input: SpecialistAuditorRunInput): CrownJewelAsset {
-  return {
-    assetId: `asset_specialist_${spec.id}`,
-    category: spec.id,
-    title: spec.title,
-    origins: [...input.allowedOrigins],
-    routes: input.routes.slice(0, 24),
-    principals: [...input.principals],
-    invariants: [],
-    crossServiceSecretFlows: [],
-    asymmetryCount: 0,
-    score: 100,
-  }
-}
-
-/** Run all 4 orthogonal specialist auditors in parallel, routing LLM turns to the `'reasoning'` pool. */
+/**
+ * Deterministic specialist seeds (zero LLM) plus, when a turn driver is present, the 5 uncuffed multi-lens hunters.
+ * All leads pass the recall-biased reachability skeptic before any live probe turn is spent.
+ */
 export async function runSpecialistAuditors(input: SpecialistAuditorRunInput): Promise<SpecialistAuditorsResult> {
-  const personas = input.principals.map(p => p.id)
-  const defaultOrigin = input.allowedOrigins[0]
-
-  const perSpec = await Promise.all(SPECIALIST_AUDITORS.map(async spec => {
+  const perSpec = SPECIALIST_AUDITORS.map(spec => {
     const det = deterministicLeadsForSpecialist(spec, input)
-    const leads: ExecutableLeadInput[] = [...det.leads]
-    const observations: CodeObservation[] = [...det.observations]
-    let llmInvoked = false
-    let error: string | undefined
-
-    const canCallLlm = Boolean(
-      input.turnDriver
-      && !input.signal?.aborted
-      && (input.spendController ? input.spendController.canSpendFromPool('reasoning', 0.02) : true),
-    )
-
-    if (canCallLlm && input.turnDriver) {
-      llmInvoked = true
-      const messages: ContextMessage[] = [
-        { role: 'system', content: spec.systemPromptPrefix },
-        { role: 'user', content: buildSpecialistUserBrief(spec, input) },
-      ]
-      try {
-        const actions = await input.turnDriver({
-          asset: syntheticSpecialistAsset(spec, input),
-          branchId: `specialist_${spec.id}`,
-          turn: 1,
-          messages,
-          toolNames: ['submit_specialist_leads', 'complete'],
-          role: 'reasoning',
-        })
-        const parsed = parseSpecialistActions(spec, actions, personas, defaultOrigin)
-        leads.push(...parsed.leads)
-        observations.push(...parsed.observations)
-      } catch (err) {
-        error = (err instanceof Error ? err.message : String(err)).slice(0, 180)
-      }
-    }
-
-    return {
-      leads,
-      observations,
-      summary: {
-        specialistId: spec.id,
-        leadsEmitted: leads.length,
-        observationsRetained: observations.length,
-        llmInvoked,
-        ...(error ? { error } : {}),
-      } satisfies SpecialistRunSummary,
-    }
-  }))
-
+    return { ...det, summary: { specialistId: spec.id, leadsEmitted: det.leads.length, observationsRetained: det.observations.length, llmInvoked: false } satisfies SpecialistRunSummary }
+  })
+  const hunt = await runMultiLensHunters({
+    routes: input.routes, principals: input.principals, allowedOrigins: input.allowedOrigins,
+    ...(input.obligations ? { obligations: input.obligations } : {}), ...(input.authXRay !== undefined ? { authXRay: input.authXRay } : {}),
+    ...(input.codeAuditHypotheses ? { codeAuditHypotheses: input.codeAuditHypotheses } : {}), ...(input.turnDriver ? { turnDriver: input.turnDriver } : {}),
+    ...(input.executeSourceTool ? { executeSourceTool: input.executeSourceTool } : {}), ...(input.sourceToolNames ? { sourceToolNames: input.sourceToolNames } : {}),
+    ...(input.spendController ? { spendController: input.spendController } : {}), ...(input.signal ? { signal: input.signal } : {}), ...(input.shouldStop ? { shouldStop: input.shouldStop } : {}),
+  })
+  const skeptic = applyReachabilitySkeptic([...perSpec.flatMap(r => r.leads), ...hunt.leads], input.routes)
   return {
-    leads: perSpec.flatMap(r => r.leads),
-    observations: perSpec.flatMap(r => r.observations),
-    summaries: perSpec.map(r => r.summary),
+    leads: skeptic.kept, observations: [...perSpec.flatMap(r => r.observations), ...hunt.observations], summaries: perSpec.map(r => r.summary),
+    hunterSummaries: hunt.summaries, topology: hunt.topology, skepticDropped: skeptic.dropped.length,
   }
 }
-
-/** Minimum leads re-queued per closed-loop pass (scaled up by `2 x recommendedConcurrency`). */
-const CLOSED_LOOP_MIN_BATCH = 16
-const SSRF_PATH_HINTS: readonly string[] = ['url', 'webhook', 'callback', 'fetch', 'import', 'proxy', 'integration', 'preview']
 
 /**
- * Deterministic closed-loop sweep frontier over ALL routes and route-matched obligations (paginated by the caller):
- * tier 0 obligations + cross-tenant isolation, tier 1 intra-tenant RBAC / BFLA, tier 2 SSRF / injection / stateful mutation.
+ * Uncovered-operation frontier (replaces the retired route x 5-class Cartesian sweep): exactly one class-agnostic
+ * free-exploration lead per live operation that no executed lead has touched yet. Obligation-bound routes keep their
+ * obligation class. The caller re-derives it each closed-loop pass, so the frontier only shrinks.
  */
-export function buildClosedLoopSweepLeads(input: Pick<LeadMarketSweepInput, 'routes' | 'principals' | 'obligations'>): ExecutableLeadInput[] {
-  const personas = input.principals.map(p => p.id)
-  const tiers: ExecutableLeadInput[][] = [[], [], []]
-  const push = (tier: number, r: GridRoute, vulnClass: string, targetOracle: LeadOracleKind, evidenceStrength: number, extra: Partial<ExecutableLeadInput> = {}): void => {
-    const pathTemplate = normalizePathTemplate(r.pathTemplate), method = r.method.toUpperCase()
-    tiers[tier]!.push({
-      operationKey: `${method} ${pathTemplate}`, origin: r.origin, method, pathTemplate, vulnClass, targetOracle, requiredPersonas: personas, evidenceStrength,
-      summary: `Closed-loop ${vulnClass} sweep on ${method} ${pathTemplate}`, ...extra,
-    })
-  }
+export function buildUncoveredFrontierLeads(input: Pick<LeadMarketSweepInput, 'routes' | 'principals' | 'obligations'>, attemptedOperations: ReadonlySet<string>): ExecutableLeadInput[] {
+  const personas = input.principals.map(p => p.id), out: ExecutableLeadInput[] = [], seen = new Set<string>()
+  const obligationByOp = new Map<string, DataAccessObligation>()
   for (const ob of input.obligations ?? []) {
     const r = routeForObligation(ob, input.routes)
-    if (r) push(0, r, obligationVulnClass(ob.kind), 'authz', 0.6, { handlerFileLine: `${ob.file}:${ob.line}`, obligationKind: ob.kind, summary: ob.summary })
+    if (r) obligationByOp.set(`${r.method.toUpperCase()} ${normalizePathTemplate(r.pathTemplate)}`, ob)
   }
-  const seen = new Set<string>()
   for (const r of input.routes) {
-    const key = `${r.origin.toLowerCase()}|${r.method.toUpperCase()} ${normalizePathTemplate(r.pathTemplate)}`
-    if (seen.has(key)) continue
-    seen.add(key)
-    push(0, r, 'cross_tenant_data_access', 'authz', 0.45)
-    push(1, r, r.isMutation ? 'privilege_escalation' : 'bfla', 'authz', 0.42)
-    const lowerPath = r.pathTemplate.toLowerCase()
-    if (SSRF_PATH_HINTS.some(h => lowerPath.includes(h))) push(2, r, 'ssrf', 'oob', 0.45)
-    if (r.isMutation && !r.isAuthInfra) {
-      push(2, r, 'mass_assignment', 'state_conservation', 0.4)
-      push(2, r, 'injection', 'injection', 0.38)
-    }
+    const method = r.method.toUpperCase(), pathTemplate = normalizePathTemplate(r.pathTemplate), operationKey = `${method} ${pathTemplate}`
+    if (seen.has(operationKey) || attemptedOperations.has(operationKey)) continue
+    seen.add(operationKey)
+    const ob = obligationByOp.get(operationKey)
+    out.push({
+      operationKey, origin: r.origin, method, pathTemplate, requiredPersonas: personas, specialistId: 'wildcard_free_cook',
+      ...(ob
+        ? { vulnClass: obligationVulnClass(ob.kind), targetOracle: 'authz' as const, evidenceStrength: 0.6, handlerFileLine: `${ob.file}:${ob.line}`, obligationKind: ob.kind, summary: ob.summary }
+        : { vulnClass: 'unclassified', targetOracle: 'script_proof' as const, evidenceStrength: 0.45, summary: `Uncovered operation ${operationKey}: explore freely for any vulnerability class` }),
+    })
   }
-  return tiers.flat()
+  return out
 }
 
 export interface LeadMarketSweepInput {
@@ -519,6 +361,9 @@ export interface LeadMarketSweepInput {
   }
   readonly getRemainingVerifyScriptBudget?: () => number
   readonly onNote?: (note: string) => void
+  /** Host-side repo-jailed source executor + offered source tools for hunters and the sibling re-hunter. */
+  readonly executeSourceTool?: HunterSourceExecutor | null
+  readonly sourceToolNames?: readonly string[]
 }
 
 /** Consecutive zero-turn focused branches that prove the turn driver is exhausted (halts the drain, leads stay queued). */
@@ -582,18 +427,24 @@ export interface LeadMarketSweepResult {
   readonly market: LeadMarketSnapshot
   readonly spend: SpendControllerTelemetry
   readonly specialistSummaries: readonly SpecialistRunSummary[]
+  readonly hunterSummaries: readonly HunterSessionSummary[]
+  readonly topology: DomainTopologyManifest
+  readonly skepticDropped: number
+  /** Leads enqueued by the live-feedback sibling re-hunter after confirmations. */
+  readonly siblingLeadsEnqueued: number
+  readonly closedLoopPasses: number
 }
 
 /**
- * Full v10 Phase-2 Lead Market execution driver (extracted from `option7-coordinator.ts` for the 800-LOC cap):
- *   1. Runs the 4 parallel `'reasoning'` Specialist Auditors to emit `operationKey`-bound `ExecutableLead`s.
- *   2. Seeds the `LeadMarket` (250-lead priority queue) with online Beta-posterior value-per-dollar scoring.
- *   3. Drains leads concurrently at `SpendController.recommendedConcurrency()` (8–12 in Flash-only fallback),
- *      escalating stuck leads (`>=2` kernel rejects with `missingEvidence`; `>=1` or a detected setup wall on a
- *      high-confidence lead) to Tier-2 `ProofSynthesizer`. Stops popping the instant the host / turn driver stops
- *      (or `EMPTY_BRANCH_EXHAUSTION_STREAK` zero-turn branches); never-run leads go back to the queue, never refuted.
- *   4. Runs bounded multi-round closed-loop passes (Wave-2 deepening + paginated uncovered-route sweeps across
- *      tenancy / RBAC / SSRF / injection / stateful classes) while `>25%` USD & wall-clock remain.
+ * Lead Market execution driver (extracted from `option7-coordinator.ts` for the 800-LOC cap):
+ *   1. Deterministic specialist seeds + the 5 uncuffed multi-lens Flash hunters emit `operationKey`-bound leads,
+ *      filtered by the recall-biased reachability skeptic.
+ *   2. Seeds the `LeadMarket` with online Beta-posterior value-per-dollar scoring.
+ *   3. Drains leads concurrently at `SpendController.recommendedConcurrency()`, escalating stuck leads to Tier-2
+ *      `ProofSynthesizer`; every confirmation triggers the live-feedback sibling re-hunter (siblings go straight into
+ *      the active frontier). Stops popping the instant the host / turn driver stops; never-run leads stay queued.
+ *   4. While operator budget remains, keeps working the uncovered-operation frontier (plus deepenable leads) until a
+ *      pass adds zero new work (provable frontier exhaustion). No pass cap, no remaining-fraction floor.
  */
 export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promise<LeadMarketSweepResult> {
   const spend = new SpendController({
@@ -615,8 +466,11 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
     ...(input.codeAuditHypotheses ? { codeAuditHypotheses: input.codeAuditHypotheses } : {}),
     ...(input.turnDriver !== undefined ? { turnDriver: input.turnDriver } : {}),
     spendController: spend,
-    ...(input.signal ? { signal: input.signal } : {}),
+    ...(input.signal ? { signal: input.signal } : {}), ...(input.shouldStop ? { shouldStop: input.shouldStop } : {}),
+    ...(input.executeSourceTool ? { executeSourceTool: input.executeSourceTool } : {}), ...(input.sourceToolNames ? { sourceToolNames: input.sourceToolNames } : {}),
   })
+  for (const h of specRes.hunterSummaries) input.onNote?.(`hunter ${h.lensId}: ${h.turns} turn(s), ${h.sourceCalls} source call(s), ${h.leadsEmitted} lead(s), stop=${h.stopReason}`)
+  if (specRes.skepticDropped > 0) input.onNote?.(`reachability skeptic dropped ${specRes.skepticDropped} test-only unreachable lead(s)`)
   for (const lead of specRes.leads) market.enqueue(lead)
   market.seedFromDiscovery({
     routes: input.routes,
@@ -634,7 +488,24 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
 
   const executedAssets: CrownJewelAsset[] = []
   // Run-wide halt latch: once the turn driver is provably exhausted no worker pops another lead (no zombie empty turns).
-  let haltReason: string | null = null, zeroTurnStreak = 0, verifyScriptCapExhausted = false, inFlightEscalations = 0
+  let haltReason: string | null = null, zeroTurnStreak = 0, verifyScriptCapExhausted = false, inFlightEscalations = 0, siblingLeadsEnqueued = 0
+  const attemptedOperations = new Set<string>(), confirmedOperations = new Set<string>()
+  const reHunt = async (lead: ExecutableLead): Promise<void> => {
+    confirmedOperations.add(lead.operationKey)
+    try {
+      const res = await reHuntSiblings({
+        trigger: { kind: 'confirmed', operationKey: lead.operationKey, ...(lead.method ? { method: lead.method } : {}), ...(lead.pathTemplate ? { pathTemplate: lead.pathTemplate } : {}),
+          vulnClass: lead.vulnClass, targetOracle: lead.targetOracle, ...(lead.handlerFileLine ? { handlerFileLine: lead.handlerFileLine } : {}), ...(lead.missingCheck ? { antipattern: lead.missingCheck } : {}) },
+        knownOperationKeys: confirmedOperations, routes: input.routes, principals: input.principals, allowedOrigins: input.allowedOrigins,
+        ...(input.turnDriver ? { turnDriver: input.turnDriver } : {}), ...(input.executeSourceTool ? { executeSourceTool: input.executeSourceTool } : {}),
+        ...(input.sourceToolNames ? { sourceToolNames: input.sourceToolNames } : {}), spendController: spend, ...(input.signal ? { signal: input.signal } : {}), ...(input.shouldStop ? { shouldStop: input.shouldStop } : {}),
+      })
+      let added = 0
+      for (const sib of applyReachabilitySkeptic(res.leads, input.routes).kept) { const r = market.enqueue(sib); if (r.accepted && !r.deduplicated) added += 1 }
+      siblingLeadsEnqueued += added
+      if (added > 0) input.onNote?.(`sibling re-hunter enqueued ${added} lead(s) after confirming ${lead.operationKey}`)
+    } catch (err) { input.onNote?.(`sibling re-hunter error on ${lead.id}: ${(err instanceof Error ? err.message : String(err)).slice(0, 160)}`) }
+  }
   const wrappedSubmitVerifyScript = input.submitVerifyScript
     ? async (req: { readonly script: string; readonly title: string; readonly vulnClass: string; readonly leadId: string }): Promise<ProofSynthesisSubmitVerdict> => {
         const verdict = await input.submitVerifyScript!(req)
@@ -653,6 +524,8 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
   const halt = (reason: string): void => {
     if (haltReason !== null) return
     haltReason = reason
+    spend.noteStop(reason === 'aborted' ? 'aborted' : reason.includes('turn driver') || reason === 'turn_driver_exhausted' ? 'turn_driver_exhausted'
+      : reason === 'deadline_reached' || reason === 'request_budget_reached' || reason === 'budget_exhausted' ? reason : 'host_stop', reason)
     input.onNote?.(`lead-market halted: ${reason} (${market.listQueued().length} lead(s) left queued, not refuted)`)
   }
   /** Branch that never ran (driver served nothing): release the lead back to the queue instead of refuting it. */
@@ -669,6 +542,7 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
         if (input.signal?.aborted) return
         const hostStop = input.shouldStop?.() ?? null
         if (hostStop !== null) {
+          spend.noteStop('host_stop', hostStop)
           input.onNote?.(`lead-market stopped: ${hostStop}`)
           return
         }
@@ -680,12 +554,13 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
         const lead = market.popNext()
         if (!lead) return
         const asset = market.toFocusedAsset(lead, input.routes, input.principals)
-        executedAssets.push(asset)
+        executedAssets.push(asset); attemptedOperations.add(lead.operationKey)
         try {
           const outcome = await input.runFocusedAsset(asset, lead)
           if (outcome.confirmedDelta > 0) {
             zeroTurnStreak = 0
             market.recordConfirm(lead.id)
+            await reHunt(lead)
             continue
           }
           const noEvidence = outcome.failedTrace.length === 0 && outcome.kernelRejectReasons.length === 0
@@ -752,36 +627,38 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
   }
 
   await runDrainPass()
-  // Bounded multi-round closed loop: each pass re-queues capped Wave-2 deepening leads, then the next page of uncovered
-  // route x oracle-class sweep leads. Exits on pass cap, USD / wall-clock floor, abort, host stop, or a pass adding 0 leads.
-  const sweepQueue = buildClosedLoopSweepLeads(input)
-  const maxPasses = Math.min(spend.maxClosedLoopPasses, spend.maxDynamicRounds())
-  let cursor = 0, closedLoopPass = 0
-  while (closedLoopPass < maxPasses && haltReason === null && !input.signal?.aborted && (input.shouldStop?.() ?? null) === null
-    && spend.shouldEnterClosedLoop(market.frontierState())) {
-    const batch = Math.max(CLOSED_LOOP_MIN_BATCH, 2 * spend.recommendedConcurrency(market.listQueued().length))
+  // Closed loop: while operator budget remains, re-queue deepenable leads plus every still-uncovered live operation.
+  // Exits only on budget / deadline / abort / host stop, or a pass that adds zero new work (provable exhaustion).
+  let closedLoopPass = 0
+  while (haltReason === null && !input.signal?.aborted && (input.shouldStop?.() ?? null) === null && spend.shouldEnterClosedLoop(market.frontierState())) {
     let deepened = 0, swept = 0
-    for (const cand of market.listDeepeningCandidates().slice(0, Math.ceil(batch / 2))) if (market.reopenForDeepening(cand.id)) deepened += 1
-    while (cursor < sweepQueue.length && deepened + swept < batch) {
-      const res = market.enqueue(sweepQueue[cursor++]!)
+    for (const cand of market.listDeepeningCandidates()) if (market.reopenForDeepening(cand.id)) deepened += 1
+    for (const lead of buildUncoveredFrontierLeads(input, attemptedOperations)) {
+      const res = market.enqueue(lead)
       if (res.accepted && !res.deduplicated) swept += 1
+      else if (res.accepted && res.lead && res.lead.status !== 'queued' && res.lead.status !== 'in_flight') attemptedOperations.add(lead.operationKey!)
     }
     if (deepened + swept === 0) {
-      input.onNote?.(`lead-market closed loop exhausted after ${closedLoopPass} pass(es): no uncovered routes or deepenable leads remain`)
+      spend.noteStop('frontier_provably_empty')
+      input.onNote?.(`lead-market frontier exhausted after ${closedLoopPass} closed-loop pass(es): no uncovered operations or deepenable leads remain`)
       break
     }
     closedLoopPass = spend.noteClosedLoopPass()
-    input.onNote?.(`lead-market closed-loop pass #${closedLoopPass} (${deepened} deepened, ${swept} swept; ${sweepQueue.length - cursor} sweep lead(s) pending)`)
+    input.onNote?.(`lead-market closed-loop pass #${closedLoopPass} (${deepened} deepened, ${swept} uncovered operation(s) queued)`)
     await runDrainPass()
   }
-  if (closedLoopPass >= maxPasses && cursor < sweepQueue.length) {
-    input.onNote?.(`lead-market closed loop truncated at ${maxPasses} pass(es) with ${sweepQueue.length - cursor} sweep lead(s) unvisited`)
-  }
+  const finalStop = activeStopReason()
+  if (finalStop !== null && haltReason === null) halt(finalStop)
 
   return {
     assets: executedAssets,
     market: market.snapshot(),
     spend: spend.snapshot(market.listQueued().length),
     specialistSummaries: specRes.summaries,
+    hunterSummaries: specRes.hunterSummaries,
+    topology: specRes.topology,
+    skepticDropped: specRes.skepticDropped,
+    siblingLeadsEnqueued,
+    closedLoopPasses: closedLoopPass,
   }
 }

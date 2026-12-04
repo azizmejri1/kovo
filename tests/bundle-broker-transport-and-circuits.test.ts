@@ -78,13 +78,6 @@ import { ProviderCircuitBreakerRouter } from '../src/server/engine/provider-circ
 import type { ProviderCircuitFailureInput } from '../src/server/engine/provider-circuit-breaker.ts'
 import { assertPrincipalAllowed, PrincipalScopeDeniedError, ProxyGrid } from '../src/server/engine/proxy-grid.ts'
 import type { GridCapability, GridPrincipal, GridRoute, PrincipalScopePolicy } from '../src/server/engine/proxy-grid.ts'
-import {
-  countNextActionsByOrigin,
-  edgeProtectedShare,
-  rankWave2Candidates,
-  WAVE2_EDGE_PENALTY_FACTOR,
-} from '../src/server/engine/wave2-priority.ts'
-import type { Wave2CandidateInput } from '../src/server/engine/wave2-priority.ts'
 import { runShardedAppAudit } from '../src/server/engine/whitebox-app-auditor.ts'
 import type { AppAuditUnit, GuardAnomalySummary, ScaLeadSummary } from '../src/server/engine/whitebox-app-auditor.ts'
 import {
@@ -1709,81 +1702,6 @@ describe('wave-2 prioritization, route-group salvage, and circuits', () => {
     assetId, category: assetId.replace(/^asset_/, ''), title: assetId, origins, routes: origins.map(o => route(o, 'POST', '/api/x')),
     principals: [], invariants: [], crossServiceSecretFlows: [], ...(hyps.length > 0 ? { codeAuditHypotheses: hyps } : {}), asymmetryCount: 0, score: 1,
   })
-  const cand = (a: CrownJewelAsset, idx: number, extra: Partial<Wave2CandidateInput> = {}): Wave2CandidateInput => ({
-    asset: a, idx, score: 0, wave2Slices: 0, scoreAtLastSlice: 0, touchedOrigins: new Set(), authBoundaryResponses: 0, ...extra,
-  })
-
-  test('C11-A Fix 1a/1c: Wave-2 ranking excludes edge buckets and boosts white-box signal density', () => {
-    const edge = normalizeEdgeProtectedOrigins([EDGE])
-    const bucket = asset('asset_domain_misc', [EDGE])
-    const dedicated = asset('asset_financial_ledger_origin_api', [LIVE], [lead('l1', LIVE), lead('l2', LIVE, { leadSignal: 'high_sibling_diff' })])
-    const empty = asset('asset_documents_storage', [OTHER])
-    const mixed = asset('asset_identity_access', [EDGE, EDGE, LIVE].map(o => o))
-    assert.equal(edgeProtectedShare(bucket, edge), 1)
-    assert.ok(Math.abs(edgeProtectedShare(mixed, edge) - 2 / 3) < 1e-9)
-
-    const picks = rankWave2Candidates([
-      cand(bucket, 0, { score: 9, touchedOrigins: new Set([EDGE]) }), // noisy Wave-1 signal, but only behind the edge wall
-      cand(empty, 1), // nothing at all
-      cand(dedicated, 2), // zero dynamic signal, strong deterministic white-box density
-      cand(mixed, 3, { score: 8, touchedOrigins: new Set([EDGE, LIVE]) }), // edge-dominated but reached a live origin
-    ], { edgeProtected: edge, nextActionsByOrigin: new Map(), maxPicks: 4 })
-    assert.deepEqual(picks.map(p => p.asset.assetId), ['asset_financial_ledger_origin_api', 'asset_identity_access'])
-    assert.equal(picks[0]!.boost, 0 + 3, 'confirmed SCA (WAVE2_BOOST_WEIGHTS.scaConfirmed = 0) + high sibling diff (3)')
-    assert.equal(picks[1]!.priority, 8 * WAVE2_EDGE_PENALTY_FACTOR, 'edge-dominated card that reached a live origin is heavily penalized')
-
-    // Next-Action routes and Wave-1 401/201 auth-boundary responses boost; later rounds need new dynamic signal.
-    const nextActions = countNextActionsByOrigin([{ origin: `${OTHER}/` }, { origin: OTHER }, { origin: LIVE }])
-    assert.equal(nextActions.get(OTHER), 2)
-    const actionCard = asset('asset_documents_storage', [OTHER])
-    const authCard = asset('asset_compute_deploy', [LIVE])
-    const ranked = rankWave2Candidates([cand(authCard, 0, { authBoundaryResponses: 1 }), cand(actionCard, 1)],
-      { edgeProtected: new Set(), nextActionsByOrigin: nextActions, maxPicks: 4 })
-    assert.deepEqual(ranked.map(p => [p.asset.assetId, p.boost]), [['asset_documents_storage', 4], ['asset_compute_deploy', 3]])
-    assert.equal(rankWave2Candidates([cand(actionCard, 0, { wave2Slices: 1, score: 0 })], { edgeProtected: new Set(), nextActionsByOrigin: nextActions, maxPicks: 4 }).length, 0,
-      'a continued card needs NEW dynamic signal for another round (static boost alone never loops)')
-
-    // Live seam: only approved edge_protected quarantine verdicts are forwarded.
-    assert.deepEqual(v9EdgeProtectedOrigins([
-      { origin: `${EDGE}/`, source: 'phase0_edge_protected', detail: '401 wall', reason: 'edge_protected' },
-      { origin: LIVE, source: 'phase0_dead_host', detail: 'timeout', reason: 'unreachable' },
-      { origin: 'https://unapproved.example.test', source: 'telemetry_401_wall', detail: '401', reason: 'edge_protected' },
-    ], [EDGE, LIVE]), [EDGE])
-  })
-
-  test('C11-A Fix 1: engine Wave 2 skips an edge-protected card and continues the live white-box card', async () => {
-    const startedAt = 1_700_000_000_000
-    let nowMs = startedAt
-    const principals: GridPrincipal[] = [{ id: 'member_a', tenantId: 'org_a', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false }]
-    const continued: string[] = []
-    const turnDriver: Option7TurnDriver = async (req): Promise<readonly InvestigatorAction[]> => {
-      nowMs += 1_000
-      const isContinuation = req.messages.some(m => m.role === 'user' && m.content.startsWith('Wave-2 deep-dive continuation'))
-      if (isContinuation) { if (req.turn === 1) continued.push(req.asset.assetId); return [{ tool: 'complete', summary: 'slice done' }] }
-      const onEdge = req.asset.origins.includes(EDGE)
-      if (req.turn === 1) return [{ tool: 'http_send', principalId: 'member_a', origin: onEdge ? EDGE : LIVE, method: 'POST', path: onEdge ? '/v1/payouts/p1/approve' : '/api/users/u1/role', body: '{}' }]
-      return [{ tool: 'complete', summary: 'wave-1 done' }]
-    }
-    const run = (edgeProtectedOrigins?: readonly string[]) => runOption7V9Engine({
-      leadMarketEnabled: false,
-      runId: 'run_c11_wave2', allowedOrigins: [EDGE, LIVE], principals, assetConcurrency: 1, maxTurnsPerBranch: 24,
-      routes: [route(EDGE, 'POST', '/v1/payouts/:id/approve'), route(LIVE, 'POST', '/api/users/:id/role')],
-      codeAuditHypotheses: [{ id: 'wb1', origin: LIVE, method: 'POST', pathTemplate: '/api/users/:id/role', assetKey: 'identity_access', priority: 90, summary: 'role update guard gap', leadSignal: 'high_sibling_diff' }],
-      now: () => nowMs, deadlineMs: startedAt + 30 * 60_000, runStartedAtMs: startedAt,
-      transport: async req => ({ status: req.origin === EDGE ? 200 : 401, exchangeId: `x_${req.method}_${req.path}`, bodyText: '{}' }),
-      verifier: async () => ({ verified: false, reason: 'no differential' }),
-      turnDriver, ...(edgeProtectedOrigins ? { edgeProtectedOrigins } : {}),
-    })
-    continued.length = 0
-    const baseline = await run()
-    assert.ok(continued.includes('asset_financial_ledger'), `baseline continues the 2xx-mutation edge card: ${continued.join(', ')} / ${baseline.notes.filter(n => n.startsWith('wave-2')).join(' | ')}`)
-    continued.length = 0
-    const guarded = await run([EDGE])
-    assert.ok(!continued.includes('asset_financial_ledger'), `edge-protected card must not receive Wave-2 turns: ${continued.join(', ')}`)
-    assert.ok(continued.includes('asset_identity_access'), `live white-box card gets the Wave-2 slot: ${guarded.notes.filter(n => n.startsWith('wave-2')).join(' | ')}`)
-    assert.ok(guarded.notes.some(n => n.startsWith('wave-2 round 1') && n.includes('+wb')), 'wave-2 note records the white-box boost')
-  })
-
   // ---------------------------------------------------------------------------------------------------------------
   // Fix 2: Next.js App Router route groups / parallel slots
   // ---------------------------------------------------------------------------------------------------------------

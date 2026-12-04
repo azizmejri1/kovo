@@ -14,7 +14,7 @@
  * briefs via `prompt-views.ts`; `relatedFiles` resolve through `source-tools.ts`). Telemetry is counts only
  * (`v9.option7.wb_static_matrix`) — never raw source, probe strings, or payloads.
  */
-import { extractPolicyModel, type MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
+import { extractPolicyModel, type GuardLevelLead, type MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
 import { collectDataAccessObligations, type DataAccessObligation, type DataAccessObligationReport } from '../discovery/audit/data-access-obligations.ts'
 import { POLYGLOT_ORM_ADAPTERS } from '../discovery/audit/orm-adapters/polyglot-ruby-go-java.ts'
 import { pythonDjangoSqlaAdapter } from '../discovery/audit/orm-adapters/python-django-sqla.ts'
@@ -34,6 +34,7 @@ import type { StaticRouteEntry } from './static-route-types.ts'
 import {
   discoverAppAuditUnits, hasWorkspaceMonorepoApps, parseRouteToken, promoteDeterministicHypotheses, runShardedAppAudit,
   type AppAuditUnit, type ObligationLeadSummary, type ShardedAppAuditResult, type CodeGuidedAuthState, type CodeGuidedHypothesis, type GuardAnomalySummary, type ScaLeadSummary, type StaticRouteSummary, type VerificationHint,
+  guardLevelRecallDossiers,
 } from './whitebox-app-auditor.ts'
 import { policyLeadsEnabled } from './whitebox-deterministic-promotion.ts'
 import { dossierEvidenceTier } from './whitebox-hypothesis-selection.ts'
@@ -640,12 +641,12 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
   const bindings = correlateRepoOrigins({ rootDir: input.repoDir, layout, allowedOrigins: input.allowedOrigins, repoRoutePaths, ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}) })
   const units = discoverAppAuditUnits({ repoDir: input.repoDir, allowedOrigins: input.allowedOrigins, appUnits: rawUnits, layout, bindings, ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}) })
   // v10 P3 (default OFF behind KOVO_V10_POLICY_LEADS): the sharded auditor runs the policy extractor itself; chunked mode runs it here.
-  let policyLeads: readonly MissingRoleGuardLead[] = [], policyModelTruncated: boolean | undefined
+  let policyLeads: readonly MissingRoleGuardLead[] = [], guardLevelLeads: readonly GuardLevelLead[] = [], policyModelTruncated: boolean | undefined
   const policyOn = !withInputs && policyLeadsEnabled(env)
   if (policyOn && !input.signal?.aborted) {
     try {
       const model = extractPolicyModel({ repoRoot: input.repoDir, env, ...(input.runtimeServerActions?.length ? { runtimeServerActions: input.runtimeServerActions } : {}) })
-      policyLeads = model.missingGuardLeads; policyModelTruncated = model.truncated
+      policyLeads = model.missingGuardLeads; guardLevelLeads = model.guardLevelLeads; policyModelTruncated = model.truncated
     } catch (err) { error = [error, `policy_model: ${errText(err)}`].filter(Boolean).join('; ') }
   }
   if (!withInputs && (guardAnomalies.length > 0 || sca.leads.length > 0 || obligationLeads.length > 0 || policyLeads.length > 0)) {
@@ -677,6 +678,11 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
       .slice(0, MAX_DETERMINISTIC_APPENDED)
     deterministicAppended = promoted.length + rbac.length + rbacMerged
     hypotheses = [...promoted, ...rbac, ...hypotheses]
+  }
+  // v11 recall leads from the same single policy pass (sharded / chunked parity): appended after traced dossiers, no premise.
+  if (guardLevelLeads.length > 0) {
+    const seenKeys = new Set(hypotheses.map(hypKey))
+    hypotheses = [...hypotheses, ...guardLevelRecallDossiers(guardLevelLeads, input.allowedOrigins).filter(h => { const k = hypKey(h); if (seenKeys.has(k)) return false; seenKeys.add(k); return true })]
   }
   if (basePathOf.size > 0) {
     hypotheses = hypotheses.map(h => {

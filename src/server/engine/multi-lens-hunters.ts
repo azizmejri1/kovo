@@ -1,0 +1,479 @@
+/**
+ * v11 Move 3a — Uncuffed Multi-Lens Flash Hunters (defensive white-box verification).
+ *
+ * Five parallel, class-agnostic code-review sessions run on the default tactical (Flash) pool. Each one may read the
+ * authorized repository freely with `read_source` / `grep_source` / `repo_bash` / `code_graph` and submit
+ * `operationKey`-bound leads for live control-vs-variant verification. No file, byte, or turn micro-cap applies: a
+ * session ends only when the model settles (`complete` / no offered tool call), the identical-call stall guard proves
+ * zero progress, or the operator run budget (USD / requests / deadline), abort, or host stop fires. Byte truncation of
+ * tool results and of the transcript is the only size bound (OOM guard, never a work cap).
+ *
+ * Also provides:
+ *   - `applyReachabilitySkeptic`: a recall-biased pass that drops a lead ONLY when it is provably dead / test-only
+ *     (handler lives under test/fixture/story paths AND binds to no live operation), rebinding loose operation keys.
+ *   - `reHuntSiblings`: after a confirmation (or a live guard quirk), enqueue every sibling handler sharing the same
+ *     shape and, when a model + source tools are available, run a focused sibling re-hunt session.
+ */
+import type { DataAccessObligation } from '../discovery/audit/data-access-obligations.ts'
+import type { CodeAuditHypothesis, CrownJewelAsset } from './asset-triage.ts'
+import type { AuthXRayReport } from './auth-xray.ts'
+import type { ContextMessage } from './context-fork.ts'
+import type { CodeObservation, ExecutableLeadInput, LeadOracleKind } from './lead-market.ts'
+import { normalizePathTemplate } from './negative-knowledge.ts'
+import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinator.ts'
+import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
+import { consumeSourceCallSlot, createSourceCallBudgetState, isSourceCallTool, sourceCallSignature } from './source-call-budgets.ts'
+import type { SpendController } from './spend-controller.ts'
+
+export type HunterLensId =
+  | 'authz_tenancy_sessions'
+  | 'sinks_parsers_injection'
+  | 'business_logic_crypto_races'
+  | 'client_browser_edge'
+  | 'wildcard_free_cook'
+
+export interface HunterLensConfig {
+  readonly id: HunterLensId
+  readonly title: string
+  readonly defaultVulnClass: string
+  readonly defaultOracle: LeadOracleKind
+  /** Stable, cache-friendly system prompt (constant per lens; zero per-run data). */
+  readonly systemPrompt: string
+}
+
+/** Source tools a hunter may call (intersected with what the run actually offers). */
+export const HUNTER_SOURCE_TOOL_NAMES: readonly string[] = ['read_source', 'grep_source', 'repo_bash', 'code_graph']
+const HUNTER_CONTROL_TOOL_NAMES: readonly string[] = ['submit_specialist_leads', 'complete']
+/** Asset-ID prefix of hunter sessions (multi-turn; deliberately NOT the one-shot `asset_specialist_` prefix). */
+export const HUNTER_ASSET_ID_PREFIX = 'asset_hunter_'
+
+/** Byte-truncation OOM guards (never work caps): one tool result, the whole transcript, and the brief's route list. */
+export const MAX_HUNTER_TOOL_RESULT_CHARS = 16_000
+export const MAX_HUNTER_TRANSCRIPT_CHARS = 400_000
+export const MAX_HUNTER_BRIEF_CHARS = 48_000
+/** Consecutive zero-progress turns (only identical / refused calls, no new leads) that prove a stalled session. */
+export const HUNTER_STALL_TURNS = 2
+
+const SHARED_RULES = [
+  'Defensive verification context: you are reviewing an authorized application for the operator who owns it.',
+  'You have read-only source tools. Use them as much as you need — there is no file, byte, or turn quota. Follow real control flow: entrypoint -> middleware/guard -> handler -> data access / outbound call.',
+  'Submit findings with `submit_specialist_leads` as soon as each is traced. Bind every lead to the exact live `operationKey` (`METHOD /path/template`, `trpc:...`, `graphql:...`, or `next_action:...`) and cite `handlerFileLine`.',
+  'A traced defect without a reachable operation may omit `operationKey`; it is kept as a code observation for later rebinding.',
+  'Call `complete` when the codebase is exhausted for your lens. Repeating an identical tool call returns no new evidence.',
+].join('\n')
+
+export const HUNTER_LENSES: readonly HunterLensConfig[] = [
+  {
+    id: 'authz_tenancy_sessions', title: 'Trust Boundaries, Roles, Tenancy & Sessions', defaultVulnClass: 'bfla', defaultOracle: 'authz',
+    systemPrompt: [
+      'You are Kovo Hunter 1 — trust boundaries, guards, roles, tenancy, MFA / OAuth / session lifecycle.',
+      'Map every guard and where it is (or is not) applied; compare sibling handlers; check tenant scoping on reads and writes, role checks on privileged reads, and derived API-key / token issuing endpoints.',
+      'Also describe the domain topology you observe (roles, auth factors, parent -> child entities, token-minting endpoints) in lead summaries.',
+      SHARED_RULES,
+    ].join('\n'),
+  },
+  {
+    id: 'sinks_parsers_injection', title: 'Sinks, Parsers & Injection Surfaces', defaultVulnClass: 'injection', defaultOracle: 'injection',
+    systemPrompt: [
+      'You are Kovo Hunter 2 — dangerous sinks and parsers.',
+      'Trace user-controlled input into raw query builders, process execution, outbound HTTP / webhook / document-render / headless-browser fetchers, template engines, file paths and archive extraction, uploads, and deserializers.',
+      'Use oracle `oob` for outbound fetchers, `injection` for query / template / path sinks.',
+      SHARED_RULES,
+    ].join('\n'),
+  },
+  {
+    id: 'business_logic_crypto_races', title: 'Business Logic, Crypto & Races', defaultVulnClass: 'business_logic', defaultOracle: 'state_conservation',
+    systemPrompt: [
+      'You are Kovo Hunter 3 — business logic, signatures and concurrency.',
+      'Review billing / quota / credit accounting, multi-step state machines, signature and token verification (JWT, HMAC, webhook signing), predictable identifiers or tokens, and check-then-act sequences that a concurrent burst could double-apply.',
+      'Use oracle `state_conservation` for accounting / races and `crypto` for signature or token verification gaps.',
+      SHARED_RULES,
+    ].join('\n'),
+  },
+  {
+    id: 'client_browser_edge', title: 'Client, Browser & Edge', defaultVulnClass: 'xss', defaultOracle: 'browser',
+    systemPrompt: [
+      'You are Kovo Hunter 4 — client-side and browser-edge behavior.',
+      'Review rendering of user content (markdown, SVG, embeds, rich text), CORS / CSRF / cookie attributes, OAuth redirect validation and open redirects, and cross-window messaging handlers.',
+      'Use oracle `browser` for DOM / stored rendering and CSRF, `redirect` for redirect validation.',
+      SHARED_RULES,
+    ].join('\n'),
+  },
+  {
+    id: 'wildcard_free_cook', title: 'Free Exploration', defaultVulnClass: 'unclassified', defaultOracle: 'script_proof',
+    systemPrompt: [
+      'You are Kovo Hunter 5 — free exploration with no checklist.',
+      'Explore the codebase like a senior security reviewer: follow architectural anomalies, unusual trust assumptions, inconsistent patterns, and anything that looks out of place. Any vulnerability class is in scope.',
+      'Pick the oracle that best proves your lead (`authz`, `oob`, `browser`, `redirect`, `state_conservation`, `crypto`, `injection`, `script_proof`).',
+      SHARED_RULES,
+    ].join('\n'),
+  },
+]
+
+/** Typed domain topology emitted by the authz lens for the World Builder (roles, factors, entity DAG, token endpoints). */
+export interface DomainTopologyManifest {
+  readonly roles: readonly string[]
+  readonly authFactors: readonly string[]
+  readonly entities: readonly { readonly name: string; readonly parent?: string }[]
+  readonly derivedCredentialEndpoints: readonly string[]
+  readonly source: 'deterministic' | 'deterministic+model'
+}
+
+export type HunterStopReason = 'settled' | 'no_tool_calls' | 'identical_call_stall' | 'budget' | 'aborted' | 'host_stop' | 'driver_error' | 'no_driver'
+
+export interface HunterSessionSummary {
+  readonly lensId: HunterLensId | 'sibling_rehunt'
+  readonly turns: number
+  readonly sourceCalls: number
+  readonly stallRefusals: number
+  readonly leadsEmitted: number
+  readonly observationsRetained: number
+  readonly stopReason: HunterStopReason
+  readonly error?: string
+}
+
+/** Execute one hunter source-tool action (host-side, repo-jailed); returns the tool result JSON/text. */
+export type HunterSourceExecutor = (sessionId: string, action: InvestigatorAction) => Promise<string>
+
+export interface MultiLensHuntInput {
+  readonly routes: readonly GridRoute[]
+  readonly principals: readonly GridPrincipal[]
+  readonly allowedOrigins: readonly string[]
+  readonly obligations?: readonly DataAccessObligation[]
+  readonly authXRay?: AuthXRayReport | null
+  readonly codeAuditHypotheses?: readonly CodeAuditHypothesis[]
+  readonly turnDriver?: Option7TurnDriver | null
+  readonly executeSourceTool?: HunterSourceExecutor | null
+  /** Source tools the run actually offers (white-box only); empty => hunters reason over the brief alone. */
+  readonly sourceToolNames?: readonly string[]
+  readonly spendController?: SpendController | null
+  readonly signal?: AbortSignal
+  readonly shouldStop?: () => string | null
+  readonly lenses?: readonly HunterLensId[]
+}
+
+export interface MultiLensHuntResult {
+  readonly leads: readonly ExecutableLeadInput[]
+  readonly observations: readonly CodeObservation[]
+  readonly summaries: readonly HunterSessionSummary[]
+  readonly topology: DomainTopologyManifest
+}
+
+const VALID_ORACLES: ReadonlySet<string> = new Set(['authz', 'oob', 'browser', 'redirect', 'state_conservation', 'crypto', 'injection', 'script_proof'])
+const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined)
+const clip = (text: string, max: number): string => (text.length <= max ? text : `${text.slice(0, max)}\n[host] truncated ${text.length - max} char(s) (byte guard); request a narrower slice for the rest.`)
+
+/** Parse `submit_specialist_leads` actions into leads / observations (shared by hunters and the sibling re-hunter). */
+export function parseHunterLeadActions(
+  sessionId: string, defaults: { readonly vulnClass: string; readonly oracle: LeadOracleKind },
+  actions: readonly InvestigatorAction[], personas: readonly string[], defaultOrigin?: string, seq: { n: number } = { n: 0 },
+): { leads: ExecutableLeadInput[]; observations: CodeObservation[] } {
+  const leads: ExecutableLeadInput[] = [], observations: CodeObservation[] = []
+  for (const action of actions) {
+    if (action.tool !== 'submit_specialist_leads') continue
+    for (const item of Array.isArray(action.leads) ? action.leads : []) {
+      if (!item || typeof item !== 'object') continue
+      seq.n += 1
+      const vulnClass = str(item.vulnClass)?.toLowerCase() ?? defaults.vulnClass
+      const rawOracle = str(item.targetOracle)?.toLowerCase()
+      const targetOracle = (rawOracle && VALID_ORACLES.has(rawOracle) ? rawOracle : defaults.oracle) as LeadOracleKind
+      const handlerFileLine = str(item.handlerFileLine), missingCheck = str(item.missingCheck), summary = str(item.summary)
+      const opKey = str(item.operationKey)
+      const common = { vulnClass, targetOracle, ...(handlerFileLine ? { handlerFileLine } : {}), ...(missingCheck ? { missingCheck } : {}), specialistId: sessionId, ...(summary ? { summary } : {}) }
+      if (!opKey) { observations.push({ id: `obs_${sessionId}_${seq.n}`, ...common }); continue }
+      const parts = opKey.split(/\s+/)
+      const routed = parts.length >= 2 && parts[1]!.startsWith('/')
+      const reqPersonas = Array.isArray(item.requiredPersonas) ? item.requiredPersonas.filter((p: unknown): p is string => typeof p === 'string' && p.trim().length > 0) : []
+      leads.push({
+        id: `hunt_${sessionId}_${seq.n}`, operationKey: opKey,
+        ...(str(item.origin) ? { origin: str(item.origin)!.toLowerCase() } : defaultOrigin ? { origin: defaultOrigin } : {}),
+        ...(routed ? { method: parts[0]!.toUpperCase(), pathTemplate: normalizePathTemplate(parts[1]!) } : {}),
+        ...(str(item.obligationKind) ? { obligationKind: str(item.obligationKind)! } : {}),
+        requiredPersonas: reqPersonas.length > 0 ? reqPersonas : personas,
+        evidenceStrength: typeof item.confidence === 'number' && Number.isFinite(item.confidence) ? Math.max(0.05, Math.min(1, item.confidence)) : 0.8,
+        ...common,
+      })
+    }
+  }
+  return { leads, observations }
+}
+
+function renderHuntBrief(lens: HunterLensConfig, input: MultiLensHuntInput, toolNames: readonly string[]): string {
+  const routeLines: string[] = []
+  let used = 0, omitted = 0
+  for (const r of input.routes) {
+    const line = `- ${r.method.toUpperCase()} ${normalizePathTemplate(r.pathTemplate)} (${r.origin})${r.isMutation ? ' [mutation]' : ''}`
+    if (used + line.length > MAX_HUNTER_BRIEF_CHARS) { omitted += 1; continue }
+    routeLines.push(line); used += line.length
+  }
+  const personas = input.principals.map(p => `${p.id}(${p.role}/${p.privilegeTier})`).join(', ')
+  const obligations = (input.obligations ?? []).map(o => `- [${o.kind}] ${o.model} at ${o.file}:${o.line} (${o.enclosingSymbol})`)
+  const asym = (input.authXRay?.asymmetries ?? []).map(a => `- ${a.method} ${a.path}: ${a.kind}, expected ${a.expectedGuard} (${a.file}:${a.line})`)
+  const hyps = (input.codeAuditHypotheses ?? []).map(h => `- ${h.method ?? ''} ${h.pathTemplate ?? ''} ${h.summary}${h.file ? ` (${h.file}${h.line !== undefined ? `:${h.line}` : ''})` : ''}`.trim())
+  const extra = clip([
+    ...(obligations.length > 0 ? ['Static data-access obligations:', ...obligations] : []),
+    ...(asym.length > 0 ? ['Static guard asymmetries:', ...asym] : []),
+    ...(hyps.length > 0 ? ['Prior code-audit hypotheses (re-check, extend, or refute):', ...hyps] : []),
+  ].join('\n'), MAX_HUNTER_BRIEF_CHARS)
+  const sourceTools = toolNames.filter(isSourceCallTool)
+  return [
+    `Lens: ${lens.title}`,
+    `Personas: ${personas || 'anon'}`,
+    `Allowed origins: ${input.allowedOrigins.join(', ') || '(none)'}`,
+    sourceTools.length > 0 ? `Source tools available: ${sourceTools.join(', ')} (no quota).` : 'No repository source is mounted: reason over the live route directory below.',
+    `Live route directory (${routeLines.length} of ${input.routes.length}${omitted > 0 ? `; ${omitted} omitted by the byte guard — use code_graph route_handler / grep_source to reach them` : ''}):`,
+    ...(routeLines.length > 0 ? routeLines : ['- (no live routes discovered yet)']),
+    ...(extra.length > 0 ? [extra] : []),
+  ].join('\n')
+}
+
+/** Byte-guard compaction: elide the oldest tool-result bodies until the transcript fits (system + brief always kept). */
+function compactTranscript(messages: ContextMessage[]): void {
+  let total = messages.reduce((acc, m) => acc + m.content.length, 0)
+  for (let i = 2; i < messages.length && total > MAX_HUNTER_TRANSCRIPT_CHARS; i += 1) {
+    const m = messages[i]!
+    if (m.role !== 'tool' || m.content.length <= 96) continue
+    const replacement = '[host] older tool result elided by the transcript byte guard; re-run a narrower query if still needed.'
+    total -= m.content.length - replacement.length
+    messages[i] = { ...m, content: replacement }
+  }
+}
+
+interface SessionSpec {
+  readonly sessionId: string
+  readonly lensId: HunterLensId | 'sibling_rehunt'
+  readonly systemPrompt: string
+  readonly brief: string
+  readonly defaults: { readonly vulnClass: string; readonly oracle: LeadOracleKind }
+  readonly asset: CrownJewelAsset
+}
+
+function hunterAsset(sessionId: string, title: string, input: Pick<MultiLensHuntInput, 'allowedOrigins' | 'routes' | 'principals'>): CrownJewelAsset {
+  return {
+    assetId: `${HUNTER_ASSET_ID_PREFIX}${sessionId}`, category: sessionId, title, origins: [...input.allowedOrigins], routes: [...input.routes],
+    principals: [...input.principals], invariants: [], crossServiceSecretFlows: [], asymmetryCount: 0, score: 100,
+  }
+}
+
+function stopReasonOf(input: Pick<MultiLensHuntInput, 'signal' | 'shouldStop' | 'spendController'>): HunterStopReason | null {
+  if (input.signal?.aborted) return 'aborted'
+  if ((input.shouldStop?.() ?? null) !== null) return 'host_stop'
+  const spend = input.spendController
+  if (spend && (spend.evaluateStop().shouldStop || !spend.canSpendFromPool('tactical', 0.01))) return 'budget'
+  return null
+}
+
+/** Run one uncuffed multi-turn hunter session until it settles, stalls, or the run budget stops it. */
+async function runHunterSession(spec: SessionSpec, input: MultiLensHuntInput, toolNames: readonly string[]): Promise<{ leads: ExecutableLeadInput[]; observations: CodeObservation[]; summary: HunterSessionSummary }> {
+  const leads: ExecutableLeadInput[] = [], observations: CodeObservation[] = []
+  const personas = input.principals.map(p => p.id), seq = { n: 0 }, leadKeys = new Set<string>(), sourceGuard = createSourceCallBudgetState()
+  let turns = 0, sourceCalls = 0, stallRefusals = 0, stallTurns = 0, stopReason: HunterStopReason = 'settled', error: string | undefined
+  const summary = (): HunterSessionSummary => ({ lensId: spec.lensId, turns, sourceCalls, stallRefusals, leadsEmitted: leads.length, observationsRetained: observations.length, stopReason, ...(error ? { error } : {}) })
+  if (!input.turnDriver) { stopReason = 'no_driver'; return { leads, observations, summary: summary() } }
+  const messages: ContextMessage[] = [{ role: 'system', content: spec.systemPrompt }, { role: 'user', content: spec.brief }]
+  for (;;) {
+    const stop = stopReasonOf(input)
+    if (stop !== null) { stopReason = stop; break }
+    let actions: readonly InvestigatorAction[]
+    try {
+      actions = await input.turnDriver({ asset: spec.asset, branchId: `hunter_${spec.sessionId}`, turn: turns + 1, messages: [...messages], toolNames, role: 'tactical' })
+    } catch (err) { stopReason = 'driver_error'; error = (err instanceof Error ? err.message : String(err)).slice(0, 180); break }
+    turns += 1
+    const offered = actions.filter(a => toolNames.includes(a.tool))
+    if (offered.length === 0) { stopReason = 'no_tool_calls'; break }
+    let progress = false, settled = false
+    for (const action of offered) {
+      const callId = action.callId ?? `${spec.sessionId}_${turns}_${seq.n + 1}`
+      const { tool: _t, callId: _c, ...args } = action as unknown as Record<string, unknown>
+      let result: string
+      if (action.tool === 'submit_specialist_leads') {
+        const parsed = parseHunterLeadActions(spec.sessionId, spec.defaults, [action], personas, input.allowedOrigins[0], seq)
+        let fresh = 0, freshObs = 0
+        for (const l of parsed.leads) { const k = `${l.operationKey}|${l.vulnClass}|${l.targetOracle}`; if (!leadKeys.has(k)) { leadKeys.add(k); leads.push(l); fresh += 1 } }
+        for (const o of parsed.observations) { const k = `obs|${o.vulnClass}|${o.handlerFileLine ?? ''}|${o.summary ?? ''}`; if (!leadKeys.has(k)) { leadKeys.add(k); observations.push(o); freshObs += 1 } }
+        if (fresh > 0 || freshObs > 0) progress = true
+        result = JSON.stringify({ ok: true, accepted: fresh, observations: freshObs, duplicates: parsed.leads.length + parsed.observations.length - fresh - freshObs })
+      } else if (action.tool === 'complete') {
+        settled = true; result = JSON.stringify({ ok: true, settled: true })
+      } else {
+        const slot = consumeSourceCallSlot(sourceGuard, action.tool, sourceCallSignature(action.tool, args))
+        if (!slot.allowed) {
+          stallRefusals += 1
+          result = JSON.stringify({ ok: false, errorCode: 'SOURCE_CALL_IDENTICAL_REPEAT', message: 'Identical call already answered; its result is in context.' })
+        } else {
+          sourceCalls += 1; progress ||= slot.repeatCount === 1
+          try { result = input.executeSourceTool ? await input.executeSourceTool(spec.sessionId, action) : JSON.stringify({ ok: false, errorCode: 'SOURCE_TOOLS_UNAVAILABLE' }) } catch (err) {
+            result = JSON.stringify({ ok: false, errorCode: 'SOURCE_TOOL_ERROR', message: (err instanceof Error ? err.message : String(err)).slice(0, 160) })
+          }
+        }
+      }
+      messages.push({ role: 'assistant', name: callId, content: JSON.stringify({ tool: action.tool, arguments: args }) })
+      messages.push({ role: 'tool', name: callId, content: clip(result, MAX_HUNTER_TOOL_RESULT_CHARS) })
+    }
+    if (settled) { stopReason = 'settled'; break }
+    stallTurns = progress ? 0 : stallTurns + 1
+    if (stallTurns >= HUNTER_STALL_TURNS) { stopReason = 'identical_call_stall'; break }
+    compactTranscript(messages)
+  }
+  return { leads, observations, summary: summary() }
+}
+
+/** Run the 5 class-agnostic Flash hunters in parallel (deterministic topology manifest always produced). */
+export async function runMultiLensHunters(input: MultiLensHuntInput): Promise<MultiLensHuntResult> {
+  const offeredSource = input.executeSourceTool ? (input.sourceToolNames ?? []).filter(t => HUNTER_SOURCE_TOOL_NAMES.includes(t)) : []
+  const toolNames = [...offeredSource, ...HUNTER_CONTROL_TOOL_NAMES]
+  const lenses = HUNTER_LENSES.filter(l => !input.lenses || input.lenses.includes(l.id))
+  const perLens = await Promise.all(lenses.map(lens => runHunterSession({
+    sessionId: lens.id, lensId: lens.id, systemPrompt: lens.systemPrompt, brief: renderHuntBrief(lens, input, toolNames),
+    defaults: { vulnClass: lens.defaultVulnClass, oracle: lens.defaultOracle }, asset: hunterAsset(lens.id, lens.title, input),
+  }, input, toolNames)))
+  const leads = perLens.flatMap(r => r.leads)
+  return {
+    leads, observations: perLens.flatMap(r => r.observations), summaries: perLens.map(r => r.summary),
+    topology: buildDomainTopologyManifest({ routes: input.routes, principals: input.principals, authzLeads: perLens[lenses.findIndex(l => l.id === 'authz_tenancy_sessions')]?.leads ?? [] }),
+  }
+}
+
+// ---- Domain topology (authz lens -> World Builder) -----------------------------------------------------------------
+
+const PARAM_SEGMENT_RE = /^(?:\{[^}]+\}|:[A-Za-z_]\w*|\[[^\]]+\])$/
+const CREDENTIAL_PATH_RE = /(?:api[-_]?keys?|tokens?|credentials?|secrets?|personal[-_]access|service[-_]accounts?)(?:\/|$)/i
+const AUTH_FACTOR_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
+  ['password', /\/(?:login|signin|sign-in|password)/i], ['totp_2fa', /\/(?:2fa|mfa|totp|otp)/i], ['oauth', /\/(?:oauth|oidc|sso)/i],
+  ['magic_link', /\/(?:magic|email-link|verify-email)/i], ['webauthn', /\/(?:webauthn|passkey)/i], ['api_key', /\/api[-_]?keys?/i],
+]
+
+/** Deterministic domain topology: persona roles, auth factors, parent -> child entity DAG, credential-minting endpoints. */
+export function buildDomainTopologyManifest(input: { readonly routes: readonly GridRoute[]; readonly principals: readonly GridPrincipal[]; readonly authzLeads?: readonly ExecutableLeadInput[] }): DomainTopologyManifest {
+  const roles = [...new Set(input.principals.map(p => p.role).filter(Boolean))].sort()
+  const factors = new Set<string>(), entities = new Map<string, string | undefined>(), credentialEndpoints = new Set<string>()
+  for (const r of input.routes) {
+    const path = normalizePathTemplate(r.pathTemplate)
+    for (const [factor, re] of AUTH_FACTOR_PATTERNS) if (re.test(path)) factors.add(factor)
+    if (r.isMutation && CREDENTIAL_PATH_RE.test(path)) credentialEndpoints.add(`${r.method.toUpperCase()} ${path}`)
+    const segs = path.split('/').filter(Boolean)
+    let parent: string | undefined
+    for (let i = 0; i < segs.length - 1; i += 1) {
+      if (PARAM_SEGMENT_RE.test(segs[i]!) || !PARAM_SEGMENT_RE.test(segs[i + 1]!)) continue
+      const name = segs[i]!.toLowerCase()
+      if (!entities.has(name) || (entities.get(name) === undefined && parent !== undefined)) entities.set(name, parent)
+      parent = name
+    }
+  }
+  const modelTouched = (input.authzLeads ?? []).length > 0
+  return {
+    roles, authFactors: [...factors].sort(),
+    entities: [...entities].map(([name, parent]) => ({ name, ...(parent ? { parent } : {}) })),
+    derivedCredentialEndpoints: [...credentialEndpoints].sort(),
+    source: modelTouched ? 'deterministic+model' : 'deterministic',
+  }
+}
+
+// ---- Reachability skeptic ------------------------------------------------------------------------------------------
+
+const TEST_ONLY_PATH_RE = /(?:^|\/)(?:__tests__|__mocks__|tests?|spec|specs|fixtures?|e2e|cypress|playwright|stories|storybook)\//i
+const TEST_ONLY_FILE_RE = /\.(?:test|spec|stories)\.[cm]?[jt]sx?(?::\d+)?$/i
+const NON_HTTP_OPERATION_RE = /^(?:trpc|graphql|next_action|ws|grpc):/i
+
+export interface ReachabilitySkepticResult {
+  readonly kept: readonly ExecutableLeadInput[]
+  readonly dropped: readonly { readonly id?: string; readonly reason: 'test_only_unreachable' }[]
+  readonly rebound: number
+}
+
+/** Route identity independent of parameter spelling (`:id`, `{projectId}`, `[slug]` all match one live route). */
+const paramAgnosticPath = (path: string): string => normalizePathTemplate(path).split('/').map(s => (PARAM_SEGMENT_RE.test(s) ? ':p' : s)).join('/')
+
+/** True when the cited handler lives only in test / fixture / story code. */
+export function isTestOnlyHandler(handlerFileLine: string | undefined): boolean {
+  if (!handlerFileLine) return false
+  return TEST_ONLY_PATH_RE.test(handlerFileLine) || TEST_ONLY_FILE_RE.test(handlerFileLine)
+}
+
+/**
+ * Recall-biased reachability skeptic (runs before any live probe turn is spent). A lead is rebound to the live route
+ * that matches its normalized path (method-insensitive fallback), and dropped ONLY when it is provably dead: its
+ * handler is test-only code AND it binds to no live route or non-HTTP operation. Everything else is kept.
+ */
+export function applyReachabilitySkeptic(leads: readonly ExecutableLeadInput[], routes: readonly GridRoute[]): ReachabilitySkepticResult {
+  const byKey = new Map<string, GridRoute>(), byPath = new Map<string, GridRoute>()
+  for (const r of routes) {
+    const p = paramAgnosticPath(r.pathTemplate)
+    byKey.set(`${r.method.toUpperCase()} ${p}`, r)
+    if (!byPath.has(p)) byPath.set(p, r)
+  }
+  const kept: ExecutableLeadInput[] = [], dropped: { id?: string; reason: 'test_only_unreachable' }[] = []
+  let rebound = 0
+  for (const lead of leads) {
+    const op = (lead.operationKey ?? '').trim()
+    const path = lead.pathTemplate ? paramAgnosticPath(lead.pathTemplate) : ''
+    const exact = lead.method && path ? byKey.get(`${lead.method.toUpperCase()} ${path}`) : undefined
+    const loose = !exact && path ? byPath.get(path) : undefined
+    const live = Boolean(exact || loose || NON_HTTP_OPERATION_RE.test(op))
+    if (!live && isTestOnlyHandler(lead.handlerFileLine)) { dropped.push({ ...(lead.id ? { id: lead.id } : {}), reason: 'test_only_unreachable' }); continue }
+    if (!lead.origin && (exact ?? loose)) { kept.push({ ...lead, origin: (exact ?? loose)!.origin }); rebound += 1; continue }
+    kept.push(lead)
+  }
+  return { kept, dropped, rebound }
+}
+
+// ---- Live-feedback sibling re-hunter -------------------------------------------------------------------------------
+
+export interface SiblingReHuntTrigger {
+  readonly kind: 'confirmed' | 'guard_quirk'
+  readonly operationKey: string
+  readonly method?: string
+  readonly pathTemplate?: string
+  readonly vulnClass: string
+  readonly targetOracle: LeadOracleKind
+  readonly handlerFileLine?: string
+  readonly antipattern?: string
+}
+
+export interface SiblingReHuntInput extends Omit<MultiLensHuntInput, 'lenses' | 'codeAuditHypotheses' | 'obligations' | 'authXRay'> {
+  readonly trigger: SiblingReHuntTrigger
+  /** Operation keys already confirmed or queued (never re-enqueued). */
+  readonly knownOperationKeys?: ReadonlySet<string>
+}
+
+const shapeOf = (path: string): string => path.split('/').filter(Boolean).map(s => (PARAM_SEGMENT_RE.test(s) ? '{}' : '*')).join('/')
+
+/**
+ * Sibling re-hunter: deterministic same-shape siblings (same method + path shape, different resource) are enqueued
+ * immediately; when a model and source tools are available, a focused session searches the repo for every handler
+ * sharing the confirmed antipattern and submits them as leads.
+ */
+export async function reHuntSiblings(input: SiblingReHuntInput): Promise<{ readonly leads: readonly ExecutableLeadInput[]; readonly summary?: HunterSessionSummary }> {
+  const t = input.trigger, known = input.knownOperationKeys ?? new Set<string>(), personas = input.principals.map(p => p.id)
+  const method = (t.method ?? t.operationKey.split(/\s+/)[0] ?? '').toUpperCase()
+  const path = t.pathTemplate ? normalizePathTemplate(t.pathTemplate) : ''
+  const leads: ExecutableLeadInput[] = [], seen = new Set<string>([t.operationKey, ...known])
+  if (path) {
+    const shape = shapeOf(path)
+    for (const r of input.routes) {
+      const p = normalizePathTemplate(r.pathTemplate), key = `${r.method.toUpperCase()} ${p}`
+      if (seen.has(key) || r.method.toUpperCase() !== method || p === path || shapeOf(p) !== shape) continue
+      seen.add(key)
+      leads.push({
+        id: `sibling_${leads.length + 1}_${key}`, operationKey: key, origin: r.origin, method: r.method.toUpperCase(), pathTemplate: p,
+        vulnClass: t.vulnClass, targetOracle: t.targetOracle, requiredPersonas: personas, evidenceStrength: 0.75, specialistId: 'sibling_rehunt',
+        summary: `Sibling of ${t.kind} ${t.operationKey} (same method + path shape)${t.antipattern ? `: ${t.antipattern}` : ''}`,
+      })
+    }
+  }
+  const sourceTools = input.executeSourceTool ? (input.sourceToolNames ?? []).filter(n => HUNTER_SOURCE_TOOL_NAMES.includes(n)) : []
+  if (!input.turnDriver || sourceTools.length === 0) return { leads }
+  const toolNames = [...sourceTools, ...HUNTER_CONTROL_TOOL_NAMES]
+  const brief = [
+    `A ${t.kind === 'confirmed' ? 'confirmed finding' : 'live guard quirk'} was observed on ${t.operationKey} (${t.vulnClass}${t.handlerFileLine ? ` at ${t.handlerFileLine}` : ''}).`,
+    t.antipattern ? `Antipattern: ${t.antipattern}` : 'Identify the code antipattern responsible first.',
+    'Search the repository for EVERY other handler sharing the same antipattern (same helper, same missing guard, same unsafe call) and submit each one bound to its live operationKey.',
+    `Already known (skip): ${[...seen].slice(0, 200).join(', ') || '(none)'}`,
+  ].join('\n')
+  const session = await runHunterSession({
+    sessionId: 'sibling_rehunt', lensId: 'sibling_rehunt', systemPrompt: HUNTER_LENSES.find(l => l.id === 'wildcard_free_cook')!.systemPrompt, brief,
+    defaults: { vulnClass: t.vulnClass, oracle: t.targetOracle }, asset: hunterAsset('sibling_rehunt', 'Sibling Re-Hunt', input),
+  }, input, toolNames)
+  for (const l of session.leads) if (l.operationKey && !seen.has(l.operationKey)) { seen.add(l.operationKey); leads.push(l) }
+  return { leads, summary: session.summary }
+}

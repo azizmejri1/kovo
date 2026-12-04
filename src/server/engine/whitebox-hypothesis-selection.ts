@@ -40,8 +40,21 @@ export interface RankableDossier {
   readonly evidenceSource?: HypothesisEvidenceSource; readonly anomalyKind?: string; readonly authStrength?: string
 }
 
-/** Evidence tier: `data_access_obligation` 5 > `sca_config` 4 > `sibling_diff` 3 > `static_matrix` 2 > `llm_audit` 1; a bare sibling anomaly (no source) is `sibling_diff`. */
+/**
+ * v11: a code-traced model dossier (cites a concrete `file:line` handler AND binds to a live `method` + `pathTemplate`)
+ * is traced evidence, not speculation. It ranks directly below host-derived evidence ({@link CODE_TRACED_TIER}: above
+ * `static_matrix` and untraced `llm_audit`) and is reserved alongside host leads at selection, never buried at the
+ * bottom or squeezed into the `llmAuditShare` quota.
+ */
+const CODE_TRACED_TIER = 2.5
+export function isCodeTracedDossier(h: RankableDossier & { readonly file?: string; readonly line?: number }): boolean {
+  return h.evidenceSource === 'llm_audit' && isRouteBoundDossier(h) && typeof h.file === 'string' && h.file.trim().length > 0
+    && typeof h.line === 'number' && Number.isFinite(h.line) && h.line > 0
+}
+
+/** Evidence tier: `data_access_obligation` 5 > `sca_config` 4 > `sibling_diff` 3 > code-traced model 2.5 > `static_matrix` 2 > untraced `llm_audit` 1. */
 export function dossierEvidenceTier(h: RankableDossier): number {
+  if (isCodeTracedDossier(h)) return CODE_TRACED_TIER
   if (h.evidenceSource && h.evidenceSource in EVIDENCE_RANK) return EVIDENCE_RANK[h.evidenceSource]
   return h.anomalyKind ? EVIDENCE_RANK.sibling_diff : 0
 }
@@ -123,13 +136,14 @@ export function deduplicateAndSelectDossiers(all: readonly CodeGuidedHypothesis[
     const idx = list.length; list.push(h); isDet.push(i < deterministicCount); byTitle.set(titleKey, idx); if (locKey) byLocRoute.set(locKey, idx)
   })
   const rank = (a: CodeGuidedHypothesis, b: CodeGuidedHypothesis): number =>
-    (b.priority ?? 0) - (a.priority ?? 0) || (EVIDENCE_RANK[b.evidenceSource] - EVIDENCE_RANK[a.evidenceSource]) || (a.summary < b.summary ? -1 : a.summary > b.summary ? 1 : 0)
+    (b.priority ?? 0) - (a.priority ?? 0) || (dossierEvidenceTier(b) - dossierEvidenceTier(a)) || (a.summary < b.summary ? -1 : a.summary > b.summary ? 1 : 0)
   const bySummary = (a: CodeGuidedHypothesis, b: CodeGuidedHypothesis): number => (a.summary < b.summary ? -1 : a.summary > b.summary ? 1 : 0)
-  const detAll = list.filter((_, i) => isDet[i]).sort((a, b) => compareDossiersDeterministicFirst(a, b) || bySummary(a, b))
+  // Code-traced model dossiers join the reserved (host-evidence) pool: never buried below speculation or quota-capped.
+  const detAll = list.filter((h, i) => isDet[i] || isCodeTracedDossier(h)).sort((a, b) => compareDossiersDeterministicFirst(a, b) || bySummary(a, b))
   // v10: with code-audit obligations in the pool, lockfile `sca_config` leads lose their reservation and rank below `llm_audit`.
   const obligationMode = list.some(h => h.evidenceSource === 'data_access_obligation')
   const demotedSca = obligationMode ? detAll.filter(h => h.evidenceSource === 'sca_config') : []
-  const det = detAll.filter(h => !demotedSca.includes(h)), llm = [...list.filter((_, i) => !isDet[i]).sort(rank), ...demotedSca]
+  const det = detAll.filter(h => !demotedSca.includes(h)), llm = [...list.filter((h, i) => !isDet[i] && !isCodeTracedDossier(h)).sort(rank), ...demotedSca]
   // Fair per-app share: no app holds > maxAppShare of the TOTAL cap while another app still has a lead waiting (det + LLM).
   const limit = Math.max(0, Math.floor(cap)), appOf = (h: CodeGuidedHypothesis): string | undefined => h.appId, perApp: Record<string, number> = {}
   const fair = { maxKeyShare: WHITEBOX_HYPOTHESIS_CAP_DEFAULTS.maxAppShare, shareBase: limit }
