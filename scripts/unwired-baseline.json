@@ -116,6 +116,7 @@
     "src/server/kernel/floor/engine-verdicts.ts::assessBflaImpact",
     "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
     "src/server/kernel/floor/recipe-verdicts.ts::assessHttpChainProofStrength",
+    "src/server/kernel/oracles/flow-canary.ts::verifySignedOobCustodyToken",
     "src/server/kernel/receipts/composite-host.ts::inspectCompositeHostOrigin",
     "src/server/kernel/receipts/composite-host.ts::resolveAgentProofPersistenceGate",
     "src/server/lab-telemetry.ts::ingestLabTelemetry",
@@ -472,6 +473,12 @@
       "owner": "d2-delete-jq-vm",
       "ticket": "D2-RETAINED-DECLARATIVE-PARITY-ASSESSORS",
       "expires": "2026-12-12"
+    },
+    {
+      "key": "src/server/kernel/oracles/flow-canary.ts::verifySignedOobCustodyToken",
+      "owner": "w2b-c10-antiabuse-and-oob",
+      "ticket": "c10-antiabuse-oob-20261204",
+      "expires": "2026-12-18"
     },
     {
       "key": "src/server/kernel/receipts/composite-host.ts::inspectCompositeHostOrigin",

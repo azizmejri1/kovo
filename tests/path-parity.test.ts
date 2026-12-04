@@ -470,7 +470,6 @@ export const CORPUS_CLASS_EXEMPTIONS: ReadonlyArray<CorpusClassExemption> = []
  * Prune-fail: once an FP corpus case lands for a listed rule, this test fails until removed here.
  */
 export const FP_RULE_BACKFILL_RATCHET: ReadonlyArray<FpCorpusBackfillRatchetEntry> = [
-  { oracle: 'oob', ticket: 'R3-12-FP-CORPUS-BACKFILL', reason: 'Pending FP corpus fixture once tests/parity/corpus/*.json lease is free (covered live in tests/kernel-archetype-matrix.test.ts).', expires: '2026-12-31' },
   { oracle: 'timing', ticket: 'R3-12-FP-CORPUS-BACKFILL', reason: 'Pending FP corpus fixture once tests/parity/corpus/*.json lease is free (covered live in tests/kernel-archetype-matrix.test.ts).', expires: '2026-12-31' },
   { oracle: 'browser', ticket: 'R3-12-FP-CORPUS-BACKFILL', reason: 'Pending FP corpus fixture once tests/parity/corpus/*.json lease is free (covered live in tests/kernel-archetype-matrix.test.ts).', expires: '2026-12-31' },
   { oracle: 'redirect', ticket: 'R3-12-FP-CORPUS-BACKFILL', reason: 'Pending FP corpus fixture once tests/parity/corpus/*.json lease is free (covered live in tests/kernel-archetype-matrix.test.ts).', expires: '2026-12-31' },

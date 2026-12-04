@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 70,
-    "totalBytes": 2372608,
+    "totalBytes": 2375320,
     "over35KB": 11,
     "over160CharLines": 496,
     "is2xxCopies": 0,
@@ -162,7 +162,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/anti-abuse-parity.ts": {
-      "bytes": 23062,
+      "bytes": 24123,
       "longLines": 0,
       "maxLineLength": 159,
       "is2xxCopies": 0,
@@ -183,9 +183,9 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/flow-canary.ts": {
-      "bytes": 14578,
+      "bytes": 16375,
       "longLines": 0,
-      "maxLineLength": 153,
+      "maxLineLength": 158,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
@@ -239,7 +239,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/tenancy-visibility.ts": {
-      "bytes": 22181,
+      "bytes": 21961,
       "longLines": 0,
       "maxLineLength": 148,
       "is2xxCopies": 0,
@@ -442,7 +442,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/protocol/codecs/rest.ts": {
-      "bytes": 11764,
+      "bytes": 11771,
       "longLines": 4,
       "maxLineLength": 312,
       "is2xxCopies": 0,
@@ -456,7 +456,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/protocol/operation-ir.ts": {
-      "bytes": 26633,
+      "bytes": 26700,
       "longLines": 5,
       "maxLineLength": 244,
       "is2xxCopies": 0,
