@@ -29,6 +29,7 @@ import type { CredentialProvenanceStore, DerivedCredentialKind, DerivedCredentia
 import { isDefaultOnFlagEnabled } from '../core/fx/runtime-env.ts'
 import { resolveWorldBuilderWallClockCap, WORLD_BUILDER_WALL_CLOCK_STOP_REASON, type ResolvedWorldBuilderWallClockCap } from '../run-safety-budgets.ts'
 import { mintHostTenancyCanary } from '../verify/inline/live-tenancy-baseline-helpers.ts'
+import { getRunCanaryRegistry } from './entity-factory.ts'
 import { runFlashWorldSeeder, worldProvenanceKind, worldProvenanceTransport, type FlashWorldSeedResult, type FlashWorldSeederDeps } from './flash-world-seeder.ts'
 import type { DomainTopologyManifest } from './multi-lens-hunters.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
@@ -78,6 +79,8 @@ export interface CanaryDagNode {
   /** Host-minted 128-bit `kovo_tc_` token embedded in `canary`, bound to the run mint ledger by the create exchange. */
   readonly tenancyCanary: string
   readonly createdExchangeId: string; readonly attestExchangeId: string
+  /** C11: Stage 0.5 seeds are world-scoped; a proof plan sees one only when it explicitly references its canary. */
+  readonly scope: 'world_seed'
 }
 export interface MaterializedDerivedCredential {
   readonly contextId: string; readonly parentPersona: string; readonly tenantId: string; readonly kind: DerivedCredentialKind
@@ -126,6 +129,8 @@ export interface DomainStateMaterializerInput {
   readonly remainingRunMs?: number
   /** Explicit stage cap override (operator / tests), clamped by `WORLD_BUILDER_WALL_CLOCK_HARD_CEILINGS`. */
   readonly wallClockCapMs?: number
+  /** C11: run id whose `RunCanaryRegistry` receives the attested canary DAG as `world_seed` handles (absent => none). */
+  readonly canaryRunId?: string
 }
 
 const PARAM_SEG_RE = /^(?:\{[^}]+\}|:[A-Za-z_]\w*|\[[^\]]+\])$/
@@ -196,6 +201,7 @@ export async function materializeDomainState(input: DomainStateMaterializerInput
   timer.unref?.()
   try {
     const world = await new WorldBuilder(input, cap, capCtrl.signal, startedAt + cap.capMs).run()
+    if (input.canaryRunId?.trim()) getRunCanaryRegistry(input.canaryRunId).registerWorldSeeds(world.canaryDag)
     return { ...world, wallClock: { capMs: cap.capMs, elapsedMs: Date.now() - startedAt, source: cap.source } }
   } finally {
     clearTimeout(timer)
@@ -491,7 +497,7 @@ class WorldBuilder {
     const read = readShape && readPath !== null ? await this.send(owner.p.id, readShape, readPath) : null
     if (!read || !ok2xx(read.status) || !(read.bodyText ?? '').includes(canary)) { this.diag('canary_dag', pre, 'canary_readback_failed', { ...extra, ...(read ? { status: read.status } : {}) }); return null }
     const nodeId = `wbn_${tenantId}_${entity}_${this.dag.length + 1}`
-    this.dag.push({ nodeId, entity, parentNodeId, depth, tenantId, ownerPrincipalId: owner.p.id, resourceId: id, canary, tenancyCanary: minted.token, createdExchangeId: res.exchangeId, attestExchangeId: read.exchangeId })
+    this.dag.push({ nodeId, entity, parentNodeId, depth, tenantId, ownerPrincipalId: owner.p.id, resourceId: id, canary, tenancyCanary: minted.token, createdExchangeId: res.exchangeId, attestExchangeId: read.exchangeId, scope: 'world_seed' })
     return { nodeId, bind: next }
   }
 

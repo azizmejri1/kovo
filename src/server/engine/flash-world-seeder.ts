@@ -534,12 +534,12 @@ class FlashSeederSession {
       if (!id || !read) { this.diag('canary_dag', `seed:${owner}`, 'canary_readback_failed', extra); continue }
       const entity = entityOf(claim ? str(claim.entity) : '', create.pathAndQuery)
       const nodeId = `wbf_${p.tenantId}_${entity}_${nodes.length + 1}`
-      nodes.push({ nodeId, entity, parentNodeId: null, depth: 0, tenantId: p.tenantId, ownerPrincipalId: owner, resourceId: id, canary: token, tenancyCanary: token, createdExchangeId: create.exchangeId, attestExchangeId: read.exchangeId })
+      nodes.push({ nodeId, entity, parentNodeId: null, depth: 0, tenantId: p.tenantId, ownerPrincipalId: owner, resourceId: id, canary: token, tenancyCanary: token, createdExchangeId: create.exchangeId, attestExchangeId: read.exchangeId, scope: 'world_seed' })
       const appTenant = tenants.find(t => t.principalId === owner)
       this.input.personaLedger?.record({
         resourceId: id, entityKind: entity, ownerPersona: owner, tenant: p.tenantId, role: p.role, fieldName: 'id', mintSource: 'live_create',
         origin: create.origin, canaryMarker: token, sampleReadTemplate: `${read.method} ${read.pathAndQuery.split('?')[0]}`,
-        sampleMutateTemplate: `${create.method} ${create.pathAndQuery.split('?')[0]}`,
+        sampleMutateTemplate: `${create.method} ${create.pathAndQuery.split('?')[0]}`, scope: 'world_seed',
       })
       if (!appTenant) this.diag('canary_dag', `seed:${owner}`, 'tenant_unattested', extra)
     }

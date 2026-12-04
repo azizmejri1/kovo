@@ -11,6 +11,7 @@
  */
 import { redact, type NamedSecret } from '../redact.ts'
 import { isOpaqueResourceId, type ResourceSampleRow } from '../resource-harvest.ts'
+import type { EntityHandleScope } from '../verify/inline/prove-hypothesis-types.ts'
 import type { GridPrincipal } from './proxy-grid.ts'
 import type { WireExemplar } from './wire-template-catalog.ts'
 
@@ -30,6 +31,8 @@ export interface PersonaObjectEntry {
   readonly canaryMarker?: string
   readonly sampleReadTemplate?: string
   readonly sampleMutateTemplate?: string
+  /** C11: `world_seed` for Stage 0.5 seeds, `proof_plan` for proof-compiler mints (absent => harvested). */
+  readonly scope?: EntityHandleScope
 }
 
 export interface PersonaHint {
@@ -229,6 +232,11 @@ function entityKindFromPath(path?: string): string | null {
   return null
 }
 
+/** Singular entity kind for a concrete path or template (`/api/projects/42/tasks` -> `task`; none => `resource`). */
+export function inferEntityKindFromPath(path: string): string {
+  return entityKindFromPath(path) ?? 'resource'
+}
+
 function entityKindFromIdPrefix(resourceId: string): string | null {
   const sep = resourceId.indexOf('_')
   if (sep < 2 || sep > 10) return null
@@ -415,6 +423,11 @@ export class PersonaObjectLedger {
     return this.entries.size
   }
 
+  /** Resolved `{ tenant, role }` for a persona handle (registered principal metadata first). */
+  personaIdentity(persona: string): { readonly tenant: string; readonly role: PersonaRoleKind } {
+    return parsePersonaIdentity(persona, this.personaMeta)
+  }
+
   registerPrincipals(principals: readonly (GridPrincipal | PersonaHint)[]): void {
     for (const p of principals) {
       const key = p.id.trim().toLowerCase()
@@ -453,6 +466,7 @@ export class PersonaObjectLedger {
         ...(entry.canaryMarker && !prev.canaryMarker ? { canaryMarker: entry.canaryMarker } : {}),
         ...(entry.sampleReadTemplate && !prev.sampleReadTemplate ? { sampleReadTemplate: entry.sampleReadTemplate } : {}),
         ...(entry.sampleMutateTemplate && !prev.sampleMutateTemplate ? { sampleMutateTemplate: entry.sampleMutateTemplate } : {}),
+        ...(entry.scope && !prev.scope ? { scope: entry.scope } : {}),
       })
       return false
     }
@@ -469,6 +483,7 @@ export class PersonaObjectLedger {
       ...(entry.canaryMarker ? { canaryMarker: entry.canaryMarker } : {}),
       ...(entry.sampleReadTemplate ? { sampleReadTemplate: entry.sampleReadTemplate } : {}),
       ...(entry.sampleMutateTemplate ? { sampleMutateTemplate: entry.sampleMutateTemplate } : {}),
+      ...(entry.scope ? { scope: entry.scope } : {}),
     })
     return true
   }
