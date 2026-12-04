@@ -28,7 +28,8 @@ interface Ex { id: string; arm: 'probe' | 'control' | 'setup'; method: string; p
 
 const ORG_A_MEMBER: Persona = { handle: 'org_a_member', roleLabel: 'member (org-a)', role: 'member', tenant: 'org-a', headerValue: 'Bearer org-a-member' }
 const ORG_B_OWNER: Persona = { handle: 'org_b_owner', roleLabel: 'owner (org-b)', role: 'owner', tenant: 'org-b', headerValue: 'Bearer org-b-owner' }
-const PERSONAS = new Map([ORG_A_MEMBER, ORG_B_OWNER].map(p => [p.handle, p]))
+const ORG_A_PEER: Persona = { handle: 'org_a_peer', roleLabel: 'member (org-a)', role: 'member', tenant: 'org-a', headerValue: 'Bearer org-a-peer' }
+const PERSONAS = new Map([ORG_A_MEMBER, ORG_B_OWNER, ORG_A_PEER].map(p => [p.handle, p]))
 const trpc = (o: unknown): string => JSON.stringify({ result: { data: { json: o } } })
 const denied = (status: number): string => JSON.stringify({ error: { json: { message: status === 403 ? 'Forbidden' : 'Team not found', code: -32004 } } })
 
@@ -58,10 +59,11 @@ const hop = (hopId: string, x: Ex, exchangeIds: string[], claimedDelta: string, 
 })
 
 /** The live Gate B #4 shape: same-request control, own-scope enabling hop, 404 state_transition ablation, terminal create. */
-function liveChain(opts: { cls: string; ctlStatus?: number; foreignTeam?: boolean; ownerReadback?: boolean }): CompositeReceiptVerification {
+interface LiveOpts { cls: string; ctlStatus?: number; foreignTeam?: boolean; ownerReadback?: boolean; folder?: Record<string, unknown>; req?: Record<string, unknown>; extraPre?: Ex[] }
+function liveChain(opts: LiveOpts): CompositeReceiptVerification {
   const team = opts.foreignTeam ? 9 : 7, ctlStatus = opts.ctlStatus ?? 404
-  const req = { json: { name: 'Contracts', teamId: team, type: 'DOCUMENT' } }
-  const folder = { id: 'fld_9f2c1a7e4b', name: 'Contracts', teamId: team, userId: 41, type: 'DOCUMENT', ...(opts.foreignTeam ? { tenantId: 'org-b' } : {}) }
+  const req = { json: opts.req ?? { name: 'Contracts', teamId: team, type: 'DOCUMENT' } }
+  const folder = opts.folder ?? { id: 'fld_9f2c1a7e4b', name: 'Contracts', teamId: team, userId: 41, type: 'DOCUMENT', ...(opts.foreignTeam ? { tenantId: 'org-b' } : {}) }
   const enable: Ex = opts.foreignTeam
     ? { id: 'h1_enable', arm: 'setup', method: 'POST', path: '/api/trpc/team.acceptInvitation', persona: 'org_a_member', status: 200,
       requestJson: { json: { token: 'inv_leaked_77ab' } }, body: trpc({ teamId: team, tenantId: 'org-b' }) }
@@ -69,7 +71,7 @@ function liveChain(opts: { cls: string; ctlStatus?: number; foreignTeam?: boolea
       requestJson: { json: { teamId: team } }, body: trpc({ activeTeamId: team, member: 'org_a_member' }) }
   const exs: Ex[] = [
     { id: 'pre_ctl', arm: 'control', method: 'POST', path: '/api/trpc/folder.createFolder', persona: 'org_a_member', status: ctlStatus, requestJson: req, body: denied(ctlStatus) },
-    enable,
+    ...(opts.extraPre ?? []), enable,
     { id: 'abl', arm: 'control', method: 'POST', path: '/api/trpc/folder.createFolder', persona: 'org_a_member', status: ctlStatus,
       requestJson: { json: { ...req.json, key: 'bogus_key' } }, body: denied(ctlStatus) },
     { id: 'h2_term', arm: 'probe', method: 'POST', path: '/api/trpc/folder.createFolder', persona: 'org_a_member', status: 200, requestJson: req, body: trpc(folder) },
@@ -83,7 +85,7 @@ function liveChain(opts: { cls: string; ctlStatus?: number; foreignTeam?: boolea
     causalEdges: [{ kind: 'state_transition_binding', fromHopId: 'hop_1', toHopId: 'hop_2', entityId: opts.foreignTeam ? String(team) : 'org_a_member', ablationExchangeIds: ['abl'] }],
     terminalImpact: {
       terminalHopId: 'hop_2', terminalExchangeId: 'h2_term', claimedImpact: summary, summary,
-      preChainControlExchangeIds: ['pre_ctl'], postChainReadbackExchangeIds: opts.ownerReadback ? ['rb'] : [],
+      preChainControlExchangeIds: ['pre_ctl', ...(opts.extraPre ?? []).map(x => x.id)], postChainReadbackExchangeIds: opts.ownerReadback ? ['rb'] : [],
     },
   } as unknown as CompositeProofReceipt
   return verifyCompositeReceipt(receipt, { entries: sign(exs) }, {
@@ -159,4 +161,44 @@ test('@kernel TP: the seeded-entity 404 flip (non-create, kpv2-seeded-404-tp) st
   const { c, res } = verifyCorpusCase('kpv2-seeded-404-tp')
   assert.equal(c.expected.confirmed, true)
   assert.equal(res.confirmed, true, res.reason)
+})
+
+const FOLDER = { name: 'Contracts', teamId: 7, userId: 41, type: 'DOCUMENT' }
+test('@kernel FP (R3-05 review): own-team creates whose primary key is numeric, short, `_id`, or `uuid` still require cross-tenant proof', () => {
+  for (const pk of [{ id: 5127 }, { id: '42' }, { _id: '65a1f0c2e4b0a1b2c3d4e5f6' }, { uuid: '0f8fad5b-d9cb-469f-a165-70867728950e' }]) {
+    const res = liveChain({ cls: 'broken_access_control', folder: { ...pk, ...FOLDER } })
+    assert.equal(res.confirmed, false, `${JSON.stringify(pk)}: ${res.reason}`)
+    assert.equal(res.reason, CROSS_TENANT_DISCLOSURE_UNPROVEN_REASON, `${JSON.stringify(pk)}: ${res.reason}`)
+  }
+})
+
+test('@kernel FP (R3-05 review): extra cited pre-controls (peer 404, unrelated own 401/403, other-tenant 2xx) do not disable the guard', () => {
+  const create = { json: { name: 'Contracts', teamId: 7, type: 'DOCUMENT' } }
+  const decoys: Ex[] = [
+    { id: 'peer_ctl', arm: 'control', method: 'POST', path: '/api/trpc/folder.createFolder', persona: 'org_a_peer', status: 404, requestJson: create, body: denied(404) },
+    { id: 'own_401', arm: 'control', method: 'GET', path: '/api/trpc/profile.get', persona: 'org_a_member', status: 401, body: denied(401) },
+    { id: 'own_403', arm: 'control', method: 'GET', path: '/api/trpc/admin.stats', persona: 'org_a_member', status: 403, body: denied(403) },
+    { id: 'b_get', arm: 'control', method: 'GET', path: '/api/trpc/profile.get', persona: 'org_b_owner', status: 200, body: trpc({ name: 'b' }) },
+  ]
+  for (const d of decoys) {
+    const res = liveChain({ cls: 'broken_access_control', extraPre: [d] })
+    assert.equal(res.confirmed, false, `${d.id}: ${res.reason}`)
+    assert.equal(res.reason, CROSS_TENANT_DISCLOSURE_UNPROVEN_REASON, `${d.id}: ${res.reason}`)
+  }
+})
+
+test('@kernel TP (R3-05 review): a numeric-id create inside org_b_owner\'s team and a same-persona update-by-id stay outside the guard', () => {
+  assert.equal(liveChain({ cls: 'broken_access_control', foreignTeam: true, folder: { id: 5127, ...FOLDER, teamId: 9, tenantId: 'org-b' } }).confirmed, true)
+  const res = liveChain({ cls: 'broken_access_control', req: { id: 'fld_9f2c1a7e4b', name: 'Renamed' }, folder: { id: 'fld_9f2c1a7e4b', ...FOLDER, name: 'Renamed' } })
+  assert.equal(res.confirmed, true, res.reason)
+})
+
+test('@kernel FP (R3-05 review): numeric-id and peer-decoy parity pins are rejecting FP cases', () => {
+  for (const id of ['r305-same-persona-bac-numeric-id-create-fp', 'r305-same-persona-bac-peer-decoy-control-fp']) {
+    const c = JSON.parse(readFileSync(join(CORPUS, `${id}.json`), 'utf8')) as CorpusCase & { covers: { files: string[] } }
+    assert.equal(c.side, 'fp'); assert.equal(c.expected.confirmed, false); assert.ok(c.covers.files.includes('src/server/composite-receipt.ts'))
+  }
+  const { res } = verifyCorpusCase('r305-same-persona-bac-numeric-id-create-fp')
+  assert.equal(res.confirmed, false, res.reason)
+  assert.equal(res.reason, CROSS_TENANT_DISCLOSURE_UNPROVEN_REASON)
 })

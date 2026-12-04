@@ -1,17 +1,13 @@
 /**
- * Invariant 1 — Baseline-Differential Disclosure (V9-C1 formal confirmation microkernel).
+ * Invariant 1 — Baseline-Differential Disclosure (V9-C1 microkernel). A disclosure claim confirms only
+ * when the probe payload differs from the caller's own-tenant / directory baseline in substantive, non-reflected content;
+ * low-entropy catalog/metadata envelopes (directories, rosters, singular `{ doc: {...} }` wrappers) never confirm alone.
  *
- * A disclosure claim confirms only when the probe payload differs from the caller's own-tenant / directory baseline in
- * substantive, non-reflected content. Low-entropy catalog/metadata envelopes (directory listings, rosters, singular
- * `{ doc: {...} }` wrappers) are metadata exposure, never confirmed impact on their own:
- *
- *   - `isReadOnlyDirectoryOrMetadataImpact`: catalog-key directory / metadata envelope detector. Singular wrapper keys
- *     are derived structurally from their plural content-container listing keys (`docs` <-> `doc`).
- *   - `analyzeCrossTenantTerminalEvidence`: positive, non-reflected foreign-tenant evidence with request path/query/body
- *     tokens stripped and an own-tenant text-baseline differential for structured-text foreign-path exports.
- *   - `diffDisclosureKeySets`: structural key-set + non-catalog entropy diff of a probe payload vs. baseline payloads.
- *   - `evaluateBaselineDisclosureInvariant`: the invariant verdict (`holds` iff cross-tenant disclosure is satisfied)
- *     plus the structural evidence above. The structural diff is explanatory evidence and never relaxes the verdict.
+ *   - `isReadOnlyDirectoryOrMetadataImpact`: catalog-key directory/metadata envelope detector (`docs`<->`doc`).
+ *   - `analyzeCrossTenantTerminalEvidence`: positive, non-reflected foreign-tenant evidence (request tokens stripped;
+ *     own-tenant text-baseline differential for structured-text foreign-path exports).
+ *   - `diffDisclosureKeySets`: key-set + entropy diff of a probe payload vs. baselines (explanatory only).
+ *   - `evaluateBaselineDisclosureInvariant`: the verdict (`holds` iff cross-tenant disclosure is satisfied).
  *
  * Strictly pure: no I/O, no clocks/randomness/env, no async, no module-level mutable state, regex literals only.
  */

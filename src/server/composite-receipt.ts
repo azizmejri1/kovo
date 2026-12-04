@@ -1,4 +1,4 @@
-/** CompositeProofReceipt — unified multi-hop DAG confirmation verifier (v8): 1..8 hop causal chains over host-signed transcripts. */
+/** CompositeProofReceipt — v8 1..8-hop DAG verifier over host-signed transcripts. */
 import { z } from 'zod'
 import { isHttp2xx as is2xx, isHttpAuthDenied, isHttpDeniedOrNotFound } from './kernel/fact-graph/predicates.ts'
 import { routeFamily, stepReadsState, type RoleName } from './oracle-invariants.ts'
@@ -286,6 +286,10 @@ type AliasResolver = ReturnType<typeof buildCanonicalAliasResolver>
 const isBindingLeafToken = (raw: string): boolean => {
   const t = raw.trim(); return isHighEntropyBindingToken(t) || (t.length >= 5 && !/^\d+$/.test(t) && isDynamicResourceIdSegment(t))
 }
+/** Write mints a server id or unechoed id/_id/uuid. */
+const mintsNewId = (e: Ex): boolean => collectServerMintedEntityIds([e]).size > 0 || (!isEntryReadOperation(e) && !stepReadsState(e.step)
+  && [...JSON.stringify(e.step.json ?? 0).matchAll(/"(?:_?id|uuid)":"?([\w-]+)/gi)].some(m => !`${exPath(e)} ${JSON.stringify(e.step.requestJson)}`
+    .split(/[^\w-]+/).includes(m[1]!)))
 function collectLeaves(v: unknown, out: Set<string>, d = 0): void { if (d > 5 || out.size > 256 || v == null) return
   if (typeof v === 'string') { const t = v.trim(); if (t.length > 0 && t.length <= 2048) out.add(t) }
   else if (typeof v === 'object') for (const x of Array.isArray(v) ? v : Object.values(v as AnyRec)) collectLeaves(x, out, d + 1)
@@ -1190,8 +1194,8 @@ function verifyTerminalImpactGate(c: ReceiptCtx, prov: ProvenanceOk, explicitEdg
           && !attackerTenants.has(canonicalTenantOf(termTargetTenant, c.alias.tenantAliases))),
         postMutationReadbackId: effPostMutRb?.exchangeId, termMintedCred, isStub } }).firstViolation?.reason
   if (ownOrgErr) return failUnproven(ownOrgErr)
-  const soloOwn = bac && !c.isPrivEsc && collectServerMintedEntityIds([termEx]).size > 0
-    && [...c.chainExs, ...c.preIds.map(c.exOf), effCtrlView].every(e => !e || (c.sameAcct(e, termEx) && !isHttpAuthDenied(e.step.status)))
+  const soloOwn = bac && !c.isPrivEsc && mintsNewId(termEx) && [...c.chainExs, effCtrlView]
+    .every(e => !e || ((c.sameAcct(e, termEx) || isAnonEquivalentEntry(e)) && !isHttpAuthDenied(e.step.status)))
   if (!v8Default && (c.isCross || soloOwn) && !crossTenantSatisfied && !vsiOk) return failUnproven(CROSS_TENANT_DISCLOSURE_UNPROVEN_REASON)
   if (!effPostMut && (!hasBody || isStub || (ownTenantOnly && crossOrReplay && !vsiOk))) return failUnproven(); return okTerm(v8Default?.family)
 }

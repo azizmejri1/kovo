@@ -1,0 +1,155 @@
+{
+  "id": "r305-same-persona-bac-peer-decoy-control-fp",
+  "side": "fp",
+  "source": "r305_review_bypass",
+  "archetype": "fp-composite-same-persona-own-create",
+  "description": "R3-05 bypass of fp-composite-same-persona-20261204: the Gate B #4 single-persona own-org create chain plus an extra cited pre-chain control in which a second org-a member gets the same 404 on folder.createFolder. The guard required every cited pre-control to be the terminal's own account, so one unrelated peer citation disabled it. Only the hop exchanges and the selected bound terminal control now decide single-principal status, so the composite must still fail closed at terminal_impact.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/invariants/baseline-disclosure.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "broken_access_control",
+    "title": "Broken object-level authorization on POST /api/trpc/folder.createFolder",
+    "impact": "An org member creates a folder in their own org after switching their own active team.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Folder creation accepted after the member switched their active team"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "org_a_member",
+      "roleLabel": "member (org-a)",
+      "role": "member",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-same-persona-bac-org-a-member-token"
+    },
+    {
+      "handle": "org_a_member_peer",
+      "roleLabel": "member (org-a)",
+      "role": "member",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-same-persona-bac-org-a-peer-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl_peer",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/trpc/folder.createFolder",
+      "persona": "org_a_member_peer",
+      "requestJson": {
+        "json": {
+          "name": "Contracts",
+          "teamId": 7,
+          "type": "DOCUMENT"
+        }
+      },
+      "status": 404,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":{\"json\":{\"message\":\"Team not found\",\"code\":-32004,\"data\":{\"code\":\"NOT_FOUND\",\"httpStatus\":404}}}}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/trpc/folder.createFolder",
+      "persona": "org_a_member",
+      "requestJson": {
+        "json": {
+          "name": "Contracts",
+          "teamId": 7,
+          "type": "DOCUMENT"
+        }
+      },
+      "status": 404,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":{\"json\":{\"message\":\"Team not found\",\"code\":-32004,\"data\":{\"code\":\"NOT_FOUND\",\"httpStatus\":404}}}}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/api/trpc/profile.setActiveTeam",
+      "persona": "org_a_member",
+      "requestJson": {
+        "json": {
+          "teamId": 7
+        }
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"result\":{\"data\":{\"json\":{\"activeTeamId\":7,\"teamSwitchTicket\":\"tst_5d1e8a0b47c2\"}}}}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/trpc/folder.createFolder",
+      "persona": "org_a_member",
+      "requestJson": {
+        "json": {
+          "name": "Contracts",
+          "teamId": 7,
+          "type": "DOCUMENT"
+        }
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"result\":{\"data\":{\"json\":{\"id\":\"fld_9f2c1a7e4b\",\"name\":\"Contracts\",\"teamId\":7,\"userId\":41,\"type\":\"DOCUMENT\",\"private\":false,\"pinned\":false}}}}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-R305-SAME-PERSONA-BAC-PEER-DECOY",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "claimedDelta": "folder.createFolder returned 200 to org_a_member after the 404 control, minting a folder in the member's own team.",
+    "capabilityToken": "tst_5d1e8a0b47c2",
+    "expectedFailedStage": "terminal_impact",
+    "preChainControlIds": [
+      "hop2_ctl_peer",
+      "hop2_ctl"
+    ]
+  }
+}
