@@ -71,9 +71,9 @@ describe('CI fast-test sharding and verify.yml shard layout', () => {
    *     non-zero exit.
    *  4. Execution & stale-quarantine detection are scoped to the shard's files while orphan
    *     check and `maxQuarantinedCases` cap still validate the full repo inventory.
-   *  5. `.github/workflows/verify.yml` is valid YAML, parallelizes across 4 jobs + `verify`
-   *     aggregator, covers both backend fast-test shards (Test-Suite v2 Move 2a cut 6 -> 2 once the
-   *     Playwright suites moved to tests/ui/ + the e2e-ui job), and preserves every mandatory check.
+   *  5. `.github/workflows/verify.yml` is valid YAML, parallelizes across 5 jobs + `verify`
+   *     aggregator, covers all 4 backend fast-test shards (Plan K CI speedup; the full layout is
+   *     pinned by tests/ci-verify-workflow.test.ts), and preserves every mandatory check.
    */
 
   const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
@@ -271,7 +271,7 @@ describe('CI fast-test sharding and verify.yml shard layout', () => {
     assert.ok(capErrors.some(e => /quarantine cap exceeded/i.test(e)), `expected cap error: ${capErrors.join('; ')}`)
   })
 
-  test('R3-01: .github/workflows/verify.yml is valid YAML, 2-way sharded, parallelized, and preserves every mandatory check', () => {
+  test('R3-01: .github/workflows/verify.yml is valid YAML, 4-way sharded, parallelized, and preserves every mandatory check', () => {
     const raw = readFileSync(VERIFY_YML, 'utf8')
 
     // Validate YAML syntax and parse structure using PyYAML.
@@ -292,7 +292,7 @@ describe('CI fast-test sharding and verify.yml shard layout', () => {
     }
 
     assert.ok(doc.jobs, 'verify.yml must define jobs')
-    const expectedJobs = ['static-and-typecheck', 'fast-tests', 'docker-and-boundaries', 'e2e-ui', 'verify']
+    const expectedJobs = ['static-and-typecheck', 'fast-tests', 'e2e-ui', 'boundaries', 'docker-smoke', 'verify']
     for (const jobName of expectedJobs) {
       assert.ok(doc.jobs[jobName], `verify.yml missing required job '${jobName}'`)
     }
@@ -300,12 +300,12 @@ describe('CI fast-test sharding and verify.yml shard layout', () => {
     // Matrix sharding invariants on fast-tests.
     const fastJob = doc.jobs['fast-tests']!
     assert.equal(fastJob.strategy?.['fail-fast'], false, 'fast-tests strategy.fail-fast must be false')
-    assert.deepEqual(fastJob.strategy?.matrix?.shard, [1, 2], 'fast-tests must run shards [1, 2]')
+    assert.deepEqual(fastJob.strategy?.matrix?.shard, [1, 2, 3, 4], 'fast-tests must run shards [1, 2, 3, 4]')
 
-    // Aggregator job preserves `verify` name and waits on all 4 parallel jobs.
+    // Aggregator job preserves `verify` name and waits on every parallel job.
     const verifyJob = doc.jobs.verify!
     const needs = Array.isArray(verifyJob.needs) ? verifyJob.needs : [verifyJob.needs]
-    for (const reqJob of ['static-and-typecheck', 'fast-tests', 'docker-and-boundaries', 'e2e-ui']) {
+    for (const reqJob of ['static-and-typecheck', 'fast-tests', 'e2e-ui', 'boundaries', 'docker-smoke']) {
       assert.ok(needs.includes(reqJob), `verify aggregator job must need '${reqJob}'`)
     }
     assert.equal(verifyJob.if, 'always()', 'verify aggregator must use if: always() and fail if any needed job is not success')
@@ -319,7 +319,7 @@ describe('CI fast-test sharding and verify.yml shard layout', () => {
       'NODE_OPTIONS: "--max-old-space-size=6144"',
       '--extendedDiagnostics',
       'node scripts/check-tsc-budget.ts',
-      'bash scripts/run-fast-tests.sh --suites-only --quarantine tests/QUARANTINE.json --jobs 2 --shard ${{ matrix.shard }}/2',
+      'bash scripts/run-fast-tests.sh --suites-only --quarantine tests/QUARANTINE.json --jobs 2 --shard ${{ matrix.shard }}/4',
       'worker:build',
       'kovo-worker:v4',
       'bash scripts/docker-smoke.sh',

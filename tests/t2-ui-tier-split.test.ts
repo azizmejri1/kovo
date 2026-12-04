@@ -14,7 +14,7 @@
  *     with `--include-ui`, never runs more than KOVO_UI_TEST_JOBS UI suites at once, and hides the
  *     Playwright browsers from backend suites (a leaked Chromium launch fails, as in CI).
  *  4. Static: CI `fast-tests` installs no Playwright/Chromium and runs no `npm run build`; the
- *     `e2e-ui` job builds, installs Chromium, and runs the whole tests/ui tier.
+ *     `e2e-ui` job (4 shards) builds, installs Chromium, and together runs the whole tests/ui tier.
  */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
@@ -191,8 +191,8 @@ test('t2-ui-tier: CI fast-tests is Chromium/build-free and e2e-ui runs the whole
   const fast = stepText('fast-tests')
   assert.doesNotMatch(fast, /playwright/i, 'fast-tests must not install or cache Playwright/Chromium')
   assert.doesNotMatch(fast, /npm run build/, 'fast-tests must not run npm run build')
-  assert.deepEqual(doc.jobs['fast-tests']?.strategy?.matrix?.shard, [1, 2])
-  assert.match(fast, /run-fast-tests\.sh --suites-only --quarantine tests\/QUARANTINE\.json --jobs 2 --shard \$\{\{ matrix\.shard \}\}\/2/)
+  assert.deepEqual(doc.jobs['fast-tests']?.strategy?.matrix?.shard, [1, 2, 3, 4])
+  assert.match(fast, /run-fast-tests\.sh --suites-only --quarantine tests\/QUARANTINE\.json --jobs 2 --shard \$\{\{ matrix\.shard \}\}\/4/)
 
   const ui = stepText('e2e-ui')
   assert.match(ui, /npm run build/)
