@@ -544,12 +544,95 @@ lease_json="$(node -e '
   console.log(JSON.stringify(out));
 ' "$LEASE_STATE_DIR" "$now_epoch" "$lease_proc_jobs" 2>/dev/null || echo '{"state":"invalid","reason":"lease check failed"}')"
 
+# priorities.md follow-through (room-manager SKILL §6 Proactive Reflex #7): every `## Plan ...`
+# checklist that has started (>=1 `[x]`, or a follow-up wave unblocked) but whose exit gate is not
+# `[x]` is still owed. Prints only plan titles, counts, and the next item label (never the raw file).
+followthrough_json="$(node -e '
+  const { existsSync, readFileSync } = require("node:fs");
+  const path = require("node:path").join(process.argv[1], "priorities.md");
+  const out = { path: "priorities.md", present: false, plans: [], due: [] };
+  if (!existsSync(path)) { console.log(JSON.stringify(out)); process.exit(0); }
+  out.present = true;
+  const clean = (s) => {
+    let t = String(s).replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+    t = t.replace(/\b(?:sk|ghp|gho|ghs|github_pat|xox[abp])[-_][A-Za-z0-9_-]{8,}/g, "<redacted>");
+    t = t.replace(/[A-Za-z0-9+/_=-]{32,}/g, (m) => (/[0-9]/.test(m) && /[A-Za-z]/.test(m) ? "<redacted>" : m));
+    return t.length > 160 ? `${t.slice(0, 157)}...` : t;
+  };
+  const lines = readFileSync(path, "utf8").split(/\r?\n/);
+  const sections = [];
+  let cur = null, fence = false;
+  for (const line of lines) {
+    if (/^\s*(```|~~~)/.test(line)) { fence = !fence; continue; }
+    if (fence) continue;
+    const h = /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line);
+    if (h && h[1].length <= 2) {
+      cur = /^plan\b/i.test(h[2]) ? { title: clean(h[2]), closed: false, items: [] } : null;
+      if (cur) sections.push(cur);
+      continue;
+    }
+    if (!cur) continue;
+    if (/^\s*status\s*:\s*\**\s*(done|closed|complete|completed|superseded|abandoned|cancell?ed)\b/i.test(line)) cur.closed = true;
+    const m = /^(\s*)[-*+]\s+\[([ xX])\]\s+(.*)$/.exec(line);
+    if (m) cur.items.push({ indent: m[1].replace(/\t/g, "  ").length, checked: m[2] !== " ", text: m[3].trim() });
+  }
+  // Checked items anywhere may carry `UNBLOCKS <label>` hints for waves in any plan.
+  const unblockHints = sections.flatMap((s) => s.items.filter((i) => i.checked).map((i) => /UNBLOCKS\b(.*)$/i.exec(i.text)?.[1] || "")).filter(Boolean);
+  const labelOf = (text) => {
+    const t = text.replace(/[`*_]/g, "");
+    const w = /^((?:wave|phase|stage|step)\s*[\w.-]+|exit\s+gate(?:\s+[\w.-]+)?)/i.exec(t);
+    return w ? w[1] : (t.split(/\s+/)[0] || "");
+  };
+  const mentions = (hint, label) => {
+    const esc = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return label.length > 0 && new RegExp(`(^|[^\\w.])${esc}(?![\\w])`, "i").test(hint);
+  };
+  for (const s of sections) {
+    if (s.items.length === 0) continue;
+    const top = Math.min(...s.items.map((i) => i.indent));
+    const stages = [];
+    for (const it of s.items) {
+      if (it.indent <= top || stages.length === 0) stages.push({ head: it, children: [] });
+      else stages[stages.length - 1].children.push(it);
+    }
+    for (const st of stages) {
+      st.label = clean(labelOf(st.head.text));
+      st.leaves = st.children.length > 0 ? st.children : [st.head];
+      st.complete = st.head.checked || st.leaves.every((l) => l.checked);
+      st.started = st.leaves.some((l) => l.checked);
+      st.exitGate = /^exit\s+gate\b/i.test(st.head.text.replace(/[`*_]/g, ""));
+    }
+    const leaves = stages.flatMap((st) => (st.head.checked ? st.leaves.map((l) => ({ ...l, checked: true })) : st.leaves));
+    const total = leaves.length;
+    const done = leaves.filter((l) => l.checked).length;
+    const exitChecked = stages.some((st) => st.exitGate && st.head.checked);
+    const ready = [];
+    let next = null;
+    stages.forEach((st, idx) => {
+      if (st.complete) return;
+      const priorDone = stages.slice(0, idx).every((p) => p.complete);
+      const hinted = unblockHints.some((h) => mentions(h, st.label));
+      if (!priorDone && !hinted) return;
+      if (!next) next = st.leaves.find((l) => !l.checked) || st.head;
+      const isWave = st.children.length > 0 || /^(wave|phase|stage|step)\b/i.test(st.label);
+      if (idx > 0 && isWave && !st.started && !st.exitGate) ready.push({ wave: st.label, reason: priorDone ? "prior waves complete" : "UNBLOCKS met" });
+    });
+    const complete = s.closed || exitChecked || done === total;
+    const due = !complete && next !== null && (done > 0 || ready.length > 0);
+    const plan = { title: s.title, done, total, complete, due, next: next ? clean(next.text) : null, readyWaves: ready };
+    out.plans.push(plan);
+    if (due) out.due.push(plan);
+  }
+  console.log(JSON.stringify(out));
+' "$LEASE_STATE_DIR" 2>/dev/null || echo '{"path":"priorities.md","present":true,"error":"follow-through check failed","plans":[],"due":[]}')"
+
 if (( json )); then
   node -e '
     const rows=process.argv[1].trim();
     const nq=process.argv[4].trim();
     const extra=JSON.parse(process.argv[9]||"{}");
     let lease={state:"invalid"}; try { lease=JSON.parse(process.argv[10]||"{}"); } catch {}
+    let followThrough={present:false,plans:[],due:[]}; try { followThrough=JSON.parse(process.argv[11]||"{}"); } catch {}
     const parse=s=>s? s.split("\n").map(l=>{const p=l.split("|");return {branch:p[0],commitsAhead:Number(p[1]),state:p[2],lastCommitAge:p[3],worktree:p[4]}}):[];
     const parseNq=s=>s? s.split("\n").map(l=>{const p=l.split("|");return {sha:p[0],subject:p[1],reason:p[2]}}):[];
     console.log(JSON.stringify({
@@ -563,9 +646,10 @@ if (( json )); then
       repeatPatchEscalations:extra.repeatPatchEscalations??[],
       deletionDebt:extra.deletionDebt??{path:"plans/STREAM-BACKLOG.md",open:0,overdue:0,retired:0,entries:[]},
       netServerLoc:extra.netServerLoc??{baseRef:null,window:8,totalAdded:0,totalDeleted:0,totalNet:0,streams:[]},
-      autonomousLease:lease
+      autonomousLease:lease,
+      followThrough
     },null,1));
-  ' "$rows" "$now" "$main_rev" "$non_queue_rows" "$ci_state" "$ci_conclusion" "$ci_run_id" "$ci_head_sha" "$r310_json" "$lease_json"
+  ' "$rows" "$now" "$main_rev" "$non_queue_rows" "$ci_state" "$ci_conclusion" "$ci_run_id" "$ci_head_sha" "$r310_json" "$lease_json" "$followthrough_json"
   exit 0
 fi
 
@@ -623,6 +707,20 @@ node -e '
     console.log(l.reason ? `autonomous_lease=none (${l.reason})` : "autonomous_lease=none");
   }
 ' "$lease_json"
+
+node -e '
+  let f = {};
+  try { f = JSON.parse(process.argv[1] || "{}"); } catch {}
+  if (!f.present) { console.log("follow_through: no priorities.md"); process.exit(0); }
+  if (f.error) { console.log(`follow_through: ${f.error} — check priorities.md`); process.exit(0); }
+  const plans = Array.isArray(f.plans) ? f.plans : [];
+  const due = Array.isArray(f.due) ? f.due : [];
+  console.log(`follow_through: ${plans.length} plan(s) tracked, ${due.length} due`);
+  for (const p of due) {
+    console.log(`FOLLOW_THROUGH_DUE: ${p.title} (${p.done}/${p.total} done; next: ${p.next})`);
+    for (const w of p.readyWaves || []) console.log(`  auto-fire: ${w.wave} unblocked (${w.reason})`);
+  }
+' "$followthrough_json"
 
 printf 'leases held by active streams:\n'
 printf '%s' "$rows" | while IFS='|' read -r b a s age w; do
@@ -697,4 +795,5 @@ pulse questions:
   3. Is a P0 item blocked only by a file lease? Park the holder and reclaim the file.
   4. Are acceptance gates unmeasured (realism / anti-heuristic / agentic-vs-floor / chains)? Start the measurement.
   5. Nothing actionable? Say so and stop. Do not invent work — unless autonomous_lease=ACTIVE: then pop nextQueue (or the top kovo-why reject) and dispatch it.
+  6. Any FOLLOW_THROUGH_DUE? Dispatch its next item / auto-fire wave now and tick priorities.md as each wave lands, until the exit gate is [x].
 CHECK
