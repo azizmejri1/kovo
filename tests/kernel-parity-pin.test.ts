@@ -593,6 +593,7 @@ const INTRA_RBAC_PINS: Readonly<Record<string, IntraRbacPin>> = {
   ...Object.fromEntries([
     'c10-tp-rbac-distinct-principal-key-rotation', 'c10-fp-rbac-same-principal-credential', 'c10-fp-rbac-missing-principal-role',
     'c10-fp-rbac-placeholder-probe-role', 'c10-fp-rbac-unauthenticated-endpoint', 'c10-fp-rbac-fingerprint-alias',
+    'c10-fp-rbac-review-bypass',
   ].map(id => [id, {
     targetTenant: 'tenant-a', privilegedControl: 'owner_rotate', before: 'before', after: 'after', anon: ['anon'],
     readbackMarker: 'kovo_rb_c10f0e1d2c3b4a59687766554433221100', readbackField: 'label',
@@ -997,7 +998,7 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
   'intra_tenant_rbac_bfla/capability_unlock_credential_mismatch': `
     v10-kern-cap-unlock-401-credential-mismatch-fp`,
   'intra_tenant_rbac_bfla/same_principal_credential_fingerprint': `
-    c10-fp-rbac-same-principal-credential c10-fp-rbac-fingerprint-alias`,
+    c10-fp-rbac-same-principal-credential c10-fp-rbac-fingerprint-alias c10-fp-rbac-review-bypass`,
   'intra_tenant_rbac_bfla/missing_principal_role': `
     c10-fp-rbac-missing-principal-role`,
   'intra_tenant_rbac_bfla/invalid_actor_attribution': `

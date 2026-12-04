@@ -22,7 +22,7 @@ import {
 
 const HTTP_ACCEPTED = 202
 const ANON_ACTOR_RE = /^(?:anon(?:ymous)?|unauth(?:enticated)?|guest)$/i
-const AUTH_HDR_KEYS: ReadonlySet<string> = new Set([
+export const AUTH_HDR_KEYS: ReadonlySet<string> = new Set([
   'authorization', 'proxy-authorization', 'cookie', 'x-api-key', 'api-key',
   'x-auth-token', 'x-access-token', 'x-session-token', 'private-token', 'x-token',
 ])

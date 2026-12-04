@@ -1,6 +1,6 @@
 /**
- * V10-P2 intra-tenant RBAC/BFLA oracle (`intra_tenant_rbac_bfla`): pure, sync, fail-closed. A peer-tenant denial is
- * isolation, not role restriction; needs op-bound premise, privileged control, state proof. K3 lattice vetoes rank.
+ * V10-P2 intra-tenant RBAC/BFLA oracle: pure, sync, fail-closed. Peer-tenant denial is
+ * isolation, not role restriction; needs premise, privileged control, state proof.
  */
 import type { ProtocolTransport } from '../../protocol/operation-ir.ts'
 import {
@@ -10,7 +10,7 @@ import {
 import type { EvidenceFactGraph, FactExchange } from '../fact-graph/types.ts'
 import { isVolatileStateKey } from './effect-typing.ts'
 import {
-  ROLE_FIELD_RE, assessCapabilityDominance, buildCapabilityLattice, collectSubjectIds, containsToken, credPair, evaluateSuperiorTargetMutation,
+  ROLE_FIELD_RE, assessCapabilityDominance, buildCapabilityLattice, collectSubjectIds, containsToken, credKey, credPair, evaluateSuperiorTargetMutation,
   extractBoundRole, extractTargetHint, findFieldValue, intraTenantRoleRank, isBenignFieldOnlyPatch, isGraphqlNullDelete, pathHasSegment, probeRequestedRole,
   samePathAndQuery, serializedState,
 } from './intra-tenant-rbac-helpers.ts'
@@ -41,12 +41,12 @@ type Ex = IntraTenantRbacExchange
 export interface IntraTenantRbacInput {
   readonly probeExchange: Ex; readonly premise?: IntraTenantRolePremise | null; readonly privilegedControlExchange?: Ex
   readonly beforeReadExchange?: Ex; readonly afterReadExchange?: Ex
-  /** Optional sibling capability-unlock pair (401/403 before probe -> 2xx after). */
+  /** Optional sibling unlock pair (403 -> 2xx). */
   readonly capabilityUnlockBeforeExchange?: Ex; readonly capabilityUnlockAfterExchange?: Ex
   readonly controlExchanges?: readonly Ex[]; readonly anonExchanges?: readonly Ex[]
-  /** Host-complete transcript (fail-closed); targetTenant: host-attested object tenant (= probe tenant). */
+  /** Host-complete transcript; targetTenant = probe tenant. */
   readonly transcript?: readonly Ex[]; readonly targetTenant?: string
-  /** Host-minted probe marker + the field showing it after (not before) the mutation. */
+  /** Host-minted marker + field showing it post-mutation. */
   readonly readbackMarker?: string; readonly readbackField?: string
 }
 export interface IntraTenantRbacVerdict {
@@ -68,8 +68,7 @@ const EFFECT_FIELD_RE: Readonly<Record<RoleDefiningEffectKind, RegExp>> = Object
 const ROLE_DEFINING_KINDS: ReadonlySet<string> = new Set(Object.keys(EFFECT_FIELD_RE))
 const HOST_MARKER_RE = /^(?:kovo_rb_|kovo_tc_)[A-Za-z0-9_-]{16,128}$/
 const NO_ROLE_RE = /^(?:|unknown|none|null|undefined)$/
-const MASKED_CRED_RE = /\[(?:pii:)?redacted|\*{3}/i
-/** C10: effects that can unlock a sibling (403 -> 2xx). */
+/** C10: sibling-unlocking effects. */
 const UNLOCK_EFFECTS: ReadonlySet<string> = new Set(['role_change', 'owner_invite_or_remove', 'billing_change'])
 const CALLER_SELF_KEY_RE = /^(?:viewer|me|current_?user|session)$/i
 const CALLER_SELF_LEAVES: ReadonlySet<string> = new Set((
@@ -237,9 +236,9 @@ function verifyPrivilegedControl(
   if (before !== undefined && (typeof before.seq !== 'number' || priv.seq >= before.seq)) return bad('privileged_control_not_before_readback')
   const privF = graph.exchangesById.get(oracleFactId(priv))
   if (!privF) return bad('invalid_privileged_control')
-  // C10: one principal = equal fingerprint or identical unmasked credentialed headers.
-  const fa = normStr(priv.credentialFingerprint), hk = (f: FactExchange) => JSON.stringify(Object.entries(f.requestHeaders).sort()), k = hk(privF)
-  if ((fa && fa === normStr(probe.credentialFingerprint)) || (credPair(privF).hasCred && !MASKED_CRED_RE.test(k) && k === hk(pf))) {
+  // C10: same fingerprint or credential headers.
+  const fa = normStr(priv.credentialFingerprint), k = credKey(privF)
+  if ((fa && fa === normStr(probe.credentialFingerprint)) || (k && k === credKey(pf))) {
     return bad('same_principal_credential_fingerprint')
   }
   if (sameTenant ? !sameConcreteTarget(privF, pf) : (privF.origin !== pf.origin || privF.operationKey !== pf.operationKey)) {
@@ -248,7 +247,7 @@ function verifyPrivilegedControl(
   return isOk2xx(privF) ? { err: null, usedPeerControl: !sameTenant } : bad('invalid_privileged_control')
 }
 
-/** Intra-tenant RBAC/BFLA proof (`org-a:member` performing an `org-a:owner`-only op). */
+/** Intra-tenant RBAC/BFLA proof (member runs owner-only op). */
 export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenantRbacVerdict {
   const mk = (confirmed: boolean, rejectedBy: string | null, reason: string, transport: ProtocolTransport | 'unknown' = 'unknown',
     operationKey: string | null = null, ev?: Partial<IntraTenantRbacVerdict['evidence']>): IntraTenantRbacVerdict => ({
@@ -274,7 +273,7 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
   if (!graph.integrity.ok) return fail('transcript_integrity_failed', 'transcript integrity failed')
   const probeKey = oracleFactId(probe), probeFact = graph.exchangesById.get(probeKey)!
   const controls = [...(input.controlExchanges ?? []), ...(input.anonExchanges ?? []), ...input.transcript]
-  // K3: pre-probe lattice; a required-role holder seen below the actor vetoes; known ranks never flip.
+  // K3: pre-probe lattice; required-role holder below actor vetoes.
   const lat = buildCapabilityLattice(graph.exchanges.filter(f => f.seq < probeFact.seq)), actor = probeFact.canonicalActor ?? ''
   const holders = (r: string) => graph.exchanges.flatMap(f => (f.tenant === tenant && f.role === r && f.canonicalActor ? [f.canonicalActor] : []))
   const dom = (lo: string, hi: string) => assessCapabilityDominance(lat, tenant, lo, hi)
@@ -304,7 +303,7 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
   if (!isOk(probeFact)) return fail('probe_not_ok', `probe "${probeFact.semanticOutcome}"`, evBase)
 
   const allAnon = [...(input.anonExchanges ?? []), ...(input.controlExchanges ?? []).filter(isAnonExchange), ...input.transcript.filter(isAnonExchange)]
-  // R3-05 N7: an anonymous denial only describes the probed state when ordered with the probe.
+  // R3-05 N7: anon denial must be ordered with the probe.
   const deleteEffectProbe = isOrgDelete
     || (premiseKind === 'role_defining_mutation' && eff === 'owner_invite_or_remove')
   const anonControlSeqOk = (cand: Ex): boolean => {
@@ -347,7 +346,7 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
       const ubF = graph.exchangesById.get(ubK)!, uaF = graph.exchangesById.get(uaK)!, cB = credPair(ubF), cA = credPair(uaF), cP = credPair(probeFact)
       const same = (x: typeof cA) => x.auth === cA.auth && x.cookie === cA.cookie, anyC = cB.hasCred || cA.hasCred, sameC = same(cB)
       if (tgt !== normStr(probe.actorPersona) && (eff === 'role_change' || eff === 'owner_invite_or_remove')) {
-        // K3 superior-target revocation: one non-actor target session; 401 is session loss.
+        // K3: one non-actor target session; 401 = session loss.
         if (uaF.status === 401 || !sameC || (cP.hasCred && same(cP))) {
           return fail('capability_unlock_credential_mismatch', 'target cred mismatch', evRb)
         }
@@ -444,7 +443,7 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
             return fail('readback_operation_mismatch', 'role readback subject mismatch', evRb)
           }
           const bRank = intraTenantRoleRank(bHit.role), aRank = intraTenantRoleRank(aHit.role), bR = normStr(bHit.role)
-          // K3: lattice-ordered superior-subject demotion to the actor's role.
+          // K3: superior-subject demotion to actor role.
           const demoted = bR !== actorRole && normStr(aHit.role) === actorRole && over(bR) && ord(bR)
           if (!demoted && (bRank < 0 || bRank >= 3 || bRank >= rr || aRank < 3 || aRank <= bRank || aRank <= actorRank)) {
             return fail('enum_role_not_escalated', `role "${bHit.role}" -> "${aHit.role}" not escalated`, evRb)
@@ -475,7 +474,7 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
   } else if (!isSubstantiveSuccess(probeFact) && !probeFact.isMasked) {
     return fail('probe_empty_data', 'probe data not substantive', { ...evBase, anonControlId })
   } else {
-    // N3 + V11-M1: value-aware volatile/caller-self diff before read-only BFLA (empty fails closed).
+    // N3 + V11-M1: volatile/caller-self diff (empty fails closed).
     const privFact = graph.exchangesById.get(oracleFactId(input.privilegedControlExchange!))!
     if (probeFact.isMasked || !readBflaStatesMatch(privFact, probeFact)) {
       return fail('read_only_response_mismatch', 'probe differs from privileged control (redaction?)', { ...evBase, anonControlId })

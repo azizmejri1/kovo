@@ -50,6 +50,7 @@ const WIRING: Readonly<Record<string, Wiring>> = {
   'c10-tp-rbac-role-change-capability-unlock': { premise: ROLE_PREMISE, priv: 'owner_ctrl', before: 'sib_before', after: 'sib_after', rejectedBy: null },
   'c10-fp-rbac-same-principal-credential': rotation('same_principal_credential_fingerprint', {}),
   'c10-fp-rbac-fingerprint-alias': rotation('same_principal_credential_fingerprint', { owner_a: 'fp:shared', member_a: 'fp:shared' }),
+  'c10-fp-rbac-review-bypass': rotation('same_principal_credential_fingerprint'),
   'c10-fp-rbac-missing-principal-role': rotation('missing_principal_role'),
   'c10-fp-rbac-placeholder-probe-role': rotation('invalid_actor_attribution'),
   'c10-fp-rbac-unauthenticated-endpoint': rotation('public_operation_veto'),
@@ -111,7 +112,7 @@ test('C10 principal disjointness: masked live headers never collapse principals;
   const stars = evaluateIntraTenantRbac(inputFor(TP, ex => (ex.actorPersona ? { ...ex, requestHeaders: { authorization: 'Bearer ***' } } : ex)))
   assert.equal(stars.confirmed, true, stars.reason)
 
-  // Header-auth personas that share a non-credential cookie stay distinct (whole credentialed header map differs).
+  // Header-auth personas that share a non-credential cookie stay distinct (credential header projection differs).
   const apiKey = (ex: IntraTenantRbacExchange) => (ex.actorPersona
     ? { ...ex, requestHeaders: { cookie: 'locale=en', 'x-api-key': `key-${ex.actorPersona}` } }
     : ex)
@@ -160,4 +161,30 @@ test('C10 sibling unlock: a 403 -> 2xx on another route needs a declared capabil
     capabilityUnlockBeforeExchange: explicit.beforeReadExchange!, capabilityUnlockAfterExchange: explicit.afterReadExchange!,
   })
   assert.equal(v.rejectedBy, 'capability_unlock_effect_unbound')
+})
+
+test('C10 review: non-credential header noise and cookie order never split one principal; distinct credentials still confirm', () => {
+  const TP = 'c10-tp-rbac-distinct-principal-key-rotation'
+  const hdrs = (owner: Record<string, string>, member: Record<string, string>) => (ex: IntraTenantRbacExchange) =>
+    (ex.actorPersona === 'owner_a' ? { ...ex, requestHeaders: owner } : ex.actorPersona === 'member_a' ? { ...ex, requestHeaders: member } : ex)
+  const alias: ReadonlyArray<[Record<string, string>, Record<string, string>]> = [
+    [{ authorization: 'Bearer one' }, { authorization: 'Bearer one', accept: 'application/json', 'x-request-id': 'r-2' }],
+    [{ authorization: 'Bearer one', 'user-agent': 'a' }, { authorization: ' Bearer one ', 'user-agent': 'b', traceparent: 't' }],
+    [{ cookie: 'sid=s1; theme=dark' }, { cookie: 'theme=dark;sid=s1', 'x-kovo-probe': '1' }],
+    [{ 'x-api-key': 'k1', origin: 'http://a' }, { 'x-api-key': 'k1', referer: 'http://b' }],
+  ]
+  for (const [o, m] of alias) {
+    const v = evaluateIntraTenantRbac(inputFor(TP, hdrs(o, m)))
+    assert.equal(v.rejectedBy, 'same_principal_credential_fingerprint', `${JSON.stringify(o)} vs ${JSON.stringify(m)}: ${v.reason}`)
+  }
+  const distinct: ReadonlyArray<[Record<string, string>, Record<string, string>]> = [
+    [{ authorization: 'Basic stage', cookie: 'sid=owner' }, { authorization: 'Basic stage', cookie: 'sid=member' }],
+    [{ cookie: 'locale=en; sid=owner' }, { cookie: 'locale=en; sid=member' }],
+    [{ authorization: 'Bearer owner', accept: '*/*' }, { authorization: 'Bearer member', accept: '*/*' }],
+    [{ cookie: 'sid=[redacted:h1]' }, { cookie: 'sid=[redacted:h1]' }],
+  ]
+  for (const [o, m] of distinct) {
+    const v = evaluateIntraTenantRbac(inputFor(TP, hdrs(o, m)))
+    assert.equal(v.confirmed, true, `${JSON.stringify(o)} vs ${JSON.stringify(m)}: ${v.reason}`)
+  }
 })

@@ -1,13 +1,11 @@
-/**
- * V10-W7 pure readback, benign-PATCH, subject-binding, and GraphQL null-deletion helpers for
- * `intra-tenant-rbac`. Strictly pure, synchronous, fail-closed (zero I/O, wall clock, mutable state).
- */
+/** V10-W7 intra-tenant-rbac helpers: pure, sync, fail-closed. */
+import { AUTH_HDR_KEYS } from '../fact-graph/builder.ts'
 import { isHttp2xx } from '../fact-graph/predicates.ts'
 import type { FactExchange } from '../fact-graph/types.ts'
 import type { IntraTenantRbacExchange } from './intra-tenant-rbac.ts'
 import { boundedContains, isAnonExchange, normStr, stableJson } from './tenancy-visibility.ts'
 
-/** V11-M4a K3: observed capability-lattice dominance core (zero lexical role names), surfaced on the RBAC helper seam. */
+/** K3 capability-lattice dominance core. */
 export { assessCapabilityDominance, buildCapabilityLattice, evaluateSuperiorTargetMutation } from '../support/capability-lattice.ts'
 export type { CapabilityFact, CapabilityLattice, SuperiorTargetMutationInput } from '../support/capability-lattice.ts'
 
@@ -26,7 +24,7 @@ const SAFE_REQ_HDRS: ReadonlySet<string> = new Set((
 ).split(' '))
 const SUBJECT_ID_KEY_RE = /^(?:id|user_?id|member_?id|membership_?id)$/i
 
-/** Return numeric privilege rank for a known intra-tenant role, or `-1` for unknown/anonymous roles. */
+/** Known intra-tenant role rank, else `-1`. */
 export function intraTenantRoleRank(role: string | null | undefined): number {
   const r = normStr(role)
   return Object.prototype.hasOwnProperty.call(ROLE_RANK, r) ? ROLE_RANK[r]! : -1
@@ -80,10 +78,16 @@ export const credPair = (f: FactExchange) => {
   const auth = f.requestHeaders['authorization'] ?? '', cookie = f.requestHeaders['cookie'] ?? ''
   return { hasCred: Boolean(auth || cookie), auth, cookie }
 }
+/** C10: principal key = credential headers only, cookie pairs unordered; '' = none/masked. */
+export function credKey(f: FactExchange): string {
+  const k = JSON.stringify(Object.entries(f.requestHeaders).filter(([h, v]) => AUTH_HDR_KEYS.has(h) && v.trim())
+    .map(([h, v]) => [h, h === 'cookie' ? v.split(';').map(c => c.trim()).filter(Boolean).sort().join(';') : v.trim()]).sort())
+  return k === '[]' || /\[(?:pii:)?redacted|\*{3}/i.test(k) ? '' : k
+}
 export const pathHasSegment = (pq: string, seg: string): boolean =>
   (pq.split(/[?#]/)[0] ?? '').split('/').some(s => s.trim().toLowerCase() === seg)
 
-/** Benign field-only PATCH guard: plain JSON object, zero role/permission/admin keys or privileged values. */
+/** Benign field-only PATCH: plain object, no role/permission/admin keys or values. */
 export function isBenignFieldOnlyPatch(ex: IntraTenantRbacExchange, f: FactExchange): boolean {
   if (ex.method.toUpperCase() !== 'PATCH') return false
   const body = parseJsonObj(ex.requestBody ?? f.requestJson ?? f.requestBody)
@@ -170,7 +174,7 @@ function allLeavesNull(node: unknown, depth = 0): boolean {
   const vals = Object.values(node as Record<string, unknown>)
   return vals.length > 0 && vals.every(v => allLeavesNull(v, depth + 1))
 }
-/** True iff GraphQL JSON payload has `data` object with >=1 key, EVERY leaf `null`, and NO `errors`/`error`. */
+/** GraphQL `data` object with >=1 key, every leaf `null`, no `errors`/`error`. */
 export function isNullDataPayload(json: unknown): boolean {
   if (!json || typeof json !== 'object' || Array.isArray(json)) return false
   const rec = json as Record<string, unknown>
@@ -180,7 +184,7 @@ export function isNullDataPayload(json: unknown): boolean {
   const vals = Object.values(data as Record<string, unknown>)
   return vals.length > 0 && vals.every(v => allLeavesNull(v, 1))
 }
-/** Fail-closed GraphQL substantive -> all-null deletion check (same persona/creds/origin, no errors). */
+/** Fail-closed GraphQL substantive -> all-null deletion check. */
 export function isGraphqlNullDelete(
   before: IntraTenantRbacExchange, bFact: FactExchange, after: IntraTenantRbacExchange, aFact: FactExchange,
 ): boolean {
