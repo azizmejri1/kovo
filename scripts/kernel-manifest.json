@@ -516,12 +516,15 @@
     {
       "file": "src/server/kernel/support/capability-lattice.ts",
       "reasons": [
+        "call_graph_reachable",
         "export_signature"
       ],
       "matchedExports": [
         "assessCapabilityDominance"
       ],
-      "reachableFrom": []
+      "reachableFrom": [
+        "src/server/kernel/oracles/intra-tenant-rbac.ts::evaluateIntraTenantRbac"
+      ]
     },
     {
       "file": "src/server/kernel/support/conversion-guards.ts",
