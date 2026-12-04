@@ -21,6 +21,7 @@ import {
   type TypedOutcome,
 } from '../src/server/kernel/support/typed-outcome.ts'
 import { isDeniedControlStatus } from '../src/server/oracle-invariants.ts'
+import { DENIAL_CODES } from '../src/server/protocol/codecs/rest.ts'
 
 const GQL = { method: 'POST', pathAndQuery: '/graphql', requestHeaders: { 'content-type': 'application/json' }, requestJson: { query: '{ report { id } }' } }
 const gqlDenial = (code: string) => ({ data: { report: null }, errors: [{ message: 'denied', path: ['report'], extensions: { code } }] })
@@ -186,11 +187,31 @@ describe('structured unauthenticated-vs-forbidden denial reasons', () => {
     'http_401', 'http_403', 'code_401', 'code_403', 'status_401', 'status_403', 'trpc_-32001', 'trpc_-32003', 'auth_redirect', 'rsc_auth_denial',
     'message', 'graphql_error', 'rpc_error', 'ws_error', 'envelope', 'unauthorized', 'auth.login', 'error:forbidden', '',
   ]
+  /**
+   * R3-05 review (c8-s1-kernel-outcome-20261204): codec denial codes that mean "not authenticated" which the retired regex
+   * mis-read as `forbidden` (403). A dead/absent-session control is no authorization boundary — these fold `unauthenticated`.
+   */
+  const HARDENED_UNAUTH = new Set(['NOT_AUTHENTICATED', 'AUTHENTICATION_REQUIRED', 'SESSION_EXPIRED'])
   for (const reason of CODEC_REASONS) {
-    test(`reason ${reason || '(empty)'} matches the retired 401/403 split`, () => {
-      assert.equal(isUnauthenticatedDenialReason(reason), RETIRED.test(reason))
+    test(`reason ${reason || '(empty)'} matches the retired 401/403 split (hardened authN codes read 401)`, () => {
+      assert.equal(isUnauthenticatedDenialReason(reason), HARDENED_UNAUTH.has(reason) || RETIRED.test(reason))
     })
   }
+  /** Explicit partition of EVERY codec denial code: a new code must be classified here deliberately (no silent 403 drift). */
+  const UNAUTH_CODES = ['UNAUTHENTICATED', 'UNAUTHORIZED', 'UNAUTHORISED', 'NOT_AUTHENTICATED', 'AUTH_REQUIRED', 'AUTHENTICATION_REQUIRED', 'LOGIN_REQUIRED', 'SESSION_EXPIRED']
+  const FORBIDDEN_CODES = ['FORBIDDEN', 'ACCESS_DENIED', 'PERMISSION_DENIED', 'NOT_AUTHORIZED', 'INSUFFICIENT_PERMISSIONS']
+  test('every codec DENIAL_CODES entry is partitioned unauthenticated|forbidden, in every spelling and through the envelope fold', () => {
+    assert.deepEqual([...DENIAL_CODES].sort(), [...UNAUTH_CODES, ...FORBIDDEN_CODES].sort(), 'codec DENIAL_CODES drifted: partition the new code here')
+    for (const code of DENIAL_CODES) {
+      const unauth = UNAUTH_CODES.includes(code)
+      for (const spelling of [code, code.replace(/_/g, ' '), code.replace(/_/g, '-'), code.toLowerCase()]) {
+        assert.equal(isUnauthenticatedDenialReason(spelling.toUpperCase()), unauth, `reason ${spelling}`)
+        const o = foldOutcome({ status: 200, ...GQL, responseJson: gqlDenial(spelling) })
+        assert.equal(o.kind, unauth ? 'unauthenticated' : 'forbidden', `envelope code ${spelling}`)
+        assert.equal(outcomeHttpStatus(o), unauth ? 401 : 403, `envelope code ${spelling} status view`)
+      }
+    }
+  })
   test('null / undefined reasons are forbidden, not unauthenticated', () => {
     assert.equal(isUnauthenticatedDenialReason(undefined), false)
     assert.equal(isUnauthenticatedDenialReason(null), false)

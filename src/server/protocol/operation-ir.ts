@@ -293,7 +293,7 @@ export function protocolOperationsOverlapForPublicVeto(
  * exact over `[A-Z0-9]` tokens — a unigram, an adjacent bigram, or a trailing `401` status token — never prose.
  */
 const UNAUTH_TOKENS: ReadonlySet<string> = new Set(['UNAUTHENTICATED', 'UNAUTHORIZED', 'UNAUTHORISED', 'LOGIN'])
-const UNAUTH_BIGRAMS: ReadonlySet<string> = new Set(['AUTH REQUIRED', 'AUTH REDIRECT'])
+const UNAUTH_BIGRAMS: ReadonlySet<string> = new Set(['AUTH REQUIRED', 'AUTH REDIRECT', 'NOT AUTHENTICATED', 'AUTHENTICATION REQUIRED', 'SESSION EXPIRED'])
 const UNAUTH_STATUS_TOKEN = '401'
 const REASON_TOKEN_SPLIT_RE = /[^A-Z0-9]+/
 const MAX_REASON_CHARS = 256

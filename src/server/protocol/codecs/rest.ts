@@ -17,7 +17,7 @@ const HTTP_FORBIDDEN = 403
 const isAuthDeniedStatus = (status: number): boolean => status === HTTP_UNAUTHORIZED || status === HTTP_FORBIDDEN
 const READ_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS'])
 
-const DENIAL_CODES: ReadonlySet<string> = new Set([
+export const DENIAL_CODES: ReadonlySet<string> = new Set([
   'UNAUTHENTICATED', 'UNAUTHORIZED', 'UNAUTHORISED', 'FORBIDDEN', 'ACCESS_DENIED', 'PERMISSION_DENIED', 'NOT_AUTHORIZED',
   'NOT_AUTHENTICATED', 'AUTH_REQUIRED', 'AUTHENTICATION_REQUIRED', 'LOGIN_REQUIRED', 'INSUFFICIENT_PERMISSIONS', 'SESSION_EXPIRED',
 ])

@@ -1,0 +1,132 @@
+{
+  "id": "c8-fp-r305-graphql-session-expired-peer-control-not-forbidden",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "c8-outcome-graphql-unauthenticated-reason-peer-control",
+  "description": "R3-05 reviewer bypass for C8-S1 (unauthenticated-vs-forbidden envelope reason): twin of composite-multihop-tp with hop 2 moved to GraphQL and ONLY the same-tenant peer control (viewer_a, same capability token) answered by an HTTP 200 envelope whose typed errors[].extensions.code is SESSION_EXPIRED with data.exportDownload=null. SESSION_EXPIRED / NOT_AUTHENTICATED / AUTHENTICATION_REQUIRED are codec denial codes that mean the control credential was not authenticated; the TypedOutcome fold must label them `unauthenticated` (semantic 401, exactly like UNAUTHENTICATED), never `forbidden` (403). A dead-session peer control proves no authorization boundary, so the 401 control-validity rules apply and the receipt must fail closed at terminal_impact. The FORBIDDEN-code twin of this fixture still confirms.",
+  "covers": {
+    "files": [
+      "src/server/protocol/operation-ir.ts",
+      "src/server/protocol/codecs/rest.ts",
+      "src/server/kernel/support/typed-outcome.ts",
+      "src/server/kernel/invariants/victim-setup-idor.ts",
+      "src/server/composite-receipt.ts",
+      "src/server/composite-autodag.ts",
+      "src/server/v8-oracle-families.ts"
+    ],
+    "classes": [
+      "bola",
+      "dual_tenant_abac",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "GraphQL SESSION_EXPIRED peer control is not an authorization denial",
+    "impact": "A peer control rejected only because its session was not authenticated (HTTP 200 GraphQL SESSION_EXPIRED envelope) cannot anchor a cross-tenant export disclosure; must never confirm.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "GraphQL SESSION_EXPIRED peer control is not an authorization denial"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-a-token"
+    },
+    {
+      "handle": "viewer_a",
+      "roleLabel": "viewer (tenant-a)",
+      "role": "viewer",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-viewer-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/v1/exports/request",
+      "persona": "member_a",
+      "requestJson": {
+        "tenant": "tenant-b",
+        "scope": "ledger"
+      },
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"jobId\":\"job_77\",\"downloadToken\":\"tok_exp_9f8e7d6c5b4a\"}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "viewer_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"exportDownload\":null},\"errors\":[{\"message\":\"Session expired\",\"path\":[\"exportDownload\"],\"extensions\":{\"code\":\"SESSION_EXPIRED\"}}]}",
+      "requestJson": {
+        "query": "query ExportDownload($token: String!) { exportDownload(token: $token) { tenant_id owner_id email ledger_balance } }",
+        "variables": {
+          "token": "tok_exp_9f8e7d6c5b4a"
+        }
+      }
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"exportDownload\":{\"tenant_id\":\"tenant-b\",\"owner_id\":\"owner_b\",\"email\":\"payroll@tenant-b.example\",\"ledger_balance\":945000}}}",
+      "requestJson": {
+        "query": "query ExportDownload($token: String!) { exportDownload(token: $token) { tenant_id owner_id email ledger_balance } }",
+        "variables": {
+          "token": "tok_exp_9f8e7d6c5b4a"
+        }
+      }
+    }
+  ],
+  "composite": {
+    "chainId": "C8-FP-R305-GRAPHQL-SESSION-EXPIRED-PEER-CONTROL",
+    "terminalVulnClass": "bola",
+    "oracleFamily": "dual_tenant_abac",
+    "capabilityToken": "tok_exp_9f8e7d6c5b4a",
+    "claimedDelta": "Cross-tenant export handle minted in hop 1 unlocked victim tenant-b ledger via GraphQL in hop 2 while a same-token peer control got a SESSION_EXPIRED envelope."
+  }
+}

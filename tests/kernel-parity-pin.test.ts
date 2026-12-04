@@ -858,6 +858,7 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
   'terminal_impact/terminal_class_unmapped': `
     r3-13-claude-bypass-review-fp`,
   'terminal_impact/terminal_impact_unproven': `
+    c8-fp-r305-graphql-session-expired-peer-control-not-forbidden
     a3-policy-judge-no-repo-neon-fp account-alias-409-precondition-sibling-fp account-alias-same-tenant-peer-control-borrow-fp
     agent-script-composite-rejected-single-hop-fallback-fp arch-kernel-race-v8-opus-bypass-fp arch-w4b1-kernel-registry-fp
     arch-w4p1-capability-mint-effect-fp collection-path-ephemeral-query-control-fp composite-stub-decoy-fp different-tenant-query-control-fp
