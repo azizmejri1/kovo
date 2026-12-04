@@ -131,6 +131,9 @@ export const stripOptOutGuards = (inner: string): string => inner.replace(OPT_OU
 /** Fixed permission-flag arguments (`PermissionFlagType.WORKSPACE`, `MANAGE_BILLING`, `'billing:manage'`): privileged by design. */
 const STATIC_PERM_ARGS_RE = /^\s*\[?\s*(?:[A-Z]\w*(?:\.\w+)+|[A-Z][A-Z0-9_]*|'[\w:. -]+'|"[\w:. -]+")(?:\s*,\s*(?:[A-Z]\w*(?:\.\w+)+|[A-Z][A-Z0-9_]*|'[\w:. -]+'|"[\w:. -]+"))*\s*,?\s*\]?\s*$/
 const ROLE_NAMED_GUARD_RE = /^\w*(?:SuperAdmin|Admin|Owner|Staff|Role)\w*Guard$/
+/** `*PermissionGuard` class names (one shared matcher; the name only routes to body resolution, it never certifies). */
+const PERMISSION_GUARD_SUFFIX_RE = /PermissionGuard$/
+const isPermissionNamedGuard = (name: string): boolean => PERMISSION_GUARD_SUFFIX_RE.test(name)
 /** NestJS guard-list shape: does it restrict by role, may it default to `admin`, and which guard classes need `canActivate` resolution? */
 export interface NestGuardShape { readonly restricts: boolean; readonly adminDefault: boolean; readonly refs: readonly string[] }
 
@@ -165,8 +168,9 @@ export function nestGuardShape(list: string, vacuous?: GuardVerdictIndex): NestG
     if (/\bWorkspacePermission\./.test(item)) { restricts = adminDefault = true; continue }
     const ev = vacuous?.verdicts?.get(name), proven = ev?.verdict === 'proven_enforced' && ev.admin
     if (isOptOutGuard(name) || (vacuous?.verdicts && !proven)) continue // C6-P1: with body evidence, an unproven body never restricts
-    if (ROLE_NAMED_GUARD_RE.test(name) || (proven && !/PermissionGuard$/.test(name))) { restricts = adminDefault = true; continue }
-    if (!/PermissionGuard$/.test(name)) continue
+    const permNamed = isPermissionNamedGuard(name)
+    if (ROLE_NAMED_GUARD_RE.test(name) || (proven && !permNamed)) { restricts = adminDefault = true; continue }
+    if (!permNamed) continue
     restricts = true
     if (m[2] === undefined) refs.push(name)
     else if (STATIC_PERM_ARGS_RE.test(m[2])) adminDefault = true
@@ -252,7 +256,7 @@ export function unanchoredRouteHint(hint: string | undefined): boolean {
 
 /** Guard-class identifiers whose NAME alone made a NestJS guard list restrictive (`*AdminGuard`, `*RoleGuard`, `*PermissionGuard`). */
 const nameTrustedGuardIds = (label: string): string[] =>
-  [...label.matchAll(/[A-Za-z_$][\w$]*/g)].map(m => m[0]).filter(id => (ROLE_NAMED_GUARD_RE.test(id) || /PermissionGuard$/.test(id)) && !isOptOutGuard(id))
+  [...label.matchAll(/[A-Za-z_$][\w$]*/g)].map(m => m[0]).filter(id => (ROLE_NAMED_GUARD_RE.test(id) || isPermissionNamedGuard(id)) && !isOptOutGuard(id))
 
 /**
  * Drop guards whose every guard-like identifier names a vacuous guard class / middleware (body-inspected, not name-trusted).

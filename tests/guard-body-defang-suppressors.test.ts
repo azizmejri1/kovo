@@ -166,3 +166,37 @@ test('policy extractor: only a proven guard body suppresses the missing-guard le
   assert.deepEqual(policyLeads(null), ['updateMemberRole'], 'unresolved guard (no body on disk) never suppresses')
   assert.deepEqual(policyLeads(guardClass('WorkspaceAdminGuard', TAUTOLOGY)), ['updateMemberRole'], 'tautology body never suppresses')
 })
+
+test('deny subject (admin / tenant) is read from check structure, not vocabulary', () => {
+  const subject = (body: string): string => {
+    const ev = classifyGuardBody(body)
+    return ev.verdict === 'proven_enforced' ? `${ev.admin ? 'A' : '-'}${ev.tenant ? 'T' : '-'}` : ev.verdict
+  }
+  // Privilege: the principal is partitioned by a fixed value, whatever that value is called.
+  for (const body of [
+    'if (req.user.tier !== Tier.GOLD) throw new Error()\n return true',
+    'if (Tier.GOLD !== req.user.tier) throw new Error()\n return true',
+    'if (!["x", "y"].includes(req.user.tier)) throw new Error()\n return true',
+    'if (!req.user.tiers.includes(TIER_X)) throw new Error()\n return true',
+    'if (!ability.can("a", "b")) throw new Error()\n return true',
+    'if (!this.svc.hasFlag(req.user, flag)) throw new Error()\n return true',
+    'return userIsGold(request.user)',
+    'if (!ctx.user?.isGold) throw new Error()\n return true',
+  ]) assert.equal(subject(body), 'A-', body)
+  // Authentication only: presence / credential checks never certify a privilege.
+  for (const body of [
+    'if (!req.user) throw new Error()\n return true',
+    'const token = this.extract(req)\n if (!this.isValid(token)) throw new Error()\n return true',
+    'if (!req.isAuthenticated()) return res.status(401).end()\n next()',
+    'if (!token || token.length === 0) throw new Error()\n return true',
+  ]) assert.equal(subject(body), '--', body)
+  // Tenant: an identity check bound to a caller-supplied selector (directly or via a destructured local).
+  for (const body of [
+    'const { orgId } = req.params\n if (!req.user.orgIds.includes(orgId)) throw new Error()\n return true',
+    'const m = await this.repo.find(req.user.id, req.params.orgId)\n if (!m) throw new Error()\n return true',
+  ]) assert.equal(subject(body), '-T', body)
+  // A selector presence check plus a separate authn check binds nothing.
+  assert.equal(subject('if (!req.params.tenantId) throw new Error()\n if (!req.user) throw new Error()\n return true'), '--')
+  // A symbolic status is never resolved by name: the exit is not a proven deny.
+  assert.equal(subject('if (!req.user) return res.status(HttpStatus.X).end()\n next()'), 'unknown')
+})

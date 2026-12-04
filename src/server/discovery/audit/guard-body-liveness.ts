@@ -204,10 +204,34 @@ export const maskDeadCodeLines = (lines: readonly string[]): string[] => maskDea
 const IDENTITY_WORD_RE = /\b(?:users?|roles?|perms?|permissions?|scopes?|claims?|principal|identity|sessions?|tokens?|jwt|auth\w*|tenants?\w*|owners?\w*|admins?\w*|accounts?|members?\w*|workspaces?\w*|organi[sz]ations?\w*|apikey|api_key|ability|abilities|polic(?:y|ies)|grants?|acl|rbac|privileges?|credentials?|signature|verify\w*|validate\w*|ips?)\b/i
 const IDENTITY_CAMEL_RE = /[a-z0-9](?:User|Role|Perm|Permission|Scope|Claim|Principal|Session|Token|Jwt|Auth|Tenant|Owner|Admin|Member|Account|Workspace|Organi[sz]ation|Policy|Grant|Privilege|Credential)/
 const hasIdentitySignal = (s: string): boolean => IDENTITY_WORD_RE.test(s) || IDENTITY_CAMEL_RE.test(s)
-/** Role / privilege vocabulary of a proven check (`admin` flag): what the deny is about, read from the body, never the name. */
-const ADMIN_CHECK_RE = /admin|role|superuser|staff|permission|privilege|polic(?:y|ies)|rbac|\bacl\b|abilit|\bcan[A-Z]\w*|scope|grant|owner/i
-/** Tenant / ownership vocabulary of a proven check (`tenant` flag). */
-const TENANT_CHECK_RE = /tenant|organi[sz]ation|\borg(?:s|Id|_id)?\b|workspace|account|membership|member|owner|belongs/i
+// What a proven deny is ABOUT is read from the shape of its checks, never from vocabulary (C6-P1 / no-semantic-regex):
+//   - privilege (`admin`): an identity-bearing check that partitions principals by a fixed value: a comparison or
+//     membership test against a static constant (`x.role === "a"`, `roles.includes(Enum.X)`), a predicate call with a
+//     static / bound argument or over the request's principal (`ability.can("a", "b")`, `svc.userHasX(ctx, flag)`,
+//     `userIsX(request.user)`), or a predicate flag read off an identity value (`ctx.user?.isX`). A bare presence /
+//     credential check (`!req.user`, `isValid(token)`, `req.isAuthenticated()`) is authentication only.
+//   - tenant (`tenant`): an identity-bearing check bound to a caller-supplied resource selector (`req.params.x`,
+//     `query` / `body`, or a local destructured from one) with identity outside that selector (`user.t !== req.params.t`).
+/** Static operand: string literal (strings are pre-stripped to `""`), number >= 2, `Enum.MEMBER`, `CONST_CASE`. */
+const STATIC_OPERAND_RE = /^(?:""|-?(?:[2-9]|[1-9]\d+)(?:\.\d+)?|[A-Z][\w$]*(?:\.[A-Z_$][\w$]*)+|[A-Z][A-Z0-9_]+)$/
+/** Comparison operator (`==`, `===`, `!=`, `!==`, `<`, `<=`, `>`, `>=`; never the `=>` arrow) and the operand after it. */
+const COMPARE_RHS_RE = /(?:[!=]==?|(?<!=)[<>]=?)\s*([^\s&|)]+)/g
+/** Comparison operand before the operator. */
+const COMPARE_LHS_RE = /([^\s&|(!]+)\s*(?:[!=]==?|(?<![=-])[<>]=?)(?!>)/g
+/** Membership probe on a collection (`.includes(x)`, `.has(x)`, `.indexOf(x)`) or a Python-style `x in coll`. */
+const MEMBERSHIP_CALL_RE = /\.\s*(?:includes|has|indexOf|contains)\s*\(/g
+/** Membership probe whose receiver is the static set (`["a", "b"].includes(x)`, `ALLOWED.includes(x)`); group 1 = receiver. */
+const STATIC_SET_RECEIVER_RE = /(\[[^[\]]*\]|(?<![\w$.])[A-Z][A-Z0-9_]+)\s*\.\s*(?:includes|has|indexOf|contains)\s*\(/g
+const IN_OPERAND_RE = /([^\s&|(!]+)\s+(?:not\s+)?in\s/g
+/** Predicate-named call (`is*`, `has*`, `can*`, or `*Is*` / `*Has*` / `*Can*` camel segments) up to its `(`. */
+const PREDICATE_CALL_RE = /(?<![\w$])(?:(?:is|has|can)(?:[A-Z_][\w$]*)?|[\w$]*[a-z0-9](?:Is|Has|Can)[A-Z_][\w$]*)\s*\(/g
+/** Predicate flag property (`base.isX`, `base?.has_x`) that is read, not called; group 1 is the base chain. */
+const PREDICATE_FLAG_RE = /([\w$]+(?:\s*\??\.\s*[\w$]+)*)\s*\??\.\s*(?:is|has|can)[A-Z_][\w$]*(?![\w$]|\s*\??\.?\s*\()/g
+/** Caller-supplied resource selector chain (`req.params.id`, `request.query["x"]`, `body.x`, Rails `params[:id]`). */
+const SELECTOR_CHAIN_RE = /(?:[\w$]+\s*\??\.\s*)*(?<![\w$])(?:params|query|body)(?![\w$])(?:\s*\??\.\s*[\w$]+|\s*\[[^\]]*\])*/g
+const IDENT_TOKEN_RE = /(?<![\w$.])[A-Za-z_$][\w$]*/g
+/** A plain member chain of >= 2 segments (`request.user`, `ctx.state?.user`): a value read off an object, not a local. */
+const MEMBER_CHAIN_RE = /^[\w$]+(?:\s*\??\.\s*[\w$]+)+$/
 /** Request / execution-context plumbing that reads but never checks (`ctx.switchToHttp().getRequest()`, `reflector.get(...)`). */
 const PLUMBING_DECL_RE = /^(?:const|let|var|final|val)\s+[^=]+=\s*(?:await\s+)?(?:GqlExecutionContext\.create\b|(?:[\w$.]+\.)?(?:switchToHttp\(\)\s*\.\s*getRequest|switchToHttp\(\)\s*\.\s*getResponse|getContext|getRequest|getArgs|getArgByIndex|getHandler|getClass|getType|reflector\.get(?:AllAndOverride|AllAndMerge)?)\b)[^;]*;?$/
 /** Declaration that is a pure property read (no call): `const { user } = request`. */
@@ -218,8 +242,9 @@ const FALSY_LITERAL_RE = /^(?:await\s+)?(?:false|null|undefined|None|nil|0|!\s*1
 const NEXT_CALL_RE = /^(?:return\s+)?(?:await\s+)?next\s*\(\s*\)$/
 const NEXT_ERR_RE = /^(?:return\s+)?(?:await\s+)?next\s*\(\s*\S/
 const THROW_RE = /^(?:throw|raise)\b/
-/** 401 / 403 response exits (`res.status(403)`, `return reply.code(401).send()`, `res.sendStatus(403)`). */
-const DENY_RESPONSE_RE = /^(?:return\s+)?(?:await\s+)?[\w$]+(?:\.[\w$]+)*\.(?:status|code|sendStatus|writeHead)\(\s*(?:40[13]|HttpStatus\.(?:FORBIDDEN|UNAUTHORIZED))\b/
+/** 401 / 403 response exits (`res.status(403)`, `return reply.code(401).send()`, `res.sendStatus(403)`). A symbolic status
+ * (`HttpStatus.X`) is not resolved: the exit stays `unknown` (never proven by a name). */
+const DENY_RESPONSE_RE = /^(?:return\s+)?(?:await\s+)?[\w$]+(?:\.[\w$]+)*\.(?:status|code|sendStatus|writeHead)\(\s*40[13]\b/
 /** Paren-headed control statements whose condition is recorded and whose body is walked as ordinary statements. */
 const PAREN_HEADER_RE = /^(?:if|while|for|switch|catch|with)\s*\(/
 const BARE_KEYWORD_RE = /^(?:else|try|catch|finally|do)\b/
@@ -238,8 +263,8 @@ function matchParen(text: string, open: number): number {
   return -1
 }
 
-/** Split `expr` on a top-level binary operator (`||` / `&&`), parens / brackets / strings respected. */
-function splitTop(expr: string, op: '||' | '&&'): string[] {
+/** Split `expr` on a top-level binary operator (`||` / `&&`) or argument comma, parens / brackets / strings respected. */
+function splitTop(expr: string, op: '||' | '&&' | ','): string[] {
   const out: string[] = []
   let depth = 0, from = 0
   for (let k = 0; k < expr.length; k += 1) {
@@ -247,7 +272,7 @@ function splitTop(expr: string, op: '||' | '&&'): string[] {
     if (c === '"' || c === "'" || c === '`') { k = skipString(expr, k) - 1; continue }
     if (c === '(' || c === '[' || c === BLOCK_OPEN) depth += 1
     else if (c === ')' || c === ']' || c === BLOCK_CLOSE) depth -= 1
-    else if (depth === 0 && expr.startsWith(op, k)) { out.push(expr.slice(from, k)); from = k + 2; k += 1 }
+    else if (depth === 0 && expr.startsWith(op, k)) { out.push(expr.slice(from, k)); from = k + op.length; k += op.length - 1 }
   }
   out.push(expr.slice(from))
   return out.map(unwrap)
@@ -305,6 +330,62 @@ function liveStatements(live: string): Array<{ readonly cond: string } | { reado
   return out
 }
 
+/** A static operand, or a non-empty array literal of static operands (`["a", Enum.B]`). */
+function isStaticOperand(operand: string): boolean {
+  const e = unwrap(operand)
+  if (!e.startsWith('[') || !e.endsWith(']')) return STATIC_OPERAND_RE.test(e)
+  const items = splitTop(e.slice(1, -1), ',').filter(Boolean)
+  return items.length > 0 && items.every(i => STATIC_OPERAND_RE.test(i))
+}
+
+/** Top-level arguments of the call whose `(` is at `open` (empty when the parens do not close). */
+function callArgs(text: string, open: number): string[] {
+  const close = matchParen(text, open)
+  return close > open ? splitTop(text.slice(open + 1, close), ',').filter(Boolean) : []
+}
+
+/** Privilege shape of one identity-bearing check segment (strings already stripped); see the section notes. */
+function isPrivilegeCheck(seg: string): boolean {
+  if ([...seg.matchAll(COMPARE_RHS_RE)].some(m => isStaticOperand(m[1]!))) return true
+  if ([...seg.matchAll(COMPARE_LHS_RE)].some(m => isStaticOperand(m[1]!))) return true
+  if ([...seg.matchAll(MEMBERSHIP_CALL_RE)].some(m => callArgs(seg, m.index + m[0].length - 1).some(isStaticOperand))) return true
+  if ([...seg.matchAll(STATIC_SET_RECEIVER_RE)].some(m => isStaticOperand(m[1]!))) return true
+  if ([...seg.matchAll(IN_OPERAND_RE)].some(m => isStaticOperand(m[1]!))) return true
+  for (const m of seg.matchAll(PREDICATE_CALL_RE)) {
+    const args = callArgs(seg, m.index + m[0].length - 1)
+    // A bound privilege argument, or the principal read off the request / context (`fn(request.user)`); a lone local
+    // credential (`isValid(token)`) or a no-arg probe (`req.isAuthenticated()`) is authentication only.
+    if (args.length >= 2 || args.some(a => isStaticOperand(a) || (MEMBER_CHAIN_RE.test(a) && hasIdentitySignal(a)))) return true
+  }
+  return [...seg.matchAll(PREDICATE_FLAG_RE)].some(m => hasIdentitySignal(m[1]!))
+}
+
+/** Locals bound (in order) from a caller-supplied selector by a pure read (`const { orgId } = req.params`). */
+function selectorLocals(reads: readonly string[]): Set<string> {
+  const tainted = new Set<string>()
+  for (const read of reads) {
+    const eq = read.indexOf('=')
+    const rhs = read.slice(eq + 1)
+    const fromSelector = rhs.replace(SELECTOR_CHAIN_RE, '') !== rhs || [...rhs.matchAll(IDENT_TOKEN_RE)].some(t => tainted.has(t[0]))
+    if (eq > 0 && fromSelector) for (const t of read.slice(0, eq).matchAll(IDENT_TOKEN_RE)) tainted.add(t[0])
+  }
+  for (const kw of ['const', 'let', 'var', 'final', 'val']) tainted.delete(kw)
+  return tainted
+}
+
+/** Tenant shape: the segment binds a caller-supplied selector AND carries identity outside that selector. */
+function isTenantCheck(seg: string, tainted: ReadonlySet<string>): boolean {
+  const rest = seg.replace(SELECTOR_CHAIN_RE, ' ').replace(IDENT_TOKEN_RE, t => (tainted.has(t) ? ' ' : t))
+  return rest !== seg && hasIdentitySignal(rest)
+}
+
+/** What the checks of a proven body are about, from their structure: `admin` (privilege) / `tenant` (selector binding). */
+function checkSubjects(checks: readonly string[], reads: readonly string[]): { admin: boolean; tenant: boolean } {
+  const tainted = selectorLocals(reads.map(stripStrings))
+  const segs = checks.map(stripStrings).flatMap(c => splitTop(c, '||')).flatMap(d => splitTop(d, '&&')).filter(hasIdentitySignal)
+  return { admin: segs.some(isPrivilegeCheck), tenant: segs.some(seg => isTenantCheck(seg, tainted)) }
+}
+
 export type GuardBodyVerdict = 'proven_enforced' | 'vacuous' | 'unknown'
 /** Body verdict plus what a proven deny is about (`admin`: role / privilege, `tenant`: tenant / ownership), read from the body. */
 export interface GuardBodyEvidence { readonly verdict: GuardBodyVerdict; readonly admin: boolean; readonly tenant: boolean }
@@ -317,7 +398,7 @@ const UNKNOWN_EVIDENCE: GuardBodyEvidence = { verdict: 'unknown', admin: false, 
 export function classifyGuardBody(body: string): GuardBodyEvidence {
   const live = maskDeadCode(body)
   let grant = false, deny = false, unknown = false
-  const checks: string[] = []
+  const checks: string[] = [], reads: string[] = []
   for (const s of liveStatements(live)) {
     if ('cond' in s) { checks.push(s.cond); if (CALL_RE.test(s.cond)) unknown = true; continue }
     const st = s.stmt
@@ -330,14 +411,12 @@ export function classifyGuardBody(body: string): GuardBodyEvidence {
       else { checks.push(st.slice(6)); if (kind === 'check') deny = true; else unknown = true }
       continue
     }
-    if (PLUMBING_DECL_RE.test(st) || PURE_READ_DECL_RE.test(st) || LOG_STMT_RE.test(st)) continue
+    if (PURE_READ_DECL_RE.test(st)) { reads.push(st); continue }
+    if (PLUMBING_DECL_RE.test(st) || LOG_STMT_RE.test(st)) continue
     checks.push(st)
     unknown = true // any other live statement (call, assignment, loop) may decide: never vacuous, never proven by itself
   }
-  const checkText = checks.join('\n')
-  if (deny && hasIdentitySignal(stripStrings(checkText))) {
-    return { verdict: 'proven_enforced', admin: ADMIN_CHECK_RE.test(checkText), tenant: TENANT_CHECK_RE.test(checkText) }
-  }
+  if (deny && hasIdentitySignal(stripStrings(checks.join('\n')))) return { verdict: 'proven_enforced', ...checkSubjects(checks, reads) }
   return grant && !deny && !unknown ? { verdict: 'vacuous', admin: false, tenant: false } : UNKNOWN_EVIDENCE
 }
 
