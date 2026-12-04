@@ -566,7 +566,7 @@ export function createV9LiveOracleHandlers(deps: {
     const persisted = confirmed ? persistConfirmedScriptProofFinding({ host, run, assignment, script: null, hostSteps: cited.length > 0 ? cited : hostSteps.slice(-8), adjudicatedReceiptRow: out.receiptRow!, reason, approvedOrigins, secrets, ...(vulnClassHint ? { vulnClassHint } : {}) }) : null
     if (persisted) metrics.confirmedPersisted += 1
     try { host.storage.event(run.id, `v9.option7.${tool}`, `${tool} ${persisted ? 'confirmed' : 'rejected'} (${out.oracleId})`, { assignmentId: assignment.id, confirmed: Boolean(persisted), oracleId: out.oracleId, adjudicatorPath: out.adjudicatorPath, ...(persisted ? { findingId: persisted.findingId } : { rejectedBy: base.rejectedBy, missingFacts: base.missingFact ? [base.missingFact] : [] }) }) } catch { /* ignore if closed */ }
-    return persisted ? { ...base, confirmed: true, findingId: persisted.findingId, origin: persisted.origin, method: persisted.method, path: persisted.path, vulnClass: persisted.vulnClass } : base
+    return persisted ? { ...base, confirmed: Boolean(out.confirmed && persisted), findingId: persisted.findingId, origin: persisted.origin, method: persisted.method, path: persisted.path, vulnClass: persisted.vulnClass } : base
   }
   const runExperiment = buildLiveExperimentRunner(deps)
   const adjudicateClaim = async (claim: V11OracleClaim, recorded: readonly RecordedRequestExchange[], vulnClassHint?: string): Promise<HostAdjudicatedToolOutcome> => {
