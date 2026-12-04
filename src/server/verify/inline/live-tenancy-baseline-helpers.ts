@@ -207,8 +207,10 @@ const BAD_PCT_RE = /%(?![0-9a-fA-F]{2})/
 export function parsePathAndQuery(pathAndQuery: string): { path: string; query?: Record<string, string>; hasDuplicateQueryKey?: boolean } {
   const raw = pathAndQuery.startsWith('/') ? pathAndQuery : `/${pathAndQuery}`
   const qIdx = raw.indexOf('?')
-  if (qIdx < 0) return { path: raw }
-  const qStr = raw.slice(qIdx + 1).split('#')[0] ?? ''
+  // Never erase a `#` fragment before the kernel sees it (k1-fuzz-ambiguous-target): a fragment after the query left
+  // the query binding ambiguous while `targetsExactObject(strict)` only saw the stripped path. Keep the raw target.
+  if (qIdx < 0 || raw.includes('#')) return { path: raw }
+  const qStr = raw.slice(qIdx + 1)
   if (BAD_PCT_RE.test(raw)) return { path: raw, hasDuplicateQueryKey: true }
   const path = raw.slice(0, qIdx) || '/'
   const query: Record<string, string> = {}

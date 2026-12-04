@@ -52,6 +52,7 @@ const CORPUS_DIR = join(REPO_ROOT, 'tests', 'parity', 'corpus')
 const TEST_SIGNING_KEY = 'r3-13-oracle-admission-signing-key-2026'
 
 interface CorpusFile {
+  archetype?: string
   id: string
   side: 'tp' | 'fp' | 'retest'
   expected: { confirmed: boolean }
@@ -450,14 +451,17 @@ test('R3-13 corpus & lateral same-CWE permutation: every single-hop rule has cor
   // v10 tenancy-canary / intra-tenant-RBAC cases are specialized kernel oracles, not single-hop receipt
   // shapes: their intervening-share / public-at-create / role-premise facts do not live in the generic
   // single-hop exchange payload, so relabeling them into a sibling single-hop rule would be a category
-  // error. They are pinned against their real entry points in tests/kernel-parity-pin.test.ts instead.
+  // error. They are pinned against their real entry points in tests/kernel-parity-pin.test.ts instead. R3-05
+  // reviewer bypass cases for those oracles keep their mandated `<review-id>-...-fp` IDs, so the specialized
+  // oracle family is also recognized by `archetype` (e.g. k1-fuzz-ambiguous-target-opus-bypass-fp).
+  const specializedKernelCase = (c: CorpusFile): boolean =>
+    ['v10-tenancy-canary-', 'v10-intra-tenant-rbac-'].some(p => c.id.startsWith(p) || (c.archetype ?? '').startsWith(p))
   const fpCases = corpus.filter(
     c =>
       c.side === 'fp' &&
       c.expected.confirmed === false &&
       c.exchanges.length > 0 &&
-      !c.id.startsWith('v10-tenancy-canary-') &&
-      !c.id.startsWith('v10-intra-tenant-rbac-') &&
+      !specializedKernelCase(c) &&
       (!c.paths.composite || Boolean(c.paths.proofReceipt || c.paths.replay || c.paths.floorReceipt)),
   )
   assert.ok(fpCases.length >= 15, `expected >= 15 single-hop FP corpus cases for lateral sweep, got ${fpCases.length}`)

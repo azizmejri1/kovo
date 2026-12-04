@@ -160,6 +160,14 @@ const ID_CHAR_RE = /[A-Za-z0-9_-]/
 
 export const normStr = (raw: string | null | undefined): string => (typeof raw === 'string' ? raw.trim().toLowerCase() : '')
 export const isNamedTenant = (t: string): boolean => t.length > 0 && !PUBLIC_TENANTS.has(t)
+/** RFC 3986 dot segment (`.`/`..`, %2e-encoded, `/` `\` %2f %5c separated, `;` `?` `#` terminated). */
+const DOT_SEGMENT_RE = /(?:^|[/\\]|%2f|%5c)(?:\.|%2e){1,2}(?:[/\\;?#]|%2f|%5c|$)/i
+/**
+ * Request target whose routed object is ambiguous (k1-fuzz-ambiguous-target): any `#` fragment (not origin-form,
+ * RFC 9112 section 3.2.1) or a path dot segment the server normalizes away (RFC 3986 section 5.2.4). Verdict-granting
+ * object bindings must fail closed on it.
+ */
+export const ambiguousTarget = (p: string): boolean => p.includes('#') || DOT_SEGMENT_RE.test(p.split('?')[0] ?? '')
 const pathOnly = (raw: string): string => ((raw.split('?')[0] ?? '/').replace(/\/+$/, '') || '/')
 const sameBasePath = (a: string, b: string): boolean => pathOnly(a) === pathOnly(b)
 const isShareSegment = (s: string): boolean => SHARE_GRANT_SEG_A_RE.test(s) || SHARE_GRANT_SEG_B_RE.test(s) || SHARE_GRANT_SEG_C_RE.test(s)

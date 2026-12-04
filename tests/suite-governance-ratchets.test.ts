@@ -34,9 +34,12 @@ import {
   extractModelFamily,
   formatKernelReviewReport,
   FALLBACK_CONFIRMATION_KERNEL_FILES,
+  gitTrailerLines,
   isConcreteReviewerModelId,
   isConcreteReviewId,
   loadConfirmationKernelManifest,
+  parseClosesPostReviewTrailers,
+  parsePostReviewPendingTrailers,
   scanPostReviews,
 } from '../scripts/check-kernel-review.ts'
 import {
@@ -543,6 +546,56 @@ describe('R3-05 independent kernel review lane (verdict-flip, kernel review, mer
     assert.equal(badReview.ok, false)
     const missingCase = prEval('fix(oracle): x\n\nPost-review: pending k1-tenancy-guard\nReviewed-by: claude-opus-5-5 missing-fp-case')
     assert.equal(missingCase.ok, false)
+  })
+
+  test('R3-05.8b: prose mentions of Post-review / Closes-post-review outside the git trailer paragraph are not trailers; malformed trailers still fail closed', (t) => {
+    // Shape of d7a86709: body prose and an indented bullet continuation that mention the trailers with placeholders.
+    const prose = [
+      'feat(kernel-review): optimistic lane',
+      '',
+      'A kernel diff passes on a concrete "Post-review: pending <review-id>" trailer.',
+      'Post-review: pending <review-id> is described here in a prose paragraph.',
+      '- An ID closes only via a commit carrying BOTH',
+      '  Closes-post-review: <id> AND a concrete Reviewed-by whose case is a',
+      '  side=fp corpus file at HEAD.',
+      '',
+      'Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>',
+    ].join('\n')
+    assert.deepEqual(parsePostReviewPendingTrailers(prose), { pending: [], malformed: [] })
+    assert.deepEqual(parseClosesPostReviewTrailers(prose), { ids: [], malformed: [] })
+    assert.deepEqual(gitTrailerLines(prose), ['Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>'])
+    const proseOnly = prEval(prose)
+    assert.equal(proseOnly.ok, false, 'a prose mention never satisfies the merge-time kernel gate')
+    assert.equal(proseOnly.violations.some(v => /Malformed "Post-review:"/.test(v)), false, proseOnly.violations.join('; '))
+
+    // Real trailers in the final trailer paragraph (indented continuations allowed) still parse, CRLF included.
+    const real = `${prose}\nPost-review: pending k1-prose-guard\nKernel-change: reject x\n  continued reason\nCloses-post-review: k0-older-guard`
+    assert.deepEqual(parsePostReviewPendingTrailers(real), { pending: ['k1-prose-guard'], malformed: [] })
+    assert.deepEqual(parseClosesPostReviewTrailers(real.replaceAll('\n', '\r\n')), { ids: ['k0-older-guard'], malformed: [] })
+    const realEval = prEval(real)
+    assert.equal(realEval.ok, true, realEval.violations.join('; '))
+    assert.deepEqual(realEval.postReviewPending, ['k1-prose-guard'])
+
+    // Malformed trailers INSIDE the trailer paragraph still fail closed (merge-time gate and history scan).
+    for (const bad of ['Post-review: pending <review-id>', 'Post-review: pending tbd', 'Post-review: done k1-prose-guard', 'Post-review:']) {
+      const msg = `${prose}\n${bad}`
+      assert.equal(parsePostReviewPendingTrailers(msg).malformed.length, 1, bad)
+      const res = prEval(msg)
+      assert.equal(res.ok, false, `${bad} MUST fail closed`)
+      assert.ok(res.violations.some(v => /Malformed "Post-review:"/.test(v)), res.violations.join('; '))
+    }
+    assert.deepEqual(parseClosesPostReviewTrailers(`${prose}\nCloses-post-review: <id>`).malformed, ['<id>'])
+    // Range-wide `git log --format=%B` concatenation: each commit's trailer paragraph is parsed independently.
+    const range = `${prose}\n\nfix(oracle): y\n\nPost-review: pending k2-range-guard\n\n${prose}\n`
+    assert.deepEqual(parsePostReviewPendingTrailers(range), { pending: ['k2-range-guard'], malformed: [] })
+
+    // History scan: the prose-only commit reports no malformed trailer; a malformed trailer-block commit still does.
+    const { repo, git } = initTempGitRepo(t, 'r305-prose-trailers-')
+    git('commit', '--allow-empty', '-m', prose)
+    assert.deepEqual(scanPostReviews({ rootDir: repo }).malformed, [])
+    git('commit', '--allow-empty', '-m', `${prose}\nClose-post-review-typo: x\nCloses-post-review: TBD`)
+    const bad = git('rev-parse', 'HEAD')
+    assert.deepEqual(scanPostReviews({ rootDir: repo }).malformed, [{ commit: bad, trailer: 'Closes-post-review: TBD' }])
   })
 
   test('R3-05.9: --fail-on-pending fails while a post-review is open and passes only after a valid Closes-post-review closure', (t) => {

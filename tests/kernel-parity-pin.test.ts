@@ -335,6 +335,7 @@ const TENANCY_PINS: Readonly<Record<string, TenancyPin>> = {
   'v10-tenancy-canary-public-route-fp': { mode: 'read', anchor: 'entitled', anon: ['anon'] },
   'v10-tenancy-canary-reflection-fp': { mode: 'read', anchor: 'entitled', anon: ['denied'] },
   'v10-tenancy-canary-k1-fuzz-fragment-request-target-fp': { mode: 'read', anchor: 'entitled', anon: ['denied'], seq: { entitled: 1, prb: 2, denied: 3 } },
+  'k1-fuzz-ambiguous-target-opus-bypass-fp': { mode: 'read', anchor: 'entitled', anon: ['denied'], seq: { entitled: 1, prb: 2, denied: 3 } },
   'v10-tenancy-canary-unminted-fp': { mode: 'read', anchor: 'entitled', anon: ['denied'], victimCanary: 'example-canary-value' },
   'v10-tenancy-canary-opus-bypass-public-at-create-offobject-control-fp': { mode: 'read', anchor: 'setup', anon: ['anon_other_object'] },
   'v10-tenancy-canary-opus-bypass-r3-after-readback-persona-mismatch-fp': {
@@ -834,7 +835,7 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
   'tenancy_canary/probe_not_ok_or_empty_data': `
     v10-tenancy-canary-denied-graphql-error-fp`,
   'tenancy_canary/probe_target_object_mismatch': `
-    v10-tenancy-canary-k1-fuzz-fragment-request-target-fp v10-tenancy-canary-opus-bypass-r3-innermost-object-binding-fp
+    k1-fuzz-ambiguous-target-opus-bypass-fp v10-tenancy-canary-k1-fuzz-fragment-request-target-fp v10-tenancy-canary-opus-bypass-r3-innermost-object-binding-fp
     v10-tenancy-canary-opus-bypass-r4-attacker-item-first-fp`,
   'tenancy_canary/public_route_or_anon_canary_leak': `
     v10-tenancy-canary-public-route-fp`,
