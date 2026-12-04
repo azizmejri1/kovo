@@ -10,13 +10,18 @@
  *   - `main-red.lock` blocks everything unless --clear-red-lock (lock removed only after a PASS landing);
  *   - every branch clears the independent kernel review lane (R3-05) or is partitioned out as
  *     BLOCKED_KERNEL_REVIEW — it never poisons the rest of the batch;
+ *   - every non-test/non-doc tip also runs the 8-Rule Opus seam gate (scripts/opus-diff-review.mjs)
+ *     IN PARALLEL with the gate (~0s added wall-clock); un-overridden P0 findings eject only the blamed
+ *     branch(es) as BLOCKED_OPUS_REVIEW and the clean rest re-runs; timeouts degrade to DEGRADED_ASYNC;
  *   - every landed SHA is exactly the gated SHA (stamped with a `refs/notes/merge-gate` PASS note so
  *     .githooks/reference-transaction accepts it). When <base> moved (our own earlier landing or an
  *     external push) the group is re-merged on the new base and re-gated before it lands.
  *
  * Usage: node scripts/merge-batch.mjs <branch1> [branch2 ...] [--base main]
- *          [--remote-gate auto|force|off] [--clear-red-lock] [--push] [--dry-run] [--json]
- * Env:   KOVO_MERGE_BATCH_GATE_CMD   custom gate command (runs locally in the tip worktree)
+ *          [--remote-gate auto|force|off] [--clear-red-lock] [--push] [--dry-run] [--no-opus-review] [--json]
+ * Env:   KOVO_NO_OPUS_REVIEW=1        same as --no-opus-review
+ *        KOVO_REVIEW_QUEUE_FILE       Opus review audit queue (default <state dir>/review-queue.json)
+ *        KOVO_MERGE_BATCH_GATE_CMD   custom gate command (runs locally in the tip worktree)
  *        KOVO_MERGE_BATCH_REMOTE_HOST remote pool node for bisect left halves (default kovo-worker-1)
  *        KOVO_GATE_STATE_DIR          dir holding main-red.lock + merge-logs (default ~/.config/kovo)
  * Exit:  0 all candidates landed (or already in base), 1 anything left behind, 2 usage error.
@@ -27,6 +32,7 @@ import { existsSync, mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, 
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { DEFAULT_TIMEOUT_SEC as OPUS_TIMEOUT_SEC, appendQueue, changedProdFiles } from './opus-diff-review.mjs'
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
 export const DEFAULT_GATE_CMD = 'bash scripts/worker-gate.sh'
@@ -35,7 +41,7 @@ const LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/
 const FALLBACK_ID = { GIT_AUTHOR_NAME: 'kovo-merge-batch', GIT_AUTHOR_EMAIL: 'merge-batch@kovo.local', GIT_COMMITTER_NAME: 'kovo-merge-batch', GIT_COMMITTER_EMAIL: 'merge-batch@kovo.local' }
 
 export const USAGE = `Usage: node scripts/merge-batch.mjs <branch1> [branch2 ...] [--base main]
-         [--remote-gate auto|force|off] [--clear-red-lock] [--push] [--dry-run] [--json]
+         [--remote-gate auto|force|off] [--clear-red-lock] [--push] [--dry-run] [--no-opus-review] [--json]
 
 Speculative batch merge train: combines N disjoint ready branches into ONE ephemeral merge tip,
 runs ONE gate, fast-forwards <base> on PASS, and on FAIL bisects both halves in parallel
@@ -46,10 +52,11 @@ runs ONE gate, fast-forwards <base> on PASS, and on FAIL bisects both halves in 
   --clear-red-lock      allow running while main-red.lock exists; removed after a PASS landing
   --push                git push origin <base> after landing
   --dry-run             gate + bisect, but never stamp notes or move <base>
+  --no-opus-review      skip the parallel 8-Rule Opus seam gate (also KOVO_NO_OPUS_REVIEW=1)
   --json                machine-readable result on stdout
 
-Statuses: MERGED WOULD_MERGE NOOP MISSING BLOCKED_RED_MAIN BLOCKED_KERNEL_REVIEW CONFLICT_DEFERRED
-          GATE_FAILED GATE_UNAVAILABLE BASE_MOVED FF_FAILED
+Statuses: MERGED WOULD_MERGE NOOP MISSING BLOCKED_RED_MAIN BLOCKED_KERNEL_REVIEW BLOCKED_OPUS_REVIEW
+          CONFLICT_DEFERRED GATE_FAILED GATE_UNAVAILABLE BASE_MOVED FF_FAILED
 `
 
 function git(cwd, args, { env, allowFail = false } = {}) {
@@ -154,6 +161,56 @@ function makeDefaultGate(opts) {
   }
 }
 
+/**
+ * Default Opus seam review of base..tip: in-process fast-skip for test/doc-only tips, else the trusted
+ * scripts/opus-diff-review.mjs (this checkout's copy) in a detached tip worktree. Never deadlocks: a crash,
+ * unparsable output, or a hung child (script timeout + grace) degrades to DEGRADED_ASYNC and is queued.
+ */
+async function defaultOpusReview({ repo, baseSha, tipSha, queueFile }) {
+  if (!changedProdFiles(repo, baseSha, tipSha).length) return { verdict: 'PASS', skipped: true, reason: 'no_prod_files', findings: [] }
+  const wt = mkdtempSync(join(tmpdir(), 'kovo-merge-batch-opus-'))
+  rmSync(wt, { recursive: true, force: true })
+  try {
+    git(repo, ['worktree', 'add', '--quiet', '--detach', wt, tipSha])
+    const args = [join(SCRIPT_DIR, 'opus-diff-review.mjs'), '--base', baseSha, '--head', 'HEAD', '--cwd', wt, '--queue-file', queueFile, '--json']
+    const r = await new Promise((done) => {
+      let out = ''
+      const child = spawn(process.execPath, args, { cwd: wt, env: process.env, stdio: ['ignore', 'pipe', 'inherit'] })
+      const guard = setTimeout(() => { child.kill('SIGKILL'); done({ code: null, out: '', reason: 'review process exceeded its timeout grace' }) }, (OPUS_TIMEOUT_SEC + 30) * 1000)
+      child.stdout.on('data', (c) => { out += c })
+      child.on('error', (err) => { clearTimeout(guard); done({ code: null, out: '', reason: `spawn-error: ${err.code || err.message}` }) })
+      child.on('close', (code) => { clearTimeout(guard); done({ code, out }) })
+    })
+    let parsed = null
+    try { parsed = JSON.parse(r.out.trim().split('\n').pop() || '') } catch (err) { r.reason ||= `unparsable review output (exit ${r.code}): ${err.message}` }
+    if (parsed && ['PASS', 'BLOCK', 'DEGRADED_ASYNC'].includes(parsed.verdict)) return parsed
+    const reason = r.reason || `review exited ${r.code} without a verdict`
+    appendQueue(queueFile, [{ type: 'DEGRADED_ASYNC', base: baseSha, head: tipSha, reason, ts: new Date().toISOString() }])
+    return { verdict: 'DEGRADED_ASYNC', reason, findings: [] }
+  } finally {
+    git(repo, ['worktree', 'remove', '--force', wt], { allowFail: true })
+    rmSync(wt, { recursive: true, force: true })
+  }
+}
+
+/**
+ * Map blocking findings to the batch branch(es) whose own diff (merge-base..branch) touched each file.
+ * Returns { byBranch: name -> findings[] }, or null when any finding is unattributable (eject the group).
+ */
+export function blameBranches(repo, baseSha, group, blocking) {
+  const byBranch = new Map()
+  const touched = new Map(group.map((b) => {
+    const mb = git(repo, ['merge-base', baseSha, b.sha], { allowFail: true }).out || baseSha
+    return [b.name, new Set(git(repo, ['diff', '--name-only', '--no-renames', mb, b.sha]).out.split('\n').filter(Boolean))]
+  }))
+  for (const f of blocking) {
+    const hits = group.filter((b) => f.file && touched.get(b.name).has(f.file))
+    if (!hits.length) return null
+    for (const b of hits) byBranch.set(b.name, [...(byBranch.get(b.name) || []), f])
+  }
+  return { byBranch }
+}
+
 const REF_UPDATE_SH = `set -u
 base_ref="$1"; old="$2"; new="$3"; label="$4"
 cur="$(git rev-parse --verify --quiet "refs/heads/$base_ref^{commit}")" || { echo "FF_FAILED base ref missing"; exit 4; }
@@ -201,11 +258,16 @@ export async function runMergeBatch(rawOpts, deps = {}) {
     repo, base: rawOpts.base || 'main', remoteGate: rawOpts.remoteGate || 'auto', clearRedLock: !!rawOpts.clearRedLock,
     push: !!rawOpts.push, dryRun: !!rawOpts.dryRun,
     stateDir: rawOpts.stateDir || process.env.KOVO_GATE_STATE_DIR || join(homedir(), '.config', 'kovo'),
+    opusReview: rawOpts.opusReview !== false && process.env.KOVO_NO_OPUS_REVIEW !== '1',
   }
+  opts.queueFile = rawOpts.queueFile || process.env.KOVO_REVIEW_QUEUE_FILE || join(opts.stateDir, 'review-queue.json')
   const now = deps.now || Date.now
   const t0 = now()
   const gate = deps.gate || makeDefaultGate(opts)
   const kernelReview = deps.kernelReview || defaultKernelReview
+  const opusReview = deps.opusReview || defaultOpusReview
+  const opusCleared = new Map() // branch sha -> 'PASS' | 'SKIP' | 'DEGRADED_ASYNC' (reviewed once; bisect/re-gates reuse it)
+  const opusFindings = [] // structured P0 findings per ejected branch set, for coordinator auto-dispatch
   const gateCmd = process.env.KOVO_MERGE_BATCH_GATE_CMD || DEFAULT_GATE_CMD
   const idEnv = identityEnv(repo)
   const branchNames = [...new Set(rawOpts.branches || [])]
@@ -217,7 +279,8 @@ export async function runMergeBatch(rawOpts, deps = {}) {
   const summary = () => ({ base: opts.base, baseSha: revParse(repo, opts.base), dryRun: opts.dryRun, gateCalls, landings, elapsedMs: now() - t0,
     results: order.map((n) => results.get(n) || { branch: n, status: 'UNRESOLVED', sha: '', elapsedMs: now() - t0, note: 'internal: no verdict recorded' }),
     merged: order.filter((n) => ['MERGED', 'WOULD_MERGE'].includes(results.get(n)?.status)),
-    failed: order.filter((n) => results.get(n)?.status === 'GATE_FAILED') })
+    failed: order.filter((n) => results.get(n)?.status === 'GATE_FAILED'),
+    opusFindings })
 
   // --- Step 1: preflight ------------------------------------------------------------------------
   const lockFile = join(opts.stateDir, 'main-red.lock')
@@ -272,9 +335,30 @@ export async function runMergeBatch(rawOpts, deps = {}) {
     if (!built.included.length) return { group: [], pass: false }
     if (built.tip === baseSha) { for (const b of built.included) set(b.name, 'NOOP', b.sha, `already in ${opts.base}`); return { group: [], pass: false } }
     gateCalls += 1
-    const g = await gate({ baseSha, tipSha: built.tip, label: label(built.included), branches: built.included.map((b) => b.name), hint })
-    return { group: built.included, baseSha, tip: built.tip, pass: !!g.ok, unavailable: !!g.unavailable, logPath: g.logPath || '', host: g.host || '' }
+    const review = opts.opusReview && built.included.some((b) => !opusCleared.has(b.sha))
+    // The Opus seam review runs IN PARALLEL with the gate, so it adds ~0s wall-clock.
+    const [g, rv] = await Promise.all([
+      gate({ baseSha, tipSha: built.tip, label: label(built.included), branches: built.included.map((b) => b.name), hint }),
+      review ? opusReview({ repo, baseSha, tipSha: built.tip, queueFile: opts.queueFile, branches: built.included.map((b) => b.name) }) : null,
+    ])
+    const res = { group: built.included, baseSha, tip: built.tip, pass: !!g.ok, unavailable: !!g.unavailable, logPath: g.logPath || '', host: g.host || '' }
+    if (rv?.verdict === 'BLOCK') return { ...res, pass: false, opusBlock: (rv.findings || []).filter((f) => f.severity === 'P0' && !f.overridden) }
+    if (rv) for (const b of built.included) opusCleared.set(b.sha, rv.skipped ? 'SKIP' : rv.verdict)
+    return res
   }
+  /** Eject only the branch(es) blamed for un-overridden P0 findings; returns the clean rest to re-run. */
+  function ejectOpus(res) {
+    const blame = res.group.length > 1 && res.opusBlock.length ? blameBranches(repo, res.baseSha, res.group, res.opusBlock) : null
+    const ejected = blame ? res.group.filter((b) => blame.byBranch.has(b.name)) : res.group
+    const names = new Set(ejected.map((b) => b.name))
+    for (const b of ejected) {
+      const fs = blame ? blame.byBranch.get(b.name) : res.opusBlock
+      set(b.name, 'BLOCKED_OPUS_REVIEW', b.sha, `opus P0: ${fs.map((f) => `${f.ruleId} ${f.file}${f.line ? `:${f.line}` : ''}`).join(', ') || 'unattributed'}`)
+      opusFindings.push({ branch: b.name, sha: b.sha, findings: fs })
+    }
+    return res.group.filter((b) => !names.has(b.name))
+  }
+  const opusNote = (b) => (opusCleared.has(b.sha) ? `; opus=${opusCleared.get(b.sha)}` : '')
   async function land(res, externalRetries) {
     let external = false
     if (!opts.dryRun) {
@@ -289,7 +373,7 @@ export async function runMergeBatch(rawOpts, deps = {}) {
     const names = res.group.map((b) => b.name).join(',')
     if (opts.dryRun) {
       state.base = res.tip
-      for (const b of res.group) set(b.name, 'WOULD_MERGE', res.tip, `dry-run tip ${short(res.tip)}`)
+      for (const b of res.group) set(b.name, 'WOULD_MERGE', res.tip, `dry-run tip ${short(res.tip)}${opusNote(b)}`)
       return
     }
     stampNote(repo, res.baseSha, res.tip, gateCmd, idEnv)
@@ -297,7 +381,7 @@ export async function runMergeBatch(rawOpts, deps = {}) {
     if (ff.ok) {
       state.base = res.tip
       landings += 1
-      for (const b of res.group) set(b.name, 'MERGED', res.tip, `${res.host ? `gate@${res.host}` : 'gated'}; batch of ${res.group.length}`)
+      for (const b of res.group) set(b.name, 'MERGED', res.tip, `${res.host ? `gate@${res.host}` : 'gated'}; batch of ${res.group.length}${opusNote(b)}`)
       return
     }
     if (ff.status === 'BASE_MOVED' && externalRetries > 0) {
@@ -317,7 +401,8 @@ export async function runMergeBatch(rawOpts, deps = {}) {
     for (const res of [l, r]) if (res.group.length && res.pass) await land(res, retries)
     for (const res of [l, r]) {
       if (!res.group.length || res.pass) continue
-      if (res.unavailable) fail(res)
+      if (res.opusBlock) await solve(ejectOpus(res), false, retries)
+      else if (res.unavailable) fail(res)
       else if (res.group.length === 1) fail(res)
       else await bisect(res.group, retries)
     }
@@ -327,6 +412,7 @@ export async function runMergeBatch(rawOpts, deps = {}) {
     if (!knownFailing) {
       const res = await test(group, 'any')
       if (!res.group.length) return
+      if (res.opusBlock) return solve(ejectOpus(res), false, retries)
       if (res.pass) return land(res, retries)
       if (res.unavailable || res.group.length === 1) return fail(res)
       group = res.group
@@ -354,6 +440,7 @@ export function formatTable(s) {
   const rows = [['BRANCH', 'STATUS', 'SHA', 'ELAPSED', 'NOTE'], ...s.results.map((r) => [r.branch, r.status, short(r.sha), `${(r.elapsedMs / 1000).toFixed(1)}s`, r.note])]
   const w = [0, 1, 2, 3].map((i) => Math.max(...rows.map((r) => r[i].length)))
   const lines = rows.map((r) => r.map((c, i) => (i < 4 ? c.padEnd(w[i]) : c)).join(' | ').trimEnd())
+  if (s.opusFindings?.length) lines.push(`merge-batch: opus-review P0 findings: ${JSON.stringify(s.opusFindings)}`)
   lines.push(`merge-batch: ${s.merged.length}/${s.results.length} landed on ${s.base}@${short(s.baseSha)} with ${s.gateCalls} gate run(s) in ${(s.elapsedMs / 1000).toFixed(1)}s${s.dryRun ? ' (dry-run)' : ''}`)
   return `${lines.join('\n')}\n`
 }
@@ -371,6 +458,7 @@ export function parseArgs(argv) {
     else if (a === '--clear-red-lock') o.clearRedLock = true
     else if (a === '--push') o.push = true
     else if (a === '--dry-run') o.dryRun = true
+    else if (a === '--no-opus-review') o.opusReview = false
     else if (a === '--json') o.json = true
     else if (a.startsWith('-')) throw new Error(`unknown flag: ${a}`)
     else o.branches.push(a)
