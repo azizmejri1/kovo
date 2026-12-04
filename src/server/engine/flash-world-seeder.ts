@@ -24,7 +24,16 @@
  * Fail-safe: the session runs inside `runProposerSandboxed({ proposer: 'world-builder' })`; a throw, timeout, empty result,
  * or `KOVO_CHAOS_FAIL_PROPOSERS=world-builder` yields a `HelperFaultEvent` plus a `precondition_unsynthesizable` diagnostic
  * and the scan continues. Model-visible bodies are secret-redacted (minted credential values masked before `redact`).
+ *
+ * C3-S3 world-seed cache (opt-in, default OFF): with `worldSeedCache` (or `KOVO_WORLD_SEED_CACHE_DIR` + a white-box
+ * `repoDir` whose HEAD SHA resolves), the session reads the content-addressed `WorldSeedArtifact` for (app SHA, persona
+ * roles, origins) and appends its non-secret SHAPE topology (tenant-id route/field per role, create/readback route per
+ * entity) to the brief as hints. Hints never become evidence: every tenant id / victim object is still minted and
+ * re-attested against THIS run's exchanges. A productive `seeded` session writes the refreshed topology back; a hit that
+ * still degrades or yields nothing invalidates the entry (stale world). Off => the brief is byte-identical to no cache.
  */
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import type { CredentialProvenanceStore, DerivedCredentialKind, DerivedCredentialTransport } from '../core/auth/credential-provenance.ts'
 import { redact } from '../redact.ts'
 import { mintHostTenancyCanary } from '../verify/inline/live-tenancy-baseline-helpers.ts'
@@ -41,6 +50,9 @@ import type { PersonaObjectLedger } from './persona-object-ledger.ts'
 import { runProposerSandboxed, type HelperFaultEvent } from './proposer-sandbox.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import { executeGrepSource, executeReadSource } from './source-tools.ts'
+import {
+  invalidateWorldSeedCache, readWorldSeedCache, renderWorldSeedHints, worldSeedTopologyOf, writeWorldSeedCache, WorldSeedSecretError, type WorldSeedCacheKeyInput,
+} from './world-seed-cache.ts'
 
 /**
  * Session ceiling: one clean setup session, never an open-ended exploration loop. C3-P1 S1: the former 6-turn micro-cap
@@ -80,6 +92,8 @@ export interface FlashWorldSeederDeps {
   readonly timeoutMs?: number
   /** Chaos / env resolution for the sandbox (defaults to `process.env`). */
   readonly env?: Readonly<Record<string, string | undefined>>
+  /** C3-S3 world-seed cache; `null` forces off, omitted => `KOVO_WORLD_SEED_CACHE_DIR` + `repoDir` HEAD SHA, else off. */
+  readonly worldSeedCache?: { readonly dir: string; readonly appGitSha: string; readonly ttlMs?: number } | null
 }
 export interface FlashWorldSeederInput extends FlashWorldSeederDeps {
   readonly transport: WorldSetupTransport
@@ -105,6 +119,15 @@ export interface FlashWorldSeedResult {
   readonly setupExchanges: readonly WorldSetupExchange[]
   readonly stopReason: string | null
   readonly fault: HelperFaultEvent | null
+  /** C3-S3 cache outcome (absent => never resolved, e.g. a harvest snapshot taken inside the session). */
+  readonly worldSeedCache?: FlashWorldSeedCacheOutcome
+}
+/** Structured, secret-free world-seed cache telemetry (`reason` is a fixed code, never a path or message). */
+export interface FlashWorldSeedCacheOutcome {
+  readonly status: 'off' | 'hit' | 'miss' | 'error'
+  readonly reason?: string
+  readonly hintLines: number
+  readonly write?: 'written' | 'skipped_unproductive' | 'rejected_secret' | 'failed' | 'invalidated'
 }
 
 interface SeederExchange {
@@ -209,7 +232,7 @@ function renderSystemPrompt(): string {
   ].join('\n')
 }
 
-function renderBrief(input: FlashWorldSeederInput, origins: readonly string[]): string {
+function renderBrief(input: FlashWorldSeederInput, origins: readonly string[], cacheHints: readonly string[] = []): string {
   const personas = input.principals.map(p => `- ${p.id} role=${p.role} runTenant=${p.tenantId} tier=${p.privilegeTier}`)
   const missing = (input.missingTenantPrincipalIds ?? []).filter(Boolean)
   const routeLines: string[] = []
@@ -225,6 +248,7 @@ function renderBrief(input: FlashWorldSeederInput, origins: readonly string[]): 
     ...(missing.length ? [`Rail 1 could not attest an app tenant id for: ${missing.join(', ')}.`] : []),
     ...(input.repoDir ? [] : ['No source repository is mounted: read_source/grep_source are unavailable; rely on the route directory.']),
     ...(routeLines.length ? ['Known routes:', ...routeLines] : []),
+    ...(cacheHints.length ? ['Cached world topology from a prior run of this exact app revision (hints only; the host re-attests everything):', ...cacheHints] : []),
   ].join('\n')
 }
 
@@ -245,8 +269,11 @@ class FlashSeederSession {
   turnsUsed = 0
   stopReason: string | null = null
 
-  constructor(input: FlashWorldSeederInput) {
+  private readonly cacheHints: readonly string[]
+
+  constructor(input: FlashWorldSeederInput, cacheHints: readonly string[] = []) {
     this.input = input
+    this.cacheHints = cacheHints
     this.origins = [...new Set(input.allowedOrigins.map(o => canonicalOrigin(o)).filter((o): o is string => o !== null))]
     this.principals = new Map(input.principals.filter(p => p.privilegeTier !== 'anon').map(p => [p.id, p]))
   }
@@ -264,7 +291,7 @@ class FlashSeederSession {
     const asset = seederAsset(this.origins, [...this.principals.values()], this.input.routes ?? [])
     const messages: ContextMessage[] = [
       { role: 'system', content: renderSystemPrompt() },
-      { role: 'user', content: renderBrief(this.input, this.origins) },
+      { role: 'user', content: renderBrief(this.input, this.origins, this.cacheHints) },
     ]
     let callSeq = 0, stallTurns = 0
     try {
@@ -547,7 +574,13 @@ function entityOf(claimed: string, pathAndQuery: string): string {
  * `precondition_unsynthesizable` diagnostic, plus whatever the host could still attest from exchanges already recorded.
  */
 export async function runFlashWorldSeeder(input: FlashWorldSeederInput): Promise<FlashWorldSeedResult> {
-  const session = new FlashSeederSession(input)
+  const cache = await openWorldSeedCache(input)
+  const result = await runFlashSeederSession(input, cache.hints)
+  return { ...result, worldSeedCache: await settleWorldSeedCache(input, cache, result) }
+}
+
+async function runFlashSeederSession(input: FlashWorldSeederInput, cacheHints: readonly string[]): Promise<FlashWorldSeedResult> {
+  const session = new FlashSeederSession(input, cacheHints)
   const sandboxed = await runProposerSandboxed<FlashWorldSeedResult>({
     proposer: 'world-builder', opKey: SEEDER_OP_KEY, stage: 'flash_world_seed',
     fn: async signal => { await session.converse(signal); return session.harvest('seeded', null) },
@@ -563,6 +596,74 @@ export async function runFlashWorldSeeder(input: FlashWorldSeederInput): Promise
     { code: 'precondition_unsynthesizable', kind: 'persona', precondition: `flash_world_seeder:${sandboxed.fault.reasonCode}`, reasonCode: 'seeder_fault' },
   ]
   return { ...partial, status: 'degraded', diagnostics, fault: sandboxed.fault }
+}
+
+// ---- C3-S3 world-seed cache seam (opt-in; every failure degrades to a structured outcome, never blocks the scan) -----
+
+const WORLD_SEED_CACHE_DIR_ENV = 'KOVO_WORLD_SEED_CACHE_DIR'
+const GIT_SHA_TIMEOUT_MS = 5_000
+const execFileAsync = promisify(execFile)
+
+interface OpenedWorldSeedCache {
+  readonly dir: string | null; readonly key: WorldSeedCacheKeyInput | null; readonly ttlMs?: number
+  readonly hints: readonly string[]; readonly outcome: FlashWorldSeedCacheOutcome
+}
+
+/** White-box app revision: `git rev-parse HEAD` in `repoDir` (read-only; `null` when not a git checkout). */
+async function repoHeadSha(repoDir: string): Promise<string | null> {
+  try {
+    const { stdout } = await execFileAsync('git', ['-c', `safe.directory=${repoDir}`, '-C', repoDir, 'rev-parse', 'HEAD'], { timeout: GIT_SHA_TIMEOUT_MS, encoding: 'utf8' })
+    const sha = stdout.trim().toLowerCase()
+    return /^[0-9a-f]{40,64}$/.test(sha) ? sha : null
+  } catch (err) {
+    if (err instanceof Error) return null // not a git checkout / git missing / timeout: cache stays off with a typed reason
+    throw err
+  }
+}
+
+async function openWorldSeedCache(input: FlashWorldSeederInput): Promise<OpenedWorldSeedCache> {
+  const off = (reason: string): OpenedWorldSeedCache => ({ dir: null, key: null, hints: [], outcome: { status: 'off', reason, hintLines: 0 } })
+  if (input.worldSeedCache === null) return off('disabled')
+  const envDir = (input.env ?? process.env)[WORLD_SEED_CACHE_DIR_ENV]?.trim() ?? ''
+  const dir = input.worldSeedCache?.dir ?? envDir
+  if (!dir) return off('not_configured')
+  const appGitSha = input.worldSeedCache?.appGitSha ?? (input.repoDir ? await repoHeadSha(input.repoDir) : null)
+  if (!appGitSha) return off('no_app_git_sha')
+  const origins = [...new Set(input.allowedOrigins.map(o => canonicalOrigin(o)).filter((o): o is string => o !== null))].sort()
+  const roles = input.principals.filter(p => p.privilegeTier !== 'anon').map(p => p.role)
+  if (origins.length === 0 || roles.length === 0) return off('no_world_identity')
+  const key: WorldSeedCacheKeyInput = { appGitSha, personaRoles: roles, origin: origins[0]! }
+  const ttl = input.worldSeedCache?.ttlMs !== undefined ? { ttlMs: input.worldSeedCache.ttlMs } : {}
+  try {
+    const read = await readWorldSeedCache(dir, key)
+    if (read.status === 'miss') return { dir, key, ...ttl, hints: [], outcome: { status: 'miss', reason: read.reason, hintLines: 0 } }
+    const hints = renderWorldSeedHints(read.artifact.world, origins)
+    return { dir, key, ...ttl, hints, outcome: { status: 'hit', ...(hints.length ? {} : { reason: 'origin_set_mismatch' }), hintLines: hints.length } }
+  } catch (err) {
+    if (!(err instanceof Error)) throw err
+    return { ...off('read_failed'), outcome: { status: 'error', reason: 'read_failed', hintLines: 0 } }
+  }
+}
+
+/** Write back a productive seed; invalidate a hit whose hints did not lead to a productive session (stale world). */
+async function settleWorldSeedCache(input: FlashWorldSeederInput, cache: OpenedWorldSeedCache, r: FlashWorldSeedResult): Promise<FlashWorldSeedCacheOutcome> {
+  if (!cache.dir || !cache.key) return cache.outcome
+  const topology = r.status === 'seeded' ? worldSeedTopologyOf({
+    origins: input.allowedOrigins.map(o => canonicalOrigin(o)).filter((o): o is string => o !== null), principals: input.principals,
+    setupExchanges: r.setupExchanges, appTenants: r.appTenants, canaryNodes: r.canaryNodes,
+  }) : null
+  try {
+    if (topology) {
+      await writeWorldSeedCache(cache.dir, { ...cache.key, world: topology }, cache.ttlMs !== undefined ? { ttlMs: cache.ttlMs } : {})
+      return { ...cache.outcome, write: 'written' }
+    }
+    if (cache.outcome.status === 'hit') { await invalidateWorldSeedCache(cache.dir, cache.key); return { ...cache.outcome, write: 'invalidated' } }
+    return { ...cache.outcome, write: 'skipped_unproductive' }
+  } catch (err) {
+    if (err instanceof WorldSeedSecretError) return { ...cache.outcome, write: 'rejected_secret' }
+    if (!(err instanceof Error)) throw err
+    return { ...cache.outcome, write: 'failed' }
+  }
 }
 
 /** Mutable runtime persona grant view (`ResolvedPersona` on the live broker grant) whose `tenantRef` feeds the adjudicators' fact log. */

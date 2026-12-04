@@ -16,9 +16,9 @@
  *     fixture luck in a single mint (fresh entity, fresh canary), which is the exact failure class
  *     that produced stale canary / stale id false positives.
  *   - The pass-2 canary is minted independently, so any pass-1 canary surfacing in pass-2 traffic
- *     (request OR response) is a hard `stale_pass1_canary` reject, never a "still confirmed".
+ *     (request OR response) is a hard `stale_pass1_canary` reject, never a "still reproduced".
  *
- * Strict `0`-FP adjudication (every branch fails closed to `confirmed: false`):
+ * Strict `0`-FP screen (every branch fails closed to `reproduced: false`):
  *   - the victim's own readback must show the victim's canary (a real, bound entity);
  *   - the attacker probe must return 2xx AND the victim's canary (a genuine cross-boundary read);
  *   - an anonymous control must NOT be 2xx-with-data parity (that is a public resource, not a
@@ -26,6 +26,9 @@
  *   - `text/html` SPA catchalls are rejected even when they echo the canary;
  *   - clean twins returning `401` / `403` / `404`, empty data, or a non-reproducing pass 2 reject;
  *   - pass 2 must mint a DIFFERENT entity id and observe the FRESH canary with zero pass-1 bleed.
+ *
+ * The outcome is an advisory {@link ProbeBoundaryScreen}, never a finding confirmation: live callers run it through
+ * `probeBoundaryOverSender` (the choreography seam's broker sender) and hand the recorded exchanges to the kernel.
  *
  * This module is pure orchestration over an injected {@link ProbeBoundaryTransport}: it performs no
  * network I/O, reads no environment, and keeps no module-level mutable state, so it is safe to run
@@ -63,7 +66,7 @@ export interface ProbeBoundaryRequestTemplate {
   readonly body?: string
 }
 
-/** Structural view of a cached world seed (kept local: `verify` must not import `orchestration`). */
+/** Structural view of a cached world seed (kept local: `verify` must not import `engine`). */
 export interface ProbeBoundaryWorldSeed {
   readonly world: Readonly<Record<string, unknown>>
 }
@@ -156,8 +159,12 @@ export interface ProbeBoundaryPassSummary {
   readonly steps: readonly ProbeBoundaryStepSummary[]
 }
 
-export interface ProbeBoundaryVerdict {
-  readonly confirmed: boolean
+/**
+ * Advisory two-pass reproduction screen. NOT a finding verdict: the confirmation kernel adjudicates the host-recorded
+ * exchanges (`probeBoundaryOverSender` returns their ids); `reproduced` only says the hypothesis survived both passes.
+ */
+export interface ProbeBoundaryScreen {
+  readonly reproduced: boolean
   readonly dialect: ProbeBoundaryDialect
   readonly reason: ProbeBoundaryRejectReason | null
   readonly rejectedAt: 1 | 2 | null
@@ -609,9 +616,9 @@ function summarize(step: ProbeBoundaryStepName, exchange: Exchange, canary: stri
 
 function reject(
   dialect: ProbeBoundaryDialect, state: BoundaryState, reason: ProbeBoundaryRejectReason, rejectedAt: 1 | 2,
-): ProbeBoundaryVerdict {
+): ProbeBoundaryScreen {
   return {
-    confirmed: false, dialect, reason, rejectedAt, pass1: state.pass1, pass2: state.pass2, exchangeCount: state.exchangeCount,
+    reproduced: false, dialect, reason, rejectedAt, pass1: state.pass1, pass2: state.pass2, exchangeCount: state.exchangeCount,
   }
 }
 
@@ -633,7 +640,7 @@ async function send(
   return exchange
 }
 
-async function runBoundary(spec: ResolvedSpec, transport: ProbeBoundaryTransport): Promise<ProbeBoundaryVerdict> {
+async function runBoundary(spec: ResolvedSpec, transport: ProbeBoundaryTransport): Promise<ProbeBoundaryScreen> {
   const state: BoundaryState = { pass1: { pass: 1, entityIdExtracted: false, steps: [] }, pass2: null, exchangeCount: 0 }
   const canary1 = spec.mintCanary()
   if (!CANARY_RE.test(canary1)) throw new ProbeBoundaryConfigError('probe boundary mintCanary must return kovo_tc_<32 hex>')
@@ -696,7 +703,7 @@ async function runBoundary(spec: ResolvedSpec, transport: ProbeBoundaryTransport
     return reject(spec.dialect, state, 'victim_readback_missing', 2)
   }
 
-  return { confirmed: true, dialect: spec.dialect, reason: null, rejectedAt: null, pass1: state.pass1, pass2: state.pass2, exchangeCount: state.exchangeCount }
+  return { reproduced: true, dialect: spec.dialect, reason: null, rejectedAt: null, pass1: state.pass1, pass2: state.pass2, exchangeCount: state.exchangeCount }
 }
 
 function wireUsesEntityId(request: ProbeBoundaryWireRequest, entityId: string): boolean {
@@ -708,9 +715,9 @@ function wireUsesEntityId(request: ProbeBoundaryWireRequest, entityId: string): 
 /**
  * Execute the 1-call declarative boundary hypothesis. Throws {@link ProbeBoundaryConfigError} for a
  * malformed spec / transport contract; every runtime condition (including a transport failure) is a
- * `confirmed: false` verdict, never an exception and never a partial confirmation.
+ * `reproduced: false` screen, never an exception and never a partial reproduction.
  */
-export async function probeBoundary(spec: ProbeBoundarySpec, transport: ProbeBoundaryTransport): Promise<ProbeBoundaryVerdict> {
+export async function probeBoundary(spec: ProbeBoundarySpec, transport: ProbeBoundaryTransport): Promise<ProbeBoundaryScreen> {
   const resolved = resolveSpec(spec)
   const emptyPass1: ProbeBoundaryPassSummary = { pass: 1, entityIdExtracted: false, steps: [] }
   try {
@@ -718,8 +725,58 @@ export async function probeBoundary(spec: ProbeBoundarySpec, transport: ProbeBou
   } catch (err) {
     if (err instanceof ProbeBoundaryConfigError) throw err
     return {
-      confirmed: false, dialect: resolved.dialect, reason: 'transport_error', rejectedAt: null,
+      reproduced: false, dialect: resolved.dialect, reason: 'transport_error', rejectedAt: null,
       pass1: emptyPass1, pass2: null, exchangeCount: 0,
     }
   }
+}
+
+// ---- host-brokered sender adapter (live choreography seam) ----------------------------------------------------------
+
+/** Arm role the host fact log records for each macro step (structural copy of `ExperimentArmRole` members). */
+const STEP_ARM_ROLE = {
+  victim_mint: 'victim_setup', attacker_probe: 'probe', anon_control: 'anon_control', victim_readback: 'before_readback',
+} as const satisfies Readonly<Record<ProbeBoundaryStepName, string>>
+
+/** Structural view of the choreography seam's broker-backed persona sender (`ChoreographSendAsPersona`). */
+export type ProbeBoundaryPersonaSender = (persona: string, req: {
+  readonly role: (typeof STEP_ARM_ROLE)[ProbeBoundaryStepName]; readonly origin: string; readonly method: string; readonly path: string
+  readonly headers?: Readonly<Record<string, string>>; readonly body?: string
+}) => Promise<{ readonly exchangeId: string; readonly status: number; readonly headers?: Readonly<Record<string, string>>; readonly body?: string; readonly json?: unknown }>
+
+export interface ProbeBoundaryOverSenderResult {
+  readonly screen: ProbeBoundaryScreen
+  /** Host-recorded exchange ids in send order: the kernel adjudicator, not this screen, is the confirmation authority. */
+  readonly exchanges: ReadonlyArray<{ readonly pass: 1 | 2; readonly step: ProbeBoundaryStepName; readonly exchangeId: string }>
+}
+
+/**
+ * Run {@link probeBoundary} over the live host-brokered persona sender, so every macro step is a broker-recorded,
+ * persona-injected exchange (no side channel). `isFatal` errors (run stop / budget / abort) are re-thrown after the
+ * macro settles instead of being folded into a `transport_error` screen; every other send failure stays a reject.
+ */
+export async function probeBoundaryOverSender(
+  spec: ProbeBoundarySpec, send: ProbeBoundaryPersonaSender, isFatal: (err: unknown) => boolean,
+): Promise<ProbeBoundaryOverSenderResult> {
+  const exchanges: Array<ProbeBoundaryOverSenderResult['exchanges'][number]> = []
+  let fatal: { readonly err: unknown } | null = null
+  const screen = await probeBoundary(spec, {
+    async exchange(request) {
+      const url = new URL(request.url)
+      try {
+        const res = await send(request.persona, {
+          role: STEP_ARM_ROLE[request.step], origin: url.origin, method: request.method, path: `${url.pathname}${url.search}`,
+          headers: request.headers, ...(request.body !== undefined ? { body: request.body } : {}),
+        })
+        exchanges.push({ pass: request.pass, step: request.step, exchangeId: res.exchangeId })
+        const body = res.body ?? (res.json !== undefined ? JSON.stringify(res.json) : undefined)
+        return { status: res.status, ...(res.headers ? { headers: res.headers } : {}), ...(body !== undefined ? { body } : {}) }
+      } catch (err) {
+        if (isFatal(err)) fatal = { err }
+        throw err
+      }
+    },
+  })
+  if (fatal) throw (fatal as { readonly err: unknown }).err
+  return { screen, exchanges }
 }

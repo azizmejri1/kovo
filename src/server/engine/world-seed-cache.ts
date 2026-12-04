@@ -311,3 +311,67 @@ export async function invalidateWorldSeedCache(
   await Promise.all(victims.map((n) => rm(join(cacheDir, n), { force: true })))
   return victims.length
 }
+
+// ---- Stage 0.5 seeder topology (non-secret SHAPE knowledge only; never instance ids, canaries, or credentials) -----
+
+/** Structural view of a harvested Flash seed (kept structural so this module stays free of seeder imports). */
+export interface WorldSeedTopologyInput {
+  readonly origins: readonly string[]
+  readonly principals: ReadonlyArray<{ readonly id: string; readonly role: string }>
+  readonly setupExchanges: ReadonlyArray<{ readonly exchangeId: string; readonly method: string; readonly pathTemplate: string }>
+  readonly appTenants: ReadonlyArray<{ readonly principalId: string; readonly field?: string; readonly exchangeId: string }>
+  readonly canaryNodes: ReadonlyArray<{ readonly entity: string; readonly createdExchangeId: string; readonly attestExchangeId: string }>
+}
+
+/** Bounded hint list (prompt-size guard on cached topology, never a work cap). */
+const MAX_TOPOLOGY_HINTS = 16
+const HINT_ROUTE_RE = /^(?:GET|POST|PUT|PATCH|DELETE) \/[A-Za-z0-9_.~:@{}/$,;=+-]{0,200}$/
+const HINT_LABEL_RE = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/
+
+const sortedOrigins = (origins: readonly string[]): string[] => [...new Set(origins.map(normalizeWorldSeedOrigin))].sort()
+
+/**
+ * Reduce a harvested seed to reusable topology: which route + response field carried each persona role's app tenant id,
+ * and which create / readback routes produced each attested victim entity. Instance values (tenant ids, entity ids,
+ * canaries, credentials) are deliberately dropped: the next run re-mints and re-attests them against its own exchanges.
+ */
+export function worldSeedTopologyOf(input: WorldSeedTopologyInput): { [key: string]: WorldSeedJson } | null {
+  const routeOf = new Map(input.setupExchanges.map(e => [e.exchangeId, `${e.method.toUpperCase()} ${e.pathTemplate}`]))
+  const roleOf = new Map(input.principals.map(p => [p.id, p.role]))
+  const tenantFields: WorldSeedJson[] = [], entities: WorldSeedJson[] = [], seen = new Set<string>()
+  for (const t of input.appTenants) {
+    const role = roleOf.get(t.principalId) ?? '', field = t.field ?? '', route = routeOf.get(t.exchangeId) ?? ''
+    const sig = `t|${role}|${field}|${route}`
+    if (tenantFields.length >= MAX_TOPOLOGY_HINTS || seen.has(sig) || !HINT_LABEL_RE.test(role) || !HINT_LABEL_RE.test(field) || !HINT_ROUTE_RE.test(route)) continue
+    seen.add(sig); tenantFields.push({ role, field, route })
+  }
+  for (const n of input.canaryNodes) {
+    const create = routeOf.get(n.createdExchangeId) ?? '', readback = routeOf.get(n.attestExchangeId) ?? ''
+    const sig = `e|${n.entity}|${create}|${readback}`
+    if (entities.length >= MAX_TOPOLOGY_HINTS || seen.has(sig) || !HINT_LABEL_RE.test(n.entity) || !HINT_ROUTE_RE.test(create) || !HINT_ROUTE_RE.test(readback)) continue
+    seen.add(sig); entities.push({ entity: n.entity, create, readback })
+  }
+  if (tenantFields.length + entities.length === 0) return null
+  return { origins: sortedOrigins(input.origins), tenantFields, entities }
+}
+
+/**
+ * Render cached topology as seeder prompt hints. Fail-closed: a world recorded for a different origin set renders
+ * nothing, and every rendered value must re-pass the route / label shape allowlists (a hand-edited cache file can
+ * never inject free text into the prompt).
+ */
+export function renderWorldSeedHints(world: { readonly [key: string]: WorldSeedJson }, origins: readonly string[]): string[] {
+  const cachedOrigins = Array.isArray(world.origins) ? world.origins.filter((o): o is string => typeof o === 'string') : []
+  if (cachedOrigins.join(' ') !== sortedOrigins(origins).join(' ')) return []
+  const rows = (v: WorldSeedJson | undefined): Array<Record<string, WorldSeedJson>> =>
+    (Array.isArray(v) ? v : []).filter((r): r is Record<string, WorldSeedJson> => r !== null && typeof r === 'object' && !Array.isArray(r)).slice(0, MAX_TOPOLOGY_HINTS)
+  const s = (v: WorldSeedJson | undefined): string => (typeof v === 'string' ? v : '')
+  const lines: string[] = []
+  for (const r of rows(world.tenantFields)) {
+    if (HINT_LABEL_RE.test(s(r.role)) && HINT_LABEL_RE.test(s(r.field)) && HINT_ROUTE_RE.test(s(r.route))) lines.push(`- role ${s(r.role)}: app tenant id in field "${s(r.field)}" of ${s(r.route)}`)
+  }
+  for (const r of rows(world.entities)) {
+    if (HINT_LABEL_RE.test(s(r.entity)) && HINT_ROUTE_RE.test(s(r.create)) && HINT_ROUTE_RE.test(s(r.readback))) lines.push(`- entity ${s(r.entity)}: create via ${s(r.create)}, read back via ${s(r.readback)}`)
+  }
+  return lines
+}
