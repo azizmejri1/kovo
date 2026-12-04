@@ -117,7 +117,8 @@ function valueMatchesId(node: unknown, id: string, d = 0): boolean {
   if (!node || typeof node !== 'object') return false
   return (Array.isArray(node) ? node : Object.values(node as Record<string, unknown>)).some(x => valueMatchesId(x, id, d + 1))
 }
-export function targetsExactObject(ex: TenancyCanaryExchange, id: string, fact?: FactExchange): boolean {
+export function targetsExactObject(ex: TenancyCanaryExchange, id: string, fact?: FactExchange, strict = false): boolean {
+  if (strict && ex.path.includes('#')) return false
   const [pathPart = '', qPart = ''] = (ex.path.split('#')[0] ?? '').split('?', 2)
   if (pathPart.split('/').includes(id)) return true
   if (qPart) {
@@ -449,7 +450,7 @@ export function evaluateSecondaryFkWrite(
     }
     const bound = findObjectById(afterData, victimFkId) !== null
       ? (victimParentContainsCanary(afterData, victimFkId, mutationCanary) || objectBoundRelationAttach(afterData, fkField, victimFkId, mutationCanary))
-      : (targetsExactObject(before, victimFkId, beforeFact) && targetsExactObject(after, victimFkId, afterFact)
+      : (targetsExactObject(before, victimFkId, beforeFact, true) && targetsExactObject(after, victimFkId, afterFact, true)
         && subtreeNonSkippedCanary(afterData, mutationCanary))
     if (!bound) return fail('secondary_fk_not_persisted_in_object', 'victim afterRead unbound', { ...ev, antiReflectionPassed: true })
   } else if (!objectBoundRelationAttach(afterData, fkField, victimFkId, mutationCanary)) {

@@ -424,7 +424,7 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
   }
   const victimId = isBaseline ? input.victimCanary : innermostCanaryObjectId(stripErrorSubtrees(anchorFact.responseJson), input.victimCanary)
   if (!victimId) return fail('victim_object_binding_missing', 'anchor lacks object id', evRefl)
-  if (!targetsExactObject(probe, victimId, probeFact)) return fail('probe_target_object_mismatch', 'probe target mismatch', evRefl)
+  if (!targetsExactObject(probe, victimId, probeFact, true)) return fail('probe_target_object_mismatch', 'probe target mismatch', evRefl)
   if (isBaseline) {
     if (isShareOrGrantFact(probeFact, false, true)) return fail('victim_anchor_public_or_shared', 'probed object is public/shared', ev)
     const attPool = [...(input.attackerBaselineExchange ? [input.attackerBaselineExchange] : []), ...(input.controlExchanges ?? []), ...input.transcript]
