@@ -20,6 +20,9 @@ import { dirname, join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { augmentCompositeReceiptWithAutoDag } from '../src/server/composite-autodag.ts'
+import { buildEvidenceFactGraph } from '../src/server/kernel/fact-graph/builder.ts'
+import type { RawFactExchangeInput } from '../src/server/kernel/fact-graph/types.ts'
+import { evaluateFieldScopeRls } from '../src/server/kernel/oracles/field-scope-rls.ts'
 import { evaluateIntraTenantRbac, type IntraTenantRbacExchange, type IntraTenantRbacInput, type IntraTenantRolePremise } from '../src/server/kernel/oracles/intra-tenant-rbac.ts'
 import { evaluateTenancyCanary, type TenancyCanaryExchange, type TenancyCanaryInput } from '../src/server/kernel/oracles/tenancy-canary.ts'
 import { decodeProtocolRequest } from '../src/server/protocol/operation-ir.ts'
@@ -671,6 +674,57 @@ function intraRbacVerdict(c: Case): Verdict & { rejectedBy?: string } {
   return { confirmed: res.confirmed, signature: res.confirmed ? 'confirmed' : `intra_tenant_rbac_bfla/${res.rejectedBy ?? '-'}`, reason: res.reason, rejectedBy: res.rejectedBy ?? undefined }
 }
 
+// ============================================================================
+// v11-M4b K2a specialized pin: field-scope differential mask (`field_scope_rls`)
+//
+// The corpus case records the mint, the privileged canonical read, the masked p_low canonical replays and
+// the p_low witness. The pin names the host-ledger mint exchange and the claimed (objectId, fieldPath);
+// every exchange fed to `buildEvidenceFactGraph` is the recorded corpus exchange.
+// ============================================================================
+const FIELD_SCOPE_CASE_RE = /^v11-k2a-field-scope-/
+interface FieldScopePin {
+  canary: string; objectId: string; fieldPath: string; mint: string; privileged: string; witness: string
+}
+const FIELD_SCOPE_PINS: Readonly<Record<string, FieldScopePin>> = {
+  'v11-k2a-field-scope-nested-alias-tp': {
+    canary: 'kovo_k2a_4b7e2a9c1d5f8e30a6', objectId: 'emp-42', fieldPath: 'salary', mint: 'mint', privileged: 'priv', witness: 'witness',
+  },
+  'v11-k2a-field-scope-typename-mismatch-fp': {
+    canary: 'kovo_k2a_4b7e2a9c1d5f8e30a6', objectId: 'emp-42', fieldPath: 'salary', mint: 'mint', privileged: 'priv', witness: 'witness',
+  },
+  'k2a-field-scope-rls-anon-veto-fp': {
+    canary: 'kovo_k2a_4b7e2a9c1d5f8e30a6', objectId: 'emp-42', fieldPath: 'salary', mint: 'mint', privileged: 'priv', witness: 'witness',
+  },
+}
+
+function fieldScopeVerdict(c: Case): Verdict & { rejectedBy?: string } {
+  const cfg = FIELD_SCOPE_PINS[c.id]!
+  const exchanges: RawFactExchangeInput[] = c.exchanges.map((ex, idx) => {
+    const p = ex.persona ? c.personas.find(x => x.handle === ex.persona) : undefined
+    const json = exchangeBodyJson(ex)
+    return {
+      exchangeId: ex.id, seq: idx + 1, origin: ORIGIN, method: ex.method, pathAndQuery: ex.pathAndQuery,
+      actorPersona: p?.handle ?? null, tenant: p?.tenant ?? null, role: p?.role ?? null, status: ex.status,
+      requestHeaders: { ...(p ? { [p.headerName]: p.headerValue } : {}), ...(ex.requestHeaders ?? {}) },
+      ...(ex.requestJson !== undefined ? { requestBody: JSON.stringify(ex.requestJson), requestJson: ex.requestJson } : {}),
+      responseHeaders: ex.responseHeaders, responseBody: ex.body, ...(json !== undefined ? { responseJson: json } : {}),
+    }
+  })
+  const mintEx = exchanges.find(ex => ex.exchangeId === cfg.mint)
+  const graph = buildEvidenceFactGraph({
+    exchanges,
+    mintedCanaries: [{
+      value: cfg.canary, tenant: mintEx?.tenant ?? null, persona: mintEx?.actorPersona ?? null,
+      mintExchangeId: cfg.mint, mintSeq: mintEx?.seq ?? null, objectId: cfg.objectId,
+    }],
+  })
+  const res = evaluateFieldScopeRls({
+    graph,
+    claim: { canary: cfg.canary, objectId: cfg.objectId, fieldPath: cfg.fieldPath, privilegedExchangeId: cfg.privileged, witnessExchangeId: cfg.witness },
+  })
+  return { confirmed: res.confirmed, signature: res.confirmed ? 'confirmed' : `field_scope_rls/${res.rejectedBy ?? '-'}`, reason: res.reason, rejectedBy: res.rejectedBy ?? undefined }
+}
+
 function proofReceiptVerdict(c: Case): Verdict {
   const pr = c.proofReceipt!
   const byHandle = new Map(c.personas.map(p => [p.handle, p]))
@@ -704,10 +758,12 @@ function proofReceiptVerdict(c: Case): Verdict {
 
 const isTenancyCase = (id: string): boolean => TENANCY_CASE_RE.test(id) || id in TENANCY_PINS
 const isIntraRbacCase = (id: string): boolean => INTRA_RBAC_CASE_RE.test(id) || id in INTRA_RBAC_PINS
+const isFieldScopeCase = (id: string): boolean => FIELD_SCOPE_CASE_RE.test(id) || id in FIELD_SCOPE_PINS
 
 function caseVerdict(c: Case): Verdict & { failedStage?: string; rejectedBy?: string } {
   if (isTenancyCase(c.id)) return tenancyVerdict(c)
   if (isIntraRbacCase(c.id)) return intraRbacVerdict(c)
+  if (isFieldScopeCase(c.id)) return fieldScopeVerdict(c)
   if (c.paths.composite) return compositeVerdict(c)
   if (c.paths.evaluateClaims) return claimsVerdict(c, c.claims)
   return proofReceiptVerdict(c)
@@ -715,7 +771,7 @@ function caseVerdict(c: Case): Verdict & { failedStage?: string; rejectedBy?: st
 
 const isPinnable = (c: Case): boolean =>
   c.side !== 'retest' && Boolean(c.paths.composite || c.paths.evaluateClaims || (c.paths.proofReceipt && c.proofReceipt))
-    || isTenancyCase(c.id) || isIntraRbacCase(c.id)
+    || isTenancyCase(c.id) || isIntraRbacCase(c.id) || isFieldScopeCase(c.id)
 
 /**
  * Stage/rejecter signature per FP case: `<failedStage>/<rejectedBy|->` for composite receipts, `claims/<failing kinds>` for
@@ -881,6 +937,10 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     v10-kern-cap-unlock-401-credential-mismatch-fp`,
   'proof_receipt/auth_bypass': `
     mk-c4a-auth-bypass-404-control-fp`,
+  'field_scope_rls/anon_public_veto': `
+    k2a-field-scope-rls-anon-veto-fp`,
+  'field_scope_rls/witness_no_canary': `
+    v11-k2a-field-scope-typename-mismatch-fp`,
 }
 
 function pinnedSignatures(): Map<string, string> {
