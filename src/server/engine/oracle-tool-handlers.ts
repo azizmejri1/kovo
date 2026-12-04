@@ -20,7 +20,8 @@ import { BudgetExceededError } from '../runtime/llm/provider.ts'
 import type { WorkerBackend } from '../runtime/sandbox/worker-backend.ts'
 import type { ReplayProofReceiptRow } from '../storage/schema.ts'
 import type { AgentScriptProofRecord, Assignment, Run } from '../store.ts'
-import { executeExperimentPlan, type ExperimentPlan, type MissingFactSlot, type TranscriptAdjudicationOutcome } from '../verify/adjudicator/transcript-adjudicator.ts'
+import { adjudicateTranscript, executeExperimentPlan, type ExperimentPlan, type MissingFactSlot, type TranscriptAdjudicationOutcome, type V11OracleClaim } from '../verify/adjudicator/transcript-adjudicator.ts'
+import type { RecordedRequestExchange } from '../trace-proof-compiler.ts'
 import { adjudicateScriptProofTranscript, scriptAdjudicationRejectCodes, type ScriptProofAdjudication } from '../verify/adjudicator/script-proof-adjudication.ts'
 import { withReproducerPrimitives } from '../verify/script/plain-reproducer-shim.ts'
 import type { CredentialProvenanceStore } from '../core/auth/credential-provenance.ts'
@@ -30,7 +31,7 @@ import { buildCompositeVerifyOptionsFromGrant, runAgentScriptProof, type AgentSc
 import { resolveScopedBrowserDriverForVerify } from '../verify/script/verify-support.ts'
 import type { CrownJewelAsset } from './asset-triage.ts'
 import { createCodeGraphToolSession, type CodeGraphToolAction, type CodeGraphToolSession } from './code-graph-tool.ts'
-import { brokerExchangeRowInput, composeKernelFindingNarrative, kernelFindingVulnClass, kernelReceiptShape, linkReceiptExchangeIds, replayTranscriptExchangesOf } from './finding-narrative.ts'
+import { brokerExchangeRowInput, composeKernelFindingNarrative, kernelFindingVulnClass, kernelReceiptShape, linkReceiptExchangeIds, replayTranscriptExchangesOf, type ReplayTranscriptExchange } from './finding-narrative.ts'
 import type { V9LiveMetrics, V9LiveSeamHost } from './live-adapters.ts'
 import type { InvestigatorAction, Option7ConfirmedFinding } from './option7-coordinator.ts'
 import { validateSynthesizedVerifyScript } from './proof-synthesizer.ts'
@@ -40,65 +41,18 @@ import { v9PersonaAdmitsOrigin, v9PersonaOriginScopesFromGrant } from './verify-
 
 // Retired arbitrary per-run script cap (`VERIFY_SCRIPT_CAP_REACHED`); only operator run budgets + identical-script loop detection apply.
 
-export interface MintCanaryArgs {
-  readonly label?: string
-  readonly purpose?: string
-  readonly origin?: string
-}
-
-export interface MintCanaryOutcome {
-  readonly token: string
-  readonly httpUrl: string
-  readonly url: string
-  readonly dnsHost: string
-  readonly listenerActive: boolean
-  readonly dnsListenerActive: boolean
-  readonly synthetic: boolean
-}
-
-export interface CheckCanaryArgs {
-  readonly token: string
-}
-
+export interface MintCanaryArgs { readonly label?: string; readonly purpose?: string; readonly origin?: string; /** Victim/attacker persona that owns a tenancy `victim_seed` / `attacker_mutation` canary (host ledger owner). */ readonly principalId?: string }
+export interface MintCanaryOutcome { readonly token: string; readonly httpUrl: string; readonly url: string; readonly dnsHost: string; readonly listenerActive: boolean; readonly dnsListenerActive: boolean; readonly synthetic: boolean }
+export interface CheckCanaryArgs { readonly token: string }
 export interface CheckCanaryOutcome {
-  readonly token: string
-  readonly found: boolean
-  readonly hit: boolean
-  readonly triggered: boolean
-  readonly hitCount: number
-  readonly hits: ReadonlyArray<{
-    readonly protocol: 'http' | 'dns'
-    readonly method: string
-    readonly path: string
-    readonly remoteIp: string
-    readonly receivedAt: string
-  }>
+  readonly token: string; readonly found: boolean; readonly hit: boolean; readonly triggered: boolean; readonly hitCount: number
+  readonly hits: ReadonlyArray<{ readonly protocol: 'http' | 'dns'; readonly method: string; readonly path: string; readonly remoteIp: string; readonly receivedAt: string }>
   readonly detail: Record<string, unknown> | null
 }
-
-export interface BrowserVerifyArgs {
-  readonly url?: string
-  readonly origin?: string
-  readonly path?: string
-  readonly principalId?: string
-  readonly waitForSelector?: string
-  readonly expectedSentinel?: string
-  readonly timeoutMs?: number
-}
-
+export interface BrowserVerifyArgs { readonly url?: string; readonly origin?: string; readonly path?: string; readonly principalId?: string; readonly waitForSelector?: string; readonly expectedSentinel?: string; readonly timeoutMs?: number }
 export interface BrowserVerifyOutcome {
-  readonly ok: boolean
-  readonly wireSent: boolean
-  readonly url?: string
-  readonly finalUrl?: string
-  readonly status?: number
-  readonly title?: string
-  readonly executedSentinels?: readonly string[]
-  readonly expectedSentinelMatched?: boolean
-  readonly redirectedOffOrigin?: boolean
-  readonly domPreview?: string
-  readonly errorCode?: string
-  readonly message?: string
+  readonly ok: boolean; readonly wireSent: boolean; readonly url?: string; readonly finalUrl?: string; readonly status?: number; readonly title?: string; readonly executedSentinels?: readonly string[]
+  readonly expectedSentinelMatched?: boolean; readonly redirectedOffOrigin?: boolean; readonly domPreview?: string; readonly errorCode?: string; readonly message?: string
 }
 
 export interface SubmitVerifyScriptArgs {
@@ -172,7 +126,7 @@ const toSingleScriptReceiptRow = (
 function buildScriptProofReplaySpec(input: {
   readonly origin: string; readonly title: string; readonly vulnClass: string; readonly severity: Finding['severity']
   readonly attribution: ReturnType<typeof agentProofAttribution>; readonly story: ReturnType<typeof composeKernelFindingNarrative>
-  readonly method: string; readonly pathAndQuery: string; readonly script: string; readonly scriptSha256: string
+  readonly method: string; readonly pathAndQuery: string; readonly script: string | null; readonly scriptSha256: string
   readonly exchangeIds: readonly string[]; readonly transcriptDigests: readonly string[]; readonly artifactId: string
   readonly transcript: ReturnType<typeof replayTranscriptExchangesOf>; readonly secrets: readonly NamedSecret[]
 }): DeclarativeReplaySpec {
@@ -216,60 +170,61 @@ function buildScriptProofReplaySpec(input: {
     impact: redact(input.story.impact, input.secrets).slice(0, 1200),
     remediation: redact(input.story.remediation, input.secrets).slice(0, 1500),
     recheckInstructions: redact(input.story.recheck, input.secrets).slice(0, 1000),
-    agentScript: {
-      kind: 'agent_script', runtime: 'ts', script: redact(input.script, input.secrets).slice(0, 64 * 1024),
-      scriptSha256: input.scriptSha256, verdict: 'confirmed', vulnClass: input.vulnClass.slice(0, 64),
+    ...(input.script !== null ? { agentScript: { // host-adjudicated claims/experiments have no reproducer: their steps replay the cited host exchanges
+      kind: 'agent_script' as const, runtime: 'ts' as const, script: redact(input.script, input.secrets).slice(0, 64 * 1024),
+      scriptSha256: input.scriptSha256, verdict: 'confirmed' as const, vulnClass: input.vulnClass.slice(0, 64),
       exchangeIds: [...input.exchangeIds].slice(0, 64), transcriptDigests: input.transcriptDigests.slice(0, 4),
       receiptArtifactId: input.artifactId, confirmedAt: Date.now(),
-    },
+    } } : {}),
     steps,
   }
 }
 
 function persistConfirmedScriptProofFinding(input: {
   readonly host: V9LiveSeamHost; readonly run: Run; readonly assignment: Assignment
-  readonly proof: AgentScriptProofResult; readonly script: string; readonly vulnClassHint?: string
+  /** Absent for host-adjudicated `verify_claim` / `run_experiment` verdicts: `adjudicatedReceiptRow` cites already-persisted broker exchanges described by `hostSteps`. */
+  readonly proof?: AgentScriptProofResult; readonly script: string | null; readonly vulnClassHint?: string; readonly hostSteps?: readonly ReplayTranscriptExchange[]
   readonly reason: string; readonly approvedOrigins: readonly string[]; readonly secrets: readonly NamedSecret[]
   readonly adjudicatedReceiptRow?: ReplayProofReceiptRow
 }): { readonly findingId: string; readonly origin: string; readonly method: string; readonly path: string; readonly vulnClass: string } {
   const { host, run, assignment, proof, script, approvedOrigins, secrets } = input
-  const comp = proof.compositeReceipt?.verification.confirmed === true ? proof.compositeReceipt : null
-  const single = proof.receipt?.verification.confirmed === true ? proof.receipt : null
+  const comp = proof?.compositeReceipt?.verification.confirmed === true ? proof.compositeReceipt : null
+  const single = proof?.receipt?.verification.confirmed === true ? proof.receipt : null
   const rawReceiptRow = comp ? serializeCompositeProofReceiptRow(comp, single) : (single ? toSingleScriptReceiptRow(single) : input.adjudicatedReceiptRow!)
-  const transcript = replayTranscriptExchangesOf(proof)
+  const transcript = proof ? replayTranscriptExchangesOf(proof) : [...(input.hostSteps ?? [])]
   const termHop = comp ? (comp.receipt.hops.find(h => h.hopId === comp.receipt.terminalImpact.terminalHopId) ?? comp.receipt.hops[comp.receipt.hops.length - 1]) : null
   const termOrigin = termHop?.target.origin ?? single?.receipt.target.origin ?? input.adjudicatedReceiptRow?.receipt.target.origin ?? transcript.at(-1)?.origin ?? approvedOrigins[0] ?? run.candidates?.[0]?.origin ?? 'http://127.0.0.1'
   const termMethod = termHop?.target.method ?? single?.receipt.target.method ?? input.adjudicatedReceiptRow?.receipt.target.method ?? transcript.at(-1)?.method ?? 'POST'
   const termPath = comp?.verification.terminalEndpoint ?? termHop?.target.pathAndQuery ?? single?.receipt.target.pathAndQuery ?? input.adjudicatedReceiptRow?.receipt.target.pathAndQuery ?? transcript.at(-1)?.pathAndQuery ?? '/'
-  const rawVulnClass = comp?.receipt.terminalVulnClass ?? single?.receipt.vulnClass ?? input.adjudicatedReceiptRow?.receipt.vulnClass ?? input.vulnClassHint?.trim() ?? proof.vulnClass ?? 'broken_access_control'
+  const rawVulnClass = comp?.receipt.terminalVulnClass ?? single?.receipt.vulnClass ?? input.adjudicatedReceiptRow?.receipt.vulnClass ?? input.vulnClassHint?.trim() ?? proof?.vulnClass ?? 'broken_access_control'
   const shape = kernelReceiptShape(rawReceiptRow, transcript.map(ex => ex.personaHandle))
   const vulnClass = kernelFindingVulnClass({ vulnClass: rawVulnClass, hopActors: shape.hopActors, method: termMethod, path: termPath, exchanges: transcript })
   const attribution = agentProofAttribution(vulnClass)
   const findingId = randomUUID()
-  const linked = linkReceiptExchangeIds(rawReceiptRow, transcript, ex =>
+  const linked = linkReceiptExchangeIds(rawReceiptRow, proof ? transcript : [], ex =>
     host.storage.recordExchange({ runId: run.id, assignmentId: assignment.id, scopeRevision: run.scopeRevision, ...brokerExchangeRowInput(ex), secrets }).id,
   )
   const receiptRow = linked.row
-  const exchangeIds = [...new Set([...receiptRow.receipt.exchangeIds.filter(id => linked.persistedIds.includes(id)), ...linked.persistedIds])].slice(0, 16)
+  const exchangeIds = [...new Set([...receiptRow.receipt.exchangeIds.filter(id => !proof || linked.persistedIds.includes(id)), ...linked.persistedIds])].slice(0, 16)
   const story = composeKernelFindingNarrative({ vulnClass, attribution, method: termMethod, path: termPath, ...shape, exchanges: transcript })
   const artifact = host.storage.addArtifact(
     run, assignment, 'replay', `v10 script-verified · ${termMethod.toUpperCase()} ${termPath}`,
     JSON.stringify({ vulnClass, origin: termOrigin, method: termMethod, path: termPath, receipt: receiptRow, exchangeIds, kernelReason: input.reason }, null, 2),
     `v10-script-verify:${findingId}`, secrets,
   )
-  const scriptSha256 = createHash('sha256').update(script).digest('hex')
+  const scriptSha256 = createHash('sha256').update(script ?? `// host adjudicator: ${receiptRow.verification.rule}`).digest('hex')
   const proofRecord: AgentScriptProofRecord = {
     replaySpecId: '', findingId, verdict: 'confirmed', runtime: 'ts', scriptSha256,
     artifactId: artifact.id, receipt: receiptRow, createdAt: Date.now(),
   }
   const origins = [...new Set([termOrigin, ...(comp?.receipt.hops.map(h => h.target.origin).filter(Boolean) ?? [])])]
-  const rawSev = (proof.severity ?? '').trim().toLowerCase()
+  const rawSev = (proof?.severity ?? '').trim().toLowerCase()
   const severity: Finding['severity'] = (findingSeverities as readonly string[]).includes(rawSev)
     ? (rawSev as Finding['severity'])
     : (comp || ['POST', 'PUT', 'PATCH', 'DELETE'].includes(termMethod.toUpperCase()) ? 'high' : 'medium')
   const replaySpec = buildScriptProofReplaySpec({
     origin: termOrigin, title: story.title, vulnClass, severity, attribution, story, method: termMethod,
-    pathAndQuery: termPath, script, scriptSha256, exchangeIds, transcriptDigests: proof.transcriptDigests,
+    pathAndQuery: termPath, script, scriptSha256, exchangeIds, transcriptDigests: proof?.transcriptDigests ?? [],
     artifactId: artifact.id, transcript, secrets,
   })
   const specRow = host.storage.createReplaySpec(run, assignment, findingId, replaySpec, origins, {
@@ -292,15 +247,49 @@ function persistConfirmedScriptProofFinding(input: {
   return { findingId: persisted?.id ?? findingId, origin: termOrigin, method: termMethod.toUpperCase(), path: termPath, vulnClass }
 }
 
-export interface VerifyScriptSubmissionBudget {
-  readonly cap: number
-  readonly used: number
-  readonly remaining: number
-  readonly source: 'operator_run_budget'
-}
+export interface VerifyScriptSubmissionBudget { readonly cap: number; readonly used: number; readonly remaining: number; readonly source: 'operator_run_budget' }
 
+/** One host-adjudicated `verify_claim` / `run_experiment` verdict: enum-safe codes + typed `missingFact`; persisted as a finding when confirmed. */
+export interface HostAdjudicatedToolOutcome {
+  readonly confirmed: boolean; readonly reason: string; readonly oracleId: string; readonly adjudicatorPath: string; readonly vulnClass: string
+  readonly rejectedBy: string | null; readonly missingFact: MissingFactSlot | null; readonly recoveryHint?: string; readonly exchangeIds: readonly string[]
+  readonly replayVerifiedCount?: number; readonly findingId?: string; readonly origin?: string; readonly method?: string; readonly path?: string
+}
+/** `run_experiment` plan: the shared declarative `ExperimentPlan` plus the host-minted canary it exercises (must be an UNBOUND host ledger mint). */
+export type RunExperimentPlan = ExperimentPlan & { readonly canary?: string }
 export type SubmitVerifyScriptHandler = ((args: SubmitVerifyScriptArgs) => Promise<SubmitVerifyScriptOutcome>) & {
   readonly getScriptBudget?: () => VerifyScriptSubmissionBudget
+  /** Host-bound (ledger / role premises / provenance / personas) v11 claim adjudicator over an explicit host-recorded transcript. */
+  readonly adjudicateClaim?: (claim: V11OracleClaim, recorded: readonly RecordedRequestExchange[], vulnClassHint?: string) => Promise<HostAdjudicatedToolOutcome>
+  /** `verify_claim` seam: `adjudicateClaim` bound to the run's LIVE host-recorded transcript by `withRecordedTranscriptAdjudication`. */
+  readonly verifyClaim?: (claim: V11OracleClaim, vulnClassHint?: string) => Promise<HostAdjudicatedToolOutcome>
+}
+
+/** `verify_claim` oracle ids: K1 `tenancy_canary` routes to the direct-oracle `verify_chain` seam; the rest are explicit v11 claims. */
+export const VERIFY_CLAIM_ORACLES = ['tenancy_canary', 'field_scope_rls', 'intra_tenant_rbac_bfla', 'capability_lattice', 'identity_binding', 'anti_abuse_parity'] as const
+export type VerifyClaimOracle = typeof VERIFY_CLAIM_ORACLES[number]
+const V11_CLAIM_REQUIRED_ARGS: Readonly<Record<Exclude<VerifyClaimOracle, 'tenancy_canary'>, readonly string[]>> = {
+  field_scope_rls: ['canary', 'objectId', 'fieldPath', 'privilegedExchangeId', 'witnessExchangeId'], intra_tenant_rbac_bfla: ['probeExchangeId'],
+  capability_lattice: ['probeExchangeId', 'capabilityUnlockBeforeExchangeId', 'capabilityUnlockAfterExchangeId'],
+  identity_binding: ['canary', 'attackerPrincipal', 'victimPrincipal', 'bindingExchangeId', 'selfReadExchangeId'], anti_abuse_parity: ['invalidBurstExchangeIds', 'validControlExchangeId'],
+}
+const RBAC_OPTIONAL_ID_ARGS = ['privilegedControlExchangeId', 'beforeReadExchangeId', 'afterReadExchangeId', 'capabilityUnlockBeforeExchangeId', 'capabilityUnlockAfterExchangeId'] as const
+/** Build a typed v11 claim from flat `verify_claim` args; every cited exchange id is resolved to its host id (unknown ids fail closed, never guessed). */
+export function buildV11ClaimFromArgs(args: Readonly<Record<string, unknown>>, resolveId: (id: string) => string | null): { readonly ok: true; readonly claim: V11OracleClaim } | { readonly ok: false; readonly errorCode: 'INVALID_TOOL_ARGS' | 'UNKNOWN_EXCHANGE_ID'; readonly missing: readonly string[] } {
+  const str = (k: string): string | undefined => { const v = args[k]; return typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined }
+  const list = (k: string): string[] => Array.isArray(args[k]) ? (args[k] as unknown[]).filter((v): v is string => typeof v === 'string' && v.trim().length > 0).map(v => v.trim()) : []
+  const oracle = str('oracle') as Exclude<VerifyClaimOracle, 'tenancy_canary'> | undefined, required = oracle ? V11_CLAIM_REQUIRED_ARGS[oracle] : undefined
+  if (!oracle || !required) return { ok: false, errorCode: 'INVALID_TOOL_ARGS', missing: ['oracle'] }
+  const missing = required.filter(k => (k.endsWith('Ids') ? list(k).length === 0 : str(k) === undefined))
+  if (missing.length > 0) return { ok: false, errorCode: 'INVALID_TOOL_ARGS', missing }
+  const unknown: string[] = [], id = (raw: string): string => { const r = resolveId(raw); if (r === null) unknown.push(raw); return r ?? raw }
+  const one = (k: string): string | undefined => { const raw = str(k); return raw === undefined ? undefined : id(raw) }, ids = (k: string): string[] => list(k).map(id)
+  const opt = (k: string, v: string | readonly string[] | undefined): Record<string, string | readonly string[]> => (v === undefined || (Array.isArray(v) && v.length === 0) ? {} : { [k]: v })
+  const claim: V11OracleClaim = oracle === 'field_scope_rls' ? { oracle, canary: str('canary')!, objectId: str('objectId')!, fieldPath: str('fieldPath')!, privilegedExchangeId: one('privilegedExchangeId')!, witnessExchangeId: one('witnessExchangeId')! }
+    : oracle === 'identity_binding' ? { oracle, canary: str('canary')!, attackerPrincipal: str('attackerPrincipal')!, victimPrincipal: str('victimPrincipal')!, bindingExchangeId: one('bindingExchangeId')!, selfReadExchangeId: one('selfReadExchangeId')!, ...opt('victimIdentifiers', list('victimIdentifiers')) }
+    : oracle === 'anti_abuse_parity' ? { oracle, invalidBurstExchangeIds: ids('invalidBurstExchangeIds'), validControlExchangeId: one('validControlExchangeId')! }
+    : { oracle: 'intra_tenant_rbac', probeExchangeId: one('probeExchangeId')!, ...Object.assign({}, ...RBAC_OPTIONAL_ID_ARGS.map(k => opt(k, one(k)))), ...opt('controlExchangeIds', ids('controlExchangeIds')), ...opt('anonExchangeIds', ids('anonExchangeIds')), ...opt('targetTenant', str('targetTenant')), ...opt('readbackMarker', str('readbackMarker')), ...opt('readbackField', str('readbackField')) }
+  return unknown.length > 0 ? { ok: false, errorCode: 'UNKNOWN_EXCHANGE_ID', missing: [...new Set(unknown)] } : { ok: true, claim }
 }
 
 export interface Option7OracleHandlers {
@@ -309,7 +298,8 @@ export interface Option7OracleHandlers {
   readonly browserVerify?: (args: BrowserVerifyArgs) => Promise<BrowserVerifyOutcome>
   readonly submitVerifyScript?: SubmitVerifyScriptHandler
   readonly getVerifyScriptBudget?: () => VerifyScriptSubmissionBudget
-  readonly runExperimentPlan?: (plan: ExperimentPlan) => Promise<TranscriptAdjudicationOutcome>
+  /** `run_experiment`: host-executed multi-arm plan (fresh per-persona credentials + CSRF binding), adjudicated, clean-replayed and persisted. */
+  readonly runExperimentPlan?: (plan: RunExperimentPlan) => Promise<HostAdjudicatedToolOutcome>
   /** Run-scoped `code_graph` session (bound to the run's repo root; `dispose()` releases its cached index). */
   readonly codeGraph?: CodeGraphToolSession
 }
@@ -327,13 +317,7 @@ export interface OracleToolDispatchContext {
   readonly onWireProgress?: () => void
 }
 
-const ORACLE_TOOLS: ReadonlySet<string> = new Set([
-  'mint_canary',
-  'check_canary',
-  'browser_verify',
-  'submit_verify_script',
-  'code_graph',
-])
+const ORACLE_TOOLS: ReadonlySet<string> = new Set(['mint_canary', 'check_canary', 'browser_verify', 'submit_verify_script', 'code_graph'])
 
 export function isOracleToolAction(action: { readonly tool: string }): action is OracleToolAction {
   return typeof action === 'object' && action !== null && ORACLE_TOOLS.has(action.tool)
@@ -366,19 +350,13 @@ function normalizeTargetUrl(
   return { ok: true, url: parsed.toString(), origin }
 }
 
+/** Shared `run_experiment` broker runner: every arm is a fresh brokered request as its persona (host credentials + CSRF bound), persisted and captured as a replay step. */
 function buildLiveExperimentRunner(deps: {
-  readonly host: V9LiveSeamHost
-  readonly run: Run
-  readonly assignment: Assignment
-  readonly grant: Grant
-  readonly secrets: readonly NamedSecret[]
-  readonly metrics: V9LiveMetrics
-  readonly hostMintLedger?: readonly HostCanaryMintRecord[]
-  readonly hostRolePremises?: readonly IntraTenantRolePremise[]
-  readonly credentialProvenance?: CredentialProvenanceStore | null
-}): (plan: ExperimentPlan) => Promise<TranscriptAdjudicationOutcome> {
+  readonly host: V9LiveSeamHost; readonly run: Run; readonly assignment: Assignment; readonly grant: Grant; readonly secrets: readonly NamedSecret[]; readonly metrics: V9LiveMetrics
+  readonly hostMintLedger?: readonly HostCanaryMintRecord[]; readonly hostRolePremises?: readonly IntraTenantRolePremise[]; readonly credentialProvenance?: CredentialProvenanceStore | null
+}): (plan: ExperimentPlan, steps: ReplayTranscriptExchange[]) => Promise<TranscriptAdjudicationOutcome> {
   const { host, run, assignment, grant, secrets, metrics } = deps
-  return (plan: ExperimentPlan) => executeExperimentPlan({
+  return (plan, steps) => executeExperimentPlan({
     plan: {
       ...plan,
       ...(deps.hostMintLedger && !plan.hostMintLedger ? { hostMintLedger: deps.hostMintLedger } : {}),
@@ -390,12 +368,8 @@ function buildLiveExperimentRunner(deps: {
       async sendHttp(arm) {
         const p = arm.principalId && arm.principalId !== 'anon' && grant.personas?.has(arm.principalId) ? arm.principalId : undefined
         const res = await host.broker.executeHttp({
-          origin: arm.origin,
-          method: arm.method.toUpperCase() as typeof httpMethods[number],
-          pathAndQuery: arm.path,
-          headers: { ...(arm.headers ?? {}) },
-          ...(arm.body !== undefined ? { body: arm.body } : {}),
-          ...(p ? { persona: p } : {}),
+          origin: arm.origin, method: arm.method.toUpperCase() as typeof httpMethods[number], pathAndQuery: arm.path, headers: { ...(arm.headers ?? {}) },
+          ...(arm.body !== undefined ? { body: arm.body } : {}), ...(p ? { persona: p, csrfBind: true } : {}),
           runId: run.id, assignmentId: assignment.id, scopeRevision: run.scopeRevision, secrets,
         }, grant, host.signal)
         metrics.probesSent += 1
@@ -406,11 +380,14 @@ function buildLiveExperimentRunner(deps: {
           status: res.status, mediaType: res.mediaType, reqHeaders: res.reqHeaders, respHeaders: res.respHeaders,
           body: res.body, durationMs: res.durationMs, secrets,
         })
+        steps.push({ exchangeId: saved.id, origin: res.origin, method: res.method, pathAndQuery: res.pathAndQuery, status: res.status, personaHandle: res.personaHandle ?? p ?? null, sessionRole: EXPERIMENT_CONTROL_ROLES.has(arm.role) ? 'control' : 'probe' })
         return { exchangeId: saved.id, status: res.status, headers: res.respHeaders, body: res.body }
       },
     },
   })
 }
+const EXPERIMENT_CONTROL_ROLES: ReadonlySet<string> = new Set(['anon_control', 'denied_control', 'privileged_control', 'before_readback', 'after_readback', 'attacker_baseline'])
+const toHostStep = (ex: RecordedRequestExchange, probeId: string | undefined): ReplayTranscriptExchange => ({ exchangeId: ex.exchangeId, origin: ex.origin, method: ex.method, pathAndQuery: ex.pathAndQuery, status: ex.status, personaHandle: ex.persona ?? null, sessionRole: ex.exchangeId === probeId ? 'probe' : 'control' })
 
 /** Build the live host-backed oracle tool handlers wired to `host.canaryBroker`, scoped browser, and `runAgentScriptProof`. */
 export function createV9LiveOracleHandlers(deps: {
@@ -581,11 +558,35 @@ export function createV9LiveOracleHandlers(deps: {
     { getScriptBudget },
   )
 
+  // One authoritative persistence seam for host-adjudicated `verify_claim` / `run_experiment` verdicts (enum-only event detail).
+  const settleAdjudication = (tool: 'verify_claim' | 'run_experiment', out: TranscriptAdjudicationOutcome, hostSteps: readonly ReplayTranscriptExchange[], vulnClassHint?: string): HostAdjudicatedToolOutcome => {
+    const reason = redact(out.reason, secrets).slice(0, 240), confirmed = out.confirmed && out.receiptRow !== undefined
+    const base: HostAdjudicatedToolOutcome = { confirmed: false, reason, oracleId: out.oracleId, adjudicatorPath: out.adjudicatorPath, vulnClass: out.vulnClass, rejectedBy: confirmed ? null : (out.rejectedBy ?? 'host_transcript_adjudicator'), missingFact: confirmed ? null : out.missingFact, ...(!confirmed && out.recoveryHint ? { recoveryHint: out.recoveryHint } : {}), exchangeIds: [...out.exchangeIds], ...(out.replayVerifiedCount !== undefined ? { replayVerifiedCount: out.replayVerifiedCount } : {}) }
+    const cited = hostSteps.filter(st => out.exchangeIds.includes(st.exchangeId)) // receipt-cited exchanges only (never earlier replay passes)
+    const persisted = confirmed ? persistConfirmedScriptProofFinding({ host, run, assignment, script: null, hostSteps: cited.length > 0 ? cited : hostSteps.slice(-8), adjudicatedReceiptRow: out.receiptRow!, reason, approvedOrigins, secrets, ...(vulnClassHint ? { vulnClassHint } : {}) }) : null
+    if (persisted) metrics.confirmedPersisted += 1
+    try { host.storage.event(run.id, `v9.option7.${tool}`, `${tool} ${persisted ? 'confirmed' : 'rejected'} (${out.oracleId})`, { assignmentId: assignment.id, confirmed: Boolean(persisted), oracleId: out.oracleId, adjudicatorPath: out.adjudicatorPath, ...(persisted ? { findingId: persisted.findingId } : { rejectedBy: base.rejectedBy, missingFacts: base.missingFact ? [base.missingFact] : [] }) }) } catch { /* ignore if closed */ }
+    return persisted ? { ...base, confirmed: true, findingId: persisted.findingId, origin: persisted.origin, method: persisted.method, path: persisted.path, vulnClass: persisted.vulnClass } : base
+  }
+  const runExperiment = buildLiveExperimentRunner(deps)
+  const adjudicateClaim = async (claim: V11OracleClaim, recorded: readonly RecordedRequestExchange[], vulnClassHint?: string): Promise<HostAdjudicatedToolOutcome> => {
+    const out = adjudicateTranscript({ v11Claim: claim, recordedExchanges: recorded, personas: grant.personas ?? new Map(), ...(vulnClassHint ? { vulnClassHint } : {}), ...(deps.hostMintLedger ? { hostMintLedger: deps.hostMintLedger } : {}), ...(deps.hostRolePremises ? { hostRolePremises: deps.hostRolePremises } : {}), credentialProvenance: deps.credentialProvenance ?? null })
+    const probeId = out.receiptRow ? recorded.findLast(ex => out.exchangeIds.includes(ex.exchangeId) && ex.pathAndQuery === out.receiptRow!.receipt.target.pathAndQuery)?.exchangeId : undefined
+    return settleAdjudication('verify_claim', out, recorded.filter(ex => out.exchangeIds.includes(ex.exchangeId)).map(ex => toHostStep(ex, probeId)), vulnClassHint)
+  }
+
   return {
     codeGraph: createCodeGraphToolSession({ repoRoot: deps.repoRoot ?? null }),
     getVerifyScriptBudget: getScriptBudget,
-    submitVerifyScript,
-    runExperimentPlan: buildLiveExperimentRunner(deps),
+    submitVerifyScript: Object.assign(submitVerifyScript, { adjudicateClaim }),
+    async runExperimentPlan({ canary, ...plan }) {
+      const mint = canary ? deps.hostMintLedger?.find(m => m.canary === canary) : undefined
+      if (canary && (!mint || mint.mintedInExchangeId)) { // the experiment adjudicates its OWN fresh transcript: its victim_setup arm must be the canary's first (binding) use
+        return { confirmed: false, reason: mint ? 'canary_already_bound: canary was already written by an earlier exchange' : 'canary_unknown: canary was not minted by the host this run', oracleId: plan.bugClass, adjudicatorPath: 'none', vulnClass: plan.vulnClassHint ?? plan.bugClass, rejectedBy: 'host_preflight', missingFact: 'victim_anchor', recoveryHint: 'Next step: mint a FRESH canary with mint_canary({"purpose":"victim_seed","principalId":"<victim>"}) and write it in this experiment\'s victim_setup arm (never reuse a canary another request already carried).', exchangeIds: [] }
+      }
+      const steps: ReplayTranscriptExchange[] = []
+      return settleAdjudication('run_experiment', await runExperiment(plan, steps), steps, plan.vulnClassHint)
+    },
 
     async mintCanary(args) {
       const label = (args.label ?? args.purpose ?? 'v10-oob-ssrf').trim().slice(0, 120) || 'v10-oob-ssrf'
@@ -708,17 +709,16 @@ export async function executeOracleToolAction(
       if (!handlers?.mintCanary) {
         return JSON.stringify({ ok: false, tool: 'mint_canary', errorCode: 'CANARY_BROKER_UNAVAILABLE', wireSent: false, message: 'OOB canary broker is not configured for this run.' })
       }
+      const principalId = (action as { readonly principalId?: unknown }).principalId, seed = action.purpose === 'victim_seed' || action.purpose === 'attacker_mutation'
       const res = await handlers.mintCanary({
-        ...(action.label ? { label: action.label } : {}),
-        ...(action.purpose ? { purpose: action.purpose } : {}),
-        ...(action.origin ? { origin: action.origin } : {}),
+        ...(action.label ? { label: action.label } : {}), ...(action.purpose ? { purpose: action.purpose } : {}), ...(action.origin ? { origin: action.origin } : {}),
+        ...(typeof principalId === 'string' && principalId.trim() ? { principalId: principalId.trim() } : {}),
       })
       return JSON.stringify({
-        ok: true,
-        tool: 'mint_canary',
-        wireSent: false,
-        ...res,
-        hint: 'Inject `httpUrl` (or `dnsHost`) into the outbound webhook/URL/PDF sink via http_send, then call check_canary({"token":"..."}).',
+        ok: true, tool: 'mint_canary', wireSent: false, ...res,
+        hint: seed && !res.httpUrl
+          ? 'Tenancy canary: write `token` into a resource created AS the owning principalId (ONE create; never reuse the token in any other request), read it back as that owner, then probe as the other persona and cite the exchanges in verify_chain / verify_claim, or run every arm in one run_experiment.'
+          : 'Inject `httpUrl` (or `dnsHost`) into the outbound webhook/URL/PDF sink via http_send, then call check_canary({"token":"..."}).',
       })
     }
     case 'check_canary': {

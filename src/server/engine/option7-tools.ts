@@ -30,7 +30,9 @@ import { buildDuplicateKeyJsonBody } from './duplicate-key-json.ts'
 import { executeGrepSource, executeReadSource } from './source-tools.ts'
 import { executeRepoBashTool } from './repo-bash.ts'
 import { executeVerifyCorroborated } from './corroborated-verify.ts'
-import { executeOracleToolAction, type OracleToolAction, type SubmitVerifyScriptHandler, type SubmitVerifyScriptOutcome } from './oracle-tool-handlers.ts'
+import { buildV11ClaimFromArgs, executeOracleToolAction, VERIFY_CLAIM_ORACLES, type HostAdjudicatedToolOutcome, type OracleToolAction, type SubmitVerifyScriptHandler, type SubmitVerifyScriptOutcome } from './oracle-tool-handlers.ts'
+import { decodeRecordedResponseJson } from './corroborated-verify-helpers.ts'
+import type { AdjudicatorBugClass, ExperimentArm, ExperimentArmRole } from '../verify/adjudicator/transcript-adjudicator.ts'
 import { checkVerifyChainLedgerShortCircuit, formatAlreadyConfirmedVerifyResponse, matchConfirmedForVerifyChain, recordVerifyChainNonRecoverableReject, type ConfirmedEndpointLedger } from './confirmed-endpoint-ledger.ts'
 import { autoChoreographDirectOracleVerify } from './verify-auto-choreograph.ts'
 import { bugClassFromVulnClassHint, classifyMissingFactSlot, describeMissingFactRecovery, isAdjudicableTerminalStatus, type MissingFactSlot } from '../verify/adjudicator/transcript-adjudicator.ts'
@@ -41,9 +43,7 @@ import type { RecordedRequestExchange } from '../trace-proof-compiler.ts'
 import type { EngineHttpResponse, InvestigatorAction, Option7ConfirmedFinding, Option7EngineDeps, Option7HttpTransport, Option7RaceTransport, Option7Verifier, Option7VerifyRequest, Option7VerifyVerdict, RawResponseCapture } from './option7-coordinator.ts'
 
 export type { GridCapabilityTransport, MintedCapabilityKind } from './option7-helpers.ts'
-
 export interface AuthXRayState { readonly report: AuthXRayReport | null; readonly brief: string; readonly error?: string }
-
 export interface Option7ToolCounts { forksCreated: number; prefixCachePreservedCount: number; negativeCacheHits: number; capabilityUnlocks: number; raceBurstsExecuted: number; autoCompiledDrafts: number; policyDenials: number; turnsExecuted: number }
 
 /** Internal seam between the coordinator engine and the tool executors. */
@@ -82,16 +82,15 @@ export interface Option7ToolContext {
 const HTTP_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])
 const MUTATING_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const AUTO_PROBE_OPTIONS: CapabilityProbeOptions = { includeMutations: true, maxProbes: 8, concurrency: 2 }
-const BODY_PREVIEW_CHARS = 600
+const BODY_PREVIEW_CHARS = 4096, INSPECT_BODY_MAX_CHARS = 256 * 1024, INSPECT_PAGE_MAX_CHARS = 16 * 1024, INSPECT_MAX_BODIES_PER_RUN = 1024
+/** Run-scoped redacted full response bodies for `inspect_exchange` (keyed by the run's exchange ledger; oldest evicted first). */
+const INSPECT_BODIES = new WeakMap<object, Map<string, string>>()
 const LEASE_TTL_MS = 30_000
 const outcomeSummary = (fields: Readonly<Record<string, unknown>>): string => JSON.stringify(fields)
 const BENIGN_GET_HEADERS: ReadonlySet<string> = new Set(['accept', 'accept-encoding', 'accept-language', 'content-type', 'user-agent'])
 const canonicalEntries = (rec?: Readonly<Record<string, string>>, skip?: ReadonlySet<string>): string =>
   rec ? Object.entries(rec).filter(([k]) => !skip?.has(k.toLowerCase())).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([k, v]) => `${k.toLowerCase()}=${v}`).join('&') : ''
-const buildGetDedupKey = (cred: string, path: string, query?: Readonly<Record<string, string>>, headers?: Readonly<Record<string, string>>): string => {
-  const hdrs = canonicalEntries(headers, BENIGN_GET_HEADERS)
-  return `${cred}|${path}|${canonicalEntries(query)}${hdrs ? `|${hdrs}` : ''}`
-}
+const buildGetDedupKey = (cred: string, path: string, query?: Readonly<Record<string, string>>, headers?: Readonly<Record<string, string>>): string => { const hdrs = canonicalEntries(headers, BENIGN_GET_HEADERS); return `${cred}|${path}|${canonicalEntries(query)}${hdrs ? `|${hdrs}` : ''}` }
 /** Caller headers overlaid by capability headers, case-insensitively (no duplicate `Authorization`/`authorization`). */
 function withCapabilityHeaders(ctx: Option7ToolContext, raw: unknown, capabilityId: string | undefined): Record<string, string> {
   const cap = capabilityId !== undefined ? ctx.capabilityHeaders(capabilityId) : {}
@@ -118,14 +117,9 @@ export function formatToolError(ctx: Option7ToolContext, tool: string, err: unkn
   if (err instanceof PrincipalScopeDeniedError) {
     ctx.counts.policyDenials += 1
     ctx.notes.push(`policy denial for principal '${err.principalId}'`)
-    return toolErrorSummary(tool, 'PRINCIPAL_SCOPE_DENIED', err.message, 'Use an allowed principalId from the system prompt.', {
-      denied: 'PRINCIPAL_SCOPE_DENIED', principalId: err.principalId, allowedPrincipalIds: err.allowedPrincipalIds,
-      ...(err.policyName !== undefined ? { policyName: err.policyName } : {}),
-    })
+    return toolErrorSummary(tool, 'PRINCIPAL_SCOPE_DENIED', err.message, 'Use an allowed principalId from the system prompt.', { denied: 'PRINCIPAL_SCOPE_DENIED', principalId: err.principalId, allowedPrincipalIds: err.allowedPrincipalIds, ...(err.policyName !== undefined ? { policyName: err.policyName } : {}) })
   }
-  if (err instanceof CausalAutoCompileError) {
-    return toolErrorSummary(tool, err.code, err.message, 'Capture a valid multi-hop or differential exchange sequence before calling verify_chain.', { compiled: false, code: err.code })
-  }
+  if (err instanceof CausalAutoCompileError) return toolErrorSummary(tool, err.code, err.message, 'Capture a valid multi-hop or differential exchange sequence before calling verify_chain.', { compiled: false, code: err.code })
   const name = err instanceof Error ? err.name : '', msg = err instanceof Error ? err.message : String(err)
   const code = (err as { code?: unknown } | null)?.code
   if (name === 'BrokerDenied') {
@@ -136,17 +130,15 @@ export function formatToolError(ctx: Option7ToolContext, tool: string, err: unkn
   }
   if (name === 'BrokerCircuitOpen') return toolErrorSummary(tool, 'BROKER_CIRCUIT_OPEN', msg, 'Origin circuit breaker is open; pause probes to this origin or pivot to another route.')
   if (err instanceof TypeError) return toolErrorSummary(tool, 'INVALID_TOOL_ARGS', msg, 'Check required tool argument names/types and retry.')
-  if (name === 'AbortError' || (typeof code === 'string' && (code.startsWith('E') || code.startsWith('UND_ERR_')))) {
-    return toolErrorSummary(tool, 'TRANSPORT_ERROR', msg, 'Transient transport or timeout error; retry with a valid target or inspect another route.')
-  }
+  if (name === 'AbortError' || (typeof code === 'string' && (code.startsWith('E') || code.startsWith('UND_ERR_')))) return toolErrorSummary(tool, 'TRANSPORT_ERROR', msg, 'Transient transport or timeout error; retry with a valid target or inspect another route.')
   return toolErrorSummary(tool, 'TOOL_EXECUTION_ERROR', msg, 'Adjust tool arguments or try an alternative verification step.')
 }
-/** Model-visible preview: vault values -> `cap:cap<N>`, persona secrets -> placeholders, heuristic redaction, THEN truncation. */
-function redactForPreview(response: EngineHttpResponse, ctx: Option7ToolContext): string {
+/** Model-visible body: vault values -> `cap:cap<N>`, persona secrets -> placeholders, heuristic redaction over the FULL (bounded) body; callers parse it BEFORE slicing a preview. */
+function redactResponseBody(response: EngineHttpResponse, ctx: Option7ToolContext): string {
   const raw = ctx.rawCapture(response)
   const source = typeof raw?.body === 'string' && raw.body.length > 0 ? raw.body : response.bodyText
   if (typeof source !== 'string' || source.length === 0) return ''
-  const sealed = ctx.grid.sealSecretsWithHandles(source.slice(0, Math.min(source.length, 16 * 1024)))
+  const sealed = ctx.grid.sealSecretsWithHandles(source.slice(0, INSPECT_BODY_MAX_CHARS))
   const seenValues = new Set<string>()
   const namedSecrets: NamedSecret[] = []
   for (const [capabilityId, record] of ctx.vault) {
@@ -159,29 +151,29 @@ function redactForPreview(response: EngineHttpResponse, ctx: Option7ToolContext)
     seenValues.add(s.value)
     namedSecrets.push(s)
   }
-  return redact(sealed, namedSecrets).slice(0, BODY_PREVIEW_CHARS)
+  return redact(sealed, namedSecrets)
+}
+function sourceBudgetDenied(ctx: Option7ToolContext, tool: string, asset: CrownJewelAsset): string | null {
+  const budget = ctx.consumeSourceReadBudget(asset.assetId)
+  return budget.allowed ? null : toolErrorSummary(tool, 'SOURCE_READ_BUDGET_REACHED', `Source read budget (${budget.limit}) reached for '${asset.assetId}'.`, 'Switch to live http_send / race_burst probes and verify_chain.', { used: budget.used, limit: budget.limit })
 }
 function checkAllowedOrigin(ctx: Option7ToolContext, tool: string, origin: string): string | null {
-  if (ctx.allowedOrigins.length === 0 || ctx.allowedOrigins.includes(origin)) return null
-  return toolErrorSummary(
-    tool, 'ORIGIN_NOT_ALLOWED', `Origin '${origin}' is not in the approved live origins for this run.`,
-    'Retry using one of the approved live origins.', { allowedOrigins: [...ctx.allowedOrigins] },
-  )
+  return ctx.allowedOrigins.length === 0 || ctx.allowedOrigins.includes(origin) ? null : toolErrorSummary(tool, 'ORIGIN_NOT_ALLOWED', `Origin '${origin}' is not in the approved live origins for this run.`, 'Retry using one of the approved live origins.', { allowedOrigins: [...ctx.allowedOrigins] })
 }
 /** Dispatch one structured investigator action to its executor under a fail-safe structured error boundary. */
 export async function executeInvestigatorAction(ctx: Option7ToolContext, branchId: string, asset: CrownJewelAsset, action: InvestigatorAction): Promise<string> {
   const tool: string = isPlainRecord(action) && typeof action.tool === 'string' ? action.tool : 'unknown'
   try {
+    if (tool === 'inspect_exchange') return executeInspectExchange(ctx, action as unknown as Readonly<Record<string, unknown>>)
+    if (tool === 'verify_claim') return await executeVerifyClaim(ctx, branchId, asset, action as unknown as Readonly<Record<string, unknown>>)
+    if (tool === 'run_experiment') return await executeRunExperiment(ctx, asset, action as unknown as Readonly<Record<string, unknown>>)
     if (tool === 'code_graph') {
-      const budget = ctx.consumeSourceReadBudget(asset.assetId)
-      if (!budget.allowed) {
-        return toolErrorSummary(tool, 'SOURCE_READ_BUDGET_REACHED', `Per-asset source read budget (${budget.limit}) reached for '${asset.assetId}'.`,
-          'You already inspected 8 source slices. Switch immediately to live http_send (POST/PATCH/PUT/GET), race_burst, and verify_chain!', { used: budget.used, limit: budget.limit })
-      }
+      const denied = sourceBudgetDenied(ctx, tool, asset)
+      if (denied !== null) return denied
       return await executeOracleToolAction({ allowedOrigins: ctx.allowedOrigins, oracleHandlers: ctx.deps.oracleHandlers, confirmed: ctx.confirmed, ...(ctx.confirmedEndpoints ? { confirmedEndpoints: ctx.confirmedEndpoints } : {}), notes: ctx.notes }, asset, action as unknown as OracleToolAction)
     }
     switch (action.tool) {
-      case 'http_send': return await executeHttpSend(ctx, branchId, asset, action)
+      case 'http_send': return await executeHttpSend(ctx, asset, action)
       case 'hmac_sign': return executeHmacSign(ctx, action)
       case 'race_burst': return await executeRaceBurst(ctx, branchId, asset, action)
       case 'fork_branch': return await executeForkBranch(ctx, branchId, asset, action)
@@ -192,11 +184,8 @@ export async function executeInvestigatorAction(ctx: Option7ToolContext, branchI
       case 'repo_bash': {
         const repoDir = typeof ctx.deps.repoDir === 'string' ? ctx.deps.repoDir.trim() : ''
         if (repoDir.length === 0 || (action.tool === 'repo_bash' && !ctx.deps.repoBash)) return toolErrorSummary(tool, 'SOURCE_TOOLS_UNAVAILABLE', 'Source tools are only available in white-box mode.', 'Use http_send against approved live origins.')
-        const budget = ctx.consumeSourceReadBudget(asset.assetId)
-        if (!budget.allowed) {
-          return toolErrorSummary(tool, 'SOURCE_READ_BUDGET_REACHED', `Per-asset source read budget (${budget.limit}) reached for '${asset.assetId}'.`,
-            'You already inspected 8 source slices. Switch immediately to live http_send (POST/PATCH/PUT/GET), race_burst, and verify_chain!', { used: budget.used, limit: budget.limit })
-        }
+        const denied = sourceBudgetDenied(ctx, tool, asset)
+        if (denied !== null) return denied
         return action.tool === 'repo_bash' ? await executeRepoBashTool(ctx.deps.repoBash!, action) : action.tool === 'read_source' ? executeReadSource(repoDir, action) : executeGrepSource(repoDir, action)
       }
       case 'complete': return outcomeSummary({ tool: 'complete', settled: true, note: action.summary ?? 'settled' })
@@ -231,36 +220,24 @@ function hasPriorRouteDenial(ctx: Option7ToolContext, origin: string, method: st
   })
 }
 
-function tryParsePreviewJson(status: number, preview: string): unknown {
-  if (status < 200 || status >= 300 || !preview.trim().startsWith('{')) return undefined
-  try { return JSON.parse(preview) } catch { return undefined }
+/** Parse the FULL redacted body (JSON object, JSON array e.g. tRPC batches, or Next.js RSC Flight) — never a truncated preview. */
+export function parseResponseJson(body: string, headers: Readonly<Record<string, string>> | undefined, origin: string): unknown {
+  let parsed: unknown, t = body.trim()
+  if (t.startsWith('{') || t.startsWith('[')) { try { parsed = JSON.parse(t) } catch { parsed = undefined } }
+  return decodeRecordedResponseJson(parsed, headers, body, origin)
 }
 
 export type DiscoveredCapabilityKind = 'bearer' | 'cookie' | 'api_key' | 'header' | 'signing_key' | 'signed_url' | 'job_handle'
 export type DiscoveredCapabilityPassIn = 'headers' | 'url' | 'hmac_sign'
-
-export interface DiscoveredCapabilitySummary {
-  readonly handle: string; readonly kind: DiscoveredCapabilityKind; readonly passIn: DiscoveredCapabilityPassIn
-  readonly headerName?: string; readonly source?: string; readonly usageHint: string
-}
-
+export interface DiscoveredCapabilitySummary { readonly handle: string; readonly kind: DiscoveredCapabilityKind; readonly passIn: DiscoveredCapabilityPassIn; readonly headerName?: string; readonly source?: string; readonly usageHint: string }
 const normalizeSourceLeafKey = (source?: string): string => {
-  if (!source) return ''
-  const beforeQuery = source.split('?')[0] ?? ''
-  const leaf = beforeQuery.includes('.') ? beforeQuery.slice(beforeQuery.lastIndexOf('.') + 1)
-    : (beforeQuery.includes(':') ? beforeQuery.slice(beforeQuery.lastIndexOf(':') + 1) : beforeQuery)
+  const beforeQuery = source ? (source.split('?')[0] ?? '') : '', leaf = beforeQuery.includes('.') ? beforeQuery.slice(beforeQuery.lastIndexOf('.') + 1) : (beforeQuery.includes(':') ? beforeQuery.slice(beforeQuery.lastIndexOf(':') + 1) : beforeQuery)
   let out = ''
   for (const ch of leaf.toLowerCase()) if (ch !== '_' && ch !== '-') out += ch
   return out
 }
-
 /** Build actionable `discoveredCapabilities` summaries telling the agent exact `cap:capN` handle, kind, and where to pass it. */
-export function buildDiscoveredCapabilities(
-  mintedIds: readonly string[],
-  getCapability: (id: string) => { readonly kind: string } | undefined,
-  vault: ReadonlyMap<string, { readonly transport: GridCapabilityTransport }>,
-  nodes: ReadonlyArray<{ readonly capabilityId: string; readonly sourceSelector?: string }>,
-): DiscoveredCapabilitySummary[] {
+export function buildDiscoveredCapabilities(mintedIds: readonly string[], getCapability: (id: string) => { readonly kind: string } | undefined, vault: ReadonlyMap<string, { readonly transport: GridCapabilityTransport }>, nodes: ReadonlyArray<{ readonly capabilityId: string; readonly sourceSelector?: string }>): DiscoveredCapabilitySummary[] {
   const out: DiscoveredCapabilitySummary[] = []
   for (const id of mintedIds) {
     const cap = getCapability(id), rec = vault.get(id)
@@ -283,7 +260,6 @@ export function buildDiscoveredCapabilities(
   }
   return out
 }
-
 /** Map structured confirmation-kernel rejection codes via typed `MissingFactSlot` to a crisp 1-sentence next-step recovery hint (persona-agnostic when `roster` is given). */
 export function buildVerifyRecoveryHint(reason: string, roster?: readonly HintPersona[]): string | undefined {
   const slot = classifyMissingFactSlot(undefined, undefined, reason)
@@ -302,7 +278,6 @@ export function personalizeRecoveryHint(hint: string, roster: readonly HintPerso
   const owner = victims[0], low = victims.at(-1), member = low && owner && hintRank(low) < hintRank(owner) ? low : undefined, attacker = others.flat().sort((a, b) => hintRank(b) - hintRank(a))[0]
   return hint.replace(/\borg_a_owner\b/g, owner?.id ?? 'victim persona').replace(/\borg_a_member\b/g, member?.id ?? 'attacker persona').replace(/\borg_b_owner\b/g, attacker?.id ?? 'attacker persona').replace(/\borg_b\b/g, attacker ? `${attacker.id} (cross-tenant)` : 'cross-tenant persona').replace('host-minted victim_seed canary', `host-minted victim_seed canary — mint_canary({"purpose":"victim_seed"}) returns it in \`token\` (no URL); write it into a resource created as ${owner?.id ?? 'the victim persona'}`)
 }
-
 function recordCrossHopUnlocks(params: {
   readonly ctx: Option7ToolContext; readonly asset: CrownJewelAsset; readonly usedCapIds: readonly string[]; readonly routeKey: string; readonly origin: string
   readonly method: string; readonly pathTemplate: string; readonly credentialKey: string; readonly principalId: string; readonly exchangeId: string
@@ -310,8 +285,7 @@ function recordCrossHopUnlocks(params: {
 }): { readonly unlockCount: number; readonly diffFromControl?: 'opened_2xx' | 'cross_tenant_data' | 'state_mutated' } {
   const { ctx, asset, usedCapIds, routeKey, origin, method, pathTemplate, credentialKey, principalId, exchangeId, response, semanticOk = true } = params
   if (usedCapIds.length === 0 || !semanticOk || response.status < 200 || response.status >= 300) return { unlockCount: 0 }
-  const priorObs = ctx.grid.getObservations(routeKey)
-  const deniedPrior = [...priorObs].reverse().find(o => isDeniedObservation(o) && o.credentialKey !== credentialKey) ?? null
+  const priorObs = ctx.grid.getObservations(routeKey), deniedPrior = [...priorObs].reverse().find(o => isDeniedObservation(o) && o.credentialKey !== credentialKey) ?? null
   const diffFromControl: 'opened_2xx' | 'cross_tenant_data' | 'state_mutated' =
     response.crossTenantData === true ? 'cross_tenant_data' : (response.stateMutated === true ? 'state_mutated' : 'opened_2xx')
   let unlockCount = 0
@@ -321,20 +295,12 @@ function recordCrossHopUnlocks(params: {
     if (!cap || cap.mintedByExchangeId === exchangeId) continue
     const alreadyUnlocked = priorObs.some(o => isSucceedingObservation(o) && (o.credentialKey === credentialKey || o.credentialKey === `cap:${capId}`))
     if (alreadyUnlocked) continue
-    const ev: CapabilityUnlockEvent = {
-      routeKey, origin, method, pathTemplate, credentialKey, capabilityId: capId, principalId,
-      previousStatus: deniedPrior ? deniedPrior.status : null,
-      previousCredentialKey: deniedPrior ? deniedPrior.credentialKey : null,
-      unlockedStatus: response.status, exchangeId, stateEpoch,
-      crossOrigin: origin.toLowerCase() !== cap.mintedOrigin.toLowerCase(),
-      diffFromControl,
-    }
+    const ev: CapabilityUnlockEvent = { routeKey, origin, method, pathTemplate, credentialKey, capabilityId: capId, principalId, previousStatus: deniedPrior ? deniedPrior.status : null, previousCredentialKey: deniedPrior ? deniedPrior.credentialKey : null, unlockedStatus: response.status, exchangeId, stateEpoch, crossOrigin: origin.toLowerCase() !== cap.mintedOrigin.toLowerCase(), diffFromControl }
     ctx.publishUnlocks(asset, capId, principalId, [ev])
     unlockCount += 1
   }
   return { unlockCount, ...(unlockCount > 0 ? { diffFromControl } : {}) }
 }
-
 async function probeMintedCapabilities(ctx: Option7ToolContext, asset: CrownJewelAsset, minted: readonly string[], principalId: string, exchangeId: string, origin: string, pathTemplate: string): Promise<number> {
   let unlockCount = 0
   for (const mintedId of minted) {
@@ -353,17 +319,9 @@ async function probeMintedCapabilities(ctx: Option7ToolContext, asset: CrownJewe
   return unlockCount
 }
 
-async function executeHttpSend(
-  ctx: Option7ToolContext,
-  branchId: string,
-  asset: CrownJewelAsset,
-  action: Extract<InvestigatorAction, { tool: 'http_send' }>,
-): Promise<string> {
-  void branchId
+async function executeHttpSend(ctx: Option7ToolContext, asset: CrownJewelAsset, action: Extract<InvestigatorAction, { tool: 'http_send' }>): Promise<string> {
   const principalId = typeof action.principalId === 'string' ? action.principalId.trim() : ''
-  if (principalId.length === 0) {
-    return toolErrorSummary('http_send', 'MISSING_PRINCIPAL', 'http_send requires a non-empty principalId', 'Specify an allowed principalId from the system prompt.')
-  }
+  if (principalId.length === 0) return toolErrorSummary('http_send', 'MISSING_PRINCIPAL', 'http_send requires a non-empty principalId', 'Specify an allowed principalId from the system prompt.')
   const normalized = normalizeHttpOriginAndPath(action.origin, action.path)
   if (!normalized.ok) {
     const extra = normalized.errorCode === 'MALFORMED_ORIGIN' && ctx.allowedOrigins.length > 0 ? { allowedOrigins: [...ctx.allowedOrigins] } : undefined
@@ -386,24 +344,16 @@ async function executeHttpSend(
     if (err instanceof PrincipalScopeDeniedError) {
       ctx.counts.policyDenials += 1
       ctx.notes.push(`policy denial for principal '${err.principalId}' at ${origin}${pathTemplate}`)
-      return outcomeSummary({
-        ok: false, errorCode: 'PRINCIPAL_SCOPE_DENIED', denied: 'PRINCIPAL_SCOPE_DENIED',
-        principalId: err.principalId, allowedPrincipalIds: err.allowedPrincipalIds,
-        ...(err.policyName !== undefined ? { policyName: err.policyName } : {}), origin, method, pathTemplate, wireSent: false,
-      })
+      return outcomeSummary({ ok: false, errorCode: 'PRINCIPAL_SCOPE_DENIED', denied: 'PRINCIPAL_SCOPE_DENIED', principalId: err.principalId, allowedPrincipalIds: err.allowedPrincipalIds, ...(err.policyName !== undefined ? { policyName: err.policyName } : {}), origin, method, pathTemplate, wireSent: false })
     }
     throw err
   }
   const capabilityId = normalizeCapabilityId(action.capabilityId)
-  if (capabilityId !== undefined && !ctx.vault.has(capabilityId)) {
-    return toolErrorSummary('http_send', 'UNKNOWN_CAPABILITY', `unknown capabilityId '${capabilityId}'`, 'Only use capabilityIds previously minted in this run.')
-  }
+  if (capabilityId !== undefined && !ctx.vault.has(capabilityId)) return toolErrorSummary('http_send', 'UNKNOWN_CAPABILITY', `unknown capabilityId '${capabilityId}'`, 'Only use capabilityIds previously minted in this run.')
   if (capabilityId === undefined) assertPersonaOriginScope(ctx, principalId, origin)
   const headers = withCapabilityHeaders(ctx, action.headers, capabilityId)
   const sub = substituteRequestCapabilities(ctx.grid, { path, query, headers, body })
-  if (!sub.ok) {
-    return toolErrorSummary('http_send', 'UNKNOWN_CAPABILITY', `unknown capability handle(s): ${sub.unknownHandles.join(', ')}`, 'Only embed cap:cap<N> handles previously minted in this run.')
-  }
+  if (!sub.ok) return toolErrorSummary('http_send', 'UNKNOWN_CAPABILITY', `unknown capability handle(s): ${sub.unknownHandles.join(', ')}`, 'Only embed cap:cap<N> handles previously minted in this run.')
   let effectiveSubPath = sub.path
   if (sub.usedCapabilityIds.length > 0 && (effectiveSubPath.startsWith('/http://') || effectiveSubPath.startsWith('/https://') || effectiveSubPath.startsWith('//'))) {
     const reNorm = normalizeHttpOriginAndPath(rawOriginTrimmed, effectiveSubPath.slice(1))
@@ -424,31 +374,21 @@ async function executeHttpSend(
   if (negation.hit) {
     ctx.counts.negativeCacheHits += 1
     const authHint = buildCap401AuthHint(ctx, origin, op.operationKey, principalId.toLowerCase(), capabilityId, negation.cachedStatus)
-    return outcomeSummary({
-      negativeCacheHit: true, cachedStatus: negation.cachedStatus, epoch: negation.epoch,
-      hitCount: negation.hitCount, firstExchangeId: negation.firstExchangeId, hint: negation.hint,
-      ...(authHint !== undefined ? { authHint } : {}), origin, method, pathTemplate, credentialKey, durationMs: 0, wireSent: false,
-    })
+    return outcomeSummary({ negativeCacheHit: true, cachedStatus: negation.cachedStatus, epoch: negation.epoch, hitCount: negation.hitCount, firstExchangeId: negation.firstExchangeId, hint: negation.hint, ...(authHint !== undefined ? { authHint } : {}), origin, method, pathTemplate, credentialKey, durationMs: 0, wireSent: false })
   }
   const readDedup = (method === 'GET' || (op.transport !== 'rest' && isProtocolReadOperation(op))) && !cacheBypass.skipGetDedup
   const getDedupKey = readDedup ? `${buildGetDedupKey(credentialKey, effectiveSubPath, sub.query, sub.headers)}${method === 'GET' ? '' : `|${op.operationKey}|${body ?? ''}`}` : ''
   const cachedGet = readDedup ? ctx.checkDuplicateGet(origin, getDedupKey) : undefined
   if (cachedGet !== undefined) {
-    return outcomeSummary({
-      ok: true, cachedDuplicateGet: true, status: cachedGet.status, exchangeId: cachedGet.exchangeId, wireSent: false, durationMs: 0,
-      hint: 'Already fetched this exact GET (200) with no intervening mutation. Do NOT repeat passive GETs; advance to POST/PATCH/PUT mutations, a different persona, race_burst, or verify_chain!',
-    })
+    return outcomeSummary({ ok: true, cachedDuplicateGet: true, status: cachedGet.status, exchangeId: cachedGet.exchangeId, wireSent: false, durationMs: 0, hint: 'Already fetched this exact GET (200) with no intervening mutation. Do NOT repeat passive GETs; advance to POST/PATCH/PUT mutations, a different persona, race_burst, or verify_chain!' })
   }
-  const response = await ctx.deps.transport({
-    origin: rawOriginTrimmed, method, path: effectiveSubPath, headers: sub.headers, ...(sub.query ? { query: sub.query } : {}),
-    ...(sub.body !== undefined ? { body: sub.body } : {}), principalId, ...(capabilityId !== undefined ? { capabilityId } : {}),
-  })
+  const response = await ctx.deps.transport({ origin: rawOriginTrimmed, method, path: effectiveSubPath, headers: sub.headers, ...(sub.query ? { query: sub.query } : {}), ...(sub.body !== undefined ? { body: sub.body } : {}), principalId, ...(capabilityId !== undefined ? { capabilityId } : {}) })
   const lowerPrincipal = principalId.toLowerCase(), rawCap = ctx.rawCapture(response)
   const semantic = decodeProtocolResponse(op, { status: response.status, headers: response.headers ?? rawCap?.headers ?? {}, body: rawCap?.body ?? response.bodyText ?? '' })
   const hintStatus = semanticHttpStatus(response.status, semantic), semanticOk = isSemanticSuccess(semantic)
   const priorDeniedOnRoute = hasPriorRouteDenial(ctx, origin, method, op.operationKey, lowerPrincipal, consumedCaps.length > 0)
   const authHint = buildCap401AuthHint(ctx, origin, op.operationKey, lowerPrincipal, capabilityId, hintStatus)
-  const safeResponseJson = tryParsePreviewJson(response.status, redactForPreview(response, ctx))
+  const parseBody = redactResponseBody(response, ctx), safeResponseJson = response.status >= 200 && response.status < 300 ? parseResponseJson(parseBody, response.headers ?? rawCap?.headers, origin) : undefined
   const nextCapture = extractNextActionResponseCapture(headers, response.headers ?? rawCap?.headers, rawCap?.body ?? response.bodyText, () => [...[...ctx.vault].map(([id, r]) => ({ value: r.value, placeholder: `cap:${id}` })), ...(rawCap?.secrets ?? [])])
   const exchangeId = ctx.recordExchange({
     origin, method, path, status: response.status, headers: { ...headers }, ...(query ? { query } : {}), ...(body !== undefined ? { body } : {}), principalId,
@@ -463,44 +403,28 @@ async function executeHttpSend(
   const usedAt = ctx.now()
   if (capabilityId !== undefined) ctx.grid.recordCapabilityUsage({ capabilityId, handle: `cap:${capabilityId}`, exchangeId, location: 'transport', usedAt })
   for (const u of sub.usages) ctx.grid.recordCapabilityUsage({ capabilityId: u.capabilityId, handle: `cap:${u.capabilityId}`, exchangeId, location: u.location, usedAt })
-  if (!ctx.grid.getRoute(routeKey)) {
-    const candidate: GridRoute = { routeKey, origin, method, pathTemplate, authSchemes: [], isMutation: MUTATING_METHODS.has(method) && !op.isReadOperation, isAuthInfra: false, authoritative: true, operationKey: op.operationKey }
-    candidate.isAuthInfra = isAuthInfraRoute(candidate)
-    ctx.grid.upsertRoute(candidate)
-  }
+  if (!ctx.grid.getRoute(routeKey)) { const candidate: GridRoute = { routeKey, origin, method, pathTemplate, authSchemes: [], isMutation: MUTATING_METHODS.has(method) && !op.isReadOperation, isAuthInfra: false, authoritative: true, operationKey: op.operationKey }; candidate.isAuthInfra = isAuthInfraRoute(candidate); ctx.grid.upsertRoute(candidate) }
   const crossHop = recordCrossHopUnlocks({ ctx, asset, usedCapIds, routeKey, origin, method, pathTemplate, credentialKey, principalId, exchangeId, response, semanticOk })
-  ctx.grid.recordObservation({
-    routeKey, credentialKey, status: response.status, stateEpoch: ctx.grid.getStateEpoch(), exchangeId, observedAt: ctx.now(), ...(crossHop.diffFromControl !== undefined ? { diffFromControl: crossHop.diffFromControl } : {}),
-    operationKey: op.operationKey, semanticOutcome: semantic.outcome, ...(semantic.denialReason !== undefined ? { denialReason: semantic.denialReason } : {}), requestHeaders: sub.headers,
-  })
+  ctx.grid.recordObservation({ routeKey, credentialKey, status: response.status, stateEpoch: ctx.grid.getStateEpoch(), exchangeId, observedAt: ctx.now(), ...(crossHop.diffFromControl !== undefined ? { diffFromControl: crossHop.diffFromControl } : {}), operationKey: op.operationKey, semanticOutcome: semantic.outcome, ...(semantic.denialReason !== undefined ? { denialReason: semantic.denialReason } : {}), requestHeaders: sub.headers })
   const minted = ctx.detectMintedCapabilities(response, origin, principalId, exchangeId)
   const { mintedTransports, capabilitiesMinted } = buildMintedCapabilitySummaries(minted, id => ctx.grid.getCapability(id), ctx.vault, ctx.capabilityNodes)
   const discoveredCapabilities = buildDiscoveredCapabilities(minted, id => ctx.grid.getCapability(id), ctx.vault, ctx.capabilityNodes)
   const unlockCount = crossHop.unlockCount + await probeMintedCapabilities(ctx, asset, minted, principalId, exchangeId, origin, pathTemplate)
   const asyncNextStepHint = buildAsyncNextStepHint(response.status, ctx.rawCapture(response)?.body ?? response.bodyText)
   const hasQueryToken = Boolean(effectiveSubPath.includes('?') || (sub.query && Object.keys(sub.query).length > 0))
-  const baseVerifyHint = asyncNextStepHint ? undefined : buildVerifyHint(
-    method, pathTemplate, hintStatus, exchangeId, minted.length, unlockCount, capabilityId, principalId,
-    { priorDeniedOnRoute, usedCapability: consumedCaps.length > 0, hasQueryToken },
-  ), corroboratedHint = renderVerifyCorroboratedReminder(asset.codeAuditHypotheses, { origin, status: response.status })
+  const baseVerifyHint = asyncNextStepHint ? undefined : buildVerifyHint(method, pathTemplate, hintStatus, exchangeId, minted.length, unlockCount, capabilityId, principalId, { priorDeniedOnRoute, usedCapability: consumedCaps.length > 0, hasQueryToken }), corroboratedHint = renderVerifyCorroboratedReminder(asset.codeAuditHypotheses, { origin, status: response.status })
   const verifyHint = [baseVerifyHint, corroboratedHint].filter(Boolean).join(' ') || undefined
   const retryHint = [renderHeaderPresenceSentinelHint({ leads: asset.codeAuditHypotheses, origin, method, pathTemplate, status: hintStatus, principalId, headers, usedCapability: consumedCaps.length > 0, exchanges: ctx.exchanges, currentExchangeId: exchangeId }), renderWritePersonaRetryHint({ method, pathTemplate, status: hintStatus, principalId, principals: ctx.deps.principals, allowedPrincipalIds: ctx.allowedPrincipalIds(), origin })].filter(Boolean).join(' ') || undefined
+  const redactedBody = redactResponseBody(response, ctx) // re-redact AFTER minting: freshly vaulted values render as cap:capN handles, never raw
+  storeInspectBody(ctx, exchangeId, redactedBody)
   return outcomeSummary({
-    status: response.status, exchangeId, wireSent: true, ...describeSemanticOutcome(op, semantic, response.status), ...(rateLimitHeaders !== undefined ? { rateLimitHeaders } : {}),
-    ...(minted.length > 0 ? { mintedCapabilities: minted, mintedTransports, capabilitiesMinted, discoveredCapabilities } : {}),
-    ...(unlockCount > 0 ? { capabilityUnlocks: unlockCount } : {}),
-    ...(asyncNextStepHint !== undefined ? { asyncNextStepHint } : {}), ...(verifyHint !== undefined ? { verifyHint } : {}),
-    ...(authHint !== undefined ? { authHint } : {}), ...(retryHint !== undefined ? { retryHint } : {}),
-    bodyPreview: redactForPreview(response, ctx),
+    status: response.status, exchangeId, wireSent: true, ...describeSemanticOutcome(op, semantic, response.status), ...(rateLimitHeaders !== undefined ? { rateLimitHeaders } : {}), ...(minted.length > 0 ? { mintedCapabilities: minted, mintedTransports, capabilitiesMinted, discoveredCapabilities } : {}),
+    ...(unlockCount > 0 ? { capabilityUnlocks: unlockCount } : {}), ...(asyncNextStepHint !== undefined ? { asyncNextStepHint } : {}), ...(verifyHint !== undefined ? { verifyHint } : {}), ...(authHint !== undefined ? { authHint } : {}), ...(retryHint !== undefined ? { retryHint } : {}),
+    bodyPreview: redactedBody.slice(0, BODY_PREVIEW_CHARS), ...(redactedBody.length > BODY_PREVIEW_CHARS ? { bodyChars: redactedBody.length, bodyTruncated: true, inspectHint: `Preview truncated; call inspect_exchange({"exchangeId":"${exchangeId}","jsonPath":"$..."}) or page with offset/limit.` } : {}),
   })
 }
 
-async function executeRaceBurst(
-  ctx: Option7ToolContext,
-  branchId: string,
-  asset: CrownJewelAsset,
-  action: Extract<InvestigatorAction, { tool: 'race_burst' }>,
-): Promise<string> {
+async function executeRaceBurst(ctx: Option7ToolContext, branchId: string, asset: CrownJewelAsset, action: Extract<InvestigatorAction, { tool: 'race_burst' }>): Promise<string> {
   const principalId = typeof action.principalId === 'string' ? action.principalId.trim() : ''
   if (principalId.length === 0) return toolErrorSummary('race_burst', 'MISSING_PRINCIPAL', 'race_burst requires a non-empty principalId', 'Specify an allowed principalId from the system prompt.')
   const rawUrl = typeof action.url === 'string' ? action.url.trim() : ''
@@ -535,20 +459,14 @@ async function executeRaceBurst(
   const consumedCaps = [...new Set([...(capabilityId !== undefined ? [`cap:${capabilityId}`] : []), ...sub.usedCapabilityIds.map(id => `cap:${id}`), ...derived.capabilityIds.map(id => `cap:${id}`)])]
   const lease = ctx.ledger.acquireResourceLease(branchId, resourceId, { ttlMs: LEASE_TTL_MS, nowMs: ctx.now() })
   if (!lease.acquired) {
-    return outcomeSummary({
-      ok: false, errorCode: 'RESOURCE_LEASE_HELD', denied: 'RESOURCE_LEASE_HELD', resourceId,
-      ...(lease.holderInvestigatorId !== null ? { holder: lease.holderInvestigatorId } : {}), reason: lease.reason,
-    })
+    return outcomeSummary({ ok: false, errorCode: 'RESOURCE_LEASE_HELD', denied: 'RESOURCE_LEASE_HELD', resourceId, ...(lease.holderInvestigatorId !== null ? { holder: lease.holderInvestigatorId } : {}), reason: lease.reason })
   }
   ctx.ledger.registerResource({ investigatorId: branchId, resourceType: 'race_burst_target', resourceId, origin, createdAt: ctx.now() })
   try {
     const requestedCount = action.count ?? ctx.deps.raceBurstCount ?? 4
     const count = Math.min(20, Math.max(2, Math.floor(Number.isFinite(requestedCount) ? requestedCount : 4)))
     const race = ctx.deps.raceTransport ?? fanOutRace(ctx.deps.transport)
-    const responses = await race({
-      origin: target.origin, method, path: sub.path, headers: sub.headers, ...(sub.body !== undefined ? { body: sub.body } : {}), principalId,
-      ...(capabilityId !== undefined ? { capabilityId } : {}), count, ...(ctx.deps.raceTimeoutMs !== undefined ? { timeoutMs: ctx.deps.raceTimeoutMs } : {}),
-    })
+    const responses = await race({ origin: target.origin, method, path: sub.path, headers: sub.headers, ...(sub.body !== undefined ? { body: sub.body } : {}), principalId, ...(capabilityId !== undefined ? { capabilityId } : {}), count, ...(ctx.deps.raceTimeoutMs !== undefined ? { timeoutMs: ctx.deps.raceTimeoutMs } : {}) })
     ctx.counts.raceBurstsExecuted += 1
     const statusCounts: Record<string, number> = {}
     for (const r of responses) statusCounts[String(r.status)] = (statusCounts[String(r.status)] ?? 0) + 1
@@ -557,17 +475,10 @@ async function executeRaceBurst(
     const duplicateSuccessCount = successes.length >= 2 ? successes.length : 0
     const anomalyDetected = MUTATING_METHODS.has(method) && duplicateSuccessCount >= 2
     const durations = responses.map(r => r.durationMs).filter((d): d is number => typeof d === 'number' && Number.isFinite(d))
-    if (anomalyDetected) {
-      ctx.bus.publish({ kind: 'race_anomaly', assetId: asset.assetId, origin, method, pathTemplate, successCount: successes.length, totalSockets: responses.length, duplicateKeyUsed: Array.isArray(action.duplicateKeyEntries) })
-    }
+    if (anomalyDetected) ctx.bus.publish({ kind: 'race_anomaly', assetId: asset.assetId, origin, method, pathTemplate, successCount: successes.length, totalSockets: responses.length, duplicateKeyUsed: Array.isArray(action.duplicateKeyEntries) })
     const usedAt = ctx.now()
     const exchangeIds = successes.map(r => {
-      const exId = ctx.recordExchange({
-        origin, method, path, status: r.status, headers: { ...headers }, ...(body !== undefined ? { body } : {}), principalId,
-        ...(consumedCaps.length > 0 ? { consumedCapabilities: consumedCaps } : {}),
-        ...(derived.bindings.length > 0 ? { derivedCryptoBindings: derived.bindings } : {}),
-        isRaceBurst: true, ...(r.exchangeId ? { hostExchangeId: r.exchangeId } : {}),
-      })
+      const exId = ctx.recordExchange({ origin, method, path, status: r.status, headers: { ...headers }, ...(body !== undefined ? { body } : {}), principalId, ...(consumedCaps.length > 0 ? { consumedCapabilities: consumedCaps } : {}), ...(derived.bindings.length > 0 ? { derivedCryptoBindings: derived.bindings } : {}), isRaceBurst: true, ...(r.exchangeId ? { hostExchangeId: r.exchangeId } : {}) })
       if (capabilityId !== undefined) ctx.grid.recordCapabilityUsage({ capabilityId, handle: `cap:${capabilityId}`, exchangeId: exId, location: 'transport', usedAt })
       for (const u of sub.usages) ctx.grid.recordCapabilityUsage({ capabilityId: u.capabilityId, handle: `cap:${u.capabilityId}`, exchangeId: exId, location: u.location, usedAt })
       return exId
@@ -581,11 +492,7 @@ async function executeRaceBurst(
     const raceVerifyHint = anomalyDetected && exchangeIds[0]
       ? `Duplicate 2xx race burst (${successes.length}/${responses.length}) on ${method} ${pathTemplate}. Call verify_chain({"terminalExchangeId":"${exchangeIds[0]}","invariant":"state_conservation"}) now.`
       : undefined
-    return outcomeSummary({
-      raceBurst: true, count: responses.length, successCount: successes.length, duplicateSuccessCount, anomalyDetected,
-      spreadMs: durations.length >= 2 ? Math.max(...durations) - Math.min(...durations) : 0, statusCounts,
-      ...(exchangeIds.length > 0 ? { exchangeIds } : {}), ...(raceVerifyHint ? { verifyHint: raceVerifyHint } : {}), wireSent: true,
-    })
+    return outcomeSummary({ raceBurst: true, count: responses.length, successCount: successes.length, duplicateSuccessCount, anomalyDetected, spreadMs: durations.length >= 2 ? Math.max(...durations) - Math.min(...durations) : 0, statusCounts, ...(exchangeIds.length > 0 ? { exchangeIds } : {}), ...(raceVerifyHint ? { verifyHint: raceVerifyHint } : {}), wireSent: true })
   } finally {
     ctx.ledger.releaseResourceLease(branchId, resourceId)
     ctx.ledger.unregisterResource(branchId, resourceId)
@@ -597,12 +504,9 @@ async function executeForkBranch(ctx: Option7ToolContext, branchId: string, asse
   if (reason.length === 0) return toolErrorSummary('fork_branch', 'INVALID_TOOL_ARGS', 'fork_branch requires a non-empty reason', 'Provide a brief reason string describing the hypothesis for this branch.')
   const fork = ctx.forks.forkBranch(branchId, { reason, directive: typeof action.directive === 'string' ? action.directive : '' })
   if (!fork.ok) return outcomeSummary({ ok: false, errorCode: fork.code, forked: false, code: fork.code, message: fork.message })
-  const child = fork.branch
-  ctx.counts.forksCreated += 1
+  const child = fork.branch; ctx.counts.forksCreated += 1
   let identityOk = false
-  try { identityOk = ctx.forks.verifyPrefixIdentity(branchId, child.branchId) } catch (err) {
-    ctx.notes.push(`prefix identity check threw for ${child.branchId}: ${err instanceof Error ? err.message : String(err)}`)
-  }
+  try { identityOk = ctx.forks.verifyPrefixIdentity(branchId, child.branchId) } catch (err) { ctx.notes.push(`prefix identity check threw for ${child.branchId}: ${err instanceof Error ? err.message : String(err)}`) }
   if (identityOk) ctx.counts.prefixCachePreservedCount += 1
   else ctx.notes.push(`prefix identity check FAILED for child ${child.branchId} of ${branchId}`)
   ctx.forks.appendDelta(child.branchId, {
@@ -611,7 +515,7 @@ async function executeForkBranch(ctx: Option7ToolContext, branchId: string, asse
   })
   const confirmedBefore = ctx.confirmed.length
   let branchError: string | undefined
-  try { await ctx.runBranchLoop(child.branchId, asset, Math.min(ctx.maxTurns(), 6)) } catch (err) {
+  try { await ctx.runBranchLoop(child.branchId, asset, ctx.maxTurns()) } catch (err) {
     if (isRunStopError(ctx, err)) { ctx.forks.pruneBranch(child.branchId, 'run stopped during child branch'); throw err }
     branchError = (err instanceof Error ? err.message : String(err)).slice(0, 200)
     ctx.notes.push(`child branch '${child.branchId}' isolated error: ${branchError}`)
@@ -677,7 +581,7 @@ export function withRecordedTranscriptAdjudication(handler: SubmitVerifyScriptHa
     const v = await verifier({ draft: buildMinimalTenancyDraftStub(ex, true), asset, invariant, replay: async () => { throw new Error('recorded-transcript adjudication never replays') }, oracleHints: { oracle, terminalExchangeId: term.exchangeId } } as Option7VerifyRequest & { readonly oracleHints?: VerifyChainOracleHints })
     if (v.verified) return { confirmed: v.verified, reason: v.reason, findingId: String(v.evidence?.findingId ?? ''), origin: term.origin, method: term.method.toUpperCase(), path: term.pathAndQuery.split('?')[0] ?? '/', vulnClass: typeof v.evidence?.vulnClass === 'string' ? v.evidence.vulnClass : (args.vulnClass ?? oracle) }
     const mf = missingFactFields(v), slot = mf.missingFacts?.[0]; return { confirmed: false, reason: v.reason.slice(0, 240), failedStage: slot ? `missing_${slot}` : 'transcript_adjudication_rejected', rejectedBy: oracle, adjudicatorPath: oracle, missingFacts: mf.missingFacts ?? [], ...(slot ? { recoveryHint: personalizeRecoveryHint(describeMissingFactRecovery(slot), [...personas.values()].map(p => ({ id: p.handle, tenantId: p.tenantRef ?? null, role: p.privilege ?? p.roleLabel }))) } : {}) }
-  }, handler.getScriptBudget ? { getScriptBudget: handler.getScriptBudget } : {})
+  }, { ...(handler.getScriptBudget ? { getScriptBudget: handler.getScriptBudget } : {}), ...(handler.adjudicateClaim ? { verifyClaim: (claim: Parameters<NonNullable<SubmitVerifyScriptHandler['verifyClaim']>>[0], vulnClassHint?: string) => handler.adjudicateClaim!(claim, exchanges, vulnClassHint) } : {}) })
 }
 
 function buildDirectOracleCapDraft(ctx: Option7ToolContext, oracle: LiveTenancyOracleId, termEx: BrokerExchangeRecord, draft: CompiledReplayDraft): CompiledReplayDraft {
@@ -698,12 +602,12 @@ function recordDirectOracleStructuralReject(ledger: VerifyDedupLedger, key: stri
 
 async function executeVerifyChain(ctx: Option7ToolContext, branchId: string, asset: CrownJewelAsset, rawAction: Extract<InvestigatorAction, { tool: 'verify_chain' }>): Promise<string> {
   const action = rawAction as VerifyChainActionInput
-  const oracle: LiveTenancyOracleId | undefined = action.oracle === 'tenancy_canary' || action.oracle === 'intra_tenant_rbac_bfla' ? action.oracle : undefined
+  if (action.oracle === 'field_scope_rls' || action.oracle === 'identity_binding' || action.oracle === 'anti_abuse_parity') return executeVerifyClaim(ctx, branchId, asset, { ...action, probeExchangeId: action.terminalExchangeId }) // v11 oracles: typed claim args via verify_claim
+  const oracle: LiveTenancyOracleId | undefined = action.oracle === 'tenancy_canary' || action.oracle === 'intra_tenant_rbac_bfla' ? action.oracle : action.oracle === 'capability_lattice' ? 'intra_tenant_rbac_bfla' : undefined
   const mode: LiveTenancyVerifyMode | undefined = action.mode === 'read' || action.mode === 'write' || action.mode === 'delete' ? action.mode : undefined
   const rawOwner = typeof action.ownerExchangeId === 'string' && action.ownerExchangeId.trim().length > 0 ? action.ownerExchangeId.trim() : undefined
   const rawCtrl = typeof action.controlExchangeId === 'string' && action.controlExchangeId.trim().length > 0 ? action.controlExchangeId.trim() : undefined
-  const ownerExId = rawOwner ? (findRecordedExchange(ctx, rawOwner)?.exchangeId ?? rawOwner) : undefined
-  const ctrlExId = rawCtrl ? (findRecordedExchange(ctx, rawCtrl)?.exchangeId ?? rawCtrl) : undefined
+  const ownerExId = rawOwner ? (findRecordedExchange(ctx, rawOwner)?.exchangeId ?? rawOwner) : undefined, ctrlExId = rawCtrl ? (findRecordedExchange(ctx, rawCtrl)?.exchangeId ?? rawCtrl) : undefined
   const emitPreflight = (failedStage: VerifyChainPreflightRejectEvent['failedStage'], errorCode: string, terminalExchangeId?: string): void => {
     try { (ctx.deps.verifier as VerifyChainPreflightSink).onPreflightReject?.({ assetId: asset.assetId, failedStage, rejectedBy: 'option7_preflight', errorCode, ...(terminalExchangeId ? { terminalExchangeId: ctx.resolveHostExchangeId(terminalExchangeId) } : {}), ...(oracle ? { oracleId: oracle } : {}) }) } catch { /* telemetry never aborts tool */ }
   }
@@ -797,4 +701,100 @@ async function executeVerifyChain(ctx: Option7ToolContext, branchId: string, ass
   ctx.confirmedEndpoints?.record({ findingId: finding.findingId, origin: draft.terminal.origin, method: draft.terminal.method, path: draft.terminal.path, ...(terminalExchange ? { operationKey: exOperationKey(terminalExchange) } : {}), ...(typeof verdict.evidence?.oracleId === 'string' ? { oracleId: verdict.evidence.oracleId } : {}), ...(typeof verdict.evidence?.vulnClass === 'string' ? { vulnClass: verdict.evidence.vulnClass } : {}), invariantKind: invariant.kind, source: 'verify_chain' })
   ctx.bus.publish({ kind: 'invariant_falsified', assetId: asset.assetId, invariantKind: invariant.kind, principalId, findingId: finding.findingId, draftId, summary: verdict.reason })
   return outcomeSummary({ compiled: true, draftId, verified: true, findingId: finding.findingId, reason: verdict.reason })
+}
+
+function storeInspectBody(ctx: Option7ToolContext, exchangeId: string, body: string): void {
+  let bodies = INSPECT_BODIES.get(ctx.exchanges)
+  if (!bodies) INSPECT_BODIES.set(ctx.exchanges, bodies = new Map())
+  bodies.set(exchangeId, body)
+  if (bodies.size > INSPECT_MAX_BODIES_PER_RUN) bodies.delete(bodies.keys().next().value!)
+}
+/** Minimal `$`-rooted JSON path (`.key`, `[N]`, `['key']`) over a parsed redacted body; `ok: false` on malformed paths (never partially applied). */
+export function evalJsonPath(root: unknown, path: string): { readonly ok: boolean; readonly found: boolean; readonly value?: unknown } {
+  const p = path.trim()
+  if (!p.startsWith('$')) return { ok: false, found: false }
+  let cur: unknown = root, consumed = 1
+  for (const m of p.slice(1).matchAll(/\.([A-Za-z_$][\w$-]*)|\[(\d+)\]|\[['"]([^'"\]]*)['"]\]/g)) {
+    if (m.index !== consumed - 1) return { ok: false, found: false }
+    consumed += m[0].length
+    if (m[2] !== undefined) { if (!Array.isArray(cur) || Number(m[2]) >= cur.length) return { ok: true, found: false }; cur = cur[Number(m[2])]; continue }
+    const key = m[1] ?? m[3] ?? ''
+    if (!isPlainRecord(cur) || !Object.hasOwn(cur, key)) return { ok: true, found: false }
+    cur = cur[key]
+  }
+  return consumed === p.length ? { ok: true, found: true, value: cur } : { ok: false, found: false }
+}
+const pageText = (text: string, action: Readonly<Record<string, unknown>>): Record<string, unknown> => {
+  const num = (v: unknown, d: number): number => (typeof v === 'number' && Number.isFinite(v) ? Math.floor(v) : d)
+  const offset = Math.min(Math.max(0, num(action.offset, 0)), text.length), limit = Math.min(Math.max(1, num(action.limit, BODY_PREVIEW_CHARS)), INSPECT_PAGE_MAX_CHARS)
+  const slice = text.slice(offset, offset + limit)
+  return { totalChars: text.length, offset, returnedChars: slice.length, ...(offset + slice.length < text.length ? { nextOffset: offset + slice.length } : {}), text: slice }
+}
+/** `inspect_exchange`: the full REDACTED response body of a recorded exchange — exact JSON path lookup or paged slices (zero wire traffic). */
+function executeInspectExchange(ctx: Option7ToolContext, action: Readonly<Record<string, unknown>>): string {
+  const raw = typeof action.exchangeId === 'string' ? action.exchangeId.trim() : '', ex = raw ? findRecordedExchange(ctx, raw) : undefined
+  if (!ex) return toolErrorSummary('inspect_exchange', 'UNKNOWN_EXCHANGE_ID', `inspect_exchange: unknown exchangeId '${raw}'`, `Cite an exchangeId recorded in this run (recent: ${ctx.exchanges.slice(-8).map(e => e.exchangeId).join(', ')}).`)
+  const body = INSPECT_BODIES.get(ctx.exchanges)?.get(ex.exchangeId)
+  if (body === undefined) return toolErrorSummary('inspect_exchange', 'BODY_NOT_CAPTURED', `inspect_exchange: no response body was captured for ${ex.exchangeId}`, 'Only http_send exchanges keep a redacted body (race_burst replicas keep metadata); re-send via http_send to inspect it.', { exchangeId: ex.exchangeId })
+  const meta = { ok: true, tool: 'inspect_exchange', exchangeId: ex.exchangeId, method: ex.method, path: ex.path, status: ex.status, principalId: ex.personaId ?? 'anon', wireSent: false }
+  const jsonPath = typeof action.jsonPath === 'string' ? action.jsonPath.trim() : ''
+  if (jsonPath.length === 0) return outcomeSummary({ ...meta, ...pageText(body, action) })
+  const json = parseResponseJson(body, ex.responseHeaders, ex.origin)
+  if (json === undefined) return toolErrorSummary('inspect_exchange', 'BODY_NOT_JSON', `inspect_exchange: ${ex.exchangeId} body is not JSON / RSC Flight`, 'Omit jsonPath and page the raw body with offset/limit.', { exchangeId: ex.exchangeId })
+  const hit = evalJsonPath(json, jsonPath)
+  if (!hit.ok) return toolErrorSummary('inspect_exchange', 'INVALID_JSON_PATH', `inspect_exchange: unsupported jsonPath '${jsonPath.slice(0, 120)}'`, 'Use $-rooted dot/bracket paths such as $.data.createNote.id or $[0].result.data.json.id.')
+  const valueType = !hit.found ? 'missing' : hit.value === null ? 'null' : Array.isArray(hit.value) ? 'array' : typeof hit.value
+  return outcomeSummary({ ...meta, jsonPath, found: hit.found, valueType, ...(hit.found ? pageText(typeof hit.value === 'string' ? hit.value : JSON.stringify(hit.value) ?? 'null', action) : {}) })
+}
+
+function recordHostAdjudicatedFinding(ctx: Option7ToolContext, asset: CrownJewelAsset, res: HostAdjudicatedToolOutcome, draftId: string, principalId: string): void {
+  const kind = res.oracleId.includes('tenancy') || res.oracleId === 'field_scope_rls' ? 'tenant_isolation' : 'privilege_boundary', invariant = asset.invariants.find(i => i.kind === kind) ?? asset.invariants[0]
+  const origin = res.origin ?? asset.origins[0] ?? ctx.allowedOrigins[0] ?? '', method = (res.method ?? 'GET').toUpperCase(), path = res.path ?? '/', findingId = res.findingId ?? `v9_finding_${ctx.confirmed.length + 1}`, invariantKind = invariant?.kind ?? kind
+  ctx.confirmed.push({ findingId, assetId: asset.assetId, invariantKind, principalId, draftId, summary: res.reason, terminal: { origin, method, path, impactTier: MUTATING_METHODS.has(method) ? 'privileged_state_mutation' : 'read_disclosure' }, verifierReason: res.reason })
+  ctx.confirmedEndpoints?.record({ findingId, origin, method, path, oracleId: res.oracleId, vulnClass: res.vulnClass, invariantKind, source: 'verify_chain' })
+  ctx.bus.publish({ kind: 'invariant_falsified', assetId: asset.assetId, invariantKind, principalId, findingId, draftId, summary: res.reason })
+}
+const adjudicatedSummary = (tool: string, oracle: string, res: HostAdjudicatedToolOutcome, roster: readonly HintPersona[], extra: Readonly<Record<string, unknown>>): string => outcomeSummary({
+  tool, oracle, verified: res.confirmed, reason: res.reason, adjudicatorPath: res.adjudicatorPath, ...extra, ...(res.findingId ? { findingId: res.findingId } : {}), ...(res.replayVerifiedCount !== undefined ? { replayVerifiedCount: res.replayVerifiedCount } : {}),
+  ...(res.confirmed ? {} : { rejectedBy: res.rejectedBy, missingFacts: res.missingFact ? [res.missingFact] : [], ...(res.missingFact || res.recoveryHint ? { nextActionHint: personalizeRecoveryHint(res.recoveryHint ?? describeMissingFactRecovery(res.missingFact!), roster) } : {}) }),
+})
+const strArg = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
+/** `verify_claim`: point the HostTranscriptAdjudicator straight at recorded exchange ids (K1 via the direct-oracle `verify_chain` seam; K2a / K3 / K4 / M6b as typed v11 claims) — never gated behind the causal autocompiler. */
+async function executeVerifyClaim(ctx: Option7ToolContext, branchId: string, asset: CrownJewelAsset, action: Readonly<Record<string, unknown>>): Promise<string> {
+  const oracle = strArg(action.oracle)
+  if (oracle === 'tenancy_canary') return executeVerifyChain(ctx, branchId, asset, { tool: 'verify_chain', oracle, terminalExchangeId: strArg(action.probeExchangeId) || strArg(action.terminalExchangeId), ...Object.fromEntries(['ownerExchangeId', 'controlExchangeId', 'mode', 'invariant'].filter(k => strArg(action[k])).map(k => [k, strArg(action[k])])) } as VerifyChainActionInput)
+  const verifyClaim = ctx.deps.oracleHandlers?.submitVerifyScript?.verifyClaim
+  if (!verifyClaim) return toolErrorSummary('verify_claim', 'VERIFY_CLAIM_UNAVAILABLE', 'verify_claim is not wired for this run (no host transcript adjudicator).', 'Use verify_chain or submit_verify_script.')
+  const built = buildV11ClaimFromArgs(action, id => { const ex = findRecordedExchange(ctx, id); return ex ? ctx.resolveHostExchangeId(ex.exchangeId) : null })
+  if (!built.ok) return toolErrorSummary('verify_claim', built.errorCode, `verify_claim (${oracle || 'no oracle'}): ${built.errorCode === 'UNKNOWN_EXCHANGE_ID' ? 'unknown exchange id(s)' : 'missing argument(s)'}: ${built.missing.join(', ')}`, built.errorCode === 'UNKNOWN_EXCHANGE_ID' ? 'Cite exchange ids recorded in this run (ex_N from http_send).' : `Pass oracle (one of ${VERIFY_CLAIM_ORACLES.join(' | ')}) and its required exchange ids.`, { missing: built.missing })
+  const res = await verifyClaim(built.claim, strArg(action.vulnClass) || undefined)
+  if (res.confirmed) recordHostAdjudicatedFinding(ctx, asset, res, `claim_${oracle}`, strArg(action.attackerPrincipal) || 'host_transcript')
+  return adjudicatedSummary('verify_claim', oracle, res, ctx.deps.principals, { directClaim: true })
+}
+const EXPERIMENT_ORACLE_CLASS: Readonly<Record<string, AdjudicatorBugClass>> = { tenancy_canary: 'authz_tenancy', intra_tenant_rbac_bfla: 'authz_rbac', capability_lattice: 'authz_rbac' }
+const EXPERIMENT_ARM_ROLES: ReadonlySet<string> = new Set(['victim_setup', 'privileged_control', 'attacker_baseline', 'before_readback', 'probe', 'after_readback', 'anon_control', 'denied_control'])
+/** `run_experiment`: host-executed multi-arm plan (fresh per-persona credentials + CSRF), adjudicated + clean-replayed by the shared `executeExperimentPlan`. */
+async function executeRunExperiment(ctx: Option7ToolContext, asset: CrownJewelAsset, action: Readonly<Record<string, unknown>>): Promise<string> {
+  const run = ctx.deps.oracleHandlers?.runExperimentPlan, oracle = strArg(action.oracle), bugClass = EXPERIMENT_ORACLE_CLASS[oracle]
+  if (!run) return toolErrorSummary('run_experiment', 'RUN_EXPERIMENT_UNAVAILABLE', 'run_experiment is not wired for this run.', 'Record each arm with http_send and call verify_chain / verify_claim.')
+  if (!bugClass) return toolErrorSummary('run_experiment', 'UNSUPPORTED_ORACLE', `run_experiment adjudicates ${Object.keys(EXPERIMENT_ORACLE_CLASS).join(' | ')} plans (got '${oracle}')`, 'For field_scope_rls / identity_binding / anti_abuse_parity, record each arm with http_send then call verify_claim with the exchange ids.')
+  const seedId = strArg(action.seedExchangeId), seed = seedId ? findRecordedExchange(ctx, seedId) : undefined
+  if (seedId && !seed) return toolErrorSummary('run_experiment', 'UNKNOWN_EXCHANGE_ID', `run_experiment: unknown seedExchangeId '${seedId}'`, 'Cite a recorded victim create exchange (ex_N) or include an explicit victim_setup arm.')
+  const rawArms = Array.isArray(action.arms) ? action.arms.filter(isPlainRecord) : []
+  const seedArm = seed && !rawArms.some(a => a.role === 'victim_setup') ? [{ role: 'victim_setup', principalId: seed.personaId ?? 'anon', origin: seed.origin, method: seed.method, path: seed.path, ...(typeof seed.body === 'string' ? { body: seed.body } : {}), ...(seed.headers?.['content-type'] ? { headers: { 'content-type': seed.headers['content-type'] } } : {}) }] : []
+  const arms: ExperimentArm[] = []
+  for (const [i, a] of [...seedArm, ...rawArms].entries()) {
+    const role = strArg(a.role), principalId = strArg(a.principalId), method = (strArg(a.method) || 'GET').toUpperCase(), norm = normalizeHttpOriginAndPath(strArg(a.origin) || asset.origins[0] || ctx.allowedOrigins[0] || '', strArg(a.path))
+    if (!EXPERIMENT_ARM_ROLES.has(role) || principalId.length === 0 || !HTTP_METHODS.has(method) || !norm.ok) return toolErrorSummary('run_experiment', 'INVALID_TOOL_ARGS', `run_experiment arm ${i}: needs role (${[...EXPERIMENT_ARM_ROLES].join('|')}), principalId, method and a relative path${norm.ok ? '' : ` (${norm.message})`}`, 'Fix the arm and retry.', { armIndex: i })
+    const originDenied = checkAllowedOrigin(ctx, 'run_experiment', norm.origin)
+    if (originDenied !== null) return originDenied
+    assertPrincipalAllowed(principalId, ctx.principalPolicy(), { origin: norm.origin, routeKey: `${norm.origin} ${method} ${normalizePathTemplate(norm.path)}` })
+    const headers = coerceStringRecord(a.headers), body = typeof a.body === 'string' ? a.body : undefined
+    arms.push({ role: role as ExperimentArmRole, origin: norm.origin, method, path: norm.path, ...(Object.keys(headers).length > 0 ? { headers } : {}), ...(body !== undefined ? { body } : {}), ...(isAnonPrincipal(principalId.toLowerCase()) ? {} : { principalId }) })
+  }
+  if (arms.length === 0 || arms.length > 16 || !arms.some(a => a.role === 'probe')) return toolErrorSummary('run_experiment', 'INVALID_TOOL_ARGS', `run_experiment needs 1-16 arms including a probe arm (got ${arms.length})`, 'Add the attacker/member probe arm (plus victim_setup / controls) and retry.')
+  const mode = strArg(action.mode), vulnClassHint = strArg(action.vulnClass), canary = strArg(action.canary)
+  const res = await run({ bugClass, origin: arms.at(-1)!.origin, arms, ...(mode === 'read' || mode === 'write' || mode === 'delete' ? { mode } : {}), ...(vulnClassHint ? { vulnClassHint } : {}), ...(canary ? { canary } : {}) })
+  if (res.confirmed) recordHostAdjudicatedFinding(ctx, asset, res, `experiment_${oracle}`, arms.findLast(a => a.role === 'probe')?.principalId ?? 'anon')
+  return adjudicatedSummary('run_experiment', oracle, res, ctx.deps.principals, { hostExchangeIds: res.exchangeIds.slice(0, 16), wireSent: true })
 }
