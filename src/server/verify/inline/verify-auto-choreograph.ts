@@ -84,23 +84,20 @@ const normKey = (s: string): string => s.trim().toLowerCase().replace(/[_-]/g, '
 
 function lookupPersona(personas: ReadonlyMap<string, ResolvedPersona>, handle: string | null | undefined): ResolvedPersona | undefined {
   if (!handle) return undefined
-  const direct = personas.get(handle)
-  if (direct) return direct
+  const direct = personas.get(handle); if (direct) return direct
   const want = norm(handle)
   for (const [k, v] of personas) if (norm(k) === want || norm(v.handle) === want) return v
   return undefined
 }
 function tenantOf(p: ResolvedPersona | undefined): string {
   if (!p) return ''
-  const direct = norm(p.tenantRef)
-  if (isNamedTenant(direct)) return direct
+  const direct = norm(p.tenantRef); if (isNamedTenant(direct)) return direct
   const first = norm(classifyPersonaMetadata({ handle: p.handle, roleLabel: p.roleLabel, privilege: p.privilege, tenantRef: p.tenantRef }).tenants[0])
   return isNamedTenant(first) ? first : ''
 }
 function roleInfoOf(p: ResolvedPersona | undefined): { role: string | null; rank: number } {
   if (!p) return { role: null, rank: -1 }
-  const priv = norm(p.privilege)
-  if (priv) return Object.hasOwn(ROLE_RANK, priv) ? { role: priv, rank: ROLE_RANK[priv]! } : { role: priv, rank: -1 }
+  const priv = norm(p.privilege); if (priv) return Object.hasOwn(ROLE_RANK, priv) ? { role: priv, rank: ROLE_RANK[priv]! } : { role: priv, rank: -1 }
   const labelTokens = new Set(norm(p.roleLabel).split(TOKEN_BOUNDARY_RE).filter(Boolean))
   for (const r of ROLE_ORDER) if (labelTokens.has(r)) return { role: r, rank: ROLE_RANK[r]! }
   const cls = classifyPersonaMetadata({ handle: p.handle, roleLabel: p.roleLabel, privilege: p.privilege, tenantRef: p.tenantRef })
@@ -690,6 +687,10 @@ export async function choreographMissingControls(input: ChoreographMissingContro
   }
 }
 
+const canonQuery = (pq: string): string => [...new URLSearchParams((pq.split('#')[0] ?? '').split('?')[1] ?? '').entries()].sort(([ak, av], [bk, bv]) => ak.localeCompare(bk) || av.localeCompare(bv)).map(([k, v]) => `${k}=${v}`).join('&')
+const sameFactPathAndQuery = (a: HostExchangeFact, b: HostExchangeFact): boolean => norm(a.origin) === norm(b.origin) && basePathOf(a.pathAndQuery) === basePathOf(b.pathAndQuery) && canonQuery(a.pathAndQuery) === canonQuery(b.pathAndQuery)
+const canonicalizeFactBody = (raw: string | null): string => { if (raw === null) return ''; const p = parseJsonSafe(raw); return p !== undefined ? JSON.stringify(p) : raw }
+
 /** Build a host-resolved `V11IntraTenantRbacClaim` for opaque (non-lexical) role tokens so K3 lattice adjudicates directly. */
 export function buildOpaqueRoleRbacClaim(params: {
   readonly factLog: HostFactLog; readonly ordered: readonly HostExchangeFact[]; readonly termFact: HostExchangeFact | undefined
@@ -698,21 +699,30 @@ export function buildOpaqueRoleRbacClaim(params: {
 }): V11IntraTenantRbacClaim | null {
   const { factLog, ordered, termFact, operationKey, personas, ownerExchangeId, hostRolePremises } = params
   if (!termFact || isAnonHandle(termFact.actor)) return null
-  const pRec = lookupPersona(personas, termFact.actor), probeRole = norm(roleOf(pRec) ?? termFact.actorRole)
+  const pRec = lookupPersona(personas, termFact.actor), probeRole = norm(roleOf(pRec) ?? termFact.actorRole), probeRank = probeRole && Object.hasOwn(ROLE_RANK, probeRole) ? ROLE_RANK[probeRole]! : -1
   const premise = operationKey ? hostRolePremises?.find(p => p.hostVerified === true && p.operationKey === operationKey) : undefined
-  const reqRole = norm(premise?.requiredRole)
+  const reqRole = norm(premise?.requiredRole), reqRank = reqRole && Object.hasOwn(ROLE_RANK, reqRole) ? ROLE_RANK[reqRole]! : -1
   if (!((probeRole !== '' && !Object.hasOwn(ROLE_RANK, probeRole)) || (reqRole !== '' && !Object.hasOwn(ROLE_RANK, reqRole)))) return null
-  const probeTenant = norm(termFact.actorTenant) || tenantOf(pRec)
+  const probeTenant = norm(termFact.actorTenant) || tenantOf(pRec), termDecoded = decodeFact(termFact)
+  const termBodyCanon = termDecoded.transport === 'rest' ? '' : canonicalizeFactBody(termFact.rawRequestBody)
   const tenantOfFact = (f: HostExchangeFact): string => norm(f.actorTenant) || tenantOf(f.actor ? lookupPersona(personas, f.actor) : undefined)
   const roleOfFact = (f: HostExchangeFact): string => norm(roleOf(f.actor ? lookupPersona(personas, f.actor) : undefined) ?? f.actorRole)
-  const matchesPriv = (f: HostExchangeFact): boolean =>
-    f.exchangeId !== termFact.exchangeId && f.seq < termFact.seq && !isAnonHandle(f.actor)
-    && norm(f.actor) !== norm(termFact.actor) && tenantOfFact(f) === probeTenant
-    && (f.status ?? 0) >= 200 && (f.status ?? 0) < 300 && decodeFact(f).operationKey === operationKey
+  const rankOfFact = (f: HostExchangeFact): number => { const r = roleOfFact(f); return r && Object.hasOwn(ROLE_RANK, r) ? ROLE_RANK[r]! : -1 }
+  const matchesPriv = (f: HostExchangeFact): boolean => {
+    if (f.exchangeId === termFact.exchangeId || f.seq >= termFact.seq || isAnonHandle(f.actor) || norm(f.actor) === norm(termFact.actor) || tenantOfFact(f) !== probeTenant) return false
+    if ((f.status ?? 0) < 200 || (f.status ?? 0) >= 300 || !sameFactPathAndQuery(f, termFact)) return false
+    const fRole = roleOfFact(f), fRank = rankOfFact(f)
+    if (reqRole && (reqRank >= 0 ? (fRole !== reqRole && fRank < reqRank) : fRole !== reqRole)) return false
+    if ((probeRank >= 0 && fRank >= 0 && fRank <= probeRank) || (termDecoded.transport !== 'rest' && canonicalizeFactBody(f.rawRequestBody) !== termBodyCanon)) return false
+    const fDec = decodeFact(f)
+    if (fDec.operationKey !== operationKey) return false
+    if (f.rawResponseBody === null) return true
+    const fJson = parseJsonSafe(f.rawResponseBody)
+    return decodeProtocolResponse(fDec, { status: f.status!, headers: f.responseHeaders, body: f.rawResponseBody, ...(fJson !== undefined ? { json: fJson } : {}) }).outcome === 'ok'
+  }
   const explicitPriv = ownerExchangeId ? factLog.getExchange(ownerExchangeId) : undefined
-  const privCandidates = ordered.filter(matchesPriv).reverse()
-  const privFact = (explicitPriv && matchesPriv(explicitPriv) ? explicitPriv : undefined)
-    ?? (reqRole ? privCandidates.find(f => roleOfFact(f) === reqRole) : undefined) ?? privCandidates[0]
+  const privCandidates = ordered.filter(matchesPriv).sort((a, b) => (rankOfFact(b) - rankOfFact(a)) || (b.seq - a.seq))
+  const privFact = (explicitPriv && matchesPriv(explicitPriv) ? explicitPriv : undefined) ?? privCandidates[0]
   return {
     oracle: 'intra_tenant_rbac', probeExchangeId: termFact.exchangeId, ...(privFact ? { privilegedControlExchangeId: privFact.exchangeId } : {}),
     anonExchangeIds: ordered.filter(f => isAnonHandle(f.actor)).map(f => f.exchangeId),
@@ -722,19 +732,14 @@ export function buildOpaqueRoleRbacClaim(params: {
 }
 
 export interface RunChoreographedAdjudicationParams {
-  readonly baseInput: AdjudicateTranscriptInput; readonly factLog: HostFactLog; readonly personas: ReadonlyMap<string, ResolvedPersona>
-  readonly adjudicate: (input: AdjudicateTranscriptInput) => TranscriptAdjudicationOutcome
-  readonly sendAsPersona?: ChoreographSendAsPersona; readonly privilegedWitnessCandidates?: readonly ExperimentArm[]
-  readonly baselineCollectionCandidates?: readonly ExperimentArm[]; readonly victimSeedCandidates?: readonly ExperimentArm[]; readonly maxChoreographExchanges?: number
+  readonly baseInput: AdjudicateTranscriptInput; readonly factLog: HostFactLog; readonly personas: ReadonlyMap<string, ResolvedPersona>; readonly adjudicate: (input: AdjudicateTranscriptInput) => TranscriptAdjudicationOutcome
+  readonly sendAsPersona?: ChoreographSendAsPersona; readonly privilegedWitnessCandidates?: readonly ExperimentArm[]; readonly baselineCollectionCandidates?: readonly ExperimentArm[]; readonly victimSeedCandidates?: readonly ExperimentArm[]; readonly maxChoreographExchanges?: number
 }
-
 /** Adjudicate once, auto-choreograph missing controls on typed reject, then re-invoke the untouched kernel once. */
 export async function runChoreographedAdjudication(params: RunChoreographedAdjudicationParams): Promise<TranscriptAdjudicationOutcome> {
-  const { baseInput, factLog, personas, adjudicate, sendAsPersona } = params
-  const first = adjudicate(baseInput)
+  const { baseInput, factLog, personas, adjudicate, sendAsPersona } = params, first = adjudicate(baseInput)
   if (first.confirmed || !first.missingFact || !sendAsPersona) return first
-  const ordered = factLog.orderedExchanges()
-  const resolvedTermId = baseInput.terminalExchangeId ?? [...ordered].reverse().find(f => resolveCanonicalArm(f.sessionRole, f.arm) === 'probe')?.exchangeId ?? ordered[ordered.length - 1]?.exchangeId
+  const ordered = factLog.orderedExchanges(), resolvedTermId = baseInput.terminalExchangeId ?? [...ordered].reverse().find(f => resolveCanonicalArm(f.sessionRole, f.arm) === 'probe')?.exchangeId ?? ordered[ordered.length - 1]?.exchangeId
   if (!resolvedTermId) return first
   const choreo = await choreographMissingControls({
     slot: first.missingFact, oracleId: first.oracleId, rejectedBy: first.rejectedBy, factLog, personas, terminalExchangeId: resolvedTermId, sendAsPersona,
@@ -744,14 +749,9 @@ export async function runChoreographedAdjudication(params: RunChoreographedAdjud
     ...(params.victimSeedCandidates ? { victimSeedCandidates: params.victimSeedCandidates } : {}), ...(params.maxChoreographExchanges !== undefined ? { maxExchanges: params.maxChoreographExchanges } : {}),
   })
   if (!choreo.choreographed) return first
-  const nextClaim: V11OracleClaim | undefined = baseInput.v11Claim?.oracle === 'intra_tenant_rbac'
-    ? { ...baseInput.v11Claim, probeExchangeId: choreo.terminalExchangeId ?? baseInput.v11Claim.probeExchangeId, ...(choreo.ownerExchangeId ? { privilegedControlExchangeId: choreo.ownerExchangeId } : {}), ...(choreo.controlExchangeId ? { anonExchangeIds: [...new Set([...(baseInput.v11Claim.anonExchangeIds ?? []), choreo.controlExchangeId])] } : {}) }
-    : baseInput.v11Claim
+  const nextClaim: V11OracleClaim | undefined = baseInput.v11Claim?.oracle === 'intra_tenant_rbac' ? { ...baseInput.v11Claim, probeExchangeId: choreo.terminalExchangeId ?? baseInput.v11Claim.probeExchangeId, ...(choreo.ownerExchangeId ? { privilegedControlExchangeId: choreo.ownerExchangeId } : {}), ...(choreo.controlExchangeId ? { anonExchangeIds: [...new Set([...(baseInput.v11Claim.anonExchangeIds ?? []), choreo.controlExchangeId])] } : {}) } : baseInput.v11Claim
   const mergedLedger = choreo.mintedRecords?.length ? [...(baseInput.hostMintLedger ?? []), ...choreo.mintedRecords] : baseInput.hostMintLedger
-  const second = adjudicate({
-    ...baseInput, ...(choreo.terminalExchangeId ? { terminalExchangeId: choreo.terminalExchangeId } : {}), ...(choreo.ownerExchangeId ? { ownerExchangeId: choreo.ownerExchangeId } : {}),
-    ...(choreo.controlExchangeId ? { controlExchangeId: choreo.controlExchangeId } : {}), ...(mergedLedger ? { hostMintLedger: mergedLedger } : {}), ...(nextClaim ? { v11Claim: nextClaim } : {}),
-  })
+  const second = adjudicate({ ...baseInput, ...(choreo.terminalExchangeId ? { terminalExchangeId: choreo.terminalExchangeId } : {}), ...(choreo.ownerExchangeId ? { ownerExchangeId: choreo.ownerExchangeId } : {}), ...(choreo.controlExchangeId ? { controlExchangeId: choreo.controlExchangeId } : {}), ...(mergedLedger ? { hostMintLedger: mergedLedger } : {}), ...(nextClaim ? { v11Claim: nextClaim } : {}) })
   return { ...second, autoChoreographed: true, choreographedSteps: choreo.steps, evidence: { ...second.evidence, autoChoreographed: true, choreographedExchanges: choreo.exchangesSent, ...(choreo.latticeDominanceObserved ? { k3LatticeWitnessConfirmed: true } : {}) } }
 }
 export type LiveChoreographTransport = (req: { readonly origin: string; readonly method: string; readonly path: string; readonly headers: Readonly<Record<string, string>>; readonly body?: string; readonly principalId?: string }) => Promise<{ readonly status: number; readonly exchangeId: string; readonly headers?: Readonly<Record<string, string>>; readonly bodyText?: string }>
@@ -770,21 +770,18 @@ export function selectLiveWitnessCandidates(routes: readonly LiveChoreographRout
   for (const r of routes ?? []) {
     if (out.length >= MAX_WITNESS_CANDIDATES) break
     const path = r.pathTemplate.trim()
-    if (norm(r.origin).replace(/\/+$/, '') !== originLc || r.method.toUpperCase() !== 'GET' || r.isMutation || r.isAuthInfra) continue
-    if (!path.startsWith('/') || /[{}:*?#]/.test(path) || seen.has(path) || !PRIVILEGED_SURFACE_RE.test(path) || UNSAFE_WITNESS_RE.test(path)) continue
+    if (norm(r.origin).replace(/\/+$/, '') !== originLc || r.method.toUpperCase() !== 'GET' || r.isMutation || r.isAuthInfra || !path.startsWith('/') || /[{}:*?#]/.test(path) || seen.has(path) || !PRIVILEGED_SURFACE_RE.test(path) || UNSAFE_WITNESS_RE.test(path)) continue
     seen.add(path); out.push({ role: 'privileged_control', origin: r.origin, method: 'GET', path })
   }
   return out
 }
-
 /** Live `RequestBroker` persona sender + route-catalog K3 witness candidates for `adjudicateTranscriptWithChoreography`. */
 export function createLiveChoreographySeam(params: LiveChoreographySeamParams): LiveChoreographySeam {
   const done = new Set<string>()
   const sendAsPersona: ChoreographSendAsPersona = async (persona, req) => {
     let res: Awaited<ReturnType<LiveChoreographTransport>>
-    try {
-      res = await params.transport({ origin: req.origin, method: req.method, path: mergePathAndQuery(req.path, req.query), headers: req.headers ?? {}, ...(req.body !== undefined ? { body: req.body } : {}), ...(isAnonHandle(persona) ? {} : { principalId: persona }) })
-    } catch (err) { if (params.isRunStop(err)) throw err; throw new ChoreographStepUnsent(err instanceof Error ? err.name : 'broker_error') }
+    try { res = await params.transport({ origin: req.origin, method: req.method, path: mergePathAndQuery(req.path, req.query), headers: req.headers ?? {}, ...(req.body !== undefined ? { body: req.body } : {}), ...(isAnonHandle(persona) ? {} : { principalId: persona }) }) }
+    catch (err) { if (params.isRunStop(err)) throw err; throw new ChoreographStepUnsent(err instanceof Error ? err.name : 'broker_error') }
     if (!res.exchangeId) throw new ChoreographStepUnsent('missing_exchange_id')
     const rec = [...params.recordedExchanges].reverse().find(x => x.exchangeId === res.exchangeId), body = rec?.responseBody ?? res.bodyText
     return { exchangeId: res.exchangeId, status: res.status, headers: rec?.responseHeaders ?? res.headers ?? {}, ...(body !== undefined ? { body } : {}), ...(rec?.responseJson !== undefined ? { json: rec.responseJson } : {}) }
@@ -792,8 +789,7 @@ export function createLiveChoreographySeam(params: LiveChoreographySeamParams): 
   return {
     argsFor(terminalExchangeId, origin, oracleId, terminalPath) {
       if (!isV11ControlChoreographyEnabled(params.env ?? process.env)) return null
-      const key = `${terminalExchangeId}|${oracleId}`
-      if (done.has(key)) return null; done.add(key)
+      const key = `${terminalExchangeId}|${oracleId}`; if (done.has(key)) return null; done.add(key)
       return { sendAsPersona, privilegedWitnessCandidates: selectLiveWitnessCandidates(params.routes, origin, terminalPath), probeBoundary: spec => probeBoundaryOverSender(spec, sendAsPersona, err => !(err instanceof ChoreographStepUnsent)) }
     },
   }

@@ -520,7 +520,8 @@ for (const dialect of DIALECTS) {
       assert.equal(verdict.reproduced, false)
       assert.equal(verdict.reason, 'attacker_probe_denied')
       assert.equal(verdict.rejectedAt, 1)
-      assert.equal(verdict.exchangeCount, 2)
+      assert.equal(verdict.exchangeCount, 3)
+      assert.deepEqual(verdict.pass1.steps.map(s => s.step), ['victim_mint', 'victim_readback', 'attacker_probe'])
       assert.equal(queue.issued.length, 1)
     })
   })
@@ -787,7 +788,7 @@ test('live choreography seam exposes probe_boundary over the broker sender; exch
       assert.equal(out.screen.reproduced, reproduced)
       assert.equal(out.exchanges.length, out.screen.exchangeCount)
       assert.deepEqual(out.exchanges.map(e => e.exchangeId), out.exchanges.map((_, i) => `seam_${i + 1}`))
-      assert.deepEqual(fixture.requests.map(r => r.persona).slice(0, 2), ['victim', 'attacker'])
+      assert.deepEqual(fixture.requests.map(r => r.persona).slice(0, 3), ['victim', 'victim', 'attacker'])
     })
   }
   const offSeam = createLiveChoreographySeam({ transport: seamTransport(), recordedExchanges: [], routes: [], isRunStop: () => false, env: { KOVO_V11_CONTROL_CHOREOGRAPHY: '0' } })

@@ -204,14 +204,15 @@ test('1: prove_boundary schema is registered and offered alongside verify_chain 
 })
 
 test('2: pass-2 exchanges map to the class-specific direct-oracle verify action', () => {
-  const ids = { victim_mint: 'ex_5', attacker_probe: 'ex_6', anon_control: 'ex_7', victim_readback: 'ex_8' } as const
+  const ids = { victim_mint: 'ex_5', victim_readback: 'ex_6', attacker_probe: 'ex_7', anon_control: 'ex_8' } as const
   const extra = { canary: 'kovo_tc_0123456789abcdef0123456789abcdef', objectId: 'note_1', fieldPath: 'canary' }
-  assert.deepEqual(buildVerifyAction('bola', 'GET', ids, extra), { tool: 'verify_chain', oracle: 'tenancy_canary', terminalExchangeId: 'ex_6', ownerExchangeId: 'ex_5', controlExchangeId: 'ex_7', mode: 'read' })
-  assert.equal(buildVerifyAction('cross_tenant_write', 'PATCH', ids, extra).mode, 'write')
+  assert.deepEqual(buildVerifyAction('bola', 'GET', ids, extra), { tool: 'verify_chain', oracle: 'tenancy_canary', terminalExchangeId: 'ex_7', ownerExchangeId: 'ex_5', controlExchangeId: 'ex_8', mode: 'read' })
+  assert.deepEqual(buildVerifyAction('cross_tenant_write', 'PATCH', ids, extra), { tool: 'verify_chain', oracle: 'tenancy_canary', terminalExchangeId: 'ex_7', ownerExchangeId: 'ex_6', controlExchangeId: 'ex_8', mode: 'write' })
   assert.equal(buildVerifyAction('secondary_fk_bola', 'POST', ids, extra).mode, undefined, 'the kernel picks secondary_fk_write for mutating secondary-FK probes')
-  assert.deepEqual(buildVerifyAction('bfla', 'GET', ids, extra), { tool: 'verify_chain', oracle: 'intra_tenant_rbac_bfla', terminalExchangeId: 'ex_6', ownerExchangeId: 'ex_8', controlExchangeId: 'ex_7' })
+  assert.equal(buildVerifyAction('secondary_fk_bola', 'POST', ids, extra).ownerExchangeId, 'ex_6')
+  assert.deepEqual(buildVerifyAction('bfla', 'GET', ids, extra), { tool: 'verify_chain', oracle: 'intra_tenant_rbac_bfla', terminalExchangeId: 'ex_7', ownerExchangeId: 'ex_6', controlExchangeId: 'ex_8' })
   const fs = buildVerifyAction('field_scope_rls', 'GET', ids, extra)
-  assert.equal(fs.oracle, 'field_scope_rls'); assert.equal(fs.privilegedExchangeId, 'ex_8'); assert.equal(fs.witnessExchangeId, 'ex_6'); assert.equal(fs.objectId, 'note_1')
+  assert.equal(fs.oracle, 'field_scope_rls'); assert.equal(fs.privilegedExchangeId, 'ex_6'); assert.equal(fs.witnessExchangeId, 'ex_7'); assert.equal(fs.objectId, 'note_1')
 })
 
 for (const dialect of ['rest', 'graphql', 'trpc'] as const) {
@@ -223,6 +224,7 @@ for (const dialect of ['rest', 'graphql', 'trpc'] as const) {
     assert.equal(out.reproduced, true, JSON.stringify(out.screen))
     assert.equal(out.verified, true, JSON.stringify(out.kernel))
     assert.equal(out.wireSent, true)
+    assert.deepEqual((out.screen as { pass2: string[] }).pass2.map(s => s.split(':')[0]), ['victim_mint', 'victim_readback', 'attacker_probe', 'anon_control'])
     assert.equal(h.verifierCalls(), 1, 'exactly one kernel adjudication after the two-pass screen')
     assert.equal(app.wire.filter(w => w.path !== '/favicon.ico').length, 8, 'two passes x four steps on the wire')
     const findings = h.storage.queryFindings(h.run.id)

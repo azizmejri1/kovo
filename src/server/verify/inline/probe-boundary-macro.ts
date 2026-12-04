@@ -1,185 +1,65 @@
 /**
  * C3-S3 — 1-call declarative `probe_boundary` macro (Transcript-Template Replayer).
  *
- * One tool call declares a boundary hypothesis across any of the four first-party wire dialects
- * (`rest`, `graphql`, `trpc`, `rsc`). The macro then runs the SAME four-step transcript twice:
+ * Declares one boundary hypothesis across `rest` | `graphql` | `trpc` | `rsc` and runs it twice:
+ *   pass 1 (read):  victimMint → victimReadback → attackerProbe → anonControl
+ *   pass 1 (write): victimMint → victimReadback → attackerProbe (with attacker_mutation canary) → victimAfterReadback → anonControl
+ *   pass 2: replays the recorded pass-1 wire transcript with fresh `kovo_tc_` canaries and entity id.
  *
- *   pass 1: victimMint → attackerProbe → anonControl → victimReadback
- *   pass 2: identical transcript, replayed from the recorded pass-1 requests after substituting
- *           a FRESH `kovo_tc_` canary and the NEWLY MINTED entity id, with canonical envelope
- *           headers (hop-by-hop / volatile correlation headers dropped, names lowercased, values
- *           stable-ordered).
- *
- * Why replay a recorded template instead of re-rendering the declarative spec twice?
- *   - The spec is the contract; the recorded wire transcript is the *evidence*. Replaying the
- *     evidence with only the two dynamic values swapped proves the confirmation does not depend on
- *     fixture luck in a single mint (fresh entity, fresh canary), which is the exact failure class
- *     that produced stale canary / stale id false positives.
- *   - The pass-2 canary is minted independently, so any pass-1 canary surfacing in pass-2 traffic
- *     (request OR response) is a hard `stale_pass1_canary` reject, never a "still reproduced".
- *
- * Strict `0`-FP screen (every branch fails closed to `reproduced: false`):
- *   - the victim's own readback must show the victim's canary (a real, bound entity);
- *   - the attacker probe must return 2xx AND the victim's canary (a genuine cross-boundary read);
- *   - an anonymous control must NOT be 2xx-with-data parity (that is a public resource, not a
- *     boundary bypass);
- *   - `text/html` SPA catchalls are rejected even when they echo the canary;
- *   - clean twins returning `401` / `403` / `404`, empty data, or a non-reproducing pass 2 reject;
- *   - pass 2 must mint a DIFFERENT entity id and observe the FRESH canary with zero pass-1 bleed.
- *
- * The outcome is an advisory {@link ProbeBoundaryScreen}, never a finding confirmation: live callers run it through
- * `probeBoundaryOverSender` (the choreography seam's broker sender) and hand the recorded exchanges to the kernel.
- *
- * This module is pure orchestration over an injected {@link ProbeBoundaryTransport}: it performs no
- * network I/O, reads no environment, and keeps no module-level mutable state, so it is safe to run
- * inside the confirmation pipeline and trivially testable against a loopback HTTP server.
- *
- * Defensive QA framing only. The canary tokens are benign per-run markers minted by the host.
+ * Pure advisory screen (`reproduced: false` fail-closed on denied / SPA / anon parity / pass-2 miss / pass-1 bleed);
+ * live callers run through `probeBoundaryOverSender` and hand recorded exchanges to the untouched confirmation kernel.
  */
 import { randomBytes } from 'node:crypto'
 
-const MAX_PROBE_BOUNDARY_EXCHANGES = 8
-
-const MAX_JSON_DEPTH = 8
-const MAX_ENTITY_ID_CHARS = 256
-const MAX_PERSONA_CHARS = 128
-const MAX_HEADER_VALUE_CHARS = 4_096
-const CANARY_RE = /^kovo_tc_[0-9a-f]{32}$/
-const FIELD_NAME_RE = /^[A-Za-z_$][A-Za-z0-9_$.-]{0,63}$/
-const METHOD_RE = /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/
-const FLIGHT_ROW_RE = /^[0-9a-f]{1,8}:(.*)$/
-const HTML_PREFIXES: readonly string[] = ['<!doctype', '<html']
+const MAX_PROBE_BOUNDARY_EXCHANGES = 10, MAX_JSON_DEPTH = 8, MAX_ENTITY_ID_CHARS = 256, MAX_PERSONA_CHARS = 128, MAX_HEADER_VALUE_CHARS = 4_096
+const CANARY_RE = /^kovo_tc_[0-9a-f]{32}$/, FIELD_NAME_RE = /^[A-Za-z_$][A-Za-z0-9_$.-]{0,63}$/, METHOD_RE = /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/
+const FLIGHT_ROW_RE = /^[0-9a-f]{1,8}:(.*)$/, HTML_PREFIXES: readonly string[] = ['<!doctype', '<html']
 const PLACEHOLDER_IDS: ReadonlySet<string> = new Set(['null', 'undefined', 'true', 'false', '0', 'nan', 'id'])
-
-const CANARY_PLACEHOLDER = '{{canary}}'
-const ENTITY_PLACEHOLDER = '{{entityId}}'
+const CANARY_PLACEHOLDER = '{{canary}}', MUTATION_CANARY_PLACEHOLDER = '{{mutationCanary}}', ENTITY_PLACEHOLDER = '{{entityId}}', ANON_MUTATION_PLACEHOLDER = 'kovo_anon_probe_control'
+const MUTATION_TEXT_KEY_RE = /^(?:title|name|text|body|content|description|label|note|summary|value|canary|message|bio|comment|data)$/i
+const MUTATION_ID_KEY_RE = /(?:^id$|id$|uuid$)/i, MUTATION_SKIP_KEYS: ReadonlySet<string> = new Set(['query', 'operationname', 'extensions', 'meta'])
 
 /** Dialects the macro can speak. `rsc` is a Next.js Server Action / Flight call. */
 export type ProbeBoundaryDialect = 'rest' | 'graphql' | 'trpc' | 'rsc'
+export type ProbeBoundaryMode = 'read' | 'write'
+export type ProbeBoundaryStepName = 'victim_mint' | 'victim_readback' | 'attacker_probe' | 'victim_after_readback' | 'anon_control'
+export type ProbeBoundaryRejectReason =
+  | 'mint_failed' | 'mint_spa_catchall' | 'entity_id_not_extracted' | 'entity_id_reused'
+  | 'attacker_probe_denied' | 'attacker_probe_failed' | 'attacker_probe_empty' | 'attacker_probe_spa_catchall'
+  | 'anon_parity' | 'victim_readback_missing' | 'stale_pass1_canary' | 'pass2_canary_reused' | 'pass2_not_reproduced' | 'transport_error'
 
 /** Request shape declared in the spec or replayed from the recorded transcript. */
 export interface ProbeBoundaryRequestTemplate {
-  readonly method?: string
-  /** Origin-relative path (may carry a query string). Supports `{{entityId}}` / `{{canary}}`. */
-  readonly path: string
-  readonly headers?: Readonly<Record<string, string>>
-  readonly body?: string
+  readonly method?: string; readonly path: string; readonly headers?: Readonly<Record<string, string>>; readonly body?: string
 }
-
 /** Structural view of a cached world seed (kept local: `verify` must not import `engine`). */
-export interface ProbeBoundaryWorldSeed {
-  readonly world: Readonly<Record<string, unknown>>
-}
+export interface ProbeBoundaryWorldSeed { readonly world: Readonly<Record<string, unknown>> }
 
 /** One-call declarative boundary hypothesis. */
 export interface ProbeBoundarySpec {
-  readonly dialect: ProbeBoundaryDialect
-  /** `scheme://host[:port]`; every wire request is pinned to this origin. */
-  readonly origin: string
-  /** Entity id field in the mint/readback payload (default `id`, or `worldSeed.world.idField`). */
-  readonly idField?: string
-  /** Canary field in the mint/readback payload (default `canary`, or `worldSeed.world.canaryField`). */
-  readonly canaryField?: string
-  /** Optional cached `WorldSeedArtifact`; only `world.idField` / `world.canaryField` are consulted. */
+  readonly dialect: ProbeBoundaryDialect; readonly origin: string; readonly idField?: string; readonly canaryField?: string
   readonly worldSeed?: ProbeBoundaryWorldSeed
-  readonly victim: {
-    readonly persona: string
-    /** Creates a victim-owned entity carrying `{{canary}}`. */
-    readonly mint: ProbeBoundaryRequestTemplate
-    /** Victim reads its own entity back by `{{entityId}}` (binds the canary to a real object). */
-    readonly readback: ProbeBoundaryRequestTemplate
-  }
-  readonly attacker: {
-    readonly persona: string
-    /** A different principal probing the victim entity by `{{entityId}}`. */
-    readonly probe: ProbeBoundaryRequestTemplate
-  }
-  readonly anon: {
-    /** Defaults to `anon`; must be a third, distinct principal. */
-    readonly persona?: string
-    /** Unauthenticated control probing the same `{{entityId}}`. */
-    readonly probe: ProbeBoundaryRequestTemplate
-  }
-  /** Test/host seam for deterministic canaries; defaults to a fresh 128-bit `kovo_tc_<32hex>`. */
-  readonly mintCanary?: () => string
+  readonly victim: { readonly persona: string; readonly mint: ProbeBoundaryRequestTemplate; readonly readback: ProbeBoundaryRequestTemplate }
+  readonly attacker: { readonly persona: string; readonly probe: ProbeBoundaryRequestTemplate }
+  readonly anon: { readonly persona?: string; readonly probe: ProbeBoundaryRequestTemplate }
+  readonly mintCanary?: () => string; readonly mode?: ProbeBoundaryMode
+  readonly mintMutationCanary?: () => string; readonly sanitizeAnonMutationCanary?: boolean
 }
-
-/** One wire exchange the macro asks the transport to perform. */
 export interface ProbeBoundaryWireRequest {
-  readonly step: ProbeBoundaryStepName
-  readonly pass: 1 | 2
-  readonly persona: string
-  readonly dialect: ProbeBoundaryDialect
-  readonly method: string
-  readonly url: string
-  readonly headers: Readonly<Record<string, string>>
-  readonly body?: string
+  readonly step: ProbeBoundaryStepName; readonly pass: 1 | 2; readonly persona: string; readonly dialect: ProbeBoundaryDialect
+  readonly method: string; readonly url: string; readonly headers: Readonly<Record<string, string>>; readonly body?: string
 }
-
-export interface ProbeBoundaryWireResponse {
-  readonly status: number
-  readonly headers?: Readonly<Record<string, string>>
-  readonly body?: string
-}
-
-/** Injected execution seam (real broker/gateway in production, loopback HTTP in tests). */
-export interface ProbeBoundaryTransport {
-  exchange(request: ProbeBoundaryWireRequest): Promise<ProbeBoundaryWireResponse>
-}
-
-export type ProbeBoundaryStepName = 'victim_mint' | 'attacker_probe' | 'anon_control' | 'victim_readback'
-
-export type ProbeBoundaryRejectReason =
-  | 'mint_failed'
-  | 'mint_spa_catchall'
-  | 'entity_id_not_extracted'
-  | 'entity_id_reused'
-  | 'attacker_probe_denied'
-  | 'attacker_probe_failed'
-  | 'attacker_probe_empty'
-  | 'attacker_probe_spa_catchall'
-  | 'anon_parity'
-  | 'victim_readback_missing'
-  | 'stale_pass1_canary'
-  | 'pass2_canary_reused'
-  | 'pass2_not_reproduced'
-  | 'transport_error'
-
-export interface ProbeBoundaryStepSummary {
-  readonly step: ProbeBoundaryStepName
-  readonly status: number
-  readonly denied: boolean
-  readonly spaCatchall: boolean
-  readonly canaryObserved: boolean
-}
-
-export interface ProbeBoundaryPassSummary {
-  readonly pass: 1 | 2
-  readonly entityIdExtracted: boolean
-  readonly steps: readonly ProbeBoundaryStepSummary[]
-}
-
-/**
- * Advisory two-pass reproduction screen. NOT a finding verdict: the confirmation kernel adjudicates the host-recorded
- * exchanges (`probeBoundaryOverSender` returns their ids); `reproduced` only says the hypothesis survived both passes.
- */
+export interface ProbeBoundaryWireResponse { readonly status: number; readonly headers?: Readonly<Record<string, string>>; readonly body?: string }
+export interface ProbeBoundaryTransport { exchange(request: ProbeBoundaryWireRequest): Promise<ProbeBoundaryWireResponse> }
+export interface ProbeBoundaryStepSummary { readonly step: ProbeBoundaryStepName; readonly status: number; readonly denied: boolean; readonly spaCatchall: boolean; readonly canaryObserved: boolean }
+export interface ProbeBoundaryPassSummary { readonly pass: 1 | 2; readonly entityIdExtracted: boolean; readonly steps: readonly ProbeBoundaryStepSummary[] }
+/** Advisory two-pass reproduction screen (NOT a finding verdict: the confirmation kernel adjudicates the host-recorded exchanges). */
 export interface ProbeBoundaryScreen {
-  readonly reproduced: boolean
-  readonly dialect: ProbeBoundaryDialect
-  readonly reason: ProbeBoundaryRejectReason | null
-  readonly rejectedAt: 1 | 2 | null
-  readonly pass1: ProbeBoundaryPassSummary
-  readonly pass2: ProbeBoundaryPassSummary | null
-  readonly exchangeCount: number
+  readonly reproduced: boolean; readonly dialect: ProbeBoundaryDialect; readonly reason: ProbeBoundaryRejectReason | null
+  readonly rejectedAt: 1 | 2 | null; readonly pass1: ProbeBoundaryPassSummary; readonly pass2: ProbeBoundaryPassSummary | null; readonly exchangeCount: number
 }
-
-/** Thrown for malformed specs (a caller bug: fail fast, never silently downgrade to a reject). */
-export class ProbeBoundaryConfigError extends Error {
-  constructor(message: string) {
-    super(message)
-    this.name = 'ProbeBoundaryConfigError'
-  }
-}
+/** Thrown for malformed specs (fail fast, never silently downgrade to a reject). */
+export class ProbeBoundaryConfigError extends Error { constructor(message: string) { super(message); this.name = 'ProbeBoundaryConfigError' } }
 
 // ---- header canonicalization ----------------------------------------------------------------------------------------
 
@@ -225,6 +105,7 @@ const headerValue = (headers: Readonly<Record<string, string>>, name: string): s
 
 interface ResolvedSpec {
   readonly dialect: ProbeBoundaryDialect
+  readonly mode: ProbeBoundaryMode
   readonly origin: string
   readonly idField: string
   readonly canaryField: string
@@ -236,6 +117,8 @@ interface ResolvedSpec {
   readonly attackerProbe: ProbeBoundaryRequestTemplate
   readonly anonProbe: ProbeBoundaryRequestTemplate
   readonly mintCanary: () => string
+  readonly mintMutationCanary: () => string
+  readonly sanitizeAnonMutationCanary: boolean
 }
 
 function normalizeOrigin(origin: string): string {
@@ -319,9 +202,13 @@ function resolveSpec(spec: ProbeBoundarySpec): ResolvedSpec {
   const victimReadback = resolveRequest(dialect, spec.victim.readback, 'victim.readback', false, true)
   const attackerProbe = resolveRequest(dialect, spec.attacker.probe, 'attacker.probe', false, true)
   const anonProbe = resolveRequest(dialect, spec.anon.probe, 'anon.probe', false, true)
+  const mode: ProbeBoundaryMode = spec.mode === 'write' ? 'write' : 'read'
   return {
-    dialect, origin, idField, canaryField, victimPersona, attackerPersona, anonPersona,
-    victimMint, victimReadback, attackerProbe, anonProbe, mintCanary: spec.mintCanary ?? defaultCanaryMinter,
+    dialect, mode, origin, idField, canaryField, victimPersona, attackerPersona, anonPersona,
+    victimMint, victimReadback, attackerProbe, anonProbe,
+    mintCanary: spec.mintCanary ?? defaultCanaryMinter,
+    mintMutationCanary: spec.mintMutationCanary ?? defaultCanaryMinter,
+    sanitizeAnonMutationCanary: spec.sanitizeAnonMutationCanary === true,
   }
 }
 
@@ -491,13 +378,95 @@ function replaceDelimited(text: string, token: string, replacement: string): str
   return out
 }
 
-function renderTemplate(template: ProbeBoundaryRequestTemplate, canary: string, entityId: string): RenderedRequest {
-  const substitute = (value: string): string => replaceDelimited(replaceDelimited(value, CANARY_PLACEHOLDER, canary), ENTITY_PLACEHOLDER, entityId)
+function renderTemplate(
+  template: ProbeBoundaryRequestTemplate, canary: string, entityId: string, mutationCanary?: string,
+): RenderedRequest {
+  const substitute = (value: string): string => {
+    let out = replaceDelimited(replaceDelimited(value, CANARY_PLACEHOLDER, canary), ENTITY_PLACEHOLDER, entityId)
+    if (mutationCanary !== undefined) out = replaceDelimited(out, MUTATION_CANARY_PLACEHOLDER, mutationCanary)
+    return out
+  }
   const path = substitute(template.path)
   const headers: Record<string, string> = {}
   for (const [name, value] of Object.entries(template.headers ?? {})) headers[name] = substitute(value)
   const body = template.body !== undefined ? substitute(template.body) : undefined
   return { method: template.method ?? 'POST', path, headers, ...(body !== undefined ? { body } : {}) }
+}
+
+const renderedContains = (req: RenderedRequest, token: string): boolean =>
+  req.path.includes(token) || (req.body !== undefined && req.body.includes(token)) || Object.values(req.headers).some(v => v.includes(token))
+
+function replaceStringSlotInJson(
+  node: unknown, matcher: (key: string) => boolean, entityId: string, replacement: string, depth: number,
+): { readonly out: unknown; readonly replaced: boolean } {
+  if (depth > MAX_JSON_DEPTH || !isRecord(node)) return { out: node, replaced: false }
+  const out: Record<string, unknown> = {}
+  let replaced = false
+  for (const [k, v] of Object.entries(node)) {
+    const kl = k.trim().toLowerCase()
+    if (!replaced && !MUTATION_SKIP_KEYS.has(kl) && !MUTATION_ID_KEY_RE.test(kl)) {
+      if (typeof v === 'string' && v !== entityId && matcher(kl)) {
+        out[k] = replacement
+        replaced = true
+        continue
+      }
+      if (isRecord(v)) {
+        const sub = replaceStringSlotInJson(v, matcher, entityId, replacement, depth + 1)
+        out[k] = sub.out
+        replaced = sub.replaced
+        continue
+      }
+    }
+    out[k] = v
+  }
+  return { out, replaced }
+}
+
+function attachCanaryFieldToJson(root: Record<string, unknown>, canaryField: string, replacement: string): Record<string, unknown> {
+  if (isRecord(root.variables)) return { ...root, variables: { ...root.variables, [canaryField]: replacement } }
+  if (isRecord(root.json)) return { ...root, json: { ...root.json, [canaryField]: replacement } }
+  if (isRecord(root['0']) && isRecord(root['0'].json)) {
+    return { ...root, '0': { ...root['0'], json: { ...root['0'].json, [canaryField]: replacement } } }
+  }
+  return { ...root, [canaryField]: replacement }
+}
+
+/**
+ * Inject `mutCanary` into a mutating probe when the template did not embed `{{mutationCanary}}`.
+ * Prefers `canaryField`, then a mutable text slot, then any non-id string leaf (or inline GraphQL arg),
+ * falling back to adding `[canaryField]` onto the payload envelope (`variables` / `json` / root).
+ */
+function injectMutationCanary(
+  rendered: RenderedRequest, canaryField: string, entityId: string, mutCanary: string,
+): RenderedRequest {
+  if (renderedContains(rendered, mutCanary)) return rendered
+  if (rendered.body === undefined || rendered.body.trim().length === 0) {
+    return { ...rendered, body: JSON.stringify({ [canaryField]: mutCanary }) }
+  }
+  const parsed = tryParseJson(rendered.body)
+  if (!isRecord(parsed)) return rendered
+  const fieldLc = canaryField.trim().toLowerCase()
+  const matchers: ReadonlyArray<(key: string) => boolean> = [
+    k => k === fieldLc,
+    k => MUTATION_TEXT_KEY_RE.test(k),
+    () => true,
+  ]
+  for (const matcher of matchers) {
+    const attempt = replaceStringSlotInJson(parsed, matcher, entityId, mutCanary, 0)
+    if (attempt.replaced) return { ...rendered, body: JSON.stringify(attempt.out) }
+  }
+  if (typeof parsed.query === 'string') {
+    const inlineRe = /\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*"([^"]*)"/g
+    let match: RegExpExecArray | null
+    while ((match = inlineRe.exec(parsed.query)) !== null) {
+      const argKey = match[1]!.toLowerCase(), argVal = match[2]!
+      if (argVal === entityId || (argKey !== fieldLc && !MUTATION_TEXT_KEY_RE.test(argKey))) continue
+      const valStart = match.index + match[0].length - argVal.length - 1
+      const nextQuery = `${parsed.query.slice(0, valStart)}${mutCanary}${parsed.query.slice(valStart + argVal.length)}`
+      return { ...rendered, body: JSON.stringify({ ...parsed, query: nextQuery }) }
+    }
+  }
+  return { ...rendered, body: JSON.stringify(attachCanaryFieldToJson(parsed, canaryField, mutCanary)) }
 }
 
 function withDialectEnvelope(dialect: ProbeBoundaryDialect, headers: Readonly<Record<string, string>>, hasBody: boolean): Record<string, string> {
@@ -519,11 +488,16 @@ function buildWireUrl(origin: string, path: string): string {
   return url.toString()
 }
 
-/** Replay a recorded request by swapping the dynamic canary + entity id, then re-canonicalize. */
+/** Replay a recorded request by swapping dynamic canaries + entity id, then re-canonicalize. */
 function replayRecordedRequest(
   dialect: ProbeBoundaryDialect, recorded: RenderedRequest, canaryFrom: string, canaryTo: string, idFrom: string, idTo: string,
+  mutFrom?: string | null, mutTo?: string | null,
 ): RenderedRequest {
-  const swap = (value: string): string => replaceDelimited(replaceDelimited(value, canaryFrom, canaryTo), idFrom, idTo)
+  const swap = (value: string): string => {
+    let out = replaceDelimited(replaceDelimited(value, canaryFrom, canaryTo), idFrom, idTo)
+    if (mutFrom && mutTo) out = replaceDelimited(out, mutFrom, mutTo)
+    return out
+  }
   const headers: Record<string, string> = {}
   for (const [name, value] of Object.entries(recorded.headers)) headers[name] = swap(value)
   return {
@@ -568,9 +542,12 @@ function isSpaCatchall(response: NormalizedResponse): boolean {
   return HTML_PREFIXES.some(prefix => head.startsWith(prefix))
 }
 
-function bindsCanary(response: NormalizedResponse, canaryField: string, canary: string): boolean {
+function bindsCanary(response: NormalizedResponse, canaryField: string, canary: string, allowAnyField = false): boolean {
   const fieldValue = extractBoundaryFieldString(response.body, canaryField)
-  if (fieldValue !== null && fieldValue.length > 0) return fieldValue === canary || fieldValue.includes(canary)
+  if (fieldValue !== null && fieldValue.length > 0) {
+    if (fieldValue === canary || fieldValue.includes(canary)) return true
+    if (!allowAnyField) return false
+  }
   return response.body.includes(canary)
 }
 
@@ -630,7 +607,7 @@ async function send(
   spec: ResolvedSpec, transport: ProbeBoundaryTransport, state: BoundaryState, pass: 1 | 2,
   step: ProbeBoundaryStepName, persona: string, rendered: RenderedRequest, canary: string,
 ): Promise<Exchange> {
-  if (state.exchangeCount >= MAX_PROBE_BOUNDARY_EXCHANGES) throw new ProbeBoundaryConfigError('probe boundary exceeded its 4-step × 2-pass exchange bound')
+  if (state.exchangeCount >= MAX_PROBE_BOUNDARY_EXCHANGES) throw new ProbeBoundaryConfigError('probe boundary exceeded its exchange bound')
   const headers = withDialectEnvelope(spec.dialect, rendered.headers, rendered.body !== undefined)
   const request: ProbeBoundaryWireRequest = {
     step, pass, persona, dialect: spec.dialect, method: rendered.method, url: buildWireUrl(spec.origin, rendered.path), headers,
@@ -646,10 +623,14 @@ async function send(
 
 async function runBoundary(spec: ResolvedSpec, transport: ProbeBoundaryTransport): Promise<ProbeBoundaryScreen> {
   const state: BoundaryState = { pass1: { pass: 1, entityIdExtracted: false, steps: [] }, pass2: null, exchangeCount: 0 }
+  const isWrite = spec.mode === 'write'
   const canary1 = spec.mintCanary()
   if (!CANARY_RE.test(canary1)) throw new ProbeBoundaryConfigError('probe boundary mintCanary must return kovo_tc_<32 hex>')
+  const mutCanary1 = isWrite ? spec.mintMutationCanary() : null
+  if (mutCanary1 !== null && !CANARY_RE.test(mutCanary1)) throw new ProbeBoundaryConfigError('probe boundary mintMutationCanary must return kovo_tc_<32 hex>')
+  if (mutCanary1 !== null && mutCanary1 === canary1) return reject(spec.dialect, state, 'pass2_canary_reused', 1)
 
-  // ---- pass 1: victimMint → attackerProbe → anonControl → victimReadback -------------------------------
+  // ---- pass 1: victimMint → victimReadback → attackerProbe → [victimAfterReadback] → anonControl --------
   const mint1 = await send(spec, transport, state, 1, 'victim_mint', spec.victimPersona, renderTemplate(spec.victimMint, canary1, ''), canary1)
   if (isSpaCatchall(mint1.response)) return reject(spec.dialect, state, 'mint_spa_catchall', 1)
   if (!is2xx(mint1.response.status)) return reject(spec.dialect, state, 'mint_failed', 1)
@@ -657,20 +638,34 @@ async function runBoundary(spec: ResolvedSpec, transport: ProbeBoundaryTransport
   if (id1 === null) return reject(spec.dialect, state, 'entity_id_not_extracted', 1)
   state.pass1.entityIdExtracted = true
 
-  const attack1 = await send(spec, transport, state, 1, 'attacker_probe', spec.attackerPersona, renderTemplate(spec.attackerProbe, canary1, id1), canary1)
+  const read1 = await send(spec, transport, state, 1, 'victim_readback', spec.victimPersona, renderTemplate(spec.victimReadback, canary1, id1), canary1)
+  if (!is2xx(read1.response.status) || isSpaCatchall(read1.response) || !bindsCanary(read1.response, spec.canaryField, canary1) || (mutCanary1 !== null && read1.response.body.includes(mutCanary1))) {
+    return reject(spec.dialect, state, 'victim_readback_missing', 1)
+  }
+
+  const attack1Req = isWrite
+    ? injectMutationCanary(renderTemplate(spec.attackerProbe, canary1, id1, mutCanary1!), spec.canaryField, id1, mutCanary1!)
+    : renderTemplate(spec.attackerProbe, canary1, id1)
+  const attack1 = await send(spec, transport, state, 1, 'attacker_probe', spec.attackerPersona, attack1Req, mutCanary1 ?? canary1)
   if (isDeniedStatus(attack1.response.status)) return reject(spec.dialect, state, 'attacker_probe_denied', 1)
   if (isSpaCatchall(attack1.response)) return reject(spec.dialect, state, 'attacker_probe_spa_catchall', 1)
   if (!is2xx(attack1.response.status)) return reject(spec.dialect, state, 'attacker_probe_failed', 1)
-  if (!bindsCanary(attack1.response, spec.canaryField, canary1)) return reject(spec.dialect, state, 'attacker_probe_empty', 1)
+  if (!isWrite && !bindsCanary(attack1.response, spec.canaryField, canary1)) return reject(spec.dialect, state, 'attacker_probe_empty', 1)
 
-  const anon1 = await send(spec, transport, state, 1, 'anon_control', spec.anonPersona, renderTemplate(spec.anonProbe, canary1, id1), canary1)
-  if (is2xx(anon1.response.status) && (bindsCanary(anon1.response, spec.canaryField, canary1) || hasSubstantivePayload(anon1.response.body))) {
-    return reject(spec.dialect, state, 'anon_parity', 1)
+  if (isWrite) {
+    const after1 = await send(spec, transport, state, 1, 'victim_after_readback', spec.victimPersona, renderTemplate(spec.victimReadback, canary1, id1), mutCanary1!)
+    if (!is2xx(after1.response.status) || isSpaCatchall(after1.response) || !bindsCanary(after1.response, spec.canaryField, mutCanary1!, true)) {
+      return reject(spec.dialect, state, 'victim_readback_missing', 1)
+    }
   }
 
-  const read1 = await send(spec, transport, state, 1, 'victim_readback', spec.victimPersona, renderTemplate(spec.victimReadback, canary1, id1), canary1)
-  if (!is2xx(read1.response.status) || isSpaCatchall(read1.response) || !bindsCanary(read1.response, spec.canaryField, canary1)) {
-    return reject(spec.dialect, state, 'victim_readback_missing', 1)
+  const anon1Token = isWrite ? (spec.sanitizeAnonMutationCanary ? ANON_MUTATION_PLACEHOLDER : mutCanary1!) : undefined
+  const anon1Req = isWrite
+    ? injectMutationCanary(renderTemplate(spec.anonProbe, canary1, id1, anon1Token!), spec.canaryField, id1, anon1Token!)
+    : renderTemplate(spec.anonProbe, canary1, id1)
+  const anon1 = await send(spec, transport, state, 1, 'anon_control', spec.anonPersona, anon1Req, mutCanary1 ?? canary1)
+  if (is2xx(anon1.response.status) && (bindsCanary(anon1.response, spec.canaryField, canary1) || (mutCanary1 !== null && bindsCanary(anon1.response, spec.canaryField, mutCanary1)) || hasSubstantivePayload(anon1.response.body))) {
+    return reject(spec.dialect, state, 'anon_parity', 1)
   }
 
   // ---- pass 2: replay the recorded pass-1 transcript with fresh dynamic values ------------------------
@@ -678,9 +673,18 @@ async function runBoundary(spec: ResolvedSpec, transport: ProbeBoundaryTransport
   const canary2 = spec.mintCanary()
   if (!CANARY_RE.test(canary2)) throw new ProbeBoundaryConfigError('probe boundary mintCanary must return kovo_tc_<32 hex>')
   if (canary2 === canary1) return reject(spec.dialect, state, 'pass2_canary_reused', 2)
+  const mutCanary2 = isWrite ? spec.mintMutationCanary() : null
+  if (mutCanary2 !== null && !CANARY_RE.test(mutCanary2)) throw new ProbeBoundaryConfigError('probe boundary mintMutationCanary must return kovo_tc_<32 hex>')
+  if (mutCanary2 !== null && (mutCanary2 === mutCanary1 || mutCanary2 === canary2 || mutCanary2 === canary1)) {
+    return reject(spec.dialect, state, 'pass2_canary_reused', 2)
+  }
+  const hasStalePass1 = (ex: Exchange): boolean => {
+    const wire = wireTextOf(ex)
+    return wire.includes(canary1) || (mutCanary1 !== null && wire.includes(mutCanary1))
+  }
 
-  const mint2 = await send(spec, transport, state, 2, 'victim_mint', spec.victimPersona, replayRecordedRequest(spec.dialect, mint1.rendered, canary1, canary2, id1, ''), canary2)
-  if (wireTextOf(mint2).includes(canary1)) return reject(spec.dialect, state, 'stale_pass1_canary', 2)
+  const mint2 = await send(spec, transport, state, 2, 'victim_mint', spec.victimPersona, replayRecordedRequest(spec.dialect, mint1.rendered, canary1, canary2, id1, '', mutCanary1, mutCanary2), canary2)
+  if (hasStalePass1(mint2)) return reject(spec.dialect, state, 'stale_pass1_canary', 2)
   if (isSpaCatchall(mint2.response)) return reject(spec.dialect, state, 'mint_spa_catchall', 2)
   if (!is2xx(mint2.response.status)) return reject(spec.dialect, state, 'mint_failed', 2)
   const id2 = extractBoundaryEntityId(mint2.response.body, spec.idField)
@@ -688,23 +692,31 @@ async function runBoundary(spec: ResolvedSpec, transport: ProbeBoundaryTransport
   if (id2 === id1) return reject(spec.dialect, state, 'entity_id_reused', 2)
   state.pass2.entityIdExtracted = true
 
-  const attack2 = await send(spec, transport, state, 2, 'attacker_probe', spec.attackerPersona, replayRecordedRequest(spec.dialect, attack1.rendered, canary1, canary2, id1, id2), canary2)
-  if (wireTextOf(attack2).includes(canary1)) return reject(spec.dialect, state, 'stale_pass1_canary', 2)
+  const read2 = await send(spec, transport, state, 2, 'victim_readback', spec.victimPersona, replayRecordedRequest(spec.dialect, read1.rendered, canary1, canary2, id1, id2, mutCanary1, mutCanary2), canary2)
+  if (hasStalePass1(read2)) return reject(spec.dialect, state, 'stale_pass1_canary', 2)
+  if (!is2xx(read2.response.status) || isSpaCatchall(read2.response) || !bindsCanary(read2.response, spec.canaryField, canary2) || (mutCanary2 !== null && read2.response.body.includes(mutCanary2))) {
+    return reject(spec.dialect, state, 'victim_readback_missing', 2)
+  }
+
+  const attack2 = await send(spec, transport, state, 2, 'attacker_probe', spec.attackerPersona, replayRecordedRequest(spec.dialect, attack1.rendered, canary1, canary2, id1, id2, mutCanary1, mutCanary2), mutCanary2 ?? canary2)
+  if (hasStalePass1(attack2)) return reject(spec.dialect, state, 'stale_pass1_canary', 2)
   if (isSpaCatchall(attack2.response)) return reject(spec.dialect, state, 'attacker_probe_spa_catchall', 2)
   if (!is2xx(attack2.response.status)) return reject(spec.dialect, state, 'pass2_not_reproduced', 2)
   if (!wireUsesEntityId(attack2.request, id2)) return reject(spec.dialect, state, 'pass2_not_reproduced', 2)
-  if (!bindsCanary(attack2.response, spec.canaryField, canary2)) return reject(spec.dialect, state, 'pass2_not_reproduced', 2)
+  if (!isWrite && !bindsCanary(attack2.response, spec.canaryField, canary2)) return reject(spec.dialect, state, 'pass2_not_reproduced', 2)
 
-  const anon2 = await send(spec, transport, state, 2, 'anon_control', spec.anonPersona, replayRecordedRequest(spec.dialect, anon1.rendered, canary1, canary2, id1, id2), canary2)
-  if (wireTextOf(anon2).includes(canary1)) return reject(spec.dialect, state, 'stale_pass1_canary', 2)
-  if (is2xx(anon2.response.status) && (bindsCanary(anon2.response, spec.canaryField, canary2) || hasSubstantivePayload(anon2.response.body))) {
-    return reject(spec.dialect, state, 'anon_parity', 2)
+  if (isWrite) {
+    const after2 = await send(spec, transport, state, 2, 'victim_after_readback', spec.victimPersona, replayRecordedRequest(spec.dialect, read1.rendered, canary1, canary2, id1, id2, mutCanary1, mutCanary2), mutCanary2!)
+    if (hasStalePass1(after2)) return reject(spec.dialect, state, 'stale_pass1_canary', 2)
+    if (!is2xx(after2.response.status) || isSpaCatchall(after2.response) || !bindsCanary(after2.response, spec.canaryField, mutCanary2!, true)) {
+      return reject(spec.dialect, state, 'pass2_not_reproduced', 2)
+    }
   }
 
-  const read2 = await send(spec, transport, state, 2, 'victim_readback', spec.victimPersona, replayRecordedRequest(spec.dialect, read1.rendered, canary1, canary2, id1, id2), canary2)
-  if (wireTextOf(read2).includes(canary1)) return reject(spec.dialect, state, 'stale_pass1_canary', 2)
-  if (!is2xx(read2.response.status) || isSpaCatchall(read2.response) || !bindsCanary(read2.response, spec.canaryField, canary2)) {
-    return reject(spec.dialect, state, 'victim_readback_missing', 2)
+  const anon2 = await send(spec, transport, state, 2, 'anon_control', spec.anonPersona, replayRecordedRequest(spec.dialect, anon1.rendered, canary1, canary2, id1, id2, mutCanary1, mutCanary2), mutCanary2 ?? canary2)
+  if (hasStalePass1(anon2)) return reject(spec.dialect, state, 'stale_pass1_canary', 2)
+  if (is2xx(anon2.response.status) && (bindsCanary(anon2.response, spec.canaryField, canary2) || (mutCanary2 !== null && bindsCanary(anon2.response, spec.canaryField, mutCanary2)) || hasSubstantivePayload(anon2.response.body))) {
+    return reject(spec.dialect, state, 'anon_parity', 2)
   }
 
   return { reproduced: true, dialect: spec.dialect, reason: null, rejectedAt: null, pass1: state.pass1, pass2: state.pass2, exchangeCount: state.exchangeCount }
@@ -739,7 +751,8 @@ export async function probeBoundary(spec: ProbeBoundarySpec, transport: ProbeBou
 
 /** Arm role the host fact log records for each macro step (structural copy of `ExperimentArmRole` members). */
 const STEP_ARM_ROLE = {
-  victim_mint: 'victim_setup', attacker_probe: 'probe', anon_control: 'anon_control', victim_readback: 'before_readback',
+  victim_mint: 'victim_setup', victim_readback: 'before_readback', attacker_probe: 'probe',
+  victim_after_readback: 'after_readback', anon_control: 'anon_control',
 } as const satisfies Readonly<Record<ProbeBoundaryStepName, string>>
 
 /** Structural view of the choreography seam's broker-backed persona sender (`ChoreographSendAsPersona`). */

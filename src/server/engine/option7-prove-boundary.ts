@@ -40,7 +40,13 @@ const CANARY_RE = /^kovo_tc_[0-9a-f]{32}$/
 /** Credentials are broker-injected per persona; model-supplied credential headers are dropped (an anon control must stay credential-free). */
 const CREDENTIAL_HEADERS: ReadonlySet<string> = new Set(['authorization', 'proxy-authorization', 'cookie', 'x-api-key', 'api-key', 'x-auth-token'])
 const CROSS_TENANT_CLASSES: ReadonlySet<string> = new Set(['bola', 'cross_tenant_write', 'secondary_fk_bola'])
-const STEP_ARM: Readonly<Record<ProbeBoundaryStepName, NonProbeArm | undefined>> = { victim_mint: 'setup', attacker_probe: undefined, anon_control: 'control', victim_readback: 'control' }
+const STEP_ARM: Readonly<Record<ProbeBoundaryStepName, NonProbeArm | undefined>> = {
+  victim_mint: 'setup', victim_readback: 'control', attacker_probe: undefined, victim_after_readback: 'control', anon_control: 'control',
+}
+const ROLE_TO_STEP: Readonly<Record<string, ProbeBoundaryStepName>> = {
+  victim_setup: 'victim_mint', before_readback: 'victim_readback', probe: 'attacker_probe',
+  after_readback: 'victim_after_readback', anon_control: 'anon_control',
+}
 const TIER_RANK: Readonly<Record<string, number>> = { anon: 0, low: 1, mid: 2, high: 3, service: 4 }
 const isAnon = (id: string): boolean => ['', 'anon', 'anonymous'].includes(id.trim().toLowerCase())
 const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
@@ -102,9 +108,9 @@ function armScopedPolicy(base: PrincipalScopePolicy | readonly string[]): Princi
   return { ...scoped, allowedPrincipalIds: [...new Set([...scoped.allowedPrincipalIds, ...(scoped.armOnlyPrincipalIds ?? [])])] }
 }
 
-async function mintRunCanary(ctx: Option7ToolContext, victim: string): Promise<string> {
-  const minted = await ctx.deps.oracleHandlers?.mintCanary?.({ purpose: 'victim_seed', principalId: victim, label: TOOL })
-  return minted && CANARY_RE.test(minted.token) ? minted.token : mintHostTenancyCanary(victim, 'victim_seed') // host intent registry binds it at egress record time
+async function mintRunCanary(ctx: Option7ToolContext, principalId: string, purpose: 'victim_seed' | 'attacker_mutation' = 'victim_seed'): Promise<string> {
+  const minted = await ctx.deps.oracleHandlers?.mintCanary?.({ purpose, principalId, label: TOOL })
+  return minted && CANARY_RE.test(minted.token) ? minted.token : mintHostTenancyCanary(principalId, purpose) // host intent registry binds it at egress record time
 }
 
 interface ProveBoundaryStep { readonly pass: 1 | 2; readonly step: ProbeBoundaryStepName; readonly exchangeId: string; readonly body: string }
@@ -133,11 +139,15 @@ export async function executeProveBoundary(ctx: Option7ToolContext, asset: Crown
   for (const id of [victim, anon]) assertPrincipalAllowed(id, armScopedPolicy(ctx.principalPolicy()), { origin, routeKey })
   for (const id of [victim, attacker]) assertPersonaOriginScope(ctx, id, origin)
 
-  const canaries = [await mintRunCanary(ctx, victim), await mintRunCanary(ctx, victim)]
-  let mintIndex = 0
+  const isWriteMode = (vulnClass === 'cross_tenant_write' || vulnClass === 'secondary_fk_bola') && (target.op.method ?? 'GET').toUpperCase() !== 'GET'
+  const canaries = [await mintRunCanary(ctx, victim, 'victim_seed'), await mintRunCanary(ctx, victim, 'victim_seed')]
+  const mutationCanaries = isWriteMode
+    ? [await mintRunCanary(ctx, attacker, 'attacker_mutation'), await mintRunCanary(ctx, attacker, 'attacker_mutation')]
+    : []
+  let mintIndex = 0, mutMintIndex = 0
   const steps: ProveBoundaryStep[] = []
   const sender = async (persona: string, req: { readonly role: string; readonly origin: string; readonly method: string; readonly path: string; readonly headers?: Readonly<Record<string, string>>; readonly body?: string }) => {
-    const step = (Object.keys(STEP_ARM) as ProbeBoundaryStepName[]).find(s => (s === 'victim_mint' ? req.role === 'victim_setup' : s === 'attacker_probe' ? req.role === 'probe' : s === 'anon_control' ? req.role === 'anon_control' : req.role === 'before_readback'))!
+    const step = ROLE_TO_STEP[req.role] ?? 'victim_readback'
     const arm = STEP_ARM[step], principalId = isAnon(persona) ? 'anon' : persona
     const response = await ctx.deps.transport({ origin: req.origin, method: req.method, path: req.path, headers: { ...(req.headers ?? {}) }, ...(req.body !== undefined ? { body: req.body } : {}), principalId, ...(arm ? { arm } : {}) })
     const raw = ctx.rawCapture(response), headers = response.headers ?? raw?.headers ?? {}, body = raw?.body ?? response.bodyText ?? ''
@@ -153,6 +163,11 @@ export async function executeProveBoundary(ctx: Option7ToolContext, asset: Crown
       dialect, origin, ...(str(action.idField) ? { idField: str(action.idField) } : {}), ...(str(action.canaryField) ? { canaryField: str(action.canaryField) } : {}),
       victim: { persona: victim, mint: mint.op, readback: readback.op }, attacker: { persona: attacker, probe: target.op }, anon: { persona: anon, probe: target.op },
       mintCanary: () => canaries[Math.min(mintIndex++, canaries.length - 1)]!,
+      ...(isWriteMode ? {
+        mode: 'write' as const,
+        mintMutationCanary: () => mutationCanaries[Math.min(mutMintIndex++, mutationCanaries.length - 1)]!,
+        ...(vulnClass === 'secondary_fk_bola' ? { sanitizeAnonMutationCanary: true } : {}),
+      } : {}),
     }, sender, io.isRunStop)
   } catch (err) {
     if (err instanceof ProbeBoundaryConfigError) return toolError('INVALID_TOOL_ARGS', err.message, 'Embed {{canary}} in victimMint and {{entityId}} in targetOp (and readbackOp); keep paths origin-relative and dialect-native.')
@@ -166,10 +181,10 @@ export async function executeProveBoundary(ctx: Option7ToolContext, asset: Crown
     screen: { reason: screen.reason, rejectedAt: screen.rejectedAt, pass1: screen.pass1.steps.map(s => `${s.step}:${s.status}`), ...(screen.pass2 ? { pass2: screen.pass2.steps.map(s => `${s.step}:${s.status}`) } : {}) },
     exchangeIds: { pass1: ids(1), ...(screen.pass2 ? { pass2 } : {}) }, ...(stripped.length > 0 ? { strippedCredentialHeaders: stripped } : {}),
   }
-  if (!screen.reproduced || !pass2.attacker_probe || !pass2.victim_mint || !pass2.anon_control || !pass2.victim_readback) {
+  if (!screen.reproduced || !pass2.attacker_probe || !pass2.victim_mint || !pass2.anon_control || !pass2.victim_readback || (isWriteMode && !pass2.victim_after_readback)) {
     return summary({ ...base, verified: false, ...(screen.reason ? { nextActionHint: REJECT_HINTS[screen.reason] } : {}) })
   }
-  const verdictRaw = await io.verify(buildVerifyAction(vulnClass as ProveBoundaryVulnClass, target.op.method ?? 'GET', pass2 as Record<ProbeBoundaryStepName, string>, {
+  const verdictRaw = await io.verify(buildVerifyAction(vulnClass as ProveBoundaryVulnClass, target.op.method ?? 'GET', pass2 as ProveBoundaryPass2Ids, {
     canary: canaries[1]!, objectId: extractBoundaryEntityId(steps.find(s => s.pass === 2 && s.step === 'victim_mint')?.body ?? '', str(action.idField) || 'id') ?? '', fieldPath: str(action.canaryField) || 'canary',
   }))
   let verdict: Record<string, unknown> = {}
@@ -178,11 +193,14 @@ export async function executeProveBoundary(ctx: Option7ToolContext, asset: Crown
   return summary({ ...base, verified, kernel: verdict })
 }
 
+export type ProveBoundaryPass2Ids = Readonly<Record<'victim_mint' | 'victim_readback' | 'attacker_probe' | 'anon_control', string> & { readonly victim_after_readback?: string }>
+
 /** Pass-2 exchanges -> the direct-oracle verify action for the declared class (cross-tenant -> K1 tenancy_canary; bfla -> intra-tenant RBAC; field_scope_rls -> typed v11 claim). */
-export function buildVerifyAction(vulnClass: ProveBoundaryVulnClass, targetMethod: string, pass2: Readonly<Record<ProbeBoundaryStepName, string>>, extra: { readonly canary: string; readonly objectId: string; readonly fieldPath: string }): Record<string, unknown> {
+export function buildVerifyAction(vulnClass: ProveBoundaryVulnClass, targetMethod: string, pass2: ProveBoundaryPass2Ids, extra: { readonly canary: string; readonly objectId: string; readonly fieldPath: string }): Record<string, unknown> {
   const mutating = targetMethod.toUpperCase() !== 'GET'
   if (vulnClass === 'field_scope_rls') return { tool: 'verify_chain', oracle: 'field_scope_rls', terminalExchangeId: pass2.attacker_probe, canary: extra.canary, objectId: extra.objectId, fieldPath: extra.fieldPath, privilegedExchangeId: pass2.victim_readback, witnessExchangeId: pass2.attacker_probe, vulnClass }
   if (vulnClass === 'bfla') return { tool: 'verify_chain', oracle: 'intra_tenant_rbac_bfla', terminalExchangeId: pass2.attacker_probe, ownerExchangeId: pass2.victim_readback, controlExchangeId: pass2.anon_control }
   const mode = vulnClass === 'bola' ? 'read' : vulnClass === 'cross_tenant_write' ? 'write' : mutating ? undefined : 'read' // secondary_fk_bola writes: the kernel selects secondary_fk_write
-  return { tool: 'verify_chain', oracle: 'tenancy_canary', terminalExchangeId: pass2.attacker_probe, ownerExchangeId: pass2.victim_mint, controlExchangeId: pass2.anon_control, ...(mode ? { mode } : {}) }
+  const ownerExchangeId = (vulnClass === 'cross_tenant_write' || (vulnClass === 'secondary_fk_bola' && mutating)) ? pass2.victim_readback : pass2.victim_mint
+  return { tool: 'verify_chain', oracle: 'tenancy_canary', terminalExchangeId: pass2.attacker_probe, ownerExchangeId, controlExchangeId: pass2.anon_control, ...(mode ? { mode } : {}) }
 }
