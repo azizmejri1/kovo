@@ -22,6 +22,7 @@ import { CASSETTE_PLAYBACK_ENV, CASSETTE_RECORD_ENV, createCassettePlayer, creat
 import type { ContextMessage } from './context-fork.ts'
 import { attachAssistantOutput } from './live-transcript-writer.ts'
 import type { InvestigatorAction, Option7TurnDriver, Option7TurnRequest } from './option7-coordinator.ts'
+import { expandOption7ToolSurface, PROVE_HYPOTHESIS_PI_TOOL } from './option7-prove-hypothesis.ts'
 import type { ProviderCircuitFailureKind } from './provider-circuit-breaker.ts'
 import { runProviderCircuit } from './run-provider-circuit.ts'
 
@@ -139,13 +140,18 @@ export const OPTION7_PI_TOOLS: readonly Tool[] = [
       })),
     }),
   },
+  PROVE_HYPOTHESIS_PI_TOOL, // C11 declarative authz proof; offered only via expandOption7ToolSurface (default-OFF: KOVO_PROVE_HYPOTHESIS_V1)
   { name: 'complete', description: 'Finish the current asset or branch verification sweep.', parameters: obj({ summary: opt(str()) }) },
 ]
 
-/** Companion tools offered alongside the coordinator's tool set: zero-wire inspection + direct adjudication ride with verify_chain; host experiments ride with the oracle tools. */
-const COMPANION_TOOLS: Readonly<Record<string, readonly string[]>> = { verify_chain: ['inspect_exchange', 'verify_claim', 'prove_boundary'], submit_verify_script: ['run_experiment', 'prove_boundary'] }
-export function expandOption7ToolNames(toolNames: readonly string[]): string[] {
-  return [...new Set([...toolNames, ...toolNames.flatMap(t => COMPANION_TOOLS[t] ?? [])])]
+/** Model-visible tool names for one turn: the single authoritative `expandOption7ToolSurface` (companions, `KOVO_PROVE_HYPOTHESIS_V1`, `KOVO_STATIC_TOOL_SURFACE`). */
+export function expandOption7ToolNames(toolNames: readonly string[], env: Readonly<Record<string, string | undefined>> = process.env): string[] {
+  return expandOption7ToolSurface(toolNames, env)
+}
+/** Provider tool schemas offered on one turn (declared `OPTION7_PI_TOOLS` filtered by the expanded surface; empty turn => none). */
+export function option7ActiveTools(toolNames: readonly string[], env: Readonly<Record<string, string | undefined>> = process.env): Tool[] {
+  const allowed = new Set(expandOption7ToolNames(toolNames, env))
+  return OPTION7_PI_TOOLS.filter(t => allowed.has(t.name))
 }
 
 function tryJson(raw?: string): unknown {
@@ -319,8 +325,7 @@ async function runCandidateAttempt(
       },
     }))
     const { systemPrompt, piMessages } = toV9PiMessages(req.messages, model)
-    const allowedTools = new Set(expandOption7ToolNames(req.toolNames))
-    const activeTools = req.toolNames.length === 0 ? [] : OPTION7_PI_TOOLS.filter(t => allowedTools.has(t.name))
+    const activeTools = option7ActiveTools(req.toolNames)
     const stream = models.stream(model, { systemPrompt, messages: piMessages, ...(activeTools.length > 0 ? { tools: activeTools } : {}) }, { sessionId: sessionKey, signal: attemptSignal })
     for await (const ev of stream) {
       const type = (ev as { type?: unknown }).type
