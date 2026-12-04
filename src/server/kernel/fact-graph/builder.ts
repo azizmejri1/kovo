@@ -9,7 +9,7 @@
  * Strictly pure: zero I/O, zero Date.now(), zero Math.random(), zero module-level mutable state,
  * static regex literals only (WS-20), lines <= 160 chars.
  */
-import { decodeProtocolRequest, decodeProtocolResponse } from '../../protocol/operation-ir.ts'
+import { decodeProtocolRequest, decodeProtocolResponse, decodeRequestArgsMeta, extractSelectorValues } from '../../protocol/operation-ir.ts'
 import {
   detectShareOrGrantSignals, hasReflectionInRequest, hasSubstantiveJson, isAuthDenied,
   isHttp2xx, isNotFoundOutcome, isObjectIdKey, isSubstantiveMetaKey, isSubstantiveSuccess,
@@ -54,14 +54,12 @@ function lowerHeaders(headers: Readonly<Record<string, string>> | null | undefin
   for (const [k, v] of Object.entries(headers ?? {})) if (typeof v === 'string') out[k.trim().toLowerCase()] = v
   return Object.freeze(out)
 }
-
 function parseJsonSafe(raw: string | null | undefined): unknown {
   if (typeof raw !== 'string') return undefined
   const t = raw.trim()
   if (t.length === 0 || t.length > 262_144 || (t[0] !== '{' && t[0] !== '[')) return undefined
   try { return JSON.parse(t) as unknown } catch { return undefined }
 }
-
 /** Pure typed structured-error classifier (GraphQL / tRPC / JSON-RPC auth-denial and not-found codes). */
 export function errorObjMatchesTypedCode(err: unknown, want: 'denied' | 'not_found' | 'any' = 'any'): boolean {
   if (!err || typeof err !== 'object' || Array.isArray(err)) return false
@@ -80,29 +78,51 @@ export function errorObjMatchesTypedCode(err: unknown, want: 'denied' | 'not_fou
     return /^\d{3}$/.test(t) ? matchNum(Number(t)) : matchStr(t.toUpperCase().replace(/[\s-]+/g, '_'))
   })
 }
-
+/** Return non-errored substantive root fields from a GraphQL partial-error body, or `null` if none survive safely. */
+export function gqlPartialSurvivingData(responseJson: unknown): Record<string, unknown> | null {
+  const pick = (item: unknown): Record<string, unknown> | null => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null
+    const rec = item as Record<string, unknown>, data = rec.data, errs = Array.isArray(rec.errors) ? rec.errors : []
+    if (errs.length === 0 || !data || typeof data !== 'object' || Array.isArray(data)) return null
+    const errored = new Set<string>()
+    for (const e of errs) {
+      const p = e && typeof e === 'object' && !Array.isArray(e) && Array.isArray((e as Record<string, unknown>).path)
+        ? (e as Record<string, unknown>).path as unknown[] : []
+      if (p.length === 0) return null; if (p.length === 1 && typeof p[0] === 'string') errored.add(p[0])
+    }
+    const surviving: Record<string, unknown> = {}; let hasSub = false
+    for (const [k, v] of Object.entries(data as Record<string, unknown>)) {
+      if (k === '__typename' || errored.has(k) || v == null) continue
+      surviving[k] = v; if (hasSubstantiveJson(v)) hasSub = true
+    }
+    return hasSub ? surviving : null
+  }
+  return Array.isArray(responseJson) ? responseJson.map(pick).find(Boolean) ?? null : pick(responseJson)
+}
 function detectTypedStructuredDenial(transport: string, denialReason: string | undefined, responseJson: unknown): boolean {
   if (transport === 'next-action') return denialReason === 'auth_redirect' || denialReason === 'rsc_auth_denial'
   if (transport !== 'graphql' && transport !== 'trpc' && transport !== 'jsonrpc') return false
   if (!responseJson || typeof responseJson !== 'object') return false
-  if (transport === 'graphql') {
-    const errs = (responseJson as Record<string, unknown>).errors
-    return Array.isArray(errs) && errs.length > 0 && errs.some(e => errorObjMatchesTypedCode(e, 'any'))
-  }
   const items = Array.isArray(responseJson) ? responseJson : [responseJson]
+  if (transport === 'graphql') {
+    const hasTyped = (it: unknown): boolean => Boolean(it && typeof it === 'object' && !Array.isArray(it)
+      && Array.isArray((it as Record<string, unknown>).errors)
+      && ((it as Record<string, unknown>).errors as unknown[]).some(e => errorObjMatchesTypedCode(e, 'any')))
+    return items.length > 0 && items.some(hasTyped)
+  }
   return items.length > 0 && items.every(it => Boolean(it && typeof it === 'object' && errorObjMatchesTypedCode((it as Record<string, unknown>).error, 'any')))
 }
-
+/** Pure decoded request selector leaf values minus codec envelope fields; `null` fails closed on undecodable/overflow args. */
+export const selectorValues = (fact: Pick<FactExchange, 'args' | 'decodeSucceeded'>): readonly string[] | null =>
+  extractSelectorValues(fact.args, fact.decodeSucceeded)
 function detectJobStub(status: number | null, json: unknown, explicit: boolean | undefined): boolean {
-  if (explicit === true) return true
-  if (status === HTTP_ACCEPTED && (json === undefined || json === null)) return true
+  if (explicit === true || (status === HTTP_ACCEPTED && (json === undefined || json === null))) return true
   if (!json || typeof json !== 'object' || Array.isArray(json)) return false
   const rec = json as Record<string, unknown>, keys = Object.keys(rec)
   if (keys.length === 0 || !keys.every(k => JOB_STUB_KEYS.has(normKey(k)))) return false
   const st = typeof rec.status === 'string' ? rec.status.trim().toLowerCase() : typeof rec.state === 'string' ? rec.state.trim().toLowerCase() : ''
   return JOB_STUB_STATUSES.has(st) || rec.queued === true || rec.accepted === true || status === HTTP_ACCEPTED
 }
-
 function detectMaskedPayload(json: unknown, body: string | null, explicit: boolean | undefined): boolean {
   if (explicit === true) return true
   if (json !== undefined && json !== null) {
@@ -118,36 +138,26 @@ function detectMaskedPayload(json: unknown, body: string | null, explicit: boole
       if (Array.isArray(node)) { for (const x of node.slice(0, 32)) walk(x, key, depth + 1); return }
       if (typeof node === 'object') for (const [k, v] of Object.entries(node as Record<string, unknown>)) walk(v, k, depth + 1)
     }
-    walk(json, '', 0)
-    return total > 0 && masked === total
+    walk(json, '', 0); return total > 0 && masked === total
   }
-  const text = (body ?? '').trim()
-  return text.length > 0 && MASKED_VAL_RE.test(text)
+  const text = (body ?? '').trim(); return text.length > 0 && MASKED_VAL_RE.test(text)
 }
-
 function freezeReadonlyMap<K, V>(source: Map<K, V>): FrozenReadonlyMap<K, V> {
   const view: ReadonlyMap<K, V> = {
-    get size() { return source.size },
-    has: k => source.has(k),
-    get: k => source.get(k),
-    entries: () => source.entries(),
-    keys: () => source.keys(),
-    values: () => source.values(),
+    get size() { return source.size }, has: k => source.has(k), get: k => source.get(k),
+    entries: () => source.entries(), keys: () => source.keys(), values: () => source.values(),
     forEach: (cb, thisArg) => { for (const [k, v] of source) cb.call(thisArg, v, k, view) },
     [Symbol.iterator]: () => source[Symbol.iterator](),
   }
   return Object.freeze(view)
 }
-
 function extractObjectIds(raw: RawFactExchangeInput, pathAndQuery: string, reqJson: unknown, resJson: unknown): readonly string[] {
   const ids = new Set<string>()
   const add = (val: string | null | undefined): void => { const n = normLower(val); if (n && n.length <= 128) ids.add(n) }
   add(raw.entityId)
   const [pathPart = '', queryPart = ''] = pathAndQuery.split('?', 2)
   for (const seg of pathPart.split('/').filter(Boolean)) if (UUID_SEG_RE.test(seg) || PREFIXED_ID_SEG_RE.test(seg)) add(seg)
-  if (queryPart) {
-    for (const [k, v] of new URLSearchParams(queryPart.split('#', 1)[0] ?? '').entries()) if (isObjectIdKey(k)) add(v)
-  }
+  if (queryPart) for (const [k, v] of new URLSearchParams(queryPart.split('#', 1)[0] ?? '').entries()) if (isObjectIdKey(k)) add(v)
   const walkJson = (node: unknown, depth: number): void => {
     if (depth > 6 || ids.size >= 64 || node === null || node === undefined) return
     if (Array.isArray(node)) { for (const x of node.slice(0, 32)) walkJson(x, depth + 1); return }
@@ -157,9 +167,7 @@ function extractObjectIds(raw: RawFactExchangeInput, pathAndQuery: string, reqJs
       else if (v && typeof v === 'object') walkJson(v, depth + 1)
     }
   }
-  walkJson(reqJson, 0)
-  walkJson(resJson, 0)
-  return Object.freeze([...ids])
+  walkJson(reqJson, 0); walkJson(resJson, 0); return Object.freeze([...ids])
 }
 
 function normalizeExchange(raw: RawFactExchangeInput): FactExchange {
@@ -171,14 +179,18 @@ function normalizeExchange(raw: RawFactExchangeInput): FactExchange {
   const requestJson = raw.requestJson !== undefined ? raw.requestJson : parseJsonSafe(requestBody)
   const responseJson = raw.responseJson !== undefined ? raw.responseJson : parseJsonSafe(responseBody)
   const status = typeof raw.status === 'number' && Number.isFinite(raw.status) ? raw.status : null
-  const dReq = decodeProtocolRequest({ origin, method, path: pathAndQuery, headers: requestHeaders, body: requestJson ?? requestBody })
+  const reqIn = { origin, method, path: pathAndQuery, headers: requestHeaders, body: requestJson ?? requestBody }
+  const dReq = decodeProtocolRequest(reqIn)
+  const { args, decodeSucceeded } = decodeRequestArgsMeta(reqIn, dReq)
+  const argSlots = Object.freeze(dReq.argSlots.map(s => Object.freeze({ ...s })))
   const dRes = decodeProtocolResponse(dReq, { status: status ?? 0, headers: responseHeaders, body: responseBody ?? undefined, json: responseJson })
   const hasTypedDenialError = detectTypedStructuredDenial(dReq.transport, dRes.denialReason, responseJson)
+  const semanticOutcome = dRes.outcome
   const isJobStub = detectJobStub(status, responseJson, raw.isJobStub)
   const isMasked = detectMaskedPayload(responseJson, responseBody, raw.isMasked)
   const textSub = Boolean(responseBody && responseBody.trim().length > 0 && !LOGIN_HTML_RE.test(responseBody) && !PLAIN_DENIAL_RE.test(responseBody))
   const rawSub = responseJson !== undefined ? hasSubstantiveJson(responseJson) : (dRes.hasSubstantiveData && textSub)
-  const isSubstantive = !isJobStub && !isMasked && dRes.outcome === 'ok' && rawSub
+  const isSubstantive = !isJobStub && !isMasked && semanticOutcome === 'ok' && rawSub
   const actorPersona = typeof raw.actorPersona === 'string' && raw.actorPersona.trim().length > 0 ? raw.actorPersona.trim() : null
   const canonicalActor = actorPersona && !ANON_ACTOR_RE.test(actorPersona) ? actorPersona.toLowerCase() : null
   const hasAuthHeaders = Object.keys(requestHeaders).some(h => AUTH_HDR_KEYS.has(h))
@@ -189,9 +201,9 @@ function normalizeExchange(raw: RawFactExchangeInput): FactExchange {
     operationKey: dReq.operationKey, isReadOperation: dReq.isReadOperation, arm: isFactExchangeArm(raw.arm) ? raw.arm : 'other',
     actorPersona, canonicalActor, tenant: normLower(raw.tenant), role: normLower(raw.role),
     isAnonymous: canonicalActor === null && !hasAuthHeaders, cleanSession: raw.cleanSession !== false,
-    semanticOutcome: dRes.outcome, status, hasTypedDenialError, isSubstantive, isJobStub, isMasked,
+    semanticOutcome, status, hasTypedDenialError, isSubstantive, isJobStub, isMasked,
     entityId: normLower(raw.entityId), objectIds: extractObjectIds(raw, pathAndQuery, requestJson, responseJson),
-    requestHeaders, requestBody, requestJson, responseHeaders, responseBody, responseJson,
+    requestHeaders, requestBody, requestJson, args, argSlots, decodeSucceeded, responseHeaders, responseBody, responseJson,
     emittedCapabilities: Object.freeze([...(raw.emittedCapabilities ?? [])]),
     consumedCapabilities: Object.freeze([...(raw.consumedCapabilities ?? [])]), hasAuthHeaders,
   })
@@ -223,24 +235,20 @@ export function buildEvidenceFactGraph(input: BuildEvidenceFactGraphInput): Evid
   const reflectedCanaries = new Map<string, readonly string[]>()
   for (const ex of exchanges) {
     for (const oid of ex.objectIds) { const list = objIndex.get(oid) ?? []; list.push(ex.exchangeId); objIndex.set(oid, list) }
-    if (ex.arm === 'control' || isAuthDenied(ex) || isNotFoundOutcome(ex)) {
-      controls.push(Object.freeze({
-        exchangeId: ex.exchangeId, seq: ex.seq, origin: ex.origin, operationKey: ex.operationKey, actorPersona: ex.actorPersona,
-        canonicalActor: ex.canonicalActor, tenant: ex.tenant, isAnonymous: ex.isAnonymous, cleanSession: ex.cleanSession,
-        status: ex.status, semanticOutcome: ex.semanticOutcome, objectIds: ex.objectIds,
-      }))
-    }
-    if (ex.arm === 'readback' || ex.isReadOperation) {
-      readbacks.push(Object.freeze({
-        exchangeId: ex.exchangeId, seq: ex.seq, origin: ex.origin, operationKey: ex.operationKey, actorPersona: ex.actorPersona,
-        canonicalActor: ex.canonicalActor, tenant: ex.tenant, objectIds: ex.objectIds, isSubstantive: ex.isSubstantive, isNotFound: isNotFoundOutcome(ex),
-      }))
-    }
-    const ok2xx = isHttp2xx(ex.status)
-    if (ex.isAnonymous && ok2xx && (isSubstantiveSuccess(ex) || (ex.semanticOutcome === 'ok' && ex.isSubstantive))) {
+    if (ex.arm === 'control' || isAuthDenied(ex) || isNotFoundOutcome(ex)) controls.push(Object.freeze({
+      exchangeId: ex.exchangeId, seq: ex.seq, origin: ex.origin, operationKey: ex.operationKey, actorPersona: ex.actorPersona,
+      canonicalActor: ex.canonicalActor, tenant: ex.tenant, isAnonymous: ex.isAnonymous, cleanSession: ex.cleanSession,
+      status: ex.status, semanticOutcome: ex.semanticOutcome, objectIds: ex.objectIds,
+    }))
+    if (ex.arm === 'readback' || ex.isReadOperation) readbacks.push(Object.freeze({
+      exchangeId: ex.exchangeId, seq: ex.seq, origin: ex.origin, operationKey: ex.operationKey, actorPersona: ex.actorPersona,
+      canonicalActor: ex.canonicalActor, tenant: ex.tenant, objectIds: ex.objectIds, isSubstantive: ex.isSubstantive, isNotFound: isNotFoundOutcome(ex),
+    }))
+    const ok2xx = isHttp2xx(ex.status), gqlAnonData = ex.transport === 'graphql' && gqlPartialSurvivingData(ex.responseJson) !== null
+    if (ex.isAnonymous && ok2xx && (isSubstantiveSuccess(ex) || (ex.semanticOutcome === 'ok' && ex.isSubstantive) || gqlAnonData)) {
       publicVetoes.push(Object.freeze({
         exchangeId: ex.exchangeId, seq: ex.seq, origin: ex.origin, transport: ex.transport,
-        operationKey: ex.operationKey, objectIds: ex.objectIds, isSubstantive: ex.isSubstantive,
+        operationKey: ex.operationKey, objectIds: ex.objectIds, isSubstantive: ex.isSubstantive || gqlAnonData,
       }))
     }
     const cleanRefusal = (ex.semanticOutcome === 'denied' || ex.semanticOutcome === 'not_found' || ex.semanticOutcome === 'invalid') && !ex.isSubstantive
@@ -252,10 +260,8 @@ export function buildEvidenceFactGraph(input: BuildEvidenceFactGraphInput): Evid
       }))
     }
     if (mintedCanaries.length > 0) {
-      const hits = mintedCanaries
-        .filter(c => c.mintExchangeId !== ex.exchangeId && c.value.length >= 4 && hasReflectionInRequest(ex, c.value))
-        .map(c => c.value)
-      if (hits.length > 0) reflectedCanaries.set(ex.exchangeId, Object.freeze(hits))
+      const hits = mintedCanaries.filter(c => c.mintExchangeId !== ex.exchangeId && c.value.length >= 4 && hasReflectionInRequest(ex, c.value))
+      if (hits.length > 0) reflectedCanaries.set(ex.exchangeId, Object.freeze(hits.map(c => c.value)))
     }
   }
   const objectIds = new Map<string, readonly string[]>()
