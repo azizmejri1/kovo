@@ -34,6 +34,8 @@ interface DispatchOptions {
   fallback: Fallback
   dryRun: boolean
   help: boolean
+  stream?: boolean
+  log?: string
 }
 
 interface Invocation {
@@ -77,6 +79,8 @@ interface DispatchResult {
   action: string
   reason?: string
   handoffPath?: string
+  logPath?: string | null
+  summary?: string
 }
 
 interface HandoffRecord {
@@ -117,6 +121,9 @@ interface DispatchModule {
   ): { prompt: string; preamble: string | null }
   parseFrames(text: string, expectedModel?: string): InspectorState
   runDispatch(options: string[] | Partial<DispatchOptions>, deps?: DispatchDeps): Promise<DispatchResult>
+  truncateResultText(text: string, limits?: { maxChars?: number; maxLines?: number }): string
+  SUMMARY_TRUNCATION_MARKER: string
+  SUMMARY_MAX_LINES: number
 }
 
 const mod = (await import(pathToFileURL(SCRIPT).href)) as DispatchModule
@@ -248,6 +255,7 @@ async function dispatch(
   opts: Partial<DispatchOptions>,
   script: Script,
   opencodeExit = 0,
+  extraEnv: Record<string, string> = {},
 ): Promise<{ res: DispatchResult; calls: SpawnCall[]; worktree: string; stderr: string; stdout: string }> {
   const worktree = opts.worktree ?? makeWorktree()
   const { spawnImpl, calls } = mockSpawn(script, opencodeExit)
@@ -255,7 +263,7 @@ async function dispatch(
   const err = sink()
   const res = await mod.runDispatch(
     { prompt: 'Implement the stream.', ...opts, worktree },
-    { spawnImpl, claudeBin: 'mock-claude', opencodeBin: 'mock-opencode', stdout: out, stderr: err, env: { PATH: '/usr/bin' }, killGraceMs: 50 },
+    { spawnImpl, claudeBin: 'mock-claude', opencodeBin: 'mock-opencode', stdout: out, stderr: err, env: { PATH: '/usr/bin', ...extraEnv }, killGraceMs: 50 },
   )
   return { res, calls, worktree, stderr: err.text(), stdout: out.text() }
 }
@@ -529,7 +537,8 @@ describe('dispatch-worker: standard tier runner', () => {
     assert.ok(!c.args.some((a) => a.startsWith('--fallback-model')))
     assert.equal(c.child.stdinText, 'Implement the stream.')
     assert.deepEqual(c.child.killSignals, [])
-    assert.ok(stdout.includes('"type":"result"'), 'stream is passed through')
+    assert.ok(!stdout.includes('"type":"result"'), 'quiet by default: raw stream is NOT echoed to stdout')
+    assert.match(stdout, /^\[dispatch-worker\] DONE status=clean exit=0 /)
     assertWorktreePreserved(worktree, false)
   })
 
@@ -628,6 +637,98 @@ describe('dispatch-worker: standard tier runner', () => {
     assert.equal(res.exitCode, 7, "propagates opencode's exit code")
     assert.ok(readHandoff(worktree).detectedModels.includes('claude-opus-4-8'))
     assertWorktreePreserved(worktree, true)
+  })
+})
+
+// ---------- quiet output: worker log + compact summary ----------
+
+describe('dispatch-worker: quiet output (log file + compact summary)', () => {
+  function logDir(): string {
+    const d = mkdtempSync(join(tmpdir(), 'kovo-dispatch-logs-'))
+    tmpRoots.push(d)
+    return d
+  }
+
+  it('parses --stream / --verbose / --log', () => {
+    assert.equal(mod.parseArgs(['--prompt', 'p']).stream, false)
+    assert.equal(mod.parseArgs(['--stream', '--prompt', 'p']).stream, true)
+    assert.equal(mod.parseArgs(['--verbose', '--prompt', 'p']).stream, true)
+    assert.equal(mod.parseArgs(['--log=/tmp/x.log', '--prompt', 'p']).log, '/tmp/x.log')
+    assert.throws(() => mod.parseArgs(['--log', '', '--prompt', 'p']), mod.DispatchUsageError)
+  })
+
+  it('default quiet mode: raw stream goes to a log OUTSIDE the worktree; stdout is a short DONE summary', async () => {
+    const dir = logDir()
+    const frames = [init(), assistant(EXPECTED), result({ result: 'Implemented X; tests green.' })]
+    const { res, worktree, stdout, stderr } = await dispatch({}, { frames, exitCode: 0 }, 0, { KOVO_DISPATCH_LOG_DIR: dir })
+    assert.equal(res.exitCode, 0)
+    const lines = stdout.trimEnd().split('\n')
+    assert.match(lines[0], /^\[dispatch-worker\] DONE status=clean exit=0 mode=implement model=claude-opus-5-5 branch=\S+ head=\S+ dur=\d+s log=\S+$/)
+    assert.ok(lines.length <= mod.SUMMARY_MAX_LINES)
+    assert.ok(stdout.includes('Implemented X; tests green.'), 'final result text is echoed')
+    assert.ok(!stdout.includes('"type":'), 'no raw frames on stdout')
+    assert.ok(!stderr.includes('"type":'), 'no raw frames on stderr')
+    assert.ok(stderr.trim().split('\n').length <= 3, `stderr stays a few lines:\n${stderr}`)
+    const logPath = String(res.logPath)
+    assert.ok(logPath.startsWith(`${dir}/`), logPath)
+    assert.ok(lines[0].endsWith(`log=${logPath}`))
+    assert.ok(!logPath.startsWith(worktree))
+    const logText = readFileSync(logPath, 'utf8')
+    assert.ok(logText.includes('"type":"result"'), 'full stream is in the log')
+    assert.ok(logText.includes('"type":"assistant"'))
+    assertWorktreePreserved(worktree, false)
+  })
+
+  it('--log <path> overrides the log location', async () => {
+    const target = join(logDir(), 'nested', 'w.log')
+    const { res, stdout } = await dispatch({ log: target }, { frames: [result()], exitCode: 0 })
+    assert.equal(res.logPath, target)
+    assert.ok(readFileSync(target, 'utf8').includes('"type":"result"'))
+    assert.ok(stdout.split('\n')[0].endsWith(`log=${target}`))
+  })
+
+  it('--stream restores full passthrough (and still ends with the DONE summary)', async () => {
+    const dir = logDir()
+    const { res, stdout } = await dispatch({ stream: true }, { frames: [init(), result({ result: 'ok' })], exitCode: 0 }, 0, { KOVO_DISPATCH_LOG_DIR: dir })
+    assert.equal(res.exitCode, 0)
+    assert.ok(stdout.includes('"type":"result"'), 'stream is passed through')
+    assert.ok(stdout.includes('"subtype":"init"'))
+    const last = stdout.trimEnd().split('\n').filter((l) => l.startsWith('[dispatch-worker] DONE'))
+    assert.equal(last.length, 1)
+    assert.match(last[0], /status=clean exit=0 .* log=-$/)
+    assert.deepEqual(readdirSync(dir), [], '--stream without --log writes no log file')
+  })
+
+  it('truncates a huge final result to ~1500 chars / the line budget with a "…(see log)" marker', async () => {
+    const big = `${'A'.repeat(4000)}\nTAIL-NEVER-SHOWN`
+    const { stdout } = await dispatch({}, { frames: [result({ result: big })], exitCode: 0 }, 0, { KOVO_DISPATCH_LOG_DIR: logDir() })
+    assert.ok(stdout.includes(mod.SUMMARY_TRUNCATION_MARKER))
+    assert.ok(!stdout.includes('TAIL-NEVER-SHOWN'))
+    assert.ok(stdout.length < 1500 + 600, `summary stays compact (${stdout.length} chars)`)
+    const many = Array.from({ length: 200 }, (_, i) => `line ${i}`).join('\n')
+    const r2 = await dispatch({}, { frames: [result({ result: many })], exitCode: 0 }, 0, { KOVO_DISPATCH_LOG_DIR: logDir() })
+    const lines = r2.stdout.trimEnd().split('\n')
+    assert.ok(lines.length <= mod.SUMMARY_MAX_LINES, `${lines.length} lines`)
+    assert.ok(lines[lines.length - 1].endsWith(mod.SUMMARY_TRUNCATION_MARKER))
+    assert.equal(mod.truncateResultText('short'), 'short')
+    assert.equal(mod.truncateResultText('x'.repeat(20), { maxChars: 5 }), `xxxxx${mod.SUMMARY_TRUNCATION_MARKER}`)
+    assert.equal(mod.truncateResultText(''), '')
+  })
+
+  it('handoff summary (exit 42) names the .kovo-handoff.json path and reason', async () => {
+    const frames = [init(), assistant('claude-opus-4-8')]
+    const { res, worktree, stdout } = await dispatch({}, { frames, hang: true }, 0, { KOVO_DISPATCH_LOG_DIR: logDir() })
+    assert.equal(res.exitCode, 42)
+    const lines = stdout.trimEnd().split('\n')
+    assert.match(lines[0], /^\[dispatch-worker\] DONE status=handoff exit=42 mode=implement model=claude-opus-5-5,claude-opus-4-8 /)
+    assert.equal(lines[1], `handoff: ${join(worktree, mod.HANDOFF_FILENAME)} reason=model-mismatch:assistant:claude-opus-4-8`)
+  })
+
+  it('security-adjacent + opencode: status=opencode, propagates exit, handoff path listed', async () => {
+    const { res, stdout } = await dispatch({ tier: 'security-adjacent', fallback: 'opencode' }, { frames: [] }, 3, { KOVO_DISPATCH_LOG_DIR: logDir() })
+    assert.equal(res.exitCode, 3)
+    assert.match(stdout, /^\[dispatch-worker\] DONE status=opencode exit=3 /)
+    assert.match(stdout, /\nhandoff: .*\.kovo-handoff\.json reason=pre-routed:security-adjacent\n/)
   })
 })
 
@@ -890,11 +991,14 @@ describe('dispatch-worker: CLI', () => {
     writeFileSync(promptFile, 'CLI task.')
     const frames = [init(), assistant('claude-opus-4-8')]
     const r = runCli(['--worktree', wt, '--prompt-file', promptFile, '--fallback', 'opencode'], bins, {
+      KOVO_DISPATCH_LOG_DIR: join(bins.dir, 'logs'),
       MOCK_FRAMES: JSON.stringify(frames),
       MOCK_HANG: '1',
       MOCK_OPENCODE_EXIT: '5',
     })
     assert.equal(r.status, 5, r.stderr)
+    assert.match(r.stdout, /^\[dispatch-worker\] DONE status=opencode exit=5 mode=implement /)
+    assert.ok(r.stdout.trimEnd().split('\n').length <= 25)
     const calls = readCalls(bins)
     assert.deepEqual(calls.map((c) => c.who), ['claude', 'opencode'])
     assert.deepEqual(calls[0].killSwitches, ['1', '1', '1'])

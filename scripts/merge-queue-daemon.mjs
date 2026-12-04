@@ -374,7 +374,8 @@ export function runMergeCmd(opts, args) {
   return new Promise((resolvePromise) => {
     const child = spawn('bash', ['-c', `${opts.mergeCmd} "$@" 2>&1`, 'merge-queue', ...args], {
       cwd: opts.repo,
-      env: process.env,
+      // The daemon parses full gate segments (rework briefs), so merge-stream.sh must stream verbosely.
+      env: { ...process.env, KOVO_MERGE_STREAM_VERBOSE: '1' },
       stdio: ['ignore', 'pipe', 'inherit'],
     })
     activeChild = child

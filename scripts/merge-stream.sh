@@ -23,6 +23,11 @@
 # `TRAIN_MERGED=... TRAIN_FAILED=... TRAIN_CONFLICT=... TRAIN_SKIP_KERNEL=...`; exits 0 only when
 # every requested branch landed (or was already in base).
 #
+# Quiet output (default): progress, build, gate, and kernel-review output go to a log file OUTSIDE the
+# repo (`$KOVO_MERGE_LOG_DIR`, default `${KOVO_STATE_DIR:-$KOVO_GATE_STATE_DIR or ~/.config/kovo}/merge-logs/`);
+# only the final `merge-stream: <STATUS> (...)` line (plus `log=<path>`, and on failure the first failing
+# test file + the last <= 15 log lines) reaches stdout/stderr. `--verbose` restores full streaming.
+#
 # Usage:
 #   scripts/merge-stream.sh <branch-or-commit> [options]
 #   scripts/merge-stream.sh --train <b1> <b2> ... [options]
@@ -42,6 +47,7 @@
 #   --no-warm-slot           Use a throw-away mktemp worktree instead of a warm merge slot
 #   --full                   Force full gate (disables narrow-diff scoping via KOVO_GATE_FULL=1)
 #   --json                   Emit machine-readable JSON summary to stdout
+#   --verbose                Stream progress/gate output to the terminal (default: quiet, logged to a file)
 #   -h, --help               Show usage
 #
 # Environment:
@@ -58,6 +64,8 @@
 #   KOVO_TSC_CACHE_FILE      Host seed cache file override (default: $KOVO_TSC_CACHE_DIR/main.tsbuildinfo)
 #   KOVO_GH_BIN              Override gh CLI binary (default: gh)
 #   KOVO_TMPDIR              Preferred temp root when TMPDIR is unset/empty (default: $HOME/guardian-bench-tmp if writable)
+#   KOVO_MERGE_STREAM_VERBOSE Set to 1 for --verbose (merge-queue-daemon sets it: it parses the full output)
+#   KOVO_MERGE_LOG_DIR       Quiet-mode log dir (default: ${KOVO_STATE_DIR:-<gate state dir>}/merge-logs)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -75,6 +83,8 @@ SKIP_KERNEL_REVIEW="${KOVO_MERGE_SKIP_KERNEL_REVIEW:-0}"
 FORCE_FULL_GATE="${KOVO_GATE_FULL:-0}"
 NO_FF=0
 JSON_OUT=0
+VERBOSE="${KOVO_MERGE_STREAM_VERBOSE:-0}"
+[[ "$VERBOSE" == "1" ]] || VERBOSE=0
 WARM_SLOTS_MODE="${KOVO_MERGE_WARM_SLOTS:-auto}"
 GATE_CMD="${KOVO_MERGE_GATE_CMD:-$DEFAULT_GATE_CMD}"
 GH_BIN="${KOVO_GH_BIN:-gh}"
@@ -135,8 +145,12 @@ while [[ $# -gt 0 ]]; do
       JSON_OUT=1
       shift
       ;;
+    --verbose)
+      VERBOSE=1
+      shift
+      ;;
     -h|--help)
-      sed -n '2,60p' "$0"
+      sed -n '2,68p' "$0"
       exit 0
       ;;
     -*)
@@ -197,6 +211,40 @@ json_str_array() {
   printf '[%s]' "$out"
 }
 
+# Final-result file descriptors: the real stdout/stderr even after quiet mode redirects fd 1/2 to
+# MERGE_LOG (setup_quiet_log). Progress output keeps using fd 1/2 and therefore lands in the log.
+OUT_FD=1
+ERR_FD=2
+MERGE_LOG=""
+
+setup_quiet_log() {
+  local label="$1" log_dir
+  (( VERBOSE == 0 )) || return 0
+  log_dir="${KOVO_MERGE_LOG_DIR:-${KOVO_STATE_DIR:-${STATE_DIR}}/merge-logs}"
+  mkdir -p "$log_dir" 2>/dev/null || return 0
+  find "$log_dir" -maxdepth 1 -name '*.log' -type f -mtime +14 -delete 2>/dev/null || true
+  label="$(printf '%s' "$label" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-80)"
+  MERGE_LOG="${log_dir%/}/${label:-merge}-$(date -u +%Y%m%dT%H%M%SZ)-$$.log"
+  : >"$MERGE_LOG" 2>/dev/null || { MERGE_LOG=""; return 0; }
+  chmod 600 "$MERGE_LOG" 2>/dev/null || true
+  exec {OUT_FD}>&1 {ERR_FD}>&2
+  exec >>"$MERGE_LOG" 2>&1
+}
+
+# failure_digest: first failing test file + last <= 15 non-empty log lines (quiet mode only).
+failure_digest() {
+  [[ -n "$MERGE_LOG" && -s "$MERGE_LOG" ]] || return 0
+  local first
+  first="$(grep -E 'not ok|✖|FAIL|failed' "$MERGE_LOG" 2>/dev/null | grep -oE 'tests/[A-Za-z0-9_./-]+\.test\.(ts|mjs|js)' | head -1 || true)"
+  [[ -n "$first" ]] && printf '  first-failing-test: %s\n' "$first"
+  grep -v -E '^[[:space:]]*$' "$MERGE_LOG" 2>/dev/null | tail -n 15 | cut -c1-240 | sed 's/^/  | /' || true
+}
+
+log_suffix() {
+  [[ -n "$MERGE_LOG" ]] && printf ', log=%s' "$MERGE_LOG"
+  return 0
+}
+
 join_csv() {
   local IFS=','
   printf '%s' "$*"
@@ -216,7 +264,7 @@ emit_result() {
   local elapsed="$6"
   local lock_cleared="$7"
   if (( JSON_OUT == 1 )); then
-    printf '{"ok":%s,"status":"%s","base":"%s","stream":"%s","oldSha":"%s","newSha":"%s","dryRun":%s,"redLockFile":"%s","redLockCleared":%s,"elapsedSeconds":%s,"reason":"%s"}\n' \
+    printf '{"ok":%s,"status":"%s","base":"%s","stream":"%s","oldSha":"%s","newSha":"%s","dryRun":%s,"redLockFile":"%s","redLockCleared":%s,"elapsedSeconds":%s,"reason":"%s","log":"%s"}\n' \
       "$ok" \
       "$(json_escape "$status")" \
       "$(json_escape "$BASE_REF")" \
@@ -227,15 +275,20 @@ emit_result() {
       "$(json_escape "$LOCK_FILE")" \
       "$lock_cleared" \
       "$elapsed" \
-      "$(json_escape "$reason")"
+      "$(json_escape "$reason")" \
+      "$(json_escape "$MERGE_LOG")" >&"$OUT_FD"
+    if [[ "$ok" != "true" && -n "$MERGE_LOG" ]]; then failure_digest >&"$ERR_FD"; fi
   else
     if [[ "$ok" == "true" ]]; then
-      printf 'merge-stream: %s (base=%s %s..%s, stream=%s, elapsed=%ss%s)\n' \
+      printf 'merge-stream: %s (base=%s %s..%s, stream=%s, elapsed=%ss%s%s)\n' \
         "$status" "$BASE_REF" "${old_sha:0:8}" "${new_sha:0:8}" "${STREAM_REF:-$BASE_REF}" "$elapsed" \
-        "$([[ "$lock_cleared" == "true" ]] && echo ', red-lock=cleared' || echo '')"
+        "$([[ "$lock_cleared" == "true" ]] && echo ', red-lock=cleared' || echo '')" "$(log_suffix)" >&"$OUT_FD"
     else
-      printf 'merge-stream: %s — %s (base=%s %s, stream=%s, elapsed=%ss)\n' \
-        "$status" "$reason" "$BASE_REF" "${old_sha:0:8}" "${STREAM_REF:-$BASE_REF}" "$elapsed" >&2
+      {
+        printf 'merge-stream: %s — %s (base=%s %s, stream=%s, elapsed=%ss%s)\n' \
+          "$status" "$reason" "$BASE_REF" "${old_sha:0:8}" "${STREAM_REF:-$BASE_REF}" "$elapsed" "$(log_suffix)"
+        failure_digest
+      } >&"$ERR_FD"
     fi
   fi
 }
@@ -273,6 +326,13 @@ if [[ -n "$STREAM_REF" ]]; then
   fi
 else
   STREAM_SHA="$BASE_SHA"
+fi
+
+# Quiet mode: from here on progress/gate output goes to MERGE_LOG; final results use OUT_FD/ERR_FD.
+if (( TRAIN == 1 )); then
+  setup_quiet_log "train-${#TRAIN_REFS[@]}-${TRAIN_REFS[0]}"
+else
+  setup_quiet_log "${STREAM_REF:-${BASE_REF}-clear-red-lock}"
 fi
 
 # 0. Query GitHub Actions verify.yml status on BASE_REF and auto-set main-red.lock on failure.
@@ -1017,7 +1077,7 @@ if (( TRAIN == 1 )); then
     summary+=" TRAIN_SKIP_MISSING=$(join_csv "${TRAIN_SKIP_MISSING[@]}")"
   fi
   if (( JSON_OUT == 1 )); then
-    echo "$summary" >&2
+    echo "$summary" >&"$ERR_FD"
     printf '{"ok":%s,"status":"%s","base":"%s","train":%s,"merged":%s,"failed":%s,"conflict":%s,"skippedKernel":%s,"skippedMissing":%s,"noop":%s,"landings":%s,"gateRuns":%s,"oldSha":"%s","newSha":"%s","dryRun":%s,"redLockFile":"%s","redLockCleared":%s,"elapsedSeconds":%s,"reason":"%s"}\n' \
       "$train_ok" "$train_status" "$(json_escape "$BASE_REF")" \
       "$(json_str_array "${TRAIN_REFS[@]}")" \
@@ -1031,14 +1091,17 @@ if (( TRAIN == 1 )); then
       "$TRAIN_GATE_RUNS" "$BASE_SHA" "$CUR_BASE" \
       "$([[ $DRY_RUN -eq 1 ]] && echo true || echo false)" \
       "$(json_escape "$LOCK_FILE")" "$LOCK_CLEARED" "$elapsed" \
-      "$(json_escape "${TRAIN_ABORT_REASON:-$summary}")"
+      "$(json_escape "${TRAIN_ABORT_REASON:-$summary}")" >&"$OUT_FD"
   else
-    echo "$summary"
-    printf 'merge-stream: %s (base=%s %s..%s, gate-runs=%s, elapsed=%ss%s%s)\n' \
-      "$train_status" "$BASE_REF" "${BASE_SHA:0:8}" "${CUR_BASE:0:8}" "$TRAIN_GATE_RUNS" "$elapsed" \
-      "$([[ "$LOCK_CLEARED" == "true" ]] && echo ', red-lock=cleared' || echo '')" \
-      "${TRAIN_ABORT_REASON:+, reason=${TRAIN_ABORT_REASON}}"
+    {
+      echo "$summary"
+      printf 'merge-stream: %s (base=%s %s..%s, gate-runs=%s, elapsed=%ss%s%s%s)\n' \
+        "$train_status" "$BASE_REF" "${BASE_SHA:0:8}" "${CUR_BASE:0:8}" "$TRAIN_GATE_RUNS" "$elapsed" \
+        "$([[ "$LOCK_CLEARED" == "true" ]] && echo ', red-lock=cleared' || echo '')" \
+        "${TRAIN_ABORT_REASON:+, reason=${TRAIN_ABORT_REASON}}" "$(log_suffix)"
+    } >&"$OUT_FD"
   fi
+  if (( train_rc != 0 )) && [[ -n "$MERGE_LOG" ]]; then failure_digest >&"$ERR_FD"; fi
   exit "$train_rc"
 fi
 
