@@ -41,7 +41,7 @@ export type TargetPhase = 1 | 2 | 3
 /** Family -> exact empirical count, the only phase it may target, and the primitives that may unlock it. */
 export const FAMILY_SPECS = {
   phase1_baseline: { count: 22, phase: 1, primitives: ['existing', 'K1'] },
-  nested_connect: { count: 4, phase: 2, primitives: ['K2a'] },
+  nested_connect: { count: 4, phase: 2, primitives: ['existing', 'K2a'] },
   weak_permission_bfla: { count: 4, phase: 2, primitives: ['existing', 'K3'] },
   graphql_field_rls: { count: 4, phase: 2, primitives: ['K2a'] },
   owner_demotion: { count: 1, phase: 2, primitives: ['K3'] },

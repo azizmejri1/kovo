@@ -226,6 +226,10 @@ author the diff — same-family review is allowed (Opus may review Opus):
 
 The reviewer authors the rejecting bypass corpus case and the merge range
 carries the `Reviewed-by:` trailer; `scripts/merge-stream.sh` enforces it.
+Under pace rule 2 (§6) the review may instead run **post-merge**: the kernel
+PR merges on `Post-review: pending <review-id>` and the Red-Blue loop later
+lands `Closes-post-review: <review-id>` + `Reviewed-by:` + the FP pin;
+`check-kernel-review.ts --fail-on-pending` blocks flips and releases until then.
 
 ## 5. Short tagged decisions
 
@@ -295,7 +299,7 @@ only see the short *Room orchestration & multi-stream rules* pointer in `AGENTS.
 1. **Split before starting.** Enumerate the files a task touches and carve them into disjoint leases. If there are **two or more independent sets, launch two or more agents in separate worktrees immediately**. Serial execution is allowed only when edits share a file or a hard dependency exists — and the coordinator must state the reason.
 2. **One writer per file.** Use unique branches (`agents/<stream>`). Two streams must never edit the same file; if they must, split the file by section or serialize with an explicit handoff.
 3. **Checkpoint, don't run silent (enforced).** Every stream commits a WIP checkpoint within ~15 minutes or at each milestone. Commit code + typecheck + worker-gate first, then run long evals from committed code, posting a 3-line heartbeat every 15–20 minutes (SHA, step, partial metric). Any stream silent >25–30 minutes with a dirty tree is interrupted to checkpoint or split. A long-running stream with no commit is a process bug, not progress.
-4. **Merge as streams finish.** Do not batch merges behind the slowest stream; integrate each completed stream through `scripts/merge-stream.sh <branch>` and re-run the smoke floor.
+4. **Merge as streams finish.** Do not batch merges behind the slowest stream; integrate completed streams through `scripts/merge-stream.sh <branch>` — or, for several ready branches, one `merge-queue-daemon.mjs --once` merge train (pace rule 5) — and re-run the smoke floor.
 5. **Parallelize validation too.** Independent suites and benchmark legs (dev, held-out, agentic) run concurrently with isolated dirs. Use the smoke tier between tweaks; full matrices/gates only at batch boundaries.
 6. **Report the plan.** Before dispatching, state the parallel streams, their file leases, the merge order, and any serialization exception.
 7. **Feed the swarm from the backlog.** Keep `plans/STREAM-BACKLOG.md` current and maintain **≥3 active streams** whenever a `ready` task has a free lease. One stage per stream; split tasks touching >2 files or spanning >1 milestone. The pulse prints **UNDER-PARALLELIZED** when this is violated.
@@ -303,6 +307,33 @@ only see the short *Room orchestration & multi-stream rules* pointer in `AGENTS.
 9. **Interrupt dirty streams at 30 minutes.** A dirty tree with no commit for 30 minutes is an **ACTION CHECKPOINT/SPLIT**; park or split it rather than waiting.
 
 Read-only audits, compatibility analysis, docs, and verifier-only changes are usually parallelizable even when the main engine is busy — use them.
+
+### Standing pace rules (`PACE-RULES: a`)
+
+Operator-approved and permanent; they override any slower default above.
+
+1. **4–6 wide parallel waves & phase overlap.** Whenever independent work exists, default to `4–6`
+   disjoint streams in **one** `node scripts/run-batch.mjs` call. Never serialize Phase N+1 coding behind
+   Phase N certification. Keep kernel PRs micro-scoped (`<= 250–300` LOC of pure core) and separate from
+   non-kernel wiring PRs.
+2. **Optimistic post-merge kernel review (`Post-review: pending <review-id>`).** Merge a kernel PR once
+   `worker-gate` + parity corpus (`0` TP/FP regressions) + `tests/kernel-adversarial-fuzz.test.ts` pass,
+   carrying a concrete `Post-review: pending <review-id>` trailer (placeholders such as `tbd`/`none` fail
+   closed). Then immediately start async post-merge hardening (`scripts/kernel-redblue-loop.mjs`) to land
+   `Closes-post-review: <review-id>` + `Reviewed-by: <model-id> <bypass-case-id>` + a rejecting FP corpus
+   pin within 24h. `node scripts/check-kernel-review.ts --fail-on-pending` hard-blocks every default-ON flip
+   (`scripts/verify-flip-gates.sh`) and every `release-kovo` cut while any post-review is open; run
+   `--list-pending` to see the backlog with commit SHAs and ages.
+3. **Autonomous Red-Blue loop by default.** No manual turn-by-turn review ping-pong between coordinator,
+   author, and reviewer: run `scripts/kernel-redblue-loop.mjs` in the background and wake once, on
+   `APPROVED` or `exit 42`.
+4. **Local-image parallel KVM shadow cert.** Run dev OSS certification as an async background track with
+   `foundry/scripts/oss-dogfood-vm.sh --local-images --parallel-vms` (~10m). Reserve GHCR image pulls for
+   release cuts.
+5. **Batch merge train.** Merge a multi-branch wave in one
+   `node scripts/merge-queue-daemon.mjs --once --push --cleanup-worktrees --branches <b1>,<b2>,…` call,
+   not serial turn-by-turn `scripts/merge-stream.sh` runs. (Every branch still goes through the
+   merged-tree gate and the kernel review lane inside the daemon.)
 
 ### Quiet wakeups & change-only updates
 

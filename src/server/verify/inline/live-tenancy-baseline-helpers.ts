@@ -9,7 +9,7 @@ import type { z } from 'zod'
 import { personaHandle, type HttpMethod } from '../../../domain.ts'
 import { httpChainReplaySpecSchema } from '../../../replay-spec.ts'
 import type { HostCanaryMintRecord, IntraTenantRbacExchange, TenancyCanaryExchange } from '../../kernel/index.ts'
-import { decodeProtocolRequest, decodeProtocolResponse } from '../../protocol/operation-ir.ts'
+import { decodeProtocolRequest, decodeProtocolResponse, decodeRequestArgsMeta } from '../../protocol/operation-ir.ts'
 
 const ID_KEY_RE = /^(?:id|uuid|resourceid|objectid|recordid|entityid|itemid)$/i
 const BASELINE_ID_RE = /^[A-Za-z0-9_.:-]{8,128}$/
@@ -66,12 +66,25 @@ export function isCleanEmptyQueryGet(ex: {
   readonly method: string; readonly path: string; readonly query?: Readonly<Record<string, string>>
   readonly requestHeaders?: Readonly<Record<string, string>>; readonly requestBody?: unknown
 }): boolean {
-  if (ex.method.toUpperCase() !== 'GET') return false
-  if (ex.query && Object.keys(ex.query).length > 0) return false
-  const qPart = (ex.path.split('#')[0] ?? '').split('?')[1]
-  if (qPart && qPart.trim().length > 0) return false
-  if (ex.requestBody !== undefined && ex.requestBody !== null && !(typeof ex.requestBody === 'string' && !ex.requestBody.trim())) return false
-  return !Object.keys(ex.requestHeaders ?? {}).some(k => k.toLowerCase() === 'range')
+  if (Object.keys(ex.requestHeaders ?? {}).some(k => k.toLowerCase() === 'range')) return false
+  const reqIn = {
+    method: ex.method, path: ex.path, ...(ex.query ? { query: ex.query } : {}),
+    ...(ex.requestHeaders ? { headers: ex.requestHeaders } : {}),
+    ...(ex.requestBody !== undefined ? { body: ex.requestBody } : {}),
+  }
+  const dec = decodeProtocolRequest(reqIn)
+  if (!dec.isReadOperation) return false
+  const { args, decodeSucceeded } = decodeRequestArgsMeta(reqIn, dec)
+  if (!decodeSucceeded) return false
+  if (dec.transport === 'rest') {
+    if (ex.query && Object.keys(ex.query).length > 0) return false
+    const qPart = (ex.path.split('#')[0] ?? '').split('?')[1]
+    if (qPart && qPart.trim().length > 0) return false
+    return ex.requestBody === undefined || ex.requestBody === null || (typeof ex.requestBody === 'string' && !ex.requestBody.trim())
+  }
+  return Object.entries(args).every(([k, v]) => v === null || v === undefined
+    || (typeof v === 'object' && !Array.isArray(v) && Object.keys(v as Record<string, unknown>).length === 0)
+    || /^(?:org|org_?id|organization|organization_?id|tenant|tenant_?id|workspace|workspace_?id|account_?id)$/i.test(k))
 }
 
 /**
@@ -124,8 +137,14 @@ export function findAttackerBaselineExchange(
   victimId: string,
 ): TenancyCanaryExchange | undefined {
   if (typeof anchor.seq !== 'number' || typeof probe.seq !== 'number') return undefined
-  const anchorDec = decodeProtocolRequest({ origin: anchor.origin, method: anchor.method, path: anchor.path, ...(anchor.query ? { query: anchor.query } : {}) })
-  const probeDec = decodeProtocolRequest({ origin: probe.origin, method: probe.method, path: probe.path, ...(probe.query ? { query: probe.query } : {}) })
+  const anchorDec = decodeProtocolRequest({
+    origin: anchor.origin, method: anchor.method, path: anchor.path, ...(anchor.query ? { query: anchor.query } : {}),
+    ...(anchor.requestHeaders ? { headers: anchor.requestHeaders } : {}), ...(anchor.requestBody !== undefined ? { body: anchor.requestBody } : {}),
+  })
+  const probeDec = decodeProtocolRequest({
+    origin: probe.origin, method: probe.method, path: probe.path, ...(probe.query ? { query: probe.query } : {}),
+    ...(probe.requestHeaders ? { headers: probe.requestHeaders } : {}), ...(probe.requestBody !== undefined ? { body: probe.requestBody } : {}),
+  })
   const segs = probeDec.key.pathTemplate.split('/').filter(Boolean)
   const parentTpl = segs.length >= 2 && (segs[segs.length - 1]!.startsWith('{') || segs[segs.length - 1] === ':id')
     ? `/${segs.slice(0, -1).join('/')}` : null
@@ -136,7 +155,10 @@ export function findAttackerBaselineExchange(
     if (ex.actorPersona === null || norm(ex.actorTenant) !== attackerTenant || norm(ex.origin) !== probeOrigin) continue
     if (typeof ex.seq !== 'number' || !(anchor.seq < ex.seq && ex.seq < probe.seq)) continue
     if (ex.status < 200 || ex.status >= 300 || !isCleanEmptyQueryGet(ex) || exchangeTargetsId(ex, victimId)) continue
-    const req = decodeProtocolRequest({ origin: ex.origin, method: ex.method, path: ex.path, ...(ex.query ? { query: ex.query } : {}) })
+    const req = decodeProtocolRequest({
+      origin: ex.origin, method: ex.method, path: ex.path, ...(ex.query ? { query: ex.query } : {}),
+      ...(ex.requestHeaders ? { headers: ex.requestHeaders } : {}), ...(ex.requestBody !== undefined ? { body: ex.requestBody } : {}),
+    })
     const res = decodeProtocolResponse(req, {
       status: ex.status, ...(ex.responseHeaders ? { headers: ex.responseHeaders } : {}),
       ...(typeof ex.responseBody === 'string' ? { body: ex.responseBody } : {}),
@@ -180,21 +202,31 @@ export function isBenignFieldOnlyPatchExchange(ex: IntraTenantRbacExchange): boo
     !SAFE_REQ_HDRS.has(k.toLowerCase()) && (FORBIDDEN_PATCH_KEY_RE.test(k) || PRIV_WORD_RE.test(k) || isPrivText(v)))
 }
 
-export function parsePathAndQuery(pathAndQuery: string): { path: string; query?: Record<string, string> } {
+const BAD_PCT_RE = /%(?![0-9a-fA-F]{2})/
+
+export function parsePathAndQuery(pathAndQuery: string): { path: string; query?: Record<string, string>; hasDuplicateQueryKey?: boolean } {
   const raw = pathAndQuery.startsWith('/') ? pathAndQuery : `/${pathAndQuery}`
   const qIdx = raw.indexOf('?')
   if (qIdx < 0) return { path: raw }
+  const qStr = raw.slice(qIdx + 1).split('#')[0] ?? ''
+  if (BAD_PCT_RE.test(raw)) return { path: raw, hasDuplicateQueryKey: true }
   const path = raw.slice(0, qIdx) || '/'
   const query: Record<string, string> = {}
-  for (const [k, v] of new URLSearchParams(raw.slice(qIdx + 1))) query[k] = v
+  for (const [k, v] of new URLSearchParams(qStr)) {
+    if (Object.hasOwn(query, k)) return { path: raw, hasDuplicateQueryKey: true }
+    query[k] = v
+  }
   return Object.keys(query).length > 0 ? { path, query } : { path }
 }
 
 export function sameConcretePathAndQuery(a: Pick<TenancyCanaryExchange, 'origin' | 'path' | 'query'>, b: Pick<TenancyCanaryExchange, 'origin' | 'path' | 'query'>): boolean {
   if (norm(a.origin) !== norm(b.origin) || pathOnly(a.path) !== pathOnly(b.path)) return false
-  const qa = a.query ?? {}, qb = b.query ?? {}
-  const ka = Object.keys(qa).sort(), kb = Object.keys(qb).sort()
-  return ka.length === kb.length && ka.every((k, i) => k === kb[i] && qa[k] === qb[k])
+  const canonQ = (ex: Pick<TenancyCanaryExchange, 'path' | 'query'>): string => {
+    const sp = new URLSearchParams((ex.path.split('#')[0] ?? '').split('?')[1] ?? '')
+    for (const [k, v] of Object.entries(ex.query ?? {})) sp.append(k, v)
+    return [...sp.entries()].sort(([ak, av], [bk, bv]) => ak.localeCompare(bk) || av.localeCompare(bv)).map(([k, v]) => `${k}=${v}`).join('&')
+  }
+  return canonQ(a) === canonQ(b)
 }
 
 const canonicalReqBody = (body: unknown): string => {
@@ -283,14 +315,32 @@ const NON_FK_META_RE = /^(?:id|uuid|ok|status|type|kind|message|error|errors|dat
 const FK_FIELD_NAME_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/
 const TENANCY_MUT_CANARY_RE = /^(?:kovo_tc_|kovo_canary_)[A-Za-z0-9_-]{22,128}$/
 
-function collectBodyFkPairs(node: unknown, out: Array<{ field: string; value: string }>, depth = 0): void {
-  if (depth > 4 || !node || typeof node !== 'object') return
-  if (Array.isArray(node)) { for (const x of node) collectBodyFkPairs(x, out, depth + 1); return }
+const WRAPPER_SKIP_PATH_RE = /^(?:json|variables|params)$/i
+function collectBodyFkPairs(
+  node: unknown, out: Array<{ field: string; value: string }>, depth = 0, path: readonly string[] = [],
+): void {
+  if (depth > 6 || !node || typeof node !== 'object') return
+  if (Array.isArray(node)) {
+    const pk = path[path.length - 1] ?? ''
+    for (const x of node) {
+      if (typeof x === 'string' && pk && FK_FIELD_NAME_RE.test(pk) && !NON_FK_META_RE.test(pk) && isValidBaselineId(x.trim())) {
+        out.push({ field: path.join('.'), value: x.trim() })
+      } else if (x && typeof x === 'object') {
+        collectBodyFkPairs(x, out, depth + 1, path)
+      }
+    }
+    return
+  }
   for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-    if (typeof v === 'string' && FK_FIELD_NAME_RE.test(k) && !NON_FK_META_RE.test(k) && isValidBaselineId(v.trim())) {
-      out.push({ field: k, value: v.trim() })
+    const nextPath = WRAPPER_SKIP_PATH_RE.test(k) && path.length === 0 ? path : [...path, k]
+    if (typeof v === 'string' && FK_FIELD_NAME_RE.test(k) && isValidBaselineId(v.trim())) {
+      if (!NON_FK_META_RE.test(k)) {
+        out.push({ field: nextPath.length > 0 && nextPath.length <= 6 ? nextPath.join('.') : k, value: v.trim() })
+      } else if (/^(?:id|uuid)$/i.test(k) && nextPath.length <= 6 && path.some(s => !NON_FK_META_RE.test(s) && !/^\$\d+$/.test(s))) {
+        out.push({ field: nextPath.join('.'), value: v.trim() })
+      }
     } else if (v && typeof v === 'object') {
-      collectBodyFkPairs(v, out, depth + 1)
+      collectBodyFkPairs(v, out, depth + 1, nextPath)
     }
   }
 }

@@ -69,6 +69,33 @@ moving — **not** doing hands-on codebase digging or editing yourself.
   them once the verifier finishes.
 - **Never push to a remote** unless the user explicitly asks.
 
+## Standing Pace Rules (`PACE-RULES: a`)
+
+Operator-approved and permanent; they apply to every batch.
+
+1. **4–6 wide parallel waves & phase overlap.** Whenever independent work exists, default to `4–6`
+   disjoint streams in **one** `node scripts/run-batch.mjs` call. Never serialize Phase N+1 coding behind
+   Phase N certification. Keep kernel PRs micro-scoped (`<= 250–300` LOC of pure core) and separate from
+   non-kernel wiring PRs.
+2. **Optimistic post-merge kernel review (`Post-review: pending <review-id>`).** Merge a kernel PR once
+   `worker-gate` + parity corpus (`0` TP/FP regressions) + `tests/kernel-adversarial-fuzz.test.ts` pass,
+   carrying a concrete `Post-review: pending <review-id>` trailer (placeholders such as `tbd`/`none` fail
+   closed). Then immediately start async post-merge hardening (`scripts/kernel-redblue-loop.mjs`) to land
+   `Closes-post-review: <review-id>` + `Reviewed-by: <model-id> <bypass-case-id>` + a rejecting FP corpus
+   pin within 24h. `node scripts/check-kernel-review.ts --fail-on-pending` hard-blocks every default-ON flip
+   (`scripts/verify-flip-gates.sh`) and every `release-kovo` cut while any post-review is open; run
+   `--list-pending` to see the backlog with commit SHAs and ages.
+3. **Autonomous Red-Blue loop by default.** No manual turn-by-turn review ping-pong between coordinator,
+   author, and reviewer: run `scripts/kernel-redblue-loop.mjs` in the background and wake once, on
+   `APPROVED` or `exit 42`.
+4. **Local-image parallel KVM shadow cert.** Run dev OSS certification as an async background track with
+   `foundry/scripts/oss-dogfood-vm.sh --local-images --parallel-vms` (~10m). Reserve GHCR image pulls for
+   release cuts.
+5. **Batch merge train.** Merge a multi-branch wave in one
+   `node scripts/merge-queue-daemon.mjs --once --push --cleanup-worktrees --branches <b1>,<b2>,…` call,
+   not serial turn-by-turn `scripts/merge-stream.sh` runs. (Every branch still goes through the
+   merged-tree gate and the kernel review lane inside the daemon.)
+
 ## Quiet Wakeups & Change-Only Updates
 
 - **B1 — No-op wakeup → straight back to waiting.** If a wakeup has nothing to
@@ -385,11 +412,15 @@ Before issuing tool calls in any turn, verify:
    preserved worktree now (tertiary: `opencode run -m
    opencode-go/deepseek-v4.1-flash --auto --archived`).** Are kernel diffs
    reviewed by a **fresh independent Claude `opus` session** (`--mode review`,
-   `Reviewed-by: claude-opus-5-5 <bypass-case-id>`; same-family allowed)?
+   `Reviewed-by: claude-opus-5-5 <bypass-case-id>`; same-family allowed),
+   synchronously or post-merge via `Post-review: pending <review-id>`?
 5b. Am I about to spawn a native `self` subagent for a standard/non-security coding task (UI, CLI, scripts, tests, docs, refactors)? **Stop — route it to Claude Code `opus` via `scripts/dispatch-worker.mjs` instead.**
 5c. Am I on `gemini-4-neon-medium` with routine native helpers on `Model: inherit` (never `flash`)? Is this an hourly architecture review, roadmap/priority/backlog decision, security-adjacent triage, hard-to-reverse design call, or a user "think hard"? **Spawn a one-shot Neon High consult (`swarm(action="add", model="gemini-4-neon-high", workspace="inherit")`) with a self-contained <= ~30K-token summaries-only brief, then kill it once it answers** — never `swarm(action="model")` the coordinator itself to High.
 6. Is any clean, completed branch ready to merge (and is the main checkout
-   free)? **Merge, gate, and kill the worker now.**
+   free)? **Merge, gate, and kill the worker now** — several ready branches go
+   through one `merge-queue-daemon.mjs --once` merge train (pace rule 5). Any
+   kernel merge on `Post-review: pending`? **Start its Red-Blue loop now**
+   (pace rule 2).
 7. Are all active streams running? **Park with `swarm_wait(since=<last_seq>)`
    as the only call (B1); speak to the user only on a merge, failure, decision
    needed, `exit 42` handoff, or user blocker (B2).** Parallel dispatches go

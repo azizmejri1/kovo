@@ -14,7 +14,7 @@
 
 import assert from 'node:assert/strict'
 import { execFile, execFileSync, spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, posix, resolve } from 'node:path'
 import { describe, test } from 'node:test'
@@ -35,7 +35,9 @@ import {
   formatKernelReviewReport,
   FALLBACK_CONFIRMATION_KERNEL_FILES,
   isConcreteReviewerModelId,
+  isConcreteReviewId,
   loadConfirmationKernelManifest,
+  scanPostReviews,
 } from '../scripts/check-kernel-review.ts'
 import {
   checkVerdictFlipRepo,
@@ -486,6 +488,165 @@ describe('R3-05 independent kernel review lane (verdict-flip, kernel review, mer
     const parsed = JSON.parse(passCli.stdout) as { ok: boolean; bypassCase: { viaAllowList: boolean } }
     assert.equal(parsed.ok, true)
     assert.equal(parsed.bypassCase.viaAllowList, true)
+  })
+
+  // ============================================================================
+  // 2b. Optimistic post-merge kernel review (PACE-RULES: a) + --fail-on-pending backstop
+  // ============================================================================
+
+  const PR_KERNEL_FILE = 'src/server/oracle-invariants.ts'
+  const prEval = (commitMessages: string, extra: { corpus?: Record<string, string> } = {}) =>
+    evaluateKernelReview({
+      changedFiles: [PR_KERNEL_FILE, ...Object.keys(extra.corpus ?? {})],
+      addedOrModifiedCorpusFiles: Object.keys(extra.corpus ?? {}),
+      corpusFileContents: new Map(Object.entries(extra.corpus ?? {})),
+      commitMessages,
+      kernelFilesOverride: new Set([PR_KERNEL_FILE]),
+    })
+
+  test('R3-05.7: Post-review: pending <concrete-id> passes the merge-time kernel check and reports postReviewPending', () => {
+    const res = prEval(['fix(oracle): tighten tenancy guard', '', 'Author-model: claude-opus-5-5', 'Post-review: pending k1-tenancy-guard-r2'].join('\n'))
+    assert.equal(res.ok, true, res.violations.join('; '))
+    assert.equal(res.required, true)
+    assert.deepEqual(res.postReviewPending, ['k1-tenancy-guard-r2'])
+    assert.equal(res.acceptedReview, null)
+    const report = formatKernelReviewReport(res)
+    assert.match(report, /PASS/)
+    assert.match(report, /postReviewPending: \[k1-tenancy-guard-r2\]/)
+    assert.match(report, /Closes-post-review/)
+    assert.match(report, /Reviewed-by/)
+
+    // Existing paths stay intact: no trailer at all still fails; Reviewed-by + FP corpus still passes.
+    assert.equal(prEval('fix(oracle): unreviewed').ok, false)
+    const reviewed = prEval('fix(oracle): reviewed\n\nReviewed-by: claude-opus-5-5 pr-lane-fp', {
+      corpus: { 'tests/parity/corpus/pr-lane-fp.json': makeBypassCorpusJson('pr-lane-fp', false, 'fp') },
+    })
+    assert.equal(reviewed.ok, true, reviewed.violations.join('; '))
+    assert.equal(reviewed.postReviewPending, undefined)
+    const expedited = prEval('fix(oracle): hotfix\n\nExpedited-kernel-fix: op-will critical auth bypass hotfix')
+    assert.equal(expedited.ok, true)
+    assert.ok(expedited.expeditedOverride)
+  })
+
+  test('R3-05.8: placeholder / malformed post-review IDs and invalid attempted reviews fail closed', () => {
+    for (const id of ['tbd', 'none', 'todo', 'xxx', 'xxxx', '<id>', '<review-id>', 'review-id', 'ab', 'Has-Caps', '-lead-dash', 'pending']) {
+      assert.equal(isConcreteReviewId(id), false, `"${id}" must not be a concrete review ID`)
+      const res = prEval(`fix(oracle): x\n\nPost-review: pending ${id}`)
+      assert.equal(res.ok, false, `Post-review: pending ${id} MUST fail closed`)
+      assert.ok(res.violations.some(v => /Malformed "Post-review:"/.test(v)), res.violations.join('; '))
+    }
+    for (const id of ['k1-tenancy-guard', 'pr.k2_rbac-01', 'r12']) assert.equal(isConcreteReviewId(id), true, id)
+    assert.equal(prEval('fix(oracle): x\n\nPost-review: pending').ok, false, 'missing ID fails closed')
+    assert.equal(prEval('fix(oracle): x\n\nPost-review: done k1-tenancy-guard').ok, false, 'non-pending state fails closed')
+    // A pending trailer never rescues an attempted-but-invalid synchronous review.
+    const badReview = prEval('fix(oracle): x\n\nPost-review: pending k1-tenancy-guard\nReviewed-by: tbd some-case-id')
+    assert.equal(badReview.ok, false)
+    const missingCase = prEval('fix(oracle): x\n\nPost-review: pending k1-tenancy-guard\nReviewed-by: claude-opus-5-5 missing-fp-case')
+    assert.equal(missingCase.ok, false)
+  })
+
+  test('R3-05.9: --fail-on-pending fails while a post-review is open and passes only after a valid Closes-post-review closure', (t) => {
+    const { repo, git } = initTempGitRepo(t, 'r305-post-review-')
+    mkdirSync(join(repo, 'src/server'), { recursive: true })
+    mkdirSync(join(repo, 'tests/parity/corpus'), { recursive: true })
+    writeFileSync(join(repo, PR_KERNEL_FILE), 'export const v = 1\n')
+    git('add', '.')
+    git('commit', '-m', 'init')
+
+    // A pre-dated closure (strict ancestor of the pending commit) must never count.
+    writeFileSync(join(repo, 'tests/parity/corpus/early-fp.json'), makeBypassCorpusJson('early-fp', false, 'fp'))
+    git('add', '.')
+    git('commit', '-m', 'test(parity): early pin\n\nCloses-post-review: k1-guard-r2\nReviewed-by: claude-opus-5-5 early-fp')
+
+    writeFileSync(join(repo, PR_KERNEL_FILE), 'export const v = 2\n')
+    git('add', '.')
+    git('commit', '-m', 'fix(oracle): optimistic kernel merge\n\nAuthor-model: claude-opus-5-5\nPost-review: pending k1-guard-r2')
+    const pendingSha = git('rev-parse', 'HEAD')
+
+    const mergeTime = checkKernelReviewRepo({ rootDir: repo, baseRef: 'HEAD~1' })
+    assert.equal(mergeTime.ok, true, mergeTime.violations.join('; '))
+    assert.deepEqual(mergeTime.postReviewPending, ['k1-guard-r2'])
+
+    const cli = (...args: string[]) =>
+      spawnSync(process.execPath, [CHECK_KERNEL_REVIEW_TS, '--root', repo, ...args], { encoding: 'utf8' })
+    const expectOpen = (label: string) => {
+      const r = cli('--fail-on-pending', '--json')
+      assert.equal(r.status, 1, `${label}: --fail-on-pending must exit 1 (${r.stderr})`)
+      const j = JSON.parse(r.stdout) as { ok: boolean; open: Array<{ reviewId: string; commit: string; ageHours: number; closeFailures: string[] }> }
+      assert.equal(j.ok, false)
+      assert.deepEqual(j.open.map(e => e.reviewId), ['k1-guard-r2'])
+      assert.equal(j.open[0]!.commit, pendingSha)
+      assert.equal(typeof j.open[0]!.ageHours, 'number')
+      return j.open[0]!
+    }
+    assert.match(expectOpen('pre-dated closure').closeFailures.join('\n'), /ancestor/)
+    const text = cli('--fail-on-pending')
+    assert.equal(text.status, 1)
+    assert.match(text.stderr, /OPEN k1-guard-r2/)
+    assert.match(text.stderr, new RegExp(pendingSha.slice(0, 12)))
+    const listed = cli('--list-pending', '--json')
+    assert.equal(listed.status, 0, '--list-pending reports without failing')
+    assert.equal((JSON.parse(listed.stdout) as { open: unknown[] }).open.length, 1)
+
+    // Closing without Reviewed-by, with a placeholder reviewer, or citing a TP case still fails closed.
+    git('commit', '--allow-empty', '-m', 'chore: close without review\n\nCloses-post-review: k1-guard-r2')
+    expectOpen('no Reviewed-by')
+    git('commit', '--allow-empty', '-m', 'chore: close with placeholder\n\nCloses-post-review: k1-guard-r2\nReviewed-by: opus early-fp')
+    expectOpen('placeholder reviewer')
+    writeFileSync(join(repo, 'tests/parity/corpus/k1-tp.json'), makeBypassCorpusJson('k1-tp', true, 'tp'))
+    git('add', '.')
+    git('commit', '-m', 'test(parity): tp pin\n\nCloses-post-review: k1-guard-r2\nReviewed-by: claude-opus-5-5 k1-tp')
+    expectOpen('TP bypass case')
+    git('commit', '--allow-empty', '-m', 'chore: close citing absent case\n\nCloses-post-review: k1-guard-r2\nReviewed-by: claude-opus-5-5 nope-fp')
+    expectOpen('missing bypass case')
+    // Reviewed-by without Closes-post-review never closes it either.
+    writeFileSync(join(repo, 'tests/parity/corpus/k1-bypass-fp.json'), makeBypassCorpusJson('k1-bypass-fp', false, 'fp'))
+    git('add', '.')
+    git('commit', '-m', 'test(parity): fp pin without close\n\nReviewed-by: claude-opus-5-5 k1-bypass-fp')
+    expectOpen('no Closes-post-review')
+
+    git('commit', '--allow-empty', '-m', 'test(parity): close post-review\n\nCloses-post-review: k1-guard-r2\nReviewed-by: claude-opus-5-5 k1-bypass-fp')
+    const closedSha = git('rev-parse', 'HEAD')
+    const pass = cli('--fail-on-pending', '--json')
+    assert.equal(pass.status, 0, pass.stderr)
+    const pj = JSON.parse(pass.stdout) as { ok: boolean; open: unknown[]; closed: Array<{ reviewId: string; closedBy: string }> }
+    assert.equal(pj.ok, true)
+    assert.equal(pj.open.length, 0)
+    assert.deepEqual(pj.closed.map(e => [e.reviewId, e.closedBy]), [['k1-guard-r2', closedSha]])
+    assert.equal(scanPostReviews({ rootDir: repo, since: pendingSha }).ok, true)
+    // --since excluding the pending commit sees nothing open; an unresolvable --since fails closed.
+    assert.equal(scanPostReviews({ rootDir: repo, since: 'no-such-ref' }).ok, false)
+  })
+
+  test('R3-05.10: verify-flip-gates.sh fails a default-ON flip verdict closed while a kernel post-review is open', (t) => {
+    const { repo, git } = initTempGitRepo(t, 'r305-flip-backstop-')
+    // Re-root the runner on a temp checkout that reuses the real scripts/ tree.
+    symlinkSync(join(REPO_ROOT, 'scripts'), join(repo, 'scripts'))
+    writeFileSync(join(repo, 'README.md'), 'x\n')
+    git('add', 'README.md')
+    git('commit', '-m', 'fix(oracle): optimistic merge\n\nPost-review: pending flip-backstop-r1')
+    const flip = (...args: string[]) => {
+      const r = spawnSync('bash', [join(repo, 'scripts/verify-flip-gates.sh'), ...args], { cwd: repo, encoding: 'utf8', timeout: 60_000 })
+      return { status: r.status, json: JSON.parse(r.stdout.trim()) as { passed: boolean | null; kernelPostReview: { checked: boolean; passed: boolean; openCount: number; open: Array<{ reviewId: string }> } } }
+    }
+    const dry = flip('--dry-run', '--layer1')
+    assert.equal(dry.status, 0)
+    assert.equal(dry.json.kernelPostReview.checked, true)
+    assert.equal(dry.json.kernelPostReview.passed, false)
+    assert.deepEqual(dry.json.kernelPostReview.open.map(e => e.reviewId), ['flip-backstop-r1'])
+
+    // A fully passing Layer 1 rescore still fails while the post-review is open.
+    const art = makeTempDir(t, 'r305-flip-art-')
+    mkdirSync(join(art, 'layer1'))
+    const tap = (diags: string[]) => `TAP version 13\nok 1 - suite\n${diags.map(d => `# ${d}`).join('\n')}\n1..1\n# tests 1\n# pass 1\n# fail 0\n# cancelled 0\n`
+    writeFileSync(join(art, 'layer1', 'unit0.tap'), tap([]))
+    writeFileSync(join(art, 'layer1', 'unit1.tap'), tap([]))
+    writeFileSync(join(art, 'layer1', 'e2e.tap'), tap(['engine phase done in 1ms', 'total wall 2ms']))
+    writeFileSync(join(art, 'exit-codes'), 'L1_RCS=build=0 unit0=0 unit1=0 e2e=0\nL2_RC=\nL2_PREREQ=\n')
+    const blocked = flip('--rescore', art, '--layer1')
+    assert.equal(blocked.status, 1, 'open post-review must fail the flip verdict')
+    assert.equal(blocked.json.passed, false)
+    assert.equal(blocked.json.kernelPostReview.openCount, 1)
   })
 
   // ============================================================================

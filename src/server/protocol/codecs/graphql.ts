@@ -40,13 +40,24 @@ const PUNCT = '{}()[]:@$!=|&'
 function tokenize(src: string): { tokens: string[]; truncated: boolean } {
   const out: string[] = []
   const n = Math.min(src.length, MAX_QUERY_CHARS)
-  let i = 0
+  let i = 0, badStr = false
   while (i < n && out.length < MAX_TOKENS) {
     const c = src[i]!
-    if (c === '#') { while (i < n && src[i] !== '\n') i += 1; continue }
+    if (c === '#') { while (i < n && src[i] !== '\n' && src[i] !== '\r') i += 1; continue }
     if (c === '"') {
-      if (src.startsWith('"""', i)) { const end = src.indexOf('"""', i + 3); i = end < 0 ? n : end + 3 }
-      else { i += 1; while (i < n && src[i] !== '"' && src[i] !== '\n') i += src[i] === '\\' ? 2 : 1; i += 1 }
+      if (src.startsWith('"""', i)) {
+        let j = i + 3
+        while (j < n) {
+          if (src[j] === '\\' && src.startsWith('"""', j + 1)) { j += 4; continue }
+          if (src.startsWith('"""', j)) break
+          j += 1
+        }
+        if (j >= n) { badStr = true; i = n } else i = j + 3
+      } else {
+        i += 1
+        while (i < n && src[i] !== '"' && src[i] !== '\n' && src[i] !== '\r') i += src[i] === '\\' ? 2 : 1
+        if (i >= n || src[i] !== '"') { badStr = true; i = n } else i += 1
+      }
       out.push('"s"'); continue
     }
     if (src.startsWith('...', i)) { out.push('...'); i += 3; continue }
@@ -54,7 +65,7 @@ function tokenize(src: string): { tokens: string[]; truncated: boolean } {
     if (NAME_START_RE.test(c)) { let j = i + 1; while (j < n && NAME_CHAR_RE.test(src[j]!)) j += 1; out.push(src.slice(i, j)); i = j; continue }
     i += 1
   }
-  return { tokens: out, truncated: src.length > MAX_QUERY_CHARS || i < n }
+  return { tokens: out, truncated: badStr || src.length > MAX_QUERY_CHARS || i < n }
 }
 
 function skipBalanced(t: readonly string[], i: number, open: string, close: string): number {
@@ -191,7 +202,14 @@ function selectOperation(env: GqlEnvelope): { op: GqlOperation | null; multiOp: 
       ? { op: { type: 'mutation', rootFields: [], rootSelections: [], truncated: true }, multiOp: false, truncated: true }
       : { op: null, multiOp: false, truncated: false }
   }
-  const op = (env.operationName ? ops.find(o => o.name === env.operationName) : undefined) ?? ops[0]!
+  if (env.operationName) {
+    const matched = ops.find(o => o.name === env.operationName)
+    if (!matched) {
+      return { op: { type: 'mutation', rootFields: [], rootSelections: [], truncated: true }, multiOp: ops.length > 1, truncated: true }
+    }
+    return { op: matched, multiOp: ops.length > 1, truncated: truncated || matched.truncated }
+  }
+  const op = ops[0]!
   return { op, multiOp: ops.length > 1, truncated: truncated || op.truncated }
 }
 
@@ -392,4 +410,228 @@ export function decodeGraphqlResponse(res: ProtocolResponseView): CodecResponseD
     outcome, ...(outcome === 'denied' ? { denialReason: reason ?? 'graphql_error' } : {}),
     hasSubstantiveData: decoded.some(d => d.substantive), ...(payload !== undefined ? { dataPayload: payload } : {}),
   }
+}
+
+const hasOwn = Object.prototype.hasOwnProperty
+const GQL_ID_LEAVES: ReadonlySet<string> = new Set('id uuid resourceid objectid recordid entityid itemid'.split(' '))
+const GQL_LIST_WRAPPERS: ReadonlySet<string> = new Set('edges node nodes items records entries results data'.split(' '))
+const GQL_NUM_RE = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/
+const MAX_GQL_ARG_DEPTH = 6
+
+interface GqlTok { readonly k: 'n' | 's' | 'd' | 'p'; readonly v: string }
+interface GqlSelNode { readonly out: string; readonly f: string; readonly dirs: readonly string[]; readonly argAt?: number; readonly ch: readonly GqlSelNode[] }
+const isP = (tk: GqlTok | undefined, v: string): boolean => tk?.k === 'p' && tk.v === v
+const isCondDir = (ds: readonly string[]): boolean => ds.some(d => /^@(?:skip|include|defer|stream|on\()/.test(d))
+
+function lexGqlValue(src: string): { t: GqlTok[]; trunc: boolean } {
+  const t: GqlTok[] = [], n = Math.min(src.length, MAX_QUERY_CHARS)
+  let i = 0, bad = false
+  while (i < n && t.length < 4096) {
+    const c = src[i]!
+    if (c === '#') { while (i < n && src[i] !== '\n' && src[i] !== '\r') i += 1; continue }
+    if (c === '"') {
+      if (src.startsWith('"""', i)) {
+        let j = i + 3, b = ''
+        while (j < n) {
+          if (src[j] === '\\' && src.startsWith('"""', j + 1)) { b += '"""'; j += 4; continue }
+          if (src.startsWith('"""', j)) break
+          b += src[j]!; j += 1
+        }
+        if (j >= n) { bad = true; i = n } else { t.push({ k: 's', v: b }); i = j + 3 }
+      } else {
+        let j = i + 1, b = ''
+        while (j < n && src[j] !== '"' && src[j] !== '\n' && src[j] !== '\r') {
+          if (src[j] === '\\' && j + 1 < n) { b += src[j + 1]!; j += 2 } else { b += src[j]!; j += 1 }
+        }
+        if (j >= n || src[j] !== '"') { bad = true; i = n } else { t.push({ k: 's', v: b }); i = j + 1 }
+      }
+      continue
+    }
+    if ('{}()[]:$@!=|&,.'.includes(c)) { t.push({ k: 'p', v: c }); i += 1; continue }
+    if (/[A-Za-z_]/.test(c)) { let j = i + 1; while (j < n && /[A-Za-z0-9_]/.test(src[j]!)) j += 1; t.push({ k: 'n', v: src.slice(i, j) }); i = j; continue }
+    if (/[0-9-]/.test(c)) { let j = i + 1; while (j < n && /[0-9.eE+-]/.test(src[j]!)) j += 1; t.push({ k: 'd', v: src.slice(i, j) }); i = j; continue }
+    i += 1
+  }
+  return { t, trunc: bad || src.length > MAX_QUERY_CHARS || i < n }
+}
+type LitR = { ok: boolean; has: boolean; val?: unknown; next: number }
+function parseGqlLit(t: readonly GqlTok[], i: number, d: number, vars: Readonly<Record<string, unknown>>): LitR {
+  const no = (nx: number): LitR => ({ ok: false, has: false, next: nx }), tk = t[i]
+  if (d > MAX_GQL_ARG_DEPTH || !tk) return no(i)
+  if (isP(tk, '$')) {
+    if (t[i + 1]?.k !== 'n') return no(i + 1)
+    const nm = t[i + 1]!.v, has = hasOwn.call(vars, nm) && vars[nm] !== undefined
+    return { ok: true, has, ...(has ? { val: vars[nm] } : {}), next: i + 2 }
+  }
+  if (tk.k === 's') return { ok: true, has: true, val: tk.v, next: i + 1 }
+  if (tk.k === 'd' && GQL_NUM_RE.test(tk.v)) return { ok: true, has: true, val: Number(tk.v), next: i + 1 }
+  if (tk.k === 'n') return { ok: true, has: true, val: tk.v === 'true' ? true : tk.v === 'false' ? false : tk.v === 'null' ? null : tk.v, next: i + 1 }
+  if (isP(tk, '[')) {
+    const arr: unknown[] = []; let j = i + 1
+    while (j < t.length && !isP(t[j], ']')) {
+      if (isP(t[j], ',')) { j += 1; continue }
+      const r = parseGqlLit(t, j, d + 1, vars); if (!r.ok) return r
+      if (r.has) arr.push(r.val); j = r.next
+    }
+    return j < t.length ? { ok: true, has: true, val: arr, next: j + 1 } : no(j)
+  }
+  if (isP(tk, '{')) {
+    const obj: Record<string, unknown> = {}; let j = i + 1
+    while (j < t.length && !isP(t[j], '}')) {
+      if (isP(t[j], ',')) { j += 1; continue }
+      if (t[j]?.k !== 'n' || !isP(t[j + 1], ':')) return no(j)
+      const r = parseGqlLit(t, j + 2, d + 1, vars); if (!r.ok) return r
+      if (r.has) obj[t[j]!.v] = r.val; j = r.next
+    }
+    return j < t.length ? { ok: true, has: true, val: obj, next: j + 1 } : no(j)
+  }
+  return no(i)
+}
+function skipParens(t: readonly GqlTok[], i: number): number {
+  let d = 0, j = i
+  while (j < t.length) { if (isP(t[j], '(')) d += 1; else if (isP(t[j], ')') && --d === 0) return j + 1; j += 1 }
+  return t.length
+}
+function readDirs(t: readonly GqlTok[], i: number): [string[], number] {
+  const dirs: string[] = []; let j = i
+  while (isP(t[j], '@') && t[j + 1]?.k === 'n') {
+    const nm = t[j + 1]!.v.toLowerCase(); j += 2
+    let a = ''
+    if (isP(t[j], '(')) { const e = skipParens(t, j); a = t.slice(j, e).map(x => x.v).join(''); j = e }
+    dirs.push(`@${nm}${a}`)
+  }
+  return [dirs, j]
+}
+function parseOpVars(t: readonly GqlTok[], start: number, raw: Readonly<Record<string, unknown>>): Record<string, unknown> | null {
+  const eff: Record<string, unknown> = {}, adv = (x: number): number => isP(t[x], '(') ? skipParens(t, x) : x + 1
+  let j = start + 1
+  while (j < t.length && !isP(t[j], ')')) {
+    if (isP(t[j], '$') && t[j + 1]?.k === 'n') {
+      const vn = t[j + 1]!.v; j += 2
+      if (hasOwn.call(raw, vn) && raw[vn] !== undefined) eff[vn] = raw[vn]
+      while (j < t.length && !isP(t[j], '=') && !isP(t[j], ',') && !isP(t[j], ')') && !isP(t[j], '$')) j = adv(j)
+      if (isP(t[j], '=')) {
+        const dr = parseGqlLit(t, j + 1, 1, eff); if (!dr.ok) return null
+        if (dr.has && !hasOwn.call(eff, vn)) eff[vn] = dr.val; j = dr.next
+      }
+      while (j < t.length && !isP(t[j], ',') && !isP(t[j], ')') && !isP(t[j], '$')) j = adv(j)
+      continue
+    }
+    j = adv(j)
+  }
+  return j < t.length ? eff : null
+}
+function parseSelSet(t: readonly GqlTok[], start: number, d: number): [GqlSelNode[], number] | null {
+  if (d > MAX_GQL_ARG_DEPTH + 2 || !isP(t[start], '{')) return null
+  const nodes: GqlSelNode[] = []; let j = start + 1
+  while (j < t.length && !isP(t[j], '}')) {
+    if (isP(t[j], '.') && isP(t[j + 1], '.') && isP(t[j + 2], '.')) {
+      j += 3; const ex: string[] = []
+      if (t[j]?.k === 'n' && t[j]!.v === 'on') { if (t[j + 1]?.k !== 'n') return null; ex.push(`@on(${t[j + 1]!.v})`); j += 2 }
+      else if (t[j]?.k === 'n') {
+        const sp = `...${t[j]!.v}`, [dr, nx] = readDirs(t, j + 1); j = nx
+        nodes.push({ out: sp, f: sp, dirs: dr, ch: [] }); continue
+      }
+      const [dr, nx] = readDirs(t, j), inner = parseSelSet(t, nx, d + 1); if (!inner) return null
+      for (const n of inner[0]) nodes.push({ ...n, dirs: [...ex, ...dr, ...n.dirs] })
+      j = inner[1]; continue
+    }
+    if (t[j]?.k !== 'n') { j += 1; continue }
+    const out = t[j]!.v.toLowerCase(); let f = out; j += 1
+    if (isP(t[j], ':') && t[j + 1]?.k === 'n') { f = t[j + 1]!.v.toLowerCase(); j += 2 }
+    let argAt: number | undefined
+    if (isP(t[j], '(')) { argAt = j; j = skipParens(t, j) }
+    const [dr, nx] = readDirs(t, j); j = nx; let ch: GqlSelNode[] = []
+    if (isP(t[j], '{')) { const sub = parseSelSet(t, j, d + 1); if (!sub) return null; ch = sub[0]; j = sub[1] }
+    if (f !== '__typename') nodes.push({ out, f, dirs: dr, ...(argAt !== undefined ? { argAt } : {}), ch })
+  }
+  return j < t.length ? [nodes, j + 1] : null
+}
+function resolveTree(
+  nodes: readonly GqlSelNode[], frags: ReadonlyMap<string, { onType: string; nodes: readonly GqlSelNode[] }>,
+  seen: ReadonlySet<string>, d: number,
+): GqlSelNode[] | null {
+  if (d > MAX_FRAG_DEPTH) return null
+  const out: GqlSelNode[] = []
+  for (const n of nodes) {
+    if (n.f.startsWith('...')) {
+      const fn = n.f.slice(3), tgt = frags.get(fn); if (!tgt || seen.has(fn)) return null
+      const ns = new Set(seen); ns.add(fn)
+      const exp = resolveTree(tgt.nodes, frags, ns, d + 1); if (!exp) return null
+      for (const e of exp) out.push({ ...e, dirs: [`@on(${tgt.onType})`, ...n.dirs, ...e.dirs] })
+    } else { const ch = resolveTree(n.ch, frags, seen, d + 1); if (!ch) return null; out.push({ ...n, ch }) }
+  }
+  return out
+}
+function collectPathArgs(
+  t: readonly GqlTok[], nodes: readonly GqlSelNode[], pfx: string, vars: Readonly<Record<string, unknown>>, out: Record<string, unknown>,
+): boolean {
+  for (const n of nodes) {
+    const path = pfx ? `${pfx}.${n.out}` : n.out
+    if (n.argAt !== undefined) {
+      let j = n.argAt + 1
+      while (j < t.length && !isP(t[j], ')')) {
+        if (isP(t[j], ',')) { j += 1; continue }
+        if (t[j]?.k !== 'n' || !isP(t[j + 1], ':')) return false
+        const vr = parseGqlLit(t, j + 2, 1, vars); if (!vr.ok) return false
+        if (vr.has) {
+          const key = `${path}.${t[j]!.v}`
+          if (hasOwn.call(out, key) && JSON.stringify(out[key]) !== JSON.stringify(vr.val)) return false
+          out[key] = vr.val
+        }
+        j = vr.next
+      }
+      if (j >= t.length) return false
+    }
+    if (!collectPathArgs(t, n.ch, path, vars, out)) return false
+  }
+  return true
+}
+function itemHasDirectId(nodes: readonly GqlSelNode[], wrap: number): boolean {
+  let found = false
+  for (const n of nodes) {
+    if (n.ch.length === 0 && GQL_ID_LEAVES.has(n.f)) { if (isCondDir(n.dirs) || !GQL_ID_LEAVES.has(n.out)) return false; found = true }
+    else if (wrap < 2 && n.ch.length > 0 && GQL_LIST_WRAPPERS.has(n.f) && !isCondDir(n.dirs) && itemHasDirectId(n.ch, wrap + 1)) found = true
+  }
+  return found
+}
+const sigTree = (ns: readonly GqlSelNode[]): string => ns.map(n =>
+  `${n.out === n.f ? n.f : `${n.out}:${n.f}`}${[...n.dirs].sort().join('')}${n.ch.length ? `{${sigTree(n.ch)}}` : ''}`).sort().join(',')
+
+/** Fail-closed GraphQL operation selection signature, unconditional direct-`id` check, and path-keyed inline arg extraction. */
+export function parseGraphqlOperationSelection(
+  query: string, opName?: string, rawVars?: Readonly<Record<string, unknown>>,
+): { sig: string; hasDirectId: boolean; inlineArgs: Record<string, unknown> } | null {
+  const { t, trunc } = lexGqlValue(query); if (trunc) return null
+  const frags = new Map<string, { onType: string; nodes: GqlSelNode[] }>()
+  const ops: Array<{ name?: string; varAt?: number; nodes: GqlSelNode[] }> = []
+  let i = 0
+  while (i < t.length) {
+    const tk = t[i]!
+    if (isP(tk, '{')) { const s = parseSelSet(t, i, 0); if (!s) return null; ops.push({ nodes: s[0] }); i = s[1]; continue }
+    if (tk.k === 'n' && tk.v === 'fragment' && t[i + 1]?.k === 'n') {
+      const fn = t[i + 1]!.v; i += 2
+      if (!(t[i]?.k === 'n' && t[i]!.v === 'on' && t[i + 1]?.k === 'n')) return null
+      const onType = t[i + 1]!.v; i += 2
+      if (!isP(t[i], '{')) return null
+      const s = parseSelSet(t, i, 0); if (!s) return null; frags.set(fn, { onType, nodes: s[0] }); i = s[1]; continue
+    }
+    if (tk.k === 'n' && (tk.v === 'query' || tk.v === 'mutation' || tk.v === 'subscription')) {
+      i += 1; const name = t[i]?.k === 'n' ? t[i++]!.v : undefined
+      const varAt = isP(t[i], '(') ? i : undefined; if (varAt !== undefined) i = skipParens(t, i)
+      if (!isP(t[i], '{')) return null
+      const s = parseSelSet(t, i, 0); if (!s) return null
+      ops.push({ ...(name ? { name } : {}), ...(varAt !== undefined ? { varAt } : {}), nodes: s[0] }); i = s[1]; continue
+    }
+    return null
+  }
+  const ch = opName ? ops.find(o => o.name === opName) : (ops.length === 1 ? ops[0] : undefined)
+  if (!ch?.nodes.length) return null
+  const res = resolveTree(ch.nodes, frags, new Set(), 0); if (!res?.length) return null
+  const inlineArgs: Record<string, unknown> = {}
+  if (rawVars !== undefined) {
+    const eff = ch.varAt !== undefined ? parseOpVars(t, ch.varAt, rawVars) : {}
+    if (!eff || !collectPathArgs(t, res, '', eff, inlineArgs)) return null
+  }
+  return { sig: sigTree(res), hasDirectId: res.every(r => !isCondDir(r.dirs) && itemHasDirectId(r.ch, 0)), inlineArgs }
 }
