@@ -1,6 +1,6 @@
 /**
  * Confirmed matrix-sweep (`mxs-*`) findings must bind to the run's endpoint inventory: a non-null `endpointId`, the
- * resolved concrete `endpoint` path, and `method`, so findings exports / SARIF never serialize `endpoint: null`.
+ * row's canonical `endpoint` template (never the concrete minted id), and `method`, so findings exports / SARIF never serialize `endpoint: null`.
  * Kernel input is the Formbricks survey read shape from the parity corpus, re-keyed to a cuid survey id.
  */
 import assert from 'node:assert/strict'
@@ -88,7 +88,7 @@ test('confirmed mxs-* finding registers its endpoint and never persists endpoint
   assert.ok(finding, 'confirmed mxs-* finding persisted')
   assert.equal(finding.status, 'confirmed')
   assert.ok(finding.endpointId, 'endpointId must be non-null')
-  assert.equal(finding.endpoint, PROBE_PATH)
+  assert.equal(finding.endpoint, '/api/v1/management/surveys/:id')
   assert.equal(finding.method, 'GET')
 
   const endpoints = storage.listEndpoints(run.id)
@@ -103,7 +103,7 @@ test('confirmed mxs-* finding registers its endpoint and never persists endpoint
   const sarifResult = exportReportSarif(storage, run.id).log.runs[0]!.results.find(r =>
     JSON.stringify(r).includes(persisted.findingId))
   assert.ok(sarifResult, 'mxs-* finding exported to SARIF')
-  assert.equal(sarifResult.locations[0]!.logicalLocations![0]!.name, `${ORIGIN}${PROBE_PATH}`)
+  assert.equal(sarifResult.locations[0]!.logicalLocations![0]!.name, `${ORIGIN}/api/v1/management/surveys/:id`)
 
   const again = persistMatrixTenancyFinding({ storage, run, assignment, outcome, secrets: [] })
   assert.deepEqual(again, { findingId: persisted.findingId, created: false })
@@ -123,6 +123,6 @@ test('confirmed mxs-* finding reuses an existing recon endpoint row with a named
     (ReturnType<Store['queryFindings']>[number] & { endpointId?: string | null; endpoint?: string | null }) | undefined
   assert.ok(finding)
   assert.equal(finding.endpointId, recon.id, 'binds to the recon GET row, not the DELETE sibling or another collection')
-  assert.equal(finding.endpoint, PROBE_PATH)
+  assert.equal(finding.endpoint, '/api/v1/management/surveys/:surveyId', 'reports the recon row template')
   assert.equal(storage.listEndpoints(run.id).length, 3, 'no duplicate endpoint row registered')
 })
