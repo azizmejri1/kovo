@@ -5,6 +5,7 @@
  * extraction of `victim_baseline_id` records, matching `attackerBaselineExchange` collection GETs,
  * benign field-only `PATCH` readback detection, and privileged sibling capability-unlock pairing.
  */
+import { randomBytes } from 'node:crypto'
 import type { z } from 'zod'
 import { personaHandle, type HttpMethod } from '../../../domain.ts'
 import { httpChainReplaySpecSchema } from '../../../replay-spec.ts'
@@ -87,9 +88,75 @@ export function isCleanEmptyQueryGet(ex: {
     || /^(?:org|org_?id|organization|organization_?id|tenant|tenant_?id|workspace|workspace_?id|account_?id)$/i.test(k))
 }
 
+// ---- Host-minted seed canary registry (v11 host canary seeding & binding) ------------------------------------------
+// Host seeders (Stage 0.5 World Builder, matrix-sweep victim seeding) mint `kovo_tc_<32hex>` tokens here with the
+// INTENDED owning principal. Every live egress exchange passes through `registerBaselineIdsFromExchange`, which binds a
+// registered token to the run ledger only when that exact principal carries it in the REQUEST of a 2xx `ok` mutating
+// exchange (create/update over REST, GraphQL mutation, tRPC mutation, Server Action). Unregistered (LLM-invented)
+// tokens, read operations, response-only (echoed) occurrences, and foreign principals never bind (fail closed).
+type HostMintPurpose = 'victim_seed' | 'attacker_mutation'
+interface HostMintIntent { readonly ownerPrincipal: string; readonly purpose: HostMintPurpose }
+const HOST_TC_TOKEN_RE = /kovo_tc_[0-9a-f]{32}(?![0-9A-Za-z_-])/g
+/** OOM guard only (FIFO eviction of the oldest intents; tokens are 128-bit unique per run), never a work cap. */
+const MAX_HOST_MINT_INTENTS = 65_536
+const hostMintIntents = new Map<string, HostMintIntent>()
+
+/** Mint a 128-bit `kovo_tc_<32hex>` host canary and register its intended owning principal for record-time binding. */
+export function mintHostTenancyCanary(ownerPrincipal: string, purpose: HostMintPurpose = 'victim_seed'): string {
+  let hex = ''
+  for (let i = 0; i < 8; i += 1) { hex = randomBytes(16).toString('hex'); if (new Set(hex).size >= 8 && !hasPeriodicBody(hex)) break }
+  const token = `kovo_tc_${hex}`, owner = ownerPrincipal.trim()
+  if (!owner) return token // no intended owner => never bindable (fail closed)
+  if (hostMintIntents.size >= MAX_HOST_MINT_INTENTS) hostMintIntents.delete(hostMintIntents.keys().next().value!)
+  hostMintIntents.set(token, { ownerPrincipal: owner, purpose })
+  return token
+}
+
+const serializeReq = (pathAndQuery: string, body: unknown): string => {
+  if (body === undefined || body === null) return pathAndQuery
+  try { return `${pathAndQuery}\n${typeof body === 'string' ? body : JSON.stringify(body)}` } catch { return pathAndQuery }
+}
+
+function bindHostMintedCanariesFromExchange(
+  ledger: HostCanaryMintRecord[], params: Parameters<typeof registerBaselineIdsFromExchange>[1], persona: string, tenant: string,
+): void {
+  const reqTokens = [...new Set(serializeReq(params.pathAndQuery, params.requestBody).match(HOST_TC_TOKEN_RE) ?? [])]
+  if (reqTokens.length === 0) return
+  const { path, query } = parsePathAndQuery(params.pathAndQuery)
+  const req = decodeProtocolRequest({
+    method: params.method, path, ...(query ? { query } : {}), ...(params.requestHeaders ? { headers: params.requestHeaders } : {}),
+    ...(params.requestBody !== undefined ? { body: params.requestBody } : {}),
+  })
+  if (req.isReadOperation) return
+  const res = decodeProtocolResponse(req, { status: params.status, ...(params.responseJson !== undefined ? { json: params.responseJson } : {}) })
+  if (res.outcome !== 'ok') return
+  const mintedAt = { mintedInExchangeId: params.exchangeId, ...(params.seq !== undefined ? { mintedSeq: params.seq } : {}) }
+  for (const token of reqTokens) {
+    const intent = hostMintIntents.get(token)
+    const idx = ledger.findIndex(m => m.canary === token && (!intent || m.purpose === intent.purpose))
+    const existing = idx >= 0 ? ledger[idx]! : undefined
+    if (intent) {
+      if (norm(intent.ownerPrincipal) !== norm(persona)) continue // attacker-echoed / foreign principal: never re-attribute
+      if (existing && (existing.mintedInExchangeId || existing.purpose === 'attacker_mutation')) continue // first binding wins
+      const rec: HostCanaryMintRecord = { canary: token, ownerPersona: persona, ownerTenant: tenant, purpose: intent.purpose, ...(intent.purpose === 'victim_seed' ? mintedAt : {}) }
+      if (existing) ledger[idx] = rec
+      else ledger.push(rec)
+      continue
+    }
+    // Ledger-minted (agent `mint_canary`) record still awaiting attribution: bind only a consistent, unbound record.
+    if (!existing || existing.mintedInExchangeId) continue
+    if (existing.ownerPersona && norm(existing.ownerPersona) !== norm(persona)) continue
+    if (isNamedTenant(existing.ownerTenant) && norm(existing.ownerTenant) !== tenant) continue
+    if (existing.purpose === 'victim_seed') ledger[idx] = { ...existing, ownerPersona: persona, ownerTenant: tenant, ...mintedAt }
+    else if (existing.purpose === 'attacker_mutation' && !existing.ownerPersona) ledger[idx] = { ...existing, ownerPersona: persona, ownerTenant: tenant }
+  }
+}
+
 /**
- * Register `victim_baseline_id` entries into `ledger` from an authenticated 2xx empty-query GET response.
- * Called from `recordV9Exchange` so live authenticated collection reads populate the host mint ledger automatically.
+ * Register host mint-ledger entries from one authenticated 2xx live exchange (called from `recordV9Exchange`):
+ *   - binds host-minted `victim_seed` / `attacker_mutation` canaries carried in the request of a successful mutating
+ *     exchange by their intended principal (exact `mintedInExchangeId` / `mintedSeq` + victim principal/tenant);
+ *   - registers `victim_baseline_id` entries from an authenticated 2xx empty-query GET response.
  */
 export function registerBaselineIdsFromExchange(
   ledger: HostCanaryMintRecord[] | undefined,
@@ -100,9 +167,11 @@ export function registerBaselineIdsFromExchange(
     readonly actorPersona: string | null | undefined; readonly actorTenant: string | null | undefined
   },
 ): void {
-  if (!ledger || params.status < 200 || params.status >= 300 || params.responseJson === undefined) return
+  if (!ledger || params.status < 200 || params.status >= 300) return
   const persona = params.actorPersona?.trim() ?? ''
   if (!persona || /^(?:anon|anonymous)$/i.test(persona) || !isNamedTenant(params.actorTenant)) return
+  bindHostMintedCanariesFromExchange(ledger, params, persona, norm(params.actorTenant))
+  if (params.responseJson === undefined) return
   if (!isCleanEmptyQueryGet({
     method: params.method, path: params.pathAndQuery,
     ...(params.requestHeaders ? { requestHeaders: params.requestHeaders } : {}),

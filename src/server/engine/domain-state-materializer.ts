@@ -6,7 +6,8 @@
  *   a. capability-vector personas — every run test persona attested via identity readback, plus synthesized
  *      custom/intermediate-role members, `pre_mfa` first-factor sessions, and dual-org memberships;
  *   b. multi-level canary child DAGs — parent -> child -> grandchild objects carrying host-minted unique canaries,
- *      one DAG per run test tenant, each node attested by a readback that echoes its canary;
+ *      one DAG per run test tenant, each node attested by a readback that echoes its canary; every canary embeds a
+ *      registered `kovo_tc_` token the live egress hook binds as `victim_seed` to the run mint ledger on the create;
  *   c. derived credential contexts — tenant API keys / signing tokens minted by a test persona and registered as
  *      `parentPersona -> derivedCredential` in `CredentialProvenanceStore` so K1/K4 resolve the owning principal.
  *
@@ -17,8 +18,9 @@
  * Anything that cannot be synthesized or attested becomes a typed `precondition_unsynthesizable` diagnostic carrying
  * structured reason codes only (zero raw bodies, zero secrets). Absent / empty manifest (black-box) => empty world.
  */
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import type { CredentialProvenanceStore, DerivedCredentialKind, DerivedCredentialTransport } from '../core/auth/credential-provenance.ts'
+import { mintHostTenancyCanary } from '../verify/inline/live-tenancy-baseline-helpers.ts'
 import type { DomainTopologyManifest } from './multi-lens-hunters.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import { extractMintedCandidates, isPlainRecord, type GridCapabilityTransport, type MintedCandidate } from './option7-helpers.ts'
@@ -60,6 +62,8 @@ export interface MaterializedPersona {
 export interface CanaryDagNode {
   readonly nodeId: string; readonly entity: string; readonly parentNodeId: string | null; readonly depth: number
   readonly tenantId: string; readonly ownerPrincipalId: string; readonly resourceId: string; readonly canary: string
+  /** Host-minted 128-bit `kovo_tc_` token embedded in `canary`, bound to the run mint ledger by the create exchange. */
+  readonly tenancyCanary: string
   readonly createdExchangeId: string; readonly attestExchangeId: string
 }
 export interface MaterializedDerivedCredential {
@@ -192,7 +196,14 @@ class WorldBuilder {
   private diag(kind: WorldPreconditionKind, precondition: string, reasonCode: WorldReasonCode, extra: { principalId?: string; tenantId?: string; status?: number } = {}): void {
     this.diags.push({ code: 'precondition_unsynthesizable', kind, precondition, reasonCode, ...extra })
   }
-  private canary(): string { return this.input.mintCanary?.() ?? `kovo-wb-${randomBytes(9).toString('hex')}` }
+  /**
+   * Every setup value embeds a host-minted `kovo_tc_` token registered to `ownerPrincipalId`, so the live egress hook binds
+   * it to the run mint ledger (`victim_seed`, exact create exchange + seq) the moment that principal's create succeeds.
+   */
+  private canary(ownerPrincipalId: string): { value: string; token: string } {
+    const token = mintHostTenancyCanary(ownerPrincipalId), injected = this.input.mintCanary?.()
+    return { value: injected ? `${injected}-${token}` : `kovo-wb-${token}`, token }
+  }
 
   /** Single setup send path: test principal + approved origin only, `arm: 'setup'`, identical-call stall refusal. */
   private async send(principalId: string, shape: Shape, path: string, opts: { body?: unknown; cred?: Cred } = {}): Promise<WorldSetupResponse | null> {
@@ -286,7 +297,7 @@ class WorldBuilder {
       if (!shape) { this.diag('persona', `role:${role}`, 'no_provisioning_route'); continue }
       if (byTenant.size === 0) { this.diag('persona', `role:${role}`, 'no_test_principal_in_scope'); continue }
       for (const [tenantId, actors] of byTenant) {
-        const owner = actors[0]!, path = this.fillPath(shape, this.actorBinding(owner)), canary = this.canary()
+        const owner = actors[0]!, path = this.fillPath(shape, this.actorBinding(owner)), canary = this.canary(owner.p.id).value
         if (path === null) { this.diag('persona', `role:${role}`, 'unresolved_scope_param', { tenantId }); continue }
         const res = await this.send(owner.p.id, shape, path, { body: { role, email: `${canary}@world.kovo.invalid`, name: canary } })
         if (!res || !ok2xx(res.status)) { this.diag('persona', `role:${role}`, 'provisioning_failed', { principalId: owner.p.id, tenantId, ...(res ? { status: res.status } : {}) }); continue }
@@ -371,7 +382,8 @@ class WorldBuilder {
     if (!create) { this.diag('canary_dag', pre, 'no_create_route', extra); return null }
     const path = this.fillPath(create, bind)
     if (path === null) { this.diag('canary_dag', pre, 'unresolved_scope_param', extra); return null }
-    const canary = this.canary(), res = await this.send(owner.p.id, create, path, { body: { name: canary, title: canary, description: canary } })
+    const minted = this.canary(owner.p.id), canary = minted.value
+    const res = await this.send(owner.p.id, create, path, { body: { name: canary, title: canary, description: canary } })
     if (!res || !ok2xx(res.status)) { this.diag('canary_dag', pre, 'create_failed', { ...extra, ...(res ? { status: res.status } : {}) }); return null }
     const id = resourceIdOf(res.bodyText, entity)
     if (!id) { this.diag('canary_dag', pre, 'no_resource_id', extra); return null }
@@ -382,7 +394,7 @@ class WorldBuilder {
     const read = readShape && readPath !== null ? await this.send(owner.p.id, readShape, readPath) : null
     if (!read || !ok2xx(read.status) || !(read.bodyText ?? '').includes(canary)) { this.diag('canary_dag', pre, 'canary_readback_failed', { ...extra, ...(read ? { status: read.status } : {}) }); return null }
     const nodeId = `wbn_${tenantId}_${entity}_${this.dag.length + 1}`
-    this.dag.push({ nodeId, entity, parentNodeId, depth, tenantId, ownerPrincipalId: owner.p.id, resourceId: id, canary, createdExchangeId: res.exchangeId, attestExchangeId: read.exchangeId })
+    this.dag.push({ nodeId, entity, parentNodeId, depth, tenantId, ownerPrincipalId: owner.p.id, resourceId: id, canary, tenancyCanary: minted.token, createdExchangeId: res.exchangeId, attestExchangeId: read.exchangeId })
     return { nodeId, bind: next }
   }
 
@@ -401,7 +413,7 @@ class WorldBuilder {
     for (const owner of actors) {
       const path = this.fillPath(shape, this.actorBinding(owner))
       if (path === null) { last = { reason: 'unresolved_scope_param' }; continue }
-      const canary = this.canary(), res = await this.send(owner.p.id, shape, path, { body: { name: canary, label: canary } })
+      const canary = this.canary(owner.p.id).value, res = await this.send(owner.p.id, shape, path, { body: { name: canary, label: canary } })
       if (!res || !ok2xx(res.status)) { last = { reason: 'mint_failed', ...(res ? { status: res.status } : {}) }; continue }
       const cand = extractMintedCandidates({ status: res.status, bodyText: res.bodyText ?? '', headers: res.headers ?? {} })[0]
       if (!cand) { last = { reason: 'no_credential_minted' }; continue }

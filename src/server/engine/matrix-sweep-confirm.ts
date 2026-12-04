@@ -12,7 +12,7 @@ import { bindServerActionsToPolicyLeads, type MissingRoleGuardLead } from '../di
 import type { HostCanaryMintRecord, IntraTenantRolePremise, TenancyCanaryExchange } from '../kernel/index.ts'
 import { decodeProtocolRequest, decodeProtocolResponse } from '../protocol/operation-ir.ts'
 import { evaluateMatrixTenancyCorroboration, type MatrixTenancyCorroborationOutcome } from '../verify/inline/matrix-tenancy-corroborator.ts'
-import { extractBaselineObjectIds } from '../verify/inline/live-tenancy-baseline-helpers.ts'
+import { extractBaselineObjectIds, mintHostTenancyCanary } from '../verify/inline/live-tenancy-baseline-helpers.ts'
 import { analyzeRepoAuthXRay, type AuthXRayReport } from './auth-xray.ts'
 import { HostQuarantinedError, HostTimeoutBreaker, sendThroughHostBreaker } from './host-timeout-breaker.ts'
 import type { ExecutableLeadInput } from './lead-market.ts'
@@ -60,7 +60,7 @@ const SEED_SESSION_FALLBACK_PATHS: readonly string[] = ['/api/auth/session', '/a
 const SEED_PARAM_SEG_RE = /(?::[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\}|\[[A-Za-z_][A-Za-z0-9_]*\])/
 const MAX_CONFIRM_DURATION_MS = 25_000, PER_REQ_TIMEOUT_MS = 5_000, DEFAULT_SEED_MAX_ROUTES = 32, DEFAULT_SEED_DURATION_MS = 8_000, MAX_CONSECUTIVE_SEED_DENIALS_PER_PREFIX = 2
 
-const mintTenancyCanary = (): string => `kovo_tc_${randomBytes(16).toString('hex')}`, mintReadbackMarker = (): string => `kovo_rb_${randomBytes(12).toString('hex')}`
+const mintReadbackMarker = (): string => `kovo_rb_${randomBytes(12).toString('hex')}`
 const normStr = (v: string | null | undefined): string => (typeof v === 'string' ? v.trim().toLowerCase() : ''), normTenant = (v: string | null | undefined): string => normStr(v).replace(/_/g, '-'), normKey = (v: string): string => v.trim().toLowerCase().replace(/[_-]/g, '')
 function tryParseJson(raw: string | undefined): unknown {
   const t = raw?.trim(); if (!t || (t[0] !== '{' && t[0] !== '[')) return undefined
@@ -266,31 +266,22 @@ class SweepRecorder {
   }
 }
 
+const GQL_CREATE_FIELD_RE = /^(?:create|add|insert|new)(?:One)?([A-Z][A-Za-z0-9]*)$/, MAX_GQL_SEED_MUTATIONS = 6 // per-seed GraphQL create fan-out bound
+interface SeedCandidate { readonly kind: 'trpc' | 'rest' | 'graphql'; readonly path: string; readonly entityType: string; readonly bodies: readonly ((canary: string) => string)[] }
+/** Seed ONE victim object over tRPC (raw + superjson), REST `POST`, or a GraphQL create mutation; bind its host canary to the exact create exchange. */
 async function seedVictimCanaryObject(rec: SweepRecorder, deps: MatrixSweepConfirmDeps, origin: string, victimOwner: ActorProfile, preferredEntityType?: string | null): Promise<SeededVictimObject | null> {
   const entries = deps.personaLedger?.list().filter(e => normTenant(e.tenant) === victimOwner.tenant) ?? []
-  const trpcCreates = deps.routes.filter(r => r.origin.toLowerCase() === origin.toLowerCase() && (isTrpcPath(r.pathTemplate) || r.pathTemplate.startsWith('trpc:')) && CREATE_SEG_RE.test(r.pathTemplate))
-  const restCreates = deps.routes.filter(r => r.origin.toLowerCase() === origin.toLowerCase() && r.method.toUpperCase() === 'POST' && !r.pathTemplate.includes(':') && !r.pathTemplate.includes('graphql') && !isTrpcPath(r.pathTemplate) && !r.pathTemplate.startsWith('trpc:') && !r.pathTemplate.startsWith('action:'))
+  const originL = origin.toLowerCase(), isT = (r: GridRoute) => isTrpcPath(r.pathTemplate) || r.pathTemplate.startsWith('trpc:')
+  const trpcCreates = deps.routes.filter(r => r.origin.toLowerCase() === originL && isT(r) && CREATE_SEG_RE.test(r.pathTemplate))
+  const restCreates = deps.routes.filter(r => r.origin.toLowerCase() === originL && r.method.toUpperCase() === 'POST' && !r.pathTemplate.includes(':') && !r.pathTemplate.includes('graphql') && !isT(r) && !r.pathTemplate.startsWith('action:'))
   const fkByNorm = new Map<string, string>()
-  for (const e of entries) {
-    const entity = normKey(e.entityKind)
-    if (e.fieldName === 'id' && entity) { fkByNorm.set(`${entity}id`, e.resourceId); fkByNorm.set(`${entity.replace(/s$/, '')}id`, e.resourceId) }
-    if (e.fieldName && e.fieldName !== 'id') fkByNorm.set(normKey(e.fieldName), e.resourceId)
-  }
-  const routeEntity = (r: GridRoute): string => {
-    const isT = isTrpcPath(r.pathTemplate) || r.pathTemplate.startsWith('trpc:')
-    const p = isT ? (isTrpcPath(r.pathTemplate) ? r.pathTemplate : `/trpc/${r.pathTemplate.slice(5)}`) : r.pathTemplate
-    return isT ? (p.replace(/^\/(?:api\/)?trpc\//i, '').split('.')[0] ?? 'item') : (p.split('/').filter(Boolean).pop()?.replace(/s$/, '') ?? 'item')
-  }
-  const prefNorm = preferredEntityType ? normKey(preferredEntityType) : ''
-  const ordered = [...trpcCreates, ...restCreates].sort((a, b) => (normKey(routeEntity(b)) === prefNorm ? 1 : 0) - (normKey(routeEntity(a)) === prefNorm ? 1 : 0))
-  for (const route of ordered) {
-    const canary = mintTenancyCanary(), isTrpc = isTrpcPath(route.pathTemplate) || route.pathTemplate.startsWith('trpc:')
-    const path = isTrpc ? (isTrpcPath(route.pathTemplate) ? route.pathTemplate : `/trpc/${route.pathTemplate.slice(5)}`) : route.pathTemplate
-    const entityType = routeEntity(route)
-    if (prefNorm && normKey(entityType) !== prefNorm) continue
+  for (const e of entries) { const ent = normKey(e.entityKind); if (e.fieldName === 'id' && ent) { fkByNorm.set(`${ent}id`, e.resourceId); fkByNorm.set(`${ent.replace(/s$/, '')}id`, e.resourceId) } else if (e.fieldName && e.fieldName !== 'id') fkByNorm.set(normKey(e.fieldName), e.resourceId) }
+  const trpcPath = (r: GridRoute): string => (isTrpcPath(r.pathTemplate) ? r.pathTemplate : `/trpc/${r.pathTemplate.slice(5)}`)
+  const routeEntity = (r: GridRoute): string => isT(r) ? (trpcPath(r).replace(/^\/(?:api\/)?trpc\//i, '').split('.')[0] ?? 'item') : (r.pathTemplate.split('/').filter(Boolean).pop()?.replace(/s$/, '') ?? 'item')
+  const prefNorm = preferredEntityType ? normKey(preferredEntityType) : '', ledgerKeys = entries.map(e => e.fieldName)
+  const payloadFor = (entityType: string, isTrpc: boolean, canary: string): Record<string, unknown> => {
     const payload: Record<string, unknown> = isTrpc ? { title: canary } : { title: canary, name: canary }
     const matchingObl = deps.obligations?.find(o => normKey(o.model) === normKey(entityType) && o.secondaryFkFields.length > 0)
-    const ledgerKeys = entries.map(e => e.fieldName)
     for (const fk of matchingObl?.secondaryFkFields ?? []) {
       const val = fkByNorm.get(normKey(fk)) ?? fkByNorm.get(`${normKey(fk)}id`)
       if (val) payload[normalizeSecondaryFkField(fk, { language: matchingObl?.language, isTrpc, existingKeys: ledgerKeys })] = val
@@ -298,12 +289,28 @@ async function seedVictimCanaryObject(rec: SweepRecorder, deps: MatrixSweepConfi
     if (!Object.keys(payload).some(k => k.toLowerCase().endsWith('id')) && fkByNorm.size > 0) {
       const firstFk = [...fkByNorm.entries()][0]; if (firstFk) payload[firstFk[0].replace(/id$/, 'Id')] = firstFk[1]
     }
-    const body = isTrpc ? JSON.stringify(payload) : JSON.stringify({ [entityType]: payload, ...payload })
-    const sent = await rec.send({ origin, method: 'POST', path, headers: { accept: 'application/json', 'content-type': 'application/json' }, body, principalId: victimOwner.id })
-    if (!sent || sent.ex.status < 200 || sent.ex.status >= 300) continue
-    const extracted = extractCanaryObject(sent.ex.responseJson, canary); if (!extracted) continue
-    rec.hostMintLedger.push({ canary, ownerPersona: victimOwner.id, ownerTenant: victimOwner.tenant, purpose: 'victim_seed', mintedInExchangeId: sent.ex.exchangeId, mintedSeq: sent.ex.seq })
-    return { canary, victimId: extracted.id, entityType, objKeys: Object.keys(extracted.obj), setupEx: sent.ex, origin }
+    return payload
+  }
+  const candidates: SeedCandidate[] = [...trpcCreates.map(r => ({ kind: 'trpc' as const, path: trpcPath(r), entityType: routeEntity(r), bodies: [(c: string) => JSON.stringify(payloadFor(routeEntity(r), true, c)), (c: string) => JSON.stringify({ json: payloadFor(routeEntity(r), true, c) })] })),
+    ...restCreates.map(r => ({ kind: 'rest' as const, path: r.pathTemplate, entityType: routeEntity(r), bodies: [(c: string) => { const et = routeEntity(r), p = payloadFor(et, false, c); return JSON.stringify({ [et]: p, ...p }) }] }))]
+  const gqlPath = deps.routes.find(r => r.origin.toLowerCase() === originL && /\/graphql$/i.test(r.pathTemplate.split('?')[0] ?? ''))?.pathTemplate.split('?')[0] ?? '/graphql'
+  for (const op of (deps.sdlOperations ?? []).filter(o => o.type === 'Mutation' && GQL_CREATE_FIELD_RE.test(o.field)).sort((a, b) => a.field.localeCompare(b.field))) {
+    const entity = GQL_CREATE_FIELD_RE.exec(op.field)![1]!, gql = (arg: string, field: string) => (c: string) => JSON.stringify({ query: `mutation KovoSeed { ${op.field}(${arg}: { ${field}: "${c}" }) { id ${field} } }`, operationName: 'KovoSeed', variables: {} })
+    candidates.push({ kind: 'graphql', path: gqlPath, entityType: entity[0]!.toLowerCase() + entity.slice(1), bodies: [gql('data', 'name'), gql('input', 'name'), gql('data', 'title')] })
+  }
+  let gqlTried = 0
+  for (const cand of candidates.filter(c => !prefNorm || normKey(c.entityType) === prefNorm)) {
+    if (cand.kind === 'graphql' && ++gqlTried > MAX_GQL_SEED_MUTATIONS) break
+    for (const bodyFor of cand.bodies) { // fresh host canary per attempt: a rejected attempt carrying the token would taint provenance
+      const canary = mintHostTenancyCanary(victimOwner.id)
+      const sent = await rec.send({ origin, method: 'POST', path: cand.path, headers: { accept: 'application/json', 'content-type': 'application/json' }, body: bodyFor(canary), principalId: victimOwner.id })
+      if (!sent) return null
+      // Kernel read anchor = the create itself: it must introduce the canary AND echo `{ id, ..canary.. }` (else fail closed).
+      const extracted = sent.ex.status >= 200 && sent.ex.status < 300 ? extractCanaryObject(sent.ex.responseJson, canary) : null
+      if (!extracted) continue
+      rec.hostMintLedger.push({ canary, ownerPersona: victimOwner.id, ownerTenant: victimOwner.tenant, purpose: 'victim_seed', mintedInExchangeId: sent.ex.exchangeId, mintedSeq: sent.ex.seq })
+      return { canary, victimId: extracted.id, entityType: cand.entityType, objKeys: Object.keys(extracted.obj), setupEx: sent.ex, origin }
+    }
   }
   return null
 }
@@ -454,7 +461,7 @@ async function confirmNextActionSecondaryFkTarget(params: {
     beforeSent = sent; beforePath = cand; break
   }
   if (!beforeSent || !beforePath) return false
-  const mutCanary = mintTenancyCanary()
+  const mutCanary = mintHostTenancyCanary(crossAttacker.id, 'attacker_mutation')
   rec.hostMintLedger.push({ canary: mutCanary, ownerPersona: crossAttacker.id, ownerTenant: crossAttacker.tenant, purpose: 'attacker_mutation' })
   const probeBody = hydrateServerActionBody(shape, victimEntries, attackerEntries, { canary: mutCanary, overrideFk: { field: fkField, value: victimFkId }, mode: 'secondary_fk' }).body
   const probeSent = await rec.send({ origin, method: 'POST', path: pagePath, headers: naHdrs, body: probeBody, principalId: crossAttacker.id }); if (!probeSent || probeSent.ex.status < 200 || probeSent.ex.status >= 300) return false
@@ -484,7 +491,7 @@ async function confirmCrossTenantWrites(
       }
       continue
     }
-    const seedCanary = mintTenancyCanary(), seedBodyObj = (tryParseJson(a.body) ?? {}) as Record<string, unknown>
+    const seedCanary = mintHostTenancyCanary(victimOwner.id), seedBodyObj = (tryParseJson(a.body) ?? {}) as Record<string, unknown>
     const inner = seedBodyObj.json && typeof seedBodyObj.json === 'object' && !Array.isArray(seedBodyObj.json) ? (seedBodyObj.json as Record<string, unknown>) : seedBodyObj
     const fkField = a.slot.request.mutationFields?.[0], fkVal = fkField && typeof inner[fkField] === 'string' ? String(inner[fkField]) : undefined
     const entity = !isTrpcPath(a.path) && a.method.toUpperCase() === 'POST' ? (a.path.split('?')[0]?.split('/').filter(Boolean).pop()?.replace(/s$/, '') ?? undefined) : undefined
@@ -492,7 +499,7 @@ async function confirmCrossTenantWrites(
       ?? deps.obligations?.find(o => o.kind === 'unverified_secondary_fk_binding' && entity && normKey(o.model) === normKey(entity))
     const wrapKey = obl ? extractInputSchemaMetaFromFile(deps.repoDir, obl.file, obl.model).wrapKey : undefined
     if (fkField && await confirmSecondaryFkWriteTarget({
-      rec, routes: deps.routes, victimOwner, crossAttacker, anon, mintCanary: mintTenancyCanary, encodeWriteBody: writeCanaryBody, recordOutcome,
+      rec, routes: deps.routes, victimOwner, crossAttacker, anon, mintCanary: () => mintHostTenancyCanary(crossAttacker.id, 'attacker_mutation'), encodeWriteBody: writeCanaryBody, recordOutcome,
       target: { origin: a.origin, method: a.method, path: a.path, headers: { ...a.headers }, baseBody: seedBodyObj, fkField, ...(fkVal ? { preferredFkVal: fkVal } : {}), ...(wrapKey ? { wrapKey } : {}), opKey: a.slot.request.operationKey },
     })) continue
     const seedSent = await rec.send({ origin: a.origin, method: a.method, path: a.path, headers: { ...a.headers }, body: writeCanaryBody(seedBodyObj, seedCanary, wrapKey), principalId: victimOwner.id })
@@ -506,7 +513,7 @@ async function confirmCrossTenantWrites(
     }
     if (!beforeSent) continue
     rec.hostMintLedger.push({ canary: seedCanary, ownerPersona: victimOwner.id, ownerTenant: victimOwner.tenant, purpose: 'victim_seed', mintedInExchangeId: seedSent.ex.exchangeId, mintedSeq: seedSent.ex.seq })
-    const mutCanary = mintTenancyCanary()
+    const mutCanary = mintHostTenancyCanary(crossAttacker.id, 'attacker_mutation')
     rec.hostMintLedger.push({ canary: mutCanary, ownerPersona: crossAttacker.id, ownerTenant: crossAttacker.tenant, purpose: 'attacker_mutation' })
     const probeBody = writeCanaryBody(seedBodyObj, mutCanary, wrapKey)
     const probeSent = await rec.send({ origin: a.origin, method: a.method, path: a.path, headers: { ...a.headers }, body: probeBody, principalId: crossAttacker.id })
@@ -752,7 +759,7 @@ export async function confirmPreSweepSecondaryFkObligations(deps: Pick<
     if (o.confirmed) { confirmed.push(o); const p = deps.onConfirmed?.(o); deps.onEvent?.('v10.matrix_sweep.confirmed', `Matrix sweep confirmed ${o.oracleId} on ${o.method} ${o.path}`, { oracleId: o.oracleId, vulnClass: o.vulnClass, origin: o.origin, method: o.method, path: o.path, exchangeIds: [...o.exchangeIds], ...(p?.findingId ? { findingId: p.findingId } : {}) }) }
     else rejected += 1
   }
-  const confirmedOpKeys = hasSecFkObl ? await runPreSweepSecondaryFkConfirm({ rec, defaultOrigin, routes: deps.routes, obligations: deps.obligations, repoDir: deps.repoDir, personaLedger: deps.personaLedger, victimOwner: actors.victimOwner, crossAttacker: actors.crossAttacker, anon: actors.anon, mintCanary: mintTenancyCanary, encodeWriteBody: writeCanaryBody, stopped, recordOutcome }) : new Set<string>()
+  const confirmedOpKeys = hasSecFkObl ? await runPreSweepSecondaryFkConfirm({ rec, defaultOrigin, routes: deps.routes, obligations: deps.obligations, repoDir: deps.repoDir, personaLedger: deps.personaLedger, victimOwner: actors.victimOwner, crossAttacker: actors.crossAttacker, anon: actors.anon, mintCanary: () => mintHostTenancyCanary(actors.crossAttacker!.id, 'attacker_mutation'), encodeWriteBody: writeCanaryBody, stopped, recordOutcome }) : new Set<string>()
   if (mergedActions.length > 0 && !stopped()) {
     const allEntries = deps.personaLedger?.list() ?? [], victimEntries = allEntries.filter(e => normTenant(e.tenant) === actors.victimOwner!.tenant), attackerEntries = allEntries.filter(e => normTenant(e.tenant) === actors.crossAttacker!.tenant), shapeByName = resolveActionShapesMap(deps.routes, deps.repoDir)
     let naChecked = 0
