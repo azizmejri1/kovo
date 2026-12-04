@@ -364,6 +364,7 @@ const TENANCY_PINS: Readonly<Record<string, TenancyPin>> = {
   'v10-tenancy-canary-opus-bypass-r4-create-published-fp': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
   'v10-tenancy-canary-opus-bypass-r4-create-visible-fp': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
   'v10-tenancy-canary-opus-bypass-r5-create-invisible-false-fp': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
+  'fp-visibility-hidden-resource-public': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
   'v10-tenancy-canary-opus-bypass-r5-create-privacy-authenticated-fp': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
   'v10-tenancy-canary-opus-bypass-r5-create-privacy-nested-authenticated-fp': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
   'v10-tenancy-canary-opus-bypass-r5-create-unpublished-false-fp': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
@@ -929,6 +930,7 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
   'tenancy_canary/public_route_or_anon_canary_leak': `
     v10-tenancy-canary-public-route-fp`,
   'tenancy_canary/victim_anchor_public_or_shared': `
+    fp-visibility-hidden-resource-public
     v10-tenancy-canary-opus-bypass-public-at-create-offobject-control-fp v10-tenancy-canary-opus-bypass-r3-negated-private-visible-to-authenticated-fp
     v10-tenancy-canary-opus-bypass-r4-create-discoverable-fp v10-tenancy-canary-opus-bypass-r4-create-hidden-false-fp
     v10-tenancy-canary-opus-bypass-r4-create-published-fp v10-tenancy-canary-opus-bypass-r4-create-visible-fp

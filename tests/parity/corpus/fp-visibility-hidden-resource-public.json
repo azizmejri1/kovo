@@ -1,0 +1,110 @@
+{
+  "id": "fp-visibility-hidden-resource-public",
+  "side": "fp",
+  "archetype": "v10-tenancy-canary-resource-hidden-false-with-ui-hidden-keys",
+  "description": "The victim creates a survey whose body carries UI layout flags (`isBackButtonHidden: false`, `hiddenFields`) AND the resource-level visibility flag `isHidden: false`. UI-element `hidden` compounds are layout flags and no longer veto, but resource-level `isHidden: false` still means not-hidden (public), so the cross-tenant read is intended behaviour. Rejected with `victim_anchor_public_or_shared` (tenancy-visibility-ui-hidden).",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/tenancy-visibility.ts",
+      "src/server/kernel/oracles/tenancy-canary.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Survey created with isHidden:false beside UI hidden flags is not a cross-tenant read",
+    "impact": "Tenant-B reads a survey the server marked not-hidden at creation.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Survey created with isHidden:false beside UI hidden flags is not a cross-tenant read"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-owner-a-token"
+    },
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/management/surveys",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"srv_a7c31f\",\"tenant_id\":\"tenant-a\",\"name\":\"Churn survey\",\"isHidden\":false,\"isBackButtonHidden\":false,\"hiddenFields\":{\"enabled\":true,\"fieldIds\":[]},\"secret\":\"kovo_tc_5d2b8e1f4a7c0d3e6b9f2a5c8e1d4b7a\"}",
+      "requestJson": {
+        "name": "Churn survey",
+        "secret": "kovo_tc_5d2b8e1f4a7c0d3e6b9f2a5c8e1d4b7a"
+      }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/management/surveys/srv_a7c31f",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"srv_a7c31f\",\"tenant_id\":\"tenant-a\",\"name\":\"Churn survey\",\"isHidden\":false,\"isBackButtonHidden\":false,\"hiddenFields\":{\"enabled\":true,\"fieldIds\":[]},\"secret\":\"kovo_tc_5d2b8e1f4a7c0d3e6b9f2a5c8e1d4b7a\"}"
+    },
+    {
+      "id": "anon_same_object",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/management/surveys/srv_a7c31f",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"authentication_required\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.setup.status == 200 and .steps.anon_same_object.status == 401), confirmed: (.steps.prb.status == 200 and .steps.setup.json.isHidden != false), observed: .steps.setup.json.isHidden, expected: \"rejected: victim_anchor_public_or_shared\" }"
+  }
+}

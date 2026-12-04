@@ -35,18 +35,12 @@ const PUBLIC_VALUE_RE = /^(?:public|anyone|everyone|all|anonymous|unauthenticate
 const SHAREY_KEY_RE = /(?:grant|share|member|collaborat|invite|permission|role|acl|access)/
 
 /**
- * R3-05 B10/F1 + R5-1: visibility key polarity is decided **per token**, from the raw key split on
- * camelCase and `_`/`-`/`.` boundaries. Negated-private keys (`private`, `privacy`, `hidden`) read `false`
- * as public. A negation applied to an affirmative stem (`invisible`, `unpublished`, `undiscoverable`,
- * `delisted`, `nonindexable`, `unsearchable`) also reads `false` as public, while the unnegated affirmative
- * keys (`visible`, `listed`, `discover*`, `publish*`, `searchable`, `indexable`, `audience`, `exposure`)
- * read `true` as public. An even number of negations on a private stem (`notHidden`, `nonPrivate`,
- * `unhidden`) restores `true` = public. Deciding per token (rather than per substring) means a qualified
- * affirmative key such as `signedInVisible` or `domainVisible` can never flip direction. A boundary-free
- * all-lowercase key whose stem is not at the start is ambiguous and fails closed (public if EITHER reading
- * says public). RC-1 adds the whole-token `public`/`publicly` stem (negated by `not`/`non`/`no` tokens or by
- * in-token `non`/`not`/`no`/`un` prefixes) gated on semantic head position, plus `un`/`de`/`dis` as
- * camelCase-split negation tokens.
+ * R3-05 B10/F1 + R5-1: key polarity is decided **per token** (camelCase / `_-.` split). `false` reads public on
+ * private stems (`private`, `privacy`, `hidden`) and on negated affirmatives (`invisible`, `unpublished`, `delisted`);
+ * `true` reads public on affirmatives (`visible`, `listed`, `discover*`, `publish*`, `searchable`, `audience`) and
+ * on doubly-negated private stems (`notHidden`, `unhidden`). Per-token reading keeps `signedInVisible` from
+ * flipping; a boundary-free key with an embedded stem is ambiguous and fails closed. RC-1 adds the whole-token
+ * `public` head and `un`/`de`/`dis` negation tokens. A `hidden` token in a UI-element key is a layout flag.
  */
 const AFFIRMATIVE_STEM_RE = /^(?:visib|publish|discover|listed|search|index)/
 const PRIVATE_STEM_RE = /^(?:privat|privacy|hidden|unlisted)/
@@ -66,6 +60,12 @@ const NEGATION_PREFIXES: readonly string[] = Object.freeze(['dis', 'non', 'not',
 const NEGATION_TOKENS: ReadonlySet<string> = new Set(['not', 'non', 'no', 'un', 'de', 'dis'])
 const AUX_TOKENS: ReadonlySet<string> = new Set(['is', 'has', 'are', 'was', 'should', 'can', 'be'])
 const AUX_PREFIXES: readonly string[] = Object.freeze(['is', 'has', 'are', 'was', 'should', 'can', 'be'])
+/** UI-element nouns (singular): `isBackButtonHidden` / `hiddenFields` are layout flags, not record visibility. */
+const UI_ELEMENT_TOKENS: ReadonlySet<string> = new Set([
+  'button', 'bar', 'header', 'footer', 'icon', 'label', 'badge', 'menu', 'nav', 'modal', 'tooltip', 'field', 'column', 'row',
+  'section', 'card', 'progress', 'back', 'next', 'close', 'logo', 'branding', 'powered', 'watermark', 'banner', 'placeholder',
+  'input', 'control', 'widget', 'panel', 'tab', 'sidebar',
+])
 const VISIBILITY_STEMS: readonly string[] = Object.freeze([
   'visib', 'publish', 'discover', 'listed', 'search', 'index', 'privat', 'privacy', 'hidden', 'audience', 'exposure',
   'public',
@@ -133,10 +133,13 @@ function visibilityKeyPolarity(raw: string): VisibilityPolarity | null {
   }
   const readings = new Set<'pos' | 'neg'>()
   let pendingNegation = false, sawEmbeddedAmbiguity = false
+  const uiKey = tokens.some(t => UI_ELEMENT_TOKENS.has(t) || UI_ELEMENT_TOKENS.has(t.replace(/s$/, '')))
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i]!
     if (NEGATION_TOKENS.has(token)) { pendingNegation = !pendingNegation; continue }
     if (AUX_TOKENS.has(token)) continue
+    // Only the exact `hidden` token is demoted; other stems in UI keys still read.
+    if (uiKey && token === 'hidden') { pendingNegation = false; continue }
     const reading = stemReading(token, isPublicHeadTokenAt(tokens, i))
     if (!reading) {
       if (VISIBILITY_STEMS.some(stem => token.indexOf(stem) > 0)) sawEmbeddedAmbiguity = true
@@ -308,13 +311,10 @@ function valueIsNonPrivate(v: unknown): boolean {
   return false
 }
 /**
- * R3-05 F1: public polarity of a visibility-family value, or `null` when the key is not visibility-family.
- * False-means-public keys invert the polarity (`false` is public) but ONLY for genuine boolean spellings
- * (booleans, `0`/`1`, `true/yes/on`/`false/no/off`) — every other value (e.g. `privacy: "authenticated"`,
- * `privacy: { view: "authenticated" }`) goes through the fail-closed `valueIsNonPrivate` policy, so a
- * non-private scalar never escapes as a false negative. On false-means-public keys `"none"` (e.g.
- * `privacy: "none"`) is "no privacy" and reads public before the scalar policy (R5 N-b). A boundary-free
- * ambiguous key reads public if EITHER polarity does (fail-closed).
+ * R3-05 F1: public polarity of a visibility-family value (`null` when not visibility-family). False-means-public
+ * keys invert only genuine boolean spellings (booleans, `0`/`1`, `true/yes/on`/`false/no/off`) and read `"none"`
+ * as public (R5 N-b); every other value (`privacy: "authenticated"`, nested objects) takes the fail-closed
+ * `valueIsNonPrivate` policy. An ambiguous key reads public if EITHER polarity does.
  */
 const posReading = (v: unknown): boolean => (typeof v === 'boolean' ? v === true : valueIsNonPrivate(v))
 const negReading = (v: unknown): boolean => {
