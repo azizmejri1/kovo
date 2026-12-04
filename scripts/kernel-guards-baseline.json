@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 68,
-    "totalBytes": 2333037,
+    "totalBytes": 2337138,
     "over35KB": 11,
     "over160CharLines": 496,
     "is2xxCopies": 0,
@@ -281,9 +281,9 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/support/capability-lattice.ts": {
-      "bytes": 12398,
+      "bytes": 16499,
       "longLines": 0,
-      "maxLineLength": 140,
+      "maxLineLength": 153,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
