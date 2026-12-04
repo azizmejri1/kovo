@@ -101,6 +101,7 @@ const CLEAN_TWIN: Readonly<Record<string, (c: CorpusCase) => CorpusCase>> = {
   'c10-fp-tenancy-multi-org-session-read': distinctCredentials,
   'c10-fp-tenancy-attacker-list-already-entitled-read': ownOnlyAttackerList,
   'c10-fp-tenancy-attacker-list-victim-id-only-read': ownOnlyAttackerList,
+  'c10-fp-tenancy-review-bypass': ownOnlyAttackerList,
   'c10-fp-tenancy-public-anon-readable-read': c => {
     const anon = exOf(c, 'anon_same_object')
     anon.status = 401
@@ -220,6 +221,17 @@ test('E2: reads that name the victim object, probe retries, and low-entropy ids 
   }
   exOf(low, 'attacker_list').body = JSON.stringify({ items: [{ id: 42, tenant_id: 'tenant-b', title: 'own', body: 'own note' }] })
   assert.equal(sig(run(low)), 'confirmed')
+})
+
+test('E2 (R3-05 review): an attacker non-read op (POST search) that already returns the victim object is entitlement', () => {
+  const c = byId('c10-fp-tenancy-review-bypass')
+  assert.equal(exOf(c, 'attacker_list').method, 'POST')
+  assert.equal(sig(run(c)), 'tenancy_canary/attacker_already_entitled')
+  assert.equal(sig(run(c, false)), 'tenancy_canary/attacker_already_entitled', 'E2 needs no custody fingerprints')
+  // A POST naming the victim object is not E2 entitlement; it still fails closed as an intervening victim mutation.
+  const named = structuredClone(c)
+  exOf(named, 'attacker_list').requestJson = { ids: ['note_7Kq2xV9mPz4R'] }
+  assert.equal(sig(run(named)), 'tenancy_canary/intervening_victim_mutation')
 })
 
 test('evaluateBoundaryWitness: ordered P -> E2 -> E1, baseline mode skips E2, and E1 returns the denied anon control', () => {

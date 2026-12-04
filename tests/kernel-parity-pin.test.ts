@@ -341,6 +341,7 @@ const TENANCY_PINS: Readonly<Record<string, TenancyPin>> = {
   'k1-fuzz-ambiguous-target-opus-bypass-fp': { mode: 'read', anchor: 'entitled', anon: ['denied'], seq: { entitled: 1, prb: 2, denied: 3 } },
   'v10-tenancy-canary-unminted-fp': { mode: 'read', anchor: 'entitled', anon: ['denied'], victimCanary: 'example-canary-value' },
   'v10-tenancy-canary-opus-bypass-public-at-create-offobject-control-fp': { mode: 'read', anchor: 'setup', anon: ['anon_other_object'] },
+  'c10-fp-tenancy-review-bypass': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'], seq: { setup: 1, attacker_list: 2, prb: 3, anon_same_object: 4 } },
   'v10-tenancy-canary-opus-bypass-r3-after-readback-persona-mismatch-fp': {
     mode: 'delete', anchor: 'before', after: 'after_other_persona', anon: ['anon_same_object'],
     seq: { before: 1, anon_same_object: 2, delete_probe: 3, after_other_persona: 4 },
@@ -901,6 +902,8 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     r305-34-temporal-uuid-same-template-fp`,
   'transcript_integrity/-': `
     arch-w2d-exec-verify-origin-demotion-fp arch-w4a2-verify-demotion-fp r3-h13-hop-target-mismatch-fp w2d-exec-verify-origin-neon-fp`,
+  'tenancy_canary/attacker_already_entitled': `
+    c10-fp-tenancy-review-bypass`,
   'tenancy_canary/after_readback_persona_mismatch': `
     v10-tenancy-canary-opus-bypass-r3-after-readback-persona-mismatch-fp`,
   'tenancy_canary/baseline_object_in_attacker_collection': `
