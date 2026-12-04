@@ -394,6 +394,11 @@ Operator-approved defaults; trigger automatically without pausing for permission
 4. **Auto-Rebalance & Pre-Flight Pool Check:** Run `node scripts/pool-scheduler.mjs status` before every heavy batch/scan/gate and route to the highest-headroom node (`local` vs `kovo-worker-1`, using `--remote-gate auto` / `--pool auto`) — never let one box spike while another sits idle.
 5. **Always Include a "Do All of the Above" Option in `<pino-action>` Cards (When Non-Exclusive):** Whenever presenting a `<pino-action>` card whose options can safely run together in parallel, always include an explicit "Do all of the above" option (and mark it `recommended` when all tracks are disjoint and fit within pool headroom).
 6. **Audit → Action Plan (Always Include a First-Principles Structural Option, Never Incremental-Only):** After ANY audit or workflow hunt (micro-caps, TP-killers, retro, vestigial sweep), NEVER leave findings as unactioned prose AND NEVER propose only incremental tweaks (bumping arbitrary constants, adding another regex denylist). Always either auto-dispatch the obvious disjoint fixes immediately (Reflex 3) or emit a `<pino-action>` card that includes a **first-principles / radical architectural fix** eliminating the failure class (e.g., streaming priority queues instead of hard caps, behavioral attestation instead of name regexes) alongside any temporary unblocker — plus a "Do all of the above" option when non-exclusive (Reflex 5).
+7. **End-to-End Plan Completion & `priorities.md` Follow-Through:** A plan is owed until its exit gate is checked, not until its first wave merges.
+   - **Full path in every option.** Every `<pino-action>` option states the complete start → wave sequencing → completion/exit-gate path (e.g., "B1 six streams in parallel → B2 integration + legacy deletion once B1 merges → Exit Gate B: `0` cap waivers at `0` FP"). Never offer a bare "start Phase 1".
+   - **Write the checklist on approval.** As soon as Will approves any multi-step or multi-wave plan, write a `## Plan <ID>: <Title>` section into `~/.config/kovo/priorities.md` (host state outside the repo) in the same turn. Top-level `- [ ]` items are waves, nested `- [ ]` items are their streams or steps, and the section ends with a `- [ ] Exit Gate <ID>: <measurable gate>` item. Record blocking dependencies and auto-fire triggers in the item text (e.g., "Auto-launch the instant `<stream>` merges"). A checked item that unblocks another wave says `UNBLOCKS <wave label>`.
+   - **Tick and auto-fire.** When a wave or step lands, tick its boxes in `priorities.md` in the same turn, then dispatch the next unblocked wave without waiting to be asked. Repeat until the exit gate is `[x]`. Mark an abandoned or replaced plan with a `Status: superseded` line rather than leaving it half-ticked.
+   - **The pulse enforces it.** `scripts/parallel-pulse.sh` parses `${KOVO_STATE_DIR:-~/.config/kovo}/priorities.md`. For every started plan whose exit gate is still open, it prints `FOLLOW_THROUGH_DUE: <plan-title> (<done>/<total> done; next: <first unchecked item>)`. It adds `auto-fire: <wave> unblocked (...)` when a follow-up wave has all earlier waves `[x]` or its `UNBLOCKS` condition met but has not started yet. Treat each line as an action item, like `LEASE_IDLE_VIOLATION`: dispatch the named next item. This holds across compactions, so Phase 2/3, integration, and deletion steps are never abandoned. B1/B2 quiet-wakeup rules do not suppress it.
 
 ### Quiet wakeups & change-only updates
 
@@ -414,12 +419,13 @@ Pino caps rooms at **256K context**, compacts with a structured handoff, and aut
 While a multi-stream batch is in flight:
 
 1. Run `scripts/parallel-pulse.sh`. It lists actionable streams (unmerged commits or dirty trees), mergeable (clean + ahead), in-progress, and the files each holds.
-2. Answer its five questions explicitly:
+2. Answer its six questions explicitly:
    - clean + ahead → run `scripts/merge-stream.sh <branch>` (gates the merged tree with fast `<60s` `scripts/worker-gate.sh` and fast-forwards `main` on PASS), then push;
    - P0 item unstarted on a free lease → launch that stream now;
    - P0 blocked only by a lease → park the holder and reclaim the file;
    - acceptance gate unmeasured → start the measurement;
    - `ACTION LEASE_IDLE_VIOLATION` → pop and dispatch the next `nextQueue` item now ([*Autonomous lease*](#autonomous-lease--non-parking-invariant));
+   - `FOLLOW_THROUGH_DUE` → dispatch that plan's `next:` item (and any `auto-fire:` wave) now, ticking `priorities.md` as waves land (Proactive Reflex #7);
    - otherwise stop with **zero user output** (B2) and go straight back to `swarm_wait` (B1).
 3. Do not invent work to fill the pulse. Silence is a valid result — except under an ACTIVE autonomous lease, whose `nextQueue` is the work.
 4. The in-session reminder is a background `sleep 1800` timer that prints the pulse; relaunch it after each pulse. `consult.sh` stamps `~/.config/kovo/last-consult` (host-side state outside the repo), and the pulse prints **GEMINI CHECK-IN OVERDUE** when it is older than 60 minutes — that is the hard backstop; do not let a long benchmark batch hide it.
@@ -460,8 +466,8 @@ When the operator authorizes a timed or goal-boxed autonomous window ("run until
    `gemini-4-neon-medium` otherwise (routine helpers `inherit`, never `flash`).
 6. Batch in flight? → pulse every ~30 min, consult at each threshold and at least
    hourly, keep ≥3 active streams ([§6](#6-orchestration-cadence-consult-parallelize-pulse));
-   auto-trigger the 6 [Proactive Reflexes](#proactive-reflexes-auto-trigger-without-waiting-to-be-asked)
-   (pre-flight `pool-scheduler.mjs status`, fan out safe tracks, "Do all of the above" in non-exclusive `<pino-action>` cards, 60s `run_workflow` autopsy on `0` TP / `< 50%` recall / reject cluster `>= 10`, 2-strike architecture escalation, every audit ends in dispatched fixes or a card with a first-principles structural option).
+   auto-trigger the 7 [Proactive Reflexes](#proactive-reflexes-auto-trigger-without-waiting-to-be-asked)
+   (pre-flight `pool-scheduler.mjs status`, fan out safe tracks, "Do all of the above" in non-exclusive `<pino-action>` cards, 60s `run_workflow` autopsy on `0` TP / `< 50%` recall / reject cluster `>= 10`, 2-strike architecture escalation, every audit ends in dispatched fixes or a card with a first-principles structural option, every `FOLLOW_THROUGH_DUE` plan in `priorities.md` advances to its next unblocked wave until its exit gate is `[x]`).
 7. Nothing to act on? → `swarm_wait(since=<last_seq>)` as the only call (B1) —
    never while an autonomous lease is ACTIVE with 0 live workers (dispatch from `nextQueue` instead);
    tell the user only on a merge, failure, decision needed, `exit 42` handoff,
