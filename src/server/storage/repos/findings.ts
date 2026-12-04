@@ -680,7 +680,7 @@ export class FindingsRepository {
     }).slice(0, limit)
   }
 
-  /** C7: newest exchanges whose REQUEST side (path+query / request headers) carries `token`, over the WHOLE run; origin approval is SQL-pushed so `limit` never truncates matches. */
+  /** C7: newest exchanges whose REQUEST side (path+query / request headers) carries `token`, over the WHOLE run; origin approval is SQL-pushed so `limit` never truncates matches; same-ms ties break on rowid DESC (insertion order) so newest-first is deterministic. */
   findExchangesWithRequestCarrier(runId: string, token: string, opts: { approvedOrigins?: ReadonlySet<string>; limit?: number } = {}): BrokerExchange[] {
     this.session.flushNow(); this.session.requireRun(runId)
     const t = tables.brokerExchanges, approved = opts.approvedOrigins ? [...opts.approvedOrigins] : undefined
@@ -689,7 +689,7 @@ export class FindingsRepository {
     return this.session.db.select().from(t).where(and(eq(t.runId, runId), sql`(instr(${t.pathAndQuery}, ${token}) > 0 OR instr(${t.reqHeaders}, ${token}) > 0)`,
       inApproved && sql`${t.origin} IN (${inApproved}) AND ${t.finalOrigin} IN (${inApproved}) AND NOT EXISTS (
         SELECT 1 FROM json_each(${t.redirectOrigins}) WHERE json_each.value NOT IN (${inApproved}))`,
-    )).orderBy(desc(t.createdAt), asc(t.id)).limit(resolvePageLimit(opts.limit, 10)).all()
+    )).orderBy(desc(t.createdAt), sql`${t}.rowid DESC`).limit(resolvePageLimit(opts.limit, 10)).all()
   }
 
   // --- Retention GC & storage footprint (v6.2) ---
