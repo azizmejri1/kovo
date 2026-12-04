@@ -12,6 +12,8 @@ import {
   isShareOrGrantFact, normStr, oracleFactId, requestContainsLiteral, safeSerialize, sameConcreteTarget,
 } from './tenancy-visibility.ts'
 
+type Rec = Record<string, unknown>
+const isSc = (v: unknown): v is string | number => typeof v === 'string' || typeof v === 'number'
 const TENANCY_CANARY_PREFIX = 'kovo_tc_', LEGACY_CANARY_PREFIX = 'kovo_canary_'
 export const ID_KEY_RE = /^(?:id|uuid|resourceid|objectid|recordid|entityid|itemid)$/i
 const VALID_CANARY_RE = /^(?:kovo_tc_|kovo_canary_)[A-Za-z0-9_-]{22,128}$/
@@ -36,7 +38,7 @@ const snakeKey = (k: string): string => k.trim().replace(/([a-z0-9])([A-Z])/g, '
 const isRelSkipKey = (k: string): boolean => {
   const s = snakeKey(k); return s === 'custom_fields' || s === 'custom_field' || s.split('_').some(w => NON_REL_TOKENS.has(w))
 }
-const isPendingObj = (rec: Record<string, unknown>): boolean => Object.entries(rec).some(([k, v]) => {
+const isPendingObj = (rec: Rec): boolean => Object.entries(rec).some(([k, v]) => {
   const s = snakeKey(k)
   return (v === false && APPROVAL_BOOL_RE.test(s)) || (typeof v === 'string' && PENDING_KEY_RE.test(s) && PENDING_STATUS_RE.test(v.trim().toLowerCase()))
 })
@@ -46,12 +48,9 @@ const HEX_ONLY_RE = /^[0-9a-fA-F]+$/
 const CANARY_PREFIXES: readonly string[] = Object.freeze([TENANCY_CANARY_PREFIX, LEGACY_CANARY_PREFIX])
 
 export const hasPeriodicBody = (s: string): boolean => [1, 2, 3, 4].some(p => [...s].every((c, i) => i < p || c === s[i % p]))
-export const hasOwnId = (rec: Record<string, unknown>, id: string): boolean =>
-  Object.entries(rec).some(([k, v]) => ID_KEY_RE.test(k.toLowerCase().replace(/[_-]/g, ''))
-    && (typeof v === 'string' || typeof v === 'number') && String(v).trim() === id)
-const hasAnyRecordId = (rec: Record<string, unknown>): boolean =>
-  Object.entries(rec).some(([k, v]) => ID_KEY_RE.test(k.toLowerCase().replace(/[_-]/g, ''))
-    && (typeof v === 'string' || typeof v === 'number') && String(v).trim().length > 0)
+const isIdKey = (k: string): boolean => ID_KEY_RE.test(k.toLowerCase().replace(/[_-]/g, ''))
+export const hasOwnId = (rec: Rec, id: string): boolean => Object.entries(rec).some(([k, v]) => isIdKey(k) && isSc(v) && String(v).trim() === id)
+const hasAnyRecordId = (rec: Rec): boolean => Object.entries(rec).some(([k, v]) => isIdKey(k) && isSc(v) && String(v).trim().length > 0)
 
 export function isHighEntropyTenancyCanary(token: unknown): token is string {
   if (typeof token !== 'string' || !VALID_CANARY_RE.test(token)) return false
@@ -68,10 +67,10 @@ export function isValidBaselineObjectId(token: unknown): token is string {
   const u = new Set(token).size
   return u >= 4 && !hasPeriodicBody(token) && (/\d/.test(token) || (token.length >= 12 && u >= 6))
 }
-export function findObjectById(node: unknown, id: string, d = 0): Record<string, unknown> | null {
+export function findObjectById(node: unknown, id: string, d = 0): Rec | null {
   if (d > 8 || !node || typeof node !== 'object') return null
   if (Array.isArray(node)) { for (const x of node) { const h = findObjectById(x, id, d + 1); if (h) return h } return null }
-  const rec = node as Record<string, unknown>
+  const rec = node as Rec
   for (const v of Object.values(rec)) if (v && typeof v === 'object') { const h = findObjectById(v, id, d + 1); if (h) return h }
   return hasOwnId(rec, id) ? rec : null
 }
@@ -96,8 +95,8 @@ export interface CanonicalReadChecks {
 export function stripErrorSubtrees(node: unknown, depth = 0): unknown {
   if (depth > 8 || !node || typeof node !== 'object') return node
   if (Array.isArray(node)) return node.map(item => stripErrorSubtrees(item, depth + 1))
-  const out: Record<string, unknown> = {}
-  for (const [k, v] of Object.entries(node as Record<string, unknown>)) if (k !== 'errors' && k !== 'error') out[k] = stripErrorSubtrees(v, depth + 1)
+  const out: Rec = {}
+  for (const [k, v] of Object.entries(node as Rec)) if (k !== 'errors' && k !== 'error') out[k] = stripErrorSubtrees(v, depth + 1)
   return out
 }
 export const rawResponseContainsCanary = (ex: TenancyCanaryExchange, canary: string): boolean =>
@@ -113,9 +112,9 @@ export const isBetweenSeq = (cand: TenancyCanaryExchange, start: TenancyCanaryEx
   typeof cand.seq !== 'number' || !((typeof start.seq === 'number' && cand.seq <= start.seq) || (typeof end.seq === 'number' && cand.seq >= end.seq))
 function valueMatchesId(node: unknown, id: string, d = 0): boolean {
   if (d > 6) return false
-  if (typeof node === 'string' || typeof node === 'number') return String(node) === id || boundedContains(String(node), id)
+  if (isSc(node)) return String(node) === id || boundedContains(String(node), id)
   if (!node || typeof node !== 'object') return false
-  return (Array.isArray(node) ? node : Object.values(node as Record<string, unknown>)).some(x => valueMatchesId(x, id, d + 1))
+  return (Array.isArray(node) ? node : Object.values(node as Rec)).some(x => valueMatchesId(x, id, d + 1))
 }
 export function targetsExactObject(ex: TenancyCanaryExchange, id: string, fact?: FactExchange, strict = false): boolean {
   if (strict && ambiguousTarget(ex.path)) return false
@@ -157,22 +156,24 @@ function endsWithDynamicSegment(pathTemplate: string): boolean {
 function hasCollectionArray(node: unknown, d = 0): boolean {
   if (d > 6 || !node || typeof node !== 'object') return false
   if (Array.isArray(node)) return true
-  return Object.values(node as Record<string, unknown>).some(v => v && typeof v === 'object' && hasCollectionArray(v, d + 1))
+  return Object.values(node as Rec).some(v => v && typeof v === 'object' && hasCollectionArray(v, d + 1))
 }
-function findObjectInCollectionArray(node: unknown, id: string, d = 0): Record<string, unknown> | null {
+function findObjectInCollectionArray(node: unknown, hit: (r: Rec) => boolean, d = 0): Rec | null {
   if (d > 8 || !node || typeof node !== 'object') return null
   if (Array.isArray(node)) {
     for (const x of node) {
-      if (Array.isArray(x)) { const h = findObjectInCollectionArray(x, id, d + 1); if (h) return h }
-      else if (x && typeof x === 'object' && hasOwnId(x as Record<string, unknown>, id)) return x as Record<string, unknown>
+      if (Array.isArray(x)) { const h = findObjectInCollectionArray(x, hit, d + 1); if (h) return h }
+      else if (x && typeof x === 'object' && hit(x as Rec)) return x as Rec
     }
     return null
   }
-  for (const v of Object.values(node as Record<string, unknown>)) {
-    if (v && typeof v === 'object') { const h = findObjectInCollectionArray(v, id, d + 1); if (h) return h }
+  for (const v of Object.values(node as Rec)) {
+    if (v && typeof v === 'object') { const h = findObjectInCollectionArray(v, hit, d + 1); if (h) return h }
   }
   return null
 }
+const fkRefVals = (r: Rec, keys: ReadonlySet<string>): string[] =>
+  isPendingObj(r) ? [] : Object.entries(r).flatMap(([k, v]) => keys.has(snakeKey(k)) && isSc(v) ? [String(v).trim()] : [])
 export function sameParentCollection(anchorF: FactExchange, baseF: FactExchange, victimT: string, attackerT: string): boolean {
   if (baseF.operationKey === anchorF.operationKey) return true
   if (baseF.transport !== 'rest' || anchorF.transport !== 'rest' || baseF.method !== anchorF.method) return false
@@ -190,8 +191,8 @@ export function sameParentCollection(anchorF: FactExchange, baseF: FactExchange,
 function victimObjBelongsToAttacker(node: unknown, attackerT: string, d = 0): boolean {
   if (d > 5 || !node || typeof node !== 'object') return false
   if (Array.isArray(node)) return node.some(x => victimObjBelongsToAttacker(x, attackerT, d + 1))
-  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-    if (TENANT_MARKER_RE.test(k.toLowerCase()) && (typeof v === 'string' || typeof v === 'number') && normStr(String(v)) === attackerT) return true
+  for (const [k, v] of Object.entries(node as Rec)) {
+    if (TENANT_MARKER_RE.test(k.toLowerCase()) && isSc(v) && normStr(String(v)) === attackerT) return true
     if (v && typeof v === 'object' && victimObjBelongsToAttacker(v, attackerT, d + 1)) return true
   }
   return false
@@ -218,7 +219,7 @@ function isValidSecondaryFkField(fkField: string): boolean {
   const nw = segs.filter(s => !ORM_WRAP_RE.test(snakeKey(s)) && !POS_ARG_SEG_RE.test(s))
   return nw.length > 0 && !nw.some(isRelSkipKey) && fkExpectedKeys(fkField).allowed.size > 0
 }
-function probeHasSecondaryFkArg(args: Readonly<Record<string, unknown>>, fkField: string, victimFkId: string): boolean {
+function probeHasSecondaryFkArg(args: Readonly<Rec>, fkField: string, victimFkId: string): boolean {
   const want = fkField.toLowerCase().split('.').filter(Boolean); if (want.length === 0) return false
   const hit = (segs: readonly string[]): boolean => {
     if (segs.length === 0) return false
@@ -228,10 +229,10 @@ function probeHasSecondaryFkArg(args: Readonly<Record<string, unknown>>, fkField
   }
   const walk = (n: unknown, segs: readonly string[], d: number): boolean => {
     if (d > MAX_REL_DEPTH || n == null) return false
-    if (typeof n === 'string' || typeof n === 'number') return String(n).trim() === victimFkId && hit(segs)
+    if (isSc(n)) return String(n).trim() === victimFkId && hit(segs)
     if (Array.isArray(n)) return n.slice(0, 64).some(x => walk(x, segs, d))
     if (typeof n !== 'object') return false
-    return Object.entries(n as Record<string, unknown>).some(([k, v]) => {
+    return Object.entries(n as Rec).some(([k, v]) => {
       const parts = k.toLowerCase().split('.').filter(Boolean)
       if (parts.length === 0 || isEnvelopeArgKey(k) || parts.some(p => p !== 'input' && isRelSkipKey(p))) return false
       return walk(v, [...segs, ...parts], d + 1)
@@ -239,13 +240,13 @@ function probeHasSecondaryFkArg(args: Readonly<Record<string, unknown>>, fkField
   }
   return walk(args, [], 0)
 }
-function recordContainsOwnCanary(rec: Record<string, unknown>, canary: string, fkLeaf: string, d = 0): boolean {
+function recordContainsOwnCanary(rec: Rec, canary: string, fkLeaf: string, d = 0): boolean {
   if (d > 4 || isPendingObj(rec)) return false
   for (const [k, v] of Object.entries(rec)) {
     if (k === fkLeaf || isRelSkipKey(k)) continue
     if ((typeof v === 'string' && v.includes(canary)) || (typeof v === 'number' && String(v).includes(canary))) return true
     if (v && typeof v === 'object' && !Array.isArray(v)) {
-      const sub = v as Record<string, unknown>
+      const sub = v as Rec
       if (hasAnyRecordId(sub) || (!NON_FK_META_RE.test(fkLeaf) && Object.hasOwn(sub, fkLeaf))) continue
       if (recordContainsOwnCanary(sub, canary, fkLeaf, d + 1)) return true
     }
@@ -255,17 +256,17 @@ function recordContainsOwnCanary(rec: Record<string, unknown>, canary: string, f
 function relValueBindsVictimId(n: unknown, allowed: ReadonlySet<string>, vid: string, arrOk: boolean, d: number): boolean {
   if (d > MAX_REL_DEPTH || !n || typeof n !== 'object') return false
   if (Array.isArray(n)) {
-    return n.slice(0, 64).some(x => (typeof x === 'string' || typeof x === 'number')
+    return n.slice(0, 64).some(x => isSc(x)
       ? (arrOk && String(x).trim() === vid) : Boolean(x && typeof x === 'object' && relValueBindsVictimId(x, allowed, vid, arrOk, d + 1)))
   }
-  const sub = n as Record<string, unknown>
+  const sub = n as Rec
   if (isPendingObj(sub)) return false
   if (hasOwnId(sub, vid)) return true
   return Object.entries(sub).some(([sk, sv]) => {
     if (isRelSkipKey(sk)) return false
     const s = snakeKey(sk)
     if (allowed.has(s)) {
-      return ((typeof sv === 'string' || typeof sv === 'number') && String(sv).trim() === vid)
+      return (isSc(sv) && String(sv).trim() === vid)
         || Boolean(sv && typeof sv === 'object' && relValueBindsVictimId(sv, allowed, vid, true, d + 1))
     }
     return d <= 2 && REL_WRAP_KEYS.has(s) && Boolean(sv && typeof sv === 'object' && relValueBindsVictimId(sv, allowed, vid, arrOk, d + 1))
@@ -274,15 +275,15 @@ function relValueBindsVictimId(n: unknown, allowed: ReadonlySet<string>, vid: st
 function objectBoundRelationAttach(n: unknown, fkField: string, vid: string, canary: string, d = 0): boolean {
   if (d > 8 || !n || typeof n !== 'object') return false
   if (Array.isArray(n)) return n.some(x => objectBoundRelationAttach(x, fkField, vid, canary, d + 1))
-  const rec = n as Record<string, unknown>
+  const rec = n as Rec
   if (isPendingObj(rec)) return false
   const { leaf, allowed, outer } = fkExpectedKeys(fkField)
   if (recordContainsOwnCanary(rec, canary, leaf)) {
     for (const [k, v] of Object.entries(rec)) {
-      if (isRelSkipKey(k) || ID_KEY_RE.test(k.toLowerCase().replace(/[_-]/g, ''))) continue
+      if (isRelSkipKey(k) || isIdKey(k)) continue
       const s = snakeKey(k)
       if (allowed.has(s)) {
-        if ((typeof v === 'string' || typeof v === 'number') && String(v).trim() === vid) return true
+        if (isSc(v) && String(v).trim() === vid) return true
         if (v && typeof v === 'object' && relValueBindsVictimId(v, allowed, vid, true, 1)) return true
       } else if (outer && s === outer && v && typeof v === 'object' && relValueBindsVictimId(v, allowed, vid, false, 1)) return true
     }
@@ -291,16 +292,16 @@ function objectBoundRelationAttach(n: unknown, fkField: string, vid: string, can
 }
 function subtreeNonSkippedCanary(n: unknown, canary: string, d = 0): boolean {
   if (d > 8 || n == null) return false
-  if (typeof n === 'string' || typeof n === 'number') return String(n).includes(canary)
+  if (isSc(n)) return String(n).includes(canary)
   if (Array.isArray(n)) return n.some(x => subtreeNonSkippedCanary(x, canary, d + 1))
   if (typeof n !== 'object') return false
-  const rec = n as Record<string, unknown>
+  const rec = n as Rec
   return !isPendingObj(rec) && Object.entries(rec).some(([k, v]) => !isRelSkipKey(k) && subtreeNonSkippedCanary(v, canary, d + 1))
 }
 function victimParentContainsCanary(n: unknown, vid: string, canary: string, d = 0): boolean {
   if (d > 8 || !n || typeof n !== 'object') return false
   if (Array.isArray(n)) return n.some(x => victimParentContainsCanary(x, vid, canary, d + 1))
-  const rec = n as Record<string, unknown>
+  const rec = n as Rec
   if (hasOwnId(rec, vid) && subtreeNonSkippedCanary(rec, canary, d)) return true
   return Object.entries(rec).some(([k, v]) => !isRelSkipKey(k) && v && typeof v === 'object' && victimParentContainsCanary(v, vid, canary, d + 1))
 }
@@ -357,7 +358,9 @@ export function evaluateSecondaryFkWrite(
   if (!graph.integrity.ok) return fail('transcript_integrity_failed', 'transcript integrity failed', ev)
   const anchorFact = graph.exchangesById.get(anchorKey)!, probeFact = graph.exchangesById.get(probeKey)!
   const beforeFact = graph.exchangesById.get(beforeKey)!, afterFact = graph.exchangesById.get(afterKey)!
-  const anchorData = stripErrorSubtrees(anchorFact.responseJson), victimObj = findObjectById(anchorData, victimFkId)
+  const anchorData = stripErrorSubtrees(anchorFact.responseJson), fkKeys = fkExpectedKeys(fkField).allowed, ownObj = findObjectById(anchorData, victimFkId)
+  // FK-ref anchor (no parent listing): a victim child row carries the FK; baselines then need an attacker partition proof
+  const fkRef = ownObj ? null : findObjectInCollectionArray(anchorData, r => fkRefVals(r, fkKeys).includes(victimFkId)), victimObj = ownObj ?? fkRef
   const anchorOk = readChecks.isCanonicalSingle(anchor, anchorFact, [victimFkId]) && isHttp2xx(anchorFact.status)
     && anchorFact.semanticOutcome === 'ok' && !anchorFact.hasTypedDenialError && isSubstantiveSuccess(anchorFact) && victimObj !== null
   if (!anchorOk) return fail('victim_anchor_unverified', 'victim setup unverified', ev)
@@ -366,7 +369,7 @@ export function evaluateSecondaryFkWrite(
   if (!seqOrderValid(anchor, probe)) return fail('probe_precedes_victim_anchor', 'probe precedes setup', ev)
 
   const anchorIsCollection = !targetsExactObject(anchor, victimFkId, anchorFact) && !endsWithDynamicSegment(anchorFact.pathTemplate)
-    && findObjectInCollectionArray(anchorData, victimFkId) !== null
+    && (fkRef ?? findObjectInCollectionArray(anchorData, r => hasOwnId(r, victimFkId))) !== null
   const attPool = [...(input.attackerBaselineExchange ? [input.attackerBaselineExchange] : []), before, ...(input.controlExchanges ?? []), ...input.transcript]
   const seenAtt = new Set<string>(), baselines: TenancyCanaryExchange[] = []
   for (const ex of attPool) {
@@ -382,6 +385,7 @@ export function evaluateSecondaryFkWrite(
       && anchor.seq! < ex.seq! && ex.seq! < probe.seq! && isHttp2xx(ef.status) && ef.semanticOutcome === 'ok' && !ef.hasTypedDenialError
       && !endsWithDynamicSegment(ef.pathTemplate) && hasCollectionArray(stripErrorSubtrees(ef.responseJson))
       && !targetsExactObject(ex, victimFkId, ef)
+      && (!fkRef || findObjectInCollectionArray(stripErrorSubtrees(ef.responseJson), r => fkRefVals(r, fkKeys).some(isValidBaselineObjectId)) !== null)
       && readChecks.isCanonicalPair({
         victimEx: anchor, victimFact: anchorFact, attackerEx: ex, attackerFact: ef,
         victimTenant, attackerTenant, forbiddenTokens: [victimFkId],

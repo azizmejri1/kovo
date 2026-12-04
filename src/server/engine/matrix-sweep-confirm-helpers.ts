@@ -12,7 +12,7 @@ import type { DataAccessObligation, GraphqlSdlOperation } from '../discovery/aud
 import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
 import type { HostCanaryMintRecord, IntraTenantRolePremise, RoleDefiningEffectKind, TenancyCanaryExchange } from '../kernel/index.ts'
 import { decodeProtocolRequest, decodeProtocolResponse } from '../protocol/operation-ir.ts'
-import { extractBaselineObjectIds } from '../verify/inline/live-tenancy-baseline-helpers.ts'
+import { extractBaselineObjectIds, extractChildFkRefValues } from '../verify/inline/live-tenancy-baseline-helpers.ts'
 import { evaluateMatrixTenancyCorroboration, type MatrixTenancyCorroborationOutcome } from '../verify/inline/matrix-tenancy-corroborator.ts'
 import type { MatrixSweepAnomaly, MatrixSweepHttpRequest, MatrixSweepHttpResponse } from './matrix-sweep.ts'
 import { isTrpcPath, materializeMultiParamPath, normalizeSecondaryFkField } from './matrix-sweep-protocol-slots.ts'
@@ -347,7 +347,8 @@ export function collectObligationSecondaryFkTargets(params: {
 
 /**
  * Confirm a cross-tenant secondary-FK write strictly through `tenancy_canary` (`mode: 'secondary_fk_write'`):
- *   1. `victimOwner` empty-query parent-collection GET anchor (`victim_baseline_id` direct array element);
+ *   1. `victimOwner` empty-query parent-collection GET anchor (`victim_baseline_id` direct array element), else the victim's
+ *      own child listing whose direct rows carry `[fkField]: victimFkId` (FK-reference anchor; no parent route);
  *   2. `crossAttacker` empty-query same parent-collection GET baseline (lacks `victimFkId`);
  *   3. `crossAttacker` child-collection GET `beforeReadExchange` (lacks `mutationCanary` and `victimFkId`);
  *   4. `crossAttacker` mutating create `probeExchange` carrying both `[fkField]: victimFkId` and 128-bit `kovo_tc_*` `mutationCanary`;
@@ -407,6 +408,18 @@ export async function confirmSecondaryFkWriteTarget(params: {
     victimFkId = (target.preferredFkVal && ids.includes(target.preferredFkVal)) ? target.preferredFkVal : ids[0]!
     break
   }
+  // C5-P2 FK-reference anchor: with no parent listing (railforge: no GET /teams) the victim FK surfaces only as `fkField` on the
+  // victim's own child-listing rows; the attacker's same listing must lack it and show its own distinct FK (kernel-enforced).
+  const childList = isTrpc ? (/^(\/(?:api\/)?trpc\/[A-Za-z_$][\w$-]*)\./i.exec(cleanPath)?.[1] ?? '') + '.list' : cleanPath
+  let childRef = false
+  if (!anchorSent && childList.startsWith('/')) {
+    const sent = await rec.send({ origin: target.origin, method: 'GET', path: childList, headers: getHdrs, principalId: victimOwner.id })
+    const vals = sent && sent.ex.status >= 200 && sent.ex.status < 300 ? extractChildFkRefValues(sent.ex.responseJson, fkField) : []
+    if (sent && vals.length > 0) {
+      anchorSent = sent; parentPath = childList; childRef = true
+      victimFkId = target.preferredFkVal && vals.includes(target.preferredFkVal) ? target.preferredFkVal : vals[0]!
+    }
+  }
   if (!anchorSent || !victimFkId) return false
   rec.hostMintLedger.push({
     canary: victimFkId, ownerPersona: victimOwner.id, ownerTenant: victimOwner.tenant,
@@ -416,6 +429,7 @@ export async function confirmSecondaryFkWriteTarget(params: {
   const attBaseSent = await rec.send({ origin: target.origin, method: 'GET', path: parentPath, headers: getHdrs, principalId: crossAttacker.id })
   if (!attBaseSent || attBaseSent.ex.status < 200 || attBaseSent.ex.status >= 300) return false
   if (!hasAnyJsonArray(attBaseSent.ex.responseJson) || responseContainsId(attBaseSent.ex, victimFkId)) return false
+  if (childRef && extractChildFkRefValues(attBaseSent.ex.responseJson, fkField).length === 0) return false // no attacker partition proof
 
   const childCands: string[] = []
   const addChild = (p: string) => { if (p.startsWith('/') && !childCands.includes(p)) childCands.push(p) }
