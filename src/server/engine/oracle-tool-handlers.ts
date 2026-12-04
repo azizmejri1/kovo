@@ -5,8 +5,8 @@
  * Wires Kovo's existing host security oracles directly into the Option 7 investigator loop:
  *   - `mint_canary` / `check_canary`: host `CanaryBroker` -> OOB SSRF / webhook / PDF fetch verification
  *   - `browser_verify`: host `resolveScopedBrowserDriverForVerify` -> DOM execution (XSS/CSRF) & redirect oracles
- *   - `submit_verify_script`: bounded escape hatch for Tier-2 `ProofSynthesizer` `ctx.chain` scripts,
- *     strictly evaluated fail-closed through `runAgentScriptProof` (`HostFactLog` + `TerminalOracleRegistry`)
+ *   - `submit_verify_script`: plain 5-primitive reproducers (`ctx.http`/`browser`/`canary`/`race`/`oast`) run through
+ *     `runAgentScriptProof`; claim-less transcripts are adjudicated by `adjudicateScriptProofTranscript` (never `claims_missing`)
  *   - `code_graph`: run-scoped, zero-shell `CodeGraphPort` queries over the jailed repo root (`code-graph-tool.ts`)
  */
 import { createHash, randomUUID } from 'node:crypto'
@@ -20,10 +20,9 @@ import { BudgetExceededError } from '../runtime/llm/provider.ts'
 import type { WorkerBackend } from '../runtime/sandbox/worker-backend.ts'
 import type { ReplayProofReceiptRow } from '../storage/schema.ts'
 import type { AgentScriptProofRecord, Assignment, Run } from '../store.ts'
-import {
-  adjudicateTranscript, executeExperimentPlan,
-  type ExperimentPlan, type TranscriptAdjudicationOutcome,
-} from '../verify/adjudicator/transcript-adjudicator.ts'
+import { executeExperimentPlan, type ExperimentPlan, type MissingFactSlot, type TranscriptAdjudicationOutcome } from '../verify/adjudicator/transcript-adjudicator.ts'
+import { adjudicateScriptProofTranscript, scriptAdjudicationRejectCodes, type ScriptProofAdjudication } from '../verify/adjudicator/script-proof-adjudication.ts'
+import { withReproducerPrimitives } from '../verify/script/plain-reproducer-shim.ts'
 import type { CredentialProvenanceStore } from '../core/auth/credential-provenance.ts'
 import type { HostCanaryMintRecord, IntraTenantRolePremise } from '../verify/inline/live-tenancy-verifier.ts'
 import { agentProofAttribution, serializeCompositeProofReceiptRow } from '../verify/inline/exec-verify.ts'
@@ -128,10 +127,12 @@ export interface SubmitVerifyScriptOutcome {
   readonly stderrPreview?: string
   /** Concise SDK usage hint surfaced on preflight / claims_missing / script execution rejections. */
   readonly usageHint?: string
+  /** Transcript-adjudicated rejections only: typed missing evidence slots, fixed host recovery hint, adjudicator path. */
+  readonly missingFacts?: readonly MissingFactSlot[]; readonly recoveryHint?: string; readonly adjudicatorPath?: TranscriptAdjudicationOutcome['adjudicatorPath']
 }
 
 const SUBMIT_SCRIPT_USAGE_HINT =
-  'Export `export default async function (ctx) { ... }` using the 5 plain brokered primitives (`ctx.http`, `ctx.browser`, `ctx.canary`, `ctx.race`, `ctx.oast`, `ctx.deriveCredential`); the host adjudicates your transcript directly from HostFactLog.'
+  'Export `export default async function (ctx) { ... }` (no imports) using the 5 plain brokered primitives (`ctx.http`, `ctx.browser`, `ctx.canary`, `ctx.race`, `ctx.oast`, `ctx.deriveCredential`); zero claim DSL — the host adjudicates your transcript directly from HostFactLog.'
 
 /** Host-preflight rejections that never reach the kernel (fixed codes, never derived from script or reason text). */
 const SUBMIT_PREFLIGHT_REJECT_CODES = {
@@ -480,13 +481,17 @@ export function createV9LiveOracleHandlers(deps: {
         codes: V9VerifyRejectCodes,
         diag?: { readonly stderrPreview?: string; readonly usageHint?: string },
         extraDetail?: Record<string, unknown>,
+        adj?: ScriptProofAdjudication | null,
       ): SubmitVerifyScriptOutcome => {
         const reason = redact(rawReason, secrets).slice(0, 240)
-        emit(false, reason, false, codes, errorCode, null, extraDetail)
+        // Event detail gets enum values only (never hint prose); adjudicated transcripts never surface the legacy claim-DSL hint.
+        const missingFacts: MissingFactSlot[] = adj?.missingFact ? [adj.missingFact] : [], usageHint = adj ? (adj.recoveryHint ?? SUBMIT_SCRIPT_USAGE_HINT) : diag?.usageHint
+        emit(false, reason, false, codes, errorCode, null, { ...(extraDetail ?? {}), ...(adj ? { adjudicationTrigger: adj.trigger, adjudicatorPath: adj.adjudicatorPath, missingFacts } : {}) })
         return {
           confirmed: false, reason, ...(errorCode ? { errorCode } : {}), ...codes,
           ...(diag?.stderrPreview ? { stderrPreview: diag.stderrPreview } : {}),
-          ...(diag?.usageHint ? { usageHint: diag.usageHint } : {}),
+          ...(usageHint ? { usageHint } : {}),
+          ...(adj ? { missingFacts, adjudicatorPath: adj.adjudicatorPath, ...(adj.recoveryHint ? { recoveryHint: adj.recoveryHint } : {}) } : {}),
         }
       }
       const check = validateSynthesizedVerifyScript(args.script)
@@ -513,10 +518,12 @@ export function createV9LiveOracleHandlers(deps: {
       }
       scriptSubmissions += 1
       const title = (args.title ?? 'v11 plain brokered reproducer').trim().slice(0, 160)
+      // The staged worker SDK is `kovo_verify.ts`; bridge the plain 5-primitive names onto it (persisted verbatim so retest replays identically).
+      const executedScript = withReproducerPrimitives(trimmedScript)
       try {
         const custody = getOrCreatePrincipalCustodyStore(run.id, { persistDir: host.storage.directory })
         const proof = await runAgentScriptProof({
-          script: trimmedScript,
+          script: executedScript,
           runtime: 'ts',
           title,
           broker: host.broker,
@@ -535,37 +542,25 @@ export function createV9LiveOracleHandlers(deps: {
         let confirmed = Boolean(proof.verdict.confirmed && (comp || single))
         let rawReason = comp?.verification.reason ?? single?.verification.reason ?? proof.verdict.detail ?? proof.verdict.reason ?? 'kernel rejected script'
         let adjudicatedReceiptRow: ReplayProofReceiptRow | undefined
-        // Plain 5-primitive reproducers emit zero SDK claims -> adjudicate directly over HostFactLog!
-        if (!confirmed && proof.verdict.reason === 'claims_missing' && proof.hostTranscript && ((proof.hostTranscript.entries?.length ?? 0) > 0 || (proof.hostTranscript.oobEvents?.length ?? 0) > 0 || (proof.hostTranscript.browserTraces?.length ?? 0) > 0)) {
-          const adj = adjudicateTranscript({
-            hostTranscript: proof.hostTranscript,
-            runId: run.id,
-            personas: grant.personas,
-            ...(args.vulnClass ? { vulnClassHint: args.vulnClass } : {}),
-            ...(deps.hostMintLedger ? { hostMintLedger: deps.hostMintLedger } : {}),
-            ...(deps.hostRolePremises ? { hostRolePremises: deps.hostRolePremises } : {}),
-            credentialProvenance: deps.credentialProvenance ?? null,
-          })
-          if (adj.confirmed && adj.receiptRow) {
-            confirmed = true
-            rawReason = adj.reason
-            adjudicatedReceiptRow = adj.receiptRow
-          } else if (adj.reason) {
-            rawReason = adj.reason
-          }
-        }
+        // One authoritative seam: claim-less (plain 5-primitive) transcripts and single-boundary composite
+        // `edge_binding` rejections are judged by the HostTranscriptAdjudicator over the HMAC-signed host transcript.
+        const adj = confirmed ? null : adjudicateScriptProofTranscript({
+          proof, runId: run.id, personas: grant.personas ?? new Map(),
+          ...(args.vulnClass ? { vulnClassHint: args.vulnClass } : {}),
+          ...(deps.hostMintLedger ? { hostMintLedger: deps.hostMintLedger } : {}),
+          ...(deps.hostRolePremises ? { hostRolePremises: deps.hostRolePremises } : {}),
+          credentialProvenance: deps.credentialProvenance ?? null,
+        })
+        if (adj) rawReason = adj.reason
+        if (adj?.confirmed && adj.receiptRow) { confirmed = true; adjudicatedReceiptRow = adj.receiptRow }
         if (!confirmed) {
           rejectedScriptDigests.add(scriptLoopKey)
-          return reject(
-            null,
-            rawReason,
-            classifyV9VerifyRejection({ gap: 'v9_kernel_rejected', kernelReason: proof.verdict.reason, kernelRejectedBy: proof.verdict.rejectedBy }),
-            extractRedactedScriptDiagnostics(proof, secrets),
-          )
+          const codes = adj ? scriptAdjudicationRejectCodes(adj) : classifyV9VerifyRejection({ gap: 'v9_kernel_rejected', kernelReason: proof.verdict.reason, kernelRejectedBy: proof.verdict.rejectedBy })
+          return reject(null, rawReason, codes, extractRedactedScriptDiagnostics(proof, secrets), undefined, adj)
         }
         const reason = redact(rawReason, secrets).slice(0, 240)
         const persisted = persistConfirmedScriptProofFinding({
-          host, run, assignment, proof, script: trimmedScript,
+          host, run, assignment, proof, script: executedScript,
           ...(args.vulnClass ? { vulnClassHint: args.vulnClass } : {}),
           ...(adjudicatedReceiptRow ? { adjudicatedReceiptRow } : {}),
           reason, approvedOrigins, secrets,

@@ -1,4 +1,4 @@
-/** V10-W7 Cross-Tenant Secondary-FK Write Oracle helper (`tenancy-secondary-fk`) + shared pure helpers. */
+/** V10-W7 Cross-Tenant Secondary-FK Write Oracle (`tenancy-secondary-fk`) + shared pure helpers. */
 import type { ProtocolTransport } from '../../protocol/operation-ir.ts'
 import {
   hasPublicAccessVeto, hasReflectionInRequest, isAuthDenied, isHttp2xx, isHttpAuthDenied, isSubstantiveSuccess,
@@ -8,7 +8,7 @@ import type {
   TenancyCanaryEvidence, TenancyCanaryExchange, TenancyCanaryInput, TenancyCanaryMode, TenancyCanaryVerdict,
 } from './tenancy-canary.ts'
 import {
-  PUBLIC_TENANTS, boundedContains, buildOracleFactGraph, isAnonExchange, isNamedTenant,
+  PUBLIC_TENANTS, ambiguousTarget, boundedContains, buildOracleFactGraph, isAnonExchange, isNamedTenant,
   isShareOrGrantFact, normStr, oracleFactId, requestContainsLiteral, safeSerialize, sameConcreteTarget,
 } from './tenancy-visibility.ts'
 
@@ -118,7 +118,7 @@ function valueMatchesId(node: unknown, id: string, d = 0): boolean {
   return (Array.isArray(node) ? node : Object.values(node as Record<string, unknown>)).some(x => valueMatchesId(x, id, d + 1))
 }
 export function targetsExactObject(ex: TenancyCanaryExchange, id: string, fact?: FactExchange, strict = false): boolean {
-  if (strict && ex.path.includes('#')) return false
+  if (strict && ambiguousTarget(ex.path)) return false
   const [pathPart = '', qPart = ''] = (ex.path.split('#')[0] ?? '').split('?', 2)
   if (pathPart.split('/').includes(id)) return true
   if (qPart) {

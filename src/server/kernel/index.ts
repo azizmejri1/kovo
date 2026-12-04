@@ -22,6 +22,7 @@ import {
 import { hasAuthorityInTenant } from '../v8-oracle-hydrate.ts'
 import { evaluateClaims } from '../verify-claims.ts'
 import { classifyTerminalEffect } from './oracles/effect-typing.ts'
+import { evaluateFieldScopeRls } from './oracles/field-scope-rls.ts'
 import { evaluateIntraTenantRbac } from './oracles/intra-tenant-rbac.ts'
 import { evaluateScaCorroboratedCve } from './oracles/sca-corroborated-cve.ts'
 import { evaluateSignedUrlUploadPolicy } from './oracles/signed-url-upload-policy.ts'
@@ -41,6 +42,7 @@ import {
 export * from './spi.ts'
 export * from './fact-graph/index.ts'
 export * from './oracles/effect-typing.ts'
+export * from './oracles/field-scope-rls.ts'
 export * from './oracles/intra-tenant-rbac.ts'
 export * from './oracles/sca-corroborated-cve.ts'
 export * from './oracles/signed-url-upload-policy.ts'
@@ -66,6 +68,7 @@ export interface KernelVerdictBindings extends KernelVerdictCore {
   readonly evaluateXffRateLimitBypass: typeof evaluateXffRateLimitBypass
   readonly evaluateTenancyCanary: typeof evaluateTenancyCanary
   readonly evaluateIntraTenantRbac: typeof evaluateIntraTenantRbac
+  readonly evaluateFieldScopeRls: typeof evaluateFieldScopeRls
   readonly hasAuthorityInTenant: typeof hasAuthorityInTenant
 }
 
@@ -159,6 +162,8 @@ export function createKernel(opts: CreateKernelOptions = {}): BoundKernel {
       assertSynchronousVerdict(evaluateTenancyCanary(...args), 'kernel.evaluateTenancyCanary'),
     evaluateIntraTenantRbac: (...args: Parameters<typeof evaluateIntraTenantRbac>) =>
       assertSynchronousVerdict(evaluateIntraTenantRbac(...args), 'kernel.evaluateIntraTenantRbac'),
+    evaluateFieldScopeRls: (...args: Parameters<typeof evaluateFieldScopeRls>) =>
+      assertSynchronousVerdict(evaluateFieldScopeRls(...args), 'kernel.evaluateFieldScopeRls'),
     hasAuthorityInTenant: (...args: Parameters<typeof hasAuthorityInTenant>) => assertSynchronousVerdict(hasAuthorityInTenant(...args), 'kernel.hasAuthorityInTenant'),
     resolveTerminalOracle: (id: string): TerminalOracleDescriptor | null => catalog.descriptors.get(id) ?? null,
     listTerminalOracleClasses: (): readonly string[] => catalog.classes,

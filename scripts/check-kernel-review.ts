@@ -405,8 +405,28 @@ export function parseExpeditedOverrideTrailer(commitMessages: string): {
   return { valid: { operatorId, reason, raw }, malformed: null }
 }
 
-const POST_REVIEW_ALL_RE = /^\s*Post-review:[ \t]*(.*)$/gim
-const CLOSES_POST_REVIEW_ALL_RE = /^\s*Closes-post-review:[ \t]*(.*)$/gim
+const POST_REVIEW_LINE_RE = /^Post-review:[ \t]*(.*)$/i
+const CLOSES_POST_REVIEW_LINE_RE = /^Closes-post-review:[ \t]*(.*)$/i
+const GIT_TRAILER_LINE_RE = /^[A-Za-z0-9][A-Za-z0-9-]*:(?:[ \t]|$)/
+const GIT_TRAILER_CONTINUATION_RE = /^[ \t]+\S/
+
+/**
+ * Trailer lines of every git trailer paragraph in `commitMessages` (one message, or a range-wide `git log --format=%B`
+ * concatenation): a blank-line-separated paragraph counts only when EVERY line is an unindented `Token: value` trailer
+ * or an indented continuation, mirroring `git interpret-trailers`. Prose that merely mentions `Post-review:` /
+ * `Closes-post-review:` inside a body paragraph or bullet list is not a trailer. A stray trailer-shaped paragraph is
+ * still parsed (fail closed: its malformed `Post-review:` value is reported, never ignored).
+ */
+export function gitTrailerLines(commitMessages: string): string[] {
+  const out: string[] = []
+  for (const para of commitMessages.replace(/\r\n?/g, '\n').split(/\n[ \t]*\n/)) {
+    const lines = para.split('\n').filter(l => l.trim() !== '')
+    if (lines.length === 0 || !GIT_TRAILER_LINE_RE.test(lines[0]!)) continue
+    if (!lines.every(l => GIT_TRAILER_LINE_RE.test(l) || GIT_TRAILER_CONTINUATION_RE.test(l))) continue
+    out.push(...lines.filter(l => GIT_TRAILER_LINE_RE.test(l)))
+  }
+  return out
+}
 const REVIEW_ID_RE = /^[a-z0-9][a-z0-9._-]{2,63}$/
 const PLACEHOLDER_REVIEW_IDS = new Set([
   ...PLACEHOLDER_MODEL_IDS,
@@ -434,11 +454,16 @@ export function isConcreteReviewId(reviewId: string): boolean {
   return !/^(.)\1*$/.test(id)
 }
 
-/** Parses `Post-review: pending <review-id>` trailers; any other `Post-review:` value is malformed. */
+/**
+ * Parses `Post-review: pending <review-id>` git trailers (see `gitTrailerLines`); any other `Post-review:` trailer
+ * value is malformed. Prose mentions outside a trailer paragraph are ignored.
+ */
 export function parsePostReviewPendingTrailers(commitMessages: string): { pending: string[]; malformed: string[] } {
   const pending: string[] = []
   const malformed: string[] = []
-  for (const m of commitMessages.matchAll(POST_REVIEW_ALL_RE)) {
+  for (const line of gitTrailerLines(commitMessages)) {
+    const m = POST_REVIEW_LINE_RE.exec(line)
+    if (!m) continue
     const raw = (m[1] ?? '').trim()
     const parts = /^pending\s+(\S+)$/.exec(raw)
     if (parts && isConcreteReviewId(parts[1]!)) {
@@ -450,11 +475,13 @@ export function parsePostReviewPendingTrailers(commitMessages: string): { pendin
   return { pending, malformed }
 }
 
-/** Parses `Closes-post-review: <review-id>` trailers (one concrete ID per trailer). */
+/** Parses `Closes-post-review: <review-id>` git trailers (one concrete ID per trailer; prose mentions are ignored). */
 export function parseClosesPostReviewTrailers(commitMessages: string): { ids: string[]; malformed: string[] } {
   const ids: string[] = []
   const malformed: string[] = []
-  for (const m of commitMessages.matchAll(CLOSES_POST_REVIEW_ALL_RE)) {
+  for (const line of gitTrailerLines(commitMessages)) {
+    const m = CLOSES_POST_REVIEW_LINE_RE.exec(line)
+    if (!m) continue
     const raw = (m[1] ?? '').trim()
     if (isConcreteReviewId(raw)) {
       if (!ids.includes(raw)) ids.push(raw)

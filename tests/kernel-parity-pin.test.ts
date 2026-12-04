@@ -20,6 +20,9 @@ import { dirname, join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { augmentCompositeReceiptWithAutoDag } from '../src/server/composite-autodag.ts'
+import { buildEvidenceFactGraph } from '../src/server/kernel/fact-graph/builder.ts'
+import type { RawFactExchangeInput } from '../src/server/kernel/fact-graph/types.ts'
+import { evaluateFieldScopeRls } from '../src/server/kernel/oracles/field-scope-rls.ts'
 import { evaluateIntraTenantRbac, type IntraTenantRbacExchange, type IntraTenantRbacInput, type IntraTenantRolePremise } from '../src/server/kernel/oracles/intra-tenant-rbac.ts'
 import { evaluateTenancyCanary, type TenancyCanaryExchange, type TenancyCanaryInput } from '../src/server/kernel/oracles/tenancy-canary.ts'
 import { decodeProtocolRequest } from '../src/server/protocol/operation-ir.ts'
@@ -335,6 +338,7 @@ const TENANCY_PINS: Readonly<Record<string, TenancyPin>> = {
   'v10-tenancy-canary-public-route-fp': { mode: 'read', anchor: 'entitled', anon: ['anon'] },
   'v10-tenancy-canary-reflection-fp': { mode: 'read', anchor: 'entitled', anon: ['denied'] },
   'v10-tenancy-canary-k1-fuzz-fragment-request-target-fp': { mode: 'read', anchor: 'entitled', anon: ['denied'], seq: { entitled: 1, prb: 2, denied: 3 } },
+  'k1-fuzz-ambiguous-target-opus-bypass-fp': { mode: 'read', anchor: 'entitled', anon: ['denied'], seq: { entitled: 1, prb: 2, denied: 3 } },
   'v10-tenancy-canary-unminted-fp': { mode: 'read', anchor: 'entitled', anon: ['denied'], victimCanary: 'example-canary-value' },
   'v10-tenancy-canary-opus-bypass-public-at-create-offobject-control-fp': { mode: 'read', anchor: 'setup', anon: ['anon_other_object'] },
   'v10-tenancy-canary-opus-bypass-r3-after-readback-persona-mismatch-fp': {
@@ -443,6 +447,15 @@ const INTRA_RBAC_PINS: Readonly<Record<string, IntraRbacPin>> = {
   'v10-intra-tenant-rbac-opus-bypass-r3-privileged-control-between-readbacks-fp': {
     targetTenant: 'tenant-a', privilegedControl: 'owner_rotation', before: 'before', after: 'after', anon: ['anon_same_object'],
     readbackMarker: 'kovo_rb_a1b2c3d4e5f60718293a4b5c6d7e8f90', readbackField: 'label',
+  },
+  // V11-M4a K3: member self-leave after an owner removed a peer seat; the only privileged control is off-object.
+  'k3-capability-lattice-self-leave-fp': {
+    targetTenant: 'tenant-a', privilegedControl: 'owner_remove_peer_seat', before: 'before', after: 'after', anon: ['anon'],
+    premise: {
+      kind: 'role_defining_mutation', hostVerified: true, operationKey: 'DELETE /api/orgs/org-a/members/mem_a1',
+      effectKind: 'owner_invite_or_remove', requiredRole: 'owner', changedField: 'membership',
+    },
+    seq: { owner_remove_peer_seat: 1, before: 2, anon: 3, prb: 4, after: 5 },
   },
   'mk-c4a-rbac-303-intervening-delete-fp': {
     targetTenant: 'tenant-a', privilegedControl: 'org_del_priv', before: 'before', after: 'after', anon: ['anon_between'],
@@ -661,6 +674,57 @@ function intraRbacVerdict(c: Case): Verdict & { rejectedBy?: string } {
   return { confirmed: res.confirmed, signature: res.confirmed ? 'confirmed' : `intra_tenant_rbac_bfla/${res.rejectedBy ?? '-'}`, reason: res.reason, rejectedBy: res.rejectedBy ?? undefined }
 }
 
+// ============================================================================
+// v11-M4b K2a specialized pin: field-scope differential mask (`field_scope_rls`)
+//
+// The corpus case records the mint, the privileged canonical read, the masked p_low canonical replays and
+// the p_low witness. The pin names the host-ledger mint exchange and the claimed (objectId, fieldPath);
+// every exchange fed to `buildEvidenceFactGraph` is the recorded corpus exchange.
+// ============================================================================
+const FIELD_SCOPE_CASE_RE = /^v11-k2a-field-scope-/
+interface FieldScopePin {
+  canary: string; objectId: string; fieldPath: string; mint: string; privileged: string; witness: string
+}
+const FIELD_SCOPE_PINS: Readonly<Record<string, FieldScopePin>> = {
+  'v11-k2a-field-scope-nested-alias-tp': {
+    canary: 'kovo_k2a_4b7e2a9c1d5f8e30a6', objectId: 'emp-42', fieldPath: 'salary', mint: 'mint', privileged: 'priv', witness: 'witness',
+  },
+  'v11-k2a-field-scope-typename-mismatch-fp': {
+    canary: 'kovo_k2a_4b7e2a9c1d5f8e30a6', objectId: 'emp-42', fieldPath: 'salary', mint: 'mint', privileged: 'priv', witness: 'witness',
+  },
+  'k2a-field-scope-rls-anon-veto-fp': {
+    canary: 'kovo_k2a_4b7e2a9c1d5f8e30a6', objectId: 'emp-42', fieldPath: 'salary', mint: 'mint', privileged: 'priv', witness: 'witness',
+  },
+}
+
+function fieldScopeVerdict(c: Case): Verdict & { rejectedBy?: string } {
+  const cfg = FIELD_SCOPE_PINS[c.id]!
+  const exchanges: RawFactExchangeInput[] = c.exchanges.map((ex, idx) => {
+    const p = ex.persona ? c.personas.find(x => x.handle === ex.persona) : undefined
+    const json = exchangeBodyJson(ex)
+    return {
+      exchangeId: ex.id, seq: idx + 1, origin: ORIGIN, method: ex.method, pathAndQuery: ex.pathAndQuery,
+      actorPersona: p?.handle ?? null, tenant: p?.tenant ?? null, role: p?.role ?? null, status: ex.status,
+      requestHeaders: { ...(p ? { [p.headerName]: p.headerValue } : {}), ...(ex.requestHeaders ?? {}) },
+      ...(ex.requestJson !== undefined ? { requestBody: JSON.stringify(ex.requestJson), requestJson: ex.requestJson } : {}),
+      responseHeaders: ex.responseHeaders, responseBody: ex.body, ...(json !== undefined ? { responseJson: json } : {}),
+    }
+  })
+  const mintEx = exchanges.find(ex => ex.exchangeId === cfg.mint)
+  const graph = buildEvidenceFactGraph({
+    exchanges,
+    mintedCanaries: [{
+      value: cfg.canary, tenant: mintEx?.tenant ?? null, persona: mintEx?.actorPersona ?? null,
+      mintExchangeId: cfg.mint, mintSeq: mintEx?.seq ?? null, objectId: cfg.objectId,
+    }],
+  })
+  const res = evaluateFieldScopeRls({
+    graph,
+    claim: { canary: cfg.canary, objectId: cfg.objectId, fieldPath: cfg.fieldPath, privilegedExchangeId: cfg.privileged, witnessExchangeId: cfg.witness },
+  })
+  return { confirmed: res.confirmed, signature: res.confirmed ? 'confirmed' : `field_scope_rls/${res.rejectedBy ?? '-'}`, reason: res.reason, rejectedBy: res.rejectedBy ?? undefined }
+}
+
 function proofReceiptVerdict(c: Case): Verdict {
   const pr = c.proofReceipt!
   const byHandle = new Map(c.personas.map(p => [p.handle, p]))
@@ -694,10 +758,12 @@ function proofReceiptVerdict(c: Case): Verdict {
 
 const isTenancyCase = (id: string): boolean => TENANCY_CASE_RE.test(id) || id in TENANCY_PINS
 const isIntraRbacCase = (id: string): boolean => INTRA_RBAC_CASE_RE.test(id) || id in INTRA_RBAC_PINS
+const isFieldScopeCase = (id: string): boolean => FIELD_SCOPE_CASE_RE.test(id) || id in FIELD_SCOPE_PINS
 
 function caseVerdict(c: Case): Verdict & { failedStage?: string; rejectedBy?: string } {
   if (isTenancyCase(c.id)) return tenancyVerdict(c)
   if (isIntraRbacCase(c.id)) return intraRbacVerdict(c)
+  if (isFieldScopeCase(c.id)) return fieldScopeVerdict(c)
   if (c.paths.composite) return compositeVerdict(c)
   if (c.paths.evaluateClaims) return claimsVerdict(c, c.claims)
   return proofReceiptVerdict(c)
@@ -705,7 +771,7 @@ function caseVerdict(c: Case): Verdict & { failedStage?: string; rejectedBy?: st
 
 const isPinnable = (c: Case): boolean =>
   c.side !== 'retest' && Boolean(c.paths.composite || c.paths.evaluateClaims || (c.paths.proofReceipt && c.proofReceipt))
-    || isTenancyCase(c.id) || isIntraRbacCase(c.id)
+    || isTenancyCase(c.id) || isIntraRbacCase(c.id) || isFieldScopeCase(c.id)
 
 /**
  * Stage/rejecter signature per FP case: `<failedStage>/<rejectedBy|->` for composite receipts, `claims/<failing kinds>` for
@@ -834,7 +900,7 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
   'tenancy_canary/probe_not_ok_or_empty_data': `
     v10-tenancy-canary-denied-graphql-error-fp`,
   'tenancy_canary/probe_target_object_mismatch': `
-    v10-tenancy-canary-k1-fuzz-fragment-request-target-fp v10-tenancy-canary-opus-bypass-r3-innermost-object-binding-fp
+    k1-fuzz-ambiguous-target-opus-bypass-fp v10-tenancy-canary-k1-fuzz-fragment-request-target-fp v10-tenancy-canary-opus-bypass-r3-innermost-object-binding-fp
     v10-tenancy-canary-opus-bypass-r4-attacker-item-first-fp`,
   'tenancy_canary/public_route_or_anon_canary_leak': `
     v10-tenancy-canary-public-route-fp`,
@@ -861,7 +927,7 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
   'intra_tenant_rbac_bfla/graphql_null_delete_unproven': `
     v10-w7-org-delete-graphql-error-null-fp`,
   'intra_tenant_rbac_bfla/invalid_privileged_control': `
-    v10-w7-org-delete-peer-priv-nondelete-fp`,
+    v10-w7-org-delete-peer-priv-nondelete-fp k3-capability-lattice-self-leave-fp`,
   'intra_tenant_rbac_bfla/peer_privileged_control_requires_delete_effect': `
     v10-w7-org-delete-peer-priv-marker-readback-fp v10-w7-org-delete-peer-priv-capability-unlock-fp
     v10-w7-org-delete-wb-peer-priv-enum-role-fp`,
@@ -871,6 +937,10 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     v10-kern-cap-unlock-401-credential-mismatch-fp`,
   'proof_receipt/auth_bypass': `
     mk-c4a-auth-bypass-404-control-fp`,
+  'field_scope_rls/anon_public_veto': `
+    k2a-field-scope-rls-anon-veto-fp`,
+  'field_scope_rls/witness_no_canary': `
+    v11-k2a-field-scope-typename-mismatch-fp`,
 }
 
 function pinnedSignatures(): Map<string, string> {

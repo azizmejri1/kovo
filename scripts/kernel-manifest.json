@@ -25,6 +25,7 @@
     "src/server/kernel/invariants/victim-setup-idor.ts",
     "src/server/kernel/oracles/anti-abuse-parity.ts",
     "src/server/kernel/oracles/effect-typing.ts",
+    "src/server/kernel/oracles/field-scope-rls.ts",
     "src/server/kernel/oracles/intra-tenant-rbac-helpers.ts",
     "src/server/kernel/oracles/intra-tenant-rbac.ts",
     "src/server/kernel/oracles/sca-corroborated-cve.ts",
@@ -38,6 +39,7 @@
     "src/server/kernel/receipts/script-replay.ts",
     "src/server/kernel/spi.ts",
     "src/server/kernel/support/boolean-pair.ts",
+    "src/server/kernel/support/capability-lattice.ts",
     "src/server/kernel/support/conversion-guards.ts",
     "src/server/kernel/support/signed-url-exchange.ts",
     "src/server/kernel/support/signed-url-mint.ts",
@@ -190,6 +192,7 @@
         "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
         "src/server/kernel/floor/recipe-verdicts.ts::assessHttpChainProofStrength",
         "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict",
+        "src/server/kernel/oracles/field-scope-rls.ts::evaluateFieldScopeRls",
         "src/server/kernel/oracles/intra-tenant-rbac.ts::evaluateIntraTenantRbac",
         "src/server/kernel/oracles/tenancy-canary.ts::evaluateTenancyCanary",
         "src/server/kernel/receipts/composite-host.ts::resolveAgentProofPersistenceGate",
@@ -258,6 +261,7 @@
       "reachableFrom": [
         "src/server/kernel/fact-graph/index.ts::re-export",
         "src/server/kernel/oracles/effect-typing.ts::re-export",
+        "src/server/kernel/oracles/field-scope-rls.ts::re-export",
         "src/server/kernel/oracles/intra-tenant-rbac.ts::re-export",
         "src/server/kernel/oracles/sca-corroborated-cve.ts::re-export",
         "src/server/kernel/oracles/signed-url-upload-policy.ts::re-export",
@@ -350,12 +354,27 @@
       ]
     },
     {
+      "file": "src/server/kernel/oracles/field-scope-rls.ts",
+      "reasons": [
+        "call_graph_reachable",
+        "confirmation_entrypoint"
+      ],
+      "matchedExports": [
+        "evaluateFieldScopeRls"
+      ],
+      "reachableFrom": []
+    },
+    {
       "file": "src/server/kernel/oracles/intra-tenant-rbac-helpers.ts",
       "reasons": [
-        "call_graph_reachable"
+        "call_graph_reachable",
+        "export_signature"
       ],
-      "matchedExports": [],
+      "matchedExports": [
+        "assessCapabilityDominance"
+      ],
       "reachableFrom": [
+        "src/server/kernel/oracles/field-scope-rls.ts::evaluateFieldScopeRls",
         "src/server/kernel/oracles/intra-tenant-rbac.ts::evaluateIntraTenantRbac"
       ]
     },
@@ -418,6 +437,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
+        "src/server/kernel/oracles/field-scope-rls.ts::evaluateFieldScopeRls",
         "src/server/kernel/oracles/intra-tenant-rbac.ts::evaluateIntraTenantRbac",
         "src/server/kernel/oracles/tenancy-canary.ts::evaluateTenancyCanary"
       ]
@@ -488,6 +508,16 @@
       "matchedExports": [
         "mintHostBooleanPair",
         "verifyBooleanArmBaseParity"
+      ],
+      "reachableFrom": []
+    },
+    {
+      "file": "src/server/kernel/support/capability-lattice.ts",
+      "reasons": [
+        "export_signature"
+      ],
+      "matchedExports": [
+        "assessCapabilityDominance"
       ],
       "reachableFrom": []
     },

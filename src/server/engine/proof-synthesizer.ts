@@ -41,6 +41,9 @@ export interface ProofSynthesisSubmitVerdict {
   readonly rejectedBy?: string
   readonly stderrPreview?: string
   readonly usageHint?: string
+  /** Typed evidence slots the HostTranscriptAdjudicator still needs (transcript-adjudicated rejections). */
+  readonly missingFacts?: readonly string[]
+  readonly recoveryHint?: string
 }
 
 export interface ProofSynthesisInput {
@@ -85,8 +88,8 @@ export const PROOF_SYNTHESIZER_SYSTEM_PROMPT = [
   'Available tools ONLY: `submit_verify_script` and `complete`. Do not call any other tool.',
   '',
   '## 5-Primitive Plain Brokered Reproducer (`worker/kovo_verify/reproducer.ts`) — ZERO Claim DSL Required',
-  'The host `HostTranscriptAdjudicator` reads the HMAC-signed `HostFactLog` and adjudicates your transcript directly through the pure confirmation kernel — do NOT waste turns on claim-SDK ceremony.',
-  '- Entrypoint: `export default async function (ctx) { ... return { title, severity, vulnClass } }`',
+  'The host `HostTranscriptAdjudicator` reads the HMAC-signed `HostFactLog` and adjudicates your transcript directly through the pure confirmation kernel — do NOT waste turns on claim-SDK ceremony (`ctx.chain`, `ctx.prove_*`, `ctx.expect.*`, `claims[]`).',
+  '- Entrypoint: `export default async function (ctx) { ... return { title, severity, vulnClass } }` — no imports; `ctx` is injected. Do not throw on an unexpected status: just send the arms and return.',
   '- Context fields: `ctx.targetOrigin` (primary origin string), `ctx.targetOrigins` (approved origins array).',
   '- `await ctx.http(url, { method, as, headers, body, json, arm, credential })` — brokered HTTP/GraphQL/tRPC/Next-Action/JSON-RPC/form exchange.',
   '- `await ctx.browser(url, { as, waitForSelector })` — brokered headless browser witness for DOM/Stored XSS.',
@@ -117,6 +120,7 @@ export const PROOF_SYNTHESIZER_SYSTEM_PROMPT = [
   '',
   '## Rules',
   '- Satisfy every missingEvidence / kernel rejection reason explicitly (clean denied control before mutation, real authenticated cross-persona differential, persisted readback, or OOB/browser witness).',
+  '- A rejection lists typed `missingFacts` (e.g. `privileged_control`, `anon_denied_control`, `before_after_readback`) plus a `recoveryHint`: add exactly those arms and resubmit.',
   '- Never fabricate responses or bypass broker/kernel APIs; the host executes your reproducer fail-closed through HostFactLog and HostTranscriptAdjudicator.',
   '- Submit your reproducer via `submit_verify_script`, or call `complete` with a concise refutation summary if the lead is genuinely not reproducible.',
 ].join('\n')
@@ -344,6 +348,7 @@ const REPAIRABLE_STAGES: ReadonlySet<string> = new Set([
   'syntax_error',
   'receipt_unbuildable',
   'composite_stage_rejected',
+  'transcript_adjudication_rejected',
 ])
 
 const REPAIRABLE_REJECTORS: ReadonlySet<string> = new Set([
@@ -354,6 +359,7 @@ const REPAIRABLE_REJECTORS: ReadonlySet<string> = new Set([
   'preflight',
   'receipt',
   'composite_receipt',
+  'host_transcript_adjudicator',
 ])
 
 function isRepairableScriptRejection(verdict: ProofSynthesisSubmitVerdict): boolean {
@@ -361,7 +367,7 @@ function isRepairableScriptRejection(verdict: ProofSynthesisSubmitVerdict): bool
   if (verdict.errorCode === 'INVALID_VERIFY_SCRIPT' || verdict.errorCode === 'VERIFY_SCRIPT_ERROR') return true
   if (verdict.failedStage && (REPAIRABLE_STAGES.has(verdict.failedStage) || verdict.failedStage.startsWith('script_') || verdict.failedStage.startsWith('preflight'))) return true
   if (verdict.rejectedBy && REPAIRABLE_REJECTORS.has(verdict.rejectedBy)) return true
-  if (verdict.stderrPreview || verdict.usageHint) return true
+  if (verdict.stderrPreview || verdict.usageHint || (verdict.missingFacts?.length ?? 0) > 0) return true
   return /claims_missing|sdk_preflight|syntax|typeerror|referenceerror|chainbuilder|non-empty|missing|control|readback|receipt/i.test(verdict.reason)
 }
 
@@ -372,6 +378,7 @@ function buildRepairFeedbackMessage(feedback: {
   readonly rejectedBy?: string
   readonly stderrPreview?: string
   readonly usageHint?: string
+  readonly missingFacts?: readonly string[]
 }): string {
   const lines = [
     `Turn ${feedback.turn} \`submit_verify_script\` failed; fix the script in this final repair turn.`,
@@ -382,6 +389,9 @@ function buildRepairFeedbackMessage(feedback: {
   }
   if (feedback.stderrPreview && feedback.stderrPreview.trim().length > 0) {
     lines.push('- Redacted stderrPreview:', '```', feedback.stderrPreview.trim().slice(0, 400), '```')
+  }
+  if (feedback.missingFacts && feedback.missingFacts.length > 0) {
+    lines.push(`- Adjudicator missingFacts: ${feedback.missingFacts.slice(0, 4).join(', ')}`)
   }
   if (feedback.usageHint && feedback.usageHint.trim().length > 0) {
     lines.push(`- SDK usageHint: ${feedback.usageHint.trim().slice(0, 320)}`)
@@ -513,6 +523,7 @@ export async function escalateStuckLead(input: ProofSynthesisInput): Promise<Pro
             ...(verdict.rejectedBy ? { rejectedBy: verdict.rejectedBy } : {}),
             ...(verdict.stderrPreview ? { stderrPreview: verdict.stderrPreview } : {}),
             ...(verdict.usageHint ? { usageHint: verdict.usageHint } : {}),
+            ...(verdict.missingFacts?.length ? { missingFacts: verdict.missingFacts } : {}),
           }),
         },
       )

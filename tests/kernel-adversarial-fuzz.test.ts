@@ -387,3 +387,27 @@ test('kernel adversarial fuzz generator is deterministic for a fixed seed', () =
   const b = Array.from({ length: 50 }, ((rng: Rng) => () => generateCase(rng))(mulberry32(SEED)))
   assert.deepEqual(a.map(r => [r.family, r.mutations, r.shape, r.fp.rejectedBy]), b.map(r => [r.family, r.mutations, r.shape, r.fp.rejectedBy]))
 })
+
+test('k1-fuzz-ambiguous-target R3-05 review: post-query fragments and dot segments never bind the victim object (live adapter)', () => {
+  const withTarget = (target: string): LiveTenancyVerificationOutcome => {
+    const x = REST_READ.base()
+    for (const id of ['r2', 'r3']) byId(x, id).pathAndQuery = target
+    return REST_READ.run(x)
+  }
+  // Clean twins: origin-form path- and query-bound targets (an encoded `%23` inside a query value is not a fragment).
+  for (const tp of ['/api/leaky/items/1001', '/api/leaky/items?id=1001', '/api/leaky/items/1001?view=full&ref=%23x']) {
+    const v = withTarget(tp)
+    assert.equal(v.confirmed, true, `clean twin ${tp} must confirm: ${v.rejectedBy} ${v.reason}`)
+  }
+  // A `#` after the query used to be erased by `parsePathAndQuery` before the kernel's strict binding saw it; RFC 3986
+  // dot segments (literal or %2e-encoded, any separator) route the server away from the bound id segment.
+  const fps = [
+    '/api/leaky/items?id=1001#ref', '/api/leaky/items/1001?view=full#ref', '/api/leaky/items/1001?#',
+    '/api/leaky/items/1001/..', '/api/leaky/items/1001/%2e%2e', '/api/leaky/items/1001/.%2E/', '/api/leaky/items/1001/./',
+    '/api/leaky/items/1001/..;x=1', '/api/leaky/items/1001%2f..', '/api/leaky/items/1001\\..', '/api/leaky/items/1001/..?id=1001',
+  ]
+  for (const fp of fps) {
+    const v = withTarget(fp)
+    assert.equal(v.confirmed, false, `ambiguous target ${fp} must not confirm`)
+  }
+})

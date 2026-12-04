@@ -7,6 +7,10 @@ import type { FactExchange } from '../fact-graph/types.ts'
 import type { IntraTenantRbacExchange } from './intra-tenant-rbac.ts'
 import { boundedContains, isAnonExchange, normStr, stableJson } from './tenancy-visibility.ts'
 
+/** V11-M4a K3: observed capability-lattice dominance core (zero lexical role names), surfaced on the RBAC helper seam. */
+export { assessCapabilityDominance, buildCapabilityLattice, evaluateSuperiorTargetMutation } from '../support/capability-lattice.ts'
+export type { CapabilityFact, CapabilityLattice, SuperiorTargetMutationInput } from '../support/capability-lattice.ts'
+
 export const ROLE_RANK: Readonly<Record<string, number>> = Object.freeze({
   guest: 0, readonly: 0, viewer: 0, member: 1, user: 1, editor: 2, manager: 2, billing: 2, admin: 3, owner: 4, superadmin: 5,
 })
