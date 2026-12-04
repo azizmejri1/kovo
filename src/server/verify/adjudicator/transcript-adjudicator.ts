@@ -361,23 +361,19 @@ export function buildFactLogFromRecordedExchanges(
 
 function receiptRowFromSingleHop(receipt: ProofReceipt, res: TerminalOracleResult): ReplayProofReceiptRow | undefined {
   if (!res.singleHop) return undefined
+  const s = res.singleHop
   return {
-    receipt: {
-      vulnClass: receipt.vulnClass,
-      target: receipt.target,
-      exchangeIds: [...receipt.exchangeIds],
-      oobEventIds: [...receipt.oobEventIds],
-      browserTraceIds: [...receipt.browserTraceIds],
-      claimedDelta: receipt.claimedDelta,
-    },
-    verification: {
-      confirmed: res.singleHop.confirmed,
-      vulnClass: res.singleHop.vulnClass,
-      rule: res.singleHop.rule,
-      reason: res.singleHop.reason,
-      observed: res.singleHop.observed,
-      expected: res.singleHop.expected,
-    },
+    receipt: { vulnClass: receipt.vulnClass, target: receipt.target, exchangeIds: [...receipt.exchangeIds], oobEventIds: [...receipt.oobEventIds], browserTraceIds: [...receipt.browserTraceIds], claimedDelta: receipt.claimedDelta },
+    verification: { confirmed: s.confirmed, vulnClass: s.vulnClass, rule: s.rule, reason: s.reason, observed: s.observed, expected: s.expected },
+  }
+}
+
+function receiptRowFromRaceState(vulnClass: string, anchor: HostExchangeFact | undefined, origin: string, exchangeIds: readonly string[], res: TerminalOracleResult, raceActionCount: number): ReplayProofReceiptRow | undefined {
+  if (!res.confirmed || !anchor) return undefined
+  const observed = res.v8Decision?.subRule ? `${res.v8Decision.subRule}: ${res.reason}` : res.reason
+  return {
+    receipt: { vulnClass, target: { origin, method: anchor.method, pathAndQuery: anchor.pathAndQuery }, exchangeIds: [...exchangeIds], oobEventIds: [], browserTraceIds: [], claimedDelta: `Host-adjudicated ${vulnClass} conservation violation (${res.reason}) across ${raceActionCount} action exchange(s).` },
+    verification: { confirmed: res.confirmed, vulnClass, rule: res.familyOrRule || 'economic_conservation', reason: res.reason, observed, expected: 'conserved balance/quantity invariant holds across concurrent or repeated state mutations' },
   }
 }
 
@@ -480,35 +476,20 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
     }
     const targetOracle: LiveTenancyOracleId = bugClass === 'authz_tenancy' ? 'tenancy_canary' : 'intra_tenant_rbac_bfla'
     const out = evaluateLiveTenancyOrRbac({
-      oracle: targetOracle,
-      ...(input.mode ? { mode: input.mode } : {}),
-      recordedExchanges: exchanges,
-      personas,
-      ...(terminalExchangeId ? { terminalExchangeId } : {}),
-      ...(input.ownerExchangeId ? { ownerExchangeId: input.ownerExchangeId } : {}),
+      oracle: targetOracle, ...(input.mode ? { mode: input.mode } : {}), recordedExchanges: exchanges, personas,
+      ...(terminalExchangeId ? { terminalExchangeId } : {}), ...(input.ownerExchangeId ? { ownerExchangeId: input.ownerExchangeId } : {}),
       ...(input.controlExchangeId ? { controlExchangeId: input.controlExchangeId } : {}),
-      ...(input.hostMintLedger ? { hostMintLedger: input.hostMintLedger } : {}),
-      ...(input.hostRolePremises ? { hostRolePremises: input.hostRolePremises } : {}),
+      ...(input.hostMintLedger ? { hostMintLedger: input.hostMintLedger } : {}), ...(input.hostRolePremises ? { hostRolePremises: input.hostRolePremises } : {}),
     })
     const tenancyMode = typeof out.evidence.mode === 'string' ? out.evidence.mode : (input.mode ?? null)
     const isWriteOrDelete = tenancyMode === 'write' || tenancyMode === 'delete' || (!tenancyMode && decodedTerm !== null && !decodedTerm.isReadOperation)
     const slot = out.confirmed ? null : classifyMissingFactSlot(out.oracleId, out.rejectedBy, out.reason, { isWriteOrDelete, mode: tenancyMode }), isSecFk = tenancyMode === 'secondary_fk_write' || SECONDARY_FK_HINT_RE.test(norm(input.vulnClassHint))
     const missingFact: MissingFactSlot | null = !out.confirmed && isSecFk && (slot === null || slot === 'victim_seed' || slot === 'victim_anchor') ? 'secondary_fk_premise' : slot // secondary-FK writes never carry a victim_seed: name the FK-ownership + attacker_mutation premise
     return {
-      confirmed: out.confirmed,
-      adjudicatorPath: out.oracleId,
-      oracleId: out.oracleId,
-      vulnClass: out.vulnClass,
-      transport,
-      operationKey: out.operationKey ?? operationKey,
-      reason: out.reason,
-      rejectedBy: out.rejectedBy,
-      missingFact,
+      confirmed: out.confirmed, adjudicatorPath: out.oracleId, oracleId: out.oracleId, vulnClass: out.vulnClass, transport,
+      operationKey: out.operationKey ?? operationKey, reason: out.reason, rejectedBy: out.rejectedBy, missingFact,
       ...(missingFact ? { recoveryHint: describeMissingFactRecovery(missingFact) } : {}),
-      exchangeIds: out.exchangeIds,
-      oobEventIds: [],
-      browserTraceIds: [],
-      ...(out.receiptRow ? { receiptRow: out.receiptRow } : {}),
+      exchangeIds: out.exchangeIds, oobEventIds: [], browserTraceIds: [], ...(out.receiptRow ? { receiptRow: out.receiptRow } : {}),
       evidence: { ...out.evidence, adjudicator: 'host_transcript_adjudicator' },
     }
   }
@@ -605,13 +586,17 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
     }
     const res = kernel.evaluateTerminalOracle(factLog, { kind: 'v8_family', family: 'economic_conservation', rawInput }, policy)
     const missingFact = res.confirmed ? null : 'economic_conservation_readback'
+    const vulnClass = input.vulnClassHint?.trim() || 'economic_conservation'
+    const exchangeIds = [...new Set([baseline?.exchangeId, ...actions.map(a => a.exchangeId), finalRb?.exchangeId].filter((x): x is string => Boolean(x)))]
+    const anchor = actions[actions.length - 1] ?? finalRb ?? baseline ?? termFact
+    const row = receiptRowFromRaceState(vulnClass, anchor, originOf(anchor) || originOf(finalRb) || originOf(baseline) || originOf(termFact), exchangeIds, res, actions.length)
     return {
       confirmed: res.confirmed, adjudicatorPath: 'v8_family_kernel', oracleId: 'economic_conservation',
-      vulnClass: input.vulnClassHint?.trim() || 'economic_conservation', transport, operationKey,
+      vulnClass, transport, operationKey,
       reason: res.reason, rejectedBy: res.confirmed ? null : 'economic_conservation', missingFact,
       ...(missingFact ? { recoveryHint: describeMissingFactRecovery(missingFact) } : {}),
-      exchangeIds: [...new Set([baseline?.exchangeId, ...actions.map(a => a.exchangeId), finalRb?.exchangeId].filter((x): x is string => Boolean(x)))],
-      oobEventIds: [], browserTraceIds: [],
+      exchangeIds, oobEventIds: [], browserTraceIds: [],
+      ...(row ? { receiptRow: row } : {}),
       evidence: { adjudicator: 'host_transcript_adjudicator', raceActionCount: actions.length },
     }
   }
