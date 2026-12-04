@@ -45,11 +45,67 @@ export function isValidBaselineId(token: unknown): token is string {
   return /\d/.test(trimmed) || (trimmed.length >= 12 && distinctChars >= 6)
 }
 
-/** Extract unique valid baseline object IDs from a JSON object or collection array. */
-export function extractBaselineObjectIds(node: unknown, limit = 16): string[] {
-  const out: string[] = [], seen = new Set<string>()
+/**
+ * OOM ceiling on IDs / JSON nodes one baseline walk retains (far above any real listing page). It replaces the former
+ * 16-ID truncation: a baseline anchor at row 17+ of a listing is just as valid as row 1, so membership checks
+ * (`.includes(canary)`) must see the whole parsed response, not its first page.
+ */
+export const MAX_BASELINE_ID_SCAN = 4096
+export const MAX_JSON_WALK_NODES = 50_000
+
+/**
+ * Visited-set BFS over a parsed JSON value: every object/array node is visited at most once (cycle-safe even for
+ * host-built object graphs), depth-bounded, and governed by an OOM node budget instead of a flat iteration cap.
+ * `visit` returns `true` to stop early. Returns how many nodes were visited and whether the node budget ran out.
+ */
+export function walkJsonBfs(root: unknown, visit: (node: object, depth: number) => boolean | void, opts: { readonly maxDepth?: number; readonly maxNodes?: number } = {}): { visited: number; exhausted: boolean } {
+  const maxDepth = opts.maxDepth ?? 8, maxNodes = opts.maxNodes ?? MAX_JSON_WALK_NODES
+  if (!root || typeof root !== 'object') return { visited: 0, exhausted: false }
+  const seen = new WeakSet<object>(), queue: Array<[object, number]> = [[root, 0]]
+  seen.add(root)
+  let visited = 0
+  for (let head = 0; head < queue.length; head += 1) {
+    if (visited >= maxNodes) return { visited, exhausted: true }
+    const [node, depth] = queue[head]!
+    visited += 1
+    if (visit(node, depth) === true) return { visited, exhausted: false }
+    if (depth >= maxDepth) continue
+    const children = Array.isArray(node) ? node : Object.values(node as Record<string, unknown>)
+    for (const child of children) if (child && typeof child === 'object' && !seen.has(child)) { seen.add(child); queue.push([child, depth + 1]) }
+  }
+  return { visited, exhausted: false }
+}
+
+/** Structural tokens never naming an entity type (protocol scaffolding, CRUD verbs) — not a domain-noun list. */
+const NON_ENTITY_TOKENS: ReadonlySet<string> = new Set(['api', 'rest', 'v1', 'v2', 'v3', 'v4', 'trpc', 'graphql', 'rpc', 'input', 'json', 'get', 'find', 'list', 'all', 'by', 'byid', 'id', 'ids', 'query', 'search', 'read', 'fetch', 'show', 'view', 'create', 'update', 'delete', 'remove', 'me', 'self', 'new', 'index'])
+/** Entity-type tokens of a request path / operation (shared by witness fitness and focused dossiers): alphabetic segments, singularized. */
+export function entityTokensOfPath(rawPath: string): Set<string> {
+  const out = new Set<string>()
+  for (const tok of (rawPath.split(/[?#]/)[0] ?? '').toLowerCase().split(/[^a-z0-9]+/)) {
+    if (tok.length < 3 || /\d/.test(tok) || NON_ENTITY_TOKENS.has(tok)) continue
+    out.add(tok.length > 3 && tok.endsWith('s') && !tok.endsWith('ss') ? tok.slice(0, -1) : tok)
+  }
+  return out
+}
+/** Fitness of a candidate for a terminal: count of shared entity-type tokens (0 = unrelated surface). */
+export function entityFitness(terminalTokens: ReadonlySet<string>, candidatePath: string): number {
+  let shared = 0
+  for (const t of entityTokensOfPath(candidatePath)) if (terminalTokens.has(t)) shared += 1
+  return shared
+}
+
+/** Stable fitness ordering: higher entity-type overlap with `terminalPath` first, ties keep input order. */
+export function orderByEntityFitness<T>(items: readonly T[], terminalPath: string, pathOf: (item: T) => string): T[] {
+  const termTokens = entityTokensOfPath(terminalPath)
+  return items.map((item, idx) => ({ item, idx, fit: entityFitness(termTokens, pathOf(item)) })).sort((a, b) => b.fit - a.fit || a.idx - b.idx).map(x => x.item)
+}
+
+/** Extract unique valid baseline object IDs (document order) from a JSON object or collection array. */
+export function extractBaselineObjectIds(node: unknown, limit = MAX_BASELINE_ID_SCAN): string[] {
+  const out: string[] = [], seen = new Set<string>(), visitedNodes = new WeakSet<object>()
   const walk = (cur: unknown, depth: number): void => {
-    if (depth > 8 || out.length >= limit || !cur || typeof cur !== 'object') return
+    if (depth > 8 || out.length >= limit || !cur || typeof cur !== 'object' || visitedNodes.has(cur)) return
+    visitedNodes.add(cur)
     if (Array.isArray(cur)) { for (const item of cur) walk(item, depth + 1); return }
     for (const [k, v] of Object.entries(cur as Record<string, unknown>)) {
       if (ID_KEY_RE.test(k.toLowerCase().replace(/[_-]/g, '')) && typeof v === 'string') {
@@ -394,19 +450,20 @@ const snakeKey = (k: string): string => k.trim().replace(/([a-z0-9])([A-Z])/g, '
  * `fkField`'s relation key (`team_id` / `teamId` / `team`) on DIRECT collection-array rows of a listing (`GET /tasks`).
  * Selection only — ownership/partition proof (victim-only + distinct attacker FK on the same field) stays in the kernel.
  */
-export function extractChildFkRefValues(node: unknown, fkField: string, limit = 16): string[] {
+export function extractChildFkRefValues(node: unknown, fkField: string, limit = MAX_BASELINE_ID_SCAN): string[] {
   const leaf = snakeKey(fkField.split('.').pop() ?? ''), stem = leaf.replace(/_(?:ids?|uuid)$/, '')
   if (!stem || NON_FK_META_RE.test(stem) || ID_KEY_RE.test(stem.replace(/_/g, ''))) return []
-  const keys: ReadonlySet<string> = new Set([leaf, stem, `${stem}_id`]), out: string[] = []
+  const keys: ReadonlySet<string> = new Set([leaf, stem, `${stem}_id`]), out: string[] = [], outSet = new Set<string>(), visitedNodes = new WeakSet<object>()
   const walk = (cur: unknown, depth: number): void => {
-    if (depth > 8 || out.length >= limit || !cur || typeof cur !== 'object') return
+    if (depth > 8 || out.length >= limit || !cur || typeof cur !== 'object' || visitedNodes.has(cur)) return
+    visitedNodes.add(cur)
     if (!Array.isArray(cur)) { for (const v of Object.values(cur as Record<string, unknown>)) walk(v, depth + 1); return }
     for (const row of cur) {
       if (Array.isArray(row)) { walk(row, depth + 1); continue }
       if (!row || typeof row !== 'object') continue
       for (const [k, v] of Object.entries(row as Record<string, unknown>)) {
         const val = typeof v === 'string' || typeof v === 'number' ? String(v).trim() : ''
-        if (keys.has(snakeKey(k)) && isValidBaselineId(val) && !out.includes(val) && out.length < limit) out.push(val)
+        if (keys.has(snakeKey(k)) && isValidBaselineId(val) && !outSet.has(val) && out.length < limit) { outSet.add(val); out.push(val) }
       }
     }
   }

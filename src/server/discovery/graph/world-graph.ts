@@ -29,6 +29,10 @@ export { extractDeclaredOperations, type WorldGraphDeclaredOperation, type World
 const GROUP_CAP = 40
 const EDGE_CAP = 16
 const FACT_CAP = 16
+/**
+ * First-page sizes (planner context share), NOT silent drop points: the snapshot reports `total*` + `omitted*` for every
+ * paged list (cursor = items already shown), so the planner knows exactly how much of each list it has not seen.
+ */
 const CODE_ROUTE_CAP = 12
 const CAPABILITY_CAP = 16
 /** Max `opaque_object_ref` entries surfaced to the planner: plain leaked IDs never crowd out sealed capabilities. */
@@ -94,6 +98,8 @@ export interface WorldGraphObservedHeader { origin: string; route: string; heade
 export interface WorldGraphTruncation {
   omittedGroups: number; omittedEdges: number; omittedFacts: number; omittedCodeRoutes: number; omittedOpenChains: number
   omittedCapabilities?: number; omittedDeclaredOperations?: number; omittedBoundRoutes?: number
+  /** Full list sizes before paging (present only when the first page omits items). */
+  totalCodeRoutes?: number; totalDeclaredOperations?: number
   byteBudget: number; serializedBytes?: number
 }
 
@@ -568,6 +574,8 @@ export function buildWorldGraphSnapshot(input: BuildWorldGraphInput): WorldGraph
       omittedOpenChains: Math.max(0, openChains.length - OPEN_CHAIN_CAP),
       ...(capabilities.length ? { omittedCapabilities: Math.max(0, capabilities.length - CAPABILITY_CAP) } : {}),
       ...(declaredOperations.length ? { omittedDeclaredOperations: Math.max(0, declaredOperations.length - DECLARED_OPERATION_CAP) } : {}),
+      ...(codeRoutes.length > CODE_ROUTE_CAP ? { totalCodeRoutes: codeRoutes.length } : {}),
+      ...(declaredOperations.length > DECLARED_OPERATION_CAP ? { totalDeclaredOperations: declaredOperations.length } : {}),
       ...(bound.boundRoutes.length ? { omittedBoundRoutes: bound.omitted } : {}),
       byteBudget: input.byteBudget ?? DEFAULT_BYTE_BUDGET,
     },
