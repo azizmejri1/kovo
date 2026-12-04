@@ -19,6 +19,8 @@ import {
   type CrossTenantOwnerCandidate,
 } from './verify/script/agent-script-proof.ts'
 import { isCreateShapedExchange, UniqueFreshRegistry } from './verify/script/trace-proof-unique-fresh.ts'
+import { decodeProtocolRequest, type DecodedRequest } from './protocol/index.ts'
+import { mintOperationKey, type CanonicalOperationKey } from './protocol/operation-key.ts'
 
 export interface RecordedRequestExchange {
   exchangeId: string; origin: string; method: string; pathAndQuery: string; persona?: string
@@ -102,7 +104,7 @@ const UUID_VAL_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 const AUTH_HDR_RE = /^(?:authorization|proxy-authorization|cookie|x-api-key|x-auth-token|x-access-token|x-session-token|x-service-token|x-internal-token)$/i
 const UNIQUE_KEY_RE = /^(?:email|e_?mail|username|user_?name|handle|slug|org_?slug|tenant_?slug|subdomain|account_?name)$/i
 const EMAIL_VAL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/, SIMPLE_ENTITY_ID_RE = /^[a-zA-Z]{2,20}[_-]\d{2,16}$/
-const REPEATED_CHAR_RE = /^(.)\1+$/, JS_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/, READ_ONLY_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
+const REPEATED_CHAR_RE = /^(.)\1+$/, JS_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/
 const SIGNATURE_QUERY_KEYS = new Set(['sig', 'signature', 'hmac', 'x-amz-signature'])
 const INVALID_CONTROL_SIGNATURE = '0'.repeat(16)
 const AUTH_QUERY_KEYS = new Set(['sig', 'signature', 'hmac', 'mac', 'x-amz-signature', 'token', 'jwt', 'access_token', 'code', 'state', 'nonce', 'ts', 'timestamp', 'expires', 'exp'])
@@ -116,9 +118,27 @@ const LIFECYCLE_ACTION_SEGS = new Set('approve rebind cancel delete archive susp
 const REVOCATION_ACTION_SEG_RE = /^(?:revoke|revocation|revoked|logout|log_out|log-out|signout|sign_out|sign-out|logoff|invalidate|terminate|deactivate|disable|suspend|demote|downgrade|expire)$/i
 const REVOCATION_CRED_SEG_RE = /^(?:sessions?|tokens?|api[_-]?keys?|keys|pats?|credentials?|grants?|memberships?|members|invites?|invitations?|refresh[_-]?tokens?|roles?)$/i
 
+// C8-S4: read/write and control/race identity come from the decoded protocol operation (Operation IR), never the raw HTTP
+// verb alone: a GraphQL query over POST is a read, and two GraphQL mutations / Server Actions on one route are distinct ops.
+const decodedOpByExchange = new WeakMap<RecordedRequestExchange, DecodedRequest>()
+function decodeExchangeOp(ex: RecordedRequestExchange): DecodedRequest {
+  let decoded = decodedOpByExchange.get(ex)
+  if (!decoded) {
+    decoded = decodeProtocolRequest({ origin: ex.origin, method: ex.method || 'GET', path: ex.pathAndQuery || '/', headers: ex.requestHeaders, body: ex.requestJson ?? ex.requestBody })
+    decodedOpByExchange.set(ex, decoded)
+  }
+  return decoded
+}
+const isReadExchange = (ex: RecordedRequestExchange): boolean => decodeExchangeOp(ex).isReadOperation
+const isRaceMutationExchange = (ex: RecordedRequestExchange): boolean => RACE_MUTATING_METHODS.has((ex.method || '').toUpperCase()) && !isReadExchange(ex)
+/** Control/race target identity: `METHOD /clean/path` (+ `#<opId>` for multiplexed protocols); `path` overrides for path-agnostic op identity. */
+const exchangeOperationKey = (ex: RecordedRequestExchange, path = cleanControlPath(ex.pathAndQuery)): CanonicalOperationKey =>
+  mintOperationKey({ method: ex.method || 'GET', endpoint: path, opId: decodeExchangeOp(ex).opId })
+const stepClaimedDelta = (p: StepPlan): CanonicalOperationKey => mintOperationKey({ method: p.exchange.method, endpoint: p.deltaPath, opId: decodeExchangeOp(p.exchange).opId })
+
 function isRevocationShapedExchange(ex: RecordedRequestExchange): boolean {
   const method = (ex.method || 'GET').toUpperCase()
-  if (READ_ONLY_METHODS.has(method) || ex.status < 200 || ex.status >= 300) return false
+  if (isReadExchange(ex) || ex.status < 200 || ex.status >= 300) return false
   const segs = cleanControlPath(ex.pathAndQuery || '/').toLowerCase().split('/').filter(Boolean)
   return segs.some(s => REVOCATION_ACTION_SEG_RE.test(s)) || (method === 'DELETE' && segs.slice(-3).some(s => REVOCATION_CRED_SEG_RE.test(s)))
 }
@@ -584,9 +604,9 @@ const cleanControlPath = (p?: string): string => {
 function matchesControlTarget(ctrlEx: RecordedRequestExchange, refEx: RecordedRequestExchange, allowNormalizedPath = false): boolean {
   const co = normOrigin(ctrlEx.origin), ro = normOrigin(refEx.origin)
   if (co && ro && co !== ro) return false
-  if ((ctrlEx.method || 'GET').toUpperCase() !== (refEx.method || 'GET').toUpperCase()) return false
-  const exactPath = cleanControlPath(ctrlEx.pathAndQuery) === cleanControlPath(refEx.pathAndQuery)
-  if (!exactPath && !(allowNormalizedPath && matchesNormalizedCtrlPath(ctrlEx.pathAndQuery, refEx.pathAndQuery))) return false
+  if (exchangeOperationKey(ctrlEx) !== exchangeOperationKey(refEx)) {
+    if (!allowNormalizedPath || exchangeOperationKey(ctrlEx, '/') !== exchangeOperationKey(refEx, '/') || !matchesNormalizedCtrlPath(ctrlEx.pathAndQuery, refEx.pathAndQuery)) return false
+  }
   return canonicalNonAuthQuery(ctrlEx.pathAndQuery) === canonicalNonAuthQuery(refEx.pathAndQuery)
 }
 function sanitizeControlPath(rawPq: string): string {
@@ -887,7 +907,7 @@ function linkMutatingStateTransitions(st: BindingState, terminalIdx: number, all
   let reachable = computeReachableToTerminal(st.edges, terminalIdx)
   for (let i = terminalIdx - 1; i >= 0; i -= 1) {
     if (reachable.has(i)) continue
-    const srcEx = st.plans[i]!.exchange, method = srcEx.method.toUpperCase(), isReadOnly = READ_ONLY_METHODS.has(method)
+    const srcEx = st.plans[i]!.exchange, method = srcEx.method.toUpperCase(), isReadOnly = isReadExchange(srcEx)
     const isGetPrime = isReadOnly && allowGetCachePrime && method === 'GET' && srcEx.status >= 200 && srcEx.status < 300
       && ![...st.plans[i]!.dynamicDepSteps].some(d => st.plans[d]!.exchange.status === 202)
     const isMutPrime = !isReadOnly && allowGetCachePrime && srcEx.status >= 200 && srcEx.status < 300
@@ -954,7 +974,7 @@ function discoverCollectionFreshIds(
 
   for (let i = 0; i < causal.length; i += 1) {
     const ex = causal[i]!
-    if (READ_ONLY_METHODS.has((ex.method || 'GET').toUpperCase())) continue
+    if (isReadExchange(ex)) continue
     const origNorm = normOrigin(ex.origin)
     for (const target of extractEntityCollectionTargets(ex.pathAndQuery, blocked)) {
       const { entityId: origId, collectionPath } = target
@@ -1082,14 +1102,14 @@ function collapseTrailingRaceExchanges(
   let list = causal, idx = terminalIdx, rb = explicitReadback
   if (!rb && !explicitTerminal && list.length >= 3) {
     const last = list[list.length - 1]!, prev = list[list.length - 2]!
-    if (READ_ONLY_METHODS.has((last.method || 'GET').toUpperCase()) && last.status >= 200 && last.status < 300 && RACE_MUTATING_METHODS.has((prev.method || '').toUpperCase())) {
+    if (isReadExchange(last) && last.status >= 200 && last.status < 300 && isRaceMutationExchange(prev)) {
       let k = list.length - 2
       while (k > 0 && matchesControlTarget(list[k - 1]!, prev)) k -= 1
       if (list.length - 1 - k >= 2) { rb = last; list = list.slice(0, -1); idx = list.length - 1 }
     }
   }
   const term = list[idx]!
-  if (!RACE_MUTATING_METHODS.has((term.method || '').toUpperCase())) return { causal: list, terminalIdx: idx, explicitReadback: rb, raceConcurrency: 0 }
+  if (!isRaceMutationExchange(term)) return { causal: list, terminalIdx: idx, explicitReadback: rb, raceConcurrency: 0 }
   let start = idx, end = idx
   while (start > 0 && matchesControlTarget(list[start - 1]!, term)) start -= 1
   while (end + 1 < list.length && matchesControlTarget(list[end + 1]!, term)) end += 1
@@ -1097,7 +1117,7 @@ function collapseTrailingRaceExchanges(
   if (count < 2) return { causal: list, terminalIdx: idx, explicitReadback: rb, raceConcurrency: 0 }
   const group = list.slice(start, end + 1), rep = group.find(e => e.status >= 200 && e.status < 300) ?? group[0]!
   if (!rb && end + 1 < list.length) {
-    const after = list.slice(end + 1).find(e => READ_ONLY_METHODS.has((e.method || 'GET').toUpperCase()) && e.status >= 200 && e.status < 300)
+    const after = list.slice(end + 1).find(e => isReadExchange(e) && e.status >= 200 && e.status < 300)
     if (after) rb = after
   }
   return {
@@ -1124,7 +1144,7 @@ function formatRaceCall(p: StepPlan, concurrency: number, hasDynPreRb: boolean, 
   const raceFields = [
     `hopId: ${JSON.stringify(p.hopId)}`, `request: { ${reqFields.join(', ')} }`, `concurrency: ${concurrency}`,
     ...(p.entityIdExpr ? [`entityId: ${p.entityIdExpr}`] : []), ...(hasDynPreRb ? ['baseline: preRb'] : []),
-    `claimedDelta: ${JSON.stringify(`${p.exchange.method.toUpperCase()} ${p.deltaPath}`)}`,
+    `claimedDelta: ${JSON.stringify(stepClaimedDelta(p))}`,
   ]
   return `ch.race({ ${raceFields.join(', ')} })`
 }
@@ -1196,7 +1216,7 @@ function pruneAndBindCausalExchanges(
   const prunedPollsBy202Id = new Map<string, RecordedRequestExchange>()
   for (let i = 0; i < causal.length; i += 1) {
     if (!reachable.has(i)) {
-      const ex = causal[i]!, m = ex.method.toUpperCase(), kind = READ_ONLY_METHODS.has(m) ? 'unlinked read-only recon' : 'unreachable'
+      const ex = causal[i]!, m = ex.method.toUpperCase(), kind = isReadExchange(ex) ? 'unlinked read-only recon' : 'unreachable'
       warnings.push(`pruned ${kind} exchange "${ex.exchangeId}" (${m} ${ex.pathAndQuery || '/'})`)
       if (m === 'GET' && ex.status === 200) {
         for (const depIdx of st.plans[i]!.dynamicDepSteps) {
@@ -1427,7 +1447,7 @@ function formatRecordHopLine(p: StepPlan, st: BindingState, stepIdx: number, isR
     `hopId: ${JSON.stringify(p.hopId)}`,
     `target: { ${tgtFields.join(', ')} }`,
     `exchangeIds: ${isRaceStep ? `(${stepVar}.results ?? []).map(r => r.exchangeId)` : `[${stepVar}.exchangeId]`}`,
-    `claimedDelta: ${JSON.stringify(`${p.exchange.method.toUpperCase()} ${p.deltaPath}`)}`,
+    `claimedDelta: ${JSON.stringify(stepClaimedDelta(p))}`,
     ...(p.entityIdExpr ? [`entityId: ${p.entityIdExpr}`] : []),
     ...(consumedCaps.length ? [`consumedCapabilities: [${consumedCaps.join(', ')}]`] : []),
     ...(producedCaps.length ? [`producedCapabilities: [${producedCaps.join(', ')}]`] : []),
@@ -1482,7 +1502,7 @@ function formatCollectionRetryBlockLines(params: {
       )
     } else {
       out.push(`    ${rStepVar} = await ctx.http_send(${formatTarget(rp.exchange.origin, rp.pathExpr, runOrigin, Boolean(rp.signedUrlCapVar))}, ${formatPlanHttpOpts(rp, undefined, undefined, ownerSetupIdx.has(j) ? 'setup' : 'probe', rPersona)})`)
-      if (!READ_ONLY_METHODS.has((rp.exchange.method || 'GET').toUpperCase())) out.push(`    if (${rStepVar}.status === 409 && _ci + 1 < ${retryCb.candsVarName}.length) continue`)
+      if (!isReadExchange(rp.exchange)) out.push(`    if (${rStepVar}.status === 409 && _ci + 1 < ${retryCb.candsVarName}.length) continue`)
     }
     for (const s of rp.seals) out.push(`    ${formatSealCall(s, rStepVar, { assignOnly: true, hopId: rp.hopId })}`)
     for (const f of rp.freshIds) out.push(`  ${formatFreshIdDecl(f, rStepVar, true)}`)
@@ -1545,7 +1565,7 @@ function detectOwnerSetupCandidates(
   for (let i = 0; i < terminalIdx; i += 1) {
     const p = plans[i]!, ex = p.exchange, owner = ex.persona?.trim(), method = (ex.method || 'GET').toUpperCase()
     if (p.omitPersona || !owner || isAnonReplayPersona(owner) || sameControlAccount(owner, termActor)) continue
-    if (READ_ONLY_METHODS.has(method) || ex.status < 200 || ex.status >= 300) continue
+    if (isReadExchange(ex) || ex.status < 200 || ex.status >= 300) continue
     if (!tagged.has(ex.exchangeId) && !isCreateShapedExchange(method, ex.pathAndQuery, ex.status)) continue
     if (OWNER_MULTI_TENANT_HANDLE_RE.test(owner)) continue
     if (personaPrivilegeRank(owner, allowedSet, false, metaByHandle) === 0
@@ -1640,7 +1660,7 @@ export function compileTraceToKovoVerifyScript(input: {
   if (terminalVulnClass === 'dual_tenant_abac' && allowCrossTenantOwner && isCrossOwnerTracePersona(attackerPersona, metaByHandle, crossOwner)) terminalVulnClass = 'cross_tenant'
   if (attackerPersona && allowedSet && !allowedSet.has(attackerPersona)) warnings.push(`Base attackerPersona "${attackerPersona}" is not in allowedPersonas.`)
   const ownerSetupIdx = finalizeOwnerSetup(plans, ownerSetupCands, submission, termActor, attackerPersona, metaByHandle, warnings, crossOwner)
-  const isTerminalMutation = !READ_ONLY_METHODS.has((terminalEx.method || 'GET').toUpperCase())
+  const isTerminalMutation = !isReadExchange(terminalEx)
   const explicitControlMatches = Boolean(explicitControl && (
     matchesControlTarget(explicitControl, terminalEx)
     || (ownerSetupIdx.size > 0 && isAnonReplayPersona(explicitControl.persona) && (explicitControl.status === 401 || explicitControl.status === 403) && matchesControlTarget(explicitControl, terminalEx, true))
@@ -1671,14 +1691,14 @@ export function compileTraceToKovoVerifyScript(input: {
 
   const activeCollectionFresh = st.collectionFreshList.filter(cb => cb.used)
   const collectionSubMap = new Map(activeCollectionFresh.map(cb => [cb.origId, cb.varName] as const))
-  const retryCb = activeCollectionFresh.filter(cb => plans.some((p, idx) => idx >= cb.firstConsumerStepIdx && p.collectionFreshVars.has(cb.varName) && !READ_ONLY_METHODS.has((p.exchange.method || 'GET').toUpperCase()))).sort((a, b) => a.firstConsumerStepIdx - b.firstConsumerStepIdx)[0]
+  const retryCb = activeCollectionFresh.filter(cb => plans.some((p, idx) => idx >= cb.firstConsumerStepIdx && p.collectionFreshVars.has(cb.varName) && !isReadExchange(p.exchange))).sort((a, b) => a.firstConsumerStepIdx - b.firstConsumerStepIdx)[0]
   const retryStartIdx = retryCb ? retryCb.firstConsumerStepIdx : -1
   let ctrlUsesRetryCb = Boolean(retryCb && !skipSynthEconCtrl && (termPlan.collectionFreshVars.has(retryCb.varName) || Boolean(effectiveControl && (effectiveControl.pathAndQuery.includes(retryCb.origId) || (effectiveControl.requestBody?.includes(retryCb.origId) ?? false)))))
 
   let ctrlAfterIdx = -1, ctrlUsesDyn = false
   if (controlSynthesized && termPlan.usesDynamicUrlOrBody && !ctrlUsesRetryCb) {
     const deps = [...termPlan.dynamicDepSteps].sort((a, b) => a - b), maxDep = deps[deps.length - 1] ?? -1
-    if (maxDep >= 0 && maxDep < terminalIdx && !termPlan.hasSealedUrlOrBodyDep && plans.slice(0, maxDep + 1).every(p => READ_ONLY_METHODS.has(p.exchange.method.toUpperCase()))) {
+    if (maxDep >= 0 && maxDep < terminalIdx && !termPlan.hasSealedUrlOrBodyDep && plans.slice(0, maxDep + 1).every(p => isReadExchange(p.exchange))) {
       ctrlAfterIdx = maxDep; ctrlUsesDyn = true
       warnings.push(`Synthesized clean control depends on dynamic value(s) from read-only hop(s) (${deps.map(d => `step_${d + 1}`).join(', ')}); placed after step_${maxDep + 1}.`)
     } else warnings.push('Synthesized clean control targets a terminal request with dynamic value(s) from mutating/sealed hop(s); verify control idempotency on replay.')
@@ -1795,7 +1815,7 @@ export function compileTraceToKovoVerifyScript(input: {
       lines.push(`  const preRb = await ctx.http_send(${formatTarget(readbackPlan.exchange.origin, readbackPlan.pathExpr, runOrigin, Boolean(readbackPlan.signedUrlCapVar))}, ${formatPlanHttpOpts(readbackPlan, attackerPersona, undefined, 'control')})`)
     }
     lines.push(
-      isRaceStep ? `  const ${stepVar} = await ${formatRaceCall(p, raceConcurrency, dynPreRb, runOrigin, stepPersona)}` : `  const ${stepVar} = await ch.step(${formatTarget(p.exchange.origin, p.pathExpr, runOrigin, Boolean(p.signedUrlCapVar))}, ${formatPlanHttpOpts(p, undefined, { hopId: p.hopId, claimedDelta: `${p.exchange.method.toUpperCase()} ${p.deltaPath}` }, ownerSetupIdx.has(i) ? 'setup' : (ownerSetupIdx.size > 0 && i === terminalIdx ? 'probe' : undefined), stepPersona)})`,
+      isRaceStep ? `  const ${stepVar} = await ${formatRaceCall(p, raceConcurrency, dynPreRb, runOrigin, stepPersona)}` : `  const ${stepVar} = await ch.step(${formatTarget(p.exchange.origin, p.pathExpr, runOrigin, Boolean(p.signedUrlCapVar))}, ${formatPlanHttpOpts(p, undefined, { hopId: p.hopId, claimedDelta: stepClaimedDelta(p) }, ownerSetupIdx.has(i) ? 'setup' : (ownerSetupIdx.size > 0 && i === terminalIdx ? 'probe' : undefined), stepPersona)})`,
       ...p.seals.map(s => `  ${formatSealCall(s, stepVar)}`),
       ...p.freshIds.map(f => formatFreshIdDecl(f, stepVar, true)),
       ...p.vars.map(v => `  const ${v.varName} = ${stepJsAccess(v.source.jsAccess, stepVar)}`),

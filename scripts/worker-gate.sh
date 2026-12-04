@@ -110,6 +110,12 @@ static_checks_declare() {
   if [[ -f scripts/check-no-semantic-regex.ts && -f scripts/semantic-regex-ratchet.json ]]; then
     static_check "semantic-regex & wordlist ban (monotonic ratchet, tombstones)" node scripts/check-no-semantic-regex.ts
   fi
+  # C8-S4 operation-identity guard (<1s, parser-only): dedup/fingerprint/trace-proof keys flow through
+  # mintOperationKey, never a raw `METHOD path` string. Exports main() (in-process runner). Registered only
+  # when the tree ships the operation-key primitive (synthetic fixture mini-repos copy worker-gate.sh without it).
+  if [[ -f scripts/check-operation-identity.ts && -f src/server/protocol/operation-key.ts ]]; then
+    static_check "operation-identity guard (canonical opkey for dedup/fingerprint/trace-proof)" node scripts/check-operation-identity.ts
+  fi
   static_check "extension footprint schema check" node scripts/check-extension-footprint.ts --self-check
   # Bug-museum test-signal canary (~2s): injects each escaped-class fault into a scratch tree and
   # requires the finding ledger to flag its expected row (kill rate must stay N/N; baseline green).

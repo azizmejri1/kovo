@@ -7,6 +7,7 @@
  */
 import type { Finding } from '../../../domain.ts'
 import { mergeChainFindings } from '../../../report-summary.ts'
+import { mintOperationKey, type CanonicalOperationKey } from '../../protocol/operation-key.ts'
 import { normalizeEndpointTemplate, normalizeOrigin } from './finding-fingerprint.ts'
 import { DEFAULT_ORIGIN_POLICY, effectiveUrlPort, isLoopbackHostname } from './origin-policy.ts'
 import type { OriginPolicy } from './origin-policy.ts'
@@ -132,8 +133,8 @@ export function extractCompositeChainDedupSignature(input: {
     ? ver.verifiedEdges.length
     : (Array.isArray(receipt.causalEdges) ? receipt.causalEdges.length : 0)
 
-  const resolvedHops: Array<{ method: string | null; normalizedEndpoint: string; key: string; generic: boolean }> = []
-  const nonGenericHopKeys = new Set<string>()
+  const resolvedHops: Array<{ method: string | null; normalizedEndpoint: string; key: CanonicalOperationKey; generic: boolean }> = []
+  const nonGenericHopKeys = new Set<CanonicalOperationKey>()
   for (const hop of receipt.hops) {
     let rawPath: unknown = hop?.target?.pathAndQuery
     let rawMethod: unknown = hop?.target?.method
@@ -151,7 +152,7 @@ export function extractCompositeChainDedupSignature(input: {
     if (!parsed) continue
     const normalizedEndpoint = normalizeEndpointTemplate(parsed.endpoint)
     const method = parsed.method ?? normalizeCompositeMethod(rawMethod)
-    const key = `${method ?? '*'} ${normalizedEndpoint}`
+    const key = mintOperationKey({ method, endpoint: normalizedEndpoint })
     const generic = isGenericSharedAuthOrUtilityEndpoint(normalizedEndpoint)
     resolvedHops.push({ method, normalizedEndpoint, key, generic })
     if (!generic) nonGenericHopKeys.add(key)
@@ -174,11 +175,11 @@ export function extractCompositeChainDedupSignature(input: {
     ?? normalizeCompositeMethod(termEx?.method)
     ?? normalizeCompositeMethod(termHop?.target?.method)
     ?? null
-  const terminalKey = terminalNormalizedEndpoint ? `${terminalMethod ?? '*'} ${terminalNormalizedEndpoint}` : null
+  const terminalKey = terminalNormalizedEndpoint ? mintOperationKey({ method: terminalMethod, endpoint: terminalNormalizedEndpoint }) : null
   if (terminalKey && terminalNormalizedEndpoint && !isGenericSharedAuthOrUtilityEndpoint(terminalNormalizedEndpoint)) {
     nonGenericHopKeys.add(terminalKey)
   }
-  const upstreamNonGenericKeys = new Set<string>([...nonGenericHopKeys].filter(k => k !== terminalKey))
+  const upstreamNonGenericKeys = new Set<CanonicalOperationKey>([...nonGenericHopKeys].filter(k => k !== terminalKey))
 
   let effectiveActionTerminalKey = terminalKey
   if (resolvedHops.length >= 2) {
@@ -762,6 +763,11 @@ function extractCompositeTerminalSpec<T extends UpstreamSupersessionEndpointLike
   } as T
 }
 
+/** Canonical operation identity of a terminal/upstream spec (multiplexed `#<opId>` suffix kept; REST: `METHOD /template`). */
+function compositeTerminalOperationKey(spec: UpstreamSupersessionEndpointLike): CanonicalOperationKey {
+  return mintOperationKey({ method: spec.method, endpoint: spec.normalizedEndpoint })
+}
+
 function extractCompositeNonGenericUpstreamFromReceipt<T extends UpstreamSupersessionEndpointLike>(
   receipt: RawCompositeReceiptLike | undefined,
   fallbackOrigin: string,
@@ -936,8 +942,8 @@ function rankCompositeSupersession(
  * mints a capability (declares `producedCapabilities` or sources a capability-carrying causal edge), flagged generic
  * when the hop is a shared auth/utility endpoint.
  */
-function compositeMintLineageHops(receipt: RawCompositeReceiptLike): Array<{ hop: RawCompositeHopLike; key: string; generic: boolean; lookupOnly: boolean }> {
-  const out: Array<{ hop: RawCompositeHopLike; key: string; generic: boolean; lookupOnly: boolean }> = []
+function compositeMintLineageHops(receipt: RawCompositeReceiptLike): Array<{ hop: RawCompositeHopLike; key: CanonicalOperationKey; generic: boolean; lookupOnly: boolean }> {
+  const out: Array<{ hop: RawCompositeHopLike; key: CanonicalOperationKey; generic: boolean; lookupOnly: boolean }> = []
   if (!Array.isArray(receipt.hops) || receipt.hops.length < 2) return out
   const termHopId = typeof receipt.terminalImpact?.terminalHopId === 'string' ? receipt.terminalImpact.terminalHopId : null
   const termHop = (termHopId ? receipt.hops.find(h => h?.hopId === termHopId) : undefined) ?? receipt.hops[receipt.hops.length - 1]
@@ -958,13 +964,13 @@ function compositeMintLineageHops(receipt: RawCompositeReceiptLike): Array<{ hop
     const normalizedEndpoint = normalizeEndpointTemplate(parsed.endpoint)
     // A hop that only sources a `derived_crypto_binding` (key / material lookup) is not itself a capability mint.
     const lookupOnly = !produces && !(typeof hop.hopId === 'string' && valueSourceHopIds.has(hop.hopId))
-    out.push({ hop, key: `${method} ${normalizedEndpoint}`, generic: isGenericSharedAuthOrUtilityEndpoint(normalizedEndpoint), lookupOnly })
+    out.push({ hop, key: mintOperationKey({ method, endpoint: normalizedEndpoint }), generic: isGenericSharedAuthOrUtilityEndpoint(normalizedEndpoint), lookupOnly })
   }
   return out
 }
 
 /** Non-generic upstream capability-mint lineage keys (`METHOD /template`). */
-function compositeMintLineageKeys(receipt: RawCompositeReceiptLike): Set<string> {
+function compositeMintLineageKeys(receipt: RawCompositeReceiptLike): Set<CanonicalOperationKey> {
   return new Set(compositeMintLineageHops(receipt).filter(h => !h.generic).map(h => h.key))
 }
 
@@ -1017,7 +1023,7 @@ export function matchSharedRootCauseCompositeDedup<T extends UpstreamSupersessio
   if (!earlierCompReceipt || (incomingReceipt.hops?.length ?? 0) < 2 || (earlierCompReceipt.hops?.length ?? 0) < 2) return { direction: 'none', matched: [] }
   const inTerm = extractCompositeTerminalSpec<T>(incomingReceipt, input.incomingOrigin, input.incomingTerminalEndpoint)
   const exTerm = extractCompositeTerminalSpec<T>(earlierCompReceipt, input.earlierOrigin, input.earlierTerminalEndpoint)
-  if (!inTerm || !exTerm || inTerm.method !== exTerm.method || inTerm.normalizedEndpoint !== exTerm.normalizedEndpoint || !compositeOriginsHostAliasEquivalent(inTerm.origin, exTerm.origin, input.originPolicy)) return { direction: 'none', matched: [] }
+  if (!inTerm || !exTerm || compositeTerminalOperationKey(inTerm) !== compositeTerminalOperationKey(exTerm) || !compositeOriginsHostAliasEquivalent(inTerm.origin, exTerm.origin, input.originPolicy)) return { direction: 'none', matched: [] }
   if (isGenericSharedAuthOrUtilityEndpoint(inTerm.normalizedEndpoint)) return { direction: 'none', matched: [] }
   const exLineage = compositeMintLineageKeys(earlierCompReceipt)
   if (![...compositeMintLineageKeys(incomingReceipt)].some(k => exLineage.has(k))) return { direction: 'none', matched: [] }
