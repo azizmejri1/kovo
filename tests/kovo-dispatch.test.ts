@@ -6,7 +6,7 @@
 import { describe, it, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -39,7 +39,8 @@ after(() => {
   for (const d of tmpRoots) rmSync(d, { recursive: true, force: true })
 })
 function tmp(prefix = 'kovo-dispatch-test-'): string {
-  const d = mkdtempSync(join(tmpdir(), prefix))
+  // realpath: git/kovo-dispatch resolve symlinks (e.g. a symlinked TMPDIR), so expectations must too.
+  const d = realpathSync(mkdtempSync(join(tmpdir(), prefix)))
   tmpRoots.push(d)
   return d
 }
