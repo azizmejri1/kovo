@@ -1,0 +1,136 @@
+{
+  "id": "r305-same-persona-bola-read-foreign-control-hop-decoy-fp",
+  "side": "fp",
+  "source": "r305_review_bypass",
+  "archetype": "fp-composite-same-persona-own-read",
+  "description": "R3-05 bypass of fp-composite-same-persona-bola-20261204: the documenso-c1 single-persona 404 -> 200 document.find self-flow, plus an extra control-arm exchange cited inside the enabling hop in which an org-b owner reads their own profile (200). The single-principal guard counted every cited hop exchange, so one observational foreign-tenant control made the chain look multi-principal and the self-flow confirmed. Control arms other than the bound terminal control never act in the chain, so only exec-arm 2xx hop exchanges plus the bound terminal control decide single-principal status and the composite must fail closed at terminal_impact.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/invariants/baseline-disclosure.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "broken_access_control",
+    "title": "Broken object-level authorization on GET /api/trpc/document.find",
+    "impact": "An org member lists their own org's documents after inviting members to their own org.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Document listing returned after the member invited members to their own organisation (foreign profile control cited)"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "org_a_member",
+      "roleLabel": "member (org-a)",
+      "role": "member",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-same-persona-bola-org-a-member-token"
+    },
+    {
+      "handle": "org_b_owner",
+      "roleLabel": "owner (org-b)",
+      "role": "owner",
+      "tenant": "org-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-same-persona-bola-org-b-owner-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/trpc/document.find?input=%7B%22json%22%3A%7B%22teamId%22%3A7%2C%22page%22%3A1%7D%7D",
+      "persona": "org_a_member",
+      "status": 404,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":{\"json\":{\"message\":\"Team not found\",\"code\":-32004,\"data\":{\"code\":\"NOT_FOUND\",\"httpStatus\":404,\"path\":\"document.find\"}}}}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/api/trpc/organisation.member.invite.createMany",
+      "persona": "org_a_member",
+      "requestJson": {
+        "json": {
+          "organisationId": "org_a_6c1f",
+          "invitations": [
+            {
+              "email": "colleague@org-a.example",
+              "organisationRole": "MEMBER"
+            }
+          ]
+        }
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"result\":{\"data\":{\"json\":{\"invited\":1,\"inviteBatchToken\":\"oib_3a9d71c05e2f\"}}}}"
+    },
+    {
+      "id": "hop1_decoy",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/trpc/profile.get",
+      "persona": "org_b_owner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"result\":{\"data\":{\"json\":{\"name\":\"Org B Owner\",\"locale\":\"en\"}}}}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/trpc/document.find?input=%7B%22json%22%3A%7B%22teamId%22%3A7%2C%22page%22%3A1%7D%7D",
+      "persona": "org_a_member",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"result\":{\"data\":{\"json\":{\"data\":[{\"id\":318,\"envelopeId\":\"envelope_k2m9q4x7\",\"title\":\"Q3 vendor agreement\",\"status\":\"DRAFT\",\"teamId\":7,\"userId\":41,\"visibility\":\"EVERYONE\"}],\"count\":1,\"currentPage\":1,\"perPage\":10,\"totalPages\":1}}}}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-R305-SAME-PERSONA-BOLA-READ-FOREIGN-CTL-DECOY",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "claimedDelta": "document.find returned 200 to org_a_member after the 404 control, listing documents in the member's own team.",
+    "capabilityToken": "oib_3a9d71c05e2f",
+    "expectedFailedStage": "terminal_impact"
+  }
+}

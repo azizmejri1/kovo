@@ -1193,7 +1193,7 @@ function verifyTerminalImpactGate(c: ReceiptCtx, prov: ProvenanceOk, explicitEdg
         postMutationReadbackId: effPostMutRb?.exchangeId, termMintedCred, isStub } }).firstViolation?.reason
   if (ownOrgErr) return failUnproven(ownOrgErr)
   const soloRd = termAuthd && !termMintedCred && isEntryReadOperation(termEx), soloOwn = bac && (soloRd || !c.isPrivEsc && mintsNewId(termEx))
-    && isSinglePrincipalChain([...c.chainExs, effCtrlView], termEx, c.sameAcct, [c.tenantOf, roleOf])
+    && isSinglePrincipalChain([...c.chainExs.filter(e => isExecArm(e) && is2xx(e.step.status)), effCtrlView], termEx, c.sameAcct, [c.tenantOf, roleOf])
   if (!v8Default && (c.isCross || soloOwn) && !crossTenantSatisfied && !vsiOk) return failUnproven(c.isCross || !soloRd
     ? CROSS_TENANT_DISCLOSURE_UNPROVEN_REASON : SPSF)
   if (!effPostMut && (!hasBody || isStub || (ownTenantOnly && crossOrReplay && !vsiOk))) return failUnproven(); return okTerm(v8Default?.family)

@@ -111,7 +111,7 @@ function verifyCorpusCase(id: string, mut?: (c: CorpusCase) => void): { c: Corpu
   const byId = (x: string) => exs.find(e => e.id === x)!, h1 = byId('hop1_ex'), h2 = byId('hop2_prb'), ctl = exs.find(e => e.id === 'hop2_ctl')
   const receipt = {
     chainId: comp.chainId, terminalVulnClass: comp.terminalVulnClass, replayMode: 'fresh_clean_replay',
-    hops: [hop('hop_1', h1, ['hop1_ex'], 'Minted capability handle.', cap ? [cap] : []),
+    hops: [hop('hop_1', h1, ['hop1_ex', ...exs.filter(e => e.id.startsWith('hop1_') && e.id !== 'hop1_ex').map(e => e.id)], 'Minted capability handle.', cap ? [cap] : []),
       hop('hop_2', h2, ctl ? [ctl.id, h2.id] : [h2.id], comp.claimedDelta, [], cap ? [cap] : [])],
     causalEdges: cap ? [{ fromHopId: 'hop_1', toHopId: 'hop_2', kind: 'value_binding', capabilityHandle: cap, sourceExchangeId: h1.id, targetExchangeId: h2.id }] : [],
     terminalImpact: {
@@ -242,4 +242,15 @@ test('@kernel TP (documenso-c1 recall twins): 403 read flip, foreign-tenant read
     exOf(x, 'hop2_prb').body = trpc({ data: [{ id: 318, title: 'Q3 vendor agreement', teamId: 9, tenantId: 'org-b', ownerEmail: 'owner@org-b.example' }], count: 1 })
   }).res
   assert.equal(foreign.confirmed, true, foreign.reason)
+})
+
+const HOP_DECOYS = ['r305-same-persona-bola-read-own-403-hop-decoy-fp', 'r305-same-persona-bola-read-foreign-control-hop-decoy-fp']
+test('@kernel FP (R3-05 review): an off-target 401/403 or an observational foreign control cited in the enabling hop does not disable the guard', () => {
+  for (const id of HOP_DECOYS) for (const cls of ['broken_access_control', 'authorization', 'privilege_escalation']) {
+    const { c, res } = verifyCorpusCase(id, x => { x.composite.terminalVulnClass = cls })
+    assert.equal(c.side, 'fp'); assert.ok(c.exchanges.some(x => x.id === 'hop1_decoy'))
+    assert.equal(res.confirmed, false, `${id} ${cls}: ${res.reason}`); assert.equal(res.reason, SAME_PERSONA_SELF_FLOW_REASON, `${id} ${cls}`)
+  }
+  const gated = verifyCorpusCase(HOP_DECOYS[0]!, x => { const ctl = exOf(x, 'hop2_ctl'); ctl.status = 403; ctl.body = denied(403) }).res
+  assert.equal(gated.confirmed, true, gated.reason)
 })
