@@ -6,13 +6,12 @@
  */
 import { protocolOperationsOverlapForPublicVeto } from '../../protocol/operation-ir.ts'
 import { canonicalizeReflectionText, decodeBase64Ascii, threeAlignmentBase64Cores } from './text-codecs.ts'
+import { foldStatus, outcomeIsAuthDenial, outcomeIsDeniedOrNotFound, outcomeIsNotFound, outcomeIsOk } from '../support/typed-outcome.ts'
 import type {
   ControlBeforeProbeQuery, EvidenceFactGraph, FactExchange, FactGraphPredicateQuery,
   FactPredicateOutcome, InterveningStateGrantQuery, PublicAccessVetoQuery, TargetBoundReadbackQuery,
 } from './types.ts'
 
-const HTTP_SUCCESS_MIN = 200, HTTP_SUCCESS_MAX = 299
-const HTTP_UNAUTHORIZED = 401, HTTP_FORBIDDEN = 403, HTTP_NOT_FOUND = 404, HTTP_GONE = 410
 const MIN_SLIDING_WINDOW = 12, MAX_WINDOWS = 512
 const B64_CHUNK_RE = /[A-Za-z0-9+/_-]{12,}={0,2}/g
 const SHARE_OP_RE = /(?:share|grant|invite|collaborator|member|role|permission|acl|visibility|privacy|publish|audience|exposure|listed|discover)/i
@@ -68,14 +67,12 @@ export function hasSubstantiveJson(node: unknown, depth = 0): boolean {
 
 /** True iff `key` names a valid resource/object ID field (excluding user/owner/tenant/org keys). */
 export const isObjectIdKey = (key: string): boolean => { const nk = normKey(key); return nk.length > 0 && !EXCLUDED_ID_KEYS.has(nk) && OBJECT_ID_KEYS.has(nk) }
-/** Pure HTTP 2xx status predicate (200..299 inclusive; rejects null/undefined/NaN/non-2xx). */
-export const isHttp2xx = (status: number | null | undefined): boolean =>
-  typeof status === 'number' && status >= HTTP_SUCCESS_MIN && status <= HTTP_SUCCESS_MAX
-/** Pure HTTP 401/403 authorization-denial status predicate. */
-export const isHttpAuthDenied = (status: number | null | undefined): boolean => status === HTTP_UNAUTHORIZED || status === HTTP_FORBIDDEN
-/** Pure HTTP 401/403/404 denied-control status predicate. */
-export const isHttpDeniedOrNotFound = (status: number | null | undefined): boolean =>
-  status === HTTP_UNAUTHORIZED || status === HTTP_FORBIDDEN || status === HTTP_NOT_FOUND
+/** Wire-success predicate over the folded {@link foldStatus} outcome (`ok`; rejects null/undefined/NaN/non-2xx). */
+export const isHttp2xx = (status: number | null | undefined): boolean => outcomeIsOk(foldStatus(status))
+/** Wire authorization-denial predicate (`unauthenticated` | `forbidden`). */
+export const isHttpAuthDenied = (status: number | null | undefined): boolean => outcomeIsAuthDenial(foldStatus(status))
+/** Wire denied-control predicate (`unauthenticated` | `forbidden` | non-gone `not_found`). */
+export const isHttpDeniedOrNotFound = (status: number | null | undefined): boolean => outcomeIsDeniedOrNotFound(foldStatus(status))
 /** Dual-polarity strict probe success: 2xx, semantic `ok`, substantive, non-stub, non-masked. */
 export const isSubstantiveSuccess = (exchange: FactExchange): boolean =>
   isHttp2xx(exchange.status) && exchange.semanticOutcome === 'ok' && !exchange.hasTypedDenialError
@@ -86,7 +83,7 @@ export const isAuthDenied = (exchange: FactExchange): boolean =>
   || (STRUCTURED_TRANSPORTS.has(exchange.transport) && exchange.semanticOutcome === 'denied' && exchange.hasTypedDenialError && !exchange.isSubstantive)
 /** Dual-polarity strict not-found outcome: 404/410 or typed structured not_found without substantive data. */
 export const isNotFoundOutcome = (exchange: FactExchange): boolean =>
-  exchange.status === HTTP_NOT_FOUND || exchange.status === HTTP_GONE
+  outcomeIsNotFound(foldStatus(exchange.status))
   || (STRUCTURED_TRANSPORTS.has(exchange.transport) && exchange.semanticOutcome === 'not_found' && exchange.hasTypedDenialError && !exchange.isSubstantive)
 
 function collectRequestParts(exchange: FactExchange): string[] {

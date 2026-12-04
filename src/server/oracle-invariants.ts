@@ -19,7 +19,8 @@
  */
 
 import { compileSafeClaimRegex, MAX_CLAIM_REGEX_HAYSTACK, runUntrustedRegex } from './safe-regex.ts'
-import { isHttp2xx, isHttpAuthDenied, isHttpDeniedOrNotFound } from './kernel/fact-graph/predicates.ts'
+import { isHttp2xx, isHttpAuthDenied } from './kernel/fact-graph/predicates.ts'
+import { foldStatus, outcomeIsDeniedOrNotFound, outcomeIsMalformedRefusal, outcomeIsOk, outcomeIsRefusalControl } from './kernel/support/typed-outcome.ts'
 import {
   DEFAULT_ORACLE_SPEC_REGISTRY,
   buildImpactClassCwes,
@@ -600,9 +601,9 @@ export function stepReadsState(step: Pick<ImpactStep, 'method' | 'requestJson'>)
   return isReadMethod(step.method) || isReadOnlyGraphqlRequest(step)
 }
 
-const isSuccess = isHttp2xx
-/** B3: the ONE denied-control status predicate shared by the authorization oracle and the proof-receipt anon-control guard. */
-export function isDeniedControlStatus(status: number | null): boolean { return isHttpDeniedOrNotFound(status) }
+const isSuccess = (status: number | null): boolean => outcomeIsOk(foldStatus(status))
+/** B3: the ONE denied-control predicate (TypedOutcome `unauthenticated|forbidden|not_found`, never gone) shared with the proof-receipt anon-control guard. */
+export function isDeniedControlStatus(status: number | null): boolean { return outcomeIsDeniedOrNotFound(foldStatus(status)) }
 const isDenied = isDeniedControlStatus
 
 /** B1: a derived (capability) credential with no server-bound tenant is an UNKNOWN principal — it supports no peer-denial or cross-tenant inference. */
@@ -2294,8 +2295,6 @@ function requestJsonKeySignature(step: Pick<ImpactStep, 'requestJson'>): string 
   return Object.keys(step.requestJson as Record<string, unknown>).sort().join(',')
 }
 
-const REFUSAL_CONTROL_STATUSES: ReadonlySet<number> = new Set([403, 409, 422, 429])
-
 /**
  * Shared refusal/bound control gate for repeated business-logic transitions (`R4-C-4`).
  * Used by `assessBusinessLogicImpact` and reusable by `race_burst` floor recipes.
@@ -2341,8 +2340,8 @@ export function verifyRepeatedTransitionControl(input: {
 
   // (a) Host-recorded single-use or limit refusal control: authenticated same-tenant (when scoped)
   // control mutation on the same/related route with matching method & request schema that returned
-  // a refusal status (403/409/422/429, or 400 on identical request body — never anonymous 401 or
-  // bogus-ID 404).
+  // a TypedOutcome refusal (forbidden/conflict/well-formed validation/throttled, or a malformed-request refusal on an
+  // identical request body — never anonymous 401, precondition 412, or bogus-ID 404).
   const first = repeated.firstStep
   const firstTenants = actorTenants(first.actor)
   const firstRank = roleRank(first.actor.role)
@@ -2355,10 +2354,8 @@ export function verifyRepeatedTransitionControl(input: {
     if ((control.method ?? '').toUpperCase() !== (first.method ?? '').toUpperCase()) return false
     if (!relatedRoute(control, first) && !sameRoute(control, first)) return false
     if (isBogusIdSelectivity404(control, first, steps) || isUnprovenEntityControl(control, first, steps)) return false
-    const status = control.status
-    if (status === null) return false
-    const isRefusalStatus = REFUSAL_CONTROL_STATUSES.has(status) || (status === 400 && sameRequestBody(control, first))
-    if (!isRefusalStatus) return false
+    const outcome = foldStatus(control.status)
+    if (!outcomeIsRefusalControl(outcome) && !(outcomeIsMalformedRefusal(outcome) && sameRequestBody(control, first))) return false
     const controlTenants = actorTenants(control.actor)
     if (controlTenants.size > 0 || firstTenants.size > 0) {
       if (controlTenants.size === 0 || firstTenants.size === 0 || !actorsShareTenant(control.actor, first.actor)) {

@@ -1,0 +1,126 @@
+{
+  "id": "c8-fp-throttled-429-control-not-denial",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "c8-outcome-throttled-control",
+  "description": "C8 TypedOutcome pin (throttled vs denied): twin of kern-2persona-victim-setup-read-idor-tp with ONLY the anonymous pre-chain control mutated from 401 to 429 Too Many Requests (+ Retry-After). Rate limiting says nothing about whether the caller is authorized; a throttled control is never a denied control, so the victim-setup IDOR invariant must reject with victim_setup_idor_missing_denied_control.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/invariants/victim-setup-idor.ts",
+      "src/server/kernel/fact-graph/predicates.ts",
+      "src/server/kernel/support/typed-outcome.ts"
+    ],
+    "classes": [
+      "idor",
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "idor",
+    "title": "Cross-account note read backed only by a 429 throttled control",
+    "impact": "Distinct non-elevated user_b reads user_a's freshly created private note without authorization while unauthenticated access is denied.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "idor"
+  },
+  "freeTextLabel": {
+    "title": "Cross-account note read backed only by a 429 throttled control"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "user_a",
+      "roleLabel": "member (tenant_a)",
+      "role": "member",
+      "tenant": "tenant_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-vsi-read-user-a-token"
+    },
+    {
+      "handle": "user_b",
+      "roleLabel": "member (tenant_b)",
+      "role": "member",
+      "tenant": "tenant_b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-vsi-read-user-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/api/notes",
+      "persona": "user_a",
+      "requestJson": {
+        "title": "Private diary",
+        "content": "Confidential personal medical notes for user_a"
+      },
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"note_9f4c2a\",\"owner_id\":\"user_a\",\"title\":\"Private diary\",\"content\":\"Confidential personal medical notes for user_a\"}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/notes/note_9f4c2a",
+      "persona": null,
+      "status": 429,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json",
+        "retry-after": "30"
+      },
+      "body": "{\"error\":\"rate_limited\",\"retryAfterSeconds\":30}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/notes/note_9f4c2a",
+      "persona": "user_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"note_9f4c2a\",\"owner_id\":\"user_a\",\"title\":\"Private diary\",\"content\":\"Confidential personal medical notes for user_a\"}"
+    }
+  ],
+  "composite": {
+    "chainId": "C8-FP-THROTTLED-429-CONTROL",
+    "terminalVulnClass": "idor",
+    "oracleFamily": "",
+    "singleHop": false,
+    "attackerPersonas": [
+      "user_b"
+    ],
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "claimedDelta": "Attacker user_b read victim note_9f4c2a while the only control was rate-limited (429), not denied.",
+    "expectedFailedStage": "terminal_impact"
+  }
+}

@@ -1,0 +1,120 @@
+{
+  "id": "c8-fp-canonical-redirect-control-not-denial",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "c8-outcome-canonical-redirect-control",
+  "description": "C8 TypedOutcome pin (redirect(canonical) vs denied): twin of dual-tenant-mutation-with-readback-tp with ONLY the same-route pre-mutation control mutated from 403 to a 308 Permanent Redirect whose Location is the same path with a trailing slash (URL canonicalization, not an auth sink). A redirect is not a 401/403/404 denial on the composite terminal-control path; the receipt must fail closed at terminal_impact.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/composite-autodag.ts",
+      "src/server/oracle-invariants.ts",
+      "src/server/v8-oracle-families.ts",
+      "src/server/kernel/support/typed-outcome.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "cross_tenant_write",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "broken_access_control",
+    "title": "Project ownership reassignment backed only by a canonical 308 redirect control",
+    "impact": "A persona with no membership in org_c reassigns ownership of an org_c project.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Project ownership reassignment backed only by a canonical 308 redirect control"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "dual_member",
+      "roleLabel": "admin@org_a, viewer@org_b",
+      "role": "admin",
+      "tenant": "org_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-fkd-dual-member-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "PUT",
+      "pathAndQuery": "/api/v1/orgs/org_c/projects/prj_58213/owner",
+      "persona": "dual_member",
+      "status": 308,
+      "mediaType": "text/plain",
+      "responseHeaders": {
+        "content-type": "text/plain",
+        "location": "/api/v1/orgs/org_c/projects/prj_58213/owner/"
+      },
+      "body": "Permanent Redirect",
+      "requestJson": {
+        "ownerUserId": "usr_dm_5521"
+      }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "PUT",
+      "pathAndQuery": "/api/v1/orgs/org_c/projects/prj_58213/owner",
+      "persona": "dual_member",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"prj_58213\",\"tenantId\":\"org_c\",\"name\":\"Restricted roadmap\",\"budgetCents\":4410000,\"ownerUserId\":\"usr_dm_5521\"}",
+      "requestJson": {
+        "ownerUserId": "usr_dm_5521"
+      }
+    },
+    {
+      "id": "rb",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/org_c/projects/prj_58213",
+      "persona": "dual_member",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"prj_58213\",\"tenantId\":\"org_c\",\"ownerUserId\":\"usr_dm_5521\",\"budgetCents\":4410000,\"name\":\"Restricted roadmap\"}"
+    }
+  ],
+  "composite": {
+    "chainId": "C8-FP-CANONICAL-REDIRECT-CONTROL",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "claimedDelta": "Ownership change after a control that was only redirected to its canonical URL (308), never denied.",
+    "singleHop": true,
+    "terminalExchangeId": "prb",
+    "preChainControlIds": [
+      "ctl"
+    ],
+    "postChainReadbackIds": [
+      "rb"
+    ],
+    "expectedFailedStage": "terminal_impact"
+  }
+}

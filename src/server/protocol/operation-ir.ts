@@ -288,14 +288,38 @@ export function protocolOperationsOverlapForPublicVeto(
 }
 
 /**
- * HTTP-status equivalent of a semantic outcome for status-keyed consumers (hints, verify gates): a `2xx` that
- * decoded as `denied` reads as `403` (`401` for unauthenticated reasons), `not_found` as `404`, `invalid` as `400`,
- * `error` as `500`; every other combination returns the wire status unchanged.
+ * Structured denial-reason tokens that mean "the caller is not authenticated" (vs. authenticated-but-forbidden).
+ * Reasons are codec-produced codes (`UNAUTHENTICATED`, `http_401`, `status_401`, `auth_redirect`, ...); matching is
+ * exact over `[A-Z0-9]` tokens — a unigram, an adjacent bigram, or a trailing `401` status token — never prose.
+ */
+const UNAUTH_TOKENS: ReadonlySet<string> = new Set(['UNAUTHENTICATED', 'UNAUTHORIZED', 'UNAUTHORISED', 'LOGIN'])
+const UNAUTH_BIGRAMS: ReadonlySet<string> = new Set(['AUTH REQUIRED', 'AUTH REDIRECT'])
+const UNAUTH_STATUS_TOKEN = '401'
+const REASON_TOKEN_SPLIT_RE = /[^A-Z0-9]+/
+const MAX_REASON_CHARS = 256
+/** True when a codec denial reason names an unauthenticated (rather than forbidden) denial. */
+export function isUnauthenticatedDenialReason(reason: string | null | undefined): boolean {
+  if (typeof reason !== 'string' || reason.length === 0) return false
+  const tokens = reason.slice(0, MAX_REASON_CHARS).toUpperCase().split(REASON_TOKEN_SPLIT_RE).filter(t => t.length > 0)
+  for (let i = 0; i < tokens.length; i += 1) {
+    const t = tokens[i]!
+    if (UNAUTH_TOKENS.has(t)) return true
+    if (i > 0 && (t === UNAUTH_STATUS_TOKEN || UNAUTH_BIGRAMS.has(`${tokens[i - 1]} ${t}`))) return true
+  }
+  return false
+}
+
+/**
+ * NON-KERNEL investigator status view (engine hints / negative cache only): a `2xx` that decoded as `denied` reads as
+ * `403` (`401` when {@link isUnauthenticatedDenialReason}), `not_found` as `404`, `invalid` as `400`, `error` as
+ * `500`; every other combination returns the wire status unchanged. Confirmation-kernel code MUST NOT call this
+ * (it trusts a caller-supplied decode): kernel predicates re-fold raw exchanges through `kernel/support/typed-outcome.ts`
+ * (`foldOutcome` / `outcomeHttpStatus`); `tests/typed-outcome.test.ts` guards that no kernel file imports it.
  */
 export function semanticHttpStatus(status: number, decoded: Pick<DecodedResponse, 'outcome' | 'denialReason'>): number {
   if (status < 200 || status >= 300) return status
   switch (decoded.outcome) {
-    case 'denied': return /UNAUTHENTICATED|UNAUTHORI[SZ]ED|LOGIN|AUTH_REQUIRED|_401|auth_redirect/i.test(decoded.denialReason ?? '') ? 401 : 403
+    case 'denied': return isUnauthenticatedDenialReason(decoded.denialReason) ? 401 : 403
     case 'not_found': return 404
     case 'invalid': return 400
     case 'error': return 500
