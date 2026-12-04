@@ -21,6 +21,7 @@ import { resolvePolicyModelScanBudget, type PolicyModelScanOverrides } from '../
 import {
   buildRepoSourceIndex, enclosingSymbolAt, identifiersIn, type RepoSourceFile, type RepoSourceIndex, type SymbolStyle,
 } from './data-access-obligations.ts'
+import { collectCalleeGuards, roleKeyGuardPart } from './policy-callee-guards.ts'
 
 export type PolicyLanguage = 'typescript' | 'python' | 'ruby' | 'go' | 'php' | 'java'
 export type PolicyGuardKind = 'role_decorator' | 'permission_decorator' | 'role_call' | 'ability_check' | 'role_comparison' | 'role_flag'
@@ -165,7 +166,7 @@ const GUARD_RULES: readonly GuardRule[] = [
   [/(['"][\w-]+['"]|\b[A-Z]\w*(?:\.|::)\w+)\s*(?:===|!==|==|!=)\s*[\w$?.>-]*(?:\.|->|\[['":])(?:get)?[rR]ole\b/g, 'role_comparison', null, m => args(m[1])],
   [/\[([^\]]*)\]\s*\.(?:includes|include\?)\(\s*[\w$?.>-]*(?:\.|->)role\w*\s*\)/gi, 'role_comparison', null, m => args(m[1])],
   [/(?:\.|\[['"])role\w*['"]?\]?\s+(?:not\s+)?in\s+[[({]([^\])}]*)/gi, 'role_comparison', L('python'), m => args(m[1])],
-  [/\brole\s*:\s*(?:\{\s*in\s*:\s*\[([^\]]*)\]|([\w.'"]+))/g, 'role_comparison', L('typescript'), (m, b) => (inWhereCtx(b) ? args(m[1] ?? m[2]) : undefined)],
+  [/\b(roles?)\s*:\s*(?:\{\s*in\s*:\s*\[([^\]]*)\]|\[([^\]]*)\]|([\w.'"]+)(?:\[\s*['"]([\w-]+)['"]\s*\])?)/g, 'role_comparison', L('typescript'), (m, b) => roleKeyGuardPart(m, b, rolesInArgs)],
   [/\b(?:ability|abilities|caslAbility|currentAbility)\.(?:can|cannot)\s*\(\s*['"](\w+)['"]\s*,\s*['"]?(\w+)/g, 'ability_check', L('typescript'),
     m => ({ action: m[1], objectType: m[2] })],
   [/\bauthorize!\s*\(?\s*:(\w+)\s*,\s*@?(\w+)/g, 'ability_check', L('ruby'), m => ({ action: m[1], objectType: m[2] })],
@@ -656,6 +657,8 @@ export function extractPolicyModel(input: {
     }
     return { ...g, roles: rankRoles(roles) }
   }
+  const fileByRel = new Map(index.files.map(f => [f.rel, f.text])), callee = collectCalleeGuards(units, fileByRel, privRoles, rankRoles) // OWN guards, pre-resolution
+  if (callee.capped) truncated = true
   const serverActions = buildServerActionMap(input.runtimeServerActions)
   const nameOwners = new Map<string, Set<string>>()
   for (const u of units) if (u.handlerLike) nameOwners.set(u.name.toLowerCase(), (nameOwners.get(u.name.toLowerCase()) ?? new Set()).add(u.resource))
@@ -673,6 +676,7 @@ export function extractPolicyModel(input: {
       u.guards = [
         ...u.guards, ...classGs, ...[...exact, ...byName].flatMap(r => r.guards),
         ...helperHits.map(([h, roles]) => ({ kind: 'role_call' as const, roles, line: u.start, text: h, refs: [h] })),
+        ...(callee.byUnit.get(u) ?? []).filter(c => !helperHits.some(([h]) => h === c.ref)).map(c => ({ kind: 'role_call' as const, roles: [...c.roles], line: u.start, text: c.text, refs: [c.ref] })),
       ].map(g => resolve(g, u))
         .filter(g => g.roles.length > 0 || KEEP_WITHOUT_ROLES.has(g.kind)
           || (g.kind === 'before_action' && /authori|permission|polic|access/i.test(g.action ?? '')))
@@ -752,10 +756,10 @@ export function extractPolicyModel(input: {
   }
   // v11 recall leads: tier every handler; weakly guarded sensitive handlers (incl. privileged reads) become upstream leads.
   const guardTierCounts = emptyTierCounts(), guardLevelLeads: GuardLevelLead[] = [], leadIds = new Set(missingGuardLeads.map(l => `${l.file}:${l.line}`))
-  const fileText = new Map(index.files.map(f => [f.rel, f.text])), fileLines = new Map<string, readonly string[]>()
+  const fileLines = new Map<string, readonly string[]>()
   const linesOf = (rel: string): readonly string[] | undefined => {
     let ls = fileLines.get(rel)
-    if (!ls) { const text = fileText.get(rel); if (text === undefined) return undefined; ls = text.split('\n'); fileLines.set(rel, ls) }
+    if (!ls) { const text = fileByRel.get(rel); if (text === undefined) return undefined; ls = text.split('\n'); fileLines.set(rel, ls) }
     return ls
   }
   for (const hs of groups.values()) {

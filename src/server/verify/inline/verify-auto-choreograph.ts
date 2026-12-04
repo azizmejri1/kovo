@@ -11,6 +11,7 @@ import { decodeProtocolRequest, decodeProtocolResponse, type DecodedRequest } fr
 import type { AdjudicateTranscriptInput, ExperimentArm, ExperimentArmRole, MissingFactSlot, TranscriptAdjudicationOutcome } from '../adjudicator/transcript-adjudicator.ts'
 import { parseJsonSafe, type V11IntraTenantRbacClaim, type V11OracleClaim } from '../adjudicator/v11-claim-adjudicator.ts'
 import { isCleanEmptyQueryGet, mintHostTenancyCanary } from './live-tenancy-baseline-helpers.ts'
+import { findReusablePrivilegedControl, privilegedReplayWithConflictRetry } from './priv-control-reuse.ts'
 
 export const KOVO_V11_CONTROL_CHOREOGRAPHY_ENV = 'KOVO_V11_CONTROL_CHOREOGRAPHY'
 export function isV11ControlChoreographyEnabled(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
@@ -510,7 +511,7 @@ export async function choreographMissingControls(input: ChoreographMissingContro
   const allHostTenants = new Set<string>([...input.personas.values()].map(tenantOf).filter(isNamedTenant))
   const steps: string[] = [], witnessExchangeIds: string[] = [], mintedRecords: HostCanaryMintRecord[] = []
   let exchangesSent = 0, nextTerminalId: string | undefined, nextOwnerId: string | undefined = input.ownerExchangeId
-  let nextControlId: string | undefined = input.controlExchangeId, latticeDominanceObserved = false, observedDominantPersona: string | undefined
+  let nextControlId: string | undefined = input.controlExchangeId, latticeDominanceObserved = false, observedDominantPersona: string | undefined, reusedPrivilegedControl = false
 
   const dispatch = async (label: string, persona: string, req: ChoreographRequest): Promise<DispatchedStep | null> => {
     if (exchangesSent >= budget) return null
@@ -554,12 +555,18 @@ export async function choreographMissingControls(input: ChoreographMissingContro
     }
   }
   const replayPrivilegedProbeAnon = async (privHandle: string): Promise<void> => {
-    const privRes = await dispatch('priv_control', privHandle, requestFromFact(termFact, 'privileged_control', true, true))
-    if (!privRes || !privRes.ok) return
-    nextOwnerId = privRes.exchangeId
-    const probeRes = await dispatch('probe_replay', probePersona, requestFromFact(termFact, 'probe', false, false))
-    if (!probeRes || probeRes.status < 200 || probeRes.status >= 300 || probeRes.denied) return
-    nextTerminalId = probeRes.exchangeId
+    const handleOf = (actor: string | null): string => norm(lookupPersona(input.personas, actor)?.handle ?? actor), peerHandles = new Set(findSameTenantPeers(input.personas, probePersona).map(p => norm(p.handle)))
+    const reused = findReusablePrivilegedControl({ factLog: input.factLog, termFact, termDecoded, peerHandles, handleOf, probeTenant, preferHandle: privHandle })
+    if (reused) { // The honest privileged control already precedes the probe: cite it and keep the original probe as terminal.
+      reusedPrivilegedControl = true; nextOwnerId = reused.exchangeId; nextTerminalId = termFact.exchangeId; steps.push(`priv_control_reused:${reused.actor}:${reused.method}:${reused.status}`)
+    } else {
+      const leg = await privilegedReplayWithConflictRetry({ termDecoded, method: termFact.method, privReq: requestFromFact(termFact, 'privileged_control', true, true), probeReq: requestFromFact(termFact, 'probe', false, false), send: (label, req) => dispatch(label, privHandle, req) })
+      if (!leg.privRes || !leg.privRes.ok) return
+      nextOwnerId = leg.privRes.exchangeId
+      const probeRes = await dispatch('probe_replay', probePersona, leg.probeReq)
+      if (!probeRes || probeRes.status < 200 || probeRes.status >= 300 || probeRes.denied) return
+      nextTerminalId = probeRes.exchangeId
+    }
     const anonRes = await dispatch('anon_control', 'anon', requestFromFact(termFact, 'anon_control', true, true))
     if (anonRes) nextControlId = anonRes.exchangeId
   }
@@ -676,7 +683,7 @@ export async function choreographMissingControls(input: ChoreographMissingContro
   }
 
   return {
-    choreographed: exchangesSent > 0, steps, exchangesSent, skipReason: exchangesSent > 0 ? null : 'no_exchanges_dispatched',
+    choreographed: exchangesSent > 0 || reusedPrivilegedControl, steps, exchangesSent, skipReason: exchangesSent > 0 || reusedPrivilegedControl ? null : 'no_exchanges_dispatched',
     ...(nextTerminalId ? { terminalExchangeId: nextTerminalId } : {}), ...(nextOwnerId ? { ownerExchangeId: nextOwnerId } : {}),
     ...(nextControlId ? { controlExchangeId: nextControlId } : {}), witnessExchangeIds, latticeDominanceObserved,
     ...(observedDominantPersona ? { observedDominantPersona } : {}), ...(mintedRecords.length > 0 ? { mintedRecords } : {}),
