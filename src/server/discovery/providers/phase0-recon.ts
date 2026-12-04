@@ -14,7 +14,6 @@ import {
   deriveCodeToRuntimeHypotheses,
   extractProgramGraph,
   mapServicesToOrigins,
-  resolveRouteSinkPaths,
 } from '../graph/program-graph.ts'
 import type {
   CodeDataflowSlice,
@@ -98,7 +97,7 @@ export interface Phase0ReconParams {
   interactiveTraversal?: boolean
   /** Read-only traversal mode (no form submits). Defaults to true. */
   readOnlyMode?: boolean
-  /** Lower the per-run code-slice cap for tests/tight budgets (hard-capped at 200). */
+  /** Optional caller-owned eager slice budget (omitted = every route-bound hypothesis is sliced). */
   maxCodeSlices?: number
   /** Optional Phase A StaticWorkspaceSnapshot (reused across manifest, route, and graph extraction). */
   staticSnapshot?: StaticWorkspaceSnapshot
@@ -1766,9 +1765,6 @@ export function rankAndClusterAstRoutes(input: {
   }
 }
 
-/** Hard per-run cap on distinct code-dataflow slices built during Phase-0. */
-export const PHASE0_MAX_CODE_SLICES = 200
-
 /** Bounded accounting for Phase-0 code-slice attachment (metrics + result payload). */
 export interface Phase0CodeSliceSummary {
   /** Route-bound hypotheses considered for a slice. */
@@ -1777,7 +1773,7 @@ export interface Phase0CodeSliceSummary {
   attached: number
   /** Route-bound candidates that produced no slice (route absent from the graph). */
   unavailable: number
-  /** Candidates left without a slice because the per-run cap was reached. */
+  /** Candidates left without an eager slice because an explicit caller `maxSlices` budget was reached (hydrate via `sliceRouteOnDemand`). */
   capped: number
   /** Distinct routes that produced a slice. */
   routes: number
@@ -1785,7 +1781,8 @@ export interface Phase0CodeSliceSummary {
   avgBytes: number
   /** `missing_guard` entries carried by the distinct attached slices. */
   guardDiffs: number
-  maxSlices: number
+  /** Explicit caller budget, or `null` when every route-bound candidate is sliced (default). */
+  maxSlices: number | null
   /** `attached` when at least one slice was attached, else `unavailable` (no graph/source). */
   codeSlice: 'attached' | 'unavailable'
 }
@@ -1799,7 +1796,7 @@ const CODE_SLICE_SEVERITY_RANK: Record<CodeToRuntimeHypothesis['severity'], numb
   low: 3,
 }
 
-export function emptyCodeSliceSummary(maxSlices = PHASE0_MAX_CODE_SLICES): Phase0CodeSliceSummary {
+export function emptyCodeSliceSummary(maxSlices: number | null = null): Phase0CodeSliceSummary {
   return {
     candidates: 0,
     attached: 0,
@@ -1813,14 +1810,23 @@ export function emptyCodeSliceSummary(maxSlices = PHASE0_MAX_CODE_SLICES): Phase
   }
 }
 
+/** On-demand slice for any graph route (lazy shortest-first sink walk, no per-run budget), so no route is ever unreachable. */
+export function sliceRouteOnDemand(
+  graph: ProgramGraph,
+  route: Parameters<typeof buildCodeDataflowSlice>[1],
+  sinkPaths?: readonly RouteSinkPath[],
+): CodeDataflowSlice | null {
+  return buildCodeDataflowSlice(graph, route, { ...(sinkPaths ? { sinkPaths } : {}), maxHops: 8 })
+}
+
 /**
  * Attach compact (`<= 600 B`) dataflow slices to code-to-runtime hypotheses.
  *
  * Selection is deterministic and layer-first: Tier-A routes (hypothesis-linked probe-plan
  * priorities) first, then Tier-B schema/admin routes, then the long tail; ties break on severity,
- * confidence and hypothesis id. At most `maxSlices` distinct routes are built per run (`200` hard
- * cap), and the sink-path walk is shared across every slice. Hypotheses whose route is not in the
- * graph stay untouched — no slice is fabricated.
+ * confidence and hypothesis id. Every route-bound candidate is sliced unless the caller passes an explicit
+ * `maxSlices` budget (counted in `capped`, never silent); each route's sink paths are walked lazily and
+ * shortest-first. Hypotheses whose route is not in the graph stay untouched — no slice is fabricated.
  */
 export function attachCodeSlicesToPhase0Hypotheses(input: {
   graph?: ProgramGraph | null
@@ -1835,7 +1841,7 @@ export function attachCodeSlicesToPhase0Hypotheses(input: {
   /** Reuse a precomputed sink-path set (avoids re-walking a large graph). */
   sinkPaths?: readonly RouteSinkPath[]
 }): { hypotheses: CodeSliceHypothesis[]; summary: Phase0CodeSliceSummary } {
-  const maxSlices = Math.max(0, Math.min(input.maxSlices ?? PHASE0_MAX_CODE_SLICES, PHASE0_MAX_CODE_SLICES))
+  const maxSlices = input.maxSlices === undefined ? null : Math.max(0, input.maxSlices)
   const summary = emptyCodeSliceSummary(maxSlices)
   const keyOf = (hypothesis: CodeToRuntimeHypothesis): { key: string; ref: { routeId?: string; method?: string; path?: string } } | null => {
     const routeId = typeof hypothesis.routeId === 'string' && hypothesis.routeId ? hypothesis.routeId : undefined
@@ -1875,7 +1881,6 @@ export function attachCodeSlicesToPhase0Hypotheses(input: {
       || (ha.id < hb.id ? -1 : ha.id > hb.id ? 1 : 0)
   })
 
-  const sinkPaths = input.sinkPaths ?? resolveRouteSinkPaths(input.graph, { maxDepth: 8, maxPaths: 500 })
   const built = new Map<string, CodeDataflowSlice | null>()
   const assigned = new Map<number, CodeDataflowSlice>()
   const bytesByKey = new Map<string, number>()
@@ -1883,12 +1888,12 @@ export function attachCodeSlicesToPhase0Hypotheses(input: {
   for (const candidate of ordered) {
     let slice = built.get(candidate.key)
     if (slice === undefined) {
-      if (attempted >= maxSlices) {
+      if (maxSlices !== null && attempted >= maxSlices) {
         summary.capped += 1
         continue
       }
       attempted += 1
-      slice = buildCodeDataflowSlice(input.graph, candidate.ref, { sinkPaths, maxHops: 8 }) ?? null
+      slice = sliceRouteOnDemand(input.graph, candidate.ref, input.sinkPaths)
       built.set(candidate.key, slice)
       if (slice) bytesByKey.set(candidate.key, Buffer.byteLength(JSON.stringify(slice), 'utf8'))
     }
@@ -4396,8 +4401,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
       tags: op.tags?.length ? op.tags : prev.tags,
     })
   }
-  const mergeRuntimeSpaRoute = (route: RuntimeSpaRoute): void => {
-    if (runtimeSpaMap.size >= 120) return
+  const mergeRuntimeSpaRoute = (route: RuntimeSpaRoute): void => { // bounded once, with truncation telemetry, at `runtime_spa_routes`
     const key = `${route.serviceOrigin ?? ''}|${route.path}`
     const prev = runtimeSpaMap.get(key)
     if (!prev) {
@@ -6893,7 +6897,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
               data: {
                 subkind: 'runtime_spa_routes',
                 origin: routeOrigin,
-                spaRoutes: routes.slice(0, 40),
+                spaRoutes: routes,
               },
               sourceOrigins: [routeOrigin],
             })
@@ -6933,14 +6937,14 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
               data: {
                 subkind: 'runtime_openapi_catalog',
                 origin: opOrigin,
-                openApiOperations: ops.slice(0, 120),
+                openApiOperations: ops,
               },
               sourceOrigins: [opOrigin],
             })
           }
         }
         if (persistedApiDeps.length > 0 && primaryOrigin) {
-          const epById = new Map(storage.listEndpoints(runId, { limit: 500 }).map(e => [e.id, e]))
+          const epById = new Map(listEndpointsPaged(storage, runId).map(e => [e.id, e]))
           const depsByOrigin = new Map<string, RuntimeApiDependency[]>()
           for (const d of persistedApiDeps) {
             const pEp = epById.get(d.producerEndpointId), cEp = epById.get(d.consumerEndpointId)

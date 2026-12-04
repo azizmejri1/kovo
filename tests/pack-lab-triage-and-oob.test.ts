@@ -54,9 +54,9 @@ import {
   attachCodeSlicesToPhase0Hypotheses,
   type CodeSliceHypothesis,
   extractRepoProgramGraph,
-  PHASE0_MAX_CODE_SLICES,
   rankAndClusterAstRoutes,
   runPhase0Recon,
+  sliceRouteOnDemand,
 } from '../src/server/discovery/providers/phase0-recon.ts'
 import type { DiffContext, InjectedRequest } from '../src/server/probes/context.ts'
 import { ssrfProbe } from '../src/server/probes/ssrf.ts'
@@ -1837,7 +1837,7 @@ describe('Phase-0 dataflow slice wiring (formerly v7-whitebox-wire)', () => {
       assert.equal(detail.code_slices_unavailable, result.codeSlices?.unavailable)
       assert.equal(detail.avg_slice_bytes, result.codeSlices?.avgBytes)
       assert.equal(detail.guard_diffs, result.codeSlices?.guardDiffs)
-      assert.equal(detail.max_slices, PHASE0_MAX_CODE_SLICES)
+      assert.equal(detail.max_slices, null, 'no implicit per-run slice cap')
     })
 
     test('no mounted graph attaches nothing and records codeSlice unavailable', async (t) => {
@@ -1934,12 +1934,10 @@ describe('Phase-0 dataflow slice wiring (formerly v7-whitebox-wire)', () => {
     }
   }
 
-  describe('v7 whitebox-wire: bounded slice budget', () => {
-    test('2,500 routes respect the 200-slice cap, slice Tier-A first and stay under 1 s', () => {
+  describe('v7 whitebox-wire: lossless slice attachment', () => {
+    test('2,500 routes are all sliced by default (no 200 cliff), Tier-A first and stay under 1 s', () => {
       const routeCount = 2_500
       const { graph, hypotheses } = syntheticGraph(routeCount)
-      // Tier-A: a single hypothesis-linked route at the very end of the graph ordering, so only
-      // priority ranking (not input order) can slice it inside the cap.
       const priorityId = `route-${routeCount - 1}`
       const started = performance.now()
       const attached = attachCodeSlicesToPhase0Hypotheses({
@@ -1949,17 +1947,21 @@ describe('Phase-0 dataflow slice wiring (formerly v7-whitebox-wire)', () => {
       })
       const elapsedMs = performance.now() - started
 
-      assert.ok(attached.summary.routes <= PHASE0_MAX_CODE_SLICES, `routes=${attached.summary.routes}`)
-      assert.equal(attached.summary.routes, PHASE0_MAX_CODE_SLICES)
-      assert.equal(attached.summary.attached, PHASE0_MAX_CODE_SLICES)
-      assert.equal(attached.summary.capped, routeCount - PHASE0_MAX_CODE_SLICES)
+      assert.equal(attached.summary.maxSlices, null)
+      assert.equal(attached.summary.routes, routeCount)
+      assert.equal(attached.summary.attached, routeCount)
+      assert.equal(attached.summary.capped, 0)
       assert.equal(attached.summary.codeSlice, 'attached')
       assert.ok((attached.summary.avgBytes ?? 0) <= 600, `avg=${attached.summary.avgBytes}`)
+      assert.ok(attached.hypotheses.every(hypothesis => hypothesis.codeSlice), 'every route-bound hypothesis carries a slice')
 
-      const priorityHypothesis = attached.hypotheses.find(hypothesis => hypothesis.routeId === priorityId)
-      assert.ok(priorityHypothesis?.codeSlice, 'Tier-A route is sliced before the long tail')
-      const unslicedTail = attached.hypotheses.find(hypothesis => hypothesis.routeId !== priorityId && !hypothesis.codeSlice)
-      assert.ok(unslicedTail, 'non-priority tail routes stay slice-free once capped')
+      // An explicit caller budget is still honored, counted (never silent), and the tail hydrates on demand.
+      const budgeted = attachCodeSlicesToPhase0Hypotheses({ graph, hypotheses, priorityRouteIds: new Set([priorityId]), maxSlices: 200 })
+      assert.equal(budgeted.summary.attached, 200)
+      assert.equal(budgeted.summary.capped, routeCount - 200)
+      assert.ok(budgeted.hypotheses.find(hypothesis => hypothesis.routeId === priorityId)?.codeSlice, 'Tier-A route is sliced before the long tail')
+      const tail = budgeted.hypotheses.find(hypothesis => hypothesis.routeId !== priorityId && !hypothesis.codeSlice)
+      assert.ok(tail?.routeId && sliceRouteOnDemand(graph, tail.routeId), 'budgeted-out tail route hydrates on demand')
 
       assert.ok(elapsedMs < 1_000, `slice attachment took ${Math.round(elapsedMs)} ms for ${routeCount} routes`)
     })

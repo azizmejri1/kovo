@@ -2808,12 +2808,11 @@ function buildGraph(
   }
 
   // Call graph edges: same-file first, then explicit import target, then namespace imports, then unambiguous repo-wide matches.
-  let edgeCount = 0
+  // Lossless: every resolved call becomes an edge (linear in already byte-bounded source); no edge-count cliff.
   for (const fn of functions) {
     const fileImports = importsByFile.get(fn.file)
     const nsFiles = namespaceImportsByFile.get(fn.file)
     for (const call of fn.calls) {
-      if (edgeCount >= 8000) break
       let target = fnByFile.get(fn.file)?.get(call)
       if (!target && fileImports) {
         const imported = fileImports.get(call)
@@ -2830,7 +2829,6 @@ function buildGraph(
       }
       if (!target || (target.name === fn.name && target.file === fn.file)) continue
       edges.push({ fromId: fnId(fn), toId: fnId(target), file: fn.file, line: fn.line, kind: 'call' })
-      edgeCount += 1
     }
   }
 
@@ -3319,69 +3317,89 @@ export function extractProgramGraph(input: {
 export interface ReversePathOptions {
   /** Hop budget for route -> controller -> service -> repository chains (default 7). */
   maxDepth?: number
+  /** Optional caller-owned result budget; omitted = every route/sink pair (no implicit path cliff). */
   maxPaths?: number
 }
 
-export function resolveRouteSinkPaths(graph: ProgramGraph, options: ReversePathOptions = {}): RouteSinkPath[] {
-  const maxDepth = Math.max(1, Math.min(options.maxDepth ?? 7, 16))
-  const maxPaths = Math.max(1, Math.min(options.maxPaths ?? 500, 5000))
-  const nodeById = new Map(graph.nodes.map(n => [n.id, n]))
-  const incoming = new Map<string, ProgramEdge[]>()
-  for (const edge of graph.edges) {
-    const list = incoming.get(edge.toId) ?? []
-    list.push(edge)
-    incoming.set(edge.toId, list)
+/** Lazily-built adjacency over one graph: `callersOf`/`calleesOf` are O(1) after a single O(E) pass per direction. */
+export interface ProgramGraphIndex {
+  nodeById: ReadonlyMap<string, ProgramNode>
+  routeById: ReadonlyMap<string, ProgramRoute>
+  callersOf(id: string): readonly ProgramEdge[]
+  calleesOf(id: string): readonly ProgramEdge[]
+}
+
+// Memo lifetime == graph lifetime (WeakMap), so retained bytes are bounded by the graph itself, never an edge count.
+const GRAPH_INDEX = new WeakMap<ProgramGraph, { sizeKey: string; index: ProgramGraphIndex }>()
+
+export function programGraphIndex(graph: ProgramGraph): ProgramGraphIndex {
+  const sizeKey = `${graph.nodes.length}:${graph.edges.length}:${graph.routes.length}`
+  const cached = GRAPH_INDEX.get(graph)
+  if (cached?.sizeKey === sizeKey) return cached.index
+  const adjacency = (key: 'fromId' | 'toId') => {
+    const map = new Map<string, ProgramEdge[]>()
+    for (const edge of graph.edges) {
+      const list = map.get(edge[key])
+      if (list) list.push(edge)
+      else map.set(edge[key], [edge])
+    }
+    return map
   }
-  const results: RouteSinkPath[] = []
-  for (const sink of graph.nodes.filter(n => n.kind === 'sink')) {
-    const walk = (current: ProgramNode, chain: ProgramNode[], visited: Set<string>) => {
-      if (results.length >= maxPaths) return
-      if (current.kind === 'route') {
-        const route = graph.routes.find(r => r.id === current.id)
-        if (route) {
-          const ordered = [...chain].reverse()
-          const key = `${route.id}:${sink.id}`
-          if (!results.some(existing => `${existing.routeId}:${existing.sinkId}` === key)) {
-            results.push({
-              routeId: route.id,
-              route,
-              sinkId: sink.id,
-              sinkKind: sink.sinkKind ?? 'other',
-              sinkFile: sink.file,
-              sinkLine: sink.line,
-              chain: ordered.map(node => ({ id: node.id, kind: node.kind, symbol: node.symbol, file: node.file, line: node.line })),
-              hops: ordered.length - 1,
-              dominatingGuards: route.guards,
-            })
+  let incoming: Map<string, ProgramEdge[]> | undefined, outgoing: Map<string, ProgramEdge[]> | undefined
+  const index: ProgramGraphIndex = {
+    nodeById: new Map(graph.nodes.map(n => [n.id, n])),
+    routeById: new Map([...graph.routes].reverse().map(r => [r.id, r])), // first route wins on duplicate ids
+    callersOf: id => (incoming ??= adjacency('toId')).get(id) ?? [],
+    calleesOf: id => (outgoing ??= adjacency('fromId')).get(id) ?? [],
+  }
+  GRAPH_INDEX.set(graph, { sizeKey, index })
+  return index
+}
+
+/**
+ * Shortest-first (BFS) lazy route -> sink path generator with a visited-set cycle guard. Yields one
+ * shortest chain per reachable (route, sink) pair; callers pull only what fits their budget. Route nodes
+ * are entered only across `client_call`/`async_dispatch` edges, so upstream entry routes chain into
+ * downstream service sinks. Omit `routeId` to walk every route in graph order.
+ */
+export function* iterateRouteSinkPaths(graph: ProgramGraph, routeId?: string | null, options: Pick<ReversePathOptions, 'maxDepth'> = {}): Generator<RouteSinkPath> {
+  const maxHops = Math.max(1, Math.min(options.maxDepth ?? 7, 16)) + 1
+  const index = programGraphIndex(graph)
+  for (const route of routeId == null ? graph.routes : [index.routeById.get(routeId)].filter(r => r !== undefined)) {
+    const start = index.nodeById.get(route.id)
+    if (!start) continue
+    const parent = new Map<string, ProgramNode | null>([[start.id, null]])
+    let frontier: ProgramNode[] = [start]
+    for (let depth = 1; depth <= maxHops && frontier.length; depth += 1) {
+      const next: ProgramNode[] = []
+      for (const node of frontier) {
+        for (const edge of index.calleesOf(node.id)) {
+          const callee = index.nodeById.get(edge.toId)
+          if (!callee || parent.has(callee.id)) continue
+          if (callee.kind === 'route' && edge.kind !== 'client_call' && edge.kind !== 'async_dispatch') continue
+          parent.set(callee.id, node)
+          if (callee.kind !== 'sink') { next.push(callee); continue }
+          const chain: ProgramNode[] = []
+          for (let hop: ProgramNode | null | undefined = callee; hop; hop = parent.get(hop.id)) chain.unshift(hop)
+          yield {
+            routeId: route.id, route, sinkId: callee.id, sinkKind: callee.sinkKind ?? 'other', sinkFile: callee.file, sinkLine: callee.line,
+            chain: chain.map(n => ({ id: n.id, kind: n.kind, symbol: n.symbol, file: n.file, line: n.line })),
+            hops: chain.length - 1, dominatingGuards: route.guards,
           }
         }
-        // Also continue walking backward across cross-service (`client_call`) and async
-        // (`async_dispatch`) edges so upstream entry routes that trigger downstream sinks are visible.
-        if (chain.length > maxDepth + 1) return
-        for (const edge of incoming.get(current.id) ?? []) {
-          if (edge.kind !== 'client_call' && edge.kind !== 'async_dispatch') continue
-          const caller = nodeById.get(edge.fromId)
-          if (!caller || visited.has(caller.id)) continue
-          visited.add(caller.id)
-          chain.push(caller)
-          walk(caller, chain, visited)
-          chain.pop()
-          visited.delete(caller.id)
-        }
-        return
       }
-      if (chain.length > maxDepth + 1) return
-      for (const edge of incoming.get(current.id) ?? []) {
-        const caller = nodeById.get(edge.fromId)
-        if (!caller || visited.has(caller.id)) continue
-        visited.add(caller.id)
-        chain.push(caller)
-        walk(caller, chain, visited)
-        chain.pop()
-        visited.delete(caller.id)
-      }
+      frontier = next
     }
-    walk(sink, [sink], new Set([sink.id]))
+  }
+}
+
+/** Eager compatibility wrapper over `iterateRouteSinkPaths` (every route/sink pair unless the caller passes `maxPaths`). */
+export function resolveRouteSinkPaths(graph: ProgramGraph, options: ReversePathOptions = {}): RouteSinkPath[] {
+  const maxPaths = options.maxPaths === undefined ? Number.POSITIVE_INFINITY : Math.max(1, options.maxPaths)
+  const results: RouteSinkPath[] = []
+  for (const path of iterateRouteSinkPaths(graph, null, options)) {
+    if (results.length >= maxPaths) break
+    results.push(path)
   }
   return results
 }
@@ -3409,18 +3427,12 @@ export function resolveRouteForLocation(
   const start = candidates.sort((a, b) => (a.kind === 'sink' ? -1 : 1) - (b.kind === 'sink' ? -1 : 1) || b.line - a.line)[0]
     ?? graph.nodes.filter(node => node.file === location.file && node.line <= location.line).sort((a, b) => b.line - a.line)[0]
   if (!start) return null
-  const nodeById = new Map(graph.nodes.map(n => [n.id, n]))
-  const incoming = new Map<string, ProgramEdge[]>()
-  for (const edge of graph.edges) {
-    const list = incoming.get(edge.toId) ?? []
-    list.push(edge)
-    incoming.set(edge.toId, list)
-  }
+  const { nodeById, routeById, callersOf } = programGraphIndex(graph)
   let best: ResolvedRouteLocation | null = null
   const walk = (current: ProgramNode, chain: ProgramNode[], visited: Set<string>) => {
     if (best && chain.length >= best.depth) return
     if (current.kind === 'route') {
-      const route = graph.routes.find(r => r.id === current.id)
+      const route = routeById.get(current.id)
       if (!route) return
       const ordered = [...chain, current].reverse()
       best = {
@@ -3432,7 +3444,7 @@ export function resolveRouteForLocation(
       return
     }
     if (chain.length > maxDepth) return
-    for (const edge of incoming.get(current.id) ?? []) {
+    for (const edge of callersOf(current.id)) {
       const caller = nodeById.get(edge.fromId)
       if (!caller || visited.has(caller.id)) continue
       visited.add(caller.id)
@@ -3625,7 +3637,7 @@ export function deriveCodeToRuntimeHypotheses(
     }
   }
 
-  for (const path of resolveRouteSinkPaths(graph, { maxDepth, maxPaths: options.maxPaths ?? 500 })) {
+  for (const path of resolveRouteSinkPaths(graph, { maxDepth, maxPaths: options.maxPaths })) {
     const noAuth = path.dominatingGuards.length === 0
     if (!noAuth) continue
     const severity = path.sinkKind === 'db_query' || path.sinkKind === 'command' ? 'critical'
@@ -4207,11 +4219,11 @@ function buildSliceFromRoute(
   options: CodeSliceBuildOptions,
 ): CodeDataflowSlice {
   const maxHops = Math.max(1, Math.min(options.maxHops ?? 8, 8))
-  const nodeGuardsById = new Map(graph.nodes.map(node => [node.id, node.guards]))
+  const { nodeById } = programGraphIndex(graph)
   const rawHops: Array<{ file: string; line: number; kind: CodeSliceHop['kind']; guards: string[] }> = []
   if (sinkPath) {
     for (const hop of sinkPath.chain.slice(0, maxHops + 1)) {
-      const nodeGuards = hop.kind === 'sink' ? [] : boundedStringList(nodeGuardsById.get(hop.id), 3)
+      const nodeGuards = hop.kind === 'sink' ? [] : boundedStringList(nodeById.get(hop.id)?.guards, 3)
       rawHops.push({
         file: hop.file,
         line: hop.line,
@@ -4296,9 +4308,8 @@ export function buildCodeDataflowSlice(
   const route = resolveSliceRoute(graph, routeRef)
   if (!route) return null
   const maxHops = Math.max(1, Math.min(options.maxHops ?? 8, 8))
-  const sinkPaths = options.sinkPaths
-    ?? resolveRouteSinkPaths(graph, { maxDepth: maxHops, maxPaths: 500 })
-  const path = bestSinkPath(sinkPaths.filter(candidate => candidate.routeId === route.id))
+  // Lazy per-route walk unless the caller shares a precomputed set: no global path budget can starve late routes.
+  const path = bestSinkPath(options.sinkPaths?.filter(candidate => candidate.routeId === route.id) ?? [...iterateRouteSinkPaths(graph, route.id, { maxDepth: maxHops })])
   const slice = buildSliceFromRoute(graph, route, path, options)
   return renderCodeDataflowSlice(slice, options.maxBytes ?? CODE_DATAFLOW_SLICE_MAX_BYTES).slice
 }
@@ -4307,26 +4318,18 @@ function resolveSliceRoute(
   graph: ProgramGraph,
   routeRef: string | Pick<ProgramRoute, 'id' | 'method' | 'path'> | { routeId?: string; method?: string; path?: string },
 ): ProgramRoute | null {
-  if (typeof routeRef === 'string') {
-    const direct = graph.routes.find(route => route.id === routeRef)
-    if (direct) return direct
-    const trimmed = routeRef.trim()
-    const methodMatch = /^([A-Za-z]+)\s+(.+)$/.exec(trimmed)
-    const method = methodMatch ? methodMatch[1].toUpperCase() : undefined
-    const path = (methodMatch ? methodMatch[2] : trimmed).trim()
-    return graph.routes.find(route =>
-      route.path === path && (!method || route.method.toUpperCase() === method)) ?? null
-  }
-  const candidate = routeRef as { id?: string; routeId?: string; method?: string; path?: string }
+  const candidate = (typeof routeRef === 'string' ? { id: routeRef } : routeRef) as { id?: string; routeId?: string; method?: string; path?: string }
   const id = candidate.id ?? candidate.routeId
-  if (id) {
-    const byId = graph.routes.find(route => route.id === id)
-    if (byId) return byId
+  const byId = id ? programGraphIndex(graph).routeById.get(id) : undefined
+  if (byId) return byId
+  let method = candidate.method?.toUpperCase(), path = candidate.path
+  if (typeof routeRef === 'string') {
+    const methodMatch = /^([A-Za-z]+)\s+(.+)$/.exec(routeRef.trim())
+    method = methodMatch?.[1].toUpperCase()
+    path = (methodMatch ? methodMatch[2] : routeRef.trim()).trim()
   }
-  if (!candidate.path) return null
-  const method = candidate.method?.toUpperCase()
-  return graph.routes.find(route =>
-    route.path === candidate.path && (!method || route.method.toUpperCase() === method)) ?? null
+  if (path === undefined || (!path && typeof routeRef !== 'string')) return null
+  return graph.routes.find(route => route.path === path && (!method || route.method.toUpperCase() === method)) ?? null
 }
 
 /**
@@ -4492,14 +4495,9 @@ export function attachCodeSlicesToHypotheses(
   hypotheses: readonly CodeToRuntimeHypothesis[],
   options: CodeSliceBuildOptions = {},
 ): Array<CodeToRuntimeHypothesis & { codeSlice?: CodeDataflowSlice }> {
-  const sinkPaths = options.sinkPaths ?? resolveRouteSinkPaths(graph, { maxDepth: options.maxHops ?? 8, maxPaths: 500 })
   return hypotheses.map(hypothesis => {
     if (!hypothesis.routeId && !hypothesis.path) return hypothesis
-    const slice = buildCodeDataflowSlice(
-      graph,
-      hypothesis.routeId ?? { method: hypothesis.method, path: hypothesis.path as string },
-      { ...options, sinkPaths },
-    )
+    const slice = buildCodeDataflowSlice(graph, hypothesis.routeId ?? { method: hypothesis.method, path: hypothesis.path as string }, options)
     return slice ? { ...hypothesis, codeSlice: slice } : hypothesis
   })
 }
