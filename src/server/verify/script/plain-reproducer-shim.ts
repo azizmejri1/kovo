@@ -37,8 +37,10 @@ export const REPRODUCER_VERIFY_CONTEXT_SHIM = [
   '    const cap = credential !== undefined ? credential : rest.capability',
   '    return cap === undefined ? rest : { ...rest, capability: capOf(cap) }',
   '  }',
-  '  const baseHttp = P.http',
-  '  P.http = function (target, opts) { return baseHttp.call(this, target, withCred(opts ?? {})) }',
+  // `ctx.http` is an SDK getter (callable + `.get/.post/...` verb helpers) that funnels every form through
+  // `httpCall`, so wrapping `httpCall` gives `{ credential }` to all of them.
+  '  const baseHttp = P.httpCall',
+  '  P.httpCall = function (target, opts) { return baseHttp.call(this, target, withCred(opts ?? {})) }',
   '  const oobApi = ctx => Object.freeze({',
   "    mint: o => ctx.oob.mint(typeof o === 'string' ? o : (o && (o.label || o.purpose)) || 'oob'),",
   '    check: h => ctx.oob.check(h),',

@@ -100,6 +100,7 @@ import {
 import type { ProveHandlerHost, ProveHttpExchangeResult, ProveHttpExchangeStamps } from '../../verify-prove-handlers.ts'
 import { buildLocalAttemptFactory } from '../script/verify-runner.ts'; import { mintTenancyCanaryIntoLedger } from '../inline/live-tenancy-verifier.ts'
 import type { LocalAttemptFactoryBaseOptions } from '../script/verify-runner.ts'
+import { normalizeSessionGroupRole, SESSION_GROUP_ROLE_HINT } from './session-group-role.ts'
 
 export const VERIFY_RPC_SDK_VERSION = 'kovo_verify/v8'
 export const VERIFY_SDK_HEADER = 'x-kovo-sdk-version'
@@ -667,10 +668,9 @@ export class VerifyRpcServer {
     const isAnonSentinel = Boolean(effectiveRawPersona && ['anonymous', 'anon', 'unauthenticated', 'none'].includes(effectiveRawPersona.toLowerCase()) && !this.options.grant.personas?.has(effectiveRawPersona))
     const persona = effectiveRawPersona && !isAnonSentinel ? effectiveRawPersona : undefined
     const session = typeof args.session === 'string' ? args.session : undefined
-    const role = typeof args.sessionGroupRole === 'string' ? args.sessionGroupRole : (typeof args.arm === 'string' ? args.arm : undefined)
-    if (role !== undefined && !['setup', 'control', 'probe', 'cleanup'].includes(role)) {
-      throw new Error(`Invalid session group role "${role}"; expected one of: setup|control|probe|cleanup.`)
-    }
+    const rawRole = typeof args.sessionGroupRole === 'string' ? args.sessionGroupRole : (typeof args.arm === 'string' ? args.arm : undefined)
+    const role = rawRole === undefined ? undefined : normalizeSessionGroupRole(rawRole) // descriptive arm labels → canonical group
+    if (rawRole !== undefined && !role) throw new Error(`Invalid session group role "${rawRole.slice(0, 64)}"; expected one of: ${SESSION_GROUP_ROLE_HINT}.`)
     const authMutation = parseVerifyAuthMutation(args.authMutation, persona)
     const brokerRequest: BrokerHttpRequest = {
       origin, method: method as BrokerHttpRequest['method'], pathAndQuery: rawPath,
