@@ -36,6 +36,7 @@ import type { ContextMessage } from './context-fork.ts'
 import type { CodeObservation, ExecutableLeadInput, LeadOracleKind } from './lead-market.ts'
 import { NON_HTTP_OPERATION_RE, normalizeHunterOperation, PARAM_SEGMENT_RE, paramAgnosticPath, parseWireDossier, trimmedStr as str, VALID_LEAD_ORACLES as VALID_ORACLES } from './lead-operation-binding.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
+import { canonicalOperationTemplate } from '../core/url/operation-suffix.ts'
 import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinator.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import { consumeSourceCallSlot, createSourceCallBudgetState, isSourceCallTool, recordSourceBudgetWireProgress, sourceCallSignature } from './source-call-budgets.ts'
@@ -75,8 +76,19 @@ export const KOVO_V11_FULL_DUPLEX_HUNTERS_ENV = 'KOVO_V11_FULL_DUPLEX_HUNTERS'
 export function isFullDuplexHuntersEnabled(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
   return ['1', 'true', 'on', 'yes'].includes((env[KOVO_V11_FULL_DUPLEX_HUNTERS_ENV] ?? '').trim().toLowerCase())
 }
-export const HUNTER_LIVE_TOOL_NAMES: readonly string[] = ['http_send', 'inspect_exchange', 'mint_canary', 'check_canary', 'run_experiment', 'verify_claim', 'verify_chain', 'race_burst', 'browser_verify']
-const HUNTER_LIVE_VERDICT_TOOLS: ReadonlySet<string> = new Set(['verify_claim', 'verify_chain'])
+export const HUNTER_LIVE_TOOL_NAMES: readonly string[] = ['http_send', 'inspect_exchange', 'mint_canary', 'check_canary', 'run_experiment', 'verify_claim', 'verify_chain', 'prove_boundary', 'race_burst', 'browser_verify']
+const HUNTER_LIVE_VERDICT_TOOLS: ReadonlySet<string> = new Set(['verify_claim', 'verify_chain', 'prove_boundary'])
+
+/**
+ * Live tools a run can actually execute for full-duplex hunters: the offered investigator tools, `verify_claim` /
+ * `run_experiment` only with their host handlers, and `prove_boundary` wherever its verdict hosts (`verify_chain` /
+ * `submit_verify_script`) are offered (it is their 1-call host-choreographed companion).
+ */
+export function offeredHunterLiveTools(activeToolNames: readonly string[], handlers: { readonly verifyClaim?: boolean; readonly runExperiment?: boolean } = {}): string[] {
+  const hostsProof = activeToolNames.includes('verify_chain') || activeToolNames.includes('submit_verify_script')
+  const offered = new Set([...activeToolNames, 'inspect_exchange', ...(handlers.verifyClaim ? ['verify_claim'] : []), ...(handlers.runExperiment ? ['run_experiment'] : []), ...(hostsProof ? ['prove_boundary'] : [])])
+  return HUNTER_LIVE_TOOL_NAMES.filter(t => offered.has(t))
+}
 const HUNTER_CONTROL_TOOL_NAMES: readonly string[] = ['submit_specialist_leads', 'complete']
 /** Asset-ID prefix of hunter sessions (multi-turn; deliberately NOT the one-shot `asset_specialist_` prefix). */
 export const HUNTER_ASSET_ID_PREFIX = 'asset_hunter_'
@@ -292,14 +304,26 @@ function renderLiveBriefLines(toolNames: readonly string[]): string[] {
   ]
 }
 
-function renderHuntBrief(lens: HunterLensConfig, input: MultiLensHuntInput, toolNames: readonly string[]): string {
-  const routeLines: string[] = []
+/**
+ * Hunter live route directory: one line per canonical OPERATION key (`POST /graphql#gql:mutation:x`, never N identical
+ * `POST /graphql` lines), deduped, with the handler `file:line` when the route carries one; byte-guarded (count reported).
+ */
+export function renderHunterRouteLines(routes: readonly (GridRoute & { readonly file?: string; readonly line?: number })[], maxChars = MAX_HUNTER_BRIEF_CHARS): { lines: string[]; omitted: number; distinct: number } {
+  const lines: string[] = [], seen = new Set<string>()
   let used = 0, omitted = 0
-  for (const r of input.routes) {
-    const line = `- ${r.method.toUpperCase()} ${normalizePathTemplate(r.pathTemplate)} (${r.origin})${r.isMutation ? ' [mutation]' : ''}`
-    if (used + line.length > MAX_HUNTER_BRIEF_CHARS) { omitted += 1; continue }
-    routeLines.push(line); used += line.length
+  for (const r of routes) {
+    const key = `${r.method.toUpperCase()} ${canonicalOperationTemplate(r.pathTemplate)} (${r.origin})`
+    if (seen.has(key)) continue
+    seen.add(key)
+    const line = `- ${key}${r.isMutation ? ' [mutation]' : ''}${r.file ? ` @ ${r.file}${r.line !== undefined ? `:${r.line}` : ''}` : ''}`
+    if (used + line.length > maxChars) { omitted += 1; continue }
+    lines.push(line); used += line.length
   }
+  return { lines, omitted, distinct: seen.size }
+}
+
+function renderHuntBrief(lens: HunterLensConfig, input: MultiLensHuntInput, toolNames: readonly string[]): string {
+  const { lines: routeLines, omitted, distinct } = renderHunterRouteLines(input.routes)
   const personas = input.principals.map(p => `${p.id}(${p.role}/${p.privilegeTier})`).join(', ')
   const obligations = (input.obligations ?? []).map(o => `- [${o.kind}] ${o.model} at ${o.file}:${o.line} (${o.enclosingSymbol})`)
   const asym = (input.authXRay?.asymmetries ?? []).map(a => `- ${a.method} ${a.path}: ${a.kind}, expected ${a.expectedGuard} (${a.file}:${a.line})`)
@@ -316,7 +340,7 @@ function renderHuntBrief(lens: HunterLensConfig, input: MultiLensHuntInput, tool
     `Allowed origins: ${input.allowedOrigins.join(', ') || '(none)'}`,
     sourceTools.length > 0 ? `Source tools available: ${sourceTools.join(', ')} (no quota).` : 'No repository source is mounted: reason over the live route directory below.',
     ...renderLiveBriefLines(toolNames),
-    `Live route directory (${routeLines.length} of ${input.routes.length}${omitted > 0 ? `; ${omitted} omitted by the byte guard — use code_graph route_handler / grep_source to reach them` : ''}):`,
+    `Live route directory (${routeLines.length} of ${distinct} distinct operation(s)${omitted > 0 ? `; ${omitted} omitted by the byte guard — use code_graph route_handler / grep_source to reach them` : ''}):`,
     ...(routeLines.length > 0 ? routeLines : ['- (no live routes discovered yet)']),
     ...(extra.length > 0 ? [extra] : []),
   ].join('\n')

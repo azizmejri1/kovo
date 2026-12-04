@@ -22,8 +22,8 @@ import {
   buildRepoSourceIndex, enclosingSymbolAt, identifiersIn, type RepoSourceFile, type RepoSourceIndex, type SymbolStyle,
 } from './data-access-obligations.ts'
 import {
-  classRoutePrefix, collectCalleeGuards, decoratorRoutePath, isOptOutGuard, nestGuardShape, nonRestrictiveRoleCheck, roleKeyGuardPart, stripOptOutGuards, unanchoredRouteHint,
-} from './policy-callee-guards.ts'
+  classRoutePrefix, collectCalleeGuards, decoratorRoutePath, dropVacuousGuards, isOptOutGuard, nestGuardShape, nonRestrictiveRoleCheck, roleKeyGuardPart, stripOptOutGuards, unanchoredRouteHint,
+} from './policy-callee-guards.ts'; import { collectVacuousGuardNames, maskDeadCode } from './guard-body-liveness.ts'
 
 export type PolicyLanguage = 'typescript' | 'python' | 'ruby' | 'go' | 'php' | 'java'
 export type PolicyGuardKind = 'role_decorator' | 'permission_decorator' | 'role_call' | 'ability_check' | 'role_comparison' | 'role_flag'
@@ -376,7 +376,7 @@ interface Unit {
 interface ParsedFile { readonly file: string; readonly lang: PolicyLanguage; readonly units: Unit[]; readonly classGuards: Array<{ cls: string; g: Guard }> }
 
 function parseFile(f: RepoSourceFile, lang: PolicyLanguage): ParsedFile {
-  const lines = f.text.split('\n'), brace = lang !== 'python' && lang !== 'ruby', style = STYLE[lang]
+  const lines = maskDeadCode(f.text).split('\n'), brace = lang !== 'python' && lang !== 'ruby', style = STYLE[lang] // live code only: dead / post-exit guards & denies never count
   // Route-registration lines bind their guards to the registered handler (see `collectRoutes`), not to the enclosing function.
   const lineGuards = lines.map((l, i) => (isRouteLine(l) ? [] : detectGuards(l, lang, i + 1, `${lines[i - 2] ?? ''}\n${lines[i - 1] ?? ''}\n`, () => lines.slice(i + 1, i + 5).join('\n'))))
   const classes: ClassInfo[] = []
@@ -658,7 +658,7 @@ export function extractPolicyModel(input: {
     }
     return { ...g, roles: rankRoles(roles) }
   }
-  const fileByRel = new Map(index.files.map(f => [f.rel, f.text])), callee = collectCalleeGuards(units, fileByRel, privRoles, rankRoles) // OWN guards, pre-resolution
+  const fileByRel = new Map(index.files.map(f => [f.rel, f.text])), callee = collectCalleeGuards(units, fileByRel, privRoles, rankRoles), vacuousGuards = collectVacuousGuardNames(index.files) // OWN guards, pre-resolution; body-inspected vacuous guard classes
   if (callee.capped) truncated = true
   const serverActions = buildServerActionMap(input.runtimeServerActions)
   const nameOwners = new Map<string, Set<string>>()
@@ -674,11 +674,11 @@ export function extractPolicyModel(input: {
         const hit = serverActions.get(lname)
         if (hit) { u.routeHint = `POST ${hit.pageRoute}#next-action:${hit.actionId.toLowerCase()}`; u.nextActionId = hit.actionId }
       }
-      u.guards = [
+      u.guards = dropVacuousGuards([
         ...u.guards, ...classGs, ...[...exact, ...byName].flatMap(r => r.guards),
         ...helperHits.map(([h, roles]) => ({ kind: 'role_call' as const, roles, line: u.start, text: h, refs: [h] })),
         ...(callee.byUnit.get(u) ?? []).filter(c => !helperHits.some(([h]) => h === c.ref)).map(c => ({ kind: 'role_call' as const, roles: [...c.roles], line: u.start, text: c.text, refs: [c.ref] })),
-      ].map(g => resolve(g, u))
+      ], vacuousGuards).map(g => resolve(g, u))
         .filter(g => g.roles.length > 0 || KEEP_WITHOUT_ROLES.has(g.kind)
           || (g.kind === 'before_action' && /authori|permission|polic|access/i.test(g.action ?? '')))
         .filter((g, k, all) => all.findIndex(o => o.line === g.line && o.roles.join() === g.roles.join() && (o.action ?? '') === (g.action ?? '')) === k)

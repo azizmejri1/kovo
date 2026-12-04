@@ -251,33 +251,45 @@ function deepRunMaxAssets(
 
 const nonEmptyStr = (v: unknown): string | undefined => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined)
 
-/** Read structured white-box code-audit suspects & chain hypotheses from storage without prose regexes. */
+/** Host producers / sources whose `det_lead` facts are trusted control signals (mirrors run-actor's M-47 rule; workers never qualify). */
+const TRUSTED_DET_LEAD_ORIGINS: ReadonlySet<string> = new Set(['host_planner', 'host_floor', 'deterministic_engine', 'program_graph'])
+const DET_LEAD_SEVERITY_PRIORITY: Readonly<Record<string, number>> = { critical: 95, high: 90, medium: 85, low: 80 }
+const isTrustedDetLead = (data: Record<string, unknown>): boolean => data.kind === 'det_lead' && data.untrusted !== true && data.producer !== 'worker' && data.source !== 'worker'
+  && (TRUSTED_DET_LEAD_ORIGINS.has(String(data.producer ?? '')) || TRUSTED_DET_LEAD_ORIGINS.has(String(data.source ?? '')))
+
+/**
+ * Read structured white-box code-audit suspects, Phase 0 Program-Graph `det_lead` slices (host-trusted only), and chain
+ * hypotheses from storage without prose regexes. Both fact families seed the engine's starting leads.
+ */
 export function loadCodeAuditHypothesesFromStorage(storage: V9Option7StorageSeam, runId: string): CodeAuditHypothesis[] {
   const out: CodeAuditHypothesis[] = []
   const seenFactIds = new Set<string>()
   try {
     const explicitFacts = storage.listFacts?.(runId, { includeTainted: false, kind: 'code_audit_suspect', limit: 200 }) ?? []
+    const detLeadNotes = storage.listFacts?.(runId, { includeTainted: false, kind: 'note', limit: 400 }) ?? [] // det_lead slices are host `note` facts
     const generalFacts = storage.listFacts?.(runId, { includeTainted: false, limit: 200 }) ?? []
-    for (const fact of [...explicitFacts, ...generalFacts]) {
+    for (const fact of [...explicitFacts, ...detLeadNotes, ...generalFacts]) {
       if (fact.tainted || seenFactIds.has(fact.id)) continue
       const data = fact.data && typeof fact.data === 'object' ? fact.data : {}
       const isSuspect = fact.kind === 'code_audit_suspect' || data.subkind === 'code_audit_suspect'
-      if (!isSuspect) continue
+      const isDetLead = !isSuspect && isTrustedDetLead(data)
+      if (!isSuspect && !isDetLead) continue
       seenFactIds.add(fact.id)
       const tier = typeof data.recommendedTier === 'number' && Number.isFinite(data.recommendedTier) ? data.recommendedTier : 2
       const priority = typeof data.priority === 'number' && Number.isFinite(data.priority)
-        ? data.priority : (tier >= 3 ? 95 : tier === 2 ? 85 : 80)
+        ? data.priority : isDetLead ? (DET_LEAD_SEVERITY_PRIORITY[String(data.severity ?? '').toLowerCase()] ?? 85) : (tier >= 3 ? 95 : tier === 2 ? 85 : 80)
       const origin = nonEmptyStr(fact.origin)
       const method = nonEmptyStr(data.method)
-      const pathTemplate = nonEmptyStr(data.pathTemplate) ?? nonEmptyStr(data.path)
-      const routeOrAction = nonEmptyStr(data.routeOrAction) ?? nonEmptyStr(data.endpoint)
+      const endpoint = nonEmptyStr(data.endpoint)
+      const pathTemplate = nonEmptyStr(data.pathTemplate) ?? nonEmptyStr(data.path) ?? (isDetLead && endpoint?.startsWith('/') ? endpoint : undefined)
+      const routeOrAction = nonEmptyStr(data.routeOrAction) ?? endpoint
       const file = nonEmptyStr(data.file)
       const line = typeof data.line === 'number' && Number.isFinite(data.line) ? data.line : undefined
       const sinkKind = nonEmptyStr(data.sinkKind)
       const authCheck = nonEmptyStr(data.authCheck)
       const ownershipCheck = nonEmptyStr(data.ownershipCheck)
       const category = nonEmptyStr(data.category)
-      const detail = nonEmptyStr(data.hypothesis)
+      const detail = nonEmptyStr(data.hypothesis) ?? (isDetLead ? nonEmptyStr(data.reason) : undefined)
       out.push({
         id: fact.id,
         ...(origin ? { origin } : {}), ...(method ? { method } : {}), ...(pathTemplate ? { pathTemplate } : {}),

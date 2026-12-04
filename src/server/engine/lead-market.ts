@@ -32,6 +32,8 @@ export const HIGH_CONFIDENCE_LEAD_EVIDENCE = 0.7
 export const leadEscalationRejectThreshold = (evidenceStrength: number): number => (evidenceStrength >= HIGH_CONFIDENCE_LEAD_EVIDENCE ? 1 : LEAD_ESCALATION_REJECT_THRESHOLD)
 /** Per-lead Wave-2 deepening cap: a high-signal unconfirmed lead is re-queued at most once (never loops). */
 export const MAX_LEAD_DEEPENINGS = 1
+/** Attempts before a choreography-failed (inconclusive, never refuted) lead stops re-queueing. */
+export const MAX_INCONCLUSIVE_LEAD_ATTEMPTS = 2
 const WORKFLOW_SPECIALIST_ID = 'workflow_synthesizer' // stamped by `workflowPlanToLeadInput`
 
 export type LeadOracleKind =
@@ -463,6 +465,21 @@ export class LeadMarket {
     return lead
   }
 
+  /**
+   * A proof attempt that failed on host choreography / setup / bookkeeping (not a live denial): never refuted, never charged
+   * to the vuln-class posterior. Re-queued while `attempts < MAX_INCONCLUSIVE_LEAD_ATTEMPTS`, then parked as resolved
+   * (still Wave-2 deepenable) so the frontier converges.
+   */
+  recordInconclusive(leadId: string): ExecutableLead | null {
+    const lead = this.leads.get(leadId)
+    if (!lead || lead.status !== 'in_flight') return lead ?? null
+    if (lead.attempts < MAX_INCONCLUSIVE_LEAD_ATTEMPTS) { lead.status = 'queued'; lead.priorityScore = this.scoreLead(lead); return lead }
+    lead.status = 'escalated_resolved'
+    this.resolvedOperations.add(lead.operationKey)
+    this.resolvedObligations.add(lead.id)
+    return lead
+  }
+
   markEscalated(leadId: string): ExecutableLead | null {
     const lead = this.leads.get(leadId)
     if (!lead) return null
@@ -741,57 +758,5 @@ export function buildUnmappedEndpointSweepLeads(
   return out
 }
 
-const ROUTE_DIR_MUTATION_VERBS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
-
-/** Compact deduped exact-route directory by approved origin (extracted from `option7-coordinator.ts` for the 800-LOC cap). */
-export function renderOriginRouteDirectory(input: {
-  readonly asset: CrownJewelAsset
-  readonly allowedOrigins: readonly string[]
-  readonly liveRoutes: readonly GridRoute[]
-  readonly authXRay: { readonly routes: ReadonlyArray<{ readonly service: string; readonly method: string; readonly path: string }>; readonly asymmetries: ReadonlyArray<{ readonly method: string; readonly path: string }> } | null
-  readonly serviceOriginMap: Readonly<Record<string, readonly string[]>>
-  readonly maxEntries?: number
-  readonly perOriginFloor?: number
-}): string {
-  const maxEntries = input.maxEntries ?? 24
-  const perOriginFloor = input.perOriginFloor ?? 4
-  const primary = input.allowedOrigins[0] ?? ''
-  const split = (raw: string): string => { try { return new URL(raw.trim()).origin.toLowerCase() } catch { return '' } }
-  const methodPath = (method: string, path: string): string => `${method} ${normalizePathTemplate(path)}`
-  const assetKeys = new Set(input.asset.routes.map(r => methodPath(r.method.toUpperCase(), r.pathTemplate)))
-  const asymKeys = new Set((input.authXRay?.asymmetries ?? []).map(f => methodPath(f.method.toUpperCase(), f.path)))
-  type Entry = { origin: string; method: string; path: string; score: number; tags: string[] }
-  const entries = new Map<string, Entry>()
-  const add = (originRaw: string, methodRaw: string, path: string, isMutation: boolean, source: 'live' | 'xray'): void => {
-    const origin = split(originRaw), method = methodRaw.toUpperCase() === 'ALL' ? 'GET' : methodRaw.toUpperCase()
-    if (!origin || !input.allowedOrigins.includes(origin) || !path.startsWith('/') || normalizePathTemplate(path) === '/') return
-    const mp = methodPath(method, path), key = `${origin} ${mp}`, existing = entries.get(key)
-    if (existing) { if (!existing.tags.includes(source)) { existing.tags.push(source); existing.score += 2 } return }
-    const tags: string[] = [source]; let score = (source === 'live' ? 2 : 0) + (origin !== primary ? 6 : 0)
-    if (assetKeys.has(mp)) { score += 5; tags.push('asset') }
-    if (isMutation) { score += 3; tags.push('mutation') }
-    if (asymKeys.has(mp)) { score += 3; tags.push('auth_asymmetry') }
-    entries.set(key, { origin, method, path, score, tags })
-  }
-  for (const r of input.liveRoutes) if (!r.origin.startsWith('service:')) add(r.origin, r.method, r.pathTemplate, r.isMutation, 'live')
-  for (const r of input.authXRay?.routes ?? []) {
-    const mapped = input.serviceOriginMap[`service:${r.service.toLowerCase()}`] ?? []
-    if (mapped.length === 1) add(mapped[0]!, r.method, r.path, ROUTE_DIR_MUTATION_VERBS.has(r.method.toUpperCase()), 'xray')
-  }
-  if (entries.size === 0) return ''
-  const byOrigin = new Map<string, Entry[]>(input.allowedOrigins.map(o => [o, []]))
-  for (const e of entries.values()) byOrigin.get(e.origin)!.push(e)
-  for (const list of byOrigin.values()) list.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path) || a.method.localeCompare(b.method))
-  const chosen = new Set<Entry>()
-  for (const list of byOrigin.values()) for (const e of list.slice(0, perOriginFloor)) if (chosen.size < maxEntries) chosen.add(e)
-  for (const e of [...entries.values()].sort((a, b) => b.score - a.score)) { if (chosen.size >= maxEntries) break; chosen.add(e) }
-  const lines = [`## Exact Known Routes by Origin (${chosen.size} of ${entries.size} known; X-Ray + live discovery — use these exact paths, do NOT guess unlisted routes)`]
-  for (const [origin, list] of byOrigin) {
-    const picked = list.filter(e => chosen.has(e))
-    const role = origin === primary ? 'primary origin' : 'SECONDARY origin — under-probed, exercise its real routes and cross-service hops'
-    lines.push(`### ${origin} (${role}; ${list.length} known route(s))`)
-    if (picked.length === 0) lines.push('- (no exact routes known yet — start from GET / and follow returned links)')
-    for (const e of picked) lines.push(`- ${e.method} ${e.path} [${e.tags.join(',')}]`)
-  }
-  return lines.join('\n')
-}
+/** Investigator route directory (moved to `route-directory.ts` for the 800-LOC cap; canonical operation-key dedup). */
+export { renderOriginRouteDirectory } from './route-directory.ts'

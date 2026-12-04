@@ -7,7 +7,9 @@
  *   control character, or symlink whose realpath escapes `repoDir`.
  * - Enforces a strict 256KB per-file cap, a 120-line default read window (opt-in `maxLines` up to
  *   250 lines / 12 KB for coherent handler -> middleware -> sink slices; a `startLine`-only read
- *   auto-extends to the end of the enclosing brace block), and a 25-hit literal substring grep cap.
+ *   auto-extends to the end of the enclosing brace block), and a 25-hit literal substring grep cap. grep_source scans files in
+ *   prioritized order (route / resolver / guard surfaces first, fair-shared across monorepo packages) so a large frontend
+ *   package can never starve the backend (`discovery/workspace-file-budget.ts`); symlinks are never followed by the walk.
  * - App-unit awareness: a directory `path` returns a bounded sibling-file listing, and every file
  *   read reports its nearest App Unit root (closest ancestor carrying a package/repo marker).
  * - ZERO regexes, ZERO dynamic `RegExp`, ZERO network calls, ZERO mutations.
@@ -17,6 +19,7 @@ import { join, relative, resolve, sep } from 'node:path'
 import type { CodeAuditHypothesis, CrownJewelAsset } from './asset-triage.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
+import { enumerateWorkspaceFiles, selectWorkspaceFiles, workspaceEnumerationCeiling } from '../discovery/workspace-file-budget.ts'
 
 export interface AuthXRayCodeSlice {
   readonly file: string
@@ -58,7 +61,8 @@ const APP_ROOT_MARKERS: readonly string[] = [
 ]
 const MAX_LINE_CHARS = 400
 const MAX_GREP_MATCHES = 25
-const MAX_GREP_FILES = 600
+/** Files scanned per grep_source call; selection is prioritized + fair-shared across workspace packages (`selectWorkspaceFiles`). */
+const MAX_GREP_FILES = 6000
 const MAX_GREP_SNIPPET_CHARS = 180
 const MAX_QUERY_CHARS = 200
 const EXCLUDED_DIRS: ReadonlySet<string> = new Set([
@@ -291,8 +295,7 @@ export function executeGrepSource(repoDir: string, args: GrepSourceArgs): string
   const maxMatches = Math.min(MAX_GREP_MATCHES, Math.max(1, reqMax))
   const needle = query.toLowerCase()
   const matches: string[] = []
-  const visitedDirs = new Set<string>()
-  let filesScanned = 0
+  let filesScanned = 0, filesDeferred = 0
   let truncated = false
 
   const scanFile = (realFile: string): void => {
@@ -315,41 +318,30 @@ export function executeGrepSource(repoDir: string, args: GrepSourceArgs): string
     }
   }
 
-  const walkDir = (dirPath: string): void => {
-    if (matches.length >= maxMatches || filesScanned >= MAX_GREP_FILES) { truncated = true; return }
-    if (visitedDirs.has(dirPath)) return
-    visitedDirs.add(dirPath)
-    let entries: string[]
-    try { entries = readdirSync(dirPath).sort() } catch { return }
-    for (const entry of entries) {
-      if (matches.length >= maxMatches || filesScanned >= MAX_GREP_FILES) { truncated = true; return }
-      const child = join(dirPath, entry)
-      let lst: ReturnType<typeof lstatSync>
-      try { lst = lstatSync(child) } catch { continue }
-      let realChild: string
-      try { realChild = lst.isSymbolicLink() ? realpathSync(child) : child } catch { continue }
-      if (!isInsideRoot(jailed.canonicalRoot, realChild)) continue
-      let st: ReturnType<typeof statSync>
-      try { st = lst.isSymbolicLink() ? statSync(realChild) : lst } catch { continue }
-      if (st.isDirectory()) {
-        if (!EXCLUDED_DIRS.has(entry) && !entry.startsWith('.')) walkDir(realChild)
-      } else if (st.isFile()) {
-        scanFile(realChild)
-      }
-    }
-  }
-
   try {
     const startStat = statSync(jailed.fullPath)
     if (startStat.isFile()) scanFile(jailed.fullPath)
-    else if (startStat.isDirectory()) walkDir(jailed.fullPath)
+    else if (startStat.isDirectory()) {
+      const walk = enumerateWorkspaceFiles(jailed.fullPath, {
+        maxEntries: workspaceEnumerationCeiling(MAX_GREP_FILES),
+        includeDir: name => !EXCLUDED_DIRS.has(name) && !name.startsWith('.'),
+        includeFile: (_name, _rel, size) => size <= MAX_SOURCE_FILE_BYTES,
+      })
+      const picked = selectWorkspaceFiles(walk.entries, MAX_GREP_FILES)
+      if (walk.enumerationCapped || picked.deferred > 0) filesDeferred = picked.deferred + (walk.enumerationCapped ? 1 : 0)
+      for (const entry of picked.selected) {
+        if (matches.length >= maxMatches) { truncated = true; break }
+        if (isInsideRoot(jailed.canonicalRoot, entry.full)) scanFile(entry.full)
+      }
+    }
   } catch {
     return sourceError('grep_source', 'READ_ERROR', `Unable to traverse '${jailed.relPath || '.'}'.`, 'Verify pathPrefix points to an existing directory or file inside the repository.')
   }
 
   return JSON.stringify({
     ok: true, tool: 'grep_source', query, pathPrefix: jailed.relPath,
-    matchCount: matches.length, truncated, filesScanned, matches,
+    matchCount: matches.length, truncated: truncated || (filesDeferred > 0 && matches.length < maxMatches), filesScanned,
+    ...(filesDeferred > 0 ? { filesDeferred } : {}), matches,
   })
 }
 
