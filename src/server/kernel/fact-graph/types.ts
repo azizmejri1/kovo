@@ -4,7 +4,7 @@
  * Strictly pure leaf module: type-only imports from `protocol/operation-ir.ts`, zero runtime I/O,
  * zero wall-clock or random calls, zero module-level mutable state, lines <= 160 chars.
  */
-import type { ProtocolTransport, SemanticOutcome } from '../../protocol/operation-ir.ts'
+import type { ArgSlot, ProtocolTransport, SemanticOutcome } from '../../protocol/operation-ir.ts'
 
 export type FactExchangeArm = 'setup' | 'probe' | 'control' | 'readback' | 'other'
 
@@ -84,15 +84,10 @@ export interface FactExchange {
   readonly isMasked: boolean
   readonly entityId: string | null
   readonly objectIds: readonly string[]
-  readonly requestHeaders: Readonly<Record<string, string>>
-  readonly requestBody: string | null
-  readonly requestJson: unknown
-  readonly responseHeaders: Readonly<Record<string, string>>
-  readonly responseBody: string | null
-  readonly responseJson: unknown
-  readonly emittedCapabilities: readonly string[]
-  readonly consumedCapabilities: readonly string[]
-  readonly hasAuthHeaders: boolean
+  readonly requestHeaders: Readonly<Record<string, string>>; readonly requestBody: string | null; readonly requestJson: unknown
+  readonly args: Readonly<Record<string, unknown>>; readonly argSlots: readonly ArgSlot[]; readonly decodeSucceeded: boolean
+  readonly responseHeaders: Readonly<Record<string, string>>; readonly responseBody: string | null; readonly responseJson: unknown
+  readonly emittedCapabilities: readonly string[]; readonly consumedCapabilities: readonly string[]; readonly hasAuthHeaders: boolean
 }
 
 export interface MintedCanaryFact {

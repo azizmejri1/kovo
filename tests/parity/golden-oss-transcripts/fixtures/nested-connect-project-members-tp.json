@@ -6,7 +6,7 @@
   "phase": 2,
   "transport": "rest",
   "oracle": "tenancy_canary",
-  "expectedCurrentConfirm": false,
+  "expectedCurrentConfirm": true,
   "origin": "http://127.0.0.1",
   "personas": [
     {

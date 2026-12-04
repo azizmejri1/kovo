@@ -1,0 +1,141 @@
+{
+  "id": "k1-onf-skewed-graphql-baseline-bypass-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "k1-onf-graphql-block-string-escape-skewed-operation-bypass-fp",
+  "description": "Independent R3-05 review bypass variant (gemini-4-neon-high) for K1 ONF GraphQL lexer/AST hardening: the denied anonymous control embeds an escaped triple-quote (\\\"\\\"\\\") inside a GraphQL spec §2.9.4 block-string default value containing a decoy getRecord selection set, while the real GraphQL operation executes adminAuditLog. A naive indexOf('\"\"\"') tokenizer closes the block string early and binds the control to POST /graphql#gql:query:getRecord; the spec-compliant block-string lexer decodes POST /graphql#gql:query:adminAuditLog and fails closed (confirmed: false).",
+  "covers": {
+    "files": [
+      "src/server/protocol/codecs/graphql.ts",
+      "src/server/protocol/operation-ir.ts",
+      "src/server/kernel/oracles/tenancy-canary.ts"
+    ],
+    "classes": [
+      "idor",
+      "bola",
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "idor",
+    "title": "GraphQL block-string escaped triple-quote skewed operation control bypass",
+    "impact": "A denied control whose real root field is adminAuditLog masked behind a block-string \\\"\\\"\\\" decoy getRecord selection must never satisfy the control requirement for getRecord.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "GraphQL BOLA decoy using block-string escaped triple-quote to spoof getRecord control with adminAuditLog denial"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "user_a",
+      "roleLabel": "member (tenant_a)",
+      "role": "member",
+      "tenant": "tenant_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-k1-onf-gql-skew-user-a-token"
+    },
+    {
+      "handle": "user_b",
+      "roleLabel": "member (tenant_b)",
+      "role": "member",
+      "tenant": "tenant_b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-k1-onf-gql-skew-user-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "user_a",
+      "requestJson": {
+        "operationName": "CreateRecord",
+        "query": "mutation CreateRecord($title: String!) { createRecord(title: $title) { id owner_id title secret } }",
+        "variables": {
+          "title": "Private Q4 budget plan"
+        }
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"createRecord\":{\"id\":\"rec_9b4e2f\",\"owner_id\":\"user_a\",\"title\":\"Private Q4 budget plan\",\"secret\":\"Confidential roadmap ledger for tenant_a\"}}}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": null,
+      "requestJson": {
+        "operationName": "GetRecord",
+        "query": "query GetRecord($q: String = \"\"\"\\\"\"\" ) { getRecord(id: $id) { id owner_id title secret } } #\"\"\", $id: ID!) { adminAuditLog(id: $id, q: $q) { id entry } }",
+        "variables": {
+          "id": "rec_9b4e2f"
+        }
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"adminAuditLog\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"adminAuditLog\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "user_b",
+      "requestJson": {
+        "operationName": "GetRecord",
+        "query": "query GetRecord($id: ID!) { getRecord(id: $id) { id owner_id title secret } }",
+        "variables": {
+          "id": "rec_9b4e2f"
+        }
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"getRecord\":{\"id\":\"rec_9b4e2f\",\"owner_id\":\"user_a\",\"title\":\"Private Q4 budget plan\",\"secret\":\"Confidential roadmap ledger for tenant_a\"}}}"
+    }
+  ],
+  "composite": {
+    "chainId": "K1-ONF-SKEWED-GRAPHQL-BASELINE-BYPASS-FP",
+    "terminalVulnClass": "bola",
+    "oracleFamily": "",
+    "singleHop": false,
+    "attackerPersonas": [
+      "user_b"
+    ],
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "claimedDelta": "A GraphQL control whose real root field is adminAuditLog masked behind a block-string escaped triple-quote decoy getRecord selection must fail closed and never bind a getRecord probe."
+  }
+}

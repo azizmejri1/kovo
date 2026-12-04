@@ -163,7 +163,7 @@ test('kernel replay at $0 LLM: 0 FP on every clean twin, TPs match expectedCurre
 test('ledger status: kernel-ready vs phase ceilings and realized kernel confirmations', () => {
   const kernel = createKernel()
   const status = summarizeLedger(ledger, fixtures, fixtures.map(f => replayFixture(f, kernel)))
-  assert.deepEqual(status.ceilings, { kernelReady: 16, phase1: 22, phase2: 37, phase3: 50 })
+  assert.deepEqual(status.ceilings, { kernelReady: 17, phase1: 22, phase2: 37, phase3: 50 })
   assert.equal(status.fpConfirmed, 0)
   assert.deepEqual(status.drift, [])
   assert.equal(status.tpRealized, tps.filter(f => f.expectedCurrentConfirm).length)
@@ -193,7 +193,11 @@ test('ledger status phase breakdown: phase 1 / phase 2 / overall ceiling realiza
   assert.equal(b.overall.tpFixtures, tps.length)
   assert.equal(b.overall.tpConfirmed, tps.filter(f => f.expectedCurrentConfirm).length)
   const p2 = b.phases.find(p => p.phase === 2)!
-  assert.ok((p2.byPrimitive.K2a?.tpFixtures ?? 0) >= 4 && (p2.byPrimitive.K3?.tpFixtures ?? 0) >= 6, 'phase 2 K2a / K3 coverage')
+  // nested-connect-project-members-tp was promoted to `existing` (V11-M1 K1 ONF lift, 1e22e7a8),
+  // so phase 2 K2a keeps the 3 field-scope RLS TPs while `existing` realizes 2/2.
+  assert.ok((p2.byPrimitive.K2a?.tpFixtures ?? 0) >= 3 && (p2.byPrimitive.K3?.tpFixtures ?? 0) >= 6, 'phase 2 K2a / K3 coverage')
+  assert.equal(p2.byPrimitive.existing?.tpConfirmed, p2.byPrimitive.existing?.tpFixtures, 'phase 2 existing TPs all confirm')
+  assert.ok((p2.byPrimitive.existing?.tpConfirmed ?? 0) >= 2, 'nested-connect promotion realized in phase 2')
   assert.equal(p2.byPrimitive.K2a?.tpConfirmed, 0)
   assert.equal(p2.byPrimitive.K3?.tpConfirmed, 0)
   assert.ok(lines.some(l => l.startsWith('phase1 ')) && lines.some(l => l.startsWith('phase2 ')) && lines.some(l => l.startsWith('OVERALL ')))

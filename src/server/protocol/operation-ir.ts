@@ -18,10 +18,13 @@
  * Pure, synchronous, zero I/O, zero external dependencies — importable by the confirmation kernel.
  */
 import { normalizePathTemplate } from '../core/url/path-shape.ts'
-import { decodeGraphqlRequest, decodeGraphqlResponse, graphqlOverlapSets, graphqlResponseHasTypedTargetDenial, inspectGraphqlRequestView, type GraphqlSlotInfo, type GraphqlSlotSelection } from './codecs/graphql.ts'
+import {
+  decodeGraphqlRequest, decodeGraphqlResponse, graphqlOverlapSets, graphqlResponseHasTypedTargetDenial,
+  inspectGraphqlRequestView, parseGraphqlOperationSelection, type GraphqlSlotInfo, type GraphqlSlotSelection,
+} from './codecs/graphql.ts'
 import { decodeJsonRpcRequest, decodeJsonRpcResponse, decodeWsRequest, decodeWsResponse, isWebSocketRequest } from './codecs/jsonrpc-ws.ts'
 import { decodeNextActionRequest, decodeNextActionResponse } from './codecs/next-action.ts'
-import { decodeRestRequest, decodeRestResponse, isRecord, isSubstantive, parseJsonLoose } from './codecs/rest.ts'
+import { decodeRestRequest, decodeRestResponse, headerCI, isRecord, isSubstantive, parseJsonLoose } from './codecs/rest.ts'
 import { decodeTrpcRequest, decodeTrpcResponse } from './codecs/trpc.ts'
 export type { GraphqlSlotInfo, GraphqlSlotSelection }
 
@@ -84,6 +87,7 @@ export interface ProtocolRequestView {
   readonly pathTemplate: string
   readonly query: Readonly<Record<string, string>>
   readonly headers: Readonly<Record<string, string>>
+  readonly hasDuplicateQueryKey?: boolean
   readonly bodyText?: string
   readonly bodyJson?: unknown
 }
@@ -125,15 +129,22 @@ function lowerHeaders(headers: Readonly<Record<string, string>> | undefined): Re
 
 function toRequestView(req: ProtocolRequestInput): ProtocolRequestView {
   const rawPath = (typeof req.path === 'string' ? req.path : '/').replace(ABSOLUTE_URL_PREFIX_RE, '') || '/'
-  const qIdx = rawPath.indexOf('?')
-  const query: Record<string, string> = {}
-  if (qIdx >= 0) for (const [k, v] of new URLSearchParams(rawPath.slice(qIdx + 1).split('#')[0])) query[k] = v
-  for (const [k, v] of Object.entries(req.query ?? {})) if (typeof v === 'string') query[k] = v
+  const qIdx = rawPath.indexOf('?'), query: Record<string, string> = {}
+  let dup = false
+  if (qIdx >= 0) {
+    for (const [k, v] of new URLSearchParams(rawPath.slice(qIdx + 1).split('#')[0])) { if (hasOwn.call(query, k)) dup = true; query[k] = v }
+  }
+  for (const [k, v] of Object.entries(req.query ?? {})) {
+    if (typeof v !== 'string') continue
+    if (hasOwn.call(query, k) && query[k] !== v) dup = true
+    query[k] = v
+  }
   const bodyText = typeof req.body === 'string' ? req.body : undefined
   const bodyJson = req.body !== undefined && req.body !== null && typeof req.body !== 'string' ? req.body : parseJsonLoose(bodyText)
   return {
     origin: normalizeOrigin(req.origin), method: (req.method ?? 'GET').trim().toUpperCase() || 'GET', pathTemplate: normalizePathTemplate(rawPath),
-    query, headers: lowerHeaders(req.headers), ...(bodyText !== undefined ? { bodyText } : {}), ...(bodyJson !== undefined ? { bodyJson } : {}),
+    query, headers: lowerHeaders(req.headers), ...(dup ? { hasDuplicateQueryKey: true } : {}),
+    ...(bodyText !== undefined ? { bodyText } : {}), ...(bodyJson !== undefined ? { bodyJson } : {}),
   }
 }
 
@@ -308,4 +319,138 @@ export function describeSemanticOutcome(
     ...(multiplexed ? { operation: req.operationKey } : {}), semanticOutcome: res.outcome,
     ...(contradicts2xx ? { semanticHint: `HTTP ${status} but the ${req.transport} envelope decoded as '${res.outcome}'${reason}: NOT a succeeding operation — do not cite it in verify_chain; pivot persona/capability or fix the request.` } : {}),
   }
+}
+
+const hasOwn = Object.prototype.hasOwnProperty
+const GQL_ENV_ALLOWED: ReadonlySet<string> = new Set(['query', 'operationName', 'variables', 'extensions'])
+const TRPC_QUERY_ALLOWED: ReadonlySet<string> = new Set(['input', 'batch'])
+const GQL_VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
+const BAD_PERCENT_RE = /%(?![0-9a-fA-F]{2})/
+const MAX_IR_ARG_DEPTH = 6
+const isActionKey = (k: string): boolean => k.trim().toLowerCase().startsWith('$action_id_')
+
+export function graphqlCollectionSelectionMatches(vReq: ProtocolRequestInput, aReq: ProtocolRequestInput): boolean {
+  const vv = toRequestView(vReq), av = toRequestView(aReq)
+  const vs = inspectGraphqlRequestView(vv), as = inspectGraphqlRequestView(av), ve = rawGqlEnvs(vv), ae = rawGqlEnvs(av)
+  if (!vs?.length || !as || !ve || !ae || vs.length !== as.length || ve.length !== vs.length || ae.length !== as.length) return false
+  if (vs.some(s => s.truncated) || as.some(s => s.truncated)) return false
+  const strOf = (x: unknown, k: string): string | undefined => isRecord(x) && typeof x[k] === 'string' ? x[k] as string : undefined
+  for (let i = 0; i < vs.length; i += 1) {
+    const v = vs[i]!, a = as[i]!, vq = strOf(ve[i], 'query'), aq = strOf(ae[i], 'query')
+    if (vq === undefined || aq === undefined) {
+      if (vq !== aq || !v.persistedHash || v.persistedHash !== a.persistedHash) return false
+      continue
+    }
+    const vp = parseGraphqlOperationSelection(vq, strOf(ve[i], 'operationName'))
+    const ap = parseGraphqlOperationSelection(aq, strOf(ae[i], 'operationName'))
+    if (!vp?.hasDirectId || !ap?.hasDirectId || vp.sig !== ap.sig) return false
+  }
+  return true
+}
+function rawGqlEnvs(v: ProtocolRequestView): unknown[] | null {
+  if (v.hasDuplicateQueryKey) return null
+  const qk = Object.keys(v.query); if (qk.some(k => !GQL_ENV_ALLOWED.has(k))) return null
+  const hasB = v.bodyJson !== undefined || Boolean(typeof v.bodyText === 'string' && v.bodyText.trim())
+  const qEnv = () => typeof v.query.query === 'string' || typeof v.query.extensions === 'string' ? [v.query] : []
+  if (v.method === 'GET') return hasB ? null : qEnv()
+  if (headerCI(v.headers, 'content-type').toLowerCase().includes('application/graphql') && typeof v.bodyText === 'string' && v.bodyText.trim()) {
+    return hasOwn.call(v.query, 'query') ? null : [{ ...v.query, query: v.bodyText }]
+  }
+  if (!hasB) return qEnv()
+  return qk.length ? null : Array.isArray(v.bodyJson) ? v.bodyJson.slice(0, 32) : isRecord(v.bodyJson) ? [v.bodyJson] : null
+}
+export function decodeRequestArgsMeta(
+  req: ProtocolRequestInput, decoded: DecodedRequest,
+): { readonly args: Readonly<Record<string, unknown>>; readonly decodeSucceeded: boolean } {
+  const v = toRequestView(req), raw = typeof req.body === 'string' ? req.body.trim() : ''
+  const hasB = req.body != null && (typeof req.body !== 'string' || raw.length > 0), out: Record<string, unknown> = { ...decoded.args }
+  const ret = (ok: boolean) => ({ args: Object.freeze(out), decodeSucceeded: ok })
+  if (v.hasDuplicateQueryKey || BAD_PERCENT_RE.test(typeof req.path === 'string' ? req.path : '')
+    || (hasB && headerCI(v.headers, 'content-encoding').length > 0)) return ret(false)
+  if (decoded.transport === 'rest') {
+    if (!hasB || isRecord(v.bodyJson)) return ret(true)
+    if (typeof req.body === 'string' && headerCI(v.headers, 'content-type').toLowerCase().includes('application/x-www-form-urlencoded')) {
+      const s = raw.split('&').filter(Boolean); return ret(s.length > 0 && s.every(x => x.includes('=') && !BAD_PERCENT_RE.test(x)))
+    }
+    return ret(false)
+  }
+  if (decoded.transport === 'graphql') {
+    const slots = inspectGraphqlRequestView(v), envs = rawGqlEnvs(v)
+    if (!slots?.length || !envs || slots.some(s => s.truncated) || envs.length !== slots.length) return ret(false)
+    for (let i = 0; i < envs.length; i += 1) {
+      const env = envs[i]; if (!isRecord(env) || Object.keys(env).some(k => !GQL_ENV_ALLOWED.has(k))) return ret(false)
+      let pv: Record<string, unknown> = {}
+      if (env.variables != null && env.variables !== '') {
+        const p = isRecord(env.variables) ? env.variables : (typeof env.variables === 'string' ? parseJsonLoose(env.variables) : undefined)
+        if (!isRecord(p) || Object.keys(p).some(k => !GQL_VAR_NAME_RE.test(k))) return ret(false)
+        pv = p
+      }
+      if (typeof env.query === 'string') {
+        const sel = parseGraphqlOperationSelection(env.query, typeof env.operationName === 'string' ? env.operationName : undefined, pv)
+        if (!sel) return ret(false)
+        const pfx = decoded.isBatch ? `${i}.` : ''
+        for (const [k, val] of Object.entries(sel.inlineArgs)) out[`${pfx}${k}`] = val
+      }
+    }
+    return ret(true)
+  }
+  if (decoded.transport === 'trpc') {
+    if (Object.keys(v.query).some(k => !TRPC_QUERY_ALLOWED.has(k))) return ret(false)
+    const rawN = (v.pathTemplate.split('/').filter(Boolean).pop() ?? '').split(',').map(s => s.trim()).filter(Boolean).length
+    if (rawN === 0 || rawN > 32) return ret(false)
+    const okBatch = (x: unknown): boolean => isRecord(x) && Object.keys(x).every(k => /^(?:0|[1-9]\d*)$/.test(k) && Number(k) < rawN)
+    if (v.method === 'GET') {
+      if (hasB) return ret(false)
+      if (typeof v.query.input === 'string' && v.query.input.trim()) {
+        const p = parseJsonLoose(v.query.input)
+        if (p === undefined || (decoded.isBatch && !okBatch(p))) return ret(false)
+      }
+      return ret(true)
+    }
+    if (hasOwn.call(v.query, 'input')) return ret(false)
+    return ret(!hasB || (v.bodyJson !== undefined && (!decoded.isBatch || okBatch(v.bodyJson))))
+  }
+  if (decoded.transport === 'next-action') return ret(!hasB || v.bodyJson !== undefined)
+  if (decoded.transport === 'jsonrpc') {
+    if (Object.keys(v.query).length || (hasB && v.bodyJson === undefined)) return ret(false)
+    const calls = Array.isArray(v.bodyJson) ? v.bodyJson : [v.bodyJson]
+    return ret(calls.every(c => isRecord(c) && (c.params == null || Array.isArray(c.params) || isRecord(c.params))))
+  }
+  return ret(decoded.opId !== 'msg:unknown' && (!hasB || isRecord(v.bodyJson)))
+}
+export function extractSelectorValues(args: Readonly<Record<string, unknown>>, okIn: boolean): readonly string[] | null {
+  if (!okIn) return null
+  const out: string[] = []; let ok = true
+  const walk = (n: unknown, d: number): void => {
+    if (!ok || n == null) return
+    if (d > MAX_IR_ARG_DEPTH || out.length >= 256 || typeof n === 'function' || typeof n === 'symbol') { ok = false; return }
+    if (typeof n === 'string' || typeof n === 'number' || typeof n === 'boolean') { const s = String(n).trim(); if (s) out.push(s); return }
+    if (Array.isArray(n)) { if (n.length > 64) { ok = false; return }; for (const it of n) walk(it, d + 1); return }
+    if (typeof n === 'object') for (const [k, val] of Object.entries(n as Record<string, unknown>)) if (!isActionKey(k)) walk(val, d + 1)
+  }
+  walk(args, 0); return ok ? Object.freeze(out) : null
+}
+export function canonicalArgShape(args: Readonly<Record<string, unknown>>): string | null {
+  let c = 0
+  const walk = (v: unknown, d: number): string | null => {
+    if (d > MAX_IR_ARG_DEPTH || (c += 1) > 256) return null
+    if (v == null) return String(v)
+    if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') return typeof v
+    if (Array.isArray(v)) {
+      const sh = new Set<string>()
+      for (const it of v.slice(0, 64)) { const s = walk(it, d + 1); if (s === null) return null; sh.add(s) }
+      return `[${[...sh].sort().join(',')}]`
+    }
+    if (typeof v === 'object') {
+      const p: string[] = []
+      for (const k of Object.keys(v as Record<string, unknown>).sort()) {
+        if (isActionKey(k)) continue
+        const x = (v as Record<string, unknown>)[k]; if (x === undefined) continue
+        const s = walk(x, d + 1); if (s === null) return null; p.push(`${JSON.stringify(k)}:${s}`)
+      }
+      return `{${p.join(',')}}`
+    }
+    return null
+  }
+  return walk(args, 0)
 }

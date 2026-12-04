@@ -1,5 +1,8 @@
 /** V10-P2 Cross-Tenant Canary-Taint Oracle (`tenancy-canary`): pure fail-closed cross-tenant proof verifier. */
-import type { ProtocolTransport } from '../../protocol/operation-ir.ts'
+import {
+  canonicalArgShape, graphqlCollectionSelectionMatches, type ProtocolTransport,
+} from '../../protocol/operation-ir.ts'
+import { gqlPartialSurvivingData, selectorValues } from '../fact-graph/builder.ts'
 import {
   hasReflectionInRequest, hasSubstantiveJson, isAuthDenied, isHttp2xx, isHttpAuthDenied,
   isNotFoundOutcome, isSubstantiveSuccess,
@@ -8,8 +11,8 @@ import type { EvidenceFactGraph, FactExchange } from '../fact-graph/types.ts'
 import {
   ID_KEY_RE, TENANT_MARKER_RE, dataPayloadContainsCanary, emptyEvidence, evaluateSecondaryFkWrite, findObjectById,
   hasEmptyQuery, hasEmptyReqBody, hasOwnId, hasPeriodicBody, hasPublicVeto, hasRangeHdr, isBetweenSeq,
-  isHighEntropyTenancyCanary, isValidBaselineObjectId, rawResponseContainsCanary, seqOrderValid, stripErrorSubtrees,
-  targetsExactObject,
+  isHighEntropyTenancyCanary, isValidBaselineObjectId, rawResponseContainsCanary, sameParentCollection, seqOrderValid,
+  stripErrorSubtrees, targetsExactObject,
 } from './tenancy-secondary-fk.ts'
 import {
   PUBLIC_TENANTS, boundedContains, buildOracleFactGraph, isAnonExchange, isDeniedOrNotFoundFact, isNamedTenant,
@@ -69,19 +72,127 @@ const LOW_ENTROPY_VALS: ReadonlySet<string> = new Set((
   'en en-us en_us fr de es utc usd eur gbp member owner admin viewer user guest project workspace ' +
   'organization account item record public private internal external'
 ).split(' '))
+const NARROWING_ARG_A_RE =
+  /^(?:q|query|search|term|keyword|filter|filters|where|criteria|match|contains|starts_?with|ends_?with|prefix|suffix|limit|first|last|take|top|max)$/i
+const NARROWING_ARG_B_RE =
+  /^(?:max_?results|size|count|page|page_?size|per_?page|offset|skip|cursor|after|before|next_?token|page_?token|start|end|range|scope|mine|only_?mine)$/i
+const NARROWING_ARG_C_RE =
+  /^(?:self|own|only_?own|owner|owner_?id|created_?by|author|author_?id|assignee|assignee_?id|user|user_?id|member|member_?id|include_?shared|visibility)$/i
+const NARROWING_ARG_D_RE = /^(?:id|ids|uuid|slug|record_?id|object_?id|entity_?id|item_?id|only_?public)$/i
+const snakeKey = (k: string): string => k.trim().replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[\s-]+/g, '_').toLowerCase()
+const isEnvKey = (k: string): boolean => k.trim().toLowerCase().startsWith('$action_id_')
+const argLeafKey = (k: string): string => { const idx = k.lastIndexOf('.'); return idx >= 0 ? k.slice(idx + 1) : k }
+const isNarrowKey = (k: string): boolean => {
+  const s = snakeKey(argLeafKey(k))
+  return NARROWING_ARG_A_RE.test(s) || NARROWING_ARG_B_RE.test(s) || NARROWING_ARG_C_RE.test(s) || NARROWING_ARG_D_RE.test(s)
+}
+const isEmptyVal = (v: unknown): boolean =>
+  v === null || v === undefined || (typeof v === 'object' && !Array.isArray(v) && Object.keys(v as Record<string, unknown>).length === 0)
+function hasNarrowingArgs(node: unknown, d = 0): boolean {
+  if (d > 6) return true
+  if (!node || typeof node !== 'object') return false
+  if (Array.isArray(node)) return node.some(x => hasNarrowingArgs(x, d + 1))
+  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+    if (isEnvKey(k) || isEmptyVal(v)) continue
+    if (isNarrowKey(k) || (v && typeof v === 'object' && hasNarrowingArgs(v, d + 1))) return true
+  }
+  return false
+}
+function stripVoidArgs(args: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(args)) {
+    if (isEnvKey(k) || v === undefined || ((k === 'input' || /^\d+\.input$/.test(k)) && v === null)) continue
+    out[k] = v
+  }
+  return out
+}
+function collectArgLeaves(node: unknown, pfx: string, lk: string, out: Map<string, { k: string; v: string }>, d = 0): boolean {
+  if (d > 6 || out.size >= 256) return false
+  if (node === null || node === undefined) return true
+  if (typeof node === 'string' || typeof node === 'number' || typeof node === 'boolean') { out.set(pfx, { k: lk, v: String(node).trim() }); return true }
+  if (Array.isArray(node)) {
+    if (node.length > 64) return false
+    return node.every((x, i) => collectArgLeaves(x, `${pfx}[${i}]`, lk, out, d + 1))
+  }
+  if (typeof node !== 'object') return false
+  for (const k of Object.keys(node as Record<string, unknown>).sort()) {
+    if (!isEnvKey(k) && !collectArgLeaves((node as Record<string, unknown>)[k], pfx ? `${pfx}.${k}` : k, k, out, d + 1)) return false
+  }
+  return true
+}
+function argsAlignedForCollection(
+  vArgs: Readonly<Record<string, unknown>>, aArgs: Readonly<Record<string, unknown>>, victimT: string, attackerT: string,
+): boolean {
+  const vc = stripVoidArgs(vArgs), ac = stripVoidArgs(aArgs), vs = canonicalArgShape(vc), as = canonicalArgShape(ac)
+  if (vs === null || as === null || vs !== as) return false
+  const vl = new Map<string, { k: string; v: string }>(), al = new Map<string, { k: string; v: string }>()
+  if (!collectArgLeaves(vc, '', '', vl) || !collectArgLeaves(ac, '', '', al) || vl.size !== al.size) return false
+  for (const [p, ve] of vl) {
+    const ae = al.get(p); if (!ae) return false
+    if (ae.v === ve.v || (TENANT_MARKER_RE.test(snakeKey(argLeafKey(ve.k))) && normStr(ve.v) === victimT && normStr(ae.v) === attackerT)) continue
+    return false
+  }
+  return true
+}
+function hasQueryConflict(ex: TenancyCanaryExchange): boolean {
+  const qi = ex.path.indexOf('?'); if (qi < 0) return false
+  const seen = new Set<string>()
+  for (const [k, v] of new URLSearchParams(ex.path.slice(qi + 1).split('#')[0])) {
+    if (seen.has(k) || (ex.query && Object.hasOwn(ex.query, k) && ex.query[k] !== v)) return true
+    seen.add(k)
+  }
+  return false
+}
+export function isCanonicalUnfilteredReadSingle(
+  ex: TenancyCanaryExchange, fact: FactExchange, forbiddenTokens: readonly string[],
+): boolean {
+  if (!fact.isReadOperation || !fact.decodeSucceeded || hasRangeHdr(ex, fact) || hasQueryConflict(ex)) return false
+  if (fact.transport === 'rest' && (!hasEmptyQuery(ex, fact.pathAndQuery) || !hasEmptyReqBody(ex, fact))) return false
+  const sels = selectorValues(fact)
+  if (sels === null || sels.some(v => forbiddenTokens.some(tok => tok.length > 0 && (v === tok || boundedContains(v, tok))))) return false
+  return !hasNarrowingArgs(fact.args)
+}
+/** Protocol-agnostic IR check that victim setup & attacker baseline are canonical, unfiltered, shape-matched collection reads. */
+export function isCanonicalUnfilteredCollectionRead(opts: {
+  readonly victimEx: TenancyCanaryExchange; readonly victimFact: FactExchange
+  readonly attackerEx: TenancyCanaryExchange; readonly attackerFact: FactExchange
+  readonly victimTenant: string; readonly attackerTenant: string
+  readonly forbiddenTokens: readonly string[]; readonly restParentPath?: string | null
+}): boolean {
+  const { victimEx, victimFact, attackerEx, attackerFact, victimTenant, attackerTenant, forbiddenTokens, restParentPath } = opts
+  if (victimFact.transport !== attackerFact.transport) return false
+  if (!isCanonicalUnfilteredReadSingle(victimEx, victimFact, forbiddenTokens)
+    || !isCanonicalUnfilteredReadSingle(attackerEx, attackerFact, forbiddenTokens)) return false
+  const sameOp = attackerFact.operationKey === victimFact.operationKey && attackerFact.opId === victimFact.opId
+  const restAlt = attackerFact.transport === 'rest'
+    && (sameParentCollection(victimFact, attackerFact, victimTenant, attackerTenant)
+      || (restParentPath != null && attackerFact.pathTemplate === restParentPath))
+  if (!sameOp && !restAlt) return false
+  if (attackerFact.transport !== 'rest') {
+    if (!argsAlignedForCollection(victimFact.args, attackerFact.args, victimTenant, attackerTenant)) return false
+    const toReq = (f: FactExchange) => ({
+      origin: f.origin, method: f.method, path: f.pathAndQuery,
+      headers: f.requestHeaders, body: f.requestJson ?? f.requestBody,
+    })
+    if (attackerFact.transport === 'graphql' && !graphqlCollectionSelectionMatches(toReq(victimFact), toReq(attackerFact))) return false
+  }
+  return true
+}
+
 function isBoundAttackerBaseline(
   ex: TenancyCanaryExchange, f: FactExchange, anchor: TenancyCanaryExchange, anchorF: FactExchange,
-  probe: TenancyCanaryExchange, probeF: FactExchange, attackerT: string, victimId: string,
+  probe: TenancyCanaryExchange, probeF: FactExchange, victimT: string, attackerT: string, victimId: string,
 ): boolean {
   if (isAnonExchange(ex) || normStr(ex.actorTenant) !== attackerT || normStr(ex.origin) !== normStr(probeF.origin)) return false
   if (typeof anchor.seq !== 'number' || typeof ex.seq !== 'number' || typeof probe.seq !== 'number'
     || !(anchor.seq < ex.seq && ex.seq < probe.seq)) return false
-  if (!f.isReadOperation || !isHttp2xx(f.status) || f.semanticOutcome !== 'ok' || f.hasTypedDenialError || targetsExactObject(ex, victimId)) return false
-  if (!hasEmptyQuery(ex, f.pathAndQuery) || !hasEmptyQuery(anchor, anchorF.pathAndQuery)) return false
-  if (!hasEmptyReqBody(ex, f) || !hasEmptyReqBody(anchor, anchorF) || hasRangeHdr(ex, f)) return false
-  const segs = probeF.pathTemplate.split('/').filter(Boolean)
-  const parent = segs.length >= 2 && segs[segs.length - 1]!.startsWith('{') ? `/${segs.slice(0, -1).join('/')}` : null
-  return f.operationKey === anchorF.operationKey || (parent !== null && f.pathTemplate === parent)
+  if (!isHttp2xx(f.status) || f.semanticOutcome !== 'ok' || f.hasTypedDenialError || targetsExactObject(ex, victimId, f)) return false
+  const segs = probeF.pathTemplate.split('/').filter(Boolean), last = segs[segs.length - 1] ?? ''
+  const parent = segs.length >= 2 && (last.startsWith('{') || last.startsWith(':')) ? `/${segs.slice(0, -1).join('/')}` : null
+  return isCanonicalUnfilteredCollectionRead({
+    victimEx: anchor, victimFact: anchorF, attackerEx: ex, attackerFact: f,
+    victimTenant: victimT, attackerTenant: attackerT, forbiddenTokens: [victimId], restParentPath: parent,
+  })
 }
 const isHighEntropyPrivVal = (s: string): boolean =>
   s.length >= 8 && !/^\d+$/.test(s) && !LOW_ENTROPY_VALS.has(s.toLowerCase()) && new Set(s).size >= 6 && !hasPeriodicBody(s)
@@ -164,6 +275,7 @@ function findSameObjectAnonControl(
     if (typeof anon.seq !== 'number' || typeof anchor.seq !== 'number' || typeof probe.seq !== 'number') continue
     if (!(mode === 'delete' ? anchor.seq < anon.seq && anon.seq < probe.seq : anchor.seq < anon.seq && probe.seq < anon.seq)) continue
     const af = graph.exchangesById.get(ak); if (!af || !sameConcreteTarget(af, pf)) continue
+    if (af.transport === 'graphql' && gqlPartialSurvivingData(af.responseJson) !== null) continue
     const denied = isBaseline ? (isHttpAuthDenied(af.status) || isAuthDenied(af)) : isDeniedOrNotFoundFact(af)
     const leaked = mode === 'read' && (isBaseline ? dataPayloadContainsCanary(anon, af, victimCanary) : rawResponseContainsCanary(anon, victimCanary))
     if (denied && !leaked) return anon.exchangeId
@@ -182,6 +294,7 @@ function findDeniedControl(
     const ct = normStr(c.actorTenant)
     if (!isAnonExchange(c) && !(isNamedTenant(ct) && ct !== victimT && ct !== attackerT)) continue
     const cf = graph.exchangesById.get(ck); if (!cf || cf.operationKey !== pf.operationKey || !sameConcreteTarget(cf, pf)) continue
+    if (cf.transport === 'graphql' && gqlPartialSurvivingData(cf.responseJson) !== null) continue
     const leaked = mode === 'read' && (isBaseline ? dataPayloadContainsCanary(c, cf, victimCanary) : rawResponseContainsCanary(c, victimCanary))
     if (isDeniedOrNotFoundFact(cf) && !leaked) return c.exchangeId
   }
@@ -204,7 +317,11 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
   if (!input.probeExchange || !Array.isArray(input.hostMintLedger)) return reject(mode, 'missing_required_evidence', 'probe and ledger required')
   const probe = input.probeExchange
   const probeFact0 = buildOracleFactGraph([probe]).exchangesById.get(oracleFactId(probe))!
-  if (mode === 'secondary_fk_write') return evaluateSecondaryFkWrite(input, probeFact0)
+  if (mode === 'secondary_fk_write') {
+    return evaluateSecondaryFkWrite(input, probeFact0, {
+      isCanonicalSingle: isCanonicalUnfilteredReadSingle, isCanonicalPair: isCanonicalUnfilteredCollectionRead,
+    })
+  }
   const fail = (code: string, msg: string, ev?: Partial<TenancyCanaryEvidence>): TenancyCanaryVerdict =>
     reject(mode, code, msg, probeFact0.transport, probeFact0.operationKey, ev)
 
@@ -214,53 +331,49 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
   const isBaseline = Boolean(baseMint)
   if (isBaseline) {
     if (!isValidBaselineObjectId(input.victimCanary)) return fail('baseline_id_invalid', 'baseline id invalid')
-  } else if (!isHighEntropyTenancyCanary(input.victimCanary)) {
-    return fail('canary_entropy_insufficient', 'victimCanary must be >=128-bit high-entropy token')
-  }
+  } else if (!isHighEntropyTenancyCanary(input.victimCanary)) return fail('canary_entropy_insufficient', '128-bit victimCanary required')
   const victimMint = seedMint ?? baseMint
-  if (!victimMint) return fail('unminted_or_untrusted_canary', 'victimCanary absent from hostMintLedger')
-  if (!victimMint.mintedInExchangeId) return fail('victim_mint_unbound', 'victim mint must name anchor exchange')
+  if (!victimMint) return fail('unminted_or_untrusted_canary', 'victimCanary unminted')
+  if (!victimMint.mintedInExchangeId) return fail('victim_mint_unbound', 'victim mint unbound')
   const victimTenant = normStr(victimMint.ownerTenant), attackerTenant = normStr(probe.actorTenant), attackerPersona = normStr(probe.actorPersona)
   if (!isNamedTenant(victimTenant) || !isNamedTenant(attackerTenant) || isAnonExchange(probe)) {
-    return fail('invalid_tenant_attribution', 'victim/attacker need non-public tenants', {
-      victimTenant: victimTenant || null, attackerTenant: attackerTenant || null,
-    })
+    return fail('invalid_tenant_attribution', 'non-public tenants required', { victimTenant: victimTenant || null, attackerTenant: attackerTenant || null })
   }
-  if (victimTenant === attackerTenant) return fail('same_tenant_not_cross_tenant', 'attacker tenant equals victim tenant', { victimTenant, attackerTenant })
+  if (victimTenant === attackerTenant) return fail('same_tenant_not_cross_tenant', 'same tenant', { victimTenant, attackerTenant })
   let mutationCanaryVerified = false
   if (mode === 'write') {
     const wEv = { victimTenant, attackerTenant, victimCanaryVerified: true }
-    if (!isHighEntropyTenancyCanary(input.mutationCanary)) return fail('mutation_canary_missing_or_weak', 'write requires >=128-bit mutationCanary', wEv)
-    if (input.mutationCanary === input.victimCanary) return fail('mutation_canary_not_distinct', 'mutationCanary must differ from victimCanary', wEv)
+    if (!isHighEntropyTenancyCanary(input.mutationCanary)) return fail('mutation_canary_missing_or_weak', '128-bit mutationCanary required', wEv)
+    if (input.mutationCanary === input.victimCanary) return fail('mutation_canary_not_distinct', 'mutationCanary matches victimCanary', wEv)
     if (!input.hostMintLedger.some(m => m.canary === input.mutationCanary && m.purpose === 'attacker_mutation' && normStr(m.ownerTenant) === attackerTenant)) {
-      return fail('unminted_mutation_canary', 'mutationCanary absent from hostMintLedger', wEv)
+      return fail('unminted_mutation_canary', 'mutationCanary unminted', wEv)
     }
     mutationCanaryVerified = true
   }
   const ev: Partial<TenancyCanaryEvidence> = { victimTenant, attackerTenant, victimCanaryVerified: true, mutationCanaryVerified }
   const anchor = mode === 'read' ? input.victimSetupExchange : input.beforeReadExchange
-  if (!anchor) return fail(mode === 'read' ? 'missing_victim_setup_exchange' : 'missing_victim_before_readback', 'victim anchor required', ev)
-  if (isAnonExchange(anchor) || normStr(anchor.actorTenant) !== victimTenant) return fail('victim_anchor_tenant_mismatch', 'anchor must belong to victim', ev)
-  if (normStr(anchor.actorPersona) === attackerPersona) return fail('same_persona_victim_and_attacker', 'probe actor cannot match anchor', ev)
+  if (!anchor) return fail(mode === 'read' ? 'missing_victim_setup_exchange' : 'missing_victim_before_readback', 'anchor required', ev)
+  if (isAnonExchange(anchor) || normStr(anchor.actorTenant) !== victimTenant) return fail('victim_anchor_tenant_mismatch', 'anchor tenant mismatch', ev)
+  if (normStr(anchor.actorPersona) === attackerPersona) return fail('same_persona_victim_and_attacker', 'same persona', ev)
   if (normStr(victimMint.ownerPersona) !== normStr(anchor.actorPersona)) return fail('victim_anchor_persona_mismatch', 'ownerPersona mismatch', ev)
   if (victimMint.mintedInExchangeId !== anchor.exchangeId && (mode === 'read' || victimMint.mintedInExchangeId === probe.exchangeId)) {
-    return fail('victim_setup_exchange_id_mismatch', 'victim seed unbound to anchor exchange', ev)
+    return fail('victim_setup_exchange_id_mismatch', 'victim seed unbound', ev)
   }
   const pending = [anchor, probe, ...(input.attackerBaselineExchange ? [input.attackerBaselineExchange] : []),
     ...(input.beforeReadExchange ? [input.beforeReadExchange] : []), ...(input.afterReadExchange ? [input.afterReadExchange] : []),
     ...(input.controlExchanges ?? []), ...(input.anonExchanges ?? []), ...(input.transcript ?? [])]
   if (pending.some(ex => typeof ex.seq !== 'number' || !Number.isFinite(ex.seq))) return fail('missing_exchange_sequence', 'numeric seq required', ev)
-  if (!Array.isArray(input.transcript)) return fail('missing_host_transcript', 'host-complete transcript required', ev)
+  if (!Array.isArray(input.transcript)) return fail('missing_host_transcript', 'transcript required', ev)
   let mintedFactKey = oracleFactId(anchor)
   if (mode !== 'read') {
     const mintedIn = victimMint.mintedInExchangeId
     const known = [anchor, probe, ...(input.beforeReadExchange ? [input.beforeReadExchange] : []),
       ...(input.afterReadExchange ? [input.afterReadExchange] : []), ...input.transcript]
     const mintedEx = known.find(ex => ex.exchangeId === mintedIn)
-    if (!mintedEx) return fail('victim_mint_exchange_missing', 'mint exchange missing from transcript', ev)
+    if (!mintedEx) return fail('victim_mint_exchange_missing', 'mint exchange missing', ev)
     if (isAnonExchange(mintedEx) || normStr(mintedEx.actorTenant) !== victimTenant) return fail('victim_mint_actor_mismatch', 'mint actor mismatch', ev)
     if (mintedEx.exchangeId !== anchor.exchangeId && !input.transcript.some(ex => ex.exchangeId === mintedEx.exchangeId)) {
-      return fail('victim_mint_unbound', 'mint exchange absent from transcript', ev)
+      return fail('victim_mint_unbound', 'mint exchange unbound', ev)
     }
     mintedFactKey = oracleFactId(mintedEx)
   }
@@ -273,7 +386,7 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
   const probeKey = oracleFactId(probe), anchorKey = oracleFactId(anchor)
   const probeFact = graph.exchangesById.get(probeKey)!, anchorFact = graph.exchangesById.get(anchorKey)!
   const anchorOk = anchorFact.semanticOutcome === 'ok' && !anchorFact.hasTypedDenialError && (isBaseline
-    ? (anchor.method.toUpperCase() === 'GET' && anchorFact.isReadOperation && isSubstantiveSuccess(anchorFact)
+    ? (anchorFact.isReadOperation && anchorFact.decodeSucceeded && !hasRangeHdr(anchor, anchorFact) && isSubstantiveSuccess(anchorFact)
       && findObjectById(stripErrorSubtrees(anchorFact.responseJson), input.victimCanary) !== null)
     : mode === 'read'
       ? (requestContainsLiteral(anchorFact, input.victimCanary) || dataPayloadContainsCanary(anchor, anchorFact, input.victimCanary))
@@ -281,30 +394,37 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
   if (!anchorOk) return fail('victim_anchor_unverified', 'victim anchor unverified', ev)
   if (isShareOrGrantFact(anchorFact, anchor.isShareOrGrantMutation === true, true)) return fail('victim_anchor_public_or_shared', 'anchor public/shared', ev)
   if (!seqOrderValid(anchor, probe)) return fail('probe_precedes_victim_anchor', 'probe precedes victim anchor', ev)
-  if (probeFact.semanticOutcome !== 'ok' || probeFact.hasTypedDenialError) return fail('probe_not_ok_or_empty_data', `probe "${probeFact.semanticOutcome}"`, ev)
+  const gqlPartial = mode === 'read' && probeFact.transport === 'graphql' && isHttp2xx(probeFact.status) && probeFact.hasTypedDenialError
+    ? gqlPartialSurvivingData(probeFact.responseJson) : null
+  if ((probeFact.semanticOutcome !== 'ok' || probeFact.hasTypedDenialError) && gqlPartial === null) {
+    return fail('probe_not_ok_or_empty_data', `probe "${probeFact.semanticOutcome}"`, ev)
+  }
   let victimObj: Record<string, unknown> | null = null, probeObj: Record<string, unknown> | null = null
+  const evRefl = { ...ev, antiReflectionPassed: true }
   if (mode === 'read') {
     if (!isBaseline && (graph.reflectedCanaries.get(probeKey)?.includes(input.victimCanary) || hasReflectionInRequest(probeFact, input.victimCanary))) {
-      return fail('canary_reflected_from_request', 'victimCanary appeared in probe request', { ...ev, antiReflectionPassed: false })
+      return fail('canary_reflected_from_request', 'victimCanary in request', { ...ev, antiReflectionPassed: false })
     }
-    if (!isSubstantiveSuccess(probeFact)) return fail('probe_not_ok_or_empty_data', 'empty probe data', { ...ev, antiReflectionPassed: true })
+    if (gqlPartial === null && !isSubstantiveSuccess(probeFact)) return fail('probe_not_ok_or_empty_data', 'empty probe data', evRefl)
+    const hasCanary = gqlPartial !== null
+      ? subtreeContainsCanary(gqlPartial, input.victimCanary, 0) : dataPayloadContainsCanary(probe, probeFact, input.victimCanary)
     if (isBaseline) {
       victimObj = findObjectById(stripErrorSubtrees(anchorFact.responseJson), input.victimCanary)
-      probeObj = findObjectById(stripErrorSubtrees(probeFact.responseJson), input.victimCanary)
-      if (!probeObj) return fail('canary_absent_from_probe_data', 'baseline object absent from probe', { ...ev, antiReflectionPassed: true })
-    } else if (!dataPayloadContainsCanary(probe, probeFact, input.victimCanary)) {
+      probeObj = findObjectById(gqlPartial ?? stripErrorSubtrees(probeFact.responseJson), input.victimCanary)
+      if (!probeObj) return fail('canary_absent_from_probe_data', 'baseline object absent', evRefl)
+    } else if (!hasCanary) {
       return fail(rawResponseContainsCanary(probe, input.victimCanary) ? 'canary_only_in_error_envelope' : 'canary_absent_from_probe_data',
-        'victimCanary absent from substantive data', { ...ev, antiReflectionPassed: true })
+        'victimCanary absent', evRefl)
     }
   } else {
-    if (probeFact.isReadOperation) return fail('write_delete_probe_is_read_op', `${mode} requires mutating op`, { ...ev, antiReflectionPassed: true })
+    if (probeFact.isReadOperation) return fail('write_delete_probe_is_read_op', `${mode} requires mutating op`, evRefl)
     if (mode === 'write' && !requestContainsLiteral(probeFact, input.mutationCanary!)) {
-      return fail('mutation_canary_not_sent_by_attacker', 'write probe omitted mutationCanary', { ...ev, antiReflectionPassed: true })
+      return fail('mutation_canary_not_sent_by_attacker', 'write omitted mutationCanary', evRefl)
     }
   }
   const victimId = isBaseline ? input.victimCanary : innermostCanaryObjectId(stripErrorSubtrees(anchorFact.responseJson), input.victimCanary)
-  if (!victimId) return fail('victim_object_binding_missing', 'anchor lacks innermost object id', { ...ev, antiReflectionPassed: true })
-  if (!targetsExactObject(probe, victimId)) return fail('probe_target_object_mismatch', 'probe target object mismatch', { ...ev, antiReflectionPassed: true })
+  if (!victimId) return fail('victim_object_binding_missing', 'anchor lacks object id', evRefl)
+  if (!targetsExactObject(probe, victimId, probeFact)) return fail('probe_target_object_mismatch', 'probe target mismatch', evRefl)
   if (isBaseline) {
     if (isShareOrGrantFact(probeFact, false, true)) return fail('victim_anchor_public_or_shared', 'probed object is public/shared', ev)
     const attPool = [...(input.attackerBaselineExchange ? [input.attackerBaselineExchange] : []), ...(input.controlExchanges ?? []), ...input.transcript]
@@ -316,10 +436,10 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
         && (rawResponseContainsCanary(ex, victimId) || dataPayloadContainsCanary(ex, ef, victimId))) {
         return fail('baseline_object_in_attacker_collection', 'object in attacker collection', { ...ev, antiReflectionPassed: true, publicVetoPassed: false })
       }
-      if (isBoundAttackerBaseline(ex, ef, anchor, anchorFact, probe, probeFact, attackerTenant, victimId)) baselines.push(ex)
+      if (isBoundAttackerBaseline(ex, ef, anchor, anchorFact, probe, probeFact, victimTenant, attackerTenant, victimId)) baselines.push(ex)
     }
     if (baselines.length === 0) {
-      return fail('missing_attacker_baseline_control', 'attacker collection GET baseline required', { ...ev, antiReflectionPassed: true })
+      return fail('missing_attacker_baseline_control', 'attacker collection baseline required', { ...ev, antiReflectionPassed: true })
     }
     const minBaseSeq = Math.min(...baselines.map(b => b.seq!))
     for (const ex of input.transcript) {
@@ -327,7 +447,7 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
       if (typeof ex.seq !== 'number' || !(minBaseSeq < ex.seq && ex.seq < probe.seq!)) continue
       const ef = graph.exchangesById.get(ek)
       if (ef && !ef.isReadOperation && isHttp2xx(ef.status)
-        && (targetsExactObject(ex, victimId) || requestContainsLiteral(ef, victimId) || rawResponseContainsCanary(ex, victimId))) {
+        && (targetsExactObject(ex, victimId, ef) || requestContainsLiteral(ef, victimId) || rawResponseContainsCanary(ex, victimId))) {
         return fail('intervening_victim_mutation', `mutation ${ex.exchangeId} after baseline`, { ...ev, interveningShareFree: false })
       }
     }
@@ -382,7 +502,7 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
     }
     if (!isBetweenSeq(ex, anchor, endWindow) || ef.semanticOutcome !== 'ok' || ef.hasTypedDenialError) continue
     if (mode === 'read') {
-      if (!ef.isReadOperation && targetsExactObject(ex, victimId)) {
+      if (!ef.isReadOperation && targetsExactObject(ex, victimId, ef)) {
         return fail('intervening_victim_mutation', `mutation ${ex.exchangeId}`, { ...evPub, interveningShareFree: false })
       }
     } else if (!ef.isReadOperation) return fail('intervening_mutation', `mutation ${ex.exchangeId}`, { ...evPub, interveningShareFree: false })

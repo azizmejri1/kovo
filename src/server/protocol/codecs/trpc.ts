@@ -34,7 +34,9 @@ export function decodeTrpcRequest(req: ProtocolRequestView): CodecRequestMatch |
   const pathTemplate = `/${[...segs.slice(0, idx + 1), procs.join(',')].join('/')}`
   const location: ArgSlot['location'] = req.method === 'GET' ? 'query' : 'body'
   const rawInput = req.method === 'GET' ? parseJsonLoose(req.query.input) : (req.bodyJson ?? parseJsonLoose(req.bodyText))
-  const inputs: unknown[] = isBatch ? procs.map((_, i) => (isRecord(rawInput) ? rawInput[String(i)] : undefined)) : [rawInput]
+  const inputs: unknown[] = isBatch
+    ? procs.map((_, i) => (Array.isArray(rawInput) ? rawInput[i] : isRecord(rawInput) ? rawInput[String(i)] : undefined))
+    : [rawInput]
   const args: Record<string, unknown> = {}
   const argSlots: ArgSlot[] = []
   inputs.forEach((raw, i) => {

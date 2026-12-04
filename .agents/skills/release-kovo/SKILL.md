@@ -124,6 +124,27 @@ Constants used below:
    Require `conclusion == "success"`. If it is missing, in progress, or failed,
    report the run URL and stop — do not dispatch the release.
 
+2b. **Mandatory blocker: zero open kernel post-reviews at `TARGET_SHA`.** Any
+   confirmation-kernel diff merged optimistically on
+   `Post-review: pending <review-id>` must be closed before a tag is cut. That
+   means a later commit carrying `Closes-post-review: <review-id>` plus a
+   concrete `Reviewed-by: <model-id> <bypass-case-id>` that cites a rejecting
+   FP parity corpus case. Check the exact `TARGET_SHA` in a throw-away detached
+   worktree:
+
+   ```bash
+   KR_WT="$(mktemp -d)" && git worktree add --detach "$KR_WT" "$TARGET_SHA" >/dev/null
+   KR_RC=0; node scripts/check-kernel-review.ts --fail-on-pending --root "$KR_WT" || KR_RC=$?   # checker from the up-to-date main checkout
+   git worktree remove --force "$KR_WT"
+   [ "$KR_RC" -eq 0 ] || echo "BLOCKED: open kernel post-review(s) at ${TARGET_SHA}"
+   ```
+
+   This step **fails closed**. On a non-zero exit, report every open
+   `<review-id>` with its commit SHA and age, then stop. Do not dispatch the
+   release, and do not fall back to an older SHA unless the user explicitly
+   asks. Closing the review means landing its Red-Blue
+   (`scripts/kernel-redblue-loop.mjs`) closure on `main` first.
+
 3. Summarize what ships:
 
    ```bash

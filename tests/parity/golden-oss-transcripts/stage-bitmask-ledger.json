@@ -294,11 +294,10 @@
       "transport": "rest",
       "severity": "critical",
       "blockingStages": [
-        "S2_3",
-        "S4"
+        "S2_3"
       ],
       "targetPhase": 2,
-      "requiredPrimitive": "K2a",
+      "requiredPrimitive": "existing",
       "hasFixture": true
     },
     {
