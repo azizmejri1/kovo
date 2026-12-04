@@ -250,10 +250,17 @@ export class LeadMarket {
     return alphaEff / (alphaEff + betaEff)
   }
 
-  /** Compute expected value per dollar: `P(confirm | vulnClass, evidence) * severityWeight / expectedCostUsd`. */
-  scoreLead(lead: Pick<ExecutableLead, 'vulnClass' | 'evidenceStrength' | 'severityWeight' | 'expectedCostUsd' | 'attempts' | 'escalated'>): number {
+  /**
+   * Compute expected value per dollar: `P(confirm | vulnClass, evidence) * severityWeight / expectedCostUsd`. Workflow leads rank at
+   * the oracle's single-shot cost: their multi-actor choreography is host-planned (a raw lead must still discover it), so the plan's
+   * full step cost (kept on `expectedCostUsd` for budgeting) must not rank them below the raw single-shot leads they supersede.
+   */
+  scoreLead(lead: Pick<ExecutableLead, 'vulnClass' | 'evidenceStrength' | 'severityWeight' | 'expectedCostUsd' | 'attempts' | 'escalated'>
+    & Partial<Pick<ExecutableLead, 'specialistId' | 'targetOracle'>>): number {
     const prob = this.estimateConfirmProbability(lead.vulnClass, lead.evidenceStrength)
-    const cost = Math.max(0.01, Number.isFinite(lead.expectedCostUsd) ? lead.expectedCostUsd : 0.1)
+    const planned = Math.max(0.01, Number.isFinite(lead.expectedCostUsd) ? lead.expectedCostUsd : 0.1)
+    const singleShot = lead.specialistId === WORKFLOW_SPECIALIST_ID && lead.targetOracle ? DEFAULT_COST_BY_ORACLE[lead.targetOracle] : undefined
+    const cost = singleShot !== undefined ? Math.min(planned, singleShot) : planned
     const decay = 1 / (1 + Math.max(0, lead.attempts) * 0.45)
     const escalationBoost = lead.escalated ? 1.25 : 1.0
     const raw = ((prob * lead.severityWeight) / cost) * decay * escalationBoost
@@ -596,7 +603,7 @@ export class LeadMarket {
 
   /**
    * Ingest `WorkflowPlan`s as prioritized stateful leads; call after `seedFromDiscovery`. A plan never duplicates a raw lead on the same
-   * operation + oracle + invariant: a queued raw lead is superseded (citation + stronger evidence kept), an in-flight/resolved one wins.
+   * operation + oracle + invariant: a queued raw lead is superseded (citation + stronger evidence/severity kept), an in-flight/resolved one wins.
    */
   ingestWorkflowPlans(plans: readonly WorkflowPlan[]): WorkflowIngestResult {
     let ingested = 0, deduplicated = 0, superseded = 0, rejected = 0
@@ -609,6 +616,7 @@ export class LeadMarket {
       const dossier = base.wireDossier ?? raw.find(l => l.wireDossier)?.wireDossier
       const input: ExecutableLeadInput = raw.length === 0 ? base : {
         ...base, ...(cited ? { handlerFileLine: cited } : {}), ...(dossier ? { wireDossier: dossier } : {}), evidenceStrength: Math.max(base.evidenceStrength ?? 0, ...raw.map(l => l.evidenceStrength)),
+        severityWeight: Math.max(base.severityWeight ?? 0, ...raw.map(l => l.severityWeight)),
       }
       for (const l of raw) this.retireLead(l)
       const res = this.enqueue(input)

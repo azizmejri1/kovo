@@ -81,6 +81,19 @@ test('1a: canonical white-box categories outrank generic unmapped sink leads in 
   }
 })
 
+test('1a2: multi-step workflow plan cost never ranks a workflow lead below raw single-shot leads of equal class weight', () => {
+  for (const planCost of [0.11, 0.12, 0.14]) {
+    const market = new LeadMarket()
+    market.enqueue({ id: 'raw_guard', operationKey: 'PATCH /membership', origin: ORIGIN_A, vulnClass: 'weak_guard_bfla', targetOracle: 'authz', evidenceStrength: 0.55 })
+    market.enqueue({ id: 'raw_peer', operationKey: 'POST /api/peer', origin: ORIGIN_A, vulnClass: 'bfla', targetOracle: 'authz', severityWeight: 9.5, evidenceStrength: 0.9 })
+    const wf = market.enqueue({ id: 'wf_plan', operationKey: 'PATCH /memberships/:id/role', origin: ORIGIN_A, vulnClass: 'bfla', targetOracle: 'authz',
+      severityWeight: 9.5, evidenceStrength: 0.9, expectedCostUsd: planCost, specialistId: 'workflow_synthesizer' }).lead!
+    assert.equal(wf.expectedCostUsd, planCost, 'planned step cost is kept for budgeting')
+    assert.equal(wf.priorityScore, market.getLead('raw_peer')!.priorityScore, `cost ${planCost}: ranks at the oracle single-shot cost`)
+    assert.ok(wf.priorityScore > market.getLead('raw_guard')!.priorityScore, `cost ${planCost}: workflow lead outranks the weaker raw guard lead`)
+  }
+})
+
 test('1b: LeadMarket dedupKey and buildUncoveredFrontierLeads preserve distinct origins (and fallback to *)', () => {
   const market = new LeadMarket()
   const a1 = market.enqueue({ operationKey: 'GET /api/items/:id', origin: 'HTTPS://APP-A.EXAMPLE', vulnClass: 'bola', targetOracle: 'authz' })
