@@ -77,6 +77,7 @@ const REPO_MARKERS = words('.git package.json pnpm-workspace.yaml go.mod pyproje
 const MIN_DEPLOY_SCORE = 2
 // kovo-cap: physical:WORKSPACE_SCOPE_READDIR_GUARD
 const MAX_ROUTE_DIR_ENTRIES = 2_000
+// kovo-cap: physical:WORKSPACE_SCOPE_DEPLOY_CONFIG_READ_GUARD
 const MAX_DEPLOY_CONFIG_BYTES = 256 * 1024
 
 const posixJoin = (a: string, b: string): string => (a ? (b ? `${a}/${b}` : a) : b)

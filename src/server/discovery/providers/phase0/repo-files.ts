@@ -78,8 +78,11 @@ export function readRepoRegularFile(path: string, maxBytes = 256 * 1024): string
   }
 }
 
-// Physical OOM / wall-clock ceiling (large TS monorepos exceed 20k files); never a recall cap.
-export function walkRepoFiles(rootDir: string, maxFiles = 100_000): string[] {
+// Wall-clock / OOM ceiling on the phase-0 repo walk (large TS monorepos exceed 20k files); never a recall cap.
+// kovo-cap: physical:PHASE0_REPO_WALK_OOM_GUARD
+const PHASE0_REPO_WALK_MAX_FILES = 100_000
+
+export function walkRepoFiles(rootDir: string, maxFiles = PHASE0_REPO_WALK_MAX_FILES): string[] {
   const out: string[] = []
   let rootReal: string
   try {

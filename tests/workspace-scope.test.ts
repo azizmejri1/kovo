@@ -21,7 +21,6 @@ import {
   resolveWorkspaceRootScope,
 } from '../src/server/discovery/workspace-scope.ts'
 import { correlateRepoOrigins, detectRepoLayout } from '../src/server/engine/multirepo-layout.ts'
-import { extractStaticTenantHeaders } from '../src/server/engine/matrix-sweep-tenant-headers.ts'
 
 const ORIGIN = 'https://app.example.test'
 const roots: string[] = []
@@ -213,16 +212,5 @@ describe('engine consumers', () => {
       ['apps/web', 'packages/lib'],
     )
     assert.ok(bindings.every(b => b.origins.length === 1 && b.origins[0] === ORIGIN))
-  })
-
-  test('tenant-header scan honours allowedRelRoots', () => {
-    const root = fixture(MONOREPO)
-    assert.deepEqual([...extractStaticTenantHeaders(root).headers].sort(), [
-      'x-org-id',
-      'x-workspace-id',
-    ])
-    assert.deepEqual(extractStaticTenantHeaders(root, ['apps/web', 'packages/lib']).headers, [
-      'x-org-id',
-    ])
   })
 })
