@@ -11,166 +11,113 @@
  *      `sandboxWriteAllowlist` / durable lease matching (including H-4 per-target batch validation);
  *   d. Request budget & rate-limit admission hooks.
  */
-import { createHash } from 'node:crypto'
 import type { ApprovalPolicy, ApprovedEndpointPattern, CapabilityTier } from '../../../domain.ts'
 import { containsDestructivePayload, containsWebshellSignature } from '../../../replay-spec.ts'
-import type { AuthMutation } from '../../../replay-spec.ts'
+import { computeApprovalHeadersDigest } from '../../approval-pattern.ts'
+import type { LeaseMatchContext } from '../../approval-pattern.ts'
+import {
+  canonicalPathAndQuery,
+  evaluateScopeRequest,
+  hasUnsafeAdmissionPath,
+  originRoleFor,
+} from '../../core/scope/policy.ts'
+import type { ScopePolicy } from '../../core/scope/policy.ts'
+import { RequestAdmissionEngineBase } from './request-admission-engine-base.ts'
+import {
+  isSyntheticAuthMutation,
+  isValidWebsocketSubprotocol,
+  resolveSyntheticApiKeyHeaderName,
+  validateCallerHeaders,
+} from './request-admission-headers.ts'
+import {
+  classifyRequestMutationWith,
+  inspectJsonRpcPayloadWith,
+} from './request-admission-mutation.ts'
+import {
+  admissionTierToCapabilityTier,
+  capabilityTierToAdmissionTier,
+  isDurableRouteLeaseEligible,
+  isLocalLabEnabled,
+  isOriginInGrantScope,
+  isPortAllowed,
+  matchesSandboxWriteAllowlist,
+  resolveGrantApprovalContext,
+} from './request-admission-scope.ts'
+import type {
+  AdmissionDecision,
+  AdmissionOutcome,
+  AdmissionReasonCode,
+  AdmissionRequest,
+  AdmissionRequestKind,
+  AdmissionTier,
+  JsonRpcInspection,
+  RequestMutationClassification,
+  RequestMutationHost,
+} from './request-admission-types.ts'
 import {
   computeHostApprovalRiskFloor,
   computeStateChangeBodyHash,
   detectMultipartRequest,
   isLocalLabAutoApprovalOrigin,
 } from './approval-judge.ts'
-import type { MultipartBodyPart, StateChangeApprovalContext } from './approval-judge.ts'
-import {
-  computeApprovalHeadersDigest,
-  evaluateLeaseEligibility,
-  normalizeOriginKey,
-} from '../../approval-pattern.ts'
-import type { LeaseEligibilityScope, LeaseMatchContext } from '../../approval-pattern.ts'
-import {
-  canonicalPathAndQuery,
-  detectMethodOverride,
-  evaluateScopeRequest,
-  hasUnsafeAdmissionPath,
-  isReadOnlyHttpMethod,
-  isRouteDenylisted,
-  isVerifiedReadOnlyGraphqlQuery,
-  normalizeScopeOrigin,
-  originRoleFor,
-} from '../../core/scope/policy.ts'
-import type { EnvironmentMode, ScopeHook, ScopePolicy, ScopeSurface } from '../../core/scope/policy.ts'
-import { grantAllowsLocalLab, resolveSafetyConfig } from '../../core/config/index.ts'
-import type { ConfigEnv } from '../../core/config/index.ts'
+import type { StateChangeApprovalContext } from './approval-judge.ts'
 
+export type {
+  AdmissionBudgetContext,
+  AdmissionDecision,
+  AdmissionExplicitDenylist,
+  AdmissionHookResult,
+  AdmissionOutcome,
+  AdmissionRateLimitContext,
+  AdmissionReasonCode,
+  AdmissionRequest,
+  AdmissionRequestKind,
+  AdmissionScopeHopValidator,
+  AdmissionTier,
+  BatchAdmissionDecision,
+  BrokerAuthMutation,
+  GrantApprovalContext,
+  GrantApprovalDegradation,
+  JsonRpcInspection,
+  RequestAdmissionEngineOptions,
+  RequestMutationClassification,
+  RequestMutationKind,
+  SyntheticAuthMutation,
+  ValidateCallerHeadersOptions,
+} from './request-admission-types.ts'
+export {
+  FORBIDDEN_CALLER_HEADERS,
+  SYNTHETIC_INVALID_API_KEY_PREFIX,
+  SYNTHETIC_INVALID_BEARER_PREFIX,
+  SYNTHETIC_INVALID_BEARER_SENTINEL,
+  extractBearerTokenDigest,
+  isSelfMintedBearer,
+  isSyntheticAuthMutation,
+  isSyntheticInvalidBearerHeader,
+  isValidHttpToken,
+  isValidWebsocketSubprotocol,
+  resolveSyntheticApiKeyHeaderName,
+  validateCallerHeaders,
+} from './request-admission-headers.ts'
+export {
+  admissionTierToCapabilityTier,
+  capabilityTierToAdmissionTier,
+  isDurableRouteLeaseEligible,
+  isLocalLabEnabled,
+  isOriginInGrantScope,
+  isPortAllowed,
+  isSafeAdmissionUrl,
+  matchesSandboxWriteAllowlist,
+  operatorApprovedPorts,
+  resolveGrantApprovalContext,
+} from './request-admission-scope.ts'
+
+// Facade-resident by design (path-keyed ratchets): `admit` (size baseline), `AdmissionGrant` (security-optional
+// baseline), `hasDestructiveContent` / `validateStrictJsonValue` (clone baseline) and their DoS bounds. Sub-modules
+// reach them only via `RequestMutationHost` and the abstract `RequestAdmissionEngineBase.hasDestructiveContent`.
 export const MAX_ADMISSION_PATH_LENGTH = 8192
 const MAX_JSONRPC_CLASSIFICATION_CHARS = 64 * 1024
 const MAX_JSON_NESTING_DEPTH = 32
-
-/** Internal redirect callback used by the broker to enforce the current effective scope policy. */
-export type AdmissionScopeHopValidator = (url: URL, redirectHop: boolean) => AdmissionDecision
-
-export const FORBIDDEN_CALLER_HEADERS =
-  /^(?:authorization|proxy-authorization|cookie|host|content-length|transfer-encoding|x-kovo-trace-id)$/i
-
-export const SYNTHETIC_INVALID_BEARER_PREFIX = 'kovo-invalid-auth-probe-'
-export const SYNTHETIC_INVALID_BEARER_SENTINEL = 'kovo-invalid-probe'
-export const SYNTHETIC_INVALID_API_KEY_PREFIX = 'kovo-invalid-api-key-probe-'
-const SYNTHETIC_INVALID_BEARER_HEADER_RE = /^Bearer\s+kovo-invalid-auth-probe-[a-f0-9]{12,64}\s*$/i
-const SYNTHETIC_INVALID_PROBE_BEARER_RE = /^[ \t]*Bearer[ \t]+kovo-invalid-probe[ \t]*$/i
-
-const SYNTHETIC_API_KEY_HEADER_ALLOWLIST: Readonly<Record<string, string>> = {
-  'x-api-key': 'X-API-Key',
-  'x-auth-token': 'X-Auth-Token',
-  'x-access-token': 'X-Access-Token',
-  'x-session-token': 'X-Session-Token',
-}
-
-export type SyntheticAuthMutation =
-  | { kind: 'synthetic_invalid_bearer' }
-  | { kind: 'synthetic_invalid_api_key'; headerName?: string }
-
-export type BrokerAuthMutation = AuthMutation | SyntheticAuthMutation
-
-export function isSyntheticAuthMutation(
-  mutation: BrokerAuthMutation | undefined,
-): mutation is SyntheticAuthMutation {
-  return mutation?.kind === 'synthetic_invalid_bearer' || mutation?.kind === 'synthetic_invalid_api_key'
-}
-
-export function resolveSyntheticApiKeyHeaderName(headerName?: string): string | null {
-  if (headerName === undefined || headerName.trim() === '') return 'X-API-Key'
-  const trimmed = headerName.trim()
-  if (!isValidHttpToken(trimmed) || FORBIDDEN_CALLER_HEADERS.test(trimmed)) return null
-  return SYNTHETIC_API_KEY_HEADER_ALLOWLIST[trimmed.toLowerCase()] ?? null
-}
-
-export type AdmissionTier = 'offline' | 'passive' | 'supervised' | 'autonomous'
-export type AdmissionOutcome = 'allow' | 'deny' | 'require_approval'
-
-export type AdmissionRequestKind =
-  | 'http'
-  | 'http2'
-  | 'browser'
-  | 'websocket'
-  | 'public_root'
-  | 'dns'
-  | 'tls'
-
-export type AdmissionReasonCode =
-  | 'allowed'
-  | 'allowed_read_only'
-  | 'allowed_graphql_readonly'
-  | 'allowed_environment_contract'
-  | 'allowed_approval_lease'
-  | 'allowed_sandbox_allowlist'
-  | 'allowed_state_change_approved'
-  | 'allowed_local_lab'
-  | 'kill_switch_active'
-  | 'tier_offline'
-  | 'tier_insufficient'
-  | 'malformed_origin'
-  | 'malformed_path'
-  | 'origin_escape'
-  | 'protocol_not_allowed'
-  | 'port_not_allowed'
-  | 'query_not_allowed'
-  | 'out_of_scope'
-  | 'origin_role_restricted'
-  | 'auth_origin_active_probe'
-  | 'asset_origin_active_probe'
-  | 'readonly_environment'
-  | 'staging_denylist'
-  | 'staging_untagged_mutation'
-  | 'explicit_denylist'
-  | 'destructive_payload'
-  | 'webshell_signature'
-  | 'forbidden_header'
-  | 'invalid_header'
-  | 'conflicting_body_multipart'
-  | 'persona_required'
-  | 'local_lab_redirect_escape'
-  | 'approval_required'
-  | 'budget_exhausted'
-  | 'rate_limited'
-  | 'batch_size_invalid'
-  | 'missing_grant'
-
-export type RequestMutationKind =
-  | 'read_only_http'
-  | 'graphql_readonly_query'
-  | 'graphql_mutation_or_unverified'
-  | 'jsonrpc_read_method'
-  | 'jsonrpc_mutation'
-  | 'jsonrpc_destructive'
-  | 'jsonrpc_malformed'
-  | 'http_mutation'
-  | 'multipart_upload'
-  | 'compressed_mutation'
-
-export interface RequestMutationClassification {
-  kind: RequestMutationKind
-  /** R2-H-1: Effective HTTP verb including method-override headers and `_method` carriers. */
-  effectiveMethod: string
-  /** R2-H-1: True when any method-override header or `_method` query/form/JSON field is present. */
-  hasMethodOverride: boolean
-  /** R3-H-1(b): True when the request body exceeds the 64 KiB deterministic classification window. */
-  hasOverCapBody: boolean
-  /** R3-H-1(b): True when the request body could not be completely parsed/scanned for method overrides. */
-  overrideScanIncomplete: boolean
-  /** R3-H-1(b): Authoritative override-risk flag (explicit override, over-cap body, compressed, or unscannable). */
-  hasOverrideRisk: boolean
-  /** R2-H-1: Override carrier names when `hasMethodOverride` is true. */
-  methodOverrideCarriers?: string[]
-  isReadOnly: boolean
-  isVerifiedGraphqlRead: boolean
-  isStateChanging: boolean
-  isStructuralMutation: boolean
-  hasMultipart: boolean
-  hasCompressedBody: boolean
-  isJsonRpc: boolean
-  jsonRpcMethods?: string[]
-}
 
 /** Structural subset of `Grant` required for pure admission evaluation (no circular imports). */
 export interface AdmissionGrant {
@@ -203,370 +150,6 @@ export interface AdmissionGrant {
   ) => boolean
 }
 
-export interface AdmissionRequest {
-  kind?: AdmissionRequestKind
-  origin: string
-  method?: string
-  pathAndQuery?: string
-  headers?: Record<string, string>
-  body?: string
-  multipartParts?: readonly MultipartBodyPart[]
-  personaHandle?: string | null
-  authMutation?: BrokerAuthMutation
-  scopeHook?: ScopeHook | null
-  surface?: ScopeSurface
-  redirectHop?: boolean
-  isRaceBurst?: boolean
-  /** Override query allowance (false for passive root discovery). Defaults to true. */
-  allowQuery?: boolean
-  /** Validate caller-supplied headers against forbidden/control-char rules. Defaults to true. */
-  checkCallerHeaders?: boolean
-  /** Strip `:`-prefixed HTTP/2 pseudo-headers when validating caller headers. */
-  stripPseudoHeaders?: boolean
-  /** WebSocket-specific outbound inputs checked against the destructive denylist. */
-  wsSendMessages?: readonly string[]
-  wsOriginHeader?: string
-  wsSubprotocols?: readonly string[]
-  /** Canonical lower-case header map produced once by admission validation. */
-  normalizedHeaders?: Record<string, string>
-  /** Optional semantic or numeric tier override for standalone evaluation. */
-  tierOverride?: CapabilityTier | AdmissionTier
-  /** H-3: Optional per-request confirmed GraphQL endpoints list. */
-  confirmedGraphqlEndpoints?: readonly string[]
-  /**
-   * Q4: Optional run-scoped predicate returning true ONLY when the exact SHA-256 digest of a
-   * caller-supplied `Authorization: Bearer` token was observed in an in-scope non-privileged
-   * exchange response during the same run (and is never a Vault secret).
-   */
-  isAuthorizedEphemeralBearer?: (tokenDigestSha256: string) => boolean
-  runId?: string
-  assignmentId?: string
-}
-
-export interface AdmissionDecision {
-  outcome: AdmissionOutcome
-  allowed: boolean
-  reason: string
-  reasonCode: AdmissionReasonCode
-  matchedRule: string | null
-  effectiveTier: AdmissionTier
-  capabilityTier: CapabilityTier
-  normalizedMethod: string
-  normalizedOrigin: string | null
-  normalizedPath: string
-  localLab?: boolean
-  parsedUrl?: URL
-  classification?: RequestMutationClassification
-  normalizedHeaders?: Record<string, string>
-  /** Q4: True when a caller-supplied Authorization header passed via provenance-bound ephemeral digest match. */
-  ephemeralObservedAuth?: boolean
-  approvalContext?: StateChangeApprovalContext
-  retryAfterMs?: number
-}
-
-export interface BatchAdmissionDecision {
-  outcome: AdmissionOutcome
-  allowed: boolean
-  reason: string
-  reasonCode: AdmissionReasonCode
-  matchedRule: string | null
-  effectiveTier: AdmissionTier
-  capabilityTier: CapabilityTier
-  decisions: AdmissionDecision[]
-  failedIndex: number | null
-  /** H-4: SHA-256 digest binding the batch admission decision to ALL targets (never target[0] alone). */
-  targetsHash?: string
-}
-
-export interface AdmissionBudgetContext {
-  origin: string
-  method: string
-  pathAndQuery: string
-  effectiveTier: AdmissionTier
-  capabilityTier: CapabilityTier
-  kind: AdmissionRequestKind
-  weight: number
-  runId?: string
-  assignmentId?: string
-}
-
-export interface AdmissionRateLimitContext extends AdmissionBudgetContext {
-  maxRpsPerOrigin?: number
-}
-
-export type AdmissionHookResult =
-  | { allowed: true }
-  | { allowed: false; reasonCode?: 'budget_exhausted' | 'rate_limited'; reason: string; retryAfterMs?: number }
-
-export interface AdmissionExplicitDenylist {
-  origins?: readonly string[]
-  pathPrefixes?: readonly string[]
-}
-
-export interface RequestAdmissionEngineOptions {
-  grantLookup?: (request: AdmissionRequest) => AdmissionGrant | null | undefined
-  budgetCheck?: (ctx: AdmissionBudgetContext) => AdmissionHookResult
-  rateLimitCheck?: (ctx: AdmissionRateLimitContext) => AdmissionHookResult
-  killSwitchCheck?: (tenantId: string | null) => { active: boolean; reason?: string }
-  explicitDenylist?: AdmissionExplicitDenylist
-  scopeHopValidator?: AdmissionScopeHopValidator
-  env?: ConfigEnv
-}
-
-export interface GrantApprovalDegradation {
-  kind: 'admission.env_mode_lookup_degraded'
-  runId: string
-  error: string
-}
-
-export interface GrantApprovalContext {
-  effectivePolicy: ApprovalPolicy | undefined
-  liveEnvironmentMode: EnvironmentMode | undefined
-  explicitEnvironmentMode: boolean
-  degradation?: GrantApprovalDegradation
-}
-
-// ---------------------------------------------------------------------------
-// Tier conversion helpers
-// ---------------------------------------------------------------------------
-
-export function admissionTierToCapabilityTier(tier: CapabilityTier | AdmissionTier | undefined): CapabilityTier {
-  if (tier === undefined) return 1
-  if (typeof tier === 'number') return tier
-  switch (tier) {
-    case 'offline': return 0
-    case 'passive': return 1
-    case 'supervised': return 2
-    case 'autonomous': return 3
-  }
-}
-
-export function capabilityTierToAdmissionTier(tier: CapabilityTier | AdmissionTier | undefined): AdmissionTier {
-  const numeric = admissionTierToCapabilityTier(tier)
-  switch (numeric) {
-    case 0: return 'offline'
-    case 1: return 'passive'
-    case 2: return 'supervised'
-    case 3: return 'autonomous'
-  }
-}
-
-// ---------------------------------------------------------------------------
-// URL, port, origin scope, header & denylist primitives
-// ---------------------------------------------------------------------------
-
-export function isLocalLabEnabled(grant: Pick<AdmissionGrant, 'allowLocalLab'>, env?: ConfigEnv): boolean {
-  return grantAllowsLocalLab(grant, env)
-}
-
-export function operatorApprovedPorts(env?: ConfigEnv): readonly number[] {
-  return resolveSafetyConfig(env).allowedPorts
-}
-
-export function isPortAllowed(
-  port: string,
-  protocol: string,
-  allowedPorts?: readonly number[],
-  env?: ConfigEnv,
-): boolean {
-  if (!port) return true
-  const defaultPort = protocol === 'https:' ? '443' : '80'
-  if (port === defaultPort) return true
-  const numeric = Number(port)
-  if (!Number.isInteger(numeric)) return false
-  return Boolean(allowedPorts?.includes(numeric)) || operatorApprovedPorts(env).includes(numeric)
-}
-
-export function isSafeAdmissionUrl(
-  url: URL,
-  allowQuery: boolean,
-  localLab: boolean,
-  allowedPorts?: readonly number[],
-  env?: ConfigEnv,
-): boolean {
-  const validProtocol = url.protocol === 'https:' || (localLab && url.protocol === 'http:')
-  if (!validProtocol || url.username || url.password || url.hash) return false
-  if (!localLab && !isPortAllowed(url.port, url.protocol, allowedPorts, env)) return false
-  if (!allowQuery && !localLab && url.search) return false
-  const full = url.pathname + url.search
-  return canonicalPathAndQuery(full) !== null && !url.pathname.startsWith('//')
-}
-
-export function isOriginInGrantScope(
-  grant: Pick<AdmissionGrant, 'canRead' | 'scopePolicy'>,
-  origin: string,
-  effectiveScopePolicy?: ScopePolicy,
-): boolean {
-  const policy = effectiveScopePolicy ?? grant.scopePolicy
-  if (policy) {
-    const role = originRoleFor(policy, origin)
-    if (!role) return false
-    if (role === 'auth' || role === 'asset') return true
-  }
-  return grant.canRead(origin)
-}
-
-export function resolveGrantApprovalContext(grant: Pick<AdmissionGrant, 'approvalPolicy' | 'scopePolicy' | 'storage'>): GrantApprovalContext {
-  let effectivePolicy = grant.approvalPolicy
-  let liveEnvironmentMode: EnvironmentMode | undefined
-  let explicitEnvironmentMode = false
-  let degradation: GrantApprovalDegradation | undefined
-  const runId = grant.scopePolicy?.runId
-  const store = grant.storage as {
-    run?: (id: string) => { approvalPolicy?: ApprovalPolicy; environmentMode?: EnvironmentMode }
-    hasExplicitEnvironmentMode?: (id: string) => boolean
-    eventsAfter?: (id: string, after: number, limit?: number) => Array<{ kind: string }>
-    event?: (runId: string, kind: string, message: string, detail?: Record<string, unknown>) => unknown
-  } | undefined
-  if (runId && store && typeof store.run === 'function') {
-    try {
-      const liveRun = store.run(runId)
-      if (liveRun.approvalPolicy) effectivePolicy = liveRun.approvalPolicy
-      if (liveRun.environmentMode) liveEnvironmentMode = liveRun.environmentMode
-      if (typeof store.hasExplicitEnvironmentMode === 'function') {
-        explicitEnvironmentMode = Boolean(store.hasExplicitEnvironmentMode(runId))
-      } else if (typeof store.eventsAfter === 'function') {
-        // Transitional fallback when `store` has not yet forwarded `hasExplicitEnvironmentMode`.
-        explicitEnvironmentMode = store.eventsAfter(runId, 0, 500).some(e => e.kind === 'scope.environment_mode')
-      }
-    } catch (err) {
-      // Fail closed (`R2-01`): a storage lookup failure MUST NEVER set `explicitEnvironmentMode = true`
-      // or widen approval onto `allowed_environment_contract`, even if `grant.approvalPolicy` is undefined.
-      explicitEnvironmentMode = false
-      const message = err instanceof Error ? err.message : String(err)
-      degradation = {
-        kind: 'admission.env_mode_lookup_degraded',
-        runId,
-        error: message,
-      }
-      if (typeof store.event === 'function') {
-        try {
-          store.event(
-            runId,
-            'admission.env_mode_lookup_degraded',
-            `Failed to resolve explicit environment mode for run ${runId}; failing closed (explicitEnvironmentMode=false).`,
-            { runId, explicitEnvironmentMode: false, error: message },
-          )
-        } catch {
-          // Best-effort persistence when storage itself is degraded.
-        }
-      }
-    }
-  } else {
-    explicitEnvironmentMode = grant.approvalPolicy === undefined
-  }
-  return degradation
-    ? { effectivePolicy, liveEnvironmentMode, explicitEnvironmentMode, degradation }
-    : { effectivePolicy, liveEnvironmentMode, explicitEnvironmentMode }
-}
-
-export function isSyntheticInvalidBearerHeader(name: string, value: string, allowFixedSentinel = true): boolean {
-  return /^authorization$/i.test(name) && (SYNTHETIC_INVALID_BEARER_HEADER_RE.test(value) || (allowFixedSentinel && SYNTHETIC_INVALID_PROBE_BEARER_RE.test(value)))
-}
-
-/**
- * Positive-only self-minted unsigned JWT shape (`alg:none` / signature-bypass probe): a three-segment
- * JWT whose signature segment is empty. Every other caller-set Authorization value stays forbidden.
- */
-export function isSelfMintedBearer(name: string, value: string): boolean {
-  if (!/^authorization$/i.test(name)) return false
-  const match = /^Bearer\s+([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.\s*$/i.exec(value)
-  if (!match) return false
-  try {
-    const header = JSON.parse(Buffer.from(match[1]!, 'base64url').toString('utf8')) as { alg?: unknown }
-    return typeof header?.alg === 'string' && /^(?:none|HS256|HS384|HS512|RS256|RS384|RS512|ES256)$/.test(header.alg)
-  } catch {
-    return false
-  }
-}
-
-/**
- * Extract the credential token from an `Authorization: Bearer <token>` header and compute its
- * SHA-256 hex digest for provenance-bound ephemeral channel verification. Returns null for
- * non-Bearer, malformed, or implausibly short/long values.
- */
-export function extractBearerTokenDigest(
-  name: string,
-  value: string,
-): { token: string; sha256: string } | null {
-  if (!/^authorization$/i.test(name)) return null
-  const match = /^Bearer\s+([^\s\r\n\0]+)\s*$/i.exec(value.trim())
-  if (!match) return null
-  const token = match[1]!
-  if (token.length < 16 || token.length > 8192) return null
-  const sha256 = createHash('sha256').update(token, 'utf8').digest('hex')
-  return { token, sha256 }
-}
-
-const HTTP_TOKEN_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/
-const WS_SUBPROTOCOL_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/
-
-/** RFC 7230 token validation shared by caller headers and WebSocket subprotocol offers. */
-export function isValidHttpToken(value: string): boolean {
-  return value.length > 0 && HTTP_TOKEN_RE.test(value)
-}
-
-export function isValidWebsocketSubprotocol(value: string): boolean {
-  return value.length > 0 && WS_SUBPROTOCOL_RE.test(value) && !/[\x00-\x20\x7f]/.test(value)
-}
-
-export interface ValidateCallerHeadersOptions {
-  allowSelfMintedBearer?: boolean; allowSyntheticInvalidProbe?: boolean
-  stripPseudoHeaders?: boolean
-  isAuthorizedEphemeralBearer?: (tokenDigestSha256: string) => boolean
-}
-
-export function validateCallerHeaders(
-  headers: Record<string, string> | undefined,
-  options: ValidateCallerHeadersOptions = {},
-):
-  | { ok: true; headers: Record<string, string>; ephemeralObservedAuth?: boolean }
-  | { ok: false; reasonCode: 'forbidden_header' | 'invalid_header'; reason: string } {
-  const allowSelfMinted = options.allowSelfMintedBearer ?? true, allowSynthProbe = options.allowSyntheticInvalidProbe ?? true
-  const stripPseudo = options.stripPseudoHeaders ?? false
-  const normalized: Record<string, string> = {}
-  let ephemeralObservedAuth = false
-  for (const [k, v] of Object.entries(headers ?? {})) {
-    if (stripPseudo && k.trimStart().startsWith(':')) continue
-    if (!isValidHttpToken(k) || /[\r\n\0]/.test(v)) {
-      return { ok: false, reasonCode: 'invalid_header', reason: 'Invalid request header.' }
-    }
-    const canonicalName = k.toLowerCase()
-    if (Object.prototype.hasOwnProperty.call(normalized, canonicalName)) {
-      return {
-        ok: false,
-        reasonCode: 'invalid_header',
-        reason: `Duplicate case-insensitive request header "${canonicalName}".`,
-      }
-    }
-    if (FORBIDDEN_CALLER_HEADERS.test(canonicalName)) {
-      const selfMintedOk = allowSelfMinted && (
-        isSelfMintedBearer(canonicalName, v) ||
-        isSyntheticInvalidBearerHeader(canonicalName, v, allowSynthProbe)
-      )
-      let ephemeralOk = false
-      if (!selfMintedOk && canonicalName === 'authorization' && options.isAuthorizedEphemeralBearer) {
-        const bearer = extractBearerTokenDigest(canonicalName, v)
-        if (bearer && options.isAuthorizedEphemeralBearer(bearer.sha256)) {
-          ephemeralOk = true
-          ephemeralObservedAuth = true
-        }
-      }
-      if (!selfMintedOk && !ephemeralOk) {
-        return {
-          ok: false,
-          reasonCode: 'forbidden_header',
-          reason: canonicalName === 'authorization' ? `Header "${k}" cannot be set directly; reference an approved persona handle instead, or for an in-run minted/leaked token use kovo_verify with ctx.seal_capability(...) + { capability: { handle, target: "bearer" } } (omit as/persona).${allowSelfMinted && allowSynthProbe ? ` For an anon header-presence-only guard differential, the ONLY allowed synthetic value is exactly "Authorization: Bearer ${SYNTHETIC_INVALID_BEARER_SENTINEL}".` : ''}` : `Header "${k}" cannot be set directly; reference an approved persona handle instead.`,
-        }
-      }
-    }
-    normalized[canonicalName] = v
-  }
-  return ephemeralObservedAuth
-    ? { ok: true, headers: normalized, ephemeralObservedAuth: true }
-    : { ok: true, headers: normalized }
-}
-
 export function hasDestructiveContent(text: string): boolean {
   if (containsDestructivePayload(text)) return true
   try {
@@ -575,62 +158,6 @@ export function hasDestructiveContent(text: string): boolean {
   } catch {
     const plusDecoded = text.replaceAll('+', ' ')
     if (plusDecoded !== text && containsDestructivePayload(plusDecoded)) return true
-  }
-  return false
-}
-
-export function matchesSandboxWriteAllowlist(
-  origin: string,
-  pathname: string,
-  rawPathAndQuery: string,
-  patterns: readonly ApprovedEndpointPattern[],
-): boolean {
-  const rawPathOnly = rawPathAndQuery.split('?')[0] ?? rawPathAndQuery
-  if (
-    rawPathOnly.includes('..') ||
-    /%2e/i.test(rawPathOnly) ||
-    /%25/i.test(rawPathOnly) ||
-    pathname.includes('..') ||
-    /[\r\n\0\\]/.test(rawPathOnly)
-  ) {
-    return false
-  }
-  // Iteratively decode up to 3 passes to catch double/triple-encoded path traversal
-  let decoded = rawPathOnly
-  for (let pass = 0; pass < 3; pass += 1) {
-    let next: string
-    try {
-      next = decodeURIComponent(decoded)
-    } catch {
-      return false
-    }
-    if (next.includes('..') || /[\r\n\0\\]/.test(next)) return false
-    if (next === decoded) break
-    decoded = next
-  }
-  for (const pattern of patterns) {
-    let patOrigin: string
-    try {
-      patOrigin = new URL(pattern.origin).origin
-    } catch {
-      continue
-    }
-    if (patOrigin !== origin) continue
-    const patMethod = (pattern.method || 'POST').toUpperCase()
-    if (patMethod !== 'POST' && patMethod !== '*') continue
-
-    const rawPat = (pattern.pathPattern || '').trim()
-    if (!rawPat || !rawPat.startsWith('/')) continue
-    if (rawPat === '/*') return true
-    if (rawPat.endsWith('/*')) {
-      const prefix = rawPat.slice(0, -2)
-      if (pathname === prefix || pathname.startsWith(`${prefix}/`)) return true
-    } else if (rawPat.endsWith('*')) {
-      const prefix = rawPat.slice(0, -1)
-      if (pathname.startsWith(prefix)) return true
-    } else if (pathname === rawPat) {
-      return true
-    }
   }
   return false
 }
@@ -786,17 +313,7 @@ function validateStrictJsonValue(raw: string): boolean {
   return i === n
 }
 
-const JSONRPC_READ_METHOD_RE = /^(?:[a-z][a-z0-9_-]*[./:])?(?:get|list|read|find|fetch|query|search|describe|inspect|show|view|check|ping|health|status|version|info|echo)(?:[A-Z_].*)?$/
-const JSONRPC_DESTRUCTIVE_METHOD_RE = /(?:^|[./:_-])(?:delete|destroy|drop|purge|wipe|truncate|remove|revoke|reset|exec|eval|shell|shutdown|kill|nuke)(?:$|[./:_-]|[A-Z])/i
-
-export interface JsonRpcInspection {
-  isJsonRpc: boolean
-  malformed: boolean
-  methods: string[]
-  hasDestructiveMethod: boolean
-  hasMutationMethod: boolean
-  allReadNamed: boolean
-}
+const REQUEST_MUTATION_HOST: RequestMutationHost = Object.freeze({ validateStrictJsonValue, inspectJsonRpcPayload })
 
 /**
  * Strictly parses a JSON-RPC 2.0 single or batch payload without regex-only body sniffing.
@@ -806,556 +323,22 @@ export function inspectJsonRpcPayload(
   body: string | null | undefined,
   headers?: Record<string, string>,
 ): JsonRpcInspection {
-  const empty: JsonRpcInspection = {
-    isJsonRpc: false,
-    malformed: false,
-    methods: [],
-    hasDestructiveMethod: false,
-    hasMutationMethod: false,
-    allReadNamed: false,
-  }
-  const trimmed = (body ?? '').trim()
-  if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) return empty
-
-  const contentType = headerLookup(headers, 'content-type').toLowerCase()
-  const contentEncoding = headerLookup(headers, 'content-encoding').trim()
-  if (contentEncoding && !/^identity$/i.test(contentEncoding)) return empty
-  if (contentType && !contentType.includes('json')) return empty
-
-  const looksJsonRpcHint = /"jsonrpc"|"\\u006a/i.test(trimmed)
-  if (!validateStrictJsonValue(trimmed)) {
-    return looksJsonRpcHint
-      ? { ...empty, isJsonRpc: true, malformed: true, hasMutationMethod: true }
-      : empty
-  }
-
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(trimmed)
-  } catch {
-    return looksJsonRpcHint
-      ? { ...empty, isJsonRpc: true, malformed: true, hasMutationMethod: true }
-      : empty
-  }
-
-  const items = Array.isArray(parsed) ? parsed : [parsed]
-  if (items.length === 0) return empty
-
-  const hasAnyJsonRpcField = items.some(
-    item => Boolean(item && typeof item === 'object' && !Array.isArray(item) && 'jsonrpc' in (item as Record<string, unknown>)),
-  )
-  if (!hasAnyJsonRpcField) return empty
-
-  const methods: string[] = []
-  let malformed = false
-  let hasDestructiveMethod = false
-  let hasMutationMethod = false
-
-  for (const item of items) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) {
-      malformed = true
-      hasMutationMethod = true
-      continue
-    }
-    const rec = item as Record<string, unknown>
-    if (rec.jsonrpc !== '2.0' || typeof rec.method !== 'string' || !rec.method.trim()) {
-      malformed = true
-      hasMutationMethod = true
-      continue
-    }
-    const rpcMethod = rec.method.trim()
-    methods.push(rpcMethod)
-    if (JSONRPC_DESTRUCTIVE_METHOD_RE.test(rpcMethod)) {
-      hasDestructiveMethod = true
-      hasMutationMethod = true
-    } else if (!JSONRPC_READ_METHOD_RE.test(rpcMethod)) {
-      // Fail-closed: unknown JSON-RPC methods are treated as mutating.
-      hasMutationMethod = true
-    }
-  }
-
-  return {
-    isJsonRpc: true,
-    malformed,
-    methods,
-    hasDestructiveMethod,
-    hasMutationMethod,
-    allReadNamed: !malformed && methods.length > 0 && !hasMutationMethod && !hasDestructiveMethod,
-  }
+  return inspectJsonRpcPayloadWith(REQUEST_MUTATION_HOST, body, headers)
 }
 
-function headerLookup(headers: Record<string, string> | undefined, name: string): string {
-  return headers?.[name.toLowerCase()] ?? ''
-}
-
-function isGraphqlPathCandidate(pathAndQuery: string): boolean {
-  const pathname = (pathAndQuery.split('?')[0] ?? pathAndQuery).split('#')[0] ?? ''
-  const segments = pathname.split('/').filter(Boolean)
-  return segments.length > 0 && segments[segments.length - 1]!.toLowerCase() === 'graphql'
-}
-
-export function classifyRequestMutation(input: {
-  origin?: string
-  method: string
-  pathAndQuery: string
-  body?: string | null
-  headers?: Record<string, string>
-  multipartParts?: readonly MultipartBodyPart[]
-  confirmedGraphqlEndpoints?: readonly string[]
-}): RequestMutationClassification {
-  const method = (input.method || 'GET').toUpperCase()
-  const override = detectMethodOverride({
-    method,
-    pathAndQuery: input.pathAndQuery,
-    headers: input.headers,
-    body: input.body ?? null,
-  })
-  const effectiveMethod = override.effectiveMethod
-  const hasMultipartParts = Array.isArray(input.multipartParts) && input.multipartParts.length > 0
-  const contentType = headerLookup(input.headers, 'content-type')
-  const contentEncoding = headerLookup(input.headers, 'content-encoding').trim()
-  const hasMultipartContentType = /^\s*multipart\//i.test(contentType)
-  const hasMultipart = hasMultipartParts || hasMultipartContentType
-  const hasCompressedBody = contentEncoding !== '' && !/^identity$/i.test(contentEncoding)
-  const hasOverCapBody = override.bodyExceedsScanWindow
-  const overrideScanIncomplete = override.scanIncomplete
-  const hasOverrideRisk = override.hasOverrideRisk || hasCompressedBody
-  const isReadOnlyHttp = !hasMultipart && !hasOverrideRisk && isReadOnlyHttpMethod(effectiveMethod, input.body ?? null)
-  // R2-H-1 / R3-H-1(b): Treat override carriers, over-cap bodies (>64 KiB), unscannable bodies,
-  // effective DELETE verbs, multipart uploads, and compressed bodies as structural mutations so
-  // auto_review gates and durable route leases can never be bypassed.
-  const isStructuralMutation =
-    method === 'DELETE' ||
-    effectiveMethod === 'DELETE' ||
-    override.hasOverride ||
-    hasOverCapBody ||
-    overrideScanIncomplete ||
-    hasOverrideRisk ||
-    hasMultipart ||
-    hasCompressedBody
-  const overrideMeta = {
-    effectiveMethod,
-    hasMethodOverride: override.hasOverride,
-    hasOverCapBody,
-    overrideScanIncomplete,
-    hasOverrideRisk,
-    ...(override.carriers.length > 0 ? { methodOverrideCarriers: override.carriers } : {}),
-  }
-
-  if (isReadOnlyHttp) {
-    return {
-      kind: 'read_only_http',
-      ...overrideMeta,
-      isReadOnly: true,
-      isVerifiedGraphqlRead: false,
-      isStateChanging: false,
-      isStructuralMutation: false,
-      hasMultipart: false,
-      hasCompressedBody,
-      isJsonRpc: false,
-    }
-  }
-
-  if (hasMultipart) {
-    return {
-      kind: 'multipart_upload',
-      ...overrideMeta,
-      isReadOnly: false,
-      isVerifiedGraphqlRead: false,
-      isStateChanging: true,
-      isStructuralMutation: true,
-      hasMultipart: true,
-      hasCompressedBody,
-      isJsonRpc: false,
-    }
-  }
-
-  if (hasCompressedBody) {
-    return {
-      kind: 'compressed_mutation',
-      ...overrideMeta,
-      isReadOnly: false,
-      isVerifiedGraphqlRead: false,
-      isStateChanging: true,
-      isStructuralMutation: true,
-      hasMultipart: false,
-      hasCompressedBody: true,
-      isJsonRpc: false,
-    }
-  }
-
-  if (
-    !hasOverrideRisk &&
-    method === 'POST' &&
-    isVerifiedReadOnlyGraphqlQuery(input.pathAndQuery, input.body ?? null, input.headers, {
-      ...(input.confirmedGraphqlEndpoints !== undefined
-        ? { confirmedEndpoints: input.confirmedGraphqlEndpoints }
-        : {}),
-      ...(input.origin ? { origin: input.origin } : {}),
-      method: effectiveMethod,
-    })
-  ) {
-    return {
-      kind: 'graphql_readonly_query',
-      ...overrideMeta,
-      isReadOnly: false,
-      isVerifiedGraphqlRead: true,
-      isStateChanging: false,
-      isStructuralMutation: false,
-      hasMultipart: false,
-      hasCompressedBody: false,
-      isJsonRpc: false,
-    }
-  }
-
-  if (method === 'POST' && isGraphqlPathCandidate(input.pathAndQuery)) {
-    return {
-      kind: 'graphql_mutation_or_unverified',
-      ...overrideMeta,
-      isReadOnly: false,
-      isVerifiedGraphqlRead: false,
-      isStateChanging: true,
-      isStructuralMutation,
-      hasMultipart: false,
-      hasCompressedBody: false,
-      isJsonRpc: false,
-    }
-  }
-
-  const jsonRpc = inspectJsonRpcPayload(input.body ?? null, input.headers)
-  if (jsonRpc.isJsonRpc) {
-    // Fail-closed: JSON-RPC POSTs remain state-changing at the HTTP/approval boundary so they
-    // never bypass prod_readonly or Tier-3 approval hooks, while preserving strict sub-classification.
-    const kind: RequestMutationKind = jsonRpc.malformed
-      ? 'jsonrpc_malformed'
-      : jsonRpc.hasDestructiveMethod
-        ? 'jsonrpc_destructive'
-        : jsonRpc.hasMutationMethod
-          ? 'jsonrpc_mutation'
-          : 'jsonrpc_read_method'
-    return {
-      kind,
-      ...overrideMeta,
-      isReadOnly: false,
-      isVerifiedGraphqlRead: false,
-      isStateChanging: true,
-      isStructuralMutation: isStructuralMutation || jsonRpc.hasDestructiveMethod,
-      hasMultipart: false,
-      hasCompressedBody: false,
-      isJsonRpc: true,
-      jsonRpcMethods: jsonRpc.methods,
-    }
-  }
-
-  return {
-    kind: 'http_mutation',
-    ...overrideMeta,
-    isReadOnly: false,
-    isVerifiedGraphqlRead: false,
-    isStateChanging: true,
-    isStructuralMutation,
-    hasMultipart: false,
-    hasCompressedBody: false,
-    isJsonRpc: false,
-  }
-}
-
-/**
- * Single authoritative durable-route-lease eligibility wrapper (`R3-H-1(b)` / `R2-09` / `R4-H-1`).
- *
- * Delegates directly to `evaluateLeaseEligibility` so broker admission and store lease matching
- * share one authoritative predicate.
- */
-export function isDurableRouteLeaseEligible(
-  classification: Pick<
-    RequestMutationClassification,
-    'hasCompressedBody' | 'hasMethodOverride' | 'hasOverCapBody' | 'overrideScanIncomplete' | 'hasOverrideRisk'
-  > & Partial<Pick<RequestMutationClassification, 'kind' | 'isStructuralMutation' | 'hasMultipart' | 'effectiveMethod'>>,
-  options: {
-    isRaceBurst?: boolean
-    scope?: LeaseEligibilityScope
-    pathAndQuery?: string
-    context?: LeaseMatchContext
-  } = {},
-): boolean {
-  return evaluateLeaseEligibility({
-    ...options.context,
-    scope: options.scope ?? 'route',
-    method: classification.effectiveMethod ?? 'POST',
-    effectiveMethod: classification.effectiveMethod ?? 'POST',
-    pathAndQuery: options.pathAndQuery ?? '/_lease/check',
-    hasCompressedBody: classification.hasCompressedBody,
-    hasMethodOverride: classification.hasMethodOverride,
-    hasOverCapBody: classification.hasOverCapBody,
-    overrideScanIncomplete: classification.overrideScanIncomplete,
-    hasOverrideRisk: classification.hasOverrideRisk,
-    hasMultipart: classification.hasMultipart,
-    isStructuralMutation: classification.isStructuralMutation,
-    mutationKind: classification.kind,
-    isRaceBurst: options.isRaceBurst === true,
-  }).eligible
+export function classifyRequestMutation(
+  input: Parameters<typeof classifyRequestMutationWith>[1],
+): RequestMutationClassification {
+  return classifyRequestMutationWith(REQUEST_MUTATION_HOST, input)
 }
 
 // ---------------------------------------------------------------------------
 // RequestAdmissionEngine — sole outbound admission authority
 // ---------------------------------------------------------------------------
 
-export class RequestAdmissionEngine {
-  private readonly options: RequestAdmissionEngineOptions
-
-  constructor(options: RequestAdmissionEngineOptions = {}) {
-    this.options = options
-  }
-
-  private env(): ConfigEnv | undefined {
-    return this.options.env
-  }
-
-  private checkExplicitDenylist(origin: string, pathAndQuery: string): { matchedRule: string; reason: string } | null {
-    const denylist = this.options.explicitDenylist
-    if (!denylist) return null
-    if (denylist.origins?.length) {
-      const normalizedTarget = normalizeScopeOrigin(origin) ?? origin
-      for (const denied of denylist.origins) {
-        const normDenied = normalizeScopeOrigin(denied) ?? denied
-        if (normDenied === normalizedTarget) {
-          return {
-            matchedRule: `explicit_denylist:origin:${normDenied}`,
-            reason: `Origin ${normalizedTarget} is explicitly denylisted.`,
-          }
-        }
-      }
-    }
-    if (denylist.pathPrefixes?.length) {
-      const pseudoPolicy: ScopePolicy = {
-        mode: 'staging_isolated',
-        targetOrigins: [origin],
-        routeDenylist: denylist.pathPrefixes,
-      }
-      if (isRouteDenylisted(pseudoPolicy, pathAndQuery)) {
-        return {
-          matchedRule: 'explicit_denylist:path',
-          reason: `Route ${pathAndQuery} is explicitly denylisted.`,
-        }
-      }
-    }
-    return null
-  }
-
-  /**
-   * Origin-level admission check (used by VerifyRpcServer `scopeOrigin` & capability URL injection).
-   * Enforces protocol (`http:` / `https:`), grant scope (including v6 `scopePolicy` auth/asset
-   * roles), and engine-level explicit origin denylists.
-   */
-  admitOrigin(rawOrigin: string, grantArg?: AdmissionGrant): AdmissionDecision {
-    const grant = grantArg ?? this.options.grantLookup?.({ origin: rawOrigin })
-    const capabilityTier = admissionTierToCapabilityTier(grant?.tier)
-    const effectiveTier = capabilityTierToAdmissionTier(capabilityTier)
-    if (!grant) {
-      return {
-        outcome: 'deny',
-        allowed: false,
-        reason: 'No admission grant is configured for this request.',
-        reasonCode: 'missing_grant',
-        matchedRule: 'grant_required',
-        effectiveTier,
-        capabilityTier,
-        normalizedMethod: 'GET',
-        normalizedOrigin: null,
-        normalizedPath: '/',
-      }
-    }
-    let url: URL
-    try {
-      url = new URL(rawOrigin)
-    } catch {
-      return {
-        outcome: 'deny',
-        allowed: false,
-        reason: 'Target origin is malformed.',
-        reasonCode: 'malformed_origin',
-        matchedRule: 'origin_syntax',
-        effectiveTier,
-        capabilityTier,
-        normalizedMethod: 'GET',
-        normalizedOrigin: null,
-        normalizedPath: '/',
-      }
-    }
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-      return {
-        outcome: 'deny',
-        allowed: false,
-        reason: 'Destination protocol is outside the current assignment scope.',
-        reasonCode: 'protocol_not_allowed',
-        matchedRule: 'origin_protocol',
-        effectiveTier,
-        capabilityTier,
-        normalizedMethod: 'GET',
-        normalizedOrigin: url.origin,
-        normalizedPath: '/',
-      }
-    }
-    const denied = this.checkExplicitDenylist(url.origin, '/')
-    if (denied) {
-      return {
-        outcome: 'deny',
-        allowed: false,
-        reason: denied.reason,
-        reasonCode: 'explicit_denylist',
-        matchedRule: denied.matchedRule,
-        effectiveTier,
-        capabilityTier,
-        normalizedMethod: 'GET',
-        normalizedOrigin: url.origin,
-        normalizedPath: '/',
-      }
-    }
-    const approvalMeta = resolveGrantApprovalContext(grant)
-    const effectiveScopePolicy: ScopePolicy | undefined = grant.scopePolicy
-      ? (approvalMeta.liveEnvironmentMode && approvalMeta.liveEnvironmentMode !== grant.scopePolicy.mode
-          ? { ...grant.scopePolicy, mode: approvalMeta.liveEnvironmentMode }
-          : grant.scopePolicy)
-      : undefined
-    if (!isOriginInGrantScope(grant, url.origin, effectiveScopePolicy)) {
-      return {
-        outcome: 'deny',
-        allowed: false,
-        reason: 'Destination is outside the current assignment scope.',
-        reasonCode: 'out_of_scope',
-        matchedRule: 'grant_scope',
-        effectiveTier,
-        capabilityTier,
-        normalizedMethod: 'GET',
-        normalizedOrigin: url.origin,
-        normalizedPath: '/',
-      }
-    }
-    return {
-      outcome: 'allow',
-      allowed: true,
-      reason: 'Origin is inside the approved scope.',
-      reasonCode: 'allowed',
-      matchedRule: 'grant_scope',
-      effectiveTier,
-      capabilityTier,
-      normalizedMethod: 'GET',
-      normalizedOrigin: url.origin,
-      normalizedPath: '/',
-      parsedUrl: url,
-      localLab: isLocalLabEnabled(grant, this.env()),
-    }
-  }
-
-  /**
-   * Non-consuming URL & scope check for redirect hops and passive root hops.
-   */
-  admitScopeHop(
-    url: URL,
-    grant: AdmissionGrant,
-    options: { allowQuery?: boolean; requireTargetRole?: boolean; redirectHop?: boolean } = {},
-  ): AdmissionDecision {
-    const capabilityTier = admissionTierToCapabilityTier(grant.tier)
-    const effectiveTier = capabilityTierToAdmissionTier(capabilityTier)
-    const localLab = isLocalLabEnabled(grant, this.env())
-    const normalizedOrigin = url.origin
-    const fail = (reasonCode: AdmissionReasonCode, matchedRule: string, reason: string): AdmissionDecision => ({
-      outcome: 'deny',
-      allowed: false,
-      reason,
-      reasonCode,
-      matchedRule,
-      effectiveTier,
-      capabilityTier,
-      normalizedMethod: 'GET',
-      normalizedOrigin,
-      normalizedPath,
-      localLab,
-      parsedUrl: url,
-      normalizedHeaders: {},
-    })
-
-    const normalizedPath = `${url.pathname}${url.search}`
-    const canonical = canonicalPathAndQuery(normalizedPath)
-    if (canonical === null || hasUnsafeAdmissionPath(normalizedPath)) {
-      return fail('malformed_path', 'path_syntax', 'Redirect path is not canonical or contains ambiguous path syntax.')
-    }
-    if (!isSafeAdmissionUrl(url, options.allowQuery ?? true, localLab, grant.allowedPorts, this.env())) {
-      return fail('out_of_scope', 'grant_scope', 'Destination is outside the current assignment scope.')
-    }
-    if (this.checkExplicitDenylist(normalizedOrigin, canonical)) {
-      return fail('explicit_denylist', 'explicit_denylist', 'Redirect destination matches an explicit denylist.')
-    }
-
-    if (options.redirectHop && localLab && !isLocalLabAutoApprovalOrigin(normalizedOrigin)) {
-      return fail(
-        'local_lab_redirect_escape',
-        'local_lab_containment',
-        'Local-lab requests may not follow redirects outside the isolated lab network.',
-      )
-    }
-    const approvalMeta = resolveGrantApprovalContext(grant)
-    const effectiveScopePolicy: ScopePolicy | undefined = grant.scopePolicy
-      ? (approvalMeta.liveEnvironmentMode && approvalMeta.liveEnvironmentMode !== grant.scopePolicy.mode
-          ? { ...grant.scopePolicy, mode: approvalMeta.liveEnvironmentMode }
-          : grant.scopePolicy)
-      : undefined
-    if (options.requireTargetRole && effectiveScopePolicy && originRoleFor(effectiveScopePolicy, normalizedOrigin) !== 'target') {
-      return fail(
-        'origin_role_restricted',
-        'scope_policy:target_role_only',
-        'Passive root discovery is only permitted for target origins.',
-      )
-    }
-    if (effectiveScopePolicy) {
-      const scopeDecision = evaluateScopeRequest(effectiveScopePolicy, {
-        origin: normalizedOrigin,
-        method: 'GET',
-        pathAndQuery: canonical,
-        redirectHop: options.redirectHop,
-        surface: 'broker',
-      })
-      if (!scopeDecision.allowed) {
-        const code: AdmissionReasonCode =
-          scopeDecision.code === 'out_of_scope' ? 'out_of_scope'
-            : scopeDecision.code === 'auth_origin_active_probe' ? 'auth_origin_active_probe'
-            : scopeDecision.code === 'asset_origin_active_probe' ? 'asset_origin_active_probe'
-            : scopeDecision.code === 'invalid_path' ? 'malformed_path'
-            : scopeDecision.code === 'staging_denylist' ? 'staging_denylist'
-            : 'out_of_scope'
-        return fail(code, `scope_policy:${scopeDecision.code}`, scopeDecision.reason)
-      }
-      if (isRouteDenylisted(effectiveScopePolicy, canonical)) {
-        return fail('staging_denylist', 'scope_policy:staging_denylist',
-          'Redirect destination is on the staging denylist.')
-      }
-    }
-    if (!isOriginInGrantScope(grant, normalizedOrigin, effectiveScopePolicy)) {
-      return fail('out_of_scope', 'grant_scope', 'Destination is outside the current assignment scope.')
-    }
-    if (this.options.scopeHopValidator) {
-      const validated = this.options.scopeHopValidator(url, options.redirectHop === true)
-      if (!validated.allowed) return validated
-    }
-    if (hasDestructiveContent(canonical)) {
-      return fail('destructive_payload', 'denylist:destructive_payload',
-        'Redirect destination is blocked by Kovo destructive-payload denylist.')
-    }
-    return {
-      outcome: 'allow',
-      allowed: true,
-      reason: 'Redirect hop is inside the approved scope.',
-      reasonCode: 'allowed',
-      matchedRule: 'grant_scope',
-      effectiveTier,
-      capabilityTier,
-      normalizedMethod: 'GET',
-      normalizedOrigin,
-      normalizedPath,
-      localLab,
-      parsedUrl: url,
-      normalizedHeaders: {},
-    }
+export class RequestAdmissionEngine extends RequestAdmissionEngineBase {
+  protected hasDestructiveContent(text: string): boolean {
+    return hasDestructiveContent(text)
   }
 
   /**
@@ -1987,218 +970,6 @@ export class RequestAdmissionEngine {
       normalizedHeaders: decisionHeaders,
       ...(ephemeralObservedAuth ? { ephemeralObservedAuth: true } : {}),
     })
-  }
-
-  /**
-   * H-4 Per-target Batch / Race Burst Admission:
-   *   1. Enforces Tier >= 2 (`supervised` / `autonomous`) and 2..10 batch bounds.
-   *   2. Phase 1 (non-consuming): runs all static scope/denylist/tier/header/destructive checks
-   *      across EVERY item first so a bad sibling never burns an earlier item's single-use grant.
-   *   3. Phase 2 (consuming): evaluates EVERY target individually against leases & exact approval
-   *      grants — approval of item 0 NEVER authorizes a distinct item 1.
-   */
-  admitBatch(
-    requests: readonly AdmissionRequest[],
-    grantArg?: AdmissionGrant,
-    options: { isRaceBurst?: boolean; minSize?: number; maxSize?: number } = {},
-  ): BatchAdmissionDecision {
-    const grant = grantArg ?? (requests[0] ? this.options.grantLookup?.(requests[0]) : undefined)
-    const capabilityTier = admissionTierToCapabilityTier(grant?.tier)
-    const effectiveTier = capabilityTierToAdmissionTier(capabilityTier)
-    const isRace = options.isRaceBurst === true
-    const minSize = options.minSize ?? 2
-    const maxSize = options.maxSize ?? 10
-
-    if (!grant) {
-      return {
-        outcome: 'deny',
-        allowed: false,
-        reason: 'No admission grant is configured for this batch.',
-        reasonCode: 'missing_grant',
-        matchedRule: 'grant_required',
-        effectiveTier,
-        capabilityTier,
-        decisions: [],
-        failedIndex: null,
-      }
-    }
-    if (capabilityTier < 2) {
-      return {
-        outcome: 'deny',
-        allowed: false,
-        reason: isRace
-          ? 'Safe race-condition burst execution (executeRaceBurst) requires Tier 2 or Tier 3.'
-          : 'Synchronized parallel batches (executeBatch) require Tier 2 or Tier 3.',
-        reasonCode: 'tier_insufficient',
-        matchedRule: 'tier:batch_requires_supervised',
-        effectiveTier,
-        capabilityTier,
-        decisions: [],
-        failedIndex: null,
-      }
-    }
-    if (!Array.isArray(requests) || requests.length < minSize || requests.length > maxSize) {
-      return {
-        outcome: 'deny',
-        allowed: false,
-        reason: isRace
-          ? `executeRaceBurst requires between ${minSize} and ${maxSize} requests.`
-          : `executeBatch requires between ${minSize} and ${maxSize} requests.`,
-        reasonCode: 'batch_size_invalid',
-        matchedRule: 'batch:size_bounds',
-        effectiveTier,
-        capabilityTier,
-        decisions: [],
-        failedIndex: null,
-      }
-    }
-
-    // Phase 1: static non-consuming pre-flight across ALL items in the batch.
-    const preflightDecisions: AdmissionDecision[] = []
-    for (let i = 0; i < requests.length; i += 1) {
-      const pre = this.admit({ ...requests[i]!, isRaceBurst: isRace }, grant, { evaluateConsumingHooks: false })
-      preflightDecisions.push(pre)
-      if (!pre.allowed) {
-        return {
-          outcome: pre.outcome,
-          allowed: false,
-          reason: pre.reason,
-          reasonCode: pre.reasonCode,
-          matchedRule: pre.matchedRule,
-          effectiveTier: pre.effectiveTier,
-          capabilityTier: pre.capabilityTier,
-          decisions: [pre],
-          failedIndex: i,
-        }
-      }
-    }
-
-    const targetsHash = `batch-admit-v1:${createHash('sha256')
-      .update(
-        JSON.stringify(
-          preflightDecisions.map((pre, idx) => {
-            const req = requests[idx]!
-            return [
-              normalizeOriginKey(pre.normalizedOrigin ?? req.origin),
-              pre.normalizedMethod,
-              pre.classification?.effectiveMethod ?? pre.normalizedMethod,
-              pre.normalizedPath,
-              req.personaHandle ?? '',
-              computeStateChangeBodyHash(req.body ?? null, req.multipartParts) ?? '',
-              computeApprovalHeadersDigest(pre.normalizedHeaders ?? req.headers) ?? '',
-              Boolean(pre.classification?.hasMultipart),
-              Boolean(pre.classification?.hasCompressedBody),
-              Boolean(pre.classification?.hasMethodOverride),
-              Boolean(pre.classification?.hasOverCapBody),
-              Boolean(pre.classification?.hasOverrideRisk),
-            ]
-          }),
-        ),
-        'utf8',
-      )
-      .digest('hex')}`
-
-    // Phase 2: per-target consuming evaluation (H-4: every target evaluated individually).
-    const decisions: AdmissionDecision[] = []
-    for (let i = 0; i < requests.length; i += 1) {
-      const dec = this.admit({ ...requests[i]!, isRaceBurst: isRace }, grant, {
-        evaluateConsumingHooks: true,
-        budgetWeight: 1,
-      })
-      decisions.push(dec)
-      if (!dec.allowed) {
-        return {
-          outcome: dec.outcome,
-          allowed: false,
-          reason: dec.reason,
-          reasonCode: dec.reasonCode,
-          matchedRule: dec.matchedRule,
-          effectiveTier: dec.effectiveTier,
-          capabilityTier: dec.capabilityTier,
-          decisions,
-          failedIndex: i,
-          targetsHash,
-        }
-      }
-    }
-
-    return {
-      outcome: 'allow',
-      allowed: true,
-      reason: `All ${decisions.length} batch targets admitted.`,
-      reasonCode: 'allowed',
-      matchedRule: isRace ? 'batch:race_admitted' : 'batch:admitted',
-      effectiveTier,
-      capabilityTier,
-      decisions,
-      failedIndex: null,
-      targetsHash,
-    }
-  }
-
-  private evaluateBudgetAndRateHooks(
-    request: AdmissionRequest,
-    grant: AdmissionGrant,
-    normalizedOrigin: string,
-    normalizedMethod: string,
-    pathAndQuery: string,
-    effectiveTier: AdmissionTier,
-    capabilityTier: CapabilityTier,
-    kind: AdmissionRequestKind,
-    weight: number,
-  ): AdmissionDecision | null {
-    const budgetCtx: AdmissionBudgetContext = {
-      origin: normalizedOrigin,
-      method: normalizedMethod,
-      pathAndQuery,
-      effectiveTier,
-      capabilityTier,
-      kind,
-      weight,
-      ...(request.runId ? { runId: request.runId } : {}),
-      ...(request.assignmentId ? { assignmentId: request.assignmentId } : {}),
-    }
-    if (this.options.budgetCheck) {
-      const res = this.options.budgetCheck(budgetCtx)
-      if (!res.allowed) {
-        return {
-          outcome: 'deny',
-          allowed: false,
-          reason: res.reason,
-          reasonCode: res.reasonCode ?? 'budget_exhausted',
-          matchedRule: 'hook:budget',
-          effectiveTier,
-          capabilityTier,
-          normalizedMethod,
-          normalizedOrigin,
-          normalizedPath: pathAndQuery,
-          ...(res.retryAfterMs !== undefined ? { retryAfterMs: res.retryAfterMs } : {}),
-        }
-      }
-    }
-    if (this.options.rateLimitCheck) {
-      const maxRps = grant.getMaxRpsPerOrigin ? grant.getMaxRpsPerOrigin() : grant.maxRpsPerOrigin
-      const res = this.options.rateLimitCheck({
-        ...budgetCtx,
-        ...(maxRps !== undefined ? { maxRpsPerOrigin: maxRps } : {}),
-      })
-      if (!res.allowed) {
-        return {
-          outcome: 'deny',
-          allowed: false,
-          reason: res.reason,
-          reasonCode: res.reasonCode ?? 'rate_limited',
-          matchedRule: 'hook:rate_limit',
-          effectiveTier,
-          capabilityTier,
-          normalizedMethod,
-          normalizedOrigin,
-          normalizedPath: pathAndQuery,
-          ...(res.retryAfterMs !== undefined ? { retryAfterMs: res.retryAfterMs } : {}),
-        }
-      }
-    }
-    return null
   }
 }
 
