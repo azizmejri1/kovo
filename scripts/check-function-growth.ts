@@ -15,6 +15,10 @@
  *     (bootstraps when absent; refuses to add entries or raise counts when baseline exists, unless the
  *     same growth would pass `--baseline`: a `Split-ticket:` trailer in the commit range, or a
  *     ledger-conserved move/split below).
+ *   - `--tighten-baseline`: auto-tightening, never-raising rewrite of `scripts/size-baseline.json`: every
+ *     entry becomes `min(current, baseline)` (entries no longer over the limit are dropped); grown entries keep
+ *     their baseline value (still failing `--baseline`), ledger-linked entries stay untouched (their
+ *     conserved-mass allowance belongs to the whole move/split group). Reports the reclaimed headroom.
  *   - Move ledger (`scripts/path-moves.json`, W0-A): baseline entries are re-keyed through
  *     `scripts/lib/path-aliases.ts` with a CONSERVED-MASS rule. For every ledger-linked group
  *     (source + all move/split targets), over-limit growth/shrink inside the group is accepted iff the
@@ -28,6 +32,7 @@
  *   node scripts/check-function-growth.ts --baseline          # enforce monotone size ratchet
  *   node scripts/check-function-growth.ts --baseline --base HEAD~1
  *   node scripts/check-function-growth.ts --write-baseline    # shrink-only baseline prune
+ *   node scripts/check-function-growth.ts --tighten-baseline  # min(current, baseline) per entry, never raises
  *   node scripts/check-function-growth.ts --json              # machine-readable JSON output
  *   node scripts/check-function-growth.ts --baseline --current-wave W2   # also fail expired shims
  *   node scripts/check-function-growth.ts --suggest --json    # advisory headroom + extractable functions
@@ -123,6 +128,8 @@ export interface FunctionGrowthOptions {
   baseline?: boolean
   baselineFile?: string
   writeBaseline?: boolean
+  /** Rewrite each baseline entry to `min(current, baseline)` (never raises, never adds). */
+  tightenBaseline?: boolean
   baseRef?: string | null
   /** Programmatic override for commit messages (used in hermetic tests). */
   commitMessages?: string[]
@@ -148,8 +155,27 @@ export interface FunctionGrowthReport {
   topFunctions: FunctionSpan[]
   baselineEval?: SizeBaselineEval
   wroteBaselinePath?: string
+  tighten?: SizeTightenResult
   error?: string
   durationMs: number
+}
+
+export interface SizeTightenRecord {
+  dimension: 'file' | 'function'
+  key: string
+  baselineLines: number
+  /** New allowance; null when the entry was dropped (no longer over the limit or gone). */
+  tightenedLines: number | null
+  /** Allowance reclaimed: `baselineLines − (tightenedLines ?? limit)`. */
+  headroomReclaimed: number
+}
+
+export interface SizeTightenResult {
+  baseline: SizeBaseline
+  tightened: SizeTightenRecord[]
+  /** Entries left untouched because their file is ledger-linked (conserved-mass group allowance). */
+  keptLedgerLinked: string[]
+  headroomReclaimed: number
 }
 
 export const DEFAULT_MAX_FILE_LINES = 2000
@@ -370,6 +396,51 @@ function fileOfSizeKey(key: string): string {
 }
 
 /**
+ * Auto-tighten a size baseline: each entry becomes `min(currentOversized, baseline)`; entries no longer over the
+ * limit are dropped. Never raises or adds an entry. Ledger-linked entries are kept verbatim because the
+ * conserved-mass rule spends their allowance across the whole move/split group.
+ */
+export function tightenSizeBaseline(input: {
+  baseline: SizeBaseline
+  currentOversizedFiles: ReadonlyMap<string, number>
+  currentOversizedFunctions: ReadonlyMap<string, number>
+  ledger: PathMoveLedger
+}): SizeTightenResult {
+  const { baseline, ledger } = input
+  const tightened: SizeTightenRecord[] = []
+  const keptLedgerLinked: string[] = []
+  const tightenDim = (
+    dimension: 'file' | 'function',
+    entries: Readonly<Record<string, number>>,
+    current: ReadonlyMap<string, number>,
+    limit: number,
+  ): Record<string, number> => {
+    const out: [string, number][] = []
+    for (const [key, base] of Object.entries(entries)) {
+      if (ledger.moves.length > 0 && ledgerLinkedGroup(fileOfSizeKey(key), ledger).length > 1) {
+        keptLedgerLinked.push(key)
+        out.push([key, base])
+        continue
+      }
+      const actual = current.get(key)
+      const next = actual === undefined ? null : Math.min(actual, base)
+      if (next !== null) out.push([key, next])
+      if (next === base) continue
+      tightened.push({ dimension, key, baselineLines: base, tightenedLines: next, headroomReclaimed: base - (next ?? limit) })
+    }
+    return sortedRecord(out)
+  }
+  const files = tightenDim('file', baseline.files, input.currentOversizedFiles, baseline.maxFileLines)
+  const functions = tightenDim('function', baseline.functions, input.currentOversizedFunctions, baseline.maxFnLines)
+  return {
+    baseline: { ...baseline, files, functions, filesOver4000Lines: Object.values(files).filter(n => n > 4000).length },
+    tightened,
+    keptLedgerLinked: keptLedgerLinked.sort(),
+    headroomReclaimed: tightened.reduce((sum, t) => sum + t.headroomReclaimed, 0),
+  }
+}
+
+/**
  * Conserved-mass move/split rule (W0-A). For each ledger-linked group (≥2 paths) touched by a
  * growth/shrink delta, accept every delta inside the group iff the group's current over-limit mass does
  * not exceed its baseline over-limit allowance. Mutates `grown`/`shrunk` in place (absorbed deltas removed).
@@ -560,7 +631,7 @@ export function runFunctionGrowthCheck(options: FunctionGrowthOptions = {}): Fun
   const maxFnLines = options.maxFnLines ?? DEFAULT_MAX_FN_LINES
   const top = Math.max(1, options.top ?? DEFAULT_TOP_N)
   const strict = Boolean(options.strict)
-  const baselineMode = Boolean(options.baseline || options.writeBaseline)
+  const baselineMode = Boolean(options.baseline || options.writeBaseline || options.tightenBaseline)
   const baselinePath = resolve(rootDir, options.baselineFile ?? DEFAULT_BASELINE_FILE)
 
   const { fileRecords, allFunctions, allFileLineMap } = scanSourceTree(rootDir, targetDir)
@@ -594,7 +665,7 @@ export function runFunctionGrowthCheck(options: FunctionGrowthOptions = {}): Fun
   }
   const relBase = relative(rootDir, baselinePath).replace(/\\/g, '/')
 
-  if (options.writeBaseline || options.baseline) {
+  if (options.writeBaseline || options.baseline || options.tightenBaseline) {
     const { ledger, errors: ledgerErrors } = resolveMoveLedger(options, rootDir)
     const existing = loadSizeBaseline(baselinePath)
     const emptyEval = (): SizeBaselineEval => ({
@@ -617,6 +688,27 @@ export function runFunctionGrowthCheck(options: FunctionGrowthOptions = {}): Fun
         baselineMode: true,
         baselineEval: emptyEval(),
         error: `Move ledger validation failed (${ledgerErrors.length}): ${ledgerErrors.join('; ')}`,
+        durationMs: Date.now() - t0,
+      }
+    }
+
+    if (options.tightenBaseline && !options.writeBaseline) {
+      if (!existing) {
+        return { ...scanReport, ok: false, baselineMode: true, error: `Size baseline not found at ${relBase}. Run --write-baseline to initialize.`, durationMs: Date.now() - t0 }
+      }
+      const tighten = tightenSizeBaseline({
+        baseline: existing,
+        currentOversizedFiles: new Map(oversizedFiles.map(f => [f.file, f.lines] as const)),
+        currentOversizedFunctions: new Map(oversizedFunctions.map(fn => [fn.key, fn.lines] as const)),
+        ledger,
+      })
+      if (tighten.tightened.length > 0) writeFileSync(baselinePath, `${JSON.stringify(tighten.baseline, null, 2)}\n`, 'utf8')
+      return {
+        ...scanReport,
+        ok: true,
+        baselineMode: true,
+        tighten,
+        ...(tighten.tightened.length > 0 ? { wroteBaselinePath: relBase } : {}),
         durationMs: Date.now() - t0,
       }
     }
@@ -936,6 +1028,12 @@ function parseArgs(argv: string[]): FunctionGrowthOptions & { json: boolean; sug
       if (next && !next.startsWith('--') && next.endsWith('.json')) {
         opts.baselineFile = argv[++i]!
       }
+    } else if (arg === '--tighten-baseline') {
+      opts.tightenBaseline = true
+      const next = argv[i + 1]
+      if (next && !next.startsWith('--') && next.endsWith('.json')) {
+        opts.baselineFile = argv[++i]!
+      }
     } else if (arg === '--base' && argv[i + 1]) opts.baseRef = argv[++i]!
     else if (arg === '--root' && argv[i + 1]) opts.rootDir = argv[++i]!
     else if (arg === '--json') opts.json = true
@@ -972,6 +1070,16 @@ export function main(): void {
   const report = runFunctionGrowthCheck(opts)
   if (opts.json) {
     console.log(JSON.stringify(report, null, 2))
+  } else if (report.tighten) {
+    const tg = report.tighten
+    console.log(
+      `check-function-growth [TIGHTEN-BASELINE] PASS (${report.durationMs}ms): ${tg.tightened.length} entr${tg.tightened.length === 1 ? 'y' : 'ies'} ` +
+        `tightened, ${tg.headroomReclaimed}L headroom reclaimed, ${tg.keptLedgerLinked.length} ledger-linked kept` +
+        `${report.wroteBaselinePath ? `; wrote ${report.wroteBaselinePath}` : '; baseline already tight'}`,
+    )
+    for (const t of tg.tightened) {
+      console.log(`  TIGHTEN  ${t.dimension} ${t.key}: ${t.baselineLines} -> ${t.tightenedLines ?? 'dropped'} (-${t.headroomReclaimed}L)`)
+    }
   } else if (report.wroteBaselinePath) {
     console.log(
       `check-function-growth [WRITE-BASELINE] PASS (${report.durationMs}ms): ` +

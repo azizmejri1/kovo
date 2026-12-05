@@ -16,8 +16,14 @@
  *   5. forbidden edges       — every resolved cross-layer edge must satisfy `allow[from]`
  *                              (`value` implies `typeOnly`); un-baselined forbidden edges fail;
  *   6. inter-layer cycles    — SCCs over the layer graph of ALL cross-layer edges (value + typeOnly;
- *                              the allow matrix itself is a DAG, so any SCC is debt); an SCC that is
- *                              not a subset of a baselined SCC fails;
+ *                              the allow matrix itself is a rank-ordered DAG, so any SCC is debt and
+ *                              every cycle contains >= 1 forbidden edge). Enforced at EDGE level:
+ *                              (a) every cycle edge — a forbidden layer pair `from -> to` whose ends
+ *                              share an SCC — must be listed in the shrink-only `cycleEdges` baseline
+ *                              (legacy baselines without `cycleEdges` derive it from the layer pairs of
+ *                              `forbiddenEdges`), and (b) an SCC that is not a subset of a baselined SCC
+ *                              (a layer newly pulled into a cycle) fails. A single all-layer baseline
+ *                              SCC therefore no longer blesses arbitrary new back edges;
  *   7. new-file size cap     — newly authored (non-ledger-moved) files under layered `src/server/<layer>/`
  *                              dirs must stay <= `fileCaps.default` lines (except `fileCaps.data` globs).
  *
@@ -28,8 +34,9 @@
  * Usage:
  *   node scripts/check-layer-boundaries.ts [--json] [--root <dir>] [--layer-map <path>]
  *        [--baseline <path>] [--path-moves <path>]
- *   node scripts/check-layer-boundaries.ts --write-baseline [--allow-add]
- *     (removal-only once a baseline exists; `--allow-add` records new debt explicitly)
+ *   node scripts/check-layer-boundaries.ts --write-baseline [--allow-add] [--allow-cycle-add]
+ *     (removal-only once a baseline exists; `--allow-add` records new forbidden file edges explicitly;
+ *     new cycle edges / SCC members additionally need the explicit `--allow-cycle-add` override)
  */
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -63,10 +70,18 @@ export interface BaselineEdge {
   readonly toLayer: string
 }
 
+/** Layer-level forbidden edge whose endpoints share an inter-layer SCC (it closes a cycle). */
+export interface LayerCycleEdge {
+  readonly fromLayer: string
+  readonly toLayer: string
+}
+
 export interface LayerBaseline {
   readonly version: 1
   readonly forbiddenEdges: readonly BaselineEdge[]
   readonly layerCycles: readonly (readonly string[])[]
+  /** Shrink-only allowlist of cycle edges; absent in legacy baselines (derived from `forbiddenEdges`). */
+  readonly cycleEdges?: readonly LayerCycleEdge[]
 }
 
 export const DEFAULT_LAYER_BASELINE = 'scripts/layer-baseline.json'
@@ -87,6 +102,10 @@ function loadBaseline(path: string): LayerBaseline | null {
   const parsed = JSON.parse(readFileSync(path, 'utf8')) as Partial<LayerBaseline>
   if (parsed.version !== 1 || !Array.isArray(parsed.forbiddenEdges) || !Array.isArray(parsed.layerCycles)) {
     throw new Error(`${path}: invalid layer baseline (expected { version: 1, forbiddenEdges: [], layerCycles: [] })`)
+  }
+  const ce = parsed.cycleEdges
+  if (ce !== undefined && (!Array.isArray(ce) || ce.some(e => typeof e?.fromLayer !== 'string' || typeof e?.toLayer !== 'string'))) {
+    throw new Error(`${path}: invalid layer baseline cycleEdges (expected [{ fromLayer, toLayer }])`)
   }
   return parsed as LayerBaseline
 }
@@ -154,6 +173,7 @@ export type ViolationKind =
   | 'flat-server-cap'
   | 'forbidden-edge'
   | 'layer-cycle'
+  | 'layer-cycle-edge'
   | 'file-cap'
   | 'schema'
 
@@ -180,6 +200,8 @@ export interface CheckLayerBoundariesOptions {
   readonly pathMovesPath?: string
   readonly writeBaseline?: boolean
   readonly allowAdd?: boolean
+  /** Explicit override: let `--write-baseline` record NEW cycle edges / SCC members. */
+  readonly allowCycleAdd?: boolean
 }
 
 export interface LayerBoundaryReport {
@@ -195,6 +217,11 @@ export interface LayerBoundaryReport {
   readonly staleBaselineEdges: BaselineEdge[]
   readonly layerCycles: string[][]
   readonly staleBaselineCycles: string[][]
+  /** Current cycle edges (forbidden layer pairs inside an SCC). */
+  readonly cycleEdges: LayerCycleEdge[]
+  readonly staleBaselineCycleEdges: LayerCycleEdge[]
+  /** Where the cycle-edge allowance came from (`forbiddenEdges` = legacy baseline without `cycleEdges`). */
+  readonly cycleEdgeSource: 'cycleEdges' | 'forbiddenEdges' | 'none'
   readonly warnings: string[]
   readonly wroteBaseline?: string
   readonly durationMs: number
@@ -290,6 +317,24 @@ export function layerSccs(edges: Iterable<{ fromLayer: string; toLayer: string }
 }
 
 const edgeKey = (from: string, to: string): string => `${from}\u0000${to}`
+const layerPairKey = (e: LayerCycleEdge): string => `${e.fromLayer}->${e.toLayer}`
+
+/** Forbidden layer pairs whose endpoints share an SCC — the edges that close inter-layer cycles (sorted, unique). */
+export function layerCycleEdges(
+  forbidden: Iterable<{ fromLayer: string; toLayer: string }>,
+  sccs: readonly (readonly string[])[],
+): LayerCycleEdge[] {
+  const sccOf = new Map<string, number>()
+  sccs.forEach((c, i) => { for (const l of c) sccOf.set(l, i) })
+  const out = new Map<string, LayerCycleEdge>()
+  for (const e of forbidden) {
+    const s = sccOf.get(e.fromLayer)
+    if (e.fromLayer === e.toLayer || s === undefined || s !== sccOf.get(e.toLayer)) continue
+    const edge = { fromLayer: e.fromLayer, toLayer: e.toLayer }
+    out.set(layerPairKey(edge), edge)
+  }
+  return [...out.values()].sort((a, b) => a.fromLayer.localeCompare(b.fromLayer) || a.toLayer.localeCompare(b.toLayer))
+}
 
 function baselineCovers(
   index: ReadonlyMap<string, ImportEdgeKind>,
@@ -389,18 +434,20 @@ function checkFileCaps(ctx: ScanContext, files: readonly string[], texts: Readon
   }
 }
 
-function serializeBaseline(edges: readonly BaselineEdge[], cycles: readonly (readonly string[])[]): string {
+function serializeBaseline(edges: readonly BaselineEdge[], cycles: readonly (readonly string[])[], cycleEdges: readonly LayerCycleEdge[]): string {
   const sortedEdges = [...edges].sort((a, b) => a.from.localeCompare(b.from) || a.to.localeCompare(b.to))
   const sortedCycles = cycles.map(c => [...c].sort()).sort((a, b) => a.join(',').localeCompare(b.join(',')))
   const edgeLines = sortedEdges.map(e => `    ${JSON.stringify({ from: e.from, to: e.to, kind: e.kind, fromLayer: e.fromLayer, toLayer: e.toLayer })}`)
   const cycleLines = sortedCycles.map(c => `    ${JSON.stringify(c)}`)
+  const cycleEdgeLines = cycleEdges.map(e => `    ${JSON.stringify({ fromLayer: e.fromLayer, toLayer: e.toLayer })}`)
   return [
     '{',
     '  "version": 1,',
     '  "generator": "node scripts/check-layer-boundaries.ts --write-baseline",',
-    `  "summary": ${JSON.stringify({ forbiddenEdges: sortedEdges.length, layerCycles: sortedCycles.length })},`,
+    `  "summary": ${JSON.stringify({ forbiddenEdges: sortedEdges.length, layerCycles: sortedCycles.length, cycleEdges: cycleEdges.length })},`,
     edgeLines.length > 0 ? `  "forbiddenEdges": [\n${edgeLines.join(',\n')}\n  ],` : '  "forbiddenEdges": [],',
-    cycleLines.length > 0 ? `  "layerCycles": [\n${cycleLines.join(',\n')}\n  ]` : '  "layerCycles": []',
+    cycleLines.length > 0 ? `  "layerCycles": [\n${cycleLines.join(',\n')}\n  ],` : '  "layerCycles": [],',
+    cycleEdgeLines.length > 0 ? `  "cycleEdges": [\n${cycleEdgeLines.join(',\n')}\n  ]` : '  "cycleEdges": []',
     '}',
     '',
   ].join('\n')
@@ -463,7 +510,7 @@ export function checkLayerBoundaries(options: CheckLayerBoundariesOptions = {}):
   }
   const staleBaselineEdges = (baseline?.forbiddenEdges ?? []).filter(b => !usedKeys.has(edgeKey(b.from, b.to)))
 
-  // 6. Inter-layer cycles over ALL cross-layer edges.
+  // 6. Inter-layer cycles over ALL cross-layer edges: (b) SCC membership, (a) edge-level cycle edges.
   const layerCycles = layerSccs(edges)
   const baseCycles = (baseline?.layerCycles ?? []).map(c => new Set(c))
   const newCycles = layerCycles.filter(c => !baseCycles.some(b => c.every(l => b.has(l))))
@@ -471,20 +518,41 @@ export function checkLayerBoundaries(options: CheckLayerBoundariesOptions = {}):
   const staleBaselineCycles = (baseline?.layerCycles ?? [])
     .filter(b => !layerCycles.some(c => b.every(l => c.includes(l))))
     .map(b => [...b])
+  const cycleEdges = layerCycleEdges(forbidden, layerCycles)
+  const cycleEdgeSource = baseline === null ? 'none' : baseline.cycleEdges ? 'cycleEdges' : 'forbiddenEdges'
+  const allowedCycleEdges = new Set((baseline?.cycleEdges ?? baseline?.forbiddenEdges ?? []).map(layerPairKey))
+  if (cycleEdgeSource === 'forbiddenEdges') {
+    warnings.push('layer baseline has no cycleEdges: deriving the cycle-edge allowance from forbiddenEdges layer pairs (pin it via --write-baseline)')
+  }
+  const newCycleEdges = cycleEdges.filter(e => !allowedCycleEdges.has(layerPairKey(e)))
+  for (const e of newCycleEdges) {
+    const sample = forbidden.find(f => f.fromLayer === e.fromLayer && f.toLayer === e.toLayer)
+    violations.push({
+      kind: 'layer-cycle-edge',
+      file: sample?.from,
+      line: sample?.line,
+      detail: `${e.fromLayer} -> ${e.toLayer} closes an inter-layer cycle and is not a baselined cycle edge (import of '${sample?.to ?? '?'}')`,
+    })
+  }
+  const currentCycleKeys = new Set(cycleEdges.map(layerPairKey))
+  const staleBaselineCycleEdges = (baseline?.cycleEdges ?? []).filter(e => !currentCycleKeys.has(layerPairKey(e))).map(e => ({ ...e }))
 
   // 7. New-file size cap inside layered src/server/<layer>/ dirs.
   checkFileCaps(ctx, files, texts, violations, warnings)
 
   let wroteBaseline: string | undefined
   if (options.writeBaseline) {
-    const structural = violations.filter(v => v.kind !== 'forbidden-edge' && v.kind !== 'layer-cycle')
-    const additions = newForbidden.length + newCycles.length
-    if (structural.length === 0 && (baseline === null || options.allowAdd || additions === 0)) {
-      writeFileSync(baselinePath, serializeBaseline(forbidden, layerCycles))
+    const structural = violations.filter(v => v.kind !== 'forbidden-edge' && v.kind !== 'layer-cycle' && v.kind !== 'layer-cycle-edge')
+    const cycleAdditions = newCycles.length + newCycleEdges.length
+    const edgeOk = newForbidden.length === 0 || options.allowAdd === true
+    const cycleOk = cycleAdditions === 0 || options.allowCycleAdd === true
+    if (structural.length === 0 && (baseline === null || (edgeOk && cycleOk))) {
+      writeFileSync(baselinePath, serializeBaseline(forbidden, layerCycles, cycleEdges))
       wroteBaseline = baselinePath
       violations.splice(0, violations.length)
-    } else if (additions > 0 && baseline !== null && !options.allowAdd) {
-      warnings.push(`--write-baseline is removal-only: ${additions} new forbidden edge(s)/cycle(s) need --allow-add`)
+    } else if (baseline !== null) {
+      if (!edgeOk) warnings.push(`--write-baseline is removal-only: ${newForbidden.length} new forbidden edge(s) need --allow-add`)
+      if (!cycleOk) warnings.push(`--write-baseline is shrink-only for cycles: ${cycleAdditions} new cycle edge(s)/SCC(s) need --allow-cycle-add`)
     }
   }
 
@@ -501,6 +569,9 @@ export function checkLayerBoundaries(options: CheckLayerBoundariesOptions = {}):
     staleBaselineEdges: wroteBaseline ? [] : staleBaselineEdges,
     layerCycles,
     staleBaselineCycles: wroteBaseline ? [] : staleBaselineCycles,
+    cycleEdges,
+    staleBaselineCycleEdges: wroteBaseline ? [] : staleBaselineCycleEdges,
+    cycleEdgeSource,
     warnings,
     wroteBaseline,
     durationMs: Date.now() - t0,
@@ -523,6 +594,7 @@ function parseArgs(argv: readonly string[]): CheckLayerBoundariesOptions & { jso
     if (a === '--json') opts.json = true
     else if (a === '--write-baseline') opts.writeBaseline = true
     else if (a === '--allow-add') opts.allowAdd = true
+    else if (a === '--allow-cycle-add') opts.allowCycleAdd = true
     else if (a === '--root') { opts.rootDir = value(i, a); i += 1 }
     else if (a === '--layer-map') { opts.layerMapPath = value(i, a); i += 1 }
     else if (a === '--baseline') { opts.baselinePath = value(i, a); i += 1 }
@@ -539,13 +611,15 @@ function printReport(r: LayerBoundaryReport): void {
   console.log(
     `check-layer-boundaries ${status} (${r.durationMs}ms): ${r.filesScanned} files [${counts}]; ` +
       `flat src/server ${r.flatServerFiles}/${r.maxFlatServerFiles}; forbidden edges ${r.forbiddenEdges.length} ` +
-      `(${r.baselinedForbiddenEdges} baselined); layer SCCs ${r.layerCycles.length}; shims ${r.shims.length}`,
+      `(${r.baselinedForbiddenEdges} baselined); layer SCCs ${r.layerCycles.length}; cycle edges ${r.cycleEdges.length} ` +
+      `(allowance: ${r.cycleEdgeSource}); shims ${r.shims.length}`,
   )
   for (const v of r.violations) console.error(`FAIL [${v.kind}] ${v.file ? `${v.file}${v.line ? `:${v.line}` : ''}: ` : ''}${v.detail}`)
   for (const w of r.warnings) console.log(`WARN ${w}`)
-  if (r.staleBaselineEdges.length > 0 || r.staleBaselineCycles.length > 0) {
+  if (r.staleBaselineEdges.length > 0 || r.staleBaselineCycles.length > 0 || r.staleBaselineCycleEdges.length > 0) {
     console.log(
-      `NOTE: ${r.staleBaselineEdges.length} baselined edge(s) and ${r.staleBaselineCycles.length} baselined cycle(s) are resolved — ` +
+      `NOTE: ${r.staleBaselineEdges.length} baselined edge(s), ${r.staleBaselineCycles.length} baselined cycle(s) and ` +
+        `${r.staleBaselineCycleEdges.length} cycle edge(s) are resolved — ` +
         'prune via: node scripts/check-layer-boundaries.ts --write-baseline',
     )
   }
@@ -561,7 +635,7 @@ export function main(): void {
     process.exit(2)
   }
   if (opts.help) {
-    console.log('Usage: node scripts/check-layer-boundaries.ts [--json] [--write-baseline [--allow-add]] [--root <dir>] [--layer-map <p>] [--baseline <p>] [--path-moves <p>]')
+    console.log('Usage: node scripts/check-layer-boundaries.ts [--json] [--write-baseline [--allow-add] [--allow-cycle-add]] [--root <dir>] [--layer-map <p>] [--baseline <p>] [--path-moves <p>]')
     return
   }
   try {

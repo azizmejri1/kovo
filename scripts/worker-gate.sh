@@ -166,6 +166,14 @@ static_checks_declare() {
   if [[ -f scripts/check-seam-reachability.ts && -f scripts/pipeline-flags-baseline.json ]]; then
     static_check "seam reachability + zero-new-pipeline-flags ratchet" node scripts/check-seam-reachability.ts
   fi
+  # C15-1E architecture anti-entropy ratchets (<0.5s, one text pass + 3-file AST over src/server): monotone
+  # down-only per-key counts for G2 composition-root constructions, G3 optional DI-bag fields, G4 duplicate
+  # tool-name sets, G5 process.env reads / `= process.env` defaults, G7 >=300-char packed lines and engine
+  # effective lines (max(lines, ceil(bytes/100))). Exports main(). Registered only when the tree ships the
+  # baseline (synthetic fixture mini-repos copy worker-gate.sh without it).
+  if [[ -f scripts/check-architecture-ratchets.ts && -f scripts/architecture-ratchets-baseline.json ]]; then
+    static_check "architecture anti-entropy ratchets (G2/G3/G4/G5/G7 monotone)" node scripts/check-architecture-ratchets.ts
+  fi
   # Every static bare-package import reachable at runtime (scripts/serve.ts closure + src/server/**, plus
   # bundler externals in build/server/** whenever it exists, e.g. on merge-stream's merged tree) must
   # survive `npm ci --omit=dev` (v0.0.3 container boot crash: ERR_MODULE_NOT_FOUND 'typescript').

@@ -88,12 +88,12 @@
       ],
       "description": "Patch workflow and GitHub connectors."
     },
-    "v9": {
+    "engine": {
       "rank": 7,
       "globs": [
         "src/server/engine/**"
       ],
-      "description": "v9 architecture primitives (proxy grid, negative knowledge, auth xray, TCP race, autocompiler, circuit breaker, browser bridge, persistent investigators)."
+      "description": "Engine primitives, formerly the v9 layer (proxy grid, negative knowledge, auth xray, TCP race, autocompiler, circuit breaker, browser bridge, persistent investigators)."
     },
     "orchestration": {
       "rank": 8,
@@ -223,7 +223,7 @@
         "kernel"
       ]
     },
-    "v9": {
+    "engine": {
       "value": [
         "shared",
         "core",
@@ -233,7 +233,7 @@
         "runtime",
         "verify",
         "remediation",
-        "v9"
+        "engine"
       ],
       "typeOnly": [
         "kernel"
@@ -249,7 +249,7 @@
         "runtime",
         "verify",
         "remediation",
-        "v9",
+        "engine",
         "orchestration"
       ],
       "typeOnly": [
@@ -267,7 +267,7 @@
         "runtime",
         "verify",
         "remediation",
-        "v9",
+        "engine",
         "orchestration",
         "app"
       ],
