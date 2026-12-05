@@ -23,6 +23,10 @@ interface ConfigKeyDescriptor {
   readonly summary: string
 }
 
+/** LLM cassette env names (authoritative; `buildEngineRunConfig` reads them). */
+export const CASSETTE_RECORD_ENV = 'KOVO_LLM_CASSETTE_RECORD'
+export const CASSETTE_PLAYBACK_ENV = 'KOVO_LLM_CASSETTE_PLAYBACK'
+
 /** Target-load knob env names (authoritative; re-exported by `target-load-policy.ts`). */
 export const TARGET_LOAD_ENV_KEYS = Object.freeze({
   loopbackOriginMaxInFlight: 'KOVO_BROKER_LOOPBACK_IN_FLIGHT',
@@ -79,12 +83,12 @@ const KOVO_CONFIG_KEYS = Object.freeze({
     summary: 'Host-level run wall-clock window in ms (positive finite; else unset).',
   },
   llmCassettePlayback: {
-    env: 'KOVO_LLM_CASSETTE_PLAYBACK',
+    env: CASSETTE_PLAYBACK_ENV,
     kind: 'operational',
     summary: 'LLM cassette file to replay ($0 inner loop); wins over recording.',
   },
   llmCassetteRecord: {
-    env: 'KOVO_LLM_CASSETTE_RECORD',
+    env: CASSETTE_RECORD_ENV,
     kind: 'operational',
     summary: 'LLM cassette file to record live turns into (ignored while playback is set).',
   },

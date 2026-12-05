@@ -9,8 +9,6 @@ import { dirname } from 'node:path'
 import { redact, type NamedSecret } from '../redact.ts'
 import type { InvestigatorAction, Option7TurnRequest } from './option7-coordinator.ts'
 
-export const CASSETTE_RECORD_ENV = 'KOVO_LLM_CASSETTE_RECORD'
-export const CASSETTE_PLAYBACK_ENV = 'KOVO_LLM_CASSETTE_PLAYBACK'
 export type CassetteCallKind = 'turn' | 'wb_plan'
 export interface CassetteToolCall { readonly name: string; readonly arguments: Record<string, unknown>; readonly callId?: string }
 export interface CassetteTurnEntry {

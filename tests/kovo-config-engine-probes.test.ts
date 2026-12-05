@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { describe, it } from 'node:test'
 
 import { readEngineRunConfig, runtimeConfigEnv } from '../src/server/core/config/index.ts'
-import { CASSETTE_PLAYBACK_ENV, CASSETTE_RECORD_ENV } from '../src/server/engine/cassette.ts'
+import { CASSETTE_PLAYBACK_ENV, CASSETTE_RECORD_ENV } from '../src/server/core/config/schema.ts'
 import { resolveHostTimeoutBreakerOptions } from '../src/server/engine/host-timeout-breaker.ts'
 import { resolveWbPlanConcurrency } from '../src/server/engine/whitebox-planner.ts'
 
