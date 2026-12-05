@@ -3,7 +3,6 @@
 // pairs a turn timeline rail (proportional duration bars, tool outcome segments,
 // All · Errors · Findings · Slow >10s filters, click-to-jump) with the trace, where
 // successful tool calls collapse to one line and errors/findings open by default.
-import { Link } from '@tanstack/react-router'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { readGraphDigest, readWorkerSessionAction } from '../../../actions.ts'
@@ -39,6 +38,7 @@ import { cn, runBtn, runIconBtn, RW } from '../tw.ts'
 import { fmtTurns, LocalTime, localTimeText, useHydrated } from '../turn-format.ts'
 import { isLive, nodeLineage, QUEUE_ID, queuedSteps, requestCamera, setExpanded, useExpanded, useWorkflowLayout } from './workflow-layout.ts'
 import type { WfLayout } from './workflow-layout.ts'
+import { fmtSince, useNowTick } from './workflow.tsx'
 
 const OPEN_STEP = ['pending', 'ready', 'running', 'blocked']
 const runEnded = (s: string) => s === 'complete' || s === 'stopped' || s === 'failed'
@@ -142,16 +142,22 @@ function FactItem({ f }: { f: Fact }) {
 
 // ---------------------------------------------------------------- worker session (transcript)
 
-type SessionState = { data?: WorkerSessionData; loading: boolean; error?: boolean; retry?: () => void }
+/** `updatedAt`: when `data` was last read successfully. A failed refresh keeps the previous `data`. */
+type SessionState = { data?: WorkerSessionData; loading: boolean; error?: boolean; updatedAt?: number; retry?: () => void }
 function useWorkerSession(runId: string, a: Assignment | undefined): SessionState {
   const [s, setS] = useState<SessionState>({ loading: true })
   const [reload, setReload] = useState(0)
   useEffect(() => {
     if (!a) return
     let live = true
-    setS(prev => ({ data: prev.data?.workerId === a.id ? prev.data : undefined, loading: true }))
-    readWorkerSessionAction({ data: { runId, workerId: a.id } })
-      .then(data => { if (live) setS({ data, loading: false }) }, () => { if (live) setS({ loading: false, error: true }) })
+    setS(prev => (prev.data?.workerId === a.id
+      ? { data: prev.data, updatedAt: prev.updatedAt, error: prev.error, loading: true }
+      : { loading: true }))
+    readWorkerSessionAction({ data: { runId, workerId: a.id } }).then(
+      data => { if (live) setS({ data, loading: false, updatedAt: Date.now() }) },
+      // Never discard a loaded trace on a failed poll: keep it and flag the refresh error inline.
+      () => { if (live) setS(prev => ({ data: prev.data, updatedAt: prev.updatedAt, loading: false, error: true })) },
+    )
     return () => { live = false }
     // re-read as a live worker takes turns
   }, [runId, a?.id, a?.turnsUsed, a?.status, reload])
@@ -181,7 +187,7 @@ function Transcript({ a, s }: { a: Assignment; s: SessionState }) {
         ? `${plural(a.turnsUsed, 'turn')} ran, but no durable transcript was recorded.`
         : 'No durable session transcript was recorded for this worker.'}</p>
   }
-  return <TurnTrace a={a} turns={turns} loading={s.loading} />
+  return <TurnTrace a={a} turns={turns} s={s} />
 }
 
 type SessionTurn = WorkerSessionData['turns'][number]
@@ -189,30 +195,79 @@ const TURN_FILTERS: [TurnFilter, string][] = [['all', 'All'], ['errors', 'Errors
 const SEG_BG: Record<ToolStatus, string> = { ok: 'bg-ok', error: 'bg-danger', finding: 'bg-accent', pending: 'bg-warn' }
 /** Sticky offset under the worker tablist (h-6 + py-2 + 1px border). */
 const TRACE_STICKY = 'top-[41px]'
+const TOOL_BTN = cn(runBtn({ variant: 'ghost', size: 'xs' }), 'flex-none')
 
 const fmtSecs = (ms: number | null) => (ms == null ? 'no timing' : ms < 1000 ? `${fmtN(Math.round(ms))} ms` : `${(ms / 1000).toFixed(1)}s`)
 
+/** "updated 12s ago" for the last successful transcript read (nothing until hydrated). */
+function UpdatedAgo({ at }: { at?: number }) {
+  const now = useNowTick()
+  if (!now || at == null) return null
+  return <span className="whitespace-nowrap text-[11px] tabular-nums text-fg-subtle" data-testid="transcript-updated" title={'Transcript last read ' + fmtSince(now - at) + ' ago'}>
+    updated {fmtSince(now - at)} ago
+  </span>
+}
+
 /** Timeline rail + filtered, windowed trace for a worker session. */
-function TurnTrace({ a, turns, loading }: { a: Assignment; turns: readonly SessionTurn[]; loading: boolean }) {
+function TurnTrace({ a, turns, s }: { a: Assignment; turns: readonly SessionTurn[]; s: SessionState }) {
   const model = useRunModel()
   const [filter, setFilter] = useViewState<TurnFilter>('wf.turnFilter', 'all')
   const [open, setOpen] = useState<Record<string, boolean>>({})
   const [anchor, setAnchor] = useState(0)
   const [focusTurn, setFocusTurn] = useState<number | null>(null)
+  // Follow latest: on by default while the worker is running; any manual navigation turns it off.
+  const running = a.status === 'running'
+  const [followPref, setFollowPref] = useState<boolean | null>(null)
+  const follow = followPref ?? running
+  const [pendingJump, setPendingJump] = useState<number | null>(null)
   const refs = useRef(new Map<number, HTMLDivElement>())
+  const railRef = useRef<HTMLOListElement>(null)
   const timeline = useMemo(() => buildTurnTimeline(turns), [turns])
   const visible = useMemo(() => timeline.rows.map((row, i) => ({ row, t: turns[i]! })).filter(x => matchesTurnFilter(x.row, filter)), [timeline, turns, filter])
-  const win = traceWindow(visible.length, anchor)
+  const effAnchor = follow ? Math.max(0, visible.length - 1) : anchor
+  const win = traceWindow(visible.length, effAnchor)
+  /** Leave follow mode where the window is now (not back at turn 1). */
+  const stopFollow = () => {
+    if (follow) setAnchor(effAnchor)
+    setFollowPref(false)
+  }
   const shown = visible.slice(win.start, win.end)
+  const lastTurn = visible.at(-1)?.t.turn
   useEffect(() => { setAnchor(0) }, [filter])
+  // Keep the newest turn in view as a followed worker takes turns (and when Follow is switched on).
+  useEffect(() => {
+    if (!follow || lastTurn == null) return
+    const id = requestAnimationFrame(() => {
+      refs.current.get(lastTurn)?.scrollIntoView({ block: 'nearest', behavior: 'auto' })
+      if (railRef.current) railRef.current.scrollTop = railRef.current.scrollHeight
+    })
+    return () => cancelAnimationFrame(id)
+  }, [follow, lastTurn])
   const jump = (turn: number) => {
     const idx = visible.findIndex(x => x.t.turn === turn)
     if (idx < 0) return
+    stopFollow()
     setFocusTurn(turn)
-    if (idx < win.start || idx >= win.end) setAnchor(idx)
+    setAnchor(idx)
     requestAnimationFrame(() => refs.current.get(turn)?.scrollIntoView({ block: 'start', behavior: 'auto' }))
   }
-  const shift = (delta: number) => setAnchor(i => Math.max(0, Math.min(visible.length - 1, i + delta)))
+  // A dimmed (filtered-out) rail turn: show every turn again, then jump once the list re-renders.
+  useEffect(() => {
+    if (pendingJump == null || filter !== 'all') return
+    setPendingJump(null)
+    jump(pendingJump)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingJump, filter, visible])
+  const railJump = (turn: number, dim: boolean) => {
+    if (!dim) { jump(turn); return }
+    setFollowPref(false)
+    setFilter('all')
+    setPendingJump(turn)
+  }
+  const shift = (delta: number) => {
+    setFollowPref(false)
+    setAnchor(Math.max(0, Math.min(visible.length - 1, effAnchor + delta)))
+  }
   return <div className="pt-2" data-testid="turn-trace">
     <div className="mb-2 flex flex-wrap items-center gap-1" role="group" aria-label="Filter turns">
       {TURN_FILTERS.map(([k, label]) => {
@@ -233,19 +288,46 @@ function TurnTrace({ a, turns, loading }: { a: Assignment; turns: readonly Sessi
           {label}<span className={cn('tabular-nums', on ? 'text-accent/80' : 'text-fg-subtle')}>{fmtN(n)}</span>
         </button>
       })}
+      <span className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-x-2 gap-y-1">
+        <UpdatedAgo at={s.updatedAt} />
+        <button
+          type="button"
+          aria-pressed={follow}
+          data-testid="transcript-follow-live"
+          title={follow ? 'Following the newest turn · click to stop' : 'Jump to and follow the newest turn'}
+          className={cn(
+            'inline-flex h-auto min-h-[22px] cursor-pointer items-center gap-1 whitespace-normal rounded-full border px-2 py-0.5 font-sans text-[11.5px] font-medium shadow-none transition-colors duration-[var(--d1)]',
+            follow ? 'border-accent-line bg-accent-soft text-accent' : 'border-line bg-transparent text-fg-muted hover:bg-hover hover:text-fg',
+          )}
+          onClick={() => (follow ? stopFollow() : setFollowPref(true))}
+        >
+          <Icon name="chevD" size={11} />Follow latest
+        </button>
+      </span>
     </div>
     <div className="grid grid-cols-[96px_minmax(0,1fr)] gap-3">
       <nav className={cn('sticky self-start', TRACE_STICKY)} aria-label="Turn timeline" data-testid="turn-timeline">
-        <ol className="m-0 flex max-h-[calc(100vh-220px)] list-none flex-col gap-px overflow-y-auto p-0 pr-0.5">
+        <ol ref={railRef} className="m-0 flex max-h-[calc(100vh-220px)] list-none flex-col gap-px overflow-y-auto p-0 pr-0.5">
           {timeline.rows.map(row => {
             const dim = !matchesTurnFilter(row, filter)
             return <li key={row.turn}>
-              <TimelineRailRow row={row} dim={dim} current={focusTurn === row.turn} proportional={timeline.proportional} onJump={() => jump(row.turn)} />
+              <TimelineRailRow
+                row={row}
+                dim={dim}
+                current={focusTurn === row.turn}
+                proportional={timeline.proportional}
+                onJump={() => railJump(row.turn, dim)}
+              />
             </li>
           })}
         </ol>
       </nav>
-      <div className="min-w-0" data-testid="turn-list" data-windowed={win.windowed || undefined}>
+      <div
+        className="min-w-0"
+        data-testid="turn-list"
+        data-windowed={win.windowed || undefined}
+        onWheel={e => { if (follow && e.deltaY < 0) stopFollow() }}
+      >
         {win.start > 0 && <button type="button" className={cn(WF_CHIP, 'mb-1 h-auto whitespace-normal py-0.5 shadow-none')} onClick={() => shift(-24)}>
           Show earlier turns ({fmtN(win.start)})
         </button>}
@@ -255,7 +337,7 @@ function TurnTrace({ a, turns, loading }: { a: Assignment; turns: readonly Sessi
           className={cn('scroll-mt-[44px] border-b border-line pb-2.5 last:border-b-0', focusTurn === t.turn && 'bg-accent-soft/25')}
           data-turn={t.turn}
         >
-          <div className={cn('sticky z-[1] -mx-1 mb-1 flex items-center gap-2 bg-panel px-1 pb-1 pt-2.5 text-[11.5px] text-fg-subtle', TRACE_STICKY)} data-turn-head="">
+          <div className={cn('sticky z-[1] mb-1 flex items-center gap-2 bg-panel pb-1 pt-2.5 text-[11.5px] text-fg-subtle shadow-[-4px_0_0_var(--panel),4px_0_0_var(--panel)]', TRACE_STICKY)} data-turn-head="">
             <span className="font-semibold capitalize text-fg-muted">Turn {t.turn}</span>
             {row.durationMs != null && <span className={cn('tabular-nums', row.slow && 'font-medium text-warn')}>{fmtSecs(row.durationMs)}</span>}
             {row.errors > 0 && <span className="text-danger">{plural(row.errors, 'error')}</span>}
@@ -275,7 +357,29 @@ function TurnTrace({ a, turns, loading }: { a: Assignment; turns: readonly Sessi
           Show later turns ({fmtN(visible.length - win.end)})
         </button>}
         {!visible.length && <p className={WF_NONE}>No turns match this filter.</p>}
-        {loading && <div className={WF_LOAD}><span className={WF_SPIN} />Refreshing…</div>}
+        {s.loading && <div className={WF_LOAD}><span className={WF_SPIN} />Refreshing…</div>}
+        {/* Sticky footer: stays in view while following the newest turn at the bottom. */}
+        {(s.error || (running && !follow && visible.length > 0)) && <div className="pointer-events-none sticky bottom-2 z-[2] mt-2 flex flex-col items-center gap-1.5">
+          {s.error && <div
+            role="status"
+            data-testid="transcript-refresh-error"
+            className="pointer-events-auto flex w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-[7px] bg-panel px-2.5 py-1.5 text-[12px] leading-[18px] text-fg shadow-[inset_0_0_0_1px_var(--warn-line),var(--shadow-card)]"
+          >
+            <Icon name="alert" size={12} className="flex-none text-warn" />
+            <span className="min-w-0 flex-1">Couldn’t refresh · showing the last loaded transcript.</span>
+            <button type="button" className={TOOL_BTN} onClick={s.retry} disabled={s.loading}>
+              <Icon name="replay" />Retry
+            </button>
+          </div>}
+          {running && !follow && visible.length > 0 && <button
+            type="button"
+            data-testid="transcript-jump-latest"
+            className="pointer-events-auto inline-flex h-auto min-h-[24px] cursor-pointer items-center gap-1 whitespace-normal rounded-full border border-line bg-panel px-2.5 py-0.5 font-sans text-[11.5px] font-medium text-fg-muted shadow-[var(--shadow-card)] transition-colors duration-[var(--d1)] hover:bg-hover hover:text-fg"
+            onClick={() => setFollowPref(true)}
+          >
+            <Icon name="chevD" size={11} />Follow latest turn
+          </button>}
+        </div>}
       </div>
     </div>
   </div>
@@ -307,6 +411,48 @@ function TimelineRailRow({ row, dim, current, proportional, onJump }: { row: Tim
   </button>
 }
 
+const TOOL_STATUS_LABEL: Record<ToolStatus, string> = {
+  ok: 'Succeeded',
+  error: 'Failed',
+  finding: 'Reported finding',
+  pending: 'No result yet',
+}
+const TOOL_CLAMP_CHARS = 240
+
+/** Copy a preview to the clipboard with a toast either way. */
+function CopyBtn({ text, what }: { text: string; what: string }) {
+  const toast = useToast()
+  const copy = () => {
+    if (!navigator.clipboard?.writeText) { toast.show('Could not copy to clipboard', { tone: 'error' }); return }
+    void navigator.clipboard.writeText(text).then(
+      () => toast.show(what + ' copied', { icon: 'copy' }),
+      () => toast.show('Could not copy to clipboard', { tone: 'error' }),
+    )
+  }
+  return <button type="button" className={TOOL_BTN} onClick={copy} title={'Copy ' + what.toLowerCase()} data-tool-copy="">
+    <Icon name="copy" />Copy
+  </button>
+}
+
+/** A labelled, clamped tool argument/result preview with Show all and Copy. */
+function ToolPreview({ label, text, pre }: { label: string; text: string; pre?: boolean }) {
+  const [full, setFull] = useState(false)
+  const long = text.length > TOOL_CLAMP_CHARS || text.split('\n').length > 4
+  return <div className="mt-1 min-w-0" data-tool-preview={label.toLowerCase()}>
+    <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-fg-subtle">
+      <span className="font-medium">{label}</span>
+      <span className="flex-1" />
+      {long && <button type="button" className={TOOL_BTN} aria-expanded={full} onClick={() => setFull(f => !f)}>
+        {full ? 'Show less' : 'Show all'}
+      </button>}
+      <CopyBtn text={text} what={label} />
+    </div>
+    {pre
+      ? <pre className={cn(WF_PRE_JSON, full && 'max-h-none')}>{text}</pre>
+      : <div className={cn('mb-0.5 whitespace-pre-wrap font-mono text-[11px] leading-4 text-fg-muted [overflow-wrap:anywhere]', !full && 'line-clamp-3')}>{text}</div>}
+  </div>
+}
+
 /** A tool call: one-line head (click to expand); errors and findings open by default. */
 function ToolCallBlock({ tc, open, onToggle }: { tc: SessionTurn['tools'][number]; open: boolean; onToggle: () => void }) {
   return <div
@@ -333,13 +479,14 @@ function ToolCallBlock({ tc, open, onToggle }: { tc: SessionTurn['tools'][number
       <span className={cn(
         'flex-none text-[11px]',
         tc.status === 'error' ? 'text-danger' : tc.status === 'finding' ? 'font-medium text-fg' : tc.status === 'pending' ? 'text-warn' : 'text-fg-subtle',
-      )}>{tc.status}</span>
+      )} data-tool-status-label="">{TOOL_STATUS_LABEL[tc.status] ?? tc.status}</span>
       {tc.durationMs != null && <Num value={tc.durationMs} kind="ms" className="flex-none" />}
       <Icon name={open ? 'chevU' : 'chevD'} size={10} className="flex-none" />
     </button>
     {open && <div className="px-[9px] pb-2">
-      {tc.argsPreview && <div className="mb-0.5 line-clamp-3 break-all font-mono text-[11px] leading-4 text-fg-muted">{tc.argsPreview}</div>}
-      {tc.resultPreview ? <pre className={WF_PRE_JSON}>{tc.resultPreview}</pre> : !tc.argsPreview && <p className="m-0 text-[11.5px] text-fg-subtle">No arguments or result recorded.</p>}
+      {tc.argsPreview && <ToolPreview label="Arguments" text={tc.argsPreview} />}
+      {tc.resultPreview && <ToolPreview label="Result" text={tc.resultPreview} pre />}
+      {!tc.argsPreview && !tc.resultPreview && <p className="m-0 text-[11.5px] text-fg-subtle">No arguments or result recorded.</p>}
     </div>}
   </div>
 }
@@ -702,14 +849,7 @@ export function WorkerInspector({ sel }: InspectorProps) {
       sub={<span title={`Worker ${a.id} · Started ${localTimeText(a.createdAt, fmtFullDateTime, hydrated)}`} suppressHydrationWarning>{PHASE_LABEL[a.phase] ?? a.phase} · {fmtAgo(a.createdAt)}</span>}
       extra={<>
         <button type="button" className={runIconBtn()} title="Center in graph (↵)" aria-label="Center in graph" onClick={() => requestCamera({ type: 'center', id: rid })}><Icon name="fit" /></button>
-        <Link
-          to="/runs/$runId/workers/$workerId"
-          params={{ runId: detail.run.id, workerId: a.id }}
-          className={cn(runIconBtn(), 'flex-none')}
-          title="Open full page"
-          aria-label="Open full page"
-          data-testid="worker-open-full-page"
-        ><Icon name="ext" /></Link>
+        <CopyWorkerLink runId={detail.run.id} workerId={a.id} />
       </>}
     />
     <PaneBody><div className={RW.detail}>
@@ -816,6 +956,29 @@ export function WorkerInspector({ sel }: InspectorProps) {
     </div></PaneBody>
     {step && <CancelFooter step={step} label={<>Step #{step.seq} · {isLive(a) ? stLabel(a.status) : stLabel(step.status)}</>} />}
   </>
+}
+
+/** Copies a shareable deep link to this worker (the in-pane view is already the full view). */
+function CopyWorkerLink({ runId, workerId }: { runId: string; workerId: string }) {
+  const toast = useToast()
+  const copy = () => {
+    const url = `${window.location.origin}/runs/${encodeURIComponent(runId)}/workers/${encodeURIComponent(workerId)}`
+    if (!navigator.clipboard?.writeText) { toast.show('Could not copy to clipboard', { tone: 'error' }); return }
+    void navigator.clipboard.writeText(url).then(
+      () => toast.show('Worker link copied', { icon: 'copy' }),
+      () => toast.show('Could not copy to clipboard', { tone: 'error' }),
+    )
+  }
+  return <button
+    type="button"
+    className={cn(runIconBtn(), 'flex-none')}
+    title="Copy worker link"
+    aria-label="Copy worker link"
+    data-testid="worker-copy-link"
+    onClick={copy}
+  >
+    <Icon name="copy" />
+  </button>
 }
 
 function ExchangeRows({ list }: { list: readonly { id: string }[] }) {

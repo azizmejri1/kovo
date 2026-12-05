@@ -517,11 +517,88 @@ describe('Scope Review (consent.tsx) — Option 1 Sticky Action Bar & Compact He
         assert.equal((await page.getByTestId('consent-bar-summary').innerText()).trim(), '23 hosts · Passive · Read-only')
       }
 
+      // 6. "Reset hosts" resets ONLY the host selection (policy/mode survive), offers Undo, and the
+      // host rows keep truncation without clipping the checkbox focus ring; the blocked-approve
+      // footer note uses the AA-contrast warn text token.
+      const checkResetHostsUndo = async (page: Page) => {
+        await page.setViewportSize({ width: 1280, height: 720 })
+        await page.goto(`${origin}/runs/${runId}`, { waitUntil: 'networkidle' })
+        const adminBox = page.getByRole('checkbox', { name: 'Include admin.acme-saas.example' })
+        await adminBox.uncheck()
+        await page.getByLabel('Approval policy').selectOption('strict')
+        assert.equal((await page.getByTestId('consent-bar-summary').innerText()).trim(), '23 hosts · Supervised · Approve every write')
+
+        const resetBtn = page.getByTestId('consent-reset-hosts')
+        assert.equal((await resetBtn.innerText()).trim(), 'Reset hosts')
+        await resetBtn.click()
+        assert.equal((await page.getByTestId('consent-subtitle').innerText()).trim(), '27 candidate hosts found · 24 selected')
+        assert.equal(
+          (await page.getByTestId('consent-bar-summary').innerText()).trim(),
+          '24 hosts · Supervised · Approve every write',
+          'Reset hosts must preserve approval policy / scan mode',
+        )
+        const undo = page.getByTestId('consent-reset-undo')
+        await undo.waitFor({ state: 'visible', timeout: 5_000 })
+        const undoBox = await undo.boundingBox()
+        assert.ok(
+          undoBox && undoBox.y + undoBox.height <= 721 && undoBox.x >= 0 && undoBox.x + undoBox.width <= 1281,
+          'Undo must sit inside the viewport',
+        )
+        if (captureDir) await page.screenshot({ path: join(captureDir, 'consent-reset-undo-1280x720.png'), fullPage: false })
+        await undo.click()
+        assert.equal((await page.getByTestId('consent-subtitle').innerText()).trim(), '27 candidate hosts found · 23 selected')
+        assert.equal(await adminBox.isChecked(), false, 'Undo must restore the previous host selection')
+        assert.equal((await page.getByTestId('consent-bar-summary').innerText()).trim(), '23 hosts · Supervised · Approve every write')
+
+        const rowGeometry = await page.getByTestId('scope-host-list').evaluate(list => {
+          const row = list.querySelector('label')!
+          const name = row.querySelector('span')!
+          const listRect = list.getBoundingClientRect()
+          const rowRect = row.getBoundingClientRect()
+          const nameRect = name.getBoundingClientRect()
+          return {
+            rowOverflow: getComputedStyle(row).overflow,
+            nameTextOverflow: getComputedStyle(name).textOverflow,
+            nameInsideRow: nameRect.right <= rowRect.right + 0.5,
+            rowInsideList: rowRect.right <= listRect.right + 0.5,
+            listHorizontalOverflow: list.scrollWidth > list.clientWidth,
+          }
+        })
+        assert.equal(rowGeometry.rowOverflow, 'visible', 'Host rows must not clip the checkbox focus ring')
+        assert.equal(rowGeometry.nameTextOverflow, 'ellipsis', 'Host names must still truncate')
+        assert.ok(rowGeometry.nameInsideRow && rowGeometry.rowInsideList, 'Host rows must stay inside their grid track')
+        assert.equal(rowGeometry.listHorizontalOverflow, false, 'Host list must not overflow horizontally')
+
+        await page.getByRole('button', { name: 'None', exact: true }).first().click()
+        const note = page.getByTestId('consent-footer-note')
+        await note.waitFor({ state: 'visible', timeout: 5_000 })
+        const colors = await note.evaluate(el => {
+          const probe = document.createElement('span')
+          probe.style.color = 'var(--warn-text)'
+          el.parentElement!.appendChild(probe)
+          const expected = getComputedStyle(probe).color
+          probe.remove()
+          return { actual: getComputedStyle(el).color, expected }
+        })
+        assert.equal(colors.actual, colors.expected, 'Footer note must use the warn-text token')
+        if (captureDir) {
+          // Keyboard focus on a host checkbox (ring must be fully visible) + footer note, light and dark.
+          await page.getByRole('checkbox', { name: 'Include api.acme-saas.example' }).focus()
+          await page.keyboard.press('Space')
+          await page.keyboard.press('Space')
+          for (const theme of ['light', 'dark'] as const) {
+            await page.evaluate(t => { document.documentElement.dataset.appearance = t; document.documentElement.dataset.theme = t }, theme)
+            await page.waitForTimeout(500) // let color transitions settle before capturing
+            await page.screenshot({ path: join(captureDir, `consent-focus-footer-${theme}-1280x720.png`), fullPage: false })
+          }
+        }
+      }
+
       // Steps 1–4 (per viewport) and step 5 are read-only against the server, so each runs in its own
       // authenticated browser context concurrently instead of serially re-navigating one page.
       const authState = await context.storageState()
       const isolated = await Promise.all(
-        [...viewports, { width: 1280, height: 720 }].map(async vp => {
+        [...viewports, { width: 1280, height: 720 }, { width: 1280, height: 720 }].map(async vp => {
           const vpContext = await sharedBrowser.newContext({ viewport: { width: vp.width, height: vp.height }, storageState: authState })
           const vpPage = await vpContext.newPage()
           vpPage.on('pageerror', err => {
@@ -534,12 +611,13 @@ describe('Scope Review (consent.tsx) — Option 1 Sticky Action Bar & Compact He
         await Promise.all([
           ...viewports.map((vp, i) => checkViewport(isolated[i]!.vpPage, vp)),
           checkDynamicSummary(isolated[viewports.length]!.vpPage),
+          checkResetHostsUndo(isolated[viewports.length + 1]!.vpPage),
         ])
       } finally {
         await Promise.all(isolated.map(({ vpContext }) => vpContext.close().catch(() => {})))
       }
 
-      // 6. Custom non-default goal renders ONLY as a compact muted 1-line truncated chip
+      // 7. Custom non-default goal renders ONLY as a compact muted 1-line truncated chip
       const longCustomGoal = 'Audit tenant isolation across billing APIs, webhook signing endpoints, and admin impersonation flows before the Q4 enterprise launch.'
       withSqlite(kovo.dataDir, db => {
         db.prepare('UPDATE runs SET goal = ? WHERE id = ?').run(longCustomGoal, runId)
@@ -555,6 +633,134 @@ describe('Scope Review (consent.tsx) — Option 1 Sticky Action Bar & Compact He
       const btnBoxWithChip = await page.getByRole('button', { name: /^Approve & start/ }).boundingBox()
       assert.ok(btnBoxWithChip && btnBoxWithChip.y + btnBoxWithChip.height <= 721, 'Approve & start must remain above the fold with custom goal chip')
 
+      assert.deepEqual(pageErrors, [], `Unexpected browser pageerror(s): ${pageErrors.join('; ')}`)
+    })
+
+    // Runs after the consent checks above: it moves the same run past scope review so the board shows.
+    it('board keeps reader position on live posts ("N new" pill); live goal ticks never clobber an in-progress goal edit', async t => {
+      if (skipReason || !page || !kovo || !browser || !context) {
+        t.skip(skipReason ?? 'Browser setup unavailable')
+        return
+      }
+      const origin = kovo.origin
+      const base = Date.now() - 3_600_000
+      withSqlite(kovo.dataDir, db => {
+        db.prepare("UPDATE runs SET phase = 'investigation', status = 'paused' WHERE id = ?").run(runId)
+        const insert = db.prepare(
+          `INSERT INTO board_messages (id, run_id, seq, author_handle, author_role, kind, mentions, body,
+             ref_fact_ids, ref_exchange_ids, ref_finding_ids, ref_step_id, ref_approval_id, reply_to_seq,
+             scope_revision, goal_revision, source_origins, tainted, created_at)
+           VALUES (?, ?, ?, 'coordinator', 'coordinator', 'status', '[]', ?, '[]', '[]', '[]', NULL, NULL, NULL, 0, 0, '[]', 0, ?)`,
+        )
+        for (let seq = 1; seq <= 40; seq++) {
+          insert.run(`board-seed-${seq}`, runId, seq, `Status update ${seq}: mapped another slice of the surface.`, base + seq * 1000)
+        }
+      })
+
+      const authState = await context.storageState()
+      const contexts = await Promise.all(
+        [0, 1].map(() => browser!.newContext({ viewport: { width: 1280, height: 720 }, storageState: authState })),
+      )
+      try {
+        const [reader, other] = await Promise.all(contexts.map(c => c.newPage()))
+        for (const p of [reader, other]) p.on('pageerror', err => { pageErrors.push(err instanceof Error ? err.message : String(err)) })
+        const openBoard = async (p: Page) => {
+          await p.goto(`${origin}/runs/${runId}`, { waitUntil: 'networkidle' })
+          const timeline = p.getByTestId('board-timeline')
+          if (!(await timeline.isVisible())) await p.keyboard.press('c')
+          await timeline.waitFor({ state: 'visible', timeout: 10_000 })
+        }
+        const gapToBottom = (p: Page) => p.getByTestId('board-scroller').evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight)
+        const postFrom = async (p: Page, text: string) => {
+          const composer = p.getByLabel('Message board')
+          await composer.fill(text)
+          await composer.press('Control+Enter')
+        }
+        await Promise.all([openBoard(reader), openBoard(other)])
+
+        // First paint follows the tail.
+        assert.ok((await gapToBottom(reader)) <= 48, 'Board must open pinned to the newest post')
+
+        // Reader scrolls up; a live post from elsewhere must NOT yank them down — a pill counts it instead.
+        await reader.getByTestId('board-scroller').evaluate(el => { el.scrollTop = 0 })
+        await reader.waitForFunction(() => document.querySelector('[data-testid="board-scroller"]')!.scrollTop === 0)
+        await postFrom(other, 'Please prioritise the billing API next.')
+        const pill = reader.getByTestId('board-new-pill')
+        await pill.waitFor({ state: 'visible', timeout: 15_000 })
+        const pillText = (await pill.innerText()).split(/\s+/).join(' ').trim()
+        assert.ok(Number.parseInt(pillText, 10) >= 1 && pillText.endsWith(' new ↓'), `Unexpected pill copy: ${pillText}`)
+        const readerTop = await reader.getByTestId('board-scroller').evaluate(el => el.scrollTop)
+        assert.equal(readerTop, 0, 'Live posts must not move an unpinned reader')
+        const pillGeometry = await pill.evaluate(el => {
+          const r = el.getBoundingClientRect()
+          const host = el.parentElement!.getBoundingClientRect()
+          return {
+            inside: r.left >= host.left && r.right <= host.right && r.bottom <= host.bottom && r.top >= host.top,
+            clipped: el.scrollHeight > el.clientHeight + 2 || el.scrollWidth > el.clientWidth + 2,
+            inViewport: r.bottom <= window.innerHeight && r.right <= window.innerWidth,
+          }
+        })
+        assert.deepEqual(
+          pillGeometry,
+          { inside: true, clipped: false, inViewport: true },
+          'New-posts pill must sit inside the timeline, unclipped',
+        )
+        const captureDir = process.env.KOVO_CAPTURE_CONSENT_SHOTS_DIR
+        const setTheme = (t: string) => {
+          document.documentElement.dataset.appearance = t
+          document.documentElement.dataset.theme = t
+        }
+        if (captureDir) {
+          for (const theme of ['light', 'dark'] as const) {
+            await reader.evaluate(setTheme, theme)
+            await reader.waitForTimeout(500) // let color transitions settle before capturing
+            await reader.screenshot({ path: join(captureDir, `board-new-pill-${theme}-1280x720.png`), fullPage: false })
+          }
+          await reader.evaluate(setTheme, 'light')
+        }
+        await pill.click()
+        await reader.waitForFunction(() => {
+          const el = document.querySelector('[data-testid="board-scroller"]')!
+          return el.scrollHeight - el.scrollTop - el.clientHeight <= 48
+        })
+        assert.equal(await pill.count(), 0, 'Pill must clear once the reader is back at the bottom')
+
+        // The reader's own message always jumps to the bottom, even when scrolled up.
+        await reader.getByTestId('board-scroller').evaluate(el => { el.scrollTop = 0 })
+        await reader.waitForFunction(() => document.querySelector('[data-testid="board-scroller"]')!.scrollTop === 0)
+        await postFrom(reader, 'Also check the export endpoint.')
+        await reader.waitForFunction(() => {
+          const el = document.querySelector('[data-testid="board-scroller"]')!
+          return el.scrollHeight - el.scrollTop - el.clientHeight <= 48
+        })
+
+        // Waiting run: a live goal revision from elsewhere must not clobber the reader's in-progress edit.
+        withSqlite(kovo.dataDir, db => {
+          db.prepare("UPDATE runs SET status = 'waiting' WHERE id = ?").run(runId)
+        })
+        await Promise.all([openBoard(reader), openBoard(other)])
+        await reader.getByRole('button', { name: 'Edit goal' }).click()
+        const editor = reader.getByTestId('board-goal-editor')
+        const revisionBefore = (await editor.innerText()).match(/Revision (\d+)/)?.[1]
+        assert.ok(revisionBefore, 'Goal editor must show the current revision')
+        const readerGoal = reader.getByLabel('Edit goal')
+        await readerGoal.fill('Reader draft: focus on tenant isolation in billing')
+        await other.getByRole('button', { name: 'Edit goal' }).click()
+        await other.getByLabel('Edit goal').fill('Concurrent goal from another tab')
+        await other.getByRole('button', { name: 'Save goal' }).click()
+        await reader.waitForFunction(
+          before => !document.querySelector('[data-testid="board-goal-editor"]')!.textContent!.includes(`Revision ${before}`),
+          revisionBefore,
+          { timeout: 15_000 },
+        )
+        assert.equal(
+          await readerGoal.inputValue(),
+          'Reader draft: focus on tenant isolation in billing',
+          'Live goal ticks must not clobber the focused goal draft',
+        )
+      } finally {
+        await Promise.all(contexts.map(c => c.close().catch(() => {})))
+      }
       assert.deepEqual(pageErrors, [], `Unexpected browser pageerror(s): ${pageErrors.join('; ')}`)
     })
   })

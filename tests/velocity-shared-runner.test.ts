@@ -12,11 +12,13 @@
  *     are rejected (null).
  *  4. Runner e2e: a batch with hidden cross-file state interference is re-run file-by-file isolated,
  *     the run passes with exact case counts, and the interference is reported; batching off yields
- *     identical counts.
+ *     identical counts; low timing-seed coverage warns (never fails).
+ *  5. `--shard k/N` packing: greedy longest-first over the seed is an exact disjoint partition of all
+ *     files, floor/ceil count- and stratum-balanced, input-order independent, and beats round-robin.
  */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
@@ -61,6 +63,13 @@ interface BatchHelper {
   detectAffectedTestFiles(changed: string[], testFiles: string[], opts?: { max?: number }): string[]
   parseBatchEventsJsonl(text: string): Array<{ file: string; ok: boolean; durationMs: number }> | null
   splitBatchTapByFile(tapText: string, events: Array<{ file: string }>): Map<string, string> | null
+  seedExpectedMs(seed: Map<string, number>): (file: string) => number
+  packShards(input: {
+    files: string[]
+    shardTotal: number
+    expectedMs: (file: string) => number
+    stratumOf?: (file: string) => number
+  }): Array<{ files: string[]; expectedMs: number }>
 }
 
 const B = (await import(pathToFileURL(HELPER_PATH).href)) as BatchHelper
@@ -370,4 +379,69 @@ test('runner e2e: interfering batch is re-run file-by-file isolated with exact c
   assert.equal(cleanFiles['tests/p3-pure.test.ts'].mode, 'batch')
   assert.equal(cleanFiles['tests/p3-pure.test.ts'].tests, 3)
   assert.equal(cleanFiles['tests/p4-pure.test.ts'].tests, 2)
+
+  // Seed coverage: full coverage is silent; < 80% warns on stderr but never fails the run.
+  assert.doesNotMatch(clean.stderr, /WARN: timing seed covers/)
+  writeFileSync(seed, JSON.stringify({ version: 1, files: { 'tests/p3-pure.test.ts': 100 } }))
+  const sparse = runRunner(testsDir, { KOVO_FAST_TEST_BATCH_SEED: seed, KOVO_FAST_TEST_BATCH_SIZE: '0' })
+  assert.equal(sparse.status, 0, `${sparse.stdout}\n${sparse.stderr}`)
+  assert.match(sparse.stderr, /WARN: timing seed covers 1\/5 selected-mode files \(20% < 80%\)/)
+})
+
+// ============================================================================
+// 5. --shard k/N: deterministic greedy longest-first packing
+// ============================================================================
+
+function assertExactPartition(all: string[], shards: Array<{ files: string[] }>, label: string) {
+  const seen = new Map<string, number>()
+  for (const s of shards) for (const f of s.files) seen.set(f, (seen.get(f) ?? 0) + 1)
+  const dupes = [...seen].filter(([, n]) => n > 1).map(([f]) => f)
+  assert.deepEqual(dupes, [], `${label}: files on more than one shard`)
+  assert.deepEqual([...seen.keys()].sort(), [...new Set(all)].sort(), `${label}: union must equal every file`)
+}
+
+const spread = (counts: number[]) => Math.max(...counts) - Math.min(...counts)
+
+test('shards: synthetic skew — exact partition, balanced counts, and lower max load than round-robin', () => {
+  // Heavy files sit at every 5th alphabetical slot, so round-robin over 5 shards stacks all on shard 1.
+  const files = Array.from({ length: 60 }, (_, i) => `tests/f${String(i).padStart(2, '0')}.test.ts`)
+  const ms = (f: string) => (Number(f.slice(7, 9)) % 5 === 0 ? 9000 : 300)
+  const shards = B.packShards({ files, shardTotal: 5, expectedMs: ms })
+  assertExactPartition(files, shards, 'synthetic')
+  assert.equal(spread(shards.map(s => s.files.length)), 0)
+  const rrMax = Math.max(...[0, 1, 2, 3, 4].map(k => files.filter((_, i) => i % 5 === k).reduce((n, f) => n + ms(f), 0)))
+  const packedMax = Math.max(...shards.map(s => s.expectedMs))
+  assert.ok(packedMax < rrMax, `packed max ${packedMax} must beat round-robin max ${rrMax}`)
+  const total = files.reduce((n, f) => n + ms(f), 0)
+  assert.ok(packedMax <= total / 5 + 9000, 'LPT bound: average + largest item')
+  for (const s of shards) assert.equal(s.expectedMs, s.files.reduce((n, f) => n + ms(f), 0))
+  const loads = shards.map(s => s.expectedMs)
+  assert.deepEqual(loads, [...loads].sort((a, b) => b - a), 'heaviest first: shard N is the lightest')
+  assert.deepEqual(B.packShards({ files: [...files].reverse(), shardTotal: 5, expectedMs: ms }), shards, 'order independent')
+  assert.deepEqual(B.packShards({ files: [], shardTotal: 3, expectedMs: ms }).map(s => s.files), [[], [], []])
+  assert.throws(() => B.packShards({ files, shardTotal: 0, expectedMs: ms }), /invalid shardTotal/)
+  const unknown = B.seedExpectedMs(new Map([['a', 100], ['b', 300], ['c', 900]]))
+  assert.equal(unknown('a'), 100)
+  assert.equal(unknown('zzz'), 300, 'unseeded files are estimated at the seed median')
+})
+
+test('shards: real corpus + checked-in seed — exact disjoint, count- and UI-stratum-balanced for N=1..8', () => {
+  const files: string[] = []
+  for (const dir of ['tests', 'tests/sim', 'tests/kernel-prop', 'tests/chaos', 'tests/ui']) {
+    for (const n of readdirSync(join(REPO_ROOT, dir))) if (n.endsWith('.test.ts')) files.push(`${dir}/${n}`)
+  }
+  const seedJson = JSON.parse(readFileSync(join(REPO_ROOT, 'scripts/fast-test-timings.json'), 'utf8'))
+  const ms = B.seedExpectedMs(new Map(Object.entries(seedJson.files as Record<string, number>)))
+  const uiRe = /^tests\/(?:ux|fix)-[^/]+\.test\.ts$/
+  const stratumOf = (f: string) => (uiRe.test(f) ? 0 : 1)
+  for (let n = 1; n <= 8; n += 1) {
+    const shards = B.packShards({ files, shardTotal: n, expectedMs: ms, stratumOf })
+    assert.equal(shards.length, n)
+    assertExactPartition(files, shards, `N=${n}`)
+    assert.ok(spread(shards.map(s => s.files.length)) <= 1, `N=${n}: file counts within 1`)
+    assert.ok(spread(shards.map(s => s.files.filter(f => uiRe.test(f)).length)) <= 1, `N=${n}: ux-/fix- within 1`)
+    assert.equal(Math.min(...shards.map(s => s.expectedMs)), shards[n - 1].expectedMs, `N=${n}: last shard lightest`)
+    const shuffled = [...files].sort((a, b) => b.localeCompare(a))
+    assert.deepEqual(B.packShards({ files: shuffled, shardTotal: n, expectedMs: ms, stratumOf }), shards)
+  }
 })

@@ -5,7 +5,7 @@
 // stalled workers), "Active now" capped at 6 rows, then grouped worker rows (each
 // worker listed once). Inspectors: worker, stack, queued steps, step, graph digest.
 import { useRouterState } from '@tanstack/react-router'
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { ComponentProps, ReactNode } from 'react'
 import { isTerminalRunStatus } from '../../../shared/run-status.ts'
 import { Dropdown, FilterBox, Tabs } from '../controls.tsx'
@@ -17,7 +17,7 @@ import { Icon } from '../icons.tsx'
 import { useShortcuts } from '../keyboard.tsx'
 import { PHASE_LABEL, PHASE_ORDER, stLabel } from '../meta.ts'
 import { ACTIVE_NOW_CAP, buildAttentionLane, capActiveNow, worstSeverity } from '../model.ts'
-import type { AttentionGroup, Assignment } from '../model.ts'
+import type { AttentionGroup, Assignment, RunModel } from '../model.ts'
 import { useListNav, useNav, useViewState } from '../nav.tsx'
 import { Num } from '../num.tsx'
 import { usePaletteCommands } from '../palette.tsx'
@@ -446,6 +446,11 @@ function WorkerList({ matches, terminal }: { matches: (a: Assignment) => boolean
           {turns.over && <span className="font-medium" aria-hidden="true">+{fmtN(turns.overBy)}</span>}
         </span>
       </>}
+      {a.status === 'running' && !terminal && <LastActivity
+        at={lastRequestAt(model, a.id)}
+        since={a.createdAt}
+        className="max-w-[128px] flex-none text-right text-[12px] @max-[600px]/wfl:hidden"
+      />}
       <span className="min-w-[72px] flex-none whitespace-nowrap text-right text-fg-subtle tabular-nums @max-[480px]/wfl:hidden" title="Requests" data-wf-req=""><Num value={r0 ? r0.counts.requests : a.requestsUsed} kind="count" unit="req" /></span>
       {lanePin === 'attention' && a.status === 'waiting_approval' && <button
         type="button"
@@ -539,4 +544,75 @@ export const workflowInspectors: InspectorMap = {
   steps: lazyInspector('StepsInspector'),
   step: lazyInspector('StepInspector'),
   digest: lazyInspector('DigestInspector'),
+}
+
+// ---------------------------------------------------------------- worker activity (list rows + graph cards)
+
+/** A running worker whose newest broker request is older than this reads as stale (warn tone). */
+export const LAST_ACTIVITY_STALE_MS = 2 * 60_000
+const NOW_TICK_MS = 5_000
+const nowSubs = new Set<() => void>()
+let nowValue = 0
+let nowTimer: ReturnType<typeof setInterval> | undefined
+function subscribeNow(cb: () => void) {
+  nowSubs.add(cb)
+  if (!nowTimer) {
+    nowValue = Date.now()
+    nowTimer = setInterval(() => {
+      nowValue = Date.now()
+      for (const f of nowSubs) f()
+    }, NOW_TICK_MS)
+  }
+  return () => {
+    nowSubs.delete(cb)
+    if (!nowSubs.size && nowTimer) {
+      clearInterval(nowTimer)
+      nowTimer = undefined
+    }
+  }
+}
+
+/** One shared 5s wall clock for "Xs ago" labels; 0 on the server and while hydrating (render nothing relative). */
+export function useNowTick(): number {
+  return useSyncExternalStore(subscribeNow, () => nowValue, () => 0)
+}
+
+/** Compact elapsed time: 14s · 3m · 2h · 4d. */
+export function fmtSince(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000))
+  if (s < 60) return s + 's'
+  if (s < 3600) return Math.floor(s / 60) + 'm'
+  if (s < 86_400) return Math.floor(s / 3600) + 'h'
+  return Math.floor(s / 86_400) + 'd'
+}
+
+/** Newest broker request (`createdAt`) a worker made in the loaded exchange window, or null. */
+export function lastRequestAt(model: RunModel, workerId: string): number | null {
+  let max: number | null = null
+  for (const x of model.exchangesByWorker.get(workerId) ?? []) {
+    if (Number.isFinite(x.createdAt) && (max == null || x.createdAt > max)) max = x.createdAt
+  }
+  return max
+}
+
+/**
+ * "last req 14s ago" for a running worker; warn-toned once the newest request (or, with none yet,
+ * the worker's start) is older than {@link LAST_ACTIVITY_STALE_MS}, so a stuck worker stands out.
+ */
+export function LastActivity({ at, since, className }: { at: number | null; since: number; className?: string }) {
+  const now = useNowTick()
+  if (!now) return null
+  const age = Math.max(0, now - (at ?? since))
+  const stale = age >= LAST_ACTIVITY_STALE_MS
+  const text = at != null ? `last req ${fmtSince(age)} ago` : 'no requests yet'
+  const tip = [
+    at != null ? `Newest request ${fmtSince(age)} ago` : `No request since the worker started ${fmtSince(age)} ago`,
+    stale ? `nothing in the last ${fmtSince(LAST_ACTIVITY_STALE_MS)}` : null,
+  ].filter(Boolean).join(' · ')
+  return <span
+    className={cn('min-w-0 truncate whitespace-nowrap tabular-nums', stale ? 'font-medium text-warn' : 'text-fg-subtle', className)}
+    title={tip}
+    data-wf-last-activity=""
+    data-tone={stale ? 'warn' : undefined}
+  >{text}</span>
 }
