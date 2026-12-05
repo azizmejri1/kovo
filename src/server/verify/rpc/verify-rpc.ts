@@ -25,42 +25,27 @@
  * `verify-rpc-session.ts` (state, socket lifecycle, framing, scrubbing) -> `verify-rpc-exchange.ts`
  * (broker-routed http/http2/race) -> `verify-rpc-browser-oob.ts` (browser, OOB / tenancy canaries) ->
  * `verify-rpc-crypto.ts` (hmac/hash/jwt derivations) -> `verify-rpc-transcript.ts` (host-signed
- * transcript, verdict relays, prove host) -> this facade (op dispatch, request parsing, capability
- * injection & seal, async polling, composite verify). Shared types live in `verify-rpc-types.ts`.
+ * transcript, verdict relays, prove host) -> `verify-rpc-async-poll.ts` (async result polling) ->
+ * `verify-rpc-capability.ts` (capability args, inline resolution, persona packaging, seal custody) ->
+ * this facade (op dispatch, request parsing, capability injection, seal / async-poll / composite
+ * argument validation). Shared types live in `verify-rpc-types.ts`.
  */
-import { createHash, randomUUID } from 'node:crypto'
-import { BrokerApprovalRequired, BrokerDenied } from '../../boundary/transport/broker.ts'
 import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../../boundary/transport/broker.ts'
-import { EgressDeniedError } from '../../boundary/egress/gateway.ts'
 import { buildPersonaSecretNeedles } from '../../boundary/custody/vault.ts'
-import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import { redact } from '../../redact.ts'
 import type { NamedSecret } from '../../redact.ts'
+import { normalizeDerivedSecretKind } from '../../boundary/egress/sanitizer.ts'
 import {
-  checkSealRateLimit, normalizeDerivedSecretKind, resolveSealJsonPath, toPublicCapabilityMeta,
-  validateCapabilitySealValue,
-} from '../../boundary/egress/sanitizer.ts'
-import {
-  SEAL_FIELD_NOT_FOUND_ERROR, SEAL_REGEX_RETIRED_ERROR, awaitAsyncConvergence, consumeRunCompositeVerifyBudget,
-  consumeRunSealBudget, formatDerivedHandle, isDerivedCapabilityHandle,
+  SEAL_REGEX_RETIRED_ERROR, consumeRunCompositeVerifyBudget, formatDerivedHandle, isDerivedCapabilityHandle,
 } from '../../boundary/custody/derived.ts'
-import type {
-  AsyncPollProfile, CapabilityConsumptionAttestation, CapabilitySourceProvenance, InjectCapabilityTarget,
-} from '../../boundary/custody/derived.ts'
-import { resolveTranscriptReplayMode } from '../../composite-receipt.ts'
-import type { HostAsyncPollRecord, HostCryptoAttestation } from '../../composite-receipt.ts'
-import { isReadMethod, resolvePersonaIdentity } from '../../oracle-invariants.ts'
-import { extractSealMetadataHeaders } from '../../own-org-terminal-guard.ts'
-import { serverBoundGrantTenant } from '../../v8-oracle-families.ts'
+import type { AsyncPollProfile, CapabilityConsumptionAttestation } from '../../boundary/custody/derived.ts'
+import { isReadMethod } from '../../oracle-invariants.ts'
 import {
-  compileAsyncMatchPredicate, consumeRunAsyncPollAttemptBudget, consumeRunAsyncPollCallBudget,
-  evaluateAsyncMatchPredicate, parseCapabilityArg, parseVerifyAuthMutation, resolvePersonaAuthKind,
+  compileAsyncMatchPredicate, parseCapabilityArg, consumeRunAsyncPollCallBudget, parseVerifyAuthMutation, resolvePersonaAuthKind,
 } from '../script/verify-support.ts'
 import type { ParsedCapabilityArg } from '../script/verify-support.ts'
-import { asRecord, evaluateJsonPath } from '../../verify-claims.ts'
-import type {
-  TranscriptStore, VerifyTranscriptRequest, VerifyTranscriptRecord, VerifyClaim,
-} from '../../verify-claims.ts'
+import { asRecord } from '../../verify-claims.ts'
+import type { VerifyTranscriptRequest, VerifyTranscriptRecord } from '../../verify-claims.ts'
 import {
   handleProveAccessBoundary, handleProvePersistedMutation, handleProveDifferential, handleProveOob, handleProveRace,
   handleProveInjection, handleProveSignedUrlMint,
@@ -72,7 +57,7 @@ import { normalizeSessionGroupRole, SESSION_GROUP_ROLE_HINT } from './session-gr
 import type { VerifyRpcSessionOptions, RpcPayload, AuthCapabilityActor } from './verify-rpc-types.ts'
 import { VERIFY_RPC_SDK_VERSION } from './verify-rpc-session.ts'
 import { CAP_BODY_KEY_RE, CAP_BODY_FORBIDDEN_KEYS, isJsonObject } from './verify-rpc-exchange.ts'
-import { VerifyRpcTranscriptBase } from './verify-rpc-transcript.ts'
+import { VerifyRpcCapabilityBase } from './verify-rpc-capability.ts'
 
 export { VERIFY_RPC_SDK_VERSION, VERIFY_SDK_HEADER } from './verify-rpc-session.ts'
 export {
@@ -178,7 +163,7 @@ function parseJsonOrSseFrames(body: string, mediaType: string): unknown[] {
 // RPC server
 // ---------------------------------------------------------------------------
 
-export class VerifyRpcServer extends VerifyRpcTranscriptBase {
+export class VerifyRpcServer extends VerifyRpcCapabilityBase {
   constructor(options: VerifyRpcSessionOptions) {
     const getKernelSecrets = (): NamedSecret[] => {
       const out: NamedSecret[] = []
@@ -302,18 +287,6 @@ export class VerifyRpcServer extends VerifyRpcTranscriptBase {
     }
   }
 
-  private inferCapabilityTarget(cap: ParsedCapabilityArg): InjectCapabilityTarget {
-    if (cap.target) return cap.target
-    if (cap.headerName) return 'header'
-    if (cap.cookieName) return 'cookie'
-    if (cap.queryParam) return 'url'
-    const meta = this.capabilityVault.getMeta(cap.handle)
-    if (meta?.kind === 'cookie' || meta?.defaultCookieName) return 'cookie'
-    if (meta?.kind === 'signed_url') return 'url'
-    if (meta?.defaultHeaderName) return 'header'
-    return 'bearer'
-  }
-
   /** Capability arg → `ParsedCapabilityArg`; `target: 'json' | 'body'` validated here; raw control chars and blank/missing `header` names fail closed. */
   protected parseCapArg(args: Record<string, unknown>): (ParsedCapabilityArg & { bodyPath?: string[] }) | null {
     const obj = asRecord(args.capability), t = obj?.target ?? args.capabilityTarget ?? args.capability_target, isBody = t === 'json' || t === 'body', hnRaw = obj?.headerName ?? obj?.header_name ?? args.capabilityHeaderName ?? args.capability_header_name; if ([obj?.headerName, obj?.header_name, args.capabilityHeaderName, args.capability_header_name].some(v => typeof v === 'string' && /[\x00-\x1f\x7f]/.test(v))) throw new Error('Invalid capability headerName: control characters are forbidden.')
@@ -333,15 +306,6 @@ export class VerifyRpcServer extends VerifyRpcTranscriptBase {
     cur[path[path.length - 1]!] = rawValue
     if (!Object.keys(headerMaps[0] ?? {}).some(k => /^content-type$/i.test(k))) for (const m of headerMaps) setHeaderCI(m, 'Content-Type', 'application/json')
     return { body: JSON.stringify(root), attestation }
-  }
-
-  private resolveInlineHandle(
-    handle: string, targetUrl: string, method: string, mode: 'url' | 'header' | 'bearer', headerName?: string,
-  ): { rawValue: string; attestation: CapabilityConsumptionAttestation } {
-    const hName = headerName ?? 'X-Kovo-Inline-Resolve', request = { url: targetUrl, method, headers: {} }, runId = this.capabilityVault.runId
-    const injected = this.capabilityVault.injectCapabilityIntoRequest(mode === 'bearer' ? { handle, target: 'bearer', runId, request } : mode === 'header' ? { handle, target: 'header', headerName: hName, runId, request } : { handle, target: 'url', queryParam: '__kovo_resolve__', runId, request })
-    const rawValue = mode === 'bearer' ? (injected.request.headers?.Authorization ?? '').replace(/^Bearer\s+/i, '') : mode === 'header' ? injected.request.headers?.[hName] ?? '' : new URL(injected.request.url).searchParams.get('__kovo_resolve__') ?? ''
-    return { rawValue, attestation: injected.attestation }
   }
 
   protected applyCapabilityInjection(
@@ -583,63 +547,13 @@ export class VerifyRpcServer extends VerifyRpcTranscriptBase {
       }
     }
 
-    // 5) R2-H-8 / R3-H-4(a): Package capability-injected auth headers into an ephemeral persona
-    //    carrying ONLY capability credentials (NEVER merging base-persona credential headers!).
-    let effectiveGrant: Grant = this.options.grant
-    let effectivePersona = baseReq.persona
-    let authCapabilityActor: AuthCapabilityActor | null = null
-    let basePersonaDropped = false
-    if (Object.keys(authHeaders).length > 0) {
-      const mergedBundleHeaders: Record<string, string> = {}
-      if (basePersonaHandle) {
-        if (!basePersonaObj) throw new Error(`Persona "${basePersonaHandle}" is not approved for this run.`)
-        // R3-H-4(a): Drop EVERY base-persona credential header (Authorization, Cookie, X-API-Key,
-        // custom auth headers) whenever a capability supplies any auth credential so a privileged
-        // base persona can NEVER ride along on the wire under a lower-privileged capability label.
-        basePersonaDropped = true
-      }
-      for (const [k, v] of Object.entries(authHeaders)) setHeaderCI(mergedBundleHeaders, k, v)
-      const ephemeralHandle = primaryAuthHandle ?? attestations[0]!.consumedCapabilityId
-      const srcProv = this.capabilityVault.getSourceProvenance(ephemeralHandle), capRoleLabel = srcProv?.sourceActorRoleLabel ?? null
-      const capId = resolvePersonaIdentity({ roleLabel: capRoleLabel, tenantRef: null, privilege: srcProv?.sourceActorRole ?? null })
-      const srcRec = srcProv?.sourceExchangeId ? this.transcript.get(srcProv.sourceExchangeId) : undefined
-      const capRole = capId.role, capTenant = srcRec ? serverBoundGrantTenant(this.rawBodies.get(srcRec.exchangeId) ?? this.transcript.body(srcRec.exchangeId), srcRec.response?.status ?? null, srcRec.request?.method) : null // B1: server-bound minted principal, else unknown — never the minter's tenant
-      authCapabilityActor = { handle: ephemeralHandle, roleLabel: capRoleLabel, role: capRole, tenant: capTenant }
-      const ephemeralPersona: ResolvedPersona = {
-        id: ephemeralHandle, handle: ephemeralHandle, roleLabel: capRoleLabel ?? 'derived', tenantRef: capTenant, privilege: capRole, originAllowlist: [nextOrigin],
-        authKind: 'login', headerName: null, secret: '', canaryMarkers: [],
-        session: { headerType: 'header', value: '', adapterUsed: 'derived-capability', bundle: { v: 2, headers: mergedBundleHeaders } },
-      }
-      const nextPersonas = new Map(this.options.grant.personas ?? [])
-      nextPersonas.set(ephemeralHandle, ephemeralPersona)
-      effectiveGrant = { ...this.options.grant, personas: nextPersonas }
-      effectivePersona = ephemeralHandle
-    }
-
-    const nextBrokerReq: BrokerHttpRequest = {
-      ...baseReq,
-      origin: nextOrigin,
-      pathAndQuery: nextPathAndQuery,
-      ...(nextBody !== undefined ? { body: nextBody } : {}),
-      ...(Object.keys(nextHeaders).length > 0 ? { headers: nextHeaders } : { headers: undefined }),
-      ...(effectivePersona ? { persona: effectivePersona, personaHandle: undefined } : {}),
-    }
-    const nextBodyDig = nextBody !== baseReq.body ? this.workerBodyDigest(nextBody) : null
-    const nextMeta: VerifyTranscriptRequest = {
-      ...requestMeta,
-      origin: nextOrigin,
-      pathAndQuery: this.scrubKernel(nextPathAndQuery),
-      headers: this.scrubKernelHeaderMap(metaHeaders),
-      ...(authCapabilityActor ? { personaHandle: authCapabilityActor.handle, actorRoleLabel: authCapabilityActor.roleLabel, actorTenant: authCapabilityActor.tenant, actorPrivilege: authCapabilityActor.role } : {}),
-      // R4-H-4: Compute request bodyBytes/bodySha256 strictly over worker-visible vault-scrubbed body.
-      ...(nextBodyDig ? { bodyBytes: nextBodyDig.bodyBytes, bodySha256: nextBodyDig.bodySha256 } : {}),
-      consumedCapabilityId: attestations[0]!.consumedCapabilityId,
-    }
-    return {
-      brokerRequest: nextBrokerReq, grant: effectiveGrant, requestMeta: nextMeta,
-      attestation: attestations[0] ?? null, attestations, injectedHeaders, authCapabilityActor,
-      injectedAuthHeaders: authHeaders, capabilityTargets: [...capTargets], basePersonaAuthKind, basePersonaDropped,
-    }
+    // 5) Persona packaging (R2-H-8 / R3-H-4(a)) runs in the capability layer; bundle headers are merged here.
+    const mergedBundleHeaders: Record<string, string> = {}
+    for (const [k, v] of Object.entries(authHeaders)) setHeaderCI(mergedBundleHeaders, k, v)
+    return this.packageCapabilityInjection({
+      baseReq, requestMeta, basePersonaHandle, basePersonaObj, basePersonaAuthKind, authHeaders, mergedBundleHeaders,
+      primaryAuthHandle, attestations, nextOrigin, nextPathAndQuery, nextBody, nextHeaders, metaHeaders, injectedHeaders, capTargets,
+    })
   }
 
   protected exchangeView(record: VerifyTranscriptRecord, result: BrokerExchangeResult, extra?: {
@@ -704,58 +618,12 @@ export class VerifyRpcServer extends VerifyRpcTranscriptBase {
     } catch (error) { return onError(error) } finally { for (const id of ids) this.transcript.endInFlight(id) }
   }
 
-  private extractSecretFromExchange(exchangeId: string, args: Record<string, unknown>): { rawValue: string; selector: 'jsonPath' | 'header' | 'cookie' | 'value'; defaultCookieName?: string; isLocationQuery?: boolean } {
-    if (args.regex !== undefined) throw new Error(SEAL_REGEX_RETIRED_ERROR)
-    const rawBody = this.rawBodies.get(exchangeId) ?? this.transcript.body(exchangeId) ?? ''
-    const record = this.transcript.get(exchangeId)
-    const rawHeaders = this.rawResponseHeaders.get(exchangeId) ?? record?.response?.headers ?? {}
-    const artifactText = record?.artifact?.token ?? record?.artifact?.url ?? ''
-    if (typeof args.jsonPath === 'string' && args.jsonPath.trim()) {
-      // JSON body, else SSE `data:` JSON frames in order: first non-empty scalar hit wins (min-length/entropy/custody checks follow in handleCapabilitySeal).
-      for (const doc of parseJsonOrSseFrames(rawBody, Object.entries(rawHeaders).find(([k]) => k.toLowerCase() === 'content-type')?.[1] ?? record?.response?.mediaType ?? '')) {
-        const evalRes = resolveSealJsonPath(doc, args.jsonPath.trim(), evaluateJsonPath), extracted = evalRes.found && evalRes.value !== undefined && evalRes.value !== null && typeof evalRes.value !== 'object' ? String(evalRes.value) : ''
-        if (extracted) return { rawValue: extracted, selector: 'jsonPath' }
-      }
-      throw new Error(SEAL_FIELD_NOT_FOUND_ERROR)
-    }
-    const locParam = typeof args.locationQuery === 'string' && args.locationQuery.trim() ? args.locationQuery.trim() : (typeof args.queryParam === 'string' && args.queryParam.trim() ? args.queryParam.trim() : '')
-    if (locParam) {
-      const loc = Object.entries(rawHeaders).find(([k]) => k.toLowerCase() === 'location')?.[1]?.trim() ?? ''
-      let parsedUrl: URL | null = null
-      if (loc) { try { parsedUrl = new URL(loc, 'http://kovo-local.invalid') } catch { parsedUrl = null } }
-      const val = parsedUrl?.searchParams.get(locParam) || (parsedUrl && parsedUrl.hash.length > 1 ? new URLSearchParams(parsedUrl.hash.slice(1)).get(locParam) : null)
-      if (!val) throw new Error(SEAL_FIELD_NOT_FOUND_ERROR)
-      return { rawValue: val, selector: 'header', isLocationQuery: true }
-    }
-    if (typeof args.header === 'string' && args.header.trim()) {
-      const wanted = args.header.trim().toLowerCase()
-      const entry = Object.entries(rawHeaders).find(([k]) => k.toLowerCase() === wanted)
-      if (!entry || !entry[1] || !entry[1].trim()) throw new Error(SEAL_FIELD_NOT_FOUND_ERROR)
-      return { rawValue: entry[1], selector: 'header' }
-    }
-    const cookieName = typeof args.setCookie === 'string' && args.setCookie.trim() ? args.setCookie.trim() : (typeof args.cookie === 'string' && args.cookie.trim() ? args.cookie.trim() : '')
-    if (cookieName) {
-      const setCookie = Object.entries(rawHeaders).find(([k]) => k.toLowerCase() === 'set-cookie')?.[1] ?? ''
-      for (const rawEntry of setCookie.split(/\r?\n/).flatMap(line => line.split(/,\s*(?=[!#$%&'*+\-.^_`|~0-9A-Za-z]+=)/))) {
-        const firstPart = rawEntry.split(';', 1)[0]?.trim() ?? ''
-        const eq = firstPart.indexOf('=')
-        if (eq > 0 && firstPart.slice(0, eq).trim() === cookieName) {
-          const val = firstPart.slice(eq + 1).trim()
-          if (val) return { rawValue: val, selector: 'cookie', defaultCookieName: cookieName }
-        }
-      }
-      throw new Error(SEAL_FIELD_NOT_FOUND_ERROR)
-    }
-    const candidateRaw = typeof args.value === 'string' ? args.value : typeof args.rawValue === 'string' ? args.rawValue : null
-    if (candidateRaw !== null && candidateRaw.length > 0) {
-      const visibleHeaders = Object.values(this.egress.sanitizeHttpHeaders(rawHeaders, 'worker_rpc'))
-      if (![this.scrub(rawBody), ...visibleHeaders, artifactText].join('\n').includes(candidateRaw)) throw new Error(SEAL_FIELD_NOT_FOUND_ERROR)
-      return { rawValue: candidateRaw, selector: 'value' }
-    }
-    throw new Error(SEAL_FIELD_NOT_FOUND_ERROR)
+  /** SSE/JSON frame parsing for `capability.seal` jsonPath selectors (bounded parse caps live here). */
+  protected parseSealFrames(body: string, mediaType: string): unknown[] {
+    return parseJsonOrSseFrames(body, mediaType)
   }
 
-  private handleCapabilitySeal(args: Record<string, unknown>, nonce: string): unknown {
+  protected handleCapabilitySeal(args: Record<string, unknown>, nonce: string): unknown {
     const exchangeId = typeof args.exchangeId === 'string' ? args.exchangeId.trim() : ''
     if (!exchangeId) throw new Error('capability.seal requires exchangeId referencing a host-recorded exchange.')
     const sourceRecord = this.transcript.get(exchangeId)
@@ -777,69 +645,9 @@ export class VerifyRpcServer extends VerifyRpcTranscriptBase {
     if (!hasStr(args.jsonPath) && !hasStr(args.header) && !hasStr(args.cookie) && !hasStr(args.setCookie) && !hasStr(args.locationQuery) && !hasStr(args.queryParam) && !hasVal) {
       throw new Error('capability.seal requires a selector: jsonPath, header, setCookie (or cookie), locationQuery (or queryParam), or value.')
     }
-
-    const endpointPath = (sourceRecord.request?.pathAndQuery ?? '/').split('?')[0]
-    const endpointKey = `${sourceRecord.request?.origin ?? ''}|${endpointPath}|${sourceRecord.request?.personaHandle ?? ''}`
-    consumeRunSealBudget(this.options.runId, endpointKey, {
-      maxPerRun: this.options.maxSealsPerRun ?? this.options.safetyBudgets?.maxSealsPerRun,
-      maxPerEndpoint: this.options.maxSealsPerEndpoint ?? this.options.safetyBudgets?.maxSealsPerEndpoint,
+    return this.sealCapabilityFromExchange({
+      args, nonce, exchangeId, sourceRecord, requestedSlot, hopReceiptId, slot, kind, ttlMs, allowedOrigins,
     })
-    this.totalSealAttempts = checkSealRateLimit(
-      this.sealAttemptsByExchange, exchangeId, this.totalSealAttempts,
-      { maxPerExchange: this.options.maxSealsPerExchange },
-    )
-
-    const { rawValue, selector, defaultCookieName: extractedCookie, isLocationQuery } = this.extractSecretFromExchange(exchangeId, args)
-    try { validateCapabilitySealValue(rawValue, selector) } catch { throw new Error(SEAL_FIELD_NOT_FOUND_ERROR) }
-    const defaultHeaderName = typeof args.defaultHeaderName === 'string' ? (() => { if (/[\x00-\x1f\x7f]/.test(args.defaultHeaderName)) throw new Error('Invalid defaultHeaderName: control characters are forbidden.'); return args.defaultHeaderName.trim() || undefined })() : undefined
-    const defaultCookieName = typeof args.defaultCookieName === 'string' && args.defaultCookieName.trim() ? args.defaultCookieName.trim() : extractedCookie
-    // C-3: Derive `kind` strictly from validated structural args — NEVER inspect `rawValue`.
-    const effectiveKind = kind ?? (selector === 'cookie' || defaultCookieName ? 'cookie' : ((selector === 'header' && !isLocationQuery) || defaultHeaderName ? 'header_secret' : 'generic_secret'))
-    const srcReq = sourceRecord.request
-    const srcRoleLabel = srcReq?.actorRoleLabel ?? null
-    const srcPersona = srcReq?.personaHandle ?? null
-    const srcId = resolvePersonaIdentity({ roleLabel: srcRoleLabel, tenantRef: srcReq?.actorTenant ?? null, privilege: srcReq?.actorPrivilege ?? null, handle: srcPersona })
-    const srcH = srcPersona && ((srcId.role === null && srcReq?.actorPrivilege === undefined) || (srcId.tenant === null && srcReq?.actorTenant === undefined)) ? resolvePersonaIdentity({ roleLabel: srcPersona, handle: srcPersona }) : null
-    const sourceProvenance: CapabilitySourceProvenance = {
-      sourceExchangeId: exchangeId, sourcePersonaHandle: srcPersona, sourceActorRoleLabel: srcRoleLabel,
-      sourceActorRole: srcId.role ?? (srcReq?.actorPrivilege === undefined ? srcH?.role ?? null : null),
-      sourceActorTenant: srcId.tenant ?? (srcReq?.actorTenant === undefined ? srcH?.tenant ?? null : null),
-    }
-    const meta = this.capabilityVault.seal({
-      hopReceiptId, slot, rawValue, kind: effectiveKind,
-      ...(ttlMs !== undefined ? { ttlMs } : {}),
-      ...(defaultHeaderName ? { defaultHeaderName } : {}), ...(defaultCookieName ? { defaultCookieName } : {}),
-      ...(allowedOrigins?.length ? { allowedOrigins } : {}),
-      sourceProvenance,
-    })
-    this.sessionSealedHandles.add(`cap:hop_${hopReceiptId}:${requestedSlot}`)
-    this.sessionSealedHandles.add(meta.handle)
-
-    // H-9: Attach host-side provenance & backfill later requests WITHOUT rewriting raw kernel TranscriptStore bodies.
-    const sourceProv = this.getOrCreateProvenance(exchangeId, sourceRecord.startedAt)
-    sourceProv.emittedCapabilities.add(meta.handle); sourceProv.observedResponseDigests.add(meta.sha256)
-    for (const [exId, exProv] of this.exchangeProvenance.entries()) {
-      if (exId === exchangeId || exProv.timestampMs < sourceRecord.startedAt || !exProv.rawRequestParts?.length) continue
-      const hits = this.capabilityVault.matchSealedHandlesInRequest({ runId: this.capabilityVault.runId, targetOrigin: exProv.rawRequestOrigin, parts: exProv.rawRequestParts })
-      if (hits.some(h => h.handleId === meta.handle)) { exProv.consumedCapabilities.add(meta.handle); exProv.injectedRequestDigests.add(meta.sha256) }
-    }
-
-    const started = this.nextHostTimestampMs()
-    const opaqueHandleDigest = createHash('sha256').update(`${this.compositeSigningKey}:${meta.handle}`).digest('hex')
-    const sealRecord = this.transcript.record({
-      op: 'capability', startedAt: started, durationMs: 0,
-      request: {
-        origin: sourceRecord.request?.origin ?? '', method: 'SEAL', pathAndQuery: `/capability/seal/${encodeURIComponent(slot)}`,
-        headers: extractSealMetadataHeaders(args, sourceRecord.request, extractedCookie), bodyBytes: 0, bodySha256: opaqueHandleDigest, personaHandle: sourceRecord.request?.personaHandle ?? null,
-        sessionRole: sourceRecord.request?.sessionRole ?? 'probe', actorRoleLabel: sourceRecord.request?.actorRoleLabel ?? null, actorTenant: sourceRecord.request?.actorTenant ?? null, actorPrivilege: sourceRecord.request?.actorPrivilege ?? null, nonce,
-      },
-      artifact: { kind: 'capability', capabilityHandle: meta.handle, artifactDigest: opaqueHandleDigest },
-    })
-    const sealProv = this.getOrCreateProvenance(sealRecord.exchangeId, started)
-    sealProv.emittedCapabilities.add(meta.handle); sealProv.observedResponseDigests.add(meta.sha256)
-    // R2-H-4: Redact FULL raw text BEFORE slicing so secrets crossing byte 1024 never leak prefixes.
-    const scrubbedPreview = redact(this.scrub(this.rawBodies.get(exchangeId) ?? '')).slice(0, 1024)
-    return this.scrubRecord({ handle: meta.handle, meta: toPublicCapabilityMeta(meta), exchangeId, sealExchangeId: sealRecord.exchangeId, scrubbedPreview })
   }
 
   private async handleAsyncAwaitResult(args: Record<string, unknown>, nonce: string): Promise<unknown> {
@@ -868,130 +676,10 @@ export class VerifyRpcServer extends VerifyRpcTranscriptBase {
 
     const parsedPoll = this.parseHttpArgs(pollReqArgs), capArg = this.parseCapArg(pollReqArgs) ?? parsedPoll.liftedCap
     consumeRunAsyncPollCallBudget(this.options.runId, this.options.maxAsyncPollCallsPerRun)
-    type LastPoll = { record: VerifyTranscriptRecord; result: BrokerExchangeResult; applied: ReturnType<VerifyRpcServer['applyCapabilityInjection']>; cryptoAtts: HostCryptoAttestation[] }
-    let lastBrokerResult: LastPoll | null = null, budgetError: Error | null = null
-    const pollAbort = new AbortController()
     const mergedPollArgs = { ...pollReqArgs, ...(args.entityId !== undefined ? { entityId: args.entityId } : {}), ...(args.correlationId !== undefined ? { correlationId: args.correlationId } : {}), ...(args.correlationIds !== undefined ? { correlationIds: args.correlationIds } : {}) }
-    const callInFlightId = this.transcript.beginInFlight({ method: parsedPoll.requestMeta.method, pathAndQuery: parsedPoll.requestMeta.pathAndQuery, origin: parsedPoll.requestMeta.origin, startedAt: this.nextHostTimestampMs() })
-    let convergence: Awaited<ReturnType<typeof awaitAsyncConvergence>>
-    try {
-      convergence = await awaitAsyncConvergence({
-        ...(profile ? { profile } : {}), ...(timeoutMs !== undefined ? { timeoutMs } : {}), ...(intervalMs !== undefined ? { intervalMs } : {}), ...(maxAttempts !== undefined ? { maxAttempts } : {}), ...(tTriggerMs !== undefined ? { tTriggerMs } : {}),
-        signal: AbortSignal.any([this.sessionAbort.signal, pollAbort.signal]), now: () => this.nextHostTimestampMs(),
-        pollFn: async ({ signal }) => {
-          if (this.sessionAbort.signal.aborted) throw new Error('Verification RPC session closed.')
-          try { consumeRunAsyncPollAttemptBudget(this.options.runId, this.options.maxAsyncPollAttemptsPerRun) } catch (err) {
-            budgetError = err instanceof Error ? err : new Error(String(err)); pollAbort.abort(budgetError); throw budgetError
-          }
-          const applied = this.applyCapabilityInjection(parsedPoll.brokerRequest, parsedPoll.requestMeta, capArg)
-          const cryptoAtts = this.detectCryptoAttestationsForRequest(applied.brokerRequest, applied.attestations.map(a => a.consumedCapabilityId), applied.injectedHeaders)
-          const sessionKey = applied.brokerRequest.session ?? '__default__'
-          const { isControlOrAblation, cleanSession, entityIds } = this.computeControlCleanSession(sessionKey, pollReqArgs, applied.brokerRequest, applied.requestMeta.sessionRole)
-          const startedAt = this.nextHostTimestampMs()
-          let rawResp: { body: string; headers: Record<string, string> } | null = null
-          return this.executeTrackedBroker(
-            [{ method: applied.requestMeta.method, pathAndQuery: applied.requestMeta.pathAndQuery, origin: applied.requestMeta.origin, startedAt }],
-            { kind: 'http', req: { ...applied.brokerRequest, onRawResponse: raw => { rawResp = raw } }, grant: applied.grant, signal },
-            (rawRes) => {
-              const result = rawRes as BrokerExchangeResult
-              this.recordSessionMutation(sessionKey, applied.brokerRequest.method, entityIds, isControlOrAblation, result.status, applied.brokerRequest.pathAndQuery)
-              const { authPlacement, stampedReqMeta } = this.stampPlacement(applied, { ...applied.requestMeta, ...(cryptoAtts.length > 0 ? { derivedFromCapabilityId: cryptoAtts[0]!.derivedFromCapabilityId } : {}), nonce }, result.wireCredentialProvenance)
-              const rec = this.transcript.record({
-                op: 'http', startedAt, durationMs: result.durationMs, request: stampedReqMeta, body: result.body,
-                ...(applied.brokerRequest.body !== undefined ? { rawRequestBody: this.scrubKernel(applied.brokerRequest.body) } : {}),
-                response: {
-                  status: result.status, headers: this.kernelSanitizer.sanitizeHttpHeaders(result.respHeaders, 'storage_log'), bodyBytes: result.bodyBytes,
-                  bodySha256: result.bodySha256, mediaType: result.mediaType, redirectOrigins: result.redirectOrigins,
-                  ...(result.finalPathAndQuery ? { finalPathAndQuery: this.scrubKernel(result.finalPathAndQuery) } : {}),
-                },
-              })
-              const rawProv = rawResp ? { body: rawResp.body, respHeaders: rawResp.headers } : { body: result.body, respHeaders: result.respHeaders }
-              this.recordRequestProvenance(rec.exchangeId, startedAt, mergedPollArgs, applied.brokerRequest, stampedReqMeta, rawProv, applied.attestations, cryptoAtts, cleanSession, applied.authCapabilityActor, result.wireCredentialProvenance, authPlacement)
-              lastBrokerResult = { record: rec, result, applied, cryptoAtts }
-              // R3-H-2: Evaluate worker predicates strictly on vault-scrubbed worker-visible body & headers.
-              return { status: result.status, body: redact(this.scrub(result.body)), headers: this.egress.sanitizeHttpHeaders(result.respHeaders, 'worker_rpc'), observedAtMs: this.nextHostTimestampMs() }
-            },
-            (error) => {
-              const msg = this.scrub(error instanceof Error ? error.message : 'Async poll exchange failed.')
-              const isPolicyDeny = error instanceof BrokerDenied || error instanceof BrokerApprovalRequired || (error instanceof EgressDeniedError && error.code !== 'response_too_large')
-              this.transcript.record({ op: 'http', startedAt, durationMs: Math.max(0, this.nextHostTimestampMs() - startedAt), request: applied.requestMeta, error: msg, errorCode: isPolicyDeny ? 'denied' : 'failed' })
-              throw error
-            },
-          )
-        },
-        matchPredicate: (val) => evaluateAsyncMatchPredicate(compiledPredicate, val, evaluateJsonPath),
-        extractObservedAtMs: (val) => val.observedAtMs,
-      })
-    } finally { this.transcript.endInFlight(callInFlightId) }
-    if (budgetError) throw budgetError
-
-    const last = lastBrokerResult as LastPoll | null
-    const finalRecord: VerifyTranscriptRecord | null = last?.record ?? null
-    const finalExchangeView: unknown = last ? this.exchangeView(last.record, last.result, {
-      consumedCapabilityId: last.applied.attestation?.consumedCapabilityId ?? null,
-      consumedCapabilities: last.applied.attestations.map(a => a.consumedCapabilityId),
-      derivedFromCapabilityIds: [...new Set(last.cryptoAtts.map(a => a.derivedFromCapabilityId))],
-    }) : null
-
-    const pollRecordId = `poll-${randomUUID()}`
-    const tObservedMs = convergence.evidence.tObservedMs ?? this.nextHostTimestampMs()
-    const rawCorr = Array.isArray(args.correlationIds)
-      ? args.correlationIds.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
-      : typeof args.correlationId === 'string' && args.correlationId.trim()
-        ? [args.correlationId.trim()]
-        : []
-    const lastVisibleBody = this.scrub(lastBrokerResult ? (lastBrokerResult as { result: BrokerExchangeResult }).result.body : '')
-    const lastVisiblePath = this.scrub(parsedPoll.brokerRequest.pathAndQuery)
-    const verifiedCorr = rawCorr.filter(c => (this.mintedCanaries.has(c.toLowerCase()) || c.length >= 4) && (lastVisibleBody.includes(c) || lastVisiblePath.includes(c)))
-    const entityId = typeof args.entityId === 'string' && args.entityId.trim()
-      && (lastVisibleBody.includes(args.entityId.trim()) || lastVisiblePath.includes(args.entityId.trim()))
-      ? args.entityId.trim()
-      : undefined
-
-    const pollRecord: HostAsyncPollRecord = {
-      id: pollRecordId,
-      ...(triggerExchangeId ? { triggerExchangeId } : {}),
-      tTriggerMs: convergence.evidence.tTriggerMs,
-      tObservedMs,
-      converged: convergence.converged,
-      ...(verifiedCorr.length > 0 ? { correlationIds: verifiedCorr } : {}),
-      ...(entityId ? { entityId } : {}),
-      ...(finalRecord ? { observedValueDigests: [finalRecord.response?.bodySha256].filter((v): v is string => Boolean(v)) } : {}),
-    }
-    this.asyncPollRecords.set(pollRecordId, pollRecord)
-
-    this.transcript.record({
-      op: 'async_poll',
-      startedAt: convergence.evidence.tTriggerMs,
-      durationMs: convergence.evidence.elapsedMs,
-      request: {
-        origin: parsedPoll.requestMeta.origin,
-        method: 'POLL',
-        pathAndQuery: this.scrubKernel(parsedPoll.requestMeta.pathAndQuery),
-        headers: {},
-        bodyBytes: 0,
-        bodySha256: createHash('sha256').update(pollRecordId).digest('hex'),
-        personaHandle: parsedPoll.requestMeta.personaHandle ?? null,
-        sessionRole: parsedPoll.requestMeta.sessionRole ?? 'probe',
-        actorRoleLabel: parsedPoll.requestMeta.actorRoleLabel ?? null, actorTenant: parsedPoll.requestMeta.actorTenant ?? null, actorPrivilege: parsedPoll.requestMeta.actorPrivilege ?? null,
-        nonce,
-      },
-      artifact: {
-        kind: 'async_poll',
-        pollRecordId,
-        converged: convergence.converged,
-        tTriggerMs: convergence.evidence.tTriggerMs,
-        tObservedMs,
-      },
-    })
-
-    return this.scrubRecord({
-      pollRecordId,
-      converged: convergence.converged,
-      status: convergence.status,
-      exchangeId: finalRecord?.exchangeId ?? null,
-      exchange: finalExchangeView,
-      evidence: convergence.evidence,
+    return this.runAsyncAwaitPoll({
+      args, nonce, pollReqArgs, compiledPredicate, profile, timeoutMs, intervalMs, maxAttempts, triggerExchangeId, tTriggerMs,
+      parsedPoll, capArg, mergedPollArgs,
     })
   }
 
@@ -1016,39 +704,7 @@ export class VerifyRpcServer extends VerifyRpcTranscriptBase {
       ...(typeof ti?.terminalExchangeId === 'string' && ti.terminalExchangeId.trim() ? [ti.terminalExchangeId.trim()] : []),
     ])].slice(0, 64)
     const termExIds = strIds(termHopObj?.exchangeIds)
-    const terminalExchangeId = (typeof ti?.terminalExchangeId === 'string' && ti.terminalExchangeId.trim()) ? ti.terminalExchangeId.trim() : (termExIds[termExIds.length - 1] ?? null)
-    const hostRejectedBy = verdict.confirmed ? null : (verdict.rejectedBy ?? (verdict.failedStage ? `composite_${verdict.failedStage}` : 'composite_receipt'))
-    const hostMissingEvidence = verdict.confirmed ? [] : (verdict.missingEvidence?.length ? [...verdict.missingEvidence] : [hostRejectedBy ?? 'composite_receipt'])
-    const chainId = this.scrub(verdict.chainId || (typeof rawObj?.chainId === 'string' ? rawObj.chainId : 'invalid'))
-    const terminalVulnClass = this.scrub(verdict.terminalVulnClass || (typeof rawObj?.terminalVulnClass === 'string' ? rawObj.terminalVulnClass : 'unknown'))
-    const scrubbedRoute = route ? this.scrub(route) : null
-    const transcriptReplayMode = resolveTranscriptReplayMode(verdict) // A2(b): propagate the verdict's own mode; never default missing/schema-failed to Mode A.
-    const recorded = this.transcript.recordCompositeVerification({
-      chainId, terminalVulnClass, ...(transcriptReplayMode ? { replayMode: transcriptReplayMode } : {}), hopCount: verdict.hopCount, confirmed: verdict.confirmed,
-      verifiedEdgeCount: verdict.verifiedEdges.filter(e => e.verified).length, reason: this.scrub(verdict.reason),
-      ...(verdict.failedStage ? { failedStage: verdict.failedStage } : {}),
-      rejectedBy: hostRejectedBy, missingEvidence: this.scrubRecord(hostMissingEvidence), exchangeIds, terminalExchangeId, route: scrubbedRoute,
-    } as Parameters<TranscriptStore['recordCompositeVerification']>[0])
-    const cwe = /\bCWE-\d{1,4}\b/i.exec(`${String(rawObj?.cwe ?? '')} ${String(ti?.cwe ?? '')} ${String(rawObj?.terminalVulnClass ?? '')} ${String(ti?.summary ?? ti?.claimedImpact ?? '')}`)?.[0]?.toUpperCase()
-    const hopCount = typeof verdict.hopCount === 'number' ? verdict.hopCount : hops.length
-    // R2-C-3: Return coarse confirmed/rejected diagnostics to the worker (NEVER raw leaf/stage/edge oracle feedback).
-    const workerReason = verdict.confirmed ? 'composite_verification_confirmed' : verdict.verdict === 'needs_review' ? 'composite_verification_needs_review' : 'composite_verification_rejected'
-    const workerRejectedBy = verdict.confirmed ? null : 'composite_receipt'
-    const workerMissing = verdict.confirmed ? [] : ['composite_receipt']
-    const claim: Extract<VerifyClaim, { kind: 'composite_receipt' }> = {
-      kind: 'composite_receipt', verificationId: recorded.verificationId, chainId, terminalVulnClass,
-      ...(cwe ? { cwe } : {}), ...(scrubbedRoute ? { route: scrubbedRoute } : {}), exchangeIds,
-      ...(terminalExchangeId ? { terminalExchangeId } : {}), ...(transcriptReplayMode ? { replayMode: transcriptReplayMode } : {}),
-      hopCount, ...(rawObj ? { compositeReceipt: rawObj } : {}),
-      ...(!verdict.confirmed ? { rejectedBy: workerRejectedBy, missingEvidence: workerMissing, reason: workerReason } : {}),
-    }
-    return this.scrubRecord({
-      confirmed: verdict.confirmed, ok: verdict.confirmed, verified: verdict.confirmed, status: verdict.confirmed ? 'confirmed' : verdict.verdict === 'needs_review' ? 'needs_review' : 'rejected',
-      chainId, terminalVulnClass, ...(transcriptReplayMode ? { replayMode: transcriptReplayMode } : {}), hopCount,
-      ...(verdict.confirmed ? { modeBVerified: verdict.modeBVerified, verifiedEdgeCount: verdict.verifiedEdges.filter(e => e.verified).length } : {}),
-      ...(scrubbedRoute ? { terminalEndpoint: scrubbedRoute } : {}),
-      verificationId: recorded.verificationId, reason: workerReason, rejectedBy: workerRejectedBy, missingEvidence: workerMissing, claim,
-    })
+    return this.relayCompositeVerification({ verdict, rawObj, ti, hops, route, exchangeIds, termExIds })
   }
 }
 

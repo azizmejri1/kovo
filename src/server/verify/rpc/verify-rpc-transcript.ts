@@ -3,7 +3,11 @@
  * host of the `VerifyRpcServer` class chain.
  */
 import type { Grant } from '../../boundary/transport/broker.ts'
-import { signHostRecord, verifyHostRecordSignature } from '../../composite-receipt.ts'
+import {
+  resolveTranscriptReplayMode,
+  signHostRecord,
+  verifyHostRecordSignature,
+} from '../../composite-receipt.ts'
 import type {
   CompositeReceiptVerification,
   CompositeVerifyOptions,
@@ -27,7 +31,7 @@ import { resolvePersonaIdentity } from '../../oracle-invariants.ts'
 import type { ImpactStep } from '../../oracle-invariants.ts'
 import { buildHostAuthPlacement } from '../script/verify-support.ts'
 import { sameSiteFromRecord } from '../../verify-claims.ts'
-import type { VerifyCanaryBroker } from '../../verify-claims.ts'
+import type { TranscriptStore, VerifyCanaryBroker, VerifyClaim } from '../../verify-claims.ts'
 import type { ProveHandlerHost, ProveHttpExchangeResult } from '../../verify-prove-handlers.ts'
 import { VerifyRpcCryptoBase } from './verify-rpc-crypto.ts'
 
@@ -313,6 +317,112 @@ export abstract class VerifyRpcTranscriptBase extends VerifyRpcCryptoBase {
       },
     )
     return res.composite!
+  }
+
+  /** Host record + coarse worker view of a `composite.verify` verdict (the facade validates the receipt and budget). */
+  protected relayCompositeVerification(input: {
+    verdict: CompositeReceiptVerification
+    rawObj: Record<string, unknown>
+    ti: Record<string, unknown> | null
+    hops: unknown[]
+    route: string | null
+    exchangeIds: string[]
+    termExIds: string[]
+  }): unknown {
+    const { verdict, rawObj, ti, hops, route, exchangeIds, termExIds } = input
+    const terminalExchangeId =
+      typeof ti?.terminalExchangeId === 'string' && ti.terminalExchangeId.trim()
+        ? ti.terminalExchangeId.trim()
+        : (termExIds[termExIds.length - 1] ?? null)
+    const hostRejectedBy = verdict.confirmed
+      ? null
+      : (verdict.rejectedBy ??
+        (verdict.failedStage ? `composite_${verdict.failedStage}` : 'composite_receipt'))
+    const hostMissingEvidence = verdict.confirmed
+      ? []
+      : verdict.missingEvidence?.length
+        ? [...verdict.missingEvidence]
+        : [hostRejectedBy ?? 'composite_receipt']
+    const chainId = this.scrub(
+      verdict.chainId || (typeof rawObj?.chainId === 'string' ? rawObj.chainId : 'invalid'),
+    )
+    const terminalVulnClass = this.scrub(
+      verdict.terminalVulnClass ||
+        (typeof rawObj?.terminalVulnClass === 'string' ? rawObj.terminalVulnClass : 'unknown'),
+    )
+    const scrubbedRoute = route ? this.scrub(route) : null
+    const transcriptReplayMode = resolveTranscriptReplayMode(verdict) // A2(b): propagate the verdict's own mode; never default missing/schema-failed to Mode A.
+    const recorded = this.transcript.recordCompositeVerification({
+      chainId,
+      terminalVulnClass,
+      ...(transcriptReplayMode ? { replayMode: transcriptReplayMode } : {}),
+      hopCount: verdict.hopCount,
+      confirmed: verdict.confirmed,
+      verifiedEdgeCount: verdict.verifiedEdges.filter(e => e.verified).length,
+      reason: this.scrub(verdict.reason),
+      ...(verdict.failedStage ? { failedStage: verdict.failedStage } : {}),
+      rejectedBy: hostRejectedBy,
+      missingEvidence: this.scrubRecord(hostMissingEvidence),
+      exchangeIds,
+      terminalExchangeId,
+      route: scrubbedRoute,
+    } as Parameters<TranscriptStore['recordCompositeVerification']>[0])
+    const cwe = /\bCWE-\d{1,4}\b/i
+      .exec(
+        `${String(rawObj?.cwe ?? '')} ${String(ti?.cwe ?? '')} ${String(rawObj?.terminalVulnClass ?? '')} ${String(ti?.summary ?? ti?.claimedImpact ?? '')}`,
+      )?.[0]
+      ?.toUpperCase()
+    const hopCount = typeof verdict.hopCount === 'number' ? verdict.hopCount : hops.length
+    // R2-C-3: Return coarse confirmed/rejected diagnostics to the worker (NEVER raw leaf/stage/edge oracle feedback).
+    const workerReason = verdict.confirmed
+      ? 'composite_verification_confirmed'
+      : verdict.verdict === 'needs_review'
+        ? 'composite_verification_needs_review'
+        : 'composite_verification_rejected'
+    const workerRejectedBy = verdict.confirmed ? null : 'composite_receipt'
+    const workerMissing = verdict.confirmed ? [] : ['composite_receipt']
+    const claim: Extract<VerifyClaim, { kind: 'composite_receipt' }> = {
+      kind: 'composite_receipt',
+      verificationId: recorded.verificationId,
+      chainId,
+      terminalVulnClass,
+      ...(cwe ? { cwe } : {}),
+      ...(scrubbedRoute ? { route: scrubbedRoute } : {}),
+      exchangeIds,
+      ...(terminalExchangeId ? { terminalExchangeId } : {}),
+      ...(transcriptReplayMode ? { replayMode: transcriptReplayMode } : {}),
+      hopCount,
+      ...(rawObj ? { compositeReceipt: rawObj } : {}),
+      ...(!verdict.confirmed
+        ? { rejectedBy: workerRejectedBy, missingEvidence: workerMissing, reason: workerReason }
+        : {}),
+    }
+    return this.scrubRecord({
+      confirmed: verdict.confirmed,
+      ok: verdict.confirmed,
+      verified: verdict.confirmed,
+      status: verdict.confirmed
+        ? 'confirmed'
+        : verdict.verdict === 'needs_review'
+          ? 'needs_review'
+          : 'rejected',
+      chainId,
+      terminalVulnClass,
+      ...(transcriptReplayMode ? { replayMode: transcriptReplayMode } : {}),
+      hopCount,
+      ...(verdict.confirmed
+        ? {
+            modeBVerified: verdict.modeBVerified,
+            verifiedEdgeCount: verdict.verifiedEdges.filter(e => e.verified).length,
+          }
+        : {}),
+      ...(scrubbedRoute ? { terminalEndpoint: scrubbedRoute } : {}),
+      verificationId: recorded.verificationId,
+      reason: workerReason,
+      rejectedBy: workerRejectedBy,
+      missingEvidence: workerMissing,
+      claim,
+    })
   }
 
   protected proveHost(): ProveHandlerHost {
