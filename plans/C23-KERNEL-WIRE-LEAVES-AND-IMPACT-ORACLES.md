@@ -50,3 +50,28 @@ Residuals (follow-up, not blocking): `BrowserCrossOriginReadWitness` is bound to
 the target URL it fetched; add `targetOrigin` / `targetPath` bound to `victimRead` (needs edits to existing c23 CORS fixtures,
 hence a `Verdict-flip`-scoped follow-up). Revocation-event semantics (`password_reset`, `role_downgrade`) remain label-trusted
 beyond method / origin / ordering; a wire-level revocation effect witness is a candidate host capability.
+
+## Bug-Hunt Iter 6 hardening (BH6-C23-KERNEL)
+
+| ID | Oracle / seam | Gap | Fail-closed invariants added |
+| --- | --- | --- | --- |
+| BH6-C23-KERNEL | `economic_conservation`; `privateWireLeaves` / `exchangeSurface` / `witnessedExchangeError` (`wire-leaves.ts`); `header_contract`; `temporal_revocation` | (1) Conservation reads were compared by surface only: persona A's serial view vs persona B's burst view (or another session / mutations by another persona / `POST` "reads") faked a lost update. (2) Multiplexed endpoints (GraphQL / tRPC / Next-Action / JSON-RPC) matched as one surface, so a different operation served as the anonymous control. (3) A `null` / `404` / `429` / `5xx` anonymous control made a public endpoint look victim-private. (4) Witnessed exchanges were plain objects: any field could be edited after branding. (5) `password_reset` / `role_downgrade` events were not bound to the replayed principal, and any 2xx non-read request could be caller-labelled `logout` / `token_revoke`. | (1) Four GET/HEAD reads with one principal + fingerprint + `authorization` / `cookie` binding, shared by every mutation's actor (`read_binding_mismatch`). (2) Surface = method + origin + path + decoded `operationKey` + request-body digest for non-read / multiplexed requests. (3) Anonymous control decisive only on 2xx / 401 / 403 / same-site 3xx (`anon_control_inconclusive`). (4) `sealWitnessedWireExchange`: frozen data-only copy + Symbol-keyed SHA-256 re-verified by `witnessedExchangeError` (`<role>_not_sealed`); `createHostVerifiedExchangeWitness` unchanged. (5) Principal-bound revocation events (`revocation_event_not_bound_to_principal`); `logout` / `token_revoke` need a host revocation witness (`createHostRevocationWitness`, claims bound into the brand's `contentDigest`) or a witnessed effect control: same binding 2xx on another surface before, 401 / 403 there after (`revocation_effect_unwitnessed`). |
+
+Pins: `bh6-c23-fp-conservation-cross-persona-read`, `bh6-c23-fp-anon-control-500-inconclusive`,
+`bh6-c23-fp-multiplexed-graphql-diff-op-surface`, `bh6-c23-fp-revocation-unrelated-post-decoy`, `bh6-c23-fp-witness-mutated-after-brand`
+(every FP variant confirmed on the pre-fix oracles). Existing revocation clean twins now carry a host revocation witness; the
+`r305-c23-fp-cors-ambient-auth-preflighted-method` anonymous controls now send the victim's exact body (same operation), so they
+keep pinning the preflight rule. Residual: no host producer yet calls `sealWitnessedWireExchange` / `createHostRevocationWitness`
+(ticketed `BH6-C23-HOST-SEAL-PRODUCER` in `scripts/unwired-baseline.json`).
+
+### R3-05 independent review of BH6-C23-KERNEL (claude-opus-5-5)
+
+Audited the raw diff against the binding spec (conservation read binding, `exchangeSurface` operation identity, decisive anonymous
+control, sealed witnessed exchanges, revocation binding). Two remaining `temporal_revocation` false-positive paths, both closed in
+`temporal-revocation.ts` and pinned by `r305-c23-fp-revocation-scoped-403-effect-decoy` (each FP variant confirmed on the BH6 oracle):
+(1) the witnessed revocation effect accepted a `403` on the effect surface, so a resource-scoped authorization loss (leave a project, then
+read it) posed as credential revocation. The effect now requires `401`. (2) a `password_reset` issued by the replayed principal stayed
+label-trusted: any 2xx non-read request relabelled as a reset confirmed. `password_reset` now needs a host revocation witness or the
+witnessed `401` effect, like `logout` / `token_revoke`; only `role_downgrade` keeps its own downgraded-role control. Residuals (not
+blocking): a `401` from a step-up / re-auth surface can still pose as the effect; a `role_downgrade` whose retained leaf is
+session-scoped (a session id echoed in the body) differs from a fresh credential's view without any downgrade.

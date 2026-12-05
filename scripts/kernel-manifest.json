@@ -1039,7 +1039,8 @@
         "src/server/kernel/fact-graph/predicates.ts::evaluateFactGraphPredicate",
         "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
         "src/server/kernel/oracles/protocol-state.ts::evaluateProtocolStateOracle",
-        "src/server/kernel/oracles/tenancy-canary.ts::evaluateTenancyCanary"
+        "src/server/kernel/oracles/tenancy-canary.ts::evaluateTenancyCanary",
+        "src/server/v8-oracle-families.ts::evaluateV8OracleFamily"
       ]
     },
     {

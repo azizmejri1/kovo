@@ -423,8 +423,18 @@ test('prove.revocation: post-logout reuse confirms; a revoked session refused wi
     readRoute: '/api/v1/me',
     revocation: { method: 'POST', path: '/api/v1/logout' },
     revocationKind: 'logout',
+    effectRoute: '/api/v2/me',
   })
   assert.equal(vuln.result?.confirmed, true, String(vuln.result?.rejectedBy))
+  // A caller-labelled logout without a witnessed 401 effect never confirms (BH6-C23 kernel hardening).
+  const unwitnessed = await call(rpc, 'prove.revocation', {
+    persona: 'bob',
+    readRoute: '/api/v1/me',
+    revocation: { method: 'POST', path: '/api/v1/logout' },
+    revocationKind: 'logout',
+  })
+  assert.equal(unwitnessed.result?.confirmed, false)
+  assert.equal(unwitnessed.result?.rejectedBy, 'revocation_effect_unwitnessed')
   assert.equal(vuln.result?.oracle, 'temporal_revocation')
   const clean = await call(rpc, 'prove.revocation', {
     persona: 'dave',
@@ -494,6 +504,7 @@ test('promoteCapability: leaked token -> promoted arm -> revocation impact; raw 
     arm,
     readRoute: '/api/v1/me',
     revocation: { method: 'POST', path: '/api/v1/logout' },
+    effectRoute: '/api/v2/me',
   })
   assert.equal(proof.result?.confirmed, true, String(proof.result?.rejectedBy))
   const bogus = await call(rpc, 'prove.revocation', {

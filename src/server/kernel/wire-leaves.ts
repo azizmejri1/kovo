@@ -1,28 +1,19 @@
 /**
  * Canonical protocol-agnostic wire-leaf codec (Council 23 Move 2; R3-05 confirmation kernel).
  *
- * `extractWireLeaves()` turns one HTTP message (headers + body) into a flat, deterministic list of scalar leaves with
- * canonical paths, for every wire format the kernel oracles compare:
- *   - JSON objects / root arrays            `json:$.a[0].b`, `json:$["odd key"]`
- *   - Next.js Flight (RSC) rows             `flight:<row>:$.a`   (length-prefixed `T` rows: `flight:<row>:$`)
- *   - `application/x-www-form-urlencoded`   `form:<name>`
- *   - `multipart/form-data` text parts      `multipart:<name>`
- *   - XML / SVG element text + attributes   `xml:/root/child`, `xml:/root/child/@attr`
- *   - Server-Sent Events                    `sse:<n>:$...` (data), `sse:<n>:event`, `sse:<n>:id`
- *   - response headers / `Set-Cookie`       `hdr:<lower-name>`, `cookie:<name>`
- * A missing / generic `Content-Type` (or a declared type that fails to decode) falls back to structural sniffing, so a
- * mislabelled Flight / SSE / JSON / XML payload still decodes. Paths may repeat (form fields, XML siblings, multi-value
- * headers); consumers that need one value MUST fail closed on ambiguity.
+ * `extractWireLeaves()` flattens one HTTP message into deterministic scalar leaves with canonical paths: JSON
+ * `json:$.a[0].b` / `json:$["odd key"]`, Next.js Flight rows `flight:<row>:$.a` (length-prefixed `T` rows `flight:<row>:$`),
+ * form `form:<name>`, multipart text parts `multipart:<name>`, XML/SVG `xml:/root/child[/@attr]`, SSE `sse:<n>:$...` /
+ * `sse:<n>:event` / `sse:<n>:id`, headers `hdr:<lower-name>`, `Set-Cookie` `cookie:<name>`. A missing / generic / wrong
+ * `Content-Type` falls back to structural sniffing. Paths may repeat: consumers needing one value MUST fail closed.
  *
- * Invariants: pure, synchronous, zero I/O, no semantic vocabulary. XML never resolves DTDs or external entities (only
- * the five predefined entities and numeric references decode). Every recursion / size dimension has a physical
- * ceiling; hitting one sets `truncated` and never yields a decoded prefix as if it were the whole message, so callers
- * comparing leaf sets (e.g. "absent from the anonymous control") MUST fail closed on `truncated`.
- *
- * The second half holds the Plane-1 witnessed-exchange views shared by the universal impact oracles.
+ * Invariants: pure, synchronous, zero I/O, no semantic vocabulary; XML never resolves DTDs / external entities. Every
+ * recursion / size dimension has a physical ceiling that sets `truncated` (never a prefix posing as the whole message),
+ * so absence claims MUST fail closed on it. The second half holds the Plane-1 witnessed-exchange views of the oracles.
  */
 import { createHash } from 'node:crypto'
-import { isHttp2xx } from './fact-graph/predicates.ts'
+import { decodeProtocolRequest } from '../protocol/operation-ir.ts'
+import { isHttp2xx, isHttpAuthDenied } from './fact-graph/predicates.ts'
 import { isHostVerifiedExchangeWitness, type HostVerifiedExchangeWitness } from './oracles/sca-corroborated-cve.ts'
 
 export type WireLeafFormat = 'json' | 'flight' | 'form' | 'multipart' | 'xml' | 'sse' | 'hdr' | 'cookie'
@@ -79,17 +70,17 @@ const jsonSeg = (key: string): string => (IDENT_KEY_RE.test(key) ? `.${key}` : `
 // --- Bounded JSON leaf walk ----------------------------------------------------------------------------------------
 
 export interface JsonLeafWalkOptions {
-  /** Node depth (root = 0) above which a node overflows; clamped to `MAX_WIRE_DEPTH`. */
+  /** Node depth (root = 0) above which a node overflows (<= `MAX_WIRE_DEPTH`). */
   readonly maxDepth?: number
-  /** Visiting any node once this many leaves were emitted overflows; clamped to `MAX_WIRE_LEAVES`. */
+  /** Visiting a node once this many leaves were emitted overflows (<= `MAX_WIRE_LEAVES`). */
   readonly maxLeaves?: number
-  /** Arrays longer than this overflow (`truncate` visits only the first `maxArrayItems`). */
+  /** Longer arrays overflow (`truncate` visits the first `maxArrayItems`). */
   readonly maxArrayItems?: number
-  /** `fail` aborts the whole walk on the first overflow (`ok: false`); `truncate` skips the excess (default). */
+  /** `fail` aborts on the first overflow (`ok: false`); `truncate` (default) skips the excess. */
   readonly onOverflow?: 'truncate' | 'fail'
   readonly sortKeys?: boolean
   readonly skipKey?: (key: string) => boolean
-  /** Called once per candidate leaf in visit order; rejected leaves are neither emitted nor counted. */
+  /** Per candidate leaf in visit order; rejected leaves are neither emitted nor counted. */
   readonly admit?: (leaf: WireLeaf) => boolean
   /** Canonical path prefix before `$` (default `json:`). */
   readonly prefix?: string
@@ -179,7 +170,7 @@ const decodeJson: Decoder = (body, sink) => {
   return true
 }
 
-/** Char index after exactly `bytes` UTF-8 bytes of `s[start..]` (code-point walk; lone surrogates = 3 bytes); `-1` if short. */
+/** Char index after exactly `bytes` UTF-8 bytes of `s[start..]` (lone surrogates = 3 bytes); `-1` if short. */
 function utf8ByteEnd(s: string, start: number, bytes: number): number {
   let i = start, b = 0
   while (b < bytes && i < s.length) {
@@ -190,7 +181,7 @@ function utf8ByteEnd(s: string, start: number, bytes: number): number {
   return b === bytes ? i : -1
 }
 
-/** Flight cursor reader: length-prefixed rows consume an exact byte count; every other non-empty line must be a row. */
+/** Flight cursor reader: length-prefixed rows consume exact bytes; every other non-empty line must be a row. */
 const decodeFlight: Decoder = (body, sink) => {
   let p = 0, decoded = 0
   while (p < body.length) {
@@ -220,7 +211,7 @@ const decodeFlight: Decoder = (body, sink) => {
   return decoded > 0
 }
 
-/** WHATWG `text/event-stream` parsing (the last event id persists across events); a final unterminated event is still dispatched. */
+/** WHATWG `text/event-stream` (last event id persists; a final unterminated event still dispatches). */
 const decodeSse: Decoder = (body, sink) => {
   let idx = 0, data: string[] = [], event = '', id = '', sawField = false, firstLine = true
   const dispatch = (): void => {
@@ -284,7 +275,7 @@ function readXmlName(s: string, i: number): { name: string; end: number } | null
   return { name: s.slice(i, e), end: e }
 }
 
-/** Minimal well-formedness-checked XML tokenizer: element text and attributes become leaves; DOCTYPE is skipped. */
+/** Well-formedness-checked XML tokenizer: element text + attributes become leaves; DOCTYPE is skipped. */
 const decodeXml: Decoder = (body, sink) => {
   const s = body.trim()
   if (!s.startsWith('<')) return false
@@ -437,7 +428,7 @@ function declaredBodyFormat(mediaType: string): WireBodyFormat | null {
 
 // --- Headers --------------------------------------------------------------------------------------------------------
 
-/** Lower-cased header name -> values (multi-value arrays and case-variant duplicates merged in key order). */
+/** Lower-cased header name -> values (multi-value arrays + case-variant duplicates merged in key order). */
 export function wireHeaderValues(headers: WireHeadersLike | null | undefined): { values: Map<string, string[]>; malformed: boolean } {
   const values = new Map<string, string[]>()
   let malformed = false
@@ -479,7 +470,7 @@ function headerLeaves(headers: WireHeadersLike | null | undefined, sink: Sink): 
 
 // --- Public extraction API ------------------------------------------------------------------------------------------
 
-/** Full extraction with the decoded body format and the fail-closed `truncated` flag. */
+/** Full extraction with the body format and the fail-closed `truncated` flag. */
 export function extractWireLeafSet(input: WireLeafInput): WireLeafExtraction {
   const sink = newSink(MAX_WIRE_LEAVES)
   if (input === null || typeof input !== 'object') return { leaves: [], bodyFormat: 'none', truncated: true }
@@ -518,7 +509,7 @@ export function extractWireLeaves(input: WireLeafInput): WireLeaf[] {
 /** Values of every leaf at an exact canonical path. */
 export const wireLeafValuesAt = (leaves: readonly WireLeaf[], path: string): string[] => leaves.filter(l => l.path === path).map(l => l.value)
 
-/** Exact finite number at a canonical path: one leaf, numeric or strict-decimal string; otherwise `null` (fail closed). */
+/** Exact finite number at a path: one numeric / strict-decimal leaf, else `null` (fail closed). */
 export function wireLeafNumberAt(leaves: readonly WireLeaf[], path: string): number | null {
   const hits = leaves.filter(l => l.path === path)
   if (hits.length !== 1) return null
@@ -529,24 +520,24 @@ export function wireLeafNumberAt(leaves: readonly WireLeaf[], path: string): num
   return Number.isFinite(n) && Math.abs(n) <= Number.MAX_SAFE_INTEGER ? n : null
 }
 
-/** sha256 hex of a trimmed leaf value (the digest a host browser witness records for a value it read cross-origin). */
+/** sha256 hex of a trimmed leaf value (what a host browser witness records for a value read cross-origin). */
 export const wireLeafValueDigest = (value: string): string => createHash('sha256').update(value.trim(), 'utf8').digest('hex')
 
-// --- Plane-1 witnessed exchange views (shared by the universal impact oracles) --------------------------------------
+// --- Plane-1 witnessed exchange views (universal impact oracles) ---------------------------------------------------
 
-/** One host-recorded HTTP exchange. `hostWitness` is a symbol-branded host record: deserialized JSON can never forge it. */
+/** One host-recorded HTTP exchange (symbol-branded `hostWitness` + seal: deserialized JSON never validates). */
 export interface WitnessedWireExchange {
   readonly hostWitness: HostVerifiedExchangeWitness
-  /** Plane-1 host sequence number (monotonic issuance order). */
+  /** Plane-1 host sequence number. */
   readonly seq: number
   readonly origin: string
   readonly method: string
   /** Path + query (no origin). */
   readonly path: string
   readonly status: number | null
-  /** Host persona handle; empty or `anonymous` for the unauthenticated control. */
+  /** Host persona handle; empty / `anonymous` for the anonymous control. */
   readonly principal: string
-  /** Host-computed fingerprint of the credential binding used (empty for anonymous). */
+  /** Host fingerprint of the credential binding (empty for anonymous). */
   readonly credentialFingerprint?: string | null
   readonly requestHeaders?: WireHeadersLike | null
   readonly requestBody?: string | null
@@ -571,7 +562,7 @@ export function normalizeWireOrigin(raw: unknown): string | null {
   return u.origin.toLowerCase()
 }
 
-/** True when two origins share a host or one host is a dot-suffix subdomain of the other (same-site-ish). */
+/** Same host, or one host is a dot-suffix subdomain of the other (same-site-ish). */
 export function wireOriginsRelated(a: string, b: string): boolean {
   const ha = new URL(a).hostname, hb = new URL(b).hostname
   return ha === hb || ha.endsWith(`.${hb}`) || hb.endsWith(`.${ha}`)
@@ -583,11 +574,34 @@ export const isAnonymousExchange = (ex: WitnessedWireExchange): boolean =>
     && requestHeaderValues(ex, 'authorization').length === 0 && requestHeaderValues(ex, 'cookie').length === 0
 const cleanText = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
 
+const SEALED_DIGEST: unique symbol = Symbol('kovo.kernel.sealedWireExchangeDigest')
+const frozenHeaders = (h: WireHeadersLike | null | undefined): WireHeadersLike | null | undefined => (h === null || typeof h !== 'object' ? h
+  : Object.freeze(Object.fromEntries(Object.keys(h).map(k => [k, Array.isArray(h[k]) ? Object.freeze([...h[k]]) : h[k]]))))
+const sealDigest = (e: WitnessedWireExchange): string => createHash('sha256').update(JSON.stringify([e.hostWitness.signedExchangeId,
+  e.hostWitness.verifiedBy, e.seq, e.origin, e.method, e.path, e.status, e.principal, e.credentialFingerprint ?? null, e.requestHeaders ?? null,
+  e.requestBody ?? null, e.responseHeaders ?? null, e.responseBody ?? null])).digest('hex')
+/** Frozen plain data (no accessors / functions / exotic prototypes) down to `depth`: every later read is stable. */
+const frozenData = (v: unknown, depth: number): boolean => (v === null || typeof v !== 'object' ? typeof v !== 'function' : depth > 0
+  && Object.isFrozen(v) && Object.getPrototypeOf(v) === (Array.isArray(v) ? Array.prototype : Object.prototype)
+  && Object.values(Object.getOwnPropertyDescriptors(v)).every(d => !d.get && !d.set && frozenData(d.value, depth - 1)))
+
+/** Host seal (BH6-C23): frozen data-only copy + Symbol-keyed SHA-256 of every field; spread / mutated / JSON copies never validate. */
+export function sealWitnessedWireExchange(ex: WitnessedWireExchange): WitnessedWireExchange {
+  const copy: WitnessedWireExchange = { ...ex, requestHeaders: frozenHeaders(ex.requestHeaders), responseHeaders: frozenHeaders(ex.responseHeaders) }
+  Object.defineProperty(copy, SEALED_DIGEST, { value: sealDigest(copy) })
+  return Object.freeze(copy)
+}
+function sealError(e: WitnessedWireExchange): boolean {
+  if (!frozenData(e, 4)) return true
+  try { return (e as unknown as Record<symbol, unknown>)[SEALED_DIGEST] !== sealDigest(e) } catch { return true }
+}
+
 /** Structural validation of a witnessed exchange; returns a reason code or `null`. */
 export function witnessedExchangeError(ex: unknown, label: string): string | null {
   if (ex === null || typeof ex !== 'object') return `${label}_missing`
   const e = ex as WitnessedWireExchange
   if (!isHostVerifiedExchangeWitness(e.hostWitness)) return `${label}_not_host_witnessed`
+  if (sealError(e)) return `${label}_not_sealed`
   if (!Number.isSafeInteger(e.seq) || e.seq < 0) return `${label}_invalid_seq`
   if (normalizeWireOrigin(e.origin) === null) return `${label}_invalid_origin`
   if (typeof e.method !== 'string' || !METHOD_TOKEN_RE.test(e.method)) return `${label}_invalid_method`
@@ -597,7 +611,7 @@ export function witnessedExchangeError(ex: unknown, label: string): string | nul
   return null
 }
 
-/** Validates labelled exchanges and rejects any reuse of one host record across roles. */
+/** Validates labelled exchanges; rejects reuse of one host record across roles. */
 export function witnessedExchangesError(items: readonly (readonly [unknown, string])[]): string | null {
   const seen = new Set<string>()
   for (const [ex, label] of items) {
@@ -610,7 +624,14 @@ export function witnessedExchangesError(items: readonly (readonly [unknown, stri
   return null
 }
 
-export const exchangeSurface = (ex: WitnessedWireExchange): string => `${ex.method} ${normalizeWireOrigin(ex.origin)}${ex.path}`
+/** Method + origin + path + decoded operation key (+ body digest if non-read / multiplexed): two RPC ops on one URL never match. */
+export function exchangeSurface(ex: WitnessedWireExchange): string {
+  const headers = Object.fromEntries([...wireHeaderValues(ex.requestHeaders).values].map(([k, v]) => [k, v.join(', ')]))
+  const body = typeof ex.requestBody === 'string' ? ex.requestBody : ''
+  const op = decodeProtocolRequest({ origin: ex.origin, method: ex.method, path: ex.path, headers, ...(body ? { body } : {}) })
+  const digest = !isReadMethod(ex.method) || op.transport !== 'rest' ? createHash('sha256').update(body, 'utf8').digest('hex') : ''
+  return JSON.stringify([ex.method, normalizeWireOrigin(ex.origin), ex.path, op.operationKey, digest])
+}
 export const exchangePathname = (ex: WitnessedWireExchange): string => ex.path.split('?', 1)[0]!
 export const exchangeSucceeded = (ex: WitnessedWireExchange): boolean => isHttp2xx(ex.status)
 
@@ -620,6 +641,23 @@ export const requestHeaderValues = (ex: WitnessedWireExchange, name: string): st
 /** Response leaves of a witnessed exchange. */
 export const responseWireLeaves = (ex: WitnessedWireExchange): WireLeafExtraction =>
   extractWireLeafSet({ body: ex.responseBody ?? null, headers: ex.responseHeaders ?? null })
+
+/** Origin of the single `Location`, resolved like a browser; `null` if absent / repeated / non-http(s). */
+export function exchangeLocationOrigin(ex: WitnessedWireExchange): string | null {
+  const set = responseWireLeaves(ex), locs = wireLeafValuesAt(set.leaves, 'hdr:location')
+  if (set.truncated || locs.length !== 1 || !locs[0]!.trim()) return null
+  try {
+    const u = new URL(locs[0]!.trim(), `${normalizeWireOrigin(ex.origin)}${ex.path}`)
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u.origin.toLowerCase() : null
+  } catch { return null }
+}
+
+/** Decisive anon control: 2xx, 401 / 403, or 3xx to a same-site Location. A null / 404 / 429 / 5xx control proves nothing. */
+export function anonControlInconclusive(anon: WitnessedWireExchange): boolean {
+  if (exchangeSucceeded(anon) || isHttpAuthDenied(anon.status)) return false
+  const loc = anon.status !== null && anon.status >= 300 && anon.status <= 399 ? exchangeLocationOrigin(anon) : null
+  return loc === null || !wireOriginsRelated(loc, normalizeWireOrigin(anon.origin)!)
+}
 
 const isBodyLeaf = (l: WireLeaf): boolean => l.format !== 'hdr' && l.format !== 'cookie'
 function reflectedByRequest(ex: WitnessedWireExchange, value: string): boolean {
@@ -632,13 +670,12 @@ function reflectedByRequest(ex: WitnessedWireExchange, value: string): boolean {
 export interface PrivateWireLeafDiff { readonly reason: string | null; readonly leaves: readonly WireLeaf[] }
 
 /**
- * Victim-private body leaves of an authenticated read relative to an anonymous control on the same surface: a leaf
- * qualifies only when its path is absent from the control, its trimmed value appears in no control leaf and nowhere in
- * the control's raw body, it is not reflected from the authenticated request, and it is a non-boolean value of at least
- * `MIN_PRIVATE_LEAF_CHARS`. A truncated / oversized control extraction fails closed (absence cannot be proven).
+ * Victim-private body leaves of an authenticated read vs a decisive anonymous control on the same surface: path absent from
+ * the control, value in no control leaf / raw body, not reflected from the request, non-boolean, >= MIN_PRIVATE_LEAF_CHARS.
  */
 export function privateWireLeaves(auth: WitnessedWireExchange, anon: WitnessedWireExchange): PrivateWireLeafDiff {
-  // Presence on the authenticated side tolerates truncation (every extracted leaf is genuine); absence claims never do.
+  if (anonControlInconclusive(anon)) return { reason: 'anon_control_inconclusive', leaves: [] }
+  // Auth-side presence tolerates truncation (extracted leaves are genuine); absence claims never do.
   const authLeaves = extractWireLeaves({ body: auth.responseBody ?? null, headers: auth.responseHeaders ?? null })
   const c = responseWireLeaves(anon)
   if (c.truncated) return { reason: 'anonymous_control_leaves_truncated', leaves: [] }

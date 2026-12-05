@@ -374,6 +374,12 @@
               "content-type": "application/json"
             },
             "responseBody": "{\"error\":\"forbidden\"}"
+          },
+          "revocationWitness": {
+            "witness": "w-rev-attest",
+            "revocationEventId": "w-rev-event",
+            "revokedCredentialFingerprint": "fp-victim-tok",
+            "principal": "victim"
           }
         }
       },
@@ -453,6 +459,12 @@
               "content-type": "application/json"
             },
             "responseBody": "{\"error\":\"unauthenticated\"}"
+          },
+          "revocationWitness": {
+            "witness": "w-rev-attest",
+            "revocationEventId": "w-rev-event",
+            "revokedCredentialFingerprint": "fp-victim-tok",
+            "principal": "victim"
           }
         }
       },
