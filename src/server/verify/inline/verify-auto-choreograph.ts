@@ -5,6 +5,7 @@
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import { resolveCanonicalArm, type HostExchangeFact, type HostFactLog } from '../../host-fact-log.ts'
 import { buildEvidenceFactGraph, type HostCanaryMintRecord, type IntraTenantRolePremise, type RawFactExchangeInput } from '../../kernel/index.ts'
+import { intraTenantRoleRank } from '../../kernel/oracles/intra-tenant-rbac-helpers.ts'
 import { assessCapabilityDominance, buildCapabilityLattice } from '../../kernel/support/capability-lattice.ts'
 import { decodeProtocolRequest, decodeProtocolResponse, type DecodedRequest } from '../../protocol/operation-ir.ts'
 import { BidirectionalSlotCodec, type SlotNode, type SlotTree } from '../../protocol/slot-codec.ts'
@@ -14,10 +15,10 @@ import { isCleanEmptyQueryGet, mintHostTenancyCanary, orderByEntityFitness, walk
 import { findReusablePrivilegedControl, privilegedReplayWithConflictRetry } from './priv-control-reuse.ts'
 import { probeBoundaryOverSender, type ProbeBoundaryOverSenderResult, type ProbeBoundarySpec } from './probe-boundary-macro.ts'
 import {
-  basePathOf, ChoreographStepUnsent, decodeFact, findCrossTenantVictim, findSameTenantPeers, isAnonHandle, isNamedTenant,
-  lookupPersona, mergePathAndQuery, norm, parentPathOf, PUBLIC_TENANTS, rankOf, requestFromArm as rawArmReq,
-  requestFromFact as rawFactReq, ROLE_RANK, roleOf, sanitizeReplayHeaders as rawSanitizeHeaders, stripAntiForgeryBody,
-  tenantOf, TENANCY_CANARY_RE,
+  basePathOf, buildPersonaRoleContext, ChoreographStepUnsent, decodeFact, findCrossTenantVictim, findSameTenantPeers,
+  isAnonHandle, isNamedTenant, lookupPersona, mergePathAndQuery, norm, parentPathOf, PUBLIC_TENANTS, rankOf,
+  requestFromArm as rawArmReq, requestFromFact as rawFactReq, roleOf, sanitizeReplayHeaders as rawSanitizeHeaders,
+  stripAntiForgeryBody, tenantOf, TENANCY_CANARY_RE,
   type ChoreographRequest, type ChoreographResponse, type ChoreographSendAsPersona, type PersonaTenantContext,
 } from './choreograph-primitives.ts'
 import {
@@ -363,6 +364,7 @@ export async function choreographMissingControls(input: ChoreographMissingContro
 
   const probePersona = termFact.actor!, probeRec = lookupPersona(input.personas, probePersona)
   const probeTenant = tenantOf(probeRec) || norm(termFact.actorTenant), termDecoded = decodeFact(termFact)
+  const roleCtx = buildPersonaRoleContext(input.personas, probePersona)
   const budget = Math.max(1, Math.min(MAX_CONTROL_CHOREOGRAPHY_EXCHANGES, Math.floor(input.maxExchanges ?? MAX_CONTROL_CHOREOGRAPHY_EXCHANGES)))
   const allHostTenants = new Set<string>([...input.personas.values()].map(tenantOf).filter(isNamedTenant))
   const steps: string[] = [], witnessExchangeIds: string[] = [], mintedRecords: HostCanaryMintRecord[] = []
@@ -412,11 +414,13 @@ export async function choreographMissingControls(input: ChoreographMissingContro
   }
   /** Mutation probe bracketed by same-tenant before/after readbacks or a capability unlock (REST state readbacks carry a fresh host marker); false when no bracket opens. */
   const runReadbackBracket = async (rbActor: string, probeBase: ChoreographRequest): Promise<boolean> => {
-    const enumRole = isEnumRoleBody(probeBase), selfPath = isSelfScopedEnumPath(probeBase.path)
-    if (enumRole && selfPath) await dispatch('reset_role', probePersona, withEnumRole(probeBase, 'member')) // the probe persona may already hold the promoted role
+    const enumRole = isEnumRoleBody(probeBase, roleCtx), selfPath = isSelfScopedEnumPath(probeBase.path)
+    if (enumRole && selfPath && roleCtx.callerRole) {
+      await dispatch('reset_role', probePersona, withEnumRole(probeBase, roleCtx.callerRole)) // caller may already hold promoted role
+    }
     let opened: { readonly strategy: ReadbackStrategy; readonly actor: string } | null = null
     const strategies = planReadbackStrategies({
-      factLog: input.factLog, termFact, termDecoded, probe: probeBase, stripHeaders: TENANT_CONTEXT_HEADERS,
+      factLog: input.factLog, termFact, termDecoded, probe: probeBase, roleCtx, stripHeaders: TENANT_CONTEXT_HEADERS,
       ...(input.privilegedWitnessCandidates ? { witnessCandidates: input.privilegedWitnessCandidates } : {}),
     })
     for (const strategy of strategies) {
@@ -433,8 +437,11 @@ export async function choreographMissingControls(input: ChoreographMissingContro
       const a = await dispatch('anon_control', 'anon', anonReq); if (a) nextControlId = a.exchangeId
     }
     let probeRes = await dispatch('probe_replay', probePersona, probeReq)
-    if (probeRes && (probeRes.status === 400 || probeRes.status === 422) && !enumRole && isRoleMutationSurface(probeBase)) {
-      probeRes = await dispatch('probe_replay_enum', probePersona, probeReq = withEnumRole(probeReq, 'owner'))
+    if (
+      probeRes && (probeRes.status === 400 || probeRes.status === 422) && !enumRole && roleCtx.primaryPrivilegedRole
+      && isRoleMutationSurface(probeBase)
+    ) {
+      probeRes = await dispatch('probe_replay_enum', probePersona, probeReq = withEnumRole(probeReq, roleCtx.primaryPrivilegedRole))
     }
     if (!probeRes || probeRes.status < 200 || probeRes.status >= 300 || probeRes.denied) return true
     nextTerminalId = probeRes.exchangeId
@@ -456,8 +463,8 @@ export async function choreographMissingControls(input: ChoreographMissingContro
       reusedPrivilegedControl = true; nextOwnerId = reused.exchangeId; nextTerminalId = termFact.exchangeId; steps.push(`priv_control_reused:${reused.actor}:${reused.method}:${reused.status}`)
     } else {
       const privBase = requestFromFact(termFact, 'privileged_control', true, true) // REST enum-role control demotes instead of promoting (the probe persona must stay below the required role)
-      const privReq = termDecoded.transport === 'rest' && isEnumRoleBody(privBase) && !isSelfScopedEnumPath(privBase.path)
-        ? withEnumRole(privBase, 'member') : privBase
+      const privReq = termDecoded.transport === 'rest' && roleCtx.callerRole && isEnumRoleBody(privBase, roleCtx)
+        && !isSelfScopedEnumPath(privBase.path) ? withEnumRole(privBase, roleCtx.callerRole) : privBase
       const leg = await privilegedReplayWithConflictRetry({
         termDecoded, method: termFact.method, privReq,
         probeReq: requestFromFact(termFact, 'probe', false, false), send: (label, req) => dispatch(label, privHandle, req),
@@ -624,15 +631,16 @@ export function buildOpaqueRoleRbacClaim(params: {
 }): V11IntraTenantRbacClaim | null {
   const { factLog, ordered, termFact, operationKey, personas, ownerExchangeId, hostRolePremises } = params
   if (!termFact || isAnonHandle(termFact.actor)) return null
-  const pRec = lookupPersona(personas, termFact.actor), probeRole = norm(roleOf(pRec) ?? termFact.actorRole), probeRank = probeRole && Object.hasOwn(ROLE_RANK, probeRole) ? ROLE_RANK[probeRole]! : -1
+  const pRec = lookupPersona(personas, termFact.actor), probeRole = norm(roleOf(pRec) ?? termFact.actorRole)
+  const probeRank = intraTenantRoleRank(probeRole)
   const premise = operationKey ? hostRolePremises?.find(p => p.hostVerified === true && p.operationKey === operationKey) : undefined
-  const reqRole = norm(premise?.requiredRole), reqRank = reqRole && Object.hasOwn(ROLE_RANK, reqRole) ? ROLE_RANK[reqRole]! : -1
-  if (!((probeRole !== '' && !Object.hasOwn(ROLE_RANK, probeRole)) || (reqRole !== '' && !Object.hasOwn(ROLE_RANK, reqRole)))) return null
+  const reqRole = norm(premise?.requiredRole), reqRank = intraTenantRoleRank(reqRole)
+  if (!((probeRole !== '' && probeRank < 0) || (reqRole !== '' && reqRank < 0))) return null
   const probeTenant = norm(termFact.actorTenant) || tenantOf(pRec), termDecoded = decodeFact(termFact)
   const termBodyCanon = termDecoded.transport === 'rest' ? '' : canonicalizeFactBody(termFact.rawRequestBody)
   const tenantOfFact = (f: HostExchangeFact): string => norm(f.actorTenant) || tenantOf(f.actor ? lookupPersona(personas, f.actor) : undefined)
   const roleOfFact = (f: HostExchangeFact): string => norm(roleOf(f.actor ? lookupPersona(personas, f.actor) : undefined) ?? f.actorRole)
-  const rankOfFact = (f: HostExchangeFact): number => { const r = roleOfFact(f); return r && Object.hasOwn(ROLE_RANK, r) ? ROLE_RANK[r]! : -1 }
+  const rankOfFact = (f: HostExchangeFact): number => intraTenantRoleRank(roleOfFact(f))
   const matchesPriv = (f: HostExchangeFact): boolean => {
     if (f.exchangeId === termFact.exchangeId || f.seq >= termFact.seq || isAnonHandle(f.actor) || norm(f.actor) === norm(termFact.actor) || tenantOfFact(f) !== probeTenant) return false
     if ((f.status ?? 0) < 200 || (f.status ?? 0) >= 300 || !sameFactPathAndQuery(f, termFact)) return false

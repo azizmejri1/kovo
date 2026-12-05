@@ -5,6 +5,7 @@
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
 import type { HostCanaryMintRecord } from '../../kernel/index.ts'
+import { intraTenantRoleRank } from '../../kernel/oracles/intra-tenant-rbac-helpers.ts'
 import { classifyPersonaMetadata } from '../../persona-privilege.ts'
 import { decodeProtocolRequest, type DecodedRequest } from '../../protocol/operation-ir.ts'
 import type { ExperimentArm, ExperimentArmRole } from '../adjudicator/transcript-adjudicator.ts'
@@ -44,23 +45,11 @@ export interface PersonaTenantContext {
   readonly byKind: ReadonlyMap<string, string>
   readonly allIds: readonly string[]
 }
-/** Role rank table in priority order (ties keep their listed order when resolving role-label tokens). */
-export const ROLE_RANK: Readonly<Record<string, number>> = Object.freeze({
-  superadmin: 5,
-  owner: 4,
-  admin: 3,
-  billing: 2,
-  manager: 2,
-  editor: 2,
-  member: 1,
-  user: 1,
-  viewer: 0,
-  readonly: 0,
-  guest: 0,
-})
-const ROLE_ORDER: readonly string[] = Object.keys(ROLE_RANK).sort(
-  (a, b) => ROLE_RANK[b]! - ROLE_RANK[a]!,
-) // stable: highest rank first
+export interface PersonaRoleContext {
+  readonly privilegedRoles: ReadonlySet<string>
+  readonly primaryPrivilegedRole: string | null
+  readonly callerRole: string | null
+}
 export const PUBLIC_TENANTS: ReadonlySet<string> = new Set([
   '',
   'anon',
@@ -84,7 +73,6 @@ export const ANTI_FORGERY_BODY_KEYS: ReadonlySet<string> = new Set([
   'antiforgerytoken',
 ])
 export const TENANCY_CANARY_RE = /^(?:kovo_tc_|kovo_canary_)[A-Za-z0-9_-]{22,128}$/
-const TOKEN_BOUNDARY_RE = /[^a-z0-9]+/
 export const HOST_MARKER_GLOBAL_RE = /\b(?:kovo_rb_|kovo_tc_)[A-Za-z0-9_-]{16,128}\b/g
 
 export const norm = (s: string | null | undefined): string =>
@@ -128,20 +116,14 @@ export function tenantOf(p: ResolvedPersona | undefined): string {
 export function roleInfoOf(p: ResolvedPersona | undefined): { role: string | null; rank: number } {
   if (!p) return { role: null, rank: -1 }
   const priv = norm(p.privilege)
-  if (priv)
-    return Object.hasOwn(ROLE_RANK, priv)
-      ? { role: priv, rank: ROLE_RANK[priv]! }
-      : { role: priv, rank: -1 }
-  const labelTokens = new Set(norm(p.roleLabel).split(TOKEN_BOUNDARY_RE).filter(Boolean))
-  for (const r of ROLE_ORDER) if (labelTokens.has(r)) return { role: r, rank: ROLE_RANK[r]! }
+  if (priv) return { role: priv, rank: intraTenantRoleRank(priv) }
   const cls = classifyPersonaMetadata({
     handle: p.handle,
     roleLabel: p.roleLabel,
     privilege: p.privilege,
     tenantRef: p.tenantRef,
   })
-  if (cls.elevated) return { role: cls.rank >= 5 ? 'owner' : 'admin', rank: cls.rank >= 5 ? 4 : 3 }
-  return cls.tier === 'low' ? { role: 'viewer', rank: 0 } : { role: null, rank: -1 }
+  return { role: null, rank: cls.rank }
 }
 export const rankOf = (p: ResolvedPersona | undefined): number => roleInfoOf(p).rank
 export const roleOf = (p: ResolvedPersona | undefined): string | null => roleInfoOf(p).role
@@ -373,4 +355,31 @@ export function findCrossTenantVictim(
     }
   }
   return cands.sort((a, b) => rankOf(b) - rankOf(a))[0] ?? null
+}
+
+/** Derive higher-privilege peer roles vs the caller's own role directly from the live `personas` map (zero wordlist). */
+export function buildPersonaRoleContext(
+  personas: ReadonlyMap<string, ResolvedPersona>,
+  probePersona: string,
+): PersonaRoleContext {
+  const probeRec = lookupPersona(personas, probePersona)
+  const callerRole = roleOf(probeRec)
+  const callerRank = rankOf(probeRec)
+  const privilegedRoles = new Set<string>()
+  let primaryPrivilegedRole: string | null = null
+  for (const peer of findSameTenantPeers(personas, probePersona)) {
+    const peerRank = rankOf(peer)
+    if (callerRank >= 0 && peerRank >= 0 && peerRank <= callerRank) continue
+    const peerRole = roleOf(peer)
+    if (peerRole && peerRole !== callerRole) {
+      privilegedRoles.add(peerRole)
+      if (!primaryPrivilegedRole) primaryPrivilegedRole = peerRole
+    }
+    const label = norm(peer.roleLabel)
+    if (label && !/\s/.test(label) && label !== callerRole) {
+      privilegedRoles.add(label)
+      if (!primaryPrivilegedRole) primaryPrivilegedRole = label
+    }
+  }
+  return { privilegedRoles, primaryPrivilegedRole, callerRole }
 }

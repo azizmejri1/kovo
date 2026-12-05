@@ -16,9 +16,9 @@ import {
   norm,
   parentPathOf,
   requestFromFact,
-  ROLE_RANK,
   sanitizeReplayHeaders,
   type ChoreographRequest,
+  type PersonaRoleContext,
 } from './choreograph-primitives.ts'
 
 /** Trailing REST action verbs: the readable resource is the parent collection, not the action leaf. */
@@ -262,9 +262,10 @@ const roleLeaves = (req: ChoreographRequest) =>
           ROLE_KEY_RE.test(l.name),
       )
 
-/** The mutation body sets a role slot to a privileged enum value (rank >= 2 in `ROLE_RANK`). */
-export function isEnumRoleBody(req: ChoreographRequest): boolean {
-  return roleLeaves(req).some(l => (ROLE_RANK[norm(String(l.value))] ?? -1) >= 2)
+/** True when a mutable body role slot carries a higher-privilege peer's actual role/privilege string (zero wordlist). */
+export function isEnumRoleBody(req: ChoreographRequest, roleCtx: PersonaRoleContext): boolean {
+  if (roleCtx.privilegedRoles.size === 0) return false
+  return roleLeaves(req).some(l => roleCtx.privilegedRoles.has(norm(String(l.value))))
 }
 
 /** Role mutation surface: a role slot in the body or a trailing `/role` / `/promote` path leaf. */
@@ -352,15 +353,17 @@ export function planReadbackStrategies(params: {
   readonly termFact: HostExchangeFact
   readonly termDecoded: DecodedRequest
   readonly probe: ChoreographRequest
+  readonly roleCtx: PersonaRoleContext
   readonly witnessCandidates?: readonly ExperimentArm[]
   readonly stripHeaders?: ReadonlySet<string>
 }): ReadbackStrategy[] {
-  const { factLog, termFact, termDecoded, probe, stripHeaders } = params,
+  const { factLog, termFact, termDecoded, probe, roleCtx, stripHeaders } = params,
     out: ReadbackStrategy[] = []
-  const enumRole = isEnumRoleBody(probe),
+  const enumRole = isEnumRoleBody(probe, roleCtx),
     roleOp = isRoleMutationSurface(probe),
-    selfRead = enumRole || (roleOp && isSelfScopedEnumPath(probe.path))
-  const plan = resolveMutationReadbackPlan(factLog, termFact, termDecoded, stripHeaders),
+    selfRead = enumRole || (roleOp && isSelfScopedEnumPath(probe.path)),
+    readbackStrip = selfRead ? undefined : stripHeaders
+  const plan = resolveMutationReadbackPlan(factLog, termFact, termDecoded, readbackStrip),
     actor = selfRead ? 'probe' : 'readback'
   if (plan) {
     out.push({
