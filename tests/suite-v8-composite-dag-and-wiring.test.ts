@@ -20,7 +20,6 @@ import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { type Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { type CompositeProofReceipt, type HostSignedTranscript, type HostTranscriptEntry, sha256Hex, signHostRecord, singleReceiptToComposite, verifyCompositeReceipt } from '../src/server/composite-receipt.ts'
 import { evaluateV8OracleFamily } from '../src/server/oracle-invariants.ts'
-import { ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE, type AssignmentBriefMultiHopContract, buildAssignmentBriefPacket } from '../src/server/orchestration/assignments/assignment-brief.ts'
 import { buildProofReceipt, verifyReceipt } from '../src/server/proof-receipt.ts'
 import { type CompositeReceiptExportInput, exportRunReceiptBundle, verifyProofReceiptBundle } from '../src/server/receipt-export.ts'
 import { exportReportMarkdown, formatCompositeChainMarkdown } from '../src/server/report-export.ts'
@@ -765,8 +764,7 @@ describe('v8-contamination', async () => {
 
 describe('v8-d3-h3-fix', async () => {
   /**
-   * Regression suite for Queue #22 blockers (Blocker 1: partial-hop decoy FP closure;
-   * Blocker 2: H2->H3+ crypto & async SDK helper discoverability).
+   * Regression suite for Queue #22 blockers (Blocker 1: partial-hop decoy FP closure).
    */
 
   // R3-16: binds the sealed default TerminalOracleRegistry as the composite oracle evaluator (no unsanitized fallback).
@@ -1098,56 +1096,6 @@ describe('v8-d3-h3-fix', async () => {
       const pass = verifyCompositeReceipt(buildChain({ vulnClass, ...familyEvidence[vulnClass] }), transcript, { attackerPersonas: ['dual_attacker'], signingKey: SIGNING_KEY })
       assert.equal(pass.confirmed, true, `True victim data download must pass for ${vulnClass}: ${pass.reason}`)
     }
-  })
-
-  // ============================================================================
-  // 4. Blocker 2: H2->H3+ crypto & async SDK helper discoverability & caps
-  // ============================================================================
-
-  test('assignment-brief surfaces exact 1-line ctx.hmac_sign/ctx.jwt_sign/ctx.await_async patterns and continueChainRule within 4 KB cap', () => {
-    // Webhook + HMAC + JWT chain brief
-    const cryptoPacket = buildAssignmentBriefPacket({
-      missionKind: 'multihop_chain',
-      origin: 'https://api.example.test',
-      routes: [
-        { method: 'GET', path: '/api/runtime/signing-config', riskScore: 85 },
-        { method: 'POST', path: '/api/webhooks/settlement', params: ['signature', 'payload'], riskScore: 95 },
-      ],
-      personas: [{ handle: 'member_b', role: 'member (org_b)' }],
-      hopCheckpoint: {
-        branchKey: 'branch-webhook-hmac',
-        depth: 1,
-        verifiedHops: [{ hop: 1, receiptId: 'h1', capId: 'cap:hop_1:signing_key', surface: 'http', actor: 'member_b' }],
-        capabilityHandles: ['cap:hop_1:signing_key'],
-        nextGoal: { endpoint: 'POST /api/webhooks/settlement', surface: 'webhook', goal: 'Sign settlement webhook payload with HMAC and forge scoped JWT.' },
-        doNotRediscover: true,
-      },
-    })
-    assert.ok(cryptoPacket.bytes <= ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE)
-    const cryptoParsed = JSON.parse(cryptoPacket.text) as { multiHopProofContract?: AssignmentBriefMultiHopContract }
-    assert.ok(cryptoParsed.multiHopProofContract)
-    assert.match(cryptoParsed.multiHopProofContract.continueChainRule, /ctx\.seal_capability.*terminalHopId/i)
-    assert.equal(cryptoPacket.text.includes('fast_lab'), false, 'brief must not hardcode profile: "fast_lab"')
-
-    // Async export / PDF worker chain brief (uncompacted full contract includes optionalHelpers without fast_lab)
-    const asyncPacket = buildAssignmentBriefPacket({
-      missionKind: 'chain_step_2',
-      origin: 'https://api.example.test',
-      routes: [
-        { method: 'POST', path: '/api/exports/pdf', params: ['templateUrl'], riskScore: 90 },
-        { method: 'GET', path: '/api/jobs/:id', riskScore: 80 },
-      ],
-      personas: [{ handle: 'member_b', role: 'member (org_b)' }],
-    })
-    assert.ok(asyncPacket.bytes <= ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE)
-    const asyncParsed = JSON.parse(asyncPacket.text) as { multiHopProofContract?: AssignmentBriefMultiHopContract }
-    const asyncHelpers = asyncParsed.multiHopProofContract?.optionalHelpers ?? ''
-    assert.ok(asyncHelpers.includes('ctx.hmac_sign({ secretHandle'), `missing hmac_sign helper note: ${asyncHelpers}`)
-    assert.ok(asyncHelpers.includes('ctx.jwt_sign({ secretHandle'), `missing jwt_sign helper note: ${asyncHelpers}`)
-    assert.ok(asyncHelpers.includes('ctx.await_async({ pollRequest'), `missing await_async helper note: ${asyncHelpers}`)
-    assert.ok(asyncHelpers.includes('triggerExchangeId'), `missing triggerExchangeId in await_async note: ${asyncHelpers}`)
-    assert.ok(asyncHelpers.includes('correlationId'), `missing correlationId in await_async note: ${asyncHelpers}`)
-    assert.equal(asyncHelpers.includes('fast_lab'), false, 'optionalHelpers must not hardcode profile: "fast_lab"')
   })
 
   // ============================================================================

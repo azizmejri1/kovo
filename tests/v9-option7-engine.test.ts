@@ -33,13 +33,11 @@ import { analyzeRepoAuthXRay } from '../src/server/engine/auth-xray.ts'
 import { attachRawCapture } from '../src/server/engine/option7-coordinator.ts'
 import { hasDuplicateJsonKey, matchHostExchangeIds } from '../src/server/engine/option7-helpers.ts'
 import { extractAuthXRayCodeSlices } from '../src/server/engine/source-tools.ts'
-import { ContextForkManager, EvidenceBus, correlateServiceOrigins, executeGrepSource, executeReadSource, hashContextPrefix, planWhiteBoxHypothesesDetailed, runOption7V9Engine, type WhiteBoxPlanInput } from '../src/server/engine/index.ts'
+import { ContextForkManager, EvidenceBus, correlateServiceOrigins, executeGrepSource, executeReadSource, hashContextPrefix, runOption7V9Engine } from '../src/server/engine/index.ts'
 import { triageCrownJewelAssets } from './helpers/triage-wave.ts'
-
-// Hypotheses-only view over the single planner entry point (the thin wrapper export was retired in WB-4).
-const planWhiteBoxHypotheses = async (input: WhiteBoxPlanInput) => [...(await planWhiteBoxHypothesesDetailed(input)).hypotheses]
 import type { ContextMessage, EngineHttpRequest, EngineHttpResponse, InvestigatorAction, Option7HttpTransport, Option7Verifier } from '../src/server/engine/index.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
+import type { CodeAuditHypothesis } from '../src/server/engine/asset-triage.ts'
 import { createMockResponsesServer } from './sim/mock-provider.ts'
 import type { MockReply, MockRequestContext } from './sim/mock-provider.ts'
 import { withEnv } from './helpers/with-env.ts'
@@ -1379,70 +1377,25 @@ test('15: V9-B7 white-box hypothesis Wave-1 triage & prompt view, duplicate 200 
   assert.ok(anonHint.includes('member_a') && anonHint.includes('member_b') && anonHint.includes('dual_member'), `expected write-capable personas in 401 retryHint, got: ${anonHint}`)
 })
 
-test('16: V9-B8 planWhiteBoxHypotheses packs jailed source (skipping tests/node_modules), parses fenced JSON, fails closed on malformed JSON, and cross-asset 200 GET cache dedups across assets + invalidates on 2xx POST', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'kovo-v9-b8-wb-plan-'))
-  const repoDir = join(root, 'repo')
-  const outsideFile = join(root, 'outside-secret.ts')
-  try {
-    mkdirSync(join(repoDir, 'services', 'api'), { recursive: true })
-    mkdirSync(join(repoDir, 'tests'), { recursive: true })
-    mkdirSync(join(repoDir, 'node_modules', 'pkg'), { recursive: true })
-    writeFileSync(outsideFile, 'export const OUTSIDE_CANARY_B8 = "do_not_pack"\n', 'utf8')
-    writeFileSync(join(repoDir, 'services', 'api', 'exports.ts'), 'export function getExport(req: any) { return req.params.id }\nexport function createExport(req: any) { return req.body }\n', 'utf8')
-    writeFileSync(join(repoDir, 'tests', 'exports.test.ts'), 'export const TEST_ONLY_CANARY = "skip_me"\n', 'utf8')
-    writeFileSync(join(repoDir, 'node_modules', 'pkg', 'index.js'), 'module.exports = "NODE_MODULES_CANARY"\n', 'utf8')
-    writeFileSync(join(repoDir, 'package-lock.json'), '{"name":"lockfile-skip"}\n', 'utf8')
-    symlinkSync(outsideFile, join(repoDir, 'services', 'api', 'escape.ts'))
-
-    const origin = 'http://127.0.0.1:42081'
-    let seenUserPrompt = ''
-    let seenToolNames: readonly string[] = []
-    const planStatsHolder: { current: { filesPacked: number; sourceChars: number; hypothesesCount: number; elapsedMs: number } | null } = { current: null }
-
-    const fencedPayload = [
-      '```json',
-      JSON.stringify([
-        {
-          title: 'Cross-tenant export download omits org ownership check',
-          assetKey: 'documents_storage',
-          priority: 96,
-          routes: ['GET /v1/exports/:id', 'POST /v1/exports'],
-          steps: [`1. as dual_member call POST ${origin}/v1/exports`, `2. as dual_member call GET ${origin}/v1/exports/exp_org_a`],
-          invariant: 'tenant_isolation',
-          sourceFiles: ['services/api/exports.ts:1'],
-        },
-      ]),
-      '```',
-    ].join('\n')
-
-    const hypotheses = await planWhiteBoxHypotheses({
-      repoDir,
-      authXRay: null,
-      allowedOrigins: [origin],
-      allowedPersonas: ['anon', 'member_a', 'dual_member'],
-      onStats: s => { planStatsHolder.current = s },
-      turnDriver: async req => {
-        seenToolNames = req.toolNames
-        seenUserPrompt = req.messages.find(m => m.role === 'user')?.content ?? ''
-        return [{ tool: 'complete', summary: fencedPayload }]
-      },
-    })
-
-    assert.deepEqual(seenToolNames, ['submit_whitebox_hypotheses'], 'V9-C1 planner must expose exactly the structured submit_whitebox_hypotheses tool (fenced JSON text stays a parse fallback)')
-    assert.ok(seenUserPrompt.includes('services/api/exports.ts'), 'planner must pack application source files')
-    assert.ok(!seenUserPrompt.includes('TEST_ONLY_CANARY'), 'planner must skip tests/ files')
-    assert.ok(!seenUserPrompt.includes('NODE_MODULES_CANARY'), 'planner must skip node_modules/ files')
-    assert.ok(!seenUserPrompt.includes('OUTSIDE_CANARY_B8'), 'planner must never follow escaping symlinks')
-    assert.ok(!seenUserPrompt.includes('lockfile-skip'), 'planner must skip lockfiles')
-    const planStats = planStatsHolder.current
-    assert.ok(planStats !== null && planStats.filesPacked === 1 && planStats.sourceChars > 0 && planStats.hypothesesCount === 1,
-      `expected structured plan stats, got: ${JSON.stringify(planStats)}`)
-    assert.equal(hypotheses.length, 1, 'expected 1 normalized hypothesis from fenced JSON')
-    assert.equal(hypotheses[0]?.routeOrAction, 'GET /v1/exports/:id')
-    assert.equal(hypotheses[0]?.file, 'services/api/exports.ts')
-    assert.equal(hypotheses[0]?.line, 1)
-    assert.equal(hypotheses[0]?.origin, origin)
-
+test('16: V9-B8 white-box hypothesis Wave-1 triage elevation and cross-asset 200 GET cache dedups across assets + invalidates on 2xx POST', async () => {
+  const origin = 'http://127.0.0.1:42081'
+  // Seeded code-audit hypothesis (the shape the white-box pre-pass hands the engine via codeAuditHypotheses).
+  const hypotheses: CodeAuditHypothesis[] = [{
+    id: 'wb_seed_exports_1',
+    origin,
+    method: 'GET',
+    pathTemplate: '/v1/exports/:id',
+    routeOrAction: 'GET /v1/exports/:id',
+    file: 'services/api/exports.ts',
+    line: 1,
+    sinkKind: 'upload_storage',
+    assetKey: 'documents_storage',
+    category: 'documents_storage',
+    priority: 96,
+    summary: 'Cross-tenant export download omits org ownership check',
+    detail: 'Cross-tenant export download omits org ownership check — [tenant_isolation] — Routes: GET /v1/exports/:id',
+  }]
+  {
     // Wave-1 triage compatibility
     const principals: GridPrincipal[] = [
       { id: 'member_a', tenantId: 'org_a', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false },
@@ -1455,16 +1408,6 @@ test('16: V9-B8 planWhiteBoxHypotheses packs jailed source (skipping tests/node_
     ]
     const triaged = triageCrownJewelAssets({ routes, principals, codeAuditHypotheses: hypotheses, maxAssets: 6 })
     assert.equal(triaged[0]?.category, 'documents_storage', 'planned hypothesis must elevate matching asset to Wave 1')
-
-    // Malformed JSON fails closed to [] without throwing
-    const malformed = await planWhiteBoxHypotheses({
-      repoDir,
-      authXRay: null,
-      allowedOrigins: [origin],
-      allowedPersonas: ['member_a'],
-      turnDriver: async () => [{ tool: 'complete', summary: 'not valid json {{{ broken' }],
-    })
-    assert.deepEqual(malformed, [], 'malformed JSON output must fail closed to []')
 
     // Cross-asset 200 GET dedup + 2xx POST invalidation
     const wireLog: Array<{ method: string; path: string; principalId?: string }> = []
@@ -1513,8 +1456,6 @@ test('16: V9-B8 planWhiteBoxHypotheses packs jailed source (skipping tests/node_
     const allAsset2Outs = [...toolOutsByAsset.values()].flat()
     const crossAssetHit = allAsset2Outs.find(o => o.cachedDuplicateGet === true && o.wireSent === false && o.durationMs === 0)
     assert.ok(crossAssetHit, 'Asset 2 repeated GET /keys must short-circuit cross-asset at 0ms with cachedDuplicateGet: true')
-  } finally {
-    rmSync(root, { recursive: true, force: true })
   }
 })
 
@@ -1695,64 +1636,6 @@ test('17: V9-B9 end-to-end 4xx/5xx diagnostic capability extraction -> cap:capN 
     `expected derived_crypto_binding edge hop_2 -> hop_3, got: ${JSON.stringify(draft.causalEdges)}`)
   assert.equal(draft.control.source, 'observed')
   assert.equal(draft.control.observedStatus, 401)
-})
-
-test('18: V9-B9 planWhiteBoxHypotheses packs >=11 multi-service files under 120k char budget with Service-to-Origin Mapping and all personas', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'kovo-v9-b9-120k-wb-'))
-  try {
-    const services = ['api', 'idp', 'edge', 'worker', 'vault', 'orders', 'billing', 'exports', 'webhooks', 'templates', 'gateway', 'ledger']
-    for (let i = 0; i < services.length; i += 1) {
-      const svc = services[i]!
-      mkdirSync(join(root, 'services', svc), { recursive: true })
-      const filler = Array.from({ length: 70 }, (_, ln) => `export const ${svc}_line_${ln} = "${svc}_handler_payload_${'x'.repeat(30)}"`).join('\n')
-      writeFileSync(join(root, 'services', svc, 'routes.ts'), `// service:${svc}\napp.post("/v1/${svc}/action", (req, res) => res.json({ ok: true }))\n${filler}\n`, 'utf8')
-    }
-    const apiOrigin = 'http://127.0.0.1:43001'
-    const idpOrigin = 'http://127.0.0.1:43002'
-    const edgeOrigin = 'http://127.0.0.1:43003'
-    const personas = ['anon', 'member_a', 'member_b', 'dual_member', 'revoked_or_demoted']
-    let seenUserPrompt = ''
-    const statsHolder: { current: { filesPacked: number; sourceChars: number; hypothesesCount: number; elapsedMs: number } | null } = { current: null }
-
-    const hypotheses = await planWhiteBoxHypotheses({
-      repoDir: root,
-      allowedOrigins: [apiOrigin, idpOrigin, edgeOrigin],
-      allowedPersonas: personas,
-      serviceOriginMap: { 'service:api': [apiOrigin], 'service:idp': [idpOrigin], 'service:edge': [edgeOrigin] },
-      onStats: s => { statsHolder.current = s },
-      turnDriver: async req => {
-        seenUserPrompt = req.messages.find(m => m.role === 'user')?.content ?? ''
-        return [{
-          tool: 'complete',
-          summary: JSON.stringify([{
-            title: 'IDP token confusion across edge and api',
-            assetKey: 'identity_access',
-            priority: 95,
-            routes: ['POST /v1/idp/action'],
-            steps: [`1. as revoked_or_demoted call POST ${idpOrigin}/v1/idp/action`],
-            invariant: 'credential_revocation',
-            sourceFiles: ['services/idp/routes.ts:2'],
-          }]),
-        }]
-      },
-    })
-
-    const stats = statsHolder.current
-    assert.ok(stats !== null && stats.filesPacked >= 11, `expected >= 11 files packed under 120k budget, got: ${JSON.stringify(stats)}`)
-    assert.ok(stats.sourceChars > 32_000 && stats.sourceChars <= 120_000, `expected sourceChars > 32k and <= 120k, got: ${stats.sourceChars}`)
-    for (const svc of ['api', 'idp', 'edge', 'orders', 'vault', 'worker']) {
-      assert.ok(seenUserPrompt.includes(`services/${svc}/routes.ts`), `expected ${svc} source file packed in prompt`)
-    }
-    assert.ok(seenUserPrompt.includes('## Service-to-Origin Mapping'), 'expected Service-to-Origin Mapping section in planner prompt')
-    assert.ok(seenUserPrompt.includes(`service:idp -> ${idpOrigin}`) && seenUserPrompt.includes(`service:edge -> ${edgeOrigin}`), 'expected mapped live origins in prompt')
-    for (const persona of personas) {
-      assert.ok(seenUserPrompt.includes(persona), `expected persona ${persona} in planner prompt`)
-    }
-    assert.equal(hypotheses.length, 1)
-    assert.equal(hypotheses[0]?.origin, idpOrigin)
-  } finally {
-    rmSync(root, { recursive: true, force: true })
-  }
 })
 
 test('19: V9-B10 asyncNextStepHint suppresses 202/signedUrl verifyHint, query strips tool/callId metadata, duplicate-key detector & slug path hygiene work', async () => {

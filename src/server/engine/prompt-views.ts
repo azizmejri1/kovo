@@ -25,7 +25,7 @@ import type { AuthXRayCodeSlice } from './source-tools.ts'
 import type { WireExemplar, WireTemplateCatalog } from './wire-template-catalog.ts'
 import { MAX_SOURCE_CALLS_PER_ASSET } from './source-call-budgets.ts'
 import { repoBashPromptRule } from './repo-bash.ts'
-import type { CodeGuidedHypothesis, VerificationHint } from './whitebox-app-auditor.ts'
+import type { CodeGuidedHypothesis, VerificationHint } from './whitebox-dossiers.ts'
 import { compareDossiersDeterministicFirst, isDeterministicDossier } from './whitebox-hypothesis-selection.ts'
 import { entityFitness, entityTokensOfPath } from '../verify/inline/live-tenancy-baseline-helpers.ts'
 

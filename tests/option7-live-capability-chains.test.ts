@@ -8,7 +8,7 @@
  */
 import assert from 'node:assert/strict'
 import { createHmac, randomUUID } from 'node:crypto'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -26,8 +26,7 @@ import {
   saveModelProfile,
 } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
-import { runOption7V9Engine, type WhiteBoxPlanStats } from '../src/server/engine/index.ts'
-import { DEFAULT_WB_PLAN_CONCURRENCY } from '../src/server/engine/whitebox-planner.ts'
+import { runOption7V9Engine } from '../src/server/engine/index.ts'
 
 import { compileCausalReplayDraft } from '../src/server/engine/causal-autocompiler.ts'
 import { createV9TurnDriver, resolveV9TurnTimeouts } from '../src/server/engine/live-turn-driver.ts'
@@ -58,7 +57,6 @@ import {
   waitForRunTerminal,
   listEventKinds,
   lastToolResultJson,
-  planWhiteBoxHypotheses,
 } from './helpers/option7-live-harness.ts'
 
 test('17: V9-B10 live PayGrid PG-C4 state_conservation (GET balance -> duplicateKeyEntries POST order -> PATCH rebind -> race_burst settle-race -> verify_chain) executes with baseline+final readbacks and zero script_failed', async () => {
@@ -1001,9 +999,8 @@ test('19: V9-B12 live PayGrid consumed-entity replay (directory -> invites/resol
   }
 })
 
-test('20: V9-B13/B14/C1 parallel <=28K wb_plan chunk stalls fail over fast (35s/75s) and trip the primary circuit, whitebox-planner preserves <=120K untruncated & compacts >120K, and temporal_revocation matcher extracts revocation+control', async () => {
+test('20: V9-B13/B14 wb_plan turn stalls fail over fast (35s/75s) and trip the primary circuit, and temporal_revocation matcher extracts revocation+control', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b13-wb-isolation-'))
-  const repoDir = join(dataDir, 'repo')
   const restoreEnv = applyEnv({
     KOVO_DATA_DIR: dataDir,
     KOVO_ALLOW_LOCAL_LAB: '1',
@@ -1011,7 +1008,7 @@ test('20: V9-B13/B14/C1 parallel <=28K wb_plan chunk stalls fail over fast (35s/
     KOVO_OFFLINE: undefined,
     KOVO_NETWORK_FIXTURE: undefined,
   })
-  // Primary stalls on EVERY white-box planner chunk (requests carrying the submit_whitebox_hypotheses schema)
+  // Primary stalls on EVERY white-box planner turn (requests carrying the submit_whitebox_hypotheses schema)
   // but stays healthy for normal exploration turns.
   let primaryPlannerCalls = 0
   let primaryNormalCalls = 0
@@ -1213,118 +1210,44 @@ test('20: V9-B13/B14/C1 parallel <=28K wb_plan chunk stalls fail over fast (35s/
       assertRunLimit: () => undefined,
     })
 
-    // 2) V9-B14: Pack ~75KB repo UNTRUNCATED under restored 120K default budget (zero stripping under 120K),
-    // and verify compaction triggers only when raw source exceeds 120,000 chars.
-    mkdirSync(join(repoDir, 'services', 'api'), { recursive: true })
-    mkdirSync(join(repoDir, 'services', 'idp'), { recursive: true })
-    const bigComments = Array.from(
-      { length: 120 },
-      (_, i) => `// boilerplate comment line ${i} ${'z'.repeat(60)}`,
-    ).join('\n')
-    const bigTypes = `export interface GiantUnusedDto {\n${Array.from({ length: 100 }, (_, i) => `  field_${i}: string`).join('\n')}\n}\n`
-    for (let f = 0; f < 6; f += 1) {
-      writeFileSync(
-        join(repoDir, 'services', 'api', `routes_${f}.ts`),
-        `${bigComments}\n${bigTypes}\napp.post('/api/v1/payouts/:id/approve_${f}', (req, res) => res.json({ ok: true }))\n`,
-        'utf8',
-      )
-    }
-    writeFileSync(
-      join(repoDir, 'services', 'idp', 'auth.ts'),
-      `${bigComments}\napp.post('/api/v1/sessions/revoke', (req, res) => res.json({ revoked: true }))\n`,
-      'utf8',
-    )
-
-    const statsBox: { current: WhiteBoxPlanStats | null } = { current: null }
-    const planned = await planWhiteBoxHypotheses({
-      repoDir,
-      allowedOrigins: ['http://127.0.0.1:49991'],
-      allowedPersonas: ['member_a'],
-      onStats: s => {
-        statsBox.current = s
+    // 2) A one-shot white-box hypotheses turn (submit_whitebox_hypotheses schema) stalls on primary, fails over
+    // fast to backup, and the stall trips the shared primary circuit.
+    const plannerActions = await driver({
+      asset: {
+        assetId: 'asset_whitebox_planner',
+        category: 'whitebox_planner',
+        title: 'White-box multi-step verification planner',
+        origins: ['http://127.0.0.1:49991'],
+        routes: [],
+        principals: [],
+        invariants: [],
+        crossServiceSecretFlows: [],
+        asymmetryCount: 0,
+        score: 0,
       },
-      turnDriver: driver,
+      branchId: 'wb_plan_root',
+      turn: 0,
+      toolNames: ['submit_whitebox_hypotheses'],
+      messages: [
+        { role: 'system', content: 'Return white-box hypotheses as JSON.' },
+        { role: 'user', content: 'Plan hypotheses.' },
+      ],
     })
-    const wbStats = statsBox.current as WhiteBoxPlanStats | null
+    const plannerText = plannerActions.find(a => a.tool === 'complete') as
+      | { summary?: unknown }
+      | undefined
     assert.ok(
-      wbStats !== null && wbStats.sourceChars > 56_000 && wbStats.sourceChars <= 120_000,
-      `expected untruncated 56K..120K whitebox packing under restored 120K budget, got: ${JSON.stringify(wbStats)}`,
-    )
-    // V9-C1: the ~75KB repo is split into parallel <=28K planner chunks; the in-flight primary attempts stall and
-    // fail over, the stall trips the shared primary circuit, and backup completes ALL chunks.
-    const chunksTotal = wbStats?.chunksTotal ?? 0
-    assert.ok(
-      chunksTotal >= 2,
-      `expected >=2 parallel <=28K planner chunks for a ~75KB repo, got: ${chunksTotal}`,
-    )
-    for (const cr of wbStats?.chunkResults ?? []) {
-      assert.ok(
-        cr.sourceChars <= 28_000,
-        `planner chunk ${cr.chunkIndex} must stay <=28K chars, got ${cr.sourceChars}`,
-      )
-    }
-    assert.equal(
-      wbStats?.chunkResults?.length,
-      chunksTotal,
-      'every planner chunk must report a chunkResult',
+      typeof plannerText?.summary === 'string' &&
+        plannerText.summary.includes('Backup planned route check'),
+      `backup must complete the stalled planner turn, got: ${JSON.stringify(plannerActions)}`,
     )
     assert.equal(
-      wbStats?.chunksSucceeded,
-      chunksTotal,
-      `backup must complete every stalled planner chunk, got: ${JSON.stringify(wbStats?.chunkResults?.map(c => c.status))}`,
+      primaryPlannerCalls,
+      1,
+      'the stalled planner turn hits primary exactly once before failing over',
     )
-    assert.equal(wbStats?.parseFailures, 0)
-    assert.equal(planned.length, 1, 'identical backup hypotheses across chunks must dedupe to one')
-    assert.ok(
-      primaryPlannerCalls >= 1 &&
-        primaryPlannerCalls <= Math.min(chunksTotal, DEFAULT_WB_PLAN_CONCURRENCY),
-      `only chunks already in flight before the stall trip may hit primary, got ${primaryPlannerCalls}/${chunksTotal}`,
-    )
-    assert.equal(
-      backupCalls,
-      chunksTotal,
-      'backup should serve every wb_plan chunk (failover or tripped-circuit routing)',
-    )
+    assert.equal(backupCalls, 1, 'backup serves the stalled planner turn')
     assert.equal(primaryNormalCalls, 0, 'no normal exploration turn has run yet')
-
-    // Adding enough extra boilerplate to push raw source >120K triggers compaction and stays <=120,000 chars.
-    for (let f = 6; f < 14; f += 1) {
-      writeFileSync(
-        join(repoDir, 'services', 'api', `extra_${f}.ts`),
-        `${bigComments}\n${bigTypes}\napp.get('/api/v1/extra/${f}', (req, res) => res.json({ ok: true }))\n`,
-        'utf8',
-      )
-    }
-    const compactStatsBox: {
-      current: { filesPacked: number; sourceChars: number; hypothesesCount: number } | null
-    } = { current: null }
-    let compactPrompt = ''
-    await planWhiteBoxHypotheses({
-      repoDir,
-      allowedOrigins: ['http://127.0.0.1:49991'],
-      allowedPersonas: ['member_a'],
-      onStats: s => {
-        compactStatsBox.current = s
-      },
-      turnDriver: async req => {
-        compactPrompt = req.messages.map(m => m.content).join('\n')
-        return [{ tool: 'complete', summary: '[]' }]
-      },
-    })
-    assert.ok(
-      compactStatsBox.current !== null &&
-        compactStatsBox.current.sourceChars > 0 &&
-        compactStatsBox.current.sourceChars <= 120_000,
-      `expected compacted <=120,000 char whitebox packing when raw exceeds 120K, got: ${JSON.stringify(compactStatsBox.current)}`,
-    )
-    assert.ok(
-      !compactPrompt.includes('boilerplate comment line 0'),
-      'compaction should trim comment boilerplate once >120K threshold is exceeded',
-    )
-    assert.ok(
-      compactPrompt.includes('/api/v1/payouts/:id/approve_0'),
-      'compaction must preserve route handler lines',
-    )
 
     const failoverEvs = listEventKinds(storage, setup.runId).filter(
       e => e.kind === 'v9.option7.provider_failover',
@@ -1332,7 +1255,7 @@ test('20: V9-B13/B14/C1 parallel <=28K wb_plan chunk stalls fail over fast (35s/
     assert.equal(
       failoverEvs.length,
       primaryPlannerCalls,
-      'each stalled wb_plan chunk must record exactly one failover',
+      'each stalled wb_plan turn must record exactly one failover',
     )
     assert.ok(
       failoverEvs.every(e => e.detail?.oneShotPlannerIsolated !== true),
@@ -1365,7 +1288,7 @@ test('20: V9-B13/B14/C1 parallel <=28K wb_plan chunk stalls fail over fast (35s/
     )
     assert.equal(
       backupCalls,
-      chunksTotal + 1,
+      2,
       'backup serves the normal exploration turn while the stalled primary cools down',
     )
 

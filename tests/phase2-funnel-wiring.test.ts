@@ -18,7 +18,7 @@ import {
 import { bindObligationToStaticRoute } from '../src/server/engine/obligation-route-binding.ts'
 import {
   promoteDeterministicHypotheses, type AppAuditUnit, type ObligationLeadSummary, type StaticRouteSummary,
-} from '../src/server/engine/whitebox-app-auditor.ts'
+} from '../src/server/engine/whitebox-dossiers.ts'
 
 const ORIGIN = 'http://app.local.test:3000'
 

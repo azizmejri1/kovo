@@ -9,14 +9,6 @@ import {
   extractSiblingVerbCandidates,
   probeSiblingVerbCandidates,
 } from '../src/server/discovery/providers/phase0-sibling-verbs.ts'
-import {
-  ASSIGNMENT_BRIEF_MAX_BYTES,
-  ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE,
-  buildAssignmentBriefPacket,
-  buildMultiHopProofContract,
-  MULTIHOP_ATTACKER_ORIGIN_RULE,
-  selectBriefRoutes,
-} from '../src/server/orchestration/assignments/assignment-brief.ts'
 import { confirmedCategoryFamily } from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import { canonicalPlannerDedupeFamily, classifyRepoDirTier, resolveWave1MultiOriginFallback, selectBalancedRepoSourceCandidates } from '../src/server/orchestration/planner/exec-recon-multiorigin.ts'
 import { classifyHostTier } from '../src/server/runtime/agent/agent-session.ts'
@@ -641,102 +633,5 @@ describe('sibling-verb transfer', () => {
       ).get(runId) as { cnt: number }
       assert.equal(conventionalRow.cnt, 0)
     })
-  })
-})
-
-// Consolidated from tests/r10-gb-floor-ranking.test.ts.
-describe('floor wall-clock ceiling and grey-box Wave-1 route ranking', () => {
-  /**
-   * R10 Move 1 — Agentic Phase-A floor wall-clock ceiling + `harvestSurface` time/SSE guard,
-   * plus generic GB Wave-1 fallback & `selectBriefRoutes` endpoint ranking.
-   */
-
-  const ORIGIN_A = 'https://svc-a.example.test'
-  const ORIGIN_B = 'https://svc-b.example.test'
-
-  test('selectBriefRoutes balances mutating + parameterized + read routes up to 6/origin across single & multi-origin', () => {
-    const makeOriginPool = (origin: string) => [
-      // 8 noisy plain GET listings with higher raw riskScore than mutating routes
-      ...Array.from({ length: 8 }, (_, i) => ({
-        origin,
-        method: 'GET',
-        pathTemplate: `/api/list-${i}`,
-        riskScore: 62,
-      })),
-      { origin, method: 'POST', pathTemplate: '/api/items/:id/promote', riskScore: 55 },
-      { origin, method: 'PATCH', pathTemplate: '/api/accounts/:id/rebind', riskScore: 55 },
-      { origin, method: 'POST', pathTemplate: '/api/exports', riskScore: 52 },
-      { origin, method: 'DELETE', pathTemplate: '/api/tokens/:id', riskScore: 50 },
-      { origin, method: 'GET', pathTemplate: '/api/orders/:id', riskScore: 54 },
-      { origin, method: 'GET', pathTemplate: '/api/scim/users/:id', riskScore: 54 },
-    ]
-
-    // Single-origin: 6 balanced routes (3 mutating + 2 param reads + 1 plain read)
-    const single = selectBriefRoutes(makeOriginPool(ORIGIN_A), {
-      publicOrigins: [ORIGIN_A],
-      targetOrigins: [ORIGIN_A],
-      confirmedPaths: new Set(),
-      confirmedOriginPaths: new Set(),
-      normalizePath: p => p,
-    })
-    assert.equal(single.length, 6)
-    const singleMutating = single.filter(r => ['POST', 'PATCH', 'PUT', 'DELETE'].includes(r.method))
-    const singleParamReads = single.filter(r => r.method === 'GET' && r.path.includes(':id'))
-    const singlePlainReads = single.filter(r => r.method === 'GET' && !r.path.includes(':id'))
-    assert.equal(singleMutating.length, 3, `expected 3 mutating routes, got ${JSON.stringify(single)}`)
-    assert.equal(singleParamReads.length, 2, `expected 2 parameterized reads, got ${JSON.stringify(single)}`)
-    assert.equal(singlePlainReads.length, 1, `expected 1 plain read, got ${JSON.stringify(single)}`)
-
-    // Multi-origin: preserves <= 4 routes per origin (2 mutating + 1 param read + 1 read), interleaved
-    const multi = selectBriefRoutes([...makeOriginPool(ORIGIN_A), ...makeOriginPool(ORIGIN_B)], {
-      publicOrigins: [ORIGIN_A, ORIGIN_B],
-      targetOrigins: [ORIGIN_A, ORIGIN_B],
-      confirmedPaths: new Set(),
-      confirmedOriginPaths: new Set(),
-      normalizePath: p => p,
-    })
-    assert.equal(multi.length, 8, `expected 4 balanced routes/origin x 2 origins = 8, got ${multi.length}`)
-    const fromA = multi.filter(r => r.origin === ORIGIN_A)
-    const fromB = multi.filter(r => r.origin === ORIGIN_B)
-    assert.equal(fromA.length, 4)
-    assert.equal(fromB.length, 4)
-    assert.equal(fromA.filter(r => ['POST', 'PATCH', 'PUT', 'DELETE'].includes(r.method)).length, 2)
-    assert.equal(fromB.filter(r => ['POST', 'PATCH', 'PUT', 'DELETE'].includes(r.method)).length, 2)
-    assert.ok(fromA.some(r => r.method === 'POST' && r.path === '/api/items/:id/promote'))
-    assert.ok(fromB.some(r => r.method === 'PATCH' && r.path === '/api/accounts/:id/rebind'))
-    assert.ok(fromA.some(r => r.method === 'GET' && r.path.includes(':id')))
-    assert.ok(fromB.some(r => r.method === 'GET' && !r.path.includes(':id')))
-  })
-
-  test('cross-tenant guidance instructs choosing an outsider persona from another tenant within brief caps', () => {
-    assert.match(MULTIHOP_ATTACKER_ORIGIN_RULE, /outsider persona/i)
-    assert.match(MULTIHOP_ATTACKER_ORIGIN_RULE, /tenant differs|different tenant|another tenant/i)
-    assert.match(MULTIHOP_ATTACKER_ORIGIN_RULE, /invite|resolution|rebind/i)
-
-    const compact = buildMultiHopProofContract(true, {
-      missionKind: 'class_scan',
-      origin: ORIGIN_A,
-      routes: [{ method: 'POST', path: '/api/invites/accept', riskScore: 80 }],
-    })
-    assert.match(compact.attackerOriginRule, /outsider persona/i)
-
-    // Brief stays strictly inside byte caps for both compact (1536 B) and multi-origin (4096 B).
-    const singlePacket = buildAssignmentBriefPacket({
-      missionKind: 'class_scan',
-      origin: ORIGIN_A,
-      routes: [{ method: 'POST', path: '/api/invites/accept', riskScore: 80 }],
-    })
-    assert.ok(singlePacket.bytes <= ASSIGNMENT_BRIEF_MAX_BYTES)
-
-    const multiPacket = buildAssignmentBriefPacket({
-      missionKind: 'multihop_chain',
-      origin: ORIGIN_A,
-      publicOrigins: [ORIGIN_A, ORIGIN_B],
-      routes: [
-        { origin: ORIGIN_A, method: 'POST', path: '/api/invites/accept', riskScore: 85 },
-        { origin: ORIGIN_B, method: 'PATCH', path: '/api/identities/:id/rebind', riskScore: 85 },
-      ],
-    })
-    assert.ok(multiPacket.bytes <= ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE)
   })
 })

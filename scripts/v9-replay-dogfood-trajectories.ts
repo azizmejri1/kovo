@@ -10,7 +10,7 @@
  *                    telemetry, and explicit `passed` / `failed` seam assertions.
  *   --mode replay    Re-executes the live production seams against a local repos dir at $0 LLM:
  *                    `detectRepoLayout` -> `correlateRepoOrigins` -> `buildWorkspaceAuditMatrix` ->
- *                    `discoverAppAuditUnits` -> `runWhiteBoxPipeline` (stub 0-LLM planner turn; its
+ *                    `discoverAppAuditUnits` -> `runWhiteBoxPipeline` ($0-LLM; its
  *                    deterministic `promoteDeterministicHypotheses` lane still runs) -> `promoteDeterministicHypotheses`
  *                    (direct, over the promoted leads) -> `createV9CorroboratedVerifier` SCA-lead resolution
  *                    + `resolveSignedUrlHandlerFromRepo` bucket-allowlist resolution. Proves whether seams like
@@ -41,8 +41,7 @@ import { SYNTHETIC_INVALID_BEARER_SENTINEL } from '../src/server/engine/broker-p
 import { createV9CorroboratedVerifier, resolveSignedUrlHandlerFromRepo } from '../src/server/engine/corroborated-verify.ts'
 import type { V9CoverageLedger } from '../src/server/engine/live-seam-helpers.ts'
 import { buildWorkspaceAuditMatrix, correlateRepoOrigins, detectRepoLayout } from '../src/server/engine/multirepo-layout.ts'
-import type { Option7TurnDriver } from '../src/server/engine/option7-coordinator.ts'
-import { discoverAppAuditUnits, promoteDeterministicHypotheses, type CodeGuidedHypothesis, type ScaLeadSummary } from '../src/server/engine/whitebox-app-auditor.ts'
+import { discoverAppAuditUnits, promoteDeterministicHypotheses, type CodeGuidedHypothesis, type ScaLeadSummary } from '../src/server/engine/whitebox-dossiers.ts'
 import { runWhiteBoxPipeline } from '../src/server/engine/whitebox-pipeline.ts'
 
 export const HARNESS_VERSION = 1
@@ -417,8 +416,6 @@ export function parseSeamProbes(raw: unknown): SeamProbe[] {
   })
 }
 
-/** Deterministic 0-LLM planner turn: always yields an empty plan so only deterministic lanes produce hypotheses. */
-export const ZERO_LLM_TURN_DRIVER: Option7TurnDriver = async () => [{ tool: 'complete', summary: '[]' }]
 
 export interface ReplayInput {
   readonly reposDir: string
@@ -470,9 +467,9 @@ export async function runReplay(input: ReplayInput): Promise<{ report: Record<st
   const units = await timed(timings, 'discoverAppAuditUnits', () => discoverAppAuditUnits({ repoDir: reposDir, allowedOrigins, layout, bindings, ...(liveRoutes.length > 0 ? { liveRoutes } : {}) }))
   const undiscriminated = allowedOrigins.length > 1 ? units.filter(u => (u.origins?.length ?? 0) === 0 || (u.origins?.length ?? 0) >= allowedOrigins.length).map(u => u.appId) : []
 
-  // 4. Full white-box pipeline with a 0-LLM planner turn (deterministic sibling-diff / SCA promotion still runs).
+  // 4. Full $0-LLM white-box pipeline (deterministic sibling-diff / SCA promotion).
   const pipeline = await timed(timings, 'runWhiteBoxPipeline', () => runWhiteBoxPipeline({
-    repoDir: reposDir, allowedOrigins, allowedPersonas: ['anon'], turnDriver: ZERO_LLM_TURN_DRIVER, trivy: 'off',
+    repoDir: reposDir, allowedOrigins, allowedPersonas: ['anon'], trivy: 'off',
     ...(liveRoutes.length > 0 ? { liveRoutes: liveRoutes.map(r => ({ origin: r.origin, pathTemplate: r.pathTemplate })) } : {}),
     env: { ...process.env, KOVO_LLM_CASSETTE_RECORD: undefined, KOVO_LLM_CASSETTE_PLAYBACK: undefined },
   }))

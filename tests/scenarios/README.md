@@ -7,7 +7,7 @@ v9's 693 green tests. Every row drives the **real** live primitives end to end o
 | Scenario | Escaped class | Live primitive exercised | Fixture |
 | --- | --- | --- | --- |
 | `graphql-multiplexed` | GraphQL `200 + errors[]` multiplexed IDOR / typed denial | `runOption7V9Engine` `http_send` → Operation IR → ProxyGrid negative knowledge | loopback GraphQL app (vulnerable / clean) |
-| `monorepo-closure` | `../packages/*` cross-package audit closure | `detectWorkspaceApps` + `workspaceDependencyClosure` → `fulfillFollowUps` repo-root jail | temp workspace repo plus a file outside the repo root |
+| `monorepo-closure` | `packages/*` cross-package audit closure | `detectWorkspaceApps` + `workspaceDependencyClosure` → `readJailedSourceWindow` repo-root jail | temp workspace repo plus a file outside the repo root |
 | `orm-obligations` | Unguarded ORM PK lookup (`findUnique`, Django `.get(pk=)`, Rails `find`, secondary-FK `connect`, `z.looseObject`) | `collectDataAccessObligations` (all production adapters + sibling scoping diff) + `isValidatorCall` | TS / Python / Ruby temp repos (vulnerable / clean) |
 | `sca-subpath` | Unused-subpath SCA reachability (`hono/css`) | `scanAndCorrelateAppSca` → `extractScaLeadsFromResults` (corroborated-verify host leads) | temp repo, subpath unused vs used |
 | `trpc-next-action` | tRPC / Next-Action multiplexed negative-knowledge isolation | `runOption7V9Engine` `http_send` → Operation IR → ProxyGrid negative knowledge | loopback tRPC + Server Action app (vulnerable / clean) |

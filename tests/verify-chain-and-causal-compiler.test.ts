@@ -11,7 +11,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { after, describe, test } from 'node:test'
 import { readRunMetadata, resolveApprovedOrigins } from '../scripts/v9-replay-dogfood-trajectories.ts'
@@ -33,10 +33,8 @@ import { resolveSignedUrlHandlerFromRepo, selectScaFixedVersion } from '../src/s
 import { runOption7V9Engine } from '../src/server/engine/index.ts'
 import type { InvestigatorAction } from '../src/server/engine/index.ts'
 import { compileV9TraceScript, vulnClassForInvariant } from '../src/server/engine/live-adapters.ts'
-import { interleaveFairShare } from '../src/server/engine/multirepo-layout.ts'
 import type {
   EngineHttpResponse,
-  Option7TurnDriver,
   Option7Verifier,
   Option7VerifyRequest,
 } from '../src/server/engine/option7-coordinator.ts'
@@ -62,10 +60,8 @@ import {
   V9_PERSONA_STRIPPED_ORIGIN_SCOPE,
   v9PersonaOriginScopesFromGrant,
 } from '../src/server/engine/verify-persona-scope.ts'
-import { parseCodeGuidedFields, promoteDeterministicHypotheses } from '../src/server/engine/whitebox-app-auditor.ts'
-import type { CodeGuidedHypothesis } from '../src/server/engine/whitebox-app-auditor.ts'
-import { extractHypothesesFromActions } from '../src/server/engine/whitebox-plan-json.ts'
-import { planWhiteBoxHypothesesDetailed } from '../src/server/engine/whitebox-planner.ts'
+import { promoteDeterministicHypotheses } from '../src/server/engine/whitebox-dossiers.ts'
+import type { CodeGuidedHypothesis } from '../src/server/engine/whitebox-dossiers.ts'
 import { withEnv } from './helpers/with-env.ts'
 import { pinToWaveAsset } from './helpers/wave-asset-driver.ts'
 
@@ -852,14 +848,6 @@ describe('trace compiler anon sentinel, bucket bindings, and SCA corroboration n
   })
 
   describe('C15-A 3: SCA metadata, concrete SCA routes, and verify_corroborated reminders', () => {
-    test('parseCodeGuidedFields preserves packageName / advisoryId', () => {
-      const f = parseCodeGuidedFields({ evidenceSource: 'sca_config', packageName: ' example-auth-lib ', advisoryId: 'GHSA-xxxx-yyyy-zzzz' }, ['svc/package.json'], 'svc/package.json')
-      assert.equal(f.packageName, 'example-auth-lib')
-      assert.equal(f.advisoryId, 'GHSA-xxxx-yyyy-zzzz')
-      const none = parseCodeGuidedFields({}, ['svc/a.ts'], 'svc/a.ts')
-      assert.equal('packageName' in none || 'advisoryId' in none, false)
-    })
-
     test('promoteDeterministicHypotheses skips `{placeholder}` routes in favor of concrete routes', () => {
       const lead = { packageName: 'example-auth-lib', advisoryId: 'GHSA-xxxx-yyyy-zzzz', severity: 'high', matchKind: 'confirmed_config_match', file: 'svc/package.json', summary: 'config match' } as const
       const [h] = promoteDeterministicHypotheses({ units: [], allowedOrigins: [ORIGIN], scaLeads: [{ ...lead, routes: ['POST /api/collections/{authCollection}/request-password-reset', 'POST /api/collections/users/request-password-reset'] }] })
@@ -1133,9 +1121,9 @@ describe('two-persona IDOR compiler and adapter', () => {
 })
 
 // Consolidated from tests/v9-verify-chain-allowlist.test.ts.
-describe('verify_chain persona allowlist scoping and plan-chunk resilience', () => {
+describe('verify_chain persona allowlist scoping', () => {
   /**
-   * C4-A: verify_chain persona originAllowlist scoping + wb_plan 15/15 multi-repo floor + chunk JSON resilience.
+   * C4-A: verify_chain persona originAllowlist scoping.
    * Behavioral only: compiled verify scripts are EXECUTED against a recording fake `ctx` (no source-text regexes).
    */
 
@@ -1240,111 +1228,5 @@ describe('verify_chain persona allowlist scoping and plan-chunk resilience', () 
     assert.deepEqual(sent.filter(r => r.origin === UPLOAD && r.persona === 'user-a'), [])
     assert.ok(sent.some(r => r.origin === UPLOAD && r.persona === 'user-b'), 'unrestricted personas are untouched')
     assert.equal(scopeV9ScriptPersonas(script, UPLOAD, undefined).script, script, 'no scopes => byte-identical script')
-  })
-
-  // ---- wb_plan multi-repo floor ------------------------------------------------------------------------------------
-
-  const ORG = 'acme-org'
-  function put(root: string, rel: string, content: string): void {
-    mkdirSync(dirname(join(root, rel)), { recursive: true })
-    writeFileSync(join(root, rel), content, 'utf8')
-  }
-  const routeModule = (name: string): string => [
-    `import express from 'express'`, `const router = express.Router()`,
-    `router.get('/api/${name}/:id', (req, res) => res.json({ id: req.params.id }))`,
-    `router.post('/api/${name}', (req, res) => res.json({ ok: true }))`, `export default router`, '',
-  ].join('\n')
-
-  test('wb_plan packing: 15/15 repos packed even when 2 repos have zero route-scored files', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'kovo-c4-floor-'))
-    try {
-      const routeRepos = Array.from({ length: 13 }, (_, i) => `svc-${String(i).padStart(2, '0')}`)
-      for (const repo of routeRepos) {
-        put(root, `${ORG}/${repo}/package.json`, JSON.stringify({ name: repo }))
-        for (let f = 0; f < 6; f += 1) put(root, `${ORG}/${repo}/src/routes/${repo}-r${f}.ts`, routeModule(`${repo}-r${f}`))
-      }
-      // Code-only repos: no route patterns, zero/negative path signal.
-      put(root, `${ORG}/zz-batch/package.json`, JSON.stringify({ name: 'zz-batch' }))
-      put(root, `${ORG}/zz-batch/src/index.ts`, 'export function run(n: number) { return n * 2 }\n')
-      put(root, `${ORG}/zz-batch/src/helpers.ts`, 'export const twice = (n: number) => n * 2\n')
-      put(root, `${ORG}/zz-cron/package.json`, JSON.stringify({ name: 'zz-cron' }))
-      put(root, `${ORG}/zz-cron/src/index.ts`, 'export const tick = () => Date.now()\n')
-
-      let calls = 0
-      const turnDriver: Option7TurnDriver = async () => { calls += 1; return [{ tool: 'submit_whitebox_hypotheses', hypotheses: [] } as unknown as InvestigatorAction] }
-      const res = await planWhiteBoxHypothesesDetailed({ repoDir: root, allowedOrigins: [ACADEMY], allowedPersonas: ['user-a'], turnDriver, maxParallelChunks: 6 })
-      assert.equal(res.reposDetected, 15)
-      assert.equal(res.reposPacked, 15, `every repo must get >=1 packed file (packed ${res.filesPacked})`)
-      const packed = res.chunkResults.flatMap(c => c.files)
-      for (const repo of [...routeRepos, 'zz-batch', 'zz-cron']) assert.ok(packed.some(f => f.startsWith(`${ORG}/${repo}/`)), `starved ${repo}`)
-      assert.ok(packed.includes(`${ORG}/zz-batch/src/index.ts`), 'floor prefers the entry file on score ties')
-      assert.ok(calls >= 1)
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
-
-  test('interleaveFairShare: round-1 floor deals every group its best item before any positive tail', () => {
-    const items = [
-      ...Array.from({ length: 5 }, (_, i) => ({ g: 'a', s: 40 - i, p: `a/r${i}.ts` })),
-      { g: 'b', s: 0, p: 'b/src/helpers.ts' }, { g: 'b', s: 0, p: 'b/src/index.ts' },
-    ]
-    const out = interleaveFairShare(items, x => x.g, x => x.s, undefined, x => (x.p.endsWith('/index.ts') ? 1 : 0))
-    assert.deepEqual(out.slice(0, 2).map(x => x.p), ['a/r0.ts', 'b/src/index.ts'])
-    assert.equal(out.length, items.length)
-    assert.equal(new Set(out).size, items.length)
-  })
-
-  // ---- wb_plan chunk JSON resilience -------------------------------------------------------------------------------
-
-  const HYP = { title: 'Academy profile cross-tenant read', priority: 90, invariant: 'tenant_isolation', routes: ['GET /api/me'], steps: [`1. as user-a call GET ${ACADEMY}/api/me`] }
-
-  test('wb_plan chunk parser: fenced, prose-wrapped and trailing-text JSON all parse as complete payloads', () => {
-    const payload = JSON.stringify({ hypotheses: [HYP] })
-    const variants = [
-      `Here is the plan:\n\`\`\`json\n${payload}\n\`\`\`\nThanks!`,
-      `\`\`\`json ${payload}\`\`\``,
-      `Sure! ${payload} Notes: see [appendix] {end}`,
-      `[note] preface ${JSON.stringify([HYP])} trailing } ] text`,
-    ]
-    for (const text of variants) {
-      const res = extractHypothesesFromActions([{ summary: text } as unknown as InvestigatorAction])
-      assert.equal(res.source, 'json_text', `${text.slice(0, 40)} -> ${res.source}: ${res.parseFailure ?? ''}`)
-      assert.equal(res.items.length, 1)
-    }
-    const bad = extractHypothesesFromActions([{ summary: 'I could not find anything noteworthy in this chunk.' } as unknown as InvestigatorAction])
-    assert.equal(bad.source, 'parse_error')
-    assert.ok(bad.rawText && bad.rawText.length > 0, 'parse_error keeps the raw text for the one repair turn')
-  })
-
-  test('wb_plan chunk: one compact repair turn recovers a malformed chunk; a failed repair never loops', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'kovo-c4-repair-'))
-    try {
-      put(root, 'package.json', JSON.stringify({ name: 'academy' }))
-      put(root, 'src/routes/me.ts', routeModule('me'))
-      const branches: string[] = []
-      const recovering: Option7TurnDriver = async req => {
-        branches.push(req.branchId)
-        if (!req.branchId.endsWith('_repair')) return [{ summary: 'Hypotheses: title Academy profile read, route GET /api/me (malformed, not JSON' } as unknown as InvestigatorAction]
-        return [{ tool: 'submit_whitebox_hypotheses', hypotheses: [HYP] } as unknown as InvestigatorAction]
-      }
-      const ok = await planWhiteBoxHypothesesDetailed({ repoDir: root, allowedOrigins: [ACADEMY], allowedPersonas: ['user-a'], turnDriver: recovering })
-      assert.equal(ok.chunksTotal, 1)
-      assert.equal(ok.chunkResults[0]?.status, 'ok')
-      assert.equal(ok.chunkResults[0]?.repairAttempted, true)
-      assert.equal(ok.parseFailures, 0)
-      assert.equal(ok.hypothesesCount, 1)
-      assert.deepEqual(branches, ['wb_plan_root', 'wb_plan_root_repair'])
-
-      let calls = 0
-      const broken: Option7TurnDriver = async () => { calls += 1; return [{ summary: 'still not JSON' } as unknown as InvestigatorAction] }
-      const failed = await planWhiteBoxHypothesesDetailed({ repoDir: root, allowedOrigins: [ACADEMY], allowedPersonas: ['user-a'], turnDriver: broken })
-      assert.equal(calls, 2, 'at most ONE repair turn per chunk')
-      assert.equal(failed.chunkResults[0]?.status, 'parse_error')
-      assert.match(failed.chunkResults[0]?.error ?? '', /repair turn failed/)
-      assert.equal(failed.parseFailures, 1)
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-    }
   })
 })

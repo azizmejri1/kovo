@@ -1,8 +1,8 @@
 /**
  * Policy-model extractor safety ceilings (`run-safety-budgets.ts`) and the unconditional policy-lead
- * promotion in the white-box pipeline (chunked AND sharded modes produce the same sibling RBAC dossiers).
+ * promotion in the $0-LLM white-box pipeline (sibling RBAC dossiers with the role premise).
  *
- * Hermetic: synthetic single-app repo (vulnerable / clean twin), scripted turn driver, Trivy off.
+ * Hermetic: synthetic single-app repo (vulnerable / clean twin), Trivy off.
  */
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -14,12 +14,10 @@ import {
   DATA_ACCESS_OBLIGATION_SCAN_DEFAULTS, POLICY_MODEL_SCAN_DEFAULTS, POLICY_MODEL_SCAN_ENV_KEYS, POLICY_MODEL_SCAN_HARD_CEILINGS,
   resolvePolicyModelScanBudget,
 } from '../src/server/run-safety-budgets.ts'
-import type { InvestigatorAction, Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
-import type { CodeGuidedHypothesis } from '../src/server/engine/whitebox-app-auditor.ts'
+import type { CodeGuidedHypothesis } from '../src/server/engine/whitebox-dossiers.ts'
 import { runWhiteBoxPipeline, type WhiteBoxStaticMatrixStats } from '../src/server/engine/whitebox-pipeline.ts'
 
 const ORIGIN = 'http://127.0.0.1:4300'
-const PLANNER_TOOL = 'submit_whitebox_hypotheses'
 
 // ---- budgets -------------------------------------------------------------------------------------------------
 
@@ -102,15 +100,12 @@ function buildRepo(twin: 'vulnerable' | 'clean', controllers = 1): string {
   return root
 }
 
-const turnDriver = async (req: Option7TurnRequest): Promise<readonly InvestigatorAction[]> =>
-  req.toolNames.includes(PLANNER_TOOL)
-    ? [{ tool: PLANNER_TOOL, hypotheses: [] } as unknown as InvestigatorAction]
-    : [{ tool: 'complete', summary: 'no further leads' } as InvestigatorAction]
-
-async function runPipeline(root: string, env: NodeJS.ProcessEnv): Promise<{ hypotheses: readonly CodeGuidedHypothesis[]; matrix: WhiteBoxStaticMatrixStats }> {
+async function runPipeline(
+  root: string, env: NodeJS.ProcessEnv = {},
+): Promise<{ hypotheses: readonly CodeGuidedHypothesis[]; matrix: WhiteBoxStaticMatrixStats }> {
   let matrix: WhiteBoxStaticMatrixStats | undefined
   const res = await runWhiteBoxPipeline({
-    repoDir: root, allowedOrigins: [ORIGIN], allowedPersonas: ['org_a_owner', 'org_a_member'], turnDriver, trivy: 'off', env,
+    repoDir: root, allowedOrigins: [ORIGIN], allowedPersonas: ['org_a_owner', 'org_a_member'], trivy: 'off', env,
     onMatrixStats: m => { matrix = m },
   })
   assert.ok(matrix, 'matrix stats emitted')
@@ -123,11 +118,11 @@ const dossierShape = (h: CodeGuidedHypothesis) => ({
   evidenceSource: h.evidenceSource, origin: h.origin, rolePremise: h.rolePremise,
 })
 
-test('non-sharded pipeline promotes intra_tenant_rbac_bfla dossiers with the role premise', async () => {
+test('pipeline promotes intra_tenant_rbac_bfla dossiers with the role premise', async () => {
   const vuln = buildRepo('vulnerable'), clean = buildRepo('clean')
   try {
-    const { hypotheses, matrix } = await runPipeline(vuln, { KOVO_WB_SHARDED_AUDITOR: '0' })
-    assert.equal(matrix.mode, 'chunked')
+    const { hypotheses, matrix } = await runPipeline(vuln)
+    assert.equal(matrix.mode, 'hunters_stream')
     const rbac = rbacOf(hypotheses)
     assert.equal(rbac.length, 1, `one sibling RBAC dossier (got ${JSON.stringify(rbac.map(h => h.pathTemplate))})`)
     const h = rbac[0]!
@@ -141,7 +136,7 @@ test('non-sharded pipeline promotes intra_tenant_rbac_bfla dossiers with the rol
     assert.equal(matrix.policyModelTruncated, false)
     assert.ok((matrix.deterministicAppended ?? 0) >= 1, 'policy dossiers count toward the deterministic append telemetry')
 
-    const cleanRun = await runPipeline(clean, { KOVO_WB_SHARDED_AUDITOR: '0' })
+    const cleanRun = await runPipeline(clean)
     assert.equal(rbacOf(cleanRun.hypotheses).length, 0, 'clean twin: zero policy leads')
     assert.equal(cleanRun.matrix.policyLeads, 0)
   } finally {
@@ -149,16 +144,15 @@ test('non-sharded pipeline promotes intra_tenant_rbac_bfla dossiers with the rol
   }
 })
 
-test('sharded and non-sharded pipelines produce identical policy dossiers', async () => {
+test('multi-controller pipeline promotes one policy dossier per controller, deterministically across runs', async () => {
   const root = buildRepo('vulnerable', 3)
   try {
-    const chunked = await runPipeline(root, { KOVO_WB_SHARDED_AUDITOR: '0' })
-    const sharded = await runPipeline(root, { KOVO_WB_SHARDED_AUDITOR: '1' })
-    assert.equal(chunked.matrix.mode, 'chunked')
-    assert.equal(sharded.matrix.mode, 'sharded_app')
-    assert.equal(sharded.matrix.policyLeads, undefined, 'sharded mode: the auditor owns policy promotion (no double extraction)')
+    const first = await runPipeline(root)
+    const second = await runPipeline(root)
+    assert.equal(first.matrix.mode, 'hunters_stream')
+    assert.equal(first.matrix.policyLeads, 3, 'policy promotion runs exactly once per controller (no double extraction)')
     const shape = (hs: readonly CodeGuidedHypothesis[]) => rbacOf(hs).map(dossierShape).sort((a, b) => `${a.pathTemplate}`.localeCompare(`${b.pathTemplate}`))
-    const c = shape(chunked.hypotheses), s = shape(sharded.hypotheses)
+    const c = shape(first.hypotheses), s = shape(second.hypotheses)
     assert.equal(c.length, 3, 'one dossier per controller')
     assert.deepEqual(c, s)
     assert.ok(c.every(h => h.rolePremise !== undefined))

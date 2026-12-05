@@ -15,7 +15,6 @@ import {
   RequestBroker,
 } from '../src/server/boundary/transport/broker.ts'
 import { buildWorldGraphSnapshot } from '../src/server/discovery/graph/world-graph.ts'
-import { buildAssignmentBrief } from '../src/server/orchestration/assignments/assignment-brief.ts'
 import {
   buildAgentScriptReceipt,
   defaultHostMintedOracle,
@@ -1055,7 +1054,7 @@ console.log('confirmed: true')
     assert.equal(standaloneFnVerdict.confirmed, true, `${standaloneFnVerdict.reason}: ${standaloneFnVerdict.detail}`)
   })
 
-  test('World Graph planner snapshot and worker assignment brief mark floor-confirmed routes as DO NOT RE-PROVE without 10-item truncation', () => {
+  test('World Graph planner snapshot marks floor-confirmed routes confirmed without 10-item truncation', () => {
     const confirmed = Array.from({ length: 14 }, (_, i) => ({
       origin: 'http://127.0.0.1:4101',
       method: 'GET',
@@ -1079,14 +1078,5 @@ console.log('confirmed: true')
     const confirmedGroups = snapshot.groups.filter(group => group.confirmed)
     assert.equal(confirmedGroups.reduce((sum, group) => sum + group.endpointCount, 0), 14, 'must not truncate 14 floor hits at 10')
     assert.equal(snapshot.groups[0]?.confirmed, false, 'unconfirmed surfaces must lead the planner snapshot')
-
-    const brief = JSON.parse(buildAssignmentBrief({
-      missionKind: 'class_scan',
-      origin: 'http://127.0.0.1:4101',
-      routes: [{ method: 'POST', path: '/api/v1/unconfirmed-action', riskScore: 85 }],
-      alreadyConfirmedOnOrigin: confirmed.slice(0, 4),
-    })) as { alreadyConfirmedDirective?: string; alreadyConfirmedOnOrigin?: unknown[] }
-    assert.match(brief.alreadyConfirmedDirective ?? '', /ALREADY CONFIRMED BY FLOOR — DO NOT RE-PROVE/)
-    assert.equal(brief.alreadyConfirmedOnOrigin?.length, 4)
   })
 })

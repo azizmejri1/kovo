@@ -124,8 +124,6 @@
     "src/server/oracle-invariants.ts::clearRegisteredCanaryMarkers",
     "src/server/oracle-invariants.ts::registerCanaryMarkers",
     "src/server/oracle-spec.ts::citedProofExchangeIds",
-    "src/server/orchestration/assignments/assignment-brief.ts::buildAssignmentBrief",
-    "src/server/orchestration/assignments/assignment-brief.ts::selectBriefRoutes",
     "src/server/orchestration/assignments/exec-dispatch.ts::MAX_CODE_AUDIT_SIBLING_LEADS",
     "src/server/orchestration/assignments/exec-dispatch.ts::RETRYABLE_CHAIN_STEP_STATUSES",
     "src/server/orchestration/assignments/exec-dispatch.ts::TERMINAL_CHAIN_STEP_STATUSES",
@@ -489,18 +487,6 @@
       "key": "src/server/oracle-spec.ts::citedProofExchangeIds",
       "owner": "purge-2-dead-v8-verify",
       "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
-      "expires": "2026-12-17"
-    },
-    {
-      "key": "src/server/orchestration/assignments/assignment-brief.ts::buildAssignmentBrief",
-      "owner": "purge-3-v8-orchestration",
-      "ticket": "PURGE-D3-V8-BRIEF-AND-HOP-CHECKPOINT-ORPHANS",
-      "expires": "2026-12-17"
-    },
-    {
-      "key": "src/server/orchestration/assignments/assignment-brief.ts::selectBriefRoutes",
-      "owner": "purge-3-v8-orchestration",
-      "ticket": "PURGE-D3-V8-BRIEF-AND-HOP-CHECKPOINT-ORPHANS",
       "expires": "2026-12-17"
     },
     {

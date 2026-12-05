@@ -3,7 +3,6 @@
  * re-exports every public name here): the frontier wave controller, the structured dispatch
  * funnel, dependency/origin blocking, multi-trial expansion, and the stop/breaker policies.
  */
-import { defaultWorkerConcurrency } from '../../../domain.ts'
 import type { HostTier } from '../../runtime/agent/agent-session.ts'
 import {
   CapabilityLedger,
@@ -30,8 +29,6 @@ import {
   type WaveSelectionResult,
 } from '../../frontier-scheduler.ts'
 import { isTerminalStepStatus, stepBlocksDependent } from '../../../step-status.ts'
-import type { ChainStep, Run } from '../../store.ts'
-import { isSingleRouteHrcStub } from '../planner/greybox-coverage.ts'
 import type {
   DispatchFunnelCountKey,
   DispatchFunnelCounts,
@@ -40,7 +37,6 @@ import type {
   DispatchLaneStep,
   DispatchStopEvaluation,
   DispatchStopReason,
-  MultiTrialExpansion,
   TypedStepDispatchMeta,
 } from './exec-dispatch-types.ts'
 
@@ -255,20 +251,6 @@ export class FrontierWaveController {
   }
 }
 
-export function computeMultiTrialFanout(
-  run: Pick<Run, 'multiTrialEnabled' | 'workerConcurrency'>,
-  step: Pick<ChainStep, 'priority' | 'dependsOnFactIds' | 'trialGroupId'>,
-  highSignalFactIds?: ReadonlySet<string>,
-): number {
-  if (step.trialGroupId) return 1
-  if (run.multiTrialEnabled === false) return 1
-  const concurrencyCap = Math.max(1, run.workerConcurrency || defaultWorkerConcurrency)
-  const linkedHighSignal = step.dependsOnFactIds.some(id => highSignalFactIds?.has(id))
-  // E1 pacing: at most ONE duplicate trial upfront; retries/continuations handle failures.
-  if (step.priority >= 88 || linkedHighSignal) return Math.min(2, concurrencyCap)
-  return 1
-}
-
 // ============================================================================
 // v7 dispatch funnel — structured coverage accounting
 //
@@ -467,79 +449,6 @@ export function dispatchableReadySteps<T extends DispatchFunnelStep>(
       !isStepOriginUnavailable(step, unavailableOrigins) &&
       (step.status === 'ready' || (step.status === 'pending' && !blocked.has(step.id))),
   )
-}
-
-/**
- * Worker slots a multi-trial fanout may spend without starving a distinct hypothesis: the fleet
- * minus the hypotheses already queued and the assignments already running. With 6 slots and 19
- * planned steps this is 0, so each planned hypothesis gets its own worker; with 1 planned step and
- * 6 idle slots it is 5, so the intended deterministic-trial fanout still happens.
- */
-export function multiTrialSurplusSlots(
-  distinctQueued: number,
-  concurrency: number,
-  activeAssignments = 0,
-): number {
-  const busy = Math.max(0, Math.floor(distinctQueued)) + Math.max(0, Math.floor(activeAssignments))
-  return Math.max(0, Math.max(1, Math.floor(concurrency)) - busy)
-}
-
-/**
- * Choose which queued hypotheses fan out into duplicate trials this tick. Expansion is capped by
- * {@link multiTrialSurplusSlots} so duplicate trials can never occupy a slot a distinct planned
- * hypothesis could use. Running assignments count as occupied slots, so a busy fleet never spawns
- * upfront duplicates. Order is the caller's (priority/seq) order, so the choice is deterministic.
- */
-export function planMultiTrialExpansion<
-  T extends DispatchFunnelStep & {
-    priority: number
-    trialGroupId?: string | null
-    title?: string
-  },
->(input: {
-  steps: readonly T[]
-  concurrency: number
-  /** Assignments already holding a worker slot; duplicate trials only spend truly idle slots. */
-  activeAssignments?: number
-  multiTrialEnabled?: boolean
-  highSignalFactIds?: ReadonlySet<string>
-}): MultiTrialExpansion<T>[] {
-  if (input.multiTrialEnabled === false) return []
-  const concurrency = Math.max(1, Math.floor(input.concurrency))
-  if (concurrency <= 1) return []
-  const queued = input.steps.filter(
-    step => (step.status === 'pending' || step.status === 'ready') && !step.trialGroupId,
-  )
-  // Existing queued trial-group members already occupy slots; count them so duplicates never
-  // accumulate across ticks beyond actual idle worker capacity.
-  const queuedInTrialGroups = input.steps.filter(
-    step => (step.status === 'pending' || step.status === 'ready') && Boolean(step.trialGroupId),
-  ).length
-  let surplus = multiTrialSurplusSlots(
-    queued.length + queuedInTrialGroups,
-    concurrency,
-    input.activeAssignments ?? 0,
-  )
-  if (surplus <= 0) return []
-  const expansions: MultiTrialExpansion<T>[] = []
-  for (const step of queued) {
-    if (isSingleRouteHrcStub(step)) continue
-    const requested = computeMultiTrialFanout(
-      { multiTrialEnabled: true, workerConcurrency: concurrency },
-      {
-        priority: step.priority,
-        dependsOnFactIds: [...(step.dependsOnFactIds ?? [])],
-        trialGroupId: step.trialGroupId ?? null,
-      },
-      input.highSignalFactIds,
-    )
-    const fanout = Math.min(requested, surplus + 1)
-    if (fanout <= 1) continue
-    expansions.push({ step, fanout })
-    surplus -= fanout - 1
-    if (surplus <= 0) break
-  }
-  return expansions
 }
 
 /**

@@ -216,12 +216,6 @@ export interface ReconcileUnavailableOriginStepsResult {
   refreshed: boolean
 }
 
-export interface MultiTrialExpansion<T> {
-  step: T
-  /** Total size of the trial group (1 = no expansion). Never exceeds the surplus budget. */
-  fanout: number
-}
-
 export interface DispatchStopEvaluation {
   /** Decision after the stranded-ready guard (`continue` wins when queued work can use a slot). */
   decision: 'continue' | 'stop'
