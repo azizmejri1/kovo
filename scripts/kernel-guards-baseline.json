@@ -7,9 +7,9 @@
   },
   "totals": {
     "manifestFiles": 78,
-    "totalBytes": 2497945,
+    "totalBytes": 2511879,
     "over35KB": 11,
-    "over160CharLines": 481,
+    "over160CharLines": 480,
     "is2xxCopies": 0,
     "deniedStatusCopies": 0
   },
@@ -484,21 +484,21 @@
       "deniedStatusCopies": 0
     },
     "src/server/protocol/codecs/jsonrpc-ws.ts": {
-      "bytes": 8841,
-      "longLines": 6,
+      "bytes": 13998,
+      "longLines": 5,
       "maxLineLength": 579,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
     "src/server/protocol/codecs/next-action.ts": {
-      "bytes": 2956,
+      "bytes": 3934,
       "longLines": 0,
-      "maxLineLength": 134,
+      "maxLineLength": 156,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
     "src/server/protocol/codecs/rest.ts": {
-      "bytes": 11771,
+      "bytes": 17465,
       "longLines": 4,
       "maxLineLength": 312,
       "is2xxCopies": 0,
@@ -512,7 +512,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/protocol/operation-ir.ts": {
-      "bytes": 26700,
+      "bytes": 28805,
       "longLines": 5,
       "maxLineLength": 244,
       "is2xxCopies": 0,

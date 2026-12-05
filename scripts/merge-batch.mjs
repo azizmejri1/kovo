@@ -3,8 +3,9 @@
  * Speculative batch merge train (Bors / GitHub-Merge-Queue style).
  *
  * N ready branches -> ONE combined ephemeral merge tip -> ONE gate. PASS fast-forwards <base> in a
- * single CAS ref update. FAIL runs a parallel O(log N) binary bisect (left half on the remote pool
- * node, right half on local) so innocent branches still land and the guilty branch(es) are isolated.
+ * single CAS ref update. FAIL runs a parallel O(log N) binary bisect (the two halves on the top-2
+ * distinct eligible pool nodes, headless workers ahead of `local`; legacy left=remote/right=local when
+ * < 1 remote is eligible) so innocent branches still land and the guilty branch(es) are isolated.
  *
  * Invariants (shared with scripts/merge-stream.sh):
  *   - `main-red.lock` blocks everything unless --clear-red-lock (lock removed only after a PASS landing);
@@ -33,6 +34,7 @@ import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { DEFAULT_TIMEOUT_SEC as OPUS_TIMEOUT_SEC, appendQueue, changedProdFiles } from './opus-diff-review.mjs'
+import { loadPoolConfig, probePool, selectNode } from './pool-scheduler.mjs'
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
 export const DEFAULT_GATE_CMD = 'bash scripts/worker-gate.sh'
@@ -45,7 +47,8 @@ export const USAGE = `Usage: node scripts/merge-batch.mjs <branch1> [branch2 ...
 
 Speculative batch merge train: combines N disjoint ready branches into ONE ephemeral merge tip,
 runs ONE gate, fast-forwards <base> on PASS, and on FAIL bisects both halves in parallel
-(left -> remote pool node, right -> local) until the guilty branch(es) are isolated.
+(top-2 pool nodes, e.g. kovo-worker-1 + kovo-worker-2; local only when < 2 remotes are eligible)
+until the guilty branch(es) are isolated.
 
   --base <ref>          branch to fast-forward (default: main)
   --remote-gate <mode>  auto (pool node, local fallback) | force (remote only) | off (local only)
@@ -124,6 +127,46 @@ function pickPoolHost(repo) {
   try { const d = JSON.parse(r.stdout || ''); return d?.action === 'place' && d.local === false && typeof d.host === 'string' ? d.host : '' } catch { return '' }
 }
 
+/**
+ * Pure bisect placement over probePool() state: the top-2 distinct eligible nodes for a merge gate,
+ * headless remote workers first (by headroom, then pool order); `local` fills the second slot only when
+ * < 2 remotes are eligible. null when no remote is eligible (the gate's own remote/local placement applies).
+ */
+export function pickBisectNodes(poolState, { jobKind = 'merge-gate' } = {}) {
+  const nodes = Array.isArray(poolState) ? poolState : poolState?.nodes ?? []
+  const remotes = nodes
+    .map((node, order) => ({ node, order, d: node.local ? null : selectNode([node], jobKind) }))
+    .filter((x) => x.d?.action === 'place')
+    .sort((a, b) => b.d.effectiveFreeRatio - a.d.effectiveFreeRatio || a.order - b.order)
+    .map((x) => x.node.name)
+  if (!remotes.length) return null
+  return remotes.length >= 2 ? remotes.slice(0, 2) : [remotes[0], 'local']
+}
+
+/** Pure: map picked pool node names to SSH host aliases (`local` stays `local`; unknown names pass through). */
+export function resolveBisectHosts(picked, nodes) {
+  if (!picked) return null
+  const byName = new Map((nodes ?? []).map((n) => [n.name, n]))
+  return picked.map((name) => (name === 'local' ? 'local' : byName.get(name)?.host ?? name))
+}
+
+/**
+ * Bisect placement: probe the pool once per bisect round and pin the two halves to the top-2 nodes.
+ * null (no eligible remote, or a config/probe error) leaves both halves on the gate's own remote/local
+ * placement; an error is reported on stderr so it is never confused with "no eligible node".
+ */
+export async function defaultBisectHosts() {
+  try {
+    const nodes = loadPoolConfig()
+    return resolveBisectHosts(pickBisectNodes(await probePool({ nodes })), nodes)
+  } catch (err) {
+    const kind = err?.name || 'Error'
+    const msg = String(err?.message ?? err).split('\n')[0].slice(0, 200)
+    process.stderr.write(`merge-batch: bisect placement failed (${kind}: ${msg}); using the gate's remote/local placement\n`)
+    return null
+  }
+}
+
 /** Default gate: remote via pool-scheduler remote-gate (exit 75 => unreachable), else local worktree gate. */
 function makeDefaultGate(opts) {
   const customCmd = process.env.KOVO_MERGE_BATCH_GATE_CMD || ''
@@ -143,12 +186,14 @@ function makeDefaultGate(opts) {
       rmSync(wt, { recursive: true, force: true })
     }
   }
-  return async function gate({ baseSha, tipSha, label, hint }) {
+  return async function gate({ baseSha, tipSha, label, hint, host: pinned }) {
     mkdirSync(logDir, { recursive: true })
     const logPath = join(logDir, `${slug(label)}-${Date.now()}.log`)
     const mode = customCmd ? 'off' : opts.remoteGate
     let host = ''
-    if (mode !== 'off' && (hint === 'remote' || mode === 'force')) host = remoteHost
+    if (mode !== 'off' && pinned && pinned !== 'local') host = pinned // bisect placement (top-2 pool nodes)
+    else if (mode !== 'off' && pinned === 'local' && mode !== 'force') host = ''
+    else if (mode !== 'off' && (hint === 'remote' || mode === 'force')) host = remoteHost
     else if (mode !== 'off' && hint === 'any') host = pickPoolHost(opts.repo) || (mode === 'force' ? remoteHost : '')
     if (host) {
       const args = [join(SCRIPT_DIR, 'pool-scheduler.mjs'), 'remote-gate', '--host', host, '--repo', opts.repo, '--sha', tipSha, '--base-sha', baseSha, '--base-ref', opts.base, '--gate-cmd', gateCmd]
@@ -264,6 +309,9 @@ export async function runMergeBatch(rawOpts, deps = {}) {
   const now = deps.now || Date.now
   const t0 = now()
   const gate = deps.gate || makeDefaultGate(opts)
+  const remotePlacement = !process.env.KOVO_MERGE_BATCH_GATE_CMD && opts.remoteGate !== 'off'
+  // Injected gates (tests) never probe the real pool unless a picker is injected too.
+  const bisectHosts = deps.pickBisectHosts || (deps.gate || !remotePlacement ? async () => null : () => defaultBisectHosts())
   const kernelReview = deps.kernelReview || defaultKernelReview
   const opusReview = deps.opusReview || defaultOpusReview
   const opusCleared = new Map() // branch sha -> 'PASS' | 'SKIP' | 'DEGRADED_ASYNC' (reviewed once; bisect/re-gates reuse it)
@@ -331,7 +379,7 @@ export async function runMergeBatch(rawOpts, deps = {}) {
   // --- Step 2/3: speculative gate + parallel binary bisect ----------------------------------------
   const state = { base: startBase }
   const label = (group) => `merge-batch-${group.length}-${slug(group[0].name)}`
-  async function test(group, hint) {
+  async function test(group, hint, host) {
     const baseSha = state.base
     const built = buildTip(repo, baseSha, group, idEnv)
     for (const c of built.conflicts) set(c.name, 'CONFLICT_DEFERRED', c.sha, `conflicts on ${short(baseSha)}`)
@@ -341,7 +389,10 @@ export async function runMergeBatch(rawOpts, deps = {}) {
     const review = opts.opusReview && built.included.some((b) => !opusCleared.has(b.sha))
     // The Opus seam review runs IN PARALLEL with the gate, so it adds ~0s wall-clock.
     const [g, rv] = await Promise.all([
-      gate({ baseSha, tipSha: built.tip, label: label(built.included), branches: built.included.map((b) => b.name), hint }),
+      gate({
+        baseSha, tipSha: built.tip, label: label(built.included), hint, ...(host ? { host } : {}),
+        branches: built.included.map((b) => b.name),
+      }),
       review ? opusReview({ repo, baseSha, tipSha: built.tip, queueFile: opts.queueFile, branches: built.included.map((b) => b.name) }) : null,
     ])
     const res = { group: built.included, baseSha, tip: built.tip, pass: !!g.ok, unavailable: !!g.unavailable, logPath: g.logPath || '', host: g.host || '' }
@@ -403,8 +454,9 @@ export async function runMergeBatch(rawOpts, deps = {}) {
   async function bisect(group, retries) {
     const mid = Math.ceil(group.length / 2)
     const halves = [group.slice(0, mid), group.slice(mid)]
-    // Both halves speculate in parallel on the same base: left -> remote pool node, right -> local.
-    const [l, r] = await Promise.all([test(halves[0], 'remote'), test(halves[1], 'local')])
+    // Both halves speculate in parallel on the same base: top-2 pool nodes (worker-1 + worker-2), else remote/local.
+    const hosts = await bisectHosts()
+    const [l, r] = await Promise.all([test(halves[0], 'remote', hosts?.[0]), test(halves[1], 'local', hosts?.[1])])
     for (const res of [l, r]) if (res.group.length && res.pass) await land(res, retries)
     for (const res of [l, r]) {
       if (!res.group.length || res.pass) continue

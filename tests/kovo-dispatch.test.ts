@@ -227,14 +227,19 @@ describe('kovo-dispatch --dry-run plans', () => {
     assert.equal(dryRun(['--batch', two], repo).batchMerge, null)
   })
 
-  it('an existing local agents/<stream> branch pins the job local (never overwritten by a remote pull-back)', () => {
+  it('an existing clean agents/<stream> branch resumes remote-eligible from its tip; --pool local keeps it local', () => {
     const { repo, brief } = makeRepo()
     git(repo, 'branch', 'agents/resume-me')
+    const tip = git(repo, 'rev-parse', 'agents/resume-me').trim()
     const plan = dryRun(['--stream', 'resume-me', '--prompt-file', brief], repo)
-    assert.deepEqual(plan.jobs[0].placement.candidates, ['local'])
-    assert.match(plan.jobs[0].placement.pinnedLocal, /already exists locally/)
-    assert.equal(plan.jobs[0].remote, null)
-    assert.equal(cli(['--stream', 'resume-me', '--prompt-file', brief, '--pool', 'remote', '--dry-run'], { cwd: repo }).code, 2)
+    assert.deepEqual(plan.jobs[0].placement.candidates, ['local', 'remote'])
+    assert.equal(plan.jobs[0].placement.pinnedLocal, null)
+    assert.equal(plan.jobs[0].placement.branchTipSha, tip)
+    assert.equal(plan.jobs[0].runBatchJob.remoteBaseRef, tip)
+    assert.equal(plan.jobs[0].runBatchJob.remoteBranch, 'agents/resume-me')
+    const local = dryRun(['--stream', 'resume-me', '--prompt-file', brief, '--pool', 'local'], repo)
+    assert.deepEqual(local.jobs[0].placement.candidates, ['local'])
+    assert.equal(local.jobs[0].remote, null)
   })
 
   it('pins local when HEAD lacks scripts/kovo-dispatch.mjs (remote worktree would not have it)', () => {

@@ -75,7 +75,7 @@ describe('pool-scheduler balance: active heavy slots reduce headroom', () => {
       `${idle.effectiveFreeRatio} vs ${busy.effectiveFreeRatio}`,
     )
     // The burst reserve replaces (never adds to) a live load1 that already reflects those processes.
-    assert.equal(pool.computeHeadroom({ ...w2, load1: 25 }).freeCores, round2(32 * 0.85 - 25))
+    assert.equal(pool.computeHeadroom({ ...w2, load1: 45 }).freeCores, round2(32 * 0.85 - 45))
     assert.equal(busy.freeCores, round2(32 * 0.85 - 20 * pool.HEAVY_PROC_BURST_CORES))
   })
 
@@ -112,14 +112,14 @@ describe('pool-scheduler balance: active heavy slots reduce headroom', () => {
 })
 
 describe('pool-scheduler balance: batch spreading', () => {
-  it('spreads 6 coding workers across 3 healthy nodes instead of piling onto one', () => {
+  it('spreads 6 coding workers across the healthy headless workers, keeping the interactive desktop free', () => {
     const perNode = placeBatch(
       [node('local'), node('kovo-worker-1'), node('kovo-worker-2')],
       'coding-worker',
       6,
     )
-    assert.deepEqual(Object.keys(perNode).sort(), ['kovo-worker-1', 'kovo-worker-2', 'local'])
-    assert.ok(Math.max(...Object.values(perNode)) <= 3, JSON.stringify(perNode))
+    // Headless-first: both workers keep >= 30% headroom, so local (interactive) is never picked.
+    assert.deepEqual(perNode, { 'kovo-worker-1': 3, 'kovo-worker-2': 3 })
   })
 
   it('splits a batch evenly across two idle headless workers while local keeps its interactive reserve', () => {
