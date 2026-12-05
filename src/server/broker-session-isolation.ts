@@ -2,7 +2,7 @@ import { frameForSessionOrigin, resolveRunPersonas } from './boundary/custody/va
 import type { MintedPersonaSession } from './boundary/custody/vault.ts'
 import { getPrincipalCustodyStore } from './boundary/custody/principal.ts'
 import type { NamedSecret } from './redact.ts'
-import type { Store } from './store.ts'
+import type { BoundaryStore as Store } from './core/ports/boundary-storage.ts'
 
 export interface IsolatedPersonaSession {
   headers: Record<string, string>

@@ -9,7 +9,7 @@
  * staging cleanup (`run-actor.ts`).
  */
 import type { Grant, RequestBroker } from '../../boundary/transport/broker.ts'
-import type { RoleName } from '../../oracle-invariants.ts'
+import type { PersonaPrivilege } from '../../../domain.ts'
 
 export const defaultEngineMaxRequests = 1800
 export const defaultEngineMaxDurationMs = 240_000
@@ -30,7 +30,7 @@ export function conventionalWordlistEnabled(env: NodeJS.ProcessEnv = process.env
 export interface EnginePersona {
   handle: string
   roleLabel: string
-  privilege: RoleName | null
+  privilege: PersonaPrivilege | null
   tenant?: string
 }
 

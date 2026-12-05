@@ -5,7 +5,15 @@
  * behavior. Layer/cycle/size rules are enforced by the static gates.
  */
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, test } from 'node:test'
@@ -118,7 +126,7 @@ function prototypeChainMethods(ctor: { prototype: object }): string[] {
 }
 
 function withTempDir(fn: (dir: string) => void): void {
-  const dir = mkdtempSync(join(tmpdir(), 'kovo-lab-runner-split-'))
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'kovo-lab-runner-split-')))
   try {
     fn(dir)
   } finally {

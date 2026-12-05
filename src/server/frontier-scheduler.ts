@@ -25,6 +25,7 @@ import {
   type HopCheckpointBrief,
   type HopCheckpointNextGoal,
 } from './capability-ledger.ts'
+import { DEAD_END_STRIKE_LIMIT } from './core/ports/discovery-misc.ts'
 
 export type { CompactCheckpointHop, HopCheckpointBrief, HopCheckpointNextGoal }
 
@@ -34,7 +35,7 @@ export const DEFAULT_BEAM_WIDTH = 12
 export const MIN_CHAIN_DEPTH = 1
 export const MAX_CHAIN_DEPTH = 6
 export const MAX_CHECKPOINT_BRIEF_BYTES = 2048
-export const DEAD_END_STRIKE_LIMIT = 2
+export { DEAD_END_STRIKE_LIMIT }
 export const MAX_DEAD_END_WASTE_RATE = 0.05
 export const DEFAULT_UNPRODUCTIVE_WAVE_LIMIT = 2
 export const DEFAULT_PARTIAL_CHAIN_MIN_SHARE = 0.6

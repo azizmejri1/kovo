@@ -12,8 +12,8 @@ import { redactCredentialText } from '../../../secret-redaction.ts'
 import { indexFindingFixStates, projectTriagedFindings } from '../../../findings-view.ts'
 import type { FindingsViewInputRow, TriageBucketCounts } from '../../../findings-view.ts'
 import {
-  callerCompatibilityLabels, capabilityTierLabel, checkLabels, dynamicRetestLabels, findingVerificationTier,
-  owaspCategoryTitles, owaspStatusLabels, patchStatusLabels, reportEvidenceSource, reportHighlights, reportPlanLabel,
+  capabilityTierLabel, checkLabels, findingVerificationTier,
+  owaspCategoryTitles, owaspStatusLabels, reportEvidenceSource, reportHighlights, reportPlanLabel,
   retestVerdictLabels, verificationTierLabels,
 } from '../../../report-summary.ts'
 import { capabilityTierMeta } from '../../run-state.ts'
@@ -38,7 +38,7 @@ import {
   CompositeProofDagCard,
   extractCompositeProofSummary,
   LazyDagRail,
-  PatchProposalReview,
+  PatchProposalCard,
 } from './findings-inspector.tsx'
 import type { CompositeDagSummary } from './findings-inspector.tsx'
 
@@ -63,6 +63,13 @@ const CALLOUT = 'flex gap-2 rounded-[7px] bg-sunk px-2.5 py-2 text-[12px] leadin
 const CMP_L = 'min-w-0 border-r border-line bg-sunk px-2.5 py-[7px] text-fg-subtle'
 const CMP_R = 'min-w-0 px-2.5 py-[7px]'
 const XS_BTN = runIconBtn({ size: 'xs' })
+/** Title-cell button for table rows: a real keyboard target (Tab + Enter/Space) that reads as plain text. */
+const ROW_BTN = [
+  'block h-auto w-full min-w-0 cursor-pointer whitespace-normal rounded-[3px] border-0 bg-transparent p-0 text-left',
+  'text-[length:inherit] font-normal leading-[inherit] shadow-none hover:bg-transparent active:scale-100',
+].join(' ')
+const OBSERVED_PRE =
+  'm-0 max-h-40 overflow-auto whitespace-pre-wrap break-normal [overflow-wrap:anywhere] font-mono text-[12px] leading-[18px] text-fg'
 const DD_ITEM = runDdItem()
 const DD_MENU = 'top-[30px] w-[200px] p-1.5'
 const TD_EXP = `${BL} pb-3.5 pt-0.5 align-top`
@@ -88,6 +95,24 @@ export function safeReportText(value: unknown, fallback = ''): string {
   if (typeof value === 'string') return value
   if (typeof value === 'number' || typeof value === 'boolean') return String(value)
   try { return JSON.stringify(value) } catch { return fallback || String(value) }
+}
+
+/**
+ * Structured "Observed" values (objects, arrays, or JSON-encoded strings) pretty-printed with 2-space indents;
+ * `null` for plain scalars/prose, which render inline. Never one long compact JSON line.
+ */
+export function prettyObservedText(value: unknown): string | null {
+  let v = value
+  if (typeof v === 'string') {
+    const t = v.trim()
+    if (!/^[[{]/.test(t)) return null
+    try { v = JSON.parse(t) } catch { return null }
+  }
+  if (v == null || typeof v !== 'object') return null
+  try {
+    const out = JSON.stringify(v, null, 2)
+    return out && out !== '{}' && out !== '[]' ? out : null
+  } catch { return null }
 }
 
 /** Normalize optional or malformed report body collections before rendering or exporting. */
@@ -470,22 +495,35 @@ export function ReportDoc({ rep, versions, setVersion }: { rep: Rep; versions: n
         const rowBorder = isOpen ? 'border-b border-transparent' : 'border-b border-line'
         const checkObserved = f.check ? safeReportText(f.check.observed) : ''
         const checkExpected = f.check ? safeReportText(f.check.expected) : ''
+        const observedPretty = f.check ? prettyObservedText(f.check.observed) : null
+        const toggle = () => setOpen(o => ({ ...o, [f.id]: !isOpen }))
+        const detailId = `report-finding-${f.id}`
         const showReason = Boolean(f.reason) && (!f.check || f.status !== 'confirmed' || f.reason.trim() !== checkObserved.trim())
         const codeLocations = Array.isArray(f.codeLocations) ? f.codeLocations.filter(Boolean) : []
         const rtEvidenceIds = Array.isArray(rt?.evidenceIds) ? rt.evidenceIds.filter((x): x is string => typeof x === 'string') : []
         return <Fragment key={f.id}>
-          <tr className={cn('scroll-mt-4', ROW_HOVER)} data-fid={f.id} onClick={() => setOpen(o => ({ ...o, [f.id]: !isOpen }))} aria-expanded={isOpen}>
+          <tr className={cn('scroll-mt-4', ROW_HOVER)} data-fid={f.id} onClick={toggle}>
             <td className={cn(ROW_TOP, rowBorder)} title={machineSev && machineSev !== sev ? `${SEV_LABEL[sev] ?? sev} (operator override; machine severity ${SEV_LABEL[machineSev] ?? machineSev})` : SEV_LABEL[sev]}><SevGlyph sev={sev} /></td>
             <td className={cn(ROW_TOP, rowBorder)} title={stLabel(f.status)}><StatusGlyph status={st} /></td>
             <td className={cn('py-[7px] align-top [overflow-wrap:anywhere]', rowBorder)}>
-              <div className="flex min-w-0 items-center gap-2"><span className="min-w-0 text-fg">{f.title}</span>{fix !== 'none' && <FixStatePill state={fix} />}</div>
+              <div className="flex min-w-0 items-center gap-2">
+                <button
+                  type="button"
+                  data-slot="report-row-toggle"
+                  className={cn(ROW_BTN, 'w-auto text-fg')}
+                  aria-expanded={isOpen}
+                  aria-controls={isOpen ? detailId : undefined}
+                  onClick={e => { e.stopPropagation(); toggle() }}
+                >{f.title}</button>
+                {fix !== 'none' && <FixStatePill state={fix} />}
+              </div>
               <div className={cn(MONO_12, 'text-fg-subtle')}>{hOrU(f.origin)}{f.cwe ? ' · ' + safeReportText(f.cwe) : ''}{f.category ? ' · ' + prettyCat(f.category) : ''}{f.findingKind === 'multi_step_chain' ? ' · chain' : ''}</div>
             </td>
             <td className={cn('w-6 pb-[7px] pt-2.5 text-right align-top text-fg-faint', rowBorder)}>
               <Icon name="chev" className={cn('ml-auto transition-transform duration-[var(--d2)] ease-kovo', isOpen ? 'rotate-0 text-fg-muted' : '-rotate-90')} />
             </td>
           </tr>
-          {isOpen && <tr>
+          {isOpen && <tr id={detailId}>
             <td className={TD_EXP} />
             <td colSpan={3} className={cn(TD_EXP, '[overflow-wrap:anywhere]')}>
               <div className="mb-2.5 mt-0.5 flex flex-wrap gap-[5px]">
@@ -493,13 +531,17 @@ export function ReportDoc({ rep, versions, setVersion }: { rep: Rep; versions: n
                 <Tag tone={st === 'confirmed' ? 'accent' : st === 'static_verified' ? 'solid' : undefined}><StatusGlyph status={st} />{stLabel(st)}</Tag>
               </div>
               {f.check && <div className={RW.cmp}>
-                <div className="grid grid-cols-[72px_1fr] text-[12px] leading-[18px]">
+                <div className="grid grid-cols-[84px_minmax(0,1fr)] text-[12px] leading-[18px]">
                   <span className={CMP_L}>Expected</span>
                   <span className={cn(CMP_R, 'text-fg-muted')}>{checkExpected || <span className="text-fg-subtle">Unavailable</span>}</span>
                 </div>
-                <div className="grid grid-cols-[72px_1fr] border-t border-line text-[12px] leading-[18px]">
+                <div className="grid grid-cols-[84px_minmax(0,1fr)] border-t border-line text-[12px] leading-[18px]">
                   <span className={CMP_L}>Observed</span>
-                  <span className={cn(CMP_R, 'break-all font-mono text-[12px] text-fg')}>{f.check.observed != null ? checkObserved : <span className="text-fg-subtle">Unavailable</span>}</span>
+                  <span className={cn(CMP_R, 'min-w-0 break-all font-mono text-[12px] text-fg')}>
+                    {f.check.observed == null ? <span className="text-fg-subtle">Unavailable</span>
+                      : observedPretty ? <pre data-slot="observed-pretty" className={OBSERVED_PRE}>{observedPretty}</pre>
+                        : checkObserved}
+                  </span>
                 </div>
               </div>}
               <dl className={DL}>
@@ -631,11 +673,23 @@ export function ReportDoc({ rep, versions, setVersion }: { rep: Rep; versions: n
       <table className={TBL}><tbody>{(allT ? threat : threat.slice(0, 8)).map((e, i) => {
         const tags = Array.isArray(e.surfaceTags) ? e.surfaceTags.filter(Boolean) : []
         const key = e.origin ?? String(i)
-        return <tr key={key} className={ROW_HOVER} onClick={() => e.origin && links.host(e.origin)}>
+        const openHost = () => { if (e.origin) links.host(e.origin) }
+        return <tr key={key} data-threat-row={key} className={e.origin ? ROW_HOVER : undefined} onClick={openHost}>
           <td className={cn('w-[22px] pb-[7px] pt-[9px] align-top text-[11.5px] tabular-nums text-fg-subtle', BL)}>{i + 1}</td>
           <td className={cn(ROW_TOP, BL)}><TierBars tier={e.riskTier as RiskTier} /></td>
           <td className={TD_Y}>
-            <div className="text-fg"><span className="font-mono text-[12px]">{e.origin ? host(e.origin) : 'unknown'}</span> <span className="text-fg-subtle">· {RISKL[e.riskTier as RiskTier] ?? safeReportText(e.riskTier)}</span></div>
+            <div className="text-fg">
+              {e.origin
+                ? <button
+                  type="button"
+                  data-slot="report-row-open"
+                  className={cn(ROW_BTN, 'inline w-auto font-mono text-[12px] text-fg')}
+                  title={`Open ${host(e.origin)} in Surface`}
+                  onClick={evClick => { evClick.stopPropagation(); openHost() }}
+                >{host(e.origin)}</button>
+                : <span className="font-mono text-[12px]">unknown</span>}
+              {' '}<span className="text-fg-subtle">· {RISKL[e.riskTier as RiskTier] ?? safeReportText(e.riskTier)}</span>
+            </div>
             <div className="mt-0.5 text-[12px] leading-[18px] text-fg-subtle">{safeReportText(e.rationale)}</div>
             {tags.length > 0 && <div className="mb-0.5 mt-1.5 flex flex-wrap items-center gap-[5px]">
               {(expandedTags[key] ? tags : tags.slice(0, 6)).map(t => <Tag key={safeReportText(t)}>{safeReportText(t)}</Tag>)}
@@ -649,10 +703,20 @@ export function ReportDoc({ rep, versions, setVersion }: { rep: Rep; versions: n
 
     {gapsOpen.length > 0 && <>
       <h2 className={H2}>Open proof gaps</h2>
-      <table className={TBL}><tbody>{gapsOpen.map((g, i) => <tr key={safeReportText(g.origin) + safeReportText(g.category) + i} className={ROW_HOVER} onClick={() => links.cell(g.origin, g.category)}>
+      <table className={TBL}><tbody>{gapsOpen.map((g, i) => <tr
+        key={safeReportText(g.origin) + safeReportText(g.category) + i}
+        data-gap-row=""
+        className={ROW_HOVER}
+        onClick={() => links.cell(g.origin, g.category)}
+      >
         <td className={cn(ROW_TOP, BL)}><StatusGlyph status="needs_follow_up" /></td>
         <td className={TD_Y}>
-          <div className="text-fg">{safeReportText(g.proofGapReason)}</div>
+          <button
+            type="button"
+            data-slot="report-row-open"
+            className={cn(ROW_BTN, 'text-fg')}
+            onClick={evClick => { evClick.stopPropagation(); links.cell(g.origin, g.category) }}
+          >{safeReportText(g.proofGapReason)}</button>
           <div className="text-[12px] text-fg-subtle"><span className="font-mono">{g.origin ? host(g.origin) : 'unknown'}</span> · {owaspCategoryTitles[g.category as keyof typeof owaspCategoryTitles] ?? prettyCat(g.category)}{g.summary && g.summary !== g.proofGapReason ? ' · ' + safeReportText(g.summary) : ''}</div>
         </td>
       </tr>)}</tbody></table>
@@ -662,18 +726,20 @@ export function ReportDoc({ rep, versions, setVersion }: { rep: Rep; versions: n
       <h2 className={H2}>Verified patch diffs</h2>
       {patches.map(p => {
         const patchLocations = Array.isArray(p.codeLocations) ? p.codeLocations.filter(Boolean) : []
-        const patchDiff = typeof p.diff === 'string' ? p.diff : ''
-        return <div key={p.id} className="border-b border-line py-2.5">
-          <div className="mb-1.5 text-[13px] text-fg"><b className="font-medium">{titleById.get(p.findingId) ?? p.findingId}</b><span className="font-mono text-[12px] text-fg-subtle"> · {safeReportText(p.repo)}</span></div>
-          <div className="mb-2.5 mt-0.5 flex flex-wrap gap-[5px]">
-            <Tag tone={p.status === 'withheld' || p.status === 'rejected' ? 'warn' : p.status === 'approved' ? 'accent' : undefined}>{patchStatusLabels[p.status] ?? safeReportText(p.status)}</Tag>
-            <Tag>{callerCompatibilityLabels[p.callerCompatibility] ?? safeReportText(p.callerCompatibility)}</Tag>
-            <Tag>{dynamicRetestLabels[p.dynamicRetestVerdict] ?? safeReportText(p.dynamicRetestVerdict)}</Tag>
+        // Snapshot rows can carry a missing diff; the shared card shows it for draft AND approved patches.
+        const proposal = { ...p, diff: typeof p.diff === 'string' ? p.diff : '' }
+        return <div key={p.id} data-report-patch={p.id} className="min-w-0 border-b border-line py-2.5">
+          <div className="mb-0.5 text-[13px] text-fg">
+            <b className="font-medium">{titleById.get(p.findingId) ?? p.findingId}</b>
+            <span className="font-mono text-[12px] text-fg-subtle"> · {safeReportText(p.repo)}</span>
           </div>
-          {patchLocations.length > 0 && <p className={cn(DOC_P, 'font-mono text-[12px] text-fg-subtle')}>{patchLocations.map(l => `${safeReportText(l.file)}:${l.startLine ?? 0}-${l.endLine ?? 0}`).join(', ')}</p>}
-          {p.status === 'approved' && patchDiff.trim() ? <pre className={RW.pre}>{patchDiff}</pre>
-            : p.status === 'withheld' ? <p className={cn(DOC_P, 'text-fg-subtle')}>Diff withheld automatically because the independent patch reviewer flagged caller compatibility or a gate failure.</p> : null}
-          <PatchProposalReview runId={detail.run.id} proposal={p} onReviewed={refresh} />
+          {patchLocations.length > 0 && <p className={cn(DOC_P, 'mb-0 font-mono text-[12px] text-fg-subtle')}>
+            {patchLocations.map(l => `${safeReportText(l.file)}:${l.startLine ?? 0}-${l.endLine ?? 0}`).join(', ')}
+          </p>}
+          {p.status === 'withheld' && <p className={cn(DOC_P, 'mb-0 text-fg-subtle')}>
+            Diff withheld automatically because the independent patch reviewer flagged caller compatibility or a gate failure.
+          </p>}
+          <PatchProposalCard runId={detail.run.id} proposal={proposal} onReviewed={refresh} />
         </div>
       })}
     </>}

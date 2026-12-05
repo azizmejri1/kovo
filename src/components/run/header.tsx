@@ -391,11 +391,19 @@ export function RunHeader() {
           {item('chat', 'Open the board', () => { setPop(null); nav.openChat(null) }, { right: 'C' })}
           {model.report && item('download', 'Download report (Markdown)', () => {
             setPop(null)
-            downloadReportMarkdown({ data: { runId: r.id, reportId: model.report!.id } }).then(res => download(res.content, res.filename, 'text/markdown; charset=utf-8'), () => toast.show('Could not export the report', { tone: 'error' }))
+            const ver = `report v${model.report!.version}${model.report!.partial ? ' (partial)' : ''}`
+            downloadReportMarkdown({ data: { runId: r.id, reportId: model.report!.id } }).then(res => {
+              download(res.content, res.filename, 'text/markdown; charset=utf-8')
+              toast.show(`Exported Markdown · ${ver}`, { icon: 'download', sub: res.filename })
+            }, () => toast.show('Could not export the report', { tone: 'error' }))
           })}
           {model.report && item('download', 'Export SARIF 2.1.0', () => {
             setPop(null)
-            exportSarifAction({ data: { runId: r.id, reportId: model.report!.id } }).then(res => download(res.content, res.filename, 'application/sarif+json; charset=utf-8'), () => toast.show('Could not export SARIF', { tone: 'error' }))
+            const ver = `report v${model.report!.version}${model.report!.partial ? ' (partial)' : ''}`
+            exportSarifAction({ data: { runId: r.id, reportId: model.report!.id } }).then(res => {
+              download(res.content, res.filename, 'application/sarif+json; charset=utf-8')
+              toast.show(`Exported SARIF · ${ver}`, { icon: 'download', sub: res.filename })
+            }, () => toast.show('Could not export SARIF', { tone: 'error' }))
           })}
           <div className={RW.menuSep} />
           {editable && r.status !== 'waiting' && item('stop', 'Stop run', () => {

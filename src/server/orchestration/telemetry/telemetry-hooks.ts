@@ -9,6 +9,7 @@ import { readRunTelemetrySnapshot, readStoreSetting, writeStoreSetting } from '.
 import {
   bucketDurationSec,
   bucketRepoCount,
+  bucketRunCount,
   classifyModelProvider,
   isTelemetryActive,
   trackOnboardingMilestone,
@@ -47,7 +48,7 @@ export function recordRunCompletedTelemetry(store: TelemetryHookStore, runId: st
       outcome,
       run_mode: mounted > 0 ? 'whitebox' : 'blackbox',
       duration_sec_bucket: bucketDurationSec(Math.max(0, (Date.now() - run.createdAt) / 1000)),
-      total_runs_count: Math.max(1, run.totalRuns),
+      total_runs_count: bucketRunCount(run.totalRuns),
       findings_critical: run.severityCounts.critical ?? 0,
       findings_high: run.severityCounts.high ?? 0,
       findings_medium: run.severityCounts.medium ?? 0,

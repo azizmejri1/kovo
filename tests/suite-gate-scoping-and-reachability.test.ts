@@ -777,6 +777,128 @@ describe('R3 gate speedups (narrow-diff scoping, seeded incremental tsc)', () =>
     const mergeNote = git('notes', '--ref=refs/notes/merge-gate', 'show', branchSha)
     assert.ok(mergeNote.startsWith('merge-gate: PASS '), `expected valid merge-gate note, got: ${mergeNote}`)
   })
+
+  /**
+   * Arms a mini repo whose build/ is missing: a fake `npm run build` (HOLD=1 writes the completion
+   * sentinel first, then hangs), a stub check-prod-deps that records whether the bundle existed when it
+   * ran, one backend suite, and one build-consumer suite. Probe events land in `.gate-probe/events.log`.
+   */
+  function armBackgroundPrebuildRepo(repo: string, git: (...args: string[]) => string, holdBuild: boolean, failCheck?: string): string {
+    rmSync(join(repo, 'build'), { recursive: true, force: true })
+    const probeDir = join(repo, '.gate-probe')
+    mkdirSync(probeDir, { recursive: true })
+    const pkg = JSON.parse(readFileSync(join(repo, 'package.json'), 'utf8'))
+    pkg.scripts.build = 'node fake-vite-build.mjs'
+    writeFileSync(join(repo, 'package.json'), JSON.stringify(pkg, null, 2) + '\n')
+    writeFileSync(
+      join(repo, 'fake-vite-build.mjs'),
+      `import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'\n` +
+        `const log = (e) => appendFileSync('.gate-probe/events.log', e + '\\n')\n` +
+        `const bundle = () => { mkdirSync('build/server', { recursive: true }); mkdirSync('build/client', { recursive: true }); writeFileSync('build/server/server.js', '// bundle\\n') }\n` +
+        (holdBuild
+          ? `bundle()\nlog('build:hold')\nawait new Promise((r) => setTimeout(r, 60000))\nlog('build:hold-finished')\n`
+          : `const deadline = Date.now() + 20000\n` +
+            `while (!existsSync('.gate-probe/backend-started') && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50))\n` +
+            `log(existsSync('.gate-probe/backend-started') ? 'build:overlapped' : 'build:no-overlap')\n` +
+            `bundle()\nlog('build:done')\n`),
+    )
+    rmSync(join(repo, 'scripts/check-prod-deps.ts'))
+    writeFileSync(
+      join(repo, 'scripts/check-prod-deps.ts'),
+      `import { appendFileSync, existsSync } from 'node:fs'\n` +
+        `appendFileSync('.gate-probe/events.log', 'prod-deps:bundle=' + existsSync('build/server/server.js') + '\\n')\n` +
+        `console.log('PASS: check-prod-deps.ts')\n`,
+    )
+    writeFileSync(
+      join(repo, 'src/node-ambient-probe.d.ts'),
+      `declare module 'node:fs' {\n` +
+        `  export function appendFileSync(path: unknown, data: string): void\n` +
+        `}\n` +
+        `declare class URL {\n` +
+        `  constructor(input: string, base?: string)\n` +
+        `  readonly pathname: string\n` +
+        `}\n` +
+        `interface ImportMeta { readonly url: string }\n`,
+    )
+    writeFileSync(
+      join(repo, 'tests/backend-overlap.test.ts'),
+      `import { appendFileSync } from 'node:fs'\n` +
+        `import { test } from 'node:test'\n` +
+        `test('backend suite starts while the bundle is still building', () => {\n` +
+        `  appendFileSync(new URL('../.gate-probe/backend-started', import.meta.url), 'x')\n` +
+        `  appendFileSync(new URL('../.gate-probe/events.log', import.meta.url), 'backend:ran\\n')\n` +
+        `})\n`,
+    )
+    writeFileSync(
+      join(repo, 'tests/bundle-consumer.test.ts'),
+      `import assert from 'node:assert/strict'\n` +
+        `import { appendFileSync, existsSync } from 'node:fs'\n` +
+        `import { test } from 'node:test'\n` +
+        `test('build consumer sees the complete bundle', () => {\n` +
+        `  const ok = existsSync(new URL('../build/server/server.js', import.meta.url).pathname)\n` +
+        `  appendFileSync(new URL('../.gate-probe/events.log', import.meta.url), 'consumer:bundle=' + ok + '\\n')\n` +
+        `  assert.equal(ok, true)\n` +
+        `})\n`,
+    )
+    if (failCheck) {
+      rmSync(join(repo, 'scripts', failCheck))
+      writeFileSync(join(repo, 'scripts', failCheck), `console.log('STUB_FAILURE: ${failCheck}')\nprocess.exit(1)\n`)
+    }
+    git('checkout', '-b', 'feat/background-prebuild')
+    git('add', '-A', '.')
+    git('commit', '-m', 'arm background prebuild fixture')
+    return join(probeDir, 'events.log')
+  }
+
+  test('6. Missing build/: vite prebuild overlaps tsc/static/backend suites; only check-prod-deps + build consumers wait, fail-fast kills it', async (t) => {
+    const { repo, git } = createMiniGateRepo(t)
+    const logDir = makeTempDir(t, 'kovo-prebuild-bg-')
+    const eventsLog = armBackgroundPrebuildRepo(repo, git, false)
+
+    const res = await runWorkerGate(repo, [], {
+      KOVO_GATE_FULL: '1',
+      KOVO_TSC_CACHE_FILE: join(logDir, 'main.tsbuildinfo'),
+      KOVO_FAST_TESTS_POOL: undefined,
+    })
+    assert.equal(res.status, 0, `background-prebuild gate failed:\n${res.stdout}\n${res.stderr}`)
+    assert.ok(res.stdout.includes('prebuild (build/ missing; background)'), `expected background prebuild:\n${res.stdout}`)
+    assert.ok(
+      /fast suites: [1-9]\d* start now, [1-9]\d* build consumer\(s\) wait for the background prebuild/.test(res.stdout),
+      `expected a now/late fast-suite split:\n${res.stdout}`,
+    )
+    assert.ok(res.stdout.includes('PASS: npm run build (background'), `expected build PASS report:\n${res.stdout}`)
+    assert.ok(res.stdout.includes('build-consumer suites (after background prebuild)'), `expected late suite run:\n${res.stdout}`)
+    const events = readFileSync(eventsLog, 'utf8').trim().split('\n')
+    assert.ok(events.includes('build:overlapped'), `a backend suite must run while vite builds: ${events.join(', ')}`)
+    const done = events.indexOf('build:done')
+    assert.ok(done >= 0 && events.indexOf('backend:ran') < done, `backend suite ran before build finished: ${events.join(', ')}`)
+    assert.ok(events.indexOf('prod-deps:bundle=true') > done, `check-prod-deps must run after the build: ${events.join(', ')}`)
+    assert.ok(events.indexOf('consumer:bundle=true') > done, `build consumer must see the bundle: ${events.join(', ')}`)
+    assert.equal(events.filter(e => e.startsWith('prod-deps:')).length, 1, 'check-prod-deps runs exactly once')
+
+    // Fail-fast while the build hangs: the build is killed, its completion sentinel invalidated, the
+    // deferred prod-deps check reported ABORTED, and the build-consumer suite never starts.
+    const { repo: failRepo, git: failGit } = createMiniGateRepo(t)
+    const failEvents = armBackgroundPrebuildRepo(failRepo, failGit, true, 'check-clones.ts')
+    const started = Date.now()
+    const failRes = await runWorkerGate(failRepo, [], {
+      KOVO_GATE_FULL: '1',
+      KOVO_GATE_FAILFAST_GRACE_S: '1',
+      KOVO_TSC_CACHE_FILE: join(logDir, 'fail.tsbuildinfo'),
+      KOVO_FAST_TESTS_POOL: undefined,
+    })
+    assert.notEqual(failRes.status, 0, 'a failing static check must fail the gate')
+    assert.ok(Date.now() - started < 45_000, 'fail-fast must not wait for the hung build')
+    assert.ok(failRes.stderr.includes('prebuild: KILLED'), `expected killed prebuild:\n${failRes.stdout}\n${failRes.stderr}`)
+    assert.ok(
+      failRes.stderr.includes('ABORTED (fail-fast): production dependency reachability'),
+      `deferred prod-deps must be reported ABORTED:\n${failRes.stderr}`,
+    )
+    assert.equal(existsSync(join(failRepo, 'build/server/server.js')), false, 'killed build must invalidate its sentinel')
+    const failLog = readFileSync(failEvents, 'utf8')
+    assert.ok(!failLog.includes('consumer:'), `build consumer must not run after fail-fast: ${failLog}`)
+    assert.ok(!failLog.includes('prod-deps:'), `deferred prod-deps must not run after fail-fast: ${failLog}`)
+  })
   })
 })
 

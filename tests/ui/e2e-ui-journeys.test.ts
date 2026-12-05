@@ -4,7 +4,7 @@ import type { ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { existsSync, readFileSync } from 'node:fs'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 import { createServer as createNetServer } from 'node:net'
@@ -424,6 +424,219 @@ function withSqlite<T>(dataDir: string, fn: (db: DatabaseSync) => T): T {
   }
 }
 
+/**
+ * Modal geometry invariants: inside the viewport, zero horizontal overflow, Cancel/Back and the
+ * primary submit visible below the body without overlapping, and (optionally) 3 unclipped radio cards.
+ */
+async function assertDialogGeometry(page: Page, label: string, opts?: { expectRadios?: boolean }): Promise<void> {
+  interface BoxRect {
+    left: number
+    top: number
+    right: number
+    bottom: number
+    width: number
+    height: number
+  }
+  interface RadioRect extends BoxRect {
+    scrollWidth: number
+    clientWidth: number
+    scrollHeight: number
+    clientHeight: number
+  }
+  const geo = await page.evaluate(() => {
+    const dlg = document.querySelector('[role="dialog"]') as HTMLElement | null
+    if (!dlg) return null
+    const vp = { width: window.innerWidth, height: window.innerHeight }
+    const rect = dlg.getBoundingClientRect()
+    const body = dlg.querySelector('[data-slot="dialog-body"]') as HTMLElement | null
+    const footer = dlg.querySelector('[data-slot="dialog-footer"]') as HTMLElement | null
+    const radios: RadioRect[] = Array.from(dlg.querySelectorAll('[role="radio"]')).map(el => {
+      const r = el.getBoundingClientRect()
+      return {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+        width: r.width,
+        height: r.height,
+        scrollWidth: el.scrollWidth,
+        clientWidth: el.clientWidth,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+      }
+    })
+    const secondaryBtn = Array.from(footer?.querySelectorAll('button') ?? []).find(b => /^(Cancel|Back)$/.test(b.textContent?.trim() ?? ''))
+    const submitBtn = footer?.querySelector('button[type="submit"]') as HTMLElement | null
+    const [bodyRect, footerRect, secondaryBtnRect, submitBtnRect] = [body, footer, secondaryBtn ?? null, submitBtn].map(
+      (el): BoxRect | null => {
+        if (!el) return null
+        const r = el.getBoundingClientRect()
+        return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height }
+      },
+    )
+    return {
+      vp,
+      dialog: {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+        width: rect.width,
+        height: rect.height,
+        scrollWidth: dlg.scrollWidth,
+        clientWidth: dlg.clientWidth,
+      },
+      body: body ? {
+        rect: bodyRect!,
+        scrollWidth: body.scrollWidth,
+        clientWidth: body.clientWidth,
+      } : null,
+      footer: footerRect,
+      secondaryBtn: secondaryBtnRect,
+      submitBtn: submitBtnRect,
+      radios,
+    }
+  })
+  assert.ok(geo, `${label}: dialog must exist`)
+  assert.ok(geo.dialog.left >= -1, `${label}: dialog left (${geo.dialog.left}) must be inside viewport`)
+  assert.ok(geo.dialog.top >= -1, `${label}: dialog top (${geo.dialog.top}) must be inside viewport`)
+  assert.ok(geo.dialog.right <= geo.vp.width + 1, `${label}: dialog right (${geo.dialog.right}) exceeds viewport (${geo.vp.width})`)
+  assert.ok(geo.dialog.bottom <= geo.vp.height + 1, `${label}: dialog bottom (${geo.dialog.bottom}) exceeds viewport (${geo.vp.height})`)
+  assert.ok(geo.dialog.width >= 400 && geo.dialog.width <= 900, `${label}: dialog width (${geo.dialog.width}) out of [400, 900]`)
+  assert.ok(
+    geo.dialog.scrollWidth <= geo.dialog.clientWidth + 2,
+    `${label}: dialog has horizontal overflow (${geo.dialog.scrollWidth} > ${geo.dialog.clientWidth})`,
+  )
+  assert.ok(geo.body, `${label}: dialog body must exist`)
+  assert.ok(
+    geo.body.scrollWidth <= geo.body.clientWidth + 2,
+    `${label}: dialog body has horizontal overflow (${geo.body.scrollWidth} > ${geo.body.clientWidth})`,
+  )
+
+  // Primary submit/Continue & Cancel/Back buttons must fit inside viewport and never overlap each other or body content.
+  assert.ok(geo.secondaryBtn && geo.submitBtn && geo.footer, `${label}: footer, Cancel/Back, and Primary buttons must exist`)
+  for (const [name, btn] of [['Secondary', geo.secondaryBtn], ['Primary', geo.submitBtn]] as const) {
+    assert.ok(btn.width > 0 && btn.height > 0, `${label}: ${name} button must be visible`)
+    assert.ok(
+      btn.left >= 0 && btn.top >= 0 && btn.right <= geo.vp.width && btn.bottom <= geo.vp.height,
+      `${label}: ${name} button must fit inside viewport`,
+    )
+    assert.ok(btn.top >= geo.body.rect.bottom - 1, `${label}: ${name} button must not overlap dialog body`)
+  }
+  assert.ok(geo.secondaryBtn.right <= geo.submitBtn.left + 1, `${label}: Secondary and Primary buttons must not overlap`)
+
+  if (opts?.expectRadios) {
+    // All 3 auth mode radio cards must expand to fit wrapped content with zero clipping or mutual overlap.
+    const radios: RadioRect[] = geo.radios
+    assert.equal(radios.length, 3, `${label}: expected 3 authentication mode cards`)
+    for (let i = 0; i < radios.length; i += 1) {
+      const card = radios[i]!
+      assert.ok(card.height >= 40, `${label}: mode card ${i} height (${card.height}px) must not collapse to single-line button`)
+      assert.ok(
+        card.scrollWidth <= card.clientWidth + 2,
+        `${label}: mode card ${i} horizontal overflow (${card.scrollWidth} > ${card.clientWidth})`,
+      )
+      assert.ok(
+        card.scrollHeight <= card.clientHeight + 2,
+        `${label}: mode card ${i} vertical text overflow (${card.scrollHeight} > ${card.clientHeight})`,
+      )
+      for (let j = i + 1; j < radios.length; j += 1) {
+        const other = radios[j]!
+        const overlapX = Math.min(card.right, other.right) - Math.max(card.left, other.left)
+        const overlapY = Math.min(card.bottom, other.bottom) - Math.max(card.top, other.top)
+        assert.ok(!(overlapX > 1 && overlapY > 1), `${label}: mode cards ${i} and ${j} overlap by ${overlapX}x${overlapY}px`)
+      }
+    }
+  }
+}
+
+type Appearance = 'light' | 'dark'
+const QA_VIEWPORTS = [
+  { width: 1280, height: 720 },
+  { width: 1440, height: 900 },
+] as const
+const QA_APPEARANCES: readonly Appearance[] = ['light', 'dark']
+const SHOT_DIR = process.env.KOVO_UI_SCREENSHOT_DIR?.trim() || ''
+
+async function captureShot(page: Page, name: string): Promise<void> {
+  if (!SHOT_DIR) return
+  await mkdir(SHOT_DIR, { recursive: true })
+  await page.screenshot({ path: join(SHOT_DIR, `${name}.png`) })
+}
+
+/** Persist the appearance the root boot script reads, reload, and confirm the resolved theme. */
+async function applyAppearance(page: Page, appearance: Appearance): Promise<void> {
+  await page.evaluate(a => localStorage.setItem('kovo-appearance', a), appearance)
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await page.waitForFunction(a => document.documentElement.dataset.theme === a, appearance, { timeout: 10_000 })
+}
+
+/** Press the modal backdrop well outside the popup (top-left corner, above the top-anchored dialog). */
+async function pressBackdrop(page: Page): Promise<void> {
+  await page.mouse.click(6, 6)
+  await delay(250)
+}
+
+interface ContrastProbe {
+  ratio: number
+  fg: [number, number, number]
+  bg: [number, number, number]
+}
+
+/**
+ * WCAG contrast of an element's computed text color against the nearest opaque ancestor
+ * background. Colors resolve through a 1x1 canvas so `color-mix()` / `oklab()` values work.
+ * (Callbacks stay anonymous: tsx's keep-names `__name` helper does not exist in the page.)
+ */
+async function textContrast(page: Page, selector: string): Promise<ContrastProbe | null> {
+  return page.evaluate(sel => {
+    const el = document.querySelector(sel) as HTMLElement | null
+    if (!el) return null
+    const ctx = document.createElement('canvas').getContext('2d', { willReadFrequently: true })!
+    const chain: string[] = [getComputedStyle(el).color]
+    for (let node: HTMLElement | null = el; node; node = node.parentElement) chain.push(getComputedStyle(node).backgroundColor)
+    const [fg, ...backgrounds] = chain.map(css => {
+      ctx.clearRect(0, 0, 1, 1)
+      ctx.fillStyle = '#000'
+      ctx.fillStyle = css
+      ctx.fillRect(0, 0, 1, 1)
+      const d = ctx.getImageData(0, 0, 1, 1).data
+      return [d[0]!, d[1]!, d[2]!, d[3]! / 255] as [number, number, number, number]
+    })
+    const bg = backgrounds.find(c => c[3] > 0.95) ?? [255, 255, 255, 1]
+    const [l1, l2] = [fg!, bg].map(c => {
+      const [r, g, b] = c.slice(0, 3).map(v => {
+        const x = v / 255
+        return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4
+      }) as [number, number, number]
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b
+    }).sort((a, b) => b - a) as [number, number]
+    return { ratio: (l1 + 0.05) / (l2 + 0.05), fg: [fg![0], fg![1], fg![2]], bg: [bg[0], bg[1], bg[2]] }
+  }, selector)
+}
+
+/** Horizontal overflow + clipped-text invariants for the page's primary containers. */
+async function assertNoPageOverflow(page: Page, label: string): Promise<void> {
+  const overflow = await page.evaluate(() => {
+    const doc = document.scrollingElement ?? document.documentElement
+    const main = document.querySelector('main') as HTMLElement | null
+    return {
+      doc: { scrollWidth: doc.scrollWidth, clientWidth: doc.clientWidth },
+      main: main ? { scrollWidth: main.scrollWidth, clientWidth: main.clientWidth } : null,
+    }
+  })
+  assert.ok(
+    overflow.doc.scrollWidth <= overflow.doc.clientWidth + 1,
+    `${label}: page has horizontal overflow (${overflow.doc.scrollWidth} > ${overflow.doc.clientWidth})`,
+  )
+  if (overflow.main) {
+    assert.ok(
+      overflow.main.scrollWidth <= overflow.main.clientWidth + 1,
+      `${label}: <main> has horizontal overflow (${overflow.main.scrollWidth} > ${overflow.main.clientWidth})`,
+    )
+  }
+}
+
 const MODEL_KEY_1 = 'sk-or-v1-e2e-first-profile-secret-11111111'
 const MODEL_KEY_2 = 'sk-or-v1-e2e-second-profile-secret-22222222'
 
@@ -557,112 +770,8 @@ describe('Pillar 1 — Real Headless Playwright Full-Stack E2E Golden Journeys',
     await dialog.waitFor({ state: 'visible', timeout: 10_000 })
     await dialog.getByRole('heading', { name: 'Add test account' }).waitFor({ state: 'visible', timeout: 5_000 })
 
-    async function assertPersonaFormDialogGeometry(label: string, opts?: { expectRadios?: boolean }) {
-      interface BoxRect {
-        left: number
-        top: number
-        right: number
-        bottom: number
-        width: number
-        height: number
-      }
-      interface RadioRect extends BoxRect {
-        scrollWidth: number
-        clientWidth: number
-        scrollHeight: number
-        clientHeight: number
-      }
-      const geo = await page!.evaluate(() => {
-        const dlg = document.querySelector('[role="dialog"]') as HTMLElement | null
-        if (!dlg) return null
-        const vp = { width: window.innerWidth, height: window.innerHeight }
-        const rect = dlg.getBoundingClientRect()
-        const body = dlg.querySelector('[data-slot="dialog-body"]') as HTMLElement | null
-        const footer = dlg.querySelector('[data-slot="dialog-footer"]') as HTMLElement | null
-        const radios: RadioRect[] = Array.from(dlg.querySelectorAll('[role="radio"]')).map(el => {
-          const r = el.getBoundingClientRect()
-          return {
-            left: r.left,
-            top: r.top,
-            right: r.right,
-            bottom: r.bottom,
-            width: r.width,
-            height: r.height,
-            scrollWidth: el.scrollWidth,
-            clientWidth: el.clientWidth,
-            scrollHeight: el.scrollHeight,
-            clientHeight: el.clientHeight,
-          }
-        })
-        const secondaryBtn = Array.from(footer?.querySelectorAll('button') ?? []).find(b => /^(Cancel|Back)$/.test(b.textContent?.trim() ?? ''))
-        const submitBtn = footer?.querySelector('button[type="submit"]') as HTMLElement | null
-        const [bodyRect, footerRect, secondaryBtnRect, submitBtnRect] = [body, footer, secondaryBtn ?? null, submitBtn].map(
-          (el): BoxRect | null => {
-            if (!el) return null
-            const r = el.getBoundingClientRect()
-            return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height }
-          },
-        )
-        return {
-          vp,
-          dialog: {
-            left: rect.left,
-            top: rect.top,
-            right: rect.right,
-            bottom: rect.bottom,
-            width: rect.width,
-            height: rect.height,
-            scrollWidth: dlg.scrollWidth,
-            clientWidth: dlg.clientWidth,
-          },
-          body: body ? {
-            rect: bodyRect!,
-            scrollWidth: body.scrollWidth,
-            clientWidth: body.clientWidth,
-          } : null,
-          footer: footerRect,
-          secondaryBtn: secondaryBtnRect,
-          submitBtn: submitBtnRect,
-          radios,
-        }
-      })
-      assert.ok(geo, `${label}: dialog must exist`)
-      assert.ok(geo.dialog.left >= -1, `${label}: dialog left (${geo.dialog.left}) must be inside viewport`)
-      assert.ok(geo.dialog.top >= -1, `${label}: dialog top (${geo.dialog.top}) must be inside viewport`)
-      assert.ok(geo.dialog.right <= geo.vp.width + 1, `${label}: dialog right (${geo.dialog.right}) exceeds viewport (${geo.vp.width})`)
-      assert.ok(geo.dialog.bottom <= geo.vp.height + 1, `${label}: dialog bottom (${geo.dialog.bottom}) exceeds viewport (${geo.vp.height})`)
-      assert.ok(geo.dialog.width >= 400 && geo.dialog.width <= 900, `${label}: dialog width (${geo.dialog.width}) out of [400, 900]`)
-      assert.ok(geo.dialog.scrollWidth <= geo.dialog.clientWidth + 2, `${label}: dialog has horizontal overflow (${geo.dialog.scrollWidth} > ${geo.dialog.clientWidth})`)
-      assert.ok(geo.body, `${label}: dialog body must exist`)
-      assert.ok(geo.body.scrollWidth <= geo.body.clientWidth + 2, `${label}: dialog body has horizontal overflow (${geo.body.scrollWidth} > ${geo.body.clientWidth})`)
-
-      // Primary submit/Continue & Cancel/Back buttons must fit inside viewport and never overlap each other or body content.
-      assert.ok(geo.secondaryBtn && geo.submitBtn && geo.footer, `${label}: footer, Cancel/Back, and Primary buttons must exist`)
-      for (const [name, btn] of [['Secondary', geo.secondaryBtn], ['Primary', geo.submitBtn]] as const) {
-        assert.ok(btn.width > 0 && btn.height > 0, `${label}: ${name} button must be visible`)
-        assert.ok(btn.left >= 0 && btn.top >= 0 && btn.right <= geo.vp.width && btn.bottom <= geo.vp.height, `${label}: ${name} button must fit inside viewport`)
-        assert.ok(btn.top >= geo.body.rect.bottom - 1, `${label}: ${name} button must not overlap dialog body`)
-      }
-      assert.ok(geo.secondaryBtn.right <= geo.submitBtn.left + 1, `${label}: Secondary and Primary buttons must not overlap`)
-
-      if (opts?.expectRadios) {
-        // All 3 auth mode radio cards must expand to fit wrapped content with zero clipping or mutual overlap.
-        const radios: RadioRect[] = geo.radios
-        assert.equal(radios.length, 3, `${label}: expected 3 authentication mode cards`)
-        for (let i = 0; i < radios.length; i += 1) {
-          const card = radios[i]!
-          assert.ok(card.height >= 40, `${label}: mode card ${i} height (${card.height}px) must not collapse to single-line button`)
-          assert.ok(card.scrollWidth <= card.clientWidth + 2, `${label}: mode card ${i} horizontal overflow (${card.scrollWidth} > ${card.clientWidth})`)
-          assert.ok(card.scrollHeight <= card.clientHeight + 2, `${label}: mode card ${i} vertical text overflow (${card.scrollHeight} > ${card.clientHeight})`)
-          for (let j = i + 1; j < radios.length; j += 1) {
-            const other = radios[j]!
-            const overlapX = Math.min(card.right, other.right) - Math.max(card.left, other.left)
-            const overlapY = Math.min(card.bottom, other.bottom) - Math.max(card.top, other.top)
-            assert.ok(!(overlapX > 1 && overlapY > 1), `${label}: mode cards ${i} and ${j} overlap by ${overlapX}x${overlapY}px`)
-          }
-        }
-      }
-    }
+    const assertPersonaFormDialogGeometry = (label: string, opts?: { expectRadios?: boolean }) =>
+      assertDialogGeometry(page!, label, opts)
 
     // 1. Step 1 (Account): Account label is auto-populated with "User A" and legacy Handle/canaryMarkers are completely GONE.
     const labelInput = dialog.locator('input[name="roleLabel"]')
@@ -710,6 +819,15 @@ describe('Pillar 1 — Real Headless Playwright Full-Stack E2E Golden Journeys',
     await dialog.getByRole('button', { name: 'Back', exact: true }).waitFor({ state: 'visible', timeout: 5_000 })
     await dialog.getByRole('button', { name: 'Forward', exact: true }).waitFor({ state: 'visible', timeout: 5_000 })
     await dialog.getByRole('button', { name: 'Reload', exact: true }).waitFor({ state: 'visible', timeout: 5_000 })
+
+    // A stray press on the thin backdrop strip must never kill the live sign-in session.
+    await page.mouse.click(4, Math.round(browserGeo.vp.height / 2))
+    await delay(250)
+    assert.equal(
+      await page.locator('[role="dialog"][data-capture-active="true"]').count(),
+      1,
+      'Backdrop press must not dismiss the live sign-in browser',
+    )
 
     // Address bar must NEVER revert while user deletes or types across SSE frame ticks.
     await addressBar.click()
@@ -776,6 +894,15 @@ describe('Pillar 1 — Real Headless Playwright Full-Stack E2E Golden Journeys',
     await allowlistTextarea.waitFor({ state: 'visible', timeout: 5_000 })
     await allowlistTextarea.fill(`${targetServer.origin}\n${clerkServer.origin}`)
 
+    // A dirty wizard (pasted credential) survives a stray backdrop press with every field intact.
+    await pressBackdrop(page)
+    assert.equal(await dialog.isVisible(), true, 'Backdrop press must not dismiss a dirty PersonaFormModal')
+    assert.equal(
+      await clerkCookieInput.inputValue(),
+      `__client=${clerkServer.expectedClientCookie}`,
+      'Pasted credential must survive a backdrop press',
+    )
+
     await dialog.getByRole('button', { name: 'Save test account', exact: true }).click()
     await dialog.waitFor({ state: 'hidden', timeout: 10_000 })
 
@@ -790,11 +917,22 @@ describe('Pillar 1 — Real Headless Playwright Full-Stack E2E Golden Journeys',
     assert.equal(sectionText.includes(clerkServer.expectedClientCookie), false, 'Clerk __client secret must never render in DOM')
 
     // Click "Verify sign-in" to exercise the real Clerk FAPI -> JWT mint -> target SaaS verification flow.
-    await personasSection.getByRole('button', { name: 'Verify sign-in', exact: true }).click()
-    await personasSection.getByRole('button', { name: 'Verify sign-in ✓', exact: true }).waitFor({
+    // The label stays "Verify sign-in" (no width shift, no glyph in the accessible name); the badge carries the verdict.
+    const verifyButton = personasSection.getByRole('button', { name: 'Verify sign-in', exact: true })
+    const verifyWidthBefore = (await verifyButton.boundingBox())?.width ?? 0
+    await verifyButton.click()
+    await personasSection.locator('[data-slot="persona-verify"][data-verify-status="ok"]').waitFor({
       state: 'visible',
       timeout: 15_000,
     })
+    await personasSection.getByText('Verified', { exact: true }).waitFor({ state: 'visible', timeout: 5_000 })
+    assert.equal(await verifyButton.innerText(), 'Verify sign-in', 'Verify button label must stay stable after success')
+    assert.equal(await personasSection.getByRole('button', { name: /✓/ }).count(), 0, 'No check-mark glyph in button names')
+    const verifyWidthAfter = (await verifyButton.boundingBox())?.width ?? 0
+    assert.ok(
+      Math.abs(verifyWidthAfter - verifyWidthBefore) <= 1,
+      `Verify button width must not shift (${verifyWidthBefore} -> ${verifyWidthAfter})`,
+    )
     const verifiedText = await personasSection.innerText()
     assert.match(verifiedText, /HTTP 200/, 'Verify sign-in must display HTTP 200 badge')
     assert.match(verifiedText, /Clerk \(auto-refresh/, 'Verify sign-in must display Clerk auto-refresh adapter hint')
@@ -807,6 +945,182 @@ describe('Pillar 1 — Real Headless Playwright Full-Stack E2E Golden Journeys',
       headers: { Cookie: `__session=${clerkServer.mintedJwts.at(-1)}` },
     })
     assert.equal(authedMe.status, 200, 'Mock SaaS /api/me must return 200 with minted Clerk JWT')
+    assert.deepEqual(pageErrors, [], `Unexpected browser pageerror(s): ${pageErrors.join('; ')}`)
+  })
+
+  it('Journey 2b: Modal + Test Accounts geometry, contrast, and backdrop guards at 1280x720 / 1440x900 in light and dark', async t => {
+    if (skipReason || !page || !kovo) {
+      t.skip(skipReason ?? 'Browser setup unavailable')
+      return
+    }
+    assert.ok(projectId, 'Journey 1 must have created a project')
+    // A const binding keeps the narrowed Page type stable across the QA loop.
+    const qaPage: Page = page
+
+    for (const vp of QA_VIEWPORTS) {
+      for (const appearance of QA_APPEARANCES) {
+        const tag = `${vp.width}x${vp.height}-${appearance}`
+        await qaPage.setViewportSize(vp)
+        await applyAppearance(qaPage, appearance)
+
+        // Test Accounts list: zero overflow, unclipped and non-overlapping row actions.
+        await qaPage.getByRole('tab', { name: /^Test Accounts/ }).click()
+        const personasSection = qaPage.getByRole('region', { name: 'Test accounts' })
+        await personasSection.waitFor({ state: 'visible', timeout: 10_000 })
+        await personasSection.locator('[data-slot="persona-meta"]').first().waitFor({ state: 'visible', timeout: 5_000 })
+        await assertNoPageOverflow(qaPage, `Test Accounts ${tag}`)
+        const rowActions = await qaPage.evaluate(() => {
+          const row = document.querySelector('[data-slot="persona-row-actions"]')
+          return Array.from(row?.querySelectorAll('button') ?? []).map(b => {
+            const r = b.getBoundingClientRect()
+            return {
+              left: r.left,
+              right: r.right,
+              top: r.top,
+              bottom: r.bottom,
+              scrollHeight: b.scrollHeight,
+              clientHeight: b.clientHeight,
+              scrollWidth: b.scrollWidth,
+              clientWidth: b.clientWidth,
+            }
+          })
+        })
+        assert.ok(rowActions.length >= 3, `Test Accounts ${tag}: expected Verify / Edit / Delete row actions`)
+        for (let i = 0; i < rowActions.length; i += 1) {
+          const btn = rowActions[i]!
+          assert.ok(btn.scrollHeight <= btn.clientHeight + 2, `Test Accounts ${tag}: row action ${i} clips text vertically`)
+          assert.ok(btn.scrollWidth <= btn.clientWidth + 2, `Test Accounts ${tag}: row action ${i} clips text horizontally`)
+          const next = rowActions[i + 1]
+          if (next) assert.ok(btn.right <= next.left + 1, `Test Accounts ${tag}: row actions ${i} and ${i + 1} overlap`)
+        }
+        assert.match(await personasSection.locator('[data-slot="persona-meta"]').first().innerText(), /^Allowlist: \S/)
+
+        // Status labels + bare button hover, probed on throwaway elements so every theme token is exercised.
+        const probes = await qaPage.evaluate(() => {
+          const host = document.createElement('div')
+          host.id = 'qa-probes'
+          host.style.cssText =
+            'position:fixed;left:8px;bottom:8px;z-index:2147483647;padding:8px;background:var(--panel);display:flex;gap:8px'
+          host.innerHTML = [
+            '<span class="state" data-status="paused" id="qa-state-paused"><i></i>Paused</span>',
+            '<span class="state" data-status="failed" id="qa-state-failed"><i></i>Failed</span>',
+            '<span id="qa-bad-ref" style="color:var(--bad)">x</span>',
+            '<span id="qa-warn-ref" style="color:var(--warn)">x</span>',
+            '<button type="button" id="qa-plain-button">Plain</button>',
+          ].join('')
+          document.body.append(host)
+          const [failed, bad, warn] = ['qa-state-failed', 'qa-bad-ref', 'qa-warn-ref'].map(
+            id => getComputedStyle(document.getElementById(id)!).color,
+          )
+          const pausedDot = getComputedStyle(document.querySelector('#qa-state-paused i')!).backgroundColor
+          return { failed, bad, pausedDot, warn }
+        })
+        assert.equal(probes.failed, probes.bad, `${tag}: a failed status must read as an error (--bad)`)
+        assert.equal(probes.pausedDot, probes.warn, `${tag}: warning dots keep --warn`)
+        const pausedContrast = await textContrast(qaPage, '#qa-state-paused')
+        assert.ok(
+          pausedContrast && pausedContrast.ratio >= 4.5,
+          `${tag}: warning status text contrast ${pausedContrast?.ratio.toFixed(2)} < 4.5`,
+        )
+        await qaPage.hover('#qa-plain-button')
+        await delay(300)
+        const hoverProbe = await qaPage.evaluate(() => {
+          const ctx = document.createElement('canvas').getContext('2d', { willReadFrequently: true })!
+          const root = getComputedStyle(document.documentElement)
+          const colors = [
+            getComputedStyle(document.getElementById('qa-plain-button')!).backgroundColor,
+            root.getPropertyValue('--bg').trim(),
+            root.getPropertyValue('--sunk').trim(),
+          ]
+          const [hover, bg, sunk] = colors.map(css => {
+            ctx.clearRect(0, 0, 1, 1)
+            ctx.fillStyle = css
+            ctx.fillRect(0, 0, 1, 1)
+            const [r, g, b] = Array.from(ctx.getImageData(0, 0, 1, 1).data)
+            return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!
+          })
+          return { hover: hover!, bg: bg!, sunk: sunk! }
+        })
+        if (appearance === 'dark') {
+          assert.ok(
+            hoverProbe.hover > hoverProbe.bg,
+            `${tag}: hovered bare button must sit above the page (${hoverProbe.hover} <= ${hoverProbe.bg})`,
+          )
+          assert.ok(hoverProbe.hover > hoverProbe.sunk, `${tag}: hovered bare button must not sink to --sunk`)
+        }
+        await qaPage.mouse.move(vp.width / 2, 4)
+        await qaPage.evaluate(() => document.getElementById('qa-probes')?.remove())
+        await captureShot(qaPage, `test-accounts-${tag}`)
+
+        // PersonaFormModal: a clean wizard still dismisses on a backdrop press...
+        const dialog = qaPage.getByRole('dialog')
+        await personasSection.getByRole('button', { name: 'Add test account', exact: true }).click()
+        await dialog.waitFor({ state: 'visible', timeout: 10_000 })
+        await assertDialogGeometry(qaPage, `PersonaFormModal ${tag}`)
+        await pressBackdrop(qaPage)
+        await dialog.waitFor({ state: 'hidden', timeout: 5_000 })
+        // ...but a dirty one does not, and keeps the in-progress value.
+        await personasSection.getByRole('button', { name: 'Add test account', exact: true }).click()
+        await dialog.waitFor({ state: 'visible', timeout: 10_000 })
+        const labelInput = dialog.locator('input[name="roleLabel"]')
+        await labelInput.fill('QA dirty label')
+        await pressBackdrop(qaPage)
+        assert.equal(await dialog.isVisible(), true, `PersonaFormModal ${tag}: backdrop press must not dismiss a dirty form`)
+        assert.equal(await labelInput.inputValue(), 'QA dirty label')
+        const noteContrast = await textContrast(qaPage, '[data-slot="persona-footer-note"]')
+        assert.ok(
+          noteContrast && noteContrast.ratio >= 4.5,
+          `PersonaFormModal ${tag}: footer note contrast ${noteContrast?.ratio.toFixed(2)} < 4.5`,
+        )
+        await captureShot(qaPage, `persona-form-modal-${tag}`)
+        await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
+        await dialog.waitFor({ state: 'hidden', timeout: 5_000 })
+
+        // New Run sheet: same guards, plus a single-row footer whose summary truncates instead of wrapping.
+        await qaPage.getByRole('button', { name: 'New run', exact: true }).click()
+        await dialog.waitFor({ state: 'visible', timeout: 10_000 })
+        await assertDialogGeometry(qaPage, `New Run ${tag}`)
+        const footer = await qaPage.evaluate(() => {
+          const dlg = document.querySelector('[role="dialog"]')
+          const summary = dlg?.querySelector('[data-slot="new-run-footer-summary"]') as HTMLElement | null
+          const submit = dlg?.querySelector('[data-slot="dialog-footer"] button[type="submit"]') as HTMLElement | null
+          if (!summary || !submit) return null
+          const sr = summary.getBoundingClientRect()
+          const br = submit.getBoundingClientRect()
+          return {
+            summary: {
+              right: sr.right,
+              mid: sr.top + sr.height / 2,
+              scrollHeight: summary.scrollHeight,
+              clientHeight: summary.clientHeight,
+            },
+            submit: { left: br.left, mid: br.top + br.height / 2 },
+            buttons: Array.from(dlg!.querySelectorAll('[data-slot="dialog-footer"] button')).map(b => b.getBoundingClientRect().left),
+          }
+        })
+        assert.ok(footer, `New Run ${tag}: footer summary and submit must render`)
+        assert.ok(
+          footer.summary.scrollHeight <= footer.summary.clientHeight + 2,
+          `New Run ${tag}: footer summary text is clipped vertically`,
+        )
+        assert.ok(Math.abs(footer.summary.mid - footer.submit.mid) <= 4, `New Run ${tag}: footer summary must share the button row`)
+        assert.ok(footer.summary.right <= Math.min(...footer.buttons) + 1, `New Run ${tag}: footer summary overlaps the footer buttons`)
+        await pressBackdrop(qaPage)
+        await dialog.waitFor({ state: 'hidden', timeout: 5_000 })
+        await qaPage.getByRole('button', { name: 'New run', exact: true }).click()
+        await dialog.waitFor({ state: 'visible', timeout: 10_000 })
+        await dialog.locator('input[name="budgetUsd"]').fill('7')
+        await pressBackdrop(qaPage)
+        assert.equal(await dialog.isVisible(), true, `New Run ${tag}: backdrop press must not dismiss an edited setup`)
+        await captureShot(qaPage, `new-run-${tag}`)
+        await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
+        await dialog.waitFor({ state: 'hidden', timeout: 5_000 })
+      }
+    }
+
+    // Restore the defaults later journeys assume (reload also resets the New Run draft).
+    await qaPage.setViewportSize({ width: 1440, height: 900 })
+    await applyAppearance(qaPage, 'light')
     assert.deepEqual(pageErrors, [], `Unexpected browser pageerror(s): ${pageErrors.join('; ')}`)
   })
 

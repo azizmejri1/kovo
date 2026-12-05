@@ -8,10 +8,12 @@ import type { ClientRequest, IncomingHttpHeaders, IncomingMessage, ServerRespons
 import { connect as netConnect } from 'node:net'
 import type { Socket as NetSocket } from 'node:net'
 import type { Duplex } from 'node:stream'
+import { DEFAULT_MAX_TUNNEL_LIFETIME_MS } from '../../core/budgets/run-safety-budgets-bounds.ts'
 import { defaultScopeEvaluator } from '../../core/scope/spi.ts'
 import { isIpLiteralHost } from '../../public-suffix.ts'
 import { createPinnedLookup, matchesOriginList, resolveAndValidateHost } from './gateway-address.ts'
 import {
+  bindEgressKillSwitchSignal,
   DEFAULT_MAX_RESPONSE_BYTES,
   DEFAULT_TIMEOUT_MS,
   HOP_BY_HOP_HEADERS,
@@ -21,6 +23,7 @@ import {
 import { EgressDeniedError } from './gateway-types.ts'
 import type { EgressGatewayHost, PinnedAddress } from './gateway-types.ts'
 import type { EgressPolicy, LoopbackProxyPolicy } from './gateway.ts'
+import type { GlobalKillSwitch } from '../../kill-switch.ts'
 
 export function parseConnectAuthority(
   rawAuthority: string,
@@ -93,7 +96,92 @@ export interface LoopbackProxyRuntime {
   readonly host: EgressGatewayHost
   readonly defaultState: LoopbackProxyPolicy
   authenticate(req: IncomingMessage): LoopbackProxyPolicy | null
-  trackSocket(socket: Duplex): void
+  /**
+   * Track a live socket for proxy `close()`; when `binding` (the authenticated policy state) is
+   * given, also for that binding's `severAll()` / `unregister()`.
+   */
+  trackSocket(socket: Duplex, binding?: LoopbackProxyPolicy): void
+}
+
+function killSwitchScopeLabel(tenantId: string | null): string {
+  return tenantId ? `tenant "${tenantId}"` : 'global'
+}
+
+/**
+ * Binds the live kill switch to one proxied flow right before dialing (closing the window between
+ * the early `isActive` check and the dial). On failure it records `kill_switch_active` and returns
+ * `null`; callers fail closed with 403.
+ */
+function bindLoopbackFlowKillSwitch(
+  ks: GlobalKillSwitch,
+  tenantId: string | null,
+  policy: EgressPolicy,
+  target: { url: string; origin: string },
+): { signal: AbortSignal; release: () => void } | null {
+  try {
+    return bindEgressKillSwitchSignal(ks, undefined, tenantId)
+  } catch {
+    policy.onDenied?.({
+      ...target,
+      code: 'kill_switch_active',
+      reason: `Kill switch active for ${killSwitchScopeLabel(tenantId)} scope.`,
+    })
+    return null
+  }
+}
+
+/**
+ * Arms one bound flow: a kill-switch trip records `kill_switch_active` and tears both legs down
+ * immediately; hitting the `DEFAULT_MAX_TUNNEL_LIFETIME_MS` ceiling records `tunnel_lifetime_exceeded`
+ * and tears them down the same way. The binding (signal listener,
+ * timer, kill-switch registration) is released on the first `close` of any leg.
+ */
+function armLoopbackFlowGuards(flow: {
+  bound: { signal: AbortSignal; release: () => void }
+  tenantId: string | null
+  policy: EgressPolicy
+  target: { url: string; origin: string }
+  legs: readonly { once(event: 'close', listener: () => void): unknown }[]
+  teardown: () => void
+}): void {
+  const { bound, policy, target } = flow
+  let done = false
+  const finish = (): boolean => {
+    if (done) return false
+    done = true
+    bound.signal.removeEventListener('abort', onAbort)
+    clearTimeout(lifetimeTimer)
+    bound.release()
+    return true
+  }
+  const onAbort = () => {
+    if (!finish()) return
+    try {
+      policy.onDenied?.({
+        ...target,
+        code: 'kill_switch_active',
+        reason: `Kill switch tripped for ${killSwitchScopeLabel(flow.tenantId)} scope; open tunnel severed.`,
+      })
+    } finally {
+      flow.teardown()
+    }
+  }
+  const lifetimeTimer = setTimeout(() => {
+    if (!finish()) return
+    try {
+      policy.onDenied?.({
+        ...target,
+        code: 'tunnel_lifetime_exceeded',
+        reason: `Proxied flow exceeded the ${DEFAULT_MAX_TUNNEL_LIFETIME_MS} ms lifetime ceiling; tunnel severed.`,
+      })
+    } finally {
+      flow.teardown()
+    }
+  }, DEFAULT_MAX_TUNNEL_LIFETIME_MS)
+  lifetimeTimer.unref?.()
+  for (const leg of flow.legs) leg.once('close', () => void finish())
+  if (bound.signal.aborted) onAbort()
+  else bound.signal.addEventListener('abort', onAbort, { once: true })
 }
 
 /** Authenticated plain-HTTP proxy request (absolute-form `http(s)://` request target). */
@@ -117,6 +205,7 @@ export async function handleLoopbackHttpRequest(
     })
     return
   }
+  if (req.socket) runtime.trackSocket(req.socket, state)
 
   const rawUrl = req.url ?? ''
   let targetUrl: URL
@@ -137,7 +226,7 @@ export async function handleLoopbackHttpRequest(
 
   const { ks, tenantId } = runtime.host.resolveEgressKillSwitch(policy)
   if (ks.isActive(tenantId)) {
-    const ksReason = `Kill switch active for ${tenantId ? `tenant "${tenantId}"` : 'global'} scope.`
+    const ksReason = `Kill switch active for ${killSwitchScopeLabel(tenantId)} scope.`
     policy.onDenied?.({
       url: targetUrl.href,
       origin: targetUrl.origin,
@@ -198,6 +287,13 @@ export async function handleLoopbackHttpRequest(
     forwardHeaders = state.transformRequestHeaders(validated.url, forwardHeaders)
   }
 
+  const flowTarget = { url: validated.url.href, origin: validated.url.origin }
+  const ksBound = bindLoopbackFlowKillSwitch(ks, tenantId, policy, flowTarget)
+  if (!ksBound) {
+    writeProxyErrorResponse(res, 403, 'kill_switch_active', 'Kill switch active.')
+    return
+  }
+
   const timeoutMs = Math.max(250, policy.timeoutMs ?? DEFAULT_TIMEOUT_MS)
   const maxResponseBytes = Math.max(1024, policy.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES)
   const requestFn =
@@ -242,7 +338,21 @@ export async function handleLoopbackHttpRequest(
       res.destroy()
     }
   })
+  armLoopbackFlowGuards({
+    bound: ksBound,
+    tenantId,
+    policy,
+    target: flowTarget,
+    legs: [upstream, res],
+    teardown: () => {
+      upstream.destroy()
+      res.destroy()
+      req.socket?.destroy()
+    },
+  })
   req.on('aborted', () => upstream.destroy())
+  // A closed client leg (lease sever, proxy close, client abort) never leaves the upstream dangling.
+  res.once('close', () => upstream.destroy())
   req.pipe(upstream)
 }
 
@@ -401,6 +511,7 @@ export async function handleLoopbackConnect(
     })
     return
   }
+  runtime.trackSocket(clientSocket, state)
 
   const parsed = parseConnectAuthority(req.url ?? '')
   if (!parsed) {
@@ -422,7 +533,7 @@ export async function handleLoopbackConnect(
       url: candidateOrigin,
       origin: candidateOrigin,
       code: 'kill_switch_active',
-      reason: `Kill switch active for ${tenantId ? `tenant "${tenantId}"` : 'global'} scope.`,
+      reason: `Kill switch active for ${killSwitchScopeLabel(tenantId)} scope.`,
     })
     writeConnectError(clientSocket, 403, 'Forbidden', 'kill_switch_active')
     return
@@ -519,14 +630,32 @@ export async function handleLoopbackConnect(
     pinnedAddress: pinned.address,
   })
 
+  const flowTarget = { url: validated.url.href, origin: validated.url.origin }
+  const ksBound = bindLoopbackFlowKillSwitch(ks, tenantId, policy, flowTarget)
+  if (!ksBound) {
+    writeConnectError(clientSocket, 403, 'Forbidden', 'kill_switch_active')
+    return
+  }
+
   const timeoutMs = Math.max(250, policy.timeoutMs ?? DEFAULT_TIMEOUT_MS)
   const upstream = netConnect({
     host: pinned.address,
     port: parsed.port,
     family: pinned.family,
   })
-  runtime.trackSocket(upstream)
+  runtime.trackSocket(upstream, state)
   upstream.setTimeout(timeoutMs, () => upstream.destroy())
+  armLoopbackFlowGuards({
+    bound: ksBound,
+    tenantId,
+    policy,
+    target: flowTarget,
+    legs: [upstream, clientSocket],
+    teardown: () => {
+      upstream.destroy()
+      clientSocket.destroy()
+    },
+  })
 
   let established = false
   upstream.once('connect', () => {

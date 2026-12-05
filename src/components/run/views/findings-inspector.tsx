@@ -28,8 +28,10 @@ import { ExchangeLink, PaneBody, PaneFooter, PaneHeader } from '../pane.tsx'
 import type { InspectorProps } from '../pane.tsx'
 import { useToast } from '../toast.tsx'
 import { cn, runBtn, runDdItem, RW } from '../tw.ts'
-import { formatExchangeAsCurl } from '../../curl-parser.ts'
-import { AccessSequenceCard, RateLimitBucketCard, ReproduceBlock, UploadPolicyCard } from './finding-proof-cards.tsx'
+import {
+  AccessSequenceCard, CLIPBOARD_ERROR, CLIPBOARD_ERROR_SUB, RateLimitBucketCard, RECEIPT_TARGET_NOTE, receiptTargetCurl, ReproduceBlock,
+  UploadPolicyCard, writeClipboard,
+} from './finding-proof-cards.tsx'
 import {
   buildFindingFixPrompt, classifyProofFamily, decideControlVariant, extractRateLimitProof, extractUploadPolicyProof, hopStatus, humanizeCategory,
   KOVO_MCP_CONFIG_SNIPPET, presentFinding, reproExchangeIdFor, reproTargetOf,
@@ -439,6 +441,25 @@ const SEVERITY_OVERRIDE_OPTIONS: readonly { value: OperatorSeverityOverride; lab
 
 export type PatchProposalItem = Detail['patchProposals'][number]
 
+/** Why approving this patch needs an explicit second click (`null` = safe to approve directly). */
+export function patchApprovalRisk(p: Pick<PatchProposalItem, 'callerCompatibility' | 'dynamicRetestVerdict'>): string | null {
+  const risks = [
+    p.callerCompatibility === 'breaks_callers' ? 'it breaks legitimate callers' : '',
+    p.dynamicRetestVerdict === 'reproduced' ? 'the dynamic retest still reproduces the finding' : '',
+  ].filter(Boolean)
+  return risks.length ? `Kovo flagged this patch: ${risks.join(' and ')}.` : null
+}
+
+type PatchTagTone = 'danger' | 'warn' | 'ok' | 'neutral'
+const PATCH_TAG_CLS: Record<PatchTagTone, string> = {
+  danger: 'bg-danger-soft text-danger shadow-none',
+  warn: 'bg-warn-soft text-warn shadow-[inset_0_0_0_1px_var(--warn-line)]',
+  ok: 'bg-ok-soft text-ok shadow-none',
+  neutral: '',
+}
+const CALLER_TONE: Record<string, PatchTagTone> = { breaks_callers: 'danger', needs_operator_step: 'warn', attacker_only: 'neutral' }
+const RETEST_PATCH_TONE: Record<string, PatchTagTone> = { reproduced: 'danger', fixed: 'ok', skipped: 'neutral' }
+
 /** Shared Approve / Reject + editable review notes control for patch proposals in FindingInspector and ReportView. */
 export function PatchProposalReview({
   runId,
@@ -454,14 +475,18 @@ export function PatchProposalReview({
   const toast = useToast()
   const [notes, setNotes] = useState(proposal.reviewNotes ?? '')
   const [busy, setBusy] = useState<'approved' | 'rejected' | 'notes' | null>(null)
+  const [confirming, setConfirming] = useState(false)
+  const risk = proposal.status === 'approved' ? null : patchApprovalRisk(proposal)
 
   useEffect(() => {
     setNotes(proposal.reviewNotes ?? '')
+    setConfirming(false)
   }, [proposal.id, proposal.updatedAt, proposal.reviewNotes])
 
   const notesDirty = notes.trim() !== (proposal.reviewNotes ?? '').trim()
 
   const submit = async (status: PatchProposalReviewStatus, mode: 'approved' | 'rejected' | 'notes') => {
+    setConfirming(false)
     setBusy(mode)
     try {
       await reviewPatchProposalAction({
@@ -500,14 +525,38 @@ export function PatchProposalReview({
       disabled={busy !== null}
       onChange={e => setNotes(e.target.value)}
     />
+    {confirming && risk && <div
+      role="alertdialog"
+      aria-label="Confirm patch approval"
+      data-slot="patch-approve-confirm"
+      className="mt-1.5 min-w-0 rounded-[7px] bg-danger-soft px-2.5 py-2 text-[12px] leading-[17px] text-fg-muted"
+    >
+      <p className="m-0! flex min-w-0 items-start gap-2 text-[12px]! leading-[17px]! text-fg-muted!">
+        <Icon name="alert" className="mt-0.5 flex-none text-danger" />
+        <span className="min-w-0 break-words"><b className="font-medium text-fg">Approve anyway?</b> {risk} Approving marks it as reviewed and ready to apply.</span>
+      </p>
+      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+        <button type="button" data-testid="patch-approve-confirm" className={runBtn({ variant: 'dangerSolid', size: 'sm' })}
+          disabled={busy !== null}
+          onClick={() => void submit('approved', 'approved')}>
+          <Icon name="check" />Approve anyway
+        </button>
+        <button type="button" className={runBtn({ variant: 'ghost', size: 'sm' })} disabled={busy !== null}
+          onClick={() => setConfirming(false)}>
+          Cancel
+        </button>
+      </div>
+    </div>}
     <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
       <button
         type="button"
+        data-testid="patch-approve"
         className={runBtn({ variant: proposal.status === 'approved' ? 'primary' : 'default', size: 'sm' })}
-        disabled={busy !== null}
-        onClick={() => void submit('approved', 'approved')}
+        disabled={busy !== null || confirming}
+        title={risk ?? undefined}
+        onClick={() => { if (risk) setConfirming(true); else void submit('approved', 'approved') }}
       >
-        <Icon name="check" />{busy === 'approved' ? 'Approving…' : 'Approve'}
+        <Icon name={risk ? 'alert' : 'check'} />{busy === 'approved' ? 'Approving…' : risk ? 'Approve…' : 'Approve'}
       </button>
       <button
         type="button"
@@ -526,6 +575,84 @@ export function PatchProposalReview({
         {busy === 'notes' ? 'Saving…' : 'Save notes'}
       </button>}
     </div>
+  </div>
+}
+
+/** Download filename for an approved patch (stable, filesystem-safe). */
+export function patchFileName(p: Pick<PatchProposalItem, 'id' | 'findingId'>): string {
+  const safe = (v: string) => v.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24) || 'patch'
+  return `kovo-${safe(p.findingId)}-${safe(p.id)}.patch`
+}
+
+/** Approved-patch export row: Copy diff, Download `.patch` and the `git apply` hint. */
+function PatchExport({ proposal }: { proposal: PatchProposalItem }) {
+  const toast = useToast()
+  const [copied, flash] = useCopyFlash()
+  const file = patchFileName(proposal)
+  const diff = proposal.diff.endsWith('\n') ? proposal.diff : proposal.diff + '\n'
+  const copy = async () => {
+    try {
+      await writeClipboard(diff)
+      flash()
+    } catch {
+      toast.show(CLIPBOARD_ERROR, { tone: 'error', sub: CLIPBOARD_ERROR_SUB })
+    }
+  }
+  const download = () => {
+    const url = URL.createObjectURL(new Blob([diff], { type: 'text/x-diff; charset=utf-8' }))
+    const a = document.createElement('a')
+    a.href = url
+    a.download = file
+    a.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+  return <div data-slot="patch-export" className="mt-1.5 min-w-0">
+    <div className="flex flex-wrap items-center gap-1.5">
+      <button type="button" data-testid="patch-copy-diff" className={runBtn({ size: 'sm' })} onClick={() => void copy()}>
+        <CopyMorphIcon copied={copied} />
+        <span className="grid">
+          <span aria-hidden="true" className="invisible col-start-1 row-start-1">Copy diff</span>
+          <span className="col-start-1 row-start-1">{copied ? 'Copied' : 'Copy diff'}</span>
+        </span>
+      </button>
+      <button type="button" data-testid="patch-download" className={runBtn({ size: 'sm' })} onClick={download} title={`Download ${file}`}>
+        <Icon name="download" />Download .patch
+      </button>
+    </div>
+    <div data-slot="patch-apply-hint" className="mt-1.5 min-w-0 text-[11.5px] leading-[16px] text-fg-subtle">
+      <span className="break-words">Apply from the root of {proposal.repo ? <code className="rounded-[4px] bg-sunk px-1 font-mono text-fg">{proposal.repo}</code> : 'the repository'}:</span>
+      <pre className={cn(RW.pre, 'mt-1 mb-0 overflow-x-auto whitespace-pre break-normal py-1 text-[11.5px] [overflow-wrap:normal]')}>git apply {file}</pre>
+    </div>
+  </div>
+}
+
+/**
+ * One patch proposal: toned status / caller / retest tags, the diff (shown for draft AND approved patches so
+ * it is reviewed before Approve), the approved-patch export row and the review controls.
+ */
+export function PatchProposalCard({ runId, proposal, onReviewed, compact = false }: {
+  runId: string
+  proposal: PatchProposalItem
+  onReviewed: () => Promise<void>
+  compact?: boolean
+}) {
+  const p = proposal
+  const showDiff = (p.status === 'draft' || p.status === 'approved') && p.diff.trim().length > 0
+  const callerTone = CALLER_TONE[p.callerCompatibility] ?? 'neutral'
+  const retestTone = RETEST_PATCH_TONE[p.dynamicRetestVerdict] ?? 'neutral'
+  return <div data-slot="patch-proposal" data-status={p.status} className="min-w-0 py-2 text-[12px] leading-[18px] text-fg-muted">
+    <div className="mb-1 flex flex-wrap items-center gap-1.5">
+      <Tag tone={p.status === 'withheld' || p.status === 'rejected' ? 'warn' : p.status === 'approved' ? 'accent' : undefined}>{patchStatusLabels[p.status]}</Tag>
+      <span data-slot="patch-caller-tag" data-tone={callerTone} className="contents">
+        <Tag className={PATCH_TAG_CLS[callerTone]}>{callerCompatibilityLabels[p.callerCompatibility]}</Tag>
+      </span>
+      <span data-slot="patch-retest-tag" data-tone={retestTone} className="contents">
+        <Tag className={PATCH_TAG_CLS[retestTone]}>{dynamicRetestLabels[p.dynamicRetestVerdict]}</Tag>
+      </span>
+    </div>
+    {showDiff && <DiffBlock diff={p.diff} />}
+    {p.status === 'approved' && p.diff.trim() && <PatchExport proposal={p} />}
+    <PatchProposalReview runId={runId} proposal={p} onReviewed={onReviewed} compact={compact} />
   </div>
 }
 
@@ -701,12 +828,18 @@ function FindingCopyMenu({ f, replay, primaryExchangeId, fixLabel, prompt }: { f
   const close = useCallback(() => setOpen(false), [])
   const ref = useDismiss(open, close)
   const runId = detail.run.id
-  const curlFor = async (): Promise<string | null> => (primaryExchangeId ? redactedCurlFor(runId, primaryExchangeId, model.exchangeById.get(primaryExchangeId)) : null)
+  // Only a cited proof exchange or the receipt's own target (labeled "not replayed") — never an unrelated `GET /`.
+  const receiptCurl = receiptTargetCurl(prompt.reproFallback)
+  const curlFor = async (): Promise<string | null> => {
+    if (primaryExchangeId) {
+      const out = await redactedCurlFor(runId, primaryExchangeId, model.exchangeById.get(primaryExchangeId)).catch(() => null)
+      if (out) return out
+    }
+    return receiptCurl
+  }
   const produce: Record<CopyKind, () => Promise<string | null>> = {
     prompt: async () => {
-      const fb = prompt.reproFallback
-      const curl = await curlFor().catch(() => null)
-        ?? (fb?.origin && fb.method ? formatExchangeAsCurl({ method: fb.method, origin: fb.origin, pathAndQuery: fb.path ?? '/' }) : null)
+      const curl = await curlFor()
       return buildFindingFixPrompt(f, {
         proofReceipt: replay?.proofReceipt, family: prompt.family, presentation: prompt.view, upload: prompt.upload, rateLimit: prompt.rateLimit,
         steps: prompt.steps, claimedImpact: prompt.claimedImpact, curl,
@@ -735,19 +868,30 @@ function FindingCopyMenu({ f, replay, primaryExchangeId, fixLabel, prompt }: { f
   }
   const run = async (k: CopyKind) => {
     setOpen(false)
+    let text: string | null
     try {
-      const text = await produce[k]()
-      if (k !== 'export') {
-        if (text == null) { toast.show('Exchange details unavailable', { tone: 'error' }); return }
-        await navigator.clipboard?.writeText(text)
-      }
-      setLast(k)
-      flash()
+      text = await produce[k]()
     } catch {
-      toast.show(k === 'export' ? 'Kovo could not export this finding.' : 'Could not copy to clipboard', { tone: 'error' })
+      toast.show(k === 'export' ? 'Kovo could not export this finding.' : 'Kovo could not prepare this copy.', { tone: 'error' })
+      return
     }
+    if (k !== 'export') {
+      if (text == null) { toast.show('Exchange details unavailable', { tone: 'error' }); return }
+      try {
+        await writeClipboard(text)
+      } catch {
+        toast.show(CLIPBOARD_ERROR, { tone: 'error', sub: CLIPBOARD_ERROR_SUB })
+        return
+      }
+    }
+    setLast(k)
+    flash()
   }
-  const items: [CopyKind, boolean][] = [['curl', !primaryExchangeId], ['mcp', false], ['receipt', !replay], ['link', false], ['export', false]]
+  const curlNote = primaryExchangeId ? null : receiptCurl ? `Uses the ${RECEIPT_TARGET_NOTE}` : 'No cited request or receipt target'
+  const items: [CopyKind, boolean, string | null][] = [
+    ['curl', !primaryExchangeId && !receiptCurl, curlNote], ['mcp', false, null], ['receipt', !replay, null], ['link', false, null],
+    ['export', false, null],
+  ]
   const done = copied ? (last === 'export' ? 'Exported' : 'Copied!') : null
   return <div ref={ref} data-slot="fix-prompt-split" className="relative flex flex-none items-center">
     <button type="button" data-testid="copy-primary" className={cn(runBtn({ variant: 'primary' }), 'rounded-r-none')} title={COPY_TITLE.prompt} onClick={() => void run('prompt')}>
@@ -762,8 +906,14 @@ function FindingCopyMenu({ f, replay, primaryExchangeId, fixLabel, prompt }: { f
       <Icon name="chev" />
     </button>
     {open && <div role="menu" data-slot="copy-menu" className="absolute bottom-[calc(100%+6px)] left-0 z-30 w-[240px] rounded-card bg-raise p-1.5 shadow-[0_0_0_1px_var(--line-2),var(--shadow-pop)]">
-      {items.map(([k, disabled]) => <button key={k} type="button" role="menuitem" className={runDdItem()} disabled={disabled} title={COPY_TITLE[k]} onClick={() => void run(k)}>
-        <Icon name={COPY_ICON[k]} className="text-fg-subtle" />{COPY_LABEL[k]}
+      {items.map(([k, disabled, note]) => <button key={k} type="button" role="menuitem" data-copy-kind={k}
+        className={cn(runDdItem(), note && 'h-auto min-h-[30px] items-start whitespace-normal py-1.5 disabled:pointer-events-auto')}
+        disabled={disabled} aria-disabled={disabled || undefined} title={note ?? COPY_TITLE[k]} onClick={() => void run(k)}>
+        <Icon name={COPY_ICON[k]} className={cn('flex-none text-fg-subtle', note && 'mt-0.5')} />
+        {note ? <span className="flex min-w-0 flex-col">
+          <span>{COPY_LABEL[k]}</span>
+          <span data-slot="copy-item-note" className="text-[11px] leading-[15px] text-fg-subtle">{note}</span>
+        </span> : COPY_LABEL[k]}
       </button>)}
     </div>}
   </div>
@@ -860,15 +1010,7 @@ function FixHistory({ f, replay }: { f: FindingRow; replay?: ReplayRow }) {
       </div>)}
     </div>}
     {patches.length > 0 && <div className="mt-2 divide-y divide-dashed divide-line">
-      {patches.map(p => <div key={p.id} className="py-2 text-[12px] leading-[18px] text-fg-muted">
-        <div className="mb-1 flex flex-wrap items-center gap-1.5">
-          <Tag tone={p.status === 'withheld' || p.status === 'rejected' ? 'warn' : p.status === 'approved' ? 'accent' : undefined}>{patchStatusLabels[p.status]}</Tag>
-          <Tag>{callerCompatibilityLabels[p.callerCompatibility]}</Tag>
-          <Tag>{dynamicRetestLabels[p.dynamicRetestVerdict]}</Tag>
-        </div>
-        {p.status === 'approved' && p.diff.trim() && <DiffBlock diff={p.diff} />}
-        <PatchProposalReview runId={detail.run.id} proposal={p} onReviewed={refresh} compact />
-      </div>)}
+      {patches.map(p => <PatchProposalCard key={p.id} runId={detail.run.id} proposal={p} onReviewed={refresh} compact />)}
     </div>}
   </>
 }
@@ -911,8 +1053,59 @@ const FIX_TAG_TONE: Record<FindingFixState, string> = {
   none: '', verifying: 'text-fg-muted shadow-[inset_0_0_0_1px_var(--line-2)]', verified_fixed: 'bg-ok-soft text-ok', still_reproducible: 'bg-danger-soft text-danger',
 }
 
+/** What the provenance line needs (all already in the browser; display-only, never decides a verdict). */
+export interface ProofProvenanceInfo {
+  replay?: Pick<ReplayRow, 'attemptCount' | 'verifiedInline' | 'proofVerdict'>
+  replayMode: CompositeDagSummary['replayMode'] | null
+  chainConfirmed: boolean | null
+  oracle: string | null
+  predicateSha: string | null
+}
+
+/** Concise "how was this proven" line under the verdict tags: replay status · attempts · oracle · predicate sha (copyable). */
+function ProofProvenance({ info }: { info: ProofProvenanceInfo }) {
+  const toast = useToast()
+  const [copied, flash] = useCopyFlash()
+  const { replay, oracle, predicateSha } = info
+  const base = 'm-0! mb-2! flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px]! leading-[17px]!'
+  if (!replay) {
+    return <p data-testid="proof-provenance" data-replayed="false" className={cn(base, 'text-warn!')}>
+      <Icon name="alert" className="flex-none" /><span>Not replayed — judge/static evidence only</span>
+    </p>
+  }
+  const confirmed = replay.proofVerdict === 'confirmed' || info.chainConfirmed === true
+  const how = !confirmed ? 'Replay did not confirm'
+    : replay.verifiedInline ? 'Verified inline by replay'
+      : info.replayMode === 'one_shot_transcript' ? 'Replayed from recorded transcript' : 'Replayed from clean session'
+  const attempts = Math.max(1, Math.trunc(Number(replay.attemptCount) || 1))
+  const copySha = async () => {
+    if (!predicateSha) return
+    try {
+      await writeClipboard(predicateSha)
+      flash()
+    } catch {
+      toast.show(CLIPBOARD_ERROR, { tone: 'error', sub: CLIPBOARD_ERROR_SUB })
+    }
+  }
+  const dot = <span aria-hidden="true" className="text-fg-faint"> · </span>
+  return <p data-testid="proof-provenance" data-replayed={confirmed ? 'true' : 'false'} className={cn(base, 'text-fg-muted!')}>
+    <span className={cn('inline-flex items-center gap-1 font-medium', confirmed ? 'text-fg' : 'text-warn')}>
+      <Icon name={confirmed ? 'replay' : 'alert'} className="flex-none" />{how}
+    </span>
+    {dot}<span data-slot="provenance-attempts" className="tabular-nums">{plural(attempts, 'attempt')}</span>
+    {oracle && <>{dot}<span className="min-w-0">oracle <code className="rounded-[4px] bg-sunk px-1 font-mono text-[11px] text-fg [overflow-wrap:anywhere]">{oracle}</code></span></>}
+    {predicateSha && <>{dot}<span className="inline-flex min-w-0 items-center gap-1">predicate sha256{' '}
+      <button type="button" data-testid="provenance-sha" title={`Copy predicate sha256 ${predicateSha}`} aria-label="Copy predicate sha256"
+        className="inline-flex h-auto cursor-pointer items-center gap-1 whitespace-nowrap rounded-[4px] border-0 bg-sunk px-1 font-mono text-[11px] text-fg shadow-none hover:bg-hover"
+        onClick={() => void copySha()}>
+        {predicateSha.slice(0, 12)}…<CopyMorphIcon copied={copied} size={11} />
+      </button>
+    </span></>}
+  </p>
+}
+
 /** Beat 1: the single elevated verdict surface (status, effective severity, Verify Fix outcome, summary, control vs. variant). */
-function VerdictCard({ f, st, sev, machineSev, fix, triage, replay, noReceipt, view, cv }: {
+function VerdictCard({ f, st, sev, machineSev, fix, triage, replay, noReceipt, view, cv, provenance }: {
   f: FindingRow
   st: ReturnType<typeof normFStatus>
   sev: string
@@ -923,6 +1116,7 @@ function VerdictCard({ f, st, sev, machineSev, fix, triage, replay, noReceipt, v
   noReceipt: boolean
   view: FindingPresentation
   cv: ProofPairDecision
+  provenance: ProofProvenanceInfo
 }) {
   const triageMeta = triage && triage.status !== 'open' ? getTriageStatusMeta(triage.status) : null
   const fixText = fix.state === 'none' ? null
@@ -940,6 +1134,7 @@ function VerdictCard({ f, st, sev, machineSev, fix, triage, replay, noReceipt, v
       {noReceipt && <Tag tone="warn">No receipt attached</Tag>}
       {triageMeta && <Tag tone={triageMeta.tone}>Triage: {triageMeta.short}</Tag>}
     </div>
+    <ProofProvenance info={provenance} />
     {st === 'needs_review' && <div data-slot="needs-review-banner" className="mb-2.5 flex items-start gap-2 rounded-[7px] bg-warn-soft px-2.5 py-2 text-[12px] leading-[17px] text-fg-muted shadow-[inset_0_0_0_1px_var(--warn-line)]">
       <Icon name="alert" className="mt-0.5 flex-none text-warn" />
       <span><b className="font-medium text-fg">Needs review</b> — the policy judge found supporting evidence but could not confirm it by replay. Review the evidence before reporting this finding.</span>
@@ -1002,7 +1197,7 @@ function ProofBeat({ f, st, replay, dag, exIds, view, cards }: {
         {dag && <CompositeProofDagCard summary={dag} variant="plain"><LazyDagRail summary={dag} /></CompositeProofDagCard>}
         {replay && cards.cv.show && <ReceiptView diff={replay.lastVerificationDiff} proofReceipt={replay.proofReceipt} exchangeIds={exIds} pair={cards.cv.pair} />}
       </Suspense>
-      {hasRepro && <ReproduceBlock exchangeId={cards.reproId} fallback={cards.reproFallback} />}
+      {hasRepro && <ReproduceBlock key={f.id} exchangeId={cards.reproId} fallback={cards.reproFallback} />}
       {exIds.length > 0 && <div data-slot="proof-exchanges" className="mb-1">
         {exIds.slice(0, 3).map(id => <ExchangeLink key={id} id={id} showHost={model.exchangeById.get(id)?.origin !== f.origin} />)}
         {exIds.length > 3 && <p className="mt-1! text-[12px]! text-fg-subtle!">{plural(exIds.length - 3, 'more exchange')} under Technical details.</p>}
@@ -1035,7 +1230,6 @@ export function FindingInspector({ sel }: InspectorProps) {
   const compositeDag = extractCompositeProofSummary(replay, retests)
   const spans = replay?.sourceOrigins ?? []
   const exIds = f.exchangeIds ?? []
-  const primaryExchangeId = exIds[0] ?? (model.exchangesByOrigin.get(f.origin)?.find(e => e.pathAndQuery === '/' && e.method === 'GET') ?? model.exchangesByOrigin.get(f.origin)?.[0])?.id
   const evs = f.evidenceIds.map(id => model.evidenceById.get(id)).filter(Boolean)
   const visibleExIds = showAllExchanges ? exIds : exIds.slice(0, EXCHANGES_PAGE_SIZE)
   const visibleEvs = showAllEvidence ? evs : evs.slice(0, EVIDENCE_PAGE_SIZE)
@@ -1084,6 +1278,11 @@ export function FindingInspector({ sel }: InspectorProps) {
       ...(compositeDag.patchBrokeHopId ? [['Patch broke at', <span className="font-mono text-[12px]">{compositeDag.patchBrokeHopId}</span>]] : []),
     ] as [ReactNode, ReactNode][] : []),
   ]
+  const provenance: ProofProvenanceInfo = {
+    replay, replayMode: compositeDag?.replayMode ?? null, chainConfirmed: compositeDag?.confirmed ?? null,
+    oracle: typeof oracleRule === 'string' && oracleRule ? oracleRule : compositeDag?.terminalOracleFamily ?? null,
+    predicateSha: compiledPredicateShaOf(replay?.proofReceipt),
+  }
   const machineReason = view.reasonIsMachine && f.reason?.trim() ? f.reason.trim() : null
   const chainVerdict = compositeDag?.verificationReason && compositeDag.verificationReason !== machineReason ? compositeDag.verificationReason : null
 
@@ -1106,6 +1305,7 @@ export function FindingInspector({ sel }: InspectorProps) {
       {superseded && <div className={bannerCls}><Icon name="alert" /><span>Superseded by a newer finding.</span>
         <button type="button" className={cn(runBtn({ variant: 'ghost' }), 'ml-auto')} onClick={() => links.finding(superseded.id)}>Open<Icon name="arrowR" /></button></div>}
       <VerdictCard f={f} st={st} sev={sev} machineSev={machineSev} fix={fix} triage={triage} replay={replay} view={view} cv={cv}
+        provenance={provenance}
         noReceipt={st === 'confirmed' && !replay && !evs.length && !exIds.length} />
       {replayInfraFailure && <ReplayFailureCallout reason={replayInfraFailure} />}
       <Props rows={findingPropRows(f, spans, {
@@ -1177,6 +1377,6 @@ export function FindingInspector({ sel }: InspectorProps) {
         </Section>}
       </Disclosure>}
     </div></PaneBody>
-    <FindingFooter f={f} replay={replay} primaryExchangeId={reproId ?? primaryExchangeId} fix={fix} fixLabel={fixLabel} prompt={prompt} />
+    <FindingFooter f={f} replay={replay} primaryExchangeId={reproId} fix={fix} fixLabel={fixLabel} prompt={prompt} />
   </>
 }
