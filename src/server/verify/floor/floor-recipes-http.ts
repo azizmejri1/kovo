@@ -7,6 +7,7 @@ import {
   extractFloorBooleanBaseAndStyle,
   withReplacedQueryParam,
   writeFloorBooleanCarrier,
+  writeFloorBooleanSlot,
 } from './floor-boolean-carriers.ts'
 import { FLOOR_DELAY_TOKEN_PLACEHOLDER, mintFloorTimingArms } from './floor-timing-construct.ts'
 import {
@@ -152,6 +153,34 @@ function armRequest(
 }
 
 /**
+ * Patch a minted operand onto a structured-envelope slot (GraphQL variables, JSON-RPC `params`,
+ * tRPC SuperJSON/batch or `?input=`, Next-Flight) through the `RequestCompiler`. A fail-closed
+ * compile (protocol-control slot or operation-identity drift) aborts the recipe: an arm the host
+ * could not shape byte for byte is never sent.
+ */
+function compileFloorArmSlot(
+  method: string,
+  pathAndQuery: string,
+  jsonBody: unknown,
+  slotPath: string,
+  value: string,
+): { pathAndQuery: string; body?: string } {
+  const out = writeFloorBooleanSlot(
+    { method, pathAndQuery, ...(jsonBody !== undefined ? { jsonBody } : {}) },
+    slotPath,
+    value,
+  )
+  if (!out) {
+    throw new FloorRecipeAbort(
+      'recipe_error',
+      `The boolean carrier slot ${slotPath} could not be compiled onto the arm envelope.`,
+      ['injected_parameter'],
+    )
+  }
+  return out
+}
+
+/**
  * One boolean-triple round (baseline/true/false arms) with the host-minted predicate pair stamped on
  * each arm.
  */
@@ -186,10 +215,19 @@ async function sendFloorBoolTriple(
       : null
   const vals = pair ? ([pair.baseValue, pair.trueValue, pair.falseValue] as const) : null
   const subPath = (p: string, idx: 0 | 1 | 2) =>
-    vals && param && mintSpec?.carrier === 'query' ? withReplacedQueryParam(p, param, vals[idx]) : p
+    vals && param && mintSpec?.carrier === 'query'
+      ? mintSpec.slotPath
+        ? compileFloorArmSlot(args.method, p, undefined, mintSpec.slotPath, vals[idx]).pathAndQuery
+        : withReplacedQueryParam(p, param, vals[idx])
+      : p
   const subJson = (b: unknown, idx: 0 | 1 | 2) =>
     vals && param && mintSpec?.carrier === 'json' && b && typeof b === 'object'
-      ? { ...(b as Record<string, unknown>), [param]: vals[idx] }
+      ? mintSpec.slotPath
+        ? JSON.parse(
+            compileFloorArmSlot(args.method, paths[idx], b, mintSpec.slotPath, vals[idx]).body ??
+              'null',
+          )
+        : { ...(b as Record<string, unknown>), [param]: vals[idx] }
       : b
   // Form / XML / header carriers live in the per-arm overrides; write the minted value there.
   const subArgs = (idx: 0 | 1 | 2): BooleanOrTimingArgs =>
@@ -273,6 +311,7 @@ export const booleanOrTiming = defineRecipe<BooleanOrTimingArgs>(
             args.probeJsonBody,
             args.controlRequest,
             args.probeRequest,
+            args.method,
           )
         : null
       for (let round = 0; round < rounds; round += 1) {
@@ -334,6 +373,7 @@ export const booleanOrTiming = defineRecipe<BooleanOrTimingArgs>(
             args.probeJsonBody,
             args.controlRequest,
             args.probeRequest,
+            args.method,
           )
         : null
       for (let round = 0; round < rounds; round += 1) {
