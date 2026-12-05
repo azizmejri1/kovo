@@ -6,7 +6,6 @@ import { mergeTechTags, techTagsFromManifests, techTagsFromResponse } from '../.
 
 import { BrokerCircuitOpen, BrokerDenied, type BrokerExchangeResult } from '../../boundary/transport/broker.ts'
 
-import { listMountedRepos } from '../../remediation/github-connector.ts'
 import { redact } from '../../redact.ts'
 import {
   deriveCodeToRuntimeHypotheses,
@@ -33,23 +32,26 @@ import { mapOriginsWithConcurrency, runBoundedPool } from './phase0-concurrency.
 import type { ScopedBrowser } from '../../boundary/browser/scoped-browser.ts'
 import {
   getOrBuildStaticWorkspaceSnapshotInWorker,
+  listMountedRepos,
   SNAPSHOT_STATIC_ROUTE_EXTS,
   snapshotSourceFiles,
   type StaticWorkspaceSnapshot,
 } from '../../static-workspace-snapshot.ts'
+import { UntrustedComputeAbortedError } from '../../core/ports/runtime-discovery.ts'
 import {
   extractHtmlLinksAndScripts,
+  parseJsonOrYaml,
+  parseYamlLikeDocument,
+  sanitizeSameOriginPath,
+  type ExtractedHtmlSurface,
+} from './phase0/surface-parsers.ts'
+import {
   extractHtmlLinksAndScriptsInWorker,
   extractProgramGraphInWorker,
   jsHarvestInWorker,
   mapServicesToOriginsInWorker,
-  parseJsonOrYaml,
   parseJsonOrYamlInWorker,
-  parseYamlLikeDocument,
-  sanitizeSameOriginPath,
-  UntrustedComputeAbortedError,
-  type ExtractedHtmlSurface,
-} from '../../runtime/sandbox/untrusted-compute-pool.ts'
+} from './phase0/untrusted-tasks.ts'
 import { runPhase0SiblingVerbPass } from './phase0-sibling-verbs.ts'
 import { finalizePhase0DiscoverySurface, type Phase0SurfaceClassifier } from './index.ts'
 import { repoQualifiedPath, repoRelativeCodeLocation } from './code-routes.ts'

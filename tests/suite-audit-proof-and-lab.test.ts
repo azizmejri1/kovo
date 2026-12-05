@@ -56,16 +56,18 @@ import { privateModelProfiles, saveModelProfile } from '../src/server/runtime/ll
 import { ContainerSupervisor, LAB_OWNER_PID_LABEL } from '../src/server/runtime/sandbox/container-supervisor.ts'
 import {
   closeSharedUntrustedComputePool,
-  extractHtmlLinksAndScriptsInWorker,
-  extractProgramGraphInWorker,
-  jsHarvestInWorker,
   parseComposeInWorker,
-  parseJsonOrYamlInWorker,
   runUntrustedTask,
   UntrustedComputePayloadTooLargeError,
   UntrustedComputePool,
   UntrustedComputeTimeoutError,
 } from '../src/server/runtime/sandbox/untrusted-compute-pool.ts'
+import {
+  extractHtmlLinksAndScriptsInWorker,
+  extractProgramGraphInWorker,
+  jsHarvestInWorker,
+  parseJsonOrYamlInWorker,
+} from '../src/server/discovery/providers/phase0/untrusted-tasks.ts'
 import type {
   VerifyScriptRequest,
   VerifyScriptResult,

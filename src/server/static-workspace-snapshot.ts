@@ -13,13 +13,15 @@ import {
   fstatSync,
   lstatSync,
   openSync,
+  readdirSync,
   readFileSync,
   realpathSync,
 } from 'node:fs'
-import { basename, extname, resolve } from 'node:path'
+import { basename, extname, join, resolve } from 'node:path'
 import { extractProgramGraph, type ProgramGraph } from './discovery/graph/program-graph.ts'
 import { enumerateWorkspaceFiles, selectWorkspaceFiles, workspaceEnumerationCeiling } from './discovery/workspace-file-budget.ts'
-import { UntrustedComputeAbortedError, extractProgramGraphInWorker } from './runtime/sandbox/untrusted-compute-pool.ts'
+import { UntrustedComputeAbortedError } from './core/ports/runtime-discovery.ts'
+import { extractProgramGraphInWorker } from './discovery/providers/phase0/untrusted-tasks.ts'
 
 // ============================================================================
 // Bounds & Exclusion Rules
@@ -118,6 +120,7 @@ const COMPOSE_FILE_RE = /^(?:docker-)?compose(?:[._-][^/]*)?\.ya?ml$/i
 const DOCKERFILE_RE = /^dockerfile(?:\.[^/]*)?$/i
 const INGRESS_FILE_RE = /^ingress[^/]*\.ya?ml$/i
 const SAFE_REPO_SEGMENT_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/
+const MOUNT_SEGMENT_RE = /^[a-zA-Z0-9_.-]{1,128}$/
 const NO_FOLLOW = (fsConstants as { O_NOFOLLOW?: number }).O_NOFOLLOW ?? 0
 
 // ============================================================================
@@ -194,6 +197,46 @@ export interface BuildStaticWorkspaceSnapshotOptions {
  * that must never be read into `sourceByPath` (`.env*` except `.env.example`,
  * `*.key`, `*.pem`, `*.pat`, `*.salt`, and credential files/dirs).
  */
+/**
+ * Mounted repos under the project repos root as `/repos/<owner>/<repo>` (two safe, non-hidden,
+ * non-symlink directory levels), sorted. Shared by repo sync (remediation) and Phase-0 discovery.
+ */
+export function listMountedRepos(reposDir: string): string[] {
+  if (!reposDir || /[\0,\r\n]/.test(reposDir) || !existsSync(reposDir)) return []
+  let rootStat
+  try {
+    rootStat = lstatSync(reposDir)
+  } catch {
+    return []
+  }
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return []
+
+  const mounted: string[] = []
+  let owners
+  try {
+    owners = readdirSync(reposDir, { withFileTypes: true })
+  } catch {
+    return []
+  }
+  for (const ownerEntry of owners) {
+    if (ownerEntry.name.startsWith('.') || !MOUNT_SEGMENT_RE.test(ownerEntry.name)) continue
+    if (!ownerEntry.isDirectory() || ownerEntry.isSymbolicLink()) continue
+    const ownerPath = join(reposDir, ownerEntry.name)
+    let repos
+    try {
+      repos = readdirSync(ownerPath, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const repoEntry of repos) {
+      if (repoEntry.name.startsWith('.') || !MOUNT_SEGMENT_RE.test(repoEntry.name)) continue
+      if (!repoEntry.isDirectory() || repoEntry.isSymbolicLink()) continue
+      mounted.push(`/repos/${ownerEntry.name}/${repoEntry.name}`)
+    }
+  }
+  return mounted.sort()
+}
+
 export function isSecretWorkspacePath(filePath: string): boolean {
   const normalized = filePath.replaceAll('\\', '/')
   const segments = normalized.split('/').filter(Boolean)
