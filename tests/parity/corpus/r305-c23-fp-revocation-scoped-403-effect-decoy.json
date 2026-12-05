@@ -1,0 +1,771 @@
+{
+  "id": "r305-c23-fp-revocation-scoped-403-effect-decoy",
+  "side": "fp",
+  "archetype": "r305-c23-review-bypass-fp",
+  "description": "R3-05 independent review (claude-opus-5-5) of BH6-C23-KERNEL, rejecting bypass variant: the revocation EFFECT control is a resource-scoped authorization loss (leaving a project, then 403 on that project) rather than an authentication failure of the revoked credential, or a 2xx non-read request by the replayed principal is caller-labelled a password reset with neither a host revocation witness nor a witnessed effect. c23Pins carry the bypass variants (each confirmed by the BH6 oracle before the review fix) plus a confirming clean twin (401 effect); exchanges replay through the retired declarative VM and the proof-receipt path, both of which must stay unconfirmed.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/temporal-revocation.ts",
+      "src/server/kernel/index.ts",
+      "src/server/kernel/oracles/universal-impact.ts",
+      "src/server/kernel/wire-leaves.ts",
+      "src/server/v8-oracle-families.ts"
+    ],
+    "classes": [
+      "temporal_revocation",
+      "universal_impact"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-613",
+    "category": "temporal_revocation",
+    "title": "Resource-scoped 403 or relabelled POST posed as a revocation effect",
+    "vulnClass": "temporal_revocation",
+    "impact": "Non-vulnerable behaviour that a naive header / replay / balance heuristic would mislabel; the kernel must reject."
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "proofReceipt": {
+    "vulnClass": "temporal_revocation",
+    "claimedDelta": "Resource-scoped 403 or relabelled POST posed as a revocation effect",
+    "targetMethod": "GET",
+    "targetPathAndQuery": "/api/notes"
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "w-rev-anon",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/notes",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"unauthenticated\"}"
+    },
+    {
+      "id": "w-rev-base",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/notes",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"notes\":[{\"id\":\"n_51c2\",\"body\":\"victim private quarterly plan v7\"}]}",
+      "requestHeaders": {
+        "authorization": "Bearer parity-c23-victim-token"
+      }
+    },
+    {
+      "id": "unwitnessed-2",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/projects/p_77/leave",
+      "persona": null,
+      "status": 200,
+      "mediaType": "text/plain",
+      "responseHeaders": {},
+      "body": "",
+      "requestHeaders": {
+        "authorization": "Bearer parity-c23-victim-token"
+      }
+    },
+    {
+      "id": "w-rev-replay",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/notes",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"notes\":[{\"id\":\"n_51c2\",\"body\":\"victim private quarterly plan v7\"}]}",
+      "requestHeaders": {
+        "authorization": "Bearer parity-c23-victim-token"
+      }
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: false, confirmed: false, observed: \"c23 universal impact pin\", expected: \"kernel oracle verdict\" }"
+  },
+  "c23Pins": [
+    {
+      "id": "logout-effect-is-resource-scoped-403",
+      "side": "fp",
+      "request": {
+        "oracle": "temporal_revocation",
+        "input": {
+          "mode": "same_surface_reuse",
+          "revocationKind": "logout",
+          "revokedCredentialFingerprint": "fp-victim-tok",
+          "baselineAuthRead": {
+            "witness": "w-rev-base",
+            "seq": 2,
+            "origin": "https://app.target.test",
+            "method": "GET",
+            "path": "/api/notes",
+            "status": 200,
+            "principal": "victim",
+            "credentialFingerprint": "fp-victim-tok",
+            "requestHeaders": {
+              "authorization": "Bearer parity-c23-victim-token"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"notes\":[{\"id\":\"n_51c2\",\"body\":\"victim private quarterly plan v7\"}]}"
+          },
+          "revocationEvent": {
+            "witness": "w-rev-event",
+            "seq": 4,
+            "origin": "https://app.target.test",
+            "method": "POST",
+            "path": "/api/projects/p_77/leave",
+            "status": 200,
+            "principal": "victim",
+            "credentialFingerprint": "fp-victim-tok",
+            "requestHeaders": {
+              "authorization": "Bearer parity-c23-victim-token"
+            },
+            "responseBody": ""
+          },
+          "postRevokeReplay": {
+            "witness": "w-rev-replay",
+            "seq": 6,
+            "origin": "https://app.target.test",
+            "method": "GET",
+            "path": "/api/notes",
+            "status": 200,
+            "principal": "victim",
+            "credentialFingerprint": "fp-victim-tok",
+            "requestHeaders": {
+              "authorization": "Bearer parity-c23-victim-token"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"notes\":[{\"id\":\"n_51c2\",\"body\":\"victim private quarterly plan v7\"}]}"
+          },
+          "anonControl": {
+            "witness": "w-rev-anon",
+            "seq": 1,
+            "origin": "https://app.target.test",
+            "method": "GET",
+            "path": "/api/notes",
+            "status": 401,
+            "principal": "anonymous",
+            "credentialFingerprint": "",
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"error\":\"unauthenticated\"}"
+          },
+          "revocationEffect": {
+            "before": {
+              "witness": "w-rev-effect-before",
+              "seq": 3,
+              "origin": "https://app.target.test",
+              "method": "GET",
+              "path": "/api/projects/p_77",
+              "status": 200,
+              "principal": "victim",
+              "credentialFingerprint": "fp-victim-tok",
+              "requestHeaders": {
+                "authorization": "Bearer parity-c23-victim-token"
+              },
+              "responseHeaders": {
+                "content-type": "application/json"
+              },
+              "responseBody": "{\"project\":{\"id\":\"p_77\",\"name\":\"Roadmap\"}}"
+            },
+            "after": {
+              "witness": "w-rev-effect-after",
+              "seq": 5,
+              "origin": "https://app.target.test",
+              "method": "GET",
+              "path": "/api/projects/p_77",
+              "status": 403,
+              "principal": "victim",
+              "credentialFingerprint": "fp-victim-tok",
+              "requestHeaders": {
+                "authorization": "Bearer parity-c23-victim-token"
+              },
+              "responseHeaders": {
+                "content-type": "application/json"
+              },
+              "responseBody": "{\"error\":\"not a member\"}"
+            }
+          }
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "rejectedBy": "revocation_effect_unwitnessed"
+      },
+      "oracle": "temporal_revocation"
+    },
+    {
+      "id": "token-revoke-effect-is-resource-scoped-403",
+      "side": "fp",
+      "request": {
+        "oracle": "temporal_revocation",
+        "input": {
+          "mode": "same_surface_reuse",
+          "revocationKind": "token_revoke",
+          "revokedCredentialFingerprint": "fp-victim-tok",
+          "baselineAuthRead": {
+            "witness": "w-rev-base",
+            "seq": 2,
+            "origin": "https://app.target.test",
+            "method": "GET",
+            "path": "/api/notes",
+            "status": 200,
+            "principal": "victim",
+            "credentialFingerprint": "fp-victim-tok",
+            "requestHeaders": {
+              "authorization": "Bearer parity-c23-victim-token"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"notes\":[{\"id\":\"n_51c2\",\"body\":\"victim private quarterly plan v7\"}]}"
+          },
+          "revocationEvent": {
+            "witness": "w-rev-event",
+            "seq": 4,
+            "origin": "https://app.target.test",
+            "method": "POST",
+            "path": "/api/projects/p_77/leave",
+            "status": 200,
+            "principal": "victim",
+            "credentialFingerprint": "fp-victim-tok",
+            "requestHeaders": {
+              "authorization": "Bearer parity-c23-victim-token"
+            },
+            "responseBody": ""
+          },
+          "postRevokeReplay": {
+            "witness": "w-rev-replay",
+            "seq": 6,
+            "origin": "https://app.target.test",
+            "method": "GET",
+            "path": "/api/notes",
+            "status": 200,
+            "principal": "victim",
+            "credentialFingerprint": "fp-victim-tok",
+            "requestHeaders": {
+              "authorization": "Bearer parity-c23-victim-token"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"notes\":[{\"id\":\"n_51c2\",\"body\":\"victim private quarterly plan v7\"}]}"
+          },
+          "anonControl": {
+            "witness": "w-rev-anon",
+            "seq": 1,
+            "origin": "https://app.target.test",
+            "method": "GET",
+            "path": "/api/notes",
+            "status": 401,
+            "principal": "anonymous",
+            "credentialFingerprint": "",
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"error\":\"unauthenticated\"}"
+          },
+          "revocationEffect": {
+            "before": {
+              "witness": "w-rev-effect-before",
+              "seq": 3,
+              "origin": "https://app.target.test",
+              "method": "GET",
+              "path": "/api/projects/p_77",
+              "status": 200,
+              "principal": "victim",
+              "credentialFingerprint": "fp-victim-tok",
+              "requestHeaders": {
+                "authorization": "Bearer parity-c23-victim-token"
+              },
+              "responseHeaders": {
+                "content-type": "application/json"
+              },
+              "responseBody": "{\"project\":{\"id\":\"p_77\",\"name\":\"Roadmap\"}}"
+            },
+            "after": {
+              "witness": "w-rev-effect-after",
+              "seq": 5,
+              "origin": "https://app.target.test",
+              "method": "GET",
+              "path": "/api/projects/p_77",
+              "status": 403,
+              "principal": "victim",
+              "credentialFingerprint": "fp-victim-tok",
+              "requestHeaders": {
+                "authorization": "Bearer parity-c23-victim-token"
+              },
+              "responseHeaders": {
+                "content-type": "application/json"
+              },
+              "responseBody": "{\"error\":\"not a member\"}"
+            }
+          }
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "rejectedBy": "revocation_effect_unwitnessed"
+      },
+      "oracle": "temporal_revocation"
+    },
+    {
+      "id": "password-reset-label-on-unrelated-post",
+      "side": "fp",
+      "request": {
+        "oracle": "temporal_revocation",
+        "input": {
+          "mode": "same_surface_reuse",
+          "revocationKind": "password_reset",
+          "revokedCredentialFingerprint": "fp-victim-tok",
+          "baselineAuthRead": {
+            "witness": "w-rev-base",
+            "seq": 2,
+            "origin": "https://app.target.test",
+            "method": "GET",
+            "path": "/api/notes",
+            "status": 200,
+            "principal": "victim",
+            "credentialFingerprint": "fp-victim-tok",
+            "requestHeaders": {
+              "authorization": "Bearer parity-c23-victim-token"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"notes\":[{\"id\":\"n_51c2\",\"body\":\"victim private quarterly plan v7\"}]}"
+          },
+          "revocationEvent": {
+            "witness": "w-rev-event",
+            "seq": 4,
+            "origin": "https://app.target.test",
+            "method": "POST",
+            "path": "/api/comments",
+            "status": 201,
+            "principal": "victim",
+            "credentialFingerprint": "fp-victim-tok",
+            "requestHeaders": {
+              "authorization": "Bearer parity-c23-victim-token"
+            },
+            "responseBody": "",
+            "requestBody": "{\"body\":\"hello\"}"
+          },
+          "postRevokeReplay": {
+            "witness": "w-rev-replay",
+            "seq": 6,
+            "origin": "https://app.target.test",
+            "method": "GET",
+            "path": "/api/notes",
+            "status": 200,
+            "principal": "victim",
+            "credentialFingerprint": "fp-victim-tok",
+            "requestHeaders": {
+              "authorization": "Bearer parity-c23-victim-token"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"notes\":[{\"id\":\"n_51c2\",\"body\":\"victim private quarterly plan v7\"}]}"
+          },
+          "anonControl": {
+            "witness": "w-rev-anon",
+            "seq": 1,
+            "origin": "https://app.target.test",
+            "method": "GET",
+            "path": "/api/notes",
+            "status": 401,
+            "principal": "anonymous",
+            "credentialFingerprint": "",
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"error\":\"unauthenticated\"}"
+          }
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "rejectedBy": "revocation_effect_unwitnessed"
+      },
+      "oracle": "temporal_revocation"
+    },
+    {
+      "id": "password-reset-label-with-scoped-403-effect",
+      "side": "fp",
+      "request": {
+        "oracle": "temporal_revocation",
+        "input": {
+          "mode": "same_surface_reuse",
+          "revocationKind": "password_reset",
+          "revokedCredentialFingerprint": "fp-victim-tok",
+          "baselineAuthRead": {
+            "witness": "w-rev-base",
+            "seq": 2,
+            "origin": "https://app.target.test",
+            "method": "GET",
+            "path": "/api/notes",
+            "status": 200,
+            "principal": "victim",
+            "credentialFingerprint": "fp-victim-tok",
+            "requestHeaders": {
+              "authorization": "Bearer parity-c23-victim-token"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"notes\":[{\"id\":\"n_51c2\",\"body\":\"victim private quarterly plan v7\"}]}"
+          },
+          "revocationEvent": {
+            "witness": "w-rev-event",
+            "seq": 4,
+            "origin": "https://app.target.test",
+            "method": "POST",
+            "path": "/api/comments",
+            "status": 201,
+            "principal": "victim",
+            "credentialFingerprint": "fp-victim-tok",
+            "requestHeaders": {
+              "authorization": "Bearer parity-c23-victim-token"
+            },
+            "responseBody": "",
+            "requestBody": "{\"body\":\"hello\"}"
+          },
+          "postRevokeReplay": {
+            "witness": "w-rev-replay",
+            "seq": 6,
+            "origin": "https://app.target.test",
+            "method": "GET",
+            "path": "/api/notes",
+            "status": 200,
+            "principal": "victim",
+            "credentialFingerprint": "fp-victim-tok",
+            "requestHeaders": {
+              "authorization": "Bearer parity-c23-victim-token"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"notes\":[{\"id\":\"n_51c2\",\"body\":\"victim private quarterly plan v7\"}]}"
+          },
+          "anonControl": {
+            "witness": "w-rev-anon",
+            "seq": 1,
+            "origin": "https://app.target.test",
+            "method": "GET",
+            "path": "/api/notes",
+            "status": 401,
+            "principal": "anonymous",
+            "credentialFingerprint": "",
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"error\":\"unauthenticated\"}"
+          },
+          "revocationEffect": {
+            "before": {
+              "witness": "w-rev-effect-before",
+              "seq": 3,
+              "origin": "https://app.target.test",
+              "method": "GET",
+              "path": "/api/projects/p_77",
+              "status": 200,
+              "principal": "victim",
+              "credentialFingerprint": "fp-victim-tok",
+              "requestHeaders": {
+                "authorization": "Bearer parity-c23-victim-token"
+              },
+              "responseHeaders": {
+                "content-type": "application/json"
+              },
+              "responseBody": "{\"project\":{\"id\":\"p_77\",\"name\":\"Roadmap\"}}"
+            },
+            "after": {
+              "witness": "w-rev-effect-after",
+              "seq": 5,
+              "origin": "https://app.target.test",
+              "method": "GET",
+              "path": "/api/projects/p_77",
+              "status": 403,
+              "principal": "victim",
+              "credentialFingerprint": "fp-victim-tok",
+              "requestHeaders": {
+                "authorization": "Bearer parity-c23-victim-token"
+              },
+              "responseHeaders": {
+                "content-type": "application/json"
+              },
+              "responseBody": "{\"error\":\"not a member\"}"
+            }
+          }
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "rejectedBy": "revocation_effect_unwitnessed"
+      },
+      "oracle": "temporal_revocation"
+    },
+    {
+      "id": "clean-twin-logout-witnessed-effect",
+      "side": "tp",
+      "request": {
+        "oracle": "temporal_revocation",
+        "input": {
+          "mode": "same_surface_reuse",
+          "revocationKind": "logout",
+          "revokedCredentialFingerprint": "fp-victim-tok",
+          "baselineAuthRead": {
+            "witness": "w-rev-base",
+            "seq": 2,
+            "origin": "https://app.target.test",
+            "method": "GET",
+            "path": "/api/notes",
+            "status": 200,
+            "principal": "victim",
+            "credentialFingerprint": "fp-victim-tok",
+            "requestHeaders": {
+              "authorization": "Bearer parity-c23-victim-token"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"notes\":[{\"id\":\"n_51c2\",\"body\":\"victim private quarterly plan v7\"}]}"
+          },
+          "revocationEvent": {
+            "witness": "w-rev-event",
+            "seq": 4,
+            "origin": "https://app.target.test",
+            "method": "POST",
+            "path": "/api/session/logout",
+            "status": 204,
+            "principal": "victim",
+            "credentialFingerprint": "fp-victim-tok",
+            "requestHeaders": {
+              "authorization": "Bearer parity-c23-victim-token"
+            },
+            "responseBody": ""
+          },
+          "postRevokeReplay": {
+            "witness": "w-rev-replay",
+            "seq": 6,
+            "origin": "https://app.target.test",
+            "method": "GET",
+            "path": "/api/notes",
+            "status": 200,
+            "principal": "victim",
+            "credentialFingerprint": "fp-victim-tok",
+            "requestHeaders": {
+              "authorization": "Bearer parity-c23-victim-token"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"notes\":[{\"id\":\"n_51c2\",\"body\":\"victim private quarterly plan v7\"}]}"
+          },
+          "anonControl": {
+            "witness": "w-rev-anon",
+            "seq": 1,
+            "origin": "https://app.target.test",
+            "method": "GET",
+            "path": "/api/notes",
+            "status": 401,
+            "principal": "anonymous",
+            "credentialFingerprint": "",
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"error\":\"unauthenticated\"}"
+          },
+          "revocationEffect": {
+            "before": {
+              "witness": "w-rev-effect-before",
+              "seq": 3,
+              "origin": "https://app.target.test",
+              "method": "GET",
+              "path": "/api/profile",
+              "status": 200,
+              "principal": "victim",
+              "credentialFingerprint": "fp-victim-tok",
+              "requestHeaders": {
+                "authorization": "Bearer parity-c23-victim-token"
+              },
+              "responseHeaders": {
+                "content-type": "application/json"
+              },
+              "responseBody": "{\"profile\":{\"name\":\"Victim\"}}"
+            },
+            "after": {
+              "witness": "w-rev-effect-after",
+              "seq": 5,
+              "origin": "https://app.target.test",
+              "method": "GET",
+              "path": "/api/profile",
+              "status": 401,
+              "principal": "victim",
+              "credentialFingerprint": "fp-victim-tok",
+              "requestHeaders": {
+                "authorization": "Bearer parity-c23-victim-token"
+              },
+              "responseHeaders": {
+                "content-type": "application/json"
+              },
+              "responseBody": "{\"error\":\"session revoked\"}"
+            }
+          }
+        }
+      },
+      "expected": {
+        "confirmed": true,
+        "rejectedBy": null
+      },
+      "oracle": "temporal_revocation"
+    },
+    {
+      "id": "clean-twin-password-reset-witnessed-401-effect",
+      "side": "tp",
+      "request": {
+        "oracle": "temporal_revocation",
+        "input": {
+          "mode": "same_surface_reuse",
+          "revocationKind": "password_reset",
+          "revokedCredentialFingerprint": "fp-victim-tok",
+          "baselineAuthRead": {
+            "witness": "w-rev-base",
+            "seq": 2,
+            "origin": "https://app.target.test",
+            "method": "GET",
+            "path": "/api/notes",
+            "status": 200,
+            "principal": "victim",
+            "credentialFingerprint": "fp-victim-tok",
+            "requestHeaders": {
+              "authorization": "Bearer parity-c23-victim-token"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"notes\":[{\"id\":\"n_51c2\",\"body\":\"victim private quarterly plan v7\"}]}"
+          },
+          "revocationEvent": {
+            "witness": "w-rev-event",
+            "seq": 4,
+            "origin": "https://app.target.test",
+            "method": "POST",
+            "path": "/api/account/password",
+            "status": 204,
+            "principal": "victim",
+            "credentialFingerprint": "fp-victim-tok",
+            "requestHeaders": {
+              "authorization": "Bearer parity-c23-victim-token"
+            },
+            "responseBody": "",
+            "requestBody": "{\"new\":\"[redacted]\"}"
+          },
+          "postRevokeReplay": {
+            "witness": "w-rev-replay",
+            "seq": 6,
+            "origin": "https://app.target.test",
+            "method": "GET",
+            "path": "/api/notes",
+            "status": 200,
+            "principal": "victim",
+            "credentialFingerprint": "fp-victim-tok",
+            "requestHeaders": {
+              "authorization": "Bearer parity-c23-victim-token"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"notes\":[{\"id\":\"n_51c2\",\"body\":\"victim private quarterly plan v7\"}]}"
+          },
+          "anonControl": {
+            "witness": "w-rev-anon",
+            "seq": 1,
+            "origin": "https://app.target.test",
+            "method": "GET",
+            "path": "/api/notes",
+            "status": 401,
+            "principal": "anonymous",
+            "credentialFingerprint": "",
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"error\":\"unauthenticated\"}"
+          },
+          "revocationEffect": {
+            "before": {
+              "witness": "w-rev-effect-before",
+              "seq": 3,
+              "origin": "https://app.target.test",
+              "method": "GET",
+              "path": "/api/profile",
+              "status": 200,
+              "principal": "victim",
+              "credentialFingerprint": "fp-victim-tok",
+              "requestHeaders": {
+                "authorization": "Bearer parity-c23-victim-token"
+              },
+              "responseHeaders": {
+                "content-type": "application/json"
+              },
+              "responseBody": "{\"profile\":{\"name\":\"Victim\"}}"
+            },
+            "after": {
+              "witness": "w-rev-effect-after",
+              "seq": 5,
+              "origin": "https://app.target.test",
+              "method": "GET",
+              "path": "/api/profile",
+              "status": 401,
+              "principal": "victim",
+              "credentialFingerprint": "fp-victim-tok",
+              "requestHeaders": {
+                "authorization": "Bearer parity-c23-victim-token"
+              },
+              "responseHeaders": {
+                "content-type": "application/json"
+              },
+              "responseBody": "{\"error\":\"session revoked\"}"
+            }
+          }
+        }
+      },
+      "expected": {
+        "confirmed": true,
+        "rejectedBy": null
+      },
+      "oracle": "temporal_revocation"
+    }
+  ]
+}

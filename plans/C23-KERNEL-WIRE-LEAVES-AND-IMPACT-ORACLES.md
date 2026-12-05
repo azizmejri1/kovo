@@ -63,3 +63,15 @@ Pins: `bh6-c23-fp-conservation-cross-persona-read`, `bh6-c23-fp-anon-control-500
 `r305-c23-fp-cors-ambient-auth-preflighted-method` anonymous controls now send the victim's exact body (same operation), so they
 keep pinning the preflight rule. Residual: no host producer yet calls `sealWitnessedWireExchange` / `createHostRevocationWitness`
 (ticketed `BH6-C23-HOST-SEAL-PRODUCER` in `scripts/unwired-baseline.json`).
+
+### R3-05 independent review of BH6-C23-KERNEL (claude-opus-5-5)
+
+Audited the raw diff against the binding spec (conservation read binding, `exchangeSurface` operation identity, decisive anonymous
+control, sealed witnessed exchanges, revocation binding). Two remaining `temporal_revocation` false-positive paths, both closed in
+`temporal-revocation.ts` and pinned by `r305-c23-fp-revocation-scoped-403-effect-decoy` (each FP variant confirmed on the BH6 oracle):
+(1) the witnessed revocation effect accepted a `403` on the effect surface, so a resource-scoped authorization loss (leave a project, then
+read it) posed as credential revocation. The effect now requires `401`. (2) a `password_reset` issued by the replayed principal stayed
+label-trusted: any 2xx non-read request relabelled as a reset confirmed. `password_reset` now needs a host revocation witness or the
+witnessed `401` effect, like `logout` / `token_revoke`; only `role_downgrade` keeps its own downgraded-role control. Residuals (not
+blocking): a `401` from a step-up / re-auth surface can still pose as the effect; a `role_downgrade` whose retained leaf is
+session-scoped (a session id echoed in the body) differs from a fresh credential's view without any downgrade.

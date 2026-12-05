@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 84,
-    "totalBytes": 2619263,
+    "totalBytes": 2619236,
     "over35KB": 11,
     "over160CharLines": 479,
     "is2xxCopies": 0,
@@ -288,7 +288,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/temporal-revocation.ts": {
-      "bytes": 14709,
+      "bytes": 14682,
       "longLines": 0,
       "maxLineLength": 158,
       "is2xxCopies": 0,

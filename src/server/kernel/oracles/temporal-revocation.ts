@@ -13,13 +13,12 @@
  *     no longer sees that leaf (otherwise the lower role may legitimately read it);
  *   - the anonymous control is decisive (2xx / 401 / 403 / same-site 3xx), never a null / 404 / 429 / 5xx;
  *   - BH6-C23: `password_reset` / `role_downgrade` events are bound to `base.principal` (issued by that principal, or attested by
- *     a host revocation witness naming it); a caller-labelled `logout` / `token_revoke` additionally needs either that witness
+ *     a host revocation witness naming it); a caller-labelled `logout` / `token_revoke` / `password_reset` also needs either that witness
  *     (naming the revoked fingerprint) or a host-witnessed revocation EFFECT: the same binding read 2xx on another surface before
- *     the event and is refused 401 / 403 there after it. An unrelated 2xx POST can never pose as the revocation.
+ *     the event and is refused 401 there after it (403 = resource authz). An unrelated 2xx POST can never pose as the revocation.
  */
 import { createHash } from 'node:crypto'
 import type { UniversalImpactVerdict } from './universal-impact.ts'
-import { isHttpAuthDenied } from '../fact-graph/predicates.ts'
 import {
   anonControlInconclusive, exchangeSurface, isAnonymousExchange, exchangeSucceeded, isReadMethod, normalizeWireOrigin, privateWireLeaves,
   requestHeaderValues, responseWireLeaves, wireOriginsRelated, witnessedExchangesError, type WireLeaf, type WitnessedWireExchange,
@@ -40,7 +39,7 @@ export interface TemporalRevocationInput {
   readonly downgradedRoleControl?: WitnessedWireExchange | null
   /** Host attestation of the revocation (see {@link createHostRevocationWitness}). */
   readonly revocationWitness?: HostRevocationWitness | null
-  /** Host-witnessed revocation effect on another authenticated surface (accepted for `logout` / `token_revoke`). */
+  /** Host-witnessed revocation effect on another authenticated surface (`logout` / `token_revoke` / `password_reset`). */
   readonly revocationEffect?: RevocationEffectControl | null
 }
 export interface RevocationClaims {
@@ -54,7 +53,7 @@ export interface HostRevocationWitness extends RevocationClaims { readonly hostW
 export interface RevocationEffectControl {
   /** Same credential binding, 2xx on an authenticated surface other than the replayed one, before the revocation. */
   readonly before: WitnessedWireExchange
-  /** Same binding on that surface after the revocation, refused 401 / 403. */
+  /** Same binding on that surface after the revocation, refused 401. */
   readonly after: WitnessedWireExchange
 }
 export type TemporalRevocationVerdict = UniversalImpactVerdict & { readonly oracleId: 'temporal_revocation' }
@@ -93,12 +92,12 @@ const credentialHeaders = (ex: WitnessedWireExchange): string =>
 const leafKey = (l: WireLeaf): string => `${l.path}\u0000${l.value.trim()}`
 const acknowledgedStatus = (ex: WitnessedWireExchange): boolean => ex.status !== null && ex.status >= 200 && ex.status <= 399
 
-/** Same binding read 2xx on another surface before `rev` and is refused 401 / 403 there after it. */
+/** Same binding read 2xx on another surface before `rev` and is refused 401 (never a resource-authz 403) there after it. */
 function revocationEffectWitnessed(e: RevocationEffectControl, base: WitnessedWireExchange, rev: WitnessedWireExchange, revoked: string): boolean {
   const bound = (x: WitnessedWireExchange): boolean =>
     x.principal === base.principal && fp(x) === revoked && credentialHeaders(x) === credentialHeaders(base) && isReadMethod(x.method)
   return e.before.seq < rev.seq && rev.seq < e.after.seq && bound(e.before) && bound(e.after) && exchangeSurface(e.before) === exchangeSurface(e.after)
-    && exchangeSurface(e.before) !== exchangeSurface(base) && exchangeSucceeded(e.before) && isHttpAuthDenied(e.after.status)
+    && exchangeSurface(e.before) !== exchangeSurface(base) && exchangeSucceeded(e.before) && e.after.status === 401
 }
 
 /** `same_surface_reuse` verdict for a revoked credential replayed on its original surface. */
@@ -164,12 +163,11 @@ export function evaluateTemporalRevocation(input: TemporalRevocationInput): Temp
     .map(x => x.hostWitness.signedExchangeId))
   const claims = revocationClaims(witnessRaw, rev, usedIds)
   const attested = claims !== null && claims.principal === base.principal.trim() && claims.revokedCredentialFingerprint === revoked
-  if (!SELF_REVOCATION_KINDS.has(input.revocationKind)) {
-    if (rev.principal.trim() !== base.principal.trim() && !attested) {
-      return reject('revocation_event_not_bound_to_principal', 'the revocation must be issued by, or host-attested for, the replayed principal')
-    }
-  } else if (!attested && !(effect && revocationEffectWitnessed(effect, base, rev, revoked))) {
-    return reject('revocation_effect_unwitnessed', 'a caller-labelled logout / token revocation needs a host revocation witness or a witnessed effect')
+  if (!SELF_REVOCATION_KINDS.has(input.revocationKind) && rev.principal.trim() !== base.principal.trim() && !attested) {
+    return reject('revocation_event_not_bound_to_principal', 'the revocation must be issued by, or host-attested for, the replayed principal')
+  }
+  if (!downgrade && !attested && !(effect && revocationEffectWitnessed(effect, base, rev, revoked))) {
+    return reject('revocation_effect_unwitnessed', 'a caller-labelled logout / token revoke / password reset needs a host witness or witnessed effect')
   }
   return verdict(true, null, 'Revoked credential still returned victim-private data on the same surface after a host-witnessed revocation.', {
     revocationKind: input.revocationKind, retainedLeafPaths: retained.map(l => l.path),
