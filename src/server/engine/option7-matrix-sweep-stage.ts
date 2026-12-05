@@ -10,9 +10,15 @@
  * already found. The ceiling (and the sweep's own stop) gates ONLY the sweep slots: kernel confirmation of anomalies
  * the sweep already found runs under the host stop alone (abort / run deadline / run budget), bounded by the finite
  * anomaly count. One secret-free `v10.matrix_sweep.lane_summary` event carries the stop reason and reject-code counts.
+ *
+ * The run stop is sticky at the run deadline (and the run transport refuses sends past it), so a sweep that runs up to
+ * the deadline would hand confirmation an already-tripped stop (`confirm_stopped` for every anomaly). The sweep slots
+ * therefore yield a reserved confirmation grace window (`resolveMatrixSweepConfirmReserveMs`) before the deadline.
  */
 import {
+  MATRIX_SWEEP_CONFIRM_RESERVE_STOP_REASON,
   PREPASS_REQUEST_CEILING_STOP_REASON,
+  resolveMatrixSweepConfirmReserveMs,
   withPrepassRequestCeiling,
 } from '../run-safety-budgets.ts'
 import type { SecurityInvariantKind } from './engine-types.ts'
@@ -104,6 +110,53 @@ export function meterMatrixSweepLane(
   }
 }
 
+export interface MatrixSweepConfirmReserveInput {
+  /** Run (host) stop: abort / deadline / budget. Always wins. */
+  readonly shouldStop?: (() => string | null) | undefined
+  /** Run deadline (epoch ms); absent / non-finite => no reserve. */
+  readonly deadlineMs?: number | undefined
+  readonly now: () => number
+  readonly onEvent?:
+    | ((kind: string, message: string, detail: Record<string, unknown>) => void)
+    | undefined
+}
+
+/**
+ * Sweep-slot stop that yields the confirmation grace window: trips `reserveMs` before the run deadline (one secret-free
+ * `v10.matrix_sweep.confirm_grace_reserved` event). Confirmation keeps the plain run stop, so it starts on a live run.
+ */
+export function reserveMatrixSweepConfirmGrace(input: MatrixSweepConfirmReserveInput): {
+  readonly shouldStop: (() => string | null) | undefined
+  readonly reserveMs: number
+} {
+  const { deadlineMs, now, shouldStop: runStop } = input
+  const laneStart = now()
+  const reserveMs =
+    deadlineMs !== undefined && Number.isFinite(deadlineMs)
+      ? resolveMatrixSweepConfirmReserveMs(deadlineMs - laneStart)
+      : 0
+  if (reserveMs <= 0 || deadlineMs === undefined) return { shouldStop: runStop, reserveMs: 0 }
+  const sweepDeadline = deadlineMs - reserveMs
+  let reported = false
+  return {
+    reserveMs,
+    shouldStop: () => {
+      const hostStop = runStop?.() ?? null
+      if (hostStop !== null) return hostStop
+      if (now() < sweepDeadline) return null
+      if (!reported) {
+        reported = true
+        input.onEvent?.(
+          'v10.matrix_sweep.confirm_grace_reserved',
+          `Matrix sweep slots yielded ${reserveMs}ms before the run deadline for kernel confirmation`,
+          { reserveMs, msToRunDeadline: Math.max(0, deadlineMs - now()) },
+        )
+      }
+      return MATRIX_SWEEP_CONFIRM_RESERVE_STOP_REASON
+    },
+  }
+}
+
 /** Secret-free reject-code histogram (`oracleId:reasonCode` -> count). */
 function countReasons(reasons: readonly string[]): Record<string, number> {
   const out: Record<string, number> = {}
@@ -120,6 +173,12 @@ export async function runCoordinatorMatrixSweep(
   const { deps } = host
   const precomputedAuthXRay = authXRay ?? deps.precomputedAuthXRay
   const lane = meterMatrixSweepLane(deps.transport, deps.spentRequests)
+  const grace = reserveMatrixSweepConfirmGrace({
+    shouldStop: deps.shouldStop,
+    deadlineMs: deps.deadlineMs,
+    now: host.now,
+    onEvent: deps.onEvent,
+  })
   const out = await runOption7MatrixSweepPipeline({
     allowedOrigins: host.allowedOrigins,
     routes,
@@ -138,10 +197,11 @@ export async function runCoordinatorMatrixSweep(
       stage: 'matrix_sweep',
       runBudgetRequests: deps.requestBudget,
       spentRequests: lane.spentRequests,
-      shouldStop: deps.shouldStop,
+      shouldStop: grace.shouldStop,
       onEvent: deps.onEvent,
     }),
-    // Confirming already-found anomalies honours ONLY host abort + run budget, never the prepass ceiling.
+    // Confirming already-found anomalies honours ONLY the run stop (abort / deadline / budget): never the prepass
+    // ceiling, never the sweep's grace-reserve stop.
     confirmShouldStop: deps.shouldStop ?? (() => null),
     hostRolePremises: deps.hostRolePremises,
     now: host.now,
@@ -161,6 +221,8 @@ export async function runCoordinatorMatrixSweep(
       anomaliesFound: result.anomaliesFound,
       stopReason,
       prepassCeilingTripped: stopReason === PREPASS_REQUEST_CEILING_STOP_REASON,
+      confirmGraceReserved: stopReason === MATRIX_SWEEP_CONFIRM_RESERVE_STOP_REASON,
+      confirmReserveMs: grace.reserveMs,
       laneRequests: lane.laneRequests(),
       spentAtLaneStart: lane.spentAtStart,
       confirmAttempted: confirm.attempted,
