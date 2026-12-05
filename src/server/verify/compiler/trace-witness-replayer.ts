@@ -528,7 +528,10 @@ function compileStrippedBaseline(
  * only): the query is dropped so the victim anchor and attacker baseline are the empty-query collection reads the
  * kernel's canonical-collection check binds. Non-REST envelopes (tRPC / GraphQL input) are sent as recorded.
  */
-function canonicalBaseline(c: CompileVariantResult, tpl: CompiledRequestTemplate): CompileVariantResult {
+function canonicalBaseline(
+  c: CompileVariantResult,
+  tpl: CompiledRequestTemplate,
+): CompileVariantResult {
   if (!c.ok || tpl.decoded.transport !== 'rest' || !tpl.decoded.isReadOperation) return c
   const q = c.request.path.indexOf('?')
   return q < 0 ? c : { ...c, request: { ...c.request, path: c.request.path.slice(0, q) || '/' } }
@@ -554,7 +557,11 @@ async function runBaselinePrelude(
   const secFk = plan.secondaryFk
   const base = secFk ?? plan.baselineRead!
   const vTpl = base.victimBaseline.tpl
-  const vFact = await send(ctx, canonicalBaseline(compileControlEnvelope(vTpl), vTpl), plan.victimPersona)
+  const vFact = await send(
+    ctx,
+    canonicalBaseline(compileControlEnvelope(vTpl), vTpl),
+    plan.victimPersona,
+  )
   if (isFailure(vFact)) return vFact
   const recId = secFk ? secFk.victimFkId : plan.baselineRead!.baselineId
   const idPath = secFk ? secFk.victimFkPath : plan.baselineRead!.baselineIdPath
@@ -584,7 +591,10 @@ async function runBaselinePrelude(
   })
   arms.victim_baseline_read = arms.victim_setup = vFact.exchangeId
   const attFrame = base.attackerBaseline
-    ? canonicalBaseline(compileControlEnvelope(base.attackerBaseline.tpl), base.attackerBaseline.tpl)
+    ? canonicalBaseline(
+        compileControlEnvelope(base.attackerBaseline.tpl),
+        base.attackerBaseline.tpl,
+      )
     : canonicalBaseline(
         compileStrippedBaseline(base.victimBaseline, base.attBindings, base.stripHeaders),
         vTpl,
