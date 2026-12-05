@@ -1,4 +1,4 @@
-// @isolated: folds v8-chain-continuation (6.8s seed) plus scoped process.env/umask writes (v8-q33-auth-and-json, v8-docker-perms)
+// @isolated: folds v8-chain-continuation (6.8s seed) plus scoped umask writes (v8-docker-perms)
 /**
  * Group suite: multi-hop chain budgets, Phase A fast path, derived Verify SDK auth injection, and worker SDK/RPC mount permissions.
  *
@@ -53,6 +53,7 @@ import {
   VerifyRpcServer,
 } from '../src/server/verify/rpc/verify-rpc.ts'
 import { type HttpExchange, hydrateExchange, VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -219,13 +220,13 @@ describe('derived bearer/cookie injection, json null hydration, and seal diagnos
   }
 
   function bindEnv(server: VerifyRpcServer): () => void {
-    const keys = [VERIFY_RPC_SOCKET_ENV, VERIFY_RPC_TOKEN_ENV, VERIFY_RPC_CONTEXT_ENV, VERIFY_NONCE_ENV] as const
-    const prev = keys.map(k => process.env[k])
-    process.env[VERIFY_RPC_SOCKET_ENV] = server.socketPath
-    process.env[VERIFY_RPC_TOKEN_ENV] = join(server.hostDir, 'token')
-    process.env[VERIFY_RPC_CONTEXT_ENV] = join(server.hostDir, 'context.json')
-    process.env[VERIFY_NONCE_ENV] = server.nonce
-    return () => keys.forEach((k, i) => { if (prev[i] === undefined) delete process.env[k]; else process.env[k] = prev[i] })
+    const env = withEnv({
+      [VERIFY_RPC_SOCKET_ENV]: server.socketPath,
+      [VERIFY_RPC_TOKEN_ENV]: join(server.hostDir, 'token'),
+      [VERIFY_RPC_CONTEXT_ENV]: join(server.hostDir, 'context.json'),
+      [VERIFY_NONCE_ENV]: server.nonce,
+    })
+    return () => env[Symbol.dispose]()
   }
 
   async function startRpc(t: test.TestContext): Promise<{ server: VerifyRpcServer; ctx: VerifyContext }> {
@@ -552,15 +553,10 @@ describe('non-root Docker worker SDK and RPC mount permissions under umask 0077 
           const loadedDirect = readVerifySdkFiles(mockSdkDir)
           assert.deepEqual(loadedDirect, [{ name: 'kovo_verify.ts', content: sdkBody }])
 
-          const prevEnv = process.env.KOVO_VERIFY_SDK_DIR
-          process.env.KOVO_VERIFY_SDK_DIR = mockSdkDir
-          try {
+          withEnv({ KOVO_VERIFY_SDK_DIR: mockSdkDir }, () => {
             const loadedEnv = readVerifySdkFiles()
             assert.deepEqual(loadedEnv, [{ name: 'kovo_verify.ts', content: sdkBody }])
-          } finally {
-            if (prevEnv === undefined) delete process.env.KOVO_VERIFY_SDK_DIR
-            else process.env.KOVO_VERIFY_SDK_DIR = prevEnv
-          }
+          })
         } finally {
           const stagedDir = prepared.mountDir
           prepared.cleanup()

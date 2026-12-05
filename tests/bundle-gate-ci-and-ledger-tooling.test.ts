@@ -479,12 +479,8 @@ describe('gated benchmark matrix credential resolution', () => {
 
       // Simulate child benchmark-realistic.ts running prepareIsolatedDataDir on the gated source dir
       const cellDataDir = join(outDir, 'cell-runtime-data')
-      const prevCredEnv = process.env[CREDENTIALS_DIR_ENV]
-      process.env[CREDENTIALS_DIR_ENV] = childEnvironment[CREDENTIALS_DIR_ENV]
-      t.after(() => {
-        if (prevCredEnv === undefined) delete process.env[CREDENTIALS_DIR_ENV]
-        else process.env[CREDENTIALS_DIR_ENV] = prevCredEnv
-      })
+      const credEnv = withEnv({ [CREDENTIALS_DIR_ENV]: childEnvironment[CREDENTIALS_DIR_ENV] })
+      t.after(() => credEnv[Symbol.dispose]())
 
       const nested = prepareIsolatedDataDir({ sourceDataDir: gatedDir, targetDir: cellDataDir })
       assert.equal(nested.credentialsDir, host.credDir)
@@ -512,12 +508,8 @@ describe('gated benchmark matrix credential resolution', () => {
       const gatedDir = join(outDir, 'gated')
       prepareIsolatedDataDir({ sourceDataDir: host.dir, targetDir: gatedDir })
 
-      const prevCredEnv = process.env[CREDENTIALS_DIR_ENV]
-      delete process.env[CREDENTIALS_DIR_ENV]
-      t.after(() => {
-        if (prevCredEnv === undefined) delete process.env[CREDENTIALS_DIR_ENV]
-        else process.env[CREDENTIALS_DIR_ENV] = prevCredEnv
-      })
+      const credEnv = withEnv({ [CREDENTIALS_DIR_ENV]: undefined })
+      t.after(() => credEnv[Symbol.dispose]())
 
       // 1. No KOVO_CREDENTIALS_DIR -> empty gated credentials dir fails closed
       assert.throws(
@@ -528,10 +520,11 @@ describe('gated benchmark matrix credential resolution', () => {
       // 2. Symlinked KOVO_CREDENTIALS_DIR -> rejected by anti-symlink hardening
       const symlinkCredDir = join(outDir, 'cred-link')
       symlinkSync(host.credDir, symlinkCredDir, 'dir')
-      process.env[CREDENTIALS_DIR_ENV] = symlinkCredDir
-      assert.throws(
-        () => prepareIsolatedDataDir({ sourceDataDir: gatedDir, targetDir: join(outDir, 'cell-2') }),
-        (err: unknown) => err instanceof PreflightError && /symbolic link/i.test(err.message),
+      withEnv({ [CREDENTIALS_DIR_ENV]: symlinkCredDir }, () =>
+        assert.throws(
+          () => prepareIsolatedDataDir({ sourceDataDir: gatedDir, targetDir: join(outDir, 'cell-2') }),
+          (err: unknown) => err instanceof PreflightError && /symbolic link/i.test(err.message),
+        ),
       )
 
       // 3. Real 0700 KOVO_CREDENTIALS_DIR containing a symlinked credential file -> rejected
@@ -539,10 +532,11 @@ describe('gated benchmark matrix credential resolution', () => {
       mkdirSync(fakeCredDir, { mode: 0o700 })
       chmodSync(fakeCredDir, 0o700)
       symlinkSync(join(host.credDir, host.credentialId), join(fakeCredDir, host.credentialId))
-      process.env[CREDENTIALS_DIR_ENV] = fakeCredDir
-      assert.throws(
-        () => prepareIsolatedDataDir({ sourceDataDir: gatedDir, targetDir: join(outDir, 'cell-3') }),
-        (err: unknown) => err instanceof PreflightError && /symbolic link/i.test(err.message),
+      withEnv({ [CREDENTIALS_DIR_ENV]: fakeCredDir }, () =>
+        assert.throws(
+          () => prepareIsolatedDataDir({ sourceDataDir: gatedDir, targetDir: join(outDir, 'cell-3') }),
+          (err: unknown) => err instanceof PreflightError && /symbolic link/i.test(err.message),
+        ),
       )
     })
   })
@@ -589,18 +583,8 @@ describe('gated benchmark matrix credential resolution', () => {
       )
       assert.equal(childEnvironment.KOVO_ALLOW_LOCAL_MODEL, '1')
 
-      const prevCredEnv = process.env[CREDENTIALS_DIR_ENV]
-      const prevLocalModel = process.env.KOVO_ALLOW_LOCAL_MODEL
-      const prevOffline = process.env.KOVO_OFFLINE
-      process.env[CREDENTIALS_DIR_ENV] = childEnvironment[CREDENTIALS_DIR_ENV]
-      t.after(() => {
-        if (prevCredEnv === undefined) delete process.env[CREDENTIALS_DIR_ENV]
-        else process.env[CREDENTIALS_DIR_ENV] = prevCredEnv
-        if (prevLocalModel === undefined) delete process.env.KOVO_ALLOW_LOCAL_MODEL
-        else process.env.KOVO_ALLOW_LOCAL_MODEL = prevLocalModel
-        if (prevOffline === undefined) delete process.env.KOVO_OFFLINE
-        else process.env.KOVO_OFFLINE = prevOffline
-      })
+      const credEnv = withEnv({ [CREDENTIALS_DIR_ENV]: childEnvironment[CREDENTIALS_DIR_ENV] })
+      t.after(() => credEnv[Symbol.dispose]())
 
       const cellDataDir = join(outDir, 'cell-runtime')
       const nested = prepareIsolatedDataDir({ sourceDataDir: overrides[cell.label]!, targetDir: cellDataDir })
@@ -614,8 +598,7 @@ describe('gated benchmark matrix credential resolution', () => {
       // 1. Without KOVO_ALLOW_LOCAL_MODEL: EgressGateway blocks before hitting gate (peak=0),
       //    agentTurn preserves the redacted EgressDenied detail, and classifyProviderFailure
       //    MUST NOT misclassify it as retryable stream_drop.
-      delete process.env.KOVO_ALLOW_LOCAL_MODEL
-      delete process.env.KOVO_OFFLINE
+      using _noLocalModel = withEnv({ KOVO_ALLOW_LOCAL_MODEL: undefined, KOVO_OFFLINE: undefined })
       const sessionDir = makeTmpDir(t, 'r302-session-')
       let blockedErr: Error | null = null
       try {
@@ -644,7 +627,7 @@ describe('gated benchmark matrix credential resolution', () => {
 
       // 2. With childEnvironment.KOVO_ALLOW_LOCAL_MODEL applied: providerPool reaches the loopback
       //    ModelGate cleanly and streams the response (peak >= 1).
-      process.env.KOVO_ALLOW_LOCAL_MODEL = childEnvironment.KOVO_ALLOW_LOCAL_MODEL
+      using _localModel = withEnv({ KOVO_ALLOW_LOCAL_MODEL: childEnvironment.KOVO_ALLOW_LOCAL_MODEL })
       const { models, model } = providerPool(resolved, 'worker-investigation', {
         signal: AbortSignal.timeout(10_000),
         maxCalls: 2,

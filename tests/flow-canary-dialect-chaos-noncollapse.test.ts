@@ -30,6 +30,7 @@ import { mintHostTenancyCanary } from '../src/server/verify/inline/live-tenancy-
 import {
   FORM_CSRF_HEADER, WIRE_DIALECTS, createDialectClient, startDialectTransformSuite, type Persona, type WireDialect, type WireRequest,
 } from './lib/dialect-transform-proxy.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const CHAOS = 'matrix-sweep,world-builder,choreo'
 /** Credential-bearing request headers: never recorded as custody bytes, stripped for the anonymous control. */
@@ -38,16 +39,14 @@ const CREDENTIAL_HEADERS: ReadonlySet<string> = new Set(['authorization', 'cooki
 const unhandled: unknown[] = []
 const onUnhandled = (reason: unknown) => { unhandled.push(reason) }
 const onUncaught = (error: unknown) => { unhandled.push(error) }
-let prevChaos: string | undefined
+let chaosEnv: Disposable | undefined
 before(() => {
   process.on('unhandledRejection', onUnhandled)
   process.on('uncaughtException', onUncaught)
-  prevChaos = process.env.KOVO_CHAOS_FAIL_PROPOSERS
-  process.env.KOVO_CHAOS_FAIL_PROPOSERS = CHAOS
+  chaosEnv = withEnv({ KOVO_CHAOS_FAIL_PROPOSERS: CHAOS })
 })
 after(() => {
-  if (prevChaos === undefined) delete process.env.KOVO_CHAOS_FAIL_PROPOSERS
-  else process.env.KOVO_CHAOS_FAIL_PROPOSERS = prevChaos
+  chaosEnv?.[Symbol.dispose]()
   process.off('unhandledRejection', onUnhandled)
   process.off('uncaughtException', onUncaught)
   assert.equal(unhandled.length, 0, 'zero unhandled rejections / uncaught throws across the whole suite')
