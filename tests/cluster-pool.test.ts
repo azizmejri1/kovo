@@ -219,8 +219,8 @@ describe('pool-daemon: cross-room leasing, contention, TTL expiry, heartbeat, an
   it('acquires leases on highest-headroom node, shifts under cross-room contention, and returns wait when saturated', async () => {
     let clock = 1_700_000_000_000
     const nodes = [
-      makeNode('local', { load1: 12 }),        // usable=24, free=12 (50%)
-      makeNode('kovo-worker-1', { load1: 2 }), // usable=27.2, free=25.2 (~92.6%)
+      makeNode('local', { load1: 6 }),         // usable=19.2 (40% interactive reserve), free=13.2 (68.75%)
+      makeNode('kovo-worker-1', { load1: 8 }), // usable=27.2, free=19.2 (~70.6%)
     ]
     const { info } = await startTestDaemon(nodes, { now: () => clock })
 
@@ -242,7 +242,8 @@ describe('pool-daemon: cross-room leasing, contention, TTL expiry, heartbeat, an
     assert.equal(r1.node, 'kovo-worker-1')
     assert.ok(r1.leaseId)
 
-    // Second cross-room lease (10 cores): kovo-worker-1 now has 13.2/27.2 (~48.5%) vs local 12/24 (50%) -> picks local!
+    // Second cross-room lease (10 cores): kovo-worker-1 now has 7.2/27.2 (~26%, below the headless-first 30% bar and
+    // too small for 10 cores) vs local 13.2/19.2 (~69%) -> picks local!
     const r2 = await fetch(`${info.baseUrl}/lease`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -258,11 +259,11 @@ describe('pool-daemon: cross-room leasing, contention, TTL expiry, heartbeat, an
     assert.equal(status.inflightByNode['kovo-worker-1'].cores, 12)
     assert.equal(status.inflightByNode.local.cores, 10)
 
-    // Third large lease (12 cores) fits on kovo-worker-1 (13.2 free) -> placed
+    // Third lease (6 cores) fits on kovo-worker-1 (7.2 free; local has 3.2) -> placed
     const r3 = await fetch(`${info.baseUrl}/lease`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ caller: 'room-c', jobKind: 'worker-gate', cores: 12, ramGb: 8, ttlSec: 60 }),
+      body: JSON.stringify({ caller: 'room-c', jobKind: 'worker-gate', cores: 6, ramGb: 8, ttlSec: 60 }),
     }).then((r) => r.json())
     assert.equal(r3.ok, true)
     assert.equal(r3.node, 'kovo-worker-1')
@@ -297,7 +298,7 @@ describe('pool-daemon: cross-room leasing, contention, TTL expiry, heartbeat, an
 
   it('auto-expires leases after TTL (crashed caller never leaks slots) and extends TTL via heartbeat', async () => {
     let clock = 1_700_000_000_000
-    const nodes = [makeNode('local', { load1: 14 })] // usable=24, free=10
+    const nodes = [makeNode('local', { load1: 9.2 })] // usable=19.2, free=10
     const { daemon, info } = await startTestDaemon(nodes, { now: () => clock })
 
     const l1 = await daemonMod.acquireLease({
@@ -714,6 +715,7 @@ describe('run-fast-tests.sh --pool: proportional sharding, fallback guards, and 
       'scripts/test-tiers.ts',
       'scripts/runtime-profile.ts',
       'scripts/lib/fast-test-batches.mjs',
+      'scripts/lib/pool-leases.mjs',
     ]) {
       copyFileSync(join(REPO_ROOT, rel), join(localRepo, rel))
     }

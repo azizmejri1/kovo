@@ -22,6 +22,7 @@
 
 import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
+import { availableParallelism, cpus, loadavg } from 'node:os'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -200,8 +201,44 @@ export function evaluateSlowTestBudget({
   return { slow, violations, lines, exitCode: strict && violations.length > 0 ? 1 : 0 }
 }
 
+/**
+ * Load-aware default test concurrency for a shared host. `envConcurrency` (KOVO_TEST_CONCURRENCY) wins
+ * unchanged. Otherwise the base is 55% of cores clamped to [4, 16] (never 24/32 jobs on a shared box),
+ * and when load1 already exceeds half the cores the default shrinks to 60% of the cores still free
+ * (min 4), so two concurrent gates on a 32-core host cannot spike load1 into timing flakes. CI runners
+ * are dedicated (their own load is the suite), so `isCi` keeps the base default.
+ */
+export function computeAdaptiveConcurrency({
+  nproc,
+  load1 = 0,
+  envConcurrency,
+  isCi = false,
+} = {}) {
+  const explicit = typeof envConcurrency === 'string' ? envConcurrency.trim() : envConcurrency
+  if (explicit !== undefined && explicit !== null && explicit !== '') {
+    const n = Number(explicit)
+    if (Number.isInteger(n) && n >= 1) return n
+  }
+  const cores = Number.isFinite(nproc) && nproc > 0 ? Math.floor(nproc) : 4
+  const base = Math.min(16, Math.max(4, Math.floor(cores * 0.55)))
+  const load = Number.isFinite(load1) && load1 > 0 ? load1 : 0
+  if (isCi || load <= cores * 0.5) return base
+  return Math.min(base, Math.max(4, Math.floor(Math.max(4, cores - load) * 0.6)))
+}
+
+/** computeAdaptiveConcurrency for this host and environment. */
+export function hostAdaptiveConcurrency(env = process.env) {
+  return computeAdaptiveConcurrency({
+    nproc: typeof availableParallelism === 'function' ? availableParallelism() : cpus().length,
+    load1: loadavg()[0],
+    envConcurrency: env.KOVO_TEST_CONCURRENCY,
+    isCi: /^(1|true)$/i.test(String(env.CI ?? '')),
+  })
+}
+
 export const USAGE = `Usage: node scripts/run-fast-tests.mjs --report <fast-tests.json> [--tap <test-file>=<tap-path>]...
        [--strict-slow-budget] [--warn-ms <n>] [--fail-ms <n>] [--root <dir>]
+       node scripts/run-fast-tests.mjs --print-adaptive-concurrency
 Env: KOVO_CHANGED_TESTS (comma/space list of changed test files) or BASE_SHA (git diff base).
 `
 
@@ -214,6 +251,7 @@ export function parseCliArgs(argv) {
     failMs: SLOW_FAIL_MS,
     root: REPO_ROOT,
     help: false,
+    printConcurrency: false,
   }
   const num = (flag, v) => {
     const n = Number(v)
@@ -229,6 +267,7 @@ export function parseCliArgs(argv) {
     }
     if (a === '-h' || a === '--help') o.help = true
     else if (a === '--strict-slow-budget') o.strict = true
+    else if (a === '--print-adaptive-concurrency') o.printConcurrency = true
     else if (a === '--report') o.report = val()
     else if (a === '--root') o.root = resolve(val())
     else if (a === '--warn-ms') o.warnMs = num(a, val())
@@ -260,6 +299,10 @@ export function main(
   }
   if (o.help) {
     stdout(USAGE)
+    return 0
+  }
+  if (o.printConcurrency) {
+    stdout(`${hostAdaptiveConcurrency(env)}\n`)
     return 0
   }
   const byFile = new Map()
