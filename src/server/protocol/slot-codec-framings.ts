@@ -13,6 +13,7 @@ import type {
   SlotLocation,
   SlotNode,
   SlotTarget,
+  SlotTree,
   SlotValue,
   WireEnvelopeFormat,
   WireEnvelopeInput,
@@ -28,6 +29,20 @@ const FLIGHT_SENTINEL_RE = /^\$(?:undefined|Infinity|-Infinity|NaN|-0|[A-Za-z@][
 const FLIGHT_CONTROL_PART_RE = /(?:^|_)\$ACTION_/
 const FLIGHT_FORM_PREFIX_RE = /^(\d+)_(.+)$/
 const NUMERIC_KEY_RE = /^\d+$/
+const JSONRPC_METHOD_RE = /^[A-Za-z_][\w.:/-]{0,127}$/
+const JSONRPC_CONTROL_KEYS: ReadonlySet<string> = new Set(['jsonrpc', 'method', 'id'])
+const GQL_CONTROL_KEYS: ReadonlySet<string> = new Set(['query', 'operationName', 'extensions'])
+const CREDENTIAL_HEADER_RE =
+  /(?:authorization|cookie|api[-_]?key|auth[-_]?token|access[-_]?token|session|secret|password|credential|signature|csrf|xsrf|next-action)/i
+const ALLOWLISTED_HEADER_SLOTS: ReadonlySet<string> = new Set([
+  'x-tenant-id', 'x-tenant', 'x-tenant-slug', 'x-org-id', 'x-org', 'x-org-slug',
+  'x-organization-id', 'x-organization', 'x-workspace-id', 'x-workspace', 'x-workspace-slug',
+  'x-project-id', 'x-project', 'x-team-id', 'x-team', 'x-account-id', 'x-account',
+  'x-environment-id', 'x-environment', 'x-entity-id', 'x-resource-id', 'x-company-id',
+  'x-customer-id', 'x-document-id', 'x-folder-id', 'x-site-id', 'x-scope-id', 'x-store-id',
+  'x-user-id', 'x-member-id', 'x-group-id', 'x-department-id', 'x-namespace', 'x-region-id',
+  'x-branch-id', 'x-app-id', 'x-shop-id', 'x-merchant-id',
+])
 export const MAX_JSON_DEPTH = 16
 
 type JsonPath = readonly (string | number)[]
@@ -560,4 +575,164 @@ export function buildTrpcPayloadNode(
 
   const metaInfo: Record<string, unknown> = { trpc: true, superjson: false, ...(batchIndex !== undefined ? { batchIndex } : {}) }
   return buildJsonSubtree(value, slotPath, isScalar(value) ? 'input' : name, location, jsonPath, makeTarget, ctx, metaInfo)
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC 2.0 (single + batch), allowlisted headers, control guards & batch projection
+// ---------------------------------------------------------------------------
+
+function isJsonRpcCallObj(v: unknown): v is Record<string, unknown> {
+  return (
+    isPlainObj(v) && typeof v.method === 'string' && JSONRPC_METHOD_RE.test(v.method) &&
+    (v.jsonrpc === '2.0' || ('id' in v && 'params' in v))
+  )
+}
+
+export function detectJsonRpcFormat(
+  input: WireEnvelopeInput,
+  parsedBody: { ok: true; value: unknown } | { ok: false },
+): WireEnvelopeFormat | null {
+  if (!parsedBody.ok) return null
+  const val = parsedBody.value
+  if ((Array.isArray(val) && val.length > 0 && val.every(isJsonRpcCallObj)) || isJsonRpcCallObj(val)) return 'jsonrpc'
+  return input.transport === 'jsonrpc' && (isPlainObj(val) || Array.isArray(val)) ? 'jsonrpc' : null
+}
+
+function buildJsonRpcCallNode(
+  call: Record<string, unknown>,
+  slotPath: string,
+  name: string,
+  jsonPath: JsonPath,
+  batchIndex: number | undefined,
+  ctx: BuildIndexCtx,
+): SlotNode {
+  const baseMeta: Record<string, unknown> = { jsonrpc: true, ...(batchIndex !== undefined ? { batchIndex } : {}) }
+  const children: SlotNode[] = []
+  for (const key of ['jsonrpc', 'method', 'id'] as const) {
+    if (!(key in call)) continue
+    const v = call[key]
+    children.push(registerGroup(ctx, {
+      path: joinSlotPath(slotPath, key), name: key, location: 'body', kind: isScalar(v) ? 'scalar' : 'object',
+      ...(isScalar(v) ? { value: v } : {}), mutable: false, meta: { ...baseMeta, protocolControl: true },
+    }))
+  }
+  if ('params' in call && call.params !== undefined) {
+    children.push(buildJsonSubtree(
+      call.params, joinSlotPath(slotPath, 'params'), 'params', 'body', [...jsonPath, 'params'],
+      jp => ({ kind: 'body_json', jsonPath: jp }), ctx, baseMeta,
+    ))
+  }
+  return registerGroup(ctx, { path: slotPath, name, location: 'body', kind: 'object', mutable: false, children, meta: baseMeta })
+}
+
+export function buildJsonRpcBody(jsonRoot: unknown, ctx: BuildIndexCtx): SlotNode | null {
+  if (Array.isArray(jsonRoot)) {
+    const children: SlotNode[] = []
+    jsonRoot.forEach((item, idx) => {
+      if (isPlainObj(item)) children.push(buildJsonRpcCallNode(item, joinSlotPath('body', idx), String(idx), [idx], idx, ctx))
+    })
+    return registerGroup(ctx, {
+      path: 'body', name: 'body', location: 'body', kind: 'array', mutable: false, children,
+      meta: { jsonrpc: true, batch: true },
+    })
+  }
+  return isPlainObj(jsonRoot) ? buildJsonRpcCallNode(jsonRoot, 'body', 'body', [], undefined, ctx) : null
+}
+
+export function isAllowlistedHeaderSlot(name: string): boolean {
+  const lower = name.trim().toLowerCase()
+  return !CREDENTIAL_HEADER_RE.test(lower) && ALLOWLISTED_HEADER_SLOTS.has(lower)
+}
+
+export function buildHeaderSlots(headers: Readonly<Record<string, string>>, ctx: BuildIndexCtx): SlotNode | null {
+  const seen = new Set<string>(), children: SlotNode[] = []
+  for (const [rawKey, val] of Object.entries(headers)) {
+    const lower = rawKey.trim().toLowerCase()
+    if (!isAllowlistedHeaderSlot(lower) || seen.has(lower)) continue
+    seen.add(lower)
+    children.push(registerLeaf(ctx, {
+      path: joinSlotPath('header', lower), name: lower, location: 'header', kind: 'scalar', value: val,
+      mutable: true, meta: { headerName: rawKey },
+    }, { kind: 'header', headerKey: rawKey }))
+  }
+  return children.length === 0
+    ? null
+    : registerGroup(ctx, { path: 'header', name: 'header', location: 'header', kind: 'object', mutable: false, children })
+}
+
+export function isImmutableProtocolControlSlot(tree: SlotTree, slotPath: string): boolean {
+  const existing = tree.nodes.get(slotPath)
+  if (existing && (!existing.mutable || existing.meta?.protocolControl === true || existing.meta?.flightControlPart === true)) {
+    return true
+  }
+  if (slotPath.startsWith('header.')) return !isAllowlistedHeaderSlot(slotPath.slice('header.'.length))
+  const parts = slotPath.split('.')
+  const key = parts.length === 2 ? parts[1] : parts.length === 3 && NUMERIC_KEY_RE.test(parts[1] ?? '') ? parts[2] : ''
+  if (tree.format === 'jsonrpc' && JSONRPC_CONTROL_KEYS.has(key ?? '')) return true
+  if (tree.format === 'graphql-json' && GQL_CONTROL_KEYS.has(key ?? '')) return true
+  const isTrpc = tree.format === 'trpc-superjson' || tree.format === 'trpc-batch'
+  if (isTrpc && parts[parts.length - 1] === 'meta' && !existing?.mutable) return true
+  return false
+}
+
+function updateContentLengthHeader(headers: Readonly<Record<string, string>>, body: string | undefined): Record<string, string> {
+  const out: Record<string, string> = { ...headers }
+  if (body === undefined) return out
+  const clKey = Object.keys(out).find(k => k.toLowerCase() === 'content-length')
+  if (clKey) out[clKey] = String(new TextEncoder().encode(body).byteLength)
+  return out
+}
+
+function extractBatchElement(root: unknown, idx: number): { found: boolean; item: unknown } {
+  if (Array.isArray(root)) {
+    return idx < root.length ? { found: true, item: root[idx] } : { found: false, item: undefined }
+  }
+  if (isNumericBatchObj(root)) {
+    const k = String(idx)
+    return k in root ? { found: true, item: root[k] } : { found: false, item: undefined }
+  }
+  return { found: false, item: undefined }
+}
+
+/** Project a batched tRPC / GraphQL / JSON-RPC envelope onto a single operation index (Invariant I5). */
+export function projectBatchToEnvelopeInput(tree: SlotTree, idx: number): WireEnvelopeInput | null {
+  if (!Number.isInteger(idx) || idx < 0) throw new Error(`slot-codec: batch_index_out_of_bounds (${String(idx)})`)
+  const f = tree.framing
+  if (tree.format === 'trpc-batch') {
+    const segs = [...f.rawPathSegments], procs = (segs[segs.length - 1] ?? '').split(',').filter(Boolean)
+    const proc = procs.length > 1 ? procs[idx] : idx === 0 ? procs[0] : undefined
+    if (!proc) throw new Error(`slot-codec: batch_index_out_of_bounds (${idx}) for tRPC batch`)
+    segs[segs.length - 1] = proc
+    const nextPathOnly = `/${segs.join('/')}`, keptQuery = f.queryEntries.filter(e => e.key !== 'batch')
+    if (tree.method === 'GET') {
+      const nextEntries = keptQuery.map(e => {
+        if (e.key !== 'input' || e.jsonKind !== 'trpc' || e.jsonRoot === undefined) return e
+        const picked = extractBatchElement(e.jsonRoot, idx)
+        if (!picked.found) throw new Error(`slot-codec: batch_index_out_of_bounds (${idx}) for tRPC GET input`)
+        const serialized = JSON.stringify(picked.item)
+        return { ...e, value: serialized, rawValue: encodeURIComponent(serialized), hasEquals: true }
+      })
+      const qs = nextEntries.map(e => (e.hasEquals ? `${e.rawKey}=${e.rawValue}` : e.rawKey)).join('&')
+      return { method: 'GET', path: qs ? `${nextPathOnly}?${qs}` : nextPathOnly, headers: { ...tree.headers }, transport: 'trpc' }
+    }
+    const picked = extractBatchElement(f.jsonRoot, idx)
+    if (!picked.found && f.jsonRoot !== undefined) throw new Error(`slot-codec: batch_index_out_of_bounds (${idx}) for tRPC POST batch`)
+    const body = picked.found ? JSON.stringify(picked.item) : undefined
+    const qs = keptQuery.map(e => (e.hasEquals ? `${e.rawKey}=${e.rawValue}` : e.rawKey)).join('&')
+    return {
+      method: tree.method, path: qs ? `${nextPathOnly}?${qs}` : nextPathOnly,
+      headers: updateContentLengthHeader(tree.headers, body), ...(body !== undefined ? { body } : {}), transport: 'trpc',
+    }
+  }
+  if ((tree.format === 'graphql-json' || tree.format === 'jsonrpc') && Array.isArray(f.jsonRoot)) {
+    const item = f.jsonRoot[idx]
+    if (idx >= f.jsonRoot.length || !isPlainObj(item)) throw new Error(`slot-codec: batch_index_out_of_bounds (${idx}) for ${tree.format} batch`)
+    const body = JSON.stringify(item)
+    return {
+      method: tree.method, path: tree.path, headers: updateContentLengthHeader(tree.headers, body), body,
+      transport: tree.format === 'jsonrpc' ? 'jsonrpc' : 'graphql',
+    }
+  }
+  if (idx === 0) return null
+  throw new Error(`slot-codec: batch_index_out_of_bounds (${idx}) on non-batch ${tree.format} envelope`)
 }

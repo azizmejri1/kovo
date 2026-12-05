@@ -1,0 +1,287 @@
+/**
+ * Protocol-Agnostic `EntitySlot` Resolver & Envelope Entity-ID Extractor (`layer: core`, non-kernel).
+ *
+ * Pure, synchronous, zero I/O, static regex literals only. Resolves entity-carrying slots across
+ * REST, GraphQL, tRPC, JSON-RPC 2.0, Next.js Flight, form-urlencoded, multipart, and allowlisted
+ * non-credential headers in strict priority order:
+ *   1. explicit `slotPath` -> 2. ledger value match -> 3. template param ->
+ *   4. attested reflection -> 5. protocol-scoped ID key.
+ */
+import { decodeProtocolRequest } from './operation-ir.ts'
+import {
+  decodeWireEnvelope,
+  type SlotLocation,
+  type SlotNode,
+  type SlotTree,
+  type WireEnvelopeInput,
+} from './slot-codec.ts'
+
+export type EntitySlotResolutionSource =
+  | 'explicit_slot_path'
+  | 'ledger_value_match'
+  | 'template_param'
+  | 'attested_reflection'
+  | 'protocol_id_key'
+
+export interface EntitySlot {
+  readonly slotPath: string
+  readonly fieldName: string
+  readonly location: SlotLocation
+  readonly value: string
+  readonly source: EntitySlotResolutionSource
+  readonly priority: 1 | 2 | 3 | 4 | 5
+  readonly pathSegmentIndex?: number
+  readonly batchIndex?: number
+  readonly superjson?: boolean
+}
+
+export interface ResolveEntitySlotsContext {
+  readonly explicitSlotPath?: string
+  readonly ledgerValues?: Iterable<string>
+  readonly originalValue?: string
+  readonly attestedValues?: Iterable<string>
+  readonly fieldName?: string
+  readonly preferredLocation?: SlotLocation
+  readonly batchIndex?: number
+}
+
+export interface EnvelopeEntityIdInput extends WireEnvelopeInput {
+  readonly explicitEntityId?: string
+}
+
+const ID_KEY_RE =
+  /^(?:id|_id|uuid|guid|uid|cuid|ulid|[a-z][a-z0-9]*(?:Id|_id|Uuid|_uuid)|x-[a-z0-9-]+-id)$/
+const TEMPLATE_TOKEN_RE = /^(?:\{id\}|\{\{id\}\}|\{\{fk\}\}|:[A-Za-z_][A-Za-z0-9_]*)$/
+const DYNAMIC_PARAM_RE = /^:[A-Za-z_][A-Za-z0-9_]*$/
+const STATIC_PATH_RE =
+  /^(?:api|rest|v\d+|read|public|admin|me|settings|login|logout|auth|token|refresh|verify|mfa|2fa|otp|session|graphql|gql|rpc|jsonrpc|trpc)$/i
+const ENTITY_SEG_RE =
+  /^\d+$|(?:^|[-_.])\d|^[0-9a-f]{8,}$|^[a-z]{2,10}_[A-Za-z0-9_-]{4,}$|^[A-Za-z0-9_-]*\d[A-Za-z0-9_-]*$/i
+const BODY_ID_KEY_RE =
+  /^(?:id|_id|uuid|guid|uid|cuid|ulid|entity_?id|[a-z][a-z0-9_]*(?:_?id|_?uuid)|x-[a-z0-9-]+-id)$/i
+const SCOPE_KEY_RE =
+  /^(?:tenant|org|organization|workspace|project|user|actor|session|client)_?id$|^x-(?:tenant|org|organization|workspace|project|user|client)-id$/i
+const FORM_BODY_RE = /^[A-Za-z0-9_%.+-]+=[^&]*(?:&[A-Za-z0-9_%.+-]+=[^&]*)*$/
+const GQL_RAW_PREFIX_RE = /^(?:#[^\n]*\n|\s)*(?:query|mutation|subscription|\{)/i
+
+const normKey = (raw: string): string => raw.trim().toLowerCase().replace(/[_-]/g, '')
+const isPatchableLeaf = (n: SlotNode | undefined): n is SlotNode =>
+  Boolean(
+    n?.mutable &&
+    n.kind === 'scalar' &&
+    !n.meta?.protocolControl &&
+    !n.meta?.flightSentinel &&
+    !n.meta?.flightControlPart,
+  )
+const leafName = (l: SlotNode): string =>
+  (typeof l.meta?.logicalFieldName === 'string' && l.meta.logicalFieldName) ||
+  (typeof l.meta?.paramName === 'string' && l.meta.paramName) ||
+  l.name
+const scalarText = (v: SlotNode['value']): string | null =>
+  typeof v === 'string' ? v : typeof v === 'number' && Number.isFinite(v) ? String(v) : null
+const isRpcFmt = (fmt: SlotTree['format']): boolean =>
+  fmt === 'graphql-json' ||
+  fmt === 'graphql-raw' ||
+  fmt === 'jsonrpc' ||
+  fmt.startsWith('trpc-') ||
+  fmt.startsWith('next-flight-')
+
+function leafOrderScore(l: SlotNode, tree: SlotTree, pref?: SlotLocation): number {
+  const b = pref && l.location === pref ? -50 : 0
+  if (tree.format === 'graphql-json' || tree.format === 'graphql-raw') {
+    return b + (l.meta?.graphqlVariable ? 1 : l.meta?.graphqlInlineArg ? 2 : 20)
+  }
+  if (tree.format.startsWith('trpc-')) {
+    return b + (l.meta?.trpc && l.location === (tree.method === 'GET' ? 'query' : 'body') ? 1 : 20)
+  }
+  if (tree.format === 'jsonrpc') return b + (l.meta?.jsonrpc && l.location === 'body' ? 1 : 20)
+  if (tree.format.startsWith('next-flight-')) return b + (l.location === 'body' ? 1 : 20)
+  const rank =
+    l.location === 'path' ? 1 : l.location === 'query' ? 2 : l.location === 'body' ? 3 : 4
+  return b + rank
+}
+
+function toEntitySlot(
+  l: SlotNode,
+  tree: SlotTree,
+  source: EntitySlotResolutionSource,
+  priority: 1 | 2 | 3 | 4 | 5,
+): EntitySlot {
+  const pathIdx = typeof l.meta?.pathSegmentIndex === 'number' ? l.meta.pathSegmentIndex : undefined
+  const rb = l.meta?.batchIndex
+  const batchIdx =
+    typeof rb === 'number'
+      ? rb
+      : typeof rb === 'string' && /^\d+$/.test(rb)
+        ? Number(rb)
+        : undefined
+  return {
+    slotPath: l.path,
+    fieldName: leafName(l),
+    location: l.location,
+    value: scalarText(l.value) ?? '',
+    source,
+    priority,
+    ...(pathIdx !== undefined ? { pathSegmentIndex: pathIdx } : {}),
+    ...(batchIdx !== undefined ? { batchIndex: batchIdx } : {}),
+    ...(tree.format.startsWith('trpc-')
+      ? { superjson: Boolean(l.meta?.superjson || tree.framing.trpc?.superjson) }
+      : {}),
+  }
+}
+
+function toValueSet(values: Iterable<string> | undefined, extra?: string): Set<string> {
+  const out = new Set<string>()
+  if (extra?.trim()) out.add(extra.trim())
+  if (values) for (const v of values) if (v.trim()) out.add(v.trim())
+  return out
+}
+
+function dynamicPathIndices(tree: SlotTree): Set<number> {
+  const out = new Set<number>()
+  if (isRpcFmt(tree.format)) return out
+  const norm = decodeProtocolRequest({ method: tree.method, path: tree.path })
+    .key.pathTemplate.split('/')
+    .filter(Boolean)
+  if (norm.length === tree.framing.pathSegments.length) {
+    norm.forEach((s, i) => {
+      if (DYNAMIC_PARAM_RE.test(s)) out.add(i)
+    })
+  }
+  return out
+}
+
+/**
+ * Resolve entity-carrying `EntitySlot`s from `tree` in strict deterministic priority:
+ * `explicit_slot_path` -> `ledger_value_match` -> `template_param` -> `attested_reflection` ->
+ * `protocol_id_key`. Immutable protocol-control nodes are never emitted.
+ */
+export function resolveEntitySlots(tree: SlotTree, ctx?: ResolveEntitySlotsContext): EntitySlot[] {
+  const out: EntitySlot[] = []
+  const seen = new Set<string>()
+  const push = (l: SlotNode, src: EntitySlotResolutionSource, prio: 1 | 2 | 3 | 4 | 5): void => {
+    if (seen.has(l.path)) return
+    seen.add(l.path)
+    out.push(toEntitySlot(l, tree, src, prio))
+  }
+
+  if (ctx?.explicitSlotPath) {
+    const node = tree.nodes.get(ctx.explicitSlotPath)
+    if (isPatchableLeaf(node)) push(node, 'explicit_slot_path', 1)
+  }
+
+  const patchable = tree.leaves.filter(
+    l =>
+      isPatchableLeaf(l) &&
+      (ctx?.batchIndex === undefined ||
+        l.meta?.batchIndex === undefined ||
+        Number(l.meta.batchIndex) === ctx.batchIndex),
+  )
+  const ordered = [
+    ...patchable.filter(l => l.location === 'path').reverse(),
+    ...patchable.filter(l => l.location !== 'path'),
+  ].sort(
+    (a, b) =>
+      leafOrderScore(a, tree, ctx?.preferredLocation) -
+      leafOrderScore(b, tree, ctx?.preferredLocation),
+  )
+
+  const pushExact = (vals: Set<string>, src: EntitySlotResolutionSource, p: 2 | 4): void => {
+    if (vals.size === 0) return
+    for (const l of ordered) {
+      const s = scalarText(l.value)
+      if (s !== null && vals.has(s)) push(l, src, p)
+    }
+  }
+  pushExact(toValueSet(ctx?.ledgerValues, ctx?.originalValue), 'ledger_value_match', 2)
+
+  const wantNorm = ctx?.fieldName ? normKey(ctx.fieldName) : ''
+  const tplLeaves = ordered.filter(l => {
+    const s = scalarText(l.value)
+    return l.meta?.isTemplateParam === true || (s !== null && TEMPLATE_TOKEN_RE.test(s.trim()))
+  })
+  if (wantNorm)
+    for (const l of tplLeaves) if (normKey(leafName(l)) === wantNorm) push(l, 'template_param', 3)
+  for (const l of tplLeaves) push(l, 'template_param', 3)
+
+  pushExact(toValueSet(ctx?.attestedValues), 'attested_reflection', 4)
+
+  const keyPool = isRpcFmt(tree.format) ? ordered.filter(l => l.location !== 'path') : ordered
+  for (const l of keyPool) {
+    const s = scalarText(l.value)
+    const matched = wantNorm && (normKey(l.name) === wantNorm || normKey(leafName(l)) === wantNorm)
+    if (matched && ((s !== null && s.trim().length > 0) || l.value === null))
+      push(l, 'protocol_id_key', 5)
+  }
+  for (const l of keyPool) {
+    const s = scalarText(l.value)
+    if (
+      (ID_KEY_RE.test(l.name) || ID_KEY_RE.test(leafName(l))) &&
+      s !== null &&
+      s.trim().length > 0
+    ) {
+      push(l, 'protocol_id_key', 5)
+    }
+  }
+  if (tree.format.startsWith('trpc-') || tree.format === 'jsonrpc') {
+    for (const l of keyPool) {
+      const s = scalarText(l.value)
+      const prim = (l.meta?.trpc && l.name === 'input') || (l.meta?.jsonrpc && /^\d+$/.test(l.name))
+      if (prim && s !== null && s.trim().length > 0) push(l, 'protocol_id_key', 5)
+    }
+  }
+  const dynIdxs = dynamicPathIndices(tree)
+  for (const l of ordered) {
+    const idx = l.meta?.pathSegmentIndex
+    if (l.location === 'path' && typeof idx === 'number' && dynIdxs.has(idx))
+      push(l, 'template_param', 3)
+  }
+  return out
+}
+
+function decodeForExtraction(req: WireEnvelopeInput): SlotTree {
+  const tree = decodeWireEnvelope(req)
+  const trimmed = req.body?.trim() ?? ''
+  if (tree.format !== 'empty' || !trimmed) return tree
+  const ct = FORM_BODY_RE.test(trimmed)
+    ? 'application/x-www-form-urlencoded'
+    : GQL_RAW_PREFIX_RE.test(trimmed) && trimmed.includes('(')
+      ? 'application/graphql'
+      : ''
+  return ct
+    ? decodeWireEnvelope({ ...req, headers: { ...(req.headers ?? {}), 'content-type': ct } })
+    : tree
+}
+
+/**
+ * Extract entity IDs carried across path, query-JSON, GraphQL vars/inline args/raw, tRPC
+ * SuperJSON/batch, JSON-RPC `params.*`, form-urlencoded, multipart, Next-Flight, and headers.
+ */
+export function extractEnvelopeEntityIds(req: EnvelopeEntityIdInput): string[] {
+  const ids = new Set<string>()
+  const addId = (raw: string): void => {
+    if (raw.trim()) ids.add(raw.trim().slice(0, 256))
+  }
+  if (req.explicitEntityId) addId(req.explicitEntityId)
+  const tree = decodeForExtraction(req)
+  const isTrpc = tree.format.startsWith('trpc-')
+  for (const l of tree.leaves) {
+    if (!isPatchableLeaf(l)) continue
+    const val = scalarText(l.value)
+    if (val === null || !val.trim()) continue
+    if (l.location === 'path') {
+      const okSeg = /^\d+$/.test(val) || val.length >= 4 || /^[a-z]\d{1,3}$/i.test(val)
+      if (!isTrpc && !STATIC_PATH_RE.test(val) && ENTITY_SEG_RE.test(val) && okSeg) addId(val)
+      continue
+    }
+    const logical = leafName(l)
+    if (SCOPE_KEY_RE.test(l.name) || SCOPE_KEY_RE.test(logical)) continue
+    const isId =
+      BODY_ID_KEY_RE.test(l.name) ||
+      BODY_ID_KEY_RE.test(logical) ||
+      (l.meta?.trpc === true && l.name === 'input') ||
+      (l.meta?.jsonrpc === true && /^\d+$/.test(l.name) && ENTITY_SEG_RE.test(val))
+    if (isId) addId(val)
+  }
+  return [...ids]
+}

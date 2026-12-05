@@ -10,7 +10,14 @@
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import { HostFactLog } from '../../host-fact-log.ts'
 import { createKernel, type BoundKernel, type HostCanaryMintRecord } from '../../kernel/index.ts'
+import { resolveEntitySlots } from '../../protocol/entity-slot.ts'
 import { decodeProtocolRequest } from '../../protocol/operation-ir.ts'
+import {
+  compileControlEnvelope,
+  compileReadbackEnvelope,
+  compileVariant,
+  decodeTemplate,
+} from '../../protocol/request-compiler.ts'
 import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
 import type { RecordedRequestExchange } from '../../trace-proof-compiler.ts'
 import { evaluateV11Claim, parseJsonSafe, type V11KisSink, type V11OracleClaim } from '../adjudicator/v11-claim-adjudicator.ts'
@@ -179,7 +186,106 @@ const adjudicated = (rt: PassRuntime, verdict: CompiledPassVerdict): PassExecuti
 }
 const resolveRecipe = (rt: PassRuntime): EntityRecipe | undefined => rt.params.factory.recipeFor?.(rt.spec.entityKind) ?? rt.spec.recipe
 
+function parseBodyForSend(wireBody: string | undefined, asJsonObj: boolean): unknown {
+  if (wireBody === undefined) return undefined
+  if (!asJsonObj) return wireBody
+  return parseJsonSafe(wireBody) ?? wireBody
+}
+
+function compileEnvelopeProbe(
+  op: ProofOperationRef,
+  headers: Readonly<Record<string, string>> | undefined,
+  bodyInput: unknown,
+  entityId: string,
+  opts?: { readonly extraTokens?: Readonly<Record<string, string>>; readonly fieldName?: string },
+): { readonly operation: ProofOperationRef; readonly headers?: Readonly<Record<string, string>>; readonly body: unknown } {
+  const toks: Record<string, string> = {
+    [ID_PLACEHOLDER]: entityId,
+    [DOUBLE_ID_PLACEHOLDER]: entityId,
+    ...(opts?.extraTokens ?? {}),
+  }
+  const subPath = substitutePathTokens(op.path, toks)
+  const subBody = substituteTemplateValue(bodyInput, toks)
+  const pathUsedToken = subPath !== op.path
+  const bodyUsedToken = bodyInput !== undefined && JSON.stringify(subBody) !== JSON.stringify(bodyInput)
+  if (!entityId || pathUsedToken || bodyUsedToken) {
+    return {
+      operation: { origin: op.origin, method: op.method, path: subPath },
+      ...(headers ? { headers } : {}),
+      body: subBody,
+    }
+  }
+  const tpl = decodeTemplate({
+    origin: op.origin,
+    method: op.method,
+    path: subPath,
+    ...(headers ? { headers } : {}),
+    ...(subBody !== undefined ? { body: subBody } : {}),
+  })
+  const slots = resolveEntitySlots(tpl.tree, { ...(opts?.fieldName ? { fieldName: opts.fieldName } : {}) })
+  if (slots.length > 0) {
+    const compiled = compileVariant(tpl, { slotPath: slots[0]!.slotPath, value: entityId })
+    if (compiled.ok) {
+      return {
+        operation: { origin: compiled.request.origin, method: compiled.request.method, path: compiled.request.path },
+        ...(headers ? { headers: compiled.request.headers } : {}),
+        body: parseBodyForSend(compiled.request.body, tpl.bodyWasJsonObject),
+      }
+    }
+  }
+  return {
+    operation: { origin: op.origin, method: op.method, path: subPath },
+    ...(headers ? { headers } : {}),
+    body: subBody,
+  }
+}
+
+function compileSanitizedControl(
+  op: ProofOperationRef,
+  headers: Readonly<Record<string, string>> | undefined,
+  bodyInput: unknown,
+  forbiddenCanaries: readonly string[],
+): { readonly operation: ProofOperationRef; readonly headers?: Readonly<Record<string, string>>; readonly body: unknown } {
+  if (forbiddenCanaries.length === 0) return { operation: op, ...(headers ? { headers } : {}), body: bodyInput }
+  const tpl = decodeTemplate({
+    origin: op.origin,
+    method: op.method,
+    path: op.path,
+    ...(headers ? { headers } : {}),
+    ...(bodyInput !== undefined ? { body: bodyInput } : {}),
+  })
+  const compiled = compileControlEnvelope(tpl, { stripCanaries: forbiddenCanaries })
+  if (compiled.ok) {
+    return {
+      operation: { origin: compiled.request.origin, method: compiled.request.method, path: compiled.request.path },
+      ...(headers ? { headers: compiled.request.headers } : {}),
+      body: parseBodyForSend(compiled.request.body, tpl.bodyWasJsonObject),
+    }
+  }
+  return { operation: op, ...(headers ? { headers } : {}), body: sanitizeControlBody(bodyInput, forbiddenCanaries) }
+}
+
 function readbackOpFor(rt: PassRuntime, entityId: string, recipe?: EntityRecipe): ProofOperationTemplate {
+  const targetTpl = decodeTemplate({
+    origin: rt.spec.target.origin,
+    method: rt.spec.target.method,
+    path: rt.spec.target.path,
+    ...(rt.opts?.headers ? { headers: rt.opts.headers } : {}),
+    ...(rt.opts?.probeBody !== undefined ? { body: rt.opts.probeBody } : {}),
+  })
+  const rbRecipe = rt.opts?.readbackOperation
+    ?? (recipe?.readbackPath ? { origin: rt.spec.target.origin, method: 'GET', path: recipe.readbackPath } : undefined)
+  const compiled = compileReadbackEnvelope(targetTpl, rbRecipe, entityId)
+  if (compiled.ok) {
+    const rbBodyObj = typeof rt.opts?.readbackOperation?.body === 'object' && rt.opts.readbackOperation.body !== null
+    return {
+      origin: compiled.request.origin,
+      method: compiled.request.method,
+      path: compiled.request.path,
+      ...(rt.opts?.readbackOperation?.headers ? { headers: compiled.request.headers } : {}),
+      ...(compiled.request.body !== undefined ? { body: parseBodyForSend(compiled.request.body, rbBodyObj) } : {}),
+    }
+  }
   const toks = { [ID_PLACEHOLDER]: entityId, [DOUBLE_ID_PLACEHOLDER]: entityId }
   if (rt.opts?.readbackOperation) return { ...rt.opts.readbackOperation, path: substitutePathTokens(rt.opts.readbackOperation.path, toks) }
   return { origin: rt.spec.target.origin, method: 'GET', path: substitutePathTokens(recipe?.readbackPath ?? rt.spec.target.path, toks) }
@@ -237,13 +343,20 @@ async function runTenancyBaselineRead(rt: PassRuntime): Promise<PassExecutionRes
   if (!listOp) return preFail(rt, 'missing_list_operation')
   const base = await rt.params.factory.harvestBaselinePair(rt.spec.victimPersona, rt.spec.attackerPersona, { ...listOp, entityKind: rt.spec.entityKind }, rt.passPlanId)
   if (!base.ok) return preFail(rt, base.reasonCode)
-  const b = base.baseline, toks = { [ID_PLACEHOLDER]: b.victimBaselineId, [DOUBLE_ID_PLACEHOLDER]: b.victimBaselineId }
+  const b = base.baseline
   rt.recordStep({ stepId: 'victim_list', kind: 'baseline', persona: rt.spec.victimPersona, operation: listOp, refs: [], exchangeId: b.victimListExchangeId })
   rt.recordStep({ stepId: 'attacker_list', kind: 'baseline', persona: rt.spec.attackerPersona, operation: listOp, refs: ['victim_list'], exchangeId: b.attackerListExchangeId })
-  const targetOp: ProofOperationRef = { origin: rt.spec.target.origin, method: rt.spec.target.method, path: substitutePathTokens(rt.spec.target.path, toks) }
-  const probeBody = substituteTemplateValue(rt.opts?.probeBody, toks)
-  const probe = await rt.send({ stepId: 'attacker_probe', kind: 'variant', persona: rt.spec.attackerPersona, operation: targetOp, refs: ['victim_list', 'attacker_list'], arm: 'probe', headers: rt.opts?.headers, body: probeBody })
-  const anon = await rt.send({ stepId: 'anon_control', kind: 'control', persona: null, operation: targetOp, refs: ['attacker_probe'], arm: 'control', headers: rt.opts?.headers, body: probeBody })
+  const target = compileEnvelopeProbe(rt.spec.target, rt.opts?.headers, rt.opts?.probeBody, b.victimBaselineId)
+  const probe = await rt.send({
+    stepId: 'attacker_probe', kind: 'variant', persona: rt.spec.attackerPersona,
+    operation: target.operation, refs: ['victim_list', 'attacker_list'], arm: 'probe',
+    headers: target.headers, body: target.body,
+  })
+  const anon = await rt.send({
+    stepId: 'anon_control', kind: 'control', persona: null,
+    operation: target.operation, refs: ['attacker_probe'], arm: 'control',
+    headers: target.headers, body: target.body,
+  })
   const scopedLedger = scopedMintLedgerFromPlan({ baselines: [b], victimPersona: rt.spec.victimPersona, victimTenant: rt.personaTenant(rt.spec.victimPersona) })
   return adjudicated(rt, evalTenancyOrRbac(rt, { oracle: 'tenancy_canary', mode: 'read', terminalExchangeId: probe.exchangeId, ownerExchangeId: b.victimListExchangeId, controlExchangeId: anon.exchangeId, scopedMintLedger: scopedLedger }))
 }
@@ -258,11 +371,17 @@ async function runTenancyReadPass(rt: PassRuntime): Promise<PassExecutionResult>
     return rt.spec.listOperation ? runTenancyBaselineRead(rt) : preFail(rt, 'redirect_create_requires_baseline_list')
   }
   rt.recordStep({ stepId: 'victim_mint', kind: 'mint', persona: h.persona, refs: [h.canary], exchangeId: h.anchorExchangeId, ...(recipe ? { operation: { origin: recipe.origin, method: recipe.method, path: recipe.path } } : {}) })
-  const toks = { [ID_PLACEHOLDER]: h.entityId, [DOUBLE_ID_PLACEHOLDER]: h.entityId }
-  const targetOp: ProofOperationRef = { origin: rt.spec.target.origin, method: rt.spec.target.method, path: substitutePathTokens(rt.spec.target.path, toks) }
-  const probeBody = substituteTemplateValue(rt.opts?.probeBody, toks)
-  const probe = await rt.send({ stepId: 'attacker_probe', kind: 'variant', persona: rt.spec.attackerPersona, operation: targetOp, refs: ['victim_mint'], arm: 'probe', headers: rt.opts?.headers, body: probeBody })
-  const anon = await rt.send({ stepId: 'anon_control', kind: 'control', persona: null, operation: targetOp, refs: ['attacker_probe'], arm: 'control', headers: rt.opts?.headers, body: probeBody })
+  const target = compileEnvelopeProbe(rt.spec.target, rt.opts?.headers, rt.opts?.probeBody, h.entityId)
+  const probe = await rt.send({
+    stepId: 'attacker_probe', kind: 'variant', persona: rt.spec.attackerPersona,
+    operation: target.operation, refs: ['victim_mint'], arm: 'probe',
+    headers: target.headers, body: target.body,
+  })
+  const anon = await rt.send({
+    stepId: 'anon_control', kind: 'control', persona: null,
+    operation: target.operation, refs: ['attacker_probe'], arm: 'control',
+    headers: target.headers, body: target.body,
+  })
   const scopedLedger = scopedMintLedgerFromPlan({ handles: [h] })
   return adjudicated(rt, h.createHasEchoJson
     ? evalTenancyOrRbac(rt, { oracle: 'tenancy_canary', mode: 'read', terminalExchangeId: probe.exchangeId, ownerExchangeId: h.anchorExchangeId, controlExchangeId: anon.exchangeId, scopedMintLedger: scopedLedger })
@@ -276,20 +395,33 @@ async function runTenancyWriteOrDeletePass(rt: PassRuntime, mode: 'write' | 'del
   if (!minted.ok) return preFail(rt, minted.reasonCode)
   const h = minted.handle, recipe = resolveRecipe(rt)
   rt.recordStep({ stepId: 'victim_mint', kind: 'mint', persona: h.persona, refs: [h.canary], exchangeId: h.anchorExchangeId, ...(recipe ? { operation: { origin: recipe.origin, method: recipe.method, path: recipe.path } } : {}) })
-  const toks = { [ID_PLACEHOLDER]: h.entityId, [DOUBLE_ID_PLACEHOLDER]: h.entityId }
   const readOp = readbackOpFor(rt, h.entityId, recipe)
-  const targetOp: ProofOperationRef = { origin: rt.spec.target.origin, method: rt.spec.target.method, path: substitutePathTokens(rt.spec.target.path, toks) }
   const before = await rt.send({ stepId: 'before_read', kind: 'readback', persona: h.persona, operation: readOp, refs: ['victim_mint'], arm: 'control', headers: readOp.headers, body: readOp.body })
   const mutCanary = mode === 'write' ? rt.mintMutCanary(rt.spec.attackerPersona) : undefined
-  const probeBody = mode === 'write'
+  const rawBody = mode === 'write'
     ? buildCanaryMutationBody({ probeBody: rt.opts?.probeBody, recipe, canary: mutCanary!, entityId: h.entityId })
-    : substituteTemplateValue(rt.opts?.probeBody, toks)
-  const anonBody = sanitizeControlBody(probeBody, mutCanary ? [mutCanary, h.canary] : [h.canary])
+    : rt.opts?.probeBody
+  const target = compileEnvelopeProbe(rt.spec.target, rt.opts?.headers, rawBody, h.entityId)
+  const anonCtrl = compileSanitizedControl(target.operation, target.headers, target.body, mutCanary ? [mutCanary, h.canary] : [h.canary])
   let anonExId = ''
-  if (mode === 'delete') anonExId = (await rt.send({ stepId: 'anon_control', kind: 'control', persona: null, operation: targetOp, refs: ['before_read'], arm: 'control', headers: rt.opts?.headers, body: anonBody })).exchangeId
-  const probe = await rt.send({ stepId: 'attacker_probe', kind: 'variant', persona: rt.spec.attackerPersona, operation: targetOp, refs: mode === 'delete' ? ['before_read', 'anon_control'] : ['victim_mint', 'before_read'], arm: 'probe', headers: rt.opts?.headers, body: probeBody })
+  if (mode === 'delete') {
+    anonExId = (await rt.send({
+      stepId: 'anon_control', kind: 'control', persona: null, operation: anonCtrl.operation,
+      refs: ['before_read'], arm: 'control', headers: anonCtrl.headers, body: anonCtrl.body,
+    })).exchangeId
+  }
+  const probeRefs = mode === 'delete' ? ['before_read', 'anon_control'] : ['victim_mint', 'before_read']
+  const probe = await rt.send({
+    stepId: 'attacker_probe', kind: 'variant', persona: rt.spec.attackerPersona, operation: target.operation,
+    refs: probeRefs, arm: 'probe', headers: target.headers, body: target.body,
+  })
   await rt.send({ stepId: 'after_read', kind: 'readback', persona: h.persona, operation: readOp, refs: ['attacker_probe'], arm: 'control', headers: readOp.headers, body: readOp.body })
-  if (mode === 'write') anonExId = (await rt.send({ stepId: 'anon_control', kind: 'control', persona: null, operation: targetOp, refs: ['after_read'], arm: 'control', headers: rt.opts?.headers, body: anonBody })).exchangeId
+  if (mode === 'write') {
+    anonExId = (await rt.send({
+      stepId: 'anon_control', kind: 'control', persona: null, operation: anonCtrl.operation,
+      refs: ['after_read'], arm: 'control', headers: anonCtrl.headers, body: anonCtrl.body,
+    })).exchangeId
+  }
   const scopedLedger = scopedMintLedgerFromPlan({ handles: [h], extraMints: mutCanary ? [{ canary: mutCanary, ownerPersona: rt.spec.attackerPersona, ownerTenant: rt.personaTenant(rt.spec.attackerPersona), purpose: 'attacker_mutation' }] : [] })
   return adjudicated(rt, evalTenancyOrRbac(rt, { oracle: 'tenancy_canary', mode, terminalExchangeId: probe.exchangeId, ownerExchangeId: before.exchangeId, controlExchangeId: anonExId, scopedMintLedger: scopedLedger }))
 }
@@ -308,11 +440,23 @@ async function runSecondaryFkWritePass(rt: PassRuntime): Promise<PassExecutionRe
   const rbOp = rt.opts?.readbackOperation ? { ...rt.opts.readbackOperation, path: substitutePathTokens(rt.opts.readbackOperation.path, toks) } : listOp
   await rt.send({ stepId: 'before_read', kind: 'readback', persona: rbPersona, operation: rbOp, refs: ['victim_list', 'attacker_list'], arm: 'control', headers: rt.opts?.readbackOperation?.headers, body: rt.opts?.readbackOperation?.body })
   const mutCanary = rt.mintMutCanary(rt.spec.attackerPersona)
-  const targetOp: ProofOperationRef = { origin: rt.spec.target.origin, method: rt.spec.target.method, path: substitutePathTokens(rt.spec.target.path, toks) }
-  const probeBody = buildCanaryMutationBody({ probeBody: rt.opts?.probeBody, recipe: resolveRecipe(rt), canary: mutCanary, secondaryFkField: fkField, secondaryFkValue: b.victimBaselineId })
-  const probe = await rt.send({ stepId: 'attacker_probe', kind: 'variant', persona: rt.spec.attackerPersona, operation: targetOp, refs: ['victim_list', 'before_read'], arm: 'probe', headers: rt.opts?.headers, body: probeBody })
+  const rawBody = buildCanaryMutationBody({
+    probeBody: rt.opts?.probeBody, recipe: resolveRecipe(rt), canary: mutCanary,
+    secondaryFkField: fkField, secondaryFkValue: b.victimBaselineId,
+  })
+  const target = compileEnvelopeProbe(rt.spec.target, rt.opts?.headers, rawBody, b.victimBaselineId, {
+    extraTokens: { [FK_PLACEHOLDER]: b.victimBaselineId }, fieldName: fkField,
+  })
+  const probe = await rt.send({
+    stepId: 'attacker_probe', kind: 'variant', persona: rt.spec.attackerPersona, operation: target.operation,
+    refs: ['victim_list', 'before_read'], arm: 'probe', headers: target.headers, body: target.body,
+  })
   await rt.send({ stepId: 'after_read', kind: 'readback', persona: rbPersona, operation: rbOp, refs: ['attacker_probe'], arm: 'control', headers: rt.opts?.readbackOperation?.headers, body: rt.opts?.readbackOperation?.body })
-  const anon = await rt.send({ stepId: 'anon_control', kind: 'control', persona: null, operation: targetOp, refs: ['after_read'], arm: 'control', headers: rt.opts?.headers, body: sanitizeControlBody(probeBody, [mutCanary]) })
+  const anonCtrl = compileSanitizedControl(target.operation, target.headers, target.body, [mutCanary])
+  const anon = await rt.send({
+    stepId: 'anon_control', kind: 'control', persona: null, operation: anonCtrl.operation,
+    refs: ['after_read'], arm: 'control', headers: anonCtrl.headers, body: anonCtrl.body,
+  })
   const scopedLedger = scopedMintLedgerFromPlan({
     baselines: [b], victimPersona: rt.spec.victimPersona, victimTenant: rt.personaTenant(rt.spec.victimPersona),
     extraMints: [{ canary: mutCanary, ownerPersona: rt.spec.attackerPersona, ownerTenant: rt.personaTenant(rt.spec.attackerPersona), purpose: 'attacker_mutation' }],
@@ -366,7 +510,11 @@ async function runIntraTenantRbacPass(rt: PassRuntime): Promise<PassExecutionRes
   await rt.send({ stepId: 'before_read', kind: 'readback', persona: rbPersona, operation: readOp, refs: [rt.opts?.revertOperation ? 'revert_before_read' : 'privileged_control'], arm: 'control', headers: readOp.headers, body: readOp.body })
   const probe = await rt.send({ stepId: 'attacker_probe', kind: 'variant', persona: rt.spec.attackerPersona, operation: targetOp, refs: ['before_read'], arm: 'probe', headers: rt.opts?.headers, body: probeBody })
   await rt.send({ stepId: 'after_read', kind: 'readback', persona: rbPersona, operation: readOp, refs: ['attacker_probe'], arm: 'control', headers: readOp.headers, body: readOp.body })
-  const anon = await rt.send({ stepId: 'anon_control', kind: 'control', persona: null, operation: targetOp, refs: ['after_read'], arm: 'control', headers: rt.opts?.headers, body: sanitizeControlBody(probeBody, marker ? [marker] : []) })
+  const anonCtrl = compileSanitizedControl(targetOp, rt.opts?.headers, probeBody, marker ? [marker] : [])
+  const anon = await rt.send({
+    stepId: 'anon_control', kind: 'control', persona: null, operation: anonCtrl.operation,
+    refs: ['after_read'], arm: 'control', headers: anonCtrl.headers, body: anonCtrl.body,
+  })
   const scopedLedger: HostCanaryMintRecord[] = marker ? [{ canary: marker, ownerPersona: rt.spec.attackerPersona, ownerTenant: rt.personaTenant(rt.spec.attackerPersona), purpose: 'attacker_mutation' }] : []
   return adjudicated(rt, evalTenancyOrRbac(rt, { oracle: 'intra_tenant_rbac_bfla', terminalExchangeId: probe.exchangeId, ownerExchangeId: priv.exchangeId, controlExchangeId: anon.exchangeId, ...(scopedLedger.length > 0 ? { scopedMintLedger: scopedLedger } : {}) }))
 }
@@ -378,16 +526,30 @@ async function runFieldScopeRlsPass(rt: PassRuntime): Promise<PassExecutionResul
   if (!canonTpl || !fieldPath) return preFail(rt, canonTpl ? 'missing_field_path' : 'missing_canonical_read_operation')
   const minted = await rt.params.factory.mintAndBind(rt.spec.victimPersona, resolveRecipe(rt) ?? rt.spec.entityKind, 'victim_seed', rt.passPlanId, ...(rt.opts?.mintSpec ? [{ mintSpec: rt.opts.mintSpec }] : []))
   if (!minted.ok) return preFail(rt, minted.reasonCode)
-  const h = minted.handle, toks = { [ID_PLACEHOLDER]: h.entityId, [DOUBLE_ID_PLACEHOLDER]: h.entityId }
+  const h = minted.handle
   rt.recordStep({ stepId: 'victim_mint', kind: 'mint', persona: h.persona, refs: [h.canary], exchangeId: h.anchorExchangeId })
-  const canonOp: ProofOperationRef = { origin: canonTpl.origin, method: canonTpl.method, path: substitutePathTokens(canonTpl.path, toks) }
-  const targetOp: ProofOperationRef = { origin: rt.spec.target.origin, method: rt.spec.target.method, path: substitutePathTokens(rt.spec.target.path, toks) }
-  const canonBody = substituteTemplateValue(canonTpl.body, toks), targetBody = substituteTemplateValue(rt.opts?.probeBody, toks)
-  const priv = await rt.send({ stepId: 'privileged_read', kind: 'control', persona: rt.spec.victimPersona, operation: canonOp, refs: ['victim_mint'], arm: 'control', headers: canonTpl.headers, body: canonBody })
-  await rt.send({ stepId: 'mask_before', kind: 'control', persona: rt.spec.attackerPersona, operation: canonOp, refs: ['privileged_read'], arm: 'control', headers: canonTpl.headers, body: canonBody })
-  const witness = await rt.send({ stepId: 'witness_probe', kind: 'variant', persona: rt.spec.attackerPersona, operation: targetOp, refs: ['mask_before'], arm: 'probe', headers: rt.opts?.headers, body: targetBody })
-  await rt.send({ stepId: 'mask_after', kind: 'control', persona: rt.spec.attackerPersona, operation: canonOp, refs: ['witness_probe'], arm: 'control', headers: canonTpl.headers, body: canonBody })
-  await rt.send({ stepId: 'anon_control', kind: 'control', persona: null, operation: targetOp, refs: ['mask_after'], arm: 'control', headers: rt.opts?.headers, body: targetBody })
+  const canon = compileEnvelopeProbe(canonTpl, canonTpl.headers, canonTpl.body, h.entityId)
+  const target = compileEnvelopeProbe(rt.spec.target, rt.opts?.headers, rt.opts?.probeBody, h.entityId)
+  const priv = await rt.send({
+    stepId: 'privileged_read', kind: 'control', persona: rt.spec.victimPersona, operation: canon.operation,
+    refs: ['victim_mint'], arm: 'control', headers: canon.headers, body: canon.body,
+  })
+  await rt.send({
+    stepId: 'mask_before', kind: 'control', persona: rt.spec.attackerPersona, operation: canon.operation,
+    refs: ['privileged_read'], arm: 'control', headers: canon.headers, body: canon.body,
+  })
+  const witness = await rt.send({
+    stepId: 'witness_probe', kind: 'variant', persona: rt.spec.attackerPersona, operation: target.operation,
+    refs: ['mask_before'], arm: 'probe', headers: target.headers, body: target.body,
+  })
+  await rt.send({
+    stepId: 'mask_after', kind: 'control', persona: rt.spec.attackerPersona, operation: canon.operation,
+    refs: ['witness_probe'], arm: 'control', headers: canon.headers, body: canon.body,
+  })
+  await rt.send({
+    stepId: 'anon_control', kind: 'control', persona: null, operation: target.operation,
+    refs: ['mask_after'], arm: 'control', headers: target.headers, body: target.body,
+  })
   return adjudicated(rt, evalV11(rt, { oracle: 'field_scope_rls', canary: h.canary, objectId: h.entityId, fieldPath, privilegedExchangeId: priv.exchangeId, witnessExchangeId: witness.exchangeId }, scopedMintLedgerFromPlan({ handles: [h] })))
 }
 
@@ -445,7 +607,13 @@ export function compileProofPlan(spec: ProveHypothesisSpec, options?: ProveHypot
 /** Execute a compiled `ProofPlan` through the 2-pass FSM with isolated `ScopedProofLedger`s and untouched kernel adjudication. */
 export async function executeProofPlan(params: ExecuteProofPlanParams): Promise<CompiledProofOutcome> {
   const plan = params.plan ?? compileProofPlan(params.spec, params.options)
-  const decodedOp = decodeProtocolRequest({ origin: plan.spec.target.origin, method: plan.spec.target.method, path: plan.spec.target.path }).operationKey
+  const decodedOp = decodeProtocolRequest({
+    origin: plan.spec.target.origin,
+    method: plan.spec.target.method,
+    path: plan.spec.target.path,
+    ...(params.options?.headers ? { headers: params.options.headers } : {}),
+    ...(params.options?.probeBody !== undefined ? { body: params.options.probeBody } : {}),
+  }).operationKey
   const mkPreFail = (reasonCode: string, steps: readonly ProofStep[], ledger: ScopedProofLedger, reason: string, extra: Record<string, string | number | boolean>): CompiledProofOutcome => ({
     planId: plan.planId, hypothesisClass: plan.spec.hypothesisClass, status: 'precondition_unsynthesizable',
     reasonCode, steps, ledger, confirmed: false, oracleId: plan.spec.hypothesisClass, vulnClass: plan.spec.hypothesisClass,
