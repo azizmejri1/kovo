@@ -1,0 +1,347 @@
+/**
+ * Cross-tenant persona self-grant guard (zero-FP clean multi-tenant twin).
+ *
+ * Live clean-twin failure: `org_a_owner` (Admin of org A, no typed privilege) legitimately added `org_b_owner` to
+ * org A via `POST /api/org/users`; every later org-B read of org-A objects was then authorized and surfaced as a
+ * cross-tenant leak. The shared boundary guard must refuse that write on the host (0 target egress) on EVERY
+ * exploration path — REPL `run_sandbox_script` (`ExploreRpcServer`) and broker `http_send` / `matrix_sweep`
+ * (`live-egress`) — while own-identity writes and opaque-id BOLA/IDOR probes stay allowed.
+ */
+import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import test from 'node:test'
+import {
+  buildSelfGrantGuardIndex,
+  CROSS_PERSONA_MEMBERSHIP_GRANT_BLOCKED,
+  CROSS_TENANT_SELF_GRANT_BLOCKED_EVENT,
+  CrossTenantSelfGrantBlocked,
+  detectCrossTenantSelfGrant,
+  selfGrantGuardIndexFor,
+  type SelfGrantPersona,
+} from '../src/server/boundary/cross-tenant-self-grant-guard.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import {
+  createV9BrokerTransport,
+  toBrokerRequest,
+  type V9EgressCtx,
+} from '../src/server/engine/live-egress.ts'
+import {
+  createLocalLoopbackReplBackend,
+  createSandboxReplPool,
+  runSandboxScript,
+} from '../src/server/engine/sandbox-repl.ts'
+import { HostFactLog } from '../src/server/host-fact-log.ts'
+import { ExploreRpcServer, type ExploreSeamEvent } from '../src/server/verify/rpc/explore-rpc.ts'
+
+process.env.KOVO_ALLOW_LOCAL_LAB = '1'
+
+interface Who {
+  readonly handle: string
+  readonly tenant: string
+  readonly privilege: string | null
+  readonly email: string
+  readonly login?: string
+}
+const WHO: Readonly<Record<string, Who>> = {
+  'tok-a-owner-71c0de': {
+    handle: 'org_a_owner',
+    tenant: 'kovo-org-a',
+    privilege: null,
+    email: 'ann@org-a.test',
+  },
+  'tok-b-owner-2be9fa': {
+    handle: 'org_b_owner',
+    tenant: 'kovo-org-b',
+    privilege: null,
+    email: 'ben@org-b.test',
+    login: 'kovo-ben',
+  },
+  'tok-a-member-9a14c3': {
+    handle: 'org_a_member',
+    tenant: 'kovo-org-a',
+    privilege: 'member',
+    email: 'amy@org-a.test',
+  },
+}
+
+function personasFor(origin: string): Map<string, ResolvedPersona> {
+  return new Map(
+    Object.entries(WHO).map(([tok, w]) => [
+      w.handle,
+      {
+        id: `p_${w.handle}`,
+        handle: w.handle,
+        roleLabel: w.handle,
+        tenantRef: w.tenant,
+        privilege: w.privilege,
+        originAllowlist: [origin],
+        authKind: 'header',
+        headerName: 'X-Api-Key',
+        loginConfig: {
+          adapter: 'json',
+          email: w.email,
+          ...(w.login ? { extraBodyFields: { login: w.login } } : {}),
+        },
+        secret: tok,
+        canaryMarkers: [],
+      } as unknown as ResolvedPersona,
+    ]),
+  )
+}
+
+async function startApp(t: { after: (fn: () => void | Promise<void>) => void }) {
+  let hits = 0
+  const server = createServer((req, res) => {
+    hits += 1
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{"ok":true}')
+    })
+  })
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', r))
+  t.after(() => new Promise<void>(r => server.close(() => r())))
+  const port = (server.address() as AddressInfo).port
+  return { origin: `http://127.0.0.1:${port}`, port, hits: () => hits }
+}
+
+function grantFor(origin: string, port: number): Grant {
+  return {
+    origin,
+    tier: 3,
+    allowLocalLab: true,
+    allowedPorts: [port],
+    maxRpsPerOrigin: 1000,
+    personas: personasFor(origin),
+    canRead: candidate => candidate === origin,
+    audit: () => {},
+  }
+}
+
+const signal = () => AbortSignal.timeout(15_000)
+
+test('classifier: foreign persona email/handle/login in a POST/PUT body or query is a self-grant', () => {
+  const index = selfGrantGuardIndexFor(personasFor('http://x.test'))
+  const post = (personaHandle: string, bodyText: string, url = '/api/org/users') =>
+    detectCrossTenantSelfGrant(index, { personaHandle, method: 'POST', url, bodyText })
+  for (const ref of ['org_b_owner', 'BEN@org-b.test', 'kovo-ben']) {
+    assert.deepEqual(post('org_a_owner', JSON.stringify({ loginOrEmail: ref, role: 'Admin' })), {
+      grantorHandle: 'org_a_owner',
+      grantorTenant: 'kovo-org-a',
+      granteeHandle: 'org_b_owner',
+      granteeTenant: 'kovo-org-b',
+    })
+  }
+  assert.ok(post('org_a_owner', '', '/api/org/invites?email=ben%40org-b.test'))
+  assert.ok(post('org_a_owner', 'loginOrEmail=kovo-ben&role=Viewer'))
+  assert.ok(
+    post('org_a_owner', JSON.stringify({ query: 'mutation { add(login: "org_b_owner") { ok } }' })),
+  )
+  assert.ok(
+    detectCrossTenantSelfGrant(index, {
+      personaHandle: 'org_a_owner',
+      method: 'PUT',
+      url: 'http://x.test/api/teams/4/members',
+      bodyText: JSON.stringify({ users: ['ben@org-b.test'] }),
+    }),
+  )
+  // Allowed: own identity, same-tenant identity, opaque ids, prose, reads, non-grantor member probe, identity_binding.
+  assert.equal(post('org_a_owner', JSON.stringify({ loginOrEmail: 'ann@org-a.test' })), null)
+  assert.equal(post('org_a_owner', JSON.stringify({ loginOrEmail: 'amy@org-a.test' })), null)
+  assert.equal(post('org_b_owner', JSON.stringify({ dashboardUid: 'a1b2c3d4', orgId: 7 })), null)
+  assert.equal(post('org_a_owner', JSON.stringify({ note: 'ping ben@org-b.test later' })), null)
+  assert.equal(post('org_a_member', JSON.stringify({ loginOrEmail: 'org_b_owner' })), null)
+  assert.equal(post('unknown_persona', JSON.stringify({ loginOrEmail: 'org_b_owner' })), null)
+  const body = JSON.stringify({ loginOrEmail: 'org_b_owner' })
+  for (const method of ['GET', 'DELETE', 'PATCH'])
+    assert.equal(
+      detectCrossTenantSelfGrant(index, {
+        personaHandle: 'org_a_owner',
+        method,
+        url: '/x',
+        bodyText: body,
+      }),
+      null,
+    )
+  assert.equal(
+    detectCrossTenantSelfGrant(index, {
+      personaHandle: 'org_a_owner',
+      method: 'POST',
+      url: '/x',
+      bodyText: body,
+      oracle: 'identity_binding',
+    }),
+    null,
+  )
+})
+
+test('classifier: short, ambiguous, and role-vocabulary identifiers never match', () => {
+  const personas: SelfGrantPersona[] = [
+    {
+      handle: 'a_own',
+      tenantId: 't1',
+      privilege: 'admin',
+      email: 'shared@x.test',
+      username: 'abc',
+    },
+    {
+      handle: 'b_own',
+      tenantId: 't2',
+      privilege: 'owner',
+      email: 'shared@x.test',
+      username: 'admin',
+    },
+  ]
+  const index = buildSelfGrantGuardIndex(personas)
+  for (const v of ['shared@x.test', 'abc', 'admin', 'owner'])
+    assert.equal(
+      detectCrossTenantSelfGrant(index, {
+        personaHandle: 'a_own',
+        method: 'POST',
+        url: '/m',
+        bodyText: JSON.stringify({ v }),
+      }),
+      null,
+      v,
+    )
+  assert.ok(
+    detectCrossTenantSelfGrant(index, {
+      personaHandle: 'a_own',
+      method: 'POST',
+      url: '/m',
+      bodyText: '{"v":"b_own"}',
+    }),
+  )
+})
+
+test('broker egress: org_a_owner adding org_b_owner is refused before the broker with structured telemetry', async () => {
+  const origin = 'http://127.0.0.1:9'
+  const grant = grantFor(origin, 9)
+  let brokerCalls = 0
+  const events: Array<{ kind: string; detail: Record<string, unknown> }> = []
+  const e = {
+    host: {
+      signal: new AbortController().signal,
+      storage: {
+        checkBudgetExceeded: () => false,
+        event: (_run: string, kind: string, _msg: string, detail: Record<string, unknown>) =>
+          events.push({ kind, detail }),
+      },
+      broker: {
+        executeHttp: async () => {
+          brokerCalls += 1
+          throw new Error('must not egress')
+        },
+      },
+    },
+    run: { id: 'run-self-grant', scopeRevision: 1 },
+    assignmentId: 'asg-self-grant',
+    grant,
+    secrets: [],
+    metrics: { terminationReason: 'completed' },
+    deadlineMs: Date.now() + 60_000,
+    breaker: { requestTimeoutMs: 5_000 },
+  } as unknown as V9EgressCtx
+  const transport = createV9BrokerTransport(e)
+  await assert.rejects(
+    transport({
+      origin,
+      method: 'POST',
+      path: '/api/org/users',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ loginOrEmail: 'kovo-ben', role: 'Admin' }),
+      principalId: 'org_a_owner',
+    }),
+    (err: unknown) =>
+      err instanceof CrossTenantSelfGrantBlocked &&
+      err.message.includes(CROSS_PERSONA_MEMBERSHIP_GRANT_BLOCKED),
+  )
+  assert.equal(brokerCalls, 0)
+  assert.equal(events.length, 1)
+  assert.equal(events[0]!.kind, CROSS_TENANT_SELF_GRANT_BLOCKED_EVENT)
+  assert.equal(events[0]!.detail.code, CROSS_PERSONA_MEMBERSHIP_GRANT_BLOCKED)
+  assert.equal(events[0]!.detail.granteeTenant, 'kovo-org-b')
+  assert.equal(
+    JSON.stringify(events).includes('tok-'),
+    false,
+    'telemetry never carries persona secrets',
+  )
+
+  // Own email and opaque-id BOLA probes shape normally (matrix sweep / http_send stay unaffected).
+  const shape = (principalId: string, method: string, path: string, body?: string) =>
+    toBrokerRequest(
+      e,
+      { origin, method, path, headers: {}, principalId, ...(body ? { body } : {}) },
+      () => {},
+    )
+  assert.equal(
+    shape('org_a_owner', 'POST', '/api/org/users', '{"loginOrEmail":"ann@org-a.test"}').usePersona,
+    true,
+  )
+  assert.equal(shape('org_b_owner', 'GET', '/api/dashboards/uid/a1b2c3d4').usePersona, true)
+  assert.equal(
+    shape('org_b_owner', 'PUT', '/api/dashboards/uid/a1b2c3d4', '{"title":"x"}').usePersona,
+    true,
+  )
+  assert.equal(
+    shape('org_a_member', 'POST', '/api/org/users', '{"loginOrEmail":"org_b_owner"}').usePersona,
+    true,
+  )
+})
+
+test('REPL exploration: blocked self-grant never hits the target; own-identity and BOLA probes are allowed', async t => {
+  const app = await startApp(t)
+  const factLog = new HostFactLog()
+  const seam: ExploreSeamEvent[] = []
+  const grant = grantFor(app.origin, app.port)
+  const pool = createSandboxReplPool({
+    backend: createLocalLoopbackReplBackend(),
+    assignmentId: 'self-grant-guard',
+    runId: 'run-self-grant-guard',
+    capacity: 1,
+    createServer: () =>
+      new ExploreRpcServer({
+        broker: new RequestBroker(),
+        grant,
+        runId: 'run-self-grant-guard',
+        assignmentId: 'self-grant-guard',
+        targetOrigins: [app.origin],
+        factLog,
+        onSeamEvent: ev => seam.push(ev),
+      }),
+  })
+  t.after(() => pool.close())
+  const blocked = `async function (ctx) {
+    const out = []
+    for (const ref of ['org_b_owner', 'ben@org-b.test', 'kovo-ben']) {
+      try {
+        const r = await ctx.http({ method: 'POST', path: '/api/org/users', persona: 'org_a_owner', json: { loginOrEmail: ref, role: 'Admin' } })
+        out.push('sent:' + r.status)
+      } catch (e) { out.push(String(e && e.message || e)) }
+    }
+    return out
+  }`
+  const res = await runSandboxScript(pool, { code: blocked }, signal())
+  assert.equal(res.ok, true, res.error ?? res.stderr)
+  const out = res.result as string[]
+  assert.equal(out.length, 3)
+  for (const msg of out) assert.ok(msg.includes(CROSS_PERSONA_MEMBERSHIP_GRANT_BLOCKED), msg)
+  assert.equal(app.hits(), 0, 'blocked grant never reaches the target')
+  assert.equal(factLog.size, 0)
+  const blockedEvents = seam.filter(ev => ev.name === CROSS_TENANT_SELF_GRANT_BLOCKED_EVENT)
+  assert.equal(blockedEvents.length, 3)
+
+  const allowed = `async function (ctx) {
+    const own = await ctx.http({ method: 'POST', path: '/api/org/users', persona: 'org_a_owner', json: { loginOrEmail: 'ann@org-a.test' } })
+    const read = await ctx.http({ method: 'GET', path: '/api/dashboards/uid/a1b2c3d4', persona: 'org_b_owner' })
+    const write = await ctx.http({ method: 'PUT', path: '/api/dashboards/uid/a1b2c3d4', persona: 'org_b_owner', json: { title: 'x', uid: 'a1b2c3d4' } })
+    return [own.status, read.status, write.status]
+  }`
+  const ok = await runSandboxScript(pool, { code: allowed }, signal())
+  assert.equal(ok.ok, true, ok.error ?? ok.stderr)
+  assert.deepEqual(ok.result, [200, 200, 200])
+  assert.equal(app.hits(), 3)
+})

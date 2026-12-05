@@ -1,0 +1,257 @@
+/**
+ * Cross-tenant persona self-grant guard (zero-FP pre-egress refusal, shared by every exploration egress path).
+ *
+ * A scan persona of tenant X that sends a create/replace write naming ANOTHER tenant's scan persona (email, handle,
+ * or login/username) legitimately grants tenant Y a relation inside X (invite / add member / share). Every later
+ * cross-tenant read by Y is then authorized by the app, and a multi-tenant isolation oracle would report it as a
+ * leak on a clean app. The guard refuses such a request on the host before it leaves (`0` target egress) with
+ * `broker_cross_persona_membership_grant_blocked` and telemetry kind `broker.cross_tenant_self_grant_blocked`.
+ *
+ * Structural only: method (`POST`/`PUT`), caller tenant, caller grantor status, and a whole-value match of a foreign
+ * scan-persona identifier (JSON / form / query leaf, a quoted token inside a text leaf, or a `PUT` path segment).
+ * Free-text mentions never match. Never refused:
+ *   - a caller with a declared non-grantor privilege (e.g. a tenant `member` probing unauthorized membership: BFLA);
+ *     an UNKNOWN privilege is treated as a possible grantor (fail closed toward zero FP);
+ *   - opaque object ids, the caller's own identifiers, or identifiers shared ambiguously across tenants;
+ *   - an explicit `identity_binding` verification oracle step (that oracle binds a foreign identity by design).
+ */
+import type { ResolvedPersona } from './custody/vault-types.ts'
+import { BrokerDenied } from './transport/broker-types.ts'
+
+export const CROSS_PERSONA_MEMBERSHIP_GRANT_BLOCKED =
+  'broker_cross_persona_membership_grant_blocked'
+export const CROSS_TENANT_SELF_GRANT_BLOCKED_EVENT = 'broker.cross_tenant_self_grant_blocked'
+export const SELF_GRANT_EXEMPT_ORACLE = 'identity_binding'
+
+const GRANT_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT'])
+const PATH_GRANT_METHODS: ReadonlySet<string> = new Set(['PUT'])
+const GRANTOR_PRIVILEGES: ReadonlySet<string> = new Set(['owner', 'admin'])
+const USERNAME_FIELD_KEYS: ReadonlySet<string> = new Set(['username', 'user'])
+const LOGIN_FIELD_KEYS: ReadonlySet<string> = new Set(['login', 'loginoremail'])
+const MIN_IDENTITY_CHARS = 4
+// kovo-cap: physical:JSON_WALK_STACK_DEPTH (recursion guard over attacker-shaped request bodies)
+const MAX_JSON_WALK_DEPTH = 64
+// @syntactic-regex: wire-grammar — double-quoted string tokens inside a text leaf (inline GraphQL literals).
+const QUOTED_TOKEN_RE = /"([^"\\\s]{4,320})"/g
+
+/** Seeded scan persona identity (labels only — never secrets). */
+export interface SelfGrantPersona {
+  readonly handle: string
+  readonly tenantId: string | null
+  /** Declared privilege; `null` = unknown (treated as a possible grantor). */
+  readonly privilege?: string | null
+  readonly email?: string | null
+  readonly username?: string | null
+  readonly login?: string | null
+}
+
+export interface SelfGrantRequest {
+  readonly personaHandle: string | null | undefined
+  readonly method: string
+  /** Absolute URL or `pathAndQuery`. */
+  readonly url: string
+  readonly bodyText?: string | null
+  /** Verification oracle driving this step (only `identity_binding` is exempt). */
+  readonly oracle?: string | null
+}
+
+export interface CrossTenantSelfGrant {
+  readonly grantorHandle: string
+  readonly grantorTenant: string
+  readonly granteeHandle: string
+  readonly granteeTenant: string
+}
+
+interface IdentityOwner {
+  readonly handle: string
+  readonly tenant: string
+}
+
+export interface SelfGrantGuardIndex {
+  readonly identities: ReadonlyMap<string, IdentityOwner>
+  readonly personas: ReadonlyMap<string, SelfGrantPersona>
+}
+
+const norm = (v: string | null | undefined): string => (v ?? '').trim().toLowerCase()
+
+/** Secret-free identity view of resolved personas (handle, login email, operator login/username body fields). */
+export function selfGrantPersonasOf(
+  personas: Iterable<ResolvedPersona> | undefined,
+): SelfGrantPersona[] {
+  const out: SelfGrantPersona[] = []
+  for (const p of personas ?? []) {
+    const extra = Object.entries(p.loginConfig?.extraBodyFields ?? {})
+    const field = (keys: ReadonlySet<string>) => extra.find(([k]) => keys.has(norm(k)))?.[1] ?? null
+    out.push({
+      handle: p.handle,
+      tenantId: p.tenantRef ?? null,
+      privilege: p.privilege ?? null,
+      email: p.loginConfig?.email ?? null,
+      username: field(USERNAME_FIELD_KEYS),
+      login: field(LOGIN_FIELD_KEYS),
+    })
+  }
+  return out
+}
+
+/**
+ * identifier -> owning persona/tenant. Identifiers claimed by two tenants, shorter than 4 chars, or equal to any
+ * persona's declared role/privilege label (role vocabulary inside a grant body, e.g. `"role":"Admin"`) are dropped.
+ */
+export function buildSelfGrantGuardIndex(
+  personas: Iterable<SelfGrantPersona>,
+): SelfGrantGuardIndex {
+  const list = [...personas]
+  const roleLabels = new Set(list.map(p => norm(p.privilege)).filter(Boolean))
+  const identities = new Map<string, IdentityOwner>()
+  const ambiguous = new Set<string>()
+  for (const p of list) {
+    const tenant = norm(p.tenantId)
+    if (!tenant) continue
+    for (const raw of [p.handle, p.email, p.username, p.login]) {
+      const v = norm(raw)
+      if (v.length < MIN_IDENTITY_CHARS || ambiguous.has(v) || roleLabels.has(v)) continue
+      const prior = identities.get(v)
+      if (prior && prior.tenant !== tenant) {
+        identities.delete(v)
+        ambiguous.add(v)
+      } else if (!prior) identities.set(v, { handle: p.handle, tenant })
+    }
+  }
+  return { identities, personas: new Map(list.map(p => [p.handle, p])) }
+}
+
+const indexCache = new WeakMap<ReadonlyMap<string, ResolvedPersona>, SelfGrantGuardIndex>()
+
+/** Cached index over a grant's persona map (built once per map instance). */
+export function selfGrantGuardIndexFor(
+  personas: ReadonlyMap<string, ResolvedPersona> | undefined,
+): SelfGrantGuardIndex | null {
+  if (!personas || personas.size === 0) return null
+  const hit = indexCache.get(personas)
+  if (hit) return hit
+  const built = buildSelfGrantGuardIndex(selfGrantPersonasOf(personas.values()))
+  indexCache.set(personas, built)
+  return built
+}
+
+function collectJsonLeaves(node: unknown, depth: number, add: (v: string) => void): void {
+  if (depth > MAX_JSON_WALK_DEPTH) return
+  if (typeof node === 'string') add(node)
+  else if (Array.isArray(node)) for (const v of node) collectJsonLeaves(v, depth + 1, add)
+  else if (node && typeof node === 'object')
+    for (const v of Object.values(node)) collectJsonLeaves(v, depth + 1, add)
+}
+
+function parseJson(text: string): { ok: true; value: unknown } | { ok: false } {
+  const t = text.trim()
+  if (!t.startsWith('{') && !t.startsWith('[')) return { ok: false }
+  try {
+    return { ok: true, value: JSON.parse(t) }
+  } catch {
+    return { ok: false }
+  }
+}
+
+function splitUrl(url: string): { path: string; query: string } {
+  let pathAndQuery = url
+  if (URL.canParse(url)) {
+    const u = new URL(url)
+    pathAndQuery = `${u.pathname}${u.search}`
+  }
+  const q = pathAndQuery.indexOf('?')
+  return q < 0
+    ? { path: pathAndQuery, query: '' }
+    : { path: pathAndQuery.slice(0, q), query: pathAndQuery.slice(q + 1) }
+}
+
+/** Whole-value candidates of a request frame (leaves + quoted tokens; never free-text substrings). */
+function frameValues(method: string, url: string, body: string | null | undefined): Set<string> {
+  const out = new Set<string>()
+  const add = (v: string) => {
+    const t = norm(v)
+    if (t.length >= MIN_IDENTITY_CHARS) out.add(t)
+  }
+  const addText = (v: string) => {
+    add(v)
+    for (const m of v.matchAll(QUOTED_TOKEN_RE)) add(m[1]!)
+  }
+  const { path, query } = splitUrl(url)
+  for (const seg of PATH_GRANT_METHODS.has(method) ? path.split('/') : []) {
+    try {
+      add(decodeURIComponent(seg))
+    } catch {
+      add(seg) // malformed percent-escape: match the raw segment
+    }
+  }
+  for (const v of new URLSearchParams(query).values()) addText(v)
+  if (!body) return out
+  const parsed = parseJson(body)
+  if (parsed.ok) collectJsonLeaves(parsed.value, 0, addText)
+  else if (!body.trimStart().startsWith('{') && body.includes('=') && !body.includes(' '))
+    for (const v of new URLSearchParams(body).values()) addText(v)
+  else addText(body)
+  return out
+}
+
+/** Caller is a possible grantor: declared owner/admin, or no declared privilege at all (unknown). */
+const isPossibleGrantor = (p: SelfGrantPersona): boolean =>
+  !norm(p.privilege) || GRANTOR_PRIVILEGES.has(norm(p.privilege))
+
+/** Classify a request; `null` = allowed. */
+export function detectCrossTenantSelfGrant(
+  index: SelfGrantGuardIndex | null,
+  req: SelfGrantRequest,
+): CrossTenantSelfGrant | null {
+  if (!index || index.identities.size === 0) return null
+  if (norm(req.oracle) === SELF_GRANT_EXEMPT_ORACLE) return null
+  const method = norm(req.method).toUpperCase()
+  if (!GRANT_METHODS.has(method)) return null
+  const handle = (req.personaHandle ?? '').trim()
+  const caller = handle ? index.personas.get(handle) : undefined
+  const grantorTenant = norm(caller?.tenantId)
+  if (!caller || !grantorTenant || !isPossibleGrantor(caller)) return null
+  for (const v of frameValues(method, req.url, req.bodyText)) {
+    const hit = index.identities.get(v)
+    if (hit && hit.tenant !== grantorTenant)
+      return {
+        grantorHandle: caller.handle,
+        grantorTenant,
+        granteeHandle: hit.handle,
+        granteeTenant: hit.tenant,
+      }
+  }
+  return null
+}
+
+/** Typed refusal (a `BrokerDenied`, so every broker caller already surfaces it as a refused request). */
+export class CrossTenantSelfGrantBlocked extends BrokerDenied {
+  readonly code = CROSS_PERSONA_MEMBERSHIP_GRANT_BLOCKED
+  readonly grant: CrossTenantSelfGrant
+  constructor(grant: CrossTenantSelfGrant, aliasCode?: string) {
+    super(
+      `${CROSS_PERSONA_MEMBERSHIP_GRANT_BLOCKED}${aliasCode ? ` (${aliasCode})` : ''}: persona "${grant.grantorHandle}" ` +
+        `of tenant ${grant.grantorTenant} may not invite/add scan persona "${grant.granteeHandle}" of tenant ` +
+        `${grant.granteeTenant} (it legitimately grants cross-tenant access and poisons multi-tenant isolation for ` +
+        `the rest of the run). The request was refused on the host and never reached the target. Test unauthorized ` +
+        `cross-tenant access from persona "${grant.granteeHandle}" against tenant ${grant.grantorTenant}'s objects instead.`,
+    )
+    this.name = 'CrossTenantSelfGrantBlocked'
+    this.grant = grant
+  }
+
+  /** Secret-free structured telemetry detail. */
+  telemetry(): Record<string, string> {
+    return { code: this.code, ...this.grant }
+  }
+}
+
+/** Throw `CrossTenantSelfGrantBlocked` when the request is a cross-tenant persona self-grant. */
+export function assertNoCrossTenantSelfGrant(
+  index: SelfGrantGuardIndex | null,
+  req: SelfGrantRequest,
+  aliasCode?: string,
+): void {
+  const grant = detectCrossTenantSelfGrant(index, req)
+  if (grant) throw new CrossTenantSelfGrantBlocked(grant, aliasCode)
+}
