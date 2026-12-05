@@ -26,19 +26,26 @@ import {
   scanGraphqlInlineLiteralSpans,
 } from './slot-codec-graphql.ts'
 import {
+  buildHeaderSlots,
+  buildJsonRpcBody,
   buildJsonSubtree,
   buildMultipartBody,
   buildTrpcPayloadNode,
   decodeMultipartFraming,
   decodeTrpcFraming,
+  detectJsonRpcFormat,
   detectTrpcFormat,
   extractMultipartBoundary,
   getJsonAtPath,
+  isImmutableProtocolControlSlot,
+  isMutableHeaderSlot,
   isPlainObj,
+  normalizeHeaderNameSet,
   occurrenceSlotPath,
   parseJsonSafe,
   patchMultipartFraming,
   patchQueryEntry,
+  projectBatchToEnvelopeInput,
   registerGroup,
   registerLeaf,
   serializeMultipartEnvelope,
@@ -47,6 +54,7 @@ import {
 
 export type WireEnvelopeFormat =
   | 'json'
+  | 'jsonrpc'
   | 'form-urlencoded'
   | 'multipart'
   | 'graphql-json'
@@ -58,7 +66,7 @@ export type WireEnvelopeFormat =
   | 'trpc-batch'
   | 'empty'
 
-export type SlotLocation = 'path' | 'query' | 'body'
+export type SlotLocation = 'path' | 'query' | 'body' | 'header'
 
 export type SlotValue = string | number | boolean | null
 
@@ -80,6 +88,10 @@ export interface WireEnvelopeInput {
   readonly body?: string
   readonly transport?: string
   readonly pathTemplate?: string
+  /** Explicit non-RFC header names allowed as mutable header slots (default: none). */
+  readonly allowHeaderNames?: ReadonlySet<string>
+  /** Caller-declared credential header names forced immutable alongside RFC auth headers. */
+  readonly credentialHeaders?: ReadonlySet<string>
 }
 
 export interface WireEnvelopeOutput {
@@ -136,6 +148,7 @@ export type SlotTarget =
   | { readonly kind: 'body_multipart_json'; readonly partIndex: number; readonly jsonPath: readonly (string | number)[] }
   | { readonly kind: 'body_graphql_raw_arg'; readonly spanIndex: number }
   | { readonly kind: 'body_graphql_json_inline_arg'; readonly batchIndex: number | null; readonly spanIndex: number }
+  | { readonly kind: 'header'; readonly headerKey: string }
 
 export interface WireFramingState {
   readonly format: WireEnvelopeFormat
@@ -168,6 +181,11 @@ export interface WireFramingState {
     readonly batchKind?: 'object' | 'array'
     readonly superjson: boolean
   }
+  readonly jsonrpc?: {
+    readonly isBatch: boolean
+  }
+  readonly allowHeaderNames?: ReadonlySet<string>
+  readonly credentialHeaders?: ReadonlySet<string>
   readonly targets: ReadonlyMap<string, SlotTarget>
 }
 
@@ -265,6 +283,9 @@ function detectFormat(input: WireEnvelopeInput, pathOnly: string, queryEntries: 
   const graphqlFormat = detectGraphqlFormat(input, ct, pathOnly, parsedBody)
   if (graphqlFormat) return graphqlFormat
 
+  const jsonrpcFormat = detectJsonRpcFormat(input, parsedBody)
+  if (jsonrpcFormat) return jsonrpcFormat
+
   if (parsedBody.ok) return 'json'
   if (ct.includes('application/json') || ct.includes('+json')) return 'json'
   return 'empty'
@@ -350,6 +371,9 @@ function buildBodySlots(framing: FramingInput, ctx: BuildIndexCtx): SlotNode | n
   if (fmt === 'json' && jsonRoot !== undefined) {
     return buildJsonSubtree(jsonRoot, 'body', 'body', 'body', [], bodyJsonTarget, ctx)
   }
+  if (fmt === 'jsonrpc' && jsonRoot !== undefined) {
+    return buildJsonRpcBody(jsonRoot, ctx)
+  }
   if (fmt === 'next-flight-array' && jsonRoot !== undefined) {
     return buildJsonSubtree(jsonRoot, 'body', 'body', 'body', [], bodyJsonTarget, ctx, { nextFlight: true }, { markFlightSentinels: true })
   }
@@ -372,11 +396,12 @@ function buildTreeFromFraming(
   baseFraming: FramingInput,
 ): SlotTree {
   const ctx: BuildIndexCtx = { nodes: new Map(), leaves: [], targets: new Map() }
-  // Order matters: path, then query, then body (slot iteration order is part of the codec contract).
+  // Order matters: path, query, body, then header slots (RFC/default immutable unless explicitly allowed).
   const rootChildren = [
     buildPathSlots(pathTemplate, baseFraming, ctx),
     buildQuerySlots(baseFraming, ctx),
     buildBodySlots(baseFraming, ctx),
+    buildHeaderSlots(headers, baseFraming.allowHeaderNames, baseFraming.credentialHeaders, ctx),
   ].filter((n): n is SlotNode => n !== null)
 
   const root: SlotNode = {
@@ -434,6 +459,10 @@ function decodeBodyFraming(
     const multipart = decodeMultipartFraming(headerCI(headers, 'content-type'), body, format === 'next-flight-multipart')
     return multipart !== undefined ? { multipart } : {}
   }
+  if (format === 'jsonrpc') {
+    const parsed = parseJsonSafe(body)
+    if (parsed.ok) return { jsonRoot: parsed.value, jsonrpc: { isBatch: Array.isArray(parsed.value) } }
+  }
   if (format === 'json' || format === 'next-flight-array') {
     const parsed = parseJsonSafe(body)
     if (parsed.ok) return { jsonRoot: parsed.value }
@@ -458,6 +487,9 @@ export function decodeWireEnvelope(req: WireEnvelopeInput): SlotTree {
   const format = detectFormat(req, pathOnly, queryEntries)
   const bodyFraming = decodeBodyFraming(format, method, headers, queryEntries, req.body)
 
+  const allowHeaderNames = normalizeHeaderNameSet(req.allowHeaderNames)
+  const credentialHeaders = normalizeHeaderNameSet(req.credentialHeaders)
+
   return buildTreeFromFraming(method, req.pathTemplate, headers, {
     format,
     rawPath: req.path,
@@ -470,6 +502,8 @@ export function decodeWireEnvelope(req: WireEnvelopeInput): SlotTree {
     queryDirty: false,
     ...(req.body !== undefined ? { rawBody: req.body } : {}),
     bodyDirty: false,
+    ...(allowHeaderNames ? { allowHeaderNames } : {}),
+    ...(credentialHeaders ? { credentialHeaders } : {}),
     ...bodyFraming,
   })
 }
@@ -577,15 +611,43 @@ function patchFramingAtTarget(f: WireFramingState, target: SlotTarget, slotPath:
  * while preserving every sibling slot and all wire framing metadata.
  */
 export function patchWireSlot(tree: SlotTree, slotPath: string, nextValue: SlotValue): SlotTree {
+  if (isImmutableProtocolControlSlot(tree, slotPath)) {
+    throw new Error(
+      `slot-codec: immutable_control_slot (non-patchable) "${slotPath}" in ${tree.format} envelope`,
+    )
+  }
   const f = tree.framing
   const target = f.targets.get(slotPath) ?? resolveUpsertTarget(f, slotPath)
   if (!target) {
     throw new Error(`slot-codec: unknown or non-patchable slot path "${slotPath}" in ${tree.format} envelope`)
   }
+  if (target !== 'append_form' && target.kind === 'header') {
+    const strVal = String(nextValue ?? '')
+    if (/[\r\n]/.test(strVal) || !isMutableHeaderSlot(target.headerKey, f.allowHeaderNames, f.credentialHeaders)) {
+      throw new Error(`slot-codec: invalid or immutable header slot "${slotPath}"`)
+    }
+    const nextHeaders = { ...tree.headers, [target.headerKey]: strVal }
+    return buildTreeFromFraming(tree.method, tree.pathTemplate, nextHeaders, f)
+  }
   const nextFraming = target === 'append_form'
     ? appendFormField(f, slotPath, nextValue)
     : patchFramingAtTarget(f, target, slotPath, nextValue)
   return buildTreeFromFraming(tree.method, tree.pathTemplate, tree.headers, nextFraming)
+}
+
+/**
+ * Project a batched tRPC, GraphQL, or JSON-RPC `SlotTree` onto one atomic operation at `idx`
+ * (Invariant I5: adjacent batch items cannot spoof substantive data on differential arms).
+ */
+export function projectBatchIndex(tree: SlotTree, idx: number): SlotTree {
+  const projected = projectBatchToEnvelopeInput(tree, idx)
+  if (!projected) return tree
+  return decodeWireEnvelope({
+    ...projected,
+    ...(tree.pathTemplate !== undefined ? { pathTemplate: tree.pathTemplate } : {}),
+    ...(tree.framing.allowHeaderNames ? { allowHeaderNames: tree.framing.allowHeaderNames } : {}),
+    ...(tree.framing.credentialHeaders ? { credentialHeaders: tree.framing.credentialHeaders } : {}),
+  })
 }
 
 /**
