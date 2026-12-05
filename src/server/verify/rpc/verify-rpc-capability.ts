@@ -31,7 +31,9 @@ import { serverBoundGrantTenant } from '../../v8-oracle-families.ts'
 import type { ParsedCapabilityArg } from '../script/verify-support.ts'
 import { evaluateJsonPath } from '../../verify-claims.ts'
 import type { VerifyTranscriptRecord, VerifyTranscriptRequest } from '../../verify-claims.ts'
-import type { AuthCapabilityActor } from './verify-rpc-types.ts'
+import { extractWireLeaves } from '../../kernel/wire-leaves.ts'
+import type { AuthCapabilityActor, PromotedArm } from './verify-rpc-types.ts'
+import type { UniversalProveHost } from './universal-prove-handlers.ts'
 import { VerifyRpcAsyncPollBase } from './verify-rpc-async-poll.ts'
 import type { VerifyRpcServer } from './verify-rpc.ts'
 
@@ -71,8 +73,125 @@ interface ValidatedSealRequest {
   allowedOrigins: string[] | undefined
 }
 
+const PROMOTE_TARGETS: ReadonlySet<string> = new Set(['bearer', 'header', 'cookie'])
+const RAW_PROMOTE_KEYS = ['value', 'rawValue', 'token', 'secret', 'credential'] as const
+const HEADER_TOKEN_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,64}$/
+
 export abstract class VerifyRpcCapabilityBase extends VerifyRpcAsyncPollBase {
   protected abstract parseSealFrames(body: string, mediaType: string): unknown[]
+  protected readonly promotedArms = new Map<string, PromotedArm>()
+
+  /** Host seam of the universal `ctx.prove.*` executors (Plane-1 wire records, canary vault, promoted arms, sink). */
+  protected universalProveHost(): UniversalProveHost {
+    const browser = this.options.browser
+    return {
+      canaryVault: this.canaryVault,
+      legacyHost: this.proveHost(),
+      ...(this.options.findingSink ? { findingSink: this.options.findingSink } : {}),
+      send: async (args, nonce) =>
+        (await this.handleHttp(args, nonce, 'http')) as { exchangeId: string },
+      race: async (args, nonce) =>
+        (await this.handleRace(args, nonce)) as { results: { exchangeId: string }[] },
+      wire: id => this.hostWireRecords.get(id),
+      wireRecords: () => this.hostWireRecords.entries(),
+      response: id => ({
+        body: this.rawBodies.get(id) ?? null,
+        headers: this.rawResponseHeaders.get(id) ?? null,
+      }),
+      promotedArm: arm => this.promotedArms.get(arm),
+      promote: args => this.registerPromotedArm(args),
+      ...(browser?.crossOriginRead
+        ? {
+            crossOriginRead: req =>
+              browser.crossOriginRead!(
+                req,
+                AbortSignal.any([this.sessionAbort.signal, AbortSignal.timeout(req.timeoutMs)]),
+              ),
+          }
+        : {}),
+      bump: counter => this.bumpSeamCounter(counter),
+      scrubRecord: value => this.scrubPlane2View(this.scrubRecord(value)),
+    }
+  }
+
+  /**
+   * `ctx.promoteCapability`: bind ONE credential leaf of an earlier Plane-1 host-witnessed response (canonical
+   * `extractWireLeaves` path, exactly one string leaf) into a new host session arm held in capability custody. A raw
+   * caller-supplied string, an unknown / failed exchange, or an ambiguous leaf path fails closed.
+   */
+  registerPromotedArm(args: Record<string, unknown>): PromotedArm {
+    if (RAW_PROMOTE_KEYS.some(k => args[k] !== undefined)) {
+      throw new Error(
+        'promoteCapability refuses raw caller-supplied strings: pass { exchangeId, leafPath } naming a leaf of a host-witnessed response.',
+      )
+    }
+    const exchangeId = typeof args.exchangeId === 'string' ? args.exchangeId.trim() : ''
+    const record = exchangeId ? this.transcript.get(exchangeId) : undefined
+    const rawBody = exchangeId ? this.rawBodies.get(exchangeId) : undefined
+    if (!record?.response || rawBody === undefined || !this.hostWireRecords.has(exchangeId)) {
+      throw new Error(
+        'promoteCapability requires exchangeId of a host-witnessed (Plane-1) exchange in this session.',
+      )
+    }
+    const leafPath = typeof args.leafPath === 'string' ? args.leafPath.trim() : ''
+    const hits = extractWireLeaves({
+      body: rawBody,
+      headers: this.rawResponseHeaders.get(exchangeId) ?? null,
+    }).filter(l => l.path === leafPath)
+    if (hits.length !== 1 || hits[0]!.kind !== 'string') {
+      throw new Error(
+        `promoteCapability needs exactly one string wire leaf at leafPath (e.g. "json:$.token", "cookie:sid"); found ${hits.length}.`,
+      )
+    }
+    const rawValue = hits[0]!.value
+    try {
+      validateCapabilitySealValue(rawValue, 'jsonPath')
+    } catch {
+      throw new Error(SEAL_FIELD_NOT_FOUND_ERROR)
+    }
+    const target = typeof args.target === 'string' ? args.target.trim().toLowerCase() : 'bearer'
+    if (!PROMOTE_TARGETS.has(target))
+      throw new Error('promoteCapability target must be bearer, header, or cookie.')
+    const name = typeof args.name === 'string' ? args.name.trim() : ''
+    if (target !== 'bearer' && !HEADER_TOKEN_RE.test(name)) {
+      throw new Error(
+        'promoteCapability target "header"/"cookie" requires name (an HTTP header / cookie token).',
+      )
+    }
+    const slot = `promoted_${this.promotedArms.size + 1}`
+    const meta = this.capabilityVault.seal({
+      hopReceiptId: exchangeId,
+      slot,
+      rawValue,
+      kind: target === 'cookie' ? 'cookie' : target === 'bearer' ? 'bearer_token' : 'header_secret',
+      ...(target === 'header' ? { defaultHeaderName: name } : {}),
+      ...(target === 'cookie' ? { defaultCookieName: name } : {}),
+      allowedOrigins: [this.hostWireRecords.get(exchangeId)!.origin],
+      sourceProvenance: {
+        sourceExchangeId: exchangeId,
+        sourcePersonaHandle: record.request?.personaHandle ?? null,
+        sourceActorRoleLabel: record.request?.actorRoleLabel ?? null,
+        sourceActorRole: null,
+        sourceActorTenant: null,
+      },
+    })
+    this.sessionSealedHandles.add(meta.handle)
+    const prov = this.getOrCreateProvenance(exchangeId, record.startedAt)
+    prov.emittedCapabilities.add(meta.handle)
+    prov.observedResponseDigests.add(meta.sha256)
+    const arm: PromotedArm = {
+      arm: meta.handle,
+      handle: meta.handle,
+      target: target as PromotedArm['target'],
+      ...(target === 'header' ? { headerName: name } : {}),
+      ...(target === 'cookie' ? { cookieName: name } : {}),
+      sourceExchangeId: exchangeId,
+      leafPath,
+    }
+    this.promotedArms.set(arm.arm, arm)
+    this.bumpSeamCounter('rpc.promote_capability.arms_bound')
+    return arm
+  }
 
   protected inferCapabilityTarget(cap: ParsedCapabilityArg): InjectCapabilityTarget {
     if (cap.target) return cap.target
@@ -495,7 +614,10 @@ export abstract class VerifyRpcCapabilityBase extends VerifyRpcAsyncPollBase {
     sealProv.emittedCapabilities.add(meta.handle)
     sealProv.observedResponseDigests.add(meta.sha256)
     // R2-H-4: Redact FULL raw text BEFORE slicing so secrets crossing byte 1024 never leak prefixes.
-    const scrubbedPreview = redact(this.scrub(this.rawBodies.get(exchangeId) ?? '')).slice(0, 1024)
+    // kovo-cap: render:seal-preview-excerpt
+    const scrubbedPreview = this.scrubPlane2View(
+      redact(this.scrub(this.rawBodies.get(exchangeId) ?? '')),
+    ).slice(0, 1024)
     return this.scrubRecord({
       handle: meta.handle,
       meta: toPublicCapabilityMeta(meta),

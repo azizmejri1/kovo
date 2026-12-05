@@ -47,8 +47,7 @@ import type { ParsedCapabilityArg } from '../script/verify-support.ts'
 import { asRecord } from '../../verify-claims.ts'
 import type { VerifyTranscriptRequest, VerifyTranscriptRecord } from '../../verify-claims.ts'
 import {
-  handleProveAccessBoundary, handleProvePersistedMutation, handleProveDifferential, handleProveOob, handleProveRace,
-  handleProveInjection, handleProveSignedUrlMint,
+  handleProveDifferential, handleProveOob, handleProveRace, handleProveInjection, handleProveSignedUrlMint,
 } from '../../verify-prove-handlers.ts'
 import type { ProveHttpExchangeResult } from '../../verify-prove-handlers.ts'
 import { buildLocalAttemptFactory } from '../script/verify-runner.ts'
@@ -58,6 +57,7 @@ import type { VerifyRpcSessionOptions, RpcPayload, AuthCapabilityActor } from '.
 import { VERIFY_RPC_SDK_VERSION } from './verify-rpc-session.ts'
 import { CAP_BODY_KEY_RE, CAP_BODY_FORBIDDEN_KEYS, isJsonObject } from './verify-rpc-exchange.ts'
 import { VerifyRpcCapabilityBase } from './verify-rpc-capability.ts'
+import { handlePromoteCapability, handleUniversalProve } from './universal-prove-handlers.ts'
 
 export { VERIFY_RPC_SDK_VERSION, VERIFY_SDK_HEADER } from './verify-rpc-session.ts'
 export {
@@ -198,8 +198,13 @@ export class VerifyRpcServer extends VerifyRpcCapabilityBase {
     if (op === 'crypto.jwtSign') return this.handleCryptoJwtSign(args, nonce)
     if (op === 'async.awaitResult') return this.handleAsyncAwaitResult(args, nonce)
     if (op === 'composite.verify') return this.handleCompositeVerify(args)
-    if (op === 'prove.accessBoundary') return handleProveAccessBoundary(this.proveHost(), args, nonce)
-    if (op === 'prove.persistedMutation') return handleProvePersistedMutation(this.proveHost(), args, nonce)
+    // Universal host-choreographed proofs (isolation / mutation / headerContract / revocation / conservation).
+    if (op === 'prove.accessBoundary' || op === 'prove.isolation') return handleUniversalProve(this.universalProveHost(), op, args, nonce)
+    if (op === 'prove.persistedMutation' || op === 'prove.mutation') return handleUniversalProve(this.universalProveHost(), op, args, nonce)
+    if (op === 'prove.headerContract' || op === 'prove.revocation' || op === 'prove.conservation') {
+      return handleUniversalProve(this.universalProveHost(), op, args, nonce)
+    }
+    if (op === 'promoteCapability' || op === 'capability.promote') return handlePromoteCapability(this.universalProveHost(), args)
     if (op === 'prove.differential') return handleProveDifferential(this.proveHost(), args, nonce)
     if (op === 'prove.oob') return handleProveOob(this.proveHost(), args, nonce)
     if (op === 'prove.race') return handleProveRace(this.proveHost(), args, nonce)
@@ -593,12 +598,12 @@ export class VerifyRpcServer extends VerifyRpcCapabilityBase {
     const rawBody = this.rawBodies.get(exchangeId) ?? this.transcript.body(exchangeId) ?? ''
     const { scrubbedBody, bodyBytes, bodySha256 } = this.workerBodyDigest(rawBody)
     const rawHeaders = this.rawResponseHeaders.get(exchangeId) ?? rec.response?.headers ?? {}
-    return this.scrubRecord({
+    return this.scrubPlane2View(this.scrubRecord({
       exchangeId: rec.exchangeId, status: rec.response?.status ?? 0, method: rec.request.method,
       pathAndQuery: this.scrub(rec.request.pathAndQuery), headers: this.egress.sanitizeHttpHeaders(rawHeaders, 'worker_rpc'),
       body: scrubbedBody.slice(0, 512 * 1024), bodyPreview: scrubbedBody.slice(0, 512),
       bodyBytes, bodySha256, durationMs: rec.durationMs, personaHandle: rec.request.personaHandle ?? null,
-    })
+    }))
   }
 
   /** Single tracked broker gateway: every broker.execute* call routes here so in-flight & transcript recording cannot be bypassed. */

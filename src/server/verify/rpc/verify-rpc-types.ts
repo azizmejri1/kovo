@@ -15,6 +15,7 @@ import type { RoleName } from '../../oracle-invariants.ts'
 import type { HostAuthPlacement } from '../script/verify-support.ts'
 import type { VerifyTranscriptRequest, VerifyCanaryBroker } from '../../verify-claims.ts'
 import type { mintTenancyCanaryIntoLedger } from '../inline/live-tenancy-verifier.ts'
+import type { FindingSink } from '../finding-sink.ts'
 
 declare module '../../verify-claims.ts' {
   interface VerifyTranscriptRequest {
@@ -44,8 +45,54 @@ export interface VerifyBrowserResult {
   executedSentinels?: string[]
 }
 
+/** Host request for an isolated Chromium page on `canaryOrigin` that `fetch`es `targetUrl` with `credentials: 'include'`. */
+export interface VerifyCrossOriginReadRequest {
+  targetUrl: string
+  canaryOrigin: string
+  method: string
+  personaHandle: string | null
+  timeoutMs: number
+}
+
+/** What the isolated page script could read cross-origin (`bodyText` only when the browser let it through). */
+export interface VerifyCrossOriginReadResult {
+  engine: 'chromium'
+  isolated: boolean
+  crossOriginRead: boolean
+  bodyText: string
+}
+
 export interface VerifyBrowserDriver {
   open(request: VerifyBrowserRequest, signal: AbortSignal): Promise<VerifyBrowserResult>
+  /** Optional isolated cross-origin credentialed read (`prove.headerContract`); absent => no browser witness (fail closed). */
+  crossOriginRead?(
+    request: VerifyCrossOriginReadRequest,
+    signal: AbortSignal,
+  ): Promise<VerifyCrossOriginReadResult>
+}
+
+/** Plane-1 host wire view of one sent exchange (exact request, monotonic host seq, digest-masked credentials). */
+export interface HostWireRecord {
+  readonly seq: number
+  readonly origin: string
+  readonly method: string
+  readonly pathAndQuery: string
+  readonly status: number
+  readonly principal: string
+  readonly credentialFingerprint: string
+  readonly requestHeaders: Readonly<Record<string, string>>
+  readonly requestBody: string | null
+}
+
+/** Host-witnessed promoted session arm (`ctx.promoteCapability`): a Plane-1 leaf sealed into capability custody. */
+export interface PromotedArm {
+  readonly arm: string
+  readonly handle: string
+  readonly target: 'bearer' | 'header' | 'cookie'
+  readonly headerName?: string
+  readonly cookieName?: string
+  readonly sourceExchangeId: string
+  readonly leafPath: string
 }
 
 export interface VerifyRpcSessionOptions {
@@ -88,6 +135,8 @@ export interface VerifyRpcSessionOptions {
   safetyBudgets?: Partial<RunSafetyBudgets>
   /** Canonical request admission engine (defaults to the broker's engine). */
   admissionEngine?: RequestAdmissionEngine
+  /** Run FindingSink: universal `ctx.prove.*` kernel confirmations persist through it when present. */
+  findingSink?: FindingSink
 }
 
 export interface RpcPayload {
