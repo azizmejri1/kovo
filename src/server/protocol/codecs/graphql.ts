@@ -9,7 +9,7 @@
  * tokenizer (no GraphQL library) and static regex literals only (WS-20).
  */
 import type { ArgSlot, CodecRequestMatch, CodecResponseDecode, ProtocolRequestView, ProtocolResponseView, SemanticOutcome } from '../operation-ir.ts'
-import { classifyErrorObject, headerCI, isRecord, isSubstantive, outcomeFromHttpStatus, parseJsonLoose, slotsFromRecord, worstOutcome } from './rest.ts'
+import { classifyErrorCode, classifyErrorObject, headerCI, isRecord, isSubstantive, outcomeFromHttpStatus, parseJsonLoose, slotsFromRecord, worstOutcome } from './rest.ts'
 
 type GqlOpType = 'query' | 'mutation' | 'subscription'
 export interface GraphqlSlotSelection { readonly field: string; readonly responseKey: string }
@@ -36,6 +36,11 @@ const NAME_CHAR_RE = /[A-Za-z0-9_]/
 const GRAPHQL_PATH_SEGMENTS: ReadonlySet<string> = new Set(['graphql', 'gql', 'graphiql', 'graphql-api', 'metadata'])
 const OP_KEYWORDS: ReadonlySet<string> = new Set(['query', 'mutation', 'subscription'])
 const PUNCT = '{}()[]:@$!=|&'
+const SHA256_RE = /^[0-9a-f]{64}$/
+/** Own-property write that never mutates a prototype on a `__proto__` key. */
+const setOwn = (o: Record<string, unknown>, k: string, value: unknown): void => {
+  Object.defineProperty(o, k, { value, enumerable: true, writable: true, configurable: true })
+}
 
 function tokenize(src: string): { tokens: string[]; truncated: boolean } {
   const out: string[] = []
@@ -109,13 +114,15 @@ function readSelection(t: readonly string[], start: number): { selections: Graph
   return { selections, next: j + 1 }
 }
 
-/** Cycle-safe, depth-bounded resolution of root fragment spreads (`...FragName`) into their real root selections; sets `state.truncated` on depth overflow or cycle. */
+/** Cycle-safe, depth- and visit-bounded (`n <= MAX_TOKENS`, diamond-DAG safe) root fragment spread resolution; sets `state.truncated` on overflow/cycle. */
 function resolveFragmentSpreads(
-  raw: readonly GraphqlSlotSelection[], fragments: ReadonlyMap<string, readonly GraphqlSlotSelection[]>, state: { truncated: boolean }, seen: ReadonlySet<string> = new Set(), depth = 0,
+  raw: readonly GraphqlSlotSelection[], fragments: ReadonlyMap<string, readonly GraphqlSlotSelection[]>, state: { truncated: boolean; n: number },
+  seen: ReadonlySet<string> = new Set(), depth = 0,
 ): GraphqlSlotSelection[] {
-  if (depth > MAX_FRAG_DEPTH) { state.truncated = true; return [] }
+  if (depth > MAX_FRAG_DEPTH || state.n > MAX_TOKENS) { state.truncated = true; return [] }
   const out: GraphqlSlotSelection[] = []
   for (const s of raw) {
+    if ((state.n += 1) > MAX_TOKENS) { state.truncated = true; break }
     if (s.field.startsWith('...')) {
       const name = s.field.slice(3)
       const target = fragments.get(name)
@@ -163,9 +170,11 @@ function parseOperations(query: string): { ops: GqlOperation[]; truncated: boole
     rawOps.push({ type, ...(name !== undefined ? { name } : {}), rawSelections: sel.selections })
     i = sel.next
   }
+  let spent = 0
   const ops = rawOps.map(op => {
-    const state = { truncated: tokTrunc }
+    const state = { truncated: tokTrunc, n: spent }
     const rootSelections = resolveFragmentSpreads(op.rawSelections, fragments, state)
+    spent = state.n
     return { type: op.type, ...(op.name !== undefined ? { name: op.name } : {}), rootSelections, rootFields: rootSelections.map(s => s.field), truncated: state.truncated }
   })
   return { ops, truncated: tokTrunc || ops.some(o => o.truncated) }
@@ -184,7 +193,7 @@ function envelopeOf(raw: unknown): GqlEnvelope | null {
   const ext = recordOrJson(raw.extensions)
   const pq = recordOrJson(ext?.persistedQuery)
   const rawHash = typeof pq?.sha256Hash === 'string' ? pq.sha256Hash.trim().toLowerCase() : ''
-  const persistedHash = rawHash.length > 0 ? rawHash : undefined
+  const persistedHash = rawHash.length > 0 ? rawHash : pq ? 'invalid' : undefined
   const query = typeof raw.query === 'string' ? raw.query : undefined
   if (query === undefined && persistedHash === undefined) return null
   return {
@@ -209,8 +218,10 @@ function selectOperation(env: GqlEnvelope): { op: GqlOperation | null; multiOp: 
     }
     return { op: matched, multiOp: ops.length > 1, truncated: truncated || matched.truncated }
   }
+  // A multi-operation document without `operationName` is a spec error: never assume the first op executed.
+  if (ops.length > 1) return { op: { type: 'mutation', rootFields: [], rootSelections: [], truncated: true }, multiOp: true, truncated: true }
   const op = ops[0]!
-  return { op, multiOp: ops.length > 1, truncated: truncated || op.truncated }
+  return { op, multiOp: false, truncated: truncated || op.truncated }
 }
 
 /** Canonical opId: persisted queries ALWAYS key on full `sha256Hash` (never client-chosen `operationName`). */
@@ -224,6 +235,7 @@ function opIdOf(env: GqlEnvelope, op: GqlOperation | null): string {
 interface ParsedGqlRequest {
   readonly isBatch: boolean
   readonly pairs: ReadonlyArray<{ readonly env: GqlEnvelope; readonly op: GqlOperation | null; readonly multiOp: boolean; readonly truncated: boolean }>
+  readonly overflow: boolean
 }
 
 function parseGraphqlRequestView(req: ProtocolRequestView): ParsedGqlRequest | null {
@@ -232,16 +244,20 @@ function parseGraphqlRequestView(req: ProtocolRequestView): ParsedGqlRequest | n
   const ct = headerCI(req.headers, 'content-type').toLowerCase()
   let raws: unknown[]
   // For `application/graphql`, body ALWAYS wins over URL `?query=` so a query param cannot spoof a mutation as a read.
-  if (ct.includes('application/graphql') && typeof req.bodyText === 'string') raws = [{ ...req.query, query: req.bodyText }]
+  // `application/graphql+json` / `-response+json` JSON bodies are envelopes; any other graphql-typed body is a raw document.
+  const jsonEnv = ct.split(';')[0]!.trim() !== 'application/graphql' && (isRecord(req.bodyJson) || Array.isArray(req.bodyJson))
+  if (ct.includes('application/graphql') && !jsonEnv && typeof req.bodyText === 'string') raws = [{ ...req.query, query: req.bodyText }]
   else if (Array.isArray(req.bodyJson)) raws = req.bodyJson.slice(0, MAX_BATCH)
   else if (isRecord(req.bodyJson)) raws = [req.bodyJson]
   else raws = typeof req.query.query === 'string' || typeof req.query.extensions === 'string' ? [req.query] : []
   const envs = raws.map(envelopeOf)
   if (envs.length === 0 || envs.some(e => e === null)) return null
-  const pairs = (envs as GqlEnvelope[]).map(env => ({ env, ...selectOperation(env) }))
+  // Oversized batches (> MAX_BATCH) are never silently sliced as if complete: every slot fails closed.
+  const overflow = Array.isArray(req.bodyJson) && req.bodyJson.length > MAX_BATCH
+  const pairs = (envs as GqlEnvelope[]).map(env => { const s = selectOperation(env); return { env, ...s, truncated: s.truncated || overflow } })
   if (pairs.some(p => p.op === null && (p.env.persistedHash === undefined || !gqlPath))) return null
   if (!gqlPath && pairs.some(p => p.op !== null && p.op.rootFields.length === 0)) return null
-  return { isBatch: Array.isArray(req.bodyJson), pairs }
+  return { isBatch: Array.isArray(req.bodyJson), pairs, overflow }
 }
 
 /** Per-slot GraphQL inspection for confirmation-kernel binding (per-slot query/hash signature + resolved root fields). */
@@ -351,7 +367,7 @@ export function graphqlResponseHasTypedTargetDenial(
 export function decodeGraphqlRequest(req: ProtocolRequestView): CodecRequestMatch | null {
   const parsed = parseGraphqlRequestView(req)
   if (!parsed) return null
-  const { isBatch, pairs } = parsed
+  const { isBatch, pairs, overflow } = parsed
   const location: ArgSlot['location'] = req.method === 'GET' ? 'query' : 'body'
   const subOperations = pairs.map(p => opIdOf(p.env, p.op))
   const args: Record<string, unknown> = {}
@@ -359,12 +375,13 @@ export function decodeGraphqlRequest(req: ProtocolRequestView): CodecRequestMatc
   pairs.forEach((p, i) => {
     const vars = p.env.variables ?? {}
     const prefix = isBatch ? `${i}.` : ''
-    for (const [k, v] of Object.entries(vars)) args[`${prefix}${k}`] = v
+    for (const [k, v] of Object.entries(vars)) setOwn(args, `${prefix}${k}`, v)
     argSlots.push(...slotsFromRecord(vars, location, prefix))
   })
-  const isReadOperation = pairs.every(p => (p.op ? p.op.type === 'query' : req.method === 'GET'))
+  // Truncated/overflowed slots fail closed via `truncated` + opId (never a phantom write); hash-only persisted reads need GET + a well-formed sha256.
+  const isReadOperation = pairs.every(p => (p.op ? p.op.type === 'query' : req.method === 'GET' && SHA256_RE.test(p.env.persistedHash ?? '')))
   // Position-preserving batch opId so slot swaps (`[getRecord, preview]` vs `[preview, getRecord]`) never collide.
-  const opId = isBatch ? `gql:batch:[${subOperations.join('|')}]` : subOperations[0]!
+  const opId = isBatch ? `gql:batch:[${subOperations.join('|')}]${overflow ? ':overflow' : ''}` : subOperations[0]!
   return { opId, isReadOperation, ...(isBatch ? { isBatch: true, subOperations } : {}), args, argSlots }
 }
 
@@ -379,7 +396,9 @@ function decodeOne(result: unknown, status: number): OneDecode {
   if (httpBase === 'denied') return { outcome: 'denied', reason: `http_${status}`, substantive }
   const hits: Array<{ outcome: SemanticOutcome; reason: string }> = []
   for (const err of errors) {
-    const hit = classifyErrorObject(err)
+    // Spring GraphQL / graphql-java `extensions.classification` (`UNAUTHORIZED`/`FORBIDDEN`/...) is a structured code.
+    const cls = isRecord(err) && isRecord(err.extensions) ? classifyErrorCode(err.extensions.classification) : null
+    const hit = cls ? { outcome: cls, reason: String(err.extensions.classification).toUpperCase() } : classifyErrorObject(err)
     if (!hit) continue
     if (hit.reason === 'message') {
       const root = isRecord(err) && Array.isArray(err.path) && typeof err.path[0] === 'string' ? err.path[0] : undefined
@@ -403,9 +422,11 @@ function decodeOne(result: unknown, status: number): OneDecode {
 export function decodeGraphqlResponse(res: ProtocolResponseView): CodecResponseDecode {
   const results = Array.isArray(res.json) ? res.json.slice(0, MAX_BATCH) : [res.json]
   const decoded = results.map(r => decodeOne(r, res.status))
+  const payload = Array.isArray(res.json) ? decoded.map(d => d.data ?? null) : decoded[0]?.data
+  // An oversized batch response floors at `error` (never `ok`) since the tail went unclassified.
+  if (results.length < (Array.isArray(res.json) ? res.json.length : 1)) decoded.push({ outcome: 'error', reason: 'batch_overflow', substantive: false })
   const outcome = worstOutcome(decoded.map(d => d.outcome))
   const reason = decoded.find(d => d.outcome === outcome)?.reason
-  const payload = Array.isArray(res.json) ? decoded.map(d => d.data ?? null) : decoded[0]?.data
   return {
     outcome, ...(outcome === 'denied' ? { denialReason: reason ?? 'graphql_error' } : {}),
     hasSubstantiveData: decoded.some(d => d.substantive), ...(payload !== undefined ? { dataPayload: payload } : {}),
@@ -481,7 +502,7 @@ function parseGqlLit(t: readonly GqlTok[], i: number, d: number, vars: Readonly<
       if (isP(t[j], ',')) { j += 1; continue }
       if (t[j]?.k !== 'n' || !isP(t[j + 1], ':')) return no(j)
       const r = parseGqlLit(t, j + 2, d + 1, vars); if (!r.ok) return r
-      if (r.has) obj[t[j]!.v] = r.val; j = r.next
+      if (r.has) setOwn(obj, t[j]!.v, r.val); j = r.next
     }
     return j < t.length ? { ok: true, has: true, val: obj, next: j + 1 } : no(j)
   }
@@ -508,11 +529,11 @@ function parseOpVars(t: readonly GqlTok[], start: number, raw: Readonly<Record<s
   while (j < t.length && !isP(t[j], ')')) {
     if (isP(t[j], '$') && t[j + 1]?.k === 'n') {
       const vn = t[j + 1]!.v; j += 2
-      if (hasOwn.call(raw, vn) && raw[vn] !== undefined) eff[vn] = raw[vn]
+      if (hasOwn.call(raw, vn) && raw[vn] !== undefined) setOwn(eff, vn, raw[vn])
       while (j < t.length && !isP(t[j], '=') && !isP(t[j], ',') && !isP(t[j], ')') && !isP(t[j], '$')) j = adv(j)
       if (isP(t[j], '=')) {
         const dr = parseGqlLit(t, j + 1, 1, eff); if (!dr.ok) return null
-        if (dr.has && !hasOwn.call(eff, vn)) eff[vn] = dr.val; j = dr.next
+        if (dr.has && !hasOwn.call(eff, vn)) setOwn(eff, vn, dr.val); j = dr.next
       }
       while (j < t.length && !isP(t[j], ',') && !isP(t[j], ')') && !isP(t[j], '$')) j = adv(j)
       continue
@@ -549,17 +570,18 @@ function parseSelSet(t: readonly GqlTok[], start: number, d: number): [GqlSelNod
 }
 function resolveTree(
   nodes: readonly GqlSelNode[], frags: ReadonlyMap<string, { onType: string; nodes: readonly GqlSelNode[] }>,
-  seen: ReadonlySet<string>, d: number,
+  seen: ReadonlySet<string>, d: number, b = { n: 0 },
 ): GqlSelNode[] | null {
   if (d > MAX_FRAG_DEPTH) return null
   const out: GqlSelNode[] = []
   for (const n of nodes) {
+    if ((b.n += 1) > MAX_TOKENS) return null // diamond fragment DAG visit budget (fail-closed, never exponential)
     if (n.f.startsWith('...')) {
       const fn = n.f.slice(3), tgt = frags.get(fn); if (!tgt || seen.has(fn)) return null
       const ns = new Set(seen); ns.add(fn)
-      const exp = resolveTree(tgt.nodes, frags, ns, d + 1); if (!exp) return null
+      const exp = resolveTree(tgt.nodes, frags, ns, d + 1, b); if (!exp) return null
       for (const e of exp) out.push({ ...e, dirs: [`@on(${tgt.onType})`, ...n.dirs, ...e.dirs] })
-    } else { const ch = resolveTree(n.ch, frags, seen, d + 1); if (!ch) return null; out.push({ ...n, ch }) }
+    } else { const ch = resolveTree(n.ch, frags, seen, d + 1, b); if (!ch) return null; out.push({ ...n, ch }) }
   }
   return out
 }
@@ -577,7 +599,7 @@ function collectPathArgs(
         if (vr.has) {
           const key = `${path}.${t[j]!.v}`
           if (hasOwn.call(out, key) && JSON.stringify(out[key]) !== JSON.stringify(vr.val)) return false
-          out[key] = vr.val
+          setOwn(out, key, vr.val)
         }
         j = vr.next
       }
