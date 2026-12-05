@@ -20,8 +20,9 @@
  *      seam (`runAgentScriptProof` + `VerifyRpcServer` `prove.*` handlers).
  *
  * C20-W1: protocol-state arms carry a host-computed `credentialFingerprint` (digest of the presented credential
- * headers, else of the broker-injected persona binding) and the JWT tamper kind is read from the probe's presented
- * token header, so `evaluateJwtOauthBypass` is reachable end-to-end; `evaluateAuthorityTwinMassAssign` gets leaf-level
+ * headers, else of the broker-injected persona binding) and the JWT tamper kind is witnessed fail-closed from the
+ * probe's presented token relative to the baseline (`observeJwtTamper`; no forged JWT => rejected before the kernel),
+ * so `evaluateJwtOauthBypass` is reachable end-to-end; `evaluateAuthorityTwinMassAssign` gets leaf-level
  * write / benign paths and a restricted READ path located in the after-readback (nested / prototype writes).
  */
 import type { HttpMethod } from '../../../domain.ts'
@@ -174,23 +175,74 @@ function toOutcomeExchange(fact: Readonly<HostExchangeFact>) {
   }
 }
 
-/** Tamper kind declared by the probe's own presented compact JWT header (`alg: none`), else an unverified signature. */
-function jwtTamperKind(
-  fact: Readonly<HostExchangeFact> | undefined,
-): 'alg_none' | 'unverified_signature' {
+type JwtTamperKind = 'alg_none' | 'unverified_signature' | 'tampered_claim'
+export type JwtTamperObservation =
+  | { readonly ok: true; readonly kind: JwtTamperKind }
+  | { readonly ok: false; readonly code: 'missing_tampered_jwt' | 'jwt_tamper_not_observed' }
+
+/** Compact JWTs (`header.payload.signature`, incl. unsigned `header.payload.`) presented in credential headers. */
+function presentedJwts(fact: Readonly<HostExchangeFact> | undefined): string[][] {
+  const out: string[][] = []
   for (const [k, v] of Object.entries(fact?.requestHeaders ?? {})) {
     if (!CREDENTIAL_HEADERS.has(k.toLowerCase())) continue
-    const token = v.trim().split(/\s+/).at(-1) ?? ''
-    if (!COMPACT_JWT_RE.test(token)) continue
-    try {
-      const header = JSON.parse(Buffer.from(token.split('.')[0]!, 'base64url').toString('utf8'))
-      if (String((header as { alg?: unknown }).alg ?? '').toLowerCase() === 'none')
-        return 'alg_none'
-    } catch {
-      /* malformed header segment: the kernel judges the arms */
-    }
+    for (const part of v.split(/[\s;,=]+/)) if (COMPACT_JWT_RE.test(part)) out.push(part.split('.'))
   }
-  return 'unverified_signature'
+  return out
+}
+
+const jwtAlg = (headerSeg: string): string | null => {
+  try {
+    const header: unknown = JSON.parse(Buffer.from(headerSeg, 'base64url').toString('utf8'))
+    if (!header || typeof header !== 'object') return null
+    return String((header as { alg?: unknown }).alg ?? '').toLowerCase()
+  } catch {
+    return null
+  }
+}
+
+const isAnonymousActor = (actor: string | null | undefined): boolean =>
+  !actor || actor === 'anon' || actor === 'anonymous'
+
+/** Exact compact JWTs presented by persona-bound exchanges other than the probe: genuine, never forgeries. */
+export function genuinePersonaJwts(
+  facts: readonly Readonly<HostExchangeFact>[],
+  probe: Readonly<HostExchangeFact> | undefined,
+): Set<string> {
+  const out = new Set<string>()
+  for (const f of facts) {
+    if (f.exchangeId !== probe?.exchangeId && !isAnonymousActor(f.actor)) for (const t of presentedJwts(f)) out.add(t.join('.'))
+  }
+  return out
+}
+
+/**
+ * Fail-closed tamper witness. The probe must present a compact JWT that is a forgery: unsigned `alg: none`, a
+ * stripped signature, the baseline header/payload with altered signature bytes, altered header/claims carrying the
+ * baseline's original signature, or (anonymous probe only) a caller-supplied token that is no persona's genuine
+ * credential. No JWT at all, an untampered replay, or a persona-bound probe presenting its own vault token (a
+ * different persona's legitimate credential) is never a forged-credential attempt.
+ */
+export function observeJwtTamper(
+  baseline: Readonly<HostExchangeFact> | undefined,
+  probe: Readonly<HostExchangeFact> | undefined,
+  genuine: ReadonlySet<string> = new Set(),
+): JwtTamperObservation {
+  const probeTokens = presentedJwts(probe)
+  if (probeTokens.length === 0) return { ok: false, code: 'missing_tampered_jwt' }
+  const baseTokens = presentedJwts(baseline)
+  const known = new Set([...genuine, ...baseTokens.map(t => t.join('.'))])
+  for (const [h = '', p = '', sig = ''] of probeTokens) {
+    const alg = jwtAlg(h)
+    if (alg === null || known.has(`${h}.${p}.${sig}`)) continue
+    if (alg === 'none') return { ok: true, kind: 'alg_none' }
+    if (sig === '') return { ok: true, kind: 'unverified_signature' }
+    for (const [bh = '', bp = '', bsig = ''] of baseTokens) {
+      if (h === bh && p === bp) return { ok: true, kind: 'unverified_signature' }
+      if (sig === bsig) return { ok: true, kind: h === bh ? 'tampered_claim' : 'unverified_signature' }
+    }
+    if (isAnonymousActor(probe?.actor)) return { ok: true, kind: 'unverified_signature' }
+  }
+  return { ok: false, code: 'jwt_tamper_not_observed' }
 }
 
 /**
@@ -323,12 +375,14 @@ export function buildNonAuthzCustodyFromFactLog(
     case 'protocol_state': {
       if (oracle === 'jwt_oauth') {
         const [valid, invalid, probe] = facts
+        const tamper = observeJwtTamper(valid, probe, genuinePersonaJwts(facts, probe))
         return {
           family: 'protocol_state',
           input: {
             oracle: 'jwt_oauth_bypass',
             input: {
-              tamperKind: jwtTamperKind(probe),
+              // No witnessed forgery => missing tamper kind => kernel `unknown_tamper_kind` (fail closed).
+              tamperKind: (tamper.ok ? tamper.kind : null) as JwtTamperKind,
               validBaseline: valid
                 ? toProtocolArm(valid)
                 : ({} as ReturnType<typeof toProtocolArm>),
@@ -558,6 +612,21 @@ function choreographyUnavailable(
   }
 }
 
+/** The cited probe never presented a forged JWT: a preflight rejection (the kernel never ran). */
+function jwtTamperNotObserved(code: string): KernelVerdictSettlement {
+  return {
+    verified: false,
+    failureCode: code,
+    rejectedBy: 'verify_finding_custody',
+    offendingKey: null,
+    responsePreview: '',
+    nextHint:
+      'jwt_oauth needs a probe presenting a forged compact JWT (alg none, stripped/altered signature, or altered ' +
+      "claims under the baseline signature); a different persona's genuine credential is not a bypass.",
+    round: null,
+  }
+}
+
 /** Verify one non-AuthZ finding via `runScriptProof` (when `script` given) or `dispatchNonAuthzCustody`. */
 export async function verifyNonAuthzFinding(
   input: VerifyNonAuthzInput,
@@ -655,6 +724,12 @@ export async function verifyNonAuthzFinding(
       req = choreo.request
       facts = choreo.facts
     } else {
+      // Fewer than 3 arms: arm custody is the gap; the builder withholds the tamper kind so the kernel rejects.
+      if (input.oracle === 'jwt_oauth' && facts.length >= 3) {
+        const genuine = genuinePersonaJwts(input.factLog.orderedExchanges(), facts[2])
+        const tamper = observeJwtTamper(facts[0], facts[2], genuine)
+        if (!tamper.ok) return jwtTamperNotObserved(tamper.code)
+      }
       req = buildNonAuthzCustodyFromFactLog(input.oracle, facts, input.runId)
     }
   } catch (err) {
