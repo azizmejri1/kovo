@@ -178,7 +178,6 @@
     "src/server/core/http/next-flight.ts": 1,
     "src/server/coverage-category.ts": 2,
     "src/server/discovery/audit/guard-body-liveness.ts": 2,
-    "src/server/discovery/audit/parallel-static-auditor.ts": 4,
     "src/server/discovery/audit/policy-model-extractor.ts": 1,
     "src/server/discovery/audit/semantic-audit.ts": 3,
     "src/server/discovery/graph/program-graph.ts": 5,
@@ -205,7 +204,7 @@
     "src/server/engine/matrix-sweep.ts": 29,
     "src/server/engine/multi-lens-hunters.ts": 3,
     "src/server/engine/next-action-hydrate.ts": 3,
-    "src/server/engine/option7-coordinator.ts": 35,
+    "src/server/engine/option7-coordinator.ts": 29,
     "src/server/engine/option7-helpers.ts": 6,
     "src/server/engine/option7-prove-boundary.ts": 3,
     "src/server/engine/option7-prove-hypothesis.ts": 7,
@@ -278,7 +277,7 @@
     "src/server/engine/live-adapters.ts": 921,
     "src/server/engine/matrix-sweep-confirm.ts": 982,
     "src/server/engine/matrix-sweep.ts": 865,
-    "src/server/engine/option7-coordinator.ts": 897,
+    "src/server/engine/option7-coordinator.ts": 871,
     "src/server/engine/option7-tools.ts": 1001
   }
 }

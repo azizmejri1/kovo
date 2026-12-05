@@ -97,8 +97,11 @@ test('1+2: Option 7 turns persist to the worker session sqlite and round-trip th
       const session = readWorkerSession(storage, setup.runId, assignment.id)
       assert.equal(session.sessionId, assignment.sessionId)
       assert.ok(session.turns.length >= 2, `expected durable turns, got ${session.turns.length}`)
-      // Under KOVO_V10_LEAD_MARKET=1 the specialist-auditor turns are durable too (recorded first); pin the investigator branch.
-      const [t1, t2] = session.turns.filter(t => !t.tools.some(tc => (tc.resultPreview ?? '').includes('lead_market')))
+      // Lead-market turns are durable too: host-handled ones carry the `lead_market` placeholder, while full-duplex hunter
+      // turns (`hunter_*` branches) record their REAL executed results. Pin the investigator branch.
+      const hostTurn = (tc: { id: string; resultPreview?: string }): boolean =>
+        tc.id.includes(':hunter_') || (tc.resultPreview ?? '').includes('lead_market')
+      const [t1, t2] = session.turns.filter(t => !t.tools.some(hostTurn))
       assert.match(t1!.thinking ?? '', /Baseline the order listing as alice/)
       assert.equal(t1!.text, 'Sending the control request for /api/orders.')
       const send = t1!.tools[0]!

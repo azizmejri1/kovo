@@ -407,7 +407,7 @@ async function startMockModel(script: (req: MockRequest) => MockTurn): Promise<M
       const input = textOf(body.input)
       const key = String(body.prompt_cache_key ?? '') || system
       // One-shot inline planner turns (`asset_whitebox_planner`) must never occur: through the real Execution the white-box
-      // pre-pass is the $0-LLM `hunters_stream`. The one-shot static auditor (`asset_hunter_static_auditor`), the Stage 0.5
+      // pre-pass is the $0-LLM `hunters_stream`. The retired static auditor (`asset_hunter_static_auditor`, pinned at 0), the Stage 0.5
       // world seeder and the full-duplex multi-lens hunters (`asset_hunter_*`, offered http_send) are kept apart from the
       // focused-lead investigators (provider cache keys are truncated, so sessions are told apart by key prefix).
       const kind: MockRequest['kind'] = tools.includes(PLANNER_TOOL) || key.includes(':asset_whitebox_plan') ? 'wb_plan'
@@ -716,7 +716,7 @@ test('org-scale white-box + authenticated multi-origin v9 run: Phase-0 first, fa
   assert.equal(Number(matrixEvent.detail.reposDetected), REPOS.length, '15 repos detected')
   assert.equal(Number(matrixEvent.detail.appsTotal), REPOS.length, '15/15: every repo (code-only repos included) becomes an app unit')
   const staticAuditor = mock.requests.filter(r => r.kind === 'static_auditor')
-  assert.ok(staticAuditor.length >= 1, 'the parallel static auditor runs on a white-box scan')
+  assert.equal(staticAuditor.length, 0, 'the retired parallel static auditor never spends model turns (it starved live scans)')
   const hunters = mock.requests.filter(r => r.kind === 'hunter')
   const hunterDetail = JSON.stringify(completed.detail.hunters ?? {})
   t.diagnostic(`hunter turns=${hunters.length}; static auditor turns=${staticAuditor.length}; hunters=${hunterDetail}`)

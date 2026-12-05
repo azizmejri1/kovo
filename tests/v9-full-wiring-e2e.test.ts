@@ -224,9 +224,6 @@ function createScriptedModel(org: FullWiringOrg) {
       const items = PLANNER_FINDINGS.filter(f => transcript.includes(f.fileNeedle)).map(f => f.item)
       return [{ tool: 'complete', summary: JSON.stringify(items) }]
     }
-    // The one-shot static auditor (runs whenever the run has source) is not an investigator branch: its asset spans
-    // every allowed origin, so treating it as one would claim every recipe without ever sending.
-    if (req.asset.assetId === 'asset_hunter_static_auditor') return [{ tool: 'complete', summary: '{"anomalies":[]}' }]
     const system = req.messages.filter(m => m.role === 'system').map(contentOf).join('\n')
     if (req.turn === 1) prompts.push({ assetId: req.asset.assetId, origins: req.asset.origins.map(lower), system })
 

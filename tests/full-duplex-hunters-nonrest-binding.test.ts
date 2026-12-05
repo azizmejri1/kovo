@@ -11,6 +11,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { DataAccessObligation } from '../src/server/discovery/audit/data-access-obligations.ts'
 import { LeadMarket, type ExecutableLead, type ExecutableLeadInput } from '../src/server/engine/lead-market.ts'
+import { deferTurnResults, toTurnEntry } from '../src/server/engine/live-transcript-writer.ts'
 import { matchObligationRoute, parseWireDossier, resolveLeadWireRoute } from '../src/server/engine/lead-operation-binding.ts'
 import { HUNTER_LIVE_TOOL_NAMES, parseHunterLeadActions, resolveHunterToolNames, runMultiLensHunters } from '../src/server/engine/multi-lens-hunters.ts'
 import type { InvestigatorAction, Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
@@ -258,4 +259,53 @@ test('executeLeadMarketSweep threads live tools to hunters and hands the dossier
   assert.ok(handed, 'hunter lead streamed into the market and was executed')
   assert.equal(handed!.wireDossier?.handlerFileLine, 'src/invites.ts:41')
   assert.equal(sweep.hunterSummaries.find(h => h.lensId === 'authz_tenancy_sessions')?.liveCalls, 2)
+})
+
+test('durable transcript: executor-settled hunter turns record each call\'s REAL result (quarantined send = error)', async () => {
+  const seen = { tools: [] as string[][], briefs: [] as string[] }, inner = fullDuplexDriver(seen)
+  const recorded: Array<{ turn: number; entries: ReturnType<typeof toTurnEntry>[] }> = []
+  // Mirrors the coordinator's durable recorder: a turn whose caller settles results is parked until the executor reports back.
+  const recorder = async (req: Option7TurnRequest): Promise<readonly InvestigatorAction[]> => {
+    const actions = await inner(req)
+    assert.equal(req.settlesResults, true, 'hunter sessions declare that they execute + settle their own actions')
+    const placeholder = JSON.stringify({ ok: true, placeholder: true })
+    return deferTurnResults(actions, results => recorded.push({
+      turn: req.turn, entries: actions.map((a, i) => toTurnEntry(`c${i}`, a.tool, {}, results[i] ?? placeholder)),
+    }))
+  }
+  const quarantined = JSON.stringify({ ok: false, tool: 'http_send', errorCode: 'BROKER_CIRCUIT_OPEN', message: 'Host quarantined' })
+  await runMultiLensHunters({
+    routes: ROUTES, principals: PRINCIPALS, allowedOrigins: [ORIGIN], lenses: ['authz_tenancy_sessions'], turnDriver: recorder,
+    executeSourceTool: async () => JSON.stringify({ ok: true, content: 'export {}' }), sourceToolNames: ['read_source'],
+    executeLiveTool: async (_sid, action) => (action.tool as string) === 'http_send' ? quarantined : JSON.stringify({ verified: false }),
+    liveToolNames: LIVE_OFFERED,
+  })
+  const all = recorded.flatMap(r => r.entries)
+  assert.ok(recorded.length >= 3, 'every served hunter turn is durably recorded')
+  assert.ok(!all.some(e => e.result.includes('placeholder')), 'no executed or refused call keeps a placeholder result')
+  const send = all.find(e => e.tool === 'http_send')!
+  assert.equal(send.isError, true, 'the quarantined-host probe is recorded as a tool error')
+  assert.match(send.result, /BROKER_CIRCUIT_OPEN/)
+  assert.match(all.find(e => e.tool === 'read_source')!.result, /export \{\}/, 'source tool results are the executed ones')
+})
+
+test('durable transcript: a hunter turn stopped before execution still settles (NOT_EXECUTED / TOOL_NOT_OFFERED errors)', async () => {
+  const recorded: ReturnType<typeof toTurnEntry>[][] = []
+  let stop = false
+  await runMultiLensHunters({
+    routes: ROUTES, principals: PRINCIPALS, allowedOrigins: [ORIGIN], lenses: ['authz_tenancy_sessions'],
+    shouldStop: () => (stop ? 'cancelled' : null),
+    turnDriver: async req => {
+      const actions = [act({ tool: 'http_send', origin: ORIGIN, method: 'GET', path: '/api/users' }), act({ tool: 'not_a_tool' })]
+      stop = true // the run is cancelled while the turn is in flight
+      const record = (results: readonly (string | undefined)[]): void => {
+        recorded.push(actions.map((a, i) => toTurnEntry(`c${i}`, a.tool, {}, results[i] ?? '{"ok":true}')))
+      }
+      return deferTurnResults(actions, record)
+    },
+    executeLiveTool: async () => { throw new Error('must not execute after stop') }, liveToolNames: LIVE_OFFERED,
+  })
+  assert.equal(recorded.length, 1, 'the stopped turn is still durably recorded')
+  const codes = recorded[0]!.map(e => [e.tool, e.isError, (JSON.parse(e.result) as { errorCode: string }).errorCode])
+  assert.deepEqual(codes, [['http_send', true, 'NOT_EXECUTED'], ['not_a_tool', true, 'TOOL_NOT_OFFERED']])
 })

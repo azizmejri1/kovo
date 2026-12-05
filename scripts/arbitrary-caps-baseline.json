@@ -44,7 +44,6 @@
     "src/server/discovery/audit/orm-adapters/polyglot-ruby-go-java.ts": { "ARBITRARY-SLICE": 2, "WORDLIST-REGEX": 1 },
     "src/server/discovery/audit/orm-adapters/python-django-sqla.ts": { "ARBITRARY-SLICE": 5 },
     "src/server/discovery/audit/orm-adapters/ts-prisma-typeorm.ts": { "ARBITRARY-SLICE": 6 },
-    "src/server/discovery/audit/parallel-static-auditor.ts": { "ARBITRARY-SLICE": 4, "WORDLIST-REGEX": 7 },
     "src/server/discovery/audit/policy-callee-guards.ts": { "COUNT-CAP-CONST": 1, "WORDLIST-REGEX": 3 },
     "src/server/discovery/audit/policy-model-extractor.ts": { "ARBITRARY-SLICE": 1, "WORDLIST-REGEX": 22 },
     "src/server/discovery/audit/semantic-audit.ts": { "ARBITRARY-SLICE": 11, "COUNT-CAP-CONST": 7, "WORDLIST-REGEX": 11 },

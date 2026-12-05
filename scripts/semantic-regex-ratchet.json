@@ -26,7 +26,6 @@
     "discovery/audit/data-access-obligations.ts": {"NO-SEMANTIC-WORDLIST-MATCHER": 2},
     "discovery/audit/guard-body-liveness.ts": {"NO-SEMANTIC-REGEX": 3},
     "discovery/audit/orm-adapters/php-laravel-eloquent.ts": {"NO-SEMANTIC-REGEX": 1},
-    "discovery/audit/parallel-static-auditor.ts": {"NO-SEMANTIC-REGEX": 6, "NO-SEMANTIC-WORDLIST-MATCHER": 2},
     "discovery/audit/policy-callee-guards.ts": {"NO-SEMANTIC-REGEX": 6},
     "discovery/audit/policy-model-extractor.ts": {"NO-SEMANTIC-REGEX": 27, "NO-SEMANTIC-WORDLIST-MATCHER": 4},
     "discovery/audit/semantic-audit.ts": {"NO-SEMANTIC-REGEX": 7, "NO-SEMANTIC-WORDLIST-MATCHER": 1},

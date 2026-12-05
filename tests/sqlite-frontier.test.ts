@@ -1,22 +1,18 @@
 /**
  * C7 Unified Frontier: SQLite-backed `LeadMarket` (zero eviction, byte-bounded hot window spill, stratified structural
- * priority, crash-safe reopen) and lossless static-audit producers (every guard rank, every mapped route).
+ * priority, crash-safe reopen).
  */
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { describe, test } from 'node:test'
 
 import {
-  runStaticAuditPipeline, type StaticAuditLlmRequest, type StaticAuditSourceRoute,
-} from '../src/server/discovery/audit/parallel-static-auditor.ts'
-import {
   blastRadiusFactor, frontierClassSig, FrontierStore, MemoryFrontier, stratificationFactor,
 } from '../src/server/storage/repos/frontier-store.ts'
 import { LeadMarket, type ExecutableLeadInput } from '../src/server/engine/lead-market.ts'
-import type { GridPrincipal } from '../src/server/engine/proxy-grid.ts'
 
 const ORIGINS = ['http://127.0.0.1:47101', 'http://127.0.0.1:47102'] as const
 const GUARD_SIGS = ['g-session', 'g-session+role'] as const
@@ -144,86 +140,5 @@ describe('C7 SQLite unified frontier (LeadMarket promoted)', () => {
     const order = (m: LeadMarket): string[] => Array.from({ length: 64 }, () => m.popNext()!.id)
     assert.deepEqual(order(sql), order(mem), 'one ordering contract across backings (deterministic for $0 cassette playback)')
     assert.ok(new MemoryFrontier().stats().dropped === 0)
-  }))
-})
-
-// ---- Lossless static-audit producer -----------------------------------------------------------------------------------
-
-const GUARD_COUNT = 16, ROUTE_COUNT = 20, SHARED_GUARD_ROUTES = 10
-
-/** Synthetic repo: 16 vacuous guard classes (one shared by 10 routes) and 20 route handlers. */
-function guardRepo(dir: string): StaticAuditSourceRoute[] {
-  const write = (rel: string, body: string): void => { mkdirSync(join(dir, rel, '..'), { recursive: true }); writeFileSync(join(dir, rel), body) }
-  for (let g = 0; g < GUARD_COUNT; g += 1) {
-    const name = g === 0 ? 'SharedAccessGuard' : `Area${String(g).padStart(2, '0')}AccessGuard`
-    write(`apps/server/src/guards/area-${String(g).padStart(2, '0')}.guard.ts`, `export class ${name} {\n  canActivate(ctx) {\n    return true\n  }\n}\n`)
-  }
-  const routes: StaticAuditSourceRoute[] = []
-  for (let r = 0; r < ROUTE_COUNT; r += 1) {
-    const file = `apps/server/src/routes/r${String(r).padStart(2, '0')}.ts`
-    write(file, `export async function handler${r}(req, res) {\n  const row = await db.item.update({ where: { id: req.params.id }, data: req.body })\n  return res.json(row)\n}\n`)
-    routes.push({ id: `op_${r}`, method: 'PATCH', path: `/api/items${String(r).padStart(2, '0')}/:id`, file, line: 1, guards: r < SHARED_GUARD_ROUTES ? [{ name: 'SharedAccessGuard' }] : [] })
-  }
-  return routes
-}
-
-/** Deterministic reviewer: every guard body is vacuous and every route handler lacks an ownership predicate. */
-function flagEverything(req: StaticAuditLlmRequest): string {
-  const anomalies: Array<Record<string, unknown>> = []
-  for (const block of req.user.split('### ').slice(1)) {
-    const guard = /^ref=(g\d+) file=\S+ symbols=\[([A-Za-z0-9]+)/.exec(block), route = /^ref=(r\d+) /.exec(block)
-    const firstLine = Number(/\n(\d+)\| /.exec(block)?.[1] ?? 0)
-    if (guard) anomalies.push({ ref: guard[1], symbol: guard[2], defect: 'vacuous', vulnClass: 'bfla', confidence: 'high', citedLine: firstLine, reason: 'guard always allows' })
-    else if (route) anomalies.push({ ref: route[1], vulnClass: 'bola', confidence: 'high', citedLine: firstLine, reason: 'no ownership predicate' })
-  }
-  return JSON.stringify({ anomalies })
-}
-
-describe('C7 lossless ParallelStaticAuditor producer', () => {
-  test('emits guard rank #15, route #8 of a shared defective guard, and route anomaly #15 without truncation; all reach the frontier', withTempDir(async dir => {
-    const sourceRoutes = guardRepo(dir)
-    const out = await runStaticAuditPipeline({ repoDir: dir, liveRoutes: [], llmCall: async req => flagEverything(req), loadProgramRoutes: async () => sourceRoutes })
-    assert.equal(out.status, 'completed')
-    const result = out.result!
-    assert.equal(result.guardLeads.length, GUARD_COUNT, 'every defective guard is a lead (no Top-10 cut)')
-    assert.equal(result.anomalies.length, ROUTE_COUNT, 'every validated route anomaly is kept')
-    const shared = result.guardLeads[0]!
-    assert.equal(shared.symbol, 'SharedAccessGuard', 'guard fan-in breaks score ties: the shared guard ranks #1')
-    assert.equal(shared.mappedRoutes.length, SHARED_GUARD_ROUTES, 'every mapped route of the shared guard (no 3-route cut)')
-
-    const guardHyps = out.hypotheses.filter(h => h.id.startsWith('static_guard_'))
-    const rank15 = guardHyps.find(h => h.id.startsWith('static_guard_15_'))
-    assert.ok(rank15, 'guard lead rank #15 is emitted')
-    assert.equal(rank15.file, result.guardLeads[14]!.file)
-    const sharedRoute8 = guardHyps.find(h => h.id.startsWith('static_guard_1_8_'))
-    assert.ok(sharedRoute8, 'route #8 of the shared defective guard is emitted')
-    assert.equal(sharedRoute8.pathTemplate, shared.mappedRoutes[7]!.path)
-    assert.equal(guardHyps.length, SHARED_GUARD_ROUTES + (GUARD_COUNT - 1), 'one hypothesis per (guard, mapped route), unmapped guards keep a file:line lead')
-    assert.ok(out.hypotheses.some(h => h.id.startsWith('static_audit_15_')), 'route anomaly rank #15 is emitted')
-
-    // Every hypothesis reaches the frontier: no capacity, no eviction.
-    const principals: GridPrincipal[] = [{ id: 'member_a', tenantId: 't1', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: true }]
-    const market = new LeadMarket()
-    const seeded = market.seedFromDiscovery({ routes: [], principals, codeAuditHypotheses: out.hypotheses })
-    const routeHyps = out.hypotheses.filter(h => h.pathTemplate)
-    const uniqueKeys = new Set(routeHyps.map(h => `${h.method} ${h.pathTemplate}|${h.category}`))
-    assert.equal(seeded.seededFromSource, uniqueKeys.size)
-    assert.equal(market.size(), uniqueKeys.size)
-    assert.equal(market.listObservations().length, out.hypotheses.length - routeHyps.length, 'unmapped guard leads are retained as observations')
-  }))
-
-  test('the run stop rule (SpendController shouldStop) governs dispatch and emits structured truncation telemetry', withTempDir(async dir => {
-    const sourceRoutes = guardRepo(dir)
-    let calls = 0
-    const events: Array<{ kind: string; detail: Record<string, unknown> }> = []
-    const out = await runStaticAuditPipeline({
-      repoDir: dir, liveRoutes: [], loadProgramRoutes: async () => sourceRoutes,
-      llmCall: async req => { calls += 1; return flagEverything(req) }, shouldStop: () => (calls >= 1 ? 'budget_exhausted' : null),
-      onEvent: (kind, _m, detail) => events.push({ kind, detail }),
-    })
-    assert.equal(out.status, 'truncated')
-    assert.equal(calls, 1)
-    const trunc = events.find(e => e.kind === 'v11.static_auditor.truncated')
-    assert.ok(trunc && trunc.detail.stopReason === 'budget_exhausted' && Number(trunc.detail.batchesUnreached) > 0)
   }))
 })

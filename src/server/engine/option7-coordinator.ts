@@ -5,7 +5,7 @@ import { analyzeRepoAuthXRay, renderAuthXRayBrief, type AuthXRayReport } from '.
 import { buildBrowserDiscoverySessionOptions, createProxyWiredBrowserSession, type BrowserAuthCookie, type BrowserCaptureSnapshot } from './browser-proxy-bridge.ts'
 import { isPolicyOnlySummary, V9_MAX_POLICY_ONLY_TURN_CREDIT, V9BrokerPolicyRejection } from './broker-policy.ts'
 import type { DataAccessObligation, GraphqlSdlOperation } from '../discovery/audit/data-access-obligations.ts'
-import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'; import { runStaticAuditPipeline, staticAuditTextOf } from '../discovery/audit/parallel-static-auditor.ts'
+import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
 import type { MatrixSweepResult } from './matrix-sweep.ts'
 import { resolveMatrixSweepActors, runOption7MatrixSweepPipeline } from './matrix-sweep-confirm.ts'
 import { renderOriginRouteDirectory, type ExecutableLead, type ExecutableLeadInput, type LeadMarketSnapshot } from './lead-market.ts'
@@ -19,7 +19,7 @@ import { CausalChainAutoCompiler, type BrokerExchangeRecord, type CapabilityNode
 import type { NamedSecret } from '../redact.ts'
 import { ContextForkManager, type ContextMessage } from './context-fork.ts'
 import { compactBranchDeltaMessages } from './branch-compaction.ts'
-import { assistantOutputOf, createTurnEmitter, failedTurnEntry, toTurnEntry, type Option7TurnEntry, type Option7TurnRecord } from './live-transcript-writer.ts'
+import { assistantOutputOf, createTurnEmitter, deferTurnResults, failedTurnEntry, notOfferedResult, toTurnEntry, type HostTurnOwner, type Option7TurnEntry, type Option7TurnRecord } from './live-transcript-writer.ts'
 import { EvidenceBus, type EvidenceBusStats } from './evidence-bus.ts'
 import { NegativeKnowledgeCache, normalizePathTemplate } from './negative-knowledge.ts'
 import { createBranchSecondPersonaTracker } from './idor-prompt-helpers.ts'
@@ -99,6 +99,7 @@ export interface Option7FactRecord {
 export interface Option7TurnRequest {
   readonly asset: CrownJewelAsset; readonly branchId: string; readonly turn: number
   readonly messages: readonly ContextMessage[]; readonly toolNames: readonly string[]; readonly role?: 'tactical' | 'reasoning'; /** Stage-scoped abort (e.g. Stage 0.5 wall-clock cap): drivers cancel the in-flight call and resolve `[]`. */ readonly signal?: AbortSignal
+  /** The caller executes the returned actions and settles their real results (`settleTurnResults`). */ readonly settlesResults?: boolean
 }
 export type Option7TurnDriver = (request: Option7TurnRequest) => Promise<readonly InvestigatorAction[]>
 export interface Option7VerifyRequest { readonly draft: CompiledReplayDraft; readonly asset: CrownJewelAsset; readonly invariant: SecurityInvariant; readonly replay: Option7HttpTransport }
@@ -173,8 +174,6 @@ const ORACLE_TOOL_NAMES: readonly string[] = ['mint_canary', 'check_canary', 'br
 const WHITEBOX_TOOL_NAMES: readonly string[] = [...BASE_TOOL_NAMES, 'read_source', 'grep_source'], REPO_BASH_TOOL_NAMES: readonly string[] = [...WHITEBOX_TOOL_NAMES, 'repo_bash']
 const DEFAULT_ASSET_CONCURRENCY = 4, MAX_TRACE_BYTES = 16 * 1024, DELTA_COMPACT_THRESHOLD = 48 // 48 deltas (~24 turns) before folding: 16 caused source-read amnesia within ~4 reads
 const WAVE2_RETIRED_REASON = 'retired: Lead Market closed loop owns continuation', WORLD_STATE_HEADER = '## Persona World State', EMPTY_TURN_NOTE = { text: '[host] model turn returned no tool calls.' }
-/** Tools outside a host-handled (lead-market / world-seeder) turn's offered vocabulary are never executed; the durable transcript must say so, never a fabricated success. */
-const notOfferedResult = (tool: string, handledBy: HostTurnOwner): string => JSON.stringify({ ok: false, error: 'TOOL_NOT_OFFERED', handledBy, detail: `${tool.slice(0, 64)} is not offered on this ${handledBy.replace('_', '-')} turn; it was ignored and not executed` }); type HostTurnOwner = 'lead_market' | 'world_seeder' | 'static_auditor'
 /** Per-asset live activity; `origins` = canonical HTTP origins any of the asset's branches recorded an exchange on (origin-coverage frontier). */
 type AssetActivity = { sourceBudget: SourceCallBudgetState; mutations: number; verifyCalls: number; nudged: boolean; verifyRejects: string[]; missingFacts: string[]; origins: Set<string> }
 const canonicalOrigin = (raw: unknown): string | null => { if (typeof raw !== 'string') return null; try { const o = new URL(raw.trim()).origin.toLowerCase(); return o.startsWith('http://') || o.startsWith('https://') ? o : null } catch { return null } }
@@ -253,7 +252,7 @@ class Option7Engine implements Option7ToolContext {
     try {
       this.startedAtMs = this.now()
       this.seedGrid()
-      this.authXRayState = this.runAuthXRay(); const staticAudit = this.runStaticAudit() // B1: overlaps browser discovery / World Builder / matrix sweep
+      this.authXRayState = this.runAuthXRay()
       const browserSnapshot = await this.runBrowserDiscovery()
       this.browserEndpointCount = browserSnapshot?.endpoints.length ?? 0
       const browserRoutes: GridRoute[] = (browserSnapshot?.endpoints ?? []).map(ep => ({
@@ -268,7 +267,7 @@ class Option7Engine implements Option7ToolContext {
         ...(this.deps.signal ? { signal: this.deps.signal } : {}), laneB: () => this.runWorldBuilder().then(() => this.worldResult),
         readiness: { origins: this.allowedOrigins.length, principals: this.deps.principals.length, seedOps: this.liveRoutes.length },
       })
-      const matrixLeads = await this.runMatrixSweep(); await staticAudit // Top-10 static-audit leads land in codeAuditHypotheses before triage + Lead Market seeding (Turn 1)
+      const matrixLeads = await this.runMatrixSweep()
       const triage = triageCrownJewelAssetsDetailed({
         routes: this.deps.routes, authXRay: this.authXRayState.report, browserSnapshot,
         ...(this.deps.codeAuditHypotheses?.length ? { codeAuditHypotheses: this.deps.codeAuditHypotheses } : {}),
@@ -736,16 +735,16 @@ class Option7Engine implements Option7ToolContext {
   /** Lead-market hunter / specialist / proof-synthesizer and Stage 0.5 Flash world-seeder LLM turns count in `turnsExecuted` and reach `onTurn`, so turnsUsed > 0 => durable transcript turns > 0. */
   private recordedLeadMarketDriver(driver: Option7TurnDriver, handledBy: HostTurnOwner = 'lead_market'): Option7TurnDriver {
     return async req => {
-      const actions = await this.durableTurn({ assetId: req.asset.assetId, branchId: req.branchId, turn: req.turn }, () => driver({ ...req, messages: handledBy === 'static_auditor' ? req.messages : this.withLiveWorldState(req.messages, 'user', req.branchId, req.asset) })), turnsExecuted = ++this.counts.turnsExecuted + this.failedTurns, entries = actions.map(a => { const { tool, callId, ...args } = a as { tool: string; callId?: string } & Record<string, unknown>; return toTurnEntry(callId ?? `call_${++this.callSeq}`, tool, args, req.toolNames.includes(tool) ? JSON.stringify({ ok: true, handledBy }) : notOfferedResult(tool, handledBy)) })
-      this.emitTurn({ assetId: req.asset.assetId, branchId: req.branchId, turn: req.turn, turnsExecuted, entries }, assistantOutputOf(actions) ?? EMPTY_TURN_NOTE); return actions
+      const at = { assetId: req.asset.assetId, branchId: req.branchId, turn: req.turn }, handled = JSON.stringify({ ok: true, handledBy })
+      const messages = this.withLiveWorldState(req.messages, 'user', req.branchId, req.asset)
+      const actions = await this.durableTurn(at, () => driver({ ...req, messages })), n = ++this.counts.turnsExecuted + this.failedTurns
+      const emit = (rs: readonly (string | undefined)[]): void => this.emitTurn({ ...at, turnsExecuted: n, entries: actions.map((a, i) => {
+        const { tool, callId, ...args } = a as { tool: string; callId?: string } & Record<string, unknown>
+        const result = rs[i] ?? (req.toolNames.includes(tool) ? handled : notOfferedResult(tool, handledBy))
+        return toTurnEntry(callId ?? `call_${++this.callSeq}`, tool, args, result)
+      }) }, assistantOutputOf(actions) ?? EMPTY_TURN_NOTE)
+      return req.settlesResults && actions.length > 0 ? deferTurnResults(actions, emit) : (emit([]), actions) // executors settle results
     }
-  }
-  /** B1 (unconditional; skips without source): parallel map-reduce static audit — Stage A guard / authz-helper bodies first, then every AST route (Program Graph `#gql:` / tRPC / Next.js / REST handlers + Auth X-Ray, live-matched first; never gated on Auth X-Ray finding routes). White-box + LLM only (`--no-llm` never runs this engine, `--seed-surface-only` settles hunter-prefixed turns without an LLM call); guard leads (priority 99) then Top-10 route leads are prepended as Turn-1 hypotheses; emits `v9.option7.parallel_static_audit`. Never throws. */
-  private async runStaticAudit(): Promise<void> {
-    // live routes = seeded `deps.routes` (browser routes carry no source and land later; reading them here would be order-dependent)
-    const base = this.deps.turnDriver ?? ((req: Option7TurnRequest) => this.modelTurn(systemOf(req.messages), req.messages)), driver = this.recordedLeadMarketDriver(req => base({ ...req, toolNames: [] }), 'static_auditor'), asset = buildHunterAsset('static_auditor', 'Parallel static guard-anomaly audit', { allowedOrigins: this.allowedOrigins, routes: [], principals: [] }) // toolNames [] => one-shot text turn per batch (own session key); recorded as `complete`
-    try { const out = await runStaticAuditPipeline({ repoDir: this.hasSourceTools ? this.deps.repoDir! : null, liveRoutes: this.deps.routes, authXRayRoutes: this.authXRayState.report?.routes ?? null, llmCall: async c => staticAuditTextOf(await driver({ asset, branchId: `static_audit_b${c.batchIndex + 1}`, turn: c.batchIndex + 1, messages: [{ role: 'system', content: c.system }, { role: 'user', content: c.user }], toolNames: ['complete'], role: 'tactical' })), ...(this.deps.signal ? { signal: this.deps.signal } : {}), ...(this.deps.onEvent ? { onEvent: this.deps.onEvent } : {}) })
-      this.notes.push(out.note); if (out.hypotheses.length > 0) this.deps = { ...this.deps, codeAuditHypotheses: [...out.hypotheses, ...(this.deps.codeAuditHypotheses ?? [])] } } catch (err) { this.notes.push(`static auditor failed closed: ${(err instanceof Error ? err.message : String(err)).slice(0, 160)}`) }
   }
   /** Stage 0.5 World Builder: materialize personas / canary child DAGs / derived credentials from the domain topology (white-box only). */
   private async runWorldBuilder(): Promise<void> {
