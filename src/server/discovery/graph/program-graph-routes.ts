@@ -5,16 +5,41 @@
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
 import { stripNextAppRouterUrlLessPath } from '../../core/url/next-app-route.ts'
 import {
-  ADMIN_GUARD_RE, AUTH_GUARD_RE, EMPTY_STRINGS, MAX_CALL_ARGS_SCAN_BYTES, MAX_MIDDLEWARE_PER_ROUTE,
-  MAX_MIDDLEWARE_PER_ROUTER, MAX_MOUNT_PATH_LENGTH, MAX_RAILS_LINES, MAX_RAW_ROUTES_PER_FILE,
-  MAX_ROUTER_MOUNT_DEPTH, MAX_SCAN_LINE_LENGTH, TENANT_GUARD_RE, decoratorGuards, findMatching,
-  flattenMiddlewareTokens, guardsFromMiddleware, handlerNameFromToken, inputFromSignature, joinPathsBounded,
-  nextBraceOpen, routeParamNames, scanJavaMethodHeaders, splitTopLevel, stringListValue, stringLiteralValue,
+  ADMIN_GUARD_RE,
+  AUTH_GUARD_RE,
+  EMPTY_STRINGS,
+  MAX_CALL_ARGS_SCAN_BYTES,
+  MAX_MIDDLEWARE_PER_ROUTE,
+  MAX_MIDDLEWARE_PER_ROUTER,
+  MAX_MOUNT_PATH_LENGTH,
+  MAX_RAILS_LINES,
+  MAX_RAW_ROUTES_PER_FILE,
+  MAX_ROUTER_MOUNT_DEPTH,
+  MAX_SCAN_LINE_LENGTH,
+  TENANT_GUARD_RE,
+  decoratorGuards,
+  findMatching,
+  flattenMiddlewareTokens,
+  guardsFromMiddleware,
+  handlerNameFromToken,
+  inputFromSignature,
+  joinPathsBounded,
+  nextBraceOpen,
+  routeParamNames,
+  scanJavaMethodHeaders,
+  splitTopLevel,
+  stringListValue,
+  stringLiteralValue,
   valueOrFallback,
 } from './program-graph-helpers.ts'
 import type { Extraction, FileExtractCtx, RouterDef } from './program-graph-types.ts'
 
-export function extractNest(file: string, content: string, out: Extraction, ctx: FileExtractCtx): boolean {
+export function extractNest(
+  file: string,
+  content: string,
+  out: Extraction,
+  ctx: FileExtractCtx,
+): boolean {
   let matchedAnyController = false
   for (const match of content.matchAll(/@Controller[ \t]{0,16}\(([^)]{0,512})\)/g)) {
     matchedAnyController = true
@@ -30,13 +55,19 @@ export function extractNest(file: string, content: string, out: Extraction, ctx:
     const classGuards = decoratorGuards(header)
     const body = content.slice(bodyOpen + 1, bodyClose)
 
-    for (const routeMatch of body.matchAll(/@(Get|Post|Put|Patch|Delete|Options|Head|All)[ \t]{0,16}\(([^)]{0,512})\)/g)) {
+    for (const routeMatch of body.matchAll(
+      /@(Get|Post|Put|Patch|Delete|Options|Head|All)[ \t]{0,16}\(([^)]{0,512})\)/g,
+    )) {
       if (!ctx.routesRemaining() || !ctx.consumeMatchAttempt()) break
       const decoratorStart = bodyOpen + 1 + routeMatch.index
       const routeArgs = splitTopLevel(routeMatch[2], 0, routeMatch[2].length)
       const routePath = stringListValue(routeArgs[0])[0] ?? ''
-      const decoratorRegion = content.slice(decoratorStart, Math.min(content.length, decoratorStart + 700))
-      const handlerMatch = /(?:^|\n)[ \t]{0,64}(?:(?:public|private|protected|static|async|readonly)[ \t]{1,16}){0,6}([A-Za-z_$][\w$]{0,127})[ \t]{0,16}\(/g
+      const decoratorRegion = content.slice(
+        decoratorStart,
+        Math.min(content.length, decoratorStart + 700),
+      )
+      const handlerMatch =
+        /(?:^|\n)[ \t]{0,64}(?:(?:public|private|protected|static|async|readonly)[ \t]{1,16}){0,6}([A-Za-z_$][\w$]{0,127})[ \t]{0,16}\(/g
       let handler = 'anonymous'
       let handlerLine: number | undefined
       let methodDecorators = ''
@@ -53,44 +84,67 @@ export function extractNest(file: string, content: string, out: Extraction, ctx:
       const methodGuards = decoratorGuards(methodDecorators)
       const method = routeMatch[1].toUpperCase() === 'ALL' ? 'ANY' : routeMatch[1].toUpperCase()
       const basePrefix = joinPathsBounded('', classPrefix, out.warnings, file)
-      const fullPath = basePrefix !== null ? joinPathsBounded(basePrefix, routePath, out.warnings, file) : null
+      const fullPath =
+        basePrefix !== null ? joinPathsBounded(basePrefix, routePath, out.warnings, file) : null
       if (fullPath === null) continue
-      const combinedGuards = [...new Set([...classGuards, ...methodGuards])].slice(0, MAX_MIDDLEWARE_PER_ROUTE)
-      if (!ctx.addRoute({
-        framework: 'nestjs', method, path: fullPath, file,
-        line: ctx.lineAt(decoratorStart), handler,
-        ...(handlerLine ? { handlerLine } : {}),
-        middleware: combinedGuards,
-        guards: combinedGuards,
-        input: inputFromSignature(handlerSignature),
-        extraction: 'ast',
-      })) break
+      const combinedGuards = [...new Set([...classGuards, ...methodGuards])].slice(
+        0,
+        MAX_MIDDLEWARE_PER_ROUTE,
+      )
+      if (
+        !ctx.addRoute({
+          framework: 'nestjs',
+          method,
+          path: fullPath,
+          file,
+          line: ctx.lineAt(decoratorStart),
+          handler,
+          ...(handlerLine ? { handlerLine } : {}),
+          middleware: combinedGuards,
+          guards: combinedGuards,
+          input: inputFromSignature(handlerSignature),
+          extraction: 'ast',
+        })
+      )
+        break
     }
   }
   return matchedAnyController
 }
 
-export function extractNext(file: string, content: string, _out: Extraction, ctx: FileExtractCtx): boolean {
+export function extractNext(
+  file: string,
+  content: string,
+  _out: Extraction,
+  ctx: FileExtractCtx,
+): boolean {
   const normalized = file.replaceAll('\\', '/')
-  const appRoute = /(?:^|\/)(?:src\/)?app\/(.+)\/route\.(?:[jt]sx?)$/.exec(normalized), pagesRoute = /(?:^|\/)(?:src\/)?pages\/(api\/.+)\.(?:[jt]sx?)$/.exec(normalized)
+  const appRoute = /(?:^|\/)(?:src\/)?app\/(.+)\/route\.(?:[jt]sx?)$/.exec(normalized),
+    pagesRoute = /(?:^|\/)(?:src\/)?pages\/(api\/.+)\.(?:[jt]sx?)$/.exec(normalized)
   if (!appRoute && !pagesRoute) return false
 
-  const routePath = `/${(appRoute ? stripNextAppRouterUrlLessPath(appRoute[1]) : pagesRoute?.[1] ?? '').replace(/\[\[?\.\.\.([^\]]+)\]\]?/g, ':$1').replace(/\[([^\]]+)\]/g, ':$1')}`
+  const routePath = `/${(appRoute ? stripNextAppRouterUrlLessPath(appRoute[1]) : (pagesRoute?.[1] ?? '')).replace(/\[\[?\.\.\.([^\]]+)\]\]?/g, ':$1').replace(/\[([^\]]+)\]/g, ':$1')}`
   const methods = new Map<string, number>()
   if (appRoute) {
-    for (const match of content.matchAll(/(?<![\w$])export[ \t]{1,16}(?:async[ \t]{1,16})?(?:function|const)[ \t]{1,16}(GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD)\b/g)) {
+    for (const match of content.matchAll(
+      /(?<![\w$])export[ \t]{1,16}(?:async[ \t]{1,16})?(?:function|const)[ \t]{1,16}(GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD)\b/g,
+    )) {
       methods.set(match[1], ctx.lineAt(match.index))
     }
     if (!methods.size) methods.set('ANY', 1)
   } else {
-    for (const match of content.matchAll(/(?<![\w$])req\.method[ \t]{0,16}===?[ \t]{0,16}['"](\w{1,16})['"]/g)) {
+    for (const match of content.matchAll(
+      /(?<![\w$])req\.method[ \t]{0,16}===?[ \t]{0,16}['"](\w{1,16})['"]/g,
+    )) {
       methods.set(match[1].toUpperCase(), ctx.lineAt(match.index))
     }
     if (!methods.size) methods.set('ANY', 1)
   }
   const middleware: string[] = []
   const mwSeen = new Set<string>()
-  for (const match of content.matchAll(/(?<![\w$])with(?:Auth|Admin|User|Role|Permission)[ \t]{0,16}\(/g)) {
+  for (const match of content.matchAll(
+    /(?<![\w$])with(?:Auth|Admin|User|Role|Permission)[ \t]{0,16}\(/g,
+  )) {
     const tok = match[0].replace(/[ \t]*\($/, '')
     if (!mwSeen.has(tok) && middleware.length < MAX_MIDDLEWARE_PER_ROUTE) {
       mwSeen.add(tok)
@@ -99,41 +153,79 @@ export function extractNext(file: string, content: string, _out: Extraction, ctx
   }
   const guards = guardsFromMiddleware(middleware)
   for (const [method, line] of methods) {
-    if (!ctx.addRoute({
-      framework: 'nextjs', method, path: routePath, file, line,
-      handler: appRoute ? method : 'default',
-      middleware, guards,
-      input: valueOrFallback(routePath), extraction: 'ast',
-    })) break
+    if (
+      !ctx.addRoute({
+        framework: 'nextjs',
+        method,
+        path: routePath,
+        file,
+        line,
+        handler: appRoute ? method : 'default',
+        middleware,
+        guards,
+        input: valueOrFallback(routePath),
+        extraction: 'ast',
+      })
+    )
+      break
   }
   return true
 }
 
-export function extractPythonRoutes(file: string, content: string, out: Extraction, ctx: FileExtractCtx): boolean {
+export function extractPythonRoutes(
+  file: string,
+  content: string,
+  out: Extraction,
+  ctx: FileExtractCtx,
+): boolean {
   const hasFastApi = /(?:FastAPI|APIRouter)[ \t]{0,16}\(/.test(content)
   const hasFlask = /(?:Flask|Blueprint)[ \t]{0,16}\(/.test(content)
   if (!hasFastApi && !hasFlask) return false
 
   const routerVars = new Map<string, RouterDef>()
-  const addRouter = (name: string, prefix: string, middleware: string[], framework: 'fastapi' | 'flask') => {
+  const addRouter = (
+    name: string,
+    prefix: string,
+    middleware: string[],
+    framework: 'fastapi' | 'flask',
+  ) => {
     if (routerVars.size >= 256) return
     const key = `${file}#${framework}:${name}`
-    const router: RouterDef = { key, name, file, prefix: prefix.slice(0, MAX_MOUNT_PATH_LENGTH), middleware: middleware.slice(0, MAX_MIDDLEWARE_PER_ROUTER) }
+    const router: RouterDef = {
+      key,
+      name,
+      file,
+      prefix: prefix.slice(0, MAX_MOUNT_PATH_LENGTH),
+      middleware: middleware.slice(0, MAX_MIDDLEWARE_PER_ROUTER),
+    }
     routerVars.set(name, router)
     out.routers.push(router)
   }
 
   if (hasFastApi) {
-    for (const match of content.matchAll(/(?<![\w$])([A-Za-z_]\w{0,63})[ \t]{0,16}=[ \t]{0,16}(?:fastapi[ \t]{0,8}\.[ \t]{0,8})?(?:FastAPI|APIRouter)[ \t]{0,16}\(/g)) {
+    for (const match of content.matchAll(
+      /(?<![\w$])([A-Za-z_]\w{0,63})[ \t]{0,16}=[ \t]{0,16}(?:fastapi[ \t]{0,8}\.[ \t]{0,8})?(?:FastAPI|APIRouter)[ \t]{0,16}\(/g,
+    )) {
       if (!ctx.consumeMatchAttempt()) break
       const open = match.index + match[0].length - 1
       const { args } = ctx.argsAtCall(open, MAX_CALL_ARGS_SCAN_BYTES)
-      const prefix = args.map(a => /prefix[ \t]{0,8}=[ \t]{0,8}(['"])([^'"\r\n]{0,256})\1/.exec(a)?.[2]).find(Boolean) ?? ''
-      const deps = args.map(a => /dependencies[ \t]{0,8}=[ \t]{0,8}\[([^\]]{0,1024})\]/.exec(a)?.[1]).find(Boolean)
-      const middleware = deps ? [...deps.matchAll(/Depends[ \t]{0,8}\([ \t]{0,8}([\w.]{1,64})/g)].map(m => `Depends(${m[1]})`).slice(0, MAX_MIDDLEWARE_PER_ROUTER) : []
+      const prefix =
+        args
+          .map(a => /prefix[ \t]{0,8}=[ \t]{0,8}(['"])([^'"\r\n]{0,256})\1/.exec(a)?.[2])
+          .find(Boolean) ?? ''
+      const deps = args
+        .map(a => /dependencies[ \t]{0,8}=[ \t]{0,8}\[([^\]]{0,1024})\]/.exec(a)?.[1])
+        .find(Boolean)
+      const middleware = deps
+        ? [...deps.matchAll(/Depends[ \t]{0,8}\([ \t]{0,8}([\w.]{1,64})/g)]
+            .map(m => `Depends(${m[1]})`)
+            .slice(0, MAX_MIDDLEWARE_PER_ROUTER)
+        : []
       addRouter(match[1], prefix, middleware, 'fastapi')
     }
-    for (const match of content.matchAll(/@[ \t]{0,16}([A-Za-z_]\w{0,63})[ \t]{0,8}\.[ \t]{0,8}(get|post|put|patch|delete|head|options)[ \t]{0,16}\(/g)) {
+    for (const match of content.matchAll(
+      /@[ \t]{0,16}([A-Za-z_]\w{0,63})[ \t]{0,8}\.[ \t]{0,8}(get|post|put|patch|delete|head|options)[ \t]{0,16}\(/g,
+    )) {
       if (!ctx.routesRemaining()) break
       const router = routerVars.get(match[1])
       if (!router) continue
@@ -142,21 +234,39 @@ export function extractPythonRoutes(file: string, content: string, out: Extracti
       const { args } = ctx.argsAtCall(open, MAX_CALL_ARGS_SCAN_BYTES)
       const routePath = stringListValue(args[0])[0]
       if (routePath === undefined) continue
-      const deps = args.map(a => /dependencies[ \t]{0,8}=[ \t]{0,8}\[([^\]]{0,1024})\]/.exec(a)?.[1]).find(Boolean)
-      const routeMiddleware = deps ? [...deps.matchAll(/Depends[ \t]{0,8}\([ \t]{0,8}([\w.]{1,64})/g)].map(m => `Depends(${m[1]})`).slice(0, MAX_MIDDLEWARE_PER_ROUTE) : EMPTY_STRINGS
+      const deps = args
+        .map(a => /dependencies[ \t]{0,8}=[ \t]{0,8}\[([^\]]{0,1024})\]/.exec(a)?.[1])
+        .find(Boolean)
+      const routeMiddleware = deps
+        ? [...deps.matchAll(/Depends[ \t]{0,8}\([ \t]{0,8}([\w.]{1,64})/g)]
+            .map(m => `Depends(${m[1]})`)
+            .slice(0, MAX_MIDDLEWARE_PER_ROUTE)
+        : EMPTY_STRINGS
       const afterStart = open
-      const defMatch = /(?:async[ \t]{1,16})?def[ \t]{1,16}([A-Za-z_]\w{0,63})[ \t]{0,16}\(/.exec(content.slice(afterStart, afterStart + 1200))
+      const defMatch = /(?:async[ \t]{1,16})?def[ \t]{1,16}([A-Za-z_]\w{0,63})[ \t]{0,16}\(/.exec(
+        content.slice(afterStart, afterStart + 1200),
+      )
       const defOpen = defMatch ? afterStart + (defMatch.index ?? 0) + defMatch[0].length - 1 : -1
-      const signature = defMatch && defOpen >= 0 ? ctx.argsAtCall(defOpen, MAX_CALL_ARGS_SCAN_BYTES).args.join(', ') : ''
-      if (!ctx.addRoute({
-        framework: 'fastapi', method: match[2].toUpperCase(), path: routePath, file,
-        line: ctx.lineAt(match.index), handler: defMatch?.[1] ?? 'anonymous',
-        routerKey: router.key,
-        middleware: routeMiddleware,
-        guards: guardsFromMiddleware(routeMiddleware),
-        input: defMatch ? inputFromSignature(signature) : valueOrFallback(routePath),
-        extraction: 'ast',
-      })) break
+      const signature =
+        defMatch && defOpen >= 0
+          ? ctx.argsAtCall(defOpen, MAX_CALL_ARGS_SCAN_BYTES).args.join(', ')
+          : ''
+      if (
+        !ctx.addRoute({
+          framework: 'fastapi',
+          method: match[2].toUpperCase(),
+          path: routePath,
+          file,
+          line: ctx.lineAt(match.index),
+          handler: defMatch?.[1] ?? 'anonymous',
+          routerKey: router.key,
+          middleware: routeMiddleware,
+          guards: guardsFromMiddleware(routeMiddleware),
+          input: defMatch ? inputFromSignature(signature) : valueOrFallback(routePath),
+          extraction: 'ast',
+        })
+      )
+        break
     }
     for (const match of content.matchAll(/(?<![\w$])include_router[ \t]{0,16}\(/g)) {
       if (!ctx.consumeMatchAttempt()) break
@@ -164,27 +274,48 @@ export function extractPythonRoutes(file: string, content: string, out: Extracti
       const { args } = ctx.argsAtCall(open, MAX_CALL_ARGS_SCAN_BYTES)
       const childToken = args[0]?.trim() ?? ''
       const childName = childToken.split('.').pop() ?? childToken
-      const prefix = args.map(a => /prefix[ \t]{0,8}=[ \t]{0,8}(['"])([^'"\r\n]{0,256})\1/.exec(a)?.[2]).find(Boolean) ?? ''
-      const parent = routerVars.get('app') ?? routerVars.get('application') ?? [...routerVars.values()].find(r => r.name === 'app')
-      if (!ctx.addMount({
-        ...(parent ? { parentKey: parent.key } : {}),
-        parentFile: file, parentName: parent?.name ?? 'app',
-        ...(routerVars.get(childName) ? { childKey: routerVars.get(childName)!.key } : {}),
-        childName, childFile: file, prefix, middleware: EMPTY_STRINGS,
-        file, line: ctx.lineAt(match.index),
-      })) break
+      const prefix =
+        args
+          .map(a => /prefix[ \t]{0,8}=[ \t]{0,8}(['"])([^'"\r\n]{0,256})\1/.exec(a)?.[2])
+          .find(Boolean) ?? ''
+      const parent =
+        routerVars.get('app') ??
+        routerVars.get('application') ??
+        [...routerVars.values()].find(r => r.name === 'app')
+      if (
+        !ctx.addMount({
+          ...(parent ? { parentKey: parent.key } : {}),
+          parentFile: file,
+          parentName: parent?.name ?? 'app',
+          ...(routerVars.get(childName) ? { childKey: routerVars.get(childName)!.key } : {}),
+          childName,
+          childFile: file,
+          prefix,
+          middleware: EMPTY_STRINGS,
+          file,
+          line: ctx.lineAt(match.index),
+        })
+      )
+        break
     }
   }
 
   if (hasFlask) {
-    for (const match of content.matchAll(/(?<![\w$])([A-Za-z_]\w{0,63})[ \t]{0,16}=[ \t]{0,16}(?:flask[ \t]{0,8}\.[ \t]{0,8})?(?:Flask|Blueprint)[ \t]{0,16}\(/g)) {
+    for (const match of content.matchAll(
+      /(?<![\w$])([A-Za-z_]\w{0,63})[ \t]{0,16}=[ \t]{0,16}(?:flask[ \t]{0,8}\.[ \t]{0,8})?(?:Flask|Blueprint)[ \t]{0,16}\(/g,
+    )) {
       if (!ctx.consumeMatchAttempt()) break
       const open = match.index + match[0].length - 1
       const { args } = ctx.argsAtCall(open, MAX_CALL_ARGS_SCAN_BYTES)
-      const prefix = args.map(a => /url_prefix[ \t]{0,8}=[ \t]{0,8}(['"])([^'"\r\n]{0,256})\1/.exec(a)?.[2]).find(Boolean) ?? ''
+      const prefix =
+        args
+          .map(a => /url_prefix[ \t]{0,8}=[ \t]{0,8}(['"])([^'"\r\n]{0,256})\1/.exec(a)?.[2])
+          .find(Boolean) ?? ''
       addRouter(match[1], prefix, [], 'flask')
     }
-    for (const match of content.matchAll(/@[ \t]{0,16}([A-Za-z_]\w{0,63})[ \t]{0,8}\.[ \t]{0,8}(get|post|put|patch|delete|head|options|route)[ \t]{0,16}\(/g)) {
+    for (const match of content.matchAll(
+      /@[ \t]{0,16}([A-Za-z_]\w{0,63})[ \t]{0,8}\.[ \t]{0,8}(get|post|put|patch|delete|head|options|route)[ \t]{0,16}\(/g,
+    )) {
       if (!ctx.routesRemaining()) break
       const router = routerVars.get(match[1])
       if (!router) continue
@@ -193,21 +324,40 @@ export function extractPythonRoutes(file: string, content: string, out: Extracti
       const { args } = ctx.argsAtCall(open, MAX_CALL_ARGS_SCAN_BYTES)
       const routePath = stringListValue(args[0])[0]
       if (routePath === undefined) continue
-      const methodsArg = args.map(a => /methods[ \t]{0,8}=[ \t]{0,8}\[([^\]]{0,256})\]/.exec(a)?.[1]).find(Boolean)
-      const methods = methodsArg ? stringListValue(`[${methodsArg}]`).map(m => m.toUpperCase()).slice(0, 12) : [match[2].toUpperCase()]
-      const defMatch = /(?:async[ \t]{1,16})?def[ \t]{1,16}([A-Za-z_]\w{0,63})[ \t]{0,16}\(/.exec(content.slice(open, open + 800))
+      const methodsArg = args
+        .map(a => /methods[ \t]{0,8}=[ \t]{0,8}\[([^\]]{0,256})\]/.exec(a)?.[1])
+        .find(Boolean)
+      const methods = methodsArg
+        ? stringListValue(`[${methodsArg}]`)
+            .map(m => m.toUpperCase())
+            .slice(0, 12)
+        : [match[2].toUpperCase()]
+      const defMatch = /(?:async[ \t]{1,16})?def[ \t]{1,16}([A-Za-z_]\w{0,63})[ \t]{0,16}\(/.exec(
+        content.slice(open, open + 800),
+      )
       const defOpen = defMatch ? open + (defMatch.index ?? 0) + defMatch[0].length - 1 : -1
-      const signature = defMatch && defOpen >= 0 ? ctx.argsAtCall(defOpen, MAX_CALL_ARGS_SCAN_BYTES).args.join(', ') : ''
+      const signature =
+        defMatch && defOpen >= 0
+          ? ctx.argsAtCall(defOpen, MAX_CALL_ARGS_SCAN_BYTES).args.join(', ')
+          : ''
       const line = ctx.lineAt(match.index)
       for (const method of methods) {
-        if (!ctx.addRoute({
-          framework: 'flask', method: method === 'ROUTE' ? 'ANY' : method, path: routePath, file,
-          line, handler: defMatch?.[1] ?? 'anonymous',
-          routerKey: router.key, middleware: EMPTY_STRINGS,
-          guards: EMPTY_STRINGS,
-          input: defMatch ? inputFromSignature(signature) : valueOrFallback(routePath),
-          extraction: 'ast',
-        })) break
+        if (
+          !ctx.addRoute({
+            framework: 'flask',
+            method: method === 'ROUTE' ? 'ANY' : method,
+            path: routePath,
+            file,
+            line,
+            handler: defMatch?.[1] ?? 'anonymous',
+            routerKey: router.key,
+            middleware: EMPTY_STRINGS,
+            guards: EMPTY_STRINGS,
+            input: defMatch ? inputFromSignature(signature) : valueOrFallback(routePath),
+            extraction: 'ast',
+          })
+        )
+          break
       }
     }
     for (const match of content.matchAll(/(?<![\w$])register_blueprint[ \t]{0,16}\(/g)) {
@@ -215,21 +365,37 @@ export function extractPythonRoutes(file: string, content: string, out: Extracti
       const open = match.index + match[0].length - 1
       const { args } = ctx.argsAtCall(open, MAX_CALL_ARGS_SCAN_BYTES)
       const childName = (args[0] ?? '').trim().split('.').pop() ?? ''
-      const prefix = args.map(a => /url_prefix[ \t]{0,8}=[ \t]{0,8}(['"])([^'"\r\n]{0,256})\1/.exec(a)?.[2]).find(Boolean) ?? ''
+      const prefix =
+        args
+          .map(a => /url_prefix[ \t]{0,8}=[ \t]{0,8}(['"])([^'"\r\n]{0,256})\1/.exec(a)?.[2])
+          .find(Boolean) ?? ''
       const parent = [...routerVars.values()].find(r => r.name === 'app')
-      if (!ctx.addMount({
-        ...(parent ? { parentKey: parent.key } : {}),
-        parentFile: file, parentName: parent?.name ?? 'app',
-        ...(routerVars.get(childName) ? { childKey: routerVars.get(childName)!.key } : {}),
-        childName, childFile: file, prefix, middleware: EMPTY_STRINGS,
-        file, line: ctx.lineAt(match.index),
-      })) break
+      if (
+        !ctx.addMount({
+          ...(parent ? { parentKey: parent.key } : {}),
+          parentFile: file,
+          parentName: parent?.name ?? 'app',
+          ...(routerVars.get(childName) ? { childKey: routerVars.get(childName)!.key } : {}),
+          childName,
+          childFile: file,
+          prefix,
+          middleware: EMPTY_STRINGS,
+          file,
+          line: ctx.lineAt(match.index),
+        })
+      )
+        break
     }
   }
   return true
 }
 
-export function extractDjango(file: string, content: string, out: Extraction, ctx: FileExtractCtx): boolean {
+export function extractDjango(
+  file: string,
+  content: string,
+  out: Extraction,
+  ctx: FileExtractCtx,
+): boolean {
   if (!/(?<![\w$])urlpatterns[ \t]{0,16}=/.test(content)) return false
   const moduleName = file.replaceAll('\\', '/').replace(/\.py$/, '').replaceAll('/', '.')
   const moduleKey = `${file}#django:${moduleName}`
@@ -258,7 +424,11 @@ export function extractDjango(file: string, content: string, out: Extraction, ct
         const dm = /^@(\w{1,64})[ \t]{0,8}(?:\(([^)]{0,160})\))?/.exec(dec)
         if (!dm) continue
         const label = `${dm[1]}(${dm[2] ?? ''})`
-        if (AUTH_GUARD_RE.test(label) || ADMIN_GUARD_RE.test(label) || TENANT_GUARD_RE.test(label)) {
+        if (
+          AUTH_GUARD_RE.test(label) ||
+          ADMIN_GUARD_RE.test(label) ||
+          TENANT_GUARD_RE.test(label)
+        ) {
           guards.push(label)
         }
       }
@@ -275,52 +445,99 @@ export function extractDjango(file: string, content: string, out: Extraction, ct
     if (routePath === null) continue
     const viewToken = args[1] ?? ''
     const line = ctx.lineAt(match.index)
-    const includeMatch = /(?<![\w$])include[ \t]{0,8}\([ \t]{0,8}['"]([^'"\r\n]{1,256})['"]/.exec(viewToken)
+    const includeMatch = /(?<![\w$])include[ \t]{0,8}\([ \t]{0,8}['"]([^'"\r\n]{1,256})['"]/.exec(
+      viewToken,
+    )
     if (includeMatch) {
       const target = includeMatch[1]
-      if (!ctx.addMount({
-        parentKey: moduleKey, parentFile: file, parentName: moduleName,
-        childName: target,
-        childFile: target.includes('.') ? `${target.replaceAll('.', '/')}.py` : `${target.replace(/\/$/, '')}/urls.py`,
-        prefix: routePath.slice(0, MAX_MOUNT_PATH_LENGTH), middleware: EMPTY_STRINGS, file, line,
-      })) break
+      if (
+        !ctx.addMount({
+          parentKey: moduleKey,
+          parentFile: file,
+          parentName: moduleName,
+          childName: target,
+          childFile: target.includes('.')
+            ? `${target.replaceAll('.', '/')}.py`
+            : `${target.replace(/\/$/, '')}/urls.py`,
+          prefix: routePath.slice(0, MAX_MOUNT_PATH_LENGTH),
+          middleware: EMPTY_STRINGS,
+          file,
+          line,
+        })
+      )
+        break
       continue
     }
-    const viewName = handlerNameFromToken(viewToken.replace(/\.as_view[ \t]{0,8}\([^)]{0,128}\)/, ''))
+    const viewName = handlerNameFromToken(
+      viewToken.replace(/\.as_view[ \t]{0,8}\([^)]{0,128}\)/, ''),
+    )
     const guards = viewGuards.get(viewName) ?? EMPTY_STRINGS
     const methods = [...viewToken.matchAll(/['"](GET|POST|PUT|PATCH|DELETE)['"]/g)].map(m => m[1])
     const djangoPath = routePath
       .slice(0, MAX_MOUNT_PATH_LENGTH)
       .replace(/<(?:\w{1,32}:)?(\w{1,64})>/g, ':$1')
       .replace(/\(\?P<(\w{1,64})>[^)]{1,128}\)/g, ':$1')
-    if (!ctx.addRoute({
-      framework: 'django', method: methods[0] ?? 'ANY', path: djangoPath, file, line,
-      handler: viewName, routerKey: moduleKey, middleware: EMPTY_STRINGS, guards,
-      input: valueOrFallback(djangoPath), extraction: 'ast',
-    })) break
+    if (
+      !ctx.addRoute({
+        framework: 'django',
+        method: methods[0] ?? 'ANY',
+        path: djangoPath,
+        file,
+        line,
+        handler: viewName,
+        routerKey: moduleKey,
+        middleware: EMPTY_STRINGS,
+        guards,
+        input: valueOrFallback(djangoPath),
+        extraction: 'ast',
+      })
+    )
+      break
   }
-  for (const match of content.matchAll(/(?<![\w$])router[ \t]{0,16}\.[ \t]{0,16}register[ \t]{0,16}\([ \t]{0,16}(['"])([^'"\r\n]{1,256})\1/g)) {
+  for (const match of content.matchAll(
+    /(?<![\w$])router[ \t]{0,16}\.[ \t]{0,16}register[ \t]{0,16}\([ \t]{0,16}(['"])([^'"\r\n]{1,256})\1/g,
+  )) {
     if (!ctx.routesRemaining() || !ctx.consumeMatchAttempt()) break
     const base = match[2].startsWith('/') ? match[2] : `/${match[2]}`
     const line = ctx.lineAt(match.index)
     const crud: Array<[string, string, string]> = [
-      ['GET', base, 'list'], ['POST', base, 'create'],
-      ['GET', `${base}/:pk`, 'retrieve'], ['PUT', `${base}/:pk`, 'update'],
-      ['PATCH', `${base}/:pk`, 'partial_update'], ['DELETE', `${base}/:pk`, 'destroy'],
+      ['GET', base, 'list'],
+      ['POST', base, 'create'],
+      ['GET', `${base}/:pk`, 'retrieve'],
+      ['PUT', `${base}/:pk`, 'update'],
+      ['PATCH', `${base}/:pk`, 'partial_update'],
+      ['DELETE', `${base}/:pk`, 'destroy'],
     ]
     for (const [method, routePath, action] of crud) {
-      if (!ctx.addRoute({
-        framework: 'django', method, path: routePath, file, line, handler: `${base.slice(1)}_${action}`,
-        routerKey: moduleKey, middleware: EMPTY_STRINGS, guards: EMPTY_STRINGS,
-        input: valueOrFallback(routePath), extraction: 'ast',
-      })) break
+      if (
+        !ctx.addRoute({
+          framework: 'django',
+          method,
+          path: routePath,
+          file,
+          line,
+          handler: `${base.slice(1)}_${action}`,
+          routerKey: moduleKey,
+          middleware: EMPTY_STRINGS,
+          guards: EMPTY_STRINGS,
+          input: valueOrFallback(routePath),
+          extraction: 'ast',
+        })
+      )
+        break
     }
   }
   return true
 }
 
-export function extractSpring(file: string, content: string, out: Extraction, ctx: FileExtractCtx): boolean {
-  if (!/@(?:RestController|Controller|RequestMapping|GetMapping|PostMapping)\b/.test(content)) return false
+export function extractSpring(
+  file: string,
+  content: string,
+  out: Extraction,
+  ctx: FileExtractCtx,
+): boolean {
+  if (!/@(?:RestController|Controller|RequestMapping|GetMapping|PostMapping)\b/.test(content))
+    return false
   const { braceOpens, braceClose, parenClose } = ctx.delimiters
 
   // Linear O(n) class scanner + bounded lookback for class-level annotations (no nested quantifier regex).
@@ -331,7 +548,8 @@ export function extractSpring(file: string, content: string, out: Extraction, ct
     let headerStart = lookbackStart
     for (let k = classPos - 1; k >= lookbackStart; k -= 1) {
       const ch = content.charCodeAt(k)
-      if (ch === 125 || ch === 59) { // '}' or ';' ends previous declaration
+      if (ch === 125 || ch === 59) {
+        // '}' or ';' ends previous declaration
         headerStart = k + 1
         break
       }
@@ -344,10 +562,19 @@ export function extractSpring(file: string, content: string, out: Extraction, ct
     if (reqMapIdx >= 0) {
       const openRel = classDecorators.indexOf('(', reqMapIdx + 15)
       if (openRel >= 0 && openRel - (reqMapIdx + 15) <= 16) {
-        const closeRel = findMatching(classDecorators, openRel, { open: '(', close: ')', maxScan: 512 })
+        const closeRel = findMatching(classDecorators, openRel, {
+          open: '(',
+          close: ')',
+          maxScan: 512,
+        })
         if (closeRel > openRel && closeRel - openRel <= 512) {
           const classBase = classDecorators.slice(openRel + 1, closeRel)
-          basePath = stringListValue(splitTopLevel(classBase, 0, classBase.length).find(a => !/method[ \t]{0,8}=/.test(a)) ?? '')[0] ?? ''
+          basePath =
+            stringListValue(
+              splitTopLevel(classBase, 0, classBase.length).find(
+                a => !/method[ \t]{0,8}=/.test(a),
+              ) ?? '',
+            )[0] ?? ''
         }
       }
     }
@@ -365,7 +592,8 @@ export function extractSpring(file: string, content: string, out: Extraction, ct
       const decoratorStart = routeMatch.index
       const openParen = routeMatch.index + routeMatch[0].length - 1
       const closeParen = parenClose.get(openParen)
-      if (closeParen === undefined || closeParen > bodyClose || closeParen - openParen > 1024) continue
+      if (closeParen === undefined || closeParen > bodyClose || closeParen - openParen > 1024)
+        continue
       const argSlice = content.slice(openParen + 1, closeParen)
       const routeArgs = splitTopLevel(argSlice, 0, argSlice.length)
       const pathToken = routeArgs.find(a => !/method[ \t]{0,8}=/.test(a)) ?? ''
@@ -391,40 +619,82 @@ export function extractSpring(file: string, content: string, out: Extraction, ct
       const input = inputFromSignature(signature)
       input.params.push(...routeParamNames(routePath))
       const baseNormalized = joinPathsBounded('', basePath, out.warnings, file)
-      const fullPath = baseNormalized !== null ? joinPathsBounded(baseNormalized, routePath, out.warnings, file) : null
+      const fullPath =
+        baseNormalized !== null
+          ? joinPathsBounded(baseNormalized, routePath, out.warnings, file)
+          : null
       if (fullPath === null) continue
-      const combinedGuards = [...new Set([...classGuards, ...methodGuards])].slice(0, MAX_MIDDLEWARE_PER_ROUTE)
+      const combinedGuards = [...new Set([...classGuards, ...methodGuards])].slice(
+        0,
+        MAX_MIDDLEWARE_PER_ROUTE,
+      )
       const line = ctx.lineAt(decoratorStart)
       for (const method of methods) {
-        if (!ctx.addRoute({
-          framework: 'spring', method, path: fullPath, file,
-          line, handler,
-          middleware: combinedGuards,
-          guards: combinedGuards,
-          input: { ...input, params: [...new Set(input.params)] },
-          extraction: 'ast',
-        })) break
+        if (
+          !ctx.addRoute({
+            framework: 'spring',
+            method,
+            path: fullPath,
+            file,
+            line,
+            handler,
+            middleware: combinedGuards,
+            guards: combinedGuards,
+            input: { ...input, params: [...new Set(input.params)] },
+            extraction: 'ast',
+          })
+        )
+          break
       }
     }
   }
   return true
 }
 
-export function extractGin(file: string, content: string, out: Extraction, ctx: FileExtractCtx): boolean {
+export function extractGin(
+  file: string,
+  content: string,
+  out: Extraction,
+  ctx: FileExtractCtx,
+): boolean {
   if (!/\bgin\.(?:Default|New)[ \t]{0,16}\(/.test(content)) return false
-  interface Event { index: number; kind: 'group' | 'route'; name: string; method?: string; path?: string; args?: string[] }
+  interface Event {
+    index: number
+    kind: 'group' | 'route'
+    name: string
+    method?: string
+    path?: string
+    args?: string[]
+  }
   const events: Event[] = []
   const MAX_GIN_EVENTS = MAX_RAW_ROUTES_PER_FILE * 2 + 256
 
-  for (const match of content.matchAll(/(?<![\w$])([A-Za-z_]\w{0,63})[ \t]{0,16}:?=[ \t]{0,16}([A-Za-z_]\w{0,63})[ \t]{0,16}\.[ \t]{0,16}Group[ \t]{0,16}\([ \t]{0,16}(['"])([^'"\r\n]{0,512})\3/g)) {
+  for (const match of content.matchAll(
+    /(?<![\w$])([A-Za-z_]\w{0,63})[ \t]{0,16}:?=[ \t]{0,16}([A-Za-z_]\w{0,63})[ \t]{0,16}\.[ \t]{0,16}Group[ \t]{0,16}\([ \t]{0,16}(['"])([^'"\r\n]{0,512})\3/g,
+  )) {
     if (events.length >= MAX_GIN_EVENTS) break
-    events.push({ index: match.index, kind: 'group', name: match[1], path: match[4], args: [match[2]] })
+    events.push({
+      index: match.index,
+      kind: 'group',
+      name: match[1],
+      path: match[4],
+      args: [match[2]],
+    })
   }
-  for (const match of content.matchAll(/(?<![\w$])([A-Za-z_]\w{0,63})[ \t]{0,16}\.[ \t]{0,16}(GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD|Any)[ \t]{0,16}\([ \t]{0,16}(['"])([^'"\r\n]{0,512})\3[ \t]{0,16},/g)) {
+  for (const match of content.matchAll(
+    /(?<![\w$])([A-Za-z_]\w{0,63})[ \t]{0,16}\.[ \t]{0,16}(GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD|Any)[ \t]{0,16}\([ \t]{0,16}(['"])([^'"\r\n]{0,512})\3[ \t]{0,16},/g,
+  )) {
     if (events.length >= MAX_GIN_EVENTS || !ctx.consumeMatchAttempt()) break
     const open = content.indexOf('(', match.index)
     const { args } = ctx.argsAtCall(open, MAX_CALL_ARGS_SCAN_BYTES)
-    events.push({ index: match.index, kind: 'route', name: match[1], method: match[2], path: match[4], args })
+    events.push({
+      index: match.index,
+      kind: 'route',
+      name: match[1],
+      method: match[2],
+      path: match[4],
+      args,
+    })
   }
   events.sort((a, b) => a.index - b.index)
 
@@ -440,7 +710,9 @@ export function extractGin(file: string, content: string, out: Extraction, ctx: 
       const parent = event.args?.[0] ?? ''
       if (event.name === parent) {
         if (selfGroupWarned < 5) {
-          ctx.addWarning(`Skipped self-referential Gin group "${event.name}" at ${file}:${ctx.lineAt(event.index)}`)
+          ctx.addWarning(
+            `Skipped self-referential Gin group "${event.name}" at ${file}:${ctx.lineAt(event.index)}`,
+          )
           selfGroupWarned += 1
         }
         continue
@@ -448,7 +720,9 @@ export function extractGin(file: string, content: string, out: Extraction, ctx: 
       const parentAncestors = groupAncestors.get(parent)
       if (parentAncestors?.has(event.name)) {
         if (selfGroupWarned < 5) {
-          ctx.addWarning(`Skipped cyclic Gin group "${event.name}" <- "${parent}" at ${file}:${ctx.lineAt(event.index)}`)
+          ctx.addWarning(
+            `Skipped cyclic Gin group "${event.name}" <- "${parent}" at ${file}:${ctx.lineAt(event.index)}`,
+          )
           selfGroupWarned += 1
         }
         continue
@@ -461,7 +735,12 @@ export function extractGin(file: string, content: string, out: Extraction, ctx: 
         }
         continue
       }
-      const nextPrefix = joinPathsBounded(prefixes.get(parent) ?? '', event.path ?? '', out.warnings, `${file}:${ctx.lineAt(event.index)}`)
+      const nextPrefix = joinPathsBounded(
+        prefixes.get(parent) ?? '',
+        event.path ?? '',
+        out.warnings,
+        `${file}:${ctx.lineAt(event.index)}`,
+      )
       if (nextPrefix === null) continue
       prefixes.set(event.name, nextPrefix)
       groupDepth.set(event.name, nextDepth)
@@ -471,26 +750,51 @@ export function extractGin(file: string, content: string, out: Extraction, ctx: 
       continue
     }
     const routeArgs = event.args ?? []
-    const middleware = routeArgs.length > 2 ? flattenMiddlewareTokens(routeArgs.slice(1, -1), MAX_MIDDLEWARE_PER_ROUTE) : EMPTY_STRINGS
+    const middleware =
+      routeArgs.length > 2
+        ? flattenMiddlewareTokens(routeArgs.slice(1, -1), MAX_MIDDLEWARE_PER_ROUTE)
+        : EMPTY_STRINGS
     const handler = handlerNameFromToken(routeArgs[routeArgs.length - 1] ?? 'anonymous')
     const method = event.method === 'Any' ? 'ANY' : (event.method ?? 'ANY')
-    const fullPath = joinPathsBounded(prefixes.get(event.name) ?? '', event.path ?? '', out.warnings, `${file}:${ctx.lineAt(event.index)}`)
+    const fullPath = joinPathsBounded(
+      prefixes.get(event.name) ?? '',
+      event.path ?? '',
+      out.warnings,
+      `${file}:${ctx.lineAt(event.index)}`,
+    )
     if (fullPath === null) continue
-    if (!ctx.addRoute({
-      framework: 'gin', method, path: fullPath, file, line: ctx.lineAt(event.index), handler,
-      middleware, guards: guardsFromMiddleware(middleware),
-      input: valueOrFallback(fullPath), extraction: 'ast',
-    })) break
+    if (
+      !ctx.addRoute({
+        framework: 'gin',
+        method,
+        path: fullPath,
+        file,
+        line: ctx.lineAt(event.index),
+        handler,
+        middleware,
+        guards: guardsFromMiddleware(middleware),
+        input: valueOrFallback(fullPath),
+        extraction: 'ast',
+      })
+    )
+      break
   }
   return true
 }
 
-export function extractChi(file: string, content: string, out: Extraction, ctx: FileExtractCtx): boolean {
+export function extractChi(
+  file: string,
+  content: string,
+  out: Extraction,
+  ctx: FileExtractCtx,
+): boolean {
   if (!/chi\.(?:NewRouter|Router)/.test(content)) return false
   const prefixes = new Map<string, string>()
   const { braceOpens, braceClose } = ctx.delimiters
-  const chiEventRe = /(?<![\w$])([A-Za-z_]\w{0,63})[ \t]{0,16}\.[ \t]{0,16}(Route|Mount|Group|With|Get|Post|Put|Patch|Delete|Head|Options|Handle|Any)[ \t]{0,16}\(/g
-  const chiWithChainRe = /[ \t\r\n]{0,32}\.[ \t\r\n]{0,16}(Get|Post|Put|Patch|Delete|Head|Options|Handle|Any)[ \t\r\n]{0,16}\(/y
+  const chiEventRe =
+    /(?<![\w$])([A-Za-z_]\w{0,63})[ \t]{0,16}\.[ \t]{0,16}(Route|Mount|Group|With|Get|Post|Put|Patch|Delete|Head|Options|Handle|Any)[ \t]{0,16}\(/g
+  const chiWithChainRe =
+    /[ \t\r\n]{0,32}\.[ \t\r\n]{0,16}(Get|Post|Put|Patch|Delete|Head|Options|Handle|Any)[ \t\r\n]{0,16}\(/y
 
   const parseBlock = (start: number, end: number, prefix: string, depth: number) => {
     if (depth > MAX_ROUTER_MOUNT_DEPTH || !ctx.routesRemaining()) return
@@ -542,15 +846,27 @@ export function extractChi(file: string, content: string, out: Extraction, ctx: 
           if (chainArgs.closeIndex < 0 || chainArgs.closeIndex > end) break
           const routePath = stringListValue(chainArgs.args[0])[0]
           if (routePath !== undefined) {
-            const handler = handlerNameFromToken(chainArgs.args[chainArgs.args.length - 1] ?? 'anonymous')
+            const handler = handlerNameFromToken(
+              chainArgs.args[chainArgs.args.length - 1] ?? 'anonymous',
+            )
             const fullPath = joinPathsBounded(prefix, routePath, out.warnings, file)
             if (fullPath !== null) {
-              if (!ctx.addRoute({
-                framework: 'chi', method: chain[1] === 'Any' || chain[1] === 'Handle' ? 'ANY' : chain[1].toUpperCase(),
-                path: fullPath, file, line: ctx.lineAt(event.index), handler,
-                middleware, guards,
-                input: valueOrFallback(fullPath), extraction: 'ast',
-              })) break
+              if (
+                !ctx.addRoute({
+                  framework: 'chi',
+                  method:
+                    chain[1] === 'Any' || chain[1] === 'Handle' ? 'ANY' : chain[1].toUpperCase(),
+                  path: fullPath,
+                  file,
+                  line: ctx.lineAt(event.index),
+                  handler,
+                  middleware,
+                  guards,
+                  input: valueOrFallback(fullPath),
+                  extraction: 'ast',
+                })
+              )
+                break
             }
           }
           pos = chainArgs.closeIndex + 1
@@ -560,16 +876,28 @@ export function extractChi(file: string, content: string, out: Extraction, ctx: 
       } else {
         const routePath = stringListValue(args[0])[0]
         if (routePath !== undefined) {
-          const middleware = args.length > 2 ? flattenMiddlewareTokens(args.slice(1, -1), MAX_MIDDLEWARE_PER_ROUTE) : EMPTY_STRINGS
+          const middleware =
+            args.length > 2
+              ? flattenMiddlewareTokens(args.slice(1, -1), MAX_MIDDLEWARE_PER_ROUTE)
+              : EMPTY_STRINGS
           const handler = handlerNameFromToken(args[args.length - 1] ?? 'anonymous')
           const fullPath = joinPathsBounded(prefix, routePath, out.warnings, file)
           if (fullPath !== null) {
-            if (!ctx.addRoute({
-              framework: 'chi', method: verb === 'Handle' || verb === 'Any' ? 'ANY' : verb.toUpperCase(),
-              path: fullPath, file, line: ctx.lineAt(event.index), handler,
-              middleware, guards: guardsFromMiddleware(middleware),
-              input: valueOrFallback(fullPath), extraction: 'ast',
-            })) break
+            if (
+              !ctx.addRoute({
+                framework: 'chi',
+                method: verb === 'Handle' || verb === 'Any' ? 'ANY' : verb.toUpperCase(),
+                path: fullPath,
+                file,
+                line: ctx.lineAt(event.index),
+                handler,
+                middleware,
+                guards: guardsFromMiddleware(middleware),
+                input: valueOrFallback(fullPath),
+                extraction: 'ast',
+              })
+            )
+              break
           }
         }
       }
@@ -598,19 +926,28 @@ function parseRailsOnlyActions(line: string): Set<string> | undefined {
 }
 
 /** Parse a Rails `namespace`/`scope ... do` line in strictly linear O(line.length) time. */
-function parseRailsNamespaceLine(trimmed: string): { segment: string; isModuleScope: boolean } | null {
+function parseRailsNamespaceLine(
+  trimmed: string,
+): { segment: string; isModuleScope: boolean } | null {
   // Fast end-of-line check for `do` (optionally followed by block params `|...|` or `# comment`).
   const hashIdx = trimmed.indexOf('#')
   const codePart = (hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed).trimEnd()
   if (!/(?:^|[ \t])do(?:[ \t]*\|[^|]{0,64}\|)?$/.test(codePart)) return null
-  const head = /^(namespace|scope)[ \t]+(?::([A-Za-z_]\w{0,63})|(['"])([^'"\r\n]{1,128})\3)/.exec(codePart)
+  const head = /^(namespace|scope)[ \t]+(?::([A-Za-z_]\w{0,63})|(['"])([^'"\r\n]{1,128})\3)/.exec(
+    codePart,
+  )
   if (!head) return null
   const segment = head[2] ?? head[4] ?? ''
   const isModuleScope = head[1] === 'scope' && /\bmodule:/.test(codePart)
   return { segment, isModuleScope }
 }
 
-export function extractRails(file: string, content: string, out: Extraction, ctx: FileExtractCtx): boolean {
+export function extractRails(
+  file: string,
+  content: string,
+  out: Extraction,
+  ctx: FileExtractCtx,
+): boolean {
   if (!/Rails\.application\.routes\.draw/.test(content)) return false
   const allLines = content.split('\n')
   const lineCount = Math.min(allLines.length, MAX_RAILS_LINES)
@@ -620,7 +957,11 @@ export function extractRails(file: string, content: string, out: Extraction, ctx
 
   // Pass 1 (O(n)): Match every `do` block to its closing `end` so unterminated namespace/scope
   // blocks are detected and rejected instead of nesting all the way to EOF (`R2-H-24`, `R2-H-25`).
-  interface OpenBlock { lineIdx: number; indent: number; isNs: boolean }
+  interface OpenBlock {
+    lineIdx: number
+    indent: number
+    isNs: boolean
+  }
   const openBlocks: OpenBlock[] = []
   const matchedBlockEnd = new Map<number, number>()
   const parsedNsByLine = new Map<number, { segment: string; isModuleScope: boolean }>()
@@ -630,7 +971,9 @@ export function extractRails(file: string, content: string, out: Extraction, ctx
     const line = allLines[i]
     if (line.length > MAX_SCAN_LINE_LENGTH) {
       if (!longLineWarned) {
-        ctx.addWarning(`Skipped oversized Rails line (>${MAX_SCAN_LINE_LENGTH} chars) at ${file}:${i + 1}`)
+        ctx.addWarning(
+          `Skipped oversized Rails line (>${MAX_SCAN_LINE_LENGTH} chars) at ${file}:${i + 1}`,
+        )
         longLineWarned = true
       }
       continue
@@ -666,15 +1009,31 @@ export function extractRails(file: string, content: string, out: Extraction, ctx
   const addRoute = (method: string, routePath: string, handler: string, line: number): boolean => {
     if (routePath.length > MAX_MOUNT_PATH_LENGTH) return true
     const normalized = routePath.startsWith('/') ? routePath : `/${routePath}`
-    const finalPath = normalizeRouteTemplate(normalized, { preserveParamNames: true, collapseConcreteIds: false })
+    const finalPath = normalizeRouteTemplate(normalized, {
+      preserveParamNames: true,
+      collapseConcreteIds: false,
+    })
     if (finalPath.length > MAX_MOUNT_PATH_LENGTH) return true
     return ctx.addRoute({
-      framework: 'rails', method, path: finalPath, file, line, handler,
-      middleware: EMPTY_STRINGS, guards: EMPTY_STRINGS, input: valueOrFallback(finalPath), extraction: 'ast',
+      framework: 'rails',
+      method,
+      path: finalPath,
+      file,
+      line,
+      handler,
+      middleware: EMPTY_STRINGS,
+      guards: EMPTY_STRINGS,
+      input: valueOrFallback(finalPath),
+      extraction: 'ast',
     })
   }
 
-  const expandResources = (resourcePath: string, line: number, only?: Set<string>, prefix = ''): boolean => {
+  const expandResources = (
+    resourcePath: string,
+    line: number,
+    only?: Set<string>,
+    prefix = '',
+  ): boolean => {
     const base = joinPathsBounded(prefix, `/${resourcePath}`, out.warnings, `${file}:${line}`)
     if (base === null) return true
     const singular = resourcePath.split('/').pop() ?? resourcePath
@@ -697,7 +1056,10 @@ export function extractRails(file: string, content: string, out: Extraction, ctx
   }
 
   // Pass 2 (O(n)): Walk lines with bounded namespace stack (max depth 12).
-  interface NsFrame { endLine: number; prefix: string }
+  interface NsFrame {
+    endLine: number
+    prefix: string
+  }
   const nsStack: NsFrame[] = []
   let unterminatedWarned = false
   let depthWarned = false
@@ -724,7 +1086,9 @@ export function extractRails(file: string, content: string, out: Extraction, ctx
       }
       if (nsStack.length >= MAX_ROUTER_MOUNT_DEPTH) {
         if (!depthWarned) {
-          ctx.addWarning(`Rails namespace nesting depth capped at ${MAX_ROUTER_MOUNT_DEPTH} in ${file}`)
+          ctx.addWarning(
+            `Rails namespace nesting depth capped at ${MAX_ROUTER_MOUNT_DEPTH} in ${file}`,
+          )
           depthWarned = true
         }
         i = endLine
@@ -757,12 +1121,15 @@ export function extractRails(file: string, content: string, out: Extraction, ctx
       if (!addRoute('DELETE', base, `${resource[1]}#destroy`, i + 1)) break
       continue
     }
-    const verb = /^(get|post|put|patch|delete|match)[ \t]+(['"])([^'"\r\n]{1,512})\2(.*)$/.exec(trimmed)
+    const verb = /^(get|post|put|patch|delete|match)[ \t]+(['"])([^'"\r\n]{1,512})\2(.*)$/.exec(
+      trimmed,
+    )
     if (verb) {
       const tail = verb[4]
-      const method = verb[1] === 'match'
-        ? (/via:[ \t]{0,8}:(\w{1,16})/.exec(tail)?.[1] ?? 'ANY').toUpperCase()
-        : verb[1].toUpperCase()
+      const method =
+        verb[1] === 'match'
+          ? (/via:[ \t]{0,8}:(\w{1,16})/.exec(tail)?.[1] ?? 'ANY').toUpperCase()
+          : verb[1].toUpperCase()
       const to = /to:[ \t]{0,8}['"]([^'"\r\n]{1,128})['"]/.exec(tail)?.[1] ?? 'anonymous'
       const fullPath = joinPathsBounded(prefix, verb[3], out.warnings, `${file}:${i + 1}`)
       if (fullPath !== null) {

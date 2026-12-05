@@ -7,11 +7,36 @@ import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 import * as facade from '../src/server/discovery/graph/program-graph.ts'
 import type {
-  CodeDataflowSlice, CodeHypothesisKind, CodeSliceBuildOptions, CodeSliceGuardDiff, CodeSliceHint, CodeSliceHop,
-  CodeToRuntimeHypothesis, CommitDiffInput, CommitDiffLine, CommitDiffSignal, LineIndex, MiddlewarePolicyDiff,
-  MonorepoOriginInput, MonorepoService, ProgramEdge, ProgramEdgeKind, ProgramExtractionMode, ProgramFramework,
-  ProgramGraph, ProgramGraphIndex, ProgramNode, ProgramNodeKind, ProgramRoute, ProgramRouteInput, ProgramSinkKind,
-  RenderedCodeDataflowSlice, ResolvedRouteLocation, ReversePathOptions, RouteSinkPath, ServiceOriginMapping,
+  CodeDataflowSlice,
+  CodeHypothesisKind,
+  CodeSliceBuildOptions,
+  CodeSliceGuardDiff,
+  CodeSliceHint,
+  CodeSliceHop,
+  CodeToRuntimeHypothesis,
+  CommitDiffInput,
+  CommitDiffLine,
+  CommitDiffSignal,
+  LineIndex,
+  MiddlewarePolicyDiff,
+  MonorepoOriginInput,
+  MonorepoService,
+  ProgramEdge,
+  ProgramEdgeKind,
+  ProgramExtractionMode,
+  ProgramFramework,
+  ProgramGraph,
+  ProgramGraphIndex,
+  ProgramNode,
+  ProgramNodeKind,
+  ProgramRoute,
+  ProgramRouteInput,
+  ProgramSinkKind,
+  RenderedCodeDataflowSlice,
+  ResolvedRouteLocation,
+  ReversePathOptions,
+  RouteSinkPath,
+  ServiceOriginMapping,
   StaticCodeLead,
 } from '../src/server/discovery/graph/program-graph.ts'
 import * as helpers from '../src/server/discovery/graph/program-graph-helpers.ts'
@@ -20,21 +45,64 @@ import * as analysis from '../src/server/discovery/graph/program-graph-analysis.
 
 /** Compile-time pin: every public type stays importable from the facade (erased at runtime). */
 export type ProgramGraphFacadeTypes = [
-  CodeDataflowSlice, CodeHypothesisKind, CodeSliceBuildOptions, CodeSliceGuardDiff, CodeSliceHint, CodeSliceHop,
-  CodeToRuntimeHypothesis, CommitDiffInput, CommitDiffLine, CommitDiffSignal, LineIndex, MiddlewarePolicyDiff,
-  MonorepoOriginInput, MonorepoService, ProgramEdge, ProgramEdgeKind, ProgramExtractionMode, ProgramFramework,
-  ProgramGraph, ProgramGraphIndex, ProgramNode, ProgramNodeKind, ProgramRoute, ProgramRouteInput, ProgramSinkKind,
-  RenderedCodeDataflowSlice, ResolvedRouteLocation, ReversePathOptions, RouteSinkPath, ServiceOriginMapping,
+  CodeDataflowSlice,
+  CodeHypothesisKind,
+  CodeSliceBuildOptions,
+  CodeSliceGuardDiff,
+  CodeSliceHint,
+  CodeSliceHop,
+  CodeToRuntimeHypothesis,
+  CommitDiffInput,
+  CommitDiffLine,
+  CommitDiffSignal,
+  LineIndex,
+  MiddlewarePolicyDiff,
+  MonorepoOriginInput,
+  MonorepoService,
+  ProgramEdge,
+  ProgramEdgeKind,
+  ProgramExtractionMode,
+  ProgramFramework,
+  ProgramGraph,
+  ProgramGraphIndex,
+  ProgramNode,
+  ProgramNodeKind,
+  ProgramRoute,
+  ProgramRouteInput,
+  ProgramSinkKind,
+  RenderedCodeDataflowSlice,
+  ResolvedRouteLocation,
+  ReversePathOptions,
+  RouteSinkPath,
+  ServiceOriginMapping,
   StaticCodeLead,
 ]
 
 const FACADE_VALUE_EXPORTS = [
-  'CODE_DATAFLOW_SLICE_EXPANDED_BYTES', 'CODE_DATAFLOW_SLICE_MAX_BYTES', 'attachCodeSlicesToHypotheses',
-  'buildCodeDataflowSlice', 'buildLineIndex', 'collectModuleCodeHints', 'deriveCodeToRuntimeHypotheses',
-  'deriveGraphCodeHints', 'describeGuardDiffs', 'diffMiddlewarePolicies', 'expandCodeSlicePath', 'extractLineRange',
-  'extractProgramGraph', 'extractStaticSecretsAndIacLeads', 'iterateRouteSinkPaths', 'lineAtOffset',
-  'mapServicesToOrigins', 'mineSecurityRelevantCommitDiffs', 'programGraphIndex', 'renderCodeDataflowSlice',
-  'renderCodeDataflowSliceText', 'resolveRouteForLocation', 'resolveRouteSinkPaths', 'routeModuleKey',
+  'CODE_DATAFLOW_SLICE_EXPANDED_BYTES',
+  'CODE_DATAFLOW_SLICE_MAX_BYTES',
+  'attachCodeSlicesToHypotheses',
+  'buildCodeDataflowSlice',
+  'buildLineIndex',
+  'collectModuleCodeHints',
+  'deriveCodeToRuntimeHypotheses',
+  'deriveGraphCodeHints',
+  'describeGuardDiffs',
+  'diffMiddlewarePolicies',
+  'expandCodeSlicePath',
+  'extractLineRange',
+  'extractProgramGraph',
+  'extractStaticSecretsAndIacLeads',
+  'iterateRouteSinkPaths',
+  'lineAtOffset',
+  'mapServicesToOrigins',
+  'mineSecurityRelevantCommitDiffs',
+  'programGraphIndex',
+  'renderCodeDataflowSlice',
+  'renderCodeDataflowSliceText',
+  'resolveRouteForLocation',
+  'resolveRouteSinkPaths',
+  'routeModuleKey',
 ]
 
 describe('program-graph facade split', () => {
@@ -57,17 +125,19 @@ describe('program-graph facade split', () => {
 
   test('extraction, reverse paths, and slices still compose end to end through the facade', () => {
     const graph = facade.extractProgramGraph({
-      files: [{
-        path: 'src/app.ts',
-        content: [
-          "import express from 'express'",
-          'const app = express()',
-          "app.get('/api/items/:id', requireAuth, (req, res) => {",
-          '  db.query(`select * from items where id = ${req.params.id}`)',
-          '  res.json({})',
-          '})',
-        ].join('\n'),
-      }],
+      files: [
+        {
+          path: 'src/app.ts',
+          content: [
+            "import express from 'express'",
+            'const app = express()',
+            "app.get('/api/items/:id', requireAuth, (req, res) => {",
+            '  db.query(`select * from items where id = ${req.params.id}`)',
+            '  res.json({})',
+            '})',
+          ].join('\n'),
+        },
+      ],
     })
     const route = graph.routes.find(r => r.path === '/api/items/:id')
     assert.ok(route, 'express route extracted')
@@ -77,7 +147,9 @@ describe('program-graph facade split', () => {
     assert.equal(location?.route.id, route.id)
     const slice = facade.buildCodeDataflowSlice(graph, route.id)
     assert.ok(slice, 'slice built for the extracted route')
-    assert.ok(facade.renderCodeDataflowSliceText(slice).length <= facade.CODE_DATAFLOW_SLICE_MAX_BYTES)
+    assert.ok(
+      facade.renderCodeDataflowSliceText(slice).length <= facade.CODE_DATAFLOW_SLICE_MAX_BYTES,
+    )
   })
 
   test('line-index helpers keep offset to line semantics', () => {

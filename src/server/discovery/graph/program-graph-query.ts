@@ -5,8 +5,18 @@
  */
 import { ADMIN_GUARD_RE, AUTH_GUARD_RE, TENANT_GUARD_RE } from './program-graph-helpers.ts'
 import type {
-  CodeSliceHint, MiddlewarePolicyDiff, ProgramEdge, ProgramGraph, ProgramGraphIndex, ProgramNode,
-  ProgramRoute, ResolvedRouteLocation, ReversePathOptions, RouteSinkPath, SiblingGuardIndex, StaticCodeLead,
+  CodeSliceHint,
+  MiddlewarePolicyDiff,
+  ProgramEdge,
+  ProgramGraph,
+  ProgramGraphIndex,
+  ProgramNode,
+  ProgramRoute,
+  ResolvedRouteLocation,
+  ReversePathOptions,
+  RouteSinkPath,
+  SiblingGuardIndex,
+  StaticCodeLead,
 } from './program-graph-types.ts'
 
 // Memo lifetime == graph lifetime (WeakMap), so retained bytes are bounded by the graph itself, never an edge count.
@@ -25,7 +35,8 @@ export function programGraphIndex(graph: ProgramGraph): ProgramGraphIndex {
     }
     return map
   }
-  let incoming: Map<string, ProgramEdge[]> | undefined, outgoing: Map<string, ProgramEdge[]> | undefined
+  let incoming: Map<string, ProgramEdge[]> | undefined,
+    outgoing: Map<string, ProgramEdge[]> | undefined
   const index: ProgramGraphIndex = {
     nodeById: new Map(graph.nodes.map(n => [n.id, n])),
     routeById: new Map([...graph.routes].reverse().map(r => [r.id, r])), // first route wins on duplicate ids
@@ -42,10 +53,16 @@ export function programGraphIndex(graph: ProgramGraph): ProgramGraphIndex {
  * are entered only across `client_call`/`async_dispatch` edges, so upstream entry routes chain into
  * downstream service sinks. Omit `routeId` to walk every route in graph order.
  */
-export function* iterateRouteSinkPaths(graph: ProgramGraph, routeId?: string | null, options: Pick<ReversePathOptions, 'maxDepth'> = {}): Generator<RouteSinkPath> {
+export function* iterateRouteSinkPaths(
+  graph: ProgramGraph,
+  routeId?: string | null,
+  options: Pick<ReversePathOptions, 'maxDepth'> = {},
+): Generator<RouteSinkPath> {
   const maxHops = Math.max(1, Math.min(options.maxDepth ?? 7, 16)) + 1
   const index = programGraphIndex(graph)
-  for (const route of routeId == null ? graph.routes : [index.routeById.get(routeId)].filter(r => r !== undefined)) {
+  for (const route of routeId == null
+    ? graph.routes
+    : [index.routeById.get(routeId)].filter(r => r !== undefined)) {
     const start = index.nodeById.get(route.id)
     if (!start) continue
     const parent = new Map<string, ProgramNode | null>([[start.id, null]])
@@ -56,15 +73,36 @@ export function* iterateRouteSinkPaths(graph: ProgramGraph, routeId?: string | n
         for (const edge of index.calleesOf(node.id)) {
           const callee = index.nodeById.get(edge.toId)
           if (!callee || parent.has(callee.id)) continue
-          if (callee.kind === 'route' && edge.kind !== 'client_call' && edge.kind !== 'async_dispatch') continue
+          if (
+            callee.kind === 'route' &&
+            edge.kind !== 'client_call' &&
+            edge.kind !== 'async_dispatch'
+          )
+            continue
           parent.set(callee.id, node)
-          if (callee.kind !== 'sink') { next.push(callee); continue }
+          if (callee.kind !== 'sink') {
+            next.push(callee)
+            continue
+          }
           const chain: ProgramNode[] = []
-          for (let hop: ProgramNode | null | undefined = callee; hop; hop = parent.get(hop.id)) chain.unshift(hop)
+          for (let hop: ProgramNode | null | undefined = callee; hop; hop = parent.get(hop.id))
+            chain.unshift(hop)
           yield {
-            routeId: route.id, route, sinkId: callee.id, sinkKind: callee.sinkKind ?? 'other', sinkFile: callee.file, sinkLine: callee.line,
-            chain: chain.map(n => ({ id: n.id, kind: n.kind, symbol: n.symbol, file: n.file, line: n.line })),
-            hops: chain.length - 1, dominatingGuards: route.guards,
+            routeId: route.id,
+            route,
+            sinkId: callee.id,
+            sinkKind: callee.sinkKind ?? 'other',
+            sinkFile: callee.file,
+            sinkLine: callee.line,
+            chain: chain.map(n => ({
+              id: n.id,
+              kind: n.kind,
+              symbol: n.symbol,
+              file: n.file,
+              line: n.line,
+            })),
+            hops: chain.length - 1,
+            dominatingGuards: route.guards,
           }
         }
       }
@@ -74,8 +112,12 @@ export function* iterateRouteSinkPaths(graph: ProgramGraph, routeId?: string | n
 }
 
 /** Eager compatibility wrapper over `iterateRouteSinkPaths` (every route/sink pair unless the caller passes `maxPaths`). */
-export function resolveRouteSinkPaths(graph: ProgramGraph, options: ReversePathOptions = {}): RouteSinkPath[] {
-  const maxPaths = options.maxPaths === undefined ? Number.POSITIVE_INFINITY : Math.max(1, options.maxPaths)
+export function resolveRouteSinkPaths(
+  graph: ProgramGraph,
+  options: ReversePathOptions = {},
+): RouteSinkPath[] {
+  const maxPaths =
+    options.maxPaths === undefined ? Number.POSITIVE_INFINITY : Math.max(1, options.maxPaths)
   const results: RouteSinkPath[] = []
   for (const path of iterateRouteSinkPaths(graph, null, options)) {
     if (results.length >= maxPaths) break
@@ -91,14 +133,20 @@ export function resolveRouteForLocation(
   options: ReversePathOptions = {},
 ): ResolvedRouteLocation | null {
   const maxDepth = Math.max(1, Math.min(options.maxDepth ?? 7, 16))
-  const candidates = graph.nodes.filter(node =>
-    node.file === location.file &&
-    node.kind !== 'route' &&
-    location.line >= node.line &&
-    location.line <= (node.endLine ?? node.line),
+  const candidates = graph.nodes.filter(
+    node =>
+      node.file === location.file &&
+      node.kind !== 'route' &&
+      location.line >= node.line &&
+      location.line <= (node.endLine ?? node.line),
   )
-  const start = candidates.sort((a, b) => (a.kind === 'sink' ? -1 : 1) - (b.kind === 'sink' ? -1 : 1) || b.line - a.line)[0]
-    ?? graph.nodes.filter(node => node.file === location.file && node.line <= location.line).sort((a, b) => b.line - a.line)[0]
+  const start =
+    candidates.sort(
+      (a, b) => (a.kind === 'sink' ? -1 : 1) - (b.kind === 'sink' ? -1 : 1) || b.line - a.line,
+    )[0] ??
+    graph.nodes
+      .filter(node => node.file === location.file && node.line <= location.line)
+      .sort((a, b) => b.line - a.line)[0]
   if (!start) return null
   const { nodeById, routeById, callersOf } = programGraphIndex(graph)
   let best: ResolvedRouteLocation | null = null
@@ -128,8 +176,17 @@ export function resolveRouteForLocation(
   walk(start, [start], new Set([start.id]))
   if (best) return best
   // Nearest preceding route in the same file is the documented fallback.
-  const sameFile = graph.routes.filter(r => r.file === location.file && r.line <= location.line).sort((a, b) => b.line - a.line)
-  return sameFile[0] ? { route: sameFile[0], chain: [{ symbol: sameFile[0].handler, file: sameFile[0].file, line: sameFile[0].line }], depth: 0, matchedBy: 'nearest' } : null
+  const sameFile = graph.routes
+    .filter(r => r.file === location.file && r.line <= location.line)
+    .sort((a, b) => b.line - a.line)
+  return sameFile[0]
+    ? {
+        route: sameFile[0],
+        chain: [{ symbol: sameFile[0].handler, file: sameFile[0].file, line: sameFile[0].line }],
+        depth: 0,
+        matchedBy: 'nearest',
+      }
+    : null
 }
 
 const VERSION_SEGMENT_RE = /^(?:api|rest|internal|public|v\d+)$/i
@@ -152,9 +209,12 @@ export function routeModuleKey(routePath: string): string {
   return ''
 }
 
-export const PUBLIC_AUTH_EXEMPT_ROUTE_RE = /\/(?:login|signin|sign-in|register|signup|sign-up|logout|health|healthz|ready|readyz|livez|metrics|public|status|ping|jwks|openid-configuration)(?:\/|$)/i
+export const PUBLIC_AUTH_EXEMPT_ROUTE_RE =
+  /\/(?:login|signin|sign-in|register|signup|sign-up|logout|health|healthz|ready|readyz|livez|metrics|public|status|ping|jwks|openid-configuration)(?:\/|$)/i
 
-export function guardsByFamily(guards: readonly string[]): Map<'admin' | 'tenant' | 'auth', string> {
+export function guardsByFamily(
+  guards: readonly string[],
+): Map<'admin' | 'tenant' | 'auth', string> {
   const found = new Map<'admin' | 'tenant' | 'auth', string>()
   for (const guard of guards) {
     if (!found.has('admin') && ADMIN_GUARD_RE.test(guard)) found.set('admin', guard)
@@ -170,17 +230,30 @@ const SIBLING_GUARD_INDEX_CACHE = new WeakMap<ProgramGraph, SiblingGuardIndex>()
 export function buildSiblingGuardIndex(graph: ProgramGraph): SiblingGuardIndex {
   const cached = SIBLING_GUARD_INDEX_CACHE.get(graph)
   if (cached) return cached
-  const byModule = new Map<string, Map<'admin' | 'tenant' | 'auth', { route: ProgramRoute; guard: string; guardedCount: number }>>()
+  const byModule = new Map<
+    string,
+    Map<'admin' | 'tenant' | 'auth', { route: ProgramRoute; guard: string; guardedCount: number }>
+  >()
   const moduleRouteCount = new Map<string, number>()
-  const routes = [...graph.routes].sort((a, b) =>
-    a.path.localeCompare(b.path) || a.method.localeCompare(b.method) || a.file.localeCompare(b.file) || a.line - b.line)
+  const routes = [...graph.routes].sort(
+    (a, b) =>
+      a.path.localeCompare(b.path) ||
+      a.method.localeCompare(b.method) ||
+      a.file.localeCompare(b.file) ||
+      a.line - b.line,
+  )
   for (const route of routes) {
     const module = routeModuleKey(route.path)
     if (!module) continue
     moduleRouteCount.set(module, (moduleRouteCount.get(module) ?? 0) + 1)
     const families = guardsByFamily(route.guards)
     if (!families.size) continue
-    const perModule = byModule.get(module) ?? new Map<'admin' | 'tenant' | 'auth', { route: ProgramRoute; guard: string; guardedCount: number }>()
+    const perModule =
+      byModule.get(module) ??
+      new Map<
+        'admin' | 'tenant' | 'auth',
+        { route: ProgramRoute; guard: string; guardedCount: number }
+      >()
     for (const [family, guard] of families) {
       const existing = perModule.get(family)
       if (!existing) perModule.set(family, { route, guard, guardedCount: 1 })
@@ -200,8 +273,13 @@ export function buildSiblingGuardIndex(graph: ProgramGraph): SiblingGuardIndex {
 export function diffMiddlewarePolicies(graph: ProgramGraph): MiddlewarePolicyDiff[] {
   const index = buildSiblingGuardIndex(graph)
   const diffs: MiddlewarePolicyDiff[] = []
-  const orderedRoutes = [...graph.routes].sort((a, b) =>
-    a.path.localeCompare(b.path) || a.method.localeCompare(b.method) || a.file.localeCompare(b.file) || a.line - b.line)
+  const orderedRoutes = [...graph.routes].sort(
+    (a, b) =>
+      a.path.localeCompare(b.path) ||
+      a.method.localeCompare(b.method) ||
+      a.file.localeCompare(b.file) ||
+      a.line - b.line,
+  )
   for (const route of orderedRoutes) {
     const module = routeModuleKey(route.path)
     if (!module) continue
@@ -219,7 +297,10 @@ export function diffMiddlewarePolicies(graph: ProgramGraph): MiddlewarePolicyDif
       if (family === 'auth' && reportedSymbols.has(entry.guard)) continue
       reportedSymbols.add(entry.guard)
       const mutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(route.method.toUpperCase())
-      const severity: 'high' | 'medium' = family === 'admin' || family === 'tenant' || mutating || entry.guardedCount >= 2 ? 'high' : 'medium'
+      const severity: 'high' | 'medium' =
+        family === 'admin' || family === 'tenant' || mutating || entry.guardedCount >= 2
+          ? 'high'
+          : 'medium'
       diffs.push({
         routeId: route.id,
         method: route.method,
@@ -237,35 +318,56 @@ export function diffMiddlewarePolicies(graph: ProgramGraph): MiddlewarePolicyDif
       })
     }
   }
-  return diffs.sort((a, b) =>
-    (a.severity === b.severity ? 0 : a.severity === 'high' ? -1 : 1)
-    || b.guardedSiblings - a.guardedSiblings
-    || a.path.localeCompare(b.path)
-    || a.method.localeCompare(b.method)
-    || a.missingFamily.localeCompare(b.missingFamily))
+  return diffs.sort(
+    (a, b) =>
+      (a.severity === b.severity ? 0 : a.severity === 'high' ? -1 : 1) ||
+      b.guardedSiblings - a.guardedSiblings ||
+      a.path.localeCompare(b.path) ||
+      a.method.localeCompare(b.method) ||
+      a.missingFamily.localeCompare(b.missingFamily),
+  )
 }
 
 const SECRET_HINT_PATTERNS: ReadonlyArray<{ re: RegExp; note: string }> = [
   { re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/, note: 'cloud access key' },
   { re: /\bsk_(?:live|test)_[A-Za-z0-9]{8,}\b/, note: 'payment secret key' },
   { re: /-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----/, note: 'private key block' },
-  { re: /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp):\/\/[^\s'"`:@/]{0,128}:[^\s'"`@]{1,256}@/i, note: 'credentialed conn-string' },
-  { re: /\b(?:jwt[_-]?secret|signing[_-]?secret|webhook[_-]?secret|hmac[_-]?secret)\b\s*[:=]\s*['"][^'"\n]{6,}['"]/i, note: 'hardcoded JWT/signing secret' },
-  { re: /\b(?:api[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|password|passwd|private[_-]?key)\b\s*[:=]\s*['"][^'"\n]{8,}['"]/i, note: 'secret-shaped assignment' },
+  {
+    re: /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp):\/\/[^\s'"`:@/]{0,128}:[^\s'"`@]{1,256}@/i,
+    note: 'credentialed conn-string',
+  },
+  {
+    re: /\b(?:jwt[_-]?secret|signing[_-]?secret|webhook[_-]?secret|hmac[_-]?secret)\b\s*[:=]\s*['"][^'"\n]{6,}['"]/i,
+    note: 'hardcoded JWT/signing secret',
+  },
+  {
+    re: /\b(?:api[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|password|passwd|private[_-]?key)\b\s*[:=]\s*['"][^'"\n]{8,}['"]/i,
+    note: 'secret-shaped assignment',
+  },
   { re: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/, note: 'forge access token' },
   { re: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/, note: 'chat app token' },
 ]
 
-const IAC_FILE_RE = /(?:^|\/)(?:\.?env(?:\.[\w.-]+)?|infra|deploy(?:ment)?s?|k8s|kubernetes|helm|terraform|ops|docker-compose[\w.-]*\.ya?ml|Dockerfile[\w.-]*|[\w.-]+\.tf|[\w.-]+\.ya?ml)$/i
+const IAC_FILE_RE =
+  /(?:^|\/)(?:\.?env(?:\.[\w.-]+)?|infra|deploy(?:ment)?s?|k8s|kubernetes|helm|terraform|ops|docker-compose[\w.-]*\.ya?ml|Dockerfile[\w.-]*|[\w.-]+\.tf|[\w.-]+\.ya?ml)$/i
 const IAC_HINT_PATTERNS: ReadonlyArray<{ re: RegExp; note: string }> = [
   { re: /\b0\.0\.0\.0\/0\b|\b::\/0\b/, note: 'open ingress CIDR' },
   { re: /\bprivileged\s*:\s*true\b/, note: 'privileged container' },
   { re: /\bhostNetwork\s*:\s*true\b/, note: 'host network namespace' },
   { re: /\brunAsUser\s*:\s*0\b/, note: 'container runs as root' },
-  { re: /\b(?:allow_privilege_escalation|allowPrivilegeEscalation)\s*:\s*true\b/, note: 'privilege escalation allowed' },
+  {
+    re: /\b(?:allow_privilege_escalation|allowPrivilegeEscalation)\s*:\s*true\b/,
+    note: 'privilege escalation allowed',
+  },
   { re: /\b(?:CAP_)?SYS_ADMIN\b/, note: 'dangerous SYS_ADMIN Linux capability' },
-  { re: /"(?:Action|Principal)"\s*:\s*"\*"|(?:\bactions?\s*=\s*\[\s*"\*"|\bprincipals?\s*=\s*\[\s*"\*")/i, note: 'wildcard IAM policy' },
-  { re: /\bNODE_TLS_REJECT_UNAUTHORIZED\s*[:=]\s*['"]?0['"]?/, note: 'TLS certificate verification disabled' },
+  {
+    re: /"(?:Action|Principal)"\s*:\s*"\*"|(?:\bactions?\s*=\s*\[\s*"\*"|\bprincipals?\s*=\s*\[\s*"\*")/i,
+    note: 'wildcard IAM policy',
+  },
+  {
+    re: /\bNODE_TLS_REJECT_UNAUTHORIZED\s*[:=]\s*['"]?0['"]?/,
+    note: 'TLS certificate verification disabled',
+  },
 ]
 
 function fileInModule(file: string, module: string): boolean {
@@ -275,7 +377,8 @@ function fileInModule(file: string, module: string): boolean {
 }
 
 /** Single fast prefilter so a repository-wide hint pass stays cheap on generated trees. */
-const HINT_PREFILTER_RE = /(?:AKIA|ASIA)[0-9A-Z]{16}|sk_(?:live|test)_[A-Za-z0-9]{8,}|-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----|:\/\/[^\s'"`:@/]{0,128}:[^\s'"`@]{1,256}@|(?:jwt[_-]?secret|signing[_-]?secret|webhook[_-]?secret|hmac[_-]?secret|api[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|password|passwd|private[_-]?key)[ \t]{0,32}[:=][ \t]{0,32}['"]|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|0\.0\.0\.0\/0|::\/0|privileged[ \t]{0,32}:[ \t]{0,32}true|hostNetwork[ \t]{0,32}:[ \t]{0,32}true|runAsUser[ \t]{0,32}:[ \t]{0,32}0|allow[_]?[Pp]rivilege[_]?[Ee]scalation[ \t]{0,32}:[ \t]{0,32}true|(?:CAP_)?SYS_ADMIN|"(?:Action|Principal)"[ \t]{0,32}:[ \t]{0,32}"\*"|NODE_TLS_REJECT_UNAUTHORIZED[ \t]{0,32}[:=][ \t]{0,32}['"]?0/i
+const HINT_PREFILTER_RE =
+  /(?:AKIA|ASIA)[0-9A-Z]{16}|sk_(?:live|test)_[A-Za-z0-9]{8,}|-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----|:\/\/[^\s'"`:@/]{0,128}:[^\s'"`@]{1,256}@|(?:jwt[_-]?secret|signing[_-]?secret|webhook[_-]?secret|hmac[_-]?secret|api[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|password|passwd|private[_-]?key)[ \t]{0,32}[:=][ \t]{0,32}['"]|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|0\.0\.0\.0\/0|::\/0|privileged[ \t]{0,32}:[ \t]{0,32}true|hostNetwork[ \t]{0,32}:[ \t]{0,32}true|runAsUser[ \t]{0,32}:[ \t]{0,32}0|allow[_]?[Pp]rivilege[_]?[Ee]scalation[ \t]{0,32}:[ \t]{0,32}true|(?:CAP_)?SYS_ADMIN|"(?:Action|Principal)"[ \t]{0,32}:[ \t]{0,32}"\*"|NODE_TLS_REJECT_UNAUTHORIZED[ \t]{0,32}[:=][ \t]{0,32}['"]?0/i
 
 /**
  * Scan repository sources (including root/infra/k8s/terraform/docker/.env files outside route
@@ -289,7 +392,9 @@ export function extractStaticSecretsAndIacLeads(
   const limit = Math.max(1, Math.min(options.limit ?? 40, 200))
   const maxFileBytes = Math.max(4096, options.maxFileBytes ?? 512 * 1024)
   const routeByModule = new Map<string, ProgramRoute>()
-  for (const route of [...routes].sort((a, b) => a.path.localeCompare(b.path) || a.method.localeCompare(b.method))) {
+  for (const route of [...routes].sort(
+    (a, b) => a.path.localeCompare(b.path) || a.method.localeCompare(b.method),
+  )) {
     const mod = routeModuleKey(route.path)
     if (mod && !routeByModule.has(mod)) routeByModule.set(mod, route)
   }
@@ -304,16 +409,20 @@ export function extractStaticSecretsAndIacLeads(
     if (leads.length >= limit) break
     const matchedModule = modules.find(mod => fileInModule(file.path, mod))
     const relatedRoute = matchedModule ? routeByModule.get(matchedModule) : undefined
-    const looksIac = IAC_FILE_RE.test(file.path)
-      || /\b(?:resource|module)\s+["']/.test(file.content.slice(0, 2048))
-      || /\b(?:apiVersion|kind\s*:\s*(?:Deployment|Pod|DaemonSet|StatefulSet|Role|ClusterRole)|services\s*:)\b/.test(file.content.slice(0, 2048))
+    const looksIac =
+      IAC_FILE_RE.test(file.path) ||
+      /\b(?:resource|module)\s+["']/.test(file.content.slice(0, 2048)) ||
+      /\b(?:apiVersion|kind\s*:\s*(?:Deployment|Pod|DaemonSet|StatefulSet|Role|ClusterRole)|services\s*:)\b/.test(
+        file.content.slice(0, 2048),
+      )
     const lines = file.content.split('\n')
     for (let i = 0; i < lines.length; i += 1) {
       if (leads.length >= limit) break
       const line = lines[i]
       if (!line || line.length > 4096) continue
       const trimmed = line.trim()
-      if (trimmed.startsWith('//') || trimmed.startsWith('#') && !/\.env/i.test(file.path)) continue
+      if (trimmed.startsWith('//') || (trimmed.startsWith('#') && !/\.env/i.test(file.path)))
+        continue
       for (const pattern of SECRET_HINT_PATTERNS) {
         if (!pattern.re.test(line)) continue
         const at = `${file.path}:${i + 1}`.slice(0, 160)
@@ -329,7 +438,9 @@ export function extractStaticSecretsAndIacLeads(
             note: pattern.note,
             severity: 'high',
             ...(matchedModule ? { module: matchedModule } : {}),
-            ...(relatedRoute ? { routeId: relatedRoute.id, method: relatedRoute.method, path: relatedRoute.path } : {}),
+            ...(relatedRoute
+              ? { routeId: relatedRoute.id, method: relatedRoute.method, path: relatedRoute.path }
+              : {}),
           })
         }
         break
@@ -348,9 +459,13 @@ export function extractStaticSecretsAndIacLeads(
             line: i + 1,
             at,
             note: pattern.note,
-            severity: /privileged|root|wildcard|SYS_ADMIN|TLS/i.test(pattern.note) ? 'high' : 'medium',
+            severity: /privileged|root|wildcard|SYS_ADMIN|TLS/i.test(pattern.note)
+              ? 'high'
+              : 'medium',
             ...(matchedModule ? { module: matchedModule } : {}),
-            ...(relatedRoute ? { routeId: relatedRoute.id, method: relatedRoute.method, path: relatedRoute.path } : {}),
+            ...(relatedRoute
+              ? { routeId: relatedRoute.id, method: relatedRoute.method, path: relatedRoute.path }
+              : {}),
           })
         }
         break
@@ -392,7 +507,9 @@ export function deriveGraphCodeHints(
   for (const module of modules) {
     const candidates = byModule.get(module)
     if (!candidates) continue
-    const scoped = candidates.filter(file => file.content.length <= 512 * 1024 && HINT_PREFILTER_RE.test(file.content))
+    const scoped = candidates.filter(
+      file => file.content.length <= 512 * 1024 && HINT_PREFILTER_RE.test(file.content),
+    )
     if (!scoped.length) continue
     const hints = collectModuleCodeHints(scoped, module, { limit: maxHints })
     if (hints.length) out[module] = hints
@@ -419,14 +536,20 @@ export function collectModuleCodeHints(
     if (hints.length >= limit) break
     if (module && !fileInModule(file.path, module)) continue
     const lines = file.content.split('\n')
-    const looksIac = IAC_FILE_RE.test(file.path) || /\b(?:resource|module)\s+["']/.test(file.content.slice(0, 2048))
+    const looksIac =
+      IAC_FILE_RE.test(file.path) ||
+      /\b(?:resource|module)\s+["']/.test(file.content.slice(0, 2048))
     for (let i = 0; i < lines.length; i += 1) {
       if (hints.length >= limit) break
       const line = lines[i]
       if (!line || line.length > 4096) continue
       for (const pattern of SECRET_HINT_PATTERNS) {
         if (!pattern.re.test(line)) continue
-        hints.push({ kind: 'secret', at: `${file.path}:${i + 1}`.slice(0, 160), note: pattern.note })
+        hints.push({
+          kind: 'secret',
+          at: `${file.path}:${i + 1}`.slice(0, 160),
+          note: pattern.note,
+        })
         break
       }
       if (!looksIac || hints.length >= limit) continue

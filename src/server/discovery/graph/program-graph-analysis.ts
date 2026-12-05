@@ -4,15 +4,32 @@
  */
 import { guardLabelEnforces, type GuardVerdictIndex } from '../audit/guard-body-liveness.ts'
 import {
-  ADMIN_GUARD_RE, AUTH_GUARD_RE, TENANT_GUARD_RE, detectSinks, routeParamNames,
+  ADMIN_GUARD_RE,
+  AUTH_GUARD_RE,
+  TENANT_GUARD_RE,
+  detectSinks,
+  routeParamNames,
 } from './program-graph-helpers.ts'
 import type {
-  CodeSliceHint, CodeToRuntimeHypothesis, ProgramGraph, ProgramRoute, ProgramSinkKind, ReversePathOptions,
-  RouteSinkPath, SiblingGuardIndex,
+  CodeSliceHint,
+  CodeToRuntimeHypothesis,
+  ProgramGraph,
+  ProgramRoute,
+  ProgramSinkKind,
+  ReversePathOptions,
+  RouteSinkPath,
+  SiblingGuardIndex,
 } from './program-graph-types.ts'
 import {
-  PUBLIC_AUTH_EXEMPT_ROUTE_RE, buildSiblingGuardIndex, collectModuleCodeHints, diffMiddlewarePolicies,
-  guardsByFamily, iterateRouteSinkPaths, programGraphIndex, resolveRouteForLocation, resolveRouteSinkPaths,
+  PUBLIC_AUTH_EXEMPT_ROUTE_RE,
+  buildSiblingGuardIndex,
+  collectModuleCodeHints,
+  diffMiddlewarePolicies,
+  guardsByFamily,
+  iterateRouteSinkPaths,
+  programGraphIndex,
+  resolveRouteForLocation,
+  resolveRouteSinkPaths,
   routeModuleKey,
 } from './program-graph-query.ts'
 
@@ -48,7 +65,8 @@ export interface CommitDiffInput {
   diff: string
 }
 
-const ROUTE_DIFF_RE = /(?:\.\s*(?:get|post|put|patch|delete|route|use)\s*\(|@(?:Get|Post|Put|Patch|Delete|Request)Mapping|@(?:Router|app)\.(?:get|post|route)|\b(?:path|re_path)\s*\(|\bresources\s+:|(?:GET|POST|PUT|PATCH|DELETE)\s+["'`]\/)/i
+const ROUTE_DIFF_RE =
+  /(?:\.\s*(?:get|post|put|patch|delete|route|use)\s*\(|@(?:Get|Post|Put|Patch|Delete|Request)Mapping|@(?:Router|app)\.(?:get|post|route)|\b(?:path|re_path)\s*\(|\bresources\s+:|(?:GET|POST|PUT|PATCH|DELETE)\s+["'`]\/)/i
 
 export function mineSecurityRelevantCommitDiffs(
   commits: readonly CommitDiffInput[],
@@ -94,38 +112,66 @@ export function mineSecurityRelevantCommitDiffs(
       if (raw.startsWith('+') && !raw.startsWith('+++')) {
         if (!signal) {
           signal = {
-            sha: commit.sha, subject: commit.subject, ...(commit.committedAt ? { committedAt: commit.committedAt } : {}),
-            file: currentFile, change: 'added', sinkKinds: [], routeTouched: false,
-            authMiddlewareTouched: false, securityRelevant: false, reasons: [], lines: [],
+            sha: commit.sha,
+            subject: commit.subject,
+            ...(commit.committedAt ? { committedAt: commit.committedAt } : {}),
+            file: currentFile,
+            change: 'added',
+            sinkKinds: [],
+            routeTouched: false,
+            authMiddlewareTouched: false,
+            securityRelevant: false,
+            reasons: [],
+            lines: [],
           }
         }
         const body = raw.slice(1)
         const sinks = detectSinks(body).map(hit => hit.kind)
         if (sinks.length && signal.lines.length < maxLines) {
-          signal.lines.push({ line: newLine, change: 'added', snippet: body.trim().slice(0, 240), sinkKinds: sinks })
+          signal.lines.push({
+            line: newLine,
+            change: 'added',
+            snippet: body.trim().slice(0, 240),
+            sinkKinds: sinks,
+          })
         }
         for (const kind of sinks) if (!signal.sinkKinds.includes(kind)) signal.sinkKinds.push(kind)
         if (ROUTE_DIFF_RE.test(body)) signal.routeTouched = true
-        if (AUTH_GUARD_RE.test(body) || ADMIN_GUARD_RE.test(body) || TENANT_GUARD_RE.test(body)) signal.authMiddlewareTouched = true
+        if (AUTH_GUARD_RE.test(body) || ADMIN_GUARD_RE.test(body) || TENANT_GUARD_RE.test(body))
+          signal.authMiddlewareTouched = true
         newLine += 1
         continue
       }
       if (raw.startsWith('-') && !raw.startsWith('---')) {
         if (!signal) {
           signal = {
-            sha: commit.sha, subject: commit.subject, ...(commit.committedAt ? { committedAt: commit.committedAt } : {}),
-            file: currentFile, change: 'removed', sinkKinds: [], routeTouched: false,
-            authMiddlewareTouched: false, securityRelevant: false, reasons: [], lines: [],
+            sha: commit.sha,
+            subject: commit.subject,
+            ...(commit.committedAt ? { committedAt: commit.committedAt } : {}),
+            file: currentFile,
+            change: 'removed',
+            sinkKinds: [],
+            routeTouched: false,
+            authMiddlewareTouched: false,
+            securityRelevant: false,
+            reasons: [],
+            lines: [],
           }
         }
         const body = raw.slice(1)
         const sinks = detectSinks(body).map(hit => hit.kind)
         if (sinks.length && signal.lines.length < maxLines) {
-          signal.lines.push({ line: removedLine, change: 'removed', snippet: body.trim().slice(0, 240), sinkKinds: sinks })
+          signal.lines.push({
+            line: removedLine,
+            change: 'removed',
+            snippet: body.trim().slice(0, 240),
+            sinkKinds: sinks,
+          })
         }
         for (const kind of sinks) if (!signal.sinkKinds.includes(kind)) signal.sinkKinds.push(kind)
         if (ROUTE_DIFF_RE.test(body)) signal.routeTouched = true
-        if (AUTH_GUARD_RE.test(body) || ADMIN_GUARD_RE.test(body) || TENANT_GUARD_RE.test(body)) signal.authMiddlewareTouched = true
+        if (AUTH_GUARD_RE.test(body) || ADMIN_GUARD_RE.test(body) || TENANT_GUARD_RE.test(body))
+          signal.authMiddlewareTouched = true
         removedLine += 1
         continue
       }
@@ -144,16 +190,28 @@ export function mineSecurityRelevantCommitDiffs(
     if (signal.routeTouched) reasons.push('touches route declaration')
     if (signal.authMiddlewareTouched) reasons.push('touches auth/RBAC/tenant guard')
     signal.reasons = reasons
-    signal.securityRelevant = reasons.length > 0 && (signal.sinkKinds.length > 0 || signal.authMiddlewareTouched)
-    if (signal.lines.some(line => line.change === 'removed') && signal.lines.every(line => line.change === 'removed')) signal.change = 'removed'
-    else if (signal.lines.some(line => line.change === 'added') && signal.lines.some(line => line.change === 'removed')) signal.change = 'modified'
+    signal.securityRelevant =
+      reasons.length > 0 && (signal.sinkKinds.length > 0 || signal.authMiddlewareTouched)
+    if (
+      signal.lines.some(line => line.change === 'removed') &&
+      signal.lines.every(line => line.change === 'removed')
+    )
+      signal.change = 'removed'
+    else if (
+      signal.lines.some(line => line.change === 'added') &&
+      signal.lines.some(line => line.change === 'removed')
+    )
+      signal.change = 'modified'
   }
   return out.filter(signal => signal.securityRelevant)
 }
 
 export function deriveCodeToRuntimeHypotheses(
   graph: ProgramGraph,
-  options: ReversePathOptions & { recentDiffSignals?: readonly CommitDiffSignal[]; /** body-inspected guard verdict index (`collectVacuousGuardNames`) */ vacuousGuards?: GuardVerdictIndex } = {},
+  options: ReversePathOptions & {
+    recentDiffSignals?: readonly CommitDiffSignal[]
+    /** body-inspected guard verdict index (`collectVacuousGuardNames`) */ vacuousGuards?: GuardVerdictIndex
+  } = {},
 ): CodeToRuntimeHypothesis[] {
   const maxDepth = options.maxDepth ?? 7
   const hypotheses: CodeToRuntimeHypothesis[] = []
@@ -166,29 +224,63 @@ export function deriveCodeToRuntimeHypotheses(
   const guardIndex = buildSiblingGuardIndex(graph)
 
   for (const route of graph.routes) {
-    const adminPath = /\/(?:admin|internal|manage|management|backoffice|staff|console|superuser)(?:\/|$)/i.test(route.path)
+    const adminPath =
+      /\/(?:admin|internal|manage|management|backoffice|staff|console|superuser)(?:\/|$)/i.test(
+        route.path,
+      )
     const adminHandler = /(?:admin|backoffice|superuser|staff)/i.test(route.handler)
-    const adminNamed = route.guards.some(guard => ADMIN_GUARD_RE.test(guard)), hasAdminGuard = route.guards.some(guard => guardLabelEnforces(guard, options.vacuousGuards, 'admin')) // C6-P1: only a proven body suppresses; a name only ranks
-    const guardDiffEvidence = guardDiffsForRoute(route, guardIndex)
-      .map(diff => `missing_guard=${diff.guard} ${diff.symbol}@${diff.at} (sibling ${diff.sibling})`)
+    const adminNamed = route.guards.some(guard => ADMIN_GUARD_RE.test(guard)),
+      hasAdminGuard = route.guards.some(guard =>
+        guardLabelEnforces(guard, options.vacuousGuards, 'admin'),
+      ) // C6-P1: only a proven body suppresses; a name only ranks
+    const guardDiffEvidence = guardDiffsForRoute(route, guardIndex).map(
+      diff => `missing_guard=${diff.guard} ${diff.symbol}@${diff.at} (sibling ${diff.sibling})`,
+    )
     if ((adminPath || adminHandler) && !hasAdminGuard) {
       push({
-        id: `hyp:admin:${route.id}`, kind: 'admin_route_missing_admin_guard', severity: 'high', confidence: adminPath ? (adminNamed ? 0.6 : 0.82) : (adminNamed ? 0.48 : 0.68),
-        framework: route.framework, method: route.method, path: route.path, file: route.file, line: route.line,
-        routeId: route.id, rationale: `Privileged route ${route.method} ${route.path} has no admin/RBAC middleware in its mounted chain.`,
-        evidence: [`guards=[${route.guards.join(', ')}]`, `middleware=[${route.middleware.join(', ')}]`, ...guardDiffEvidence],
+        id: `hyp:admin:${route.id}`,
+        kind: 'admin_route_missing_admin_guard',
+        severity: 'high',
+        confidence: adminPath ? (adminNamed ? 0.6 : 0.82) : adminNamed ? 0.48 : 0.68,
+        framework: route.framework,
+        method: route.method,
+        path: route.path,
+        file: route.file,
+        line: route.line,
+        routeId: route.id,
+        rationale: `Privileged route ${route.method} ${route.path} has no admin/RBAC middleware in its mounted chain.`,
+        evidence: [
+          `guards=[${route.guards.join(', ')}]`,
+          `middleware=[${route.middleware.join(', ')}]`,
+          ...guardDiffEvidence,
+        ],
         probeClass: 'auth_bypass',
       })
     }
     const tenantParam = route.input.params.some(name => /^(?:id|pk|.*_id|.*Id)$/.test(name))
     const mutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(route.method)
-    const tenantNamed = route.guards.some(guard => TENANT_GUARD_RE.test(guard)), hasTenantGuard = route.guards.some(guard => guardLabelEnforces(guard, options.vacuousGuards, 'tenant')) // C6-P1: name = rank hint only
+    const tenantNamed = route.guards.some(guard => TENANT_GUARD_RE.test(guard)),
+      hasTenantGuard = route.guards.some(guard =>
+        guardLabelEnforces(guard, options.vacuousGuards, 'tenant'),
+      ) // C6-P1: name = rank hint only
     if (tenantParam && mutating && !hasTenantGuard) {
       push({
-        id: `hyp:tenant:${route.id}`, kind: 'tenant_param_without_scope', severity: 'high', confidence: tenantNamed ? 0.5 : 0.7,
-        framework: route.framework, method: route.method, path: route.path, file: route.file, line: route.line,
-        routeId: route.id, rationale: `Mutating ${route.method} ${route.path} reads an object identifier (${route.input.params.join(', ')}) without a tenant/ownership guard.`,
-        evidence: [`params=[${route.input.params.join(', ')}]`, `guards=[${route.guards.join(', ')}]`, ...guardDiffEvidence],
+        id: `hyp:tenant:${route.id}`,
+        kind: 'tenant_param_without_scope',
+        severity: 'high',
+        confidence: tenantNamed ? 0.5 : 0.7,
+        framework: route.framework,
+        method: route.method,
+        path: route.path,
+        file: route.file,
+        line: route.line,
+        routeId: route.id,
+        rationale: `Mutating ${route.method} ${route.path} reads an object identifier (${route.input.params.join(', ')}) without a tenant/ownership guard.`,
+        evidence: [
+          `params=[${route.input.params.join(', ')}]`,
+          `guards=[${route.guards.join(', ')}]`,
+          ...guardDiffEvidence,
+        ],
         probeClass: 'bola_bfla',
       })
     }
@@ -197,22 +289,44 @@ export function deriveCodeToRuntimeHypotheses(
   for (const path of resolveRouteSinkPaths(graph, { maxDepth, maxPaths: options.maxPaths })) {
     const noAuth = path.dominatingGuards.length === 0
     if (!noAuth) continue
-    const severity = path.sinkKind === 'db_query' || path.sinkKind === 'command' ? 'critical'
-      : path.sinkKind === 'outbound_fetch' || path.sinkKind === 'template' || path.sinkKind === 'file' ? 'high' : 'medium'
+    const severity =
+      path.sinkKind === 'db_query' || path.sinkKind === 'command'
+        ? 'critical'
+        : path.sinkKind === 'outbound_fetch' ||
+            path.sinkKind === 'template' ||
+            path.sinkKind === 'file'
+          ? 'high'
+          : 'medium'
     push({
-      id: `hyp:sink:${path.routeId}:${path.sinkId}`, kind: 'unauthenticated_sink', severity,
-      confidence: 0.62, framework: path.route.framework, method: path.route.method, path: path.route.path,
-      file: path.sinkFile, line: path.sinkLine, sinkKind: path.sinkKind, routeId: path.routeId,
+      id: `hyp:sink:${path.routeId}:${path.sinkId}`,
+      kind: 'unauthenticated_sink',
+      severity,
+      confidence: 0.62,
+      framework: path.route.framework,
+      method: path.route.method,
+      path: path.route.path,
+      file: path.sinkFile,
+      line: path.sinkLine,
+      sinkKind: path.sinkKind,
+      routeId: path.routeId,
       rationale: `${path.sinkKind} sink at ${path.sinkFile}:${path.sinkLine} is reachable from ${path.route.method} ${path.route.path} (${path.hops} hops) with no dominating auth guard.`,
       evidence: path.chain.map(hop => `${hop.symbol} @ ${hop.file}:${hop.line}`),
-      probeClass: path.sinkKind === 'db_query' || path.sinkKind === 'command' ? 'injection'
-        : path.sinkKind === 'outbound_fetch' ? 'ssrf' : 'code_review',
+      probeClass:
+        path.sinkKind === 'db_query' || path.sinkKind === 'command'
+          ? 'injection'
+          : path.sinkKind === 'outbound_fetch'
+            ? 'ssrf'
+            : 'code_review',
     })
   }
 
   for (const signal of options.recentDiffSignals ?? []) {
     if (!signal.securityRelevant) continue
-    const resolved = resolveRouteForLocation(graph, { file: signal.file, line: signal.lines[0]?.line ?? 1 }, { maxDepth })
+    const resolved = resolveRouteForLocation(
+      graph,
+      { file: signal.file, line: signal.lines[0]?.line ?? 1 },
+      { maxDepth },
+    )
     const sinkKind = signal.sinkKinds[0]
     push({
       id: `hyp:diff:${signal.sha}:${signal.file}`,
@@ -220,14 +334,22 @@ export function deriveCodeToRuntimeHypotheses(
       severity: sinkKind === 'db_query' || sinkKind === 'command' ? 'high' : 'medium',
       confidence: 0.58,
       framework: resolved?.route.framework ?? 'unknown',
-      ...(resolved ? { method: resolved.route.method, path: resolved.route.path, routeId: resolved.route.id } : {}),
+      ...(resolved
+        ? { method: resolved.route.method, path: resolved.route.path, routeId: resolved.route.id }
+        : {}),
       file: signal.file,
       line: signal.lines[0]?.line ?? 1,
       ...(sinkKind ? { sinkKind } : {}),
       rationale: `Recent commit ${signal.sha.slice(0, 12)} (${signal.subject}) ${signal.change} ${signal.file} touching ${signal.reasons.join('; ')}.`,
-      evidence: signal.lines.slice(0, 5).map(line => `${line.change} ${line.line}: ${line.snippet}`),
-      probeClass: sinkKind === 'db_query' || sinkKind === 'command' ? 'injection'
-        : sinkKind === 'outbound_fetch' ? 'ssrf' : 'auth_bypass',
+      evidence: signal.lines
+        .slice(0, 5)
+        .map(line => `${line.change} ${line.line}: ${line.snippet}`),
+      probeClass:
+        sinkKind === 'db_query' || sinkKind === 'command'
+          ? 'injection'
+          : sinkKind === 'outbound_fetch'
+            ? 'ssrf'
+            : 'auth_bypass',
     })
   }
 
@@ -260,7 +382,9 @@ export function deriveCodeToRuntimeHypotheses(
 
   // v7 M2: Value-free static secrets & IaC exposure leads.
   for (const lead of (graph.staticLeads ?? []).slice(0, 20)) {
-    const route = lead.routeId ? graph.routes.find(candidate => candidate.id === lead.routeId) : undefined
+    const route = lead.routeId
+      ? graph.routes.find(candidate => candidate.id === lead.routeId)
+      : undefined
     push({
       id: `hyp:static:${lead.kind}:${lead.file}:${lead.line}`,
       kind: 'static_secret_or_iac',
@@ -361,9 +485,8 @@ export function guardDiffsForRoute(
   const out: CodeSliceGuardDiff[] = []
   const reportedSymbols = new Set<string>()
   const limit = Math.max(1, Math.min(options.limit ?? 2, 4))
-  const families: Array<'admin' | 'tenant' | 'auth'> = options.includeAuthFamily === false
-    ? ['admin', 'tenant']
-    : ['admin', 'tenant', 'auth']
+  const families: Array<'admin' | 'tenant' | 'auth'> =
+    options.includeAuthFamily === false ? ['admin', 'tenant'] : ['admin', 'tenant', 'auth']
   for (const family of families) {
     if (out.length >= limit) break
     if (owned.has(family)) continue
@@ -423,25 +546,42 @@ function buildSliceFromRoute(
 ): CodeDataflowSlice {
   const maxHops = Math.max(1, Math.min(options.maxHops ?? 8, 8))
   const { nodeById } = programGraphIndex(graph)
-  const rawHops: Array<{ file: string; line: number; kind: CodeSliceHop['kind']; guards: string[] }> = []
+  const rawHops: Array<{
+    file: string
+    line: number
+    kind: CodeSliceHop['kind']
+    guards: string[]
+  }> = []
   if (sinkPath) {
     for (const hop of sinkPath.chain.slice(0, maxHops + 1)) {
-      const nodeGuards = hop.kind === 'sink' ? [] : boundedStringList(nodeById.get(hop.id)?.guards, 3)
+      const nodeGuards =
+        hop.kind === 'sink' ? [] : boundedStringList(nodeById.get(hop.id)?.guards, 3)
       rawHops.push({
         file: hop.file,
         line: hop.line,
-        kind: hop.kind === 'route' || hop.kind === 'sink' || hop.kind === 'middleware' ? hop.kind : 'function',
+        kind:
+          hop.kind === 'route' || hop.kind === 'sink' || hop.kind === 'middleware'
+            ? hop.kind
+            : 'function',
         guards: nodeGuards,
       })
     }
   } else {
     rawHops.push({ file: route.file, line: route.line, kind: 'route', guards: [] })
-    const handlerNode = graph.nodes.find(node =>
-      node.kind === 'function' && node.symbol === route.handler && node.file === (route.handlerFile ?? route.file))
-    if (handlerNode) rawHops.push({ file: handlerNode.file, line: handlerNode.line, kind: 'function', guards: [] })
+    const handlerNode = graph.nodes.find(
+      node =>
+        node.kind === 'function' &&
+        node.symbol === route.handler &&
+        node.file === (route.handlerFile ?? route.file),
+    )
+    if (handlerNode)
+      rawHops.push({ file: handlerNode.file, line: handlerNode.line, kind: 'function', guards: [] })
   }
 
-  const root = commonDirPrefix([...rawHops.map(hop => hop.file), ...(sinkPath ? [sinkPath.sinkFile] : [])])
+  const root = commonDirPrefix([
+    ...rawHops.map(hop => hop.file),
+    ...(sinkPath ? [sinkPath.sinkFile] : []),
+  ])
   const hops: CodeSliceHop[] = rawHops.map(hop => ({
     at: relativeAt(hop.file, hop.line, root),
     ...(hop.kind !== 'function' ? { kind: hop.kind } : {}),
@@ -480,7 +620,14 @@ function buildSliceFromRoute(
     guards: boundedStringList(route.guards, 6).map(guard => guard.slice(0, 48)),
     ...(root ? { root: root.slice(0, 120) } : {}),
     hops,
-    ...(sinkPath ? { sink: { at: relativeAt(sinkPath.sinkFile, sinkPath.sinkLine, root), kind: sinkPath.sinkKind } } : {}),
+    ...(sinkPath
+      ? {
+          sink: {
+            at: relativeAt(sinkPath.sinkFile, sinkPath.sinkLine, root),
+            kind: sinkPath.sinkKind,
+          },
+        }
+      : {}),
     ...(guardDiff.length ? { guardDiff } : {}),
     ...(hints.length ? { hints } : {}),
   }
@@ -489,11 +636,13 @@ function buildSliceFromRoute(
 /** Pick the strongest sink path per route (db/command > network/template/file > rest, then depth). */
 function bestSinkPath(paths: readonly RouteSinkPath[]): RouteSinkPath | null {
   if (!paths.length) return null
-  return [...paths].sort((a, b) =>
-    sinkKindRank(b.sinkKind) - sinkKindRank(a.sinkKind) ||
-    b.hops - a.hops ||
-    a.sinkId.localeCompare(b.sinkId) ||
-    a.routeId.localeCompare(b.routeId))[0]
+  return [...paths].sort(
+    (a, b) =>
+      sinkKindRank(b.sinkKind) - sinkKindRank(a.sinkKind) ||
+      b.hops - a.hops ||
+      a.sinkId.localeCompare(b.sinkId) ||
+      a.routeId.localeCompare(b.routeId),
+  )[0]
 }
 
 /**
@@ -505,34 +654,54 @@ function bestSinkPath(paths: readonly RouteSinkPath[]): RouteSinkPath | null {
  */
 export function buildCodeDataflowSlice(
   graph: ProgramGraph,
-  routeRef: string | Pick<ProgramRoute, 'id' | 'method' | 'path'> | { routeId?: string; method?: string; path?: string },
+  routeRef:
+    | string
+    | Pick<ProgramRoute, 'id' | 'method' | 'path'>
+    | { routeId?: string; method?: string; path?: string },
   options: CodeSliceBuildOptions = {},
 ): CodeDataflowSlice | null {
   const route = resolveSliceRoute(graph, routeRef)
   if (!route) return null
   const maxHops = Math.max(1, Math.min(options.maxHops ?? 8, 8))
   // Lazy per-route walk unless the caller shares a precomputed set: no global path budget can starve late routes.
-  const path = bestSinkPath(options.sinkPaths?.filter(candidate => candidate.routeId === route.id) ?? [...iterateRouteSinkPaths(graph, route.id, { maxDepth: maxHops })])
+  const path = bestSinkPath(
+    options.sinkPaths?.filter(candidate => candidate.routeId === route.id) ?? [
+      ...iterateRouteSinkPaths(graph, route.id, { maxDepth: maxHops }),
+    ],
+  )
   const slice = buildSliceFromRoute(graph, route, path, options)
   return renderCodeDataflowSlice(slice, options.maxBytes ?? CODE_DATAFLOW_SLICE_MAX_BYTES).slice
 }
 
 function resolveSliceRoute(
   graph: ProgramGraph,
-  routeRef: string | Pick<ProgramRoute, 'id' | 'method' | 'path'> | { routeId?: string; method?: string; path?: string },
+  routeRef:
+    | string
+    | Pick<ProgramRoute, 'id' | 'method' | 'path'>
+    | { routeId?: string; method?: string; path?: string },
 ): ProgramRoute | null {
-  const candidate = (typeof routeRef === 'string' ? { id: routeRef } : routeRef) as { id?: string; routeId?: string; method?: string; path?: string }
+  const candidate = (typeof routeRef === 'string' ? { id: routeRef } : routeRef) as {
+    id?: string
+    routeId?: string
+    method?: string
+    path?: string
+  }
   const id = candidate.id ?? candidate.routeId
   const byId = id ? programGraphIndex(graph).routeById.get(id) : undefined
   if (byId) return byId
-  let method = candidate.method?.toUpperCase(), path = candidate.path
+  let method = candidate.method?.toUpperCase(),
+    path = candidate.path
   if (typeof routeRef === 'string') {
     const methodMatch = /^([A-Za-z]+)\s+(.+)$/.exec(routeRef.trim())
     method = methodMatch?.[1].toUpperCase()
     path = (methodMatch ? methodMatch[2] : routeRef.trim()).trim()
   }
   if (path === undefined || (!path && typeof routeRef !== 'string')) return null
-  return graph.routes.find(route => route.path === path && (!method || route.method.toUpperCase() === method)) ?? null
+  return (
+    graph.routes.find(
+      route => route.path === path && (!method || route.method.toUpperCase() === method),
+    ) ?? null
+  )
 }
 
 /**
@@ -572,8 +741,14 @@ export function renderCodeDataflowSlice(
       slice = guardDiff.length ? { ...slice, guardDiff } : omit(slice, 'guardDiff')
       continue
     }
-    if (slice.input && (slice.input.query?.length || slice.input.body?.length || slice.input.schemas?.length)) {
-      slice = { ...slice, input: slice.input.params?.length ? { params: slice.input.params } : undefined }
+    if (
+      slice.input &&
+      (slice.input.query?.length || slice.input.body?.length || slice.input.schemas?.length)
+    ) {
+      slice = {
+        ...slice,
+        input: slice.input.params?.length ? { params: slice.input.params } : undefined,
+      }
       if (!slice.input) slice = omit(slice, 'input')
       continue
     }
@@ -584,7 +759,10 @@ export function renderCodeDataflowSlice(
       continue
     }
     if (slice.hops.some(hop => hop.guards?.length)) {
-      slice = { ...slice, hops: slice.hops.map(hop => (hop.guards ? { at: hop.at, kind: hop.kind } : hop)) }
+      slice = {
+        ...slice,
+        hops: slice.hops.map(hop => (hop.guards ? { at: hop.at, kind: hop.kind } : hop)),
+      }
       continue
     }
     if (slice.input) {
@@ -662,7 +840,10 @@ function cloneSlice(slice: CodeDataflowSlice): CodeDataflowSlice {
   }
 }
 
-function omit<K extends keyof CodeDataflowSlice>(slice: CodeDataflowSlice, key: K): CodeDataflowSlice {
+function omit<K extends keyof CodeDataflowSlice>(
+  slice: CodeDataflowSlice,
+  key: K,
+): CodeDataflowSlice {
   const next = { ...slice }
   delete next[key]
   return next

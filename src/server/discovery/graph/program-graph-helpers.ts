@@ -6,7 +6,11 @@
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
 import { transportPathOf } from './nest-graphql-resolvers.ts'
 import type {
-  DelimiterIndex, LineIndex, ProgramRouteInput, ProgramSinkKind, SinkPattern,
+  DelimiterIndex,
+  LineIndex,
+  ProgramRouteInput,
+  ProgramSinkKind,
+  SinkPattern,
 } from './program-graph-types.ts'
 
 // ============================================================================
@@ -78,7 +82,11 @@ export function buildNewlineOffsets(text: string): number[] {
   return buildLineIndex(text).newlineOffsets as number[]
 }
 
-export function lineAtFromOffsets(offsets: readonly number[], index: number, textLength: number): number {
+export function lineAtFromOffsets(
+  offsets: readonly number[],
+  index: number,
+  textLength: number,
+): number {
   return lineAtOffset({ newlineOffsets: offsets, length: textLength }, index)
 }
 
@@ -343,7 +351,11 @@ export const MAX_TOTAL_WARNINGS = 200
 export const EMPTY_STRINGS: string[] = []
 
 function joinPaths(prefix: string, path: string): string {
-  if (prefix.length > MAX_MOUNT_PATH_LENGTH * 2 || path.length > MAX_MOUNT_PATH_LENGTH * 2 || prefix.length + path.length > MAX_MOUNT_PATH_LENGTH * 2) {
+  if (
+    prefix.length > MAX_MOUNT_PATH_LENGTH * 2 ||
+    path.length > MAX_MOUNT_PATH_LENGTH * 2 ||
+    prefix.length + path.length > MAX_MOUNT_PATH_LENGTH * 2
+  ) {
     const bounded = `${prefix.slice(0, MAX_MOUNT_PATH_LENGTH)}/${path.slice(0, MAX_MOUNT_PATH_LENGTH)}`
     return normalizeRouteTemplate(bounded, {
       preserveParamNames: true,
@@ -364,12 +376,14 @@ export function joinPathsBounded(
   context?: string,
 ): string | null {
   if (
-    prefix.length > MAX_MOUNT_PATH_LENGTH
-    || path.length > MAX_MOUNT_PATH_LENGTH
-    || prefix.length + path.length + 1 > MAX_MOUNT_PATH_LENGTH * 2
+    prefix.length > MAX_MOUNT_PATH_LENGTH ||
+    path.length > MAX_MOUNT_PATH_LENGTH ||
+    prefix.length + path.length + 1 > MAX_MOUNT_PATH_LENGTH * 2
   ) {
     if (warnings && warnings.length < MAX_FILE_WARNINGS) {
-      warnings.push(`Skipped route path exceeding ${MAX_MOUNT_PATH_LENGTH} chars${context ? ` (${context})` : ''}`)
+      warnings.push(
+        `Skipped route path exceeding ${MAX_MOUNT_PATH_LENGTH} chars${context ? ` (${context})` : ''}`,
+      )
     }
     return null
   }
@@ -379,7 +393,9 @@ export function joinPathsBounded(
   })
   if (joined.length > MAX_MOUNT_PATH_LENGTH) {
     if (warnings && warnings.length < MAX_FILE_WARNINGS) {
-      warnings.push(`Skipped route path exceeding ${MAX_MOUNT_PATH_LENGTH} chars${context ? ` (${context})` : ''}`)
+      warnings.push(
+        `Skipped route path exceeding ${MAX_MOUNT_PATH_LENGTH} chars${context ? ` (${context})` : ''}`,
+      )
     }
     return null
   }
@@ -400,9 +416,12 @@ export function routeParamNames(path: string): string[] {
   return names
 }
 
-export const AUTH_GUARD_RE = /\b(?:auth\w*|require\w*(?:Auth|User|Login|Token|Session|Admin|Role|Permission|Tenant|Org|Scope)\w*|isAuthenticated|ensure(?:Auth|LoggedIn)\w*|verify(?:Token|Jwt|Session)\w*|passport\w*|jwt\w*|session\w*|csrf\w*|xsrf\w*|rbac|acl|permission\w*|privilege\w*|guard\w*|currentUser|getCurrentUser|get_user|getUser|principal|identity|loginRequired)\b/i
-export const ADMIN_GUARD_RE = /\b(?:admin\w*|isAdmin|requireAdmin\w*|superuser\w*|staff\w*|role\w*|rbac|permission\w*|privilege\w*|policy\w*|hasRole|hasAuthority)/i
-export const TENANT_GUARD_RE = /(?:tenant|organization|organisation|orgId|org_id|account|workspace|membership|ownership|ownerId|owner_id|scopeCheck|belongsTo)/i
+export const AUTH_GUARD_RE =
+  /\b(?:auth\w*|require\w*(?:Auth|User|Login|Token|Session|Admin|Role|Permission|Tenant|Org|Scope)\w*|isAuthenticated|ensure(?:Auth|LoggedIn)\w*|verify(?:Token|Jwt|Session)\w*|passport\w*|jwt\w*|session\w*|csrf\w*|xsrf\w*|rbac|acl|permission\w*|privilege\w*|guard\w*|currentUser|getCurrentUser|get_user|getUser|principal|identity|loginRequired)\b/i
+export const ADMIN_GUARD_RE =
+  /\b(?:admin\w*|isAdmin|requireAdmin\w*|superuser\w*|staff\w*|role\w*|rbac|permission\w*|privilege\w*|policy\w*|hasRole|hasAuthority)/i
+export const TENANT_GUARD_RE =
+  /(?:tenant|organization|organisation|orgId|org_id|account|workspace|membership|ownership|ownerId|owner_id|scopeCheck|belongsTo)/i
 
 function looksLikeGuard(name: string): boolean {
   return AUTH_GUARD_RE.test(name) || ADMIN_GUARD_RE.test(name) || TENANT_GUARD_RE.test(name)
@@ -422,7 +441,13 @@ export function flattenMiddlewareTokens(
     if (!trimmed) continue
     if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
       if (depth < 4) {
-        flattenMiddlewareTokens(splitTopLevel(trimmed, 1, trimmed.length - 1), maxCount, depth + 1, seen, out)
+        flattenMiddlewareTokens(
+          splitTopLevel(trimmed, 1, trimmed.length - 1),
+          maxCount,
+          depth + 1,
+          seen,
+          out,
+        )
       }
       continue
     }
@@ -452,7 +477,17 @@ export function handlerNameFromToken(token: string): string {
   const direct = /^([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)$/.exec(trimmed)
   if (direct) return direct[1]
   const identifiers = [...trimmed.matchAll(/[A-Za-z_$][\w$]*/g)].map(m => m[0])
-  const keywords = new Set(['async', 'await', 'function', 'return', 'new', 'const', 'let', 'var', 'this'])
+  const keywords = new Set([
+    'async',
+    'await',
+    'function',
+    'return',
+    'new',
+    'const',
+    'let',
+    'var',
+    'this',
+  ])
   const filtered = identifiers.filter(name => !keywords.has(name))
   return filtered[filtered.length - 1] ?? 'anonymous'
 }
@@ -473,15 +508,23 @@ export function inputFromSignature(signature: string): ProgramRouteInput {
   for (const part of parts) {
     const nameMatch = /(?:^|[,(\s])(?:\.\.\.)?([A-Za-z_$][\w$]*)\s*(?::|$|=)/.exec(part.trim())
     if (nameMatch) {
-      if (/\bQuery\s*\(/.test(part) || /=\s*(?:None|null|undefined)/.test(part) || /=/.test(part)) input.query.push(nameMatch[1])
-      else if (/\bBody\s*\(/.test(part) || /\b(?:dto|payload|body|input|request)\b/i.test(nameMatch[1])) input.body.push(nameMatch[1])
+      if (/\bQuery\s*\(/.test(part) || /=\s*(?:None|null|undefined)/.test(part) || /=/.test(part))
+        input.query.push(nameMatch[1])
+      else if (
+        /\bBody\s*\(/.test(part) ||
+        /\b(?:dto|payload|body|input|request)\b/i.test(nameMatch[1])
+      )
+        input.body.push(nameMatch[1])
       else input.params.push(nameMatch[1])
     }
     const typeMatch = /:\s*([A-Z][A-Za-z0-9_]*)/.exec(part)
     if (typeMatch && !input.schemas.includes(typeMatch[1])) input.schemas.push(typeMatch[1])
     const annotationBody = /@RequestBody\s+(?:[\w<>[\],.]+\s+)?([A-Za-z_$][\w$]*)/.exec(part)
     if (annotationBody) input.body.push(annotationBody[1])
-    const annotationParam = /@(?:PathVariable|RequestParam)\s*(?:\([^)]*\))?\s*(?:[\w<>[\],.]+\s+)?([A-Za-z_$][\w$]*)/.exec(part)
+    const annotationParam =
+      /@(?:PathVariable|RequestParam)\s*(?:\([^)]*\))?\s*(?:[\w<>[\],.]+\s+)?([A-Za-z_$][\w$]*)/.exec(
+        part,
+      )
     if (annotationParam) input.params.push(annotationParam[1])
   }
   input.params = [...new Set(input.params)]
@@ -491,9 +534,39 @@ export function inputFromSignature(signature: string): ProgramRouteInput {
 }
 
 export const CALL_KEYWORDS = new Set([
-  'if', 'for', 'while', 'switch', 'catch', 'return', 'function', 'typeof', 'new', 'await', 'async',
-  'with', 'match', 'else', 'do', 'try', 'case', 'throw', 'delete', 'void', 'in', 'of', 'yield',
-  'print', 'super', 'this', 'self', 'lambda', 'def', 'end', 'begin', 'rescue', 'ensure',
+  'if',
+  'for',
+  'while',
+  'switch',
+  'catch',
+  'return',
+  'function',
+  'typeof',
+  'new',
+  'await',
+  'async',
+  'with',
+  'match',
+  'else',
+  'do',
+  'try',
+  'case',
+  'throw',
+  'delete',
+  'void',
+  'in',
+  'of',
+  'yield',
+  'print',
+  'super',
+  'this',
+  'self',
+  'lambda',
+  'def',
+  'end',
+  'begin',
+  'rescue',
+  'ensure',
 ])
 
 export function maskCode(body: string, hashComments: boolean): string {
@@ -502,7 +575,8 @@ export function maskCode(body: string, hashComments: boolean): string {
     const ch = body[i]
     if (ch === '"' || ch === "'" || ch === '`') {
       const end = skipQuoted(body, i)
-      out += ch + ' '.repeat(Math.max(0, end - i - 2)) + (end - 1 < body.length ? body[end - 1] : ch)
+      out +=
+        ch + ' '.repeat(Math.max(0, end - i - 2)) + (end - 1 < body.length ? body[end - 1] : ch)
       i = end - 1
       continue
     }
@@ -533,9 +607,10 @@ export function maskCode(body: string, hashComments: boolean): string {
 }
 
 export function collectCalls(maskedBody: string): string[] {
-  const bounded = maskedBody.length > MAX_FUNCTION_BODY_SCAN_BYTES
-    ? maskedBody.slice(0, MAX_FUNCTION_BODY_SCAN_BYTES)
-    : maskedBody
+  const bounded =
+    maskedBody.length > MAX_FUNCTION_BODY_SCAN_BYTES
+      ? maskedBody.slice(0, MAX_FUNCTION_BODY_SCAN_BYTES)
+      : maskedBody
   const calls: string[] = []
   const seen = new Set<string>()
   for (const match of bounded.matchAll(/(?<![\w$])([A-Za-z_$][\w$]{0,127})[ \t\r\n]{0,16}\(/g)) {
@@ -549,13 +624,34 @@ export function collectCalls(maskedBody: string): string[] {
 }
 
 const SINK_PATTERNS: readonly SinkPattern[] = [
-  { kind: 'db_query', re: /(?:\.[ \t]{0,8}(?:query|execute|raw|exec|prepare)|queryRaw|executeRaw|createQuery|createNativeQuery|findBySql|whereRaw|sequelize\.query|knex\.raw)[ \t]{0,8}\(/i },
-  { kind: 'db_query', re: /\b(?:select[ \t]+[^\r\n]{1,200}?[ \t]+from[ \t]+|insert[ \t]+into[ \t]+|update[ \t]+\w{1,64}[ \t]+set[ \t]+|delete[ \t]+from[ \t]+)/i },
-  { kind: 'outbound_fetch', re: /\b(?:fetch|axios(?:\.[A-Za-z]{1,16})?|got|superagent|http\.(?:get|request)|https\.(?:get|request)|requests\.(?:get|post|put|delete|request)|urllib\.request|session\.(?:get|post)|RestTemplate|WebClient|http\.(?:Get|Post)|NewRequest)[ \t]{0,8}\(/ },
-  { kind: 'template', re: /\b(?:render|render_template|renderTemplate|renderToString|ejs\.render|pug\.render|TemplateEngine|processTemplate|res\.render|sendFile)[ \t]{0,8}\(/ },
-  { kind: 'file', re: /\b(?:readFile|readFileSync|writeFile|writeFileSync|createReadStream|createWriteStream|FileInputStream|Files\.(?:read|write|newInputStream)|os\.(?:Open|ReadFile|WriteFile)|fs\.(?:read|write))\b/ },
-  { kind: 'command', re: /\b(?:exec|execSync|spawn|spawnSync|execFile|child_process|Runtime\.getRuntime|ProcessBuilder|os\.system|subprocess\.(?:run|call|Popen)|Open3|system)[ \t]{0,8}\(/ },
-  { kind: 'redirect', re: /\b(?:redirect|res\.redirect|location\.href|sendRedirect|Redirect)[ \t]{0,8}\(/ },
+  {
+    kind: 'db_query',
+    re: /(?:\.[ \t]{0,8}(?:query|execute|raw|exec|prepare)|queryRaw|executeRaw|createQuery|createNativeQuery|findBySql|whereRaw|sequelize\.query|knex\.raw)[ \t]{0,8}\(/i,
+  },
+  {
+    kind: 'db_query',
+    re: /\b(?:select[ \t]+[^\r\n]{1,200}?[ \t]+from[ \t]+|insert[ \t]+into[ \t]+|update[ \t]+\w{1,64}[ \t]+set[ \t]+|delete[ \t]+from[ \t]+)/i,
+  },
+  {
+    kind: 'outbound_fetch',
+    re: /\b(?:fetch|axios(?:\.[A-Za-z]{1,16})?|got|superagent|http\.(?:get|request)|https\.(?:get|request)|requests\.(?:get|post|put|delete|request)|urllib\.request|session\.(?:get|post)|RestTemplate|WebClient|http\.(?:Get|Post)|NewRequest)[ \t]{0,8}\(/,
+  },
+  {
+    kind: 'template',
+    re: /\b(?:render|render_template|renderTemplate|renderToString|ejs\.render|pug\.render|TemplateEngine|processTemplate|res\.render|sendFile)[ \t]{0,8}\(/,
+  },
+  {
+    kind: 'file',
+    re: /\b(?:readFile|readFileSync|writeFile|writeFileSync|createReadStream|createWriteStream|FileInputStream|Files\.(?:read|write|newInputStream)|os\.(?:Open|ReadFile|WriteFile)|fs\.(?:read|write))\b/,
+  },
+  {
+    kind: 'command',
+    re: /\b(?:exec|execSync|spawn|spawnSync|execFile|child_process|Runtime\.getRuntime|ProcessBuilder|os\.system|subprocess\.(?:run|call|Popen)|Open3|system)[ \t]{0,8}\(/,
+  },
+  {
+    kind: 'redirect',
+    re: /\b(?:redirect|res\.redirect|location\.href|sendRedirect|Redirect)[ \t]{0,8}\(/,
+  },
 ]
 
 export function detectSinks(body: string): Array<{ kind: ProgramSinkKind; index: number }> {
@@ -570,7 +666,14 @@ export function detectSinks(body: string): Array<{ kind: ProgramSinkKind; index:
   return hits
 }
 
-export const JS_METHOD_MODIFIERS = new Set(['public', 'private', 'protected', 'static', 'async', 'readonly'])
+export const JS_METHOD_MODIFIERS = new Set([
+  'public',
+  'private',
+  'protected',
+  'static',
+  'async',
+  'readonly',
+])
 const JAVA_VISIBILITY_MODIFIERS = new Set(['public', 'protected', 'private'])
 
 export function isJsIdentStart(code: number): boolean {
@@ -590,11 +693,18 @@ function isJavaIdentPart(code: number): boolean {
 }
 
 function isJavaTypePrefixChar(code: number): boolean {
-  return isJavaIdentPart(code)
-    || code === 32 || code === 9 // space, tab
-    || code === 60 || code === 62 // < >
-    || code === 91 || code === 93 // [ ]
-    || code === 44 || code === 46 || code === 63 // , . ?
+  return (
+    isJavaIdentPart(code) ||
+    code === 32 ||
+    code === 9 || // space, tab
+    code === 60 ||
+    code === 62 || // < >
+    code === 91 ||
+    code === 93 || // [ ]
+    code === 44 ||
+    code === 46 ||
+    code === 63
+  ) // , . ?
 }
 
 export function isWsChar(code: number): boolean {
@@ -613,24 +723,37 @@ export function scanJavaMethodHeaders(
     const nl = content.indexOf('\n', lineStart)
     const lineEnd = nl < 0 ? len : nl
     let p = lineStart
-    while (p < lineEnd && (content.charCodeAt(p) === 32 || content.charCodeAt(p) === 9 || content.charCodeAt(p) === 13)) p += 1
+    while (
+      p < lineEnd &&
+      (content.charCodeAt(p) === 32 || content.charCodeAt(p) === 9 || content.charCodeAt(p) === 13)
+    )
+      p += 1
     const nextLineStart = nl < 0 ? len : nl + 1
 
     if (p < lineEnd) {
       const c0 = content.charCodeAt(p)
       const c1 = p + 1 < lineEnd ? content.charCodeAt(p + 1) : 0
-      const isCommentOrAnnotation = c0 === 64 || c0 === 42 || (c0 === 47 && (c1 === 47 || c1 === 42))
+      const isCommentOrAnnotation =
+        c0 === 64 || c0 === 42 || (c0 === 47 && (c1 === 47 || c1 === 42))
       if (!isCommentOrAnnotation) {
         const openParen = content.indexOf('(', p)
         if (openParen > p && openParen < lineEnd) {
           let nameEnd = openParen - 1
-          while (nameEnd >= p && (content.charCodeAt(nameEnd) === 32 || content.charCodeAt(nameEnd) === 9)) nameEnd -= 1
+          while (
+            nameEnd >= p &&
+            (content.charCodeAt(nameEnd) === 32 || content.charCodeAt(nameEnd) === 9)
+          )
+            nameEnd -= 1
           nameEnd += 1
           let nameStart = nameEnd
           while (nameStart > p && isJavaIdentPart(content.charCodeAt(nameStart - 1))) nameStart -= 1
           if (nameStart < nameEnd && isJavaIdentStart(content.charCodeAt(nameStart))) {
             let prefixEnd = nameStart
-            while (prefixEnd > p && (content.charCodeAt(prefixEnd - 1) === 32 || content.charCodeAt(prefixEnd - 1) === 9)) prefixEnd -= 1
+            while (
+              prefixEnd > p &&
+              (content.charCodeAt(prefixEnd - 1) === 32 || content.charCodeAt(prefixEnd - 1) === 9)
+            )
+              prefixEnd -= 1
             if (prefixEnd < nameStart && prefixEnd > p) {
               let validPrefix = true
               let hasWord = false
@@ -667,11 +790,22 @@ export function scanJavaMethodHeaders(
 }
 
 export function valueOrFallback(value: string): ProgramRouteInput {
-  return { params: routeParamNames(value), query: EMPTY_STRINGS, body: EMPTY_STRINGS, schemas: EMPTY_STRINGS }
+  return {
+    params: routeParamNames(value),
+    query: EMPTY_STRINGS,
+    body: EMPTY_STRINGS,
+    schemas: EMPTY_STRINGS,
+  }
 }
 
 const DECORATOR_GUARD_NAMES = new Set([
-  'UseGuards', 'Roles', 'Permissions', 'PreAuthorize', 'Secured', 'RolesAllowed', 'Authorize',
+  'UseGuards',
+  'Roles',
+  'Permissions',
+  'PreAuthorize',
+  'Secured',
+  'RolesAllowed',
+  'Authorize',
 ])
 
 /** Strictly linear O(n) decorator guard extractor (replaces nested-quantifier regex). */
@@ -696,7 +830,10 @@ export function decoratorGuards(text: string): string[] {
       pos = p + 1
       continue
     }
-    const inner = text.slice(p + 1, close).replace(/\s+/g, '').slice(0, MAX_MIDDLEWARE_TOKEN_LENGTH)
+    const inner = text
+      .slice(p + 1, close)
+      .replace(/\s+/g, '')
+      .slice(0, MAX_MIDDLEWARE_TOKEN_LENGTH)
     const formatted = `${name}(${inner})`
     if (!seen.has(formatted)) {
       seen.add(formatted)
@@ -711,7 +848,11 @@ export function decoratorGuards(text: string): string[] {
 // Mount resolution + graph assembly
 // ============================================================================
 
-export function mergeBoundedUnique(base: readonly string[], extra: readonly string[], max = MAX_MIDDLEWARE_PER_ROUTE): string[] {
+export function mergeBoundedUnique(
+  base: readonly string[],
+  extra: readonly string[],
+  max = MAX_MIDDLEWARE_PER_ROUTE,
+): string[] {
   if (extra.length === 0) return base as string[]
   if (base.length === 0) {
     if (extra.length <= max) return extra as string[]

@@ -3,7 +3,6 @@
  * extraction records). Re-exported unchanged through `program-graph.ts`.
  */
 
-
 export type ProgramFramework =
   | 'express'
   | 'fastify'
@@ -59,7 +58,13 @@ export interface ProgramRoute {
   extraction: ProgramExtractionMode
 }
 
-export type ProgramNodeKind = 'route' | 'function' | 'middleware' | 'sink' | 'service_endpoint' | 'async_channel'
+export type ProgramNodeKind =
+  | 'route'
+  | 'function'
+  | 'middleware'
+  | 'sink'
+  | 'service_endpoint'
+  | 'async_channel'
 
 export interface ProgramNode {
   id: string
@@ -117,7 +122,13 @@ export interface RouteSinkPath {
   sinkFile: string
   sinkLine: number
   /** route -> handler -> ... -> sink, each hop with exact file:line. */
-  chain: Array<{ id: string; kind: ProgramNode['kind']; symbol: string; file: string; line: number }>
+  chain: Array<{
+    id: string
+    kind: ProgramNode['kind']
+    symbol: string
+    file: string
+    line: number
+  }>
   hops: number
   dominatingGuards: string[]
 }
@@ -329,7 +340,10 @@ export interface StaticCodeLead {
 }
 
 export interface SiblingGuardIndex {
-  byModule: Map<string, Map<'admin' | 'tenant' | 'auth', { route: ProgramRoute; guard: string; guardedCount: number }>>
+  byModule: Map<
+    string,
+    Map<'admin' | 'tenant' | 'auth', { route: ProgramRoute; guard: string; guardedCount: number }>
+  >
   moduleRouteCount: Map<string, number>
 }
 
