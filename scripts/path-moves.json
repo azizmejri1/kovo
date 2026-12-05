@@ -471,7 +471,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "488f4683e774e243588967f4aea2f3ef931d2341a9bb3a5b384415e3e7ba6a14"
+      "astFingerprint": "e5e0b0a1983f1c1d5ed875f2c261c9fa62651d41b723d147e3632a8650ae79e3"
     },
     {
       "from": "src/server/floor-recipes.ts",
