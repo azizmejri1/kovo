@@ -867,7 +867,11 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     r3-11-claude-bypass-review-fp r3-12-accumulator-anon401-fp r3-16-claude-bypass-review-fp r3-16-custody-cross-binding-fp r3-16-regex-literal-fp
     r3-17-auth-bypass-header-fp r3-17-auth-bypass-param-fp r3-17-claude-bypass-review-fp r3-17-publicness-and-control-fp
     s1-derived-cap-control-unknown-principal-neon-fp v8-m2-dedup-claude-bypass-fp w0b-verify-runner-anon-control-fp w0b-verify-runner-neon-fp
-    w4a1-floor-replay-neon-fp`,
+    w4a1-floor-replay-neon-fp
+    authz-cross-tenant-2xx-denial-envelope-fp authz-cross-tenant-2xx-empty-envelope-fp authz-cross-tenant-public-item-with-attribution-fp
+    authz-cross-tenant-sibling-object-own-read-fp authz-owner-only-policy-admin-denied-fp authz-persistence-unbound-readback-pair-fp
+    authz-untenanted-public-post-identical-read-fp authz-untenanted-public-post-lone-probe-fp boundary-same-persona-sibling-object-403-fp
+    r305-rt-authz-review-bypass-fp r305-rt-authz-review-error-envelope-fp r305-rt-authz-review-projection-readback-fp`,
   'claims/boundary+impact+structural_diff': `
     arch-w4a3-final-runners-demotion-fp w4a3-final-runners-neon-fp`,
   'claims/boundary+impact+terminal_impact_unproven': `
@@ -877,6 +881,8 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
   'claims/impact': `
     boolean-integer-coercion-fp d2-retired-legacy-jq-fail-closed-opus-fp r3-12-claude-bypass-review-fp
     single-hop-own-resource-transition-business-logic-fp w1c-retry-governor-neon-fp xss-escaped-echo-fp`,
+  'claims/impact+terminal_impact_unproven': `
+    oob-negative-claim-not-oracle-fp`,
   'claims/terminal_impact_unproven': `
     s1-impact-only-pending-draft-stub-neon-fp`,
   'dag_topology/-': `

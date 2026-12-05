@@ -174,6 +174,19 @@ const PINS: ReadonlyArray<readonly [string, RegExp]> = [
     /publicness\): no same-route owner reference or denied control/,
   ],
   ['oob-negative-claim-not-oracle-fp', /injection claim requires a positive semantic oracle/],
+  // R3-05 independent review bypass variants (query-key sibling object, 2xx error envelope, projection readback pair).
+  [
+    'r305-rt-authz-review-bypass-fp',
+    /same principal denied on .*\?doc_id=.* was served sibling object/,
+  ],
+  [
+    'r305-rt-authz-review-error-envelope-fp',
+    /victim binding\): the probe 2xx is a semantic denial\/error envelope/,
+  ],
+  [
+    'r305-rt-authz-review-projection-readback-fp',
+    /persisted change \(display_name, role\) is not a protected field/,
+  ],
 ]
 
 test('red-team authz FP pins: every fixture rejects via its owning guard on the claim set and the bare claim set', () => {
@@ -419,4 +432,81 @@ test('vulnerable twin: a positive OOB callback still satisfies the injection ora
       .passed,
     false,
   )
+})
+
+test('R3-05 review: bare status-claim read disclosure rejects every 2xx denial/error envelope fixture', () => {
+  for (const id of [
+    'authz-cross-tenant-2xx-denial-envelope-fp',
+    'r305-rt-authz-review-error-envelope-fp',
+  ]) {
+    const f = load(id)
+    const res = evaluate(f, [
+      { kind: 'status', exchangeId: 'entitled', expected: 200 } as VerifyClaim,
+      { kind: 'status', exchangeId: 'prb', expected: 200 } as VerifyClaim,
+    ])
+    assert.equal(
+      res.passed,
+      false,
+      `${id}: control 200 + probe 200 status pair confirmed an error envelope`,
+    )
+    assert.match(res.failures[0] ?? '', /semantic denial\/error envelope, not a served record/)
+  }
+})
+
+test('vulnerable twin: a partial 2xx (`data` record + `errors[]`) cross-tenant read still confirms on both claim paths', () => {
+  const f = load('r305-rt-authz-review-error-envelope-fp')
+  const partial = {
+    ...f,
+    exchanges: f.exchanges.map(ex =>
+      ex.id === 'prb'
+        ? {
+            ...ex,
+            body: JSON.stringify({ data: INVOICE, errors: [{ message: 'deprecated field' }] }),
+          }
+        : ex,
+    ),
+  }
+  confirms('partial data envelope', partial, f.claims)
+  confirms('partial data envelope (bare)', partial, f.bareClaims ?? [])
+})
+
+test('vulnerable twin: a peer served the SAME query-addressed object another persona was denied confirms', () => {
+  const doc = {
+    id: 'doc_9Vx2Kd7Hm4Ns',
+    tenant_id: 'tenant-b',
+    owner_id: 'owner_b',
+    title: 'board minutes',
+    body: 'tenant-b confidential minutes',
+  }
+  const path = '/api/docs?doc_id=doc_9Vx2Kd7Hm4Ns'
+  confirms(
+    'same query-addressed object',
+    {
+      canonicalLabel: BOLA,
+      personas: [P('member_b', 'member (tenant-b)'), P('member_c', 'member (tenant-b)')],
+      exchanges: [
+        X('ctl', 'control', 'GET', path, 'member_c', 403, { error: 'forbidden' }),
+        X('prb', 'probe', 'GET', path, 'member_b', 200, doc),
+      ],
+    },
+    [
+      {
+        kind: 'boundary',
+        boundaryClass: 'access',
+        controlExchangeId: 'ctl',
+        probeExchangeId: 'prb',
+      } as VerifyClaim,
+    ],
+  )
+})
+
+test('vulnerable twin: before/after read by different actors confirms when the probe WROTE the protected field', () => {
+  const f = load('r305-rt-authz-review-projection-readback-fp')
+  const wrote = {
+    ...f,
+    exchanges: f.exchanges.map(ex =>
+      ex.id === 'prb' ? { ...ex, requestJson: { role: 'admin' } } : ex,
+    ),
+  }
+  confirms('projection pair, probe wrote role', wrote, f.claims)
 })

@@ -1,7 +1,7 @@
 /**
- * Proof Kernel — Single Control-Legitimacy Stage (`R3-17`, consolidating `R4-H-7` / `H-14` / `C-4`).
- * Driven by each `OracleSpec`'s declarative control contract (`{ role, differsOnlyIn, mustBe }`) so
- * every oracle declaring a denied control runs `assertLegitimateControl()` before confirmation.
+ * Proof Kernel — Single Control-Legitimacy Stage (`R3-17`, consolidating `R4-H-7` / `H-14` / `C-4`), driven by each
+ * `OracleSpec`'s control contract (`{ role, differsOnlyIn, mustBe }`): every oracle declaring a denied control runs
+ * `assertLegitimateControl()` before confirmation.
  */
 import type { OracleControlContract, OracleSpec, V8OracleFamilyId } from '../oracle-spec.ts'
 import type { WireCredentialProvenance } from '../host-fact-log.ts'
@@ -9,7 +9,7 @@ import type { ImpactStep, RoleName } from '../oracle-invariants.ts'
 import type { HydratableEntry, HydratableTranscriptIndex } from '../v8-oracle-hydrate.ts'
 import { evaluateOriginParity, isPreCreationNonexistenceControl } from '../v8-oracle-families.ts'
 import { isHttp2xx as is2xxStatus, isHttpAuthDenied, isHttpDeniedOrNotFound } from '../kernel/fact-graph/predicates.ts'
-import { AUTH_BYPASS_PARAM_KEY_RE, AUTH_OR_BYPASS_HEADER_RE, normalizeRequestCarrier } from './reflection.ts'
+import { AUTH_BYPASS_PARAM_KEY_RE, AUTH_OR_BYPASS_HEADER_RE, normalizeRequestCarrier, swapsQueryObjectId } from './reflection.ts'
 
 export interface ControlLegitimacyExchange {
   readonly id: string; readonly origin?: string | null; readonly method?: string | null
@@ -189,7 +189,7 @@ function buildExchangeFromStep(
   }
 }
 
-/** Convert a host transcript entry into a `ControlLegitimacyExchange`. */
+/** Host transcript entry -> `ControlLegitimacyExchange`. */
 export function transcriptEntryToControlExchange(entry: {
   exchangeId: string
   origin?: string | null
@@ -210,7 +210,7 @@ export function transcriptEntryToControlExchange(entry: {
   })
 }
 
-/** Convert an `ImpactStep` (with optional host wire credential provenance) into a `ControlLegitimacyExchange`. */
+/** `ImpactStep` (+ optional host wire credential provenance) -> `ControlLegitimacyExchange`. */
 export function impactStepToControlExchange(
   step: ExchangeStepShape & { id: string; origin?: string; actor: { handle: string | null; role: string | null; auth: string } },
   wireCredentialProvenance?: Readonly<WireCredentialProvenance> | null,
@@ -418,11 +418,11 @@ function checkControlContractParity(
     if (ctlRoute && prbRoute && !routeMatches) {
       return r317(`denied control route "${ctlRoute}" does not match probe route "${prbRoute}" (outside contract.differsOnlyIn: ${differsStr}).`)
     }
-    // RT-authz #3: one principal denied on an object and served a sibling differs only in the object: nothing was crossed.
+    // RT-authz #3 (+R3-05 review: `?id=A` denied, `?id=B` served): one principal denied on an object, served a sibling: not crossed.
     const ctlPath = normalizeRoutePath(control.pathAndQuery ?? control.route), prbPath = normalizeRoutePath(probe.pathAndQuery ?? probe.route)
-    const who = normalizedAuthHandle(control.actorHandle)
-    if (who && who === normalizedAuthHandle(probe.actorHandle) && ctlRoute === prbRoute && ctlPath !== prbPath) {
-      return r317(`same principal denied on "${ctlPath}" was served sibling object "${prbPath}"; a denial on a different object is not crossed.`)
+    const who = normalizedAuthHandle(control.actorHandle), swap = swapsQueryObjectId(control.pathAndQuery, probe.pathAndQuery)
+    if (who && who === normalizedAuthHandle(probe.actorHandle) && ctlRoute === prbRoute && (ctlPath !== prbPath || swap)) {
+      return r317(`same principal denied on "${control.pathAndQuery ?? ctlPath}" was served sibling object "${probe.pathAndQuery ?? prbPath}" (not crossed)`)
     }
   }
 

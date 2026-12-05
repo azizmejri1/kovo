@@ -288,12 +288,19 @@ export function probeOwnsServedRecord(probe: Pick<ImpactStep, 'json' | 'actor'>)
   return me !== '' && owners.length > 0 && owners.every(([, v]) => deRedactIdentityValue(v.trim()) === me)
 }
 
+/** R3-05 review: a 2xx denial/error envelope (`ok:false`, `errors[]` without data) or null `data`/`result` serves no record. */
+export function stepServesRecord(step: ImpactStep): boolean {
+  const j = (step.json ?? {}) as { data?: unknown; result?: unknown }, out = decodeStepResponse(step).outcome
+  return isSuccessStatus(step.status) && j.data !== null && j.result !== null && (out === 'ok' || (out === 'error' &&
+    [j.data, j.result].some(v => !!v && typeof v === 'object' && Object.values(v).some(x => x !== null))))
+}
+
 /**
  * RT-authz #2: a cross-tenant 2xx discloses a record only as a semantic success carrying >= 1 content value (another
  * principal's identity counts; ids / tenant scope, denial phrases, the probe's own identity and request echoes do not).
  */
 export function crossTenantReadBindsVictimRecord(probe: ImpactStep): { bound: boolean; reason: string } {
-  if (!isStepSemanticSuccess(probe)) return { bound: false, reason: 'the probe 2xx is a semantic denial/error envelope, not a served record' }
+  if (!stepServesRecord(probe)) return { bound: false, reason: 'the probe 2xx is a semantic denial/error envelope, not a served record' }
   const echo = normalizeRequestCarrier({ pathAndQuery: probe.pathAndQuery ?? probe.route ?? null, requestJson: probe.requestJson,
     requestBody: probe.requestBody ?? null }, { strictJson: false }).combinedDecoded.toLowerCase()
   const own = new Set([probe.actor.handle, ...stepActorTenants(probe.actor)].map(v => (v ?? '').toLowerCase()))

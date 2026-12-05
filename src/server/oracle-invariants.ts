@@ -39,6 +39,7 @@ import {
   normalizeRequestCarrier,
   stripHtmlComments,
   stripRequestEchoes,
+  swapsQueryObjectId,
   type NormalizedRequestCarrier,
 } from './proof-kernel/reflection.ts'
 import {
@@ -47,6 +48,7 @@ import {
   evaluateMustBeNonPublicStage,
   isOwnerBoundIdentityLocal,
   probeOwnsServedRecord,
+  stepServesRecord,
   type PublicnessAssessment,
 } from './proof-kernel/publicness.ts'
 import { evaluateOriginParity, isPreCreationNonexistenceControl } from './v8-oracle-families.ts'
@@ -1447,7 +1449,8 @@ export function assessAuthorizationImpact(input: ImpactInput): AuthorizationAsse
     (firstProbeIndex === -1 || steps.indexOf(control) < firstProbeIndex) &&
     probeSuccesses.some(success =>
       peerDenial(control, success) && !probeOwnsServedRecord(success) &&
-      sameRoute(control, success) &&
+      sameRoute(control, success) && !(control.actor.handle && control.actor.handle === success.actor.handle &&
+        swapsQueryObjectId(control.pathAndQuery, success.pathAndQuery)) &&
       !isBogusIdSelectivity404(control, success, steps)))
 
   const base = {
@@ -1466,10 +1469,8 @@ export function assessAuthorizationImpact(input: ImpactInput): AuthorizationAsse
   if (originGap && !originGap.ok) return no(`${originGap.rejectedBy}: ${originGap.reason}`)
   const probeRank = roleRank(probe.actor.role)
   const resourceTenant = input.resourceTenant?.toLowerCase() ?? null
-  // A successful same-route read by an actor in *another* tenant binds the resource to that tenant.
-  // The control read must be on the same resource tree as the probe (the item route or its parent
-  // collection); a same-tenant `/api/me` read by two actors is not a victim readback for the object
-  // the probe mutated.
+  // A same-route-tree read (item or parent collection) served to *another* tenant binds the resource to that tenant;
+  // a same-tenant `/api/me` read is no victim readback.
   const isCrossTenantVictimRead = (control: ImpactStep): boolean => stepReadsState(control) && isSuccess(control.status) &&
     control.json !== undefined && relatedRoute(control, probe) && actorsAreCrossTenant(control.actor, probe.actor)
   const crossTenantControlRead = controls.some(isCrossTenantVictimRead)
@@ -1494,10 +1495,8 @@ export function assessAuthorizationImpact(input: ImpactInput): AuthorizationAsse
       ? `probe role ${probe.actor.role} is below the required ${requiredRole}`
       : `probe role ${probe.actor.role} already satisfies the required ${requiredRole}`
   } else if (requiredRank === null) {
-    // Infer the required role only from a same-tenant denied control (a cross-tenant denial is a
-    // tenant boundary, not a role reference and must not be read as a vertical differential; a
-    // bogus-ID 404 selectivity control on another path is not a denial on the target object). When
-    // neither arm carries tenant metadata, a strictly lower probe role is the only available reading.
+    // Required role comes only from a same-tenant denied control (cross-tenant denials are tenant boundaries; bogus-ID
+    // 404s elsewhere deny nothing). Without tenant metadata, a strictly lower probe role is the only reading.
     const sameTenantDenial = probeOwnsServedRecord(probe) ? undefined : deniedControls.find(control =>
       !isUnknownDerivedPrincipal(control.actor) && !isUnknownDerivedPrincipal(probe.actor) && sameRoute(control, probe) &&
       !isBogusIdSelectivity404(control, probe, steps) &&
@@ -1539,9 +1538,8 @@ export function assessAuthorizationImpact(input: ImpactInput): AuthorizationAsse
     if (vertical && !roleDifferential && !crossTenant) {
       return no(`Mutating probe ${mutatingProbe.id} succeeded, but there is no privilege/ownership differential: ${escalationReason || 'the actor is in the resource tenant and no required role is exceeded'}. A same-tenant content write by ${probe.actor.role ?? 'an authenticated actor'} is in policy.`)
     }
-    // A cross-tenant write needs a peer-entitlement control, not an anonymous 401: an unauthenticated
-    // rejection only proves the login gate works, not that an authenticated tenant's object boundary
-    // was crossed. A control read served to the resource tenant is the other legitimate baseline.
+    // A cross-tenant write needs a peer-entitlement control (or a read served to the resource tenant), not an
+    // anonymous 401: that only proves the login gate.
     if (crossTenant && !vertical && !crossTenantControlRead) {
       const authenticatedPeerDenial = deniedControls.some(control =>
         sameRoute(control, mutatingProbe) &&
@@ -1559,16 +1557,13 @@ export function assessAuthorizationImpact(input: ImpactInput): AuthorizationAsse
     if (!persistence.persisted) {
       return no(`Mutating probe ${mutatingProbe.id} succeeded without persisted impact: ${persistence.reason}.`)
     }
-    const protectedChanged = base.changedFields.filter(isProtectedField)
-    // A cross-tenant write may persist any field; a same-tenant escalation must move a protected
-    // field. A declared oracle event is a requirement the evidence must satisfy, never a substitute
-    // for a missing differential (an LLM can declare anything).
-    //
-    // Function-level vertical escalation is its own impact model: a host-signed lower role performed
-    // a mutating action on a role-exclusive function surface (admin/manage/role/grant/...) and the
-    // change persisted. The privileged *function* is the asset, so demanding a content-column name
-    // from the generic protected list would dismiss every flag/config action. A content write on a
-    // non-function route (a viewer editing a workspace) still needs a protected field — the K=6 FP.
+    // R3-05 review: before/after read by DIFFERENT actors differ by projection; only protected fields the probe wrote count.
+    const written = persistence.before?.actor.handle === persistence.after?.actor.handle ? null : collectRequestWrittenFields(mutatingProbe).fields
+    const protectedChanged = base.changedFields.filter(f => isProtectedField(f) && (!written || written.has(normalizeFieldLeaf(f))))
+    // Cross-tenant writes may persist any field; same-tenant escalation must move a protected field (a declared oracle
+    // event never substitutes for a differential). Function-level escalation (lower role mutates a role-exclusive
+    // admin/manage/role/grant surface) makes the function the asset; a non-function content write still needs a
+    // protected field (K=6 FP).
     const functionLevelEscalation = requiredRank !== null && roleDifferential &&
       probes.some(step => isMutatingMethod(step.method) && isSuccess(step.status) && FUNCTION_SURFACE_RE.test(step.route ?? ''))
     const oracleDeclared = hasOracle(input.oracleEvents, ['privilege_escalation', 'mass_assignment', 'invariant_violation', 'cross_tenant_write', 'state_delta'])
@@ -1593,10 +1588,8 @@ export function assessAuthorizationImpact(input: ImpactInput): AuthorizationAsse
   }
   const probeIsFunctionSurface = FUNCTION_SURFACE_RE.test(probe.route ?? '')
   const probeIsObjectScoped = isObjectScopedRequest(probe)
-  // A read-only vertical differential with a denied control only confirms on a role-exclusive
-  // privileged/function surface (`/admin`, `/audit`, `/manage`, ...) under BFLA. On a non-admin
-  // bare collection GET (e.g. `GET /api/v1/charges`), a higher role receiving 401/403 while a
-  // lower role reads its own collection is an inverted/role-partitioned control, NOT BOLA or BFLA.
+  // A read-only vertical differential + denied control confirms only on a role-exclusive function surface (BFLA); on a
+  // bare non-admin collection, a denied higher role while a lower role reads its own is inverted, not BOLA/BFLA.
   if (roleDifferential && boundaryControlDenied && vertical && probeIsFunctionSurface) {
     return {
       required: true, satisfied: true,
@@ -1605,9 +1598,7 @@ export function assessAuthorizationImpact(input: ImpactInput): AuthorizationAsse
     }
   }
   if (crossTenant) {
-    // A route that declares itself public (`/public`, `/share`, `/embed`, …) is readable by anyone
-    // who holds the link; serving it to another tenant or anonymously is by design. Such a claim
-    // needs owner-scoped private data, not merely a cross-tenant 200.
+    // Self-declared public routes (`/public`, `/share`, `/embed`) need owner-scoped private data, not a cross-tenant 200.
     const publicRoute = steps.some(step => PUBLIC_ROUTE_RE.test(step.route ?? ''))
     if (publicRoute) {
       const disclosure = assessReadDisclosure({ steps, probe, allowSameTenantOrgFields: roleDifferential || crossTenant || boundaryControlDenied })
@@ -1616,18 +1607,14 @@ export function assessAuthorizationImpact(input: ImpactInput): AuthorizationAsse
         return no(`Cross-tenant claim dismissed: the route declares itself public and ${disclosure.reason}`)
       }
     }
-    // Evidence-based publicness for routes whose path carries no public marker: a non-owner or
-    // anonymous caller served the *same* payload the owner reference receives is reading the same
-    // public object. Catalog/product surfaces (storefront browse, item detail, public store page)
-    // are readable by design; a genuine crossing still differs, or binds owner-scoped data.
+    // Evidence-based publicness: a non-owner/anonymous caller served the owner reference's *same* payload reads a public
+    // (catalog) object; a genuine crossing differs, or binds owner-scoped data.
     const publicness = assessPublicness({ steps, probe, canaryMarkers: input.canaryMarkers })
     if (publicness.public && !roleDifferential) {
       return no(`Cross-tenant claim dismissed (publicness): ${publicness.reason}.`)
     }
-    // A cross-tenant read backed ONLY by a parent-collection listing (no same-route owner
-    // reference to compare for publicness and no denied control on the route) must expose an
-    // owner-scoped principal identifier, tenant canary, or secret fingerprint; otherwise any
-    // public item fetched after listing another tenant's collection would bypass publicness.
+    // A cross-tenant read backed ONLY by a parent-collection listing (no same-route owner reference or denied control)
+    // must expose an owner-scoped principal id, tenant canary, or secret fingerprint, or any public item would pass.
     const sameRouteControlRead = controls.some(control =>
       stepReadsState(control) &&
       isSuccess(control.status) &&
@@ -1687,13 +1674,10 @@ export function assessAuthorizationImpact(input: ImpactInput): AuthorizationAsse
       evidence: base,
     }
   }
-  // A credential-bearing response proves disclosure only when the caller was outside the route's
-  // entitlement at the same time: a denied sibling arm on the same route, or a role differential.
-  // For `disclosure` with an explicit matched credential pattern absent from every control (e.g.
-  // a free-text audit log leaking a credential shape on a login-gated route), an anonymous denial
-  // on the same route also suffices as the non-public boundary. The pattern is re-tested against
-  // the recorded bodies, so a declared-but-absent value (or one a control also returns, i.e. a
-  // public constant) never confirms.
+  // A credential-bearing response is disclosure only when the caller was outside the route's entitlement: a denied
+  // same-route sibling arm or a role differential (for `disclosure` with a matched credential pattern absent from every
+  // control, a same-route anonymous denial also suffices). Patterns are re-tested against recorded bodies, so a
+  // declared-but-absent value or a public constant a control also returns never confirms.
   const hasDeniedSameRouteControl = deniedControls.some(control =>
     (firstProbeIndex === -1 || steps.indexOf(control) < firstProbeIndex) &&
     sameRoute(control, probe) &&
@@ -1717,9 +1701,7 @@ export function assessAuthorizationImpact(input: ImpactInput): AuthorizationAsse
   }
   const disclosure = assessReadDisclosure({ steps, probe, allowSameTenantOrgFields: roleDifferential || crossTenant || boundaryControlDenied })
   base.disclosureFields = disclosure.fields
-  // An anonymous (or non-owner) read that mirrors the owner reference on the same route exposes the
-  // same public record — a catalog listing/item — not an owner-scoped disclosure. Genuine private
-  // reads differ from the reference or bind an owner-scoped identity, so they are unaffected.
+  // A non-owner read mirroring the same-route owner reference is a public record, not an owner-scoped disclosure.
   const publicness = assessPublicness({ steps, probe, canaryMarkers: input.canaryMarkers })
   if (publicness.public && !roleDifferential) return no(`Read claim dismissed (publicness): ${publicness.reason}.`)
   if (disclosure.satisfied && !roleDifferential && !crossTenant && !boundaryControlDenied) {
@@ -1787,6 +1769,7 @@ export function assessReadDisclosure(args: {
     return no('The probe response body is not a JSON record, so no object-scoped attribute can be bound to a victim.')
   }
   if (probeOwnsServedRecord(probe)) return no('The served record names the probe actor as its owner (self-read).')
+  if (!stepServesRecord(probe)) return no('The probe 2xx is a semantic denial/error envelope, not a served record.')
   // RT-authz #1: with no other principal's control arm (or caller-proven boundary), field names cannot prove privacy.
   if (!allowSameTenantOrgFields && !hasForeignTenantOrOwnerDisclosure(steps, probe) &&
       !steps.some(st => st !== probe && st.arm === 'control' && !(probe.actor.handle && st.actor.handle === probe.actor.handle))) {
