@@ -509,7 +509,7 @@ class Option7Engine implements Option7ToolContext {
       if (stallTurns >= OPTION7_BRANCH_STALL_TURNS) { this.notes.push(`branch ${branchId} ended: ${stallTurns} consecutive identical-action turn(s) (stall guard)`); break }
       const current = this.forks.getBranch(branchId)
       // Delta-only compaction (prefix never passed in) that keeps a bounded recorded-exchangeId index for later verify_* citations.
-      if (current && current.deltaMessages.length > DELTA_COMPACT_THRESHOLD) current.deltaMessages = compactBranchDeltaMessages(branchId, current.deltaMessages, 8)
+      if (current && current.deltaMessages.length > DELTA_COMPACT_THRESHOLD) current.deltaMessages = compactBranchDeltaMessages(branchId, current.deltaMessages, 8, { sourceBudget: act.sourceBudget, onNote: n => this.notes.push(n) })
     }
     // Bounded end-of-branch deterministic auto-verify safety net (max 2 automatic verify_chain calls per branch).
     if (this.checkStopReason() === null && this.confirmed.length === confirmedBefore && asset.invariants.length > 0) {

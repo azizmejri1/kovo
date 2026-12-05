@@ -15,7 +15,9 @@ import {
   providerOptionsFor, resolveProviderRuntimePolicy,
 } from '../provider-runtime-policy.ts'
 import { redact, type NamedSecret } from '../redact.ts'
-import { resolveV9GlobalTurnBudget } from '../run-safety-budgets.ts'
+import {
+  ASSISTANT_TURN_TEXT_MAX_CHARS, ASSISTANT_TURN_THINKING_MAX_CHARS, resolveV9GlobalTurnBudget, TOOL_ARGUMENTS_ERROR_MAX_CHARS,
+} from '../run-safety-budgets.ts'
 import { recordProfileFailure, recordProfileSuccess, type ResolvedModelProfile } from '../runtime/llm/model-settings.ts'
 import { BudgetExceededError, classifyProviderFailure, ProviderFailureError, providerPool } from '../runtime/llm/provider.ts'
 import type { Run, Store } from '../store.ts'
@@ -55,6 +57,8 @@ export interface V9TurnDriverMetrics {
 
 /** C17-E2 live-trace counter key. */
 export const ASSISTANT_TEXT_PRESERVED_COUNTER = 'swarm.turn.assistant_text_preserved'
+/** Live-trace counter: assistant prose / thinking / argumentsError fields clipped at their run-safety ceiling. */
+export const ASSISTANT_OUTPUT_TRUNCATED_COUNTER = 'swarm.turn.assistant_output_truncated'
 
 export interface V9TurnDriverDeps {
   readonly storage: Store
@@ -212,6 +216,9 @@ export function toV9PiMessages(
   return { systemPrompt, piMessages, assistantTextPreserved }
 }
 
+/** Assistant-output fields clipped at a run-safety ceiling (reported through `extractActionsFromContent`'s `onTruncated`). */
+type AssistantOutputField = 'text' | 'thinking' | 'argumentsError'
+
 type AssistantContentPart = {
   type: string; name?: string; id?: string; arguments?: unknown; argumentsError?: string
   text?: string; thinking?: string; redacted?: boolean
@@ -222,13 +229,20 @@ type AssistantContentPart = {
  * call whose streamed JSON arguments were truncated/malformed keeps its name and carries `argumentsError` (the provider's
  * repair hint) instead of silently passing as `{}`, so executors can answer with a structured `TOOL_ARGS_MALFORMED` error.
  */
-export function extractActionsFromContent(content: ReadonlyArray<AssistantContentPart>): InvestigatorAction[] {
+export function extractActionsFromContent(
+  content: ReadonlyArray<AssistantContentPart>, onTruncated?: (field: AssistantOutputField, droppedChars: number) => void,
+): InvestigatorAction[] {
+  const clip = (field: AssistantOutputField, value: string, max: number): string => {
+    if (value.length <= max) return value
+    onTruncated?.(field, value.length - max)
+    return `${value.slice(0, max)}\n[host] truncated ${value.length - max} chars (${field} ceiling ${max})`
+  }
   const actions: InvestigatorAction[] = [], textParts: string[] = [], thinkingParts: string[] = []
   for (const part of content) {
     if (part.type === 'toolCall' && typeof part.name === 'string') {
       const args = (part.arguments && typeof part.arguments === 'object' && !Array.isArray(part.arguments)) ? part.arguments as Record<string, unknown> : {}
       const rawError = typeof part.argumentsError === 'string' ? part.argumentsError.trim() : ''
-      const argumentsError = rawError ? rawError.slice(0, 400) : undefined
+      const argumentsError = rawError ? clip('argumentsError', rawError, TOOL_ARGUMENTS_ERROR_MAX_CHARS) : undefined
       actions.push({ ...args, tool: part.name, callId: part.id, ...(argumentsError ? { argumentsError } : {}) } as InvestigatorAction)
     } else if (part.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
       textParts.push(part.text.trim())
@@ -236,9 +250,10 @@ export function extractActionsFromContent(content: ReadonlyArray<AssistantConten
       thinkingParts.push(part.thinking.trim())
     }
   }
-  const text = textParts.join('\n').slice(0, 32_000)
+  const text = clip('text', textParts.join('\n'), ASSISTANT_TURN_TEXT_MAX_CHARS)
+  const thinking = thinkingParts.length > 0 ? clip('thinking', thinkingParts.join('\n'), ASSISTANT_TURN_THINKING_MAX_CHARS) : undefined
   const out = actions.length > 0 ? actions : [{ tool: 'complete', summary: text || 'investigator settled' } as InvestigatorAction]
-  return attachAssistantOutput(out, { ...(thinkingParts.length > 0 ? { thinking: thinkingParts.join('\n').slice(0, 32_000) } : {}), ...(text ? { text } : {}) })
+  return attachAssistantOutput(out, { ...(thinking ? { thinking } : {}), ...(text ? { text } : {}) })
 }
 
 function toCircuitFailureKind(typed: ProviderFailureError | null): ProviderCircuitFailureKind {
@@ -355,7 +370,11 @@ async function runCandidateAttempt(
         profileFailureRecorded, elapsedMs,
       }
     }
-    return { ok: true, terminated: false, actions: extractActionsFromContent(result.content as ReadonlyArray<AssistantContentPart>), elapsedMs }
+    const actions = extractActionsFromContent(result.content as ReadonlyArray<AssistantContentPart>, () => {
+      const counters = deps.metrics.traceCounters ??= {}
+      counters[ASSISTANT_OUTPUT_TRUNCATED_COUNTER] = (counters[ASSISTANT_OUTPUT_TRUNCATED_COUNTER] ?? 0) + 1
+    })
+    return { ok: true, terminated: false, actions, elapsedMs }
   } catch (err) {
     const elapsedMs = Date.now() - attemptStartMs
     if (err instanceof BudgetExceededError) { deps.metrics.terminationReason = 'budget_exhausted'; return { ok: false, terminated: true, elapsedMs } }

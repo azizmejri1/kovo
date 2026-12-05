@@ -24,6 +24,7 @@ import type { PersonaObjectEntry, PersonaObjectLedger } from './persona-object-l
 import type { AuthXRayCodeSlice } from './source-tools.ts'
 import type { WireExemplar, WireTemplateCatalog } from './wire-template-catalog.ts'
 import { repoBashPromptRule } from './repo-bash.ts'
+import { DOSSIER_HYPOTHESIS_BODY_MAX_CHARS, DOSSIER_HYPOTHESIS_INDEX_SUMMARY_MAX_CHARS } from '../run-safety-budgets.ts'
 import type { CodeGuidedHypothesis, VerificationHint } from './whitebox-app-auditor.ts'
 import { compareDossiersDeterministicFirst, isDeterministicDossier } from './whitebox-hypothesis-selection.ts'
 import { entityFitness, entityTokensOfPath } from '../verify/inline/live-tenancy-baseline-helpers.ts'
@@ -260,7 +261,7 @@ function renderHypothesisEntryLines(h: DossierHypothesis, index: number, complet
     h.sinkKind && `sink=${h.sinkKind}`, h.authCheck && `auth=${h.authCheck}`, h.ownershipCheck && `owner=${h.ownershipCheck}`].filter((m): m is string => Boolean(m))
   const header = [routePart, meta.length > 0 ? `(${meta.join('; ')})` : ''].filter(Boolean).join(' ')
   const fullBody = (h.detail && h.detail.trim().length > h.summary.trim().length ? h.detail : h.summary).trim()
-  const body = complete ? fullBody : fullBody.slice(0, 1200) // C17: widened from 320 chars
+  const body = complete ? fullBody : clipWithOmission(fullBody, DOSSIER_HYPOTHESIS_BODY_MAX_CHARS)
   lines.push(`- [H${index + 1}] ${header ? `${header} — ` : ''}${body}`)
   if (complete && h.detail && h.detail.trim() !== fullBody && h.summary.trim() !== fullBody) lines.push(`  summary: ${h.summary.trim()}`)
   if (Array.isArray(h.relatedFiles) && h.relatedFiles.length > 0) {
@@ -282,8 +283,9 @@ function renderHypothesisEntryLines(h: DossierHypothesis, index: number, complet
 function renderHypothesisIndexLine(h: DossierHypothesis, index: number): string {
   const { routePart, locPart } = hypothesisRoute(h)
   const head = [routePart, locPart ? `@ ${locPart}` : '', h.evidenceSource ? `source=${h.evidenceSource}` : ''].filter(Boolean).join(' ')
-  return `- [H${index + 1}] ${head} — ${h.summary.trim().slice(0, 400)}` // C17: widened from 120 chars
+  return `- [H${index + 1}] ${head} — ${clipWithOmission(h.summary.trim(), DOSSIER_HYPOTHESIS_INDEX_SUMMARY_MAX_CHARS)}`
 }
+const clipWithOmission = (s: string, max: number): string => (s.length > max ? `${s.slice(0, max)}…[+${s.length - max} chars]` : s)
 
 /** Zero-silent-drop accounting line for a budget-paged section (total + omitted + cursor). */
 function renderOmissionLine(kind: string, shown: number, total: number, cursor: string, reach: string): string {

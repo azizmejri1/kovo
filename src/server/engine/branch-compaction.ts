@@ -58,6 +58,8 @@ export interface CompactBranchDeltaOptions {
   readonly windowBytes?: number
   /** Branch/asset source-call stall guard: signatures whose results this fold evicted are re-allowed (C17-E3). */
   readonly sourceBudget?: SourceCallBudgetState
+  /** Structured run note when the fold re-allows evicted source calls in {@link sourceBudget} (never a silent reset). */
+  readonly onNote?: (note: string) => void
 }
 
 export interface BranchCompaction {
@@ -400,7 +402,11 @@ export function compactBranchDelta(
   ]
   const stillVisible = sourceSignaturesOf(tail)
   const evictedSourceSignatures = new Set([...sourceSignaturesOf(folded)].filter(sig => !stillVisible.has(sig)))
-  if (options.sourceBudget) forgetSourceCallSignatures(options.sourceBudget, evictedSourceSignatures)
+  const sb = options.sourceBudget, forgotten = sb ? forgetSourceCallSignatures(sb, evictedSourceSignatures) : 0
+  if (sb && forgotten > 0) {
+    const totals = `compactionForgets=${sb.compactionForgets} stallRefusals=${sb.stallRefusals}`
+    options.onNote?.(`branch ${branchId} compaction re-allowed ${forgotten} evicted source call(s) in the stall guard (${totals})`)
+  }
   return { messages: [{ role: 'user', content: lines.join('\n') }, ...tail], evictedSourceSignatures, workingSet }
 }
 

@@ -479,6 +479,26 @@ export const V9_GLOBAL_TURN_BUDGET_HARD_CEILINGS = {
 export const OPTION7_BRANCH_STALL_TURNS = 3
 
 // ---------------------------------------------------------------------------
+// C17: Option 7 investigator turn-output & dossier render ceilings (UTF-16 chars)
+// ---------------------------------------------------------------------------
+
+/**
+ * Finite OOM bounds on one model turn's assistant output carried by `attachAssistantOutput` (durable transcript +
+ * grouped-turn replay). Never silent: over-ceiling prose/thinking keeps an explicit `[host] truncated N chars` marker and
+ * bumps the `swarm.turn.assistant_output_truncated` live-trace counter (`extractActionsFromContent`).
+ */
+export const ASSISTANT_TURN_TEXT_MAX_CHARS = 32_000
+export const ASSISTANT_TURN_THINKING_MAX_CHARS = 32_000
+/** Provider repair hint kept on a malformed streamed tool call (`argumentsError` → `TOOL_ARGS_MALFORMED`); marker-clipped. */
+export const TOOL_ARGUMENTS_ERROR_MAX_CHARS = 400
+/**
+ * Multi-hypothesis dossier render clips (focused 1-item dossiers render the full detail). Over-ceiling bodies keep an
+ * explicit `…[+N chars]` marker so the omission is visible to the model; the full text stays on the hypothesis record.
+ */
+export const DOSSIER_HYPOTHESIS_BODY_MAX_CHARS = 1_200
+export const DOSSIER_HYPOTHESIS_INDEX_SUMMARY_MAX_CHARS = 400
+
+// ---------------------------------------------------------------------------
 // v10 Wave 5: Budget-scaled Tier-2 `submit_verify_script` per-run submission cap
 // ---------------------------------------------------------------------------
 

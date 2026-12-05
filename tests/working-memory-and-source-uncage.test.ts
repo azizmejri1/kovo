@@ -22,7 +22,7 @@ import {
 } from '../src/server/engine/branch-compaction.ts'
 import { CODE_MEMO_MAX_SUMMARY_BYTES } from '../src/server/engine/code-memo.ts'
 import type { ContextMessage } from '../src/server/engine/context-fork.ts'
-import { attachAssistantOutput } from '../src/server/engine/live-transcript-writer.ts'
+import { assistantOutputOf, attachAssistantOutput } from '../src/server/engine/live-transcript-writer.ts'
 import { extractActionsFromContent, toV9PiMessages } from '../src/server/engine/live-turn-driver.ts'
 import {
   consumeSourceCallSlot,
@@ -32,6 +32,11 @@ import {
 } from '../src/server/engine/source-call-budgets.ts'
 import { executeGrepSource, executeReadSource } from '../src/server/engine/source-tools.ts'
 import { VerdictGate } from '../src/server/engine/verdict-gate.ts'
+import {
+  ASSISTANT_TURN_TEXT_MAX_CHARS,
+  ASSISTANT_TURN_THINKING_MAX_CHARS,
+  TOOL_ARGUMENTS_ERROR_MAX_CHARS,
+} from '../src/server/run-safety-budgets.ts'
 
 const MODEL = { api: 'openai-responses', provider: 'openrouter', id: 'flash' }
 const repo = mkdtempSync(join(tmpdir(), 'c17-src-'))
@@ -135,6 +140,40 @@ describe('C17-E2 assistant turn memory', () => {
       (action as { argumentsError?: string }).argumentsError,
       'Tool call arguments were truncated/malformed JSON',
     )
+  })
+
+  test('over-ceiling prose / thinking / argumentsError are clipped with an explicit marker and reported', () => {
+    const truncated: Array<[string, number]> = []
+    const actions = extractActionsFromContent(
+      [
+        { type: 'thinking', thinking: 't'.repeat(ASSISTANT_TURN_THINKING_MAX_CHARS + 5) },
+        { type: 'text', text: 'p'.repeat(ASSISTANT_TURN_TEXT_MAX_CHARS + 7) },
+        {
+          type: 'toolCall',
+          id: 't1',
+          name: 'http_send',
+          arguments: {},
+          argumentsError: 'e'.repeat(TOOL_ARGUMENTS_ERROR_MAX_CHARS + 3),
+        },
+      ],
+      (field, dropped) => truncated.push([field, dropped]),
+    )
+    assert.deepEqual(truncated.sort(), [
+      ['argumentsError', 3],
+      ['text', 7],
+      ['thinking', 5],
+    ])
+    const out = assistantOutputOf(actions)!
+    assert.ok(out.text!.endsWith('[host] truncated 7 chars (text ceiling 32000)'))
+    assert.ok(out.thinking!.endsWith('[host] truncated 5 chars (thinking ceiling 32000)'))
+    assert.ok((actions[0] as { argumentsError?: string }).argumentsError!.includes('[host] truncated 3 chars'))
+  })
+
+  test('within-ceiling output is untouched and never reported', () => {
+    let reports = 0
+    const actions = extractActionsFromContent([{ type: 'text', text: 'short prose' }], () => (reports += 1))
+    assert.equal(assistantOutputOf(actions)?.text, 'short prose')
+    assert.equal(reports, 0)
   })
 })
 
@@ -339,7 +378,8 @@ describe('C17-E3 compaction: sliding tail, WorkingSetMemo, evicted source signat
       ...readTurn('m', 'src/m.ts'),
       ...readTurn('z', 'src/z.ts'),
     ]
-    const out = compactBranchDelta('br', delta, 2, { windowMessages: 0, sourceBudget: budget })
+    const notes: string[] = []
+    const out = compactBranchDelta('br', delta, 2, { windowMessages: 0, sourceBudget: budget, onNote: n => notes.push(n) })
     assert.deepEqual(
       [...out.evictedSourceSignatures].sort(),
       [sigA, sourceCallSignature('read_source', { path: 'src/m.ts' })].sort(),
@@ -355,6 +395,8 @@ describe('C17-E3 compaction: sliding tail, WorkingSetMemo, evicted source signat
       'kept-tail result is genuinely still in context',
     )
     assert.equal(budget.compactionForgets, 1)
+    assert.equal(notes.length, 1, 'the re-allow is reported, never a silent reset')
+    assert.match(notes[0]!, /re-allowed 1 evicted source call\(s\).*compactionForgets=1 stallRefusals=1/)
   })
 })
 
