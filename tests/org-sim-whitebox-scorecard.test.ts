@@ -167,7 +167,7 @@ test('scout writes the victim note before the attacker probe and cites both ids,
 })
 
 const FULL_INSPECT = {
-  wbMatrix: { reposIndexed: 14, reposDetected: 16 },
+  staticSurface: { reposIndexed: 14, reposDetected: 16, routeIrRecords: 480 },
   wbPlan: { packedFiles: 0 },
 }
 const FULL_LLM = {
@@ -187,7 +187,10 @@ test('white-box grader fails closed on missing index, planner packing, or < 3 di
     ['no static index', { wbPlan: { packedFiles: 0 } }, FULL_LLM],
     [
       'index < 3 repos',
-      { ...FULL_INSPECT, wbMatrix: { reposIndexed: 2, reposDetected: 16 } },
+      {
+        ...FULL_INSPECT,
+        staticSurface: { reposIndexed: 2, reposDetected: 16, routeIrRecords: 40 },
+      },
       FULL_LLM,
     ],
     ['retired planner packing', { ...FULL_INSPECT, wbPlan: { packedFiles: 4 } }, FULL_LLM],
@@ -197,6 +200,11 @@ test('white-box grader fails closed on missing index, planner packing, or < 3 di
       { ...FULL_LLM, swarmReposRead: ['portal-web', 'portal-web', 'upload-svc'] },
     ],
     ['no swarm traffic', FULL_INSPECT, { ...FULL_LLM, byKind: { swarm: 0 } }],
+    [
+      'retired WB-1 matrix is not the static index',
+      { wbMatrix: { reposIndexed: 14, reposDetected: 16 }, wbPlan: { packedFiles: 0 } },
+      FULL_LLM,
+    ],
     ['empty telemetry', {}, {}],
   ]
   for (const [label, inspect, llm] of cases)

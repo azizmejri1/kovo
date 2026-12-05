@@ -36,6 +36,7 @@ import { resolveWorkspaceRootScope, type WorkspaceRootScope } from '../discovery
 import { pairStaticServerActions } from '../engine/app-knowledge-static-ops.ts'
 import type { LiveRunGraph } from '../engine/live-adapters.ts'
 import type { RuntimeServerAction } from '../engine/probing-helpers.ts'
+import { detectRepoLayout, repoForRelPath } from '../engine/multirepo-layout.ts'
 import { diffOrmQueryScoping } from '../engine/sibling-guard-diff.ts'
 import type { ScaCorrelationResult } from '../engine/sca-config-correlator.ts'
 import { acquireStaticRouteProjection } from '../engine/static-route-projection.ts'
@@ -244,6 +245,7 @@ export function buildSessionStaticSurface(
     release,
   }
   event('session.static_surface.built', 'Run session static surface built', {
+    ...repoCoverage(repoDir, routeIr),
     routeIrRecords: routeIr.length,
     routeIrTruncated: (routeIrStage.value?.truncated.length ?? 0) > 0,
     serverActionsPaired: serverActions.live.filter(a => a.source !== undefined).length,
@@ -255,4 +257,20 @@ export function buildSessionStaticSurface(
     trpcProcedures: projectionStage.value?.projection.trpcProcedures.length ?? 0,
   })
   return surface
+}
+
+/** Counts-only multi-repo coverage: mounted repos detected, and how many of them the route IR indexed. */
+function repoCoverage(
+  repoDir: string,
+  routeIr: readonly RouteGuardIRRecord[],
+): { reposDetected: number; reposIndexed: number } {
+  const layout = detectRepoLayout(repoDir)
+  if (layout.kind !== 'repo_parent')
+    return { reposDetected: 1, reposIndexed: routeIr.length > 0 ? 1 : 0 }
+  const indexed = new Set<string>()
+  for (const r of routeIr) {
+    const repo = repoForRelPath(layout, r.sourceFile)
+    if (repo) indexed.add(repo.relRoot)
+  }
+  return { reposDetected: layout.repos.length, reposIndexed: indexed.size }
 }
