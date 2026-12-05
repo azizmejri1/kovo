@@ -7,6 +7,7 @@
 import { createHash } from 'node:crypto'
 import { BROKER_OWNED_HEADERS, CREDENTIAL_HEADERS } from '../../core/http/credential-headers.ts'
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
+import { decodeProtocolRequest, decodeProtocolResponse } from '../../protocol/operation-ir.ts'
 import { VERIFY_PAYLOAD_MAX_LEAF_DEPTH } from '../../run-safety-budgets.ts'
 import { ANTI_FORGERY_BODY_KEYS } from '../inline/choreograph-primitives.ts'
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
@@ -577,33 +578,222 @@ export async function sendBrowserReachableProbe(p: {
     : { kind: 'sent', fact: simple }
 }
 
+const protocolRequestOf = (f: Readonly<HostExchangeFact>) => ({
+  origin: f.origin,
+  method: f.method,
+  path: f.pathAndQuery,
+  headers: f.requestHeaders,
+  ...(f.rawRequestBody ? { body: f.rawRequestBody } : {}),
+})
+
+/** A read the kernel readback view accepts: a GET, or a non-batch GraphQL / tRPC query on any method. */
+export function isDecodedRead(f: Readonly<HostExchangeFact>): boolean {
+  if (f.method.toUpperCase() === 'GET') return true
+  const d = decodeProtocolRequest(protocolRequestOf(f))
+  return d.isReadOperation && !d.isBatch && (d.transport === 'graphql' || d.transport === 'trpc')
+}
+
+/** Decoded data payload of a non-GET protocol read (GraphQL `data`, tRPC result); `undefined` unless it decoded `ok`. */
+export function protocolReadPayload(f: Readonly<HostExchangeFact>): unknown {
+  if (f.method.toUpperCase() === 'GET' || !isDecodedRead(f)) return undefined
+  const res = decodeProtocolResponse(protocolRequestOf(f), {
+    status: f.status ?? 0,
+    headers: f.responseHeaders ?? {},
+    body: f.rawResponseBody ?? '',
+  })
+  return res.outcome === 'ok' ? res.dataPayload : undefined
+}
+
+/** Scalar leaves of a JSON value (depth-ceiling overflow reads as none: such a read is never preferred). */
+function safeLeaves(v: unknown): ScalarLeaf[] {
+  try {
+    return scalarLeaves(v)
+  } catch (err) {
+    if (err instanceof NonAuthzLeafDepthExceededError) return []
+    throw err
+  }
+}
+
+/**
+ * Readback replayed around a write: any decoded read (REST GET, `POST /graphql` query, tRPC query) on the target origin,
+ * replayed with its ORIGINAL method and body. Cited reads first, then the session log (same path or argument-bound
+ * only). Ranked: a body read binding one of the write's argument values (same resource id) > a read echoing one of
+ * `preferKeys` (the write's DTO leaf keys) > a same-path read; ties go to the latest. `getOnly` keeps the CSRF contract.
+ */
 export function resolveReadbackSpec(
   target: Readonly<HostExchangeFact>,
   citedFacts: readonly Readonly<HostExchangeFact>[],
   sourceLog: HostFactLog,
+  opts: { readonly preferKeys?: readonly string[]; readonly getOnly?: boolean } = {},
 ) {
   const targetPath = pathOnly(target.pathAndQuery)
-  const isGet = (f: Readonly<HostExchangeFact>) =>
-    f.method.toUpperCase() === 'GET' && f.origin === target.origin
-  const citedGets = citedFacts.filter(isGet)
-  const pick =
-    citedGets.find(f => pathOnly(f.pathAndQuery) === targetPath) ??
-    citedGets.at(-1) ??
-    sourceLog
-      .orderedExchanges()
-      .filter(
-        f =>
-          isGet(f) &&
-          pathOnly(f.pathAndQuery) === targetPath &&
-          (f.status ?? 0) >= 200 &&
-          (f.status ?? 0) < 300,
-      )
-      .at(-1)
+  const isRead = (f: Readonly<HostExchangeFact>) =>
+    f.origin === target.origin &&
+    f.exchangeId !== target.exchangeId &&
+    (opts.getOnly ? f.method.toUpperCase() === 'GET' : isDecodedRead(f))
+  const atTarget = (f: Readonly<HostExchangeFact>) => pathOnly(f.pathAndQuery) === targetPath
+  const prefer = new Set(opts.preferKeys ?? [])
+  const echoes = (f: Readonly<HostExchangeFact>) => {
+    const payload = protocolReadPayload(f) ?? parseJsonSafe(f.rawResponseBody ?? '')
+    return safeLeaves(payload).some(([p]) => prefer.has(p.at(-1)!))
+  }
+  // Argument values (ids, slugs) of the write; free text with whitespace (documents, prose) never binds.
+  const args = (raw: string | null | undefined) =>
+    safeLeaves(parseJsonSafe(raw ?? ''))
+      .map(([, v]) => v)
+      .filter(v => typeof v !== 'boolean' && !/\s/.test(String(v)))
+  const targetArgs = new Set(args(target.rawRequestBody))
+  const binds = (f: Readonly<HostExchangeFact>) =>
+    f.method.toUpperCase() !== 'GET' && args(f.rawRequestBody).some(v => targetArgs.has(v))
+  const rank = (f: Readonly<HostExchangeFact>) =>
+    (binds(f) ? 4 : 0) + (echoes(f) ? 2 : 0) + (atTarget(f) ? 1 : 0)
+  const best = (fs: readonly Readonly<HostExchangeFact>[]) =>
+    fs.reduce<Readonly<HostExchangeFact> | undefined>(
+      (b, f) => (!b || rank(f) >= rank(b) ? f : b),
+      undefined,
+    )
+  const logged = sourceLog
+    .orderedExchanges()
+    .filter(f => isRead(f) && (f.status ?? 0) >= 200 && (f.status ?? 0) < 300)
+  const pick = best(citedFacts.filter(isRead)) ?? best(logged.filter(f => atTarget(f) || binds(f)))
+  const method = pick?.method.toUpperCase() ?? 'GET'
   return pick
     ? {
+        method,
         pathAndQuery: pick.pathAndQuery,
+        body: method === 'GET' ? undefined : (pick.rawRequestBody ?? undefined),
         actor: pick.actor ?? target.actor,
         requestHeaders: pick.requestHeaders,
       }
-    : { pathAndQuery: target.pathAndQuery, actor: target.actor, requestHeaders: {} }
+    : {
+        method,
+        pathAndQuery: target.pathAndQuery,
+        body: undefined,
+        actor: target.actor,
+        requestHeaders: {},
+      }
+}
+
+// ---- mass-assignment leaf selection (pure, structural) ------------------------------------------------------
+
+const SINGLE_TOKEN_RE = /^(?:[a-z0-9]+(?:[_.:-][a-z0-9]+)*|[A-Z0-9]+(?:[_.:-][A-Z0-9]+)*)$/
+/** Upper-case enum constant (`ADMIN`, `IN_PROGRESS`): never a free-text benign value. */
+const ENUM_TOKEN_RE = /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*$/
+/** Identity / reference key (`id`, `uuid`, `ownerId`, `owner_id`, `tagIds`). */
+const ID_KEY_RE = /^(?:id|uuid)$|(?:Id|Ids|_id|_ids)$/
+
+export function findDiffLeaves(
+  baseLeaves: readonly ScalarLeaf[],
+  variantLeaves: readonly ScalarLeaf[],
+): ScalarLeaf[] {
+  const extra = variantLeaves.filter(
+    ([vp]) => !vp.some(isProtoSeg) && !baseLeaves.some(([bp]) => samePath(bp, vp)),
+  )
+  return extra.length > 0
+    ? extra
+    : variantLeaves.filter(
+        ([vp, vv]) =>
+          !vp.some(isProtoSeg) && baseLeaves.some(([bp, bv]) => samePath(bp, vp) && bv !== vv),
+      )
+}
+
+/** Readback values of a write leaf: the exact path, else every same-key leaf (GraphQL / envelope re-rooted reads). */
+export function readbackValues(readback: unknown, path: readonly string[]): unknown[] {
+  const exact = readJsonPath(readback, path)
+  if (exact.found) return [exact.value]
+  const key = path.at(-1)
+  return scalarLeaves(readback)
+    .filter(([p]) => p.at(-1) === key && !p.some(isProtoSeg))
+    .map(([, v]) => v)
+}
+
+/** Distinct scalar values the session has observed under `key` (request and response bodies, depth-safe). */
+export function sessionValuesOf(sourceLog: HostFactLog, key: string): JsonScalar[] {
+  const out = new Set<JsonScalar>()
+  for (const f of sourceLog.orderedExchanges()) {
+    for (const raw of [f.rawRequestBody, f.rawResponseBody]) {
+      const json = parseJsonSafe(raw ?? '')
+      if (json === undefined || json === null) continue
+      let leaves: ScalarLeaf[] = []
+      try {
+        leaves = scalarLeaves(json)
+      } catch (err) {
+        if (!(err instanceof NonAuthzLeafDepthExceededError)) throw err
+      }
+      for (const [p, v] of leaves) if (p.at(-1) === key && !p.some(isProtoSeg)) out.add(v)
+    }
+  }
+  return [...out]
+}
+
+const PREEXISTING_REASON = 'mass_assignment: mass_assign_restricted_value_preexisting'
+export const PREEXISTING_HINT =
+  'The restricted field already holds the cited value and the session observed no other value for it: ' +
+  'cite a write setting a value the account does not already have.'
+
+/**
+ * Restricted leaf (or the explicit diff) to probe, matched against the before-readback BY LEAF KEY. A leaf whose value
+ * the readback already holds is never probed as-is: a boolean flips, an enum / number takes another session-observed
+ * value for the same key; otherwise a structured unavailable reason (never a pre-existing probe).
+ */
+export function pickRestrictedLeaves(
+  variantLeaves: readonly ScalarLeaf[],
+  explicitDiff: readonly ScalarLeaf[],
+  beforeJson: unknown,
+  sessionValues: (key: string) => readonly JsonScalar[],
+): ScalarLeaf[] | string {
+  const nonProto = variantLeaves.filter(([p]) => !p.some(isProtoSeg))
+  const notPreexisting = ([p, v]: ScalarLeaf): boolean => !readbackValues(beforeJson, p).includes(v)
+  const validDiff = explicitDiff.filter(notPreexisting)
+  if (validDiff.length > 0) return validDiff
+  const score = ([, v]: ScalarLeaf): number => {
+    if (typeof v === 'boolean' || typeof v === 'number') return 3
+    if (EMAIL_SHAPE_RE.test(v)) return -2
+    return SINGLE_TOKEN_RE.test(v) ? 1 : 0
+  }
+  const bestOf = (candidates: readonly ScalarLeaf[]): ScalarLeaf => {
+    let best = candidates[0]!
+    let bestScore = score(best)
+    for (let i = 1; i < candidates.length; i++) {
+      const cur = candidates[i]!
+      const s = score(cur)
+      if (s >= bestScore) {
+        best = cur
+        bestScore = s
+      }
+    }
+    return best
+  }
+  const pool = nonProto.filter(notPreexisting)
+  if (pool.length > 0) return [bestOf(pool)]
+  const preexisting = explicitDiff.length > 0 ? explicitDiff : nonProto
+  if (preexisting.length === 0) return 'mass_assignment: mass_assign_no_restricted_field'
+  const [path, value] = bestOf(preexisting)
+  const current = readbackValues(beforeJson, path)
+  if (typeof value === 'boolean')
+    return current.includes(!value) ? PREEXISTING_REASON : [[path, !value]]
+  const alt = sessionValues(path.at(-1)!).find(
+    v =>
+      typeof v === typeof value &&
+      v !== value &&
+      !current.includes(v) &&
+      (typeof v !== 'string' || SINGLE_TOKEN_RE.test(v)),
+  )
+  return alt === undefined ? PREEXISTING_REASON : [[path, alt]]
+}
+
+const prefixOverlap = (a: readonly string[], b: readonly string[]): boolean =>
+  a.slice(0, b.length).every((seg, i) => seg === b[i]) ||
+  b.slice(0, a.length).every((seg, i) => seg === a[i])
+/** Benign leaf is path-disjoint from every restricted path (no equal/ancestor/descendant, no re-rooted twin). */
+export const disjointBenign =
+  (restricted: readonly (readonly string[])[], attackerValue: unknown) =>
+  ([p, v]: ScalarLeaf): boolean =>
+    v !== attackerValue && restricted.every(r => !prefixOverlap(p, r) && p.at(-1) !== r.at(-1))
+
+/** A leaf that can carry a benign write: no `__` meta / id / FK key, no enum constant, no boolean toggle. */
+export const benignShape = ([p, v]: ScalarLeaf): boolean => {
+  const key = p.at(-1) ?? ''
+  if (key.startsWith('__') || ID_KEY_RE.test(key) || typeof v === 'boolean') return false
+  return typeof v !== 'string' || !ENUM_TOKEN_RE.test(v)
 }

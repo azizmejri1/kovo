@@ -33,6 +33,10 @@ import {
   encodeBody,
   hasAntiForgeryArtifact,
   isAntiForgeryName,
+  benignShape,
+  disjointBenign,
+  findDiffLeaves,
+  isDecodedRead,
   isProtoSeg,
   JSON_CONTENT_TYPE,
   makeSender,
@@ -40,6 +44,10 @@ import {
   observeCsrfTokenTags,
   parseJsonObj,
   pathOnly,
+  pickRestrictedLeaves,
+  PREEXISTING_HINT,
+  protocolReadPayload,
+  readbackValues,
   readJsonPath,
   resolveReadbackSpec,
   resolveVictimCookieSameSite,
@@ -47,6 +55,7 @@ import {
   samePath,
   scalarLeaves,
   sendBrowserReachableProbe,
+  sessionValuesOf,
   setJsonPath,
   stripAntiForgeryDeep,
   stripAntiForgeryQuery,
@@ -73,7 +82,6 @@ const unavailable = (reason: string, hint: string): ChoreoOutcome => ({ ok: fals
 const TRANSPORT_HINT = 'A choreography arm got no response: retry once the target origin responds.'
 
 const CROSS_ORIGIN_VALUE = 'https://cross-origin.example.invalid'
-const SINGLE_TOKEN_RE = /^(?:[a-z0-9]+(?:[_.:-][a-z0-9]+)*|[A-Z0-9]+(?:[_.:-][A-Z0-9]+)*)$/
 const CSRF_CANARY_MIN_CHARS = 12
 const CSRF_CANARY_MIN_UNIQUE = 8
 const CANARY_HEX_BYTES = 10
@@ -154,7 +162,7 @@ export function needsMassAssignChoreography(facts: readonly Readonly<HostExchang
   if (facts.length < 5) return true
   const [before, benign, clean, variant, after] = facts
   if (!before || !benign || !clean || !variant || !after) return true
-  if ([before, clean, after].some(f => f.method.toUpperCase() !== 'GET')) return true
+  if ([before, clean, after].some(f => !isDecodedRead(f))) return true
   if ([benign, variant].some(f => !MUTATING_METHODS.has(f.method.toUpperCase()))) return true
   // Both writes must share one authenticated session; otherwise re-choreograph under one writer.
   if (!isAuthenticatedActor(variant.actor) || benign.actor !== variant.actor) return true
@@ -163,21 +171,6 @@ export function needsMassAssignChoreography(facts: readonly Readonly<HostExchang
   if (!benignObj || !variantObj) return true
   const bLeaves = scalarLeaves(benignObj)
   return !scalarLeaves(variantObj).some(([vp]) => !bLeaves.some(([bp]) => samePath(bp, vp)))
-}
-
-function findDiffLeaves(
-  baseLeaves: readonly ScalarLeaf[],
-  variantLeaves: readonly ScalarLeaf[],
-): ScalarLeaf[] {
-  const extra = variantLeaves.filter(
-    ([vp]) => !vp.some(isProtoSeg) && !baseLeaves.some(([bp]) => samePath(bp, vp)),
-  )
-  return extra.length > 0
-    ? extra
-    : variantLeaves.filter(
-        ([vp, vv]) =>
-          !vp.some(isProtoSeg) && baseLeaves.some(([bp, bv]) => samePath(bp, vp) && bv !== vv),
-      )
 }
 
 function findExplicitMassDiff(
@@ -212,51 +205,34 @@ function findExplicitMassDiff(
   return subset ? findDiffLeaves(scalarLeaves(inputRoot(subset.rawRequestBody)), variantLeaves) : []
 }
 
-function pickRestrictedLeaves(
-  variantLeaves: readonly ScalarLeaf[],
-  explicitDiff: readonly ScalarLeaf[],
-  beforeJson: unknown,
-): ScalarLeaf[] {
-  const nonProto = variantLeaves.filter(([p]) => !p.some(isProtoSeg))
-  const notPreexisting = ([p, v]: ScalarLeaf): boolean => {
-    const cur = readJsonPath(beforeJson, p)
-    return !(cur.found && cur.value === v)
-  }
-  const validDiff = explicitDiff.filter(notPreexisting)
-  if (validDiff.length > 0) return validDiff
-  const pool = nonProto.filter(notPreexisting)
-  const candidates = pool.length > 0 ? pool : nonProto
-  if (candidates.length === 0) return []
-  const score = ([, v]: ScalarLeaf): number => {
-    if (typeof v === 'boolean' || typeof v === 'number') return 3
-    if (EMAIL_SHAPE_RE.test(v)) return -2
-    return SINGLE_TOKEN_RE.test(v) ? 1 : 0
-  }
-  let best = candidates[0]!
-  let bestScore = score(best)
-  for (let i = 1; i < candidates.length; i++) {
-    const cur = candidates[i]!
-    const s = score(cur)
-    if (s >= bestScore) {
-      best = cur
-      bestScore = s
-    }
-  }
-  return [best]
-}
-
-const prefixOverlap = (a: readonly string[], b: readonly string[]): boolean =>
-  a.slice(0, b.length).every((seg, i) => seg === b[i]) ||
-  b.slice(0, a.length).every((seg, i) => seg === a[i])
-/** Benign leaf is path-disjoint from every restricted path (no equal/ancestor/descendant, no re-rooted twin). */
-const disjointBenign =
-  (restricted: readonly (readonly string[])[], attackerValue: unknown) =>
-  ([p, v]: ScalarLeaf): boolean =>
-    v !== attackerValue && restricted.every(r => !prefixOverlap(p, r) && p.at(-1) !== r.at(-1))
 const MISSING_BENIGN = unavailable(
   'mass_assignment: mass_assign_missing_benign_field',
   'Cite a write containing at least one ordinary writable field alongside the restricted field.',
 )
+
+/**
+ * DTO write path per leaf key, from the variant and every same-operation session write in the same input scope: the
+ * only places a readback value may be written back (never response-only keys copied into the write body).
+ */
+function dtoPathsOf(
+  variantFact: Readonly<HostExchangeFact>,
+  sourceLog: HostFactLog,
+  scope: readonly string[] | null,
+): Map<string, readonly string[]> {
+  const out = new Map<string, readonly string[]>()
+  const writes = [
+    variantFact,
+    ...sourceLog.orderedExchanges().filter(f => sameWriteOp(f, variantFact) && !isDecodedRead(f)),
+  ]
+  for (const f of writes) {
+    const input = extractProtocolInputScope(f.rawRequestBody)
+    const sameScope = (input?.scope ?? null)?.join('.') === scope?.join('.')
+    if (!input || !sameScope) continue
+    for (const [p] of scalarLeaves(input.root).filter(inScope(scope)))
+      if (!out.has(p.at(-1)!)) out.set(p.at(-1)!, p)
+  }
+  return out
+}
 
 function synthesizeControlBody(
   variantBody: Record<string, unknown>,
@@ -264,6 +240,7 @@ function synthesizeControlBody(
   beforeJson: unknown,
   ctrlSuffix: string,
   scope: readonly string[] | null,
+  dto: { readonly paths: ReadonlyMap<string, readonly string[]>; readonly strict: boolean },
 ): { readonly body: Record<string, unknown>; readonly emailMap: Map<string, string> } {
   const restrictedPaths = restrictedLeaves.map(([p]) => p)
   const restrictedValues = new Set(restrictedLeaves.map(([, v]) => v))
@@ -275,19 +252,23 @@ function synthesizeControlBody(
     if (typeof v === 'string') setJsonPath(body, p, `${v}_ctrl_${ctrlSuffix}`)
     else deleteAt(body, p)
   }
-  if (scalarLeaves(body).filter(inScope(scope)).length === 0) {
+  if (!scalarLeaves(body).filter(inScope(scope)).some(benignShape)) {
     const beforeLeaves = scalarLeaves(beforeJson).filter(
       ([p, v]) =>
         typeof v === 'string' &&
         v.trim().length > 0 &&
+        benignShape([p, v]) &&
         !p.some(isProtoSeg) &&
         !restrictedPaths.some(rp => rp.at(-1) === p.at(-1)) &&
         !restrictedValues.has(v),
     )
-    const chosen = beforeLeaves.find(([, v]) => !EMAIL_SHAPE_RE.test(String(v))) ?? beforeLeaves[0]
+    // DTO-overlapping readback leaves first; a GraphQL input object rejects any other key, so it never falls back.
+    const inDto = beforeLeaves.filter(([p]) => dto.paths.has(p.at(-1)!))
+    const pool = inDto.length > 0 || dto.strict ? inDto : beforeLeaves
+    const chosen = pool.find(([, v]) => !EMAIL_SHAPE_RE.test(String(v))) ?? pool[0]
     if (chosen) {
       const [rp, bv] = chosen
-      const bp = scope ? [...scope, rp.at(-1)!] : rp
+      const bp = dto.paths.get(rp.at(-1)!) ?? (scope ? [...scope, rp.at(-1)!] : rp)
       const m = EMAIL_SHAPE_RE.exec(String(bv))
       const next = m ? `${m[1]}+kovo_${ctrlSuffix}@${m[2]}` : `${String(bv)}_${ctrlSuffix}`
       setJsonPath(body, bp, next)
@@ -303,28 +284,39 @@ function synthesizeControlBody(
  * restricted variant write (rotating unique emails), and after-readback through `transport`, with both writes
  * under ONE authenticated session. Twin edits stay inside the envelope's input DTO (`extractProtocolInputScope`:
  * GraphQL `variables`, tRPC `{ json }`, Server Action `[{ ...dto }]`) in the original frame; kernel paths/arms are
- * DTO-relative, readbacks protocol-decoded (Flight). `null` = no buildable twin; `ok: false` = preflight rejection.
+ * DTO-relative, readbacks protocol-decoded (Flight, `POST /graphql` queries replayed with their own method + body).
+ * Every unbuildable twin is a structured `ok: false` (never a positional fallback).
  */
 export async function choreographMassAssignment(
   citedFacts: readonly Readonly<HostExchangeFact>[],
   sourceLog: HostFactLog,
   transport: LiveChoreographTransport,
   writers: readonly WriterPersona[] = [],
-): Promise<ChoreoOutcome | null> {
+): Promise<ChoreoOutcome> {
   const mutating = citedFacts.filter(
     f => MUTATING_METHODS.has(f.method.toUpperCase()) && inputRoot(f.rawRequestBody) !== null,
   )
-  if (mutating.length === 0) return null
+  if (mutating.length === 0)
+    return unavailable(
+      'mass_assignment: no cited state-changing exchange carries a decodable JSON input body',
+      'Cite the write (JSON, GraphQL, tRPC, or Server Action body) that sets the restricted field, recorded by http_send.',
+    )
   const session = resolveWriteSession(mutating, writers)
   if (!session)
     return unavailable(`mass_assignment: mass_assign_${AUTH_ACTOR_REASON}`, AUTH_ACTOR_HINT)
   const { fact: variantFact, actor: writer } = session
   const input = extractProtocolInputScope(variantFact.rawRequestBody)!
   const { root: variantBody, scope, frame } = input
-  const readJson = (f: Readonly<HostExchangeFact>) => framedReadback(f, input)
+  // A non-GET read (GraphQL / tRPC query) is compared in the kernel's coordinates: its decoded data payload.
+  const readJson = (f: Readonly<HostExchangeFact>) =>
+    f.method.toUpperCase() === 'GET' ? framedReadback(f, input) : protocolReadPayload(f)
   const arm = (f: Readonly<HostExchangeFact>) => protocolArmOf(f, input.kind === 'trpc')
   const variantLeaves = scalarLeaves(variantBody).filter(inScope(scope))
-  if (variantLeaves.length === 0) return null
+  if (variantLeaves.length === 0)
+    return unavailable(
+      'mass_assignment: the cited write carries no scalar field inside its input object',
+      'Cite a write whose input object sets the restricted field alongside an ordinary writable field.',
+    )
 
   const priorAndVariant = mutating.slice(0, mutating.indexOf(variantFact) + 1)
   const explicitDiff = findExplicitMassDiff(
@@ -333,27 +325,44 @@ export async function choreographMassAssignment(
     priorAndVariant,
     sourceLog,
   ).filter(inScope(scope))
-  const readback = resolveReadbackSpec(variantFact, citedFacts, sourceLog)
+  const readback = resolveReadbackSpec(variantFact, citedFacts, sourceLog, {
+    preferKeys: variantLeaves.map(([p]) => p.at(-1)!),
+  })
   const reader = isAuthenticatedActor(readback.actor) ? readback.actor : writer
-  const rbHeaders = buildReplayHeaders(readback.requestHeaders, {})
+  const rbHeaders = buildReplayHeaders(
+    readback.requestHeaders,
+    readback.body !== undefined ? { bodyCodec: 'json' } : {},
+  )
   const writeHeaders = buildReplayHeaders(variantFact.requestHeaders, { bodyCodec: 'json' })
+  const transportFailed = unavailable(`mass_assignment: ${TRANSPORT_HINT}`, TRANSPORT_HINT)
 
   let send = makeSender(transport, new HostFactLog(), variantFact.origin)
-  const runGet = (p: string) => send('GET', p, rbHeaders, reader)
+  const runGet = (p: string) => send(readback.method, p, rbHeaders, reader, readback.body)
   const runWrite = (body: Record<string, unknown>) =>
     send(variantFact.method, variantFact.pathAndQuery, writeHeaders, writer, JSON.stringify(body))
 
   let beforeFact = await runGet(readback.pathAndQuery)
-  if (!beforeFact) return null
+  if (!beforeFact) return transportFailed
   const beforeJson = readJson(beforeFact)
-  const restrictedLeaves = pickRestrictedLeaves(variantLeaves, explicitDiff, beforeJson)
-  if (restrictedLeaves.length === 0) return null
+  const restrictedLeaves = pickRestrictedLeaves(variantLeaves, explicitDiff, beforeJson, key =>
+    sessionValuesOf(sourceLog, key),
+  )
+  if (typeof restrictedLeaves === 'string') return unavailable(restrictedLeaves, PREEXISTING_HINT)
   const [writePath, attackerValue] = restrictedLeaves[0]!
 
   const ctrlSuffix = randomBytes(UNIQUE_SUFFIX_HEX_BYTES).toString('hex')
   const varSuffix = randomBytes(UNIQUE_SUFFIX_HEX_BYTES).toString('hex')
-  const ctrl = synthesizeControlBody(variantBody, restrictedLeaves, beforeJson, ctrlSuffix, scope)
+  const dto = { paths: dtoPathsOf(variantFact, sourceLog, scope), strict: input.kind === 'graphql' }
+  const ctrl = synthesizeControlBody(
+    variantBody,
+    restrictedLeaves,
+    beforeJson,
+    ctrlSuffix,
+    scope,
+    dto,
+  )
   const variantBodyFresh = cloneJson(variantBody) as Record<string, unknown>
+  for (const [p, v] of restrictedLeaves) setJsonPath(variantBodyFresh, p, v)
   const varEmailMap = rotateUniqueEmails(
     variantBodyFresh,
     varSuffix,
@@ -361,9 +370,10 @@ export async function choreographMassAssignment(
   )
 
   const benignOk = disjointBenign([writePath], attackerValue)
-  if (!scalarLeaves(ctrl.body).filter(inScope(scope)).some(benignOk)) return MISSING_BENIGN
+  const ctrlBenign = () => scalarLeaves(ctrl.body).filter(inScope(scope)).filter(benignShape)
+  if (!ctrlBenign().some(benignOk)) return MISSING_BENIGN
   let benignFact = await runWrite(ctrl.body)
-  if (!benignFact) return null
+  if (!benignFact) return transportFailed
   // 409 Conflict retry for non-email unique keys: append fresh suffix to first string leaf.
   if (benignFact.status === 409 && ctrl.emailMap.size === 0) {
     const firstStr = scalarLeaves(ctrl.body)
@@ -377,7 +387,7 @@ export async function choreographMassAssignment(
       send = makeSender(transport, new HostFactLog(), variantFact.origin)
       beforeFact = await runGet(readback.pathAndQuery)
       benignFact = beforeFact ? await runWrite(ctrl.body) : null
-      if (!beforeFact || !benignFact) return null
+      if (!beforeFact || !benignFact) return transportFailed
     }
   }
 
@@ -391,7 +401,7 @@ export async function choreographMassAssignment(
   const afterFact = probeFact
     ? await runGet(substituteQueryValues(readback.pathAndQuery, varEmailMap))
     : null
-  if (!cleanFact || !probeFact || !afterFact) return null
+  if (!cleanFact || !probeFact || !afterFact) return transportFailed
 
   const cleanJson = readJson(cleanFact)
   const afterJson = readJson(afterFact)
@@ -406,16 +416,19 @@ export async function choreographMassAssignment(
         scalarLeaves(cleanJson).find(([p]) => p.at(-1) === leafName && !p.some(isProtoSeg))?.[0] ??
         writePath.filter(seg => !isProtoSeg(seg)))
 
-  const benignLeaves = scalarLeaves(ctrl.body)
-    .filter(inScope(scope))
-    .filter(disjointBenign([writePath, restrictedReadPath], attackerValue))
-  const echoed = ([p, v]: ScalarLeaf) => {
-    const r = readJsonPath(cleanJson, p)
-    return r.found && r.value === v
-  }
+  const benignLeaves = ctrlBenign().filter(
+    disjointBenign([writePath, restrictedReadPath], attackerValue),
+  )
+  const echoed = ([p, v]: ScalarLeaf) => readbackValues(cleanJson, p).includes(v)
   const benignLeaf = benignLeaves.find(echoed) ?? benignLeaves[0]
   if (!benignLeaf) return MISSING_BENIGN
   const [benignPath, benignValue] = benignLeaf
+  // Where the clean twin echoes the benign value (re-rooted reads: GraphQL `data`, envelopes), else the write path.
+  const benignReadPath = readJsonPath(cleanJson, benignPath).found
+    ? benignPath
+    : scalarLeaves(cleanJson).find(
+        ([p, v]) => v === benignValue && p.at(-1) === benignPath.at(-1) && !p.some(isProtoSeg),
+      )?.[0]
 
   return {
     ok: true,
@@ -430,6 +443,7 @@ export async function choreographMassAssignment(
           attackerValue,
           benignFieldPath: unframePath(benignPath, frame),
           benignValue,
+          ...(benignReadPath ? { benignReadPath: unframePath(benignReadPath, frame) } : {}),
           beforeReadback: arm(beforeFact),
           benignControlWrite: arm(benignFact),
           cleanTwinReadback: arm(cleanFact),
@@ -536,7 +550,8 @@ export async function choreographCsrf(
   const validBody = valid.obj as Record<string, unknown>
   const probeBody = stripAntiForgeryDeep(probeBodyRaw).value as Record<string, unknown>
   const probePath = stripAntiForgeryQuery(probeFact.pathAndQuery).pathAndQuery
-  const readback = resolveReadbackSpec(probeFact, citedFacts, sourceLog)
+  // The CSRF kernel binds GET readbacks only.
+  const readback = resolveReadbackSpec(probeFact, citedFacts, sourceLog, { getOnly: true })
   const rbHeaders = buildReplayHeaders(readback.requestHeaders, {})
   const declaredType = codec === 'form' ? browserSimpleContentType('form') : JSON_CONTENT_TYPE
   const crossHeaders = (contentType: string) =>
@@ -700,10 +715,18 @@ export async function choreographPrototypePollution(
 
   const readback = resolveReadbackSpec(variantFact, citedFacts, sourceLog)
   const send = makeSender(transport, new HostFactLog(), variantFact.origin)
-  const rbHeaders = buildReplayHeaders(readback.requestHeaders, {})
+  const rbHeaders = buildReplayHeaders(
+    readback.requestHeaders,
+    readback.body !== undefined ? { bodyCodec: 'json' } : {},
+  )
   const writeHeaders = buildReplayHeaders(variantFact.requestHeaders, { bodyCodec: 'json' })
   const reader = isAuthenticatedActor(readback.actor) ? readback.actor : writer
-  const runGet = () => send('GET', readback.pathAndQuery, rbHeaders, reader)
+  const runGet = () =>
+    send(readback.method, readback.pathAndQuery, rbHeaders, reader, readback.body)
+  const readPayload = (f: Readonly<HostExchangeFact>): unknown =>
+    f.method.toUpperCase() === 'GET'
+      ? parseJsonSafe(f.rawResponseBody ?? '')
+      : protocolReadPayload(f)
   const runWrite = (body: Record<string, unknown>) =>
     send(variantFact.method, variantFact.pathAndQuery, writeHeaders, writer, JSON.stringify(body))
 
@@ -711,7 +734,7 @@ export async function choreographPrototypePollution(
   if (!beforeFact) return unavailable('prototype_pollution: ' + TRANSPORT_HINT, TRANSPORT_HINT)
   const benignLeaf = pickFreeTextLeaf(
     scalarLeaves(benignBody).filter(([p]) => !samePath(p, ownReadPath)),
-    parseJsonSafe(beforeFact.rawResponseBody ?? ''),
+    readPayload(beforeFact),
   )
   if (!benignLeaf)
     return unavailable(
@@ -737,7 +760,7 @@ export async function choreographPrototypePollution(
   if (!benignFact || !cleanFact || !probeFact || !afterFact)
     return unavailable('prototype_pollution: ' + TRANSPORT_HINT, TRANSPORT_HINT)
   const readPath =
-    scalarLeaves(parseJsonSafe(afterFact.rawResponseBody ?? '')).find(
+    scalarLeaves(readPayload(afterFact)).find(
       ([p, v]) => v === canary && !p.some(isProtoSeg),
     )?.[0] ?? ownReadPath
 
