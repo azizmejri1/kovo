@@ -273,8 +273,15 @@ class GraphqlLiteralScanner {
   }
 }
 
+const GQL_NUMERIC_TEXT_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/
+
+/** Numeric literal slots (`Int`/`Float`) keep a bare literal when the replacement text is a clean finite number. */
 function formatGraphqlLiteral(nextValue: SlotValue, originalKind: GraphqlLiteralSpan['valueKind']): string {
-  if (typeof nextValue === 'string') return JSON.stringify(nextValue)
+  if (typeof nextValue === 'string') {
+    const text = nextValue.trim()
+    if (originalKind === 'number' && GQL_NUMERIC_TEXT_RE.test(text) && Number.isFinite(Number(text))) return text
+    return JSON.stringify(nextValue)
+  }
   if (typeof nextValue === 'number') return originalKind === 'string' ? JSON.stringify(String(nextValue)) : String(nextValue)
   if (typeof nextValue === 'boolean') return originalKind === 'string' ? JSON.stringify(String(nextValue)) : (nextValue ? 'true' : 'false')
   return 'null'

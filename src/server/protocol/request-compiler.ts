@@ -93,6 +93,19 @@ export interface ReadbackRecipeLike {
 
 const DEFAULT_CONTROL_PLACEHOLDER = 'kovo_anon_control_probe'
 const ID_TOKEN_RE = /\{\{id\}\}|\{id\}/
+const NUMERIC_TEXT_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/
+
+/**
+ * Preserve the wire type of a numeric leaf (tRPC `z.number()`, GraphQL `Int`, JSON-RPC numeric
+ * params): a clean finite numeric string patched over a number leaf stays a JSON number.
+ */
+function coerceToLeafKind(tree: SlotTree, slotPath: string, value: SlotValue): SlotValue {
+  if (typeof value !== 'string' || typeof tree.nodes.get(slotPath)?.value !== 'number') return value
+  const text = value.trim()
+  if (!NUMERIC_TEXT_RE.test(text)) return value
+  const num = Number(text)
+  return Number.isFinite(num) && (!Number.isInteger(num) || Number.isSafeInteger(num)) ? num : value
+}
 
 function normalizeOperationInput(op: WireOperationInput): {
   readonly origin: string
@@ -324,7 +337,11 @@ export function compileVariant(
         )
       }
       try {
-        curTree = SLOT_CODEC.patchSlot(curTree, slotPath, b.value)
+        curTree = SLOT_CODEC.patchSlot(
+          curTree,
+          slotPath,
+          coerceToLeafKind(curTree, slotPath, b.value),
+        )
         patchedSlotPaths.push(slotPath)
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
