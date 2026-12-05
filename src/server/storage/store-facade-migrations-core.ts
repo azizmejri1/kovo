@@ -447,11 +447,47 @@ const CORE_SCHEMA_DDL = `
         );
       `
 
+/**
+ * C19 unverified verification leads (`storage/repos/verification-leads.ts`). Additive + idempotent: part of the v1
+ * baseline for fresh stores, and re-applied by `Store` on every open so existing (v13-stamped) data dirs gain it.
+ */
+export const VERIFICATION_LEADS_DDL = `
+        CREATE TABLE IF NOT EXISTS verification_leads (
+          id TEXT PRIMARY KEY NOT NULL,
+          run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+          origin TEXT NOT NULL,
+          method TEXT NOT NULL,
+          path_template TEXT NOT NULL,
+          operation_key TEXT NOT NULL,
+          vuln_class TEXT NOT NULL,
+          oracle TEXT NOT NULL,
+          reject_code TEXT,
+          admit_class TEXT,
+          missing_fact TEXT,
+          witness_kind TEXT,
+          kis_snapshot_id TEXT,
+          exchange_ids_json TEXT NOT NULL DEFAULT '[]',
+          evidence_json TEXT NOT NULL DEFAULT '{}',
+          attempt_count INTEGER NOT NULL DEFAULT 1,
+          superseded_by_finding_id TEXT,
+          operator_disposition TEXT NOT NULL DEFAULT 'open'
+            CHECK (operator_disposition IN ('open', 'dismissed', 'reverify_requested')),
+          operator_note TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS verification_leads_identity
+          ON verification_leads (run_id, origin, operation_key, vuln_class, oracle);
+        CREATE INDEX IF NOT EXISTS verification_leads_run_operation
+          ON verification_leads (run_id, origin, operation_key);
+      `
+
 /** Migration v1: the baseline Kovo store schema. */
 export const CORE_SCHEMA_MIGRATION: MigrationStep = {
   version: 1,
   name: 'core_schema',
   up(ctx) {
     ctx.client.exec(CORE_SCHEMA_DDL)
+    ctx.client.exec(VERIFICATION_LEADS_DDL)
   },
 }

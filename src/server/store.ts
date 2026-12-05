@@ -16,7 +16,7 @@ import * as tables from './storage/schema.ts'
 import { FindingsRepository } from './storage/repos/findings.ts'
 import { ProjectsRepository } from './storage/store-projects.ts'
 import { RunsRepository } from './storage/repos/runs.ts'
-import { buildStoreMigrations } from './storage/store-facade-migrations.ts'
+import { applyAdditiveStoreTables, buildStoreMigrations } from './storage/store-facade-migrations.ts'
 import { hasSqliteJsonSupport, verifyStoreSchema } from './storage/store-facade-schema.ts'
 import { initStoreFts, recordStoreSettings, repairKnownSchemaDrift } from './storage/store-facade-startup.ts'
 import { buildTenantScopedStore } from './storage/store-facade-tenant.ts'
@@ -24,13 +24,14 @@ import { projectDetailWithRollups, workspaceSummaryWithRollups } from './storage
 import { BoundaryRowsRepository } from './storage/repos/boundary-rows.ts'
 import { ModelProfilesRepository } from './storage/repos/model-profiles.ts'
 import { RunTelemetryRowsRepository } from './storage/repos/run-telemetry-rows.ts'
+import { VerificationLeadsRepository } from './storage/repos/verification-leads.ts'
 import { registerDefaultStoreAccessor } from './core/ports/storage-boundary-ports.ts'
 // Loads the durable OOB relay, which registers the canary broker's relay factory port.
 import './storage/oob-relay.ts'
 import {
   DEFAULT_FTS_MAX_BODY_BYTES, DEFAULT_FTS_MODE, DEFAULT_MAX_FULL_FTS_DB_BYTES, FtsModeRefusedError,
   MAX_FTS_MAX_BODY_BYTES, MIN_FTS_MAX_BODY_BYTES, SQLITE_DEFAULT_BUSY_TIMEOUT_MS, SQLITE_JOURNAL_SIZE_LIMIT_BYTES, StoreSession,
-  capUtf8Bytes, dataDirectory, ftsModes, openSqliteDatabase, runSqliteMigrations, safeFileSize,
+  capUtf8Bytes, dataDirectory, ftsModes, openSqliteDatabase, runSqliteMigrations, safeFileSize, sqliteMigrationContext,
   type DbSession, type FtsMode, type MigrationContext, type MigrationRunReport, type MigrationStep, type StoreOptions,
 } from './storage/store-session.ts'
 
@@ -236,6 +237,8 @@ export class Store {
   readonly boundaryRows: BoundaryRowsRepository
   readonly modelProfileRows: ModelProfilesRepository
   readonly runTelemetryRows: RunTelemetryRowsRepository
+  /** C19 unverified verification leads (kept out of `findings`; never counted as confirmed). */
+  readonly verificationLeads: VerificationLeadsRepository
   private readonly processLock: DatabaseSync
   private readonly emitter = new EventEmitter()
   private ftsAvailable = false
@@ -295,6 +298,7 @@ export class Store {
       }) as DatabaseSync
       this.db = drizzle({ client: this.client })
       this.migrationReport = runSqliteMigrations(rawClient, STORE_MIGRATIONS)
+      applyAdditiveStoreTables(sqliteMigrationContext(rawClient))
       const jsonSupported = hasSqliteJsonSupport(rawClient)
       repairKnownSchemaDrift(rawClient, jsonSupported, installConfirmationGuards)
       Store.verifySchema(rawClient)
@@ -326,6 +330,7 @@ export class Store {
       this.boundaryRows = new BoundaryRowsRepository(this, this.workspace.id)
       this.modelProfileRows = new ModelProfilesRepository(this, this.workspace.id)
       this.runTelemetryRows = new RunTelemetryRowsRepository(this)
+      this.verificationLeads = new VerificationLeadsRepository(this)
       if (options.autoRecover !== false) recordStoreStartupReclaimedContainers(this, this.recover().reclaimedContainers)
     } catch (error) {
       if (rawClient) {
@@ -493,6 +498,23 @@ export class Store {
   appendTenantAuditLog(...args: Parameters<RunsRepository['appendTenantAuditLog']>) { return this.runsRepo.appendTenantAuditLog(...args) }
   listTenantAuditLog(...args: Parameters<RunsRepository['listTenantAuditLog']>) { return this.runsRepo.listTenantAuditLog(...args) }
   verifyTenantAuditLogChain(...args: Parameters<RunsRepository['verifyTenantAuditLogChain']>) { return this.runsRepo.verifyTenantAuditLogChain(...args) }
+
+  // --- Verification Leads Facade (C19: unverified leads never touch `findings`) ---
+  upsertVerificationLead(...args: Parameters<VerificationLeadsRepository['upsertVerificationLead']>) {
+    return this.verificationLeads.upsertVerificationLead(...args)
+  }
+  listVerificationLeadsForRun(...args: Parameters<VerificationLeadsRepository['listVerificationLeadsForRun']>) {
+    return this.verificationLeads.listVerificationLeadsForRun(...args)
+  }
+  countVerificationLeadsForRun(...args: Parameters<VerificationLeadsRepository['countVerificationLeadsForRun']>) {
+    return this.verificationLeads.countVerificationLeadsForRun(...args)
+  }
+  supersedeVerificationLeadByOperation(...args: Parameters<VerificationLeadsRepository['supersedeVerificationLeadByOperation']>) {
+    return this.verificationLeads.supersedeVerificationLeadByOperation(...args)
+  }
+  setVerificationLeadDisposition(...args: Parameters<VerificationLeadsRepository['setVerificationLeadDisposition']>) {
+    return this.verificationLeads.setVerificationLeadDisposition(...args)
+  }
 
   // --- Findings Repository Facade ---
 

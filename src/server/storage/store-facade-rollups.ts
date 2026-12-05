@@ -1,6 +1,7 @@
 /**
  * Per-run finding rollups (`confirmedCount` / `findingCount`) layered onto the project summary and
  * detail projections. Shared by the `Store` facade and its tenant-scoped view (`forTenant`).
+ * C19 `leadsCount` (live unverified `verification_leads`) rides alongside and never inflates either count.
  */
 import type { FindingsRepository } from './repos/findings.ts'
 import type { ProjectsRepository } from './store-projects.ts'
@@ -29,6 +30,7 @@ export function workspaceSummaryWithRollups(
           ...project.latestRun,
           confirmedCount: rollup.confirmedCount,
           findingCount: rollup.findingCount,
+          leadsCount: rollup.leadsCount,
         },
       }
     }),
@@ -39,6 +41,7 @@ export function workspaceSummaryWithRollups(
         ...run,
         confirmedCount: rollup.confirmedCount,
         findings: rollup.findingCount,
+        leadsCount: rollup.leadsCount,
       }
     }),
   }
@@ -61,6 +64,7 @@ export function projectDetailWithRollups(
         ...run,
         confirmedCount: rollup.confirmedCount,
         findingCount: rollup.findingCount,
+        leadsCount: rollup.leadsCount,
       }
     }),
   }

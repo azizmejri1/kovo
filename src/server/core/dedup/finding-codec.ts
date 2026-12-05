@@ -23,27 +23,14 @@ import {
   verificationClassForFinding,
 } from '../ports/store-primitives.ts'
 
-export const operatorTriageStatuses = [
-  'open',
-  'confirmed_by_operator',
-  'accepted_risk',
-  'false_positive',
-  'fixed',
-] as const
+export const operatorTriageStatuses = ['open', 'confirmed_by_operator', 'accepted_risk', 'false_positive', 'fixed'] as const
 export type OperatorTriageStatus = typeof operatorTriageStatuses[number]
 
 /**
  * Accepted operator severity overrides: canonical severities matching `findingSeverities`
  * (`'informational'`), plus legacy `'info'` decode alias canonicalized to `'informational'`.
  */
-export const operatorSeverityOverrides = [
-  'critical',
-  'high',
-  'medium',
-  'low',
-  'informational',
-  'info',
-] as const
+export const operatorSeverityOverrides = ['critical', 'high', 'medium', 'low', 'informational', 'info'] as const
 export type OperatorSeverityOverride = typeof operatorSeverityOverrides[number]
 
 export interface OperatorTriage {
@@ -58,13 +45,7 @@ export type TriagedFinding = Finding & Partial<FindingProvenanceFields> & {
 }
 
 /** First-class promoted columns indexed on `findings` and kept in lockstep with `finding` JSON. */
-export const PROMOTED_FINDING_COLUMNS = [
-  'status',
-  'severity',
-  'cwe',
-  'origin',
-  'triage_status',
-] as const
+export const PROMOTED_FINDING_COLUMNS = ['status', 'severity', 'cwe', 'origin', 'triage_status'] as const
 
 /**
  * Single authoritative SQL predicate for machine-confirmed runtime findings (scorer-independent).
@@ -264,7 +245,10 @@ export interface RunFindingRollup {
   runId: string
   findingCount: number
   confirmedCount: number
+  /** C19 live (non-superseded, non-dismissed) `verification_leads`; never part of `findingCount`/`confirmedCount`. */
+  leadsCount: number
 }
+
 
 function normalizeStatus(value: unknown): FindingStatus {
   if (typeof value === 'string' && findingStatusSet.has(value)) {
@@ -663,16 +647,12 @@ export const FindingCodec = {
    * relational columns (`verification_class`, `status`, `superseded_by_finding_id`, `triage_status`).
    * Matches `projectRunFindings(...).counts.confirmed` on operator surfaces. Zero `json_extract`.
    */
-  rollupCountsByRunIds(
-    client: DatabaseSync,
-    runIds: readonly string[],
-  ): Map<string, RunFindingRollup> {
+  rollupCountsByRunIds(client: DatabaseSync, runIds: readonly string[]): Map<string, RunFindingRollup> {
     const out = new Map<string, RunFindingRollup>()
     const unique = [...new Set(runIds.filter(Boolean))]
     if (!unique.length) return out
-    for (const runId of unique) {
-      out.set(runId, { runId, findingCount: 0, confirmedCount: 0 })
-    }
+    const leads = FindingCodec.countLiveLeadsByRunIds(client, unique)
+    for (const runId of unique) out.set(runId, { runId, findingCount: 0, confirmedCount: 0, leadsCount: leads.get(runId) ?? 0 })
     const placeholders = unique.map(() => '?').join(', ')
     const rows = client.prepare(`
       SELECT
@@ -685,12 +665,22 @@ export const FindingCodec = {
       GROUP BY run_id
     `).all(...unique) as Array<{ runId: string; findingCount: number; confirmedCount: number }>
     for (const row of rows) {
-      out.set(row.runId, {
-        runId: row.runId,
-        findingCount: Number(row.findingCount ?? 0),
-        confirmedCount: Number(row.confirmedCount ?? 0),
-      })
+      const counts = { findingCount: Number(row.findingCount ?? 0), confirmedCount: Number(row.confirmedCount ?? 0) }
+      out.set(row.runId, { runId: row.runId, ...counts, leadsCount: leads.get(row.runId) ?? 0 })
     }
+    return out
+  },
+
+  /** Live (non-superseded, non-dismissed) `verification_leads` per run id; every requested id is present. */
+  countLiveLeadsByRunIds(client: DatabaseSync, runIds: readonly string[]): Map<string, number> {
+    const unique = [...new Set(runIds.filter(Boolean))]
+    const out = new Map(unique.map(id => [id, 0]))
+    if (!unique.length) return out
+    const rows = client.prepare(`
+      SELECT run_id AS runId, count(*) AS c FROM verification_leads WHERE run_id IN (${unique.map(() => '?').join(', ')})
+        AND superseded_by_finding_id IS NULL AND operator_disposition <> 'dismissed' GROUP BY run_id
+    `).all(...unique) as Array<{ runId: string; c: number }>
+    for (const row of rows) out.set(row.runId, Number(row.c))
     return out
   },
 

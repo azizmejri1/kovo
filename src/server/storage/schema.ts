@@ -883,3 +883,37 @@ export function frontierItemsDdl(opts: { readonly cascadeRuns: boolean }): strin
 CREATE INDEX IF NOT EXISTS frontier_items_pull ON ${FRONTIER_ITEMS_TABLE} (run_id, status, score DESC, tie_key, id);
 CREATE INDEX IF NOT EXISTS frontier_items_class_pull ON ${FRONTIER_ITEMS_TABLE} (run_id, lane, status, class_sig, score DESC, tie_key, id);`
 }
+
+/**
+ * C19 unverified verification leads (`storage/repos/verification-leads.ts`): kernel-rejected or not-yet-proven
+ * candidates kept OUT of `findings` (no severity / replay spec / verification tier). One row per
+ * `(run_id, origin, operation_key, vuln_class, oracle)`; superseded when a confirmed finding lands on the same operation.
+ */
+export const verificationLeads = sqliteTable('verification_leads', {
+  id: text('id').primaryKey().notNull(),
+  runId: text('run_id').notNull().references(() => runs.id, { onDelete: 'cascade' }),
+  origin: text('origin').notNull(),
+  method: text('method').notNull(),
+  pathTemplate: text('path_template').notNull(),
+  operationKey: text('operation_key').notNull(),
+  vulnClass: text('vuln_class').notNull(),
+  oracle: text('oracle').notNull(),
+  rejectCode: text('reject_code'),
+  admitClass: text('admit_class'),
+  missingFact: text('missing_fact'),
+  witnessKind: text('witness_kind'),
+  kisSnapshotId: text('kis_snapshot_id'),
+  exchangeIdsJson: text('exchange_ids_json').default('[]').notNull(),
+  evidenceJson: text('evidence_json').default('{}').notNull(),
+  attemptCount: integer('attempt_count').default(1).notNull(),
+  supersededByFindingId: text('superseded_by_finding_id'),
+  operatorDisposition: text('operator_disposition').default('open').notNull(),
+  operatorNote: text('operator_note'),
+  createdAt: integer('created_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+}, table => [
+  uniqueIndex('verification_leads_identity').on(
+    table.runId, table.origin, table.operationKey, table.vulnClass, table.oracle,
+  ),
+  index('verification_leads_run_operation').on(table.runId, table.origin, table.operationKey),
+])
