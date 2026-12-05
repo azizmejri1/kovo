@@ -105,6 +105,8 @@ export interface V9Option7StorageSeam {
     sourceOrigins?: readonly string[] | null; status?: string; dependsOnFactIds?: readonly string[] | null
   }>
   listResourceSamples?(runId: string): ReadonlyArray<ResourceSampleRow>
+  /** The run DB's shared `node:sqlite` handle (`Store.client`, borrowed): backs the durable Option-7 asset `FrontierStore`. */
+  readonly client?: import('node:sqlite').DatabaseSync
 }
 
 /** Structural execution seam satisfied by `Execution` plus optional v9 execution callbacks. */
@@ -757,6 +759,7 @@ async function runV9EngineWithTranscript(
       ...(seam.allowedOrigins !== undefined ? { allowedOrigins: seam.allowedOrigins } : {}),
       ...(seam.assetConcurrency !== undefined ? { assetConcurrency: seam.assetConcurrency } : {}),
       ...(seam.maxTurnsPerBranch !== undefined ? { maxTurnsPerBranch: seam.maxTurnsPerBranch } : {}),
+      ...(seam.storage.client ? { frontierStore: { db: seam.storage.client, runId: runRef.id } } : {}), // C7/C12: durable asset frontier on the run's SQLite handle (Lead Market + asset-owner paths)
       principals,
       ...(seam.principalScopePolicy !== undefined ? { principalScopePolicy: seam.principalScopePolicy } : {}),
       ...(seam.edgeProtectedOrigins?.length ? { edgeProtectedOrigins: seam.edgeProtectedOrigins } : {}),

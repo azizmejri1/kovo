@@ -70,7 +70,7 @@ export interface Option7ToolContext {
   capabilityHeaders(capabilityId: string | undefined): Record<string, string>
   rawCapture(response: EngineHttpResponse): RawResponseCapture | undefined
   enqueueBranchHint(branchId: string, content: string): void
-  consumeSourceReadBudget(assetId: string): { allowed: boolean; used: number; limit: number }
+  consumeSourceReadBudget(assetId: string): { allowed: boolean; used: number; limit: number }; /** Run CodeMemo seam for `read_source` / `grep_source` (absent => direct jailed read). */ memoSourceTool?(tool: string, args: Readonly<Record<string, unknown>>, read: () => string): string
   recordExchange(input: { origin: string; method: string; path: string; status: number; query?: Record<string, string>; headers?: Record<string, string>; body?: string; principalId?: string; consumedCapabilities?: string[]; mintedCapabilities?: string[]; derivedCryptoBindings?: readonly DerivedCryptoBindingRecord[]; responseJson?: unknown; isRaceBurst?: boolean; hostExchangeId?: string; responseHeaders?: Record<string, string>; responseBody?: string }): string
   resolveHostExchangeId(exchangeId: string): string
   markExchangeVerified(exchangeId: string): void
@@ -188,7 +188,7 @@ export async function executeInvestigatorAction(ctx: Option7ToolContext, branchI
         if (repoDir.length === 0 || (action.tool === 'repo_bash' && !ctx.deps.repoBash)) return toolErrorSummary(tool, 'SOURCE_TOOLS_UNAVAILABLE', 'Source tools are only available in white-box mode.', 'Use http_send against approved live origins.')
         const denied = sourceBudgetDenied(ctx, tool, asset)
         if (denied !== null) return denied
-        return action.tool === 'repo_bash' ? await executeRepoBashTool(ctx.deps.repoBash!, action) : action.tool === 'read_source' ? executeReadSource(repoDir, action) : executeGrepSource(repoDir, action)
+        if (action.tool === 'repo_bash') return await executeRepoBashTool(ctx.deps.repoBash!, action); const read = (): string => action.tool === 'read_source' ? executeReadSource(repoDir, action) : executeGrepSource(repoDir, action); return ctx.memoSourceTool?.(action.tool, action as unknown as Readonly<Record<string, unknown>>, read) ?? read() // C12 CodeMemo: repeated slices across branches / hunters hit the run memo
       }
       case 'complete': return outcomeSummary({ tool: 'complete', settled: true, note: action.summary ?? 'settled' })
       default: return toolErrorSummary(tool, 'UNKNOWN_TOOL', `unknown tool '${tool}'`, 'Use an available tool from the tool list.')
