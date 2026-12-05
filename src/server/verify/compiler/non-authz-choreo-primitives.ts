@@ -375,15 +375,21 @@ const headerList = (v: string | undefined): Set<string> =>
       .filter(Boolean),
   )
 
+/** Methods a hostile page can send cross-origin WITHOUT a CORS preflight (mutating subset of the Fetch safelist). */
+const CORS_SIMPLE_WRITE_METHODS: ReadonlySet<string> = new Set(['POST'])
+export const isCorsSimpleWriteMethod = (method: string): boolean =>
+  CORS_SIMPLE_WRITE_METHODS.has(method.toUpperCase())
+
 /**
- * Whether a CORS preflight response grants a credentialed cross-origin `content-type: application/json` write:
- * 2xx, exact (non-wildcard) `Access-Control-Allow-Origin`, `Allow-Credentials: true`, `content-type` in
- * `Allow-Headers`, and the method in `Allow-Methods` unless it is the CORS-simple `POST`.
+ * Whether a CORS preflight response grants a credentialed cross-origin write: 2xx, exact (non-wildcard)
+ * `Access-Control-Allow-Origin`, `Allow-Credentials: true`, every requested header in `Allow-Headers`, and the
+ * method in `Allow-Methods` unless it is the CORS-simple `POST`. Under credentials `*` is a literal, never a wildcard.
  */
-export function preflightGrantsCredentialedJson(
+export function preflightGrantsCredentialedWrite(
   fact: Readonly<HostExchangeFact>,
   crossOrigin: string,
   method: string,
+  requestHeaders: readonly string[],
 ): boolean {
   const status = fact.status ?? 0
   if (status < 200 || status >= 300) return false
@@ -392,9 +398,59 @@ export function preflightGrantsCredentialedJson(
   if ((h['access-control-allow-origin'] ?? '').trim().toLowerCase() !== crossOrigin.toLowerCase())
     return false
   if ((h['access-control-allow-credentials'] ?? '').trim().toLowerCase() !== 'true') return false
-  if (!headerList(h['access-control-allow-headers']).has('content-type')) return false
-  const m = method.toUpperCase()
-  return m === 'POST' || headerList(h['access-control-allow-methods']).has(m.toLowerCase())
+  const allowedHeaders = headerList(h['access-control-allow-headers'])
+  if (requestHeaders.some(name => !allowedHeaders.has(name.toLowerCase()))) return false
+  return (
+    isCorsSimpleWriteMethod(method) ||
+    headerList(h['access-control-allow-methods']).has(method.toLowerCase())
+  )
+}
+
+export type CookieSameSite = 'None' | 'Lax' | 'Strict'
+
+/**
+ * Host-recorded SameSite of the victim's authenticating session cookie (bound `Set-Cookie` via
+ * `HostFactLog.resolveSameSite`), first resolvable fact wins. Unrecorded / unspecified resolves to the modern-browser
+ * default `Lax` — never `None` — so a cross-site write is only reachable when the app explicitly opted in.
+ */
+export function resolveVictimCookieSameSite(
+  sourceLog: HostFactLog,
+  facts: readonly Readonly<HostExchangeFact>[],
+): CookieSameSite {
+  for (const fact of facts) {
+    const raw = (sourceLog.resolveSameSite(fact.exchangeId) ?? fact.sameSite)?.trim().toLowerCase()
+    if (raw === 'none') return 'None'
+    if (raw === 'strict') return 'Strict'
+    if (raw === 'lax') return 'Lax'
+  }
+  return 'Lax'
+}
+
+const isAccepted = (fact: Readonly<HostExchangeFact>): boolean =>
+  (fact.status ?? 0) >= 200 && (fact.status ?? 0) < 300
+
+/**
+ * Kernel `csrfToken` tags derived from what each arm carried on the wire, never constants. With a token mechanism the
+ * control is `valid` only when it carried an anti-forgery artifact the sent probe lacks (an observed token-stripped
+ * differential); with none on the target, only when the tokenless same-origin replay was itself accepted.
+ */
+export function observeCsrfTokenTags(arms: {
+  readonly tokenObserved: boolean
+  readonly control: Readonly<HostExchangeFact>
+  readonly unauth: Readonly<HostExchangeFact>
+  readonly probe: Readonly<HostExchangeFact>
+}) {
+  const wire = (f: Readonly<HostExchangeFact>) =>
+    hasAntiForgeryArtifact(f) ? ('valid' as const) : ('missing' as const)
+  const probe = wire(arms.probe)
+  const controlValid = arms.tokenObserved
+    ? wire(arms.control) === 'valid' && probe === 'missing'
+    : isAccepted(arms.control)
+  return {
+    control: controlValid ? ('valid' as const) : ('missing' as const),
+    unauth: wire(arms.unauth),
+    probe,
+  }
 }
 
 export function makeSender(transport: LiveChoreographTransport, log: HostFactLog, origin: string) {
@@ -433,6 +489,92 @@ export function makeSender(transport: LiveChoreographTransport, log: HostFactLog
       return null
     }
   }
+}
+
+type ProbeSender = ReturnType<typeof makeSender>
+export type BrowserProbeOutcome =
+  | { readonly kind: 'sent'; readonly fact: Readonly<HostExchangeFact> }
+  | { readonly kind: 'transport_failed' }
+  | { readonly kind: 'preflight_protected'; readonly status: number }
+  | { readonly kind: 'method_preflight_denied'; readonly method: string; readonly status: number }
+
+/** Statuses by which a server refuses a body for its content-type rather than its authorization. */
+const CONTENT_TYPE_REFUSAL_STATUSES: ReadonlySet<number> = new Set([400, 415])
+
+/**
+ * Sends the cross-origin CSRF probe in the shape a hostile page's browser can actually emit.
+ * - Non-simple methods (`PUT`/`PATCH`/`DELETE`) are ALWAYS preflighted by a browser: an uncredentialed `OPTIONS`
+ *   must grant the method credentialed from the attacker origin, else `method_preflight_denied` (never sent).
+ * - `POST`: first a preflight-free request (form or `text/plain` body); if that is refused and the body is JSON, a
+ *   preflight must grant credentialed `application/json` before a JSON probe is sent. A content-type refusal plus a
+ *   denied preflight fails closed as `preflight_protected` (0 FP on JSON-only apps).
+ */
+export async function sendBrowserReachableProbe(p: {
+  readonly send: ProbeSender
+  readonly method: string
+  readonly path: string
+  readonly body: string
+  readonly codec: BodyCodec
+  readonly crossOrigin: string
+  readonly headersFor: (contentType: string) => Record<string, string>
+  readonly actor: string | null
+  readonly ambientAuth: HostExchangeFact['ambientAuth']
+}): Promise<BrowserProbeOutcome> {
+  const method = p.method.toUpperCase()
+  const fire = async (contentType: string): Promise<BrowserProbeOutcome> => {
+    const fact = await p.send(
+      method,
+      p.path,
+      p.headersFor(contentType),
+      p.actor,
+      p.body,
+      p.ambientAuth,
+    )
+    return fact ? { kind: 'sent', fact } : { kind: 'transport_failed' }
+  }
+  const askPreflight = (requestHeaders: readonly string[]) =>
+    p.send(
+      'OPTIONS',
+      p.path,
+      {
+        origin: p.crossOrigin,
+        'access-control-request-method': method,
+        ...(requestHeaders.length > 0
+          ? { 'access-control-request-headers': requestHeaders.join(', ') }
+          : {}),
+      },
+      null,
+    )
+  const simpleType = browserSimpleContentType(p.codec)
+  if (!isCorsSimpleWriteMethod(method)) {
+    const wantsJson = p.codec === 'json'
+    const preflight = await askPreflight(wantsJson ? ['content-type'] : [])
+    if (!preflight) return { kind: 'transport_failed' }
+    if (!preflightGrantsCredentialedWrite(preflight, p.crossOrigin, method, []))
+      return { kind: 'method_preflight_denied', method, status: preflight.status ?? 0 }
+    const jsonGranted =
+      wantsJson &&
+      preflightGrantsCredentialedWrite(preflight, p.crossOrigin, method, ['content-type'])
+    return fire(jsonGranted ? JSON_CONTENT_TYPE : simpleType)
+  }
+  const simple = await p.send(
+    method,
+    p.path,
+    p.headersFor(simpleType),
+    p.actor,
+    p.body,
+    p.ambientAuth,
+  )
+  if (!simple) return { kind: 'transport_failed' }
+  const status = simple.status ?? 0
+  if (isAccepted(simple) || p.codec === 'form') return { kind: 'sent', fact: simple }
+  const preflight = await askPreflight(['content-type'])
+  if (!preflight) return { kind: 'transport_failed' }
+  if (preflightGrantsCredentialedWrite(preflight, p.crossOrigin, method, ['content-type']))
+    return fire(JSON_CONTENT_TYPE)
+  return CONTENT_TYPE_REFUSAL_STATUSES.has(status)
+    ? { kind: 'preflight_protected', status }
+    : { kind: 'sent', fact: simple }
 }
 
 export function resolveReadbackSpec(

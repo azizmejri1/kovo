@@ -101,6 +101,8 @@ test('verify_finding settlement: witness-replay preflight never poisons the escr
 describe('non-authz host differential choreography: mass_assignment & csrf loopback twins', () => {
   const VALID_COOKIE = 'sid=victim-session-01'
   const VALID_CSRF = 'csrf-secret-token-77'
+  // Host-recorded session cookie a cross-site page's browser still attaches (csrf requires SameSite=None).
+  const SAMESITE_NONE_SESSION = { 'set-cookie': `${VALID_COOKIE}; Path=/; SameSite=None; Secure` }
   let server: ReturnType<typeof createServer>
   let origin = ''
   let seqCounter = 0
@@ -742,7 +744,7 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
           cookie: VALID_COOKIE,
           ...(fam === 'c-token' ? { 'x-csrf-token': VALID_CSRF } : {}),
         },
-        responseHeaders: { 'content-type': 'application/json' },
+        responseHeaders: { 'content-type': 'application/json', ...SAMESITE_NONE_SESSION },
         rawRequestBody: JSON.stringify({ bio: 'hi' }),
         rawResponseBody: JSON.stringify({ name: 'Victim', bio: 'hi' }),
         actor: 'victim',
@@ -860,7 +862,7 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
       pathAndQuery: '/v/profile',
       status: 200,
       requestHeaders: { 'content-type': 'application/json', cookie: VALID_COOKIE },
-      responseHeaders: { 'content-type': 'application/json' },
+      responseHeaders: { 'content-type': 'application/json', ...SAMESITE_NONE_SESSION },
       rawRequestBody: JSON.stringify({ bio: 'ok' }),
       rawResponseBody: JSON.stringify({ name: 'Victim', bio: 'ok' }),
       actor: 'victim',
@@ -896,7 +898,7 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
           'content-type': 'application/x-www-form-urlencoded',
           cookie: VALID_COOKIE,
         },
-        responseHeaders: { 'content-type': 'application/json' },
+        responseHeaders: { 'content-type': 'application/json', ...SAMESITE_NONE_SESSION },
         rawRequestBody: 'bio=hi',
         rawResponseBody: JSON.stringify({ name: 'Victim', bio: 'hi' }),
         actor: 'victim',
@@ -944,7 +946,7 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
         cookie: VALID_COOKIE,
         ...opts.headers,
       },
-      responseHeaders: { 'content-type': 'application/json' },
+      responseHeaders: { 'content-type': 'application/json', ...SAMESITE_NONE_SESSION },
       rawRequestBody: JSON.stringify(opts.body),
       rawResponseBody: JSON.stringify({ name: 'Victim', bio: 'hi' }),
       actor: 'victim',
@@ -1023,7 +1025,7 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
         pathAndQuery: '/v/profile',
         status: 200,
         requestHeaders: { 'content-type': 'application/json', cookie: VALID_COOKIE },
-        responseHeaders: { 'content-type': 'application/json' },
+        responseHeaders: { 'content-type': 'application/json', ...SAMESITE_NONE_SESSION },
         rawRequestBody: body,
         rawResponseBody: JSON.stringify({ name: 'Victim', bio: 'hi' }),
         actor: 'victim',
