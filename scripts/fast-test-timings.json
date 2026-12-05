@@ -626,7 +626,7 @@
   "tests/v9-durable-transcript.test.ts": 800,
   "tests/v9-formal-microkernel.test.ts": 200,
   "tests/v9-full-wiring-e2e.test.ts": 1600,
-  "tests/v9-live-wiring.test.ts": 34100,
+  "tests/v9-live-wiring.test.ts": 4000,
   "tests/v9-option7-engine.test.ts": 1600,
   "tests/v9-phase0-and-multi-origin.test.ts": 1300,
   "tests/v9-shared-worker-rpc.test.ts": 500,

@@ -34,6 +34,7 @@ import { Execution } from '../src/server/execution.ts'
 import { projectReposDir } from '../src/server/remediation/github-connector.ts'
 import { privateModelProfiles, resolveProfilePoolForRole, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
+import { LOOPBACK_ORIGIN_MAX_RPS_CAP } from '../src/server/target-load-policy.ts'
 import { maybeRunV9Option7Engine } from '../src/server/engine/index.ts'
 import { createV9TurnDriver, resolveV9TurnTimeouts, toV9PiMessages } from '../src/server/engine/live-turn-driver.ts'
 import { createStubWorkerBackend } from './sim/flight-sim.ts'
@@ -239,6 +240,9 @@ test('2: live paygrid runs Option 7 through real adapters, confirms via kernel, 
       tier: 3,
       budgetUsd: 5,
       budgetRequests: 300,
+      // Loopback fixture: pace at the loopback ceiling (LOOPBACK_ORIGIN_MAX_RPS_CAP), not the helper's
+      // external-style 20 rps default that serialized the matrix sweep at 50ms/request (wall-clock only).
+      maxRpsPerOrigin: LOOPBACK_ORIGIN_MAX_RPS_CAP,
       personas: [
         { handle: 'member_a', roleLabel: `${tenantA} member`, authKind: 'bearer', secret: memberAToken },
         { handle: 'member_b', roleLabel: `${tenantB} member`, authKind: 'bearer', secret: memberBToken },

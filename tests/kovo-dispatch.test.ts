@@ -653,3 +653,93 @@ describe('kovo-dispatch remote rescue (exit 42 on a remote node keeps a preserve
     assert.equal(JSON.parse(readFileSync(join(resultsDir, 'rs.json'), 'utf8')).exit, 42)
   })
 })
+
+describe('kovo-dispatch PRE_GATE_OXFMT never skips remote / no-worktree branches (merge_bounce_rate)', () => {
+  const MSG = 'style: auto-oxfmt before merge gate'
+  /** Fake check-oxfmt-changed: format-only drift in `file` until `--write` rewrites it canonical. */
+  function fakeOxfmt(file: string, seen: string[][]) {
+    return (_cmd: string, args: string[], opts: { cwd: string }) => {
+      if (!String(args[0]).endsWith('check-oxfmt-changed.mjs')) return { status: 0, stdout: 'merge-stream: ok\n', stderr: '' }
+      seen.push(args)
+      const p = join(opts.cwd, file)
+      if (args.includes('--write')) {
+        writeFileSync(p, 'export const x = 1\n')
+        return { status: 0, stdout: '' }
+      }
+      const drift = readFileSync(p, 'utf8') !== 'export const x = 1\n'
+      return { status: drift ? 1 : 0, stdout: args.includes('--json') ? JSON.stringify({ failures: drift ? [{ path: file }] : [] }) : '' }
+    }
+  }
+
+  it('worker-exec on a remote node auto-commits format-only drift before the branch is bundled back', async () => {
+    const { root, repo, head } = makeRepo({ linkScripts: true })
+    const remoteWt = join(root, 'remote-wt')
+    git(repo, 'worktree', 'add', '-q', '-b', 'kovo-job-2', remoteWt, head)
+    mkdirSync(join(remoteWt, 'lib'), { recursive: true })
+    writeFileSync(join(remoteWt, 'lib', 'x.ts'), 'export const x=1\n')
+    git(remoteWt, 'add', 'lib/x.ts')
+    git(remoteWt, 'commit', '-q', '-m', 'feat: x')
+    const seen: string[][] = []
+    let err = ''
+    const transport = await mod.runWorkerExec(
+      ['--stream', 'ro', '--mode', 'implement', '--model', 'opus', '--base', head,
+        '--local-worktree', join(root, 'worktrees', 'ro'), '--prompt-b64', Buffer.from('p').toString('base64')],
+      {
+        env: { KOVO_POOL_REMOTE: '1', KOVO_POOL_NODE: 'kovo-worker-2' },
+        cwd: remoteWt,
+        stdout: { write: () => true },
+        stderr: { write: (c: string) => ((err += c), true) },
+        spawnSync: fakeOxfmt('lib/x.ts', seen),
+        runDispatch: async () => ({ exitCode: 0, action: 'ok', logPath: null }),
+        registerWorkerStart: () => null,
+        registerWorkerExit: () => {},
+      },
+    )
+    assert.equal(transport, 0)
+    assert.match(err, /PRE_GATE_OXFMT job=ro fixed=1/)
+    assert.doesNotMatch(err, /reason=no-worktree/)
+    assert.equal(git(remoteWt, 'log', '-1', '--format=%s'), MSG)
+    assert.equal(readFileSync(join(remoteWt, 'lib', 'x.ts'), 'utf8'), 'export const x = 1\n')
+    const onBase = seen.length > 0 && seen.every(a => a[a.indexOf('--base') + 1] === head)
+    assert.ok(onBase, 'checks run against the shipped base sha, not a stale remote main')
+  })
+
+  it('job-done with no local worktree runs the pre-gate in a throwaway worktree and removes it', async () => {
+    const { repo, head } = makeRepo({ linkScripts: true })
+    git(repo, 'branch', 'agents/pulled', head)
+    const seedWt = join(tmp(), 'w')
+    git(repo, 'worktree', 'add', '-q', seedWt, 'agents/pulled')
+    mkdirSync(join(seedWt, 'lib'), { recursive: true })
+    writeFileSync(join(seedWt, 'lib', 'x.ts'), 'export const x=1\n')
+    git(seedWt, 'add', 'lib/x.ts')
+    git(seedWt, 'commit', '-q', '-m', 'feat: x')
+    git(repo, 'worktree', 'remove', '--force', seedWt) // what a remote pull-back leaves: a branch, no worktree
+    const dir = tmp()
+    const resultsDir = join(dir, 'results')
+    mkdirSync(resultsDir)
+    const ctxFile = join(dir, 'ctx.json')
+    const job = {
+      stream: 'pulled', mode: 'implement', branch: 'agents/pulled', baseSha: head,
+      localWorktree: join(dir, 'absent'), out: null, autoMerge: true,
+    }
+    writeFileSync(ctxFile, JSON.stringify({ repoRoot: repo, mergeLockDir: join(dir, 'lock'), resultsDir, jobs: { pulled: job } }))
+    const log = join(dir, 'pulled.log')
+    writeFileSync(log, '[kovo-dispatch] DONE status=ok exit=0 stream=pulled mode=implement model=claude-opus-5-5 node=kovo-worker-1\n')
+    const seen: string[][] = []
+    let err = ''
+    await mod.runJobDoneWithResume(['--ctx', ctxFile], {
+      env: {
+        ...process.env, KOVO_TSC_CACHE_DIR: join(dir, 'none'),
+        JOB_NAME: 'pulled', JOB_EXIT: '0', JOB_LOG: log, JOB_NODE: 'kovo-worker-1',
+      },
+      stderr: { write: (c: string) => ((err += c), true) },
+      spawnSync: fakeOxfmt('lib/x.ts', seen),
+    })
+    assert.match(err, /PRE_GATE_OXFMT job=pulled fixed=1/)
+    assert.doesNotMatch(err, /reason=no-worktree/)
+    assert.equal(git(repo, 'log', '-1', '--format=%s', 'agents/pulled'), MSG)
+    assert.equal(git(repo, 'show', 'agents/pulled:lib/x.ts'), 'export const x = 1')
+    const worktrees = git(repo, 'worktree', 'list', '--porcelain').split('\n').filter(l => l.startsWith('worktree '))
+    assert.equal(worktrees.length, 1, 'scratch worktree removed')
+  })
+})

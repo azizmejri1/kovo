@@ -44,7 +44,7 @@
 
 import { spawn as nodeSpawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -56,7 +56,7 @@ import { MERGE_BATCH_SCRIPT, MERGE_LOCK_NAME, MERGE_LOCK_TIMEOUT_MS, MERGE_REMOT
 import { buildMergeBatchCommand, buildMergeCommand, runDeferredMerges } from './lib/kovo-dispatch-results.mjs'
 import { ABORT_EXIT_CODE, DONE_PREFIX, KovoDispatchUsageError, RESCUE_MARKER, RESULT_MARKER } from './lib/kovo-dispatch-results.mjs'
 import { defaultGit, extractFinalResult, finalExitCode, formatSummary, parseJobLog, readOr } from './lib/kovo-dispatch-results.mjs'
-import { mergeFailureDetail, resolveJobExit, runJobDone, statusForExit } from './lib/kovo-dispatch-results.mjs'
+import { mergeFailureDetail, resolveJobExit, runJobDone, runPreGateOxfmt, statusForExit } from './lib/kovo-dispatch-results.mjs'
 import { applyPathPreflight, indexTrackedFiles, listTrackedFiles } from './lib/dispatch-preflight.mjs'
 import { PoolConfigError, REMOTE_PATH_PREFIX, loadPoolConfig, shellQuote, validateBranchName } from './pool-scheduler.mjs'
 import { MAX_JOB_TIMEOUT_SEC, TIMEOUT_EXIT_CODE, createInflightLedger, poolOffByEnv, runBatch } from './run-batch.mjs'
@@ -629,6 +629,62 @@ function rescueRemoteWorktree(wt, { stream, exitCode, git = defaultGit }) {
   return `${RESCUE_MARKER}exit=${exitCode} committed=${committed ? 1 : 0} handoff_b64=${handoffB64}`
 }
 
+/** Re-point runPreGateOxfmt's `check-oxfmt-changed --base main` at `base` (a remote clone's `main` may be stale/absent). */
+export function withOxfmtBase(spawnImpl, base) {
+  return (cmd, args, opts) => {
+    const i = Array.isArray(args) ? args.indexOf('--base') : -1
+    const isCheck = i > 0 && String(args[0]).endsWith('check-oxfmt-changed.mjs')
+    return spawnImpl(cmd, isCheck ? args.map((a, k) => (k === i + 1 ? base : a)) : args, opts)
+  }
+}
+
+/**
+ * Zero-LLM PRE_GATE_OXFMT inside worker-exec, right after a clean implement exit 0 and BEFORE remote-exec
+ * bundles the branch back: identical on local and remote nodes, so a remote branch (no local worktree at
+ * job-done) never reaches the merge gate with format-only drift. Never throws, never fails the job.
+ */
+export function runWorkerExecOxfmt(worktree, { stream, base, env, say, git = defaultGit, spawnSync: spawnImpl = spawnSync }) {
+  try {
+    const branch = git(worktree, ['rev-parse', '--abbrev-ref', 'HEAD']).stdout
+    const job = { stream, mode: 'implement', branch: branch && branch !== 'HEAD' ? branch : null, localWorktree: worktree }
+    return runPreGateOxfmt(job, { env, say, git, spawnSync: withOxfmtBase(spawnImpl, base) })
+  } catch (err) {
+    say(`[kovo-dispatch] PRE_GATE_OXFMT job=${stream} fixed=0 reason=error:${String(err?.message ?? err).split('\n')[0]}`)
+    return { fixed: false, reason: 'error' }
+  }
+}
+
+/**
+ * job-done PRE_GATE_OXFMT safety net: with no local worktree (a remote branch pulled back, or a resumed
+ * branch from an older worker-exec), check `job.branch` out in a throwaway worktree (node_modules
+ * symlinked), run the same pre-gate there, and always remove it in `finally`.
+ */
+export function preGateOxfmtWithScratch(job, deps = {}) {
+  const exists = deps.exists ?? existsSync
+  const say = deps.say ?? (() => {})
+  if (job.mode !== 'implement' || !job.branch || (job.localWorktree && exists(job.localWorktree)) || !deps.repoRoot) {
+    return runPreGateOxfmt(job, deps)
+  }
+  const git = deps.git ?? defaultGit
+  const dir = mkdtempSync(join(tmpdir(), 'kovo-pregate-oxfmt-'))
+  const wt = join(dir, 'wt')
+  try {
+    if (git(deps.repoRoot, ['worktree', 'add', '--quiet', wt, job.branch]).code !== 0) {
+      say(`[kovo-dispatch] PRE_GATE_OXFMT job=${job.stream} fixed=0 reason=scratch-worktree-failed`)
+      return { fixed: false, reason: 'scratch-worktree-failed' }
+    }
+    for (const nm of ['node_modules', join('worker', 'node_modules')]) {
+      const src = join(deps.repoRoot, nm)
+      if (existsSync(src) && existsSync(dirname(join(wt, nm))) && !existsSync(join(wt, nm))) symlinkSync(src, join(wt, nm))
+    }
+    return runPreGateOxfmt({ ...job, localWorktree: wt }, { ...deps, git })
+  } finally {
+    git(deps.repoRoot, ['worktree', 'remove', '--force', wt])
+    rmSync(dir, { recursive: true, force: true })
+    git(deps.repoRoot, ['worktree', 'prune'])
+  }
+}
+
 export async function runWorkerExec(argv, deps = {}) {
   const env = deps.env ?? process.env
   const stdout = deps.stdout ?? process.stdout
@@ -708,6 +764,11 @@ export async function runWorkerExec(argv, deps = {}) {
     }
     if (text) lines.push(`${RESULT_MARKER}${Buffer.from(text, 'utf8').toString('base64')}`)
   }
+  if (exitCode === 0 && o.mode === 'implement') {
+    const say = (l) => stderr.write(`${l}\n`)
+    const oxfmtDeps = { stream: o.stream, base: o.base, env, say, git: deps.git ?? defaultGit, spawnSync: deps.spawnSync }
+    ;(deps.workerExecOxfmt ?? runWorkerExecOxfmt)(worktree, oxfmtDeps)
+  }
   let transportExit = exitCode
   if (remote && o.mode === 'implement' && exitCode !== 0 && exitCode !== ABORT_EXIT_CODE) {
     lines.push(rescueRemoteWorktree(worktree, { stream: o.stream, exitCode, git: deps.git }))
@@ -777,7 +838,7 @@ export async function runJobDoneWithResume(argv, deps = {}) {
     }
     if (job?.resume) syncResumeWorktree(job.stream, job.resume, { git: deps.git, say: (l) => stderr.write(`${l}\n`) })
   }
-  return runJobDone(argv, deps)
+  return runJobDone(argv, { preGateOxfmt: preGateOxfmtWithScratch, ...deps })
 }
 
 /** run-batch + job-done hooks + deferred batch merge + auto-repair for one plan -> { exitCode, rows }. */
