@@ -23,7 +23,11 @@ import {
   type VerifyFindingDeps,
 } from '../src/server/engine/tools/verify-finding.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
-import { replayTraceWithHostCanaries } from '../src/server/verify/compiler/trace-witness-replayer.ts'
+import {
+  MAX_ATTACKER_HOPS,
+  MAX_TRACE_EXCHANGES,
+  replayTraceWithHostCanaries,
+} from '../src/server/verify/compiler/trace-witness-replayer.ts'
 import type { LiveChoreographTransport } from '../src/server/verify/inline/verify-auto-choreograph.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
@@ -637,4 +641,40 @@ test('flow_canary, tenancy_secondary_fk and identity_binding dispatch through th
     attackerSteps: [ids[1]!, ids[2]!],
   }))
   assert.equal(idTwin.verified, false, JSON.stringify(idTwin))
+})
+
+test('over-cap attackerSteps / cited exchanges fail explicitly instead of silently truncating the chain', async () => {
+  const transport = makeTransport()
+  const hops = Array.from({ length: MAX_ATTACKER_HOPS + 1 }, (_, i) => `ex-hop-${i}`)
+  const tooManyHops = await replayTraceWithHostCanaries({
+    sourceLog: new HostFactLog(),
+    exchangeIds: ['ex-setup'],
+    attackerSteps: hops,
+    personas: new Map(),
+    transport,
+  })
+  assert.ok(
+    !tooManyHops.ok && tooManyHops.failureCode === 'attacker_steps_limit_exceeded',
+    JSON.stringify(tooManyHops),
+  )
+  const cited = Array.from({ length: MAX_TRACE_EXCHANGES + 1 }, (_, i) => `ex-${i}`)
+  const tooManyExchanges = await replayTraceWithHostCanaries({
+    sourceLog: new HostFactLog(),
+    exchangeIds: cited,
+    attackerSteps: hops.slice(0, MAX_ATTACKER_HOPS),
+    personas: new Map(),
+    transport,
+  })
+  assert.ok(
+    !tooManyExchanges.ok && tooManyExchanges.failureCode === 'trace_exchange_limit_exceeded',
+    JSON.stringify(tooManyExchanges),
+  )
+  // Duplicated ids are de-duplicated before the cap: exactly MAX_TRACE_EXCHANGES unique ids is not over-cap.
+  const atCap = await replayTraceWithHostCanaries({
+    sourceLog: new HostFactLog(),
+    exchangeIds: [...cited.slice(0, MAX_TRACE_EXCHANGES), cited[0]!],
+    personas: new Map(),
+    transport,
+  })
+  assert.ok(!atCap.ok && atCap.failureCode === 'trace_not_found', JSON.stringify(atCap))
 })

@@ -34,7 +34,7 @@ import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph
 
 export const WITNESS_REPLAY_ROUNDS = 2
 // kovo-cap: physical:WITNESS_REPLAY_EGRESS_GUARD — cited exchanges re-executed per round (bounds target egress).
-const MAX_TRACE_EXCHANGES = 32
+export const MAX_TRACE_EXCHANGES = 32
 // kovo-cap: physical:WITNESS_HOP_EGRESS_GUARD — ordered attacker hops (terminal included) replayed per round.
 export const MAX_ATTACKER_HOPS = 4
 // kovo-cap: physical:WITNESS_JSON_WALK_OOM_GUARD — response leaves diffed per setup frame.
@@ -74,6 +74,8 @@ export type WitnessReplayFailureCode =
   | 'attacker_step_invalid'
   | 'capability_unbound'
   | 'entity_slot_ambiguous'
+  | 'attacker_steps_limit_exceeded'
+  | 'trace_exchange_limit_exceeded'
 
 export interface WitnessReplaysExecutedEvent {
   readonly type: 'swarm.verify_finding.witness_replays_executed'
@@ -314,8 +316,19 @@ function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFailure {
   const allow = input.allowHeaderNames?.length
     ? new Set(input.allowHeaderNames.map(h => h.trim().toLowerCase()).filter(Boolean))
     : undefined
-  const hopIds = (input.attackerSteps ?? []).slice(0, MAX_ATTACKER_HOPS)
-  const cited = [...new Set([...input.exchangeIds, ...hopIds])].slice(0, MAX_TRACE_EXCHANGES)
+  // Fail closed on over-cap chains: silently dropping cited hops would replay a different chain.
+  const hopIds = input.attackerSteps ?? []
+  if (hopIds.length > MAX_ATTACKER_HOPS)
+    return fail(
+      'attacker_steps_limit_exceeded',
+      `${hopIds.length} attackerSteps cited; at most ${MAX_ATTACKER_HOPS} hops are replayed per round`,
+    )
+  const cited = [...new Set([...input.exchangeIds, ...hopIds])]
+  if (cited.length > MAX_TRACE_EXCHANGES)
+    return fail(
+      'trace_exchange_limit_exceeded',
+      `${cited.length} unique exchanges cited; at most ${MAX_TRACE_EXCHANGES} are replayed per round`,
+    )
   const facts = input.sourceLog.orderedExchanges(cited)
   if (facts.length === 0)
     return fail('trace_not_found', 'none of the cited exchange ids exist in the host fact log')

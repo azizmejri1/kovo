@@ -155,6 +155,10 @@ const NEXT_HINTS: Readonly<Record<string, string>> = Object.freeze({
     'An attacker step did not re-issue its capability for the fresh victim entity: the chain is not reproducible.',
   entity_slot_ambiguous:
     'Several fresh setup slots compete for one recorded id: pass entitySlot (e.g. "/id") to pin the victim entity.',
+  attacker_steps_limit_exceeded:
+    'Too many attackerSteps: cite only the minimal ordered attacker hops (terminal included) that carry the chain.',
+  trace_exchange_limit_exceeded:
+    'Too many exchanges cited: cite only the victim setup, attacker hops and readbacks the chain needs.',
 })
 const DEFAULT_HINT =
   'Inspect the rejecting round: the attacker response must expose victim-only state that the denied control does not.'
