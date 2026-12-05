@@ -663,6 +663,45 @@ elif [[ "$ci_state" != "unavailable" ]]; then
 else
   printf 'CI status: unavailable (gh check skipped)\n'
 fi
+# Ground truth & real-CVE scoreboard from an external, git-ignored ledger (never in the repo/AGENTS.md).
+# Missing ledger: silent skip. Malformed ledger: one warning line, never fails the pulse.
+# Shape: { "updatedAt": "...", "apps": [ { "app", "ref", "cve"?, "kovoConfirmed", "verifiedTotal",
+# "kovoFp", "kind"? } ] } (also accepts "entries", a top-level array, or an object keyed by app name).
+ground_truth_ledger="${KOVO_GROUND_TRUTH_LEDGER:-${HOME}/.config/kovo/ground-truth-ledger.json}"
+if [[ -f "$ground_truth_ledger" ]]; then
+  node -e '
+    const { readFileSync } = require("node:fs");
+    let j;
+    try {
+      j = JSON.parse(readFileSync(process.argv[1], "utf8"));
+    } catch {
+      console.log("WARN ground_truth: ledger is not valid JSON — skipped (fix KOVO_GROUND_TRUTH_LEDGER)");
+      process.exit(0);
+    }
+    const s = (v, max = 48) => String(v ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max);
+    const n = (v) => (Number.isFinite(Number(v)) && v !== null && v !== "" ? Math.trunc(Number(v)) : 0);
+    let rows = Array.isArray(j) ? j : Array.isArray(j?.apps) ? j.apps : Array.isArray(j?.entries) ? j.entries : null;
+    if (!rows && j && typeof j === "object") {
+      const src = j.apps && typeof j.apps === "object" ? j.apps : j;
+      rows = Object.entries(src)
+        .filter(([k, v]) => k !== "updatedAt" && v && typeof v === "object" && !Array.isArray(v))
+        .map(([k, v]) => ({ app: k, ...v }));
+    }
+    rows = (rows || []).filter((r) => r && typeof r === "object");
+    const updated = s(Array.isArray(j) ? "" : j?.updatedAt) || "unknown";
+    console.log(`ground_truth (updated ${updated}):`);
+    let conf = 0, total = 0, fp = 0;
+    for (const r of rows) {
+      const c = n(r.kovoConfirmed), t = n(r.verifiedTotal), f = n(r.kovoFp);
+      conf += c; total += t; fp += f;
+      const label = [s(r.ref), s(r.cve)].filter(Boolean).join(", ");
+      const kind = s(r.kind);
+      console.log(`  ${s(r.app || r.name) || "?"}${label ? ` (${label})` : ""}: kovo=${c}/${t} fp=${f}${kind ? ` [${kind}]` : ""}`);
+    }
+    if (rows.length === 0) console.log("  (no entries)");
+    console.log(`real-vuln confirmed: ${conf}/${total} (fp=${fp})`);
+  ' "$ground_truth_ledger" 2>/dev/null || printf 'WARN ground_truth: ledger read failed — skipped\n'
+fi
 if (( non_queue_count > 0 )); then
   printf '%s' "$non_queue_rows" | while IFS='|' read -r sha subj reason; do
     [[ -z "$sha" ]] && continue
