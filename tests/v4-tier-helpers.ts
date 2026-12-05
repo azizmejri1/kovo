@@ -18,6 +18,7 @@ import { createProjectPersona } from '../src/server/boundary/custody/vault.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { Store } from '../src/server/store.ts'
 import { workerProcessSessionId } from '../src/server/runtime/sandbox/worker-backend.ts'
+import { createMockResponsesServer } from './sim/mock-provider.ts'
 
 export const execFileAsync = promisify(execFile)
 export const repoRoot = resolve(new URL('..', import.meta.url).pathname)
@@ -501,97 +502,19 @@ export async function startMockLlmServer(
     | { type: 'tool_call'; callId: string; name: string; argumentsJson: string },
 ) {
   const calls: MockLlmCall[] = []
-  const fixture = await startHttpFixture(t, (req, body, res) => {
-    const parsed = body ? JSON.parse(body) as Record<string, unknown> : {}
-    const tools = Array.isArray(parsed.tools) ? (parsed.tools as Array<{ name?: string }>) : []
-    const isConnPing = tools.some(tl => tl.name === 'kovo_connection')
-    const idx = isConnPing ? -1 : calls.length
-    const reply = isConnPing
-      ? { type: 'tool_call' as const, callId: `call_conn_${Date.now()}`, name: 'kovo_connection', argumentsJson: JSON.stringify({ status: 'ready' }) }
-      : (() => {
-          calls.push({ body: parsed, headers: req.headers })
-          return responder({ body: parsed, headers: req.headers }, idx)
-        })()
-    res.setHeader('Content-Type', 'text/event-stream')
-    res.setHeader('Cache-Control', 'no-cache')
-    const itemId = `item_${isConnPing ? 'conn' : idx}`
-    const responseId = `resp_${isConnPing ? 'conn' : idx}`
-    const send = (event: string, data: Record<string, unknown>) => {
-      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
-    }
-    send('response.created', { type: 'response.created', response: { id: responseId, status: 'in_progress', output: [] } })
-    if (reply.type === 'tool_call') {
-      send('response.output_item.added', {
-        type: 'response.output_item.added',
-        output_index: 0,
-        item: { id: itemId, type: 'function_call', status: 'in_progress', call_id: reply.callId, name: reply.name, arguments: '' },
-      })
-      send('response.function_call_arguments.delta', {
-        type: 'response.function_call_arguments.delta',
-        output_index: 0,
-        item_id: itemId,
-        delta: reply.argumentsJson,
-      })
-      send('response.function_call_arguments.done', {
-        type: 'response.function_call_arguments.done',
-        output_index: 0,
-        item_id: itemId,
-        name: reply.name,
-        arguments: reply.argumentsJson,
-      })
-      send('response.output_item.done', {
-        type: 'response.output_item.done',
-        output_index: 0,
-        item: { id: itemId, type: 'function_call', status: 'completed', call_id: reply.callId, name: reply.name, arguments: reply.argumentsJson },
-      })
-      send('response.completed', {
-        type: 'response.completed',
-        response: {
-          id: responseId,
-          status: 'completed',
-          output: [{ id: itemId, type: 'function_call', status: 'completed', call_id: reply.callId, name: reply.name, arguments: reply.argumentsJson }],
-          usage: { input_tokens: 120, output_tokens: 45, total_tokens: 165, input_tokens_details: { cached_tokens: 0 } },
-        },
-      })
-    } else {
-      send('response.output_item.added', {
-        type: 'response.output_item.added',
-        output_index: 0,
-        item: { id: itemId, type: 'message', status: 'in_progress', role: 'assistant', content: [] },
-      })
-      send('response.output_text.delta', {
-        type: 'response.output_text.delta',
-        output_index: 0,
-        item_id: itemId,
-        content_index: 0,
-        delta: reply.text,
-      })
-      send('response.output_text.done', {
-        type: 'response.output_text.done',
-        output_index: 0,
-        item_id: itemId,
-        content_index: 0,
-        text: reply.text,
-      })
-      send('response.output_item.done', {
-        type: 'response.output_item.done',
-        output_index: 0,
-        item: { id: itemId, type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: reply.text }] },
-      })
-      send('response.completed', {
-        type: 'response.completed',
-        response: {
-          id: responseId,
-          status: 'completed',
-          output: [{ id: itemId, type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: reply.text }] }],
-          usage: { input_tokens: 80, output_tokens: 30, total_tokens: 110, input_tokens_details: { cached_tokens: 0 } },
-        },
-      })
-    }
-    res.write('data: [DONE]\n\n')
-    res.end()
+  // Wire framing goes through the shared prompt-aware adapter (Synth-LLM `/v1/responses` serializer; no inline SSE).
+  const mock = await createMockResponsesServer({
+    strategy: ctx => {
+      const call: MockLlmCall = { body: { ...ctx.body }, headers: ctx.headers }
+      calls.push(call)
+      const reply = responder(call, ctx.callIndex)
+      return reply.type === 'text'
+        ? { kind: 'text', text: reply.text }
+        : { kind: 'tool_calls', calls: [{ name: reply.name, arguments: reply.argumentsJson, callId: reply.callId }] }
+    },
   })
-  return { endpoint: `${fixture.origin}/v1`, origin: fixture.origin, calls }
+  t.after(() => mock.close())
+  return { endpoint: mock.baseUrl, origin: mock.url, calls }
 }
 
 // ============================================================================

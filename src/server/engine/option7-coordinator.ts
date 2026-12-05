@@ -20,14 +20,15 @@ import type { NamedSecret } from '../redact.ts'
 import { ContextForkManager, type ContextMessage } from './context-fork.ts'
 import { assistantTurnOf, encodeAssistantTurn, foldBranchDelta } from './branch-compaction.ts'
 import { assistantOutputOf, createTurnEmitter, deferTurnResults, failedTurnEntry, notOfferedResult, toTurnEntry, type HostTurnOwner, type Option7TurnEntry, type Option7TurnRecord } from './live-transcript-writer.ts'
+import { unwoundCallEntry } from './live-transcript-writer.ts'
 import { EvidenceBus, type EvidenceBusStats } from './evidence-bus.ts'
 import { NegativeKnowledgeCache, normalizePathTemplate } from './negative-knowledge.ts'
 import { createBranchSecondPersonaTracker } from './idor-prompt-helpers.ts'
 import { createVerifyDedupLedger, renderVerifyCorroboratedReminder, type RuntimeServerAction } from './probing-helpers.ts'
 import { ProxyGrid, type GridPrincipal, type GridRoute, type PrincipalScopePolicy } from './proxy-grid.ts'
-import { createResponsesModelClient } from './option7-model-client.ts'
 import { correlateServiceOrigins, renderAssetOwnerSystemPrompt, renderEvidenceBusDigest } from './prompt-views.ts'
-import { ProviderCircuitBreakerRouter, type ProviderCircuitRouterSnapshot } from './provider-circuit-breaker.ts'
+import type { ProviderCircuitBreakerRouter, ProviderCircuitRouterSnapshot } from './provider-circuit-breaker.ts'
+import { runProviderCircuit } from './run-provider-circuit.ts'
 import { ResourceIsolationLedger } from './resource-isolation.ts'
 import { extractAuthXRayCodeSlices, readJailedSourceWindow } from './source-tools.ts'
 import { consumeSourceCallSlot, createSourceCallBudgetState, IDENTICAL_SOURCE_CALL_REPEAT_LIMIT, recordSourceBudgetWireProgress, renderSourceCapNudge, SOURCE_CALL_TOOLS, sourceCallSignature, type SourceCallBudgetState } from './source-call-budgets.ts'
@@ -83,7 +84,6 @@ export type Option7TurnDriver = (request: Option7TurnRequest) => Promise<readonl
 export interface Option7VerifyRequest { readonly draft: CompiledReplayDraft; readonly asset: CrownJewelAsset; readonly invariant: SecurityInvariant; readonly replay: Option7HttpTransport }
 export interface Option7VerifyVerdict { readonly verified: boolean; readonly reason: string; readonly evidence?: Readonly<Record<string, string | number | boolean>> }
 export type Option7Verifier = (request: Option7VerifyRequest) => Promise<Option7VerifyVerdict> // the run's provenance store rides on `deps.credentialProvenance`, never on the verifier
-export interface Option7ModelClient { requestTurn(input: { system: string; messages: readonly ContextMessage[] }): Promise<readonly InvestigatorAction[]> }
 export interface Option7BrowserLaunch {
   readonly allowedOrigins: readonly string[]; readonly entryUrls: readonly string[]; readonly extraHTTPHeaders?: Readonly<Record<string, string>>
   readonly cookies?: readonly BrowserAuthCookie[]; readonly initScript?: string; readonly personaLabel?: string; readonly secrets?: readonly NamedSecret[]
@@ -92,8 +92,8 @@ export interface Option7BrowserLaunch {
 export interface Option7EngineDeps {
   readonly runId: string; readonly routes: readonly GridRoute[]; readonly principals: readonly GridPrincipal[]
   readonly transport: Option7HttpTransport; readonly verifier: Option7Verifier; readonly corroboratedVerifier?: import('./corroborated-verify.ts').Option7CorroboratedVerifier | null; readonly allowedOrigins?: readonly string[]
-  readonly turnDriver?: Option7TurnDriver | null; readonly modelEndpoint?: string | null; readonly modelName?: string
-  readonly modelTransport?: Option7HttpTransport | null; readonly modelProviderIds?: readonly string[]
+  /** The ONE model seam (live: `createV9TurnDriver` over the real `/v1/responses` SSE provider path). */
+  readonly turnDriver: Option7TurnDriver
   readonly repoDir?: string | null; readonly repoBash?: import('./repo-bash.ts').RepoBashExecutor | null; readonly browser?: Option7BrowserLaunch | null
   readonly precomputedAuthXRay?: AuthXRayReport | null
   readonly codeAuditHypotheses?: readonly CodeAuditHypothesis[]; readonly runtimeServerActions?: readonly RuntimeServerAction[]
@@ -178,7 +178,7 @@ class Option7Engine implements Option7ToolContext {
   readonly verifyDedup = createVerifyDedupLedger(); readonly confirmedEndpoints = new ConfirmedEndpointLedger()
   readonly counts: Option7ToolCounts = { forksCreated: 0, prefixCachePreservedCount: 0, negativeCacheHits: 0, capabilityUnlocks: 0, raceBurstsExecuted: 0, autoCompiledDrafts: 0, policyDenials: 0, turnsExecuted: 0 }
   private readonly toolCounts = initialToolCounts() // registry-derived slots (`core` / `eager` at zero; `lazy` verdict companions counted on first use)
-  private readonly modelClient: Option7ModelClient | null; private readonly hasSourceTools: boolean
+  private readonly hasSourceTools: boolean
   private readonly activeToolNames: readonly string[]; private readonly pendingBranchHints = new Map<string, string[]>()
   private readonly assetActivity = new Map<string, AssetActivity>()
   private readonly assetPrefixes = new Map<string, readonly ContextMessage[]>(); private readonly branchDigestVersion = new Map<string, number>()
@@ -207,19 +207,9 @@ class Option7Engine implements Option7ToolContext {
       runId: deps.runId, maxConcurrentBranches: deps.maxConcurrentBranches ?? Math.max(16, this.assetConcurrency() * 2), // >= 8-12 concurrent Flash workers
       ...(deps.maxForkDepth !== undefined ? { maxForkDepth: deps.maxForkDepth } : {}), now: this.now,
     })
-    this.circuit = new ProviderCircuitBreakerRouter({ now: this.now }); this.compiler = new CausalChainAutoCompiler(deps.compileMaxDepth !== undefined ? { maxDepth: deps.compileMaxDepth } : {})
-    if (!deps.turnDriver && !deps.modelEndpoint) throw new TypeError('runOption7V9Engine requires a turnDriver or a modelEndpoint (no silent fallback).')
-    this.modelClient = deps.turnDriver ? null : createResponsesModelClient({
-      endpoint: deps.modelEndpoint!, modelName: deps.modelName ?? 'kovo-v9-option7',
-      transport: deps.modelTransport ?? deps.transport,
-      toolDeclarations: this.activeToolNames.map(name => ({ type: 'function', name, description: `Option 7 investigator tool ${name}` })),
-      select: () => {
-        const ids = this.deps.modelProviderIds ?? ['v9-primary'], decision = this.circuit.orderCandidates(ids.map(id => ({ id })), { investigatorId: 'v9-option7' }), providerId = decision.ordered[0]?.id ?? ids[0]!
-        return { providerId, probe: decision.probeProviderId === providerId }
-      },
-      recordSuccess: providerId => this.circuit.recordSuccess(providerId, { investigatorId: 'v9-option7' }),
-      recordFailure: (providerId, input) => this.circuit.recordFailure(providerId, input),
-    })
+    this.circuit = runProviderCircuit(deps.runId, { now: this.now }) // the run-shared circuit the live turn driver records into
+    this.compiler = new CausalChainAutoCompiler(deps.compileMaxDepth !== undefined ? { maxDepth: deps.compileMaxDepth } : {})
+    if (typeof deps.turnDriver !== 'function') throw new TypeError('runOption7V9Engine requires a turnDriver (no silent fallback).')
     this.c12 = new Option7C12Runtime({ runId: deps.runId, onNote: note => this.notes.push(note), resolveExchangeOp: id => { const ex = this.exchanges.findLast(e => e.exchangeId === id); return ex ? `${ex.method} ${ex.path}` : undefined } })
   }
 
@@ -253,7 +243,8 @@ class Option7Engine implements Option7ToolContext {
         const sweep = await executeLeadMarketSweep({
           routes: this.liveRoutes, principals: this.deps.principals, allowedOrigins: this.allowedOrigins, authXRay: this.authXRayState.report,
           ...(this.deps.dataAccessObligations ? { obligations: this.deps.dataAccessObligations } : {}), ...(this.deps.codeAuditHypotheses ? { codeAuditHypotheses: this.deps.codeAuditHypotheses } : {}), ...(this.deps.workflowPlans?.length ? { workflowPlans: this.deps.workflowPlans } : {}), ...(matrixLeads.length > 0 ? { seedLeads: matrixLeads } : {}),
-          ...(this.deps.turnDriver ? { turnDriver: this.recordedLeadMarketDriver(this.deps.turnDriver) } : {}), ...(this.deps.budgetUsd !== undefined ? { budgetUsd: this.deps.budgetUsd } : {}),
+          turnDriver: this.recordedLeadMarketDriver(this.deps.turnDriver),
+          ...(this.deps.budgetUsd !== undefined ? { budgetUsd: this.deps.budgetUsd } : {}),
           ...(this.deps.spentUsd ? { spentUsd: this.deps.spentUsd } : {}), ...(this.deps.deadlineMs !== undefined ? { deadlineMs: this.deps.deadlineMs } : {}),
           startedAtMs: finiteNum(this.deps.runStartedAtMs) ?? this.startedAtMs, now: this.now, ...(this.deps.requestBudget !== undefined ? { requestBudget: this.deps.requestBudget } : {}),
           ...(this.deps.hasReasoningPool !== undefined ? { hasReasoningPool: this.deps.hasReasoningPool } : {}), ...(this.deps.signal ? { signal: this.deps.signal } : {}),
@@ -469,14 +460,17 @@ class Option7Engine implements Option7ToolContext {
       const branch = this.forks.getBranch(branchId)
       if (!branch || branch.status !== 'active') return
       const messages = this.withLiveWorldState(this.forks.materializeMessages(branchId), 'trailing', branchId, asset)
-      const actions = await this.durableTurn({ assetId: asset.assetId, branchId, turn }, () => this.deps.turnDriver
-        ? this.deps.turnDriver({ asset, branchId, turn, messages, toolNames: this.activeToolNames }) : this.modelTurn(systemOf(messages), messages))
+      const turnReq = { asset, branchId, turn, messages, toolNames: this.activeToolNames }
+      const actions = await this.durableTurn({ assetId: asset.assetId, branchId, turn }, () => this.deps.turnDriver(turnReq))
       this.counts.turnsExecuted += 1
       const assistant = assistantOutputOf(actions), entries: Option7TurnEntry[] = [], base = { assetId: asset.assetId, branchId, turn, turnsExecuted: this.counts.turnsExecuted + this.failedTurns, entries }
       if (actions.length === 0) { this.emitTurn(base, assistant ?? EMPTY_TURN_NOTE); break }
       let progress = false
       // C17-E2: ONE grouped assistant turn (prose + every call up to a settling `complete`), appended after its results exist
       const turnOf = assistantTurnOf(actions, () => `call_${++this.callSeq}`), results: ContextMessage[] = []
+      // B3: a stop / budget / abort unwinding mid-turn still flushes this durable turn (unexecuted calls recorded)
+      let unwound: { readonly err: unknown } | null = null
+      try { // body kept at loop indentation (minimal legacy diff)
       for (const [i, action] of actions.slice(0, turnOf.calls.length).entries()) {
         const callId = turnOf.calls[i]!.id
         bumpToolCount(this.toolCounts, action.tool)
@@ -501,7 +495,12 @@ class Option7Engine implements Option7ToolContext {
       }
       for (const msg of [encodeAssistantTurn(turnOf), ...results]) this.forks.appendDelta(branchId, msg)
       if (entries.every(e => isPolicyOnlySummary(e.result)) && this.policyOnlyTurns < V9_MAX_POLICY_ONLY_TURN_CREDIT) this.policyOnlyTurns += 1
-      this.emitTurn(base, assistant)
+      } catch (err) { unwound = { err }; throw err } finally {
+        for (let k = entries.length; unwound && k < turnOf.calls.length; k += 1) {
+          entries.push(unwoundCallEntry(turnOf.calls[k]!.id, actions[k]!, unwound.err))
+        }
+        this.emitTurn(base, assistant)
+      }
       const queuedHints = this.pendingBranchHints.get(branchId)
       if (queuedHints && queuedHints.length > 0) {
         this.pendingBranchHints.delete(branchId)
@@ -556,11 +555,6 @@ class Option7Engine implements Option7ToolContext {
   }
   private renderRouteDirectory(asset: CrownJewelAsset): string {
     return renderOriginRouteDirectory({ asset, allowedOrigins: this.allowedOrigins, liveRoutes: this.liveRoutes, authXRay: this.authXRayState.report, serviceOriginMap: this.serviceOriginMap })
-  }
-
-  private async modelTurn(system: string, messages: readonly ContextMessage[]): Promise<readonly InvestigatorAction[]> {
-    try { return await this.modelClient!.requestTurn({ system, messages: messages.filter(m => m.role !== 'system') }) }
-    catch (err) { this.notes.push(`model turn failed: ${err instanceof Error ? err.message : String(err)}`); return [] }
   }
 
   /** C2-P1: `http_send` `arm: setup|control` runs via a per-call view admitting arm-only personas + tagging the request non-probe (never a verify terminal).
@@ -729,7 +723,11 @@ class Option7Engine implements Option7ToolContext {
       this.worldResult = await materializeDomainState({
         manifest, canaryRunId: this.deps.runId, routes: this.liveRoutes, principals: this.deps.principals, testPrincipalIds: this.allowedPrincipalIds(), allowedOrigins: this.allowedOrigins,
         provenance: this.credentialProvenance, ...(finiteNum(this.deps.deadlineMs) !== undefined ? { remainingRunMs: this.deps.deadlineMs! - this.now() } : {}), ...(this.deps.signal ? { signal: this.deps.signal } : {}), shouldStop: () => this.checkStopReason(), ...(this.deps.personaLedger ? { personaLedger: this.deps.personaLedger } : {}), // Rail 2 (Flash seeder, white-box like Stage 0.5 itself): the run's own driver, durably recorded, + the repo for read_source/grep_source
-        ...(this.hasSourceTools ? { flashSeeder: { turnDriver: this.recordedLeadMarketDriver(this.deps.turnDriver ?? (req => this.modelTurn(systemOf(req.messages), req.messages)), 'world_seeder'), repoDir: this.deps.repoDir! } } : {}),
+        ...(this.hasSourceTools
+          ? {
+              flashSeeder: { turnDriver: this.recordedLeadMarketDriver(this.deps.turnDriver, 'world_seeder'), repoDir: this.deps.repoDir! },
+            }
+          : {}),
         onCredential: s => { const cap = this.adoptWorldCredential(s); if (cap) adopted.push(`- capability cap:${cap} -> persona ${s.personaId} (owner ${s.ownerPrincipalId}, tenant ${s.tenantId})`); return cap }, // materializer binds `cap:<id>` on the provenance entry
         transport: async req => { // setup-arm traffic: host-private raw capture, never recorded as evidence exchanges
           const res = await this.deps.transport({ ...req }), raw = RAW_CAPTURES.get(res), body = raw?.body ?? res.bodyText, headers = raw?.headers ?? res.headers
@@ -771,4 +769,3 @@ class Option7Engine implements Option7ToolContext {
   }
 }
 
-const systemOf = (messages: readonly ContextMessage[]): string => messages.find(m => m.role === 'system')?.content ?? ''

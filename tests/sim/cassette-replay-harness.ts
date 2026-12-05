@@ -1,15 +1,12 @@
 /**
  * Shared `$0`-LLM cassette replay harness for `scripts/sim-gate.sh` suites.
  *
- * Replays one committed cassette end-to-end through the REAL `Execution` + `KOVO_V9_ENGINE=1` + live loopback
- * apps (zero network, inert model profile) under a caller-supplied Recall flag profile, enforces the common
- * replay invariants ($0 spend, run complete, `v9.option7.completed`, confirmed/FP floors), and returns a
- * secret-free structured snapshot (events, findings, durable-transcript tool calls) captured BEFORE teardown.
- *
- * Profiles:
- *   - `legacy-investigator`: pre-flip cassettes (no specialist turns) replayed through the production pipeline; the
- *     Lead Market and matrix sweep are unconditional stages, so only the shared floors (FP / confirmed) apply.
- *   - `v10-default-on`: ALL remaining Recall env flags UNSET — the real production default path.
+ * Replays one committed cassette end-to-end through the REAL `Execution` + live loopback apps: the cassette is served
+ * by Synth-LLM's `replayCassettePolicy` over the real `/v1/responses` SSE wire (full provider path, `$0`-cost
+ * profile; no in-process driver bypass). Enforces the common replay invariants ($0 spend, run complete,
+ * `v9.option7.completed`, confirmed/FP floors) and returns a secret-free structured snapshot (events, findings,
+ * durable-transcript tool calls) captured BEFORE teardown. Every committed cassette replays under the production
+ * default profile (`v10-default-on`: no Recall env flag set).
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
@@ -26,6 +23,8 @@ import { projectReposDir } from '../../src/server/remediation/github-connector.t
 import { saveModelProfile } from '../../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../../src/server/store.ts'
 import { CASSETTE_PLAYBACK_ENV, CASSETTE_RECORD_ENV } from '../../src/server/core/config/schema.ts'
+import { replayCassettePolicy } from '../../scripts/lib/synth-llm/replay-policies.ts'
+import { createSynthLlmServer } from '../../scripts/lib/synth-llm/server.ts'
 import { loadCassetteFile, type CassetteManifest } from '../../src/server/engine/cassette.ts'
 import { readWorkerSession } from '../../src/server/worker-session-reader.ts'
 import { setupApprovedRun, stopExecution } from '../v4-tier-helpers.ts'
@@ -41,12 +40,11 @@ export const CASSETTES_DIR = join(dirname(fileURLToPath(import.meta.url)), 'cass
  */
 export const RETIRED_RECALL_FLAGS = ['KOVO_V10_LEAD_MARKET', 'KOVO_V10_MATRIX_SWEEP', 'KOVO_V10_POLICY_LEADS', 'KOVO_V9_BROWSER_DISCOVERY'] as const
 
-export type RecallProfile = 'legacy-investigator' | 'v10-default-on'
+export type RecallProfile = 'v10-default-on'
 export const DEFAULT_ON_RECALL_PROFILE: RecallProfile = 'v10-default-on'
 
 /** Env overrides per profile; every Recall v10 flag is pinned explicitly (value or `undefined` = unset). */
 export const RECALL_PROFILE_ENV: Readonly<Record<RecallProfile, Readonly<Record<string, string | undefined>>>> = {
-  'legacy-investigator': {},
   'v10-default-on': {},
 }
 
@@ -64,12 +62,11 @@ export interface DiscoveredCassette {
   readonly profile: RecallProfile
 }
 
-/** Recall profile a cassette was recorded under (manifest `recallProfile`; absent => pre-flip legacy investigator). */
+/** Recall profile a cassette was recorded under (manifest `recallProfile`; the retired pre-flip profile fails closed). */
 export function cassetteRecallProfile(manifest: CassetteManifest | null): RecallProfile {
   const raw = (manifest as { recallProfile?: unknown } | null)?.recallProfile
-  if (raw === undefined) return 'legacy-investigator'
-  if (raw === 'legacy-investigator' || raw === 'v10-default-on') return raw
-  throw new Error(`Unknown cassette recallProfile '${String(raw)}' (fail-closed).`)
+  if (raw === 'v10-default-on') return raw
+  throw new Error(`Unsupported cassette recallProfile '${String(raw)}' (fail-closed; only 'v10-default-on' replays).`)
 }
 
 export function discoverCassettes(): DiscoveredCassette[] {
@@ -151,13 +148,14 @@ export async function replayCassetteThroughExecution(filePath: string, manifest:
     KOVO_V9_ENGINE: '1',
     PLAYWRIGHT_BROWSERS_PATH: SIM_GATE_NO_CHROMIUM,
     ...RECALL_PROFILE_ENV[profile],
-    [CASSETTE_PLAYBACK_ENV]: filePath,
+    [CASSETTE_PLAYBACK_ENV]: undefined,
     [CASSETTE_RECORD_ENV]: undefined,
     KOVO_OFFLINE: undefined,
     KOVO_NETWORK_FIXTURE: undefined,
   })
 
   let stopApp: (() => Promise<void>) | null = null
+  const synth = await createSynthLlmServer()
   let storage: Store | null = null
   let runtime: ReturnType<typeof getAppRuntime> | null = null
   let execution: Execution | null = null
@@ -215,11 +213,13 @@ export async function replayCassetteThroughExecution(filePath: string, manifest:
       return url
     })
 
+    const policy = replayCassettePolicy(filePath, seeds)
+    synth.registerSession('replay', { policy, seed: 1, secrets: personas.map(p => p.secret) })
     storage = new Store(dataDir)
     runtime = getAppRuntime({ dataDir, store: storage })
-    // Inert unreachable loopback endpoint: playback MUST short-circuit before providerPool ever touches it.
+    // `$0`-cost profile on the Synth-LLM replay session: every cassette turn crosses the real provider SSE path.
     await saveModelProfile({
-      name: 'V9-Cassette-Inert', endpoint: 'http://127.0.0.1:1/v1', model: 'kovo-v9-cassette', protocol: 'responses',
+      name: 'V9-Cassette-Replay', endpoint: synth.baseUrlFor('replay'), model: 'kovo-v9-cassette', protocol: 'responses',
       key: `sk-v9-${randomUUID().replace(/-/g, '')}`, priority: 100, enabled: true,
       contextWindow: 128_000, maxTokens: 4096, thinkingLevel: 'medium', roleAffinity: 'tactical',
       inputCostPerMtok: 0, cachedInputCostPerMtok: 0, outputCostPerMtok: 0,
@@ -246,8 +246,11 @@ export async function replayCassetteThroughExecution(filePath: string, manifest:
 
     assert.equal(finalRun.status, 'complete', `expected status 'complete', got '${finalRun.status}' (phase=${finalRun.phase})`)
     assert.equal(finalRun.phase, 'complete', `expected phase 'complete', got '${finalRun.phase}'`)
-    assert.equal(finalRun.spentUsd, 0, 'cassette playback must spend $0.00 LLM')
-    assert.equal(finalRun.spentTokens, 0, 'cassette playback must consume 0 LLM tokens')
+    assert.equal(finalRun.spentUsd, 0, 'cassette replay must spend $0.00 LLM')
+    assert.ok(policy.served() >= 1, 'cassette entries must be served over the real SSE wire')
+    const wire = synth.getTelemetry('replay')
+    assert.ok(wire.sseStreamsCompleted > 0, 'replayed turns must complete real /v1/responses SSE streams')
+    assert.equal(wire.secretLeaksDetected, 0, 'no persona secret may reach the model wire')
 
     const events = listEventKinds(storage, setup.runId)
     assert.equal(events.filter(e => e.kind === 'v9.option7.deferred').length, 0, 'v9 engine must not defer')
@@ -294,6 +297,7 @@ export async function replayCassetteThroughExecution(filePath: string, manifest:
     if (runtime) await runtime.dispose({ timeoutMs: 2_000 }).catch(() => undefined)
     if (storage) try { storage.close() } catch { /* already closed */ }
     if (stopApp) await stopApp().catch(() => undefined)
+    await synth.close().catch(() => undefined)
     restoreEnv()
     rmSync(dataDir, { recursive: true, force: true })
   }

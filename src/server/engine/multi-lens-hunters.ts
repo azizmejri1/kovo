@@ -525,6 +525,7 @@ async function runHunterSession(spec: SessionSpec, input: MultiLensHuntInput, to
     // A turn with zero offered calls settles the session (counted, never silent); mixed turns answer each unoffered call.
     if (actions.length === unoffered) { stopReason = 'no_tool_calls'; settleTurnResults(actions, turnResults); break }
     let progress = false, settled = false
+    try { // B3: an unwinding executor still settles this durable turn (unexecuted calls keep their not-executed result)
     for (const [index, action] of actions.entries()) {
       const callId = action.callId ?? `${spec.sessionId}_${turns}_${seq.n + 1}`
       const { tool: _t, callId: _c, ...args }: Readonly<Record<string, unknown>> = action
@@ -568,7 +569,7 @@ async function runHunterSession(spec: SessionSpec, input: MultiLensHuntInput, to
       messages.push({ role: 'tool', name: callId, content })
       turnResults[index] = result
     }
-    settleTurnResults(actions, turnResults)
+    } finally { settleTurnResults(actions, turnResults) }
     if (settled) { stopReason = 'settled'; break }
     stallTurns = progress ? 0 : stallTurns + 1
     if (stallTurns >= HUNTER_STALL_TURNS) { stopReason = 'identical_call_stall'; break }

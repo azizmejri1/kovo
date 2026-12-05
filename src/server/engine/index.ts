@@ -35,7 +35,7 @@ import { loadRuntimeServerActionsFromStorage, type RuntimeServerAction } from '.
 import type {
   EngineHttpRequest, EngineHttpResponse, EngineRaceBurstRequest,
   InvestigatorAction, Option7BrowserLaunch, Option7ConfirmedFinding, Option7EngineDeps, Option7FactRecord, Option7HttpTransport,
-  Option7ModelClient, Option7RaceTransport, Option7RunResult, Option7ToolMixCounts, Option7TurnDriver, Option7TurnRequest, Option7VerifyRequest,
+  Option7RaceTransport, Option7RunResult, Option7ToolMixCounts, Option7TurnDriver, Option7TurnRequest, Option7VerifyRequest,
   Option7Verifier, Option7VerifyVerdict, Option7Wave2Stats,
 } from './option7-coordinator.ts'
 import { readEngineRunConfig } from '../core/config/index.ts'
@@ -44,7 +44,7 @@ export { runOption7V9Engine }
 export type {
   EngineHttpRequest, EngineHttpResponse, EngineRaceBurstRequest,
   InvestigatorAction, Option7BrowserLaunch, Option7ConfirmedFinding, Option7EngineDeps, Option7FactRecord, Option7HttpTransport,
-  Option7ModelClient, Option7RaceTransport, Option7RunResult, Option7ToolMixCounts, Option7TurnDriver, Option7TurnRequest, Option7VerifyRequest,
+  Option7RaceTransport, Option7RunResult, Option7ToolMixCounts, Option7TurnDriver, Option7TurnRequest, Option7VerifyRequest,
   Option7Verifier, Option7VerifyVerdict, Option7Wave2Stats,
 }
 export { createV9CorroboratedVerifier }

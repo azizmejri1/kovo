@@ -125,6 +125,16 @@ export function failedTurnEntry(callId: string, err: unknown): Option7TurnEntry 
 }
 
 /**
+ * B3: a call of a turn whose execution unwound (run stop / budget / abort) before its result existed. The durable
+ * transcript records it as not completed — never dropped, never a fabricated success.
+ */
+export function unwoundCallEntry(callId: string, action: { readonly tool: string }, err: unknown): Option7TurnEntry {
+  const { tool, callId: _c, ...args } = action as { tool: string; callId?: unknown } & Record<string, unknown>
+  const detail = (err instanceof Error ? err.message : String(err)).slice(0, 200)
+  return toTurnEntry(callId, tool, args, JSON.stringify({ ok: false, error: 'TURN_UNWOUND', detail }))
+}
+
+/**
  * Durable-turn recorder for host pipelines that call an `Option7TurnDriver` outside the engine loop (the white-box
  * pre-pass). Every served turn, and every turn whose driver throws, becomes exactly one transcript record, so
  * `turnsUsed > 0 => durableTranscriptTurns > 0` holds even when the pre-pass consumes the run before the engine starts.

@@ -58,6 +58,7 @@ import { buildLiveOption7BrowserLaunch } from '../src/server/engine/repo-bash.ts
 import { detectQuarantinedOrigins, hasAuthenticatedPersonaForOrigin } from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import { V9_ORIGIN_NOT_IN_PERSONA_ALLOWLIST, v9PersonaOriginScopesFromGrant } from '../src/server/engine/verify-persona-scope.ts'
 import { readWorkerSession } from '../src/server/worker-session-reader.ts'
+import { createMockResponsesServer } from './sim/mock-provider.ts'
 import { createStubWorkerBackend } from './sim/flight-sim.ts'
 import { stopExecution } from './v4-tier-helpers.ts'
 import { withEnv } from './helpers/with-env.ts'
@@ -371,32 +372,13 @@ interface MockRequest {
 }
 interface MockModel { baseUrl: string; requests: MockRequest[]; close(): Promise<void> }
 
-function textOf(value: unknown): string {
-  return typeof value === 'string' ? value : JSON.stringify(value ?? '')
-}
-
-/** System prompt as the model sees it: Responses `instructions` plus any system/developer input items. */
-function systemPromptOf(body: Json): string {
-  const parts = typeof body.instructions === 'string' ? [body.instructions] : []
-  for (const item of Array.isArray(body.input) ? body.input as Json[] : []) {
-    if (item.role !== 'system' && item.role !== 'developer') continue
-    if (typeof item.content === 'string') parts.push(item.content)
-    else if (Array.isArray(item.content)) for (const c of item.content as Json[]) if (typeof c.text === 'string') parts.push(c.text)
-  }
-  return parts.join('\n')
-}
-
+/** Prompt-classified scripted turns over the shared prompt-aware adapter (Synth-LLM wire serializer; no inline SSE). */
 async function startMockModel(script: (req: MockRequest) => MockTurn): Promise<MockModel> {
   const requests: MockRequest[] = []
-  const steps = new Map<string, number>()
-  const server = createHttpServer((req, res) => {
-    void readBody(req).then(raw => {
-      let body: Json = {}
-      try { body = JSON.parse(raw) as Json } catch { /* malformed -> empty */ }
-      const tools = JSON.stringify(body.tools ?? [])
-      const system = systemPromptOf(body)
-      const input = textOf(body.input)
-      const key = String(body.prompt_cache_key ?? '') || system
+  const mock = await createMockResponsesServer({
+    model: 'kovo-org-mock', usage: { input: 200, output: 60 },
+    strategy: ctx => {
+      const tools = JSON.stringify(ctx.body.tools ?? []), system = ctx.systemPrompt, key = ctx.sessionKey
       // One-shot inline planner turns (`asset_whitebox_planner`) must never occur: through the real Execution the white-box
       // pre-pass is the $0-LLM `hunters_stream`. The retired static auditor (`asset_hunter_static_auditor`, pinned at 0), the Stage 0.5
       // world seeder and the full-duplex multi-lens hunters (`asset_hunter_*`, offered http_send) are kept apart from the
@@ -406,48 +388,12 @@ async function startMockModel(script: (req: MockRequest) => MockTurn): Promise<M
         : system.includes('Stage 0.5 World Seeder') ? 'world_seeder'
         : key.includes(':v9:asset_hunter_') ? 'hunter'
         : tools.includes('"http_send"') ? 'investigator' : 'other'
-      const step = steps.get(key) ?? 0
-      steps.set(key, step + 1)
-      const mreq: MockRequest = { kind, key, step, system, input }
+      const mreq: MockRequest = { kind, key, step: ctx.sessionStep, system, input: JSON.stringify(ctx.body.input ?? '') }
       requests.push(mreq)
-      const turn = script(mreq)
-      const seq = requests.length
-      const items: Json[] = [
-        { id: `rs_${seq}`, type: 'reasoning', summary: [{ type: 'summary_text', text: turn.reasoning }] },
-        { id: `msg_${seq}`, type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: turn.text, annotations: [] }] },
-        ...turn.calls.map((c, i) => ({ id: `fc_${seq}_${i}`, type: 'function_call', status: 'completed', call_id: `call_${seq}_${i}`, name: c.name, arguments: JSON.stringify(c.arguments) })),
-      ]
-      const usage = { input_tokens: 200, output_tokens: 60, total_tokens: 260, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } }
-      const response = { id: `resp_${seq}`, object: 'response', created_at: 0, status: 'completed', model: String(body.model ?? 'kovo-org-mock'), output: items, usage }
-      if (body.stream !== true) return send(res, 200, 'application/json', JSON.stringify(response))
-      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' })
-      const emit = (data: Json) => res.write(`event: ${String(data.type)}\ndata: ${JSON.stringify(data)}\n\n`)
-      emit({ type: 'response.created', response: { ...response, status: 'in_progress', output: [] } })
-      items.forEach((item, outputIndex) => {
-        const id = String(item.id)
-        if (item.type === 'reasoning') {
-          emit({ type: 'response.output_item.added', output_index: outputIndex, item: { id, type: 'reasoning', summary: [] } })
-          emit({ type: 'response.reasoning_summary_text.delta', item_id: id, output_index: outputIndex, summary_index: 0, delta: turn.reasoning })
-          emit({ type: 'response.reasoning_summary_text.done', item_id: id, output_index: outputIndex, summary_index: 0, text: turn.reasoning })
-        } else if (item.type === 'message') {
-          emit({ type: 'response.output_item.added', output_index: outputIndex, item: { id, type: 'message', status: 'in_progress', role: 'assistant', content: [] } })
-          emit({ type: 'response.content_part.added', item_id: id, output_index: outputIndex, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } })
-          emit({ type: 'response.output_text.delta', item_id: id, output_index: outputIndex, content_index: 0, delta: turn.text })
-          emit({ type: 'response.output_text.done', item_id: id, output_index: outputIndex, content_index: 0, text: turn.text })
-          emit({ type: 'response.content_part.done', item_id: id, output_index: outputIndex, content_index: 0, part: { type: 'output_text', text: turn.text, annotations: [] } })
-        } else {
-          emit({ type: 'response.output_item.added', output_index: outputIndex, item: { ...item, status: 'in_progress', arguments: '' } })
-          emit({ type: 'response.function_call_arguments.delta', item_id: id, output_index: outputIndex, delta: String(item.arguments) })
-          emit({ type: 'response.function_call_arguments.done', item_id: id, output_index: outputIndex, name: item.name, arguments: item.arguments })
-        }
-        emit({ type: 'response.output_item.done', output_index: outputIndex, item })
-      })
-      emit({ type: 'response.completed', response })
-      res.end('data: [DONE]\n\n')
-    }, () => send(res, 400, 'application/json', '{"error":"bad request"}'))
+      return { kind: 'tool_calls', ...script(mreq) }
+    },
   })
-  const url = await listen(server)
-  return { baseUrl: `${url}/v1`, requests, close: () => closeHttp(server) }
+  return { baseUrl: mock.baseUrl, requests, close: () => mock.close() }
 }
 
 // ---------------------------------------------------------------------------------------------

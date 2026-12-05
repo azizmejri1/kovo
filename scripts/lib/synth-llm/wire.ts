@@ -28,6 +28,8 @@ export interface WireReply {
   readonly responseId: string
   readonly model: string
   readonly text: string
+  /** Optional reasoning summary, serialized as a leading `reasoning` output item. */
+  readonly reasoning?: string
   readonly calls: readonly PreparedCall[]
   readonly usage: WireUsage
 }
@@ -57,6 +59,10 @@ function usageJson(u: WireUsage): JsonRecord {
 
 function outputItems(reply: WireReply, truncateArgs: boolean): JsonRecord[] {
   const items: JsonRecord[] = []
+  if (reply.reasoning) {
+    const summary = [{ type: 'summary_text', text: reply.reasoning }]
+    items.push({ id: `rs_${reply.responseId}`, type: 'reasoning', summary })
+  }
   if (reply.text) {
     const content = [{ type: 'output_text', text: reply.text, annotations: [] }]
     items.push({
@@ -112,7 +118,19 @@ export function buildSseFrames(
   ]
   items.forEach((item, outputIndex) => {
     const id = String(item.id)
-    if (item.type === 'message') {
+    if (item.type === 'reasoning') {
+      const text = reply.reasoning ?? ''
+      const at = { item_id: id, output_index: outputIndex, summary_index: 0 }
+      frames.push(
+        frame({
+          type: 'response.output_item.added',
+          output_index: outputIndex,
+          item: { id, type: 'reasoning', summary: [] },
+        }),
+      )
+      frames.push(frame({ type: 'response.reasoning_summary_text.delta', ...at, delta: text }))
+      frames.push(frame({ type: 'response.reasoning_summary_text.done', ...at, text }))
+    } else if (item.type === 'message') {
       frames.push(
         frame({
           type: 'response.output_item.added',

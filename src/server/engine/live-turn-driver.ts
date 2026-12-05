@@ -22,7 +22,7 @@ import { recordProfileFailure, recordProfileSuccess, type ResolvedModelProfile }
 import { BudgetExceededError, classifyProviderFailure, ProviderFailureError, providerPool } from '../runtime/llm/provider.ts'
 import type { Run, Store } from '../store.ts'
 import { createKvPrefixGuard, decodeAssistantTurn, type KvPrefixTelemetry } from './branch-compaction.ts'
-import { createCassettePlayer, createCassetteRecorder } from './cassette.ts'
+import { createCassetteRecorder } from './cassette.ts'
 import type { ContextMessage } from './context-fork.ts'
 import { attachAssistantOutput } from './live-transcript-writer.ts'
 import type { InvestigatorAction, Option7TurnDriver, Option7TurnRequest } from './option7-coordinator.ts'
@@ -342,6 +342,9 @@ async function runCandidateAttempt(
       profile: candidate, signal: attemptSignal, secrets: deps.secrets, maxCalls: 2, maxTransportRetries: 0,
       firstEventTimeoutMs: timeouts.firstEventTimeoutMs, idleTimeoutMs: timeouts.idleTimeoutMs, totalTimeoutMs: timeouts.totalTimeoutMs,
       beforeCall: assertTurnBudget,
+      // B2: the sanitized pi-ai stream buffers events until terminal, so liveness flips on the first upstream SSE
+      // frame instead; a healthy, actively streaming sibling is never preempted by another turn's stall trip.
+      onStreamActivity: () => { attempt.live = true },
       onUsage: u => {
         const tokens = u.inputTokens + u.outputTokens
         deps.metrics.costUsd += u.costUsd; deps.metrics.tokens += tokens
@@ -425,8 +428,8 @@ function resolveCassetteOrigins(deps: V9TurnDriverDeps): string[] {
 /** Build the resilient Option 7 turn driver with circuit-breaker failover and bounded turn timeouts. */
 export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
   const { llmCassettePlaybackPath: playbackPath, llmCassetteRecordPath: recordPath } = readEngineRunConfig()
-  const cassetteOrigins = (playbackPath || recordPath) ? resolveCassetteOrigins(deps) : []
-  const player = playbackPath ? createCassettePlayer(playbackPath, cassetteOrigins) : null
+  if (playbackPath) throw new Error('KOVO_LLM_CASSETTE_PLAYBACK in-process playback is retired: replay cassettes over the real /v1/responses SSE wire with Synth-LLM replayCassettePolicy.')
+  const cassetteOrigins = recordPath ? resolveCassetteOrigins(deps) : []
   const recorder = recordPath ? createCassetteRecorder(recordPath, { knownOrigins: cassetteOrigins, secrets: deps.secrets }) : null
   const circuitRouter = runProviderCircuit(deps.run.id)
   const kvPrefix = createKvPrefixGuard()
@@ -493,7 +496,6 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
     if (deps.checkRunLimit() !== null || req.signal?.aborted) return []
     if (logicalTurns >= maxGlobalTurns) return onTurnCap()
     logicalTurns += 1
-    if (player) return player.nextTurn(req)
     const oneShotPlanner = isOneShotPlannerRequest(req)
     const sendReq = oneShotPlanner ? req : guardKvPrefix(req)
     const activePool = req.role === 'reasoning' && deps.reasoningPool && deps.reasoningPool.length > 0 ? deps.reasoningPool : deps.pool

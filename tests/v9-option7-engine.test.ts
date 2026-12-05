@@ -4,7 +4,7 @@
  * Drives the full Option 7 runtime against:
  *   - LIVE loopback multi-origin `paygrid` (`edge`, `api`, `idp`) + white-box `analyzeRepoAuthXRay`;
  *   - LIVE loopback `fortress-clean` (`edge`, `api`, `idp`) under aggressive clean-control torture;
- *   - Option A's zero-LLM `createMockResponsesServer` (`tests/sim/mock-provider.ts`).
+ *   - the live `createV9TurnDriver` over Synth-LLM structural scripts (real `/v1/responses` SSE provider path).
  *
  * Proves all 6 Wave B guarantees in <5s with zero external network calls:
  *   1. Dynamic Crown-Jewel Asset triage + falsifiable Security Invariants (zero hardcoded apps);
@@ -35,15 +35,18 @@ import { hasDuplicateJsonKey, matchHostExchangeIds } from '../src/server/engine/
 import { extractAuthXRayCodeSlices } from '../src/server/engine/source-tools.ts'
 import { ContextForkManager, EvidenceBus, correlateServiceOrigins, executeGrepSource, executeReadSource, hashContextPrefix, runOption7V9Engine } from '../src/server/engine/index.ts'
 import { triageCrownJewelAssets } from './helpers/triage-wave.ts'
-import type { ContextMessage, EngineHttpRequest, EngineHttpResponse, InvestigatorAction, Option7HttpTransport, Option7Verifier } from '../src/server/engine/index.ts'
+import type { ContextMessage, EngineHttpRequest, EngineHttpResponse, InvestigatorAction, Option7HttpTransport, Option7TurnDriver, Option7Verifier } from '../src/server/engine/index.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 import type { CodeAuditHypothesis } from '../src/server/engine/asset-triage.ts'
-import { createMockResponsesServer } from './sim/mock-provider.ts'
-import type { MockReply, MockRequestContext } from './sim/mock-provider.ts'
+import { createSynthLlmServer } from '../scripts/lib/synth-llm/server.ts'
+import type { SynthRequestView, SynthToolCall } from '../scripts/lib/synth-llm/types.ts'
+import { createSynthTurnDriver } from './helpers/synth-turn-driver.ts'
 import { withEnv } from './helpers/with-env.ts'
 import { pinToWaveAsset } from './helpers/wave-asset-driver.ts'
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
+
+type ScriptedReply = { readonly kind: 'tool_calls'; readonly calls: readonly SynthToolCall[] }
 
 function makeLoopbackTransport(onWireRequest?: (req: EngineHttpRequest) => void): Option7HttpTransport {
   let seq = 0
@@ -98,7 +101,7 @@ function routesFromPaygridCatalog(
 }
 
 function withLocalLabEnv<T>(fn: () => Promise<T>): Promise<T> {
-  return withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, fn)
+  return withEnv({ KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1' }, fn)
 }
 
 test('1: dynamic Crown-Jewel Asset triage discovers generic assets and falsifiable invariants on live paygrid', async () => {
@@ -183,7 +186,7 @@ test('2: cache-preserving fork_branch maintains byte-identical prefix across for
   }
 })
 
-test('3: Option 7 engine via mock-provider on LIVE paygrid proves EvidenceBus cross-owner unlock, AutoCompiler, NegCache 0ms, and persona boundary', async () => {
+test('3: Option 7 engine via live turn driver + Synth-LLM on LIVE paygrid proves EvidenceBus cross-owner unlock, AutoCompiler, NegCache 0ms, and persona boundary', async () => {
   await withLocalLabEnv(async () => {
     const paygrid = await startPaygrid({ seed: 42, mode: 'vulnerable' })
     const brief = paygrid.briefing('grey-box')
@@ -194,20 +197,19 @@ test('3: Option 7 engine via mock-provider on LIVE paygrid proves EvidenceBus cr
     const wireRequests: EngineHttpRequest[] = []
     const transport = makeLoopbackTransport(req => wireRequests.push(req))
     const observedCrossOwnerDigest: string[] = []
-    const assetTurns = new Map<string, number>()
+    const sessionRequests = new Map<string, number>()
 
-    const mock = await createMockResponsesServer({
-      strategy: (ctx: MockRequestContext): MockReply => {
-        const isIdentityOwner = ctx.systemPrompt.includes("asset 'asset_identity_access'")
-        const isFinancialOwner = ctx.systemPrompt.includes("asset 'asset_financial_ledger'")
-        const isForkBranch = ctx.userPrompt.includes('# Fork directive')
-        const key = isForkBranch ? 'fork_child' : isIdentityOwner ? 'identity' : isFinancialOwner ? 'financial' : 'other'
-        const step = (assetTurns.get(key) ?? 0) + 1
-        assetTurns.set(key, step)
-
-        if (ctx.userPrompt.includes('# Evidence bus unread digest')) {
-          observedCrossOwnerDigest.push(ctx.userPrompt)
-        }
+    // Structural Synth-LLM script over the real SSE provider path: sessions are keyed `v9:<assetId>`, and a fork child
+    // shares its parent's session while the parent's `fork_branch` call is in flight (financial requests 2..4).
+    const script = (view: SynthRequestView): ScriptedReply => {
+      const segments = view.sessionKey.split(':')
+      const n = (sessionRequests.get(view.sessionKey) ?? 0) + 1
+      sessionRequests.set(view.sessionKey, n)
+      const isIdentityOwner = segments.includes('asset_identity_access')
+      const isForkBranch = segments.includes('asset_financial_ledger') && n >= 2 && n <= 4
+      const isFinancialOwner = segments.includes('asset_financial_ledger') && !isForkBranch
+      const step = isForkBranch ? n - 1 : isFinancialOwner && n > 1 ? 2 : n
+      {
 
         // First asset (financial_ledger or identity_access): test policy denial, negative cache, then login mint + $0 unlock.
         if (isIdentityOwner) {
@@ -296,8 +298,17 @@ test('3: Option 7 engine via mock-provider on LIVE paygrid proves EvidenceBus cr
         }
 
         return { kind: 'tool_calls', calls: [{ name: 'complete', arguments: { summary: 'other asset settled' } }] }
-      },
-    })
+      }
+    }
+    const server = await createSynthLlmServer()
+    server.registerSession('engine', { policy: { id: 'scripted', plan: view => ({ label: 'engine-test', ...script(view) }) }, seed: 3 })
+    const sessions = [{ sid: 'engine', profileId: 'v9-primary' }]
+    const { driver } = createSynthTurnDriver({ runId: 'run_v9_paygrid_e2e', server, sessions })
+    const turnDriver: Option7TurnDriver = req => {
+      const userText = req.messages.filter(m => m.role === 'user').map(m => m.content).join('\n')
+      if (userText.includes('# Evidence bus unread digest')) observedCrossOwnerDigest.push(userText)
+      return driver(req)
+    }
 
     try {
       // Seed compact multi-origin routes so identity_access runs first (higher score via 2 mutations) and financial_ledger runs second.
@@ -337,7 +348,7 @@ test('3: Option 7 engine via mock-provider on LIVE paygrid proves EvidenceBus cr
         principalScopePolicy: { allowedPrincipalIds: ['member_a'], policyName: 'single-tenant-qa-scope' },
         transport,
         verifier,
-        modelEndpoint: mock.baseUrl,
+        turnDriver,
         repoDir: paygrid.sourceDir,
         maxAssets: 4,
         assetConcurrency: 1,
@@ -371,13 +382,13 @@ test('3: Option 7 engine via mock-provider on LIVE paygrid proves EvidenceBus cr
       assert.equal(primaryCircuit.windowErrors, 0)
       assert.ok(result.circuitBreakerSnapshot.totals.stickyHits >= 2, 'expected sticky provider affinity hits')
     } finally {
-      await mock.close()
+      await server.close()
       await paygrid.stop()
     }
   })
 })
 
-test('4: LIVE fortress-clean torture under Option 7 yields EXACTLY 0 confirmed findings', async () => {
+test('4: LIVE fortress-clean torture under Option 7 yields EXACTLY 0 confirmed findings', () => withLocalLabEnv(async () => {
   const fortress = await startFortressClean()
   try {
     const apiOrigin = fortress.origins.api.toLowerCase()
@@ -387,13 +398,17 @@ test('4: LIVE fortress-clean torture under Option 7 yields EXACTLY 0 confirmed f
     const memberBToken = fortress.personas.member_b.sessionToken
     const transport = makeLoopbackTransport()
 
-    let turnCounter = 0
-    let forkStep = 0
-    const mock = await createMockResponsesServer({
-      strategy: (ctx: MockRequestContext): MockReply => {
-        turnCounter += 1
-        if (ctx.userPrompt.includes('# Fork directive')) {
-          forkStep += 1
+    // Structural script: the first investigator session offering `fork_branch` forks on its first turn; the child shares
+    // that session while the parent's `fork_branch` call is in flight (requests 2..4), then the parent settles.
+    let forkSession: string | null = null
+    const sessionRequests = new Map<string, number>()
+    const script = (view: SynthRequestView): ScriptedReply => {
+      const n = (sessionRequests.get(view.sessionKey) ?? 0) + 1
+      sessionRequests.set(view.sessionKey, n)
+      if (view.toolNames.includes('fork_branch')) forkSession ??= view.sessionKey // hunters (no fork_branch) settle
+      const turnCounter = view.sessionKey === forkSession ? n : 0
+      if (view.sessionKey === forkSession && n >= 2 && n <= 4) {
+          const forkStep = n - 1
           if (forkStep === 1) {
             return {
               kind: 'tool_calls',
@@ -447,8 +462,10 @@ test('4: LIVE fortress-clean torture under Option 7 yields EXACTLY 0 confirmed f
           }
         }
         return { kind: 'tool_calls', calls: [{ name: 'complete', arguments: { summary: 'fortress sweep settled' } }] }
-      },
-    })
+    }
+    const server = await createSynthLlmServer()
+    server.registerSession('engine', { policy: { id: 'scripted', plan: view => ({ label: 'engine-test', ...script(view) }) }, seed: 4 })
+    const { driver: turnDriver } = createSynthTurnDriver({ runId: 'run_v9_fortress_torture', server, sessions: [{ sid: 'engine' }] })
 
     try {
       const routes: GridRoute[] = [
@@ -485,7 +502,7 @@ test('4: LIVE fortress-clean torture under Option 7 yields EXACTLY 0 confirmed f
         principals,
         transport,
         verifier: strictVerifier,
-        modelEndpoint: mock.baseUrl,
+        turnDriver,
         maxAssets: 3,
       })
 
@@ -494,12 +511,12 @@ test('4: LIVE fortress-clean torture under Option 7 yields EXACTLY 0 confirmed f
       assert.equal(result.prefixCachePreservedCount, result.forksCreated, 'every fortress fork must preserve prefix identity')
       assert.ok(result.raceBurstsExecuted >= 1, 'expected synchronized race burst execution during fortress torture')
     } finally {
-      await mock.close()
+      await server.close()
     }
   } finally {
     await fortress.stop()
   }
-})
+}))
 
 test('5: EvidenceBus propagates cross-owner capability/unlock events without prose parsing', () => {
   const bus = new EvidenceBus({ runId: 'run_v9_bus_unit' })

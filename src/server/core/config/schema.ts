@@ -85,12 +85,13 @@ const KOVO_CONFIG_KEYS = Object.freeze({
   llmCassettePlayback: {
     env: CASSETTE_PLAYBACK_ENV,
     kind: 'operational',
-    summary: 'LLM cassette file to replay ($0 inner loop); wins over recording.',
+    summary:
+      'Retired in-process cassette playback: fails fast when set (replay over SSE via Synth-LLM replayCassettePolicy).',
   },
   llmCassetteRecord: {
     env: CASSETTE_RECORD_ENV,
     kind: 'operational',
-    summary: 'LLM cassette file to record live turns into (ignored while playback is set).',
+    summary: 'LLM cassette file to record live turns into.',
   },
 } as const satisfies Record<string, ConfigKeyDescriptor>)
 
