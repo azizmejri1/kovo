@@ -18,7 +18,11 @@ import {
   type ReviewLeadEscrow,
   type ReviewLeadEscrowEvent,
 } from '../verify/leads/lead-escrow.ts'
-import { leadOperationKey, leadOrigin } from '../verify/leads/rejection-tap.ts'
+import {
+  leadOperationCovers,
+  leadOperationKey,
+  leadOrigin,
+} from '../verify/leads/rejection-tap.ts'
 
 /** Bind the session's escrow (both modes); `runWorkload` scales the finite lead ceiling. */
 export function createRunSessionLeadEscrow(
@@ -46,6 +50,16 @@ export function createRunSessionLeadEscrow(
   return createReviewLeadEscrow({ runWorkload, onEvent })
 }
 
+/** Confirmed `(origin, operationKey)` pairs per session escrow (template-aware suppression at settlement). */
+const confirmedOps = new WeakMap<object, Array<{ origin: string; op: string }>>()
+
+const coveredByConfirmed = (escrow: object, lead: VerificationLead): boolean =>
+  (confirmedOps.get(escrow) ?? []).some(
+    c =>
+      c.origin === lead.origin &&
+      (leadOperationCovers(c.op, lead.operationKey) || leadOperationCovers(lead.operationKey, c.op)),
+  )
+
 /** FindingSink confirm hook: an operation confirmed in the run suppresses every lead on it (`C19-E7`). */
 export function observeLeadConfirmed(
   escrow: Pick<ReviewLeadEscrow, 'observeConfirmed'>,
@@ -54,7 +68,11 @@ export function observeLeadConfirmed(
   method: string,
   path: string,
 ): void {
-  escrow.observeConfirmed(leadOrigin(origin), leadOperationKey(method, path))
+  const confirmed = { origin: leadOrigin(origin), op: leadOperationKey(method, path) }
+  escrow.observeConfirmed(confirmed.origin, confirmed.op)
+  const list = confirmedOps.get(escrow) ?? []
+  list.push(confirmed)
+  confirmedOps.set(escrow, list)
   trace.count('seam.lead.confirmed_observed')
 }
 
@@ -84,7 +102,8 @@ export function settleRunSessionLeads(
   run: Pick<Run, 'id'>,
   escrow: ReviewLeadEscrow,
 ): RunSessionLeadSettlement {
-  const leads = escrow.flush()
+  // A confirmed template operation (`/orgs/:id/...`) also suppresses its concrete-path leads.
+  const leads = escrow.flush().filter(lead => !coveredByConfirmed(escrow, lead))
   graph.trace.count('seam.lead.flushed')
   let persisted = 0
   const failures: string[] = []

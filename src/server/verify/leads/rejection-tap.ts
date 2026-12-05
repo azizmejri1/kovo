@@ -11,7 +11,6 @@
 import { createHash } from 'node:crypto'
 import type { LeadHostExchange, LeadStaticGuardAsymmetry } from '../../../lead.ts'
 import { normalizePathTemplate } from '../../core/url/path-shape.ts'
-import type { MissingRoleGuardLead } from '../../discovery/audit/policy-model-extractor.ts'
 import type { IntraTenantRolePremise } from '../../kernel/oracles/intra-tenant-rbac.ts'
 import { resolveReviewLeadRunBudget } from '../../run-safety-budgets.ts'
 import type { RecordedRequestExchange } from '../compiler/trace-proof-compiler-types.ts'
@@ -46,6 +45,13 @@ export interface LeadTapPersona {
   readonly roleLabel?: string | null
 }
 
+/** Structural mirror of a static `MissingRoleGuardLead` (`verify` may not import `discovery`). */
+export interface LeadTapPolicyLead {
+  readonly routeHint?: string
+  readonly operationHint: string
+  readonly requiredRoles: readonly string[]
+}
+
 interface KisRowLike {
   readonly attemptIndex: number
   readonly outcome: string
@@ -59,7 +65,7 @@ export interface LeadRejectionTapDeps {
   readonly kisStore?: { listKernelInputSnapshots?(runId: string): readonly KisRowLike[] } | null
   readonly recordedExchanges?: () => readonly RecordedRequestExchange[]
   readonly personas?: ReadonlyMap<string, LeadTapPersona>
-  readonly policyLeads?: readonly MissingRoleGuardLead[]
+  readonly policyLeads?: readonly LeadTapPolicyLead[]
   readonly hostRolePremises?: readonly IntraTenantRolePremise[]
   readonly runWorkload?: number
   /** Structured counter hook (`seam.lead.tapped`); never receives payloads. */
@@ -161,6 +167,21 @@ const hintOpKey = (hint: string | undefined): string | null => {
   return m ? leadOperationKey(m[1]!, m[2]!.split('#')[0]!) : null
 }
 
+/**
+ * A static template operation (`POST /orgs/:id/keys`) covers a host-recorded concrete operation
+ * (`POST /orgs/org-a/keys`): same method, same segment count, every non-`:id` segment equal.
+ */
+export function leadOperationCovers(templateOp: string | null, concreteOp: string): boolean {
+  if (!templateOp) return false
+  if (templateOp === concreteOp) return true
+  const [tm, tp = ''] = templateOp.split(' ', 2)
+  const [cm, cp = ''] = concreteOp.split(' ', 2)
+  if (tm !== cm) return false
+  const ts = tp.split('/'),
+    cs = cp.split('/')
+  return ts.length === cs.length && ts.every((seg, i) => seg === ':id' || seg === cs[i])
+}
+
 /** Run-scoped tap; `escrow: null` yields an inert tap (no work at all). */
 export function createLeadRejectionTap(deps: LeadRejectionTapDeps): LeadRejectionTap {
   const escrow = deps.escrow
@@ -192,7 +213,8 @@ export function createLeadRejectionTap(deps: LeadRejectionTapDeps): LeadRejectio
 
   const staticGuardsFor = (op: string): LeadStaticGuardAsymmetry[] =>
     (deps.policyLeads ?? []).flatMap(l =>
-      hintOpKey(l.routeHint ?? l.operationHint) === op && l.requiredRoles.length > 0
+      leadOperationCovers(hintOpKey(l.routeHint ?? l.operationHint), op) &&
+      l.requiredRoles.length > 0
         ? [
             {
               source: 'missing_role_guard' as const,
@@ -205,8 +227,7 @@ export function createLeadRejectionTap(deps: LeadRejectionTapDeps): LeadRejectio
   const hostEffectFor = (op: string): LeadCandidate['hostEffect'] => {
     for (const p of deps.hostRolePremises ?? []) {
       if (p.kind !== 'role_defining_mutation') continue
-      const [m, ...rest] = p.operationKey.split(' ')
-      if (m && rest.length > 0 && leadOperationKey(m, rest.join(' ').split('#')[0]!) === op)
+      if (leadOperationCovers(hintOpKey(p.operationKey), op))
         return { effectKind: p.effectKind, changedField: p.changedField }
     }
     return undefined
