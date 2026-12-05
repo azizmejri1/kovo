@@ -607,7 +607,11 @@ export class WarmWorkerPoolCore {
       const name = this.idle.shift()!
       this.host.liveContainers.delete(name)
       const healthy = await this.inspectIdleContainer(name)
-      signal.throwIfAborted()
+      if (signal.aborted) {
+        // The container already left `idle`/`liveContainers`: park or remove it before throwing.
+        await this.parkOrRemoveAfterAbort(name, healthy)
+        signal.throwIfAborted()
+      }
       if (!healthy) {
         this.discarded += 1
         this.used.delete(name)
@@ -620,6 +624,18 @@ export class WarmWorkerPoolCore {
       return name
     }
     return null
+  }
+
+  /** An abort landed mid-take: return a healthy container to the idle head, otherwise remove it. */
+  private async parkOrRemoveAfterAbort(name: string, healthy: boolean): Promise<void> {
+    if (healthy && this.enabled && this.idle.length < this.capacity) {
+      this.idle.unshift(name)
+      this.host.trackLiveContainer(name)
+      return
+    }
+    this.discarded += 1
+    this.used.delete(name)
+    await this.removeIdle(name)
   }
 
   /** Remove one idle container (pool disabled, oversized, or failed reuse). */
