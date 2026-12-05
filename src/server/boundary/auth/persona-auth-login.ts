@@ -5,7 +5,13 @@
  */
 
 import { PersonaAuthError } from './persona-auth-types.ts'
-import type { AuthenticateResult, PersonaAuthStrategyDeps, PlaywrightFormBrowserLike, PlaywrightFormContext, PlaywrightFormPage } from './persona-auth-types.ts'
+import type {
+  AuthenticateResult,
+  PersonaAuthStrategyDeps,
+  PlaywrightFormBrowserLike,
+  PlaywrightFormContext,
+  PlaywrightFormPage,
+} from './persona-auth-types.ts'
 import {
   CAPTCHA_PATTERN,
   captchaAbortMessage,
@@ -19,11 +25,30 @@ import {
 } from './persona-auth-tokens.ts'
 import { isLoopbackLiteral } from '../egress/gateway.ts'
 import type { EgressLoopbackProxy } from '../egress/gateway.ts'
-import type { MintedPersonaSession, PersonaCookieRecord, ResolvedPersona } from '../custody/vault.ts'
+import type {
+  MintedPersonaSession,
+  PersonaCookieRecord,
+  ResolvedPersona,
+} from '../custody/vault.ts'
 import type { PersonaLoginConfig } from '../../../domain.ts'
-import { allowedHostnames, allowlistOrigins, buildImportedBundle, captureStorageSnapshot, extractSetCookies, isOriginInScope } from './persona-auth-cookies.ts'
-import { bindWireTruthBearers, harvestStorageTokenCandidates, observeWireBearer, selectLoginWireTruthBearers } from './session-liveness.ts'
-import { installFormContextEgressGuards, resolveValidatedFormHosts } from './persona-auth-browser.ts'
+import {
+  allowedHostnames,
+  allowlistOrigins,
+  buildImportedBundle,
+  captureStorageSnapshot,
+  extractSetCookies,
+  isOriginInScope,
+} from './persona-auth-cookies.ts'
+import {
+  bindWireTruthBearers,
+  harvestStorageTokenCandidates,
+  observeWireBearer,
+  selectLoginWireTruthBearers,
+} from './session-liveness.ts'
+import {
+  installFormContextEgressGuards,
+  resolveValidatedFormHosts,
+} from './persona-auth-browser.ts'
 import { isCredentialScopeHost, normalizeHostname, registrableDomain } from '../../public-suffix.ts'
 import { newHardenedBrowserContext } from '../browser/launch.ts'
 
@@ -32,7 +57,11 @@ import { newHardenedBrowserContext } from '../browser/launch.ts'
  * configured by the operator (`config.loginUrl`), or `clerk.<registrable>` derived from an
  * allowlisted host whose apex is a real registrable domain (never a shared tenant suffix).
  */
-export function isClerkCredentialHost(originOrHost: string, allowlist: readonly string[], operatorNamed?: string): boolean {
+export function isClerkCredentialHost(
+  originOrHost: string,
+  allowlist: readonly string[],
+  operatorNamed?: string,
+): boolean {
   let host: string
   try {
     host = normalizeHostname(new URL(originOrHost).hostname)
@@ -72,17 +101,31 @@ export async function resolveClerkFapiOrigin(
     // If it matches targetOrigin with a page path, still inspect HTML first. Either way the host
     // must be named explicitly (exact allowlist host, derived clerk.<apex>, or this operator URL).
     if (!isClerkCredentialHost(parsed.origin, allowlist, config.loginUrl)) {
-      throw new PersonaAuthError('AUTH_FAILED', `Clerk login URL host ${parsed.hostname} is outside the persona origin allowlist.`)
+      throw new PersonaAuthError(
+        'AUTH_FAILED',
+        `Clerk login URL host ${parsed.hostname} is outside the persona origin allowlist.`,
+      )
     }
-    if (parsed.origin !== targetOrigin || /^clerk\./i.test(parsed.hostname) || parsed.pathname.includes('/v1/client')) {
+    if (
+      parsed.origin !== targetOrigin ||
+      /^clerk\./i.test(parsed.hostname) ||
+      parsed.pathname.includes('/v1/client')
+    ) {
       return parsed.origin
     }
     if (isLoopbackLiteral(parsed.hostname)) {
       operatorOriginFallback = parsed.origin
     }
   }
-  if (detectedFapiOrigin && isClerkCredentialHost(detectedFapiOrigin, allowlist, config.loginUrl)) return detectedFapiOrigin
-  const inspected = await deps.inspectTargetOrigin(targetOrigin, allowlist, signal, config.loginUrl, tenantId)
+  if (detectedFapiOrigin && isClerkCredentialHost(detectedFapiOrigin, allowlist, config.loginUrl))
+    return detectedFapiOrigin
+  const inspected = await deps.inspectTargetOrigin(
+    targetOrigin,
+    allowlist,
+    signal,
+    config.loginUrl,
+    tenantId,
+  )
   if (inspected.clerkFapiOrigin) return inspected.clerkFapiOrigin
   if (operatorOriginFallback) return operatorOriginFallback
   // Only the target origin's registrable domain may host its Clerk instance, and only when the
@@ -104,7 +147,10 @@ export async function resolveClerkFapiOrigin(
   }
   const derived = `https://clerk.${registrable}`
   if (!isClerkCredentialHost(derived, allowlist, config.loginUrl)) {
-    throw new PersonaAuthError('AUTH_FAILED', `Derived Clerk host ${derived} is outside the persona origin allowlist.`)
+    throw new PersonaAuthError(
+      'AUTH_FAILED',
+      `Derived Clerk host ${derived} is outside the persona origin allowlist.`,
+    )
   }
   return derived
 }
@@ -120,7 +166,9 @@ export function clerkFapiAllowlist(
     if (
       parsed.protocol === 'https:' &&
       parsed.origin === fapiOrigin &&
-      /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.clerk\.accounts\.dev$/i.test(normalizeHostname(parsed.hostname))
+      /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.clerk\.accounts\.dev$/i.test(
+        normalizeHostname(parsed.hostname),
+      )
     ) {
       return [...persona.originAllowlist, fapiOrigin]
     }
@@ -142,10 +190,22 @@ export async function clerkLoginStrategy(
   tenantId?: string | null,
   persist = true,
 ): Promise<AuthenticateResult> {
-  const fapiOrigin = await resolveClerkFapiOrigin(deps, persona, config, targetOrigin, detectedClerkFapiOrigin, signal, tenantId)
+  const fapiOrigin = await resolveClerkFapiOrigin(
+    deps,
+    persona,
+    config,
+    targetOrigin,
+    detectedClerkFapiOrigin,
+    signal,
+    tenantId,
+  )
   const clerkAllowlist = clerkFapiAllowlist(persona, config, fapiOrigin)
   const signInUrl = `${fapiOrigin}/v1/client/sign_ins`
-  const signInTarget = await deps.assertCredentialTarget(signInUrl, clerkAllowlist, 'Clerk sign-in URL')
+  const signInTarget = await deps.assertCredentialTarget(
+    signInUrl,
+    clerkAllowlist,
+    'Clerk sign-in URL',
+  )
   const form = new URLSearchParams({
     identifier: email,
     password,
@@ -190,9 +250,10 @@ export async function clerkLoginStrategy(
     checkResponseForCaptchaOrMfa(joined, fapiOrigin, email, deps.mfaAbortMessage)
   }
 
-  const respObj = (body.response && typeof body.response === 'object')
-    ? (body.response as Record<string, unknown>)
-    : {}
+  const respObj =
+    body.response && typeof body.response === 'object'
+      ? (body.response as Record<string, unknown>)
+      : {}
   const statusStr = typeof respObj.status === 'string' ? respObj.status : ''
   if (statusStr === 'needs_second_factor') {
     throw new PersonaAuthError('MFA_REQUIRED', deps.mfaAbortMessage(email))
@@ -200,8 +261,13 @@ export async function clerkLoginStrategy(
 
   if (!res.ok || errors.length > 0) {
     const firstErr = errors[0]
-    const errMsg = String(firstErr?.long_message || firstErr?.message || firstErr?.code || `HTTP ${res.status}`)
-    const isCred = res.status === 401 || res.status === 422 || /password|identifier|credential|not_found/i.test(errMsg)
+    const errMsg = String(
+      firstErr?.long_message || firstErr?.message || firstErr?.code || `HTTP ${res.status}`,
+    )
+    const isCred =
+      res.status === 401 ||
+      res.status === 422 ||
+      /password|identifier|credential|not_found/i.test(errMsg)
     throw new PersonaAuthError(
       isCred ? 'INVALID_CREDENTIALS' : 'AUTH_FAILED',
       `Clerk sign-in failed (${res.status}): ${sanitizeErrorText(errMsg, [password])}`,
@@ -212,9 +278,8 @@ export async function clerkLoginStrategy(
   const clientCookie = cookies.get('__client') ?? ''
   const authHeaderToken = res.headers.get('authorization') ?? ''
 
-  const clientObj = (body.client && typeof body.client === 'object')
-    ? (body.client as Record<string, unknown>)
-    : {}
+  const clientObj =
+    body.client && typeof body.client === 'object' ? (body.client as Record<string, unknown>) : {}
   const sessions = Array.isArray(clientObj.sessions)
     ? (clientObj.sessions as Array<Record<string, unknown>>)
     : []
@@ -225,12 +290,14 @@ export async function clerkLoginStrategy(
     (typeof sessions[0]?.id === 'string' ? (sessions[0].id as string) : '')
 
   const matchingSession = sessions.find(s => s.id === sessionId) ?? sessions[0]
-  const lastActiveToken = (matchingSession?.last_active_token && typeof matchingSession.last_active_token === 'object')
-    ? (matchingSession.last_active_token as Record<string, unknown>)
-    : undefined
-  const createdToken = (respObj.created_session_token && typeof respObj.created_session_token === 'object')
-    ? (respObj.created_session_token as Record<string, unknown>)
-    : undefined
+  const lastActiveToken =
+    matchingSession?.last_active_token && typeof matchingSession.last_active_token === 'object'
+      ? (matchingSession.last_active_token as Record<string, unknown>)
+      : undefined
+  const createdToken =
+    respObj.created_session_token && typeof respObj.created_session_token === 'object'
+      ? (respObj.created_session_token as Record<string, unknown>)
+      : undefined
 
   let jwt =
     (typeof lastActiveToken?.jwt === 'string' && lastActiveToken.jwt) ||
@@ -272,17 +339,34 @@ export async function clerkLoginStrategy(
     expiresAt = claims?.exp ? claims.exp * 1000 : Date.now() + 55_000
     const cookieHeader = `__session=${jwt}; __client_uat=${iat}`
     const scrubTokens = [jwt, clientCookie, authHeaderToken].filter(Boolean)
-    session = deps.finishSession(persona.sessionPath, {
-      headerType: 'cookie', value: cookieHeader, expiresAt, adapterUsed: 'clerk', scrubTokens,
-    }, persist)
+    session = deps.finishSession(
+      persona.sessionPath,
+      {
+        headerType: 'cookie',
+        value: cookieHeader,
+        expiresAt,
+        adapterUsed: 'clerk',
+        scrubTokens,
+      },
+      persist,
+    )
   }
 
   const refreshIntervalSec = config.refreshIntervalSec ?? deps.clerkRefreshSec
   const canRefresh = persist && Boolean(sessionId && (getClientCookie() || authHeaderToken))
   return {
-    personaId: persona.id, handle: persona.handle, adapterUsed: 'clerk', headerType: 'cookie', expiresAt, session,
+    personaId: persona.id,
+    handle: persona.handle,
+    adapterUsed: 'clerk',
+    headerType: 'cookie',
+    expiresAt,
+    session,
     refreshIntervalSec: canRefresh ? refreshIntervalSec : undefined,
-    refresh: canRefresh ? async (refreshSignal?: AbortSignal) => { await mintFreshToken(refreshSignal) } : undefined,
+    refresh: canRefresh
+      ? async (refreshSignal?: AbortSignal) => {
+          await mintFreshToken(refreshSignal)
+        }
+      : undefined,
   }
 }
 
@@ -299,11 +383,14 @@ export async function oidcLoginStrategy(
   password: string,
   targetOrigin: string,
   signal?: AbortSignal,
-  tenantId?: string | null, persist = true,
+  tenantId?: string | null,
+  persist = true,
 ): Promise<AuthenticateResult> {
   deps.killSwitch.assertAllowed(tenantId ?? null)
   if (signal?.aborted) {
-    throw (signal.reason instanceof Error ? signal.reason : new PersonaAuthError('AUTH_FAILED', 'OIDC login aborted.'))
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : new PersonaAuthError('AUTH_FAILED', 'OIDC login aborted.')
   }
   const ext = config as PersonaLoginConfig & {
     authOrigins?: string[]
@@ -320,11 +407,15 @@ export async function oidcLoginStrategy(
   )
   // `authOrigins` are the existing allowlisted origins (target + IdP); a runtime extra list is
   // only honoured when every entry is already inside that allowlist.
-  const authOrigins = [...new Set([
-    ...allowlistOrigins(persona.originAllowlist),
-    loginTarget.url.origin,
-    ...(Array.isArray(ext.authOrigins) ? ext.authOrigins : []),
-  ])].filter(origin => origin === loginTarget.url.origin || isOriginInScope(origin, persona.originAllowlist))
+  const authOrigins = [
+    ...new Set([
+      ...allowlistOrigins(persona.originAllowlist),
+      loginTarget.url.origin,
+      ...(Array.isArray(ext.authOrigins) ? ext.authOrigins : []),
+    ]),
+  ].filter(
+    origin => origin === loginTarget.url.origin || isOriginInScope(origin, persona.originAllowlist),
+  )
   const allowedOrigins = new Set<string>([...authOrigins, loginTarget.url.origin])
   const scopeForSubresources = [...persona.originAllowlist, loginTarget.url.origin]
   const totpSeed = typeof ext.totpSeed === 'string' ? ext.totpSeed : ''
@@ -340,7 +431,11 @@ export async function oidcLoginStrategy(
       normalizeHostname(new URL(targetOrigin).hostname),
       ...allowedHostnames(persona.originAllowlist),
       ...authOrigins.map(origin => {
-        try { return normalizeHostname(new URL(origin).hostname) } catch { return '' }
+        try {
+          return normalizeHostname(new URL(origin).hostname)
+        } catch {
+          return ''
+        }
       }),
     ],
     allowedOrigins,
@@ -358,7 +453,7 @@ export async function oidcLoginStrategy(
     if (captchaRouteHit) return true
     const frameUrls = p.frames?.().map(f => f.url()) ?? []
     if (frameUrls.some(u => CAPTCHA_PATTERN.test(u))) return true
-    const dom = await p.evaluate(() => {
+    const dom = (await p.evaluate(() => {
       const selectors = [
         'iframe[src*="challenges.cloudflare.com"]',
         'iframe[src*="turnstile"]',
@@ -373,16 +468,27 @@ export async function oidcLoginStrategy(
       ]
       if (selectors.some(selector => document.querySelector(selector))) return { captcha: true }
       const text = (document.body?.innerText || '').slice(0, 4000)
-      return { captcha: /verify you are human|complete the captcha|cloudflare security check/i.test(text) }
-    }) as unknown as { captcha?: boolean } | boolean
+      return {
+        captcha: /verify you are human|complete the captcha|cloudflare security check/i.test(text),
+      }
+    })) as unknown as { captcha?: boolean } | boolean
     if (typeof dom === 'boolean') return dom
     return Boolean(dom && typeof dom === 'object' && dom.captcha)
   }
   const otpVisible = async (p: PlaywrightFormPage): Promise<boolean> =>
-    await p.locator('input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="totp" i], input[name*="verification" i], input[id*="otp" i]').first().count() > 0
+    (await p
+      .locator(
+        'input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="totp" i], input[name*="verification" i], input[id*="otp" i]',
+      )
+      .first()
+      .count()) > 0
   const submit = async (p: PlaywrightFormPage, fallbackSelector: string): Promise<void> => {
-    const btn = p.locator('button[type="submit"], input[type="submit"], button:has-text("Sign in"), button:has-text("Log in"), button:has-text("Continue"), button:has-text("Verify"), button:has-text("Next")').first()
-    if (await btn.count() > 0) await btn.click({ timeout: 5_000 })
+    const btn = p
+      .locator(
+        'button[type="submit"], input[type="submit"], button:has-text("Sign in"), button:has-text("Log in"), button:has-text("Continue"), button:has-text("Verify"), button:has-text("Next")',
+      )
+      .first()
+    if ((await btn.count()) > 0) await btn.click({ timeout: 5_000 })
     else await p.locator(fallbackSelector).first().press?.('Enter', { timeout: 5_000 })
   }
 
@@ -403,7 +509,9 @@ export async function oidcLoginStrategy(
     await installFormContextEgressGuards(deps, context, allowedOrigins, scopeForSubresources)
     await context.route('**/*', async route => {
       const reqUrl = route.request().url()
-      const bearer = observeWireBearer(wireBearers, reqUrl, route.request().headers?.(), origin => isOriginInScope(origin, persona.originAllowlist))
+      const bearer = observeWireBearer(wireBearers, reqUrl, route.request().headers?.(), origin =>
+        isOriginInScope(origin, persona.originAllowlist),
+      )
       if (bearer) interceptedBearer.add(bearer)
       if (CAPTCHA_PATTERN.test(reqUrl)) {
         captchaRouteHit = true
@@ -411,13 +519,20 @@ export async function oidcLoginStrategy(
         return
       }
       let parsed: URL
-      try { parsed = new URL(reqUrl) } catch {
+      try {
+        parsed = new URL(reqUrl)
+      } catch {
         await route.abort('blockedbyclient')
         return
       }
       if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-        if (parsed.protocol === 'about:' || parsed.protocol === 'data:' || parsed.protocol === 'blob:') {
-          if (route.fulfill) await route.fulfill({ status: 200, contentType: 'text/plain', body: '' })
+        if (
+          parsed.protocol === 'about:' ||
+          parsed.protocol === 'data:' ||
+          parsed.protocol === 'blob:'
+        ) {
+          if (route.fulfill)
+            await route.fulfill({ status: 200, contentType: 'text/plain', body: '' })
           else await route.abort('blockedbyclient')
         } else {
           await route.abort('blockedbyclient')
@@ -430,7 +545,8 @@ export async function oidcLoginStrategy(
         const resourceType = route.request().resourceType?.() ?? 'document'
         const isReadOnly = method === 'GET' || method === 'HEAD'
         const exactAllowed = allowedOrigins.has(origin)
-        const inScopeSubresource = isReadOnly && resourceType !== 'document' && isOriginInScope(origin, scopeForSubresources)
+        const inScopeSubresource =
+          isReadOnly && resourceType !== 'document' && isOriginInScope(origin, scopeForSubresources)
         if (parsed.protocol === 'http:' && !exactAllowed) {
           await route.abort('blockedbyclient')
           return
@@ -465,25 +581,27 @@ export async function oidcLoginStrategy(
       throw new PersonaAuthError('CAPTCHA_DETECTED', captchaAbortMessage(validatedLoginUrl))
     }
 
-    const ssoSelector = '[data-kovo-sso], a[href*="authorize?client_id"], a[href*="/oauth2/"], a[href*="/oidc/"], button:has-text("Single sign-on"), button:has-text("SSO"), button:has-text("Sign in with"), button:has-text("Continue with")'
+    const ssoSelector =
+      '[data-kovo-sso], a[href*="authorize?client_id"], a[href*="/oauth2/"], a[href*="/oidc/"], button:has-text("Single sign-on"), button:has-text("SSO"), button:has-text("Sign in with"), button:has-text("Continue with")'
     const ssoButton = page.locator(ssoSelector).first()
-    if (await ssoButton.count() > 0) {
+    if ((await ssoButton.count()) > 0) {
       await ssoButton.click({ timeout: 5_000 })
       await page.waitForLoadState?.('domcontentloaded', { timeout: 5_000 }).catch(() => undefined)
       await page.waitForTimeout(600)
     }
 
-    const emailSelector = 'input[type="email"], input[name="identifier"], input[name*="email" i], input[name*="user" i], input[autocomplete="email"], input[autocomplete="username"]'
+    const emailSelector =
+      'input[type="email"], input[name="identifier"], input[name*="email" i], input[name*="user" i], input[autocomplete="email"], input[autocomplete="username"]'
     const passwordSelector = 'input[type="password"]'
     const emailInput = page.locator(emailSelector).first()
-    if (await emailInput.count() > 0) {
+    if ((await emailInput.count()) > 0) {
       await emailInput.fill(email, { timeout: 5_000 })
       await submit(page, emailSelector)
       await page.waitForTimeout(800)
     }
 
     let passwordInput = page.locator(passwordSelector).first()
-    if (await passwordInput.count() > 0) {
+    if ((await passwordInput.count()) > 0) {
       await passwordInput.fill(password, { timeout: 5_000 })
       await submit(page, passwordSelector)
     }
@@ -494,7 +612,11 @@ export async function oidcLoginStrategy(
       if (!totpSeed) {
         throw new PersonaAuthError('MFA_REQUIRED', deps.mfaAbortMessage(email))
       }
-      const otpInput = page.locator('input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="totp" i], input[name*="verification" i], input[id*="otp" i]').first()
+      const otpInput = page
+        .locator(
+          'input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="totp" i], input[name*="verification" i], input[id*="otp" i]',
+        )
+        .first()
       await otpInput.fill(generateTotp(totpSeed), { timeout: 5_000 })
       await submit(page, 'input[autocomplete="one-time-code"], input[name*="otp" i]')
       await page.waitForTimeout(800)
@@ -511,8 +633,14 @@ export async function oidcLoginStrategy(
       throw new PersonaAuthError('MFA_REQUIRED', deps.mfaAbortMessage(email))
     }
     const finalUrl = page.url()
-    if (new URL(finalUrl).origin === loginTarget.url.origin && await page.locator(passwordSelector).first().count() > 0) {
-      throw new PersonaAuthError('INVALID_CREDENTIALS', `OIDC login on ${validatedLoginUrl} did not complete.`)
+    if (
+      new URL(finalUrl).origin === loginTarget.url.origin &&
+      (await page.locator(passwordSelector).first().count()) > 0
+    ) {
+      throw new PersonaAuthError(
+        'INVALID_CREDENTIALS',
+        `OIDC login on ${validatedLoginUrl} did not complete.`,
+      )
     }
 
     const rawCookies = await context.cookies([...persona.originAllowlist])
@@ -527,10 +655,16 @@ export async function oidcLoginStrategy(
         ...(cookie.httpOnly ? { httpOnly: true } : {}),
         ...(cookie.secure ? { secure: true } : {}),
         ...(cookie.sameSite ? { sameSite: cookie.sameSite } : {}),
-        ...(typeof cookie.expires === 'number' && cookie.expires > 0 ? { expires: Math.floor(cookie.expires * 1000) } : {}),
+        ...(typeof cookie.expires === 'number' && cookie.expires > 0
+          ? { expires: Math.floor(cookie.expires * 1000) }
+          : {}),
       })
     }
-    const loginBearers = selectLoginWireTruthBearers(targetOrigin, wireBearers, await harvestStorageTokenCandidates(page))
+    const loginBearers = selectLoginWireTruthBearers(
+      targetOrigin,
+      wireBearers,
+      await harvestStorageTokenCandidates(page),
+    )
     const { storageTokens, primary: bearerToken } = loginBearers
     const headersByOrigin = new Map<string, Record<string, string>>()
     if (ext.headers && typeof ext.headers === 'object') {
@@ -541,7 +675,10 @@ export async function oidcLoginStrategy(
     const storageByOrigin = await captureStorageSnapshot(page, persona.originAllowlist)
 
     if (!cookieRecords.length && !bearerToken) {
-      throw new PersonaAuthError('INVALID_CREDENTIALS', `OIDC login on ${validatedLoginUrl} produced no session cookies or Bearer JWT for allowlisted origins.`)
+      throw new PersonaAuthError(
+        'INVALID_CREDENTIALS',
+        `OIDC login on ${validatedLoginUrl} produced no session cookies or Bearer JWT for allowlisted origins.`,
+      )
     }
 
     let session: MintedPersonaSession
@@ -555,10 +692,26 @@ export async function oidcLoginStrategy(
         scrubTokens: [bearerToken, ...storageTokens, ...interceptedBearer],
       }
     } else {
-      bindWireTruthBearers(headersByOrigin, loginBearers.byOrigin, origin => isOriginInScope(origin, persona.originAllowlist))
-      const imported = buildImportedBundle({ cookies: cookieRecords, headersByOrigin, storageByOrigin, allowlist: persona.originAllowlist, fallbackOrigin: loginTarget.url.origin })
+      bindWireTruthBearers(headersByOrigin, loginBearers.byOrigin, origin =>
+        isOriginInScope(origin, persona.originAllowlist),
+      )
+      const imported = buildImportedBundle({
+        cookies: cookieRecords,
+        headersByOrigin,
+        storageByOrigin,
+        allowlist: persona.originAllowlist,
+        fallbackOrigin: loginTarget.url.origin,
+      })
       session = { ...imported.session, adapterUsed: 'form' }
-      if (bearerToken) session.scrubTokens = [...new Set([...(session.scrubTokens ?? []), bearerToken, ...storageTokens, ...interceptedBearer])]
+      if (bearerToken)
+        session.scrubTokens = [
+          ...new Set([
+            ...(session.scrubTokens ?? []),
+            bearerToken,
+            ...storageTokens,
+            ...interceptedBearer,
+          ]),
+        ]
     }
     deps.finishSession(persona.sessionPath, session, persist)
     const claims = session.headerType === 'bearer' ? decodeJwtPayload(session.value) : null

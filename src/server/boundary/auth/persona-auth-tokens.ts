@@ -11,14 +11,18 @@ import { createHmac } from 'node:crypto'
 import { extractSetCookies } from './persona-auth-cookies.ts'
 import { redact } from '../../redact.ts'
 
-export const CAPTCHA_PATTERN = /challenges\.cloudflare\.com|cf-turnstile|turnstile|captcha_invalid|captcha_missing|captcha_failed|captcha_required|recaptcha|hcaptcha|arkoselabs|funcaptcha|bot_detected|anti[_-]?bot|verify you are human|complete the captcha/i
-const MFA_PATTERN = /needs_second_factor|second_factor|mfa_required|two_factor|totp_required|multi[- ]?factor/i
+export const CAPTCHA_PATTERN =
+  /challenges\.cloudflare\.com|cf-turnstile|turnstile|captcha_invalid|captcha_missing|captcha_failed|captcha_required|recaptcha|hcaptcha|arkoselabs|funcaptcha|bot_detected|anti[_-]?bot|verify you are human|complete the captcha/i
+const MFA_PATTERN =
+  /needs_second_factor|second_factor|mfa_required|two_factor|totp_required|multi[- ]?factor/i
 
 export function captchaAbortMessage(target: string): string {
   return `Authentication aborted: CAPTCHA / Cloudflare Turnstile challenge detected on ${target}. Kovo never bypasses CAPTCHA or anti-bot challenges — use a Session Cookie / Bearer persona or disable CAPTCHA for dedicated test accounts.`
 }
 
-export function decodeJwtPayload(jwt: string): { exp?: number; iat?: number; sub?: string; sid?: string } | null {
+export function decodeJwtPayload(
+  jwt: string,
+): { exp?: number; iat?: number; sub?: string; sid?: string } | null {
   try {
     const parts = jwt.split('.')
     if (parts.length < 2) return null
@@ -43,7 +47,10 @@ export function decodeClerkPublishableKey(key: string): string | null {
   try {
     const raw = match[1].replace(/-/g, '+').replace(/_/g, '/')
     const pad = raw.length % 4 === 0 ? '' : '='.repeat(4 - (raw.length % 4))
-    const host = Buffer.from(raw + pad, 'base64').toString('utf8').replace(/\$+$/, '').trim()
+    const host = Buffer.from(raw + pad, 'base64')
+      .toString('utf8')
+      .replace(/\$+$/, '')
+      .trim()
     if (!host || !/^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$/i.test(host)) return null
     return `https://${host.toLowerCase()}`
   } catch {
@@ -52,7 +59,10 @@ export function decodeClerkPublishableKey(key: string): string | null {
 }
 
 export function getJsonPath(obj: unknown, path: string): string | null {
-  const parts = path.split('.').map(s => s.trim()).filter(Boolean)
+  const parts = path
+    .split('.')
+    .map(s => s.trim())
+    .filter(Boolean)
   let cur: unknown = obj
   for (const part of parts) {
     if (!cur || typeof cur !== 'object' || !(part in (cur as Record<string, unknown>))) {
@@ -70,10 +80,16 @@ export function sanitizeErrorText(text: string, secrets: readonly string[]): str
   return redact(text, named).slice(0, 320)
 }
 
-const BENIGN_MFA_SCHEMA_FIELD_RE = /"[a-z0-9_]*(?:second_factor|two_factor|mfa)[a-z0-9_]*"\s*:\s*(?:false|null|\[\s*\])/gi
+const BENIGN_MFA_SCHEMA_FIELD_RE =
+  /"[a-z0-9_]*(?:second_factor|two_factor|mfa)[a-z0-9_]*"\s*:\s*(?:false|null|\[\s*\])/gi
 
 /** `mfaAbortMessage` renders the operator-facing MFA copy owned by the `persona-auth.ts` facade. */
-export function checkResponseForCaptchaOrMfa(text: string, target: string, email: string, mfaAbortMessage: (email: string) => string): void {
+export function checkResponseForCaptchaOrMfa(
+  text: string,
+  target: string,
+  email: string,
+  mfaAbortMessage: (email: string) => string,
+): void {
   if (CAPTCHA_PATTERN.test(text)) {
     throw new PersonaAuthError('CAPTCHA_DETECTED', captchaAbortMessage(target))
   }
@@ -86,7 +102,10 @@ export function checkResponseForCaptchaOrMfa(text: string, target: string, email
 const JWT_SHAPE = /^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*$/
 
 /** RFC 6238 TOTP over HMAC-SHA1 (6 digits / 30 s by default). */
-export function generateTotp(seed: string, options: { digits?: number; period?: number; atMs?: number } = {}): string {
+export function generateTotp(
+  seed: string,
+  options: { digits?: number; period?: number; atMs?: number } = {},
+): string {
   const normalized = normalizeTotpSeed(seed)
   if (!normalized) throw new PersonaAuthError('AUTH_FAILED', 'TOTP seed is not valid base32.')
   const digits = options.digits ?? 6
@@ -97,7 +116,8 @@ export function generateTotp(seed: string, options: { digits?: number; period?: 
   message.writeUInt32BE(counter >>> 0, 4)
   const digest = createHmac('sha1', normalized).update(message).digest()
   const offset = digest[digest.length - 1] & 0x0f
-  const binary = ((digest[offset] & 0x7f) << 24) |
+  const binary =
+    ((digest[offset] & 0x7f) << 24) |
     ((digest[offset + 1] & 0xff) << 16) |
     ((digest[offset + 2] & 0xff) << 8) |
     (digest[offset + 3] & 0xff)
@@ -135,7 +155,9 @@ export function normalizeTotpSeed(seed: string): Buffer | null {
 }
 
 function isJwtLike(value: string): boolean {
-  return value.length > 40 && value.length < 8192 && JWT_SHAPE.test(value) && value.startsWith('eyJ')
+  return (
+    value.length > 40 && value.length < 8192 && JWT_SHAPE.test(value) && value.startsWith('eyJ')
+  )
 }
 
 export function extractBearerToken(headerValue: string | undefined): string | null {
@@ -163,7 +185,7 @@ export function decodeJwtPayloadObject(jwt: string): Record<string, unknown> | n
     const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4))
     const parsed = JSON.parse(Buffer.from(b64 + pad, 'base64').toString('utf8')) as unknown
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? parsed as Record<string, unknown>
+      ? (parsed as Record<string, unknown>)
       : null
   } catch {
     return null
@@ -181,28 +203,36 @@ export function isJwtTokenCharCode(code: number): boolean {
   )
 }
 
-export function createClerkTokenMinter(deps: PersonaAuthStrategyDeps, params: {
-  persona: ResolvedPersona
-  fapiOrigin: string
-  targetOrigin: string
-  clerkAllowlist: readonly string[]
-  sessionId: string
-  initialClientCookie: string
-  authHeaderToken?: string
-  email: string
-  extraSecrets?: readonly string[]
-  tenantId?: string | null
-  persist?: boolean
-}): {
-  mintFreshToken: (signal?: AbortSignal) => Promise<{ jwt: string; expiresAt: number; session: MintedPersonaSession }>
+export function createClerkTokenMinter(
+  deps: PersonaAuthStrategyDeps,
+  params: {
+    persona: ResolvedPersona
+    fapiOrigin: string
+    targetOrigin: string
+    clerkAllowlist: readonly string[]
+    sessionId: string
+    initialClientCookie: string
+    authHeaderToken?: string
+    email: string
+    extraSecrets?: readonly string[]
+    tenantId?: string | null
+    persist?: boolean
+  },
+): {
+  mintFreshToken: (
+    signal?: AbortSignal,
+  ) => Promise<{ jwt: string; expiresAt: number; session: MintedPersonaSession }>
   getClientCookie: () => string
 } {
   let clientCookie = params.initialClientCookie
   let jwt = ''
-  let inFlight: Promise<{ jwt: string; expiresAt: number; session: MintedPersonaSession }> | null = null
+  let inFlight: Promise<{ jwt: string; expiresAt: number; session: MintedPersonaSession }> | null =
+    null
   const extraSecrets = (params.extraSecrets ?? []).filter(Boolean)
 
-  const mintFreshToken = (refreshSignal?: AbortSignal): Promise<{ jwt: string; expiresAt: number; session: MintedPersonaSession }> => {
+  const mintFreshToken = (
+    refreshSignal?: AbortSignal,
+  ): Promise<{ jwt: string; expiresAt: number; session: MintedPersonaSession }> => {
     deps.killSwitch.assertAllowed(params.tenantId ?? null)
     if (refreshSignal?.aborted) {
       return Promise.reject(
@@ -212,10 +242,17 @@ export function createClerkTokenMinter(deps: PersonaAuthStrategyDeps, params: {
       )
     }
     if (inFlight) return inFlight
-    const task = (async (): Promise<{ jwt: string; expiresAt: number; session: MintedPersonaSession }> => {
+    const task = (async (): Promise<{
+      jwt: string
+      expiresAt: number
+      session: MintedPersonaSession
+    }> => {
       try {
         if (!params.sessionId) {
-          throw new PersonaAuthError('AUTH_FAILED', 'Clerk sign-in did not return a session ID for token refresh.')
+          throw new PersonaAuthError(
+            'AUTH_FAILED',
+            'Clerk sign-in did not return a session ID for token refresh.',
+          )
         }
         const tokenHeaders: Record<string, string> = {
           Accept: 'application/json',
@@ -225,7 +262,11 @@ export function createClerkTokenMinter(deps: PersonaAuthStrategyDeps, params: {
         else if (params.authHeaderToken) tokenHeaders.Authorization = params.authHeaderToken
 
         const tokenUrl = `${params.fapiOrigin}/v1/client/sessions/${encodeURIComponent(params.sessionId)}/tokens`
-        const tokenTarget = await deps.assertCredentialTarget(tokenUrl, params.clerkAllowlist, 'Clerk token URL')
+        const tokenTarget = await deps.assertCredentialTarget(
+          tokenUrl,
+          params.clerkAllowlist,
+          'Clerk token URL',
+        )
         const tokRes = await deps.credentialFetch(
           tokenUrl,
           { method: 'POST', headers: tokenHeaders },
@@ -245,12 +286,24 @@ export function createClerkTokenMinter(deps: PersonaAuthStrategyDeps, params: {
           // Non-JSON response checked below
         }
         if (!tokParsed) {
-          checkResponseForCaptchaOrMfa(tokText, params.fapiOrigin, params.email, deps.mfaAbortMessage)
+          checkResponseForCaptchaOrMfa(
+            tokText,
+            params.fapiOrigin,
+            params.email,
+            deps.mfaAbortMessage,
+          )
         }
-        const tokErrors = Array.isArray(tokJson.errors) ? (tokJson.errors as Array<Record<string, unknown>>) : []
+        const tokErrors = Array.isArray(tokJson.errors)
+          ? (tokJson.errors as Array<Record<string, unknown>>)
+          : []
         for (const errObj of tokErrors) {
           const joined = `${String(errObj.code ?? '')} ${String(errObj.message ?? '')} ${String(errObj.long_message ?? '')}`
-          checkResponseForCaptchaOrMfa(joined, params.fapiOrigin, params.email, deps.mfaAbortMessage)
+          checkResponseForCaptchaOrMfa(
+            joined,
+            params.fapiOrigin,
+            params.email,
+            deps.mfaAbortMessage,
+          )
         }
         if (!tokRes.ok) {
           throw new PersonaAuthError(
@@ -259,7 +312,10 @@ export function createClerkTokenMinter(deps: PersonaAuthStrategyDeps, params: {
           )
         }
         if (!tokParsed) {
-          throw new PersonaAuthError('AUTH_FAILED', 'Clerk token refresh returned non-JSON response.')
+          throw new PersonaAuthError(
+            'AUTH_FAILED',
+            'Clerk token refresh returned non-JSON response.',
+          )
         }
         const rotatedCookies = extractSetCookies(tokRes.headers)
         const rotatedClient = rotatedCookies.get('__client')
@@ -268,7 +324,10 @@ export function createClerkTokenMinter(deps: PersonaAuthStrategyDeps, params: {
 
         const freshJwt = typeof tokJson.jwt === 'string' ? tokJson.jwt : ''
         if (!freshJwt) {
-          throw new PersonaAuthError('AUTH_FAILED', 'Clerk token refresh response did not contain a JWT.')
+          throw new PersonaAuthError(
+            'AUTH_FAILED',
+            'Clerk token refresh response did not contain a JWT.',
+          )
         }
         const claims = decodeJwtPayload(freshJwt)
         const iat = claims?.iat ?? Math.floor(Date.now() / 1000)
@@ -282,9 +341,17 @@ export function createClerkTokenMinter(deps: PersonaAuthStrategyDeps, params: {
           params.authHeaderToken ?? '',
           ...extraSecrets,
         ].filter(Boolean)
-        const session = deps.finishSession(params.persona.sessionPath, {
-          headerType: 'cookie', value: cookieHeader, expiresAt, adapterUsed: 'clerk', scrubTokens,
-        }, params.persist !== false)
+        const session = deps.finishSession(
+          params.persona.sessionPath,
+          {
+            headerType: 'cookie',
+            value: cookieHeader,
+            expiresAt,
+            adapterUsed: 'clerk',
+            scrubTokens,
+          },
+          params.persist !== false,
+        )
         jwt = freshJwt
         return { jwt: freshJwt, expiresAt, session }
       } finally {

@@ -5,11 +5,19 @@
  * `persona-auth.ts` facade.
  */
 
-import type { BrowserSessionChromiumLaunchOptions, PlaywrightBrowserLike } from './browser-session-auth.ts'
+import type {
+  BrowserSessionChromiumLaunchOptions,
+  PlaywrightBrowserLike,
+} from './browser-session-auth.ts'
 import type { EgressLoopbackProxy } from '../egress/gateway.ts'
 import type { GlobalKillSwitch } from '../../kill-switch.ts'
 import type { IsolatedPersonaTarget } from '../../broker-session-isolation.ts'
-import type { MintedPersonaSession, PersonaCookieRecord, PersonaStorageSnapshot, ResolvedPersona } from '../custody/vault.ts'
+import type {
+  MintedPersonaSession,
+  PersonaCookieRecord,
+  PersonaStorageSnapshot,
+  ResolvedPersona,
+} from '../custody/vault.ts'
 import type { PersonaLoginAdapter } from '../../../domain.ts'
 import type { ScopePolicy } from '../../core/scope/policy.ts'
 
@@ -64,9 +72,15 @@ interface PlaywrightFormLocator {
 }
 
 export interface PlaywrightFormPage {
-  goto(url: string, options?: { waitUntil?: 'load' | 'domcontentloaded' | 'networkidle'; timeout?: number }): Promise<unknown>
+  goto(
+    url: string,
+    options?: { waitUntil?: 'load' | 'domcontentloaded' | 'networkidle'; timeout?: number },
+  ): Promise<unknown>
   waitForTimeout(ms: number): Promise<void>
-  waitForLoadState?(state: 'load' | 'domcontentloaded' | 'networkidle', options?: { timeout?: number }): Promise<void>
+  waitForLoadState?(
+    state: 'load' | 'domcontentloaded' | 'networkidle',
+    options?: { timeout?: number },
+  ): Promise<void>
   url(): string
   locator(selector: string): PlaywrightFormLocator
   frames?(): Array<{ url(): string }>
@@ -89,11 +103,14 @@ interface PlaywrightFormRoute {
 export interface PlaywrightFormContext {
   route(url: string, handler: (route: PlaywrightFormRoute) => Promise<void> | void): Promise<void>
   addInitScript?(script: string | (() => void)): Promise<void>
-  routeWebSocket?(url: string, handler: (ws: {
-    url(): string
-    close(options?: { code?: number; reason?: string }): Promise<void> | void
-    connectToServer?(): Promise<void> | void
-  }) => Promise<void> | void): Promise<void>
+  routeWebSocket?(
+    url: string,
+    handler: (ws: {
+      url(): string
+      close(options?: { code?: number; reason?: string }): Promise<void> | void
+      connectToServer?(): Promise<void> | void
+    }) => Promise<void> | void,
+  ): Promise<void>
   newPage(): Promise<PlaywrightFormPage>
   cookies(urls?: string | string[]): Promise<PlaywrightFormCookie[]>
   close(): Promise<void>
@@ -187,7 +204,10 @@ export interface PersonaSessionClone {
   /** Rotate this clone's cookie jar only (a logout/token-swap probe never touches siblings). */
   applySetCookie(origin: string, setCookieLines: readonly string[]): void
   /** Report a 401/403/login-redirect expiry from this clone; deduped across siblings into one upstream refresh. */
-  reportUnauthorized(observedGeneration?: number, options?: PersonaSessionRefreshOptions): Promise<PersonaSessionRefreshOutcome>
+  reportUnauthorized(
+    observedGeneration?: number,
+    options?: PersonaSessionRefreshOptions,
+  ): Promise<PersonaSessionRefreshOutcome>
   /** Drop this clone's credentials without invalidating the shared session. */
   logout(): void
   dispose(): void
@@ -241,8 +261,12 @@ export interface PersonaAuthStrategyDeps {
   readonly killSwitch: GlobalKillSwitch
   readonly timeoutMs: number
   readonly resolveHost: (hostname: string) => Promise<string[]>
-  readonly launchBrowser: (pinnedHosts?: ReadonlyMap<string, readonly string[]>) => Promise<PlaywrightFormBrowserLike>
-  readonly launchBrowserSession: ((opts: BrowserSessionChromiumLaunchOptions) => Promise<PlaywrightBrowserLike>) | undefined
+  readonly launchBrowser: (
+    pinnedHosts?: ReadonlyMap<string, readonly string[]>,
+  ) => Promise<PlaywrightFormBrowserLike>
+  readonly launchBrowserSession:
+    | ((opts: BrowserSessionChromiumLaunchOptions) => Promise<PlaywrightBrowserLike>)
+    | undefined
   /** Default Clerk session refresh cadence (seconds) when the persona config does not set one. */
   readonly clerkRefreshSec: number
   /** Operator-facing MFA abort copy (owned by the facade beside its remediation guidance). */
@@ -261,8 +285,15 @@ export interface PersonaAuthStrategyDeps {
     timeoutMs?: number,
     tenantId?: string | null,
   ): Promise<Response>
-  finishSession(sessionPath: string | undefined, session: MintedPersonaSession, persist: boolean): MintedPersonaSession
-  browserHostSafety(origin: string, allowlist: readonly string[]): Promise<{ safe: boolean; addresses: string[] }>
+  finishSession(
+    sessionPath: string | undefined,
+    session: MintedPersonaSession,
+    persist: boolean,
+  ): MintedPersonaSession
+  browserHostSafety(
+    origin: string,
+    allowlist: readonly string[],
+  ): Promise<{ safe: boolean; addresses: string[] }>
   createFormLoopbackProxy(params: {
     allowedOrigins: ReadonlySet<string>
     scopeForSubresources: readonly string[]
@@ -283,4 +314,3 @@ export interface PersonaAuthStrategyDeps {
     explicitRunId?: string,
   ): { scopePolicy: ScopePolicy; modifiedPaths: string[] }
 }
-

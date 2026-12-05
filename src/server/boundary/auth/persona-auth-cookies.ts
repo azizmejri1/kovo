@@ -5,7 +5,12 @@
  */
 
 import { bundleSecrets, normalizePersonaBundle } from '../custody/vault.ts'
-import type { MintedPersonaSession, PersonaCookieRecord, PersonaCredentialBundle, PersonaStorageSnapshot } from '../custody/vault.ts'
+import type {
+  MintedPersonaSession,
+  PersonaCookieRecord,
+  PersonaCredentialBundle,
+  PersonaStorageSnapshot,
+} from '../custody/vault.ts'
 import { PersonaAuthError } from './persona-auth-types.ts'
 import type { PlaywrightFormPage } from './persona-auth-types.ts'
 import { normalizeHostname, registrableDomain } from '../../public-suffix.ts'
@@ -72,7 +77,8 @@ export function isOriginInScope(origin: string, allowlist: readonly string[]): b
     for (const entry of allowlist) {
       try {
         const allowed = new URL(entry)
-        if (normalizeHostname(allowed.hostname) === normalizeHostname(parsed.hostname)) exactEntries.push(allowed)
+        if (normalizeHostname(allowed.hostname) === normalizeHostname(parsed.hostname))
+          exactEntries.push(allowed)
       } catch {
         // Ignore malformed entries.
       }
@@ -121,7 +127,8 @@ export function storageStateCookieToRecord(raw: unknown): PersonaCookieRecord | 
   const rec = raw as Record<string, unknown>
   if (typeof rec.name !== 'string' || typeof rec.value !== 'string') return null
   if (typeof rec.domain !== 'string' || !rec.domain) return null
-  const rawExpires = typeof rec.expires === 'number' && Number.isFinite(rec.expires) ? rec.expires : undefined
+  const rawExpires =
+    typeof rec.expires === 'number' && Number.isFinite(rec.expires) ? rec.expires : undefined
   return {
     name: rec.name,
     value: rec.value,
@@ -129,7 +136,9 @@ export function storageStateCookieToRecord(raw: unknown): PersonaCookieRecord | 
     path: typeof rec.path === 'string' && rec.path.startsWith('/') ? rec.path : '/',
     ...(rec.httpOnly === true ? { httpOnly: true } : {}),
     ...(rec.secure === true ? { secure: true } : {}),
-    ...(rec.sameSite === 'Strict' || rec.sameSite === 'Lax' || rec.sameSite === 'None' ? { sameSite: rec.sameSite } : {}),
+    ...(rec.sameSite === 'Strict' || rec.sameSite === 'Lax' || rec.sameSite === 'None'
+      ? { sameSite: rec.sameSite }
+      : {}),
     // Playwright storageState uses seconds; be tolerant of millisecond input.
     ...(rawExpires && rawExpires > 0
       ? { expires: rawExpires < 1e12 ? Math.floor(rawExpires * 1000) : Math.floor(rawExpires) }
@@ -140,7 +149,9 @@ export function storageStateCookieToRecord(raw: unknown): PersonaCookieRecord | 
 function cookieDomainAllowed(domain: string, allowlist: readonly string[]): boolean {
   const host = domain.replace(/^\.+/, '').toLowerCase()
   if (!host) return false
-  return allowedHostnames(allowlist).some(allowed => allowed === host || allowed.endsWith(`.${host}`))
+  return allowedHostnames(allowlist).some(
+    allowed => allowed === host || allowed.endsWith(`.${host}`),
+  )
 }
 
 export function buildImportedBundle(params: {
@@ -152,12 +163,20 @@ export function buildImportedBundle(params: {
   fallbackOrigin?: string
 }): { session: MintedPersonaSession; origins: string[] } {
   const knownOrigins = allowlistOrigins(params.allowlist)
-  const isAllowedOrigin = (origin: string) => knownOrigins.includes(origin) || isOriginInScope(origin, params.allowlist)
+  const isAllowedOrigin = (origin: string) =>
+    knownOrigins.includes(origin) || isOriginInScope(origin, params.allowlist)
   const origins = new Set<string>()
   const attachments: NonNullable<PersonaCredentialBundle['attachments']> = []
 
-  let cookies = params.cookies.filter(cookie => cookieDomainAllowed(cookie.domain, params.allowlist))
-  if (!cookies.length && params.cookies.length && params.fallbackOrigin && isAllowedOrigin(params.fallbackOrigin)) {
+  let cookies = params.cookies.filter(cookie =>
+    cookieDomainAllowed(cookie.domain, params.allowlist),
+  )
+  if (
+    !cookies.length &&
+    params.cookies.length &&
+    params.fallbackOrigin &&
+    isAllowedOrigin(params.fallbackOrigin)
+  ) {
     const fallbackHost = new URL(params.fallbackOrigin).hostname
     cookies = params.cookies.map(cookie => ({ ...cookie, domain: fallbackHost }))
     origins.add(params.fallbackOrigin)
@@ -173,7 +192,8 @@ export function buildImportedBundle(params: {
     // Derive origins from cookie domains + allowlist so a cookie-only import still scopes.
     for (const origin of knownOrigins) {
       const host = new URL(origin).hostname
-      if (cookies.some(cookie => host === cookie.domain || host.endsWith(`.${cookie.domain}`))) origins.add(origin)
+      if (cookies.some(cookie => host === cookie.domain || host.endsWith(`.${cookie.domain}`)))
+        origins.add(origin)
     }
   }
 
@@ -181,7 +201,8 @@ export function buildImportedBundle(params: {
   for (const origin of knownOrigins) {
     if (origins.has(origin)) continue
     const host = new URL(origin).hostname
-    if (cookies.some(cookie => host === cookie.domain || host.endsWith(`.${cookie.domain}`))) origins.add(origin)
+    if (cookies.some(cookie => host === cookie.domain || host.endsWith(`.${cookie.domain}`)))
+      origins.add(origin)
   }
 
   for (const origin of origins) {
@@ -213,12 +234,17 @@ export function buildImportedBundle(params: {
 
   const hasStorage = storageOrigins.length > 0
   if (!cookies.length && !attachments.some(a => a.headers) && !hasStorage) {
-    throw new PersonaAuthError('AUTH_FAILED', 'Imported session state contains no usable cookies, headers, or storage for the persona allowlist.')
+    throw new PersonaAuthError(
+      'AUTH_FAILED',
+      'Imported session state contains no usable cookies, headers, or storage for the persona allowlist.',
+    )
   }
 
   const orderedOrigins = [...origins]
   const primaryOrigin =
-    (params.fallbackOrigin && origins.has(params.fallbackOrigin) ? params.fallbackOrigin : undefined) ??
+    (params.fallbackOrigin && origins.has(params.fallbackOrigin)
+      ? params.fallbackOrigin
+      : undefined) ??
     knownOrigins.find(origin => origins.has(origin)) ??
     orderedOrigins[0]
   const pickHeadersForTopLevel = (): Record<string, string> | undefined => {
@@ -245,7 +271,8 @@ export function buildImportedBundle(params: {
     .map(cookie => `${cookie.name}=${cookie.value}`)
     .join('; ')
   const primaryStorage = primaryOrigin ? storageByOrigin[primaryOrigin] : undefined
-  const fallbackStorage = primaryStorage ?? (storageOrigins[0] ? storageByOrigin[storageOrigins[0]] : undefined)
+  const fallbackStorage =
+    primaryStorage ?? (storageOrigins[0] ? storageByOrigin[storageOrigins[0]] : undefined)
   const bundle = normalizePersonaBundle({
     cookies,
     ...(hasStorage
@@ -294,7 +321,7 @@ export async function captureStorageSnapshot(
   }
   if (!origin || !isOriginInScope(origin, allowlist)) return out
   try {
-    const captured = await page.evaluate(() => {
+    const captured = (await page.evaluate(() => {
       const read = (store: Storage) => {
         const values: Record<string, string> = {}
         for (let i = 0; i < store.length && i < 128; i += 1) {
@@ -303,17 +330,31 @@ export async function captureStorageSnapshot(
         }
         return values
       }
-      const local = (() => { try { return read(window.localStorage) } catch { return {} } })()
-      const session = (() => { try { return read(window.sessionStorage) } catch { return {} } })()
+      const local = (() => {
+        try {
+          return read(window.localStorage)
+        } catch {
+          return {}
+        }
+      })()
+      const session = (() => {
+        try {
+          return read(window.sessionStorage)
+        } catch {
+          return {}
+        }
+      })()
       return { localStorage: local, sessionStorage: session }
-    }) as { localStorage?: unknown; sessionStorage?: unknown } | null
+    })) as { localStorage?: unknown; sessionStorage?: unknown } | null
     if (!captured || typeof captured !== 'object') return out
-    const local = captured.localStorage && typeof captured.localStorage === 'object'
-      ? captured.localStorage as Record<string, string>
-      : {}
-    const session = captured.sessionStorage && typeof captured.sessionStorage === 'object'
-      ? captured.sessionStorage as Record<string, string>
-      : {}
+    const local =
+      captured.localStorage && typeof captured.localStorage === 'object'
+        ? (captured.localStorage as Record<string, string>)
+        : {}
+    const session =
+      captured.sessionStorage && typeof captured.sessionStorage === 'object'
+        ? (captured.sessionStorage as Record<string, string>)
+        : {}
     if (Object.keys(local).length || Object.keys(session).length) {
       out.set(origin, {
         ...(Object.keys(local).length ? { localStorage: local } : {}),

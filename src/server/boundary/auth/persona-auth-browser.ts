@@ -15,9 +15,24 @@ import type {
   PlaywrightFormPage,
 } from './persona-auth-types.ts'
 import { BrowserRefreshAbortedError, isBrowserRefreshAbortedError } from './refresh-abort.ts'
-import { extractScrubbableCookieMapNeedles, isPersonaRevoked, personaRevocationEpoch, readBrowserSessionCredentialFile, revokePersona } from '../custody/vault.ts'
-import type { BrowserSessionLoginConfig, MintedPersonaSession, PersonaCookieRecord, ResolvedPersona } from '../custody/vault.ts'
-import { BrowserSessionRefreshBlockedError, isVerifyPathModifiedByRun, refreshBrowserSession } from './browser-session-auth.ts'
+import {
+  extractScrubbableCookieMapNeedles,
+  isPersonaRevoked,
+  personaRevocationEpoch,
+  readBrowserSessionCredentialFile,
+  revokePersona,
+} from '../custody/vault.ts'
+import type {
+  BrowserSessionLoginConfig,
+  MintedPersonaSession,
+  PersonaCookieRecord,
+  ResolvedPersona,
+} from '../custody/vault.ts'
+import {
+  BrowserSessionRefreshBlockedError,
+  isVerifyPathModifiedByRun,
+  refreshBrowserSession,
+} from './browser-session-auth.ts'
 import { CAPTCHA_PATTERN, captchaAbortMessage, decodeJwtPayload } from './persona-auth-tokens.ts'
 import {
   buildChromiumLaunchArgs,
@@ -26,14 +41,30 @@ import {
   launchPlaywrightChromium,
   newHardenedBrowserContext,
 } from '../browser/launch.ts'
-import type { ChromiumPlaywrightLauncher, PlaywrightChromiumLaunchOptions } from '../browser/launch.ts'
+import type {
+  ChromiumPlaywrightLauncher,
+  PlaywrightChromiumLaunchOptions,
+} from '../browser/launch.ts'
 import { classifyDetailedAddress, isLoopbackLiteral } from '../egress/gateway.ts'
 import type { EgressLoopbackProxy } from '../egress/gateway.ts'
 import { KillSwitchTrippedError } from '../../kill-switch.ts'
 import { isLocalLabEnvEnabled } from '../../../domain.ts'
 import type { PersonaLoginConfig } from '../../../domain.ts'
-import { SessionLivenessError, bindWireTruthBearers, harvestStorageTokenCandidates, observeWireBearer, selectLoginWireTruthBearers } from './session-liveness.ts'
-import { allowedHostnames, allowlistOrigins, buildImportedBundle, captureStorageSnapshot, cookiesToHeader, isOriginInScope } from './persona-auth-cookies.ts'
+import {
+  SessionLivenessError,
+  bindWireTruthBearers,
+  harvestStorageTokenCandidates,
+  observeWireBearer,
+  selectLoginWireTruthBearers,
+} from './session-liveness.ts'
+import {
+  allowedHostnames,
+  allowlistOrigins,
+  buildImportedBundle,
+  captureStorageSnapshot,
+  cookiesToHeader,
+  isOriginInScope,
+} from './persona-auth-cookies.ts'
 import { normalizeHostname } from '../../public-suffix.ts'
 import { personaRefreshFlightKey, runPersonaRefreshFlight } from './persona-refresh-flight.ts'
 
@@ -101,23 +132,25 @@ export async function resolveValidatedFormHosts(
     const norm = normalizeHostname(c)
     if (norm) uniqueCandidates.add(norm)
   }
-  await Promise.all([...uniqueCandidates].map(async host => {
-    try {
-      const addresses = await deps.resolveHost(host)
-      if (!addresses.length) return
-      const allowLoopback = allowedLoopbackHosts.has(host)
-      const safe: string[] = []
-      for (const addr of addresses) {
-        const kind = classifyDetailedAddress(addr)
-        if (kind === 'public') safe.push(addr)
-        else if (kind === 'loopback' && allowLoopback) safe.push(addr)
-        else return // Fail closed on any mixed/rebound private/metadata/loopback resolution!
+  await Promise.all(
+    [...uniqueCandidates].map(async host => {
+      try {
+        const addresses = await deps.resolveHost(host)
+        if (!addresses.length) return
+        const allowLoopback = allowedLoopbackHosts.has(host)
+        const safe: string[] = []
+        for (const addr of addresses) {
+          const kind = classifyDetailedAddress(addr)
+          if (kind === 'public') safe.push(addr)
+          else if (kind === 'loopback' && allowLoopback) safe.push(addr)
+          else return // Fail closed on any mixed/rebound private/metadata/loopback resolution!
+        }
+        if (safe.length > 0) pinnedHosts.set(host, safe)
+      } catch {
+        // Unresolvable hosts get no MAP rule and therefore cannot connect.
       }
-      if (safe.length > 0) pinnedHosts.set(host, safe)
-    } catch {
-      // Unresolvable hosts get no MAP rule and therefore cannot connect.
-    }
-  }))
+    }),
+  )
   return pinnedHosts
 }
 
@@ -136,17 +169,28 @@ export async function installFormContextEgressGuards(
   await installBrowserContextEgressGuards(context, {
     blockedReason: 'Blocked by Kovo scope.',
     allowPlaintextWebSocket: url => isLoopbackLiteral(url.hostname),
-    allowWebSocket: async url => allowedOrigins.has(url.origin) && (await deps.browserHostSafety(url.origin, scopeForSubresources)).safe,
+    allowWebSocket: async url =>
+      allowedOrigins.has(url.origin) &&
+      (await deps.browserHostSafety(url.origin, scopeForSubresources)).safe,
   })
 }
 
 export async function formLoginStrategy(
-  deps: PersonaAuthStrategyDeps, persona: ResolvedPersona, config: PersonaLoginConfig, email: string, password: string,
-  targetOrigin: string, signal?: AbortSignal, tenantId?: string | null, persist = true,
+  deps: PersonaAuthStrategyDeps,
+  persona: ResolvedPersona,
+  config: PersonaLoginConfig,
+  email: string,
+  password: string,
+  targetOrigin: string,
+  signal?: AbortSignal,
+  tenantId?: string | null,
+  persist = true,
 ): Promise<AuthenticateResult> {
   deps.killSwitch.assertAllowed(tenantId ?? null)
   if (signal?.aborted) {
-    throw (signal.reason instanceof Error ? signal.reason : new PersonaAuthError('AUTH_FAILED', 'Form login aborted.'))
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : new PersonaAuthError('AUTH_FAILED', 'Form login aborted.')
   }
   const loginUrl = config.loginUrl || `${targetOrigin}/login`
   // Form login types the password into this page: validate it exactly like an API credential
@@ -212,8 +256,10 @@ export async function formLoginStrategy(
       // A CAPTCHA *script tag* is not a challenge: many SPAs bundle reCAPTCHA/Turnstile
       // loaders but never invoke them. Only a rendered widget/iframe or challenge text blocks.
       const text = (document.body?.innerText || '').slice(0, 4000)
-      const captchaText = /verify you are human|complete the captcha|cloudflare security check/i.test(text)
-      const mfaText = /two-factor|2fa code|authenticator app|enter verification code|second factor/i.test(text)
+      const captchaText =
+        /verify you are human|complete the captcha|cloudflare security check/i.test(text)
+      const mfaText =
+        /two-factor|2fa code|authenticator app|enter verification code|second factor/i.test(text)
       return { captcha: captchaText, mfa: mfaText }
     })
     if (domCheck.captcha) {
@@ -244,7 +290,9 @@ export async function formLoginStrategy(
     await installFormContextEgressGuards(deps, context, allowedOrigins, scopeForSubresources)
     await context.route('**/*', async route => {
       const reqUrl = route.request().url()
-      const bearer = observeWireBearer(wireBearers, reqUrl, route.request().headers?.(), origin => isOriginInScope(origin, persona.originAllowlist))
+      const bearer = observeWireBearer(wireBearers, reqUrl, route.request().headers?.(), origin =>
+        isOriginInScope(origin, persona.originAllowlist),
+      )
       if (bearer) interceptedBearer.add(bearer)
       if (CAPTCHA_PATTERN.test(reqUrl)) {
         captchaRouteHit = true
@@ -261,8 +309,13 @@ export async function formLoginStrategy(
       // Non-HTTP(S) schemes are never credential or subresource channels. Inert local
       // schemes are fulfilled empty; `file:` (and anything else) is aborted.
       if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-        if (parsed.protocol === 'about:' || parsed.protocol === 'data:' || parsed.protocol === 'blob:') {
-          if (route.fulfill) await route.fulfill({ status: 200, contentType: 'text/plain', body: '' })
+        if (
+          parsed.protocol === 'about:' ||
+          parsed.protocol === 'data:' ||
+          parsed.protocol === 'blob:'
+        ) {
+          if (route.fulfill)
+            await route.fulfill({ status: 200, contentType: 'text/plain', body: '' })
           else await route.abort('blockedbyclient')
         } else {
           await route.abort('blockedbyclient')
@@ -275,7 +328,8 @@ export async function formLoginStrategy(
         const resourceType = route.request().resourceType?.() ?? 'document'
         const isReadOnly = method === 'GET' || method === 'HEAD'
         const exactAllowed = allowedOrigins.has(origin)
-        const inScopeSubresource = isReadOnly && resourceType !== 'document' && isOriginInScope(origin, scopeForSubresources)
+        const inScopeSubresource =
+          isReadOnly && resourceType !== 'document' && isOriginInScope(origin, scopeForSubresources)
         // Plaintext HTTP is only reachable for an exact allowlisted origin (loopback lab).
         if (parsed.protocol === 'http:' && !exactAllowed) {
           await route.abort('blockedbyclient')
@@ -312,21 +366,26 @@ export async function formLoginStrategy(
     // Strict Invariant #2: Check for CAPTCHA/Turnstile/MFA BEFORE interacting!
     await assertNoCaptchaInPage(page)
 
-    const emailSelector = 'input[type="email"], input[name*="email" i], input[name="identifier"], input[name*="user" i], input[autocomplete="email"], input[autocomplete="username"]'
+    const emailSelector =
+      'input[type="email"], input[name*="email" i], input[name="identifier"], input[name*="user" i], input[autocomplete="email"], input[autocomplete="username"]'
     const passwordSelector = 'input[type="password"]'
-    const submitSelector = 'button[type="submit"], input[type="submit"], button:has-text("Sign in"), button:has-text("Log in"), button:has-text("Continue")'
+    const submitSelector =
+      'button[type="submit"], input[type="submit"], button:has-text("Sign in"), button:has-text("Log in"), button:has-text("Continue")'
 
     const emailInput = page.locator(emailSelector).first()
-    if (await emailInput.count() === 0) {
-      throw new PersonaAuthError('AUTH_FAILED', `Could not locate an email/username input on ${validatedLoginUrl}.`)
+    if ((await emailInput.count()) === 0) {
+      throw new PersonaAuthError(
+        'AUTH_FAILED',
+        `Could not locate an email/username input on ${validatedLoginUrl}.`,
+      )
     }
     await emailInput.fill(email, { timeout: 5_000 })
 
     let passwordInput = page.locator(passwordSelector).first()
-    if (await passwordInput.count() === 0) {
+    if ((await passwordInput.count()) === 0) {
       // Two-step login form: submit identifier first, then check CAPTCHA again before entering password
       const nextBtn = page.locator(submitSelector).first()
-      if (await nextBtn.count() > 0) {
+      if ((await nextBtn.count()) > 0) {
         await nextBtn.click({ timeout: 5_000 })
       } else {
         await emailInput.press?.('Enter', { timeout: 5_000 })
@@ -334,15 +393,18 @@ export async function formLoginStrategy(
       await page.waitForTimeout(800)
       await assertNoCaptchaInPage(page)
       passwordInput = page.locator(passwordSelector).first()
-      if (await passwordInput.count() === 0) {
-        throw new PersonaAuthError('AUTH_FAILED', `Could not locate a password input after submitting email on ${validatedLoginUrl}.`)
+      if ((await passwordInput.count()) === 0) {
+        throw new PersonaAuthError(
+          'AUTH_FAILED',
+          `Could not locate a password input after submitting email on ${validatedLoginUrl}.`,
+        )
       }
     }
 
     await passwordInput.fill(password, { timeout: 5_000 })
 
     const submitBtn = page.locator(submitSelector).first()
-    if (await submitBtn.count() > 0) {
+    if ((await submitBtn.count()) > 0) {
       await submitBtn.click({ timeout: 5_000 })
     } else {
       await passwordInput.press?.('Enter', { timeout: 5_000 })
@@ -366,17 +428,26 @@ export async function formLoginStrategy(
         ...(c.httpOnly ? { httpOnly: true } : {}),
         ...(c.secure ? { secure: true } : {}),
         ...(c.sameSite ? { sameSite: c.sameSite } : {}),
-        ...(typeof c.expires === 'number' && c.expires > 0 ? { expires: Math.floor(c.expires * 1000) } : {}),
+        ...(typeof c.expires === 'number' && c.expires > 0
+          ? { expires: Math.floor(c.expires * 1000) }
+          : {}),
       })
     }
 
     // Wire-truth bearers (intercepted XHR Authorization, opaque or JWT) beat storage tokens (access > id_token).
-    const loginBearers = selectLoginWireTruthBearers(targetOrigin, wireBearers, await harvestStorageTokenCandidates(page))
+    const loginBearers = selectLoginWireTruthBearers(
+      targetOrigin,
+      wireBearers,
+      await harvestStorageTokenCandidates(page),
+    )
     const harvested = [...loginBearers.storageTokens, ...interceptedBearer]
     const bearerToken = loginBearers.primary
 
     if (cookieMap.size === 0 && !bearerToken) {
-      throw new PersonaAuthError('INVALID_CREDENTIALS', `Form login on ${validatedLoginUrl} produced no session cookies or Bearer JWT for allowlisted origins.`)
+      throw new PersonaAuthError(
+        'INVALID_CREDENTIALS',
+        `Form login on ${validatedLoginUrl} produced no session cookies or Bearer JWT for allowlisted origins.`,
+      )
     }
 
     if (cookieMap.size === 0 && bearerToken) {
@@ -405,7 +476,9 @@ export async function formLoginStrategy(
     // the browser session (the legacy Cookie value is kept for single-header consumers).
     const imported = buildImportedBundle({
       cookies: cookieRecords,
-      headersByOrigin: bindWireTruthBearers(new Map(), loginBearers.byOrigin, origin => isOriginInScope(origin, persona.originAllowlist)),
+      headersByOrigin: bindWireTruthBearers(new Map(), loginBearers.byOrigin, origin =>
+        isOriginInScope(origin, persona.originAllowlist),
+      ),
       storageByOrigin: await captureStorageSnapshot(page, persona.originAllowlist),
       allowlist: persona.originAllowlist,
       fallbackOrigin: (() => {
@@ -464,7 +537,11 @@ export async function browserSessionLoginStrategy(
   const effectiveTenantId = tenantId !== undefined ? tenantId : (project.tenantId ?? null)
   const allowLocalLab = project.environment === 'local-lab' && isLocalLabEnvEnabled()
   const verifyPath = (() => {
-    if (typeof config.verifyPath === 'string' && config.verifyPath.startsWith('/') && !config.verifyPath.startsWith('//')) {
+    if (
+      typeof config.verifyPath === 'string' &&
+      config.verifyPath.startsWith('/') &&
+      !config.verifyPath.startsWith('//')
+    ) {
       return config.verifyPath
     }
     if (config.loginUrl) {
@@ -481,7 +558,13 @@ export async function browserSessionLoginStrategy(
   })()
 
   const approvedIdpOrigins = Array.isArray(config.idpOrigins)
-    ? [...new Set(config.idpOrigins.filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0))]
+    ? [
+        ...new Set(
+          config.idpOrigins.filter(
+            (entry): entry is string => typeof entry === 'string' && entry.trim().length > 0,
+          ),
+        ),
+      ]
     : undefined
 
   const flightKey = personaRefreshFlightKey('browser_session', persona)
@@ -489,62 +572,82 @@ export async function browserSessionLoginStrategy(
   const runRefreshOnce = (innerSignal?: AbortSignal) => {
     deps.killSwitch.assertAllowed(effectiveTenantId)
     if (innerSignal?.aborted) {
-      return Promise.reject(innerSignal.reason instanceof Error ? innerSignal.reason : new BrowserRefreshAbortedError('Browser session refresh aborted.', { cause: innerSignal.reason }))
+      return Promise.reject(
+        innerSignal.reason instanceof Error
+          ? innerSignal.reason
+          : new BrowserRefreshAbortedError('Browser session refresh aborted.', {
+              cause: innerSignal.reason,
+            }),
+      )
     }
     // Process-wide per-persona single-flight: an isolation mint and a run refresher never replay
     // the same stored storageState (rotating refresh cookies) concurrently.
-    return runPersonaRefreshFlight(flightKey, async () => {
-      const ksBound = deps.killSwitch.bindSignal(innerSignal ?? new AbortController().signal, effectiveTenantId)
-      try {
-        const { bundle } = readBrowserSessionCredentialFile(persona.secretPath!)
-        const { scopePolicy, modifiedPaths } = deps.resolveBrowserRefresherHostInputs(
-          storage,
-          projectId,
-          persona,
-          approvedIdpOrigins,
-          runId,
+    return runPersonaRefreshFlight(
+      flightKey,
+      async () => {
+        const ksBound = deps.killSwitch.bindSignal(
+          innerSignal ?? new AbortController().signal,
+          effectiveTenantId,
         )
-        const verifyPathModifiedByRun = isVerifyPathModifiedByRun(verifyPath, targetOrigin, modifiedPaths)
-        const revocationEpoch = personaRevocationEpoch(revocationRunKey, persona.id)
-        const refreshed = await refreshBrowserSession({
-          storageState: bundle.storageState,
-          targetOrigin,
-          originAllowlist: persona.originAllowlist,
-          ...(approvedIdpOrigins && approvedIdpOrigins.length > 0 ? { idpOrigins: approvedIdpOrigins } : {}),
-          scopePolicy,
-          requireScopePolicy: true,
-          modifiedPaths,
-          verifyPathModifiedByRun,
-          verifyPath,
-          allowLocalLab,
-          priorObservedHeaders: bundle.observedHeaders,
-          priorObservedHeadersByOrigin: bundle.observedHeadersByOrigin,
-          ...(persist ? { persistBundlePath: persona.secretPath! } : {}),
-          isRevoked: () => isPersonaRevoked(revocationRunKey, persona.id, revocationEpoch),
-          signal: ksBound.signal,
-          ...(deps.launchBrowserSession ? { launchBrowser: deps.launchBrowserSession } : {}),
-          resolveHost: deps.resolveHost,
-        })
-        deps.finishSession(persona.sessionPath, refreshed.session, persist)
-        return refreshed
-      } catch (err) {
-        if (err instanceof KillSwitchTrippedError) throw err
-        if (err instanceof BrowserSessionRefreshBlockedError) throw err
-        // Proven-dead session: bump the vault epoch so concurrent holders fail closed; typed verdict is never relabelled.
-        if (err instanceof SessionLivenessError) {
-          if (err.verdict.status === 'dead') revokePersona(revocationRunKey, persona.id)
-          throw err
+        try {
+          const { bundle } = readBrowserSessionCredentialFile(persona.secretPath!)
+          const { scopePolicy, modifiedPaths } = deps.resolveBrowserRefresherHostInputs(
+            storage,
+            projectId,
+            persona,
+            approvedIdpOrigins,
+            runId,
+          )
+          const verifyPathModifiedByRun = isVerifyPathModifiedByRun(
+            verifyPath,
+            targetOrigin,
+            modifiedPaths,
+          )
+          const revocationEpoch = personaRevocationEpoch(revocationRunKey, persona.id)
+          const refreshed = await refreshBrowserSession({
+            storageState: bundle.storageState,
+            targetOrigin,
+            originAllowlist: persona.originAllowlist,
+            ...(approvedIdpOrigins && approvedIdpOrigins.length > 0
+              ? { idpOrigins: approvedIdpOrigins }
+              : {}),
+            scopePolicy,
+            requireScopePolicy: true,
+            modifiedPaths,
+            verifyPathModifiedByRun,
+            verifyPath,
+            allowLocalLab,
+            priorObservedHeaders: bundle.observedHeaders,
+            priorObservedHeadersByOrigin: bundle.observedHeadersByOrigin,
+            ...(persist ? { persistBundlePath: persona.secretPath! } : {}),
+            isRevoked: () => isPersonaRevoked(revocationRunKey, persona.id, revocationEpoch),
+            signal: ksBound.signal,
+            ...(deps.launchBrowserSession ? { launchBrowser: deps.launchBrowserSession } : {}),
+            resolveHost: deps.resolveHost,
+          })
+          deps.finishSession(persona.sessionPath, refreshed.session, persist)
+          return refreshed
+        } catch (err) {
+          if (err instanceof KillSwitchTrippedError) throw err
+          if (err instanceof BrowserSessionRefreshBlockedError) throw err
+          // Proven-dead session: bump the vault epoch so concurrent holders fail closed; typed verdict is never relabelled.
+          if (err instanceof SessionLivenessError) {
+            if (err.verdict.status === 'dead') revokePersona(revocationRunKey, persona.id)
+            throw err
+          }
+          if (deps.killSwitch.isActive(effectiveTenantId))
+            deps.killSwitch.assertAllowed(effectiveTenantId)
+          if (isBrowserRefreshAbortedError(err) || err instanceof PersonaAuthError) throw err // never re-labelled AUTH_FAILED
+          throw new PersonaAuthError(
+            'AUTH_FAILED',
+            err instanceof Error ? err.message : 'Browser session refresh failed.',
+          )
+        } finally {
+          ksBound.release()
         }
-        if (deps.killSwitch.isActive(effectiveTenantId)) deps.killSwitch.assertAllowed(effectiveTenantId)
-        if (isBrowserRefreshAbortedError(err) || err instanceof PersonaAuthError) throw err // never re-labelled AUTH_FAILED
-        throw new PersonaAuthError(
-          'AUTH_FAILED',
-          err instanceof Error ? err.message : 'Browser session refresh failed.',
-        )
-      } finally {
-        ksBound.release()
-      }
-    }, { persist, runId })
+      },
+      { persist, runId },
+    )
   }
 
   const initial = await runRefreshOnce(signal)

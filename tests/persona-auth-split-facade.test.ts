@@ -22,12 +22,37 @@ import { Store } from '../src/server/store.ts'
 
 /** Runtime (value) exports of `persona-auth.ts` before the split — the facade must keep exactly these. */
 const FACADE_VALUE_EXPORTS = [
-  'PersonaAuthError', 'PersonaAuthManager', 'PersonaSessionCloneImpl', 'PersonaSessionPool', 'buildFormChromiumLaunchOptions',
-  'classifyAddress', 'cookieRecordsFromHeader', 'createPinnedLookup', 'decodeClerkPublishableKey', 'detectSessionExpiry',
-  'extractSupabaseConfigFromText', 'fingerprintLoginShell', 'formChromiumLaunchArgs', 'formatChromiumSandboxError', 'generateTotp',
-  'importHar', 'importStorageState', 'isChromiumSandboxFailure', 'isClerkCredentialHost', 'isHostInScope', 'isHostedSupabaseHost',
-  'isInsecureNoSandboxEnabled', 'isOriginInScope', 'isSupabaseCredentialHost', 'launchDefaultChromium', 'launchPlaywrightChromium',
-  'normalizeTotpSeed', 'personaPoolKey', 'reauthSucceeded', 'registrableDomain', 'scanJwtCandidatesLinear',
+  'PersonaAuthError',
+  'PersonaAuthManager',
+  'PersonaSessionCloneImpl',
+  'PersonaSessionPool',
+  'buildFormChromiumLaunchOptions',
+  'classifyAddress',
+  'cookieRecordsFromHeader',
+  'createPinnedLookup',
+  'decodeClerkPublishableKey',
+  'detectSessionExpiry',
+  'extractSupabaseConfigFromText',
+  'fingerprintLoginShell',
+  'formChromiumLaunchArgs',
+  'formatChromiumSandboxError',
+  'generateTotp',
+  'importHar',
+  'importStorageState',
+  'isChromiumSandboxFailure',
+  'isClerkCredentialHost',
+  'isHostInScope',
+  'isHostedSupabaseHost',
+  'isInsecureNoSandboxEnabled',
+  'isOriginInScope',
+  'isSupabaseCredentialHost',
+  'launchDefaultChromium',
+  'launchPlaywrightChromium',
+  'normalizeTotpSeed',
+  'personaPoolKey',
+  'reauthSucceeded',
+  'registrableDomain',
+  'scanJwtCandidatesLinear',
 ]
 
 test('persona-auth facade keeps its exact runtime export surface', () => {
@@ -37,30 +62,63 @@ test('persona-auth facade keeps its exact runtime export surface', () => {
 test('every moved facade export is the sub-module binding itself (re-export, never a copy)', () => {
   const owners: Array<[string, Record<string, unknown>]> = [
     ['PersonaAuthError', types],
-    ['decodeClerkPublishableKey', tokens], ['generateTotp', tokens], ['normalizeTotpSeed', tokens],
-    ['isHostInScope', cookies], ['isOriginInScope', cookies],
-    ['PersonaSessionPool', refresh], ['PersonaSessionCloneImpl', refresh], ['personaPoolKey', refresh],
+    ['decodeClerkPublishableKey', tokens],
+    ['generateTotp', tokens],
+    ['normalizeTotpSeed', tokens],
+    ['isHostInScope', cookies],
+    ['isOriginInScope', cookies],
+    ['PersonaSessionPool', refresh],
+    ['PersonaSessionCloneImpl', refresh],
+    ['personaPoolKey', refresh],
     ['isClerkCredentialHost', login],
-    ['formChromiumLaunchArgs', browser], ['buildFormChromiumLaunchOptions', browser], ['launchDefaultChromium', browser],
+    ['formChromiumLaunchArgs', browser],
+    ['buildFormChromiumLaunchOptions', browser],
+    ['launchDefaultChromium', browser],
   ]
   const facadeExports = facade as unknown as Record<string, unknown>
   for (const [name, owner] of owners) {
     assert.equal(typeof owner[name], 'function', `${name} must be owned by its sub-module`)
-    assert.equal(facadeExports[name], owner[name], `${name} must be re-exported by identity from its sub-module`)
+    assert.equal(
+      facadeExports[name],
+      owner[name],
+      `${name} must be re-exported by identity from its sub-module`,
+    )
   }
 })
 
 test('credential-response guard renders the caller-supplied MFA copy and ignores benign MFA schema fields', () => {
   const copy = (email: string) => `mfa-copy:${email}`
   assert.throws(
-    () => tokens.checkResponseForCaptchaOrMfa('{"status":"needs_second_factor"}', 'https://app.example', 'a@app.example', copy),
-    err => err instanceof facade.PersonaAuthError && err.code === 'MFA_REQUIRED' && err.message === 'mfa-copy:a@app.example',
+    () =>
+      tokens.checkResponseForCaptchaOrMfa(
+        '{"status":"needs_second_factor"}',
+        'https://app.example',
+        'a@app.example',
+        copy,
+      ),
+    err =>
+      err instanceof facade.PersonaAuthError &&
+      err.code === 'MFA_REQUIRED' &&
+      err.message === 'mfa-copy:a@app.example',
   )
   assert.throws(
-    () => tokens.checkResponseForCaptchaOrMfa('cf-turnstile challenge', 'https://app.example', 'a@app.example', copy),
+    () =>
+      tokens.checkResponseForCaptchaOrMfa(
+        'cf-turnstile challenge',
+        'https://app.example',
+        'a@app.example',
+        copy,
+      ),
     err => err instanceof facade.PersonaAuthError && err.code === 'CAPTCHA_DETECTED',
   )
-  assert.doesNotThrow(() => tokens.checkResponseForCaptchaOrMfa('{"mfa_enabled":false,"two_factor":null}', 'https://app.example', 'a@app.example', copy))
+  assert.doesNotThrow(() =>
+    tokens.checkResponseForCaptchaOrMfa(
+      '{"mfa_enabled":false,"two_factor":null}',
+      'https://app.example',
+      'a@app.example',
+      copy,
+    ),
+  )
 })
 
 test('extracted Clerk strategy still raises the facade-owned MFA remediation copy through the manager', async t => {
@@ -69,7 +127,12 @@ test('extracted Clerk strategy still raises the facade-owned MFA remediation cop
   const storage = new Store(dir)
   t.after(() => storage.close())
   const targetOrigin = 'https://app.split.example'
-  const { id: projectId } = storage.createProject({ requestId: randomUUID(), name: 'Split Facade', seeds: [targetOrigin], environment: 'public' })
+  const { id: projectId } = storage.createProject({
+    requestId: randomUUID(),
+    name: 'Split Facade',
+    seeds: [targetOrigin],
+    environment: 'public',
+  })
   const persona = createProjectPersona(storage, {
     requestId: randomUUID(),
     projectId,
@@ -77,19 +140,27 @@ test('extracted Clerk strategy still raises the facade-owned MFA remediation cop
     roleLabel: 'User',
     originAllowlist: [targetOrigin],
     authKind: 'login',
-    loginConfig: { adapter: 'clerk', email: 'split@app.split.example', loginUrl: 'https://clerk.split.example' },
+    loginConfig: {
+      adapter: 'clerk',
+      email: 'split@app.split.example',
+      loginUrl: 'https://clerk.split.example',
+    },
     secret: 'Password123!',
     canaryMarkers: [],
   })
   const manager = new facade.PersonaAuthManager({
-    fetchImpl: async () => new Response(JSON.stringify({ response: { status: 'needs_second_factor' } }), {
-      status: 200,
-      headers: { 'content-type': 'application/json' },
-    }),
+    fetchImpl: async () =>
+      new Response(JSON.stringify({ response: { status: 'needs_second_factor' } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
   })
   await assert.rejects(
     manager.authenticatePersona(storage, projectId, persona.id),
-    err => err instanceof facade.PersonaAuthError && err.code === 'MFA_REQUIRED' && err.message.includes('Clerk __client cookie (auto-refresh)'),
+    err =>
+      err instanceof facade.PersonaAuthError &&
+      err.code === 'MFA_REQUIRED' &&
+      err.message.includes('Clerk __client cookie (auto-refresh)'),
   )
 })
 
@@ -97,7 +168,11 @@ test('run-refresher delegates route through the manager host before touching sto
   const manager = new facade.PersonaAuthManager()
   const unusedStorage = {} as unknown as Store
   await assert.rejects(
-    manager.bootstrapEphemeralRunSessions(unusedStorage, { scopeId: '  ', projectId: 'p', approvedPersonaIds: [] }),
+    manager.bootstrapEphemeralRunSessions(unusedStorage, {
+      scopeId: '  ',
+      projectId: 'p',
+      approvedPersonaIds: [],
+    }),
     err => err instanceof facade.PersonaAuthError && err.code === 'AUTH_FAILED',
   )
   assert.deepEqual(await manager.startRunRefreshers(unusedStorage, 'run-split', 'p', []), [])

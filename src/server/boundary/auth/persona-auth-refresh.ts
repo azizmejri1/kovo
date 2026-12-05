@@ -25,12 +25,29 @@ import type {
 } from './persona-auth-types.ts'
 import { KillSwitchTrippedError } from '../../kill-switch.ts'
 import type { GlobalKillSwitch } from '../../kill-switch.ts'
-import { frameForSessionOrigin, isSessionExpired, personaSecrets, resolveRunPersonas } from '../custody/vault.ts'
-import type { MintedPersonaSession, PersonaCookieRecord, PersonaStorageSnapshot } from '../custody/vault.ts'
+import {
+  frameForSessionOrigin,
+  isSessionExpired,
+  personaSecrets,
+  resolveRunPersonas,
+} from '../custody/vault.ts'
+import type {
+  MintedPersonaSession,
+  PersonaCookieRecord,
+  PersonaStorageSnapshot,
+} from '../custody/vault.ts'
 import { isPersonaRefreshCancellation } from './refresh-abort.ts'
-import { mergeBundleCookies, parseSetCookieLine, promoteFlatSessionBundle } from './persona-cookie-jar.ts'
+import {
+  mergeBundleCookies,
+  parseSetCookieLine,
+  promoteFlatSessionBundle,
+} from './persona-cookie-jar.ts'
 import { redact } from '../../redact.ts'
-import { resolveStartupConcurrency, runBoundedParallel, settledValuesOrThrow } from '../../run-safety-budgets.ts'
+import {
+  resolveStartupConcurrency,
+  runBoundedParallel,
+  settledValuesOrThrow,
+} from '../../run-safety-budgets.ts'
 import { sanitizeErrorText } from './persona-auth-tokens.ts'
 
 /** Manager state + primitives the run refreshers drive (late-bound to `PersonaAuthManager`). */
@@ -125,18 +142,26 @@ export class PersonaSessionCloneImpl implements PersonaSessionClone {
     entry.clones.add(this)
   }
 
-  get generation(): number { return this.seenGeneration }
+  get generation(): number {
+    return this.seenGeneration
+  }
 
-  get servedGeneration(): number { return this.lastServedGeneration }
+  get servedGeneration(): number {
+    return this.lastServedGeneration
+  }
 
-  get poolGeneration(): number { return this.entry.generation }
+  get poolGeneration(): number {
+    return this.entry.generation
+  }
 
   syncServedGeneration(): number {
     this.lastServedGeneration = this.entry.generation
     return this.lastServedGeneration
   }
 
-  isLoggedOut(): boolean { return this.loggedOut }
+  isLoggedOut(): boolean {
+    return this.loggedOut
+  }
 
   /** Stale pre-refresh Set-Cookie overlays must never overwrite freshly refreshed bundle cookies. */
   private dropStaleLocalCookies(): void {
@@ -156,25 +181,48 @@ export class PersonaSessionCloneImpl implements PersonaSessionClone {
 
   headersFor(origin: string): Record<string, string> | null {
     if (this.loggedOut) return null
-    const frame = frameForSessionOrigin(this.view(), this.entry.allowlist, origin, this.entry.session.headerName)
+    const frame = frameForSessionOrigin(
+      this.view(),
+      this.entry.allowlist,
+      origin,
+      this.entry.session.headerName,
+    )
     if (!frame || !Object.keys(frame.headers).length) return null
     return frame.headers
   }
 
   storageFor(origin: string): PersonaStorageSnapshot | null {
     if (this.loggedOut) return null
-    return frameForSessionOrigin(this.view(), this.entry.allowlist, origin, this.entry.session.headerName)?.storage ?? null
+    return (
+      frameForSessionOrigin(
+        this.view(),
+        this.entry.allowlist,
+        origin,
+        this.entry.session.headerName,
+      )?.storage ?? null
+    )
   }
 
   cookiesFor(origin: string): PersonaCookieRecord[] {
     if (this.loggedOut) return []
-    return frameForSessionOrigin(this.view(), this.entry.allowlist, origin, this.entry.session.headerName)?.cookies ?? []
+    return (
+      frameForSessionOrigin(
+        this.view(),
+        this.entry.allowlist,
+        origin,
+        this.entry.session.headerName,
+      )?.cookies ?? []
+    )
   }
 
   applySetCookie(origin: string, setCookieLines: readonly string[]): void {
     if (this.loggedOut) return
     let parsedOrigin: URL
-    try { parsedOrigin = new URL(origin) } catch { return }
+    try {
+      parsedOrigin = new URL(origin)
+    } catch {
+      return
+    }
     const next: PersonaCookieRecord[] = []
     for (const line of setCookieLines) {
       const cookie = parseSetCookieLine(line, parsedOrigin)
@@ -182,9 +230,18 @@ export class PersonaSessionCloneImpl implements PersonaSessionClone {
     }
     if (!next.length) return
     this.dropStaleLocalCookies()
-    this.localCookies = [...this.localCookies.filter(existing =>
-      !next.some(cookie => cookie.name === existing.name && cookie.domain === existing.domain && cookie.path === existing.path),
-    ), ...next]
+    this.localCookies = [
+      ...this.localCookies.filter(
+        existing =>
+          !next.some(
+            cookie =>
+              cookie.name === existing.name &&
+              cookie.domain === existing.domain &&
+              cookie.path === existing.path,
+          ),
+      ),
+      ...next,
+    ]
   }
 
   async reportUnauthorized(
@@ -226,11 +283,26 @@ export class PersonaSessionPool {
 
   constructor(options: PersonaSessionPoolOptions = {}) {
     this.policy = {
-      minRefreshIntervalMs: Math.max(0, options.minRefreshIntervalMs ?? DEFAULT_SESSION_POOL_POLICY.minRefreshIntervalMs),
-      failureBackoffBaseMs: Math.max(0, options.failureBackoffBaseMs ?? DEFAULT_SESSION_POOL_POLICY.failureBackoffBaseMs),
-      failureBackoffMaxMs: Math.max(0, options.failureBackoffMaxMs ?? DEFAULT_SESSION_POOL_POLICY.failureBackoffMaxMs),
-      circuitBreakerThreshold: Math.max(1, options.circuitBreakerThreshold ?? DEFAULT_SESSION_POOL_POLICY.circuitBreakerThreshold),
-      circuitBreakerOpenMs: Math.max(0, options.circuitBreakerOpenMs ?? DEFAULT_SESSION_POOL_POLICY.circuitBreakerOpenMs),
+      minRefreshIntervalMs: Math.max(
+        0,
+        options.minRefreshIntervalMs ?? DEFAULT_SESSION_POOL_POLICY.minRefreshIntervalMs,
+      ),
+      failureBackoffBaseMs: Math.max(
+        0,
+        options.failureBackoffBaseMs ?? DEFAULT_SESSION_POOL_POLICY.failureBackoffBaseMs,
+      ),
+      failureBackoffMaxMs: Math.max(
+        0,
+        options.failureBackoffMaxMs ?? DEFAULT_SESSION_POOL_POLICY.failureBackoffMaxMs,
+      ),
+      circuitBreakerThreshold: Math.max(
+        1,
+        options.circuitBreakerThreshold ?? DEFAULT_SESSION_POOL_POLICY.circuitBreakerThreshold,
+      ),
+      circuitBreakerOpenMs: Math.max(
+        0,
+        options.circuitBreakerOpenMs ?? DEFAULT_SESSION_POOL_POLICY.circuitBreakerOpenMs,
+      ),
       now: options.now ?? DEFAULT_SESSION_POOL_POLICY.now,
       strictRunScope: options.strictRunScope ?? DEFAULT_SESSION_POOL_POLICY.strictRunScope,
     }
@@ -267,7 +339,8 @@ export class PersonaSessionPool {
       existing.allowlist = [...registration.allowlist]
       if (registration.refresh) existing.refresh = registration.refresh
       if (registration.tenantId !== undefined) existing.tenantId = registration.tenantId
-      if (registration.onRefreshError !== undefined) existing.onRefreshError = registration.onRefreshError
+      if (registration.onRefreshError !== undefined)
+        existing.onRefreshError = registration.onRefreshError
       existing.generation += 1
       existing.consecutiveFailures = 0
       existing.nextRetryAt = 0
@@ -314,15 +387,25 @@ export class PersonaSessionPool {
     }
   }
 
-  has(handle: string, runId?: string): boolean { return this.resolveEntry(handle, runId) !== undefined }
+  has(handle: string, runId?: string): boolean {
+    return this.resolveEntry(handle, runId) !== undefined
+  }
 
-  generation(handle: string, runId?: string): number { return this.resolveEntry(handle, runId)?.generation ?? 0 }
+  generation(handle: string, runId?: string): number {
+    return this.resolveEntry(handle, runId)?.generation ?? 0
+  }
 
-  session(handle: string, runId?: string): MintedPersonaSession | null { return this.resolveEntry(handle, runId)?.session ?? null }
+  session(handle: string, runId?: string): MintedPersonaSession | null {
+    return this.resolveEntry(handle, runId)?.session ?? null
+  }
 
-  tenantId(handle: string, runId?: string): string | null { return this.resolveEntry(handle, runId)?.tenantId ?? null }
+  tenantId(handle: string, runId?: string): string | null {
+    return this.resolveEntry(handle, runId)?.tenantId ?? null
+  }
 
-  refreshCount(handle: string, runId?: string): number { return this.resolveEntry(handle, runId)?.refreshCount ?? 0 }
+  refreshCount(handle: string, runId?: string): number {
+    return this.resolveEntry(handle, runId)?.refreshCount ?? 0
+  }
 
   isExpired(handle: string, runId?: string, skewMs = 5_000): boolean {
     const entry = this.resolveEntry(handle, runId)
@@ -377,7 +460,7 @@ export class PersonaSessionPool {
     const now = policy.now()
     entry.consecutiveFailures += 1
     const exp = Math.min(10, Math.max(0, entry.consecutiveFailures - 1))
-    const backoffMs = Math.min(policy.failureBackoffMaxMs, policy.failureBackoffBaseMs * (2 ** exp))
+    const backoffMs = Math.min(policy.failureBackoffMaxMs, policy.failureBackoffBaseMs * 2 ** exp)
     entry.nextRetryAt = now + backoffMs
     if (entry.consecutiveFailures >= policy.circuitBreakerThreshold) {
       entry.circuitOpenUntil = now + policy.circuitBreakerOpenMs
@@ -406,7 +489,12 @@ export class PersonaSessionPool {
     if (entry.nextRetryAt > now) {
       return 'paced'
     }
-    if (!force && entry.lastRefreshedAt > 0 && policy.minRefreshIntervalMs > 0 && (now - entry.lastRefreshedAt) < policy.minRefreshIntervalMs) {
+    if (
+      !force &&
+      entry.lastRefreshedAt > 0 &&
+      policy.minRefreshIntervalMs > 0 &&
+      now - entry.lastRefreshedAt < policy.minRefreshIntervalMs
+    ) {
       // A refresh already completed moments ago:
       // - callers omitting observedGeneration (legacy broker retries) retry with the fresh credential
       // - callers that already observed the latest generation are paced without thrashing the IdP.
@@ -432,7 +520,11 @@ export class PersonaSessionPool {
         if (err instanceof KillSwitchTrippedError) throw err
         if (isPersonaRefreshCancellation(err, signal)) return 'failed' // cancellation: no backoff, no warning
         PersonaSessionPool.recordRefreshFailure(entry)
-        try { entry.onRefreshError?.(err) } catch { /* ignore listener errors */ }
+        try {
+          entry.onRefreshError?.(err)
+        } catch {
+          /* ignore listener errors */
+        }
         return 'failed'
       } finally {
         entry.inFlight = undefined
@@ -458,7 +550,9 @@ export async function startPersonaRunRefreshers(
   const tenantId = project.tenantId ?? null
   host.killSwitch.assertAllowed(tenantId)
   if (signal?.aborted) {
-    throw (signal.reason instanceof Error ? signal.reason : new PersonaAuthError('AUTH_FAILED', 'Run authentication aborted.'))
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : new PersonaAuthError('AUTH_FAILED', 'Run authentication aborted.')
   }
 
   const resolved = resolveRunPersonas(storage, projectId, approvedPersonaIds)
@@ -472,7 +566,9 @@ export async function startPersonaRunRefreshers(
     if (signal.aborted) {
       releaseKillSwitch()
       runController.abort(signal.reason)
-      throw (signal.reason instanceof Error ? signal.reason : new PersonaAuthError('AUTH_FAILED', 'Run authentication aborted.'))
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new PersonaAuthError('AUTH_FAILED', 'Run authentication aborted.')
     }
     const onOuterAbort = () => {
       runController.abort(signal.reason)
@@ -488,105 +584,152 @@ export async function startPersonaRunRefreshers(
   host.runControllers.set(runId, {
     controller: runController,
     releaseKillSwitch,
-    releaseOuterSignal: () => { releaseOuterSignal?.(); runController.signal.removeEventListener('abort', onRunAbort) },
+    releaseOuterSignal: () => {
+      releaseOuterSignal?.()
+      runController.signal.removeEventListener('abort', onRunAbort)
+    },
     personas: new Map(loginPersonas.map(p => [p.handle, { storage, projectId, personaId: p.id }])),
   })
 
-  const results: AuthenticateResult[] = [], timers: NodeJS.Timeout[] = []
+  const results: AuthenticateResult[] = [],
+    timers: NodeJS.Timeout[] = []
 
-  try { // Personas log in concurrently (bounded; SPEEDUP-DYAD d); the first failure in persona order still fails the run.
-    results.push(...settledValuesOrThrow(await runBoundedParallel(loginPersonas, resolveStartupConcurrency('authConcurrency'), async persona => {
-      host.killSwitch.assertAllowed(tenantId)
-      if (runController.signal.aborted) {
-        throw (runController.signal.reason instanceof Error ? runController.signal.reason : new PersonaAuthError('AUTH_FAILED', 'Run authentication aborted.'))
-      }
-      const result = await host.authenticatePersona(storage, projectId, persona.id, runController.signal, runId)
-      const reauthRefresh = result.refresh
-      // Post-refresh reloads surface unexpected errors so PersonaSessionPool reports them through
-      // `onRefreshError` (persona.refresh_failed) instead of a silent `null` failure.
-      const reloadSession = (surfaceErrors = false): MintedPersonaSession | null => {
-        try {
-          return resolveRunPersonas(storage, projectId, [persona.id]).get(persona.handle)?.session ?? null
-        } catch (err) {
-          if (surfaceErrors && !isPersonaRefreshCancellation(err, runController.signal)) throw err
-          return null
-        }
-      }
-      const runRefresh = async (refreshSignal?: AbortSignal): Promise<MintedPersonaSession | null> => {
-        host.killSwitch.assertAllowed(tenantId)
-        const effectiveSignal = refreshSignal && refreshSignal !== runController.signal
-          ? AbortSignal.any([runController.signal, refreshSignal])
-          : runController.signal
-        if (effectiveSignal.aborted) return null
-        if (reauthRefresh) await reauthRefresh(effectiveSignal)
-        else await host.authenticatePersona(storage, projectId, persona.id, effectiveSignal, runId)
-        return reloadSession(true)
-      }
-      const onRefreshError = (err: unknown) => {
-        if (err instanceof KillSwitchTrippedError || isPersonaRefreshCancellation(err, runController.signal)) return
-        const safeMsg = sanitizeErrorText(err instanceof Error ? err.message : String(err), [persona.secret])
-        try {
-          storage.event(
-            runId,
-            'persona.refresh_failed',
-            `Session refresh warning for persona ${persona.handle}: ${safeMsg}`,
-            { personaId: persona.id, handle: persona.handle, adapter: result.adapterUsed },
-          )
-        } catch {
-          // Storage may have closed during shutdown.
-        }
-      }
-      const seeded = reloadSession() ?? result.session ?? null
-      if (seeded) {
-        // H-23: PersonaSessionPool is the SOLE single-flight refresh owner (shared by both
-        // periodic timers and on-demand 401/403/login-redirect reauths), keyed by `${runId}:${handle}`.
-        host.registerSession(persona.handle, {
-          session: seeded,
-          allowlist: persona.originAllowlist,
-          refresh: runRefresh,
-          runId,
-          tenantId,
-          onRefreshError,
-        }, runId)
-      }
-      storage.event(
-        runId,
-        'persona.authenticated',
-        `Authenticated persona ${persona.handle} via ${result.adapterUsed}${result.refreshIntervalSec ? ` (auto-refresh ${result.refreshIntervalSec}s)` : ''}.`,
-        {
-          personaId: persona.id,
-          handle: persona.handle,
-          adapter: result.adapterUsed,
-          headerType: result.headerType,
-          refreshIntervalSec: result.refreshIntervalSec ?? null,
-        },
-      )
-
-      if (result.refresh && result.refreshIntervalSec && result.refreshIntervalSec > 0) {
-        const intervalMs = result.refreshIntervalSec * 1000
-        const timer = setInterval(() => {
-          if (runController.signal.aborted || host.killSwitch.isActive(tenantId)) {
-            host.stopRunRefreshers(runId)
-            return
-          }
-          // Route periodic refresh through PersonaSessionPool single-flight so a concurrent
-          // 401 reauth and timer tick NEVER replay the same rotating refresh token.
-          void host.sessionPool.refresh(persona.handle, undefined, runId, {
-            force: true,
-            signal: runController.signal,
-          }).catch(err => {
-            if (err instanceof KillSwitchTrippedError) {
-              host.stopRunRefreshers(runId)
-              return
+  try {
+    // Personas log in concurrently (bounded; SPEEDUP-DYAD d); the first failure in persona order still fails the run.
+    results.push(
+      ...settledValuesOrThrow(
+        await runBoundedParallel(
+          loginPersonas,
+          resolveStartupConcurrency('authConcurrency'),
+          async persona => {
+            host.killSwitch.assertAllowed(tenantId)
+            if (runController.signal.aborted) {
+              throw runController.signal.reason instanceof Error
+                ? runController.signal.reason
+                : new PersonaAuthError('AUTH_FAILED', 'Run authentication aborted.')
             }
-            onRefreshError(err)
-          })
-        }, intervalMs)
-        timer.unref?.()
-        timers.push(timer)
-      }
-      return result
-    })))
+            const result = await host.authenticatePersona(
+              storage,
+              projectId,
+              persona.id,
+              runController.signal,
+              runId,
+            )
+            const reauthRefresh = result.refresh
+            // Post-refresh reloads surface unexpected errors so PersonaSessionPool reports them through
+            // `onRefreshError` (persona.refresh_failed) instead of a silent `null` failure.
+            const reloadSession = (surfaceErrors = false): MintedPersonaSession | null => {
+              try {
+                return (
+                  resolveRunPersonas(storage, projectId, [persona.id]).get(persona.handle)
+                    ?.session ?? null
+                )
+              } catch (err) {
+                if (surfaceErrors && !isPersonaRefreshCancellation(err, runController.signal))
+                  throw err
+                return null
+              }
+            }
+            const runRefresh = async (
+              refreshSignal?: AbortSignal,
+            ): Promise<MintedPersonaSession | null> => {
+              host.killSwitch.assertAllowed(tenantId)
+              const effectiveSignal =
+                refreshSignal && refreshSignal !== runController.signal
+                  ? AbortSignal.any([runController.signal, refreshSignal])
+                  : runController.signal
+              if (effectiveSignal.aborted) return null
+              if (reauthRefresh) await reauthRefresh(effectiveSignal)
+              else
+                await host.authenticatePersona(
+                  storage,
+                  projectId,
+                  persona.id,
+                  effectiveSignal,
+                  runId,
+                )
+              return reloadSession(true)
+            }
+            const onRefreshError = (err: unknown) => {
+              if (
+                err instanceof KillSwitchTrippedError ||
+                isPersonaRefreshCancellation(err, runController.signal)
+              )
+                return
+              const safeMsg = sanitizeErrorText(err instanceof Error ? err.message : String(err), [
+                persona.secret,
+              ])
+              try {
+                storage.event(
+                  runId,
+                  'persona.refresh_failed',
+                  `Session refresh warning for persona ${persona.handle}: ${safeMsg}`,
+                  { personaId: persona.id, handle: persona.handle, adapter: result.adapterUsed },
+                )
+              } catch {
+                // Storage may have closed during shutdown.
+              }
+            }
+            const seeded = reloadSession() ?? result.session ?? null
+            if (seeded) {
+              // H-23: PersonaSessionPool is the SOLE single-flight refresh owner (shared by both
+              // periodic timers and on-demand 401/403/login-redirect reauths), keyed by `${runId}:${handle}`.
+              host.registerSession(
+                persona.handle,
+                {
+                  session: seeded,
+                  allowlist: persona.originAllowlist,
+                  refresh: runRefresh,
+                  runId,
+                  tenantId,
+                  onRefreshError,
+                },
+                runId,
+              )
+            }
+            storage.event(
+              runId,
+              'persona.authenticated',
+              `Authenticated persona ${persona.handle} via ${result.adapterUsed}${result.refreshIntervalSec ? ` (auto-refresh ${result.refreshIntervalSec}s)` : ''}.`,
+              {
+                personaId: persona.id,
+                handle: persona.handle,
+                adapter: result.adapterUsed,
+                headerType: result.headerType,
+                refreshIntervalSec: result.refreshIntervalSec ?? null,
+              },
+            )
+
+            if (result.refresh && result.refreshIntervalSec && result.refreshIntervalSec > 0) {
+              const intervalMs = result.refreshIntervalSec * 1000
+              const timer = setInterval(() => {
+                if (runController.signal.aborted || host.killSwitch.isActive(tenantId)) {
+                  host.stopRunRefreshers(runId)
+                  return
+                }
+                // Route periodic refresh through PersonaSessionPool single-flight so a concurrent
+                // 401 reauth and timer tick NEVER replay the same rotating refresh token.
+                void host.sessionPool
+                  .refresh(persona.handle, undefined, runId, {
+                    force: true,
+                    signal: runController.signal,
+                  })
+                  .catch(err => {
+                    if (err instanceof KillSwitchTrippedError) {
+                      host.stopRunRefreshers(runId)
+                      return
+                    }
+                    onRefreshError(err)
+                  })
+              }, intervalMs)
+              timer.unref?.()
+              timers.push(timer)
+            }
+            return result
+          },
+        ),
+      ),
+    )
   } catch (err) {
     for (const t of timers) clearInterval(t)
     host.stopRunRefreshers(runId)
@@ -619,13 +762,18 @@ export async function bootstrapEphemeralPersonaSessions(
 ): Promise<EphemeralPersonaSessionHandle> {
   const scopeId = normalizePoolRunId(opts.scopeId)
   if (!scopeId) {
-    throw new PersonaAuthError('AUTH_FAILED', 'Ephemeral session bootstrap requires a non-empty scopeId.')
+    throw new PersonaAuthError(
+      'AUTH_FAILED',
+      'Ephemeral session bootstrap requires a non-empty scopeId.',
+    )
   }
   const project = storage.project(opts.projectId)
   const tenantId = project.tenantId ?? null
   host.killSwitch.assertAllowed(tenantId)
   if (opts.signal?.aborted) {
-    throw (opts.signal.reason instanceof Error ? opts.signal.reason : new PersonaAuthError('AUTH_FAILED', 'Ephemeral session bootstrap aborted.'))
+    throw opts.signal.reason instanceof Error
+      ? opts.signal.reason
+      : new PersonaAuthError('AUTH_FAILED', 'Ephemeral session bootstrap aborted.')
   }
 
   const resolved = resolveRunPersonas(storage, opts.projectId, opts.approvedPersonaIds)
@@ -667,8 +815,15 @@ export async function bootstrapEphemeralPersonaSessions(
     host.runControllers.delete(scopeId)
     host.sessionPool.unregisterRun(scopeId)
   }
-  const ephemeralPersonas = new Map(loginPersonas.map(p => [p.handle, { storage, projectId: opts.projectId, personaId: p.id }]))
-  host.runControllers.set(scopeId, { controller, releaseKillSwitch, releaseOuterSignal, personas: ephemeralPersonas })
+  const ephemeralPersonas = new Map(
+    loginPersonas.map(p => [p.handle, { storage, projectId: opts.projectId, personaId: p.id }]),
+  )
+  host.runControllers.set(scopeId, {
+    controller,
+    releaseKillSwitch,
+    releaseOuterSignal,
+    personas: ephemeralPersonas,
+  })
 
   const authenticatedHandles: string[] = []
   const unavailable: EphemeralPersonaSessionHandle['unavailable'] = []
@@ -678,13 +833,24 @@ export async function bootstrapEphemeralPersonaSessions(
     host.killSwitch.assertAllowed(tenantId)
     if (controller.signal.aborted) {
       dispose()
-      throw (controller.signal.reason instanceof Error ? controller.signal.reason : new PersonaAuthError('AUTH_FAILED', 'Ephemeral session bootstrap aborted.'))
+      throw controller.signal.reason instanceof Error
+        ? controller.signal.reason
+        : new PersonaAuthError('AUTH_FAILED', 'Ephemeral session bootstrap aborted.')
     }
     try {
-      const authRes = await host.authenticatePersona(storage, opts.projectId, persona.id, controller.signal, scopeId)
+      const authRes = await host.authenticatePersona(
+        storage,
+        opts.projectId,
+        persona.id,
+        controller.signal,
+        scopeId,
+      )
       const reloadSession = (surfaceErrors = false): MintedPersonaSession | null => {
         try {
-          return resolveRunPersonas(storage, opts.projectId, [persona.id]).get(persona.handle)?.session ?? null
+          return (
+            resolveRunPersonas(storage, opts.projectId, [persona.id]).get(persona.handle)
+              ?.session ?? null
+          )
         } catch (err) {
           if (surfaceErrors && !isPersonaRefreshCancellation(err, controller.signal)) throw err
           return null
@@ -701,23 +867,37 @@ export async function bootstrapEphemeralPersonaSessions(
         continue
       }
       const reauthRefresh = authRes.refresh
-      const runRefresh = async (refreshSignal?: AbortSignal): Promise<MintedPersonaSession | null> => {
+      const runRefresh = async (
+        refreshSignal?: AbortSignal,
+      ): Promise<MintedPersonaSession | null> => {
         host.killSwitch.assertAllowed(tenantId)
-        const effectiveSignal = refreshSignal && refreshSignal !== controller.signal
-          ? AbortSignal.any([controller.signal, refreshSignal])
-          : controller.signal
+        const effectiveSignal =
+          refreshSignal && refreshSignal !== controller.signal
+            ? AbortSignal.any([controller.signal, refreshSignal])
+            : controller.signal
         if (effectiveSignal.aborted) return null
         if (reauthRefresh) await reauthRefresh(effectiveSignal)
-        else await host.authenticatePersona(storage, opts.projectId, persona.id, effectiveSignal, scopeId)
+        else
+          await host.authenticatePersona(
+            storage,
+            opts.projectId,
+            persona.id,
+            effectiveSignal,
+            scopeId,
+          )
         return reloadSession(true)
       }
-      host.registerSession(persona.handle, {
-        session: seeded,
-        allowlist: persona.originAllowlist,
-        refresh: runRefresh,
-        runId: scopeId,
-        tenantId,
-      }, scopeId)
+      host.registerSession(
+        persona.handle,
+        {
+          session: seeded,
+          allowlist: persona.originAllowlist,
+          refresh: runRefresh,
+          runId: scopeId,
+          tenantId,
+        },
+        scopeId,
+      )
       authenticatedHandles.push(persona.handle)
     } catch (err) {
       if (err instanceof KillSwitchTrippedError) {
