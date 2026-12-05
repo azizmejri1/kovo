@@ -101,7 +101,7 @@
     "src/server/execution.ts": 13,
     "src/server/github-auth.ts": 5,
     "src/server/lab-proxy.ts": 10,
-    "src/server/lab-runner.ts": 3,
+    "src/server/lab-runner.ts": 2,
     "src/server/orchestration/assignments/assignment-brief.ts": 1,
     "src/server/orchestration/assignments/exec-dispatch.ts": 2,
     "src/server/orchestration/assignments/oob-drain.ts": 1,

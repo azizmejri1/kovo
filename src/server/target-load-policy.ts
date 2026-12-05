@@ -11,7 +11,7 @@
 import ipaddr from 'ipaddr.js'
 import { defaultMaxRpsPerOrigin, maxWorkerConcurrency } from '../domain.ts'
 import { EgressGateway } from './boundary/egress/gateway.ts'
-import { buildKovoConfig, runtimeEnv, TARGET_LOAD_ENV_KEYS } from './core/config/index.ts'
+import { buildKovoConfig, readRuntimeConfig, TARGET_LOAD_ENV_KEYS } from './core/config/index.ts'
 import type { ConfigEnv, TargetLoadKnob, TargetLoadOverrides } from './core/config/index.ts'
 import { isIpLiteralHost, registrableApex } from './public-suffix.ts'
 
@@ -181,8 +181,8 @@ export function classifyTargetClass(
 }
 
 /** Parsed target-load knobs: the ONLY source is `KovoConfig.operational.targetLoad` (no env parsing here). */
-function targetLoadKnobs(env: ConfigEnv): TargetLoadOverrides {
-  return buildKovoConfig(env).operational.targetLoad
+function targetLoadKnobs(env: ConfigEnv | undefined): TargetLoadOverrides {
+  return (env === undefined ? readRuntimeConfig() : buildKovoConfig(env)).operational.targetLoad
 }
 
 /** Unset / invalid / below-`min` keeps `fallback`; otherwise floored and clamped to `[min, max]`. */
@@ -191,7 +191,7 @@ function clampedKnob(
   fallback: number,
   min: number,
   max: number,
-  env: ConfigEnv,
+  env: ConfigEnv | undefined,
 ): number {
   const value = targetLoadKnobs(env)[knob]
   if (value === undefined || value === null || value < min) return fallback
@@ -205,7 +205,7 @@ function clampedKnob(
 export function resolveBrokerPerOriginConcurrencyCap(
   origin: string,
   allowLocalLabOrigin = false,
-  env: ConfigEnv = runtimeEnv(),
+  env?: ConfigEnv,
   targetClassOverride?: TargetClass,
 ): number {
   const targetClass = classifyTargetClass(origin, {
@@ -247,7 +247,7 @@ export function resolveBrokerPerOriginRpsCap(
  * Configurable via `KOVO_EXTERNAL_APEX_MAX_RPS` (clamped to `[1, 200]`, default `45` req/s).
  */
 export function resolveExternalApexRpsCap(
-  env: ConfigEnv = runtimeEnv(),
+  env?: ConfigEnv,
   overrideRps?: number,
 ): number {
   if (typeof overrideRps === 'number' && Number.isFinite(overrideRps) && overrideRps >= 1) {
@@ -268,7 +268,7 @@ export function resolveExternalApexRpsCap(
  * Configurable via `KOVO_EXTERNAL_IP_MAX_RPS` (clamped to `[1, 200]`, default `45` req/s).
  */
 export function resolveExternalIpRpsCap(
-  env: ConfigEnv = runtimeEnv(),
+  env?: ConfigEnv,
   overrideRps?: number,
 ): number {
   if (typeof overrideRps === 'number' && Number.isFinite(overrideRps) && overrideRps >= 1) {
@@ -288,7 +288,7 @@ export function resolveExternalIpRpsCap(
  * Configurable via `KOVO_EXTERNAL_IP_MAX_IN_FLIGHT` (clamped to `[1, 32]`, default `8`).
  */
 export function resolveExternalIpConcurrencyCap(
-  env: ConfigEnv = runtimeEnv(),
+  env?: ConfigEnv,
   overrideInFlight?: number,
 ): number {
   if (typeof overrideInFlight === 'number' && Number.isFinite(overrideInFlight) && overrideInFlight >= 1) {
@@ -442,7 +442,7 @@ function optionalPhaseBOverride(knobs: TargetLoadOverrides): number | null {
 export function resolveTargetLoadPolicy(
   options: ResolveTargetLoadPolicyOptions = {},
 ): EffectiveTargetLoadPolicy {
-  const env = options.env ?? runtimeEnv()
+  const env = options.env
   const knobs = targetLoadKnobs(env)
   const allowLocalLab = Boolean(options.allowLocalLab)
   const targetClassOverride = options.targetClassOverride

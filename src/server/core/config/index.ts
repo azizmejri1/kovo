@@ -2,29 +2,22 @@
  * Lower-layer access to the typed `KovoConfig` (C15-1B).
  *
  * `runtimeEnv()` is the ONLY `process.env` reader allowed in `src/server/core/`. Everything else in
- * core / boundary / discovery receives an injected config (or env snapshot) and falls back to the
- * live runtime env through this module — never through its own hand-rolled parser.
+ * core / boundary / discovery receives an injected config (or env snapshot) or reads
+ * `readRuntimeConfig()` — never through its own hand-rolled parser.
  *
- * The fallback is read LIVE on every call (no memoization) so tests that flip
+ * `readRuntimeConfig()` returns the `KovoConfig` explicitly bound by the composition root
+ * (`AppRuntime` with an injected `config`, via `bindRuntimeConfig`). When nothing is bound it is
+ * rebuilt from the LIVE env on every call (no memoization), so tests that flip
  * `process.env.KOVO_ALLOW_LOCAL_LAB` between cases keep their exact semantics.
  */
 import { buildKovoConfig, buildSafetyConfig } from './schema.ts'
 import type { ConfigEnv, KovoConfig, SafetyConfig } from './schema.ts'
 
-export {
-  buildKovoConfig,
-  buildSafetyConfig,
-  KOVO_CONFIG_KEYS,
-  parsePortList,
-  parseSafetyFlag,
-  TARGET_LOAD_ENV_KEYS,
-} from './schema.ts'
+export { buildKovoConfig, TARGET_LOAD_ENV_KEYS } from './schema.ts'
 export type {
   ConfigEnv,
-  ConfigKeyDescriptor,
   ConfigKeyKind,
   KovoConfig,
-  KovoConfigKey,
   OperationalConfig,
   SafetyConfig,
   TargetLoadKnob,
@@ -35,13 +28,27 @@ export type {
 export type ConfigSource = Readonly<Pick<KovoConfig, 'safety'>> | ConfigEnv
 
 /** The live process env, typed read-only. The single sanctioned `process.env` access in core. */
-export function runtimeEnv(): ConfigEnv {
+function runtimeEnv(): ConfigEnv {
   return process.env
 }
 
-/** Live, frozen `KovoConfig` built from the current runtime env (rebuilt per call; never cached). */
+let boundConfig: Readonly<KovoConfig> | null = null
+
+/**
+ * Bind the process-wide `KovoConfig` that `readRuntimeConfig()` serves. Called only by the
+ * composition root (`AppRuntime`) for an explicitly injected config. The returned release unbinds
+ * it only if it is still the bound config (a later binding is left in place).
+ */
+export function bindRuntimeConfig(config: Readonly<KovoConfig>): () => void {
+  boundConfig = config
+  return () => {
+    if (boundConfig === config) boundConfig = null
+  }
+}
+
+/** The explicitly bound `KovoConfig`, else a fresh frozen one built from the live runtime env. */
 export function readRuntimeConfig(): Readonly<KovoConfig> {
-  return buildKovoConfig(runtimeEnv())
+  return boundConfig ?? buildKovoConfig(runtimeEnv())
 }
 
 function isInjectedConfig(source: ConfigSource): source is Readonly<Pick<KovoConfig, 'safety'>> {
@@ -49,7 +56,7 @@ function isInjectedConfig(source: ConfigSource): source is Readonly<Pick<KovoCon
   return typeof safety === 'object' && safety !== null
 }
 
-/** Safety slice from an injected config, an env snapshot, or (default) the live runtime config. */
+/** Safety slice from an injected config, an env snapshot, or (default) the runtime config. */
 export function resolveSafetyConfig(source?: ConfigSource): Readonly<SafetyConfig> {
   if (source === undefined) return readRuntimeConfig().safety
   return isInjectedConfig(source) ? source.safety : buildSafetyConfig(source)

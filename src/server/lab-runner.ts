@@ -24,6 +24,7 @@ import type { Server as TcpServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { parseUnifiedDiff } from './unified-diff.ts'
+import { isLocalLabAllowed } from './core/config/index.ts'
 import {
   ContainerSupervisor,
   LAB_OWNER_PID_LABEL,
@@ -259,7 +260,7 @@ export function assertLocalLabAllowed(environment: string): void {
       `Local-lab app runner is forbidden on "${environment}" projects. Requires project.environment === 'local-lab'.`,
     )
   }
-  if (process.env.KOVO_ALLOW_LOCAL_LAB !== '1') {
+  if (!isLocalLabAllowed()) {
     throw new Error('Local-lab app runner requires KOVO_ALLOW_LOCAL_LAB=1.')
   }
 }

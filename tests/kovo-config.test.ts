@@ -5,12 +5,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { loadKovoConfig } from '../src/server/app/config/index.ts'
 import { createAppRuntime } from '../src/server/app-runtime.ts'
+import { assertLocalLabAllowed } from '../src/server/lab-runner.ts'
 import {
+  bindRuntimeConfig,
   grantAllowsLocalLab,
   isLocalLabAllowed,
-  KOVO_CONFIG_KEYS,
-  parsePortList,
-  parseSafetyFlag,
   readRuntimeConfig,
   resolveSafetyConfig,
   TARGET_LOAD_ENV_KEYS,
@@ -19,6 +18,7 @@ import type { ConfigKeyKind } from '../src/server/core/config/index.ts'
 import {
   isLocalLabEnabled,
   isPortAllowed,
+  operatorApprovedPorts,
   RequestAdmissionEngine,
 } from '../src/server/boundary/transport/request-admission.ts'
 import {
@@ -61,10 +61,11 @@ describe('KovoConfig schema', () => {
     const config = loadKovoConfig({ KOVO_TELEMETRY: '0', DO_NOT_TRACK: '1', NODE_ENV: 'test' })
     assert.deepEqual(Object.keys(config), ['safety', 'operational'])
     assert.deepEqual(Object.keys(config.operational), ['targetLoad'])
-    const envKeys = Object.values(KOVO_CONFIG_KEYS).map(descriptor => descriptor.env)
-    for (const owned of ['KOVO_TELEMETRY', 'DO_NOT_TRACK', 'NODE_ENV']) {
-      assert.equal(envKeys.includes(owned), false, `${owned} stays owned by telemetry.ts`)
-    }
+    assert.deepEqual(
+      config,
+      loadKovoConfig({}),
+      'telemetry / NODE_ENV keys stay owned by telemetry.ts',
+    )
   })
 
   it('target-load knobs keep per-knob legacy parse semantics', () => {
@@ -117,14 +118,11 @@ describe('KovoConfig schema', () => {
     }, TypeError)
   })
 
-  it('registers only operational / safety keys (no pipeline flags)', () => {
+  it('admits only operational / safety key kinds (no pipeline flags)', () => {
     const allowed: readonly ConfigKeyKind[] = ['operational', 'safety']
     // @ts-expect-error — 'pipeline' is not a ConfigKeyKind (ZERO-FEATURE-FLAGS).
     const forbidden: ConfigKeyKind = 'pipeline'
     assert.equal(allowed.includes(forbidden), false)
-    for (const [key, descriptor] of Object.entries(KOVO_CONFIG_KEYS)) {
-      assert.ok(allowed.includes(descriptor.kind), `${key} has kind ${descriptor.kind}`)
-    }
     assert.equal(TARGET_LOAD_POLICY_ENV_KEYS, TARGET_LOAD_ENV_KEYS)
   })
 
@@ -151,9 +149,11 @@ describe('KovoConfig schema', () => {
 
 describe('canonical parsers', () => {
   it('safety flags accept exactly "1"', () => {
-    assert.equal(parseSafetyFlag('1'), true)
+    const allow = (raw: string | undefined) =>
+      resolveSafetyConfig({ KOVO_ALLOW_LOCAL_LAB: raw }).allowLocalLab
+    assert.equal(allow('1'), true)
     for (const raw of [undefined, '', '0', 'true', 'yes', 'on', ' 1', '1 '])
-      assert.equal(parseSafetyFlag(raw), false, String(raw))
+      assert.equal(allow(raw), false, String(raw))
   })
 
   it('clamped target-load knobs keep the fallback on blank / invalid / below-min input', () => {
@@ -164,8 +164,10 @@ describe('canonical parsers', () => {
   })
 
   it('port lists drop out-of-range and non-integer entries', () => {
-    assert.deepEqual(parsePortList('80,0,65535,65536,1.5, 22 '), [80, 65535, 22])
-    assert.deepEqual(parsePortList(undefined), [])
+    const ports = (raw: string | undefined) =>
+      resolveSafetyConfig({ KOVO_ALLOWED_PORTS: raw }).allowedPorts
+    assert.deepEqual(ports('80,0,65535,65536,1.5, 22 '), [80, 65535, 22])
+    assert.deepEqual(ports(undefined), [])
   })
 })
 
@@ -242,5 +244,70 @@ describe('target-load policy reads knobs through core/config', () => {
     )
     delete process.env.KOVO_EXTERNAL_APEX_MAX_RPS
     assert.equal(resolveExternalApexRpsCap(), 45)
+  })
+})
+
+describe('AppRuntime-bound config flows into lower layers', () => {
+  it('an injected AppRuntime config drives local-lab, ports, and target-load until dispose', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'kovo-config-bind-'))
+    delete process.env.KOVO_ALLOW_LOCAL_LAB
+    process.env.KOVO_EXTERNAL_APEX_MAX_RPS = '9'
+    const config = loadKovoConfig({
+      KOVO_ALLOW_LOCAL_LAB: '1',
+      KOVO_ALLOWED_PORTS: '8443',
+      KOVO_DATA_DIR: dataDir,
+      KOVO_EXTERNAL_APEX_MAX_RPS: '17',
+    })
+    const runtime = createAppRuntime({ maintenance: false, config })
+    try {
+      assert.equal(readRuntimeConfig(), config)
+      assert.equal(isLocalLabAllowed(), true)
+      assert.equal(isLocalLabEnabled({ allowLocalLab: true }), true)
+      assert.doesNotThrow(() => assertLocalLabAllowed('local-lab'))
+      assert.deepEqual(operatorApprovedPorts(), [8443])
+      assert.equal(isPortAllowed('8443', 'https:'), true)
+      assert.equal(resolveExternalApexRpsCap(), 17)
+      assert.equal(resolveTargetLoadPolicy().broker.externalApexMaxRps, 17)
+      assert.equal(
+        resolveTargetLoadPolicy({ env: {} }).broker.externalApexMaxRps,
+        45,
+        'an explicit env snapshot still wins over the bound config',
+      )
+    } finally {
+      await runtime.dispose()
+      rmSync(dataDir, { recursive: true, force: true })
+    }
+    assert.equal(isLocalLabAllowed(), false, 'dispose unbinds; live env is read again')
+    assert.throws(() => assertLocalLabAllowed('local-lab'), /KOVO_ALLOW_LOCAL_LAB=1/)
+    assert.deepEqual(operatorApprovedPorts(), [])
+    assert.equal(resolveExternalApexRpsCap(), 9)
+  })
+
+  it('a default (env-loaded) AppRuntime binds nothing, so live env mutations keep working', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'kovo-config-nobind-'))
+    const runtime = createAppRuntime({ dataDir, maintenance: false })
+    try {
+      process.env.KOVO_ALLOW_LOCAL_LAB = '1'
+      assert.equal(isLocalLabAllowed(), true)
+      delete process.env.KOVO_ALLOW_LOCAL_LAB
+      assert.equal(isLocalLabAllowed(), false)
+    } finally {
+      await runtime.dispose()
+      rmSync(dataDir, { recursive: true, force: true })
+    }
+  })
+
+  it('a stale release never clobbers a later binding', () => {
+    const first = loadKovoConfig({})
+    const second = loadKovoConfig({ KOVO_ALLOW_LOCAL_LAB: '1' })
+    const releaseFirst = bindRuntimeConfig(first)
+    const releaseSecond = bindRuntimeConfig(second)
+    try {
+      releaseFirst()
+      assert.equal(readRuntimeConfig(), second)
+    } finally {
+      releaseSecond()
+    }
+    assert.notEqual(readRuntimeConfig(), second)
   })
 })

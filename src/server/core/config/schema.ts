@@ -17,7 +17,7 @@ export type ConfigKeyKind = 'operational' | 'safety'
 /** Read-only env snapshot (compatible with `process.env` and plain test records). */
 export type ConfigEnv = Readonly<Record<string, string | undefined>>
 
-export interface ConfigKeyDescriptor {
+interface ConfigKeyDescriptor {
   readonly env: string
   readonly kind: ConfigKeyKind
   readonly summary: string
@@ -50,7 +50,7 @@ const TARGET_LOAD_DESCRIPTORS = Object.fromEntries(
 ) as { readonly [K in TargetLoadKnob]: ConfigKeyDescriptor }
 
 /** Declarative registry of every key `buildKovoConfig` reads. */
-export const KOVO_CONFIG_KEYS = Object.freeze({
+const KOVO_CONFIG_KEYS = Object.freeze({
   allowLocalLab: {
     env: 'KOVO_ALLOW_LOCAL_LAB',
     kind: 'safety',
@@ -69,8 +69,6 @@ export const KOVO_CONFIG_KEYS = Object.freeze({
   },
   ...TARGET_LOAD_DESCRIPTORS,
 } as const satisfies Record<string, ConfigKeyDescriptor>)
-
-export type KovoConfigKey = keyof typeof KOVO_CONFIG_KEYS
 
 export interface SafetyConfig {
   readonly allowLocalLab: boolean
@@ -96,16 +94,16 @@ export interface KovoConfig {
 }
 
 // ---------------------------------------------------------------------------
-// Canonical parsers (the ONLY env value parsers lower layers should use)
+// Canonical parsers (module-internal; lower layers consume the built `KovoConfig`)
 // ---------------------------------------------------------------------------
 
 /** Canonical safety opt-in: exactly `'1'`. Fail-closed — `'true'`, `'yes'`, `' 1'` stay OFF. */
-export function parseSafetyFlag(raw: string | undefined): boolean {
+function parseSafetyFlag(raw: string | undefined): boolean {
   return raw === '1'
 }
 
 /** Comma-separated TCP ports; keeps only integers in `[1, 65535]`. */
-export function parsePortList(raw: string | undefined): number[] {
+function parsePortList(raw: string | undefined): number[] {
   if (!raw) return []
   const out: number[] = []
   for (const part of raw.split(',')) {

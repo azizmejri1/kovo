@@ -40,7 +40,7 @@ import {
   originRoleFor,
 } from '../../core/scope/policy.ts'
 import type { EnvironmentMode, ScopeHook, ScopePolicy, ScopeSurface } from '../../core/scope/policy.ts'
-import { grantAllowsLocalLab, resolveSafetyConfig, runtimeEnv } from '../../core/config/index.ts'
+import { grantAllowsLocalLab, resolveSafetyConfig } from '../../core/config/index.ts'
 import type { ConfigEnv } from '../../core/config/index.ts'
 
 export const MAX_ADMISSION_PATH_LENGTH = 8192
@@ -355,11 +355,11 @@ export function capabilityTierToAdmissionTier(tier: CapabilityTier | AdmissionTi
 // URL, port, origin scope, header & denylist primitives
 // ---------------------------------------------------------------------------
 
-export function isLocalLabEnabled(grant: Pick<AdmissionGrant, 'allowLocalLab'>, env: ConfigEnv = runtimeEnv()): boolean {
+export function isLocalLabEnabled(grant: Pick<AdmissionGrant, 'allowLocalLab'>, env?: ConfigEnv): boolean {
   return grantAllowsLocalLab(grant, env)
 }
 
-export function operatorApprovedPorts(env: ConfigEnv = runtimeEnv()): readonly number[] {
+export function operatorApprovedPorts(env?: ConfigEnv): readonly number[] {
   return resolveSafetyConfig(env).allowedPorts
 }
 
@@ -367,7 +367,7 @@ export function isPortAllowed(
   port: string,
   protocol: string,
   allowedPorts?: readonly number[],
-  env: ConfigEnv = runtimeEnv(),
+  env?: ConfigEnv,
 ): boolean {
   if (!port) return true
   const defaultPort = protocol === 'https:' ? '443' : '80'
@@ -382,7 +382,7 @@ export function isSafeAdmissionUrl(
   allowQuery: boolean,
   localLab: boolean,
   allowedPorts?: readonly number[],
-  env: ConfigEnv = runtimeEnv(),
+  env?: ConfigEnv,
 ): boolean {
   const validProtocol = url.protocol === 'https:' || (localLab && url.protocol === 'http:')
   if (!validProtocol || url.username || url.password || url.hash) return false
@@ -1107,8 +1107,8 @@ export class RequestAdmissionEngine {
     this.options = options
   }
 
-  private env(): ConfigEnv {
-    return this.options.env ?? runtimeEnv()
+  private env(): ConfigEnv | undefined {
+    return this.options.env
   }
 
   private checkExplicitDenylist(origin: string, pathAndQuery: string): { matchedRule: string; reason: string } | null {

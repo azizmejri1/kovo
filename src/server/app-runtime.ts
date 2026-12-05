@@ -15,6 +15,7 @@
 import { resolve } from 'node:path'
 import { loadKovoConfig } from './app/config/index.ts'
 import type { KovoConfig } from './app/config/index.ts'
+import { bindRuntimeConfig, resolveSafetyConfig } from './core/config/index.ts'
 import { CanaryBroker } from './boundary/transport/canary-broker.ts'
 import {
   configureGlobalKillSwitch,
@@ -71,7 +72,11 @@ export interface AppRuntimeOptions {
    * Default `true` so standalone/test runtimes recover pre-crash rows at Store open before seeding new runs.
    */
   autoRecoverStore?: boolean
-  /** C15: pre-built typed config (DI / tests). Defaults to `loadKovoConfig()` over the live process env. */
+  /**
+   * C15: pre-built typed config (DI / tests). Defaults to `loadKovoConfig()` over the live process env.
+   * When provided it is bound process-wide (`bindRuntimeConfig`) so lower layers' `readRuntimeConfig()`
+   * (local-lab gate, operator ports, target-load knobs) serve it until this runtime is disposed.
+   */
   config?: Readonly<KovoConfig>
 }
 
@@ -162,6 +167,7 @@ export class AppRuntime {
   private canaryBrokerInstance: CanaryBroker | null
   private maintenanceInstance: StorageMaintenanceController | null = null
   private readonly disposers = new Map<string, () => void | Promise<void>>()
+  private readonly releaseBoundConfig: (() => void) | null
   private disposed = false
   private disposePromise: Promise<AppRuntimeDisposeReport> | null = null
   private startupRecoveryPromise: Promise<AppRuntimeStartupRecoveryReport> | null = null
@@ -169,7 +175,8 @@ export class AppRuntime {
 
   constructor(options: AppRuntimeOptions = {}) {
     this.config = options.config ?? loadKovoConfig()
-    this.dataDir = resolve(options.dataDir ?? this.config.safety.dataDir)
+    this.releaseBoundConfig = options.config ? bindRuntimeConfig(options.config) : null
+    this.dataDir = resolve(options.dataDir ?? resolveSafetyConfig(this.config).dataDir)
     this.useSharedStoreRegistry = options.useSharedStoreRegistry ?? false
     this.storeFactory = options.storeFactory
     this.defaultDrainTimeoutMs = options.defaultDrainTimeoutMs
@@ -613,6 +620,7 @@ export class AppRuntime {
     }
 
     this.disposed = true
+    this.releaseBoundConfig?.()
     const registry = getAppRuntimeRegistry()
     if (registry.get(this.dataDir) === this) {
       registry.delete(this.dataDir)
@@ -643,7 +651,7 @@ export class AppRuntime {
  * and Node ESM (`scripts/serve.ts`) share identical `AppRuntime`, `Store`, and `GlobalKillSwitch`.
  */
 export function getAppRuntime(options: AppRuntimeOptions = {}): AppRuntime {
-  const dir = resolve(options.dataDir ?? options.config?.safety.dataDir ?? dataDirectory())
+  const dir = resolve(options.dataDir ?? (options.config ? resolveSafetyConfig(options.config).dataDir : dataDirectory()))
   const registry = getAppRuntimeRegistry()
   const existing = registry.get(dir)
   if (existing && !existing.isDisposed) {
