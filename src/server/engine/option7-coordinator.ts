@@ -54,7 +54,11 @@ import {
   type SwarmMatrixSweepFiber,
   type SwarmTranscriptSink,
 } from './swarm-coordinator.ts'
-import type { SwarmToolOutcome, SwarmWorkerTurnDriver } from './swarm-worker.ts'
+import type {
+  SwarmToolOutcome,
+  SwarmWorkerTurnDriver,
+  TurnTerminationReason,
+} from './swarm-worker.ts'
 import {
   bumpToolCount,
   initialToolCounts,
@@ -116,7 +120,7 @@ export type {
 }
 
 /** Why a turn returned no actions without being served: a run stop, or a request-scoped (stage) abort. */
-export type Option7TurnTermination = 'budget_exhausted' | 'timed_out' | 'aborted' | 'request_aborted'
+export type Option7TurnTermination = TurnTerminationReason
 const TERMINATED_TURNS = new WeakMap<readonly InvestigatorAction[], Option7TurnTermination>()
 
 /** A fresh empty action list tagged as terminated, so callers never mistake a stop for an idle model turn. */

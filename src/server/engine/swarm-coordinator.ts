@@ -412,18 +412,25 @@ export class SwarmCoordinator {
     this.event('worker_finished', {
       workerId: summary.workerId,
       stopReason: summary.stopReason,
+      ...(summary.terminationReason !== undefined
+        ? { terminationReason: summary.terminationReason }
+        : {}),
       turns: summary.turnsUsed,
     })
     this.observeTermination(summary)
     this.pump()
   }
 
-  /** Run deadline / abort / budget surfaced by the turn driver, or a zero-action stall streak: stop pumping. */
+  /**
+   * Run deadline / abort / budget surfaced by the turn driver, or a zero-action stall streak: stop pumping.
+   * A request-scoped (`request_aborted`) termination ends only that worker; the swarm keeps pumping.
+   */
   private observeTermination(summary: SwarmWorkerSummary): void {
-    if (summary.stopReason === 'terminated') {
+    if (summary.stopReason === 'terminated' && summary.terminationReason !== 'request_aborted') {
       if (!this.abort.signal.aborted) {
         this.event('swarm.run_terminated', {
           workerId: summary.workerId,
+          terminationReason: summary.terminationReason ?? null,
           unitsDropped: this.units.length,
           pendingDropped: this.pending.length,
         })

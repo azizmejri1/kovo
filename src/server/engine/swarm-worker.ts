@@ -76,12 +76,15 @@ export interface SwarmWorkerTurnRequest {
   readonly signal?: AbortSignal
 }
 
+/** Why the driver served no turn: a run stop (budget / deadline / abort), or a request-scoped (stage) abort. */
+export type TurnTerminationReason = 'budget_exhausted' | 'timed_out' | 'aborted' | 'request_aborted'
+
 export interface SwarmWorkerTurnResult {
   readonly actions: readonly SwarmWorkerAction[]
   readonly text?: string
   readonly thinking?: string
   /** Set when the driver served no turn because the run (or this request) stopped: deadline / abort / budget. */
-  readonly terminated?: string
+  readonly terminated?: TurnTerminationReason
 }
 
 export type SwarmWorkerTurnDriver = (req: SwarmWorkerTurnRequest) => Promise<SwarmWorkerTurnResult>
@@ -149,6 +152,8 @@ export interface SwarmWorkerSummary {
   readonly confirmedFindings: number
   readonly spawned: number
   readonly stopReason: SwarmWorkerStopReason
+  /** Set iff `stopReason === 'terminated'`: the driver's concrete reason (the coordinator stops on run stops only). */
+  readonly terminationReason?: TurnTerminationReason
 }
 
 export interface WorkingSetMemoOptions {
@@ -407,7 +412,10 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
     actionsExecuted = 0,
     idle = 0,
     callSeq = 0
-  const summary = (stopReason: SwarmWorkerStopReason): SwarmWorkerSummary => ({
+  const summary = (
+    stopReason: SwarmWorkerStopReason,
+    terminationReason?: TurnTerminationReason,
+  ): SwarmWorkerSummary => ({
     workerId: spec.workerId,
     role: spec.role,
     turnsUsed,
@@ -415,6 +423,7 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
     confirmedFindings: state.confirmed,
     spawned: state.spawned,
     stopReason,
+    ...(terminationReason !== undefined ? { terminationReason } : {}),
   })
   const emit = (turn: number, entries: Option7TurnEntry[], text?: string, thinking?: string) => {
     const record = {
@@ -459,7 +468,7 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
       return summary(host.signal?.aborted ? 'aborted' : 'driver_error')
     }
     // A terminated turn was never served: not an idle turn, not a driver success, never a stall.
-    if (res.terminated !== undefined) return summary('terminated')
+    if (res.terminated !== undefined) return summary('terminated', res.terminated)
     opts.onDriverOutcome?.({ ok: true })
     turnsUsed += 1
     const entries: Option7TurnEntry[] = []

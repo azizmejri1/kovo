@@ -517,7 +517,50 @@ describe('SwarmCoordinator', () => {
     assert.ok(!result.workers.some(w => w.stopReason === 'stalled'))
     const stop = events.find(([kind]) => kind === 'swarm.run_terminated')
     assert.ok(stop, 'expected swarm.run_terminated')
+    assert.equal(stop[1].terminationReason, 'timed_out')
     assert.equal(events.filter(([kind]) => kind === 'swarm.run_terminated').length, 1)
+    const terminated = result.workers.filter(w => w.stopReason === 'terminated')
+    assert.ok(terminated.length > 0)
+    assert.ok(terminated.every(w => w.terminationReason === 'timed_out'))
+    const finished = events.filter(
+      ([kind, d]) => kind === 'worker_finished' && d.stopReason === 'terminated',
+    )
+    assert.ok(finished.every(([, d]) => d.terminationReason === 'timed_out'))
+  })
+
+  it('a request-scoped (request_aborted) termination ends only that worker: the swarm keeps pumping', async () => {
+    const routes = Array.from({ length: 6 }, (_, i) => route(A, 'GET', `/r${i}/items`))
+    let calls = 0
+    const driver: SwarmWorkerTurnDriver = async () => {
+      calls += 1
+      return calls === 1
+        ? { actions: [], terminated: 'request_aborted' }
+        : { actions: [{ tool: 'complete' }] }
+    }
+    const events: string[] = []
+    const result = await withTimeout(
+      runSwarm({
+        runId: 'r-request-abort',
+        origins: [A],
+        routes,
+        knowledge: knowledge(routes),
+        driver,
+        executeTool: noTools,
+        transcript: memorySink(),
+        hunterPoolMin: 1,
+        hunterPoolMax: 2,
+        maxTotalTurns: 10_000,
+        maxTurnsPerWorker: 3,
+        onEvent: kind => events.push(kind),
+      }),
+      2_000,
+      'request abort',
+    )
+    const aborted = result.workers.filter(w => w.terminationReason === 'request_aborted')
+    assert.equal(aborted.length, 1)
+    assert.equal(aborted[0]?.stopReason, 'terminated')
+    assert.ok(!events.includes('swarm.run_terminated'))
+    assert.ok(result.workers.length > 1, `workers=${result.workers.length}`)
   })
 
   it('the live v9 turn driver tags deadline / budget stops so they never read as an idle model turn', async () => {
