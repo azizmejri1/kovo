@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path'
 import type { z } from 'zod'
 import { providerSettings } from '../../../domain.ts'
 import type { ProviderSettings, PublicModelProfile, RoleAffinity } from '../../../domain.ts'
-import { resolveProfilePricing } from '../../provider-runtime-policy.ts'
+import { preserveExistingContextWindow, resolveProfilePricing } from '../../provider-runtime-policy.ts'
 import { classifyProviderFailure, testProvider } from './provider.ts'
 import { decideProfileCooldown } from './failure-policy.ts'
 import { consumeProfileCooldownHandoff } from './provider-stream.ts'
@@ -494,7 +494,7 @@ export async function checkModelConnection(
   storage: Store = defaultStore(),
 ): Promise<{ ok: true }> {
   const existing = typeof input.id === 'string' ? findExistingProfile(storage, { id: input.id }) : undefined
-  const normalizedInput = normalizeModelProfilePricingInput(input, { existing })
+  const normalizedInput = preserveExistingContextWindow(normalizeModelProfilePricingInput(input, { existing }), existing)
   const parsed = providerSettings.parse(normalizedInput)
   const resolvedKey = resolveEffectiveKey(storage, parsed, existing)
   const effective = { ...parsed, key: resolvedKey }
@@ -531,10 +531,13 @@ export async function saveModelProfile(
   options: { skipConnectionCheck?: boolean; requireExplicitPricing?: boolean } = {},
 ): Promise<{ ok: true; id: string }> {
   const existingPreParse = typeof input.id === 'string' ? findExistingProfile(storage, { id: input.id }) : undefined
-  const normalizedInput = normalizeModelProfilePricingInput(input, {
-    existing: existingPreParse,
-    requireExplicitPricing: options.requireExplicitPricing,
-  })
+  const normalizedInput = preserveExistingContextWindow(
+    normalizeModelProfilePricingInput(input, {
+      existing: existingPreParse,
+      requireExplicitPricing: options.requireExplicitPricing,
+    }),
+    existingPreParse,
+  )
   const settings = providerSettings.parse(normalizedInput)
   const existing = existingPreParse ?? findExistingProfile(storage, settings)
   const rotatingKey = Boolean(settings.key)

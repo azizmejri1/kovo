@@ -2,11 +2,13 @@
  * Provider option/config types, transport tunables, cost + transcript-token estimation, and the
  * telemetry / proactive-cooldown helpers shared by the facade, stream, and pool modules.
  */
+import { createHash } from 'node:crypto'
 import type { ProviderSettings, RoleAffinity, ThinkingLevel } from '../../../domain.ts'
 import type { ProviderFailureKind, UsageCallback } from '../../core/ports/llm-judge.ts'
 import type { ProviderCircuitBreakerRouter } from '../../engine/provider-circuit-breaker.ts'
 import {
   resolveBillingPricing,
+  resolveCacheWriteCostPerMtok,
   type ProviderCallPurpose,
   type ProviderRuntimePolicy,
 } from '../../provider-runtime-policy.ts'
@@ -22,8 +24,13 @@ import type { ProviderResponseCooldown } from './provider-transport-hooks.ts'
 import { noteLatestProviderFailureForProfile } from './retry-backoff.ts'
 import {
   recordProviderUsageTelemetry,
+  recordTurnContext,
   type ProviderUsageTelemetryInput,
 } from './token-telemetry.ts'
+
+function nonNegativeTokens(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
+}
 
 export type Protocol = 'openai-responses' | 'anthropic-messages' | 'openai-completions'
 
@@ -117,18 +124,96 @@ export type ProviderOptions = {
   resolveHost?: (hostname: string) => Promise<string[]>
 }
 
+const SESSION_KEY_ASSET_CHARS = 8
+const SESSION_KEY_WORKER_CHARS = 18
+
+function sessionKeyHash(value: string, chars: number): string {
+  return createHash('sha256').update(value).digest('hex').slice(0, chars)
+}
+
+function sessionKeySegment(raw: string, maxChars: number): string {
+  const cleaned = String(raw ?? '').replace(/[^A-Za-z0-9_.-]/g, '_')
+  if (cleaned && cleaned.length <= maxChars && cleaned === raw) return cleaned
+  // Lossy or long segments keep a readable prefix plus a digest of the RAW value so distinct inputs never collide.
+  const digest = sessionKeyHash(String(raw ?? ''), 8)
+  const prefixChars = Math.max(0, maxChars - digest.length - 1)
+  return prefixChars > 0 ? `${cleaned.slice(0, prefixChars)}~${digest}` : digest.slice(0, maxChars)
+}
+
+/**
+ * Compact, collision-free prompt-cache / session-affinity key `kovo:<runHash12>:v9:<asset>:<worker>` (<= 48 chars), so
+ * OpenAI's 64-char `prompt_cache_key` clamp never truncates `hunter-1` and `hunter-10..19` (or `sibling_sweep-*`) onto
+ * the same key. Short safe worker ids are kept verbatim; long or unsafe segments become `prefix~digest8`.
+ */
+export function formatCompactSessionKey(runId: string, assetId: string, branchId: string): string {
+  const run = sessionKeyHash(String(runId ?? ''), 12)
+  const asset = sessionKeySegment(assetId, SESSION_KEY_ASSET_CHARS)
+  const worker = sessionKeySegment(branchId, SESSION_KEY_WORKER_CHARS)
+  return `kovo:${run}:v9:${asset}:${worker}`
+}
+
+/** OpenAI clamps `prompt_cache_key` to 64 chars; longer keys collide once truncated. */
+const PROMPT_CACHE_KEY_LIMIT_CHARS = 64
+const V9_SESSION_KEY_RE = /^kovo:([^:]+):v9:([^:]+):(.+)$/
+
+/**
+ * Wire-boundary session key: keys within the 64-char `prompt_cache_key` clamp pass through unchanged (sim servers and
+ * cassettes parse them); longer v9 keys become `formatCompactSessionKey(...)`, any other long key a digest-suffixed
+ * 64-char form, so truncation can never merge `hunter-1` with `hunter-1x`.
+ */
+export function compactWireSessionKey(key: string | undefined): string | undefined {
+  if (!key || key.length <= PROMPT_CACHE_KEY_LIMIT_CHARS) return key
+  const v9 = V9_SESSION_KEY_RE.exec(key)
+  if (v9) return formatCompactSessionKey(v9[1]!, v9[2]!, v9[3]!)
+  const digest = sessionKeyHash(key, 16)
+  return `${key.slice(0, PROMPT_CACHE_KEY_LIMIT_CHARS - digest.length - 1)}~${digest}`
+}
+
+/** `{ cacheWriteInputTokens }` telemetry field when the usage snapshot reports cache writes, else `{}`. */
+export function cacheWriteTelemetry(usage: { cacheWriteInputTokens?: number }): {
+  cacheWriteInputTokens?: number
+} {
+  return usage.cacheWriteInputTokens ? { cacheWriteInputTokens: usage.cacheWriteInputTokens } : {}
+}
+
+/** `estimateCostUsd` over an SSE usage snapshot (cache reads + cache writes). */
+export function estimateUsageCostUsd(
+  profile: ProviderConfig,
+  usage: {
+    inputTokens: number
+    outputTokens: number
+    cachedInputTokens: number
+    cacheWriteInputTokens?: number
+  },
+): number {
+  return estimateCostUsd(
+    profile,
+    usage.inputTokens,
+    usage.outputTokens,
+    usage.cachedInputTokens,
+    usage.cacheWriteInputTokens,
+  )
+}
+
+/**
+ * Token-rate USD estimate. `inputTokens` is the total prompt count; `cachedInputTokens` bill at the cached rate,
+ * `cacheWriteInputTokens` at the explicit cache-write rate (default 1.25x input), and the rest at the input rate.
+ */
 export function estimateCostUsd(
   profile: ProviderConfig,
   inputTokens: number,
   outputTokens: number,
   cachedInputTokens = 0,
+  cacheWriteInputTokens = 0,
 ): number {
   const pricing = resolveBillingPricing(profile)
   const cached = Math.max(0, Math.min(inputTokens, cachedInputTokens))
-  const uncached = Math.max(0, inputTokens - cached)
+  const cacheWrite = Math.max(0, Math.min(inputTokens - cached, cacheWriteInputTokens || 0))
+  const uncached = Math.max(0, inputTokens - cached - cacheWrite)
   return (
     (uncached * pricing.inputCostPerMtok +
       cached * pricing.cachedInputCostPerMtok +
+      cacheWrite * resolveCacheWriteCostPerMtok(profile, pricing) +
       outputTokens * pricing.outputCostPerMtok) /
     1_000_000
   )
@@ -292,6 +377,19 @@ export function createTelemetryEmitter(
     if (hasRunId) {
       try {
         recordProviderUsageTelemetry(payload)
+        // Every usage-bearing model call is one turn for the prompt-size quartile buckets.
+        if (nonNegativeTokens(payload.inputTokens) > 0) {
+          recordTurnContext({
+            runId: effectiveRunId,
+            profileId: payload.profileId,
+            inputTokens: payload.inputTokens,
+            cachedInputTokens: payload.cachedInputTokens,
+            cacheWriteInputTokens: payload.cacheWriteInputTokens,
+            outputTokens: payload.outputTokens,
+            reasoningTokens: payload.reasoningTokens,
+            ...(payload.elapsedMs !== undefined ? { elapsedMs: payload.elapsedMs } : {}),
+          })
+        }
       } catch {
         /* telemetry must never throw */
       }

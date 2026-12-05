@@ -232,8 +232,9 @@ describe('R2-21 provider runtime policy and cost ledger', () => {
       // Compaction reserve is derived per profile contextWindow/maxTokens (never hardcoded to 1M primary)
       const smallCtx = resolveProviderRuntimePolicy({ model: 'small-32k', contextWindow: 32_000, maxTokens: 4_096 }, { env: {} })
       const largeCtx = resolveProviderRuntimePolicy({ model: 'large-1m', contextWindow: 1_048_576, maxTokens: 16_384 }, { env: {} })
-      assert.ok(smallCtx.compactionReserveTokens < largeCtx.compactionReserveTokens, 'smaller context window must yield smaller compaction reserve')
-      assert.ok(smallCtx.compactionReserveTokens <= Math.floor(32_000 * 0.35), 'compaction reserve must stay bounded to candidate window')
+      assert.ok(smallCtx.contextBudget.inputBudget < largeCtx.contextBudget.inputBudget, 'smaller context window must yield a smaller input budget')
+      const smallBudget = smallCtx.contextBudget
+      assert.ok(smallBudget.compactAtTokens + smallBudget.maxOutputTokens < 32_000, 'compaction threshold must stay inside the window')
     })
 
     test('providerPool recomputes ProviderRuntimePolicy per failover candidate', async () => {
@@ -322,8 +323,8 @@ describe('R2-21 provider runtime policy and cost ledger', () => {
       assert.equal(observedPolicies[1]!.firstEventTimeoutMs, REASONING_NO_TOKEN_WATCHDOG_MS)
       assert.equal(observedPolicies[1]!.contextWindow, 256_000)
       assert.ok(
-        observedPolicies[1]!.compactionReserveTokens > observedPolicies[0]!.compactionReserveTokens,
-        'failover candidate must recompute its own compactionReserveTokens',
+        observedPolicies[1]!.contextBudget.inputBudget > observedPolicies[0]!.contextBudget.inputBudget,
+        'failover candidate must recompute its own contextBudget',
       )
       assert.equal(observedPolicies[1]!.pricing.outputCostPerMtok, 20.0)
     })

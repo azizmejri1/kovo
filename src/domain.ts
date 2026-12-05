@@ -1258,6 +1258,30 @@ export const DEFAULT_PROVIDER = {
   outputCostPerMtok: 0.60,
 }
 
+/** Conservative context window for unknown / custom / local models that omit an explicit `contextWindow`. */
+export const CONSERVATIVE_UNKNOWN_CONTEXT_WINDOW = 32_768
+/** Smallest explicit profile context window accepted (small local models). */
+export const MIN_EXPLICIT_CONTEXT_WINDOW = 8_192
+
+/**
+ * DeepSeek V4.1 Flash served under any provider's model alias, case-insensitive: vendor-prefixed or bare, any date
+ * suffix (`deepseek/deepseek-v4.1-flash-1017`, `DeepSeek-V4.1-Flash-1017`, `deepseek-v4.1-flash`, `<vendor>-dsv41flash-1017`).
+ */
+const FLASH_FAMILY_MODEL_RE = /(?:^|[/:_-])(?:deepseek[-_.]?v4[-_.]?1|dsv4[-_.]?1)[-_.]?flash(?:$|[-_.:@])/i
+export function isFlashFamilyModelId(model: string | undefined | null): boolean {
+  if (typeof model !== 'string') return false
+  const trimmed = model.trim()
+  return trimmed.toLowerCase() === DEFAULT_PROVIDER.model.toLowerCase() || FLASH_FAMILY_MODEL_RE.test(trimmed)
+}
+
+/**
+ * Default context window when a profile omits `contextWindow`: only the known 1M Flash family inherits
+ * `DEFAULT_PROVIDER.contextWindow`; every other model gets the conservative 32K floor (never a silent 1M).
+ */
+export function defaultContextWindowForModel(model: string | undefined | null): number {
+  return isFlashFamilyModelId(model) ? DEFAULT_PROVIDER.contextWindow : CONSERVATIVE_UNKNOWN_CONTEXT_WINDOW
+}
+
 export function isLocalModelEnvEnabled(): boolean {
   return typeof process !== 'undefined' && (
     process.env?.KOVO_OFFLINE === '1' ||
@@ -1346,7 +1370,7 @@ export const providerSettings = z.object({
   key: z.string().trim().max(512).default(''),
   priority: z.number().int().min(0).max(1000).default(100),
   enabled: z.boolean().default(true),
-  contextWindow: z.number().int().min(32_000).max(2_000_000).default(DEFAULT_PROVIDER.contextWindow),
+  contextWindow: z.number().int().min(MIN_EXPLICIT_CONTEXT_WINDOW).max(2_000_000).optional(),
   maxTokens: z.number().int().min(512).max(393_216).default(DEFAULT_PROVIDER.maxTokens),
   thinkingLevel: z.enum(thinkingLevels).default(DEFAULT_PROVIDER.thinkingLevel),
   roleAffinity: z.enum(roleAffinities).default(DEFAULT_PROVIDER.roleAffinity),
@@ -1363,7 +1387,7 @@ export const providerSettings = z.object({
   if (val.key.length < 8 || !/^[\x21-\x7e]+$/.test(val.key)) {
     ctx.addIssue({ code: 'custom', path: ['key'], message: 'API key must be 8-512 printable ASCII characters.' })
   }
-})
+}).transform(val => ({ ...val, contextWindow: val.contextWindow ?? defaultContextWindowForModel(val.model) }))
 
 export type ProviderSettings = z.output<typeof providerSettings>
 
