@@ -63,7 +63,45 @@ describe('localPinReason / buildJobPlan: clean resumes are remote-eligible', () 
       worktree: WT,
       detachDuringRemote: true,
     })
-    assert.match(plan.runBatchJob.cmd, new RegExp(`--resume-tip'? '?${SHA}`))
+    assert.doesNotMatch(plan.runBatchJob.cmd, /--resume-tip/)
+    assert.match(plan.runBatchJob.cmd, new RegExp(`KOVO_RESUME_TIP=${SHA}`))
+  })
+
+  it('remote resume never passes --resume-tip to an older branch worker-exec; local still gets the tip', () => {
+    const { cmd } = cli.buildJobPlan(job, ctx(), { prompt: 'brief' }).runBatchJob
+    // Stub `node` records argv + KOVO_RESUME_TIP, like a pre-179bac2c worker-exec that rejects unknown flags.
+    const bin = tmp()
+    writeFileSync(
+      join(bin, 'node'),
+      '#!/bin/sh\nfor a in "$@"; do [ "$a" = --resume-tip ] && { echo "unknown option --resume-tip"; exit 2; }; done\n' +
+        'echo "tip=${KOVO_RESUME_TIP:-}"\n',
+      { mode: 0o755 },
+    )
+    const run = (remote: string) =>
+      execFileSync('bash', ['-c', cmd], {
+        encoding: 'utf8',
+        env: {
+          HOME: bin,
+          PATH: `${bin}:/usr/bin:/bin`,
+          KOVO_POOL_REMOTE: remote,
+          KOVO_DISPATCH_CLAUDE_BIN: 'x',
+        },
+      }).trim()
+    assert.equal(run('1'), 'tip=')
+    assert.equal(run('0'), `tip=${SHA}`)
+    assert.throws(
+      () =>
+        cli.buildJobCommand({
+          stream: 's',
+          mode: 'implement',
+          model: 'opus',
+          baseSha: SHA,
+          localWorktree: WT,
+          promptB64: 'eA==',
+          resumeTip: 'x;rm',
+        }),
+      /commit sha/,
+    )
   })
 
   it('dirty worktree, --pool local, unresolvable tip, or a ctx without probes -> concrete local pin', () => {

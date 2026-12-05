@@ -87,6 +87,8 @@ export { parseJobLog, resolveJobExit, runJobDone } from './lib/kovo-dispatch-res
 
 const STREAM_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const SHA_RE = /^[0-9a-f]{40}$/
+/** Local-only resume tip handoff (older worker-exec versions ignore unknown env, unlike unknown flags). */
+const RESUME_TIP_ENV = 'KOVO_RESUME_TIP'
 const JOB_KEYS = new Set(['stream', 'promptFile', 'model', 'mode', 'out', 'kernelReview'])
 
 export const USAGE = `Usage:
@@ -384,11 +386,14 @@ export function buildJobCommand({ stream, mode, model, baseSha, localWorktree, p
     '--model', model,
     '--base', baseSha,
     ...(localWorktree ? ['--local-worktree', localWorktree] : []),
-    ...(resumeTip ? ['--resume-tip', resumeTip] : []),
     '--prompt-b64', promptB64,
   ]
+  if (resumeTip && !SHA_RE.test(resumeTip)) throw new KovoDispatchUsageError(`resume tip must be a commit sha: ${resumeTip}`)
   return [
     `if [ "\${KOVO_POOL_REMOTE:-0}" = 1 ]; then PATH="${REMOTE_PATH_PREFIX}:$PATH"; export PATH; if [ -f "${ANTHROPIC_ENV_FILE}" ]; then . "${ANTHROPIC_ENV_FILE}"; fi; fi`,
+    // The resume tip rides a local-only env var, never a CLI flag: a remote worktree is a fresh checkout of the
+    // branch tip whose (possibly older) worker-exec rejects unknown flags, and it never needs re-attaching.
+    ...(resumeTip ? [`if [ "\${KOVO_POOL_REMOTE:-0}" != 1 ]; then ${RESUME_TIP_ENV}=${resumeTip}; export ${RESUME_TIP_ENV}; fi`] : []),
     'if [ -z "${KOVO_DISPATCH_CLAUDE_BIN:-}" ]; then KOVO_DISPATCH_CLAUDE_BIN="$(command -v claude || echo claude)"; export KOVO_DISPATCH_CLAUDE_BIN; fi',
     `exec node ${SELF_REL} ${args.map(shellQuote).join(' ')}`,
   ].join('\n')
@@ -600,6 +605,15 @@ function parseWorkerExecArgs(argv) {
   return o
 }
 
+/** Local resume tip: legacy `--resume-tip` flag, else the local-only env var buildJobCommand sets (sha-validated). */
+function resolveResumeTip(o, env) {
+  if (o.resumeTip) return o.resumeTip
+  const v = env[RESUME_TIP_ENV]
+  if (v === undefined || v === '') return null
+  if (!SHA_RE.test(v)) throw new KovoDispatchUsageError(`worker-exec: ${RESUME_TIP_ENV} needs a commit sha`)
+  return v
+}
+
 /** Commit whatever a failed remote implement worker left (never the handoff file / module symlinks). */
 function rescueRemoteWorktree(wt, { stream, exitCode, git = defaultGit }) {
   git(wt, ['add', '-A', '--', '.', `:(exclude)${HANDOFF_FILENAME}`, ':(exclude)node_modules', ':(exclude)worker/node_modules'])
@@ -637,7 +651,7 @@ export async function runWorkerExec(argv, deps = {}) {
   let worktree = cwd
   if (o.mode === 'implement' && !remote) {
     worktree = o.localWorktree
-    if (o.resumeTip) {
+    if (resolveResumeTip(o, env)) {
       // A remote-eligible resume placed (or fallen back) local: re-attach the worktree detached for the pull-back.
       const re = reattachResumeWorktree({ worktree, branch: `${BRANCH_PREFIX}${o.stream}`, git: deps.git })
       if (!re.ok) {
@@ -733,7 +747,7 @@ export function prepareResume(job, { git = defaultGit, say = () => {} } = {}) {
   job.placement = { ...job.placement, candidates: ['local'], pinnedLocal: d.reason, remoteEligible: false }
   job.remote = null
   const { remoteBranch: _drop, ...rb } = job.runBatchJob
-  job.runBatchJob = { ...rb, remoteBundle: false, remoteBaseRef: job.baseSha } // --resume-tip on an attached worktree is a no-op
+  job.runBatchJob = { ...rb, remoteBundle: false, remoteBaseRef: job.baseSha } // a resume tip on an attached worktree is a no-op
   return job
 }
 
