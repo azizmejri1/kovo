@@ -1,16 +1,15 @@
 /**
- * V10 Recall Accelerator — Run-scoped Confirmed Endpoint Ledger & Prompt Digest.
+ * V10 Recall Accelerator — Run-scoped Confirmed Endpoint Ledger.
  *
  * Tracks every confirmed `(origin, method, pathTemplate/operationKey, vulnClass/family)` per
  * `Option7Engine` run (from `matrix_sweep`, `verify_chain`, and `submit_verify_script`), short-circuits duplicate `verify_chain` calls before they burn
- * auto-choreography exchanges or `structuralVerifyRejects` cap slots, and renders a compact
- * (<= 600 char) confirmed/remaining status block for the investigator's initial and rolling turns.
+ * auto-choreography exchanges or `structuralVerifyRejects` cap slots, and remembers permanent
+ * non-recoverable verify rejects so the same dead operation is never retried.
  *
  * Strictly run-scoped (zero module-level mutable state), zero dynamic or prose RegExp (WS-20),
  * and fail-closed on distinct endpoints, distinct protocol operations, and distinct vuln classes.
  */
-import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
-import type { CodeAuditHypothesis, ExecutableLeadInput, SecurityInvariantKind } from './engine-types.ts'
+import type { SecurityInvariantKind } from './engine-types.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { GridRoute } from './proxy-grid.ts'
 
@@ -89,14 +88,6 @@ export interface MatchConfirmedEndpointInput {
   readonly implicitInvariant?: boolean
 }
 
-export interface ConfirmedStatusDigestInput {
-  readonly ledger: ConfirmedEndpointLedger
-  readonly matrixRemainingLeads?: readonly ExecutableLeadInput[]
-  readonly policyLeads?: readonly MissingRoleGuardLead[]
-  readonly codeAuditHypotheses?: readonly CodeAuditHypothesis[]
-  readonly assetRoutes?: readonly GridRoute[]
-}
-
 interface NormalizedKnownRoute {
   readonly origin: string
   readonly method: string
@@ -105,12 +96,6 @@ interface NormalizedKnownRoute {
   readonly staticCount: number
 }
 
-const MAX_CONFIRMED_DIGEST_CHARS = 600
-const DIGEST_HEADER = '## Confirmed & Remaining Status'
-const CONFIRMED_PREFIX = 'Already confirmed (DO NOT re-probe or re-verify): ['
-const REMAINING_PREFIX = 'Remaining unconfirmed leads/anomalies (PRIORITIZE THESE): ['
-const NON_QUALIFYING_PREFIX = 'Non-qualifying (STOP retrying): ['
-const MAX_DIGEST_NON_QUALIFYING_ITEMS = 4
 const NON_RECOVERABLE_REJECT_CODES: readonly NonRecoverableRejectCode[] = [
   'missing_role_restriction_premise',
   'public_operation_veto',
