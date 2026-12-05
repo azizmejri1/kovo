@@ -64,6 +64,13 @@ import {
   type ScalarLeaf,
 } from './non-authz-choreo-primitives.ts'
 import {
+  choreoInputScope,
+  hasGraphqlErrors,
+  hasJsonRpcError,
+  isPlainObject,
+  pickReadbackBenignLeaf,
+} from './non-authz-choreo-envelope.ts'
+import {
   extractProtocolInputScope,
   framedReadback,
   protocolArmOf,
@@ -135,9 +142,6 @@ function resolveWriteSession(
   return persona ? { fact: last, actor: persona.id } : null
 }
 
-const isPlainObject = (v: unknown): v is Record<string, unknown> =>
-  v !== null && typeof v === 'object' && !Array.isArray(v)
-
 /** Request-body root of any supported envelope (`extractProtocolInputScope`: object, GraphQL, tRPC, JSON array). */
 const inputRoot = (raw: string | null | undefined) => extractProtocolInputScope(raw)?.root ?? null
 /** `deleteJsonPath` that descends through an array root's element (Server Action args / batch frames). */
@@ -146,16 +150,11 @@ function deleteAt(root: Record<string, unknown>, path: readonly string[]): void 
   if (isPlainObject(el)) deleteJsonPath(el, path.slice(1))
   else deleteJsonPath(root, path)
 }
+
 const inScope =
   (scope: readonly string[] | null) =>
   ([p]: ScalarLeaf): boolean =>
     !scope || (p.length > scope.length && scope.every((seg, i) => p[i] === seg))
-
-/** HTTP-2xx GraphQL envelope carrying a non-empty `errors` array (the write was refused). */
-function hasGraphqlErrors(fact: Readonly<HostExchangeFact>): boolean {
-  const json = parseJsonSafe(fact.rawResponseBody ?? '')
-  return isPlainObject(json) && Array.isArray(json.errors) && json.errors.length > 0
-}
 
 /** True when cited facts lack a complete 5-arm differential mass-assignment trace (1 write or identical writes). */
 export function needsMassAssignChoreography(facts: readonly Readonly<HostExchangeFact>[]): boolean {
@@ -225,7 +224,7 @@ function dtoPathsOf(
     ...sourceLog.orderedExchanges().filter(f => sameWriteOp(f, variantFact) && !isDecodedRead(f)),
   ]
   for (const f of writes) {
-    const input = extractProtocolInputScope(f.rawRequestBody)
+    const input = choreoInputScope(f.rawRequestBody)
     const sameScope = (input?.scope ?? null)?.join('.') === scope?.join('.')
     if (!input || !sameScope) continue
     for (const [p] of scalarLeaves(input.root).filter(inScope(scope)))
@@ -247,25 +246,18 @@ function synthesizeControlBody(
   const body = cloneJson(variantBody) as Record<string, unknown>
   for (const p of restrictedPaths) deleteAt(body, p)
   const emailMap = rotateUniqueEmails(body, ctrlSuffix)
-  for (const [p, v] of scalarLeaves(body).filter(inScope(scope))) {
+  // Nested copies of a restricted key anywhere in the input object (e.g. `data.role` + `data.settings.role`).
+  const restrictedKeys = new Set(restrictedPaths.map(p => p.at(-1)!))
+  for (const [p] of scalarLeaves(body).filter(inScope(scope)))
+    if (restrictedKeys.has(p.at(-1)!)) deleteAt(body, p)
+  // The kernel scans the WHOLE control body for the restricted value, so scrub outside the input scope too.
+  for (const [p, v] of scalarLeaves(body)) {
     if (!restrictedValues.has(v)) continue
     if (typeof v === 'string') setJsonPath(body, p, `${v}_ctrl_${ctrlSuffix}`)
     else deleteAt(body, p)
   }
   if (!scalarLeaves(body).filter(inScope(scope)).some(benignShape)) {
-    const beforeLeaves = scalarLeaves(beforeJson).filter(
-      ([p, v]) =>
-        typeof v === 'string' &&
-        v.trim().length > 0 &&
-        benignShape([p, v]) &&
-        !p.some(isProtoSeg) &&
-        !restrictedPaths.some(rp => rp.at(-1) === p.at(-1)) &&
-        !restrictedValues.has(v),
-    )
-    // DTO-overlapping readback leaves first; a GraphQL input object rejects any other key, so it never falls back.
-    const inDto = beforeLeaves.filter(([p]) => dto.paths.has(p.at(-1)!))
-    const pool = inDto.length > 0 || dto.strict ? inDto : beforeLeaves
-    const chosen = pool.find(([, v]) => !EMAIL_SHAPE_RE.test(String(v))) ?? pool[0]
+    const chosen = pickReadbackBenignLeaf(beforeJson, restrictedLeaves, dto)
     if (chosen) {
       const [rp, bv] = chosen
       const bp = dto.paths.get(rp.at(-1)!) ?? (scope ? [...scope, rp.at(-1)!] : rp)
@@ -305,7 +297,7 @@ export async function choreographMassAssignment(
   if (!session)
     return unavailable(`mass_assignment: mass_assign_${AUTH_ACTOR_REASON}`, AUTH_ACTOR_HINT)
   const { fact: variantFact, actor: writer } = session
-  const input = extractProtocolInputScope(variantFact.rawRequestBody)!
+  const input = choreoInputScope(variantFact.rawRequestBody)!
   const { root: variantBody, scope, frame } = input
   // A non-GET read (GraphQL / tRPC query) is compared in the kernel's coordinates: its decoded data payload.
   const readJson = (f: Readonly<HostExchangeFact>) =>
@@ -352,7 +344,10 @@ export async function choreographMassAssignment(
 
   const ctrlSuffix = randomBytes(UNIQUE_SUFFIX_HEX_BYTES).toString('hex')
   const varSuffix = randomBytes(UNIQUE_SUFFIX_HEX_BYTES).toString('hex')
-  const dto = { paths: dtoPathsOf(variantFact, sourceLog, scope), strict: input.kind === 'graphql' }
+  const dto = {
+    paths: dtoPathsOf(variantFact, sourceLog, scope),
+    strict: input.kind === 'graphql' || input.jsonRpc,
+  }
   const ctrl = synthesizeControlBody(
     variantBody,
     restrictedLeaves,
@@ -395,6 +390,11 @@ export async function choreographMassAssignment(
     return unavailable(
       `mass_assignment: the benign control write (restricted input field stripped) returned GraphQL errors (HTTP ${benignFact.status ?? 0})`,
       'Cite a GraphQL mutation whose input object stays valid without the restricted field (pass optional fields in variables).',
+    )
+  if (input.jsonRpc && hasJsonRpcError(benignFact))
+    return unavailable(
+      `mass_assignment: the benign control call (restricted argument stripped) returned a JSON-RPC error (HTTP ${benignFact.status ?? 0})`,
+      'Cite a JSON-RPC call whose arguments stay valid without the restricted field (include an ordinary writable argument).',
     )
   const cleanFact = await runGet(substituteQueryValues(readback.pathAndQuery, ctrl.emailMap))
   const probeFact = cleanFact ? await runWrite(variantBodyFresh) : null
