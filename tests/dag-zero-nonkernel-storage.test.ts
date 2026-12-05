@@ -159,6 +159,29 @@ describe('zero non-kernel storage edges', () => {
     assert.equal(store.runTelemetryRows.assignment(randomUUID()), undefined)
   })
 
+  test('typed repositories read the live store.db handle (a replaced handle is honoured)', t => {
+    const store = withStore(t)
+    const realDb = store.db
+    const failing = new Proxy(realDb, {
+      get(target, prop, receiver) {
+        if (prop === 'select') throw new Error('benign injected read fault')
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+    Object.defineProperty(store, 'db', { configurable: true, value: failing })
+    try {
+      assert.throws(
+        () => store.boundaryRows.listProjectPersonaRows(randomUUID()),
+        /benign injected/,
+      )
+      assert.throws(() => store.modelProfileRows.list(), /benign injected/)
+      assert.throws(() => store.runTelemetryRows.assignment(randomUUID()), /benign injected/)
+    } finally {
+      Object.defineProperty(store, 'db', { configurable: true, value: realDb })
+    }
+    assert.deepEqual(store.boundaryRows.listProjectPersonaRows(randomUUID()), [])
+  })
+
   test('lab repo resolution uses the registered mounted-repo reader', t => {
     const dir = mkdtempSync(join(tmpdir(), 'kovo-dag-zero-repos-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))

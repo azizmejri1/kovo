@@ -323,9 +323,9 @@ export class Store {
       this.findingsRepo = new FindingsRepository(this.session)
       this.runsRepo = new RunsRepository(this.session, this.projectsRepo, this.findingsRepo)
       this.nonceLedgerPersistence = new SqliteNonceLedgerPersistence(this.client)
-      this.boundaryRows = new BoundaryRowsRepository(this.db, this.workspace.id)
-      this.modelProfileRows = new ModelProfilesRepository(this.db, this.workspace.id)
-      this.runTelemetryRows = new RunTelemetryRowsRepository(this.db)
+      this.boundaryRows = new BoundaryRowsRepository(this, this.workspace.id)
+      this.modelProfileRows = new ModelProfilesRepository(this, this.workspace.id)
+      this.runTelemetryRows = new RunTelemetryRowsRepository(this)
       if (options.autoRecover !== false) recordStoreStartupReclaimedContainers(this, this.recover().reclaimedContainers)
     } catch (error) {
       if (rawClient) {

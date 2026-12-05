@@ -27,10 +27,15 @@ export interface RunCoverageTelemetry {
 }
 
 export class RunTelemetryRowsRepository {
-  private readonly db: StoreDb
+  /** The owning facade; `db` is read per query so a replaced `store.db` handle is always honoured. */
+  private readonly source: { readonly db: StoreDb }
 
-  constructor(db: StoreDb) {
-    this.db = db
+  constructor(source: { readonly db: StoreDb }) {
+    this.source = source
+  }
+
+  private get db(): StoreDb {
+    return this.source.db
   }
 
   coverageTelemetry(runId: string): RunCoverageTelemetry {

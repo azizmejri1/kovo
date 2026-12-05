@@ -13,12 +13,17 @@ type ModelProfileHealth = Pick<ModelProfileRow, 'healthState' | 'cooldownUntil'>
   Partial<Pick<ModelProfileRow, 'lastError'>>
 
 export class ModelProfilesRepository {
-  private readonly db: StoreDb
+  /** The owning facade; `db` is read per query so a replaced `store.db` handle is always honoured. */
+  private readonly source: { readonly db: StoreDb }
   private readonly workspaceId: string
 
-  constructor(db: StoreDb, workspaceId: string) {
-    this.db = db
+  constructor(source: { readonly db: StoreDb }, workspaceId: string) {
+    this.source = source
     this.workspaceId = workspaceId
+  }
+
+  private get db(): StoreDb {
+    return this.source.db
   }
 
   /** Workspace profiles by descending priority, then most recently updated. */
