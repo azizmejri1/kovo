@@ -139,9 +139,14 @@ export interface KernelFindingNarrative {
 const samePath = (a: string, b: string): boolean => (a.split('?')[0] ?? a).replace(/\/+$/, '') === (b.split('?')[0] ?? b).replace(/\/+$/, '')
 const statusText = (s: number | null | undefined): string | null => (typeof s === 'number' && s >= 100 && s <= 599 ? `HTTP ${s}` : null)
 
+const isNamedPersona = (p: string | null | undefined): p is string => typeof p === 'string' && !isAnonReplayPersona(p) && !isUnauthenticatedActor(p)
+/** An anonymous request the server rejected (401/403) is always a control arm, never the confirmed probe. */
+const isRejectedAnonymous = (persona: string | null | undefined, status: number | null | undefined): boolean => !isNamedPersona(persona) && (status === 401 || status === 403)
+const ok2xx = (s: number | null | undefined): boolean => typeof s === 'number' && s >= 200 && s < 300
+
 /** Classify who performed the terminal request: no credentials at all, one account against another's object, or one actor. */
 export function classifyKernelActors(hopActors: readonly (string | null | undefined)[], terminalExchangePersona?: string | null): { mode: KernelActorMode; attacker: string | null; victim: string | null } {
-  const named = (p: string | null | undefined): p is string => typeof p === 'string' && !isAnonReplayPersona(p) && !isUnauthenticatedActor(p)
+  const named = isNamedPersona
   const terminal = hopActors.length > 0 ? hopActors[hopActors.length - 1] : undefined
   const attacker = named(terminal) ? terminal : named(terminalExchangePersona) ? terminalExchangePersona : null
   const others = [...new Set(hopActors.filter(named))].filter(p => p !== attacker)
@@ -150,10 +155,53 @@ export function classifyKernelActors(hopActors: readonly (string | null | undefi
   return { mode: 'single_actor', attacker, victim: null }
 }
 
-/** The replayed terminal (probe) exchange on the finding's route, if the host recorded one. */
+/** The replayed terminal (probe) exchange on the finding's route, if the host recorded one (rejected anonymous controls never qualify). */
 function terminalExchangeOf(exchanges: readonly ReplayTranscriptExchange[], method: string, path: string): ReplayTranscriptExchange | null {
   const onRoute = exchanges.filter(ex => ex.method.toUpperCase() === method.toUpperCase() && samePath(ex.pathAndQuery, path))
-  return [...onRoute].reverse().find(ex => ex.sessionRole === 'probe') ?? [...onRoute].reverse().find(ex => ex.sessionRole !== 'control') ?? null
+  const cands = onRoute.filter(ex => !isRejectedAnonymous(ex.personaHandle, ex.status)).reverse()
+  return cands.find(ex => ex.sessionRole === 'probe') ?? cands.find(ex => ex.sessionRole !== 'control') ?? cands.find(ex => isNamedPersona(ex.personaHandle) && ok2xx(ex.status)) ?? null
+}
+
+/** The control exchange quoted next to the probe: an on-route control (or rejected anonymous arm) first, else the last control. */
+function controlExchangeOf(exchanges: readonly ReplayTranscriptExchange[], terminalEx: ReplayTranscriptExchange | null, method: string, path: string): ReplayTranscriptExchange | null {
+  const controls = exchanges.filter(ex => ex !== terminalEx && (ex.sessionRole === 'control' || isRejectedAnonymous(ex.personaHandle, ex.status))).reverse()
+  return controls.find(ex => ex.method.toUpperCase() === method.toUpperCase() && samePath(ex.pathAndQuery, path)) ?? controls[0] ?? null
+}
+
+/** Host-recorded exchange cited by a live claim adjudication (structural subset of `RecordedRequestExchange`). */
+export interface CitedClaimExchange {
+  readonly exchangeId: string
+  readonly origin: string
+  readonly method: string
+  readonly pathAndQuery: string
+  readonly status: number
+  readonly persona?: string
+}
+
+/** Explicit probe pointer named by an oracle claim (`flow_canary` / `intra_tenant_rbac`), if any. */
+export function claimProbeExchangeId(claim: object): string | null {
+  const id = (claim as { probeExchangeId?: unknown }).probeExchangeId
+  return typeof id === 'string' && id.trim() ? id : null
+}
+
+/**
+ * Role-tag the exchanges a live claim adjudication cited. The claim's explicit probe pointer always wins over chronology
+ * (a same-path anonymous control recorded AFTER the cross-tenant probe must never become the probe); without one, the
+ * last exchange on the receipt target that is not a rejected anonymous control is the probe. Everything else is a control.
+ */
+export function roleTaggedClaimSteps(cited: readonly CitedClaimExchange[], opts: { readonly probeExchangeId?: string | null; readonly targetPathAndQuery?: string | null }): ReplayTranscriptExchange[] {
+  const explicit = opts.probeExchangeId && cited.some(ex => ex.exchangeId === opts.probeExchangeId) ? opts.probeExchangeId : null
+  const probeId = explicit ?? cited.findLast(ex => ex.pathAndQuery === opts.targetPathAndQuery && !isRejectedAnonymous(ex.persona, ex.status))?.exchangeId
+  return cited.map(ex => ({
+    exchangeId: ex.exchangeId, origin: ex.origin, method: ex.method, pathAndQuery: ex.pathAndQuery, status: ex.status,
+    personaHandle: ex.persona ?? null, sessionRole: ex.exchangeId === probeId ? 'probe' : 'control',
+  }))
+}
+
+/** Replay-spec step roles: explicit host session roles when both arms are tagged, else first step control / rest probe. */
+export function replayStepRoles(steps: readonly Pick<ReplayTranscriptExchange, 'sessionRole'>[]): ('control' | 'probe')[] {
+  const explicit = steps.some(ex => ex.sessionRole === 'control') && steps.some(ex => ex.sessionRole !== 'control')
+  return steps.map((ex, idx) => (explicit ? (ex.sessionRole === 'control' ? 'control' : 'probe') : idx === 0 ? 'control' : 'probe'))
 }
 
 /** Generic object-level authz fallbacks that presuppose an authenticated actor (taxonomy `bola`, `CWE-639`). */
@@ -180,7 +228,7 @@ export function composeKernelFindingNarrative(input: KernelFindingNarrativeInput
   const route = routeOf(input.method, input.path)
   const exchanges = input.exchanges ?? []
   const terminalEx = terminalExchangeOf(exchanges, input.method, input.path)
-  const controlEx = [...exchanges].reverse().find(ex => ex.sessionRole === 'control') ?? null
+  const controlEx = controlExchangeOf(exchanges, terminalEx, input.method, input.path)
   const { mode: rawMode, attacker, victim } = classifyKernelActors(input.hopActors, terminalEx?.personaHandle)
   const authz = isAuthzVulnClass(input.vulnClass)
   const mode: KernelActorMode = rawMode === 'unauthenticated' && !authz ? 'single_actor' : rawMode
