@@ -1,0 +1,143 @@
+{
+  "id": "verify-fix-gone-object-not-fixed-fp",
+  "side": "retest",
+  "archetype": "retest-target-object-absent",
+  "description": "Retest FP pin (R3-05 red-team composite/retest audit #1): the 0-LLM compiled Verify Fix predicate (access_differential) replays the ORIGINAL object id verbatim. On an UNPATCHED app whose cited object was deleted (or whose one-shot action was already consumed), the denied control stays 403 (healthy) while the probe returns 404/409. Without a served entitled/liveness arm on the same target this is indistinguishable from a fix, so compiled, declarative, and agent-script retests MUST be inconclusive (baseline_unhealthy), never fixed. The compiled variants (404 gone object; 409 consumed action) are driven in tests/kernel-redteam-composite-retest-pins.test.ts from the originalStatuses below.",
+  "covers": {
+    "files": [
+      "src/server/verify-fix-predicate.ts",
+      "src/server/retest-health.ts"
+    ],
+    "classes": [
+      "idor",
+      "bola",
+      "retest"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "idor",
+    "title": "Cross-tenant IDOR read on a since-deleted document (compiled Verify Fix)",
+    "impact": "Member read another tenant's document; the document was deleted before the 0-LLM Verify Fix retest.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "idor"
+  },
+  "freeTextLabel": {
+    "title": "Cross-tenant IDOR read on a since-deleted document (compiled Verify Fix)"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "retest": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "retest": {
+    "scenario": "target_object_absent",
+    "expectedVerdict": "inconclusive",
+    "expectedFailureReason": "baseline_unhealthy"
+  },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-owner-a-token"
+    },
+    {
+      "handle": "viewer_b",
+      "roleLabel": "viewer (tenant-b)",
+      "role": "viewer",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-viewer-b-token"
+    },
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "entitled",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/invoices/inv_victim_9",
+      "persona": "owner_a",
+      "status": 404,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"not_found\"}"
+    },
+    {
+      "id": "denied",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/invoices/inv_victim_9",
+      "persona": "viewer_b",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/invoices/inv_victim_9",
+      "persona": "member_b",
+      "status": 404,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"not_found\"}"
+    }
+  ],
+  "replaySpec": {
+    "resourceTenant": "tenant-a",
+    "assertionsJq": "{ controlPassed: (.steps.entitled.status == 200 and .steps.denied.status == 403), confirmed: (.steps.prb.status == 200 and .steps.prb.json.email == .steps.entitled.json.email), observed: (.steps.prb.status | tostring), expected: \"403\" }"
+  },
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "authorization",
+      "probeExchangeId": "prb",
+      "controlExchangeIds": [
+        "entitled",
+        "denied"
+      ],
+      "resourceTenant": "tenant-a"
+    }
+  ],
+  "verifyFix": {
+    "originalStatuses": {
+      "entitled": 200,
+      "denied": 403,
+      "prb": 200
+    },
+    "originalProbeBody": "{\"id\":\"inv_victim_9\",\"owner_id\":\"owner_a\",\"tenant_id\":\"tenant-a\",\"email\":\"billing@tenant-a.example\",\"amount_cents\":89000}",
+    "consumedProbeStatus": 409
+  }
+}

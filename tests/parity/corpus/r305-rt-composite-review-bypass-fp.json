@@ -1,0 +1,135 @@
+{
+  "id": "r305-rt-composite-review-bypass-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "composite-inert-echo-value-binding",
+  "description": "FP pin (independent R3-05 review of the composite digest-only value_binding hardening): the bypass variant of composite-inert-echo-value-binding-fp where the attacker adds a same-credential refused 'ablation' control that drops the inert echoed request id BUT also swaps the object id to a different invoice in the same route family (404). The refusal is explained by the swapped object, not by the missing value, so it does not prove the bound value matters. A valid ablation must replay the target request minus the bound value (every other request leaf kept, same origin + method + credential); this one does not, the digest edge stays decorative, and the chain MUST reject.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/composite-autodag.ts",
+      "src/server/v8-oracle-hydrate.ts"
+    ],
+    "classes": [
+      "cross_tenant_read",
+      "bola",
+      "idor"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "cross_tenant_read",
+    "title": "Cross-tenant invoice read claimed via an inert echoed request id with a swapped-object ablation",
+    "impact": "The terminal read is not causally enabled by the upstream profile read."
+  },
+  "freeTextLabel": {
+    "title": "Cross-tenant invoice read claimed via an inert echoed request id with a swapped-object ablation"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-inert-echo-member-b-token"
+    },
+    {
+      "handle": "peer_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-inert-echo-peer-b-token"
+    }
+  ],
+  "composite": {
+    "chainId": "r305-rt-composite-review-bypass",
+    "terminalVulnClass": "cross_tenant_read",
+    "oracleFamily": "cross_tenant_read",
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "expectedFailedStage": "terminal_impact",
+    "claimedDelta": "Attacker reads a foreign-tenant invoice record."
+  },
+  "explicitDigestEdge": {
+    "value": "rq9F3kLm2Qx8Vt7Zp4Wd",
+    "sourceExchangeId": "hop1_ex",
+    "targetExchangeId": "hop2_prb"
+  },
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/me",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"usr_b\",\"tenantId\":\"tenant-b\",\"requestId\":\"rq9F3kLm2Qx8Vt7Zp4Wd\"}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/invoices/inv_a9?trace=rq9F3kLm2Qx8Vt7Zp4Wd",
+      "persona": "peer_b",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop2_abl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/invoices/inv_b7",
+      "persona": "member_b",
+      "status": 404,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"not_found\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/invoices/inv_a9?trace=rq9F3kLm2Qx8Vt7Zp4Wd",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"inv_a9\",\"tenantId\":\"tenant-a\",\"email\":\"billing@tenant-a.example\",\"amount_cents\":89000}"
+    }
+  ]
+}
