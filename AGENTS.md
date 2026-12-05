@@ -45,7 +45,9 @@ Never flip an engine, planner, or pipeline stage ON by default (default flag/env
    - multi-origin coverage (every in-scope origin reached, not just the seed origin);
    - tarpit host quarantine (a slow or hostile origin is quarantined and does not stall the run).
 2. **Layer 2 — real `docker-compose` + `docker-proxy` (`EXEC: "0"`) Web-RPC smoke:** the README compose topology (no `docker.sock` on `kovo`, worker containers spawned only through `docker-proxy`) drives the flipped path end to end over Web-RPC.
-3. **The PR proves it.** The flip PR (or its merge range) links both results from the merged tree. A flip that cannot show them stays default-OFF behind its flag. The same invariants gate releases through Layer 4 (`scripts/release-smoke-vm.sh`: `durableTranscriptTurns`, `phase0Completed`, `browserSandboxOk`, `zeroInternalProviderStrings`, `workerImageHandshakeOk` via `docker-proxy`).
+3. **The PR proves it.** The flip PR (or its merge range) links both results from the merged tree. A flip that cannot show them stays on its integration branch (see below). The same invariants gate releases through Layer 4 (`scripts/release-smoke-vm.sh`: `durableTranscriptTurns`, `phase0Completed`, `browserSandboxOk`, `zeroInternalProviderStrings`, `workerImageHandshakeOk` via `docker-proxy`).
+
+**Zero Pipeline Feature Flags.** Never add a new pipeline/stage flag (`KOVO_V<n>_*`, `KOVO_ENABLE_*`, `KOVO_*_V<n>`) to `main`. Certify a new stage on an integration branch (Layers 1–2), then merge it ON as the only path. `scripts/check-seam-reachability.ts` (worker-gate) fails any flag not in `scripts/pipeline-flags-baseline.json`, a down-only ratchet that Plan M3 drives to `[]` (`--update-baseline` only lowers it). The same guard fails dispatched tools that lack an `OPTION7_PI_TOOLS` schema, as well as an orphaned `prove_hypothesis` wiring or skill file.
 
 ## Independent kernel review lane (R3-05)
 

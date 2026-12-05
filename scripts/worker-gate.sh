@@ -159,6 +159,13 @@ static_checks_declare() {
   if [[ -f scripts/check-principal-topology.ts && -f src/server/engine/principal-topology.ts ]]; then
     static_check "principal-topology guard (no 2-tenant singleton resolver)" node scripts/check-principal-topology.ts
   fi
+  # Plan L3 S5 / M4 seam-reachability guard (<1.5s, parser-only): zero NEW pipeline feature flags (down-only
+  # ratchet in scripts/pipeline-flags-baseline.json), every executeInvestigatorAction tool has an OPTION7_PI_TOOLS
+  # schema, prove_hypothesis stays wired (schema + dispatch + prompt), no new orphan/phantom skills. Exports main().
+  # Registered only when the tree ships the baseline (synthetic fixture mini-repos copy worker-gate.sh without it).
+  if [[ -f scripts/check-seam-reachability.ts && -f scripts/pipeline-flags-baseline.json ]]; then
+    static_check "seam reachability + zero-new-pipeline-flags ratchet" node scripts/check-seam-reachability.ts
+  fi
   # Every static bare-package import reachable at runtime (scripts/serve.ts closure + src/server/**, plus
   # bundler externals in build/server/** whenever it exists, e.g. on merge-stream's merged tree) must
   # survive `npm ci --omit=dev` (v0.0.3 container boot crash: ERR_MODULE_NOT_FOUND 'typescript').
