@@ -367,24 +367,24 @@ export class ChainBuilder {
     const sd = this.roleTaggedStateDelta(opts.oracleInput, activeHops, preControl, postReadback)
     const wantsStateDelta = (opts.oracleFamily ?? normCls) === 'economic_conservation' || (!opts.oracleFamily && this.raceActionIds.length > 0 && Boolean(sd.baselineReadbackExchangeId && sd.finalReadbackExchangeId) && resolveUniversalPrimitive(normCls) === 'state_delta_and_conservation')
     const oracleInput = wantsStateDelta ? sd : (opts.oracleInput ? { ...opts.oracleInput } : undefined), inChain = new Set([...this.exchangeToHop.keys(), ...preControl, ...postReadback, ...(terminalExchangeId ? [terminalExchangeId] : [])]); const promo = activeHops.length === 1 && finalEdges.length === 0 && this.lastRaceHopId !== undefined && termHop.hopId === this.lastRaceHopId && finalTermHopId === termHop.hopId ? promoteRaceSetupHops(this.ctx._setupMutationsBefore(this.lastRaceSetupSeq).filter(m => !inChain.has(m.exchangeId)), termHop, this.lastRacePersona, new Set(this.hops.map(h => h.receipt.hopId))) : null
-    return {
-      chainId: this.chainId, terminalVulnClass: this.terminalVulnClass, replayMode: opts.replayMode ?? this.replayMode,
+    return { chainId: this.chainId, terminalVulnClass: this.terminalVulnClass, replayMode: opts.replayMode ?? this.replayMode,
       ...(opts.benchmarkMode ?? this.benchmarkMode !== undefined ? { benchmarkMode: opts.benchmarkMode ?? this.benchmarkMode } : {}),
       hops: promo ? [...promo.hops, termHop] : activeHops.map(h => h.receipt), causalEdges: promo ? promo.edges : finalEdges,
-      terminalImpact: {
-        terminalHopId: finalTermHopId, claimedImpact: opts.claimedImpact ?? opts.summary ?? termHop.claimedDelta,
+      terminalImpact: { terminalHopId: finalTermHopId, claimedImpact: opts.claimedImpact ?? opts.summary ?? termHop.claimedDelta,
         ...(terminalExchangeId ? { terminalExchangeId } : {}), ...(preControl.length ? { preChainControlExchangeIds: preControl } : {}),
         ...(postReadback.length ? { postChainReadbackExchangeIds: postReadback } : {}), ...(modeAFailureExchangeId ? { modeAFailureExchangeId } : {}),
         ...(opts.oracleFamily ? { oracleFamily: opts.oracleFamily } : {}), ...(oracleInput ? { oracleInput } : {}), ...(opts.proofReceipt ? { proofReceipt: opts.proofReceipt } : {}),
-      },
-    }
-  }
+      } } }
   get lastOrphanHint(): string | undefined { return this._orphanHint }; async prove(opts: ChainProveOptions = {}): Promise<CompositeVerificationResult> { const built = this.build(opts, true), pre = this.ctx._preflightComposite(built); if (pre) return pre; const res = await this.ctx.prove_composite(built); return !res.confirmed && this._orphanHint && !res.reason.includes('disconnected hop') ? { ...res, reason: `${res.reason} | ${this._orphanHint}` } : res }
 }
 /* ── Universal host-settled proofs: ONE claim-recording implementation shared by `VerifyContext` (this staged SDK) and the plain reproducer runtime (`reproducer.ts`), so `ctx.prove.*` / `ctx.promoteCapability` behave identically. ── */ /** `ctx.prove.<method>` -> `VerifyRpcServer` op (host runs every arm, kernel settles 2x, confirmations persist via `FindingSink`). */ export const UNIVERSAL_PROVE_OPS = Object.freeze({ isolation: 'prove.isolation', mutation: 'prove.mutation', headerContract: 'prove.headerContract', revocation: 'prove.revocation', conservation: 'prove.conservation' } as const)
-export type UniversalProveMethod = keyof typeof UNIVERSAL_PROVE_OPS; export type UniversalProveApi = { readonly [M in UniversalProveMethod]: (input: Record<string, unknown>) => Promise<Record<string, unknown>> }; const UNIVERSAL_PROVE_TIMEOUT_MS: Readonly<Record<UniversalProveMethod, number>> = { isolation: 70_000, mutation: 70_000, headerContract: 90_000, revocation: 90_000, conservation: 120_000 }
+export type UniversalProveMethod = keyof typeof UNIVERSAL_PROVE_OPS; export type UniversalProveApi = {
+  readonly [M in UniversalProveMethod]: (input: Record<string, unknown>) => Promise<Record<string, unknown>> }
+const UNIVERSAL_PROVE_TIMEOUT_MS: Readonly<Record<UniversalProveMethod, number>> = { isolation: 70_000, mutation: 70_000,
+  headerContract: 90_000, revocation: 90_000, conservation: 120_000 }
 /** Host RPC op behind `ctx.promoteCapability` (raw caller-supplied credential strings fail closed host-side). */ export const PROMOTE_CAPABILITY_RPC_OP = 'promoteCapability'
-export interface PromoteCapabilityInput { exchangeId?: string; exchange?: string | { exchangeId?: string } | null; leafPath: string; target?: 'bearer' | 'header' | 'cookie'; name?: string; [key: string]: unknown }
+export interface PromoteCapabilityInput { exchangeId?: string; exchange?: string | { exchangeId?: string } | null; leafPath: string
+  target?: 'bearer' | 'header' | 'cookie'; name?: string; [key: string]: unknown }
 export interface PromotedArm { readonly arm: string; readonly target: string; readonly sourceExchangeId: string; readonly leafPath: string }
 /** What a proof runtime supplies: its brokered RPC caller and its claim recorder (ok claims kept; failed ones explain the rejection). */ export interface ProofHost { callRpc(op: string, args: Record<string, unknown>, timeoutMs: number): Promise<unknown>; recordProofClaims(ok: boolean, claims: readonly VerifyClaim[]): void }; type ProofResultShape = { ok?: boolean; confirmed?: boolean; claim?: VerifyClaim; claims?: VerifyClaim[] }
 /** Claim-recording proof call: capability-normalized args, hydrated exchange arms, returned claims recorded against the verdict. */ export async function callProofVia<T extends ProofResultShape>(host: ProofHost, op: string, input: unknown, errMsg: string, timeoutMs: number, hydrateKeys?: readonly string[]): Promise<T> { if (!input || typeof input !== 'object') throw new Error(errMsg); const raw = await host.callRpc(op, normalizeProofCapabilities(input) as Record<string, unknown>, timeoutMs) as Record<string, unknown>, res = (hydrateKeys ? hydrateFields(raw, hydrateKeys) : raw) as unknown as T; host.recordProofClaims(res.ok !== false && res.confirmed !== false, Array.isArray(res.claims) ? res.claims : res.claim ? [res.claim] : []); return res }
@@ -396,7 +396,7 @@ export class VerifyContext {
   readonly claims: VerifyClaim[] = []; readonly expect: Expectations; readonly assert: Expectations
   private readonly defaultOrigin: string | undefined; private readonly transport: RpcTransport
   /** `ctx.http(target, opts)` + `.request/.send/.get/.post/.put/.patch/.delete/.head/.options` (see `HttpApi`); every form funnels through `httpCall`. */ readonly http: HttpApi = makeHttpApi((input, options) => this.httpCall(input, options))
-  private _prove: UniversalProveApi | undefined; private _lastRpcOp: string | null = null; private _lastFailedClaims: VerifyClaim[] = []; private _lastPreflightError: { rejectedBy: string; reason: string; evidence?: Record<string, unknown> } | null = null
+  private _lastRpcOp: string | null = null; private _lastFailedClaims: VerifyClaim[] = []; private _lastPreflightError: { rejectedBy: string; reason: string; evidence?: Record<string, unknown> } | null = null
   private readonly _setupLog: SetupMutation[] = []; private _setupSeq = 0; private readonly _sdkPreflight: SdkPreflightRecord[] = []; private readonly _hopStack: HopRecorder[] = []; private readonly _capOrigins = new Map<string, string>(); private readonly _capNoDefaultHeader = new Set<string>(); private readonly _exMeta = new Map<string, ExSealDiag>(); private readonly _exCarryover = new Map<string, string>()
   constructor() {
     const context = readContext()
@@ -597,11 +597,12 @@ export class VerifyContext {
   }
   oob_create(label = 'oob', origin?: string): Promise<OobHandle> { return this.oob.mint(label, origin) }; oob_mint(label = 'oob', origin?: string): Promise<OobHandle> { return this.oob.mint(label, origin) }
   oob_poll(handle: OobHandle | string, opts?: number | { timeoutMs?: number; immediateMs?: number }): Promise<OobCheck> { return this.oob.wait(handle, opts) }; oob_check(handle: OobHandle | string): Promise<OobCheck> { return this.oob.check(handle) }
-  private get proofHost(): ProofHost { return { callRpc: (op, args, timeoutMs) => this.callRpc(op, args, timeoutMs), recordProofClaims: (ok, claims) => this.recordProofClaims(ok, claims) } }
-  private callProof<T extends ProofResultShape>(op: string, input: unknown, errMsg: string, timeoutMs: number, hydrateKeys?: readonly string[]): Promise<T> { return callProofVia<T>(this.proofHost, op, input, errMsg, timeoutMs, hydrateKeys) }
+  private get proofHost(): ProofHost { return { callRpc: this.callRpc.bind(this), recordProofClaims: this.recordProofClaims.bind(this) } }
+  private callProof<T extends ProofResultShape>(op: string, input: unknown, errMsg: string, timeoutMs: number,
+    hydrateKeys?: readonly string[]): Promise<T> { return callProofVia<T>(this.proofHost, op, input, errMsg, timeoutMs, hydrateKeys) }
   prove_access_boundary(input: AccessBoundaryInput | Record<string, unknown>): Promise<AccessBoundaryProof> { return this.callProof<AccessBoundaryProof>('prove.accessBoundary', input, 'prove_access_boundary requires { controlPersona?, probePersona?, route, method?, boundaryClass?, vulnClass?, expectControlDenied? }.', 70_000, ['control', 'probe']) }
-  prove_persisted_mutation(input: PersistedMutationInput | Record<string, unknown>): Promise<PersistedMutationProof> { return provePersistedMutationVia(this.proofHost, input) }
-  /** Universal host-settled `ctx.prove.*` + `ctx.promoteCapability` (same implementation as the plain reproducer runtime). */
+  prove_persisted_mutation(input: PersistedMutationInput | Record<string, unknown>): Promise<PersistedMutationProof> {
+    return provePersistedMutationVia(this.proofHost, input) }; private _prove: UniversalProveApi | undefined
   get prove(): UniversalProveApi { return this._prove ??= createUniversalProveApi(this.proofHost) }
   promoteCapability(input: PromoteCapabilityInput): Promise<PromotedArm> { return promoteCapabilityVia(this.proofHost, input) }
   async prove_boolean_or_timing_diff(input: BooleanOrTimingDiffInput | Record<string, unknown>): Promise<DifferentialProof> {
