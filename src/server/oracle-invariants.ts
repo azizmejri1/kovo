@@ -1667,7 +1667,8 @@ export function assessAuthorizationImpact(input: ImpactInput): AuthorizationAsse
   }
   const disclosure = assessReadDisclosure({ steps, probe, allowSameTenantOrgFields: roleDifferential || crossTenant || boundaryControlDenied })
   base.disclosureFields = disclosure.fields
-  // A non-owner read mirroring the same-route owner reference is a public record, not an owner-scoped disclosure.
+  // Impact first: a read with no disclosure has nothing for the publicness veto (owner-mirrored = public) to veto.
+  if (!disclosure.satisfied) return no(`Read-only proof lacks impact evidence: ${disclosure.reason}`)
   const publicness = assessPublicness({ steps, probe, canaryMarkers: input.canaryMarkers })
   if (publicness.public && !roleDifferential) return no(`Read claim dismissed (publicness): ${publicness.reason}.`)
   if (disclosure.satisfied && !roleDifferential && !crossTenant && !boundaryControlDenied) {
@@ -1685,9 +1686,6 @@ export function assessAuthorizationImpact(input: ImpactInput): AuthorizationAsse
           : `Same-tenant read of owner-scoped field(s) (${disclosure.fields.slice(0, 6).join(', ')}) without a role/tenant differential: tenant content is readable by every member, so no private data was disclosed.`)
     }
     base.disclosureFields = privateFields
-  }
-  if (!disclosure.satisfied) {
-    return no(`Read-only proof lacks impact evidence: ${disclosure.reason}`)
   }
   return {
     required: true, satisfied: true,
