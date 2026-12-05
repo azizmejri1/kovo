@@ -13,6 +13,7 @@ import type { HostCanaryMintRecord, IntraTenantRbacExchange, TenancyCanaryExchan
 import { decodeProtocolRequest, decodeProtocolResponse, decodeRequestArgsMeta } from '../../protocol/operation-ir.ts'
 
 const ID_KEY_RE = /^(?:id|uuid|resourceid|objectid|recordid|entityid|itemid)$/i
+const SELF_ID_WORD_RE = /^(?:uid|guid|cuid|ulid|nanoid)$/
 const BASELINE_ID_RE = /^[A-Za-z0-9_.:-]{8,128}$/
 const GENERIC_BASELINE_RE = /^(?:default|example|sample|public|shared|global|system|template|welcome|onboarding|demo|test|null|undefined|0+)$/i
 const PUBLIC_TENANTS: ReadonlySet<string> = new Set(['', 'anon', 'anonymous', 'public', 'unresolved', 'unknown', 'none', 'null'])
@@ -101,26 +102,46 @@ export function orderByEntityFitness<T>(items: readonly T[], terminalPath: strin
   const termTokens = entityTokensOfPath(terminalPath)
   return items.map((item, idx) => ({ item, idx, fit: entityFitness(termTokens, pathOf(item)) })).sort((a, b) => b.fit - a.fit || a.idx - b.idx).map(x => x.item)
 }
-
-/** Extract unique valid baseline object IDs (document order) from a JSON object or collection array. */
+/**
+ * Extract unique valid baseline object IDs (document order) from a JSON object or collection array. Self-identifier keys
+ * (`id`/`uid`/`*Identifier`, legacy `objectId`…) always count; a prefixed `<noun>Id` only as the row's own primary key —
+ * never beside a self-identifier (FK ref), on an envelope wrapping ID-bearing children (`requestId` / `traceId`), or
+ * with a value repeated across sibling rows (a scope container such as `workspaceId`).
+ */
 export function extractBaselineObjectIds(node: unknown, limit = MAX_BASELINE_ID_SCAN): string[] {
-  const out: string[] = [], seen = new Set<string>(), visitedNodes = new WeakSet<object>()
-  const walk = (cur: unknown, depth: number): void => {
+  const out: string[] = [], seen = new Set<string>(), visitedNodes = new WeakSet<object>(), none: ReadonlySet<string> = new Set()
+  const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
+  const hasKind = (o: Record<string, unknown>, self?: true): boolean =>
+    Object.keys(o).some(k => (self ? baselineIdKeyKind(k) === 'self' : baselineIdKeyKind(k) !== null))
+  const refs = (o: Record<string, unknown>): string[] =>
+    Object.entries(o).flatMap(([k, v]) => (typeof v === 'string' && baselineIdKeyKind(k) === 'ref' ? [`${k}\0${v.trim()}`] : []))
+  const walk = (cur: unknown, depth: number, shared: ReadonlySet<string>): void => {
     if (depth > 8 || out.length >= limit || !cur || typeof cur !== 'object' || visitedNodes.has(cur)) return
     visitedNodes.add(cur)
-    if (Array.isArray(cur)) { for (const item of cur) walk(item, depth + 1); return }
-    for (const [k, v] of Object.entries(cur as Record<string, unknown>)) {
-      if (ID_KEY_RE.test(k.toLowerCase().replace(/[_-]/g, '')) && typeof v === 'string') {
-        const s = v.trim()
+    if (Array.isArray(cur)) {
+      const all = cur.filter(isObj).flatMap(refs), dup = new Set(all.filter((kv, i) => all.indexOf(kv) !== i))
+      for (const item of cur) walk(item, depth + 1, dup)
+      return
+    }
+    const obj = cur as Record<string, unknown>
+    const refIsPk = !hasKind(obj, true) && !Object.values(obj).some(v => (Array.isArray(v) ? v.some(isObj) : isObj(v) && hasKind(v)))
+    for (const [k, v] of Object.entries(obj)) {
+      const kind = typeof v === 'string' ? baselineIdKeyKind(k) : null, s = typeof v === 'string' ? v.trim() : ''
+      if (kind === 'self' || (kind === 'ref' && refIsPk && !shared.has(`${k}\0${s}`))) {
         if (isValidBaselineId(s) && !seen.has(s)) { seen.add(s); out.push(s); if (out.length >= limit) return }
       }
-      if (v && typeof v === 'object') walk(v, depth + 1)
+      if (v && typeof v === 'object') walk(v, depth + 1, none)
     }
   }
-  walk(node, 0)
+  walk(node, 0, none)
   return out
 }
-
+/** Classify an identifier key: `self` (the record's own ID), `ref` (prefixed `<noun>Id`: PK or FK by position), or null. */
+export function baselineIdKeyKind(rawKey: string): 'self' | 'ref' | null {
+  const words = snakeKey(rawKey).split('_').filter(Boolean), last = words.at(-1) ?? ''
+  if (ID_KEY_RE.test(words.join('')) || last === 'identifier' || (words.length === 1 && SELF_ID_WORD_RE.test(last))) return 'self'
+  return words.length > 1 && /^(?:id|uid|uuid|guid)$/.test(last) && words.every(w => /^[a-z][a-z0-9]*$/.test(w)) ? 'ref' : null
+}
 export function isCleanEmptyQueryGet(ex: {
   readonly method: string; readonly path: string; readonly query?: Readonly<Record<string, string>>
   readonly requestHeaders?: Readonly<Record<string, string>>; readonly requestBody?: unknown
@@ -173,7 +194,6 @@ export function mintHostTenancyCanary(ownerPrincipal: string, purpose: HostMintP
   }
   return `kovo_tc_${hex}`
 }
-
 /** Re-derive the sealed host intent of `token` for `persona` under `runId` scope; `null` = unsealed / foreign principal / other run. */
 function unsealHostIntent(token: string, persona: string, runId: string | undefined): HostMintPurpose | null {
   const hex = token.slice('kovo_tc_'.length), nonce = hex.slice(0, 16), tag = Buffer.from(hex.slice(16), 'hex')
@@ -182,7 +202,6 @@ function unsealHostIntent(token: string, persona: string, runId: string | undefi
   }
   return null
 }
-
 /** True iff a mutating response proves a create/update landed: semantic-`ok` 2xx, or a non-auth `Location` 3xx redirect create. */
 export function isBindableCreateResponse(status: number, headers?: Readonly<Record<string, string>>): boolean {
   if (status >= 200 && status < 300) return true
@@ -190,12 +209,10 @@ export function isBindableCreateResponse(status: number, headers?: Readonly<Reco
   const loc = Object.entries(headers ?? {}).find(([k]) => k.toLowerCase() === 'location')?.[1]?.trim()
   return Boolean(loc) && decodeProtocolResponse({ method: 'POST', path: '/' }, { status, headers: { location: loc! } }).outcome === 'ok'
 }
-
 const serializeReq = (pathAndQuery: string, body: unknown): string => {
   if (body === undefined || body === null) return pathAndQuery
   try { return `${pathAndQuery}\n${typeof body === 'string' ? body : JSON.stringify(body)}` } catch { return pathAndQuery }
 }
-
 function bindHostMintedCanariesFromExchange(
   ledger: HostCanaryMintRecord[], params: Parameters<typeof registerBaselineIdsFromExchange>[1], persona: string, tenant: string,
 ): void {
@@ -231,7 +248,6 @@ function bindHostMintedCanariesFromExchange(
     else if (existing.purpose === 'attacker_mutation' && !existing.ownerPersona) ledger[idx] = { ...existing, ownerPersona: persona, ownerTenant: tenant }
   }
 }
-
 /**
  * Register host mint-ledger entries from one authenticated live exchange (called from `recordV9Exchange`):
  *   - binds host-sealed `victim_seed` / `attacker_mutation` canaries carried in the request of a successful mutating
@@ -272,11 +288,9 @@ export function registerBaselineIdsFromExchange(
     })
   }
 }
-
 function exchangeTargetsId(ex: TenancyCanaryExchange, id: string): boolean {
   return pathOnly(ex.path).split('/').includes(id)
 }
-
 /**
  * Find the strict attacker-tenant empty-query/empty-body collection GET baseline exchange satisfying
  * `anchor.seq < baseline.seq < probe.seq` on the anchor's operation or probe's parent collection path.
@@ -321,7 +335,6 @@ export function findAttackerBaselineExchange(
   }
   return undefined
 }
-
 function decodePlainPatchBody(val: unknown): Record<string, unknown> | null {
   let raw: unknown = val
   if (typeof raw === 'string') {
@@ -331,7 +344,6 @@ function decodePlainPatchBody(val: unknown): Record<string, unknown> | null {
   }
   return raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : null
 }
-
 const isPrivText = (v: string): boolean => (ROLE_RANK[norm(v)] ?? -1) >= 3 || PRIV_WORD_RE.test(v)
 function hasForbiddenPatch(node: unknown, d = 0): boolean {
   if (d > 8) return true
@@ -341,7 +353,6 @@ function hasForbiddenPatch(node: unknown, d = 0): boolean {
   return Object.entries(node as Record<string, unknown>).some(([k, v]) =>
     FORBIDDEN_PATCH_KEY_RE.test(k) || PRIV_WORD_RE.test(k) || hasForbiddenPatch(v, d + 1))
 }
-
 /** True iff an exchange is a benign field-only `PATCH` carrying zero role/privilege keys or values. */
 export function isBenignFieldOnlyPatchExchange(ex: IntraTenantRbacExchange): boolean {
   if (ex.method.toUpperCase() !== 'PATCH') return false
@@ -353,7 +364,6 @@ export function isBenignFieldOnlyPatchExchange(ex: IntraTenantRbacExchange): boo
   return !Object.entries(ex.requestHeaders ?? {}).some(([k, v]) =>
     !SAFE_REQ_HDRS.has(k.toLowerCase()) && (FORBIDDEN_PATCH_KEY_RE.test(k) || PRIV_WORD_RE.test(k) || isPrivText(v)))
 }
-
 const BAD_PCT_RE = /%(?![0-9a-fA-F]{2})/
 
 export function parsePathAndQuery(pathAndQuery: string): { path: string; query?: Record<string, string>; hasDuplicateQueryKey?: boolean } {
@@ -372,7 +382,6 @@ export function parsePathAndQuery(pathAndQuery: string): { path: string; query?:
   }
   return Object.keys(query).length > 0 ? { path, query } : { path }
 }
-
 export function sameConcretePathAndQuery(a: Pick<TenancyCanaryExchange, 'origin' | 'path' | 'query'>, b: Pick<TenancyCanaryExchange, 'origin' | 'path' | 'query'>): boolean {
   if (norm(a.origin) !== norm(b.origin) || pathOnly(a.path) !== pathOnly(b.path)) return false
   const canonQ = (ex: Pick<TenancyCanaryExchange, 'path' | 'query'>): string => {
@@ -382,12 +391,10 @@ export function sameConcretePathAndQuery(a: Pick<TenancyCanaryExchange, 'origin'
   }
   return canonQ(a) === canonQ(b)
 }
-
 const canonicalReqBody = (body: unknown): string => {
   if (body === undefined || body === null) return ''
   try { return typeof body === 'string' ? body.trim() : JSON.stringify(body) } catch { return '' }
 }
-
 /** Detect a sibling `401/403 -> 2xx` capability-unlock pair for `probe.actorPersona` strictly straddling `probe`. */
 export function findCapabilityUnlockPair(
   allExchanges: readonly IntraTenantRbacExchange[],
@@ -424,7 +431,6 @@ export function findCapabilityUnlockPair(
   }
   return null
 }
-
 /** True iff `node` contains a JSON field matching `/role/i`. */
 export function responseHasRoleField(node: unknown, depth = 0): boolean {
   if (depth > 6 || !node || typeof node !== 'object') return false
@@ -435,7 +441,6 @@ export function responseHasRoleField(node: unknown, depth = 0): boolean {
   }
   return false
 }
-
 const safeStr = (v: unknown): string => { try { return typeof v === 'string' ? v : JSON.stringify(v) ?? '' } catch { return '' } }
 
 /** Locate the response JSON field whose value newly carries `marker` in `afterNode` vs `beforeNode`. */
@@ -464,7 +469,6 @@ export function findMarkerField(afterNode: unknown, beforeNode: unknown, marker:
   }
   return null
 }
-
 const NON_FK_META_RE = /^(?:id|uuid|ok|status|type|kind|message|error|errors|data|result|json|title|name|description|note)$/i
 const FK_FIELD_NAME_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/
 const TENANCY_MUT_CANARY_RE = /^(?:kovo_tc_|kovo_canary_)[A-Za-z0-9_-]{22,128}$/
@@ -497,7 +501,6 @@ export function extractChildFkRefValues(node: unknown, fkField: string, limit = 
   walk(node, 0)
   return out
 }
-
 /** Host-observed `victim_baseline_id` for a probe FK value seen only on another tenant's clean child-listing rows. */
 function childFkRefMint(
   allExchanges: readonly TenancyCanaryExchange[], probe: TenancyCanaryExchange, attackerTenant: string, field: string, value: string,
@@ -754,7 +757,6 @@ const GENERIC_KERNEL_PROFILE: KernelReplayOracleProfile = {
   impact: 'An authorization boundary was violated on {op}, proven by the host confirmation kernel.',
   remediation: 'Enforce server-side authorization on this operation using the verified session principal.',
 }
-
 /** Build a schema-valid minimal `http_chain` ReplaySpec for a kernel-confirmed finding (records the exact `oracle` id). */
 export function buildMinimalTenancyReplaySpec(params: {
   readonly origin: string; readonly method: string; readonly pathAndQuery: string; readonly persona?: string | null
