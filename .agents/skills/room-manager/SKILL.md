@@ -130,7 +130,10 @@ included) unless either:
 
 - **(a)** it is a read-only (`workspace="inherit"`) `council-plan` seat named
   `c*-carbon` / `c*-neon` (a `c*-carbon` / `c*-neon` writer is itself a
-  violation), **or**
+  violation). Every `council-plan` ALWAYS seats one `c<N>-carbon`
+  (`gemini-4-carbon-high`) + one `c<N>-neon` (`gemini-4-neon-xhigh`, fallback
+  `gemini-4-neon-high`) beside its Claude batch, **regardless of Gemini swarm
+  quota** ([`council-plan` Step 2b](../council-plan/SKILL.md#step-2b--always-spawn-the-2-gemini-seats-in-parallel)), **or**
 - **(b)** the brief cites **both** the exact `exit=42` worker log path (the
   `log=<path>` of the failed `[dispatch-worker] DONE status=handoff exit=42 …`
   / `[run-batch] HANDOFF_IMMEDIATE job=<stream> exit=42 …` /
@@ -267,7 +270,9 @@ Same rule as `coordinator/SKILL.md` *Option 0*:
   (`safety_stops`) fallback workers carrying the `exit=42` proof, (c)
   cross-family kernel reviews only as the proven `exit=42` fallback
   ([§4](#4-r3-05-independent-kernel-review-fresh-opus-session)), and (d)
-  `council-plan` seats.
+  the always-on read-only `council-plan` `c<N>-neon` seat (which pins
+  `gemini-4-neon-xhigh` first; its sibling `c<N>-carbon` pins
+  `gemini-4-carbon-high`).
 - **Escalate ONLY these to a one-shot Neon High consult**, via
   `swarm(action="add", model="gemini-4-neon-high", workspace="inherit",
   name="consult-neon")` (read-only, no file edits), and
