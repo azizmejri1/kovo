@@ -69,6 +69,9 @@ const FACADE_RUNTIME_EXPORTS = [
   'REPO_BASH_POOL_DEFAULTS',
   'REPO_BASH_POOL_ENV_KEYS',
   'REPO_BASH_POOL_HARD_CEILINGS',
+  'REVIEW_LEAD_RUN_BUDGET_DEFAULTS',
+  'REVIEW_LEAD_RUN_BUDGET_ENV_KEYS',
+  'REVIEW_LEAD_RUN_BUDGET_HARD_CEILINGS',
   'RUN_SAFETY_BUDGET_DEFAULTS',
   'RUN_SAFETY_BUDGET_ENV_KEYS',
   'RUN_SAFETY_BUDGET_HARD_CEILINGS',
@@ -116,6 +119,7 @@ const FACADE_RUNTIME_EXPORTS = [
   'resolvePolicyModelScanBudget',
   'resolvePrepassRequestCeiling',
   'resolveRepoBashPoolSize',
+  'resolveReviewLeadRunBudget',
   'resolveRunSafetyBudgets',
   'resolveRunWallClockBudget',
   'resolveRunWorkerConcurrency',
@@ -267,5 +271,30 @@ test('RunAsyncPollBudgetLedger binds the facade ceilings and the live env', () =
   assert.throws(
     () => injected.consumeCall('run-d'),
     new RegExp(`max ${budgets.DEFAULT_MAX_ASYNC_POLL_CALLS_PER_RUN} per run`),
+  )
+})
+
+test('review-lead escrow budget scales with workload, honors explicit/env overrides, and stays finite', () => {
+  const d = budgets.REVIEW_LEAD_RUN_BUDGET_DEFAULTS,
+    h = budgets.REVIEW_LEAD_RUN_BUDGET_HARD_CEILINGS
+  const key = budgets.REVIEW_LEAD_RUN_BUDGET_ENV_KEYS.maxLeads
+  assert.equal(budgets.resolveReviewLeadRunBudget({}, {}).maxLeads, d.maxLeads)
+  assert.equal(
+    budgets.resolveReviewLeadRunBudget({ runWorkload: 20 }, {}).maxLeads,
+    20 * d.perWorkload,
+  )
+  assert.equal(budgets.resolveReviewLeadRunBudget({ runWorkload: 1e9 }, {}).maxLeads, h.maxLeads)
+  assert.equal(
+    budgets.resolveReviewLeadRunBudget({ runWorkload: Number.NaN }, {}).maxLeads,
+    d.maxLeads,
+  )
+  assert.equal(budgets.resolveReviewLeadRunBudget({}, { [key]: '5' }).maxLeads, 5)
+  assert.equal(budgets.resolveReviewLeadRunBudget({ explicit: 3 }, { [key]: '5' }).maxLeads, 3)
+  assert.equal(budgets.resolveReviewLeadRunBudget({ explicit: 1e9 }, {}).maxLeads, h.maxLeads)
+  const top = budgets.resolveReviewLeadRunBudget({ explicit: h.maxLeads }, {})
+  assert.ok(top.maxObserved <= h.maxObserved && top.maxObserved >= d.maxObserved)
+  assert.equal(
+    withLiveEnv({ [key]: '7' }, () => budgets.resolveReviewLeadRunBudget().maxLeads),
+    7,
   )
 })

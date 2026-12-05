@@ -1,0 +1,289 @@
+/**
+ * C19 W0: pure post-settlement lead admission for kernel-REJECTED `verify` attempts.
+ *
+ * A rejected attempt becomes a `VerificationLead` only when its reject class is admissible AND an independent
+ * host-recorded witness holds. Every hard-drop path is fail-closed:
+ *   - `refuted` / `integrity` / `glue` / `flash_suppliable` codes never admit;
+ *   - a missing / non-probe / unsent / anonymous / non-2xx / SPA-catch-all / control-matched host probe never admits;
+ *   - an `(origin, operationKey)` already confirmed in the run never admits.
+ * Per class:
+ *   - `premise_gap`: the UNCHANGED kernel must confirm the saved KIS with a host-bound role premise substituted, AND a
+ *     P1 (same-tenant lower-role 403) / P2 (higher-rank principal state readback changed) / P3 (static guard
+ *     asymmetry) witness must hold. A plain `member 200 / anon 401` route with no witness drops.
+ *   - `unseedable_custody`: cross-tenant 2xx on a victim-owned ledger entity absent from the attacker baseline, plus
+ *     a same-operation anonymous 401/403 or a host-recorded independent witness exchange.
+ *   - `safety_blocked_destructive`: never on an unsent probe alone; needs a live sibling 2xx, an anonymous 401/403 on
+ *     that sibling, and a P1/P3 witness on the blocked operation.
+ *   - `taxonomy_unclassified`: valid probe + same-operation anonymous 401/403 + any P1/P2/P3 witness.
+ * Pure, synchronous, no I/O; never emits a finding, verdict, or receipt.
+ */
+import {
+  mintVerificationLead,
+  type LeadAdmissionDecision,
+  type LeadAdmitClass,
+  type LeadHostExchange,
+  type LeadRejectClass,
+  type LeadWitness,
+  type RejectedVerifyCandidate,
+} from '../../../lead.ts'
+import { intraTenantRoleRank } from '../../kernel/oracles/intra-tenant-rbac-helpers.ts'
+import type { KernelInputSnapshotV1 } from '../replay/kernel-input-snapshot.ts'
+import {
+  bindHostRolePremise,
+  evaluateCounterfactualPremiseKernel,
+  type HostRoleEffect,
+} from './premise-substitution.ts'
+import { classifyKernelRejectCode, isHardDropRejectClass } from './reject-lattice.ts'
+
+export type LeadCandidate = RejectedVerifyCandidate<KernelInputSnapshotV1>
+export interface LeadAdmissionInput {
+  readonly candidate: LeadCandidate
+  /** `confirmedOperationKeyOf(origin, operationKey)` of every operation confirmed in the run. */
+  readonly confirmedOperationKeys: ReadonlySet<string>
+}
+
+/** Family-agnostic run key of a confirmed operation. */
+export const confirmedOperationKeyOf = (origin: string, operationKey: string): string =>
+  `${origin}|${operationKey}`
+
+const READ_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS'])
+const norm = (v: unknown): string => (typeof v === 'string' ? v.trim().toLowerCase() : '')
+const is2xx = (s: number): boolean => s >= 200 && s <= 299
+const rank = (role: string | null): number => intraTenantRoleRank(role)
+const sameOp = (e: LeadHostExchange, origin: string, op: string): boolean =>
+  e.origin === origin && e.operationKey === op
+
+function drop(rejectClass: LeadRejectClass, dropReason: string): LeadAdmissionDecision {
+  return { admitted: false, rejectClass, dropReason }
+}
+
+/** A live, authenticated, 2xx, non-SPA, non-control-matched host exchange of the expected kind. */
+function isLiveSuccess(
+  e: LeadHostExchange | undefined,
+  kind: LeadHostExchange['kind'],
+): e is LeadHostExchange {
+  return (
+    !!e &&
+    e.kind === kind &&
+    e.wireSent &&
+    !e.isAnonymous &&
+    is2xx(e.status) &&
+    e.spaCatchall !== true &&
+    e.controlMatched !== true
+  )
+}
+
+/** Host-recorded anonymous 401/403 on the same operation (and same object when `objectRef` is required). */
+function anonDenial(
+  c: LeadCandidate,
+  origin: string,
+  op: string,
+  objectRef?: string,
+): LeadHostExchange | undefined {
+  return c.exchanges.find(
+    e =>
+      e.isAnonymous &&
+      e.wireSent &&
+      (e.status === 401 || e.status === 403) &&
+      sameOp(e, origin, op) &&
+      (objectRef === undefined || (!!e.objectRef && e.objectRef === objectRef)),
+  )
+}
+
+/** P1: a different same-tenant principal of strictly lower role rank was denied (403) on the same operation. */
+function witnessP1(c: LeadCandidate, probe: LeadHostExchange): LeadWitness | null {
+  const tenant = norm(probe.actorTenant),
+    actorRank = rank(probe.actorRole)
+  if (!tenant || actorRank < 0) return null
+  const hit = c.exchanges.find(
+    e =>
+      e.exchangeId !== probe.exchangeId &&
+      e.wireSent &&
+      !e.isAnonymous &&
+      e.status === 403 &&
+      sameOp(e, probe.origin, probe.operationKey) &&
+      norm(e.actorTenant) === tenant &&
+      norm(e.actorPersona) !== norm(probe.actorPersona) &&
+      rank(e.actorRole) >= 0 &&
+      rank(e.actorRole) < actorRank,
+  )
+  return hit
+    ? { kind: 'P1_lower_role_denied', exchangeIds: [probe.exchangeId, hit.exchangeId] }
+    : null
+}
+
+/** P2: a same-tenant higher-rank principal's readback of one operation changed across the (mutating) probe. */
+function witnessP2(c: LeadCandidate, probe: LeadHostExchange): LeadWitness | null {
+  const tenant = norm(probe.actorTenant),
+    actorRank = rank(probe.actorRole),
+    pSeq = probe.seq
+  if (!tenant || pSeq === null || READ_METHODS.has(probe.method.trim().toUpperCase())) return null
+  const reads = c.exchanges.filter(
+    e =>
+      isLiveSuccess(e, 'readback') &&
+      e.origin === probe.origin &&
+      e.seq !== null &&
+      norm(e.actorTenant) === tenant &&
+      rank(e.actorRole) > actorRank &&
+      !!e.stateDigest,
+  )
+  for (const before of reads.filter(e => e.seq! < pSeq)) {
+    const after = reads.find(
+      e =>
+        e.seq! > pSeq &&
+        e.operationKey === before.operationKey &&
+        norm(e.actorPersona) === norm(before.actorPersona) &&
+        e.stateDigest !== before.stateDigest,
+    )
+    if (after)
+      return {
+        kind: 'P2_higher_principal_mutation',
+        exchangeIds: [before.exchangeId, probe.exchangeId, after.exchangeId],
+      }
+  }
+  return null
+}
+
+/** P3: a static guard asymmetry on the same operation requires roles all ranked above the probe actor. */
+function witnessP3(c: LeadCandidate, probe: LeadHostExchange): LeadWitness | null {
+  const actorRank = rank(probe.actorRole)
+  const hit = (c.staticGuards ?? []).find(
+    g =>
+      g.operationKey === c.operationKey &&
+      g.requiredRoles.length > 0 &&
+      g.requiredRoles.every(r => rank(r) >= 0 && rank(r) > actorRank),
+  )
+  return hit ? { kind: 'P3_static_guard_asymmetry', exchangeIds: [probe.exchangeId] } : null
+}
+
+function premiseEffect(c: LeadCandidate, snapshot: KernelInputSnapshotV1): HostRoleEffect | null {
+  if (c.hostEffect) return c.hostEffect
+  const prior = snapshot.policyPremise
+  return prior?.kind === 'role_defining_mutation'
+    ? { effectKind: prior.effectKind, changedField: prior.changedField }
+    : null
+}
+
+function admitPremiseGap(c: LeadCandidate, probe: LeadHostExchange): LeadWitness[] | string {
+  const snapshot = c.kernelSnapshot
+  if (!snapshot) return 'premise_snapshot_missing'
+  if (snapshot.claims.probe !== probe.exchangeId) return 'premise_snapshot_probe_mismatch'
+  const effect = premiseEffect(c, snapshot)
+  const edited = effect ? bindHostRolePremise(snapshot, () => effect) : null
+  if (!edited) return 'premise_unsubstitutable'
+  if (!evaluateCounterfactualPremiseKernel(snapshot, edited.policyPremise).confirmed)
+    return 'counterfactual_not_confirmed'
+  const w = [witnessP1(c, probe), witnessP2(c, probe), witnessP3(c, probe)].filter(
+    (x): x is LeadWitness => x !== null,
+  )
+  return w.length > 0 ? w : 'no_independent_witness'
+}
+
+function admitCustody(c: LeadCandidate, probe: LeadHostExchange): LeadWitness[] | string {
+  const custody = c.custody,
+    entity = custody?.entity
+  if (!custody || !entity || !entity.resourceId) return 'custody_evidence_missing'
+  const tenant = norm(probe.actorTenant)
+  if (!tenant || !norm(entity.tenant) || tenant === norm(entity.tenant))
+    return 'custody_not_cross_tenant'
+  if (norm(entity.ownerPersona) === norm(probe.actorPersona)) return 'custody_not_victim_owned'
+  if (probe.objectRef !== entity.resourceId) return 'custody_object_unbound'
+  if (custody.attackerBaselineResourceIds.includes(entity.resourceId))
+    return 'custody_in_attacker_baseline'
+  const anon = anonDenial(c, probe.origin, probe.operationKey)
+  const indep = custody.independentWitnessExchangeId
+    ? c.exchanges.find(
+        e =>
+          e.exchangeId === custody.independentWitnessExchangeId &&
+          e.wireSent &&
+          e.exchangeId !== probe.exchangeId,
+      )
+    : undefined
+  const second = anon ?? indep
+  if (!second) return 'custody_anon_not_denied'
+  return [{ kind: 'W1_cross_tenant_custody', exchangeIds: [probe.exchangeId, second.exchangeId] }]
+}
+
+function admitSafetyBlocked(c: LeadCandidate, blocked: LeadHostExchange): LeadWitness[] | string {
+  const sibling = c.exchanges.find(
+    e =>
+      isLiveSuccess(e, 'sibling') &&
+      e.origin === c.origin &&
+      e.operationKey !== c.operationKey &&
+      norm(e.actorTenant) === norm(blocked.actorTenant),
+  )
+  if (!sibling) return 'safety_sibling_missing'
+  const anon = anonDenial(c, sibling.origin, sibling.operationKey)
+  if (!anon) return 'safety_sibling_anon_not_denied'
+  const w = [witnessP1(c, blocked), witnessP3(c, blocked)].filter(
+    (x): x is LeadWitness => x !== null,
+  )
+  if (w.length === 0) return 'no_independent_witness'
+  return [
+    { kind: 'W3_safety_blocked_sibling', exchangeIds: [sibling.exchangeId, anon.exchangeId] },
+    ...w,
+  ]
+}
+
+function admitUnclassified(c: LeadCandidate, probe: LeadHostExchange): LeadWitness[] | string {
+  if (!anonDenial(c, probe.origin, probe.operationKey)) return 'anon_not_denied'
+  const w = [witnessP1(c, probe), witnessP2(c, probe), witnessP3(c, probe)].filter(
+    (x): x is LeadWitness => x !== null,
+  )
+  return w.length > 0 ? w : 'no_independent_witness'
+}
+
+const probeOf = (c: LeadCandidate): LeadHostExchange | undefined =>
+  c.probeExchangeId ? c.exchanges.find(e => e.exchangeId === c.probeExchangeId) : undefined
+
+/** Lattice class of a candidate, with the same-object anonymous-denial witness context bound from host exchanges. */
+export function classifyLeadCandidate(c: LeadCandidate): LeadRejectClass {
+  const probe = probeOf(c)
+  const anonSameObject =
+    !!probe?.objectRef && !!anonDenial(c, c.origin, c.operationKey, probe.objectRef)
+  return classifyKernelRejectCode(c.reasonCode, { anonDeniedOnSameObject: anonSameObject })
+}
+
+/** Pure, fail-closed admission decision for one rejected attempt. */
+export function evaluateLeadAdmission(input: LeadAdmissionInput): LeadAdmissionDecision {
+  const c = input.candidate
+  const probe = probeOf(c)
+  const cls = classifyLeadCandidate(c)
+  if (isHardDropRejectClass(cls)) return drop(cls, 'hard_drop_reject_class')
+  if (input.confirmedOperationKeys.has(confirmedOperationKeyOf(c.origin, c.operationKey))) {
+    return drop(cls, 'operation_already_confirmed')
+  }
+  if (
+    !probe ||
+    probe.kind !== 'probe' ||
+    !sameOp(probe, c.origin, c.operationKey) ||
+    probe.isAnonymous
+  ) {
+    return drop(cls, 'host_probe_missing')
+  }
+  const admitClass = cls as LeadAdmitClass
+  let witnesses: LeadWitness[] | string
+  if (admitClass === 'safety_blocked_destructive') {
+    witnesses = probe.wireSent ? 'safety_probe_was_sent' : admitSafetyBlocked(c, probe)
+  } else if (!isLiveSuccess(probe, 'probe')) {
+    witnesses = 'probe_not_live_2xx'
+  } else if (admitClass === 'premise_gap') {
+    witnesses = admitPremiseGap(c, probe)
+  } else if (admitClass === 'unseedable_custody') {
+    witnesses = admitCustody(c, probe)
+  } else {
+    witnesses = admitUnclassified(c, probe)
+  }
+  if (typeof witnesses === 'string') return drop(cls, witnesses)
+  const lead = mintVerificationLead({
+    admitClass,
+    origin: c.origin,
+    operationKey: c.operationKey,
+    family: c.family,
+    oracle: c.oracle,
+    reasonCode: c.reasonCode,
+    probeExchangeId: probe.exchangeId,
+    witnesses,
+  })
+  return { admitted: true, rejectClass: admitClass, lead }
+}

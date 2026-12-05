@@ -290,6 +290,7 @@
     "src/access-policy.ts": "shared",
     "src/domain.ts": "shared",
     "src/finding-keys.ts": "shared",
+    "src/lead.ts": "shared",
     "src/findings-view.ts": "shared",
     "src/model-pool-presets.ts": "shared",
     "src/replay-spec.ts": "shared",
