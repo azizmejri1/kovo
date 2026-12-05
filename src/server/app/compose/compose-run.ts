@@ -34,6 +34,7 @@ import type { WorkerBackend } from '../../runtime/sandbox/worker-backend.ts'
 import type { Assignment, Run, Store } from '../../store.ts'
 import { recordWireExchange } from '../../verify/exchange-recorder.ts'
 import { createFindingSink, type FindingSink } from '../../verify/finding-sink.ts'
+import { createTenantCustodyLease } from '../../verify/inline/tenant-custody-lease.ts'
 
 /** Composition-root inputs: app-lifetime collaborators + per-run policy hooks (defaults resolved by `composeRun`). */
 export interface RunComposeDeps {
@@ -146,6 +147,7 @@ export function composeRun(deps: RunComposeDeps, run: Run): LiveRunGraph {
     frontierStore: { db: storage.client, runId },
     findingSink: createFindingSinkSlot(storage, run),
     exchangeRecorder: { record: input => recordWireExchange(storage, { run, ...input }) },
+    tenantCustodyLease: createTenantCustodyLease(),
     scope: createRunScopePort(native.child(), trace),
     trace,
   }

@@ -28,6 +28,8 @@ import type { IntraTenantRolePremise } from '../verify/inline/live-tenancy-verif
 import { appendQueryParams } from '../verify/inline/prove-hypothesis-classes.ts'
 import { executeProofPlan, type CompiledProofOutcome, type ProofCompilerTransport, type ProveHypothesisClassOptions } from '../verify/inline/prove-hypothesis-compiler.ts'
 import type { ProofOperationRef, ProofPlan, ProofStep, ProveHypothesisClass, ProveHypothesisResult, ProveHypothesisSpec } from '../verify/inline/prove-hypothesis-types.ts'
+import type { TenantCustodyLease } from '../verify/inline/tenant-custody-lease.ts'
+export type { TenantCustodyLease }
 import type { CrownJewelAsset } from './asset-triage.ts'
 import type { CompiledReplayDraft } from './causal-autocompiler.ts'
 import { getRunCanaryRegistry, type RunEntityFactory } from './entity-factory.ts'
@@ -449,6 +451,10 @@ export interface LiveProveHypothesisDeps {
   readonly getRecordedExchanges: () => readonly RecordedRequestExchange[]
   readonly hostRolePremises?: readonly IntraTenantRolePremise[]
   readonly kisSink?: V11KisSink
+  /** C20: the run's `RunGraph.tenantCustodyLease` (one per run, shared by every assignment's proof passes). */
+  readonly custodyLease: TenantCustodyLease
+  /** Run abort signal: a pass still queued on the custody lease is abandoned when the run stops. */
+  readonly signal?: AbortSignal
   /** Same persistence seam as `verify_chain` direct-oracle confirmations; returns the persisted finding id. */
   readonly persistFinding: (input: ProveHypothesisPersistInput) => string
   readonly onEvent?: ProveHypothesisEventSink
@@ -525,6 +531,7 @@ export function createLiveProveHypothesisHost(deps: LiveProveHypothesisDeps): Pr
         ...(deps.hostRolePremises && deps.hostRolePremises.length > 0 ? { hostRolePremises: deps.hostRolePremises } : {}),
       },
       factory, registry, transport: send, personas: deps.personas, getRecordedExchanges: deps.getRecordedExchanges, runId: deps.runId, ...(deps.kisSink ? { kisSink: deps.kisSink } : {}),
+      custodyLease: deps.custodyLease, ...(deps.signal ? { signal: deps.signal } : {}),
     })
     const result: ProveHypothesisResult = { ...base, status: out.status, reasonCode: out.reasonCode, steps: out.steps, ledger: out.ledger }
     const evidence = { oracleId: out.oracleId, replayVerifiedCount: out.replayVerifiedCount }

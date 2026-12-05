@@ -20,7 +20,9 @@ import {
 } from '../../protocol/request-compiler.ts'
 import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
 import type { RecordedRequestExchange } from '../../trace-proof-compiler.ts'
-import { evaluateV11Claim, parseJsonSafe, type V11KisSink, type V11OracleClaim } from '../adjudicator/v11-claim-adjudicator.ts'
+import {
+  evaluateV11Claim, hostTenantMembershipsFromFactLog, parseJsonSafe, type V11KisSink, type V11OracleClaim,
+} from '../adjudicator/v11-claim-adjudicator.ts'
 import { mintHostTenancyCanary } from './live-tenancy-baseline-helpers.ts'
 import { evaluateLiveTenancyOrRbac } from './live-tenancy-verifier.ts'
 import { createTenantCustodyLease, withTenantCustodyLease, type TenantCustodyLease } from './tenant-custody-lease.ts'
@@ -55,9 +57,12 @@ export interface ExecuteProofPlanParams {
   readonly replayPasses?: 1 | 2
   /** Optional host canary minter override (defaults to run-scoped `mintHostTenancyCanary`). */
   readonly mintCanary?: (persona: string, purpose: 'victim_seed' | 'attacker_mutation') => string
-  /** C20: per-tenant custody lease held across each pass (defaults to the process-wide `SHARED_TENANT_CUSTODY_LEASE`). */
+  /**
+   * C20: per-tenant custody lease held across each pass. The live host passes the run's `RunGraph.tenantCustodyLease`
+   * (`composeRun`); direct (offline / test) callers fall back to the process-wide `SHARED_TENANT_CUSTODY_LEASE`.
+   */
   readonly custodyLease?: TenantCustodyLease
-  /** Aborts a pass still queued on the custody lease (the lease is never held past an abort). */
+  /** Run abort signal: aborts a pass still queued on the custody lease (the lease is never held past an abort). */
   readonly signal?: AbortSignal
 }
 
@@ -356,6 +361,7 @@ function evalV11(rt: PassRuntime, claim: V11OracleClaim, scopedMintLedger?: read
   const { factLog } = rt.buildPassTranscript()
   const out = evaluateV11Claim(claim, {
     kernel: rt.params.kernel ?? createKernel(), factLog, personas: rt.params.personas,
+    hostTenantMemberships: hostTenantMembershipsFromFactLog(factLog),
     ...(scopedMintLedger ? { scopedMintLedger, hostMintLedger: scopedMintLedger } : {}),
     ...(rt.opts?.hostRolePremises ? { hostRolePremises: rt.opts.hostRolePremises } : {}),
     ...(rt.params.kisSink ? { kisSink: rt.params.kisSink } : {}),

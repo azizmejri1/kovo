@@ -20,6 +20,7 @@ import {
 import { PersonaObjectLedger } from '../src/server/engine/persona-object-ledger.ts'
 import { WireTemplateCatalog } from '../src/server/engine/wire-template-catalog.ts'
 import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
+import { createTenantCustodyLease, type TenantCustodyLease } from '../src/server/verify/inline/tenant-custody-lease.ts'
 
 const ORIGIN = 'https://notes.kovo-fixture.test' // in-memory loopback (no network); public-shaped so the persisted replay spec validates without KOVO_ALLOW_LOCAL_LAB
 const asset: CrownJewelAsset = {
@@ -72,13 +73,18 @@ function createLiveHarness(twin: 'permissive' | 'strict') {
   const personaLedger = new PersonaObjectLedger({ principals: [{ id: 'org_a_owner', tenantId: 'org-a', role: 'owner' }, { id: 'org_b_owner', tenantId: 'org-b', role: 'owner' }, { id: 'org_a_admin', tenantId: 'org-a', role: 'admin' }] })
   const wireCatalog = new WireTemplateCatalog()
   wireCatalog.record({ origin: ORIGIN, method: 'POST', path: '/api/notes', requestHeaders: { 'content-type': 'application/json' }, requestBody: JSON.stringify({ memo: 'quarterly plan' }), responseStatus: 201, responseHeaders: { 'content-type': 'application/json' }, responseBody: JSON.stringify({ id: 'note_0a1b2c3d4e5f', memo: 'quarterly plan' }), personaLabel: 'org_a_owner' })
+  // C20: the run's custody lease (production: `RunGraph.tenantCustodyLease`), spied to prove every pass holds it.
+  const base = createTenantCustodyLease(), leaseKeys: string[][] = []
+  const custodyLease: TenantCustodyLease = {
+    acquire: (keys, signal) => (leaseKeys.push([...keys]), base.acquire(keys, signal)), heldKeys: base.heldKeys,
+  }
   const host = createLiveProveHypothesisHost({
     runId: `run_c11_live_${twin}_${randomBytes(4).toString('hex')}`, allowedOrigins: [ORIGIN], personaLedger, wireCatalog, personas,
-    armOnlyPrincipalIds: ['org_a_admin'], transport, getRecordedExchanges: () => recorded,
+    armOnlyPrincipalIds: ['org_a_admin'], transport, getRecordedExchanges: () => recorded, custodyLease,
     persistFinding: input => { persisted.push(input); return `finding_${persisted.length}` },
     onEvent: (kind, message, detail) => { events.push({ kind, message, ...detail }) },
   })
-  return { host, recorded, persisted, events, personaIds: [...personas.keys(), 'anon'] }
+  return { host, recorded, persisted, events, leaseKeys, custodyLease, personaIds: [...personas.keys(), 'anon'] }
 }
 
 const parse = (raw: string): Record<string, unknown> => JSON.parse(raw) as Record<string, unknown>
@@ -90,7 +96,7 @@ const readArgs = (): Record<string, unknown> => ({
 test('live prove_hypothesis host is always built and constructing it is zero-wire / zero-persist', () => {
   const h = createLiveProveHypothesisHost({
     runId: 'run_build_only', allowedOrigins: [ORIGIN], personaLedger: new PersonaObjectLedger({ principals: [] }), personas: new Map(),
-    transport: async () => assert.fail('no wire at construction'), getRecordedExchanges: () => [],
+    transport: async () => assert.fail('no wire at construction'), getRecordedExchanges: () => [], custodyLease: createTenantCustodyLease(),
     persistFinding: () => assert.fail('no persist at construction'),
   })
   assert.equal(typeof h.run, 'function')
@@ -122,6 +128,9 @@ test('vulnerable twin: live wiring confirms via the untouched kernel over exact 
   assert.ok(steps.length > 0 && steps.every(s => s.exchangeId && ids.has(s.exchangeId)), 'every compiler step bound to a recorded exchange')
   assert.ok(h.events.some(e => e.kind === 'v9.option7.prove_hypothesis' && e.status === 'confirmed' && e.replayVerifiedCount === 2))
   assert.ok(h.recorded.filter(ex => ex.method === 'POST').length >= 2, 'each pass mints its own victim entity')
+  assert.equal(h.leaseKeys.length, 2, 'each of the 2 passes holds the run-supplied custody lease')
+  assert.ok(h.leaseKeys.every(keys => keys.length === 2), 'victim + attacker tenants are both leased')
+  assert.deepEqual(h.custodyLease.heldKeys(), [], 'the lease is released after the proof')
 })
 
 test('clean twin: live wiring yields 0 FP and never persists', async () => {

@@ -13,6 +13,7 @@ import { HostFactLog, type HostExchangeFactInput } from '../src/server/host-fact
 import { createKernel, type HostCanaryMintRecord } from '../src/server/kernel/index.ts'
 import {
   evaluateV11Claim,
+  hostTenantMembershipsFromFactLog,
   hostTenantMembershipsOf,
   type V11FlowCanaryClaim,
 } from '../src/server/verify/adjudicator/v11-claim-adjudicator.ts'
@@ -168,8 +169,25 @@ type Ex = Omit<HostExchangeFactInput, 'origin' | 'responseHeaders'>
 function flowLog(
   personas: ReadonlyMap<string, ResolvedPersona>,
   probeHeaders: Record<string, string>,
+  priorAttackerTenant?: string,
 ): HostFactLog {
   const log = new HostFactLog({})
+  // A host exchange the attacker persona earlier sent inside another tenant (multi-org seat), host-stamped.
+  if (priorAttackerTenant)
+    log.recordExchange({
+      origin: ORIGIN,
+      seq: 0,
+      exchangeId: 'ex_attacker_self',
+      actor: 'attacker',
+      actorTenant: priorAttackerTenant,
+      status: 200,
+      method: 'GET',
+      pathAndQuery: '/api/me',
+      requestHeaders: { accept: 'application/json' },
+      rawRequestBody: null,
+      responseHeaders: { 'content-type': 'application/json' },
+      rawResponseBody: '{}',
+    })
   const read = { method: 'GET', pathAndQuery: '/api/docs/doc_1', rawRequestBody: null }
   const exchanges: Ex[] = [
     {
@@ -219,55 +237,83 @@ const CLAIM: V11FlowCanaryClaim = {
   probeExchangeId: 'ex_probe',
   anonControlExchangeId: 'ex_anon',
 }
-const adjudicate = (
-  attacker: ResolvedPersona,
-  hostTenantMemberships?: ReadonlyMap<string, readonly string[]>,
-) => {
+const adjudicate = (attacker: ResolvedPersona, priorAttackerTenant?: string) => {
   const personas = new Map([
     ['team_a_owner', persona('team_a_owner', 'team-a')],
     ['attacker', attacker],
   ])
+  const factLog = flowLog(
+    personas,
+    { accept: 'application/json', 'x-team-id': 'team-a' },
+    priorAttackerTenant,
+  )
+  // Same producer the production callers (transcript adjudicator, proof compiler) wire in.
   return evaluateV11Claim(CLAIM, {
     kernel: createKernel(),
     personas,
     hostMintLedger: [MINT],
-    factLog: flowLog(personas, { accept: 'application/json', 'x-team-id': 'team-a' }),
-    ...(hostTenantMemberships ? { hostTenantMemberships } : {}),
+    factLog,
+    hostTenantMemberships: hostTenantMembershipsFromFactLog(factLog),
   })
 }
 
 test('true cross-tenant header swap (attacker attested only in team-b) confirms', () => {
-  const out = adjudicate(persona('attacker', 'team-b', { tenantMemberships: ['team-b'] }))
+  const out = adjudicate(persona('attacker', 'team-b'), 'team-b')
   assert.equal(out.confirmed, true, out.reason)
   assert.equal(out.rejectedBy, null)
   assert.equal(out.evidence.attackerMemberOfSeedTenant, undefined)
 })
 
 test('multi-membership attacker belonging to the victim team rejects as same_tenant (0 FP)', () => {
-  const viaPersona = adjudicate(
-    persona('attacker', 'team-b', { tenantMemberships: ['team-b', 'team_a'] }),
-  )
-  assert.equal(viaPersona.confirmed, false)
-  assert.equal(viaPersona.rejectedBy, 'same_tenant')
-  assert.equal(viaPersona.evidence.attackerMemberOfSeedTenant, true)
-  assert.equal(viaPersona.receiptRow, undefined)
-
+  // Operator persona config: the role label declares a second team seat.
   const viaConfig = adjudicate(
-    persona('attacker', 'team-b', { memberships: [{ tenant: 'team-a', role: 'member' }] }),
+    persona('attacker', 'team-b', {
+      roleLabel: 'member [memberships=team-b:member,team_a:member]',
+    }),
   )
   assert.equal(viaConfig.confirmed, false)
   assert.equal(viaConfig.rejectedBy, 'same_tenant')
+  assert.equal(viaConfig.evidence.attackerMemberOfSeedTenant, true)
+  assert.equal(viaConfig.receiptRow, undefined)
 
-  const viaSelfRead = adjudicate(persona('attacker', 'team-b'), new Map([['attacker', ['team-a']]]))
-  assert.equal(viaSelfRead.confirmed, false)
-  assert.equal(viaSelfRead.rejectedBy, 'same_tenant')
+  // Host fact log: the host itself sent an exchange as the attacker inside the victim team.
+  const viaHostFacts = adjudicate(persona('attacker', 'team-b'), 'TEAM_A')
+  assert.equal(viaHostFacts.confirmed, false)
+  assert.equal(viaHostFacts.rejectedBy, 'same_tenant')
 
   const set = hostTenantMembershipsOf(
     'attacker',
-    new Map([['attacker', persona('attacker', 'Team_B', { tenantMemberships: ['TEAM-A'] })]]),
+    new Map([['attacker', persona('attacker', 'Team_B', { roleLabel: 'member (TEAM-A)' })]]),
   )
   assert.deepEqual([...set].sort(), ['team-a', 'team-b'])
   assert.equal(hostTenantMembershipsOf(null, new Map()).size, 0)
+})
+
+test('host fact-log membership producer: per-actor host-stamped tenants, cap: actors never widen', () => {
+  const log = new HostFactLog({})
+  const ex = (seq: number, actor: string | null, actorTenant: string | null) =>
+    log.recordExchange({
+      origin: ORIGIN,
+      seq,
+      exchangeId: `ex_${seq}`,
+      actor,
+      actorTenant,
+      status: 200,
+      method: 'GET',
+      pathAndQuery: '/api/me',
+      requestHeaders: {},
+      rawRequestBody: null,
+      responseHeaders: {},
+      rawResponseBody: '{}',
+    })
+  ex(1, 'attacker', 'team-b')
+  ex(2, 'attacker', 'team_a')
+  ex(3, 'cap:attacker:invite', 'team-c')
+  ex(4, null, null)
+  ex(5, 'viewer', null)
+  const out = hostTenantMembershipsFromFactLog(log)
+  assert.deepEqual([...out.keys()], ['attacker'])
+  assert.deepEqual([...(out.get('attacker') ?? [])].sort(), ['team-a', 'team-b'])
 })
 
 // ------------------------------------------------------------------------------------------------

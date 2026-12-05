@@ -55,7 +55,7 @@ import { armOnlyPrincipalIdsOf } from './prompt-views.ts'
 import { createV9TurnDriver, type V9TurnTimeoutOverrides } from './live-turn-driver.ts'
 import { createV9LiveOracleHandlers } from './oracle-tool-handlers.ts'
 import { liveKisSink } from '../verify/replay/live-kis-sink.ts'
-import { createLiveProveHypothesisHost } from './option7-prove-hypothesis.ts'
+import { createLiveProveHypothesisHost, type TenantCustodyLease } from './option7-prove-hypothesis.ts'
 import { resolveSpecialistModelPool } from './specialist-auditors.ts'
 import { captureV9ExchangeCustody, createV9CorroboratedVerifier, type HostExchangeCustodyMeta } from './corroborated-verify.ts'
 import { replayTranscriptExchangesOf } from './finding-narrative.ts'
@@ -106,7 +106,7 @@ export type LiveRunGraph = RunGraph<{
   readonly canaryRegistry: RunCanaryRegistry; readonly credentialProvenance: CredentialProvenanceStore
   readonly originBudgetBreaker: HostTimeoutBreaker; readonly personaLedger: PersonaObjectLedger
   readonly frontierStore: AssetFrontierStoreOptions; readonly findingSink: RunFindingSinkSlot
-  readonly exchangeRecorder: RunExchangeRecorder
+  readonly exchangeRecorder: RunExchangeRecorder; readonly tenantCustodyLease: TenantCustodyLease
 }>
 /** `RunSession.close` input: ONE finalizer for both turn sources (`runStatus: null` leaves the run row to the caller). */
 export interface LiveRunSessionClose {
@@ -336,7 +336,7 @@ export function mergePhase0CatalogRoutes(baseRoutes: readonly GridRoute[], catal
   for (const dep of catalogs.apiDependencies) for (const [spec, origin] of [[dep.producer, dep.producerOrigin], [dep.consumer, dep.consumerOrigin]] as const) { const m = /^([A-Za-z]+)\s+(\/\S*)$/.exec(spec); if (m) addOp(origin, m[1]!, m[2]!) }
   return out
 }
-/** Seed ProxyGrid routes from discovered storage endpoints (paged up to MAX_V9_BOOTSTRAP_ENDPOINTS), OpenAPI specs, and approved origins. */ const V9_ROUTE_PAGE = 500, MAX_V9_BOOTSTRAP_ENDPOINTS = 5000
+/** Seed ProxyGrid routes from discovered storage endpoints (paged), OpenAPI specs, and approved origins. */ const V9_ROUTE_PAGE = 500, MAX_V9_BOOTSTRAP_ENDPOINTS = 5000
 export function bootstrapV9Routes(storage: Store, run: Run): GridRoute[] {
   const approvedOrigins = run.candidates.filter(c => run.approved.includes(c.id)).map(c => c.origin), seen = new Set<string>(), routes: GridRoute[] = []
   const add = (r: GridRoute): void => { if (!seen.has(r.routeKey)) { seen.add(r.routeKey); routes.push(r) } }
@@ -424,7 +424,7 @@ function createV9BrokerWebSocketTransport(e: V9EgressCtx): V9WebSocketTransport 
   return async req => { assertRunLimit(e.host, e.run.id, e.metrics, e.deadlineMs); return viaHostBreaker(e, req.origin, () => executeV9BrokerWebSocket(broker, e.grant, e.host.signal, e.secrets, { ...req, timeoutMs: req.timeoutMs ?? e.breaker.requestTimeoutMs })) }
 }
 
-/** Harvest parent entity ids from server-chosen redirect targets (3xx `Location` / followed same-origin `redirectPaths`) via the shared ledger. */
+/** Harvest parent entity ids from server-chosen redirect targets (3xx `Location` / followed same-origin `redirectPaths`). */
 function ingestV9RedirectIds(e: V9EgressCtx, res: BrokerExchangeResult, ownerPersona: string, exchangeId: string): void {
   const followed = res.status < 300 && (res.redirectPaths?.length ?? 0) > 0 && (!res.finalOrigin || res.finalOrigin.toLowerCase() === res.origin.toLowerCase())
   if (!e.personaLedger || (res.status < 300 && !followed)) return
@@ -460,7 +460,7 @@ function recordV9Exchange(e: V9EgressCtx, req: EngineHttpRequest, usePersona: bo
     stateMutated: MUTATION_METHODS.has(res.method.toUpperCase()) && res.status >= 200 && res.status < 300 }, raw)
 }
 
-/** Per-host timeout breaker hooks (fail fast on quarantine; ONE `host.quarantined` event per trip), shared by live sends and browser navigations. */
+/** Per-host timeout breaker hooks (fail fast on quarantine; ONE `host.quarantined` event per trip) for live sends and browser navigations. */
 const hostBreakerHooks = (e: V9EgressCtx): Parameters<typeof sendThroughHostBreaker>[2] => ({ aborted: () => e.host.signal.aborted, emitQuarantined: (msg, detail) => { try { e.host.storage.event(e.run.id, 'host.quarantined', msg, { assignmentId: e.assignmentId, ...detail }) } catch { /* ignore if closed */ } } })
 const viaHostBreaker = <T>(e: V9EgressCtx, origin: string, send: () => Promise<T>): Promise<T> => sendThroughHostBreaker(e.breaker, origin, hostBreakerHooks(e), send)
 
@@ -598,7 +598,7 @@ export function createV9KernelVerifier(
     }
     const termArm = opts?.nonProbeArms?.get(hints?.terminalExchangeId ?? matched.terminalExchangeId ?? draftTermId); if (termArm) { gap = 'v9_no_matched_host_exchanges'; return finish(false, `non_probe_arm_terminal: the cited terminal is ${termArm}-arm traffic (never violation evidence); cite an attacker probe exchange`) }
     if (isDirectTenancy && hints?.oracle) return (await runHostAdjudicator(hints.oracle)) ?? finish(false, scriptReason ?? 'no confirmed receipt')
-    // Single-hop drafts adjudicate FIRST via HostTranscriptAdjudicator per applicable authz oracle; the most actionable rejection is FINAL (no 1-hop composite) unless an owner-setup hop makes a 2-hop composite.
+    // Single-hop drafts adjudicate FIRST per applicable authz oracle; the most actionable rejection is FINAL (no 1-hop composite) unless an owner-setup hop makes a 2-hop composite.
     const singleHop = !isGenuineMultiHopDraft(draft), legacyDirect = draft.causalEdges.length === 0 && (invariant.kind === 'tenant_isolation' || invariant.kind === 'privilege_boundary'), hintClass = bugClassFromVulnClassHint(vulnClass), hintOracle: LiveTenancyOracleId | null = hintClass === 'authz_tenancy' ? 'tenancy_canary' : hintClass === 'authz_rbac' ? 'intra_tenant_rbac_bfla' : null
     const evidencedOracle = singleHop && (legacyDirect || hintOracle) ? selectSecondaryTenancyOracle(recordedExchanges, grant.personas ?? new Map(), matched.terminalExchangeId, opts?.hostMintLedger) : null
     for (const directOracle of singleHop ? [...new Set([evidencedOracle, hintOracle])] : []) {
@@ -719,7 +719,7 @@ export function buildV9LiveSeam(session: LiveRunSession): V9Option7ExecutionSeam
     runId: run.id, allowedOrigins: [...approvedOrigins], personaLedger, wireCatalog, personas: grant.personas ?? new Map(),
     armOnlyPrincipalIds: scopePolicy.armOnlyPrincipalIds ?? [],
     transport: v9Transport, getRecordedExchanges: () => recordedExchanges, hostRolePremises: [...hostRolePremises],
-    kisSink: liveKisSink(host.storage, run.id),
+    kisSink: liveKisSink(host.storage, run.id), custodyLease: host.tenantCustodyLease, signal: host.signal,
     persistFinding: input =>
       persistConfirmedKernelFinding({ storage: host.storage, run, assignment, secrets, sink: findingSink, ...input }),
     onEvent })

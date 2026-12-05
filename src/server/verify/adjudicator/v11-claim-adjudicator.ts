@@ -14,7 +14,7 @@
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import { extractNextActionFlightData } from '../../core/http/next-flight.ts'
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
-import { classifyPersonaMetadata, type PersonaMetadataInput } from '../../persona-privilege.ts'
+import { classifyPersonaMetadata } from '../../persona-privilege.ts'
 import {
   assertSynchronousVerdict, buildEvidenceFactGraph, evaluateAntiAbuseParity, type AntiAbuseExchange, type BoundKernel,
   type FieldScopeRlsClaim, type HostCanaryMintRecord, type IdentityBindingClaim, type IntraTenantRbacExchange, type IntraTenantRbacInput,
@@ -80,7 +80,7 @@ export interface V11ClaimContext {
   /** C11: plan-scoped mint ledger; when set, replaces `hostMintLedger` so unrelated seeds never shadow this claim. */
   readonly scopedMintLedger?: readonly HostCanaryMintRecord[]
   readonly hostRolePremises?: readonly IntraTenantRolePremise[]
-  /** C20: host self-read attested tenant memberships per persona handle (unioned with the persona config set). */
+  /** C20: host-attested tenant memberships per persona handle (`hostTenantMembershipsFromFactLog`), unioned with the persona config set. */
   readonly hostTenantMemberships?: ReadonlyMap<string, readonly string[]>
   readonly vulnClassHint?: string
   /** C3-P1 diagnostic Kernel-Input Snapshot sink; persistence is best-effort and never changes the verdict. */
@@ -177,18 +177,12 @@ function hostRoleOf(fact: HostExchangeFact, personas: ReadonlyMap<string, Resolv
 const hostTenantOf = (fact: HostExchangeFact, personas: ReadonlyMap<string, ResolvedPersona>): string | null =>
   fact.actorTenant ?? (fact.actor ? personas.get(fact.actor)?.tenantRef ?? null : null)
 
-/** C20: a vault persona plus its attested multi-tenant membership set (alongside the primary `tenantRef`). */
-export type AttestedPersona = ResolvedPersona & {
-  readonly tenantMemberships?: readonly string[]
-  readonly tenants?: readonly string[] | null
-  readonly memberships?: PersonaMetadataInput['memberships']
-}
-
 /**
- * C20: the attested tenant membership set of `actor` (normalized): the primary `tenantRef`, explicit
- * `tenantMemberships`, structured persona config (`tenants` / `memberships` / role-label memberships), and host
- * self-read attestations. Only ever WIDENS the attacker's own-tenant set, so it can only turn a confirm into
- * `same_tenant` (fail-closed), never manufacture a cross-tenant verdict.
+ * C20: the attested tenant membership set of `actor` (normalized): the vault persona's primary `tenantRef` plus every
+ * tenant its operator-configured role label declares (`classifyPersonaMetadata`: `tenant:` / `(team)` /
+ * `[memberships=...]`), unioned with the host-attested memberships (`hostTenantMembershipsFromFactLog`). Only ever
+ * WIDENS the attacker's own-tenant set, so it can only turn a confirm into `same_tenant` (fail-closed), never
+ * manufacture a cross-tenant verdict.
  */
 export function hostTenantMembershipsOf(
   actor: string | null | undefined, personas: ReadonlyMap<string, ResolvedPersona>,
@@ -197,18 +191,34 @@ export function hostTenantMembershipsOf(
   const out = new Set<string>()
   if (!actor) return out
   const add = (t: unknown): void => { const n = typeof t === 'string' ? normTenant(t) : null; if (n) out.add(n) }
-  const p = personas.get(actor) as AttestedPersona | undefined
+  const p = personas.get(actor)
   if (p) {
     add(p.tenantRef)
-    for (const t of p.tenantMemberships ?? []) add(t)
     const meta = classifyPersonaMetadata({
-      handle: p.handle, roleLabel: p.roleLabel ?? null, tenantRef: p.tenantRef ?? null,
-      tenants: p.tenants ?? null, memberships: p.memberships ?? null,
+      handle: p.handle, roleLabel: p.roleLabel ?? null, tenantRef: p.tenantRef ?? null, privilege: p.privilege ?? null,
     })
     for (const t of meta.tenants) add(t)
   }
   for (const t of hostMemberships?.get(actor) ?? []) add(t)
   return out
+}
+
+/**
+ * C20 production producer of `V11ClaimContext.hostTenantMemberships`: every tenant the HOST stamped on an exchange it
+ * sent as each persona (`actorTenant`, bound from the persona / minted credential at record time, never LLM-supplied).
+ * A persona the host observed acting inside several tenants (multi-org seats, header-scoped tenant switching) is a
+ * member of each. Capability-sealed `cap:` actors are distinct principals and never widen their minter's set.
+ */
+export function hostTenantMembershipsFromFactLog(factLog: HostFactLog): Map<string, string[]> {
+  const sets = new Map<string, Set<string>>()
+  for (const f of factLog.orderedExchanges()) {
+    const tenant = normTenant(f.actorTenant)
+    if (!f.actor || f.actor.startsWith('cap:') || !tenant) continue
+    const set = sets.get(f.actor) ?? new Set<string>()
+    set.add(tenant)
+    sets.set(f.actor, set)
+  }
+  return new Map([...sets].map(([actor, set]) => [actor, [...set]]))
 }
 
 /**
