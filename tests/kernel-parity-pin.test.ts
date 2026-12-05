@@ -874,6 +874,7 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     anon-control-authz-fp arch-w4a1-floor-replay-demotion-fp bfla-in-policy-fp cross-tenant-bola-public-fp
     d1-disclosure-owner-as-probe-lower-role-denied-opus-fp derived-capability-entitled-collection-read-fp derived-capability-same-path-404-peer-fp
     r3-11-claude-bypass-review-fp r3-12-accumulator-anon401-fp r3-16-claude-bypass-review-fp r3-16-custody-cross-binding-fp r3-16-regex-literal-fp
+    r305-trpc-streaming-batch-noncanonical-key-denial-fp
     r3-17-auth-bypass-header-fp r3-17-auth-bypass-param-fp r3-17-claude-bypass-review-fp r3-17-publicness-and-control-fp
     s1-derived-cap-control-unknown-principal-neon-fp v8-m2-dedup-claude-bypass-fp w0b-verify-runner-anon-control-fp w0b-verify-runner-neon-fp
     w4a1-floor-replay-neon-fp

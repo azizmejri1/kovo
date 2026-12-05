@@ -99,11 +99,14 @@ export function decodeTrpcResponse(res: ProtocolResponseView, isBatch: boolean):
   }
   // tRPC batches answer 207 Multi-Status; per-item envelopes carry the real outcome.
   const status = isBatch && res.status === 207 ? 200 : res.status
-  // v10 streaming batches answer `{"0":..,"1":..}`; gaps are non-envelopes and > MAX_BATCH fails closed (never truncated).
+  // v10 streaming batches answer `{"0":..,"1":..}` (gaps are non-envelopes). Non-canonical (`00`) or mixed digit keys
+  // and > MAX_BATCH items fail closed: an element is never dropped or truncated.
   const json = res.json as Record<string, unknown>, keys = isBatch && isRecord(json) ? Object.keys(json) : []
-  const n = keys.length > 0 && keys.every(k => /^\d+$/.test(k)) ? keys.reduce((m, k) => Math.max(m, Number(k)), 0) + 1 : 0
+  const digits = keys.filter(k => /^\d+$/.test(k)), n = digits.reduce((m, k) => Math.max(m, Number(k) + 1), 0)
   const items = Array.isArray(json) ? json : n > 0 ? Array.from({ length: Math.min(n, MAX_BATCH + 1) }, (_, i) => json[i]) : null
-  if (items && items.length > MAX_BATCH) return { outcome: 'error', hasSubstantiveData: false }
+  if ((n > 0 && (digits.length < keys.length || digits.some(k => /^0\d/.test(k)))) || (items && items.length > MAX_BATCH)) {
+    return { outcome: 'error', hasSubstantiveData: false }
+  }
   const decoded = (items ?? [res.json]).map(it => decodeOne(it, status))
   const outcome = worstOutcome(decoded.map(d => d.outcome))
   const reason = decoded.find(d => d.outcome === outcome)?.reason

@@ -221,6 +221,24 @@ test('TRPC-05: batch overflow fails closed; v10 numeric-keyed streaming response
   assert.equal(big.argSlots.length, 0)
 })
 
+test('TRPC-05 (R3-05): non-canonical or mixed digit keys in a streaming batch object fail closed', () => {
+  const ok = { result: { data: { id: 'usr_b', email: 'b@tenant-b.example' } } }
+  const deny = { error: { json: { data: { code: 'FORBIDDEN', httpStatus: 403 } } } }
+  for (const json of [
+    { 0: ok, '00': deny },
+    { 0: ok, '01': deny },
+    { 0: deny, result: ok.result },
+  ]) {
+    const decoded = decodeTrpcResponse({ status: 200, headers: {}, json }, true)
+    assert.equal(
+      decoded.outcome,
+      'error',
+      `${Object.keys(json).join(',')}: a batch element is never dropped`,
+    )
+    assert.equal(decoded.hasSubstantiveData, false)
+  }
+})
+
 test('TRPC-06: a single procedure with array / numeric-key input is never a batch', () => {
   for (const body of ['[1,2]', '{"0":"a","1":"b"}']) {
     const tree = decodeWireEnvelope({

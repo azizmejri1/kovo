@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 78,
-    "totalBytes": 2492788,
+    "totalBytes": 2494282,
     "over35KB": 11,
     "over160CharLines": 481,
     "is2xxCopies": 0,
@@ -183,9 +183,9 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/compute-expr.ts": {
-      "bytes": 13054,
+      "bytes": 12759,
       "longLines": 0,
-      "maxLineLength": 115,
+      "maxLineLength": 109,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
@@ -253,9 +253,9 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/query-differential.ts": {
-      "bytes": 14613,
+      "bytes": 14830,
       "longLines": 0,
-      "maxLineLength": 125,
+      "maxLineLength": 115,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
@@ -470,7 +470,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/proof-receipt.ts": {
-      "bytes": 226692,
+      "bytes": 226691,
       "longLines": 92,
       "maxLineLength": 630,
       "is2xxCopies": 0,
@@ -505,7 +505,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/protocol/codecs/trpc.ts": {
-      "bytes": 5867,
+      "bytes": 7439,
       "longLines": 0,
       "maxLineLength": 155,
       "is2xxCopies": 0,
@@ -554,7 +554,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/verify-claims.ts": {
-      "bytes": 115964,
+      "bytes": 115960,
       "longLines": 3,
       "maxLineLength": 264,
       "is2xxCopies": 0,
