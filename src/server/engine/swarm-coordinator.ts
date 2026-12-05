@@ -17,8 +17,9 @@
  * durable transcript sink; `transcriptInvariantOk` reports `turnsUsed > 0 => durableTranscriptTurns > 0`.
  */
 import type { Option7TurnRecord } from './live-transcript-writer.ts'
-import type { AppKnowledgeIndex } from './app-knowledge-index.ts'
+import type { AppKnowledgeIndex, AppKnowledgeKind } from './app-knowledge-index.ts'
 import type { GridRoute } from './proxy-grid.ts'
+import { armedRunSeedSurface } from './seed-surface.ts'
 import {
   resolveBranchMaxTurns,
   RUN_WORKER_CONCURRENCY_HARD_CEILINGS,
@@ -29,7 +30,10 @@ import {
   planSwarmWorkUnits,
   routeModuleOf,
   SwarmBlackboard,
+  swarmClaimKey,
   swarmErrorText,
+  swarmModuleIsDead,
+  whiteboxAuditBrief,
   type SwarmBlackboardSnapshot,
   type SwarmConfirmedFinding,
 } from './swarm-blackboard.ts'
@@ -125,6 +129,19 @@ interface PendingWorker {
 
 const ZERO_COUNTS = { turnsUsed: 0, actionsExecuted: 0, confirmedFindings: 0, spawned: 0 } as const
 
+/** Knowledge kinds only a mounted source repo produces (AuthXRay / ORM obligations / code-graph handlers). */
+const SOURCE_KNOWLEDGE_KINDS = [
+  'static_route',
+  'guard_asymmetry',
+  'orm_obligation',
+  'route_handler',
+] as const satisfies readonly AppKnowledgeKind[]
+
+/** White-box run: the knowledge index carries source-derived entries (a repo is mounted and was analyzed). */
+function hasMountedSource(knowledge: AppKnowledgeIndex): boolean {
+  return SOURCE_KNOWLEDGE_KINDS.some(k => (knowledge.stats.byKind[k] ?? 0) > 0)
+}
+
 function renderRouteCatalog(routes: readonly GridRoute[]): string {
   const lines = routes
     .slice(0, MAX_CATALOG_LINES)
@@ -142,6 +159,8 @@ export class SwarmCoordinator {
   private readonly pending: PendingWorker[] = []
   private readonly summaries: SwarmWorkerSummary[] = []
   private readonly sweptSiblings = new Set<string>()
+  /** Units already re-queued once behind live work because their module was observed all-404. */
+  private readonly demotedDead = new Set<string>()
   private readonly quarantinedSeen = new Set<string>()
   private readonly poolMin: number
   private readonly poolMax: number
@@ -177,8 +196,13 @@ export class SwarmCoordinator {
       opts.hunterPoolMax ?? DEFAULT_SWARM_HUNTER_MAX_CONCURRENCY,
     )
     this.maxTotalTurns = Math.max(1, opts.maxTotalTurns ?? V9_GLOBAL_TURN_BUDGET_DEFAULTS.minTurns)
-    // High-signal modules (white-box role-guard leads, Server Actions, tRPC / GraphQL mutations) rank into wave 0.
-    this.units = planSwarmWorkUnits(opts.origins, opts.routes, swarmModuleSignals(opts.knowledge))
+    // High-signal modules (white-box role-guard leads, Server Actions, tRPC / GraphQL mutations) rank into wave 0;
+    // a mounted repo prepends the source-first `wb-audit/*` units (never on a `--seed-surface-only` ablation run,
+    // which scopes the swarm to the seeded lead); observed all-404 modules rank last.
+    this.units = planSwarmWorkUnits(opts.origins, opts.routes, swarmModuleSignals(opts.knowledge), {
+      whiteBox: hasMountedSource(opts.knowledge) && armedRunSeedSurface(opts.runId)?.only !== true,
+      observations: this.blackboard.observationsFor(),
+    })
     // External run abort drains the queue (not just the signal) so `whenIdle()` resolves instead of hanging.
     if (opts.signal?.aborted) this.stop()
     else opts.signal?.addEventListener('abort', () => this.externalAbort(), { once: true })
@@ -359,7 +383,21 @@ export class SwarmCoordinator {
         this.event('unit_skipped_quarantined', { origin: unit.origin, module: unit.module })
         continue
       }
-      const brief = `Hunt and verify ${unit.module} on ${unit.origin}; spawn helpers for side leads.`
+      // Broker traffic observed since planning: an all-404 module waits once behind the remaining live units.
+      const key = unit.claimKey ?? swarmClaimKey(unit.origin, unit.module)
+      if (
+        !this.demotedDead.has(key) &&
+        this.units.length > 0 &&
+        swarmModuleIsDead(this.blackboard.observationsFor(unit.origin), unit.origin, unit.module)
+      ) {
+        this.demotedDead.add(key)
+        this.units.push(unit)
+        this.event('unit_demoted_dead_module', { origin: unit.origin, module: unit.module })
+        continue
+      }
+      const brief =
+        whiteboxAuditBrief(unit.module) ??
+        `Hunt and verify ${unit.module} on ${unit.origin}; spawn helpers for side leads.`
       return { spec: this.spec('hunter', brief, unit), claimOnLaunch: true }
     }
     return null
