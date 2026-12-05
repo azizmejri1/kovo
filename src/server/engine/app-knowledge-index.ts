@@ -3,10 +3,15 @@
  *
  * Aggregates the host-known static + Phase-0 picture of the target (live routes, AuthXRay routes and guard
  * asymmetries, ORM data-access obligations, policy role premises, GraphQL SDL operations, Next.js Server
- * Actions, CodeGraph route-handler bindings) into:
+ * Actions, CodeGraph route-handler bindings) and the run session's ONE `SessionStaticSurface` (route IR,
+ * route-bound sink hypotheses, every static `'use server'` export incl. source-only ones) into:
  *
- *   - a compact, bounded **T=0 Architecture Map** (one page) every swarm worker sees in its stable prefix;
+ *   - a risk-ranked **T=0 Architecture Map** every swarm worker sees in its stable prefix (sink hypotheses first);
+ *   - per-unit sink dossiers (`buildUnitSinkDossier`) injected into each hunter's kickoff;
  *   - a structured `queryAppKnowledgeIndex(index, query)` lookup that backs the worker `repo_search` tool.
+ *
+ * Rendering is bounded only by the physical context-window ceiling `APP_KNOWLEDGE_BRIEFING_MAX_CHARS`
+ * (`run-safety-budgets.ts`); every row it drops is counted and stays reachable via `repo_search`.
  *
  * The index is strictly read-only and frozen: it exposes NO work queue and never enqueues leads. Static
  * entries are reference material a worker may consult; they are never auto-promoted into swarm work, so
@@ -22,8 +27,15 @@ import {
   type MissingRoleGuardLead,
 } from '../discovery/audit/policy-model-extractor.ts'
 import type { CodeGraphStats, RouteHandlerBinding } from '../discovery/graph/code-graph-port.ts'
+import type { CompiledSinkHypothesis } from '../discovery/audit/sink-hypothesis-compiler.ts'
 import type { RouteGuardIRRecord } from '../discovery/route-ir/index.ts'
-import { pairStaticServerActions, staticHttpRoutes } from './app-knowledge-static-ops.ts'
+import { APP_KNOWLEDGE_BRIEFING_MAX_CHARS } from '../run-safety-budgets.ts'
+import { renderTurnOneBriefing, type TurnOneBriefingStats } from './app-knowledge-briefing.ts'
+import {
+  pairStaticServerActions,
+  staticHttpRoutes,
+  type SourceOnlyActionDraft,
+} from './app-knowledge-static-ops.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
 import { resolveGraphqlSurface, type GraphqlOperationAtMount } from './matrix-sweep-graphql-ops.ts'
 import { enrichMatrixSweepRoutes } from './matrix-sweep-route-enrichment.ts'
@@ -35,12 +47,14 @@ import {
 import { getDiscoveredServerActions, mergeServerActions } from './next-action-hydrate.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
 import type { GridRoute } from './proxy-grid.ts'
-import { routeModuleOf } from './swarm-blackboard.ts'
+import { rankSinkHypotheses, routeModuleOf } from './swarm-blackboard.ts'
 import { resolveTrpcMountPrefix } from './trpc-mount-prefix.ts'
 import {
   buildHostRolePremisesFromPolicy,
   type IntraTenantRolePremise,
 } from '../verify/inline/live-tenancy-verifier.ts'
+
+export type { BriefingSection, TurnOneBriefingStats } from './app-knowledge-briefing.ts'
 
 export type AppKnowledgeKind =
   | 'live_route'
@@ -52,6 +66,17 @@ export type AppKnowledgeKind =
   | 'server_action'
   | 'route_handler'
   | 'tenant_header'
+  | 'sink_hypothesis'
+
+/**
+ * Structural subset of the run session's `SessionStaticSurface` (`orchestration/session-static-surface.ts`) the index
+ * consumes: the scoped route IR, route-bound sink hypotheses, and the static Server Action pairing (live + source-only).
+ */
+export interface AppKnowledgeStaticSurface {
+  readonly routeIr: readonly RouteGuardIRRecord[]
+  readonly sinkHypotheses: readonly CompiledSinkHypothesis[]
+  readonly serverActions: { readonly sourceOnly: readonly SourceOnlyActionDraft[] }
+}
 
 export interface AppKnowledgeEntry {
   readonly id: string
@@ -76,6 +101,8 @@ export interface AppKnowledgeIndexInput {
   readonly serverActions?: readonly RuntimeServerAction[]
   /** Static route-IR records (App Router `route.ts` / HTTP handlers + page-bound `'use server'` actions, with `file:line`). */
   readonly staticRoutes?: readonly RouteGuardIRRecord[]
+  /** The run session's static surface: its route IR supersedes `staticRoutes`; sink hypotheses + source-only actions. */
+  readonly staticSurface?: AppKnowledgeStaticSurface | null
   readonly codeGraph?: {
     readonly stats: CodeGraphStats
     readonly routeHandlers?: readonly RouteHandlerBinding[]
@@ -84,13 +111,15 @@ export interface AppKnowledgeIndexInput {
   readonly observedTenantHeaders?: readonly string[]
   /** The session's full host role premises (`buildHostRolePremisesFromPolicy` over every policy role premise). */
   readonly hostRolePremises?: readonly IntraTenantRolePremise[]
-  /** One-page character budget shared by the architecture map and the Turn-1 Action/World Briefing. */
+  /** Character budget shared by the architecture map and the Turn-1 briefing (default: the context-window ceiling). */
   readonly maxMapChars?: number
 }
 
 export interface AppKnowledgeIndexStats {
   readonly byKind: Readonly<Partial<Record<AppKnowledgeKind, number>>>
   readonly origins: readonly string[]
+  /** Static `'use server'` exports indexed (paired with a live Next-Action id + source-only). */
+  readonly staticActionsCount: number
 }
 
 export interface AppKnowledgeIndex {
@@ -119,11 +148,8 @@ export interface AppKnowledgeMatch {
   readonly score: number
 }
 
-export const DEFAULT_APP_KNOWLEDGE_MAP_CHARS = 4_000 // kovo-cap: render:one-page-architecture-map
 export const DEFAULT_APP_KNOWLEDGE_QUERY_LIMIT = 20 // kovo-cap: render:repo-search-result-page
 const MAX_QUERY_LIMIT = 100 // kovo-cap: render:repo-search-result-page
-const MAP_MODULES_PER_ORIGIN = 12
-const MAP_LISTED_PER_SECTION = 8
 
 /** Structural tokens: lowercase alphanumeric runs of a path / symbol / file (path params dropped). */
 export function knowledgeTokens(...parts: readonly (string | undefined)[]): string[] {
@@ -140,8 +166,22 @@ export function knowledgeTokens(...parts: readonly (string | undefined)[]): stri
 type Draft = Omit<AppKnowledgeEntry, 'tokens' | 'module'> & { readonly module?: string }
 const at = (file: string, line: number, symbol?: string) => ({ file, line, symbol })
 
+const staticRoutesOf = (input: AppKnowledgeIndexInput): readonly RouteGuardIRRecord[] | undefined =>
+  input.staticSurface?.routeIr ?? input.staticRoutes
+
 function collectDrafts(input: AppKnowledgeIndexInput, surface: ProtocolSurface): Draft[] {
   const drafts: Draft[] = []
+  // Sink hypotheses lead the index (risk-ranked): kernel leads with the sink `file:line`, never findings.
+  for (const h of surface.sinkHypotheses) {
+    const params = h.unboundParams.length > 0 ? ` unbound=${h.unboundParams.join(',')}` : ''
+    drafts.push({
+      id: `sink:${h.id}`,
+      kind: 'sink_hypothesis',
+      module: routeModuleOf(h.operationKey),
+      ...at(h.file, h.line),
+      summary: `${h.kind} ${h.operationKey} hops=${h.hops}${params} oracle=${h.suggestedOracle}: ${h.summary}`,
+    })
+  }
   for (const r of input.routes) {
     const summary = `${r.method} ${r.pathTemplate}${r.isMutation ? ' (mutation)' : ''}`
     drafts.push({
@@ -165,7 +205,7 @@ function collectDrafts(input: AppKnowledgeIndexInput, surface: ProtocolSurface):
     })
   }
   // Route-IR HTTP handlers (App Router `route.ts`, Pages API, mounted routers) the AuthXRay pass did not already list.
-  for (const r of staticHttpRoutes(input.staticRoutes, input.authXRay?.routes ?? [])) {
+  for (const r of staticHttpRoutes(staticRoutesOf(input), input.authXRay?.routes ?? [])) {
     drafts.push({
       id: `ir:${r.sourceFile}:${r.line}:${r.opKey}`,
       kind: 'static_route',
@@ -239,7 +279,7 @@ function collectDrafts(input: AppKnowledgeIndexInput, surface: ProtocolSurface):
       summary: `tenant-context header ${h.headerName} read in ${h.files.length} file(s)${hints}`,
     })
   }
-  const actionSources = pairStaticServerActions(input.serverActions ?? [], input.staticRoutes)
+  const actionSources = pairStaticServerActions(input.serverActions ?? [], staticRoutesOf(input))
   for (const { action: a, source: src } of actionSources.live) {
     const page = a.pageRoute ?? a.pagePath
     const name = a.exportName ?? a.actionId.slice(0, 12) // kovo-cap: render:action-id-excerpt
@@ -254,7 +294,8 @@ function collectDrafts(input: AppKnowledgeIndexInput, surface: ProtocolSurface):
       summary: `server action ${name}${page ? ` on ${page}` : ''}${src ? ` (source ${src.file}:${src.line})` : ''}`,
     })
   }
-  for (const d of actionSources.sourceOnly) drafts.push({ ...d, kind: 'server_action' })
+  for (const d of input.staticSurface?.serverActions.sourceOnly ?? actionSources.sourceOnly)
+    drafts.push({ ...d, kind: 'server_action' })
   for (const h of input.codeGraph?.routeHandlers ?? []) {
     const summary = `${h.framework} ${h.method} ${h.path} -> ${h.handler} mw=${h.middleware.length}`
     drafts.push({
@@ -272,8 +313,14 @@ function collectDrafts(input: AppKnowledgeIndexInput, surface: ProtocolSurface):
 /** Build the frozen read-only index (inputs pre-bounded by their own scan budgets; the only I/O is the bounded
  * static tenant-header scan shared with the `--no-llm` planner). */
 export function buildAppKnowledgeIndex(input: AppKnowledgeIndexInput): AppKnowledgeIndex {
+  const staticRoutes = staticRoutesOf(input)
+  const sourceOnly =
+    input.staticSurface?.serverActions.sourceOnly ??
+    pairStaticServerActions(input.serverActions ?? [], staticRoutes).sourceOnly
   // The engine's AuthXRay report carries the repo root the `--no-llm` tenant-header planner scans (seam parity).
   const surface = buildProtocolSurface({
+    ...(sourceOnly.length > 0 ? { staticServerActions: sourceOnly } : {}),
+    ...(input.staticSurface ? { sinkHypotheses: input.staticSurface.sinkHypotheses } : {}),
     routes: input.routes,
     ...(input.policyLeads ? { policyLeads: input.policyLeads } : {}),
     ...(input.sdlOperations ? { sdlOperations: input.sdlOperations } : {}),
@@ -298,11 +345,17 @@ export function buildAppKnowledgeIndex(input: AppKnowledgeIndexInput): AppKnowle
   const byKind: Partial<Record<AppKnowledgeKind, number>> = {}
   for (const e of entries) byKind[e.kind] = (byKind[e.kind] ?? 0) + 1
   const origins = [...new Set(input.routes.map(r => r.origin))].sort()
+  const staticExports = new Set(
+    (staticRoutes ?? [])
+      .filter(r => r.protocol === 'server_action')
+      .map(r => `${r.sourceFile}:${r.line}`),
+  ).size
   const stats = Object.freeze({
     byKind: Object.freeze(byKind),
     origins: Object.freeze(origins),
+    staticActionsCount: Math.max(staticExports, sourceOnly.length),
   })
-  const pageChars = Math.max(400, input.maxMapChars ?? DEFAULT_APP_KNOWLEDGE_MAP_CHARS)
+  const pageChars = Math.max(400, input.maxMapChars ?? APP_KNOWLEDGE_BRIEFING_MAX_CHARS)
   const architectureMap = renderArchitectureMap(entries, stats, input, pageChars)
   const briefing = renderTurnOneBriefing(surface, pageChars)
   return Object.freeze({
@@ -332,6 +385,7 @@ function renderArchitectureMap(
       `code graph: ${graph.filesIndexed} files, ${graph.symbolsIndexed} symbols [${langs}]${graph.truncated ? ' (truncated)' : ''}`,
     )
   }
+  // Every module, risk-ranked (mutating routes weigh double, then route count); no per-origin count cut-off.
   for (const origin of stats.origins) {
     const modules = new Map<string, { routes: number; mutations: number }>()
     for (const r of input.routes) {
@@ -341,21 +395,23 @@ function renderArchitectureMap(
       if (r.isMutation) m.mutations += 1
       modules.set(routeModuleOf(r.pathTemplate), m)
     }
-    const ranked = [...modules.entries()].sort((a, b) => b[1].routes - a[1].routes)
-    const listed = ranked
-      .slice(0, MAP_MODULES_PER_ORIGIN)
-      .map(([m, c]) => `${m}(${c.routes}/${c.mutations}w)`)
-    const more =
-      ranked.length > MAP_MODULES_PER_ORIGIN
-        ? ` +${ranked.length - MAP_MODULES_PER_ORIGIN} more`
-        : ''
-    lines.push(`origin ${origin}: ${listed.join(' ')}${more}`)
+    const risk = (c: { routes: number; mutations: number }): number => c.mutations * 2 + c.routes
+    const ranked = [...modules.entries()].sort((a, b) => risk(b[1]) - risk(a[1]))
+    lines.push(
+      `origin ${origin}: ${ranked.map(([m, c]) => `${m}(${c.routes}/${c.mutations}w)`).join(' ')}`,
+    )
   }
-  for (const kind of ['guard_asymmetry', 'role_premise', 'orm_obligation'] as const) {
+  // Sink hypotheses first (index order is already risk-ranked), then the reference-only static sections, in full.
+  for (const kind of [
+    'sink_hypothesis',
+    'guard_asymmetry',
+    'role_premise',
+    'orm_obligation',
+  ] as const) {
     const section = entries.filter(e => e.kind === kind)
     if (section.length === 0) continue
     lines.push(`## ${kind} (${section.length}; reference only, unverified)`)
-    for (const e of section.slice(0, MAP_LISTED_PER_SECTION)) {
+    for (const e of section) {
       lines.push(`- ${e.summary}${e.file ? ` @ ${e.file}:${e.line ?? 0}` : ''}`)
     }
   }
@@ -370,9 +426,13 @@ function renderArchitectureMap(
     )
   }
   lines.push('Use repo_search for details; static entries are hypotheses until verified live.')
+  // The counted tail line is reserved inside the budget, so a truncated map never overruns `maxChars`.
+  const tailReserve = 32
   let out = ''
-  for (const line of lines) {
-    if (out.length + line.length + 1 > maxChars) return `${out}\n…[map truncated]`
+  for (const [i, line] of lines.entries()) {
+    const room = i === lines.length - 1 ? maxChars : maxChars - tailReserve
+    if (out.length + line.length + 1 > room)
+      return `${out}\n…[map truncated: +${lines.length - i} lines]`
     out += (out ? '\n' : '') + line
   }
   return out
@@ -432,6 +492,12 @@ export interface BriefingServerAction {
   readonly page?: string
   /** A white-box role-guard lead binds to this action (`bindServerActionsToPolicyLeads`). */
   readonly policyBound: boolean
+  /** Static `'use server'` export no harvested live Next-Action id paired with (`actionId` is empty). */
+  readonly sourceOnly?: true
+  readonly file?: string
+  readonly line?: number
+  /** Route-bound sink hypotheses whose entrypoint is this action (absent when none). */
+  readonly sinkHypotheses?: number
 }
 
 export interface BriefingTrpcProcedure {
@@ -463,6 +529,8 @@ export interface ProtocolSurface {
   readonly graphqlOperations: readonly GraphqlOperationAtMount[]
   readonly tenantHeaders: readonly StaticTenantHeaderHint[]
   readonly rolePremises: readonly BriefingRolePremise[]
+  /** Route-bound sink hypotheses, risk-ranked (`sinkHypothesisRisk`); Tier-0 `hyp/*` units + dossiers read these. */
+  readonly sinkHypotheses: readonly CompiledSinkHypothesis[]
 }
 
 export interface ProtocolSurfaceInput {
@@ -475,22 +543,9 @@ export interface ProtocolSurfaceInput {
   readonly repoDir?: string | null
   /** Precomputed AuthXRay report for `repoDir` (skips a re-scan in the shared route enrichment). */
   readonly authXRay?: AuthXRayReport | null
-}
-
-export type BriefingSection =
-  | 'server_actions'
-  | 'trpc_procedures'
-  | 'graphql_operations'
-  | 'tenant_headers'
-  | 'role_premises'
-
-export interface TurnOneBriefingStats {
-  readonly chars: number
-  /** Rows rendered per section. */
-  readonly listed: Readonly<Record<BriefingSection, number>>
-  /** Rows dropped per section by the character budget; the full list stays in `repo_search`. */
-  readonly truncated: Readonly<Record<BriefingSection, number>>
-  readonly charBudgetHit: boolean
+  /** Static `'use server'` exports no live id paired with (`SessionStaticSurface.serverActions.sourceOnly`). */
+  readonly staticServerActions?: readonly SourceOnlyActionDraft[]
+  readonly sinkHypotheses?: readonly CompiledSinkHypothesis[]
 }
 
 const TRPC_PROCEDURE_RE = /\/trpc\/([^?#]+)/
@@ -602,23 +657,52 @@ export function buildProtocolSurface(input: ProtocolSurfaceInput): ProtocolSurfa
   const boundIds = new Set(
     leads.map(l => l.nextActionId?.trim().toLowerCase()).filter((id): id is string => !!id),
   )
-  const serverActions = actions
-    .map(a => {
-      const page = a.pageRoute ?? a.pagePath
-      return {
-        actionId: a.actionId,
-        origin: a.origin,
-        ...(a.exportName ? { exportName: a.exportName } : {}),
-        ...(page ? { page } : {}),
-        policyBound: boundIds.has(a.actionId.trim().toLowerCase()),
-      }
-    })
-    .sort(
-      (a, b) =>
-        Number(b.policyBound) - Number(a.policyBound) ||
-        cmp(a.page ?? '', b.page ?? '') ||
-        cmp(a.actionId, b.actionId),
-    )
+  const sinkHypotheses = rankSinkHypotheses(input.sinkHypotheses ?? [])
+  // Sink hypotheses per action entrypoint: live ids via `#next-action:<id>`, static exports via `file:line`.
+  const sinksAt = new Map<string, number>()
+  const bump = (key: string): void => void sinksAt.set(key, (sinksAt.get(key) ?? 0) + 1)
+  for (const h of sinkHypotheses) {
+    if (h.entrypointKind !== 'server_action') continue
+    const mark = h.operationKey.indexOf('#next-action:')
+    if (mark >= 0) bump(`id:${h.operationKey.slice(mark + '#next-action:'.length).toLowerCase()}`)
+    else bump(`at:${h.entrypointFile}:${h.entrypointLine}`)
+  }
+  const sinkCount = (n: number | undefined) => (n ? { sinkHypotheses: n } : {})
+  const live: BriefingServerAction[] = actions.map(a => {
+    const page = a.pageRoute ?? a.pagePath
+    return {
+      actionId: a.actionId,
+      origin: a.origin,
+      ...(a.exportName ? { exportName: a.exportName } : {}),
+      ...(page ? { page } : {}),
+      policyBound: boundIds.has(a.actionId.trim().toLowerCase()),
+      ...sinkCount(sinksAt.get(`id:${a.actionId.trim().toLowerCase()}`)),
+    }
+  })
+  // Every static `'use server'` export is part of the surface, even when no live Next-Action id was harvested.
+  const primaryOrigin =
+    input.routes.find(r => !r.isAuthInfra)?.origin ?? input.routes[0]?.origin ?? ''
+  const sourceOnly: BriefingServerAction[] = (input.staticServerActions ?? []).map(d => ({
+    actionId: '',
+    origin: primaryOrigin,
+    exportName: d.symbol,
+    ...(d.pathTemplate ? { page: d.pathTemplate } : {}),
+    policyBound: false,
+    sourceOnly: true,
+    file: d.file,
+    line: d.line,
+    ...sinkCount(sinksAt.get(`at:${d.file}:${d.line}`)),
+  }))
+  // Risk-ranked: role-guard-bound, then sink-bound (more hypotheses first), then live before source-only.
+  const risk = (a: BriefingServerAction): number =>
+    (a.policyBound ? 1_000 : 0) + (a.sinkHypotheses ?? 0) * 10 + (a.sourceOnly ? 0 : 1)
+  const serverActions = [...live, ...sourceOnly].sort(
+    (a, b) =>
+      risk(b) - risk(a) ||
+      cmp(a.page ?? '', b.page ?? '') ||
+      cmp(a.actionId || (a.exportName ?? ''), b.actionId || (b.exportName ?? '')) ||
+      cmp(a.file ?? '', b.file ?? ''),
+  )
   const graphql = resolveGraphqlSurface({
     routes: input.routes,
     ...(input.sdlOperations ? { sdlOperations: input.sdlOperations } : {}),
@@ -636,6 +720,7 @@ export function buildProtocolSurface(input: ProtocolSurfaceInput): ProtocolSurfa
     graphqlOperations: Object.freeze([...graphql.operations]),
     tenantHeaders: Object.freeze([...tenant.hints]),
     rolePremises: Object.freeze(surfaceRolePremises(leads, input.hostRolePremises ?? [])),
+    sinkHypotheses: Object.freeze(sinkHypotheses),
   })
 }
 
@@ -652,141 +737,6 @@ function trpcSurfaceRoutes(input: ProtocolSurfaceInput): readonly GridRoute[] {
     repoDir: input.repoDir,
     ...(input.authXRay !== undefined ? { precomputedAuthXRay: input.authXRay } : {}),
   })
-}
-
-/** Round-robin GraphQL ops across mounts (mutations first per mount) so a non-default mount is never crowded out. */
-function interleaveByMount(ops: readonly GraphqlOperationAtMount[]): GraphqlOperationAtMount[] {
-  const byMount = new Map<string, GraphqlOperationAtMount[]>()
-  for (const op of ops) byMount.set(op.mount, [...(byMount.get(op.mount) ?? []), op])
-  const queues = [...byMount.keys()].sort().map(m => byMount.get(m)!)
-  const out: GraphqlOperationAtMount[] = []
-  for (let i = 0; out.length < ops.length; i += 1) for (const q of queues) if (q[i]) out.push(q[i]!)
-  return out
-}
-
-function briefingSections(
-  surface: ProtocolSurface,
-): ReadonlyArray<{ section: BriefingSection; title: string; rows: string[] }> {
-  const mounts = surface.graphqlMounts.join(', ')
-  return [
-    {
-      section: 'role_premises',
-      title: 'Role premises (white-box sibling RBAC guard diffs; host-verified bind the kernel)',
-      rows: surface.rolePremises.map(
-        p =>
-          `${p.hostVerified ? 'host-verified' : 'lead'} ${p.operationKey} requires ${p.requiredRoles.join('|')} ` +
-          `(${p.reason}, ${p.confidence})${p.file ? ` @ ${p.file}${p.line > 0 ? `:${p.line}` : ''}` : ''}`,
-      ),
-    },
-    {
-      section: 'server_actions',
-      title: 'Next.js Server Actions (POST <page> with header Next-Action: <id>)',
-      rows: surface.serverActions.map(
-        a =>
-          `${a.page ?? '/'} next-action=${a.actionId}${a.exportName ? ` export=${a.exportName}` : ''}` +
-          `${a.policyBound ? ' [role-guard lead]' : ''} @ ${a.origin}`,
-      ),
-    },
-    {
-      section: 'trpc_procedures',
-      title: 'tRPC procedures',
-      rows: surface.trpcProcedures.map(
-        t => `${t.kind} ${t.procedure} -> ${t.method} ${t.origin}${t.path}`,
-      ),
-    },
-    {
-      section: 'graphql_operations',
-      title: `GraphQL operations (mounts: ${mounts || 'none'})`,
-      rows: interleaveByMount(surface.graphqlOperations).map(
-        op => `${op.mount} ${op.type === 'Mutation' ? 'mutation' : 'query'} ${op.field}`,
-      ),
-    },
-    {
-      section: 'tenant_headers',
-      title: 'Tenant-context headers (swap per persona for cross-tenant checks)',
-      rows: surface.tenantHeaders.map(
-        h =>
-          `${h.headerName} ${h.files.length > 0 ? `read in ${h.files.join(', ')}` : 'observed on live persona traffic'}` +
-          (h.routeHints.length > 0 ? `; route hints ${h.routeHints.join(', ')}` : ''),
-      ),
-    },
-  ]
-}
-
-const zeroCounts = (): Record<BriefingSection, number> => ({
-  server_actions: 0,
-  trpc_procedures: 0,
-  graphql_operations: 0,
-  tenant_headers: 0,
-  role_premises: 0,
-})
-
-/**
- * Deterministic Turn-1 briefing: a pure function of the frozen surface (stable sort, no clocks / counters / per-turn
- * state), so the same run renders byte-identical text for every worker and every turn (provider prefix-cache hits).
- * Bounded only by the one-page character budget (`maxMapChars`): rows are allocated round-robin across sections so a
- * large section never crowds out a small one, and every row the budget drops is counted in `truncated`.
- */
-export function renderTurnOneBriefing(
-  surface: ProtocolSurface,
-  maxChars: number,
-): { readonly text: string; readonly stats: TurnOneBriefingStats } {
-  const listed = zeroCounts()
-  const truncated = zeroCounts()
-  const all = briefingSections(surface).filter(s => s.rows.length > 0)
-  if (all.length === 0) {
-    return { text: '', stats: { chars: 0, listed, truncated, charBudgetHit: false } }
-  }
-  const title =
-    '# Turn-1 Action/World Briefing (host-known surfaces; hypotheses until verified live)'
-  const footer =
-    'Full lists: repo_search kinds [role_premise, server_action, live_route, sdl_operation, tenant_header].'
-  const lineCost = (line: string): number => line.length + 1
-  const moreLine = (n: number): string => `- …+${n} more`
-  // Fixed cost per kept section: its header plus a worst-case "+N more" line, so row allocation never overruns.
-  let remaining = maxChars - title.length - lineCost(footer)
-  let charBudgetHit = false
-  const kept: Array<(typeof all)[number] & { header: string }> = []
-  for (const s of all) {
-    const header = `## ${s.title} (${s.rows.length})`
-    const fixed = lineCost(header) + lineCost(moreLine(s.rows.length))
-    if (charBudgetHit || fixed > remaining) {
-      charBudgetHit = true
-      truncated[s.section] = s.rows.length
-      continue
-    }
-    remaining -= fixed
-    kept.push({ ...s, header })
-  }
-  // Round-robin row allocation: a section closes at its first row that no longer fits (rows stay a ranked prefix).
-  const open = new Set(kept.map(s => s.section))
-  for (let i = 0; open.size > 0; i += 1) {
-    for (const s of kept) {
-      if (!open.has(s.section)) continue
-      const row = s.rows[i]
-      if (row === undefined) {
-        open.delete(s.section)
-        continue
-      }
-      const cost = lineCost(`- ${row}`)
-      if (cost > remaining) {
-        charBudgetHit = true
-        open.delete(s.section)
-        continue
-      }
-      remaining -= cost
-      listed[s.section] += 1
-    }
-  }
-  const lines = [title]
-  for (const s of kept) {
-    lines.push(s.header, ...s.rows.slice(0, listed[s.section]).map(row => `- ${row}`))
-    truncated[s.section] = s.rows.length - listed[s.section]
-    if (truncated[s.section] > 0) lines.push(moreLine(truncated[s.section]))
-  }
-  lines.push(footer)
-  const text = lines.join('\n')
-  return { text, stats: { chars: text.length, listed, truncated, charBudgetHit } }
 }
 
 /** Op-suffixed route template of a GraphQL operation (`/graphql#gql:mutation:updateOrder`), the live-route form. */

@@ -225,13 +225,15 @@ test('arbitrary-caps render audit inventories blind spots while the default ratc
   const at = (file: string, rule: string): number[] =>
     report.hits.filter(h => h.file.endsWith(file) && h.rule === rule).map(h => h.line)
   const swarm = at('engine/swarm-worker.ts', 'RENDER-NOT-LANE')
-  for (const line of [177, 178, 179, 180])
+  for (const line of [185, 186, 187, 188])
     assert.ok(swarm.includes(line), `swarm-worker.ts:${line} in ${swarm}`)
-  assert.ok(
-    at('engine/live-adapters.ts', 'INLINE-MIN-CLAMP').length >= 1,
+  // C21 W1-B retired the literal REPL-pool clamp and the per-section architecture-map micro-caps.
+  assert.equal(
+    at('engine/live-adapters.ts', 'INLINE-MIN-CLAMP').length,
+    0,
     'live-adapters capacity clamp',
   )
-  assert.equal(at('engine/app-knowledge-index.ts', 'EVASIVE-CAP-CONST').length >= 2, true)
+  assert.equal(at('engine/app-knowledge-index.ts', 'EVASIVE-CAP-CONST').length, 0)
   assert.equal(
     capsCheck('--strict-render').status,
     1,

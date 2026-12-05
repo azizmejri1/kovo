@@ -21,7 +21,6 @@ import {
 import {
   planSwarmWorkUnits,
   routeModuleOf,
-  SWARM_WHITEBOX_AUDIT_UNITS,
   SwarmBlackboard,
   type SwarmBlackboardEvent,
 } from '../src/server/engine/swarm-blackboard.ts'
@@ -244,22 +243,24 @@ describe('SwarmBlackboard', () => {
     assert.equal(renderModuleFocusLeads(index, { origin: A, module: 'static' }), '')
   })
 
-  it('prepends the Wave-0 wb-audit source-first units only when a repo is mounted', () => {
+  it('never schedules repo-wide wb-audit units; hyp/* units follow the first origin-coverage wave', () => {
     const routes = [route(A, 'POST', '/orders'), route(B, 'GET', '/b-static')]
-    const auditModules = SWARM_WHITEBOX_AUDIT_UNITS.map(u => u.module)
-    assert.deepEqual(auditModules, [
-      'wb-audit/tenant-scoping',
-      'wb-audit/rbac-and-escalation',
-      'wb-audit/mutations-actions-and-uploads',
-    ])
-    const whiteBox = planSwarmWorkUnits([A, B], routes, [], { whiteBox: true })
+    const hypothesis = {
+      id: 'sink_1',
+      family: 'orm_tenant_scope',
+      kind: 'unscoped_orm_access',
+      operationKey: 'http:POST /orders',
+      entrypointKind: 'http',
+      hops: 0,
+      unboundParams: ['orderId'],
+    }
+    const planned = planSwarmWorkUnits([A, B], routes, [], { hypotheses: [hypothesis] })
     assert.deepEqual(
-      whiteBox.map(u => `${u.origin}|${u.module}`),
-      [...auditModules.map(m => `${A}|${m}`), `${A}|orders`, `${B}|b-static`],
+      planned.map(u => `${u.origin}|${u.module}`),
+      [`${A}|orders`, `${B}|b-static`, `${A}|hyp/orm_tenant_scope/orders`],
     )
-    const blackBox = planSwarmWorkUnits([A, B], routes)
-    assert.ok(blackBox.every(u => !u.module.startsWith('wb-audit/')))
-    assert.deepEqual(planSwarmWorkUnits([], routes, [], { whiteBox: true }), [])
+    assert.ok(planned.every(u => !u.module.startsWith('wb-audit/')))
+    assert.deepEqual(planSwarmWorkUnits([], routes, [], { hypotheses: [hypothesis] }), [])
   })
 
   it('ranks live mutating / policy-lead modules ahead of read-only and observed all-404 modules', () => {
@@ -880,7 +881,7 @@ describe('SwarmCoordinator', () => {
     assert.equal(result.workers.filter(w => w.role === 'hunter').length, 6)
   })
 
-  it('schedules wb-audit units first with a source-first kickoff when the knowledge index carries a mounted repo', async () => {
+  it('a mounted repo without sink hypotheses schedules route-module units only (no wb-audit wandering)', async () => {
     const routes = [route(A, 'POST', '/orders'), route(A, 'GET', '/reports/{id}')]
     const index = buildAppKnowledgeIndex({
       routes,
@@ -905,47 +906,24 @@ describe('SwarmCoordinator', () => {
       if (req.role === 'hunter' && req.turn === 1) kickoffs.push(kickoffOf(req))
       return completeAll(req)
     }
-    const common = {
+    await runSwarm({
       origins: [A],
       routes,
       executeTool: noTools,
       hunterPoolMin: 1,
       hunterPoolMax: 1,
-    } as const
-    await runSwarm({
-      ...common,
-      runId: 'r-wb-audit',
+      runId: 'r-no-wb-audit',
       knowledge: index,
       driver,
       transcript: memorySink(),
     })
-    assert.deepEqual(kickoffs.map(focusOf), [
-      'wb-audit/tenant-scoping',
-      'wb-audit/rbac-and-escalation',
-      'wb-audit/mutations-actions-and-uploads',
-      'orders',
-      'reports',
-    ])
-    const [audit, , , orders] = kickoffs
-    assert.match(audit!, /Source-first audit unit/)
-    assert.match(audit!, /repo_bash/)
-    assert.match(audit!, /run_sandbox_script/)
-    assert.match(audit!, /verify_finding IMMEDIATELY/)
-    assert.match(audit!, /nextHint/)
-    assert.match(audit!, /missing tenant\/org\/workspace\/environment/)
-    assert.doesNotMatch(audit!, /Work this module before complete/)
-    assert.match(orders!, /Work this module before complete/)
-    assert.doesNotMatch(orders!, /Source-first audit unit/)
-
-    kickoffs.length = 0
-    await runSwarm({
-      ...common,
-      runId: 'r-black-box',
-      knowledge: knowledge(routes),
-      driver,
-      transcript: memorySink(),
-    })
-    assert.deepEqual(kickoffs.map(focusOf), ['orders', 'reports'])
+    const focuses = kickoffs.map(focusOf)
+    assert.ok(focuses.every(f => !f.startsWith('wb-audit/')))
+    assert.deepEqual(
+      focuses.filter(f => !f.startsWith('proto/')),
+      ['orders', 'reports'],
+    )
+    assert.match(kickoffs[0]!, /Work this module before complete/)
   })
 
   it('demotes a queued module once broker traffic observes it all-404', async () => {

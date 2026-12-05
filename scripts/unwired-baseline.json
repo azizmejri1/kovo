@@ -95,6 +95,7 @@
     "src/server/discovery/providers/phase0-recon.ts::paramDiscoveryConfidence",
     "src/server/discovery/surface/subdomain-discovery.ts::extractCtCandidates",
     "src/server/discovery/surface/subdomain-discovery.ts::rankDiscoveredAssets",
+    "src/server/engine/live-bootstrap.ts::computeV9MaxTurnsPerBranch",
     "src/server/floor-candidate-planner.ts::anomalyCandidatePairs",
     "src/server/floor-candidate-planner.ts::buildTypedRunnerCandidate",
     "src/server/floor-candidate-planner.ts::probeClassCandidatePairs",
@@ -159,6 +160,8 @@
     "src/server/remediation/patch-workflow.ts::summarizeCompositePatchClosure",
     "src/server/remediation/patch-workflow.ts::verifyCompositePatchRetestProofIntegrity",
     "src/server/replay-feedback.ts::verifyReplaySpecInline",
+    "src/server/run-safety-budgets.ts::resolveBranchEconomyBudgets",
+    "src/server/run-safety-budgets.ts::resolveBranchMaxTurns",
     "src/server/run-snapshot.ts::readSnapshotDatabase",
     "src/server/run-snapshot.ts::snapshotFileModes",
     "src/server/runtime/agent/agent-prompts.ts::detLeadsFromParentFacts",
@@ -383,6 +386,12 @@
       "expires": "2026-12-16"
     },
     {
+      "key": "src/server/engine/live-bootstrap.ts::computeV9MaxTurnsPerBranch",
+      "owner": "agents/c21-w1b-swarm-cutover",
+      "ticket": "C21-W1B-RETIRE-PER-WORKER-TURN-CLIFF-ORPHANS",
+      "expires": "2026-12-19"
+    },
+    {
       "key": "src/server/floor-candidate-planner.ts::anomalyCandidatePairs",
       "owner": "purge-2-dead-v8-verify",
       "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
@@ -597,6 +606,18 @@
       "owner": "purge-2-dead-v8-verify",
       "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
       "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/run-safety-budgets.ts::resolveBranchEconomyBudgets",
+      "owner": "agents/c21-w1b-swarm-cutover",
+      "ticket": "C21-W1B-RETIRE-PER-WORKER-TURN-CLIFF-ORPHANS",
+      "expires": "2026-12-19"
+    },
+    {
+      "key": "src/server/run-safety-budgets.ts::resolveBranchMaxTurns",
+      "owner": "agents/c21-w1b-swarm-cutover",
+      "ticket": "C21-W1B-RETIRE-PER-WORKER-TURN-CLIFF-ORPHANS",
+      "expires": "2026-12-19"
     },
     {
       "key": "src/server/runtime/agent/agent-prompts.ts::detLeadsFromParentFacts",

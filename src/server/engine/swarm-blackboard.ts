@@ -8,13 +8,14 @@
  *   - discovered entity-creation wire recipes (so one worker's setup knowledge is reusable by all);
  *   - route / module work claims with lease expiry (no duplicate effort; per-origin coverage accounting);
  *   - kernel-confirmed findings + failed-attempt antipattern summaries (negative knowledge);
- *   - passive structured observations ingested from the request broker and the matrix sweep.
+ *   - passive structured observations ingested from the request broker, the matrix sweep, and live REPL scripts.
  *
  * Lock-free by construction: every mutation is a synchronous check-and-set on the single JS event loop
  * (no `await` inside a critical section), so two workers racing for one claim resolve deterministically.
  * Every collection is bounded; drops are counted in `snapshot().truncated` and announced once per kind
  * through a `truncated` event (never silent). Listener failures are isolated and reported once.
  */
+import { MAX_SINK_CALL_DEPTH } from '../run-safety-budgets.ts'
 
 export interface SwarmWireRecipe {
   readonly entity: string
@@ -53,7 +54,7 @@ export interface SwarmAntipattern {
 }
 
 export interface SwarmObservation {
-  readonly source: 'request_broker' | 'matrix_sweep' | 'worker'
+  readonly source: 'request_broker' | 'matrix_sweep' | 'worker' | 'repl'
   readonly origin: string
   readonly method: string
   readonly pathTemplate: string
@@ -212,6 +213,8 @@ export interface SwarmWorkUnit {
   readonly origin: string
   readonly module: string
   readonly claimKey: string
+  /** Host-authored brief of a `hyp/*` / `proto/*` unit (route-module units use the generic hunt brief). */
+  readonly brief?: string
 }
 
 /**
@@ -240,47 +243,132 @@ export interface SwarmModuleSignal {
   readonly label: string
 }
 
-/** Prefix of the Wave-0 white-box source-first audit units (scheduled only when a repo is mounted). */
-export const SWARM_WHITEBOX_AUDIT_PREFIX = 'wb-audit/'
+/** Prefix of the Tier-0 white-box sink-hypothesis units (one per sink family x route cluster). */
+export const SWARM_HYPOTHESIS_UNIT_PREFIX = 'hyp/'
+/** Prefix of the Tier-1 protocol cluster units (one per origin x transport). */
+export const SWARM_PROTOCOL_UNIT_PREFIX = 'proto/'
+
+/** Structural view of a compiled sink hypothesis (`CompiledSinkHypothesis`; kernel lead, never a finding). */
+export interface SwarmSinkHypothesisRef {
+  readonly id: string
+  readonly family: string
+  readonly kind: string
+  readonly operationKey: string
+  readonly entrypointKind: string
+  readonly hops: number
+  readonly unboundParams: readonly string[]
+}
+
+export type SwarmProtocolTransport = 'graphql' | 'trpc' | 'next-action' | 'rest'
+
+/** Host-known protocol cluster (counts only) a Tier-1 unit hunts. */
+export interface SwarmProtocolCluster {
+  readonly origin: string
+  readonly transport: SwarmProtocolTransport
+  readonly operations: number
+  readonly mutations: number
+}
+
+/** Entrypoint kind of a sink hypothesis -> the protocol transport that reaches it live. */
+const ENTRYPOINT_TRANSPORT: Readonly<Record<string, SwarmProtocolTransport>> = {
+  http: 'rest',
+  polyglot_controller: 'rest',
+  server_action: 'next-action',
+  trpc: 'trpc',
+  graphql: 'graphql',
+}
+export const sinkHypothesisTransport = (h: Pick<SwarmSinkHypothesisRef, 'entrypointKind'>) =>
+  ENTRYPOINT_TRANSPORT[h.entrypointKind] ?? 'rest'
 
 /**
- * Wave-0 white-box source-first audit units: start from high-risk code patterns in the mounted repo (never from
- * URL prefixes), then prove each missing check live. Briefs name structural bug classes only (no app nouns).
+ * Structural risk score of a sink hypothesis (higher first): caller-controlled names reaching the sink unchecked weigh
+ * double, and a sink nearer its entrypoint (fewer call hops) ranks above a deep one. No vocabulary, no family table.
  */
-export const SWARM_WHITEBOX_AUDIT_UNITS: ReadonlyArray<{
-  readonly module: string
-  readonly brief: string
-}> = Object.freeze([
-  {
-    module: `${SWARM_WHITEBOX_AUDIT_PREFIX}tenant-scoping`,
-    brief:
-      'Audit ORM/DB queries and request handlers in the mounted repo for missing tenant/org/workspace/environment ' +
-      'scoping: where clauses without the tenant ID, OR branches matching an unscoped user ID, unchecked tenant ' +
-      'headers, global lookups by email or ID, and relation/connect IDs accepted from a foreign tenant.',
-  },
-  {
-    module: `${SWARM_WHITEBOX_AUDIT_PREFIX}rbac-and-escalation`,
-    brief:
-      'Audit role/permission/invite/API-key/SSO/2FA/settings handlers in the mounted repo for missing role-hierarchy ' +
-      'checks: a lower role assigning an owner/admin role, a member mutating org/team/SSO settings, API keys minted ' +
-      'for a foreign org/environment ID, and step-up/2FA bypasses.',
-  },
-  {
-    module: `${SWARM_WHITEBOX_AUDIT_PREFIX}mutations-actions-and-uploads`,
-    brief:
-      "Audit Next.js 'use server' actions, tRPC/GraphQL mutations, and upload/outbound-fetch handlers in the mounted " +
-      'repo for mass assignment (unvalidated object spread into a DB update), stored-XSS MIME/upload flaws, and ' +
-      'SSRF/OOB sinks. For Server Actions, harvest live Next-Action IDs from authenticated page HTML or ' +
-      '/_next/static/chunks/*.js and invoke them directly.',
-  },
-])
+export function sinkHypothesisRisk(
+  h: Pick<SwarmSinkHypothesisRef, 'hops' | 'unboundParams'>,
+): number {
+  return h.unboundParams.length * 2 + Math.max(0, MAX_SINK_CALL_DEPTH - h.hops)
+}
 
-export const isWhiteboxAuditModule = (module: string): boolean =>
-  module.startsWith(SWARM_WHITEBOX_AUDIT_PREFIX)
+/** Risk-ranked copy (stable tie-break by id, so the order is byte-stable for the shared KV prefix). */
+export function rankSinkHypotheses<T extends SwarmSinkHypothesisRef>(hs: readonly T[]): T[] {
+  return [...hs].sort(
+    (a, b) =>
+      sinkHypothesisRisk(b) - sinkHypothesisRisk(a) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+  )
+}
 
-/** Audit brief of a `wb-audit/*` unit (undefined for route modules). */
-export const whiteboxAuditBrief = (module: string): string | undefined =>
-  SWARM_WHITEBOX_AUDIT_UNITS.find(u => u.module === module)?.brief
+/** `hyp/<family>/<route cluster>` unit module of a hypothesis. */
+export function hypothesisUnitModuleOf(
+  h: Pick<SwarmSinkHypothesisRef, 'family' | 'operationKey'>,
+): string {
+  const cluster = routeModuleOf(h.operationKey)
+  return `${SWARM_HYPOTHESIS_UNIT_PREFIX}${h.family}/${cluster === '/' ? 'root' : cluster}`
+}
+
+export const isHypothesisUnitModule = (module: string): boolean =>
+  module.startsWith(SWARM_HYPOTHESIS_UNIT_PREFIX)
+export const isProtocolUnitModule = (module: string): boolean =>
+  module.startsWith(SWARM_PROTOCOL_UNIT_PREFIX)
+/** Transport of a `proto/<transport>` unit module (undefined for any other module). */
+export const protocolUnitTransport = (module: string): SwarmProtocolTransport | undefined =>
+  isProtocolUnitModule(module)
+    ? (module.slice(SWARM_PROTOCOL_UNIT_PREFIX.length) as SwarmProtocolTransport)
+    : undefined
+
+/** Tier-0 units: hypotheses grouped by sink family x route cluster, ranked by their riskiest member. */
+function planHypothesisUnits(
+  origin: string,
+  hypotheses: readonly SwarmSinkHypothesisRef[],
+): SwarmWorkUnit[] {
+  const groups = new Map<
+    string,
+    { risk: number; ids: number; kinds: Set<string>; family: string }
+  >()
+  for (const h of hypotheses) {
+    const module = hypothesisUnitModuleOf(h)
+    const g = groups.get(module) ?? { risk: 0, ids: 0, kinds: new Set<string>(), family: h.family }
+    g.risk = Math.max(g.risk, sinkHypothesisRisk(h))
+    g.ids += 1
+    g.kinds.add(h.kind)
+    groups.set(module, g)
+  }
+  return [...groups.entries()]
+    .sort(
+      ([am, a], [bm, b]) => b.risk - a.risk || b.ids - a.ids || (am < bm ? -1 : am > bm ? 1 : 0),
+    )
+    .map(([module, g]) => ({
+      origin,
+      module,
+      claimKey: swarmClaimKey(origin, module),
+      brief:
+        `Tier-0 sink hypotheses (${g.family}): ${g.ids} route-bound hypothesis(es) of kind ` +
+        `${[...g.kinds].sort().join(', ')} compiled from the mounted source. Read each entrypoint and sink, then ` +
+        'prove or refute every one live with a verify_finding verdict.',
+    }))
+}
+
+/** Tier-1 units: one per (origin, transport) cluster with at least one operation, mutation-dense clusters first. */
+function planProtocolUnits(
+  origins: readonly string[],
+  clusters: readonly SwarmProtocolCluster[],
+): SwarmWorkUnit[] {
+  const inScope = new Set(origins)
+  return clusters
+    .filter(c => c.operations > 0 && inScope.has(c.origin))
+    .sort((a, b) => b.mutations - a.mutations || b.operations - a.operations)
+    .map(c => {
+      const module = `${SWARM_PROTOCOL_UNIT_PREFIX}${c.transport}`
+      return {
+        origin: c.origin,
+        module,
+        claimKey: swarmClaimKey(c.origin, module),
+        brief:
+          `Tier-1 protocol cluster ${c.transport} on ${c.origin}: ${c.operations} operation(s), ${c.mutations} ` +
+          'mutating. Enumerate them with ctx.actions() in run_sandbox_script and exercise each mutation across personas.',
+      }
+    })
+}
 
 const NOT_FOUND_STATUS = 404
 
@@ -304,8 +392,10 @@ export function swarmModuleIsDead(
 }
 
 export interface SwarmPlanOptions {
-  /** A source repo is mounted: prepend the Wave-0 `wb-audit/*` source-first units. */
-  readonly whiteBox?: boolean
+  /** White-box route-bound sink hypotheses (`SessionStaticSurface.sinkHypotheses`): Tier-0 `hyp/*` units. */
+  readonly hypotheses?: readonly SwarmSinkHypothesisRef[]
+  /** Host-known protocol clusters (Server Actions, tRPC, GraphQL, mutating REST): Tier-1 `proto/*` units. */
+  readonly protocols?: readonly SwarmProtocolCluster[]
   /** Observed exchanges (status-bearing); all-404 modules rank below every live module. */
   readonly observations?: ReadonlyArray<
     Pick<SwarmObservation, 'origin' | 'pathTemplate' | 'status'>
@@ -356,7 +446,8 @@ function signalTarget(
  * wave still reaches every in-scope origin, interleaved by tier then origin order); the rest follow by tier, then
  * per-origin rank, then origin order — so policy-lead / protocol-mutation modules run before plain GET surface.
  * Route-less origins get `/`. Signals only re-rank modules that exist; they never mint work for unknown modules.
- * Observed all-404 modules rank after every live module. White-box runs prepend the `wb-audit/*` source-first units.
+ * Observed all-404 modules rank after every live module. After the first origin-coverage wave come the Tier-0 `hyp/*`
+ * sink-hypothesis units (white-box runs) and the Tier-1 `proto/*` protocol cluster units, then the remaining modules.
  */
 export function planSwarmWorkUnits(
   origins: readonly string[],
@@ -421,16 +512,22 @@ export function planSwarmWorkUnits(
   const rest = cells
     .filter(c => !isFirst(c))
     .sort((a, b) => a.rank - b.rank || a.round - b.round || a.originIdx - b.originIdx)
-  const auditOrigin = origins[0]
-  const audits =
-    plan.whiteBox === true && auditOrigin !== undefined
-      ? SWARM_WHITEBOX_AUDIT_UNITS.map(u => ({ origin: auditOrigin, module: u.module }))
+  const hypothesisOrigin = origins[0]
+  const hypothesisUnits =
+    hypothesisOrigin !== undefined
+      ? planHypothesisUnits(hypothesisOrigin, plan.hypotheses ?? [])
       : []
-  return [...audits, ...firstRound, ...rest].map(c => ({
+  const routeUnit = (c: { origin: string; module: string }): SwarmWorkUnit => ({
     origin: c.origin,
     module: c.module,
     claimKey: swarmClaimKey(c.origin, c.module),
-  }))
+  })
+  return [
+    ...firstRound.map(routeUnit),
+    ...hypothesisUnits,
+    ...planProtocolUnits(origins, plan.protocols ?? []),
+    ...rest.map(routeUnit),
+  ]
 }
 
 export class SwarmBlackboard {
@@ -581,7 +678,7 @@ export class SwarmBlackboard {
     return [...this.antipatterns.values()].sort((a, b) => b.count - a.count)
   }
 
-  /** Passive broker / matrix-sweep observation (bounded ring: the oldest entry is evicted). */
+  /** Passive broker / matrix-sweep / REPL observation (bounded ring: the oldest entry is evicted). */
   ingestObservation(observation: SwarmObservation): void {
     if (this.observations.length >= this.limits.maxObservations) {
       this.observations.shift()
@@ -591,6 +688,13 @@ export class SwarmBlackboard {
     this.observations.push(stored)
     this.visited.add(observation.origin)
     this.emit({ kind: 'observation_ingested', observation: stored })
+  }
+
+  /** Observations ingested from one source (e.g. `repl`: live `run_sandbox_script` exchanges shared with peers). */
+  observationCount(source?: SwarmObservation['source']): number {
+    return source
+      ? this.observations.filter(o => o.source === source).length
+      : this.observations.length
   }
 
   observationsFor(origin?: string): readonly SwarmObservation[] {

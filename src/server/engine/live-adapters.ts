@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { getOrCreatePrincipalCustodyStore } from '../boundary/custody/principal.ts'
 import { isLocalLabAllowed } from '../core/config/index.ts'
 import { isSeamCounter } from '../core/ports/run-graph.ts'
+import { RUN_WORKER_CONCURRENCY_HARD_CEILINGS } from '../run-safety-budgets.ts'
 import { resolveAppAsset } from '../runtime/app-paths.ts'
 import {
   resolveProfilePoolForRole,
@@ -37,12 +38,13 @@ import {
   VERIFY_RPC_TOKEN_NAME,
 } from '../verify/rpc/verify-rpc.ts'
 import { runCandidateLocally } from '../verify/script/verify-runner.ts'
+import type { AppKnowledgeStaticSurface } from './app-knowledge-index.ts'
+import { buildExploreProtocolSurface } from './app-knowledge-unit-dossier.ts'
 import type { HostExchangeCustodyMeta } from './exchange-custody-helpers.ts'
 import type { V9Option7ExecutionSeam } from './index.ts'
 import {
   bootstrapV9Routes,
   computeV9DeadlineMs,
-  computeV9MaxTurnsPerBranch,
   effectiveV9DurationMs,
   loadPhase0RuntimeCatalogsFromStorage,
   mergeGraphqlSdlOperations,
@@ -83,11 +85,12 @@ import {
 } from './live-seam-helpers.ts'
 import { createV9TurnDriver } from './live-turn-driver.ts'
 import { resolveMatrixSweepActors } from './matrix-sweep-confirm.ts'
-import type {
-  NonProbeArm,
-  Option7FactRecord,
-  Option7RunResult,
-  Option7TurnDriver,
+import {
+  attachSessionStaticSurface,
+  type NonProbeArm,
+  type Option7FactRecord,
+  type Option7RunResult,
+  type Option7TurnDriver,
 } from './option7-coordinator.ts'
 import { createScriptProofEndpointTracker, type ConfirmedEndpointHint } from './option7-tool-executors.ts'
 import { createV9LiveOracleHandlers } from './oracle-tool-handlers.ts'
@@ -109,7 +112,6 @@ import { tenantCustodyKeysForActors, withTenantCustodyLease } from '../verify/in
 export {
   bootstrapV9Routes,
   computeV9DeadlineMs,
-  computeV9MaxTurnsPerBranch,
   createV9BrokerTransport,
   effectiveV9DurationMs,
   executeV9BrokerWebSocket,
@@ -241,8 +243,10 @@ export function assertV9ModelConfigured(
   throw new Error(message)
 }
 
-/** Build the live C17 Swarm execution seam over the shared `RunSession`. */
-export function buildV9LiveSeam(session: LiveRunSession): V9Option7ExecutionSeam {
+/** Build the live C17 Swarm execution seam over the shared `RunSession` (and its ONE `SessionStaticSurface`). */
+export function buildV9LiveSeam(
+  session: LiveRunSession & { readonly staticSurface?: AppKnowledgeStaticSurface },
+): V9Option7ExecutionSeam {
   const { graph: host, run, assignment, metrics, deadlineMs, maxDurationMs, grant, secrets, principals, scopePolicy } = session
   const { personaLedger, wireCatalog, findingSink, approvedOrigins, routes, hostRolePremises, policyLeads } = session
   const { sdlOperations, runtimeServerActions, repoDir: v9RepoDir } = session
@@ -294,7 +298,14 @@ export function buildV9LiveSeam(session: LiveRunSession): V9Option7ExecutionSeam
       }
     : baseOracleHandlers
 
+  // C21 W1-B: the engine reads the session's static surface (route IR, sink hypotheses, source-only actions).
+  if (session.staticSurface) attachSessionStaticSurface(factLog, session.staticSurface)
   const replBackend = host.backend ?? (allowLocal && isLocalLabAllowed() ? createLocalLoopbackReplBackend(SDK_DIR) : null)
+  // REPL `ctx.actions()` / `ctx.nextAction` / `ctx.trpc` catalog over the session inputs (built once, on first lease).
+  let exploreSurface: ReturnType<typeof buildExploreProtocolSurface> | undefined
+  const exploreCatalog = () => (exploreSurface ??= buildExploreProtocolSurface({
+    routes, serverActions: runtimeServerActions, sdlOperations, policyLeads, staticSurface: session.staticSurface ?? null,
+  }))
   const ownerPersonas = scopePolicy.armOnlyPrincipalIds ?? []
   const victimOwner = resolveMatrixSweepActors(principals).victimOwner
   const homeTenant = victimOwner?.tenant && victimOwner.tenant !== 'unresolved' ? victimOwner.tenant : null
@@ -307,6 +318,7 @@ export function buildV9LiveSeam(session: LiveRunSession): V9Option7ExecutionSeam
             broker: host.broker, grant, runId: run.id, assignmentId: `${assignment.id}-repl-${slot}`,
             targetOrigins: [...approvedOrigins], canary: host.canaryBroker, capabilityVault: custody.vault,
             factLog, homeTenant, ownerPersonas, ...(v9RepoDir ? { reposDir: v9RepoDir } : {}),
+            surface: exploreCatalog(), personaLedger, // `ctx.actions()` / `ctx.ids()` over host-known state
             hostMintLedger, // exploration canary mints share the run's authoritative ledger (as `submit_verify_script` does)
             onSeamEvent: ev => onEvent(ev.name, `ExploreRpcServer recorded ${ev.count} exchange(s) via ${ev.op}`, { ...ev }),
           })
@@ -314,7 +326,8 @@ export function buildV9LiveSeam(session: LiveRunSession): V9Option7ExecutionSeam
         assignmentId: assignment.id,
         runId: run.id,
         ...(v9RepoDir ? { reposDir: v9RepoDir } : {}),
-        capacity: Math.min(4, Math.max(1, run.workerConcurrency)),
+        // One warm slot per concurrent hunter (slots open lazily), bounded by the run worker-concurrency ceiling.
+        capacity: Math.min(RUN_WORKER_CONCURRENCY_HARD_CEILINGS.maxWorkerConcurrency, Math.max(1, run.workerConcurrency)),
         onSeamEvent: ev => onEvent(ev.name, `Sandbox REPL script completed (ok=${ev.ok}, exchanges=${ev.exchangeCount})`, { ...ev }),
       })
     : null
@@ -433,7 +446,7 @@ export function buildV9LiveSeam(session: LiveRunSession): V9Option7ExecutionSeam
     hostRolePremises: [...hostRolePremises],
     ...(sdlOperations.length > 0 ? { sdlOperations } : {}),
     ...(runtimeServerActions.length > 0 ? { runtimeServerActions } : {}),
-    maxTurnsPerBranch: computeV9MaxTurnsPerBranch(run), principals, principalScopePolicy: scopePolicy, signal: host.signal,
+    principals, principalScopePolicy: scopePolicy, signal: host.signal,
     ...buildV9LiveRepoBashAndBrowserSeam({
       backend: host.backend ?? undefined, repoDir: v9RepoDir, runId: run.id, signal: host.signal, scope: host.scope.native,
       allowedOrigins: [...approvedOrigins], browserDiscovery: host.config.browserDiscovery,
