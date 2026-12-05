@@ -9,13 +9,15 @@ import type { RequestBroker } from '../boundary/transport/broker.ts'
 import type { ExecBoardManager } from './frontier/exec-board.ts'
 import type { AssignmentThroughputMetrics } from './assignments/exec-dispatch.ts'
 import type { ExecActiveJob } from './exec-exchange.ts'
-import type { ExecGapValidationCounts, ExecProofObligationCounts } from './assignments/exec-worker-runner.ts'
+import type {
+  ExecGapValidationCounts,
+  ExecProofObligationCounts,
+} from './assignments/exec-worker-runner.ts'
 import type { NamedSecret } from '../redact.ts'
 import type { RunContext } from '../run-context.ts'
 import type { Run, Store } from '../store.ts'
 import type { BurstApprovalInstances } from '../tier3-approval.ts'
 import type { WorkerBackend } from '../runtime/sandbox/worker-backend.ts'
-
 
 export type RunActorState =
   | 'queued'
@@ -45,13 +47,68 @@ export const TERMINAL_RUN_ACTOR_STATES: ReadonlySet<RunActorState> = new Set<Run
  * `queued` / `paused` / `investigating` cannot jump directly to `completed` without `verifying` or `stopping`.
  */
 export const RUN_ACTOR_TRANSITIONS: Readonly<Record<RunActorState, ReadonlySet<RunActorState>>> = {
-  queued: new Set<RunActorState>(['initializing', 'recon', 'paused', 'stopping', 'failed', 'canceled']),
-  initializing: new Set<RunActorState>(['recon', 'awaiting_scope', 'investigating', 'paused', 'stopping', 'failed', 'canceled']),
-  recon: new Set<RunActorState>(['awaiting_scope', 'initializing', 'investigating', 'paused', 'stopping', 'failed', 'canceled']),
-  awaiting_scope: new Set<RunActorState>(['initializing', 'recon', 'investigating', 'paused', 'stopping', 'failed', 'canceled']),
-  investigating: new Set<RunActorState>(['verifying', 'initializing', 'awaiting_scope', 'paused', 'stopping', 'failed', 'canceled']),
-  verifying: new Set<RunActorState>(['completed', 'investigating', 'paused', 'stopping', 'failed', 'canceled']),
-  paused: new Set<RunActorState>(['initializing', 'recon', 'awaiting_scope', 'investigating', 'verifying', 'stopping', 'failed', 'canceled']),
+  queued: new Set<RunActorState>([
+    'initializing',
+    'recon',
+    'paused',
+    'stopping',
+    'failed',
+    'canceled',
+  ]),
+  initializing: new Set<RunActorState>([
+    'recon',
+    'awaiting_scope',
+    'investigating',
+    'paused',
+    'stopping',
+    'failed',
+    'canceled',
+  ]),
+  recon: new Set<RunActorState>([
+    'awaiting_scope',
+    'initializing',
+    'investigating',
+    'paused',
+    'stopping',
+    'failed',
+    'canceled',
+  ]),
+  awaiting_scope: new Set<RunActorState>([
+    'initializing',
+    'recon',
+    'investigating',
+    'paused',
+    'stopping',
+    'failed',
+    'canceled',
+  ]),
+  investigating: new Set<RunActorState>([
+    'verifying',
+    'initializing',
+    'awaiting_scope',
+    'paused',
+    'stopping',
+    'failed',
+    'canceled',
+  ]),
+  verifying: new Set<RunActorState>([
+    'completed',
+    'investigating',
+    'paused',
+    'stopping',
+    'failed',
+    'canceled',
+  ]),
+  paused: new Set<RunActorState>([
+    'initializing',
+    'recon',
+    'awaiting_scope',
+    'investigating',
+    'verifying',
+    'stopping',
+    'failed',
+    'canceled',
+  ]),
   stopping: new Set<RunActorState>(['completed', 'failed', 'canceled']),
   completed: new Set<RunActorState>(),
   failed: new Set<RunActorState>(),
@@ -178,7 +235,12 @@ export interface RequestBudgetSnapshot {
 
 export interface FloorMetricsContext {
   storage: Store
-  safeEvent: (runId: string, kind: string, message: string, detail?: Record<string, unknown>) => void
+  safeEvent: (
+    runId: string,
+    kind: string,
+    message: string,
+    detail?: Record<string, unknown>,
+  ) => void
   laneStartedAt: Map<string, number>
   laneWallByRun: Map<string, number>
   agenticFloorStartedAt: Map<string, number>
@@ -206,7 +268,12 @@ export interface TrackedActiveRunChecks {
 export interface AssignmentMetricsContext {
   storage: Store
   backend: WorkerBackend
-  safeEvent: (runId: string, kind: string, message: string, detail?: Record<string, unknown>) => void
+  safeEvent: (
+    runId: string,
+    kind: string,
+    message: string,
+    detail?: Record<string, unknown>,
+  ) => void
   assignmentWallByRun: Map<string, number[]>
   completedAssignmentWallByRun: Map<string, number[]>
   turnLatencyByRun: Map<string, number[]>
@@ -243,10 +310,6 @@ export interface Tier3ApprovalCoordinatorHost {
     assignmentId: string,
     input: Parameters<ExecBoardManager['postApprovalResolution']>[2],
   ) => void
-  registerTimer?: (
-    runId: string,
-    name: string,
-    timer: ReturnType<typeof setInterval>,
-  ) => () => void
+  registerTimer?: (runId: string, name: string, timer: ReturnType<typeof setInterval>) => () => void
   scheduleWake: () => void
 }

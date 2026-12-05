@@ -12,7 +12,14 @@ import { RunContext } from '../run-context.ts'
 import { RunTombstonedError } from './scope/run-scope.ts'
 import { RunScope as NativeRunScope } from '../core/fx/run-scope.ts'
 import type { Run, Store } from '../store.ts'
-import type { OrphanedRejectionLogEntry, PhaseRequestState, RequestBudgetSnapshot, SpawnTaskOptions, SupervisedTask, TaskDrainResult } from './run-actor-types.ts'
+import type {
+  OrphanedRejectionLogEntry,
+  PhaseRequestState,
+  RequestBudgetSnapshot,
+  SpawnTaskOptions,
+  SupervisedTask,
+  TaskDrainResult,
+} from './run-actor-types.ts'
 
 interface ActiveSupervisedTask {
   id: number
@@ -68,7 +75,9 @@ export class TaskSupervisor {
       if (!controller.signal.aborted) {
         try {
           controller.abort(reason ?? new Error(`Task "${cleanLabel}" aborted.`))
-        } catch { /* already aborted */ }
+        } catch {
+          /* already aborted */
+        }
       }
     }
 
@@ -89,7 +98,10 @@ export class TaskSupervisor {
     // `RunScope` and detached in LIFO order when the task settles — no hand-rolled detach state.
     const links = new NativeRunScope()
     for (const source of options.signal ? [runSignal, options.signal] : [runSignal]) {
-      if (source.aborted) { abortTask(source.reason); continue }
+      if (source.aborted) {
+        abortTask(source.reason)
+        continue
+      }
       const onAbort = () => abortTask(source.reason)
       source.addEventListener('abort', onAbort, { once: true })
       links.defer(() => source.removeEventListener('abort', onAbort))
@@ -107,7 +119,9 @@ export class TaskSupervisor {
         if (!controller.signal.aborted && !runSignal.aborted) {
           try {
             options.onError?.(error)
-          } catch { /* error observer must never throw */ }
+          } catch {
+            /* error observer must never throw */
+          }
         }
         return undefined
       })
@@ -116,7 +130,10 @@ export class TaskSupervisor {
         this.tasks.delete(id)
       })
 
-    const settled = wrapped.then(() => undefined, () => undefined)
+    const settled = wrapped.then(
+      () => undefined,
+      () => undefined,
+    )
     this.tasks.set(id, { id, label: cleanLabel, controller, settled })
     this.context.trackTask(cleanLabel, settled)
 
@@ -136,18 +153,32 @@ export class TaskSupervisor {
    * Automatically cleared if the run stops, aborts, or disposes before firing.
    */
   scheduleTimer(label: string, delayMs: number, fn: () => void): () => void {
-    if (this.draining || this.context.isDisposed || this.context.isDraining || this.context.isAborted) {
+    if (
+      this.draining ||
+      this.context.isDisposed ||
+      this.context.isDraining ||
+      this.context.isAborted
+    ) {
       return () => {}
     }
     let released = false
     let unregister: () => void = () => {}
-    const timer = setTimeout(() => {
-      if (released) return
-      released = true
-      unregister()
-      if (this.draining || this.context.isDisposed || this.context.isDraining || this.context.isAborted) return
-      fn()
-    }, Math.max(0, Math.floor(delayMs)))
+    const timer = setTimeout(
+      () => {
+        if (released) return
+        released = true
+        unregister()
+        if (
+          this.draining ||
+          this.context.isDisposed ||
+          this.context.isDraining ||
+          this.context.isAborted
+        )
+          return
+        fn()
+      },
+      Math.max(0, Math.floor(delayMs)),
+    )
     timer.unref?.()
     unregister = this.context.registerTimer(label, timer)
     return () => {
@@ -160,10 +191,15 @@ export class TaskSupervisor {
 
   /** Abort all active child task controllers for this run. */
   abortAll(reason?: unknown): void {
-    const abortReason = reason ?? new Error(`TaskSupervisor for run "${this.context.runId}" aborted.`)
+    const abortReason =
+      reason ?? new Error(`TaskSupervisor for run "${this.context.runId}" aborted.`)
     for (const task of this.tasks.values()) {
       if (!task.controller.signal.aborted) {
-        try { task.controller.abort(abortReason) } catch { /* ignore */ }
+        try {
+          task.controller.abort(abortReason)
+        } catch {
+          /* ignore */
+        }
       }
     }
   }
@@ -218,11 +254,14 @@ export function isOrphanedRunAbortError(reason: unknown): boolean {
   if (reason && typeof reason === 'object') {
     const name = (reason as { name?: unknown }).name
     if (name === 'AbortError') return true
-    const message = typeof (reason as { message?: unknown }).message === 'string'
-      ? (reason as { message: string }).message
-      : ''
+    const message =
+      typeof (reason as { message?: unknown }).message === 'string'
+        ? (reason as { message: string }).message
+        : ''
     if (
-      /\b(?:aborted|RunContext\b.*\bdisposed|RunActor\b.*\bstopping|execution stopped|assignment is no longer authorized)\b/i.test(message)
+      /\b(?:aborted|RunContext\b.*\bdisposed|RunActor\b.*\bstopping|execution stopped|assignment is no longer authorized)\b/i.test(
+        message,
+      )
     ) {
       return true
     }
@@ -243,7 +282,10 @@ export function installRunActorRejectionGuard(
     process.stderr.write(`${JSON.stringify(entry)}\n`)
   },
 ): () => void {
-  const g = globalThis as Record<symbol, { listener: (reason: unknown) => void; refCount: number } | undefined>
+  const g = globalThis as Record<
+    symbol,
+    { listener: (reason: unknown) => void; refCount: number } | undefined
+  >
   const existing = g[REJECTION_GUARD_SYMBOL]
   if (existing) {
     existing.refCount += 1
@@ -262,16 +304,17 @@ export function installRunActorRejectionGuard(
   const listener = (reason: unknown) => {
     const isAbort = isOrphanedRunAbortError(reason)
     if (!isAbort) return
-    const message = reason instanceof Error
-      ? reason.message.slice(0, 240)
-      : String(reason).slice(0, 240)
+    const message =
+      reason instanceof Error ? reason.message.slice(0, 240) : String(reason).slice(0, 240)
     try {
       logger({
         kind: 'run_actor.orphaned_abort_rejection',
         message,
         isAbort: true,
       })
-    } catch { /* logging must never throw */ }
+    } catch {
+      /* logging must never throw */
+    }
   }
 
   const record = { listener, refCount: 1 }
@@ -293,14 +336,24 @@ export function installRunActorRejectionGuard(
 export class PhaseRequestBudgetTracker {
   private readonly storage: Store
   private readonly budgets: PhaseRequestBudgets | null
-  private readonly safeEvent: (runId: string, kind: string, message: string, detail?: Record<string, unknown>) => void
+  private readonly safeEvent: (
+    runId: string,
+    kind: string,
+    message: string,
+    detail?: Record<string, unknown>,
+  ) => void
   readonly stateByRun = new Map<string, PhaseRequestState>()
   readonly terminationReasonByRun = new Map<string, string>()
 
   constructor(
     storage: Store,
     budgets: PhaseRequestBudgets | null,
-    safeEvent: (runId: string, kind: string, message: string, detail?: Record<string, unknown>) => void,
+    safeEvent: (
+      runId: string,
+      kind: string,
+      message: string,
+      detail?: Record<string, unknown>,
+    ) => void,
   ) {
     this.storage = storage
     this.budgets = budgets
@@ -330,13 +383,17 @@ export class PhaseRequestBudgetTracker {
     }
     this.stateByRun.set(run.id, state)
     this.safeEvent(
-      run.id, 'request_budget.phase_started',
+      run.id,
+      'request_budget.phase_started',
       phase === 'floor'
         ? `Phase A request allowance ${state.floorBudget}; Phase B allowance ${state.agentBudget} (split budgets; no borrowing).`
         : `Phase B request allowance ${state.agentBudget} (no Phase-A floor in this run).`,
       {
-        phase, floorRequestBudget: state.floorBudget, agentRequestBudget: state.agentBudget,
-        totalRequestBudget: run.budgetRequests > 0 ? run.budgetRequests : null, spentRequestsAtStart: state.baselineRequests,
+        phase,
+        floorRequestBudget: state.floorBudget,
+        agentRequestBudget: state.agentBudget,
+        totalRequestBudget: run.budgetRequests > 0 ? run.budgetRequests : null,
+        spentRequestsAtStart: state.baselineRequests,
       },
     )
     return state
@@ -346,26 +403,41 @@ export class PhaseRequestBudgetTracker {
     const state = this.stateByRun.get(runId)
     if (!state || state.floorSettled) return
     let run: Run
-    try { run = this.storage.run(runId) } catch { return }
+    try {
+      run = this.storage.run(runId)
+    } catch {
+      return
+    }
     state.floorRequests = Math.max(0, run.spentRequests - state.baselineRequests)
     state.floorSettled = true
     state.floorBudgetExhausted = state.floorRequests >= state.floorBudget
     this.safeEvent(
-      runId, 'request_budget.floor_settled',
+      runId,
+      'request_budget.floor_settled',
       `Phase A used ${state.floorRequests}/${state.floorBudget} request(s); Phase B allowance is ${state.agentBudget}.`,
       {
-        phase: 'floor', reason, floorRequests: state.floorRequests, floorRequestBudget: state.floorBudget,
-        agentRequestBudget: state.agentBudget, totalRequestBudget: run.budgetRequests > 0 ? run.budgetRequests : null,
-        spentRequestsAtStart: state.baselineRequests, spentRequestsAtSettle: run.spentRequests,
+        phase: 'floor',
+        reason,
+        floorRequests: state.floorRequests,
+        floorRequestBudget: state.floorBudget,
+        agentRequestBudget: state.agentBudget,
+        totalRequestBudget: run.budgetRequests > 0 ? run.budgetRequests : null,
+        spentRequestsAtStart: state.baselineRequests,
+        spentRequestsAtSettle: run.spentRequests,
         floorBudgetExhausted: state.floorBudgetExhausted,
       },
     )
     if (state.floorBudgetExhausted && !state.floorExhaustedReported) {
       state.floorExhaustedReported = true
       this.safeEvent(
-        runId, 'request_budget.floor_exhausted',
+        runId,
+        'request_budget.floor_exhausted',
         `Phase A floor exhausted its ${state.floorBudget}-request allowance; Phase B keeps its own allowance.`,
-        { phase: 'floor', floorRequests: state.floorRequests, floorRequestBudget: state.floorBudget },
+        {
+          phase: 'floor',
+          floorRequests: state.floorRequests,
+          floorRequestBudget: state.floorBudget,
+        },
       )
     }
   }
@@ -374,16 +446,28 @@ export class PhaseRequestBudgetTracker {
     const state = this.stateByRun.get(runId)
     if (!state || !state.floorSettled || state.agentSettled) return
     let run: Run
-    try { run = this.storage.run(runId) } catch { return }
-    state.agentRequests = Math.max(0, run.spentRequests - state.baselineRequests - state.floorRequests)
+    try {
+      run = this.storage.run(runId)
+    } catch {
+      return
+    }
+    state.agentRequests = Math.max(
+      0,
+      run.spentRequests - state.baselineRequests - state.floorRequests,
+    )
     state.agentSettled = true
     if (state.agentRequests >= state.agentBudget) state.agentBudgetExhausted = true
     this.safeEvent(
-      runId, 'request_budget.phase_ended',
+      runId,
+      'request_budget.phase_ended',
       `Phase B used ${state.agentRequests}/${state.agentBudget} request(s) (floor ${state.floorRequests}/${state.floorBudget}).`,
       {
-        phase: 'agent', reason, agentRequests: state.agentRequests, agentRequestBudget: state.agentBudget,
-        floorRequests: state.floorRequests, floorRequestBudget: state.floorBudget,
+        phase: 'agent',
+        reason,
+        agentRequests: state.agentRequests,
+        agentRequestBudget: state.agentBudget,
+        floorRequests: state.floorRequests,
+        floorRequestBudget: state.floorBudget,
         totalRequestBudget: run.budgetRequests > 0 ? run.budgetRequests : null,
         agentBudgetExhausted: state.agentBudgetExhausted,
         terminationReason: this.terminationReasonByRun.get(runId) ?? null,
@@ -392,7 +476,8 @@ export class PhaseRequestBudgetTracker {
   }
 
   remaining(run: Run): number | null {
-    const runRemaining = run.budgetRequests > 0 ? Math.max(0, run.budgetRequests - run.spentRequests) : null
+    const runRemaining =
+      run.budgetRequests > 0 ? Math.max(0, run.budgetRequests - run.spentRequests) : null
     if (!this.budgets) return runRemaining
     const state = this.stateByRun.get(run.id)
     if (!state) return runRemaining
@@ -406,7 +491,11 @@ export class PhaseRequestBudgetTracker {
 
   snapshot(runId: string, floorReportedRequests: number): RequestBudgetSnapshot {
     let run: Pick<Run, 'spentRequests' | 'budgetRequests'>
-    try { run = this.storage.run(runId) } catch { run = { spentRequests: 0, budgetRequests: 0 } }
+    try {
+      run = this.storage.run(runId)
+    } catch {
+      run = { spentRequests: 0, budgetRequests: 0 }
+    }
     const state = this.stateByRun.get(runId) ?? null
     const totalRequestBudget = run.budgetRequests > 0 ? run.budgetRequests : null
     const terminationReason = this.terminationReasonByRun.get(runId) ?? null

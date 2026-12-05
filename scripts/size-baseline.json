@@ -23,7 +23,6 @@
     "src/server/public-suffix-list.ts": 9049,
     "src/server/remediation/github-repo-sync.ts": 3156,
     "src/server/remediation/patch-workflow.ts": 3884,
-    "src/server/run-actor.ts": 2319,
     "src/server/runtime/llm/provider.ts": 2187,
     "src/server/runtime/sandbox/worker-backend.ts": 3169,
     "src/server/storage/repos/findings.ts": 3409,

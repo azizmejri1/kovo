@@ -20,8 +20,11 @@ import {
 } from './assignments/exec-dispatch.ts'
 import { findings } from '../storage/schema.ts'
 import type { Assignment, Fact, Run, Store } from '../store.ts'
-import type { AssignmentMetricsContext, FloorMetricsContext, TrackedActiveRunChecks } from './run-actor-types.ts'
-
+import type {
+  AssignmentMetricsContext,
+  FloorMetricsContext,
+  TrackedActiveRunChecks,
+} from './run-actor-types.ts'
 
 export const HOST_PLANNER_PRODUCER = 'host_planner'
 export const HOST_FLOOR_PRODUCER = 'host_floor'
@@ -48,7 +51,11 @@ export function isTrustedHostControlFact(
   const producer = typeof data.producer === 'string' ? data.producer : ''
   const source = typeof data.source === 'string' ? data.source : ''
 
-  if (producer === WORKER_FACT_PRODUCER || source === WORKER_FACT_PRODUCER || data.untrusted === true) {
+  if (
+    producer === WORKER_FACT_PRODUCER ||
+    source === WORKER_FACT_PRODUCER ||
+    data.untrusted === true
+  ) {
     return false
   }
 
@@ -65,7 +72,7 @@ export function isTrustedHostControlFact(
   )
 }
 
- // past the short-run threshold: share of extra wall clock (<= 210s cap)
+// past the short-run threshold: share of extra wall clock (<= 210s cap)
 export const PHASE_A_FLOOR_MIN_WALL_CLOCK_MS = 15_000
 export const PHASE_A_FLOOR_MAX_WALL_CLOCK_MS = 75_000
 export const PHASE_A_FLOOR_WALL_CLOCK_SHARE = 0.12
@@ -78,13 +85,20 @@ export function resolvePhaseAFloorWallClockMs(
   if (typeof maxDurationMs === 'number' && Number.isFinite(maxDurationMs) && maxDurationMs > 0) {
     return Math.max(
       PHASE_A_FLOOR_MIN_WALL_CLOCK_MS,
-      Math.min(PHASE_A_FLOOR_MAX_WALL_CLOCK_MS, Math.floor(maxDurationMs * PHASE_A_FLOOR_WALL_CLOCK_SHARE)),
+      Math.min(
+        PHASE_A_FLOOR_MAX_WALL_CLOCK_MS,
+        Math.floor(maxDurationMs * PHASE_A_FLOOR_WALL_CLOCK_SHARE),
+      ),
     )
   }
   return PHASE_A_FLOOR_MAX_WALL_CLOCK_MS
 }
 
-export function recordRunFloorMetrics(ctx: FloorMetricsContext, runId: string, reason: string): void {
+export function recordRunFloorMetrics(
+  ctx: FloorMetricsContext,
+  runId: string,
+  reason: string,
+): void {
   const deterministicIds = new Set<string>()
   let floorRequests = 0
   let floorStandaloneExpected = 0
@@ -118,23 +132,35 @@ export function recordRunFloorMetrics(ctx: FloorMetricsContext, runId: string, r
       if (deterministicIds.has(row.id)) floorConfirmed += 1
       else agenticConfirmed += 1
     }
-  } catch { /* run may be gone */ }
+  } catch {
+    /* run may be gone */
+  }
   const startedAt = ctx.laneStartedAt.get(runId)
-  const laneWallMs = startedAt ? Math.max(0, Date.now() - startedAt) : (ctx.laneWallByRun.get(runId) ?? 0)
+  const laneWallMs = startedAt
+    ? Math.max(0, Date.now() - startedAt)
+    : (ctx.laneWallByRun.get(runId) ?? 0)
   if (startedAt) ctx.laneWallByRun.set(runId, laneWallMs)
   const floorStartedAt = ctx.agenticFloorStartedAt.get(runId) ?? startedAt ?? null
-  const floorFinishedAt = ctx.agenticFloorFinishedAt.get(runId)
-    ?? (floorStartedAt !== null ? floorStartedAt + laneWallMs : null)
-  const preservationRatio = floorStandaloneExpected > 0
-    ? Number((floorConfirmed / floorStandaloneExpected).toFixed(4))
-    : (floorConfirmed > 0 ? 1 : 0)
+  const floorFinishedAt =
+    ctx.agenticFloorFinishedAt.get(runId) ??
+    (floorStartedAt !== null ? floorStartedAt + laneWallMs : null)
+  const preservationRatio =
+    floorStandaloneExpected > 0
+      ? Number((floorConfirmed / floorStandaloneExpected).toFixed(4))
+      : floorConfirmed > 0
+        ? 1
+        : 0
   const dispatchedAt = ctx.agenticFloorDispatchedAt.get(runId)
   const phaseTimings = {
     floorStartedAt,
     floorFinishedAt,
-    floorMs: floorStartedAt !== null && floorFinishedAt !== null ? Math.max(0, floorFinishedAt - floorStartedAt) : laneWallMs,
+    floorMs:
+      floorStartedAt !== null && floorFinishedAt !== null
+        ? Math.max(0, floorFinishedAt - floorStartedAt)
+        : laneWallMs,
     agentDispatchAt: dispatchedAt ?? null,
-    dispatchAfterFloorMs: dispatchedAt && floorFinishedAt ? Math.max(0, dispatchedAt - floorFinishedAt) : null,
+    dispatchAfterFloorMs:
+      dispatchedAt && floorFinishedAt ? Math.max(0, dispatchedAt - floorFinishedAt) : null,
   }
   const budget = ctx.requestBudgetSnapshot(runId, floorRequests)
   const floorLeadsConsumed = ctx.detLeadConsumedByRun
@@ -162,12 +188,14 @@ export function recordRunFloorMetrics(ctx: FloorMetricsContext, runId: string, r
     phaseTimings,
   }
   ctx.safeEvent(
-    runId, 'deterministic_lane.metrics',
+    runId,
+    'deterministic_lane.metrics',
     `Floor ${floorConfirmed} confirmed / agentic ${agenticConfirmed} confirmed; ${floorLeadsConsumed} det_lead(s) consumed; lane ${Math.round(laneWallMs / 1000)}s.`,
     detail,
   )
   ctx.safeEvent(
-    runId, 'deterministic_floor.summary',
+    runId,
+    'deterministic_floor.summary',
     `Floor ${floorConfirmed}/${floorStandaloneExpected} preserved (${(preservationRatio * 100).toFixed(0)}%), ` +
       `${floorLeadsEmitted} lead(s) emitted / ${floorLeadsConsumed} consumed, ` +
       `${budget.floorRequests} floor request(s)${budget.floorRequestBudget !== null ? `/${budget.floorRequestBudget}` : ''}, ` +
@@ -177,7 +205,10 @@ export function recordRunFloorMetrics(ctx: FloorMetricsContext, runId: string, r
   )
 }
 
-export function resolveRunTenantId(storage: Store, run: Pick<Run, 'id' | 'projectId'>): string | null {
+export function resolveRunTenantId(
+  storage: Store,
+  run: Pick<Run, 'id' | 'projectId'>,
+): string | null {
   try {
     const t = storage.getRunTenant(run.id)
     return t && t !== 'default' ? t : null
@@ -200,7 +231,9 @@ export function trackDetLeadFactForRun(
   let runId = activeRunId
   if (!runId) {
     try {
-      const row = storage.client.prepare('SELECT run_id FROM facts WHERE id = ?').get(factId) as { run_id?: string } | undefined
+      const row = storage.client.prepare('SELECT run_id FROM facts WHERE id = ?').get(factId) as
+        | { run_id?: string }
+        | undefined
       runId = row?.run_id ?? null
     } catch {
       runId = null
@@ -218,7 +251,12 @@ export function trackDetLeadFactForRun(
 export function pauseRunsForKillSwitch(
   storage: Store,
   state: { tenantId: string | null; reason: string | null },
-  safeEvent: (runId: string, kind: string, message: string, detail?: Record<string, unknown>) => void,
+  safeEvent: (
+    runId: string,
+    kind: string,
+    message: string,
+    detail?: Record<string, unknown>,
+  ) => void,
   onDispose: (runId: string) => void,
 ): void {
   try {
@@ -227,14 +265,23 @@ export function pauseRunsForKillSwitch(
       if (state.tenantId !== null && tenantId !== state.tenantId) continue
       try {
         storage.updateRun(run.id, { status: 'paused' })
-        safeEvent(run.id, 'run.kill_switch_paused', 'Run paused because emergency kill switch tripped.', {
-          tenantId,
-          reason: state.reason,
-        })
-      } catch { /* run may be gone or store closing */ }
+        safeEvent(
+          run.id,
+          'run.kill_switch_paused',
+          'Run paused because emergency kill switch tripped.',
+          {
+            tenantId,
+            reason: state.reason,
+          },
+        )
+      } catch {
+        /* run may be gone or store closing */
+      }
       onDispose(run.id)
     }
-  } catch { /* store may be closed */ }
+  } catch {
+    /* store may be closed */
+  }
 }
 
 /** Roll back a verification/retest worker claim when `RunActor.spawn()` rejects (`R2-H-17`). */
@@ -243,35 +290,43 @@ export function rollbackRejectedWorkerSpawn(
   claimed: Pick<Assignment, 'id' | 'lease'>,
 ): void {
   try {
-    storage.transaction(() => {
-      const cur = storage.worker(claimed.id)
-      if (cur.status === 'running' && cur.lease === claimed.lease) {
-        storage.updateWorker(claimed.id, {
-          status: 'queued',
-          lease: null,
-          leaseExpiresAt: null,
-        })
-      }
-    }, { behavior: 'immediate' })
-  } catch { /* store or run may already be gone */ }
+    storage.transaction(
+      () => {
+        const cur = storage.worker(claimed.id)
+        if (cur.status === 'running' && cur.lease === claimed.lease) {
+          storage.updateWorker(claimed.id, {
+            status: 'queued',
+            lease: null,
+            leaseExpiresAt: null,
+          })
+        }
+      },
+      { behavior: 'immediate' },
+    )
+  } catch {
+    /* store or run may already be gone */
+  }
 }
 
-export function isExecutionRunTrackedActive(runId: string, checks: TrackedActiveRunChecks): boolean {
+export function isExecutionRunTrackedActive(
+  runId: string,
+  checks: TrackedActiveRunChecks,
+): boolean {
   const timedOut = checks.timedOutActors.get(runId)
   if (timedOut) {
     if (timedOut.activeTaskCount > 0) return true
     checks.timedOutActors.delete(runId)
   }
   if (
-    checks.disposingRuns.has(runId)
-    || (checks.actors.get(runId)?.activeTaskCount ?? 0) > 0
-    || (checks.runtime.getRunContext(runId)?.activeTaskCount ?? 0) > 0
-    || checks.coordinator.has(runId)
-    || checks.threatModeling.has(runId)
-    || checks.plannerTasks.has(runId)
-    || checks.runAuthInFlight.has(runId)
-    || checks.agenticLaneJobs.has(runId)
-    || checks.verificationDraining.has(runId)
+    checks.disposingRuns.has(runId) ||
+    (checks.actors.get(runId)?.activeTaskCount ?? 0) > 0 ||
+    (checks.runtime.getRunContext(runId)?.activeTaskCount ?? 0) > 0 ||
+    checks.coordinator.has(runId) ||
+    checks.threatModeling.has(runId) ||
+    checks.plannerTasks.has(runId) ||
+    checks.runAuthInFlight.has(runId) ||
+    checks.agenticLaneJobs.has(runId) ||
+    checks.verificationDraining.has(runId)
   ) {
     return true
   }
@@ -289,7 +344,9 @@ export function recordRunAssignmentMetrics(
   let workers: Assignment[] = []
   try {
     workers = ctx.storage.workerList(runId).filter(worker => worker.phase === 'investigation')
-  } catch { return null }
+  } catch {
+    return null
+  }
   const walls = ctx.assignmentWallByRun.get(runId) ?? []
   const completedWalls = ctx.completedAssignmentWallByRun.get(runId) ?? []
   const turnSamples = ctx.turnLatencyByRun.get(runId) ?? []
@@ -306,7 +363,9 @@ export function recordRunAssignmentMetrics(
     assignmentWallSamples: walls.length,
     completedAssignmentWallP50: Math.round(percentile(completedWalls, 50)),
     completedAssignmentWallSamples: completedWalls.length,
-    turnsPerAssignment: turns.length ? Math.round((turns.reduce((sum, n) => sum + n, 0) / turns.length) * 10) / 10 : 0,
+    turnsPerAssignment: turns.length
+      ? Math.round((turns.reduce((sum, n) => sum + n, 0) / turns.length) * 10) / 10
+      : 0,
     earlyExitTurnsSaved: ctx.earlyExitTurnsSavedByRun.get(runId) ?? 0,
     providerStallTurns: ctx.providerStallTurnsByRun.get(runId) ?? 0,
     providerStallRetries: ctx.providerStallRetriesByRun.get(runId) ?? 0,
@@ -320,19 +379,25 @@ export function recordRunAssignmentMetrics(
     coldContainerSessions: containers?.coldSessions ?? 0,
     idleWarmContainers: containers?.idle ?? 0,
     warmCapacity: containers?.capacity ?? 0,
-    containerReuseHitRate: containers && containers.sessions > 0
-      ? Math.round((containers.reused / containers.sessions) * 1000) / 1000
-      : 0,
+    containerReuseHitRate:
+      containers && containers.sessions > 0
+        ? Math.round((containers.reused / containers.sessions) * 1000) / 1000
+        : 0,
     warmPoolPolicyRotations: ctx.warmPoolPolicyRotationsByRun.get(runId) ?? 0,
     wallClockRotations: ctx.wallClockRotationsByRun.get(runId) ?? 0,
-    ...(ctx.proofObligationByRun.has(runId) ? { proofObligation: { ...ctx.proofObligationByRun.get(runId)! } } : {}),
+    ...(ctx.proofObligationByRun.has(runId)
+      ? { proofObligation: { ...ctx.proofObligationByRun.get(runId)! } }
+      : {}),
     ...(ctx.gapValidationByRun.has(runId)
       ? {
           gapValidation: {
             accepted: ctx.gapValidationByRun.get(runId)!.accepted,
             rejected: ctx.gapValidationByRun.get(runId)!.rejected,
             byCode: Object.fromEntries(
-              Object.entries(ctx.gapValidationByRun.get(runId)!.byCode).map(([k, v]) => [k, { ...v }]),
+              Object.entries(ctx.gapValidationByRun.get(runId)!.byCode).map(([k, v]) => [
+                k,
+                { ...v },
+              ]),
             ),
           },
         }
@@ -340,7 +405,8 @@ export function recordRunAssignmentMetrics(
   }
   ctx.lastAssignmentMetrics.set(runId, metrics)
   ctx.safeEvent(
-    runId, 'agentic.assignment_metrics',
+    runId,
+    'agentic.assignment_metrics',
     `Phase B throughput: ${metrics.assignmentsCompleted}/${metrics.assignmentsObserved} assignment(s) complete, ` +
       `p50 ${(metrics.assignmentWallP50 / 1000).toFixed(1)}s / p90 ${(metrics.assignmentWallP90 / 1000).toFixed(1)}s, ` +
       `${metrics.turnsPerAssignment} turn(s)/assignment, ${metrics.providerStallTurns} stall turn(s) / ` +
