@@ -8,6 +8,10 @@
  *
  *   a. transient infra flake (runner lost, 502/503, setup-step ETIMEDOUT, zero failing tests)
  *      -> `gh run rerun <id> --failed` at most once per runId (RERUN_TRANSIENT);
+ *   a'. pure node:test timeout flake (`isPureTimeoutFlake`: only `test timed out after Nms` /
+ *      `TIMEOUT (>`, zero assertion/compile/lint evidence) on runAttempt 1 -> rerun once
+ *      (RERUN_TRANSIENT, reason `pure_timeout_flake`) WITHOUT writing `main-red.lock`; a timeout
+ *      reproduced on attempt >= 2 locks and heals like any real failure;
  *   b. real failure -> Claude Opus 5.5 fix via `scripts/kovo-dispatch.mjs` on
  *      `agents/ci-heal-<runId>`; if the branch touches a confirmation-kernel file
  *      (`scripts/kernel-manifest.json`), a fresh Opus R3-05 review session adds a rejecting FP pin
@@ -50,6 +54,14 @@ const SETUP_STEP_RE = /^(?:set up job|run actions\/checkout|run actions\/setup-n
 const ERROR_LINE_RE = /\b(?:error|failed|failure|not ok|assert(?:ion)?|exception|ERR_[A-Z_]+|exit code [1-9])\b|✖|^\s*FAIL\b/i
 const SECRET_RE = /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[abp]-[A-Za-z0-9-]{10,})\b|(?<=Bearer\s+)[A-Za-z0-9._~+/=-]{16,}/g
 const ANSI_RE = /\x1b\[[0-9;]*[A-Za-z]/g
+// ACCEL-V2: node:test per-case timeout (`--test-timeout=25000`) or run-fast-tests file-level kill.
+const TIMEOUT_SIGNAL_RE = /\btest timed out after \d+\s*ms\b|\bTIMEOUT \(>\s*\d+/i
+// Any of these means a real (assertion / compile / lint / crash) failure: never a pure timeout flake.
+const NON_TIMEOUT_FAILURE_RE =
+  /AssertionError|ERR_ASSERTION|!==|Expected values to be|\berror TS\d{3,5}\b|\btsc\b|\boxfmt\b|\blint\b|fmt:check|SyntaxError|TypeError|ReferenceError|RangeError|ERR_MODULE_NOT_FOUND|Cannot find module|unhandledRejection|uncaughtException|heap out of memory|SIGSEGV|<process-error>/i
+// run-fast-tests failing-file line: `FAIL tests/x.test.ts (1 unlisted / 4 cases, 120ms) — <reason>`.
+const FAIL_FILE_REASON_RE = /^\s*FAIL (?:\[[^\]]*\] )?tests\/\S+ \([^)]*\) — (.*)$/
+const TEST_STEP_RE = /\b(?:test|tests|suites?|shard)\b/i
 
 export const USAGE = `Usage: node scripts/ci-auto-heal.mjs [--check | --heal] [options]
 
@@ -217,6 +229,27 @@ export function buildDossier({ run, jobsJson, logText, suspectCommits = [] }) {
     transient: transientReason !== null,
     transientReason,
   }
+}
+
+/**
+ * True iff every failure signal in a failed run is a pure `node:test` timeout (`test timed out after
+ * 25000ms` / run-fast-tests `TIMEOUT (>55s)`) with ZERO assertion / compile / lint / crash evidence.
+ * Accepts raw `--log-failed` text, an array of lines, or `{ log, failedSteps }`. Fail-safe: anything
+ * ambiguous returns false so the run is treated as a real red (lock + heal). Pure.
+ */
+export function isPureTimeoutFlake(failureSummary) {
+  const isObj = failureSummary && typeof failureSummary === 'object' && !Array.isArray(failureSummary)
+  const input = isObj ? failureSummary : { log: failureSummary }
+  const raw = Array.isArray(input.log) ? input.log.join('\n') : String(input.log ?? '')
+  const msgs = raw.split('\n').filter((l) => l.trim()).map((l) => splitLogLine(redact(l)).msg)
+  if (!msgs.some((m) => TIMEOUT_SIGNAL_RE.test(m))) return false
+  if (msgs.some((m) => NON_TIMEOUT_FAILURE_RE.test(m))) return false
+  for (const m of msgs) {
+    const hit = FAIL_FILE_REASON_RE.exec(m)
+    if (hit && !TIMEOUT_SIGNAL_RE.test(hit[1])) return false
+  }
+  const steps = Array.isArray(input.failedSteps) ? input.failedSteps : []
+  return steps.every((st) => TEST_STEP_RE.test(String(st)) && !NON_TIMEOUT_FAILURE_RE.test(String(st)))
 }
 
 export function loadState(paths) {
@@ -399,7 +432,9 @@ export function runCiAutoHeal(opts, deps = {}) {
   const event = (e) => { if (!dry) appendEvent(paths, now, e) }
 
   if (!dry) exec('git', ['-C', root, 'fetch', '--quiet', 'origin', opts.branch])
-  const list = exec(gh, ['run', 'list', '--repo', opts.repo, '--workflow', opts.workflow, '--branch', opts.branch, '--event', 'push', '--limit', '20', '--json', 'databaseId,headSha,status,conclusion,createdAt,url'])
+  const listFields = 'databaseId,headSha,status,conclusion,createdAt,url,attempt'
+  const listArgs = ['run', 'list', '--repo', opts.repo, '--workflow', opts.workflow, '--branch', opts.branch]
+  const list = exec(gh, [...listArgs, '--event', 'push', '--limit', '20', '--json', listFields])
   let runs
   try { runs = JSON.parse(list.stdout) } catch { runs = null }
   if (list.code !== 0 || !Array.isArray(runs)) return { code: EXIT.RED, result: { status: 'ERROR', reason: 'gh_run_list_failed' } }
@@ -433,15 +468,23 @@ export function runCiAutoHeal(opts, deps = {}) {
   const rs = state.runs[runId] ?? { headSha: run.headSha, firstSeenAt: now(), rerunCount: 0, attempts: [] }
   state.runs[runId] = rs
   const summary = (d) => ({ failedJobs: d.failedJobs.map((j) => j.jobName), failingTests: d.failingTests })
-  if (!dry && !existsSync(paths.lockFile)) {
+  // ACCEL-V2: a pure node:test timeout on the first attempt is rerun once WITHOUT freezing main;
+  // only a reproduced timeout (runAttempt >= 2) or any non-timeout failure takes the red lock.
+  const runAttempt = Number.isInteger(Number(run.attempt)) && Number(run.attempt) >= 1 ? Number(run.attempt) : 1
+  const failedSteps = dossier.failedJobs.flatMap((j) => j.failedSteps)
+  const timeoutFlake = !dossier.transient && runAttempt < 2 && rs.rerunCount < 1 && isPureTimeoutFlake({ log: logRes.stdout, failedSteps })
+  const ensureLock = () => {
+    if (dry || existsSync(paths.lockFile)) return
     const reason = `CI ${opts.workflow} run #${runId} concluded ${run.conclusion} on ${opts.branch}`
     const lockBody = `locked_at=${now()}\nbase=${opts.branch}\nsha=${run.headSha}\nreason=${reason}\nsource=ci_auto_heal\n`
     writeFileAtomic(paths.lockFile, lockBody, 0o644)
   }
+  if (!timeoutFlake) ensureLock()
   const persist = () => { if (!dry) saveState(paths, state) }
   if (opts.mode === 'check') {
     persist()
-    event({ type: 'failed', ...base, transient: dossier.transient, ...summary(dossier) })
+    const flakeTag = timeoutFlake ? { pureTimeoutFlake: true, runAttempt } : {}
+    event({ type: 'failed', ...base, transient: dossier.transient, ...flakeTag, ...summary(dossier) })
     return { code: EXIT.RED, result: { status: 'FAILED', ...base, dossier } }
   }
 
@@ -465,6 +508,21 @@ export function runCiAutoHeal(opts, deps = {}) {
       event({ type: 'rerun_transient', ...base, reason: dossier.transientReason })
     }
     return { code: EXIT.OK, result: { status: 'RERUN_TRANSIENT', ...base, reason: dossier.transientReason, dryRun: dry } }
+  }
+
+  // (a') pure node:test timeout flake on attempt 1: rerun failed jobs once, no main-red.lock.
+  if (timeoutFlake) {
+    if (!dry) {
+      const rr = exec(gh, ['run', 'rerun', runId, '--repo', opts.repo, '--failed'])
+      if (rr.code !== 0) {
+        ensureLock()
+        return escalate('rerun_failed')
+      }
+      rs.rerunCount += 1
+      persist()
+      event({ type: 'rerun_transient', ...base, reason: 'pure_timeout_flake', runAttempt })
+    }
+    return { code: EXIT.OK, result: { status: 'RERUN_TRANSIENT', ...base, reason: 'pure_timeout_flake', dryRun: dry } }
   }
 
   // A merged heal for this run is awaiting a fresh CI run on the new HEAD: never re-dispatch.
