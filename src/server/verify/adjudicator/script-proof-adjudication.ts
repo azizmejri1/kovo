@@ -1,21 +1,71 @@
 /**
  * Script-proof seam: `submit_verify_script` + `verify_chain` kernel scripts -> HostTranscriptAdjudicator.
  *
- * Single authoritative path that retires `claims_missing` for transcript-bearing reproducers and routes
- * single-boundary composite `edge_binding` rejections through `adjudicateTranscript` instead of failing closed.
+ * Single authoritative path that retires `claims_missing` for transcript-bearing reproducers, routes
+ * single-boundary composite `edge_binding` rejections through `adjudicateTranscript` instead of failing closed,
+ * and maps Mode-D script classes that have no single-hop receipt rule (`identity_binding`, `jwt_oauth`) onto their
+ * existing confirmation-kernel evaluators (v11 `identity_binding`, protocol-state `jwt_oauth_bypass`).
  */
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import type { CredentialProvenanceStore } from '../../core/auth/credential-provenance.ts'
 import type { HostSignedTranscript } from '../../composite-receipt.ts'
+import { HostFactLog, resolveCanonicalArm, type HostExchangeFact } from '../../host-fact-log.ts'
 import type { BoundKernel, HostCanaryMintRecord, IntraTenantRolePremise } from '../../kernel/index.ts'
+import { decodeProtocolRequest } from '../../protocol/operation-ir.ts'
+import { NonAuthzLeafDepthExceededError } from '../compiler/non-authz-choreo-primitives.ts'
+import { buildNonAuthzCustodyFromFactLog } from '../compiler/non-authz-trace-verify.ts'
+import { dispatchNonAuthzCustody } from '../inline/non-authz-dispatch.ts'
 import {
-  adjudicateTranscript, bugClassFromVulnClassHint,
-  type AdjudicatorBugClass, type TranscriptAdjudicationOutcome,
+  adjudicateTranscript, bugClassFromVulnClassHint, classifyMissingFactSlot, describeMissingFactRecovery,
+  type AdjudicatorBugClass, type MissingFactSlot, type TranscriptAdjudicationOutcome,
 } from './transcript-adjudicator.ts'
-import type { V11KisSink } from './v11-claim-adjudicator.ts'
+import type { V11IdentityBindingClaim, V11KisSink } from './v11-claim-adjudicator.ts'
 
 /** Why a rejected `runAgentScriptProof` result is re-adjudicated from its host transcript instead of failing closed. */
-export type ScriptProofAdjudicationTrigger = 'claims_missing' | 'single_boundary_composite'
+export type ScriptProofAdjudicationTrigger = 'claims_missing' | 'single_boundary_composite' | 'kernel_oracle_class'
+
+/** Confirmation-kernel evaluator behind a Mode-D script class that has no single-hop receipt rule. */
+export type ScriptKernelOracle = 'identity_binding' | 'jwt_oauth_bypass'
+/** Canonical script class label persisted for each kernel evaluator (matches the `verify_finding` oracle id). */
+const SCRIPT_KERNEL_ORACLE_CLASS: Readonly<Record<ScriptKernelOracle, string>> = {
+  identity_binding: 'identity_binding',
+  jwt_oauth_bypass: 'jwt_oauth',
+}
+/** Exact (normalized) script `vulnClass` labels -> kernel evaluator; anything else keeps the receipt / transcript path. */
+const SCRIPT_KERNEL_ORACLE_ALIASES: ReadonlyMap<string, ScriptKernelOracle> = new Map([
+  ['identity_binding', 'identity_binding'],
+  ['jwt_oauth', 'jwt_oauth_bypass'],
+  ['jwt_oauth_bypass', 'jwt_oauth_bypass'],
+])
+/**
+ * Replay-path pointer appended to a kernel rejection: signed script transcripts carry no raw credential headers, so the
+ * credential-custody stages of these oracles are proven by the host's 2x vault-credential replay of http_send exchanges.
+ */
+const SCRIPT_KERNEL_ORACLE_REPLAY_HINT: Readonly<Record<ScriptKernelOracle, string>> = {
+  identity_binding: 'Or cite the http_send flow: verify_finding({"oracle":"identity_binding","exchangeIds":[victimSeedWrite, attackerRead, '
+    + 'attackerBinding, attackerSelfRead],"attackerSteps":[attackerBinding, attackerSelfRead]}) so the host replays it under vault credentials.',
+  jwt_oauth_bypass: 'Or cite the http_send arms: verify_finding({"oracle":"jwt_oauth","exchangeIds":[validBaseline, invalidControl, tamperedProbe]}) '
+    + 'so the kernel sees each arm\'s credential custody.',
+}
+/**
+ * Crisp 3-line Mode-D idiom rendered in `VERIFY_FINDING_PROMPT_RULE` ahead of the universal-proof guide: every script must
+ * settle through >= 1 host-settled `ctx.prove.*` call (a bare `ctx.http` transcript has no claim to adjudicate).
+ */
+export const SCRIPT_MODE_D_PROVE_IDIOM =
+  '- Mode D idiom: EVERY script must call >=1 ctx.prove.* (ctx.http alone is rejected as claims_missing); copy this 3-line shape:\n'
+  + '  export default async function (ctx) {\n'
+  + "    await ctx.prove.isolation({ controlPersona: '<owner>', probePersona: '<attacker>', route: '/api/<resource>/<id>', method: 'GET' })"
+  + ' // or ctx.prove.mutation / headerContract / revocation / conservation\n'
+  + '  }\n'
+/** Script rejections that carry no kernel verdict yet (the receipt had no rule, or the script recorded no claims). */
+const KERNEL_ORACLE_CLASS_REASONS: ReadonlySet<string> = new Set(['claims_missing', 'receipt_unbuildable'])
+const READ_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS'])
+
+/** Map a Mode-D script `vulnClass` onto its confirmation-kernel evaluator (`null` = keep the receipt / transcript path). */
+export function scriptKernelOracleFor(vulnClass: string | null | undefined): ScriptKernelOracle | null {
+  const key = typeof vulnClass === 'string' ? vulnClass.trim().toLowerCase().replace(/[\s-]+/g, '_') : ''
+  return SCRIPT_KERNEL_ORACLE_ALIASES.get(key) ?? null
+}
 
 /** Structural view of `AgentScriptProofResult` (structural so `verify/script` stays the demoted I/O shell). */
 export interface ScriptProofTranscriptView {
@@ -52,6 +102,8 @@ function hasTranscriptEvidence(t: HostSignedTranscript | null | undefined): bool
  *   - `claims_missing`: plain 5-primitive reproducers (and scripts that threw after sending) emit zero SDK claims.
  *   - `single_boundary_composite`: a composite rejected at `edge_binding` that is really ONE authz boundary
  *     (zero agent-declared causal edges, or a tenancy/RBAC/anon class) — never a multi-hop chain verdict.
+ *   - `kernel_oracle_class`: a `claims_missing` / `receipt_unbuildable` script whose class (`identity_binding`,
+ *     `jwt_oauth`) has no single-hop receipt rule but does have a confirmation-kernel evaluator.
  * Every other rejection (bad claims, multi-hop edge failures, preflight) stays final.
  */
 export function scriptProofAdjudicationTrigger(
@@ -60,6 +112,7 @@ export function scriptProofAdjudicationTrigger(
 ): ScriptProofAdjudicationTrigger | null {
   if (proof.receipt?.verification.confirmed === true || proof.compositeReceipt?.verification.confirmed === true) return null
   if (!hasTranscriptEvidence(proof.hostTranscript)) return null
+  if (KERNEL_ORACLE_CLASS_REASONS.has(proof.verdict.reason) && scriptKernelOracleFor(vulnClassHint)) return 'kernel_oracle_class'
   if (proof.verdict.reason === 'claims_missing') return 'claims_missing'
   const comp = proof.compositeReceipt
   if (!comp || comp.verification.failedStage !== 'edge_binding') return null
@@ -91,6 +144,14 @@ export function adjudicateScriptProofTranscript(input: {
 }): ScriptProofAdjudication | null {
   const trigger = scriptProofAdjudicationTrigger(input.proof, input.vulnClassHint)
   if (!trigger || !input.proof.hostTranscript) return null
+  const kernelOracle = trigger === 'kernel_oracle_class' ? scriptKernelOracleFor(input.vulnClassHint) : null
+  if (kernelOracle) {
+    const out = adjudicateScriptKernelOracle(kernelOracle, input, input.proof.hostTranscript)
+    if (out.confirmed) return { ...out, trigger }
+    const slotHint = out.missingFact ? describeMissingFactRecovery(out.missingFact) : ''
+    const recoveryHint = [slotHint, SCRIPT_KERNEL_ORACLE_REPLAY_HINT[kernelOracle]].filter(Boolean).join(' ')
+    return { ...out, recoveryHint, trigger }
+  }
   const hint = input.vulnClassHint?.trim()
     || (trigger === 'single_boundary_composite' ? input.proof.compositeReceipt?.receipt.terminalVulnClass : undefined)
   const out = adjudicateTranscript({
@@ -106,6 +167,119 @@ export function adjudicateScriptProofTranscript(input: {
     ...(input.kisSink ? { kisSink: input.kisSink } : {}),
   })
   return { ...out, trigger }
+}
+
+/**
+ * Route a Mode-D transcript to its confirmation-kernel evaluator. The host only picks exchange-id pointers from its own
+ * signed transcript (never worker claims or prose); the untouched kernel re-derives every fact and fails closed.
+ */
+function adjudicateScriptKernelOracle(
+  oracle: ScriptKernelOracle,
+  input: Parameters<typeof adjudicateScriptProofTranscript>[0],
+  hostTranscript: HostSignedTranscript,
+): TranscriptAdjudicationOutcome {
+  const vulnClass = SCRIPT_KERNEL_ORACLE_CLASS[oracle]
+  const exchangeOrigins = hostExchangeOrigins(input.proof.transcriptRecords)
+  const factLog = HostFactLog.fromTranscript(hostTranscript, { runId: input.runId })
+  if (oracle === 'identity_binding') {
+    return adjudicateTranscript({
+      hostTranscript, factLog, exchangeOrigins, runId: input.runId, personas: input.personas ?? new Map(), vulnClassHint: vulnClass,
+      v11Claim: identityBindingClaimFromTranscript(factLog.orderedExchanges(), input.hostMintLedger ?? []),
+      ...(input.hostMintLedger ? { hostMintLedger: input.hostMintLedger } : {}),
+      ...(input.hostRolePremises ? { hostRolePremises: input.hostRolePremises } : {}),
+      credentialProvenance: input.credentialProvenance ?? null,
+      ...(input.kernel ? { kernel: input.kernel } : {}),
+      ...(input.kisSink ? { kisSink: input.kisSink } : {}),
+    })
+  }
+  return adjudicateJwtOauthBypass(factLog.orderedExchanges(), exchangeOrigins, input.runId, vulnClass)
+}
+
+/**
+ * K4 identity-binding pointers: the newest host `victim_seed` mint whose canary a NON-owner actor reads back
+ * (`selfReadExchangeId`), plus that actor's latest state-changing exchange before the read (`bindingExchangeId`).
+ * Missing slots stay empty so the kernel names the missing fact; the credential owner is resolved by the kernel host.
+ */
+export function identityBindingClaimFromTranscript(
+  ordered: readonly HostExchangeFact[],
+  ledger: readonly HostCanaryMintRecord[],
+): V11IdentityBindingClaim {
+  const newestFirst = [...ordered].reverse()
+  for (const mint of [...ledger].reverse()) {
+    if (mint.purpose !== 'victim_seed' || !mint.canary) continue
+    const selfRead = newestFirst.find(f =>
+      Boolean(f.actor) && f.actor !== mint.ownerPersona && (f.rawResponseBody ?? '').includes(mint.canary))
+    if (!selfRead) continue
+    const binding = newestFirst.find(f => f.seq < selfRead.seq && f.actor === selfRead.actor && !READ_METHODS.has(f.method.toUpperCase()))
+    return {
+      oracle: 'identity_binding', canary: mint.canary, attackerPrincipal: selfRead.actor ?? '', victimPrincipal: mint.ownerPersona,
+      bindingExchangeId: binding?.exchangeId ?? '', selfReadExchangeId: selfRead.exchangeId,
+    }
+  }
+  return {
+    oracle: 'identity_binding', canary: '', attackerPrincipal: '', victimPrincipal: '', bindingExchangeId: '', selfReadExchangeId: '',
+  }
+}
+
+const targetKey = (f: HostExchangeFact): string => `${f.method.toUpperCase()} ${f.pathAndQuery.split('?', 1)[0]}`
+const statusIn = (f: HostExchangeFact, lo: number, hi: number): boolean => typeof f.status === 'number' && f.status >= lo && f.status < hi
+
+/**
+ * Protocol-state `jwt_oauth_bypass` arms: the tampered probe is the terminal probe-arm exchange; the invalid control /
+ * valid baseline are the latest auth-denied / accepted exchanges on the SAME target before it (absent arms stay unset).
+ */
+export function jwtOauthArmsFromTranscript(ordered: readonly HostExchangeFact[]): {
+  readonly validBaseline?: HostExchangeFact; readonly invalidControl?: HostExchangeFact; readonly tamperedProbe?: HostExchangeFact
+} {
+  const probe = [...ordered].reverse().find(f => resolveCanonicalArm(f.sessionRole, f.arm) === 'probe') ?? ordered.at(-1)
+  if (!probe) return {}
+  const before = ordered.filter(f => f.seq < probe.seq && targetKey(f) === targetKey(probe)).reverse()
+  const control = before.find(f => f.status === 401 || f.status === 403)
+  const baseline = before.find(f => statusIn(f, 200, 300))
+  return { ...(baseline ? { validBaseline: baseline } : {}), ...(control ? { invalidControl: control } : {}), tamperedProbe: probe }
+}
+
+function adjudicateJwtOauthBypass(
+  ordered: readonly HostExchangeFact[],
+  exchangeOrigins: ReadonlyMap<string, string>,
+  runId: string,
+  vulnClass: string,
+): TranscriptAdjudicationOutcome {
+  const { validBaseline, invalidControl, tamperedProbe: probe } = jwtOauthArmsFromTranscript(ordered)
+  const arms = validBaseline && invalidControl && probe ? [validBaseline, invalidControl, probe] : null
+  const decoded = probe
+    ? decodeProtocolRequest({ origin: probe.origin, method: probe.method, path: probe.pathAndQuery, headers: probe.requestHeaders,
+      ...(probe.rawRequestBody !== null ? { body: probe.rawRequestBody } : {}) })
+    : null
+  let out: { readonly oracle: string; readonly confirmed: boolean; readonly reasonCode: string; readonly reason: string }
+  try {
+    out = arms
+      ? dispatchNonAuthzCustody(buildNonAuthzCustodyFromFactLog('jwt_oauth', arms, runId))
+      : { oracle: 'jwt_oauth_bypass', confirmed: false, reasonCode: 'arm_custody', reason: 'jwt_oauth_bypass needs a valid baseline, an auth-denied control and a tampered probe on the same target.' }
+  } catch (err) {
+    if (!(err instanceof NonAuthzLeafDepthExceededError)) throw err
+    out = { oracle: 'jwt_oauth_bypass', confirmed: false, reasonCode: err.failureCode, reason: `jwt_oauth_bypass: ${err.message}` }
+  }
+  const exchangeIds = (arms ?? (probe ? [probe] : [])).map(f => f.exchangeId)
+  const confirmed = Boolean(arms) && out.confirmed && probe !== undefined
+  const missingFact: MissingFactSlot | null = confirmed ? null
+    : !invalidControl ? 'denied_control' : !validBaseline ? 'attacker_baseline'
+    : (classifyMissingFactSlot(out.oracle, out.reasonCode, out.reason) ?? 'successful_probe')
+  const origin = probe ? (probe.origin || exchangeOrigins.get(probe.exchangeId) || '') : ''
+  return {
+    confirmed, adjudicatorPath: 'v8_family_kernel', oracleId: out.oracle, vulnClass, transport: decoded?.transport ?? 'unknown',
+    operationKey: decoded?.operationKey ?? null, reason: out.reason, rejectedBy: confirmed ? null : out.reasonCode, missingFact,
+    exchangeIds, oobEventIds: [], browserTraceIds: [],
+    ...(confirmed && probe ? { receiptRow: {
+      receipt: { vulnClass, target: { origin, method: probe.method, pathAndQuery: probe.pathAndQuery }, exchangeIds: [...exchangeIds],
+        oobEventIds: [], browserTraceIds: [], claimedDelta: out.reason },
+      verification: { confirmed, vulnClass, rule: out.oracle, reason: out.reason,
+        observed: 'forged credential accepted with baseline response parity', expected: 'forged or tampered credentials are rejected like the invalid control' },
+    } } : {}),
+    evidence: {
+      adjudicator: 'host_transcript_adjudicator', kernelOracle: out.oracle, kernelConfirmed: confirmed, reasonCode: out.reasonCode,
+    },
+  }
 }
 
 /** Strict snake_case kernel code (>= 1 underscore, no long hex run): anything else is refused, never transformed. */

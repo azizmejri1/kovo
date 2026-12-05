@@ -10,7 +10,7 @@
  */
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -32,7 +32,16 @@ import {
   type WorkerSession,
   type WorkerSessionOptions,
 } from '../src/server/runtime/sandbox/worker-backend.ts'
+import { HostFactLog } from '../src/server/host-fact-log.ts'
+import type { HostCanaryMintRecord } from '../src/server/kernel/index.ts'
 import { Store } from '../src/server/store.ts'
+import {
+  adjudicateScriptProofTranscript,
+  identityBindingClaimFromTranscript,
+  scriptKernelOracleFor,
+  scriptProofAdjudicationTrigger,
+  type ScriptProofTranscriptView,
+} from '../src/server/verify/adjudicator/script-proof-adjudication.ts'
 import { createHostFactLog } from '../src/server/verify/compiler/trace-to-kernel.ts'
 import { createFindingSink, type FindingSink } from '../src/server/verify/finding-sink.ts'
 import {
@@ -46,7 +55,7 @@ import {
 } from '../src/server/verify/script/plain-reproducer-shim.ts'
 import { prepareVerifyScript } from '../src/server/verify/script/verify-runner.ts'
 import { runVerifyScript } from '../worker/bridge.ts'
-import { UNIVERSAL_PROVE_OPS } from '../worker/kovo_verify/kovo_verify.ts'
+import { UNIVERSAL_PROVE_OPS, VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
 import { createReproducerContext } from '../worker/kovo_verify/reproducer.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 
@@ -90,9 +99,50 @@ const reflectCors = (req: IncomingMessage): Record<string, string> =>
       }
     : {}
 
-async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
+/** Identity-binding loopback state: per-persona profile bio + the vulnerable connect flow's session -> profile binding. */
+const idProfiles = new Map<string, string>()
+const idBindings = new Map<string, string>()
+let lastProfileWriter = ''
+/** A JWT whose header declares `alg: none` (benign fixture; the vulnerable twin accepts it as the baseline principal). */
+const UNSIGNED_JWT = `${Buffer.from('{"alg":"none","typ":"JWT"}').toString('base64url')}.${Buffer.from('{"sub":"bob"}').toString('base64url')}.`
+
+function identityRoute(
+  req: IncomingMessage,
+  res: ServerResponse,
+  p: string,
+  body: string,
+): boolean {
+  if (p === '/api/jwt/profile' || p === '/api/jwt-strict/profile') {
+    const forged =
+      req.headers.authorization === `Bearer ${UNSIGNED_JWT}` && p === '/api/jwt/profile'
+    const who = forged ? 'bob' : whoAmI(req, false)
+    if (!who) return (json(res, 401, { error: 'unauthorized' }), true)
+    return (json(res, 200, { profile: PRIVATE[who] ?? { email: '', account: '' } }), true)
+  }
+  if (!p.startsWith('/api/id')) return false
+  const who = whoAmI(req, false)
+  if (!who) return (json(res, 401, { error: 'unauthorized' }), true)
+  if (p === '/api/id/profile' && req.method === 'PUT') {
+    idProfiles.set(who, String((JSON.parse(body || '{}') as { bio?: unknown }).bio ?? ''))
+    lastProfileWriter = who
+    return (json(res, 200, { saved: true }), true)
+  }
+  if (p === '/api/id/me') {
+    const subject = idBindings.get(who) ?? who
+    return (json(res, 200, { profile: { bio: idProfiles.get(subject) ?? 'none yet' } }), true)
+  }
+  if (p === '/api/id/oauth/connect' || p === '/api/id-safe/oauth/connect') {
+    if (p === '/api/id/oauth/connect' && lastProfileWriter && lastProfileWriter !== who)
+      idBindings.set(who, lastProfileWriter)
+    return (json(res, 200, { connected: true }), true)
+  }
+  return (json(res, 404, { error: 'not_found' }), true)
+}
+
+async function route(req: IncomingMessage, res: ServerResponse, body = ''): Promise<void> {
   const url = new URL(req.url ?? '/', 'http://loopback')
   const p = url.pathname
+  if (identityRoute(req, res, p, body)) return
   if (p === '/api/cors/me' || p === '/api/cors-strict/me') {
     const who = whoAmI(req, true)
     const cors = p === '/api/cors/me' ? reflectCors(req) : {}
@@ -134,8 +184,9 @@ async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
 }
 
 const server = createServer((req, res) => {
-  req.resume()
-  req.on('end', () => void route(req, res))
+  const chunks: Buffer[] = []
+  req.on('data', (c: Buffer) => chunks.push(c))
+  req.on('end', () => void route(req, res, Buffer.concat(chunks).toString('utf8')))
 })
 
 let origin = ''
@@ -143,7 +194,7 @@ let dir = ''
 let storage: Store
 let runId = ''
 let confirmCalls = 0
-let verifyFinding: (script: string) => Promise<VerifyFindingOutcome>
+let verifyFinding: (script: string, oracle?: string) => Promise<VerifyFindingOutcome>
 
 function persona(
   handle: string,
@@ -155,6 +206,7 @@ function persona(
     id: `p-${handle}`,
     handle,
     roleLabel: 'member',
+    tenantRef: `org-${handle}`,
     originAllowlist: [origin],
     authKind,
     headerName,
@@ -276,11 +328,12 @@ before(async () => {
     approvedOrigins: [origin],
     verifyBackend: realBridgeBackend(),
     findingSink: countingSink,
+    hostMintLedger: [],
   })
   const submit = handlers.submitVerifyScript!
-  verifyFinding = script =>
+  verifyFinding = (script, oracle) =>
     executeVerifyFinding(
-      { script },
+      { script, ...(oracle ? { oracle } : {}) },
       {
         factLog: createHostFactLog(),
         personas,
@@ -301,6 +354,7 @@ before(async () => {
             ...(res.findingId ? { findingId: res.findingId } : {}),
             ...(res.failedStage ? { failedStage: res.failedStage } : {}),
             ...(res.rejectedBy ? { rejectedBy: res.rejectedBy } : {}),
+            ...(res.usageHint ? { usageHint: res.usageHint } : {}),
           }
         },
         sink: countingSink,
@@ -324,10 +378,15 @@ const modeD = (body: string): string =>
   ].join('\n')
 
 /** Run a Mode-D script; assert the confirm/persist delta (exactly one finding per confirmation, none per clean twin). */
-async function expectModeD(body: string, confirmed: boolean): Promise<VerifyFindingOutcome> {
+async function expectModeD(
+  body: string,
+  confirmed: boolean,
+  oracle?: string,
+  sinkCalls = confirmed ? 1 : 0,
+): Promise<VerifyFindingOutcome> {
   const findingsBefore = findingCount()
   const callsBefore = confirmCalls
-  const out = await verifyFinding(modeD(body))
+  const out = await verifyFinding(modeD(body), oracle)
   assert.equal(out.mode, 'D')
   assert.equal(
     out.verified,
@@ -336,7 +395,7 @@ async function expectModeD(body: string, confirmed: boolean): Promise<VerifyFind
   )
   assert.equal(
     confirmCalls - callsBefore,
-    confirmed ? 1 : 0,
+    sinkCalls,
     'host confirmation reaches the FindingSink exactly once',
   )
   assert.equal(findingCount() - findingsBefore, confirmed ? 1 : 0)
@@ -530,4 +589,374 @@ test('reproducer ctx.prove.isolation / mutation share the staged SDK proof-call 
     'host-settled proofs are not re-transported in the transcript summary',
   )
   await assert.rejects(() => ctx.prove.isolation([] as never), /requires an argument object/)
+})
+
+test(
+  'Mode D identity_binding: callable ctx.canary seeds the victim and the transcript reaches the K4 identity_binding kernel (0 FP twin)',
+  {
+    timeout: 120_000,
+  },
+  async () => {
+    const flow = (attacker: string, connect: string): string =>
+      [
+        "  if (typeof ctx.canary !== 'function' || typeof ctx.oast !== 'function' || typeof ctx.oast.poll !== 'function') throw new Error('not callable')",
+        "  const seed = await ctx.canary({ purpose: 'victim_seed', principalId: 'alice' })",
+        "  if (!String(seed.token).startsWith('kovo_tc_')) throw new Error('callable ctx.canary must keep the host tenancy mint')",
+        "  await ctx.http('/api/id/profile', { as: 'alice', method: 'PUT', json: { bio: seed.token } })",
+        `  await ctx.http('/api/id/me', { as: '${attacker}' })`,
+        `  await ctx.http('${connect}', { as: '${attacker}', method: 'POST', json: { provider: 'corp-sso' } })`,
+        `  await ctx.http('/api/id/me', { as: '${attacker}' })`,
+      ].join('\n')
+    for (const [attacker, connect] of [
+      ['dave', '/api/id-safe/oauth/connect'],
+      ['bob', '/api/id/oauth/connect'],
+    ] as const) {
+      const out = await expectModeD(flow(attacker, connect), false, 'identity_binding')
+      if (out.verified) throw new Error('identity_binding Mode D must stay unconfirmed here')
+      assert.doesNotMatch(
+        out.reason ?? '',
+        /No confirmation rule/,
+        'routed to the identity_binding kernel, never a missing rule',
+      )
+      assert.notEqual(out.failureCode, 'receipt_unbuildable')
+      // Signed script transcripts carry no raw vault credentials: the kernel fails closed and the hint names the replay path.
+      assert.match(out.nextHint, /"oracle":"identity_binding","exchangeIds"/)
+    }
+  },
+)
+
+const JWT_ORIGIN = 'http://127.0.0.1:4100'
+const fact = (
+  log: HostFactLog,
+  f: {
+    id: string
+    method?: string
+    path: string
+    status: number
+    actor?: string
+    auth?: string
+    req?: unknown
+    res: unknown
+  },
+): void => {
+  log.recordExchange({
+    exchangeId: f.id,
+    origin: JWT_ORIGIN,
+    method: f.method ?? 'GET',
+    pathAndQuery: f.path,
+    status: f.status,
+    requestHeaders: f.auth ? { authorization: f.auth } : {},
+    responseHeaders: { 'content-type': 'application/json' },
+    ...(f.req !== undefined ? { rawRequestBody: JSON.stringify(f.req) } : {}),
+    rawResponseBody: JSON.stringify(f.res),
+    actor: f.actor ?? null,
+  })
+}
+const unconfirmedScript = (log: HostFactLog, reason: string): ScriptProofTranscriptView => ({
+  verdict: { confirmed: false, reason },
+  receipt: null,
+  compositeReceipt: null,
+  hostTranscript: log.toHostSignedTranscript(),
+})
+
+test('script class mapping: identity_binding / jwt_oauth resolve to their kernel evaluators; unmapped classes keep their path', () => {
+  assert.equal(scriptKernelOracleFor('identity_binding'), 'identity_binding')
+  assert.equal(scriptKernelOracleFor(' Identity-Binding '), 'identity_binding')
+  assert.equal(scriptKernelOracleFor('jwt_oauth'), 'jwt_oauth_bypass')
+  assert.equal(scriptKernelOracleFor('jwt_oauth_bypass'), 'jwt_oauth_bypass')
+  for (const other of ['tenancy_canary', 'jwt', 'sqli_boolean', '', null])
+    assert.equal(scriptKernelOracleFor(other), null)
+  const log = new HostFactLog()
+  fact(log, { id: 'ex_1', path: '/api/p', status: 200, actor: 'bob', res: { ok: true } })
+  for (const reason of ['receipt_unbuildable', 'claims_missing'])
+    assert.equal(
+      scriptProofAdjudicationTrigger(unconfirmedScript(log, reason), 'jwt_oauth'),
+      'kernel_oracle_class',
+    )
+  assert.equal(
+    scriptProofAdjudicationTrigger(unconfirmedScript(log, 'claim_not_reproduced'), 'jwt_oauth'),
+    null,
+  )
+  assert.equal(
+    scriptProofAdjudicationTrigger(unconfirmedScript(log, 'claims_missing'), 'ssrf'),
+    'claims_missing',
+  )
+  assert.equal(
+    scriptProofAdjudicationTrigger(
+      unconfirmedScript(new HostFactLog(), 'receipt_unbuildable'),
+      'jwt_oauth',
+    ),
+    null,
+  )
+})
+
+test('jwt_oauth script transcript: the jwt_oauth_bypass kernel confirms a forged-credential acceptance; the enforcing twin is 0 FP', () => {
+  const run = (tamperedStatus: number) => {
+    const log = new HostFactLog()
+    const profile = { profile: { email: 'bob.private@corp.test', account: 'acct-bob-6a01f7' } }
+    fact(log, { id: 'ex_valid', path: '/api/jwt/profile', status: 200, actor: 'bob', res: profile })
+    fact(log, {
+      id: 'ex_other',
+      path: '/api/other',
+      status: 401,
+      auth: 'Bearer unrelated-token-0002',
+      res: { error: 'x' },
+    })
+    fact(log, {
+      id: 'ex_invalid',
+      path: '/api/jwt/profile',
+      status: 401,
+      auth: 'Bearer not-a-valid-token-0001',
+      res: { error: 'unauthorized' },
+    })
+    const tampered = tamperedStatus === 200 ? profile : { error: 'unauthorized' }
+    fact(log, {
+      id: 'ex_forged',
+      path: '/api/jwt/profile',
+      status: tamperedStatus,
+      auth: `Bearer ${UNSIGNED_JWT}`,
+      res: tampered,
+    })
+    return adjudicateScriptProofTranscript({
+      proof: unconfirmedScript(log, 'receipt_unbuildable'),
+      runId: 'run-jwt',
+      vulnClassHint: 'jwt_oauth',
+    })
+  }
+  const vuln = run(200)
+  assert.equal(vuln?.trigger, 'kernel_oracle_class')
+  assert.equal(vuln?.confirmed, true, vuln?.reason)
+  assert.equal(vuln?.oracleId, 'jwt_oauth_bypass')
+  assert.deepEqual(
+    vuln?.exchangeIds,
+    ['ex_valid', 'ex_invalid', 'ex_forged'],
+    'same-target arms; the off-target exchange is never slotted',
+  )
+  assert.equal(vuln?.receiptRow?.receipt.vulnClass, 'jwt_oauth')
+  assert.equal(vuln?.receiptRow?.receipt.target.pathAndQuery, '/api/jwt/profile')
+  const clean = run(401)
+  assert.equal(clean?.confirmed, false)
+  assert.equal(clean?.receiptRow, undefined)
+  assert.match(clean?.recoveryHint ?? '', /"oracle":"jwt_oauth","exchangeIds"/)
+  const noControl = new HostFactLog()
+  fact(noControl, {
+    id: 'ex_valid',
+    path: '/api/jwt/profile',
+    status: 200,
+    actor: 'bob',
+    res: { a: 1 },
+  })
+  fact(noControl, {
+    id: 'ex_forged',
+    path: '/api/jwt/profile',
+    status: 200,
+    auth: `Bearer ${UNSIGNED_JWT}`,
+    res: { a: 1 },
+  })
+  const missing = adjudicateScriptProofTranscript({
+    proof: unconfirmedScript(noControl, 'claims_missing'),
+    runId: 'r',
+    vulnClassHint: 'jwt_oauth',
+  })
+  assert.equal(missing?.confirmed, false)
+  assert.equal(missing?.missingFact, 'denied_control')
+})
+
+test('identity_binding script transcript: K4 pointers come from the host ledger + transcript and the kernel decides (selector-free twin 0 FP)', () => {
+  const canary = 'kovo_tc_5f1e9a7c3b2d48e6a0c4f7b19d3e2a68'
+  const personasOf = new Map(
+    ['alice', 'bob'].map(h => [
+      h,
+      {
+        id: `p-${h}`,
+        handle: h,
+        roleLabel: 'member',
+        tenantRef: `org-${h}`,
+        authKind: 'bearer',
+      } as ResolvedPersona,
+    ]),
+  )
+  const run = (selfReadBio: string) => {
+    const log = new HostFactLog()
+    const alice = 'Bearer tok-alice-7c21e04b9f',
+      bob = 'Bearer tok-bob-a41c07e9d3'
+    fact(log, {
+      id: 'ex_seed',
+      method: 'PUT',
+      path: '/api/id/profile',
+      status: 200,
+      actor: 'alice',
+      auth: alice,
+      req: { bio: canary },
+      res: { saved: true },
+    })
+    fact(log, {
+      id: 'ex_ctl',
+      path: '/api/id/me',
+      status: 200,
+      actor: 'bob',
+      auth: bob,
+      res: { profile: { bio: 'none yet' } },
+    })
+    fact(log, {
+      id: 'ex_bind',
+      method: 'POST',
+      path: '/api/id/oauth/connect',
+      status: 200,
+      actor: 'bob',
+      auth: bob,
+      req: { provider: 'corp-sso' },
+      res: { connected: true },
+    })
+    fact(log, {
+      id: 'ex_read',
+      path: '/api/id/me',
+      status: 200,
+      actor: 'bob',
+      auth: bob,
+      res: { profile: { bio: selfReadBio } },
+    })
+    const ledger: HostCanaryMintRecord[] = [
+      {
+        canary,
+        ownerPersona: 'alice',
+        ownerTenant: 'org-alice',
+        purpose: 'victim_seed',
+        mintedInExchangeId: 'ex_seed',
+        mintedSeq: 1,
+      },
+    ]
+    const claim = identityBindingClaimFromTranscript(log.orderedExchanges(), ledger)
+    const adj = adjudicateScriptProofTranscript({
+      proof: unconfirmedScript(log, 'claims_missing'),
+      runId: 'run-id',
+      personas: personasOf,
+      vulnClassHint: 'identity_binding',
+      hostMintLedger: ledger,
+    })
+    return { claim, adj }
+  }
+  const vuln = run(canary)
+  assert.deepEqual(vuln.claim, {
+    oracle: 'identity_binding',
+    canary,
+    attackerPrincipal: 'bob',
+    victimPrincipal: 'alice',
+    bindingExchangeId: 'ex_bind',
+    selfReadExchangeId: 'ex_read',
+  })
+  assert.equal(vuln.adj?.trigger, 'kernel_oracle_class')
+  assert.equal(vuln.adj?.adjudicatorPath, 'identity_binding')
+  assert.equal(vuln.adj?.confirmed, true, vuln.adj?.reason)
+  assert.equal(vuln.adj?.receiptRow?.receipt.vulnClass, 'identity_binding')
+  const clean = run('none yet')
+  assert.equal(
+    clean.claim.selfReadExchangeId,
+    '',
+    'no non-owner read-back of the victim canary -> no pointer is invented',
+  )
+  assert.equal(clean.adj?.adjudicatorPath, 'identity_binding')
+  assert.equal(clean.adj?.confirmed, false)
+  assert.equal(clean.adj?.receiptRow, undefined)
+})
+
+test('callable ctx.canary / ctx.oast: staged SDK fallback, host-bridge wrapping and the plain reproducer runtime keep .mint/.check/.wait/.poll', async () => {
+  const rpcDir = mkdtempSync(join(tmpdir(), 'kovo-callable-oob-'))
+  const env = { ctx: process.env.KOVO_RPC_CONTEXT_FILE, tok: process.env.KOVO_RPC_TOKEN_FILE }
+  try {
+    writeFileSync(
+      join(rpcDir, 'context.json'),
+      JSON.stringify({
+        nonce: 'n-1',
+        runId: 'run-callable',
+        targetOrigins: ['http://127.0.0.1:9'],
+      }),
+    )
+    writeFileSync(join(rpcDir, 'token'), 'tok')
+    process.env.KOVO_RPC_CONTEXT_FILE = join(rpcDir, 'context.json')
+    process.env.KOVO_RPC_TOKEN_FILE = join(rpcDir, 'token')
+    const calls: Array<{ op: string; args: Record<string, unknown> }> = []
+    const stub = (c: VerifyContext): VerifyContext => {
+      ;(c as unknown as { callRpc: unknown }).callRpc = async (
+        op: string,
+        args: Record<string, unknown>,
+      ) => (
+        calls.push({ op, args }),
+        { token: `tok-${calls.length}`, exchangeId: `ex-${calls.length}`, url: '', dnsHost: '' }
+      )
+      return c
+    }
+    type Callable = ((o?: unknown) => Promise<{ token: string }>) &
+      Record<'mint' | 'check' | 'wait' | 'poll', (...a: unknown[]) => Promise<unknown>>
+    const ns = (c: VerifyContext, k: 'canary' | 'oast'): Callable =>
+      (c as unknown as Record<string, Callable>)[k]!
+    const native = stub(new VerifyContext())
+    for (const k of ['canary', 'oast'] as const) {
+      assert.equal(typeof ns(native, k), 'function', `ctx.${k} is callable`)
+      for (const m of ['mint', 'check', 'wait', 'poll'] as const)
+        assert.equal(typeof ns(native, k)[m], 'function', `ctx.${k}.${m} kept`)
+    }
+    await ns(native, 'canary')('seed-label')
+    await ns(native, 'oast')({ label: 'oast-label' })
+    await ns(native, 'oast').mint('mint-label')
+    await ns(native, 'oast').poll('tok-1', { timeoutMs: 10 })
+    assert.deepEqual(
+      calls.map(c => [c.op, c.args.action, c.args.label ?? null]),
+      [
+        ['oob', 'mint', 'seed-label'],
+        ['oob', 'mint', 'oast-label'],
+        ['oob', 'mint', 'mint-label'],
+        ['oob', 'wait', null],
+      ],
+    )
+    // A host bridge getter on the prototype chain (the tenancy-aware reproducer shim) is wrapped, never shadowed.
+    const minted: unknown[] = []
+    class Bridged extends VerifyContext {
+      get canary() {
+        return {
+          mint: async (o?: unknown) => (minted.push(o), { token: 'kovo_tc_bridge' }),
+          check: async () => ({ hit: false }),
+        }
+      }
+    }
+    const bridged = stub(new Bridged())
+    assert.equal(
+      (await ns(bridged, 'canary')({ purpose: 'victim_seed', principalId: 'alice' })).token,
+      'kovo_tc_bridge',
+    )
+    assert.deepEqual(minted, [{ purpose: 'victim_seed', principalId: 'alice' }])
+    assert.equal(
+      typeof ns(bridged, 'canary').poll,
+      'function',
+      'a bridge namespace without wait still polls (via check)',
+    )
+  } finally {
+    process.env.KOVO_RPC_CONTEXT_FILE = env.ctx
+    process.env.KOVO_RPC_TOKEN_FILE = env.tok
+    if (env.ctx === undefined) delete process.env.KOVO_RPC_CONTEXT_FILE
+    if (env.tok === undefined) delete process.env.KOVO_RPC_TOKEN_FILE
+    rmSync(rpcDir, { recursive: true, force: true })
+  }
+  const rcalls: Array<{ op: string; args: Record<string, unknown> }> = []
+  const { ctx, collectOutput } = createReproducerContext({
+    context: { runId: 'run-repro', targetOrigins: ['http://127.0.0.1:9'] },
+    rpc: async (op, args) => (
+      rcalls.push({ op, args }),
+      { token: `rt-${rcalls.length}`, exchangeId: 'x', url: '', dnsHost: '' }
+    ),
+  })
+  await ctx.canary('repro-canary')
+  await ctx.oast({ label: 'repro-oast' })
+  await ctx.oast.mint({ label: 'repro-mint' })
+  await ctx.canary.poll('rt-1', 5)
+  assert.deepEqual(
+    rcalls.map(c => [c.args.action, c.args.label ?? null, c.args.timeoutMs ?? null]),
+    [
+      ['mint', 'repro-canary', null],
+      ['mint', 'repro-oast', null],
+      ['mint', 'repro-mint', null],
+      ['wait', null, 5],
+    ],
+  )
+  assert.deepEqual(collectOutput().oobTokens, ['rt-1', 'rt-2', 'rt-3'])
 })

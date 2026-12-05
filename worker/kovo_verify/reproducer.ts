@@ -13,8 +13,11 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import type { BrowserExchange, HttpExchange, HttpOptions, HttpTarget, OobCheck, OobHandle, RaceBurstHopResult, RpcContext, RpcEnvelope, SealedCapabilityResult } from '../rpc-contract.ts'
 import {
+  callableOobApi,
   createUniversalProveApi,
   promoteCapabilityVia,
+  type CallableOobApi,
+  type OobMintArg,
   type PromoteCapabilityInput,
   type PromotedArm,
   type ProofHost,
@@ -63,16 +66,11 @@ export interface ReproducerRaceOptions {
   readonly timeoutMs?: number
 }
 
-export interface ReproducerCanaryApi {
-  mint(opts?: { readonly label?: string; readonly purpose?: string }): Promise<OobHandle>
-  check(tokenOrHandle: string | OobHandle): Promise<OobCheck>
-}
+/** Callable canary namespace: `await ctx.canary('label')` === `ctx.canary.mint({ label })`; `.mint/.check/.wait/.poll` attached. */
+export type ReproducerCanaryApi = CallableOobApi
 
-export interface ReproducerOastApi {
-  mint(opts?: { readonly label?: string; readonly purpose?: string }): Promise<OobHandle>
-  check(tokenOrHandle: string | OobHandle): Promise<OobCheck>
-  wait(tokenOrHandle: string | OobHandle, opts?: { readonly timeoutMs?: number }): Promise<OobCheck>
-}
+/** Callable OAST namespace: `await ctx.oast('label')` === `ctx.oast.mint({ label })`; `.mint/.check/.wait/.poll` attached. */
+export type ReproducerOastApi = CallableOobApi
 
 export interface ReproducerSummaryInput {
   readonly title?: string
@@ -281,7 +279,8 @@ export function createReproducerContext(opts?: {
     return res
   }
 
-  const mintOob = async (mOpts?: { readonly label?: string; readonly purpose?: string }): Promise<OobHandle> => {
+  const mintOob = async (arg?: OobMintArg): Promise<OobHandle> => {
+    const mOpts = typeof arg === 'string' ? { label: arg } : arg
     const handle = await callRpc('oob', { action: 'mint', ...(mOpts?.label ? { label: mOpts.label } : {}), ...(mOpts?.purpose ? { purpose: mOpts.purpose } : {}) }) as OobHandle
     if (handle.token) oobTokens.push(handle.token)
     return handle
@@ -292,6 +291,12 @@ export function createReproducerContext(opts?: {
 
   const waitOob = async (tokenOrHandle: string | OobHandle, wOpts?: { readonly timeoutMs?: number }): Promise<OobCheck> =>
     await callRpc('oob', { action: 'wait', token: tokenOf(tokenOrHandle), ...(wOpts?.timeoutMs !== undefined ? { timeoutMs: wOpts.timeoutMs } : {}) }, (wOpts?.timeoutMs ?? 15_000) + 5_000) as OobCheck
+
+  const oobNamespace = {
+    mint: mintOob,
+    check: checkOob,
+    wait: (h: string | OobHandle, w?: number | { readonly timeoutMs?: number }) => waitOob(h, typeof w === 'number' ? { timeoutMs: w } : w),
+  }
 
   const race = async (target: HttpTarget, rOpts: ReproducerRaceOptions = {}): Promise<RaceBurstHopResult> => {
     const split = splitTarget(target, targetOrigin)
@@ -372,9 +377,9 @@ export function createReproducerContext(opts?: {
     targetOrigins: Object.freeze(targetOrigins),
     http,
     browser,
-    canary: Object.freeze({ mint: mintOob, check: checkOob }),
+    canary: callableOobApi(oobNamespace),
     race,
-    oast: Object.freeze({ mint: mintOob, check: checkOob, wait: waitOob }),
+    oast: callableOobApi(oobNamespace),
     deriveCredential,
     prove,
     promoteCapability,
