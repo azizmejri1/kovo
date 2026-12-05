@@ -52,8 +52,9 @@ export {
 export type { PersonaBrowserAttachment } from './vault-credential-files.ts'
 export {
   normalizeClerkClientCookie, readLoginCredentialFile, refreshPersonaSecret, refreshPersonaSession,
-  deletePersonaCredentialFiles, buildPersonaHeader, buildPersonaBrowserAttachment,
+  buildPersonaHeader, buildPersonaBrowserAttachment,
 } from './vault-credential-files.ts'
+export { deletePersonaCredentialFiles } from '../../core/ports/storage-upward.ts'
 export type { SecretNeedleProvenance, SecretNeedleBuilder } from './vault-secret-needles.ts'
 export {
   MIN_PERSONA_SECRET_NEEDLE_LENGTH, MIN_PRIMARY_SECRET_NEEDLE_LENGTH,
@@ -78,17 +79,9 @@ export function revokePersona(runId: string, persona: string): number {
 }
 export const isPersonaRevoked = (runId: string, persona: string, epoch: number): boolean => personaRevocationEpoch(runId, persona) !== epoch
 
+/** Storage-owned projection (`storage/store-facade-personas.ts`) reached via the store session. */
 export function listProjectPersonas(storage: Store, projectId: string): PublicPersona[] {
-  storage.project(projectId)
-  return storage.db.select().from(personas)
-    .where(and(eq(personas.projectId, projectId), eq(personas.workspaceId, storage.workspace.id)))
-    .all()
-    .map(({ credentialId: _omit, workspaceId: _ws, loginConfig, tenantRef, privilege, ...pub }) => ({
-      ...pub,
-      tenantRef: tenantRef ?? null,
-      privilege: privilege ?? null,
-      loginConfig: loginConfig ?? null,
-    }))
+  return storage.session.listProjectPersonas(projectId)
 }
 
 export function createProjectPersona(storage: Store, input: z.output<typeof createPersona>, extraHeaders?: Record<string, string>): { id: string; handle: string } {

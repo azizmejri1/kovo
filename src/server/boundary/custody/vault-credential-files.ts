@@ -1,5 +1,4 @@
-import { accessSync, constants, readFileSync, statSync, unlinkSync } from 'node:fs'
-import { join } from 'node:path'
+import { accessSync, constants, readFileSync, statSync } from 'node:fs'
 import { staticPersonaFrame } from './persona-extra-headers.ts'
 import type { LoginCredentialFilePayload, ResolvedPersona } from './vault-types.ts'
 import {
@@ -212,32 +211,6 @@ export function refreshPersonaSession(persona: ResolvedPersona): MintedPersonaSe
     }
   }
   return persona.session ?? null
-}
-
-/**
- * Remove local 0600 persona credential & minted session files for one or more credential IDs.
- * Intended to run after a project-deletion transaction commits so credential files are never
- * orphaned on disk and a rolled-back transaction never loses credentials.
- */
-export function deletePersonaCredentialFiles(
-  dataDirectory: string,
-  credentialIds: readonly string[],
-): number {
-  let removed = 0
-  const credDir = join(dataDirectory, 'credentials')
-  for (const credentialId of credentialIds) {
-    if (!credentialId || credentialId.includes('..') || /[\\/\0]/.test(credentialId)) continue
-    const basePath = join(credDir, credentialId)
-    for (const candidate of [basePath, `${basePath}.session`, `${basePath}.headers`]) {
-      try {
-        unlinkSync(candidate)
-        removed += 1
-      } catch {
-        // Already absent or unreadable; best-effort cleanup.
-      }
-    }
-  }
-  return removed
 }
 
 export function buildPersonaHeader(

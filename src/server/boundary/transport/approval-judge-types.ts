@@ -1,19 +1,21 @@
 import type { ApprovalPolicy } from '../../../domain.ts'
 import type { LeaseMatchContext } from '../../approval-pattern.ts'
 import type { EnvironmentMode } from '../../core/scope/policy.ts'
+import type {
+  ApprovalDecidedBy,
+  ApprovalDecisionKind,
+  ApprovalFailSafeReason,
+  ApprovalRiskLevel,
+} from '../../core/ports/storage-upward.ts'
 import type { MultipartRequestKind } from './approval-judge-request-shape.ts'
 
+export type {
+  ApprovalDecidedBy,
+  ApprovalDecisionKind,
+  ApprovalFailSafeReason,
+  ApprovalRiskLevel,
+} from '../../core/ports/storage-upward.ts'
 export type ApprovalPolicyMode = ApprovalPolicy
-export type ApprovalDecisionKind = 'approve' | 'escalate_human' | 'deny'
-export type ApprovalDecidedBy =
-  | 'auto-review:rule'
-  | 'auto-review:judge'
-  | 'auto-review:policy'
-  | 'auto-review:local-lab'
-  | 'auto-review:environment'
-  | 'auto-yolo'
-  | 'operator'
-export type ApprovalRiskLevel = 'low' | 'medium' | 'high'
 
 export type SafetyJudgeLlmCall = (prompt: {
   systemPrompt: string
@@ -54,19 +56,6 @@ export interface ApprovalRequestFacts {
   environmentMode?: EnvironmentMode | null
   confirmedGraphqlEndpoints?: readonly string[]
 }
-
-export type ApprovalFailSafeReason =
-  | 'judge_offline'
-  | 'judge_unconfigured'
-  | 'judge_provider_rate_limited'
-  | 'judge_provider_quota'
-  | 'judge_provider_auth'
-  | 'judge_provider_server'
-  | 'judge_provider_stall'
-  | 'judge_provider_stream_drop'
-  | 'judge_provider_context_overflow'
-  | 'judge_invalid_response'
-  | 'judge_provider_unavailable'
 
 export interface Tier3ApprovalEvaluation {
   decision: ApprovalDecisionKind
