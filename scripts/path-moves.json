@@ -447,7 +447,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "8a50f5e6ef75196edab98c5f53e93d80d57fb72d2b1af73976936474604f5db3"
+      "astFingerprint": "79173c39598f7de762f9340b9083dbe88cc4e4178756cdb8df91cd9a10bda3ba"
     },
     {
       "from": "src/server/oob-drain.ts",
