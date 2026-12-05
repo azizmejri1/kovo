@@ -27,12 +27,14 @@ const GIT_ENV = {
 
 /**
  * Reviewer stub. STUB_MODE: pass | p0 | p1 | r2 | crash | hang | garbage | blame (BLOCK only when the
- * reviewed range touches src/bad.ts). Records every invocation in STUB_CALLS so tests can assert skips.
+ * reviewed range touches src/bad.ts) | shard (one finding per file in this shard's diff: P0 R1 for *p0* files,
+ * else P1 R8, plus a P1 duplicated across every shard) | shardfail (shard mode, but shard 2 crashes).
+ * Records every invocation (mode + KOVO_REVIEW_SHARD) in STUB_CALLS so tests can assert skips and fan-out.
  */
-const STUB_SRC = `import { appendFileSync, existsSync } from 'node:fs'
+const STUB_SRC = `import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 const mode = process.env.STUB_MODE
-if (process.env.STUB_CALLS) appendFileSync(process.env.STUB_CALLS, mode + '\\n')
+if (process.env.STUB_CALLS) appendFileSync(process.env.STUB_CALLS, mode + ' ' + process.env.KOVO_REVIEW_SHARD + '\\n')
 if (!existsSync(process.env.KOVO_REVIEW_PROMPT_FILE || '')) { console.log('{"verdict":"PASS","findings":[]} no prompt'); process.exit(0) }
 const f = (severity, ruleId, file) => ({ severity, ruleId, file, line: 3, proof: 'stub proof' })
 const out = (verdict, findings) => console.log(JSON.stringify({ verdict, findings }))
@@ -43,6 +45,14 @@ else if (mode === 'r2') console.log('\`\`\`json\\n' + JSON.stringify({ verdict: 
 else if (mode === 'crash') process.exit(3)
 else if (mode === 'hang') setTimeout(() => {}, 60_000)
 else if (mode === 'garbage') console.log('I think this looks fine!')
+else if (mode === 'shard' || mode === 'shardfail') {
+  if (mode === 'shardfail' && process.env.KOVO_REVIEW_SHARD.startsWith('2/')) process.exit(4)
+  const prompt = readFileSync(process.env.KOVO_REVIEW_PROMPT_FILE, 'utf8')
+  const files = [...prompt.matchAll(/^diff --git a\\/(\\S+) /gm)].map((m) => m[1])
+  const findings = files.map((file) => f(file.includes('p0') ? 'P0' : 'P1', file.includes('p0') ? 'R1' : 'R8', file))
+  findings.push({ severity: 'P1', ruleId: 'R7', file: 'src/shared.ts', line: 1, proof: 'cross-shard duplicate' })
+  out(findings.some((x) => x.severity === 'P0') ? 'BLOCK' : 'PASS', findings)
+}
 else if (mode === 'blame') {
   const files = execFileSync('git', ['diff', '--name-only', process.env.KOVO_REVIEW_BASE, process.env.KOVO_REVIEW_HEAD], { encoding: 'utf8' })
   if (files.split('\\n').includes('src/bad.ts')) out('BLOCK', [f('P0', 'R3', 'src/bad.ts')])
@@ -285,29 +295,144 @@ describe('opus-diff-review prompt budget', () => {
     assert.ok(args.includes('-p') && args.includes('--safe-mode'))
   })
 
-  test('inline -U2 diff is capped at 28 KB on a line boundary with an explicit truncation notice', (t) => {
+  /** `n` lines of exported constants: ~`n * 30` bytes of `-U2` diff. */
+  const bigFile = (tag: string, n: number) => Array.from({ length: n }, (_, i) => `export const ${tag}${i} = ${i}`).join('\n') + '\n'
+
+  test('diffs <= 48 KB review as ONE shard with no excerpt notice', (t) => {
     const env = setup(t)
-    const big = Array.from({ length: 3000 }, (_, i) => `export const v${i} = ${i}`).join('\n') + '\n'
-    const head = env.commit({ 'src/a-small.ts': 'export const s = 1\n', 'src/b-big.ts': big, 'src/c-after.ts': 'export const c = 1\n', 'tests/t.test.ts': 'x\n' }, 'wide')
+    const head = env.commit({ 'src/a-small.ts': 'export const s = 1\n', 'src/b-mid.ts': bigFile('m', 1200), 'src/c-after.ts': 'export const c = 1\n', 'tests/t.test.ts': 'x\n' }, 'wide')
     const files: string[] = odr.changedProdFiles(env.repo, env.base, head)
-    assert.deepEqual(files, ['src/a-small.ts', 'src/b-big.ts', 'src/c-after.ts'])
-    const d = odr.collectDiff(env.repo, env.base, head, files)
-    assert.ok(d.diffBytes <= odr.MAX_PROMPT_DIFF_BYTES && odr.MAX_PROMPT_DIFF_BYTES === 28 * 1024, `diff ${d.diffBytes}B`)
-    assert.ok(d.totalDiffBytes > d.diffBytes)
-    assert.deepEqual(d.truncatedFiles, ['src/b-big.ts', 'src/c-after.ts'])
-    assert.match(d.diff, /^\+export const s = 1$/m, 'small file shown whole')
-    assert.match(d.diff, /\n\[\.\.\. src\/b-big\.ts: diff truncated \.\.\.\]\n$/, 'cut on a line boundary with a marker')
-    assert.doesNotMatch(d.diff, /c-after/)
+    assert.deepEqual(files, ['src/a-small.ts', 'src/b-mid.ts', 'src/c-after.ts'])
+    assert.equal(odr.MAX_PROMPT_DIFF_BYTES, 48 * 1024)
+    const shards = odr.collectDiffShards(env.repo, env.base, head, files)
+    assert.equal(shards.length, 1)
+    const [d] = shards
+    assert.ok(d.diffBytes > 28 * 1024 && d.diffBytes <= odr.MAX_PROMPT_DIFF_BYTES, `diff ${d.diffBytes}B`)
+    assert.equal(d.totalDiffBytes, d.diffBytes)
+    assert.deepEqual(d.files, files)
+    assert.deepEqual(d.truncatedFiles, [])
     const prompt: string = odr.buildPrompt({ base: env.base, head, files, diffStat: odr.collectDiffStat(env.repo, env.base, head), ...d })
-    assert.match(prompt, /DIFF TRUNCATED: showing \d+ of \d+ bytes/)
-    assert.match(prompt, /- src\/c-after\.ts/)
+    assert.doesNotMatch(prompt, /DIFF EXCERPT|REVIEW SHARD/)
     assert.match(prompt, /tests\/t\.test\.ts/, 'diff stat covers the whole range')
     assert.match(prompt, /hard limit: 4 turns/)
     assert.match(prompt, /emit your JSON verdict IMMEDIATELY/)
+    assert.match(prompt, /EXHAUSTIVE CONTRACT/)
+    assert.match(prompt, /Check EVERY rule R1-R8 against EVERY file/)
     assert.match(prompt, /Production diff \(-U2\)/)
-    const small = odr.collectDiff(env.repo, env.base, head, ['src/a-small.ts'])
-    assert.deepEqual(small.truncatedFiles, [])
-    assert.doesNotMatch(odr.buildPrompt({ base: env.base, head, files: ['src/a-small.ts'], ...small }), /DIFF TRUNCATED/)
+    for (const f of files) assert.match(d.diff, new RegExp(`^diff --git a/${f} `, 'm'))
+  })
+
+  test('planDiffShards packs balanced file-boundary shards and never drops a file', () => {
+    const fd = (file: string, kb: number) => ({
+      file,
+      diff: `diff --git a/${file} b/${file}\n${'+x\n'.repeat(Math.floor((kb * 1024 - 40) / 3))}`,
+      bytes: 0,
+    })
+    const input = [fd('src/a.ts', 30), fd('src/b.ts', 30), fd('src/c.ts', 30), fd('src/d.ts', 5), fd('src/e.ts', 5)].map((x) => ({
+      ...x,
+      bytes: Buffer.byteLength(x.diff),
+    }))
+    const shards = odr.planDiffShards(input)
+    assert.equal(shards.length, 3)
+    assert.deepEqual(shards.flatMap((s: { files: string[] }) => s.files).sort(), input.map((x) => x.file))
+    for (const s of shards) {
+      assert.ok(s.diffBytes <= odr.MAX_PROMPT_DIFF_BYTES, `${s.files} ${s.diffBytes}B`)
+      assert.deepEqual(s.truncatedFiles, [])
+      assert.equal(s.diff, input.filter((x) => s.files.includes(x.file)).map((x) => x.diff).join(''), 'whole files in original order')
+    }
+    const sizes = shards.map((s: { diffBytes: number }) => s.diffBytes)
+    assert.ok(Math.max(...sizes) - Math.min(...sizes) <= 6 * 1024, `balanced: ${sizes}`)
+    assert.deepEqual(odr.planDiffShards([]), [{ files: [], diff: '', truncatedFiles: [], diffBytes: 0, totalDiffBytes: 0 }])
+  })
+
+  test('only a single file whose own diff exceeds 48 KB becomes an excerpt in its own shard', (t) => {
+    const env = setup(t)
+    const head = env.commit({ 'src/a-small.ts': 'export const s = 1\n', 'src/b-huge.ts': bigFile('v', 4000), 'src/c-after.ts': 'export const c = 1\n' }, 'huge')
+    const files: string[] = odr.changedProdFiles(env.repo, env.base, head)
+    const shards = odr.collectDiffShards(env.repo, env.base, head, files)
+    assert.equal(shards.length, 2)
+    const huge = shards.find((s: { files: string[] }) => s.files.includes('src/b-huge.ts'))
+    const rest = shards.find((s: { files: string[] }) => !s.files.includes('src/b-huge.ts'))
+    assert.deepEqual(huge.files, ['src/b-huge.ts'])
+    assert.deepEqual(huge.truncatedFiles, ['src/b-huge.ts'])
+    assert.ok(huge.diffBytes <= odr.MAX_PROMPT_DIFF_BYTES && huge.totalDiffBytes > odr.MAX_PROMPT_DIFF_BYTES)
+    assert.match(huge.diff, /\n\[\.\.\. src\/b-huge\.ts: diff excerpt, \d+ bytes exceed the 49152-byte per-file cap \.\.\.\]\n$/)
+    assert.deepEqual(rest.files, ['src/a-small.ts', 'src/c-after.ts'], 'small files are never dropped behind a big one')
+    assert.deepEqual(rest.truncatedFiles, [])
+    const prompt: string = odr.buildPrompt({ base: env.base, head, allFiles: files, shardIndex: 2, shardCount: 2, ...huge })
+    assert.match(prompt, /DIFF EXCERPT: showing \d+ of \d+ bytes/)
+    assert.match(prompt, /REVIEW SHARD 2 of 2: this review covers ONLY the 1 file/)
+    assert.match(prompt, /Changed production files \(3\)/)
+  })
+
+  test('> 48 KB multi-file diff fans out shards in parallel and merges every finding into one verdict', (t) => {
+    const env = setup(t)
+    env.commit(
+      {
+        'src/a-p0.ts': bigFile('a', 1000),
+        'src/b-ok.ts': bigFile('b', 1000),
+        'src/c-p0.ts': bigFile('c', 1000),
+        'src/d-ok.ts': bigFile('d', 1000),
+      },
+      'wide',
+    )
+    const r = env.run('shard')
+    assert.equal(r.code, 1, r.stderr)
+    assert.equal(r.out.verdict, 'BLOCK')
+    assert.equal(r.out.reviewerVerdict, 'BLOCK')
+    assert.ok(r.out.shards >= 2, `shards=${r.out.shards}`)
+    assert.deepEqual(env.stubCalls().sort(), Array.from({ length: r.out.shards }, (_, i) => `shard ${i + 1}/${r.out.shards}`))
+    const key = (f: { severity: string; ruleId: string; file: string }) => `${f.severity} ${f.ruleId} ${f.file}`
+    assert.deepEqual(r.out.findings.map(key).sort(), ['P0 R1 src/a-p0.ts', 'P0 R1 src/c-p0.ts', 'P1 R7 src/shared.ts', 'P1 R8 src/b-ok.ts', 'P1 R8 src/d-ok.ts'])
+    assert.deepEqual(r.out.blocking.map(key).sort(), ['P0 R1 src/a-p0.ts', 'P0 R1 src/c-p0.ts'])
+    assert.deepEqual(
+      env
+        .queue()
+        .map((e: { type: string; file: string }) => `${e.type} ${e.file}`)
+        .sort(),
+      ['P1_FINDING src/b-ok.ts', 'P1_FINDING src/d-ok.ts', 'P1_FINDING src/shared.ts'],
+    )
+  })
+
+  test('a failed shard degrades only its files; surviving shard findings are kept and P0 still blocks', (t) => {
+    const env = setup(t)
+    env.commit({ 'src/a-ok.ts': bigFile('a', 1000), 'src/b-ok.ts': bigFile('b', 1000), 'src/c-ok.ts': bigFile('c', 1000) }, 'wide')
+    const r = env.run('shardfail')
+    assert.equal(r.code, 0, r.stderr)
+    assert.equal(r.out.shards, 3, '~25 KB files: no two fit one 48 KB shard')
+    assert.equal(r.out.verdict, 'DEGRADED_ASYNC')
+    assert.equal(r.out.reason, 'shard 2/3 (src/b-ok.ts): reviewer exit 4')
+    assert.deepEqual(r.out.findings.map((f: { file: string }) => f.file).sort(), ['src/a-ok.ts', 'src/c-ok.ts', 'src/shared.ts'])
+    const degraded = env.queue().filter((e: { type: string }) => e.type === 'DEGRADED_ASYNC')
+    assert.deepEqual(degraded.map((e: { files: string[] }) => e.files), [['src/b-ok.ts']])
+    const env2 = setup(t)
+    env2.commit({ 'src/a-p0.ts': bigFile('a', 1000), 'src/b-ok.ts': bigFile('b', 1000), 'src/c-ok.ts': bigFile('c', 1000) }, 'wide')
+    const r2 = env2.run('shardfail')
+    assert.equal(r2.code, 1, 'a confirmed P0 in a healthy shard blocks despite the failed shard')
+    assert.equal(r2.out.verdict, 'BLOCK')
+    assert.deepEqual(r2.out.blocking.map((f: { file: string }) => f.file), ['src/a-p0.ts'])
+    assert.deepEqual(
+      env2
+        .queue()
+        .filter((e: { type: string }) => e.type === 'DEGRADED_ASYNC')
+        .map((e: { files: string[] }) => e.files),
+      [['src/b-ok.ts']],
+    )
+  })
+
+  test('mergeShardFindings dedupes across shards and keeps the stronger severity', () => {
+    const f = (severity: string, ruleId: string, file: string, line: number | null, proof = 'p') => ({
+      severity,
+      ruleId,
+      file,
+      line,
+      proof,
+    })
+    const merged = odr.mergeShardFindings([
+      [f('P1', 'R7', 'src/a.ts', 3), f('P0', 'R1', 'src/b.ts', null, 'orphan x')],
+      [f('P0', 'R7', 'src/a.ts', 3), f('P0', 'R1', 'src/b.ts', null, 'orphan y'), f('P0', 'R1', 'src/b.ts', null, 'orphan x')],
+    ])
+    assert.deepEqual(merged, [f('P0', 'R7', 'src/a.ts', 3), f('P0', 'R1', 'src/b.ts', null, 'orphan x'), f('P0', 'R1', 'src/b.ts', null, 'orphan y')])
   })
 })
 

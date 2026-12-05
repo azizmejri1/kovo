@@ -7,9 +7,12 @@
  * wall-clock. Never deadlocks: a timeout, crash, model downgrade, or malformed output degrades to
  * `DEGRADED_ASYNC` (exit 0) and is logged to the review queue for Tier 2 async post-merge review.
  *
- * Speed: the prompt carries a compact `git diff --stat` plus a bounded `-U2` production diff (<= 28 KB, explicit
- * truncation notice), the reviewer verifies ONLY newly introduced exports/options/fields, and `claude` runs with
- * `--max-turns 4` so even 20-file batches answer well inside the timeout.
+ * Speed + exhaustiveness: each prompt carries a compact `git diff --stat` plus a `-U2` production diff shard
+ * (<= 48 KB). Diffs that fit run as ONE shard (zero extra overhead); larger diffs are split on file boundaries into
+ * balanced <= 48 KB shards reviewed IN PARALLEL (up to MAX_PARALLEL_SHARDS at once, all inside the single
+ * `--timeout-sec` deadline) and every shard's findings are merged + deduplicated into ONE verdict, so no changed
+ * production file is ever silently dropped. Only a single file whose own diff exceeds 48 KB is shown as an excerpt
+ * (explicit notice). The reviewer verifies ONLY newly introduced exports/options/fields with `--max-turns 4`.
  *
  * Review queue (shared with scripts/wave-post-review.mjs): `{ version: 1, entries: [...], waves: [...] }`. Both
  * tools read, normalize, and preserve BOTH arrays through updateReviewQueue (lock + atomic rename + bounded
@@ -18,7 +21,8 @@
  * Usage: node scripts/opus-diff-review.mjs --base <sha> [--head HEAD] [--cwd <dir>] [--timeout-sec 120]
  *          [--queue-file <path>] [--json]
  * Env:   KOVO_OPUS_REVIEW_CMD     hermetic stub run via `bash -c` instead of `claude` (gets
- *                                KOVO_REVIEW_PROMPT_FILE / KOVO_REVIEW_BASE / KOVO_REVIEW_HEAD)
+ *                                KOVO_REVIEW_PROMPT_FILE / KOVO_REVIEW_BASE / KOVO_REVIEW_HEAD /
+ *                                KOVO_REVIEW_SHARD=<i>/<n>), once per shard
  *        KOVO_REVIEW_QUEUE_FILE   audit queue (default ~/.config/kovo/review-queue.json)
  * Exit:  0 PASS / DEGRADED_ASYNC / skipped, 1 BLOCK (un-overridden P0), 2 usage error.
  */
@@ -41,8 +45,13 @@ export const ADVISORY_RULES = Object.freeze(['R8'])
 export const QUEUE_MAX_ENTRIES = 500
 export const QUEUE_MAX_WAVES = 200
 export const QUEUE_VERSION = 1
-/** Inline production-diff ceiling in the prompt; overflow is cut at a line boundary with an explicit notice. */
-export const MAX_PROMPT_DIFF_BYTES = 28 * 1024
+/**
+ * Inline production-diff ceiling per review shard. Larger diffs are sharded on file boundaries; only a single file
+ * whose own diff exceeds it is cut at a line boundary into an excerpt with an explicit notice.
+ */
+export const MAX_PROMPT_DIFF_BYTES = 48 * 1024
+/** Review shards run concurrently (each is one `claude --print` session); extra shards queue behind them. */
+export const MAX_PARALLEL_SHARDS = 4
 /** Unified-diff context lines for the inline production diff. */
 export const PROMPT_DIFF_CONTEXT_LINES = 2
 /** `git diff --stat` ceiling in the prompt. */
@@ -104,8 +113,21 @@ export function parseOverrides(cwd, base, head = 'HEAD') {
   return { overrides, rejected }
 }
 
-export function buildPrompt({ base, head, files, diff, diffStat = '', truncatedFiles = [], diffBytes = Buffer.byteLength(diff), totalDiffBytes = diffBytes }) {
+export function buildPrompt({
+  base,
+  head,
+  files,
+  diff,
+  diffStat = '',
+  truncatedFiles = [],
+  diffBytes = Buffer.byteLength(diff),
+  totalDiffBytes = diffBytes,
+  allFiles = files,
+  shardIndex = 1,
+  shardCount = 1,
+}) {
   const truncated = truncatedFiles.length > 0
+  const sharded = shardCount > 1
   return `You are the Kovo pre-merge Architecture & Seam Gate (defensive security scanner codebase).
 Review ONLY the production diff below (${base}..${head}). Report real architecture/seam defects; ZERO style
 nitpicks, naming opinions, or speculative concerns. Never quote raw probe/exploit strings in proofs; refer to
@@ -116,6 +138,11 @@ SPEED CONTRACT (hard limit: ${REVIEWER_MAX_TURNS} turns, then you are cut off an
 - Verify ONLY symbols NEWLY introduced by this diff (exports, tools, options, return fields): at most one or two
   targeted Grep calls for their callers in src/ and worker/. Do not wander into unrelated files or modules.
 - Then emit your JSON verdict IMMEDIATELY. A candidate you could not confirm within budget is NOT reported.
+
+EXHAUSTIVE CONTRACT (one pass, no follow-up rounds):
+- Check EVERY rule R1-R8 against EVERY file in the diff below, file by file. Do not stop after the first one or
+  two findings: report EVERY P0 violation in EVERY file shown, each as its own finding.
+- A missed violation costs a full extra merge round; a complete list in this single reply is the goal.
 
 Rules (report a finding only when the rule is clearly violated AND not covered by its allowlist):
 R1 (P0) Hollow wiring & orphan exports: a new export/tool/option/return field with no live production caller in
@@ -144,14 +171,19 @@ Reply with STRICT JSON ONLY (no prose, no markdown fences), exactly this shape:
 {"verdict":"PASS"|"BLOCK","findings":[{"severity":"P0"|"P1","ruleId":"R1".."R8","file":"repo/relative/path","line":123,"edge":"optional caller->callee edge","proof":"concise proof"}]}
 Use "verdict":"PASS" with "findings":[] when nothing qualifies.
 
-Changed production files (${files.length}):
+Changed production files (${allFiles.length}):
+${allFiles.map((f) => `- ${f}`).join('\n')}
+${sharded ? `
+REVIEW SHARD ${shardIndex} of ${shardCount}: this review covers ONLY the ${files.length} file(s) below; the other
+shards review the remaining files in parallel. Report findings for these files only, exhaustively:
 ${files.map((f) => `- ${f}`).join('\n')}
-
+` : ''}
 Diff stat (whole range):
 ${diffStat.trim() || '(empty)'}
 ${truncated ? `
-DIFF TRUNCATED: showing ${diffBytes} of ${totalDiffBytes} bytes (cap ${MAX_PROMPT_DIFF_BYTES}). These files are partially
-shown or omitted; Grep them ONLY for the newly introduced symbols named in the stat/diff, never Read them whole:
+DIFF EXCERPT: showing ${diffBytes} of ${totalDiffBytes} bytes (per-file cap ${MAX_PROMPT_DIFF_BYTES}). The diff of each file below
+alone exceeds the cap and is shown as a leading excerpt; Grep them ONLY for the newly introduced symbols named
+in the stat/diff, never Read them whole:
 ${truncatedFiles.map((f) => `- ${f}`).join('\n')}
 ` : ''}
 Production diff (-U${PROMPT_DIFF_CONTEXT_LINES}):
@@ -174,28 +206,59 @@ export function collectDiffStat(cwd, base, head) {
   return `${cutAtLine(stat, MAX_PROMPT_DIFF_STAT_BYTES)}[diff stat truncated at ${MAX_PROMPT_DIFF_STAT_BYTES} bytes]\n`
 }
 
+/** Per-file `-U2` production diffs (whole, unbounded) in `files` order: `[{ file, diff, bytes }]`. */
+export function collectFileDiffs(cwd, base, head, files) {
+  return files.map((file) => {
+    const diff = git(cwd, ['diff', '--no-color', '--no-renames', `-U${PROMPT_DIFF_CONTEXT_LINES}`, base, head, '--', file])
+    return { file, diff, bytes: Buffer.byteLength(diff) }
+  })
+}
+
 /**
- * Per-file `-U2` production diff bounded by MAX_PROMPT_DIFF_BYTES. Files are included whole while they fit; the
- * first overflowing file is cut at a line boundary into the remaining budget, and every partially shown or
- * omitted file is returned in `truncatedFiles` (rendered as an explicit truncation notice in the prompt).
+ * Split per-file diffs into balanced review shards of <= `maxBytes` each, never splitting or dropping a file.
+ * A diff that fits in `maxBytes` is ONE shard. Otherwise files are packed largest-first into the least-loaded
+ * shard that still fits (starting from ceil(total / maxBytes) shards, opening another only when none fits), and
+ * each shard lists its files in the original order. A single file whose own diff exceeds `maxBytes` is cut at a
+ * line boundary into an excerpt with an explicit marker and reported in that shard's `truncatedFiles`.
+ * Returns `[{ files, diff, truncatedFiles, diffBytes, totalDiffBytes }]` (empty input -> one empty shard).
  */
-export function collectDiff(cwd, base, head, files, maxBytes = MAX_PROMPT_DIFF_BYTES) {
-  const parts = []
-  const truncatedFiles = []
-  let bytes = 0
-  let totalDiffBytes = 0
-  for (const f of files) {
-    const d = git(cwd, ['diff', '--no-color', '--no-renames', `-U${PROMPT_DIFF_CONTEXT_LINES}`, base, head, '--', f])
-    const len = Buffer.byteLength(d)
-    totalDiffBytes += len
-    if (!truncatedFiles.length && bytes + len <= maxBytes) { parts.push(d); bytes += len; continue }
-    truncatedFiles.push(f)
-    const marker = `[... ${f}: diff truncated ...]\n`
-    const partial = cutAtLine(d, maxBytes - bytes - Buffer.byteLength(marker))
-    if (partial) parts.push(`${partial}${marker}`)
-    bytes = maxBytes
+export function planDiffShards(fileDiffs, maxBytes = MAX_PROMPT_DIFF_BYTES) {
+  const items = fileDiffs.map(({ file, diff, bytes = Buffer.byteLength(diff) }, order) => {
+    if (bytes <= maxBytes) return { file, order, text: diff, bytes, truncated: false }
+    const marker = `[... ${file}: diff excerpt, ${bytes} bytes exceed the ${maxBytes}-byte per-file cap ...]\n`
+    const text = `${cutAtLine(diff, maxBytes - Buffer.byteLength(marker))}${marker}`
+    return { file, order, text, bytes, truncated: true }
+  })
+  const cost = (it) => Buffer.byteLength(it.text)
+  const total = items.reduce((n, it) => n + cost(it), 0)
+  const bins = Array.from({ length: Math.max(1, Math.ceil(total / maxBytes)) }, () => ({ items: [], bytes: 0 }))
+  for (const it of [...items].sort((a, b) => cost(b) - cost(a) || a.order - b.order)) {
+    let best = null
+    for (const bin of bins) if (bin.bytes + cost(it) <= maxBytes && (!best || bin.bytes < best.bytes)) best = bin
+    if (!best) bins.push((best = { items: [], bytes: 0 }))
+    best.items.push(it)
+    best.bytes += cost(it)
   }
-  return { diff: parts.join(''), truncatedFiles, diffBytes: Buffer.byteLength(parts.join('')), totalDiffBytes }
+  const shards = bins
+    .filter((bin) => bin.items.length)
+    .map((bin) => bin.items.sort((a, b) => a.order - b.order))
+    .sort((a, b) => a[0].order - b[0].order)
+    .map((its) => {
+      const diff = its.map((it) => it.text).join('')
+      return {
+        files: its.map((it) => it.file),
+        diff,
+        truncatedFiles: its.filter((it) => it.truncated).map((it) => it.file),
+        diffBytes: Buffer.byteLength(diff),
+        totalDiffBytes: its.reduce((n, it) => n + it.bytes, 0),
+      }
+    })
+  return shards.length ? shards : [{ files: [], diff: '', truncatedFiles: [], diffBytes: 0, totalDiffBytes: 0 }]
+}
+
+/** `collectFileDiffs` + `planDiffShards`: the review shards for `files` over base..head. */
+export function collectDiffShards(cwd, base, head, files, maxBytes = MAX_PROMPT_DIFF_BYTES) {
+  return planDiffShards(collectFileDiffs(cwd, base, head, files), maxBytes)
 }
 
 function extractJson(text) {
@@ -235,6 +298,40 @@ export function parseReviewOutput(stdout, { cwd = '', expectedModel = REVIEW_MOD
     return out
   })
   return { reviewerVerdict: obj.verdict, findings }
+}
+
+/**
+ * Merge findings from every review shard into one list. A finding repeated by another shard (same rule + file +
+ * line, or same proof when no line) collapses into its first occurrence, upgraded to P0 when any copy is P0;
+ * findings within one shard are kept verbatim. First-seen order is preserved.
+ */
+export function mergeShardFindings(findingLists) {
+  const out = []
+  const seen = new Map()
+  findingLists.forEach((list, shard) => {
+    for (const f of list) {
+      const key = [f.ruleId, f.file, f.line ?? `proof:${f.proof}`].join('\0')
+      const prev = seen.get(key)
+      if (!prev || prev.shard === shard) { seen.set(key, { shard, index: out.length }); out.push(f); continue }
+      if (f.severity === 'P0' && out[prev.index].severity !== 'P0') out[prev.index] = f
+    }
+  })
+  return out
+}
+
+/** Run `fn(item, index)` over `items` with at most `limit` in flight; results keep input order. */
+async function mapWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length)
+  let next = 0
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next
+      next += 1
+      results[i] = await fn(items[i], i)
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
+  return results
 }
 
 /** Downgrade overridden rule findings; BLOCK iff an un-overridden P0 remains. */
@@ -329,9 +426,16 @@ export function claudeReviewArgs() {
 }
 
 /** Run the reviewer (claude or the KOVO_OPUS_REVIEW_CMD stub) with a hard timeout that kills the process group. */
-export function runReviewer({ cwd, prompt, promptFile, base, head, timeoutSec, env = process.env }) {
+export function runReviewer({ cwd, prompt, promptFile, base, head, timeoutSec, env = process.env, shard = '1/1' }) {
   const stub = env.KOVO_OPUS_REVIEW_CMD || ''
-  const childEnv = { ...env, ...CLAUDE_KILL_SWITCH_ENV, KOVO_REVIEW_PROMPT_FILE: promptFile, KOVO_REVIEW_BASE: base, KOVO_REVIEW_HEAD: head }
+  const childEnv = {
+    ...env,
+    ...CLAUDE_KILL_SWITCH_ENV,
+    KOVO_REVIEW_PROMPT_FILE: promptFile,
+    KOVO_REVIEW_BASE: base,
+    KOVO_REVIEW_HEAD: head,
+    KOVO_REVIEW_SHARD: shard,
+  }
   const [cmd, args] = stub
     ? ['bash', ['-c', stub]]
     : ['claude', claudeReviewArgs()]
@@ -370,24 +474,65 @@ export async function runReview({ base, head = 'HEAD', cwd = process.cwd(), time
   for (const r of rejected) process.stderr.write(`opus-diff-review: ignoring Review-override ${r.ruleId} on ${r.commit.slice(0, 8)} (reason must be concrete, >= ${MIN_OVERRIDE_REASON_CHARS} chars)\n`)
   const tmp = mkdtempSync(join(tmpdir(), 'kovo-opus-review-'))
   try {
-    const promptFile = join(tmp, 'prompt.md')
-    const prompt = buildPrompt({ base: baseSha, head: headSha, files, diffStat: collectDiffStat(cwd, baseSha, headSha), ...collectDiff(cwd, baseSha, headSha, files) })
-    writeFileSync(promptFile, prompt, { mode: 0o600 })
-    const rr = await runReviewer({ cwd, prompt, promptFile, base: baseSha, head: headSha, timeoutSec, env })
-    let parsed = null
-    let reason = rr.ok ? '' : rr.reason
-    if (rr.ok) { try { parsed = parseReviewOutput(rr.stdout, { cwd }) } catch (err) { reason = `malformed reviewer output: ${err.message}` } }
-    if (!parsed) {
-      appendQueue(queueFile, [{ type: 'DEGRADED_ASYNC', base: baseSha, head: headSha, reason, files, ts }])
-      return done({ verdict: 'DEGRADED_ASYNC', reason, findings: [], overrides })
+    const diffStat = collectDiffStat(cwd, baseSha, headSha)
+    const shards = collectDiffShards(cwd, baseSha, headSha, files)
+    // One wall-clock ceiling for the whole review: shards queued behind MAX_PARALLEL_SHARDS get the time left.
+    const deadline = Date.now() + timeoutSec * 1000
+    const results = await mapWithConcurrency(shards, MAX_PARALLEL_SHARDS, async (shard, i) => {
+      const label = `${i + 1}/${shards.length}`
+      const remainingSec = (deadline - Date.now()) / 1000
+      if (remainingSec <= 0) return { shard, label, parsed: null, reason: `timeout after ${timeoutSec}s (shard not started)` }
+      const promptFile = join(tmp, `prompt-${i + 1}.md`)
+      const prompt = buildPrompt({
+        base: baseSha,
+        head: headSha,
+        allFiles: files,
+        diffStat,
+        shardIndex: i + 1,
+        shardCount: shards.length,
+        ...shard,
+      })
+      writeFileSync(promptFile, prompt, { mode: 0o600 })
+      const rr = await runReviewer({ cwd, prompt, promptFile, base: baseSha, head: headSha, timeoutSec: remainingSec, env, shard: label })
+      if (!rr.ok) return { shard, label, parsed: null, reason: rr.reason }
+      try {
+        return { shard, label, parsed: parseReviewOutput(rr.stdout, { cwd }), reason: '' }
+      } catch (err) {
+        return { shard, label, parsed: null, reason: `malformed reviewer output: ${err.message}` }
+      }
+    })
+    const ok = results.filter((r) => r.parsed)
+    const failed = results.filter((r) => !r.parsed)
+    const reason =
+      shards.length === 1
+        ? failed.map((r) => r.reason).join('')
+        : failed.map((r) => `shard ${r.label} (${r.shard.files.join(', ')}): ${r.reason}`).join('; ')
+    const degradedEntries = failed.length
+      ? [{ type: 'DEGRADED_ASYNC', base: baseSha, head: headSha, reason, files: failed.flatMap((r) => r.shard.files), ts }]
+      : []
+    if (!ok.length) {
+      appendQueue(queueFile, degradedEntries)
+      return done({ verdict: 'DEGRADED_ASYNC', reason, findings: [], overrides, shards: shards.length })
     }
-    const applied = applyOverrides(parsed.findings, overrides)
+    const applied = applyOverrides(mergeShardFindings(ok.map((r) => r.parsed.findings)), overrides)
     const usedOverrides = overrides.filter((o) => applied.findings.some((f) => f.overridden && f.ruleId === o.ruleId))
     appendQueue(queueFile, [
+      ...degradedEntries,
       ...applied.findings.filter((f) => f.severity === 'P1' && !f.overridden).map((f) => ({ type: 'P1_FINDING', base: baseSha, head: headSha, ...f, ts })),
       ...applied.findings.filter((f) => f.overridden).map((f) => ({ type: 'OVERRIDE', base: baseSha, head: headSha, ...f, ts })),
     ])
-    return done({ verdict: applied.verdict, reviewerVerdict: parsed.reviewerVerdict, findings: applied.findings, blocking: applied.blocking, overrides: usedOverrides })
+    const reviewerVerdict = ok.some((r) => r.parsed.reviewerVerdict === 'BLOCK') ? 'BLOCK' : 'PASS'
+    // A partially failed review still BLOCKs on a confirmed P0; otherwise the unreviewed shards degrade it.
+    const verdict = failed.length && applied.verdict !== 'BLOCK' ? 'DEGRADED_ASYNC' : applied.verdict
+    return done({
+      verdict,
+      ...(failed.length ? { reason } : {}),
+      reviewerVerdict,
+      findings: applied.findings,
+      blocking: applied.blocking,
+      overrides: usedOverrides,
+      shards: shards.length,
+    })
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }
@@ -415,7 +560,10 @@ export function parseArgs(argv) {
 }
 
 export function formatText(r) {
-  const head = `opus-diff-review: ${r.verdict}${r.skipped ? ` (skipped: ${r.reason})` : r.reason ? ` (${r.reason})` : ''} ${r.base.slice(0, 8)}..${r.head.slice(0, 8)} files=${r.files.length} in ${(r.elapsedMs / 1000).toFixed(1)}s`
+  const status = `${r.verdict}${r.skipped ? ` (skipped: ${r.reason})` : r.reason ? ` (${r.reason})` : ''}`
+  const range = `${r.base.slice(0, 8)}..${r.head.slice(0, 8)}`
+  const shardNote = r.shards > 1 ? ` shards=${r.shards}` : ''
+  const head = `opus-diff-review: ${status} ${range} files=${r.files.length}${shardNote} in ${(r.elapsedMs / 1000).toFixed(1)}s`
   const lines = r.findings.map((f) => `  ${f.overridden ? 'OVERRIDDEN ' : ''}${f.severity} ${f.ruleId} ${f.file}${f.line ? `:${f.line}` : ''} — ${f.proof}`)
   return `${[head, ...lines].join('\n')}\n`
 }

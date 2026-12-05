@@ -5,7 +5,14 @@
  * Implementations live in:
  * - `./github-auth.ts`: OAuth Device Flow, PAT/App vault credentials, appSlug/installUrl, `/user/installations` & repo listing
  * - `./github-repo-sync.ts`: shallow git clone, file classification, manifest/lockfile parsers, commit-diff mining
+ *
+ * Loading this barrel also registers the synced-repository reader port the runtime lab-repo resolver
+ * (`worker-session-reader.ts` `resolvePrimaryLabRepoDir`) uses, so runtime never imports remediation.
  */
+import { registerMountedRepoReader } from '../core/ports/storage-boundary-ports.ts'
+import { listMountedRepos, projectReposDir } from './github-repo-sync.ts'
+
+registerMountedRepoReader({ listMountedRepos, projectReposDir })
 
 export {
   DEFAULT_GITHUB_API_BASE_URL,

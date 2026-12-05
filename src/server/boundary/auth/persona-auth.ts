@@ -22,8 +22,6 @@ import type { ScopeEvaluator } from '../../core/scope/spi.ts'
 import { normalizeScopeOrigin } from '../../core/scope/policy.ts'
 import type { ScopePolicy } from '../../core/scope/policy.ts'
 import type { BoundaryStore as Store } from '../../core/ports/boundary-storage.ts'
-import { and, desc, eq, inArray, notInArray } from 'drizzle-orm'
-import { brokerExchanges, projectAssets, runs } from '../../storage/schema.ts'
 import { buildImportedBundle, isOriginInScope, storageStateCookieToRecord } from './persona-auth-cookies.ts'
 import { decodeJwtPayloadObject, isJwtTokenCharCode } from './persona-auth-tokens.ts'
 import { clerkLoginStrategy, oidcLoginStrategy } from './persona-auth-login.ts'
@@ -619,37 +617,9 @@ export class PersonaAuthManager extends PersonaAuthManagerBase {
     }
 
     const project = storage.project(projectId)
-    const terminalRunStatuses = ['complete', 'stopped', 'failed'] as const
-
-    let scopedRunId: string | null = null
-    if (explicitRunId) {
-      const match = storage.db
-        .select({ id: runs.id })
-        .from(runs)
-        .where(and(
-          eq(runs.id, explicitRunId),
-          eq(runs.projectId, project.id),
-          eq(runs.workspaceId, storage.workspace.id),
-        ))
-        .limit(1)
-        .get()
-      if (match) scopedRunId = match.id
-    }
-
-    const activeRunRows = storage.db
-      .select({ id: runs.id })
-      .from(runs)
-      .where(and(
-        eq(runs.projectId, project.id),
-        eq(runs.workspaceId, storage.workspace.id),
-        notInArray(runs.status, [...terminalRunStatuses]),
-      ))
-      .orderBy(desc(runs.createdAt))
-      .all()
-
-    if (!scopedRunId && activeRunRows.length > 0) {
-      scopedRunId = activeRunRows[0]!.id
-    }
+    let scopedRunId = explicitRunId ? storage.boundaryRows.projectRunId(project.id, explicitRunId) : null
+    const activeRunIds = storage.boundaryRows.nonTerminalProjectRunIds(project.id)
+    if (!scopedRunId && activeRunIds.length > 0) scopedRunId = activeRunIds[0]!
 
     const collectProjectTargetOrigins = (): string[] => {
       const targetOriginSet = new Set<string>()
@@ -660,12 +630,7 @@ export class PersonaAuthManager extends PersonaAuthManagerBase {
       }
       for (const seed of project.seeds ?? []) addTarget(seed)
       for (const def of project.defaultScope ?? []) addTarget(def)
-      const assets = storage.db
-        .select({ origin: projectAssets.origin, thirdParty: projectAssets.thirdParty })
-        .from(projectAssets)
-        .where(eq(projectAssets.projectId, project.id))
-        .all()
-      for (const asset of assets) {
+      for (const asset of storage.boundaryRows.projectAssetOrigins(project.id)) {
         if (!asset.thirdParty) addTarget(asset.origin)
       }
       for (const allowed of persona.originAllowlist) addTarget(allowed)
@@ -687,26 +652,8 @@ export class PersonaAuthManager extends PersonaAuthManagerBase {
       }
     }
 
-    const runIdsForWrites = scopedRunId
-      ? [scopedRunId]
-      : activeRunRows.map(r => r.id)
     // C7-B: origin-scoped, 2xx/3xx-only write set (see collectRunModifiedPaths).
-    const writeRows = runIdsForWrites.length === 0 ? [] : storage.db
-      .select({
-        origin: brokerExchanges.origin,
-        method: brokerExchanges.method,
-        pathAndQuery: brokerExchanges.pathAndQuery,
-        status: brokerExchanges.status,
-        mediaType: brokerExchanges.mediaType,
-        reqHeaders: brokerExchanges.reqHeaders,
-      })
-      .from(brokerExchanges)
-      .where(and(
-        inArray(brokerExchanges.runId, runIdsForWrites),
-        notInArray(brokerExchanges.method, ['GET', 'HEAD', 'OPTIONS', 'TRACE', 'get', 'head', 'options', 'trace']),
-      ))
-      .all()
-
+    const writeRows = storage.boundaryRows.runWriteExchanges(scopedRunId ? [scopedRunId] : activeRunIds)
     return { scopePolicy, modifiedPaths: collectRunModifiedPaths(writeRows) }
   }
 

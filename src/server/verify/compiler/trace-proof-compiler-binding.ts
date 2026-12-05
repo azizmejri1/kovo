@@ -1,8 +1,17 @@
 /**
  * Trace-proof compiler binding: seals, variables, fresh IDs, compiled edges, and the per-step template
  * binding pass (`bindStepPlan`).
- * Split verbatim out of `src/server/trace-proof-compiler.ts` (the public facade).
+ * Split verbatim out of `src/server/trace-proof-compiler.ts` (the public facade). Non-REST entity slots
+ * nested inside structured carriers (tRPC `?input=` / GraphQL GET queries, GraphQL inline args,
+ * multipart and raw GraphQL bodies) resolve through `resolveEntitySlots` + `compileVariant`.
  */
+import { resolveEntitySlots } from '../../protocol/entity-slot.ts'
+import {
+  compileVariant,
+  decodeTemplate,
+  type WireOperationInput,
+} from '../../protocol/request-compiler.ts'
+import type { SlotNode } from '../../protocol/slot-codec.ts'
 import { isCreateShapedExchange } from '../script/trace-proof-unique-fresh.ts'
 import {
   EMAIL_VAL_RE,
@@ -253,6 +262,326 @@ function bindUniqueFreshValue(
   plan.boundVars.add(uf.varName)
   return encode ? `encodeURIComponent(${uf.varName})` : uf.varName
 }
+function makeStepLookups(
+  st: BindingState,
+  toStepIdx: number,
+  maxProdIdx: number,
+  skipCollectionFresh: boolean,
+) {
+  const lookup = (val: string, allowShort = false): ExtractedSource | undefined => {
+    const t = val.trim(),
+      h = st.valueIndex.get(t) ?? (allowShort ? st.shortValueIndex.get(t) : undefined)
+    return h && h.stepIdx < maxProdIdx ? h : undefined
+  }
+  const lookupFresh = (val: string): ExtractedSource | undefined => {
+    const h = st.freshIdIndex.get(val.trim())
+    return h && h.stepIdx < maxProdIdx ? h : undefined
+  }
+  const lookupCollFresh = (val: string): CollectionFreshIdPlan | undefined => {
+    if (skipCollectionFresh) return undefined
+    const h = st.collectionFreshByOrigId.get(val.trim())
+    return h && h.afterStepIdx < toStepIdx && toStepIdx >= h.firstConsumerStepIdx ? h : undefined
+  }
+  const resolvable = (val: string): boolean =>
+    Boolean(lookupFresh(val) ?? lookupCollFresh(val) ?? lookup(val, true))
+  return { lookup, lookupFresh, lookupCollFresh, resolvable }
+}
+type StepLookups = ReturnType<typeof makeStepLookups>
+type TemplatePart = { lit?: string; expr?: string }
+
+/** Escaping context of an envelope slot: URI-encoded JSON/GraphQL string, JSON/GraphQL string, raw. */
+type EnvelopeSlotCtx = 'uri' | 'json' | 'raw'
+interface EnvelopeSlotPick {
+  readonly sentinel: string
+  readonly value: string
+  readonly slotPath: string
+  readonly ctx: EnvelopeSlotCtx
+}
+const ENVELOPE_SENTINEL_PREFIX = 'kovoenvslot'
+/** Per-context [literal escaper, generated-expression wrapper]. */
+const ENVELOPE_ESCAPE: Record<EnvelopeSlotCtx, [(s: string) => string, (e: string) => string]> = {
+  raw: [s => s, e => `String(${e})`],
+  json: [s => JSON.stringify(s).slice(1, -1), e => `JSON.stringify(String(${e})).slice(1, -1)`],
+  uri: [
+    s => encodeURIComponent(JSON.stringify(s).slice(1, -1)),
+    e => `encodeURIComponent(JSON.stringify(String(${e})).slice(1, -1))`,
+  ],
+}
+
+/**
+ * Compile `op` through the `RequestCompiler` with every string `EntitySlot` at `location` whose
+ * recorded value resolves to an earlier step replaced by a unique sentinel (Invariant I1 enforced;
+ * protocol-control nodes are never candidates). `null` when nothing resolves or the compile fails.
+ */
+function compileEnvelopeSentinels(
+  op: WireOperationInput,
+  location: 'query' | 'body',
+  resolvable: (value: string) => boolean,
+  inlineArgsOnly = false,
+): {
+  readonly request: { path: string; body?: string }
+  readonly picks: EnvelopeSlotPick[]
+} | null {
+  const tpl = decodeTemplate(op)
+  const isCandidate = (n: SlotNode | undefined): n is SlotNode & { value: string } =>
+    n?.location === location &&
+    typeof n.value === 'string' &&
+    (!inlineArgsOnly || n.meta?.graphqlInlineArg === true)
+  const ledgerValues = tpl.tree.leaves.flatMap(l =>
+    isCandidate(l) && resolvable(l.value) ? [l.value] : [],
+  )
+  if (ledgerValues.length === 0) return null
+  const picks = resolveEntitySlots(tpl.tree, { ledgerValues })
+    .filter(s => s.source === 'ledger_value_match' && isCandidate(tpl.tree.nodes.get(s.slotPath)))
+    .map((s, i): EnvelopeSlotPick => {
+      const inline = tpl.tree.nodes.get(s.slotPath)?.meta?.graphqlInlineArg === true
+      const ctx: EnvelopeSlotCtx =
+        location === 'query' ? 'uri' : inline || tpl.format === 'graphql-raw' ? 'json' : 'raw'
+      return {
+        sentinel: `${ENVELOPE_SENTINEL_PREFIX}${i}z`,
+        value: s.value,
+        slotPath: s.slotPath,
+        ctx,
+      }
+    })
+  if (picks.length === 0) return null
+  const r = compileVariant(
+    tpl,
+    picks.map(p => ({ slotPath: p.slotPath, value: p.sentinel })),
+  )
+  return r.ok ? { request: r.request, picks } : null
+}
+
+/**
+ * Split sentinel-compiled `text` into template parts, binding each pick through `exprOf` in its
+ * escaping context. `null` when no pick bound (callers keep their literal REST rendering).
+ */
+function envelopeTemplateParts(
+  text: string,
+  picks: readonly EnvelopeSlotPick[],
+  exprOf: (pick: EnvelopeSlotPick) => string | undefined,
+): TemplatePart[] | null {
+  let parts: TemplatePart[] = [{ lit: text }]
+  let bound = false
+  for (const p of picks) {
+    const e = exprOf(p)
+    const [lit, wrap] = ENVELOPE_ESCAPE[p.ctx]
+    const sub: TemplatePart = e === undefined ? { lit: lit(p.value) } : { expr: wrap(e) }
+    if (e !== undefined) bound = true
+    parts = parts.flatMap(part =>
+      part.lit === undefined
+        ? [part]
+        : part.lit
+            .split(p.sentinel)
+            .flatMap((seg, i) => (i === 0 ? [{ lit: seg }] : [sub, { lit: seg }])),
+    )
+  }
+  return bound ? parts : null
+}
+
+const concatExpr = (parts: readonly TemplatePart[]): string =>
+  parts.map(p => p.expr ?? JSON.stringify(p.lit ?? '')).join(' + ')
+
+function bindResolvedValue(
+  st: BindingState,
+  plan: StepPlan,
+  lk: StepLookups,
+  value: string,
+  toStepIdx: number,
+  target: string,
+): string | undefined {
+  const fresh = lk.lookupFresh(value)
+  if (fresh) return bindFreshIdValue(st, plan, fresh, toStepIdx, target, false)
+  const collFresh = lk.lookupCollFresh(value)
+  if (collFresh) return bindCollectionFreshIdValue(st, plan, collFresh, toStepIdx, target, false)
+  const src = lk.lookup(value, true)
+  return src ? bindLeafValue(st, plan, src, toStepIdx, target, false) : undefined
+}
+
+/** Bind entity slots nested in one structured query value (tRPC `?input=`, GraphQL GET). */
+function bindStructuredQueryValue(
+  st: BindingState,
+  plan: StepPlan,
+  lk: StepLookups,
+  toStepIdx: number,
+  rawPath: string,
+  k: string,
+  v: string,
+): string | undefined {
+  const first = v.trimStart()[0]
+  if (first !== '{' && first !== '[' && !v.includes('(')) return undefined
+  const encK = encodeURIComponent(k)
+  const env = compileEnvelopeSentinels(
+    { method: plan.exchange.method, path: `${rawPath}?${encK}=${encodeURIComponent(v)}` },
+    'query',
+    lk.resolvable,
+  )
+  const path = env?.request.path ?? ''
+  const q = path.slice(path.indexOf('?') + 1)
+  const entry = q.split('&').find(e => e.startsWith(`${encK}=`))
+  if (!env || entry === undefined) return undefined
+  const parts = envelopeTemplateParts(entry.slice(encK.length + 1), env.picks, p =>
+    bindResolvedValue(st, plan, lk, p.value, toStepIdx, `query:${k}:${p.slotPath}`),
+  )
+  return parts ? concatExpr(parts) : undefined
+}
+
+/** Bind a non-JSON, non-form request body (multipart, raw GraphQL) through its `SlotTree`. */
+function bindEnvelopeTextBody(
+  st: BindingState,
+  plan: StepPlan,
+  lk: StepLookups,
+  toStepIdx: number,
+  rawPq: string,
+): string | undefined {
+  const ex = plan.exchange
+  const env = compileEnvelopeSentinels(
+    {
+      method: ex.method,
+      path: rawPq,
+      ...(ex.requestHeaders ? { headers: ex.requestHeaders } : {}),
+      body: ex.requestBody ?? '',
+    },
+    'body',
+    lk.resolvable,
+  )
+  if (env?.request.body === undefined) return undefined
+  const parts = envelopeTemplateParts(env.request.body, env.picks, p =>
+    bindResolvedValue(st, plan, lk, p.value, toStepIdx, `body:${p.slotPath}`),
+  )
+  // JSON-escaped concatenation: template literals would normalize multipart CRLF framing to LF.
+  return parts ? concatExpr(parts) : undefined
+}
+
+/** GraphQL JSON bodies: inline-argument entity slots inside the `query` document string. */
+function bindGraphqlInlineQuery(
+  st: BindingState,
+  plan: StepPlan,
+  lk: StepLookups,
+  toStepIdx: number,
+  rawPq: string,
+  bodyJson: unknown,
+): (() => string | undefined) | undefined {
+  if (typeof (bodyJson as { query?: unknown } | null)?.query !== 'string') return undefined
+  const env = compileEnvelopeSentinels(
+    { method: plan.exchange.method, path: rawPq, body: bodyJson },
+    'body',
+    lk.resolvable,
+    true,
+  )
+  const doc = env?.request.body
+    ? (tryParseJson(env.request.body) as Record<string, unknown> | undefined)?.query
+    : undefined
+  if (!env || typeof doc !== 'string') return undefined
+  return () => {
+    const parts = envelopeTemplateParts(doc, env.picks, p =>
+      bindResolvedValue(st, plan, lk, p.value, toStepIdx, `body:${p.slotPath}`),
+    )
+    return parts ? concatExpr(parts) : undefined
+  }
+}
+
+function bindQueryEntries(
+  st: BindingState,
+  plan: StepPlan,
+  lk: StepLookups,
+  toStepIdx: number,
+  rawPath: string,
+  rawQuery: string,
+): Array<{ k: string; expr?: string; raw?: string }> {
+  const toStep = toStepIdx + 1
+  const qEntries = [...new URLSearchParams(rawQuery).entries()],
+    counts = new Map<string, number>(),
+    kept: Array<{ k: string; expr?: string; raw?: string }> = []
+  for (const [k] of qEntries) counts.set(k, (counts.get(k) ?? 0) + 1)
+  for (const [k, v] of qEntries) {
+    const fresh = lk.lookupFresh(v)
+    if (fresh) {
+      kept.push({ k, expr: bindFreshIdValue(st, plan, fresh, toStepIdx, `query:${k}`, true) })
+      continue
+    }
+    const collFresh = lk.lookupCollFresh(v)
+    if (collFresh) {
+      kept.push({
+        k,
+        expr: bindCollectionFreshIdValue(st, plan, collFresh, toStepIdx, `query:${k}`, true),
+      })
+      continue
+    }
+    const src = lk.lookup(v, true)
+    if (!src) {
+      const uq =
+        bindStructuredQueryValue(st, plan, lk, toStepIdx, rawPath, k, v) ??
+        bindUniqueFreshValue(st, plan, v, undefined, false, true)
+      kept.push(uq ? { k, expr: uq } : { k, raw: v })
+      continue
+    }
+    if (
+      canSealSource(src, st.blocked) &&
+      !isPlainNonSecretSlug(src) &&
+      (isOpaque(src.value, src, st.blocked, k) ||
+        src.kind === 'jsonUrlQuery' ||
+        isSignedUrlSource(src))
+    ) {
+      plan.usesDynamicUrlOrBody = true
+      plan.dynamicDepSteps.add(src.stepIdx)
+      plan.hasSealedUrlOrBodyDep = true
+      const s = getOrCreateSeal(st, src, isSignedUrlSource(src) ? 'signed_url' : 'generic_secret')
+      addCompiledEdge(st, {
+        kind: 'value_binding',
+        fromStepIdx: src.stepIdx,
+        toStepIdx,
+        capVar: s.varName,
+      })
+      if (!plan.primaryCapability && counts.get(k) === 1)
+        plan.primaryCapability = { capVar: s.varName, target: 'url', queryParam: k }
+      else kept.push({ k, expr: s.varName })
+      st.inferredBindings.push({
+        fromStep: src.stepIdx + 1,
+        toStep,
+        kind: 'seal',
+        selector: src.selector,
+        target: `query:${k}`,
+      })
+    } else {
+      const expr = bindLeafValue(st, plan, src, toStepIdx, `query:${k}`, true)
+      kept.push(expr ? { k, expr } : { k, raw: v })
+    }
+  }
+  return kept
+}
+
+function bindFormBody(
+  st: BindingState,
+  plan: StepPlan,
+  lk: StepLookups,
+  toStepIdx: number,
+  rawPq: string,
+): string {
+  const ex = plan.exchange
+  const fp: TemplatePart[] = [],
+    createShaped = isCreateShapedExchange(ex.method, rawPq, ex.status)
+  const pairs = [...new URLSearchParams(ex.requestBody).entries()].map(([k, v]) => {
+    const fresh = lk.lookupFresh(v)
+    const collFresh = fresh ? undefined : lk.lookupCollFresh(v)
+    const uqFirst =
+      !fresh && !collFresh && createShaped && (UNIQUE_KEY_RE.test(k) || EMAIL_VAL_RE.test(v.trim()))
+        ? bindUniqueFreshValue(st, plan, v, k, true, true)
+        : undefined
+    if (uqFirst) return { k, expr: uqFirst }
+    const src = fresh || collFresh ? undefined : lk.lookup(v, ID_KEY_RE.test(k))
+    const expr = fresh
+      ? bindFreshIdValue(st, plan, fresh, toStepIdx, `body:${k}`, true)
+      : collFresh
+        ? bindCollectionFreshIdValue(st, plan, collFresh, toStepIdx, `body:${k}`, true)
+        : ((src ? bindLeafValue(st, plan, src, toStepIdx, `body:${k}`, true) : undefined) ??
+          bindUniqueFreshValue(st, plan, v, k, createShaped, true))
+    return expr ? { k, expr } : { k, raw: v }
+  })
+  appendEncodedKv(fp, pairs)
+  return buildTemplate(fp)
+}
+
 export function bindStepPlan(
   st: BindingState,
   plan: StepPlan,
@@ -266,20 +595,8 @@ export function bindStepPlan(
     st.warnings.push(
       `Step ${plan.hopId} references persona "${ex.persona}" outside allowedPersonas.`,
     )
-  const lookup = (val: string, allowShort = false) => {
-    const t = val.trim(),
-      h = st.valueIndex.get(t) ?? (allowShort ? st.shortValueIndex.get(t) : undefined)
-    return h && h.stepIdx < maxProdIdx ? h : undefined
-  }
-  const lookupFresh = (val: string) => {
-    const h = st.freshIdIndex.get(val.trim())
-    return h && h.stepIdx < maxProdIdx ? h : undefined
-  }
-  const lookupCollFresh = (val: string) => {
-    if (skipCollectionFresh) return undefined
-    const h = st.collectionFreshByOrigId.get(val.trim())
-    return h && h.afterStepIdx < toStepIdx && toStepIdx >= h.firstConsumerStepIdx ? h : undefined
-  }
+  const lk = makeStepLookups(st, toStepIdx, maxProdIdx, skipCollectionFresh)
+  const { lookup, lookupFresh, lookupCollFresh } = lk
   bindRequestHeaders(st, plan, toStepIdx, lookup)
 
   const rawPq = ex.pathAndQuery?.startsWith('/') ? ex.pathAndQuery : `/${ex.pathAndQuery ?? ''}`
@@ -358,66 +675,7 @@ export function bindStepPlan(
     })
     plan.deltaPath = deltaSegs.join('/') || '/'
     if (rawQuery) {
-      const qEntries = [...new URLSearchParams(rawQuery).entries()],
-        counts = new Map<string, number>(),
-        kept: Array<{ k: string; expr?: string; raw?: string }> = []
-      for (const [k] of qEntries) counts.set(k, (counts.get(k) ?? 0) + 1)
-      for (const [k, v] of qEntries) {
-        const fresh = lookupFresh(v)
-        if (fresh) {
-          kept.push({ k, expr: bindFreshIdValue(st, plan, fresh, toStepIdx, `query:${k}`, true) })
-          continue
-        }
-        const collFresh = lookupCollFresh(v)
-        if (collFresh) {
-          kept.push({
-            k,
-            expr: bindCollectionFreshIdValue(st, plan, collFresh, toStepIdx, `query:${k}`, true),
-          })
-          continue
-        }
-        const src = lookup(v, true)
-        if (!src) {
-          const uq = bindUniqueFreshValue(st, plan, v, undefined, false, true)
-          kept.push(uq ? { k, expr: uq } : { k, raw: v })
-          continue
-        }
-        if (
-          canSealSource(src, st.blocked) &&
-          !isPlainNonSecretSlug(src) &&
-          (isOpaque(src.value, src, st.blocked, k) ||
-            src.kind === 'jsonUrlQuery' ||
-            isSignedUrlSource(src))
-        ) {
-          plan.usesDynamicUrlOrBody = true
-          plan.dynamicDepSteps.add(src.stepIdx)
-          plan.hasSealedUrlOrBodyDep = true
-          const s = getOrCreateSeal(
-            st,
-            src,
-            isSignedUrlSource(src) ? 'signed_url' : 'generic_secret',
-          )
-          addCompiledEdge(st, {
-            kind: 'value_binding',
-            fromStepIdx: src.stepIdx,
-            toStepIdx,
-            capVar: s.varName,
-          })
-          if (!plan.primaryCapability && counts.get(k) === 1)
-            plan.primaryCapability = { capVar: s.varName, target: 'url', queryParam: k }
-          else kept.push({ k, expr: s.varName })
-          st.inferredBindings.push({
-            fromStep: src.stepIdx + 1,
-            toStep,
-            kind: 'seal',
-            selector: src.selector,
-            target: `query:${k}`,
-          })
-        } else {
-          const expr = bindLeafValue(st, plan, src, toStepIdx, `query:${k}`, true)
-          kept.push(expr ? { k, expr } : { k, raw: v })
-        }
-      }
+      const kept = bindQueryEntries(st, plan, lk, toStepIdx, rawPath, rawQuery)
       if (kept.length) {
         pathParts.push({ lit: '?' })
         appendEncodedKv(pathParts, kept)
@@ -436,6 +694,7 @@ export function bindStepPlan(
     boundBody = new Set<string>()
   if (bodyJson !== undefined) {
     const createShaped = isCreateShapedExchange(ex.method, rawPq, ex.status)
+    const gqlInline = bindGraphqlInlineQuery(st, plan, lk, toStepIdx, rawPq, bodyJson)
     plan.bodyExpr = renderJsonBindings(bodyJson, '', (leaf, fp, isString) => {
       const fresh = lookupFresh(leaf)
       if (fresh) {
@@ -460,9 +719,11 @@ export function bindStepPlan(
       }
       const src = lookup(leaf, ID_KEY_RE.test(leafKey))
       if (!src) {
-        const uq = isString
-          ? bindUniqueFreshValue(st, plan, leaf, leafKey, createShaped, false)
-          : undefined
+        const uq =
+          (fp === 'query' && gqlInline ? gqlInline() : undefined) ??
+          (isString
+            ? bindUniqueFreshValue(st, plan, leaf, leafKey, createShaped, false)
+            : undefined)
         if (uq) boundBody.add(fp)
         return uq
       }
@@ -480,35 +741,10 @@ export function bindStepPlan(
         )
     }
   } else if (typeof ex.requestBody === 'string' && ex.requestBody.length > 0) {
-    if (
-      (getHeaderCI(ex.requestHeaders, 'content-type') ?? '')
-        .toLowerCase()
-        .includes('application/x-www-form-urlencoded')
-    ) {
-      const fp: Array<{ lit?: string; expr?: string }> = [],
-        createShaped = isCreateShapedExchange(ex.method, rawPq, ex.status)
-      const pairs = [...new URLSearchParams(ex.requestBody).entries()].map(([k, v]) => {
-        const fresh = lookupFresh(v)
-        const collFresh = fresh ? undefined : lookupCollFresh(v)
-        const uqFirst =
-          !fresh &&
-          !collFresh &&
-          createShaped &&
-          (UNIQUE_KEY_RE.test(k) || EMAIL_VAL_RE.test(v.trim()))
-            ? bindUniqueFreshValue(st, plan, v, k, true, true)
-            : undefined
-        if (uqFirst) return { k, expr: uqFirst }
-        const src = fresh || collFresh ? undefined : lookup(v, ID_KEY_RE.test(k))
-        const expr = fresh
-          ? bindFreshIdValue(st, plan, fresh, toStepIdx, `body:${k}`, true)
-          : collFresh
-            ? bindCollectionFreshIdValue(st, plan, collFresh, toStepIdx, `body:${k}`, true)
-            : ((src ? bindLeafValue(st, plan, src, toStepIdx, `body:${k}`, true) : undefined) ??
-              bindUniqueFreshValue(st, plan, v, k, createShaped, true))
-        return expr ? { k, expr } : { k, raw: v }
-      })
-      appendEncodedKv(fp, pairs)
-      plan.bodyExpr = buildTemplate(fp)
-    } else plan.bodyExpr = JSON.stringify(ex.requestBody)
+    plan.bodyExpr = (getHeaderCI(ex.requestHeaders, 'content-type') ?? '')
+      .toLowerCase()
+      .includes('application/x-www-form-urlencoded')
+      ? bindFormBody(st, plan, lk, toStepIdx, rawPq)
+      : (bindEnvelopeTextBody(st, plan, lk, toStepIdx, rawPq) ?? JSON.stringify(ex.requestBody))
   }
 }

@@ -3,12 +3,12 @@
  *
  * Proves all 4 host-side capabilities wired onto the `efc2bfdd` confirmation kernel with ZERO kernel edits:
  *   1. `victim_baseline_id` + `attackerBaselineExchange` (`tenancy_canary` read on pre-existing victim objects
- *      with NO create route) via BOTH `--no-llm` (`confirmMatrixSweepAnomalies`) AND agentic `verify_chain` +
- *      `autoChoreographDirectOracleVerify` + `registerBaselineIdsFromExchange` + `selectSecondaryTenancyOracle`;
+ *      with NO create route) via BOTH `--no-llm` (`confirmMatrixSweepAnomalies`) AND agentic `verify_chain` + the v11
+ *      verifier-side choreography seam + `registerBaselineIdsFromExchange` + `selectSecondaryTenancyOracle`;
  *      clean / shared / public twins reject with 0 FP.
  *   2. Enum-role fallback (`readbackMarker: undefined`) + benign field-only `PATCH` readback (same persona) +
- *      privileged sibling capability-unlock (`403 -> 200 JSON`) via BOTH `--no-llm` AND agentic `verify_chain` +
- *      `autoChoreographDirectOracleVerify`; clean twins reject with 0 FP.
+ *      privileged sibling capability-unlock (`403 -> 200 JSON`) via BOTH `--no-llm` AND agentic `verify_chain` + the
+ *      v11 verifier-side choreography seam (`createLiveChoreographySeam`); clean twins reject with 0 FP.
  *   3. Cross-tenant `org_b_owner` per-call `compositeOpts` in `createV9KernelVerifier` (`live-adapters.ts`):
  *      admits `org_b_owner` ONLY for strict cross-tenant authz (`org-b -> org-a`) while keeping owners forbidden
  *      on same-tenant / `bfla` / `privilege_escalation`.
@@ -31,6 +31,7 @@ import type { MissingRoleGuardLead } from '../src/server/discovery/audit/policy-
 import { Store } from '../src/server/store.ts'
 import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
 import { buildV9Grant, createV9KernelVerifier, type V9LiveMetrics } from '../src/server/engine/live-adapters.ts'
+import { createLiveChoreographySeam } from '../src/server/verify/inline/verify-auto-choreograph.ts'
 import { createV9CoverageLedger } from '../src/server/engine/live-seam-helpers.ts'
 import { confirmMatrixSweepAnomalies } from '../src/server/engine/matrix-sweep-confirm.ts'
 import type { MatrixSweepAnomaly, MatrixSweepTransport } from '../src/server/engine/matrix-sweep.ts'
@@ -351,7 +352,6 @@ test('1b+2c. agentic verify_chain + auto-choreograph: baseline read, enum-role b
     }, run)
     const grant: Grant = { ...buildV9Grant(host, run, assignment.id, personas, []), tier: 3, isStateChangeApproved: () => true }
     const coverage = createV9CoverageLedger(host, run, assignment.id)
-    const verifier = createV9KernelVerifier(host, run, assignment, grant, [], metrics, recordedExchanges, coverage, { hostMintLedger, hostRolePremises })
     const transport = async (req: EngineHttpRequest): Promise<EngineHttpResponse> => {
       const usePersona = Boolean(req.principalId && personas.has(req.principalId))
       const res = await broker.executeHttp({
@@ -395,13 +395,15 @@ test('1b+2c. agentic verify_chain + auto-choreograph: baseline read, enum-role b
             { routeKey: `${origin} PATCH /api/memberships/:id/role`, origin, method: 'PATCH', pathTemplate: '/api/memberships/:id/role', authSchemes: [], isMutation: true, isAuthInfra: false, authoritative: true },
             { routeKey: `${origin} GET /api/orgs/audit-logs`, origin, method: 'GET', pathTemplate: '/api/orgs/audit-logs', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true },
           ]
-    const choreoEvents: Array<Record<string, unknown>> = []
-    let verifyVerified = false, verifyReason = ''
+    const choreography = createLiveChoreographySeam({ transport, recordedExchanges, routes, isRunStop: () => host.signal.aborted })
+    const verifier = createV9KernelVerifier(host, run, assignment, grant, [], metrics, recordedExchanges, coverage, {
+      hostMintLedger, hostRolePremises, choreography,
+    })
+    let verifyVerified = false, verifyReason = '', verifySteps: unknown, verifyChoreographed = false
     await runOption7V9Engine({
       runId: run.id, routes, principals: [...PRINCIPALS], allowedOrigins: [origin],
       assetConcurrency: 1, maxAssets: 1, maxTurnsPerBranch: 4, leadMarketEnabled: false,
       transport, verifier,
-      onEvent: (kind, _msg, detail) => { if (kind === 'v9.option7.verify_auto_choreograph') choreoEvents.push(detail) },
       turnDriver: async req => {
         if (req.turn === 1) {
           if (mode === 'baseline_read') return [{ tool: 'http_send', principalId: 'org_b_owner', origin, method: 'GET', path: `/api/projects/${PROJ_A_ID}` } as InvestigatorAction]
@@ -424,13 +426,20 @@ test('1b+2c. agentic verify_chain + auto-choreograph: baseline read, enum-role b
           } as unknown as InvestigatorAction]
         }
         const lastTool = [...req.messages].reverse().find(m => m.role === 'tool')?.content ?? '{}'
-        const parsed = JSON.parse(lastTool) as { verified?: boolean; reason?: string }
+        const parsed = JSON.parse(lastTool) as {
+          verified?: boolean; reason?: string; autoChoreographed?: boolean; choreographedSteps?: unknown
+        }
         verifyVerified = Boolean(parsed.verified)
+        verifyChoreographed = parsed.autoChoreographed === true
+        verifySteps = parsed.choreographedSteps
         verifyReason = String(parsed.reason ?? lastTool.slice(0, 240))
         return [{ tool: 'complete', summary: 'done' }]
       },
     })
-    return { verified: verifyVerified, reason: verifyReason, choreographed: choreoEvents.length > 0, steps: choreoEvents[0]?.choreographedSteps, findings: storage.queryFindings(run.id).length }
+    return {
+      verified: verifyVerified, reason: verifyReason, choreographed: verifyChoreographed,
+      steps: verifySteps, findings: storage.queryFindings(run.id).length,
+    }
   }
 
   for (const scenario of ['baseline_read', 'enum_patch', 'cap_unlock'] as const) {

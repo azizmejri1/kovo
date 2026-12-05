@@ -1,21 +1,10 @@
 /**
- * Semantic impact validators shared by every verification path.
- *
- * A differential probe can show that two arms *differ*; it cannot tell whether the difference is a
- * security impact or in-policy behaviour. These pure validators encode the authorization/impact
- * model once so the declarative replay path (`replay-verifier.ts`) and the transcript oracle
- * (`verify-rpc.ts`) reach the same verdict on the same evidence:
- *
- *  - vertical BFLA needs a role/tenant differential, not just a 2xx mutation;
- *  - roles are ordered owner > admin > member > viewer, scoped to a tenant;
- *  - a denied control is boundary evidence, never a spec error;
- *  - mass assignment needs a protected field persisted from the request body and read back by a
- *    clean control arm (a status + `ok:true` echo, or a catalog-authoritative price, is not impact);
- *  - CSRF needs an ambient cookie without SameSite=Strict plus a persisted state change and the
- *    route's `csrf_state_change` oracle;
- *  - a read disclosure needs an owner-scoped non-public attribute that the probe actor does not own.
- *
- * Defensive QA framing: everything here is a *falsifier* for over-claims. It never invents impact.
+ * Pure semantic impact validators shared by `replay-verifier.ts` and `verify-rpc.ts` (same evidence, same verdict).
+ * A differential shows arms differ, not that the difference is impact: vertical BFLA needs a role/tenant differential;
+ * roles rank owner > admin > member > viewer per tenant; a denied control is boundary evidence; mass assignment needs a
+ * persisted protected request field read back by a clean control; CSRF needs an ambient non-Strict cookie, persisted
+ * change and `csrf_state_change`; read disclosure needs a non-public attribute the probe actor does not own.
+ * Defensive QA: these falsify over-claims and never invent impact.
  */
 
 import { compileSafeClaimRegex, MAX_CLAIM_REGEX_HAYSTACK, runUntrustedRegex } from './safe-regex.ts'
@@ -39,11 +28,19 @@ import {
   normalizeRequestCarrier,
   stripHtmlComments,
   stripRequestEchoes,
+  swapsQueryObjectId,
   type NormalizedRequestCarrier,
 } from './proof-kernel/reflection.ts'
 import {
   assessPublicness as assessPublicnessKernel,
+  crossTenantReadBindsVictimRecord,
   evaluateMustBeNonPublicStage,
+  isOwnerBoundIdentityLocal,
+  isTenantWideValue,
+  tenantColumnValues,
+  probeOwnsServedRecord,
+  responseScopedToOwnTenant,
+  stepServesRecord,
   type PublicnessAssessment,
 } from './proof-kernel/publicness.ts'
 import { evaluateOriginParity, isPreCreationNonexistenceControl } from './v8-oracle-families.ts'
@@ -758,15 +755,6 @@ const PROTECTED_FIELD_RE = /^(?:[a-z0-9]+[_-])*(?:tenant(?:_?id)?|owner(?:_?id)?
  */
 const FUNCTION_SURFACE_RE = /(?:^|\/)(?:admin(?:istrator)?|internal|manage|management|staff|superuser|privileged|backoffice|permissions?|roles?|grants?|scopes?|impersonate|feature[-_]?flags?)(?:\/|$)/i
 const PRICE_FIELD_RE = /^(?:[a-z0-9]+[_-])*(?:price(?:_?cents)?|amount(?:_?cents)?|cost(?:_?cents)?)$/i
-/**
- * Account/tenant ownership identifiers that bind an object to a specific principal. Kept distinct
- * from public content-attribution labels (`author`, `subject`) so a public review/comment naming
- * a display author does not defeat publicness unless its value carries an email, canary, or
- * reference principal identity.
- */
-const PRINCIPAL_IDENTITY_FIELD_RE = /^(?:[a-z0-9]+[_-])*(?:owner(?:_?id)?|tenant(?:_?id)?|user(?:_?id)?|email|username|created_?by)$/i
-const ATTRIBUTION_FIELD_RE = /^(?:[a-z0-9]+[_-])*(?:author|subject)$/i
-const EMAIL_VALUE_RE = /^[^\s@]{1,64}@[^\s@]{1,128}\.[a-z]{2,24}$/i
 const SECRET_FIELD_RE = /^(?:[a-z0-9]+[_-])*(?:secret|api_?key|access_?token|token|password|hash|private_?note|note|internal|ssn)$/i
 /** Runtime-registered canary / secret marker entry for generic owner/tenant disclosure matching. */
 export interface RegisteredCanaryMarker {
@@ -820,27 +808,6 @@ export function matchRegisteredCanary(
     if (value.includes(entry.value)) return entry
   }
   return null
-}
-
-function isOwnerBoundIdentity(
-  leaf: string,
-  value: string,
-  reference?: ImpactStep | null,
-  canaryMarkers?: ReadonlyArray<string | RegisteredCanaryMarker> | null,
-): boolean {
-  if (matchRegisteredCanary(value, canaryMarkers) !== null) return true
-  if (reference && reference.actor.handle === null) return false
-  if (PRINCIPAL_IDENTITY_FIELD_RE.test(leaf)) return true
-  if (ATTRIBUTION_FIELD_RE.test(leaf)) {
-    const normalized = deRedactIdentity(value.trim())
-    if (EMAIL_VALUE_RE.test(normalized)) return true
-    if (reference) {
-      const refHandle = reference.actor.handle?.toLowerCase() ?? null
-      const refTenant = reference.actor.tenant?.toLowerCase() ?? null
-      if ((refHandle !== null && normalized === refHandle) || (refTenant !== null && normalized === refTenant)) return true
-    }
-  }
-  return false
 }
 
 /**
@@ -1034,18 +1001,21 @@ function isDeleteStep(step: Pick<ImpactStep, 'method' | 'requestJson'>): boolean
 
 function findPersistence(steps: readonly ImpactStep[], probe: ImpactStep): PersistenceProof {
   const reads = steps.filter(step => isReadMethod(step.method) && step.json !== undefined && step.json !== null)
-  const before = [...reads].reverse().find(step => step.status !== null && isSuccess(step.status) && steps.indexOf(step) < steps.indexOf(probe)) ?? null
+  // RT-authz #5: the before/after pair must read the SAME target (reads of two objects differ by construction).
+  const beforeOf = (t: ImpactStep | null) => [...reads].reverse().find(step => step.status !== null && isSuccess(step.status) &&
+    steps.indexOf(step) < steps.indexOf(probe) && (!t || isCreateShapedProbe(probe) || normalizedReadTarget(step) === normalizedReadTarget(t))) ?? null
   // The readback must be a *separate GET* after the mutation (never the mutation response echo).
   // A different actor is preferred, but a same-actor self-service read is still a clean GET: the
   // mutation response itself is excluded because it is not a read method.
-  const after = reads.find(step => steps.indexOf(step) > steps.indexOf(probe) &&
+  const after = reads.find(step => steps.indexOf(step) > steps.indexOf(probe) && beforeOf(step) !== null &&
     (step.arm === 'control' || isSuccess(step.status) || step.status === 404 || step.status === 410)) ?? null
+  const before = beforeOf(after)
   // A successful DELETE proves persistence when the separate readback reports the resource gone,
   // even if the tombstone response carries no JSON body. For any other verb a 404 readback is not a
   // state delta (the route may simply not be readable), so this exception is DELETE-only.
   const deletedRead = !after && isDeleteStep(probe)
     ? steps.find(step => steps.indexOf(step) > steps.indexOf(probe) && isReadMethod(step.method) &&
-      (step.status === 404 || step.status === 410)) ?? null
+      (step.status === 404 || step.status === 410) && (sameReadTarget(step, probe) || sameReadTarget(step, before ?? step))) ?? null
     : null
   const clean = Boolean(after && step_isCleanRead(after, probe))
   const delta = before && after ? stateDelta(before.json, after.json, after.status) : null
@@ -1271,7 +1241,6 @@ const OBJECT_QUERY_PARAM_RE = /(?:^|[?&])(?:[a-z0-9_]*_?id|tenant|org|organizati
 const GRAPHQL_OBJECT_KEY_RE = /^(?:[a-z0-9_]*_?id|tenant|org|organization|account|user|owner|customer|email|slug|key|number|token|code|handle)$/i
 const GRAPHQL_INLINE_OBJECT_ARG_RE = /\(\s*[^)]*\b(?:[a-z0-9_]*_?id|tenant|org|organization|account|user|owner|customer|email|slug|key|number|token|code|handle)\s*:\s*(?:"[^"\s][^"]*"|\d+)/i
 const GRAPHQL_VAR_OBJECT_ARG_RE = /\(\s*[^)]*\b(?:[a-z0-9_]*_?id|tenant|org|organization|account|user|owner|customer|email|slug|key|number|token|code|handle)\s*:\s*\$([A-Za-z_][A-Za-z0-9_]*)/gi
-const TENANT_SCOPE_FIELD_RE = /^(?:[a-z0-9]+[_-])*(?:tenant|org|organization|workspace)(?:_?id)?$/i
 
 function hasNonEmptyScalar(val: unknown): boolean { return (typeof val === 'string' && val.trim().length > 0) || (typeof val === 'number' && Number.isFinite(val)) }
 
@@ -1320,11 +1289,8 @@ export function isObjectScopedRequest(
 }
 
 /**
- * True when a probe response on a bare collection GET carries explicit cross-tenant or
- * foreign-owner disclosure evidence (not merely the caller's own tenant records):
- *  - a known foreign tenant/actor identity (from a foreign-tenant control or declared resourceTenant)
- *    appears in an owner/tenant field of the probe response, OR
- *  - the collection response spans >=2 distinct tenant/org/workspace IDs (unscoped multi-tenant dump).
+ * A bare-collection probe discloses foreign data (not only own-tenant rows): a non-echoed foreign topology tenant value,
+ * a foreign identity in an owner leaf, a foreign canary, or >= 2 tenants (topology or the own-tenant value's column).
  */
 export function hasForeignTenantOrOwnerDisclosure(
   steps: readonly ImpactStep[],
@@ -1352,15 +1318,15 @@ export function hasForeignTenantOrOwnerDisclosure(
       if (h && h !== probeHandle) foreignHandles.add(h)
     }
   }
-  const observedTenants = new Set<string>()
+  const observedTenants = new Set<string>(), topologyTenants = new Set([...foreignTenants, ...steps.flatMap(st => [...actorTenants(st.actor)])])
+  const echo = normalizeRequestCarrier({ pathAndQuery: probe.pathAndQuery ?? probe.route ?? null, requestJson: probe.requestJson,
+    requestBody: probe.requestBody ?? null }, { strictJson: false }).combinedDecoded.toLowerCase()
   for (const [path, rawValue] of flat) {
     const leaf = deRedactIdentity(path.replace(/\[\d+\]/g, '').split('.').pop() ?? '')
     const val = deRedactIdentity(rawValue.trim())
     if (!val || val === 'null' || val === 'undefined' || val === '0' || val === 'false' || val === 'true') continue
-    if (TENANT_SCOPE_FIELD_RE.test(leaf)) {
-      observedTenants.add(val)
-      if (foreignTenants.has(val)) return true
-    }
+    if (foreignTenants.has(val) && !echo.includes(val)) return true // value-grounded: no tenant field-name guessing
+    if (topologyTenants.has(val)) observedTenants.add(val)
     if (OWNER_SCOPED_RE.test(leaf)) {
       if (foreignHandles.has(val) || foreignTenants.has(val)) return true
       for (const ft of foreignTenants) {
@@ -1378,8 +1344,7 @@ export function hasForeignTenantOrOwnerDisclosure(
       return true
     }
   }
-  if (observedTenants.size >= 2) return true
-  return false
+  return observedTenants.size >= 2 || tenantColumnValues(probe.json, actorTenants(probe.actor)).size >= 2
 }
 
 function sameTenant(a: ActorIdentity, b: ActorIdentity): boolean { return actorsShareTenant(a, b) }
@@ -1406,27 +1371,6 @@ function isUnprovenEntityControl(control: ImpactStep, target: ImpactStep, steps:
  * the same tenant).
  */
 const SAME_TENANT_SECRET_FIELD_RE = /^(?:[a-z0-9]+[_-])*(?:secret|api_?key|access_?token|password|hash|private_?note|ssn)$/i
-
-/**
- * True when a probe JSON payload carries explicit tenant/org/workspace scope field(s) and every
- * observed scope value belongs to the probe actor's own tenant membership(s).
- */
-function responseScopedToOwnTenant(probe: ImpactStep): boolean {
-  const ownTenants = actorTenants(probe.actor)
-  if (ownTenants.size === 0) return false
-  if (probe.json === undefined || probe.json === null || typeof probe.json !== 'object') return false
-  const flat = flattenJson(probe.json)
-  let foundTenantField = false
-  for (const [path, rawValue] of flat) {
-    const leaf = deRedactIdentity(path.replace(/\[\d+\]/g, '').split('.').pop() ?? '')
-    if (!TENANT_SCOPE_FIELD_RE.test(leaf)) continue
-    const val = deRedactIdentity(rawValue.trim())
-    if (!val || val === 'null' || val === 'undefined') continue
-    foundTenantField = true
-    if (!ownTenants.has(val)) return false
-  }
-  return foundTenantField
-}
 
 export function assessAuthorizationImpact(input: ImpactInput): AuthorizationAssessment {
   const steps = input.steps
@@ -1470,8 +1414,9 @@ export function assessAuthorizationImpact(input: ImpactInput): AuthorizationAsse
   const boundaryControlDenied = deniedControls.some(control =>
     (firstProbeIndex === -1 || steps.indexOf(control) < firstProbeIndex) &&
     probeSuccesses.some(success =>
-      peerDenial(control, success) &&
-      sameRoute(control, success) &&
+      peerDenial(control, success) && !probeOwnsServedRecord(success, steps) &&
+      sameRoute(control, success) && !(control.actor.handle && control.actor.handle === success.actor.handle &&
+        swapsQueryObjectId(control.pathAndQuery, success.pathAndQuery)) &&
       !isBogusIdSelectivity404(control, success, steps)))
 
   const base = {
@@ -1484,21 +1429,17 @@ export function assessAuthorizationImpact(input: ImpactInput): AuthorizationAsse
     changedFields: [] as string[],
     disclosureFields: [] as string[],
   }
-  if (!probe) return { required: true, satisfied: false, reason: 'Authorization claim has no probe step to assess.', evidence: base }
+  const no = (reason: string): AuthorizationAssessment => ({ required: true, satisfied: false, reason, evidence: base })
+  if (!probe) return no('Authorization claim has no probe step to assess.')
   const originGap = controls.map(control => evaluateOriginParity(control, probe)).find(res => !res.ok) // D2=B: a cross-origin control is never a differential for this probe
-  if (originGap && !originGap.ok) return { required: true, satisfied: false, reason: `${originGap.rejectedBy}: ${originGap.reason}`, evidence: base }
+  if (originGap && !originGap.ok) return no(`${originGap.rejectedBy}: ${originGap.reason}`)
   const probeRank = roleRank(probe.actor.role)
   const resourceTenant = input.resourceTenant?.toLowerCase() ?? null
-  // A successful same-route read by an actor in *another* tenant binds the resource to that tenant.
-  // The control read must be on the same resource tree as the probe (the item route or its parent
-  // collection); a same-tenant `/api/me` read by two actors is not a victim readback for the object
-  // the probe mutated.
-  const crossTenantControlRead = controls.some(control =>
-    stepReadsState(control) &&
-    isSuccess(control.status) &&
-    control.json !== undefined &&
-    relatedRoute(control, probe) &&
-    actorsAreCrossTenant(control.actor, probe.actor))
+  // A same-route-tree read (item or parent collection) served to *another* tenant binds the resource to that tenant;
+  // a same-tenant `/api/me` read is no victim readback.
+  const isCrossTenantVictimRead = (control: ImpactStep): boolean => stepReadsState(control) && isSuccess(control.status) &&
+    control.json !== undefined && relatedRoute(control, probe) && actorsAreCrossTenant(control.actor, probe.actor)
+  const crossTenantControlRead = controls.some(isCrossTenantVictimRead)
   const sameTenantControlRead = controls.some(control =>
     stepReadsState(control) &&
     isSuccess(control.status) &&
@@ -1520,11 +1461,9 @@ export function assessAuthorizationImpact(input: ImpactInput): AuthorizationAsse
       ? `probe role ${probe.actor.role} is below the required ${requiredRole}`
       : `probe role ${probe.actor.role} already satisfies the required ${requiredRole}`
   } else if (requiredRank === null) {
-    // Infer the required role only from a same-tenant denied control (a cross-tenant denial is a
-    // tenant boundary, not a role reference and must not be read as a vertical differential; a
-    // bogus-ID 404 selectivity control on another path is not a denial on the target object). When
-    // neither arm carries tenant metadata, a strictly lower probe role is the only available reading.
-    const sameTenantDenial = deniedControls.find(control =>
+    // Required role comes only from a same-tenant denied control (cross-tenant denials are tenant boundaries; bogus-ID
+    // 404s elsewhere deny nothing). Without tenant metadata, a strictly lower probe role is the only reading.
+    const sameTenantDenial = probeOwnsServedRecord(probe, steps) ? undefined : deniedControls.find(control =>
       !isUnknownDerivedPrincipal(control.actor) && !isUnknownDerivedPrincipal(probe.actor) && sameRoute(control, probe) &&
       !isBogusIdSelectivity404(control, probe, steps) &&
       (sameTenant(control.actor, probe.actor) || (!control.actor.tenant && !probe.actor.tenant)))
@@ -1563,16 +1502,10 @@ export function assessAuthorizationImpact(input: ImpactInput): AuthorizationAsse
 
   if (mutatingProbe) {
     if (vertical && !roleDifferential && !crossTenant) {
-      return {
-        required: true,
-        satisfied: false,
-        reason: `Mutating probe ${mutatingProbe.id} succeeded, but there is no privilege/ownership differential: ${escalationReason || 'the actor is in the resource tenant and no required role is exceeded'}. A same-tenant content write by ${probe.actor.role ?? 'an authenticated actor'} is in policy.`,
-        evidence: base,
-      }
+      return no(`Mutating probe ${mutatingProbe.id} succeeded, but there is no privilege/ownership differential: ${escalationReason || 'the actor is in the resource tenant and no required role is exceeded'}. A same-tenant content write by ${probe.actor.role ?? 'an authenticated actor'} is in policy.`)
     }
-    // A cross-tenant write needs a peer-entitlement control, not an anonymous 401: an unauthenticated
-    // rejection only proves the login gate works, not that an authenticated tenant's object boundary
-    // was crossed. A control read served to the resource tenant is the other legitimate baseline.
+    // A cross-tenant write needs a peer-entitlement control (or a read served to the resource tenant), not an
+    // anonymous 401: that only proves the login gate.
     if (crossTenant && !vertical && !crossTenantControlRead) {
       const authenticatedPeerDenial = deniedControls.some(control =>
         sameRoute(control, mutatingProbe) &&
@@ -1581,110 +1514,73 @@ export function assessAuthorizationImpact(input: ImpactInput): AuthorizationAsse
           roleRank(mutatingProbe.actor.role) === null ||
           roleRank(control.actor.role)! <= roleRank(mutatingProbe.actor.role)!))
       if (!authenticatedPeerDenial) {
-        return {
-          required: true,
-          satisfied: false,
-          reason: `Cross-tenant write ${mutatingProbe.id} is backed only by an anonymous/lower-evidence control; an unauthenticated 401 is not a tenant boundary. Add a denied control from an authenticated non-privileged actor in the same tenant as the probe, or a control read served to the resource tenant.`,
-          evidence: base,
-        }
+        return no(`Cross-tenant write ${mutatingProbe.id} is backed only by an anonymous/lower-evidence control; an unauthenticated 401 is not a tenant boundary. Add a denied control from an authenticated non-privileged actor in the same tenant as the probe, or a control read served to the resource tenant.`)
       }
     }
     const persistence = prePersistence ?? findPersistence(steps, mutatingProbe)
     base.persisted = persistence.persisted
     base.changedFields = persistence.delta ? [...persistence.delta.changed, ...persistence.delta.added, ...persistence.delta.removed] : []
     if (!persistence.persisted) {
-      return { required: true, satisfied: false, reason: `Mutating probe ${mutatingProbe.id} succeeded without persisted impact: ${persistence.reason}.`, evidence: base }
+      return no(`Mutating probe ${mutatingProbe.id} succeeded without persisted impact: ${persistence.reason}.`)
     }
-    const protectedChanged = base.changedFields.filter(isProtectedField)
-    // A cross-tenant write may persist any field; a same-tenant escalation must move a protected
-    // field. A declared oracle event is a requirement the evidence must satisfy, never a substitute
-    // for a missing differential (an LLM can declare anything).
-    //
-    // Function-level vertical escalation is its own impact model: a host-signed lower role performed
-    // a mutating action on a role-exclusive function surface (admin/manage/role/grant/...) and the
-    // change persisted. The privileged *function* is the asset, so demanding a content-column name
-    // from the generic protected list would dismiss every flag/config action. A content write on a
-    // non-function route (a viewer editing a workspace) still needs a protected field — the K=6 FP.
+    // R3-05 review: before/after read by DIFFERENT actors differ by projection; only protected fields the probe wrote count.
+    const written = persistence.before?.actor.handle === persistence.after?.actor.handle ? null : collectRequestWrittenFields(mutatingProbe).fields
+    const protectedChanged = base.changedFields.filter(f => isProtectedField(f) && (!written || written.has(normalizeFieldLeaf(f))))
+    // Cross-tenant writes may persist any field; same-tenant escalation must move a protected field (a declared oracle
+    // event never substitutes for a differential). Function-level escalation (lower role mutates a role-exclusive
+    // admin/manage/role/grant surface) makes the function the asset; a non-function content write still needs a
+    // protected field (K=6 FP).
     const functionLevelEscalation = requiredRank !== null && roleDifferential &&
       probes.some(step => isMutatingMethod(step.method) && isSuccess(step.status) && FUNCTION_SURFACE_RE.test(step.route ?? ''))
     const oracleDeclared = hasOracle(input.oracleEvents, ['privilege_escalation', 'mass_assignment', 'invariant_violation', 'cross_tenant_write', 'state_delta'])
     if (!crossTenant && protectedChanged.length === 0 && !functionLevelEscalation) {
-      return { required: true, satisfied: false, reason: `The persisted change (${base.changedFields.slice(0, 6).join(', ') || 'none'}) is not a protected field and no impact-oracle event is declared; a state echo is not impact.`, evidence: base }
+      return no(`The persisted change (${base.changedFields.slice(0, 6).join(', ') || 'none'}) is not a protected field and no impact-oracle event is declared; a state echo is not impact.`)
     }
     if (boundaryControlDenied && !crossTenant && protectedChanged.length === 0 && !functionLevelEscalation) {
-      return { required: true, satisfied: false, reason: 'The control arm was correctly denied and the probe mutated state, but the change is neither cross-tenant nor a protected field; a self-service write is not escalation.', evidence: base }
+      return no('The control arm was correctly denied and the probe mutated state, but the change is neither cross-tenant nor a protected field; a self-service write is not escalation.')
     }
     return {
-      required: true,
-      satisfied: true,
+      required: true, satisfied: true,
       reason: `${vertical || functionLevelEscalation ? 'Vertical' : 'Object-level'} impact: ${escalationReason || (crossTenant ? 'cross-tenant resource access' : 'persisted protected-field change')}; ${persistence.reason}${protectedChanged.length ? `; protected fields: ${protectedChanged.slice(0, 6).join(', ')}` : ''}${functionLevelEscalation ? '; role-gated function surface mutated by a lower role' : ''}${oracleDeclared ? `; oracle ${input.oracleEvents!.join(',')}` : ''}.`,
       evidence: base,
     }
   }
 
   if (!probeSuccesses.length) {
-    return { required: true, satisfied: false, reason: 'The probe actor was not served the resource, so no authorization differential exists.', evidence: base }
+    return no('The probe actor was not served the resource, so no authorization differential exists.')
   }
   if (requiredRank !== null && probeRank !== null && !roleDifferential && !crossTenant) {
-    return {
-      required: true,
-      satisfied: false,
-      reason: `No vertical differential: the probe actor (${probe.actor.role}) already satisfies the declared required role (${requiredRole}); a read by a higher role is in policy.`,
-      evidence: base,
-    }
+    return no(`No vertical differential: the probe actor (${probe.actor.role}) already satisfies the declared required role (${requiredRole}); a read by a higher role is in policy.`)
   }
   const probeIsFunctionSurface = FUNCTION_SURFACE_RE.test(probe.route ?? '')
   const probeIsObjectScoped = isObjectScopedRequest(probe)
-  // A read-only vertical differential with a denied control only confirms on a role-exclusive
-  // privileged/function surface (`/admin`, `/audit`, `/manage`, ...) under BFLA. On a non-admin
-  // bare collection GET (e.g. `GET /api/v1/charges`), a higher role receiving 401/403 while a
-  // lower role reads its own collection is an inverted/role-partitioned control, NOT BOLA or BFLA.
+  // A read-only vertical differential + denied control confirms only on a role-exclusive function surface (BFLA); on a
+  // bare non-admin collection, a denied higher role while a lower role reads its own is inverted, not BOLA/BFLA.
   if (roleDifferential && boundaryControlDenied && vertical && probeIsFunctionSurface) {
     return {
-      required: true,
-      satisfied: true,
+      required: true, satisfied: true,
       reason: `Vertical read differential: ${escalationReason}; the sibling control on the same privileged route was denied while the probe was served data.`,
       evidence: base,
     }
   }
   if (crossTenant) {
-    // A route that declares itself public (`/public`, `/share`, `/embed`, …) is readable by anyone
-    // who holds the link; serving it to another tenant or anonymously is by design. Such a claim
-    // needs owner-scoped private data, not merely a cross-tenant 200.
+    // Self-declared public routes (`/public`, `/share`, `/embed`) need owner-scoped private data, not a cross-tenant 200.
     const publicRoute = steps.some(step => PUBLIC_ROUTE_RE.test(step.route ?? ''))
     if (publicRoute) {
-      const disclosure = assessReadDisclosure({
-    steps,
-    probe,
-    allowSameTenantOrgFields: roleDifferential || crossTenant || boundaryControlDenied,
-  })
+      const disclosure = assessReadDisclosure({ steps, probe, allowSameTenantOrgFields: roleDifferential || crossTenant || boundaryControlDenied })
       base.disclosureFields = disclosure.fields
       if (!disclosure.satisfied) {
-        return {
-          required: true,
-          satisfied: false,
-          reason: `Cross-tenant claim dismissed: the route declares itself public and ${disclosure.reason}`,
-          evidence: base,
-        }
+        return no(`Cross-tenant claim dismissed: the route declares itself public and ${disclosure.reason}`)
       }
     }
-    // Evidence-based publicness for routes whose path carries no public marker: a non-owner or
-    // anonymous caller served the *same* payload the owner reference receives is reading the same
-    // public object. Catalog/product surfaces (storefront browse, item detail, public store page)
-    // are readable by design; a genuine crossing still differs, or binds owner-scoped data.
+    // Evidence-based publicness: a non-owner/anonymous caller served the owner reference's *same* payload reads a public
+    // (catalog) object; a genuine crossing differs, or binds owner-scoped data.
     const publicness = assessPublicness({ steps, probe, canaryMarkers: input.canaryMarkers })
     if (publicness.public && !roleDifferential) {
-      return {
-        required: true,
-        satisfied: false,
-        reason: `Cross-tenant claim dismissed (publicness): ${publicness.reason}.`,
-        evidence: base,
-      }
+      return no(`Cross-tenant claim dismissed (publicness): ${publicness.reason}.`)
     }
-    // A cross-tenant read backed ONLY by a parent-collection listing (no same-route owner
-    // reference to compare for publicness and no denied control on the route) must expose an
-    // owner-scoped principal identifier, tenant canary, or secret fingerprint; otherwise any
-    // public item fetched after listing another tenant's collection would bypass publicness.
+    // A cross-tenant read backed ONLY by a parent-collection listing (no same-route owner reference or denied control)
+    // must expose an owner-scoped principal id, tenant canary, or secret fingerprint, or any public item would pass.
     const sameRouteControlRead = controls.some(control =>
       stepReadsState(control) &&
       isSuccess(control.status) &&
@@ -1705,25 +1601,24 @@ export function assessAuthorizationImpact(input: ImpactInput): AuthorizationAsse
         crossTenantOnly: true,
       })
       const hasSecretMatch = victimSecrets.length > 0
-      const hasPrincipalOrCanary = hasSecretMatch || (probeFlat
+      const tenantWide = isTenantWideValue(probe, steps, resourceTenant), hasPrincipalOrCanary = hasSecretMatch || (probeFlat
         ? [...probeFlat.entries()].some(([path, value]) => {
           if (!value || value === 'null') return false
           const leaf = (path.replace(/\[\d+\]/g, '').split('.').pop() ?? '').toLowerCase()
-          return isOwnerBoundIdentity(leaf, value, undefined, input.canaryMarkers)
+          // RT-authz #7: a tenant-wide value (topology tenant, request echo, peer/anon-served) is no owner principal.
+          return !tenantWide(value) && isOwnerBoundIdentityLocal(leaf, value, undefined, input.canaryMarkers, matchRegisteredCanary)
         })
         : false)
       if (!hasPrincipalOrCanary) {
-        return {
-          required: true,
-          satisfied: false,
-          reason: 'Cross-tenant claim dismissed (publicness): no same-route owner reference or denied control establishes non-publicness on this route, and the response exposes no owner-scoped principal identifier, tenant canary, or victim-held body secret.',
-          evidence: base,
-        }
+        return no('Cross-tenant claim dismissed (publicness): no same-route owner reference or denied control establishes non-publicness on this route, and the response exposes no owner-scoped principal identifier, tenant canary, or victim-held body secret.')
       }
     }
+    // RT-authz #2/#4: victim content only — never a 2xx denial/echo envelope or the probe's own sibling object.
+    const bind = responseScopedToOwnTenant(probe, steps, resourceTenant) || probeOwnsServedRecord(probe, steps) ? { bound: false, reason:
+      'the served record is scoped to the probe actor\'s own tenant/owner' } : crossTenantReadBindsVictimRecord(probe, { steps, canaryMarkers: input.canaryMarkers, matchCanary: matchRegisteredCanary })
+    if (!bind.bound) return no(`Cross-tenant claim dismissed (victim binding): ${bind.reason}.`)
     return {
-      required: true,
-      satisfied: true,
+      required: true, satisfied: true,
       reason: `Cross-tenant read: the probe actor (tenant ${probe.actor.tenant ?? 'unknown'}) received a record served to a control actor in another tenant; the tenant boundary is the disclosure.`,
       evidence: base,
     }
@@ -1740,19 +1635,15 @@ export function assessAuthorizationImpact(input: ImpactInput): AuthorizationAsse
   const hasSecretBoundary = crossTenant || roleDifferential || boundaryControlDenied
   if (disclosedVictimSecrets.length > 0 && hasSecretBoundary) {
     return {
-      required: true,
-      satisfied: true,
+      required: true, satisfied: true,
       reason: `Victim-held credential value(s) disclosed across authorization boundary: ${disclosedVictimSecrets.length} structured body secret fingerprint(s) match a victim-held secret.`,
       evidence: base,
     }
   }
-  // A credential-bearing response proves disclosure only when the caller was outside the route's
-  // entitlement at the same time: a denied sibling arm on the same route, or a role differential.
-  // For `disclosure` with an explicit matched credential pattern absent from every control (e.g.
-  // a free-text audit log leaking a credential shape on a login-gated route), an anonymous denial
-  // on the same route also suffices as the non-public boundary. The pattern is re-tested against
-  // the recorded bodies, so a declared-but-absent value (or one a control also returns, i.e. a
-  // public constant) never confirms.
+  // A credential-bearing response is disclosure only when the caller was outside the route's entitlement: a denied
+  // same-route sibling arm or a role differential (for `disclosure` with a matched credential pattern absent from every
+  // control, a same-route anonymous denial also suffices). Patterns are re-tested against recorded bodies, so a
+  // declared-but-absent value or a public constant a control also returns never confirms.
   const hasDeniedSameRouteControl = deniedControls.some(control =>
     (firstProbeIndex === -1 || steps.indexOf(control) < firstProbeIndex) &&
     sameRoute(control, probe) &&
@@ -1761,10 +1652,9 @@ export function assessAuthorizationImpact(input: ImpactInput): AuthorizationAsse
   if (patternEvidence.length > 0 && probe.actor.handle !== null &&
       (boundaryControlDenied || roleDifferential || (input.impactClass === 'disclosure' && hasDeniedSameRouteControl))) {
     const pub = evaluateMustBeNonPublicStage({ spec: DEFAULT_ORACLE_SPEC_REGISTRY.get(input.impactClass === 'disclosure' ? 'impact:disclosure' : input.impactClass === 'bfla' ? 'impact:bfla' : 'impact:authorization')!, steps, probe, canaryMarkers: input.canaryMarkers, matchCanary: matchRegisteredCanary, roleDifferential })
-    if (!pub.passed) return { required: true, satisfied: false, reason: pub.reason, evidence: base }
+    if (!pub.passed) return no(pub.reason)
     return {
-      required: true,
-      satisfied: true,
+      required: true, satisfied: true,
       reason: `Credential-shaped value disclosed: the probe response matches ${patternEvidence.length} declared credential shape(s) absent from every control, under a ${boundaryControlDenied || hasDeniedSameRouteControl ? 'denied sibling control' : 'role differential'}.`,
       evidence: { ...base, credentialPatternMatched: true },
     }
@@ -1772,52 +1662,33 @@ export function assessAuthorizationImpact(input: ImpactInput): AuthorizationAsse
   if (!probeIsObjectScoped && !(vertical && probeIsFunctionSurface)) {
     const foreignCollectionData = hasForeignTenantOrOwnerDisclosure(steps, probe, resourceTenant, input.canaryMarkers)
     if (!foreignCollectionData) {
-      return {
-        required: true,
-        satisfied: false,
-        reason: `Bare collection GET (${probe.route ?? probe.pathAndQuery ?? '/'}) lacks impact evidence: without an object identifier, ${vertical ? 'read-only BFLA' : 'object-level authorization (CWE-639)'} requires explicit cross-tenant or foreign-owner data disclosure; an inverted role denial while a caller reads its own collection is not an access-control crossing.`,
-        evidence: base,
-      }
+      return no(`Bare collection GET (${probe.route ?? probe.pathAndQuery ?? '/'}) lacks impact evidence: without an object identifier, ${vertical ? 'read-only BFLA' : 'object-level authorization (CWE-639)'} requires explicit cross-tenant or foreign-owner data disclosure; an inverted role denial while a caller reads its own collection is not an access-control crossing.`)
     }
   }
-  const disclosure = assessReadDisclosure({
-    steps,
-    probe,
-    allowSameTenantOrgFields: roleDifferential || crossTenant || boundaryControlDenied,
-  })
+  const disclosure = assessReadDisclosure({ steps, probe, allowSameTenantOrgFields: roleDifferential || crossTenant || boundaryControlDenied })
   base.disclosureFields = disclosure.fields
-  // An anonymous (or non-owner) read that mirrors the owner reference on the same route exposes the
-  // same public record — a catalog listing/item — not an owner-scoped disclosure. Genuine private
-  // reads differ from the reference or bind an owner-scoped identity, so they are unaffected.
+  // Impact first: a read with no disclosure has nothing for the publicness veto (owner-mirrored = public) to veto.
+  if (!disclosure.satisfied) return no(`Read-only proof lacks impact evidence: ${disclosure.reason}`)
   const publicness = assessPublicness({ steps, probe, canaryMarkers: input.canaryMarkers })
-  if (publicness.public && !roleDifferential) return { required: true, satisfied: false, reason: `Read claim dismissed (publicness): ${publicness.reason}.`, evidence: base }
+  if (publicness.public && !roleDifferential) return no(`Read claim dismissed (publicness): ${publicness.reason}.`)
   if (disclosure.satisfied && !roleDifferential && !crossTenant && !boundaryControlDenied) {
     // Same-tenant read of an org-shared resource: members of the same tenant legitimately share
     // tenant-scoped business records (including amounts, titles, descriptions, and creator/tenant
     // metadata). Without a role differential, cross-tenant crossing, or denied boundary control,
     // only an explicit credential/secret field proves disclosure. When neither actor carries tenant
     // metadata (single-tenant user-vs-user apps), retain the broader private-data check.
-    const sameTenantOrgRead = sameTenantControlRead || responseScopedToOwnTenant(probe)
+    const sameTenantOrgRead = sameTenantControlRead || responseScopedToOwnTenant(probe, steps, resourceTenant)
     const fieldFilter = sameTenantOrgRead ? SAME_TENANT_SECRET_FIELD_RE : PRIVATE_DATA_RE
     const privateFields = disclosure.fields.filter(path => fieldFilter.test(path.split('.').pop() ?? ''))
     if (privateFields.length === 0) {
-      return {
-        required: true,
-        satisfied: false,
-        reason: sameTenantOrgRead
+      return no(sameTenantOrgRead
           ? `Same-tenant read of org-shared resource (${disclosure.fields.slice(0, 6).join(', ')}) without a role/tenant differential or denied boundary control: members of the same tenant legitimately share tenant-scoped records.`
-          : `Same-tenant read of owner-scoped field(s) (${disclosure.fields.slice(0, 6).join(', ')}) without a role/tenant differential: tenant content is readable by every member, so no private data was disclosed.`,
-        evidence: base,
-      }
+          : `Same-tenant read of owner-scoped field(s) (${disclosure.fields.slice(0, 6).join(', ')}) without a role/tenant differential: tenant content is readable by every member, so no private data was disclosed.`)
     }
     base.disclosureFields = privateFields
   }
-  if (!disclosure.satisfied) {
-    return { required: true, satisfied: false, reason: `Read-only proof lacks impact evidence: ${disclosure.reason}`, evidence: base }
-  }
   return {
-    required: true,
-    satisfied: true,
+    required: true, satisfied: true,
     reason: `${escalationReason || (crossTenant ? 'cross-tenant read' : 'object-level read')}; ${disclosure.reason}`,
     evidence: base,
   }
@@ -1857,8 +1728,16 @@ export function assessReadDisclosure(args: {
   allowSameTenantOrgFields?: boolean
 }): ReadDisclosureResult {
   const { steps, probe, allowSameTenantOrgFields = false } = args
+  const no = (reason: string): ReadDisclosureResult => ({ satisfied: false, fields: [], reason })
   if (probe.json === undefined || typeof probe.json !== 'object' || probe.json === null) {
-    return { satisfied: false, fields: [], reason: 'The probe response body is not a JSON record, so no object-scoped attribute can be bound to a victim.' }
+    return no('The probe response body is not a JSON record, so no object-scoped attribute can be bound to a victim.')
+  }
+  if (probeOwnsServedRecord(probe, steps)) return no('The served record names the probe actor as its owner (self-read).')
+  if (!stepServesRecord(probe)) return no('The probe 2xx is a semantic denial/error envelope, not a served record.')
+  // RT-authz #1: with no other principal's control arm (or caller-proven boundary), field names cannot prove privacy.
+  if (!allowSameTenantOrgFields && !hasForeignTenantOrOwnerDisclosure(steps, probe) &&
+      !steps.some(st => st !== probe && st.arm === 'control' && !(probe.actor.handle && st.actor.handle === probe.actor.handle))) {
+    return no('The probe is a lone read with no control arm from another principal (no differential).')
   }
   const probeFields = flattenJson(probe.json)
   const controls = steps.filter(step => step.arm === 'control' && step.json !== undefined && step.json !== null)
@@ -1869,7 +1748,7 @@ export function assessReadDisclosure(args: {
     .map(step => step.body as string)
   const probeBodyText = typeof probe.body === 'string' ? probe.body : safeJson(probe.json)
   if (anonymousBodies.some(body => body === probeBodyText)) {
-    return { satisfied: false, fields: [], reason: 'The probe body is byte-identical to an anonymous control read, so the response is public data rather than an entitlement crossing.' }
+    return no('The probe body is byte-identical to an anonymous control read, so the response is public data rather than an entitlement crossing.')
   }
   const probeBaseline = steps.find(step =>
     step !== probe &&
@@ -1934,7 +1813,7 @@ export function assessReadDisclosure(args: {
       sameRoute(control, probe) &&
       !isBogusIdSelectivity404(control, probe, steps) &&
       (actorsShareTenant(control.actor, probe.actor) || (actorTenants(control.actor).size === 0 && actorTenants(probe.actor).size === 0)))
-    const sameTenantOrgRead = (sameTenantControlRead || responseScopedToOwnTenant(probe)) &&
+    const sameTenantOrgRead = (sameTenantControlRead || responseScopedToOwnTenant(probe, steps)) &&
       !crossTenantControlRead &&
       !authPeerDenied
     if (sameTenantOrgRead) {
@@ -1972,14 +1851,15 @@ export function assessMassAssignmentImpact(input: ImpactInput): MassAssignmentAs
   const probes = steps.filter(step => step.arm === 'probe')
   const mutatingProbe = probes.find(step => isMutatingMethod(step.method) && isSuccess(step.status)) ?? null
   const empty = { injected: [] as string[], persisted: [] as string[], protectedFields: [] as string[], catalogSuppressed: [] as string[] }
-  if (!mutatingProbe) return { required: true, satisfied: false, reason: 'Mass-assignment claim has no successful mutating probe step.', evidence: empty }
-  const maOriginGap = firstOriginGap(steps, mutatingProbe); if (maOriginGap) return { required: true, satisfied: false, reason: `${maOriginGap.rejectedBy}: ${maOriginGap.reason}`, evidence: empty }
+  const no = (reason: string, ev = empty): MassAssignmentAssessment => ({ required: true, satisfied: false, reason, evidence: ev })
+  if (!mutatingProbe) return no('Mass-assignment claim has no successful mutating probe step.')
+  const maOriginGap = firstOriginGap(steps, mutatingProbe); if (maOriginGap) return no(`${maOriginGap.rejectedBy}: ${maOriginGap.reason}`)
   if (mutatingProbe.requestJson === undefined) {
-    return { required: true, satisfied: false, reason: 'Mass-assignment claim does not record the request body that carried the candidate fields.', evidence: empty }
+    return no('Mass-assignment claim does not record the request body that carried the candidate fields.')
   }
   const persistence = findPersistence(steps, mutatingProbe)
   if (!persistence.persisted || !persistence.delta) {
-    return { required: true, satisfied: false, reason: `No persisted protected-field change was read back through a control arm: ${persistence.reason}. A 2xx plus an "ok:true" echo is insufficient.`, evidence: empty }
+    return no(`No persisted protected-field change was read back through a control arm: ${persistence.reason}. A 2xx plus an "ok:true" echo is insufficient.`)
   }
   const bodyFields = flattenJson(mutatingProbe.requestJson)
   const afterFields = persistence.after?.json !== undefined ? flattenJson(persistence.after.json) : new Map<string, string>()
@@ -2025,8 +1905,7 @@ export function assessMassAssignmentImpact(input: ImpactInput): MassAssignmentAs
       markerHits.some(([, value]) => step.body!.includes(value)))
     if (scopedBodyFields.length > 0 && otherActorRead) {
       return {
-        required: true,
-        satisfied: true,
+        required: true, satisfied: true,
         reason: `Create-time mass assignment: the caller-supplied protected field(s) ${scopedBodyFields.join(', ')} persisted into another actor's scope (${otherActorRead.actor.handle ?? 'other'}) with the probe marker, confirming tenant/owner mass assignment.`,
         evidence: { ...evidence, persisted: scopedBodyFields, protectedFields: scopedBodyFields },
       }
@@ -2034,27 +1913,17 @@ export function assessMassAssignmentImpact(input: ImpactInput): MassAssignmentAs
     const why = catalogSuppressed.length
       ? `the only injected value(s) match the catalog price (${catalogSuppressed.join(', ')}); a catalog-authoritative price is not mass assignment`
       : 'no injected field was read back from the server; the response echo is not persistence'
-    return { required: true, satisfied: false, reason: `Mass-assignment claim dismissed: ${why}.`, evidence }
+    return no(`Mass-assignment claim dismissed: ${why}.`, evidence)
   }
   const oracleDeclared = hasOracle(input.oracleEvents, ['mass_assignment', 'invariant_violation', 'privilege_escalation'])
   if (protectedFields.length === 0 && !oracleDeclared) {
-    return {
-      required: true,
-      satisfied: false,
-      reason: `Injected field(s) ${persisted.join(', ')} persisted but are not protected and no invariant/impact oracle event is declared.`,
-      evidence,
-    }
+    return no(`Injected field(s) ${persisted.join(', ')} persisted but are not protected and no invariant/impact oracle event is declared.`, evidence)
   }
   if (protectedFields.length > 0 && protectedFields.every(isPriceField) && !oracleDeclared) {
-    return {
-      required: true,
-      satisfied: false,
-      reason: `A caller-chosen money value (${protectedFields.slice(0, 6).join(', ')}) persisted, but no catalog or invariant event binds it: a caller-supplied amount is not mass assignment of an entitlement.`,
-      evidence,
-    }
+    return no(`A caller-chosen money value (${protectedFields.slice(0, 6).join(', ')}) persisted, but no catalog or invariant event binds it: a caller-supplied amount is not mass assignment of an entitlement.`, evidence)
   }
   if (!oracleDeclared && protectedFields.length === 0) {
-    return { required: true, satisfied: false, reason: 'Mass-assignment claim requires the endpoint\'s declared impact event or a persisted protected-field change.', evidence }
+    return no('Mass-assignment claim requires the endpoint\'s declared impact event or a persisted protected-field change.', evidence)
   }
   return {
     required: true,
@@ -2296,17 +2165,9 @@ function requestJsonKeySignature(step: Pick<ImpactStep, 'requestJson'>): string 
 }
 
 /**
- * Shared refusal/bound control gate for repeated business-logic transitions (`R4-C-4`).
- * Used by `assessBusinessLogicImpact` and reusable by `race_burst` floor recipes.
- *
- * Field names matching `BUSINESS_INVARIANT_FIELD_RE` (or bare `invariantFields` names) may
- * classify, NEVER satisfy the proof on their own. A verified repeated double-effect satisfies
- * ONLY when at least one of the following holds:
- *   (a) a host-recorded boundary or refusal control (peer denial, or an authenticated
- *       single-use / limit refusal control on the same route/method with compatible request shape);
- *   (b) an explicit host-declared invariant with an explicit bound (`single_use`, `floor`, `cap`)
- *       that the second transition actually crosses; or
- *   (c) a host-declared oracle event (`oracleDeclared`).
+ * Refusal/bound gate for repeated business-logic transitions (`R4-C-4`; also `race_burst` recipes). Invariant field names
+ * classify only; a verified double-effect satisfies ONLY with (a) a host-recorded peer denial or same-route/shape refusal
+ * control, (b) a host-declared bound (`single_use`/`floor`/`cap`) the second transition crosses, or (c) `oracleDeclared`.
  */
 export function verifyRepeatedTransitionControl(input: {
   steps: readonly ImpactStep[]
@@ -2972,14 +2833,9 @@ function findVerifiedRepeatedTransition(
 }
 
 /**
- * Business-logic/workflow claims assert an invariant the server never modelled in HTTP evidence.
- * A self-service owner mutation of a field the caller is entitled to edit is in policy; impact
- * requires a host-recorded boundary (denied equal-or-higher peer or object-bound cross-tenant read)
- * backed by persisted attributable state change, a verified repeated terminal transition with
- * mandatory pre-first/intermediate/post-second readbacks, equal-magnitude deltas, complete cited
- * window, and a refusal/boundary control or crossed host-declared bound (`R4-C-4`), a directly
- * persisted *protected* field tamper, or a declared invariant event. Field names matching
- * `BUSINESS_INVARIANT_FIELD_RE` classify only and NEVER satisfy the proof on their own (`R4-C-4`).
+ * Business-logic claims: an owner editing its own field is in policy. Impact needs a host-recorded boundary with persisted
+ * attributable change, a verified repeated transition (full readbacks, equal deltas, complete window, refusal control or
+ * crossed bound; `R4-C-4`), a persisted protected-field tamper, or a declared invariant event. Field names never prove it.
  */
 export function assessBusinessLogicImpact(input: ImpactInput): BusinessLogicAssessment {
   const steps = input.steps
@@ -2997,14 +2853,11 @@ export function assessBusinessLogicImpact(input: ImpactInput): BusinessLogicAsse
     citedWindowIncomplete: false,
     uncitedMutatingIds: [],
   }
+  const no = (reason: string): BusinessLogicAssessment => ({ required: true, satisfied: false, reason, evidence: labels })
   if (!mutatingProbe) {
-    return {
-      required: true, satisfied: false,
-      reason: 'Business-logic claim has no successful mutating probe step: an asserted invariant needs a state mutation that moved it.',
-      evidence: labels,
-    }
+    return no('Business-logic claim has no successful mutating probe step: an asserted invariant needs a state mutation that moved it.')
   }
-  const blOriginGap = firstOriginGap(steps, mutatingProbe); if (blOriginGap) return { required: true, satisfied: false, reason: `${blOriginGap.rejectedBy}: ${blOriginGap.reason}`, evidence: labels }
+  const blOriginGap = firstOriginGap(steps, mutatingProbe); if (blOriginGap) return no(`${blOriginGap.rejectedBy}: ${blOriginGap.reason}`)
 
   // R4-C-4: Enforce cited-window completeness across the full HostFactLog transcript if supplied.
   const overallWindow = checkCitedWindowCompleteness({
@@ -3015,12 +2868,7 @@ export function assessBusinessLogicImpact(input: ImpactInput): BusinessLogicAsse
   if (!overallWindow.complete) {
     labels.citedWindowIncomplete = true
     labels.uncitedMutatingIds = overallWindow.uncitedMutatingIds
-    return {
-      required: true,
-      satisfied: false,
-      reason: `Cited business-logic window is incomplete: uncited mutating exchange(s) (${overallWindow.uncitedMutatingIds.slice(0, 6).join(', ')}) targeted the same resource inside the cited sequence window.`,
-      evidence: labels,
-    }
+    return no(`Cited business-logic window is incomplete: uncited mutating exchange(s) (${overallWindow.uncitedMutatingIds.slice(0, 6).join(', ')}) targeted the same resource inside the cited sequence window.`)
   }
 
   const hostInvariantFields = input.invariantFields && input.invariantFields.length > 0
@@ -3146,12 +2994,7 @@ export function assessBusinessLogicImpact(input: ImpactInput): BusinessLogicAsse
   if (repeated.citedWindowIncomplete) {
     labels.citedWindowIncomplete = true
     labels.uncitedMutatingIds = repeated.uncitedMutatingIds
-    return {
-      required: true,
-      satisfied: false,
-      reason: `Repeated transition rejected: uncited mutating exchange(s) (${repeated.uncitedMutatingIds.slice(0, 6).join(', ')}) fell inside the cited sequence window.`,
-      evidence: labels,
-    }
+    return no(`Repeated transition rejected: uncited mutating exchange(s) (${repeated.uncitedMutatingIds.slice(0, 6).join(', ')}) fell inside the cited sequence window.`)
   }
   const repeatedControl = verifyRepeatedTransitionControl({
     steps,
@@ -3170,20 +3013,14 @@ export function assessBusinessLogicImpact(input: ImpactInput): BusinessLogicAsse
     labels.protectedFields = [...new Set([...labels.protectedFields, ...repeated.invariantFields])]
     labels.persisted = true
     return {
-      required: true,
-      satisfied: true,
+      required: true, satisfied: true,
       reason: `A terminal transition on an existing resource was accepted a second time with equal-magnitude double effect: ${repeatedControl.reason}`,
       evidence: labels,
     }
   }
   // R4-C-4: Repeated transition without refusal/boundary control or bound must reject.
   if (repeated.verified && !repeatedControl.satisfied) {
-    return {
-      required: true,
-      satisfied: false,
-      reason: repeatedControl.reason,
-      evidence: labels,
-    }
+    return no(repeatedControl.reason)
   }
 
   // Single-step bound / refusal overdraft (reject if another mutating/browser step confounds [beforeRead..afterRead]).
@@ -3214,29 +3051,16 @@ export function assessBusinessLogicImpact(input: ImpactInput): BusinessLogicAsse
     }
   }
   if (confounded) {
-    return {
-      required: true, satisfied: false, evidence: labels,
-      reason: 'Single-step business-logic transition is confounded by another mutating exchange inside the cited [before..after] window.',
-    }
+    return no('Single-step business-logic transition is confounded by another mutating exchange inside the cited [before..after] window.')
   }
 
   if (labels.persisted && !attributable && !labels.oracleDeclared) {
-    return {
-      required: true,
-      satisfied: false,
-      reason: `The state delta (${labels.changedFields.slice(0, 6).join(', ')}) does not reflect any value this probe sent; a concurrent writer cannot be excluded, so it is not this proof's impact.`,
-      evidence: labels,
-    }
+    return no(`The state delta (${labels.changedFields.slice(0, 6).join(', ')}) does not reflect any value this probe sent; a concurrent writer cannot be excluded, so it is not this proof's impact.`)
   }
   // Create-time caller-chosen money value requires declared invariant event.
   const priceOnly = labels.protectedFields.length > 0 && labels.protectedFields.every(isPriceField)
   if (labels.persisted && priceOnly && !labels.oracleDeclared) {
-    return {
-      required: true,
-      satisfied: false,
-      reason: `A caller-chosen money value (${labels.protectedFields.slice(0, 6).join(', ')}) persisted, but no invariant event is declared and no control arm binds the value: a caller-supplied amount is not an invariant violation.`,
-      evidence: labels,
-    }
+    return no(`A caller-chosen money value (${labels.protectedFields.slice(0, 6).join(', ')}) persisted, but no invariant event is declared and no control arm binds the value: a caller-supplied amount is not an invariant violation.`)
   }
   // R3-12: An authorized single-step persistence of a numeric balance/credit/seat/counter protected
   // field (e.g. honest wallet deposit, credit topup, cart quantity update) MUST NOT confirm solely
@@ -3249,30 +3073,19 @@ export function assessBusinessLogicImpact(input: ImpactInput): BusinessLogicAsse
     protectedFields: labels.protectedFields,
   })
   if (labels.persisted && labels.protectedFields.length > 0 && !directProtectedTamper && !labels.oracleDeclared) {
-    return {
-      required: true,
-      satisfied: false,
-      reason: `Authorized accumulator/counter update on protected field(s) (${labels.protectedFields.slice(0, 6).join(', ')}) without a refusal/bound control, crossed invariant bound, peer boundary, direct field overwrite tamper, or declared invariant event is normal accounting, not a business-logic violation.`,
-      evidence: labels,
-    }
+    return no(`Authorized accumulator/counter update on protected field(s) (${labels.protectedFields.slice(0, 6).join(', ')}) without a refusal/bound control, crossed invariant bound, peer boundary, direct field overwrite tamper, or declared invariant event is normal accounting, not a business-logic violation.`)
   }
   // R2-C-7: `resourceBound` is attribution-only and deliberately excluded from the impact gate.
   if (labels.persisted && (directProtectedTamper || labels.oracleDeclared)) {
     return {
-      required: true,
-      satisfied: true,
+      required: true, satisfied: true,
       reason: `Persisted ${labels.protectedFields.length ? `protected field(s) ${labels.protectedFields.slice(0, 6).join(', ')}` : 'state change with a declared invariant event'}${labels.oracleDeclared ? `; oracle ${input.oracleEvents!.join(',')}` : ''}`,
       evidence: labels,
     }
   }
-  return {
-    required: true,
-    satisfied: false,
-    reason: labels.persisted
+  return no(labels.persisted
       ? `The mutation persisted only non-protected field(s) (${labels.changedFields.slice(0, 6).join(', ') || 'none'}) by an entitled actor in its own tenant: a self-service state change is not a business-invariant violation (no persisted peer boundary, no refusal/bound-backed repeated terminal transition, no protected field, no declared invariant event).`
-      : 'No before/after readback proves the asserted invariant moved; the mutation response echo is not a state delta.',
-    evidence: labels,
-  }
+      : 'No before/after readback proves the asserted invariant moved; the mutation response echo is not a state delta.')
 }
 
 // --- Boolean differential — delegated to src/server/proof-kernel/boolean-differential.ts (R3-17) ---
@@ -3616,15 +3429,9 @@ function controlMatchesInjectionShape(control: ImpactStep, probe: ImpactStep): b
 }
 
 /**
- * Injection confirmation requires a positive semantic oracle:
- *  - an engine/dialect error fingerprint present in the probe (after full-carrier echo stripping),
- *    aligned with the claimed family when supplied, and absent from a same-route/same-shape control;
- *  - a paired boolean differential triangle with a stable structural delta across >=2 rounds;
- *  - a timing arm outside the control envelope (>3x, control < 1s);
- *  - a verified out-of-band callback; or
- *  - the narrow status-only boolean exception (benign 2xx baseline + 2xx tautology + <500
- *    contradiction, same request shape apart from the predicate).
- * A single 200 -> 500 (or 200 -> 4xx) transition never confirms.
+ * Injection needs a positive semantic oracle: an echo-stripped, family-aligned engine error absent from a same-shape
+ * control; a stable >=2-round boolean triangle; a timing arm >3x a <1s control; a verified OOB callback; or the narrow
+ * status-only boolean exception. A lone 200 -> 500/4xx transition never confirms.
  */
 export function assessInjectionImpact(input: ImpactInput): ImpactAssessment {
   const steps = input.steps
@@ -3672,8 +3479,7 @@ export function assessInjectionImpact(input: ImpactInput): ImpactAssessment {
     if (assessment.satisfied) {
       evidence.booleanRounds = input.injection.rounds.length
       return {
-        required: true,
-        satisfied: true,
+        required: true, satisfied: true,
         reason: `Injection boolean differential: ${assessment.reason}`,
         evidence: { ...evidence, boolean: assessment.evidence },
       }
@@ -3759,8 +3565,7 @@ export function assessInjectionImpact(input: ImpactInput): ImpactAssessment {
   }
   const divergence = assessStatusOnlyDivergence(steps)
   return {
-    required: true,
-    satisfied: false,
+    required: true, satisfied: false,
     reason: `Injection claim has no positive semantic oracle: ${divergence.reason} Add an engine/dialect error fingerprint backed by a same-route/same-shape control, a paired boolean differential triangle with a stable structural delta, a >3x timing arm, a verified OOB callback, or the paired status-boolean contrast (benign 2xx baseline + 2xx tautology + <500 contradiction).`,
     evidence: { ...evidence, statusOnly: divergence.statusOnly, statusReason: divergence.reason },
   }
@@ -3824,12 +3629,8 @@ function stripInertRawTextElements(html: string): string {
 }
 
 /**
- * True when `nonce` appears inside an unescaped executable markup context in `body`:
- *  1. inside a `<script ...>...</script>` tag (open-tag attributes or script body);
- *  2. inside an inline `on<event>=` attribute value on an unescaped HTML tag; or
- *  3. inside an executable `javascript:` / `vbscript:` URI attribute value on an HTML tag.
- * Plain text (`<p>nonce</p>`), entity-escaped markup (`&lt;script&gt;nonce&lt;/script&gt;`),
- * comments, inert raw-text blocks, and unrelated static `<script src="/app.js">` tags return false.
+ * `nonce` sits in an unescaped executable context: a `<script>` tag (attributes or body), an inline `on<event>=` value,
+ * or a `javascript:`/`vbscript:` URI attribute. Text, entity-escaped markup, comments and static scripts return false.
  */
 export function hasNonceInExecutableMarkupContext(body: string, nonce: string): boolean {
   if (!body || !nonce) return false
@@ -3920,17 +3721,9 @@ function stepRequestCarriesNonce(step: ImpactStep, nonce: string): boolean {
 }
 
 /**
- * Client-script / markup impact oracle (`R2-C-5`).
- * Confirms ONLY when EITHER:
- *  (A) Host-attested browser execution is recorded (`browserExecutionAttested: true` or a
- *      host-trusted `browser_xss_executed`/`dom_xss_executed` event); OR
- *  (B) For HTTP markup checks, ALL of the following hold simultaneously:
- *      1. A host-minted probe nonce (`input.probeNonces`) was carried in the probe request (or a
- *         preceding non-control mutating step for stored markup);
- *      2. A same-route control response exists and the nonce is absent from every control response;
- *      3. The probe response declares an HTML/XHTML/SVG `Content-Type`; and
- *      4. That exact nonce appears inside an unescaped executable markup context in the probe body.
- * Arbitrary static `<script>` tags and generic `plantedMarker` identifier harvesting are removed.
+ * Markup impact oracle (`R2-C-5`): confirms ONLY on (A) host-attested browser execution, or (B) a host-minted probe nonce
+ * carried by the probe (or a prior non-control mutation), absent from every same-route control, inside an unescaped
+ * executable markup context of an HTML/XHTML/SVG probe response. Static `<script>` tags never count.
  */
 export function assessMarkupImpact(input: ImpactInput): MarkupAssessment {
   const probes = input.steps.filter(step => step.arm === 'probe' && isSuccess(step.status))
@@ -4092,21 +3885,22 @@ export function assessCsrfImpact(input: ImpactInput & { targetOrigin?: string | 
     persisted: false,
     oracleDeclared: hasOracle(input.oracleEvents, ['csrf_state_change']),
   }
-  if (!mutatingProbe) return { required: true, satisfied: false, reason: 'CSRF claim has no successful state-changing probe step.', evidence: labels }
-  const csrfOriginGap = firstOriginGap(steps, mutatingProbe); if (csrfOriginGap) return { required: true, satisfied: false, reason: `${csrfOriginGap.rejectedBy}: ${csrfOriginGap.reason}`, evidence: labels }
+  const no = (reason: string): CsrfAssessment => ({ required: true, satisfied: false, reason, evidence: labels })
+  if (!mutatingProbe) return no('CSRF claim has no successful state-changing probe step.')
+  const csrfOriginGap = firstOriginGap(steps, mutatingProbe); if (csrfOriginGap) return no(`${csrfOriginGap.rejectedBy}: ${csrfOriginGap.reason}`)
   const auth = mutatingProbe.actor.auth
   if (auth === 'bearer' || auth === 'header') {
-    return { required: true, satisfied: false, reason: `CSRF claim dismissed: the probe authenticates with ${auth} credentials, which a cross-site form cannot attach (not CSRF-able).`, evidence: labels }
+    return no(`CSRF claim dismissed: the probe authenticates with ${auth} credentials, which a cross-site form cannot attach (not CSRF-able).`)
   }
   if (auth !== 'cookie') {
-    return { required: true, satisfied: false, reason: 'CSRF claim dismissed: no ambient browser cookie is recorded for the probe actor, so the request is not browser-reachable as a CSRF.', evidence: labels }
+    return no('CSRF claim dismissed: no ambient browser cookie is recorded for the probe actor, so the request is not browser-reachable as a CSRF.')
   }
   const sameSite = (labels.sameSite ?? '').toLowerCase()
   if (sameSite === 'strict') {
-    return { required: true, satisfied: false, reason: 'CSRF claim dismissed: the session cookie is SameSite=Strict, so a cross-site request cannot carry it.', evidence: labels }
+    return no('CSRF claim dismissed: the session cookie is SameSite=Strict, so a cross-site request cannot carry it.')
   }
   if (sameSite === 'lax' && !isReadMethod(mutatingProbe.method)) {
-    return { required: true, satisfied: false, reason: `CSRF claim dismissed: the session cookie is SameSite=Lax and ${mutatingProbe.method} is not a top-level GET/HEAD navigation, so the cookie is not attached.`, evidence: labels }
+    return no(`CSRF claim dismissed: the session cookie is SameSite=Lax and ${mutatingProbe.method} is not a top-level GET/HEAD navigation, so the cookie is not attached.`)
   }
   const originHeader = headerValue(mutatingProbe.requestHeaders, 'origin')
   const referer = headerValue(mutatingProbe.requestHeaders, 'referer')
@@ -4115,15 +3909,15 @@ export function assessCsrfImpact(input: ImpactInput & { targetOrigin?: string | 
   const crossSite = Boolean(targetHost && requestHost && requestHost !== targetHost)
   labels.crossSite = crossSite
   if (!crossSite) {
-    return { required: true, satisfied: false, reason: 'CSRF claim dismissed: the recorded request is same-origin (or carries no foreign Origin/Referer), so it is not a cross-site request.', evidence: labels }
+    return no('CSRF claim dismissed: the recorded request is same-origin (or carries no foreign Origin/Referer), so it is not a cross-site request.')
   }
   if (!labels.oracleDeclared) {
-    return { required: true, satisfied: false, reason: 'CSRF claim dismissed: the route does not carry a csrf_state_change impact oracle, so a token-less write on it has no modelled impact.', evidence: labels }
+    return no('CSRF claim dismissed: the route does not carry a csrf_state_change impact oracle, so a token-less write on it has no modelled impact.')
   }
   const persistence = findPersistence(steps, mutatingProbe)
   labels.persisted = persistence.persisted
   if (!persistence.persisted) {
-    return { required: true, satisfied: false, reason: `CSRF claim accepted the request but no state change persisted: ${persistence.reason}.`, evidence: labels }
+    return no(`CSRF claim accepted the request but no state change persisted: ${persistence.reason}.`)
   }
   return { required: true, satisfied: true, reason: `Cross-site form POST carried the ambient SameSite=${labels.sameSite ?? 'unspecified'} cookie, the csrf_state_change oracle is declared, and ${persistence.reason}.`, evidence: labels }
 }

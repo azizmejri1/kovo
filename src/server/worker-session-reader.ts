@@ -1,10 +1,9 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { asc, eq } from 'drizzle-orm'
 import { isLocalLabEnvEnabled } from '../domain.ts'
 import type { RequestBroker } from './boundary/transport/broker.ts'
-import { listMountedRepos, projectReposDir } from './remediation/github-connector.ts'
+import { mountedRepoReaderPort } from './core/ports/storage-boundary-ports.ts'
 import { globalKillSwitch, KillSwitchTrippedError } from './kill-switch.ts'
 import type { GlobalKillSwitch } from './kill-switch.ts'
 import { detectSessionExpiry, PersonaAuthManager } from './boundary/auth/persona-auth.ts'
@@ -12,7 +11,6 @@ import { personaSecrets, refreshPersonaSession, resolveRunPersonas } from './bou
 import { loadKeyring, requireRedactionKeyring } from './core/result/stage-result.ts'
 import { redact } from './redact.ts'
 import type { NamedSecret } from './redact.ts'
-import * as tables from './storage/schema.ts'
 import type { Store } from './store.ts'
 
 export interface WorkerSessionToolCall {
@@ -196,11 +194,7 @@ function extractResultText(content: unknown, secrets: readonly NamedSecret[]): s
 
 export function readWorkerSession(storage: Store, runId: string, workerId: string): WorkerSessionData {
   const run = storage.run(runId)
-  const assignment = storage.db
-    .select()
-    .from(tables.assignments)
-    .where(eq(tables.assignments.id, workerId))
-    .get()
+  const assignment = storage.runTelemetryRows.assignment(workerId)
   if (!assignment || assignment.runId !== run.id) {
     throw new Error('Worker assignment not found.')
   }
@@ -290,12 +284,7 @@ export function readWorkerSession(storage: Store, runId: string, workerId: strin
     }
   }
 
-  const evidenceRows = storage.db
-    .select()
-    .from(tables.evidence)
-    .where(eq(tables.evidence.assignmentId, assignment.id))
-    .orderBy(asc(tables.evidence.createdAt))
-    .all()
+  const evidenceRows = storage.runTelemetryRows.assignmentEvidence(assignment.id)
 
   const artifacts: WorkerShellArtifact[] = []
   for (const ev of evidenceRows) {
@@ -350,8 +339,9 @@ export function readWorkerSession(storage: Store, runId: string, workerId: strin
  * `<dataDir>/repos/<projectId>` when no synced `<owner>/<repo>` directory exists.
  */
 export function resolvePrimaryLabRepoDir(dataDir: string, projectId: string, preferredRepo?: string): string {
-  const baseDir = projectReposDir(dataDir, projectId)
-  const mountedRepos = listMountedRepos(baseDir)
+  const repos = mountedRepoReaderPort()
+  const baseDir = repos.projectReposDir(dataDir, projectId)
+  const mountedRepos = repos.listMountedRepos(baseDir)
   if (!mountedRepos.length) return baseDir
 
   const normalizedWanted = preferredRepo?.trim().replace(/^\/?repos\//, '').replace(/^\/+|\/+$/g, '')

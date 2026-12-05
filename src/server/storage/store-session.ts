@@ -186,6 +186,30 @@ export interface MigrationRunReport {
  * stamping `PRAGMA user_version` inside the same `BEGIN EXCLUSIVE` transaction.
  * Fails fast with `SchemaDowngradeError` when `dbVersion > maxSupportedVersion`.
  */
+/** Schema-introspection helpers over a raw SQLite handle (migrations and startup drift repair). */
+export function sqliteMigrationContext(client: DatabaseSync): MigrationContext {
+  return {
+    client,
+    tableExists(table: string): boolean {
+      const row = client.prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+      ).get(table) as { name?: string } | undefined
+      return Boolean(row?.name)
+    },
+    existingColumns(table: string): Set<string> {
+      const rows = client.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>
+      return new Set(rows.map(r => r.name))
+    },
+    ensureColumn(table: string, column: string, definition: string): boolean {
+      if (!this.existingColumns(table).has(column)) {
+        client.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`)
+        return true
+      }
+      return false
+    },
+  }
+}
+
 export function runSqliteMigrations(
   client: DatabaseSync,
   steps: readonly MigrationStep[],
@@ -209,26 +233,7 @@ export function runSqliteMigrations(
     throw new SchemaDowngradeError(currentVersion, targetVersion)
   }
 
-  const ctx: MigrationContext = {
-    client,
-    tableExists(table: string): boolean {
-      const row = client.prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
-      ).get(table) as { name?: string } | undefined
-      return Boolean(row?.name)
-    },
-    existingColumns(table: string): Set<string> {
-      const rows = client.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>
-      return new Set(rows.map(r => r.name))
-    },
-    ensureColumn(table: string, column: string, definition: string): boolean {
-      if (!this.existingColumns(table).has(column)) {
-        client.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`)
-        return true
-      }
-      return false
-    },
-  }
+  const ctx = sqliteMigrationContext(client)
 
   const applied: Array<{ version: number; name: string }> = []
   let activeVersion = currentVersion

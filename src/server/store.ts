@@ -9,7 +9,6 @@ import type { ArtifactTtlPolicy, ArtifactTtlPurgeResult } from './storage/artifa
 import type { NamedSecret } from './redact.ts'
 import { CapabilityLedger, type CapabilityLedgerOptions } from './capability-ledger.ts'
 import { SqliteNonceLedgerPersistence } from './storage/repos/nonces.ts'
-import { FindingCodec } from './core/dedup/finding-codec.ts'
 import { cancelOobDrainForRun } from './core/ports/oob-drain.ts'
 import { listStoredProjectPersonas } from './storage/store-facade-personas.ts'
 import { recordStoreStartupReclaimedContainers } from './core/ports/lifecycle.ts'
@@ -18,11 +17,20 @@ import { FindingsRepository } from './storage/repos/findings.ts'
 import { ProjectsRepository } from './storage/store-projects.ts'
 import { RunsRepository } from './storage/repos/runs.ts'
 import { buildStoreMigrations } from './storage/store-facade-migrations.ts'
-import { hasSqliteJsonSupport, installPromotedFindingSyncTriggers, verifyStoreSchema } from './storage/store-facade-schema.ts'
+import { hasSqliteJsonSupport, verifyStoreSchema } from './storage/store-facade-schema.ts'
+import { initStoreFts, recordStoreSettings, repairKnownSchemaDrift } from './storage/store-facade-startup.ts'
+import { buildTenantScopedStore } from './storage/store-facade-tenant.ts'
+import { projectDetailWithRollups, workspaceSummaryWithRollups } from './storage/store-facade-rollups.ts'
+import { BoundaryRowsRepository } from './storage/repos/boundary-rows.ts'
+import { ModelProfilesRepository } from './storage/repos/model-profiles.ts'
+import { RunTelemetryRowsRepository } from './storage/repos/run-telemetry-rows.ts'
+import { registerDefaultStoreAccessor } from './core/ports/storage-boundary-ports.ts'
+// Loads the durable OOB relay, which registers the canary broker's relay factory port.
+import './storage/oob-relay.ts'
 import {
   DEFAULT_FTS_MAX_BODY_BYTES, DEFAULT_FTS_MODE, DEFAULT_MAX_FULL_FTS_DB_BYTES, FtsModeRefusedError,
   MAX_FTS_MAX_BODY_BYTES, MIN_FTS_MAX_BODY_BYTES, SQLITE_DEFAULT_BUSY_TIMEOUT_MS, SQLITE_JOURNAL_SIZE_LIMIT_BYTES, StoreSession,
-  TenantScopedSession, capUtf8Bytes, dataDirectory, ftsModes, openSqliteDatabase, runSqliteMigrations, safeFileSize,
+  capUtf8Bytes, dataDirectory, ftsModes, openSqliteDatabase, runSqliteMigrations, safeFileSize,
   type DbSession, type FtsMode, type MigrationContext, type MigrationRunReport, type MigrationStep, type StoreOptions,
 } from './storage/store-session.ts'
 
@@ -119,11 +127,6 @@ export {
   type WorkspaceSummary,
 } from './storage/store-session.ts'
 
-/** C3-P1 KIS: diagnostic-only, secret-free kernel-input snapshots (read offline by `scripts/kovo-why.ts`). */
-const KERNEL_INPUT_SNAPSHOTS_DDL = `CREATE TABLE IF NOT EXISTS kernel_input_snapshots (id TEXT PRIMARY KEY NOT NULL,
-  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, attempt_index INTEGER NOT NULL, oracle TEXT NOT NULL, op_id TEXT,
-  outcome TEXT NOT NULL, reason_code TEXT, snapshot_json TEXT NOT NULL, created_at TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS kernel_input_snapshots_run ON kernel_input_snapshots (run_id, attempt_index);`
 /** Finite per-exchange cap on persisted (already redacted) request bodies; truncation is reported to the caller. */
 const REQ_BODY_ARTIFACT_MAX_BYTES = 256 * 1024
 export type KernelInputSnapshotRow = typeof tables.kernelInputSnapshots.$inferSelect
@@ -195,83 +198,6 @@ function installConfirmationGuards(ctx: MigrationContext, jsonSupported = hasSql
   ctx.client.exec(guard('findings_confirmation_evidence_update', 'UPDATE OF verification_class, replay_spec_id, finding, verification_tier'))
 }
 
-function buildAdHocMigrationContext(client: DatabaseSync): MigrationContext {
-  return {
-    client,
-    tableExists(table: string): boolean {
-      const row = client.prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
-      ).get(table) as { name?: string } | undefined
-      return Boolean(row?.name)
-    },
-    existingColumns(table: string): Set<string> {
-      const rows = client.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>
-      return new Set(rows.map(r => r.name))
-    },
-    ensureColumn(table: string, column: string, definition: string): boolean {
-      if (!this.existingColumns(table).has(column)) {
-        client.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`)
-        return true
-      }
-      return false
-    },
-  }
-}
-
-/**
- * Idempotent startup repair for existing user data directories that may have been stamped at
- * v10/v11 prior to R2-12 (missing historical v10 promoted columns / ops created_at / v11 lease
- * columns, or pre-R2-12 confirmation triggers). Deliberately scoped to known historical columns
- * so unexpected / injected schema drift still fails closed in `Store.verifySchema()`.
- */
-function repairKnownSchemaDrift(client: DatabaseSync, jsonSupported: boolean): void {
-  const ctx = buildAdHocMigrationContext(client)
-  if (ctx.tableExists('operations')) {
-    const addedCreatedAt = ctx.ensureColumn('operations', 'created_at', 'INTEGER NOT NULL DEFAULT 0')
-    if (addedCreatedAt) {
-      client.prepare('UPDATE operations SET created_at = ? WHERE created_at = 0').run(Date.now())
-      client.exec('CREATE INDEX IF NOT EXISTS operations_created ON operations (created_at);')
-    }
-  }
-  if (ctx.tableExists('findings')) {
-    const addedPromoted = [
-      ctx.ensureColumn('findings', 'status', "TEXT NOT NULL DEFAULT 'pending'"),
-      ctx.ensureColumn('findings', 'severity', "TEXT NOT NULL DEFAULT 'medium'"),
-      ctx.ensureColumn('findings', 'cwe', 'TEXT'),
-      ctx.ensureColumn('findings', 'origin', "TEXT NOT NULL DEFAULT ''"),
-      ctx.ensureColumn('findings', 'triage_status', "TEXT NOT NULL DEFAULT 'open'"),
-    ].some(Boolean)
-    if (addedPromoted) {
-      FindingCodec.backfillPromotedColumns(client)
-      client.exec(`
-        CREATE INDEX IF NOT EXISTS findings_run_verified
-          ON findings (run_id, verification_class, superseded_by_finding_id);
-        CREATE INDEX IF NOT EXISTS findings_run_status_severity
-          ON findings (run_id, status, severity);
-        CREATE INDEX IF NOT EXISTS findings_run_triage
-          ON findings (run_id, triage_status);
-        CREATE INDEX IF NOT EXISTS findings_run_origin_cwe
-          ON findings (run_id, origin, cwe);
-      `)
-      installPromotedFindingSyncTriggers(ctx, jsonSupported)
-    }
-  }
-  if (ctx.tableExists('approval_leases')) {
-    ctx.ensureColumn('approval_leases', 'lease_scope', "TEXT NOT NULL DEFAULT 'route' CHECK (lease_scope IN ('route', 'prefix', 'host_nondestructive'))")
-    ctx.ensureColumn('approval_leases', 'max_uses', 'INTEGER')
-    ctx.ensureColumn('approval_leases', 'cross_persona', 'INTEGER NOT NULL DEFAULT 0')
-  }
-  if (ctx.tableExists('personas')) {
-    ctx.ensureColumn('personas', 'tenant_ref', 'TEXT')
-    ctx.ensureColumn('personas', 'privilege', 'TEXT')
-  }
-  if (ctx.tableExists('runs')) ctx.ensureColumn('runs', 'allow_web_search', 'INTEGER NOT NULL DEFAULT 1')
-  if (ctx.tableExists('broker_exchanges')) { ctx.ensureColumn('broker_exchanges', 'req_body_artifact_id', 'TEXT'); ctx.ensureColumn('broker_exchanges', 'credential_fingerprint', 'TEXT') } // C3-P1 S6/KIS + C10 principal fingerprint (additive)
-  if (ctx.tableExists('runs')) client.exec(KERNEL_INPUT_SNAPSHOTS_DDL)
-  // Always ensure confirmation triggers match the current strict R2-12 SQL definition.
-  installConfirmationGuards(ctx, jsonSupported)
-}
-
 const STORE_MIGRATIONS: readonly MigrationStep[] = buildStoreMigrations({ installConfirmationGuards })
 
 export class Store {
@@ -306,6 +232,10 @@ export class Store {
   readonly findingsRepo: FindingsRepository
   readonly runsRepo: RunsRepository
   readonly nonceLedgerPersistence: SqliteNonceLedgerPersistence
+  /** Persona / canary / project-asset / run-write rows for the boundary layer (`BoundaryRowsPort`). */
+  readonly boundaryRows: BoundaryRowsRepository
+  readonly modelProfileRows: ModelProfilesRepository
+  readonly runTelemetryRows: RunTelemetryRowsRepository
   private readonly processLock: DatabaseSync
   private readonly emitter = new EventEmitter()
   private ftsAvailable = false
@@ -366,7 +296,7 @@ export class Store {
       this.db = drizzle({ client: this.client })
       this.migrationReport = runSqliteMigrations(rawClient, STORE_MIGRATIONS)
       const jsonSupported = hasSqliteJsonSupport(rawClient)
-      repairKnownSchemaDrift(rawClient, jsonSupported)
+      repairKnownSchemaDrift(rawClient, jsonSupported, installConfirmationGuards)
       Store.verifySchema(rawClient)
       // v6.2 full-body FTS size guard: refuse to switch on an expensive index over a database that is
       // already large unless the operator explicitly forced it. Release the process lock so a
@@ -377,10 +307,12 @@ export class Store {
           throw new FtsModeRefusedError(dbBytes, this.maxFullFtsDbBytes)
         }
       }
-      this.initFts()
+      const fts = initStoreFts(this.client, this.ftsMode)
+      this.ftsAvailable = fts.ftsAvailable
+      this.ftsTableExists = fts.ftsTableExists
       const current = this.db.select().from(tables.workspaces).limit(1).get()
       this.workspace = current ?? this.db.insert(tables.workspaces).values({ id: randomUUID(), actorId: randomUUID(), name: 'Personal workspace', createdAt: Date.now() }).returning().get()
-      this.recordStoreSettings()
+      recordStoreSettings(this.client, this.ftsMode, this.ftsMaxBodyBytes)
       this.session = new StoreSession({
         db: this.db, client: this.client, rawClient, workspace: this.workspace, directory: this.directory,
         emitter: this.emitter, ftsMode: this.ftsMode, ftsMaxBodyBytes: this.ftsMaxBodyBytes,
@@ -391,6 +323,9 @@ export class Store {
       this.findingsRepo = new FindingsRepository(this.session)
       this.runsRepo = new RunsRepository(this.session, this.projectsRepo, this.findingsRepo)
       this.nonceLedgerPersistence = new SqliteNonceLedgerPersistence(this.client)
+      this.boundaryRows = new BoundaryRowsRepository(this, this.workspace.id)
+      this.modelProfileRows = new ModelProfilesRepository(this, this.workspace.id)
+      this.runTelemetryRows = new RunTelemetryRowsRepository(this)
       if (options.autoRecover !== false) recordStoreStartupReclaimedContainers(this, this.recover().reclaimedContainers)
     } catch (error) {
       if (rawClient) {
@@ -409,78 +344,6 @@ export class Store {
   capabilityLedger(runId: string, options: Omit<CapabilityLedgerOptions, 'runId'> = {}): CapabilityLedger {
     return new CapabilityLedger(this.client, { ...options, runId })
   }
-
-  /** Durably record the storage/FTS configuration this DB was opened with. */
-  private recordStoreSettings() {
-    const upsert = this.client.prepare(
-      'INSERT INTO store_settings (key, value, updated_at) VALUES (?, ?, ?) '
-      + 'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
-    )
-    const now = Date.now()
-    upsert.run('fts_mode', this.ftsMode, now)
-    upsert.run('fts_max_body_bytes', String(this.ftsMaxBodyBytes), now)
-  }
-
-  private initFts() {
-    // Mode `off`: do not create a new index and do not write/query FTS rows. A pre-existing table
-    // (from an earlier `preview`/`full` process) is preserved so re-enabling search is lossless.
-    if (this.ftsMode === 'off') {
-      const existing = this.client.prepare(
-        "SELECT count(*) AS c FROM sqlite_master WHERE type = 'table' AND name = 'broker_exchanges_fts'",
-      ).get() as { c?: number } | undefined
-      this.ftsTableExists = Number(existing?.c ?? 0) > 0
-      this.ftsAvailable = false
-      if (this.ftsTableExists) this.ensureFtsCascadeTrigger()
-      return
-    }
-    try {
-      this.client.exec(`
-        CREATE VIRTUAL TABLE IF NOT EXISTS broker_exchanges_fts USING fts5(
-          exchange_id UNINDEXED,
-          run_id UNINDEXED,
-          origin,
-          method,
-          path_and_query,
-          req_headers,
-          resp_headers,
-          body_preview,
-          tokenize='trigram'
-        );
-      `)
-      this.ftsAvailable = true
-    } catch {
-      try {
-        this.client.exec(`
-          CREATE VIRTUAL TABLE IF NOT EXISTS broker_exchanges_fts USING fts5(
-            exchange_id UNINDEXED,
-            run_id UNINDEXED,
-            origin,
-            method,
-            path_and_query,
-            req_headers,
-            resp_headers,
-            body_preview
-          );
-        `)
-        this.ftsAvailable = true
-      } catch {
-        this.ftsAvailable = false
-      }
-    }
-    this.ftsTableExists = this.ftsAvailable
-    if (this.ftsTableExists) this.ensureFtsCascadeTrigger()
-  }
-
-  private ensureFtsCascadeTrigger() {
-    this.client.exec(`
-      CREATE TRIGGER IF NOT EXISTS runs_after_delete_fts
-        AFTER DELETE ON runs
-        BEGIN
-          DELETE FROM broker_exchanges_fts WHERE run_id = OLD.id;
-        END;
-    `)
-  }
-
 
   close() {
     try { this.flushNow() } catch { /* teardown is best-effort */ }
@@ -526,38 +389,7 @@ export class Store {
   project(...args: Parameters<ProjectsRepository['project']>) { return this.projectsRepo.project(...args) }
   listWorkspace() { return this.projectsRepo.listWorkspace() }
   workspaceSummary(...args: Parameters<ProjectsRepository['workspaceSummary']>) {
-    const summary = this.projectsRepo.workspaceSummary(...args)
-    const runIds = [
-      ...summary.projects.map(p => p.latestRun?.id).filter((id): id is string => Boolean(id)),
-      ...summary.recentRuns.map(r => r.id),
-    ]
-    if (!runIds.length) return summary
-    const rollups = this.findingsRepo.rollupFindingCountsByRunIds(runIds)
-    return {
-      ...summary,
-      projects: summary.projects.map(project => {
-        if (!project.latestRun) return project
-        const rollup = rollups.get(project.latestRun.id)
-        if (!rollup) return project
-        return {
-          ...project,
-          latestRun: {
-            ...project.latestRun,
-            confirmedCount: rollup.confirmedCount,
-            findingCount: rollup.findingCount,
-          },
-        }
-      }),
-      recentRuns: summary.recentRuns.map(run => {
-        const rollup = rollups.get(run.id)
-        if (!rollup) return run
-        return {
-          ...run,
-          confirmedCount: rollup.confirmedCount,
-          findings: rollup.findingCount,
-        }
-      }),
-    }
+    return workspaceSummaryWithRollups(this.projectsRepo, this.findingsRepo, ...args)
   }
   listProjectSpecs(...args: Parameters<ProjectsRepository['listProjectSpecs']>) { return this.projectsRepo.listProjectSpecs(...args) }
   listProjectSpecsFull(...args: Parameters<ProjectsRepository['listProjectSpecsFull']>) { return this.projectsRepo.listProjectSpecsFull(...args) }
@@ -566,21 +398,7 @@ export class Store {
   upsertProjectSpecRaw(...args: Parameters<ProjectsRepository['upsertProjectSpecRaw']>) { return this.projectsRepo.upsertProjectSpecRaw(...args) }
   deleteProjectSpec(...args: Parameters<ProjectsRepository['deleteProjectSpec']>) { return this.projectsRepo.deleteProjectSpec(...args) }
   projectDetail(...args: Parameters<ProjectsRepository['projectDetail']>) {
-    const detail = this.projectsRepo.projectDetail(...args)
-    if (!detail.runs.length) return detail
-    const rollups = this.findingsRepo.rollupFindingCountsByRunIds(detail.runs.map(r => r.id))
-    return {
-      ...detail,
-      runs: detail.runs.map(run => {
-        const rollup = rollups.get(run.id)
-        if (!rollup) return run
-        return {
-          ...run,
-          confirmedCount: rollup.confirmedCount,
-          findingCount: rollup.findingCount,
-        }
-      }),
-    }
+    return projectDetailWithRollups(this.projectsRepo, this.findingsRepo, ...args)
   }
   deleteProject(...args: Parameters<ProjectsRepository['deleteProject']>) { return this.projectsRepo.deleteProject(...args) }
   createProject(...args: Parameters<ProjectsRepository['createProject']>) { return this.projectsRepo.createProject(...args) }
@@ -773,168 +591,7 @@ export class Store {
    * `store.forTenant('default')`.
    */
   forTenant(tenantId: string) {
-    const scopedSession = new TenantScopedSession(this.session, tenantId)
-    const projectsRepo = new ProjectsRepository(scopedSession)
-    const findingsRepo = new FindingsRepository(scopedSession)
-    const runsRepo = new RunsRepository(scopedSession, projectsRepo, findingsRepo)
-    return {
-      tenantId: scopedSession.tenantId,
-      workspace: scopedSession.workspace,
-      directory: scopedSession.directory,
-      session: scopedSession as DbSession,
-      projectsRepo,
-      findingsRepo,
-      runsRepo,
-      flushNow: () => scopedSession.flushNow(),
-      transaction: <T>(fn: () => T, options?: { behavior?: 'deferred' | 'immediate' | 'exclusive' }) =>
-        scopedSession.transaction(fn, options),
-      afterCommit: (fn: () => void) => scopedSession.afterCommit(fn),
-      writeBlob: (content: string, secrets?: Parameters<DbSession['writeBlob']>[1], runId?: string, durable?: boolean) =>
-        scopedSession.writeBlob(content, secrets, runId, durable, scopedSession.tenantId),
-      readBlob: (blobId: string, runId?: string) =>
-        scopedSession.readBlob(blobId, runId, scopedSession.tenantId),
-      // Projects
-      project: (...args: Parameters<ProjectsRepository['project']>) => projectsRepo.project(...args),
-      listWorkspace: () => projectsRepo.listWorkspace(),
-      workspaceSummary: (...args: Parameters<ProjectsRepository['workspaceSummary']>) => {
-        const summary = projectsRepo.workspaceSummary(...args)
-        const runIds = [
-          ...summary.projects.map(p => p.latestRun?.id).filter((id): id is string => Boolean(id)),
-          ...summary.recentRuns.map(r => r.id),
-        ]
-        if (!runIds.length) return summary
-        const rollups = findingsRepo.rollupFindingCountsByRunIds(runIds)
-        return {
-          ...summary,
-          projects: summary.projects.map(project => {
-            if (!project.latestRun) return project
-            const rollup = rollups.get(project.latestRun.id)
-            if (!rollup) return project
-            return {
-              ...project,
-              latestRun: {
-                ...project.latestRun,
-                confirmedCount: rollup.confirmedCount,
-                findingCount: rollup.findingCount,
-              },
-            }
-          }),
-          recentRuns: summary.recentRuns.map(run => {
-            const rollup = rollups.get(run.id)
-            if (!rollup) return run
-            return {
-              ...run,
-              confirmedCount: rollup.confirmedCount,
-              findings: rollup.findingCount,
-            }
-          }),
-        }
-      },
-      projectDetail: (...args: Parameters<ProjectsRepository['projectDetail']>) => {
-        const detail = projectsRepo.projectDetail(...args)
-        if (!detail.runs.length) return detail
-        const rollups = findingsRepo.rollupFindingCountsByRunIds(detail.runs.map(r => r.id))
-        return {
-          ...detail,
-          runs: detail.runs.map(run => {
-            const rollup = rollups.get(run.id)
-            if (!rollup) return run
-            return {
-              ...run,
-              confirmedCount: rollup.confirmedCount,
-              findingCount: rollup.findingCount,
-            }
-          }),
-        }
-      },
-      createProject: (...args: Parameters<ProjectsRepository['createProject']>) => projectsRepo.createProject(...args),
-      updateProject: (...args: Parameters<ProjectsRepository['updateProject']>) => projectsRepo.updateProject(...args),
-      deleteProject: (...args: Parameters<ProjectsRepository['deleteProject']>) => projectsRepo.deleteProject(...args),
-      listProjectSpecs: (...args: Parameters<ProjectsRepository['listProjectSpecs']>) => projectsRepo.listProjectSpecs(...args),
-      listProjectSpecsFull: (...args: Parameters<ProjectsRepository['listProjectSpecsFull']>) => projectsRepo.listProjectSpecsFull(...args),
-      getProjectSpec: (...args: Parameters<ProjectsRepository['getProjectSpec']>) => projectsRepo.getProjectSpec(...args),
-      importProjectSpec: (...args: Parameters<ProjectsRepository['importProjectSpec']>) => projectsRepo.importProjectSpec(...args),
-      upsertProjectSpecRaw: (...args: Parameters<ProjectsRepository['upsertProjectSpecRaw']>) => projectsRepo.upsertProjectSpecRaw(...args),
-      deleteProjectSpec: (...args: Parameters<ProjectsRepository['deleteProjectSpec']>) => projectsRepo.deleteProjectSpec(...args),
-      addProjectAsset: (...args: Parameters<ProjectsRepository['addProjectAsset']>) => projectsRepo.addProjectAsset(...args),
-      updateProjectAsset: (...args: Parameters<ProjectsRepository['updateProjectAsset']>) => projectsRepo.updateProjectAsset(...args),
-      updateProjectAssetScope: (...args: Parameters<ProjectsRepository['updateProjectAssetScope']>) => projectsRepo.updateProjectAssetScope(...args),
-      deleteProjectAsset: (...args: Parameters<ProjectsRepository['deleteProjectAsset']>) => projectsRepo.deleteProjectAsset(...args),
-      getProjectTenant: (...args: Parameters<ProjectsRepository['getProjectTenant']>) => projectsRepo.getProjectTenant(...args),
-      listProjectsForTenant: () => projectsRepo.listProjectsForTenant(scopedSession.tenantId),
-      // Runs
-      run: (...args: Parameters<RunsRepository['run']>) => runsRepo.run(...args),
-      runDetail: (...args: Parameters<RunsRepository['runDetail']>) => runsRepo.runDetail(...args),
-      runShellSummary: (...args: Parameters<RunsRepository['runShellSummary']>) => runsRepo.runShellSummary(...args),
-      createRun: (...args: Parameters<RunsRepository['createRun']>) => runsRepo.createRun(...args),
-      updateRun: (...args: Parameters<RunsRepository['updateRun']>) => runsRepo.updateRun(...args),
-      deleteRun: (...args: Parameters<RunsRepository['deleteRun']>) => {
-        cancelOobDrainForRun(args[0])
-        return runsRepo.deleteRun(...args)
-      },
-      command: (...args: Parameters<RunsRepository['command']>) => runsRepo.command(...args),
-      listRunsForTenant: () => runsRepo.listRunsForTenant(scopedSession.tenantId),
-      getRunTenant: (...args: Parameters<RunsRepository['getRunTenant']>) => runsRepo.getRunTenant(...args),
-      assertRunTenantAccess: (runId: string, actor?: string) => runsRepo.assertRunTenantAccess(runId, scopedSession.tenantId, actor),
-      appendTenantAuditLog: (input: Omit<Parameters<RunsRepository['appendTenantAuditLog']>[0], 'tenantId'> & { tenantId?: string }) =>
-        runsRepo.appendTenantAuditLog({ ...input, tenantId: input.tenantId ?? scopedSession.tenantId }),
-      listTenantAuditLog: (options?: Parameters<RunsRepository['listTenantAuditLog']>[1]) =>
-        runsRepo.listTenantAuditLog(scopedSession.tenantId, options),
-      verifyTenantAuditLogChain: () => runsRepo.verifyTenantAuditLogChain(scopedSession.tenantId),
-      workerList: (...args: Parameters<RunsRepository['workerList']>) => runsRepo.workerList(...args),
-      worker: (...args: Parameters<RunsRepository['worker']>) => runsRepo.worker(...args),
-      makeWorker: (...args: Parameters<RunsRepository['makeWorker']>) => runsRepo.makeWorker(...args),
-      updateWorker: (...args: Parameters<RunsRepository['updateWorker']>) => runsRepo.updateWorker(...args),
-      listChainSteps: (...args: Parameters<RunsRepository['listChainSteps']>) => runsRepo.listChainSteps(...args),
-      addChainStep: (...args: Parameters<RunsRepository['addChainStep']>) => runsRepo.addChainStep(...args),
-      updateChainStep: (...args: Parameters<RunsRepository['updateChainStep']>) => runsRepo.updateChainStep(...args),
-      suggestCandidateHost: (...args: Parameters<RunsRepository['suggestCandidateHost']>) => runsRepo.suggestCandidateHost(...args),
-      admitDynamicOrigin: (...args: Parameters<RunsRepository['admitDynamicOrigin']>) => runsRepo.admitDynamicOrigin(...args),
-      boardMember: (...args: Parameters<RunsRepository['boardMember']>) => runsRepo.boardMember(...args),
-      listBoardMembers: (...args: Parameters<RunsRepository['listBoardMembers']>) => runsRepo.listBoardMembers(...args),
-      upsertBoardMember: (...args: Parameters<RunsRepository['upsertBoardMember']>) => runsRepo.upsertBoardMember(...args),
-      postBoardMessage: (...args: Parameters<RunsRepository['postBoardMessage']>) => runsRepo.postBoardMessage(...args),
-      listBoardMessages: (...args: Parameters<RunsRepository['listBoardMessages']>) => runsRepo.listBoardMessages(...args),
-      getApprovalRequest: (...args: Parameters<RunsRepository['getApprovalRequest']>) => runsRepo.getApprovalRequest(...args),
-      listApprovalRequests: (...args: Parameters<RunsRepository['listApprovalRequests']>) => runsRepo.listApprovalRequests(...args),
-      createApprovalRequest: (...args: Parameters<RunsRepository['createApprovalRequest']>) => runsRepo.createApprovalRequest(...args),
-      decideApproval: (...args: Parameters<RunsRepository['decideApproval']>) => runsRepo.decideApproval(...args),
-      grantApprovalLease: (...args: Parameters<RunsRepository['grantApprovalLease']>) => runsRepo.grantApprovalLease(...args),
-      listApprovalLeases: (...args: Parameters<RunsRepository['listApprovalLeases']>) => runsRepo.listApprovalLeases(...args),
-      leaseAuthorizes: (...args: Parameters<RunsRepository['leaseAuthorizes']>) => runsRepo.leaseAuthorizes(...args),
-      writeReport: (...args: Parameters<RunsRepository['writeReport']>) => runsRepo.writeReport(...args),
-      eventsAfter: (...args: Parameters<RunsRepository['eventsAfter']>) => runsRepo.eventsAfter(...args),
-      isRunActive: (...args: Parameters<RunsRepository['isRunActive']>) => runsRepo.isRunActive(...args),
-      hasExplicitEnvironmentMode: (...args: Parameters<RunsRepository['hasExplicitEnvironmentMode']>) => runsRepo.hasExplicitEnvironmentMode(...args),
-      // Findings & Exchanges
-      artifact: (...args: Parameters<FindingsRepository['artifact']>) => findingsRepo.artifact(...args),
-      addArtifact: (...args: Parameters<FindingsRepository['addArtifact']>) => findingsRepo.addArtifact(...args),
-      recordExchange: (...args: Parameters<FindingsRepository['recordExchange']>) => findingsRepo.recordExchange(...args),
-      getExchange: (...args: Parameters<FindingsRepository['getExchange']>) => findingsRepo.getExchange(...args),
-      searchExchanges: (...args: Parameters<FindingsRepository['searchExchanges']>) => findingsRepo.searchExchanges(...args),
-      pruneExchanges: (...args: Parameters<FindingsRepository['pruneExchanges']>) => findingsRepo.pruneExchanges(...args),
-      prune: (...args: Parameters<FindingsRepository['prune']>) => findingsRepo.prune(...args),
-      addFact: (...args: Parameters<FindingsRepository['addFact']>) => findingsRepo.addFact(...args),
-      listFacts: (...args: Parameters<FindingsRepository['listFacts']>) => findingsRepo.listFacts(...args),
-      createReplaySpec: (...args: Parameters<FindingsRepository['createReplaySpec']>) => findingsRepo.createReplaySpec(...args),
-      getReplaySpec: (...args: Parameters<FindingsRepository['getReplaySpec']>) => findingsRepo.getReplaySpec(...args),
-      listReplaySpecs: (...args: Parameters<FindingsRepository['listReplaySpecs']>) => findingsRepo.listReplaySpecs(...args),
-      upsertChainFinding: (...args: Parameters<FindingsRepository['upsertChainFinding']>) => findingsRepo.upsertChainFinding(...args),
-      upsertFindingRecord: (...args: Parameters<FindingsRepository['upsertFindingRecord']>) => findingsRepo.upsertFindingRecord(...args),
-      updateProposedFinding: (...args: Parameters<FindingsRepository['updateProposedFinding']>) => findingsRepo.updateProposedFinding(...args),
-      triageFinding: (...args: Parameters<FindingsRepository['triageFinding']>) => findingsRepo.triageFinding(...args),
-      queryFindings: (...args: Parameters<FindingsRepository['queryFindings']>) => findingsRepo.queryFindings(...args),
-      confirmedFindingCount: (...args: Parameters<FindingsRepository['confirmedFindingCount']>) => findingsRepo.confirmedFindingCount(...args),
-      enforceConfirmationEvidence: (...args: Parameters<FindingsRepository['enforceConfirmationEvidence']>) => findingsRepo.enforceConfirmationEvidence(...args),
-      upsertCoverageEntry: (...args: Parameters<FindingsRepository['upsertCoverageEntry']>) => findingsRepo.upsertCoverageEntry(...args),
-      listCoverageEntries: (...args: Parameters<FindingsRepository['listCoverageEntries']>) => findingsRepo.listCoverageEntries(...args),
-      upsertEndpoint: (...args: Parameters<FindingsRepository['upsertEndpoint']>) => findingsRepo.upsertEndpoint(...args),
-      listEndpoints: (...args: Parameters<FindingsRepository['listEndpoints']>) => findingsRepo.listEndpoints(...args),
-      updateEndpointCoverage: (...args: Parameters<FindingsRepository['updateEndpointCoverage']>) => findingsRepo.updateEndpointCoverage(...args),
-      listPatchProposals: (...args: Parameters<FindingsRepository['listPatchProposals']>) => findingsRepo.listPatchProposals(...args),
-      getPatchProposal: (...args: Parameters<FindingsRepository['getPatchProposal']>) => findingsRepo.getPatchProposal(...args),
-      updatePatchProposalReview: (...args: Parameters<FindingsRepository['updatePatchProposalReview']>) => findingsRepo.updatePatchProposalReview(...args),
-    }
+    return buildTenantScopedStore(this.session, tenantId)
   }
 
   /** Deterministically purge expired exchanges, artifacts, and temp files according to `policy`. */
@@ -967,4 +624,12 @@ export function store() {
     registry.set(dir, existing)
   }
   return existing
+}
+
+registerDefaultStoreAccessor(store)
+
+declare module './core/ports/storage-boundary-ports.ts' {
+  interface StorageBoundaryTypeRegistry {
+    store: Store
+  }
 }

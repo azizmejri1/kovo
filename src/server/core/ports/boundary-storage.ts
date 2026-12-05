@@ -10,6 +10,7 @@
 import type { drizzle } from 'drizzle-orm/node-sqlite'
 import type { PublicPersona } from '../../../domain.ts'
 import type { ScopePolicy } from '../scope/policy.ts'
+import type { BoundaryRowsPort } from './storage-boundary-ports.ts'
 
 /** Drizzle handle the storage facade exposes (schema-less `drizzle-orm/node-sqlite` database). */
 type BoundaryDb = ReturnType<typeof drizzle>
@@ -40,6 +41,8 @@ export interface BoundaryStore {
   readonly workspace: { readonly id: string }
   readonly directory: string
   readonly session: { listProjectPersonas(projectId: string): PublicPersona[] }
+  /** Persona / canary / project-asset / run-write rows (`storage/repos/boundary-rows.ts`). */
+  readonly boundaryRows: BoundaryRowsPort
   operate<Result extends { id: string }>(input: { requestId: string }, apply: () => Result): Result
   event(
     runId: string | null,

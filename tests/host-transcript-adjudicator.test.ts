@@ -28,10 +28,7 @@ import {
   type ExperimentPlan,
 } from '../src/server/verify/adjudicator/transcript-adjudicator.ts'
 import { runReproducer } from '../worker/kovo_verify/reproducer.ts'
-import { autoChoreographDirectOracleVerify } from '../src/server/engine/verify-auto-choreograph.ts'
-import type { CrownJewelAsset } from '../src/server/engine/asset-triage.ts'
-import type { BrokerExchangeRecord, CompiledReplayDraft } from '../src/server/engine/causal-autocompiler.ts'
-import type { Option7EngineDeps } from '../src/server/engine/option7-coordinator.ts'
+import { choreographMissingControls, type ChoreographRequest } from '../src/server/verify/inline/verify-auto-choreograph.ts'
 
 const ORIGIN = 'http://127.0.0.1:4980'
 const VICTIM_CANARY = 'kovo_tc_4f9b2c8e1a7d5f3b9c2e4a6d8f1b3c5e'
@@ -379,80 +376,58 @@ test('5: typed MissingFactSlot maps structured oracle rejects and auto-choreogra
   assert.equal(classifyMissingFactSlot('tenancy_canary', 'missing_or_invalid_after_readback'), 'after_readback')
   assert.ok(describeMissingFactRecovery('privileged_control').includes('org_a_owner'))
 
-  // GraphQL auto-choreography: prior query readback + mutation probe -> choreographs priv_control + before/after GraphQL readbacks!
-  const exchanges: BrokerExchangeRecord[] = [
-    {
-      exchangeId: 'ex_1', seq: 1, origin: ORIGIN, method: 'POST', path: '/graphql', status: 200,
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ query: 'query GetSettings { orgSettings { ssoConfig } }' }),
-      personaId: 'org_a_owner',
-      responseJson: { data: { orgSettings: { ssoConfig: 'initial' } } },
-    },
-    {
-      exchangeId: 'ex_2', seq: 2, origin: ORIGIN, method: 'POST', path: '/graphql', status: 200,
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ query: 'mutation UpdateSettings($v: String!) { updateOrgSettings(ssoConfig: $v) { ssoConfig } }', variables: { v: 'changed' } }),
-      personaId: 'org_a_member',
-      responseJson: { data: { updateOrgSettings: { ssoConfig: 'changed' } } },
-    },
-  ]
-  const sentMethods: Array<{ principalId?: string; method: string; path: string }> = []
+  // GraphQL auto-choreography: prior query readback + mutation probe -> v11 choreographs priv_control + before/after GraphQL readbacks!
+  const factLog = new HostFactLog()
+  const gqlHeaders = { 'content-type': 'application/json' }
+  factLog.recordExchange({
+    exchangeId: 'ex_1', origin: ORIGIN, method: 'POST', pathAndQuery: '/graphql', status: 200, requestHeaders: gqlHeaders,
+    rawRequestBody: JSON.stringify({ query: 'query GetSettings { orgSettings { ssoConfig } }' }), responseHeaders: gqlHeaders,
+    rawResponseBody: JSON.stringify({ data: { orgSettings: { ssoConfig: 'initial' } } }),
+    actor: 'org_a_owner', actorTenant: 'org-a', arm: 'setup',
+  })
+  const mutationProbe = {
+    exchangeId: 'ex_2', origin: ORIGIN, method: 'POST', pathAndQuery: '/graphql', status: 200, requestHeaders: gqlHeaders,
+    rawRequestBody: JSON.stringify({ query: 'mutation UpdateSettings($v: String!) { updateOrgSettings(ssoConfig: $v) { ssoConfig } }', variables: { v: 'changed' } }),
+    responseHeaders: gqlHeaders,
+    rawResponseBody: JSON.stringify({ data: { updateOrgSettings: { ssoConfig: 'changed' } } }),
+    actor: 'org_a_member', actorTenant: 'org-a', arm: 'probe' as const,
+  }
+  factLog.recordExchange(mutationProbe)
+  const sent: Array<{ persona: string; req: ChoreographRequest }> = []
   let seq = 2
-  const deps: Option7EngineDeps = {
-    runId: 'run_gql_choreo',
-    routes: [],
-    principals: [
-      { id: 'org_a_owner', tenantId: 'org-a', role: 'owner', privilegeTier: 'high', authState: 'active', multiTenant: false },
-      { id: 'org_a_member', tenantId: 'org-a', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false },
-      { id: 'anon', tenantId: 'public', role: 'unauthenticated', privilegeTier: 'anon', authState: 'active', multiTenant: false },
-    ],
-    allowedOrigins: [ORIGIN],
-    transport: async req => {
-      sentMethods.push({ principalId: req.principalId, method: req.method, path: req.path })
-      return { status: req.principalId === 'anon' ? 401 : 200, exchangeId: `host_${++seq}`, bodyText: '{"data":{"orgSettings":{"ssoConfig":"ok"}}}' }
+  const res = await choreographMissingControls({
+    slot: 'privileged_control', oracleId: 'intra_tenant_rbac_bfla', factLog, personas: makePersonas(), terminalExchangeId: 'ex_2',
+    sendAsPersona: async (persona, req) => {
+      sent.push({ persona, req })
+      return persona === 'anon'
+        ? { exchangeId: `ex_${++seq}`, status: 401, json: { errors: [{ message: 'unauthenticated' }] } }
+        : { exchangeId: `ex_${++seq}`, status: 200, headers: gqlHeaders, json: { data: { orgSettings: { ssoConfig: 'ok' } } } }
     },
-    verifier: async () => ({ verified: true, reason: 'Confirmed GraphQL RBAC after auto-choreography' }),
-    turnDriver: async () => [],
-  }
-  const asset: CrownJewelAsset = {
-    assetId: 'asset_gql', category: 'api', title: 'GQL', origins: [ORIGIN], routes: [], principals: [...deps.principals],
-    invariants: [{ id: 'inv_gql_rbac', kind: 'privilege_boundary', targetRouteKeys: [], requiredEvidence: [], priority: 100 }],
-    crossServiceSecretFlows: [], asymmetryCount: 0, score: 80,
-  }
-  const stubDraft = {
-    replaySpec: undefined as unknown as CompiledReplayDraft['replaySpec'],
-    causalEdges: [], hops: [], terminal: { exchangeId: 'ex_2', origin: ORIGIN, method: 'POST', path: '/graphql', status: 200, resourceFamily: '/graphql', impactTier: 'privileged_state_mutation', forced: true, candidateRanking: [], readbacks: {} },
-    control: { source: 'synthesized', request: { origin: ORIGIN, method: 'POST', path: '/graphql' }, expectedStatus: [401, 403, 404] },
-    kovoVerifySnippet: '', diagnostics: { maxDepth: 1, cycleBreaks: [], depthTruncations: [], prunedExchangeCount: 0, prunedExchangeIds: [], redactedSecretCount: 0, droppedCredentialHeaders: [] },
-  } as CompiledReplayDraft
-
-  const res = await autoChoreographDirectOracleVerify({
-    ctx: {
-      deps,
-      exchanges,
-      allowedOrigins: [ORIGIN],
-      invalidateOriginGets: () => undefined,
-      recordExchange: rec => {
-        const id = `ex_${exchanges.length + 1}`
-        exchanges.push({ exchangeId: id, seq: exchanges.length + 1, origin: rec.origin, method: rec.method, path: rec.path, status: rec.status, headers: rec.headers, body: rec.body, personaId: rec.principalId })
-        return id
-      },
-      resolveHostExchangeId: id => id,
-      markExchangeVerified: () => undefined,
-    },
-    asset,
-    invariant: asset.invariants[0]!,
-    oracle: 'intra_tenant_rbac_bfla',
-    termEx: exchanges[1]!,
-    draft: stubDraft,
-    oracleHints: { oracle: 'intra_tenant_rbac_bfla', terminalExchangeId: 'ex_2' },
-    firstVerdict: { verified: false, reason: 'missing_privileged_control: honest privileged control required' },
-    buildDraft: () => stubDraft,
-    isRunStop: () => false,
   })
 
-  assert.equal(res.choreographed, true, 'GraphQL auto-choreography must NOT bail out on non-REST transport')
-  assert.equal(res.verdict.verified, true)
-  assert.ok(sentMethods.some(s => s.principalId === 'org_a_owner' && s.path === '/graphql'))
-  assert.ok(sentMethods.some(s => s.principalId === 'anon' && s.path === '/graphql'))
+  assert.equal(res.choreographed, true, `GraphQL auto-choreography must NOT bail out on non-REST transport (skip: ${res.skipReason})`)
+  assert.deepEqual(res.steps.map(st => st.split(':').slice(0, 2).join(':')), [
+    'priv_control:org_a_owner', 'before_readback:org_a_owner', 'probe_replay:org_a_member', 'after_readback:org_a_owner', 'anon_control:anon',
+  ])
+  assert.ok(sent.every(st => st.req.path === '/graphql'), 'every GraphQL step stays on the GraphQL endpoint (never a blind GET)')
+  const rbBody = sent.find(st => st.req.role === 'before_readback')?.req.body ?? ''
+  assert.ok(rbBody.includes('GetSettings'), 'readback replays the recorded GraphQL query operation')
+  const probe = sent.find(st => st.req.role === 'probe')!.req
+  assert.equal(probe.body, mutationProbe.rawRequestBody, 'non-REST probe body stays byte-equal to the privileged control (multiplexed body equality)')
+  assert.equal(res.terminalExchangeId, 'ex_5')
+  assert.equal(res.controlExchangeId, 'ex_7')
+
+  // A GraphQL mutation with NO recorded read operation never blindly GETs the mutation endpoint: plain priv/probe/anon only.
+  const bare = new HostFactLog()
+  bare.recordExchange({ ...mutationProbe, exchangeId: 'ex_bare' })
+  const bareSent: string[] = []
+  const bareRes = await choreographMissingControls({
+    slot: 'privileged_control', oracleId: 'intra_tenant_rbac_bfla', factLog: bare, personas: makePersonas(), terminalExchangeId: 'ex_bare',
+    sendAsPersona: async (persona, req) => {
+      bareSent.push(`${req.role}:${req.method}`)
+      return { exchangeId: `bx_${bareSent.length}`, status: persona === 'anon' ? 401 : 200, json: { data: { ok: true } } }
+    },
+  })
+  assert.deepEqual(bareSent, ['privileged_control:POST', 'probe:POST', 'anon_control:POST'])
+  assert.equal(bareRes.choreographed, true)
 })
