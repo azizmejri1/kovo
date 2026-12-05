@@ -588,7 +588,11 @@ async function replayPrelude(
   return { setupId, hopIds }
 }
 
-/** ONE attacker body slot carries the mutation canary: the victim's stored free-text field first, never an enum token. */
+/**
+ * ONE attacker body slot carries the mutation canary: the victim's stored free-text field first. Enum-shaped tokens
+ * keep their recorded value whenever a free-text slot exists (same rule as `seedSlotsOf`); a write whose only string
+ * leaves are enum-shaped still carries the canary in one of them (else the write could never be witnessed).
+ */
 function mutationBinding(
   plan: TracePlan,
   ids: readonly VariantBinding[],
@@ -598,13 +602,12 @@ function mutationBinding(
   const rank = (l: SlotNode): number => {
     const v = String(l.value)
     const stored = plan.seedKeys.has(leafKey(l.path))
-    if (isEnumShaped(v)) return stored ? 0 : -1
-    return (stored ? 4 : 0) + (/\s/.test(v.trim()) ? 2 : 1)
+    if (isEnumShaped(v)) return stored ? 1 : 0
+    return (stored ? 5 : 0) + (/\s/.test(v.trim()) ? 3 : 2)
   }
   const best = stringBodyLeaves(plan.terminal.tpl)
     .filter(l => !ids.some(b => b.slotPath === l.path))
     .map(l => ({ l, r: rank(l) }))
-    .filter(c => c.r >= 0)
     .sort((a, b) => b.r - a.r || String(b.l.value).length - String(a.l.value).length)[0]
   return best ? [{ slotPath: best.l.path, value: canary }] : []
 }

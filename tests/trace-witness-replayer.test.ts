@@ -369,6 +369,36 @@ test('opaque-id REST write trace: the canary-stripped anon control targets the r
   )
 })
 
+test('write trace whose only string leaf is enum-shaped still carries the mutation canary; clean twin rejects', async t => {
+  // Class guard: an all-enum-shaped write body (slug-like `peer-was-here`) has no free-text slot, so the canary must
+  // fall back to an enum leaf instead of being dropped (else every such write fails mutation_canary_not_sent_by_attacker).
+  const origin = await startDocsApp(t)
+  const patch = (kind: string) => ({
+    persona: 'org_b_owner',
+    method: 'PATCH',
+    path: `/api/${kind}/docs/{id}`,
+    body: { title: 'peer-was-here' },
+  })
+  const leaky = await replayAndSettle(origin, [CREATE, patch('leaky')])
+  assert.ok(leaky.replay.ok && leaky.replay.mode === 'write', JSON.stringify(leaky.replay))
+  for (const r of leaky.replay.rounds) {
+    const probe = r.factLog.getExchange(r.arms.attacker_probe!)!
+    const sent = JSON.parse(probe.rawRequestBody ?? '{}') as Record<string, unknown>
+    assert.equal(
+      sent.title,
+      r.mutationCanary,
+      'the lone enum-shaped slot carries the mutation canary',
+    )
+  }
+  assert.equal(leaky.verdict.verified, true, JSON.stringify(leaky.verdict))
+  const twin = await replayAndSettle(origin, [CREATE, patch('secure')])
+  assert.equal(twin.verdict.verified, false, JSON.stringify(twin.verdict))
+  assert.ok(
+    !twin.verdict.verified && twin.verdict.rejectedBy === 'kernel:tenancy_canary',
+    JSON.stringify(twin.verdict),
+  )
+})
+
 test('plain GraphQL read trace: variables rebound to fresh entities; vulnerable confirms, guarded twin rejects', async t => {
   const origin = await startDocsApp(t)
   const gql = (field: string) => ({
