@@ -286,14 +286,15 @@ test('mcp: kovo_list_findings defaults to confirmed findings of the latest run a
   assert.equal(latest.isError, undefined)
   const s = latest.structuredContent
   assert.equal(s.run.id, RUN_ID)
-  assert.equal(s.total, 4, 'pending candidates are excluded by default')
-  assert.deepEqual(s.findings.map((f: any) => f.id), ['f-upload', 'f-bola', 'f-xff', 'f-static'])
+  assert.equal(s.total, 3, 'pending candidates and operator-suppressed (accepted_risk) rows are excluded by default')
+  assert.deepEqual(s.findings.map((f: any) => f.id), ['f-upload', 'f-bola', 'f-static'])
   const bola = s.findings.find((f: any) => f.id === 'f-bola')
   assert.deepEqual(
     { severity: bola.severity, category: bola.category, cwe: bola.cwe, endpoint: bola.endpoint, triageStatus: bola.triageStatus, verificationTier: bola.verificationTier, replayable: bola.replayable },
     { severity: 'high', category: 'broken-access-control', cwe: 'CWE-639', endpoint: `POST ${ORIGIN}/api/invoices/2`, triageStatus: 'open', verificationTier: 'runtime_confirmed', replayable: true },
   )
-  const xff = s.findings.find((f: any) => f.id === 'f-xff')
+  const everything = await client.call('kovo_list_findings', { runId: RUN_ID, status: 'all' })
+  const xff = everything.structuredContent.findings.find((f: any) => f.id === 'f-xff')
   assert.equal(xff.severity, 'low', 'operator severity override applies')
   assert.equal(xff.reportedSeverity, 'medium')
   assert.equal(xff.triageStatus, 'accepted_risk')
@@ -314,7 +315,7 @@ test('mcp: kovo_list_findings defaults to confirmed findings of the latest run a
   const extra = await client.call('kovo_list_findings', { bogus: 1 })
   assert.equal(extra.isError, true)
 
-  assert.deepEqual(kovo.calls.filter(c => c.name === 'runData').map(c => c.data), Array(4).fill({ runId: RUN_ID }))
+  assert.deepEqual(kovo.calls.filter(c => c.name === 'runData').map(c => c.data), Array(5).fill({ runId: RUN_ID }))
   assert.equal(await client.close(), 0)
 })
 

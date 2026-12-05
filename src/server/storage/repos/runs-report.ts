@@ -394,10 +394,14 @@ export function runDetailPaging(host: RunsFacadeHost, runId: string, options?: R
     : undefined
 }
 
+/** Run-detail finding: DB-authoritative scope/provenance columns ride along for UI ↔ export parity. */
+export type RunDetailFinding = Finding &
+  FindingProvenanceFields & { sourceOrigins: string[]; assetId: string; goalRevision: number }
+
 /** `runDetail` findings: the DB row is authoritative for kind, replay spec, tier, and v6 provenance. */
 export function runDetailFindings(
   findingsRows: readonly (typeof tables.findings.$inferSelect)[],
-): Finding[] {
+): RunDetailFinding[] {
   return findingsRows.map(
     row =>
       ({
@@ -420,6 +424,10 @@ export function runDetailFindings(
         provenance: row.provenance,
         ...(row.parentFindingIds?.length ? { parentFindingIds: row.parentFindingIds } : {}),
         verificationStatus: row.verificationClass,
-      }) as Finding & FindingProvenanceFields,
+        // BH1-07/08: scope + goal-revision columns so the UI projects exactly like the exports.
+        sourceOrigins: row.sourceOrigins,
+        assetId: row.assetId,
+        goalRevision: row.goalRevision,
+      }) as RunDetailFinding,
   )
 }

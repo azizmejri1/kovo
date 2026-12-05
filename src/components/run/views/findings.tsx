@@ -308,7 +308,7 @@ function GroupHead({ g, group, collapsed, onToggle, style, className }: {
 function useFindingRows() {
   const model = useRunModel()
   return useMemo(() => {
-    const p = projectTriagedFindings(model.findings, runFindingsScopeContext(model.run, model.detail.facts))
+    const p = projectTriagedFindings(model.findings, runFindingsScopeContext(model.run, model.detail))
     const fix = indexFindingFixStates(p.rows.map(r => r.finding), model.detail)
     const rows: Row[] = p.rows.map(r => ({ ...r, fix: fix.get(r.finding.id)?.state ?? 'none' }))
     return { rows, counts: p.counts, showFix: rows.some(r => r.fix !== 'none') }

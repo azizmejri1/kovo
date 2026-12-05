@@ -3,6 +3,7 @@
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, resolve } from 'node:path'
+import { effectiveSeverity, isReportableFinding } from './fix-prompt.mjs'
 import { resolveConnection, resolveHome, rpcCall } from './rpc.mjs'
 import { readState } from './stack.mjs'
 import { CliError, parseIntOption, parseNumberOption, table } from './util.mjs'
@@ -13,22 +14,45 @@ export const TERMINAL_STATUSES = Object.freeze(['complete', 'failed', 'stopped',
 export const DEFAULT_GOAL = 'Find, verify, and report exploitable security vulnerabilities in the approved origins.'
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
-/** Same verification semantics as the in-container `scripts/cli.ts` (`determineExitCode`). */
+/** Reportable = confirmed + static advisory, never superseded or operator-suppressed (`projectRunFindings` buckets). */
 export function isVerified(finding) {
-  return finding?.status === 'confirmed' || finding?.status === 'static_verified' || finding?.verificationTier === 'static_verified'
+  return isReportableFinding(finding)
 }
 
-/** 0 = complete & clean, 2 = verified findings >= threshold, 1 = incomplete run. */
+/**
+ * Reportable results of an emitted Kovo SARIF log (`tierSection` confirmed / static advisory, never
+ * suppressed). BH1-02: `kovo scan` gates CI on exactly this set so the exit code always agrees with SARIF.
+ */
+export function sarifReportableFindings(sarifContent) {
+  let log
+  try {
+    log = typeof sarifContent === 'string' ? JSON.parse(sarifContent) : sarifContent
+  } catch {
+    throw new CliError('The SARIF export is not valid JSON; cannot compute the scan result.')
+  }
+  const out = []
+  for (const run of Array.isArray(log?.runs) ? log.runs : []) {
+    for (const r of Array.isArray(run?.results) ? run.results : []) {
+      const k = r?.properties?.kovo
+      if (r?.suppressions?.length || (k?.tierSection !== 'confirmed' && k?.tierSection !== 'static_advisory')) continue
+      const status = k.tierSection === 'confirmed' ? 'confirmed' : 'static_verified'
+      out.push({ id: String(k.findingId ?? ''), severity: String(k.effectiveSeverity ?? k.severity ?? 'medium'), status })
+    }
+  }
+  return out
+}
+
+/** 0 = complete & clean, 2 = verified findings >= threshold (effective severity), 1 = incomplete run. */
 export function determineExitCode(findings, failOn, runStatus) {
   const threshold = SEVERITY_ORDER[failOn] ?? SEVERITY_ORDER.high
-  if ((findings ?? []).some(f => isVerified(f) && (SEVERITY_ORDER[f.severity] ?? 0) >= threshold)) return 2
+  if ((findings ?? []).some(f => isVerified(f) && (SEVERITY_ORDER[effectiveSeverity(f)] ?? 0) >= threshold)) return 2
   if (runStatus && runStatus !== 'complete') return 1
   return 0
 }
 
 export function severityBreakdown(findings) {
   const counts = { critical: 0, high: 0, medium: 0, low: 0, informational: 0 }
-  for (const f of findings ?? []) if (isVerified(f) && f.severity in counts) counts[f.severity] += 1
+  for (const f of findings ?? []) if (isVerified(f)) counts[effectiveSeverity(f)] += 1
   return counts
 }
 
@@ -45,10 +69,17 @@ function connect(ctx, flags) {
 }
 
 /** Compact, stable summary of `runData` (no raw HTTP exchanges or evidence bodies). */
-export function summarizeRun(data) {
+export function summarizeRun(data, reportable) {
   const run = data?.run ?? {}
   const findings = Array.isArray(data?.findings) ? data.findings : []
-  const verified = findings.filter(isVerified)
+  const byId = new Map(findings.map(f => [f?.id, f]))
+  // `reportable` (from SARIF) wins; its severity is already effective and its status the reportable tier.
+  const verified = reportable
+    ? reportable.map(r => {
+      const f = byId.get(r.id)
+      return { id: r.id, severity: r.severity, status: r.status, title: f?.title, origin: f?.origin, cwe: f?.cwe }
+    })
+    : findings.filter(isVerified)
   return {
     id: run.id,
     projectId: run.projectId,
@@ -63,12 +94,12 @@ export function summarizeRun(data) {
     findings: {
       total: findings.length,
       verified: verified.length,
-      bySeverity: severityBreakdown(findings),
+      bySeverity: severityBreakdown(verified),
       byStatus: findings.reduce((acc, f) => ({ ...acc, [f.status]: (acc[f.status] ?? 0) + 1 }), {}),
     },
     verifiedFindings: verified
-      .sort((a, b) => (SEVERITY_ORDER[b.severity] ?? 0) - (SEVERITY_ORDER[a.severity] ?? 0))
-      .map(f => ({ id: f.id, severity: f.severity, status: f.status, title: f.title, origin: f.origin, cwe: f.cwe ?? null })),
+      .sort((a, b) => (SEVERITY_ORDER[effectiveSeverity(b)] ?? 0) - (SEVERITY_ORDER[effectiveSeverity(a)] ?? 0))
+      .map(f => ({ id: f.id, severity: effectiveSeverity(f), status: f.status, title: f.title, origin: f.origin, cwe: f.cwe ?? null })),
     reports: (Array.isArray(data?.reports) ? data.reports : []).map(r => ({ id: r.id, version: r.version })),
   }
 }
@@ -287,7 +318,8 @@ export async function cmdScan(ctx, flags) {
 
   // 5. Reports + exit code.
   const written = {}
-  if (flags.sarif) written.sarif = writeOutput(ctx, flags.sarif, (await exportReport(ctx, conn, runId, 'sarif', data)).content)
+  const sarif = await exportReport(ctx, conn, runId, 'sarif', data)
+  if (flags.sarif) written.sarif = writeOutput(ctx, flags.sarif, sarif.content)
   if (flags.markdown) {
     try {
       written.markdown = writeOutput(ctx, flags.markdown, (await exportReport(ctx, conn, runId, 'markdown', data)).content)
@@ -295,8 +327,9 @@ export async function cmdScan(ctx, flags) {
       log(`[kovo] Markdown export skipped: ${error.message}`)
     }
   }
-  const summary = summarizeRun(data)
-  const exitCode = determineExitCode(data?.findings, failOn, data?.run?.status)
+  const reportable = sarifReportableFindings(sarif.content)
+  const summary = summarizeRun(data, reportable)
+  const exitCode = determineExitCode(reportable, failOn, data?.run?.status)
   if (flags.json) {
     ctx.out(JSON.stringify({ ...summary, failOn, exitCode, url: `${conn.origin}/runs/${runId}`, reports: written }, null, 2))
   } else {

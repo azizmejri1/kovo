@@ -1,6 +1,6 @@
 import { desc, eq, sql } from 'drizzle-orm'
 import type { Finding } from '../../../domain.ts'
-import { projectRunFindings } from '../../../findings-view.ts'
+import { projectRunFindings, resolveSavedReportTriage } from '../../../findings-view.ts'
 import type { FindingsViewInputRow, OperatorTriageOverlay } from '../../../findings-view.ts'
 import {
   isConsolidatedHeaderPostureFinding,
@@ -126,10 +126,10 @@ export function projectReportFindingsView(ctx: ReportExportContext) {
       sourceOrigins: row?.sourceOrigins ?? undefined,
       assetId: row?.assetId ?? undefined,
       supersededByFindingId: item.supersededByFindingId ?? row?.supersededByFindingId ?? undefined,
-      operatorTriage:
-        (item as { operatorTriage?: OperatorTriageOverlay | null }).operatorTriage ??
-        decoded?.operatorTriage ??
-        undefined,
+      operatorTriage: resolveSavedReportTriage<OperatorTriageOverlay>(
+        (item as { operatorTriage?: OperatorTriageOverlay | null }).operatorTriage,
+        decoded?.operatorTriage,
+      ),
     } as Finding & FindingsViewInputRow
   })
   const taintedFactIds =

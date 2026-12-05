@@ -262,6 +262,26 @@ export interface OperatorTriageOverlay {
   updatedAt?: number
 }
 
+/**
+ * BH1-05 — the single triage-precedence rule for saved-report rows, shared by the live Report view,
+ * the Markdown/HTML report export and SARIF: triage is an operator decision about the finding (made
+ * after the report snapshot), so the live finding row's `operatorTriage` wins; the snapshot is a fallback.
+ */
+export function resolveSavedReportTriage<T extends OperatorTriageOverlay>(
+  snapshot: T | null | undefined,
+  live: T | null | undefined,
+): T | undefined {
+  return live ?? snapshot ?? undefined
+}
+
+/** BH1-07: rows from an earlier goal revision never join the current headline (report, SARIF, receipts, run UI). */
+export function isCurrentGoalRevisionFinding(
+  row: { goalRevision?: number | null },
+  goalRevision: number | null | undefined,
+): boolean {
+  return row.goalRevision == null || goalRevision == null || row.goalRevision === goalRevision
+}
+
 export interface FindingsViewInputRow {
   id: string
   origin: string
@@ -645,11 +665,22 @@ export interface RunScopeInput {
 }
 
 /** Scope context identical to the headline verdict's, so Findings tabs agree with `buildVerdict`. */
-export function runFindingsScopeContext(run: RunScopeInput, facts: ReadonlyArray<{ id: string; tainted?: boolean | null }> = []): FindingsScopeContext {
+type FactTaintRows = ReadonlyArray<{ id: string; tainted?: boolean | null }>
+/** A fact page, or a run detail carrying the uncapped server `taintedFactIds` (preferred over its capped `facts`). */
+export type FactTaintSource = FactTaintRows | { taintedFactIds?: readonly string[] | null; facts?: FactTaintRows | null }
+
+/** BH1-06: tainted fact ids, preferring the uncapped run-detail list over a (possibly capped) facts page. */
+export function runTaintedFactIds(source: FactTaintSource = []): string[] {
+  if (Array.isArray(source)) return (source as FactTaintRows).filter(f => f.tainted).map(f => f.id)
+  const d = source as Exclude<FactTaintSource, FactTaintRows>
+  return d.taintedFactIds ? [...d.taintedFactIds] : (d.facts ?? []).filter(f => f.tainted).map(f => f.id)
+}
+
+export function runFindingsScopeContext(run: RunScopeInput, facts: FactTaintSource = []): FindingsScopeContext {
   const approvedSet = new Set(run.approved ?? [])
   const approvedOrigins = (run.candidates ?? []).filter(c => approvedSet.has(c.id)).map(c => c.origin)
   const hasScope = approvedOrigins.length > 0 || (run.scopeRevision ?? 0) > 0
-  const taintedFactIds = facts.filter(f => f.tainted).map(f => f.id)
+  const taintedFactIds = runTaintedFactIds(facts)
   return {
     ...(hasScope
       ? { approvedOrigins, approvedAssetIds: approvedSet, provenanceAllowedOrigins: [...(run.authOrigins ?? []), ...(run.assetOrigins ?? [])] }

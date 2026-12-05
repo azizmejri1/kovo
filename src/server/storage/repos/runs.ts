@@ -221,6 +221,9 @@ export class RunsRepository extends RunsScopeRepository {
     const facts = isPaged(factsPage)
       ? factsBase.limit(resolvePageLimit(factsPage.limit, 100)).offset(resolvePageOffset(factsPage.offset)).all()
       : factsBase.all()
+    // BH1-06: every tainted fact id, never sliced to the (possibly capped) `facts` page above.
+    const taintedFactIds = this.session.db.select({ id: tables.facts.id }).from(tables.facts)
+      .where(and(eq(tables.facts.runId, runId), eq(tables.facts.tainted, true))).all().map(f => f.id)
 
     const graphEdges = this.findings.listGraphEdges(runId)
     const digests = this.listDigests(runId, false)
@@ -272,7 +275,7 @@ export class RunsRepository extends RunsScopeRepository {
     const retestRuns = this.session.db.select().from(tables.retestRuns).where(eq(tables.retestRuns.runId, runId))
       .orderBy(desc(tables.retestRuns.createdAt)).all()
     const findingsRows = this.session.db.select().from(tables.findings).where(eq(tables.findings.runId, runId)).all()
-    const findings: Finding[] = runDetailFindings(findingsRows)
+    const findings = runDetailFindings(findingsRows)
     const provenanceCounts = buildProvenanceReport(findings as (Finding & FindingProvenanceFields)[]).provenanceCounts
 
     const messageBase = this.session.db.select().from(tables.messages).where(eq(tables.messages.runId, runId))
@@ -313,6 +316,7 @@ export class RunsRepository extends RunsScopeRepository {
       threatModel,
       chainSteps,
       facts: facts as SerializableFact[],
+      taintedFactIds,
       graphEdges,
       digests,
       assignments,
@@ -550,11 +554,13 @@ export class RunsRepository extends RunsScopeRepository {
     const results = selectReportFindings(
       this.host, run, approvedOrigins, provenanceAllowed, taintedFactIds, currentEvidence, retainedAccess)
 
-    const deduplicated = deduplicateChainFindings(results)
-    const { findings: finalFindings } = collapseBaselineHeaderFindings(deduplicated)
+    // BH1-04: persist the filtered rows UNMERGED. Chain dedup + header collapse happen at read time in
+    // the triage-aware `projectRunFindings`, so one row's operator triage can never hide its whole group.
+    // The merged view only feeds the save-time provenance tallies.
+    const { findings: mergedFindings } = collapseBaselineHeaderFindings(deduplicateChainFindings(results))
     // v6 report contract: only runtime-confirmed items count; static/open-proof-gap items are
     // surfaced separately as advisories and can never become recall/precision TPs.
-    const reportProvenance = buildProvenanceReport(finalFindings as (Finding & FindingProvenanceFields)[])
+    const reportProvenance = buildProvenanceReport(mergedFindings as (Finding & FindingProvenanceFields)[])
 
     const { chainStepsCompleted, chainStepsUntested } = reportChainStepMetrics(snapshot, run, gaps)
     if (!scope.length) gaps.push('No approved hosts in this report.')
@@ -569,7 +575,7 @@ export class RunsRepository extends RunsScopeRepository {
         summary: c.summary,
         proofGapReason: c.proofGapReason || c.summary,
       }))
-    const patchProposals = reportPatchProposals(snapshot, finalFindings)
+    const patchProposals = reportPatchProposals(snapshot, results)
 
     const body: ReportBody & ReportProvenanceSurface = {
       goal: run.goal,
@@ -592,7 +598,7 @@ export class RunsRepository extends RunsScopeRepository {
         spentTokens: run.spentTokens,
       },
       coverage,
-      findings: finalFindings,
+      findings: results,
       provenanceCounts: reportProvenance.provenanceCounts,
       confirmedFindings: reportProvenance.confirmedFindings,
       advisories: reportProvenance.advisories,

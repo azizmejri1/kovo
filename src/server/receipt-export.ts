@@ -13,7 +13,7 @@ import { createHmac, createPrivateKey, createPublicKey, sign as cryptoSign, timi
 import type { KeyObject } from 'node:crypto'
 import { and, desc, eq, sql } from 'drizzle-orm'
 import { normalizeCurlHttpMethod, quotePosixShellArg } from '../shared/curl-parser.ts'
-import { projectRunFindings } from '../findings-view.ts'
+import { isCurrentGoalRevisionFinding, projectRunFindings } from '../findings-view.ts'
 import type { FindingsViewInputRow } from '../findings-view.ts'
 import { buildCoverageGapReport } from './discovery/audit/coverage-gaps.ts'
 import { FindingCodec } from './core/dedup/finding-codec.ts'
@@ -154,6 +154,7 @@ export function exportRunReceiptBundle(
   })()
 
   const findingRows = storage.db.select().from(findingsTable).where(eq(findingsTable.runId, run.id)).all()
+    .filter(row => isCurrentGoalRevisionFinding(row, run.goalRevision))
   const specRows = storage.db.select().from(replaySpecs).where(eq(replaySpecs.runId, run.id)).all()
   const exchangeRows = storage.db.select().from(brokerExchanges).where(eq(brokerExchanges.runId, run.id)).all()
   const retestRows = storage.db.select().from(retestRuns)

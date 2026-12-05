@@ -9,7 +9,7 @@ import type { ReactNode } from 'react'
 import { downloadReportMarkdown, exportSarifAction, generatePatchAction } from '../../../actions.ts'
 import type { CapabilityTier, Finding as ReportFinding } from '../../../domain.ts'
 import { redactCredentialText } from '../../../secret-redaction.ts'
-import { indexFindingFixStates, projectTriagedFindings } from '../../../findings-view.ts'
+import { indexFindingFixStates, projectTriagedFindings, resolveSavedReportTriage, runTaintedFactIds } from '../../../findings-view.ts'
 import type { FindingsViewInputRow, TriageBucketCounts } from '../../../findings-view.ts'
 import {
   capabilityTierLabel, checkLabels, findingVerificationTier,
@@ -238,16 +238,15 @@ export function ReportDoc({ rep, versions, setVersion }: { rep: Rep; versions: n
   const [expandedTags, setExpandedTags] = useState<Record<string, boolean>>({})
   const [patching, setPatching] = useState<string | null>(null)
 
-  const hydratedFindings = useMemo(() => {
-    if (!latest) return b.findings as (ReportFinding & FindingsViewInputRow)[]
-    return b.findings.map(f => {
-      const live = model.findingById.get(f.id) as (ReportFinding & FindingsViewInputRow) | undefined
-      return live?.operatorTriage ? { ...f, operatorTriage: live.operatorTriage } : f
-    }) as (ReportFinding & FindingsViewInputRow)[]
-  }, [b.findings, latest, model.findingById])
+  // BH1-05: same triage precedence as the Markdown/SARIF exports (live row wins, snapshot is the fallback).
+  const hydratedFindings = useMemo(() => b.findings.map(f => {
+    const live = model.findingById.get(f.id) as (ReportFinding & FindingsViewInputRow) | undefined
+    const operatorTriage = resolveSavedReportTriage((f as FindingsViewInputRow).operatorTriage, live?.operatorTriage)
+    return operatorTriage ? { ...f, operatorTriage } : f
+  }) as (ReportFinding & FindingsViewInputRow)[], [b.findings, model.findingById])
   const taintedFactIds = useMemo(
-    () => (latest && Array.isArray(detail.facts) ? detail.facts.filter(f => f.tainted).map(f => f.id) : []),
-    [latest, detail.facts],
+    () => (latest ? runTaintedFactIds(detail) : []),
+    [latest, detail],
   )
   const triaged = useMemo(
     () => projectTriagedFindings(hydratedFindings, {

@@ -1,5 +1,11 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { getTableConfig, type SQLiteTable } from 'drizzle-orm/sqlite-core'
+import {
+  FindingCodec,
+  PROMOTED_FINDING_COLUMNS,
+  promotedFindingColumnSql,
+  promotedFindingDriftSql,
+} from '../core/dedup/finding-codec.ts'
 import { validateCitingColumnsAgainstTables } from '../evidence-citations.ts'
 import * as tables from './schema.ts'
 import type { MigrationContext } from './store-session.ts'
@@ -40,50 +46,57 @@ export function hasSqliteJsonSupport(client: DatabaseSync): boolean {
   }
 }
 
+const PROMOTED_SYNC_TRIGGERS = [
+  'findings_sync_promoted_insert',
+  'findings_sync_promoted_update',
+] as const
+
 export function installPromotedFindingSyncTriggers(
   ctx: MigrationContext,
   jsonSupported = hasSqliteJsonSupport(ctx.client),
 ): void {
   if (!ctx.tableExists('findings')) return
   if (!jsonSupported) return
-  const statusExpr = `CASE
-    WHEN json_extract(NEW.finding, '$.status') IN ('pending', 'confirmed', 'static_verified', 'dismissed', 'inconclusive')
-      THEN json_extract(NEW.finding, '$.status')
-    ELSE 'pending'
-  END`
-  const severityExpr = `CASE
-    WHEN json_extract(NEW.finding, '$.severity') IN ('critical', 'high', 'medium', 'low', 'informational')
-      THEN json_extract(NEW.finding, '$.severity')
-    ELSE 'medium'
-  END`
-  const cweExpr = `NULLIF(trim(coalesce(json_extract(NEW.finding, '$.cwe'), '')), '')`
-  const originExpr = `trim(coalesce(json_extract(NEW.finding, '$.origin'), ''))`
-  const triageExpr = `CASE
-    WHEN json_extract(NEW.finding, '$.operatorTriage.status') IN ('open', 'confirmed_by_operator', 'accepted_risk', 'false_positive', 'fixed')
-      THEN json_extract(NEW.finding, '$.operatorTriage.status')
-    ELSE 'open'
-  END`
+  // BH1-01: every CASE list derives from the domain enums (incl. `needs_review`) via FindingCodec.
+  const sql = promotedFindingColumnSql('NEW.finding')
+  const sets = PROMOTED_FINDING_COLUMNS.map(c => `${c} = (${sql[c]})`).join(',\n          ')
   const buildTrigger = (name: string, event: 'INSERT' | 'UPDATE OF finding') => `
     DROP TRIGGER IF EXISTS ${name};
     CREATE TRIGGER ${name}
     AFTER ${event} ON findings
-    WHEN NEW.status IS NULL OR NEW.status <> (${statusExpr})
-      OR NEW.severity IS NULL OR NEW.severity <> (${severityExpr})
-      OR coalesce(NEW.cwe, '') <> coalesce((${cweExpr}), '')
-      OR NEW.origin IS NULL OR NEW.origin <> (${originExpr})
-      OR NEW.triage_status IS NULL OR NEW.triage_status <> (${triageExpr})
+    WHEN ${promotedFindingDriftSql('NEW.', 'NEW.finding')}
     BEGIN
       UPDATE findings
-      SET status = (${statusExpr}),
-          severity = (${severityExpr}),
-          cwe = (${cweExpr}),
-          origin = (${originExpr}),
-          triage_status = (${triageExpr})
+      SET ${sets}
       WHERE id = NEW.id;
     END;
   `
-  ctx.client.exec(buildTrigger('findings_sync_promoted_insert', 'INSERT'))
-  ctx.client.exec(buildTrigger('findings_sync_promoted_update', 'UPDATE OF finding'))
+  ctx.client.exec(buildTrigger(PROMOTED_SYNC_TRIGGERS[0], 'INSERT'))
+  ctx.client.exec(buildTrigger(PROMOTED_SYNC_TRIGGERS[1], 'UPDATE OF finding'))
+}
+
+/**
+ * BH1-01 startup self-heal: data dirs whose promoted-column sync triggers predate a domain enum
+ * member (e.g. the pre-fix trigger rewrote `needs_review -> pending`) get the triggers reinstalled
+ * and the promoted columns re-backfilled from `finding` JSON. No-op once the triggers are current.
+ */
+export function repairStalePromotedFindingSync(
+  ctx: MigrationContext,
+  jsonSupported: boolean,
+): boolean {
+  if (!ctx.tableExists('findings') || !jsonSupported) return false
+  const rows = ctx.client
+    .prepare(`SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name IN (?, ?)`)
+    .all(...PROMOTED_SYNC_TRIGGERS) as Array<{ name: string; sql: string | null }>
+  if (rows.length === 0) return false // pre-v10 DB: the ordered migration installs them.
+  const expected = promotedFindingColumnSql('NEW.finding')
+  const current =
+    rows.length === PROMOTED_SYNC_TRIGGERS.length &&
+    rows.every(r => PROMOTED_FINDING_COLUMNS.every(c => (r.sql ?? '').includes(expected[c])))
+  if (current) return false
+  FindingCodec.backfillPromotedColumns(ctx.client)
+  installPromotedFindingSyncTriggers(ctx, jsonSupported)
+  return true
 }
 
 function getDrizzleSchemaTables(): Array<ReturnType<typeof getTableConfig>> {

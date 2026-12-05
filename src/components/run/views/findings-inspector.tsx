@@ -442,8 +442,11 @@ const SEVERITY_OVERRIDE_OPTIONS: readonly { value: OperatorSeverityOverride; lab
 export type PatchProposalItem = Detail['patchProposals'][number]
 
 /** Why approving this patch needs an explicit second click (`null` = safe to approve directly). */
-export function patchApprovalRisk(p: Pick<PatchProposalItem, 'callerCompatibility' | 'dynamicRetestVerdict'>): string | null {
+export function patchApprovalRisk(
+  p: Pick<PatchProposalItem, 'callerCompatibility' | 'dynamicRetestVerdict'> & Partial<Pick<PatchProposalItem, 'status'>>,
+): string | null {
   const risks = [
+    p.status === 'withheld' ? 'Gate 6 withheld it as unverified' : '',
     p.callerCompatibility === 'breaks_callers' ? 'it breaks legitimate callers' : '',
     p.dynamicRetestVerdict === 'reproduced' ? 'the dynamic retest still reproduces the finding' : '',
   ].filter(Boolean)

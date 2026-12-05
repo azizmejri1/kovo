@@ -27,6 +27,7 @@ import { resolveLlmTurnTimeoutBudgets } from './run-safety-budgets.ts'
 import { AssignmentClaimRegistry, claimAssignment, purgeActiveJobsForRun, type ClaimHandle } from './assignment-claim.ts'
  import {
   findFindingRow,
+  findPatchableFindingRow,
   type ExecActiveJob,
   type ExecCoordinatorTask,
   type ExecCoreServices,
@@ -942,8 +943,7 @@ export class Execution extends ExecutionScheduling {
     signal?: AbortSignal,
   ): Promise<PatchProposal> {
     const run = this.storage.run(runId)
-    const findingRow = findFindingRow(this.storage, run.id, findingId)
-    if (!findingRow) throw new Error('Finding not found.')
+    const findingRow = findPatchableFindingRow(this.storage, run.id, findingId)
 
     const hydratedFinding: Finding = {
       ...findingRow.finding,

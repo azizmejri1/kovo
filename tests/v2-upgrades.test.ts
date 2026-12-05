@@ -21,6 +21,7 @@ import {
   mergeChainFindings,
   reportHighlights,
 } from '../src/report-summary.ts'
+import { projectRunFindings } from '../src/findings-view.ts'
 import { classifyHostTier } from '../src/server/runtime/agent/agent-session.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Grant, PublicAddress } from '../src/server/boundary/transport/broker.ts'
@@ -944,8 +945,11 @@ test('Header hygiene noise collapse, (origin, cwe) chain dedup, 80/20 crown-jewe
   storage.writeReport(storage.run(runId), false)
   const report = storage.runDetail(runId).reports[0]
   assert.ok(report)
-  assert.equal(report.body.findings.filter(isConsolidatedHeaderPostureFinding).length, 1)
-  assert.equal(report.body.findings.filter(f => f.findingKind === 'multi_step_chain').length, 3)
+  // Report rows persist unmerged; chain dedup + header collapse happen in the read-time projection.
+  const projectedReport = projectRunFindings(report.body.findings, { approvedOrigins: report.body.scope.map(a => a.origin) })
+  const reportRows = [...projectedReport.reportable, ...projectedReport.unverified].map(item => item.finding)
+  assert.equal(reportRows.filter(isConsolidatedHeaderPostureFinding).length, 1)
+  assert.equal(reportRows.filter(f => f.findingKind === 'multi_step_chain').length, 3)
 
   const exported = exportReportMarkdown(storage, runId, report.id)
   assert.ok(exported.content.includes('### HTTP Security Header Posture (Baseline Hygiene)'))
