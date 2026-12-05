@@ -230,16 +230,19 @@ function defaultOracle(
   return a && v && a === v ? 'intra_tenant_rbac_bfla' : 'tenancy_canary'
 }
 
-/** A host-planned 5-arm `secondary_fk_write` witness settles on the secondary-FK kernel mode (never plain `write`). */
+/**
+ * A host-planned 5-arm `secondary_fk_write` witness settles on the secondary-FK kernel mode (never plain `write`);
+ * a requested `tenancy_secondary_fk` whose witness is NOT Mode 3 (e.g. a GET read terminal) settles on `tenancy_canary`.
+ */
 function witnessOracle(
   replay: WitnessReplaySuccess,
   personas: ReadonlyMap<string, ResolvedPersona>,
   requested: WitnessKernelOracleId | undefined,
 ): WitnessKernelOracleId {
   const oracle = requested ?? defaultOracle(replay, personas)
-  return replay.witnessMode === 'secondary_fk_write' && oracle === 'tenancy_canary'
-    ? 'tenancy_secondary_fk'
-    : oracle
+  const fkMode = replay.witnessMode === 'secondary_fk_write'
+  if (oracle === 'tenancy_secondary_fk' && !fkMode) return 'tenancy_canary'
+  return fkMode && oracle === 'tenancy_canary' ? 'tenancy_secondary_fk' : oracle
 }
 
 const isParamSeg = (seg: string): boolean => seg.startsWith('{') || seg.startsWith(':')
@@ -400,15 +403,13 @@ function persistConfirmed(
   replay: WitnessReplaySuccess,
   confirmed: RoundOutcome,
   exchangeIds: readonly string[],
-  requestedOracle: WitnessKernelOracleId,
+  settledOracle: WitnessKernelOracleId,
 ): { findingId: string | null; created: boolean } {
   if (!input.sink || !confirmed.receiptRow) return { findingId: null, created: false }
   // `tenancy_secondary_fk` settles on the tenancy kernel's `secondary_fk_write` mode (reported as `tenancy_canary`):
-  // the persisted finding keeps the requested secondary-FK oracle identity (own profile/title), never the relabel.
+  // the persisted finding keeps the SETTLED oracle identity (`witnessOracle`), never the requested one or the relabel.
   const outcome: RoundOutcome =
-    requestedOracle === 'tenancy_secondary_fk'
-      ? { ...confirmed, oracleId: requestedOracle }
-      : confirmed
+    settledOracle === 'tenancy_secondary_fk' ? { ...confirmed, oracleId: settledOracle } : confirmed
   const secrets = [...(input.secrets ?? [])]
   const { origin, method, pathAndQuery } = replay.terminal
   // Multiplexed protocol opId (`#gql:` / `#next-action:` / `#jsonrpc:` / `#msg:`) of the witness-replayed terminal, so
@@ -726,15 +727,6 @@ const PRIMARY_ID_KEYS: ReadonlySet<string> = new Set(['id', 'uuid', 'uid', 'obje
 const isPlainObj = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === 'object' && !Array.isArray(v)
 
-export function readDottedJson(raw: string | null | undefined, segs: readonly string[]): unknown {
-  let cur: unknown = parseJsonSafe(raw)
-  for (const s of segs) {
-    if (!isPlainObj(cur) || PROTO_KEYS.has(s) || !Object.hasOwn(cur, s)) return undefined
-    cur = cur[s]
-  }
-  return cur
-}
-
 export function mutateJsonPath(
   root: Record<string, unknown>,
   segs: readonly string[],
@@ -744,15 +736,15 @@ export function mutateJsonPath(
   if (segs.length === 0 || segs.some(s => PROTO_KEYS.has(s))) return null
   const out: Record<string, unknown> = structuredClone(root)
   let cur = out
+  // A missing intermediate (or a missing leaf on delete) is unshapeable: never invent structure the request lacked.
   for (const k of segs.slice(0, -1)) {
-    if (!isPlainObj(cur[k])) {
-      if (op === 'delete') return out
-      cur[k] = {}
-    }
+    if (!Object.hasOwn(cur, k) || !isPlainObj(cur[k])) return null
     cur = cur[k] as Record<string, unknown>
   }
-  if (op === 'delete') delete cur[segs[segs.length - 1]!]
-  else cur[segs[segs.length - 1]!] = value
+  const leaf = segs[segs.length - 1]!
+  if (op === 'delete' && !Object.hasOwn(cur, leaf)) return null
+  if (op === 'delete') delete cur[leaf]
+  else cur[leaf] = value
   return out
 }
 
