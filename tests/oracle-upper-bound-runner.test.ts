@@ -24,6 +24,7 @@ import {
   main,
   parseFarmPersonas,
   resolveRoles,
+  scoreUpperBoundRun,
   UPPER_BOUND_SCORECARD_FORMAT,
   type UpperBoundScorecard,
 } from '../scripts/oracle-upper-bound.ts'
@@ -126,6 +127,39 @@ test('aggregate: verifier ceiling over vuln cases, clean-twin FP counted, skippe
     failed: 2,
     skipped: 1,
   })
+})
+
+test('scoring fails closed: non-complete or zero-verdict clean twins never claim 0 FP', () => {
+  const run = (
+    status: string,
+    confirmed: number,
+    verifyConfirmations: number,
+    verifyRejections: number,
+  ) => ({
+    status,
+    confirmed,
+    verifyConfirmations,
+    verifyRejections,
+  })
+  // Judged clean twin: passes.
+  assert.deepEqual(scoreUpperBoundRun(false, run('complete', 0, 0, 1)), {
+    confirmed: false,
+    passed: true,
+  })
+  // Inert clean twin (kernel never judged it): fails closed.
+  assert.equal(scoreUpperBoundRun(false, run('complete', 0, 0, 0)).passed, false)
+  // Timed-out / errored / stopped / paused clean twins: fail closed even with rejections.
+  for (const status of ['failed', 'stopped', 'budget_paused', 'running', 'timeout'])
+    assert.equal(scoreUpperBoundRun(false, run(status, 0, 0, 3)).passed, false, status)
+  // Confirmed clean twin is a FP.
+  assert.deepEqual(scoreUpperBoundRun(false, run('complete', 0, 1, 2)), {
+    confirmed: true,
+    passed: false,
+  })
+  // Vuln cases: need complete + confirmed.
+  assert.equal(scoreUpperBoundRun(true, run('complete', 1, 1, 0)).passed, true)
+  assert.equal(scoreUpperBoundRun(true, run('failed', 1, 1, 0)).passed, false)
+  assert.equal(scoreUpperBoundRun(true, run('complete', 0, 0, 1)).passed, false)
 })
 
 test('loopback mode: real Execution + kernel reach a 100% verifier ceiling at 0 clean-twin FP', async () => {

@@ -54,7 +54,7 @@
 import { execFile, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { accessSync, constants as fsConstants, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { cpus, freemem, homedir, loadavg, tmpdir, totalmem } from 'node:os'
+import { cpus, freemem, homedir, loadavg, totalmem } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
@@ -64,6 +64,7 @@ import {
   releasePlacementLease,
   transactPlacement,
 } from './lib/pool-leases.mjs'
+import { resolveKovoTmpDir } from './lib/kovo-tmpdir.mjs'
 
 export const USAGE_EXIT_CODE = 2
 export const WAIT_EXIT_CODE = 3
@@ -633,7 +634,8 @@ export function buildRemotePreflightScript({ remoteRepoDir = DEFAULT_REMOTE_REPO
       ? `hb=0; git -C "$R" cat-file -e ${shellQuote(`${validBase}^{commit}`)} 2>/dev/null && hb=1`
       : 'hb=0',
     'rh=$(git -C "$R" rev-parse --verify HEAD 2>/dev/null || echo none)',
-    'td=$(mktemp -d "${TMPDIR:-/tmp}/kovo-remote-XXXXXX") && chmod 700 "$td"',
+    'kt="${KOVO_TMPDIR:-$HOME/.cache/kovo/tmp}"; mkdir -p "$kt"',
+    'td=$(mktemp -d "$kt/kovo-remote-XXXXXX") && chmod 700 "$td"',
     `echo "${REMOTE_PREFLIGHT_MARKER}OK $hs $hb $rh $td"`,
   ].join('; ')
 }
@@ -987,7 +989,7 @@ export async function runRemoteGate({
   }
 
   const runId = deps.runId ?? `${Date.now()}-${process.pid}-${randomBytes(4).toString('hex')}`
-  const localTmp = mkdtempSync(join(tmpdir(), 'kovo-remote-gate-'))
+  const localTmp = mkdtempSync(join(resolveKovoTmpDir(env), 'kovo-remote-gate-'))
   try {
     const shipped = await prepareAndShipBundle({
       host,
@@ -1139,7 +1141,7 @@ export async function runRemoteJob({
   }
 
   const runId = deps.runId ?? `${Date.now()}-${process.pid}-${randomBytes(4).toString('hex')}`
-  const localTmp = mkdtempSync(join(tmpdir(), 'kovo-remote-job-'))
+  const localTmp = mkdtempSync(join(resolveKovoTmpDir(env), 'kovo-remote-job-'))
   let remoteTmpKept = false
   const connectSec = String(Math.max(1, Math.ceil(sshTimeoutMs / 1000)))
   try {

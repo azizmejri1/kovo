@@ -43,8 +43,9 @@
  *
  * Exit codes: 0 = PASS, 1 = violations / refused update, 2 = usage/IO error.
  */
+import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import ts from 'typescript'
 
@@ -606,16 +607,59 @@ export const EMPTY_BASELINE: ArbitraryCapBaseline = Object.freeze({ version: 1, 
 
 export function loadBaseline(path: string): ArbitraryCapBaseline | null {
   if (!existsSync(path)) return null
-  const parsed = JSON.parse(readFileSync(path, 'utf8')) as Partial<ArbitraryCapBaseline>
-  if (parsed.version !== 1 || typeof parsed.files !== 'object' || parsed.files === null) throw new Error(`malformed arbitrary-caps baseline: ${path}`)
+  return parseBaseline(readFileSync(path, 'utf8'), path)
+}
+
+export function parseBaseline(raw: string, label: string): ArbitraryCapBaseline {
+  const parsed = JSON.parse(raw) as Partial<ArbitraryCapBaseline>
+  if (parsed.version !== 1 || typeof parsed.files !== 'object' || parsed.files === null) {
+    throw new Error(`malformed arbitrary-caps baseline: ${label}`)
+  }
   for (const [file, perRule] of Object.entries(parsed.files)) {
     for (const [rule, n] of Object.entries(perRule ?? {})) {
       if (!ARBITRARY_CAP_RULES.includes(rule as ArbitraryCapRule) || !Number.isSafeInteger(n) || (n as number) < 0) {
-        throw new Error(`malformed arbitrary-caps baseline entry ${file} ${rule}=${String(n)}: ${path}`)
+        throw new Error(`malformed arbitrary-caps baseline entry ${file} ${rule}=${String(n)}: ${label}`)
       }
     }
   }
   return { version: 1, description: parsed.description, files: parsed.files }
+}
+
+/**
+ * Base-relative ratchet: the candidate's committed baseline may never exceed the base ref's baseline (otherwise a
+ * branch could raise its own allowance in the same diff that adds the hits). Returns one reason per raised count.
+ */
+export function compareBaselineToBase(base: ArbitraryCapBaseline, candidate: ArbitraryCapBaseline): string[] {
+  const raised: string[] = []
+  for (const file of Object.keys(candidate.files).sort()) {
+    for (const rule of ARBITRARY_CAP_RULES) {
+      const cur = candidate.files[file]?.[rule] ?? 0
+      const allowed = base.files[file]?.[rule] ?? 0
+      if (cur > allowed) raised.push(`${file} ${rule} ${allowed} -> ${cur}`)
+    }
+  }
+  return raised
+}
+
+export type BaseBaselineLoad =
+  | { kind: 'ok'; baseline: ArbitraryCapBaseline }
+  | { kind: 'absent' }
+  | { kind: 'error'; message: string }
+
+/** Read `<baseRef>:<baselineRel>` from git (`absent` when the base predates the baseline; `error` fails closed). */
+export function loadBaseBaseline(root: string, baseRef: string, baselineRel: string): BaseBaselineLoad {
+  const git = (...gitArgs: string[]) => spawnSync('git', ['-C', root, ...gitArgs], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+  const ref = git('rev-parse', '--verify', '--quiet', `${baseRef}^{commit}`)
+  if (ref.status !== 0) return { kind: 'error', message: `KOVO_GATE_BASE_REF ${baseRef} does not resolve to a commit` }
+  const spec = `${ref.stdout.trim()}:./${baselineRel.split('\\').join('/')}`
+  if (git('cat-file', '-e', spec).status !== 0) return { kind: 'absent' }
+  const shown = git('show', spec)
+  if (shown.status !== 0) return { kind: 'error', message: `git show ${spec} failed` }
+  try {
+    return { kind: 'ok', baseline: parseBaseline(shown.stdout, `${baseRef}:${baselineRel}`) }
+  } catch (err) {
+    return { kind: 'error', message: err instanceof Error ? err.message : String(err) }
+  }
 }
 
 export function runArbitraryCapsCheck(root: string, baseline: ArbitraryCapBaseline): ArbitraryCapReport {
@@ -740,6 +784,27 @@ export function main(argv: readonly string[] = process.argv.slice(2)): number {
   } catch (err) {
     console.error(`${TAG}: ${err instanceof Error ? err.message : String(err)}`)
     return 2
+  }
+  const baseRef = (process.env.KOVO_GATE_BASE_REF ?? '').trim()
+  if (baseRef && !update) {
+    const baselineRel = relative(root, baselinePath)
+    const base = loadBaseBaseline(root, baseRef, baselineRel)
+    if (base.kind === 'error') {
+      console.error(`${TAG}: ${base.message}`)
+      return 2
+    }
+    if (base.kind === 'ok') {
+      if (baseline === null) {
+        console.error(`${TAG}: baseline ${baselineRel} exists at ${baseRef} but was deleted on this branch; the ratchet cannot be removed`)
+        return 2
+      }
+      const raised = compareBaselineToBase(base.baseline, baseline)
+      if (raised.length > 0) {
+        for (const r of raised) console.error(`${TAG}: baseline raised above ${baseRef}: ${r}`)
+        console.error(`${TAG}: FAIL (the baseline only moves down relative to the base ref; fix the new hits, do not raise the allowance)`)
+        return 1
+      }
+    }
   }
   if (baseline === null && !(update && forceInit)) {
     console.error(`${TAG}: baseline ${baselinePath} missing (bootstrap with --update-baseline --force-init)`)
