@@ -55,9 +55,11 @@ export interface UnverifiedLeadsDocument {
 }
 
 export const UNVERIFIED_LEADS_HEADING = '## Unverified Leads (Not Confirmed Findings)'
-const LEADS_NOTICE = 'Unverified leads are observations Kovo did not confirm. They are not findings and are excluded from confirmed counts.'
+const LEADS_NOTICE =
+  'Unverified leads are observations Kovo did not confirm. They are not findings and are excluded from confirmed counts.'
 const HTTP_METHOD_RE = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE|CONNECT)\s+(\S+)/i
-const ID_SEGMENT_RE = /^(?:\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{24,})$/i
+const ID_SEGMENT_RE =
+  /^(?:\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{24,})$/i
 
 const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null)
 
@@ -69,7 +71,10 @@ function templatePath(raw: string): string | null {
     path = raw.split(/[?#]/)[0] ?? raw
   }
   if (!path.startsWith('/')) return null
-  return path.split('/').map(seg => (ID_SEGMENT_RE.test(seg) ? '{id}' : seg)).join('/')
+  return path
+    .split('/')
+    .map(seg => (ID_SEGMENT_RE.test(seg) ? '{id}' : seg))
+    .join('/')
 }
 
 function splitEndpoint(endpoint: string | null): { method: string | null; path: string | null } {
@@ -79,7 +84,9 @@ function splitEndpoint(endpoint: string | null): { method: string | null; path: 
 }
 
 /** Project one unverified item into its secret-free diagnostic tuple. */
-export function buildUnverifiedLeadRecord(item: ProjectedFindingItem<LeadSourceRow>): UnverifiedLeadRecord {
+export function buildUnverifiedLeadRecord(
+  item: ProjectedFindingItem<LeadSourceRow>,
+): UnverifiedLeadRecord {
   const f = item.finding
   const ep = splitEndpoint(str(f.endpoint))
   const rawPath = str(f.pathTemplate) ?? ep.path
@@ -106,7 +113,10 @@ export function selectUnverifiedLeads<T extends FindingsViewInputRow>(
   items: readonly ProjectedFindingItem<T>[],
 ): ProjectedFindingItem<T>[] {
   return items.filter(
-    item => item.disposition === 'unverified' && item.excludedReason === undefined && item.finding.status !== 'dismissed',
+    item =>
+      item.disposition === 'unverified' &&
+      item.excludedReason === undefined &&
+      item.finding.status !== 'dismissed',
   )
 }
 

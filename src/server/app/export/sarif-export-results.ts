@@ -266,7 +266,9 @@ export function buildFindingSarifResult(
   // unknown/unverified disposition must never be labelled "Runtime Confirmed".
   const baseDisposition = projected.preSuppressionDisposition
   if (baseDisposition !== 'confirmed' && baseDisposition !== 'advisory') {
-    throw new Error(`SARIF finding result requires a confirmed or advisory disposition, got ${baseDisposition}`)
+    throw new Error(
+      `SARIF finding result requires a confirmed or advisory disposition, got ${baseDisposition}`,
+    )
   }
   const verificationTier = isStaticVerified
     ? 'static_verified'
@@ -351,7 +353,10 @@ export function buildFindingSarifResult(
 }
 
 function leadRuleSlug(oracle: string | null): string {
-  const slug = (oracle ?? 'unclassified').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+  const slug = (oracle ?? 'unclassified')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
   return slug.slice(0, 64) || 'unclassified'
 }
 
@@ -365,7 +370,9 @@ export function buildReviewLeadSarifResult(
   projected: ProjectedFindingItem<SarifFindingInput>,
 ): SarifResult {
   if (projected.disposition !== 'unverified') {
-    throw new Error(`SARIF review lead requires an unverified disposition, got ${projected.disposition}`)
+    throw new Error(
+      `SARIF review lead requires an unverified disposition, got ${projected.disposition}`,
+    )
   }
   const { secrets } = ctx
   const lead = buildUnverifiedLeadRecord(projected)
@@ -379,19 +386,24 @@ export function buildReviewLeadSarifResult(
     },
     help: {
       text: 'Reproduce the lead before acting on it. Kovo did not confirm this observation.',
-      markdown: '**Unverified lead.** Reproduce before acting; Kovo did not confirm this observation.',
+      markdown:
+        '**Unverified lead.** Reproduce before acting; Kovo did not confirm this observation.',
     },
     defaultConfiguration: { level: 'none' },
     properties: { tags: ['security', 'kovo-unverified-lead'], precision: 'low' },
   }))
-  const exchangeIds = lead.exchangeIds.filter(id => !ctx.approvedExchangeIds || ctx.approvedExchangeIds.has(id))
+  const exchangeIds = lead.exchangeIds.filter(
+    id => !ctx.approvedExchangeIds || ctx.approvedExchangeIds.has(id),
+  )
   const finding = projected.finding
   return {
     ruleId,
     ruleIndex,
     kind: 'review',
     level: 'none',
-    message: { text: redact(`[Unverified Lead — not confirmed] ${lead.title} (${finding.origin})`, secrets) },
+    message: {
+      text: redact(`[Unverified Lead — not confirmed] ${lead.title} (${finding.origin})`, secrets),
+    },
     locations: [
       {
         logicalLocations: [
