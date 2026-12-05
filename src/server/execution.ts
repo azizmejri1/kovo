@@ -153,21 +153,21 @@ import { ExecBoardManager } from './orchestration/frontier/exec-board.ts'
 type Active = ExecActiveJob
 type CoordinatorTask = ExecCoordinatorTask
 
-function createBroker(options: {
+export function createBroker(options: {
   storage: SecondOrderStore
   canaryBroker: CanaryBroker
   reauth?: BrokerOptions['reauth']
   mintIsolatedSession?: BrokerOptions['mintIsolatedSession']
 }) {
   const target = process.env.KOVO_NETWORK_FIXTURE
-  const authOpts = {
-    ...(options.reauth ? { reauth: options.reauth } : {}),
+  const sharedOpts = { // shared by all three production brokers: `{}` = default run-scoped pre-dial wire budget + tarpit quarantine (C14)
+    originBudgetBreaker: {}, ...(options.reauth ? { reauth: options.reauth } : {}),
     ...(options.mintIsolatedSession ? { mintIsolatedSession: options.mintIsolatedSession } : {}),
   }
   if (!target) {
     return process.env.KOVO_OFFLINE === '1'
-      ? new RequestBroker({ resolve: async () => [], storage: options.storage, canaryBroker: options.canaryBroker, ...authOpts })
-      : new RequestBroker({ storage: options.storage, canaryBroker: options.canaryBroker, ...authOpts })
+      ? new RequestBroker({ resolve: async () => [], storage: options.storage, canaryBroker: options.canaryBroker, ...sharedOpts })
+      : new RequestBroker({ storage: options.storage, canaryBroker: options.canaryBroker, ...sharedOpts })
   }
   const fixture = new URL(target)
   if (fixture.origin !== target || fixture.hostname !== '127.0.0.1' || fixture.protocol !== 'http:' || !fixture.port) {
@@ -176,7 +176,7 @@ function createBroker(options: {
   return new RequestBroker({
     storage: options.storage,
     canaryBroker: options.canaryBroker,
-    ...authOpts,
+    ...sharedOpts,
     source: 'fixture response',
     resolve: async host => host.endsWith('.private-fixture.example')
       ? [{ address: '127.0.0.1', family: 4 }]
