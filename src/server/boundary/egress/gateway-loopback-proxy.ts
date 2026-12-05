@@ -7,7 +7,6 @@ import { createServer as createHttpServer } from 'node:http'
 import type { IncomingMessage, Server as HttpServer, ServerResponse } from 'node:http'
 import type { AddressInfo, Socket as NetSocket } from 'node:net'
 import type { Duplex } from 'node:stream'
-import { constantTimeStringEqual } from '../../safety-primitives.ts'
 import { parseRawHeadersNullProto } from './gateway-headers.ts'
 import { handleLoopbackConnect, handleLoopbackHttpRequest } from './gateway-loopback-handlers.ts'
 import type { LoopbackProxyRuntime } from './gateway-loopback-handlers.ts'
@@ -73,6 +72,7 @@ export async function startLoopbackProxy(
     socket.once('close', () => activeSockets.delete(socket))
   }
 
+  const { constantTimeStringEqual } = host
   const authenticate = (req: IncomingMessage): LoopbackProxyPolicy | null => {
     const reqHeaders = parseRawHeadersNullProto(req.rawHeaders)
     const parsed = parseBasicProxyAuthorization(reqHeaders['proxy-authorization'])

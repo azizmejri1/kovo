@@ -34,6 +34,7 @@ import type { TLSSocket } from 'node:tls'
 import { globalKillSwitch } from '../../kill-switch.ts'
 import type { GlobalKillSwitch } from '../../kill-switch.ts'
 import type { ScopePolicy } from '../../core/scope/policy.ts'
+import { constantTimeStringEqual } from '../../safety-primitives.ts'
 import {
   classifyAddress,
   classifyDetailedAddress,
@@ -275,6 +276,7 @@ const GATEWAY_HOST: EgressGatewayHost = Object.freeze({
   httpsRequest,
   http2Connect,
   warnIfEnvProxyEnabled,
+  constantTimeStringEqual,
   resolveEgressKillSwitch,
   collectAllowedPortsFromPolicy,
   resolveDynamicLoopbackPolicy: (state: LoopbackProxyPolicy) => {

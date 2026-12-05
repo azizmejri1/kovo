@@ -139,6 +139,8 @@ export interface EgressGatewayHost {
   readonly httpsRequest: typeof httpsRequest
   readonly http2Connect: typeof http2Connect
   readonly warnIfEnvProxyEnabled: () => void
+  /** Timing-safe `Proxy-Authorization` credential compare (`safety-primitives.ts` single source). */
+  readonly constantTimeStringEqual: (a: string, b: string) => boolean
   readonly resolveEgressKillSwitch: (policy: EgressPolicy | EgressRawHttp1Options) => {
     ks: GlobalKillSwitch
     tenantId: string | null
