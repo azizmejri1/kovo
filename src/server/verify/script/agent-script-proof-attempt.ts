@@ -117,6 +117,7 @@ export function createAgentScriptAttemptOpener(
       ...(rpcHostDir ? { hostDir: rpcHostDir } : {}),
       ...(params.canaryBroker ? { canary: params.canaryBroker } : {}),
       ...(params.hostMintLedger ? { hostMintLedger: params.hostMintLedger } : {}),
+      ...(params.findingSink ? { findingSink: params.findingSink } : {}),
       ...(effectiveCompositeVerifyOptions
         ? { compositeVerifyOptions: effectiveCompositeVerifyOptions }
         : {}),

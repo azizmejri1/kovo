@@ -5,7 +5,9 @@
  * Scripts execute strictly through 5 brokered primitives (`ctx.http`, `ctx.browser`, `ctx.canary`,
  * `ctx.race`, `ctx.oast`) plus derived credential provenance (`ctx.deriveCredential`), while the
  * host's `HostTranscriptAdjudicator` reads the HMAC-signed `HostFactLog` and adjudicates fail-closed
- * through the pure confirmation kernel.
+ * through the pure confirmation kernel. Universal host-settled proofs (`ctx.prove.{isolation,mutation,headerContract,
+ * revocation,conservation}`) and `ctx.promoteCapability` are thin RPC forwards: the host runs every arm, the kernel
+ * settles twice, and the worker only receives the scrubbed verdict.
  */
 import { readFileSync, writeFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
@@ -64,6 +66,21 @@ export interface ReproducerOastApi {
   wait(tokenOrHandle: string | OobHandle, opts?: { readonly timeoutMs?: number }): Promise<OobCheck>
 }
 
+export type ReproducerProveInput = Record<string, unknown>
+export interface ReproducerProveApi {
+  isolation(input: ReproducerProveInput): Promise<Record<string, unknown>>
+  mutation(input: ReproducerProveInput): Promise<Record<string, unknown>>
+  headerContract(input: ReproducerProveInput): Promise<Record<string, unknown>>
+  revocation(input: ReproducerProveInput): Promise<Record<string, unknown>>
+  conservation(input: ReproducerProveInput): Promise<Record<string, unknown>>
+}
+export interface ReproducerPromotedArm {
+  readonly arm: string
+  readonly target: string
+  readonly sourceExchangeId: string
+  readonly leafPath: string
+}
+
 export interface ReproducerSummaryInput {
   readonly title?: string
   readonly vulnClass?: string
@@ -85,8 +102,25 @@ export interface ReproducerContext {
     selector: string | { readonly jsonPath?: string; readonly header?: string; readonly setCookie?: string; readonly locationQuery?: string },
     opts?: { readonly kind?: string; readonly headerName?: string; readonly parentPersona?: string; readonly allowedOrigins?: string[] },
   ) => Promise<DerivedCredentialHandle>
+  readonly prove: ReproducerProveApi
+  readonly promoteCapability: (input: {
+    readonly exchangeId?: string
+    readonly exchange?: HttpExchange | string
+    readonly leafPath: string
+    readonly target?: 'bearer' | 'header' | 'cookie'
+    readonly name?: string
+  }) => Promise<ReproducerPromotedArm>
   readonly summary: (meta: ReproducerSummaryInput) => ReproducerRunOutput
 }
+
+/** Universal `ctx.prove.*` method -> host RPC op (served by `VerifyRpcServer`). */
+export const REPRODUCER_PROVE_OPS = Object.freeze({
+  isolation: 'prove.isolation',
+  mutation: 'prove.mutation',
+  headerContract: 'prove.headerContract',
+  revocation: 'prove.revocation',
+  conservation: 'prove.conservation',
+} as const)
 
 export interface ReproducerRunOutput {
   readonly mode: 'plain_reproducer'
@@ -331,6 +365,23 @@ export function createReproducerContext(opts?: {
     }
   }
 
+  const proveVia = (op: string, timeoutMs: number) => async (input: ReproducerProveInput): Promise<Record<string, unknown>> => {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error(`ctx.${op} requires an argument object.`)
+    return await callRpc(op, { ...input }, timeoutMs) as Record<string, unknown>
+  }
+  const prove: ReproducerProveApi = Object.freeze({
+    isolation: proveVia(REPRODUCER_PROVE_OPS.isolation, 70_000),
+    mutation: proveVia(REPRODUCER_PROVE_OPS.mutation, 70_000),
+    headerContract: proveVia(REPRODUCER_PROVE_OPS.headerContract, 90_000),
+    revocation: proveVia(REPRODUCER_PROVE_OPS.revocation, 90_000),
+    conservation: proveVia(REPRODUCER_PROVE_OPS.conservation, 120_000),
+  })
+  const promoteCapability: ReproducerContext['promoteCapability'] = async input => {
+    const { exchange, ...rest } = input
+    const exchangeId = rest.exchangeId ?? (typeof exchange === 'string' ? exchange : exchange?.exchangeId)
+    return await callRpc('promoteCapability', { ...rest, ...(exchangeId ? { exchangeId } : {}) }, 30_000) as ReproducerPromotedArm
+  }
+
   const collectOutput = (meta: ReproducerSummaryInput = {}): ReproducerRunOutput => ({
     mode: 'plain_reproducer',
     runtimeVersion: REPRODUCER_RUNTIME_VERSION,
@@ -355,6 +406,8 @@ export function createReproducerContext(opts?: {
     race,
     oast: Object.freeze({ mint: mintOob, check: checkOob, wait: waitOob }),
     deriveCredential,
+    prove,
+    promoteCapability,
     summary: collectOutput,
   })
   return { ctx, collectOutput }

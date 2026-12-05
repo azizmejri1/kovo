@@ -33,7 +33,7 @@ import { liveClaimOpId, liveKisSink } from '../verify/replay/live-kis-sink.ts'
 import type { CrownJewelAsset } from './engine-types.ts'
 import { createCodeGraphToolSession, type CodeGraphToolAction, type CodeGraphToolSession } from './code-graph-tool.ts'
 import { claimProbeExchangeId, roleTaggedClaimSteps, type ReplayTranscriptExchange } from './finding-narrative.ts'
-import { persistConfirmedScriptProofFinding } from './script-proof-finding.ts'
+import { createUniversalProveSinkTap, persistConfirmedScriptProofFinding } from './script-proof-finding.ts'
 import type { V9LiveMetrics, LiveRunGraph } from './live-adapters.ts'
 import type { InvestigatorAction, Option7ConfirmedFinding } from './option7-coordinator.ts'
 import { classifyV9VerifyRejection, type V9VerifyRejectCodes } from './verify-reject-telemetry.ts'
@@ -348,15 +348,12 @@ export function createV9LiveOracleHandlers(deps: {
       const title = (args.title ?? 'v11 plain brokered reproducer').trim().slice(0, 160)
       // The staged worker SDK is `kovo_verify.ts`; bridge the plain 5-primitive names onto it (persisted verbatim so retest replays identically).
       const executedScript = withReproducerPrimitives(trimmedScript, { vulnClass: args.vulnClass ?? null }) // purpose-less ctx.canary.mint defaults per vulnClass
+      const universal = createUniversalProveSinkTap(sink, secrets, (o, d) => emit(true, o.reason, false, null, null, o.findingId, d))
       try {
         const custody = getOrCreatePrincipalCustodyStore(run.id, { persistDir: host.storage.directory })
         const proof = await runAgentScriptProof({
-          script: executedScript,
-          runtime: 'ts',
-          title,
-          broker: host.broker,
-          grant,
-          backend: verifyBackend,
+          script: executedScript, runtime: 'ts', title,
+          broker: host.broker, grant, backend: verifyBackend,
           runId: run.id,
           assignmentId: assignment.id,
           targetOrigins: approvedOrigins,
@@ -364,7 +361,9 @@ export function createV9LiveOracleHandlers(deps: {
           canaryBroker: host.canaryBroker,
           capabilityVault: custody.vault, ...(deps.hostMintLedger ? { hostMintLedger: deps.hostMintLedger } : {}), // script tenancy mints must reach the adjudicator's ledger
           ...(compositeOpts ? { compositeVerifyOptions: compositeOpts } : {}),
+          findingSink: universal.sink, // universal ctx.prove.* verdicts persist exactly once, from the script's VerifyRpcServer
         })
+        const universalOutcome = universal.settle(); if (universalOutcome) return universalOutcome // persisted: never re-adjudicate
         const comp = proof.compositeReceipt?.verification.confirmed === true ? proof.compositeReceipt : null
         const single = proof.receipt?.verification.confirmed === true ? proof.receipt : null
         let confirmed = Boolean(proof.verdict.confirmed && (comp || single))
@@ -399,6 +398,7 @@ export function createV9LiveOracleHandlers(deps: {
         return { confirmed, reason, composite: Boolean(comp), findingId: persisted.findingId, origin: persisted.origin, method: persisted.method, path: persisted.path, vulnClass: persisted.vulnClass }
       } catch (err) {
         if (err instanceof BudgetExceededError || host.signal.aborted) throw err
+        const universalOutcome = universal.settle(); if (universalOutcome) return universalOutcome // throw after confirm keeps it
         rejectedScriptDigests.add(scriptLoopKey)
         const rawMsg = err instanceof Error ? err.message : String(err)
         return reject('VERIFY_SCRIPT_ERROR', rawMsg, classifyV9VerifyRejection({ gap: 'v9_kernel_script_error' }), {

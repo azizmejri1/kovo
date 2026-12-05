@@ -120,6 +120,14 @@ import {
   VERIFY_FINDING_PI_TOOL,
   VERIFY_FINDING_PROMPT_RULE,
 } from '../src/server/engine/tools/verify-finding.ts'
+import { REPRODUCER_PROVE_OPS } from '../worker/kovo_verify/reproducer.ts'
+import {
+  PROMOTE_CAPABILITY_RPC_OP,
+  UNIVERSAL_PROVE_RPC_OPS,
+  UNIVERSAL_PROVE_SDK_METHODS,
+  VERIFY_FINDING_MODE_D_PROVE_GUIDE,
+  withReproducerPrimitives,
+} from '../src/server/verify/script/plain-reproducer-shim.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -1734,4 +1742,37 @@ test('Check 13: C22 — worker live tail <-> provider KV breakpoint contract: ki
       .some(m => Array.isArray(m.content) && (m.content as Wire[]).some(b => 'cache_control' in b))
     assert.ok(marked, 'the breakpoint lands on the last memorized message before the live tail')
   }
+})
+
+test('Check 14: C23 — Mode D ctx.prove.* / ctx.promoteCapability: prompt guide <-> staged-SDK bridge <-> plain runtime <-> VerifyRpcServer dispatch never drift', async () => {
+  const bridged = withReproducerPrimitives('export default async function (ctx) { return ctx.summary({ title: "t" }) }')
+  assert.ok(bridged.includes(`const PROVE = ${JSON.stringify(UNIVERSAL_PROVE_RPC_OPS)}`), 'the staged-SDK bridge binds every ctx.prove.* op')
+  assert.ok(bridged.includes(`callRpc('${PROMOTE_CAPABILITY_RPC_OP}'`), 'the staged-SDK bridge binds ctx.promoteCapability')
+  const rpc = new VerifyRpcServer({
+    broker: new RequestBroker({ transportConfig: { http2: false } }),
+    grant: makeGrant('http://127.0.0.1:9'),
+    runId: 'run-mode-d-dispatch',
+    assignmentId: 'mode-d-dispatch',
+    targetOrigins: ['http://127.0.0.1:9'],
+  })
+  await rpc.start()
+  try {
+    const unsupported = (r: RpcResp): boolean => (r.error ?? '').includes('Unsupported verification RPC operation')
+    assert.equal(unsupported(await rpcCall(rpc, 'prove.notAProof', {})), true, 'control: unknown ops stay unsupported')
+    for (const m of UNIVERSAL_PROVE_SDK_METHODS) {
+      const op = `prove.${m}`
+      assert.ok(VERIFY_FINDING_MODE_D_PROVE_GUIDE.includes(`ctx.prove.${m}(`), `Mode D guide must teach ctx.prove.${m}`)
+      assert.equal(UNIVERSAL_PROVE_RPC_OPS[m][0], op, `bridged ctx.prove.${m} must send ${op}`)
+      assert.equal(REPRODUCER_PROVE_OPS[m], op, `plain reproducer ctx.prove.${m} must send ${op}`)
+      assert.equal(unsupported(await rpcCall(rpc, op, {})), false, `VerifyRpcServer must dispatch ${op}`)
+    }
+    const promote = await rpcCall(rpc, PROMOTE_CAPABILITY_RPC_OP, { exchangeId: 'ex-unknown', leafPath: 'json:$.token' })
+    assert.equal(promote.ok, false)
+    assert.ok((promote.error ?? '').includes('host-witnessed'), 'VerifyRpcServer dispatches promoteCapability (fail-closed on unknown exchanges)')
+  } finally {
+    await rpc.close()
+  }
+  assert.ok(VERIFY_FINDING_PROMPT_RULE.includes(VERIFY_FINDING_MODE_D_PROVE_GUIDE), 'the rendered verify_finding rule carries the Mode D guide')
+  assert.ok(VERIFY_FINDING_PI_TOOL.description.includes('ctx.promoteCapability'), 'verify_finding schema description names ctx.promoteCapability')
+  assert.equal(VERIFY_FINDING_MODE_D_PROVE_GUIDE.split('\n').length, 6, 'Mode D guide stays a concise 6-line rule')
 })

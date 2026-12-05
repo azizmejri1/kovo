@@ -87,6 +87,10 @@ import {
   pickFieldScopePersonas,
 } from './verify-finding-arms.ts'
 import type { LiveChoreographTransport } from '../../verify/inline/verify-auto-choreograph.ts'
+import {
+  UNIVERSAL_PROVE_SDK_METHODS,
+  VERIFY_FINDING_MODE_D_PROVE_GUIDE,
+} from '../../verify/script/plain-reproducer-shim.ts'
 
 // kovo-cap: physical:VERIFY_FINDING_REPRODUCER_EGRESS_GUARD — reproducer requests executed per call.
 const MAX_REPRODUCER_STEPS = 12
@@ -111,7 +115,8 @@ export const VERIFY_FINDING_PROMPT_RULE =
   'signed_url_upload_policy (exchangeIds [mint] + handlerRef file#symbol), ' +
   'anti_abuse_parity (exchangeIds [...invalidBurst, validControl]). ' +
   'Non-AuthZ: ssti, cmdi, code_eval, sqli_boolean, sqli_error, nosqli, ssrf, xxe, blind_oob, xss_stored, xss_reflected, xss_dom, jwt_oauth, csrf, race_condition, mass_assignment, prototype_pollution, blind_time_sqli, blind_time_cmdi). ' +
-  'Send plain realistic data: the host mints canaries, controls, readbacks and 2x witness replays itself. A rejection is non-fatal: read failureCode + nextHint.'
+  'Send plain realistic data: the host mints canaries, controls, readbacks and 2x witness replays itself. A rejection is non-fatal: read failureCode + nextHint.\n' +
+  VERIFY_FINDING_MODE_D_PROVE_GUIDE
 
 export const VERIFY_FINDING_PI_TOOL = {
   name: 'verify_finding' as const,
@@ -119,7 +124,8 @@ export const VERIFY_FINDING_PI_TOOL = {
     'Submit an observed AuthZ or non-AuthZ finding for host kernel verification. Cite EXACTLY ONE trace: ' +
     'exchangeIds (verbatim hostExchangeIds from http_send, victim setup first and attacker probe last), scriptRunId ' +
     '(from run_sandbox_script), reproducer (self-contained steps; {{stepN.field}} reads step N JSON), or script ' +
-    '(TS reproducer for non-AuthZ ctx.prove.* / ctx.browser / ctx.oast / ctx.race). Oracles: tenancy_canary, ' +
+    `(TS reproducer: host-settled ctx.prove.{${UNIVERSAL_PROVE_SDK_METHODS.join(',')}} + ctx.promoteCapability, ` +
+    'or ctx.browser / ctx.oast / ctx.race). Oracles: tenancy_canary, ' +
     'intra_tenant_rbac_bfla (auto-selected if omitted; pass handlerRef + siblingRef for AST role attestation), ' +
     'tenancy_secondary_fk, flow_canary, identity_binding (multi-step: attackerSteps ordered ids <=4 + optional seals ' +
     '[{exchangeId,jsonPath}] from ctx.seal; allowHeaderNames for recorded tenant headers; entitySlot pins the victim id), ' +

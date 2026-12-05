@@ -261,6 +261,7 @@ function renderSystemPrompt(host: SwarmWorkerHost): string {
     ...toolPromptRules(),
     'Swarm tools: spawn_worker {role,brief,origin,module} (async non-blocking), claim_work {origin,module}, record_recipe {entity,origin,method,pathTemplate,producedIdField}, complete {reason}.',
     'Never complete() with an unverified anomaly: every observed cross-tenant read/write, missing role check, mass-assigned field, or cross-origin state change goes to verify_finding first (exchangeIds or scriptRunId).',
+    'Credentialed CORS / open-redirect leaks, post-logout token reuse and double-spend windows also go to verify_finding as a Mode D ctx.prove.* script.',
     VERIFY_FINDING_PROMPT_RULE,
     host.environmentContext ?? '',
     host.knowledge.architectureMap,

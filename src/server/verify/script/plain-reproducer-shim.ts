@@ -12,6 +12,11 @@
  * existing brokered methods (`oob`, `race_burst`, `seal_capability`, `http`) — it sends nothing itself and never
  * records claims, so every exchange stays host-recorded and host-adjudicated.
  *
+ * Universal host-settled proofs: `ctx.prove.{isolation,mutation,headerContract,revocation,conservation}` and
+ * `ctx.promoteCapability` forward to the matching `VerifyRpcServer` ops (`UNIVERSAL_PROVE_RPC_OPS`). The host runs every
+ * arm, the kernel settles twice, and confirmations persist through the run `FindingSink` (see `oracle-tool-handlers.ts`);
+ * `isolation` / `mutation` reuse the SDK's claim-recording `prove.accessBoundary` / `prove.persistedMutation` paths.
+ *
  * `ctx.canary.mint({ purpose: 'victim_seed' | 'attacker_mutation', principalId })` mints a REAL `kovo_tc_` tenancy
  * canary into the host mint ledger via the `mint_tenancy_canary` host RPC op (the tenancy oracle's provenance source).
  * A purpose-less mint (`ctx.canary.mint({ label })` / `ctx.canary.mint('label')`) takes the host-derived default for
@@ -47,13 +52,36 @@ export function defaultCanaryMintPurpose(vulnClass: string | null | undefined): 
   if (!authz) return null
   return SECONDARY_FK_HINT_RE.test(hint) || bug === 'authz_rbac' || WRITE_HINT_RE.test(hint) ? 'attacker_mutation' : 'victim_seed'
 }
+/** Universal `ctx.prove.<method>` -> `[VerifyRpcServer op, client timeout ms]` (single source for shim + prompt). */
+export const UNIVERSAL_PROVE_RPC_OPS = Object.freeze({
+  isolation: ['prove.isolation', 70_000],
+  mutation: ['prove.mutation', 70_000],
+  headerContract: ['prove.headerContract', 90_000],
+  revocation: ['prove.revocation', 90_000],
+  conservation: ['prove.conservation', 120_000],
+} as const)
+export type UniversalProveMethod = keyof typeof UNIVERSAL_PROVE_RPC_OPS
+/** Host RPC op behind `ctx.promoteCapability` (served by `verify-rpc.ts`; raw caller strings fail closed). */
+export const PROMOTE_CAPABILITY_RPC_OP = 'promoteCapability'
+/** Universal `ctx.prove.*` SDK methods taught in Mode D (each maps 1:1 to a `prove.<method>` host RPC op). */
+export const UNIVERSAL_PROVE_SDK_METHODS: readonly UniversalProveMethod[] = Object.freeze(
+  Object.keys(UNIVERSAL_PROVE_RPC_OPS) as UniversalProveMethod[],
+)
+/** Concise 6-line Mode D guide (rendered inside `VERIFY_FINDING_PROMPT_RULE`): when to hand choreography to the host. */
+export const VERIFY_FINDING_MODE_D_PROVE_GUIDE =
+  '- Mode D universal proofs: verify_finding({"script":"export default async function (ctx) { await ctx.prove.<method>({...}) }"}) (oracle optional); the host runs every arm, the kernel settles 2x and persists the finding, so never self-report a verdict.\n' +
+  '  - ctx.prove.isolation({controlPersona|controlArm, probePersona|probeArm, route, method}) / ctx.prove.mutation({readRoute, mutation:{method,path,body}, fieldPath}): arbitrary CSRF / GraphQL / tRPC / Flight read or write choreography across principals.\n' +
+  "  - ctx.prove.headerContract({mode:'cors_credentialed_read', path, persona}) | ({mode:'open_redirect', path, param}): credentialed CORS reads and open redirects (the host mints the blind canary origin).\n" +
+  '  - ctx.prove.revocation({persona|arm, readRoute, revocation:{method,path}, effectRoute}): post-logout / rotation same_surface_reuse of a revoked session.\n' +
+  "  - ctx.prove.conservation({persona|arm, readRoute, leafPath:'json:$.balance', mutation:{method,path}, reset, count}): race over-admission (serial twin + concurrent burst; values come only from host wire leaves).\n" +
+  "  - ctx.promoteCapability({exchangeId, leafPath:'json:$.token', target:'bearer'}): bind a leaked credential from a host-recorded response as a promoted arm, then pass it as arm for multi-hop token promotion (raw strings are refused)."
 /** Host RPC op behind `ctx.canary.mint({ purpose: 'victim_seed' | 'attacker_mutation' })` (served by `verify-rpc.ts`). */
 export const TENANCY_CANARY_RPC_OP = 'mint_tenancy_canary'
 /** The appended plain-JS bridge; `defaultPurpose` is the host-derived purpose for purpose-less `ctx.canary.mint` calls. */
 function reproducerVerifyContextShim(defaultPurpose: TenancyCanaryMintPurpose | null): string {
   return [
     ';',
-    "import { VerifyContext as __KovoReproducerCtx } from './kovo_verify.ts'",
+    "import { VerifyContext as __KovoReproducerCtx, normalizeProofCapabilities as __kovoNormCaps } from './kovo_verify.ts'",
     ';(() => {',
     '  const P = __KovoReproducerCtx.prototype',
     `  if (P.${REPRODUCER_SHIM_MARKER}) return`,
@@ -86,6 +114,21 @@ function reproducerVerifyContextShim(defaultPurpose: TenancyCanaryMintPurpose | 
     '      const principalId = obj.principalId || obj.persona || obj.as',
     `      return ctx.callRpc('${TENANCY_CANARY_RPC_OP}', { purpose, ...(principalId ? { principalId: String(principalId) } : {}) }, 30000)`,
     '    } })',
+    '  }',
+    `  const PROVE = ${JSON.stringify(UNIVERSAL_PROVE_RPC_OPS)}`,
+    '  const proveApi = ctx => Object.freeze(Object.fromEntries(Object.entries(PROVE).map(([m, [op, ms]]) => [m, i => {',
+    "    if (!i || typeof i !== 'object' || Array.isArray(i)) throw new Error(`ctx.prove.${m} requires an argument object.`)",
+    // isolation / mutation keep the SDK's claim-recording proof paths (same host handlers as the legacy names).
+    "    if (m === 'mutation') return ctx.prove_persisted_mutation(i)",
+    "    if (m === 'isolation') return ctx.callProof(op, i, 'ctx.prove.isolation requires { route, probePersona|probeArm }.', ms, ['control', 'probe'])",
+    '    return ctx.callRpc(op, __kovoNormCaps(i), ms)',
+    '  }])))',
+    "  if (!('prove' in P)) Object.defineProperty(P, 'prove', { configurable: true, get() { return proveApi(this) } })",
+    "  if (typeof P.promoteCapability !== 'function') P.promoteCapability = function (input) {",
+    "    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('ctx.promoteCapability requires { exchangeId, leafPath }.')",
+    '    const { exchange, ...rest } = input',
+    "    const exchangeId = rest.exchangeId ?? (typeof exchange === 'string' ? exchange : exchange && exchange.exchangeId)",
+    `    return this.callRpc('${PROMOTE_CAPABILITY_RPC_OP}', { ...rest, ...(exchangeId ? { exchangeId } : {}) }, 30000)`,
     '  }',
     "  if (!('canary' in P)) Object.defineProperty(P, 'canary', { configurable: true, get() { return canaryApi(this) } })",
     "  if (!('oast' in P)) Object.defineProperty(P, 'oast', { configurable: true, get() { return oobApi(this) } })",

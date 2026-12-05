@@ -51,6 +51,8 @@ export interface AgentScriptProofParams {
   doubleReplay?: boolean
   /** Run-scoped tenancy mint ledger: script `ctx.canary.mint({ purpose })` mints land where the transcript adjudicator reads them (session-local when omitted). */
   hostMintLedger?: VerifyRpcSessionOptions['hostMintLedger']
+  /** Run FindingSink for host-settled universal `ctx.prove.*` confirmations (absent => verdict returned to the script only). */
+  findingSink?: VerifyRpcSessionOptions['findingSink']
 }
 
 export type AgentScriptVerifyReason = VerifyReason | RetestFailureReason

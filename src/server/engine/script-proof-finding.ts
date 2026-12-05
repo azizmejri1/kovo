@@ -339,3 +339,88 @@ export async function persistConfirmedScriptProofFinding(input: {
     vulnClass,
   }
 }
+
+/** One host-settled universal `ctx.prove.*` confirmation the VerifyRpcServer persisted during a script submission. */
+export interface UniversalProveSinkHit {
+  readonly findingId: string
+  readonly created: boolean
+  readonly origin: string
+  readonly method: string
+  readonly path: string
+  readonly vulnClass: string
+  readonly reason: string
+}
+
+/** `submit_verify_script` outcome for a host-settled universal `ctx.prove.*` confirmation (already persisted). */
+export interface UniversalProveOutcome {
+  readonly confirmed: true
+  readonly reason: string
+  readonly composite: false
+  readonly findingId: string
+  readonly origin: string
+  readonly method: string
+  readonly path: string
+  readonly vulnClass: string
+}
+
+/**
+ * Per-submission `FindingSink` tap for the script's VerifyRpcServer: universal `ctx.prove.*` verdicts are kernel-settled
+ * twice on the host and persisted HERE (exactly once, through the run sink); `settle()` lets `submit_verify_script`
+ * report that finding instead of re-adjudicating / re-persisting the same transcript (no double count, no silent drop).
+ */
+export function createUniversalProveSinkTap(
+  sink: FindingSink,
+  secrets: readonly NamedSecret[],
+  onSettled?: (
+    outcome: UniversalProveOutcome,
+    eventDetail: { readonly universalProve: true; readonly universalConfirmations: number },
+  ) => void,
+): {
+  readonly sink: FindingSink
+  readonly hits: readonly UniversalProveSinkHit[]
+  readonly settle: () => UniversalProveOutcome | null
+} {
+  const hits: UniversalProveSinkHit[] = []
+  const settle = (): UniversalProveOutcome | null => {
+    const hit = hits.at(-1)
+    if (!hit) return null
+    const { findingId, origin, method, path, vulnClass } = hit
+    // kovo-cap: render:model-facing — same 240-char redacted reason contract as every submit_verify_script outcome.
+    const reason = redact(hit.reason, secrets).slice(0, 240)
+    const outcome: UniversalProveOutcome = {
+      confirmed: true,
+      reason,
+      composite: false,
+      findingId,
+      origin,
+      method,
+      path,
+      vulnClass,
+    }
+    onSettled?.(outcome, { universalProve: true, universalConfirmations: hits.length })
+    return outcome
+  }
+  return {
+    hits,
+    settle,
+    sink: {
+      confirm: outcome => {
+        const ref = sink.confirm(outcome)
+        hits.push({
+          findingId: ref.findingId,
+          created: ref.created,
+          origin: outcome.origin,
+          method: outcome.method,
+          path: outcome.path,
+          vulnClass: outcome.vulnClass,
+          reason: outcome.finding.reason ?? outcome.vulnClass,
+        })
+        return ref
+      },
+      adoptPersisted: ref => sink.adoptPersisted(ref),
+      get confirmedPersisted() {
+        return sink.confirmedPersisted
+      },
+    },
+  }
+}
