@@ -170,7 +170,12 @@ test('farm specs target the real warm-farm routes, protocols, and seeded tenant 
 
   const metadata = pilot('twenty-metadata-app-registration-isolation-vuln')
   assert.ok(flat(metadata).includes('findApplicationRegistrationByUniversalIdentifier'))
-  assert.ok(metadata.turns(RT).slice(0, -1).every(s => s.args.path === '/metadata'))
+  assert.ok(
+    metadata
+      .turns(RT)
+      .slice(0, -1)
+      .every(s => s.args.path === '/metadata'),
+  )
   assert.ok(flat(pilot('twenty-graphql-cross-workspace-read-vuln')).includes('"/graphql"'))
 
   const fb = pilot('formbricks-responses-secondary-fk-vuln')
@@ -196,16 +201,27 @@ test('farm specs target the real warm-farm routes, protocols, and seeded tenant 
     'template tRPC read in the extended catalog',
   )
 
-  assert.ok(flat(pilot('xwiki-cross-space-page-read-vuln'), SEEDED_RT).includes('/spaces/OrgA/pages/Canary'))
+  assert.ok(
+    flat(pilot('xwiki-cross-space-page-read-vuln'), SEEDED_RT).includes(
+      '/spaces/OrgA/pages/Canary',
+    ),
+  )
   assert.equal(pilot('xwiki-cross-space-page-read-vuln').credentialHeader, 'authorization')
-  assert.ok(flat(pilot('label-studio-cross-org-project-read-vuln'), SEEDED_RT).includes('/api/projects/42'))
-  assert.ok(flat(pilot('chatwoot-cross-account-conversation-read-vuln')).includes('/api/v1/accounts/'))
+  assert.ok(
+    flat(pilot('label-studio-cross-org-project-read-vuln'), SEEDED_RT).includes('/api/projects/42'),
+  )
+  assert.ok(
+    flat(pilot('chatwoot-cross-account-conversation-read-vuln')).includes('/api/v1/accounts/'),
+  )
 })
 
 test('Mode-D cases ride the unified ctx.prove.* RPC path as pure script traces', () => {
   const modeD = ALL_UPPER_BOUND_CASES.filter(c => c.mode === 'D')
   assert.ok(modeD.length >= 2, 'at least 2 Mode-D cases')
-  assert.ok(modeD.some(c => c.variant === 'clean'), 'Mode-D clean twin (0 FP bar)')
+  assert.ok(
+    modeD.some(c => c.variant === 'clean'),
+    'Mode-D clean twin (0 FP bar)',
+  )
   assert.ok(PILOT_CASES.some(c => c.mode === 'D'))
   for (const c of modeD) {
     assert.ok(SANDBOX_TRACE_MODES.has(c.mode))
@@ -218,7 +234,9 @@ test('Mode-D cases ride the unified ctx.prove.* RPC path as pure script traces',
     assert.match(script, /await ctx\.prove\.(isolation|headerContract)\(/)
     assert.ok(!script.includes('ctx.http.send'), 'host-settled proof calls only')
   }
-  assert.ok(flat(pilot('directus-prove-isolation-vuln'), SEEDED_RT).includes('/items/kovo_records/42'))
+  assert.ok(
+    flat(pilot('directus-prove-isolation-vuln'), SEEDED_RT).includes('/items/kovo_records/42'),
+  )
 })
 
 test('aggregate: verifier ceiling over vuln cases, clean-twin FP counted, skipped excluded', () => {

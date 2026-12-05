@@ -447,10 +447,12 @@ export async function runUpperBoundCase(
   })
   // `setupApprovedRun` accepts bearer / header / cookie personas (+ `headerName`); the harness spreads each persona.
   const personas = target.personas.map(persona => {
-    const { tenantRef: _t, privilege: _p, extraHeaders: _h, ...p } = projectPersonaCredential(
-      persona,
-      spec.credentialHeader,
-    )
+    const {
+      tenantRef: _t,
+      privilege: _p,
+      extraHeaders: _h,
+      ...p
+    } = projectPersonaCredential(persona, spec.credentialHeader)
     return p as unknown as SynthTargetPersona
   })
   const started = Date.now()

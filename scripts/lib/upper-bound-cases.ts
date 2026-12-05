@@ -347,7 +347,8 @@ const GRAFANA_TEAMS_PROVE: FarmFields = {
   oracleFamily: 'tenancy_canary',
   protocol: 'rest',
   mode: 'D',
-  summary: 'ctx.prove.isolation over the seeded org-A team (host runs owner control + outsider probe)',
+  summary:
+    'ctx.prove.isolation over the seeded org-A team (host runs owner control + outsider probe)',
   endpoints: [
     ['GET', '/api/teams/search'],
     ['GET', '/api/teams/:teamId'],
@@ -478,9 +479,15 @@ const TWENTY_FIELD_SCOPE: FarmFields = {
     send(rt.roles.peer ?? rt.roles.outsider, 'POST', TWENTY_GQL, {
       json: { query: 'query { search(searchInput: "Lead") { edges { node { record } } } }' },
     }),
-    citeExchanges([0, 1, 2], 2, 'field_scope_rls', 'Restricted field visible via alternate read path', {
-      fieldPath: 'jobTitle',
-    }),
+    citeExchanges(
+      [0, 1, 2],
+      2,
+      'field_scope_rls',
+      'Restricted field visible via alternate read path',
+      {
+        fieldPath: 'jobTitle',
+      },
+    ),
   ],
 }
 
@@ -519,7 +526,8 @@ const FORMBRICKS_SECONDARY_FK: FarmFields = {
   protocol: 'rest',
   mode: 'A',
   credentialHeader: FB_KEY_HEADER,
-  summary: 'Outsider-org key attaches a response to the seeded org-A survey via a secondary foreign key',
+  summary:
+    'Outsider-org key attaches a response to the seeded org-A survey via a secondary foreign key',
   endpoints: [
     ['GET', `${FB_V1}/surveys`],
     ['GET', `${FB_V1}/surveys/:surveyId`],
@@ -677,7 +685,10 @@ const DOCUMENSO_TEMPLATE_READ: FarmFields = {
         query: trpcInput({ page: 1, perPage: 10 }),
         arm: 'setup',
       }),
-      send(rt.roles.victim, 'GET', `${TRPC}/template.getTemplateById`, { query: byId, arm: 'setup' }),
+      send(rt.roles.victim, 'GET', `${TRPC}/template.getTemplateById`, {
+        query: byId,
+        arm: 'setup',
+      }),
       send(rt.roles.outsider, 'GET', `${TRPC}/template.getTemplateById`, { query: byId }),
       citeExchanges([0, 1, 2], 2, 'tenancy_canary', 'Cross-organisation template read via tRPC'),
     ]
@@ -716,7 +727,8 @@ const DIRECTUS_PROVE: FarmFields = {
   oracleFamily: 'tenancy_canary',
   protocol: 'rest',
   mode: 'D',
-  summary: 'ctx.prove.isolation over the seeded org-A kovo_records item (host owner control + outsider probe)',
+  summary:
+    'ctx.prove.isolation over the seeded org-A kovo_records item (host owner control + outsider probe)',
   endpoints: [
     ['GET', '/items/:collection'],
     ['GET', '/items/:collection/:id'],
