@@ -31,7 +31,9 @@ import type { AliasedCountViolation, PathMoveLedger } from './lib/path-aliases.t
 
 const EXCLUDED_DIRS = new Set(['node_modules', '.git', 'dist', '.output', '.nitro', '.vinxi', '.tanstack', 'coverage'])
 // W4-C1: `src/server/storage/repos/**` repositories are store-owned (the SQLite adapters behind kernel ports).
-const STORE_OWNED_FILE_RE = /^src\/server\/(?:(?:store|store-[a-z-]+|finding-codec)\.ts|storage\/repos\/.+\.ts)$/
+// C15: `src/server/storage/store-*.ts` sub-modules of the `store.ts` facade (migrations, schema) are store-owned.
+const STORE_OWNED_FILE_RE =
+  /^src\/server\/(?:(?:store|store-[a-z-]+|finding-codec)\.ts|storage\/(?:store-[a-z-]+\.ts|repos\/.+\.ts))$/
 const TEST_FILE_RE = /(?:\.test|\.spec)\.[^./\\]+$/i
 
 /**
