@@ -1228,6 +1228,9 @@ describe('v6-sdk-helpers', () => {
     return { ok: true, tx: `tx-${fixtureState.raceSeq}`, debited: amount, remaining: fixtureState.raceWallet }
   }
 
+  /** Virtual `Date.now()` offset advanced by the `/timing` fixture (see the timing differential test). */
+  const timingClock = { installed: false, offsetMs: 0 }
+
   function resetFixture(): void {
     fixtureState.boundaryHardened = false
     fixtureState.stateBalance = 100
@@ -1286,7 +1289,11 @@ describe('v6-sdk-helpers', () => {
     if (url.pathname === '/timing') {
       const requested = Number(url.searchParams.get('ms') ?? '0')
       const ms = fixtureState.timingHardened ? 6 : Math.max(1, requested)
-      await new Promise(resolve => setTimeout(resolve, ms + Math.random() * 2))
+      // Virtual wall clock: when the timing test installs it, the requested delay advances the
+      // broker-observed `Date.now()` instead of sleeping (the kernel floors the probe at >=1000 ms x 5
+      // rounds); a small real jitter wait still separates exchanges.
+      if (timingClock.installed) timingClock.offsetMs += ms
+      await new Promise(resolve => setTimeout(resolve, (timingClock.installed ? 0 : ms) + Math.random() * 2))
       return json(res, 200, { ms })
     }
     if (url.pathname === '/race/wallet') return json(res, 200, { balance: fixtureState.raceWallet })
@@ -1602,7 +1609,7 @@ describe('v6-sdk-helpers', () => {
   // 3. Boolean / timing differential
   // ---------------------------------------------------------------------------
 
-  test('proveBooleanOrTimingDiff strips rotating tokens and records both arms', async () => {
+  test('proveBooleanOrTimingDiff strips rotating tokens and records both arms', async t => {
     resetFixture()
     const server = await startRpc()
     const restore = bindEnv(server)
@@ -1664,7 +1671,17 @@ describe('v6-sdk-helpers', () => {
         delayMs: 1_000,
         rounds: 5,
       }
-      const timing = await ctx.proveBooleanOrTimingDiff(timingArgs)
+      // The host-minted delay is served on a virtual clock: the fixture advances the broker-observed
+      // `Date.now()` by the requested delay instead of sleeping 5 x 1 s of real wall time.
+      const realNow = Date.now.bind(Date)
+      t.mock.method(Date, 'now', () => realNow() + timingClock.offsetMs)
+      timingClock.installed = true
+      let timing: Awaited<ReturnType<typeof ctx.proveBooleanOrTimingDiff>>
+      try {
+        timing = await ctx.proveBooleanOrTimingDiff(timingArgs)
+      } finally {
+        timingClock.installed = false
+      }
       assert.equal(timing.claim.kind, 'timing')
       assert.equal(timing.ok, true, timing.missingEvidence.join(','))
       const timingOracle = evaluateClaims(server.transcript, [timing.claim])

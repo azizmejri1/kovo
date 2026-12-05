@@ -598,7 +598,7 @@ describe('R3-05 independent kernel review lane (verdict-flip, kernel review, mer
     assert.deepEqual(scanPostReviews({ rootDir: repo }).malformed, [{ commit: bad, trailer: 'Closes-post-review: TBD' }])
   })
 
-  test('R3-05.9: --fail-on-pending fails while a post-review is open and passes only after a valid Closes-post-review closure', (t) => {
+  test('R3-05.9: --fail-on-pending fails while a post-review is open and passes only after a valid Closes-post-review closure', async (t) => {
     const { repo, git } = initTempGitRepo(t, 'r305-post-review-')
     mkdirSync(join(repo, 'src/server'), { recursive: true })
     mkdirSync(join(repo, 'tests/parity/corpus'), { recursive: true })
@@ -620,10 +620,24 @@ describe('R3-05 independent kernel review lane (verdict-flip, kernel review, mer
     assert.equal(mergeTime.ok, true, mergeTime.violations.join('; '))
     assert.deepEqual(mergeTime.postReviewPending, ['k1-guard-r2'])
 
-    const cli = (...args: string[]) =>
-      spawnSync(process.execPath, [CHECK_KERNEL_REVIEW_TS, '--root', repo, ...args], { encoding: 'utf8' })
-    const expectOpen = (label: string) => {
-      const r = cli('--fail-on-pending', '--json')
+    // Each history state is frozen into a detached worktree so the eight CLI checks (one cold node
+    // child each) run concurrently after the commit chain is built, against exactly the same HEADs
+    // the sequential version inspected.
+    const snapRoot = makeTempDir(t, 'r305-post-review-snap-')
+    const snapshot = (label: string): string => {
+      const dir = join(snapRoot, label)
+      git('worktree', 'add', '--detach', '-q', dir, 'HEAD')
+      return dir
+    }
+    type CliResult = { status: number | null; stdout: string; stderr: string }
+    const cli = (root: string, ...args: string[]): Promise<CliResult> =>
+      new Promise(resolveCli => {
+        execFile(process.execPath, [CHECK_KERNEL_REVIEW_TS, '--root', root, ...args], { encoding: 'utf8' }, (err, stdout, stderr) => {
+          const code = (err as { code?: unknown } | null)?.code
+          resolveCli({ status: err ? (typeof code === 'number' ? code : null) : 0, stdout, stderr })
+        })
+      })
+    const expectOpen = (label: string, r: CliResult) => {
       assert.equal(r.status, 1, `${label}: --fail-on-pending must exit 1 (${r.stderr})`)
       const j = JSON.parse(r.stdout) as { ok: boolean; open: Array<{ reviewId: string; commit: string; ageHours: number; closeFailures: string[] }> }
       assert.equal(j.ok, false)
@@ -632,35 +646,51 @@ describe('R3-05 independent kernel review lane (verdict-flip, kernel review, mer
       assert.equal(typeof j.open[0]!.ageHours, 'number')
       return j.open[0]!
     }
-    assert.match(expectOpen('pre-dated closure').closeFailures.join('\n'), /ancestor/)
-    const text = cli('--fail-on-pending')
-    assert.equal(text.status, 1)
-    assert.match(text.stderr, /OPEN k1-guard-r2/)
-    assert.match(text.stderr, new RegExp(pendingSha.slice(0, 12)))
-    const listed = cli('--list-pending', '--json')
-    assert.equal(listed.status, 0, '--list-pending reports without failing')
-    assert.equal((JSON.parse(listed.stdout) as { open: unknown[] }).open.length, 1)
+    const preDated = snapshot('pre-dated')
 
     // Closing without Reviewed-by, with a placeholder reviewer, or citing a TP case still fails closed.
     git('commit', '--allow-empty', '-m', 'chore: close without review\n\nCloses-post-review: k1-guard-r2')
-    expectOpen('no Reviewed-by')
+    const noReviewedBy = snapshot('no-reviewed-by')
     git('commit', '--allow-empty', '-m', 'chore: close with placeholder\n\nCloses-post-review: k1-guard-r2\nReviewed-by: opus early-fp')
-    expectOpen('placeholder reviewer')
+    const placeholder = snapshot('placeholder')
     writeFileSync(join(repo, 'tests/parity/corpus/k1-tp.json'), makeBypassCorpusJson('k1-tp', true, 'tp'))
     git('add', '.')
     git('commit', '-m', 'test(parity): tp pin\n\nCloses-post-review: k1-guard-r2\nReviewed-by: claude-opus-5-5 k1-tp')
-    expectOpen('TP bypass case')
+    const tpCase = snapshot('tp-case')
     git('commit', '--allow-empty', '-m', 'chore: close citing absent case\n\nCloses-post-review: k1-guard-r2\nReviewed-by: claude-opus-5-5 nope-fp')
-    expectOpen('missing bypass case')
+    const absentCase = snapshot('absent-case')
     // Reviewed-by without Closes-post-review never closes it either.
     writeFileSync(join(repo, 'tests/parity/corpus/k1-bypass-fp.json'), makeBypassCorpusJson('k1-bypass-fp', false, 'fp'))
     git('add', '.')
     git('commit', '-m', 'test(parity): fp pin without close\n\nReviewed-by: claude-opus-5-5 k1-bypass-fp')
-    expectOpen('no Closes-post-review')
+    const noCloses = snapshot('no-closes')
 
     git('commit', '--allow-empty', '-m', 'test(parity): close post-review\n\nCloses-post-review: k1-guard-r2\nReviewed-by: claude-opus-5-5 k1-bypass-fp')
     const closedSha = git('rev-parse', 'HEAD')
-    const pass = cli('--fail-on-pending', '--json')
+
+    const [preDatedJson, text, listed, noReviewedByJson, placeholderJson, tpCaseJson, absentCaseJson, noClosesJson, pass] = await Promise.all([
+      cli(preDated, '--fail-on-pending', '--json'),
+      cli(preDated, '--fail-on-pending'),
+      cli(preDated, '--list-pending', '--json'),
+      cli(noReviewedBy, '--fail-on-pending', '--json'),
+      cli(placeholder, '--fail-on-pending', '--json'),
+      cli(tpCase, '--fail-on-pending', '--json'),
+      cli(absentCase, '--fail-on-pending', '--json'),
+      cli(noCloses, '--fail-on-pending', '--json'),
+      cli(repo, '--fail-on-pending', '--json'),
+    ])
+    assert.match(expectOpen('pre-dated closure', preDatedJson).closeFailures.join('\n'), /ancestor/)
+    assert.equal(text.status, 1)
+    assert.match(text.stderr, /OPEN k1-guard-r2/)
+    assert.match(text.stderr, new RegExp(pendingSha.slice(0, 12)))
+    assert.equal(listed.status, 0, '--list-pending reports without failing')
+    assert.equal((JSON.parse(listed.stdout) as { open: unknown[] }).open.length, 1)
+    expectOpen('no Reviewed-by', noReviewedByJson)
+    expectOpen('placeholder reviewer', placeholderJson)
+    expectOpen('TP bypass case', tpCaseJson)
+    expectOpen('missing bypass case', absentCaseJson)
+    expectOpen('no Closes-post-review', noClosesJson)
+
     assert.equal(pass.status, 0, pass.stderr)
     const pj = JSON.parse(pass.stdout) as { ok: boolean; open: unknown[]; closed: Array<{ reviewId: string; closedBy: string }> }
     assert.equal(pj.ok, true)
@@ -1317,25 +1347,23 @@ describe('R3-10b repeat-patch tripwire, deletion-debt audit and broker load poli
     git(dir, ['config', 'user.name', 'QA Bot'])
   }
 
-  function runPulse(
+  /** Runs parallel-pulse.sh asynchronously so independent reads of one repo state overlap. */
+  function runPulseAsync(
     cwd: string,
     args: string[],
     envPatch: Record<string, string> = {},
-  ): { status: number; stdout: string; stderr: string } {
-    const res = spawnSync('bash', [PARALLEL_PULSE_SH, ...args], {
-      cwd,
-      env: {
-        ...process.env,
-        KOVO_PULSE_SKIP_CI_CHECK: '1',
-        ...envPatch,
-      },
-      encoding: 'utf8',
+  ): Promise<{ status: number; stdout: string; stderr: string }> {
+    return new Promise(resolvePulse => {
+      execFile('bash', [PARALLEL_PULSE_SH, ...args], {
+        cwd,
+        env: { ...process.env, KOVO_PULSE_SKIP_CI_CHECK: '1', ...envPatch },
+        encoding: 'utf8',
+        maxBuffer: 64 * 1024 * 1024,
+      }, (err, stdout, stderr) => {
+        const code = (err as { code?: unknown } | null)?.code
+        resolvePulse({ status: err ? (typeof code === 'number' ? code : 1) : 0, stdout: stdout ?? '', stderr: stderr ?? '' })
+      })
     })
-    return {
-      status: res.status ?? 1,
-      stdout: res.stdout ?? '',
-      stderr: res.stderr ?? '',
-    }
   }
 
   interface PulseJsonOutput {
@@ -1389,7 +1417,7 @@ describe('R3-10b repeat-patch tripwire, deletion-debt audit and broker load poli
   // 1. Repeat-patch escalation tripwire (recent window + cross-round Fixes:)
   // ---------------------------------------------------------------------------
 
-  test('R3-10b.1: parallel-pulse.sh emits ESCALATE ARCHITECTURE MOVE at >=2 fix commits (recent & cross-round) and never blocks', (t) => {
+  test('R3-10b.1: parallel-pulse.sh emits ESCALATE ARCHITECTURE MOVE at >=2 fix commits (recent & cross-round) and never blocks', async (t) => {
     const repo = makeTempDir(t, 'kovo-r3-10b-tripwire-')
     initTempGitRepo(repo)
     mkdirSync(join(repo, 'src', 'server'), { recursive: true })
@@ -1413,12 +1441,11 @@ describe('R3-10b repeat-patch tripwire, deletion-debt audit and broker load poli
     git(repo, ['add', '-A'])
     git(repo, ['commit', '-m', 'chore: formatting and test update'])
 
-    const beforeText = runPulse(repo, [])
+    const [beforeText, beforeJson] = await Promise.all([runPulseAsync(repo, []), runPulseAsync(repo, ['--json'])])
     assert.equal(beforeText.status, 0, beforeText.stderr)
     assert.equal(beforeText.stdout.includes('ESCALATE ARCHITECTURE MOVE'), false, `unexpected alert: ${beforeText.stdout}`)
     assert.match(beforeText.stdout, /repeat-patch tripwire \(last 30 commits\): ok \(0 escalations\)/)
 
-    const beforeJson = runPulse(repo, ['--json'])
     assert.equal(beforeJson.status, 0, beforeJson.stderr)
     const parsedBefore = JSON.parse(beforeJson.stdout) as PulseJsonOutput
     assert.equal(parsedBefore.repeatPatchEscalations.length, 0)
@@ -1428,12 +1455,18 @@ describe('R3-10b repeat-patch tripwire, deletion-debt audit and broker load poli
     git(repo, ['add', '-A'])
     git(repo, ['commit', '-m', 'fix(oracle): second point patch\n\nFixes: R3-11'])
 
-    const afterText = runPulse(repo, [])
+    const [afterText, afterJson, crossRoundOnly] = await Promise.all([
+      runPulseAsync(repo, []),
+      runPulseAsync(repo, ['--json']),
+      runPulseAsync(repo, ['--json'], {
+        KOVO_PULSE_REPEAT_WINDOW: '1',
+        KOVO_PULSE_HISTORY_LIMIT: '50',
+      }),
+    ])
     assert.equal(afterText.status, 0, `tripwire must escalate without blocking: ${afterText.stderr}`)
     assert.match(afterText.stdout, /ESCALATE ARCHITECTURE MOVE:\s+src\/server\/hot-oracle\.ts/)
     assert.match(afterText.stdout, /AGENTS\.md Systemic Fixes rule 6/)
 
-    const afterJson = runPulse(repo, ['--json'])
     assert.equal(afterJson.status, 0, afterJson.stderr)
     const parsedAfter = JSON.parse(afterJson.stdout) as PulseJsonOutput
     assert.equal(parsedAfter.repeatPatchEscalations.length, 1)
@@ -1444,10 +1477,6 @@ describe('R3-10b repeat-patch tripwire, deletion-debt audit and broker load poli
     assert.deepEqual(item.fixesIds, ['R2-11', 'R3-11'])
 
     // Even when the 1st fix falls outside the recent window (window=1), cross-round Fixes: history MUST still escalate.
-    const crossRoundOnly = runPulse(repo, ['--json'], {
-      KOVO_PULSE_REPEAT_WINDOW: '1',
-      KOVO_PULSE_HISTORY_LIMIT: '50',
-    })
     assert.equal(crossRoundOnly.status, 0, crossRoundOnly.stderr)
     const parsedCross = JSON.parse(crossRoundOnly.stdout) as PulseJsonOutput
     assert.equal(parsedCross.repeatPatchEscalations.length, 1)
@@ -1459,7 +1488,7 @@ describe('R3-10b repeat-patch tripwire, deletion-debt audit and broker load poli
   // 2. Deletion-debt table parsing, overdue detection, and net src/server LOC
   // ---------------------------------------------------------------------------
 
-  test('R3-10b.2: parallel-pulse.sh audits plans/STREAM-BACKLOG.md Deletion Debt (including overdue) and reports net src/server LOC', (t) => {
+  test('R3-10b.2: parallel-pulse.sh audits plans/STREAM-BACKLOG.md Deletion Debt (including overdue) and reports net src/server LOC', async (t) => {
     const repo = makeTempDir(t, 'kovo-r3-10b-debt-')
     initTempGitRepo(repo)
     mkdirSync(join(repo, 'src', 'server'), { recursive: true })
@@ -1491,13 +1520,17 @@ describe('R3-10b repeat-patch tripwire, deletion-debt audit and broker load poli
 
     // Fixed epoch: 2026-11-26T12:00:00Z -> DD-02 (2026-01-15) is overdue, DD-03 (2027-06-01) is open not overdue.
     const fixedNowEpoch = String(Math.floor(Date.parse('2026-11-26T12:00:00Z') / 1000))
-    const textRes = runPulse(repo, [], { KOVO_PULSE_NOW_EPOCH: fixedNowEpoch })
+    const [textRes, jsonRes, repoPulse] = await Promise.all([
+      runPulseAsync(repo, [], { KOVO_PULSE_NOW_EPOCH: fixedNowEpoch }),
+      runPulseAsync(repo, ['--json'], { KOVO_PULSE_NOW_EPOCH: fixedNowEpoch }),
+      // The real repository's plans/STREAM-BACKLOG.md Deletion Debt table (asserted below).
+      runPulseAsync(REPO_ROOT, ['--json']),
+    ])
     assert.equal(textRes.status, 0, textRes.stderr)
     assert.match(textRes.stdout, /deletion debt \(plans\/STREAM-BACKLOG\.md\): 2 open, 1 overdue, 1 retired/)
     assert.match(textRes.stdout, /ACTION DELETION DEBT OVERDUE:\s+DD-02/)
     assert.match(textRes.stdout, /net src\/server LOC \(last 2 landed commits on main\): \+1 \(\+3\/-2\)/)
 
-    const jsonRes = runPulse(repo, ['--json'], { KOVO_PULSE_NOW_EPOCH: fixedNowEpoch })
     assert.equal(jsonRes.status, 0, jsonRes.stderr)
     const parsed = JSON.parse(jsonRes.stdout) as PulseJsonOutput
     assert.equal(parsed.deletionDebt.open, 2)
@@ -1511,7 +1544,6 @@ describe('R3-10b repeat-patch tripwire, deletion-debt audit and broker load poli
     assert.equal(parsed.netServerLoc.streams[0]?.net, -2)
 
     // Verify the real repository's plans/STREAM-BACKLOG.md Deletion Debt table parses cleanly in pulse.
-    const repoPulse = runPulse(REPO_ROOT, ['--json'])
     assert.equal(repoPulse.status, 0, repoPulse.stderr)
     const repoParsed = JSON.parse(repoPulse.stdout) as PulseJsonOutput
     assert.ok(repoParsed.deletionDebt.entries.length >= 2, 'real STREAM-BACKLOG.md must declare Deletion Debt rows')
@@ -1520,7 +1552,7 @@ describe('R3-10b repeat-patch tripwire, deletion-debt audit and broker load poli
     assert.ok(repoParsed.netServerLoc.streams.length >= 1)
   })
 
-  test('R3-10b.2b: parallel-pulse.sh survives >128 KiB R3-10 payloads and excludes shallow-clone boundary commits', (t) => {
+  test('R3-10b.2b: parallel-pulse.sh survives >128 KiB R3-10 payloads and excludes shallow-clone boundary commits', async (t) => {
     // Class guard for CI depth-1 checkouts: the grafted HEAD "diff" is the whole tree, which used to
     // escalate every source file and overflow the per-argv-string cap (E2BIG -> empty stdout, exit 0).
     const repo = makeTempDir(t, 'kovo-r3-10b-shallow-')
@@ -1540,14 +1572,13 @@ describe('R3-10b repeat-patch tripwire, deletion-debt audit and broker load poli
     const fixSha = git(repo, ['rev-parse', '--short=7', 'HEAD'])
 
     // Full history: every module legitimately escalates (2 cross-round IDs) and the payload exceeds 128 KiB.
-    const full = runPulse(repo, ['--json'])
+    const [full, fullText] = await Promise.all([runPulseAsync(repo, ['--json']), runPulseAsync(repo, [])])
     assert.equal(full.status, 0, full.stderr)
     assert.ok(full.stdout.length > 128 * 1024, `payload must exceed the argv cap, got ${full.stdout.length} bytes`)
     const fullParsed = JSON.parse(full.stdout) as PulseJsonOutput
     assert.equal(fullParsed.repeatPatchEscalations.length, moduleCount)
     assert.equal(fullParsed.netServerLoc.streams.length, 2)
     assert.equal(fullParsed.netServerLoc.totalAdded, moduleCount * 3)
-    const fullText = runPulse(repo, [])
     assert.equal(fullText.status, 0, fullText.stderr)
     assert.equal(fullText.stdout.match(/^ESCALATE ARCHITECTURE MOVE: /gm)?.length, moduleCount)
 
@@ -1561,7 +1592,11 @@ describe('R3-10b repeat-patch tripwire, deletion-debt audit and broker load poli
 
     // Depth 1: HEAD is the grafted boundary -> no patch history to attribute, nothing escalates.
     const depth1 = shallowClone(1)
-    const d1 = runPulse(depth1, ['--json'])
+    const [d1, d1Text, d2] = await Promise.all([
+      runPulseAsync(depth1, ['--json']),
+      runPulseAsync(depth1, []),
+      runPulseAsync(shallowClone(2), ['--json']),
+    ])
     assert.equal(d1.status, 0, d1.stderr)
     const d1Parsed = JSON.parse(d1.stdout) as PulseJsonOutput & {
       shallowHistory: { shallow: boolean; skippedBoundaryCommits: string[] }
@@ -1570,13 +1605,11 @@ describe('R3-10b repeat-patch tripwire, deletion-debt audit and broker load poli
     assert.equal(d1Parsed.netServerLoc.streams.length, 0)
     assert.equal(d1Parsed.netServerLoc.totalAdded, 0)
     assert.deepEqual(d1Parsed.shallowHistory, { shallow: true, skippedBoundaryCommits: [fixSha] })
-    const d1Text = runPulse(depth1, [])
     assert.equal(d1Text.status, 0, d1Text.stderr)
     assert.match(d1Text.stdout, /WARN shallow clone: 1 grafted boundary commit\(s\) excluded/)
     assert.doesNotMatch(d1Text.stdout, /ESCALATE ARCHITECTURE MOVE/)
 
     // Depth 2: only the seed commit is grafted; the real fix commit keeps its true diff and escalations.
-    const d2 = runPulse(shallowClone(2), ['--json'])
     assert.equal(d2.status, 0, d2.stderr)
     const d2Parsed = JSON.parse(d2.stdout) as PulseJsonOutput
     assert.equal(d2Parsed.repeatPatchEscalations.length, moduleCount)
