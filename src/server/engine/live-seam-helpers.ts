@@ -15,6 +15,7 @@ import type { CrownJewelAsset } from './asset-triage.ts'
 import { findDeterministicHeaderViolation, normalizeOriginAllowlist, personaAllowsOrigin, V9BrokerPolicyRejection } from './broker-policy.ts'
 import { hostCoverageOutcome, normalizeBreakerOrigin, type HostTimeoutBreaker } from './host-timeout-breaker.ts'
 import type { LiveRunGraph } from './live-adapters.ts'
+import { isLocalLabAllowed } from '../core/config/index.ts'
 
 /** Stable, actionable denial code for an unapproved public-target state change (kept in audit meta + events). */
 export const V9_STATE_CHANGE_DENIAL_CODE = 'state_change_requires_approval'
@@ -74,7 +75,7 @@ export function buildV9Grant(
       try {
         const f = host.storage.run(run.id)
         if (f.status !== 'running' || !permittedAtAdmission.has(origin) || !host.permitted(f, origin)) return false
-        if (allowLocalLab) return process.env.KOVO_ALLOW_LOCAL_LAB === '1' && f.capabilityTier >= 3 && (f.approvalPolicy ?? 'auto_review') !== 'strict'
+        if (allowLocalLab) return isLocalLabAllowed() && f.capabilityTier >= 3 && (f.approvalPolicy ?? 'auto_review') !== 'strict'
         return authorizePublicStateChange(host, f, assignmentId, secrets, deniedStateChanges, origin, method, pathAndQuery, context)
       } catch { return false }
     },

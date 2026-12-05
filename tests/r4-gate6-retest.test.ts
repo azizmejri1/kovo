@@ -35,6 +35,7 @@ import { exportReportMarkdown } from '../src/server/report-export.ts'
 import { findings as findingsTable, replaySpecs, reports, retestRuns } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 import type { WorkerBackend, WorkerSessionOptions } from '../src/server/runtime/sandbox/worker-backend.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 function makeTempDir(prefix: string, t: { after: (fn: () => void) => void }): string {
   const dir = mkdtempSync(join(tmpdir(), `kovo-r4-g6-${prefix}-`))
@@ -43,12 +44,8 @@ function makeTempDir(prefix: string, t: { after: (fn: () => void) => void }): st
 }
 
 function enableLocalLabEnv(t: { after: (fn: () => void) => void }): void {
-  const prev = process.env.KOVO_ALLOW_LOCAL_LAB
-  process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-  t.after(() => {
-    if (prev === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-    else process.env.KOVO_ALLOW_LOCAL_LAB = prev
-  })
+  const env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
+  t.after(() => env[Symbol.dispose]())
 }
 
 function makeGrant(origin: string): Grant {

@@ -30,6 +30,7 @@ import {
 } from '../src/server/boundary/custody/derived.ts'
 import { VERIFY_NONCE_HEADER, VERIFY_RPC_HEADER, VerifyRpcServer } from '../src/server/verify/rpc/verify-rpc.ts'
 import { KovoSdkPreflightError, VerifyContext, normalizeCompositeReceipt } from '../worker/kovo_verify/kovo_verify.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -305,7 +306,6 @@ test('http.send attaches redactedSentinelWarning only when a literal redaction p
 // ---------------------------------------------------------------------------
 // 4. Worker SDK (mock RPC host)
 // ---------------------------------------------------------------------------
-const ENV_KEYS = ['KOVO_RPC_CONTEXT_FILE', 'KOVO_RPC_TOKEN_FILE', 'KOVO_RPC_SOCKET', 'KOVO_VERIFY_NONCE', 'KOVO_PROOF_RESULT_FILE'] as const
 
 async function startMockSdkHost(t: TestContext): Promise<{ ctx: VerifyContext; calls: Array<{ op: string; args: Record<string, unknown> }> }> {
   const dir = mkdtempSync(join(tmpdir(), 'sdkhash-'))
@@ -332,11 +332,12 @@ async function startMockSdkHost(t: TestContext): Promise<{ ctx: VerifyContext; c
     })
   })
   await new Promise<void>(resolve => server.listen(socketPath, resolve))
-  const prev = ENV_KEYS.map(k => process.env[k])
-  process.env.KOVO_RPC_CONTEXT_FILE = join(dir, 'context.json'); process.env.KOVO_RPC_TOKEN_FILE = join(dir, 'token'); process.env.KOVO_RPC_SOCKET = socketPath
-  process.env.KOVO_VERIFY_NONCE = 'nonce-h'; process.env.KOVO_PROOF_RESULT_FILE = join(dir, 'result.json')
+  const env = withEnv({
+    KOVO_RPC_CONTEXT_FILE: join(dir, 'context.json'), KOVO_RPC_TOKEN_FILE: join(dir, 'token'), KOVO_RPC_SOCKET: socketPath,
+    KOVO_VERIFY_NONCE: 'nonce-h', KOVO_PROOF_RESULT_FILE: join(dir, 'result.json'),
+  })
   t.after(async () => {
-    ENV_KEYS.forEach((k, i) => { if (prev[i] === undefined) delete process.env[k]; else process.env[k] = prev[i] })
+    env[Symbol.dispose]()
     await new Promise<void>(resolve => server.close(() => resolve()))
     rmSync(dir, { recursive: true, force: true })
   })

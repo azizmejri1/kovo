@@ -55,6 +55,7 @@ import { executeGrepSource, executeReadSource } from './source-tools.ts'
 import {
   invalidateWorldSeedCache, readWorldSeedCache, renderWorldSeedHints, worldSeedTopologyOf, writeWorldSeedCache, WorldSeedSecretError, type WorldSeedCacheKeyInput,
 } from './world-seed-cache.ts'
+import { runtimeConfigEnv } from '../core/config/index.ts'
 
 /**
  * Session ceiling: one clean setup session, never an open-ended exploration loop. The Stage 0.5 wall-clock cap
@@ -92,7 +93,7 @@ export interface FlashWorldSeederDeps {
   readonly onHelperFault?: (event: HelperFaultEvent) => void
   /** Wall-clock ceiling for the whole session (omit: the run budget / abort signal governs). */
   readonly timeoutMs?: number
-  /** Chaos / env resolution for the sandbox (defaults to `process.env`). */
+  /** Chaos / env resolution for the sandbox (defaults to the live runtime config env). */
   readonly env?: Readonly<Record<string, string | undefined>>
   /** C3-S3 world-seed cache; `null` forces off, omitted => `KOVO_WORLD_SEED_CACHE_DIR` + `repoDir` HEAD SHA, else off. */
   readonly worldSeedCache?: { readonly dir: string; readonly appGitSha: string; readonly ttlMs?: number } | null
@@ -665,7 +666,7 @@ async function repoHeadSha(repoDir: string): Promise<string | null> {
 async function openWorldSeedCache(input: FlashWorldSeederInput): Promise<OpenedWorldSeedCache> {
   const off = (reason: string): OpenedWorldSeedCache => ({ dir: null, key: null, hints: [], outcome: { status: 'off', reason, hintLines: 0 } })
   if (input.worldSeedCache === null) return off('disabled')
-  const envDir = (input.env ?? process.env)[WORLD_SEED_CACHE_DIR_ENV]?.trim() ?? ''
+  const envDir = (input.env ?? runtimeConfigEnv())[WORLD_SEED_CACHE_DIR_ENV]?.trim() ?? ''
   const dir = input.worldSeedCache?.dir ?? envDir
   if (!dir) return off('not_configured')
   const appGitSha = input.worldSeedCache?.appGitSha ?? (input.repoDir ? await repoHeadSha(input.repoDir) : null)

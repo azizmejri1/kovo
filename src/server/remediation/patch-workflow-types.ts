@@ -554,7 +554,8 @@ export interface HttpPreconditionDriftInput {
 /**
  * Capabilities owned by the `patch-workflow.ts` facade that the split stages call: the confirmation-kernel
  * primitives (bound from the verify-layer `patchRetestKernel` handoff; remediation never value-imports the
- * kernel) and the facade-owned transcript classifiers. The facade binds the port once at module load; the stages are only
+ * kernel), the facade-owned transcript classifiers, and the facade's ratchet-pinned context, caller-break, Gate-6
+ * baseline, and per-run lock helpers. The facade binds the port once at module load; the stages are only
  * reachable through the facade, so an unbound port is a wiring bug and fails closed.
  */
 export interface PatchWorkflowHostPort {
@@ -568,6 +569,33 @@ export interface PatchWorkflowHostPort {
   readonly detectHttpPreconditionDrift: (params: HttpPreconditionDriftInput) => string | null
   readonly buildActorDescriptor: (grant: Grant, personaHandle: string | null) => ImpactStep['actor']
   readonly entryHasToken: (e: HostTranscriptEntry, tok: string, withHdrs: boolean) => boolean
+  readonly extractFocusedFileContext: (
+    repoRoot: string,
+    relFile: string,
+    targetRanges: ReadonlyArray<{ startLine: number; endLine?: number }>,
+    maxChars?: number,
+  ) => FocusedFileContext
+  readonly collectSiblingHints: (
+    repoRoot: string,
+    excludedFiles: ReadonlySet<string>,
+    searchTerms: readonly string[],
+  ) => Array<{ file: string; line: number; excerpt: string }>
+  readonly detectUnconditionalCallerBreak: (diff: string) => boolean
+  readonly synthesizeGate6BaselineCaller: (
+    params: Gate6BaselineCallerParams,
+  ) => SynthesizedBaselineCaller | null
+  readonly withGate6RunLock: <T>(runId: string, fn: () => Promise<T>) => Promise<T>
+}
+
+/** Inputs for the facade's safe read-only Gate-6 baseline caller synthesis. */
+export interface Gate6BaselineCallerParams {
+  explicitBaselineCaller?: BrokerHttpRequest
+  explicitExpectStatus?: number[]
+  replaySpec: DeclarativeReplaySpec
+  finding?: Finding
+  storage?: Store
+  runId?: string
+  grant?: Grant
 }
 
 let boundHostPort: PatchWorkflowHostPort | null = null

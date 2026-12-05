@@ -1636,6 +1636,11 @@ test('Check 10: C11/C12 — prove_hypothesis schema <-> prompt rule parity and t
     assert.ok(PROVE_HYPOTHESIS_PROMPT_RULE.includes(key), `prove_hypothesis prompt rule must name schema key ${key}`)
   }
   for (const req of schema.required) assert.ok(PROVE_HYPOTHESIS_PROMPT_RULE.includes(`"${req}"`), `prompt rule example must carry required key ${req}`)
+  const opKeys = Object.keys((schema.properties.target as { readonly properties: Readonly<Record<string, unknown>> }).properties)
+  for (const key of opKeys) {
+    assert.ok(PROVE_HYPOTHESIS_PI_TOOL.description.includes(key), `prove_hypothesis description must name operation envelope key ${key}`)
+    assert.ok(PROVE_HYPOTHESIS_PROMPT_RULE.includes(key), `prove_hypothesis prompt rule must name operation envelope key ${key}`)
+  }
   for (const cls of PROVE_HYPOTHESIS_CLASSES) assert.ok(PROVE_HYPOTHESIS_PROMPT_RULE.includes(cls) && PROVE_HYPOTHESIS_PI_TOOL.description.includes(cls), `hypothesisClass ${cls} documented`)
   const registered = OPTION7_PI_TOOLS.find(t => t.name === PROVE_HYPOTHESIS_TOOL)
   assert.deepEqual(registered, PROVE_HYPOTHESIS_PI_TOOL, 'OPTION7_PI_TOOLS must register the adapter-owned prove_hypothesis declaration verbatim')

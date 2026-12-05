@@ -39,6 +39,7 @@ import { projectReposDir } from '../src/server/remediation/github-connector.ts'
 import { privateModelProfiles, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const ORIGIN_A = 'https://app-a.example'
 const ORIGIN_B = 'https://app-b.example'
@@ -268,8 +269,7 @@ test('2a: loadPhase0RuntimeCatalogsFromStorage, mergeGraphqlSdlOperations, and m
 
 test('2b: buildV9LiveSeam merges Phase-0 persisted runtime_graphql_catalog with on-disk SDL (and works black-box without repoDir)', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-wf-phase0-catalog-'))
-  const prevEnv = { KOVO_DATA_DIR: process.env.KOVO_DATA_DIR, KOVO_ALLOW_LOCAL_LAB: process.env.KOVO_ALLOW_LOCAL_LAB, KOVO_ALLOW_LOCAL_MODEL: process.env.KOVO_ALLOW_LOCAL_MODEL }
-  Object.assign(process.env, { KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1' })
+  const env = withEnv({ KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1' })
   const storage = new Store(dataDir)
   const origin = 'http://127.0.0.1:45123'
   try {
@@ -335,7 +335,7 @@ test('2b: buildV9LiveSeam merges Phase-0 persisted runtime_graphql_catalog with 
     wbSeam.v9OracleHandlers?.codeGraph?.dispose()
   } finally {
     try { storage.close() } catch { /* ignore */ }
-    for (const [k, v] of Object.entries(prevEnv)) { if (v === undefined) delete process.env[k]; else process.env[k] = v }
+    env[Symbol.dispose]()
     rmSync(dataDir, { recursive: true, force: true })
   }
 })

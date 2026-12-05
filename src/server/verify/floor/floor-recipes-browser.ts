@@ -235,3 +235,26 @@ export const injectionFingerprint = defineRecipe<InjectionFingerprintArgs>(
     })
   },
 )
+
+export const SIMPLE_BROWSER_ACTIONS = new Set(['navigate', 'fill', 'click', 'dom_xss_sink_hook'])
+
+/**
+ * True when a browser spec carries a protocol proof (postMessage origin check, credentialed
+ * cross-origin fetch, built-in DOM/storage assertion). Those stay on the framework verifier; only
+ * navigate/fill/click DOM-sink proofs map onto the `browser_sink` recipe.
+ */
+export function isProtocolBrowserSpec(
+  steps: ReadonlyArray<Record<string, unknown>> | undefined,
+): boolean {
+  if (!steps || steps.length === 0) return false
+  return steps.some(step => {
+    const action = typeof step.action === 'string' ? step.action : 'navigate'
+    if (!SIMPLE_BROWSER_ACTIONS.has(action)) return true
+    return (
+      step.builtinCheck !== undefined ||
+      step.fetchTarget !== undefined ||
+      step.postMessagePayload !== undefined ||
+      step.postMessageOrigin !== undefined
+    )
+  })
+}

@@ -57,6 +57,7 @@ import { cloneWorkerPersona } from '../src/server/session-isolation.ts'
 import * as tables from '../src/server/storage/schema.ts'
 import { Store, STORE_SCHEMA_VERSION } from '../src/server/store.ts'
 import { testPersonaAuth } from '../src/server/worker-session-reader.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 /** Await an event-driven promise, failing with `message` (instead of hanging) after `ms`. */
 async function raceDeadline<T>(promise: Promise<T>, message: string, ms = 5_000): Promise<T> {
@@ -990,12 +991,8 @@ describe('WS-9 persona auth sessions, kill switch, and single-flight refresh (fo
   // ---------------------------------------------------------------------------
 
   test('H-2: testPersonaAuth enforces global & tenant-scoped kill switch and sets tenantId on grant', async t => {
-    const prevLab = process.env.KOVO_ALLOW_LOCAL_LAB
-    process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-    t.after(() => {
-      if (prevLab === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-      else process.env.KOVO_ALLOW_LOCAL_LAB = prevLab
-    })
+    const labEnv = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
+    t.after(() => labEnv[Symbol.dispose]())
 
     let serverHits = 0
     const server = createServer((req, res) => {
@@ -1451,12 +1448,8 @@ describe('WS-9 persona auth sessions, kill switch, and single-flight refresh (fo
     assert.equal(isSessionExpired({ headerType: 'bearer', value: 'x', adapterUsed: 'json', expiresAt: Date.now() + 60_000 }), false)
 
     // testPersonaAuth refuses to follow a same-origin 302 -> /login into a false-green 200 login page!
-    const prevLab = process.env.KOVO_ALLOW_LOCAL_LAB
-    process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-    t.after(() => {
-      if (prevLab === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-      else process.env.KOVO_ALLOW_LOCAL_LAB = prevLab
-    })
+    const labEnv = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
+    t.after(() => labEnv[Symbol.dispose]())
 
     const server = createServer((req, res) => {
       if (req.url === '/protected') {

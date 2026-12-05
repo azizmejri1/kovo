@@ -23,6 +23,10 @@ interface ConfigKeyDescriptor {
   readonly summary: string
 }
 
+/** LLM cassette env names (authoritative; `buildEngineRunConfig` reads them). */
+export const CASSETTE_RECORD_ENV = 'KOVO_LLM_CASSETTE_RECORD'
+export const CASSETTE_PLAYBACK_ENV = 'KOVO_LLM_CASSETTE_PLAYBACK'
+
 /** Target-load knob env names (authoritative; re-exported by `target-load-policy.ts`). */
 export const TARGET_LOAD_ENV_KEYS = Object.freeze({
   loopbackOriginMaxInFlight: 'KOVO_BROKER_LOOPBACK_IN_FLIGHT',
@@ -67,13 +71,35 @@ const KOVO_CONFIG_KEYS = Object.freeze({
     kind: 'safety',
     summary: 'Kovo data directory (credentials, sqlite); defaults to ".kovo".',
   },
+  dockerHost: {
+    env: 'DOCKER_HOST',
+    kind: 'safety',
+    summary: 'Docker daemon endpoint; tcp/http(s) endpoints are unconditionally egress-denied.',
+  },
   ...TARGET_LOAD_DESCRIPTORS,
+  maxDurationMs: {
+    env: 'KOVO_MAX_DURATION_MS',
+    kind: 'operational',
+    summary: 'Host-level run wall-clock window in ms (positive finite; else unset).',
+  },
+  llmCassettePlayback: {
+    env: CASSETTE_PLAYBACK_ENV,
+    kind: 'operational',
+    summary: 'LLM cassette file to replay ($0 inner loop); wins over recording.',
+  },
+  llmCassetteRecord: {
+    env: CASSETTE_RECORD_ENV,
+    kind: 'operational',
+    summary: 'LLM cassette file to record live turns into (ignored while playback is set).',
+  },
 } as const satisfies Record<string, ConfigKeyDescriptor>)
 
 export interface SafetyConfig {
   readonly allowLocalLab: boolean
   readonly allowedPorts: readonly number[]
   readonly dataDir: string
+  /** Trimmed `DOCKER_HOST`, `null` when unset/blank (egress denylist input). */
+  readonly dockerHost: string | null
 }
 
 /**
@@ -91,6 +117,19 @@ interface OperationalConfig {
 export interface KovoConfig {
   readonly safety: SafetyConfig
   readonly operational: OperationalConfig
+}
+
+/**
+ * Engine run-control slice (C15 G5). Built separately from `KovoConfig` so the frozen app-level shape
+ * stays pinned; engine callers read it through `readEngineRunConfig()` in `index.ts`.
+ */
+export interface EngineRunConfig {
+  /** Positive finite `KOVO_MAX_DURATION_MS`, else `undefined`. */
+  readonly maxDurationMs: number | undefined
+  /** Trimmed playback path, or `''` when unset. */
+  readonly llmCassettePlaybackPath: string
+  /** Trimmed record path, or `''` when unset OR when playback is active (playback wins). */
+  readonly llmCassetteRecordPath: string
 }
 
 // ---------------------------------------------------------------------------
@@ -129,16 +168,34 @@ function parseTargetLoadKnob(knob: TargetLoadKnob, raw: string): number | null {
   return Number.isFinite(parsed) ? parsed : null
 }
 
+/** Positive finite number (`Number` semantics: `' 5 '` → 5, `''` / `'0'` / `'abc'` → `undefined`). */
+function parsePositiveNumber(raw: string | undefined): number | undefined {
+  const n = Number(raw)
+  return Number.isFinite(n) && n > 0 ? n : undefined
+}
+
 // ---------------------------------------------------------------------------
 // Builders
 // ---------------------------------------------------------------------------
 
-/** Parse only the safety slice (hot-path friendly: touches three keys). */
+/** Parse only the engine run-control slice. */
+export function buildEngineRunConfig(env: ConfigEnv): Readonly<EngineRunConfig> {
+  const playback = env[KOVO_CONFIG_KEYS.llmCassettePlayback.env]?.trim() || ''
+  const record = playback ? '' : env[KOVO_CONFIG_KEYS.llmCassetteRecord.env]?.trim() || ''
+  return Object.freeze({
+    maxDurationMs: parsePositiveNumber(env[KOVO_CONFIG_KEYS.maxDurationMs.env]),
+    llmCassettePlaybackPath: playback,
+    llmCassetteRecordPath: record,
+  })
+}
+
+/** Parse only the safety slice (hot-path friendly: touches four keys). */
 export function buildSafetyConfig(env: ConfigEnv): Readonly<SafetyConfig> {
   return Object.freeze({
     allowLocalLab: parseSafetyFlag(env[KOVO_CONFIG_KEYS.allowLocalLab.env]),
     allowedPorts: Object.freeze(parsePortList(env[KOVO_CONFIG_KEYS.allowedPorts.env])),
     dataDir: env[KOVO_CONFIG_KEYS.dataDir.env] ?? '.kovo',
+    dockerHost: env[KOVO_CONFIG_KEYS.dockerHost.env]?.trim() || null,
   })
 }
 
