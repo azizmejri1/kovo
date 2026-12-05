@@ -15,10 +15,9 @@ import { join } from 'node:path'
 import { after, describe, test } from 'node:test'
 import {
   assistantTurnOf,
-  compactBranchDelta,
   compactBranchDeltaMessages,
-  DEFAULT_BRANCH_KEEP_RECENT_MESSAGES,
   encodeAssistantTurn,
+  foldBranchDelta,
 } from '../src/server/engine/branch-compaction.ts'
 import { CODE_MEMO_MAX_SUMMARY_BYTES } from '../src/server/engine/code-memo.ts'
 import type { ContextMessage } from '../src/server/engine/context-fork.ts'
@@ -34,9 +33,12 @@ import {
   sourceCallSignature,
 } from '../src/server/engine/source-call-budgets.ts'
 import { executeGrepSource, executeReadSource } from '../src/server/engine/source-tools.ts'
+import { malformedToolArgsSummary } from '../src/server/engine/tools/index.ts'
 import { VerdictGate } from '../src/server/engine/verdict-gate.ts'
+import { parseWorkingSetMemo } from '../src/server/engine/working-set-memo.ts'
 import {
   ASSISTANT_TURN_TEXT_MAX_CHARS,
+  BRANCH_COMPACTION_BUDGET,
   ASSISTANT_TURN_THINKING_MAX_CHARS,
   TOOL_ARGUMENTS_ERROR_MAX_CHARS,
 } from '../src/server/run-safety-budgets.ts'
@@ -299,24 +301,26 @@ describe('C17-E3 compaction: sliding tail, WorkingSetMemo, evicted source signat
   test('the keepRecent floor slides up to a 24-message tail', () => {
     const delta = Array.from({ length: 30 }, (_, i) => readTurn(`r${i}`, `src/f${i}.ts`)).flat()
     const out = compactBranchDeltaMessages('br', delta, 8)
-    assert.equal(out.length - 1, DEFAULT_BRANCH_KEEP_RECENT_MESSAGES)
+    assert.equal(out.length - 1, BRANCH_COMPACTION_BUDGET.windowMessages)
   })
 
   test('WorkingSetMemo pins audited files, deductions, shapes and entity IDs across two folds', () => {
-    const first = compactBranchDelta(
+    const first = compactBranchDeltaMessages(
       'br',
       [...readTurn('a', 'src/auth.ts'), ...httpTurn('h1'), ...readTurn('b', 'src/b.ts')],
       2,
       { windowMessages: 0 },
     )
-    assert.ok(first.workingSet?.sourceNotes.includes('read src/auth.ts:1-40/90'))
-    const second = compactBranchDelta(
+    assert.ok(
+      parseWorkingSetMemo(first[0]!.content)?.sourceNotes.includes('read src/auth.ts:1-40/90'),
+    )
+    const second = compactBranchDeltaMessages(
       'br',
-      [...first.messages, ...readTurn('c', 'src/c.ts'), ...readTurn('d', 'src/d.ts')],
+      [...first, ...readTurn('c', 'src/c.ts'), ...readTurn('d', 'src/d.ts')],
       2,
       { windowMessages: 0 },
     )
-    const memo = second.workingSet!
+    const memo = parseWorkingSetMemo(second[0]!.content)!
     assert.ok(
       memo.sourceNotes.includes('read src/auth.ts:1-40/90'),
       'first-fold note survives the second fold',
@@ -327,7 +331,7 @@ describe('C17-E3 compaction: sliding tail, WorkingSetMemo, evicted source signat
       memo.schemaShapes.some(s => s.startsWith('GET /api/org/h1 200 -> {id,tenantId,title}')),
     )
     assert.ok(memo.entityIds.includes('tenantId=org_b') && memo.entityIds.includes('id=doc_h1'))
-    assert.ok(second.messages[0]!.content.includes('Working-set memo'))
+    assert.ok(second[0]!.content.includes('Working-set memo'))
   })
 
   test('the memo never pins query strings, userinfo, token-like path segments, or bearer-like ID values', () => {
@@ -361,16 +365,15 @@ describe('C17-E3 compaction: sliding tail, WorkingSetMemo, evicted source signat
       ...readTurn('k', 'src/k.ts'),
       ...readTurn('l', 'src/l.ts'),
     ]
-    const out = compactBranchDelta('br', leaky, 2, { windowMessages: 0 })
-    const summary = out.messages[0]!.content
+    const out = compactBranchDeltaMessages('br', leaky, 2, { windowMessages: 0 })
+    const summary = out[0]!.content
+    const memo = parseWorkingSetMemo(summary)!
     for (const canary of [token, 'QCANARY', 'pw@', 'eyJhbGciOi'])
       assert.ok(!summary.includes(canary), `summary must not include ${canary}`)
     assert.ok(
-      out.workingSet!.schemaShapes.includes(
-        'GET https://x.test/files/{token} 200 -> {id,sessionId,apiKeyId}',
-      ),
+      memo.schemaShapes.includes('GET https://x.test/files/{token} 200 -> {id,sessionId,apiKeyId}'),
     )
-    assert.deepEqual(out.workingSet!.entityIds, ['id=f1'])
+    assert.deepEqual(memo.entityIds, ['id=f1'])
   })
 
   test('evicted source calls are re-allowed by the stall guard; still-visible ones stay counted', () => {
@@ -389,15 +392,11 @@ describe('C17-E3 compaction: sliding tail, WorkingSetMemo, evicted source signat
       ...readTurn('z', 'src/z.ts'),
     ]
     const notes: string[] = []
-    const out = compactBranchDelta('br', delta, 2, {
+    compactBranchDeltaMessages('br', delta, 2, {
       windowMessages: 0,
       sourceBudget: budget,
       onNote: n => notes.push(n),
     })
-    assert.deepEqual(
-      [...out.evictedSourceSignatures].sort(),
-      [sigA, sourceCallSignature('read_source', { path: 'src/m.ts' })].sort(),
-    )
     assert.equal(
       consumeSourceCallSlot(budget, 'read_source', sigA).allowed,
       true,
@@ -412,8 +411,45 @@ describe('C17-E3 compaction: sliding tail, WorkingSetMemo, evicted source signat
     assert.equal(notes.length, 1, 'the re-allow is reported, never a silent reset')
     assert.match(
       notes[0]!,
-      /re-allowed 1 evicted source call\(s\).*compactionForgets=1 stallRefusals=1/,
+      /re-allowed 1 evicted source call\(s\).*evicted=2 compactionForgets=1 stallRefusals=1/,
     )
+  })
+
+  test('foldBranchDelta folds only past the run-safety threshold and syncs the stall guard in place', () => {
+    const budget = createSourceCallBudgetState()
+    const sig0 = sourceCallSignature('read_source', { path: 'src/f0.ts' })
+    for (let i = 0; i < IDENTICAL_SOURCE_CALL_REPEAT_LIMIT; i += 1)
+      consumeSourceCallSlot(budget, 'read_source', sig0)
+    const turns = Math.floor(BRANCH_COMPACTION_BUDGET.foldThreshold / 2)
+    const branch = {
+      branchId: 'br',
+      deltaMessages: Array.from({ length: turns }, (_, i) =>
+        readTurn(`r${i}`, `src/f${i}.ts`),
+      ).flat(),
+    }
+    const notes: string[] = []
+    foldBranchDelta(branch, budget, notes)
+    assert.equal(branch.deltaMessages.length, turns * 2, 'at the threshold nothing folds')
+    branch.deltaMessages.push(...readTurn('x', 'src/x.ts'))
+    foldBranchDelta(branch, budget, notes)
+    assert.equal(branch.deltaMessages.length - 1, BRANCH_COMPACTION_BUDGET.windowMessages)
+    assert.equal(
+      consumeSourceCallSlot(budget, 'read_source', sig0).allowed,
+      true,
+      'evicted read is re-allowed',
+    )
+    assert.equal(notes.length, 1)
+  })
+
+  test('malformed tool-call arguments get a structured TOOL_ARGS_MALFORMED answer, well-formed calls none', () => {
+    const out = JSON.parse(
+      malformedToolArgsSummary({ tool: 'http_send', argumentsError: 'truncated JSON' })!,
+    ) as Record<string, unknown>
+    assert.deepEqual(
+      [out.ok, out.tool, out.errorCode, out.wireSent, out.message],
+      [false, 'http_send', 'TOOL_ARGS_MALFORMED', false, 'truncated JSON'],
+    )
+    assert.equal(malformedToolArgsSummary({ tool: 'http_send' }), undefined)
   })
 })
 

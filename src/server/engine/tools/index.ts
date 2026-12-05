@@ -6,6 +6,7 @@ export {
   bumpToolCount,
   initialToolCounts,
   investigatorToolNames,
+  malformedToolArgsSummary,
   parseToolSummary,
   toolNamesFor,
   toolOutcomeOf,

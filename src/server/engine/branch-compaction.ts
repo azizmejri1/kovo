@@ -24,6 +24,7 @@
  * re-emits the frozen pair byte-for-byte on every turn and moves any upstream rewrite of them (live digests, world
  * updates) into ONE append-only tail delta (`buildTurnDeltaMessage`), recording `kvPrefixHash` / `kvPrefixMutations`.
  */
+import { BRANCH_COMPACTION_BUDGET } from '../run-safety-budgets.ts'
 import { hashContextPrefix, type ContextMessage } from './context-fork.ts'
 import { assistantOutputOf } from './live-transcript-writer.ts'
 import { forgetSourceCallSignatures, isSourceCallTool, sourceCallSignature, type SourceCallBudgetState } from './source-call-budgets.ts'
@@ -41,33 +42,20 @@ export interface BranchExchangeIndexEntry {
   readonly principalId?: string
 }
 
-// kovo-cap: render:compaction sliding keep window (messages); folded turns survive in the exchange index + WorkingSetMemo
-export const DEFAULT_BRANCH_KEEP_RECENT_MESSAGES = 24
-// kovo-cap: render:compaction sliding keep window (UTF-8 bytes); the caller's keepRecent floor is always kept verbatim
-export const DEFAULT_BRANCH_KEEP_RECENT_BYTES = 64 * 1024
-
 export interface CompactBranchDeltaOptions {
   /** Max unique exchange IDs kept in the index (most recent wins). */
   readonly maxIndexEntries?: number
   /**
    * Sliding keep window: the verbatim tail extends past the caller's `keepRecent` floor up to this many messages while it
-   * fits {@link windowBytes} (default {@link DEFAULT_BRANCH_KEEP_RECENT_MESSAGES}; pass 0 for an exact `keepRecent` cut).
+   * fits {@link windowBytes} (default `BRANCH_COMPACTION_BUDGET.windowMessages`; pass 0 for an exact `keepRecent` cut).
    */
   readonly windowMessages?: number
-  /** UTF-8 byte budget of the sliding keep window (default {@link DEFAULT_BRANCH_KEEP_RECENT_BYTES}). */
+  /** UTF-8 byte budget of the sliding keep window (default `BRANCH_COMPACTION_BUDGET.windowBytes`). */
   readonly windowBytes?: number
   /** Branch/asset source-call stall guard: signatures whose results this fold evicted are re-allowed (C17-E3). */
   readonly sourceBudget?: SourceCallBudgetState
   /** Structured run note when the fold re-allows evicted source calls in {@link sourceBudget} (never a silent reset). */
   readonly onNote?: (note: string) => void
-}
-
-export interface BranchCompaction {
-  readonly messages: ContextMessage[]
-  /** Canonical signatures (`sourceCallSignature`) of source calls whose results were folded out of the context. */
-  readonly evictedSourceSignatures: ReadonlySet<string>
-  /** Working set pinned in the summary (undefined when nothing was folded). */
-  readonly workingSet?: WorkingSetMemo
 }
 
 /** One tool call inside an assistant turn (`id` pairs it with the `tool` message carrying the same `name`). */
@@ -356,8 +344,8 @@ function sourceSignaturesOf(messages: readonly ContextMessage[]): Set<string> {
 /** Verbatim tail length: the `keepRecent` floor, extended by the sliding window while it fits the byte budget. */
 function keptTailLength(deltaMessages: readonly ContextMessage[], keepRecent: number, options: CompactBranchDeltaOptions): number {
   const floor = Math.max(0, Math.floor(keepRecent))
-  const windowMessages = Math.max(floor, Math.floor(options.windowMessages ?? DEFAULT_BRANCH_KEEP_RECENT_MESSAGES))
-  const windowBytes = Math.max(0, Math.floor(options.windowBytes ?? DEFAULT_BRANCH_KEEP_RECENT_BYTES))
+  const windowMessages = Math.max(floor, Math.floor(options.windowMessages ?? BRANCH_COMPACTION_BUDGET.windowMessages))
+  const windowBytes = Math.max(0, Math.floor(options.windowBytes ?? BRANCH_COMPACTION_BUDGET.windowBytes))
   let keep = 0, bytes = 0
   for (let i = deltaMessages.length - 1; i >= 0 && keep < windowMessages; i -= 1) {
     bytes += Buffer.byteLength(deltaMessages[i]!.content, 'utf8')
@@ -371,12 +359,12 @@ function keptTailLength(deltaMessages: readonly ContextMessage[], keepRecent: nu
  * Fold everything before the verbatim tail into one summary message carrying the bounded structured exchange index and
  * the {@link WorkingSetMemo} (audited source notes, deductions, response shapes, entity IDs; re-parsed and merged across
  * repeated folds). The tail keeps at least `keepRecent` messages and slides up to `windowMessages` / `windowBytes`.
- * Reports the source-call signatures whose results left the context (C17-E3) so the stall guard re-allows them.
+ * Source calls whose results left the context are re-allowed in `options.sourceBudget` (C17-E3) and reported on `onNote`.
  */
-export function compactBranchDelta(
+export function compactBranchDeltaMessages(
   branchId: string, deltaMessages: readonly ContextMessage[], keepRecent: number, options: CompactBranchDeltaOptions = {},
-): BranchCompaction {
-  const unchanged: BranchCompaction = { messages: [...deltaMessages], evictedSourceSignatures: new Set() }
+): ContextMessage[] {
+  const unchanged = [...deltaMessages]
   const keep = keptTailLength(deltaMessages, keepRecent, options)
   if (deltaMessages.length <= keep) return unchanged
   let cut = deltaMessages.length - keep
@@ -404,15 +392,25 @@ export function compactBranchDelta(
   const evictedSourceSignatures = new Set([...sourceSignaturesOf(folded)].filter(sig => !stillVisible.has(sig)))
   const sb = options.sourceBudget, forgotten = sb ? forgetSourceCallSignatures(sb, evictedSourceSignatures) : 0
   if (sb && forgotten > 0) {
-    const totals = `compactionForgets=${sb.compactionForgets} stallRefusals=${sb.stallRefusals}`
+    const totals = `evicted=${evictedSourceSignatures.size} compactionForgets=${sb.compactionForgets} stallRefusals=${sb.stallRefusals}`
     options.onNote?.(`branch ${branchId} compaction re-allowed ${forgotten} evicted source call(s) in the stall guard (${totals})`)
   }
-  return { messages: [{ role: 'user', content: lines.join('\n') }, ...tail], evictedSourceSignatures, workingSet }
+  return [{ role: 'user', content: lines.join('\n') }, ...tail]
 }
 
-/** Array form of {@link compactBranchDelta} (the branch loop's call site); pass `options.sourceBudget` to sync the stall guard. */
-export function compactBranchDeltaMessages(branchId: string, deltaMessages: readonly ContextMessage[], keepRecent: number, options: CompactBranchDeltaOptions = {}): ContextMessage[] {
-  return compactBranchDelta(branchId, deltaMessages, keepRecent, options).messages
+/**
+ * The Option 7 branch loop's fold step (C17-E3): once `branch.deltaMessages` passes the run-safety fold threshold, fold it
+ * in place under the {@link BRANCH_COMPACTION_BUDGET} keep window (the frozen prefix is never passed in) and sync the
+ * asset's source-call stall guard; re-allowed evicted source calls are reported on `notes`.
+ */
+export function foldBranchDelta(
+  branch: { readonly branchId: string; deltaMessages: ContextMessage[] }, sourceBudget: SourceCallBudgetState, notes: string[],
+): void {
+  const { foldThreshold, keepRecentFloor, windowMessages, windowBytes } = BRANCH_COMPACTION_BUDGET
+  if (branch.deltaMessages.length <= foldThreshold) return
+  branch.deltaMessages = compactBranchDeltaMessages(branch.branchId, branch.deltaMessages, keepRecentFloor, {
+    windowMessages, windowBytes, sourceBudget, onNote: note => notes.push(note),
+  })
 }
 
 /** `messages[0]` (system prompt + static tool rules) and `messages[1]` (immutable branch dossier) form the KV-cache prefix. */

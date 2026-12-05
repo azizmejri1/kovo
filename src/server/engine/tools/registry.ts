@@ -492,6 +492,26 @@ type RefinementOf<N> = N extends keyof ArgRefinements ? ArgRefinements[N] : {}
 /** Typed model tool call: one variant per registered tool, arguments inferred from its provider schema. */
 export type InvestigatorAction = ActionOf<Spec>
 
+/**
+ * C17: a model tool call whose streamed JSON arguments were truncated/malformed carries `argumentsError`
+ * (`extractActionsFromContent`). Every executor seam answers it with this structured `TOOL_ARGS_MALFORMED` result instead
+ * of running the tool on a silent `{}` stand-in; `undefined` for a well-formed call.
+ */
+export function malformedToolArgsSummary(action: {
+  readonly tool: string
+  readonly argumentsError?: unknown
+}): string | undefined {
+  if (typeof action.argumentsError !== 'string') return undefined
+  return JSON.stringify({
+    ok: false,
+    tool: action.tool,
+    errorCode: 'TOOL_ARGS_MALFORMED',
+    wireSent: false,
+    message: action.argumentsError,
+    hint: 'The tool did not run. Re-issue this call with complete, valid JSON arguments.',
+  })
+}
+
 /** Structured view of a JSON tool summary: the top-level object, or `null` for prose / non-object summaries. */
 export function parseToolSummary(summary: string): Record<string, unknown> | null {
   try {

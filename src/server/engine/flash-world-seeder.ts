@@ -53,6 +53,7 @@ import type { PersonaObjectLedger } from './persona-object-ledger.ts'
 import { runProposerSandboxed, type HelperFaultEvent } from './proposer-sandbox.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import { executeGrepSource, executeReadSource } from './source-tools.ts'
+import { malformedToolArgsSummary } from './tools/index.ts'
 import {
   invalidateWorldSeedCache, readWorldSeedCache, renderWorldSeedHints, worldSeedTopologyOf, writeWorldSeedCache, WorldSeedSecretError, type WorldSeedCacheKeyInput,
 } from './world-seed-cache.ts'
@@ -365,8 +366,8 @@ class FlashSeederSession {
   private progressWatermark(): number { return this.exchanges.length + this.tokens.size + this.sourceReads.size }
 
   private async execute(tool: string, args: Record<string, unknown>, signal: AbortSignal): Promise<string> {
-    const malformed = args.argumentsError // C17: malformed streamed JSON is answered, never executed as a `{}` stand-in
-    if (typeof malformed === 'string') return JSON.stringify({ ok: false, error: 'TOOL_ARGS_MALFORMED', detail: malformed })
+    const malformed = malformedToolArgsSummary({ ...args, tool }) // C17: answered, never executed as a `{}` stand-in
+    if (malformed !== undefined) return malformed
     switch (tool) {
       case 'read_source':
       case 'grep_source': {

@@ -256,6 +256,23 @@ export function extractActionsFromContent(
   return attachAssistantOutput(out, { ...(thinking ? { thinking } : {}), ...(text ? { text } : {}) })
 }
 
+/** Durable run event carrying C17 live-trace counters (`metrics.traceCounters`). */
+const TRACE_COUNTER_EVENT = 'v9.turn.trace_counter'
+
+/**
+ * Bump a C17 live-trace counter on `metrics.traceCounters` and surface it as a durable {@link TRACE_COUNTER_EVENT}: every
+ * truncation (rare; carries the clipped field) and every power-of-two milestone of other counters (log-bounded volume).
+ */
+function bumpTraceCounter(deps: V9TurnDriverDeps, key: string, detail: Readonly<Record<string, unknown>> = {}): void {
+  const counters = deps.metrics.traceCounters ??= {}
+  const count = counters[key] = (counters[key] ?? 0) + 1
+  if (key !== ASSISTANT_OUTPUT_TRUNCATED_COUNTER && (count & (count - 1)) !== 0) return
+  try {
+    const message = `Option 7 v9 live-trace counter ${key} reached ${count}.`
+    deps.storage.event(deps.run.id, TRACE_COUNTER_EVENT, message, { key, count, ...detail, counters: { ...counters } })
+  } catch { /* telemetry is additive; the counter on metrics.traceCounters stays authoritative */ }
+}
+
 function toCircuitFailureKind(typed: ProviderFailureError | null): ProviderCircuitFailureKind {
   if (!typed) return 'other'
   if (typed.kind === 'stall') return 'stall_timeout'
@@ -338,10 +355,7 @@ async function runCandidateAttempt(
       },
     }))
     const { systemPrompt, piMessages, assistantTextPreserved } = toV9PiMessages(req.messages, model)
-    if (assistantTextPreserved > 0) {
-      const counters = deps.metrics.traceCounters ??= {}
-      counters[ASSISTANT_TEXT_PRESERVED_COUNTER] = (counters[ASSISTANT_TEXT_PRESERVED_COUNTER] ?? 0) + 1
-    }
+    if (assistantTextPreserved > 0) bumpTraceCounter(deps, ASSISTANT_TEXT_PRESERVED_COUNTER)
     const activeTools = option7ActiveTools(req.toolNames, req.expand !== false)
     const stream = models.stream(model, { systemPrompt, messages: piMessages, ...(activeTools.length > 0 ? { tools: activeTools } : {}) }, { sessionId: sessionKey, signal: attemptSignal })
     for await (const ev of stream) {
@@ -370,9 +384,8 @@ async function runCandidateAttempt(
         profileFailureRecorded, elapsedMs,
       }
     }
-    const actions = extractActionsFromContent(result.content as ReadonlyArray<AssistantContentPart>, () => {
-      const counters = deps.metrics.traceCounters ??= {}
-      counters[ASSISTANT_OUTPUT_TRUNCATED_COUNTER] = (counters[ASSISTANT_OUTPUT_TRUNCATED_COUNTER] ?? 0) + 1
+    const actions = extractActionsFromContent(result.content as ReadonlyArray<AssistantContentPart>, (field, droppedChars) => {
+      bumpTraceCounter(deps, ASSISTANT_OUTPUT_TRUNCATED_COUNTER, { assetId: req.asset.assetId, turn: req.turn, field, droppedChars })
     })
     return { ok: true, terminated: false, actions, elapsedMs }
   } catch (err) {

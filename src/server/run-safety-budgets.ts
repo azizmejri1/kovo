@@ -446,6 +446,13 @@ export const TOOL_ARGUMENTS_ERROR_MAX_CHARS = 400
  */
 export const DOSSIER_HYPOTHESIS_BODY_MAX_CHARS = 1_200
 export const DOSSIER_HYPOTHESIS_INDEX_SUMMARY_MAX_CHARS = 400
+/**
+ * C17-E3 Option 7 branch tail compaction (`foldBranchDelta`): a branch delta past `foldThreshold` messages folds into one
+ * structured summary (16 caused source-read amnesia within ~4 reads), keeping at least `keepRecentFloor` messages verbatim
+ * and sliding the tail up to `windowMessages` / `windowBytes` (UTF-8). Folded turns survive in the bounded exchange index
+ * + WorkingSetMemo; evicted source calls are re-allowed in the stall guard and reported as a run note (never silent).
+ */
+export const BRANCH_COMPACTION_BUDGET = { foldThreshold: 48, keepRecentFloor: 8, windowMessages: 24, windowBytes: 64 * 1024 } as const
 
 // ---------------------------------------------------------------------------
 // v10 Wave 5: Budget-scaled Tier-2 `submit_verify_script` per-run submission cap
