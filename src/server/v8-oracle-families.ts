@@ -3,7 +3,8 @@ import { ROLE_RANK, flattenJson, isReadMethod, normalizeRole, resolvePersonaIden
 } from './oracle-invariants.ts'; import type { HydratableEntry } from './v8-oracle-hydrate.ts'; import { resolveTerminalContractKind } from './oracle-spec.ts'
 import { buildEvidenceFactGraph, isAuthDenied, isHttp2xx, isHttpAuthDenied as isDenied, isHttpDeniedOrNotFound } from './kernel/fact-graph/index.ts'
 import { SENSITIVE_DATA_KEY_RE, SESSION_TOK_RE, classifyTerminalEffect, isVolatileStateKey } from './kernel/oracles/effect-typing.ts'
-import { boundedContains } from './kernel/oracles/tenancy-visibility.ts'; export {
+import { boundedContains } from './kernel/oracles/tenancy-visibility.ts'
+import { evaluateUniversalImpactForFamily, type UniversalImpactInput } from './kernel/oracles/universal-impact.ts'; export {
   classifyTerminalEffect, isCapabilityMintReadback, isCapabilityOrGrantMintResponse,
   type EffectClassification, type EffectClassificationInput, type MintRecordLike, type TerminalEffectKind, } from './kernel/oracles/effect-typing.ts'
 export { resolveCompositeTerminalContract } from './oracle-spec.ts'; export type V8OracleFamily =
@@ -1142,18 +1143,16 @@ export interface CrossSurfacePivotInput extends WithVerifier {
   attackerOriginPersona: { actorId: string; role: RoleName | string; tenantId?: string | null; isPrivilegedPreSeeded?: boolean }
   preChainControlDenied: HRec; controlKind?: 'authz_denied' | 'unreachable_internal'; hops: readonly CrossSurfaceHop[]; terminalImpact: {
     kind: 'privileged_read' | 'privileged_mutation' | 'credential_capture' | 'internal_secret_exfil' | 'privilege_escalation'
-    verified: boolean; impactDigest: string; postImpactReadback?: HRec } } export function evaluateCrossSurfacePivot(input: CrossSurfacePivotInput): FamDec {
-  const sub = input?.terminalImpact?.kind, hops = Array.isArray(input?.hops) ? input.hops : [], last = hops[hops.length - 1]
-  if (last?.record && stubRec(last.record)) return deny(F_PIVOT, 'terminal_impact_unproven_intermediate_stub', sub)
-  if (hops.length < 2) return deny(F_PIVOT, 'invalid_hop_count', sub)
-  if (distinctSurfaceCount(hops.map(h => h?.surface)) < 2) return deny(F_PIVOT, 'single_surface_not_cross_surface_pivot', sub)
-  return deny(F_PIVOT, 'cross_surface_pivot_requires_composite_dag', sub) } export interface V8OracleInputMap {
+    verified: boolean; impactDigest: string; postImpactReadback?: HRec } } export interface V8OracleInputMap {
   dual_tenant_abac: DualTenantAbacInput; temporal_revocation: TemporalRevocationInput
   economic_conservation: EconomicConservationInput; cryptographic_scope_replay: CryptographicScopeReplayInput
   parser_cache_differential: ParserCacheDifferentialInput; cross_surface_pivot: CrossSurfacePivotInput }
 const FAM_EVAL: Readonly<{ [K in V8OracleFamily]: (i: V8OracleInputMap[K]) => FamDec }> = Object.freeze({
   dual_tenant_abac: evaluateDualTenantAbac, temporal_revocation: evaluateTemporalRevocation, economic_conservation: evaluateEconomicConservation,
   cryptographic_scope_replay: evaluateCryptographicScopeReplay, parser_cache_differential: evaluateParserCacheDifferential,
-  cross_surface_pivot: evaluateCrossSurfacePivot, })
-export function evaluateV8OracleFamily<F extends V8OracleFamily>(family: F, input: V8OracleInputMap[F]): FamDec {
-  return hasOwnSafe(FAM_EVAL, family) ? FAM_EVAL[family](input) : deny(family as V8OracleFamily, 'unknown_v8_oracle_family') }
+  cross_surface_pivot: () => deny(F_PIVOT, 'cross_surface_pivot_requires_composite_dag'), })
+export interface V8ImpactCarrier { universalImpact: UniversalImpactInput } // C23: witnessed universal impact oracles
+export function evaluateV8OracleFamily<F extends V8OracleFamily>(family: F, input: V8OracleInputMap[F] | V8ImpactCarrier): FamDec {
+  if (isObj(input) && hasOwnSafe(input, 'universalImpact')) {
+    return { family, primitive: primitiveOf(family), ...evaluateUniversalImpactForFamily(family, (input as V8ImpactCarrier).universalImpact) } }
+  return hasOwnSafe(FAM_EVAL, family) ? FAM_EVAL[family](input as V8OracleInputMap[F]) : deny(family as V8OracleFamily, 'unknown_v8_oracle_family') }

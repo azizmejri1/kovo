@@ -6,8 +6,8 @@
     "maxFileBytes": 35840
   },
   "totals": {
-    "manifestFiles": 79,
-    "totalBytes": 2540022,
+    "manifestFiles": 84,
+    "totalBytes": 2607399,
     "over35KB": 11,
     "over160CharLines": 480,
     "is2xxCopies": 0,
@@ -113,14 +113,14 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/index.ts": {
-      "bytes": 11522,
+      "bytes": 12585,
       "longLines": 8,
       "maxLineLength": 211,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
     "src/server/kernel/invariants/baseline-disclosure.ts": {
-      "bytes": 27384,
+      "bytes": 27460,
       "longLines": 18,
       "maxLineLength": 460,
       "is2xxCopies": 0,
@@ -189,6 +189,13 @@
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
+    "src/server/kernel/oracles/conservation.ts": {
+      "bytes": 8816,
+      "longLines": 0,
+      "maxLineLength": 151,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
     "src/server/kernel/oracles/effect-typing.ts": {
       "bytes": 29120,
       "longLines": 44,
@@ -207,6 +214,13 @@
       "bytes": 18319,
       "longLines": 0,
       "maxLineLength": 158,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
+    "src/server/kernel/oracles/header-contract.ts": {
+      "bytes": 11985,
+      "longLines": 0,
+      "maxLineLength": 153,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
@@ -273,8 +287,15 @@
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
+    "src/server/kernel/oracles/temporal-revocation.ts": {
+      "bytes": 8447,
+      "longLines": 0,
+      "maxLineLength": 158,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
     "src/server/kernel/oracles/tenancy-canary.ts": {
-      "bytes": 34922,
+      "bytes": 34632,
       "longLines": 0,
       "maxLineLength": 159,
       "is2xxCopies": 0,
@@ -305,6 +326,13 @@
       "bytes": 13981,
       "longLines": 0,
       "maxLineLength": 114,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
+    "src/server/kernel/oracles/universal-impact.ts": {
+      "bytes": 4188,
+      "longLines": 0,
+      "maxLineLength": 138,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
@@ -420,6 +448,13 @@
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
+    "src/server/kernel/wire-leaves.ts": {
+      "bytes": 33194,
+      "longLines": 0,
+      "maxLineLength": 151,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
     "src/server/nonce-ledger.ts": {
       "bytes": 22082,
       "longLines": 0,
@@ -428,7 +463,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/oracle-invariants.ts": {
-      "bytes": 230451,
+      "bytes": 230446,
       "longLines": 103,
       "maxLineLength": 888,
       "is2xxCopies": 0,
@@ -547,7 +582,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/v8-oracle-families.ts": {
-      "bytes": 130984,
+      "bytes": 130908,
       "longLines": 0,
       "maxLineLength": 160,
       "is2xxCopies": 0,

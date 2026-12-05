@@ -27,9 +27,11 @@
     "src/server/kernel/oracles/boundary-witness.ts",
     "src/server/kernel/oracles/browser-exec.ts",
     "src/server/kernel/oracles/compute-expr.ts",
+    "src/server/kernel/oracles/conservation.ts",
     "src/server/kernel/oracles/effect-typing.ts",
     "src/server/kernel/oracles/field-scope-rls.ts",
     "src/server/kernel/oracles/flow-canary.ts",
+    "src/server/kernel/oracles/header-contract.ts",
     "src/server/kernel/oracles/identity-binding.ts",
     "src/server/kernel/oracles/intra-tenant-rbac-helpers.ts",
     "src/server/kernel/oracles/intra-tenant-rbac.ts",
@@ -39,11 +41,13 @@
     "src/server/kernel/oracles/query-differential.ts",
     "src/server/kernel/oracles/sca-corroborated-cve.ts",
     "src/server/kernel/oracles/signed-url-upload-policy.ts",
+    "src/server/kernel/oracles/temporal-revocation.ts",
     "src/server/kernel/oracles/tenancy-canary.ts",
     "src/server/kernel/oracles/tenancy-context-swap.ts",
     "src/server/kernel/oracles/tenancy-secondary-fk.ts",
     "src/server/kernel/oracles/tenancy-visibility.ts",
     "src/server/kernel/oracles/timing-dose.ts",
+    "src/server/kernel/oracles/universal-impact.ts",
     "src/server/kernel/oracles/xff-ratelimit-bypass.ts",
     "src/server/kernel/receipts/composite-host.ts",
     "src/server/kernel/receipts/composite-script.ts",
@@ -60,6 +64,7 @@
     "src/server/kernel/support/structural-diff.ts",
     "src/server/kernel/support/text-export-evidence.ts",
     "src/server/kernel/support/typed-outcome.ts",
+    "src/server/kernel/wire-leaves.ts",
     "src/server/nonce-ledger.ts",
     "src/server/oracle-invariants.ts",
     "src/server/oracle-spec.ts",
@@ -212,6 +217,7 @@
         "src/server/kernel/receipts/composite-host.ts::resolveAgentProofPersistenceGate",
         "src/server/oracle-invariants.ts::assessBoundary",
         "src/server/oracle-invariants.ts::assessMfaBypass",
+        "src/server/v8-oracle-families.ts::evaluateV8OracleFamily",
         "src/server/verify-claims.ts::evaluateClaims"
       ]
     },
@@ -283,6 +289,7 @@
         "src/server/kernel/oracles/sca-corroborated-cve.ts::re-export",
         "src/server/kernel/oracles/signed-url-upload-policy.ts::re-export",
         "src/server/kernel/oracles/tenancy-canary.ts::re-export",
+        "src/server/kernel/oracles/universal-impact.ts::re-export",
         "src/server/kernel/oracles/xff-ratelimit-bypass.ts::re-export",
         "src/server/kernel/spi.ts::re-export"
       ]
@@ -392,6 +399,16 @@
       "reachableFrom": []
     },
     {
+      "file": "src/server/kernel/oracles/conservation.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/v8-oracle-families.ts::evaluateV8OracleFamily"
+      ]
+    },
+    {
       "file": "src/server/kernel/oracles/effect-typing.ts",
       "reasons": [
         "call_graph_reachable"
@@ -425,6 +442,16 @@
       ],
       "reachableFrom": [
         "src/server/kernel/oracles/oob-custody.ts::evaluateOobCustody"
+      ]
+    },
+    {
+      "file": "src/server/kernel/oracles/header-contract.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/v8-oracle-families.ts::evaluateV8OracleFamily"
       ]
     },
     {
@@ -519,7 +546,8 @@
       "reachableFrom": [
         "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
         "src/server/kernel/oracles/browser-exec.ts::evaluateBrowserExec",
-        "src/server/kernel/oracles/oob-custody.ts::evaluateOobCustody"
+        "src/server/kernel/oracles/oob-custody.ts::evaluateOobCustody",
+        "src/server/v8-oracle-families.ts::evaluateV8OracleFamily"
       ]
     },
     {
@@ -530,6 +558,16 @@
       "matchedExports": [],
       "reachableFrom": [
         "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult"
+      ]
+    },
+    {
+      "file": "src/server/kernel/oracles/temporal-revocation.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/v8-oracle-families.ts::evaluateV8OracleFamily"
       ]
     },
     {
@@ -585,6 +623,16 @@
         "evaluateTimingDose"
       ],
       "reachableFrom": []
+    },
+    {
+      "file": "src/server/kernel/oracles/universal-impact.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/v8-oracle-families.ts::evaluateV8OracleFamily"
+      ]
     },
     {
       "file": "src/server/kernel/oracles/xff-ratelimit-bypass.ts",
@@ -772,6 +820,18 @@
         "src/server/kernel/oracles/intra-tenant-rbac.ts::evaluateIntraTenantRbac",
         "src/server/kernel/oracles/protocol-state.ts::evaluateProtocolStateOracle",
         "src/server/kernel/oracles/query-differential.ts::evaluateQueryDifferentialOracle"
+      ]
+    },
+    {
+      "file": "src/server/kernel/wire-leaves.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
+        "src/server/kernel/oracles/tenancy-canary.ts::evaluateTenancyCanary",
+        "src/server/v8-oracle-families.ts::evaluateV8OracleFamily"
       ]
     },
     {

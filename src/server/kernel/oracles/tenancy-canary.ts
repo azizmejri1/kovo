@@ -20,6 +20,7 @@ import {
   stableJson, type OracleExchangeLike,
 } from './tenancy-visibility.ts'
 import { evaluateBoundaryWitness } from './boundary-witness.ts'
+import { walkJsonLeaves } from '../wire-leaves.ts'
 import {
   innermostCanaryObjectId, objectBoundCanary, responseLeaf, subtreeContainsCanary, tenantContextSwap,
 } from './tenancy-context-swap.ts'
@@ -100,18 +101,11 @@ function stripVoidArgs(args: Readonly<Record<string, unknown>>): Record<string, 
   }
   return out
 }
-function collectArgLeaves(node: unknown, pfx: string, lk: string, out: Map<string, { k: string; v: string }>, d = 0): boolean {
-  if (d > 6 || out.size >= 256) return false
-  if (node === null || node === undefined) return true
-  if (typeof node === 'string' || typeof node === 'number' || typeof node === 'boolean') { out.set(pfx, { k: lk, v: String(node).trim() }); return true }
-  if (Array.isArray(node)) {
-    if (node.length > 64) return false
-    return node.every((x, i) => collectArgLeaves(x, `${pfx}[${i}]`, lk, out, d + 1))
-  }
-  if (typeof node !== 'object') return false
-  for (const k of Object.keys(node as Record<string, unknown>).sort()) {
-    if (!isEnvKey(k) && !collectArgLeaves((node as Record<string, unknown>)[k], pfx ? `${pfx}.${k}` : k, k, out, d + 1)) return false
-  }
+/** Canonical arg leaves (`walkJsonLeaves`, fail-closed past depth 6 / 256 leaves / 64-item arrays; env keys skipped). */
+function collectArgLeaves(node: unknown, out: Map<string, { k: string; v: string }>): boolean {
+  const walk = walkJsonLeaves(node, { maxDepth: 6, maxLeaves: 256, maxArrayItems: 64, onOverflow: 'fail', sortKeys: true, skipKey: isEnvKey })
+  if (!walk.ok) return false
+  for (const l of walk.leaves) out.set(l.path, { k: l.key, v: l.value.trim() })
   return true
 }
 function argsAlignedForCollection(
@@ -120,7 +114,7 @@ function argsAlignedForCollection(
   const vc = stripVoidArgs(vArgs), ac = stripVoidArgs(aArgs), vs = canonicalArgShape(vc), as = canonicalArgShape(ac)
   if (vs === null || as === null || vs !== as) return false
   const vl = new Map<string, { k: string; v: string }>(), al = new Map<string, { k: string; v: string }>()
-  if (!collectArgLeaves(vc, '', '', vl) || !collectArgLeaves(ac, '', '', al) || vl.size !== al.size) return false
+  if (!collectArgLeaves(vc, vl) || !collectArgLeaves(ac, al) || vl.size !== al.size) return false
   for (const [p, ve] of vl) {
     const ae = al.get(p); if (!ae) return false
     if (ae.v === ve.v || (TENANT_MARKER_RE.test(snakeKey(argLeafKey(ve.k))) && normStr(ve.v) === victimT && normStr(ae.v) === attackerT)) continue

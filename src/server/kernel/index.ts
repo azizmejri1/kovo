@@ -29,6 +29,7 @@ import { evaluateIntraTenantRbac } from './oracles/intra-tenant-rbac.ts'
 import { evaluateScaCorroboratedCve } from './oracles/sca-corroborated-cve.ts'
 import { evaluateSignedUrlUploadPolicy } from './oracles/signed-url-upload-policy.ts'
 import { evaluateTenancyCanary } from './oracles/tenancy-canary.ts'
+import { evaluateUniversalImpact } from './oracles/universal-impact.ts'
 import { evaluateXffRateLimitBypass } from './oracles/xff-ratelimit-bypass.ts'
 import {
   KERNEL_SPI_VERSION,
@@ -54,6 +55,15 @@ export {
 export * from './oracles/sca-corroborated-cve.ts'
 export * from './oracles/signed-url-upload-policy.ts'
 export * from './oracles/tenancy-canary.ts'
+export * from './oracles/universal-impact.ts'
+export { evaluateHeaderContract, type BrowserCrossOriginReadWitness, type HeaderContractInput, type HeaderContractVerdict } from './oracles/header-contract.ts'
+export { evaluateTemporalRevocation, type RevocationKind, type TemporalRevocationInput, type TemporalRevocationVerdict } from './oracles/temporal-revocation.ts'
+export {
+  evaluateEconomicConservation, type ConcurrentBurstTwin, type ConservationTwin, type EconomicConservationInput, type EconomicConservationVerdict,
+} from './oracles/conservation.ts'
+export {
+  extractWireLeafSet, extractWireLeaves, walkJsonLeaves, type WireLeaf, type WireLeafExtraction, type WireLeafInput, type WitnessedWireExchange,
+} from './wire-leaves.ts'
 export * from './oracles/xff-ratelimit-bypass.ts'
 
 export interface CreateKernelOptions {
@@ -78,6 +88,7 @@ export interface KernelVerdictBindings extends KernelVerdictCore {
   readonly evaluateFieldScopeRls: typeof evaluateFieldScopeRls
   readonly evaluateFlowCanary: typeof evaluateFlowCanary
   readonly evaluateIdentityBindingOracle: typeof evaluateIdentityBindingOracle
+  readonly evaluateUniversalImpact: typeof evaluateUniversalImpact
   readonly hasAuthorityInTenant: typeof hasAuthorityInTenant
 }
 
@@ -177,6 +188,8 @@ export function createKernel(opts: CreateKernelOptions = {}): BoundKernel {
       assertSynchronousVerdict(evaluateFlowCanary(...args), 'kernel.evaluateFlowCanary'),
     evaluateIdentityBindingOracle: (...args: Parameters<typeof evaluateIdentityBindingOracle>) =>
       assertSynchronousVerdict(evaluateIdentityBindingOracle(...args), 'kernel.evaluateIdentityBindingOracle'),
+    evaluateUniversalImpact: (...args: Parameters<typeof evaluateUniversalImpact>) =>
+      assertSynchronousVerdict(evaluateUniversalImpact(...args), 'kernel.evaluateUniversalImpact'),
     hasAuthorityInTenant: (...args: Parameters<typeof hasAuthorityInTenant>) => assertSynchronousVerdict(hasAuthorityInTenant(...args), 'kernel.hasAuthorityInTenant'),
     resolveTerminalOracle: (id: string): TerminalOracleDescriptor | null => catalog.descriptors.get(id) ?? null,
     listTerminalOracleClasses: (): readonly string[] => catalog.classes,

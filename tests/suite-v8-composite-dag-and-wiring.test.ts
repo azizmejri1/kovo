@@ -27,7 +27,7 @@ import { buildSarifLog, compositeReceiptsToSarifCodeFlows, exportReportSarif, ty
 import { findings as findingsTable, replaySpecs, reports, retestRuns } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 import '../src/server/terminal-oracle-registry.ts'
-import { evaluateCrossSurfacePivot, evaluateDualTenantAbac, evaluateParserCacheDifferential, type HostSignedRecord, isJobOrHandleStub } from '../src/server/v8-oracle-families.ts'
+import { evaluateDualTenantAbac, evaluateParserCacheDifferential, type HostSignedRecord, isJobOrHandleStub } from '../src/server/v8-oracle-families.ts'
 import { evaluateClaims } from '../src/server/verify-claims.ts'
 import { createLocalAttemptFactory, TranscriptStore, VERIFY_NONCE_ENV, VERIFY_NONCE_HEADER, VERIFY_RPC_CONTEXT_ENV, VERIFY_RPC_CONTEXT_NAME, VERIFY_RPC_HEADER, VERIFY_RPC_SOCKET_ENV, VERIFY_RPC_TOKEN_ENV, VERIFY_RPC_TOKEN_NAME, VerifyRpcServer, verifyScript } from '../src/server/verify/rpc/verify-rpc.ts'
 import { formatContaminationReport, INTERNAL_PROVIDER_RULES, scanSourceTreeForContamination, scanSourceTreeForInternalProviders, scanTextForContamination, TEMPORARY_STRUCTURAL_ALLOWLIST } from '../scripts/check-v8-contamination.ts'
@@ -920,7 +920,7 @@ describe('v8-d3-h3-fix', async () => {
     }
 
     // Direct v8-oracle-families checks with nested stub across cross_surface_pivot, dual_tenant_abac, and parser_cache_differential
-    const directPivot = evaluateCrossSurfacePivot({
+    const directPivot = evaluateV8OracleFamily('cross_surface_pivot', {
       attackerOriginPersona: { actorId: 'dual_attacker', role: 'member', tenantId: 'org_attacker' },
       preChainControlDenied: mkOracleRec('c1', 900, 403, { route: '/api/exports' }),
       hops: [
@@ -930,7 +930,7 @@ describe('v8-d3-h3-fix', async () => {
       terminalImpact: { kind: 'privileged_read', verified: true, impactDigest: 'sha256:stub' },
     })
     assert.equal(directPivot.satisfied, false)
-    assert.equal(directPivot.reason, 'terminal_impact_unproven_intermediate_stub')
+    assert.equal(directPivot.reason, 'cross_surface_pivot_requires_composite_dag')
 
     const directDual = evaluateDualTenantAbac({
       mode: 'dual_org_cache_bleed',

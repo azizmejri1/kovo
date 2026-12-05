@@ -16,7 +16,6 @@ import {
   entryRefsEntity,
   evaluateCausalDag,
   evaluateCryptographicScopeReplay,
-  evaluateCrossSurfacePivot,
   evaluateDualTenantAbac,
   evaluateEconomicConservation,
   evaluateOobAndExecutionWitness,
@@ -786,33 +785,21 @@ describe('v8 oracle family 6: cross_surface_pivot', () => {
     },
   })
 
-  test('retired standalone evaluateCrossSurfacePivot shim fails closed outside CompositeProofReceipt DAG', () => {
-    // Multi-surface pivot outside CompositeProofReceipt DAG fails closed (must route through DAG surfaces.size >= 2)
-    const res1 = evaluateCrossSurfacePivot(validBrowserPivot())
-    assert.equal(res1.satisfied, false)
-    assert.equal(res1.family, 'cross_surface_pivot')
-    assert.equal(res1.reason, 'cross_surface_pivot_requires_composite_dag')
-
-    // Single-surface HTTP-only chain fails closed
+  test('retired cross_surface_pivot family dispatch fails closed outside CompositeProofReceipt DAG', () => {
+    // The per-family stub is deleted: every standalone cross_surface_pivot input (multi-surface, single-surface,
+    // 1-hop, or terminal stub) must route through the CompositeProofReceipt DAG (surfaces.size >= 2) and fail closed here.
     const singleSurface = validBrowserPivot()
     singleSurface.hops = singleSurface.hops.map((h) => ({ ...h, surface: 'http' }))
-    const singleRes = evaluateCrossSurfacePivot(singleSurface)
-    assert.equal(singleRes.satisfied, false)
-    assert.equal(singleRes.reason, 'single_surface_not_cross_surface_pivot')
-
-    // 1-hop chain fails closed
     const oneHop = validBrowserPivot()
     oneHop.hops = oneHop.hops.slice(0, 1)
-    const oneHopRes = evaluateCrossSurfacePivot(oneHop)
-    assert.equal(oneHopRes.satisfied, false)
-    assert.equal(oneHopRes.reason, 'invalid_hop_count')
-
-    // Intermediate stub record on terminal hop fails closed
     const stubPivot = validBrowserPivot()
     stubPivot.hops = stubPivot.hops.map((h, idx) => (idx === 2 ? { ...h, record: { ...h.record, method: 'POST', status: 202, json: { jobId: 'j-1', status: 'queued' } } } : h))
-    const stubRes = evaluateCrossSurfacePivot(stubPivot)
-    assert.equal(stubRes.satisfied, false)
-    assert.equal(stubRes.reason, 'terminal_impact_unproven_intermediate_stub')
+    for (const input of [validBrowserPivot(), singleSurface, oneHop, stubPivot]) {
+      const res = evaluateV8OracleFamily('cross_surface_pivot', input)
+      assert.equal(res.satisfied, false)
+      assert.equal(res.family, 'cross_surface_pivot')
+      assert.equal(res.reason, 'cross_surface_pivot_requires_composite_dag')
+    }
   })
 })
 

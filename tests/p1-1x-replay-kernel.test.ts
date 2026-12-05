@@ -45,7 +45,7 @@ import {
 } from '../src/server/composite-receipt.ts'
 import { HOST_DISCLOSURE_SECRET_PATTERNS } from '../src/server/evidence-provenance.ts'
 import type { ImpactStep } from '../src/server/oracle-invariants.ts'
-import { evaluateCrossSurfacePivot } from '../src/server/v8-oracle-families.ts'
+import { evaluateV8OracleFamily } from '../src/server/v8-oracle-families.ts'
 import {
   VERIFY_NONCE_HEADER,
   VERIFY_RPC_CONTEXT_NAME,
@@ -856,8 +856,8 @@ test('cross_surface_pivot routes via CompositeProofReceipt DAG surfaces.size >= 
   assert.equal(spoofRes.rejectedBy, 'v8_oracle_cross_surface_pivot')
   assert.match(spoofRes.reason, /single_surface_not_cross_surface_pivot/)
 
-  // Standalone evaluateCrossSurfacePivot shim fails closed outside DAG
-  const standalone = evaluateCrossSurfacePivot({
+  // Standalone cross_surface_pivot family dispatch fails closed outside the DAG (the per-family stub is retired)
+  const standalone = evaluateV8OracleFamily('cross_surface_pivot', {
     attackerOriginPersona: { actorId: 'member_a', role: 'member' },
     preChainControlDenied: { id: 'c1', hostSignature: 'sig-12345678', timestampMs: 900, status: 403 },
     hops: [

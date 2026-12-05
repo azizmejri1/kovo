@@ -4484,7 +4484,7 @@ export {
   evaluateEconomicConservation,
   evaluateCryptographicScopeReplay,
   evaluateParserCacheDifferential,
-  evaluateCrossSurfacePivot,
+  type V8ImpactCarrier,
   resolveTenantRole,
   hasTenantRoleAtLeast,
 } from './v8-oracle-families.ts'

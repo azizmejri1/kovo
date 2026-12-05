@@ -16,6 +16,7 @@ import { stepReadsState } from '../../oracle-invariants.ts'
 import { extractTenantMarkers } from '../../v8-oracle-families.ts'
 import { cleanExactPath, collectServerMintedEntityIds } from '../../v8-oracle-hydrate.ts'
 import { isHttpAuthDenied } from '../fact-graph/predicates.ts'
+import { walkJsonLeaves } from '../wire-leaves.ts'
 import { hasOwnTenantTextBaselineDifferential, toTextExportView } from '../support/text-export-evidence.ts'
 import { isAnonEquivalentEntry } from './credential-provenance.ts'
 import { isEntryReadOperation } from './victim-setup-idor.ts'
@@ -321,11 +322,12 @@ function collectKeyPaths(node: unknown, prefix: string, depth: number, out: Map<
     collectKeyPaths(v, path, depth + 1, out)
   }
 }
-function collectLeafValues(node: unknown, depth: number, out: Set<string>): void {
-  if (depth > MAX_KEYSET_DEPTH + 1 || out.size >= MAX_KEYSET_PATHS || node === null || node === undefined) return
-  if (typeof node === 'string') { out.add(node.trim()); return }
-  if (typeof node !== 'object') return
-  for (const x of Array.isArray(node) ? node.slice(0, 32) : Object.values(node as Record<string, unknown>)) collectLeafValues(x, depth + 1, out)
+/** Distinct trimmed string leaf values (`walkJsonLeaves`, truncating past depth 5 / 32-item arrays / `MAX_KEYSET_PATHS` values). */
+function collectLeafValues(node: unknown, out: Set<string>): void {
+  walkJsonLeaves(node, {
+    maxDepth: MAX_KEYSET_DEPTH + 1, maxLeaves: MAX_KEYSET_PATHS - out.size, maxArrayItems: 32, onOverflow: 'truncate',
+    admit: l => { const v = l.value.trim(); if (l.kind !== 'string' || out.has(v)) return false; out.add(v); return true },
+  })
 }
 
 export interface DisclosureKeySetDiff {
@@ -347,7 +349,7 @@ export interface DisclosureKeySetDiff {
 export function diffDisclosureKeySets(probe: unknown, baselines: readonly unknown[]): DisclosureKeySetDiff {
   const probePaths = new Map<string, KeyPathLeaf[]>(), basePaths = new Map<string, KeyPathLeaf[]>(), baseValues = new Set<string>()
   collectKeyPaths(probe, '', 0, probePaths)
-  for (const b of baselines) { collectKeyPaths(b, '', 0, basePaths); collectLeafValues(b, 0, baseValues) }
+  for (const b of baselines) { collectKeyPaths(b, '', 0, basePaths); collectLeafValues(b, baseValues) }
   const novelKeys: string[] = [], novelSubstantiveKeys: string[] = []
   let novelHighEntropyValues = 0
   for (const [path, leaves] of probePaths) {
