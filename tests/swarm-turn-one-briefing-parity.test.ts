@@ -438,6 +438,18 @@ describe('Turn-1 briefing tRPC surface (every discovery route form)', () => {
       surface.trpcProcedures.map(t => `${t.kind} ${t.procedure}`),
       ['mutation envelope.send', 'mutation team.invite'],
     )
+    // A bare static `trpc:<proc>` row renders on the observed live mount (the sweep's wire path), never `trpc:`.
+    assert.equal(
+      surface.trpcProcedures.find(t => t.procedure === 'team.invite')?.path,
+      '/api/trpc/team.invite',
+    )
+    const plain = buildProtocolSurface({
+      routes: [route('GET', '/trpc/health.ping'), route('POST', 'trpc:team.invite')],
+    })
+    assert.equal(
+      plain.trpcProcedures.find(t => t.procedure === 'team.invite')?.path,
+      '/trpc/team.invite',
+    )
   })
 
   it('projects repo-extracted procedures onto the live tRPC mount exactly like the --no-llm sweep (non-zero)', () => {

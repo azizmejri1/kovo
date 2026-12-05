@@ -18,10 +18,10 @@
  */
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { PersonaAuthManager } from '../src/server/boundary/auth/persona-auth.ts'
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
@@ -42,7 +42,10 @@ import {
   WireTemplateCatalog,
   type MatrixSweepTransport,
 } from '../src/server/engine/index.ts'
-import { runOption7MatrixSweepPipeline } from '../src/server/engine/matrix-sweep-confirm.ts'
+import { enrichMatrixSweepRoutes, runOption7MatrixSweepPipeline } from '../src/server/engine/matrix-sweep-confirm.ts'
+import { buildAppKnowledgeIndex } from '../src/server/engine/app-knowledge-index.ts'
+import { analyzeRepoAuthXRay } from '../src/server/engine/auth-xray.ts'
+import type { IntraTenantRolePremise } from '../src/server/kernel/index.ts'
 import { confirmOrgDeleteTarget, type SweepRecordedExchange } from '../src/server/engine/matrix-sweep-confirm-helpers.ts'
 import { buildNextActionHeaders } from '../src/server/engine/matrix-sweep-protocol-slots.ts'
 import { runCoordinatorMatrixSweep, type MatrixSweepStageHost } from '../src/server/engine/option7-matrix-sweep-stage.ts'
@@ -1078,9 +1081,150 @@ test('matrix sweep lane meters its OWN requests: concurrent swarm spend never st
   assert.equal(clean.summary?.confirmed, 0)
   assert.equal(typeof clean.summary?.rejectedReasons, 'object', 'reject codes are reported, never raw bodies')
 
-  // The share still bounds the lane's own spend: 4_990 already spent at lane start leaves 10 lane requests.
+  // The share still bounds the SWEEP: 4_990 already spent at lane start leaves 10 sweep requests ...
   const capped = await runSweepLane(t, 'vulnerable', () => 4_990)
   assert.equal(capped.summary?.prepassCeilingTripped, true)
-  assert.ok(Number(capped.summary?.laneRequests) <= 11, `lane overspent: ${String(capped.summary?.laneRequests)}`)
   assert.ok(capped.events.some(e => e.kind === 'run.prepass_request_ceiling'))
+  assert.ok(Number(capped.summary?.laneRequests) < Number(vuln.summary?.laneRequests), 'ceiling cut the sweep short')
+  // ... but confirmation runs under the host stop only, so nothing it was handed vanishes with confirmAttempted: 0.
+  const cappedFound = Number(capped.summary?.anomaliesFound)
+  assert.ok(cappedFound > 0, 'the capped sweep still found anomalies before the ceiling')
+  assert.ok(Number(capped.summary?.confirmAttempted) >= cappedFound, 'every found anomaly reaches the kernel or a reject code')
+  assert.ok(capped.out.confirm.confirmed.length >= 1, 'prepass ceiling never starves confirmation of found anomalies')
+})
+
+// Code-first tRPC app mounted at `/api/trpc` (hono adapter `endpoint` literal); no live tRPC traffic observed yet.
+const MOUNTED_TRPC_REPO: Readonly<Record<string, string>> = {
+  'package.json': JSON.stringify({ name: 'mono', private: true, workspaces: ['packages/*', 'apps/*'] }),
+  'packages/trpc/package.json': JSON.stringify({ name: '@x/trpc', dependencies: { '@trpc/server': '11.0.0' } }),
+  'packages/trpc/server/trpc.ts': [
+    "import { initTRPC } from '@trpc/server'",
+    'const t = initTRPC.create()',
+    'export const router = t.router',
+    'export const authenticatedProcedure = t.procedure',
+  ].join('\n'),
+  'packages/trpc/server/router.ts': [
+    "import { router, authenticatedProcedure } from './trpc'",
+    'export const appRouter = router({',
+    '  billing: router({ listInvoices: authenticatedProcedure.query(() => []) }),',
+    '})',
+  ].join('\n'),
+  'apps/web/package.json': JSON.stringify({ name: 'web', dependencies: { hono: '4.0.0', '@trpc/server': '11.0.0' } }),
+  'apps/web/server/router.ts': [
+    "import { Hono } from 'hono'",
+    "import { trpcServer } from '@hono/trpc-server'",
+    "import { appRouter } from '@x/trpc/server/router'",
+    'const app = new Hono()',
+    "app.get('/api/health', c => c.json({ ok: true }))",
+    "app.use('/api/trpc/*', trpcServer({ endpoint: '/api/trpc', router: appRouter }))",
+    'export default app',
+  ].join('\n'),
+}
+
+function writeRepo(t: { after: (fn: () => void) => void }, files: Readonly<Record<string, string>>): string {
+  const root = mkdtempSync(join(tmpdir(), 'kovo-mxs-trpc-mount-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  for (const [rel, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, rel)), { recursive: true })
+    writeFileSync(join(root, rel), text)
+  }
+  return root
+}
+
+/** Privileged tRPC list read: owner-only on the clean twin; the vulnerable twin also serves same-tenant members. */
+async function startPrivilegedReadTwin(t: { after: (fn: () => Promise<void>) => void }, mode: 'vulnerable' | 'clean'): Promise<string> {
+  const actors: Record<string, Actor> = {
+    [TOKENS.org_a_owner!]: { id: 'org_a_owner', tenant: 'org-a', role: 'owner' },
+    [TOKENS.org_a_member!]: { id: 'org_a_member', tenant: 'org-a', role: 'member' },
+    [TOKENS.org_b_owner!]: { id: 'org_b_owner', tenant: 'org-b', role: 'owner' },
+  }
+  const server = createServer((req, res) => {
+    const pathOnly = (req.url ?? '/').split('?')[0] ?? '/'
+    const auth = req.headers.authorization
+    const actor = typeof auth === 'string' && auth.startsWith('Bearer ') ? (actors[auth.slice(7).trim()] ?? null) : null
+    if (pathOnly !== '/api/trpc/billing.listInvoices' || (req.method ?? 'GET') !== 'GET') return sendJson(res, 404, { error: 'not_found' })
+    if (!actor) return sendJson(res, 401, { error: { json: { message: 'UNAUTHORIZED', code: -32001 } } })
+    if (mode === 'clean' && actor.role !== 'owner') return sendJson(res, 403, { error: { json: { message: 'FORBIDDEN', code: -32003 } } })
+    const invoices = [1, 2].map(n => ({ id: `inv_${actor.tenant}_${n}`, amountCents: 1200 * n, tenant: actor.tenant, status: 'open' }))
+    return sendJson(res, 200, { result: { data: { json: invoices } } })
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(async () => { server.closeAllConnections(); await new Promise<void>(r => server.close(() => r())) })
+  return `http://127.0.0.1:${(server.address() as { port: number }).port}`
+}
+
+/** Loopback transport that records every request shape (method, path, whether a body was attached). */
+function recordingTransport(): { transport: MatrixSweepTransport; sent: Array<{ method: string; path: string; hasBody: boolean }> } {
+  const inner = makeLoopbackTransport(), sent: Array<{ method: string; path: string; hasBody: boolean }> = []
+  const transport: MatrixSweepTransport = req => {
+    sent.push({ method: req.method.toUpperCase(), path: req.path, hasBody: req.body !== undefined })
+    return inner(req)
+  }
+  return { sent, transport }
+}
+
+const LIST_INVOICES_PREMISE: IntraTenantRolePremise = {
+  kind: 'whitebox_guard', hostVerified: true, operationKey: 'GET /api/trpc/billing.listInvoices',
+  file: 'packages/trpc/server/router.ts', line: 3, symbol: 'billing.listInvoices', guardPattern: "requireRole(ctx, 'owner')",
+  requiredRole: 'owner', scope: 'target',
+}
+
+test('code-first /api/trpc mount: sweep + Turn-1 briefing use /api/trpc/<proc>; privileged GET read confirms bodyless via kernel (0 clean-twin FP)', async t => {
+  const repoDir = writeRepo(t, MOUNTED_TRPC_REPO)
+  const vulnOrigin = await startPrivilegedReadTwin(t, 'vulnerable')
+  const health = (origin: string): GridRoute => ({
+    routeKey: `${origin} GET /api/health`, origin, method: 'GET', pathTemplate: '/api/health',
+    authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true,
+  })
+
+  // 1. Shared enrichment + AppKnowledgeIndex both resolve the repo's `/api/trpc` mount (never the bare `/trpc` default).
+  const enriched = enrichMatrixSweepRoutes({ baseRoutes: [health(vulnOrigin)], primaryOrigin: vulnOrigin, repoDir })
+  assert.ok(enriched.some(r => r.pathTemplate === '/api/trpc/billing.listInvoices'), 'sweep routes use the resolved /api/trpc mount')
+  assert.equal(enriched.some(r => r.pathTemplate.startsWith('/trpc/')), false, 'no bare /trpc/<proc> 404 routes')
+  const index = buildAppKnowledgeIndex({ routes: [health(vulnOrigin)], authXRay: analyzeRepoAuthXRay(repoDir) })
+  assert.deepEqual(index.surface.trpcProcedures.map(p => `${p.kind} ${p.procedure} ${p.path}`), ['query billing.listInvoices /api/trpc/billing.listInvoices'])
+
+  // 2. Vulnerable twin: the sweep's privileged-read anomaly confirms through intra_tenant_rbac_bfla with no GET body.
+  const vuln = recordingTransport()
+  const out = await runOption7MatrixSweepPipeline({
+    allowedOrigins: [vulnOrigin], routes: [health(vulnOrigin)], principals: PRINCIPALS, transport: vuln.transport, repoDir,
+    hostRolePremises: [LIST_INVOICES_PREMISE],
+  })
+  const readAnomalies = (out.result.anomalies ?? [])
+    .filter(a => a.slot.kind === 'intra_tenant_role_premise' && a.method.toUpperCase() === 'GET')
+  assert.ok(readAnomalies.length >= 1, 'sweep flags the member privileged read')
+  const rbac = out.confirm.confirmed.filter(c => c.oracleId === 'intra_tenant_rbac_bfla')
+  assert.equal(rbac.length, 1, `privileged read must confirm; reasons ${JSON.stringify(out.confirm.rejectedReasons)}`)
+  assert.equal(rbac[0]!.method, 'GET')
+  assert.ok(rbac[0]!.path.startsWith('/api/trpc/billing.listInvoices'))
+  assert.equal(vuln.sent.filter(s => (s.method === 'GET' || s.method === 'HEAD') && s.hasBody).length, 0, 'never a body on GET/HEAD')
+  assert.equal(vuln.sent.filter(s => s.path.startsWith('/trpc/')).length, 0, 'no requests to the unmounted /trpc prefix')
+
+  // 3. Without a host-verified premise the read is rejected explicitly (attempted, reason recorded), never silently dropped.
+  const noPremise = await runOption7MatrixSweepPipeline({
+    allowedOrigins: [vulnOrigin], routes: [health(vulnOrigin)], principals: PRINCIPALS, transport: makeLoopbackTransport(), repoDir,
+  })
+  assert.equal(noPremise.confirm.confirmed.filter(c => c.oracleId === 'intra_tenant_rbac_bfla').length, 0)
+  assert.ok(noPremise.confirm.rejectedReasons.includes('intra_read:no_role_premise'))
+  assert.ok(noPremise.confirm.attempted >= (noPremise.result.anomalies?.length ?? 0), 'every anomaly is attempted or carries a reject code')
+
+  // 4. Clean twin: no member anomaly from the sweep, and the vulnerable twin's anomalies replayed against it reject (0 FP).
+  const cleanOrigin = await startPrivilegedReadTwin(t, 'clean')
+  const clean = await runOption7MatrixSweepPipeline({
+    allowedOrigins: [cleanOrigin], routes: [health(cleanOrigin)], principals: PRINCIPALS, transport: makeLoopbackTransport(), repoDir,
+    hostRolePremises: [LIST_INVOICES_PREMISE],
+  })
+  assert.equal(clean.confirm.confirmed.length, 0, 'clean twin: 0 confirmed')
+  const replay = recordingTransport()
+  const replayed = await confirmMatrixSweepAnomalies({
+    transport: replay.transport, principals: PRINCIPALS, allowedOrigins: [cleanOrigin], routes: [health(cleanOrigin)],
+    // A stray body on a GET anomaly (the pre-fix RBAC path attached one) must never reach the wire.
+    anomalies: readAnomalies.map(a => ({ ...a, origin: cleanOrigin, body: JSON.stringify({ role: 'owner' }) })),
+    hostRolePremises: [LIST_INVOICES_PREMISE],
+  })
+  assert.equal(replayed.confirmed.length, 0, 'clean twin rejects the privileged read (0 FP)')
+  const kernelRejects = replayed.rejectedReasons.filter(r => r.startsWith('intra_tenant_rbac_bfla:'))
+  assert.ok(replayed.attempted >= 1 && kernelRejects.length >= 1, JSON.stringify(replayed.rejectedReasons))
+  assert.equal(replay.sent.filter(s => s.method === 'GET' && s.hasBody).length, 0)
 })

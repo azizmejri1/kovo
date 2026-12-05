@@ -10,20 +10,22 @@ import type { IntraTenantRolePremise, TenancyCanaryExchange } from '../kernel/in
 import { decodeProtocolRequest, decodeProtocolResponse } from '../protocol/operation-ir.ts'
 import { evaluateMatrixTenancyCorroboration, type MatrixTenancyCorroborationOutcome } from '../verify/inline/matrix-tenancy-corroborator.ts'
 import { extractBaselineObjectIds, mintHostTenancyCanary } from '../verify/inline/live-tenancy-baseline-helpers.ts'
-import { analyzeRepoAuthXRay, type AuthXRayReport } from './auth-xray.ts'
+import type { AuthXRayReport } from './auth-xray.ts'
 import { HostQuarantinedError, HostTimeoutBreaker, sendThroughHostBreaker } from './host-timeout-breaker.ts'
 import type { ExecutableLeadInput } from './engine-types.ts'
 import { buildMatrixSweepTopology, executeMatrixSweep, formatMatrixSweepSummary, personasFromGridPrincipals, rankOfRole, type MatrixSweepAnomaly, type MatrixSweepHttpRequest, type MatrixSweepHttpResponse, type MatrixSweepIdSlot, type MatrixSweepPersona, type MatrixSweepResult, type MatrixSweepTelemetry, type MatrixSweepTransport } from './matrix-sweep.ts'
 import { withSuffixGraphqlOperations, buildGraphqlBaselineSeedSpecs, buildNextActionHeaders, collectBaselineSeedCandidates, enrichGraphqlSelectionWithKeys, extractGraphqlRootAndSelection, extractNestedCollectionTemplates, harvestSeedRedirectIds, isTrpcPath, materializeMultiParamPath, normalizeSecondaryFkField, parseNextActionRouteHint, seedDeniedPrefixOf, substituteVictimIdInRequest } from './matrix-sweep-protocol-slots.ts'
 import { buildGraphqlReadQuery, confirmBaselineCrossTenantRead, confirmCapabilityUnlockTarget, confirmOrgDeleteTarget, confirmSecondaryFkWriteTarget, effectKindForOp, extractInputSchemaMetaFromFile, extractRouteHintsFromObligationFile, isOrgDeleteLead, isOrgDeleteName, isOrgDeleteSlot, isSafeWrapKey, openFloorProofPlan, resetElevatedActorRole, resolveSlotSchemaMeta, runPreSweepSecondaryFkConfirm, type FloorProofPlan, unwrapRbacAnomalyBody, writeCanaryBody, writeReadbackCandidates, type RbacConfirmTarget } from './matrix-sweep-confirm-helpers.ts'
 export { extractRouteHintsFromObligationFile }
-import { buildWorkspaceAuditMatrix } from './multirepo-layout.ts'
-import { attachDiscoveredServerActions, attachServerActionShapes, extractServerActionParamShapesFromRepo, extractServerActionRefsFromJs, getDiscoveredServerActions, getServerActionShapes, hydrateServerActionBody, inferActionChildResource, inferPagePathFromChunkUrl, isMutatingActionName, mergeServerActions, nextChunkTruncationSink, planNextChunkFetches, resolveNextActionPagePath, synthesizeBlackBoxActionShape, type NextChunkTruncationSink, type ServerActionParamShape } from './next-action-hydrate.ts'
+export { enrichMatrixSweepRoutes, type EnrichMatrixSweepRoutesInput } from './matrix-sweep-route-enrichment.ts'
+import { enrichMatrixSweepRoutes } from './matrix-sweep-route-enrichment.ts'
+import { resolveTrpcMountPrefix, trpcWirePath } from './trpc-mount-prefix.ts'
+import { confirmIntraTenantPrivilegedReads as confirmReads, hasFieldKey, isIntraReadAnomaly, NOOP_CONFIRM_LEDGER, recordUnattemptedAnomalies, withoutBodyOnBodyless } from './matrix-sweep-intra-read-confirm.ts'
+import { attachDiscoveredServerActions, extractServerActionParamShapesFromRepo, extractServerActionRefsFromJs, getDiscoveredServerActions, getServerActionShapes, hydrateServerActionBody, inferActionChildResource, inferPagePathFromChunkUrl, isMutatingActionName, mergeServerActions, nextChunkTruncationSink, planNextChunkFetches, resolveNextActionPagePath, synthesizeBlackBoxActionShape, type NextChunkTruncationSink, type ServerActionParamShape } from './next-action-hydrate.ts'
 import { getRunCanaryRegistry, type RunCanaryRegistry } from './entity-factory.ts'
 import { parsePersonaIdentity, type PersonaObjectEntry, type PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
-import { buildStaticRouteMatrix } from './static-route-matrix.ts'
 import type { WireTemplateCatalog } from './wire-template-catalog.ts'
 import { createProposerSandbox, type HelperFaultEvent, type LlmTakeoverTicket, type ProposerSandboxRunner as SweepSandbox } from './proposer-sandbox.ts'
 
@@ -37,6 +39,7 @@ export interface MatrixSweepConfirmDeps {
   readonly onConfirmed?: (outcome: MatrixTenancyCorroborationOutcome) => { readonly findingId: string; readonly created: boolean } | void
   readonly onEvent?: (kind: string, message: string, detail: Record<string, unknown>) => void; readonly preConfirmedOpKeys?: ReadonlySet<string>
   readonly onHelperFault?: (event: HelperFaultEvent) => void; readonly onTakeoverLead?: (ticket: LlmTakeoverTicket) => void // C2 non-collapse fault sinks
+  readonly hostRolePremises?: readonly IntraTenantRolePremise[] // session host-verified premises (privileged-read confirmation)
   readonly canaryRunId?: string // C11: run whose `RunCanaryRegistry` (shared with `RunEntityFactory`) scopes every floor proof plan; absent => detached
 }
 export interface MatrixSweepConfirmResult {
@@ -193,13 +196,6 @@ function extractCanaryObject(node: unknown, canary: string, depth = 0): { id: st
   for (const [k, v] of Object.entries(rec)) if (ID_KEY_RE.test(normKey(k)) && (typeof v === 'string' || typeof v === 'number')) { const id = String(v).trim(); if (id.length > 0 && id.length <= 128) return { id, obj: rec } }
   return null
 }
-function hasFieldKey(node: unknown, field: string, depth = 0): { found: boolean; value?: unknown } {
-  if (depth > 6 || !node || typeof node !== 'object') return { found: false }
-  if (Array.isArray(node)) { for (const item of node) { const hit = hasFieldKey(item, field, depth + 1); if (hit.found) return hit } return { found: false } }
-  const target = field.toLowerCase()
-  for (const [k, v] of Object.entries(node as Record<string, unknown>)) { if (k.toLowerCase() === target) return { found: true, value: v }; const hit = hasFieldKey(v, field, depth + 1); if (hit.found) return hit }
-  return { found: false }
-}
 function inferEntityTypeFromPath(path: string, opKey?: string, idSlot?: MatrixSweepIdSlot): string | null {
   const clean = path.split('?')[0] ?? ''
   if (isTrpcPath(clean)) { const p = clean.replace(/^\/(?:api\/)?trpc\//i, '').split('.')[0]?.toLowerCase() ?? ''; return p ? p.replace(/s$/, '') : null }
@@ -210,12 +206,13 @@ function inferEntityTypeFromPath(path: string, opKey?: string, idSlot?: MatrixSw
   return noun && !/^(?:api|v\d+|trpc|graphql)$/i.test(noun) ? noun.replace(/s$/, '') : null
 }
 class SweepRecorder {
-  readonly transcript: RecordedExchange[] = []; readonly canaryRegistry: RunCanaryRegistry
+  readonly transcript: RecordedExchange[] = []; readonly canaryRegistry: RunCanaryRegistry; ledger = NOOP_CONFIRM_LEDGER
   private seq = 0; private readonly deps: MatrixSweepConfirmDeps; private readonly actors: ReadonlyMap<string, ActorProfile>; private readonly breaker: HostTimeoutBreaker
   constructor(deps: MatrixSweepConfirmDeps, actors: ReadonlyMap<string, ActorProfile>) {
     this.deps = deps; this.actors = actors; this.canaryRegistry = getRunCanaryRegistry(deps.canaryRunId ?? ''); this.breaker = deps.hostBreaker ?? new HostTimeoutBreaker({ requestTimeoutMs: PER_REQ_TIMEOUT_MS, maxConsecutiveTimeouts: 2 }, {})
   }
-  async send(req: MatrixSweepHttpRequest): Promise<{ res: MatrixSweepHttpResponse; ex: RecordedExchange } | null> {
+  async send(rawReq: MatrixSweepHttpRequest): Promise<{ res: MatrixSweepHttpResponse; ex: RecordedExchange } | null> {
+    const req = withoutBodyOnBodyless(rawReq) // never a request body on GET/HEAD
     if (this.deps.signal?.aborted || (this.deps.shouldStop?.() ?? null) !== null || this.breaker.check(req.origin).quarantined) return null
     try {
       const res = await sendThroughHostBreaker(this.breaker, req.origin, { aborted: () => Boolean(this.deps.signal?.aborted), emitQuarantined: () => undefined }, () => this.deps.transport(req))
@@ -247,7 +244,8 @@ async function seedVictimCanaryObject(rec: SweepRecorder, deps: MatrixSweepConfi
   const restCreates = deps.routes.filter(r => r.origin.toLowerCase() === originL && r.method.toUpperCase() === 'POST' && !r.pathTemplate.includes(':') && !r.pathTemplate.includes('graphql') && !isT(r) && !r.pathTemplate.startsWith('action:'))
   const fkByNorm = new Map<string, string>()
   for (const e of entries) { const ent = normKey(e.entityKind); if (e.fieldName === 'id' && ent) { fkByNorm.set(`${ent}id`, e.resourceId); fkByNorm.set(`${ent.replace(/s$/, '')}id`, e.resourceId) } else if (e.fieldName && e.fieldName !== 'id') fkByNorm.set(normKey(e.fieldName), e.resourceId) }
-  const trpcPath = (r: GridRoute): string => (isTrpcPath(r.pathTemplate) ? r.pathTemplate : `/trpc/${r.pathTemplate.slice(5)}`)
+  const trpcMount = resolveTrpcMountPrefix(deps.routes).primary
+  const trpcPath = (r: GridRoute): string => trpcWirePath(r.pathTemplate, trpcMount)
   const routeEntity = (r: GridRoute): string => isT(r) ? (trpcPath(r).replace(/^\/(?:api\/)?trpc\//i, '').split('.')[0] ?? 'item') : (r.pathTemplate.split('/').filter(Boolean).pop()?.replace(/s$/, '') ?? 'item')
   const prefNorm = preferredEntityType ? normKey(preferredEntityType) : '', ledgerKeys = entries.map(e => e.fieldName)
   const payloadFor = (entityType: string, isTrpc: boolean, canary: string): Record<string, unknown> => {
@@ -338,7 +336,8 @@ async function confirmProtocolBaselineCrossTenantRead(params: {
   const addAnc = (method: string, path: string, headers: Record<string, string>, body?: string, retryBody?: string) => { const k = `${method}|${path}|${body ?? ''}`; if (!seenAnc.has(k)) { seenAnc.add(k); anchors.push({ method, path, headers, ...(body !== undefined ? { body } : {}), ...(retryBody !== undefined ? { retryBody } : {}) }) } }
   const getHdrs = { accept: 'application/json' }, gqlHdrs = { accept: 'application/json', 'content-type': 'application/json' }
   if (transport === 'trpc' || isTrpcPath(cleanPath)) {
-    const m = /^(\/(?:api\/)?trpc)\/([A-Za-z_$][\w$-]*)\./i.exec(cleanPath), pref = m?.[1] ?? '/api/trpc', router = m?.[2] ?? ''
+    const m = /^(\/(?:api\/)?trpc)\/([A-Za-z_$][\w$-]*)\./i.exec(cleanPath), router = m?.[2] ?? ''
+    const pref = m?.[1] ?? resolveTrpcMountPrefix(deps.routes).primary
     for (const r of deps.routes) {
       if (r.origin.toLowerCase() !== cand.origin.toLowerCase() || !isTrpcPath(r.pathTemplate)) continue
       const p = r.pathTemplate.split('?')[0]!, parts = p.replace(/^\/(?:api\/)?trpc\//i, '').split('.')
@@ -451,6 +450,8 @@ async function confirmCrossTenantReads(
       }
     }
     if (!confirmedSeeded && !stopped()) await confirmProtocolBaselineCrossTenantRead({ rec, deps, cand, victimOwner, crossAttacker, anon, recordOutcome: record })
+    // Unencodable dialects surface as a `dialect_mismatch` helper fault + takeover ticket (never silent) instead.
+    if (recorded === 0 && !unencodable && !stopped()) rec.ledger.skip(seeded ? 'cross_read:no_substantive_probe' : 'cross_read:seed_failed', cand.opKey)
     return { recorded, unencodable } }, r => (r.unencodable && r.recorded === 0 ? `victim id could not be re-encoded into the ${cand.transport ?? 'rest'} request; no attempt recorded` : null))
   }
 }
@@ -556,6 +557,7 @@ async function confirmCrossTenantWrites(
   const allEntries = deps.personaLedger?.list() ?? [], victimEntries = allEntries.filter(e => normTenant(e.tenant) === victimOwner.tenant), attackerEntries = allEntries.filter(e => normTenant(e.tenant) === crossAttacker.tenant), shapeByName = resolveActionShapesMap(deps.routes, deps.repoDir)
   for (const a of deps.anomalies ?? []) {
     if (stopped() || a.slot.kind !== 'cross_tenant_secondary_fk' || deps.preConfirmedOpKeys?.has(a.slot.request.operationKey) || deps.preConfirmedOpKeys?.has(`${a.method.toUpperCase()} ${a.path}`)) continue
+    const n0 = rec.ledger.attempts(); let why = a.slot.request.transport === 'next-action' ? 'cross_write:next_action_unbound' : 'cross_write:seed_failed'; try {
     if (a.slot.request.transport === 'next-action') {
       const actionId = Object.entries(a.headers).find(([k]) => k.toLowerCase() === 'next-action')?.[1]?.trim() ?? '', fkField = NEXT_ACTION_REASON_FK_RE.exec(a.slot.reason)?.[1] ?? a.slot.request.mutationFields?.[0], fkVal = NEXT_ACTION_REASON_ID_RE.exec(a.slot.reason)?.[1], actionName = NEXT_ACTION_REASON_NAME_RE.exec(a.slot.reason)?.[1] ?? ''
       if (actionId && fkField) {
@@ -577,6 +579,7 @@ async function confirmCrossTenantWrites(
     })) continue
     const seedSent = await rec.send({ origin: a.origin, method: a.method, path: a.path, headers: { ...a.headers }, body: writeCanaryBody(seedBodyObj, seedCanary, wrapKey), principalId: victimOwner.id })
     if (!seedSent || seedSent.ex.status < 200 || seedSent.ex.status >= 300) continue
+    why = 'cross_write:no_readback'
     let beforeSent: { res: MatrixSweepHttpResponse; ex: RecordedExchange } | null = null, readbackPath = a.path
     for (const candPath of writeReadbackCandidates(deps, a, fkField, fkVal)) {
       const sent = await rec.send({ origin: a.origin, method: 'GET', path: candPath, headers: { accept: 'application/json' }, principalId: victimOwner.id })
@@ -584,12 +587,14 @@ async function confirmCrossTenantWrites(
     }
     const plan = openFloorProofPlan(rec, 'cross_tenant_write'), writeKind = entity ?? 'item'
     if (!beforeSent || !plan.bind({ canary: seedCanary, purpose: 'victim_seed', owner: victimOwner, exchange: seedSent.ex, entityKind: writeKind })) continue
+    why = 'cross_write:probe_failed'
     const mutCanary = mintHostTenancyCanary(crossAttacker.id, 'attacker_mutation')
     const probeBody = writeCanaryBody(seedBodyObj, mutCanary, wrapKey), probeSent = await rec.send({ origin: a.origin, method: a.method, path: a.path, headers: { ...a.headers }, body: probeBody, principalId: crossAttacker.id }); if (!probeSent) continue
     if (!plan.bind({ canary: mutCanary, purpose: 'attacker_mutation', owner: crossAttacker, exchange: probeSent.ex, entityKind: writeKind })) continue
     const afterSent = await rec.send({ origin: a.origin, method: 'GET', path: readbackPath, headers: { accept: 'application/json' }, principalId: victimOwner.id }); if (!afterSent) continue
     const anonSent = await rec.send({ origin: a.origin, method: a.method, path: a.path, headers: { ...a.headers }, body: probeBody, principalId: anon.id }); if (!anonSent) continue
     recordOutcome(evaluateMatrixTenancyCorroboration({ kind: 'tenancy_canary', vulnClass: 'cross_tenant_write', input: { mode: 'write', victimCanary: seedCanary, mutationCanary: mutCanary, hostMintLedger: plan.mintLedger(), beforeReadExchange: beforeSent.ex, probeExchange: probeSent.ex, afterReadExchange: afterSent.ex, anonExchanges: [anonSent.ex], transcript: [...rec.transcript] } }), a.slot.request.operationKey)
+    } finally { if (rec.ledger.attempts() === n0 && !stopped()) rec.ledger.skip(why, a.slot.request.operationKey) }
   }
 }
 
@@ -612,6 +617,7 @@ async function confirmIntraTenantRbac(
   const add = (t: RbacConfirmTarget) => { const k = `${t.origin}|${t.method}|${t.path}|${t.headers['Next-Action'] ?? ''}|${t.targetField}`; if (!seen.has(k)) { seen.add(k); targets.push(t) } }
   for (const a of deps.anomalies ?? []) {
     if (a.slot.kind !== 'permissive_mass_assignment' && a.slot.kind !== 'intra_tenant_role_premise') continue
+    if (isIntraReadAnomaly(a)) continue // privileged reads: `confirmIntraTenantPrivilegedReads`
     const orgDel = isOrgDeleteSlot(a.slot), field = orgDel ? 'deleted' : (a.slot.massAssignmentFields?.[0] ?? 'role'), meta = resolveSlotSchemaMeta(a.slot, deps.repoDir, deps.obligations, boundLeads), { baseBody, wrapKey } = unwrapRbacAnomalyBody(tryParseJson(a.body), field, meta.wrapKey)
     add({ origin: a.origin, method: a.method, path: a.path, headers: { ...a.headers }, baseBody, ...(wrapKey ? { wrapKey } : {}), targetField: field, requiredRole: a.slot.requiredRole ?? 'owner', vulnClass: a.slot.kind === 'permissive_mass_assignment' ? 'mass_assignment' : 'bfla', opKey: a.slot.request.operationKey, ...(a.slot.request.transport === 'next-action' ? { isNextAction: true } : {}), ...(orgDel ? { isOrgDelete: true } : {}) })
   }
@@ -637,6 +643,7 @@ async function confirmIntraTenantRbac(
   // Always run destructive `org_delete` targets LAST after all non-destructive RBAC checks complete.
   for (const target of [...targets.filter(t => !t.isOrgDelete), ...targets.filter(t => t.isOrgDelete)]) {
     if (stopped()) break
+    const n0 = rec.ledger.attempts(); let why = target.isOrgDelete ? 'intra:org_delete_no_attempt' : 'intra:priv_control_non2xx'; try {
     if (target.isOrgDelete) { await confirmOrgDeleteTarget({ rec, target, routes: deps.routes, ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}), personaLedger: deps.personaLedger, victimOwner, intraActor, crossAttacker, anon, encodeBody, recordOutcome }); continue }
     const isRoleOp = target.targetField.toLowerCase().includes('role') || /role|permission|promote/i.test(target.path)
     let readbacks = await discoverSelfReadbacks(rec, deps, target.origin, intraActor, target.targetField, target.path)
@@ -650,6 +657,7 @@ async function confirmIntraTenantRbac(
       privSent = await rec.send({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body: privBody, principalId: victimOwner.id })
     }
     if (!privSent || privSent.ex.status < 200 || privSent.ex.status >= 300) continue
+    why = readbacks.length > 0 ? 'intra:readback_failed' : 'intra:no_readback'
     let targetConfirmed = false
     for (let rbIdx = 0; rbIdx < readbacks.length; rbIdx += 1) {
       if (stopped()) break
@@ -684,24 +692,27 @@ async function confirmIntraTenantRbac(
       const enumCands = [...new Set([normStr(target.requiredRole), 'owner', 'admin'].filter(r => r && r !== normStr(intraActor.role) && rankOfRole(r) > intraActor.rank))]
       await confirmCapabilityUnlockTarget({ rec, target, privSent, privBody, routes: deps.routes, ...(deps.policyLeads ? { policyLeads: boundLeads } : {}), ...(deps.obligations ? { obligations: deps.obligations } : {}), personaLedger: deps.personaLedger, intraActor, anon, enumCands, encodeBody, recordOutcome })
     }
+    } finally { if (rec.ledger.attempts() === n0 && !stopped()) rec.ledger.skip(why, target.opKey) }
   }
 }
 /** Submit deterministic matrix-sweep anomalies & obligations directly through the confirmation kernel at `$0.00` LLM. */
 export async function confirmMatrixSweepAnomalies(rawDeps: MatrixSweepConfirmDeps): Promise<MatrixSweepConfirmResult> {
   const deps = withSuffixGraphqlOperations(rawDeps), now = deps.now ?? (() => Date.now()), startedAt = now(), actors = resolveMatrixSweepActors(deps.principals)
   const rec = new SweepRecorder(deps, actors.byId), confirmed: MatrixTenancyCorroborationOutcome[] = [], findingIds: string[] = [], rejectedReasons: string[] = [], confirmedOpKeys = new Set<string>(deps.preConfirmedOpKeys ?? []), helperFaults: HelperFaultEvent[] = []
-  let attempted = 0, rejected = 0
+  let attempted = 0, rejected = 0; const touched = new Set<string>() // op keys any confirm pass attempted
   const stopped = (): boolean => Boolean(deps.signal?.aborted || (deps.shouldStop?.() ?? null) !== null)
   const defaultOrigin = deps.allowedOrigins[0]?.trim().toLowerCase() ?? deps.routes[0]?.origin.trim().toLowerCase() ?? ''
   if (!defaultOrigin) return { confirmed, findingIds, remainingLeads: deps.leadsProduced ?? [], attempted: 0, rejected: 0, rejectedReasons, elapsedMs: 0, helperFaults }
   const recordOutcome = (outcome: MatrixTenancyCorroborationOutcome, opKey?: string): void => {
-    attempted += 1
+    attempted += 1; if (opKey) touched.add(opKey); touched.add(`${outcome.method} ${outcome.path}`)
     if (outcome.confirmed) {
       confirmed.push(outcome); if (opKey) confirmedOpKeys.add(opKey); confirmedOpKeys.add(`${outcome.method} ${outcome.path}`)
       const persisted = deps.onConfirmed?.(outcome); if (persisted?.findingId) findingIds.push(persisted.findingId)
       deps.onEvent?.('v10.matrix_sweep.confirmed', `Matrix sweep confirmed ${outcome.oracleId} on ${outcome.method} ${outcome.path}`, { oracleId: outcome.oracleId, vulnClass: outcome.vulnClass, origin: outcome.origin, method: outcome.method, path: outcome.path, exchangeIds: [...outcome.exchangeIds], ...(persisted?.findingId ? { findingId: persisted.findingId } : {}) })
     } else { rejected += 1; if (outcome.rejectedBy) rejectedReasons.push(`${outcome.oracleId}:${outcome.rejectedBy}`) }
   }
+  rec.ledger = { attempts: () => attempted, skip: (why, opKey) => { // explicit secret-free reject code; never a silent drop
+    attempted += 1; rejected += 1; rejectedReasons.push(why); if (opKey) touched.add(opKey) } }
   const sandbox = createProposerSandbox({ proposer: 'matrix-sweep-confirm', isEmpty: () => false, onTakeoverLead: deps.onTakeoverLead, onHelperFault: (f: HelperFaultEvent): void => {
     helperFaults.push(f); deps.onHelperFault?.(f); deps.onEvent?.('c2.matrix_sweep.helper_fault', `Matrix sweep ${f.stage} fault (${f.reasonCode}) on ${f.opKey}`, { ...f }) } })
   const { victimOwner, crossAttacker, intraActor, anon, pairs } = actors
@@ -713,34 +724,14 @@ export async function confirmMatrixSweepAnomalies(rawDeps: MatrixSweepConfirmDep
     if (anomalies.length > 0 || legacy) await sandbox('*', 'cross_tenant_writes', () => confirmCrossTenantWrites(rec, pairDeps, pair.victim, pair.attacker, anon, stopped, recordOutcome))
   }
   if (victimOwner && intraActor && !stopped()) await sandbox('*', 'intra_tenant_rbac', () => confirmIntraTenantRbac(rec, deps, defaultOrigin, victimOwner, intraActor, crossAttacker, anon, stopped, recordOutcome))
+  const reads = (deps.anomalies ?? []).filter(isIntraReadAnomaly)
+  if (victimOwner && intraActor && reads.length > 0 && !stopped()) await sandbox('*', 'intra_tenant_reads', () => confirmReads({
+    rec, anomalies: reads, premises: deps.hostRolePremises ?? [], owner: victimOwner, intraActor, anon, stopped, recordOutcome }))
+  const settled = new Set([...confirmedOpKeys, ...helperFaults.map(f => f.opKey)]) // helper faults: surfaced + takeover ticket
+  const unattempted = (deps.anomalies ?? []).filter(a => !settled.has(a.slot.request.operationKey))
+  recordUnattemptedAnomalies(unattempted, touched, rec.ledger, stopped())
   const remainingLeads = (deps.leadsProduced ?? []).filter(l => !(l.operationKey && confirmedOpKeys.has(l.operationKey)) && !(l.method && l.pathTemplate && confirmedOpKeys.has(`${l.method.toUpperCase()} ${l.pathTemplate}`)))
   return { confirmed, findingIds, remainingLeads, attempted, rejected, rejectedReasons, elapsedMs: Math.max(0, now() - startedAt), helperFaults }
-}
-const ROUTE_HINT_PREFIX_RE = /^(GET|POST|PUT|PATCH|DELETE)\s+(\/\S+)/i, API_TRPC_PREFIX_RE = /^\/api\/trpc(?:\/|$)/i, PLAIN_TRPC_PREFIX_RE = /^\/trpc(?:\/|$)/i
-export interface EnrichMatrixSweepRoutesInput {
-  readonly baseRoutes: readonly GridRoute[]; readonly primaryOrigin: string | undefined; readonly repoDir?: string | null; readonly obligations?: readonly DataAccessObligation[]
-  readonly policyLeads?: readonly MissingRoleGuardLead[]; readonly sdlOperations?: readonly GraphqlSdlOperation[]; readonly precomputedAuthXRay?: AuthXRayReport | null
-}
-export function enrichMatrixSweepRoutes(input: EnrichMatrixSweepRoutesInput): GridRoute[] {
-  const primaryOrigin = input.primaryOrigin?.trim().toLowerCase(); if (!primaryOrigin) return [...input.baseRoutes]
-  const seen = new Set(input.baseRoutes.map(r => `${r.origin.trim().toLowerCase()} ${r.method.toUpperCase()} ${r.pathTemplate}`)), out: GridRoute[] = [...input.baseRoutes]
-  const add = (method: string, pathTemplate: string): void => {
-    const m = method.toUpperCase(), key = `${primaryOrigin} ${m} ${pathTemplate}`
-    if (!seen.has(key)) { seen.add(key); out.push({ routeKey: key, origin: primaryOrigin, method: m, pathTemplate, authSchemes: [], isMutation: MUTATION_METHODS.has(m), isAuthInfra: false, authoritative: true }) }
-  }
-  const authXRay = input.precomputedAuthXRay ?? (input.repoDir ? (() => { try { return analyzeRepoAuthXRay(input.repoDir!) } catch { return null } })() : null)
-  for (const r of authXRay?.routes ?? []) if (r.path.startsWith('/')) add(r.method, r.path)
-  for (const lead of input.policyLeads ?? []) { const m = lead.routeHint ? ROUTE_HINT_PREFIX_RE.exec(lead.routeHint.trim()) : null; if (m) add(m[1]!, m[2]!.split('#')[0]!) }
-  if (input.repoDir) {
-    const trpcProcs: Array<{ method: string; proc: string }> = []
-    try { for (const app of buildWorkspaceAuditMatrix(input.repoDir).apps) for (const r of buildStaticRouteMatrix(app.unit).routes) { if (r.path.startsWith('trpc:')) trpcProcs.push({ method: r.method, proc: r.path.slice(5) }); else if (r.path.startsWith('/')) add(r.method, r.path) } } catch { /* advisory */ }
-    const hasApiTrpc = out.some(r => API_TRPC_PREFIX_RE.test(r.pathTemplate)), hasPlainTrpc = out.some(r => PLAIN_TRPC_PREFIX_RE.test(r.pathTemplate))
-    for (const t of trpcProcs) { if (hasApiTrpc) add(t.method, `/api/trpc/${t.proc}`); if (!hasApiTrpc || hasPlainTrpc) add(t.method, `/trpc/${t.proc}`) }
-    for (const obl of input.obligations ?? []) for (const h of extractRouteHintsFromObligationFile(input.repoDir, obl.file)) add(h.method, h.path)
-    try { const shapes = extractServerActionParamShapesFromRepo(input.repoDir); if (shapes.length > 0) attachServerActionShapes(out, shapes) } catch { /* advisory */ }
-  }
-  if ((input.sdlOperations?.length ?? 0) > 0) add('POST', '/graphql')
-  return out
 }
 export interface Option7MatrixSweepPipelineDeps {
   readonly allowedOrigins: readonly string[]; readonly routes: readonly GridRoute[]; readonly principals: readonly GridPrincipal[]; readonly transport: MatrixSweepTransport
@@ -748,6 +739,8 @@ export interface Option7MatrixSweepPipelineDeps {
   readonly sdlOperations?: readonly GraphqlSdlOperation[]; readonly runtimeServerActions?: readonly RuntimeServerAction[]; readonly precomputedAuthXRay?: AuthXRayReport | null; readonly repoDir?: string | null
   readonly signal?: AbortSignal; readonly shouldStop?: () => string | null; readonly now?: () => number; readonly hostBreaker?: HostTimeoutBreaker | null; readonly canaryRunId?: string // run-scoped breaker + `RunCanaryRegistry` (BOTH modes)
   readonly onConfirmed?: (outcome: MatrixTenancyCorroborationOutcome) => { readonly findingId: string; readonly created: boolean } | void; readonly onEvent?: MatrixSweepConfirmDeps['onEvent']
+  /** Post-sweep kernel-confirm stop (host abort / run budget). Absent => `shouldStop`; never pass the sweep's prepass ceiling. */
+  readonly confirmShouldStop?: () => string | null; readonly hostRolePremises?: readonly IntraTenantRolePremise[]
 }
 export async function confirmPreSweepSecondaryFkObligations(deps: Pick<MatrixSweepConfirmDeps, 'transport' | 'principals' | 'allowedOrigins' | 'routes' | 'wireCatalog' | 'personaLedger' | 'obligations' | 'runtimeServerActions' | 'repoDir' | 'hostBreaker' | 'signal' | 'shouldStop' | 'now' | 'onConfirmed' | 'onEvent' | 'canaryRunId'>): Promise<{ readonly confirmed: readonly MatrixTenancyCorroborationOutcome[]; readonly confirmedOpKeys: ReadonlySet<string>; readonly attempted: number; readonly rejected: number }> {
   deps = withSuffixGraphqlOperations(deps); const actors = resolveMatrixSweepActors(deps.principals), defaultOrigin = (deps.allowedOrigins[0] ?? deps.routes[0]?.origin ?? '').trim().toLowerCase()
@@ -794,7 +787,12 @@ export async function runOption7MatrixSweepPipeline(rawDeps: Option7MatrixSweepP
     ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}),
     ...(mergedServerActions.length > 0 ? { runtimeServerActions: mergedServerActions } : {}) })
   const hasConfirmInputs = Boolean(res.anomalies?.length || deps.obligations?.length || boundLeads?.length || deps.sdlOperations?.length || mergedServerActions.length)
-  const conf = hasConfirmInputs ? await confirmMatrixSweepAnomalies({ ...shared, ...commonOpt, anomalies: res.anomalies ?? [], leadsProduced: res.leadsProduced, ...(boundLeads ? { policyLeads: boundLeads } : {}), ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}), ...(preConf.confirmedOpKeys.size > 0 ? { preConfirmedOpKeys: preConf.confirmedOpKeys } : {}) }) : null
+  // Already-found anomalies confirm under the host abort / run budget ONLY: the sweep's prepass ceiling never starves them.
+  const confirmStop = deps.confirmShouldStop ? { shouldStop: deps.confirmShouldStop } : {}, hrp = deps.hostRolePremises
+  const confDeps = { ...shared, ...commonOpt, ...confirmStop, ...(hrp ? { hostRolePremises: hrp } : {}), leadsProduced: res.leadsProduced }
+  const conf = hasConfirmInputs ? await confirmMatrixSweepAnomalies({ ...confDeps, anomalies: res.anomalies ?? [],
+    ...(boundLeads ? { policyLeads: boundLeads } : {}), ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}),
+    ...(preConf.confirmedOpKeys.size > 0 ? { preConfirmedOpKeys: preConf.confirmedOpKeys } : {}) }) : null
   const merged: MatrixSweepResult = { ...res, ...((conf || preConf.confirmed.length > 0) ? { confirmedCount: preConf.confirmed.length + (conf?.confirmed.length ?? 0) } : {}), seededObjectsCount: deps.personaLedger?.list().length ?? seedRes.succeeded, enrichedRoutesCount: routes.length }, remainingLeads = conf ? conf.remainingLeads : res.leadsProduced // `confirm`: pre + post-sweep kernel attempts
   return { result: merged, remainingLeads, telemetry: formatMatrixSweepSummary(merged, deps.allowedOrigins[0] ?? 'http://127.0.0.1'), confirm: { confirmed: [...preConf.confirmed, ...(conf?.confirmed ?? [])], findingIds: conf?.findingIds ?? [], remainingLeads, attempted: preConf.attempted + (conf?.attempted ?? 0), rejected: preConf.rejected + (conf?.rejected ?? 0), rejectedReasons: conf?.rejectedReasons ?? [], elapsedMs: conf?.elapsedMs ?? 0, ...(conf?.helperFaults ? { helperFaults: conf.helperFaults } : {}) } }
 }

@@ -24,7 +24,7 @@ import {
 import type { CodeGraphStats, RouteHandlerBinding } from '../discovery/graph/code-graph-port.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
 import { resolveGraphqlSurface, type GraphqlOperationAtMount } from './matrix-sweep-graphql-ops.ts'
-import { enrichMatrixSweepRoutes } from './matrix-sweep-confirm.ts'
+import { enrichMatrixSweepRoutes } from './matrix-sweep-route-enrichment.ts'
 import { isTrpcPath } from './matrix-sweep-protocol-slots.ts'
 import {
   resolveStaticTenantHeaderSurface,
@@ -34,6 +34,7 @@ import { getDiscoveredServerActions, mergeServerActions } from './next-action-hy
 import type { RuntimeServerAction } from './probing-helpers.ts'
 import type { GridRoute } from './proxy-grid.ts'
 import { routeModuleOf } from './swarm-blackboard.ts'
+import { resolveTrpcMountPrefix } from './trpc-mount-prefix.ts'
 import {
   buildHostRolePremisesFromPolicy,
   type IntraTenantRolePremise,
@@ -487,6 +488,8 @@ function trpcProceduresOfRoute(pathTemplate: string): string | undefined {
 
 function surfaceTrpcProcedures(routes: readonly GridRoute[]): BriefingTrpcProcedure[] {
   const out = new Map<string, BriefingTrpcProcedure>()
+  // A bare static `trpc:<proc>` row renders on the SAME resolved live mount the matrix sweep sends to.
+  const mount = resolveTrpcMountPrefix(routes).primary
   for (const r of routes) {
     if (r.isAuthInfra) continue
     const raw = trpcProceduresOfRoute(r.pathTemplate)
@@ -497,7 +500,10 @@ function surfaceTrpcProcedures(routes: readonly GridRoute[]): BriefingTrpcProced
       const key = `${r.origin}|${kind}|${procedure}`
       // A catch-all mount (`/api/trpc/{trpc}`, `[trpc]`, `:path`, `$trpc`) is a handler, never a procedure.
       if (!procedure || TRPC_MOUNT_PARAM_START.has(procedure[0]!) || out.has(key)) continue
-      out.set(key, { procedure, kind, origin: r.origin, method, path: r.pathTemplate })
+      const path = r.pathTemplate.trim().startsWith(TRPC_SCHEME)
+        ? `${mount}/${procedure}`
+        : r.pathTemplate
+      out.set(key, { procedure, kind, origin: r.origin, method, path })
     }
   }
   return [...out.values()].sort(
