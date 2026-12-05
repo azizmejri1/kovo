@@ -439,12 +439,12 @@ test('R3-H-7: exportRunReceiptBundle emits a shell-safe commandHint for adversar
 // ============================================================================
 
 test('R3-H-7: static guards enforce browser-safe curl-parser.ts and single POSIX quoting path in receipt-export.ts', () => {
-  const curlParserSrc = readFileSync(join(repoRoot, 'src/components/curl-parser.ts'), 'utf8')
+  const curlParserSrc = readFileSync(join(repoRoot, 'src/shared/curl-parser.ts'), 'utf8')
   const receiptExportSrc = readFileSync(join(repoRoot, 'src/server/receipt-export.ts'), 'utf8')
 
   assert.equal(/from\s+['"]node:/.test(curlParserSrc), false, 'curl-parser.ts must have zero node:* imports for browser bundle')
-  assert.match(receiptExportSrc, /import\s*\{[^}]*quotePosixShellArg[^}]*\}\s*from\s*['"]\.\.\/components\/curl-parser\.ts['"]/)
-  assert.match(receiptExportSrc, /import\s*\{[^}]*normalizeCurlHttpMethod[^}]*\}\s*from\s*['"]\.\.\/components\/curl-parser\.ts['"]/)
+  assert.match(receiptExportSrc, /import\s*\{[^}]*quotePosixShellArg[^}]*\}\s*from\s*['"]\.\.\/shared\/curl-parser\.ts['"]/)
+  assert.match(receiptExportSrc, /import\s*\{[^}]*normalizeCurlHttpMethod[^}]*\}\s*from\s*['"]\.\.\/shared\/curl-parser\.ts['"]/)
   assert.equal(/curl -i -X \$\{(?!quotePosixShellArg\()/.test(receiptExportSrc), false, 'receipt-export.ts must never interpolate raw method into curl template')
   assert.equal(/curl -i -X \$\{(?!quotePosixShellArg\()/.test(curlParserSrc), false, 'curl-parser.ts must quote -X method via quotePosixShellArg')
   assert.equal(/ -H ['"]/.test(curlParserSrc), false, 'curl-parser.ts must never hand-quote -H arguments')

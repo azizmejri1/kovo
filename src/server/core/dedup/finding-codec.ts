@@ -21,7 +21,7 @@ import {
   resolvePageOffset,
   safeJsonParse,
   verificationClassForFinding,
-} from '../../storage/store-session.ts'
+} from '../ports/store-primitives.ts'
 
 export const operatorTriageStatuses = [
   'open',

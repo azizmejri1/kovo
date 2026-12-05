@@ -74,11 +74,8 @@ import {
   summarizeReportChainSteps,
   type RunActivity,
 } from '../../run-status.ts'
-import {
-  applyRunStatusCoTransitions,
-  reconcilePersistedCrashRecovery,
-  validateLifecycleTransition,
-} from '../../lifecycle.ts'
+import { validateLifecycleTransition } from '../../core/ports/lifecycle.ts'
+import { applyRunStatusCoTransitions, reconcilePersistedCrashRecovery } from './lifecycle-persistence.ts'
 
 type TerminalParentDisposition = 'satisfies' | 'kills' | 'blocks'
 const ORIGIN_QUARANTINE_SKILL_PREFIX_STORE = 'kovo:origin_quarantined:'

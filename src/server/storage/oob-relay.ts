@@ -20,7 +20,7 @@
  * `canary-broker.ts` behind `startPublicProfile()`.
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { cancelOobDrainForRun } from '../orchestration/assignments/oob-drain.ts'
+import { cancelOobDrainForRun } from '../core/ports/oob-drain.ts'
 import { assertValidRunId } from '../run-context.ts'
 import {
   RUN_SAFETY_BUDGET_HARD_CEILINGS,

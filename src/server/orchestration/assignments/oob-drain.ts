@@ -10,6 +10,9 @@
 import { eq } from 'drizzle-orm'
 import { reports } from '../../storage/schema.ts'
 import type { Assignment, Run, Store } from '../../store.ts'
+import { isDeletedRunRaceError, registerOobDrainRegistry } from '../../core/ports/oob-drain.ts'
+
+export { isDeletedRunRaceError } from '../../core/ports/oob-drain.ts'
 
 /** Bounded grace the report waits for late async OOB callbacks (Fixture #2: 15–30 s). */
 export const DEFAULT_OOB_DRAIN_MS = 45_000
@@ -101,23 +104,8 @@ export function cancelOobDrainForRun(runId: string): void {
   }
 }
 
-/**
- * Identify benign race errors raised when a run is deleted concurrently while async finalization
- * or OOB drain is completing. Genuine unexpected storage failures (e.g. disk I/O, corruption)
- * return `false` so they are never silently swallowed.
- */
-export function isDeletedRunRaceError(error: unknown): boolean {
-  if (!error || typeof error !== 'object') return false
-  const err = error as { message?: unknown; code?: unknown; errstr?: unknown; cause?: unknown }
-  const message = typeof err.message === 'string' ? err.message : ''
-  const errstr = typeof err.errstr === 'string' ? err.errstr : ''
-  const code = typeof err.code === 'string' ? err.code : ''
-  if (/\brun not found\b/i.test(message)) return true
-  if (/FOREIGN KEY constraint failed/i.test(message) || /FOREIGN KEY constraint failed/i.test(errstr)) return true
-  if (code === 'SQLITE_CONSTRAINT_FOREIGNKEY') return true
-  if (err.cause && err.cause !== error) return isDeletedRunRaceError(err.cause)
-  return false
-}
+// Storage (`Store`, `oob-relay.ts`) reaches this registry through the `core` port without importing orchestration.
+registerOobDrainRegistry({ isActive: isOobDrainActive, cancel: cancelOobDrainForRun })
 
 function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.resolve()
