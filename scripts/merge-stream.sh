@@ -1066,13 +1066,15 @@ acquire_merge_lock() {
       rm -rf -- "$MERGE_LOCK_PATH" >/dev/null 2>&1 || true
       continue
     fi
-    if (( $(date +%s) - start >= timeout )); then
-      MERGE_LOCK_WAIT_S=$(( $(date +%s) - start ))
-      return 1
-    fi
+    # Announce BEFORE the timeout check: `date +%s` is whole-second, so a short wait can expire on
+    # the first live-holder observation and must still report that it waited on the lock.
     if (( announced == 0 )); then
       say "== merge-stream: speculative gate PASSED; waiting for merge lock ${MERGE_LOCK_PATH} (held by pid ${pid:-unknown})"
       announced=1
+    fi
+    if (( $(date +%s) - start >= timeout )); then
+      MERGE_LOCK_WAIT_S=$(( $(date +%s) - start ))
+      return 1
     fi
     sleep 0.2
   done

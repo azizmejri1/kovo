@@ -1,8 +1,8 @@
 /**
  * Council 12 Wave 1B — Option 7 coordinator turn economics wired end to end (`option7-c12-runtime.ts`).
  *
- * Fast (<2s), loopback-free: a scripted turn driver replays an identical verify reject and the engine halts the branch at
- * reject #2 (`branch_circuit_tripped`) instead of looping to its turn cap; a budgeted run (deadline set, no operator
+ * Fast (<2s), loopback-free: a scripted turn driver replays an identical verify reject and the engine cools the
+ * `(opKey, claim)` key at reject #2 (`key_cooldown`, a pivot hint — C17: never a branch halt); a budgeted run (deadline set, no operator
  * per-branch cap) ends its branch at the finite workload-scaled `resolveBranchMaxTurns` ceiling instead of `Infinity`;
  * and `CodeMemo` + `WorldEscrow` + `startStartupLanes` run together through the runtime under 2-lane startup.
  */
@@ -11,7 +11,7 @@ import { describe, it } from 'node:test'
 import { Option7C12Runtime, verdictRejectSignal, WORLD_READY_REQUIREMENT } from '../src/server/engine/option7-c12-runtime.ts'
 import { runOption7V9Engine, type InvestigatorAction, type Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
-import { BRANCH_ECONOMY_HARD_CEILINGS, resolveBranchMaxTurns } from '../src/server/run-safety-budgets.ts'
+import { BRANCH_ECONOMY_HARD_CEILINGS, MAX_VERDICT_GATE_TRIP_RECORDS_PER_RUN, resolveBranchMaxTurns } from '../src/server/run-safety-budgets.ts'
 import { withEnv } from './helpers/with-env.ts'
 
 const ORIGIN = 'http://app.c12-economics.test'
@@ -43,12 +43,12 @@ async function identicalRejectLoop(runId: string) {
 const deferred = <T>() => { let resolve!: (v: T) => void; const promise = new Promise<T>(r => { resolve = r }); return { promise, resolve } }
 
 describe('VerdictGate wired into the Option 7 branch loop', () => {
-  it('halts an identical verify-reject loop at reject #2 and advances (no 26x replay)', async () => {
+  it('cools an identical verify-reject loop at reject #2 with a pivot hint and never halts the branch', async () => {
     const { requests, result } = await identicalRejectLoop('run_c12_verdict_gate_halt')
-    assert.equal(requests.length, 2, 'the branch ends right after the second identical reject')
+    assert.equal(requests.length, 20, 'the branch is never killed by the gate; the finite per-branch turn cap bounds it')
     const trips = result.turnEconomics?.verdictGate.trips ?? []
     assert.equal(trips.length, 1)
-    assert.equal(trips[0]?.haltCode, 'branch_circuit_tripped')
+    assert.equal(trips[0]?.haltCode, 'key_cooldown')
     assert.equal(trips[0]?.attempt, 2)
     assert.equal(trips[0]?.reasonCode, 'unknown_exchange_id')
     assert.equal(trips[0]?.failedStage, 'preflight')
@@ -56,18 +56,36 @@ describe('VerdictGate wired into the Option 7 branch loop', () => {
     const annotated = JSON.parse(firstToolResult) as { verified: boolean; verdictGate: { attempt: number; strikesRemaining: number; nextValidAction: string } }
     assert.equal(annotated.verified, false)
     assert.deepEqual([annotated.verdictGate.attempt, annotated.verdictGate.strikesRemaining, annotated.verdictGate.nextValidAction], [1, 1, 'repair_then_retry'])
-    assert.ok(result.notes.some(n => n.includes('branch_circuit_tripped')), 'trip is surfaced as a structured note')
+    const cooledText = requests[2]!.messages.findLast(m => m.role === 'tool')?.content ?? '{}'
+    const cooledResult = JSON.parse(cooledText) as { verdictGate?: { nextValidAction?: string } }
+    assert.equal(cooledResult.verdictGate?.nextValidAction, 'pivot_to_new_evidence')
+    assert.ok(result.notes.some(n => n.includes('key_cooldown')), 'cooldown is surfaced as a structured note')
+  })
+
+  it('cooldown records are bounded run-wide: the newest are kept and evicted ones are counted', () => {
+    const notes: string[] = []
+    const rt = new Option7C12Runtime({ runId: 'run_c12_trip_cap', env: EMPTY_ENV, onNote: n => notes.push(n) })
+    const summary = JSON.stringify({ verified: false, directOracle: 'tenancy_canary', reason: 'victim_anchor_public_or_shared' })
+    const input = { tool: 'verify_chain', args: { terminalExchangeId: 'ex_1' }, summary, resolveExchangeOp: () => 'GET /api/docs/7' }
+    const branches = MAX_VERDICT_GATE_TRIP_RECORDS_PER_RUN + 5
+    for (let b = 0; b < branches; b += 1) for (let i = 0; i < 2; i += 1) rt.gateVerdict(`b${b}`, input)
+    const gate = rt.snapshot().verdictGate
+    assert.equal(gate.trips.length, MAX_VERDICT_GATE_TRIP_RECORDS_PER_RUN)
+    assert.equal(gate.tripsDropped, 5)
+    assert.equal(gate.trips.at(-1)?.branchId, `b${branches - 1}`, 'newest record kept')
+    assert.equal(notes.filter(n => n.includes('tripsDropped')).length, 1, 'the overflow is noted once')
   })
 
   it('a retry after new evidence is a repair (fresh evidence epoch), not an identical strike', () => {
     const rt = new Option7C12Runtime({ runId: 'run_c12_epoch', env: EMPTY_ENV })
     const summary = JSON.stringify({ verified: false, directOracle: 'intra_tenant_rbac_bfla', reason: 'missing_privileged_control: honest control required' })
     const input = { tool: 'verify_chain', args: { terminalExchangeId: 'ex_1' }, summary, resolveExchangeOp: () => 'POST /api/teams/7' }
-    assert.equal(rt.gateVerdict('b', { ...input, evidenceEpoch: 1 })?.tripped, false)
-    assert.equal(rt.gateVerdict('b', { ...input, evidenceEpoch: 2 })?.tripped, false, 'new exchange between retries')
+    assert.equal(rt.gateVerdict('b', { ...input, evidenceEpoch: 1 })?.decision.cooldown, false)
+    assert.equal(rt.gateVerdict('b', { ...input, evidenceEpoch: 2 })?.decision.cooldown, false, 'new exchange between retries')
     const trip = rt.gateVerdict('b', { ...input, evidenceEpoch: 2 })
-    assert.equal(trip?.tripped, true, 'zero-evidence identical retry trips')
-    assert.equal(JSON.parse(trip!.summary).verdictGate.haltCode, 'branch_circuit_tripped')
+    assert.equal(trip?.decision.cooldown, true, 'a zero-evidence identical retry is a non-fatal cooldown (C17), never a halt')
+    assert.equal(JSON.parse(trip!.summary).verdictGate.nextValidAction, 'pivot_to_new_evidence', 'zero-evidence identical retry cools down')
+    assert.equal(JSON.parse(trip!.summary).verdictGate.cooldown, true, 'the model sees the cooldown on the result')
   })
 
   it('extracts a stable secret-free key: snake-case reason head, templated operation, oracle class', () => {

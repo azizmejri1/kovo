@@ -86,8 +86,11 @@ export type CodeMemoPutResult =
 
 /** Default per-run memo byte budget (physical memory bound for the shared LRU). */
 export const CODE_MEMO_DEFAULT_BUDGET_BYTES = 512 * 1024
-/** Largest single summary accepted; summaries are meant to be concise (larger ones are rejected and counted). */
-export const CODE_MEMO_MAX_SUMMARY_BYTES = 8 * 1024
+/**
+ * Largest single summary accepted (larger ones are rejected and counted as `rejectedOversize`). C17: sized to one maximal
+ * whole-file `read_source` result (800 lines / 48 KB, `source-tools.ts`) so full reads are always memoized.
+ */
+export const CODE_MEMO_MAX_SUMMARY_BYTES = 48 * 1024
 
 const KEY_SEPARATOR = '\u0000'
 

@@ -1438,12 +1438,13 @@ describe('white-box deterministic dossiers, prompt-views, and origin binding', (
 
       const defRead = JSON.parse(executeReadSource(root, { path: 'apps/api/src/routes/bigHandler.ts', startLine: 1, endLine: 200 })) as Record<string, unknown>
       assert.equal(defRead.ok, true)
-      assert.equal(defRead.endLine, 120, 'default window stays 120 lines when maxLines is omitted')
+      assert.equal(defRead.endLine, 170, 'C17 whole-file default window: the requested endLine past EOF reads the whole 170-line file')
       assert.equal(defRead.appRoot, 'apps/api')
 
-      const expanded = JSON.parse(executeReadSource(root, { path: 'apps/api/src/routes/bigHandler.ts', startLine: 1, maxLines: 250 })) as Record<string, unknown>
+      const expandedArgs = { path: 'apps/api/src/routes/bigHandler.ts', startLine: 1, maxLines: 800 }
+      const expanded = JSON.parse(executeReadSource(root, expandedArgs)) as Record<string, unknown>
       assert.equal(expanded.ok, true)
-      assert.equal(expanded.endLine, 170, 'opt-in maxLines=250 reads the complete handler file cleanly')
+      assert.equal(expanded.endLine, 170, 'maxLines=800 reads the complete handler file cleanly')
       assert.equal(expanded.truncated, false)
 
       // Directory path returns bounded sibling-file listing jailed to repoDir

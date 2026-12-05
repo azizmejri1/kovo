@@ -286,7 +286,7 @@ test('branch compaction keeps verdict-cited and anomaly receipts over plain read
     { role: 'tool', name: 'v1', content: JSON.stringify({ confirmed: false, missingFacts: ['owner'] }) },
     ...Array.from({ length: 30 }, (_, i) => httpTurn(`ex_read_${i}`, 'GET', `/api/items/${i}`, 200)).flat(),
   ]
-  const out = compactBranchDeltaMessages('br', delta, 2, { maxIndexEntries: 8 })
+  const out = compactBranchDeltaMessages('br', delta, 2, { windowMessages: 0, maxIndexEntries: 8 })
   const content = out[0]!.content
   const indexLine = content.split('\n').find(l => l.startsWith('Recorded exchange index'))!
   const ids = (JSON.parse(indexLine.slice(indexLine.indexOf('['))) as Array<{ exchangeId: string }>).map(e => e.exchangeId)
@@ -297,7 +297,8 @@ test('branch compaction keeps verdict-cited and anomaly receipts over plain read
   const counts = JSON.parse(evictedLine.slice(evictedLine.indexOf('{'))) as Record<string, number>
   assert.equal(Object.values(counts).reduce((a, b) => a + b, 0) + ids.length, 32, 'every folded exchange (33 minus the kept recent turn) is either indexed or counted')
   // Pins and the evicted summary carry across a second compaction.
-  const again = compactBranchDeltaMessages('br', [...out, ...Array.from({ length: 20 }, (_, i) => httpTurn(`ex_more_${i}`, 'GET', `/api/more/${i}`, 200)).flat()], 2, { maxIndexEntries: 8 })
+  const more = Array.from({ length: 20 }, (_, i) => httpTurn(`ex_more_${i}`, 'GET', `/api/more/${i}`, 200)).flat()
+  const again = compactBranchDeltaMessages('br', [...out, ...more], 2, { windowMessages: 0, maxIndexEntries: 8 })
   const again0 = again[0]!.content
   const againLine = again0.split('\n').find(l => l.startsWith('Recorded exchange index'))!
   assert.ok(againLine.includes('ex_terminal'), 'a verdict-cited receipt stays pinned across compactions')

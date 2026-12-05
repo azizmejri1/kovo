@@ -24,8 +24,12 @@
  * re-emits the frozen pair byte-for-byte on every turn and moves any upstream rewrite of them (live digests, world
  * updates) into ONE append-only tail delta (`buildTurnDeltaMessage`), recording `kvPrefixHash` / `kvPrefixMutations`.
  */
+import { BRANCH_COMPACTION_BUDGET } from '../run-safety-budgets.ts'
 import { hashContextPrefix, type ContextMessage } from './context-fork.ts'
+import { assistantOutputOf } from './live-transcript-writer.ts'
+import { forgetSourceCallSignatures, isSourceCallTool, sourceCallSignature, type SourceCallBudgetState } from './source-call-budgets.ts'
 import { VERDICT_TOOLS } from './tools/index.ts'
+import { buildWorkingSetMemo, parseWorkingSetMemo, renderWorkingSetMemo, type WorkingSetMemo, type WorkingSetObservation } from './working-set-memo.ts'
 
 // kovo-cap: render:prompt index window; evicted entries fold into the aggregated ledger summary, pins are evicted last
 export const DEFAULT_BRANCH_EXCHANGE_INDEX_ENTRIES = 24
@@ -41,6 +45,30 @@ export interface BranchExchangeIndexEntry {
 export interface CompactBranchDeltaOptions {
   /** Max unique exchange IDs kept in the index (most recent wins). */
   readonly maxIndexEntries?: number
+  /**
+   * Sliding keep window: the verbatim tail extends past the caller's `keepRecent` floor up to this many messages while it
+   * fits {@link windowBytes} (default `BRANCH_COMPACTION_BUDGET.windowMessages`; pass 0 for an exact `keepRecent` cut).
+   */
+  readonly windowMessages?: number
+  /** UTF-8 byte budget of the sliding keep window (default `BRANCH_COMPACTION_BUDGET.windowBytes`). */
+  readonly windowBytes?: number
+  /** Branch/asset source-call stall guard: signatures whose results this fold evicted are re-allowed (C17-E3). */
+  readonly sourceBudget?: SourceCallBudgetState
+  /** Structured run note when the fold re-allows evicted source calls in {@link sourceBudget} (never a silent reset). */
+  readonly onNote?: (note: string) => void
+}
+
+/** One tool call inside an assistant turn (`id` pairs it with the `tool` message carrying the same `name`). */
+export interface AssistantToolCall {
+  readonly id: string
+  readonly tool: string
+  readonly arguments: Record<string, unknown>
+}
+
+/** A whole assistant turn: Flash's prose plus every (parallel) tool call it issued, kept together in ONE message. */
+export interface AssistantTurn {
+  readonly text?: string
+  readonly calls: readonly AssistantToolCall[]
 }
 
 const INDEX_MARKER = 'Recorded exchange index (oldest->newest; cite these exchangeIds verbatim in verify_chain/verify_corroborated): '
@@ -61,6 +89,49 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'obj
 
 function parseJson(text: string): unknown {
   try { return JSON.parse(text) } catch { return undefined }
+}
+
+/** Encode one assistant turn (prose + grouped tool calls) as a single history message; tool results follow by call id. */
+export function encodeAssistantTurn(turn: AssistantTurn): ContextMessage {
+  const text = turn.text?.trim()
+  const toolCalls = turn.calls.map(c => ({ id: c.id, tool: c.tool, arguments: c.arguments }))
+  const content = JSON.stringify({ ...(text ? { text } : {}), toolCalls })
+  return { role: 'assistant', ...(toolCalls[0] ? { name: toolCalls[0].id } : {}), content }
+}
+
+/**
+ * Group one model turn's actions into an {@link AssistantTurn}: prose from `attachAssistantOutput` (thinking stays
+ * host-private), every parallel call in order up to and including a settling `complete` (later calls never execute).
+ */
+export function assistantTurnOf(
+  actions: readonly ({ readonly tool: string; readonly callId?: unknown } & object)[],
+  nextId: () => string,
+): AssistantTurn {
+  const doneAt = actions.findIndex(a => a.tool === 'complete'), text = assistantOutputOf(actions)?.text
+  const calls = (doneAt >= 0 ? actions.slice(0, doneAt + 1) : actions).map(({ tool, callId, ...args }): AssistantToolCall =>
+    ({ id: typeof callId === 'string' && callId ? callId : nextId(), tool, arguments: args as Record<string, unknown> }))
+  return { ...(text?.trim() ? { text } : {}), calls }
+}
+
+/**
+ * Decode an assistant history message: the grouped `{ text?, toolCalls }` turn, the legacy one-call `{ tool, arguments }`
+ * message (id = `msg.name`), or plain prose. Returns null for non-assistant messages.
+ */
+export function decodeAssistantTurn(msg: ContextMessage): AssistantTurn | null {
+  if (msg.role !== 'assistant') return null
+  const parsed = parseJson(msg.content)
+  if (isRecord(parsed) && Array.isArray(parsed.toolCalls)) {
+    const calls = parsed.toolCalls.flatMap((c, i): AssistantToolCall[] => {
+      if (!isRecord(c) || typeof c.tool !== 'string') return []
+      const id = typeof c.id === 'string' && c.id ? c.id : `${msg.name ?? 'call'}_${i}`
+      return [{ id, tool: c.tool, arguments: isRecord(c.arguments) ? c.arguments : {} }]
+    })
+    return { ...(typeof parsed.text === 'string' && parsed.text.trim() ? { text: parsed.text } : {}), calls }
+  }
+  if (isRecord(parsed) && typeof parsed.tool === 'string') {
+    return { calls: [{ id: msg.name ?? '', tool: parsed.tool, arguments: isRecord(parsed.arguments) ? parsed.arguments : {} }] }
+  }
+  return msg.content.trim() ? { text: msg.content, calls: [] } : { calls: [] }
 }
 
 function cleanExchangeId(v: unknown): string | undefined {
@@ -133,8 +204,9 @@ export function extractBranchExchangeIndex(messages: readonly ContextMessage[]):
   for (const msg of messages) {
     if (msg.role === 'user') { out.push(...parsePriorIndex(msg.content)); continue }
     if (msg.role === 'assistant') {
-      const call = parseJson(msg.content)
-      if (msg.name && isRecord(call) && typeof call.tool === 'string') argsByCall.set(msg.name, { tool: call.tool, args: isRecord(call.arguments) ? call.arguments : {} })
+      for (const call of decodeAssistantTurn(msg)?.calls ?? []) {
+        if (call.id) argsByCall.set(call.id, { tool: call.tool, args: call.arguments })
+      }
       continue
     }
     if (msg.role !== 'tool') continue
@@ -176,9 +248,7 @@ export function extractVerdictCitedExchangeIds(messages: readonly ContextMessage
   }
   for (const msg of messages) {
     if (msg.role === 'user') { out.push(...parsePriorPinned(msg.content)); continue }
-    if (msg.role !== 'assistant') continue
-    const call = parseJson(msg.content)
-    if (isRecord(call) && typeof call.tool === 'string' && VERDICT_TOOLS.has(call.tool) && isRecord(call.arguments)) walk(call.arguments, 0)
+    for (const call of decodeAssistantTurn(msg)?.calls ?? []) if (VERDICT_TOOLS.has(call.tool)) walk(call.arguments, 0)
   }
   return out
 }
@@ -245,30 +315,103 @@ function renderEvictedSummary(counts: Map<string, number>): string | undefined {
   return `${EVICTED_MARKER}${JSON.stringify(out)}`
 }
 
+/** Paired tool calls (+ parsed results) and assistant prose of a folded run, in order, for the WorkingSetMemo. */
+function foldedObservations(messages: readonly ContextMessage[]): WorkingSetObservation[] {
+  const calls = new Map<string, AssistantToolCall>()
+  const out: WorkingSetObservation[] = []
+  for (const msg of messages) {
+    const turn = decodeAssistantTurn(msg)
+    if (turn) {
+      if (turn.text) out.push({ kind: 'text', text: turn.text })
+      for (const c of turn.calls) calls.set(c.id, c)
+      continue
+    }
+    const call = msg.role === 'tool' && msg.name ? calls.get(msg.name) : undefined
+    const url = call ? cleanUrl(call.arguments.origin, call.arguments.path ?? call.arguments.url) : undefined
+    if (call) out.push({ kind: 'call', tool: call.tool, args: call.arguments, result: parseJson(msg.content), ...(url ? { url } : {}) })
+  }
+  return out
+}
+
+function sourceSignaturesOf(messages: readonly ContextMessage[]): Set<string> {
+  const out = new Set<string>()
+  for (const msg of messages) {
+    for (const c of decodeAssistantTurn(msg)?.calls ?? []) if (isSourceCallTool(c.tool)) out.add(sourceCallSignature(c.tool, c.arguments))
+  }
+  return out
+}
+
+/** Verbatim tail length: the `keepRecent` floor, extended by the sliding window while it fits the byte budget. */
+function keptTailLength(deltaMessages: readonly ContextMessage[], keepRecent: number, options: CompactBranchDeltaOptions): number {
+  const floor = Math.max(0, Math.floor(keepRecent))
+  const windowMessages = Math.max(floor, Math.floor(options.windowMessages ?? BRANCH_COMPACTION_BUDGET.windowMessages))
+  const windowBytes = Math.max(0, Math.floor(options.windowBytes ?? BRANCH_COMPACTION_BUDGET.windowBytes))
+  let keep = 0, bytes = 0
+  for (let i = deltaMessages.length - 1; i >= 0 && keep < windowMessages; i -= 1) {
+    bytes += Buffer.byteLength(deltaMessages[i]!.content, 'utf8')
+    if (keep >= floor && bytes > windowBytes) break
+    keep += 1
+  }
+  return keep
+}
+
 /**
- * Fold all but the most recent `keepRecent` delta messages into one summary message that carries a
- * bounded structured exchange index. Returns the input unchanged when nothing can be folded.
+ * Fold everything before the verbatim tail into one summary message carrying the bounded structured exchange index and
+ * the {@link WorkingSetMemo} (audited source notes, deductions, response shapes, entity IDs; re-parsed and merged across
+ * repeated folds). The tail keeps at least `keepRecent` messages and slides up to `windowMessages` / `windowBytes`.
+ * Source calls whose results left the context are re-allowed in `options.sourceBudget` (C17-E3) and reported on `onNote`.
  */
-export function compactBranchDeltaMessages(branchId: string, deltaMessages: readonly ContextMessage[], keepRecent: number, options: CompactBranchDeltaOptions = {}): ContextMessage[] {
-  const keep = Math.max(0, Math.floor(keepRecent))
-  if (deltaMessages.length <= keep) return [...deltaMessages]
+export function compactBranchDeltaMessages(
+  branchId: string, deltaMessages: readonly ContextMessage[], keepRecent: number, options: CompactBranchDeltaOptions = {},
+): ContextMessage[] {
+  const unchanged = [...deltaMessages]
+  const keep = keptTailLength(deltaMessages, keepRecent, options)
+  if (deltaMessages.length <= keep) return unchanged
   let cut = deltaMessages.length - keep
   while (cut > 0 && cut < deltaMessages.length && deltaMessages[cut]!.role === 'tool') cut -= 1
   if (cut === 0 && deltaMessages[0]?.role === 'tool') while (cut < deltaMessages.length && deltaMessages[cut]!.role === 'tool') cut += 1
-  if (cut === 0) return [...deltaMessages]
-  const folded = deltaMessages.slice(0, cut)
+  if (cut === 0) return unchanged
+  const folded = deltaMessages.slice(0, cut), tail = deltaMessages.slice(cut)
   const cited = new Set(extractVerdictCitedExchangeIds(folded))
   const { kept: index, evicted } = selectBranchExchangeIndex(extractBranchExchangeIndex(folded), options.maxIndexEntries ?? DEFAULT_BRANCH_EXCHANGE_INDEX_ENTRIES, cited)
   const evictedCounts = parsePriorEvicted(folded)
   for (const e of evicted) evictedCounts.set(evictedKeyOf(e), (evictedCounts.get(evictedKeyOf(e)) ?? 0) + 1)
   const pinnedKept = index.filter(e => cited.has(e.exchangeId)).map(e => e.exchangeId)
+  // Each summary already merged every earlier memo, so the latest folded summary's memo is the full prior working set.
+  const priorMemo = folded.reduce<WorkingSetMemo | undefined>(
+    (acc, m) => (m.role === 'user' ? parseWorkingSetMemo(m.content) ?? acc : acc), undefined)
+  const workingSet = buildWorkingSetMemo(priorMemo, foldedObservations(folded))
   const prose = `Context tail compaction: ${cut} earlier delta message(s) on branch '${branchId}' were folded into this structured summary; the immutable shared prefix above is unchanged and remains byte-identical.`
-  const evictedLine = renderEvictedSummary(evictedCounts)
-  const lines = [prose, ...(index.length > 0 ? [`${INDEX_MARKER}${JSON.stringify(index)}`] : []), ...(pinnedKept.length > 0 ? [`${PINNED_MARKER}${JSON.stringify(pinnedKept)}`] : []), ...(evictedLine ? [evictedLine] : [])]
-  const summary: ContextMessage = { role: 'user', content: lines.join('\n') }
-  return [summary, ...deltaMessages.slice(cut)]
+  const evictedLine = renderEvictedSummary(evictedCounts), memoLine = renderWorkingSetMemo(workingSet)
+  const lines = [
+    prose, ...(index.length > 0 ? [`${INDEX_MARKER}${JSON.stringify(index)}`] : []),
+    ...(pinnedKept.length > 0 ? [`${PINNED_MARKER}${JSON.stringify(pinnedKept)}`] : []),
+    ...(evictedLine ? [evictedLine] : []), ...(memoLine ? [memoLine] : []),
+  ]
+  const stillVisible = sourceSignaturesOf(tail)
+  const evictedSourceSignatures = new Set([...sourceSignaturesOf(folded)].filter(sig => !stillVisible.has(sig)))
+  const sb = options.sourceBudget, forgotten = sb ? forgetSourceCallSignatures(sb, evictedSourceSignatures) : 0
+  if (sb && forgotten > 0) {
+    const totals = `evicted=${evictedSourceSignatures.size} compactionForgets=${sb.compactionForgets} stallRefusals=${sb.stallRefusals}`
+    options.onNote?.(`branch ${branchId} compaction re-allowed ${forgotten} evicted source call(s) in the stall guard (${totals})`)
+  }
+  return [{ role: 'user', content: lines.join('\n') }, ...tail]
 }
 
+/**
+ * The Option 7 branch loop's fold step (C17-E3): once `branch.deltaMessages` passes the run-safety fold threshold, fold it
+ * in place under the {@link BRANCH_COMPACTION_BUDGET} keep window (the frozen prefix is never passed in) and sync the
+ * asset's source-call stall guard; re-allowed evicted source calls are reported on `notes`.
+ */
+export function foldBranchDelta(
+  branch: { readonly branchId: string; deltaMessages: ContextMessage[] }, sourceBudget: SourceCallBudgetState, notes: string[],
+): void {
+  const { foldThreshold, keepRecentFloor, windowMessages, windowBytes } = BRANCH_COMPACTION_BUDGET
+  if (branch.deltaMessages.length <= foldThreshold) return
+  branch.deltaMessages = compactBranchDeltaMessages(branch.branchId, branch.deltaMessages, keepRecentFloor, {
+    windowMessages, windowBytes, sourceBudget, onNote: note => notes.push(note),
+  })
+}
 
 /** `messages[0]` (system prompt + static tool rules) and `messages[1]` (immutable branch dossier) form the KV-cache prefix. */
 const KV_PREFIX_MESSAGES = 2

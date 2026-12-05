@@ -1,33 +1,35 @@
 /**
- * Branch-local VerdictGate circuit breaker (Council 12 Wave 1A).
+ * Branch-local VerdictGate soft cooldown (Council 12 Wave 1A; C17 Move 1: never fatal).
  *
  * Live Flash runs burned 26 consecutive identical verify rejects on one branch (same operation, same oracle, same
- * `victim_anchor_public_or_shared` reason) because nothing host-side counted strikes: every reject came back as fresh
- * prose and the model replayed the same attempt. The gate counts verify rejects per branch, keyed by the normalized
- * `(opKey, oracleClass, reasonCode)` triple, and answers each reject with a concise structured decision:
+ * `victim_anchor_public_or_shared` reason) because nothing host-side counted strikes. The gate counts verify rejects per
+ * branch, keyed by the normalized `(opKey, oracleClass, reasonCode)` claim, and answers each reject with a concise
+ * structured decision — but it NEVER ends the worker branch (C17: the old `2/6`-strike breaker killed branches that were
+ * one repair away from a confirmation):
  *
- *   - Strike #1 on a key: `allowed: true` + `{ failedStage, reasonCode, nextValidAction: 'repair_then_retry' }`.
- *   - Strike #`maxIdenticalRejects` (default `MAX_IDENTICAL_REJECTS_PER_BRANCH` = 2): the key's circuit trips
- *     (`haltCode: 'branch_circuit_tripped'`, `nextValidAction: 'advance_frontier'`) and one structured telemetry record
- *     is emitted. Later rejects on the tripped key return the frozen trip decision without counting again.
- *   - Strike #`maxTotalRejects` across ANY keys (default `MAX_TOTAL_REJECTS_PER_BRANCH`): the whole branch halts
- *     (`haltCode: 'branch_reject_budget_exhausted'`), so a branch cycling through distinct broken attempts also ends.
- *   - Zero-penalty escrow (`world_not_ready`): the world is still materializing, not a broken attempt — never counted,
- *     never trips; the decision says `await_world_ready`.
+ *   - Strike #1 on a key: `{ failedStage, reasonCode, nextValidAction: 'repair_then_retry' }` + `strikesRemaining`.
+ *   - Strike #`maxIdenticalRejects` (default `MAX_IDENTICAL_REJECTS_PER_BRANCH` = 2): the `(opKey, claim)` key enters a
+ *     cooldown (`cooldown: true`, `nextValidAction: 'pivot_to_new_evidence'`) and one structured telemetry record is
+ *     emitted. Later identical rejects return the cooldown hint without counting again.
+ *   - Strike #`maxTotalRejects` across ANY keys (default `MAX_TOTAL_REJECTS_PER_BRANCH`): every key on the branch cools
+ *     down until new evidence arrives, so a branch cycling through distinct broken attempts is steered to fresh evidence.
+ *   - Zero-penalty escrow (`world_not_ready`): never counted, never cools; the decision says `await_world_ready`.
  *
- * Evidence epochs (Wave 1B): callers may pass `evidenceEpoch` (e.g. the count of model-issued wire exchanges / canary
- * mints on the branch so far). Strikes are keyed per epoch, so a retry after NEW evidence is a repair attempt with a
- * fresh identical-strike budget, never an identical duplicate; it still spends the branch's total reject budget.
+ * Evidence epochs (Wave 1B): callers pass `evidenceEpoch` (model-issued wire exchanges / canary mints so far). A reject in
+ * a NEWER epoch lifts every cooldown and refills the branch budget (the retry is a repair attempt, not a duplicate).
  *
- * The gate never inspects request/response bodies: keys are normalized operation templates, oracle classes and reason
- * codes only, so telemetry stays secret-free. Memory is bounded: a branch holds at most `maxTotalRejects` keys (a key
- * is created only by a counted strike), and `releaseBranch` drops a finished branch's state.
+ * There is ONE decision shape (no halt path): a cooled-down verdict is surfaced to the model (`cooldown` +
+ * `pivot_to_new_evidence` on the result's `verdictGate` diagnostic) and the branch runs on to its finite turn cap.
+ * The gate never inspects request/response bodies (keys are normalized operation
+ * templates, oracle classes and reason codes), and memory is bounded: a branch holds at most `maxTotalRejects` keys of
+ * its current epoch, and `releaseBranch` drops a finished branch's state.
  */
 import { resolveBranchEconomyBudgets } from '../run-safety-budgets.ts'
 import type { BranchEconomyBudgetInput, BranchEconomyBudgets } from '../run-safety-budgets.ts'
 
-export type VerdictNextAction = 'repair_then_retry' | 'advance_frontier' | 'await_world_ready'
-export type VerdictHaltCode = 'branch_circuit_tripped' | 'branch_reject_budget_exhausted'
+export type VerdictNextAction = 'repair_then_retry' | 'pivot_to_new_evidence' | 'await_world_ready'
+/** Cooldown scope: one `(opKey, claim)` key, or the whole branch after its total reject budget. */
+export type VerdictHaltCode = 'key_cooldown' | 'branch_reject_budget_cooldown'
 
 export interface VerdictRejectInput {
   readonly branchId: string
@@ -49,39 +51,23 @@ export interface VerdictDiagnostic {
   readonly nextValidAction: VerdictNextAction
 }
 
-export interface VerdictAllowedDecision {
-  readonly allowed: true
-  readonly tripped: false
+/** The gate's single (always non-fatal) decision shape. */
+export interface VerdictGateDecision {
   /** True for a zero-penalty escrow wait (nothing counted). */
   readonly escrow: boolean
+  /** True while this `(opKey, claim)` key (or the whole branch budget) is cooling down until new evidence arrives. */
+  readonly cooldown: boolean
   /** Counted strikes on this key (0 for escrow). */
   readonly attempt: number
-  /** Identical strikes left on this key before its circuit trips. */
+  /** Identical strikes left on this key before it cools down (0 while cooling). */
   readonly strikesRemaining: number
   readonly totalRejects: number
   readonly diagnostic: VerdictDiagnostic
 }
 
-export interface VerdictTrippedDecision {
-  readonly allowed: false
-  readonly tripped: true
-  readonly haltCode: VerdictHaltCode
-  readonly opKey: string
-  readonly oracleClass: string
-  readonly reasonCode: string
-  /** Strike count at the moment the circuit tripped (frozen for later repeats). */
-  readonly attempt: number
-  readonly totalRejects: number
-  /** True when this reject hit an already-tripped key / halted branch (no telemetry re-emitted). */
-  readonly repeat: boolean
-  readonly diagnostic: VerdictDiagnostic
-}
-
-export type VerdictGateDecision = VerdictAllowedDecision | VerdictTrippedDecision
-
-/** Structured, secret-free trip telemetry (one record per tripped key / exhausted branch). */
+/** Structured, secret-free cooldown telemetry (one record per cooled key / spent branch budget per epoch). */
 export interface VerdictGateTripRecord {
-  readonly event: 'verdict_gate_trip'
+  readonly event: 'verdict_gate_cooldown'
   readonly branchId: string
   readonly haltCode: VerdictHaltCode
   readonly opKey: string
@@ -97,6 +83,7 @@ export interface VerdictGateTripRecord {
 
 export interface VerdictGateStats {
   readonly branches: number
+  /** `trippedKeys` / `exhaustedBranches` count cooldowns entered (key / branch budget); nothing halts a branch. */
   readonly countedRejects: number
   readonly escrowWaits: number
   readonly trippedKeys: number
@@ -105,7 +92,7 @@ export interface VerdictGateStats {
 }
 
 export interface VerdictGateOptions extends BranchEconomyBudgetInput {
-  /** Telemetry sink invoked once per trip (key circuit or branch exhaustion). */
+  /** Telemetry sink invoked once per cooldown entered (key or branch budget). */
   readonly onTrip?: (record: VerdictGateTripRecord) => void
 }
 
@@ -151,8 +138,8 @@ export function isZeroPenaltyEscrow(reasonCode: string | null | undefined): bool
   return ZERO_PENALTY_ESCROW_REASON_CODES.has(base)
 }
 
-interface KeyState { count: number; trip: VerdictTrippedDecision | null }
-interface BranchState { total: number; halt: VerdictTrippedDecision | null; keys: Map<string, KeyState> }
+interface KeyState { count: number; cooling: boolean }
+interface BranchState { epoch: number; total: number; cooling: boolean; keys: Map<string, KeyState> }
 interface NormalizedReject { readonly branchId: string; readonly opKey: string; readonly oracleClass: string; readonly reasonCode: string; readonly failedStage: string; readonly evidenceEpoch: number }
 
 export class VerdictGate {
@@ -170,40 +157,43 @@ export class VerdictGate {
     this.#onTrip = options.onTrip
   }
 
-  /** Record one verify reject on a branch and return the structured gate decision. */
+  /** Record one verify reject on a branch and return the structured (always non-fatal) gate decision. */
   recordReject(input: VerdictRejectInput): VerdictGateDecision {
     const r = normalizeReject(input)
     const branch = this.#branch(r.branchId)
-    if (branch.halt) return this.#repeat(branch.halt)
     if (isZeroPenaltyEscrow(r.reasonCode)) {
       this.#escrowWaits += 1
-      return allowed(r, 0, this.budgets.maxIdenticalRejects, branch.total, true)
+      const strikesRemaining = this.budgets.maxIdenticalRejects
+      return allowed(r, { attempt: 0, strikesRemaining, totalRejects: branch.total, escrow: true, cooldown: false })
     }
-    const keyId = JSON.stringify([r.opKey, r.oracleClass, r.reasonCode, r.evidenceEpoch])
-    const existing = branch.keys.get(keyId)
-    if (existing?.trip) return this.#repeat(existing.trip)
-    const key = existing ?? { count: 0, trip: null }
+    if (r.evidenceEpoch > branch.epoch) { // new evidence lifts every cooldown and refills the branch budget
+      Object.assign(branch, { epoch: r.evidenceEpoch, total: 0, cooling: false }).keys.clear()
+    }
+    const keyId = JSON.stringify([r.opKey, r.oracleClass, r.reasonCode])
+    const key = branch.keys.get(keyId) ?? { count: 0, cooling: false }
+    if (key.cooling || branch.cooling) {
+      this.#suppressedRepeats += 1
+      return this.#cooldown(r, key.count, branch.total)
+    }
     key.count += 1
     branch.total += 1
     branch.keys.set(keyId, key)
     this.#countedRejects += 1
     if (branch.total >= this.budgets.maxTotalRejects) {
-      branch.halt = this.#trip(r, 'branch_reject_budget_exhausted', key.count, branch.total)
-      if (key.count >= this.budgets.maxIdenticalRejects) key.trip = branch.halt
+      branch.cooling = true
+      key.cooling = key.count >= this.budgets.maxIdenticalRejects
       this.#exhaustedBranches += 1
-      return branch.halt
+      this.#emit(r, 'branch_reject_budget_cooldown', key.count, branch.total)
+      return this.#cooldown(r, key.count, branch.total)
     }
     if (key.count >= this.budgets.maxIdenticalRejects) {
-      key.trip = this.#trip(r, 'branch_circuit_tripped', key.count, branch.total)
+      key.cooling = true
       this.#trippedKeys += 1
-      return key.trip
+      this.#emit(r, 'key_cooldown', key.count, branch.total)
+      return this.#cooldown(r, key.count, branch.total)
     }
-    return allowed(r, key.count, this.budgets.maxIdenticalRejects - key.count, branch.total, false)
-  }
-
-  /** True once the branch spent its total reject budget (callers end the branch and advance the frontier). */
-  isBranchHalted(branchId: string): boolean {
-    return this.#branches.get(branchId)?.halt != null
+    const strikesRemaining = this.budgets.maxIdenticalRejects - key.count
+    return allowed(r, { attempt: key.count, strikesRemaining, totalRejects: branch.total, escrow: false, cooldown: false })
   }
 
   /** Drop a finished branch's strike state. */
@@ -225,29 +215,22 @@ export class VerdictGate {
   #branch(branchId: string): BranchState {
     let state = this.#branches.get(branchId)
     if (!state) {
-      state = { total: 0, halt: null, keys: new Map() }
+      state = { epoch: 0, total: 0, cooling: false, keys: new Map() }
       this.#branches.set(branchId, state)
     }
     return state
   }
 
-  #repeat(trip: VerdictTrippedDecision): VerdictTrippedDecision {
-    this.#suppressedRepeats += 1
-    return { ...trip, repeat: true }
+  #cooldown(r: NormalizedReject, attempt: number, totalRejects: number): VerdictGateDecision {
+    return allowed(r, { attempt, strikesRemaining: 0, totalRejects, escrow: false, cooldown: true })
   }
 
-  #trip(r: NormalizedReject, haltCode: VerdictHaltCode, attempt: number, totalRejects: number): VerdictTrippedDecision {
-    const diagnostic: VerdictDiagnostic = { failedStage: r.failedStage, reasonCode: r.reasonCode, nextValidAction: 'advance_frontier' }
-    const decision: VerdictTrippedDecision = {
-      allowed: false, tripped: true, haltCode, opKey: r.opKey, oracleClass: r.oracleClass, reasonCode: r.reasonCode,
-      attempt, totalRejects, repeat: false, diagnostic,
-    }
+  #emit(r: NormalizedReject, haltCode: VerdictHaltCode, attempt: number, totalRejects: number): void {
     this.#onTrip?.({
-      event: 'verdict_gate_trip', branchId: r.branchId, haltCode, opKey: r.opKey, oracleClass: r.oracleClass,
+      event: 'verdict_gate_cooldown', branchId: r.branchId, haltCode, opKey: r.opKey, oracleClass: r.oracleClass,
       reasonCode: r.reasonCode, failedStage: r.failedStage, evidenceEpoch: r.evidenceEpoch, attempt, totalRejects,
       maxIdenticalRejects: this.budgets.maxIdenticalRejects, maxTotalRejects: this.budgets.maxTotalRejects,
     })
-    return decision
   }
 }
 
@@ -262,10 +245,12 @@ function normalizeReject(input: VerdictRejectInput): NormalizedReject {
   }
 }
 
-function allowed(r: NormalizedReject, attempt: number, strikesRemaining: number, totalRejects: number, escrow: boolean): VerdictAllowedDecision {
-  const nextValidAction: VerdictNextAction = escrow ? 'await_world_ready' : 'repair_then_retry'
-  return {
-    allowed: true, tripped: false, escrow, attempt, strikesRemaining, totalRejects,
-    diagnostic: { failedStage: r.failedStage, reasonCode: r.reasonCode, nextValidAction },
-  }
+interface AllowedShape {
+  readonly attempt: number; readonly strikesRemaining: number; readonly totalRejects: number
+  readonly escrow: boolean; readonly cooldown: boolean
+}
+
+function allowed(r: NormalizedReject, d: AllowedShape): VerdictGateDecision {
+  const nextValidAction: VerdictNextAction = d.escrow ? 'await_world_ready' : d.cooldown ? 'pivot_to_new_evidence' : 'repair_then_retry'
+  return { ...d, diagnostic: { failedStage: r.failedStage, reasonCode: r.reasonCode, nextValidAction } }
 }

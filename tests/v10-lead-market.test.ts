@@ -19,7 +19,7 @@ import { escalateStuckLead, isLeadEligibleForEscalation, validateSynthesizedVeri
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 import {
   consumeSourceCallSlot, createSourceCallBudgetState, FOCUSED_LEAD_ASSET_ID_PREFIX, IDENTICAL_SOURCE_CALL_REPEAT_LIMIT,
-  isSourceCallTool, MAX_SOURCE_CALLS_PER_ASSET, recordSourceBudgetWireProgress, SOURCE_CALL_TOOLS,
+  isSourceCallTool, recordSourceBudgetWireProgress, SOURCE_CALL_TOOLS,
 } from '../src/server/engine/source-call-budgets.ts'
 import {
   detectLeadSetupWall, EMPTY_BRANCH_EXHAUSTION_STREAK, executeLeadMarketSweep, resolveSpecialistModelPool, runSpecialistAuditors, SPECIALIST_AUDITORS,
@@ -424,7 +424,6 @@ test('5: source tools carry no consecutive/total cap; only identical zero-progre
   assert.equal(recordSourceBudgetWireProgress(budget), true)
   assert.equal(consumeSourceCallSlot(budget, 'grep_source', 'grep_source|query=x').allowed, true, 'wire progress resets the repeat window')
   assert.equal(consumeSourceCallSlot(budget, 'http_send', 'x').allowed, true, 'non-source tools are never charged')
-  assert.equal(MAX_SOURCE_CALLS_PER_ASSET, 12, 'prompt pacing figure only (not enforced)')
 
   // Coordinator integration: 6 distinct source reads -> 1 live http_send -> 4 more distinct reads (10 total, all succeed)
   const repoDir = mkdtempSync(join(tmpdir(), 'kovo-v10-src-budget-'))

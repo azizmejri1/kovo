@@ -422,8 +422,8 @@ export const V9_GLOBAL_TURN_BUDGET_HARD_CEILINGS = {
 /**
  * Consecutive zero-progress turns that end a branch as stalled. A turn makes progress when it issues any new distinct
  * call, sends a live request on the wire (identical live probes are legitimate rate-limit / race evidence), or runs a
- * verifier whose reject has not tripped the branch's VerdictGate; turns that only repeat already-answered source calls,
- * refused requests, or tripped identical verify rejects count toward the stall.
+ * verifier (a VerdictGate cooldown is a pivot hint, never a halt: C17); turns that only repeat already-answered source
+ * calls or refused requests count toward the stall.
  */
 export const OPTION7_BRANCH_STALL_TURNS = 3
 
@@ -438,6 +438,43 @@ export const OPTION7_REJECT_PREVIEW_CHARS = 1_500
  * Never silent: an unresolved rejection reports the unscanned remainder as `adjudicationCandidatesTruncated`.
  */
 export const OPTION7_RECORDED_ADJUDICATION_MAX_CANDIDATES = 32
+
+// ---------------------------------------------------------------------------
+// C17: Option 7 investigator turn-output & dossier render ceilings (UTF-16 chars)
+// ---------------------------------------------------------------------------
+
+/**
+ * Finite OOM bounds on one model turn's assistant output carried by `attachAssistantOutput` (durable transcript +
+ * grouped-turn replay). Never silent: over-ceiling prose/thinking keeps an explicit `[host] truncated N chars` marker and
+ * bumps the `swarm.turn.assistant_output_truncated` live-trace counter (`extractActionsFromContent`).
+ */
+export const ASSISTANT_TURN_TEXT_MAX_CHARS = 32_000
+export const ASSISTANT_TURN_THINKING_MAX_CHARS = 32_000
+/** Provider repair hint kept on a malformed streamed tool call (`argumentsError` → `TOOL_ARGS_MALFORMED`); marker-clipped. */
+export const TOOL_ARGUMENTS_ERROR_MAX_CHARS = 400
+/**
+ * Multi-hypothesis dossier render clips (focused 1-item dossiers render the full detail). Over-ceiling bodies keep an
+ * explicit `…[+N chars]` marker so the omission is visible to the model; the full text stays on the hypothesis record.
+ */
+export const DOSSIER_HYPOTHESIS_BODY_MAX_CHARS = 1_200
+export const DOSSIER_HYPOTHESIS_INDEX_SUMMARY_MAX_CHARS = 400
+/**
+ * C17-E3 Option 7 branch tail compaction (`foldBranchDelta`): a branch delta past `foldThreshold` messages folds into one
+ * structured summary (16 caused source-read amnesia within ~4 reads), keeping at least `keepRecentFloor` messages verbatim
+ * and sliding the tail up to `windowMessages` / `windowBytes` (UTF-8). Folded turns survive in the bounded exchange index
+ * + WorkingSetMemo; evicted source calls are re-allowed in the stall guard and reported as a run note (never silent).
+ */
+export const BRANCH_COMPACTION_BUDGET = { foldThreshold: 48, keepRecentFloor: 8, windowMessages: 24, windowBytes: 64 * 1024 } as const
+/**
+ * C17-E3 `WorkingSetMemo` render bounds (one compact marker line per compaction summary). Section caps keep the newest
+ * entries; everything aged out or skipped by a per-entry / per-body bound is counted in the memo's `omitted` tallies,
+ * which render with the memo (never a silent drop). Chars are UTF-16; `walkDepth` / `idSampleElements` bound the
+ * entity-ID walk over one response body.
+ */
+export const WORKING_SET_MEMO_BUDGET = {
+  sourceNotes: 48, deductions: 12, schemaShapes: 24, entityIds: 48,
+  noteChars: 240, deductionChars: 600, shapeKeys: 16, idValueChars: 40, grepLocations: 4, walkDepth: 3, idSampleElements: 8,
+} as const
 
 // ---------------------------------------------------------------------------
 // v10 Wave 5: Budget-scaled Tier-2 `submit_verify_script` per-run submission cap
@@ -495,8 +532,14 @@ export const WORLD_BUILDER_WALL_CLOCK_STOP_REASON = 'wall_clock_cap'
  * guidance; reject #2 halts that line so the branch advances the frontier instead of replaying a 26x loop.
  */
 export const MAX_IDENTICAL_REJECTS_PER_BRANCH = 2
-/** Total verify rejects (any key) a branch may spend before it halts, so cycling through distinct broken attempts ends too. */
+/** Total verify rejects (any key) a branch may spend before every key cools down, so distinct broken attempts pivot too. */
 export const MAX_TOTAL_REJECTS_PER_BRANCH = 6
+/**
+ * Run-wide OOM bound on retained VerdictGate cooldown records + their run notes (`Option7C12Runtime`). A cooldown never
+ * ends a branch (C17) and each new evidence epoch can cool a key again, so records grow with run evidence: past this
+ * ceiling the newest records are kept and every evicted one is counted in `verdictGate.tripsDropped` (never silent).
+ */
+export const MAX_VERDICT_GATE_TRIP_RECORDS_PER_RUN = 256
 /** C11 Proof Compiler: request/response exchanges one compiled proof plan may carry. */
 export const MAX_PLAN_EXCHANGES = 64
 /** C11 Proof Compiler: echo/readback leaves one compiled plan may assert. */

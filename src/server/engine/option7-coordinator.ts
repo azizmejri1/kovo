@@ -18,7 +18,7 @@ import { isAuthInfraRoute, type CapabilityUnlockEvent } from './capability-matri
 import { CausalChainAutoCompiler, type CapabilityNodeRecord, type CausalAutoCompilerOptions, type CausalChainCompileInput, type CompiledReplayDraft, type DerivedCryptoBindingRecord } from './causal-autocompiler.ts'
 import type { NamedSecret } from '../redact.ts'
 import { ContextForkManager, type ContextMessage } from './context-fork.ts'
-import { compactBranchDeltaMessages } from './branch-compaction.ts'
+import { assistantTurnOf, encodeAssistantTurn, foldBranchDelta } from './branch-compaction.ts'
 import { assistantOutputOf, createTurnEmitter, deferTurnResults, failedTurnEntry, notOfferedResult, toTurnEntry, type HostTurnOwner, type Option7TurnEntry, type Option7TurnRecord } from './live-transcript-writer.ts'
 import { EvidenceBus, type EvidenceBusStats } from './evidence-bus.ts'
 import { NegativeKnowledgeCache, normalizePathTemplate } from './negative-knowledge.ts'
@@ -37,8 +37,14 @@ import { backfillAttestedAppTenants, type AppTenantPersonaGrant } from './flash-
 import { CredentialProvenanceStore } from '../core/auth/credential-provenance.ts'
 import { materializeDomainState, renderMaterializedWorldDigest, type MaterializedWorld, type WorldCredentialSecret } from './domain-state-materializer.ts'
 import { bindingForTransport, extractMintedCandidates, selectAutoVerifyCandidates, type GridCapabilityTransport } from './option7-helpers.ts'
-import { bumpToolCount, initialToolCounts, investigatorToolNames, parseToolSummary, VERDICT_TOOLS, type InvestigatorAction, type Option7ToolMixCounts } from './tools/index.ts'
-import { executeInvestigatorAction, isRunStopError, recordHostAdjudicatedFinding, type ArmedExchangeRecord, type AuthXRayState, type Option7ToolContext, type Option7ToolCounts } from './option7-tools.ts'
+import {
+  bumpToolCount, initialToolCounts, investigatorToolNames, malformedToolArgsSummary, parseToolSummary, VERDICT_TOOLS,
+  type InvestigatorAction, type Option7ToolMixCounts,
+} from './tools/index.ts'
+import {
+  executeInvestigatorAction, isRunStopError, recordHostAdjudicatedFinding,
+  type ArmedExchangeRecord, type AuthXRayState, type Option7ToolContext, type Option7ToolCounts,
+} from './option7-tools.ts'
 
 export interface EngineHttpRequest {
   readonly origin: string; readonly method: string; readonly path: string
@@ -138,7 +144,7 @@ export interface Option7RunResult {
   readonly world?: MaterializedWorld; readonly assetFrontier?: AssetFrontierSnapshot; readonly turnEconomics?: Option7TurnEconomicsSnapshot // C12: VerdictGate trips, CodeMemo, WorldEscrow, startup lanes // C7 conservation-asserted asset + operation coverage (asset-owner path)
 }
 
-const DEFAULT_ASSET_CONCURRENCY = 4, MAX_TRACE_BYTES = 16 * 1024, DELTA_COMPACT_THRESHOLD = 48 // 48 deltas (~24 turns) before folding: 16 caused source-read amnesia within ~4 reads
+const DEFAULT_ASSET_CONCURRENCY = 4, MAX_TRACE_BYTES = 16 * 1024
 const WAVE2_RETIRED_REASON = 'retired: Lead Market closed loop owns continuation', WORLD_STATE_HEADER = '## Persona World State', EMPTY_TURN_NOTE = { text: '[host] model turn returned no tool calls.' }
 /** Per-asset live activity; `origins` = canonical HTTP origins any of the asset's branches recorded an exchange on (origin-coverage frontier). */
 type AssetActivity = { sourceBudget: SourceCallBudgetState; mutations: number; verifyCalls: number; nudged: boolean; verifyRejects: string[]; missingFacts: string[]; origins: Set<string> }
@@ -418,6 +424,7 @@ class Option7Engine implements Option7ToolContext {
   /** Dispatch one hunter call host-side: repo-jailed source tools under the identical-call stall guard, or (`live`) wire / verdict tools with the same executors, tool-mix + verdict accounting as an investigator branch. */
   private async executeHunterTool(sessionId: string, action: InvestigatorAction, live = false): Promise<string> {
     if (!(live ? this.hunterLiveToolNames().includes(action.tool) : SOURCE_CALL_TOOLS.has(action.tool) && this.activeToolNames.includes(action.tool))) return JSON.stringify({ ok: false, errorCode: 'TOOL_NOT_OFFERED', tool: action.tool })
+    const malformed = malformedToolArgsSummary(action); if (malformed !== undefined) return malformed
     const asset = this.hunterAssets.get(sessionId) ?? this.hunterAssets.set(sessionId, buildHunterAsset(sessionId, `Hunter ${sessionId}`, { allowedOrigins: this.allowedOrigins, routes: [], principals: this.deps.principals })).get(sessionId)!
     const act = this.activityFor(asset.assetId), { tool: _t, callId: _c, ...args } = action as unknown as Record<string, unknown>, signature = sourceCallSignature(action.tool, args)
     if (!live && !consumeSourceCallSlot(act.sourceBudget, action.tool, signature).allowed) return renderSourceCapNudge(action.tool, act.sourceBudget, signature)
@@ -468,8 +475,10 @@ class Option7Engine implements Option7ToolContext {
       const assistant = assistantOutputOf(actions), entries: Option7TurnEntry[] = [], base = { assetId: asset.assetId, branchId, turn, turnsExecuted: this.counts.turnsExecuted + this.failedTurns, entries }
       if (actions.length === 0) { this.emitTurn(base, assistant ?? EMPTY_TURN_NOTE); break }
       let progress = false
-      for (const action of actions) {
-        const callId = action.callId ?? `call_${++this.callSeq}`
+      // C17-E2: ONE grouped assistant turn (prose + every call up to a settling `complete`), appended after its results exist
+      const turnOf = assistantTurnOf(actions, () => `call_${++this.callSeq}`), results: ContextMessage[] = []
+      for (const [i, action] of actions.slice(0, turnOf.calls.length).entries()) {
+        const callId = turnOf.calls[i]!.id
         bumpToolCount(this.toolCounts, action.tool)
         if ((action.tool === 'http_send' && MUTATION_VERBS.has(String(action.method ?? '').trim().toUpperCase())) || (action.tool === 'race_burst' && MUTATION_VERBS.has(String(action.method ?? 'POST').trim().toUpperCase()))) act.mutations += 1
         if (VERDICT_TOOLS.has(action.tool)) act.verifyCalls += 1
@@ -479,17 +488,18 @@ class Option7Engine implements Option7ToolContext {
         const sourceCapped = this.hasSourceTools && SOURCE_CALL_TOOLS.has(action.tool) && !consumeSourceCallSlot(act.sourceBudget, action.tool, signature).allowed
         const rawSummary = sourceCapped
           ? renderSourceCapNudge(action.tool, act.sourceBudget, signature)
-          : isOracleToolAction(action)
+          : malformedToolArgsSummary(action) ?? (isOracleToolAction(action)
             ? await executeOracleToolAction({ allowedOrigins: this.allowedOrigins, oracleHandlers: this.deps.oracleHandlers, confirmed: this.confirmed, confirmedEndpoints: this.confirmedEndpoints, notes: this.notes, onWireProgress: () => { recordSourceBudgetWireProgress(act.sourceBudget) } }, asset, action)
-            : await executeInvestigatorAction(this.dispatchCtx(action), branchId, asset, action)
-        const { summary, tripped } = econ.observe({ tool: action.tool, args: cleanArgs, summary: rawSummary }) // C12 VerdictGate: identical strike #2 trips
+            : await executeInvestigatorAction(this.dispatchCtx(action), branchId, asset, action))
+        const { summary } = econ.observe({ tool: action.tool, args: cleanArgs, summary: rawSummary }) // C12 VerdictGate (never halts)
         this.recordSignal(act, action, summary); secondPersonaNudge.observe(action, summary, turn)
-        if (!progress && !tripped && (VERDICT_TOOLS.has(action.tool) || parseToolSummary(summary)?.wireSent === true)) progress = true // live evidence is progress even when repeated; a tripped verdict (even one reporting wireSent) never is
-        this.forks.appendDelta(branchId, { role: 'assistant', name: callId, content: JSON.stringify({ tool: action.tool, arguments: cleanArgs }) })
-        this.forks.appendDelta(branchId, { role: 'tool', name: callId, content: summary })
+        // verdicts and live evidence are progress even when repeated (a cooled verdict carries a pivot hint, never a halt)
+        if (!progress && (VERDICT_TOOLS.has(action.tool) || parseToolSummary(summary)?.wireSent === true)) progress = true
+        results.push({ role: 'tool', name: callId, content: summary })
         entries.push(toTurnEntry(callId, action.tool, cleanArgs, summary))
         if (action.tool === 'complete') settled = true
       }
+      for (const msg of [encodeAssistantTurn(turnOf), ...results]) this.forks.appendDelta(branchId, msg)
       if (entries.every(e => isPolicyOnlySummary(e.result)) && this.policyOnlyTurns < V9_MAX_POLICY_ONLY_TURN_CREDIT) this.policyOnlyTurns += 1
       this.emitTurn(base, assistant)
       const queuedHints = this.pendingBranchHints.get(branchId)
@@ -503,13 +513,12 @@ class Option7Engine implements Option7ToolContext {
       }
       const crossAcctNudge = !settled && this.confirmed.length === confirmedBefore ? secondPersonaNudge.consumeNudge(turn) : undefined
       if (crossAcctNudge) this.forks.appendDelta(branchId, { role: 'user', content: crossAcctNudge })
-      if (settled || econ.halted) break // econ.halted: VerdictGate trip ends the branch and advances the frontier
+      if (settled) break
       // Identical-action stall guard: consecutive turns that only repeat already-answered calls make zero progress.
       stallTurns = progress ? 0 : stallTurns + 1
       if (stallTurns >= OPTION7_BRANCH_STALL_TURNS) { this.notes.push(`branch ${branchId} ended: ${stallTurns} consecutive identical-action turn(s) (stall guard)`); break }
       const current = this.forks.getBranch(branchId)
-      // Delta-only compaction (prefix never passed in) that keeps a bounded recorded-exchangeId index for later verify_* citations.
-      if (current && current.deltaMessages.length > DELTA_COMPACT_THRESHOLD) current.deltaMessages = compactBranchDeltaMessages(branchId, current.deltaMessages, 8)
+      if (current) foldBranchDelta(current, act.sourceBudget, this.notes) // delta-only fold + C17-E3 stall-guard sync
     }
     // Bounded end-of-branch deterministic auto-verify safety net (max 2 automatic verify_chain calls per branch).
     if (this.checkStopReason() === null && this.confirmed.length === confirmedBefore && asset.invariants.length > 0) {

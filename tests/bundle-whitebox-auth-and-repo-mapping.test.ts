@@ -67,7 +67,6 @@ import {
   shellSingleQuote,
 } from '../src/server/engine/repo-bash.ts'
 import type { RepoBashExecutor, RepoBashRequest, RepoBashResult } from '../src/server/engine/repo-bash.ts'
-import { MAX_SOURCE_CALLS_PER_ASSET } from '../src/server/engine/source-call-budgets.ts'
 import type { AppAuditUnit, CodeGuidedHypothesis } from '../src/server/engine/whitebox-dossiers.ts'
 import { bindHypothesisOrigins } from '../src/server/engine/whitebox-pipeline.ts'
 import { liftVerdictGateRejectBudgets } from './helpers/verdict-gate-budgets.ts'
@@ -1665,7 +1664,7 @@ describe('sandboxed repo_bash over the read-only repos mount', () => {
       writeFileSync(join(root, 'server.ts'), 'export const header = "x-sig"\n', 'utf8')
       const executed: RepoBashRequest[] = []
       const repoBash: RepoBashExecutor = async req => { executed.push(req); return { ok: true, exitCode: 0, stdout: 'server.ts:1:x-sig\n', stderr: '', truncated: false, timedOut: false } satisfies RepoBashResult }
-      const overBudget = MAX_SOURCE_CALLS_PER_ASSET + 2
+      const overBudget = 14 // past the retired 12-call pacing figure (C17 deleted it)
       const records: Option7TurnRecord[] = []
       const seenToolNames: string[][] = []
       const result = await runOption7V9Engine({

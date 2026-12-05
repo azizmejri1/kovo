@@ -1335,7 +1335,7 @@ describe('branch delta-tail compaction keeps exchange citations', () => {
       ...httpTurn('ex_10', 'GET', '/api/orders', 200, 'alice'),
     ]
     assert.ok(delta.length > 16)
-    const out = compactBranchDeltaMessages('br_root', delta, 8)
+    const out = compactBranchDeltaMessages('br_root', delta, 8, { windowMessages: 0 })
     assert.equal(out.length, 9, 'summary + 8 most recent messages')
     assertAdjacency(out)
     const summary = out[0]!
@@ -1358,7 +1358,7 @@ describe('branch delta-tail compaction keeps exchange citations', () => {
       ...httpTurn('ex_2', 'GET', `https://user:pw@cdn.local.test/x?token=${QUERY_CANARY}`, 200, 'bob'),
       ...Array.from({ length: 6 }, (_, i) => httpTurn(`ex_${i + 3}`, 'GET', '/api/ping', 200, 'alice')).flat(),
     ]
-    const summary = compactBranchDeltaMessages('br_x', delta, 4)[0]!
+    const summary = compactBranchDeltaMessages('br_x', delta, 4, { windowMessages: 0 })[0]!
     for (const canary of [BODY_CANARY, HEADER_CANARY, QUERY_CANARY, longToken, 'pw@', 'bodyPreview', 'Authorization']) {
       assert.ok(!summary.content.includes(canary), `summary must not include ${canary}`)
     }
@@ -1374,7 +1374,7 @@ describe('branch delta-tail compaction keeps exchange citations', () => {
       delta.push(...httpTurn(`ex_${i}`, 'GET', `/api/items/${i}`, 200, 'alice'))
       // cached duplicate GET re-surfaces an earlier exchangeId
       if (i % 5 === 0) delta.push(...httpTurn('ex_1', 'GET', '/api/items/1', 200, 'alice'))
-      if (delta.length > 16) delta = compactBranchDeltaMessages('br_big', delta, 8)
+      if (delta.length > 16) delta = compactBranchDeltaMessages('br_big', delta, 8, { windowMessages: 0 })
       assert.ok(delta.length <= 17)
       assertAdjacency(delta)
     }
@@ -1385,7 +1385,8 @@ describe('branch delta-tail compaction keeps exchange citations', () => {
     assert.ok(ids.includes('ex_1'), 'a re-cited exchangeId is refreshed to most-recent and survives the cap')
     assert.ok(!ids.includes('ex_2'), 'oldest unique IDs fall off the cap')
     assert.ok(Buffer.byteLength(delta[0]!.content) < 8192)
-    const capped = compactBranchDeltaMessages('br_cap', Array.from({ length: 10 }, (_, i) => httpTurn(`ex_${i}`, 'GET', '/a', 200, 'alice')).flat(), 2, { maxIndexEntries: 3 })
+    const capTurns = Array.from({ length: 10 }, (_, i) => httpTurn(`ex_${i}`, 'GET', '/a', 200, 'alice')).flat()
+    const capped = compactBranchDeltaMessages('br_cap', capTurns, 2, { windowMessages: 0, maxIndexEntries: 3 })
     assert.deepEqual(indexOf(capped[0]!).map(e => e.exchangeId), ['ex_6', 'ex_7', 'ex_8'])
   })
 
@@ -1409,7 +1410,7 @@ describe('branch delta-tail compaction keeps exchange citations', () => {
     assert.deepEqual(compactBranchDeltaMessages('b', small, 8), small)
     // Same cut rule as ContextForkManager.compactBranchTail: a leading run of orphan tool results is folded whole.
     const allTools: ContextMessage[] = [{ role: 'tool', name: 'x', content: '{}' }, { role: 'tool', name: 'y', content: '{}' }]
-    const folded = compactBranchDeltaMessages('b', allTools, 1)
+    const folded = compactBranchDeltaMessages('b', allTools, 1, { windowMessages: 0 })
     assert.equal(folded.length, 1)
     assert.ok(!folded[0]!.content.includes('Recorded exchange index'), 'no index line when nothing was recorded')
   })
