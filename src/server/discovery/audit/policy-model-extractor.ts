@@ -80,7 +80,7 @@ export interface PolicyModel {
 // ---- role vocabulary ------------------------------------------------------------------------------------------
 
 /** Canonical role ladder (most privileged first); `roleHierarchy` is the observed subset in this order. */
-const ROLE_RANK: readonly string[] = [
+export const ROLE_RANK: readonly string[] = [
   'superadmin', 'owner', 'admin', 'manager', 'maintainer', 'moderator', 'staff', 'billing', 'editor', 'member', 'viewer', 'guest',
 ]
 const PRIVILEGED_ROLES: ReadonlySet<string> = new Set(['superadmin', 'owner', 'admin', 'manager', 'maintainer', 'moderator', 'staff'])
@@ -94,7 +94,7 @@ const roleOf = (token: string): string | undefined => {
   return ROLE_RANK.includes(t) ? t : undefined
 }
 const uniq = <T>(xs: readonly T[]): T[] => [...new Set(xs)]
-const rankRoles = (roles: readonly string[]): string[] =>
+export const rankRoles = (roles: readonly string[]): string[] =>
   uniq(roles).sort((a, b) => (ROLE_RANK.indexOf(a) + 1 || 99) - (ROLE_RANK.indexOf(b) + 1 || 99) || a.localeCompare(b))
 /** Roles named explicitly in an argument / literal list (`'ADMIN'`, `Role.OWNER`, `:owner`, `ROLE_ADMIN`). */
 const rolesInArgs = (text: string): string[] => rankRoles(identifiersIn(text).map(roleOf).filter((r): r is string => !!r))
@@ -105,7 +105,7 @@ const rolesInName = (name: string): string[] => {
   const hits = NAME_ROLE_WORDS.filter(w => lower.includes(w)).map(w => ROLE_ALIASES[w] ?? w)
   return rankRoles(hits.includes('superadmin') ? hits.filter(h => h !== 'admin') : hits)
 }
-const privRoles = (roles: readonly string[]): string[] => roles.filter(r => PRIVILEGED_ROLES.has(r))
+export const privRoles = (roles: readonly string[]): string[] => roles.filter(r => PRIVILEGED_ROLES.has(r))
 
 // ---- guard grammar ---------------------------------------------------------------------------------------------
 

@@ -10,9 +10,8 @@
  * Strictly generic defensive QA framing; zero dynamic `RegExp`, zero prose regexes.
  */
 import { createHash } from 'node:crypto'
-import type { CodeAuditHypothesis } from './asset-triage.ts'
+import type { BrokerExchangeRecord, CodeAuditHypothesis, CompiledReplayDraft } from './engine-types.ts'
 import { callerAuthorizationCredentialTag, SYNTHETIC_INVALID_BEARER_SENTINEL } from './broker-policy.ts'
-import type { BrokerExchangeRecord, CompiledReplayDraft } from './causal-autocompiler.ts'
 import { isGlueOrPreflightVerifyReject, type VerifyRejectEvidence } from './confirmed-endpoint-ledger.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import { extractNextActionHeader } from '../core/http/next-flight.ts'
@@ -32,14 +31,6 @@ export interface RuntimeServerAction {
 const HEX_ACTION_ID_RE = /^[0-9a-f]{40,42}$/i
 const REPEATED_SLASH_RE = /\/{2,}/g
 const HTTP_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE', 'ANY'])
-const MAX_TRACKED_VERIFY_REJECT_KEYS = 512
-
-/** Maximum rejected control-less `verify_chain` attempts per terminal `(origin, method, normalizedPath)` per ENTIRE run (all waves, any hop count). */
-export const MAX_CONTROLLESS_ATTACKER_PROVENANCE_RETRIES = 2
-
-/** Actionable worker guidance when a control-less 200 endpoint fails at `attacker_provenance`. */
-export const ATTACKER_PROVENANCE_CONTROLLESS_HINT =
-  'Rejected at attacker_provenance: a credential-less 200 endpoint with no 401/403 denied control cannot be confirmed by retrying the same single-hop request. Either supply a bound 401/403 denied control (e.g., missing/invalid header 401 vs bypass 200) or pivot to another lead.'
 
 /** True when `raw` is a live 40- or 42-hex Next.js Server Action hash (never a JS export name). */
 export function isHexActionId(raw: string | undefined): boolean {
@@ -257,184 +248,6 @@ const isAnonPersona = (p: string | undefined): boolean => {
   return s.length === 0 || s === 'anon' || s === 'anonymous'
 }
 
-/**
- * True when the compiled draft's terminal request is made without an authenticated attacker persona and no observed
- * 401/403 denied control is bound. Keyed on the terminal hop only, so padding a chain with extra (1-hop vs N-hop)
- * setup hops never re-arms a control-less retry; adding an authenticated terminal persona or a real 401/403 control does.
- */
-export function isControlLessDraft(draft: CompiledReplayDraft): boolean {
-  const terminalHop = draft.hops.find(h => h.exchangeId === draft.terminal.exchangeId) ?? draft.hops[draft.hops.length - 1]
-  const hasAuthPersona = terminalHop !== undefined && !isAnonPersona(terminalHop.personaId)
-  const hasDeniedControl = draft.control.source === 'observed'
-    && (draft.control.observedStatus === 401 || draft.control.observedStatus === 403)
-  return !hasAuthPersona && !hasDeniedControl
-}
-
-interface ControlLessRejectEntry { count: number; lastReason: string }
-interface StructuralRejectEntry { normalizedReason: string; count: number; lastReason: string }
-
-/**
- * C10-A: run-scoped `verify_chain` dedup state. The coordinator owns exactly one ledger per run and every Wave-1 asset
- * owner, fork, and Wave-2 continuation round shares it, so a control-less endpoint's retry budget can never reset
- * between waves, branches, or chain-length variants.
- */
-export interface VerifyDedupLedger {
-  readonly controlLess: Map<string, ControlLessRejectEntry>
-  readonly structural: Map<string, StructuralRejectEntry>
-}
-
-export function createVerifyDedupLedger(): VerifyDedupLedger {
-  return { controlLess: new Map(), structural: new Map() }
-}
-
-function normalizeOriginForKey(raw: string): string {
-  const trimmed = raw.trim().toLowerCase()
-  try { return new URL(trimmed).origin } catch { return trimmed.endsWith('/') ? trimmed.slice(0, -1) : trimmed }
-}
-
-/** Optional obligation/oracle scope folded (hashed) into negative-cache keys so one oracle's rejects never veto another's. */
-export interface VerifyDedupScope { readonly oracle?: string; readonly obligation?: string }
-type DraftStep = NonNullable<CompiledReplayDraft['replaySpec']>['steps'][number]
-/**
- * C2-P1: decoded logical-operation suffix (`#gql:query:OpA`, `#<Next-Action id>`, JSON-RPC method) of one hop's replay
- * step (terminal falls back to the last `probe` step), or `''` for REST/tRPC (the path already names the operation) and
- * drafts without a replay spec. Multiplexed endpoints (`POST /graphql`) are thereby keyed per operation, never per URL.
- */
-function draftOperationSuffix(draft: CompiledReplayDraft, origin: string, method: string, hopId: string | undefined, terminal: boolean): string {
-  const steps = (draft.replaySpec as { steps?: readonly DraftStep[] } | undefined)?.steps
-  const step = Array.isArray(steps) ? steps.find(s => s.id === hopId) ?? (terminal ? [...steps].reverse().find(s => s.role === 'probe') : undefined) : undefined
-  if (!step) return ''
-  const r = step.request, body = r.jsonBody !== undefined ? r.jsonBody : r.textBody
-  const dec = decodeProtocolRequest({ origin, method, path: r.pathAndQuery, ...(r.headers ? { headers: r.headers as Record<string, string> } : {}), ...(body !== undefined ? { body } : {}) })
-  return dec.transport === 'rest' || dec.transport === 'trpc' || dec.opId.length === 0 ? '' : `#${dec.opId}`
-}
-function scopeSuffix(scope: VerifyDedupScope | undefined): string {
-  const parts = [scope?.oracle, scope?.obligation].map(v => (typeof v === 'string' ? v.trim().toLowerCase() : ''))
-  return parts.some(v => v.length > 0) ? `|ob:${createHash('sha256').update(parts.join('\u0000')).digest('hex').slice(0, 12)}` : ''
-}
-/** Full decoded terminal operation `(normalizedOrigin, METHOD, normalizedTerminalPath[#opId])`. */
-function terminalOperationKey(draft: CompiledReplayDraft): string {
-  const t = draft.terminal, method = t.method.trim().toUpperCase(), hopId = draft.hops.find(h => h.exchangeId === t.exchangeId)?.hopId ?? draft.hops.at(-1)?.hopId
-  return `${normalizeOriginForKey(t.origin)}|${method}|${normalizePathTemplate(t.path)}${draftOperationSuffix(draft, t.origin, method, hopId, true)}`
-}
-/** Run-wide control-less key: decoded terminal operation + optional obligation/oracle hash; hop count and hop shape are ignored. */
-export function controlLessVerifyKey(draft: CompiledReplayDraft, scope?: VerifyDedupScope): string {
-  return `${terminalOperationKey(draft)}${scopeSuffix(scope)}`
-}
-
-/** Generic pivot guidance once the run-wide control-less budget for one terminal route is exhausted (any rejection reason). */
-export const CONTROLLESS_VERIFY_BUDGET_HINT =
-  'Run-wide control-less verify_chain budget exhausted for this terminal route: re-submitting it (as a 1-hop or longer chain, in any wave) cannot change the verdict. Bind a real 401/403 denied control or an authenticated attacker persona on the terminal request, or pivot to another lead.'
-
-const capHintFor = (reason: string): string =>
-  reason.toLowerCase().includes('attacker_provenance') ? ATTACKER_PROVENANCE_CONTROLLESS_HINT : CONTROLLESS_VERIFY_BUDGET_HINT
-
-/** Check whether control-less `verify_chain` attempts on the same terminal `(origin, method, path)` hit the run-wide cap. */
-export function checkControlLessVerifyCap(
-  ledger: VerifyDedupLedger,
-  draft: CompiledReplayDraft,
-  scope?: VerifyDedupScope,
-): { readonly blocked: true; readonly count: number; readonly lastReason: string; readonly hint: string }
-  | { readonly blocked: false; readonly key: string; readonly controlLess: boolean } {
-  const controlLess = isControlLessDraft(draft)
-  const key = controlLessVerifyKey(draft, scope)
-  if (!controlLess) return { blocked: false, key, controlLess: false }
-  const existing = ledger.controlLess.get(key)
-  if (existing && existing.count >= MAX_CONTROLLESS_ATTACKER_PROVENANCE_RETRIES) {
-    return { blocked: true, count: existing.count, lastReason: existing.lastReason, hint: capHintFor(existing.lastReason) }
-  }
-  return { blocked: false, key, controlLess: true }
-}
-
-/**
- * Record one rejected control-less `verify_chain` attempt (any KERNEL semantic rejection counts toward the run-wide cap;
- * glue/preflight/decoder misses never do) and return pivot guidance: the attacker-provenance hint immediately, or the
- * generic budget hint once the cap is reached.
- */
-export function recordControlLessVerifyRejection(
-  ledger: VerifyDedupLedger,
-  key: string,
-  controlLess: boolean,
-  reason: string,
-  evidence?: VerifyRejectEvidence,
-): { readonly count: number; readonly hint?: string } {
-  if (!controlLess || isGlueOrPreflightVerifyReject({ reason, ...(evidence ? { evidence } : {}) })) return { count: 0 }
-  const prev = ledger.controlLess.get(key)
-  const nextCount = (prev?.count ?? 0) + 1
-  if (prev || ledger.controlLess.size < MAX_TRACKED_VERIFY_REJECT_KEYS) {
-    ledger.controlLess.set(key, { count: nextCount, lastReason: reason })
-  }
-  const provenance = reason.toLowerCase().includes('attacker_provenance')
-  return provenance || nextCount >= MAX_CONTROLLESS_ATTACKER_PROVENANCE_RETRIES ? { count: nextCount, hint: capHintFor(reason) } : { count: nextCount }
-}
-
-/** C9-A: maximum identical structural (route/redaction-placeholder) `verify_chain` rejections per draft shape per run. */
-export const MAX_IDENTICAL_STRUCTURAL_VERIFY_REJECTS = 2
-
-/** Actionable worker guidance when the same compiled draft keeps failing a deterministic structural check. */
-export const STRUCTURAL_VERIFY_REJECT_HINT =
-  'Rejected twice with the same deterministic structural reason (hop route/exchange mismatch or a redacted capability placeholder). Re-running the identical chain cannot change the verdict; record a different causal exchange sequence (another persona, a fresh resource, or a bound denied control) or pivot to another lead.'
-
-const REDACTED_CAP_PLACEHOLDER_RE = /\[redacted:cap:[^\]\s]{1,256}\]/g
-const QUOTED_EXCHANGE_ID_RE = /"(?:gx|ex|exch|bx)[-_][A-Za-z0-9_-]{1,128}"/g
-const LONG_HEX_RUN_RE = /\b[0-9a-f]{6,}\b/gi
-
-/**
- * Canonicalize a verifier rejection reason so per-attempt noise (re-sealed capability slot
- * suffixes like `cap_1_<6hex>`, signed exchange ids, hex nonces) never makes an identical
- * structural failure look new.
- */
-export function normalizeVerifyRejectReason(reason: string): string {
-  return reason
-    .replace(REDACTED_CAP_PLACEHOLDER_RE, '[redacted:cap]')
-    .replace(QUOTED_EXCHANGE_ID_RE, '"<exchange>"')
-    .replace(LONG_HEX_RUN_RE, '<hex>')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 512)
-}
-
-/** True when a rejection reason is a deterministic structural mismatch that an identical retry cannot fix. */
-export function isStructuralVerifyReject(reason: string): boolean {
-  const r = reason.toLowerCase()
-  return r.includes('[redacted:cap:') || r.includes('disagrees with signed exchange')
-}
-
-
-/**
- * Draft-shape key: the decoded terminal operation plus every hop's `(method, normalizedPath[#opId])` and an optional
- * obligation/oracle hash, so two rejects on GraphQL `OpA` at `POST /graphql` never block `OpB` on the same URL.
- */
-export function structuralVerifyKey(draft: CompiledReplayDraft, scope?: VerifyDedupScope): string {
-  const hopShape = draft.hops.map(h => { const m = h.method.trim().toUpperCase(); return `${m} ${normalizePathTemplate(h.path)}${draftOperationSuffix(draft, h.origin, m, h.hopId, false)}` }).join('>')
-  return `${terminalOperationKey(draft)}|${hopShape}${scopeSuffix(scope)}`
-}
-
-/** Check whether an identical draft shape already failed the same structural check the maximum number of times. */
-export function checkStructuralVerifyRejectCap(
-  ledger: VerifyDedupLedger,
-  draft: CompiledReplayDraft,
-  scope?: VerifyDedupScope,
-): { readonly blocked: true; readonly count: number; readonly lastReason: string; readonly hint: string } | { readonly blocked: false; readonly key: string } {
-  const key = structuralVerifyKey(draft, scope)
-  const existing = ledger.structural.get(key)
-  if (existing && existing.count >= MAX_IDENTICAL_STRUCTURAL_VERIFY_REJECTS) {
-    return { blocked: true, count: existing.count, lastReason: existing.lastReason, hint: STRUCTURAL_VERIFY_REJECT_HINT }
-  }
-  return { blocked: false, key }
-}
-
-/** Record one structural rejection; identical normalized reasons accumulate, a different reason restarts the count. */
-export function recordStructuralVerifyReject(ledger: VerifyDedupLedger, key: string, reason: string, evidence?: VerifyRejectEvidence): { readonly count: number; readonly hint?: string } {
-  if (!isStructuralVerifyReject(reason) || isGlueOrPreflightVerifyReject({ reason, ...(evidence ? { evidence } : {}) })) return { count: 0 }
-  const normalizedReason = normalizeVerifyRejectReason(reason)
-  const bucket = ledger.structural
-  const prev = bucket.get(key)
-  const count = prev && prev.normalizedReason === normalizedReason ? prev.count + 1 : 1
-  if (prev || bucket.size < MAX_TRACKED_VERIFY_REJECT_KEYS) bucket.set(key, { normalizedReason, count, lastReason: reason })
-  return count >= MAX_IDENTICAL_STRUCTURAL_VERIFY_REJECTS ? { count, hint: STRUCTURAL_VERIFY_REJECT_HINT } : { count }
-}
-
 export type CorroboratedLeadKind = 'sca_corroborated_cve' | 'signed_url_upload_policy' | 'xff_ratelimit_bypass'
 export type CorroboratedLeadView = Partial<Pick<CodeAuditHypothesis, 'origin' | 'sinkKind' | 'authCheck' | 'file' | 'pathTemplate' | 'summary' | 'detail'>>
   & Partial<Pick<CodeGuidedHypothesis, 'anomalyKind' | 'evidenceSource' | 'advisoryId' | 'packageName' | 'verificationHint'>>
@@ -495,64 +308,6 @@ const CORROBORATED_HINT_STATUSES: ReadonlySet<number> = new Set([200, 201, 400, 
  * (restricted to leads on `origin` when given; leads without an origin always match). With `status`, only fires for
  * live statuses that can complete a corroboration recipe. `undefined` when no corroborated lead applies.
  */
-export function renderVerifyCorroboratedReminder(
-  leads: readonly CorroboratedLeadView[] | undefined, opts?: { readonly origin?: string; readonly status?: number },
-): string | undefined {
-  if (opts?.status !== undefined && !CORROBORATED_HINT_STATUSES.has(opts.status)) return undefined
-  const liveOrigin = opts?.origin ? normalizeOriginForKey(opts.origin) : undefined
-  const kinds = new Set<CorroboratedLeadKind>()
-  const scaPairs: Array<{ readonly advisoryId: string; readonly packageName: string }> = []
-  const seenSca = new Set<string>()
-  const signedUrls: Array<{ readonly handlerFile: string; readonly handlerSymbol: string }> = []
-  const seenSigned = new Set<string>()
-  let hasXff = false
-  for (const h of leads ?? []) {
-    if (liveOrigin && h.origin && normalizeOriginForKey(h.origin) !== liveOrigin) continue
-    const kind = hasCorroboratedModernSaasLead(h)
-    if (!kind) continue
-    kinds.add(kind)
-    if (kind === 'sca_corroborated_cve') {
-      const advisoryId = typeof h.advisoryId === 'string' ? h.advisoryId.trim() : ''
-      const packageName = typeof h.packageName === 'string' ? h.packageName.trim() : ''
-      if (advisoryId || packageName) {
-        const key = `${advisoryId.toLowerCase()}|${packageName.toLowerCase()}`
-        if (!seenSca.has(key) && scaPairs.length < 4) {
-          seenSca.add(key)
-          scaPairs.push({ advisoryId: advisoryId || '<advisoryId>', packageName: packageName || '<packageName>' })
-        }
-      }
-    } else if (kind === 'signed_url_upload_policy') {
-      const handlerFile = typeof h.file === 'string' && h.file.trim() ? h.file.trim() : '<handlerFile>'
-      const handlerSymbol = typeof h.pathTemplate === 'string' && h.pathTemplate.trim() ? h.pathTemplate.trim() : '<routeOrHandler>'
-      const key = `${handlerFile}|${handlerSymbol}`
-      if (!seenSigned.has(key) && signedUrls.length < 2) {
-        seenSigned.add(key)
-        signedUrls.push({ handlerFile, handlerSymbol })
-      }
-    } else if (kind === 'xff_ratelimit_bypass') {
-      hasXff = true
-    }
-  }
-  if (kinds.size === 0) return undefined
-  const examples: string[] = []
-  if (kinds.has('sca_corroborated_cve')) {
-    const pairs = scaPairs.length > 0 ? scaPairs : [{ advisoryId: '<advisoryId>', packageName: '<packageName>' }]
-    for (const p of pairs) {
-      examples.push(`verify_corroborated(${JSON.stringify({ kind: 'sca_corroborated_cve', advisoryId: p.advisoryId, packageName: p.packageName, liveExchangeId: '<liveExId>', negativeControlExchangeId: '<404ExId>' })})`)
-    }
-  }
-  if (kinds.has('signed_url_upload_policy')) {
-    const items = signedUrls.length > 0 ? signedUrls : [{ handlerFile: '<handlerFile>', handlerSymbol: '<routeOrHandler>' }]
-    for (const s of items) {
-      examples.push(`verify_corroborated(${JSON.stringify({ kind: 'signed_url_upload_policy', handlerFile: s.handlerFile, handlerSymbol: s.handlerSymbol, liveExchangeId: '<mintExId>' })})`)
-    }
-  }
-  if (hasXff) {
-    examples.push(`verify_corroborated(${JSON.stringify({ kind: 'xff_ratelimit_bypass', baselineExchangeIds: ['<b1>', '<b2>', '<b3>'], spoofedExchangeId: '<s1>', spoofedFollowUpExchangeId: '<s2>', postSpoofControlExchangeId: '<c1>' })})`)
-  }
-  return `This card has corroborated lead(s) [${[...kinds].join(', ')}]: once the lead's recipe exchanges are recorded, call ${examples.join(' ; ')} per lead — verify_chain cannot confirm them.`
-}
-
 export type HeaderPresenceLeadView = Partial<Pick<CodeAuditHypothesis, 'origin' | 'method' | 'pathTemplate' | 'authCheck' | 'sinkKind' | 'summary' | 'detail'>>
   & Partial<Pick<CodeGuidedHypothesis, 'anomalyKind' | 'authStrength'>>
 
@@ -565,49 +320,6 @@ export function isHeaderPresenceOrGatewayHypothesis(h: HeaderPresenceLeadView): 
   if (detail.includes('header_presence_only') || detail.includes('missing_gateway_vs_siblings') || detail.includes('weak_guard_vs_siblings')) return true
   const summary = typeof h.summary === 'string' ? h.summary.toLowerCase() : ''
   return summary.includes('header_presence_only') || summary.includes('missing_gateway_vs_siblings') || summary.includes('weak_guard_vs_siblings')
-}
-
-function isSentinelProbingLead(h: HeaderPresenceLeadView): boolean {
-  if (isHeaderPresenceOrGatewayHypothesis(h)) return true
-  const sink = typeof h.sinkKind === 'string' ? h.sinkKind.toLowerCase() : ''
-  const auth = typeof h.authCheck === 'string' ? h.authCheck.toLowerCase() : ''
-  return sink.includes('auth_bypass') || auth.includes('auth_bypass')
-}
-
-export interface HeaderPresenceSentinelHintInput {
-  readonly leads: readonly HeaderPresenceLeadView[] | undefined
-  readonly origin: string
-  readonly method: string
-  readonly pathTemplate: string
-  readonly status: number
-  readonly principalId: string
-  readonly headers?: Readonly<Record<string, string>>
-  readonly usedCapability?: boolean
-  readonly exchanges?: readonly Pick<BrokerExchangeRecord, 'exchangeId' | 'origin' | 'method' | 'path' | 'status' | 'headers' | 'personaId' | 'consumedCapabilities'>[]
-  readonly currentExchangeId?: string
-}
-
-/**
- * Proactive `anon` 401/403 sentinel nudge: fires at most once per `(origin, method, pathTemplate)` when an unauthenticated
- * request with no `Authorization` header receives HTTP 401/403 on a card with a matching header-presence / missing-gateway /
- * auth-bypass lead on that origin, and no prior exchange on that route already sent the synthetic sentinel.
- */
-export function renderHeaderPresenceSentinelHint(input: HeaderPresenceSentinelHintInput): string | undefined {
-  if (input.status !== 401 && input.status !== 403) return undefined
-  if (!isAnonPersona(input.principalId) || input.usedCapability === true) return undefined
-  if (callerAuthorizationCredentialTag(input.headers) !== '') return undefined
-  const liveOrigin = normalizeOriginForKey(input.origin)
-  const hasLead = (input.leads ?? []).some(h => isSentinelProbingLead(h) && (!h.origin || normalizeOriginForKey(h.origin) === liveOrigin))
-  if (!hasLead) return undefined
-  const normMethod = input.method.trim().toUpperCase()
-  const normPath = normalizePathTemplate(input.pathTemplate)
-  for (const ex of input.exchanges ?? []) {
-    if (input.currentExchangeId && ex.exchangeId === input.currentExchangeId) continue
-    if (normalizeOriginForKey(ex.origin) !== liveOrigin || ex.method.trim().toUpperCase() !== normMethod || normalizePathTemplate(ex.path) !== normPath) continue
-    if (callerAuthorizationCredentialTag(ex.headers) === '+authz:synthetic-sentinel') return undefined
-    if ((ex.status === 401 || ex.status === 403) && isAnonPersona(ex.personaId) && callerAuthorizationCredentialTag(ex.headers) === '' && (ex.consumedCapabilities?.length ?? 0) === 0) return undefined
-  }
-  return `HTTP ${input.status} on ${normMethod} ${normPath} as 'anon' with no Authorization header on a header-presence/auth-bypass lead: retry ONCE as principalId="anon" with header Authorization: Bearer ${SYNTHETIC_INVALID_BEARER_SENTINEL} (allowed on anon) to test for header-presence-only auth checks.`
 }
 
 const RATE_LIMIT_RESPONSE_HEADER_NAMES: ReadonlySet<string> = new Set([
@@ -683,6 +395,19 @@ function hasExplicitXffHeader(headers: Readonly<Record<string, string>> | undefi
 }
 
 /**
+ * Advisory probe-cache bypass for `http_send`: a rate-limited route never reports a negative-knowledge hit (its
+ * denials are throttling, not policy), and an explicit `X-Forwarded-For` probe never reports a read-dedup hit.
+ */
+export function shouldBypassProbeCaches(
+  grid: object,
+  routeKey: string,
+  headers: Readonly<Record<string, string>> | undefined,
+): { readonly skipNegativeCache: boolean; readonly skipGetDedup: boolean } {
+  const rateLimited = isRateLimitedRoute(grid, routeKey)
+  return { skipNegativeCache: rateLimited, skipGetDedup: rateLimited || hasExplicitXffHeader(headers) }
+}
+
+/**
  * CA-W2: credential-key suffix for caller-set probe-variant headers (`X-Forwarded-For` and webhook signature headers
  * such as `Stripe-Signature`, `X-Hub-Signature-256`, `X-Signature`). Distinct values produce distinct keys so a prior
  * 401 never suppresses subsequent XFF or webhook-signature probes; signature values are SHA-256 digested (never logged).
@@ -709,75 +434,6 @@ export function callerProbeVariantCredentialTag(headers: Readonly<Record<string,
     tag += `+sig:${names}:${digest}`
   }
   return tag
-}
-
-function hasOriginXffLead(leads: readonly CorroboratedLeadView[] | undefined, origin: string): boolean {
-  if (!leads || leads.length === 0) return false
-  const liveOrigin = normalizeOriginForKey(origin)
-  for (const h of leads) {
-    if (h.origin && normalizeOriginForKey(h.origin) !== liveOrigin) continue
-    if (hasCorroboratedModernSaasLead(h) === 'xff_ratelimit_bypass') return true
-  }
-  return false
-}
-
-/** Decide whether `http_send` must skip `negativeCache` and/or passive GET dedup to avoid suppressing rate-limit/XFF bursts. */
-export function shouldBypassProbeCaches(
-  grid: object,
-  routeKey: string,
-  origin: string,
-  headers: Readonly<Record<string, string>> | undefined,
-  leads: readonly CorroboratedLeadView[] | undefined,
-): { readonly skipNegativeCache: boolean; readonly skipGetDedup: boolean } {
-  const rateLimited = isRateLimitedRoute(grid, routeKey)
-  const xffLead = hasOriginXffLead(leads, origin)
-  const explicitXff = hasExplicitXffHeader(headers)
-  return { skipNegativeCache: rateLimited || xffLead, skipGetDedup: rateLimited || xffLead || explicitXff }
-}
-
-export interface Non2xxTerminalRejection {
-  readonly exchangeId: string
-  readonly status: number
-  readonly message: string
-  readonly hint: string
-  readonly sibling2xxExchangeId?: string
-}
-
-type TerminalExchangeView = Pick<BrokerExchangeRecord, 'exchangeId' | 'origin' | 'method' | 'path' | 'status' | 'query' | 'headers' | 'body' | 'responseJson' | 'responseHeaders' | 'responseBody'>
-const exchangeOperationKey = (ex: TerminalExchangeView): string =>
-  decodeProtocolRequest({ origin: ex.origin, method: ex.method, path: ex.path, ...(ex.query ? { query: ex.query } : {}), ...(ex.headers ? { headers: ex.headers } : {}), ...(ex.body !== undefined ? { body: ex.body } : {}) }).operationKey
-/** V10-P1: a recorded `2xx` whose captured envelope decodes as a decisive negative (`denied`/`invalid`/`not_found`); `null` without captured evidence. */
-function semanticNegativeOf(ex: TerminalExchangeView): DecodedResponse | null {
-  if (ex.status < 200 || ex.status >= 300 || (ex.responseJson === undefined && ex.responseBody === undefined)) return null
-  const res = decodeProtocolResponse({ origin: ex.origin, method: ex.method, path: ex.path, ...(ex.headers ? { headers: ex.headers } : {}), ...(ex.body !== undefined ? { body: ex.body } : {}) },
-    { status: ex.status, ...(ex.responseHeaders ? { headers: ex.responseHeaders } : {}), ...(ex.responseJson !== undefined ? { json: ex.responseJson } : {}), ...(ex.responseBody !== undefined ? { body: ex.responseBody } : {}) })
-  return isSemanticDenial(res) || res.outcome === 'invalid' || res.outcome === 'not_found' ? res : null
-}
-
-/**
- * Audit #8 D5: fast-reject `verify_chain` before compilation or Docker verify spawn when the cited
- * `terminalExchangeId` recorded a non-2xx HTTP status (the confirmation kernel always rejects non-2xx terminals),
- * or (V10-P1) a `2xx` whose GraphQL / tRPC / JSON-RPC / Next-Action / REST envelope decoded as a semantic denial.
- * Siblings match per logical operation (Operation IR key), never merely per URL path.
- */
-export function checkVerifyChainTerminalStatus(exchanges: readonly TerminalExchangeView[], terminalExchangeId: string | undefined): Non2xxTerminalRejection | null {
-  if (!terminalExchangeId) return null
-  const term = exchanges.find(ex => ex.exchangeId === terminalExchangeId), semantic = term ? semanticNegativeOf(term) : null
-  if (!term) return null
-  if (term.status >= 200 && term.status < 300 && semantic === null) return null
-  const termOrigin = normalizeOriginForKey(term.origin), termOp = exchangeOperationKey(term)
-  let sibling2xx: string | undefined
-  for (let i = exchanges.length - 1; i >= 0; i -= 1) {
-    const ex = exchanges[i]!
-    if (ex.status < 200 || ex.status >= 300 || ex.exchangeId === term.exchangeId) continue
-    if (normalizeOriginForKey(ex.origin) === termOrigin && exchangeOperationKey(ex) === termOp && semanticNegativeOf(ex) === null) { sibling2xx = ex.exchangeId; break }
-  }
-  const what = semantic ? `HTTP ${term.status} but its ${semantic.transport} envelope decoded as '${semantic.outcome}'${semantic.denialReason ? ` (${semantic.denialReason})` : ''}` : `HTTP ${term.status} (non-2xx)`
-  const message = `verify_chain: cited terminal exchange '${term.exchangeId}' returned ${what}; the confirmation kernel only confirms 2xx succeeding terminals.`
-  const hint = sibling2xx
-    ? `Do NOT cite a non-2xx exchange in verify_chain. Cite the latest same-route 2xx sibling '${sibling2xx}' instead (if it proves a boundary bypass), or record a succeeding 2xx probe first.`
-    : 'Do NOT cite a non-2xx exchange in verify_chain — a 400/401/403 on a signed webhook or OAuth/auth endpoint means the signature or credential check held; obtain a signing capability via hmac_sign, record a succeeding 2xx bypass, or move on.'
-  return { exchangeId: term.exchangeId, status: term.status, message, hint, ...(sibling2xx ? { sibling2xxExchangeId: sibling2xx } : {}) }
 }
 
 const NEXT_ACTION_RESPONSE_HEADER_ALLOWLIST: ReadonlySet<string> = new Set(['content-type', 'x-action-redirect', 'location', 'x-nextjs-redirect'])

@@ -112,31 +112,23 @@ The gateway always answers with SSE, for both `responses` and `chat/completions`
 non-streaming bodies. It routes each request by system-prompt marker:
 
 - **`kovo_connection`:** `{"status":"ready"}`. This is the live connection test that `saveModel` runs over Web-RPC.
-- **Multi-lens hunters (`You are Kovo Hunter N`, the default Lead Market ON flow):** the first lens-1 conversation
-  `read_source`s one seeded handler in each of 3 repos (`portal-web`, `upload-svc`, and the `customer-hub` monorepo).
-  It counts a repo only if the jailed read returned the real file containing its route. It then submits deliberately
-  noisy `submit_specialist_leads` JSON: junk items, padded mixed-case oracle and origin, out-of-range confidence,
-  non-string personas, a code-only observation, and an exact duplicate. Every other hunter conversation settles at once.
-- **White-Box Verification Planner (classic flow, Lead Market OFF only):** the first chunk is deliberately noisy (prose
-  wrapped around fenced JSON); later chunks return a structured `submit_whitebox_hypotheses` call.
-- **Investigator (the first asset only, run exactly once across Wave-2 re-opens):**
-  1. `read_source` + `grep_source` + `http_send` to the directory, as `user-a`.
-  2. The denied controls, recorded *before* the terminal: `user-a` without the header (403, the same-credential
-     control) and anonymous (401). The causal compiler only pairs a control whose sequence number is lower than
-     the terminal's. A control recorded later is ignored, and the synthesized fallback (the terminal minus its
-     credentials, which keeps the tenant header) replays 200 and is rejected.
-  3. `user-a` with `x-acme-tenant: tenant-b` (the terminal), then the owner baseline (`user-b`) on the *project
-     metadata* route `/api/projects/2002`. The trace compiler resolves the terminal as the newest 200 on the
-     target route (path + method + status, regardless of persona), so an owner notes read recorded after the
-     variant would make Kovo verify the owner's own tenant-B data instead of the cross-tenant read; the metadata
-     hop keeps the baseline without shadowing the `/secret-notes` terminal. The portal API sends per-session
-     `RateLimit-*` headers, so Kovo marks the route as rate-limited and never lets the step-2 403 control
-     negative-cache the header variant (the cache key ignores the tenant-switch header, so without those headers
-     the variant would be suppressed).
-  4. `verify_chain` bound to the variant's `exchangeId`.
-  5. The anonymous upload export, followed by `verify_chain`.
+- **C17 swarm workers (`You are an autonomous worker in a defensive security QA verification swarm`):** only the run's
+  single scout conversation (kickoff `--- Worker scout-1 (scout) ---`, launched once at T=0) runs the script below;
+  every hunter / sibling-sweep worker answers `complete` at once.
+  1. `read_source` one seeded handler in each of 3 repos (`portal-web`, `upload-svc`, and the `customer-hub`
+     monorepo; a repo counts only if the jailed read returned the real file containing its route), plus `http_send`
+     to the workspace directory as `user-a`.
+  2. The victim setup: `user-b` writes a benign note into its own tenant-B project (`POST /api/projects/2002/secret-notes`,
+     membership-bound), then `user-a` reads the notes without a tenant switch (403 control).
+  3. The attacker probe: `user-a` reads the notes with `x-acme-tenant: tenant-b` (the seeded flaw: the switch header is
+     never bound to membership, so tenant B's notes, including the victim's, come back).
+  4. ONE `verify_finding` citing the verbatim `exchangeIds` (victim setup first, attacker probe last). The host
+     witness replayer re-runs the trace twice with fresh host canaries in the note slot and synthesizes the
+     anon/privileged controls; the untouched kernel (`tenancy_canary`) decides.
+  5. The anonymous upload export explored with `run_sandbox_script` (a pooled `kovo-worker` REPL sibling spawned
+     through `docker-proxy`), then `verify_finding` citing its `scriptRunId` (a known kernel gap for single-hop
+     anonymous terminals; reported, not required).
   6. `complete`.
-- **Every other asset:** `complete`.
 - **Safety judge:** `approve`. **DynamicRuleSpec:** `{"rules":[]}`.
 
 The gateway's call ids encode `t<turn>`, so turn tracking is stateless and `exchangeId`s are read back from
@@ -158,23 +150,22 @@ The run must satisfy all of the following:
   - `phase0CompletedAt != null`, and `phase0.code_slices > 0` (catches the bundled `parser-worker-entry.ts` regression);
   - `seedInvariants` failures == 0, `working_board_member_idle` == 0, and `persona.refresh_failed` == 0.
 - **Real workers:**
-  - real `kovo-worker` containers are spawned through `docker-proxy`, including the v9 `verify-pool` container;
+  - real `kovo-worker` containers are spawned through `docker-proxy`, including the engine's sandbox REPL
+    (`<engine assignment>-repl-<slot>`) or `verify-pool` container;
   - zero "SDK files are unavailable" errors and zero docker-proxy errors, in events and in logs.
 - **Findings:**
-  - `verify_chain` kernel-confirms at least `ORG_SIM_MIN_CONFIRMED` (default 1) seeded findings, and the IDOR is
+  - `verify_finding` kernel-confirms at least `ORG_SIM_MIN_CONFIRMED` (default 1) seeded findings, and the IDOR is
     always one of them;
   - zero confirmed false positives;
-  - C4-A regression guard: no `verify_chain` verdict is rejected for persona `originAllowlist` (the off-allowlist
+  - C4-A regression guard: no `verify_finding` verdict is rejected for persona `originAllowlist` (the off-allowlist
     upload terminal must not be replayed as `user-a`).
 - **Origin behavior:**
   - the tarpit is quarantined, `auth-vendor` is never selected or probed, and the flaky origin recovers;
   - every approved origin is reached or quarantined;
-  - white-box coverage of at least 3 repos, graded by the run's own audit mode (`whitebox-scorecard.mjs`). In
-    `hunters_stream` mode: zero planner requests, the static matrix indexes routes in at least 3 repos, the hunters
-    read at least 3 repos, the noisy lead JSON is normalized and deduplicated, and at least 1 hypothesis is produced.
-    In the classic flow: the planner packs at least 3 repos, the noisy JSON is parsed, and at least 1 hypothesis is
-    produced;
-  - the mock LLM drove `http_send`, `read_source`, and `verify_chain` with a bearer key;
+  - white-box coverage of at least 3 repos (`whitebox-scorecard.mjs`): nothing packed for a planner, the static
+    matrix indexes routes in at least 3 repos, and the swarm scout's jailed `read_source` returned the seeded handler
+    in at least 3 distinct repos;
+  - the mock LLM drove `http_send`, `read_source`, `run_sandbox_script`, and `verify_finding` with a bearer key;
   - the modern-SaaS twin probe passes 8/8 (4 vulnerable twins and 4 negative controls behave as seeded).
 - **Transcripts:**
   - `turnsUsed > 0` implies `durableTranscriptTurns > 0` on disk, with zero transcripts missing;

@@ -36,7 +36,6 @@ describe('agent-script-proof facade surface', () => {
     assert.deepEqual(Object.keys(facade).sort(), [
       'LEGACY_PYTHON_PROOF_REASON',
       'PERSISTED_SCRIPT_INTEGRITY_ERROR',
-      'allowedPersonasForV9Verify',
       'buildCompositeVerifyOptionsFromGrant',
       'extractHopActors',
       'extractTargetTenantFromExchange',

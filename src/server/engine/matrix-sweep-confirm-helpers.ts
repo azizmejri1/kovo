@@ -16,7 +16,7 @@ import type { HostCanaryMintRecord, IntraTenantRolePremise, RoleDefiningEffectKi
 import { decodeProtocolRequest, decodeProtocolResponse } from '../protocol/operation-ir.ts'
 import { extractBaselineObjectIds, extractChildFkRefValues } from '../verify/inline/live-tenancy-baseline-helpers.ts'
 import { evaluateMatrixTenancyCorroboration, type MatrixTenancyCorroborationOutcome } from '../verify/inline/matrix-tenancy-corroborator.ts'
-import type { ScopedProofLedger } from '../verify/inline/prove-hypothesis-types.ts'
+import type { ScopedProofLedger } from './engine-types.ts'
 import { getRunCanaryRegistry, type RunCanaryRegistry } from './entity-factory.ts'
 import type { MatrixSweepAnomaly, MatrixSweepHttpRequest, MatrixSweepHttpResponse } from './matrix-sweep.ts'
 import { isTrpcPath, materializeMultiParamPath, normalizeSecondaryFkField } from './matrix-sweep-protocol-slots.ts'

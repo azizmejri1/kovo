@@ -48,13 +48,13 @@ const SKIP_DIRS: ReadonlySet<string> = new Set(['node_modules', 'dist', 'build',
 
 export const TOOLS_FILE = 'src/server/engine/option7-tools.ts'
 export const SCHEMA_FILE = 'src/server/engine/live-turn-driver.ts'
-export const PROMPT_FILE = 'src/server/engine/prompt-views.ts'
+export const PROMPT_FILE = 'src/server/engine/swarm-worker.ts'
 export const SKILLS_DIR = 'src/skills'
 export const DISPATCH_FN = 'executeInvestigatorAction'
 export const SCHEMA_CONST = 'OPTION7_PI_TOOLS'
-export const VERDICT_TOOL = 'prove_hypothesis'
-export const VERDICT_SCHEMA_CONST = 'PROVE_HYPOTHESIS_PI_TOOL'
-export const VERDICT_PROMPT_CONST = 'PROVE_HYPOTHESIS_PROMPT_RULE'
+export const VERDICT_TOOL = 'verify_finding'
+export const VERDICT_SCHEMA_CONST = 'VERIFY_FINDING_PI_TOOL'
+export const VERDICT_PROMPT_CONST = 'VERIFY_FINDING_PROMPT_RULE'
 const SKILL_TOOL_CALL_RE = /(?<![.\w$])([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\(/g
 
 export type SeamRule = 'pipeline_flag' | 'unregistered_tool' | 'unresolved_schema' | 'verdict_tool_orphan' | 'orphan_skill' | 'phantom_skill_tool' | 'missing_seam_file'

@@ -1,0 +1,308 @@
+/**
+ * C17-E8 `TraceToKernelCompiler` — settles witness-replayed rounds against the UNTOUCHED confirmation kernel.
+ *
+ * Every round produced by `replayTraceWithHostCanaries` is projected (`buildRecordedExchangesFromFactLog`) and judged
+ * by `evaluateLiveTenancyOrRbac` (the pure synchronous `tenancy_canary` / `intra_tenant_rbac_bfla` kernel path) with
+ * the round-scoped host mint ledger and its synthesized arm ids. A finding is confirmed ONLY when every round
+ * confirms; the first rejecting round yields a non-fatal structured diagnostic. Confirmed findings persist through
+ * the authoritative `FindingSink`. Nothing here weakens or re-implements a kernel predicate.
+ */
+import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
+import { HostFactLog } from '../../host-fact-log.ts'
+import type {
+  IntraTenantRbacInput,
+  IntraTenantRbacVerdict,
+  IntraTenantRolePremise,
+} from '../../kernel/index.ts'
+
+/** Create an empty run/session `HostFactLog` (verify-layer factory so engine modules avoid direct kernel value imports). */
+export const createHostFactLog = (): HostFactLog => new HostFactLog()
+import { redact, type NamedSecret } from '../../redact.ts'
+import { buildRecordedExchangesFromFactLog } from '../adjudicator/transcript-adjudicator.ts'
+import { persistV11Kis, type V11KisSink } from '../adjudicator/v11-claim-adjudicator.ts'
+import { captureIntraTenantRbacSnapshot } from '../replay/kernel-input-snapshot.ts'
+import type { FindingSink } from '../finding-sink.ts'
+import {
+  buildMinimalTenancyReplaySpec,
+  evaluateLiveTenancyOrRbac,
+  type LiveTenancyOracleId,
+  type LiveTenancyVerificationOutcome,
+} from '../inline/live-tenancy-verifier.ts'
+import type {
+  WitnessReplayFailure,
+  WitnessReplayResult,
+  WitnessReplayRound,
+  WitnessReplaySuccess,
+} from './trace-witness-replayer.ts'
+
+// kovo-cap: render:investigator-facing rejection preview
+const RESPONSE_PREVIEW_CHARS = 240
+// kovo-cap: render:exchange ids listed on the persisted finding row (full set stays in the artifact)
+const MAX_FINDING_EXCHANGE_IDS = 16
+
+export interface KernelEvaluationsEvent {
+  readonly type: 'swarm.verify_finding.kernel_evaluations'
+  readonly oracleId: string
+  readonly confirmed: boolean
+  readonly rounds: number
+}
+
+export interface SettleKernelVerdictInput {
+  readonly replay: WitnessReplayResult
+  readonly personas: ReadonlyMap<string, ResolvedPersona>
+  /** Defaults by persona tenancy: same-tenant attacker/victim => `intra_tenant_rbac_bfla`, else `tenancy_canary`. */
+  readonly oracle?: LiveTenancyOracleId
+  /** Host-verified role premises (`attestSiblingRolePremise` / policy model) — never investigator-authored. */
+  readonly hostRolePremises?: readonly IntraTenantRolePremise[]
+  readonly sink?: FindingSink
+  readonly secrets?: readonly NamedSecret[]
+  readonly emit?: (event: KernelEvaluationsEvent) => void
+  /** Fresh diagnostic KIS sink per RBAC kernel evaluation (feeds the C19 review-lead tap); never alters a verdict. */
+  readonly kisSink?: () => V11KisSink | undefined
+}
+
+export interface KernelVerdictConfirmed {
+  readonly verified: true
+  readonly oracleId: string
+  readonly vulnClass: string
+  readonly reason: string
+  readonly roundsConfirmed: number
+  readonly exchangeIds: readonly string[]
+  readonly findingId: string | null
+  readonly findingCreated: boolean
+}
+export interface KernelVerdictRejected {
+  readonly verified: false
+  readonly failureCode: string
+  /** `witness_replay` (could not build the replay) or `kernel:<oracleId>` (the kernel rejected a round). */
+  readonly rejectedBy: string
+  readonly offendingKey: string | null
+  readonly responsePreview: string
+  readonly nextHint: string
+  readonly round: number | null
+  /** Host-side only: the rejecting round's replayed attacker probe (keys its KIS snapshot for the review-lead tap). */
+  readonly probeExchangeId?: string
+}
+export type KernelVerdictSettlement = KernelVerdictConfirmed | KernelVerdictRejected
+
+/** Recovery guidance per structured failure code (kernel `rejectedBy` codes and replay failure codes). */
+const NEXT_HINTS: Readonly<Record<string, string>> = Object.freeze({
+  trace_not_found:
+    'Cite hostExchangeIds returned by http_send in this session (or a scriptRunId / reproducer).',
+  no_attacker_terminal:
+    'The terminal exchange must be sent by an approved attacker persona (not anon).',
+  no_victim_setup:
+    'Include the victim persona creating the target object before the attacker request.',
+  victim_seed_slot_missing:
+    'Have the victim create an object whose stored text fields are returned to readers.',
+  frame_compile_failed:
+    'Re-send the trace with a well-formed request body for its protocol envelope.',
+  readback_unavailable:
+    'Include a victim read of the mutated object so the effect can be read back.',
+  transport_error:
+    'The target was unreachable during witness replay; retry once the origin responds.',
+  public_route_or_anon_canary_leak:
+    'The anonymous control also succeeded: the route is public, not an isolation bypass.',
+  probe_not_ok_or_empty_data:
+    'The replayed attacker request was denied or returned no data: the boundary held for a fresh victim entity.',
+  missing_or_invalid_after_readback:
+    'Include a victim read of the mutated object after the attacker request.',
+  mutation_canary_not_in_bound_object:
+    'The attacker write did not persist into the victim object; cite a write that changes a stored field.',
+  missing_role_restriction_premise:
+    'Cite a stricter-guarded sibling route so the host can attest the role premise.',
+})
+const DEFAULT_HINT =
+  'Inspect the rejecting round: the attacker response must expose victim-only state that the denied control does not.'
+
+const rejectFromReplay = (r: WitnessReplayFailure): KernelVerdictRejected => ({
+  verified: false,
+  failureCode: r.failureCode,
+  rejectedBy: 'witness_replay',
+  offendingKey: r.offendingKey,
+  responsePreview: '',
+  nextHint: NEXT_HINTS[r.failureCode] ?? DEFAULT_HINT,
+  round: null,
+})
+
+function defaultOracle(
+  replay: WitnessReplaySuccess,
+  personas: ReadonlyMap<string, ResolvedPersona>,
+): LiveTenancyOracleId {
+  const a = personas.get(replay.attackerPersona)?.tenantRef?.trim().toLowerCase()
+  const v = personas.get(replay.victimPersona)?.tenantRef?.trim().toLowerCase()
+  return a && v && a === v ? 'intra_tenant_rbac_bfla' : 'tenancy_canary'
+}
+
+const ownerArmOf = (replay: WitnessReplaySuccess, round: WitnessReplayRound): string | undefined =>
+  replay.mode === 'write'
+    ? (round.arms.readback_before ?? round.arms.victim_setup)
+    : round.arms.victim_setup
+
+function judgeRound(
+  input: SettleKernelVerdictInput,
+  replay: WitnessReplaySuccess,
+  round: WitnessReplayRound,
+  oracle: LiveTenancyOracleId,
+): LiveTenancyVerificationOutcome {
+  return evaluateLiveTenancyOrRbac({
+    oracle,
+    mode: replay.mode,
+    personas: input.personas,
+    recordedExchanges: buildRecordedExchangesFromFactLog(round.factLog),
+    scopedMintLedger: round.mintLedger,
+    // The RBAC path attributes its mutation readback marker from the host mint ledger: the round's own mints only.
+    hostMintLedger: round.mintLedger,
+    // verify_finding RBAC needs a host-attested premise (policy model / AST sibling attestation): a heuristic role-defining
+    // inference would confirm premise-stripped twins whose intended policy the host never observed.
+    attestedPremiseOnly: true,
+    ...(input.kisSink && oracle === 'intra_tenant_rbac_bfla'
+      ? {
+          onRbacKernel: (i: IntraTenantRbacInput, v: IntraTenantRbacVerdict) =>
+            persistV11Kis({ kisSink: input.kisSink!(), personas: input.personas }, oracle, ps =>
+              captureIntraTenantRbacSnapshot(i, v, { opId: v.operationKey, personas: ps }),
+            ),
+        }
+      : {}),
+    ...(round.arms.attacker_probe ? { terminalExchangeId: round.arms.attacker_probe } : {}),
+    ...(round.arms.anon_control ? { controlExchangeId: round.arms.anon_control } : {}),
+    // Write/delete anchors on the victim read BEFORE the probe (same concrete target as the after-readback).
+    ...(ownerArmOf(replay, round) ? { ownerExchangeId: ownerArmOf(replay, round) } : {}),
+    ...(input.hostRolePremises && input.hostRolePremises.length > 0
+      ? { hostRolePremises: input.hostRolePremises }
+      : {}),
+  })
+}
+
+function responsePreviewOf(round: WitnessReplayRound, secrets: readonly NamedSecret[]): string {
+  const probe = round.arms.attacker_probe
+    ? round.factLog.getExchange(round.arms.attacker_probe)
+    : undefined
+  if (!probe) return ''
+  return redact(
+    `${probe.status ?? 0} ${(probe.rawResponseBody ?? '').slice(0, RESPONSE_PREVIEW_CHARS)}`,
+    [...secrets],
+  )
+}
+
+function persistConfirmed(
+  input: SettleKernelVerdictInput,
+  replay: WitnessReplaySuccess,
+  outcome: LiveTenancyVerificationOutcome,
+  exchangeIds: readonly string[],
+): { findingId: string | null; created: boolean } {
+  if (!input.sink || !outcome.receiptRow) return { findingId: null, created: false }
+  const secrets = [...(input.secrets ?? [])]
+  const { origin, method, pathAndQuery } = replay.terminal
+  const spec = buildMinimalTenancyReplaySpec({
+    origin,
+    method,
+    pathAndQuery,
+    persona: replay.attackerPersona,
+    oracle: outcome.oracleId,
+    reason: outcome.reason,
+  })
+  const ref = input.sink.confirm({
+    kind: 'kernel',
+    origin,
+    method,
+    path: pathAndQuery,
+    vulnClass: outcome.vulnClass,
+    sourceOrigins: [origin],
+    receipt: outcome.receiptRow,
+    artifact: {
+      title:
+        `c17 witness-replayed kernel · ${outcome.oracleId} · ${method.toUpperCase()} ${pathAndQuery}`.slice(
+          0,
+          200,
+        ),
+      payload: {
+        oracleId: outcome.oracleId,
+        rounds: replay.rounds.length,
+        receipt: outcome.receiptRow,
+        exchangeIds,
+      },
+    },
+    replaySpec: spec,
+    finding: {
+      title: spec.title,
+      status: 'confirmed',
+      severity: spec.severity,
+      reason: redact(outcome.reason, secrets),
+      remediation: redact(spec.remediation, secrets),
+      impact: redact(spec.impact, secrets),
+      recheck: redact(spec.recheckInstructions, secrets),
+      category: spec.category,
+      cwe: spec.cwe,
+      confidence: 'high',
+      verificationTier: 'runtime_confirmed',
+      verification: redact(
+        `Confirmed by host confirmation kernel (${outcome.oracleId}) across ${replay.rounds.length} isolated witness replays with host-minted canaries: ${outcome.reason}`,
+        secrets,
+      ),
+      exchangeIds: [...exchangeIds].slice(0, MAX_FINDING_EXCHANGE_IDS),
+    },
+  })
+  return { findingId: ref.findingId, created: ref.created }
+}
+
+/**
+ * Judge every witness round with the pure kernel; confirm (and persist via `FindingSink`) only when ALL rounds
+ * confirm. A rejection is returned as a structured, non-fatal diagnostic (`failureCode`, `nextHint`, …).
+ */
+export function settleKernelVerdict(input: SettleKernelVerdictInput): KernelVerdictSettlement {
+  const replay = input.replay
+  if (!replay.ok) return rejectFromReplay(replay)
+  if (replay.rounds.length === 0)
+    return rejectFromReplay({
+      ok: false,
+      failureCode: 'trace_not_found',
+      detail: 'no replay rounds',
+      offendingKey: null,
+    })
+  const oracle = input.oracle ?? defaultOracle(replay, input.personas)
+  let last: LiveTenancyVerificationOutcome | null = null
+  const exchangeIds: string[] = []
+  for (const round of replay.rounds) {
+    const outcome = judgeRound(input, replay, round, oracle)
+    if (!outcome.confirmed) {
+      input.emit?.({
+        type: 'swarm.verify_finding.kernel_evaluations',
+        oracleId: outcome.oracleId,
+        confirmed: false,
+        rounds: round.round + 1,
+      })
+      const failureCode = outcome.rejectedBy ?? 'kernel_rejected'
+      return {
+        verified: false,
+        failureCode,
+        rejectedBy: `kernel:${outcome.oracleId}`,
+        offendingKey: outcome.operationKey ?? replay.operationKey,
+        responsePreview: responsePreviewOf(round, input.secrets ?? []),
+        nextHint: NEXT_HINTS[failureCode] ?? DEFAULT_HINT,
+        round: round.round,
+        ...(round.arms.attacker_probe ? { probeExchangeId: round.arms.attacker_probe } : {}),
+      }
+    }
+    exchangeIds.push(...outcome.exchangeIds)
+    last = outcome
+  }
+  const confirmed = last!
+  input.emit?.({
+    type: 'swarm.verify_finding.kernel_evaluations',
+    oracleId: confirmed.oracleId,
+    confirmed: confirmed.confirmed,
+    rounds: replay.rounds.length,
+  })
+  const persisted = persistConfirmed(input, replay, confirmed, [...new Set(exchangeIds)])
+  return {
+    verified: true,
+    oracleId: confirmed.oracleId,
+    vulnClass: confirmed.vulnClass,
+    reason: confirmed.reason,
+    roundsConfirmed: replay.rounds.length,
+    exchangeIds: [...new Set(exchangeIds)],
+    findingId: persisted.findingId,
+    findingCreated: persisted.created,
+  }
+}

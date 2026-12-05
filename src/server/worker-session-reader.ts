@@ -51,9 +51,9 @@ export interface WorkerSessionData {
 }
 
 /** Tools whose calls represent a finding proposal / kernel verification (rendered as `finding` when confirmed). */
-const FINDING_TOOLS: ReadonlySet<string> = new Set(['propose_chain_finding', 'verify_chain', 'kovo_verify'])
+const FINDING_TOOLS: ReadonlySet<string> = new Set(['propose_chain_finding', 'verify_finding', 'verify_chain', 'kovo_verify'])
 /** Verification tools whose `finding` status depends on the tool result (proposals are findings on call). */
-const VERIFY_TOOLS: ReadonlySet<string> = new Set(['verify_chain', 'kovo_verify'])
+const VERIFY_TOOLS: ReadonlySet<string> = new Set(['verify_finding', 'verify_chain', 'kovo_verify'])
 
 const strArg = (rec: Record<string, unknown>, key: string): string | undefined => {
   const v = rec[key]
@@ -86,6 +86,19 @@ function summarizeV9ToolArgs(name: string, rec: Record<string, unknown>): string
       const method = (strArg(rec, 'method') ?? 'POST').toUpperCase()
       const count = numArg(rec, 'count')
       return `race${count !== undefined ? ` ×${count}` : ''} ${method} ${pathOfUrl(strArg(rec, 'url') ?? '/')}${actor()}`
+    }
+    case 'verify_finding': {
+      // C17 unified verdict tool: exactly one trace mode (exchangeIds | scriptRunId | reproducer | script).
+      const ids = Array.isArray(rec.exchangeIds) ? rec.exchangeIds.filter((v): v is string => typeof v === 'string') : []
+      const steps = Array.isArray(rec.reproducer) ? rec.reproducer.length : 0
+      const script = strArg(rec, 'script')
+      const trace = ids.length > 0
+        ? `exchanges=${clip(ids.join(','), 120)}`
+        : strArg(rec, 'scriptRunId') ? `scriptRun=${clip(strArg(rec, 'scriptRunId')!, 80)}`
+          : steps > 0 ? `reproducer ×${steps}` : script ? `inline script (${script.split('\n').length} lines)` : 'trace=none'
+      const oracle = strArg(rec, 'oracle')
+      const title = strArg(rec, 'title')
+      return [trace, oracle ? `oracle=${clip(oracle, 40)}` : '', title ? `title="${clip(title, 120)}"` : ''].filter(Boolean).join(' ')
     }
     case 'verify_chain': {
       const parts = [

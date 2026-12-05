@@ -1,0 +1,258 @@
+/**
+ * Shared public contract types for the C17 Swarm Coordinator (`option7-coordinator.ts`)
+ * and its tool execution layer (`option7-tools.ts`, `option7-tool-executors.ts`).
+ */
+import type { ResolvedPersona } from '../boundary/custody/vault.ts'
+import type { CredentialProvenanceStore } from '../core/auth/credential-provenance.ts'
+import type {
+  DataAccessObligation,
+  GraphqlSdlOperation,
+} from '../discovery/audit/data-access-obligations.ts'
+import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
+import type { HostFactLog } from '../host-fact-log.ts'
+import type { NamedSecret } from '../redact.ts'
+import type { AuthXRayReport } from './auth-xray.ts'
+import type { BrowserAuthCookie } from './browser-proxy-bridge.ts'
+import type { ContextMessage } from './context-fork.ts'
+import type {
+  AssetFrontierStoreOptions,
+  CodeAuditHypothesis,
+  CompiledReplayDraft,
+  CrownJewelAsset,
+  SecurityInvariant,
+  SecurityInvariantKind,
+} from './engine-types.ts'
+import type { EvidenceBusStats } from './evidence-bus.ts'
+import type { Option7TurnRecord } from './live-transcript-writer.ts'
+import type { MatrixSweepResult } from './matrix-sweep.ts'
+import type { NegativeKnowledgeCache } from './negative-knowledge.ts'
+import type { Option7OracleHandlers } from './oracle-tool-handlers.ts'
+import type { PersonaObjectLedger } from './persona-object-ledger.ts'
+import type { RuntimeServerAction } from './probing-helpers.ts'
+import type { ProviderCircuitRouterSnapshot } from './provider-circuit-breaker.ts'
+import type { GridPrincipal, GridRoute, PrincipalScopePolicy } from './proxy-grid.ts'
+import type { RepoBashExecutor } from './repo-bash.ts'
+import type { SandboxReplPool } from './sandbox-repl.ts'
+import type { SwarmQuarantineView, SwarmRunResult } from './swarm-coordinator.ts'
+import type { InvestigatorAction, Option7ToolMixCounts } from './tools/index.ts'
+import type { VerifyFindingArgs, VerifyFindingOutcome } from './tools/verify-finding.ts'
+import type { WireTemplateCatalog } from './wire-template-catalog.ts'
+
+export type { InvestigatorAction, Option7ToolMixCounts }
+
+export type NonProbeArm = 'setup' | 'control'
+export type ArmScopedPrincipalPolicy = PrincipalScopePolicy & {
+  readonly armOnlyPrincipalIds?: readonly string[]
+}
+
+export interface EngineHttpRequest {
+  readonly origin: string
+  readonly method: string
+  readonly path: string
+  readonly headers: Readonly<Record<string, string>>
+  readonly query?: Readonly<Record<string, string>>
+  readonly body?: string
+  readonly principalId?: string
+  readonly capabilityId?: string
+  readonly arm?: NonProbeArm
+}
+
+export interface EngineHttpResponse {
+  readonly status: number
+  readonly exchangeId: string
+  readonly headers?: Readonly<Record<string, string>>
+  readonly bodyText?: string
+  readonly stateMutated?: boolean
+  readonly crossTenantData?: boolean
+  readonly durationMs?: number
+}
+
+export type Option7HttpTransport = (req: EngineHttpRequest) => Promise<EngineHttpResponse>
+
+export interface EngineRaceBurstRequest extends EngineHttpRequest {
+  readonly count: number
+  readonly timeoutMs?: number
+}
+
+export type Option7RaceTransport = (
+  req: EngineRaceBurstRequest,
+) => Promise<readonly EngineHttpResponse[]>
+
+export type RawResponseCapture = {
+  readonly body: string
+  readonly headers: Readonly<Record<string, string>>
+  readonly secrets?: readonly NamedSecret[]
+}
+
+const RAW_CAPTURES = new WeakMap<EngineHttpResponse, RawResponseCapture>()
+
+export function attachRawCapture(
+  res: EngineHttpResponse,
+  raw: RawResponseCapture | null,
+): EngineHttpResponse {
+  if (raw) RAW_CAPTURES.set(res, raw)
+  return res
+}
+
+export function getRawCapture(res: EngineHttpResponse): RawResponseCapture | undefined {
+  return RAW_CAPTURES.get(res)
+}
+
+export interface Option7FactRecord {
+  readonly kind: 'auth' | 'endpoint' | 'note' | 'policy_gap'
+  readonly origin: string
+  readonly summary: string
+  readonly data?: Record<string, unknown>
+}
+
+export interface Option7TurnRequest {
+  readonly asset: CrownJewelAsset
+  readonly branchId: string
+  readonly turn: number
+  readonly messages: readonly ContextMessage[]
+  readonly toolNames: readonly string[]
+  readonly role?: 'tactical' | 'reasoning'
+  readonly signal?: AbortSignal
+  readonly settlesResults?: boolean
+}
+
+export type Option7TurnDriver = (
+  request: Option7TurnRequest,
+) => Promise<readonly InvestigatorAction[]>
+
+export interface Option7VerifyRequest {
+  readonly draft: CompiledReplayDraft
+  readonly asset: CrownJewelAsset
+  readonly invariant: SecurityInvariant
+  readonly replay: Option7HttpTransport
+}
+
+export interface Option7VerifyVerdict {
+  readonly verified: boolean
+  readonly reason: string
+  readonly evidence?: Readonly<Record<string, string | number | boolean>>
+}
+
+export type Option7Verifier = (request: Option7VerifyRequest) => Promise<Option7VerifyVerdict>
+
+export interface Option7BrowserLaunch {
+  readonly allowedOrigins: readonly string[]
+  readonly entryUrls: readonly string[]
+  readonly extraHTTPHeaders?: Readonly<Record<string, string>>
+  readonly cookies?: readonly BrowserAuthCookie[]
+  readonly initScript?: string
+  readonly personaLabel?: string
+  readonly secrets?: readonly NamedSecret[]
+}
+
+export interface Option7EngineDeps {
+  readonly runId: string
+  readonly routes: readonly GridRoute[]
+  readonly principals: readonly GridPrincipal[]
+  readonly transport: Option7HttpTransport
+  readonly verifier?: Option7Verifier | null
+  readonly allowedOrigins?: readonly string[]
+  /** The ONE model seam (live: `createV9TurnDriver` over the real `/v1/responses` SSE provider path). */
+  readonly turnDriver: Option7TurnDriver
+  readonly repoDir?: string | null
+  readonly repoBash?: RepoBashExecutor | null
+  readonly browser?: Option7BrowserLaunch | null
+  readonly precomputedAuthXRay?: AuthXRayReport | null
+  readonly codeAuditHypotheses?: readonly CodeAuditHypothesis[]
+  readonly runtimeServerActions?: readonly RuntimeServerAction[]
+  readonly negativeCache?: NegativeKnowledgeCache | null
+  readonly principalScopePolicy?: PrincipalScopePolicy | readonly string[]
+  readonly assetConcurrency?: number
+  readonly maxTurnsPerBranch?: number
+  readonly frontierStore?: AssetFrontierStoreOptions
+  readonly raceTimeoutMs?: number
+  readonly raceTransport?: Option7RaceTransport | null
+  readonly signal?: AbortSignal
+  readonly shouldStop?: () => string | null
+  readonly now?: () => number
+  readonly onFact?: (fact: Option7FactRecord) => void
+  readonly onTurn?: (record: Option7TurnRecord) => void
+  readonly onEvent?: (kind: string, message: string, detail: Record<string, unknown>) => void
+  readonly deadlineMs?: number
+  readonly runStartedAtMs?: number
+  readonly budgetUsd?: number
+  readonly spentUsd?: () => number
+  readonly maxTotalTurns?: number
+  readonly requestBudget?: number
+  readonly spentRequests?: () => number
+  readonly edgeProtectedOrigins?: readonly string[]
+  readonly oracleHandlers?: Option7OracleHandlers | null
+  readonly dataAccessObligations?: readonly DataAccessObligation[]
+  readonly policyLeads?: readonly MissingRoleGuardLead[]
+  readonly sdlOperations?: readonly GraphqlSdlOperation[]
+  readonly wireCatalog?: WireTemplateCatalog | null
+  readonly personaLedger?: PersonaObjectLedger | null
+  readonly matrixSweepEnabled?: boolean
+  readonly onMatrixConfirmed?: (
+    outcome: import('../verify/inline/matrix-tenancy-corroborator.ts').MatrixTenancyCorroborationOutcome,
+  ) => { readonly findingId: string; readonly created: boolean } | void
+  readonly credentialProvenance?: CredentialProvenanceStore | null
+  /** C17 live seams: shared broker HostFactLog, pooled SandboxReplPool, unified `verify_finding`, host breaker, personas. */
+  readonly factLog?: HostFactLog | null
+  readonly sandboxReplPool?: SandboxReplPool | null
+  readonly verifyFinding?: ((args: VerifyFindingArgs) => Promise<VerifyFindingOutcome>) | null
+  readonly scriptRunExchanges?: Map<string, readonly string[]>
+  readonly hostBreaker?: SwarmQuarantineView | null
+  readonly personas?: ReadonlyMap<string, ResolvedPersona>
+}
+
+export interface Option7Wave2Stats {
+  readonly rounds: number
+  readonly slices: number
+  readonly turns: number
+  readonly turnCap: number | null
+  readonly skippedReason?: string
+}
+
+export interface Option7ConfirmedFinding {
+  readonly findingId: string
+  readonly assetId: string
+  readonly invariantKind: SecurityInvariantKind
+  readonly principalId: string
+  readonly draftId: string
+  readonly summary: string
+  readonly terminal: {
+    readonly origin: string
+    readonly method: string
+    readonly path: string
+    readonly impactTier: string
+  }
+  readonly verifierReason: string
+}
+
+export interface Option7RunResult {
+  readonly runId: string
+  readonly assets: readonly CrownJewelAsset[]
+  readonly forksCreated: number
+  readonly prefixCachePreservedCount: number
+  readonly negativeCacheHits: number
+  readonly capabilityUnlocks: number
+  readonly raceBurstsExecuted: number
+  readonly autoCompiledDrafts: number
+  readonly confirmedFindings: readonly Option7ConfirmedFinding[]
+  readonly policyDenials: number
+  readonly toolCounts: Option7ToolMixCounts
+  readonly authXRaySummary: {
+    readonly filesScanned: number
+    readonly totalRoutes: number
+    readonly asymmetryCount: number
+    readonly highSeverityAsymmetryCount: number
+    readonly crossServiceEdgeCount: number
+    readonly guardConsistencyRatio: number
+    readonly briefChars: number
+    readonly error?: string
+  } | null
+  readonly browserEndpointsDiscovered: number
+  readonly circuitBreakerSnapshot: ProviderCircuitRouterSnapshot
+  readonly busStats: EvidenceBusStats
+  readonly turnsExecuted: number
+  readonly notes: readonly string[]
+  readonly matrixSweep?: MatrixSweepResult
+  readonly swarm: SwarmRunResult
+  readonly wave2?: Option7Wave2Stats
+}

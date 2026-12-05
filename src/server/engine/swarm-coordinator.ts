@@ -1,0 +1,481 @@
+/**
+ * C17 zero-waterfall Swarm Coordinator (Move 5, seams C17-E10 / C17-E11 / C17-E12).
+ *
+ * Replaces the staged park-and-wait choreography with one T=0 launch, all concurrent and none blocking:
+ *
+ *   (a) the background `$0`-LLM matrix-sweep fiber (C17-E10), injected; it writes observations and
+ *       kernel-confirmed findings straight onto the shared blackboard;
+ *   (b) one World & Auth Scout worker (no turn choke and no escrow park: hunters never wait on it);
+ *   (c) an elastic Hunter-Verifier pool (C17-E11) over origin/module work units, interleaved
+ *       round-robin across origins so the first wave reaches every in-scope origin. T=0 seeds the
+ *       floor (default 8); the first served turn opens the ceiling (default 16).
+ *
+ * `spawn_worker` is truly async (enqueue, return an ID now; the child runs when a slot frees). Every
+ * kernel-confirmed finding fans out ONE Sibling-Sweep worker per origin/module/oracle (C17-E12). All
+ * workers share ONE physical LLM-turn budget. Quarantined (tarpit) origins are skipped at launch and
+ * abandoned mid-run via the injected breaker view, never stalling the pool. Every turn reaches the
+ * durable transcript sink; `transcriptInvariantOk` reports `turnsUsed > 0 => durableTranscriptTurns > 0`.
+ */
+import type { Option7TurnRecord } from './live-transcript-writer.ts'
+import type { AppKnowledgeIndex } from './app-knowledge-index.ts'
+import type { GridRoute } from './proxy-grid.ts'
+import {
+  resolveBranchMaxTurns,
+  RUN_WORKER_CONCURRENCY_HARD_CEILINGS,
+  V9_GLOBAL_TURN_BUDGET_DEFAULTS,
+} from '../run-safety-budgets.ts'
+import {
+  planSwarmWorkUnits,
+  routeModuleOf,
+  SwarmBlackboard,
+  swarmErrorText,
+  type SwarmBlackboardSnapshot,
+  type SwarmConfirmedFinding,
+} from './swarm-blackboard.ts'
+import {
+  runSwarmWorkerLoop,
+  type SwarmSpawnRequest,
+  type SwarmSpawnResult,
+  type SwarmToolExecutor,
+  type SwarmWorkerFocus,
+  type SwarmWorkerHost,
+  type SwarmWorkerSpec,
+  type SwarmWorkerSummary,
+  type SwarmWorkerTurnDriver,
+} from './swarm-worker.ts'
+
+/** Structural view of `HostTimeoutBreaker` (the run's breaker is injected, never constructed here). */
+export interface SwarmQuarantineView {
+  check(origin: string): { readonly quarantined: boolean }
+}
+
+/** Structural subset of `V9DurableTranscriptWriter`. */
+export interface SwarmTranscriptSink {
+  recordTurn(record: Option7TurnRecord): void
+  flush(): Promise<void>
+  turnsWritten(): number
+}
+
+export interface SwarmMatrixSweepOutcome {
+  readonly anomalies: number
+  readonly confirmed: number
+  readonly skippedReason?: string
+}
+
+export type SwarmMatrixSweepFiber = (ctx: {
+  readonly blackboard: SwarmBlackboard
+  readonly signal: AbortSignal
+}) => Promise<SwarmMatrixSweepOutcome>
+
+export interface SwarmCoordinatorOptions {
+  readonly runId: string
+  readonly origins: readonly string[]
+  readonly routes: readonly GridRoute[]
+  readonly knowledge: AppKnowledgeIndex
+  readonly driver: SwarmWorkerTurnDriver
+  readonly executeTool: SwarmToolExecutor
+  readonly transcript: SwarmTranscriptSink
+  readonly blackboard?: SwarmBlackboard
+  readonly matrixSweep?: SwarmMatrixSweepFiber | null
+  readonly breaker?: SwarmQuarantineView | null
+  readonly hunterPoolMin?: number
+  readonly hunterPoolMax?: number
+  /** Shared physical LLM-turn budget across every worker (resolve from the run's V9 global turn budget). */
+  readonly maxTotalTurns?: number
+  /** Per-worker turn ceiling (default: `resolveBranchMaxTurns()`). */
+  readonly maxTurnsPerWorker?: number
+  readonly scoutBrief?: string
+  /** Optional shared environment header (allowed origins, personas, world state) in the KV prefix. */
+  readonly environmentContext?: string
+  readonly signal?: AbortSignal
+  /** B3: a worker unwinding on a run stop (budget / abort / deadline) halts the whole pool. */
+  readonly isRunStop?: (err: unknown) => boolean
+  readonly onEvent?: (kind: string, detail: Readonly<Record<string, unknown>>) => void
+}
+
+export interface SwarmRunResult {
+  readonly runId: string
+  readonly workers: readonly SwarmWorkerSummary[]
+  readonly matrixSweep: SwarmMatrixSweepOutcome | { readonly error: string } | null
+  readonly confirmedFindings: readonly SwarmConfirmedFinding[]
+  readonly turnsUsed: number
+  readonly durableTranscriptTurns: number
+  readonly transcriptInvariantOk: boolean
+  readonly originsVisited: readonly string[]
+  readonly originsQuarantined: readonly string[]
+  readonly originsUncovered: readonly string[]
+  readonly siblingSweepsSpawned: number
+  readonly spawnRejected: number
+  readonly peakConcurrency: number
+  readonly blackboard: SwarmBlackboardSnapshot
+}
+
+const DEFAULT_SWARM_HUNTER_MIN_CONCURRENCY = 8
+const DEFAULT_SWARM_HUNTER_MAX_CONCURRENCY =
+  RUN_WORKER_CONCURRENCY_HARD_CEILINGS.maxWorkerConcurrency
+const MAX_CATALOG_LINES = 160 // kovo-cap: render:route-catalog-prompt (tail counted, repo_search pages it)
+
+interface PendingWorker {
+  readonly spec: SwarmWorkerSpec
+  /** Work-unit launches claim on the blackboard at launch time (skip when already claimed). */
+  readonly claimOnLaunch: boolean
+}
+
+const ZERO_COUNTS = { turnsUsed: 0, actionsExecuted: 0, confirmedFindings: 0, spawned: 0 } as const
+
+function renderRouteCatalog(routes: readonly GridRoute[]): string {
+  const lines = routes
+    .slice(0, MAX_CATALOG_LINES)
+    .map(r => `${r.method} ${r.origin}${r.pathTemplate}`)
+  if (routes.length > MAX_CATALOG_LINES)
+    lines.push(`…+${routes.length - MAX_CATALOG_LINES} more (use repo_search)`)
+  return lines.join('\n') || '(no live routes yet)'
+}
+
+export class SwarmCoordinator {
+  readonly blackboard: SwarmBlackboard
+  private readonly abort = new AbortController()
+  private readonly host: SwarmWorkerHost
+  private readonly units: SwarmWorkerFocus[]
+  private readonly pending: PendingWorker[] = []
+  private readonly summaries: SwarmWorkerSummary[] = []
+  private readonly sweptSiblings = new Set<string>()
+  private readonly quarantinedSeen = new Set<string>()
+  private readonly poolMin: number
+  private readonly poolMax: number
+  private readonly maxTotalTurns: number
+  private running = 0
+  /** Every live worker (scout included); `running` counts only hunter-pool slots. */
+  private active = 0
+  private peak = 0
+  private seq = 0
+  private turnsUsed = 0
+  private siblingSweeps = 0
+  private spawnRejected = 0
+  private sweepSettled = true
+  private sweepResult: SwarmRunResult['matrixSweep'] = null
+  private idleWaiters: Array<() => void> = []
+  private started = false
+  private rampOpen = false
+  /** First model-driver failure; rethrown when no driver call succeeded all run (unusable pool fails, never inert). */
+  private firstDriverError: { readonly err: unknown } | null = null
+  private driverOk = 0
+
+  private readonly opts: SwarmCoordinatorOptions
+
+  constructor(opts: SwarmCoordinatorOptions) {
+    this.opts = opts
+    this.blackboard = opts.blackboard ?? new SwarmBlackboard()
+    this.poolMin = Math.max(1, opts.hunterPoolMin ?? DEFAULT_SWARM_HUNTER_MIN_CONCURRENCY)
+    this.poolMax = Math.max(
+      this.poolMin,
+      opts.hunterPoolMax ?? DEFAULT_SWARM_HUNTER_MAX_CONCURRENCY,
+    )
+    this.maxTotalTurns = Math.max(1, opts.maxTotalTurns ?? V9_GLOBAL_TURN_BUDGET_DEFAULTS.minTurns)
+    this.units = planSwarmWorkUnits(opts.origins, opts.routes)
+    if (opts.signal?.aborted) this.abort.abort()
+    opts.signal?.addEventListener('abort', () => this.abort.abort(), { once: true })
+    this.host = {
+      blackboard: this.blackboard,
+      knowledge: opts.knowledge,
+      routeCatalog: renderRouteCatalog(opts.routes),
+      ...(opts.environmentContext ? { environmentContext: opts.environmentContext } : {}),
+      onSeamEvent: (kind, detail) => this.event(kind, { ...detail }),
+      spawnWorker: req => this.spawnWorker(req),
+      isOriginQuarantined: origin => this.isQuarantined(origin),
+      turnBudgetExhausted: () => this.turnBudgetLeft() <= 0,
+      isRunStop: err => this.isRunStop(err),
+      signal: this.abort.signal,
+    }
+    this.blackboard.onConfirmedFinding(f => this.spawnSiblingSweep(f))
+  }
+
+  /** T=0 concurrent launch: matrix-sweep fiber, World & Auth Scout, and the hunter pool, no awaits. */
+  start(): void {
+    if (this.started) return
+    this.started = true
+    this.event('swarm_started', { origins: this.opts.origins.length, units: this.units.length })
+    this.startMatrixSweep()
+    const brief =
+      this.opts.scoutBrief ??
+      'Map the world: attest tenants, record entity-creation recipes, share auth facts.'
+    this.launch({ spec: this.spec('scout', brief), claimOnLaunch: false }, true)
+    this.pump()
+  }
+
+  /** Non-blocking `spawn_worker`: enqueue, return an ID now; the child runs when a slot frees. */
+  spawnWorker(req: SwarmSpawnRequest): SwarmSpawnResult {
+    const reject = (reason: string): SwarmSpawnResult => {
+      this.spawnRejected += 1
+      return { accepted: false, reason }
+    }
+    if (this.abort.signal.aborted) return reject('swarm stopping')
+    if (this.turnBudgetLeft() <= this.running + this.pending.length)
+      return reject('turn budget exhausted')
+    if (req.focus && this.isQuarantined(req.focus.origin))
+      return reject(`origin quarantined: ${req.focus.origin}`)
+    const spec = { ...this.spec(req.role, req.brief, req.focus), parentId: req.parentId }
+    this.pending.push({ spec, claimOnLaunch: false })
+    this.event('swarm.workers.async_spawned', {
+      workerId: spec.workerId,
+      role: spec.role,
+      parentId: req.parentId,
+    })
+    queueMicrotask(() => this.pump())
+    return { accepted: true, workerId: spec.workerId }
+  }
+
+  /** Resolves once no worker runs, nothing is queued, every unit is drained, and the sweep settled. */
+  whenIdle(): Promise<void> {
+    if (this.isIdle()) return Promise.resolve()
+    return new Promise(resolve => this.idleWaiters.push(resolve))
+  }
+
+  stop(): void {
+    this.abort.abort()
+    this.pending.length = 0
+    this.units.length = 0
+    this.checkIdle()
+  }
+
+  async run(): Promise<SwarmRunResult> {
+    this.start()
+    await this.whenIdle()
+    await this.opts.transcript.flush()
+    if (this.firstDriverError && this.driverOk === 0) throw this.firstDriverError.err
+    return this.result()
+  }
+
+  result(): SwarmRunResult {
+    const durable = this.opts.transcript.turnsWritten()
+    const visited = this.blackboard.originsVisited()
+    const quarantined = this.opts.origins.filter(
+      o => this.isQuarantined(o) || this.quarantinedSeen.has(o),
+    )
+    return {
+      runId: this.opts.runId,
+      workers: [...this.summaries],
+      matrixSweep: this.sweepResult,
+      confirmedFindings: this.blackboard.confirmedFindings(),
+      turnsUsed: this.turnsUsed,
+      durableTranscriptTurns: durable,
+      transcriptInvariantOk: this.turnsUsed === 0 || durable > 0,
+      originsVisited: visited,
+      originsQuarantined: quarantined,
+      originsUncovered: this.opts.origins.filter(
+        o => !visited.includes(o) && !quarantined.includes(o),
+      ),
+      siblingSweepsSpawned: this.siblingSweeps,
+      spawnRejected: this.spawnRejected,
+      peakConcurrency: this.peak,
+      blackboard: this.blackboard.snapshot(),
+    }
+  }
+
+  private spec(
+    role: SwarmWorkerSpec['role'],
+    brief: string,
+    focus?: SwarmWorkerFocus,
+  ): SwarmWorkerSpec {
+    const workerId = `${role}-${++this.seq}`
+    const maxTurns = this.opts.maxTurnsPerWorker ?? resolveBranchMaxTurns()
+    return { workerId, role, brief, maxTurns, ...(focus ? { focus } : {}) }
+  }
+
+  private turnBudgetLeft(): number {
+    return this.maxTotalTurns - this.turnsUsed
+  }
+
+  private isQuarantined(origin: string): boolean {
+    const hit = this.opts.breaker?.check(origin).quarantined ?? false
+    if (hit && !this.quarantinedSeen.has(origin)) {
+      this.quarantinedSeen.add(origin)
+      this.event('origin_quarantined', { origin })
+    }
+    return hit
+  }
+
+  private startMatrixSweep(): void {
+    const fiber = this.opts.matrixSweep
+    if (!fiber) return
+    this.sweepSettled = false
+    void Promise.resolve()
+      .then(() => fiber({ blackboard: this.blackboard, signal: this.abort.signal }))
+      .then(
+        outcome => (this.sweepResult = outcome),
+        err => (this.sweepResult = { error: swarmErrorText(err) }),
+      )
+      .finally(() => {
+        this.sweepSettled = true
+        this.event('swarm.matrix_parallel.completed', { ...this.sweepResult })
+        this.checkIdle()
+      })
+  }
+
+  /** Elastic cap: T=0 seeds the floor; the first served turn (target responsive) opens the ceiling. */
+  private poolCap(): number {
+    return this.rampOpen ? this.poolMax : this.poolMin
+  }
+
+  private pump(): void {
+    while (!this.abort.signal.aborted && this.running < this.poolCap()) {
+      const next = this.pending.shift() ?? this.nextUnit()
+      if (!next) break
+      this.launch(next, false)
+    }
+    this.checkIdle()
+  }
+
+  private nextUnit(): PendingWorker | null {
+    for (let unit = this.units.shift(); unit; unit = this.units.shift()) {
+      if (this.isQuarantined(unit.origin)) {
+        this.event('unit_skipped_quarantined', { origin: unit.origin, module: unit.module })
+        continue
+      }
+      const brief = `Hunt and verify ${unit.module} on ${unit.origin}; spawn helpers for side leads.`
+      return { spec: this.spec('hunter', brief, unit), claimOnLaunch: true }
+    }
+    return null
+  }
+
+  private launch(item: PendingWorker, isScout: boolean): void {
+    const { spec } = item
+    const focus = spec.focus
+    if (focus && this.isQuarantined(focus.origin)) return
+    if (item.claimOnLaunch && focus) {
+      const claim = this.blackboard.tryClaim({
+        origin: focus.origin,
+        module: focus.module,
+        workerId: spec.workerId,
+      })
+      if (!claim) return
+    } else if (focus) {
+      this.blackboard.markOriginVisited(focus.origin)
+    }
+    this.active += 1
+    if (!isScout) this.running += 1
+    this.peak = Math.max(this.peak, this.running)
+    this.event('worker_started', {
+      workerId: spec.workerId,
+      role: spec.role,
+      origin: focus?.origin,
+    })
+    void runSwarmWorkerLoop({
+      spec,
+      driver: this.opts.driver,
+      executeTool: this.opts.executeTool,
+      host: this.host,
+      onTurn: record => this.recordTurn(record),
+      onDriverOutcome: o => {
+        if (o.ok) this.driverOk += 1
+        else this.firstDriverError ??= { err: o.err }
+      },
+    })
+      .catch(err => this.crashSummary(spec, err))
+      .then(summary => this.finish(item, summary, isScout))
+  }
+
+  private isRunStop(err: unknown): boolean {
+    return this.abort.signal.aborted || (this.opts.isRunStop?.(err) ?? false)
+  }
+
+  private crashSummary(spec: SwarmWorkerSpec, err: unknown): SwarmWorkerSummary {
+    if (this.isRunStop(err)) {
+      this.event('swarm.run_stopped', { workerId: spec.workerId, error: swarmErrorText(err) })
+      this.stop()
+      return { workerId: spec.workerId, role: spec.role, ...ZERO_COUNTS, stopReason: 'aborted' }
+    }
+    this.event('worker_crashed', { workerId: spec.workerId, error: swarmErrorText(err) })
+    return { workerId: spec.workerId, role: spec.role, ...ZERO_COUNTS, stopReason: 'driver_error' }
+  }
+
+  private finish(item: PendingWorker, summary: SwarmWorkerSummary, isScout: boolean): void {
+    this.active -= 1
+    if (!isScout) this.running -= 1
+    this.summaries.push(summary)
+    const key = item.spec.focus?.claimKey
+    if (key && item.claimOnLaunch)
+      this.blackboard.releaseClaim(key, item.spec.workerId, summary.stopReason)
+    this.event('worker_finished', {
+      workerId: summary.workerId,
+      stopReason: summary.stopReason,
+      turns: summary.turnsUsed,
+    })
+    this.pump()
+  }
+
+  private recordTurn(record: Option7TurnRecord): void {
+    this.turnsUsed += 1
+    this.opts.transcript.recordTurn(record)
+    this.event('swarm.durable_transcript.turns_written', {
+      workerId: record.branchId,
+      turn: record.turn,
+      turnsUsed: this.turnsUsed,
+    })
+    if (!this.rampOpen) {
+      this.rampOpen = true
+      queueMicrotask(() => this.pump())
+    }
+  }
+
+  /** C17-E12: one Sibling-Sweep worker per origin/module/oracle for each new kernel-confirmed finding. */
+  private spawnSiblingSweep(finding: SwarmConfirmedFinding): void {
+    const module = routeModuleOf(finding.pathTemplate)
+    const key = `${finding.origin}::${module}::${finding.oracle}`
+    if (this.sweptSiblings.has(key)) return
+    this.sweptSiblings.add(key)
+    const siblings = this.opts.routes
+      .filter(r => r.origin === finding.origin && routeModuleOf(r.pathTemplate) === module)
+      .filter(r => !(r.pathTemplate === finding.pathTemplate && r.method === finding.method))
+      .map(r => `${r.method} ${r.pathTemplate}`)
+    const brief = [
+      `Sibling sweep: ${finding.oracle} confirmed on ${finding.method} ${finding.pathTemplate}.`,
+      'Re-run the same differential check on each sibling route and verify independently.',
+      siblings.length
+        ? `Siblings: ${siblings.join('; ')}`
+        : 'No catalogued siblings: discover them first.',
+    ].join('\n')
+    const res = this.spawnWorker({
+      role: 'sibling_sweep',
+      brief,
+      focus: { origin: finding.origin, module },
+      parentId: finding.workerId,
+    })
+    if (res.accepted) this.siblingSweeps += 1
+    this.event('swarm.sibling_sweep.spawned', {
+      findingId: finding.findingId,
+      accepted: res.accepted,
+      siblings: siblings.length,
+    })
+  }
+
+  private isIdle(): boolean {
+    return (
+      this.started &&
+      this.active === 0 &&
+      this.pending.length === 0 &&
+      this.units.length === 0 &&
+      this.sweepSettled
+    )
+  }
+
+  private checkIdle(): void {
+    if (!this.isIdle()) return
+    const waiters = this.idleWaiters
+    this.idleWaiters = []
+    for (const resolve of waiters) resolve()
+  }
+
+  private event(kind: string, detail: Record<string, unknown>): void {
+    try {
+      this.opts.onEvent?.(kind, detail)
+    } catch {
+      /* telemetry observers never break scheduling */
+    }
+  }
+}
+
+/** Convenience: construct, launch at T=0, and await the drained swarm. */
+export function runSwarm(opts: SwarmCoordinatorOptions): Promise<SwarmRunResult> {
+  return new SwarmCoordinator(opts).run()
+}

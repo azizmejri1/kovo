@@ -3,8 +3,8 @@
  *
  * `src/vuln-taxonomy.ts` is the single source of truth for class -> CWE / OWASP cell / label. This gate enforces:
  *   1. Zero `unclassified` fallbacks: every class emitted by the taxonomy itself, the trace compiler's terminal routing,
- *      the v9 kernel persist path (`live-adapters.ts` / `verify-persona-scope.ts`, scanned statically to keep this suite
- *      fast), the modern-SaaS corroborator + copy, the SCA scanner's `ScaVulnClass`, and every registered oracle label
+ *      the C17 `verify_finding` persist path (`live-tenancy-verifier.ts` / `non-authz-trace-verify.ts`, scanned statically
+ *      to keep this suite fast), the modern-SaaS corroborator + copy, the SCA scanner's `ScaVulnClass`, and every registered oracle label
  *      resolves via `resolveVulnTaxonomy` AND `agentProofAttribution` to a concrete CWE, a real OWASP cell, a non-empty
  *      label, and a SARIF rule.
  *   2. All 11 OWASP cells are populated and every display table (report, run state, run meta, UI, CLI) derives from or
@@ -62,20 +62,19 @@ function emittedClassLiterals(body: string): string[] {
   return [...body.matchAll(/(?<!===\s?)'([a-z][a-z_]+)'/g)].map(m => m[1]!)
 }
 
-/** v9 kernel persist path: classes `vulnClassForInvariant` / the verifier fallback / `ownerSetupVulnClass` can emit. */
-function liveAdapterClasses(): string[] {
-  const live = src('src/server/engine/live-adapters.ts')
-  const fromInvariant = emittedClassLiterals(functionBody(live, 'vulnClassForInvariant'))
-    .filter(c => !['derived_crypto_binding', 'tenant_isolation', 'privilege_boundary', 'state_conservation', 'credential_revocation', 'trust_boundary_forgery', 'privileged_state_mutation'].includes(c))
-  const fallback = /vulnClass = draft\.terminal\.impactTier === 'privileged_state_mutation' \? '([a-z_]+)' : '([a-z_]+)'/.exec(live)
-  assert.ok(fallback, 'verifier temporal-revocation fallback literal not found')
-  const owner = /export function ownerSetupVulnClass\([^)]*\): ([^{]+)\{/.exec(src('src/server/engine/verify-persona-scope.ts'))
-  assert.ok(owner, 'ownerSetupVulnClass signature not found')
-  const ownerClasses = [...owner[1]!.matchAll(/'([a-z_]+)'/g)].map(m => m[1]!)
-  const all = [...new Set([...fromInvariant, fallback[1]!, fallback[2]!, ...ownerClasses, UNAUTHENTICATED_PROOF_VULN_CLASS])]
+/** C17 `verify_finding` persist path: tenancy/RBAC kernel outcome classes + every non-AuthZ oracle id persisted as `vulnClass`. */
+function verifyFindingClasses(): string[] {
+  const tenancy = /readonly vulnClass: ((?:'[a-z_]+'(?: \| )?)+)/.exec(src('src/server/verify/inline/live-tenancy-verifier.ts'))
+  assert.ok(tenancy, 'LiveTenancyVerificationOutcome vulnClass union not found')
+  const nonAuthzSrc = src('src/server/verify/compiler/non-authz-trace-verify.ts')
+  const nonAuthzTable = /export const NON_AUTHZ_ORACLE_FAMILY[^{]*\{([\s\S]*?)\}\)/.exec(nonAuthzSrc)
+  assert.ok(nonAuthzTable, 'NON_AUTHZ_ORACLE_FAMILY table not found')
+  const nonAuthz = [...nonAuthzTable[1]!.matchAll(/^\s*([a-z_]+):/gm)].map(m => m[1]!)
+  const all = [...new Set([...[...tenancy[1]!.matchAll(/'([a-z_]+)'/g)].map(m => m[1]!), ...nonAuthz, UNAUTHENTICATED_PROOF_VULN_CLASS])]
   // Sentinels: a scanner that silently goes blind must fail, not pass vacuously.
-  for (const must of ['webhook_forgery', 'cross_tenant_data_access', 'economic_conservation', 'temporal_revocation', 'cryptographic_scope_replay', 'privilege_escalation', 'broken_access_control', 'bola', 'missing_authentication']) {
-    assert.ok(all.includes(must), `live-adapters class scan lost sentinel "${must}" (got ${all.join(', ')})`)
+  const sentinels = ['cross_tenant_data_access', 'bfla', 'missing_authentication', 'sqli_boolean', 'code_eval', 'blind_oob', 'xss_dom']
+  for (const must of [...sentinels, 'jwt_oauth', 'blind_time_cmdi']) {
+    assert.ok(all.includes(must), `verify_finding class scan lost sentinel "${must}" (got ${all.join(', ')})`)
   }
   return all
 }
@@ -92,7 +91,7 @@ function scaVulnClasses(): string[] {
 const EMITTERS: Readonly<Record<string, readonly string[]>> = {
   'vuln-taxonomy': VULN_TAXONOMY.flatMap(e => [e.id, ...e.aliases]),
   'trace-proof-compiler': Object.entries(TRACE_TERMINAL_CLASS_ALIASES).flatMap(([terminal, aliases]) => [terminal, ...aliases]),
-  'live-adapters': liveAdapterClasses(),
+  'verify-finding': verifyFindingClasses(),
   'modern-saas-corroborator': Object.keys(CORROBORATED_GRADER_CATEGORY),
   'corroborated-finding-copy': Object.keys(CORROBORATED_ORACLE_LABELS),
   'sca-lockfile-scanner': scaVulnClasses(),

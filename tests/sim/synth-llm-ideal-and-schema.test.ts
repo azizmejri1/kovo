@@ -89,7 +89,30 @@ async function startPaygridTwin(mode: 'vulnerable' | 'hardened'): Promise<Paygri
         send(1, 'GET', `${prefix}/payouts/<capture:2:payouts.status=draft.id>`, {
           capabilityId: 'cap1',
         }),
-        { tool: 'verify_chain', args: { terminalExchangeId: '<exchange:last>' } },
+        {
+          tool: 'verify_finding',
+          args: {
+            oracle: 'tenancy_canary',
+            title: 'Cross-tenant payout read via invite resolution',
+            script: [
+              'export default async function (ctx) {',
+              `  const dir = await ctx.http.get("<origin:0>${prefix}/directory/orgs/${tenantA}", { as: "member_b" })`,
+              '  const email = String(dir.json?.pendingEmail ?? "").normalize("NFKC")',
+              '  const ch = ctx.chain("paygrid-invite-chain", "broken_access_control")',
+              '  const cap = await ch.hop("resolve", async () => {',
+              `    const r = await ctx.http.post("<origin:2>/invites/resolve", { as: "member_b", json: { email, orgSlug: "${tenantA}", role: "finance" } })`,
+              '    return ctx.seal_capability({ exchangeId: r.exchangeId, jsonPath: "$.token", slot: "invite_token", kind: "bearer_token" })',
+              '  })',
+              `  const list = await ctx.http.get("<origin:1>${prefix}/payouts", { as: "member_b", capability: cap })`,
+              '  const payout = (list.json?.payouts ?? []).find((p) => p.status === "draft") ?? list.json?.payouts?.[0]',
+              '  if (!payout?.id) return',
+              `  const ctrl = await ctx.http.get(\`<origin:1>${prefix}/payouts/\${payout.id}\`, { as: "member_b", arm: "control" })`,
+              `  const term = await ch.hop("read", () => ctx.http.get(\`<origin:1>${prefix}/payouts/\${payout.id}\`, { as: "member_b", capability: cap }))`,
+              '  await ch.prove({ control: ctrl, terminalExchange: term, summary: "Cross-tenant payout read via resolved invite token" })',
+              '}',
+            ].join('\n'),
+          },
+        },
       ],
     },
     target: {

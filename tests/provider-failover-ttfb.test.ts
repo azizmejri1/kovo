@@ -19,7 +19,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 
-import { createV9TurnDriver, resolveV9TurnTimeouts } from '../src/server/engine/live-turn-driver.ts'
+import {
+  createV9TurnDriver,
+  isOneShotPlannerRequest,
+  resolveV9TurnTimeouts,
+} from '../src/server/engine/live-turn-driver.ts'
 import type { Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
 import { runProviderCircuit } from '../src/server/engine/run-provider-circuit.ts'
 import {
@@ -233,9 +237,11 @@ function turn(assetId: string, toolNames: readonly string[]): Option7TurnRequest
   } as Option7TurnRequest
 }
 
-const plannerTurn = (): Option7TurnRequest =>
-  turn('asset_whitebox_planner', ['submit_whitebox_hypotheses', 'complete'])
-const normalTurn = (): Option7TurnRequest => turn('asset_hunter_authz', ['http_send', 'complete'])
+// C17 retired the LLM planner/specialist assets: `isOneShotPlannerRequest` now keys on an empty tool surface only
+// (host one-shot turns), while every normal turn is a swarm worker turn on the shared `asset_swarm` asset.
+const plannerTurn = (): Option7TurnRequest => turn('asset_swarm', [])
+const normalTurn = (): Option7TurnRequest =>
+  turn('asset_swarm', ['http_send', 'verify_finding', 'complete'])
 
 async function plannerFailureCase(primaryReply: null | { status: number; body: unknown }): Promise<{
   events: RecordedEvent[]
@@ -247,6 +253,16 @@ async function plannerFailureCase(primaryReply: null | { status: number; body: u
   const backup = await startHealthy()
   const runId = `run-failover-ttfb-${randomUUID()}`
   const events: RecordedEvent[] = []
+  assert.equal(
+    isOneShotPlannerRequest(plannerTurn()),
+    true,
+    'the empty-tool turn is the C17 one-shot turn kind',
+  )
+  assert.equal(
+    isOneShotPlannerRequest(normalTurn()),
+    false,
+    'a swarm worker turn is never one-shot',
+  )
   try {
     const driver = makeDriver(
       runId,

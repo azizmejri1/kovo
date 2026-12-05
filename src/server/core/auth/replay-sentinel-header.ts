@@ -34,16 +34,6 @@ export function isAnonSyntheticSentinelHeader(name: string, value: string, perso
   return isSyntheticSentinelAuthorizationHeader(name, value) && isAnonReplayPersona(personaId)
 }
 
-/** Whether a recorded request header may be emitted into a compiled replay request for a hop acting as `personaId`. */
-export function keepReplayHeader(name: string, value: string, personaId: string | undefined): boolean {
-  return !isReplayCredentialHeader(name) || isAnonSyntheticSentinelHeader(name, value, personaId)
-}
-
-/** True when the request carries the kept anon synthetic sentinel (its persona label must then be omitted on the wire). */
-export function carriesAnonSyntheticSentinel(headers: Readonly<Record<string, string>> | undefined, personaId: string | undefined): boolean {
-  return Object.entries(headers ?? {}).some(([name, value]) => isAnonSyntheticSentinelHeader(name, value, personaId))
-}
-
 /**
  * True when an anonymous hop's ONLY credential header is the exact synthetic sentinel (no cookie, proxy auth, or any
  * other Authorization value) — the variant arm of a header-presence-only differential.

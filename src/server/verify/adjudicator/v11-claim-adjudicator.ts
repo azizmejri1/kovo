@@ -103,7 +103,9 @@ export interface V11KisSink {
  * Best-effort diagnostic capture: a capture / sanitize / persist failure is reported structurally (never swallowed,
  * never thrown) so diagnostic persistence can never fail an adjudication.
  */
-function persistV11Kis(ctx: V11ClaimContext, oracle: string, capture: (personas: readonly KisPersona[]) => KernelInputSnapshotV1): void {
+export function persistV11Kis(
+  ctx: Pick<V11ClaimContext, 'kisSink' | 'personas'>, oracle: string, capture: (personas: readonly KisPersona[]) => KernelInputSnapshotV1,
+): void {
   const sink = ctx.kisSink
   if (!sink) return
   let result: V11KisPersistResult

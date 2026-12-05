@@ -57,7 +57,13 @@ test('1+2: Option 7 turns persist to the worker session sqlite and round-trip th
           })
         }
         if (step === 2) {
-          return attachAssistantOutput([{ tool: 'verify_chain', callId: `call_verify_${key}`, terminalExchangeId: 'ex_1', invariant: 'tenant_isolation' } as InvestigatorAction], {
+          const verifyAction: InvestigatorAction = {
+            tool: 'verify_finding',
+            callId: `call_verify_${key}`,
+            exchangeIds: ['ex_1'],
+            oracle: 'tenancy_canary',
+          }
+          return attachAssistantOutput([verifyAction], {
             text: `Control response captured; asking the kernel to verify (session ${NAMED_SECRET}).`,
           })
         }
@@ -101,7 +107,11 @@ test('1+2: Option 7 turns persist to the worker session sqlite and round-trip th
       // turns (`hunter_*` branches) record their REAL executed results. Pin the investigator branch.
       const hostTurn = (tc: { id: string; resultPreview?: string }): boolean =>
         tc.id.includes(':hunter_') || (tc.resultPreview ?? '').includes('lead_market')
-      const [t1, t2] = session.turns.filter(t => !t.tools.some(hostTurn))
+      // C17: the swarm runs the scout and a hunter concurrently on the shared driver, so durable turns interleave
+      // across workers; pin the first worker's own turns (its scripted call ids embed `<assetId>:<branchId>`).
+      const branchOf = (t: { tools: readonly { id: string }[] }): string => /^call_send_(.+)$/.exec(t.tools[0]?.id ?? '')?.[1] ?? ''
+      const firstBranch = branchOf(session.turns.find(t => branchOf(t) !== '')!)
+      const [t1, t2] = session.turns.filter(t => !t.tools.some(hostTurn) && t.tools.some(tc => tc.id.endsWith(firstBranch)))
       assert.match(t1!.thinking ?? '', /Baseline the order listing as alice/)
       assert.equal(t1!.text, 'Sending the control request for /api/orders.')
       const send = t1!.tools[0]!
@@ -112,8 +122,8 @@ test('1+2: Option 7 turns persist to the worker session sqlite and round-trip th
       assert.ok(!(send.resultPreview ?? '').includes(NAMED_SECRET))
       assert.match(t2!.text ?? '', /asking the kernel to verify/)
       const verify = t2!.tools[0]!
-      assert.equal(verify.name, 'verify_chain')
-      assert.equal(verify.argsPreview, 'terminal=ex_1 invariant=tenant_isolation')
+      assert.equal(verify.name, 'verify_finding')
+      assert.equal(verify.argsPreview, 'exchanges=ex_1 oracle=tenancy_canary')
       assert.ok(verify.status === 'ok' || verify.status === 'error', `unconfirmed verify must not render as a finding (got ${verify.status})`)
       assert.ok(session.turns.some(t => t.tools.some(tc => tc.name === 'complete' && tc.argsPreview === 'asset sweep settled')))
     } finally {
@@ -183,7 +193,7 @@ test('4: transcript writer degrades to a no-op on bad input and closes idempoten
   }
 })
 
-test('5: reader formats v9 tools and marks confirmed verify_chain / kovo_verify as findings', async () => {
+test('5: reader formats v9 tools and marks confirmed verify_finding / verify_chain / kovo_verify as findings', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-reader-'))
   await withEnv({ KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1' }, async () => {
     const storage = new Store(dataDir)
@@ -203,6 +213,14 @@ test('5: reader formats v9 tools and marks confirmed verify_chain / kovo_verify 
           { callId: 'c6', tool: 'kovo_verify', arguments: { title: 'Cross-tenant order read', script: 'a\nb\nc' }, result: longConfirmed },
           { callId: 'c7', tool: 'verify_chain', arguments: {}, result: '{"ok":false,"errorCode":"NO_DRAFT"}', isError: true },
           { callId: 'c8', tool: 'http_send', arguments: { method: 'post', path: '/api/x', capabilityId: 'cap3', origin: ORIGIN }, result: '{"status":201}' },
+          {
+            callId: 'c9', tool: 'verify_finding', arguments: { exchangeIds: ['ex_1', 'ex_2'], oracle: 'tenancy_canary' },
+            result: '{"verified":true,"findingId":"f2"}',
+          },
+          {
+            callId: 'c10', tool: 'verify_finding', arguments: { scriptRunId: 'sr_4' },
+            result: '{"verified":false,"failureCode":"kernel_rejected"}',
+          },
         ],
       })
       await writer.close()
@@ -220,6 +238,10 @@ test('5: reader formats v9 tools and marks confirmed verify_chain / kovo_verify 
       assert.equal(by('c7').status, 'error')
       assert.equal(by('c8').argsPreview, 'POST /api/x [cap:cap3]')
       assert.equal(by('c8').status, 'ok')
+      assert.equal(by('c9').argsPreview, 'exchanges=ex_1,ex_2 oracle=tenancy_canary')
+      assert.equal(by('c9').status, 'finding', 'a kernel-confirmed verify_finding renders as a finding in the Workflow UI')
+      assert.equal(by('c10').argsPreview, 'scriptRun=sr_4')
+      assert.equal(by('c10').status, 'ok', 'a rejected verify_finding never renders as a finding')
     } finally {
       try { storage.close() } catch { /* ignore */ }
       rmSync(dataDir, { recursive: true, force: true })

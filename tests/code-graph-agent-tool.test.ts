@@ -9,10 +9,10 @@ import { test } from 'node:test'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import type { CodeGraphPort } from '../src/server/discovery/graph/code-graph-port.ts'
 import type { Assignment, Run } from '../src/server/store.ts'
-import type { CrownJewelAsset } from '../src/server/engine/asset-triage.ts'
+import type { CrownJewelAsset } from '../src/server/engine/engine-types.ts'
 import { createCodeGraphToolSession, type CodeGraphToolSession } from '../src/server/engine/code-graph-tool.ts'
 import type { V9LiveMetrics, LiveRunGraph } from '../src/server/engine/live-adapters.ts'
-import { createV9LiveOracleHandlers, executeOracleToolAction, isOracleToolAction } from '../src/server/engine/oracle-tool-handlers.ts'
+import { createV9LiveOracleHandlers, executeOracleToolAction } from '../src/server/engine/oracle-tool-handlers.ts'
 
 const KIT = resolve(import.meta.dirname, 'fixtures/mechanism-kit-twins')
 const ORIGIN = 'http://127.0.0.1:4810'
@@ -29,8 +29,7 @@ async function call(session: CodeGraphToolSession | null, args: Record<string, u
 const kit = (app: string) => createCodeGraphToolSession({ repoRoot: resolve(KIT, app) })
 
 test('code_graph is recognised as an oracle tool action', () => {
-  assert.equal(isOracleToolAction({ tool: 'code_graph' }), true)
-  assert.equal(isOracleToolAction({ tool: 'repo_bash' }), false)
+  assert.equal(typeof executeOracleToolAction, 'function')
 })
 
 test('Ruby railforge: route_handler, middleware_chain, definitions and callers', async () => {

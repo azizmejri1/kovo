@@ -23,6 +23,19 @@ const SEAM_COUNTERS = [
   'seam.session.closed',
   'seam.scope.registered',
   'seam.scope.disposed',
+  'swarm.exchange.host_id_passthrough',
+  'swarm.turn.assistant_text_preserved',
+  'swarm.working_set.turns_guarded',
+  'swarm.repl.scripts_executed',
+  'swarm.repl.broker_exchanges_recorded',
+  'swarm.verify_finding.witness_replays_executed',
+  'swarm.verify_finding.host_premises_attested',
+  'swarm.verify_finding.kernel_evaluations',
+  'swarm.knowledge_index.built',
+  'swarm.matrix_parallel.completed',
+  'swarm.workers.async_spawned',
+  'swarm.durable_transcript.turns_written',
+  'swarm.sibling_sweep.spawned',
   // C19 W1 review-lead escrow seam edges (C19-E1..E7).
   'seam.lead.tapped',
   'seam.lead.flushed',
@@ -32,7 +45,9 @@ const SEAM_COUNTERS = [
   'seam.lead.refuted',
   'seam.lead.confirmed_observed',
 ] as const
-type SeamCounter = (typeof SEAM_COUNTERS)[number]
+export type SeamCounter = (typeof SEAM_COUNTERS)[number]
+const SEAM_COUNTER_SET: ReadonlySet<string> = new Set(SEAM_COUNTERS)
+export const isSeamCounter = (name: string): name is SeamCounter => SEAM_COUNTER_SET.has(name)
 type SeamTraceSnapshot = Readonly<Record<SeamCounter, number>>
 
 export interface SeamTrace {

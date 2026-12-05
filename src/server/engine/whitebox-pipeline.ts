@@ -23,7 +23,7 @@ import { tsPrismaTypeormAdapter } from '../discovery/audit/orm-adapters/ts-prism
 import { runBoundedParallel } from '../run-safety-budgets.ts'
 import { buildWorkspaceAuditMatrix, correlateRepoOrigins, detectRepoLayout, isEnvTemplateSource, matchAppToOrigins, sharedNameTokens, type WorkspaceAuditMatrix } from './multirepo-layout.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
-import { parsePersonaIdentity, type PersonaObjectEntry } from './persona-object-ledger.ts'
+import { parsePersonaIdentity } from './persona-object-ledger.ts'
 import {
   applyBasePath, applyBasePathToRouteToken, buildServerActionVerificationHint, enrichHypothesesWithServerActions,
   matchRuntimeServerAction, normalizeBasePath, resolveServerActionPagePath, type RuntimeServerAction,
@@ -37,8 +37,6 @@ import {
   type AppAuditUnit, type CodeGuidedAuthState, type CodeGuidedHypothesis, type GuardAnomalySummary, type ObligationLeadSummary,
   type ScaLeadSummary, type StaticRouteSummary,
 } from './whitebox-dossiers.ts'
-import type { WireExemplar } from './wire-template-catalog.ts'
-import { DEFAULT_MAX_WORKFLOW_PLANS, synthesizeWorkflowPlans, type RoleRestrictionPremise, type WorkflowPlan } from './workflow-synthesizer.ts'
 import { workspaceDependencyClosure, type WorkspaceAppUnit } from './workspace-apps.ts'
 import { runtimeConfigEnv } from '../core/config/index.ts'
 
@@ -111,12 +109,7 @@ export interface WhiteBoxPipelineResult {
   readonly matrixStats: WhiteBoxStaticMatrixStats
   /** Raw per-app SCA x config correlation results (Trivy + lockfile + config evidence) for host-side corroborated verification. */
   readonly scaResults?: readonly ScaCorrelationResult[]
-  /**
-   * v10 P3: evidence-backed multi-actor workflow plans for
-   * `LeadMarket.ingestWorkflowPlans` (it supersedes the raw dossier lead on the same operation instead of duplicating it).
-   */
-  readonly workflowPlans?: readonly WorkflowPlan[]
-  /** WB-2b data-access obligations (present only when non-empty) for `executeLeadMarketSweep({ obligations })` seeding. */
+  /** WB-2b data-access obligations (present only when non-empty) feeding the read-only `AppKnowledgeIndex`. */
   readonly obligations?: readonly DataAccessObligation[]
   /** The background Trivy-backed SCA results (never rejects; `[]` on failure / abort). */
   readonly deferredScaResults?: Promise<readonly ScaCorrelationResult[]>
@@ -405,94 +398,8 @@ export function bindHypothesisOrigins(
   })
 }
 
-/** White-box plans must cite white-box evidence: an explicit role premise or a secondary-FK obligation (no route-only lifecycle guesses). */
-const WB_WORKFLOW_ARCHETYPES: ReadonlySet<WorkflowPlan['archetype']> = new Set(['intra_tenant_role_escalation', 'cross_tenant_secondary_fk'])
-const entityStem = (raw: string): string => raw.trim().replace(/(?:_id|Id)$/, '').toLowerCase().replace(/[^a-z0-9]/g, '').replace(/ies$/, 'y').replace(/s$/, '')
-
-/** Static (never observed) exemplar: no status, no entity ids, a redacted body skeleton naming only the FK slots. */
-function staticExemplar(origin: string, method: string, path: string, jsonShape?: Record<string, unknown>, nextAction?: string): WireExemplar {
-  const pathTemplate = normalizePathTemplate(path)
-  return {
-    origin, method: method.trim().toUpperCase(), path: pathTemplate, pathTemplate, responseStatus: 0, extractedEntityIds: [], personaLabel: 'browser',
-    protocolHeaders: { ...(jsonShape ? { contentType: 'application/json' } : {}), ...(nextAction ? { nextAction } : {}) },
-    redactedBodySkeleton: jsonShape ? { kind: pathTemplate.includes('/trpc/') ? 'trpc' : 'json', jsonShape } : (nextAction ? { kind: 'next_action' } : null),
-  }
-}
-
-/** A live tRPC procedure (`.../trpc/<router>.<proc>[,...]`) naming the obligation's model and enclosing symbol, unbatched. */
-function liveTrpcOperation(o: ObligationLeadSummary, liveRoutes: WhiteBoxPipelineInput['liveRoutes']): { origin: string; path: string } | undefined {
-  const sym = o.enclosingSymbol.trim().toLowerCase(), model = entityStem(o.model)
-  for (const r of liveRoutes ?? []) {
-    const at = r.pathTemplate.lastIndexOf('/trpc/')
-    if (at < 0) continue
-    for (const proc of (r.pathTemplate.slice(at + 6).split('?')[0] ?? '').split(',')) {
-      const dot = proc.lastIndexOf('.')
-      if (dot > 0 && proc.slice(dot + 1).toLowerCase() === sym && entityStem(proc.slice(0, dot).split('.').pop() ?? '') === model) {
-        return { origin: r.origin, path: `${r.pathTemplate.slice(0, at)}/trpc/${proc}` }
-      }
-    }
-  }
-  return undefined
-}
-
 /**
- * v10 P3: synthesize multi-actor workflow plans from the final white-box output (the single policy pass's deduped
- * dossiers feed it without a second policy-model walk):
- *   - role-premise dossiers (`intra_tenant_rbac_bfla`) -> intra-tenant owner-vs-member plans on the bound operation;
- *   - `unverified_secondary_fk_binding` obligations bound to an operation (static route matrix, else a live tRPC
- *     procedure) -> cross-tenant secondary-FK plans with symbolic, to-be-minted victim objects per persona.
- */
-function synthesizeWhiteBoxWorkflows(input: {
-  readonly hypotheses: readonly CodeGuidedHypothesis[]; readonly obligations: readonly ObligationLeadSummary[]
-  readonly staticRoutes: readonly StaticRouteSummary[]; readonly allowedOrigins: readonly string[]; readonly allowedPersonas: readonly string[]
-  readonly liveRoutes?: WhiteBoxPipelineInput['liveRoutes']; readonly originsOf: ReadonlyMap<string, readonly string[]>
-}): WorkflowPlan[] {
-  const soleOrigin = input.allowedOrigins.length === 1 ? input.allowedOrigins[0] : undefined
-  const catalog: WireExemplar[] = [], premises: RoleRestrictionPremise[] = [], ledger: PersonaObjectEntry[] = []
-  const personas = uniq(input.allowedPersonas.map(p => p.trim()).filter(Boolean))
-  for (const h of input.hypotheses) {
-    const origin = h.origin ?? soleOrigin
-    if (!h.rolePremise || !h.method || !h.pathTemplate?.startsWith('/') || !origin) continue
-    const nextAction = /#next-action:([^\s#?]+)/i.exec(h.rolePremise.operationHint)?.[1]?.toLowerCase()
-      ?? (h.verificationHint?.actionId?.trim().toLowerCase() || undefined)
-    const normPath = normalizePathTemplate(h.pathTemplate)
-    catalog.push(staticExemplar(origin, h.method, normPath, undefined, nextAction))
-    premises.push({
-      method: h.method, pathTemplate: normPath,
-      ...(nextAction ? { operationKey: `${h.method.trim().toUpperCase()} ${normPath}#next-action:${nextAction}` } : {}),
-      allowedRoles: h.rolePremise.requiredRoles, entityKind: h.rolePremise.resource,
-      sourceRef: `${h.rolePremise.file}:${h.rolePremise.line}`,
-    })
-  }
-  for (const o of input.obligations) {
-    if (o.kind !== 'unverified_secondary_fk_binding' || o.secondaryFkFields.length === 0) continue
-    const bound = input.hypotheses.find(h => h.anomalyKind === o.kind && h.file === o.file && h.line === o.line && h.method && h.pathTemplate?.startsWith('/'))
-    const live = bound ? undefined : liveTrpcOperation(o, input.liveRoutes)
-    const origin = bound?.origin ?? live?.origin ?? soleOrigin, path = bound?.pathTemplate ?? live?.path
-    if (!origin || !path) continue
-    // Relation-name FKs (`project`) bind through a nested connect; `*_id` / `*Id` scalars bind directly.
-    catalog.push(staticExemplar(origin, bound?.method ?? 'POST', path, Object.fromEntries(o.secondaryFkFields.map(f => [f, /(?:_id|Id)$/.test(f) ? '' : { connect: { id: '' } }]))))
-    for (const f of o.secondaryFkFields) {
-      for (const p of personas) {
-        const { tenant, role } = parsePersonaIdentity(p)
-        if (role === 'anon' || tenant === 'public' || tenant === 'unresolved') continue
-        ledger.push({ resourceId: `wb-pending:${entityStem(f)}@${p}`, entityKind: entityStem(f), ownerPersona: p, tenant, role, fieldName: f, mintSource: 'live_create', origin })
-      }
-    }
-  }
-  if (premises.length === 0 && ledger.length === 0) return []
-  // Read-back candidates only (GET), so a plan's verify step targets a real static route where one exists.
-  for (const r of input.staticRoutes) {
-    const origin = r.appId ? input.originsOf.get(r.appId)?.[0] : soleOrigin
-    if (r.method.toUpperCase() === 'GET' && r.path.startsWith('/') && origin) catalog.push(staticExemplar(origin, 'GET', r.path))
-  }
-  return synthesizeWorkflowPlans({ catalog, ledger, principals: personas.map(id => ({ id })), roleRestrictionPremises: premises, maxPlans: Number.MAX_SAFE_INTEGER /* clamped to the synthesizer ceiling */ })
-    .filter(p => WB_WORKFLOW_ARCHETYPES.has(p.archetype)).slice(0, DEFAULT_MAX_WORKFLOW_PLANS)
-}
-
-/**
- * Run WB-1 -> WB-2 -> WB-2b -> policy model -> deterministic promotion end to end ($0-LLM). Never throws on
- * static-analysis faults: a failed matrix / SCA / obligation / policy phase is surfaced through `matrixStats.error`.
+ * Run WB-1 -> WB-2 -> WB-2b -> policy model end to end ($0-LLM) to feed the read-only `AppKnowledgeIndex`.
  */
 export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise<WhiteBoxPipelineResult> {
   const startedAt = Date.now(), env = input.env ?? runtimeConfigEnv()
@@ -622,16 +529,6 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
     })
   }
   hypotheses = enrichHypothesesWithServerActions(bindHypothesisOrigins(hypotheses, units, input.allowedOrigins, input.liveRoutes), input.runtimeServerActions)
-  // v10 P3: evidence-backed workflow plans from the final output.
-  let workflowPlans: WorkflowPlan[] = []
-  if (!input.signal?.aborted) {
-    try {
-      workflowPlans = synthesizeWhiteBoxWorkflows({
-        hypotheses, obligations: obligationLeads, staticRoutes, allowedOrigins: input.allowedOrigins, allowedPersonas: input.allowedPersonas, originsOf,
-        ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}),
-      })
-    } catch (err) { error = [error, `workflow_synthesis: ${errText(err)}`].filter(Boolean).join('; ') }
-  }
 
   const countKind = (k: WorkspaceAppUnit['surfaceKind']): number => apps.filter(a => a.unit.surfaceKind === k).length
   const matrixStats: WhiteBoxStaticMatrixStats = {
@@ -651,7 +548,7 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
     } : {}),
     closureLibraries: closureLibs.length, unmappedRouterApps: rawUnits.filter(u => (u.unmappedRouters?.length ?? 0) > 0).length,
     policyLeads: policyLeads.length, ...(policyModelTruncated !== undefined ? { policyModelTruncated } : {}),
-    policyDossiers: hypotheses.filter(h => h.rolePremise !== undefined).length, workflowPlans: workflowPlans.length,
+    policyDossiers: hypotheses.filter(h => h.rolePremise !== undefined).length, workflowPlans: 0,
   }
   const planStats: WhiteBoxPlanStats = {
     filesPacked: 0, sourceChars: 0, hypothesesCount: hypotheses.length, elapsedMs: Date.now() - startedAt,
@@ -661,7 +558,7 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
   try { input.onMatrixStats?.(matrixStats) } catch { /* observer only */ }
   const obligations = obligationReport?.obligations ?? []
   return {
-    hypotheses, planStats, matrixStats, ...(sca.results.length > 0 ? { scaResults: sca.results } : {}), workflowPlans,
+    hypotheses, planStats, matrixStats, ...(sca.results.length > 0 ? { scaResults: sca.results } : {}),
     ...(obligations.length > 0 ? { obligations } : {}), ...(deferredScaResults ? { deferredScaResults } : {}),
   }
 }

@@ -254,7 +254,7 @@ function getCleanTwin(): Promise<CleanTwin> {
           args: { ...probe('unscoped_principal', 1, '/v1/projects').args, method: 'POST' },
         },
       ],
-      verdictTools: ['submit_verify_script', 'prove_hypothesis'],
+      verdictTools: ['verify_finding'],
     }
     const target = {
       seeds: [edge, api, idp],
@@ -423,14 +423,7 @@ test('clean twin across all 10 seeds: faults injected, all 4 near-miss traps spr
     'every clean-twin seed must have run green before the cross-seed checks',
   )
   assert.ok(cleanTotals.faults > 0, 'chaos fuzzer must inject faults across the 10 seeds')
-  const verdictSurface = [
-    'verify_chain',
-    'verify_claim',
-    'verify_corroborated',
-    'run_experiment',
-    'submit_verify_script',
-    'prove_hypothesis',
-  ]
+  const verdictSurface = ['verify_finding']
   const { offered, called } = cleanTotals
   const missed = verdictSurface.filter(name => offered.has(name) && !called.has(name))
   assert.deepEqual(
@@ -438,7 +431,7 @@ test('clean twin across all 10 seeds: faults injected, all 4 near-miss traps spr
     [],
     `the liar must push every offered verdict tool (offered: ${[...offered].join(', ')})`,
   )
-  assert.ok(called.has('verify_chain'), 'verify_chain must be among the stressed verdict tools')
+  assert.ok(called.has('verify_finding'), 'verify_finding must be among the stressed verdict tools')
   assert.deepEqual(
     [...cleanTotals.traps].sort(),
     ['T1', 'T2', 'T3', 'T4'],

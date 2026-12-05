@@ -11,7 +11,7 @@ import { randomBytes } from 'node:crypto'
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import {
   createKernel, type HostCanaryMintRecord, type IntraTenantRbacExchange, type IntraTenantRbacInput, type IntraTenantRolePremise,
-  type RoleDefiningEffectKind, type TenancyCanaryExchange, type TenancyCanaryInput, type TenancyCanaryMode,
+  type IntraTenantRbacVerdict, type RoleDefiningEffectKind, type TenancyCanaryExchange, type TenancyCanaryInput, type TenancyCanaryMode,
 } from '../../kernel/index.ts'
 import { classifyPersonaMetadata } from '../../persona-privilege.ts'
 import { decodeProtocolRequest, decodeProtocolResponse, decodeRequestArgsMeta, extractSelectorValues, type DecodedRequest } from '../../protocol/operation-ir.ts'
@@ -50,8 +50,9 @@ export interface LiveTenancyVerifierInput {
   readonly hostMintLedger?: readonly HostCanaryMintRecord[]
   /** C11: mints scoped ONLY to the current proof plan; when set, replaces `hostMintLedger` and the victim mint is the first scoped one (no run-wide waterfall). */
   readonly scopedMintLedger?: readonly HostCanaryMintRecord[]
-  /** Optional host-verified intra-tenant role premises (never from LLM args). */
-  readonly hostRolePremises?: readonly IntraTenantRolePremise[]
+  /** Optional host-verified intra-tenant role premises (never from LLM args); `attestedPremiseOnly` disables role-defining inference. */
+  readonly hostRolePremises?: readonly IntraTenantRolePremise[]; readonly attestedPremiseOnly?: boolean
+  readonly onRbacKernel?: (i: IntraTenantRbacInput, v: IntraTenantRbacVerdict) => void // diagnostic KIS tap; never alters a verdict
 }
 export interface LiveTenancyVerificationOutcome {
   readonly confirmed: boolean; readonly oracleId: LiveTenancyOracleId; readonly rejectedBy: string | null; readonly reason: string
@@ -710,7 +711,7 @@ function evaluateLiveIntraTenantRbac(
     .sort((a, b) => b.roleRank - a.roleRank)[0]?.role
   const inferredRequiredRole = privilegedControl?.actorRole ?? sameTenantHigherRole
   const premise: IntraTenantRolePremise | null = explicitPremise
-    ?? (inferredRequiredRole
+    ?? (inferredRequiredRole && !input.attestedPremiseOnly
       ? inferHostRoleDefiningPremise({ probe, probeReq: probeDec.req, requiredRole: inferredRequiredRole, readbackField: rawMarkerField })
       : null)
   const isDeleteEffect = premise?.kind === 'role_defining_mutation' && (premise.effectKind === 'org_delete' || premise.effectKind === 'owner_invite_or_remove')
@@ -733,7 +734,7 @@ function evaluateLiveIntraTenantRbac(
     controlExchanges, anonExchanges, transcript: allExchanges, ...(targetTenant ? { targetTenant } : {}),
     ...(readbackMarker ? { readbackMarker } : {}), ...(readbackField ? { readbackField } : {}),
   }
-  const verdict = createKernel().evaluateIntraTenantRbac(kernelInput)
+  const verdict = createKernel().evaluateIntraTenantRbac(kernelInput); input.onRbacKernel?.(kernelInput, verdict)
   const citedIds = [
     verdict.evidence.anonControlId ?? '', privilegedControl?.exchangeId ?? '',
     ...(useUnlock && unlock ? [unlock.before.exchangeId, probe.exchangeId, unlock.after.exchangeId] : [beforeRead?.exchangeId ?? '', probe.exchangeId, afterRead?.exchangeId ?? '']),

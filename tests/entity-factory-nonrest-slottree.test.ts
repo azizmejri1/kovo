@@ -2,10 +2,7 @@ import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import test from 'node:test'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
-import type {
-  WorldSetupRequest,
-  WorldSetupResponse,
-} from '../src/server/engine/domain-state-materializer.ts'
+import type { WorldSetupRequest, WorldSetupResponse } from '../src/server/engine/engine-types.ts'
 import { RunCanaryRegistry } from '../src/server/engine/entity-factory.ts'
 import { PersonaObjectLedger } from '../src/server/engine/persona-object-ledger.ts'
 import { WireTemplateCatalog } from '../src/server/engine/wire-template-catalog.ts'

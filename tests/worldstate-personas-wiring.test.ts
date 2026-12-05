@@ -205,12 +205,12 @@ test('live v9 seam adopts the pre-Phase-0 catalog, backfills Phase-0 exchanges i
     assert.ok(exemplar, 'the Phase-0 exchange is backfilled into the run catalog')
     assert.ok(exemplar.extractedEntityIds.some(e => e.resourceId === entityId))
     assert.ok((seam.personaLedger?.list() ?? []).some(e => e.resourceId === entityId), 'WorldState ledger is populated at engine start')
-    // A rejected live verify_chain emits enum-safe failedStage / rejectedBy codes the dogfood scorecard tallies verbatim.
-    const draft = {
-      hops: [{ personaId: 'anon', origin: ORIGIN, method: 'GET', path: '/api/documents/x' }], causalEdges: [],
-      terminal: { origin: ORIGIN, method: 'GET', path: '/api/documents/x', exchangeId: 'ex-missing', impactTier: 'read', readbacks: {} },
-    }
-    const verdict = await seam.v9Verifier!({ draft, asset: { assetId: 'asset-docs' }, invariant: { id: 'inv-1', kind: 'tenant_isolation' } } as never)
+    // C17: the only verdict path is the unified `verify_finding` tool (`seam.swarmRuntime.verifyFinding`). A rejected
+    // live verify_finding emits enum-safe failedStage / rejectedBy codes the dogfood scorecard tallies verbatim.
+    assert.equal(seam.v9Verifier, undefined, 'C17 retired the factory verifier; verify rides on swarmRuntime')
+    const verifyFinding = seam.swarmRuntime?.verifyFinding
+    assert.ok(verifyFinding, 'the live seam wires verify_finding')
+    const verdict = await verifyFinding({ exchangeIds: ['ex-missing'] })
     assert.equal(verdict.verified, false)
     const rejected = storage.client.prepare("SELECT detail FROM events WHERE run_id = ? AND kind = 'v9.option7.verify_result'").all(runId) as Array<{ detail: string }>
     assert.equal(rejected.length, 1)
@@ -218,7 +218,7 @@ test('live v9 seam adopts the pre-Phase-0 catalog, backfills Phase-0 exchanges i
     assert.equal(detail.verified, false)
     assert.equal(dogfoodEnumCode(detail.failedStage), detail.failedStage, 'failedStage is a dogfood enum code')
     assert.equal(dogfoodEnumCode(detail.rejectedBy), detail.rejectedBy, 'rejectedBy is a dogfood enum code')
-    assert.deepEqual([detail.failedStage, detail.rejectedBy], ['exchange_capture_missing', 'host_preflight'])
+    assert.deepEqual([detail.failedStage, detail.rejectedBy], ['trace_not_found', 'verify_finding_args'])
     seam.onComplete?.({ turnsExecuted: 0, confirmedFindings: [], notes: [], assets: [] } as unknown as Option7RunResult)
     await settle()
     assert.equal(getRunWireCatalog(runId), undefined, 'finalize releases the run catalog')

@@ -12,24 +12,23 @@ after(() => { for (const d of scratch) rmSync(d, { recursive: true, force: true 
 
 const ENGINE = 'src/server/engine'
 const BASE_FILES: Readonly<Record<string, string>> = {
-  [`${ENGINE}/option7-prove-hypothesis.ts`]: [
-    "export const PROVE_HYPOTHESIS_TOOL = 'prove_hypothesis'",
-    'export const PROVE_HYPOTHESIS_PI_TOOL = { name: PROVE_HYPOTHESIS_TOOL, description: "d", parameters: {} }',
-    "export const PROVE_HYPOTHESIS_PROMPT_RULE = '- prove_hypothesis(...) rule'",
+  [`${ENGINE}/tools/verify-finding.ts`]: [
+    "export const VERIFY_FINDING_PI_TOOL = { name: 'verify_finding', description: 'd', parameters: {} }",
+    "export const VERIFY_FINDING_PROMPT_RULE = '- verify_finding(...) rule'",
     "export const isOn = (env = process.env) => env.KOVO_V10_OLD_STAGE === '1' && Number(env.KOVO_V9_HTTP_TIMEOUT_MS) > 0",
   ].join('\n'),
   [`${ENGINE}/live-turn-driver.ts`]: [
-    "import { PROVE_HYPOTHESIS_PI_TOOL } from './option7-prove-hypothesis.ts'",
+    "import { VERIFY_FINDING_PI_TOOL } from './tools/verify-finding.ts'",
     'export const OPTION7_PI_TOOLS = [',
     "  { name: 'http_send', description: 'send', parameters: {} },",
-    '  PROVE_HYPOTHESIS_PI_TOOL,',
+    '  VERIFY_FINDING_PI_TOOL,',
     "  { name: 'complete', description: 'done', parameters: {} },",
     ']',
   ].join('\n'),
   [`${ENGINE}/option7-tools.ts`]: [
     'export async function executeInvestigatorAction(ctx, branchId, asset, action) {',
     "  const tool = typeof action.tool === 'string' ? action.tool : 'unknown'",
-    "  if (tool === 'prove_hypothesis') return 'proved'",
+    "  if (tool === 'verify_finding') return 'verified'",
     '  switch (action.tool) {',
     "    case 'http_send': return 'sent'",
     "    case 'complete': return 'done'",
@@ -37,9 +36,9 @@ const BASE_FILES: Readonly<Record<string, string>> = {
     '  }',
     '}',
   ].join('\n'),
-  [`${ENGINE}/prompt-views.ts`]: [
-    "import { PROVE_HYPOTHESIS_PROMPT_RULE } from './option7-prove-hypothesis.ts'",
-    'export const rules = (): string[] => [PROVE_HYPOTHESIS_PROMPT_RULE]',
+  [`${ENGINE}/swarm-worker.ts`]: [
+    "import { VERIFY_FINDING_PROMPT_RULE } from './tools/verify-finding.ts'",
+    'export const rules = (): string[] => [VERIFY_FINDING_PROMPT_RULE]',
   ].join('\n'),
   [`${ENGINE}/skill-loader.ts`]: "export const SKILL = 'chains.md'",
   'src/skills/chains.md': 'Use `http_send(...)` then `complete(...)`; script SDK: `ctx.seal_capability(...)`.',
@@ -121,16 +120,16 @@ describe('check-seam-reachability', () => {
   })
 
   test('an unresolvable OPTION7_PI_TOOLS element fails closed', () => {
-    const driver = BASE_FILES[`${ENGINE}/live-turn-driver.ts`]!.replace('  PROVE_HYPOTHESIS_PI_TOOL,', '  PROVE_HYPOTHESIS_PI_TOOL,\n  ...extraTools,')
+    const driver = BASE_FILES[`${ENGINE}/live-turn-driver.ts`]!.replace('  VERIFY_FINDING_PI_TOOL,', '  VERIFY_FINDING_PI_TOOL,\n  ...extraTools,')
     assert.deepEqual(rules(run(fixture({ [`${ENGINE}/live-turn-driver.ts`]: driver }))), ['unresolved_schema'])
   })
 
-  test('prove_hypothesis orphaned from the schema list or the prompt view fails closed', () => {
-    const noSchema = BASE_FILES[`${ENGINE}/live-turn-driver.ts`]!.replace('  PROVE_HYPOTHESIS_PI_TOOL,\n', '')
+  test('verify_finding orphaned from the schema list or the prompt view fails closed', () => {
+    const noSchema = BASE_FILES[`${ENGINE}/live-turn-driver.ts`]!.replace('  VERIFY_FINDING_PI_TOOL,\n', '')
     const r1 = run(fixture({ [`${ENGINE}/live-turn-driver.ts`]: noSchema }))
     assert.deepEqual(rules(r1).sort(), ['unregistered_tool', 'verdict_tool_orphan'])
-    const unrendered = "import { PROVE_HYPOTHESIS_PROMPT_RULE } from './option7-prove-hypothesis.ts'\nexport const rules = (): string[] => []"
-    const r2 = run(fixture({ [`${ENGINE}/prompt-views.ts`]: unrendered }))
+    const unrendered = "import { VERIFY_FINDING_PROMPT_RULE } from './tools/verify-finding.ts'\nexport const rules = (): string[] => []"
+    const r2 = run(fixture({ [`${ENGINE}/swarm-worker.ts`]: unrendered }))
     assert.deepEqual(rules(r2), ['verdict_tool_orphan'])
     assert.ok(r2.violations[0]!.detail.includes('imported but never rendered'))
   })

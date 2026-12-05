@@ -10,7 +10,7 @@ import type {
   ExtractedRolePremise,
   GuardLevelLead,
 } from '../discovery/audit/policy-model-extractor.ts'
-import type { CodeAuditHypothesis } from './asset-triage.ts'
+import type { CodeAuditHypothesis } from './engine-types.ts'
 import {
   detectRepoLayout,
   matchAppToOrigins,

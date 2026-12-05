@@ -27,7 +27,6 @@ import {
   evaluateLiveTenancyOrRbac, selectSecondaryTenancyOracle,
   type LiveTenancyOracleId, type LiveTenancyVerifyMode,
 } from '../inline/live-tenancy-verifier.ts'
-import { compileProofPlan, executeProofPlan, type ExecuteProofPlanParams } from '../inline/prove-hypothesis-compiler.ts'
 import { browserExecCustodyRequest, custodyLabel, dispatchNonAuthzCustody } from '../inline/non-authz-dispatch.ts'
 import {
   buildOpaqueRoleRbacClaim, choreographMissingControls, mergePathAndQuery, runChoreographedAdjudication,
@@ -683,14 +682,8 @@ export async function executeExperimentPlan(params: {
   readonly credentialProvenance?: CredentialProvenanceStore | null; readonly policyContext?: TerminalOraclePolicyContext
   readonly kernel?: BoundKernel; readonly autoChoreograph?: boolean; readonly kisSink?: V11KisSink
   readonly privilegedWitnessCandidates?: readonly ExperimentArm[]; readonly baselineCollectionCandidates?: readonly ExperimentArm[]
-  readonly victimSeedCandidates?: readonly ExperimentArm[]; readonly compiledHypothesis?: Omit<ExecuteProofPlanParams, 'personas' | 'kernel' | 'kisSink'>
+  readonly victimSeedCandidates?: readonly ExperimentArm[]
 }): Promise<TranscriptAdjudicationOutcome> {
-  if (params.compiledHypothesis) {
-    const ch = params.compiledHypothesis, compiled = await executeProofPlan({ ...ch, plan: ch.plan ?? compileProofPlan(ch.spec, ch.options), personas: params.personas, ...(params.kernel ? { kernel: params.kernel } : {}), ...(params.kisSink ? { kisSink: params.kisSink } : {}) })
-    const missingFact = compiled.confirmed ? null : classifyMissingFactSlot(compiled.oracleId, compiled.rejectedBy, compiled.reason)
-    const path = compiled.oracleId === 'tenancy_canary' || compiled.oracleId === 'intra_tenant_rbac_bfla' || compiled.oracleId === 'field_scope_rls' || compiled.oracleId === 'identity_binding' || compiled.oracleId === 'anti_abuse_parity' || compiled.oracleId === 'flow_canary' ? compiled.oracleId : 'none'
-    return { confirmed: compiled.confirmed, adjudicatorPath: path, oracleId: compiled.oracleId, vulnClass: compiled.vulnClass, transport: decodeProtocolRequest({ origin: ch.spec.target.origin, method: ch.spec.target.method, path: ch.spec.target.path }).transport, operationKey: compiled.operationKey, reason: compiled.reason, rejectedBy: compiled.rejectedBy, missingFact, ...(missingFact ? { recoveryHint: describeMissingFactRecovery(missingFact) } : {}), exchangeIds: compiled.exchangeIds, oobEventIds: [], browserTraceIds: [], ...(compiled.receiptRow ? { receiptRow: compiled.receiptRow } : {}), evidence: compiled.evidence, replayVerifiedCount: compiled.replayVerifiedCount }
-  }
   const { transport, personas } = params
   const replayCount = Math.max(1, Math.min(3, Math.floor(params.plan.replayCount ?? 2)))
   const enableChoreo = params.autoChoreograph ?? params.plan.autoChoreograph ?? true
@@ -775,7 +768,7 @@ export async function executeExperimentPlan(params: {
 }
 
 /** True when an exchange represents a semantically usable terminal for direct adjudication (supports 2xx, 3xx, and denial-differential terminals). */
-export function isAdjudicableTerminalStatus(input: {
+function isAdjudicableTerminalStatus(input: {
   readonly method: string
   readonly path: string
   readonly headers?: Readonly<Record<string, string>>

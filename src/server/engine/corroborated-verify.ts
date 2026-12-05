@@ -24,9 +24,9 @@ import {
   type HostSignedUrlHandlerRecord,
   type ModernSaasCorroboratorHost,
 } from '../verify/inline/modern-saas-corroborator.ts'
-import type { CrownJewelAsset } from './asset-triage.ts'
+import type { CrownJewelAsset } from './engine-types.ts'
 import { corroboratedFindingCopy, corroboratedProofFields, handlerCodeLocation } from './corroborated-finding-copy.ts'
-import { corroboratedVerifyEventParams, parseVerifyCorroboratedAction, type HostExchangeCustodyMeta } from './corroborated-verify-helpers.ts'
+import { corroboratedVerifyEventParams, type HostExchangeCustodyMeta } from './corroborated-verify-helpers.ts'
 import type { V9CoverageLedger } from './live-seam-helpers.ts'
 import type { InvestigatorAction, Option7ConfirmedFinding } from './option7-coordinator.ts'
 import type { Option7ToolContext } from './option7-tools.ts'
@@ -716,46 +716,4 @@ export function selectScaLead(
     if (rebased && (!wanted || [rebased.expectedRoutePattern, lead.expectedRoutePattern].some(r => cleanRoutePath(r) === wanted))) return rebased
   }
   return ranked[0]!
-}
-
-/** Option 7 tool executor for `verify_corroborated`. */
-export async function executeVerifyCorroborated(
-  ctx: Option7ToolContext,
-  asset: CrownJewelAsset,
-  action: Extract<InvestigatorAction, { tool: 'verify_corroborated' }>,
-): Promise<string> {
-  if (!ctx.deps.corroboratedVerifier) {
-    return JSON.stringify({ ok: false, errorCode: 'CORROBORATED_VERIFIER_UNAVAILABLE', verified: false, reason: 'Corroborated modern-SaaS verifier is not configured for this run.' })
-  }
-  const resolveId = (raw: unknown): string => (typeof raw === 'string' && raw.trim() ? ctx.resolveHostExchangeId(raw.trim()) : '')
-  const parsed = parseVerifyCorroboratedAction(action, resolveId)
-  if ('error' in parsed) return JSON.stringify({ ok: false, errorCode: 'INVALID_TOOL_ARGS', verified: false, reason: parsed.error })
-  const req = parsed.req
-
-  const verdict = await ctx.deps.corroboratedVerifier(req)
-  if (!verdict.verified) {
-    return JSON.stringify({
-      verified: false, oracleId: verdict.oracleId, rejectedBy: verdict.rejectedBy, reason: verdict.reason, missingEvidence: verdict.missingEvidence,
-      ...(verdict.availableScaLeads ? { availableScaLeads: verdict.availableScaLeads } : {}),
-    })
-  }
-  const findingId = verdict.findingId ?? `v9_corr_${ctx.confirmed.length + 1}`
-  // D5: dedupe repeat confirmations of the same persisted finding (no duplicate confirmed entry / bus publish).
-  if (verdict.duplicate === true || ctx.confirmed.some(f => f.findingId === findingId)) {
-    return JSON.stringify({ verified: true, duplicate: true, oracleId: verdict.oracleId, findingId, reason: `Already confirmed as finding ${findingId}; not counted again.` })
-  }
-  const finding: Option7ConfirmedFinding = {
-    findingId,
-    assetId: asset.assetId,
-    invariantKind: asset.invariants[0]?.kind ?? 'privilege_boundary',
-    principalId: 'host_verified',
-    draftId: `corr_${verdict.oracleId}`,
-    summary: verdict.reason,
-    terminal: { origin: verdict.origin ?? ctx.allowedOrigins[0] ?? '', method: verdict.method ?? 'POST', path: verdict.path ?? '/', impactTier: 'corroborated_modern_saas' },
-    verifierReason: verdict.reason,
-  }
-  ctx.confirmed.push(finding)
-  ctx.confirmedEndpoints?.record({ findingId: finding.findingId, origin: finding.terminal.origin, method: finding.terminal.method, path: finding.terminal.path, oracleId: verdict.oracleId, vulnClass: verdict.oracleId, invariantKind: finding.invariantKind, source: 'verify_corroborated' })
-  ctx.bus.publish({ kind: 'invariant_falsified', assetId: asset.assetId, invariantKind: finding.invariantKind, principalId: finding.principalId, findingId: finding.findingId, draftId: finding.draftId, summary: verdict.reason })
-  return JSON.stringify({ verified: true, oracleId: verdict.oracleId, findingId: finding.findingId, reason: verdict.reason })
 }

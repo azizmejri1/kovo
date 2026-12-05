@@ -1,0 +1,407 @@
+/**
+ * Council 17 Phase 2A — pooled `--network none` brokered TypeScript exploration REPL (`run_sandbox_script`).
+ *
+ * The model hands us an exploratory snippet (`async function (ctx) { ... }`). We run it inside a warm
+ * pooled worker session (the same `--network none --read-only` container backend as `kovo_verify`, so it is
+ * `docker-proxy EXEC=0` safe) whose only egress is the `ExploreRpcServer` Unix socket. Every request goes
+ * through the host `RequestBroker` with host-injected persona credentials; the container never sees one.
+ *
+ * Exploration is NOT verification: no oracle runs, no claims are parsed, and nothing touches a
+ * `VerdictGate` strike or the verify-script cap. The caller gets back the script's return value, its
+ * stdout, and every broker exchange (exact `hostExchangeId`, full worker-redacted response preview), all
+ * passed through the session's worker-plane redaction. Each run emits `swarm.repl.scripts_executed` (C17-E4).
+ *
+ * The backend port is structural (`WorkerBackend` satisfies it); `createLocalLoopbackReplBackend` is the
+ * hermetic host-process adapter for unit tests and local-lab runs only.
+ */
+import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
+import type { Tool } from '@earendil-works/pi-ai'
+import { num, obj, opt, str } from '@earendil-works/pi-schema'
+import { stripCodeFences } from '../core/ports/runtime-execution-ports.ts'
+import { resolveAppAsset } from '../runtime/app-paths.ts'
+import { runCandidateLocally } from '../verify/script/verify-runner.ts'
+import {
+  VERIFY_RPC_CONTEXT_NAME,
+  VERIFY_RPC_SOCKET_NAME,
+  VERIFY_RPC_TOKEN_NAME,
+} from '../core/ports/runtime-and-boundary.ts'
+import type { ExploreExchangeSummary, ExploreRpcServer } from '../verify/rpc/explore-rpc.ts'
+
+export const SWARM_REPL_SCRIPTS_EXECUTED = 'swarm.repl.scripts_executed'
+const MAX_SCRIPT_BYTES = 256 * 1024
+const DEFAULT_TIMEOUT_MS = 30_000
+const MIN_TIMEOUT_MS = 1_000
+const MAX_TIMEOUT_MS = 120_000
+// kovo-cap: render:model-facing stdout/stderr preview of one exploration snippet
+const MAX_STDOUT_CHARS = 64 * 1024
+
+/** Tool schema for the Phase 2 cutover (`OPTION7_PI_TOOLS` registration). */
+export const RUN_SANDBOX_SCRIPT_PI_TOOL = {
+  name: 'run_sandbox_script' as const,
+  description:
+    'Run an exploratory TypeScript snippet `async function (ctx) { ... }` in a pooled --network none sandbox. ' +
+    'ctx.http({ method, path, persona, json, headers, query }), ctx.race({ requests }), ctx.browser({ path, persona }), ' +
+    'ctx.oast({ label }), ctx.canary({ purpose }), ctx.deriveCredential({ kind, ... }), ctx.repos.read(path), ' +
+    'ctx.repos.list(path). Credentials are injected host-side. Returns the snippet result, stdout, and every ' +
+    'broker exchange with its hostExchangeId. Exploration only: it never confirms a finding and costs no verify budget.',
+  parameters: obj({
+    code: str(),
+    timeoutMs: opt(num()),
+    purpose: opt(str()),
+  }),
+} satisfies Tool
+
+export interface SandboxReplExecRequest {
+  readonly runtime: 'ts'
+  readonly code: string
+  readonly nonce: string
+  readonly timeoutMs?: number
+}
+
+export interface SandboxReplExecResult {
+  readonly exitCode: number
+  readonly result: unknown
+  readonly stdout: string
+  readonly stderr: string
+  readonly durationMs: number
+  readonly timedOut: boolean
+}
+
+/** Structural subset of `WorkerSession` the REPL needs. */
+export interface SandboxReplSessionPort {
+  verifyScript?(req: SandboxReplExecRequest, signal: AbortSignal): Promise<SandboxReplExecResult>
+  close(): Promise<void>
+}
+
+/** Structural subset of `WorkerBackend` (`rpcMountDir` is mounted read-only at `/kovo-rpc`). */
+export interface SandboxReplBackendPort {
+  openSession(
+    assignmentId: string,
+    signal: AbortSignal,
+    options: { rpcMountDir: string; reposDir?: string; runId?: string },
+  ): Promise<SandboxReplSessionPort>
+}
+
+export interface SandboxReplSeamEvent {
+  readonly name: typeof SWARM_REPL_SCRIPTS_EXECUTED
+  readonly ok: boolean
+  readonly exchangeCount: number
+  readonly durationMs: number
+}
+
+export interface SandboxReplPoolOptions {
+  readonly backend: SandboxReplBackendPort
+  /** Host-owned factory: one `ExploreRpcServer` (broker + grant + personas) per pooled session. */
+  readonly createServer: (slot: number) => ExploreRpcServer
+  readonly assignmentId: string
+  readonly runId: string
+  readonly reposDir?: string
+  /** Warm sessions (one container each); the caller derives it from the run's worker-slot budget. */
+  readonly capacity?: number
+  readonly onSeamEvent?: (event: SandboxReplSeamEvent) => void
+}
+
+type PoolEntry = Pick<SandboxReplLease, 'server' | 'session'>
+
+export interface SandboxReplLease {
+  readonly server: ExploreRpcServer
+  readonly session: SandboxReplSessionPort
+  release(broken?: boolean): Promise<void>
+}
+
+export interface SandboxReplPool {
+  readonly options: SandboxReplPoolOptions
+  acquire(signal: AbortSignal): Promise<SandboxReplLease>
+  stats(): { live: number; idle: number; waiting: number; created: number }
+  close(): Promise<void>
+}
+
+export function createSandboxReplPool(options: SandboxReplPoolOptions): SandboxReplPool {
+  const capacity = Math.max(1, Math.floor(options.capacity ?? 1)) // caller sizes from run budgets
+  const idle: PoolEntry[] = []
+  const waiters: Array<(entry: PoolEntry | null) => void> = []
+  let live = 0
+  let created = 0
+  let closed = false
+
+  const dispose = async (entry: PoolEntry): Promise<void> => {
+    await Promise.allSettled([entry.session.close(), entry.server.close()])
+  }
+  const open = async (signal: AbortSignal): Promise<PoolEntry> => {
+    const slot = created++
+    const server = options.createServer(slot)
+    await server.start()
+    try {
+      const { reposDir, runId } = options
+      const mount = { rpcMountDir: server.hostDir, runId, ...(reposDir ? { reposDir } : {}) }
+      const session = await options.backend.openSession(
+        `${options.assignmentId}-repl-${slot}`,
+        signal,
+        mount,
+      )
+      if (typeof session.verifyScript !== 'function') {
+        await session.close()
+        throw new Error('Sandbox REPL backend session cannot run scripts.')
+      }
+      return { server, session }
+    } catch (error) {
+      await server.close()
+      throw error
+    }
+  }
+  const lease = (entry: PoolEntry): SandboxReplLease => {
+    let released = false
+    return {
+      server: entry.server,
+      session: entry.session,
+      async release(broken = false) {
+        if (released) return
+        released = true
+        if (broken || closed) {
+          live -= 1
+          await dispose(entry)
+          waiters.shift()?.(null)
+          return
+        }
+        const next = waiters.shift()
+        if (next) next(entry)
+        else idle.push(entry)
+      },
+    }
+  }
+
+  return {
+    options,
+    async acquire(signal) {
+      if (closed) throw new Error('Sandbox REPL pool is closed.')
+      const warm = idle.pop()
+      if (warm) return lease(warm)
+      if (live < capacity) {
+        live += 1
+        try {
+          return lease(await open(signal))
+        } catch (error) {
+          live -= 1
+          throw error
+        }
+      }
+      const handed = await new Promise<PoolEntry | null>((resolveWaiter, reject) => {
+        const onAbort = () => {
+          const i = waiters.indexOf(wake)
+          if (i >= 0) waiters.splice(i, 1)
+          reject(new Error('Sandbox REPL acquire aborted.'))
+        }
+        const wake = (entry: PoolEntry | null) => {
+          signal.removeEventListener('abort', onAbort)
+          resolveWaiter(entry)
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+        waiters.push(wake)
+      })
+      return handed ? lease(handed) : this.acquire(signal)
+    },
+    stats: () => ({ live, idle: idle.length, waiting: waiters.length, created }),
+    async close() {
+      closed = true
+      for (const wake of waiters.splice(0)) wake(null)
+      const entries = idle.splice(0)
+      live -= entries.length
+      await Promise.allSettled(entries.map(dispose))
+    },
+  }
+}
+
+/** Accepts `async function (ctx) {..}`, `async (ctx) => {..}`, `export default ...`, or a bare body. */
+function normalizeReplSnippet(raw: string): string {
+  let code = stripCodeFences(raw).trim()
+  if (code.startsWith('export default ')) code = code.slice('export default '.length).trim()
+  while (code.endsWith(';')) code = code.slice(0, -1).trimEnd()
+  const isExpr = ['async ', 'async(', 'function ', 'function(', '('].some(p => code.startsWith(p))
+  return isExpr ? code : `async (ctx) => {\n${code}\n}`
+}
+
+/** Container-side prelude: node builtins only; the RPC socket is the ONLY channel to the host. */
+export function buildReplScript(snippet: string): string {
+  const prelude = `import { request as __kovoHttp } from 'node:http'
+import { readFileSync as __kovoRead, writeFileSync as __kovoWrite } from 'node:fs'
+import { env as __kovoEnv } from 'node:process'
+const __kovoSock = __kovoEnv.KOVO_RPC_SOCKET ?? '/kovo-rpc/verify.sock'
+const __kovoTok = __kovoRead(__kovoEnv.KOVO_RPC_TOKEN_FILE ?? '/kovo-rpc/token', 'utf8').trim()
+const __kovoCtx = JSON.parse(__kovoRead(__kovoEnv.KOVO_RPC_CONTEXT_FILE ?? '/kovo-rpc/context.json', 'utf8'))
+const __kovoNonce = __kovoEnv.KOVO_VERIFY_NONCE ?? __kovoCtx.nonce
+function __kovoRpc(op, args) {
+  const payload = JSON.stringify({ op, args: args ?? {} })
+  return new Promise((resolve, reject) => {
+    const req = __kovoHttp({ socketPath: __kovoSock, path: '/rpc', method: 'POST', timeout: 60000, headers: {
+      'content-type': 'application/json', 'content-length': Buffer.byteLength(payload),
+      'x-kovo-rpc-token': __kovoTok, 'x-kovo-verify-nonce': __kovoNonce } }, res => {
+      const chunks = []
+      res.on('data', c => chunks.push(c))
+      res.on('end', () => {
+        let env
+        try { env = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { return reject(new Error('RPC returned malformed JSON')) }
+        if (env.ok) resolve(env.result); else reject(new Error(env.error ?? 'RPC failed'))
+      })
+    })
+    req.on('timeout', () => req.destroy(new Error('RPC timed out')))
+    req.on('error', reject)
+    req.end(payload)
+  })
+}
+function __kovoJson(ex) {
+  if (!ex || typeof ex !== 'object' || typeof ex.body !== 'string') return ex
+  let json = null
+  try { json = JSON.parse(ex.body) } catch {}
+  return { ...ex, json }
+}
+const ctx = Object.freeze({
+  targetOrigins: __kovoCtx.targetOrigins ?? [],
+  targetOrigin: (__kovoCtx.targetOrigins ?? [])[0] ?? '',
+  http: req => __kovoRpc('ctx.http', req).then(__kovoJson),
+  browser: req => __kovoRpc('ctx.browser', req),
+  race: req => __kovoRpc('ctx.race', Array.isArray(req) ? { requests: req } : req)
+    .then(r => (r && Array.isArray(r.results) ? { ...r, results: r.results.map(__kovoJson) } : r)),
+  oast: req => __kovoRpc('ctx.oast', req ?? {}),
+  canary: req => __kovoRpc('ctx.canary', req ?? {}),
+  deriveCredential: req => __kovoRpc('ctx.deriveCredential', req ?? {}),
+  repos: Object.freeze({
+    read: path => __kovoRpc('ctx.repos.read', { path }),
+    list: path => __kovoRpc('ctx.repos.list', { path: path ?? '' }),
+  }),
+  log: (...a) => console.log(...a),
+})
+`
+  const runner = `
+let __kovoOut
+try {
+  const value = await __kovoUser(ctx)
+  __kovoOut = { ok: true, value: value === undefined ? null : value }
+} catch (error) {
+  __kovoOut = { ok: false, error: String((error && error.message) || error).slice(0, 2000) }
+  process.exitCode = 1
+}
+let __kovoText
+try { __kovoText = JSON.stringify(__kovoOut, (_k, v) => (typeof v === 'bigint' ? String(v) : v)) }
+catch { __kovoText = JSON.stringify({ ok: false, error: 'Snippet result is not JSON-serializable.' }) }
+__kovoWrite(__kovoEnv.KOVO_PROOF_RESULT_FILE, __kovoText, { mode: 0o600 })
+`
+  return prelude + 'const __kovoUser = (' + normalizeReplSnippet(snippet) + '\n)\n' + runner
+}
+
+export interface RunSandboxScriptInput {
+  readonly code: string
+  readonly timeoutMs?: number
+  readonly purpose?: string
+}
+
+export interface RunSandboxScriptResult {
+  readonly ok: boolean
+  readonly exitCode: number
+  readonly scriptRunId: string
+  readonly stdout: string
+  readonly stderr: string
+  readonly result: unknown
+  readonly error?: string
+  readonly timedOut: boolean
+  readonly durationMs: number
+  readonly exchanges: readonly ExploreExchangeSummary[]
+}
+
+function redactJson(server: ExploreRpcServer, value: unknown): unknown {
+  if (value === undefined || value === null) return null
+  const text = server.redactForCaller(JSON.stringify(value))
+  try {
+    return JSON.parse(text)
+  } catch {
+    return text
+  }
+}
+
+function clampTimeout(ms: number | undefined): number {
+  const n = typeof ms === 'number' && Number.isFinite(ms) ? Math.floor(ms) : DEFAULT_TIMEOUT_MS
+  return Math.max(MIN_TIMEOUT_MS, Math.min(MAX_TIMEOUT_MS, n))
+}
+
+/** Execute one exploratory snippet on a pooled session (no oracle, no verdict, no script-cap burn). */
+export async function runSandboxScript(
+  pool: SandboxReplPool,
+  input: RunSandboxScriptInput,
+  signal: AbortSignal,
+): Promise<RunSandboxScriptResult> {
+  if (typeof input.code !== 'string' || !input.code.trim())
+    throw new Error('run_sandbox_script requires non-empty code.')
+  if (Buffer.byteLength(input.code) > MAX_SCRIPT_BYTES)
+    throw new Error('run_sandbox_script code exceeds the 256 KiB limit.')
+  const scriptRunId = `repl-${randomUUID()}`
+  const started = Date.now()
+  const lease = await pool.acquire(signal)
+  const { server, session } = lease
+  const cursor = server.exchangeCursor
+  let broken = true // a thrown/timed-out run evicts the session instead of returning it warm
+  try {
+    const code = buildReplScript(input.code)
+    const timeoutMs = clampTimeout(input.timeoutMs)
+    const exec = await session.verifyScript!(
+      { runtime: 'ts', code, nonce: server.nonce, timeoutMs },
+      signal,
+    )
+    broken = exec.timedOut
+    await server.drainPending(500)
+    const envelope = (exec.result && typeof exec.result === 'object' ? exec.result : {}) as Record<
+      string,
+      unknown
+    >
+    const ok = envelope.ok === true && exec.exitCode === 0 && !exec.timedOut
+    const timeoutError = exec.timedOut ? 'Snippet timed out.' : ''
+    const rawError = typeof envelope.error === 'string' ? envelope.error : timeoutError
+    const out: RunSandboxScriptResult = {
+      ok,
+      exitCode: exec.exitCode,
+      scriptRunId,
+      stdout: server.redactForCaller(exec.stdout.slice(0, MAX_STDOUT_CHARS)),
+      stderr: server.redactForCaller(exec.stderr.slice(0, MAX_STDOUT_CHARS)),
+      result: redactJson(server, envelope.value),
+      ...(rawError ? { error: server.redactForCaller(rawError) } : {}),
+      timedOut: exec.timedOut,
+      durationMs: Date.now() - started,
+      exchanges: server.exchangesSince(cursor),
+    }
+    pool.options.onSeamEvent?.({
+      name: SWARM_REPL_SCRIPTS_EXECUTED,
+      ok,
+      exchangeCount: out.exchanges.length,
+      durationMs: out.durationMs,
+    })
+    return out
+  } finally {
+    await lease.release(broken)
+  }
+}
+
+/** Hermetic host-process adapter (unit tests / local-lab only): runs the script with host `node`. */
+export function createLocalLoopbackReplBackend(sdkDir?: string): SandboxReplBackendPort {
+  const dir = sdkDir ?? resolveAppAsset('worker/kovo_verify', import.meta.url)
+  return {
+    async openSession(assignmentId, _signal, { rpcMountDir }) {
+      return {
+        async verifyScript(req, signal) {
+          const exec = await runCandidateLocally(
+            { name: `${assignmentId}.ts`, runtime: 'ts', code: req.code },
+            {
+              socketPath: join(rpcMountDir, VERIFY_RPC_SOCKET_NAME),
+              tokenPath: join(rpcMountDir, VERIFY_RPC_TOKEN_NAME),
+              contextPath: join(rpcMountDir, VERIFY_RPC_CONTEXT_NAME),
+              nonce: req.nonce,
+              sdkDir: dir,
+              timeoutMs: req.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+              signal,
+            },
+          )
+          return { ...exec, timedOut: exec.timedOut === true }
+        },
+        close: async () => undefined,
+      }
+    },
+  }
+}

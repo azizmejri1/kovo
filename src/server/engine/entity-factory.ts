@@ -34,9 +34,9 @@ import { isOpaqueResourceId } from '../resource-harvest.ts'
 import { registerRunDisposer } from '../run-disposers.ts'
 import { mintHostTenancyCanary } from '../verify/inline/live-tenancy-baseline-helpers.ts'
 import type {
-  BaselineHandle, BoundEntityHandle, EntityPurpose, EntityRecipe, ProofOperationRef, ScopedProofLedger,
-} from '../verify/inline/prove-hypothesis-types.ts'
-import type { CanaryDagNode, WorldSetupResponse, WorldSetupTransport } from './domain-state-materializer.ts'
+  BaselineHandle, BoundEntityHandle, CanaryDagNode, EntityPurpose, EntityRecipe, ProofOperationRef, ScopedProofLedger,
+  WorldSetupResponse, WorldSetupTransport,
+} from './engine-types.ts'
 import { inferEntityKindFromPath, type PersonaObjectEntry, type PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { RedactedBodySkeleton, WireExemplar, WireProtocolHeaders, WireTemplateCatalog } from './wire-template-catalog.ts'
 

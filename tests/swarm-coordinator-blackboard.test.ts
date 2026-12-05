@@ -1,0 +1,461 @@
+/**
+ * C17 Phase 3A swarm primitives: SwarmBlackboard, read-only AppKnowledgeIndex, WorkingSetMemo /
+ * `runSwarmWorkerLoop`, and the zero-waterfall SwarmCoordinator. Hermetic (fake drivers / executors,
+ * real HostTimeoutBreaker + real durable transcript writer), < 2s.
+ */
+import { describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { HostTimeoutBreaker } from '../src/server/engine/host-timeout-breaker.ts'
+import {
+  createV9DurableTranscriptWriter,
+  type Option7TurnRecord,
+} from '../src/server/engine/live-transcript-writer.ts'
+import type { GridRoute } from '../src/server/engine/proxy-grid.ts'
+import {
+  buildAppKnowledgeIndex,
+  queryAppKnowledgeIndex,
+} from '../src/server/engine/app-knowledge-index.ts'
+import {
+  planSwarmWorkUnits,
+  routeModuleOf,
+  SwarmBlackboard,
+  type SwarmBlackboardEvent,
+} from '../src/server/engine/swarm-blackboard.ts'
+import { runSwarm, type SwarmTranscriptSink } from '../src/server/engine/swarm-coordinator.ts'
+import {
+  WorkingSetMemo,
+  type SwarmWorkerTurnDriver,
+  type SwarmWorkerTurnRequest,
+  type SwarmToolExecutor,
+} from '../src/server/engine/swarm-worker.ts'
+
+const A = 'https://a.test',
+  B = 'https://b.test',
+  T = 'https://tarpit.test'
+
+function route(origin: string, method: string, pathTemplate: string): GridRoute {
+  return {
+    routeKey: `${method} ${origin}${pathTemplate}`,
+    origin,
+    method,
+    pathTemplate,
+    authSchemes: [],
+    isMutation: method !== 'GET',
+    isAuthInfra: false,
+    authoritative: true,
+  }
+}
+
+function memorySink(): SwarmTranscriptSink & { records: Option7TurnRecord[] } {
+  const records: Option7TurnRecord[] = []
+  return {
+    records,
+    recordTurn: r => void records.push(r),
+    flush: async () => undefined,
+    turnsWritten: () => records.length,
+  }
+}
+
+const knowledge = (routes: readonly GridRoute[]) => buildAppKnowledgeIndex({ routes })
+const completeAll: SwarmWorkerTurnDriver = async () => ({
+  actions: [{ tool: 'complete', reason: 'done' }],
+})
+const noTools: SwarmToolExecutor = async () => '{"ok":true}'
+
+function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined
+  const fail = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timeout: ${label}`)), ms)
+  })
+  return Promise.race([p, fail]).finally(() => clearTimeout(timer))
+}
+
+describe('SwarmBlackboard', () => {
+  it('claims are atomic, lease-bounded, holder-refreshable, and mark origins visited', () => {
+    let now = 1_000
+    const bb = new SwarmBlackboard({ now: () => now })
+    const first = bb.tryClaim({ origin: A, module: 'orders', workerId: 'w1', leaseMs: 100 })
+    assert.ok(first)
+    assert.equal(bb.tryClaim({ origin: A, module: 'orders', workerId: 'w2' }), null)
+    assert.ok(bb.tryClaim({ origin: A, module: 'orders', workerId: 'w1', leaseMs: 100 }))
+    now += 101
+    assert.equal(bb.tryClaim({ origin: A, module: 'orders', workerId: 'w2' })?.workerId, 'w2')
+    assert.equal(bb.releaseClaim(first.key, 'w1', 'stale'), false)
+    assert.deepEqual(bb.originsVisited(), [A])
+  })
+
+  it('bounds every collection with one truncation event per kind and isolates listener failures', () => {
+    const events: SwarmBlackboardEvent[] = []
+    const notes: string[] = []
+    const bb = new SwarmBlackboard({
+      limits: { maxTenants: 2, maxObservations: 2 },
+      onListenerError: n => notes.push(n),
+    })
+    bb.onEvent(e => events.push(e))
+    bb.onEvent(() => {
+      throw new Error('observer boom')
+    })
+    for (const id of ['t1', 't2', 't3', 't4']) bb.attestTenant(id)
+    for (let i = 0; i < 5; i += 1)
+      bb.ingestObservation({
+        source: 'request_broker',
+        origin: A,
+        method: 'GET',
+        pathTemplate: `/p${i}`,
+      })
+    assert.deepEqual(bb.tenantIds(), ['t1', 't2'])
+    assert.deepEqual(
+      bb.observationsFor().map(o => o.pathTemplate),
+      ['/p3', '/p4'],
+    )
+    assert.deepEqual(bb.snapshot().truncated, { tenants: 2, observations: 3 })
+    assert.equal(events.filter(e => e.kind === 'truncated').length, 2)
+    assert.equal(notes.length, 1)
+  })
+
+  it('confirmed findings dedupe by id and fire onConfirmedFinding once', () => {
+    const bb = new SwarmBlackboard()
+    const seen: string[] = []
+    bb.onConfirmedFinding(f => seen.push(f.findingId))
+    const f = {
+      findingId: 'f1',
+      origin: A,
+      method: 'GET',
+      pathTemplate: '/orders/{id}',
+      oracle: 'tenancy_canary',
+      summary: 's',
+      workerId: 'w',
+    }
+    assert.equal(bb.recordConfirmedFinding(f), true)
+    assert.equal(bb.recordConfirmedFinding(f), false)
+    assert.deepEqual(seen, ['f1'])
+  })
+
+  it('derives modules structurally and interleaves work units across origins', () => {
+    assert.equal(routeModuleOf('/api/v1/orders/{id}/items'), 'api/v1/orders')
+    assert.equal(routeModuleOf('/orders/:id'), 'orders')
+    assert.equal(routeModuleOf('/'), '/')
+    const units = planSwarmWorkUnits(
+      [A, B, T],
+      [route(A, 'GET', '/x'), route(A, 'GET', '/y'), route(B, 'GET', '/z')],
+    )
+    assert.deepEqual(
+      units.map(u => `${u.origin}|${u.module}`),
+      [`${A}|x`, `${B}|z`, `${T}|/`, `${A}|y`],
+    )
+  })
+})
+
+describe('AppKnowledgeIndex', () => {
+  it('is frozen, exposes no work queue, bounds the map, and answers structured queries', () => {
+    const routes = [
+      route(A, 'GET', '/orders/{id}'),
+      route(A, 'POST', '/orders'),
+      route(B, 'GET', '/invoices/{id}'),
+    ]
+    const index = buildAppKnowledgeIndex({
+      routes,
+      sdlOperations: [{ type: 'Mutation', field: 'updateOrder', file: 'schema.graphql', line: 3 }],
+      serverActions: [
+        { origin: A, actionId: 'abc123', exportName: 'saveOrder', pageRoute: '/orders' },
+      ],
+      maxMapChars: 400,
+    })
+    assert.ok(Object.isFrozen(index) && Object.isFrozen(index.entries))
+    assert.deepEqual(Object.keys(index).sort(), ['architectureMap', 'entries', 'stats'])
+    assert.ok(index.architectureMap.length <= 420)
+    assert.match(index.architectureMap, /T=0 Architecture Map/)
+    const hits = queryAppKnowledgeIndex(index, { text: 'order', origin: A })
+    assert.ok(
+      hits.length >= 2 && hits.every(h => h.entry.origin === undefined || h.entry.origin === A),
+    )
+    assert.equal(
+      queryAppKnowledgeIndex(index, { kinds: ['sdl_operation'] })[0]?.entry.symbol,
+      'updateOrder',
+    )
+    assert.equal(queryAppKnowledgeIndex(index, { method: 'post', kinds: ['live_route'] }).length, 1)
+  })
+})
+
+describe('WorkingSetMemo', () => {
+  it('keeps {text, toolCalls} memory and compacts in chunks so the prefix is stable between compactions', () => {
+    const memo = new WorkingSetMemo({ windowTurns: 2, compactChunk: 2 })
+    const entry = (n: number) => [
+      { callId: `c${n}`, tool: 'read_source', arguments: { path: `f${n}.ts` }, result: `r${n}` },
+    ]
+    memo.push(1, 'reading', entry(1))
+    const encoded = JSON.parse(memo.messages()[0].content) as {
+      text?: string
+      toolCalls?: Array<{ id: string; tool: string }>
+    }
+    assert.equal(encoded.text, 'reading')
+    assert.equal(encoded.toolCalls?.[0]?.tool, 'read_source')
+    assert.equal(memo.messages()[1]?.name, 'c1')
+    memo.push(2, undefined, entry(2))
+    memo.push(3, undefined, entry(3))
+    assert.equal(memo.stats().compactions, 0)
+    memo.push(4, undefined, entry(4))
+    assert.equal(memo.stats().compactions, 1)
+    const prefix = memo.messages()[0].content
+    assert.match(prefix, /t1 \[read_source:ok\] r1\nt2/)
+    memo.push(5, undefined, entry(5))
+    assert.equal(memo.messages()[0].content, prefix)
+  })
+})
+
+describe('SwarmCoordinator', () => {
+  it('launches matrix sweep, World Scout, and the hunter floor concurrently at T=0, then ramps to the ceiling', async () => {
+    const routes = Array.from({ length: 10 }, (_, i) => route(A, 'GET', `/m${i}/{id}`))
+    const expected = 1 + 1 + 4 // matrix sweep + scout + hunterPoolMin
+    let entered = 0
+    let release!: () => void
+    const barrier = new Promise<void>(r => {
+      release = r
+    })
+    const arrive = async () => {
+      if (++entered === expected) release()
+      await barrier
+    }
+    const driver: SwarmWorkerTurnDriver = async req => {
+      if (req.turn === 1 && entered < expected) await arrive()
+      return completeAll(req)
+    }
+    const result = await withTimeout(
+      runSwarm({
+        runId: 'r-t0',
+        origins: [A],
+        routes,
+        knowledge: knowledge(routes),
+        driver,
+        executeTool: noTools,
+        transcript: memorySink(),
+        hunterPoolMin: 4,
+        hunterPoolMax: 6,
+        matrixSweep: async () => {
+          await arrive()
+          return { anomalies: 0, confirmed: 0 }
+        },
+      }),
+      1_500,
+      'T=0 parking deadlock',
+    )
+    assert.equal(entered, expected)
+    assert.deepEqual(result.matrixSweep, { anomalies: 0, confirmed: 0 })
+    assert.equal(result.workers.filter(w => w.role === 'scout').length, 1)
+    assert.equal(result.workers.filter(w => w.role === 'hunter').length, 10)
+    assert.equal(result.peakConcurrency, 6)
+  })
+
+  it('spawn_worker is non-blocking: the parent keeps working while its queued child waits for a slot', async () => {
+    const routes = [route(A, 'GET', '/orders/{id}')]
+    const order: string[] = []
+    let childId = ''
+    const driver: SwarmWorkerTurnDriver = async (req: SwarmWorkerTurnRequest) => {
+      order.push(`${req.workerId}:${req.turn}`)
+      if (req.role !== 'hunter') return completeAll(req)
+      if (req.workerId === 'hunter-2' && req.turn === 1) {
+        return {
+          actions: [{ tool: 'spawn_worker', brief: 'side lead', origin: A, module: 'orders' }],
+        }
+      }
+      if (req.turn === 2 && req.workerId === 'hunter-2') {
+        const last = req.messages.at(-2)?.content ?? ''
+        childId = (JSON.parse(last) as { workerId: string }).workerId
+      }
+      return completeAll(req)
+    }
+    const result = await runSwarm({
+      runId: 'r-spawn',
+      origins: [A],
+      routes,
+      knowledge: knowledge(routes),
+      driver,
+      executeTool: noTools,
+      transcript: memorySink(),
+      hunterPoolMin: 1,
+      hunterPoolMax: 1,
+    })
+    assert.equal(childId, 'hunter-3')
+    assert.ok(order.indexOf('hunter-2:2') < order.indexOf('hunter-3:1'), order.join(' '))
+    assert.equal(result.workers.find(w => w.workerId === 'hunter-2')?.spawned, 1)
+    assert.equal(result.workers.find(w => w.workerId === 'hunter-3')?.stopReason, 'complete')
+  })
+
+  it('every kernel-confirmed finding (worker or matrix sweep) auto-spawns one Sibling-Sweep per module/oracle', async () => {
+    const routes = [
+      route(A, 'GET', '/orders/{id}'),
+      route(A, 'PATCH', '/orders/{id}'),
+      route(A, 'GET', '/orders/{id}/items'),
+      route(A, 'GET', '/files/{id}'),
+      route(A, 'DELETE', '/files/{id}'),
+    ]
+    const siblingPrompts: string[] = []
+    const driver: SwarmWorkerTurnDriver = async req => {
+      if (req.role === 'sibling_sweep') siblingPrompts.push(req.messages[0]?.content ?? req.system)
+      if (req.role === 'hunter' && req.turn === 1)
+        return {
+          actions: [
+            { tool: 'verify_finding', n: 1 },
+            { tool: 'verify_finding', n: 2 },
+          ],
+        }
+      return completeAll(req)
+    }
+    const executeTool: SwarmToolExecutor = async (workerId, action) => {
+      if (action.tool !== 'verify_finding' || !workerId.endsWith('-2')) return '{"ok":false}'
+      const confirmedFinding = {
+        findingId: `f-${action.n}`,
+        origin: A,
+        method: 'GET',
+        pathTemplate: '/orders/{id}',
+        oracle: 'tenancy_canary',
+        summary: 'kernel confirmed',
+      }
+      return { result: '{"ok":true,"confirmed":true}', confirmedFinding }
+    }
+    const result = await runSwarm({
+      runId: 'r-sib',
+      origins: [A],
+      routes,
+      knowledge: knowledge(routes),
+      driver,
+      executeTool,
+      transcript: memorySink(),
+      hunterPoolMin: 2,
+      hunterPoolMax: 2,
+      matrixSweep: async ({ blackboard }) => {
+        blackboard.recordConfirmedFinding({
+          findingId: 'mx-1',
+          origin: A,
+          method: 'GET',
+          pathTemplate: '/files/{id}',
+          oracle: 'tenancy_canary',
+          summary: 'matrix',
+          workerId: 'matrix_sweep',
+        })
+        return { anomalies: 1, confirmed: 1 }
+      },
+    })
+    assert.equal(result.confirmedFindings.length, 3)
+    assert.equal(result.siblingSweepsSpawned, 2)
+    assert.equal(result.workers.filter(w => w.role === 'sibling_sweep').length, 2)
+    const orders = siblingPrompts.find(p => p.includes('confirmed on GET /orders/{id}')) ?? ''
+    assert.match(orders, /PATCH \/orders\/\{id\}; GET \/orders\/\{id\}\/items/)
+    assert.ok(siblingPrompts.some(p => p.includes('DELETE /files/{id}')))
+  })
+
+  it('covers every non-quarantined origin and isolates a tarpit origin mid-run without stalling the pool', async () => {
+    const routes = [
+      route(A, 'GET', '/a1'),
+      route(A, 'GET', '/a2'),
+      route(B, 'GET', '/b1'),
+      route(T, 'GET', '/t1'),
+      route(T, 'GET', '/t2'),
+      route(T, 'GET', '/t3'),
+    ]
+    const breaker = new HostTimeoutBreaker({
+      maxConsecutiveTimeouts: 2,
+      quarantineCooldownMs: 600_000,
+    })
+    const driver: SwarmWorkerTurnDriver = async req => {
+      if (req.role === 'hunter' && (req.messages[0]?.content ?? req.system).includes(`on ${T}.`))
+        return { actions: [{ tool: 'http_send', origin: T }] }
+      return completeAll(req)
+    }
+    const executeTool: SwarmToolExecutor = async (_id, action) => {
+      if (action.origin === T) {
+        breaker.recordTimeout(T)
+        return '{"ok":false,"error":"TIMEOUT"}'
+      }
+      return '{"ok":true}'
+    }
+    const events: string[] = []
+    const started = Date.now()
+    const result = await runSwarm({
+      runId: 'r-origins',
+      origins: [A, B, T],
+      routes,
+      knowledge: knowledge(routes),
+      driver,
+      executeTool,
+      breaker,
+      transcript: memorySink(),
+      hunterPoolMin: 1,
+      hunterPoolMax: 1,
+      maxTurnsPerWorker: 50,
+      onEvent: kind => events.push(kind),
+    })
+    assert.ok(Date.now() - started < 1_000)
+    assert.deepEqual([...result.originsVisited].sort(), [A, B, T].sort())
+    assert.deepEqual(result.originsQuarantined, [T])
+    assert.deepEqual(result.originsUncovered, [])
+    const tarpitWorkers = result.workers.filter(
+      w => w.role === 'hunter' && w.stopReason === 'quarantined',
+    )
+    assert.equal(tarpitWorkers.length, 1)
+    assert.ok(tarpitWorkers[0].turnsUsed <= 2)
+    assert.ok(events.includes('unit_skipped_quarantined'))
+    assert.equal(result.workers.filter(w => w.role === 'hunter').length, 4)
+  })
+
+  it('one shared physical turn budget bounds every worker and rejects spawns once spent', async () => {
+    const routes = [route(A, 'GET', '/a1'), route(A, 'GET', '/a2')]
+    const driver: SwarmWorkerTurnDriver = async req => ({
+      actions: [
+        { tool: 'spawn_worker', brief: `fan-out from ${req.workerId}`, origin: A, module: 'a1' },
+      ],
+    })
+    const result = await runSwarm({
+      runId: 'r-budget',
+      origins: [A],
+      routes,
+      knowledge: knowledge(routes),
+      driver,
+      executeTool: noTools,
+      transcript: memorySink(),
+      hunterPoolMin: 2,
+      hunterPoolMax: 2,
+      maxTotalTurns: 6,
+      maxTurnsPerWorker: 50,
+    })
+    assert.ok(result.turnsUsed <= 6 + 3, `turnsUsed=${result.turnsUsed}`)
+    assert.ok(result.spawnRejected > 0)
+    assert.ok(result.workers.some(w => w.stopReason === 'turn_budget'))
+  })
+
+  it('turnsUsed > 0 => durableTranscriptTurns > 0 through the real durable writer, including failed turns', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kovo-swarm-transcript-'))
+    try {
+      const writer = createV9DurableTranscriptWriter({
+        directory: dir,
+        sessionId: 'swarm-session',
+        onError: msg => assert.fail(msg),
+      })
+      const routes = [route(A, 'GET', '/orders/{id}')]
+      const driver: SwarmWorkerTurnDriver = async req => {
+        if (req.role === 'hunter') throw new Error('provider unavailable')
+        return { actions: [{ tool: 'http_send', origin: A }], text: 'mapping' }
+      }
+      const result = await runSwarm({
+        runId: 'r-durable',
+        origins: [A],
+        routes,
+        knowledge: knowledge(routes),
+        driver,
+        executeTool: noTools,
+        transcript: writer,
+        maxTurnsPerWorker: 2,
+      })
+      await writer.close()
+      assert.ok(result.turnsUsed > 0)
+      assert.equal(result.durableTranscriptTurns, result.turnsUsed)
+      assert.equal(result.transcriptInvariantOk, true)
+      assert.equal(result.workers.find(w => w.role === 'hunter')?.stopReason, 'driver_error')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})

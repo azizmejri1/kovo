@@ -23,7 +23,7 @@ import {
   type HostRecordedExchange, type HostScaLeadRecord, type ModernSaasCorroboratorHost,
 } from '../src/server/verify/inline/modern-saas-corroborator.ts'
 import { extractScaLeadsFromResults } from '../src/server/engine/corroborated-verify.ts'
-import type { CodeAuditHypothesis, CrownJewelAsset } from '../src/server/engine/asset-triage.ts'
+import type { CodeAuditHypothesis, CrownJewelAsset } from '../src/server/engine/engine-types.ts'
 
 const put = (root: string, rel: string, content: string): void => {
   mkdirSync(dirname(join(root, rel)), { recursive: true })
