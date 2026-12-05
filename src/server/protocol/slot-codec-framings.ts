@@ -32,17 +32,8 @@ const NUMERIC_KEY_RE = /^\d+$/
 const JSONRPC_METHOD_RE = /^[A-Za-z_][\w.:/-]{0,127}$/
 const JSONRPC_CONTROL_KEYS: ReadonlySet<string> = new Set(['jsonrpc', 'method', 'id'])
 const GQL_CONTROL_KEYS: ReadonlySet<string> = new Set(['query', 'operationName', 'extensions'])
-const CREDENTIAL_HEADER_RE =
-  /(?:authorization|cookie|api[-_]?key|auth[-_]?token|access[-_]?token|session|secret|password|credential|signature|csrf|xsrf|next-action)/i
-const ALLOWLISTED_HEADER_SLOTS: ReadonlySet<string> = new Set([
-  'x-tenant-id', 'x-tenant', 'x-tenant-slug', 'x-org-id', 'x-org', 'x-org-slug',
-  'x-organization-id', 'x-organization', 'x-workspace-id', 'x-workspace', 'x-workspace-slug',
-  'x-project-id', 'x-project', 'x-team-id', 'x-team', 'x-account-id', 'x-account',
-  'x-environment-id', 'x-environment', 'x-entity-id', 'x-resource-id', 'x-company-id',
-  'x-customer-id', 'x-document-id', 'x-folder-id', 'x-site-id', 'x-scope-id', 'x-store-id',
-  'x-user-id', 'x-member-id', 'x-group-id', 'x-department-id', 'x-namespace', 'x-region-id',
-  'x-branch-id', 'x-app-id', 'x-shop-id', 'x-merchant-id',
-])
+const CONTEXT_HEADER_SLOT_RE = /^x-[a-z][a-z0-9-]{1,28}-(?:id|slug)$/
+const AUTH_HEADER_TOKEN_RE = /(?:^|-)(?:auth|token|key|secret|csrf|xsrf|sig|signature|credential|password)(?:-|$)/
 export const MAX_JSON_DEPTH = 16
 
 type JsonPath = readonly (string | number)[]
@@ -641,7 +632,8 @@ export function buildJsonRpcBody(jsonRoot: unknown, ctx: BuildIndexCtx): SlotNod
 
 export function isAllowlistedHeaderSlot(name: string): boolean {
   const lower = name.trim().toLowerCase()
-  return !CREDENTIAL_HEADER_RE.test(lower) && ALLOWLISTED_HEADER_SLOTS.has(lower)
+  if (!CONTEXT_HEADER_SLOT_RE.test(lower) || AUTH_HEADER_TOKEN_RE.test(lower)) return false
+  return !lower.includes('session') && !lower.includes('cookie')
 }
 
 export function buildHeaderSlots(headers: Readonly<Record<string, string>>, ctx: BuildIndexCtx): SlotNode | null {

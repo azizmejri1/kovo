@@ -53,14 +53,11 @@ const ID_KEY_RE =
   /^(?:id|_id|uuid|guid|uid|cuid|ulid|[a-z][a-z0-9]*(?:Id|_id|Uuid|_uuid)|x-[a-z0-9-]+-id)$/
 const TEMPLATE_TOKEN_RE = /^(?:\{id\}|\{\{id\}\}|\{\{fk\}\}|:[A-Za-z_][A-Za-z0-9_]*)$/
 const DYNAMIC_PARAM_RE = /^:[A-Za-z_][A-Za-z0-9_]*$/
-const STATIC_PATH_RE =
-  /^(?:api|rest|v\d+|read|public|admin|me|settings|login|logout|auth|token|refresh|verify|mfa|2fa|otp|session|graphql|gql|rpc|jsonrpc|trpc)$/i
+const VERSION_SEG_RE = /^(?:v\d+|2fa|oauth2)$/i
 const ENTITY_SEG_RE =
   /^\d+$|(?:^|[-_.])\d|^[0-9a-f]{8,}$|^[a-z]{2,10}_[A-Za-z0-9_-]{4,}$|^[A-Za-z0-9_-]*\d[A-Za-z0-9_-]*$/i
 const BODY_ID_KEY_RE =
-  /^(?:id|_id|uuid|guid|uid|cuid|ulid|entity_?id|[a-z][a-z0-9_]*(?:_?id|_?uuid)|x-[a-z0-9-]+-id)$/i
-const SCOPE_KEY_RE =
-  /^(?:tenant|org|organization|workspace|project|user|actor|session|client)_?id$|^x-(?:tenant|org|organization|workspace|project|user|client)-id$/i
+  /^(?:id|_id|uuid|guid|uid|cuid|ulid|entity_?id|[a-z][a-z0-9_]*(?:_?id|_?uuid))$/i
 const FORM_BODY_RE = /^[A-Za-z0-9_%.+-]+=[^&]*(?:&[A-Za-z0-9_%.+-]+=[^&]*)*$/
 const GQL_RAW_PREFIX_RE = /^(?:#[^\n]*\n|\s)*(?:query|mutation|subscription|\{)/i
 
@@ -271,11 +268,11 @@ export function extractEnvelopeEntityIds(req: EnvelopeEntityIdInput): string[] {
     if (val === null || !val.trim()) continue
     if (l.location === 'path') {
       const okSeg = /^\d+$/.test(val) || val.length >= 4 || /^[a-z]\d{1,3}$/i.test(val)
-      if (!isTrpc && !STATIC_PATH_RE.test(val) && ENTITY_SEG_RE.test(val) && okSeg) addId(val)
+      if (!isTrpc && !VERSION_SEG_RE.test(val) && ENTITY_SEG_RE.test(val) && okSeg) addId(val)
       continue
     }
+    if (l.location === 'header') continue
     const logical = leafName(l)
-    if (SCOPE_KEY_RE.test(l.name) || SCOPE_KEY_RE.test(logical)) continue
     const isId =
       BODY_ID_KEY_RE.test(l.name) ||
       BODY_ID_KEY_RE.test(logical) ||

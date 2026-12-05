@@ -461,8 +461,9 @@ test('5: sanitizer.extractRequestEntityIds & extractEnvelopeEntityIds across Gra
     '/graphql',
     JSON.stringify({
       query: 'query GetDoc($docId: ID!) { doc(id: $docId) { id } }',
-      variables: { docId: 'doc_gql_101', tenantId: 'tenant_skip' },
+      variables: { docId: 'doc_gql_101', includeMeta: true },
     }),
+    { 'x-tenant-id': 'tenant_ctx_skip' },
   )
   assert.deepEqual(gqlPostIds, ['doc_gql_101'])
 
@@ -482,7 +483,7 @@ test('5: sanitizer.extractRequestEntityIds & extractEnvelopeEntityIds across Gra
   // tRPC GET SuperJSON + POST batch
   const trpcGetIds = extractRequestEntityIds(
     {},
-    `/api/trpc/doc.get?input=${encodeURIComponent(JSON.stringify({ json: { docId: 'doc_trpc_404', orgId: 'org_skip' } }))}`,
+    `/api/trpc/doc.get?input=${encodeURIComponent(JSON.stringify({ json: { docId: 'doc_trpc_404', mode: 'summary' } }))}`,
   )
   assert.deepEqual(trpcGetIds, ['doc_trpc_404'])
 
