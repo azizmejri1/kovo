@@ -140,6 +140,13 @@ export const isFkLikeField = (name: string): boolean => {
   return (n.endsWith('id') || n.endsWith('_id') || n.endsWith('ids')) && n !== 'id' && n !== 'uuid' && n !== 'guid'
 }
 
+/** Trailing name tokens that make a predicate key a row identifier (`universalIdentifier`, `public_uuid`, `pageSlug`). */
+const ROW_IDENTIFIER_TOKENS: ReadonlySet<string> = new Set(['id', 'ids', 'uuid', 'guid', 'slug', 'identifier'])
+/** Row-identifier predicate key: an FK-like `*Id`, or any key whose last camelCase / snake_case token names an identifier. */
+export function isRowIdentifierKey(name: string): boolean {
+  return isFkLikeField(name) || ROW_IDENTIFIER_TOKENS.has(walkTokensOf(name).at(-1) ?? '')
+}
+
 /** Strict tenant stems over predicate NAMES (keys / kwargs / columns), splitting `__` lookups and compound `_` keys. */
 export function tenantStemsOfNames(names: readonly string[]): string[] {
   const out = new Set<string>()
@@ -555,11 +562,14 @@ const WALK_SKIP_DIRS: ReadonlySet<string> = new Set([
   'node_modules', '.git', 'dist', 'build', 'out', '.next', '.nuxt', '.svelte-kit', '.turbo', 'coverage', 'vendor', '__pycache__', 'venv', '.venv',
   'target', 'tmp', 'log', 'logs', 'public', 'static', 'assets', 'test', 'tests', '__tests__', 'spec', 'specs', 'e2e', 'fixtures', '__mocks__',
   'storybook-static', '.cache', 'bin', 'obj', 'docs', 'examples',
+  // Non-production noise that would otherwise burn the file budget on large monorepos (never request handlers).
+  '__fixtures__', '__snapshots__', 'cypress', 'storybook', '.storybook', 'locales', 'translations',
 ])
 const isTestFile = (name: string): boolean => {
   const n = name.toLowerCase()
   return n.includes('.test.') || n.includes('.spec.') || n.endsWith('_test.go') || n.startsWith('test_') || n.endsWith('_test.py') || n.endsWith('_spec.rb')
-    || n.endsWith('test.java') || n.endsWith('test.php') || n.endsWith('.d.ts') || n.endsWith('.stories.tsx') || n.endsWith('.min.js')
+    || n.endsWith('test.java') || n.endsWith('test.php') || n.endsWith('.d.ts') || n.includes('.stories.') || n.includes('.story.')
+    || n.includes('.cy.') || n.endsWith('.min.js')
 }
 const extOf = (name: string): string => { const dot = name.lastIndexOf('.'); return dot > 0 ? name.slice(dot).toLowerCase() : '' }
 
@@ -709,9 +719,11 @@ export function collectDataAccessObligations(repoRoot: string, opts: {
   readonly env?: Readonly<Record<string, string | undefined>>; readonly signal?: AbortSignal
   /** ORM query-scoping sibling diff (`engine/sibling-guard-diff.ts#diffOrmQueryScoping`), injected by the composition root. */
   readonly scopingDiff?: (sites: readonly OrmAccessSite[]) => readonly OrmScopingFinding[]
+  /** Prebuilt walk under `budgets` (the deployed-scope walk: allowed roots only, repo-relative paths); else the whole repo. */
+  readonly index?: RepoSourceIndex
 }): DataAccessObligationReport {
   const startedAt = Date.now(), budgets = opts.budgets ?? resolveDataAccessObligationScanBudgets({ env: opts.env })
-  const index = buildRepoSourceIndex(repoRoot, budgets)
+  const index = opts.index ?? buildRepoSourceIndex(repoRoot, budgets)
   const adapterErrors: string[] = [], models: TenantModelInfo[] = []
   for (const a of opts.adapters) {
     try { models.push(...a.inferSchemaTenantKeys(repoRoot, index)) } catch (err) { adapterErrors.push(`${a.id}.schema: ${(err instanceof Error ? err.message : String(err)).slice(0, 120)}`) }

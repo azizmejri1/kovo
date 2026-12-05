@@ -353,9 +353,7 @@ function ormFamily(e: Entry, g: cg.SinkCallGraph, emit: Emit): void {
     const where = viaWhere ? propOf(arg0, 'where', sf) : (arg0 ?? c.arguments[0])
     if (PK_OPS.has(op) && where) {
       const keys = ts.isObjectLiteralExpression(where) ? keysOf(where, sf) : ['id']
-      const idKey = keys.some(
-        k => /^(?:id|uuid|slug)$/.test(k) || (dao.isFkLikeField(k) && !dao.tenantStemOf(k)),
-      )
+      const idKey = keys.some(k => dao.isRowIdentifierKey(k) && !dao.tenantStemOf(k))
       const bound = taintedNames(where, r.tainted)
       const unscoped = keys.every(k => !dao.tenantStemOf(k)) && !stems(where)
       if (idKey && bound.length && unscoped && !dom([...bound, resultVar(c) ?? ''])) {

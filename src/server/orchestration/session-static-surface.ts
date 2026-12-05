@@ -16,10 +16,12 @@
  */
 import { attempt, degradeTo, reportDegradedStages } from '../core/result/stage-result.ts'
 import {
+  buildRepoSourceIndex,
   collectDataAccessObligations,
   type DataAccessObligation,
   type GraphqlSdlOperation,
 } from '../discovery/audit/data-access-obligations.ts'
+import { walkRelRoots } from '../discovery/audit/sink-callgraph-binder.ts'
 import { POLYGLOT_ORM_ADAPTERS } from '../discovery/audit/orm-adapters/polyglot-ruby-go-java.ts'
 import { pythonDjangoSqlaAdapter } from '../discovery/audit/orm-adapters/python-django-sqla.ts'
 import { tsPrismaTypeormAdapter } from '../discovery/audit/orm-adapters/ts-prisma-typeorm.ts'
@@ -40,6 +42,7 @@ import { detectRepoLayout, repoForRelPath } from '../engine/multirepo-layout.ts'
 import { diffOrmQueryScoping } from '../engine/sibling-guard-diff.ts'
 import type { ScaCorrelationResult } from '../engine/sca-config-correlator.ts'
 import { acquireStaticRouteProjection } from '../engine/static-route-projection.ts'
+import { resolveDataAccessObligationScanBudgets } from '../run-safety-budgets.ts'
 import type { Run } from '../store.ts'
 import {
   buildHostRolePremisesFromPolicy,
@@ -152,14 +155,23 @@ export function buildSessionStaticSurface(
     ),
     null,
   )
+  // Deployed roots only (the sink index's own walker): quarantined sibling apps never burn the obligation file budget.
   const dataStage = degradeTo(
-    attempt('session.data_access_obligations', () =>
-      collectDataAccessObligations(repoDir, {
+    attempt('session.data_access_obligations', () => {
+      const budgets = resolveDataAccessObligationScanBudgets({})
+      const index = walkRelRoots(
+        { repoDir, allowedRelRoots: allowedRelRoots ?? undefined },
+        budgets,
+        buildRepoSourceIndex,
+      )
+      return collectDataAccessObligations(repoDir, {
         adapters: SESSION_ORM_ADAPTERS,
         scopingDiff: diffOrmQueryScoping,
         signal: graph.signal,
-      }),
-    ),
+        budgets,
+        index,
+      })
+    }),
     null,
   )
   const diskSdlOperations = dataStage.value?.sdlOperations ?? []
