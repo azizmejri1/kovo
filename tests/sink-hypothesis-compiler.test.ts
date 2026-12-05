@@ -311,3 +311,97 @@ describe('sink hypothesis compiler', () => {
     assert.equal(privilegeTierOf(['verifyTotpCode']), 'step_up_mfa')
   })
 })
+
+const OBLIGATION_BASE: Readonly<Record<string, string>> = {
+  'prisma/schema.prisma': `model Document {
+  id String @id
+  organizationId String
+  projectId String
+}
+model Item {
+  id String @id
+  organizationId String
+  folderId String
+}
+model Folder {
+  id String @id
+  organizationId String
+}
+`,
+  'src/entities/widget.entity.ts': `@Entity()
+export class Widget {
+  @PrimaryGeneratedColumn() id: string
+  @Column() workspaceId: string
+}
+`,
+  'src/services/widget.service.ts': `export class WidgetService {
+  constructor(
+    @InjectRepository(Widget)
+    private readonly widgets: WidgetRepo,
+    private readonly ormManager: OrmManager,
+  ) {}
+  async one(id: string) {
+    return this.widgets.findOneBy({ id })
+  }
+  async scoped(id: string, workspaceId: string) {
+    const repo = await this.ormManager.getRepository(workspaceId, 'widget')
+    return repo.findOneBy({ id })
+  }
+  async viaBuilder(id: string) {
+    return this.widgets.createQueryBuilder('w').where('w.id = :id', { id }).getOne()
+  }
+}
+`,
+}
+const actionsFile = (guarded: boolean): string => `'use server'
+export const createItemAction = authActionClient
+  .schema(z.object({ name: z.string(), folderId: z.string() }))
+  .action(async ({ parsedInput, ctx }) => {
+    ${guarded ? 'await prisma.folder.findFirst({ where: { id: parsedInput.folderId, organizationId: ctx.orgId } })' : 'await prisma.folder.findMany({ where: { organizationId: ctx.orgId } })'}
+    const record = { ...parsedInput, organizationId: ctx.orgId }
+    return prisma.item.create({ data: record })
+  })
+
+export const getDocumentAction = authActionClient
+  .schema(z.object({ documentId: z.string() }))
+  .action(async ({ parsedInput, ctx }) => {
+    const doc = await prisma.document.findUnique({ where: { id: parsedInput.documentId } })
+    ${guarded ? 'await assertAccess(doc, ctx.orgId)' : 'await logAccess(ctx.user.id)'}
+    return doc
+  })
+`
+
+describe('data-access obligations: AST builder unwrapping + parameter-bound dominance', async () => {
+  const { collectDataAccessObligations } = await import('../src/server/discovery/audit/data-access-obligations.ts')
+  const { tsPrismaTypeormAdapter } = await import('../src/server/discovery/audit/orm-adapters/ts-prisma-typeorm.ts')
+  const run = (guarded: boolean, allowedRelRoots?: readonly string[]) => collectDataAccessObligations(
+    repo({ ...OBLIGATION_BASE, 'src/actions/item-actions.ts': actionsFile(guarded) }),
+    { adapters: [tsPrismaTypeormAdapter], ...(allowedRelRoots ? { allowedRelRoots } : {}) },
+  ).obligations
+
+  it('resolves multiline builder-chain actions to their exported symbol and flags DTO-spread FKs + unbound post-fetch checks', () => {
+    const obs = run(false)
+    const spread = obs.find(o => o.kind === 'unverified_secondary_fk_binding' && o.file === 'src/actions/item-actions.ts')
+    assert.ok(spread, JSON.stringify(obs))
+    assert.equal(spread.enclosingSymbol, 'createItemAction')
+    assert.deepEqual(spread.secondaryFkFields, ['folderId'])
+    const lookup = obs.find(o => o.kind === 'unscoped_entity_lookup' && o.model === 'Document')
+    assert.ok(lookup, 'an unrelated access-logging call must not dominate the lookup')
+    assert.equal(lookup.enclosingSymbol, 'getDocumentAction')
+  })
+
+  it('suppresses only when the check consumes the looked-up id / fetched row or the FK under a tenant predicate', () => {
+    const obs = run(true).filter(o => o.file === 'src/actions/item-actions.ts')
+    assert.deepEqual(obs.map(o => `${o.kind}:${o.enclosingSymbol}`), [])
+  })
+
+  it('covers @InjectRepository, workspace-scoped manager wrappers and createQueryBuilder', () => {
+    const widget = run(true).filter(o => o.file === 'src/services/widget.service.ts' && o.kind === 'unscoped_entity_lookup')
+    assert.deepEqual(widget.map(o => o.enclosingSymbol).sort(), ['one', 'viaBuilder'])
+  })
+
+  it('limits the scan to allowedRelRoots', () => {
+    const obs = run(false, ['src/services', 'src/entities'])
+    assert.ok(obs.length > 0 && obs.every(o => o.file.startsWith('src/services/')))
+  })
+})

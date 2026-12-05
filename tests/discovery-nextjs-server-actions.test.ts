@@ -8,6 +8,7 @@ import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { runPhase0Recon } from '../src/server/discovery/providers/phase0-recon.ts'
 import {
   extractNextServerActionRefs,
+  MAX_NEXT_ACTIONS_PER_CHUNK,
   MAX_NEXT_ACTIONS_PER_ORIGIN,
   NextServerActionLedger,
 } from '../src/server/discovery/nextjs-server-actions.ts'
@@ -54,9 +55,9 @@ describe('C7-B extractNextServerActionRefs', () => {
   })
 
   it('stays bounded on large bundles', () => {
-    const many = Array.from({ length: 200 }, (_, i) => `createServerReference("${i.toString(16).padStart(40, '0')}",a.callServer,void 0,a.f,"act${i}")`).join(';')
+    const many = Array.from({ length: MAX_NEXT_ACTIONS_PER_CHUNK + 20 }, (_, i) => `createServerReference("${i.toString(16).padStart(40, '0')}",a.callServer,void 0,a.f,"act${i}")`).join(';')
     const started = Date.now()
-    assert.equal(extractNextServerActionRefs(many).length, 40)
+    assert.equal(extractNextServerActionRefs(many).length, MAX_NEXT_ACTIONS_PER_CHUNK)
     assert.equal(extractNextServerActionRefs(`createServerReference(${'('.repeat(50_000)}`).length, 0)
     assert.ok(Date.now() - started < 500)
   })
@@ -96,8 +97,9 @@ describe('C7-B NextServerActionLedger', () => {
     const ledger = new NextServerActionLedger()
     const storage = { run: () => undefined, worker: () => undefined, addFact: () => { throw new Error('unexpected') }, event: () => { throw new Error('unexpected') } }
     assert.equal(ledger.flush(storage as never, 'run_1', undefined), 0)
-    for (let c = 0; c < 4; c += 1) {
-      const code = Array.from({ length: 40 }, (_, i) => `createServerReference("${(c * 40 + i).toString(16).padStart(40, '0')}",a.callServer)`).join(';')
+    for (let c = 0; c <= Math.ceil(MAX_NEXT_ACTIONS_PER_ORIGIN / MAX_NEXT_ACTIONS_PER_CHUNK); c += 1) {
+      const n = MAX_NEXT_ACTIONS_PER_CHUNK
+      const code = Array.from({ length: n }, (_, i) => `createServerReference("${(c * n + i).toString(16).padStart(40, '0')}",a.callServer)`).join(';')
       ledger.add({ origin: 'https://o.example.test', code })
     }
     assert.equal(ledger.hints().length, MAX_NEXT_ACTIONS_PER_ORIGIN)

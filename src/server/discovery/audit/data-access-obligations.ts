@@ -23,6 +23,8 @@ import { join } from 'node:path'
 import { resolveDataAccessObligationScanBudgets, type DataAccessObligationScanBudgets } from '../../run-safety-budgets.ts'
 import { isSecretWorkspacePath } from '../../static-workspace-snapshot.ts'
 import { maskDeadCodeLines } from './guard-body-liveness.ts'
+import ts from 'typescript'
+import { unwrapHandler } from './sink-callgraph-binder.ts'
 
 /** One ORM data-access site (input to the query-scoping sibling diff, `engine/sibling-guard-diff.ts#diffOrmQueryScoping`). */
 export interface OrmAccessSite {
@@ -275,8 +277,55 @@ export function tenantStemsIn(text: string): string[] {
 export type SymbolStyle = 'js' | 'py' | 'rb' | 'go' | 'java' | 'php'
 const JS_DECL_PREFIXES = ['function ', 'async function ', 'export function ', 'export async function ', 'export default async function ', 'export default function ']
 
+/** One JS/TS declaration whose value is (or builds) a function: true exported symbol, full body span, Zod input keys. */
+export interface JsDeclaration { readonly name: string; readonly line: number; readonly endLine: number; readonly inputKeys: readonly string[] }
+const jsDeclCache = new WeakMap<readonly string[], readonly JsDeclaration[]>()
+
+/**
+ * AST declaration index of one JS/TS file (memoized per `lines` array): function / method declarations plus
+ * `const x = <fn>` / `key: <fn>` whose initializer is a function or a builder chain ending in one, so a multiline
+ * `export const x = client\n  .schema(z.object({...}))\n  .action(async () => ...)` resolves to `x` with its schema keys.
+ */
+function jsDeclarations(lines: readonly string[]): readonly JsDeclaration[] {
+  const hit = jsDeclCache.get(lines)
+  if (hit) return hit
+  const out: JsDeclaration[] = []
+  const sf = ts.createSourceFile('decl.tsx', lines.join('\n'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+  const lineOf = (pos: number): number => sf.getLineAndCharacterOfPosition(pos).line + 1
+  const schemaKeys = (init: ts.Node): string[] => {
+    const keys: string[] = []
+    const visit = (n: ts.Node): void => {
+      if (keys.length === 0 && ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text.endsWith('bject')) {
+        const arg = n.arguments[0]
+        if (arg && ts.isObjectLiteralExpression(arg)) for (const p of arg.properties) if (p.name) keys.push(p.name.getText(sf).replace(/['"]/g, ''))
+      }
+      if (!ts.isArrowFunction(n) && !ts.isFunctionExpression(n)) ts.forEachChild(n, visit)
+    }
+    visit(init)
+    return keys
+  }
+  const visit = (n: ts.Node): void => {
+    let name: string | undefined, init: ts.Node | undefined
+    if ((ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n)) && n.name && n.body) name = n.name.getText(sf)
+    else if ((ts.isVariableDeclaration(n) || ts.isPropertyAssignment(n)) && n.initializer && unwrapHandler(n.initializer)) { name = n.name.getText(sf); init = n.initializer }
+    if (name) out.push({ name, line: lineOf(n.getStart(sf)), endLine: lineOf(n.getEnd()), inputKeys: init ? schemaKeys(init) : [] })
+    ts.forEachChild(n, visit)
+  }
+  visit(sf)
+  jsDeclCache.set(lines, out)
+  return out
+}
+
+/** Innermost JS/TS declaration whose span contains `line` (AST), or undefined (module-level code). */
+export function enclosingJsDeclaration(lines: readonly string[], line: number): JsDeclaration | undefined {
+  let best: JsDeclaration | undefined
+  for (const d of jsDeclarations(lines)) if (d.line <= line && line <= d.endLine && (!best || d.endLine - d.line < best.endLine - best.line)) best = d
+  return best
+}
+
 /** Nearest enclosing function / method / procedure symbol at or above `line` (1-based); `'(module)'` when none. */
 export function enclosingSymbolAt(lines: readonly string[], line: number, style: SymbolStyle): { name: string; line: number } {
+  if (style === 'js') { const d = enclosingJsDeclaration(lines, line); if (d) return { name: d.name, line: d.line } }
   for (let i = Math.min(lines.length, line) - 1; i >= 0 && line - i <= 400; i -= 1) {
     const raw = lines[i] ?? '', t = raw.trim()
     const name = symbolNameOf(t, style)
@@ -432,12 +481,19 @@ function hasLiveTenantComparison(l: string): boolean {
  * authorization satisfies the obligation). Only LIVE code counts: checks inside constant-false branches or after an
  * unconditional `return` / `throw` are dead (`maskDeadCode`).
  */
-export function hasPostFetchTenantCheck(lines: readonly string[], symbolLine: number, callLine: number, nextSymbolLine?: number): boolean {
-  const end = Math.min(lines.length, nextSymbolLine !== undefined ? nextSymbolLine - 1 : callLine + 25)
+export function hasPostFetchTenantCheck(
+  lines: readonly string[], symbolLine: number, callLine: number, nextSymbolLine?: number, boundNames?: readonly string[],
+): boolean {
+  // JS/TS: the AST handler span bounds the window (no fixed 25-line guess); other styles keep the lexical window.
+  const declEnd = nextSymbolLine === undefined ? jsDeclCache.get(lines)?.find(d => d.line === symbolLine)?.endLine : undefined
+  const end = Math.min(lines.length, nextSymbolLine !== undefined ? nextSymbolLine - 1 : declEnd ?? callLine + 25)
   const start = Math.max(0, symbolLine - 1), live = maskDeadCodeLines(lines.slice(start, end))
+  // Parameter-bound dominance: with `boundNames`, a check only counts when it consumes the looked-up id or the fetched row.
+  const bound = boundNames && boundNames.length > 0 ? new Set(boundNames) : undefined
   for (let i = start; i < end; i += 1) {
     if (i + 1 <= callLine) continue
     const l = live[i - start] ?? '', lower = l.toLowerCase().split('_').join('')
+    if (bound && !identifiersIn(l).some(id => bound.has(id))) continue
     if (hasLiveTenantComparison(l)) return true
     if (AUTH_CHECK_TOKENS.some(tok => lower.includes(tok)) && l.includes('(')) return true
   }
@@ -451,8 +507,16 @@ export const isRawRequestPayload = (expr: string): boolean => RAW_BODY_MARKERS.s
 export function verifiedSecondaryReference(windowText: string, stem: string, fkName: string): boolean {
   const lower = windowText.toLowerCase().split('_').join('')
   const fkLower = fkName.toLowerCase().split('_').join('')
+  // Parameter-bound: a lookup only verifies when it consumes the FK AND is tenant-scoped (or its row flows into a check).
   for (const probe of [`.${stem}.find`, `.${stem}s.find`, `${stem}.objects.get`, `${stem}.objects.filter`, `${stem}.find(`, `${stem}.findby`, `${stem}repository.findby`, `get${stem}`, `load${stem}`]) {
-    if (lower.includes(probe)) return true
+    for (let at = lower.indexOf(probe); at >= 0; at = lower.indexOf(probe, at + probe.length)) {
+      const open = lower.indexOf('(', at)
+      const args = open >= 0 && open - at <= probe.length + 24 ? balancedSlice(lower, open, 1_200) : ''
+      if (!args.includes(fkLower) && !identifiersIn(args).some(id => fieldStem(id) === stem)) continue
+      if (tenantStemsIn(args).some(s => s !== stem)) return true
+      const row = /(?:const|let|var)\s+([a-z_$][\w$]*)\s*=\s*(?:await\s+)?[\w$.]*$/.exec(lower.slice(Math.max(0, lower.lastIndexOf('\n', at)), at))?.[1]
+      if (row && lower.slice(at).split('\n').slice(1).some(l => identifiersIn(l).includes(row) && (AUTH_CHECK_TOKENS.some(t => l.includes(t)) || hasLiveTenantComparison(l)))) return true
+    }
   }
   for (const line of lower.split('\n')) if (line.includes(fkLower) && AUTH_CHECK_TOKENS.some(t => line.includes(t))) return true
   return false
@@ -542,6 +606,13 @@ export function buildRepoSourceIndex(repoRoot: string, budgets: DataAccessObliga
   return { files, truncated, bytesRead }
 }
 
+/** Keep only files under one of `roots` (repo-relative, `./` / trailing `/` tolerated); identity when no roots are given. */
+export function restrictToRelRoots(index: RepoSourceIndex, roots: readonly string[] | undefined): RepoSourceIndex {
+  const norm = (roots ?? []).map(r => r.replace(/^\.?\/+|\/+$/g, '')).filter(Boolean)
+  if (norm.length === 0) return index
+  return { ...index, files: index.files.filter(f => norm.some(r => f.rel === r || f.rel.startsWith(`${r}/`))) }
+}
+
 // ---- logical router markers + GraphQL SDL ---------------------------------------------------------------------
 
 const MARKERS: ReadonlyArray<readonly [LogicalRouterKind, readonly string[], readonly string[]]> = [
@@ -621,9 +692,11 @@ export function collectDataAccessObligations(repoRoot: string, opts: {
   readonly env?: Readonly<Record<string, string | undefined>>; readonly signal?: AbortSignal
   /** ORM query-scoping sibling diff (`engine/sibling-guard-diff.ts#diffOrmQueryScoping`), injected by the composition root. */
   readonly scopingDiff?: (sites: readonly OrmAccessSite[]) => readonly OrmScopingFinding[]
+  /** Repo-relative roots (an app + its workspace dependency closure) the scan is limited to; all files when absent. */
+  readonly allowedRelRoots?: readonly string[]
 }): DataAccessObligationReport {
   const startedAt = Date.now(), budgets = opts.budgets ?? resolveDataAccessObligationScanBudgets({ env: opts.env })
-  const index = buildRepoSourceIndex(repoRoot, budgets)
+  const index = restrictToRelRoots(buildRepoSourceIndex(repoRoot, budgets), opts.allowedRelRoots)
   const adapterErrors: string[] = [], models: TenantModelInfo[] = []
   for (const a of opts.adapters) {
     try { models.push(...a.inferSchemaTenantKeys(repoRoot, index)) } catch (err) { adapterErrors.push(`${a.id}.schema: ${(err instanceof Error ? err.message : String(err)).slice(0, 120)}`) }
