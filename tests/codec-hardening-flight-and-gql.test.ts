@@ -90,8 +90,10 @@ test('flight: $@<id> outlined rows resolve; $undefined / $$ handled; cycles term
   // Diamond ref DAG: memoized resolution stays linear, and the EXPANDED size is capped at the body ceiling, so a
   // 30 refs x 8 levels diamond (~6.6e11 leaves for any consumer walk) fails closed fast while a modest one resolves.
   const diamond = (width: number, levels: number): string =>
-    Array.from({ length: levels }, (_, i) => `${i + 1}:[${Array.from({ length: width }, () => `"$${i + 2}"`).join(',')}]\n`).join('')
-    + `${levels + 1}:{"leaf":true}\n`
+    Array.from(
+      { length: levels },
+      (_, i) => `${i + 1}:[${Array.from({ length: width }, () => `"$${i + 2}"`).join(',')}]\n`,
+    ).join('') + `${levels + 1}:{"leaf":true}\n`
   const t0 = performance.now()
   assert.equal(extract(`${ROOT}${diamond(30, 8)}`), undefined)
   assert.equal(cls(`${ROOT}${diamond(30, 8)}`), 'rsc_error')
