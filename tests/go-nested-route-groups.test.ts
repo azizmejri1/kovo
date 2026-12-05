@@ -131,7 +131,10 @@ describe('Go nested route groups: route-IR polyglot extractor', () => {
 
   test('callback-scoped + variable-assigned prefixes propagate through every nesting level', () => {
     for (const [file, method, path] of EXPECTED) {
-      assert.ok(ops.has(`${file}|http:${method} ${path}`), `missing ${file} ${method} ${path}; have ${[...ops].join(', ')}`)
+      assert.ok(
+        ops.has(`${file}|http:${method} ${path}`),
+        `missing ${file} ${method} ${path}; have ${[...ops].join(', ')}`,
+      )
     }
   })
 
@@ -143,12 +146,17 @@ describe('Go nested route groups: route-IR polyglot extractor', () => {
 })
 
 describe('Go nested route groups: program-graph extractor', () => {
-  const graph = extractProgramGraph({ files: Object.entries(FILES).map(([path, content]) => ({ path, content })) })
+  const graph = extractProgramGraph({
+    files: Object.entries(FILES).map(([path, content]) => ({ path, content })),
+  })
   const routes = new Set(graph.routes.map(r => `${r.file}|${r.method} ${r.path}`))
 
   test('callback-scoped + variable-assigned prefixes propagate through every nesting level', () => {
     for (const [file, method, path] of EXPECTED) {
-      assert.ok(routes.has(`${file}|${method} ${path}`), `missing ${file} ${method} ${path}; have ${[...routes].join(', ')}`)
+      assert.ok(
+        routes.has(`${file}|${method} ${path}`),
+        `missing ${file} ${method} ${path}; have ${[...routes].join(', ')}`,
+      )
     }
     assert.equal(graph.routes.find(r => r.path === '/api/v1/items/:id')?.framework, 'chi')
     assert.equal(graph.routes.find(r => r.path === '/api/admin/stats')?.framework, 'gin')
@@ -162,7 +170,10 @@ describe('Go nested route groups: program-graph extractor', () => {
   })
 
   test('callbacks larger than the call-args scan window still walk their body', () => {
-    const filler = Array.from({ length: 400 }, (_, i) => `\t\t_ = fmt.Sprintf("pad %d", ${i})`).join('\n')
+    const filler = Array.from(
+      { length: 400 },
+      (_, i) => `\t\t_ = fmt.Sprintf("pad %d", ${i})`,
+    ).join('\n')
     const content = [
       'package main',
       'import "github.com/go-chi/chi/v5"',

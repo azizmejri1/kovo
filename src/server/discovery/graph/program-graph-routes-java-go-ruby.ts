@@ -177,9 +177,10 @@ interface GoWalk {
 }
 
 const GO_ROUTE_METHODS: ReadonlyMap<string, string> = new Map([
-  ...['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].flatMap(
-    m => [[m, m] as const, [m[0] + m.slice(1).toLowerCase(), m] as const],
-  ),
+  ...['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].flatMap(m => [
+    [m, m] as const,
+    [m[0] + m.slice(1).toLowerCase(), m] as const,
+  ]),
   ['Any', 'ANY'],
   ['Handle', 'ANY'],
   ['HandleFunc', 'ANY'],
@@ -207,7 +208,8 @@ function skipGoLexeme(text: string, i: number, end: number): number {
 }
 
 function skipGoSpace(text: string, i: number, end: number): number {
-  while (i < end && (text[i] === ' ' || text[i] === '\t' || text[i] === '\r' || text[i] === '\n')) i += 1
+  while (i < end && (text[i] === ' ' || text[i] === '\t' || text[i] === '\r' || text[i] === '\n'))
+    i += 1
   return i
 }
 
@@ -226,9 +228,13 @@ function goSelectorCall(w: GoWalk, from: number, end: number): GoSelectorCall | 
 }
 
 /** Next `recv.name(...)` call in `[from, end)`, skipping strings, raw strings, runes, and comments. */
-function nextGoCall(w: GoWalk, from: number, end: number): (GoSelectorCall & { recv: string; at: number }) | null {
+function nextGoCall(
+  w: GoWalk,
+  from: number,
+  end: number,
+): (GoSelectorCall & { recv: string; at: number }) | null {
   const text = w.content
-  for (let i = from; i < end; ) {
+  for (let i = from; i < end;) {
     const skipped = skipGoLexeme(text, i, end)
     if (skipped !== i) {
       i = skipped
@@ -275,7 +281,8 @@ function goArgs(w: GoWalk, open: number, close: number): Array<{ s: number; e: n
       s = i + 1
     }
   }
-  if (out.length < MAX_MIDDLEWARE_PER_ROUTE + 2 && text.slice(s, close).trim()) out.push({ s, e: close })
+  if (out.length < MAX_MIDDLEWARE_PER_ROUTE + 2 && text.slice(s, close).trim())
+    out.push({ s, e: close })
   return out
 }
 
@@ -283,7 +290,10 @@ const goArgText = (w: GoWalk, a: { s: number; e: number }): string =>
   w.content.slice(a.s, Math.min(a.e, a.s + MAX_SCAN_LINE_LENGTH)).trim()
 
 /** `func(p T) { body }` argument -> callback parameter name and body braces. */
-function goFuncLit(w: GoWalk, a: { s: number; e: number }): { param: string; open: number; close: number } | null {
+function goFuncLit(
+  w: GoWalk,
+  a: { s: number; e: number },
+): { param: string; open: number; close: number } | null {
   const text = w.content
   const s = skipGoSpace(text, a.s, a.e)
   const paren = skipGoSpace(text, s + 4, a.e)
@@ -300,10 +310,19 @@ function goFuncLit(w: GoWalk, a: { s: number; e: number }): { param: string; ope
 
 /** Router-receiving `x.Group(.., func(p R) {..})` / `x.Route(..)`: the callback form proves `x` is a router. */
 function isGoScopedGroup(w: GoWalk, call: GoSelectorCall): boolean {
-  return (call.name === 'Group' || call.name === 'Route') && goArgs(w, call.open, call.close).some(a => goFuncLit(w, a))
+  return (
+    (call.name === 'Group' || call.name === 'Route') &&
+    goArgs(w, call.open, call.close).some(a => goFuncLit(w, a))
+  )
 }
 
-function emitGoRoute(w: GoWalk, router: GoRouterScope, inline: string[], call: GoSelectorCall, at: number): boolean {
+function emitGoRoute(
+  w: GoWalk,
+  router: GoRouterScope,
+  inline: string[],
+  call: GoSelectorCall,
+  at: number,
+): boolean {
   const args = goArgs(w, call.open, call.close)
   const first = stringLiteralValue(args[0] ? goArgText(w, args[0]) : undefined)
   const second = stringLiteralValue(args[1] ? goArgText(w, args[1]) : undefined)
@@ -333,9 +352,18 @@ function emitGoRoute(w: GoWalk, router: GoRouterScope, inline: string[], call: G
 }
 
 /** `x.Group(..)` / `x.Route(..)`: child scope, walking a `func(p R) {..}` callback with `p` bound to it. */
-function goGroup(w: GoWalk, scope: GoScope, router: GoRouterScope, call: GoSelectorCall, at: number): GoRouterScope | null {
+function goGroup(
+  w: GoWalk,
+  scope: GoScope,
+  router: GoRouterScope,
+  call: GoSelectorCall,
+  at: number,
+): GoRouterScope | null {
   if (router.depth + 1 > MAX_ROUTER_MOUNT_DEPTH) {
-    if (!w.depthWarned) w.ctx.addWarning(`Go router group nesting depth capped at ${MAX_ROUTER_MOUNT_DEPTH} in ${w.file}`)
+    if (!w.depthWarned)
+      w.ctx.addWarning(
+        `Go router group nesting depth capped at ${MAX_ROUTER_MOUNT_DEPTH} in ${w.file}`,
+      )
     w.depthWarned = true
     return null
   }
@@ -345,9 +373,18 @@ function goGroup(w: GoWalk, scope: GoScope, router: GoRouterScope, call: GoSelec
   const middleware = args
     .filter((a, k) => !(k === 0 && lit !== null) && !goFuncLit(w, a))
     .map(a => goArgText(w, a))
-  const prefix = joinPathsBounded(router.prefix, lit ?? '', w.out.warnings, `${w.file}:${w.ctx.lineAt(at)}`)
+  const prefix = joinPathsBounded(
+    router.prefix,
+    lit ?? '',
+    w.out.warnings,
+    `${w.file}:${w.ctx.lineAt(at)}`,
+  )
   if (prefix === null) return null
-  const child = { prefix, depth: router.depth + 1, middleware: [...router.middleware, ...middleware] }
+  const child = {
+    prefix,
+    depth: router.depth + 1,
+    middleware: [...router.middleware, ...middleware],
+  }
   if (fn) walkGoBlock(w, fn.open + 1, fn.close, new Map(scope).set(fn.param, child))
   return child
 }
@@ -355,13 +392,18 @@ function goGroup(w: GoWalk, scope: GoScope, router: GoRouterScope, call: GoSelec
 /** Walk one Go block with a lexical receiver -> router scope (callback params shadow outer bindings). */
 function walkGoBlock(w: GoWalk, start: number, end: number, scope: GoScope): void {
   for (let pre = nextGoCall(w, start, end); pre; pre = nextGoCall(w, pre.close + 1, end)) {
-    if (!scope.has(pre.recv) && isGoScopedGroup(w, pre)) scope.set(pre.recv, { prefix: '', depth: 0, middleware: [] })
+    if (!scope.has(pre.recv) && isGoScopedGroup(w, pre))
+      scope.set(pre.recv, { prefix: '', depth: 0, middleware: [] })
   }
-  for (let call = nextGoCall(w, start, end); call && w.ctx.routesRemaining(); ) {
+  for (let call = nextGoCall(w, start, end); call && w.ctx.routesRemaining();) {
     const head = call
     const bound = scope.get(head.recv)
     const routerCall = GO_CHAIN_METHODS.has(head.name) || GO_ROUTE_METHODS.has(head.name)
-    if (!routerCall || (!bound && !w.openReceivers && head.name !== 'Group') || !w.ctx.consumeMatchAttempt()) {
+    if (
+      !routerCall ||
+      (!bound && !w.openReceivers && head.name !== 'Group') ||
+      !w.ctx.consumeMatchAttempt()
+    ) {
       call = nextGoCall(w, head.open + 1, end)
       continue
     }
@@ -375,7 +417,8 @@ function walkGoBlock(w: GoWalk, start: number, end: number, scope: GoScope): voi
       if (last.name === 'Group' || last.name === 'Route') {
         router = goGroup(w, scope, router, last, head.at)
         grouped = true
-      } else if (last.name === 'With') inline.push(...goArgs(w, last.open, last.close).map(a => goArgText(w, a)))
+      } else if (last.name === 'With')
+        inline.push(...goArgs(w, last.open, last.close).map(a => goArgText(w, a)))
       else if (GO_ROUTE_METHODS.has(last.name)) {
         if (!emitGoRoute(w, router, inline, last, head.at)) return
         router = null
@@ -385,34 +428,59 @@ function walkGoBlock(w: GoWalk, start: number, end: number, scope: GoScope): voi
     if (assign && grouped && assign === head.recv) {
       if (w.selfWarned < 5) {
         const label = w.framework === 'gin' ? 'Gin' : 'Go'
-        w.ctx.addWarning(`Skipped self-referential ${label} group "${assign}" at ${w.file}:${w.ctx.lineAt(head.at)}`)
+        w.ctx.addWarning(
+          `Skipped self-referential ${label} group "${assign}" at ${w.file}:${w.ctx.lineAt(head.at)}`,
+        )
       }
       w.selfWarned += 1
-    } else if (assign && router) scope.set(assign, { ...router, middleware: [...router.middleware, ...inline] })
+    } else if (assign && router)
+      scope.set(assign, { ...router, middleware: [...router.middleware, ...inline] })
     call = nextGoCall(w, close + 1, end)
   }
 }
 
 function goRouterFramework(content: string): GoWalk['framework'] {
-  if (/\bgin\.(?:Default|New)[ \t]{0,16}\(/.test(content) || content.includes('gin-gonic/gin')) return 'gin'
-  return /chi\.(?:NewRouter|Router)/.test(content) || content.includes('go-chi/chi') ? 'chi' : 'unknown'
+  if (/\bgin\.(?:Default|New)[ \t]{0,16}\(/.test(content) || content.includes('gin-gonic/gin'))
+    return 'gin'
+  return /chi\.(?:NewRouter|Router)/.test(content) || content.includes('go-chi/chi')
+    ? 'chi'
+    : 'unknown'
 }
 
 function walkGoRouters(file: string, content: string, out: Extraction, ctx: FileExtractCtx): void {
   const framework = goRouterFramework(content)
-  const w: GoWalk = { file, content, out, ctx, framework, openReceivers: framework !== 'unknown', selfWarned: 0, depthWarned: false }
+  const w: GoWalk = {
+    file,
+    content,
+    out,
+    ctx,
+    framework,
+    openReceivers: framework !== 'unknown',
+    selfWarned: 0,
+    depthWarned: false,
+  }
   walkGoBlock(w, 0, content.length, new Map())
 }
 
 /** Gin files: variable-assigned and callback-scoped `Group` prefix stacks. */
-export function extractGin(file: string, content: string, out: Extraction, ctx: FileExtractCtx): boolean {
+export function extractGin(
+  file: string,
+  content: string,
+  out: Extraction,
+  ctx: FileExtractCtx,
+): boolean {
   if (goRouterFramework(content) !== 'gin') return false
   walkGoRouters(file, content, out, ctx)
   return true
 }
 
 /** Chi and other Go routers (`routing.RouteRegister` / macaron / echo groups proven by callback or assignment). */
-export function extractChi(file: string, content: string, out: Extraction, ctx: FileExtractCtx): boolean {
+export function extractChi(
+  file: string,
+  content: string,
+  out: Extraction,
+  ctx: FileExtractCtx,
+): boolean {
   if (goRouterFramework(content) === 'gin') return false
   walkGoRouters(file, content, out, ctx)
   return goRouterFramework(content) === 'chi'
