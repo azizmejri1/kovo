@@ -1,10 +1,7 @@
 /**
- * C13-S1 `query-differential` oracle (pure, sync, fail-closed) for `sqli_boolean` / `sqli_error` / `nosqli`.
- * Confirms ONLY when a benign baseline plus TWO true/false pairs (true arms carrying their own request, never a
- * baseline replay) show `true ≈ baseline` and `true ≠ false` on non-volatile structure (outcome, status, JSON
- * shape, counts, masked leaves), repeatably. Volatile leaves are stripped by value shape (clock / id) or by
- * same-polarity repeat disagreement (noise floor), never by field-name word lists. Zero I/O, clocks, randomness;
- * outcomes come only from the `TypedOutcome` fold.
+ * C13-S1 `query-differential` oracle (pure, sync, fail-closed) for `sqli_boolean` / `sqli_error` / `nosqli`:
+ * baseline plus TWO true/false pairs show `true ≈ baseline`, `true ≠ false` on non-volatile structure. Volatile
+ * leaves go by value shape or repeat noise floor, never field-name word lists.
  */
 import {
   foldOutcome,
@@ -33,7 +30,7 @@ export interface QueryDiffInput {
   readonly pair2: QueryDiffPair
 }
 
-/** Reason code -> fixed human-facing reason (the code is the machine contract). */
+/** Reason code (machine contract) -> fixed human-facing reason. */
 const REASONS = {
   confirmed: 'baseline ≈ true ≠ false on non-volatile structure across two independent pairs',
   malformed_input:
@@ -138,7 +135,7 @@ function clockSpanEnd(s: string, i: number): number {
   return j
 }
 
-/** Blank clock-shaped spans (ISO dates, times + fractional / zone tail) so they never fingerprint. */
+/** Blank clock-shaped spans so they never fingerprint. */
 function blankClocks(s: string): string {
   let out = ''
   for (let i = 0; i < s.length;) {
@@ -149,7 +146,7 @@ function blankClocks(s: string): string {
   return out
 }
 
-/** Identifier / clock-shaped token: long digit run, long hex run, or long mixed digit+letter token. */
+/** Id / clock-shaped token: long digit, hex, or mixed digit+letter run. */
 function volatileToken(tok: string): boolean {
   const digits = [...tok].filter(isDigit).length
   if (digits === tok.length) return tok.length >= MIN_DIGIT_RUN || isEpoch(Number(tok))
@@ -241,7 +238,7 @@ function fingerprint(ex: QueryDiffExchange, outcome: TypedOutcome): Fingerprint 
   }
 }
 
-/** Leaf paths whose values differ (or exist on one side only) between two same-polarity repeats. */
+/** Leaf paths differing (or one-sided) between two same-polarity repeats. */
 function noiseFloor(a: Fingerprint, b: Fingerprint, into: Set<string>): void {
   for (const [k, v] of a.leaves) if (b.leaves.get(k) !== v) into.add(k)
   for (const k of b.leaves.keys()) if (!a.leaves.has(k)) into.add(k)
@@ -255,7 +252,7 @@ function equivalent(a: Fingerprint, b: Fingerprint, mask: ReadonlySet<string>): 
   return true
 }
 
-/** Serialized view; unserializable values map to a unique sentinel (never equal to another arm). */
+/** Serialized view; unserializable -> per-arm unique sentinel. */
 function safeJson(v: unknown, id: string): string {
   try {
     return JSON.stringify(v ?? null) ?? 'null'
@@ -267,8 +264,31 @@ function safeJson(v: unknown, id: string): string {
 const rawBody = (ex: QueryDiffExchange): string =>
   typeof ex.responseBody === 'string' ? ex.responseBody : safeJson(ex.responseJson, ex.exchangeId)
 
-const requestKey = (ex: QueryDiffExchange): string =>
-  `${ex.method.trim().toUpperCase()} ${ex.pathAndQuery}\n${ex.requestBody ?? ''}\n${safeJson(ex.requestJson, ex.exchangeId)}`
+const headerMap = (ex: QueryDiffExchange): Map<string, string> => {
+  const h = ex.requestHeaders && typeof ex.requestHeaders === 'object' ? ex.requestHeaders : {}
+  return new Map(
+    Object.entries(h).map(([k, v]) => [k.trim().toLowerCase(), String(v ?? '').trim()]),
+  )
+}
+
+/** Predicate headers: flip true/false in a pair AND repeat a value (never nonces / rotated cookies). */
+function carrierHeaders(
+  all: readonly QueryDiffExchange[],
+  pairs: readonly QueryDiffPair[],
+): string[] {
+  const hm = new Map(all.map(e => [e, headerMap(e)] as const))
+  return [...new Set(all.flatMap(e => [...hm.get(e)!.keys()]))].sort().filter(k => {
+    const v = (e: QueryDiffExchange): string | null => hm.get(e)!.get(k) ?? null
+    const vals = all.map(v).filter(x => x !== null)
+    return pairs.some(p => v(p.trueStep) !== v(p.falseStep)) && new Set(vals).size < vals.length
+  })
+}
+
+const requestKey = (ex: QueryDiffExchange, hdrs: readonly string[]): string => {
+  const h = hdrs.map(k => headerMap(ex).get(k) ?? null)
+  const m = ex.method.trim().toUpperCase()
+  return `${m} ${ex.pathAndQuery}\n${ex.requestBody ?? ''}\n${safeJson([ex.requestJson, h], ex.exchangeId)}`
+}
 
 const routeKey = (ex: QueryDiffExchange): string => {
   const q = ex.pathAndQuery.indexOf('?')
@@ -281,11 +301,7 @@ function wellFormed(ex: unknown): ex is QueryDiffExchange {
   return nonEmpty(e.exchangeId) && nonEmpty(e.method) && nonEmpty(e.pathAndQuery)
 }
 
-/**
- * Evaluate the `query_differential` custody differential. Order: shape -> custody (distinct ids, one route,
- * distinct true/false requests) -> outcomes (identical error envelopes, baseline ok) -> noise floor ->
- * per-pair equivalence / divergence -> repeatability -> class-specific false-arm outcome.
- */
+/** Evaluate the `query_differential` custody differential (first defect wins). */
 export function evaluateQueryDifferentialOracle(input: QueryDiffInput): QueryDiffVerdict {
   if (!input || typeof input !== 'object') return verdict('malformed_input', null)
   const vc = VULN_CLASSES.has(input.vulnClass) ? input.vulnClass : null
@@ -300,9 +316,11 @@ export function evaluateQueryDifferentialOracle(input: QueryDiffInput): QueryDif
   const off = all.find(e => routeKey(e) !== routeKey(base))
   if (off) return no('route_mismatch', off)
   const pairs = [p1, p2]
-  const sameReq = pairs.find(p => requestKey(p.trueStep) === requestKey(p.falseStep))
+  const hdrs = carrierHeaders(all, pairs)
+  const key = (e: QueryDiffExchange): string => requestKey(e, hdrs)
+  const sameReq = pairs.find(p => key(p.trueStep) === key(p.falseStep))
   if (sameReq) return no('same_request_arms', sameReq.falseStep)
-  const replay = pairs.find(p => requestKey(p.trueStep) === requestKey(base))
+  const replay = pairs.find(p => key(p.trueStep) === key(base))
   if (replay) return no('true_arm_replays_baseline', replay.trueStep)
   const outcomes = new Map(all.map(e => [e.exchangeId, foldOutcome(e)] as const))
   const oc = (e: QueryDiffExchange): TypedOutcome => outcomes.get(e.exchangeId)!

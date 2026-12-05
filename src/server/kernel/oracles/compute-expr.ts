@@ -1,8 +1,6 @@
 /**
- * C13-S1 `compute-expr` oracle (pure, sync, fail-closed) for `ssti` / `cmdi` / `code_eval`. Confirms ONLY from two
- * independent host-minted arithmetic challenges (products >= 6 digits) answered digit-bounded in their own 2xx
- * responses, after a prior benign literal control without the answers. Rejects raw / decoded request-plane
- * answers, expression echo, single solves, coincidental matches and error outcomes. Zero I/O, clocks, randomness.
+ * C13-S1 `compute-expr` oracle (pure, sync, fail-closed) for `ssti` / `cmdi` / `code_eval`: two independent
+ * host-minted products (>= 6 digits) answered in their own 2xx responses after a clean prior benign control.
  */
 import { foldOutcome, outcomeIsOk, type OutcomeExchange } from '../support/typed-outcome.ts'
 
@@ -37,7 +35,7 @@ export interface ComputeExprInput {
   readonly benignControl: ComputeExprControl
 }
 
-/** Reason code -> fixed human-facing reason (the code is the machine contract). */
+/** Reason code (machine contract) -> fixed human-facing reason. */
 const REASONS = {
   confirmed: 'both independent challenges evaluated server-side; benign control clean',
   malformed_input: 'vulnClass, both challenges, the benign control and exchange ids are required',
@@ -123,11 +121,11 @@ function responseText(ex: ComputeExprExchange): string {
   return json && json !== body ? `${body}\n${json}` : body
 }
 
-/** Request text: target plus body bytes plus the serialized JSON body. */
+/** Request plane: target, body, JSON body AND headers (a reflected header answer is not evaluation). */
 function requestText(ex: ComputeExprExchange): string {
   const body = typeof ex.requestBody === 'string' ? ex.requestBody : ''
   const json = ex.requestJson !== undefined ? safeJson(ex.requestJson) : ''
-  return `${ex.pathAndQuery}\n${body}\n${json}`
+  return `${ex.pathAndQuery}\n${body}\n${json}\n${safeJson(ex.requestHeaders ?? '')}`
 }
 
 const HEX_DIGITS = '0123456789abcdefABCDEF'
@@ -143,12 +141,13 @@ const NAMED_ENTITIES: Readonly<Record<string, string>> = Object.freeze({
   ast: '*',
 })
 
-/** Single-pass percent / HTML-entity / `\uXXXX` decode (char scanner, no regex). */
+/** Single-pass form `+` / percent / HTML-entity / `\uXXXX` decode (char scanner, no regex). */
 function decodeOnce(s: string): string {
   let out = ''
   for (let i = 0; i < s.length; i++) {
     const ch = s[i]!
-    if (
+    if (ch === '+') out += ' '
+    else if (
       ch === '%' &&
       i + 2 < s.length &&
       HEX_DIGITS.includes(s[i + 1] ?? 'x') &&
@@ -184,7 +183,7 @@ function decodeOnce(s: string): string {
   return out
 }
 
-/** Raw plus up to 3 rounds of decoding (catches escaped / encoded echo of the expression). */
+/** Raw plus up to 3 decode rounds (encoded echo). */
 function echoViews(s: string): string[] {
   const views = [s]
   for (let i = 0; i < 3; i++) {
@@ -195,7 +194,7 @@ function echoViews(s: string): string[] {
   return views
 }
 
-/** Digit-bounded occurrence of `needle` (a decimal string) inside `hay`. */
+/** Digit-bounded `needle` inside `hay`. */
 function containsBoundedNumber(hay: string, needle: string): boolean {
   for (let i = hay.indexOf(needle); i >= 0; i = hay.indexOf(needle, i + 1)) {
     const before = i > 0 ? hay.charCodeAt(i - 1) : -1
@@ -239,17 +238,14 @@ function challengeDefect(c: ComputeExprChallenge): ComputeExprReasonCode | null 
   }
   if (c.expected[0] === '0' || BigInt(c.expected) < MIN_PRODUCT) return 'challenge_trivial'
   if (BigInt(a) * BigInt(b) !== BigInt(c.expected)) return 'challenge_product_mismatch'
-  // A factor inside the product (or the product inside the expression) lets plain reflection fake a solve.
+  // Factor in product / product in expr: plain reflection could fake a solve.
   if (c.expected.includes(a) || c.expected.includes(b) || c.expr.includes(c.expected))
     return 'challenge_trivial'
   if (!c.expr.includes(a) || !c.expr.includes(b)) return 'challenge_product_mismatch'
   return null
 }
 
-/**
- * Evaluate the `compute_expr` custody differential. Order: input shape -> challenge math -> distinctness ->
- * route / ordering -> request taint -> control -> probe outcomes -> echo / cross-talk -> solve count.
- */
+/** Evaluate the `compute_expr` custody differential (first defect wins). */
 export function evaluateComputeExprOracle(input: ComputeExprInput): ComputeExprVerdict {
   if (!input || typeof input !== 'object') return verdict('malformed_input', null)
   const { challengeA: A, challengeB: B, benignControl: C } = input
@@ -280,7 +276,7 @@ export function evaluateComputeExprOracle(input: ComputeExprInput): ComputeExprV
   const answers = [eA, eB]
   const carries = (ex: ComputeExprExchange, lit: string): boolean =>
     echoViews(requestText(ex)).some(v => v.includes(lit))
-  // Decoded views too: a percent/entity-encoded answer smuggled into the request is reflection, not evaluation.
+  // Decoded views too: an encoded answer smuggled into the request is reflection.
   const tainted = exs.find(e => answers.some(n => carries(e, n)))
   if (tainted) return no('answer_in_request', tainted)
   const unsent = [A, B].find(c => !carries(c.exchange, c.expr))
