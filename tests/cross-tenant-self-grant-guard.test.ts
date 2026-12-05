@@ -12,6 +12,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import test from 'node:test'
 import {
+  assertNoCrossTenantSelfGrant,
   buildSelfGrantGuardIndex,
   CROSS_PERSONA_MEMBERSHIP_GRANT_BLOCKED,
   CROSS_TENANT_SELF_GRANT_BLOCKED_EVENT,
@@ -150,13 +151,36 @@ test('classifier: foreign persona email/handle/login in a POST/PUT body or query
       bodyText: JSON.stringify({ users: ['ben@org-b.test'] }),
     }),
   )
-  // Allowed: own identity, same-tenant identity, opaque ids, prose, reads, non-grantor member probe, identity_binding.
+  // Any tenant persona is a grantor, regardless of its role/privilege label (no role vocabulary).
+  assert.equal(
+    post('org_a_member', JSON.stringify({ loginOrEmail: 'org_b_owner' }))?.grantorTenant,
+    'kovo-org-a',
+  )
+  // Deep nesting is walked fully (no depth cap silently dropping leaves).
+  let deep: unknown = { loginOrEmail: 'org_b_owner' }
+  for (let i = 0; i < 500; i++) deep = [deep]
+  assert.equal(post('org_a_owner', JSON.stringify(deep))?.granteeHandle, 'org_b_owner')
+  // Unresolved caller tenant: classified as an unattributed grant (taint fails closed; egress is not refused).
+  assert.deepEqual(post('unknown_persona', JSON.stringify({ loginOrEmail: 'org_b_owner' })), {
+    grantorHandle: 'unknown_persona',
+    grantorTenant: null,
+    granteeHandle: 'org_b_owner',
+    granteeTenant: 'kovo-org-b',
+  })
+  assert.doesNotThrow(() =>
+    assertNoCrossTenantSelfGrant(index, {
+      personaHandle: 'unknown_persona',
+      method: 'POST',
+      url: '/api/org/users',
+      bodyText: JSON.stringify({ loginOrEmail: 'org_b_owner' }),
+    }),
+  )
+  // Allowed: own identity, same-tenant identity, opaque ids, prose, reads, anonymous.
   assert.equal(post('org_a_owner', JSON.stringify({ loginOrEmail: 'ann@org-a.test' })), null)
   assert.equal(post('org_a_owner', JSON.stringify({ loginOrEmail: 'amy@org-a.test' })), null)
   assert.equal(post('org_b_owner', JSON.stringify({ dashboardUid: 'a1b2c3d4', orgId: 7 })), null)
   assert.equal(post('org_a_owner', JSON.stringify({ note: 'ping ben@org-b.test later' })), null)
-  assert.equal(post('org_a_member', JSON.stringify({ loginOrEmail: 'org_b_owner' })), null)
-  assert.equal(post('unknown_persona', JSON.stringify({ loginOrEmail: 'org_b_owner' })), null)
+  assert.equal(post('', JSON.stringify({ loginOrEmail: 'org_b_owner' })), null)
   const body = JSON.stringify({ loginOrEmail: 'org_b_owner' })
   for (const method of ['GET', 'DELETE', 'PATCH'])
     assert.equal(
@@ -168,16 +192,6 @@ test('classifier: foreign persona email/handle/login in a POST/PUT body or query
       }),
       null,
     )
-  assert.equal(
-    detectCrossTenantSelfGrant(index, {
-      personaHandle: 'org_a_owner',
-      method: 'POST',
-      url: '/x',
-      bodyText: body,
-      oracle: 'identity_binding',
-    }),
-    null,
-  )
 })
 
 test('classifier: short, ambiguous, and role-vocabulary identifiers never match', () => {
@@ -311,9 +325,9 @@ test('broker egress: org_a_owner adding org_b_owner is refused before the broker
     shape('org_b_owner', 'PUT', '/api/dashboards/uid/a1b2c3d4', '{"title":"x"}').usePersona,
     true,
   )
-  assert.equal(
-    shape('org_a_member', 'POST', '/api/org/users', '{"loginOrEmail":"org_b_owner"}').usePersona,
-    true,
+  assert.throws(
+    () => shape('org_a_member', 'POST', '/api/org/users', '{"loginOrEmail":"org_b_owner"}'),
+    CrossTenantSelfGrantBlocked,
   )
 })
 

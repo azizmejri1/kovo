@@ -40,6 +40,7 @@ import {
   buildSelfGrantGuardIndex,
   CROSS_TENANT_SELF_GRANT_BLOCKED_EVENT,
   CrossTenantSelfGrantBlocked,
+  detectCrossTenantSelfGrant,
   selfGrantPersonasOf,
   type SelfGrantGuardIndex,
 } from '../../boundary/cross-tenant-self-grant-guard.ts'
@@ -50,13 +51,7 @@ import { decodeProtocolRequest } from '../../protocol/operation-ir.ts'
 import type { ProtocolTransport } from '../../protocol/operation-ir.ts'
 import { redact } from '../../redact.ts'
 import { asRecord } from '../../verify-claims.ts'
-import {
-  crossTenantPersonaGrant,
-  isGrantorPrivilege,
-  markTenantPairTainted,
-  scanPersonaIdentityIndex,
-  type ScanPersonaIdentityIndex,
-} from '../compiler/trace-witness-replayer.ts'
+import { isGrantorPrivilege, markTenantPairTainted } from '../compiler/trace-witness-replayer.ts'
 import type { VerifyTranscriptRecord } from '../../verify-claims.ts'
 import {
   assertAuthChannel,
@@ -76,8 +71,6 @@ import type { VerifyRpcSessionOptions, RpcPayload } from './verify-rpc-types.ts'
 export const SWARM_REPL_BROKER_EXCHANGES_RECORDED = 'swarm.repl.broker_exchanges_recorded'
 export const CROSS_TENANT_PERSONA_INVITE_BLOCKED = 'cross_tenant_persona_invite_blocked'
 const EXPLORE_RPC_MODE = 'explore'
-/** Grantor-tenant placeholder that can never equal a seeded tenant label (NUL is not a valid tenant character). */
-const UNRESOLVED_GRANTOR_TENANT = '\u0000unresolved-grantor'
 
 /** Exploration RPC surface (the container-side `ctx` prelude calls exactly these ops). */
 const EXPLORE_RPC_OPS = [
@@ -227,19 +220,17 @@ export class ExploreRpcServer extends VerifyRpcServer {
   /** `exchangeId + jsonPath` → minted handle, so re-sealing the same value is idempotent (bounded by seal budgets). */
   private readonly sealedSelectors = new Map<string, string>()
   private readonly ownerSet: ReadonlySet<string>
-  private readonly identities: ScanPersonaIdentityIndex
   private readonly selfGrantIndex: SelfGrantGuardIndex
 
   constructor(options: ExploreRpcServerOptions) {
     super(options)
     this.explore = options
     this.ownerSet = new Set(options.ownerPersonas ?? [])
-    this.identities = scanPersonaIdentityIndex(options.grant.personas?.values())
-    // Explicit owner personas are grantors of the home tenant even without a typed tenant/privilege.
+    // Explicit owner personas belong to the home tenant even without a typed tenant.
     this.selfGrantIndex = buildSelfGrantGuardIndex(
       selfGrantPersonasOf(options.grant.personas?.values()).map(p =>
         this.ownerSet.has(p.handle)
-          ? { ...p, tenantId: p.tenantId ?? options.homeTenant ?? null, privilege: 'owner' }
+          ? { ...p, tenantId: p.tenantId ?? options.homeTenant ?? null }
           : p,
       ),
     )
@@ -526,16 +517,7 @@ export class ExploreRpcServer extends VerifyRpcServer {
     return this.withAutoArm(shaped)
   }
 
-  /** Caller persona's tenant + grantor privilege (typed privilege, explicit owner set, or home-tenant owner). */
-  private grantorOf(handle: string): { tenant: string | null; privileged: boolean } | null {
-    const persona = handle ? this.options.grant.personas?.get(handle) : undefined
-    if (!persona) return null
-    const owner = this.ownerSet.has(handle)
-    const tenant = persona.tenantRef ?? (owner ? (this.explore.homeTenant ?? null) : null)
-    return { tenant, privileged: owner || isGrantorPrivilege(persona.privilege) }
-  }
-
-  /** Refuse (0 egress) a create/replace write by a (possible) grantor naming another tenant's scan persona. */
+  /** Refuse (0 egress) a create/replace write by a tenant persona naming another tenant's scan persona. */
   private guardPersonaGrant(args: Record<string, unknown>, op: ExploreRpcOp): void {
     const body =
       typeof args.body === 'string'
@@ -568,39 +550,29 @@ export class ExploreRpcServer extends VerifyRpcServer {
   }
 
   /**
-   * Taint `(grantor -> grantee)` on the run fact log when a cross-tenant persona grant reached the target (2xx).
-   * Anonymous exchanges cannot grant a persona relation. A possible-grantor persona caller whose tenant cannot be
-   * resolved (unknown to the grant, or no tenant) fails closed: a 2xx write naming a scan persona taints that grantee against EVERY other
-   * seeded tenant, so a later leak report by the grantee can never be authorized by an unattributed grant.
+   * Taint `(grantor -> grantee)` on the run fact log when a cross-tenant persona grant reached the target (2xx), using
+   * the same `detectCrossTenantSelfGrant` detector as the pre-egress guard. A persona caller whose tenant cannot be
+   * resolved fails closed: the grantee is tainted against EVERY other seeded tenant, so a later leak report by the
+   * grantee can never be authorized by an unattributed grant. Anonymous exchanges never grant.
    */
   private taintPersonaGrant(rec: VerifyTranscriptRecord, body: string | null): void {
     const log = this.explore.factLog
     const status = rec.response?.status ?? 0
     if (!log || !rec.request || status < 200 || status >= 300) return
-    const handle = rec.request.personaHandle?.trim()
-    if (!handle) return
-    const grantor = this.grantorOf(handle)
-    const frame = { method: rec.request.method, pathAndQuery: rec.request.pathAndQuery, body }
-    if (grantor?.tenant) {
-      const grant = crossTenantPersonaGrant(
-        { ...frame, actorTenant: grantor.tenant, actorPrivileged: grantor.privileged },
-        this.identities,
-      )
-      if (grant)
-        markTenantPairTainted(log, grant.grantorTenant, grant.granteeTenant, rec.exchangeId)
-      return
-    }
-    // Unresolved caller: only a DECLARED non-grantor privilege can never grant; unknown privilege may (fail closed).
-    const declared = this.options.grant.personas?.get(handle)?.privilege
-    if (declared && !isGrantorPrivilege(declared)) return
-    const named = crossTenantPersonaGrant(
-      { ...frame, actorTenant: UNRESOLVED_GRANTOR_TENANT, actorPrivileged: true },
-      this.identities,
-    )
-    if (!named) return
-    for (const tenant of new Set([...this.identities.values()].map(o => o.tenant)))
-      if (tenant !== named.granteeTenant)
-        markTenantPairTainted(log, tenant, named.granteeTenant, rec.exchangeId)
+    const grant = detectCrossTenantSelfGrant(this.selfGrantIndex, {
+      personaHandle: rec.request.personaHandle,
+      method: rec.request.method,
+      url: rec.request.pathAndQuery,
+      bodyText: body,
+    })
+    if (!grant) return
+    const grantors =
+      grant.grantorTenant !== null
+        ? [grant.grantorTenant]
+        : new Set([...this.selfGrantIndex.identities.values()].map(o => o.tenant))
+    for (const tenant of grantors)
+      if (tenant !== grant.granteeTenant)
+        markTenantPairTainted(log, tenant, grant.granteeTenant, rec.exchangeId)
   }
 
   /**
