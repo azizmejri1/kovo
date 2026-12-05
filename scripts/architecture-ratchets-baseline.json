@@ -221,7 +221,7 @@
     "src/server/verify/rpc/verify-rpc.ts": 7
   },
   "effectiveLines": {
-    "src/server/engine/live-adapters.ts": 862,
+    "src/server/engine/live-adapters.ts": 858,
     "src/server/engine/matrix-sweep-confirm.ts": 982,
     "src/server/engine/matrix-sweep.ts": 865,
     "src/server/engine/option7-tools.ts": 967
