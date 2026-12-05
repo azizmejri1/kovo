@@ -134,14 +134,6 @@ const GUARD_RULES: readonly GuardRule[] = [
   }],
   [/\b(\w*(?:SuperAdmin|Admin|Owner|Staff)\w*Guard)\b/g, 'role_decorator', L('typescript'), (m, b) =>
     (/@UseGuards\s*\(/.test(b) && !/@UseGuards\s*\([^)\n]*$/.test(b) && !/\bclass\s+$/.test(b) && !isOptOutGuard(m[1]!) ? named(m[1]) : undefined)],
-  // Structural permission-enum gate: any PascalCase `<Scope>Permission(s).MEMBER` reference outside a guard call.
-  [/\b[A-Z][A-Za-z0-9]{0,48}Permissions?\.([A-Z][A-Z0-9_]{1,63})\b/g, 'permission_decorator', L('typescript'), (m, b) => {
-    if (/@UseGuards\s*\([^)\n]*$|\w*PermissionGuard\s*\([^)\n]*$/.test(b)) return undefined
-    const explicit = rankRoles([...rolesInArgs(m[1] ?? ''), ...rolesInName(m[1] ?? '')])
-    return { roles: explicit.length ? explicit : ['admin'], action: m[1] }
-  }],
-  [/\b(?:checkAuthori[sz]ation|assertAuthori[sz]ed|requireAuthori[sz]ation)\s*\(\s*(?:['"]([\w:.-]+)['"])?([^)]*)\)/g, 'policy_authorize', L('typescript'),
-    m => ({ roles: rolesInArgs(m[2] ?? ''), action: m[1] || 'authorize' })],
   [/@(?:RequirePermissions?|Permissions|CheckPolicies|CheckAbility)\s*\(\s*['"]?([\w:.-]*)/g, 'permission_decorator', L('typescript'),
     m => ({ action: m[1] || 'permission' })],
   [/@PreAuthorize\(\s*"([^"]*)"/g, 'role_decorator', L('java'), m => args(m[1])],

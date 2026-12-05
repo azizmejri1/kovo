@@ -298,7 +298,7 @@ const MOUNT_PATH_PROP_RE = /\bpath[ \t]{0,8}:[ \t\r\n]{0,8}['"`](\/[A-Za-z0-9._~
  * each call's balanced argument window ({@link DISCOVERY_PARSE_CEILINGS} `nestGraphqlMountScanChars`); string/comment aware.
  * An unclosed window past the ceiling is reported to `onTruncate` (`nest_graphql_mount_scan`), never clipped silently.
  */
-export function resolveNestGraphqlMountPaths(content: string, onTruncate?: NestGraphqlTruncationSink): string[] {
+function resolveNestGraphqlMountPaths(content: string, onTruncate?: NestGraphqlTruncationSink): string[] {
   if (!content.includes('GraphQLModule')) return []
   const out: string[] = [], scanCap = DISCOVERY_PARSE_CEILINGS.nestGraphqlMountScanChars
   for (const m of content.matchAll(GRAPHQL_MODULE_ROOT_RE)) {
@@ -313,7 +313,7 @@ export function resolveNestGraphqlMountPaths(content: string, onTruncate?: NestG
 }
 
 /** The single GraphQL mount a file declares (ambiguous multi-mount files resolve through the caller hook). */
-export function resolveNestGraphqlMountPath(content: string, onTruncate?: NestGraphqlTruncationSink): string | undefined {
+function resolveNestGraphqlMountPath(content: string, onTruncate?: NestGraphqlTruncationSink): string | undefined {
   const paths = resolveNestGraphqlMountPaths(content, onTruncate)
   return paths.length === 1 ? paths[0] : undefined
 }

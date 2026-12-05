@@ -9,10 +9,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { extractPolicyModel } from '../src/server/discovery/audit/policy-model-extractor.ts'
-import {
-  extractNestGraphqlResolvers,
-  resolveNestGraphqlMountPaths,
-} from '../src/server/discovery/graph/nest-graphql-resolvers.ts'
+import { extractNestGraphqlResolvers } from '../src/server/discovery/graph/nest-graphql-resolvers.ts'
 import {
   discoverAppRouterPageSeeds,
   extractNextChunkMapUrls,
@@ -417,26 +414,27 @@ test('NestJS GraphQL: GraphQLModule.forRoot({ path }) mount replaces the hardcod
     'default mount without a declaration',
   )
 
-  const dual = `GraphQLModule.forRootAsync({ useFactory: () => ({ path: '/graphql' }) })\nGraphQLModule.forRoot({ path: "/metadata" })`
-  assert.deepEqual(resolveNestGraphqlMountPaths(dual), ['/graphql', '/metadata'])
+  // Ambiguous multi-mount files never guess one declared mount; they fall back to the default endpoint.
+  const dual = `GraphQLModule.forRootAsync({ useFactory: () => ({ path: '/gql-a' }) })\nGraphQLModule.forRoot({ path: "/gql-b" })`
+  const d = nestCtx(`${dual}\n${resolver}`)
+  extractNestGraphqlResolvers('dual.ts', `${dual}\n${resolver}`, d.ctx)
+  assert.equal(d.routes[0]!.path, '/graphql#gql:query:scopeInfo')
   assert.deepEqual(a.warnings, [])
 
   // An unclosed forRoot window past the registered scan ceiling is reported, never clipped silently.
   const { nestGraphqlMountScanChars } = DISCOVERY_PARSE_CEILINGS
   const unclosed = `GraphQLModule.forRoot({ driver: ApolloDriver, ${' '.repeat(nestGraphqlMountScanChars)}`
-  const mountCaps: Array<[string, number]> = []
-  assert.deepEqual(
-    resolveNestGraphqlMountPaths(unclosed, (c, cap) => mountCaps.push([c, cap])),
-    [],
-  )
-  assert.deepEqual(mountCaps, [['nest_graphql_mount_scan', nestGraphqlMountScanChars]])
   const w = nestCtx(`${unclosed}\n${resolver}`)
   extractNestGraphqlResolvers('wide.ts', `${unclosed}\n${resolver}`, w.ctx)
   assert.equal(w.warnings.length, 1)
-  assert.match(w.warnings[0]!, /nest_graphql_mount_scan/)
+  assert.match(
+    w.warnings[0]!,
+    new RegExp(`nest_graphql_mount_scan \\(${nestGraphqlMountScanChars} chars`),
+  )
+  assert.equal(w.routes[0]!.path, '/graphql#gql:query:scopeInfo')
 })
 
-test('structural policy guards (permission enum / role comparison / authorization checker) replace target-app nouns', () => {
+test('structural policy guards (role comparison / reversed comparison / role-list membership) replace target-app nouns', () => {
   const src = [
     `export const scopeRouter = router({`,
     `  updateScope: authenticatedProcedure`,
@@ -448,13 +446,13 @@ test('structural policy guards (permission enum / role comparison / authorizatio
     `  rotateScopeKey: authenticatedProcedure`,
     `    .input(z.object({ scopeId: z.string() }))`,
     `    .mutation(async ({ ctx, input }) => {`,
-    `      await assertGrant(ctx, ScopePermission.MANAGE_KEYS)`,
+    `      if (![ScopeRole.ADMIN, ScopeRole.OWNER].includes(ctx.member.role)) throw new Error('denied')`,
     `      return rotate(input)`,
     `    }),`,
     `  archiveScope: authenticatedProcedure`,
     `    .input(z.object({ scopeId: z.string() }))`,
     `    .mutation(async ({ ctx, input }) => {`,
-    `      await checkAuthorization('scope:archive', ctx)`,
+    `      if (ScopeRole.OWNER !== ctx.member.role) throw new Error('denied')`,
     `      return archive(input)`,
     `    }),`,
     `})`,
@@ -465,11 +463,26 @@ test('structural policy guards (permission enum / role comparison / authorizatio
   const guarded = new Set(
     model.rolePremises.filter(p => p.kind === 'whitebox_guard_premise').map(p => p.operationHint),
   )
-  for (const op of ['updateScope', 'rotateScopeKey'])
+  for (const op of ['updateScope', 'rotateScopeKey', 'archiveScope'])
     assert.ok(guarded.has(`POST /api/trpc/scope.${op}`), op)
+  // Unrecognized permission-enum members and named authorization helpers never default to a speculative admin role.
+  const speculative = withRepo(
+    {
+      'src/server/routers/scope/grant-router.ts': [
+        `export const grantRouter = router({`,
+        `  rotateGrant: authenticatedProcedure.mutation(async ({ ctx }) => {`,
+        `    await assertGrant(ctx, ScopePermission.MANAGE_KEYS)`,
+        `    await checkAuthorization('scope:archive', ctx)`,
+        `    return rotate()`,
+        `  }),`,
+        `})`,
+      ].join('\n'),
+    },
+    root => extractPolicyModel({ repoRoot: root, env: {} }),
+  )
   assert.ok(
-    model.rules.some(r => r.action === 'scope:archive' && r.guardKind === 'policy_authorize'),
-    'authorization checker is a guard rule',
+    !speculative.rules.some(r => r.action === 'MANAGE_KEYS' || r.action === 'scope:archive'),
+    'no speculative guard rules',
   )
   assert.equal(model.missingGuardLeads.length, 0)
 
