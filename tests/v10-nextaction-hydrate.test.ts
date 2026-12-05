@@ -429,7 +429,7 @@ export async function createApiKeyAction(input: { environmentId: string; label: 
     const plan = buildMatrixSweepPlan({ catalog, ledger, routes, maxSlots: 60 })
     assert.ok(plan.slots.some(s => s.kind === 'cross_tenant_secondary_fk' && s.request.transport === 'next-action' && s.request.body?.includes('env_org_a_1001')),
       'buildMatrixSweepPlan must plan hydrated cross_tenant_secondary_fk Next-Action slot via routes bridge in --no-llm mode')
-    const sweep = await executeMatrixSweep({ enabled: true, allowedOrigins: [origin], routes, principals: PRINCIPALS, transport, wireCatalog: catalog, personaLedger: ledger })
+    const sweep = await executeMatrixSweep({ allowedOrigins: [origin], routes, principals: PRINCIPALS, transport, wireCatalog: catalog, personaLedger: ledger })
     const conf = await confirmMatrixSweepAnomalies({
       anomalies: sweep.anomalies ?? [], leadsProduced: sweep.leadsProduced, transport, principals: PRINCIPALS, allowedOrigins: [origin], routes, wireCatalog: catalog, personaLedger: ledger,
       preConfirmedOpKeys: preConf.confirmedOpKeys,

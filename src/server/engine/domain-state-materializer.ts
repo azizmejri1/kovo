@@ -36,15 +36,6 @@ import { extractMintedCandidates, isPlainRecord, type GridCapabilityTransport, t
 import type { PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 
-/**
- * Stage 0.5 live setup traffic is unconditional (the pipeline flag is retired; zero env read). Kept only so the
- * coordinator compiles until it drops the check.
- * @deprecated always `true`; delete the call site.
- */
-export function isV11WorldBuilderEnabled(): boolean {
-  return true
-}
-
 export interface WorldSetupRequest {
   readonly origin: string; readonly method: string; readonly path: string; readonly headers: Readonly<Record<string, string>>
   readonly body?: string; readonly principalId: string; readonly arm: 'setup'

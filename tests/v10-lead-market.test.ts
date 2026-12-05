@@ -24,7 +24,7 @@ import {
 import {
   detectLeadSetupWall, EMPTY_BRANCH_EXHAUSTION_STREAK, executeLeadMarketSweep, resolveSpecialistModelPool, runSpecialistAuditors, SPECIALIST_AUDITORS,
 } from '../src/server/engine/specialist-auditors.ts'
-import { isV10LeadMarketEnabled, SpendController } from '../src/server/engine/spend-controller.ts'
+import { SpendController } from '../src/server/engine/spend-controller.ts'
 
 const ORIGIN = 'http://127.0.0.1:44100'
 const PRINCIPALS: GridPrincipal[] = [
@@ -54,11 +54,6 @@ function makeProfile(overrides: Partial<ResolvedModelProfile> & { id: string; na
 }
 
 test('1: SpendController enforces 35/55/10 pool allocation, Flash-only concurrency widening (8-12), and >=65% spend vs provably-empty-frontier stop conditions', () => {
-  assert.equal(isV10LeadMarketEnabled({}), true, 'KOVO_V10_LEAD_MARKET defaults ON (certified by Layer 1 + Layer 2 + OSS KVM)')
-  assert.equal(isV10LeadMarketEnabled({ KOVO_V10_LEAD_MARKET: '1' }), true)
-  assert.equal(isV10LeadMarketEnabled({ KOVO_V10_LEAD_MARKET: 'true' }), true)
-  for (const optOut of ['0', 'false', 'off']) assert.equal(isV10LeadMarketEnabled({ KOVO_V10_LEAD_MARKET: optOut }), false, `explicit opt-out ${optOut}`)
-
   let nowMs = 1_000_000
   const hybrid = new SpendController({
     budgetUsd: 20,

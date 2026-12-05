@@ -380,7 +380,6 @@ test('4: Loopback E2E — vulnerable x-team-id twin confirms >= 1 via tenancy_ca
   const vulnTransport = makeLoopbackTransport()
 
   const vulnSweep = await executeMatrixSweep({
-    enabled: true,
     allowedOrigins: [vuln.origin],
     routes: vulnFx.routes,
     principals: PRINCIPALS,
@@ -422,7 +421,6 @@ test('4: Loopback E2E — vulnerable x-team-id twin confirms >= 1 via tenancy_ca
   const clean403Transport = makeLoopbackTransport()
 
   const clean403Sweep = await executeMatrixSweep({
-    enabled: true,
     allowedOrigins: [clean403.origin],
     routes: clean403Fx.routes,
     principals: PRINCIPALS,
@@ -452,7 +450,6 @@ test('4: Loopback E2E — vulnerable x-team-id twin confirms >= 1 via tenancy_ca
   const cleanIgnoreTransport = makeLoopbackTransport()
 
   const cleanIgnoreSweep = await executeMatrixSweep({
-    enabled: true,
     allowedOrigins: [cleanIgnore.origin],
     routes: cleanIgnoreFx.routes,
     principals: PRINCIPALS,

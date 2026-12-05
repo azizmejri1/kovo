@@ -354,6 +354,7 @@ describe('Next.js Server Action live response capture', () => {
       }
       const drafts: CompiledReplayDraft[] = []
       let seq = 0
+      let owner: string | undefined
       const startedAt = 1_700_000_000_000
       await runOption7V9Engine({
         runId: `run_ca_w3b_${randomUUID().slice(0, 8)}`, allowedOrigins: [ORIGIN], routes: [route], principals,
@@ -367,6 +368,9 @@ describe('Next.js Server Action live response capture', () => {
         verifier: async ({ draft }) => { drafts.push(draft); return { verified: false, reason: 'hermetic capture only' } },
         turnDriver: pinToWaveAsset(async req => { // full-duplex hunters (Lead Market default) never replay the investigator script
           if (req.messages.some(m => m.role === 'user' && m.content.startsWith('Wave-2 deep-dive continuation'))) return [{ tool: 'complete', summary: 'w2' }]
+          // The anon-control -> member-terminal -> verify_chain script belongs to ONE branch: Lead Market hunters and
+          // Frontier tail-drained branches would otherwise replay it concurrently and interleave their wire traffic.
+          if ((owner ??= req.branchId) !== req.branchId) return [{ tool: 'complete', summary: 'scripted branch only' }]
           return actionsByTurn[req.turn] ?? [{ tool: 'complete', summary: 'done' }]
         }),
       })

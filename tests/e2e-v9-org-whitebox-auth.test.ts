@@ -11,13 +11,13 @@
  *   - 15 mounted `<org>/<repo>` GitHub repos; `aaa-big-monorepo` carries 450 route files, 2 repos are code-only (zero
  *     route patterns) and `zzz-learning-portal` (alphabetically LAST) holds the auth app's routes.
  *   - `user-a` / `user-b` cookie personas allowlisted ONLY on `auth`; a $25 budget at the default worker concurrency.
- *   - A deterministic Responses-API mock model answers the white-box planner (one fenced/prose chunk, one malformed
- *     chunk that needs its single repair turn) and scripts ONE investigator turn that probes `auth` as user-a/user-b,
- *     `api` as anon, plus one off-allowlist persona send and one caller `Cookie:` send.
+ *   - A deterministic Responses-API mock model answers the static auditor, has the authz/tenancy Lead Market hunter
+ *     submit one traced white-box lead, and scripts ONE investigator turn that probes `auth` as user-a/user-b, `api` as
+ *     anon, plus one off-allowlist persona send and one caller `Cookie:` send.
  *
  * Run invariants: (1) Phase-0 runs before v9 on white-box + authenticated scans, crawls the persona origin first,
  * tears tarpit probes down at `KOVO_PHASE0_REQUEST_TIMEOUT_MS` and quarantines the edge-401 wall without stalling,
- * (2) 15/15 multi-repo fair-share packing + per-repo service keys + fenced/malformed chunk recovery, (3) persona
+ * (2) 15/15 multi-repo static matrix + $0-LLM hunters_stream pre-pass + hunter lead hand-off to investigators, (3) persona
  * `originAllowlist` + header-ownership rejections stay local (zero broker allowlist denial loops, Wave 2 not starved),
  * (4) Workflow labels/phase + durable transcript, (5) workload-scaled wall clock (> 10m) and worker concurrency (> 6)
  * with zero `working_board_member_idle` on completion.
@@ -280,7 +280,7 @@ function put(root: string, rel: string, content: string): void {
 }
 
 function expressRoutes(prefix: string, name: string, extraActions = 0): string {
-  // `extraActions` sub-resource handlers make each file ~1 KB so the packed org source spans several wb_plan chunks.
+  // `extraActions` sub-resource handlers make each file ~1 KB so the org source has realistic (multi-chunk) volume.
   const extra = Array.from({ length: extraActions }, (_, i) =>
     `router.get('/api/${prefix}/${name}/:id/action${i}', requireAuth, async (req, res) => res.json({ id: req.params.id, action: ${i}, at: Date.now() }))`)
   return [
@@ -374,7 +374,7 @@ function buildOrgRepos(reposDir: string, origins: { auth: string; api: string })
 // ---------------------------------------------------------------------------------------------
 
 interface MockTurn { reasoning: string; text: string; calls: Array<{ name: string; arguments: Json }> }
-interface MockRequest { kind: 'wb_plan' | 'world_seeder' | 'investigator' | 'other'; key: string; step: number; system: string; input: string }
+interface MockRequest { kind: 'wb_plan' | 'static_auditor' | 'world_seeder' | 'hunter' | 'investigator' | 'other'; key: string; step: number; system: string; input: string }
 interface MockModel { baseUrl: string; requests: MockRequest[]; close(): Promise<void> }
 
 function textOf(value: unknown): string {
@@ -403,9 +403,15 @@ async function startMockModel(script: (req: MockRequest) => MockTurn): Promise<M
       const system = systemPromptOf(body)
       const input = textOf(body.input)
       const key = String(body.prompt_cache_key ?? '') || system
-      // One-shot planner turns (including the JSON repair turn) belong to the `asset_whitebox_planner` session.
-      // The unconditional Stage 0.5 Flash world seeder also offers http_send; keep its session apart from investigators.
-      const kind: MockRequest['kind'] = tools.includes(PLANNER_TOOL) || key.includes(':asset_whitebox_plan') ? 'wb_plan' : system.includes('Stage 0.5 World Seeder') ? 'world_seeder' : tools.includes('"http_send"') ? 'investigator' : 'other'
+      // One-shot inline planner turns (`asset_whitebox_planner`) must never occur: through the real Execution the white-box
+      // pre-pass is the $0-LLM `hunters_stream`. The one-shot static auditor (`asset_hunter_static_auditor`), the Stage 0.5
+      // world seeder and the full-duplex multi-lens hunters (`asset_hunter_*`, offered http_send) are kept apart from the
+      // focused-lead investigators (provider cache keys are truncated, so sessions are told apart by key prefix).
+      const kind: MockRequest['kind'] = tools.includes(PLANNER_TOOL) || key.includes(':asset_whitebox_plan') ? 'wb_plan'
+        : key.includes(':v9:asset_hunter_static') ? 'static_auditor'
+        : system.includes('Stage 0.5 World Seeder') ? 'world_seeder'
+        : key.includes(':v9:asset_hunter_') ? 'hunter'
+        : tools.includes('"http_send"') ? 'investigator' : 'other'
       const step = steps.get(key) ?? 0
       steps.set(key, step + 1)
       const mreq: MockRequest = { kind, key, step, system, input }
@@ -490,8 +496,6 @@ test('org-scale white-box + authenticated multi-origin v9 run: Phase-0 first, fa
   const restoreEnv = applyEnv({
     KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_V9_ENGINE: undefined, // default-ON
-    // Pins the classic flow: the inline multi-repo wb_plan planner only runs with the Lead Market OFF (v11 hunters mode is $0-LLM).
-    KOVO_V10_LEAD_MARKET: '0',
     KOVO_V9_HTTP_TIMEOUT_MS: '1000', KOVO_V9_MAX_CONSECUTIVE_TIMEOUTS: '2',
     // Phase-0 dead-host detection pays 3 sequential probe timeouts on the tarpit; 1s keeps it ~3s instead of 24s. (1s is
     // also the broker's per-request floor: a lower value is silently raised to 1s on the wire.)
@@ -505,35 +509,25 @@ test('org-scale white-box + authenticated multi-origin v9 run: Phase-0 first, fa
   const org = await startOrg(new Map([[tokenA, 'user-a'], [tokenB, 'user-b']]))
   const { auth, api, tarpit, edge } = org
 
-  let investigatorScripted = false
-  // wb_plan chunk faults (Cycle 3 chunk-4 class): the FIRST planner chunk request answers with markdown-fenced,
-  // prose-wrapped JSON text (no tool call) and the SECOND with malformed non-JSON prose. The repair turn is recognised by
-  // carrying that malformed reply back (provider cache keys are truncated, so chunks are told apart by arrival order).
-  const MALFORMED_MARKER = 'wb-malformed-7c1e'
-  const wbFaults: Array<'fenced' | 'malformed'> = []
-  let wbRepairTurns = 0
-  const wbHypothesis = {
-    title: 'Submission cross-user read', priority: 90, invariant: 'tenant_isolation', routes: ['GET /api/submissions/:id'],
-    steps: [`1. as user-a call GET ${auth}/api/submissions/1`, `2. as user-b call GET ${auth}/api/submissions/1 and compare owner`],
-    sourceFiles: [`${ORG}/zzz-learning-portal/app/api/submissions/[id]/route.ts:7`],
+  let investigatorScripted = false, leadSubmitted = false
+  // White-box lead hand-off through the Lead Market: the authz/tenancy hunter traces the learning portal's submission
+  // handler (the alphabetically LAST of 15 repos) and submits it as an ExecutableLead bound to the live operation; the
+  // host turns it into a focused lead investigator (`asset_lead_*`). Every other hunter lens settles without leads.
+  const submissionLead = {
+    operationKey: 'GET /api/submissions/:id', origin: auth, vulnClass: 'bola', targetOracle: 'authz', requiredPersonas: ['user-a', 'user-b'],
+    handlerFileLine: `${ORG}/zzz-learning-portal/app/api/submissions/[id]/route.ts:7`, missingCheck: 'owner check', confidence: 0.9,
+    summary: 'Submission cross-user read: the learning portal loads submissions by id without an owner check.',
   }
   const mock = await startMockModel(req => {
-    if (req.kind === 'wb_plan') {
-      const isRepair = req.input.includes(MALFORMED_MARKER)
-      if (isRepair) wbRepairTurns += 1
-      const fault = isRepair || wbFaults.length >= 2 ? undefined : wbFaults.length === 0 ? 'fenced' : 'malformed'
-      if (fault) wbFaults.push(fault)
-      if (fault === 'fenced') {
-        return { reasoning: 'Chunk reviewed.', text: `Here are the hypotheses for this chunk:\n\`\`\`json\n${JSON.stringify({ hypotheses: [wbHypothesis] }, null, 2)}\n\`\`\`\nLet me know if you need more [details].`, calls: [] }
+    // The inline wb_plan planner is unreachable through Execution (hunters_stream pre-pass); asserted to stay at 0 calls.
+    if (req.kind === 'wb_plan') return { reasoning: 'Unexpected planner turn.', text: '{"hypotheses":[]}', calls: [] }
+    if (req.kind === 'static_auditor') return { reasoning: 'No route or guard anomaly in this shard.', text: '{"anomalies":[]}', calls: [] }
+    if (req.kind === 'hunter') {
+      if (!leadSubmitted && req.key.includes(':v9:asset_hunter_authz')) {
+        leadSubmitted = true
+        return { reasoning: 'The portal submission handler reads by id without an owner check.', text: 'Submitting the traced lead.', calls: [{ name: 'submit_specialist_leads', arguments: { leads: [submissionLead] } }] }
       }
-      if (fault === 'malformed') {
-        return { reasoning: 'Chunk reviewed.', text: `Hypotheses (${MALFORMED_MARKER}): title Submission cross-user read, route GET /api/submissions/:id (owner check missing`, calls: [] }
-      }
-      return {
-        reasoning: 'Packed multi-repo source: the learning portal loads submissions by id without an owner check.',
-        text: 'Submitting white-box hypotheses.',
-        calls: [{ name: PLANNER_TOOL, arguments: { hypotheses: [wbHypothesis] } }],
-      }
+      return { reasoning: 'Lens exhausted on this fixture.', text: 'No further leads.', calls: [{ name: 'complete', arguments: { summary: 'hunter lens settled' } }] }
     }
     if (req.kind === 'investigator' && req.step === 0 && !investigatorScripted) {
       investigatorScripted = true
@@ -646,7 +640,7 @@ test('org-scale white-box + authenticated multi-origin v9 run: Phase-0 first, fa
   const kinds = events.map(e => e.kind)
   const byKind = (kind: string) => events.filter(e => e.kind === kind)
   const evTime = (kind: string): number => (storage!.client.prepare('SELECT MIN(created_at) AS t FROM events WHERE run_id = ? AND kind = ?').get(runId, kind) as { t: number | null }).t ?? NaN
-  t.diagnostic(`run ${finalRun.status} in ${runMs}ms; model requests=${mock.requests.length} (${['wb_plan', 'world_seeder', 'investigator', 'other'].map(k => `${k}=${mock.requests.filter(r => r.kind === k).length}`).join(' ')}); phase0=${evTime('phase0.completed') - runStart}ms`)
+  t.diagnostic(`run ${finalRun.status} in ${runMs}ms; model requests=${mock.requests.length} (${['wb_plan', 'static_auditor', 'world_seeder', 'hunter', 'investigator', 'other'].map(k => `${k}=${mock.requests.filter(r => r.kind === k).length}`).join(' ')}); phase0=${evTime('phase0.completed') - runStart}ms`)
   assert.equal(finalRun.status, 'complete', `run must complete, got ${finalRun.status}`)
   const completed = byKind('v9.option7.completed')[0]
   assert.ok(completed, `v9 Option 7 must run (default ON); events=${[...new Set(kinds)].join(',')}`)
@@ -695,40 +689,30 @@ test('org-scale white-box + authenticated multi-origin v9 run: Phase-0 first, fa
   assert.ok(!org.hits.edge.some(h => h.cookie || h.user !== null), 'persona credentials never reach the edge-wall host')
   assert.ok(!byKind('host.quarantined').some(e => String(e.detail.origin ?? '').startsWith(edge) && /dead_host|timeout/i.test(e.message)), 'an edge auth wall is never misdiagnosed as a dead host')
 
-  // (2) Multi-repo white-box: the alphabetically LAST repo is packed despite 450 files in repo #1; per-repo service keys.
+  // (2) Multi-repo white-box through the Lead Market: Execution's white-box pre-pass is the $0-LLM `hunters_stream` (no
+  // inline wb_plan planner model call, so chunk packing / repair-turn assertions are not reachable here); the static
+  // matrix still indexes all 15 repos, the multi-lens hunters see the alphabetically LAST repo despite 450 files in repo
+  // #1, and the hunter's traced lead reaches a focused investigator.
   assert.equal(completed.detail.repoDirResolved, true, 'v9 must resolve the multi-repo workspace')
-  const wbRequests = mock.requests.filter(r => r.kind === 'wb_plan')
-  assert.ok(wbRequests.length >= 1, 'the white-box planner must call the model')
-  const wbPrompts = wbRequests.map(r => r.input).join('\n')
+  assert.equal(mock.requests.filter(r => r.kind === 'wb_plan').length, 0, 'the hunters_stream white-box pre-pass never calls the inline planner model')
   const wbEvent = byKind('v9.option7.wb_plan')[0]
   assert.ok(wbEvent, 'v9.option7.wb_plan telemetry event')
-  const packed = ((wbEvent.detail.chunkResults ?? []) as Array<{ files?: string[] }>).flatMap(c => c.files ?? [])
-  const packedPerRepo = new Map<string, number>(REPOS.map(repo => [repo, packed.filter(f => f.startsWith(`${ORG}/${repo}/`)).length]))
-  t.diagnostic(`wb_plan packed ${packed.length} file(s): ${[...packedPerRepo].map(([r, n]) => `${r}=${n}`).join(' ')}`)
-  assert.ok(wbPrompts.includes(`${ORG}/zzz-learning-portal/app/api/submissions`), 'wb_plan must pack source from repo #4 (zzz-learning-portal)')
-  assert.ok(packedPerRepo.get('zzz-learning-portal')! >= 2, 'packing must not starve the alphabetically last repo')
-  for (const [repo, n] of packedPerRepo) assert.ok(n >= 1, `15/15: repo ${repo} must get >= 1 packed file (code-only repos included)`)
-  for (const repo of CODE_ONLY_REPOS) assert.ok(packed.includes(`${ORG}/${repo}/src/index.ts`), `code-only repo ${repo} packs its entry file`)
-  assert.equal(Number(wbEvent.detail.reposDetected ?? REPOS.length), REPOS.length, '15 repos detected')
-  // Fenced / noisy / malformed chunk resilience: the org source spans several chunks, one answered with fenced prose-wrapped
-  // JSON and one with malformed prose; both recover (the malformed one via exactly ONE repair turn), zero parse failures.
-  const chunkResults = (wbEvent.detail.chunkResults ?? []) as Array<{ chunkIndex: number; status: string; repairAttempted?: boolean; hypothesesCount?: number; error?: string }>
-  t.diagnostic(`wb_plan chunks: ${chunkResults.map(c => `#${c.chunkIndex}=${c.status}${c.repairAttempted ? '+repair' : ''}(${c.hypothesesCount ?? 0})`).join(' ')}; faults=${wbFaults.join(',')} repairTurns=${wbRepairTurns}`)
-  assert.ok(chunkResults.length >= 2, `org source must span >= 2 wb_plan chunks, got ${chunkResults.length}`)
-  assert.deepEqual(wbFaults, ['fenced', 'malformed'], 'both chunk faults were injected')
-  for (const c of chunkResults) assert.equal(c.status, 'ok', `chunk ${c.chunkIndex} must recover cleanly: ${c.status} ${c.error ?? ''}`)
-  for (const c of chunkResults) assert.ok((c.hypothesesCount ?? 0) >= 1, `chunk ${c.chunkIndex} yields its hypothesis`)
-  assert.equal(chunkResults.filter(c => c.repairAttempted).length, 1, 'exactly the malformed chunk pays ONE repair turn; the fenced chunk parses without repair')
-  assert.equal(wbRepairTurns, 1, 'exactly one repair turn (for the malformed chunk), never a loop')
-  assert.equal(wbRequests.length, chunkResults.length + 1, 'one model call per chunk plus the single repair turn')
-  assert.equal(Number(wbEvent.detail.parseFailures ?? 0), 0, 'zero wb_plan parse failures')
-  // Signal-first round-robin: every repo's route files are dealt before repo #1's surplus fills the remaining budget.
-  for (const route of ['app/api/me/route.ts', 'app/api/submissions/[id]/route.ts']) {
-    assert.ok(packed.includes(`${ORG}/zzz-learning-portal/${route}`), `repo #4 route file ${route} must be packed despite 450 files in repo #1`)
-  }
-  for (const [repo, n] of packedPerRepo) if (n > 0) assert.ok(wbPrompts.includes(`service:${repo}`), `packed repo ${repo} keeps its own service key`)
-  assert.ok(!wbPrompts.includes(`service:${ORG}`), 'service keys must never collapse into service:<org>')
-  assert.ok(Number(completed.detail.codeAuditHypotheses) >= 1, 'the planned white-box hypothesis reaches the engine')
+  assert.equal(wbEvent.detail.auditMode, 'hunters_stream', 'Execution runs the $0-LLM hunters_stream white-box pre-pass')
+  const matrixEvent = byKind('v9.option7.wb_static_matrix')[0]
+  assert.ok(matrixEvent, 'v9.option7.wb_static_matrix telemetry event')
+  t.diagnostic(`wb_static_matrix: repos ${String(matrixEvent.detail.reposIndexed)}/${String(matrixEvent.detail.reposDetected)} indexed, ${String(matrixEvent.detail.appsTotal)} app unit(s), ${String(matrixEvent.detail.staticRoutes)} static route(s)`)
+  assert.equal(Number(matrixEvent.detail.reposDetected), REPOS.length, '15 repos detected')
+  assert.equal(Number(matrixEvent.detail.appsTotal), REPOS.length, '15/15: every repo (code-only repos included) becomes an app unit')
+  const staticAuditor = mock.requests.filter(r => r.kind === 'static_auditor')
+  assert.ok(staticAuditor.length >= 1, 'the parallel static auditor runs on a white-box scan')
+  const hunters = mock.requests.filter(r => r.kind === 'hunter')
+  t.diagnostic(`hunter turns=${hunters.length}; static auditor turns=${staticAuditor.length}; hunters=${JSON.stringify(completed.detail.hunters ?? {})}`)
+  assert.ok(hunters.length >= 1, 'the multi-lens hunters call the model')
+  for (const h of hunters) assert.ok(h.input.includes(`${ORG}/zzz-learning-portal/`), 'every hunter brief must cover repo #4 (zzz-learning-portal) despite 450 files in repo #1')
+  assert.ok(leadSubmitted, 'the authz/tenancy hunter submitted its traced lead')
+  assert.ok(Number((completed.detail.hunters as Json | undefined)?.leadsEmitted ?? 0) >= 1, 'the hunter lead is accepted by the Lead Market')
+  assert.ok(Number(completed.detail.codeAuditHypotheses) >= 1, 'the white-box lead reaches the engine')
+  assert.ok(mock.requests.some(r => r.kind === 'investigator' && r.input.includes('/api/submissions/:id')), 'the submission lead is handed to a focused investigator')
 
   // (3) Persona originAllowlist reaches the system prompt; policy violations are local, actionable, and never loop.
   const investigator = mock.requests.filter(r => r.kind === 'investigator')

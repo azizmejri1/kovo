@@ -10,8 +10,8 @@
  *   3. Full `runV10MatrixSweepNoLlm` runs with `profiles: []` (no LLM configured!), persists
  *      confirmed findings with valid `ReplaySpec` + `AgentScriptProofRecord` passing
  *      `storage.assertConfirmationEvidence(...)`, and records `0` findings on the clean twin.
- *   4. Sole `--no-llm` path: the legacy deterministic floor lane is retired, so `KOVO_V10_MATRIX_SWEEP=0|false|off`
- *      never turns `--no-llm` into a no-op; `runV10MatrixNoLlmCutover` still sweeps and confirms under an opt-out.
+ *   4. Sole `--no-llm` path: the legacy deterministic floor lane is retired and the matrix sweep is an unconditional
+ *      stage, so `runV10MatrixNoLlmCutover` always sweeps and confirms.
  *   5. Agentic `runOption7V9Engine` confirms deterministic matrix anomalies directly, removes them
  *      from `remainingLeads`, exposes the extended `toolCounts` keys, and emits aggregate
  *      `matrixSweep` / `leadMarket` / `spendController` counts on `v9.option7.completed`.
@@ -36,7 +36,6 @@ import { setupApprovedRun } from './v4-tier-helpers.ts'
 import {
   confirmMatrixSweepAnomalies,
   executeMatrixSweep,
-  KOVO_V10_MATRIX_SWEEP_ENV,
   maybeRunV9Option7Engine,
   PersonaObjectLedger,
   runOption7V9Engine,
@@ -257,7 +256,7 @@ test('confirmMatrixSweepAnomalies: confirms cross-tenant read, write, and intra-
   const vulnFx = makeFixtures(vulnSrv.origin)
   const vulnTransport = makeLoopbackTransport()
   const vulnSweep = await executeMatrixSweep({
-    enabled: true, allowedOrigins: [vulnSrv.origin], routes: vulnFx.routes, principals: PRINCIPALS,
+    allowedOrigins: [vulnSrv.origin], routes: vulnFx.routes, principals: PRINCIPALS,
     transport: vulnTransport, wireCatalog: vulnFx.catalog, personaLedger: vulnFx.ledger, obligations: vulnFx.obligations,
   })
   const vulnConfirm = await confirmMatrixSweepAnomalies({
@@ -284,7 +283,7 @@ test('confirmMatrixSweepAnomalies: confirms cross-tenant read, write, and intra-
   const cleanFx = makeFixtures(cleanSrv.origin)
   const cleanTransport = makeLoopbackTransport()
   const cleanSweep = await executeMatrixSweep({
-    enabled: true, allowedOrigins: [cleanSrv.origin], routes: cleanFx.routes, principals: PRINCIPALS,
+    allowedOrigins: [cleanSrv.origin], routes: cleanFx.routes, principals: PRINCIPALS,
     transport: cleanTransport, wireCatalog: cleanFx.catalog, personaLedger: cleanFx.ledger, obligations: cleanFx.obligations,
   })
   const cleanConfirm = await confirmMatrixSweepAnomalies({
@@ -296,7 +295,7 @@ test('confirmMatrixSweepAnomalies: confirms cross-tenant read, write, and intra-
   assert.equal(cleanConfirm.confirmed.length, 0, `clean twin must yield 0 confirmed findings, got ${JSON.stringify(cleanConfirm.confirmed.map(c => c.title))}`)
 })
 
-test('runV10MatrixSweepNoLlm: persists kernel-confirmed findings into SQLite Store at $0 LLM (profiles=[]) and 0 FPs on clean twin; KOVO_V10_MATRIX_SWEEP=0 never disables --no-llm', async t => {
+test('runV10MatrixSweepNoLlm: persists kernel-confirmed findings into SQLite Store at $0 LLM (profiles=[]) and 0 FPs on clean twin via both no-LLM entry points', async t => {
   const prevLab = process.env.KOVO_ALLOW_LOCAL_LAB
   process.env.KOVO_ALLOW_LOCAL_LAB = '1'
   t.after(() => {
@@ -304,9 +303,9 @@ test('runV10MatrixSweepNoLlm: persists kernel-confirmed findings into SQLite Sto
     else process.env.KOVO_ALLOW_LOCAL_LAB = prevLab
   })
 
-  // `cutover-opt-out` drives the production `--no-llm` entry point with the flag explicitly off: the matrix sweep is
-  // the sole `--no-llm` path, so the opt-out must NOT turn the run into a silent no-op.
-  for (const [mode, entry] of [['vulnerable', 'runner'], ['clean', 'runner'], ['vulnerable', 'cutover-opt-out']] as const) {
+  // `cutover` drives the production `--no-llm` entry point: the matrix sweep is the sole (unconditional) `--no-llm`
+  // path, so the cutover must never turn the run into a silent no-op.
+  for (const [mode, entry] of [['vulnerable', 'runner'], ['clean', 'runner'], ['vulnerable', 'cutover']] as const) {
     const srv = await startMultiMechanismTwin(t, mode)
     const dir = mkdtempSync(join(tmpdir(), `kovo-mxs-nollm-${mode}-${entry}-`))
     t.after(() => { rmSync(dir, { recursive: true, force: true }) })
@@ -352,12 +351,7 @@ test('runV10MatrixSweepNoLlm: persists kernel-confirmed findings into SQLite Sto
       const summary = await runV10MatrixSweepNoLlm(host, approved, {})
       confirmedPersisted = summary.confirmedPersisted
     } else {
-      const prevFlag = process.env[KOVO_V10_MATRIX_SWEEP_ENV]
-      process.env[KOVO_V10_MATRIX_SWEEP_ENV] = '0'
-      try { await runV10MatrixNoLlmCutover(host, approved) } finally {
-        if (prevFlag === undefined) delete process.env[KOVO_V10_MATRIX_SWEEP_ENV]
-        else process.env[KOVO_V10_MATRIX_SWEEP_ENV] = prevFlag
-      }
+      await runV10MatrixNoLlmCutover(host, approved)
       confirmedPersisted = storage.queryFindings(approved.id).filter(f => f.status === 'confirmed').length
     }
 
@@ -387,9 +381,7 @@ test('agentic runOption7V9Engine confirms deterministic matrix proofs directly, 
   const srv = await startMultiMechanismTwin(t, 'vulnerable')
   const fx = makeFixtures(srv.origin)
   const events: Array<{ kind: string; detail?: Record<string, unknown> }> = []
-  const prev = process.env[KOVO_V10_MATRIX_SWEEP_ENV]
-  process.env[KOVO_V10_MATRIX_SWEEP_ENV] = '1'
-  try {
+  {
     const res = await runOption7V9Engine({
       runId: 'run_v10_agentic_mxs_confirm',
       routes: fx.routes,
@@ -436,9 +428,6 @@ test('agentic runOption7V9Engine confirms deterministic matrix proofs directly, 
     assert.ok(completed?.detail?.matrixSweep, 'v9.option7.completed must include matrixSweep aggregate counts')
     assert.ok(completed?.detail?.leadMarket, 'v9.option7.completed must include leadMarket aggregate counts')
     assert.ok(completed?.detail?.spendController, 'v9.option7.completed must include spendController aggregate counts')
-  } finally {
-    if (prev === undefined) delete process.env[KOVO_V10_MATRIX_SWEEP_ENV]
-    else process.env[KOVO_V10_MATRIX_SWEEP_ENV] = prev
   }
 })
 

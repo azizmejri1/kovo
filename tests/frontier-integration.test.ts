@@ -117,7 +117,7 @@ test('seam parity: --no-llm and agentic share the same slot planner + slot-front
   const ledger = new PersonaObjectLedger({ principals: PRINCIPALS }), catalog = new WireTemplateCatalog()
   const enriched = enrichMatrixSweepRoutes({ baseRoutes: routes, primaryOrigin: ORIGIN, obligations: [], policyLeads: [], sdlOperations: [] })
   await seedAuthenticatedBaselines({ transport, routes: enriched, principals: PRINCIPALS, allowedOrigins: [ORIGIN], wireCatalog: catalog, personaLedger: ledger, sdlOperations: [] })
-  const noLlmSweep = await executeMatrixSweep({ enabled: true, allowedOrigins: [ORIGIN], routes: enriched, principals: PRINCIPALS, transport, wireCatalog: catalog, personaLedger: ledger, obligations: [], policyLeads: [], sdlOperations: [], repoDir: undefined })
+  const noLlmSweep = await executeMatrixSweep({ allowedOrigins: [ORIGIN], routes: enriched, principals: PRINCIPALS, transport, wireCatalog: catalog, personaLedger: ledger, obligations: [], policyLeads: [], sdlOperations: [], repoDir: undefined })
   const noLlmTel = formatMatrixSweepSummary(noLlmSweep, ORIGIN).fact.data
 
   assert.ok((agenticRun.result.slotsTotal ?? 0) > 0, 'the surface plans matrix slots')

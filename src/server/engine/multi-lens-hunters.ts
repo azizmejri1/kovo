@@ -66,15 +66,6 @@ export interface HunterLensConfig {
 /** Source tools a hunter may call (intersected with what the run actually offers). */
 export const HUNTER_SOURCE_TOOL_NAMES: readonly string[] = ['read_source', 'grep_source', 'repo_bash', 'code_graph']
 /**
- * Full-duplex hunters (C3-P1 S5) are unconditional: hunters get the run's live executor and may probe + verify while the
- * code is hot, concurrently with the investigator drain (the pipeline flag is retired; zero env read). Kept only so the
- * coordinator compiles until it drops the check.
- * @deprecated always `true`; delete the call site.
- */
-export function isFullDuplexHuntersEnabled(): boolean {
-  return true
-}
-/**
  * Full-duplex live wire / verification tools a hunter may call alongside source tools (intersected with what the run's
  * live executor offers), so a hunter that traces a high-confidence handler can probe + verify it while the code is hot.
  */

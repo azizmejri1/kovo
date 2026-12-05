@@ -1,29 +1,23 @@
 /**
- * Class-level contract for the 4 remaining certified default-ON feature flags (v10: `KOVO_V10_LEAD_MARKET`, `KOVO_V10_MATRIX_SWEEP`,
- * `KOVO_V9_BROWSER_DISCOVERY`; v11: `KOVO_V11_CONTROL_CHOREOGRAPHY`; policy leads and the World Builder are unconditional):
- * every reader shares ONE parser, so unset/empty/any value is ON and only an explicit `0|false|off|no`
+ * Class-level contract for the remaining certified default-ON feature flags (`KOVO_V9_BROWSER_DISCOVERY`; policy leads,
+ * the Lead Market, matrix sweep, World Builder and control choreography are unconditional pipeline stages with no env
+ * read): every reader shares ONE parser, so unset/empty/any value is ON and only an explicit `0|false|off|no`
  * (case/whitespace-insensitive) opts out for A/B arms and rollback.
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { isV10MatrixSweepEnabled, KOVO_V10_MATRIX_SWEEP_ENV } from '../src/server/engine/matrix-sweep.ts'
 import { isBrowserDiscoveryEnabled, V9_BROWSER_DISCOVERY_ENV } from '../src/server/engine/repo-bash.ts'
 import { DEFAULT_ON_FLAG_OPT_OUT_VALUES, isDefaultOnFlagEnabled } from '../src/server/core/fx/runtime-env.ts'
-import { isV10LeadMarketEnabled, KOVO_V10_LEAD_MARKET_ENV } from '../src/server/engine/spend-controller.ts'
-import { isV11ControlChoreographyEnabled, KOVO_V11_CONTROL_CHOREOGRAPHY_ENV } from '../src/server/verify/inline/verify-auto-choreograph.ts'
 
 type Env = Readonly<Record<string, string | undefined>>
 const FLAGS: ReadonlyArray<{ readonly name: string; readonly read: (env: Env) => boolean }> = [
-  { name: KOVO_V10_LEAD_MARKET_ENV, read: isV10LeadMarketEnabled },
-  { name: KOVO_V10_MATRIX_SWEEP_ENV, read: isV10MatrixSweepEnabled },
   { name: V9_BROWSER_DISCOVERY_ENV, read: isBrowserDiscoveryEnabled },
-  { name: KOVO_V11_CONTROL_CHOREOGRAPHY_ENV, read: isV11ControlChoreographyEnabled },
 ]
 const ON_VALUES = [undefined, '', '  ', '1', 'true', 'TRUE', 'on', 'yes', 'enabled']
 const OFF_VALUES = ['0', 'false', 'off', 'no', ' 0 ', 'FALSE', 'Off', ' No']
 
-test('the 4 default-ON flag env names are the documented ones', () => {
-  assert.deepEqual(FLAGS.map(f => f.name), ['KOVO_V10_LEAD_MARKET', 'KOVO_V10_MATRIX_SWEEP', 'KOVO_V9_BROWSER_DISCOVERY', 'KOVO_V11_CONTROL_CHOREOGRAPHY'])
+test('the remaining default-ON flag env names are the documented ones', () => {
+  assert.deepEqual(FLAGS.map(f => f.name), ['KOVO_V9_BROWSER_DISCOVERY'])
   assert.deepEqual([...DEFAULT_ON_FLAG_OPT_OUT_VALUES].sort(), ['0', 'false', 'no', 'off'])
 })
 
@@ -42,7 +36,7 @@ test('every default-ON flag honours the explicit opt-out 0|false|off|no (case/wh
   }
 })
 
-test('all 4 readers agree with the shared parser on every value (one authoritative path)', () => {
+test('all default-ON readers agree with the shared parser on every value (one authoritative path)', () => {
   for (const v of [...ON_VALUES, ...OFF_VALUES]) {
     for (const { name, read } of FLAGS) assert.equal(read({ [name]: v }), isDefaultOnFlagEnabled(v), `${name}=${JSON.stringify(v)}`)
   }

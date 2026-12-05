@@ -8,7 +8,7 @@
  *   S4  direct-oracle `verify_chain` cap: semantic rejects never brick an operation (any new exchange / canary mint
  *       between retries clears them); structural rejects keep their evidence-shape cap.
  *   S5  `verify_claim` / `run_experiment` are verdict tools (tool mix + Turn-10 nudge accounting); full-duplex hunters get
- *       live tools through `executeLeadMarketSweep` (unconditional; no engine dep needed); hunter budget share 0.25; hunter assets carry default authz invariants.
+ *       live tools through `executeLeadMarketSweep` (unconditional); hunter budget share 0.25; hunter assets carry default authz invariants.
  */
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'

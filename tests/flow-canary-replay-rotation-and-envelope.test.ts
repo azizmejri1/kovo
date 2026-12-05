@@ -21,7 +21,7 @@ import {
   createdObjectId, experimentActorFacts, planForReplayPass, rebindObjectId,
 } from '../src/server/verify/adjudicator/experiment-replay-pass.ts'
 import {
-  adjudicateTranscript, executeExperimentPlan, KOVO_V11_CONTROL_CHOREOGRAPHY_ENV,
+  adjudicateTranscript, executeExperimentPlan,
   type ExperimentArm, type ExperimentBrokerTransport, type ExperimentPlan, type V11FlowCanaryClaim,
 } from '../src/server/verify/adjudicator/transcript-adjudicator.ts'
 import { parseJsonSafe } from '../src/server/verify/adjudicator/v11-claim-adjudicator.ts'
@@ -297,21 +297,10 @@ test('S2 verify_claim routes through the shared host choreography seam: broker-d
     { exchangeId: 'ex_probe', origin: ORIGIN, method: 'GET', pathAndQuery: '/api/trpc/organisation.member.invite.find?input=%7B%22json%22%3A%7B%22orgId%22%3A%22org-a%22%7D%7D', persona: 'org_a_member', requestHeaders: { accept: 'application/json' }, status: 200, responseBody: JSON.stringify({ result: { data: { json: [{ id: 'inv_1', email: 'alice@org-a.test' }] } } }), timestampMs: 1 },
   ] as unknown as RecordedRequestExchange[]
   const claim = { oracle: 'intra_tenant_rbac', probeExchangeId: 'ex_probe', targetTenant: 'org-a' } as const
-  const prev = process.env[KOVO_V11_CONTROL_CHOREOGRAPHY_ENV]
-  try {
-    process.env[KOVO_V11_CONTROL_CHOREOGRAPHY_ENV] = '0'
-    const off = await handlers.submitVerifyScript!.adjudicateClaim!(claim, recorded)
-    assert.equal(off.confirmed, false)
-    assert.equal(off.missingFact, 'privileged_control')
-    assert.equal(sends.length, 0, 'explicit opt-out: zero outbound choreography')
-    process.env[KOVO_V11_CONTROL_CHOREOGRAPHY_ENV] = '1'
-    const on = await handlers.submitVerifyScript!.adjudicateClaim!(claim, recorded)
-    assert.equal(on.confirmed, false, on.reason)
-    assert.equal(on.rejectedBy, 'missing_privileged_control', 'a denied host privileged control can never confirm the claim')
-    assert.equal(sends.length, 1, 'gate on: verify_claim choreographs the missing privileged control through the live broker')
-    assert.match(sends[0]!, /^org_a_owner GET \/api\/trpc\/organisation\.member\.invite\.find\?/)
-    assert.equal(metrics.probesSent, 1, 'choreographed sends are metered like run_experiment arms')
-  } finally {
-    if (prev === undefined) delete process.env[KOVO_V11_CONTROL_CHOREOGRAPHY_ENV]; else process.env[KOVO_V11_CONTROL_CHOREOGRAPHY_ENV] = prev
-  }
+  const on = await handlers.submitVerifyScript!.adjudicateClaim!(claim, recorded)
+  assert.equal(on.confirmed, false, on.reason)
+  assert.equal(on.rejectedBy, 'missing_privileged_control', 'a denied host privileged control can never confirm the claim')
+  assert.equal(sends.length, 1, 'verify_claim always choreographs the missing privileged control through the live broker')
+  assert.match(sends[0]!, /^org_a_owner GET \/api\/trpc\/organisation\.member\.invite\.find\?/)
+  assert.equal(metrics.probesSent, 1, 'choreographed sends are metered like run_experiment arms')
 })

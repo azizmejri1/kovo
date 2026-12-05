@@ -1,11 +1,11 @@
 /**
  * Default-ON Recall v10 `$0`-LLM replay gate (auto-run by `scripts/sim-gate.sh`).
  *
- * cf62a8cf flipped `KOVO_V10_LEAD_MARKET`, `KOVO_V10_MATRIX_SWEEP`, the (since retired, now unconditional) policy-lead
- * flag, and `KOVO_V9_BROWSER_DISCOVERY` default-ON. The pre-flip cassettes in `v9-cassette-replay.test.ts` pin
- * `KOVO_V10_LEAD_MARKET=0`; this suite guards the REAL production default instead, with all 3 remaining flags UNSET:
+ * cf62a8cf flipped the Recall v10 stages default-ON; Plan M1/M2 made policy leads, the Lead Market and the matrix sweep
+ * unconditional (no env read). This suite guards the REAL production default with the remaining Recall env flag
+ * (`KOVO_V9_BROWSER_DISCOVERY`) UNSET:
  *
- *   1. Seam defaults: every flag resolves ON from an empty env and the live browser-discovery seam is built.
+ *   1. Seam defaults: every remaining flag resolves ON from an empty env and the live browser-discovery seam is built.
  *   2. Engine flow (deterministic stub turn driver, in-process): matrix sweep -> specialist lead-market auditors
  *      -> focused-lead investigator, with confirmed-endpoint-ledger dedup and the non-recoverable reject cache.
  *   3. Execution end-to-end: every `recallProfile: 'v10-default-on'` cassette replays through the real
@@ -13,7 +13,6 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { isV10MatrixSweepEnabled } from '../../src/server/engine/matrix-sweep.ts'
 import {
   runOption7V9Engine,
   type EngineHttpRequest,
@@ -25,7 +24,6 @@ import {
 import type { GridPrincipal, GridRoute } from '../../src/server/engine/proxy-grid.ts'
 import { buildV9LiveRepoBashAndBrowserSeam, isBrowserDiscoveryEnabled } from '../../src/server/engine/repo-bash.ts'
 import { FOCUSED_LEAD_ASSET_ID_PREFIX } from '../../src/server/engine/source-call-budgets.ts'
-import { isV10LeadMarketEnabled } from '../../src/server/engine/spend-controller.ts'
 import type { VerifyChainPreflightRejectEvent, VerifyChainPreflightSink } from '../../src/server/verify/inline/live-tenancy-verifier.ts'
 import {
   applyEnv,
@@ -36,7 +34,7 @@ import {
   replayCassetteThroughExecution,
 } from './cassette-replay-harness.ts'
 
-/** Every test runs with the 3 remaining Recall v10 flags explicitly UNSET (restored afterwards). */
+/** Every test runs with the remaining Recall env flags explicitly UNSET (restored afterwards). */
 function withDefaultOnEnv<T>(fn: () => Promise<T> | T): Promise<T> {
   const restore = applyEnv(RECALL_PROFILE_ENV[DEFAULT_ON_RECALL_PROFILE])
   return Promise.resolve().then(fn).finally(restore)
@@ -62,17 +60,15 @@ function parseVerifyPreview(preview: string): Record<string, unknown> {
 const verifyOutputsOf = (entries: ReadonlyArray<{ tool: string; result: string }>): Array<Record<string, unknown>> =>
   entries.filter(e => e.tool === 'verify_chain').map(e => JSON.parse(e.result) as Record<string, unknown>)
 
-test('default-ON profile: all 3 Recall v10 flags resolve ON from an unset env, and opt-outs still work', () => withDefaultOnEnv(() => {
+test('default-ON profile: the remaining Recall env flags resolve ON from an unset env, and opt-outs still work', () => withDefaultOnEnv(() => {
   assertAllRecallFlagsUnset()
-  assert.deepEqual(Object.keys(RECALL_PROFILE_ENV[DEFAULT_ON_RECALL_PROFILE]).sort(), [...RECALL_V10_FLAGS].sort(), 'default-ON profile must pin exactly the 3 Recall v10 flags')
+  assert.deepEqual(Object.keys(RECALL_PROFILE_ENV[DEFAULT_ON_RECALL_PROFILE]).sort(), [...RECALL_V10_FLAGS].sort(), 'default-ON profile must pin exactly the remaining Recall env flags')
   assert.ok(Object.values(RECALL_PROFILE_ENV[DEFAULT_ON_RECALL_PROFILE]).every(v => v === undefined), 'default-ON profile must UNSET (not set) every flag')
 
-  assert.equal(isV10LeadMarketEnabled(), true, 'lead market must default ON')
-  assert.equal(isV10MatrixSweepEnabled(), true, 'matrix sweep must default ON')
   assert.equal(isBrowserDiscoveryEnabled(), true, 'browser discovery must default ON')
   for (const optOut of ['0', 'false', 'off', 'no']) {
     const env = Object.fromEntries(RECALL_V10_FLAGS.map(f => [f, optOut]))
-    assert.equal(isV10LeadMarketEnabled(env) || isV10MatrixSweepEnabled(env) || isBrowserDiscoveryEnabled(env), false, `'${optOut}' must opt out of every flag`)
+    assert.equal(isBrowserDiscoveryEnabled(env), false, `'${optOut}' must opt out of every flag`)
   }
 
   // The live seam `Execution` uses builds the browser-discovery launch with no explicit host override.

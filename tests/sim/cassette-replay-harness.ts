@@ -7,8 +7,9 @@
  * secret-free structured snapshot (events, findings, durable-transcript tool calls) captured BEFORE teardown.
  *
  * Profiles:
- *   - `legacy-investigator`: pre-flip cassettes recorded on the classic investigator flow (`KOVO_V10_LEAD_MARKET=0`).
- *   - `v10-default-on`: ALL Recall v10 flags UNSET — the real production default path.
+ *   - `legacy-investigator`: pre-flip cassettes (no specialist turns) replayed through the production pipeline; the
+ *     Lead Market and matrix sweep are unconditional stages, so only the shared floors (FP / confirmed) apply.
+ *   - `v10-default-on`: ALL remaining Recall env flags UNSET — the real production default path.
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
@@ -33,20 +34,16 @@ export const MAX_COMMITTED_CASSETTES = 8
 export const MAX_CASSETTE_BYTES = 100_000
 export const CASSETTES_DIR = join(dirname(fileURLToPath(import.meta.url)), 'cassettes')
 
-/** The Recall v10 flags flipped default-ON in cf62a8cf that still exist (unset => ON; `0|false|off|no` opts out); policy leads are unconditional. */
-export const RECALL_V10_FLAGS = ['KOVO_V10_LEAD_MARKET', 'KOVO_V10_MATRIX_SWEEP', 'KOVO_V9_BROWSER_DISCOVERY'] as const
+/** The Recall env flags still read at runtime (unset => ON; `0|false|off|no` opts out); policy leads, the Lead Market and matrix sweep are unconditional. */
+export const RECALL_V10_FLAGS = ['KOVO_V9_BROWSER_DISCOVERY'] as const
 
 export type RecallProfile = 'legacy-investigator' | 'v10-default-on'
 export const DEFAULT_ON_RECALL_PROFILE: RecallProfile = 'v10-default-on'
 
 /** Env overrides per profile; every Recall v10 flag is pinned explicitly (value or `undefined` = unset). */
 export const RECALL_PROFILE_ENV: Readonly<Record<RecallProfile, Readonly<Record<string, string | undefined>>>> = {
-  'legacy-investigator': {
-    KOVO_V10_LEAD_MARKET: '0', KOVO_V10_MATRIX_SWEEP: undefined, KOVO_V9_BROWSER_DISCOVERY: undefined,
-  },
-  'v10-default-on': {
-    KOVO_V10_LEAD_MARKET: undefined, KOVO_V10_MATRIX_SWEEP: undefined, KOVO_V9_BROWSER_DISCOVERY: undefined,
-  },
+  'legacy-investigator': { KOVO_V9_BROWSER_DISCOVERY: undefined },
+  'v10-default-on': { KOVO_V9_BROWSER_DISCOVERY: undefined },
 }
 
 /**

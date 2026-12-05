@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, describe, test } from 'node:test'
 import {
-  buildStaticAuditRoutes, collectStaticAuditGuardFiles, isParallelStaticAuditorEnabled, mergeStaticAuditSourceRoutes, parseStaticAuditReply, rankStaticAuditAnomalies, runParallelStaticAuditor,
-  runStaticAuditPipeline, STATIC_AUDIT_PIPELINE_EVENT, STATIC_AUDITOR_ENV, staticAuditLeadsToHypotheses, staticAuditTextOf, stripCommentsAndLongStrings,
+  buildStaticAuditRoutes, collectStaticAuditGuardFiles, mergeStaticAuditSourceRoutes, parseStaticAuditReply, rankStaticAuditAnomalies, runParallelStaticAuditor,
+  runStaticAuditPipeline, STATIC_AUDIT_PIPELINE_EVENT, staticAuditLeadsToHypotheses, staticAuditTextOf, stripCommentsAndLongStrings,
   type StaticAuditLlmRequest, type StaticAuditRoute,
 } from '../src/server/discovery/audit/parallel-static-auditor.ts'
 import { closeSharedUntrustedComputePool } from '../src/server/runtime/sandbox/untrusted-compute-pool.ts'
@@ -178,9 +178,7 @@ describe('parallel static guard-anomaly auditor', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }) }
   })
 
-  test('flag is default-OFF and adapters map leads to prioritized hypotheses', () => {
-    assert.equal(isParallelStaticAuditorEnabled({}), false)
-    assert.equal(isParallelStaticAuditorEnabled({ [STATIC_AUDITOR_ENV]: '1' }), true)
+  test('adapters map leads to prioritized hypotheses', () => {
     assert.equal(staticAuditTextOf([{ tool: 'http_send' }, { tool: 'complete', summary: '{"anomalies":[]}' }]), '{"anomalies":[]}')
     assert.equal(staticAuditTextOf([]), '')
     const parsed = parseStaticAuditReply('{"anomalies":[{"ref":"r2","vulnClass":"bola","confidence":"high","citedLine":12,"reason":"no owner predicate"}]}', syntheticRoutes(3))!
@@ -215,14 +213,14 @@ describe('Option 7 coordinator wiring', () => {
     return { dir, report }
   }
 
-  async function runEngine(enabled: boolean): Promise<{ auditReqs: Option7TurnRequest[]; firstTurnSystems: string[]; recordedAuditTurns: number }> {
+  async function runEngine(withSource: boolean): Promise<{ auditReqs: Option7TurnRequest[]; firstTurnSystems: string[]; recordedAuditTurns: number }> {
     const { dir, report } = fixtureRepo()
     const auditReqs: Option7TurnRequest[] = [], firstTurnSystems: string[] = []
     let recordedAuditTurns = 0
     try {
       await runOption7V9Engine({
-        runId: `run_static_audit_${enabled}`, allowedOrigins: [ORIGIN], routes: paths.map((p, i) => route(i === 3 ? 'DELETE' : 'GET', p)), principals,
-        repoDir: dir, precomputedAuthXRay: report, staticAuditorEnabled: enabled, leadMarketEnabled: false, matrixSweepEnabled: false, worldBuilderEnabled: false,
+        runId: `run_static_audit_${withSource}`, allowedOrigins: [ORIGIN], routes: paths.map((p, i) => route(i === 3 ? 'DELETE' : 'GET', p)), principals,
+        repoDir: withSource ? dir : null, precomputedAuthXRay: report, leadMarketEnabled: false, matrixSweepEnabled: false, worldBuilderEnabled: false,
         maxTurnsPerBranch: 1, assetConcurrency: 1,
         transport: async () => ({ status: 200, exchangeId: 'x', bodyText: '{}' }), verifier: async () => ({ verified: false, reason: 'unused' }),
         onTurn: record => { if (record.assetId === 'asset_hunter_static_auditor') recordedAuditTurns += 1 },
@@ -243,7 +241,7 @@ describe('Option 7 coordinator wiring', () => {
     return { auditReqs, firstTurnSystems, recordedAuditTurns }
   }
 
-  test('enabled: one-shot audit batch runs, is durably recorded, and its lead reaches a Turn-1 asset prompt', async () => {
+  test('unconditional with source: one-shot audit batch runs, is durably recorded, and its lead reaches a Turn-1 asset prompt', async () => {
     const { auditReqs, firstTurnSystems, recordedAuditTurns } = await runEngine(true)
     assert.equal(auditReqs.length, 1, '6 routes => one batch')
     assert.deepEqual(auditReqs[0]!.toolNames, [], 'one-shot text turn (no tool vocabulary)')
@@ -253,7 +251,7 @@ describe('Option 7 coordinator wiring', () => {
     assert.ok(firstTurnSystems.some(s => s.includes('Static guard-anomaly audit (high, cross_tenant_write): DELETE /api/members/:id')), 'lead is in a Turn-1 asset prompt')
   })
 
-  test('default-OFF: no audit turns and no static-audit hypotheses', async () => {
+  test('no source (host dep absent): no audit turns and no static-audit hypotheses', async () => {
     const { auditReqs, firstTurnSystems } = await runEngine(false)
     assert.equal(auditReqs.length, 0)
     assert.ok(!firstTurnSystems.some(s => s.includes('Static guard-anomaly audit')))
@@ -395,7 +393,7 @@ describe('Option 7 coordinator: static audit runs without Auth X-Ray routes', ()
     try {
       await runOption7V9Engine({
         runId: 'run_static_audit_live_routes', allowedOrigins: [ORIGIN], routes, principals: [{ id: 'member_a', tenantId: 't1', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: true }],
-        repoDir: dir, precomputedAuthXRay: emptyReport, staticAuditorEnabled: true, leadMarketEnabled: false, matrixSweepEnabled: false, worldBuilderEnabled: false,
+        repoDir: dir, precomputedAuthXRay: emptyReport, leadMarketEnabled: false, matrixSweepEnabled: false, worldBuilderEnabled: false,
         maxTurnsPerBranch: 1, assetConcurrency: 1, onEvent: (kind, _m, detail) => events.push({ kind, detail }),
         transport: async () => ({ status: 200, exchangeId: 'x', bodyText: '{}' }), verifier: async () => ({ verified: false, reason: 'unused' }),
         turnDriver: async req => {

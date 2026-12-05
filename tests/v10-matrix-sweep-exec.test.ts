@@ -2,13 +2,13 @@
  * V10-P2 Live Matrix Sweep Execution & `workflowPlans -> LeadMarket` End-to-End Loopback Tests.
  *
  * Verifies against real loopback HTTP servers (`$0` LLM, `< 2s`):
- *   1. `KOVO_V10_MATRIX_SWEEP=1` on a vulnerable server detects cross-tenant primary-ID reads,
+ *   1. The unconditional matrix sweep on a vulnerable server detects cross-tenant primary-ID reads,
  *      cross-tenant secondary-FK writes, intra-tenant member-on-owner mutations, and permissive
  *      mass assignment — while decoding GraphQL `200+errors[]` denials and public routes with 0 FPs,
  *      feeding high-priority leads into `LeadMarket`, updating `PersonaWorldState`, and emitting
  *      `v10.matrix_sweep.completed` telemetry via `onFact`.
- *   2. `KOVO_V10_MATRIX_SWEEP=1` on a clean twin produces 0 anomalies and 0 false leads.
- *   3. `KOVO_V10_MATRIX_SWEEP=0|false|off` (explicit opt-out of the default-ON sweep) sends 0 requests.
+ *   2. The sweep on a clean twin produces 0 anomalies and 0 false leads.
+ *   3. The seed-surface composition (`matrixSweepEnabled: false`) sends 0 requests.
  *   4. Bounds: `maxSlots` cap, `AbortSignal`, and per-origin `HostTimeoutBreaker` quarantine never stall.
  *   5. `workflowPlans` flow end-to-end into `LeadMarket.ingestWorkflowPlans` inside `executeLeadMarketSweep`,
  *      `runOption7V9Engine`, and `maybeRunV9Option7Engine` (superseding raw leads without duplicates).
@@ -25,7 +25,6 @@ import { HostTimeoutBreaker } from '../src/server/engine/host-timeout-breaker.ts
 import {
   buildMatrixSweepPlan,
   executeMatrixSweep,
-  KOVO_V10_MATRIX_SWEEP_ENV,
   maybeRunV9Option7Engine,
   PersonaObjectLedger,
   runOption7V9Engine,
@@ -34,7 +33,7 @@ import {
   type Option7HttpTransport,
 } from '../src/server/engine/index.ts'
 import { buildBrowserDiscoverySessionOptions, filterScopedBrowserCookies } from '../src/server/engine/browser-proxy-bridge.ts'
-import { isV10MatrixSweepEnabled, personasFromGridPrincipals } from '../src/server/engine/matrix-sweep.ts'
+import { personasFromGridPrincipals } from '../src/server/engine/matrix-sweep.ts'
 import { buildPlausibleMutationBody, isPolicyBackedDomainMutationSlot, materializeMultiParamPath } from '../src/server/engine/matrix-sweep-protocol-slots.ts'
 import { runOption7MatrixSweepPipeline, seedAuthenticatedBaselines } from '../src/server/engine/matrix-sweep-confirm.ts'
 import { buildLiveOption7BrowserLaunch, buildV9LiveRepoBashAndBrowserSeam } from '../src/server/engine/repo-bash.ts'
@@ -249,15 +248,12 @@ function seedWorldState(origin: string): {
   return { catalog, ledger, obligations, routes }
 }
 
-test('KOVO_V10_MATRIX_SWEEP=1 vulnerable loopback: detects differentials, skips GraphQL 200+errors & public route, feeds LeadMarket + PersonaWorldState + onFact', async t => {
+test('matrix sweep vulnerable loopback: detects differentials, skips GraphQL 200+errors & public route, feeds LeadMarket + PersonaWorldState + onFact', async t => {
   const srv = await startTwinServer(t, 'vulnerable')
   const { catalog, ledger, obligations, routes } = seedWorldState(srv.origin)
   const facts: Option7FactRecord[] = []
   const focusedAssets: string[] = []
-  const prevEnv = process.env[KOVO_V10_MATRIX_SWEEP_ENV]
-  process.env[KOVO_V10_MATRIX_SWEEP_ENV] = '1'
-
-  try {
+  {
     const res = await runOption7V9Engine({
       runId: 'run_v10_matrix_vuln',
       routes,
@@ -278,7 +274,7 @@ test('KOVO_V10_MATRIX_SWEEP=1 vulnerable loopback: detects differentials, skips 
       },
     })
 
-    assert.ok(res.matrixSweep, 'matrixSweep result must be attached when KOVO_V10_MATRIX_SWEEP=1')
+    assert.ok(res.matrixSweep, 'matrixSweep result must be attached (unconditional stage)')
     assert.equal(res.matrixSweep.aborted, false)
     assert.ok(res.matrixSweep.elapsedMs < 2_000, `matrix sweep must stay fast (<2s), got ${res.matrixSweep.elapsedMs}ms`)
     assert.ok(res.matrixSweep.slotsPlanned >= 5, `expected >= 5 slots (incl. GraphQL + public), got ${res.matrixSweep.slotsPlanned}`)
@@ -308,18 +304,14 @@ test('KOVO_V10_MATRIX_SWEEP=1 vulnerable loopback: detects differentials, skips 
     assert.equal(sweepFact.data?.anomaliesFound, res.matrixSweep.anomaliesFound)
     assert.equal(sweepFact.data?.leadsProduced, res.matrixSweep.leadsProduced.length)
     assert.ok(res.notes.some(n => n.includes('[v10-matrix-sweep]')), 'must record concise sweep note')
-  } finally {
-    if (prevEnv === undefined) delete process.env[KOVO_V10_MATRIX_SWEEP_ENV]
-    else process.env[KOVO_V10_MATRIX_SWEEP_ENV] = prevEnv
   }
 })
 
-test('KOVO_V10_MATRIX_SWEEP=1 clean twin loopback: 0 anomalies and 0 false leads', async t => {
+test('matrix sweep clean twin loopback: 0 anomalies and 0 false leads', async t => {
   const srv = await startTwinServer(t, 'clean')
   const { catalog, ledger, obligations, routes } = seedWorldState(srv.origin)
 
   const result = await executeMatrixSweep({
-    enabled: true,
     allowedOrigins: [srv.origin],
     routes,
     principals: PRINCIPALS,
@@ -337,52 +329,24 @@ test('KOVO_V10_MATRIX_SWEEP=1 clean twin loopback: 0 anomalies and 0 false leads
   assert.ok(result.elapsedMs < 2_000, `clean twin sweep must stay fast (<2s), got ${result.elapsedMs}ms`)
 })
 
-test('KOVO_V10_MATRIX_SWEEP=0|false|off (explicit opt-out of default-ON): 100% inert with 0 requests sent', async t => {
-  assert.equal(isV10MatrixSweepEnabled({}), true, 'unset env is default-ON')
+test('seed-surface composition (`matrixSweepEnabled: false`) is the only matrix-sweep skip: 100% inert with 0 requests sent', async t => {
   const srv = await startTwinServer(t, 'vulnerable')
   const { catalog, ledger, obligations, routes } = seedWorldState(srv.origin)
   const facts: Option7FactRecord[] = []
-  const prevEnv = process.env[KOVO_V10_MATRIX_SWEEP_ENV]
-  delete process.env[KOVO_V10_MATRIX_SWEEP_ENV]
+  const engineRes = await runOption7V9Engine({
+    runId: 'run_v10_matrix_off',
+    routes, principals: PRINCIPALS, allowedOrigins: [srv.origin],
+    transport: makeLoopbackTransport(),
+    verifier: async () => ({ verified: false, reason: 'none' }),
+    wireCatalog: catalog, personaLedger: ledger, dataAccessObligations: obligations,
+    leadMarketEnabled: false, matrixSweepEnabled: false, worldBuilderEnabled: false, maxTurnsPerBranch: 1,
+    onFact: f => { facts.push(f) },
+    turnDriver: async () => [{ tool: 'complete', summary: 'done' }],
+  })
 
-  try {
-    for (const optOut of ['false', 'off']) {
-      const directOff = await executeMatrixSweep({
-        allowedOrigins: [srv.origin], routes, principals: PRINCIPALS,
-        transport: makeLoopbackTransport(), wireCatalog: catalog, personaLedger: ledger, obligations, env: { [KOVO_V10_MATRIX_SWEEP_ENV]: optOut },
-      })
-      assert.equal(directOff.slotsPlanned, 0)
-      assert.equal(directOff.slotsExecuted, 0)
-      assert.equal(directOff.anomaliesFound, 0)
-      assert.equal(directOff.leadsProduced.length, 0)
-    }
-
-    const directZero = await executeMatrixSweep({
-      allowedOrigins: [srv.origin], routes, principals: PRINCIPALS,
-      transport: makeLoopbackTransport(), wireCatalog: catalog, personaLedger: ledger, obligations,
-      env: { [KOVO_V10_MATRIX_SWEEP_ENV]: '0' },
-    })
-    assert.equal(directZero.slotsExecuted, 0)
-
-    process.env[KOVO_V10_MATRIX_SWEEP_ENV] = '0'
-    const engineRes = await runOption7V9Engine({
-      runId: 'run_v10_matrix_off',
-      routes, principals: PRINCIPALS, allowedOrigins: [srv.origin],
-      transport: makeLoopbackTransport(),
-      verifier: async () => ({ verified: false, reason: 'none' }),
-      wireCatalog: catalog, personaLedger: ledger, dataAccessObligations: obligations,
-      leadMarketEnabled: false, maxTurnsPerBranch: 1,
-      onFact: f => { facts.push(f) },
-      turnDriver: async () => [{ tool: 'complete', summary: 'done' }],
-    })
-
-    assert.equal(srv.requestCount(), 0, 'disabled matrix sweep must send 0 HTTP requests')
-    assert.equal(engineRes.matrixSweep, undefined)
-    assert.ok(!facts.some(f => f.data?.event === 'v10.matrix_sweep.completed'))
-  } finally {
-    if (prevEnv === undefined) delete process.env[KOVO_V10_MATRIX_SWEEP_ENV]
-    else process.env[KOVO_V10_MATRIX_SWEEP_ENV] = prevEnv
-  }
+  assert.equal(srv.requestCount(), 0, 'a composed-out matrix sweep must send 0 HTTP requests')
+  assert.equal(engineRes.matrixSweep, undefined)
+  assert.ok(!facts.some(f => f.data?.event === 'v10.matrix_sweep.completed'))
 })
 
 test('executeMatrixSweep honors maxSlots cap, AbortSignal, and per-origin HostTimeoutBreaker quarantine', async () => {
@@ -392,7 +356,7 @@ test('executeMatrixSweep honors maxSlots cap, AbortSignal, and per-origin HostTi
   // 1. maxSlots cap.
   let calls = 0
   const capped = await executeMatrixSweep({
-    enabled: true, allowedOrigins: [origin], routes, principals: PRINCIPALS,
+    allowedOrigins: [origin], routes, principals: PRINCIPALS,
     wireCatalog: catalog, personaLedger: ledger, obligations, maxSlots: 2,
     transport: async () => { calls += 1; return { status: 403, exchangeId: `ex_${calls}`, bodyText: '{"error":"denied"}' } },
   })
@@ -405,7 +369,7 @@ test('executeMatrixSweep honors maxSlots cap, AbortSignal, and per-origin HostTi
   ac.abort()
   let abortedCalls = 0
   const abortedRes = await executeMatrixSweep({
-    enabled: true, allowedOrigins: [origin], routes, principals: PRINCIPALS,
+    allowedOrigins: [origin], routes, principals: PRINCIPALS,
     wireCatalog: catalog, personaLedger: ledger, obligations, signal: ac.signal,
     transport: async () => { abortedCalls += 1; return { status: 200, exchangeId: 'ex_never' } },
   })
@@ -418,7 +382,7 @@ test('executeMatrixSweep honors maxSlots cap, AbortSignal, and per-origin HostTi
   let tarpitDials = 0
   const t0 = Date.now()
   const tarpitRes = await executeMatrixSweep({
-    enabled: true, allowedOrigins: [origin], routes, principals: PRINCIPALS,
+    allowedOrigins: [origin], routes, principals: PRINCIPALS,
     wireCatalog: catalog, personaLedger: ledger, obligations,
     slotTimeoutMs: 250, hostBreaker: breaker,
     transport: async () => {
@@ -1016,7 +980,7 @@ test('Wave 4 tRPC /api/trpc/ baseline seeding (?input={"json":{}}), slot plannin
     assert.ok(ledger.list().some(e => e.resourceId === 'doc_org-a_42'), 'tRPC baseline must populate victim document ID')
 
     const sweep = await executeMatrixSweep({
-      enabled: true, allowedOrigins: [origin], routes, principals: PRINCIPALS,
+      allowedOrigins: [origin], routes, principals: PRINCIPALS,
       transport: makeLoopbackTransport(), wireCatalog: catalog, personaLedger: ledger,
     })
     assert.ok(sweep.slotsPlanned >= 2, `${mode}: tRPC planner must emit read + privileged mutation slots, got ${sweep.slotsPlanned}`)
@@ -1237,7 +1201,6 @@ test('Wave 5 Zod-plausible POST/PATCH body synthesis without exemplar + policy-b
     ]
 
     const result = await executeMatrixSweep({
-      enabled: true,
       allowedOrigins: [origin],
       routes,
       principals: PRINCIPALS,
@@ -1308,7 +1271,7 @@ test('Next.js Server Action policy lead binding: matrix_sweep sends POST <pageRo
       },
     ]
     const res = await executeMatrixSweep({
-      enabled: true, allowedOrigins: [origin], principals: PRINCIPALS, transport: makeLoopbackTransport(),
+      allowedOrigins: [origin], principals: PRINCIPALS, transport: makeLoopbackTransport(),
       routes: [{ routeKey: `${origin} POST /settings`, origin, method: 'POST', pathTemplate: '/settings', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true }],
       policyLeads, runtimeServerActions: [
         { origin, actionId: rotateId, exportName: 'rotateApiKey', pageRoute: '/settings' },
@@ -1384,7 +1347,7 @@ test('REST & tRPC cross_tenant_secondary_fk body-injection slots inject victim o
       missingPredicates: ['organization_id'], secondaryFkFields: ['team_id'], severityHint: 'high', summary: 'unverified team_id',
     }]
 
-    const res = await executeMatrixSweep({ enabled: true, allowedOrigins: [origin], routes, principals: PRINCIPALS, transport: makeLoopbackTransport(), personaLedger: ledger, obligations })
+    const res = await executeMatrixSweep({ allowedOrigins: [origin], routes, principals: PRINCIPALS, transport: makeLoopbackTransport(), personaLedger: ledger, obligations })
     assert.ok(wireLog.some(w => w.path === '/tasks' && w.body.includes('"team_id":"team_org-a_7"')), `${mode}: REST POST /tasks must inject victim team_id without path mangling`)
     assert.ok(wireLog.some(w => w.path === '/trpc/task.create' && w.body.includes('"projectId":"prj_org-a_9"')), `${mode}: plain tRPC POST /trpc/task.create must inject victim projectId`)
     assert.ok(wireLog.some(w => w.path === '/api/trpc/task.create' && w.body.startsWith('{"json":') && w.body.includes('"projectId":"prj_org-a_9"')), `${mode}: SuperJSON /api/trpc/task.create must inject victim projectId`)
@@ -1458,7 +1421,7 @@ test('Wave 7 Pass-1: normalizes bare ORM relation FKs (project->projectId, team-
     ]
 
     const res = await executeMatrixSweep({
-      enabled: true, allowedOrigins: [origin], routes, principals: PRINCIPALS,
+      allowedOrigins: [origin], routes, principals: PRINCIPALS,
       transport: makeLoopbackTransport(), personaLedger: ledger, obligations, repoDir: railforgeRepo,
     })
     assert.ok(wireLog.every(w => w.status !== 400), `${mode}: zero HTTP 400 allowed on strict Zod/Rails endpoints, got ${JSON.stringify(wireLog)}`)

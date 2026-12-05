@@ -206,6 +206,7 @@ test('3: runOption7V9Engine short-circuits duplicate verify_chain after matrix_s
   const verifyOutputs: Array<Record<string, unknown>> = []
   let llmMembershipHttpBeforeVerify = 0
   let llmMembershipHttpAfterDupVerify = 0
+  let scriptedBranch: string | undefined
 
   const result = await runOption7V9Engine({
     runId: 'run_v10_confirmed_dedup_matrix',
@@ -247,6 +248,8 @@ test('3: runOption7V9Engine short-circuits duplicate verify_chain after matrix_s
     },
     turnDriver: pinToWaveAsset(async req => {
       phase = 'llm'
+      // Only the first-wave asset branch is scripted; the frontier tail drain's later asset branches settle at once.
+      if ((scriptedBranch ??= req.branchId) !== req.branchId) return [{ tool: 'complete', summary: 'scripted branch only' }]
       turnRequests.push(req)
       if (req.turn === 1) {
         return [{ tool: 'http_send', principalId: 'org_a_member', origin: ORIGIN, method: 'PATCH', path: '/membership', body: '{"role":"owner"}' } as InvestigatorAction]
@@ -654,6 +657,7 @@ test('7: runOption7V9Engine short-circuits repeated permanent rejects (zero auto
         for (const e of rec.entries) {
           if (e.tool === 'verify_chain') verifyOuts.push(JSON.parse(e.result) as Record<string, unknown>)
         }
+        if (rec.turn === 5) httpAfterCachedRetries = httpCount // the halted branch has no turn 6 to sample from
       },
       turnDriver: pinToWaveAsset(async req => {
         turnRequests.push(req)
@@ -667,18 +671,9 @@ test('7: runOption7V9Engine short-circuits repeated permanent rejects (zero auto
           // 1st attempt on /api/user-preferences (intra_tenant_rbac_bfla) -> permanent missing_role_restriction_premise
           return [{ tool: 'verify_chain', terminalExchangeId: 'ex_1', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction]
         }
+        // The identical cached-retry storm runs LAST (turn 5): the VerdictGate halts the branch at the end of the turn that
+        // holds the 2nd identical reject with no new evidence, so the other-oracle and recoverable-retry checks come first.
         if (req.turn === 3) {
-          httpBeforeCachedRetries = httpCount
-          // Retry 4 more times on same route+oracle -> ALL must short-circuit with 0 verifier/auto-choreo/structuralRejects!
-          return [
-            { tool: 'verify_chain', terminalExchangeId: 'ex_1', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
-            { tool: 'verify_chain', terminalExchangeId: 'ex_1', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
-            { tool: 'verify_chain', terminalExchangeId: 'ex_1', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
-            { tool: 'verify_chain', terminalExchangeId: 'ex_1', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
-          ]
-        }
-        if (req.turn === 4) {
-          httpAfterCachedRetries = httpCount
           // DIFFERENT oracle (tenancy_canary) on SAME /api/user-preferences MUST still execute verifier!
           // Then repeating tenancy_canary after public_route_or_anon_canary_leak MUST short-circuit!
           return [
@@ -686,11 +681,21 @@ test('7: runOption7V9Engine short-circuits repeated permanent rejects (zero auto
             { tool: 'verify_chain', terminalExchangeId: 'ex_1', oracle: 'tenancy_canary' } as InvestigatorAction,
           ]
         }
-        if (req.turn === 5) {
+        if (req.turn === 4) {
           // Recoverable reject on /api/team/invite (missing_victim_seed_canary) MUST NOT be cached -> 2nd call runs verifier and confirms!
           return [
             { tool: 'verify_chain', terminalExchangeId: 'ex_2', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
             { tool: 'verify_chain', terminalExchangeId: 'ex_2', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
+          ]
+        }
+        if (req.turn === 5) {
+          httpBeforeCachedRetries = httpCount
+          // Retry 4 more times on same route+oracle -> ALL must short-circuit with 0 verifier/auto-choreo/structuralRejects!
+          return [
+            { tool: 'verify_chain', terminalExchangeId: 'ex_1', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
+            { tool: 'verify_chain', terminalExchangeId: 'ex_1', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
+            { tool: 'verify_chain', terminalExchangeId: 'ex_1', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
+            { tool: 'verify_chain', terminalExchangeId: 'ex_1', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
           ]
         }
         return [{ tool: 'complete', summary: 'done' }]
@@ -701,8 +706,9 @@ test('7: runOption7V9Engine short-circuits repeated permanent rejects (zero auto
 
   const r1 = await runOnce('run_nonrec_1')
 
-  // Turn 2: 1st reject ran verifier once; Turn 3: 4 retries ran 0 verifier calls, 0 HTTP calls, 0 preflight/structural rejects!
+  // Turn 2: 1st reject ran verifier once; Turn 5: 4 retries ran 0 verifier calls, 0 HTTP calls, 0 preflight/structural rejects!
   assert.equal(r1.httpAfterCachedRetries, r1.httpBeforeCachedRetries, 'cached permanent reject retries must send 0 auto-choreo HTTP requests')
+  assert.ok(r1.httpBeforeCachedRetries >= 2, 'the turn-1 probes were sent before the cached retries')
   assert.equal(r1.preflightRejects.length, 0, `cached permanent reject retries must not hit structural cap or preflight rejects: ${JSON.stringify(r1.preflightRejects)}`)
   assert.deepEqual(
     r1.verifierCalls,
@@ -719,7 +725,19 @@ test('7: runOption7V9Engine short-circuits repeated permanent rejects (zero auto
   assert.equal(r1.verifyOuts.length, 9)
   assert.equal(r1.verifyOuts[0]!.verified, false)
   assert.equal(r1.verifyOuts[0]!.cachedNonRecoverableReject, undefined)
-  for (let i = 1; i <= 4; i += 1) {
+  // Turn 3: 1st tenancy_canary hit verifier (public_route_or_anon_canary_leak), 2nd short-circuited!
+  assert.equal(r1.verifyOuts[1]!.verified, false)
+  assert.equal(r1.verifyOuts[1]!.cachedNonRecoverableReject, undefined)
+  assert.equal(r1.verifyOuts[2]!.verified, false)
+  assert.equal(r1.verifyOuts[2]!.cachedNonRecoverableReject, true)
+  assert.equal(r1.verifyOuts[2]!.reasonCode, 'public_route_or_anon_canary_leak')
+  // Turn 4: recoverable reject was NOT cached -> 2nd call confirmed!
+  assert.equal(r1.verifyOuts[3]!.verified, false)
+  assert.equal(r1.verifyOuts[3]!.cachedNonRecoverableReject, undefined)
+  assert.equal(r1.verifyOuts[4]!.verified, true)
+  assert.equal(r1.res.confirmedFindings.length, 1)
+  // Turn 5: all 4 identical retries short-circuited on the permanent reject cache
+  for (let i = 5; i <= 8; i += 1) {
     assert.equal(r1.verifyOuts[i]!.verified, false)
     assert.equal(r1.verifyOuts[i]!.cachedNonRecoverableReject, true)
     assert.equal(r1.verifyOuts[i]!.reasonCode, 'missing_role_restriction_premise')
@@ -729,17 +747,6 @@ test('7: runOption7V9Engine short-circuits repeated permanent rejects (zero auto
       'PERMANENTLY NON-QUALIFYING (missing_role_restriction_premise) on POST /api/user-preferences for intra_tenant_rbac_bfla. Host premises/publicness will not change — STOP retrying this endpoint and pivot immediately to a different unconfirmed endpoint.',
     )
   }
-  // Turn 4: 1st tenancy_canary hit verifier (public_route_or_anon_canary_leak), 2nd short-circuited!
-  assert.equal(r1.verifyOuts[5]!.verified, false)
-  assert.equal(r1.verifyOuts[5]!.cachedNonRecoverableReject, undefined)
-  assert.equal(r1.verifyOuts[6]!.verified, false)
-  assert.equal(r1.verifyOuts[6]!.cachedNonRecoverableReject, true)
-  assert.equal(r1.verifyOuts[6]!.reasonCode, 'public_route_or_anon_canary_leak')
-  // Turn 5: recoverable reject was NOT cached -> 2nd call confirmed!
-  assert.equal(r1.verifyOuts[7]!.verified, false)
-  assert.equal(r1.verifyOuts[7]!.cachedNonRecoverableReject, undefined)
-  assert.equal(r1.verifyOuts[8]!.verified, true)
-  assert.equal(r1.res.confirmedFindings.length, 1)
 
   // Turn 3 rolling digest surfaces cached non-qualifying endpoint up front while keeping system prompt byte-identical
   const turn3LastUser = [...r1.turnRequests[2]!.messages].reverse().find(m => m.role === 'user')?.content ?? ''
@@ -752,6 +759,6 @@ test('7: runOption7V9Engine short-circuits repeated permanent rejects (zero auto
   const r2 = await runOnce('run_nonrec_2')
   assert.equal(r2.verifierCalls.length, 4, 'second run must not inherit first run non-recoverable reject cache')
   assert.equal(r2.verifyOuts[0]!.cachedNonRecoverableReject, undefined)
-  assert.equal(r2.verifyOuts[1]!.cachedNonRecoverableReject, true)
+  assert.equal(r2.verifyOuts[5]!.cachedNonRecoverableReject, true)
 })
 

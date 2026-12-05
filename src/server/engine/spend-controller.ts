@@ -9,11 +9,6 @@
  *
  * Single-profile (Flash-only) runs widen branch concurrency to 8–12 so the lead queue drains in parallel.
  */
-import { isDefaultOnFlagEnabled } from '../core/fx/runtime-env.ts'
-
-/** Feature gate env var for the v10 Lead Market + SpendController path (default-ON; `=0|false|off|no` opts out). */
-export const KOVO_V10_LEAD_MARKET_ENV = 'KOVO_V10_LEAD_MARKET'
-
 export type SpendPoolKind = 'reasoning' | 'tactical' | 'closed_loop'
 
 export type SpendStopReason =
@@ -90,11 +85,6 @@ export const FLASH_ONLY_MIN_CONCURRENCY = 8
 export const FLASH_ONLY_MAX_CONCURRENCY = 12
 export const HYBRID_MIN_CONCURRENCY = 4
 export const HYBRID_MAX_CONCURRENCY = 8
-
-/** Default-ON (Layer 1 + Layer 2 + OSS KVM certified); `KOVO_V10_LEAD_MARKET=0|false|off|no` opts out. */
-export function isV10LeadMarketEnabled(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
-  return isDefaultOnFlagEnabled(env[KOVO_V10_LEAD_MARKET_ENV])
-}
 
 const finitePositive = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0)
 

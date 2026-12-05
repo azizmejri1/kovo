@@ -1006,6 +1006,9 @@ describe('rate-limit header visibility, cache-key isolation, and verify gating',
 
       let wirePlain = 0
       await withLocalLab(() => runOption7V9Engine({
+        // Same classic investigator flow as the three non-dedup cases above: with the Lead Market, the always-live
+        // full-duplex hunters and drained lead branches each replay this script on their own branch.
+        leadMarketEnabled: false,
         runId: 'run_get_dedup_plain_preserved',
         allowedOrigins: [ORIGIN_A],
         routes: [makeRoute(ORIGIN_A, 'GET', '/api/static')],
