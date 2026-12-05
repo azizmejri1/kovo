@@ -1,0 +1,277 @@
+/**
+ * `run-safety-budgets.ts` module split contract.
+ *
+ * The facade keeps every budget table (defaults, hard ceilings, env keys, count caps) and its full public surface; the
+ * resolver logic in `src/server/core/budgets/run-safety-budgets-*.ts` reads only the tables it is handed and the live
+ * process env (when the caller passes no `env`). These tests pin all three properties behaviorally.
+ */
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+
+import { RunAsyncPollBudgetLedgerBase } from '../src/server/core/budgets/run-safety-budgets-async-poll.ts'
+import { resolveBoundedBudgetCap as resolveCapPrimitive } from '../src/server/core/budgets/run-safety-budgets-bounds.ts'
+import { resolveBranchEconomyBudgetsWith } from '../src/server/core/budgets/run-safety-budgets-branch-economy.ts'
+import { resolveRunSafetyBudgetsWith } from '../src/server/core/budgets/run-safety-budgets-run-scale.ts'
+import { resolveWhiteBoxHypothesisCapWith } from '../src/server/core/budgets/run-safety-budgets-whitebox.ts'
+import { resolveVerifyScriptSubmissionCapWith } from '../src/server/core/budgets/run-safety-budgets-workload.ts'
+import * as budgets from '../src/server/run-safety-budgets.ts'
+
+const FACADE_RUNTIME_EXPORTS = [
+  'BRANCH_ECONOMY_DEFAULTS',
+  'BRANCH_ECONOMY_ENV_KEYS',
+  'BRANCH_ECONOMY_HARD_CEILINGS',
+  'DATA_ACCESS_OBLIGATION_SCAN_DEFAULTS',
+  'DATA_ACCESS_OBLIGATION_SCAN_ENV_KEYS',
+  'DATA_ACCESS_OBLIGATION_SCAN_HARD_CEILINGS',
+  'DEFAULT_MAX_ASYNC_POLL_ATTEMPTS_PER_RUN',
+  'DEFAULT_MAX_ASYNC_POLL_CALLS_PER_RUN',
+  'DEFAULT_MAX_COMPOSITE_VERIFIES_PER_RUN',
+  'DEFAULT_MAX_SEALS_PER_ENDPOINT',
+  'DEFAULT_MAX_SEALS_PER_RUN',
+  'DEFAULT_MAX_SEAL_ATTEMPTS',
+  'DEFAULT_MAX_VAULT_ENTRIES',
+  'HARD_MAX_ASYNC_POLL_ATTEMPTS_PER_RUN',
+  'HARD_MAX_ASYNC_POLL_CALLS_PER_RUN',
+  'HARD_MAX_COMPOSITE_VERIFIES_PER_RUN',
+  'HARD_MAX_SEALS_PER_ENDPOINT',
+  'HARD_MAX_SEALS_PER_RUN',
+  'HARD_MAX_SEAL_ATTEMPTS',
+  'HARD_MAX_VAULT_ENTRIES',
+  'MATRIX_SWEEP_UNBOUND_FALLBACK_DEFAULTS',
+  'MATRIX_SWEEP_UNBOUND_FALLBACK_TAG',
+  'MAX_ECHO_LEAVES',
+  'MAX_FK_DEPTH',
+  'MAX_IDENTICAL_REJECTS_PER_BRANCH',
+  'MAX_PLAN_EXCHANGES',
+  'MAX_PROOF_MINTS_PER_RUN',
+  'MAX_TOTAL_REJECTS_PER_BRANCH',
+  'OPTION7_BRANCH_STALL_TURNS',
+  'ORIGIN_DOWN_HTTP_STATUSES',
+  'POLICY_MODEL_SCAN_DEFAULTS',
+  'POLICY_MODEL_SCAN_ENV_KEYS',
+  'POLICY_MODEL_SCAN_HARD_CEILINGS',
+  'PREPASS_REQUEST_CEILING_STOP_REASON',
+  'PREPASS_REQUEST_SHARE_DEFAULTS',
+  'PROBE_INDUCED_EXEMPT_HTTP_STATUSES',
+  'REPO_BASH_POOL_DEFAULTS',
+  'REPO_BASH_POOL_ENV_KEYS',
+  'REPO_BASH_POOL_HARD_CEILINGS',
+  'RUN_SAFETY_BUDGET_DEFAULTS',
+  'RUN_SAFETY_BUDGET_ENV_KEYS',
+  'RUN_SAFETY_BUDGET_HARD_CEILINGS',
+  'RUN_WALL_CLOCK_BUDGET_DEFAULTS',
+  'RUN_WALL_CLOCK_BUDGET_ENV_KEYS',
+  'RUN_WALL_CLOCK_BUDGET_HARD_CEILINGS',
+  'RUN_WORKER_CONCURRENCY_DEFAULTS',
+  'RUN_WORKER_CONCURRENCY_ENV_KEYS',
+  'RUN_WORKER_CONCURRENCY_HARD_CEILINGS',
+  'RunAsyncPollBudgetLedger',
+  'STARTUP_CONCURRENCY_DEFAULTS',
+  'STARTUP_CONCURRENCY_ENV_KEYS',
+  'STARTUP_CONCURRENCY_HARD_CEILINGS',
+  'TARGET_LOAD_POLICY_DEFAULTS',
+  'TARGET_LOAD_POLICY_ENV_KEYS',
+  'TARGET_LOAD_POLICY_HARD_CEILINGS',
+  'THROTTLED_HTTP_STATUSES',
+  'V9_GLOBAL_TURN_BUDGET_DEFAULTS',
+  'V9_GLOBAL_TURN_BUDGET_HARD_CEILINGS',
+  'VERIFY_SCRIPT_CAP_DEFAULTS',
+  'VERIFY_SCRIPT_CAP_ENV_KEYS',
+  'VERIFY_SCRIPT_CAP_HARD_CEILINGS',
+  'WHITEBOX_EVIDENCE_QUOTA_DEFAULTS',
+  'WHITEBOX_HYPOTHESIS_CAP_DEFAULTS',
+  'WHITEBOX_HYPOTHESIS_CAP_ENV_KEYS',
+  'WHITEBOX_HYPOTHESIS_CAP_HARD_CEILINGS',
+  'WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_DEFAULTS',
+  'WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_ENV_KEYS',
+  'WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_HARD_CEILINGS',
+  'WORLD_BUILDER_WALL_CLOCK_DEFAULTS',
+  'WORLD_BUILDER_WALL_CLOCK_HARD_CEILINGS',
+  'WORLD_BUILDER_WALL_CLOCK_STOP_REASON',
+  'classifyTargetClass',
+  'classifyTargetLoadStatus',
+  'isLoopbackOrigin',
+  'normalizeIpBucketKey',
+  'parseBoundedBudgetEnv',
+  'resolveAssignmentLeaseBudget',
+  'resolveBoundedBudgetCap',
+  'resolveBranchEconomyBudgets',
+  'resolveBranchMaxTurns',
+  'resolveBrokerPerOriginConcurrencyCap',
+  'resolveBrokerPerOriginRpsCap',
+  'resolveDataAccessObligationScanBudgets',
+  'resolveExternalApexBucketKey',
+  'resolveExternalApexRpsCap',
+  'resolveExternalIpConcurrencyCap',
+  'resolveExternalIpRpsCap',
+  'resolveMatrixSweepUnboundFallbackCap',
+  'resolveObligationScaledHypothesisCap',
+  'resolvePolicyModelScanBudget',
+  'resolvePrepassRequestCeiling',
+  'resolveRepoBashPoolSize',
+  'resolveRunSafetyBudgets',
+  'resolveRunWallClockBudget',
+  'resolveRunWorkerConcurrency',
+  'resolveStartupConcurrency',
+  'resolveTargetLoadPolicy',
+  'resolveV9GlobalTurnBudget',
+  'resolveVerifyScriptSubmissionCap',
+  'resolveWhiteBoxHypothesisCap',
+  'resolveWorldBuilderWallClockCap',
+  'runBoundedParallel',
+  'runKeyedExclusive',
+  'selectWithPerKeyFloor',
+  'settledValuesOrThrow',
+  'withPrepassRequestCeiling',
+]
+
+function withLiveEnv<T>(vars: Record<string, string>, fn: () => T): T {
+  const saved = Object.fromEntries(Object.keys(vars).map(k => [k, process.env[k]]))
+  Object.assign(process.env, vars)
+  try {
+    return fn()
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+  }
+}
+
+test('facade keeps the exact pre-split runtime export surface', () => {
+  assert.deepEqual(Object.keys(budgets).sort(), [...FACADE_RUNTIME_EXPORTS].sort())
+})
+
+test('moved resolvers read only the tables they are handed', () => {
+  const env = {}
+  const runScale = resolveRunSafetyBudgetsWith(
+    {
+      RUN_SAFETY_BUDGET_DEFAULTS: budgets.RUN_SAFETY_BUDGET_DEFAULTS,
+      RUN_SAFETY_BUDGET_HARD_CEILINGS: budgets.RUN_SAFETY_BUDGET_HARD_CEILINGS,
+      RUN_SAFETY_BUDGET_ENV_KEYS: budgets.RUN_SAFETY_BUDGET_ENV_KEYS,
+      DEFAULT_MAX_COMPOSITE_VERIFIES_PER_RUN: 7,
+      DEFAULT_MAX_SEALS_PER_RUN: budgets.DEFAULT_MAX_SEALS_PER_RUN,
+      DEFAULT_MAX_SEALS_PER_ENDPOINT: budgets.DEFAULT_MAX_SEALS_PER_ENDPOINT,
+      DEFAULT_MAX_VAULT_ENTRIES: budgets.DEFAULT_MAX_VAULT_ENTRIES,
+      DEFAULT_MAX_SEAL_ATTEMPTS: budgets.DEFAULT_MAX_SEAL_ATTEMPTS,
+      HARD_MAX_COMPOSITE_VERIFIES_PER_RUN: 5,
+      HARD_MAX_SEALS_PER_RUN: budgets.HARD_MAX_SEALS_PER_RUN,
+      HARD_MAX_SEALS_PER_ENDPOINT: budgets.HARD_MAX_SEALS_PER_ENDPOINT,
+      HARD_MAX_VAULT_ENTRIES: budgets.HARD_MAX_VAULT_ENTRIES,
+      HARD_MAX_SEAL_ATTEMPTS: budgets.HARD_MAX_SEAL_ATTEMPTS,
+    } as unknown as Parameters<typeof resolveRunSafetyBudgetsWith>[0],
+    { env },
+  )
+  assert.equal(
+    runScale.maxCompositeVerifiesPerRun,
+    5,
+    'injected default is clamped by the injected hard ceiling',
+  )
+  assert.equal(runScale.maxSealsPerRun, budgets.resolveRunSafetyBudgets({ env }).maxSealsPerRun)
+
+  const branch = resolveBranchEconomyBudgetsWith(
+    {
+      BRANCH_ECONOMY_DEFAULTS: budgets.BRANCH_ECONOMY_DEFAULTS,
+      BRANCH_ECONOMY_HARD_CEILINGS: budgets.BRANCH_ECONOMY_HARD_CEILINGS,
+      BRANCH_ECONOMY_ENV_KEYS: budgets.BRANCH_ECONOMY_ENV_KEYS,
+      MAX_IDENTICAL_REJECTS_PER_BRANCH: 3,
+      MAX_TOTAL_REJECTS_PER_BRANCH: budgets.MAX_TOTAL_REJECTS_PER_BRANCH,
+      MAX_PLAN_EXCHANGES: budgets.MAX_PLAN_EXCHANGES,
+      MAX_ECHO_LEAVES: budgets.MAX_ECHO_LEAVES,
+      MAX_FK_DEPTH: budgets.MAX_FK_DEPTH,
+      MAX_PROOF_MINTS_PER_RUN: budgets.MAX_PROOF_MINTS_PER_RUN,
+    } as unknown as Parameters<typeof resolveBranchEconomyBudgetsWith>[0],
+    { env },
+  )
+  assert.deepEqual(branch, {
+    ...budgets.resolveBranchEconomyBudgets({ env }),
+    maxIdenticalRejects: 3,
+  })
+
+  const whiteBoxTables = {
+    WHITEBOX_HYPOTHESIS_CAP_DEFAULTS: { ...budgets.WHITEBOX_HYPOTHESIS_CAP_DEFAULTS, base: 12 },
+    WHITEBOX_HYPOTHESIS_CAP_HARD_CEILINGS: budgets.WHITEBOX_HYPOTHESIS_CAP_HARD_CEILINGS,
+    WHITEBOX_HYPOTHESIS_CAP_ENV_KEYS: budgets.WHITEBOX_HYPOTHESIS_CAP_ENV_KEYS,
+    WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_DEFAULTS:
+      budgets.WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_DEFAULTS,
+    WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_HARD_CEILINGS:
+      budgets.WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_HARD_CEILINGS,
+    WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_ENV_KEYS:
+      budgets.WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_ENV_KEYS,
+    DATA_ACCESS_OBLIGATION_SCAN_DEFAULTS: budgets.DATA_ACCESS_OBLIGATION_SCAN_DEFAULTS,
+    DATA_ACCESS_OBLIGATION_SCAN_HARD_CEILINGS: budgets.DATA_ACCESS_OBLIGATION_SCAN_HARD_CEILINGS,
+    DATA_ACCESS_OBLIGATION_SCAN_ENV_KEYS: budgets.DATA_ACCESS_OBLIGATION_SCAN_ENV_KEYS,
+    POLICY_MODEL_SCAN_DEFAULTS: budgets.POLICY_MODEL_SCAN_DEFAULTS,
+    POLICY_MODEL_SCAN_HARD_CEILINGS: budgets.POLICY_MODEL_SCAN_HARD_CEILINGS,
+    POLICY_MODEL_SCAN_ENV_KEYS: budgets.POLICY_MODEL_SCAN_ENV_KEYS,
+  } as unknown as Parameters<typeof resolveWhiteBoxHypothesisCapWith>[0]
+  assert.equal(resolveWhiteBoxHypothesisCapWith(whiteBoxTables, { env }), 12)
+  assert.equal(
+    budgets.resolveWhiteBoxHypothesisCap({ env }),
+    budgets.WHITEBOX_HYPOTHESIS_CAP_DEFAULTS.base,
+  )
+})
+
+test('moved resolvers default to the live process env when no env is passed', () => {
+  const sealsKey = budgets.RUN_SAFETY_BUDGET_ENV_KEYS.maxSealsPerRun
+  const verifyKey = budgets.VERIFY_SCRIPT_CAP_ENV_KEYS.maxSubmissions
+  const turnsKey = budgets.BRANCH_ECONOMY_ENV_KEYS.maxTurns
+  withLiveEnv({ [sealsKey]: '77', [verifyKey]: '9', [turnsKey]: '11' }, () => {
+    assert.equal(budgets.resolveRunSafetyBudgets().maxSealsPerRun, 77)
+    assert.equal(resolveCapPrimitive(undefined, sealsKey, 1, 1_000), 77)
+    assert.deepEqual(
+      {
+        cap: budgets.resolveVerifyScriptSubmissionCap().cap,
+        source: budgets.resolveVerifyScriptSubmissionCap().source,
+      },
+      { cap: 9, source: 'env' },
+    )
+    assert.equal(budgets.resolveBranchMaxTurns(), 11)
+    assert.equal(budgets.resolveBranchEconomyBudgets().maxTurns, 11)
+    assert.equal(
+      budgets.resolveRunSafetyBudgets({ env: {} }).maxSealsPerRun,
+      budgets.DEFAULT_MAX_SEALS_PER_RUN,
+    )
+  })
+  assert.equal(budgets.resolveVerifyScriptSubmissionCap().source, 'default')
+  assert.equal(
+    resolveVerifyScriptSubmissionCapWith(
+      {
+        VERIFY_SCRIPT_CAP_DEFAULTS: budgets.VERIFY_SCRIPT_CAP_DEFAULTS,
+        VERIFY_SCRIPT_CAP_HARD_CEILINGS: budgets.VERIFY_SCRIPT_CAP_HARD_CEILINGS,
+        VERIFY_SCRIPT_CAP_ENV_KEYS: { maxSubmissions: 'KOVO_TEST_SPLIT_VERIFY_CAP' },
+      } as unknown as Parameters<typeof resolveVerifyScriptSubmissionCapWith>[0],
+      { env: { KOVO_TEST_SPLIT_VERIFY_CAP: '20' } },
+    ).cap,
+    20,
+  )
+})
+
+test('RunAsyncPollBudgetLedger binds the facade ceilings and the live env', () => {
+  const ledger = new budgets.RunAsyncPollBudgetLedger({ maxTrackedRuns: 1 })
+  assert.ok(ledger instanceof RunAsyncPollBudgetLedgerBase)
+  assert.equal(ledger.consumeCall('run-a'), 1)
+  assert.throws(
+    () => ledger.consumeCall('run-b'),
+    /tracked-run safety budget capacity reached \(max 1 active runs; denials=1\)/,
+  )
+  assert.throws(() => ledger.consumeCall('  '), /requires an explicit non-empty runId/)
+  assert.deepEqual(ledger.getCapacityStats(), { trackedRuns: 1, capacityDenials: 1 })
+
+  withLiveEnv({ KOVO_MAX_ASYNC_POLL_CALLS_PER_RUN: '2' }, () => {
+    const live = new budgets.RunAsyncPollBudgetLedger()
+    live.consumeCall('run-c')
+    live.consumeCall('run-c')
+    assert.throws(
+      () => live.consumeCall('run-c'),
+      /run call budget exceeded \(max 2 per run; denied=1\)/,
+    )
+  })
+  const injected = new budgets.RunAsyncPollBudgetLedger({ env: {} })
+  for (let i = 0; i < budgets.DEFAULT_MAX_ASYNC_POLL_CALLS_PER_RUN; i += 1)
+    injected.consumeCall('run-d')
+  assert.throws(
+    () => injected.consumeCall('run-d'),
+    new RegExp(`max ${budgets.DEFAULT_MAX_ASYNC_POLL_CALLS_PER_RUN} per run`),
+  )
+})
