@@ -21,7 +21,7 @@ import {
 } from '../../run-safety-budgets.ts'
 import type { RouteGuardIRRecord } from '../route-ir/types.ts'
 import * as dao from './data-access-obligations.ts'
-import { ROLE_RANK } from './policy-model-extractor.ts'
+import { ROLE_LADDER, type NextServerActionBinding } from './policy-model-extractor.ts'
 import * as cg from './sink-callgraph-binder.ts'
 
 export type SinkFamily =
@@ -66,12 +66,8 @@ export interface CompiledSinkHypothesis {
   readonly suggestedOracle: string
   readonly summary: string
 }
-export interface SinkServerActionBinding {
-  readonly actionId: string
-  readonly exportName?: string
-  readonly actionName?: string
-  readonly pageRoute?: string
-}
+/** Phase-0 Server Action binding: the policy extractor's shape (one authoritative binding type for both consumers). */
+export type SinkServerActionBinding = NextServerActionBinding
 export interface CompileSinkHypothesesInput {
   readonly repoDir: string
   readonly allowedRelRoots?: readonly string[]
@@ -159,6 +155,8 @@ const EQ_OPS = new Set([
   ts.SyntaxKind.EqualsEqualsToken,
   ts.SyntaxKind.ExclamationEqualsToken,
 ])
+// kovo-cap: render:per-hypothesis code slice (lines before / total lines / chars per line) and summary chars in the briefing
+const RENDER = { before: 6, lines: 30, lineChars: 200, summaryChars: 240 } as const
 const norm = (s: string): string => s.toLowerCase().replace(/[_.-]/g, '')
 const has = (text: string, toks: readonly string[]): boolean => toks.some(t => text.includes(t))
 const fnv = (s: string): string => {
@@ -391,8 +389,18 @@ function headerFamily(e: Entry, g: cg.SinkCallGraph, extra: ReadonlySet<string>,
         dao.identifiersIn(a.getText(s.sf)).some(id => names.has(id)),
       )
       const where = propOf(objArg(s.c), 'where', s.sf)
+      // A second tenant-ownership key (canonical DAO stems) bound to a value NOT derived from the header.
+      const ownerKey = (p: ts.ObjectLiteralElementLike): boolean => {
+        const v = propOf(where, keyOf(p, s.sf), s.sf)
+        const ids = v ? dao.identifiersIn(v.getText(s.sf)) : []
+        return (
+          Boolean(dao.tenantStemOf(keyOf(p, s.sf))) &&
+          ids.length > 0 &&
+          !ids.some(id => names.has(id))
+        )
+      }
       const userScoped = Boolean(
-        where && /\buserId\b|\bmembers?\b|\buser\b/.test(where.getText(s.sf)),
+        where && ts.isObjectLiteralExpression(where) && where.properties.some(ownerKey),
       )
       return hit && (has(norm(s.callee), MEMBER_CALL) || userScoped)
     })
@@ -445,11 +453,13 @@ function stepUpFamily(e: Entry, g: cg.SinkCallGraph, emit: Emit): void {
     const off = (p: ts.ObjectLiteralElementLike): boolean =>
       FACTOR_KEYS.includes(norm(keyOf(p, sf))) &&
       ts.isPropertyAssignment(p) &&
-      /^(?:false|null)$/.test(p.initializer.getText(sf))
+      (p.initializer.kind === ts.SyntaxKind.FalseKeyword ||
+        p.initializer.kind === ts.SyntaxKind.NullKeyword)
     const disables = Boolean(
       data && ts.isObjectLiteralExpression(data) && data.properties.some(off),
     )
-    const deletes = norm(parts[parts.length - 2] ?? '') === 'user' && /^delete(?:many)?$/i.test(op)
+    const deletes =
+      norm(parts[parts.length - 2] ?? '') === 'user' && (op === 'delete' || op === 'deleteMany')
     if (!disables && !deletes && !FACTOR_CALLS.includes(norm(op))) continue
     const what = disables ? 'disables a second factor' : 'deletes the account'
     const why = `${r.name} ${what} without a step-up (TOTP / re-auth) check`
@@ -457,60 +467,89 @@ function stepUpFamily(e: Entry, g: cg.SinkCallGraph, emit: Emit): void {
   }
 }
 
+/** Name a reference expression ends in (`profile.email` / `email` -> `email`). */
+const refName = (a: ts.Expression): string =>
+  ts.isPropertyAccessExpression(a) ? a.name.text : ts.isIdentifier(a) ? a.text : ''
+
 function identityFamily(e: Entry, g: cg.SinkCallGraph, emit: Emit): void {
   if (!has(norm(`${e.rec.sourceFile} ${e.name} ${e.operationKey}`), IDENTITY_CTX)) return
   if (e.reached.some(r => has(norm(r.node.getText(g.sourceFile(r.file)!)), VERIFIED))) return
-  let byEmail = false
+  const located = new Set<string>()
   for (const { r, sf, c, parts, op } of sitesOf(e, g)) {
     const model = norm(parts[parts.length - 2] ?? '')
-    const where = propOf(objArg(c), 'where', sf)
-    if (
-      (model === 'user' && where && keysOf(where, sf).includes('email')) ||
-      /^(?:find|get)User(?:By)?Email$/i.test(op)
-    ) {
-      byEmail = true
+    const arg0 = objArg(c)
+    const where = propOf(arg0, 'where', sf)
+    // Located by email: a `where: { email }` user lookup, or any lookup call taking an `email` reference argument.
+    const byKey = model === 'user' && where && keysOf(where, sf).includes('email')
+    if (byKey || c.arguments.some(a => refName(a) === 'email')) {
+      located.add(resultVar(c) ?? '')
       continue
     }
+    if (!located.size) continue
     const linkModel = LINK_MODELS.includes(model) && (op === 'create' || op === 'upsert')
+    const data = propOf(arg0, 'data', sf)
+    const relWrite = (p: ts.ObjectLiteralElementLike): boolean => {
+      const v = propOf(data, keyOf(p, sf), sf)
+      return Boolean(propOf(v, 'create', sf) ?? propOf(v, 'connect', sf))
+    }
     const nested =
       op === 'update' &&
       model === 'user' &&
-      /accounts?\s*:\s*\{\s*(?:create|connect)/.test(c.getText(sf))
-    if (
-      !byEmail ||
-      !(linkModel || nested || /^(?:link|merge|connect)(?:Account|Identity|User)/i.test(op))
-    )
-      continue
+      Boolean(data && ts.isObjectLiteralExpression(data) && data.properties.some(relWrite))
+    // A payload binding the located row to caller-supplied identity data (`link({ userId: existing.id, ...profile })`).
+    const binds = c.arguments.some(a => {
+      const ids = ts.isObjectLiteralExpression(a) ? dao.identifiersIn(a.getText(sf)) : []
+      return (
+        ids.some(id => located.has(id)) && ids.some(id => r.tainted.has(id) && !located.has(id))
+      )
+    })
+    if (!(linkModel || nested || binds)) continue
     const why = `${r.name} links an existing user located by email without an email-verified check`
     return emit('unverified_identity_merge', r, lineOf(sf, c), ['email'], why)
   }
 }
 
-/** Entry tier evidence: IR guard chain + guard calls / role literals in the handler and 1st hop. */
+/** Single-word string literals (incl. array elements): role-literal candidates ranked ONLY by the canonical ladder. */
+const roleLits = (ns: readonly ts.Node[]): cg.GuardEvidence[] =>
+  ns
+    .flatMap(n => (ts.isArrayLiteralExpression(n) ? [...n.elements] : [n]))
+    .filter(ts.isStringLiteralLike)
+    .filter(x => /^\w+$/.test(x.text))
+    .map(x => ({ kind: 'role', token: x.text }))
+
+/**
+ * Entry tier evidence (structural): IR guard chain (a route-level gate), guard-call shapes + their role literals, and
+ * role literals compared / membership-tested in the handler and 1st hop. Second-factor callees reuse {@link STEP_UP_CALL}.
+ */
 function entryTier(e: Entry, g: cg.SinkCallGraph): cg.PrivilegeTier {
-  const texts = [...e.rec.guardChain]
-  const lits = (ns: readonly ts.Node[]): string[] =>
-    ns.filter(ts.isStringLiteralLike).map(x => x.text)
+  const ev: cg.GuardEvidence[] = e.rec.guardChain.map(token => ({ kind: 'role', token }))
+  if (ev.length) ev.push({ kind: 'identity_gate' })
+  if (e.rec.guardChain.some(n => has(norm(n), STEP_UP_CALL))) ev.push({ kind: 'step_up' })
   for (const s of sitesOf(e, g)) {
-    const roleArgs = s.c.arguments.some(a => /role/i.test(a.getText(s.sf)))
-    const guardish = has(norm(s.op), OWNER_CALL) || /role/i.test(s.callee) || roleArgs
-    if (s.r.depth <= 1 && guardish) texts.push(s.callee, ...lits(s.c.arguments))
+    if (s.r.depth > 1 || !has(norm(s.op), OWNER_CALL)) continue
+    if (has(norm(s.callee), STEP_UP_CALL)) ev.push({ kind: 'step_up' })
+    ev.push(
+      { kind: 'role', token: s.callee },
+      ...roleLits(s.c.arguments),
+      ...cg.lookupCallEvidence(s.c),
+    )
   }
   for (const r of e.reached.filter(x => x.depth <= 1)) {
-    const sf = g.sourceFile(r.file)!
-    const holderText = (n: ts.Node): string =>
-      (ts.isCallExpression(n.parent) ? n.parent.expression : n.parent).getText(sf)
     const visit = (n: ts.Node): void => {
-      if (ts.isBinaryExpression(n) && /role/i.test(n.left.getText(sf)))
-        texts.push(...lits([n.right]))
-      if (ts.isArrayLiteralExpression(n) && /role/i.test(holderText(n))) {
-        texts.push(...lits(n.elements))
-      }
+      if (ts.isBinaryExpression(n) && EQ_OPS.has(n.operatorToken.kind))
+        ev.push(...roleLits([n.left, n.right]))
+      const recv = n.parent
+      if (
+        ts.isArrayLiteralExpression(n) &&
+        ts.isPropertyAccessExpression(recv) &&
+        ts.isCallExpression(recv.parent)
+      )
+        ev.push(...roleLits([n]))
       ts.forEachChild(n, visit)
     }
     if (r.node.body) visit(r.node.body)
   }
-  return cg.privilegeTierOf(texts, ROLE_RANK)
+  return cg.privilegeTierOf(ev, ROLE_LADDER)
 }
 
 function roleTierFamily(entries: readonly Entry[], mk: (e: Entry) => Emit): void {
@@ -551,7 +590,8 @@ function polyglotEntry(e: Entry, text: string, extra: ReadonlySet<string>, emit:
   const at = { file: e.rec.sourceFile, depth: 0 }
   const indent = (l: string): number => l.length - l.trimStart().length
   const opener = /^\s*(?:def |func |public |private |@|class |end\b|})/
-  let end = Math.min(lines.length, start + 120)
+  // The body ends at the next declaration opener at or above the handler's indentation (else EOF).
+  let end = lines.length
   for (let i = start + 2; i < end; i += 1) {
     if (
       lines[i]!.trim() &&
@@ -590,7 +630,7 @@ function polyglotEntry(e: Entry, text: string, extra: ReadonlySet<string>, emit:
   emit('step_up_factor_omission', at, e.rec.line, [], why)
 }
 
-/** SDL root fields with no IR record bind to a same-named resolver member in a resolver file. */
+/** SDL root fields with no IR record bind to a same-named resolver member (AST, see {@link cg.resolverMemberLine}). */
 function sdlRecords(
   ops: readonly dao.GraphqlSdlOperation[],
   records: readonly RouteGuardIRRecord[],
@@ -601,12 +641,10 @@ function sdlRecords(
   for (const op of ops) {
     const pathTemplate = `#gql:${op.field}`
     const method = op.type.toUpperCase()
-    for (const [rel, text] of seen.has(pathTemplate) ? [] : g.files) {
-      if (!cg.isTsLike(rel) || !/resolver/i.test(rel + text.slice(0, 4_000))) continue
-      const tail = (i: number): string => text.slice(i + op.field.length, i + op.field.length + 40)
-      const at = dao.wordOccurrences(text, op.field).find(i => /^\s*[:(]/.test(tail(i)))
-      if (at === undefined) continue
-      const line = text.slice(0, at).split('\n').length
+    for (const rel of seen.has(pathTemplate) ? [] : g.files.keys()) {
+      const sf = cg.isTsLike(rel) ? g.sourceFile(rel) : undefined
+      const line = sf && cg.resolverMemberLine(sf, op.field, op.type)
+      if (!line) continue
       const opKey = `graphql:${method} ${pathTemplate}`
       const extra = {
         mountChain: [],
@@ -653,9 +691,11 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
     (kind, at, line, unbound, summary) => {
       const key = `${kind}|${at.file}|${line}|${entry.rec.sourceFile}|${entry.rec.line}`
       if (out.has(key)) return
-      const from = Math.max(0, line - 6)
-      const raw = (g.files.get(at.file) ?? '').split('\n').slice(from, from + 30)
-      let codeSlice = raw.map(l => (l.length > 200 ? `${l.slice(0, 200)}…` : l)).join('\n')
+      const from = Math.max(0, line - RENDER.before)
+      const raw = (g.files.get(at.file) ?? '').split('\n').slice(from, from + RENDER.lines)
+      const clip = (l: string): string =>
+        l.length > RENDER.lineChars ? `${l.slice(0, RENDER.lineChars)}…` : l
+      let codeSlice = raw.map(clip).join('\n')
       if (briefingChars + codeSlice.length > APP_KNOWLEDGE_BRIEFING_MAX_CHARS) {
         codeSlice = ''
         slicesDropped += 1
@@ -681,7 +721,7 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
         ...entrypoint,
         codeSlice,
         suggestedOracle,
-        summary: summary.slice(0, 240),
+        summary: summary.slice(0, RENDER.summaryChars),
       })
     }
   const entries: Entry[] = []
@@ -694,7 +734,7 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
     const mark = rec.opKey.indexOf('#action:')
     const actionName = mark >= 0 ? rec.opKey.slice(mark + 8) : undefined
     const bound = actionName ? actions.get(actionName.toLowerCase()) : undefined
-    const page = bound ? `POST ${bound.pageRoute ?? rec.pathTemplate}` : ''
+    const page = bound ? `POST ${bound.pageRoute ?? bound.pagePath ?? rec.pathTemplate}` : ''
     const base = {
       rec,
       kind: poly ? ('polyglot_controller' as const) : rec.protocol,

@@ -518,8 +518,10 @@ export function verifiedSecondaryReference(windowText: string, stem: string, fkN
   // Parameter-bound: a lookup only verifies when it consumes the FK AND is tenant-scoped (or its row flows into a check).
   for (const probe of [`.${stem}.find`, `.${stem}s.find`, `${stem}.objects.get`, `${stem}.objects.filter`, `${stem}.find(`, `${stem}.findby`, `${stem}repository.findby`, `get${stem}`, `load${stem}`]) {
     for (let at = lower.indexOf(probe); at >= 0; at = lower.indexOf(probe, at + probe.length)) {
-      const open = lower.indexOf('(', at)
-      const args = open >= 0 && open - at <= probe.length + 24 ? balancedSlice(lower, open, 1_200) : ''
+      // The call's `(` must directly follow the probed identifier (`.user.findFirst(`), never a later unrelated call.
+      let open = at + probe.length - (probe.endsWith('(') ? 1 : 0)
+      while (isIdentChar(lower[open])) open += 1
+      const args = lower[open] === '(' ? balancedSlice(lower, open) : ''
       if (!args.includes(fkLower) && !identifiersIn(args).some(id => fieldStem(id) === stem)) continue
       if (tenantStemsIn(args).some(s => s !== stem)) return true
       const row = /(?:const|let|var)\s+([a-z_$][\w$]*)\s*=\s*(?:await\s+)?[\w$.]*$/.exec(lower.slice(Math.max(0, lower.lastIndexOf('\n', at)), at))?.[1]

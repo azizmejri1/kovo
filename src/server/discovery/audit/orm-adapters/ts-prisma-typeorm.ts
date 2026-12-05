@@ -230,8 +230,8 @@ function secondaryFkBindings(
   }
   // Nested relation writes: `rel: { connect: { id } }` plus `connect: [{ id }]`, `set: [...]`, `connectOrCreate: {...}`.
   const nested = [
-    ...dataText.matchAll(/([A-Za-z_$][\w$]*)\s*:\s*\{\s*connect\s*:\s*\{([^}]{0,200})\}/g),
-    ...dataText.matchAll(/([A-Za-z_$][\w$]*)\s*:\s*\{\s*(?:connect\s*:\s*\[|set\s*:\s*\[?|connectOrCreate\s*:)\s*\{([^}]{0,200})\}/g),
+    ...dataText.matchAll(/([A-Za-z_$][\w$]*)\s*:\s*\{\s*connect\s*:\s*\{([^}]*)\}/g),
+    ...dataText.matchAll(/([A-Za-z_$][\w$]*)\s*:\s*\{\s*(?:connect\s*:\s*\[|set\s*:\s*\[?|connectOrCreate\s*:)\s*\{([^}]*)\}/g),
   ]
   for (const m of nested) {
     const stem = fieldStem(m[1]!), value = m[2]!.toLowerCase()
@@ -311,14 +311,26 @@ function scanTypeorm(ctx: FileCtx): void {
   }
 }
 
+/** End of the statement starting at `from`: a `;` or a newline at bracket depth 0 not followed by a `.` continuation line. */
+function statementEnd(text: string, from: number): number {
+  let depth = 0
+  for (let i = from; i < text.length; i += 1) {
+    const ch = text[i]!
+    if (ch === '(' || ch === '{' || ch === '[') depth += 1
+    else if (ch === ')' || ch === '}' || ch === ']') depth -= 1
+    else if (depth <= 0 && (ch === ';' || (ch === '\n' && !/^[ \t]*\./.test(text.slice(i + 1, text.indexOf('\n', i + 1) >>> 0))))) return i
+  }
+  return text.length
+}
+
 /** `repo.createQueryBuilder('a').where('a.id = :id', { id }).andWhere(...)` -> one PK-read site over the filtered columns. */
 function queryBuilderAccess(ctx: FileCtx, repoVar: string, entity: string, scope: string | undefined): void {
   const text = ctx.f.text, needle = `${repoVar}.createQueryBuilder(`
   for (let idx = text.indexOf(needle); idx >= 0; idx = text.indexOf(needle, idx + needle.length)) {
     if (isIdentChar(text[idx - 1])) continue
-    const stmtEnd = text.indexOf(';', idx), chain = text.slice(idx, stmtEnd < 0 ? idx + 2_000 : Math.min(stmtEnd, idx + 2_000))
+    const chain = text.slice(idx, statementEnd(text, idx))
     const cols: string[] = []
-    for (const m of chain.matchAll(/\.(?:where|andWhere)\(\s*['"`]([^'"`]{0,300})['"`]/g)) for (const c of m[1]!.matchAll(/\.([A-Za-z_$][\w$]*)/g)) cols.push(c[1]!)
+    for (const m of chain.matchAll(/\.(?:where|andWhere)\(\s*['"`]([^'"`]*)['"`]/g)) for (const c of m[1]!.matchAll(/\.([A-Za-z_$][\w$]*)/g)) cols.push(c[1]!)
     if (cols.length === 0) continue
     const op = chain.includes('.delete()') ? 'delete' : chain.includes('.update(') ? 'update' : 'findOne'
     emitAccess(ctx, entity, op, TYPEORM_OPS[op]!, idx, '', [...cols, ...(scope ? [scope] : [])].join(', '))

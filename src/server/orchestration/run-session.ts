@@ -34,6 +34,11 @@ import {
   extractPolicyModel,
   type MissingRoleGuardLead,
 } from '../discovery/audit/policy-model-extractor.ts'
+import {
+  compileSinkHypotheses,
+  type CompiledSinkHypothesis,
+} from '../discovery/audit/sink-hypothesis-compiler.ts'
+import { extractRouteGuardIR } from '../discovery/route-ir/index.ts'
 import { cloneWorkerPersona } from '../session-isolation.ts'
 import type { Run } from '../store.ts'
 import {
@@ -108,6 +113,8 @@ export interface RunSession extends LiveRunSession {
   digest(): RunSessionDigest
   /** Close a session no turn source settled (resources only, run row untouched) and drain `graph.scope`. */
   dispose(): Promise<RunScopeDrainReport>
+  /** C21 white-box route-bound sink hypotheses (kernel leads, never findings); empty on black-box runs. */
+  readonly sinkHypotheses: readonly CompiledSinkHypothesis[]
 }
 
 interface SessionPersonas {
@@ -165,6 +172,7 @@ interface StaticAdvisory {
   readonly diskSdlOperations: readonly GraphqlSdlOperation[]
   readonly policyLeads: readonly MissingRoleGuardLead[]
   readonly hostRolePremises: readonly IntraTenantRolePremise[]
+  readonly sinkHypotheses: readonly CompiledSinkHypothesis[]
 }
 
 /** Static white-box advisory (policy model + SDL, and ORM obligations for the null source); degraded stages are one event. */
@@ -177,7 +185,13 @@ function collectStaticAdvisory(
   runtimeServerActions: ReturnType<typeof loadRuntimeServerActionsFromStorage>,
 ): StaticAdvisory {
   if (!repoDir || graph.signal.aborted)
-    return { obligations: [], diskSdlOperations: [], policyLeads: [], hostRolePremises: [] }
+    return {
+      obligations: [],
+      diskSdlOperations: [],
+      policyLeads: [],
+      hostRolePremises: [],
+      sinkHypotheses: [],
+    }
   const actions = runtimeServerActions.length > 0 ? { runtimeServerActions } : {}
   const policyStage = degradeTo(
     attempt('session.policy_model', () => extractPolicyModel({ repoRoot: repoDir, ...actions })),
@@ -193,7 +207,19 @@ function collectStaticAdvisory(
     ),
     null,
   )
-  reportDegradedStages([policyStage, dataStage], (message, detail) =>
+  // C21: unified route IR -> 0-2 hop sink hypotheses, sharing the disk SDL operations + Phase-0 Server Action bindings.
+  const sinkStage = degradeTo(
+    attempt('session.sink_hypotheses', () =>
+      compileSinkHypotheses({
+        repoDir,
+        routeIr: extractRouteGuardIR({ root: repoDir, signal: graph.signal }).records,
+        sdlOperations: dataStage.value?.sdlOperations ?? [],
+        ...actions,
+      }),
+    ),
+    null,
+  )
+  reportDegradedStages([policyStage, dataStage, sinkStage], (message, detail) =>
     graph.storage.event(run.id, 'session.advisory_stage.degraded', message, {
       assignmentId,
       ...detail,
@@ -206,6 +232,7 @@ function collectStaticAdvisory(
     hostRolePremises: policyStage.value
       ? buildHostRolePremisesFromPolicy(policyStage.value.rolePremises)
       : [],
+    sinkHypotheses: sinkStage.value?.hypotheses ?? [],
   }
 }
 
@@ -338,6 +365,7 @@ export function openRunSession(
     obligations: statics.obligations,
     policyLeads: statics.policyLeads,
     hostRolePremises: statics.hostRolePremises,
+    sinkHypotheses: statics.sinkHypotheses,
     reviewLeadEscrow,
     sdlOperations: mergeGraphqlSdlOperations(
       statics.diskSdlOperations,

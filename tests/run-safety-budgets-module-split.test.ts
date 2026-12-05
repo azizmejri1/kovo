@@ -122,15 +122,12 @@ const FACADE_RUNTIME_EXPORTS = [
   'resolveMatrixSweepConfirmReserveMs',
   'resolveMatrixSweepUnboundFallbackCap',
   'resolveNextChunkFetchBudget',
-  // C21 sink-compiler / knowledge / working-set physical ceilings
+  // C21 sink-compiler / knowledge physical ceilings
   'NEXT_ACTIONS_PER_CHUNK_MAX',
   'NEXT_ACTIONS_PER_ORIGIN_MAX',
   'MAX_SINK_CALL_DEPTH',
+  'SINK_REACH_FANOUT_MAX',
   'APP_KNOWLEDGE_BRIEFING_MAX_CHARS',
-  'WORKING_SET_COMPACT_CHARS_DEFAULT',
-  'SANDBOX_REPL_POOL_HARD_MAX',
-  'resolveWorkingSetCompactChars',
-  'resolveSandboxReplPoolCapacity',
   'resolvePolicyModelScanBudget',
   'resolvePrepassRequestCeiling',
   'resolveRepoBashPoolSize',

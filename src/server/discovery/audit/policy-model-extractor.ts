@@ -25,7 +25,7 @@ import {
   classRoutePrefix, collectCalleeGuards, decoratorRoutePath, dropVacuousGuards, isOptOutGuard, nestGuardShape, nonRestrictiveRoleCheck, roleKeyGuardPart, stripOptOutGuards, unanchoredRouteHint,
 } from './policy-callee-guards.ts'; import { collectVacuousGuardNames, maskDeadCode } from './guard-body-liveness.ts'
 import { builderGuardHits, collectBuilderGuardRoles } from './policy-builder-guards.ts' // `role_procedure`: structural `.use()` builders
-import { privilegeTierOf } from './sink-callgraph-binder.ts' // C21 privilege-tier lattice
+import { denyLineEvidence, privilegeTierOf, type RoleLadder } from './sink-callgraph-binder.ts' // C21 privilege-tier lattice
 
 export type PolicyLanguage = 'typescript' | 'python' | 'ruby' | 'go' | 'php' | 'java'
 export type PolicyGuardKind = 'role_decorator' | 'permission_decorator' | 'role_call' | 'ability_check' | 'role_comparison' | 'role_flag'
@@ -84,6 +84,8 @@ export interface PolicyModel {
 export const ROLE_RANK: readonly string[] = [
   'superadmin', 'owner', 'admin', 'manager', 'maintainer', 'moderator', 'staff', 'billing', 'editor', 'member', 'viewer', 'guest',
 ]
+/** Canonical tier ladder for the C21 lattice: ranks at or above `admin` are `tenant_admin_or_owner`. */
+export const ROLE_LADDER: RoleLadder = { roles: ROLE_RANK, adminRank: ROLE_RANK.indexOf('admin') }
 const PRIVILEGED_ROLES: ReadonlySet<string> = new Set(['superadmin', 'owner', 'admin', 'manager', 'maintainer', 'moderator', 'staff'])
 const ROLE_ALIASES: Readonly<Record<string, string>> = { superuser: 'superadmin', administrator: 'admin', sysadmin: 'superadmin' }
 const NAME_ROLE_WORDS: readonly string[] = ['superadmin', 'superuser', 'owner', 'admin', 'staff', 'manager', 'maintainer', 'moderator']
@@ -254,7 +256,9 @@ const DENY_SIGNAL_RE =
 /** Deny lines (+ their condition line) classified on the tier lattice: a member / authn-only deny is a weak guard, not a veto. */
 const opaqueDeny = (body: readonly string[]): boolean => {
   const at = body.flatMap((l, k) => (DENY_SIGNAL_RE.test(l) ? [body[k - 1] ?? '', l] : []))
-  const tier = privilegeTierOf(at.flatMap(l => [...identifiersIn(stripStrings(l)), /["'`](\w+)["'`]/.exec(l)?.[1] ?? '']), ROLE_RANK)
+  const roles = at.flatMap(l => [...identifiersIn(stripStrings(l)), /["'`](\w+)["'`]/.exec(l)?.[1] ?? ''])
+    .map(token => ({ kind: 'role' as const, token }))
+  const tier = privilegeTierOf([...roles, ...denyLineEvidence(at)], ROLE_LADDER)
   return at.length > 0 && tier !== 'authenticated' && tier !== 'tenant_member'
 }
 const ROUTE_DECO_RE = /@(?:(Get|Post|Put|Patch|Delete|All)(?:Mapping)?|\w+\.(get|post|put|patch|delete|route))\(\s*(?:value\s*=\s*|path\s*=\s*)?['"]?([^'")]*)/

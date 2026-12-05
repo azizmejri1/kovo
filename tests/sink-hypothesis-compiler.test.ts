@@ -11,8 +11,11 @@ import {
   compileSinkHypotheses,
   type CompiledSinkHypothesis,
 } from '../src/server/discovery/audit/sink-hypothesis-compiler.ts'
-import { privilegeTierOf } from '../src/server/discovery/audit/sink-callgraph-binder.ts'
-import { ROLE_RANK } from '../src/server/discovery/audit/policy-model-extractor.ts'
+import {
+  denyLineEvidence,
+  privilegeTierOf,
+} from '../src/server/discovery/audit/sink-callgraph-binder.ts'
+import { ROLE_LADDER, ROLE_RANK } from '../src/server/discovery/audit/policy-model-extractor.ts'
 import { extractRouteGuardIR } from '../src/server/discovery/route-ir/index.ts'
 
 const roots: string[] = []
@@ -374,12 +377,52 @@ describe('sink hypothesis compiler', () => {
     assert.ok(scoped.every(h => h.entrypointFile.startsWith('services/')))
   })
 
-  it('classifies guards into the privilege-tier lattice', () => {
-    assert.equal(privilegeTierOf([], ROLE_RANK), 'public')
-    assert.equal(privilegeTierOf(['requireAuth'], ROLE_RANK), 'authenticated')
-    assert.equal(privilegeTierOf(['MANAGER'], ROLE_RANK), 'tenant_member')
-    assert.equal(privilegeTierOf(['requireAuth', 'OWNER'], ROLE_RANK), 'tenant_admin_or_owner')
-    assert.equal(privilegeTierOf(['verifyTotpCode'], ROLE_RANK), 'step_up_mfa')
+  it('classifies structural guard evidence into the privilege-tier lattice (ladder-only roles)', () => {
+    const role = (token: string) => ({ kind: 'role' as const, token })
+    assert.equal(privilegeTierOf([], ROLE_LADDER), 'public')
+    assert.equal(privilegeTierOf([role('requireAuth')], ROLE_LADDER), 'public')
+    assert.equal(privilegeTierOf([{ kind: 'identity_gate' }], ROLE_LADDER), 'authenticated')
+    assert.equal(privilegeTierOf([role('MANAGER')], ROLE_LADDER), 'tenant_member')
+    assert.equal(privilegeTierOf([{ kind: 'resource_binding' }], ROLE_LADDER), 'tenant_member')
+    assert.equal(
+      privilegeTierOf([{ kind: 'identity_gate' }, role('OWNER')], ROLE_LADDER),
+      'tenant_admin_or_owner',
+    )
+    assert.equal(privilegeTierOf([{ kind: 'step_up' }], ROLE_LADDER), 'step_up_mfa')
+    // The admin threshold comes from the caller's ladder, not a binder-side role word.
+    assert.equal(
+      privilegeTierOf([role('MANAGER')], {
+        roles: ROLE_RANK,
+        adminRank: ROLE_RANK.indexOf('manager'),
+      }),
+      'tenant_admin_or_owner',
+    )
+  })
+  it('derives deny-gate evidence from AST shape: binding vs identity vs opaque literal checks', () => {
+    const kinds = (src: string) => denyLineEvidence(src.split('\n')).map(e => e.kind)
+    assert.deepEqual(
+      kinds(
+        'const m = await svc.membership(id, req.user.id)\nif (!m) throw new ForbiddenException()',
+      ),
+      ['resource_binding'],
+    )
+    assert.deepEqual(
+      kinds('const s = await getServerSession()\nif (!s) return res.status(401).end()'),
+      ['identity_gate'],
+    )
+    assert.deepEqual(
+      kinds("if (!(await policy.check(req.user, 'team:delete'))) throw new ForbiddenException()"),
+      [],
+    )
+    // A decision call tested directly is opaque policy, whatever its argument shape.
+    assert.deepEqual(
+      kinds('if (!(await svc.canEdit(doc, req.user))) throw new ForbiddenException()'),
+      [],
+    )
+    // An operand that does not resolve to a lookup in the window stays opaque (conservative).
+    assert.deepEqual(kinds('if (!allowed) throw new ForbiddenException()'), [])
+    // A presence test that does not deny is not a gate.
+    assert.deepEqual(kinds('const s = await getServerSession()\nif (!s) log(s)'), [])
   })
 })
 
@@ -441,6 +484,74 @@ export const getDocumentAction = authActionClient
     return doc
   })
 `
+
+describe('sink hypothesis compiler: structural (AST) replacements for lexical heuristics', () => {
+  const sdlHits = (resolvers: string) =>
+    compileSinkHypotheses({
+      repoDir: repo({
+        'src/db.ts': 'export const prisma: any = {}\n',
+        'src/graphql/schema.ts': resolvers,
+      }),
+      routeIr: [],
+      sdlOperations: [{ type: 'Mutation', field: 'renameDoc', file: 'schema.graphql', line: 1 }],
+    }).hypotheses
+  const resolverMap = (rootKey: string): string => `import { prisma } from '../db'
+export const resolvers = {
+  ${rootKey}: {
+    renameDoc: async (_parent: unknown, args: { id: string; title: string }) =>
+      prisma.doc.update({ where: { id: args.id }, data: { title: args.title } }),
+  },
+}
+`
+  it('binds an SDL root field to its resolver-map member by GraphQL root-type key (no file-name heuristic)', () => {
+    const hit = sdlHits(resolverMap('Mutation')).find(h => h.kind === 'unscoped_orm_access')
+    assert.ok(hit)
+    assert.equal(hit.entrypointKind, 'graphql')
+    assert.ok(hit.operationKey.includes('#gql:renameDoc'), hit.operationKey)
+    assert.deepEqual(sdlHits(resolverMap('Helpers')), [])
+  })
+
+  const headerRepo = (where: string) =>
+    compile(
+      repo({
+        'src/server.ts': `import express from 'express'
+declare const prisma: any
+const app = express()
+app.get('/reports', async (req, res) => {
+  const teamId = req.headers['x-team-id'] as string
+  res.json(await prisma.report.findMany({ where: ${where} }))
+})
+`,
+      }),
+    ).filter(h => h.kind === 'unchecked_tenant_header')
+  it('treats a second tenant-ownership key not derived from the header as the membership predicate', () => {
+    assert.equal(headerRepo('{ teamId, status: req.query.status }').length, 1)
+    assert.deepEqual(headerRepo('{ teamId, userId: req.user.id }'), [])
+  })
+
+  const callbackRepo = (call: string) =>
+    compile(
+      repo({
+        'src/app/api/auth/callback/route.ts': `declare function getUserByEmail(email: string): Promise<{ id: string } | null>
+declare function linkIdentity(input: object): Promise<void>
+declare function notify(input: object): Promise<void>
+export async function POST(req: Request) {
+  const profile = await req.json()
+  const existing = await getUserByEmail(profile.email)
+  if (existing) await ${call}
+  return new Response('ok')
+}
+`,
+      }),
+    ).filter(h => h.kind === 'unverified_identity_merge')
+  it('flags a payload binding an email-located user to caller identity data, not a payload carrying only the row', () => {
+    assert.equal(
+      callbackRepo('linkIdentity({ userId: existing.id, provider: profile.provider })').length,
+      1,
+    )
+    assert.deepEqual(callbackRepo('notify({ userId: existing.id })'), [])
+  })
+})
 
 describe('data-access obligations: AST builder unwrapping + parameter-bound dominance', async () => {
   const { collectDataAccessObligations } =
@@ -556,22 +667,10 @@ export class TeamController {
 
 describe('C21 physical budget ceilings', async () => {
   const b = await import('../src/server/run-safety-budgets.ts')
-  it('registers generous OOM ceilings with bounded resolvers', () => {
+  it('registers generous OOM ceilings', () => {
     assert.equal(b.NEXT_ACTIONS_PER_CHUNK_MAX, 500)
     assert.equal(b.NEXT_ACTIONS_PER_ORIGIN_MAX, 2_000)
     assert.equal(b.MAX_SINK_CALL_DEPTH, 3)
     assert.equal(b.APP_KNOWLEDGE_BRIEFING_MAX_CHARS, 64_000)
-    assert.equal(
-      b.resolveWorkingSetCompactChars(undefined, {}),
-      b.WORKING_SET_COMPACT_CHARS_DEFAULT,
-    )
-    assert.equal(
-      b.resolveWorkingSetCompactChars(undefined, { KOVO_WORKING_SET_COMPACT_CHARS: '1000' }),
-      1_000,
-    )
-    assert.equal(b.resolveWorkingSetCompactChars(Number.MAX_SAFE_INTEGER, {}), 4_000_000)
-    assert.equal(b.resolveSandboxReplPoolCapacity(0), 1)
-    assert.equal(b.resolveSandboxReplPoolCapacity(6), 6)
-    assert.equal(b.resolveSandboxReplPoolCapacity(1_000), b.SANDBOX_REPL_POOL_HARD_MAX)
   })
 })
