@@ -6,6 +6,8 @@
  *    on an explicit, non-expired ticketed allowlist tracking its wiring stream).
  * 2. Verifies missing agentic cost telemetry produces `null` (NEVER coerced to `0`),
  *    `computeCostPerConfirmed(null, N)` returns `null`, and legitimate `--no-llm` rows keep `0`.
+ * 3. Verifies `wastedUsd` is produced from run token telemetry (`retryStallWasteUsd`) with the same
+ *    honesty rules: exact value when reported, `null` when agentic telemetry is absent, `0` for `--no-llm`.
  */
 import assert from 'node:assert/strict'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
@@ -37,15 +39,7 @@ interface TicketedFieldAllowlistEntry {
  * Every entry requires `{ field, owner, ticket, expires, reason }` and fails once expired or
  * once a non-test producer lands (prune-fail).
  */
-const TICKETED_UNPRODUCED_LEDGER_FIELDS: readonly TicketedFieldAllowlistEntry[] = [
-  {
-    field: 'wastedUsd',
-    owner: 'r3-02-stream-b',
-    ticket: 'R3-02-STREAM-B-WASTED-USD',
-    expires: '2026-12-31',
-    reason: 'Record-only wasted spend telemetry; pending Stream B runner wiring from getRunTokenTelemetrySummary().retryStallWasteUsd.',
-  },
-]
+const TICKETED_UNPRODUCED_LEDGER_FIELDS: readonly TicketedFieldAllowlistEntry[] = []
 
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'out', 'coverage'])
 const TEST_FILE_RE = /(?:^|\/)(?:tests?|__tests__)\/|(?:\.test|\.spec)\.[^./\\]+$/i
@@ -285,5 +279,61 @@ describe('R3-09 Honest missing agentic cost (null, never coerced to 0)', () => {
     const cmp = compareLedgerRows(noLlmRow, agenticRow)
     assert.equal(cmp.costDeltaUsd, null, 'costDeltaUsd MUST be null when either row has null costUsd')
     assert.equal(cmp.costPerConfirmedDelta, null, 'costPerConfirmedDelta MUST be null when either row has null costUsd')
+  })
+})
+
+describe('Ledger wastedUsd producer (run token telemetry retryStallWasteUsd)', () => {
+  const ledgerInput = (cell: Record<string, unknown>, extra: { wastedUsd?: number | null } = {}) => ({
+    cell,
+    suite: 'realistic-bench' as const,
+    gitSha: resolveGitState(REPO_ROOT).gitSha,
+    dirty: false,
+    benchmarkVersion: HASH_A,
+    effectiveConfigHash: HASH_B,
+    ...extra,
+  })
+  const baseCell = { app: 'acme-saas', seed: 42, targets: 10, confirmed: 4 }
+
+  test('ScorecardReader.read populates wastedUsd from every telemetry source and keeps honest null/0 when absent', () => {
+    const flat = ScorecardReader.read({ ...baseCell, llm: 'agentic', totalCostUsd: 1.25, retryStallWasteUsd: 0.09 })
+    assert.equal(flat.wastedUsd, 0.09)
+    const explicit = ScorecardReader.read({ ...baseCell, llm: 'agentic', wastedUsd: 0.42, retryStallWasteUsd: 0.09 })
+    assert.equal(explicit.wastedUsd, 0.42, 'explicit scorecard wastedUsd wins over the raw telemetry field')
+    const nested = ScorecardReader.read({ ...baseCell, llm: 'agentic', tokenTelemetry: { retryStallWasteUsd: 0.00205 } })
+    assert.equal(nested.wastedUsd, 0.00205)
+    const fromMeta = ScorecardReader.read({ ...baseCell, llm: 'agentic' }, { wastedUsd: 0.3 })
+    assert.equal(fromMeta.wastedUsd, 0.3)
+    const reportedZero = ScorecardReader.read({ ...baseCell, llm: 'agentic', retryStallWasteUsd: 0 })
+    assert.equal(reportedZero.wastedUsd, 0, 'a reported zero waste stays 0')
+
+    const agenticMissing = ScorecardReader.read({ ...baseCell, llm: 'agentic', totalCostUsd: 1.25 })
+    assert.equal(agenticMissing.wastedUsd, null, 'absent agentic waste telemetry MUST be null, never 0')
+    const malformed = ScorecardReader.read({ ...baseCell, llm: 'agentic', retryStallWasteUsd: 'n/a' })
+    assert.equal(malformed.wastedUsd, null, 'non-numeric waste telemetry MUST be null')
+    const failedAgentic = ScorecardReader.read(null, { app: 'acme-saas', llm: 'agentic' })
+    assert.equal(failedAgentic.wastedUsd, null)
+
+    const noLlm = ScorecardReader.read({ ...baseCell, llm: 'deterministic-no-llm' })
+    assert.equal(noLlm.wastedUsd, 0, '--no-llm waste MUST stay 0')
+    const failedNoLlm = ScorecardReader.read(null, { app: 'acme-saas', llm: 'deterministic-no-llm' })
+    assert.equal(failedNoLlm.wastedUsd, 0)
+  })
+
+  test('buildLedgerRow writes the real wastedUsd, honest null when missing, and compareLedgerRows deltas it', () => {
+    const withWaste = buildLedgerRow(ledgerInput({ ...baseCell, llm: 'agentic', totalCostUsd: 2, retryStallWasteUsd: 0.5 }))
+    assert.equal(withWaste.wastedUsd, 0.5)
+    const missing = buildLedgerRow(ledgerInput({ ...baseCell, llm: 'agentic', totalCostUsd: 2 }))
+    assert.equal(missing.wastedUsd, null)
+    const noLlm = buildLedgerRow(ledgerInput({ ...baseCell, llm: 'deterministic-no-llm' }))
+    assert.equal(noLlm.wastedUsd, 0)
+
+    const override = buildLedgerRow(ledgerInput({ ...baseCell, llm: 'agentic' }, { wastedUsd: 0.75 }))
+    assert.equal(override.wastedUsd, 0.75, 'explicit input.wastedUsd is recorded verbatim')
+    const forcedNull = buildLedgerRow(ledgerInput({ ...baseCell, llm: 'agentic', retryStallWasteUsd: 0.5 }, { wastedUsd: null }))
+    assert.equal(forcedNull.wastedUsd, null, 'explicit input.wastedUsd=null forces honest-missing')
+
+    const higher = buildLedgerRow(ledgerInput({ ...baseCell, llm: 'agentic', totalCostUsd: 3, retryStallWasteUsd: 1.25 }))
+    assert.equal(compareLedgerRows(withWaste, higher).wastedUsdDelta, 0.75)
+    assert.equal(compareLedgerRows(withWaste, missing).wastedUsdDelta, null, 'delta MUST be null when either side is missing')
   })
 })
