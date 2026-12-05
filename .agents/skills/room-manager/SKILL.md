@@ -451,6 +451,8 @@ Operator-approved and permanent; they override any slower default above.
    `node scripts/merge-queue-daemon.mjs --once --push --cleanup-worktrees --branches <b1>,<b2>,…` call,
    not serial turn-by-turn `scripts/merge-stream.sh` runs. (Every branch still goes through the
    merged-tree gate and the kernel review lane inside the daemon.)
+6. **Aggressive All-At-Once Execution — Zero Conservative Phasing (Operator Directive).**
+   Never split an approved or proposed architecture into slow sequential "Phase 1 → wait → Phase 2 → wait → Phase 3" gates out of caution. Partition work strictly by **hard dependency DAG** (file-lease conflicts, module imports, or atomic zero-flag cutover), launch **ALL** disjoint streams across the entire plan simultaneously in one `--batch` (auto-merging safe additive streams, building new modules in parallel for atomic cutover), and **auto-chain** hard-dependent streams in the same background pipeline the instant their blocker lands. On every `<pino-action>` card for a council plan or multi-part proposal, **Option `a` (`recommended`) MUST ALWAYS be "Execute all of it aggressively right now (full parallel DAG + auto-chained cutover)"** — never propose "Phase 1 only" as the default when the cluster has headroom.
 
 ### Anti-Debt Protocol execution
 
