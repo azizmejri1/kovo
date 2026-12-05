@@ -559,6 +559,11 @@ export const MAX_PLAN_EXCHANGES = 64
 export const MAX_ECHO_LEAVES = 32
 /** C11 EntityFactory: foreign-key hops followed when minting a dependent entity chain. */
 export const MAX_FK_DEPTH = 4
+/**
+ * C20 non-AuthZ verify: JSON nesting depth walked when projecting request/readback scalar leaves into kernel custody.
+ * A body nested deeper fails closed (`payload_leaf_depth_exceeded`) instead of silently dropping the deeper fields.
+ */
+export const VERIFY_PAYLOAD_MAX_LEAF_DEPTH = 16
 /** C11 EntityFactory: proof-entity mints per run at the minimum run workload (scales with run workload, see below). */
 export const MAX_PROOF_MINTS_PER_RUN = 256
 

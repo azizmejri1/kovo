@@ -29,6 +29,7 @@ import type { HttpMethod } from '../../../domain.ts'
 import type { DeclarativeReplaySpec } from '../../../replay-spec.ts'
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
 import { redact, type NamedSecret } from '../../redact.ts'
+import { VERIFY_PAYLOAD_MAX_LEAF_DEPTH } from '../../run-safety-budgets.ts'
 import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
 import type { FindingSink } from '../finding-sink.ts'
 import { agentProofAttribution } from '../inline/exec-verify.ts'
@@ -53,7 +54,6 @@ const CREDENTIAL_HEADERS: ReadonlySet<string> = new Set([
   'x-auth-token',
 ])
 const COMPACT_JWT_RE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$/
-const MAX_LEAF_DEPTH = 8
 const VALID_METHODS: ReadonlySet<string> = new Set([
   'GET',
   'HEAD',
@@ -187,7 +187,17 @@ function jwtTamperKind(
 }
 
 type ScalarLeaf = readonly [readonly string[], string | number | boolean]
-/** Own-property scalar leaves of a JSON value (bounded depth; arrays indexed). */
+/** A JSON body nested past `VERIFY_PAYLOAD_MAX_LEAF_DEPTH`: projection fails closed instead of dropping fields. */
+export class NonAuthzLeafDepthExceededError extends Error {
+  readonly failureCode = 'payload_leaf_depth_exceeded'
+  readonly maxDepth: number
+  constructor(maxDepth: number) {
+    super(`JSON body nests deeper than the ${maxDepth}-level verify leaf ceiling`)
+    this.name = 'NonAuthzLeafDepthExceededError'
+    this.maxDepth = maxDepth
+  }
+}
+/** Own-property scalar leaves of a JSON value (arrays indexed); throws past the registered depth ceiling. */
 function scalarLeaves(
   node: unknown,
   path: readonly string[] = [],
@@ -195,9 +205,12 @@ function scalarLeaves(
 ): ScalarLeaf[] {
   if (typeof node === 'string' || typeof node === 'number' || typeof node === 'boolean')
     out.push([path, node])
-  else if (node !== null && typeof node === 'object' && path.length < MAX_LEAF_DEPTH)
-    for (const [k, v] of Object.entries(node as Record<string, unknown>))
-      scalarLeaves(v, [...path, k], out)
+  else if (node !== null && typeof node === 'object') {
+    const entries = Object.entries(node as Record<string, unknown>)
+    if (entries.length > 0 && path.length >= VERIFY_PAYLOAD_MAX_LEAF_DEPTH)
+      throw new NonAuthzLeafDepthExceededError(VERIFY_PAYLOAD_MAX_LEAF_DEPTH)
+    for (const [k, v] of entries) scalarLeaves(v, [...path, k], out)
+  }
   return out
 }
 const samePath = (a: readonly string[], b: readonly string[]): boolean =>
@@ -651,8 +664,21 @@ export async function verifyNonAuthzFinding(
     }
   }
   const facts = input.factLog.orderedExchanges(input.exchangeIds)
-  const req =
-    input.custodyRequest ?? buildNonAuthzCustodyFromFactLog(input.oracle, facts, input.runId)
+  let req: NonAuthzCustodyRequest
+  try {
+    req = input.custodyRequest ?? buildNonAuthzCustodyFromFactLog(input.oracle, facts, input.runId)
+  } catch (err) {
+    if (!(err instanceof NonAuthzLeafDepthExceededError)) throw err
+    return {
+      verified: false,
+      failureCode: err.failureCode,
+      rejectedBy: 'verify_finding_custody',
+      offendingKey: null,
+      responsePreview: '',
+      nextHint: `Cited exchange JSON nests deeper than ${err.maxDepth} levels; cite exchanges with a flatter request/readback body.`,
+      round: null,
+    }
+  }
   const outcome = dispatchNonAuthzCustody(req)
   input.emitKernelEval?.({
     type: 'swarm.verify_finding.kernel_evaluations',

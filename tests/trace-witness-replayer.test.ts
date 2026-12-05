@@ -30,6 +30,8 @@ import type { FindingSink } from '../src/server/verify/finding-sink.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import type { IntraTenantRolePremise } from '../src/server/kernel/index.ts'
 import { settleKernelVerdict } from '../src/server/verify/compiler/trace-to-kernel.ts'
+import { verifyNonAuthzFinding } from '../src/server/verify/compiler/non-authz-trace-verify.ts'
+import { VERIFY_PAYLOAD_MAX_LEAF_DEPTH } from '../src/server/run-safety-budgets.ts'
 import {
   replayTraceWithHostCanaries,
   type WitnessReplaysExecutedEvent,
@@ -651,4 +653,35 @@ test('verify_finding routes all Wave 3 non-AuthZ custody oracles fail-closed via
   assert.equal(scripted.verified, true)
   assert.equal(scripted.mode, 'D')
   assert.equal(scripted.findingId, 'f-script-1')
+})
+
+test('non-authz mass_assignment projection fails closed on JSON nested past the registered leaf ceiling', async () => {
+  const nest = (depth: number): string => {
+    let body: unknown = 'leaf'
+    for (let i = 0; i < depth; i++) body = { [`k${i}`]: body }
+    return JSON.stringify(body)
+  }
+  const verifyWithBody = async (requestBody: string) => {
+    const log = new HostFactLog()
+    const ids = ['ex_before', 'ex_benign', 'ex_clean', 'ex_probe', 'ex_after']
+    for (const exchangeId of ids)
+      log.recordExchange({
+        exchangeId,
+        origin: 'http://127.0.0.1:4000',
+        method: 'POST',
+        pathAndQuery: '/profile',
+        status: 200,
+        requestHeaders: {},
+        responseHeaders: { 'content-type': 'application/json' },
+        rawRequestBody: requestBody,
+        rawResponseBody: '{}',
+        actor: 'user-a',
+      })
+    return verifyNonAuthzFinding({ oracle: 'mass_assignment', factLog: log, exchangeIds: ids })
+  }
+  const deep = await verifyWithBody(nest(VERIFY_PAYLOAD_MAX_LEAF_DEPTH + 1))
+  assert.equal(deep.verified, false)
+  assert.ok(!deep.verified && deep.failureCode === 'payload_leaf_depth_exceeded')
+  const atCeiling = await verifyWithBody(nest(VERIFY_PAYLOAD_MAX_LEAF_DEPTH))
+  assert.ok(!atCeiling.verified && atCeiling.failureCode !== 'payload_leaf_depth_exceeded')
 })
