@@ -12,127 +12,25 @@ import { randomBytes } from 'node:crypto'
 import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
+import {
+  type KillSwitchFilePayload,
+  mergeExternalSnapshots,
+  parseFileSnapshotPayload,
+  readDbSnapshot,
+} from './core/kill-switch/kill-switch-snapshot.ts'
+import {
+  emptyState,
+  type ExternalKillSwitchSnapshot,
+  type KillSwitchOptions,
+  type KillSwitchState,
+  type KillSwitchTripInput,
+  KillSwitchTrippedError,
+  normalizeTenantId,
+  type RegisteredController,
+} from './core/kill-switch/kill-switch-state.ts'
 
-export interface KillSwitchState {
-  active: boolean
-  reason: string | null
-  trippedBy: string | null
-  trippedAt: number | null
-  /** `null` means global (all tenants halted); non-null halts only that tenant. */
-  tenantId: string | null
-  generation: number
-}
-
-export interface KillSwitchTripInput {
-  reason: string
-  trippedBy?: string
-  tenantId?: string | null
-  now?: number
-}
-
-export interface KillSwitchOptions {
-  /** Optional path to an owner-only (0600) JSON backing file for cross-process trips. */
-  filePath?: string
-  /** Optional SQLite DatabaseSync handle for DB-backed persistence. */
-  db?: DatabaseSync
-  /** Minimum interval between external file/DB polls when in-memory state is inactive (ms). Default 25 ms. */
-  pollIntervalMs?: number
-  /** Optional injectable clock for deterministic tests. */
-  now?: () => number
-}
-
-export class KillSwitchTrippedError extends Error {
-  readonly code = 'KILL_SWITCH_TRIPPED'
-  readonly trippedAt: number
-  readonly reason: string
-  readonly tenantId: string | null
-
-  constructor(state: KillSwitchState) {
-    const scope = state.tenantId ? `tenant "${state.tenantId}"` : 'global'
-    const reason = state.reason || 'Operator triggered emergency kill switch.'
-    super(`Kill switch active (${scope}): ${reason}`)
-    this.name = 'KillSwitchTrippedError'
-    this.trippedAt = state.trippedAt ?? Date.now()
-    this.reason = reason
-    this.tenantId = state.tenantId
-  }
-}
-
-interface RegisteredController {
-  controller: AbortController
-  tenantId: string | null
-}
-
-function normalizeTenantId(tenantId?: string | null): string | null {
-  if (typeof tenantId !== 'string') return null
-  const trimmed = tenantId.trim()
-  return trimmed.length > 0 ? trimmed : null
-}
-
-function emptyState(generation = 0, tenantId: string | null = null): KillSwitchState {
-  return {
-    active: false,
-    reason: null,
-    trippedBy: null,
-    trippedAt: null,
-    tenantId,
-    generation,
-  }
-}
-
-interface ExternalKillSwitchSnapshot {
-  global: KillSwitchState
-  tenants: Map<string, KillSwitchState>
-  generation: number
-}
-
-function parseKillSwitchEntry(raw: unknown, fallbackTenantId: string | null, fallbackGeneration: number): KillSwitchState | null {
-  if (!raw || typeof raw !== 'object') return null
-  const parsed = raw as Partial<KillSwitchState>
-  if (typeof parsed.active !== 'boolean') return null
-  return {
-    active: parsed.active,
-    reason: typeof parsed.reason === 'string' ? parsed.reason : null,
-    trippedBy: typeof parsed.trippedBy === 'string' ? parsed.trippedBy : null,
-    trippedAt: typeof parsed.trippedAt === 'number' ? parsed.trippedAt : null,
-    tenantId: fallbackTenantId ?? normalizeTenantId(parsed.tenantId),
-    generation: typeof parsed.generation === 'number' ? parsed.generation : fallbackGeneration,
-  }
-}
-
-/**
- * Monotonic generation merge for a single scope (global or tenant) (`H-2`).
- * Higher `generation` always wins; equal generations fail closed (`active === true` wins).
- */
-function mergeKillSwitchEntry(
-  local: KillSwitchState | undefined,
-  incoming: KillSwitchState,
-): KillSwitchState {
-  if (!local) return { ...incoming }
-  if (incoming.generation > local.generation) return { ...incoming }
-  if (incoming.generation < local.generation) return { ...local }
-  if (incoming.active && !local.active) return { ...incoming }
-  return { ...local }
-}
-
-function mergeExternalSnapshots(
-  base: ExternalKillSwitchSnapshot,
-  incoming: ExternalKillSwitchSnapshot,
-): ExternalKillSwitchSnapshot {
-  const global = mergeKillSwitchEntry(base.global, { ...incoming.global, tenantId: null })
-  const tenants = new Map<string, KillSwitchState>()
-  let maxGen = Math.max(base.generation, incoming.generation, global.generation)
-  for (const [tid, st] of base.tenants) {
-    tenants.set(tid, { ...st, tenantId: tid })
-    if (st.generation > maxGen) maxGen = st.generation
-  }
-  for (const [tid, st] of incoming.tenants) {
-    const merged = mergeKillSwitchEntry(tenants.get(tid), { ...st, tenantId: tid })
-    tenants.set(tid, merged)
-    if (merged.generation > maxGen) maxGen = merged.generation
-  }
-  return { global, tenants, generation: maxGen }
-}
+export type { KillSwitchOptions, KillSwitchState, KillSwitchTripInput } from './core/kill-switch/kill-switch-state.ts'
+export { KillSwitchTrippedError } from './core/kill-switch/kill-switch-state.ts'
 
 export class GlobalKillSwitch {
   private globalState: KillSwitchState = emptyState(0)
@@ -390,54 +288,8 @@ export class GlobalKillSwitch {
       const statKey = this.fileStatKey(info)
       if (!ignoreStatCache && statKey === this.lastFileStatKey) return null
       this.lastFileStatKey = statKey
-      const parsed = JSON.parse(readFileSync(this.filePath, 'utf8')) as Partial<KillSwitchState> & {
-        globalGeneration?: number
-        tenants?: Record<string, unknown>
-      }
-      const topGen = typeof parsed.generation === 'number' ? parsed.generation : this.generation + 1
-      const globalGen = typeof parsed.globalGeneration === 'number' ? parsed.globalGeneration : topGen
-      const tenants = new Map<string, KillSwitchState>()
-      let maxGen = Math.max(topGen, globalGen)
-      if (parsed.tenants && typeof parsed.tenants === 'object' && !Array.isArray(parsed.tenants)) {
-        for (const [rawKey, rawVal] of Object.entries(parsed.tenants)) {
-          const key = normalizeTenantId(rawKey)
-          if (!key) continue
-          const entry = parseKillSwitchEntry(rawVal, key, topGen)
-          if (entry) {
-            tenants.set(key, entry)
-            if (entry.generation > maxGen) maxGen = entry.generation
-          }
-        }
-      }
-      if (typeof parsed.active === 'boolean') {
-        const topTenant = normalizeTenantId(parsed.tenantId)
-        // Backwards compatibility: legacy single-slot tenant file must not overwrite global state.
-        if (topTenant && parsed.active) {
-          if (!tenants.has(topTenant)) {
-            tenants.set(topTenant, {
-              active: true,
-              reason: typeof parsed.reason === 'string' ? parsed.reason : null,
-              trippedBy: typeof parsed.trippedBy === 'string' ? parsed.trippedBy : null,
-              trippedAt: typeof parsed.trippedAt === 'number' ? parsed.trippedAt : null,
-              tenantId: topTenant,
-              generation: topGen,
-            })
-          }
-          return { global: emptyState(0), tenants, generation: maxGen }
-        }
-        return {
-          global: {
-            active: parsed.active,
-            reason: typeof parsed.reason === 'string' ? parsed.reason : null,
-            trippedBy: typeof parsed.trippedBy === 'string' ? parsed.trippedBy : null,
-            trippedAt: typeof parsed.trippedAt === 'number' ? parsed.trippedAt : null,
-            tenantId: null,
-            generation: globalGen,
-          },
-          tenants,
-          generation: maxGen,
-        }
-      }
+      const parsed = JSON.parse(readFileSync(this.filePath, 'utf8')) as KillSwitchFilePayload
+      return parseFileSnapshotPayload(parsed, this.generation)
     } catch {
       // Absent file means no file-backed trip.
     }
@@ -446,82 +298,7 @@ export class GlobalKillSwitch {
 
   private readDbSnapshot(): ExternalKillSwitchSnapshot | null {
     if (!this.db) return null
-    try {
-      const row = this.db.prepare(
-        'SELECT active, reason, tripped_by, tripped_at, tenant_id, generation FROM kill_switch_state WHERE id = 1',
-      ).get() as {
-        active: number
-        reason: string | null
-        tripped_by: string | null
-        tripped_at: number | null
-        tenant_id: string | null
-        generation: number
-      } | undefined
-      const tenantRows = (() => {
-        try {
-          return this.db!.prepare(
-            'SELECT tenant_id, active, reason, tripped_by, tripped_at, generation FROM kill_switch_tenants',
-          ).all() as Array<{
-            tenant_id: string
-            active: number
-            reason: string | null
-            tripped_by: string | null
-            tripped_at: number | null
-            generation: number
-          }>
-        } catch {
-          return []
-        }
-      })()
-      if (row || tenantRows.length > 0) {
-        const tenants = new Map<string, KillSwitchState>()
-        let maxGen = row?.generation ?? 0
-        for (const tr of tenantRows) {
-          const key = normalizeTenantId(tr.tenant_id)
-          if (!key) continue
-          if (tr.generation > maxGen) maxGen = tr.generation
-          tenants.set(key, {
-            active: tr.active === 1,
-            reason: tr.reason,
-            trippedBy: tr.tripped_by,
-            trippedAt: tr.tripped_at,
-            tenantId: key,
-            generation: tr.generation,
-          })
-        }
-        const legacyTenant = normalizeTenantId(row?.tenant_id)
-        if (row && legacyTenant && row.active === 1) {
-          if (!tenants.has(legacyTenant)) {
-            tenants.set(legacyTenant, {
-              active: true,
-              reason: row.reason,
-              trippedBy: row.tripped_by,
-              trippedAt: row.tripped_at,
-              tenantId: legacyTenant,
-              generation: row.generation,
-            })
-          }
-          return { global: emptyState(0), tenants, generation: maxGen }
-        }
-        return {
-          global: row
-            ? {
-                active: row.active === 1,
-                reason: row.reason,
-                trippedBy: row.tripped_by,
-                trippedAt: row.tripped_at,
-                tenantId: null,
-                generation: row.generation,
-              }
-            : emptyState(0),
-          tenants,
-          generation: maxGen,
-        }
-      }
-    } catch {
-      // Table not initialized yet or DB closed.
-    }
-    return null
+    return readDbSnapshot(this.db)
   }
 
   private readExternalState(ignoreStatCache = false): ExternalKillSwitchSnapshot | null {
