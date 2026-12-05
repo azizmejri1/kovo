@@ -29,6 +29,7 @@ export type EgressDenyCode =
   | 'proxy_connect_denied'
   | 'proxy_auth_required'
   | 'kill_switch_active'
+  | 'tunnel_lifetime_exceeded'
 
 export class EgressDeniedError extends Error {
   readonly code: EgressDenyCode

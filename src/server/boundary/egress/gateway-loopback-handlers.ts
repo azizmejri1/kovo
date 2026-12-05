@@ -8,6 +8,7 @@ import type { ClientRequest, IncomingHttpHeaders, IncomingMessage, ServerRespons
 import { connect as netConnect } from 'node:net'
 import type { Socket as NetSocket } from 'node:net'
 import type { Duplex } from 'node:stream'
+import { DEFAULT_MAX_TUNNEL_LIFETIME_MS } from '../../core/budgets/run-safety-budgets-bounds.ts'
 import { defaultScopeEvaluator } from '../../core/scope/spi.ts'
 import { isIpLiteralHost } from '../../public-suffix.ts'
 import { createPinnedLookup, matchesOriginList, resolveAndValidateHost } from './gateway-address.ts'
@@ -23,12 +24,6 @@ import { EgressDeniedError } from './gateway-types.ts'
 import type { EgressGatewayHost, PinnedAddress } from './gateway-types.ts'
 import type { EgressPolicy, LoopbackProxyPolicy } from './gateway.ts'
 import type { GlobalKillSwitch } from '../../kill-switch.ts'
-
-/**
- * Hard ceiling on one proxied flow (a `CONNECT` tunnel or a plain-HTTP exchange), enforced in
- * addition to the per-socket idle timeout so a chatty long-lived tunnel can never outlive it.
- */
-export const DEFAULT_MAX_TUNNEL_LIFETIME_MS = 10 * 60_000
 
 export function parseConnectAuthority(
   rawAuthority: string,
@@ -137,7 +132,8 @@ function bindLoopbackFlowKillSwitch(
 
 /**
  * Arms one bound flow: a kill-switch trip records `kill_switch_active` and tears both legs down
- * immediately; the hard lifetime ceiling tears them down silently. The binding (signal listener,
+ * immediately; hitting the `DEFAULT_MAX_TUNNEL_LIFETIME_MS` ceiling records `tunnel_lifetime_exceeded`
+ * and tears them down the same way. The binding (signal listener,
  * timer, kill-switch registration) is released on the first `close` of any leg.
  */
 function armLoopbackFlowGuards(flow: {
@@ -160,15 +156,27 @@ function armLoopbackFlowGuards(flow: {
   }
   const onAbort = () => {
     if (!finish()) return
-    policy.onDenied?.({
-      ...target,
-      code: 'kill_switch_active',
-      reason: `Kill switch tripped for ${killSwitchScopeLabel(flow.tenantId)} scope; open tunnel severed.`,
-    })
-    flow.teardown()
+    try {
+      policy.onDenied?.({
+        ...target,
+        code: 'kill_switch_active',
+        reason: `Kill switch tripped for ${killSwitchScopeLabel(flow.tenantId)} scope; open tunnel severed.`,
+      })
+    } finally {
+      flow.teardown()
+    }
   }
   const lifetimeTimer = setTimeout(() => {
-    if (finish()) flow.teardown()
+    if (!finish()) return
+    try {
+      policy.onDenied?.({
+        ...target,
+        code: 'tunnel_lifetime_exceeded',
+        reason: `Proxied flow exceeded the ${DEFAULT_MAX_TUNNEL_LIFETIME_MS} ms lifetime ceiling; tunnel severed.`,
+      })
+    } finally {
+      flow.teardown()
+    }
   }, DEFAULT_MAX_TUNNEL_LIFETIME_MS)
   lifetimeTimer.unref?.()
   for (const leg of flow.legs) leg.once('close', () => void finish())

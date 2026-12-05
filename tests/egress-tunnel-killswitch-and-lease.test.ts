@@ -2,6 +2,8 @@
  * Loopback egress proxy tunnel teardown:
  *   - a kill-switch trip severs already-open `CONNECT` tunnels and in-flight plain-HTTP exchanges
  *     (both legs destroyed, `kill_switch_active` recorded, zero upstream bytes after the trip);
+ *   - a flow that outlives `DEFAULT_MAX_TUNNEL_LIFETIME_MS` records `tunnel_lifetime_exceeded`
+ *     before both legs are destroyed (never a silent close);
  *   - `LoopbackProxyContextBinding.severAll()` / `unregister()` close only that binding's sockets;
  *   - releasing a pooled browser lease severs the binding and navigates the page to `about:blank`
  *     before the grant is cleared.
@@ -19,6 +21,7 @@ import { ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
 import type { PooledRuntime } from '../src/server/boundary/browser/scoped-browser-pool.ts'
 import type { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { GlobalKillSwitch } from '../src/server/kill-switch.ts'
+import { DEFAULT_MAX_TUNNEL_LIFETIME_MS } from '../src/server/run-safety-budgets.ts'
 
 type EgressDenialEvent = Parameters<NonNullable<EgressPolicy['onDenied']>>[0]
 
@@ -159,6 +162,46 @@ describe('loopback proxy kill-switch teardown of open flows', () => {
     assert.equal(upstreamClosed, true, 'upstream leg destroyed on trip')
     assert.ok(denials.some(d => d.code === 'kill_switch_active'))
     assert.equal(ks.activeControllerCount(), 0)
+  })
+})
+
+describe('loopback proxy tunnel lifetime ceiling', () => {
+  test('an open CONNECT tunnel past the ceiling records tunnel_lifetime_exceeded, then closes', async t => {
+    const echo = await startRecordingEcho(t)
+    const ks = new GlobalKillSwitch()
+    const denials: EgressDenialEvent[] = []
+    let closedBeforeDenial: boolean | undefined
+    let clientClosed = false
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const proxy = await createLoopbackProxy({
+      allowLocalLab: true,
+      allowConnectPort: port => port === echo.port,
+      resolveHost: async () => ['127.0.0.1'],
+      killSwitch: ks,
+      onDenied: e => {
+        if (e.code === 'tunnel_lifetime_exceeded') closedBeforeDenial = clientClosed
+        denials.push(e)
+      },
+    })
+    t.after(() => proxy.close())
+
+    const tunnel = await openTunnel(proxy.port, `app.local:${echo.port}`, proxy.authorizationHeader)
+    void tunnel.closed.then(() => {
+      clientClosed = true
+    })
+    tunnel.socket.write('ping')
+    assert.equal(await tunnel.next(), 'ECHO:ping')
+    assert.equal(ks.activeControllerCount(), 1)
+
+    t.mock.timers.tick(DEFAULT_MAX_TUNNEL_LIFETIME_MS - 1)
+    assert.equal(denials.length, 0, 'no denial before the ceiling')
+    t.mock.timers.tick(1)
+    await tunnel.closed
+    const lifetime = denials.filter(d => d.code === 'tunnel_lifetime_exceeded')
+    assert.equal(lifetime.length, 1, 'ceiling recorded as one structured denial')
+    assert.equal(lifetime[0]!.origin.includes(String(echo.port)), true)
+    assert.equal(closedBeforeDenial, false, 'denial is recorded before the sockets are destroyed')
+    assert.equal(ks.activeControllerCount(), 0, 'binding released on close')
   })
 })
 
