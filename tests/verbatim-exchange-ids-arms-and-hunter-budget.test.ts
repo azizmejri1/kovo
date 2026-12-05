@@ -30,6 +30,8 @@ import {
   type DerivedScriptRecordedExchange,
 } from '../src/server/engine/option7-helpers.ts'
 import { normalizePathTemplate } from '../src/server/engine/negative-knowledge.ts'
+import { withRecordedTranscriptAdjudication } from '../src/server/engine/option7-tools.ts'
+import { OPTION7_RECORDED_ADJUDICATION_MAX_CANDIDATES } from '../src/server/run-safety-budgets.ts'
 import type { GridPrincipal } from '../src/server/engine/proxy-grid.ts'
 import { SpendController } from '../src/server/engine/spend-controller.ts'
 import { pinToWaveAsset } from './helpers/wave-asset-driver.ts'
@@ -312,4 +314,49 @@ test('hunters: live http_send never feeds the lead-quiet window; no default budg
     'probing hunter is never killed by lead_quiet_window',
   )
   assert.equal(wire, 4)
+})
+
+test('recorded-transcript adjudication reports the unscanned candidate tail (registered ceiling, never a silent drop)', async () => {
+  const total = OPTION7_RECORDED_ADJUDICATION_MAX_CANDIDATES + 5
+  const recorded = Array.from({ length: total }, (_, i) => ({
+    exchangeId: `hx-${i + 1}`,
+    origin: ORIGIN,
+    method: 'GET',
+    pathAndQuery: `/api/tasks/${i + 1}`,
+    persona: 'org_a_member',
+    status: 200,
+    timestampMs: i,
+  }))
+  const handler = Object.assign(
+    async () => ({ confirmed: false, reason: 'no claims', failedStage: 'claims_missing' }),
+    {},
+  )
+  const verifierCalls: unknown[] = []
+  const wrapped = withRecordedTranscriptAdjudication(
+    handler,
+    async request => {
+      verifierCalls.push(request)
+      return { verified: false, reason: 'unused' }
+    },
+    recorded,
+    new Map(),
+  )
+  const out = await wrapped({ script: 'export default async function () {}' })
+  assert.equal(out.failedStage, 'exchange_capture_missing')
+  assert.equal(
+    out.adjudicationCandidatesTruncated,
+    total - OPTION7_RECORDED_ADJUDICATION_MAX_CANDIDATES,
+  )
+  assert.equal(verifierCalls.length, 0, 'no evidenced candidate -> no verifier call')
+  const small = withRecordedTranscriptAdjudication(
+    handler,
+    async () => ({ verified: false, reason: 'unused' }),
+    recorded.slice(0, 3),
+    new Map(),
+  )
+  assert.equal(
+    (await small({ script: 'export default async function () {}' }))
+      .adjudicationCandidatesTruncated,
+    undefined,
+  )
 })

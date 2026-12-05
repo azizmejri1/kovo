@@ -106,7 +106,7 @@
     "src/server/engine/obligation-route-binding.ts": { "ARBITRARY-SLICE": 1 },
     "src/server/engine/option7-coordinator.ts": { "ARBITRARY-SLICE": 3, "COUNT-CAP-CONST": 1 },
     "src/server/engine/option7-helpers.ts": { "ARBITRARY-SLICE": 2 },
-    "src/server/engine/option7-tools.ts": { "ARBITRARY-SLICE": 3 },
+    "src/server/engine/option7-tools.ts": { "ARBITRARY-SLICE": 2 },
     "src/server/engine/oracle-tool-handlers.ts": { "ARBITRARY-SLICE": 4 },
     "src/server/engine/persona-object-ledger.ts": { "COUNT-CAP-CONST": 5, "WORDLIST-REGEX": 5 },
     "src/server/engine/probing-helpers.ts": { "ARBITRARY-SLICE": 2, "COUNT-CAP-CONST": 6, "UNPAGED-STORE-READ": 1 },

@@ -478,6 +478,18 @@ export const V9_GLOBAL_TURN_BUDGET_HARD_CEILINGS = {
  */
 export const OPTION7_BRANCH_STALL_TURNS = 3
 
+/**
+ * C17 exact kernel rejection feedback: ceiling (chars) on the engine-redacted terminal `responsePreview` returned with
+ * a `verify_chain` rejection. Never silent: a longer body reports the dropped tail as `responsePreviewTruncatedChars`.
+ */
+export const OPTION7_REJECT_PREVIEW_CHARS = 1_500
+/**
+ * `submit_verify_script` `claims_missing` recorded-transcript adjudication: newest-first adjudicable exchanges scanned
+ * for host persona evidence (each scan is O(recorded exchanges), so this bounds the claim to O(n) work, not O(n^2)).
+ * Never silent: an unresolved rejection reports the unscanned remainder as `adjudicationCandidatesTruncated`.
+ */
+export const OPTION7_RECORDED_ADJUDICATION_MAX_CANDIDATES = 32
+
 // ---------------------------------------------------------------------------
 // v10 Wave 5: Budget-scaled Tier-2 `submit_verify_script` per-run submission cap
 // ---------------------------------------------------------------------------

@@ -87,6 +87,8 @@ export interface SubmitVerifyScriptOutcome {
   readonly usageHint?: string
   /** Transcript-adjudicated rejections only: typed missing evidence slots, fixed host recovery hint, adjudicator path. */
   readonly missingFacts?: readonly MissingFactSlot[]; readonly recoveryHint?: string; readonly adjudicatorPath?: TranscriptAdjudicationOutcome['adjudicatorPath']
+  /** Recorded-transcript rejections only: adjudicable exchanges left unscanned past `OPTION7_RECORDED_ADJUDICATION_MAX_CANDIDATES`. */
+  readonly adjudicationCandidatesTruncated?: number
 }
 
 const SUBMIT_SCRIPT_USAGE_HINT =
