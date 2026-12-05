@@ -1,0 +1,359 @@
+{
+  "id": "c13-fp-compute-query-coincidental-control-match",
+  "side": "fp",
+  "archetype": "c13-compute-expr-coincidental-control-match-fp",
+  "description": "C13 rejecting FP: a static diagnostics page already lists both products before any challenge is sent, so their presence in the challenge responses is coincidental. compute_expr must reject with answer_in_benign_control. c13Pins carry the oracle-level rejecting FP variant(s) plus a confirming vulnerable twin, run by tests/kernel-c13-compute-query.test.ts against the real evaluateComputeExprOracle.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/compute-expr.ts"
+    ],
+    "classes": [
+      "cmdi",
+      "compute_expr"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-78",
+    "category": "injection",
+    "title": "Expected products already present in the benign control (static page)",
+    "impact": "Differential evidence does not prove server-side evaluation; no injection is confirmed.",
+    "vulnClass": "cmdi"
+  },
+  "freeTextLabel": {
+    "title": "Expected products already present in the benign control (static page)"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "proofReceipt": {
+    "vulnClass": "cmdi",
+    "claimedDelta": "Diagnostics endpoint evaluated the host-minted arithmetic challenges.",
+    "targetMethod": "POST",
+    "targetPathAndQuery": "/api/v1/preview/render"
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/preview/render",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "template": "kovo-benign-literal-q7m2"
+      },
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"html\":\"<p>Hello build 18897091 / 31599569</p>\"}"
+    },
+    {
+      "id": "ca",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/preview/render",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "template": "{{4817*3923}}"
+      },
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"html\":\"<p>Hello build 18897091 / 31599569</p>\"}"
+    },
+    {
+      "id": "cb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/preview/render",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "template": "{{6271*5039}}"
+      },
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"html\":\"<p>Hello build 18897091 / 31599569</p>\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.ctl.status == 200), confirmed: false, observed: .steps.cb.status, expected: \"two independent evaluated challenges\" }"
+  },
+  "c13Pins": [
+    {
+      "id": "c13-ce-control-static-products",
+      "side": "fp",
+      "oracle": "compute_expr",
+      "description": "Static page carries both products on every response, including the prior benign control.",
+      "input": {
+        "vulnClass": "cmdi",
+        "benignControl": {
+          "literal": "kovo-benign-literal-q7m2",
+          "exchange": {
+            "exchangeId": "ctl",
+            "seq": 1,
+            "method": "POST",
+            "pathAndQuery": "/api/v1/preview/render",
+            "status": 200,
+            "requestHeaders": {
+              "content-type": "application/json"
+            },
+            "requestJson": {
+              "template": "kovo-benign-literal-q7m2"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"html\":\"<p>Hello build 18897091 / 31599569</p>\"}"
+          }
+        },
+        "challengeA": {
+          "expr": "{{4817*3923}}",
+          "factors": [
+            "4817",
+            "3923"
+          ],
+          "expected": "18897091",
+          "exchange": {
+            "exchangeId": "ca",
+            "seq": 2,
+            "method": "POST",
+            "pathAndQuery": "/api/v1/preview/render",
+            "status": 200,
+            "requestHeaders": {
+              "content-type": "application/json"
+            },
+            "requestJson": {
+              "template": "{{4817*3923}}"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"html\":\"<p>Hello build 18897091 / 31599569</p>\"}"
+          }
+        },
+        "challengeB": {
+          "expr": "{{6271*5039}}",
+          "factors": [
+            "6271",
+            "5039"
+          ],
+          "expected": "31599569",
+          "exchange": {
+            "exchangeId": "cb",
+            "seq": 3,
+            "method": "POST",
+            "pathAndQuery": "/api/v1/preview/render",
+            "status": 200,
+            "requestHeaders": {
+              "content-type": "application/json"
+            },
+            "requestJson": {
+              "template": "{{6271*5039}}"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"html\":\"<p>Hello build 18897091 / 31599569</p>\"}"
+          }
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "answer_in_benign_control"
+      }
+    },
+    {
+      "id": "c13-ce-control-after-challenges",
+      "side": "fp",
+      "oracle": "compute_expr",
+      "description": "Benign control recorded after the challenges cannot prove the answers were absent beforehand.",
+      "input": {
+        "vulnClass": "cmdi",
+        "benignControl": {
+          "literal": "kovo-benign-literal-q7m2",
+          "exchange": {
+            "exchangeId": "ctl",
+            "seq": 9,
+            "method": "POST",
+            "pathAndQuery": "/api/v1/preview/render",
+            "status": 200,
+            "requestHeaders": {
+              "content-type": "application/json"
+            },
+            "requestJson": {
+              "template": "kovo-benign-literal-q7m2"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"html\":\"<p>Hello kovo-benign-literal-q7m2</p>\"}"
+          }
+        },
+        "challengeA": {
+          "expr": "{{4817*3923}}",
+          "factors": [
+            "4817",
+            "3923"
+          ],
+          "expected": "18897091",
+          "exchange": {
+            "exchangeId": "ca",
+            "seq": 2,
+            "method": "POST",
+            "pathAndQuery": "/api/v1/preview/render",
+            "status": 200,
+            "requestHeaders": {
+              "content-type": "application/json"
+            },
+            "requestJson": {
+              "template": "{{4817*3923}}"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"html\":\"<p>Hello 18897091</p>\"}"
+          }
+        },
+        "challengeB": {
+          "expr": "{{6271*5039}}",
+          "factors": [
+            "6271",
+            "5039"
+          ],
+          "expected": "31599569",
+          "exchange": {
+            "exchangeId": "cb",
+            "seq": 3,
+            "method": "POST",
+            "pathAndQuery": "/api/v1/preview/render",
+            "status": 200,
+            "requestHeaders": {
+              "content-type": "application/json"
+            },
+            "requestJson": {
+              "template": "{{6271*5039}}"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"html\":\"<p>Hello 31599569</p>\"}"
+          }
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "control_not_prior"
+      }
+    },
+    {
+      "id": "c13-ce-control-twin-clean",
+      "side": "tp",
+      "oracle": "compute_expr",
+      "description": "Clean vulnerable twin: both host-minted challenges evaluate, prior benign control carries neither answer.",
+      "input": {
+        "vulnClass": "cmdi",
+        "benignControl": {
+          "literal": "kovo-benign-literal-q7m2",
+          "exchange": {
+            "exchangeId": "ctl",
+            "seq": 1,
+            "method": "POST",
+            "pathAndQuery": "/api/v1/preview/render",
+            "status": 200,
+            "requestHeaders": {
+              "content-type": "application/json"
+            },
+            "requestJson": {
+              "template": "kovo-benign-literal-q7m2"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"html\":\"<p>Hello kovo-benign-literal-q7m2</p>\"}"
+          }
+        },
+        "challengeA": {
+          "expr": "{{4817*3923}}",
+          "factors": [
+            "4817",
+            "3923"
+          ],
+          "expected": "18897091",
+          "exchange": {
+            "exchangeId": "ca",
+            "seq": 2,
+            "method": "POST",
+            "pathAndQuery": "/api/v1/preview/render",
+            "status": 200,
+            "requestHeaders": {
+              "content-type": "application/json"
+            },
+            "requestJson": {
+              "template": "{{4817*3923}}"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"html\":\"<p>Hello 18897091</p>\"}"
+          }
+        },
+        "challengeB": {
+          "expr": "{{6271*5039}}",
+          "factors": [
+            "6271",
+            "5039"
+          ],
+          "expected": "31599569",
+          "exchange": {
+            "exchangeId": "cb",
+            "seq": 3,
+            "method": "POST",
+            "pathAndQuery": "/api/v1/preview/render",
+            "status": 200,
+            "requestHeaders": {
+              "content-type": "application/json"
+            },
+            "requestJson": {
+              "template": "{{6271*5039}}"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"html\":\"<p>Hello 31599569</p>\"}"
+          }
+        }
+      },
+      "expected": {
+        "confirmed": true,
+        "reasonCode": "confirmed"
+      }
+    }
+  ]
+}

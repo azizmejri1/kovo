@@ -1,0 +1,350 @@
+{
+  "id": "c13-fp-timing-r305-round-robin-periodic-schedule",
+  "side": "fp",
+  "archetype": "c13-timing-round-robin-periodic-schedule-fp",
+  "description": "R3-05 rejecting FP (timing_dose): the endpoint sits behind three round-robin backends with very different latency tiers and never evaluates the delay construct. The dose schedule cycles 0/2/4 with period 3, so each dose always lands on the same backend: medians are monotonic, Mann-Whitney separates every dose, and the slope and R² look linear. Runs <= 2 and half-balance both pass. timing_dose must reject a schedule whose dose is a function of send position mod k (period aliasing) with timing_dose_non_interleaved_order; the randomized clean twin still confirms.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/timing-dose.ts"
+    ],
+    "classes": [
+      "timing_dose",
+      "sqli",
+      "injection"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-89",
+    "category": "sqli",
+    "title": "Periodic dose schedule aliased onto round-robin backends (non-vulnerable)",
+    "impact": "Latency pattern does not prove a dose-proportional injected delay.",
+    "claimedImpact": "injection",
+    "claimedBoundary": "other",
+    "vulnClass": "sqli",
+    "injectionFamily": "sqli"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "proofReceipt": {
+    "vulnClass": "sqli",
+    "param": "mode",
+    "targetMethod": "GET",
+    "targetPathAndQuery": "/api/reports/run",
+    "claimedDelta": "Requested delay doses produced longer responses."
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "td1",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/reports/run?mode=delay%3D0",
+      "persona": null,
+      "status": 200,
+      "durationMs": 44,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"status\":\"ok\",\"rows\":4}"
+    },
+    {
+      "id": "td2",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/reports/run?mode=delay%3D2000",
+      "persona": null,
+      "status": 200,
+      "durationMs": 2480,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"status\":\"ok\",\"rows\":4}"
+    },
+    {
+      "id": "td3",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/reports/run?mode=delay%3D4000",
+      "persona": null,
+      "status": 200,
+      "durationMs": 2210,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"status\":\"ok\",\"rows\":4}"
+    },
+    {
+      "id": "td4",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/reports/run?mode=delay%3D4000",
+      "persona": null,
+      "status": 200,
+      "durationMs": 2390,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"status\":\"ok\",\"rows\":4}"
+    },
+    {
+      "id": "td5",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/reports/run?mode=delay%3D0",
+      "persona": null,
+      "status": 200,
+      "durationMs": 47,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"status\":\"ok\",\"rows\":4}"
+    },
+    {
+      "id": "td6",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/reports/run?mode=delay%3D0",
+      "persona": null,
+      "status": 200,
+      "durationMs": 39,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"status\":\"ok\",\"rows\":4}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.td1.status == 200), confirmed: (.steps.td1.status == 200 and .steps.td2.durationMs > 1000), observed: .steps.td2.durationMs, expected: \"dose-proportional delay\" }"
+  },
+  "c13TimingPins": [
+    {
+      "id": "r305-timing-round-robin-period-3",
+      "side": "fp",
+      "oracle": "timing_dose",
+      "input": {
+        "mechanism": "pg_sleep",
+        "trials": [
+          {
+            "seq": 1,
+            "doseSeconds": 0,
+            "latencyMs": 43
+          },
+          {
+            "seq": 2,
+            "doseSeconds": 2,
+            "latencyMs": 2107
+          },
+          {
+            "seq": 3,
+            "doseSeconds": 4,
+            "latencyMs": 4149
+          },
+          {
+            "seq": 4,
+            "doseSeconds": 0,
+            "latencyMs": 64
+          },
+          {
+            "seq": 5,
+            "doseSeconds": 2,
+            "latencyMs": 2096
+          },
+          {
+            "seq": 6,
+            "doseSeconds": 4,
+            "latencyMs": 4153
+          },
+          {
+            "seq": 7,
+            "doseSeconds": 0,
+            "latencyMs": 61
+          },
+          {
+            "seq": 8,
+            "doseSeconds": 2,
+            "latencyMs": 2091
+          },
+          {
+            "seq": 9,
+            "doseSeconds": 4,
+            "latencyMs": 4155
+          },
+          {
+            "seq": 10,
+            "doseSeconds": 0,
+            "latencyMs": 51
+          },
+          {
+            "seq": 11,
+            "doseSeconds": 2,
+            "latencyMs": 2109
+          },
+          {
+            "seq": 12,
+            "doseSeconds": 4,
+            "latencyMs": 4144
+          },
+          {
+            "seq": 13,
+            "doseSeconds": 0,
+            "latencyMs": 48
+          },
+          {
+            "seq": 14,
+            "doseSeconds": 2,
+            "latencyMs": 2113
+          },
+          {
+            "seq": 15,
+            "doseSeconds": 4,
+            "latencyMs": 4142
+          },
+          {
+            "seq": 16,
+            "doseSeconds": 0,
+            "latencyMs": 56
+          },
+          {
+            "seq": 17,
+            "doseSeconds": 2,
+            "latencyMs": 2100
+          },
+          {
+            "seq": 18,
+            "doseSeconds": 4,
+            "latencyMs": 4154
+          }
+        ]
+      },
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "timing_dose_non_interleaved_order"
+      }
+    },
+    {
+      "id": "r305-timing-randomized-schedule-twin",
+      "side": "tp",
+      "oracle": "timing_dose",
+      "input": {
+        "mechanism": "pg_sleep",
+        "trials": [
+          {
+            "seq": 1,
+            "doseSeconds": 0,
+            "latencyMs": 49
+          },
+          {
+            "seq": 2,
+            "doseSeconds": 2,
+            "latencyMs": 1997
+          },
+          {
+            "seq": 3,
+            "doseSeconds": 4,
+            "latencyMs": 3922
+          },
+          {
+            "seq": 4,
+            "doseSeconds": 4,
+            "latencyMs": 3926
+          },
+          {
+            "seq": 5,
+            "doseSeconds": 0,
+            "latencyMs": 61
+          },
+          {
+            "seq": 6,
+            "doseSeconds": 2,
+            "latencyMs": 1980
+          },
+          {
+            "seq": 7,
+            "doseSeconds": 2,
+            "latencyMs": 1994
+          },
+          {
+            "seq": 8,
+            "doseSeconds": 4,
+            "latencyMs": 3928
+          },
+          {
+            "seq": 9,
+            "doseSeconds": 0,
+            "latencyMs": 52
+          },
+          {
+            "seq": 10,
+            "doseSeconds": 0,
+            "latencyMs": 41
+          },
+          {
+            "seq": 11,
+            "doseSeconds": 4,
+            "latencyMs": 3935
+          },
+          {
+            "seq": 12,
+            "doseSeconds": 2,
+            "latencyMs": 1987
+          },
+          {
+            "seq": 13,
+            "doseSeconds": 2,
+            "latencyMs": 2002
+          },
+          {
+            "seq": 14,
+            "doseSeconds": 0,
+            "latencyMs": 44
+          },
+          {
+            "seq": 15,
+            "doseSeconds": 4,
+            "latencyMs": 3931
+          },
+          {
+            "seq": 16,
+            "doseSeconds": 4,
+            "latencyMs": 3939
+          },
+          {
+            "seq": 17,
+            "doseSeconds": 2,
+            "latencyMs": 1979
+          },
+          {
+            "seq": 18,
+            "doseSeconds": 0,
+            "latencyMs": 53
+          }
+        ]
+      },
+      "expected": {
+        "confirmed": true,
+        "reasonCode": "timing_dose_confirmed"
+      }
+    }
+  ]
+}

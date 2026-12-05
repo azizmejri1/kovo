@@ -20,6 +20,12 @@ import {
   proofEntry,
   rawEvidenceRoleOf,
 } from './verify-prove-handlers-shared.ts'
+import {
+  dispatchNonAuthzCustody,
+  oobCustodyRequest,
+  serialTwinRaceCustodyRequest,
+  type CustodyRaceArm,
+} from './non-authz-dispatch.ts'
 
 export async function handleProveOob(
   host: ProveHandlerHost,
@@ -164,6 +170,23 @@ export async function handleProveOob(
   if (!hit) missing.add('oob_callback_hit')
   const missingEvidence = [...missing]
   const ok = check.passed && missingEvidence.length === 0
+  // C13 S5 shadow: relay the oob-custody kernel verdict over the host-observed collector hits (non-gating until
+  // the seam mints kernel-signed custody tokens and sends an inert-carrier twin).
+  const oobVulnClass =
+    typeof args.vulnClass === 'string' && args.vulnClass ? args.vulnClass : 'blind_oob'
+  const kernelCustody = injection
+    ? dispatchNonAuthzCustody(
+        oobCustodyRequest({
+          transcript: host.transcript,
+          runId: host.runId,
+          vulnClass: oobVulnClass,
+          injection,
+          token: handle.token,
+          hits: canary?.checkCanary(handle.token, { runId: host.runId }).hits ?? [],
+          observedUntilMs: Date.now(),
+        }),
+      )
+    : null
   const mintEntry = {
     exchangeId: handle.exchangeId,
     role: 'oob_mint',
@@ -182,6 +205,7 @@ export async function handleProveOob(
     url: handle.url,
     dnsHost: handle.dnsHost,
     hit,
+    ...(kernelCustody ? { kernelCustody } : {}),
     stage: wait.stage ?? (hit ? 'immediate' : subscription.subscriptionId ? 'pending' : 'none'),
     promoted: wait.promoted === true,
     subscriptionId: wait.subscriptionId ?? subscription.subscriptionId ?? null,
@@ -269,6 +293,22 @@ function raceRejectedBeforeBurst(
     missingEvidence: [missing],
     transcriptSummary: [],
   }
+}
+
+/** C13 S5 shadow: serial-twin kernel verdict (non-gating until the seam runs an N-request twin on fresh state). */
+function raceShadowCustody(
+  host: ProveHandlerHost,
+  batchId: string,
+  burst: readonly CustodyRaceArm[],
+  serial: CustodyRaceArm,
+) {
+  const req = serialTwinRaceCustodyRequest({
+    transcript: host.transcript,
+    batchId,
+    burst,
+    serial: [serial],
+  })
+  return dispatchNonAuthzCustody(req)
 }
 
 export async function handleProveRace(
@@ -502,6 +542,7 @@ export async function handleProveRace(
   return host.scrubRecord({
     ok,
     confirmed: ok,
+    kernelCustody: raceShadowCustody(host, effectiveBatchId, exchanges, serial),
     claim,
     raceBatchId: effectiveBatchId,
     endpoint: (normalizedRequests[0]?.path as string | undefined) ?? null,

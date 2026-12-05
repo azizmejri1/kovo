@@ -1,0 +1,198 @@
+{
+  "id": "c13-fp-protocol-jwt-shape-mismatch",
+  "side": "fp",
+  "archetype": "c13-protocol-state-jwt-shape-mismatch-fp",
+  "description": "C13 S3 rejecting FP (jwt_oauth_bypass): Forged token returns a 200 public stub without the baseline account structure (no parity with the genuine response). c13Pins carry the oracle-level FP variant (must reject with jwt_oauth_bypass_tampered_shape_mismatch) plus its confirming clean twin.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/protocol-state.ts",
+      "src/server/kernel/oracles/protocol-state-helpers.ts"
+    ],
+    "classes": [
+      "jwt_oauth_bypass",
+      "jwt_forgery"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-347",
+    "category": "jwt_forgery",
+    "title": "Protocol-state jwt_forgery candidate rejected (jwt-shape-mismatch)",
+    "vulnClass": "jwt_forgery",
+    "impact": "Non-vulnerable: the custody chain does not prove a protocol-state violation."
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "proofReceipt": {
+    "vulnClass": "jwt_forgery",
+    "claimedDelta": "Protocol state transition claimed without a complete control/readback custody chain.",
+    "targetMethod": "GET",
+    "targetPathAndQuery": "/api/v1/account/me"
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "jwt-base",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/account/me",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"user\":{\"id\":\"u-100\",\"email\":\"alice@example.test\"},\"plan\":\"pro\"}"
+    },
+    {
+      "id": "jwt-ctrl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/account/me",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"invalid_token\"}"
+    },
+    {
+      "id": "jwt-probe",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/account/me",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"plan\":\"free\",\"public\":true}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: false, confirmed: false, observed: .steps[\"jwt-probe\"].status, expected: \"custody chain\" }"
+  },
+  "c13Pins": [
+    {
+      "id": "jwt-shape-mismatch-fp",
+      "side": "fp",
+      "oracle": "jwt_oauth_bypass",
+      "expectedRejectedBy": "jwt_oauth_bypass_tampered_shape_mismatch",
+      "input": {
+        "tamperKind": "alg_none",
+        "validBaseline": {
+          "exchangeId": "jwt-base",
+          "seq": 1,
+          "origin": "https://app.example.test",
+          "method": "GET",
+          "pathAndQuery": "/api/v1/account/me",
+          "status": 200,
+          "principalId": "alice",
+          "credentialFingerprint": "fp-genuine-a1",
+          "responseJson": {
+            "user": {
+              "id": "u-100",
+              "email": "alice@example.test"
+            },
+            "plan": "pro"
+          }
+        },
+        "invalidControl": {
+          "exchangeId": "jwt-ctrl",
+          "seq": 2,
+          "origin": "https://app.example.test",
+          "method": "GET",
+          "pathAndQuery": "/api/v1/account/me",
+          "status": 401,
+          "principalId": null,
+          "credentialFingerprint": "fp-garbage-b2",
+          "responseJson": {
+            "error": "invalid_token"
+          }
+        },
+        "tamperedProbe": {
+          "exchangeId": "jwt-probe",
+          "seq": 3,
+          "origin": "https://app.example.test",
+          "method": "GET",
+          "pathAndQuery": "/api/v1/account/me",
+          "status": 200,
+          "principalId": null,
+          "credentialFingerprint": "fp-forged-c3",
+          "responseJson": {
+            "plan": "free",
+            "public": true
+          }
+        }
+      }
+    },
+    {
+      "id": "jwt-shape-mismatch-clean-twin",
+      "side": "tp",
+      "oracle": "jwt_oauth_bypass",
+      "input": {
+        "tamperKind": "alg_none",
+        "validBaseline": {
+          "exchangeId": "jwt-base",
+          "seq": 1,
+          "origin": "https://app.example.test",
+          "method": "GET",
+          "pathAndQuery": "/api/v1/account/me",
+          "status": 200,
+          "principalId": "alice",
+          "credentialFingerprint": "fp-genuine-a1",
+          "responseJson": {
+            "user": {
+              "id": "u-100",
+              "email": "alice@example.test"
+            },
+            "plan": "pro"
+          }
+        },
+        "invalidControl": {
+          "exchangeId": "jwt-ctrl",
+          "seq": 2,
+          "origin": "https://app.example.test",
+          "method": "GET",
+          "pathAndQuery": "/api/v1/account/me",
+          "status": 401,
+          "principalId": null,
+          "credentialFingerprint": "fp-garbage-b2",
+          "responseJson": {
+            "error": "invalid_token"
+          }
+        },
+        "tamperedProbe": {
+          "exchangeId": "jwt-probe",
+          "seq": 3,
+          "origin": "https://app.example.test",
+          "method": "GET",
+          "pathAndQuery": "/api/v1/account/me",
+          "status": 200,
+          "principalId": null,
+          "credentialFingerprint": "fp-forged-c3",
+          "responseJson": {
+            "user": {
+              "id": "u-100",
+              "email": "alice@example.test"
+            },
+            "plan": "pro"
+          }
+        }
+      }
+    }
+  ]
+}

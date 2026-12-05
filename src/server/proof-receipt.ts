@@ -229,11 +229,11 @@ export class HostMintedOracle {
     const runId = typeof binding?.runId === 'string' ? binding.runId.trim() : ''
     if (!runId) throw new Error('HostMintedOracle.mintExpressionChallenge requires a host runId.')
     let operandA = 0, operandB = 0, expectedOutput = ''
-    for (let attempt = 0; attempt < 32; attempt += 1) {
+    for (let i = 0; i < 32; i++) {
       operandA = randomInt(113, 997); operandB = randomInt(113, 997)
       if (operandA === operandB) operandB = operandA === 996 ? 113 : operandA + 1
-      expectedOutput = String(operator === '+' ? operandA + operandB : operandA * operandB)
-      if (expectedOutput.length >= 5 && !this.recentExpressionOutputs.has(expectedOutput)) break
+      const o = expectedOutput = String(operator === '+' ? operandA + operandB : operandA * operandB)
+      if (o.length > 5 && !o.includes(`${operandA}`) && !o.includes(`${operandB}`) && !this.recentExpressionOutputs.has(o)) break
     }
     this.recentExpressionOutputs.add(expectedOutput)
     if (this.recentExpressionOutputs.size > 512) { const oldest = this.recentExpressionOutputs.values().next().value; if (oldest !== undefined) this.recentExpressionOutputs.delete(oldest) }
@@ -1229,7 +1229,7 @@ export function verifyReceipt(
     if (!locationHost || locationHost === targetHost) {
       return reject(receipt, rule, 'The redirect stays on the target origin (or has no host); a local 3xx is not an open redirect.')
     }
-    // Host comparison (never raw full Location string inequality so SSO/IdP `?state=` redirects do not confirm).
+    // Host comparison (not raw Location inequality: SSO/IdP `?state=` redirects never confirm).
     const controlHosts = matchingControls
       .map(ctrl => hostOf(locationOf(ctrl.step), receipt.target.origin))
       .filter((value): value is string => Boolean(value))
@@ -2017,7 +2017,7 @@ function verifyConservedBalanceReceipt(
   const allBurstHostDebits = burstHostDebits.every((d): d is number => d !== null)
   const serialHostDebits = serial2xx.map(entry => hostRequestDebitOf(entry.step))
   const allSerialHostDebits = serialHostDebits.every((d): d is number => d !== null)
-  // C-5: Reject unit mismatch between burst request debits and serial request debits when both are recorded.
+  // C-5: Reject a burst vs serial request debit unit mismatch when both are recorded.
   if (allBurstHostDebits && allSerialHostDebits) {
     const burstUnitSet = new Set(burstHostDebits)
     const serialUnitSet = new Set(serialHostDebits)

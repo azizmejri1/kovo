@@ -8,7 +8,8 @@ description: >-
   (`c<N>-carbon`) + 1 Gemini 4 Neon XHigh (`c<N>-neon`) read-only seat spawned
   in parallel on EVERY council, unconditionally and regardless of Gemini swarm
   quota — then triangulate the six independent proposals into one bold,
-  falsifiable, phased architecture blueprint artifact. Use when the user asks
+  falsifiable, parallel-DAG architecture blueprint artifact designed for
+  aggressive all-at-once execution (never conservative multi-phase gating). Use when the user asks
   for "council-plan", a multi-model architecture consultation, triangulating
   Opus + Fable + Carbon + Neon, or bold first-principles redesign proposals.
 ---
@@ -106,7 +107,7 @@ Create `<artifactDir>/scratch/council-brief-<slug>.md` (keep it **<= 120 lines**
    - Root structural diagnosis (with exact `file:line` evidence)
    - Core paradigm shift & replacement architecture (with diagram)
    - Top 5–6 boldest concrete moves ranked by impact ÷ effort (**including exact legacy modules/hacks to DELETE**)
-   - Phased rollout plan (Phase 1 immediate unblocks → Phase 2 core leap → Phase 3 moonshot)
+   - **Dependency DAG & Aggressive All-At-Once Execution Plan** (Wave 0 = EVERY disjoint stream across the entire design launched simultaneously; Wave 1+ = ONLY hard file-lease or atomic-cutover dependencies, auto-chained as blockers land — NO artificial conservative phasing!)
    - Falsifiable milestone gates & held-out evaluation criteria
    - **Seam-Edge Table + Legacy Dual Paths Deleted in Same Cutover** ([Anti-Debt Protocol](#anti-debt-protocol-canonical-planning-spec); paste its exact table header into the brief)
 5. **Filter-Hygiene Rule:** Frame the brief in neutral systems-engineering / defensive-QA / software-architecture terms — zero raw exploit strings, zero secrets, zero raw debug dumps — so every seat engages at full depth without spurious safety stops.
@@ -223,12 +224,12 @@ Write `<artifactDir>/<slug>-architecture.md` with `ArtifactMetadata: { UserFacin
 5. **Architecture Diagram (`mermaid`):** One clean `flowchart LR` showing the replacement system end-to-end.
 6. **Top 5–6 Ranked Concrete Moves:** Exact modules to create/edit **AND** exact legacy paths/hacks to **delete** (striving for net complexity reduction), plus explicit safety/review gates.
 7. **Generalization & Anti-Overfitting Check:** Verify the design doesn't overindex on one language/framework/app, and define a held-out evaluation set.
-8. **Phased Rollout & Falsifiable Gates:** Phase 1 (quick structural unblocks), Phase 2 (core leap), Phase 3 (moonshot), each with hard numeric exit criteria.
+8. **Aggressive All-At-Once Dependency DAG & Falsifiable Gates (Operator Directive):** Partition strictly by **hard file-lease / import / cutover dependencies** — NEVER by conservative calendar phases. Put **every** disjoint stream across the whole blueprint into Wave 0 (launched simultaneously in one `--batch`), and auto-chain only hard-dependent / atomic-cutover streams into Wave 1+ the instant their blocker merges. Only separate a wave behind an experimental gate when a concrete, named falsifying unknown genuinely makes downstream code speculative. Every wave carries hard numeric exit criteria.
 9. **Seam-Edge Table + Legacy Dual Paths Deleted in Same Cutover:** Merge and de-duplicate the seats' tables into one, resolving every owner conflict to a single stream from item 8. Then run the [completeness check](#anti-debt-protocol-canonical-planning-spec). Any gap means the blueprint is still a draft.
 
 ---
 
 ### Step 5 — Deliver Concisely to the User
 - Link the blueprint artifact (`file://`) and the 6 raw proposals (`scratch/`).
-- **Do NOT re-summarize the entire artifact** — highlight only the 2–3 sharpest convergent insights, any ground-truth surprises, and the key decision needed to start Phase 1.
-- Present one clean, unambiguous next-step choice (e.g., start Phase 1 parallel streams — dispatched as one `kovo-dispatch.mjs --batch` whose streams are the Seam-Edge owners — adjust scope, or dig into a specific phase).
+- **Do NOT re-summarize the entire artifact** — highlight only the 2–3 sharpest convergent insights, any ground-truth surprises, and the exact Wave 0 parallel launch + auto-chained cutover plan.
+- Present one cohesive `<pino-action>` card whose **Option `a` (`recommended`) is ALWAYS "Execute the entire blueprint all at once"** (launch ALL disjoint streams across the full DAG right now + auto-chain remaining dependent/cutover streams as blockers merge) — NEVER recommend "start Phase 1 only" or hold back disjoint work out of caution.

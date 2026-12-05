@@ -1,0 +1,824 @@
+{
+  "id": "c13-fp-protocol-r305-race-throttled-serial-twin",
+  "side": "fp",
+  "archetype": "c13-protocol-state-race-throttled-serial-twin-fp",
+  "description": "R3-05 rejecting FP (serial_twin_race): a rate limiter still hot from the parallel batch throttles (or a degraded upstream 5xx-es) every serial-twin request after the first, so the serial twin \"holds\" the declared limit and moves state once while the parallel batch succeeds five times. No uniqueness/conservation invariant is shown: throttle / 5xx / auth / redirect outcomes are not semantic refusals. serial_twin_race must reject with serial_refusal_not_semantic; the twin whose serial refusals are 409 conflicts still confirms.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/protocol-state.ts",
+      "src/server/kernel/oracles/protocol-state-helpers.ts"
+    ],
+    "classes": [
+      "serial_twin_race",
+      "race_condition"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-362",
+    "category": "race_condition",
+    "title": "Protocol-state race_condition candidate rejected (serial twin limited by throttling, not an invariant)",
+    "vulnClass": "race_condition",
+    "impact": "Non-vulnerable: the custody chain does not prove a protocol-state violation."
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "proofReceipt": {
+    "vulnClass": "race_condition",
+    "claimedDelta": "Protocol state transition claimed without a complete control/readback custody chain.",
+    "targetMethod": "POST",
+    "targetPathAndQuery": "/api/v1/coupons/redeem"
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "race-p1",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/coupons/redeem",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":true,\"redeemed\":true}",
+      "requestJson": {
+        "code": "WELCOME10"
+      }
+    },
+    {
+      "id": "race-p2",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/coupons/redeem",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":true,\"redeemed\":true}",
+      "requestJson": {
+        "code": "WELCOME10"
+      }
+    },
+    {
+      "id": "race-p3",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/coupons/redeem",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":true,\"redeemed\":true}",
+      "requestJson": {
+        "code": "WELCOME10"
+      }
+    },
+    {
+      "id": "race-p4",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/coupons/redeem",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":true,\"redeemed\":true}",
+      "requestJson": {
+        "code": "WELCOME10"
+      }
+    },
+    {
+      "id": "race-p5",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/coupons/redeem",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":true,\"redeemed\":true}",
+      "requestJson": {
+        "code": "WELCOME10"
+      }
+    },
+    {
+      "id": "race-s1",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/coupons/redeem",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":true,\"redeemed\":true}",
+      "requestJson": {
+        "code": "WELCOME10"
+      }
+    },
+    {
+      "id": "race-s2",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/coupons/redeem",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":true,\"redeemed\":true}",
+      "requestJson": {
+        "code": "WELCOME10"
+      }
+    },
+    {
+      "id": "race-s3",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/coupons/redeem",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":true,\"redeemed\":true}",
+      "requestJson": {
+        "code": "WELCOME10"
+      }
+    },
+    {
+      "id": "race-s4",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/coupons/redeem",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":true,\"redeemed\":true}",
+      "requestJson": {
+        "code": "WELCOME10"
+      }
+    },
+    {
+      "id": "race-s5",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/coupons/redeem",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":true,\"redeemed\":true}",
+      "requestJson": {
+        "code": "WELCOME10"
+      }
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: false, confirmed: false, observed: .steps[\"race-p1\"].status, expected: \"custody chain\" }"
+  },
+  "c13Pins": [
+    {
+      "id": "r305-race-serial-twin-throttled",
+      "side": "fp",
+      "oracle": "serial_twin_race",
+      "expectedRejectedBy": "serial_twin_race_serial_refusal_not_semantic",
+      "input": {
+        "allowedLimit": 1,
+        "parallelBatch": {
+          "batchId": "race-par",
+          "freshStateId": "state-fresh-a",
+          "stateBefore": 100,
+          "stateAfter": 50,
+          "exchanges": [
+            {
+              "exchangeId": "race-p1",
+              "seq": 1,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 200,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "ok": true,
+                "redeemed": true
+              },
+              "startedAtMs": 1001,
+              "endedAtMs": 1101
+            },
+            {
+              "exchangeId": "race-p2",
+              "seq": 2,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 200,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "ok": true,
+                "redeemed": true
+              },
+              "startedAtMs": 1002,
+              "endedAtMs": 1102
+            },
+            {
+              "exchangeId": "race-p3",
+              "seq": 3,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 200,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "ok": true,
+                "redeemed": true
+              },
+              "startedAtMs": 1003,
+              "endedAtMs": 1103
+            },
+            {
+              "exchangeId": "race-p4",
+              "seq": 4,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 200,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "ok": true,
+                "redeemed": true
+              },
+              "startedAtMs": 1004,
+              "endedAtMs": 1104
+            },
+            {
+              "exchangeId": "race-p5",
+              "seq": 5,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 200,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "ok": true,
+                "redeemed": true
+              },
+              "startedAtMs": 1005,
+              "endedAtMs": 1105
+            }
+          ]
+        },
+        "serialControlTwin": {
+          "batchId": "race-ser",
+          "freshStateId": "state-fresh-b",
+          "stateBefore": 100,
+          "stateAfter": 90,
+          "exchanges": [
+            {
+              "exchangeId": "race-s1",
+              "seq": 6,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 200,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "ok": true,
+                "redeemed": true
+              },
+              "startedAtMs": 2200,
+              "endedAtMs": 2300
+            },
+            {
+              "exchangeId": "race-s2",
+              "seq": 7,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 429,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "error": "rate_limited"
+              },
+              "startedAtMs": 2400,
+              "endedAtMs": 2500
+            },
+            {
+              "exchangeId": "race-s3",
+              "seq": 8,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 429,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "error": "rate_limited"
+              },
+              "startedAtMs": 2600,
+              "endedAtMs": 2700
+            },
+            {
+              "exchangeId": "race-s4",
+              "seq": 9,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 429,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "error": "rate_limited"
+              },
+              "startedAtMs": 2800,
+              "endedAtMs": 2900
+            },
+            {
+              "exchangeId": "race-s5",
+              "seq": 10,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 429,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "error": "rate_limited"
+              },
+              "startedAtMs": 3000,
+              "endedAtMs": 3100
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "r305-race-serial-twin-unavailable",
+      "side": "fp",
+      "oracle": "serial_twin_race",
+      "expectedRejectedBy": "serial_twin_race_serial_refusal_not_semantic",
+      "input": {
+        "allowedLimit": 1,
+        "parallelBatch": {
+          "batchId": "race-par",
+          "freshStateId": "state-fresh-a",
+          "stateBefore": 100,
+          "stateAfter": 50,
+          "exchanges": [
+            {
+              "exchangeId": "race-p1",
+              "seq": 1,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 200,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "ok": true,
+                "redeemed": true
+              },
+              "startedAtMs": 1001,
+              "endedAtMs": 1101
+            },
+            {
+              "exchangeId": "race-p2",
+              "seq": 2,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 200,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "ok": true,
+                "redeemed": true
+              },
+              "startedAtMs": 1002,
+              "endedAtMs": 1102
+            },
+            {
+              "exchangeId": "race-p3",
+              "seq": 3,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 200,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "ok": true,
+                "redeemed": true
+              },
+              "startedAtMs": 1003,
+              "endedAtMs": 1103
+            },
+            {
+              "exchangeId": "race-p4",
+              "seq": 4,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 200,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "ok": true,
+                "redeemed": true
+              },
+              "startedAtMs": 1004,
+              "endedAtMs": 1104
+            },
+            {
+              "exchangeId": "race-p5",
+              "seq": 5,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 200,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "ok": true,
+                "redeemed": true
+              },
+              "startedAtMs": 1005,
+              "endedAtMs": 1105
+            }
+          ]
+        },
+        "serialControlTwin": {
+          "batchId": "race-ser",
+          "freshStateId": "state-fresh-b",
+          "stateBefore": 100,
+          "stateAfter": 90,
+          "exchanges": [
+            {
+              "exchangeId": "race-s1",
+              "seq": 6,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 200,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "ok": true,
+                "redeemed": true
+              },
+              "startedAtMs": 2200,
+              "endedAtMs": 2300
+            },
+            {
+              "exchangeId": "race-s2",
+              "seq": 7,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 503,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "error": "upstream_unavailable"
+              },
+              "startedAtMs": 2400,
+              "endedAtMs": 2500
+            },
+            {
+              "exchangeId": "race-s3",
+              "seq": 8,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 503,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "error": "upstream_unavailable"
+              },
+              "startedAtMs": 2600,
+              "endedAtMs": 2700
+            },
+            {
+              "exchangeId": "race-s4",
+              "seq": 9,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 503,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "error": "upstream_unavailable"
+              },
+              "startedAtMs": 2800,
+              "endedAtMs": 2900
+            },
+            {
+              "exchangeId": "race-s5",
+              "seq": 10,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 503,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "error": "upstream_unavailable"
+              },
+              "startedAtMs": 3000,
+              "endedAtMs": 3100
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "r305-race-serial-twin-semantic-refusal-twin",
+      "side": "tp",
+      "oracle": "serial_twin_race",
+      "input": {
+        "allowedLimit": 1,
+        "parallelBatch": {
+          "batchId": "race-par",
+          "freshStateId": "state-fresh-a",
+          "stateBefore": 100,
+          "stateAfter": 50,
+          "exchanges": [
+            {
+              "exchangeId": "race-p1",
+              "seq": 1,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 200,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "ok": true,
+                "redeemed": true
+              },
+              "startedAtMs": 1001,
+              "endedAtMs": 1101
+            },
+            {
+              "exchangeId": "race-p2",
+              "seq": 2,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 200,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "ok": true,
+                "redeemed": true
+              },
+              "startedAtMs": 1002,
+              "endedAtMs": 1102
+            },
+            {
+              "exchangeId": "race-p3",
+              "seq": 3,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 200,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "ok": true,
+                "redeemed": true
+              },
+              "startedAtMs": 1003,
+              "endedAtMs": 1103
+            },
+            {
+              "exchangeId": "race-p4",
+              "seq": 4,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 200,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "ok": true,
+                "redeemed": true
+              },
+              "startedAtMs": 1004,
+              "endedAtMs": 1104
+            },
+            {
+              "exchangeId": "race-p5",
+              "seq": 5,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 200,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "ok": true,
+                "redeemed": true
+              },
+              "startedAtMs": 1005,
+              "endedAtMs": 1105
+            }
+          ]
+        },
+        "serialControlTwin": {
+          "batchId": "race-ser",
+          "freshStateId": "state-fresh-b",
+          "stateBefore": 100,
+          "stateAfter": 90,
+          "exchanges": [
+            {
+              "exchangeId": "race-s1",
+              "seq": 6,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 200,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "ok": true,
+                "redeemed": true
+              },
+              "startedAtMs": 2200,
+              "endedAtMs": 2300
+            },
+            {
+              "exchangeId": "race-s2",
+              "seq": 7,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 409,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "ok": false,
+                "error": "already_redeemed"
+              },
+              "startedAtMs": 2400,
+              "endedAtMs": 2500
+            },
+            {
+              "exchangeId": "race-s3",
+              "seq": 8,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 409,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "ok": false,
+                "error": "already_redeemed"
+              },
+              "startedAtMs": 2600,
+              "endedAtMs": 2700
+            },
+            {
+              "exchangeId": "race-s4",
+              "seq": 9,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 409,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "ok": false,
+                "error": "already_redeemed"
+              },
+              "startedAtMs": 2800,
+              "endedAtMs": 2900
+            },
+            {
+              "exchangeId": "race-s5",
+              "seq": 10,
+              "origin": "https://app.example.test",
+              "method": "POST",
+              "pathAndQuery": "/api/v1/coupons/redeem",
+              "status": 409,
+              "principalId": "alice",
+              "requestJson": {
+                "code": "WELCOME10"
+              },
+              "responseJson": {
+                "ok": false,
+                "error": "already_redeemed"
+              },
+              "startedAtMs": 3000,
+              "endedAtMs": 3100
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

@@ -50,13 +50,18 @@ if [ "${#SIM_TESTS[@]}" -eq 0 ]; then
   exit 1
 fi
 
-# Required suites: fail closed if a rename/delete would silently drop the default-ON Recall v10 guard.
-REQUIRED_SIM_TESTS=(tests/sim/recall-default-on-replay.test.ts)
+# Required suites: fail closed if a rename/delete would silently drop the default-ON Recall v10 guard or the
+# Synth-LLM `/v1/responses` SSE property gate (ideal oracle / schema explorer / chaos + liar / ddmin shrinker).
+REQUIRED_SIM_TESTS=(
+  tests/sim/recall-default-on-replay.test.ts
+  tests/sim/synth-llm-ideal-and-schema.test.ts
+  tests/sim/synth-llm-property.test.ts
+)
 for required in "${REQUIRED_SIM_TESTS[@]}"; do
   found=0
   for candidate in "${SIM_TESTS[@]}"; do [ "$candidate" = "$required" ] && found=1 && break; done
   if [ "$found" -ne 1 ]; then
-    echo "sim-gate: FAIL — required zero-LLM suite missing: $required (default-ON Recall v10 replay guard)." >&2
+    echo "sim-gate: FAIL — required zero-LLM suite missing: $required (required replay / Synth-LLM property guard)." >&2
     exit 1
   fi
 done

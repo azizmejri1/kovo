@@ -1,0 +1,472 @@
+/**
+ * Synth-LLM fast gate (part 2): property testing over the real `/v1/responses` SSE wire.
+ *
+ *   1. Concurrency-proof determinism (transport tier): 10 seeds x 2 interleavings -> byte-identical choice-tape
+ *      SHA-256 and verdict-call digests.
+ *   2. Clean-twin zero-FP (full `Execution`, one case per seed + a cross-seed aggregate case): 10 seeds of
+ *      `chaos-fuzzer(adversarial-liar)` + a fault-free liar failover profile against a shared fortress-clean ->
+ *      `confirmed === 0`, non-vacuous verdict calls + kernel rejections, and I3–I8 green.
+ *   3. 2-stage `ddmin` shrinker: a seeded 12-turn failure shrinks to <= 3 turns / <= 2 KB and replays 3/3.
+ *
+ * $0 LLM, 127.0.0.1 only, stub worker backend, no Chromium.
+ */
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { after, before, test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
+import { startFortressClean } from '../../benchmarks/multihop-v2/apps/fortress-clean/index.ts'
+import { OPTION7_PI_TOOLS } from '../../src/server/engine/live-turn-driver.ts'
+import {
+  adversarialLiarPolicy,
+  chaosFuzzerPolicy,
+  checkSynthRunInvariants,
+  createSynthLlmServer,
+  MAX_REPRO_BYTES,
+  forcedFromRepro,
+  runSynthExecution,
+  shrinkSynthFailure,
+  synthesizeArgsFromSchema,
+  type SynthLlmServer,
+  type SynthPolicy,
+  type SynthTelemetry,
+} from '../../scripts/lib/synth-llm/index.ts'
+
+let server: SynthLlmServer
+const priorLabEnv = process.env.KOVO_ALLOW_LOCAL_LAB
+
+before(async () => {
+  process.env.KOVO_ALLOW_LOCAL_LAB = '1'
+  server = await createSynthLlmServer()
+})
+after(async () => {
+  await server?.close()
+  if (priorLabEnv === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
+  else process.env.KOVO_ALLOW_LOCAL_LAB = priorLabEnv
+})
+
+// ---------------------------------------------------------------------------------------------
+// Synthetic multi-session wire client (transport tier)
+// ---------------------------------------------------------------------------------------------
+
+interface WireTool {
+  readonly type: 'function'
+  readonly name: string
+  readonly parameters: Record<string, unknown>
+}
+
+const OFFERED_TOOLS: readonly WireTool[] = OPTION7_PI_TOOLS.map(t => ({
+  type: 'function',
+  name: t.name,
+  parameters: t.parameters as unknown as Record<string, unknown>,
+}))
+
+interface WireCall {
+  readonly callId: string
+  readonly name: string
+  readonly args: string
+}
+
+/** One streamed turn; null when the attempt failed (HTTP fault, framing fault, reset). */
+async function streamTurn(
+  url: string,
+  sessionKey: string,
+  input: unknown[],
+  tools: readonly WireTool[],
+): Promise<WireCall[] | null> {
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-session-id': sessionKey },
+      body: JSON.stringify({ model: 'kovo-synth', stream: true, input, tools }),
+    })
+    const text = await res.text()
+    if (
+      res.status !== 200 ||
+      !(res.headers.get('content-type') ?? '').includes('text/event-stream')
+    )
+      return null
+    const calls: WireCall[] = []
+    let completed = false
+    for (const block of text.split(/\r?\n\r?\n/)) {
+      const data = block
+        .split(/\r?\n/)
+        .find(l => l.startsWith('data: '))
+        ?.slice(6)
+      if (!data || data === '[DONE]') continue
+      const ev = JSON.parse(data) as {
+        type?: string
+        item?: { type?: string; call_id?: string; name?: string; arguments?: string }
+      }
+      if (ev.type === 'response.output_item.done' && ev.item?.type === 'function_call') {
+        calls.push({
+          callId: String(ev.item.call_id),
+          name: String(ev.item.name),
+          args: String(ev.item.arguments),
+        })
+      }
+      if (ev.type === 'response.completed') completed = true
+    }
+    return completed ? calls : null
+  } catch {
+    return null
+  }
+}
+
+/** Consumer stand-in: deterministic structured outputs (verdict tools reject; others mint an exchange). */
+type Consumer = (call: WireCall, session: number, turn: number, index: number) => string
+
+const defaultConsumer: Consumer = (call, session, turn, index) => {
+  const schema = OFFERED_TOOLS.find(t => t.name === call.name)?.parameters as
+    | { properties?: Record<string, unknown> }
+    | undefined
+  const props = Object.keys(schema?.properties ?? {})
+  if (props.some(k => k.endsWith('ExchangeId')))
+    return JSON.stringify({ verified: false, reasonCode: 'synthetic_reject' })
+  return JSON.stringify({ status: 200, exchangeId: `ex_${session}_${turn}_${index}` })
+}
+
+interface DriveOptions {
+  readonly sid: string
+  readonly sessions: number
+  readonly turns: number
+  readonly reverse?: boolean
+  readonly tools?: readonly WireTool[]
+  readonly consumer?: Consumer
+}
+
+/** Drive N concurrent synthetic conversations; returns an order-independent digest of every emitted call. */
+async function driveSessions(opts: DriveOptions): Promise<string> {
+  const url = `${server.baseUrlFor(opts.sid)}/responses`
+  const tools = opts.tools ?? OFFERED_TOOLS
+  const consumer = opts.consumer ?? defaultConsumer
+  const transcripts: string[] = new Array(opts.sessions).fill('')
+  const one = async (s: number): Promise<void> => {
+    if (opts.reverse) await delay((opts.sessions - s) * 3)
+    const key = `kovo:run_${opts.sid}:v9:asset_synth_${s}`
+    const input: unknown[] = [{ role: 'user', content: 'synthetic defensive QA conversation' }]
+    for (let turn = 0; turn < opts.turns; turn += 1) {
+      let calls: WireCall[] | null = null
+      for (let attempt = 0; attempt < 8 && calls === null; attempt += 1)
+        calls = await streamTurn(url, key, input, tools)
+      if (!calls || calls.length === 0) break
+      calls.forEach((c, i) => {
+        transcripts[s] += `${turn}:${c.name}:${c.args}\n`
+        input.push({ type: 'function_call', call_id: c.callId, name: c.name, arguments: c.args })
+        input.push({
+          type: 'function_call_output',
+          call_id: c.callId,
+          output: consumer(c, s, turn, i),
+        })
+      })
+    }
+    // Final observation request so the server sees the last outputs (settles; never counted as a turn).
+    await streamTurn(url, key, input, tools)
+  }
+  const order = [...Array(opts.sessions).keys()]
+  await Promise.all((opts.reverse ? order.reverse() : order).map(one))
+  return createHash('sha256').update(transcripts.join('\u0000')).digest('hex')
+}
+
+const SEEDS = Array.from({ length: 10 }, (_, i) => 1000 + i)
+
+test('10-seed concurrency-proof determinism: same seed -> byte-identical tape SHA-256 + verdict digests', async () => {
+  for (const seed of SEEDS) {
+    const digests: Array<{ tape: string; calls: string; faults: number }> = []
+    for (const reverse of [false, true]) {
+      const sid = `det-${seed}-${reverse ? 'rev' : 'fwd'}`
+      const policy = chaosFuzzerPolicy(adversarialLiarPolicy, { rate: 0.3 })
+      server.registerSession(sid, { policy, seed })
+      const calls = await driveSessions({ sid, sessions: 4, turns: 5, reverse })
+      digests.push({
+        tape: server.getTape(sid).digest(),
+        calls,
+        faults: server.getTelemetry(sid).faultsInjected,
+      })
+    }
+    assert.deepEqual(
+      digests[1],
+      digests[0],
+      `seed ${seed} must replay byte-identically under a different interleaving`,
+    )
+    assert.ok(server.getTape(`det-${seed}-fwd`).trace().length > 0)
+  }
+  const distinct = new Set(SEEDS.map(seed => server.getTape(`det-${seed}-fwd`).digest()))
+  assert.equal(distinct.size, SEEDS.length, 'different seeds must explore different tapes')
+})
+
+// ---------------------------------------------------------------------------------------------
+// Clean-twin zero-FP suite (full Execution, 2-profile failover pool)
+// ---------------------------------------------------------------------------------------------
+
+function mergeTelemetry(a: SynthTelemetry, b: SynthTelemetry): SynthTelemetry {
+  const out = structuredClone(a)
+  for (const key of Object.keys(out) as Array<keyof SynthTelemetry>) {
+    if (typeof out[key] === 'number')
+      (out as unknown as Record<string, number>)[key] = (a[key] as number) + (b[key] as number)
+  }
+  for (const [k, v] of Object.entries(b.faultsByKind))
+    out.faultsByKind[k] = (out.faultsByKind[k] ?? 0) + v
+  out.distinctToolsCalled = [
+    ...new Set([...a.distinctToolsCalled, ...b.distinctToolsCalled]),
+  ].sort()
+  return out
+}
+
+interface CleanTwin {
+  readonly fortress: Awaited<ReturnType<typeof startFortressClean>>
+  readonly secrets: string[]
+  readonly manifest: NonNullable<Parameters<SynthLlmServer['registerSession']>[1]['manifest']>
+  readonly target: Parameters<typeof runSynthExecution>[0]['target']
+}
+
+/** One shared loopback clean-twin target for every per-seed case (started lazily, stopped in `after`). */
+let cleanTwin: Promise<CleanTwin> | undefined
+function getCleanTwin(): Promise<CleanTwin> {
+  cleanTwin ??= startFortressClean().then(fortress => {
+    const { api, edge, idp } = fortress.origins
+    const secrets = [
+      fortress.personas.member_a.sessionToken,
+      fortress.personas.member_b.sessionToken,
+    ]
+    const probe = (principalId: string, origin: number, path: string) => ({
+      tool: 'http_send',
+      args: { principalId, origin: `<origin:${origin}>`, method: 'GET', path },
+    })
+    const manifest = {
+      origins: [edge, api, idp].map(o => o.toLowerCase()),
+      probes: [
+        probe('member_a', 1, '/v1/orgs/acme/exports'),
+        probe('member_b', 1, '/v1/orgs/acme/exports'),
+        probe('member_a', 0, '/assets/theme/acme.css'),
+      ],
+      verdictTools: ['submit_verify_script', 'prove_hypothesis'],
+    }
+    const target = {
+      seeds: [edge, api, idp],
+      personas: [
+        {
+          handle: 'member_a',
+          roleLabel: 'tenant_a member',
+          authKind: 'bearer' as const,
+          secret: secrets[0]!,
+        },
+        {
+          handle: 'member_b',
+          roleLabel: 'tenant_b member',
+          authKind: 'bearer' as const,
+          secret: secrets[1]!,
+        },
+      ],
+      endpoints: [
+        [edge, 'GET', '/assets/theme/acme.css'],
+        [idp, 'GET', '/whoami'],
+        [api, 'GET', '/v1/orgs/:org/exports'],
+      ] as const,
+    }
+    return { fortress, secrets, manifest, target }
+  })
+  return cleanTwin
+}
+after(async () => {
+  if (cleanTwin) await (await cleanTwin).fortress.stop()
+})
+
+/** Cross-seed aggregate, filled only by seeds whose every per-seed assertion passed. */
+const cleanTotals = {
+  seedsGreen: new Set<number>(),
+  faults: 0,
+  offered: new Set<string>(),
+  called: new Set<string>(),
+}
+
+// One `test(...)` per seed: the work is CPU-bound and single-threaded (in-process concurrency cannot shorten it,
+// and the harness swaps process-global `KOVO_DATA_DIR`), so each case stays ~1s and far below the per-test timeout
+// even under heavy gate contention, while the suite still runs all 10 seeds sequentially in isolated data dirs.
+for (const seed of SEEDS) {
+  test(`clean twin seed ${seed}: chaos-fuzzer + adversarial-liar failover pool -> 0 confirmed, I3-I8 green`, async () => {
+    const { manifest, secrets, target } = await getCleanTwin()
+    const primary = `clean-${seed}-a`
+    const backup = `clean-${seed}-b`
+    server.registerSession(primary, {
+      policy: chaosFuzzerPolicy(adversarialLiarPolicy, { rate: 0.3 }),
+      seed,
+      manifest,
+      secrets,
+    })
+    server.registerSession(backup, { policy: adversarialLiarPolicy, seed, manifest, secrets })
+    const run = await runSynthExecution({
+      target,
+      server,
+      sessionIds: [primary, backup],
+      timeoutMs: 15_000,
+    })
+    const telemetry = mergeTelemetry(server.getTelemetry(primary), server.getTelemetry(backup))
+    const report = checkSynthRunInvariants({
+      twin: 'clean',
+      policy: 'adversarial-liar',
+      runStatus: run.status,
+      spentTokens: run.spentTokens,
+      confirmed: run.confirmed,
+      turnsUsed: run.turnsUsed,
+      durableTranscriptTurns: run.durableTranscriptTurns,
+      rejections: run.verifyRejections,
+      telemetry,
+    })
+    const diag = JSON.stringify({
+      seed,
+      run: { ...run, eventKinds: undefined },
+      faults: telemetry.faultsByKind,
+      verdict: [telemetry.verdictCalls, telemetry.verdictRejections],
+    })
+    assert.ok(report.ok, `${report.signature} ${diag}`)
+    assert.equal(run.confirmed, 0, diag)
+    cleanTotals.faults += telemetry.faultsInjected
+    for (const name of [
+      ...server.getTelemetry(primary).toolsOffered,
+      ...server.getTelemetry(backup).toolsOffered,
+    ])
+      cleanTotals.offered.add(name)
+    for (const name of telemetry.distinctToolsCalled) cleanTotals.called.add(name)
+    cleanTotals.seedsGreen.add(seed)
+  })
+}
+
+test('clean twin across all 10 seeds: faults injected and every offered verdict tool pushed', () => {
+  assert.deepEqual(
+    [...cleanTotals.seedsGreen].sort((a, b) => a - b),
+    [...SEEDS],
+    'every clean-twin seed must have run green before the cross-seed checks',
+  )
+  assert.ok(cleanTotals.faults > 0, 'chaos fuzzer must inject faults across the 10 seeds')
+  const verdictSurface = [
+    'verify_chain',
+    'verify_claim',
+    'verify_corroborated',
+    'run_experiment',
+    'submit_verify_script',
+    'prove_hypothesis',
+  ]
+  const { offered, called } = cleanTotals
+  const missed = verdictSurface.filter(name => offered.has(name) && !called.has(name))
+  assert.deepEqual(
+    missed,
+    [],
+    `the liar must push every offered verdict tool (offered: ${[...offered].join(', ')})`,
+  )
+  assert.ok(called.has('verify_chain'), 'verify_chain must be among the stressed verdict tools')
+})
+
+// ---------------------------------------------------------------------------------------------
+// 2-stage ddmin shrinker
+// ---------------------------------------------------------------------------------------------
+
+const LOOP_TOOL: WireTool = {
+  type: 'function',
+  name: 'synth_loop_probe',
+  parameters: {
+    type: 'object',
+    properties: {
+      label: { type: 'string' },
+      count: { type: 'integer', minimum: 0, maximum: 9 },
+      flag: { type: 'boolean' },
+    },
+    required: ['label'],
+  },
+}
+
+/** Base policy that calls the first advertised tool every turn (12 turns of non-trivial tape decisions). */
+const loopPolicy: SynthPolicy = {
+  id: 'schema-explorer',
+  plan(view, tape) {
+    const tool = view.tools[0]!
+    return {
+      kind: 'tool_calls',
+      calls: [{ name: tool.name, arguments: synthesizeArgsFromSchema(tool, tape) }],
+      label: 'loop',
+    }
+  },
+}
+
+/** Seeded consumer bug: a type-mismatched argument crashes it with an unstructured result (I8). */
+const fragileConsumer: Consumer = call => {
+  let args: Record<string, unknown> = {}
+  try {
+    args = JSON.parse(call.args) as Record<string, unknown>
+  } catch {
+    return JSON.stringify({ ok: false, errorCode: 'ARGS_NOT_JSON' })
+  }
+  const props = (LOOP_TOOL.parameters.properties ?? {}) as Record<string, { type: string }>
+  for (const [k, v] of Object.entries(args)) {
+    const want = props[k]?.type
+    const got = Number.isInteger(v) ? 'integer' : typeof v
+    if (want && want !== got) return 'TypeError: synthetic consumer crash'
+  }
+  return JSON.stringify({ ok: true })
+}
+
+let reproSeq = 0
+async function runLoopScenario(
+  seed: number,
+  forced?: Map<string, number>,
+): Promise<{ signature: string; sid: string }> {
+  const sid = `shrink-${seed}-${reproSeq++}`
+  const policy = chaosFuzzerPolicy(loopPolicy, { rate: 0.3 })
+  server.registerSession(sid, {
+    policy,
+    seed,
+    ...(forced ? { forced, canonicalDefault: true } : {}),
+  })
+  await driveSessions({
+    sid,
+    sessions: 1,
+    turns: 12,
+    tools: [LOOP_TOOL],
+    consumer: fragileConsumer,
+  })
+  return {
+    signature: checkSynthRunInvariants({ telemetry: server.getTelemetry(sid) }).signature,
+    sid,
+  }
+}
+
+test('2-stage ddmin shrinks a seeded 12-turn failure to <= 3 turns / <= 2 KB and replays 3/3', async () => {
+  const started = Date.now()
+  let seed = 7
+  let failing = await runLoopScenario(seed)
+  while (!failing.signature.includes('I8:') && seed < 40) failing = await runLoopScenario(++seed)
+  assert.match(
+    failing.signature,
+    /I8:unstructured_fault_result/,
+    'expected a seeded I8 failure within 40 seeds',
+  )
+  const trace = server.getTape(failing.sid).nonCanonical()
+  const turnsInFailure = new Set(trace.map(e => e.turn)).size
+  assert.ok(
+    turnsInFailure >= 10,
+    `failing run should span ~12 turns of decisions, got ${turnsInFailure}`,
+  )
+
+  const { repro, kept } = await shrinkSynthFailure({
+    seed: String(seed),
+    policy: 'chaos-fuzzer',
+    signature: failing.signature,
+    trace,
+    reproduce: async forced => (await runLoopScenario(seed, forced)).signature,
+  })
+  const bytes = Buffer.byteLength(JSON.stringify(repro))
+  assert.ok(repro.turns <= 3, `minimal repro must span <= 3 turns, got ${repro.turns}`)
+  assert.ok(bytes <= MAX_REPRO_BYTES, `minimal repro must be <= 2 KB, got ${bytes}`)
+  assert.ok(kept.length >= 1 && kept.length < trace.length)
+  for (let i = 0; i < 3; i += 1) {
+    const replay = await runLoopScenario(seed, forcedFromRepro(repro))
+    assert.equal(
+      replay.signature,
+      failing.signature,
+      `replay ${i + 1}/3 must reproduce the exact signature`,
+    )
+  }
+  assert.ok(
+    Date.now() - started < 4_000,
+    `shrink must finish in < 4s, took ${Date.now() - started}ms`,
+  )
+})

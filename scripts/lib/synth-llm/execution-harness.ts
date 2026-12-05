@@ -1,0 +1,217 @@
+/**
+ * Full-`Execution` driver for Synth-LLM suites: boots a REAL `Execution` + SQLite `Store` with model profiles that
+ * point at Synth-LLM session endpoints (`/s/<sid>/v1`, `protocol: 'responses'`), runs one approved local-lab scan
+ * against a caller-supplied hermetic target, and returns a secret-free structured snapshot captured before teardown.
+ * Target specifics (apps, personas, routes) stay in the calling test.
+ */
+import { randomUUID } from 'node:crypto'
+import { cpSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { getAppRuntime } from '../../../src/server/app-runtime.ts'
+import { Execution } from '../../../src/server/execution.ts'
+import { projectReposDir } from '../../../src/server/remediation/github-connector.ts'
+import { saveModelProfile } from '../../../src/server/runtime/llm/model-settings.ts'
+import { Store } from '../../../src/server/store.ts'
+import { readWorkerSession } from '../../../src/server/worker-session-reader.ts'
+import { applyEnv, SIM_GATE_NO_CHROMIUM } from '../../../tests/sim/cassette-replay-harness.ts'
+import { createStubWorkerBackend } from '../../../tests/sim/flight-sim.ts'
+import { setupApprovedRun, stopExecution } from '../../../tests/v4-tier-helpers.ts'
+import type { SynthLlmServer } from './server.ts'
+
+export interface SynthTargetPersona {
+  readonly handle: string
+  readonly roleLabel: string
+  readonly authKind: 'bearer'
+  readonly secret: string
+}
+
+export interface SynthHermeticTarget {
+  readonly seeds: readonly string[]
+  readonly personas: readonly SynthTargetPersona[]
+  readonly endpoints: ReadonlyArray<readonly [origin: string, method: string, pathTemplate: string]>
+  /** Optional white-box source tree copied into the project's repo dir as `bench/<name>`. */
+  readonly whitebox?: { readonly sourceDir: string; readonly name: string }
+}
+
+export interface SynthExecutionInput {
+  readonly target: SynthHermeticTarget
+  readonly server: SynthLlmServer
+  /** Synth session ids, one model profile each, in priority order (first = primary). */
+  readonly sessionIds: readonly string[]
+  readonly timeoutMs?: number
+  readonly budgetRequests?: number
+}
+
+export interface SynthExecutionResult {
+  readonly status: string
+  readonly phase: string
+  readonly elapsedMs: number
+  readonly spentTokens: number
+  readonly confirmed: number
+  readonly turnsUsed: number
+  readonly durableTranscriptTurns: number
+  readonly verifyRejections: number
+  readonly verifyConfirmations: number
+  readonly eventKinds: Readonly<Record<string, number>>
+  /** Secret-free `failedStage|errorCode` tuples of rejected verdicts (structured failure evidence). */
+  readonly topRejected: Readonly<Record<string, number>>
+}
+
+const V9_WORKER_TITLE = 'Option 7 v9 Engine'
+const TERMINAL = new Set(['complete', 'failed', 'stopped', 'budget_paused'])
+
+async function waitTerminal(
+  storage: Store,
+  runId: string,
+  timeoutMs: number,
+): Promise<ReturnType<Store['run']>> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const cur = storage.run(runId)
+    if (TERMINAL.has(cur.status)) return cur
+    await delay(20)
+  }
+  return storage.run(runId)
+}
+
+type EventSnapshot = Pick<
+  SynthExecutionResult,
+  'eventKinds' | 'verifyRejections' | 'verifyConfirmations' | 'topRejected'
+>
+
+function snapshot(storage: Store, runId: string): EventSnapshot {
+  const rows = storage.client
+    .prepare('SELECT kind, detail FROM events WHERE run_id = ?')
+    .all(runId) as Array<{ kind: string; detail: string | null }>
+  const eventKinds: Record<string, number> = {}
+  let verifyRejections = 0
+  let verifyConfirmations = 0
+  const topRejected: Record<string, number> = {}
+  for (const row of rows) {
+    eventKinds[row.kind] = (eventKinds[row.kind] ?? 0) + 1
+    if (row.kind !== 'v9.option7.verify_result' || !row.detail) continue
+    const d = JSON.parse(row.detail) as Record<string, unknown>
+    if (d.verified === true) {
+      verifyConfirmations += 1
+      continue
+    }
+    verifyRejections += 1
+    const key = [d.failedStage ?? d.compositeFailedStage, d.errorCode ?? d.rejectedBy]
+      .map(v => String(v ?? '-'))
+      .join('|')
+    topRejected[key] = (topRejected[key] ?? 0) + 1
+  }
+  return { eventKinds, verifyRejections, verifyConfirmations, topRejected }
+}
+
+function transcriptTurns(storage: Store, runId: string): { turnsUsed: number; durable: number } {
+  const worker = storage.workerList(runId).find(w => w.title === V9_WORKER_TITLE)
+  if (!worker || worker.turnsUsed === 0) return { turnsUsed: worker?.turnsUsed ?? 0, durable: 0 }
+  return {
+    turnsUsed: worker.turnsUsed,
+    durable: readWorkerSession(storage, runId, worker.id).turns.length,
+  }
+}
+
+/** Run one hermetic scan through the real `Execution` against Synth-LLM sessions. */
+export async function runSynthExecution(input: SynthExecutionInput): Promise<SynthExecutionResult> {
+  const dataDir = mkdtempSync(join(tmpdir(), 'kovo-synth-llm-'))
+  const restoreEnv = applyEnv({
+    KOVO_DATA_DIR: dataDir,
+    KOVO_ALLOW_LOCAL_LAB: '1',
+    KOVO_ALLOW_LOCAL_MODEL: '1',
+    PLAYWRIGHT_BROWSERS_PATH: SIM_GATE_NO_CHROMIUM,
+    KOVO_OFFLINE: undefined,
+    KOVO_NETWORK_FIXTURE: undefined,
+    KOVO_LLM_CASSETTE_PLAYBACK: undefined,
+    KOVO_LLM_CASSETTE_RECORD: undefined,
+  })
+  let storage: Store | null = null
+  let runtime: ReturnType<typeof getAppRuntime> | null = null
+  let execution: Execution | null = null
+  try {
+    storage = new Store(dataDir)
+    runtime = getAppRuntime({ dataDir, store: storage })
+    for (const [i, sid] of input.sessionIds.entries()) {
+      await saveModelProfile(
+        {
+          name: `Synth-${sid}`,
+          endpoint: input.server.baseUrlFor(sid),
+          model: 'kovo-synth',
+          protocol: 'responses',
+          key: `sk-synth-${randomUUID().replace(/-/g, '')}`,
+          priority: 100 - i,
+          enabled: true,
+          contextWindow: 128_000,
+          maxTokens: 4096,
+          thinkingLevel: 'medium',
+          roleAffinity: 'tactical',
+          inputCostPerMtok: 1,
+          cachedInputCostPerMtok: 0.25,
+          outputCostPerMtok: 2,
+        },
+        storage,
+        { skipConnectionCheck: true },
+      )
+    }
+    const setup = await setupApprovedRun(storage, {
+      environment: 'local-lab',
+      seeds: [...input.target.seeds],
+      tier: 3,
+      budgetUsd: 5,
+      budgetRequests: input.budgetRequests ?? 300,
+      personas: input.target.personas.map(p => ({ ...p })),
+    })
+    const wb = input.target.whitebox
+    if (wb) {
+      const benchDir = join(projectReposDir(dataDir, setup.projectId), 'bench')
+      mkdirSync(benchDir, { recursive: true })
+      cpSync(wb.sourceDir, join(benchDir, wb.name), { recursive: true })
+    }
+    for (const [origin, method, pathTemplate] of input.target.endpoints) {
+      storage.upsertEndpoint({
+        runId: setup.runId,
+        origin,
+        method,
+        pathTemplate,
+        source: 'openapi',
+      })
+    }
+    const started = Date.now()
+    execution = new Execution(storage, {
+      backend: createStubWorkerBackend(),
+      deterministicSweep: false,
+      runtime,
+    })
+    execution.start()
+    const run = await waitTerminal(storage, setup.runId, input.timeoutMs ?? 20_000)
+    const elapsedMs = Date.now() - started
+    await stopExecution(execution as never)
+    execution = null
+    const turns = transcriptTurns(storage, setup.runId)
+    return {
+      status: run.status,
+      phase: run.phase,
+      elapsedMs,
+      spentTokens: run.spentTokens,
+      confirmed: storage.queryFindings(setup.runId).filter(f => f.status === 'confirmed').length,
+      turnsUsed: turns.turnsUsed,
+      durableTranscriptTurns: turns.durable,
+      ...snapshot(storage, setup.runId),
+    }
+  } finally {
+    if (execution) await stopExecution(execution as never).catch(() => undefined)
+    if (runtime) await runtime.dispose({ timeoutMs: 2_000 }).catch(() => undefined)
+    if (storage) {
+      try {
+        storage.close()
+      } catch {
+        /* already closed */
+      }
+    }
+    restoreEnv()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+}

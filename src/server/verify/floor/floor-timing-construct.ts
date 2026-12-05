@@ -11,9 +11,10 @@
 import { defaultHostMintedOracle, exactPathnameOf } from '../../proof-receipt.ts'
 import type { HostMintedTimingChallenge, TimingConstructFamily } from '../../proof-receipt.ts'
 
-export type FloorTimingDialect = 'mysql' | 'postgres' | 'sqlite' | 'mssql'
+/** Linear sleep dialects only: SQLite `RANDOMBLOB` busy-wait is non-linear CPU noise (banned by C13 timing-dose). */
+export type FloorTimingDialect = 'mysql' | 'postgres' | 'mssql'
 
-export const FLOOR_TIMING_DIALECTS: readonly FloorTimingDialect[] = ['mysql', 'postgres', 'sqlite', 'mssql']
+export const FLOOR_TIMING_DIALECTS: readonly FloorTimingDialect[] = ['mysql', 'postgres', 'mssql']
 
 /** Placeholder the planner leaves in the injected value; the recipe fills it per arm. */
 export const FLOOR_DELAY_TOKEN_PLACEHOLDER = '{{delayToken}}'
@@ -36,7 +37,6 @@ export function floorTimingTokens(dialect: FloorTimingDialect | undefined, delay
     case 'mysql': return { delayToken: `SLEEP(${fractional})`, controlToken: 'SLEEP(0)' }
     case 'postgres': return { delayToken: `pg_sleep(${fractional})`, controlToken: 'pg_sleep(0)' }
     case 'mssql': return { delayToken: `WAITFOR DELAY '0:0:${seconds}'`, controlToken: `WAITFOR DELAY '0:0:0'` }
-    case 'sqlite': return { delayToken: `RANDOMBLOB(${delayMs * 25_000})`, controlToken: 'RANDOMBLOB(0)' }
     default: return undefined
   }
 }
@@ -48,7 +48,6 @@ export function floorTimingValueTemplate(baseline: string, dialect: FloorTimingD
     case 'mysql': return `${baseline}' AND ${t}-- -`
     case 'postgres': return `${baseline}' AND (SELECT 1 FROM ${t}) IS NULL-- -`
     case 'mssql': return `${baseline}'; ${t}-- -`
-    case 'sqlite': return `${baseline}' AND 1=LIKE('ABCDEFG',UPPER(HEX(${t})))-- -`
   }
 }
 

@@ -1,0 +1,335 @@
+{
+  "id": "c13-fp-oob-xss-raw-reflection-no-binding",
+  "side": "fp",
+  "archetype": "c13-browser-exec-raw-reflection-no-binding-fp",
+  "description": "C13 rejecting FP: payload text reflected in markup (or a dialog/console hook, or a witness without a binding invocation) is not execution. browser_exec requires the isolated exposeBinding sink to be invoked with the per-run nonce; the executing twin confirms.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/browser-exec.ts"
+    ],
+    "classes": [
+      "browser_exec",
+      "xss_stored",
+      "xss_reflected",
+      "xss_dom"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-79",
+    "category": "xss",
+    "title": "Raw markup reflection without sink execution (non-confirmable)",
+    "vulnClass": "xss_reflected",
+    "impact": "No script execution in the target origin is proven."
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "proofReceipt": {
+    "vulnClass": "xss_reflected",
+    "claimedDelta": "Sink binding executed in the target origin.",
+    "targetMethod": "GET",
+    "targetPathAndQuery": "/search?q=c13-benign"
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "p1",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/search?q=c13-benign",
+      "persona": null,
+      "status": 200,
+      "mediaType": "text/html",
+      "responseHeaders": {
+        "content-type": "text/html; charset=utf-8"
+      },
+      "body": "<!doctype html><html><body><main><p>No results</p></main></body></html>"
+    },
+    {
+      "id": "c1",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/search?q=c13-benign",
+      "persona": null,
+      "status": 200,
+      "mediaType": "text/html",
+      "responseHeaders": {
+        "content-type": "text/html; charset=utf-8"
+      },
+      "body": "<!doctype html><html><body><main><p>No results</p></main></body></html>"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.c1.status == 200), confirmed: false, observed: .steps.p1.status, expected: \"kernel custody witness\" }"
+  },
+  "c13Pins": [
+    {
+      "id": "reflection-markup-only",
+      "side": "fp",
+      "oracle": "browser_exec",
+      "input": {
+        "vulnClass": "xss_reflected",
+        "runId": "run_c13_parity_oob_01",
+        "targetOrigin": "https://app.example.test",
+        "sinkNonce": {
+          "runId": "run_c13_parity_oob_01",
+          "nonce": "c13SinkN0nce_7fQ2xLm9Rk4Tz8VbW3"
+        },
+        "probe": {
+          "navigationId": "nav_probe_c13_01",
+          "browserContextId": "bctx_render_01",
+          "persona": "viewer",
+          "origin": "https://app.example.test",
+          "pathTemplate": "/search",
+          "startedAtMs": 1796200000000,
+          "endedAtMs": 1796200001200,
+          "bindingInstalled": true,
+          "bindingInvoked": false,
+          "carriesNonce": true,
+          "witnesses": []
+        },
+        "cleanTwin": {
+          "navigationId": "nav_twin_c13_01",
+          "browserContextId": "bctx_twin_01",
+          "persona": "viewer",
+          "origin": "https://app.example.test",
+          "pathTemplate": "/search",
+          "startedAtMs": 1796200002000,
+          "endedAtMs": 1796200003200,
+          "bindingInstalled": true,
+          "bindingInvoked": false,
+          "carriesNonce": false,
+          "witnesses": []
+        },
+        "reflectedInMarkup": true
+      },
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "xss_raw_reflection_only"
+      }
+    },
+    {
+      "id": "reflection-binding-not-invoked",
+      "side": "fp",
+      "oracle": "browser_exec",
+      "input": {
+        "vulnClass": "xss_reflected",
+        "runId": "run_c13_parity_oob_01",
+        "targetOrigin": "https://app.example.test",
+        "sinkNonce": {
+          "runId": "run_c13_parity_oob_01",
+          "nonce": "c13SinkN0nce_7fQ2xLm9Rk4Tz8VbW3"
+        },
+        "probe": {
+          "navigationId": "nav_probe_c13_01",
+          "browserContextId": "bctx_render_01",
+          "persona": "viewer",
+          "origin": "https://app.example.test",
+          "pathTemplate": "/search",
+          "startedAtMs": 1796200000000,
+          "endedAtMs": 1796200001200,
+          "bindingInstalled": true,
+          "bindingInvoked": true,
+          "carriesNonce": true,
+          "witnesses": [
+            {
+              "nonce": "c13SinkN0nce_7fQ2xLm9Rk4Tz8VbW3",
+              "origin": "https://app.example.test",
+              "context": "isolated_binding",
+              "bindingInvoked": false,
+              "navigationId": "nav_probe_c13_01",
+              "observedAtMs": 1796200000300
+            }
+          ]
+        },
+        "cleanTwin": {
+          "navigationId": "nav_twin_c13_01",
+          "browserContextId": "bctx_twin_01",
+          "persona": "viewer",
+          "origin": "https://app.example.test",
+          "pathTemplate": "/search",
+          "startedAtMs": 1796200002000,
+          "endedAtMs": 1796200003200,
+          "bindingInstalled": true,
+          "bindingInvoked": false,
+          "carriesNonce": false,
+          "witnesses": []
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "xss_binding_not_invoked"
+      }
+    },
+    {
+      "id": "reflection-dialog-hook",
+      "side": "fp",
+      "oracle": "browser_exec",
+      "input": {
+        "vulnClass": "xss_reflected",
+        "runId": "run_c13_parity_oob_01",
+        "targetOrigin": "https://app.example.test",
+        "sinkNonce": {
+          "runId": "run_c13_parity_oob_01",
+          "nonce": "c13SinkN0nce_7fQ2xLm9Rk4Tz8VbW3"
+        },
+        "probe": {
+          "navigationId": "nav_probe_c13_01",
+          "browserContextId": "bctx_render_01",
+          "persona": "viewer",
+          "origin": "https://app.example.test",
+          "pathTemplate": "/search",
+          "startedAtMs": 1796200000000,
+          "endedAtMs": 1796200001200,
+          "bindingInstalled": true,
+          "bindingInvoked": true,
+          "carriesNonce": true,
+          "witnesses": [
+            {
+              "nonce": "c13SinkN0nce_7fQ2xLm9Rk4Tz8VbW3",
+              "origin": "https://app.example.test",
+              "context": "dialog",
+              "bindingInvoked": true,
+              "navigationId": "nav_probe_c13_01",
+              "observedAtMs": 1796200000300
+            }
+          ]
+        },
+        "cleanTwin": {
+          "navigationId": "nav_twin_c13_01",
+          "browserContextId": "bctx_twin_01",
+          "persona": "viewer",
+          "origin": "https://app.example.test",
+          "pathTemplate": "/search",
+          "startedAtMs": 1796200002000,
+          "endedAtMs": 1796200003200,
+          "bindingInstalled": true,
+          "bindingInvoked": false,
+          "carriesNonce": false,
+          "witnesses": []
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "xss_not_isolated_binding"
+      }
+    },
+    {
+      "id": "reflection-binding-not-installed",
+      "side": "fp",
+      "oracle": "browser_exec",
+      "input": {
+        "vulnClass": "xss_reflected",
+        "runId": "run_c13_parity_oob_01",
+        "targetOrigin": "https://app.example.test",
+        "sinkNonce": {
+          "runId": "run_c13_parity_oob_01",
+          "nonce": "c13SinkN0nce_7fQ2xLm9Rk4Tz8VbW3"
+        },
+        "probe": {
+          "navigationId": "nav_probe_c13_01",
+          "browserContextId": "bctx_render_01",
+          "persona": "viewer",
+          "origin": "https://app.example.test",
+          "pathTemplate": "/search",
+          "startedAtMs": 1796200000000,
+          "endedAtMs": 1796200001200,
+          "bindingInstalled": false,
+          "bindingInvoked": true,
+          "carriesNonce": true,
+          "witnesses": [
+            {
+              "nonce": "c13SinkN0nce_7fQ2xLm9Rk4Tz8VbW3",
+              "origin": "https://app.example.test",
+              "context": "isolated_binding",
+              "bindingInvoked": true,
+              "navigationId": "nav_probe_c13_01",
+              "observedAtMs": 1796200000300
+            }
+          ]
+        },
+        "cleanTwin": {
+          "navigationId": "nav_twin_c13_01",
+          "browserContextId": "bctx_twin_01",
+          "persona": "viewer",
+          "origin": "https://app.example.test",
+          "pathTemplate": "/search",
+          "startedAtMs": 1796200002000,
+          "endedAtMs": 1796200003200,
+          "bindingInstalled": true,
+          "bindingInvoked": false,
+          "carriesNonce": false,
+          "witnesses": []
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "xss_probe_binding_absent"
+      }
+    },
+    {
+      "id": "reflection-twin-executes",
+      "side": "tp",
+      "oracle": "browser_exec",
+      "input": {
+        "vulnClass": "xss_reflected",
+        "runId": "run_c13_parity_oob_01",
+        "targetOrigin": "https://app.example.test",
+        "sinkNonce": {
+          "runId": "run_c13_parity_oob_01",
+          "nonce": "c13SinkN0nce_7fQ2xLm9Rk4Tz8VbW3"
+        },
+        "probe": {
+          "navigationId": "nav_probe_c13_01",
+          "browserContextId": "bctx_render_01",
+          "persona": "viewer",
+          "origin": "https://app.example.test",
+          "pathTemplate": "/search",
+          "startedAtMs": 1796200000000,
+          "endedAtMs": 1796200001200,
+          "bindingInstalled": true,
+          "bindingInvoked": true,
+          "carriesNonce": true,
+          "witnesses": [
+            {
+              "nonce": "c13SinkN0nce_7fQ2xLm9Rk4Tz8VbW3",
+              "origin": "https://app.example.test",
+              "context": "isolated_binding",
+              "bindingInvoked": true,
+              "navigationId": "nav_probe_c13_01",
+              "observedAtMs": 1796200000300
+            }
+          ]
+        },
+        "cleanTwin": {
+          "navigationId": "nav_twin_c13_01",
+          "browserContextId": "bctx_twin_01",
+          "persona": "viewer",
+          "origin": "https://app.example.test",
+          "pathTemplate": "/search",
+          "startedAtMs": 1796200002000,
+          "endedAtMs": 1796200003200,
+          "bindingInstalled": true,
+          "bindingInvoked": false,
+          "carriesNonce": false,
+          "witnesses": []
+        },
+        "reflectedInMarkup": true
+      },
+      "expected": {
+        "confirmed": true,
+        "reasonCode": "confirmed"
+      }
+    }
+  ]
+}
