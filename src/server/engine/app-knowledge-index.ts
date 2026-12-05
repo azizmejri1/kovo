@@ -361,9 +361,13 @@ function renderArchitectureMap(
   }
   const sdl = stats.byKind.sdl_operation ?? 0
   const actions = stats.byKind.server_action ?? 0
-  const liveActions = entries.filter(e => e.kind === 'server_action' && e.id.startsWith('action:')).length
+  const liveActions = entries.filter(
+    e => e.kind === 'server_action' && e.id.startsWith('action:'),
+  ).length
   if (sdl + actions > 0) {
-    lines.push(`graphql operations: ${sdl}; server actions: ${actions} (${liveActions} with a live Next-Action id)`)
+    lines.push(
+      `graphql operations: ${sdl}; server actions: ${actions} (${liveActions} with a live Next-Action id)`,
+    )
   }
   lines.push('Use repo_search for details; static entries are hypotheses until verified live.')
   let out = ''

@@ -50,12 +50,17 @@ function pickStaticActionSource(
 }
 
 const pageSegs = (p: string): string[] => p.split(/[?#]/, 1)[0]!.split('/').filter(Boolean)
-const isParamSeg = (seg: string): boolean => seg.startsWith(':') || (seg.startsWith('[') && seg.endsWith(']'))
+const isParamSeg = (seg: string): boolean =>
+  seg.startsWith(':') || (seg.startsWith('[') && seg.endsWith(']'))
 
 /** A static page template (`/:scopeId/settings`, `/[scopeId]/settings`) matches a live page (concrete or template). */
 function pageMatches(template: string, live: string): boolean {
-  const t = pageSegs(template), l = pageSegs(live)
-  return t.length === l.length && t.every((seg, i) => isParamSeg(seg) || isParamSeg(l[i]!) || seg === l[i])
+  const t = pageSegs(template),
+    l = pageSegs(live)
+  return (
+    t.length === l.length &&
+    t.every((seg, i) => isParamSeg(seg) || isParamSeg(l[i]!) || seg === l[i])
+  )
 }
 
 /** Source-only `server_action` index entry fields (a static export no harvested live `Next-Action` id paired with). */
@@ -76,28 +81,38 @@ export function pairStaticServerActions(
   actions: readonly RuntimeServerAction[],
   records: readonly RouteGuardIRRecord[] | undefined,
 ): {
-  readonly live: ReadonlyArray<{ readonly action: RuntimeServerAction; readonly source?: StaticActionSource }>
+  readonly live: ReadonlyArray<{
+    readonly action: RuntimeServerAction
+    readonly source?: StaticActionSource
+  }>
   readonly sourceOnly: readonly SourceOnlyActionDraft[]
 } {
   const sources = staticActionSources(records)
   const paired = new Set<StaticActionSource>()
   const live = actions.map(action => {
-    const source = pickStaticActionSource(sources, action.exportName, action.pageRoute ?? action.pagePath)
+    const source = pickStaticActionSource(
+      sources,
+      action.exportName,
+      action.pageRoute ?? action.pagePath,
+    )
     if (source) paired.add(source)
     return source ? { action, source } : { action }
   })
-  const sourceOnly = [...sources.values()].flat().filter(src => !paired.has(src)).map(src => {
-    const page = src.pages[0]
-    const more = src.pages.length > 1 ? ` (+${src.pages.length - 1} page(s))` : ''
-    return {
-      id: `action-src:${src.file}:${src.line}:${src.name}`,
-      pathTemplate: page,
-      file: src.file,
-      line: src.line,
-      symbol: src.name,
-      summary: `server action ${src.name} on ${page}${more} (source only; live Next-Action id not harvested)`,
-    }
-  })
+  const sourceOnly = [...sources.values()]
+    .flat()
+    .filter(src => !paired.has(src))
+    .map(src => {
+      const page = src.pages[0]
+      const more = src.pages.length > 1 ? ` (+${src.pages.length - 1} page(s))` : ''
+      return {
+        id: `action-src:${src.file}:${src.line}:${src.name}`,
+        pathTemplate: page,
+        file: src.file,
+        line: src.line,
+        symbol: src.name,
+        summary: `server action ${src.name} on ${page}${more} (source only; live Next-Action id not harvested)`,
+      }
+    })
   return { live, sourceOnly }
 }
 
@@ -108,6 +123,9 @@ export function staticHttpRoutes(
 ): RouteGuardIRRecord[] {
   const xrayKeys = new Set(xrayRoutes.map(r => `${r.method} ${r.path}`))
   return (records ?? []).filter(
-    r => r.protocol === 'http' && r.pathTemplate.startsWith('/') && !xrayKeys.has(`${r.method} ${r.pathTemplate}`),
+    r =>
+      r.protocol === 'http' &&
+      r.pathTemplate.startsWith('/') &&
+      !xrayKeys.has(`${r.method} ${r.pathTemplate}`),
   )
 }

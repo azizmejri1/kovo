@@ -492,7 +492,8 @@ describe('authenticated Next.js Server Action harvest + static route/action know
     ].join('\n'),
     'app/api/v1/items/route.ts':
       'export async function GET() { return Response.json([]) }\nexport async function POST() { return Response.json({}) }\n',
-    'app/api/v1/hooks/[hookId]/route.ts': 'export async function DELETE() { return new Response(null) }\n',
+    'app/api/v1/hooks/[hookId]/route.ts':
+      'export async function DELETE() { return new Response(null) }\n',
   }
   for (const [rel, body] of Object.entries(files)) {
     mkdirSync(join(nextRepo, rel, '..'), { recursive: true })
@@ -511,11 +512,13 @@ describe('authenticated Next.js Server Action harvest + static route/action know
     // Anonymous landing page: one public action. Authenticated pages and their lazily loaded chunks hold the rest.
     const chunks: Record<string, string> = {
       '/_next/static/chunks/app/page-pub.js': ref(PUBLIC_ID, 'subscribeNewsletterAction'),
-      '/_next/static/chunks/app/(app)/scopes/[scopeId]/settings/page-s1.js': ref(RENAME_ID, 'renameScopeAction'),
+      '/_next/static/chunks/app/(app)/scopes/[scopeId]/settings/page-s1.js': ref(
+        RENAME_ID,
+        'renameScopeAction',
+      ),
       '/_next/static/chunks/812.ab12cd34.js': ref(LAZY_ID, 'revokeScopeKeyAction'),
     }
-    const runtime =
-      'r.u=e=>"static/chunks/"+({}[e]||e)+"."+{812:"ab12cd34"}[e]+".js"'
+    const runtime = 'r.u=e=>"static/chunks/"+({}[e]||e)+"."+{812:"ab12cd34"}[e]+".js"'
     const pages: Record<string, { redirect?: string; scripts: string[]; body: string }> = {
       '/': { redirect: '/scopes/sc-7/overview', scripts: [], body: '' },
       '/scopes/sc-7/settings': {
@@ -553,7 +556,11 @@ describe('authenticated Next.js Server Action harvest + static route/action know
     const byName = new Map(ledger.hints().map(h => [h.exportName, h]))
     assert.equal(byName.get('renameScopeAction')?.actionId, RENAME_ID)
     assert.equal(byName.get('renameScopeAction')?.pageRoute, '/scopes/sc-7/settings')
-    assert.equal(byName.get('revokeScopeKeyAction')?.actionId, LAZY_ID, 'webpack chunk-map chunk harvested')
+    assert.equal(
+      byName.get('revokeScopeKeyAction')?.actionId,
+      LAZY_ID,
+      'webpack chunk-map chunk harvested',
+    )
     assert.equal(byName.get('revokeScopeKeyAction')?.pageRoute, '/scopes/sc-7/settings')
     assert.equal(ledger.hints().length, 3)
   })
@@ -568,7 +575,8 @@ describe('authenticated Next.js Server Action harvest + static route/action know
     const storage = {
       run: () => ({ id: 'run_1' }),
       worker: () => ({ id: 'w_1' }),
-      addFact: (_r: unknown, _w: unknown, fact: { data: { actions: unknown[] } }) => facts.push(fact),
+      addFact: (_r: unknown, _w: unknown, fact: { data: { actions: unknown[] } }) =>
+        facts.push(fact),
       event: () => undefined,
     }
     assert.equal(ledger.flush(storage as never, 'run_1', 'w_1'), 1)
@@ -581,7 +589,11 @@ describe('authenticated Next.js Server Action harvest + static route/action know
     assert.equal(xray.routes.length, 0, 'fixture reproduces the sparse AuthXRay route set')
     const sparse = buildAppKnowledgeIndex({ routes: [route('GET', '/healthz')], authXRay: xray })
     assert.equal(sparse.stats.byKind.static_route ?? 0, 0)
-    const index = buildAppKnowledgeIndex({ routes: [route('GET', '/healthz')], authXRay: xray, staticRoutes: ir.records })
+    const index = buildAppKnowledgeIndex({
+      routes: [route('GET', '/healthz')],
+      authXRay: xray,
+      staticRoutes: ir.records,
+    })
     const statics = index.entries
       .filter(e => e.kind === 'static_route')
       .map(e => `${e.method} ${e.pathTemplate} ${e.file}:${e.line}`)
@@ -592,29 +604,61 @@ describe('authenticated Next.js Server Action harvest + static route/action know
       'POST /api/v1/items app/api/v1/items/route.ts:2',
     ])
     const actions = index.entries.filter(e => e.kind === 'server_action')
-    assert.deepEqual(actions.map(e => e.symbol).sort(), ['renameScopeAction', 'revokeScopeKeyAction'])
-    assert.ok(actions.every(e => e.pathTemplate === '/scopes/:scopeId/settings' && e.file?.endsWith('settings/actions.ts')))
-    assert.ok(index.architectureMap.includes('server actions: 2 (0 with a live Next-Action id)'), index.architectureMap)
+    assert.deepEqual(actions.map(e => e.symbol).sort(), [
+      'renameScopeAction',
+      'revokeScopeKeyAction',
+    ])
+    assert.ok(
+      actions.every(
+        e =>
+          e.pathTemplate === '/scopes/:scopeId/settings' && e.file?.endsWith('settings/actions.ts'),
+      ),
+    )
+    assert.ok(
+      index.architectureMap.includes('server actions: 2 (0 with a live Next-Action id)'),
+      index.architectureMap,
+    )
   })
 
   it('pairs static `use server` exports with harvested live Next-Action ids by export name', () => {
     const ir = extractRouteGuardIR({ root: nextRepo })
     const live: RuntimeServerAction[] = [
-      { origin: O, actionId: RENAME_ID, exportName: 'renameScopeAction', pageRoute: '/scopes/sc-7/settings' },
+      {
+        origin: O,
+        actionId: RENAME_ID,
+        exportName: 'renameScopeAction',
+        pageRoute: '/scopes/sc-7/settings',
+      },
       { origin: O, actionId: hex(9) },
     ]
-    const index = buildAppKnowledgeIndex({ routes: [route('GET', '/healthz')], serverActions: live, staticRoutes: ir.records })
+    const index = buildAppKnowledgeIndex({
+      routes: [route('GET', '/healthz')],
+      serverActions: live,
+      staticRoutes: ir.records,
+    })
     const actions = index.entries.filter(e => e.kind === 'server_action')
     const rename = actions.filter(e => e.symbol === 'renameScopeAction')
-    assert.equal(rename.length, 1, 'a paired static export is not duplicated as a source-only entry')
+    assert.equal(
+      rename.length,
+      1,
+      'a paired static export is not duplicated as a source-only entry',
+    )
     assert.equal(rename[0]!.id, `action:${RENAME_ID}`)
     assert.equal(rename[0]!.file, 'app/(app)/scopes/[scopeId]/settings/actions.ts')
     assert.equal(rename[0]!.line, 2)
-    assert.ok(rename[0]!.summary.includes('source app/(app)/scopes/[scopeId]/settings/actions.ts:2'))
+    assert.ok(
+      rename[0]!.summary.includes('source app/(app)/scopes/[scopeId]/settings/actions.ts:2'),
+    )
     const revoke = actions.find(e => e.symbol === 'revokeScopeKeyAction')
-    assert.ok(revoke?.id.startsWith('action-src:'), 'unpaired static export stays indexed as source-only')
+    assert.ok(
+      revoke?.id.startsWith('action-src:'),
+      'unpaired static export stays indexed as source-only',
+    )
     assert.ok(revoke!.summary.includes('source only'))
-    assert.ok(actions.some(e => e.id === `action:${hex(9)}` && !e.file), 'unnamed live id never guesses a source')
+    assert.ok(
+      actions.some(e => e.id === `action:${hex(9)}` && !e.file),
+      'unnamed live id never guesses a source',
+    )
     assert.equal(actions.length, 3)
   })
 })
