@@ -7,7 +7,9 @@
  * Since C17 the sweep is a T=0 lane running CONCURRENTLY with the swarm, so the run-total request counter includes the
  * hunters' traffic. The ceiling therefore meters the run spend observed at lane start plus this lane's OWN sends
  * (`meterMatrixSweepLane`): concurrent swarm spend can never halt the sweep or starve the confirmation of anomalies it
- * already found. One secret-free `v10.matrix_sweep.lane_summary` event carries the stop reason and reject-code counts.
+ * already found. The ceiling (and the sweep's own stop) gates ONLY the sweep slots: kernel confirmation of anomalies
+ * the sweep already found runs under the host stop alone (abort / run deadline / run budget), bounded by the finite
+ * anomaly count. One secret-free `v10.matrix_sweep.lane_summary` event carries the stop reason and reject-code counts.
  */
 import {
   PREPASS_REQUEST_CEILING_STOP_REASON,
@@ -139,6 +141,9 @@ export async function runCoordinatorMatrixSweep(
       shouldStop: deps.shouldStop,
       onEvent: deps.onEvent,
     }),
+    // Confirming already-found anomalies honours ONLY host abort + run budget, never the prepass ceiling.
+    confirmShouldStop: deps.shouldStop ?? (() => null),
+    hostRolePremises: deps.hostRolePremises,
     now: host.now,
     canaryRunId: deps.runId,
     ...(deps.onEvent ? { onEvent: deps.onEvent } : {}),
