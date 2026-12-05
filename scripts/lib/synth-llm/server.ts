@@ -18,6 +18,8 @@ import { exercisedKeys, mutateToolCalls } from './schema-synth.ts'
 import type {
   JsonRecord,
   PlannedSynthReply,
+  SynthKvConfig,
+  SynthKvTelemetry,
   SynthRequestView,
   SynthTargetManifest,
   SynthTelemetry,
@@ -25,9 +27,11 @@ import type {
 } from './types.ts'
 import {
   executeHttpFault,
+  KvCacheSimulator,
   prepareCalls,
   responsesJson,
   sendJson,
+  sendKvRejection,
   writeSseReply,
   type WireReply,
   type WireUsage,
@@ -58,6 +62,11 @@ export interface SynthSessionConfig {
   readonly canonicalDefault?: boolean
   readonly usage?: Partial<WireUsage>
   readonly model?: string
+  /**
+   * Realistic-KV usage simulation (prefix-block / Anthropic breakpoints / context-window overflow). Off by default so
+   * existing deterministic suites keep the fixed stub usage; compaction / cache benchmarks pass `true` or a config.
+   */
+  readonly realisticKv?: boolean | SynthKvConfig
 }
 
 interface CallMeta {
@@ -79,6 +88,7 @@ interface SessionState {
   readonly declared: Map<string, Set<string>>
   readonly sessionKeys: Set<string>
   readonly labels: string[]
+  readonly kv: KvCacheSimulator | null
   /** Per-session reply sequence (never bumped by pings): response / call ids stay tape-deterministic under concurrency. */
   seq: number
 }
@@ -121,14 +131,29 @@ export function emptySynthTelemetry(): SynthTelemetry {
   }
 }
 
+export function emptyKvTelemetry(): SynthKvTelemetry {
+  return {
+    requests: 0,
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    cacheWriteInputTokens: 0,
+    prefixInvalidations: 0,
+    overflowErrors: 0,
+    maxRequestTokens: 0,
+  }
+}
+
 function newState(config: SynthSessionConfig): SessionState {
+  const kvCfg = config.realisticKv
+  const telemetry = emptySynthTelemetry()
+  if (kvCfg) telemetry.kv = emptyKvTelemetry()
   return {
     config,
     tape: new ChoiceTape(String(config.seed), {
       ...(config.forced ? { forced: config.forced } : {}),
       canonicalDefault: config.canonicalDefault === true,
     }),
-    telemetry: emptySynthTelemetry(),
+    telemetry,
     coverage: newCoverageLedger(),
     prefix: new PrefixMonitor(),
     attempts: new Map(),
@@ -138,6 +163,7 @@ function newState(config: SynthSessionConfig): SessionState {
     declared: new Map(),
     sessionKeys: new Set(),
     labels: [],
+    kv: kvCfg ? new KvCacheSimulator(kvCfg === true ? {} : kvCfg) : null,
     seq: 0,
   }
 }
@@ -269,6 +295,38 @@ function planTurn(
   return { reply, calls, attempt, verdicts }
 }
 
+/** Realistic-KV usage for one request (or the rejection to send); `null` when the session keeps stub usage. */
+function simulateKv(
+  st: SessionState,
+  body: JsonRecord,
+  sessionKey: string,
+): Partial<WireUsage> | Exclude<ReturnType<KvCacheSimulator['simulate']>, { kind: 'ok' }> | null {
+  const kvt = st.telemetry.kv
+  if (!st.kv || !kvt) return null
+  const out = st.kv.simulate(body, sessionKey)
+  kvt.requests += 1
+  kvt.maxRequestTokens = Math.max(
+    kvt.maxRequestTokens,
+    out.kind === 'too_many_breakpoints' ? 0 : out.inputTokens,
+  )
+  if (out.kind !== 'ok') {
+    if (out.kind === 'context_overflow') kvt.overflowErrors += 1
+    countFault(st, `kv:${out.kind}`)
+    return out
+  }
+  kvt.inputTokens += out.inputTokens
+  kvt.cachedInputTokens += out.cachedTokens
+  kvt.cacheWriteInputTokens += out.cacheWriteTokens
+  if (out.invalidated) kvt.prefixInvalidations += 1
+  return {
+    input: out.inputTokens,
+    cached: out.cachedTokens,
+    ...(out.mode === 'anthropic-breakpoints'
+      ? { cacheRead: out.cachedTokens, cacheWrite: out.cacheWriteTokens }
+      : {}),
+  }
+}
+
 /** Start the single-listener Synth-LLM server. */
 export async function createSynthLlmServer(
   defaultSession?: SynthSessionConfig,
@@ -340,6 +398,8 @@ export async function createSynthLlmServer(
       return
     }
     observeRequest(st, view, raw)
+    const kvUsage = simulateKv(st, body, view.sessionKey)
+    if (kvUsage && 'kind' in kvUsage) return sendKvRejection(res, kvUsage)
     const n = ++st.seq
     const { reply, calls, attempt, verdicts } = planTurn(st, view, n)
     recompute(st)
@@ -355,7 +415,7 @@ export async function createSynthLlmServer(
       model,
       text: reply.kind === 'text' ? reply.text : (reply.text ?? ''),
       calls: prepareCalls(calls, n),
-      usage,
+      usage: kvUsage ? { ...usage, ...kvUsage } : usage,
     }
     if (!view.stream) return sendJson(res, 200, responsesJson(wire))
     if (faults?.sse) countFault(st, `sse:${faults.sse.kind}`)

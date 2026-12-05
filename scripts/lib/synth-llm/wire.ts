@@ -8,13 +8,24 @@
  *             illegal post-terminal data frame.
  *   (L3 argument faults are applied by `schema-synth.mutateToolCalls` before serialization.)
  */
+import { createHash } from 'node:crypto'
 import type { ServerResponse } from 'node:http'
-import type { HttpFault, JsonRecord, SseFault, SynthToolCall } from './types.ts'
+import type {
+  HttpFault,
+  JsonRecord,
+  SseFault,
+  SynthKvConfig,
+  SynthKvMode,
+  SynthToolCall,
+} from './types.ts'
 
 export interface WireUsage {
   readonly input: number
   readonly output: number
   readonly cached: number
+  /** Anthropic-style breakpoint cache counters (serialized only when defined). */
+  readonly cacheRead?: number
+  readonly cacheWrite?: number
 }
 
 export interface PreparedCall {
@@ -54,6 +65,8 @@ function usageJson(u: WireUsage): JsonRecord {
     total_tokens: u.input + u.output,
     input_tokens_details: { cached_tokens: u.cached },
     output_tokens_details: { reasoning_tokens: 0 },
+    ...(u.cacheRead === undefined ? {} : { cache_read_input_tokens: u.cacheRead }),
+    ...(u.cacheWrite === undefined ? {} : { cache_creation_input_tokens: u.cacheWrite }),
   }
 }
 
@@ -391,4 +404,213 @@ export async function writeSseReply(
   }
   res.end()
   return { frames: frames.length, completed: terminal === 'completed' }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Realistic-KV simulation (deterministic, structural: serialized JSON segments only)
+// ---------------------------------------------------------------------------------------------------------------
+
+/** Anthropic's documented limits: 4 explicit breakpoints, 20-block lookback per breakpoint. */
+export const KV_MAX_BREAKPOINTS = 4
+export const KV_LOOKBACK_BLOCKS = 20
+const DEFAULT_KV_BLOCK_TOKENS = 64
+const DEFAULT_KV_CHARS_PER_TOKEN = 4
+
+interface KvSegment {
+  readonly text: string
+  readonly breakpoint: boolean
+}
+
+export type KvOutcome =
+  | {
+      readonly kind: 'ok'
+      readonly mode: Exclude<SynthKvMode, 'auto'>
+      readonly inputTokens: number
+      readonly cachedTokens: number
+      readonly cacheWriteTokens: number
+      readonly invalidated: boolean
+    }
+  | { readonly kind: 'context_overflow'; readonly inputTokens: number; readonly limit: number }
+  | { readonly kind: 'too_many_breakpoints'; readonly breakpoints: number }
+
+const isEphemeral = (v: unknown): boolean =>
+  typeof v === 'object' && v !== null && (v as JsonRecord).type === 'ephemeral'
+
+/** Deep copy without `cache_control` keys (marker placement never changes the cached content hash). */
+function stripCacheControl(v: unknown): { value: unknown; marked: boolean } {
+  if (Array.isArray(v)) {
+    let marked = false
+    const value = v.map(x => {
+      const r = stripCacheControl(x)
+      marked ||= r.marked
+      return r.value
+    })
+    return { value, marked }
+  }
+  if (typeof v !== 'object' || v === null) return { value: v, marked: false }
+  let marked = false
+  const out: JsonRecord = {}
+  for (const [k, x] of Object.entries(v as JsonRecord)) {
+    if (k === 'cache_control') {
+      marked ||= isEphemeral(x)
+      continue
+    }
+    const r = stripCacheControl(x)
+    marked ||= r.marked
+    out[k] = r.value
+  }
+  return { value: out, marked }
+}
+
+/** Ordered cache segments: tools -> instructions (system) -> input items (Anthropic prefix order). */
+export function kvSegments(body: JsonRecord): KvSegment[] {
+  const seg = (v: unknown): KvSegment => {
+    const r = stripCacheControl(v)
+    return { text: JSON.stringify(r.value ?? null), breakpoint: r.marked }
+  }
+  const tools = Array.isArray(body.tools) ? body.tools : []
+  const input =
+    typeof body.input === 'string'
+      ? [{ role: 'user', content: body.input }]
+      : Array.isArray(body.input)
+        ? body.input
+        : []
+  return [...tools.map(seg), seg({ instructions: body.instructions ?? '' }), ...input.map(seg)]
+}
+
+function commonPrefixChars(a: string, b: string): number {
+  const n = Math.min(a.length, b.length)
+  let i = 0
+  while (i < n && a.charCodeAt(i) === b.charCodeAt(i)) i++
+  return i
+}
+
+/** Per-session-key KV cache state: previous request segments (prefix mode) + written breakpoint prefixes. */
+export class KvCacheSimulator {
+  readonly #prev = new Map<string, readonly string[]>()
+  readonly #written = new Map<string, Set<string>>()
+  readonly #lastWrite = new Map<string, number>()
+  readonly #cfg: Required<Omit<SynthKvConfig, 'contextWindowTokens'>> & {
+    contextWindowTokens?: number
+  }
+
+  constructor(cfg: SynthKvConfig = {}) {
+    this.#cfg = {
+      mode: cfg.mode ?? 'auto',
+      blockTokens: Math.max(1, cfg.blockTokens ?? DEFAULT_KV_BLOCK_TOKENS),
+      charsPerToken: Math.max(1, cfg.charsPerToken ?? DEFAULT_KV_CHARS_PER_TOKEN),
+      ...(cfg.contextWindowTokens ? { contextWindowTokens: cfg.contextWindowTokens } : {}),
+    }
+  }
+
+  tokens(chars: number): number {
+    return Math.ceil(chars / this.#cfg.charsPerToken)
+  }
+
+  simulate(body: JsonRecord, sessionKey: string): KvOutcome {
+    const segs = kvSegments(body)
+    const lens = segs.map(s => this.tokens(s.text.length))
+    const inputTokens = lens.reduce((a, b) => a + b, 0)
+    const limit = this.#cfg.contextWindowTokens
+    if (limit !== undefined && inputTokens > limit)
+      return { kind: 'context_overflow', inputTokens, limit }
+    const breakpoints = segs.flatMap((s, i) => (s.breakpoint ? [i] : []))
+    const mode =
+      this.#cfg.mode === 'auto'
+        ? breakpoints.length > 0
+          ? 'anthropic-breakpoints'
+          : 'prefix-block'
+        : this.#cfg.mode
+    if (mode === 'prefix-block') return this.#prefixBlock(segs, inputTokens, sessionKey)
+    if (breakpoints.length > KV_MAX_BREAKPOINTS)
+      return { kind: 'too_many_breakpoints', breakpoints: breakpoints.length }
+    return this.#breakpoints(segs, lens, breakpoints, inputTokens, sessionKey)
+  }
+
+  #prefixBlock(segs: readonly KvSegment[], inputTokens: number, key: string): KvOutcome {
+    const cur = segs.map(s => s.text)
+    const prev = this.#prev.get(key)
+    this.#prev.set(key, cur)
+    let chars = 0
+    let full = prev !== undefined && prev.length <= cur.length
+    for (let i = 0; prev && i < Math.min(prev.length, cur.length); i++) {
+      if (prev[i] === cur[i]) {
+        chars += cur[i]!.length + 1
+        continue
+      }
+      chars += commonPrefixChars(prev[i]!, cur[i]!)
+      full = false
+      break
+    }
+    const block = this.#cfg.blockTokens
+    const cachedTokens = Math.min(
+      inputTokens,
+      Math.floor(Math.floor(chars / this.#cfg.charsPerToken) / block) * block,
+    )
+    return {
+      kind: 'ok',
+      mode: 'prefix-block',
+      inputTokens,
+      cachedTokens,
+      cacheWriteTokens: 0,
+      invalidated: prev !== undefined && !full,
+    }
+  }
+
+  #breakpoints(
+    segs: readonly KvSegment[],
+    lens: readonly number[],
+    breakpoints: readonly number[],
+    inputTokens: number,
+    key: string,
+  ): KvOutcome {
+    const written = this.#written.get(key) ?? new Set<string>()
+    this.#written.set(key, written)
+    const hashes: string[] = []
+    const cum: number[] = []
+    let h = ''
+    let total = 0
+    segs.forEach((s, i) => {
+      h = createHash('sha256').update(h).update('\u0000').update(s.text).digest('hex')
+      hashes.push(h)
+      total += lens[i]!
+      cum.push(total)
+    })
+    let read = 0
+    for (const b of breakpoints) {
+      for (let j = b; j >= 0 && j > b - KV_LOOKBACK_BLOCKS; j--) {
+        if (written.has(hashes[j]!)) {
+          read = Math.max(read, cum[j]!)
+          break
+        }
+      }
+    }
+    const last = breakpoints.at(-1)
+    const write = last === undefined ? 0 : Math.max(0, cum[last]! - read)
+    for (const b of breakpoints) written.add(hashes[b]!)
+    const prevWrite = this.#lastWrite.get(key)
+    if (last !== undefined) this.#lastWrite.set(key, cum[last]!)
+    return {
+      kind: 'ok',
+      mode: 'anthropic-breakpoints',
+      inputTokens,
+      cachedTokens: read,
+      cacheWriteTokens: write,
+      invalidated: prevWrite !== undefined && read < prevWrite,
+    }
+  }
+}
+
+/** Realistic provider error for a KV-simulation rejection (context overflow / breakpoint limit). */
+export function sendKvRejection(
+  res: ServerResponse,
+  outcome: Exclude<KvOutcome, { kind: 'ok' }>,
+): void {
+  const message =
+    outcome.kind === 'context_overflow'
+      ? `This model's maximum context length is ${outcome.limit} tokens. However, your messages resulted in ` +
+        `${outcome.inputTokens} tokens. Please reduce the length of the messages.`
+      : `A maximum of ${KV_MAX_BREAKPOINTS} blocks with cache_control may be provided. Found ${outcome.breakpoints}.`
+  const code = outcome.kind === 'context_overflow' ? 'context_length_exceeded' : 'invalid_request'
+  sendJson(res, 400, { error: { message, type: 'invalid_request_error', param: 'input', code } })
 }

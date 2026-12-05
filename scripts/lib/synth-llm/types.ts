@@ -165,6 +165,8 @@ export interface SynthTelemetry {
   argFaultResultsObserved: number
   unstructuredFaultResults: number
   sessionsSeen: number
+  /** Realistic-KV counters (only when the session enables `realisticKv`). */
+  kv?: SynthKvTelemetry
 }
 
 /** Out-of-band target knowledge the harness owns (never parsed from prompts). */
@@ -239,4 +241,37 @@ export interface SynthRunObservation {
   readonly leadRefutedCount?: number
   /** Leads admitted despite a refuting / glue / flash-suppliable reject code (must always be `0`). */
   readonly leadsAdmittedFromForbiddenCodes?: number
+}
+
+/**
+ * Realistic-KV wire simulation (opt-in per session; legacy sessions keep the fixed `cached: 0` stub usage).
+ *   - `prefix-block`: OpenAI-style automatic prefix caching — longest common serialized prefix of request `n` vs `n-1`
+ *     in the same session key, floored to `blockTokens` blocks.
+ *   - `anthropic-breakpoints`: exact-match caching at `cache_control: { type: 'ephemeral' }` breakpoints (max 4,
+ *     20-block lookback over previously written breakpoint prefixes), emitting `cache_read_input_tokens` /
+ *     `cache_creation_input_tokens`.
+ *   - `auto` (default): breakpoints when the request carries any `cache_control`, else prefix blocks.
+ */
+export type SynthKvMode = 'auto' | 'prefix-block' | 'anthropic-breakpoints'
+
+export interface SynthKvConfig {
+  readonly mode?: SynthKvMode
+  /** Prefix-cache granularity in tokens (default 64). */
+  readonly blockTokens?: number
+  /** Deterministic token estimator divisor over serialized JSON (default 4 chars / token). */
+  readonly charsPerToken?: number
+  /** Simulated model context window: larger requests get an HTTP 400 `context_length_exceeded` overflow error. */
+  readonly contextWindowTokens?: number
+}
+
+/** Aggregate realistic-KV counters for one registered session (present only when `realisticKv` is enabled). */
+export interface SynthKvTelemetry {
+  requests: number
+  inputTokens: number
+  cachedInputTokens: number
+  cacheWriteInputTokens: number
+  /** Requests whose previous same-session request was not fully reused (prefix rewrite / fold / breakpoint miss). */
+  prefixInvalidations: number
+  overflowErrors: number
+  maxRequestTokens: number
 }

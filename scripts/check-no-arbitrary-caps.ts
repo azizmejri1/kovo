@@ -29,9 +29,17 @@
  * reported as lowerable. `--update-baseline` rewrites the baseline downward and refuses increases unless
  * `--force-init` (initial bootstrap only).
  *
+ * Render-exemption blind-spot audit (`--audit-render-exemptions`, diagnostic; `--strict-render` makes hits fail).
+ * Inventories what the ratchet cannot see, without changing the default gate verdict:
+ *   - `RENDER-NOT-LANE`    — a `// kovo-cap: render:<reason>` not of the form `render:lane=<id>`;
+ *   - `EVASIVE-CAP-CONST`  — a numeric `*_PER_*` / `*_MAX` / `*_MAX_*` const the `MAX_*`/`DEFAULT_*` prefix rule misses;
+ *   - `INLINE-MIN-CLAMP`   — `Math.min(<literal >= 2>, ..)` concurrency / render clamps in `src/server/engine/**`.
+ * Only `physical:<GUARD_ID>` or `render:lane=<id>` annotations exempt EVASIVE-CAP-CONST / INLINE-MIN-CLAMP hits.
+ *
  * Usage:
  *   node scripts/check-no-arbitrary-caps.ts [--root <repo>] [--baseline <file>] [--json] [--verbose]
  *   node scripts/check-no-arbitrary-caps.ts --update-baseline [--force-init]
+ *   node scripts/check-no-arbitrary-caps.ts --audit-render-exemptions [--strict-render] [--json]
  *
  * Exit codes: 0 = PASS, 1 = violations / refused update, 2 = usage/IO error.
  */
@@ -481,6 +489,95 @@ function scanSourceFile(sf: ts.SourceFile, opts: ScanOptions): ScanResult {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Render-exemption blind-spot audit (diagnostic; C22-W1 flips `--strict-render` on once the render caps are gone)
+// ---------------------------------------------------------------------------------------------------------------
+
+export type RenderBlindSpotRule = 'RENDER-NOT-LANE' | 'EVASIVE-CAP-CONST' | 'INLINE-MIN-CLAMP'
+export const RENDER_BLIND_SPOT_RULES: readonly RenderBlindSpotRule[] = ['RENDER-NOT-LANE', 'EVASIVE-CAP-CONST', 'INLINE-MIN-CLAMP']
+export interface RenderBlindSpotHit {
+  readonly rule: RenderBlindSpotRule
+  readonly file: string
+  readonly line: number
+  readonly excerpt: string
+}
+const LANE_RE = /^lane=[A-Za-z][A-Za-z0-9_.:-]*$/
+const EVASIVE_CAP_NAME_RES: readonly RegExp[] = [/^[A-Z][A-Z0-9_]*_PER_[A-Z0-9_]+$/, /^[A-Z][A-Z0-9_]*_MAX(?:_[A-Z0-9_]+)?$/]
+/** `src/server`-relative prefixes where `INLINE-MIN-CLAMP` applies. */
+export const INLINE_CLAMP_PREFIXES: readonly string[] = ['engine/']
+/** `Math.min(1, x)` / `Math.min(0, x)` are ratio / sign normalizations, not caps. */
+const MIN_CLAMP_LITERAL = 2
+
+const laneOrPhysical = (a: Annotation | undefined): boolean =>
+  a !== undefined && a.valid && (a.kind === 'physical' || LANE_RE.test(a.detail))
+
+export function scanRenderBlindSpotsSource(source: string, serverRel: string): RenderBlindSpotHit[] {
+  return scanRenderBlindSpots(parse(serverRel, source), serverRel)
+}
+
+function scanRenderBlindSpots(sf: ts.SourceFile, serverRel: string): RenderBlindSpotHit[] {
+  const rel = `${SCAN_ROOT_REL}/${serverRel}`
+  const lines = sf.text.split('\n')
+  const ann = lineAnnotations(lines)
+  const hits: RenderBlindSpotHit[] = []
+  const push = (rule: RenderBlindSpotRule, line: number): void =>
+    void hits.push({ rule, file: rel, line, excerpt: (lines[line - 1] ?? '').trim().slice(0, 160) })
+  for (const a of ann.values()) if (a.kind === 'render' && !LANE_RE.test(a.detail)) push('RENDER-NOT-LANE', a.line)
+  const clampScope = INLINE_CLAMP_PREFIXES.some(p => serverRel.startsWith(p))
+  const budgetFile = BUDGET_FILES.has(serverRel)
+  const ancestors: ts.Node[] = []
+  const lineOf = (node: ts.Node): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
+  const visit = (node: ts.Node): void => {
+    const numericConst = ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined
+    if (!budgetFile && numericConst && isNumericExpression(node.initializer!)) {
+      const name = (node.name as ts.Identifier).text
+      const physicalUnit = name.split('_').some(tok => PHYSICAL_UNIT_TOKENS.has(tok))
+      const evasive = EVASIVE_CAP_NAME_RES.some(re => re.test(name)) && !isCountCapName(name) && !physicalUnit
+      if (evasive && !laneOrPhysical(findAnnotation(sf, node, ancestors, lines, ann))) push('EVASIVE-CAP-CONST', lineOf(node))
+    }
+    if (clampScope && ts.isCallExpression(node)) {
+      const callee = unwrap(node.expression)
+      const isMathMin = ts.isPropertyAccessExpression(callee) && callee.name.text === 'min'
+        && ts.isIdentifier(callee.expression) && callee.expression.text === 'Math'
+      const literalClamp = isMathMin && node.arguments.some(a => (numericValue(a) ?? 0) >= MIN_CLAMP_LITERAL)
+      if (literalClamp && !laneOrPhysical(findAnnotation(sf, node, ancestors, lines, ann))) push('INLINE-MIN-CLAMP', lineOf(node))
+    }
+    ancestors.push(node)
+    ts.forEachChild(node, visit)
+    ancestors.pop()
+  }
+  visit(sf)
+  return hits.sort((a, b) => a.line - b.line || a.rule.localeCompare(b.rule))
+}
+
+export interface RenderAuditReport {
+  readonly mode: 'audit-render-exemptions'
+  readonly strict: boolean
+  /** Default ratchet verdict (unchanged by the audit). */
+  readonly ratchetOk: boolean
+  /** `ratchetOk && (!strict || hits.length === 0)`. */
+  readonly ok: boolean
+  readonly filesScanned: number
+  readonly totals: Readonly<Record<RenderBlindSpotRule, number>>
+  readonly hits: readonly RenderBlindSpotHit[]
+  readonly durationMs: number
+}
+
+export function runRenderAudit(root: string, baseline: ArbitraryCapBaseline, strict: boolean): RenderAuditReport {
+  const started = Date.now()
+  const ratchet = runArbitraryCapsCheck(root, baseline)
+  const serverDir = join(resolve(root), SCAN_ROOT_REL)
+  const files: string[] = []
+  collectTsFiles(serverDir, '', files)
+  const hits = files.flatMap(rel => scanRenderBlindSpots(parse(rel, readFileSync(join(serverDir, rel), 'utf8')), rel))
+  const totals = Object.fromEntries(RENDER_BLIND_SPOT_RULES.map(r => [r, hits.filter(h => h.rule === r).length]))
+  const ok = ratchet.ok && (!strict || hits.length === 0)
+  return {
+    mode: 'audit-render-exemptions', strict, ratchetOk: ratchet.ok, ok, filesScanned: files.length,
+    totals: totals as Record<RenderBlindSpotRule, number>, hits, durationMs: Date.now() - started,
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Tree walk + ratchet
 // ---------------------------------------------------------------------------------------------------------------
 
@@ -621,6 +718,7 @@ export function main(argv: readonly string[] = process.argv.slice(2)): number {
   const args = [...argv]
   if (args.includes('-h') || args.includes('--help')) {
     console.log(`usage: node scripts/${TAG}.ts [--root <repo>] [--baseline <file>] [--json] [--verbose] [--update-baseline [--force-init]]`)
+    console.log(`       node scripts/${TAG}.ts --audit-render-exemptions [--strict-render] [--json]`)
     return 0
   }
   const valueOf = (flag: string): string | undefined => {
@@ -646,6 +744,20 @@ export function main(argv: readonly string[] = process.argv.slice(2)): number {
   if (baseline === null && !(update && forceInit)) {
     console.error(`${TAG}: baseline ${baselinePath} missing (bootstrap with --update-baseline --force-init)`)
     return 2
+  }
+  const strictRender = args.includes('--strict-render')
+  if ((args.includes('--audit-render-exemptions') || strictRender) && !update) {
+    const audit = runRenderAudit(root, baseline ?? EMPTY_BASELINE, strictRender)
+    if (args.includes('--json')) console.log(JSON.stringify(audit, null, 2))
+    else {
+      for (const h of audit.hits) console.log(`${h.file}:${h.line} [${h.rule}] ${h.excerpt}`)
+      const totals = RENDER_BLIND_SPOT_RULES.map(r => `${r}=${audit.totals[r]}`).join(' ')
+      const verdict = audit.ok ? 'PASS' : 'FAIL'
+      const ratchet = audit.ratchetOk ? 'green' : 'RED'
+      console.log(`${TAG}: render audit ${verdict} (${audit.filesScanned} files, ${audit.hits.length} blind-spot hit(s) [${totals}], `
+        + `ratchet ${ratchet}, strict=${strictRender}, ${audit.durationMs}ms)`)
+    }
+    return audit.ok ? 0 : 1
   }
   const report = runArbitraryCapsCheck(root, baseline ?? EMPTY_BASELINE)
 
