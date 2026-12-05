@@ -89,6 +89,8 @@ import { createStubWorkerBackend } from './sim/flight-sim.ts'
 import { createMockResponsesServer } from './sim/mock-provider.ts'
 import type { MockReply } from './sim/mock-provider.ts'
 import { setupApprovedRun, stopExecution } from './v4-tier-helpers.ts'
+import { liftVerdictGateRejectBudgets } from './helpers/verdict-gate-budgets.ts'
+import { pinToWaveAsset } from './helpers/wave-asset-driver.ts'
 
 // Consolidated from tests/v9-replay-harness.test.ts.
 describe('sanitized trajectory and seam replay harness', () => {
@@ -1112,6 +1114,7 @@ describe('option 7 probing fixes', () => {
   }))
 
   test('Fix 3: repeated control-less attacker_provenance verify_chain calls are capped at 2 with clear pivot guidance', async () => {
+    using _gate = liftVerdictGateRejectBudgets() // exercise the inner cap layer the VerdictGate trip shadows
     let verifierCalls = 0
     let turn = 0
     const toolOutputs: Array<Record<string, unknown>> = []
@@ -1465,12 +1468,12 @@ describe('branch delta-tail compaction keeps exchange citations', () => {
       transport: async req => ({ status: 200, exchangeId: `host_${req.path}`, bodyText: JSON.stringify({ secret: BODY_CANARY }) }),
       verifier: async () => ({ verified: false, reason: 'capture only' }),
       maxAssets: 1, assetConcurrency: 1, maxTurnsPerBranch: TURNS + 1,
-      turnDriver: async req => {
+      turnDriver: pinToWaveAsset(async req => {
         if (req.messages.some(m => m.role === 'user' && m.content.startsWith('Wave-2 deep-dive continuation'))) return [{ tool: 'complete', summary: 'w2' }]
         if (req.turn > TURNS) return [{ tool: 'complete', summary: 'done' }]
         lastSeen = req.messages
         return [{ tool: 'http_send', origin, method: 'GET', path: `/api/items/${req.turn}`, principalId: 'p1' }]
-      },
+      }),
     })
     const summary = lastSeen.find(m => m.role === 'user' && m.content.startsWith('Context tail compaction'))
     assert.ok(summary, 'branch tail was compacted before the final turn')

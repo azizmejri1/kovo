@@ -46,8 +46,7 @@ import {
 } from '../src/server/verify/inline/live-tenancy-verifier.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 import { pinToWaveAsset } from './helpers/wave-asset-driver.ts'
-import { withEnv } from './helpers/with-env.ts'
-import { BRANCH_ECONOMY_ENV_KEYS } from '../src/server/run-safety-budgets.ts'
+import { liftVerdictGateRejectBudgets } from './helpers/verdict-gate-budgets.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -498,7 +497,7 @@ test('secondary fail-closed evaluation after composite_stage_rejected confirms v
 test('all 6 verify_chain preflight reject paths emit structured v9.option7.verify_result telemetry', async t => {
   // The VerdictGate trips (and ends the branch) at the 2nd identical reject; lift its reject budgets so the scripted
   // loops reach the preflight cap layer this test exercises.
-  using _gate = withEnv({ [BRANCH_ECONOMY_ENV_KEYS.maxIdenticalRejects]: '8', [BRANCH_ECONOMY_ENV_KEYS.maxTotalRejects]: '64' })
+  using _gate = liftVerdictGateRejectBudgets()
   const origin = await startMultiTenantApp(t)
   const h = await setupHarness(t, origin)
   const realVerifier = createV9KernelVerifier(h.host, h.run, h.assignment, h.grant, h.secrets, h.metrics, h.recordedExchanges, h.coverage)
@@ -935,7 +934,7 @@ test('Wave 5: buildVerifyRecoveryHint covers RBAC/tenancy rejects & direct-oracl
 
   // 2) Direct-oracle structural cap blocks identical retry loop after 2 rejects, isolates GraphQL ops, and unblocks after executing missing HTTP step
   //    (VerdictGate reject budgets lifted so the branch survives the trip and the cap layer itself is exercised)
-  using _gate = withEnv({ [BRANCH_ECONOMY_ENV_KEYS.maxIdenticalRejects]: '8', [BRANCH_ECONOMY_ENV_KEYS.maxTotalRejects]: '64' })
+  using _gate = liftVerdictGateRejectBudgets()
   const origin = await startMultiTenantApp(t)
   const h = await setupHarness(t, origin)
   const realVerifier = createV9KernelVerifier(h.host, h.run, h.assignment, h.grant, h.secrets, h.metrics, h.recordedExchanges, h.coverage)

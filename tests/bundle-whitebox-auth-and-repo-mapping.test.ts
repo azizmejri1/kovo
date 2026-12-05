@@ -70,6 +70,7 @@ import type { RepoBashExecutor, RepoBashRequest, RepoBashResult } from '../src/s
 import { MAX_SOURCE_CALLS_PER_ASSET } from '../src/server/engine/source-call-budgets.ts'
 import type { AppAuditUnit, CodeGuidedHypothesis } from '../src/server/engine/whitebox-app-auditor.ts'
 import { bindHypothesisOrigins, runWhiteBoxPipeline } from '../src/server/engine/whitebox-pipeline.ts'
+import { liftVerdictGateRejectBudgets } from './helpers/verdict-gate-budgets.ts'
 import { PLANNER_TOOL_NAME } from '../src/server/engine/whitebox-plan-json.ts'
 import { LocalJqBackend } from './helpers/local-jq-backend.ts'
 import { makeLabGrant, makeStore, setupApprovedRun, startHttpFixture, withEnv } from './v4-tier-helpers.ts'
@@ -1432,6 +1433,7 @@ describe('program-graph origin binding, asset triage, and dedup', () => {
   })
 
   test('C10-A Fix 4: the engine caps control-less verify_chain at 2 per terminal route even when rejection reasons vary', async () => {
+    using _gate = liftVerdictGateRejectBudgets() // exercise the inner cap layer the VerdictGate trip shadows
     const API = 'https://files.example.test'
     let verifierCalls = 0, turn = 0, exSeq = 0
     const outputs: Array<Record<string, unknown>> = []

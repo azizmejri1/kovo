@@ -151,7 +151,7 @@ test('1c: executeLeadMarketSweep re-queues on 1st kernel reject below threshold 
       method: 'GET',
       pathTemplate: '/api/docs/:id',
       vulnClass: 'bola',
-      targetOracle: 'authz',
+      targetOracle: 'script_proof', // authz leads hand off to prove_hypothesis; the re-queue threshold is oracle-agnostic
       evidenceStrength: 0.55, // < 0.7 => escalation threshold = 2
     }],
     turnDriver,

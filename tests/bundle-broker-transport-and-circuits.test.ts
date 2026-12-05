@@ -87,6 +87,7 @@ import {
   salvageHypothesisItems,
 } from '../src/server/engine/whitebox-plan-json.ts'
 import { withEnv } from './helpers/with-env.ts'
+import { pinToWaveAsset } from './helpers/wave-asset-driver.ts'
 import {
   makeLabGrant,
   makeStore,
@@ -1124,7 +1125,7 @@ describe('proxy grid, negative-knowledge cache, and capability prober', () => {
           return { status: 403, exchangeId: `w_${wireHeaders.length}`, bodyText: '{"error":"forbidden"}' }
         },
         verifier: async () => ({ verified: false, reason: 'unused' }),
-        turnDriver: async req => {
+        turnDriver: pinToWaveAsset(async req => {
           const last = req.messages[req.messages.length - 1]
           if (last?.role === 'tool') outputs.push(JSON.parse(last.content))
           if (req.turn === 1) return send()
@@ -1133,7 +1134,7 @@ describe('proxy grid, negative-knowledge cache, and capability prober', () => {
           if (req.turn === 4) return send({ Origin: 'https://evil.test' })
           if (req.turn === 5) return send({ 'x-acme-tenant': 'tenant-b' })
           return [{ tool: 'complete', summary: 'done' }]
-        },
+        }),
       })
     } finally {
       if (prior === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
