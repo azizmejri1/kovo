@@ -1398,12 +1398,15 @@ describe('R2-20 fixture-contamination ratchet, novelVocab, and cache owner marke
       assert.ok(!rules.templateRoutes.has('/api/users/:param'), 'excludes generic /api/users/:param')
     })
 
-    test('passes on the real repository in <2s and confirms src/server/probes/cache.ts has 0 hits', () => {
+    test('passes on the real repository within its wall-clock budget and confirms src/server/probes/cache.ts has 0 hits', () => {
+      // ~100ms warm locally; shared 2-vCPU CI runners under concurrent shard load have hit ~2.6s, so the
+      // budget guards against pathological regressions (e.g. per-line regex compilation), not runner jitter.
+      const budgetMs = process.env.CI ? 8000 : 4000
       const res = runFixtureContaminationCheck({ rootDir: REPO_ROOT })
       assert.equal(res.ok, true, `expected PASS, got new=${JSON.stringify(res.newEntries)} resolved=${JSON.stringify(res.resolvedEntries)}`)
       assert.equal(res.newEntries.length, 0)
       assert.equal(res.resolvedEntries.length, 0)
-      assert.ok(res.durationMs < 2000, `expected <2000ms, got ${res.durationMs}ms`)
+      assert.ok(res.durationMs < budgetMs, `expected <${budgetMs}ms, got ${res.durationMs}ms`)
       assert.ok(res.filesScanned > 50)
       const cacheHits = res.hits.filter(h => h.file === 'src/server/probes/cache.ts')
       assert.equal(cacheHits.length, 0, 'PR-20c must eliminate fixture canary grammar hits in src/server/probes/cache.ts')
