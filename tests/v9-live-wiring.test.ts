@@ -559,6 +559,7 @@ test('5: v9.option7.failed records concise diagnostic message and structured det
     })
     let onErrorMsg = ''
     const ok = await maybeRunV9Option7Engine({
+      hostRolePremises: [],
       storage,
       v9TurnDriver: driver,
       v9Transport: async () => ({ status: 200, exchangeId: 'ex_0' }),

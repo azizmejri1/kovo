@@ -195,6 +195,15 @@ export class SwarmCoordinator {
     if (this.started) return
     this.started = true
     this.event('swarm_started', { origins: this.opts.origins.length, units: this.units.length })
+    // Structured truncation telemetry for the run-wide Turn-1 briefing every worker kickoff leads with.
+    const briefing = this.opts.knowledge.briefingStats
+    this.event('swarm.turn_one_briefing', {
+      chars: briefing.chars,
+      listed: { ...briefing.listed },
+      truncated: { ...briefing.truncated },
+      charBudgetHit: briefing.charBudgetHit,
+      graphqlMounts: [...this.opts.knowledge.surface.graphqlMounts],
+    })
     this.startMatrixSweep()
     const brief =
       this.opts.scoutBrief ??

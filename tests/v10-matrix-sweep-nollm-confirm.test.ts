@@ -383,6 +383,7 @@ test('agentic runOption7V9Engine confirms deterministic matrix proofs directly, 
   const events: Array<{ kind: string; detail?: Record<string, unknown> }> = []
   {
     const res = await runOption7V9Engine({
+      hostRolePremises: [],
       runId: 'run_v10_agentic_mxs_confirm',
       routes: fx.routes,
       principals: PRINCIPALS,
@@ -405,6 +406,7 @@ test('agentic runOption7V9Engine confirms deterministic matrix proofs directly, 
     assert.equal(res.toolCounts.verify_finding, 0)
 
     const ran = await maybeRunV9Option7Engine({
+      hostRolePremises: [],
       storage: {
         event: (_id, kind, _msg, detail) => { events.push({ kind, detail }) },
         listEndpoints: () => fx.routes.map(r => ({ origin: r.origin, method: r.method, pathTemplate: r.pathTemplate })),

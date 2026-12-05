@@ -167,6 +167,10 @@ const SEAM_POLICY_LEADS = [{
   id: 'pl_invites', language: 'typescript', resource: 'invite', file: 'src/server.ts', line: 5, enclosingSymbol: 'listInvites',
   operationHint: 'GET /api/reports/export', routeHint: 'GET /api/reports/export', requiredRoles: ['owner'], guardedSiblings: [],
   confidence: 'high', reason: 'role_defining_mutation',
+  rolePremise: {
+    kind: 'whitebox_guard_premise', resource: 'invite', operationHint: 'GET /api/reports/export', requiredRoles: ['owner'],
+    file: 'src/server.ts', line: 5, evidenceSummary: "requireRole('owner')",
+  },
 }] as unknown as NonNullable<V9Option7ExecutionSeam['policyLeads']>
 const SEAM_SDL_OPERATIONS = [{ type: 'Query' as const, field: 'reportExport', file: 'src/schema.graphql', line: 2 }]
 
@@ -250,6 +254,7 @@ async function runSeededEngine(
   armRunSeedSurface(runId, { leads: parseSeedSurfaceLeads(SEED), only: opts.only })
   t.after(() => disarmRunSeedSurface(runId))
   const seam: V9Option7ExecutionSeam = {
+    hostRolePremises: [],
     storage: {
       event: (_r, kind, _m, detail) => { events.push({ kind, ...(detail ? { detail } : {}) }) },
       listEndpoints: () => [],
@@ -376,6 +381,7 @@ test('engine: --seed-surface without -only keeps full swarm discovery (hunter po
   // Unseeded runs are byte-identical in shape: no seed events at all.
   const events: Array<{ kind: string }> = []
   await maybeRunV9Option7Engine({
+    hostRolePremises: [],
     storage: { event: (_r, kind) => { events.push({ kind }) }, listEndpoints: () => [], run: id => ({ id, approvedPersonaIds: [] }) },
     routes: BASE_ROUTES, principals: PRINCIPALS, allowedOrigins: [ORIGIN], matrixSweepEnabled: false,
     v9Transport: async () => ({ status: 200, exchangeId: 'ex', bodyText: '{}' }), v9Verifier: async () => ({ verified: false, reason: 'n/a' }),
@@ -391,6 +397,7 @@ test('engine: seeds naming an unapproved origin are dropped fail-closed (never p
   t.after(() => disarmRunSeedSurface(runId))
   const events: Array<{ kind: string; detail?: Record<string, unknown> }> = [], wire: string[] = []
   await maybeRunV9Option7Engine({
+    hostRolePremises: [],
     storage: { event: (_r, kind, _m, detail) => { events.push({ kind, ...(detail ? { detail } : {}) }) }, listEndpoints: () => [], run: id => ({ id, approvedPersonaIds: [] }) },
     routes: BASE_ROUTES, principals: PRINCIPALS, allowedOrigins: [ORIGIN],
     v9Transport: async req => { wire.push(`${req.origin}${req.path}`); return { status: 200, exchangeId: 'ex', bodyText: '{}' } },

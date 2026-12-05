@@ -214,6 +214,7 @@ async function runEngineScenario(prefix: string, mode: FixtureMode, script: read
     let pendingLabel: string | null = null
     let wireSeq = 0
     await runOption7V9Engine({
+      hostRolePremises: [],
       runId: `run_ledger_${prefix}_${mode}`, allowedOrigins: [origin], principals: [{ ...BOB, originAllowlist: [origin] }],
       maxTurnsPerBranch: script.length + 2, assetConcurrency: 1,
       routes: [{ routeKey: `${origin} POST /graphql`, origin, method: 'POST', pathTemplate: '/graphql', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true }],

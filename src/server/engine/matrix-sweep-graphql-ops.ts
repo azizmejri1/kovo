@@ -75,3 +75,46 @@ export function withSuffixGraphqlOperations<T extends { readonly routes?: readon
   if (extra.length === 0 && !routesChanged) return deps
   return { ...deps, ...(deps.routes ? { routes: collapsed } : {}), ...(sdl.length > 0 || extra.length > 0 ? { sdlOperations: [...sdl, ...extra] } : {}) }
 }
+
+const RUNTIME_MOUNT_PREFIX = 'runtime:'
+const METADATA_MOUNT_RE = /\/metadata$/i
+const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
+
+/** Owning transport mount recorded on an op: suffix-derived (`/metadata`) or Phase-0 introspected (`runtime:/metadata`).
+ * `null` for SDL files (the planners then target the primary transport). */
+export function graphqlOperationMount(op: Pick<GraphqlSdlOperation, 'file'>): string | null {
+  const raw = op.file.startsWith(RUNTIME_MOUNT_PREFIX) ? op.file.slice(RUNTIME_MOUNT_PREFIX.length) : op.file
+  const path = (raw.split('?')[0] ?? '').trim()
+  return GQL_TRANSPORT_PATH_RE.test(path) ? path : null
+}
+
+export interface GraphqlOperationAtMount { readonly type: GraphqlSdlOperation['type']; readonly field: string; readonly mount: string }
+export interface GraphqlSurface { readonly mounts: readonly string[]; readonly operations: readonly GraphqlOperationAtMount[] }
+export interface GraphqlSurfaceDeps {
+  readonly routes: readonly GridRoute[]; readonly sdlOperations?: readonly GraphqlSdlOperation[]
+  readonly policyLeads?: readonly MissingRoleGuardLead[]
+}
+
+/**
+ * Resolve every merged op (SDL + route/policy-lead suffixes, via `withSuffixGraphqlOperations`) onto the transport mount the
+ * sweep planners target: the op's own mount when recorded, else the first non-metadata transport route, else `/graphql`.
+ * Returns the sorted mount list (live transport routes included) and the ops in stable `mount, type, field` order.
+ */
+export function resolveGraphqlSurface(deps: GraphqlSurfaceDeps): GraphqlSurface {
+  const { routes, policyLeads } = deps
+  const merged = withSuffixGraphqlOperations({ routes, sdlOperations: deps.sdlOperations ?? [], policyLeads: policyLeads ?? [] })
+  const mounts = new Set<string>()
+  for (const r of merged.routes) {
+    const p = (r.pathTemplate.split('?')[0] ?? '').trim()
+    if (!r.isAuthInfra && GQL_TRANSPORT_PATH_RE.test(p)) mounts.add(p)
+  }
+  const primary = [...mounts].sort().find(m => !METADATA_MOUNT_RE.test(m)) ?? null
+  const operations: GraphqlOperationAtMount[] = []
+  for (const op of merged.sdlOperations) {
+    const mount = graphqlOperationMount(op) ?? primary ?? '/graphql'
+    mounts.add(mount)
+    operations.push({ type: op.type, field: op.field, mount })
+  }
+  operations.sort((a, b) => cmp(a.mount, b.mount) || cmp(a.type, b.type) || cmp(a.field, b.field))
+  return { mounts: [...mounts].sort(), operations }
+}

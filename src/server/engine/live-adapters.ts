@@ -419,6 +419,7 @@ export function buildV9LiveSeam(session: LiveRunSession): V9Option7ExecutionSeam
     },
     ...(session.obligations.length > 0 ? { dataAccessObligations: session.obligations } : {}),
     ...(policyLeads.length > 0 ? { policyLeads } : {}),
+    hostRolePremises: [...hostRolePremises],
     ...(sdlOperations.length > 0 ? { sdlOperations } : {}),
     ...(runtimeServerActions.length > 0 ? { runtimeServerActions } : {}),
     maxTurnsPerBranch: computeV9MaxTurnsPerBranch(run), principals, principalScopePolicy: scopePolicy, signal: host.signal,
