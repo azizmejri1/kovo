@@ -6,13 +6,9 @@
  * Part A — Executable Prompt & Skill TS Contract Check:
  *   A.1 Exact 3-way parity of `DerivedSecretKind` across `worker/kovo_verify/kovo_verify.ts`,
  *       `src/server/derived-custody.ts`, and `src/server/verify-rpc.ts`.
- *   A.2 Every documented `ctx.*` member and `sealCapability` `kind` enum value referenced in
- *       `src/skills/multihop-chains.md` and `src/server/agent-prompts.ts` exists on `VerifyContext`
- *       and host custody enums.
- *   A.3 Compile-check (both `ts.transpileModule` syntax check and `ts.createProgram` semantic check
- *       against real `worker/kovo_verify/kovo_verify.ts`) of every TypeScript code fence in
- *       `src/skills/multihop-chains.md`, plus negative mutation
- *       guards proving broken syntax, invalid `ctx.*` calls, and invalid `kind` values fail immediately.
+ *   A.2 Every `ctx.*` member and `sealCapability` `kind` referenced in `src/server/agent-prompts.ts`
+ *       exists on `VerifyContext` and host custody enums. (The `multihop-chains.md` doc arm and its
+ *       TS-fence compile check (old A.3) were retired with `src/skills/`, c17-p3.)
  *
  * Part B — SQLite WAL Store Concurrency Chaos:
  *   B.1 12 concurrent async worker tasks writing events, facts, artifacts, capabilities, and
@@ -37,7 +33,6 @@ import { formatDerivedCapabilityHandle } from '../src/server/capability-ledger.t
 import { computeFindingFingerprint } from '../src/server/core/dedup/finding-fingerprint.ts'
 import { events, findings } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
-import { prepareVerifyScript } from '../src/server/verify/rpc/verify-rpc.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
@@ -49,7 +44,6 @@ const VERIFY_RPC_PATH = join(REPO_ROOT, 'src/server/verify/rpc/verify-rpc.ts')
 // The DERIVED_SECRET_KINDS allowlist that verify-rpc.ts applies via normalizeDerivedSecretKind now
 // lives in the shared egress sanitizer (capability seal & RPC metadata helpers).
 const RPC_SEAL_KINDS_PATH = join(REPO_ROOT, 'src/server/boundary/egress/sanitizer.ts')
-const MULTIHOP_SKILL_PATH = join(REPO_ROOT, 'src/skills/multihop-chains.md')
 const AGENT_PROMPTS_PATH = join(REPO_ROOT, resolveCanonicalPath('src/server/agent-prompts.ts', loadRepoMoveLedger(REPO_ROOT)))
 
 // ============================================================================
@@ -166,92 +160,6 @@ function extractSealKindLiterals(text: string): string[] {
   return [...kinds].sort()
 }
 
-function extractMarkdownTsFences(markdown: string, sourceLabel: string): Array<{ id: string; code: string }> {
-  const fences: Array<{ id: string; code: string }> = []
-  let idx = 0
-  for (const match of markdown.matchAll(/```(?:ts|typescript)\r?\n([\s\S]*?)\r?\n```/g)) {
-    idx += 1
-    fences.push({ id: `${sourceLabel}#fence-${idx}`, code: match[1]! })
-  }
-  return fences
-}
-
-interface CompileCheckSnippet {
-  id: string
-  code: string
-}
-
-interface SnippetDiagnostic {
-  code: number
-  category: 'syntactic' | 'semantic'
-  line: number
-  column: number
-  message: string
-}
-
-function compileCheckSnippetsAgainstSdk(snippets: readonly CompileCheckSnippet[]): Map<string, SnippetDiagnostic[]> {
-  const virtualDir = dirname(SDK_TS_PATH)
-  const virtualFiles = new Map<string, { id: string; source: string }>()
-  for (const snippet of snippets) {
-    const safeName = snippet.id.replace(/[^A-Za-z0-9_-]/g, '_')
-    const vpath = resolve(virtualDir, `__doc_contract_${safeName}.ts`)
-    const prepared = prepareVerifyScript(snippet.code, 'ts', snippet.id)
-    virtualFiles.set(vpath, { id: snippet.id, source: prepared })
-  }
-
-  const options: ts.CompilerOptions = {
-    target: ts.ScriptTarget.ES2024,
-    module: ts.ModuleKind.ESNext,
-    moduleResolution: ts.ModuleResolutionKind.Bundler,
-    allowImportingTsExtensions: true,
-    strict: true,
-    skipLibCheck: true,
-    noEmit: true,
-    types: ['node'],
-  }
-  const defaultHost = ts.createCompilerHost(options)
-  const host: ts.CompilerHost = {
-    ...defaultHost,
-    fileExists: fileName => virtualFiles.has(resolve(fileName)) || defaultHost.fileExists(fileName),
-    readFile: fileName => virtualFiles.get(resolve(fileName))?.source ?? defaultHost.readFile(fileName),
-    getSourceFile: (fileName, languageVersion, onError, shouldCreate) => {
-      const entry = virtualFiles.get(resolve(fileName))
-      if (entry) return ts.createSourceFile(fileName, entry.source, languageVersion, true)
-      return defaultHost.getSourceFile(fileName, languageVersion, onError, shouldCreate)
-    },
-  }
-
-  const program = ts.createProgram([SDK_TS_PATH, ...virtualFiles.keys()], options, host)
-  const results = new Map<string, SnippetDiagnostic[]>()
-  for (const [vpath, entry] of virtualFiles) {
-    const sf = program.getSourceFile(vpath)
-    assert.ok(sf, `Virtual source file missing for ${entry.id}`)
-    const out: SnippetDiagnostic[] = []
-    for (const d of program.getSyntacticDiagnostics(sf)) {
-      const pos = d.file && d.start !== undefined ? d.file.getLineAndCharacterOfPosition(d.start) : { line: 0, character: 0 }
-      out.push({
-        code: d.code,
-        category: 'syntactic',
-        line: pos.line + 1,
-        column: pos.character + 1,
-        message: ts.flattenDiagnosticMessageText(d.messageText, ' '),
-      })
-    }
-    for (const d of program.getSemanticDiagnostics(sf)) {
-      const pos = d.file && d.start !== undefined ? d.file.getLineAndCharacterOfPosition(d.start) : { line: 0, character: 0 }
-      out.push({
-        code: d.code,
-        category: 'semantic',
-        line: pos.line + 1,
-        column: pos.character + 1,
-        message: ts.flattenDiagnosticMessageText(d.messageText, ' '),
-      })
-    }
-    results.set(entry.id, out)
-  }
-  return results
-}
-
 // ============================================================================
 // Part A — Executable Prompt & Skill TS Contract Check
 // ============================================================================
@@ -274,88 +182,22 @@ test('Part A.1: DerivedSecretKind enum stays in exact 3-way parity across SDK, d
   assert.deepEqual(rpcKinds, custodyKinds, 'DERIVED_SECRET_KINDS (verify-rpc seal allowlist in boundary/egress/sanitizer.ts) must match DerivedSecretKind in derived-custody.ts')
 })
 
-test('Part A.2: Every documented ctx.* method and sealCapability kind in multihop-chains.md and agent-prompts.ts exists on VerifyContext and host enums', () => {
+test('Part A.2: Every documented ctx.* method and sealCapability kind in agent-prompts.ts exists on VerifyContext and host enums', () => {
   const verifyContextMembers = extractVerifyContextMembers(parseTsFile(SDK_TS_PATH))
   const validKinds = new Set(extractTypeAliasUnion(parseTsFile(DERIVED_CUSTODY_PATH), 'DerivedSecretKind'))
 
-  const multihopText = readFileSync(MULTIHOP_SKILL_PATH, 'utf8')
   const promptsText = readFileSync(AGENT_PROMPTS_PATH, 'utf8')
 
-  const multihopCtxRefs = extractCtxReferences(multihopText)
+  // Ref-count floors retired with multihop-chains.md (c17-p3); agent-prompts.ts is still swept for drift.
   const promptsCtxRefs = extractCtxReferences(promptsText)
-  assert.ok(multihopCtxRefs.length >= 6, `Expected >= 6 ctx.* refs in multihop-chains.md, got ${multihopCtxRefs.length}`)
-
-  for (const member of multihopCtxRefs) {
-    assert.ok(verifyContextMembers.has(member), `multihop-chains.md references ctx.${member} which is missing on VerifyContext`)
-  }
   for (const member of promptsCtxRefs) {
     assert.ok(verifyContextMembers.has(member), `agent-prompts.ts references ctx.${member} which is missing on VerifyContext`)
   }
 
-  const documentedKinds = new Set([
-    ...extractSealKindLiterals(multihopText),
-    ...extractSealKindLiterals(promptsText),
-  ])
-  assert.ok(documentedKinds.size >= 1, `Expected >= 1 documented sealCapability kind, got ${documentedKinds.size}`)
+  const documentedKinds = new Set(extractSealKindLiterals(promptsText))
   for (const kind of documentedKinds) {
     assert.ok(validKinds.has(kind), `Documented sealCapability kind "${kind}" is not in DerivedSecretKind`)
   }
-})
-
-test('Part A.3: Every TS code fence in multihop-chains.md compiles cleanly against kovo_verify.ts (with negative mutation guards)', () => {
-  const multihopFences = extractMarkdownTsFences(readFileSync(MULTIHOP_SKILL_PATH, 'utf8'), 'multihop-chains.md')
-  assert.ok(multihopFences.length >= 1, `Expected >= 1 TS code fence in multihop-chains.md, got ${multihopFences.length}`)
-
-  const docSnippets = [...multihopFences]
-  for (const snippet of docSnippets) {
-    const wrapped = prepareVerifyScript(snippet.code, 'ts', snippet.id)
-    const transpiled = ts.transpileModule(wrapped, {
-      compilerOptions: { target: ts.ScriptTarget.ES2024, module: ts.ModuleKind.ESNext },
-      reportDiagnostics: true,
-    })
-    assert.equal(
-      transpiled.diagnostics?.length ?? 0,
-      0,
-      `${snippet.id} failed ts.transpileModule syntax check: ${JSON.stringify(transpiled.diagnostics)}`,
-    )
-  }
-
-  const negSyntaxId = 'negative-broken-syntax'
-  const negMethodId = 'negative-invalid-ctx-method'
-  const negKindId = 'negative-invalid-seal-kind'
-  const allDiags = compileCheckSnippetsAgainstSdk([
-    ...docSnippets,
-    { id: negSyntaxId, code: 'const broken = await ctx.http_send(' },
-    { id: negMethodId, code: 'await ctx.nonexistent_sdk_method_v99({ route: "/api/v1/test" }); return ctx.result({ title: "bad" })' },
-    { id: negKindId, code: 'await ctx.sealCapability({ exchangeId: "ex-1", slot: "tok", jsonPath: "$.tok", kind: "invalid_kind_v99" }); return ctx.result({ title: "bad" })' },
-  ])
-
-  for (const snippet of docSnippets) {
-    const diags = allDiags.get(snippet.id) ?? []
-    const syntactic = diags.filter(d => d.category === 'syntactic')
-    assert.equal(syntactic.length, 0, `${snippet.id} has TS syntax errors: ${JSON.stringify(syntactic)}`)
-
-    const semantic = diags.filter(d => d.category === 'semantic')
-    assert.equal(
-      semantic.length,
-      0,
-      `${snippet.id} has TS semantic diagnostics: ${JSON.stringify(semantic)}`,
-    )
-  }
-
-  // Negative mutation guards prove the compiler check catches real doc regressions.
-  assert.ok(
-    (allDiags.get(negSyntaxId) ?? []).some(d => d.category === 'syntactic'),
-    'Broken syntax mutation must fail syntactic diagnostics',
-  )
-  assert.ok(
-    (allDiags.get(negMethodId) ?? []).some(d => d.category === 'semantic' && d.code === 2339),
-    'Nonexistent ctx.* method mutation must fail TS2339 semantic check',
-  )
-  assert.ok(
-    (allDiags.get(negKindId) ?? []).some(d => d.category === 'semantic' && d.code === 2322),
-    'Invalid sealCapability kind mutation must fail TS2322 semantic check',
-  )
 })
 
 // ============================================================================

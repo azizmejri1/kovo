@@ -1,9 +1,9 @@
 /**
- * v10 Phase 3 pipeline wiring: unconditional policy leads -> policy dossiers (chunked + sharded) ->
+ * v10 Phase 3 pipeline wiring: unconditional policy leads -> policy dossiers (single + multi-app) ->
  * `synthesizeWorkflowPlans` multi-actor plans on the white-box output -> `LeadMarket.ingestWorkflowPlans`, which
  * supersedes the raw dossier lead on the same operation instead of duplicating it.
  *
- * Hermetic: polyglot mechanism-kit twins (Ruby / PHP / TS) + a synthetic NestJS workspace, scripted turn driver,
+ * Hermetic: polyglot mechanism-kit twins (Ruby / PHP / TS) + a synthetic NestJS workspace, $0-LLM pre-pass,
  * Trivy off, no network. Assertions are structural (archetypes, personas, operation keys, counts) only.
  */
 import assert from 'node:assert/strict'
@@ -12,7 +12,6 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { LeadMarket } from '../src/server/engine/lead-market.ts'
-import type { InvestigatorAction, Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
 import type { GridPrincipal } from '../src/server/engine/proxy-grid.ts'
 import { describeWhiteBoxStaticMatrix, runWhiteBoxPipeline, type WhiteBoxPipelineResult } from '../src/server/engine/whitebox-pipeline.ts'
 
@@ -27,15 +26,9 @@ const PRINCIPALS: readonly GridPrincipal[] = [
 ]
 /** Discovery-observed live routes (edgekit mounts tRPC at `/trpc`, batched). */
 const LIVE_ROUTES = [{ origin: ORIGIN, pathTemplate: '/trpc/project.list,task.create' }, { origin: ORIGIN, pathTemplate: '/graphql' }]
-const PLANNER_TOOL = 'submit_whitebox_hypotheses'
-
-const turnDriver = async (req: Option7TurnRequest): Promise<readonly InvestigatorAction[]> =>
-  req.toolNames.includes(PLANNER_TOOL)
-    ? [{ tool: PLANNER_TOOL, hypotheses: [] } as unknown as InvestigatorAction]
-    : [{ tool: 'complete', summary: 'no further leads' } as InvestigatorAction]
 
 const run = (repoDir: string, env: NodeJS.ProcessEnv): Promise<WhiteBoxPipelineResult> => runWhiteBoxPipeline({
-  repoDir, allowedOrigins: [ORIGIN], allowedPersonas: [...PERSONAS], liveRoutes: LIVE_ROUTES, turnDriver, trivy: 'off', env,
+  repoDir, allowedOrigins: [ORIGIN], allowedPersonas: [...PERSONAS], liveRoutes: LIVE_ROUTES, trivy: 'off', env,
 })
 const ON: NodeJS.ProcessEnv = {}
 const rbacOf = (r: WhiteBoxPipelineResult) => r.hypotheses.filter(h => h.rolePremise !== undefined)
@@ -90,7 +83,9 @@ test('kit vulnerable twin (TS edgekit): cross-tenant secondary-FK workflow plans
   }
   assert.ok(plans.some(p => p.actorPersona === 'org_b_owner' && p.victimPersona === 'org_a_owner'), 'org_b -> org_a chain present')
   // Without a discovered entrypoint the obligation stays unbound: no guessed operation.
-  const unbound = await runWhiteBoxPipeline({ repoDir: join(KIT, 'edgekit', 'vulnerable'), allowedOrigins: [ORIGIN], allowedPersonas: [...PERSONAS], turnDriver, trivy: 'off', env: ON })
+  const unbound = await runWhiteBoxPipeline({
+    repoDir: join(KIT, 'edgekit', 'vulnerable'), allowedOrigins: [ORIGIN], allowedPersonas: [...PERSONAS], trivy: 'off', env: ON,
+  })
   assert.deepEqual(unbound.workflowPlans, [])
 })
 
@@ -105,7 +100,7 @@ test('kit clean twins (Ruby, PHP, TS): zero policy leads, zero dossiers, zero wo
   }
 })
 
-// ---- sharded / multi-app path ------------------------------------------------------------------------------------
+// ---- single / multi-app path ------------------------------------------------------------------------------------
 
 function put(root: string, rel: string, content: string): void {
   mkdirSync(dirname(join(root, rel)), { recursive: true })
@@ -123,26 +118,25 @@ function nestController(res: string, twin: 'vulnerable' | 'clean'): string {
 }
 const NEST_PKG = (name: string) => `${JSON.stringify({ name, dependencies: { '@nestjs/common': '10.0.0', '@nestjs/core': '10.0.0' } }, null, 2)}\n`
 
-test('sharded and chunked pipelines synthesize identical workflow plans from the same policy dossiers', async () => {
+test('single-app pipeline synthesizes one workflow plan per policy dossier, deterministically across runs', async () => {
   const root = mkdtempSync(join(tmpdir(), 'kovo-p3-wf-single-'))
   try {
     put(root, 'package.json', NEST_PKG('projects-api'))
     for (const res of ['projects', 'boards', 'reports']) put(root, `src/${res}/${res}.controller.ts`, nestController(res, 'vulnerable'))
-    const chunked = await run(root, { ...ON, KOVO_WB_SHARDED_AUDITOR: '0' })
-    const sharded = await run(root, { ...ON, KOVO_WB_SHARDED_AUDITOR: '1' })
-    assert.equal(chunked.matrixStats.mode, 'chunked')
-    assert.equal(sharded.matrixStats.mode, 'sharded_app')
-    for (const r of [chunked, sharded]) {
+    const first = await run(root, ON)
+    const second = await run(root, ON)
+    assert.equal(first.matrixStats.mode, 'hunters_stream')
+    for (const r of [first, second]) {
       assert.equal(r.matrixStats.policyDossiers, 3, 'one dossier per controller')
       assert.equal(r.workflowPlans?.length, 3)
       assert.ok(r.workflowPlans!.every(p => p.archetype === 'intra_tenant_role_escalation' && p.method === 'DELETE' && p.actorPersona === 'org_a_member'))
     }
     const ids = (r: WhiteBoxPipelineResult) => (r.workflowPlans ?? []).map(p => p.planId).sort()
-    assert.deepEqual(ids(sharded), ids(chunked))
+    assert.deepEqual(ids(second), ids(first))
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
-test('multi-app workspace (sharded): per-app policy dossiers -> deduplicated workflow plans; clean apps contribute none', async () => {
+test('multi-app workspace: per-app policy dossiers -> deduplicated workflow plans; clean apps contribute none', async () => {
   const root = mkdtempSync(join(tmpdir(), 'kovo-p3-wf-multi-'))
   try {
     put(root, 'package.json', `${JSON.stringify({ name: 'org', private: true, workspaces: ['apps/*'] }, null, 2)}\n`)
@@ -153,11 +147,11 @@ test('multi-app workspace (sharded): per-app policy dossiers -> deduplicated wor
     put(root, 'apps/billing/package.json', NEST_PKG('billing'))
     put(root, 'apps/billing/src/reports/reports.controller.ts', nestController('reports', 'clean'))
     const r = await run(root, ON)
-    assert.equal(r.matrixStats.mode, 'sharded_app')
+    assert.equal(r.matrixStats.mode, 'hunters_stream')
     assert.equal(r.matrixStats.policyDossiers, 2, 'one dossier per vulnerable app, none for the clean app')
     const plans = r.workflowPlans ?? []
     assert.equal(plans.length, 2)
-    assert.equal(new Set(plans.map(p => p.planId)).size, plans.length, 'plan ids are unique across shards')
+    assert.equal(new Set(plans.map(p => p.planId)).size, plans.length, 'plan ids are unique across app units')
     assert.deepEqual(plans.map(p => p.pathTemplate).sort(), ['/boards/:id/keys', '/projects/:id/keys'])
     assert.ok(plans.every(p => p.premiseRef?.includes('.controller.ts:')))
 

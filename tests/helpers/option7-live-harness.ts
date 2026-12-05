@@ -1,22 +1,13 @@
 /**
  * Shared harness for the Option 7 live-wiring suites (`tests/v9-live-wiring.test.ts`,
  * `tests/option7-live-seam-wiring.test.ts`, `tests/option7-live-capability-chains.test.ts`):
- * process-env save/restore, PayGrid IdP login, run-terminal polling, SQLite event listing, the last
- * mock tool result, and the hypotheses-only view over the single white-box planner entry point.
+ * process-env save/restore, PayGrid IdP login, run-terminal polling, SQLite event listing,
+ * and the last mock tool result.
  */
 import assert from 'node:assert/strict'
 import { setTimeout as delay } from 'node:timers/promises'
-import {
-  planWhiteBoxHypothesesDetailed,
-  type WhiteBoxPlanInput,
-} from '../../src/server/engine/index.ts'
 import type { Store } from '../../src/server/store.ts'
 import type { MockRequestContext } from '../sim/mock-provider.ts'
-
-// Hypotheses-only view over the single planner entry point (the thin wrapper export was retired in WB-4).
-export const planWhiteBoxHypotheses = async (input: WhiteBoxPlanInput) => [
-  ...(await planWhiteBoxHypothesesDetailed(input)).hypotheses,
-]
 
 export function applyEnv(vars: Readonly<Record<string, string | undefined>>): () => void {
   const prev = new Map<string, string | undefined>()

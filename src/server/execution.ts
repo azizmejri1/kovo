@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import { getAppRuntime, type AppRuntime, type KillSwitchState } from './app-runtime.ts'
 import {
-  defaultWorkerConcurrency,
   maxWorkerConcurrency,
   type CheckCoverage,
   type Finding,
@@ -87,7 +86,6 @@ import {
   STRANDED_READY_STOP_REASONS,
   permanentlyBlockedStepIds,
   dispatchableReadySteps,
-  planMultiTrialExpansion,
   evaluateDispatchStop,
   RunOrchestrationStateStore,
   type PhaseRequestBudgets,
@@ -871,74 +869,6 @@ export class Execution extends ExecutionScheduling {
   }
 
   // --- Phase 2: Closed-Loop Investigation & Debounced Stateless Planner ---
-
-  private expandEligibleMultiTrialSteps(run: Run) {
-    if (run.multiTrialEnabled === false) return
-    const conc = Math.max(1, run.workerConcurrency || defaultWorkerConcurrency)
-    if (conc <= 1) return
-
-    const steps = this.storage.listChainSteps(run.id, run.goalRevision)
-    const unavailableOrigins = this.reconPlanner.unavailableOriginsForRun(run)
-    const dispatchableStepIds = new Set(dispatchableReadySteps(steps, undefined, unavailableOrigins).map(s => s.id))
-    const highSignalFacts = new Set(
-      this.reconPlanner.pageAll((offset, limit) =>
-        this.storage.listFacts(run.id, { includeTainted: false, limit, offset }))
-        .filter(f => {
-          const kind = String(f.kind)
-          const subkind = typeof f.data?.subkind === 'string' ? f.data.subkind : ''
-          return kind === 'code_audit_suspect' || kind === 'cve_hypothesis' || subkind === 'code_audit_suspect' || subkind === 'cve_hypothesis'
-        })
-        .map(f => f.id),
-    )
-
-    // Trial budget = idle worker slots left after every running assignment AND every distinct queued
-    // hypothesis. Duplicate trials may fill idle capacity; they must never displace a planned
-    // hypothesis (the v7 funnel defect) nor burn tokens beside a busy fleet (E1 fan-out pacing).
-    const activeAssignments = [...this.active.values()].filter(j => j.assignment.runId === run.id && j.assignment.phase === 'investigation').length
-    const expansions = planMultiTrialExpansion({
-      // Tier-A leads are distinct hypotheses with their own Round-1 slot; duplicate trials would
-      // displace other first-pass work. Only expand genuinely dispatchable steps (`R4-H-12`/`R4-H-13`).
-      steps: steps.filter(step => !this.tierAStepIds.has(step.id) && dispatchableStepIds.has(step.id)),
-      concurrency: conc,
-      activeAssignments,
-      multiTrialEnabled: true,
-      highSignalFactIds: highSignalFacts,
-    })
-    if (!expansions.length) return
-    let expanded = 0
-    for (const { step, fanout } of expansions) {
-      const trialGroupId = randomUUID()
-      this.storage.updateChainStep(step.id, { trialGroupId, trialIndex: 0 })
-      for (let idx = 1; idx < fanout; idx += 1) {
-        const sibling = this.storage.addChainStep(run, {
-          title: `${step.title.slice(0, 180)} [trial ${idx + 1}]`,
-          hypothesis: step.hypothesis,
-          category: step.category,
-          priority: step.priority,
-          targetAssetIds: step.targetAssetIds,
-          skills: step.skills,
-          dependsOnFactIds: step.dependsOnFactIds,
-          dependsOnStepIds: step.dependsOnStepIds,
-          sourceOrigins: step.sourceOrigins,
-          specialistProfile: step.specialistProfile,
-          trialGroupId,
-          trialIndex: idx,
-        })
-        // R4-H-13: If the primary step is already `ready` (e.g. a retry or continuation step
-        // whose lineage `dependsOnStepIds` points at a `turn_capped`/`rotated_partial` parent),
-        // preserve `ready` on its trial sibling so the sibling is never stranded `pending`/`blocked`.
-        if (step.status === 'ready' && sibling.status !== 'ready') {
-          this.storage.updateChainStep(sibling.id, { status: 'ready' })
-        }
-      }
-      expanded += fanout - 1
-    }
-    this.storage.event(run.id, 'scheduler.multi_trial', `Expanded ${expansions.length} hypothesis(es) into ${expanded} surplus trial step(s).`, {
-      concurrency: conc,
-      distinctQueued: steps.filter(s => (s.status === 'pending' || s.status === 'ready') && !s.trialGroupId).length,
-      expansions: expansions.map(entry => ({ stepId: entry.step.id, fanout: entry.fanout })),
-    })
-  }
 
   /**
    * Run-meta emission: the structured dispatch funnel for the whole run, plus the stranded-ready

@@ -33,7 +33,6 @@ import {
   NextServerActionLedger,
 } from '../src/server/discovery/nextjs-server-actions.ts'
 import { isSyntheticProbeSentinelValue, redact } from '../src/server/redact.ts'
-import { selectWithPerKeyFloor } from '../src/server/run-safety-budgets.ts'
 import { compileTraceToKovoVerifyScript } from '../src/server/trace-proof-compiler.ts'
 import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
 import {
@@ -71,12 +70,9 @@ import { negativeCacheHeaderDigest } from '../src/server/engine/negative-knowled
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 import { buildStaticRouteMatrix } from '../src/server/engine/static-route-matrix.ts'
 import type { StaticRouteMatrix } from '../src/server/engine/static-route-types.ts'
-import { promoteDeterministicHypotheses } from '../src/server/engine/whitebox-app-auditor.ts'
-import type { CodeGuidedHypothesis } from '../src/server/engine/whitebox-app-auditor.ts'
-import {
-  compareDossiersDeterministicFirst,
-  deduplicateAndSelectDossiers,
-} from '../src/server/engine/whitebox-hypothesis-selection.ts'
+import { promoteDeterministicHypotheses } from '../src/server/engine/whitebox-dossiers.ts'
+import type { CodeGuidedHypothesis } from '../src/server/engine/whitebox-dossiers.ts'
+import { compareDossiersDeterministicFirst } from '../src/server/engine/whitebox-hypothesis-selection.ts'
 import { detectWorkspaceApps } from '../src/server/engine/workspace-apps.ts'
 import { withEnv } from './helpers/with-env.ts'
 import { liftVerdictGateRejectBudgets } from './helpers/verdict-gate-budgets.ts'
@@ -480,9 +476,6 @@ describe('static route sealing, Server Action page routes, and shared-origin lea
     const sca = dossier({ id: 'sca', appId: 'repo-a', summary: 'confirmed config match', evidenceSource: 'sca_config', priority: 88, pathTemplate: '/api/d' })
     const order = [llmHigh, matrix, sibMedium, sibHighAdmin, sibHighGateway, sca].sort(compareDossiersDeterministicFirst).map(h => h.id)
     assert.deepEqual(order, ['sca', 'sib_h_gw', 'sib_h_admin', 'sib_m', 'mtx', 'llm'])
-
-    const sel = deduplicateAndSelectDossiers([sibMedium, sibHighGateway, sca, llmHigh], 2, true, 3)
-    assert.deepEqual(sel.hypotheses.map(h => h.summary), ['confirmed config match', 'missing gateway'], 'reserved deterministic leads follow the same order')
   })
 
   test('C9-A Bug 3: a high missing_gateway sibling lead from repo A leads the shared-origin brief over repo B route leads', () => {
@@ -736,36 +729,6 @@ describe('XFF rate-limit promotion, negative-cache keys, and triage fairness', (
     assert.deepEqual(owner[0]!.origins, [hooks], 'dedicated to the high-signal origin')
     assert.ok(owner[0]!.category.startsWith('domain_misc_'))
     assert.ok(!(assets[0]!.codeAuditHypotheses ?? []).some(h => h.id === strong.id) || assets[0] === owner[0], 'never dumped on the top card')
-  })
-
-  // ---------------------------------------------------------------------------------------------------------------------
-  // 4. Hypothesis selection fairness
-  // ---------------------------------------------------------------------------------------------------------------------
-
-  const dossier = (appId: string, i: number, priority: number, det = false): CodeGuidedHypothesis => ({
-    id: `${appId}_${i}`, appId, summary: `${appId} lead ${i}`, priority, file: `apps/${appId}/src/f${i}.ts`, line: 1, routeOrAction: `POST /${appId}/r${i}`,
-    evidenceSource: det ? 'sibling_diff' : 'llm_audit', ...(det ? { anomalyKind: 'missing_auth_vs_siblings' } : {}),
-  })
-
-  test('selection: one prolific app cannot starve six smaller apps (LLM fill capped at 30% of the total cap while others wait)', () => {
-    const big = Array.from({ length: 60 }, (_, i) => dossier('big', i, 95))
-    const small = ['a', 'b', 'c', 'd', 'e', 'f'].flatMap(app => [dossier(app, 0, 70), dossier(app, 1, 69)])
-    const { hypotheses, perApp } = deduplicateAndSelectDossiers([...big, ...small], 20, true, 0)
-    assert.equal(hypotheses.length, 20)
-    for (const app of ['a', 'b', 'c', 'd', 'e', 'f']) assert.equal(perApp[app], 2, `${app} keeps both leads`)
-    assert.equal(perApp.big, 8, 'big app holds its 30% share plus only true leftovers')
-  })
-
-  test('selection: deterministic reservation is fair too, and a lone app still absorbs leftovers', () => {
-    const det = [...Array.from({ length: 20 }, (_, i) => dossier('big', i, 96, true)), ...[0, 1, 2].map(i => dossier('small', i, 90, true))]
-    const { perApp } = deduplicateAndSelectDossiers(det, 10, true, det.length)
-    assert.equal(perApp.small, 3, 'small app deterministic leads survive a 20-lead app')
-    assert.equal(perApp.big, 7)
-    const solo = selectWithPerKeyFloor([...Array.from({ length: 12 }, (_, i) => ({ k: 'x', i })), { k: 'y', i: 0 }], 10, v => v.k, { maxKeyShare: 0.3 })
-    assert.equal(solo.length, 10, 'share cap never leaves slots empty')
-    assert.equal(solo.filter(v => v.k === 'y').length, 1)
-    const legacy = selectWithPerKeyFloor(Array.from({ length: 12 }, (_, i) => ({ k: i < 10 ? 'x' : 'y', i })), 5, v => v.k)
-    assert.deepEqual(legacy.map(v => v.i), [0, 1, 2, 3, 10], 'no maxKeyShare -> unchanged floor + rank fill')
   })
 })
 

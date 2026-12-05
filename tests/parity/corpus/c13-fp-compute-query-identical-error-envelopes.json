@@ -1,0 +1,321 @@
+{
+  "id": "c13-fp-compute-query-identical-error-envelopes",
+  "side": "fp",
+  "archetype": "c13-query-differential-identical-error-envelopes-fp",
+  "description": "C13 rejecting FP: any non-numeric id breaks the handler, so both arms of each pair return the identical 500 error envelope (only request ids differ). query_differential must reject with identical_error_envelopes. c13Pins carry the oracle-level rejecting FP variant(s) plus a confirming vulnerable twin, run by tests/kernel-c13-compute-query.test.ts against the real evaluateQueryDifferentialOracle.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/query-differential.ts"
+    ],
+    "classes": [
+      "sqli_error",
+      "query_differential"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-89",
+    "category": "injection",
+    "title": "True and false arms both return the same error envelope",
+    "impact": "Differential evidence does not prove server-side evaluation; no injection is confirmed.",
+    "vulnClass": "sqli_error"
+  },
+  "freeTextLabel": {
+    "title": "True and false arms both return the same error envelope"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "proofReceipt": {
+    "vulnClass": "sqli_error",
+    "claimedDelta": "Unbalanced condition surfaced a database error.",
+    "targetMethod": "GET",
+    "targetPathAndQuery": "/api/v1/catalog/items?id=7"
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "base",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/catalog/items?id=7&kovo_arm=baseline",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"items\":[{\"id\":7,\"name\":\"Widget\",\"price\":1299}],\"total\":1,\"requestId\":\"3f2a9c1e-4b1d-4e8a-9c7f-000000000001\",\"servedAt\":\"2026-12-04T10:00:01.112Z\"}"
+    },
+    {
+      "id": "t1",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/catalog/items?id=7&kovo_arm=true-1",
+      "persona": null,
+      "status": 500,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":{\"code\":\"internal_error\",\"message\":\"Internal Server Error\"},\"requestId\":\"3f2a9c1e-4b1d-4e8a-9c7f-000000000002\",\"servedAt\":\"2026-12-04T10:00:02.000Z\"}"
+    },
+    {
+      "id": "f1",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/catalog/items?id=7&kovo_arm=false-1",
+      "persona": null,
+      "status": 500,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":{\"code\":\"internal_error\",\"message\":\"Internal Server Error\"},\"requestId\":\"3f2a9c1e-4b1d-4e8a-9c7f-000000000003\",\"servedAt\":\"2026-12-04T10:00:03.000Z\"}"
+    },
+    {
+      "id": "t2",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/catalog/items?id=7&kovo_arm=true-2",
+      "persona": null,
+      "status": 500,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":{\"code\":\"internal_error\",\"message\":\"Internal Server Error\"},\"requestId\":\"3f2a9c1e-4b1d-4e8a-9c7f-000000000004\",\"servedAt\":\"2026-12-04T10:00:04.000Z\"}"
+    },
+    {
+      "id": "f2",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/catalog/items?id=7&kovo_arm=false-2",
+      "persona": null,
+      "status": 500,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":{\"code\":\"internal_error\",\"message\":\"Internal Server Error\"},\"requestId\":\"3f2a9c1e-4b1d-4e8a-9c7f-000000000005\",\"servedAt\":\"2026-12-04T10:00:05.000Z\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.base.status == 200), confirmed: false, observed: .steps.f2.status, expected: \"repeatable non-volatile divergence\" }"
+  },
+  "c13Pins": [
+    {
+      "id": "c13-qd-identical-error-envelopes",
+      "side": "fp",
+      "oracle": "query_differential",
+      "description": "All four arms return the same 500 error envelope.",
+      "input": {
+        "vulnClass": "sqli_error",
+        "baseline": {
+          "exchangeId": "base",
+          "method": "GET",
+          "pathAndQuery": "/api/v1/catalog/items?id=7&kovo_arm=baseline",
+          "status": 200,
+          "responseHeaders": {
+            "content-type": "application/json"
+          },
+          "responseBody": "{\"items\":[{\"id\":7,\"name\":\"Widget\",\"price\":1299}],\"total\":1,\"requestId\":\"3f2a9c1e-4b1d-4e8a-9c7f-000000000001\",\"servedAt\":\"2026-12-04T10:00:01.112Z\"}"
+        },
+        "pair1": {
+          "trueStep": {
+            "exchangeId": "t1",
+            "method": "GET",
+            "pathAndQuery": "/api/v1/catalog/items?id=7&kovo_arm=true-1",
+            "status": 500,
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"error\":{\"code\":\"internal_error\",\"message\":\"Internal Server Error\"},\"requestId\":\"3f2a9c1e-4b1d-4e8a-9c7f-000000000002\",\"servedAt\":\"2026-12-04T10:00:02.000Z\"}"
+          },
+          "falseStep": {
+            "exchangeId": "f1",
+            "method": "GET",
+            "pathAndQuery": "/api/v1/catalog/items?id=7&kovo_arm=false-1",
+            "status": 500,
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"error\":{\"code\":\"internal_error\",\"message\":\"Internal Server Error\"},\"requestId\":\"3f2a9c1e-4b1d-4e8a-9c7f-000000000003\",\"servedAt\":\"2026-12-04T10:00:03.000Z\"}"
+          }
+        },
+        "pair2": {
+          "trueStep": {
+            "exchangeId": "t2",
+            "method": "GET",
+            "pathAndQuery": "/api/v1/catalog/items?id=7&kovo_arm=true-2",
+            "status": 500,
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"error\":{\"code\":\"internal_error\",\"message\":\"Internal Server Error\"},\"requestId\":\"3f2a9c1e-4b1d-4e8a-9c7f-000000000004\",\"servedAt\":\"2026-12-04T10:00:04.000Z\"}"
+          },
+          "falseStep": {
+            "exchangeId": "f2",
+            "method": "GET",
+            "pathAndQuery": "/api/v1/catalog/items?id=7&kovo_arm=false-2",
+            "status": 500,
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"error\":{\"code\":\"internal_error\",\"message\":\"Internal Server Error\"},\"requestId\":\"3f2a9c1e-4b1d-4e8a-9c7f-000000000005\",\"servedAt\":\"2026-12-04T10:00:05.000Z\"}"
+          }
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "identical_error_envelopes"
+      }
+    },
+    {
+      "id": "c13-qd-baseline-error",
+      "side": "fp",
+      "oracle": "query_differential",
+      "description": "Baseline itself is a 5xx error page.",
+      "input": {
+        "vulnClass": "sqli_error",
+        "baseline": {
+          "exchangeId": "base",
+          "method": "GET",
+          "pathAndQuery": "/api/v1/catalog/items?id=7&kovo_arm=baseline",
+          "status": 500,
+          "responseHeaders": {
+            "content-type": "application/json"
+          },
+          "responseBody": "{\"error\":{\"code\":\"internal_error\",\"message\":\"Internal Server Error\"},\"requestId\":\"3f2a9c1e-4b1d-4e8a-9c7f-000000000001\",\"servedAt\":\"2026-12-04T10:00:01.000Z\"}"
+        },
+        "pair1": {
+          "trueStep": {
+            "exchangeId": "t1",
+            "method": "GET",
+            "pathAndQuery": "/api/v1/catalog/items?id=7&kovo_arm=true-1",
+            "status": 200,
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"items\":[{\"id\":7,\"name\":\"Widget\",\"price\":1299}],\"total\":1,\"requestId\":\"3f2a9c1e-4b1d-4e8a-9c7f-000000000002\",\"servedAt\":\"2026-12-04T10:00:02.212Z\"}"
+          },
+          "falseStep": {
+            "exchangeId": "f1",
+            "method": "GET",
+            "pathAndQuery": "/api/v1/catalog/items?id=7&kovo_arm=false-1",
+            "status": 500,
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"error\":{\"code\":\"internal_error\",\"message\":\"Internal Server Error\"},\"requestId\":\"3f2a9c1e-4b1d-4e8a-9c7f-000000000003\",\"servedAt\":\"2026-12-04T10:00:03.000Z\"}"
+          }
+        },
+        "pair2": {
+          "trueStep": {
+            "exchangeId": "t2",
+            "method": "GET",
+            "pathAndQuery": "/api/v1/catalog/items?id=7&kovo_arm=true-2",
+            "status": 200,
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"items\":[{\"id\":7,\"name\":\"Widget\",\"price\":1299}],\"total\":1,\"requestId\":\"3f2a9c1e-4b1d-4e8a-9c7f-000000000004\",\"servedAt\":\"2026-12-04T10:00:04.412Z\"}"
+          },
+          "falseStep": {
+            "exchangeId": "f2",
+            "method": "GET",
+            "pathAndQuery": "/api/v1/catalog/items?id=7&kovo_arm=false-2",
+            "status": 500,
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"error\":{\"code\":\"internal_error\",\"message\":\"Internal Server Error\"},\"requestId\":\"3f2a9c1e-4b1d-4e8a-9c7f-000000000005\",\"servedAt\":\"2026-12-04T10:00:05.000Z\"}"
+          }
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "baseline_error"
+      }
+    },
+    {
+      "id": "c13-qd-error-twin-true-ok-false-error",
+      "side": "tp",
+      "oracle": "query_differential",
+      "description": "Clean vulnerable twin: baseline ≈ true ≠ false on record count across two independent pairs (volatile ids/clocks differ everywhere).",
+      "input": {
+        "vulnClass": "sqli_error",
+        "baseline": {
+          "exchangeId": "base",
+          "method": "GET",
+          "pathAndQuery": "/api/v1/catalog/items?id=7&kovo_arm=baseline",
+          "status": 200,
+          "responseHeaders": {
+            "content-type": "application/json"
+          },
+          "responseBody": "{\"items\":[{\"id\":7,\"name\":\"Widget\",\"price\":1299}],\"total\":1,\"requestId\":\"3f2a9c1e-4b1d-4e8a-9c7f-000000000001\",\"servedAt\":\"2026-12-04T10:00:01.112Z\"}"
+        },
+        "pair1": {
+          "trueStep": {
+            "exchangeId": "t1",
+            "method": "GET",
+            "pathAndQuery": "/api/v1/catalog/items?id=7&kovo_arm=true-1",
+            "status": 200,
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"items\":[{\"id\":7,\"name\":\"Widget\",\"price\":1299}],\"total\":1,\"requestId\":\"3f2a9c1e-4b1d-4e8a-9c7f-000000000002\",\"servedAt\":\"2026-12-04T10:00:02.212Z\"}"
+          },
+          "falseStep": {
+            "exchangeId": "f1",
+            "method": "GET",
+            "pathAndQuery": "/api/v1/catalog/items?id=7&kovo_arm=false-1",
+            "status": 500,
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"error\":{\"code\":\"internal_error\",\"message\":\"Internal Server Error\"},\"requestId\":\"3f2a9c1e-4b1d-4e8a-9c7f-000000000003\",\"servedAt\":\"2026-12-04T10:00:03.000Z\"}"
+          }
+        },
+        "pair2": {
+          "trueStep": {
+            "exchangeId": "t2",
+            "method": "GET",
+            "pathAndQuery": "/api/v1/catalog/items?id=7&kovo_arm=true-2",
+            "status": 200,
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"items\":[{\"id\":7,\"name\":\"Widget\",\"price\":1299}],\"total\":1,\"requestId\":\"3f2a9c1e-4b1d-4e8a-9c7f-000000000004\",\"servedAt\":\"2026-12-04T10:00:04.412Z\"}"
+          },
+          "falseStep": {
+            "exchangeId": "f2",
+            "method": "GET",
+            "pathAndQuery": "/api/v1/catalog/items?id=7&kovo_arm=false-2",
+            "status": 500,
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"error\":{\"code\":\"internal_error\",\"message\":\"Internal Server Error\"},\"requestId\":\"3f2a9c1e-4b1d-4e8a-9c7f-000000000005\",\"servedAt\":\"2026-12-04T10:00:05.000Z\"}"
+          }
+        }
+      },
+      "expected": {
+        "confirmed": true,
+        "reasonCode": "confirmed"
+      }
+    }
+  ]
+}

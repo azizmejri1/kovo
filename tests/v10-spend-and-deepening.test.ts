@@ -182,18 +182,18 @@ test('closed loop exits only on provable frontier exhaustion, budget, or abort (
 })
 
 test('WhiteBox pipeline returns data-access obligations only when non-empty', { skip: !existsSync(KIT) }, async () => {
-  const turnDriver = async (req: Option7TurnRequest): Promise<readonly InvestigatorAction[]> =>
-    req.toolNames.includes('submit_whitebox_hypotheses')
-      ? [{ tool: 'submit_whitebox_hypotheses', hypotheses: [] } as unknown as InvestigatorAction]
-      : [{ tool: 'complete', summary: 'none' } as InvestigatorAction]
-  const vuln = await runWhiteBoxPipeline({ repoDir: join(KIT, 'edgekit', 'vulnerable'), allowedOrigins: [ORIGIN], allowedPersonas: ['org_a_owner'], turnDriver, trivy: 'off', env: {} })
+  const vuln = await runWhiteBoxPipeline({
+    repoDir: join(KIT, 'edgekit', 'vulnerable'), allowedOrigins: [ORIGIN], allowedPersonas: ['org_a_owner'], trivy: 'off', env: {},
+  })
   assert.ok((vuln.obligations?.length ?? 0) > 0, 'vulnerable twin exports its obligations')
   assert.equal(vuln.obligations!.length, vuln.matrixStats.dataAccessObligations)
 
   const empty = mkdtempSync(join(tmpdir(), 'kovo-wb-empty-'))
   try {
     writeFileSync(join(empty, 'README.md'), '# empty\n')
-    const none = await runWhiteBoxPipeline({ repoDir: empty, allowedOrigins: [ORIGIN], allowedPersonas: ['org_a_owner'], turnDriver, trivy: 'off', env: {} })
+    const none = await runWhiteBoxPipeline({
+      repoDir: empty, allowedOrigins: [ORIGIN], allowedPersonas: ['org_a_owner'], trivy: 'off', env: {},
+    })
     assert.ok(!('obligations' in none), 'no obligations key when none were found (byte-identical shape)')
   } finally { rmSync(empty, { recursive: true, force: true }) }
 })

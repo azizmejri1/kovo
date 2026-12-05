@@ -34,6 +34,7 @@
 #   scripts/worker-gate.sh --full        # forces full gate + additionally runs reverify-v5.sh --full
 #   scripts/worker-gate.sh --print-plan  # print resolved narrow/full scope plan JSON and exit 0
 #   scripts/worker-gate.sh --print-static-checks  # print the static-check spec TSV and exit 0
+#   scripts/worker-gate.sh --print-parallelism    # print the resolved CPU/RAM/job/heap plan JSON and exit 0
 #   scripts/worker-gate.sh --preflight   # worker pre-handoff mode (<=15s): every static/AST/size/
 #                                        # contract/verdict-flip/fix-provenance/unwired check +
 #                                        # incremental tsc; NO fast suites, NO vite build. Never
@@ -46,6 +47,19 @@
 # group is killed; sibling static checks get KOVO_GATE_FAILFAST_GRACE_S (default 8s) to finish so
 # every static failure is printed, then any still-running check is killed and reported ABORTED.
 #
+# Resource-aware parallelism (`--print-parallelism` dumps the resolved plan JSON and exits 0): every
+# phase above still runs concurrently. On low-CPU hosts (`nproc <= 4`) or under `CI=true|1`, the fast
+# suites default to clamp(cpus - max(1, cpus/4), 2, 24) jobs (and <= 1 job per ~1.5 GiB RAM) unless
+# KOVO_FAST_TEST_JOBS is set, so tsc + static checks + the suites never starve 2-vCPU runners. The typecheck gets a V8 heap of
+# clamp(60% RAM, 4096, 8192) MB unless NODE_OPTIONS already sets --max-old-space-size: a default ~2 GB
+# heap OOM-crashes tsc on this repo, which looked like a type error. Overrides: KOVO_GATE_CPUS,
+# KOVO_GATE_MEM_MB, KOVO_TSC_HEAP_MB.
+#
+# Phase report: every phase (each static check, typecheck, unwired, prod-deps, fast suites, slice, full
+# gate) gets a row in the final `== phase summary` table (status + wall-clock seconds). On failure the
+# gate prints `worker-gate: FAILED_PHASES=<label>; ...` plus the last lines of each failing phase's
+# log right before the final `worker-gate: PASS|FAIL (Ns)` line.
+#
 # A branch must not be handed off unless this exits 0.
 set -uo pipefail
 
@@ -54,6 +68,7 @@ FULL=0
 FORCE_FULL_SCOPE="${KOVO_GATE_FULL:-0}"
 PRINT_PLAN=0
 PRINT_STATIC_CHECKS=0
+PRINT_PARALLELISM=0
 PREFLIGHT=0
 GRAPH_SCOPE="${KOVO_GATE_GRAPH_SCOPE:-0}"
 SLICE_ARGS=()
@@ -66,7 +81,8 @@ while [[ $# -gt 0 ]]; do
     --scope) [[ "${2:-}" == "graph" ]] || { echo "worker-gate: --scope only supports 'graph'" >&2; exit 2; }; GRAPH_SCOPE=1; shift 2;;
     --app|--class|--seed|--split) SLICE_ARGS+=("$1" "${2:?}"); shift 2;;
     --print-static-checks) PRINT_STATIC_CHECKS=1; shift;;
-    -h|--help) sed -n '2,49p' "$0"; exit 0;;
+    --print-parallelism) PRINT_PARALLELISM=1; shift;;
+    -h|--help) sed -n '2,/^set -uo pipefail/p' "$0" | sed '$d'; exit 0;;
     *) echo "unknown option: $1" >&2; exit 2;;
   esac
 done
@@ -211,6 +227,68 @@ static_checks_declare() {
     fi
   fi
 }
+# Resource-aware parallelism plan (low-CPU / CI guard + tsc heap); see the header.
+gate_parallelism_plan() {
+  local cpus="${KOVO_GATE_CPUS:-}" mem="${KOVO_GATE_MEM_MB:-}" heap="${KOVO_TSC_HEAP_MB:-}" mem_jobs reserve
+  if ! [[ "$cpus" =~ ^[1-9][0-9]*$ ]]; then
+    cpus="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
+    [[ "$cpus" =~ ^[1-9][0-9]*$ ]] || cpus=4
+  fi
+  if ! [[ "$mem" =~ ^[1-9][0-9]*$ ]]; then
+    mem="$(sed -n 's/^MemTotal:[[:space:]]*\([0-9][0-9]*\) kB$/\1/p' /proc/meminfo 2>/dev/null | head -1)"
+    if [[ "$mem" =~ ^[0-9]+$ ]]; then mem=$(( mem / 1024 )); else mem=8192; fi
+    (( mem > 0 )) || mem=8192
+  fi
+  GATE_CPUS="$cpus"
+  GATE_MEM_MB="$mem"
+  GATE_CI=0
+  [[ "${CI:-}" =~ ^(1|true|TRUE)$ ]] && GATE_CI=1
+  GATE_LOW_CPU=0
+  (( cpus <= 4 || GATE_CI == 1 )) && GATE_LOW_CPU=1
+  if [[ -n "${KOVO_FAST_TEST_JOBS:-}" ]]; then
+    GATE_FAST_JOBS="$KOVO_FAST_TEST_JOBS"
+    GATE_FAST_JOBS_SOURCE="env"
+  elif (( GATE_LOW_CPU == 1 )); then
+    reserve=$(( cpus / 4 ))
+    (( reserve >= 1 )) || reserve=1
+    GATE_FAST_JOBS=$(( cpus - reserve ))
+    (( GATE_FAST_JOBS >= 2 )) || GATE_FAST_JOBS=2
+    (( GATE_FAST_JOBS <= 24 )) || GATE_FAST_JOBS=24
+    mem_jobs=$(( mem / 1536 ))
+    (( mem_jobs >= 1 )) || mem_jobs=1
+    (( GATE_FAST_JOBS <= mem_jobs )) || GATE_FAST_JOBS="$mem_jobs"
+    GATE_FAST_JOBS_SOURCE="low-cpu-guard"
+  else
+    GATE_FAST_JOBS=""
+    GATE_FAST_JOBS_SOURCE="run-fast-tests-default"
+  fi
+  if [[ "${NODE_OPTIONS:-}" == *--max-old-space-size* ]]; then
+    GATE_TSC_HEAP_MB=""
+    GATE_TSC_HEAP_SOURCE="NODE_OPTIONS"
+  elif [[ "$heap" =~ ^[1-9][0-9]*$ ]]; then
+    GATE_TSC_HEAP_MB="$heap"
+    GATE_TSC_HEAP_SOURCE="env"
+  else
+    heap=$(( mem * 6 / 10 ))
+    (( heap >= 4096 )) || heap=4096
+    (( heap <= 8192 )) || heap=8192
+    GATE_TSC_HEAP_MB="$heap"
+    GATE_TSC_HEAP_SOURCE="auto"
+  fi
+}
+gate_parallelism_plan
+if (( PRINT_PARALLELISM == 1 )); then
+  printf '{"cpus":%s,"memMb":%s,"ci":%s,"lowCpu":%s,"fastTestJobs":%s,"fastTestJobsSource":"%s","tscHeapMb":%s,"tscHeapSource":"%s"}\n' \
+    "$GATE_CPUS" "$GATE_MEM_MB" "$([[ $GATE_CI -eq 1 ]] && echo true || echo false)" \
+    "$([[ $GATE_LOW_CPU -eq 1 ]] && echo true || echo false)" \
+    "$([[ "$GATE_FAST_JOBS" =~ ^[0-9]+$ ]] && echo "$GATE_FAST_JOBS" || echo null)" "$GATE_FAST_JOBS_SOURCE" \
+    "${GATE_TSC_HEAP_MB:-null}" "$GATE_TSC_HEAP_SOURCE"
+  exit 0
+fi
+if [[ "$GATE_FAST_JOBS_SOURCE" == "low-cpu-guard" ]]; then
+  export KOVO_FAST_TEST_JOBS="$GATE_FAST_JOBS"
+fi
+
 if (( PRINT_STATIC_CHECKS == 1 )); then
   static_checks_declare
   printf '%s\n' "${STATIC_SPECS[@]}"
@@ -583,8 +661,48 @@ fail=0
 step() { printf '\n== %s\n' "$1"; }
 run() { step "$1"; shift; if "$@"; then :; else echo "FAILED: $1" >&2; fail=1; fi; }
 
+# Phase report rows: `status<TAB>seconds<TAB>label<TAB>log`. FAIL / ABORTED / KILLED are failures.
+PHASE_ROWS=()
+phase_secs() {
+  local tf="$1" a b
+  [[ -n "$tf" && -s "$tf" ]] || { echo "-"; return 0; }
+  read -r a b <"$tf" || { echo "-"; return 0; }
+  a="${a//[.,]/}"; b="${b//[.,]/}"
+  [[ "$a" =~ ^[0-9]+$ && "$b" =~ ^[0-9]+$ ]] || { echo "-"; return 0; }
+  local d=$(( 10#$b - 10#$a ))
+  (( d >= 0 )) || d=0
+  printf '%d.%d' $(( d / 1000000 )) $(( (d / 100000) % 10 ))
+}
+phase_record() {
+  local status="$1" label="$2" log="${3:-}" tf="${4:-}"
+  PHASE_ROWS+=("${status}"$'\t'"$(phase_secs "$tf")"$'\t'"${label}"$'\t'"${log}")
+}
+phase_summary() {
+  local row status secs label log failed=()
+  step "phase summary"
+  for row in "${PHASE_ROWS[@]}"; do
+    IFS=$'\t' read -r status secs label log <<<"$row"
+    printf '  %-8s %7ss  %s\n' "$status" "$secs" "$label"
+    case "$status" in FAIL|ABORTED|KILLED) failed+=("$row");; esac
+  done
+  (( ${#failed[@]} > 0 )) || return 0
+  local names=""
+  for row in "${failed[@]}"; do
+    IFS=$'\t' read -r status secs label log <<<"$row"
+    names+="${names:+; }${label}"
+  done
+  echo "worker-gate: FAILED_PHASES=${names}"
+  for row in "${failed[@]}"; do
+    IFS=$'\t' read -r status secs label log <<<"$row"
+    [[ -n "$log" && -s "$log" ]] || continue
+    printf -- '-- %s %s (last 12 log lines)\n' "$status" "$label"
+    grep -v -E '^[[:space:]]*$' "$log" | tail -n 12 | cut -c1-240 | sed 's/^/   | /'
+  done
+}
+
 step "gate scope"
 echo "mode=${SCOPE_MODE} (${SCOPE_REASON})"
+echo "parallelism: cpus=${GATE_CPUS} mem=${GATE_MEM_MB}MB ci=${GATE_CI} low_cpu=${GATE_LOW_CPU} fast_jobs=${GATE_FAST_JOBS:-auto} (${GATE_FAST_JOBS_SOURCE}) tsc_heap=${GATE_TSC_HEAP_MB:-inherit}MB (${GATE_TSC_HEAP_SOURCE})"
 if (( PREFLIGHT == 1 )); then
   echo "preflight=1 (static + trailer + tsc + unwired only; fast suites and vite build skipped; NOT a merge gate)"
 fi
@@ -599,7 +717,9 @@ BG_LAST_PID=""
 bg_launch() {
   local log="$1" rcf="$2"; shift 2
   set -m
-  ( set +m; "$@" >"$log" 2>&1 </dev/null; echo "$?" >"$rcf" ) </dev/null &
+  # `<rcf>.t` (start/end EPOCHREALTIME) is written BEFORE the rc file, so a visible rc always has timing.
+  ( set +m; _t0="$EPOCHREALTIME"; "$@" >"$log" 2>&1 </dev/null; _rc=$?
+    printf '%s %s\n' "$_t0" "$EPOCHREALTIME" >"${rcf}.t"; echo "$_rc" >"$rcf" ) </dev/null &
   BG_LAST_PID=$!
   set +m
   BG_PGIDS+=("$BG_LAST_PID")
@@ -651,7 +771,7 @@ static_checks_launch() {
   done
 }
 static_checks_report() {
-  local i rc rcf static_failed=0
+  local i rc rcf static_failed=0 static_passed=0
   for i in "${!STATIC_LABELS[@]}"; do
     rc="${CHK_RC[static-$i]:-}"
     rcf="$GATE_LOG_DIR/static-$i.rc"
@@ -664,12 +784,21 @@ static_checks_report() {
       echo "ABORTED (fail-fast): ${STATIC_LABELS[$i]} did not finish within ${FAILFAST_GRACE_S}s of the first failure (${FAILFAST_REASON}); re-run after fixing it" >&2
       fail=1
       static_failed=1
+      phase_record ABORTED "static: ${STATIC_LABELS[$i]}" "$GATE_LOG_DIR/static-$i.log" "$rcf.t"
     elif (( $(rc_num "$rc") != 0 )); then
       echo "FAILED: ${STATIC_LABELS[$i]}" >&2
       fail=1
       static_failed=1
+      phase_record FAIL "static: ${STATIC_LABELS[$i]}" "$GATE_LOG_DIR/static-$i.log" "$rcf.t"
+    else
+      static_passed=$(( static_passed + 1 ))
     fi
   done
+  local agg_t="$GATE_LOG_DIR/static-runner.rc.t"
+  (( STATIC_RUNNER == 1 )) || agg_t=""
+  if (( static_failed == 0 )); then
+    phase_record PASS "static checks (${static_passed}/${#STATIC_LABELS[@]})" "" "$agg_t"
+  fi
   if (( STATIC_RUNNER == 1 )); then
     local runner_rc="${CHK_RC[static-runner]:-ABORTED}"
     step "static checks runner (single process, shared parse cache)"
@@ -677,6 +806,7 @@ static_checks_report() {
     if [[ "$runner_rc" != "0" ]] && (( static_failed == 0 )); then
       echo "FAILED: scripts/run-static-checks.ts exited ${runner_rc} without a per-check failure (runner error)" >&2
       fail=1
+      phase_record FAIL "static checks runner (scripts/run-static-checks.ts)" "$GATE_LOG_DIR/static-runner.log" "$agg_t"
     fi
   fi
 }
@@ -733,12 +863,14 @@ if (( NEED_PREBUILD == 1 )) && [[ -f package.json && -x node_modules/.bin/vite ]
 fi
 
 step "dispatch funnel wiring invariant"
-if grep -q 'evaluateDispatchStop(' src/server/execution.ts \
-   && grep -q 'planMultiTrialExpansion(' src/server/execution.ts; then
+# C17-P3: the multi-trial expansion half was deleted as dead scheduling; the stop guard remains the invariant.
+if grep -q 'evaluateDispatchStop(' src/server/execution.ts; then
   echo "PASS: dispatch funnel wiring present in src/server/execution.ts"
+  phase_record PASS "dispatch funnel wiring invariant"
 else
   echo "FAILED: dispatch funnel wiring invariant missing from src/server/execution.ts" >&2
   fail=1
+  phase_record FAIL "dispatch funnel wiring invariant"
 fi
 
 step "confirmation-consistency wiring invariant"
@@ -746,9 +878,11 @@ if grep -q "invariant.confirmation_evidence" src/server/store.ts \
    && grep -q 'findings_confirmation_evidence_insert' src/server/store.ts \
    && grep -q 'enforceConfirmationEvidence(' src/server/store.ts; then
   echo "PASS: confirmation-consistency wiring present in src/server/store.ts"
+  phase_record PASS "confirmation-consistency wiring invariant"
 else
   echo "FAILED: confirmation-consistency wiring invariant missing from src/server/store.ts" >&2
   fail=1
+  phase_record FAIL "confirmation-consistency wiring invariant"
 fi
 
 # 2. Run typecheck (seeded incremental `tsc`), unwired-export ratchet (`check-unwired.ts`),
@@ -760,7 +894,28 @@ TSC_LOCAL_BUILDINFO="${ROOT}/.kovo/tsc.tsbuildinfo"
 TSC_INCREMENTAL="${KOVO_TSC_INCREMENTAL:-1}"
 TSC_SEEDED=0
 
+# A usable incremental buildinfo: valid JSON with a TS `version` and a NON-EMPTY `fileNames`.
+tsc_buildinfo_valid() {
+  [[ -s "$1" ]] || return 1
+  node -e '
+    const fs = require("node:fs");
+    const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    if (!d || typeof d !== "object" || !Array.isArray(d.fileNames) || d.fileNames.length === 0
+        || typeof d.version !== "string" || d.version.length === 0) process.exit(1);
+  ' "$1" 2>/dev/null
+}
+# Discard a corrupt local buildinfo before running tsc so it rebuilds cleanly (keeps a valid one).
+tsc_validate_local_buildinfo() {
+  [[ -f "$TSC_LOCAL_BUILDINFO" ]] || return 0
+  tsc_buildinfo_valid "$TSC_LOCAL_BUILDINFO" || rm -f "$TSC_LOCAL_BUILDINFO"
+  return 0
+}
+
 run_typecheck_incremental() {
+  # Heap for tsc only (never leaks into the static checks / fast suites); see gate_parallelism_plan.
+  if [[ -n "${GATE_TSC_HEAP_MB:-}" ]]; then
+    export NODE_OPTIONS="${NODE_OPTIONS:+${NODE_OPTIONS} }--max-old-space-size=${GATE_TSC_HEAP_MB}"
+  fi
   if [[ "$TSC_INCREMENTAL" == "0" ]]; then
     npm run check
     return $?
@@ -771,15 +926,19 @@ run_typecheck_incremental() {
   # Validate any existing local .tsbuildinfo and seed from host cache when absent or older.
   # Rebases symlinked node_modules/ relative prefixes in `fileNames` so cross-worktree seeds
   # achieve full incremental cache reuse even when worktrees sit at different directory depths.
+  # A degenerate seed (no TS `version` or an EMPTY `fileNames`, e.g. a test fixture stub promoted into
+  # the host cache) is rejected WITHOUT touching a valid local buildinfo: it used to replace a warm
+  # local cache and force a cold ~35-50s typecheck on every gate.
   if [[ -f "$TSC_CACHE_FILE" ]] && [[ ! -f "$TSC_LOCAL_BUILDINFO" || "$TSC_CACHE_FILE" -nt "$TSC_LOCAL_BUILDINFO" ]]; then
-    node - "$ROOT" "$TSC_CACHE_FILE" "$TSC_LOCAL_BUILDINFO" <<'EOF' 2>/dev/null || rm -f "$TSC_LOCAL_BUILDINFO"
+    node - "$ROOT" "$TSC_CACHE_FILE" "$TSC_LOCAL_BUILDINFO" <<'EOF' 2>/dev/null || tsc_validate_local_buildinfo
 const fs = require('node:fs');
 const path = require('node:path');
 
 const [rootDir, seedFile, localFile] = process.argv.slice(2);
 const raw = fs.readFileSync(seedFile, 'utf8');
 const data = JSON.parse(raw);
-if (!data || typeof data !== 'object' || !Array.isArray(data.fileNames)) {
+if (!data || typeof data !== 'object' || !Array.isArray(data.fileNames) || data.fileNames.length === 0
+    || typeof data.version !== 'string' || data.version.length === 0) {
   process.exit(1);
 }
 
@@ -810,12 +969,7 @@ fs.writeFileSync(tmpFile, JSON.stringify(data));
 fs.renameSync(tmpFile, localFile);
 EOF
   elif [[ -f "$TSC_LOCAL_BUILDINFO" ]]; then
-    # Discard corrupt local buildinfo before running tsc so it rebuilds cleanly.
-    node -e '
-      const fs = require("node:fs");
-      const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-      if (!d || typeof d !== "object" || !Array.isArray(d.fileNames)) process.exit(1);
-    ' "$TSC_LOCAL_BUILDINFO" 2>/dev/null || rm -f "$TSC_LOCAL_BUILDINFO"
+    tsc_validate_local_buildinfo
   fi
 
   local tsc_bin="${ROOT}/node_modules/.bin/tsc"
@@ -1054,11 +1208,14 @@ if (( PREBUILD_BG == 1 )); then
   step "prebuild (background npm run build)"
   if [[ "$PREBUILD_RC" == "0" ]]; then
     echo "PASS: npm run build (background, finished $(( ${PREBUILD_DONE_S:-$(date +%s)} - PREBUILD_T0 ))s after start)"
+    phase_record PASS "prebuild (background npm run build)" "" "$GATE_LOG_DIR/build.rc.t"
   elif [[ "$PREBUILD_RC" == "KILLED" ]]; then
     echo "prebuild: KILLED (fail-fast after '${FAILFAST_REASON}' failed; partial build/ invalidated)" >&2
+    phase_record STOPPED "prebuild (background npm run build; killed by fail-fast)"
   else
     tail -20 "$GATE_LOG_DIR/build.log"
     echo "WARN: npm run build failed; UI suites will report it" >&2
+    phase_record WARN "prebuild (background npm run build)" "" "$GATE_LOG_DIR/build.rc.t"
   fi
 fi
 
@@ -1072,28 +1229,36 @@ if (( PREBUILD_BG == 1 )); then
   if [[ "$prod_deps_rc" == "ABORTED" ]]; then
     echo "ABORTED (fail-fast): ${PROD_DEPS_LABEL} (deferred until the background prebuild finished) did not run to completion after the first failure (${FAILFAST_REASON}); re-run after fixing it" >&2
     fail=1
+    phase_record ABORTED "$PROD_DEPS_LABEL" "$GATE_LOG_DIR/prod-deps.log" "$GATE_LOG_DIR/prod-deps.rc.t"
   elif (( $(rc_num "$prod_deps_rc") != 0 )); then
     echo "FAILED: ${PROD_DEPS_LABEL}" >&2
     fail=1
+    phase_record FAIL "$PROD_DEPS_LABEL" "$GATE_LOG_DIR/prod-deps.log" "$GATE_LOG_DIR/prod-deps.rc.t"
+  else
+    phase_record PASS "$PROD_DEPS_LABEL" "" "$GATE_LOG_DIR/prod-deps.rc.t"
   fi
 fi
 
 step "typecheck"
 if (( RUN_TSC == 0 )); then
   echo "typecheck: SKIPPED (narrow non-TS diff: ${CHANGED_FILE_COUNT} files)"
+  phase_record SKIPPED "typecheck"
 else
   cat "$GATE_LOG_DIR/tsc.log"
   if [[ "${CHK_RC[tsc]:-}" == "ABORTED" ]]; then
     echo "ABORTED (fail-fast): typecheck did not finish within ${FAILFAST_GRACE_S}s of the first failure (${FAILFAST_REASON})" >&2
     fail=1
+    phase_record ABORTED "typecheck" "$GATE_LOG_DIR/tsc.log" "$GATE_LOG_DIR/tsc.rc.t"
   elif (( tsc_rc != 0 )); then
     echo "FAILED: typecheck (tsc --noEmit --incremental)" >&2
     fail=1
+    phase_record FAIL "typecheck" "$GATE_LOG_DIR/tsc.log" "$GATE_LOG_DIR/tsc.rc.t"
   else
+    phase_record PASS "typecheck" "" "$GATE_LOG_DIR/tsc.rc.t"
     if [[ "$TSC_INCREMENTAL" != "0" ]]; then
       echo "PASS: typecheck (incremental${TSC_SEEDED:+, seeded=${TSC_SEEDED}})"
       # Atomically refresh host seed cache when running cleanly on main.
-      if [[ -f "$TSC_LOCAL_BUILDINFO" && "$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)" == "main" ]]; then
+      if tsc_buildinfo_valid "$TSC_LOCAL_BUILDINFO" && [[ "$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)" == "main" ]]; then
         if [[ -z "$(git status --porcelain --untracked-files=no 2>/dev/null | head -1)" ]]; then
           if mkdir -p "$(dirname "$TSC_CACHE_FILE")" 2>/dev/null; then
             tmp_cache="${TSC_CACHE_FILE}.tmp.$$"
@@ -1114,35 +1279,51 @@ fi
 step "unwired-export / cycle / doc-citation ratchet"
 if (( RUN_UNWIRED == 0 )); then
   echo "unwired-export ratchet: SKIPPED (narrow diff does not touch src/, scripts/, worker/, or ARCHITECTURE.md)"
+  phase_record SKIPPED "unwired-export ratchet"
 else
   cat "$GATE_LOG_DIR/unwired.log"
   if [[ "${CHK_RC[unwired]:-}" == "ABORTED" ]]; then
     echo "ABORTED (fail-fast): unwired-export ratchet did not finish within ${FAILFAST_GRACE_S}s of the first failure (${FAILFAST_REASON})" >&2
     fail=1
+    phase_record ABORTED "unwired-export ratchet" "$GATE_LOG_DIR/unwired.log" "$GATE_LOG_DIR/unwired.rc.t"
   elif (( unwired_rc != 0 )); then
     echo "FAILED: unwired-export ratchet (node scripts/check-unwired.ts)" >&2
     fail=1
+    phase_record FAIL "unwired-export ratchet" "$GATE_LOG_DIR/unwired.log" "$GATE_LOG_DIR/unwired.rc.t"
+  else
+    phase_record PASS "unwired-export ratchet" "" "$GATE_LOG_DIR/unwired.rc.t"
   fi
 fi
 
 step "fast behavioral suites + quarantine/orphan gate"
 if (( PREFLIGHT == 1 )); then
   echo "fast-tests: SKIPPED (--preflight; merge-stream.sh runs them on the merged tree)"
+  phase_record SKIPPED "fast behavioral suites (--preflight)"
 elif [[ "$FAST_TEST_MODE" == "skip" ]]; then
   echo "fast-tests: SKIPPED (narrow non-code diff)"
+  phase_record SKIPPED "fast behavioral suites (narrow non-code diff)"
 elif (( FAST_KILLED == 1 )); then
   [[ -f "$GATE_LOG_DIR/fast.log" ]] && tail -5 "$GATE_LOG_DIR/fast.log"
   echo "fast-tests: KILLED (fail-fast after '${FAILFAST_REASON}' failed; fix the static failure and re-run)" >&2
   fail=1
+  phase_record KILLED "fast behavioral suites (fail-fast after '${FAILFAST_REASON}')"
 else
   [[ -f "$GATE_LOG_DIR/fast.log" ]] && cat "$GATE_LOG_DIR/fast.log"
   if [[ -f "$GATE_LOG_DIR/fast-late.log" ]]; then
     printf '\n-- build-consumer suites (after background prebuild)\n'
     cat "$GATE_LOG_DIR/fast-late.log"
   fi
+  # Failing-phase log for the summary tail: the build-consumer run when it is the one that failed.
+  fast_phase_log="$GATE_LOG_DIR/fast.log"
+  if [[ ! -f "$fast_phase_log" ]] || [[ -n "$fast_late_pid" && "${fast_late_rc:-0}" != "0" ]]; then
+    fast_phase_log="$GATE_LOG_DIR/fast-late.log"
+  fi
   if (( fast_rc != 0 )); then
     echo "FAILED: fast behavioral suites / quarantine / orphan check" >&2
     fail=1
+    phase_record FAIL "fast behavioral suites / quarantine / orphan check" "$fast_phase_log" "$GATE_LOG_DIR/fast.rc.t"
+  else
+    phase_record PASS "fast behavioral suites / quarantine / orphan check" "" "$GATE_LOG_DIR/fast.rc.t"
   fi
 fi
 
@@ -1150,7 +1331,12 @@ if (( ${#SLICE_ARGS[@]} > 0 && fail != 0 )); then
   step "targeted slice"
   echo "skipped (fail-fast: gate already failed)"
 elif (( ${#SLICE_ARGS[@]} > 0 )); then
+  slice_t="$GATE_LOG_DIR/slice.t"
+  pre_fail=$fail
+  _st="$EPOCHREALTIME"
   run "targeted slice" bash scripts/bench-slice.sh "${SLICE_ARGS[@]}"
+  printf '%s %s\n' "$_st" "$EPOCHREALTIME" >"$slice_t"
+  phase_record "$([[ $fail -eq $pre_fail ]] && echo PASS || echo FAIL)" "targeted slice (bench-slice.sh)" "" "$slice_t"
 else
   step "targeted slice"
   echo "skipped (pass --app <app> [--class <class>] to include it)"
@@ -1161,11 +1347,17 @@ if (( FULL == 1 && fail != 0 )); then
   echo "skipped (fail-fast: gate already failed)"
 elif (( FULL == 1 )); then
   step "full release gate"
+  pre_fail=$fail
+  _st="$EPOCHREALTIME"
   if newgrp docker -c "cd '$ROOT' && bash docs/reverify-v5.sh --full"; then :; else
     # newgrp may be unavailable; fall back only if docker is already accessible.
     if bash docs/reverify-v5.sh --full; then :; else echo "FAILED: full gate" >&2; fail=1; fi
   fi
+  printf '%s %s\n' "$_st" "$EPOCHREALTIME" >"$GATE_LOG_DIR/full.t"
+  phase_record "$([[ $fail -eq $pre_fail ]] && echo PASS || echo FAIL)" "full release gate (reverify-v5.sh --full)" "" "$GATE_LOG_DIR/full.t"
 fi
+
+phase_summary
 
 gate_elapsed=$(( $(date +%s) - gate_t0 ))
 if (( PREFLIGHT == 1 )); then

@@ -2,12 +2,10 @@
  * v7 dispatch funnel — coverage regression tests.
  *
  * The measured v7 defect: the planner reported a plan (opsportal 7 hypotheses, acme 19) while the
- * scheduler dispatched one or two investigations and left the rest `ready`. Two independent losses
- * are pinned here, both without network or Docker:
+ * scheduler dispatched one or two investigations and left the rest `ready`. The loss pinned here,
+ * without network or Docker:
  *
- *  1. multi-trial fanout spent every worker slot on duplicate trials of the top hypothesis, so the
- *     distinct planned hypotheses never ran (7 planned / 6 slots / 3-way fanout = 2 distinct);
- *  2. a dry-round or coordinator-done stop could abandon dispatchable ready steps while worker
+ *  - a dry-round or coordinator-done stop could abandon dispatchable ready steps while worker
  *     slots were free. The funnel reports it loudly instead of silently under-reporting coverage.
  *
  * It also pins the dependency-sanitisation contract: a planner-emitted parent id that does not
@@ -17,18 +15,14 @@
  */
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { Execution } from '../src/server/execution.ts'
-import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 import {
   DISPATCH_FUNNEL_COUNT_KEYS,
   circuitBreakAction,
   dispatchableReadySteps,
   emptyDispatchFunnel,
   evaluateDispatchStop,
-  multiTrialSurplusSlots,
   normalizeDispatchStopReason,
   permanentlyBlockedStepIds,
-  planMultiTrialExpansion,
 } from '../src/server/execution.ts'
 
 interface FakeStep {
@@ -67,55 +61,6 @@ function planStep(index: number, overrides: Partial<FakeStep> = {}): FakeStep {
     ...overrides,
   }
 }
-
-// ============================================================================
-// 1. Multi-trial fanout may only spend surplus slots
-// ============================================================================
-
-test('7 planned hypotheses and 6 slots: no pairwise/three-way fanout (the measured 1..2/7 defect)', () => {
-  const steps = Array.from({ length: 7 }, (_, index) => planStep(index + 1, { priority: 100 }))
-  // Counterfactual: the pre-fix fanout would turn 7 hypotheses into 21 steps, and a 6-slot fleet
-  // would then run 2 distinct hypotheses x 3 trials.
-  assert.equal(multiTrialSurplusSlots(7, 6), 0)
-  assert.deepEqual(planMultiTrialExpansion({ steps, concurrency: 6 }), [])
-})
-
-test('19 planned hypotheses and 6 slots: zero trial expansion', () => {
-  const steps = Array.from({ length: 19 }, (_, index) => planStep(index + 1, {
-    priority: index < 4 ? 100 : 90,
-  }))
-  assert.deepEqual(planMultiTrialExpansion({ steps, concurrency: 6 }), [])
-})
-
-test('idle fleet still fans out: 1 hypothesis and 6 slots uses the trial budget', () => {
-  const steps = [planStep(1, { priority: 100 })]
-  const expansions = planMultiTrialExpansion({ steps, concurrency: 6 })
-  assert.equal(expansions.length, 1)
-  assert.equal(expansions[0].fanout, 2, 'priority-100 hypothesis gets at most one upfront duplicate trial')
-})
-
-test('two hypotheses and six slots: fanout fills idle capacity but never exceeds it', () => {
-  const steps = [planStep(1, { priority: 100 }), planStep(2, { priority: 100 })]
-  const expansions = planMultiTrialExpansion({ steps, concurrency: 6 })
-  const trials = expansions.reduce((total, entry) => total + entry.fanout - 1, 0)
-  assert.ok(expansions.length >= 1)
-  assert.ok(trials <= multiTrialSurplusSlots(2, 6), `trials ${trials} must stay within the 4 surplus slots`)
-  assert.equal(expansions[0].fanout, 2)
-})
-
-test('disabled multi-trial and single-worker runs never expand', () => {
-  const steps = [planStep(1, { priority: 100 })]
-  assert.deepEqual(planMultiTrialExpansion({ steps, concurrency: 6, multiTrialEnabled: false }), [])
-  assert.deepEqual(planMultiTrialExpansion({ steps, concurrency: 1 }), [])
-})
-
-test('already-expanded trial groups are never re-expanded', () => {
-  const steps = [
-    planStep(1, { priority: 100, trialGroupId: 'grp-1' }),
-    planStep(2, { priority: 100, trialGroupId: 'grp-1', trialIndex: 1 }),
-  ]
-  assert.deepEqual(planMultiTrialExpansion({ steps, concurrency: 6 }), [])
-})
 
 // ============================================================================
 // 2. Dependency sanitisation — unknown ids cannot strand a plan
@@ -266,32 +211,3 @@ test('origin-wide trip with healthy sibling origins blocks only the tripped orig
     originWide: true, approvedOrigins: ['a', 'b'], trippedOrigin: 'a', isOpen: () => false,
   }), 'block_origin', 'healthy sibling -> isolate, keep running')
 })
-
-// ============================================================================
-// 7. Engine wiring: prove the scheduler uses the surplus-slot contract
-// ============================================================================
-
-test('Execution.expandEligibleMultiTrialSteps does not inflate a queued fleet into duplicate trials', async (t) => {
-  const { storage } = makeStore(t)
-  const { runId } = await setupApprovedRun(storage, { budgetRequests: 500 })
-  storage.updateRun(runId, { phase: 'investigation', status: 'running', workerConcurrency: 6, multiTrialEnabled: true })
-  const run = storage.run(runId)
-  for (let index = 1; index <= 7; index += 1) {
-    storage.addChainStep(run, {
-      title: `Investigate class ${index} on the object API`,
-      hypothesis: 'Probe the named route for a cross-persona differential.',
-      category: 'broken-access-control',
-      priority: 100,
-      targetAssetIds: run.approved,
-      sourceOrigins: [run.candidates.find(candidate => run.approved.includes(candidate.id))!.origin],
-    })
-  }
-  const engine = new Execution(storage)
-  t.after(() => engine.stop())
-  const internals = engine as unknown as { expandEligibleMultiTrialSteps: (run: ReturnType<typeof storage.run>) => void }
-  internals.expandEligibleMultiTrialSteps(storage.run(runId))
-  const steps = storage.listChainSteps(runId)
-  assert.equal(steps.length, 7, 'seven queued hypotheses on six slots must not fan out')
-  assert.ok(steps.every(step => !step.trialGroupId))
-})
-

@@ -15,7 +15,7 @@ import {
 } from '../src/server/core/budgets/run-safety-budgets-bounds.ts'
 import { resolveBranchEconomyBudgetsWith } from '../src/server/core/budgets/run-safety-budgets-branch-economy.ts'
 import { resolveRunSafetyBudgetsWith } from '../src/server/core/budgets/run-safety-budgets-run-scale.ts'
-import { resolveWhiteBoxHypothesisCapWith } from '../src/server/core/budgets/run-safety-budgets-whitebox.ts'
+import { resolvePolicyModelScanBudgetWith } from '../src/server/core/budgets/run-safety-budgets-whitebox.ts'
 import { resolveVerifyScriptSubmissionCapWith } from '../src/server/core/budgets/run-safety-budgets-workload.ts'
 import * as budgets from '../src/server/run-safety-budgets.ts'
 import { withEnv } from './helpers/with-env.ts'
@@ -83,13 +83,6 @@ const FACADE_RUNTIME_EXPORTS = [
   'VERIFY_SCRIPT_CAP_DEFAULTS',
   'VERIFY_SCRIPT_CAP_ENV_KEYS',
   'VERIFY_SCRIPT_CAP_HARD_CEILINGS',
-  'WHITEBOX_EVIDENCE_QUOTA_DEFAULTS',
-  'WHITEBOX_HYPOTHESIS_CAP_DEFAULTS',
-  'WHITEBOX_HYPOTHESIS_CAP_ENV_KEYS',
-  'WHITEBOX_HYPOTHESIS_CAP_HARD_CEILINGS',
-  'WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_DEFAULTS',
-  'WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_ENV_KEYS',
-  'WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_HARD_CEILINGS',
   'WORLD_BUILDER_WALL_CLOCK_DEFAULTS',
   'WORLD_BUILDER_WALL_CLOCK_HARD_CEILINGS',
   'WORLD_BUILDER_WALL_CLOCK_STOP_REASON',
@@ -110,7 +103,6 @@ const FACADE_RUNTIME_EXPORTS = [
   'resolveExternalIpConcurrencyCap',
   'resolveExternalIpRpsCap',
   'resolveMatrixSweepUnboundFallbackCap',
-  'resolveObligationScaledHypothesisCap',
   'resolvePolicyModelScanBudget',
   'resolvePrepassRequestCeiling',
   'resolveRepoBashPoolSize',
@@ -121,11 +113,9 @@ const FACADE_RUNTIME_EXPORTS = [
   'resolveTargetLoadPolicy',
   'resolveV9GlobalTurnBudget',
   'resolveVerifyScriptSubmissionCap',
-  'resolveWhiteBoxHypothesisCap',
   'resolveWorldBuilderWallClockCap',
   'runBoundedParallel',
   'runKeyedExclusive',
-  'selectWithPerKeyFloor',
   'settledValuesOrThrow',
   'withPrepassRequestCeiling',
 ]
@@ -192,26 +182,17 @@ test('moved resolvers read only the tables they are handed', () => {
   })
 
   const whiteBoxTables = {
-    WHITEBOX_HYPOTHESIS_CAP_DEFAULTS: { ...budgets.WHITEBOX_HYPOTHESIS_CAP_DEFAULTS, base: 12 },
-    WHITEBOX_HYPOTHESIS_CAP_HARD_CEILINGS: budgets.WHITEBOX_HYPOTHESIS_CAP_HARD_CEILINGS,
-    WHITEBOX_HYPOTHESIS_CAP_ENV_KEYS: budgets.WHITEBOX_HYPOTHESIS_CAP_ENV_KEYS,
-    WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_DEFAULTS:
-      budgets.WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_DEFAULTS,
-    WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_HARD_CEILINGS:
-      budgets.WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_HARD_CEILINGS,
-    WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_ENV_KEYS:
-      budgets.WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_ENV_KEYS,
     DATA_ACCESS_OBLIGATION_SCAN_DEFAULTS: budgets.DATA_ACCESS_OBLIGATION_SCAN_DEFAULTS,
     DATA_ACCESS_OBLIGATION_SCAN_HARD_CEILINGS: budgets.DATA_ACCESS_OBLIGATION_SCAN_HARD_CEILINGS,
     DATA_ACCESS_OBLIGATION_SCAN_ENV_KEYS: budgets.DATA_ACCESS_OBLIGATION_SCAN_ENV_KEYS,
-    POLICY_MODEL_SCAN_DEFAULTS: budgets.POLICY_MODEL_SCAN_DEFAULTS,
+    POLICY_MODEL_SCAN_DEFAULTS: { ...budgets.POLICY_MODEL_SCAN_DEFAULTS, maxRules: 12 },
     POLICY_MODEL_SCAN_HARD_CEILINGS: budgets.POLICY_MODEL_SCAN_HARD_CEILINGS,
     POLICY_MODEL_SCAN_ENV_KEYS: budgets.POLICY_MODEL_SCAN_ENV_KEYS,
-  } as unknown as Parameters<typeof resolveWhiteBoxHypothesisCapWith>[0]
-  assert.equal(resolveWhiteBoxHypothesisCapWith(whiteBoxTables, { env }), 12)
+  } as unknown as Parameters<typeof resolvePolicyModelScanBudgetWith>[0]
+  assert.equal(resolvePolicyModelScanBudgetWith(whiteBoxTables, { env }).maxRules, 12)
   assert.equal(
-    budgets.resolveWhiteBoxHypothesisCap({ env }),
-    budgets.WHITEBOX_HYPOTHESIS_CAP_DEFAULTS.base,
+    budgets.resolvePolicyModelScanBudget({ env }).maxRules,
+    budgets.POLICY_MODEL_SCAN_DEFAULTS.maxRules,
   )
 })
 

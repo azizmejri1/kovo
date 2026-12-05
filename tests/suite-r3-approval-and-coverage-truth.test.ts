@@ -22,16 +22,10 @@ import {
 } from '../src/server/approval-pattern.ts'
 import { authorizeStateChange } from '../src/server/boundary/transport/approval-judge.ts'
 import {
-  buildRecordCoverageBriefGuidance,
   coverageStatusRank,
   extractCoverageEvidenceMetadata,
   RECORD_COVERAGE_CONTRACT,
 } from '../src/server/coverage-category.ts'
-import {
-  ASSIGNMENT_BRIEF_MAX_BYTES,
-  ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE,
-  buildAssignmentBriefPacket,
-} from '../src/server/orchestration/assignments/assignment-brief.ts'
 import { recordReportedFindingCoverage } from '../src/server/orchestration/exec-exchange.ts'
 import { Store } from '../src/server/store.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
@@ -420,7 +414,7 @@ describe('approval path patterns never widen worker-submitted globs', () => {
 describe('record_coverage contract and route-safe coverage precedence', () => {
   /**
    * R3-15: Truthful 'No issue found' — single authoritative `RECORD_COVERAGE_CONTRACT`
-   * across tool schema, store, and worker brief, plus route-safe coverage status precedence.
+   * across tool schema and store, plus route-safe coverage status precedence.
    *
    * Class-level guards:
    *   1. Two-route protection: an open `needs_follow_up` gap on route B is NEVER overwritten
@@ -849,22 +843,5 @@ describe('record_coverage contract and route-safe coverage precedence', () => {
       () => storage.upsertCoverageEntry(run, worker.id, noExNoIssue),
       /exchangeId/i,
     )
-
-    // Worker briefs stay inside strict byte caps while surfacing RECORD_COVERAGE_CONTRACT guidance.
-    const guidance = buildRecordCoverageBriefGuidance()
-    const singlePacket = buildAssignmentBriefPacket({
-      missionKind: 'class_scan',
-      origin: ORIGIN,
-      routes: [{ method: 'GET', path: '/api/orders/:id', riskScore: 80 }],
-    })
-    assert.ok(singlePacket.bytes <= ASSIGNMENT_BRIEF_MAX_BYTES, `single-hop brief ${singlePacket.bytes} B > ${ASSIGNMENT_BRIEF_MAX_BYTES} B`)
-    assert.ok(singlePacket.text.includes(guidance))
-
-    const chainPacket = buildAssignmentBriefPacket({
-      missionKind: 'multihop_chain',
-      origin: ORIGIN,
-      routes: [{ method: 'POST', path: '/api/transfer', riskScore: 95 }],
-    })
-    assert.ok(chainPacket.bytes <= ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE, `chain brief ${chainPacket.bytes} B > 4 KB`)
   })
 })

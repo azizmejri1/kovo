@@ -47,6 +47,8 @@
 #   --skip-kernel-review     Skip independent kernel review lane check (unit tests only)
 #   --no-ff                  Create a merge commit even if fast-forward is possible
 #   --no-warm-slot           Use a throw-away mktemp worktree instead of a warm merge slot
+#   --merge-lock <dir|off>   Merge lock taken AFTER the speculative pre-gate passes, only for the
+#                            base compare + stamp + fast-forward (default: <git-common-dir>/kovo-dispatch-merge.lock)
 #   --remote-gate <mode>     auto | local | <host> (default: auto for default gate outside CI, else local).
 #                            auto asks scripts/pool-scheduler.mjs pick --job merge-gate; remote hosts run
 #                            worker-gate.sh via git bundle + scp in an isolated remote worktree, fail-closed
@@ -76,15 +78,27 @@
 #   KOVO_MERGE_LOG_DIR       Quiet-mode log dir (default: ${KOVO_STATE_DIR:-<gate state dir>}/merge-logs)
 #   KOVO_MERGE_BASE_MOVED_RETRIES  Single-branch BASE_MOVED auto-retries (0|1, default 1; capped at 1)
 #   KOVO_REF_LOCK_WAIT_SEC   Max wait for the ref-update flock (default: 10)
+#   KOVO_MERGE_LOCK_DIR      Override --merge-lock (dir | off)
+#   KOVO_MERGE_LOCK_WAIT_SEC Max wait for the merge lock after a PASSing pre-gate (default: 3600)
+#   KOVO_MERGE_LOCK_HELD     Set to 1 when the caller already holds the merge lock (never re-acquired)
 #   KOVO_NO_REMOTE_SYNC      Set to 1 to skip the post-landing scripts/sync-remote-main.mjs --async hook
 #
-# Concurrency: the gate runs WITHOUT any serial lock (parallel merge-stream / merge-batch runs gate
-# concurrently). Only the final BASE_MOVED compare + fast-forward is serialized by a short repo-wide
-# `flock` on `<git-common-dir>/kovo-ref-update.lock` (shared with scripts/merge-batch.mjs; held for
-# milliseconds). When `<base>` moved while the gate ran, single-branch mode re-execs itself ONCE to
-# re-merge onto the new base and re-gate (never lands an ungated tree). After every successful
-# fast-forward of `main`, `scripts/sync-remote-main.mjs --async` is fired-and-forgotten (skipped when
-# KOVO_NO_REMOTE_SYNC=1 or the repo has no such script).
+# Concurrency (speculative pre-gate): the gate runs WITHOUT any serial lock (parallel merge-stream /
+# merge-batch runs gate concurrently). Single-branch mode records SPEC_BASE (= `<base>` at start), merges
+# + gates + kernel-reviews the stream on it lock-free, and reports any failure at once (zero lock
+# contention). Only on PASS does it take the repo-wide merge lock (`<git-common-dir>/kovo-dispatch-merge.lock`,
+# the mkdir lock shared with scripts/kovo-dispatch.mjs; `--merge-lock <dir|off>`), then compares
+# CURR_BASE = `<base>`:
+#   - CURR_BASE == SPEC_BASE: stamp `refs/notes/merge-gate` + CAS fast-forward immediately (<1s);
+#   - CURR_BASE != SPEC_BASE: re-exec ONCE while KEEPING the merge lock (same PID owns it) to re-merge
+#     onto CURR_BASE and re-gate under the lock (never lands an ungated tree; lock-respecting peers
+#     cannot move `<base>` again, so the retry converges).
+# A merge lock already held by an ancestor process (e.g. kovo-dispatch wrapping this script) is
+# inherited, never re-acquired (no self-deadlock). The CAS compare + ref update itself is additionally
+# serialized by a short `flock` on `<git-common-dir>/kovo-ref-update.lock` (shared with
+# scripts/merge-batch.mjs; held for milliseconds). After every successful fast-forward of `main`,
+# `scripts/sync-remote-main.mjs --async` is fired-and-forgotten (skipped when KOVO_NO_REMOTE_SYNC=1 or
+# the repo has no such script).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -97,6 +111,25 @@ BASE_MOVED_RETRIES="${KOVO_MERGE_BASE_MOVED_RETRIES:-$MAX_BASE_MOVED_RETRIES}"
 # Elapsed time survives a BASE_MOVED re-exec (internal; never set by callers).
 RETRY_T0="${_KOVO_MERGE_STREAM_T0:-}"
 unset _KOVO_MERGE_STREAM_T0
+# Merge lock carried across a BASE_MOVED re-exec (internal; the exec keeps the owning PID).
+MERGE_LOCK_CARRIED="${_KOVO_MERGE_LOCK_OWNED:-}"
+unset _KOVO_MERGE_LOCK_OWNED
+MERGE_LOCK_DIR="${KOVO_MERGE_LOCK_DIR:-}"
+MERGE_LOCK_PATH=""   # resolved merge-lock directory ("" = disabled)
+MERGE_LOCK_STATE=""  # "" (not held) | owned (we created it; released on exit) | inherited (caller holds it)
+if [[ -n "$MERGE_LOCK_CARRIED" ]]; then
+  MERGE_LOCK_PATH="$MERGE_LOCK_CARRIED"
+  MERGE_LOCK_STATE="owned"
+fi
+# release_merge_lock: remove the merge lock ONLY when this process created it (never an inherited one).
+release_merge_lock() {
+  if [[ "$MERGE_LOCK_STATE" == "owned" && -n "$MERGE_LOCK_PATH" ]]; then
+    rm -rf -- "$MERGE_LOCK_PATH" >/dev/null 2>&1 || true
+  fi
+  MERGE_LOCK_STATE=""
+  return 0
+}
+trap release_merge_lock EXIT
 DEFAULT_GATE_CMD="bash scripts/worker-gate.sh"
 BASE_REF="main"
 STREAM_REF=""
@@ -166,6 +199,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-warm-slot)
       WARM_SLOTS_MODE=0
+      shift
+      ;;
+    --merge-lock)
+      MERGE_LOCK_DIR="${2:?--merge-lock requires a directory or 'off'}"
+      shift 2
+      ;;
+    --merge-lock=*)
+      MERGE_LOCK_DIR="${1#--merge-lock=}"
       shift
       ;;
     --remote-gate)
@@ -487,7 +528,7 @@ cleanup() {
     rm -rf "$RUN_TMPDIR" >/dev/null 2>&1 || true
   fi
 }
-trap cleanup EXIT
+trap 'cleanup; release_merge_lock' EXIT
 
 if [[ -z "${TMPDIR:-}" ]]; then
   _kovo_tmp_base="${KOVO_TMPDIR:-${HOME:+${HOME}/guardian-bench-tmp}}"
@@ -935,10 +976,121 @@ fast_forward_base_locked() {
   return 0
 }
 
+# ---------------------------------------------------------------------------------------------
+# Merge lock (speculative pre-gate): taken only AFTER the lock-free gate PASSED
+# ---------------------------------------------------------------------------------------------
+
+MERGE_LOCK_NAME="kovo-dispatch-merge.lock"
+MERGE_LOCK_WAIT_S=0
+MERGE_LOCK_ORPHAN_S=60
+
+# resolve_merge_lock_path: --merge-lock / KOVO_MERGE_LOCK_DIR (dir | off), default
+# <git-common-dir>/kovo-dispatch-merge.lock (the lock scripts/kovo-dispatch.mjs serializes merges on).
+resolve_merge_lock_path() {
+  [[ -z "$MERGE_LOCK_STATE" ]] || return 0
+  case "$MERGE_LOCK_DIR" in
+    off|none|0|false) MERGE_LOCK_PATH="" ;;
+    "") MERGE_LOCK_PATH="${REPO_COMMON_DIR:+${REPO_COMMON_DIR}/${MERGE_LOCK_NAME}}" ;;
+    *) MERGE_LOCK_PATH="$MERGE_LOCK_DIR" ;;
+  esac
+}
+
+# pid_is_ancestor <pid>: is <pid> this process or one of its ancestors? (/proc walk; `ps` fallback)
+pid_is_ancestor() {
+  local target="$1" cur="$$" next="" stat="" i
+  [[ "$target" =~ ^[0-9]+$ ]] || return 1
+  for (( i = 0; i < 64; i++ )); do
+    [[ "$cur" == "$target" ]] && return 0
+    (( cur > 1 )) || return 1
+    if [[ -r "/proc/${cur}/stat" ]]; then
+      stat="$(cat "/proc/${cur}/stat" 2>/dev/null || true)"
+      stat="${stat##*) }"
+      read -r _ next _ <<<"$stat" || next=""
+    else
+      next="$(ps -o ppid= -p "$cur" 2>/dev/null | tr -d ' ' || true)"
+    fi
+    [[ "$next" =~ ^[0-9]+$ ]] || return 1
+    cur="$next"
+  done
+  return 1
+}
+
+pid_alive() {
+  [[ "$1" =~ ^[0-9]+$ ]] || return 1
+  [[ -d "/proc/$1" ]] || kill -0 "$1" 2>/dev/null || ps -p "$1" >/dev/null 2>&1
+}
+
+# acquire_merge_lock: mkdir lock compatible with kovo-dispatch.mjs `withMergeLock` (owner.json
+# {pid,host,at}; same-host dead-owner and unreadable-owner orphans older than 60s are reclaimed).
+# A lock owned by this process or an ancestor (caller already serializes us) is INHERITED, never
+# re-acquired or released. Returns 1 when still held after KOVO_MERGE_LOCK_WAIT_SEC (default 3600).
+acquire_merge_lock() {
+  [[ -n "$MERGE_LOCK_PATH" && -z "$MERGE_LOCK_STATE" ]] || return 0
+  if [[ "${KOVO_MERGE_LOCK_HELD:-0}" == "1" ]]; then
+    MERGE_LOCK_STATE="inherited"
+    return 0
+  fi
+  local timeout="${KOVO_MERGE_LOCK_WAIT_SEC:-3600}" start me owner pid host stale mtime announced=0
+  [[ "$timeout" =~ ^[0-9]+$ ]] || timeout=3600
+  me="$(uname -n 2>/dev/null || echo unknown)"
+  start="$(date +%s)"
+  while :; do
+    if mkdir -- "$MERGE_LOCK_PATH" 2>/dev/null; then
+      MERGE_LOCK_STATE="owned"
+      printf '{"pid":%s,"host":"%s","at":"%s"}' "$$" "$(json_escape "$me")" "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" \
+        >"${MERGE_LOCK_PATH}/owner.json" 2>/dev/null || true
+      break
+    fi
+    if [[ ! -d "$MERGE_LOCK_PATH" ]]; then
+      # mkdir failed for a reason other than EEXIST (missing parent / permissions): fail closed.
+      [[ -d "$(dirname -- "$MERGE_LOCK_PATH")" ]] || { MERGE_LOCK_WAIT_S=$(( $(date +%s) - start )); return 1; }
+      sleep 0.2
+      continue
+    fi
+    owner="$(cat "${MERGE_LOCK_PATH}/owner.json" 2>/dev/null || true)"
+    pid="$(printf '%s' "$owner" | grep -oE '"pid":[0-9]+' | head -1 | cut -d: -f2 || true)"
+    host="$(printf '%s' "$owner" | grep -oE '"host":"[^"]*"' | head -1 | sed -e 's/^"host":"//' -e 's/"$//' || true)"
+    stale=0
+    if [[ -n "$pid" && "$host" == "$me" ]]; then
+      if pid_is_ancestor "$pid"; then
+        MERGE_LOCK_STATE="inherited"
+        break
+      fi
+      pid_alive "$pid" || stale=1
+    elif [[ -z "$pid" ]]; then
+      mtime="$(stat -c %Y -- "$MERGE_LOCK_PATH" 2>/dev/null || echo "")"
+      [[ "$mtime" =~ ^[0-9]+$ ]] && (( $(date +%s) - mtime > MERGE_LOCK_ORPHAN_S )) && stale=1
+    fi
+    if (( stale == 1 )); then
+      say "== merge-stream: reclaiming orphaned merge lock ${MERGE_LOCK_PATH} (owner pid ${pid:-unknown} gone)"
+      rm -rf -- "$MERGE_LOCK_PATH" >/dev/null 2>&1 || true
+      continue
+    fi
+    if (( $(date +%s) - start >= timeout )); then
+      MERGE_LOCK_WAIT_S=$(( $(date +%s) - start ))
+      return 1
+    fi
+    if (( announced == 0 )); then
+      say "== merge-stream: speculative gate PASSED; waiting for merge lock ${MERGE_LOCK_PATH} (held by pid ${pid:-unknown})"
+      announced=1
+    fi
+    sleep 0.2
+  done
+  MERGE_LOCK_WAIT_S=$(( $(date +%s) - start ))
+  return 0
+}
+
 # Atomically update host incremental `tsc` seed cache AFTER PASS + fast-forward.
+# Only a real buildinfo (TS `version` + NON-EMPTY `fileNames`) is ever promoted: a degenerate stub
+# (e.g. a warm-slot test fixture) in the shared host seed made every later worktree typecheck cold.
 refresh_tsc_seed() {
   local tsc_cache_dir tsc_cache_file tsc_cache_tmp
-  [[ -f "${WORKTREE_DIR}/.kovo/tsc.tsbuildinfo" ]] || return 0
+  [[ -s "${WORKTREE_DIR}/.kovo/tsc.tsbuildinfo" ]] || return 0
+  node -e '
+    const d = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"))
+    if (!d || typeof d !== "object" || !Array.isArray(d.fileNames) || d.fileNames.length === 0
+        || typeof d.version !== "string" || d.version.length === 0) process.exit(1)
+  ' "${WORKTREE_DIR}/.kovo/tsc.tsbuildinfo" 2>/dev/null || return 0
   if [[ "$BASE_REF" == "main" || -n "${KOVO_TSC_CACHE_FILE:-}" ]]; then
     tsc_cache_dir="${KOVO_TSC_CACHE_DIR:-${HOME}/.cache/kovo}"
     tsc_cache_file="${KOVO_TSC_CACHE_FILE:-${tsc_cache_dir}/main.tsbuildinfo}"
@@ -997,8 +1149,12 @@ retry_on_base_moved() {
   if [[ "$OUT_FD" != "1" ]]; then exec 1>&"$OUT_FD" {OUT_FD}>&-; fi
   if [[ "$ERR_FD" != "2" ]]; then exec 2>&"$ERR_FD" {ERR_FD}>&-; fi
   printf '%s\n' "$note" >&2
+  # An OWNED merge lock is carried across the exec (same PID keeps owning it), so the re-merge +
+  # re-gate onto the moved base runs under the lock and lock-respecting peers cannot move it again.
+  local carry=""
+  [[ "$MERGE_LOCK_STATE" == "owned" ]] && carry="$MERGE_LOCK_PATH"
   exec env KOVO_MERGE_BASE_MOVED_RETRIES="$(( BASE_MOVED_RETRIES - 1 ))" _KOVO_MERGE_STREAM_T0="$t0" \
-    bash "$SCRIPT_PATH" "${ORIG_ARGS[@]}"
+    _KOVO_MERGE_LOCK_OWNED="$carry" bash "$SCRIPT_PATH" "${ORIG_ARGS[@]}"
 }
 
 merge_args_base() {
@@ -1400,6 +1556,29 @@ if (( DRY_RUN == 1 )); then
   elapsed=$(( $(date +%s) - t0 ))
   emit_result "PASS_DRY_RUN" "true" "merged tree passed gate (dry-run; base not updated)" "$BASE_SHA" "$MERGED_SHA" "$elapsed" "false"
   exit 0
+fi
+
+# 5.2 Speculative pre-gate PASSED lock-free on SPEC_BASE. Only now take the merge lock, and only for
+#     the base compare + stamp + fast-forward. CURR_BASE == SPEC_BASE lands immediately; a moved base
+#     re-execs ONCE with the lock carried (re-merge + re-gate under the lock; never lands ungated).
+SPEC_BASE="$BASE_SHA"
+if [[ "$MERGED_SHA" != "$SPEC_BASE" ]]; then
+  resolve_merge_lock_path
+  if ! acquire_merge_lock; then
+    elapsed=$(( $(date +%s) - t0 ))
+    emit_result "LOCK_TIMEOUT" "false" "merge lock ${MERGE_LOCK_PATH} not acquired after ${MERGE_LOCK_WAIT_S}s (speculative gate PASSED); '${BASE_REF}' left untouched at ${SPEC_BASE:0:8}" "$SPEC_BASE" "$MERGED_SHA" "$elapsed" "false"
+    exit 1
+  fi
+  CURR_BASE="$(git -C "$REPO_ROOT" rev-parse --verify "refs/heads/${BASE_REF}^{commit}" 2>/dev/null || true)"
+  if [[ -n "$CURR_BASE" && "$CURR_BASE" != "$SPEC_BASE" ]]; then
+    FF_STATUS="BASE_MOVED"
+    FF_REASON="'${BASE_REF}' moved from ${SPEC_BASE:0:8} to ${CURR_BASE:0:8} while gate ran; re-run merge-stream.sh"
+    retry_on_base_moved
+    elapsed=$(( $(date +%s) - t0 ))
+    emit_result "$FF_STATUS" "false" "$FF_REASON" "$SPEC_BASE" "$MERGED_SHA" "$elapsed" "false"
+    exit 1
+  fi
+  say "== merge-stream: speculative gate base ${SPEC_BASE:0:8} still current (merge lock: ${MERGE_LOCK_STATE:-disabled}, waited ${MERGE_LOCK_WAIT_S}s); stamping + fast-forwarding"
 fi
 
 # 5.5 Stamp refs/notes/merge-gate on MERGED_SHA BEFORE fast-forwarding BASE_REF so

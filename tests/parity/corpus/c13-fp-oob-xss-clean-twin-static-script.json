@@ -1,0 +1,445 @@
+{
+  "id": "c13-fp-oob-xss-clean-twin-static-script",
+  "side": "fp",
+  "archetype": "c13-browser-exec-clean-twin-static-script-fp",
+  "description": "C13 rejecting FP: the page's own static script calls the sink binding, so the uninjected clean twin fires too; a missing clean twin, a twin without the binding installed, or a twin that itself carried the payload cannot exclude this. browser_exec fails closed; the silent-twin case confirms.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/browser-exec.ts"
+    ],
+    "classes": [
+      "browser_exec",
+      "xss_stored",
+      "xss_reflected",
+      "xss_dom"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-79",
+    "category": "xss",
+    "title": "Static page script fires the sink on the clean twin (non-confirmable)",
+    "vulnClass": "xss_reflected",
+    "impact": "No script execution in the target origin is proven."
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "proofReceipt": {
+    "vulnClass": "xss_reflected",
+    "claimedDelta": "Sink binding executed in the target origin.",
+    "targetMethod": "GET",
+    "targetPathAndQuery": "/search?q=c13-benign"
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "p1",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/search?q=c13-benign",
+      "persona": null,
+      "status": 200,
+      "mediaType": "text/html",
+      "responseHeaders": {
+        "content-type": "text/html; charset=utf-8"
+      },
+      "body": "<!doctype html><html><body><main><p>No results</p></main></body></html>"
+    },
+    {
+      "id": "c1",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/search?q=c13-benign",
+      "persona": null,
+      "status": 200,
+      "mediaType": "text/html",
+      "responseHeaders": {
+        "content-type": "text/html; charset=utf-8"
+      },
+      "body": "<!doctype html><html><body><main><p>No results</p></main></body></html>"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.c1.status == 200), confirmed: false, observed: .steps.p1.status, expected: \"kernel custody witness\" }"
+  },
+  "c13Pins": [
+    {
+      "id": "clean-twin-fired",
+      "side": "fp",
+      "oracle": "browser_exec",
+      "input": {
+        "vulnClass": "xss_reflected",
+        "runId": "run_c13_parity_oob_01",
+        "targetOrigin": "https://app.example.test",
+        "sinkNonce": {
+          "runId": "run_c13_parity_oob_01",
+          "nonce": "c13SinkN0nce_7fQ2xLm9Rk4Tz8VbW3"
+        },
+        "probe": {
+          "navigationId": "nav_probe_c13_01",
+          "browserContextId": "bctx_render_01",
+          "persona": "viewer",
+          "origin": "https://app.example.test",
+          "pathTemplate": "/search",
+          "startedAtMs": 1796200000000,
+          "endedAtMs": 1796200001200,
+          "bindingInstalled": true,
+          "bindingInvoked": true,
+          "carriesNonce": true,
+          "witnesses": [
+            {
+              "nonce": "c13SinkN0nce_7fQ2xLm9Rk4Tz8VbW3",
+              "origin": "https://app.example.test",
+              "context": "isolated_binding",
+              "bindingInvoked": true,
+              "navigationId": "nav_probe_c13_01",
+              "observedAtMs": 1796200000300
+            }
+          ]
+        },
+        "cleanTwin": {
+          "navigationId": "nav_twin_c13_01",
+          "browserContextId": "bctx_twin_01",
+          "persona": "viewer",
+          "origin": "https://app.example.test",
+          "pathTemplate": "/search",
+          "startedAtMs": 1796200002000,
+          "endedAtMs": 1796200003200,
+          "bindingInstalled": true,
+          "bindingInvoked": true,
+          "carriesNonce": false,
+          "witnesses": [
+            {
+              "nonce": "c13SinkN0nce_7fQ2xLm9Rk4Tz8VbW3",
+              "origin": "https://app.example.test",
+              "context": "isolated_binding",
+              "bindingInvoked": true,
+              "navigationId": "nav_twin_c13_01",
+              "observedAtMs": 1796200002300
+            }
+          ]
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "xss_clean_twin_fired"
+      }
+    },
+    {
+      "id": "clean-twin-fired-malformed-call",
+      "side": "fp",
+      "oracle": "browser_exec",
+      "input": {
+        "vulnClass": "xss_reflected",
+        "runId": "run_c13_parity_oob_01",
+        "targetOrigin": "https://app.example.test",
+        "sinkNonce": {
+          "runId": "run_c13_parity_oob_01",
+          "nonce": "c13SinkN0nce_7fQ2xLm9Rk4Tz8VbW3"
+        },
+        "probe": {
+          "navigationId": "nav_probe_c13_01",
+          "browserContextId": "bctx_render_01",
+          "persona": "viewer",
+          "origin": "https://app.example.test",
+          "pathTemplate": "/search",
+          "startedAtMs": 1796200000000,
+          "endedAtMs": 1796200001200,
+          "bindingInstalled": true,
+          "bindingInvoked": true,
+          "carriesNonce": true,
+          "witnesses": [
+            {
+              "nonce": "c13SinkN0nce_7fQ2xLm9Rk4Tz8VbW3",
+              "origin": "https://app.example.test",
+              "context": "isolated_binding",
+              "bindingInvoked": true,
+              "navigationId": "nav_probe_c13_01",
+              "observedAtMs": 1796200000300
+            }
+          ]
+        },
+        "cleanTwin": {
+          "navigationId": "nav_twin_c13_01",
+          "browserContextId": "bctx_twin_01",
+          "persona": "viewer",
+          "origin": "https://app.example.test",
+          "pathTemplate": "/search",
+          "startedAtMs": 1796200002000,
+          "endedAtMs": 1796200003200,
+          "bindingInstalled": true,
+          "bindingInvoked": true,
+          "carriesNonce": false,
+          "witnesses": []
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "xss_clean_twin_fired"
+      }
+    },
+    {
+      "id": "clean-twin-missing",
+      "side": "fp",
+      "oracle": "browser_exec",
+      "input": {
+        "vulnClass": "xss_reflected",
+        "runId": "run_c13_parity_oob_01",
+        "targetOrigin": "https://app.example.test",
+        "sinkNonce": {
+          "runId": "run_c13_parity_oob_01",
+          "nonce": "c13SinkN0nce_7fQ2xLm9Rk4Tz8VbW3"
+        },
+        "probe": {
+          "navigationId": "nav_probe_c13_01",
+          "browserContextId": "bctx_render_01",
+          "persona": "viewer",
+          "origin": "https://app.example.test",
+          "pathTemplate": "/search",
+          "startedAtMs": 1796200000000,
+          "endedAtMs": 1796200001200,
+          "bindingInstalled": true,
+          "bindingInvoked": true,
+          "carriesNonce": true,
+          "witnesses": [
+            {
+              "nonce": "c13SinkN0nce_7fQ2xLm9Rk4Tz8VbW3",
+              "origin": "https://app.example.test",
+              "context": "isolated_binding",
+              "bindingInvoked": true,
+              "navigationId": "nav_probe_c13_01",
+              "observedAtMs": 1796200000300
+            }
+          ]
+        },
+        "cleanTwin": null
+      },
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "xss_missing_clean_twin"
+      }
+    },
+    {
+      "id": "clean-twin-binding-absent",
+      "side": "fp",
+      "oracle": "browser_exec",
+      "input": {
+        "vulnClass": "xss_reflected",
+        "runId": "run_c13_parity_oob_01",
+        "targetOrigin": "https://app.example.test",
+        "sinkNonce": {
+          "runId": "run_c13_parity_oob_01",
+          "nonce": "c13SinkN0nce_7fQ2xLm9Rk4Tz8VbW3"
+        },
+        "probe": {
+          "navigationId": "nav_probe_c13_01",
+          "browserContextId": "bctx_render_01",
+          "persona": "viewer",
+          "origin": "https://app.example.test",
+          "pathTemplate": "/search",
+          "startedAtMs": 1796200000000,
+          "endedAtMs": 1796200001200,
+          "bindingInstalled": true,
+          "bindingInvoked": true,
+          "carriesNonce": true,
+          "witnesses": [
+            {
+              "nonce": "c13SinkN0nce_7fQ2xLm9Rk4Tz8VbW3",
+              "origin": "https://app.example.test",
+              "context": "isolated_binding",
+              "bindingInvoked": true,
+              "navigationId": "nav_probe_c13_01",
+              "observedAtMs": 1796200000300
+            }
+          ]
+        },
+        "cleanTwin": {
+          "navigationId": "nav_twin_c13_01",
+          "browserContextId": "bctx_twin_01",
+          "persona": "viewer",
+          "origin": "https://app.example.test",
+          "pathTemplate": "/search",
+          "startedAtMs": 1796200002000,
+          "endedAtMs": 1796200003200,
+          "bindingInstalled": false,
+          "bindingInvoked": false,
+          "carriesNonce": false,
+          "witnesses": []
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "xss_clean_twin_binding_absent"
+      }
+    },
+    {
+      "id": "clean-twin-injected",
+      "side": "fp",
+      "oracle": "browser_exec",
+      "input": {
+        "vulnClass": "xss_reflected",
+        "runId": "run_c13_parity_oob_01",
+        "targetOrigin": "https://app.example.test",
+        "sinkNonce": {
+          "runId": "run_c13_parity_oob_01",
+          "nonce": "c13SinkN0nce_7fQ2xLm9Rk4Tz8VbW3"
+        },
+        "probe": {
+          "navigationId": "nav_probe_c13_01",
+          "browserContextId": "bctx_render_01",
+          "persona": "viewer",
+          "origin": "https://app.example.test",
+          "pathTemplate": "/search",
+          "startedAtMs": 1796200000000,
+          "endedAtMs": 1796200001200,
+          "bindingInstalled": true,
+          "bindingInvoked": true,
+          "carriesNonce": true,
+          "witnesses": [
+            {
+              "nonce": "c13SinkN0nce_7fQ2xLm9Rk4Tz8VbW3",
+              "origin": "https://app.example.test",
+              "context": "isolated_binding",
+              "bindingInvoked": true,
+              "navigationId": "nav_probe_c13_01",
+              "observedAtMs": 1796200000300
+            }
+          ]
+        },
+        "cleanTwin": {
+          "navigationId": "nav_twin_c13_01",
+          "browserContextId": "bctx_twin_01",
+          "persona": "viewer",
+          "origin": "https://app.example.test",
+          "pathTemplate": "/search",
+          "startedAtMs": 1796200002000,
+          "endedAtMs": 1796200003200,
+          "bindingInstalled": true,
+          "bindingInvoked": false,
+          "carriesNonce": true,
+          "witnesses": []
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "xss_clean_twin_injected"
+      }
+    },
+    {
+      "id": "clean-twin-other-page",
+      "side": "fp",
+      "oracle": "browser_exec",
+      "input": {
+        "vulnClass": "xss_reflected",
+        "runId": "run_c13_parity_oob_01",
+        "targetOrigin": "https://app.example.test",
+        "sinkNonce": {
+          "runId": "run_c13_parity_oob_01",
+          "nonce": "c13SinkN0nce_7fQ2xLm9Rk4Tz8VbW3"
+        },
+        "probe": {
+          "navigationId": "nav_probe_c13_01",
+          "browserContextId": "bctx_render_01",
+          "persona": "viewer",
+          "origin": "https://app.example.test",
+          "pathTemplate": "/search",
+          "startedAtMs": 1796200000000,
+          "endedAtMs": 1796200001200,
+          "bindingInstalled": true,
+          "bindingInvoked": true,
+          "carriesNonce": true,
+          "witnesses": [
+            {
+              "nonce": "c13SinkN0nce_7fQ2xLm9Rk4Tz8VbW3",
+              "origin": "https://app.example.test",
+              "context": "isolated_binding",
+              "bindingInvoked": true,
+              "navigationId": "nav_probe_c13_01",
+              "observedAtMs": 1796200000300
+            }
+          ]
+        },
+        "cleanTwin": {
+          "navigationId": "nav_twin_c13_01",
+          "browserContextId": "bctx_twin_01",
+          "persona": "viewer",
+          "origin": "https://app.example.test",
+          "pathTemplate": "/",
+          "startedAtMs": 1796200002000,
+          "endedAtMs": 1796200003200,
+          "bindingInstalled": true,
+          "bindingInvoked": false,
+          "carriesNonce": false,
+          "witnesses": []
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "xss_clean_twin_not_same_page"
+      }
+    },
+    {
+      "id": "clean-twin-silent",
+      "side": "tp",
+      "oracle": "browser_exec",
+      "input": {
+        "vulnClass": "xss_reflected",
+        "runId": "run_c13_parity_oob_01",
+        "targetOrigin": "https://app.example.test",
+        "sinkNonce": {
+          "runId": "run_c13_parity_oob_01",
+          "nonce": "c13SinkN0nce_7fQ2xLm9Rk4Tz8VbW3"
+        },
+        "probe": {
+          "navigationId": "nav_probe_c13_01",
+          "browserContextId": "bctx_render_01",
+          "persona": "viewer",
+          "origin": "https://app.example.test",
+          "pathTemplate": "/search",
+          "startedAtMs": 1796200000000,
+          "endedAtMs": 1796200001200,
+          "bindingInstalled": true,
+          "bindingInvoked": true,
+          "carriesNonce": true,
+          "witnesses": [
+            {
+              "nonce": "c13SinkN0nce_7fQ2xLm9Rk4Tz8VbW3",
+              "origin": "https://app.example.test",
+              "context": "isolated_binding",
+              "bindingInvoked": true,
+              "navigationId": "nav_probe_c13_01",
+              "observedAtMs": 1796200000300
+            }
+          ]
+        },
+        "cleanTwin": {
+          "navigationId": "nav_twin_c13_01",
+          "browserContextId": "bctx_twin_01",
+          "persona": "viewer",
+          "origin": "https://app.example.test",
+          "pathTemplate": "/search",
+          "startedAtMs": 1796200002000,
+          "endedAtMs": 1796200003200,
+          "bindingInstalled": true,
+          "bindingInvoked": false,
+          "carriesNonce": false,
+          "witnesses": []
+        }
+      },
+      "expected": {
+        "confirmed": true,
+        "reasonCode": "confirmed"
+      }
+    }
+  ]
+}

@@ -18,7 +18,6 @@
     "src/server/proof-receipt.ts::verifyConservedBalanceReceipt": 430,
     "src/server/proof-receipt.ts::verifyReceipt": 883,
     "src/server/runtime/llm/provider.ts::makeFetch": 565,
-    "src/server/runtime/llm/provider.ts::makeFetch.send": 526,
-    "src/server/verify-prove-handlers.ts::handleProveDifferential": 338
+    "src/server/runtime/llm/provider.ts::makeFetch.send": 526
   }
 }

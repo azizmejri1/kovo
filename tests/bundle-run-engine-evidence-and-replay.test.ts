@@ -79,7 +79,7 @@ import type { RuntimeServerAction } from '../src/server/engine/probing-helpers.t
 import { renderAssetOwnerSystemPrompt } from '../src/server/engine/prompt-views.ts'
 import type { GridRoute } from '../src/server/engine/proxy-grid.ts'
 import type { TrivyRunner } from '../src/server/engine/sca-lockfile-scanner.ts'
-import type { CodeGuidedHypothesis } from '../src/server/engine/whitebox-app-auditor.ts'
+import type { CodeGuidedHypothesis } from '../src/server/engine/whitebox-dossiers.ts'
 import { runWhiteBoxPipeline } from '../src/server/engine/whitebox-pipeline.ts'
 import { extractCompositeReceipts } from './fixtures/multihop-compat/receipts.ts'
 import { withEnv } from './helpers/with-env.ts'
@@ -931,26 +931,6 @@ describe('option 7 probing fixes', () => {
       allowedPersonas: ['anon', 'user-a'],
       runtimeServerActions,
       trivy: 'off',
-      turnDriver: async req => {
-        if (req.branchId.includes('web')) {
-          return [{
-            tool: 'submit_whitebox_hypotheses',
-            hypotheses: [{
-              title: 'Unguarded Next.js Server Action createTokens',
-              assetKey: 'identity_access',
-              priority: 95,
-              routes: ['POST action:createTokens'],
-              steps: ['Invoke createTokens without admin session'],
-              invariant: 'privilege_boundary',
-              sourceFiles: ['apps/web/src/actions/tokens.ts:6'],
-              evidenceSource: 'llm_audit',
-              authState: 'anon',
-              verificationHint: { requiredHeaders: ['Next-Action'], actionId: 'createTokens' },
-            }],
-          }] as never
-        }
-        return [{ tool: 'submit_whitebox_hypotheses', hypotheses: [] }] as never
-      },
     })
 
     const matchedHyps = res.hypotheses.filter(h => h.verificationHint?.actionId === ACTION_HASH_CREATE)
@@ -995,7 +975,7 @@ describe('option 7 probing fixes', () => {
     assert.match(prompt, /NEVER the JS function name/i)
   }))
 
-  test('Fix 2: basePath (/hub) is preserved on LLM, sibling-diff, and SCA hypotheses without double-prefixing', withTempDir(async root => {
+  test('Fix 2: basePath (/hub) is preserved on sibling-diff hypotheses and deferred SCA leads without double-prefixing', withTempDir(async root => {
     // Pure helper invariants
     assert.equal(applyBasePath('/hub', '/api/users/forgot-password'), '/hub/api/users/forgot-password')
     assert.equal(applyBasePath('/hub', '/hub/api/users/forgot-password'), '/hub/api/users/forgot-password')
@@ -1048,52 +1028,24 @@ describe('option 7 probing fixes', () => {
       allowedPersonas: ['anon', 'user-a'],
       liveRoutes: [{ origin: APP_ORIGIN, pathTemplate: '/hub' }, { origin: API_ORIGIN, pathTemplate: '/v1/ping' }],
       trivyRunner: makeFakeTrivy('payload', '3.60.0', 'CVE-2025-99991'),
-      turnDriver: async req => {
-        if (req.branchId.includes('hub')) {
-          return [{
-            tool: 'submit_whitebox_hypotheses',
-            hypotheses: [
-              {
-                title: 'Unprefixed LLM GraphQL route should inherit /hub basePath',
-                assetKey: 'identity_access',
-                priority: 92,
-                routes: ['POST /api/graphql'],
-                steps: ['Send GraphQL introspection and mutation check'],
-                invariant: 'privilege_boundary',
-                sourceFiles: ['apps/hub/src/collections/Users.ts:1'],
-                evidenceSource: 'llm_audit',
-                authState: 'anon',
-              },
-              {
-                title: 'Already-prefixed LLM route must never double-prefix /hub/hub',
-                assetKey: 'identity_access',
-                priority: 85,
-                routes: ['POST /hub/api/users'],
-                steps: ['Check self-registration route'],
-                invariant: 'privilege_boundary',
-                sourceFiles: ['apps/hub/src/collections/Users.ts:4'],
-                evidenceSource: 'llm_audit',
-                authState: 'anon',
-              },
-            ],
-          }] as never
-        }
-        return [{ tool: 'submit_whitebox_hypotheses', hypotheses: [] }] as never
-      },
     })
 
     const hubHyps = res.hypotheses.filter(h => (h.appId ?? '').includes('hub'))
-    assert.ok(hubHyps.length >= 3, `expected sibling_diff + sca_config + llm_audit hypotheses for hub: ${JSON.stringify(hubHyps.map(h => [h.evidenceSource, h.pathTemplate]))}`)
+    const hubSummary = JSON.stringify(hubHyps.map(h => [h.evidenceSource, h.pathTemplate]))
+    assert.ok(hubHyps.length >= 1, `expected sibling_diff hypotheses for hub: ${hubSummary}`)
 
     const siblingDiff = hubHyps.find(h => h.evidenceSource === 'sibling_diff')
-    const scaLead = hubHyps.find(h => h.evidenceSource === 'sca_config')
-    const llmGraphql = hubHyps.find(h => h.evidenceSource === 'llm_audit' && (h.pathTemplate ?? '').includes('graphql'))
-    const llmUsers = hubHyps.find(h => h.evidenceSource === 'llm_audit' && (h.pathTemplate ?? '').includes('users'))
-
     assert.equal(siblingDiff?.pathTemplate, '/hub/api/invoices/export', 'sibling-diff hypothesis preserves /hub basePath')
-    assert.equal(scaLead?.pathTemplate, '/hub/api/users/forgot-password', 'SCA lead preserves /hub basePath')
-    assert.equal(llmGraphql?.pathTemplate, '/hub/api/graphql', 'LLM hypothesis gets /hub basePath applied')
-    assert.equal(llmUsers?.pathTemplate, '/hub/api/users', 'already-prefixed LLM hypothesis is never double-prefixed')
+
+    // Trivy-backed SCA x config resolves in the background (deferredScaResults); its candidate routes carry /hub once.
+    const deferred = (await res.deferredScaResults) ?? []
+    const hubSca = deferred.find(r => r.appRelPath === 'apps/hub')
+    assert.equal(hubSca?.basePath, '/hub', 'deferred SCA result detects the /hub basePath')
+    const scaLead = hubSca?.leads.find(l => l.cveIds.includes('CVE-2025-99991'))
+    assert.equal(scaLead?.matchStrength, 'confirmed_config_match')
+    const scaRoutes = (scaLead?.candidateRoutes ?? []).map(r => `${r.method} ${r.path}`)
+    assert.ok(scaRoutes.includes('POST /hub/api/users/forgot-password'), `SCA lead preserves /hub basePath: ${JSON.stringify(scaRoutes)}`)
+    for (const r of scaRoutes) assert.ok(!r.includes('/hub/hub'), `SCA route must never double-prefix: ${r}`)
     for (const h of hubHyps) {
       assert.equal(h.basePath, '/hub')
       assert.ok(!(h.pathTemplate ?? '').startsWith('/hub/hub'), `must never double-prefix: ${h.pathTemplate}`)

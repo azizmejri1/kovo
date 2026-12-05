@@ -7,6 +7,18 @@
   ],
   "keepUnwired": [
     {
+      "key": "src/server/boundary/identity/cookie-ablation.ts::ablateIdentityCookies",
+      "disposition": "keep-unwired",
+      "ticket": "C6-P1-ACTIVE-COOKIE-ABLATION-WIRING",
+      "reason": "Active 1-shot identity-cookie ablation primitive; persona mint/login (out of the C6-P1 lease) must call it to attest bearers before it is wired."
+    },
+    {
+      "key": "src/server/boundary/identity/cookie-ablation.ts::attestIdentityBearers",
+      "disposition": "keep-unwired",
+      "ticket": "C6-P1-ACTIVE-COOKIE-ABLATION-WIRING",
+      "reason": "Feeds ablation-attested bearers into the broker's persona cookie ledger; wired together with ablateIdentityCookies at persona mint."
+    },
+    {
       "key": "src/server/core/scope/policy.ts::evaluateSignedScopeRequest",
       "disposition": "keep-unwired",
       "ticket": "MEASURED-GATE-SIGNED-SCOPE",
@@ -23,18 +35,6 @@
       "disposition": "keep-unwired",
       "ticket": "FOUNDRY-PHASE1B-QA-DOGFOOD",
       "reason": "Consumed by the extracted qa-dogfood harness (foundry) through the KOVO_WHITEBOX_MODULES qaAnomalies seam; no in-repo caller after Phase 1B."
-    },
-    {
-      "key": "src/server/boundary/identity/cookie-ablation.ts::ablateIdentityCookies",
-      "disposition": "keep-unwired",
-      "ticket": "C6-P1-ACTIVE-COOKIE-ABLATION-WIRING",
-      "reason": "Active 1-shot identity-cookie ablation primitive; persona mint/login (out of the C6-P1 lease) must call it to attest bearers before it is wired."
-    },
-    {
-      "key": "src/server/boundary/identity/cookie-ablation.ts::attestIdentityBearers",
-      "disposition": "keep-unwired",
-      "ticket": "C6-P1-ACTIVE-COOKIE-ABLATION-WIRING",
-      "reason": "Feeds ablation-attested bearers into the broker's persona cookie ledger; wired together with ablateIdentityCookies at persona mint."
     }
   ],
   "baselinedExports": [
@@ -116,7 +116,6 @@
     "src/server/kernel/floor/engine-verdicts.ts::assessBflaImpact",
     "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
     "src/server/kernel/floor/recipe-verdicts.ts::assessHttpChainProofStrength",
-    "src/server/kernel/oracles/flow-canary.ts::verifySignedOobCustodyToken",
     "src/server/kernel/receipts/composite-host.ts::inspectCompositeHostOrigin",
     "src/server/kernel/receipts/composite-host.ts::resolveAgentProofPersistenceGate",
     "src/server/lab-telemetry.ts::ingestLabTelemetry",
@@ -125,8 +124,6 @@
     "src/server/oracle-invariants.ts::clearRegisteredCanaryMarkers",
     "src/server/oracle-invariants.ts::registerCanaryMarkers",
     "src/server/oracle-spec.ts::citedProofExchangeIds",
-    "src/server/orchestration/assignments/assignment-brief.ts::buildAssignmentBrief",
-    "src/server/orchestration/assignments/assignment-brief.ts::selectBriefRoutes",
     "src/server/orchestration/assignments/exec-dispatch.ts::MAX_CODE_AUDIT_SIBLING_LEADS",
     "src/server/orchestration/assignments/exec-dispatch.ts::RETRYABLE_CHAIN_STEP_STATUSES",
     "src/server/orchestration/assignments/exec-dispatch.ts::TERMINAL_CHAIN_STEP_STATUSES",
@@ -475,12 +472,6 @@
       "expires": "2026-12-12"
     },
     {
-      "key": "src/server/kernel/oracles/flow-canary.ts::verifySignedOobCustodyToken",
-      "owner": "w2b-c10-antiabuse-and-oob",
-      "ticket": "c10-antiabuse-oob-20261204",
-      "expires": "2026-12-18"
-    },
-    {
       "key": "src/server/kernel/receipts/composite-host.ts::inspectCompositeHostOrigin",
       "owner": "purge-2-dead-v8-verify",
       "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
@@ -496,18 +487,6 @@
       "key": "src/server/oracle-spec.ts::citedProofExchangeIds",
       "owner": "purge-2-dead-v8-verify",
       "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
-      "expires": "2026-12-17"
-    },
-    {
-      "key": "src/server/orchestration/assignments/assignment-brief.ts::buildAssignmentBrief",
-      "owner": "purge-3-v8-orchestration",
-      "ticket": "PURGE-D3-V8-BRIEF-AND-HOP-CHECKPOINT-ORPHANS",
-      "expires": "2026-12-17"
-    },
-    {
-      "key": "src/server/orchestration/assignments/assignment-brief.ts::selectBriefRoutes",
-      "owner": "purge-3-v8-orchestration",
-      "ticket": "PURGE-D3-V8-BRIEF-AND-HOP-CHECKPOINT-ORPHANS",
       "expires": "2026-12-17"
     },
     {

@@ -78,7 +78,6 @@ function stubBackend(): WorkerBackend {
 function internals(engine: Execution) {
   return engine as unknown as {
     reconPlanner: ExecReconPlanner
-    expandEligibleMultiTrialSteps: (run: ReturnType<Execution['storage']['run']>) => void
   }
 }
 
@@ -545,48 +544,6 @@ test('R4-H-13.1: exhaustive terminal parent status matrix in BOTH addChainStep a
         assert.equal(postChild.status, stepKillsDependents(terminalStatus) ? 'tainted' : 'blocked')
       }
     }
-  }
-})
-
-test('R4-H-13.2: expandEligibleMultiTrialSteps preserves ready status on trial siblings of retry steps with turn_capped parent', async t => {
-  const { storage } = makeStore(t, 'kovo-r4-h13-multitrial-')
-  const { runId, run } = await setupApprovedRun(storage, { seeds: [ORIGIN_A], tier: 2 })
-  const asset = run.candidates.find(c => c.origin === ORIGIN_A)!
-  storage.updateRun(runId, { phase: 'investigation', status: 'running', workerConcurrency: 4, multiTrialEnabled: true })
-
-  const engine = new Execution(storage, { backend: stubBackend(), deterministicSweep: false })
-  t.after(() => engine.stop())
-
-  // Parent hit `turn_capped`; explicit retry step is `ready` with `dependsOnStepIds: [parent.id]`.
-  const parent = storage.addChainStep(run, {
-    title: 'Turn-capped parent step',
-    hypothesis: 'Check access control on /api/v1/admin',
-    category: 'broken-access-control',
-    priority: 95,
-    targetAssetIds: [asset.id],
-    sourceOrigins: [ORIGIN_A],
-  })
-  storage.updateChainStep(parent.id, { status: 'turn_capped' })
-
-  const retryStep = storage.addChainStep(run, {
-    title: 'Turn-capped parent step [retry #1]',
-    hypothesis: 'Retry access control check on /api/v1/admin',
-    category: 'broken-access-control',
-    priority: 95,
-    targetAssetIds: [asset.id],
-    skills: ['cq5:retry:1'],
-    dependsOnStepIds: [parent.id],
-    sourceOrigins: [ORIGIN_A],
-  })
-  storage.updateChainStep(retryStep.id, { status: 'ready' })
-
-  internals(engine).expandEligibleMultiTrialSteps(storage.run(runId))
-
-  const afterExpand = storage.listChainSteps(runId, run.goalRevision)
-  const siblings = afterExpand.filter(s => s.id !== parent.id && s.id !== retryStep.id)
-  assert.ok(siblings.length >= 1, 'expected multi-trial expansion to fan out surplus trial sibling')
-  for (const sib of siblings) {
-    assert.equal(sib.status, 'ready', 'trial sibling of a ready retry step must be ready (never stranded pending/blocked)')
   }
 })
 

@@ -1,9 +1,10 @@
 /**
  * Run workflow scheduling, budget, and provenance-telemetry contract suite.
  *
- * Consolidates former per-ticket v6 Phase-B files (dispatch policy, cell vs worker concurrency, assignment
- * latency telemetry, Phase-A/Phase-B budget split) and the provenance/advisory report contract. Each
- * former file lives in its own `describe` block with its original cases and assertions unchanged.
+ * Consolidates former per-ticket v6 Phase-B files (cell vs worker concurrency, assignment latency
+ * telemetry, Phase-A/Phase-B budget split) and the provenance/advisory report contract. Each former file
+ * lives in its own `describe` block with its original cases and assertions unchanged. (The brief-size
+ * dispatch-policy case was retired with assignment-brief.ts, c17-p3.)
  */
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
@@ -45,51 +46,12 @@ import {
   resolvePhaseRequestBudgets,
   summarizeTurnLatencies,
 } from '../src/server/execution.ts'
-import {
-  assertAssignmentBriefSize,
-  ASSIGNMENT_BRIEF_MAX_BYTES,
-  buildAssignmentBriefPacket,
-} from '../src/server/orchestration/assignments/assignment-brief.ts'
 import { WarmWorkerPool } from '../src/server/runtime/sandbox/worker-backend.ts'
 import type { DockerRunner } from '../src/server/runtime/sandbox/worker-backend.ts'
 import * as tables from '../src/server/storage/schema.ts'
 import { Store, STORE_SCHEMA_VERSION, verificationClassForFinding } from '../src/server/store.ts'
 import type { Run } from '../src/server/store.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
-
-// Consolidated from tests/v6-phaseb-dispatch.test.ts.
-describe('Phase-B dispatch policy', () => {
-  /**
-   * v6 Phase B F2 — assignment brief size contract (the round-robin lead-cap dispatch tests were
-   * deleted with the dead v8 frontier dispatcher). All fixtures are generic/synthetic.
-   */
-
-  const origin = 'https://app.example.invalid'
-
-  // ============================================================================
-  // 3. Assignment brief size assertion
-  // ============================================================================
-
-  test('brief size cap holds and the assertion fires on oversize text', () => {
-    const packet = buildAssignmentBriefPacket({
-      missionKind: 'class_scan',
-      origin,
-      routes: Array.from({ length: 40 }, (_, index) => ({
-        method: 'GET',
-        path: `/api/resource/${index}/${'x'.repeat(40)}`,
-        params: ['id', 'owner', 'tenant'],
-        riskScore: index,
-      })),
-      personas: Array.from({ length: 8 }, (_, index) => ({
-        handle: `persona_${index}`,
-        harvestedIds: [`res-${index}`],
-      })),
-    })
-    assert.ok(packet.bytes <= ASSIGNMENT_BRIEF_MAX_BYTES)
-    assert.doesNotThrow(() => assertAssignmentBriefSize(packet.text))
-    assert.throws(() => assertAssignmentBriefSize(packet.text, 32), RangeError)
-  })
-})
 
 // Consolidated from tests/v6-phaseb-concurrency.test.ts.
 describe('benchmark cell vs in-run worker concurrency', () => {

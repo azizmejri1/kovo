@@ -13,8 +13,8 @@ import test from 'node:test'
 import { bindServerActionsToPolicyLeads, extractPolicyModel, type NextServerActionBinding, type PolicyModel } from '../src/server/discovery/audit/policy-model-extractor.ts'
 import { decodeProtocolRequest } from '../src/server/protocol/operation-ir.ts'
 import { buildHostRolePremisesFromPolicy } from '../src/server/verify/inline/live-tenancy-verifier.ts'
-import type { InvestigatorAction, Option7TurnDriver } from '../src/server/engine/option7-coordinator.ts'
-import { promoteDeterministicHypotheses, runShardedAppAudit } from '../src/server/engine/whitebox-app-auditor.ts'
+import { promoteDeterministicHypotheses } from '../src/server/engine/whitebox-dossiers.ts'
+import { runWhiteBoxPipeline } from '../src/server/engine/whitebox-pipeline.ts'
 
 type Twin = 'vulnerable' | 'clean'
 type Files = Readonly<Record<string, string>>
@@ -417,7 +417,7 @@ test('1-guarded-sibling rule: only clearly privileged tenant-level actions next 
   assert.deepEqual(modelOf(ctl(['deleteWorkspace'], 'listAuditLog', 'Get')).missingGuardLeads.map(l => l.enclosingSymbol), [])
 })
 
-// ---- white-box auditor wiring --------------------------------------------------------------------------------
+// ---- white-box pipeline wiring -------------------------------------------------------------------------------
 
 test('promoteDeterministicHypotheses surfaces high-confidence leads as intra_tenant_rbac_bfla dossiers with the role premise', () => {
   const model = extractPolicyModel({ repoRoot: join(KIT, 'railforge', 'vulnerable'), env: {} })
@@ -439,29 +439,30 @@ test('promoteDeterministicHypotheses surfaces high-confidence leads as intra_ten
   assert.ok(h.verificationHint?.controlVsVariant?.includes('SAME tenant'))
 })
 
-test('runShardedAppAudit always runs the policy extractor (sibling RBAC dossier with the role premise)', async () => {
-  const turnDriver: Option7TurnDriver = async () => [{ tool: 'submit_whitebox_hypotheses', hypotheses: [] } as unknown as InvestigatorAction]
-  const res = await runShardedAppAudit({
-    repoDir: join(KIT, 'laradesk', 'vulnerable'), allowedOrigins: ['http://127.0.0.1:4200'], allowedPersonas: ['org_a_member'], turnDriver, env: {}, maxFollowUpTurns: 0,
+test('runWhiteBoxPipeline always runs the policy extractor (sibling RBAC dossier with the role premise)', async () => {
+  const res = await runWhiteBoxPipeline({
+    repoDir: join(KIT, 'laradesk', 'vulnerable'), allowedOrigins: ['http://127.0.0.1:4200'], allowedPersonas: ['org_a_member'],
+    env: {}, trivy: 'off',
   })
   const on = res.hypotheses.filter(h => h.anomalyKind === 'intra_tenant_rbac_bfla')
   assert.equal(on.length, 1)
   assert.equal((on[0] as { routeOrAction?: string }).routeOrAction, 'POST /members/{member}/promote')
 })
 
-test('runShardedAppAudit is fail-safe when the static policy-model pass throws (structured diagnostic, audit continues)', async () => {
-  const turnDriver: Option7TurnDriver = async () => [{ tool: 'submit_whitebox_hypotheses', hypotheses: [] } as unknown as InvestigatorAction]
+test('runWhiteBoxPipeline is fail-safe when the static policy-model pass throws (structured diagnostic, pass continues)', async () => {
   // Fault injected inside `extractPolicyModel` itself: its scan-budget resolution reads this key from the env.
   const env = new Proxy({} as Record<string, string | undefined>, {
     get: (t, k) => { if (k === 'KOVO_POLICY_MAX_RULES') throw new Error('simulated policy model fault'); return t[k as string] },
   })
-  const res = await runShardedAppAudit({
-    repoDir: join(KIT, 'laradesk', 'vulnerable'), allowedOrigins: ['http://127.0.0.1:4200'], allowedPersonas: ['org_a_member'], turnDriver, env, maxFollowUpTurns: 0,
+  const res = await runWhiteBoxPipeline({
+    repoDir: join(KIT, 'laradesk', 'vulnerable'), allowedOrigins: ['http://127.0.0.1:4200'], allowedPersonas: ['org_a_member'],
+    env, trivy: 'off',
   })
-  assert.equal(res.policyModelError, 'simulated policy model fault')
-  assert.match(res.error ?? '', /policy_model: simulated policy model fault/)
+  assert.match(res.matrixStats.error ?? '', /policy_model: simulated policy model fault/)
   assert.equal(res.hypotheses.filter(h => h.anomalyKind === 'intra_tenant_rbac_bfla').length, 0, 'no policy dossiers after the fault')
-  assert.ok(res.appShardsTotal >= 1 && res.appShardsSucceeded === res.appShardsTotal, 'the shard audit itself still ran to completion')
+  assert.equal(res.matrixStats.policyLeads, 0)
+  assert.ok(res.matrixStats.appsTotal >= 1 && (res.matrixStats.dataAccessObligations ?? 0) > 0, 'the other static phases still ran')
+  assert.ok(res.hypotheses.length > 0, 'non-policy deterministic dossiers are still promoted')
 })
 
 // ---- Wave 4: NestJS/GraphQL (Twenty), tRPC (Documenso), Next.js App Router (Formbricks) ----------------------
