@@ -10,6 +10,8 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
+import { withEnv } from './helpers/with-env.ts'
+
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const SCRIPT = join(REPO_ROOT, 'scripts', 'opus-diff-review.mjs')
 const WAVE_SCRIPT = join(REPO_ROOT, 'scripts', 'wave-post-review.mjs')
@@ -311,15 +313,8 @@ describe('opus-diff-review prompt budget', () => {
 
 describe('merge-batch parallel Opus review', () => {
   const withStub = (t: TestContext, stub: string, mode: string, calls: string) => {
-    const saved = { cmd: process.env.KOVO_OPUS_REVIEW_CMD, mode: process.env.STUB_MODE, calls: process.env.STUB_CALLS }
-    process.env.KOVO_OPUS_REVIEW_CMD = `node ${stub}`
-    process.env.STUB_MODE = mode
-    process.env.STUB_CALLS = calls
-    t.after(() => {
-      for (const [k, v] of [['KOVO_OPUS_REVIEW_CMD', saved.cmd], ['STUB_MODE', saved.mode], ['STUB_CALLS', saved.calls]] as const) {
-        if (v === undefined) delete process.env[k]; else process.env[k] = v
-      }
-    })
+    const env = withEnv({ KOVO_OPUS_REVIEW_CMD: `node ${stub}`, STUB_MODE: mode, STUB_CALLS: calls })
+    t.after(() => env[Symbol.dispose]())
   }
   const branchRepo = (t: TestContext, branches: Record<string, Record<string, string>>) => {
     const env = setup(t)
@@ -379,8 +374,7 @@ describe('merge-batch parallel Opus review', () => {
     const opusReview = () => { throw new Error('review must not run') }
     assert.deepEqual((await run(env, ['a'], { opusReview }, { opusReview: false })).merged, ['a'])
     const env2 = branchRepo(t, { b: { 'src/b.ts': '1\n' } })
-    process.env.KOVO_NO_OPUS_REVIEW = '1'
-    t.after(() => { delete process.env.KOVO_NO_OPUS_REVIEW })
+    using _env = withEnv({ KOVO_NO_OPUS_REVIEW: '1' })
     assert.deepEqual((await run(env2, ['b'], { opusReview })).merged, ['b'])
   })
 

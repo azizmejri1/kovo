@@ -29,6 +29,7 @@ import type {
   PlaywrightWebSocketRouteLike,
 } from '../src/server/boundary/auth/browser-session-auth.ts'
 import type { ScopePolicy } from '../src/server/core/scope/policy.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 
@@ -554,9 +555,8 @@ test('R3-H-6: Chromium launch options explicitly set chromiumSandbox: true by de
     }],
     origins: [],
   }
-  const prevEnv = process.env.KOVO_INSECURE_NO_SANDBOX
-  try {
-    delete process.env.KOVO_INSECURE_NO_SANDBOX
+  {
+    using _defaultEnv = withEnv({ KOVO_INSECURE_NO_SANDBOX: undefined })
 
     const refreshCapture: Parameters<typeof makeMockBrowser>[0] = {}
     await refreshBrowserSessionForTest({
@@ -584,7 +584,7 @@ test('R3-H-6: Chromium launch options explicitly set chromiumSandbox: true by de
     assert.equal(captureCtx.contextOpts?.serviceWorkers, 'block')
 
     // With explicit KOVO_INSECURE_NO_SANDBOX=1
-    process.env.KOVO_INSECURE_NO_SANDBOX = '1'
+    using _optOutEnv = withEnv({ KOVO_INSECURE_NO_SANDBOX: '1' })
     const optOutCapture: Parameters<typeof makeMockBrowser>[0] = {}
     await refreshBrowserSessionForTest({
       storageState: validState,
@@ -595,9 +595,6 @@ test('R3-H-6: Chromium launch options explicitly set chromiumSandbox: true by de
     })
     assert.equal(optOutCapture.launchOpts?.chromiumSandbox, false)
     assert.equal(optOutCapture.launchOpts?.args.includes('--no-sandbox'), true)
-  } finally {
-    if (prevEnv === undefined) delete process.env.KOVO_INSECURE_NO_SANDBOX
-    else process.env.KOVO_INSECURE_NO_SANDBOX = prevEnv
   }
 })
 

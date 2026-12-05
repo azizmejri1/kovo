@@ -31,14 +31,16 @@ import {
 import { runAllRunDisposers } from '../src/server/run-disposers.ts'
 import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { createMockResponsesServer, type MockReply } from './sim/mock-provider.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const dataDir = mkdtempSync(join(tmpdir(), 'kovo-provider-failover-ttfb-'))
-process.env.KOVO_DATA_DIR = dataDir
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
-delete process.env.KOVO_OFFLINE
-delete process.env.KOVO_PROVIDER_NO_TOKEN_MS
-after(() => rmSync(dataDir, { recursive: true, force: true }))
+const env = withEnv({ KOVO_DATA_DIR: dataDir, KOVO_OFFLINE: undefined, KOVO_PROVIDER_NO_TOKEN_MS: undefined })
+after(() => {
+  env[Symbol.dispose]()
+  rmSync(dataDir, { recursive: true, force: true })
+})
 
 function profile(
   id: string,

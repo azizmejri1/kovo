@@ -30,9 +30,9 @@ import {
   type SdkPreflightCode,
   type SdkPreflightRecord,
 } from '../worker/kovo_verify/kovo_verify.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const ORIGIN = 'http://app.r3.test'
-const ENV_KEYS = ['KOVO_RPC_CONTEXT_FILE', 'KOVO_RPC_TOKEN_FILE', 'KOVO_RPC_SOCKET', 'KOVO_VERIFY_NONCE', 'KOVO_PROOF_RESULT_FILE'] as const
 
 interface RpcCall { op: string; args: Record<string, unknown> }
 interface MockExchange { path: string; method: string; status: number }
@@ -73,11 +73,15 @@ async function startMockHost(t: TestContext): Promise<MockHost> {
     })
   })
   await new Promise<void>(resolve => server.listen(socketPath, resolve))
-  const prev = ENV_KEYS.map(k => process.env[k])
-  process.env.KOVO_RPC_CONTEXT_FILE = join(dir, 'context.json'); process.env.KOVO_RPC_TOKEN_FILE = join(dir, 'token'); process.env.KOVO_RPC_SOCKET = socketPath
-  process.env.KOVO_VERIFY_NONCE = 'nonce-r3'; process.env.KOVO_PROOF_RESULT_FILE = join(dir, 'result.json')
+  const env = withEnv({
+    KOVO_RPC_CONTEXT_FILE: join(dir, 'context.json'),
+    KOVO_RPC_TOKEN_FILE: join(dir, 'token'),
+    KOVO_RPC_SOCKET: socketPath,
+    KOVO_VERIFY_NONCE: 'nonce-r3',
+    KOVO_PROOF_RESULT_FILE: join(dir, 'result.json'),
+  })
   t.after(async () => {
-    ENV_KEYS.forEach((k, i) => { if (prev[i] === undefined) delete process.env[k]; else process.env[k] = prev[i] })
+    env[Symbol.dispose]()
     await new Promise<void>(resolve => server.close(() => resolve()))
     rmSync(dir, { recursive: true, force: true })
   })

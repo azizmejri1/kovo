@@ -22,18 +22,15 @@ import {
 import type { MintedPersonaSession, ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { cloneWorkerPersona } from '../src/server/session-isolation.ts'
 import { Store } from '../src/server/store.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 // ---------------------------------------------------------------------------
 // Shared test harness helpers (local-lab HTTP mock + single Store/Broker)
 // ---------------------------------------------------------------------------
 
 function enableLocalLab(t: { after(fn: () => void): void }) {
-  const prev = process.env.KOVO_ALLOW_LOCAL_LAB
-  process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-  t.after(() => {
-    if (prev === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-    else process.env.KOVO_ALLOW_LOCAL_LAB = prev
-  })
+  const env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
+  t.after(() => env[Symbol.dispose]())
 }
 
 function makeTempStore(t: { after(fn: () => void): void }): { dir: string; store: Store } {
