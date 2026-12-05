@@ -86,6 +86,15 @@ const KERNEL_CODE_CLASS: Readonly<Record<string, C>> = Object.freeze({
   // retryable once with a fresh canary; they never prove the target safe, so they must not poison the lead escrow.
   anon_window_tainted: F,
   anon_control_inconclusive: F,
+  // C23 W0 conservation / temporal-revocation oracles: a missing twin / control, or a scheduling artifact (non-concurrent
+  // burst, interleaved windows, unexcluded intervening writes), is retryable host-suppliable evidence, never a refutation.
+  intervening_mutations_not_excluded: F,
+  missing_serial_twin: F,
+  missing_concurrent_burst: F,
+  burst_not_concurrent: F,
+  twin_windows_interleave: F,
+  anon_control_invalid: F,
+  downgraded_role_control_invalid: F,
   graph_integrity: I,
   transcript_integrity_failed: I,
   missing_host_transcript: I,
@@ -124,6 +133,16 @@ const KERNEL_CODE_CLASS: Readonly<Record<string, C>> = Object.freeze({
   readback_marker_provenance_tainted: I,
   anon_wire_provenance_missing: I,
   credential_provenance_missing: I,
+  // C23 W0: malformed / mis-shaped conservation or temporal-revocation evidence (never a lead).
+  missing_input: I,
+  invalid_leaf_path: I,
+  twin_size_out_of_bounds: I,
+  read_surface_mismatch: I,
+  twin_workload_mismatch: I,
+  mutation_is_read_surface: I,
+  unknown_temporal_revocation_mode: I,
+  unknown_revocation_kind: I,
+  non_monotonic_revocation_sequence: I,
 })
 
 /**
