@@ -11,12 +11,15 @@ import { personaSecrets } from '../custody/vault.ts'
 import { type NamedSecret, redact, redactHeaders } from '../../redact.ts'
 import { classifyTargetClass, type TargetClass } from '../../target-load-policy.ts'
 import {
-  hasDestructiveContent, isValidHttpToken, isValidWebsocketSubprotocol, RequestAdmissionEngine,
+  hasDestructiveContent,
+  isValidHttpToken,
+  isValidWebsocketSubprotocol,
+  RequestAdmissionEngine,
 } from './request-admission.ts'
 import { boundSignal, requireWebsocketResult, websocketResponse } from './pipeline.ts'
 import type { ExchangeHooks, WebsocketWireResult } from './spi.ts'
-import { resolveGrantMaxRps } from './broker-admission.ts'
-import { canonicalizeCallerHeaders } from './broker-http.ts'
+import { resolveGrantMaxRps } from './broker-admission-helpers.ts'
+import { canonicalizeCallerHeaders } from './broker-helpers.ts'
 import { BrokerRaceBase } from './broker-race.ts'
 import { BrokerDenied, normalizeHeaders, type PublicAddress } from './broker-types.ts'
 import type { Grant } from './broker.ts'
@@ -158,11 +161,13 @@ export function defaultWsTransport(
   closeReason: string | null
   error: string | null
 }> {
-  return new Promise((resolve) => {
+  return new Promise(resolve => {
     const isSecure = url.protocol === 'https:'
-    const port = url.port ? Number(url.port) : (isSecure ? 443 : 80)
+    const port = url.port ? Number(url.port) : isSecure ? 443 : 80
     const wsKey = randomBytes(16).toString('base64')
-    const expectedAccept = createHash('sha1').update(wsKey + wsGuid).digest('base64')
+    const expectedAccept = createHash('sha1')
+      .update(wsKey + wsGuid)
+      .digest('base64')
 
     const reqLines = [
       `GET ${url.pathname + url.search} HTTP/1.1`,
@@ -177,7 +182,12 @@ export function defaultWsTransport(
       reqLines.push(`Sec-WebSocket-Protocol: ${options.subprotocols.join(', ')}`)
     }
     for (const [k, v] of Object.entries(options.headers)) {
-      if (/^(?:host|upgrade|connection|sec-websocket-key|sec-websocket-version|sec-websocket-protocol)$/i.test(k)) continue
+      if (
+        /^(?:host|upgrade|connection|sec-websocket-key|sec-websocket-version|sec-websocket-protocol)$/i.test(
+          k,
+        )
+      )
+        continue
       reqLines.push(`${k}: ${v}`)
     }
     reqLines.push('', '')
@@ -224,7 +234,9 @@ export function defaultWsTransport(
         if (connected && !socket.destroyed) {
           socket.write(encodeWsClientFrame(0x8, Buffer.alloc(0)))
         }
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
       socket.destroy()
       resolve({
         connected,
@@ -305,14 +317,19 @@ export function defaultWsTransport(
         }
         if (opcode === 0x9) {
           // Ping -> Pong
-          try { socket.write(encodeWsClientFrame(0xa, payload.subarray(0, 125))) } catch { /* ignore */ }
+          try {
+            socket.write(encodeWsClientFrame(0xa, payload.subarray(0, 125)))
+          } catch {
+            /* ignore */
+          }
           continue
         }
         if (opcode === 0xa) continue // Pong
 
         if (opcode === 0x1 || opcode === 0x2 || opcode === 0x0) {
           const remaining = options.maxBytes - totalBytes
-          const slice = payload.length > remaining ? payload.subarray(0, Math.max(0, remaining)) : payload
+          const slice =
+            payload.length > remaining ? payload.subarray(0, Math.max(0, remaining)) : payload
           totalBytes += slice.length
           receivedCount += 1
           frames.push({
@@ -395,7 +412,7 @@ export function defaultWsTransport(
       }
     })
 
-    socket.once('error', (err) => {
+    socket.once('error', err => {
       errorMsg = err.message
       finish()
     })
@@ -410,11 +427,17 @@ export function defaultWsTransport(
  * Authorization/Cookie, so they skip the forbidden-caller-header check, but they are still
  * canonicalized and wire-syntax validated (RFC 7230 token names, no CR/LF/NUL, no case dupes).
  */
-function canonicalizeHostCredentialHeaders(headers: Record<string, string>): Record<string, string> {
+function canonicalizeHostCredentialHeaders(
+  headers: Record<string, string>,
+): Record<string, string> {
   const out: Record<string, string> = {}
   for (const [k, v] of Object.entries(headers)) {
     const name = k.toLowerCase()
-    if (!isValidHttpToken(k) || /[\r\n\0]/.test(v) || Object.prototype.hasOwnProperty.call(out, name)) {
+    if (
+      !isValidHttpToken(k) ||
+      /[\r\n\0]/.test(v) ||
+      Object.prototype.hasOwnProperty.call(out, name)
+    ) {
       throw new BrokerDenied('Invalid persona credential header.')
     }
     out[name] = v
@@ -431,7 +454,9 @@ export abstract class BrokerWsBase extends BrokerRaceBase {
   ): Promise<BrokerWebsocketResult> {
     // W2-A: EXCHANGE_PIPELINE -> HOP_PIPELINE (single hop) -> ws Transport -> PROJECTORS.
     const hooks = this.wsExchangeHooks(req, grant)
-    return requireWebsocketResult(await this.runPipeline({ protocol: 'ws', websocket: req, grant, signal }, hooks, 0))
+    return requireWebsocketResult(
+      await this.runPipeline({ protocol: 'ws', websocket: req, grant, signal }, hooks, 0),
+    )
   }
 
   /**
@@ -442,62 +467,113 @@ export abstract class BrokerWsBase extends BrokerRaceBase {
     const tier = grant.tier ?? 1
     const personaHandle = req.persona ?? req.personaHandle
     const sendMessages = (req.sendMessages ?? []).slice(0, hardWsMaxFrames)
-    const turnMessages = (req.turns ?? []).flatMap(turn => turn.send === undefined ? [] : [turn.send])
+    const turnMessages = (req.turns ?? []).flatMap(turn =>
+      turn.send === undefined ? [] : [turn.send],
+    )
     const subprotocols = req.subprotocols ?? []
-    let decision!: ReturnType<RequestAdmissionEngine['admit']>, initialOrigin!: string, url!: URL, localLab!: boolean
-    let resolvedPersonaHeaders: Record<string, string> | undefined, cleanHeaders!: Record<string, string>
-    let effectiveOriginHeader!: string, maxFrames!: number, maxBytes!: number, timeoutMs!: number, started!: number
-    let deadline!: AbortSignal, secrets!: NamedSecret[], targetClassOverride: TargetClass | undefined
+    let decision!: ReturnType<RequestAdmissionEngine['admit']>,
+      initialOrigin!: string,
+      url!: URL,
+      localLab!: boolean
+    let resolvedPersonaHeaders: Record<string, string> | undefined,
+      cleanHeaders!: Record<string, string>
+    let effectiveOriginHeader!: string,
+      maxFrames!: number,
+      maxBytes!: number,
+      timeoutMs!: number,
+      started!: number
+    let deadline!: AbortSignal,
+      secrets!: NamedSecret[],
+      targetClassOverride: TargetClass | undefined
     let wsTargetClass!: TargetClass, wsScopeRunKey!: string, wsTelemetryRunId!: string | null
     let chosen!: PublicAddress, wsHeaders!: Record<string, string>, raw!: WebsocketWireResult
     const stages: ExchangeHooks['stages'] = {
       'request-admission': () => {
         if (subprotocols.some(protocol => !isValidWebsocketSubprotocol(protocol))) {
-          this.auditDenied(grant, req.origin, {
-            reason: 'Invalid WebSocket subprotocol offer.',
-            method: 'WS',
-            path: req.pathAndQuery,
-            ...(personaHandle ? { persona: personaHandle } : {}),
-          }, req.secrets)
+          this.auditDenied(
+            grant,
+            req.origin,
+            {
+              reason: 'Invalid WebSocket subprotocol offer.',
+              method: 'WS',
+              path: req.pathAndQuery,
+              ...(personaHandle ? { persona: personaHandle } : {}),
+            },
+            req.secrets,
+          )
           throw new BrokerDenied('Invalid WebSocket subprotocol offer.')
         }
         if (turnMessages.some(message => hasDestructiveContent(message))) {
-          this.auditDenied(grant, req.origin, {
-            reason: 'WebSocket turn payload blocked by the destructive denylist.',
-            method: 'WS',
-            path: req.pathAndQuery,
-            ...(personaHandle ? { persona: personaHandle } : {}),
-          }, req.secrets)
+          this.auditDenied(
+            grant,
+            req.origin,
+            {
+              reason: 'WebSocket turn payload blocked by the destructive denylist.',
+              method: 'WS',
+              path: req.pathAndQuery,
+              ...(personaHandle ? { persona: personaHandle } : {}),
+            },
+            req.secrets,
+          )
           throw new BrokerDenied('WebSocket turn payload blocked by the destructive denylist.')
         }
-        decision = this.admissionEngine.admit({
-          kind: 'websocket',
-          origin: req.origin,
-          method: 'WS',
-          pathAndQuery: req.pathAndQuery,
-          headers: req.headers,
-          personaHandle: personaHandle ?? null,
-          wsSendMessages: [...sendMessages, ...turnMessages],
-          wsOriginHeader: req.originHeader,
-          wsSubprotocols: subprotocols,
-        }, grant)
-        this.enforceAdmission(decision, { pathAndQuery: req.pathAndQuery, persona: personaHandle, secrets: req.secrets }, grant)
+        decision = this.admissionEngine.admit(
+          {
+            kind: 'websocket',
+            origin: req.origin,
+            method: 'WS',
+            pathAndQuery: req.pathAndQuery,
+            headers: req.headers,
+            personaHandle: personaHandle ?? null,
+            wsSendMessages: [...sendMessages, ...turnMessages],
+            wsOriginHeader: req.originHeader,
+            wsSubprotocols: subprotocols,
+          },
+          grant,
+        )
+        this.enforceAdmission(
+          decision,
+          { pathAndQuery: req.pathAndQuery, persona: personaHandle, secrets: req.secrets },
+          grant,
+        )
 
         initialOrigin = decision.normalizedOrigin
         url = decision.parsedUrl
         localLab = Boolean(decision.localLab)
         // Untrusted caller headers are validated BEFORE host-owned persona credentials are merged
         // (mirrors the HTTP path): workers still cannot smuggle raw Authorization/Cookie.
-        cleanHeaders = { ...(decision.normalizedHeaders ?? canonicalizeCallerHeaders(req.headers, { allowSelfMintedBearer: false })) }
+        cleanHeaders = {
+          ...(decision.normalizedHeaders ??
+            canonicalizeCallerHeaders(req.headers, { allowSelfMintedBearer: false })),
+        }
         resolvedPersonaHeaders = personaHandle
-          ? canonicalizeHostCredentialHeaders(this.resolvePersonaHeadersForRequest(
-              { method: 'WS' as HttpMethod, pathAndQuery: req.pathAndQuery, personaHeaders: req.personaHeaders, secrets: req.secrets },
-              grant, initialOrigin, personaHandle,
-            ))
+          ? canonicalizeHostCredentialHeaders(
+              this.resolvePersonaHeadersForRequest(
+                {
+                  method: 'WS' as HttpMethod,
+                  pathAndQuery: req.pathAndQuery,
+                  personaHeaders: req.personaHeaders,
+                  secrets: req.secrets,
+                },
+                grant,
+                initialOrigin,
+                personaHandle,
+              ),
+            )
           : undefined
         effectiveOriginHeader = req.originHeader ?? cleanHeaders.origin ?? initialOrigin
         if (/[\r\n\0]/.test(effectiveOriginHeader)) {
-          this.auditDenied(grant, initialOrigin, { reason: 'Invalid WebSocket Origin header.', method: 'WS', path: req.pathAndQuery, ...(personaHandle ? { persona: personaHandle } : {}) }, req.secrets)
+          this.auditDenied(
+            grant,
+            initialOrigin,
+            {
+              reason: 'Invalid WebSocket Origin header.',
+              method: 'WS',
+              path: req.pathAndQuery,
+              ...(personaHandle ? { persona: personaHandle } : {}),
+            },
+            req.secrets,
+          )
           throw new BrokerDenied('Invalid WebSocket Origin header.')
         }
         cleanHeaders.origin = effectiveOriginHeader
@@ -541,9 +617,27 @@ export abstract class BrokerWsBase extends BrokerRaceBase {
         wsHeaders = { ...cleanHeaders, ...(resolvedPersonaHeaders ?? {}) }
       },
       'rate-limit-lease': async ctx => {
-        ctx.hop.release = await this.admitWithinBudget(initialOrigin, boundSignal(ctx), deadline, () => this.acquireSlot(initialOrigin,
-          () => resolveGrantMaxRps(grant, tier === 3 ? 3 : defaultMaxRpsPerOrigin), deadline, false, undefined, localLab, wsScopeRunKey,
-          { resolvedIp: chosen?.address, targetClassOverride, storage: grant.storage, admissionBudgetMs: timeoutMs }))
+        ctx.hop.release = await this.admitWithinBudget(
+          initialOrigin,
+          boundSignal(ctx),
+          deadline,
+          () =>
+            this.acquireSlot(
+              initialOrigin,
+              () => resolveGrantMaxRps(grant, tier === 3 ? 3 : defaultMaxRpsPerOrigin),
+              deadline,
+              false,
+              undefined,
+              localLab,
+              wsScopeRunKey,
+              {
+                resolvedIp: chosen?.address,
+                targetClassOverride,
+                storage: grant.storage,
+                admissionBudgetMs: timeoutMs,
+              },
+            ),
+        )
         deadline = AbortSignal.any([boundSignal(ctx), AbortSignal.timeout(timeoutMs + 2_000)]) // wire clock starts after admission
         const sessionMode = Boolean(req.turns?.length) && this.options.wsSessionEnabled === true
         ctx.hop.method = 'WS'
@@ -577,10 +671,12 @@ export abstract class BrokerWsBase extends BrokerRaceBase {
         }
       },
       'redaction-projection': ctx => {
-        const safeFrames: BrokerWebsocketFrame[] = raw.frames.slice(0, maxFrames * 2).map(frame => ({
-          ...frame,
-          data: redact(frame.data, secrets).slice(0, 8192),
-        }))
+        const safeFrames: BrokerWebsocketFrame[] = raw.frames
+          .slice(0, maxFrames * 2)
+          .map(frame => ({
+            ...frame,
+            data: redact(frame.data, secrets).slice(0, 8192),
+          }))
         const sentFrames = safeFrames.filter(f => f.direction === 'sent').length
         const receivedFrames = safeFrames.filter(f => f.direction === 'received').length
         const totalBytes = safeFrames.reduce((sum, f) => sum + f.bytes, 0)

@@ -90,7 +90,12 @@ export interface SessionJar {
  * that value. Two personas therefore can never observe each other's Set-Cookie rotations even when
  * a caller passes the same `session` label for both.
  */
-function sessionJarKey(assignmentKey: string, role: string, persona: string | undefined, session: string | undefined): string {
+function sessionJarKey(
+  assignmentKey: string,
+  role: string,
+  persona: string | undefined,
+  session: string | undefined,
+): string {
   return `${assignmentKey}\0${role}\0${persona ? `p:${persona}` : 'p:'}\0${session ? `s:${session}` : 's:'}`
 }
 
@@ -384,7 +389,9 @@ export abstract class BrokerJarBase extends BrokerRecordingBase {
         originHost = ''
       }
       for (const [ck, c] of [...jar.cookies.entries()]) {
-        const domainScopedToOrigin = !c.hostOnly && originHost !== '' &&
+        const domainScopedToOrigin =
+          !c.hostOnly &&
+          originHost !== '' &&
           (c.domain === originHost || originHost.endsWith(`.${c.domain}`))
         if (c.origin === origin || domainScopedToOrigin) {
           this.releaseJarSecretSlot(jar, `cookie:${ck}`)
@@ -401,17 +408,15 @@ export abstract class BrokerJarBase extends BrokerRecordingBase {
     }
   }
 
-  protected getOrCreateSessionJar(
-    req: BrokerHttpRequest,
-    grant: Grant,
-  ): SessionJar | undefined {
+  protected getOrCreateSessionJar(req: BrokerHttpRequest, grant: Grant): SessionJar | undefined {
     // Persona scope is per-request: the jar key carries the persona, so a Set-Cookie rotation is
     // scoped strictly back to the persona that received it.
     const resolved = resolveJarKey(req, grant)
     const { runId, assignmentId, role, persona, assignmentKey, jarKey } = resolved
     // A jar exists only for requests that carry or need session state. Creating one eagerly for
     // every persona read would evict the CSRF/setup jars the probe families rely on.
-    if (req.session === undefined && (persona === undefined || req.csrfBind === undefined)) return undefined
+    if (req.session === undefined && (persona === undefined || req.csrfBind === undefined))
+      return undefined
     const latestForRun = this.latestScopeRevisionByRun.get(runId) ?? 0
     const effectiveRevision = Math.max(latestForRun, req.scopeRevision ?? grant.scopeRevision ?? 0)
 
@@ -425,7 +430,9 @@ export abstract class BrokerJarBase extends BrokerRecordingBase {
     }
 
     const maxJars = Math.max(1, Math.min(this.options.maxJarsPerAssignment ?? 12, 12))
-    const assignmentJars = [...this.sessionJars.values()].filter(j => j.assignmentKey === assignmentKey)
+    const assignmentJars = [...this.sessionJars.values()].filter(
+      j => j.assignmentKey === assignmentKey,
+    )
     if (assignmentJars.length >= maxJars) {
       assignmentJars.sort((a, b) => a.lastUsedAt - b.lastUsedAt)
       const toEvict = assignmentJars.length - maxJars + 1
@@ -479,11 +486,20 @@ export abstract class BrokerJarBase extends BrokerRecordingBase {
    * differs) BEFORE storing it, so a redaction-cap overflow fails closed and never leaves an unredacted jar token.
    */
   protected writeJarCsrfToken(
-    jar: SessionJar, mapKey: string, token: Omit<StoredCsrfToken, 'updatedAt' | 'generation'>,
-    bindOpts: { storage?: SecondOrderStore; wasMutating: boolean; retiredSecrets: NamedSecret[]; transientSecrets: NamedSecret[] }, rawValue = token.value,
+    jar: SessionJar,
+    mapKey: string,
+    token: Omit<StoredCsrfToken, 'updatedAt' | 'generation'>,
+    bindOpts: {
+      storage?: SecondOrderStore
+      wasMutating: boolean
+      retiredSecrets: NamedSecret[]
+      transientSecrets: NamedSecret[]
+    },
+    rawValue = token.value,
   ): StoredCsrfToken | null {
     const maxTokens = Math.max(1, Math.min(this.options.maxCookiesPerJar ?? 32, 64))
-    if (!jar.csrfTokens.delete(mapKey)) { // re-inserting an existing key refreshes its LRU slot; otherwise evict oldest
+    if (!jar.csrfTokens.delete(mapKey)) {
+      // re-inserting an existing key refreshes its LRU slot; otherwise evict oldest
       for (const oldest of jar.csrfTokens.keys()) {
         if (jar.csrfTokens.size < maxTokens) break
         this.releaseJarSecretSlot(jar, `csrf:${oldest}`, bindOpts.retiredSecrets)
@@ -494,10 +510,15 @@ export abstract class BrokerJarBase extends BrokerRecordingBase {
     const label = `csrf:${jar.session}:${token.detectedName ?? 'token'}`
     const bound = this.bindJarSecretSlot(jar, `csrf:${mapKey}`, label, token.value, bindOpts)
     let rawBound = true
-    if (rawValue === token.value) this.releaseJarSecretSlot(jar, `csrf_raw:${mapKey}`, bindOpts.retiredSecrets)
+    if (rawValue === token.value)
+      this.releaseJarSecretSlot(jar, `csrf_raw:${mapKey}`, bindOpts.retiredSecrets)
     else rawBound = this.bindJarSecretSlot(jar, `csrf_raw:${mapKey}`, label, rawValue, bindOpts)
     if (!bound || !rawBound) return null
-    const stored: StoredCsrfToken = { ...token, updatedAt: Date.now(), generation: ++this.csrfGeneration }
+    const stored: StoredCsrfToken = {
+      ...token,
+      updatedAt: Date.now(),
+      generation: ++this.csrfGeneration,
+    }
     jar.csrfTokens.set(mapKey, stored)
     return stored
   }
@@ -561,7 +582,9 @@ export abstract class BrokerJarBase extends BrokerRecordingBase {
     if (!jar) return
     jar.vaultRefreshedAt = Date.now()
     if (!refreshedHeaders) return
-    const cookieHeader = Object.entries(refreshedHeaders).find(([k]) => k.toLowerCase() === 'cookie')?.[1]
+    const cookieHeader = Object.entries(refreshedHeaders).find(
+      ([k]) => k.toLowerCase() === 'cookie',
+    )?.[1]
     if (!cookieHeader) return
     const refreshedNames = new Set(parseCookieHeaderPairs(cookieHeader).keys())
     for (const [key, entry] of [...jar.cookies.entries()]) {
@@ -601,7 +624,11 @@ export abstract class BrokerJarBase extends BrokerRecordingBase {
     let reminted = false
     if (this.reauthHandler) {
       const reauthRunId = input.runId ?? input.grant?.scopePolicy?.runId ?? undefined
-      const refreshed = await this.reauthHandler(input.personaHandle, reauthRunId, input.origin).catch(() => false)
+      const refreshed = await this.reauthHandler(
+        input.personaHandle,
+        reauthRunId,
+        input.origin,
+      ).catch(() => false)
       reminted = refreshed !== false
     }
     return { invalidatedJars, reminted }

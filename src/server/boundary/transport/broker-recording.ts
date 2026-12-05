@@ -11,8 +11,16 @@ import { IsolatedSessionCache } from '../../broker-session-isolation.ts'
 import { type NamedSecret, redact } from '../../redact.ts'
 import { resolveRunSafetyBudgets } from '../../run-safety-budgets.ts'
 import type { AggregateBucketKind, TargetClass } from '../../target-load-policy.ts'
-import { type AdmissionDecision, defaultRequestAdmissionEngine, RequestAdmissionEngine } from './request-admission.ts'
-import { type GlobalKillSwitch, globalKillSwitch, KillSwitchTrippedError } from '../../kill-switch.ts'
+import {
+  type AdmissionDecision,
+  defaultRequestAdmissionEngine,
+  RequestAdmissionEngine,
+} from './request-admission.ts'
+import {
+  type GlobalKillSwitch,
+  globalKillSwitch,
+  KillSwitchTrippedError,
+} from '../../kill-switch.ts'
 import { createHttpTransport, resolveTransportConfig, type TransportConfig } from './transport.ts'
 import { createTransportRegistry } from './pipeline.ts'
 import type { TransportRegistry } from './spi.ts'
@@ -22,9 +30,16 @@ import { createWsTransport } from './transports/ws.ts'
 import { notePersonaCookieJar, type PersonaCookieLedger } from '../identity/cookie-ablation.ts'
 import type { SessionJar } from './broker-jar.ts'
 import {
-  type AggregateRateBucket, type BrokerAuditMeta, type BrokerHttpRequest, type BrokerLoadEvent,
-  DEFAULT_MAX_REDACTED_SECRETS_PER_RUN, HARD_MAX_REDACTED_SECRETS_PER_RUN, normalizeRunKey, type OriginHealth,
-  RedactionCapacityError, type RouteHealth,
+  type AggregateRateBucket,
+  type BrokerAuditMeta,
+  type BrokerHttpRequest,
+  type BrokerLoadEvent,
+  DEFAULT_MAX_REDACTED_SECRETS_PER_RUN,
+  HARD_MAX_REDACTED_SECRETS_PER_RUN,
+  normalizeRunKey,
+  type OriginHealth,
+  RedactionCapacityError,
+  type RouteHealth,
 } from './broker-types.ts'
 import type { WebsocketTransport } from './broker-ws.ts'
 import type { BrokerOptions, Grant, RequestBroker, Transport } from './broker.ts'
@@ -55,23 +70,35 @@ export abstract class BrokerRecordingBase {
 
   protected readonly options: BrokerOptions
   protected readonly origins = new Map<string, OriginHealth>()
-  protected readonly aggregateBuckets: Record<AggregateBucketKind, Map<string, AggregateRateBucket>> = {
+  protected readonly aggregateBuckets: Record<
+    AggregateBucketKind,
+    Map<string, AggregateRateBucket>
+  > = {
     apex: new Map(),
     ip: new Map(),
   }
-  protected readonly activeAggregateKeysByRun = new Map<string, Map<AggregateBucketKind, Set<string>>>()
+  protected readonly activeAggregateKeysByRun = new Map<
+    string,
+    Map<AggregateBucketKind, Set<string>>
+  >()
   protected readonly lastAggregateWaitEventAt = new Map<string, number>()
   protected readonly routeCircuits = new Map<string, RouteHealth>()
   protected readonly sessionJars = new Map<string, SessionJar>()
   /** Per-run persona-scope mismatch diagnostics (cleared cleanly on `disposeRun`). */
-  private readonly personaScopeMismatchesByRun = new Map<string, Array<{ origin: string; expected: string; observed: string; source: string }>>()
+  private readonly personaScopeMismatchesByRun = new Map<
+    string,
+    Array<{ origin: string; expected: string; observed: string; source: string }>
+  >()
   private readonly personaScopeMismatchKeysByRun = new Map<string, Set<string>>()
   /** Per-run behavioral identity-cookie ledger (origin → persona → value digests; first presenter owns a session). */
   protected readonly personaSessionOwnersByRun = new Map<string, PersonaCookieLedger>()
   /** Per-run fail-closed redaction registries (never evict live-run secrets; cleared on `disposeRun`). */
   private readonly redactedSecretsByRun = new Map<string, Map<string, NamedSecret>>()
   /** Per-run lifecycle reference counts (`jarRefs` + `pinned`) for registered redaction secrets. */
-  protected readonly redactedSecretRefsByRun = new Map<string, Map<string, { jarRefs: number; pinned: boolean }>>()
+  protected readonly redactedSecretRefsByRun = new Map<
+    string,
+    Map<string, { jarRefs: number; pinned: boolean }>
+  >()
   /** Per-run one-shot high-watermark (>=80%) capacity warning tracker. */
   private readonly redactionCapacityWarnedByRun = new Set<string>()
   /** Per-run flag set if a post-send mutating response overflowed capacity; forces pre-send fail-closed until headroom returns. */
@@ -80,7 +107,10 @@ export abstract class BrokerRecordingBase {
   private readonly resolvedMaxRedactedSecretsPerRun: number
   protected readonly seenGcbTokens = new Map<string, { probeClass: string; verifyUsed: boolean }>()
   /** Q4: Run-scoped SHA-256 digests of signed/opaque tokens observed in non-privileged in-scope responses (never raw tokens). */
-  protected readonly ephemeralTokenDigestsByRun = new Map<string, Map<string, { origin: string; observedAt: number }>>()
+  protected readonly ephemeralTokenDigestsByRun = new Map<
+    string,
+    Map<string, { origin: string; observedAt: number }>
+  >()
   protected readonly transportConfig: TransportConfig
   protected readonly httpTransport: Transport
   /** Section 3.2 protocol transports (`h1` / `h2` / `ws`) the exchange pipeline dispatches `wire` to. */
@@ -112,7 +142,8 @@ export abstract class BrokerRecordingBase {
       ),
     )
     this.transportConfig = resolveTransportConfig(defaults.env, options.transportConfig)
-    this.httpTransport = options.transport ?? createHttpTransport(this.transportConfig, defaults.defaultTransport)
+    this.httpTransport =
+      options.transport ?? createHttpTransport(this.transportConfig, defaults.defaultTransport)
     this.transports = createTransportRegistry([
       createH1Transport({ wire: this.httpTransport }),
       createH2Transport({
@@ -216,7 +247,9 @@ export abstract class BrokerRecordingBase {
    * exchange cannot have been served the declared persona's scope; it is flagged so no proof can
    * cite it.
    */
-  getPersonaScopeMismatches(runId?: string): Array<{ origin: string; expected: string; observed: string; source: string }> {
+  getPersonaScopeMismatches(
+    runId?: string,
+  ): Array<{ origin: string; expected: string; observed: string; source: string }> {
     if (runId !== undefined) {
       return [...(this.personaScopeMismatchesByRun.get(normalizeRunKey(runId)) ?? [])]
     }
@@ -239,7 +272,7 @@ export abstract class BrokerRecordingBase {
   }): boolean {
     const runKey = normalizeRunKey(input.runId)
     let ledger = this.personaSessionOwnersByRun.get(runKey)
-    if (!ledger) this.personaSessionOwnersByRun.set(runKey, ledger = new Map())
+    if (!ledger) this.personaSessionOwnersByRun.set(runKey, (ledger = new Map()))
     const shares = notePersonaCookieJar(ledger, input)
     for (const share of shares) {
       this.notePersonaScopeMismatch({
@@ -292,9 +325,16 @@ export abstract class BrokerRecordingBase {
         input.runId && input.runId !== 'default' ? input.runId : null,
         'broker.persona_scope_mismatch',
         `Persona "${input.expected}" presented session state belonging to "${input.observed}"; the exchange is evidence-invalid.`,
-        { origin: input.origin, expected: input.expected, observed: input.observed, source: input.source },
+        {
+          origin: input.origin,
+          expected: input.expected,
+          observed: input.observed,
+          source: input.source,
+        },
       )
-    } catch { /* telemetry is best-effort; the exchange is already flagged */ }
+    } catch {
+      /* telemetry is best-effort; the exchange is already flagged */
+    }
   }
 
   private maxRedactedSecretsPerRun(): number {
@@ -333,7 +373,9 @@ export abstract class BrokerRecordingBase {
           label,
         },
       )
-    } catch { /* telemetry is best-effort */ }
+    } catch {
+      /* telemetry is best-effort */
+    }
   }
 
   private emitRedactionCapacityExceeded(
@@ -359,7 +401,9 @@ export abstract class BrokerRecordingBase {
           degradation: 'redaction_fail_closed',
         },
       )
-    } catch { /* telemetry is best-effort; fail-closed error still throws */ }
+    } catch {
+      /* telemetry is best-effort; fail-closed error still throws */
+    }
   }
 
   /**
@@ -464,7 +508,11 @@ export abstract class BrokerRecordingBase {
     }
   }
 
-  protected releaseJarSecretSlot(jar: SessionJar, slotId: string, retiredSecrets?: NamedSecret[]): void {
+  protected releaseJarSecretSlot(
+    jar: SessionJar,
+    slotId: string,
+    retiredSecrets?: NamedSecret[],
+  ): void {
     const prev = jar.secretSlots.get(slotId)
     if (prev === undefined) return
     jar.secretSlots.delete(slotId)
@@ -522,7 +570,8 @@ export abstract class BrokerRecordingBase {
     }
 
     const prevRef = prev !== undefined ? existingRunRefs?.get(prev) : undefined
-    const prevWillFree = prev !== undefined && Boolean(prevRef && prevRef.jarRefs <= 1 && !prevRef.pinned)
+    const prevWillFree =
+      prev !== undefined && Boolean(prevRef && prevRef.jarRefs <= 1 && !prevRef.pinned)
     const currentSize = existingRunSecrets?.size ?? 0
     const projectedSize = currentSize - (prevWillFree ? 1 : 0)
 
@@ -530,7 +579,14 @@ export abstract class BrokerRecordingBase {
       if (opts.wasMutating) {
         opts.transientSecrets.push({ placeholder: `[redacted:${label}]`, value })
         this.redactionCapacitySaturatedByRun.add(runKey)
-        this.emitRedactionCapacityExceeded(runKey, currentSize, cap, label, 'post_send_mutating_saturated', opts.storage)
+        this.emitRedactionCapacityExceeded(
+          runKey,
+          currentSize,
+          cap,
+          label,
+          'post_send_mutating_saturated',
+          opts.storage,
+        )
         return false
       }
       this.emitRedactionCapacityExceeded(runKey, currentSize, cap, label, 'post_send', opts.storage)
@@ -619,7 +675,9 @@ export abstract class BrokerRecordingBase {
     return state
   }
 
-  protected resolveTargetClassOverride(grant?: Pick<Grant, 'targetClassOverride'>): TargetClass | undefined {
+  protected resolveTargetClassOverride(
+    grant?: Pick<Grant, 'targetClassOverride'>,
+  ): TargetClass | undefined {
     return grant?.targetClassOverride ?? this.options.targetClassOverride
   }
 
@@ -633,7 +691,9 @@ export abstract class BrokerRecordingBase {
     }
     try {
       this.options.onLoadEvent?.(fullEvent)
-    } catch { /* telemetry callback is best-effort */ }
+    } catch {
+      /* telemetry callback is best-effort */
+    }
     try {
       const store = storage ?? this.options.storage
       const detail: Record<string, unknown> = {
@@ -641,18 +701,28 @@ export abstract class BrokerRecordingBase {
         targetClass: fullEvent.targetClass,
         ...(fullEvent.status !== undefined ? { status: fullEvent.status } : {}),
         ...(fullEvent.statusClass !== undefined ? { statusClass: fullEvent.statusClass } : {}),
-        ...(fullEvent.retryAfterSec !== undefined ? { retryAfterSec: fullEvent.retryAfterSec } : {}),
+        ...(fullEvent.retryAfterSec !== undefined
+          ? { retryAfterSec: fullEvent.retryAfterSec }
+          : {}),
         ...(fullEvent.adaptiveRps !== undefined ? { adaptiveRps: fullEvent.adaptiveRps } : {}),
-        ...(fullEvent.configuredRps !== undefined ? { configuredRps: fullEvent.configuredRps } : {}),
-        ...(fullEvent.consecutiveOpens !== undefined ? { consecutiveOpens: fullEvent.consecutiveOpens } : {}),
+        ...(fullEvent.configuredRps !== undefined
+          ? { configuredRps: fullEvent.configuredRps }
+          : {}),
+        ...(fullEvent.consecutiveOpens !== undefined
+          ? { consecutiveOpens: fullEvent.consecutiveOpens }
+          : {}),
         ...(fullEvent.backoffMs !== undefined ? { backoffMs: fullEvent.backoffMs } : {}),
-        ...(fullEvent.routeTemplate !== undefined ? { routeTemplate: fullEvent.routeTemplate } : {}),
+        ...(fullEvent.routeTemplate !== undefined
+          ? { routeTemplate: fullEvent.routeTemplate }
+          : {}),
         ...(fullEvent.bucketKind !== undefined ? { bucketKind: fullEvent.bucketKind } : {}),
         ...(fullEvent.bucketKey !== undefined ? { bucketKey: fullEvent.bucketKey } : {}),
         ...(fullEvent.waitMs !== undefined ? { waitMs: fullEvent.waitMs } : {}),
       }
       store?.event?.(fullEvent.runId, fullEvent.kind, fullEvent.reason, detail)
-    } catch { /* telemetry persistence is best-effort */ }
+    } catch {
+      /* telemetry persistence is best-effort */
+    }
   }
 
   protected auditDenied(
@@ -671,7 +741,9 @@ export abstract class BrokerRecordingBase {
     ]
     const scrub = (value: string | undefined, maxLen: number): string | undefined => {
       if (typeof value !== 'string') return undefined
-      const cleaned = redact(value, effectiveSecrets).replace(/[\r\n\0]+/g, ' ').trim()
+      const cleaned = redact(value, effectiveSecrets)
+        .replace(/[\r\n\0]+/g, ' ')
+        .trim()
       if (!cleaned) return undefined
       return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen)}…` : cleaned
     }

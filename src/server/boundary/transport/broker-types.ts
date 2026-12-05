@@ -9,11 +9,22 @@ import type { IncomingHttpHeaders } from 'node:http'
 import type { HttpMethod, PreparedObservation } from '../../../domain.ts'
 import type { CsrfBind } from '../../../replay-spec.ts'
 import {
-  isSafeMetadataPath, type NamedSecret, scanSecretHeaders, scanSecrets, type SecretMatch, sha256Prefix,
+  isSafeMetadataPath,
+  type NamedSecret,
+  scanSecretHeaders,
+  scanSecrets,
+  type SecretMatch,
+  sha256Prefix,
 } from '../../redact.ts'
-import { RUN_SAFETY_BUDGET_DEFAULTS, RUN_SAFETY_BUDGET_HARD_CEILINGS } from '../../run-safety-budgets.ts'
 import {
-  type AggregateBucketKind, TARGET_LOAD_POLICY_DEFAULTS, type TargetClass, type TargetLoadStatusClass,
+  RUN_SAFETY_BUDGET_DEFAULTS,
+  RUN_SAFETY_BUDGET_HARD_CEILINGS,
+} from '../../run-safety-budgets.ts'
+import {
+  type AggregateBucketKind,
+  TARGET_LOAD_POLICY_DEFAULTS,
+  type TargetClass,
+  type TargetLoadStatusClass,
 } from '../../target-load-policy.ts'
 import type { ScopeHook } from '../../core/scope/policy.ts'
 import type { AdmissionDecision, BrokerAuthMutation } from './request-admission.ts'
@@ -107,7 +118,9 @@ export interface WireCredentialProvenance {
   /** Primary auth source summary for the final hop. */
   source: WireCredentialSource
   /** Distinct contributing credential sources on the wire. */
-  sources: Array<'persona_vault' | 'session_jar' | 'caller_self_minted' | 'ephemeral_observed' | 'csrf_bind'>
+  sources: Array<
+    'persona_vault' | 'session_jar' | 'caller_self_minted' | 'ephemeral_observed' | 'csrf_bind'
+  >
   /** Declared persona handle if persona credentials were transmitted on the final hop. */
   personaHandle: string | null
   /** Session jar label attached to this exchange, if any. */
@@ -170,10 +183,14 @@ export interface BrokerExchangeResult {
 }
 
 const SAFE_SECRET_KEY_RE = /^[a-zA-Z0-9_.\-$]{1,64}$/
-const SIGNING_KV_KEY_RE = /(?:(?:webhook|hmac|sign(?:ing)?|mac)[_-]?(?:salt|secret|key)|private[_-]?key|delegation[_-]?key)/i
-const NON_SECRET_KEY_SUFFIX_RE = /(?:public|url|uri|id|alg(?:orithm)?|len(?:gth)?|count|mode|type|header|name|format|status|enabled)$/i
-const SECRET_HEADER_NAME_RE = /^(?:x-[a-z0-9-]*(?:delegation|signing|hmac|webhook|secret|api|service|internal)[a-z0-9-]*(?:key|secret|salt|token)|x-(?:api|delegation|signing)-key)$/i
-const TEXT_KV_SECRET_RE = /(?:"([a-zA-Z0-9_.\-$]{1,64})"|'([a-zA-Z0-9_.\-$]{1,64})'|(?<![a-zA-Z0-9_.\-$])([a-zA-Z0-9_.\-$]{1,64}))\s*[:=]\s*(?:"([^"\\]{6,4096})"|'([^']{6,4096})'|([^\s&,;}"']{6,4096}))/g
+const SIGNING_KV_KEY_RE =
+  /(?:(?:webhook|hmac|sign(?:ing)?|mac)[_-]?(?:salt|secret|key)|private[_-]?key|delegation[_-]?key)/i
+const NON_SECRET_KEY_SUFFIX_RE =
+  /(?:public|url|uri|id|alg(?:orithm)?|len(?:gth)?|count|mode|type|header|name|format|status|enabled)$/i
+const SECRET_HEADER_NAME_RE =
+  /^(?:x-[a-z0-9-]*(?:delegation|signing|hmac|webhook|secret|api|service|internal)[a-z0-9-]*(?:key|secret|salt|token)|x-(?:api|delegation|signing)-key)$/i
+const TEXT_KV_SECRET_RE =
+  /(?:"([a-zA-Z0-9_.\-$]{1,64})"|'([a-zA-Z0-9_.\-$]{1,64})'|(?<![a-zA-Z0-9_.\-$])([a-zA-Z0-9_.\-$]{1,64}))\s*[:=]\s*(?:"([^"\\]{6,4096})"|'([^']{6,4096})'|([^\s&,;}"']{6,4096}))/g
 
 function sanitizeSecretKey(rawKey: string, secrets: readonly NamedSecret[]): string | null {
   const key = rawKey.trim()
@@ -191,13 +208,16 @@ export function collectExchangeSecretMatches(
 ): SecretMatch[] {
   const bodyMatches = scanSecrets(rawBody, { secrets })
   const headerMatches = scanSecretHeaders(rawResponseHeaders, { secrets })
-  const needsAttr = new Set(bodyMatches.filter(m => !m.fieldPath || m.fieldPath === 'body').map(m => m.sha256Prefix))
+  const needsAttr = new Set(
+    bodyMatches.filter(m => !m.fieldPath || m.fieldPath === 'body').map(m => m.sha256Prefix),
+  )
   const seenBodyFp = new Set(bodyMatches.map(m => m.sha256Prefix))
   const fpToPath = new Map<string, string>()
   const extraBody: SecretMatch[] = []
   const bounded = rawBody.length > 262_144 ? rawBody.slice(0, 262_144) : rawBody
   const trimmed = bounded.trim()
-  const isLiteralVal = (v: string) => v === '[redacted]' || /^(?:true|false|null|undefined)$/i.test(v)
+  const isLiteralVal = (v: string) =>
+    v === '[redacted]' || /^(?:true|false|null|undefined)$/i.test(v)
   let parsedJson = false
   if (trimmed.length >= 2 && (trimmed[0] === '{' || trimmed[0] === '[')) {
     try {
@@ -209,17 +229,25 @@ export function collectExchangeSecretMatches(
         nodes += 1
         if (typeof val === 'string') {
           if (val.length < 6 || !leafKey) return
-          const isSigning = SIGNING_KV_KEY_RE.test(leafKey) && !NON_SECRET_KEY_SUFFIX_RE.test(leafKey) && !isLiteralVal(val)
+          const isSigning =
+            SIGNING_KV_KEY_RE.test(leafKey) &&
+            !NON_SECRET_KEY_SUFFIX_RE.test(leafKey) &&
+            !isLiteralVal(val)
           if (!needsAttr.size && !isSigning) return
           const fp = sha256Prefix(val)
           if (!isSafeMetadataPath(path, secrets)) return
           if (needsAttr.has(fp) && !fpToPath.has(fp)) fpToPath.set(fp, path)
           if (isSigning && !seenBodyFp.has(fp) && extraBody.length < 32) {
-            seenBodyFp.add(fp); extraBody.push({ kind: 'key_value', sha256Prefix: fp, fieldPath: path, count: 1 })
+            seenBodyFp.add(fp)
+            extraBody.push({ kind: 'key_value', sha256Prefix: fp, fieldPath: path, count: 1 })
           }
           return
         }
-        if (Array.isArray(val)) { for (let i = 0; i < val.length && nodes < 4_000; i += 1) walk(val[i], path, leafKey, depth + 1); return }
+        if (Array.isArray(val)) {
+          for (let i = 0; i < val.length && nodes < 4_000; i += 1)
+            walk(val[i], path, leafKey, depth + 1)
+          return
+        }
         if (val && typeof val === 'object') {
           for (const [k, child] of Object.entries(val as Record<string, unknown>)) {
             const safeSeg = sanitizeSecretKey(k, secrets)
@@ -229,7 +257,9 @@ export function collectExchangeSecretMatches(
         }
       }
       walk(root, 'body', '', 0)
-    } catch { /* fall through to text key-value attribution */ }
+    } catch {
+      /* fall through to text key-value attribution */
+    }
   }
   if (needsAttr.size > fpToPath.size || !parsedJson) {
     for (const m of bounded.matchAll(TEXT_KV_SECRET_RE)) {
@@ -239,17 +269,28 @@ export function collectExchangeSecretMatches(
       const fp = sha256Prefix(rawVal)
       const fieldPath = `body.${safeKey}`
       if (needsAttr.has(fp) && !fpToPath.has(fp)) fpToPath.set(fp, fieldPath)
-      else if (!parsedJson && !seenBodyFp.has(fp) && extraBody.length < 32
-        && (SIGNING_KV_KEY_RE.test(safeKey) || SECRET_HEADER_NAME_RE.test(safeKey.toLowerCase()))
-        && !NON_SECRET_KEY_SUFFIX_RE.test(safeKey) && !isLiteralVal(rawVal)) {
-        seenBodyFp.add(fp); extraBody.push({ kind: 'key_value', sha256Prefix: fp, fieldPath, count: 1 })
+      else if (
+        !parsedJson &&
+        !seenBodyFp.has(fp) &&
+        extraBody.length < 32 &&
+        (SIGNING_KV_KEY_RE.test(safeKey) || SECRET_HEADER_NAME_RE.test(safeKey.toLowerCase())) &&
+        !NON_SECRET_KEY_SUFFIX_RE.test(safeKey) &&
+        !isLiteralVal(rawVal)
+      ) {
+        seenBodyFp.add(fp)
+        extraBody.push({ kind: 'key_value', sha256Prefix: fp, fieldPath, count: 1 })
       }
     }
   }
-  const enrichedBody = bodyMatches.map(m => (!m.fieldPath || m.fieldPath === 'body') && fpToPath.has(m.sha256Prefix)
-    ? { ...m, fieldPath: fpToPath.get(m.sha256Prefix)! } : m)
+  const enrichedBody = bodyMatches.map(m =>
+    (!m.fieldPath || m.fieldPath === 'body') && fpToPath.has(m.sha256Prefix)
+      ? { ...m, fieldPath: fpToPath.get(m.sha256Prefix)! }
+      : m,
+  )
   const seenHdrFp = new Set(headerMatches.map(m => m.sha256Prefix))
-  const seenHdrNames = new Set(headerMatches.map(m => (m.fieldPath ?? '').replace(/^headers?\./i, '').toLowerCase()))
+  const seenHdrNames = new Set(
+    headerMatches.map(m => (m.fieldPath ?? '').replace(/^headers?\./i, '').toLowerCase()),
+  )
   const extraHeaders: SecretMatch[] = []
   for (const [name, rawVal] of Object.entries(rawResponseHeaders)) {
     if (rawVal === undefined || extraHeaders.length >= 16) continue
@@ -260,8 +301,14 @@ export function collectExchangeSecretMatches(
     if (val.length < 6 || isLiteralVal(val)) continue
     const fp = sha256Prefix(val)
     if (seenHdrFp.has(fp)) continue
-    seenHdrFp.add(fp); seenHdrNames.add(safeHdr)
-    extraHeaders.push({ kind: 'key_value', sha256Prefix: fp, fieldPath: `header.${safeHdr}`, count: 1 })
+    seenHdrFp.add(fp)
+    seenHdrNames.add(safeHdr)
+    extraHeaders.push({
+      kind: 'key_value',
+      sha256Prefix: fp,
+      fieldPath: `header.${safeHdr}`,
+      count: 1,
+    })
   }
   return [...enrichedBody, ...extraBody, ...headerMatches, ...extraHeaders]
 }
@@ -317,8 +364,10 @@ export const maxRedirects = 8
 export const defaultMaxBodyBytes = 1024 * 1024
 export const hardMaxBodyBytes = 2 * 1024 * 1024
 
-export const DEFAULT_MAX_REDACTED_SECRETS_PER_RUN = RUN_SAFETY_BUDGET_DEFAULTS.maxRedactedSecretsPerRun
-export const HARD_MAX_REDACTED_SECRETS_PER_RUN = RUN_SAFETY_BUDGET_HARD_CEILINGS.maxRedactedSecretsPerRun
+export const DEFAULT_MAX_REDACTED_SECRETS_PER_RUN =
+  RUN_SAFETY_BUDGET_DEFAULTS.maxRedactedSecretsPerRun
+export const HARD_MAX_REDACTED_SECRETS_PER_RUN =
+  RUN_SAFETY_BUDGET_HARD_CEILINGS.maxRedactedSecretsPerRun
 
 export function normalizeRunKey(runId?: string | null): string {
   const trimmed = typeof runId === 'string' ? runId.trim() : ''
@@ -333,10 +382,18 @@ export class BrokerDenied extends Error {
 }
 
 /** Admission decision narrowed to an allowed request (normalized origin + parsed URL present). */
-export type AllowedAdmissionDecision = AdmissionDecision & { outcome: 'allow'; normalizedOrigin: string; parsedUrl: URL }
+export type AllowedAdmissionDecision = AdmissionDecision & {
+  outcome: 'allow'
+  normalizedOrigin: string
+  parsedUrl: URL
+}
 /** fx-5: grant-scope seam success — the run key plus a newer scope revision to advance to, if any. */
-export interface GrantScopeCheck { readonly scopeRunId: string; readonly advanceToRevision?: number }
-export const toBrokerDenied = (rejection: BrokerRejection): BrokerDenied => new BrokerDenied(rejection.message)
+export interface GrantScopeCheck {
+  readonly scopeRunId: string
+  readonly advanceToRevision?: number
+}
+export const toBrokerDenied = (rejection: BrokerRejection): BrokerDenied =>
+  new BrokerDenied(rejection.message)
 
 /** `scope: 'route'` = only that (origin, method, route[, Server Action]) is cooling down; siblings stay reachable. */
 export class BrokerCircuitOpen extends Error {
@@ -344,7 +401,12 @@ export class BrokerCircuitOpen extends Error {
   readonly reason: string
   readonly scope: 'origin' | 'route'
   readonly routeTemplate?: string
-  constructor(origin: string, reason: string, scope: 'origin' | 'route' = 'origin', routeTemplate?: string) {
+  constructor(
+    origin: string,
+    reason: string,
+    scope: 'origin' | 'route' = 'origin',
+    routeTemplate?: string,
+  ) {
     super(`Defensive circuit breaker opened for ${origin}: ${reason}`)
     this.name = 'BrokerCircuitOpen'
     this.origin = origin
@@ -365,17 +427,33 @@ export class BrokerThrottled extends BrokerCircuitOpen {
 }
 
 /** Route-breaker scope: a bare string is a GET template; objects add the method and Next.js Server Action selector. */
-export type RouteScope = string | { readonly template: string; readonly method: string; readonly selector?: string | null }
-export const routeScopeTemplate = (r: RouteScope): string => typeof r === 'string' ? r : r.template
+export type RouteScope =
+  | string
+  | { readonly template: string; readonly method: string; readonly selector?: string | null }
+export const routeScopeTemplate = (r: RouteScope): string =>
+  typeof r === 'string' ? r : r.template
 /** `(origin, template, method[, selector])` key so `POST /` Server Actions never trip `GET /` or each other (HEAD shares GET). */
 export function routeCircuitKey(origin: string, r: RouteScope): string {
-  const m = typeof r === 'string' ? 'GET' : r.method.toUpperCase(), sel = typeof r === 'string' ? '' : (r.selector ?? '').slice(0, 96)
+  const m = typeof r === 'string' ? 'GET' : r.method.toUpperCase(),
+    sel = typeof r === 'string' ? '' : (r.selector ?? '').slice(0, 96)
   return `${origin}\0${routeScopeTemplate(r)}\0${m === 'HEAD' ? 'GET' : m}${sel ? `\0${sel}` : ''}`
 }
-export const routeScopeLabel = (r: RouteScope): string => typeof r === 'string' ? r : `${r.method.toUpperCase()} ${r.template}${r.selector ? ' (server action)' : ''}`
+export const routeScopeLabel = (r: RouteScope): string =>
+  typeof r === 'string'
+    ? r
+    : `${r.method.toUpperCase()} ${r.template}${r.selector ? ' (server action)' : ''}`
 /** Hop route scope from the outbound method + headers (the `Next-Action` selector only on POST). */
-export function routeScopeForHop(method: string, pathname: string, headers: Readonly<Record<string, string | undefined>>): RouteScope {
-  const sel = method.toUpperCase() === 'POST' ? Object.entries(headers).find(([k]) => k.toLowerCase() === 'next-action')?.[1]?.trim() : undefined
+export function routeScopeForHop(
+  method: string,
+  pathname: string,
+  headers: Readonly<Record<string, string | undefined>>,
+): RouteScope {
+  const sel =
+    method.toUpperCase() === 'POST'
+      ? Object.entries(headers)
+          .find(([k]) => k.toLowerCase() === 'next-action')?.[1]
+          ?.trim()
+      : undefined
   return { template: routeTemplateForPath(pathname), method, ...(sel ? { selector: sel } : {}) }
 }
 
@@ -397,7 +475,9 @@ export class RedactionCapacityError extends Error {
   readonly cap: number
   readonly activeCount: number
   constructor(runId: string, cap: number, activeCount: number) {
-    super(`Redaction registry capacity (${cap}) exceeded for run "${runId}" (${activeCount} active secrets); failing closed instead of evicting live secrets.`)
+    super(
+      `Redaction registry capacity (${cap}) exceeded for run "${runId}" (${activeCount} active secrets); failing closed instead of evicting live secrets.`,
+    )
     this.name = 'RedactionCapacityError'
     this.runId = runId
     this.cap = cap
@@ -430,7 +510,10 @@ export function routeTemplateForPath(pathname: string): string {
   return templated.join('/') || '/'
 }
 
-export function parseRetryAfterSeconds(headers: IncomingHttpHeaders | undefined, nowMs: number = Date.now()): number | undefined {
+export function parseRetryAfterSeconds(
+  headers: IncomingHttpHeaders | undefined,
+  nowMs: number = Date.now(),
+): number | undefined {
   const raw = headers?.['retry-after']
   const value = Array.isArray(raw) ? raw[0] : raw
   if (!value) return undefined
@@ -440,11 +523,14 @@ export function parseRetryAfterSeconds(headers: IncomingHttpHeaders | undefined,
   const asNumber = Number(trimmed)
   if (Number.isFinite(asNumber) && asNumber >= 0) return Math.min(asNumber, maxSec)
   const asDate = Date.parse(trimmed)
-  if (Number.isFinite(asDate)) return Math.min(Math.max(0, Math.ceil((asDate - nowMs) / 1000)), maxSec)
+  if (Number.isFinite(asDate))
+    return Math.min(Math.max(0, Math.ceil((asDate - nowMs) / 1000)), maxSec)
   return undefined
 }
 
-export function normalizeHeaders(headers: IncomingHttpHeaders | Record<string, string>): Record<string, string> {
+export function normalizeHeaders(
+  headers: IncomingHttpHeaders | Record<string, string>,
+): Record<string, string> {
   const out: Record<string, string> = {}
   for (const [k, v] of Object.entries(headers)) {
     if (v === undefined) continue
@@ -465,10 +551,33 @@ const WIRE_AUTH_HEADER_NAMES = new Set([
   'x-xsrf-token',
 ])
 
-const WIRE_CRED_FP_KEYS = ['authorization', 'cookie', 'proxy-authorization', 'x-api-key', 'x-auth-token', 'x-session-id', 'x-session-token', 'x-csrf-token', 'x-xsrf-token']
-export const computeWireCredentialFingerprint = (headers: Record<string, string>, persona: string | null, prov: WireCredentialProvenance): string => {
+const WIRE_CRED_FP_KEYS = [
+  'authorization',
+  'cookie',
+  'proxy-authorization',
+  'x-api-key',
+  'x-auth-token',
+  'x-session-id',
+  'x-session-token',
+  'x-csrf-token',
+  'x-xsrf-token',
+]
+export const computeWireCredentialFingerprint = (
+  headers: Record<string, string>,
+  persona: string | null,
+  prov: WireCredentialProvenance,
+): string => {
   const norm = normalizeHeaders(headers)
-  return createHash('sha256').update(JSON.stringify({ persona: persona ?? 'anon', auth: prov.authenticated, sources: prov.sources, headers: WIRE_CRED_FP_KEYS.filter(k => k in norm).map(k => [k, norm[k]]) })).digest('hex')
+  return createHash('sha256')
+    .update(
+      JSON.stringify({
+        persona: persona ?? 'anon',
+        auth: prov.authenticated,
+        sources: prov.sources,
+        headers: WIRE_CRED_FP_KEYS.filter(k => k in norm).map(k => [k, norm[k]]),
+      }),
+    )
+    .digest('hex')
 }
 
 export function buildWireCredentialProvenance(input: {
@@ -519,7 +628,8 @@ export function buildWireCredentialProvenance(input: {
   const hasPersonaVault = vaultHeaders.length > 0 || vaultCookies.length > 0
   const hasSessionJar = jarCookies.length > 0
   const hasCallerAuth = callerAuthHeaders.length > 0
-  const hasEphemeralObserved = hasCallerAuth && input.ephemeralObservedAuth === true && callerAuthSet.has('authorization')
+  const hasEphemeralObserved =
+    hasCallerAuth && input.ephemeralObservedAuth === true && callerAuthSet.has('authorization')
 
   const sources: WireCredentialProvenance['sources'] = []
   if (hasPersonaVault) sources.push('persona_vault')

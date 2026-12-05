@@ -35,13 +35,13 @@ import { boundSignal, httpResponse, requireExchangeResult } from './pipeline.ts'
 import type { BrokerPort, ExchangeCtx, ExchangeHooks, PipelineTrace, Protocol } from './spi.ts'
 import { bodyPreviewLimit } from './wire-helpers.ts'
 import { acquireOriginWirePermit, computeCredentialFingerprint, type OriginBudgetBreakerConfig } from './origin-budget-breaker.ts'
-import { computeTokenWaitMs, refillTokenBucket, resolveGrantMaxRps } from './broker-admission.ts'
-import { crossOriginSensitiveHeaders, encodeMultipartParts, H2_HOP_BY_HOP_HEADERS, stripRedirectHeaders } from './broker-http.ts'
+import { computeTokenWaitMs, refillTokenBucket, resolveGrantMaxRps } from './broker-admission-helpers.ts'
+import { crossOriginSensitiveHeaders, encodeMultipartParts, H2_HOP_BY_HOP_HEADERS, observed, parseSetCookies, stripRedirectHeaders } from './broker-helpers.ts'
 import {
   cookieDomainMatches, cookiePathMatches, jarCookieSupersedesVault, normalizeCookiePath, parseCookieHeaderPairs,
   parseSetCookieHeaderEntries, personaVaultUpdatedAtMs, resolveJarKey, type SessionJar, type StoredCsrfToken,
 } from './broker-jar.ts'
-import { type DnsRecordResolver, observed, parseSetCookies, type TlsInspector } from './broker-race.ts'
+import type { DnsRecordResolver, TlsInspector } from './broker-race.ts'
 import {
   type BrokerAuditMeta, BrokerCircuitOpen, BrokerDenied, type BrokerExchangeResult, type BrokerHttpRequest,
   type BrokerLoadEvent, BrokerThrottled, buildWireCredentialProvenance, collectExchangeSecretMatches,
