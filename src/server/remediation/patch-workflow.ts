@@ -1,49 +1,31 @@
 /**
  * Remediation patch workflow facade: author -> reviewer -> Gate-6 dynamic retest orchestration, plus the
  * multi-hop CompositeProofReceipt DAG patch-retest public surface. The stages live in sibling modules
- * (`patch-workflow-*.ts`: types, git, persist, context, replay-state, generate, hop-targets, validate,
- * composite, composite-hops); this module re-exports their public API
+ * (`patch-workflow-*.ts`: types, git, persist, context, replay-state, generate, review, gate6, hop-targets,
+ * validate, composite, composite-hops); this module re-exports their public API
  * unchanged and binds the stages' `PatchWorkflowHostPort` below. Confirmation-kernel primitives arrive through
  * the verify layer (`verify/inline/exec-verify-patch-retest-kernel.ts`): remediation only type-imports the kernel.
  */
-import { randomUUID } from 'node:crypto'
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readdirSync } from 'node:fs'
 import { join } from 'node:path'
-import type { Finding } from '../../domain.ts'
-import type { DeclarativeReplaySpec, ReplayStep } from '../../replay-spec.ts'
 import type { BrokerHttpRequest, Grant } from '../boundary/transport/broker.ts'
 import type { HostTranscriptEntry } from '../composite-receipt.ts'
-import { applyUnifiedDiffToDirectory } from '../lab-runner.ts'
 import type { ImpactStep } from '../proof-receipt.ts'
-import { redact, type NamedSecret } from '../redact.ts'
-import type { ResolvedModelProfile } from '../runtime/llm/model-settings.ts'
-import type { UsageCallback } from '../runtime/llm/provider.ts'
-import type { WorkerBackend } from '../runtime/sandbox/worker-backend.ts'
 import type { BrokerExchange } from '../storage/store-session.ts'
-import type { Store } from '../store.ts'
-import { invertUnifiedDiff, parseUnifiedDiff } from '../unified-diff.ts'
+import { parseUnifiedDiff } from '../unified-diff.ts'
 import { isSensitiveRepoEntry } from '../verify/inline/exec-verify.ts'
 import { patchRetestKernel } from '../verify/inline/exec-verify-patch-retest-kernel.ts'
-import { retestReplaySpec } from '../verify/replay/replay-verifier.ts'
-import { extractJsonBlock, makeFreshProviderCall } from './patch-workflow-generate.ts'
 import {
-  SKIP_SCAN_DIRS, buildIdentityDiffForDir, buildUnifiedDiffFromSnippet, collectHdrTokens, collectLeafTokens,
-  computeCompositeRetestProofDigest, copyRepoTreeWithoutSymlinks, hasValidCompositeProofDigest, is2xx, isSymlink,
-  normalizeRepoRelPath, readRegularFileNoFollow, restoreWorkspaceSnapshot, safeReadRepoFile, validateRepoPath,
-  workspaceMatchesBackupForPaths,
+  buildSafeBaselineCandidate, inferSpecRouteHint, routePathOnly, synthesizeFromDeclarativeSpec, synthesizeFromRecipe,
+} from './patch-workflow-baseline.ts'
+import {
+  SKIP_SCAN_DIRS, collectHdrTokens, collectLeafTokens, hasValidCompositeProofDigest, is2xx, isSymlink,
+  readRegularFileNoFollow, safeReadRepoFile,
 } from './patch-workflow-git.ts'
-import { persistProposalGate6CompositeArtifact, resolvePersistedCompositeProofForGate6 } from './patch-workflow-persist.ts'
 import {
-  authorOutputSchema, bindPatchWorkflowHostPort, reviewerOutputSchema, type BrokerCompositeReplayContext,
-  type CallerCompatibility, type CompositePatchClosureSummary, type CompositePatchRetestProof, type CompositePatchRetestVerdict,
-  type CoverageInventoryEntry, type DynamicRetestVerdict, type FocusedFileContext, type HttpPreconditionDriftInput,
-  type PatchApplicabilityResult, type PatchAuthorOutput, type PatchCodeLocation, type PatchGateResult, type PatchLabRetestContext,
-  type PatchLlmCall, type PatchProposalResult,
-  type PatchReviewOutput, type PatchStatus, type PatchWorkflowParams, type SynthesizedBaselineCaller,
+  bindPatchWorkflowHostPort, type CompositePatchClosureSummary, type CompositePatchRetestProof, type FocusedFileContext,
+  type Gate6BaselineCallerParams, type HttpPreconditionDriftInput, type SynthesizedBaselineCaller,
 } from './patch-workflow-types.ts'
-import { retestCompositeChainPatch } from './patch-workflow-composite.ts'
-import { verifyPatchApplicability } from './patch-workflow-validate.ts'
 
 export type {
   PatchStatus, CallerCompatibility, DynamicRetestVerdict, PatchCodeLocation, CoverageInventoryEntry, PatchSyntaxCheckResult,
@@ -58,6 +40,8 @@ export {
 } from './patch-workflow-git.ts'
 export { verifyStaticAstPostPatch, verifyPatchApplicability } from './patch-workflow-validate.ts'
 export { retestCompositeChainPatch } from './patch-workflow-composite.ts'
+export { runPatchAuthor, runPatchReviewer } from './patch-workflow-review.ts'
+export { deriveGate6EnvelopeTrust, generateAndReviewPatch } from './patch-workflow-gate6.ts'
 
 const MAX_FULL_FILE_CONTEXT_CHARS = 48_000
 const CONTEXT_HEADER_LINES = 40
@@ -164,75 +148,7 @@ function collectSiblingHints(
   return hits
 }
 
-export async function runPatchAuthor(params: PatchWorkflowParams): Promise<PatchAuthorOutput> {
-  const repoRoot = validateRepoPath(params.reposDir, params.repo)
-  const findingLocations = params.finding.codeLocations ?? []
-
-  let locations: PatchCodeLocation[], fixBefore: string, fixAfter: string, diff: string
-  let coverageInventory: CoverageInventoryEntry[], rationale: string
-
-  if (params.candidatePatch?.diff || (params.candidatePatch?.fixBefore && params.candidatePatch?.fixAfter !== undefined)) {
-    locations = (params.candidatePatch.codeLocations?.length ? params.candidatePatch.codeLocations : findingLocations).map(loc => ({ ...loc, repo: loc.repo || params.repo }))
-    diff = params.candidatePatch.diff ?? ''
-    fixBefore = params.candidatePatch.fixBefore ?? ''
-    fixAfter = params.candidatePatch.fixAfter ?? ''
-    coverageInventory = params.candidatePatch.coverageInventory?.length
-      ? params.candidatePatch.coverageInventory
-      : locations.map(loc => ({ file: loc.file, line: loc.startLine, symbol: loc.label || 'primary_handler', role: 'primary_sink' as const, coveredByPatch: true, notes: 'Primary vulnerable code location.' }))
-    rationale = params.candidatePatch.rationale || `Minimal patch for ${params.finding.title}.`
-  } else {
-    const authorCall = params.authorLlmCall
-      ?? (params.modelProfiles?.length ? makeFreshProviderCall(params.modelProfiles, 'patch-author', { signal: params.signal, secrets: params.secrets, onUsage: params.onUsage }) : undefined)
-    if (!authorCall) throw new Error('Patch author requires either candidatePatch, authorLlmCall, or configured modelProfiles.')
-
-    const locsByFile = new Map<string, Array<{ startLine: number; endLine: number }>>()
-    for (const loc of findingLocations) {
-      const k = normalizeRepoRelPath(loc.file)
-      locsByFile.set(k, [...(locsByFile.get(k) ?? []), { startLine: loc.startLine, endLine: loc.endLine }])
-    }
-    const fileExcerpts = [...locsByFile.entries()].map(([file, ranges]) => extractFocusedFileContext(repoRoot, file, ranges))
-    const systemPrompt = [
-      'You are Kovo’s air-gapped Patch Author (Stage 1).',
-      'Produce a minimal, repository-native security patch that closes the confirmed vulnerability WITHOUT breaking legitimate callers.',
-      '1. Build a Coverage Inventory listing the primary vulnerable sink and any sibling routes/handlers/writers sharing the broken invariant.',
-      '2. Provide exact verbatim `fixBefore` and `fixAfter`, plus a valid unified `diff` (`--- a/<file>`, `+++ b/<file>`, `@@ ... @@`).',
-      '3. Keep edits minimal and strictly adhere to repository conventions. Never introduce hardcoded secrets or block legitimate authenticated callers.',
-      'Return STRICT JSON ONLY matching: { coverageInventory, fixBefore, fixAfter, diff, codeLocations, rationale }.',
-    ].join('\n')
-    const userPrompt = JSON.stringify({
-      repo: params.repo,
-      finding: { id: params.finding.id, title: params.finding.title, cwe: params.finding.cwe, category: params.finding.category, severity: params.finding.severity, origin: params.finding.origin, reason: params.finding.reason, impact: params.finding.impact, remediation: params.finding.remediation },
-      files: fileExcerpts,
-    }, null, 2)
-    const parsed = authorOutputSchema.parse(extractJsonBlock(await authorCall({ systemPrompt, userPrompt })))
-    locations = parsed.codeLocations.map(l => ({ ...l, repo: l.repo || params.repo }))
-    fixBefore = parsed.fixBefore; fixAfter = parsed.fixAfter; diff = parsed.diff ?? ''
-    coverageInventory = parsed.coverageInventory; rationale = parsed.rationale
-  }
-
-  if (!diff && locations.length > 0 && fixBefore) {
-    const content = safeReadRepoFile(repoRoot, locations[0]!.file)
-    if (content !== null) diff = buildUnifiedDiffFromSnippet(locations[0]!.file, content, fixBefore, fixAfter, locations[0]!.startLine).diff
-  }
-  const check = await verifyPatchApplicability({ repoRoot, repo: params.repo, reposDir: params.reposDir, diff, fixBefore, fixAfter, codeLocations: locations, backend: params.backend, signal: params.signal, runId: params.runId })
-  return { repo: params.repo, coverageInventory, fixBefore, fixAfter, diff, codeLocations: locations, rationale, syntaxCheck: check.syntaxCheck, applicability: check }
-}
-
 const BLOCKING_STATEMENT_RE = /^(?:return\s+.*\b(?:status\s*\(\s*(?:401|403|404|500)|new\s+Response\s*\([^)]*(?:401|403)|(?:abort|Response|JSONResponse|HttpResponseForbidden)\s*\([^)]*(?:401|403))|res(?:ponse)?\.status\s*\(\s*(?:401|403)\s*\)\s*\.|throw\s+new\s+Error\s*\(\s*['"](?:disabled|forbidden|unauthorized)['"]|raise\s+(?:HTTPException|PermissionDenied|Forbidden)\b|abort\s*\(\s*(?:401|403)\s*\))/i
-
-function extractAddedDiffLines(diff: string): string[] {
-  try {
-    return parseUnifiedDiff(diff, { allowEmpty: true }).flatMap(fp => fp.hunks.flatMap(h => h.entries.filter(e => e.kind === 'add').map(e => e.text)))
-  } catch {
-    const added: string[] = []
-    let inHunk = false
-    for (const raw of diff.replace(/\r\n/g, '\n').split('\n')) {
-      if (raw.startsWith('@@ ')) { inHunk = true; continue }
-      if (inHunk && raw.startsWith('+') && !raw.startsWith('+++ ')) added.push(raw.slice(1))
-    }
-    return added
-  }
-}
 
 function measureIndent(text: string): number {
   let count = 0
@@ -339,184 +255,10 @@ export function detectUnconditionalCallerBreak(diff: string): boolean {
   return false
 }
 
-const HARDCODED_SECRET_LINE_RE = /(?:sk-or-v1-|sk-ant-|ghp_|github_pat_|-----BEGIN [A-Z ]*PRIVATE KEY-----)/
-const DEBUG_ARTIFACT_LINE_RE = /(?:\b(?:console\.log\(['"]DEBUG|debugger;)|^(?:<{7}|={7}|>{7}))/
-const OPERATOR_ENV_LINE_RE = /\bprocess\.env\.[A-Z0-9_]+/
-const hasHardcodedSecretInDiff = (diff: string) => extractAddedDiffLines(diff).some(l => HARDCODED_SECRET_LINE_RE.test(l))
-const hasDebugArtifactInDiff = (diff: string) => extractAddedDiffLines(diff).some(l => DEBUG_ARTIFACT_LINE_RE.test(l))
-const hasOperatorEnvInDiff = (diff: string) => extractAddedDiffLines(diff).some(l => OPERATOR_ENV_LINE_RE.test(l))
-const detectDeterministicCallerBreak = (a: PatchAuthorOutput) => detectUnconditionalCallerBreak(a.diff) || (!a.fixAfter.trim() && a.fixBefore.trim().length > 40)
-const isGate1SyntaxPassing = (app: PatchApplicabilityResult) => app.applicable && !app.syntaxCheck.toolchainUnavailable && (!app.syntaxCheck.ran || app.syntaxCheck.passed)
-
-function deterministicOfflineReview(authorOutput: PatchAuthorOutput, applicability: PatchApplicabilityResult): PatchReviewOutput {
-  const primaryLoc = authorOutput.codeLocations[0]
-  const enforcingLocation = primaryLoc ? `${primaryLoc.file}:${primaryLoc.startLine}` : undefined
-  const gate1Passed = isGate1SyntaxPassing(applicability)
-  const diffHasSubstantiveChange = authorOutput.fixBefore.trim() !== authorOutput.fixAfter.trim() && applicability.hasSubstantiveDiffChange && applicability.citedFileModified && applicability.fixAppliedToCitedFile
-  const gate2Passed = Boolean(enforcingLocation && /^[^:\s]+:\d+$/.test(enforcingLocation) && diffHasSubstantiveChange)
-  const uncovered = authorOutput.coverageInventory.filter(i => (i.role === 'sibling_route' || i.role === 'sibling_writer') && !i.coveredByPatch)
-  const gate3Passed = uncovered.length === 0
-  const breaks = detectDeterministicCallerBreak(authorOutput)
-  const callerCompatibility: CallerCompatibility = breaks ? 'breaks_callers' : hasOperatorEnvInDiff(authorOutput.diff) ? 'needs_operator_step' : 'attacker_only'
-  const gate4Passed = callerCompatibility !== 'breaks_callers'
-  const hasSecret = hasHardcodedSecretInDiff(authorOutput.diff), hasDebug = hasDebugArtifactInDiff(authorOutput.diff)
-  const gate5Passed = !hasSecret && !hasDebug && applicability.filesModified.length <= 12
-
-  const gates: PatchGateResult[] = [
-    { gate: 1, name: 'applicability', passed: gate1Passed, detail: gate1Passed ? `Diff applied cleanly to ${applicability.filesModified.join(', ')}${applicability.syntaxCheck.ran ? ' and passed offline syntax check.' : '.'}` : (applicability.error || 'Patch failed applicability or syntax check.') },
-    { gate: 2, name: 'security_closure', passed: gate2Passed, enforcingLocation, detail: gate2Passed ? `Security control enforced at ${enforcingLocation}.` : (!applicability.citedFileModified ? `Patch diff does not modify the cited enforcing file (${primaryLoc?.file ?? 'unknown'}).` : !applicability.fixAppliedToCitedFile ? `Patch diff does not apply fixBefore -> fixAfter in ${primaryLoc?.file ?? 'cited file'}.` : 'Patch lacks a concrete enforcing file:line location or substantive fix.') },
-    { gate: 3, name: 'sibling_coverage', passed: gate3Passed, detail: gate3Passed ? `All ${authorOutput.coverageInventory.length} inventoried sibling/primary handlers covered.` : `Uncovered sibling handler(s): ${uncovered.map(s => `${s.file}:${s.symbol}`).join(', ')}.` },
-    { gate: 4, name: 'caller_compatibility', passed: gate4Passed, detail: callerCompatibility === 'breaks_callers' ? 'Patch unconditionally blocks or removes legitimate caller behavior; automatically withheld.' : callerCompatibility === 'needs_operator_step' ? 'Patch requires an operator configuration/env step but preserves legitimate callers.' : 'Patch refuses attacker input while preserving legitimate callers.' },
-    { gate: 5, name: 'repo_conventions', passed: gate5Passed, detail: hasSecret ? 'Patch introduces hardcoded credentials/secret material.' : hasDebug ? 'Patch introduces debug artifacts.' : 'Patch is minimal and conforms to repository conventions.' },
-    { gate: 6, name: 'dynamic_retest', passed: false, detail: 'Dynamic retest unverified (skipped unless an authorized local-lab retest with a baseline caller is available).' },
-  ]
-  const status: PatchStatus = callerCompatibility === 'breaks_callers' ? 'withheld' : (gate1Passed && gate2Passed && gate3Passed && gate4Passed && gate5Passed ? 'approved' : 'rejected')
-  return { approved: status === 'approved', status, callerCompatibility, gates, enforcingLocation, reviewNotes: gates.map(g => `Gate ${g.gate} (${g.name}): ${g.passed ? 'PASS' : 'FAIL'} — ${g.detail}`).join('\n') }
-}
-
-export async function runPatchReviewer(params: {
-  finding: Finding & { codeLocations?: PatchCodeLocation[] }; repo: string; reposDir: string
-  authorOutput: PatchAuthorOutput; precomputedApplicability?: PatchApplicabilityResult
-  backend?: WorkerBackend; reviewerLlmCall?: PatchLlmCall; modelProfiles?: readonly ResolvedModelProfile[]
-  signal?: AbortSignal; secrets?: readonly NamedSecret[]; onUsage?: UsageCallback; runId?: string
-}): Promise<PatchReviewOutput> {
-  const repoRoot = validateRepoPath(params.reposDir, params.repo)
-  const applicability = params.precomputedApplicability ?? params.authorOutput.applicability
-    ?? await verifyPatchApplicability({ repoRoot, repo: params.repo, reposDir: params.reposDir, diff: params.authorOutput.diff, fixBefore: params.authorOutput.fixBefore, fixAfter: params.authorOutput.fixAfter, codeLocations: params.authorOutput.codeLocations, backend: params.backend, signal: params.signal, ...(params.runId ? { runId: params.runId } : {}) })
-
-  const reviewerCall = params.reviewerLlmCall
-    ?? (params.modelProfiles?.length ? makeFreshProviderCall(params.modelProfiles, 'patch-reviewer', { signal: params.signal, secrets: params.secrets, onUsage: params.onUsage }) : undefined)
-  if (!reviewerCall) return deterministicOfflineReview(params.authorOutput, applicability)
-
-  const rangesByFile = new Map<string, Array<{ startLine: number; endLine?: number }>>()
-  const addRange = (file: string, startLine: number, endLine?: number) => {
-    const k = normalizeRepoRelPath(file)
-    if (k) rangesByFile.set(k, [...(rangesByFile.get(k) ?? []), { startLine, ...(endLine !== undefined ? { endLine } : {}) }])
-  }
-  for (const loc of params.authorOutput.codeLocations) addRange(loc.file, loc.startLine, loc.endLine)
-  for (const item of params.authorOutput.coverageInventory) addRange(item.file, item.line ?? 1)
-  try {
-    for (const fp of parseUnifiedDiff(params.authorOutput.diff, { allowEmpty: true })) {
-      for (const h of fp.hunks) addRange(fp.normalizedPath, Math.max(1, h.oldStart), Math.max(1, h.oldStart + h.oldCount))
-    }
-  } catch { /* reflected in applicability */ }
-
-  const fileContext = [...rangesByFile.entries()].map(([file, ranges]) => extractFocusedFileContext(repoRoot, file, ranges))
-  const siblingHints = collectSiblingHints(repoRoot, new Set(rangesByFile.keys()), [...params.authorOutput.coverageInventory.map(c => c.symbol), ...params.authorOutput.codeLocations.map(l => l.label ?? '')])
-
-  const systemPrompt = [
-    'You are Kovo’s independent air-gapped Patch Reviewer (Stage 2).',
-    'You have ZERO shared context with the patch author. Independently verify the proposed diff against 5 static gates (Gate 6 dynamic retest runs separately):',
-    '1. applicability: Does fixBefore match verbatim, does the diff apply cleanly, and does offline syntax/typecheck pass?',
-    '2. security_closure: Does the patch close the vulnerability? Quote the EXACT enforcing file:line.',
-    '3. sibling_coverage: Are all sibling routes/handlers/writers sharing the same invariant covered?',
-    '4. caller_compatibility: Classify strictly as "attacker_only", "needs_operator_step", or "breaks_callers". Any patch that breaks legitimate callers MUST be classified "breaks_callers" and rejected/withheld.',
-    '5. repo_conventions: Is the patch minimal, clean, idiomatic, and free of hardcoded secrets or debug artifacts?',
-    'Return STRICT JSON ONLY with keys: { approved, callerCompatibility, enforcingLocation, gates: { applicability, security_closure, sibling_coverage, caller_compatibility, repo_conventions }, reviewNotes }.',
-  ].join('\n')
-  const userPrompt = JSON.stringify({
-    finding: { title: params.finding.title, cwe: params.finding.cwe, category: params.finding.category, severity: params.finding.severity, origin: params.finding.origin, reason: params.finding.reason, impact: params.finding.impact },
-    proposedPatch: { repo: params.repo, diff: params.authorOutput.diff, fixBefore: params.authorOutput.fixBefore, fixAfter: params.authorOutput.fixAfter, coverageInventory: params.authorOutput.coverageInventory, applicabilityCheck: applicability },
-    repoFiles: fileContext,
-    ...(siblingHints.length > 0 ? { siblingHints } : {}),
-  }, null, 2)
-
-  try {
-    const raw = await reviewerCall({ systemPrompt, userPrompt })
-    if (typeof raw !== 'string' || !raw.trim()) throw new Error('Empty response from patch reviewer.')
-    const parsed = reviewerOutputSchema.parse(extractJsonBlock(raw))
-
-    const gate1Passed = isGate1SyntaxPassing(applicability) && parsed.gates.applicability.passed
-    const enforcingLocation = parsed.gates.security_closure.enforcingLocation || parsed.enforcingLocation
-    const validLoc = Boolean(enforcingLocation && /^[^:\s]+:\d+$/.test(enforcingLocation.trim()))
-    const enforcingFile = validLoc ? normalizeRepoRelPath(enforcingLocation!.trim().split(':')[0]!) : null
-    const touched = Boolean(enforcingFile && new Set(applicability.filesModified.map(normalizeRepoRelPath)).has(enforcingFile))
-    const gate2Passed = parsed.gates.security_closure.passed && validLoc && touched && applicability.hasSubstantiveDiffChange && applicability.fixAppliedToCitedFile
-    const gate3Passed = parsed.gates.sibling_coverage.passed
-    const detBreaks = detectDeterministicCallerBreak(params.authorOutput)
-    const callerCompatibility: CallerCompatibility = detBreaks ? 'breaks_callers' : parsed.callerCompatibility
-    const gate4Passed = callerCompatibility !== 'breaks_callers' && parsed.gates.caller_compatibility.passed
-    const gate5Passed = parsed.gates.repo_conventions.passed && !hasHardcodedSecretInDiff(params.authorOutput.diff)
-
-    const gate2Detail = !validLoc ? `${parsed.gates.security_closure.detail} (Missing exact file:line citation.)`
-      : !touched ? `${parsed.gates.security_closure.detail} (Cited file "${enforcingFile}" was not modified by the diff.)`
-        : !applicability.hasSubstantiveDiffChange || !applicability.fixAppliedToCitedFile ? `${parsed.gates.security_closure.detail} (Diff did not apply a substantive fixBefore -> fixAfter change to the cited file.)`
-          : parsed.gates.security_closure.detail
-
-    const gates: PatchGateResult[] = [
-      { gate: 1, name: 'applicability', passed: gate1Passed, detail: gate1Passed ? parsed.gates.applicability.detail : (applicability.error || parsed.gates.applicability.detail) },
-      { gate: 2, name: 'security_closure', passed: gate2Passed, enforcingLocation, detail: gate2Detail },
-      { gate: 3, name: 'sibling_coverage', passed: gate3Passed, detail: parsed.gates.sibling_coverage.detail },
-      { gate: 4, name: 'caller_compatibility', passed: gate4Passed, detail: detBreaks ? `Automatically withheld (deterministic breaks_callers pattern matched; overriding LLM reviewer): ${parsed.gates.caller_compatibility.detail}` : callerCompatibility === 'breaks_callers' ? `Automatically withheld (breaks_callers): ${parsed.gates.caller_compatibility.detail}` : parsed.gates.caller_compatibility.detail },
-      { gate: 5, name: 'repo_conventions', passed: gate5Passed, detail: parsed.gates.repo_conventions.detail },
-      { gate: 6, name: 'dynamic_retest', passed: false, detail: 'Dynamic retest unverified (pending optional local-lab retest with baseline caller).' },
-    ]
-    const status: PatchStatus = callerCompatibility === 'breaks_callers' ? 'withheld' : (parsed.approved && gate1Passed && gate2Passed && gate3Passed && gate4Passed && gate5Passed ? 'approved' : 'rejected')
-    return { approved: status === 'approved', status, callerCompatibility, gates, enforcingLocation, reviewNotes: redact(parsed.reviewNotes, params.secrets) }
-  } catch (err) {
-    const reason = redact(err instanceof Error ? err.message : String(err), params.secrets).slice(0, 300)
-    const detBreaks = detectDeterministicCallerBreak(params.authorOutput)
-    const callerCompatibility: CallerCompatibility = detBreaks ? 'breaks_callers' : 'attacker_only'
-    const status: PatchStatus = detBreaks ? 'withheld' : 'rejected'
-    const gate1Passed = isGate1SyntaxPassing(applicability)
-    const gates: PatchGateResult[] = [
-      { gate: 1, name: 'applicability', passed: gate1Passed, detail: gate1Passed ? `Diff applied cleanly to ${applicability.filesModified.join(', ')}.` : (applicability.error || 'Patch failed applicability or syntax check.') },
-      { gate: 2, name: 'security_closure', passed: false, detail: `Fail-closed: automated patch reviewer error (${reason}); security closure unverified.` },
-      { gate: 3, name: 'sibling_coverage', passed: false, detail: 'Fail-closed: automated patch reviewer unavailable or returned an invalid verdict.' },
-      { gate: 4, name: 'caller_compatibility', passed: false, detail: detBreaks ? 'Automatically withheld (deterministic breaks_callers pattern matched while reviewer failed closed).' : 'Fail-closed: caller compatibility unverified due to reviewer error.' },
-      { gate: 5, name: 'repo_conventions', passed: false, detail: 'Fail-closed: repository conventions unverified due to reviewer error.' },
-      { gate: 6, name: 'dynamic_retest', passed: false, detail: 'Dynamic retest skipped because patch review failed closed.' },
-    ]
-    return { approved: false, status, callerCompatibility, gates, reviewNotes: redact(`Patch review failed closed (${status}): reviewer error or invalid response — ${reason}`, params.secrets) }
-  }
-}
-
 // ============================================================================
-// Gate-6 Baseline Synthesis, H-5 Envelope Trust & Rollback Consistency
+// Gate-6 Baseline Caller Selection & Per-Run Trial Lock
 // ============================================================================
 
-const SAFE_BASELINE_METHODS = new Set(['GET', 'HEAD'])
-const STRIPPED_BASELINE_HEADERS = new Set(['authorization', 'proxy-authorization', 'cookie', 'host', 'content-length', 'connection', 'transfer-encoding'])
-const SUSPICIOUS_BASELINE_PATH_RE = /(?:\{\{|[\r\n\0'"<>`]|(?:^|[/?&=])(?:\.\.\/|\.\.\\)|%27|%22|%3c|%3e|union\s+select|pg_sleep|sleep\s*\(|waitfor\s+delay|\bor\s+1\s*=\s*1\b|--\s*$)/i
-
-function sanitizeBaselineHeaders(headers: Record<string, string> | undefined): Record<string, string> | undefined {
-  if (!headers) return undefined
-  const out: Record<string, string> = {}
-  for (const [k, v] of Object.entries(headers)) {
-    if (!STRIPPED_BASELINE_HEADERS.has(k.toLowerCase()) && typeof v === 'string' && !/[\r\n\0]/.test(v)) out[k] = v
-  }
-  return Object.keys(out).length > 0 ? out : undefined
-}
-
-const isSafeBaselinePath = (p: unknown): p is string =>
-  typeof p === 'string' && p.startsWith('/') && !p.startsWith('//') && p.length <= 2048 && !SUSPICIOUS_BASELINE_PATH_RE.test(p)
-
-function buildSafeBaselineCandidate(input: { origin?: unknown; method?: unknown; pathAndQuery?: unknown; persona?: unknown; headers?: Record<string, string>; grant?: Grant }): BrokerHttpRequest | null {
-  const origin = typeof input.origin === 'string' ? input.origin.trim() : ''
-  const method = typeof input.method === 'string' ? input.method.trim().toUpperCase() : 'GET'
-  if (!origin || !SAFE_BASELINE_METHODS.has(method) || !isSafeBaselinePath(input.pathAndQuery)) return null
-  if (input.grant && !input.grant.canRead(origin)) return null
-  const persona = typeof input.persona === 'string' && input.persona.trim() ? input.persona.trim() : undefined
-  const headers = sanitizeBaselineHeaders(input.headers)
-  return { origin, method: method as BrokerHttpRequest['method'], pathAndQuery: input.pathAndQuery, ...(persona ? { persona } : {}), ...(headers ? { headers } : {}) }
-}
-
-const routePathOnly = (pq: string | undefined): string | null => {
-  if (!pq) return null
-  const base = (pq.includes('?') ? pq.slice(0, pq.indexOf('?')) : pq).trim()
-  return base.startsWith('/') ? base : null
-}
-
-function inferSpecRouteHint(spec: DeclarativeReplaySpec, finding?: Finding): string | null {
-  if (typeof spec.recipe?.args?.pathAndQuery === 'string') return routePathOnly(spec.recipe.args.pathAndQuery)
-  if ('pathAndQuery' in spec && typeof spec.pathAndQuery === 'string') return routePathOnly(spec.pathAndQuery)
-  if ('controlPath' in spec && typeof spec.controlPath === 'string') return routePathOnly(spec.controlPath)
-  if ('steps' in spec && Array.isArray(spec.steps)) {
-    const st = spec.steps.find(s => 'request' in s ? Boolean(s.request?.pathAndQuery) : Boolean(s.pathAndQuery))
-    if (st) return routePathOnly('request' in st ? st.request.pathAndQuery : st.pathAndQuery)
-  }
-  return routePathOnly((finding as { endpoint?: string } | undefined)?.endpoint)
-}
 
 function pickBestExchangeBaseline(exchanges: readonly BrokerExchange[], specOrigin: string, routeHint: string | null, grant?: Grant): BrokerHttpRequest | null {
   let best: { req: BrokerHttpRequest; score: number } | null = null
@@ -533,99 +275,9 @@ function pickBestExchangeBaseline(exchanges: readonly BrokerExchange[], specOrig
   return best?.req ?? null
 }
 
-function synthesizeFromRecipe(spec: DeclarativeReplaySpec, grant?: Grant): { caller: BrokerHttpRequest; expectStatus: number[] } | null {
-  if (!spec.recipe) return null
-  const args = spec.recipe.args as Record<string, unknown>
-  const origin = (typeof args.origin === 'string' && args.origin) || spec.origin
-  const actorOf = (o: unknown) => o && typeof o === 'object' && typeof (o as { handle?: unknown }).handle === 'string' ? (o as { handle: string }).handle : undefined
-  const baseH = args.headers && typeof args.headers === 'object' && !Array.isArray(args.headers) ? (args.headers as Record<string, string>) : undefined
-  const tryReq = (method: unknown, pathAndQuery: unknown, persona?: string, headers?: Record<string, string>, expectStatus = [200, 201, 202, 204]) => {
-    const caller = buildSafeBaselineCandidate({ origin, method, pathAndQuery, persona, headers, grant })
-    return caller ? { caller, expectStatus } : null
-  }
-  switch (spec.recipe.recipeId) {
-    case 'access_boundary':
-    case 'disclosure':
-      return tryReq(args.method ?? 'GET', args.baselinePathAndQuery ?? args.pathAndQuery, actorOf(args.owner), baseH)
-        ?? (typeof args.baselinePathAndQuery === 'string' ? tryReq('GET', args.baselinePathAndQuery, actorOf(args.owner), baseH) : null)
-    case 'persisted_mutation':
-      return tryReq(args.readbackMethod ?? args.baselineMethod ?? 'GET', args.readbackPathAndQuery ?? args.baselinePathAndQuery, actorOf(args.readbackActor) ?? actorOf(args.actor), baseH)
-    case 'boolean_or_timing': {
-      const ctrl = args.controlRequest as { pathAndQuery?: unknown; headers?: Record<string, string> } | undefined
-      return tryReq(args.method ?? 'GET', ctrl?.pathAndQuery ?? args.controlPathAndQuery ?? args.pathAndQuery, actorOf(args.actor), ctrl?.headers ?? baseH)
-        ?? (typeof args.primePath === 'string' ? tryReq('GET', args.primePath, actorOf(args.actor)) : null)
-    }
-    case 'conserved_balance': {
-      const rb = args.readback as { method?: unknown; pathAndQuery?: unknown; actor?: unknown; headers?: Record<string, string> } | undefined
-      return rb ? tryReq(rb.method ?? 'GET', rb.pathAndQuery, actorOf(rb.actor) ?? actorOf(args.actor), rb.headers) : null
-    }
-    case 'redirect':
-      return tryReq(args.method ?? 'GET', args.controlPathAndQuery ?? args.pathAndQuery, actorOf(args.actor), baseH, [200, 201, 202, 204, 301, 302, 303, 307, 308])
-    case 'browser_sink': {
-      const ctrl = Array.isArray(args.steps) ? (args.steps as Array<{ role?: string; pathAndQuery?: string; persona?: string }>).find(s => s.role === 'control' && typeof s.pathAndQuery === 'string') : undefined
-      return tryReq('GET', ctrl?.pathAndQuery ?? args.pathAndQuery, ctrl?.persona ?? actorOf(args.actor))
-    }
-    case 'injection_fingerprint':
-    case 'oob_callback':
-      return tryReq(args.method ?? 'GET', args.pathAndQuery, actorOf(args.actor), baseH)
-    case 'race_burst': {
-      for (const st of Array.isArray(args.setupSteps) ? (args.setupSteps as Array<{ method?: string; pathAndQuery?: string; actor?: unknown; headers?: Record<string, string> }>) : []) {
-        const hit = tryReq(st.method, st.pathAndQuery, actorOf(st.actor) ?? actorOf(args.actor), st.headers)
-        if (hit) return hit
-      }
-      return tryReq(args.method, args.pathAndQuery, actorOf(args.actor), baseH)
-    }
-    default: return null
-  }
-}
-
-function synthesizeFromStep(step: ReplayStep | undefined, grant?: Grant): BrokerHttpRequest | null {
-  if (!step || step.request.authMutation) return null
-  return buildSafeBaselineCandidate({ origin: step.request.origin, method: step.request.method, pathAndQuery: step.request.pathAndQuery, persona: step.request.persona, headers: step.request.headers, grant })
-}
-
-function synthesizeFromDeclarativeSpec(spec: DeclarativeReplaySpec, grant?: Grant): BrokerHttpRequest | null {
-  switch (spec.kind) {
-    case 'http_chain':
-    case 'auth_protocol_proof':
-      return synthesizeFromStep(spec.steps.find(s => s.role === 'control' && !s.request.authMutation), grant)
-    case 'sql_boolean_diff':
-    case 'sql_time_diff':
-      return synthesizeFromStep(spec.controlStep, grant) ?? buildSafeBaselineCandidate({ origin: spec.targetOrigin, method: spec.method, pathAndQuery: spec.pathAndQuery, persona: spec.persona, headers: spec.headers, grant })
-    case 'race_burst':
-    case 'rce_proof':
-    case 'upload_probe':
-      return synthesizeFromStep(spec.controlStep, grant)
-    case 'browser_dom':
-      return buildSafeBaselineCandidate({ origin: spec.targetOrigin, method: 'GET', pathAndQuery: spec.controlPath, persona: spec.persona, grant })
-    case 'browser_chain': {
-      const c = spec.steps.find(s => s.role === 'control' && typeof s.pathAndQuery === 'string')
-      return c ? buildSafeBaselineCandidate({ origin: c.origin, method: 'GET', pathAndQuery: c.pathAndQuery, persona: c.persona, grant }) : null
-    }
-    case 'cache_differential':
-      return buildSafeBaselineCandidate({ origin: spec.targetOrigin, method: spec.method, pathAndQuery: spec.controlPath, persona: spec.controlPersona, grant })
-    default: return null
-  }
-}
-
-/** Derive Gate-6 `envelopeTrust` cleanly (H-5): explicit override > DB verification when replaySpecId claimed > host_persisted. */
-export function deriveGate6EnvelopeTrust(
-  lr: Pick<PatchLabRetestContext, 'envelopeTrust' | 'storage' | 'runId' | 'replaySpecId'>,
-  finding?: Pick<Finding, 'replaySpecId'>,
-): 'host_persisted' | 'untrusted' {
-  if (lr.envelopeTrust !== undefined) return lr.envelopeTrust
-  const claimedSpecId = lr.replaySpecId ?? finding?.replaySpecId ?? undefined
-  if (lr.storage && claimedSpecId) {
-    try { return lr.storage.getReplaySpec(lr.runId, claimedSpecId) ? 'host_persisted' : 'untrusted' } catch { return 'untrusted' }
-  }
-  return 'host_persisted'
-}
 
 /** Synthesize a safe read-only/idempotent (`GET`/`HEAD`) baseline caller for Gate 6 across all proof kinds. */
-export function synthesizeGate6BaselineCaller(params: {
-  explicitBaselineCaller?: BrokerHttpRequest; explicitExpectStatus?: number[]
-  replaySpec: DeclarativeReplaySpec; finding?: Finding; storage?: Store; runId?: string; grant?: Grant
-}): SynthesizedBaselineCaller | null {
+export function synthesizeGate6BaselineCaller(params: Gate6BaselineCallerParams): SynthesizedBaselineCaller | null {
   const defaultStatuses = params.explicitExpectStatus ?? [200, 201, 202, 204]
   if (params.explicitBaselineCaller) return { caller: params.explicitBaselineCaller, expectStatus: defaultStatuses, source: 'explicit' }
   const specOrigin = params.replaySpec.origin || params.finding?.origin || ''
@@ -674,335 +326,6 @@ async function withGate6RunLock<T>(runId: string, fn: () => Promise<T>): Promise
   try { return await fn() } finally {
     release()
     if (gate6RunLocks.get(runId) === tail) gate6RunLocks.delete(runId)
-  }
-}
-
-export async function generateAndReviewPatch(params: PatchWorkflowParams): Promise<PatchProposalResult> {
-  const now = Date.now(), proposalId = randomUUID()
-  const authorOutput = await runPatchAuthor(params)
-  const review = await runPatchReviewer({
-    finding: params.finding, repo: params.repo, reposDir: params.reposDir, authorOutput,
-    precomputedApplicability: authorOutput.applicability, backend: params.backend,
-    reviewerLlmCall: params.reviewerLlmCall, modelProfiles: params.modelProfiles,
-    signal: params.signal, secrets: params.secrets, onUsage: params.onUsage, runId: params.runId,
-  })
-
-  let finalStatus: PatchStatus = review.status
-  let dynamicRetestVerdict: DynamicRetestVerdict = 'skipped'
-  let dynamicRetestSummary: string | undefined
-  let patchBrokeHopId: string | null | undefined
-  let compositeVerdict: CompositePatchRetestVerdict | null | undefined
-  let compositeRetestProof: CompositePatchRetestProof | undefined
-  let labRevision: string | undefined
-  const gates = [...review.gates]
-
-  if (params.labRetest && finalStatus === 'approved') {
-    const lr = params.labRetest
-    await withGate6RunLock(lr.runId, async () => {
-      const sanitizedRepoDir = lr.sanitizedRepoDir ?? lr.labRunner?.supervisor?.getActiveRun?.(lr.runId)?.handle?.sanitizedRepoDir
-      let scratchDir: string | null = null, backupDir: string | null = null, rebuildSucceeded = false
-      let touchedPaths: string[] = [], rollbackError: string | null = null
-
-      try {
-        try { touchedPaths = parseUnifiedDiff(authorOutput.diff).map(fp => fp.normalizedPath) }
-        catch { touchedPaths = authorOutput.applicability?.filesModified ?? [] }
-
-        const resolvedComposite = resolvePersistedCompositeProofForGate6(lr, params.finding)
-        const gate6Trust = deriveGate6EnvelopeTrust(lr, params.finding)
-
-        if (resolvedComposite) {
-          labRevision = lr.labRevision ?? `lab:${lr.runId}:${patchRetestKernel.sha256Hex(authorOutput.diff).slice(0, 12)}`
-          if (gate6Trust === 'untrusted') {
-            dynamicRetestVerdict = 'skipped'; finalStatus = 'withheld'
-            compositeVerdict = 'inconclusive'; patchBrokeHopId = null
-            dynamicRetestSummary = 'Dynamic composite fix retest withheld (H-5): untrusted replay envelope cannot be verified as fixed.'
-            gates[5] = { gate: 6, name: 'dynamic_retest', passed: false, detail: dynamicRetestSummary }
-          } else {
-            const sharedBrokerCtx: BrokerCompositeReplayContext = {
-              broker: lr.broker,
-              grant: lr.grant,
-              storage: lr.storage,
-              runId: lr.runId,
-              assignmentId: lr.assignmentId,
-              findingId: params.finding.id,
-              replaySpecId: resolvedComposite.replaySpecId,
-              replaySpec: lr.replaySpec,
-              hopActors: resolvedComposite.hopActors,
-              browser: lr.browser,
-              canaryBroker: lr.canaryBroker,
-              factLog: lr.factLog,
-              labRevision,
-              // R4-H-10: Gate-6 candidate-patch trials MUST NEVER write finding-level retest_runs
-              // or overwrite replay_specs.proof_receipt.
-              persistRetest: false,
-            }
-
-            // R4-H-9: Mandatory unpatched reproduction control BEFORE applying the candidate patch.
-            // Accept "blocked" as "fixed" ONLY after the same runner proves it reproduces the chain
-            // on the pre-patch baseline lab (or an authoritative verified pre-patch proof is supplied).
-            let prePatchProof: CompositePatchRetestProof | null = null
-            if (
-              lr.prePatchReproductionProof
-              && lr.prePatchReproductionProof.verdict === 'still_vulnerable'
-              && lr.prePatchReproductionProof.chainId === resolvedComposite.receipt.chainId
-              && hasValidCompositeProofDigest(lr.prePatchReproductionProof)
-            ) {
-              prePatchProof = lr.prePatchReproductionProof
-            } else {
-              prePatchProof = await retestCompositeChainPatch({
-                receipt: resolvedComposite.receipt,
-                ...(lr.compositeRunner ? { runner: lr.compositeRunner } : {}),
-                brokerContext: sharedBrokerCtx,
-                ...(lr.compositeVerifyOptions ? { verifyOptions: lr.compositeVerifyOptions } : {}),
-                prePatchControlRun: true,
-                targetRevision: `pre-patch:${labRevision}`,
-                secrets: params.secrets,
-                signal: params.signal ?? AbortSignal.timeout(60_000),
-              })
-            }
-
-            if (prePatchProof.verdict !== 'still_vulnerable') {
-              const mappedVerdict: CompositePatchRetestVerdict = prePatchProof.verdict === 'precondition_changed'
-                ? 'precondition_changed'
-                : 'inconclusive'
-              const controlSummary = mappedVerdict === 'precondition_changed'
-                ? `Dynamic composite fix retest inconclusive (precondition_changed on unpatched control): ${prePatchProof.summary}`
-                : `Dynamic composite fix retest inconclusive: pre-patch reproduction control failed to reproduce the chain on the unpatched lab (${prePatchProof.summary})`
-              const baseProof: Omit<CompositePatchRetestProof, 'proofSha256'> = {
-                schemaVersion: 1,
-                retestId: randomUUID(),
-                chainId: resolvedComposite.receipt.chainId,
-                terminalVulnClass: resolvedComposite.receipt.terminalVulnClass,
-                terminalHopId: resolvedComposite.receipt.terminalImpact.terminalHopId,
-                verdict: mappedVerdict,
-                patchClosed: false,
-                patchBrokeHopId: null,
-                brokeCausalEdge: null,
-                brokeReason: null,
-                benignPrefixHops: [],
-                topoOrder: [...prePatchProof.topoOrder],
-                hopResults: [...prePatchProof.hopResults],
-                exchangeIds: [...prePatchProof.exchangeIds],
-                summary: redact(controlSummary, params.secrets),
-                ...(prePatchProof.compositeVerification ? { compositeVerification: prePatchProof.compositeVerification } : {}),
-                targetRevision: labRevision,
-                patchId: proposalId,
-                testedAt: new Date().toISOString(),
-              }
-              compositeRetestProof = { ...baseProof, proofSha256: computeCompositeRetestProofDigest(baseProof) }
-              dynamicRetestVerdict = 'skipped'; finalStatus = 'withheld'
-              compositeVerdict = mappedVerdict; patchBrokeHopId = null
-              dynamicRetestSummary = controlSummary
-              gates[5] = { gate: 6, name: 'dynamic_retest', passed: false, detail: dynamicRetestSummary }
-              persistProposalGate6CompositeArtifact(lr, {
-                patchId: proposalId,
-                findingId: params.finding.id,
-                replaySpecId: resolvedComposite.replaySpecId,
-                labRevision,
-                status: finalStatus,
-                dynamicRetestVerdict,
-                proof: compositeRetestProof,
-                secrets: params.secrets,
-              })
-            } else {
-              if (sanitizedRepoDir && existsSync(sanitizedRepoDir)) {
-                scratchDir = mkdtempSync(join(tmpdir(), 'kovo-patch-gate6-work-'))
-                copyRepoTreeWithoutSymlinks(sanitizedRepoDir, scratchDir)
-                applyUnifiedDiffToDirectory(scratchDir, authorOutput.diff)
-                backupDir = mkdtempSync(join(tmpdir(), 'kovo-patch-gate6-backup-'))
-                copyRepoTreeWithoutSymlinks(sanitizedRepoDir, backupDir)
-              }
-
-              await lr.labRunner.rebuildWithPatch(lr.runId, authorOutput.diff, params.signal)
-              rebuildSucceeded = true
-
-              const proof = await retestCompositeChainPatch({
-                receipt: resolvedComposite.receipt,
-                ...(lr.compositeRunner ? { runner: lr.compositeRunner } : {}),
-                brokerContext: sharedBrokerCtx,
-                ...(lr.compositeVerifyOptions ? { verifyOptions: lr.compositeVerifyOptions } : {}),
-                prePatchProof,
-                requireUnpatchedControl: true,
-                patchId: proposalId,
-                targetRevision: labRevision,
-                secrets: params.secrets,
-                signal: params.signal ?? AbortSignal.timeout(60_000),
-              })
-              compositeRetestProof = proof
-              compositeVerdict = proof.verdict
-              patchBrokeHopId = proof.verdict === 'fixed' ? proof.patchBrokeHopId : null
-
-              if (proof.verdict === 'fixed') {
-                const resolvedBaseline = synthesizeGate6BaselineCaller({
-                  explicitBaselineCaller: lr.baselineCaller, explicitExpectStatus: lr.baselineExpectStatus,
-                  replaySpec: lr.replaySpec, finding: params.finding, storage: lr.storage, runId: lr.runId, grant: lr.grant,
-                })
-                let baselineStatus: number | null = null, baselineOk = false
-                if (resolvedBaseline) {
-                  try {
-                    const baseline = await lr.broker.executeHttp(resolvedBaseline.caller, lr.grant, params.signal ?? AbortSignal.timeout(30_000))
-                    baselineStatus = baseline.status
-                    baselineOk = resolvedBaseline.expectStatus.includes(baseline.status)
-                  } catch { baselineOk = false }
-                }
-
-                if (resolvedBaseline && baselineOk) {
-                  dynamicRetestVerdict = 'fixed'
-                  const tag = resolvedBaseline.source === 'explicit' ? '' : ` [${resolvedBaseline.source}]`
-                  dynamicRetestSummary = `Zero-LLM dynamic composite fix retest confirmed reproduced → fixed at "${proof.patchBrokeHopId ?? 'unknown'}": ${proof.summary}; authorized baseline caller${tag} (${resolvedBaseline.caller.method} ${resolvedBaseline.caller.pathAndQuery}) still HTTP ${baselineStatus}`
-                  gates[5] = { gate: 6, name: 'dynamic_retest', passed: true, detail: dynamicRetestSummary }
-                } else if (resolvedBaseline && !baselineOk) {
-                  dynamicRetestVerdict = 'skipped'; finalStatus = 'rejected'; patchBrokeHopId = null
-                  dynamicRetestSummary = `Composite chain retest reports fixed at "${proof.patchBrokeHopId ?? 'unknown'}", but the authorized baseline caller (${resolvedBaseline.caller.method} ${resolvedBaseline.caller.pathAndQuery}) regressed (HTTP ${baselineStatus ?? 'error'}); patch breaks legitimate traffic.`
-                  gates[5] = { gate: 6, name: 'dynamic_retest', passed: false, detail: dynamicRetestSummary }
-                } else {
-                  // R4-H-9: Never pass Gate 6 with no baseline caller just because a benign prefix hop exists.
-                  dynamicRetestVerdict = 'skipped'; finalStatus = 'withheld'; patchBrokeHopId = null
-                  dynamicRetestSummary = 'Composite chain retest reports fixed, but Gate 6 is unverified: no safe read-only/idempotent baseline caller could be resolved to prove legitimate traffic still works.'
-                  gates[5] = { gate: 6, name: 'dynamic_retest', passed: false, detail: dynamicRetestSummary }
-                }
-              } else if (proof.verdict === 'still_vulnerable') {
-                dynamicRetestVerdict = 'reproduced'; finalStatus = 'rejected'
-                patchBrokeHopId = null
-                dynamicRetestSummary = `Multi-hop composite chain still reproduced after patch rebuild: ${proof.summary}`
-                gates[5] = { gate: 6, name: 'dynamic_retest', passed: false, detail: dynamicRetestSummary }
-              } else if (proof.verdict === 'precondition_changed') {
-                // Fail-closed invariant: precondition/environment drift MUST NEVER be marked 'fixed'.
-                dynamicRetestVerdict = 'skipped'; finalStatus = 'withheld'
-                patchBrokeHopId = null
-                dynamicRetestSummary = `Dynamic composite fix retest inconclusive (precondition_changed): ${proof.summary}`
-                gates[5] = { gate: 6, name: 'dynamic_retest', passed: false, detail: dynamicRetestSummary }
-              } else {
-                dynamicRetestVerdict = 'skipped'; finalStatus = 'withheld'
-                patchBrokeHopId = null
-                dynamicRetestSummary = `Dynamic composite fix retest inconclusive: ${proof.summary}`
-                gates[5] = { gate: 6, name: 'dynamic_retest', passed: false, detail: dynamicRetestSummary }
-              }
-
-              persistProposalGate6CompositeArtifact(lr, {
-                patchId: proposalId,
-                findingId: params.finding.id,
-                replaySpecId: resolvedComposite.replaySpecId,
-                labRevision,
-                status: finalStatus,
-                dynamicRetestVerdict,
-                proof,
-                secrets: params.secrets,
-              })
-            }
-          }
-        } else {
-          if (sanitizedRepoDir && existsSync(sanitizedRepoDir)) {
-            scratchDir = mkdtempSync(join(tmpdir(), 'kovo-patch-gate6-work-'))
-            copyRepoTreeWithoutSymlinks(sanitizedRepoDir, scratchDir)
-            applyUnifiedDiffToDirectory(scratchDir, authorOutput.diff)
-            backupDir = mkdtempSync(join(tmpdir(), 'kovo-patch-gate6-backup-'))
-            copyRepoTreeWithoutSymlinks(sanitizedRepoDir, backupDir)
-          }
-
-          await lr.labRunner.rebuildWithPatch(lr.runId, authorOutput.diff, params.signal)
-          rebuildSucceeded = true
-
-          const retest = await retestReplaySpec({
-            spec: lr.replaySpec, broker: lr.broker, browser: lr.browser, canaryBroker: lr.canaryBroker,
-            backend: lr.backend, grant: lr.grant, signal: params.signal ?? AbortSignal.timeout(60_000),
-            storage: lr.storage, runId: lr.runId, assignmentId: lr.assignmentId,
-            envelopeTrust: gate6Trust,
-          })
-
-          const resolvedBaseline = synthesizeGate6BaselineCaller({
-            explicitBaselineCaller: lr.baselineCaller, explicitExpectStatus: lr.baselineExpectStatus,
-            replaySpec: lr.replaySpec, finding: params.finding, storage: lr.storage, runId: lr.runId, grant: lr.grant,
-          })
-
-          let baselineStatus: number | null = null, baselineOk = false
-          if (resolvedBaseline) {
-            try {
-              const baseline = await lr.broker.executeHttp(resolvedBaseline.caller, lr.grant, params.signal ?? AbortSignal.timeout(30_000))
-              baselineStatus = baseline.status
-              baselineOk = resolvedBaseline.expectStatus.includes(baseline.status)
-            } catch { baselineOk = false }
-          }
-
-          if (retest.verdict === 'fixed' && resolvedBaseline && baselineOk) {
-            dynamicRetestVerdict = 'fixed'
-            const tag = resolvedBaseline.source === 'explicit' ? '' : ` [${resolvedBaseline.source}]`
-            dynamicRetestSummary = `Zero-LLM dynamic fix retest confirmed reproduced → fixed: ${retest.replay.outcome.observed}; authorized baseline caller${tag} (${resolvedBaseline.caller.method} ${resolvedBaseline.caller.pathAndQuery}) still HTTP ${baselineStatus}`
-            gates[5] = { gate: 6, name: 'dynamic_retest', passed: true, detail: dynamicRetestSummary }
-          } else if (retest.verdict === 'fixed' && !resolvedBaseline) {
-            dynamicRetestVerdict = 'skipped'; finalStatus = 'withheld'
-            dynamicRetestSummary = 'Exploit replay reports fixed, but Gate 6 is unverified: no safe read-only/idempotent baseline caller could be resolved to prove legitimate traffic still succeeds.'
-            gates[5] = { gate: 6, name: 'dynamic_retest', passed: false, detail: dynamicRetestSummary }
-          } else if (retest.verdict === 'fixed' && resolvedBaseline && !baselineOk) {
-            dynamicRetestVerdict = 'skipped'; finalStatus = 'rejected'
-            dynamicRetestSummary = `Exploit replay reports fixed, but the authorized baseline caller (${resolvedBaseline.caller.method} ${resolvedBaseline.caller.pathAndQuery}) regressed (HTTP ${baselineStatus ?? 'error'}); patch breaks legitimate traffic.`
-            gates[5] = { gate: 6, name: 'dynamic_retest', passed: false, detail: dynamicRetestSummary }
-          } else if (retest.verdict === 'reproduced') {
-            dynamicRetestVerdict = 'reproduced'; finalStatus = 'rejected'
-            dynamicRetestSummary = `Vulnerability still reproduced after patch rebuild: ${retest.replay.outcome.observed}`
-            gates[5] = { gate: 6, name: 'dynamic_retest', passed: false, detail: dynamicRetestSummary }
-          } else {
-            dynamicRetestVerdict = 'skipped'; finalStatus = 'withheld'
-            dynamicRetestSummary = `Dynamic fix retest inconclusive: ${retest.replay.outcome.observed}`
-            gates[5] = { gate: 6, name: 'dynamic_retest', passed: false, detail: dynamicRetestSummary }
-          }
-        }
-      } catch (err) {
-        dynamicRetestVerdict = 'skipped'; finalStatus = 'withheld'
-        dynamicRetestSummary = `Dynamic fix retest failed: ${err instanceof Error ? err.message : String(err)}`
-        gates[5] = { gate: 6, name: 'dynamic_retest', passed: false, detail: dynamicRetestSummary }
-      } finally {
-        if (rebuildSucceeded) {
-          let reverseOk = false, lastErr: unknown = null
-          try {
-            await lr.labRunner.rebuildWithPatch(lr.runId, invertUnifiedDiff(authorOutput.diff), AbortSignal.timeout(30_000))
-            reverseOk = true
-          } catch (err) { lastErr = err }
-
-          const diskClean = !sanitizedRepoDir || !backupDir || workspaceMatchesBackupForPaths(sanitizedRepoDir, backupDir, touchedPaths)
-          if ((!reverseOk || !diskClean) && sanitizedRepoDir && backupDir) {
-            try {
-              restoreWorkspaceSnapshot(sanitizedRepoDir, backupDir)
-              const idDiff = buildIdentityDiffForDir(sanitizedRepoDir, touchedPaths)
-              if (!idDiff) throw new Error('Could not construct identity diff to rebuild clean container after snapshot restore.')
-              await lr.labRunner.rebuildWithPatch(lr.runId, idDiff, AbortSignal.timeout(30_000))
-              reverseOk = true; lastErr = null
-            } catch (recoveryErr) { reverseOk = false; lastErr = recoveryErr }
-          }
-          if (!reverseOk) {
-            rollbackError = `Gate-6 rollback desync: failed to revert live container to pre-trial state (${lastErr instanceof Error ? lastErr.message : String(lastErr)})`
-          }
-        } else if (sanitizedRepoDir && backupDir) {
-          try { restoreWorkspaceSnapshot(sanitizedRepoDir, backupDir) }
-          catch (err) { rollbackError = `Gate-6 workspace snapshot restore failed (${err instanceof Error ? err.message : String(err)})` }
-        }
-
-        if (rollbackError) {
-          dynamicRetestVerdict = 'skipped'; finalStatus = 'withheld'
-          dynamicRetestSummary = dynamicRetestSummary ? `${dynamicRetestSummary}; ${rollbackError}` : rollbackError
-          gates[5] = { gate: 6, name: 'dynamic_retest', passed: false, detail: dynamicRetestSummary }
-        }
-        if (scratchDir) { try { rmSync(scratchDir, { recursive: true, force: true }) } catch { /* ignore */ } }
-        if (backupDir) { try { rmSync(backupDir, { recursive: true, force: true }) } catch { /* ignore */ } }
-      }
-    })
-  } else if (params.labRetest && finalStatus !== 'approved') {
-    gates[5] = { gate: 6, name: 'dynamic_retest', passed: false, detail: `Dynamic retest skipped because static review status was "${finalStatus}".` }
-  }
-
-  return {
-    id: proposalId, runId: params.runId, findingId: params.finding.id, repo: params.repo,
-    status: finalStatus, callerCompatibility: review.callerCompatibility,
-    fixBefore: redact(authorOutput.fixBefore, params.secrets), fixAfter: redact(authorOutput.fixAfter, params.secrets),
-    diff: redact(authorOutput.diff, params.secrets), codeLocations: authorOutput.codeLocations,
-    coverageInventory: authorOutput.coverageInventory, gates,
-    reviewNotes: redact([review.reviewNotes, ...(dynamicRetestSummary ? [`Dynamic retest (${dynamicRetestVerdict}): ${dynamicRetestSummary}`] : [])].join('\n'), params.secrets),
-    dynamicRetestVerdict, dynamicRetestSummary: dynamicRetestSummary ? redact(dynamicRetestSummary, params.secrets) : undefined,
-    ...(patchBrokeHopId !== undefined ? { patchBrokeHopId } : {}),
-    ...(compositeVerdict !== undefined ? { compositeVerdict } : {}),
-    ...(compositeRetestProof ? { compositeRetestProof } : {}),
-    ...(labRevision ? { labRevision } : {}),
-    createdAt: now, updatedAt: Date.now(),
   }
 }
 
@@ -1088,4 +411,5 @@ function detectHttpPreconditionDrift(params: HttpPreconditionDriftInput): string
 
 bindPatchWorkflowHostPort({
   ...patchRetestKernel, detectHttpPreconditionDrift, buildActorDescriptor, entryHasToken,
+  extractFocusedFileContext, collectSiblingHints, detectUnconditionalCallerBreak, synthesizeGate6BaselineCaller, withGate6RunLock,
 })
