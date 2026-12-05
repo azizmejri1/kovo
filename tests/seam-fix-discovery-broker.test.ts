@@ -21,6 +21,7 @@ import { createBroker } from '../src/server/execution.ts'
 import { runAllRunDisposers } from '../src/server/run-disposers.ts'
 import { buildStaticWorkspaceSnapshot } from '../src/server/static-workspace-snapshot.ts'
 import type { Store } from '../src/server/store.ts'
+import { withEnv } from './helpers/with-env.ts'
 import { makeStore, makeTempDir, setupApprovedRun } from './v4-tier-helpers.ts'
 
 const ORIGIN = 'http://app.seam.test'
@@ -75,10 +76,9 @@ function writeTree(root: string, files: Record<string, string>): void {
   }
 }
 
-function withEnv(t: TestContext, key: string, value: string): void {
-  const prior = process.env[key]
-  process.env[key] = value
-  t.after(() => { if (prior === undefined) delete process.env[key]; else process.env[key] = prior })
+function withTestEnv(t: TestContext, key: string, value: string): void {
+  const env = withEnv({ [key]: value })
+  t.after(() => env[Symbol.dispose]())
 }
 
 function recordLedger(runId: string, url: string, method: string, disposition: 'sent' | 'denied_policy' | 'failed_network', body: string | null = null, contentType = 'application/json'): void {
@@ -236,7 +236,7 @@ describe('discovery/broker seam wiring', () => {
     const server = createServer((_req, res) => { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('ok') })
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
     t.after(() => server.close())
-    withEnv(t, 'KOVO_NETWORK_FIXTURE', `http://127.0.0.1:${(server.address() as AddressInfo).port}`)
+    withTestEnv(t, 'KOVO_NETWORK_FIXTURE', `http://127.0.0.1:${(server.address() as AddressInfo).port}`)
     const { storage } = makeStore(t, 'seam-broker-db-')
     const broker = createBroker({ storage, canaryBroker: new CanaryBroker({ storage }) })
     const runId = 'seam-broker-run'

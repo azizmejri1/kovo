@@ -1,4 +1,3 @@
-// @isolated: verify-RPC and KOVO_ALLOW_LOCAL_LAB process.env mutation
 /**
  * Architecture worker SDK, prompt contract & patch gate-6 suite.
  *
@@ -216,13 +215,13 @@ describe('C2 thin-client worker SDK', async () => {
   // ---------------------------------------------------------------------------
 
   function bindEnv(server: VerifyRpcServer): () => void {
-    const keys = [VERIFY_RPC_SOCKET_ENV, VERIFY_RPC_TOKEN_ENV, VERIFY_RPC_CONTEXT_ENV, VERIFY_NONCE_ENV] as const
-    const previous = keys.map(key => process.env[key])
-    process.env[VERIFY_RPC_SOCKET_ENV] = server.socketPath
-    process.env[VERIFY_RPC_TOKEN_ENV] = join(server.hostDir, 'token')
-    process.env[VERIFY_RPC_CONTEXT_ENV] = join(server.hostDir, 'context.json')
-    process.env[VERIFY_NONCE_ENV] = server.nonce
-    return () => keys.forEach((key, i) => { if (previous[i] === undefined) delete process.env[key]; else process.env[key] = previous[i] })
+    const env = withEnv({
+      [VERIFY_RPC_SOCKET_ENV]: server.socketPath,
+      [VERIFY_RPC_TOKEN_ENV]: join(server.hostDir, 'token'),
+      [VERIFY_RPC_CONTEXT_ENV]: join(server.hostDir, 'context.json'),
+      [VERIFY_NONCE_ENV]: server.nonce,
+    })
+    return () => env[Symbol.dispose]()
   }
 
   test('every prove_* helper verdict matches the host transcript oracle on vulnerable and hardened fixtures', async () => {

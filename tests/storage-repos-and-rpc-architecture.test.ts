@@ -67,6 +67,7 @@ import {
 import { serializeRunEventFrame, toRunEventDtoV1 } from '../src/shared/run-events.ts'
 import type { RunEventDto, RunEventWireV1 } from '../src/shared/run-events.ts'
 import { VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 // Consolidated from tests/arch-w1b-storage.test.ts.
 describe('storage primitives', () => {
@@ -384,8 +385,7 @@ describe('storage primitives', () => {
     })
 
     test('eventsResponse streams retry + v1 wire frames resuming after Last-Event-ID', async () => {
-      const prevDataDir = process.env.KOVO_DATA_DIR
-      process.env.KOVO_DATA_DIR = tempDir('sse')
+      const env = withEnv({ KOVO_DATA_DIR: tempDir('sse') })
       const db = store()
       openStores.push(db)
       try {
@@ -416,8 +416,7 @@ describe('storage primitives', () => {
         const dataLine = text.split('\n').find(line => line.startsWith('data: '))!
         assert.deepEqual(Object.keys(JSON.parse(dataLine.slice(6))).sort(), ['createdAt', 'detail', 'id', 'kind', 'message'])
       } finally {
-        if (prevDataDir === undefined) delete process.env.KOVO_DATA_DIR
-        else process.env.KOVO_DATA_DIR = prevDataDir
+        env[Symbol.dispose]()
       }
     })
   })
@@ -1086,26 +1085,15 @@ describe('kovo_verify pre-flight rejection guard', () => {
     })
     await new Promise<void>(resolve => server.listen(socketPath, resolve))
 
-    const prev = {
-      socket: process.env.KOVO_RPC_SOCKET,
-      token: process.env.KOVO_RPC_TOKEN_FILE,
-      ctx: process.env.KOVO_RPC_CONTEXT_FILE,
-      nonce: process.env.KOVO_VERIFY_NONCE,
-    }
-    process.env.KOVO_RPC_SOCKET = socketPath
-    process.env.KOVO_RPC_TOKEN_FILE = tokenFile
-    process.env.KOVO_RPC_CONTEXT_FILE = contextFile
-    process.env.KOVO_VERIFY_NONCE = 'nonce-preflight-1'
+    const env = withEnv({
+      KOVO_RPC_SOCKET: socketPath,
+      KOVO_RPC_TOKEN_FILE: tokenFile,
+      KOVO_RPC_CONTEXT_FILE: contextFile,
+      KOVO_VERIFY_NONCE: 'nonce-preflight-1',
+    })
 
     t.after(async () => {
-      if (prev.socket === undefined) delete process.env.KOVO_RPC_SOCKET
-      else process.env.KOVO_RPC_SOCKET = prev.socket
-      if (prev.token === undefined) delete process.env.KOVO_RPC_TOKEN_FILE
-      else process.env.KOVO_RPC_TOKEN_FILE = prev.token
-      if (prev.ctx === undefined) delete process.env.KOVO_RPC_CONTEXT_FILE
-      else process.env.KOVO_RPC_CONTEXT_FILE = prev.ctx
-      if (prev.nonce === undefined) delete process.env.KOVO_VERIFY_NONCE
-      else process.env.KOVO_VERIFY_NONCE = prev.nonce
+      env[Symbol.dispose]()
       await new Promise<void>(resolve => server.close(() => resolve()))
       rmSync(dir, { recursive: true, force: true })
     })

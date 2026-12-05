@@ -28,6 +28,7 @@ import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler
 import type { FlashJudgePrompt } from '../src/server/verify/confirm-veto-judge.ts'
 import type { HostCanaryMintRecord, IntraTenantRolePremise } from '../src/server/verify/inline/live-tenancy-verifier.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -75,10 +76,8 @@ async function withLive<T>(opts: {
 }
 
 const withVetoEnv = async <T>(value: string | undefined, fn: () => Promise<T>): Promise<T> => {
-  const prev = process.env.KOVO_VETO_JUDGE
-  if (value === undefined) delete process.env.KOVO_VETO_JUDGE
-  else process.env.KOVO_VETO_JUDGE = value
-  try { return await fn() } finally { if (prev === undefined) delete process.env.KOVO_VETO_JUDGE; else process.env.KOVO_VETO_JUDGE = prev }
+  using _env = withEnv({ KOVO_VETO_JUDGE: value })
+  return await fn()
 }
 
 test('KIS: live verify_claim(intra_tenant_rbac) passes kisSink through to the v11 claim adjudicator and persists a snapshot', async () => {
