@@ -61,7 +61,6 @@ export {
 } from './trace-witness-plan.ts'
 export type {
   ReplayTraceInput,
-  VictimSetupSource,
   WitnessArm,
   WitnessReplayFailure,
   WitnessReplayFailureCode,
@@ -441,7 +440,6 @@ export async function replayTraceWithHostCanaries(
     attackerPersona: plan.terminal.persona,
     victimPersona: plan.victimPersona,
     privilegedPersona: plan.privilegedPersona,
-    victimSetup: plan.victimSetup,
     rounds,
   }
 }

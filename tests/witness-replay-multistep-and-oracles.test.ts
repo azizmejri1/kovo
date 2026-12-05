@@ -1055,7 +1055,6 @@ test('setup-free intra_tenant_rbac_bfla on an admin-create mutation confirms; en
     transport: wsTransport(),
   })
   assert.ok(replay.ok, JSON.stringify(replay))
-  assert.equal(replay.victimSetup, 'setup_free')
   assert.equal(replay.privilegedPersona, 'org_a_admin')
   assert.equal(replay.victimPersona, 'org_a_admin')
   const arms = replay.rounds[0]!.arms
@@ -1136,7 +1135,7 @@ test('victim setup is back-resolved from the session log when only the attacker 
     personas: wsPersonas(origin),
     transport: wsTransport(),
   })
-  assert.ok(replay.ok && replay.victimSetup === 'back_resolved', JSON.stringify(replay))
+  assert.ok(replay.ok, JSON.stringify(replay))
   assert.equal(replay.victimPersona, 'org_b_owner')
   const r0 = replay.rounds[0]!
   const setup = r0.factLog.getExchange(r0.arms.victim_setup!)!

@@ -15,6 +15,7 @@ import type { HostCanaryMintRecord } from '../../kernel/index.ts'
 import { decodeTemplate, type CompiledRequestTemplate } from '../../protocol/request-compiler.ts'
 import type { SlotNode } from '../../protocol/slot-codec.ts'
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
+import { VERIFY_PAYLOAD_MAX_LEAF_DEPTH } from '../../run-safety-budgets.ts'
 
 export const WITNESS_REPLAY_ROUNDS = 2
 // kovo-cap: physical:WITNESS_REPLAY_EGRESS_GUARD — cited exchanges re-executed per round (bounds target egress).
@@ -25,7 +26,6 @@ export const MAX_ATTACKER_HOPS = 4
 const MAX_JSON_LEAVES = 512
 // kovo-cap: render:diagnostic detail shown to the investigator
 const DETAIL_CHARS = 240
-const MAX_JSON_DEPTH = 8
 // kovo-cap: render:longest single-token value treated as a closed-set (enum-shaped) slot value
 const ENUM_TOKEN_CHARS = 32
 /** Wire credential headers are owned by the broker (persona injection), never cloned from the recorded frame. */
@@ -103,10 +103,9 @@ export interface WitnessReplaySuccess {
   readonly attackerPersona: string
   readonly victimPersona: string
   readonly privilegedPersona: string | null
-  /** How the victim anchor was resolved: cited, back-resolved from the source log, or none (setup-free RBAC). */
-  readonly victimSetup: VictimSetupSource
   readonly rounds: readonly WitnessReplayRound[]
 }
+/** How the victim anchor was resolved: cited, back-resolved from the source log, or none (setup-free RBAC). */
 export type VictimSetupSource = 'cited' | 'back_resolved' | 'setup_free'
 export interface WitnessReplayFailure {
   readonly ok: false
@@ -249,7 +248,7 @@ export function jsonLeaves(raw: string | null | undefined): Map<string, string> 
     return out
   }
   const walk = (node: unknown, path: string, depth: number): void => {
-    if (out.size >= MAX_JSON_LEAVES || depth > MAX_JSON_DEPTH) return
+    if (out.size >= MAX_JSON_LEAVES || depth > VERIFY_PAYLOAD_MAX_LEAF_DEPTH) return
     if (node !== null && typeof node === 'object') {
       for (const [k, v] of Object.entries(node as Record<string, unknown>))
         walk(v, `${path}/${k}`, depth + 1)
