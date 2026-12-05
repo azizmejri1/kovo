@@ -17,7 +17,16 @@
  * `KOVO_KERNEL_SCAN_MEMO=0` disables the memo (always recompute).
  */
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 
@@ -26,7 +35,11 @@ export const KERNEL_SCAN_MEMO_SCHEMA = 'kovo-kernel-scan-memo-v1'
 const ENTRIES_KEPT_PER_KIND = 4
 const TS_SOURCE_RE = /\.(?:ts|tsx|mts|cts)$/
 const RELATIVE_SPEC_RE = /(?:\bfrom|\bimport)\s*\(?\s*['"](\.{1,2}\/[^'"\n]+)['"]/g
-const FIXED_INPUTS = ['scripts/kernel-manifest.json', 'scripts/path-moves.json', 'package-lock.json']
+const FIXED_INPUTS = [
+  'scripts/kernel-manifest.json',
+  'scripts/path-moves.json',
+  'package-lock.json',
+]
 const SCRIPT_SEEDS = ['scripts/gen-kernel-manifest.ts']
 
 function listTsSources(absDir: string, out: string[]): void {
