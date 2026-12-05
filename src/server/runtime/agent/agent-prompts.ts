@@ -10,7 +10,7 @@ import { DEFAULT_PROVIDER, specialistProfiles } from "../../../domain.ts"
 import type { CapabilityTier, ResponseCheckId, RoleAffinity, SpecialistProfile, ThinkingLevel } from "../../../domain.ts"
 import { boardGuardrailInstructions } from "../../board-tools.ts"
 import type { PublicObservation } from "../../boundary/transport/broker.ts"
-import { responseEvidence } from "../../response-checks.ts"
+import { buildResponseEvidence } from "../../core/ports/runtime-execution-ports.ts"
 
 export function truncateUtf8Head(text: string, maxBytes: number): string {
   const buf = Buffer.from(text, 'utf8')
@@ -512,7 +512,7 @@ export function workerInput(observation: PublicObservation, checks?: readonly Re
       prompt: JSON.stringify({ task: 'summarize observed public transport policy', observation: evidence }),
     }
   }
-  const evidence = responseEvidence(observation, checks)
+  const evidence = buildResponseEvidence(observation, checks)
   return {
     scenario: 'response-analysis' as const,
     evidence,

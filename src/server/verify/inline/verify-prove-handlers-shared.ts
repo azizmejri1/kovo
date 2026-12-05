@@ -1,0 +1,500 @@
+/**
+ * Shared `prove.*` executor seam (split from `verify-prove-handlers.ts`): the `ProveHandlerHost` contract, arm-target
+ * normalization, host-assigned arm stamps, proof transcript entries, field deltas and the differential arm
+ * template / identity-parity helpers every host proof executor uses.
+ */
+import type { ArmProvenance } from '../../evidence-provenance.ts'
+import type { NonceBinding } from '../../nonce-ledger.ts'
+import { isReservedEvidenceRole } from '../../host-fact-log.ts'
+import {
+  defaultHostMintedOracle,
+  exactPathnameOf,
+  type HostMintedBooleanPairChallenge,
+  type HostMintedExpressionChallenge,
+  type HostMintedRedirectCanary,
+  type HostMintedTimingChallenge,
+  type HostStampedBooleanPair,
+} from '../../proof-receipt.ts'
+import { asRecord, TranscriptStore, type VerifyCanaryBroker } from '../../verify-claims.ts'
+
+export type ProveHttpExchangeResult = {
+  exchangeId: string
+  status: number
+  method: string
+  pathAndQuery: string
+  headers: Record<string, string>
+  body: string
+  bodyPreview: string
+  bodyBytes: number
+  bodySha256: string
+  durationMs: number
+  personaHandle: string | null
+}
+
+export interface ProveHttpExchangeStamps {
+  hostExpressionChallenge?: HostMintedExpressionChallenge
+  hostBooleanPair?: HostStampedBooleanPair
+  timingChallenge?: HostMintedTimingChallenge
+  redirectCanary?: HostMintedRedirectCanary
+  redirectCanaryHost?: string | null
+  armProvenance?: ArmProvenance
+  hostAssignedArm?: 'control' | 'probe' | 'setup' | 'cleanup'
+}
+
+export interface ProveHandlerHost {
+  readonly runId: string
+  readonly transcript: TranscriptStore
+  readonly defaultOrigin: string | undefined
+  readonly canaryBroker: VerifyCanaryBroker | undefined
+  readonly diffDigestKey?: string
+  runHttpExchange(
+    args: Record<string, unknown>,
+    nonce: string,
+    stamps?: ProveHttpExchangeStamps,
+  ): Promise<ProveHttpExchangeResult>
+  exchangeViewFromTranscript?(exchangeId: string): ProveHttpExchangeResult | null
+  /** Host-attested clean-session flag for a recorded exchange (`undefined` when the host cannot attest). */
+  exchangeCleanSession?(exchangeId: string): boolean | undefined
+  runOob(args: Record<string, unknown>): Promise<unknown>
+  runRace(args: Record<string, unknown>, nonce: string): Promise<unknown>
+  scrubRecord<T>(value: T): T
+}
+
+function requireHostRunId(host: ProveHandlerHost): string {
+  const runId = typeof host.runId === 'string' ? host.runId.trim() : ''
+  if (!runId) throw new Error('ProveHandlerHost.runId is required for per-run HMAC nonce minting.')
+  return runId
+}
+
+export function proveMintBinding(host: ProveHandlerHost): { runId: string; origin?: string } {
+  return {
+    runId: requireHostRunId(host),
+    ...(host.defaultOrigin ? { origin: host.defaultOrigin } : {}),
+  }
+}
+
+export function targetBindingFromArgs(
+  host: ProveHandlerHost,
+  armArgs: Record<string, unknown>,
+  param?: string,
+  armRole?: string,
+): Omit<NonceBinding, 'oracleId'> {
+  const origin =
+    typeof armArgs.origin === 'string' && armArgs.origin ? armArgs.origin : host.defaultOrigin
+  const method =
+    typeof armArgs.method === 'string' && armArgs.method ? armArgs.method.toUpperCase() : 'GET'
+  const route = exactPathnameOf(typeof armArgs.path === 'string' ? armArgs.path : '/')
+  return {
+    runId: requireHostRunId(host),
+    ...(origin ? { origin } : {}),
+    method,
+    route,
+    ...(param ? { param } : {}),
+    ...(armRole ? { armRole } : {}),
+  }
+}
+
+/** R3-16 (B1): Post-send exchange binding — derives a non-transferable child stamp bound to `exchangeId` and persists it on `host.transcript`. */
+export function bindDifferentialExchangeStamp(
+  host: ProveHandlerHost,
+  exchangeId: string,
+  targetBind: Omit<NonceBinding, 'oracleId'>,
+  opts: {
+    booleanPair?: HostMintedBooleanPairChallenge | null
+    boolArm?: 'baseline' | 'true' | 'false'
+    timingChallenge?: HostMintedTimingChallenge | null
+    timingArm?: 'control' | 'probe'
+  },
+): void {
+  const boundBool =
+    opts.booleanPair && opts.boolArm
+      ? defaultHostMintedOracle.stampBooleanPairArm(opts.booleanPair, opts.boolArm, {
+          ...targetBind,
+          exchangeId,
+        })
+      : undefined
+  const boundTiming =
+    opts.timingChallenge && opts.timingArm
+      ? defaultHostMintedOracle.stampTimingChallengeArm(opts.timingChallenge, opts.timingArm, {
+          ...targetBind,
+          exchangeId,
+        })
+      : undefined
+  if (boundBool || boundTiming) {
+    host.transcript.updateHostStamps(exchangeId, {
+      ...(boundBool ? { hostBooleanPair: boundBool } : {}),
+      ...(boundTiming ? { hostTimingStamp: boundTiming } : {}),
+    })
+  }
+}
+
+export function hostAssignedStamp(
+  arm: 'control' | 'probe' | 'setup' | 'cleanup',
+  extra?: Omit<ProveHttpExchangeStamps, 'armProvenance' | 'hostAssignedArm'>,
+): ProveHttpExchangeStamps {
+  return { ...(extra ?? {}), armProvenance: 'host_assigned', hostAssignedArm: arm }
+}
+
+export function parseJsonSafe(raw: unknown): unknown {
+  if (typeof raw !== 'string' || !raw) return undefined
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return undefined
+  }
+}
+
+export function cleanPersona(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (!trimmed || /^(?:anonymous|anon|unauthenticated|none)$/i.test(trimmed)) return undefined
+  return trimmed
+}
+
+function normalizeBodyAndHeaders(
+  rawBody: unknown,
+  rawHeaders?: Record<string, string>,
+): { body?: string; headers?: Record<string, string> } {
+  const headers = rawHeaders ? { ...rawHeaders } : undefined
+  if (rawBody === undefined || rawBody === null) return { ...(headers ? { headers } : {}) }
+  if (typeof rawBody === 'string') return { body: rawBody, ...(headers ? { headers } : {}) }
+  const serialized = JSON.stringify(rawBody)
+  const hasContentType = Object.keys(headers ?? {}).some(k => k.toLowerCase() === 'content-type')
+  const nextHeaders = hasContentType
+    ? headers
+    : { 'content-type': 'application/json', ...(headers ?? {}) }
+  return { body: serialized, ...(nextHeaders ? { headers: nextHeaders } : {}) }
+}
+
+export function normalizeArmTarget(
+  defaultOrigin: string | undefined,
+  input: unknown,
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  const split = (
+    rawTarget: unknown,
+    fallbackOrigin?: string,
+  ): { origin?: string; path: string } => {
+    if (typeof rawTarget === 'string') {
+      const trimmed = rawTarget.trim()
+      if (!trimmed) throw new Error('HTTP target path/URL must be non-empty.')
+      if (/^https?:\/\//i.test(trimmed)) {
+        const url = new URL(trimmed)
+        return { origin: url.origin, path: url.pathname + url.search }
+      }
+      const path = trimmed.startsWith('/') ? trimmed : `/${trimmed}`
+      return { ...(fallbackOrigin ? { origin: fallbackOrigin } : {}), path }
+    }
+    const rec = asRecord(rawTarget)
+    if (!rec) throw new Error('HTTP target requires a path/URL string or object.')
+    const direct = rec.url ?? rec.path ?? rec.pathAndQuery ?? rec.endpoint ?? rec.route
+    if (typeof direct === 'string' && direct.trim()) {
+      const res = split(direct, typeof rec.origin === 'string' ? rec.origin : fallbackOrigin)
+      return {
+        ...(typeof rec.origin === 'string'
+          ? { origin: rec.origin }
+          : res.origin
+            ? { origin: res.origin }
+            : {}),
+        path: res.path,
+      }
+    }
+    if (rec.target !== undefined) {
+      const nested = split(rec.target, typeof rec.origin === 'string' ? rec.origin : fallbackOrigin)
+      return {
+        ...(typeof rec.origin === 'string'
+          ? { origin: rec.origin }
+          : nested.origin
+            ? { origin: nested.origin }
+            : {}),
+        path: nested.path,
+      }
+    }
+    throw new Error('HTTP target requires a path/URL string or object.')
+  }
+
+  const rec = asRecord(input)
+  const nestedOpts = rec && asRecord(rec.options) ? (rec.options as Record<string, unknown>) : {}
+  const targetSrc =
+    rec && rec.target !== undefined && (rec.options !== undefined || typeof rec.target !== 'string')
+      ? rec.target
+      : input
+  const target = split(targetSrc, defaultOrigin)
+  const merged: Record<string, unknown> = { ...(rec ?? {}), ...nestedOpts, ...overrides }
+  const rawHeaders = asRecord(merged.headers) as Record<string, string> | null
+  const { body, headers } = normalizeBodyAndHeaders(merged.body, rawHeaders ?? undefined)
+  const rawPersona = merged.persona ?? merged.as_persona ?? merged.as
+  const persona = cleanPersona(rawPersona)
+  const role =
+    typeof merged.sessionGroupRole === 'string'
+      ? merged.sessionGroupRole
+      : typeof merged.role === 'string'
+        ? merged.role
+        : undefined
+  const followRedirects =
+    typeof merged.followRedirects === 'boolean'
+      ? merged.followRedirects
+      : typeof merged.follow_redirects === 'boolean'
+        ? merged.follow_redirects
+        : undefined
+  return {
+    ...(target.origin ? { origin: target.origin } : {}),
+    path: target.path,
+    method:
+      typeof merged.method === 'string' && merged.method.trim()
+        ? merged.method.trim().toUpperCase()
+        : 'GET',
+    ...(headers ? { headers } : {}),
+    ...(body !== undefined ? { body } : {}),
+    ...(persona ? { persona } : {}),
+    ...(typeof merged.session === 'string' && merged.session ? { session: merged.session } : {}),
+    ...(role ? { sessionGroupRole: role } : {}),
+    ...(followRedirects !== undefined ? { followRedirects } : {}),
+    ...(merged.capability !== undefined ? { capability: merged.capability } : {}),
+    ...(merged.authMutation !== undefined ? { authMutation: merged.authMutation } : {}),
+    ...(typeof merged.entityId === 'string' && merged.entityId.trim()
+      ? { entityId: merged.entityId.trim() }
+      : {}),
+    ...(typeof merged.correlationId === 'string' && merged.correlationId.trim()
+      ? { correlationId: merged.correlationId.trim() }
+      : {}),
+    ...(Array.isArray(merged.correlationIds) ? { correlationIds: merged.correlationIds } : {}),
+    ...(typeof merged.evidenceRole === 'string' &&
+    merged.evidenceRole.trim() &&
+    !isReservedEvidenceRole(merged.evidenceRole)
+      ? { evidenceRole: merged.evidenceRole.trim() }
+      : {}),
+    ...(typeof merged.replayAttempt === 'string' && merged.replayAttempt.trim()
+      ? { replayAttempt: merged.replayAttempt.trim() }
+      : {}),
+  }
+}
+
+export function proofEntry(
+  role: string,
+  ex: {
+    exchangeId?: string
+    personaHandle?: string | null
+    method?: string | null
+    pathAndQuery?: string | null
+    status?: number | null
+    durationMs?: number
+  } | null,
+  note?: string,
+): Record<string, unknown> {
+  return {
+    exchangeId: ex?.exchangeId ?? '',
+    role,
+    personaHandle: ex?.personaHandle ?? null,
+    method: ex?.method ?? null,
+    pathAndQuery: ex?.pathAndQuery ?? null,
+    status: ex?.status ?? null,
+    durationMs: ex?.durationMs ?? 0,
+    ...(note ? { note } : {}),
+  }
+}
+
+export function readFieldValue(value: unknown, path: string): { found: boolean; value?: unknown } {
+  const parts: Array<string | number> = []
+  for (const raw of path.replace(/\[(\d+)\]/g, '.$1').split('.')) {
+    if (!raw) continue
+    parts.push(/^\d+$/.test(raw) ? Number(raw) : raw)
+  }
+  let current: unknown = value
+  for (const part of parts) {
+    if (current === null || typeof current !== 'object') return { found: false }
+    if (Array.isArray(current)) {
+      if (typeof part !== 'number' || part < 0 || part >= current.length) return { found: false }
+      current = current[part]
+      continue
+    }
+    if (!(part in (current as Record<string, unknown>))) return { found: false }
+    current = (current as Record<string, unknown>)[String(part)]
+  }
+  return { found: true, value: current }
+}
+
+export function computeFieldDelta(
+  before: unknown,
+  after: unknown,
+): { changedFields: string[]; added: string[]; removed: string[] } {
+  const flatten = (
+    val: unknown,
+    prefix = '',
+    out = new Map<string, string>(),
+    depth = 0,
+  ): Map<string, string> => {
+    if (out.size >= 512 || depth > 6) return out
+    if (val === null || typeof val !== 'object') {
+      if (prefix) out.set(prefix, JSON.stringify(val))
+      return out
+    }
+    if (Array.isArray(val)) {
+      val.slice(0, 64).forEach((child, idx) => flatten(child, `${prefix}[${idx}]`, out, depth + 1))
+      return out
+    }
+    for (const [k, child] of Object.entries(val as Record<string, unknown>)) {
+      flatten(child, prefix ? `${prefix}.${k}` : k, out, depth + 1)
+    }
+    return out
+  }
+  const bf = flatten(before)
+  const af = flatten(after)
+  const changedFields: string[] = []
+  const added: string[] = []
+  const removed: string[] = []
+  for (const [p, v] of af) {
+    if (!bf.has(p)) added.push(p)
+    else if (bf.get(p) !== v) changedFields.push(p)
+  }
+  for (const p of bf.keys()) if (!af.has(p)) removed.push(p)
+  return { changedFields, added, removed }
+}
+
+export function rawEvidenceRoleOf(spec: unknown): string | null {
+  const rec = asRecord(spec)
+  if (!rec) return null
+  const nested = asRecord(rec.options)
+  const raw = nested?.evidenceRole ?? nested?.evidence_role ?? rec.evidenceRole ?? rec.evidence_role
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : null
+}
+
+export function renderTemplateStrings(
+  value: unknown,
+  replacements: Readonly<Record<string, string>>,
+): unknown {
+  const apply = (text: string): string => {
+    let out = text
+    for (const [needle, replacement] of Object.entries(replacements)) {
+      if (out.includes(needle)) out = out.split(needle).join(replacement)
+    }
+    return out
+  }
+  if (typeof value === 'string') return apply(value)
+  if (Array.isArray(value)) return value.map(item => renderTemplateStrings(item, replacements))
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = renderTemplateStrings(v, replacements)
+    }
+    return out
+  }
+  return value
+}
+
+export function hasAnyPlaceholder(value: unknown, placeholders: readonly string[]): boolean {
+  const serialized = typeof value === 'string' ? value : JSON.stringify(value ?? '')
+  return placeholders.some(p => serialized.includes(p))
+}
+
+export function paramMapFromArmArgs(armArgs: Record<string, unknown>): Record<string, string> {
+  const out: Record<string, string> = {}
+  const pathStr = String(armArgs.path ?? '/')
+  const qIdx = pathStr.indexOf('?')
+  if (qIdx >= 0) {
+    for (const [k, v] of new URLSearchParams(pathStr.slice(qIdx + 1)).entries()) {
+      out[k] = v
+    }
+  }
+  if (typeof armArgs.body === 'string' && armArgs.body.trim()) {
+    const parsed = parseJsonSafe(armArgs.body)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const flatten = (val: unknown, prefix = '', depth = 0): void => {
+        if (depth > 4 || val === null || val === undefined) return
+        if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
+          out[`body:${prefix || '$'}`] = String(val)
+          return
+        }
+        if (Array.isArray(val)) {
+          val.slice(0, 16).forEach((item, idx) => flatten(item, `${prefix}[${idx}]`, depth + 1))
+          return
+        }
+        if (typeof val === 'object') {
+          for (const [k, child] of Object.entries(val as Record<string, unknown>)) {
+            flatten(child, prefix ? `${prefix}.${k}` : k, depth + 1)
+          }
+        }
+      }
+      flatten(parsed)
+    } else if (armArgs.body.includes('=')) {
+      for (const [k, v] of new URLSearchParams(armArgs.body).entries()) {
+        out[`body:${k}`] = v
+      }
+    } else {
+      out['body:$'] = armArgs.body
+    }
+  }
+  return out
+}
+
+export function checkArmIdentityParity(
+  defaultOrigin: string | undefined,
+  controlArgs: Record<string, unknown>,
+  probeArgs: Record<string, unknown>,
+): { ok: true; differingParam: string } | { ok: false; reason: string } {
+  const ctlOrigin = String(controlArgs.origin ?? defaultOrigin ?? '')
+    .trim()
+    .toLowerCase()
+  const prbOrigin = String(probeArgs.origin ?? defaultOrigin ?? '')
+    .trim()
+    .toLowerCase()
+  if (ctlOrigin !== prbOrigin) {
+    return {
+      ok: false,
+      reason: `origin mismatch (${ctlOrigin || 'none'} vs ${prbOrigin || 'none'})`,
+    }
+  }
+  if (
+    String(controlArgs.method ?? 'GET').toUpperCase() !==
+    String(probeArgs.method ?? 'GET').toUpperCase()
+  ) {
+    return {
+      ok: false,
+      reason: `method mismatch (${String(controlArgs.method)} vs ${String(probeArgs.method)})`,
+    }
+  }
+  const ctlPath = exactPathnameOf(String(controlArgs.path ?? '/'))
+  const prbPath = exactPathnameOf(String(probeArgs.path ?? '/'))
+  if (ctlPath !== prbPath) {
+    return { ok: false, reason: `path mismatch (${ctlPath} vs ${prbPath})` }
+  }
+  if ((controlArgs.persona ?? null) !== (probeArgs.persona ?? null)) {
+    return {
+      ok: false,
+      reason: `persona mismatch (${String(controlArgs.persona ?? 'anon')} vs ${String(probeArgs.persona ?? 'anon')})`,
+    }
+  }
+  if ((controlArgs.session ?? null) !== (probeArgs.session ?? null)) {
+    return {
+      ok: false,
+      reason: `session mismatch (${String(controlArgs.session ?? 'none')} vs ${String(probeArgs.session ?? 'none')})`,
+    }
+  }
+  if (
+    JSON.stringify(controlArgs.capability ?? null) !== JSON.stringify(probeArgs.capability ?? null)
+  ) {
+    return { ok: false, reason: 'capability set mismatch across control and probe arms' }
+  }
+  const ctlParams = paramMapFromArmArgs(controlArgs)
+  const prbParams = paramMapFromArmArgs(probeArgs)
+  const allKeys = [...new Set([...Object.keys(ctlParams), ...Object.keys(prbParams)])].sort()
+  const diffKeys = allKeys.filter(k => ctlParams[k] !== prbParams[k])
+  if (diffKeys.length !== 1) {
+    return {
+      ok: false,
+      reason:
+        diffKeys.length === 0
+          ? 'control and probe parameters are identical (need exactly 1 differing parameter)'
+          : `control and probe differ in ${diffKeys.length} parameters (${diffKeys.join(', ')}); need exactly 1`,
+    }
+  }
+  const soleKey = diffKeys[0]!
+  // Check remaining query/body key shape parity
+  for (const k of allKeys) {
+    if (k === soleKey) continue
+    if (ctlParams[k] !== prbParams[k]) {
+      return { ok: false, reason: `request shape mismatch on parameter "${k}"` }
+    }
+  }
+  return { ok: true, differingParam: soleKey }
+}

@@ -38,18 +38,6 @@
       ]
     },
     {
-      "hash": "2585947eeae909a9",
-      "lines": 6,
-      "files": [
-        "src/server/runtime/sandbox/container-supervisor.ts",
-        "src/server/runtime/sandbox/worker-backend.ts"
-      ],
-      "sampleNames": [
-        "normalizeDockerLabel",
-        "normalizeLabelValue"
-      ]
-    },
-    {
       "hash": "3a68cbf432ca8f36",
       "lines": 7,
       "files": [
@@ -93,18 +81,6 @@
       "sampleNames": [
         "runnerSleepAbortable",
         "sleepAbortable"
-      ]
-    },
-    {
-      "hash": "70196eb4881e3493",
-      "lines": 8,
-      "files": [
-        "src/server/runtime/sandbox/container-supervisor.ts",
-        "src/server/runtime/sandbox/worker-backend.ts"
-      ],
-      "sampleNames": [
-        "currentPidNamespace",
-        "readSupervisorPidNamespace"
       ]
     },
     {
@@ -224,18 +200,6 @@
       "sampleNames": [
         "sameNamedSecretList",
         "sameSecretEntries"
-      ]
-    },
-    {
-      "hash": "fb8f8fef78378538",
-      "lines": 12,
-      "files": [
-        "src/server/runtime/sandbox/container-supervisor.ts",
-        "src/server/runtime/sandbox/worker-backend.ts"
-      ],
-      "sampleNames": [
-        "readProcStartTicks",
-        "readSupervisorStartTicks"
       ]
     }
   ],

@@ -1,12 +1,12 @@
 /**
  * Linux Docker worker backend facade (Council 15 split). The mechanism lives in `worker-backend-{types,docker,
- * helpers,exec,session}.ts`; this module is the single host-policy root: it owns every `process.env` read, the
- * process-exit live-resource ledger, owner-PID liveness, the container-create argument builder, and the stale
- * container reaper, injects them as one `WorkerHost`, and re-exports the unchanged public surface.
+ * helpers,exec,session,mounts,owner}.ts`; this module is the single host-policy root: it owns every `process.env`
+ * read, the process-exit live-resource ledger, the container-create argument builder, and the stale container reaper,
+ * injects them as one `WorkerHost`, and re-exports the unchanged public surface.
  */
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { chmodSync, chownSync, existsSync, lstatSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { chmodSync, chownSync, existsSync, lstatSync, mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import type { z } from 'zod'
@@ -17,13 +17,14 @@ import { PTC_CONTAINER_DIR, ptcExecRequestSchema, ptcExecResultSchema, type PtcE
 import { SANDBOX_RUNTIMES } from './runtimes/index.ts' // W1-C SandboxRuntime SPI registry (docker + process)
 import { WORKER_IPC_CONTAINER_DIR } from './worker-ipc.ts'
 import { VERIFY_ROOT_CONTAINER_DIR } from './run-container-pool.ts'
-import {
-  VERIFY_RPC_CONTAINER_DIR, VERIFY_RPC_CONTEXT_ENV, VERIFY_RPC_CONTEXT_NAME, VERIFY_RPC_SOCKET_ENV, VERIFY_RPC_SOCKET_NAME,
-  VERIFY_RPC_TOKEN_ENV, VERIFY_RPC_TOKEN_NAME,
-} from '../../core/ports/runtime-and-boundary.ts'
-import { prepareVerifyScript } from '../../verify/rpc/verify-rpc.ts'
+import { VERIFY_RPC_CONTEXT_NAME, VERIFY_RPC_SOCKET_NAME, VERIFY_RPC_TOKEN_NAME } from '../../core/ports/runtime-and-boundary.ts'
+import { prepareVerifyScript } from '../../core/ports/runtime-execution-ports.ts'
 import * as sandboxDocker from './worker-backend-docker.ts'
 import { clamp, formatWorkerFailure, isContainerUid10001 } from './worker-backend-docker.ts'
+import { resolveExistingReposDir, resolveReposMountArgs, resolveRpcMountArgs } from './worker-backend-mounts.ts'
+import {
+  currentPidNamespace, inspectWorkerImageIdentity, isOwnerPidAlive, isOwnerProvablyDead, parseOwnerPid, readProcStartTicks,
+} from './worker-backend-owner.ts'
 import * as sandboxHelpers from './worker-backend-helpers.ts'
 import { MAX_WARM_POOL_CAPACITY } from './worker-backend-helpers.ts'
 import type { LinuxWorkerBackendInput } from './worker-backend-exec.ts'
@@ -58,95 +59,10 @@ export { DEFAULT_MAX_STAGE_BYTES, DEFAULT_MAX_STAGE_DEPTH, DEFAULT_MAX_STAGE_FIL
 export { MAX_WARM_POOL_CAPACITY }
 export { MAX_ACTIVE_WARM_POOLS } from './worker-backend-exec.ts'
 export { ptcExecRequestSchema, ptcExecResultSchema, type PtcExecRequest, type PtcExecResult }
+export { currentPidNamespace, isOwnerPidAlive, isOwnerProvablyDead, readProcStartTicks } from './worker-backend-owner.ts'
 import type * as WorkerProtocol from '../../../../worker/protocol.ts' // compile-time host <-> worker wire parity only (erased at runtime)
 type _WorkerProtocolParity = WorkerProtocol.AssertProtocolParity<[WorkerProtocol.ProtocolParity<WorkerJob, WorkerProtocol.WorkerJob>, WorkerProtocol.ProtocolParity<WorkerResult, WorkerProtocol.WorkerResult>, WorkerProtocol.ProtocolParity<SastEngine, WorkerProtocol.SastEngine>, WorkerProtocol.ProtocolParity<SastSeverity, WorkerProtocol.SastSeverity>, WorkerProtocol.ProtocolParity<SastFinding, WorkerProtocol.SastFinding>, WorkerProtocol.ProtocolParity<SastScanRequest, WorkerProtocol.SastScanRequest>, WorkerProtocol.ProtocolParity<SastScanResult, WorkerProtocol.SastScanResult>, WorkerProtocol.ProtocolParity<OfflineScriptRequest, WorkerProtocol.OfflineScriptRequest>, WorkerProtocol.ProtocolParity<OfflineScriptResult, WorkerProtocol.OfflineScriptResult>, WorkerProtocol.ProtocolParity<VerifyScriptRequest, WorkerProtocol.HostVerifyScriptRequest>, WorkerProtocol.ProtocolParity<VerifyScriptResult, WorkerProtocol.VerifyScriptResult>, WorkerProtocol.ProtocolParity<PtcExecRequest, WorkerProtocol.HostPtcExecRequest>, WorkerProtocol.ProtocolParity<PtcExecResult, WorkerProtocol.PtcExecResult>, WorkerProtocol.ProtocolParity<AstVerifyRequest, WorkerProtocol.AstVerifyRequest>, WorkerProtocol.ProtocolParity<AstVerifyResult, WorkerProtocol.AstVerifyResult>, WorkerProtocol.ProtocolParity<CallGraphRequest, WorkerProtocol.CallGraphRequest>, WorkerProtocol.ProtocolParity<CallGraphResult, WorkerProtocol.HostCallGraphResult>, WorkerProtocol.ProtocolParity<z.infer<typeof callGraphSinkKindSchema>, WorkerProtocol.CallGraphSinkKind>]>
 
-/** Read current process PID namespace (`pid:[...]`), or `null` when `/proc` is unavailable. */
-export function currentPidNamespace(): string | null {
-  try {
-    const link = readlinkSync('/proc/self/ns/pid').trim()
-    return link || null
-  } catch {
-    return null
-  }
-}
-
-/** Read process start ticks (field 22 of `/proc/<pid>/stat`), or `null` when unavailable. */
-export function readProcStartTicks(pid: number | 'self' = 'self'): string | null {
-  try {
-    const raw = readFileSync(`/proc/${pid}/stat`, 'utf8')
-    const closeParen = raw.lastIndexOf(')')
-    if (closeParen < 0) return null
-    const rest = raw.slice(closeParen + 1).trim().split(/\s+/)
-    const startTicks = rest[19]
-    return startTicks && /^\d+$/.test(startTicks) ? startTicks : null
-  } catch {
-    return null
-  }
-}
-
-function normalizeDockerLabel(raw: string | undefined): string | null {
-  if (!raw) return null
-  const trimmed = raw.trim()
-  if (!trimmed || trimmed === '<no value>') return null
-  return trimmed
-}
-
-/**
- * Return `true` if host `pid` is still alive, `false` when definitely dead (`ESRCH`).
- * `EPERM` means the process exists under another UID, so we fail safe and treat it as alive.
- */
-export function isOwnerPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException | undefined)?.code
-    if (code === 'ESRCH') return false
-    return true
-  }
-}
-
-/**
- * Namespace-safe owner liveness check (H-31):
- * - Returns `true` when the owner is provably dead in the **same** PID namespace
- *   (`ESRCH` or recycled PID whose `/proc/<pid>/stat` start time changed).
- * - Returns `false` when the owner is alive in the **same** PID namespace.
- * - Returns `null` when the container belongs to a **foreign** PID namespace (e.g. host CLI vs
- *   DooD container) so callers fall back to a foreign TTL instead of misreading `ESRCH`.
- */
-export function isOwnerProvablyDead(
-  owner: { pid: number; pidNs?: string | null; startTime?: string | null },
-  options: {
-    currentPidNs?: string | null
-    isPidAlive?: (pid: number) => boolean
-    readPidStartTime?: (pid: number) => string | null
-  } = {},
-): boolean | null {
-  const pidNs = normalizeDockerLabel(owner.pidNs ?? undefined)
-  const currentNs = options.currentPidNs !== undefined ? options.currentPidNs : currentPidNamespace()
-  if (pidNs !== null && (!currentNs || pidNs !== currentNs)) {
-    return null
-  }
-  const checkAlive = options.isPidAlive ?? isOwnerPidAlive
-  if (!checkAlive(owner.pid)) return true
-  const expectedStart = normalizeDockerLabel(owner.startTime ?? undefined)
-  if (expectedStart !== null) {
-    const readStart = options.readPidStartTime ?? readProcStartTicks
-    const liveStart = readStart(owner.pid)
-    if (liveStart !== null && liveStart !== expectedStart) return true
-  }
-  return false
-}
-
-function parseOwnerPid(raw: string | undefined): number | null {
-  if (!raw) return null
-  const trimmed = raw.trim()
-  if (!/^\d+$/.test(trimmed)) return null
-  const pid = Number(trimmed)
-  return Number.isSafeInteger(pid) && pid > 0 ? pid : null
-}
 const processSessionId = randomUUID()
 const liveContainers = new Set<string>()
 const liveStagedRepoDirs = new Set<string>()
@@ -216,10 +132,8 @@ export function installLiveExitHooks(options: LiveExitHookOptions = {}): Install
 function ensureLiveExitHooks() {
   if (liveExitHookInstalled) return
   liveExitHookInstalled = true
-  // Remove any container this process created but did not get to start/close
-  // (for example an aborted session between `docker create` and `docker start`,
-  // or a Playwright-owned server terminated with SIGTERM). Shutdown cleanup is strictly bounded so
-  // a slow/unreachable Docker daemon can never block process exit (and E2E teardown).
+  // Reap containers this process created but never started/closed (aborted `docker create` -> `start`, a SIGTERM'd
+  // Playwright server); shutdown cleanup is strictly bounded so a slow Docker daemon never blocks exit/E2E teardown.
   installLiveExitHooks()
 }
 function trackLiveContainer(name: string) {
@@ -241,7 +155,7 @@ const workerHost: WorkerHost = {
   trackLiveStagedRepoDir,
   dockerCliRunner: docker,
   workerContainerCreateArgs,
-  inspectWorkerImageIdentity: imageRef => inspectWorkerImageIdentitySync(imageRef),
+  inspectWorkerImageIdentity: imageRef => inspectWorkerImageIdentity(imageRef, dockerEnv()),
   sharedWarmPool: input => sharedWarmPool(input),
   dockerEnv: () => dockerEnv(),
   dockerVerifyHardwareCap: () => computeDockerVerifyHardwareCap(),
@@ -308,11 +222,7 @@ export function computeDockerVerifyHardwareCap(input: {
 }
 export function dockerHost(env: NodeJS.ProcessEnv = process.env): string { return sandboxDocker.dockerHost(env) }
 export function dockerEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  return {
-    PATH: env.PATH,
-    DOCKER_HOST: dockerHost(env),
-    XDG_RUNTIME_DIR: env.XDG_RUNTIME_DIR,
-  }
+  return { PATH: env.PATH, DOCKER_HOST: dockerHost(env), XDG_RUNTIME_DIR: env.XDG_RUNTIME_DIR }
 }
 export function resolveDoodScratchConfig(env: NodeJS.ProcessEnv = process.env): DoodScratchConfig | null {
   return sandboxDocker.resolveDoodScratchConfig(env)
@@ -442,7 +352,6 @@ function docker(args: string[], signal: AbortSignal, input?: string) {
   })
 }
 
-
 /** The real CLI executor, exported so Docker-gated tests can wrap it (e.g. force a start failure). */
 export const dockerCliRunner: DockerRunner = docker
 
@@ -466,19 +375,8 @@ export function prepareReposMount(
   reposDir?: string,
   doodOptions?: StageReposLimits & { sessionId?: string; env?: NodeJS.ProcessEnv },
 ): PreparedReposMount | null {
-  if (!reposDir) return null
-  if (/[\0,\r\n]/.test(reposDir)) {
-    throw new Error('Invalid repository mount path.')
-  }
-  if (!existsSync(reposDir)) return null
-  const st = statSync(reposDir)
-  if (!st.isDirectory()) {
-    throw new Error('Repository mount path must be an existing directory.')
-  }
-  const resolved = realpathSync(reposDir)
-  if (/[\0,\r\n]/.test(resolved)) {
-    throw new Error('Invalid resolved repository mount path.')
-  }
+  const resolved = resolveExistingReposDir(reposDir)
+  if (!resolved) return null
   const env = doodOptions?.env ?? process.env
   const stageLimits = sandboxHelpers.resolveStageLimits({ ...doodOptions, env })
   const dood = resolveDoodScratchConfig(env)
@@ -516,23 +414,6 @@ export function prepareReposMount(
       sandboxDocker.cleanupSessionSubdir(mountDir, env)
     },
   }
-}
-
-function resolveReposMountArgs(reposDir?: string, env?: NodeJS.ProcessEnv): string[] {
-  if (!reposDir) return []
-  if (/[\0,\r\n]/.test(reposDir)) {
-    throw new Error('Invalid repository mount path.')
-  }
-  if (!existsSync(reposDir)) return []
-  const st = statSync(reposDir)
-  if (!st.isDirectory()) {
-    throw new Error('Repository mount path must be an existing directory.')
-  }
-  const resolved = realpathSync(reposDir)
-  if (/[\0,\r\n]/.test(resolved)) {
-    throw new Error('Invalid resolved repository mount path.')
-  }
-  return ['--mount', resolveDoodMountArg(resolved, '/repos', { readonly: true, env })]
 }
 
 /**
@@ -576,22 +457,6 @@ export function ensureRpcMountReadable(rpcDir: string): string {
 }
 
 /**
- * Mount the per-session verification RPC directory read-only at `/kovo-rpc`. The socket is
- * the only egress a `--network none` verification script needs; the rest of the container stays
- * read-only and the script never receives a persona credential (Layer 1 injects it).
- */
-function resolveRpcMountArgs(rpcDir?: string, env?: NodeJS.ProcessEnv): string[] {
-  if (!rpcDir) return []
-  const resolved = ensureRpcMountReadable(rpcDir)
-  return [
-    '--mount', resolveDoodMountArg(resolved, VERIFY_RPC_CONTAINER_DIR, { readonly: true, env }),
-    '--env', `${VERIFY_RPC_SOCKET_ENV}=${VERIFY_RPC_CONTAINER_DIR}/${VERIFY_RPC_SOCKET_NAME}`,
-    '--env', `${VERIFY_RPC_TOKEN_ENV}=${VERIFY_RPC_CONTAINER_DIR}/${VERIFY_RPC_TOKEN_NAME}`,
-    '--env', `${VERIFY_RPC_CONTEXT_ENV}=${VERIFY_RPC_CONTAINER_DIR}/${VERIFY_RPC_CONTEXT_NAME}`,
-  ]
-}
-
-/**
  * The single container-create argument builder (cold and warm-pool containers share it, so
  * security flags can never drift between the two paths).
  */
@@ -619,8 +484,8 @@ export function workerContainerCreateArgs(input: ContainerArgsInput): string[] {
     '--cpus', String(cpus),
     '--memory', `${memoryMb}m`, '--memory-swap', `${memoryMb}m`,
     '--tmpfs', `/tmp:rw,nosuid,nodev,noexec,size=${tmpfsMb}m,mode=1777`,
-    ...resolveReposMountArgs(options?.reposDir, input.env),
-    ...resolveRpcMountArgs(options?.rpcMountDir, input.env),
+    ...resolveReposMountArgs(options?.reposDir, input.env ?? process.env),
+    ...(options?.rpcMountDir ? resolveRpcMountArgs(ensureRpcMountReadable(options.rpcMountDir), input.env ?? process.env) : []),
     ...(input.verifyRootHostDir ? ['--mount', resolveDoodMountArg(realpathSync(input.verifyRootHostDir), `${VERIFY_ROOT_CONTAINER_DIR}/rpc`, { readonly: true, env: input.env })] : []),
     ...(input.ptcHostDir && !options?.rpcMountDir && !input.verifyRootHostDir ? ['--mount', resolveDoodMountArg(realpathSync(input.ptcHostDir), PTC_CONTAINER_DIR, { readonly: true, env: input.env })] : []),
     ...(input.ipcDir
@@ -730,24 +595,6 @@ export class WarmWorkerPool extends sandboxHelpers.WarmWorkerPoolCore {
     }
     await super.close()
   }
-}
-
-/** Lazy, process-cached `docker image inspect` lookup keyed by image ref (never fabricates a mutable tag). */
-const inspectedWorkerImageCache = new Map<string, { imageId: string | null; sourceHash: string | null }>()
-function inspectWorkerImageIdentitySync(imageRef: string): { imageId: string | null; sourceHash: string | null } {
-  const cached = inspectedWorkerImageCache.get(imageRef)
-  if (cached) return cached
-  let identity: { imageId: string | null; sourceHash: string | null } = { imageId: null, sourceHash: null }
-  try {
-    const res = spawnSync('docker', ['image', 'inspect', '--format', '{{.Id}}\t{{index .Config.Labels "kovo.worker.source_hash"}}', imageRef], { encoding: 'utf8', env: dockerEnv(), timeout: 5_000, stdio: ['ignore', 'pipe', 'ignore'] })
-    if (res.status === 0 && typeof res.stdout === 'string') {
-      const [rawId = '', rawHash = ''] = (res.stdout.trim().split(/\r?\n/)[0] ?? '').split('\t')
-      const cleanId = normalizeDockerLabel(rawId)
-      identity = { imageId: cleanId && cleanId.startsWith('sha256:') ? cleanId : null, sourceHash: normalizeDockerLabel(rawHash) }
-    }
-  } catch { identity = { imageId: null, sourceHash: null } }
-  inspectedWorkerImageCache.set(imageRef, identity)
-  return identity
 }
 
 export class LinuxWorkerBackend extends WorkerSessionBackend implements WorkerBackend {
