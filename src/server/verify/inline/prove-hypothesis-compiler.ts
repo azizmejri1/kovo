@@ -23,6 +23,7 @@ import type { RecordedRequestExchange } from '../../trace-proof-compiler.ts'
 import { evaluateV11Claim, parseJsonSafe, type V11KisSink, type V11OracleClaim } from '../adjudicator/v11-claim-adjudicator.ts'
 import { mintHostTenancyCanary } from './live-tenancy-baseline-helpers.ts'
 import { evaluateLiveTenancyOrRbac } from './live-tenancy-verifier.ts'
+import { createTenantCustodyLease, withTenantCustodyLease, type TenantCustodyLease } from './tenant-custody-lease.ts'
 import {
   ANTI_ABUSE_BURST_REQUESTS, appendQueryParams, buildCanaryMutationBody, buildProofPlanIR,
   CANARY_PLACEHOLDER, checkPreconditionSynthesizability, classifyProofOutcomeStatus,
@@ -54,7 +55,17 @@ export interface ExecuteProofPlanParams {
   readonly replayPasses?: 1 | 2
   /** Optional host canary minter override (defaults to run-scoped `mintHostTenancyCanary`). */
   readonly mintCanary?: (persona: string, purpose: 'victim_seed' | 'attacker_mutation') => string
+  /** C20: per-tenant custody lease held across each pass (defaults to the process-wide `SHARED_TENANT_CUSTODY_LEASE`). */
+  readonly custodyLease?: TenantCustodyLease
+  /** Aborts a pass still queued on the custody lease (the lease is never held past an abort). */
+  readonly signal?: AbortSignal
 }
+
+/**
+ * C20: process-wide custody lease shared by every in-process proof so concurrent workers acting as the same victim /
+ * attacker tenant never interleave inside one `seed -> probe -> anon` custody window.
+ */
+export const SHARED_TENANT_CUSTODY_LEASE: TenantCustodyLease = createTenantCustodyLease()
 
 export interface CompiledPassVerdict {
   readonly confirmed: boolean; readonly oracleId: string; readonly vulnClass: string; readonly reason: string
@@ -97,6 +108,56 @@ function attachPersonaAuthHeaders(headers: Readonly<Record<string, string>>, per
   else if (persona.authKind === 'bearer') out['authorization'] = persona.secret.toLowerCase().startsWith('bearer ') ? persona.secret : `Bearer ${persona.secret}`
   else out[(persona.headerName || 'authorization').trim().toLowerCase()] = persona.secret
   return out
+}
+
+/** Persona-auth header names the host may attach for `persona` (the ONLY headers a `flow_canary` anon control drops). */
+function isHostPersonaAuthHeader(name: string, persona: ResolvedPersona | undefined): boolean {
+  const n = name.trim().toLowerCase()
+  if (/^(?:authorization|proxy-authorization|cookie|x-api-key|x-auth-token)$/.test(n)) return true
+  return !!persona?.headerName && n === persona.headerName.trim().toLowerCase()
+}
+/** Transport framing recomputed by the transport for identical body bytes (never semantic, never re-sent verbatim). */
+const FRAMING_HEADER_RE = /^(?:host|content-length|connection|transfer-encoding)$/i
+
+/**
+ * C20: `flow_canary` anon control = the probe's EFFECTIVE recorded request (method, path, headers, body bytes) minus
+ * only the host-attached persona auth headers. The body is never rewritten (no `sanitizeControlBody`), so an envelope
+ * or body drift can never manufacture an `anon_target_mismatch` or a fake "dark to anonymous" control.
+ */
+interface ControlRequest {
+  readonly operation: ProofOperationRef; readonly headers?: Readonly<Record<string, string>>; readonly body: unknown
+}
+function deriveFlowCanaryAnonControl(rt: PassRuntime, probeExchangeId: string, fallback: ControlRequest): ControlRequest {
+  const probeEx = rt.buildPassTranscript().exchanges.find(e => e.exchangeId === probeExchangeId)
+  if (!probeEx?.requestHeaders) return fallback
+  const pRec = findPersona(rt.params.personas, probeEx.persona)
+  const headers: Record<string, string> = {}
+  for (const [k, v] of Object.entries(probeEx.requestHeaders)) {
+    if (!isHostPersonaAuthHeader(k, pRec) && !FRAMING_HEADER_RE.test(k.trim())) headers[k] = v
+  }
+  const body = probeEx.requestBody ?? (probeEx.requestJson !== undefined ? JSON.stringify(probeEx.requestJson) : undefined)
+  return { operation: { origin: probeEx.origin, method: probeEx.method, path: probeEx.pathAndQuery }, headers, body }
+}
+
+/** Lease keys for one pass: the victim and attacker tenants (persona handle when untenanted), scoped by origin. */
+function custodyLeaseKeys(spec: ProveHypothesisSpec, personas: ReadonlyMap<string, ResolvedPersona>): string[] {
+  const origin = norm(spec.target.origin)
+  return [spec.victimPersona, spec.attackerPersona].flatMap(handle => {
+    if (isAnonId(handle)) return []
+    const p = findPersona(personas, handle)
+    const tenant = norm(p?.tenantRef)
+    return [tenant ? `${origin}|tenant:${tenant}` : `${origin}|persona:${norm(p?.handle ?? handle)}`]
+  })
+}
+
+/** Run one pass while holding the per-tenant custody lease for its victim + attacker tenants. */
+function runLeasedPass(
+  pass: 1 | 2, passPlanId: string, params: ExecuteProofPlanParams, spec: ProveHypothesisSpec,
+): Promise<PassExecutionResult> {
+  return withTenantCustodyLease(
+    params.custodyLease ?? SHARED_TENANT_CUSTODY_LEASE, custodyLeaseKeys(spec, params.personas),
+    () => runSinglePass(createPassRuntime(pass, passPlanId, params)), params.signal,
+  )
 }
 
 function buildFactLogForPass(exchanges: readonly RecordedRequestExchange[], personas: ReadonlyMap<string, ResolvedPersona>): HostFactLog {
@@ -377,10 +438,12 @@ async function runTenancyReadPass(rt: PassRuntime): Promise<PassExecutionResult>
     operation: target.operation, refs: ['victim_mint'], arm: 'probe',
     headers: target.headers, body: target.body,
   })
+  // flow_canary (un-echoed create): the anon control replays the probe's effective request minus persona auth only.
+  const anonReq = h.createHasEchoJson ? target : deriveFlowCanaryAnonControl(rt, probe.exchangeId, target)
   const anon = await rt.send({
     stepId: 'anon_control', kind: 'control', persona: null,
-    operation: target.operation, refs: ['attacker_probe'], arm: 'control',
-    headers: target.headers, body: target.body,
+    operation: anonReq.operation, refs: ['attacker_probe'], arm: 'control',
+    headers: anonReq.headers, body: anonReq.body,
   })
   const scopedLedger = scopedMintLedgerFromPlan({ handles: [h] })
   return adjudicated(rt, h.createHasEchoJson
@@ -623,7 +686,7 @@ export async function executeProofPlan(params: ExecuteProofPlanParams): Promise<
   })
   const preErr = checkPreconditionSynthesizability(plan.spec, params.options, params.factory)
   if (preErr) return mkPreFail(preErr, plan.steps, emptyScopedLedger(plan.planId), `Precondition unsynthesizable: ${preErr}`, { preconditionUnsynthesizable: true })
-  const pass1 = await runSinglePass(createPassRuntime(1, `${plan.planId}:p1`, params))
+  const pass1 = await runLeasedPass(1, `${plan.planId}:p1`, params, plan.spec)
   if (pass1.kind === 'precondition_failed') return mkPreFail(pass1.reasonCode, pass1.steps, pass1.ledger, `Pass 1 precondition failed: ${pass1.reasonCode}`, { pass: 1 })
   const v1 = pass1.verdict
   const fromVerdict = (confirmed: boolean, status: CompiledProofOutcome['status'], reasonCode: string, reason: string, rejectedBy: string | null, replayVerifiedCount: number, pass2Steps: readonly ProofStep[], extraEv: Record<string, string | number | boolean>): CompiledProofOutcome => ({
@@ -638,7 +701,7 @@ export async function executeProofPlan(params: ExecuteProofPlanParams): Promise<
     return fromVerdict(v1.confirmed, status, v1.rejectedBy ?? status, v1.reason, v1.rejectedBy, 0, [], { pass: 1 })
   }
   if (params.replayPasses === 1) return fromVerdict(v1.confirmed, classifyProofOutcomeStatus(v1.confirmed, v1.rejectedBy), 'confirmed', v1.reason, v1.rejectedBy, 1, [], { replayVerifiedCount: 1 })
-  const pass2 = await runSinglePass(createPassRuntime(2, `${plan.planId}:p2`, params))
+  const pass2 = await runLeasedPass(2, `${plan.planId}:p2`, params, plan.spec)
   if (pass2.kind === 'precondition_failed' || !pass2.verdict.confirmed) {
     const rej = pass2.kind === 'precondition_failed' ? pass2.reasonCode : (pass2.verdict.rejectedBy ?? 'pass2_rejected')
     return fromVerdict(false, 'inconclusive', `pass2_not_reproduced:${rej}`, `Clean replay pass 2/2 did not reproduce (${rej}).`, rej, 1, pass2.steps, { pass2RejectedBy: rej })

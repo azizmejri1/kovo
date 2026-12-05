@@ -73,6 +73,10 @@ const KERNEL_CODE_CLASS: Readonly<Record<string, C>> = Object.freeze({
   pre_binding_control_missing: F,
   missing_spoof_followup: F,
   missing_persona: F,
+  // C20 W0: scheduling artifacts (a concurrent worker tainted the anon window / the anon control was inconclusive) are
+  // retryable once with a fresh canary; they never prove the target safe, so they must not poison the lead escrow.
+  anon_window_tainted: F,
+  anon_control_inconclusive: F,
   graph_integrity: I,
   transcript_integrity_failed: I,
   missing_host_transcript: I,
@@ -137,6 +141,9 @@ const HOST_CODE_CLASS: Readonly<Record<string, C>> = Object.freeze({
   singleton_destructive_unprovable: S,
   body_destructive_mutation: S,
   destructive_payload: S,
+  // C20 W0: transient throttling is a host scheduling artifact, not a kernel refutation (never poisons escrow).
+  throttled_429: G,
+  throttled_503: G,
   tier3_approval_required: S,
   tier3_redirect_approval_required: S,
 })

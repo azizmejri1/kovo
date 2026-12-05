@@ -14,6 +14,7 @@
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import { extractNextActionFlightData } from '../../core/http/next-flight.ts'
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
+import { classifyPersonaMetadata, type PersonaMetadataInput } from '../../persona-privilege.ts'
 import {
   assertSynchronousVerdict, buildEvidenceFactGraph, evaluateAntiAbuseParity, type AntiAbuseExchange, type BoundKernel,
   type FieldScopeRlsClaim, type HostCanaryMintRecord, type IdentityBindingClaim, type IntraTenantRbacExchange, type IntraTenantRbacInput,
@@ -79,6 +80,8 @@ export interface V11ClaimContext {
   /** C11: plan-scoped mint ledger; when set, replaces `hostMintLedger` so unrelated seeds never shadow this claim. */
   readonly scopedMintLedger?: readonly HostCanaryMintRecord[]
   readonly hostRolePremises?: readonly IntraTenantRolePremise[]
+  /** C20: host self-read attested tenant memberships per persona handle (unioned with the persona config set). */
+  readonly hostTenantMemberships?: ReadonlyMap<string, readonly string[]>
   readonly vulnClassHint?: string
   /** C3-P1 diagnostic Kernel-Input Snapshot sink; persistence is best-effort and never changes the verdict. */
   readonly kisSink?: V11KisSink
@@ -173,6 +176,54 @@ function hostRoleOf(fact: HostExchangeFact, personas: ReadonlyMap<string, Resolv
 }
 const hostTenantOf = (fact: HostExchangeFact, personas: ReadonlyMap<string, ResolvedPersona>): string | null =>
   fact.actorTenant ?? (fact.actor ? personas.get(fact.actor)?.tenantRef ?? null : null)
+
+/** C20: a vault persona plus its attested multi-tenant membership set (alongside the primary `tenantRef`). */
+export type AttestedPersona = ResolvedPersona & {
+  readonly tenantMemberships?: readonly string[]
+  readonly tenants?: readonly string[] | null
+  readonly memberships?: PersonaMetadataInput['memberships']
+}
+
+/**
+ * C20: the attested tenant membership set of `actor` (normalized): the primary `tenantRef`, explicit
+ * `tenantMemberships`, structured persona config (`tenants` / `memberships` / role-label memberships), and host
+ * self-read attestations. Only ever WIDENS the attacker's own-tenant set, so it can only turn a confirm into
+ * `same_tenant` (fail-closed), never manufacture a cross-tenant verdict.
+ */
+export function hostTenantMembershipsOf(
+  actor: string | null | undefined, personas: ReadonlyMap<string, ResolvedPersona>,
+  hostMemberships?: ReadonlyMap<string, readonly string[]>,
+): ReadonlySet<string> {
+  const out = new Set<string>()
+  if (!actor) return out
+  const add = (t: unknown): void => { const n = typeof t === 'string' ? normTenant(t) : null; if (n) out.add(n) }
+  const p = personas.get(actor) as AttestedPersona | undefined
+  if (p) {
+    add(p.tenantRef)
+    for (const t of p.tenantMemberships ?? []) add(t)
+    const meta = classifyPersonaMetadata({
+      handle: p.handle, roleLabel: p.roleLabel ?? null, tenantRef: p.tenantRef ?? null,
+      tenants: p.tenants ?? null, memberships: p.memberships ?? null,
+    })
+    for (const t of meta.tenants) add(t)
+  }
+  for (const t of hostMemberships?.get(actor) ?? []) add(t)
+  return out
+}
+
+/**
+ * C20: when the probe principal's attested membership set includes the seed tenant, re-attribute the probe to that
+ * tenant so the untouched kernel itself rejects `same_tenant` (multi-team / header-scoped clean twins are not FPs).
+ */
+function membershipAttributedFlowFacts(
+  facts: readonly FlowCanaryFact[], seedId: string, probe: HostExchangeFact | undefined, ctx: V11ClaimContext,
+): FlowCanaryFact[] | null {
+  const seedTenant = facts.find(x => x.exchangeId === seedId)?.tenantId ?? null
+  const probeFact = probe ? facts.find(x => x.exchangeId === probe.exchangeId) : undefined
+  if (!seedTenant || !probe || !probeFact || probeFact.isAnonymous || probeFact.tenantId === seedTenant) return null
+  if (!hostTenantMembershipsOf(probe.actor, ctx.personas, ctx.hostTenantMemberships).has(seedTenant)) return null
+  return facts.map(x => (x.exchangeId === probeFact.exchangeId ? { ...x, tenantId: seedTenant } : x))
+}
 
 /** Every host-signed exchange as a kernel `EvidenceFactGraph` input (never a claim-selected subset). */
 function v11RawExchanges(factLog: HostFactLog, personas: ReadonlyMap<string, ResolvedPersona>): RawFactExchangeInput[] {
@@ -408,7 +459,9 @@ export function evaluateV11Claim(claim: V11OracleClaim, ctx: V11ClaimContext): V
       canary: claim.canary, mintLedger: toFlowMintLedger(activeMintLedger, factLog),
       seedExchangeId: claim.seedExchangeId, probeExchangeId: claim.probeExchangeId, anonControlExchangeId: claim.anonControlExchangeId,
     }
-    const facts = factLog.orderedExchanges().map(f => toFlowFact(f, personas))
+    const hostFacts = factLog.orderedExchanges().map(f => toFlowFact(f, personas))
+    const member = membershipAttributedFlowFacts(hostFacts, claim.seedExchangeId, probeFact, ctx)
+    const facts = member ?? hostFacts
     const raw = kernel.evaluateFlowCanary({ ...flowIn, factLog: facts })
     // Raw custody bytes stay authoritative; only an envelope-only anon/probe mismatch is re-judged envelope-aligned.
     const aligned = raw.reasonCode === 'anon_target_mismatch' ? envelopeAlignedFlowFacts(facts, probeFact, get(claim.anonControlExchangeId)) : null
@@ -427,7 +480,10 @@ export function evaluateV11Claim(claim: V11OracleClaim, ctx: V11ClaimContext): V
       exchangeIds: [claim.seedExchangeId, claim.probeExchangeId, claim.anonControlExchangeId],
       observed: 'a cross-tenant principal read back the host-minted victim canary while the same request stayed dark to anonymous callers',
       expected: 'objects seeded by one tenant are never returned to a principal of another tenant',
-      evidence: { flowReasonCode: v.reasonCode, ...(v.missingFact ? { flowMissingFact: v.missingFact } : {}), ...(aligned ? { flowEnvelopeAligned: true } : {}) },
+      evidence: {
+        flowReasonCode: v.reasonCode, ...(v.missingFact ? { flowMissingFact: v.missingFact } : {}),
+        ...(aligned ? { flowEnvelopeAligned: true } : {}), ...(member ? { attackerMemberOfSeedTenant: true } : {}),
+      },
     })
   }
   if (claim.oracle === 'anti_abuse_parity') {
