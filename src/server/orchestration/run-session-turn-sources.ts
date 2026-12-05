@@ -7,7 +7,7 @@
  *   session personas, catalogs, breaker, `FindingSink` and `ExchangeRecorder` the agentic engine uses.
  */
 import { defaultWorkerConcurrency, maxWorkerConcurrency } from '../../domain.ts'
-import { stripNamedSecrets } from '../engine/corroborated-verify-helpers.ts'
+import { stripNamedSecrets } from '../engine/exchange-custody-helpers.ts'
 import { sendThroughHostBreaker } from '../engine/host-timeout-breaker.ts'
 import {
   assertV9ModelConfigured,

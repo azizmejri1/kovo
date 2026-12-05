@@ -14,7 +14,6 @@ import type { ResourceSampleRow } from '../resource-harvest.ts'
 import { ExploreRpcServer, SWARM_REPL_BROKER_EXCHANGES_RECORDED } from '../verify/rpc/explore-rpc.ts'
 import { buildAppKnowledgeIndex } from './app-knowledge-index.ts'
 import { analyzeRepoAuthXRay, type AuthXRayReport } from './auth-xray.ts'
-import { createV9CorroboratedVerifier } from './corroborated-verify.ts'
 import type {
   CodeAuditHypothesis,
   CrownJewelAsset,
@@ -93,7 +92,6 @@ export {
   buildReplScript,
   createLocalLoopbackReplBackend,
   createSandboxReplPool,
-  createV9CorroboratedVerifier,
   createV9DurableTranscriptWriter,
   executeVerifyFinding,
   ExploreRpcServer,
@@ -133,13 +131,6 @@ export type {
   SecurityInvariantKind,
   WhiteBoxPlanStats,
 }
-export type {
-  CorroboratedVerifyRequest,
-  HostExchangeCustodyMeta,
-  Option7CorroboratedResult,
-  Option7CorroboratedVerifier,
-  V9CorroboratedVerifierHandle,
-} from './corroborated-verify.ts'
 export type {
   Option7AssistantOutput,
   Option7TurnEntry,

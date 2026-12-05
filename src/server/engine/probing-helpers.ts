@@ -5,7 +5,6 @@
  *   2. App `basePath` preservation without stripping or double-prefixing;
  *   3. Run-wide control-less `verify_chain` retry cap (shared `VerifyDedupLedger`, hop-count agnostic) + pivot guidance;
  *   4. Identical structural (route mismatch / redacted-capability) `verify_chain` rejection cap (C9-A);
- *   5. Modern-SaaS corroborated lead classification + the `verify_corroborated` reminder for live hints/nudges (C15-A).
  *
  * Strictly generic defensive QA framing; zero dynamic `RegExp`, zero prose regexes.
  */
@@ -248,66 +247,6 @@ const isAnonPersona = (p: string | undefined): boolean => {
   return s.length === 0 || s === 'anon' || s === 'anonymous'
 }
 
-export type CorroboratedLeadKind = 'sca_corroborated_cve' | 'signed_url_upload_policy' | 'xff_ratelimit_bypass'
-export type CorroboratedLeadView = Partial<Pick<CodeAuditHypothesis, 'origin' | 'sinkKind' | 'authCheck' | 'file' | 'pathTemplate' | 'summary' | 'detail'>>
-  & Partial<Pick<CodeGuidedHypothesis, 'anomalyKind' | 'evidenceSource' | 'advisoryId' | 'packageName' | 'verificationHint'>>
-  & { readonly title?: string; readonly evidence?: string }
-
-function hasXffHeaderHint(hint: VerificationHint | undefined): boolean {
-  if (!hint?.requiredHeaders) return false
-  return hint.requiredHeaders.some(raw => typeof raw === 'string' && raw.toLowerCase().includes('x-forwarded-for'))
-}
-
-function proseIndicatesXffRateLimitBypass(prose: string): boolean {
-  if (prose.length === 0) return false
-  if (prose.includes('xff_ratelimit_bypass') || prose.includes('trust_proxy_rate_limit_bypass')) return true
-  const hasRateLimit = prose.includes('rate limit') || prose.includes('rate-limit') || prose.includes('ratelimit')
-    || prose.includes('rate_limit') || prose.includes('429') || prose.includes('throttl')
-  if (!hasRateLimit) return false
-  return prose.includes('x-forwarded-for') || prose.includes('x_forwarded_for') || prose.includes('forwarded-for')
-    || prose.includes('forwarded_for') || prose.includes('trust proxy') || prose.includes('trust_proxy')
-    || prose.includes('trust-proxy') || prose.includes('trusted_proxy_hop_count') || prose.includes('xff')
-}
-
-/** C14-A/C15-A/CA-W2: which modern-SaaS corroborated oracle (confirmed ONLY by `verify_corroborated`) a dossier lead maps to. */
-export function hasCorroboratedModernSaasLead(h: CorroboratedLeadView): CorroboratedLeadKind | null {
-  if (h.evidenceSource === 'sca_config') return 'sca_corroborated_cve'
-  const sink = typeof h.sinkKind === 'string' ? h.sinkKind.toLowerCase() : ''
-  const auth = typeof h.authCheck === 'string' ? h.authCheck.toLowerCase() : ''
-  const anomaly = typeof h.anomalyKind === 'string' ? h.anomalyKind.toLowerCase() : ''
-  if (sink.includes('signed_url') || sink.includes('presign') || anomaly.includes('signed_url') || (anomaly === 'unbounded_upload' && auth.includes('content_length_range'))) return 'signed_url_upload_policy'
-  if (anomaly === 'missing_rate_limit_vs_siblings') return null
-  if (
-    sink.includes('rate_limit')
-    || auth.includes('forwarded_for')
-    || auth.includes('x-forwarded-for')
-    || auth.includes('trust_proxy')
-    || auth.includes('trusted_proxy_hop_count')
-    || anomaly === 'trust_proxy_rate_limit_bypass'
-    || anomaly === 'xff_ratelimit_bypass'
-    || anomaly === 'xff_keyed_rate_limiter'
-    || anomaly.includes('forwarded_for')
-    || anomaly.includes('trust_proxy')
-    || anomaly.includes('trusted_proxy_hop_count')
-    || anomaly.includes('xff')
-    || hasXffHeaderHint(h.verificationHint)
-  ) return 'xff_ratelimit_bypass'
-  const prose = [h.title, h.summary, h.detail, h.evidence, h.verificationHint?.controlVsVariant, h.verificationHint?.inspectSignal]
-    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
-    .join(' ')
-    .toLowerCase()
-  return proseIndicatesXffRateLimitBypass(prose) ? 'xff_ratelimit_bypass' : null
-}
-
-/** Live response statuses after which a corroborated-lead card is reminded to call `verify_corroborated`. */
-const CORROBORATED_HINT_STATUSES: ReadonlySet<number> = new Set([200, 201, 400, 422, 429])
-
-/**
- * C15-A / CA-W1: concise `verify_corroborated` reminder carrying concrete `(advisoryId, packageName)` pairs for
- * `sca_config` leads plus exact example calls for `signed_url_upload_policy` and `xff_ratelimit_bypass` leads
- * (restricted to leads on `origin` when given; leads without an origin always match). With `status`, only fires for
- * live statuses that can complete a corroboration recipe. `undefined` when no corroborated lead applies.
- */
 export type HeaderPresenceLeadView = Partial<Pick<CodeAuditHypothesis, 'origin' | 'method' | 'pathTemplate' | 'authCheck' | 'sinkKind' | 'summary' | 'detail'>>
   & Partial<Pick<CodeGuidedHypothesis, 'anomalyKind' | 'authStrength'>>
 

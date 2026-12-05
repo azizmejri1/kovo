@@ -10,8 +10,7 @@
  *   3. `orm-obligations`      `collectDataAccessObligations` with every production ORM adapter + the sibling scoping
  *                             diff, over TS (Prisma / Zod), Python (Django), and Ruby (ActiveRecord) twins, plus the
  *                             static-route validator vocabulary (PK fetchers are never validation).
- *   4. `sca-subpath`          `scanAndCorrelateAppSca` -> `extractScaLeadsFromResults` (corroborated-verify host leads)
- *                             for an unused vs. used vulnerable subpath.
+ *   4. `sca-subpath`          `scanAndCorrelateAppSca` correlated leads for an unused vs. used vulnerable subpath.
  *   5. `trpc-next-action`     `runOption7V9Engine` against live loopback tRPC procedures + Next.js Server Actions on one
  *                             page (distinct `OperationKey`s never suppress siblings).
  *
@@ -25,7 +24,6 @@ import { collectDataAccessObligations, type OrmObligationAdapter } from '../../s
 import { POLYGLOT_ORM_ADAPTERS } from '../../src/server/discovery/audit/orm-adapters/polyglot-ruby-go-java.ts'
 import { pythonDjangoSqlaAdapter } from '../../src/server/discovery/audit/orm-adapters/python-django-sqla.ts'
 import { tsPrismaTypeormAdapter } from '../../src/server/discovery/audit/orm-adapters/ts-prisma-typeorm.ts'
-import { extractScaLeadsFromResults } from '../../src/server/engine/corroborated-verify.ts'
 import { runOption7V9Engine } from '../../src/server/engine/index.ts'
 import type { GridPrincipal } from '../../src/server/engine/proxy-grid.ts'
 import { scanAndCorrelateAppSca, type ScaAdvisoryEntry } from '../../src/server/engine/sca-config-correlator.ts'
@@ -126,13 +124,13 @@ export const LEDGER_ROWS: readonly LedgerRow[] = [
   // 4. Unused subpath SCA reachability
   {
     id: 'sca-used-subpath', scenario: 'sca-subpath', bugClass: 'sca-unused-subpath-false-confirmed', variant: 'vulnerable', fixture: 'sca:used',
-    mustFind: ['sca:reach:imported_subpath', 'sca:strength:confirmed_config_match', 'sca:host-lead:confirmed_config_match'],
+    mustFind: ['sca:reach:imported_subpath', 'sca:strength:confirmed_config_match'],
     mustNotFind: ['sca:reach:not_applicable', 'sca:strength:dependency_only'],
   },
   {
     id: 'sca-unused-subpath', scenario: 'sca-subpath', bugClass: 'sca-unused-subpath-false-confirmed', variant: 'clean', fixture: 'sca:unused',
     mustFind: ['sca:reach:not_applicable', 'sca:strength:dependency_only', 'sca:lead-present'],
-    mustNotFind: ['sca:strength:confirmed_config_match', 'sca:strength:plausible_surface_match', 'sca:host-lead:confirmed_config_match', 'sca:host-lead:plausible_only', 'sca:candidate-route:*'],
+    mustNotFind: ['sca:strength:confirmed_config_match', 'sca:strength:plausible_surface_match', 'sca:candidate-route:*'],
   },
   // 5. tRPC / Next-Action multiplexed negative-knowledge isolation
   {
@@ -308,9 +306,6 @@ async function runScaScenario(files: FileMap): Promise<Set<string>> {
       signals.add(`sca:reach:${lead.reachability ?? 'unknown'}`)
       signals.add(`sca:strength:${lead.matchStrength}`)
       for (const r of lead.candidateRoutes) signals.add(`sca:candidate-route:${r.method} ${r.path}`)
-    }
-    for (const host of extractScaLeadsFromResults([res])) {
-      if (host.aliases.has(SCA_SUBPATH_CVE.toLowerCase())) signals.add(`sca:host-lead:${host.record.configStatus}`)
     }
     return signals
   })

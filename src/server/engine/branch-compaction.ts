@@ -4,13 +4,13 @@
  * When an investigator branch's delta tail grows past the coordinator threshold, older
  * assistant(toolCall)/tool(toolResult) turns are folded into one summary message. A prose-only
  * summary drops every `exchangeId` the worker recorded earlier (baselines, controls, spoofed
- * variants), so a later `verify_chain` / `verify_corroborated` call cannot cite them. This helper
+ * variants), so a later `verify_finding` call cannot cite them. This helper
  * folds the same turns but appends a bounded, structured exchange index — `(exchangeId, method,
  * origin+path, status, principalId)` only — to the summary. Response bodies, request headers,
  * request bodies, and query strings are never copied. The index carries forward across repeated
  * compactions (it is re-parsed from a previous summary message) and is deduplicated to `maxIndexEntries`
- * unique exchange IDs by FITNESS, not blind FIFO: receipts cited by a verdict tool (`verify_chain` /
- * `verify_claim` / `verify_corroborated` / `run_experiment` exchange-id arguments) and anomaly receipts
+ * unique exchange IDs by FITNESS, not blind FIFO: receipts cited by a verdict tool (`VERDICT_TOOLS`, i.e.
+ * `verify_finding` exchange-id arguments) and anomaly receipts
  * (5xx, or 2xx on a mutating method) are pinned and evicted last; plain reads age out first. Entries
  * that do fall off are never silently lost: they fold into an aggregated ledger summary
  * (`METHOD status principal xN` counts) that also carries forward across compactions.
@@ -71,7 +71,7 @@ export interface AssistantTurn {
   readonly calls: readonly AssistantToolCall[]
 }
 
-const INDEX_MARKER = 'Recorded exchange index (oldest->newest; cite these exchangeIds verbatim in verify_chain/verify_corroborated): '
+const INDEX_MARKER = 'Recorded exchange index (oldest->newest; cite these exchangeIds verbatim in verify_finding): '
 const PINNED_MARKER = 'Pinned evidence receipts (verdict-cited or anomaly; kept across compactions): '
 const EVICTED_MARKER = 'Older exchanges summarized (not individually indexed; re-run to cite): '
 /** Distinct aggregate rows kept in the evicted-ledger summary (byte guard; overflow folds into one `other` row). */

@@ -28,7 +28,7 @@ import {
 } from './broker-policy.ts'
 import { isAuthInfraRoute, type CapabilityUnlockEvent } from './capability-matrix-prober.ts'
 import type { ConfirmedEndpointLedger } from './confirmed-endpoint-ledger.ts'
-import { decodeRecordedResponseJson } from './corroborated-verify-helpers.ts'
+import { decodeRecordedResponseJson } from './exchange-custody-helpers.ts'
 import {
   collectDerivedCryptoBindings,
   executeHmacSign,

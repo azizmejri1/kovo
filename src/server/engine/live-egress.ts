@@ -23,8 +23,12 @@ import {
   registerBaselineIdsFromExchange,
   type HostCanaryMintRecord,
 } from '../verify/inline/live-tenancy-verifier.ts'
-import { captureV9ExchangeCustody, type HostExchangeCustodyMeta } from './corroborated-verify.ts'
-import { decodeRecordedResponseJson, stripNamedSecrets } from './corroborated-verify-helpers.ts'
+import {
+  captureV9ExchangeCustody,
+  decodeRecordedResponseJson,
+  stripNamedSecrets,
+  type HostExchangeCustodyMeta,
+} from './exchange-custody-helpers.ts'
 import { sendThroughHostBreaker, type HostTimeoutBreaker } from './host-timeout-breaker.ts'
 import {
   normalizeHttpMethod,

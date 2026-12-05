@@ -37,7 +37,7 @@ import {
   VERIFY_RPC_TOKEN_NAME,
 } from '../verify/rpc/verify-rpc.ts'
 import { runCandidateLocally } from '../verify/script/verify-runner.ts'
-import type { HostExchangeCustodyMeta } from './corroborated-verify.ts'
+import type { HostExchangeCustodyMeta } from './exchange-custody-helpers.ts'
 import type { V9Option7ExecutionSeam } from './index.ts'
 import {
   bootstrapV9Routes,

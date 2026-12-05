@@ -2,8 +2,7 @@
  * V10 Recall Accelerator — Run-scoped Confirmed Endpoint Ledger & Prompt Digest.
  *
  * Tracks every confirmed `(origin, method, pathTemplate/operationKey, vulnClass/family)` per
- * `Option7Engine` run (from `matrix_sweep`, `verify_chain`, `submit_verify_script`, and
- * `verify_corroborated`), short-circuits duplicate `verify_chain` calls before they burn
+ * `Option7Engine` run (from `matrix_sweep`, `verify_chain`, and `submit_verify_script`), short-circuits duplicate `verify_chain` calls before they burn
  * auto-choreography exchanges or `structuralVerifyRejects` cap slots, and renders a compact
  * (<= 600 char) confirmed/remaining status block for the investigator's initial and rolling turns.
  *
@@ -15,7 +14,7 @@ import type { CodeAuditHypothesis, ExecutableLeadInput, SecurityInvariantKind } 
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { GridRoute } from './proxy-grid.ts'
 
-export type ConfirmedEndpointSource = 'matrix_sweep' | 'verify_chain' | 'submit_verify_script' | 'verify_corroborated'
+export type ConfirmedEndpointSource = 'matrix_sweep' | 'verify_chain' | 'submit_verify_script'
 
 export type NonRecoverableRejectCode =
   | 'missing_role_restriction_premise'

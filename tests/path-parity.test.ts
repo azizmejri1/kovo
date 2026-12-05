@@ -26,12 +26,8 @@ import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { RequestBroker, type BrokerExchangeResult, type Grant } from '../src/server/boundary/transport/broker.ts'
 import { Store } from '../src/server/store.ts'
 import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
-import {
-  captureV9ExchangeCustody,
-  createV9CorroboratedVerifier,
-  type CorroboratedVerifyRequest,
-  type HostExchangeCustodyMeta,
-} from '../src/server/engine/corroborated-verify.ts'
+import { captureV9ExchangeCustody } from '../src/server/engine/exchange-custody-helpers.ts'
+import { evaluateModernSaasKernelCase, type CustodyExchange, type ModernSaasParityRequest } from './helpers/modern-saas-kernel-inputs.ts'
 import { createV9CoverageLedger } from '../src/server/engine/live-seam-helpers.ts'
 import type { ScaCorrelationResult } from '../src/server/engine/sca-config-correlator.ts'
 import {
@@ -171,12 +167,12 @@ interface ParityCase {
     retest?: boolean
     /** `buildAgentScriptReceipt` -> production single-hop envelope (`evaluateSingleHopProductionEnvelope`). */
     agentScriptReceipt?: boolean
-    /** Modern-SaaS corroborated kernel path (`RequestBroker` + `captureV9ExchangeCustody` + `createV9CorroboratedVerifier` + `TerminalOracleRegistry`). */
+    /** Modern-SaaS kernel path (`RequestBroker` + `captureV9ExchangeCustody` -> `HostFactLog` -> `modern_saas` terminal oracle). */
     modernSaas?: boolean
   }
   expected: { confirmed: boolean; rejectedByOneOf?: string[] }
   modernSaas?: {
-    request: CorroboratedVerifyRequest
+    request: ModernSaasParityRequest
     brokerEgressIp?: string | null
     nowMs?: number
     precomputedScaResults?: ScaCorrelationResult[]
@@ -1067,7 +1063,7 @@ test('parity corpus: covers both TP and FP sides including anon-control authz an
       continue
     }
     if (c.paths.modernSaas) {
-      assert.ok(c.modernSaas, `modernSaas case ${c.id} must supply modernSaas payload (exercised via RequestBroker + captureV9ExchangeCustody + createV9CorroboratedVerifier + TerminalOracleRegistry)`)
+      assert.ok(c.modernSaas, `modernSaas case ${c.id} must supply modernSaas payload (exercised via RequestBroker + captureV9ExchangeCustody + the modern_saas terminal oracle)`)
       continue
     }
     const activeCount = [
@@ -2304,10 +2300,10 @@ test('R2-04 retest parity [floor + declarative + agent-script]: drifted session,
 })
 
 // ============================================================================
-// 8. Modern-SaaS Corroborated Kernel Wiring Parity (`paths.modernSaas`)
+// 8. Modern-SaaS Kernel Parity (`paths.modernSaas`): broker custody -> HostFactLog -> modern_saas terminal oracle
 // ============================================================================
 
-test('path parity [modernSaas]: real RequestBroker + captureV9ExchangeCustody + createV9CorroboratedVerifier + TerminalOracleRegistry', async () => {
+test('path parity [modernSaas]: real RequestBroker + captureV9ExchangeCustody + modern_saas terminal oracle', async () => {
   const cases = loadCorpus().filter(c => c.paths.modernSaas)
   assert.ok(cases.length >= 3, `expected >= 3 modernSaas parity cases, found ${cases.length}`)
   const ids = new Set(cases.map(c => c.id))
@@ -2317,14 +2313,6 @@ test('path parity [modernSaas]: real RequestBroker + captureV9ExchangeCustody + 
     const ms = c.modernSaas!
     const workDir = mkdtempSync(join(tmpdir(), `kovo-parity-ms-${c.id}-`))
     const dataDir = join(workDir, 'data')
-    const repoDir = ms.repoFiles ? join(workDir, 'repo') : null
-    if (repoDir && ms.repoFiles) {
-      for (const [rel, content] of Object.entries(ms.repoFiles)) {
-        const abs = join(repoDir, rel)
-        mkdirSync(dirname(abs), { recursive: true })
-        writeFileSync(abs, content, 'utf8')
-      }
-    }
     const store = new Store(dataDir)
     const origin = 'http://parity-modern-saas.test:8080'
     try {
@@ -2332,10 +2320,6 @@ test('path parity [modernSaas]: real RequestBroker + captureV9ExchangeCustody + 
       const created = store.createRun(newRun.parse({ requestId: randomUUID(), projectId: project.id, goal: c.description, capabilityTier: 2 }))
       const run = store.run(created.id)
       const assignment = store.makeWorker(run, 'investigation', run.candidates[0], `parity-${c.id}`, 'test')
-      const coverage = createV9CoverageLedger(
-        { storage: store, recordCoverage: undefined } as unknown as Parameters<typeof createV9CoverageLedger>[0],
-        run, assignment.id,
-      )
       const personaMap = new Map<string, ResolvedPersona>()
       for (const p of c.personas) {
         const authKind = p.auth === 'bearer' ? 'bearer' : p.auth === 'cookie' ? 'cookie' : 'header'
@@ -2368,8 +2352,7 @@ test('path parity [modernSaas]: real RequestBroker + captureV9ExchangeCustody + 
         canRead: o => o === origin, audit: () => {}, storage: store, personas: personaMap,
       }
 
-      const recordedExchanges: RecordedRequestExchange[] = []
-      const exchangeMeta = new Map<string, HostExchangeCustodyMeta>()
+      const custody = new Map<string, CustodyExchange>()
       const idMap = new Map<string, string>()
 
       for (const ex of c.exchanges) {
@@ -2401,13 +2384,12 @@ test('path parity [modernSaas]: real RequestBroker + captureV9ExchangeCustody + 
           responseBody: rawBody, responseJson: respJson, responseHeaders: rawHeaders,
           timestampMs: ex.timestampMs ?? 1_796_169_600_000, brokerResult: res,
         })
-        recordedExchanges.push(recorded)
-        exchangeMeta.set(saved.id, meta)
+        custody.set(saved.id, { recorded, meta })
         idMap.set(ex.id, saved.id)
       }
 
       const mapId = (id: string): string => idMap.get(id) ?? id
-      const req: CorroboratedVerifyRequest = ms.request.kind === 'xff_ratelimit_bypass'
+      const req: ModernSaasParityRequest = ms.request.kind === 'xff_ratelimit_bypass'
         ? {
             kind: 'xff_ratelimit_bypass',
             baselineExchangeIds: ms.request.baselineExchangeIds.map(mapId),
@@ -2423,13 +2405,12 @@ test('path parity [modernSaas]: real RequestBroker + captureV9ExchangeCustody + 
             }
           : { ...ms.request, liveExchangeId: mapId(ms.request.liveExchangeId) }
 
-      const verifier = createV9CorroboratedVerifier({
-        storage: store, run, assignment, secrets: [], coverage, inScopeOrigins: [origin],
-        recordedExchanges, exchangeMeta, repoDir,
+      const v = evaluateModernSaasKernelCase({
+        request: req, exchanges: custody, inScopeOrigins: [origin], nowMs: ms.nowMs ?? Date.now(),
         ...(ms.precomputedScaResults ? { precomputedScaResults: ms.precomputedScaResults } : {}),
-        ...(ms.nowMs !== undefined ? { now: () => ms.nowMs! } : {}),
+        ...(ms.repoFiles ? { repoFiles: ms.repoFiles } : {}),
       })
-      return await verifier(req)
+      return { verified: v.confirmed, rejectedBy: v.rejectedBy ?? null, reason: v.reason }
     } finally {
       store.close()
       rmSync(workDir, { recursive: true, force: true })

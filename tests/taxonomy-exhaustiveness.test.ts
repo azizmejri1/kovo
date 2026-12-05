@@ -4,7 +4,7 @@
  * `src/vuln-taxonomy.ts` is the single source of truth for class -> CWE / OWASP cell / label. This gate enforces:
  *   1. Zero `unclassified` fallbacks: every class emitted by the taxonomy itself, the trace compiler's terminal routing,
  *      the C17 `verify_finding` persist path (`live-tenancy-verifier.ts` / `non-authz-trace-verify.ts`, scanned statically
- *      to keep this suite fast), the modern-SaaS corroborator + copy, the SCA scanner's `ScaVulnClass`, and every registered oracle label
+ *      to keep this suite fast), the modern-SaaS kernel oracle ids, the SCA scanner's `ScaVulnClass`, and every registered oracle label
  *      resolves via `resolveVulnTaxonomy` AND `agentProofAttribution` to a concrete CWE, a real OWASP cell, a non-empty
  *      label, and a SARIF rule.
  *   2. All 11 OWASP cells are populated and every display table (report, run state, run meta, UI, CLI) derives from or
@@ -25,10 +25,8 @@ import { owaspCategoryTitles } from '../src/report-summary.ts'
 import { categoryToOwaspCoverageCategory } from '../src/server/coverage-category.ts'
 import { DEFAULT_ORACLE_SPEC_REGISTRY } from '../src/server/oracle-spec.ts'
 import { canonicalRuleId } from '../src/server/sarif-export.ts'
-import { CORROBORATED_ORACLE_LABELS } from '../src/server/engine/corroborated-finding-copy.ts'
 import { kernelFindingVulnClass, UNAUTHENTICATED_PROOF_VULN_CLASS } from '../src/server/engine/finding-narrative.ts'
 import { agentProofAttribution } from '../src/server/verify/inline/exec-verify.ts'
-import { CORROBORATED_GRADER_CATEGORY } from '../src/server/verify/inline/modern-saas-corroborator.ts'
 import {
   CANONICAL_CLASS_TO_OWASP,
   OWASP_CATEGORY_LABELS,
@@ -92,8 +90,7 @@ const EMITTERS: Readonly<Record<string, readonly string[]>> = {
   'vuln-taxonomy': VULN_TAXONOMY.flatMap(e => [e.id, ...e.aliases]),
   'trace-proof-compiler': Object.entries(TRACE_TERMINAL_CLASS_ALIASES).flatMap(([terminal, aliases]) => [terminal, ...aliases]),
   'verify-finding': verifyFindingClasses(),
-  'modern-saas-corroborator': Object.keys(CORROBORATED_GRADER_CATEGORY),
-  'corroborated-finding-copy': Object.keys(CORROBORATED_ORACLE_LABELS),
+  'modern-saas-oracles': ['sca_corroborated_cve', 'signed_url_upload_policy', 'xff_ratelimit_bypass'],
   'sca-lockfile-scanner': scaVulnClasses(),
   'oracle-spec': DEFAULT_ORACLE_SPEC_REGISTRY.list().flatMap(spec => [spec.canonicalVulnClass, ...spec.labels]),
 }
@@ -140,10 +137,7 @@ describe('taxonomy exhaustiveness: zero unclassified fallbacks', () => {
     assert.doesNotMatch(src('src/server/engine/finding-narrative.ts'), /UNCLASSIFIED_AUTHZ_LABELS/)
   })
 
-  it('corroborated grader-key categories project onto the oracle class OWASP cell (CLI mirror included)', () => {
-    for (const [cls, graderKey] of Object.entries(CORROBORATED_GRADER_CATEGORY)) {
-      assert.equal(categoryToOwaspCoverageCategory(graderKey), resolveVulnTaxonomy(cls)!.owaspCategory, `${graderKey} coverage cell`)
-    }
+  it('CLI grader-key categories project onto the taxonomy OWASP cell', () => {
     for (const [key, cell] of Object.entries(CLASS_CATEGORY_TO_OWASP)) {
       assert.equal(categoryToOwaspCoverageCategory(key), cell, `CLI CLASS_CATEGORY_TO_OWASP.${key} drifted from the taxonomy`)
       assert.ok(categoryChecklist(key).length > 0, `CLI checklist empty for ${key}`)

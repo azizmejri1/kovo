@@ -11,7 +11,7 @@
  *   3. the exact stage/rejecter signature per FP case (`PINNED_FP_SIGNATURES`) so Cuts C2–C5 cannot
  *      silently move which kernel gate rejects a known bypass. An intentional move updates the pin
  *      in the same reviewed kernel diff.
- * `modernSaas`-only cases need a sqlite Store + RequestBroker and stay pinned by path-parity's modernSaas test.
+ * `modernSaas`-only cases need a sqlite Store + RequestBroker and stay pinned by path-parity's modernSaas kernel test.
  */
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'

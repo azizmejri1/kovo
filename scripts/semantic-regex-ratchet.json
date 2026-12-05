@@ -39,7 +39,6 @@
     "discovery/providers/phase0-recon.ts": {"NO-SEMANTIC-REGEX": 13},
     "engine/auth-xray-parsers.ts": {"NO-SEMANTIC-REGEX": 6},
     "engine/auth-xray.ts": {"NO-SEMANTIC-WORDLIST-MATCHER": 1},
-    "engine/corroborated-verify.ts": {"NO-SEMANTIC-REGEX": 1},
     "engine/matrix-sweep-confirm-helpers.ts": {"NO-SEMANTIC-REGEX": 2},
     "engine/matrix-sweep-confirm.ts": {"NO-SEMANTIC-REGEX": 2},
     "engine/matrix-sweep-protocol-slots.ts": {"NO-SEMANTIC-REGEX": 7, "NO-SEMANTIC-WORDLIST-MATCHER": 1},

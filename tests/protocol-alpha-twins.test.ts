@@ -15,7 +15,7 @@ import { randomBytes } from 'node:crypto'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import test from 'node:test'
-import { decodeRecordedResponseJson } from '../src/server/engine/corroborated-verify-helpers.ts'
+import { decodeRecordedResponseJson } from '../src/server/engine/exchange-custody-helpers.ts'
 import {
   evaluateTenancyCanary,
   type TenancyCanaryExchange,

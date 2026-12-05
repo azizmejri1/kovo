@@ -5,8 +5,7 @@
  * exchange text out of Kovo:
  *   1. server redactor (`redactForExport`, `redactHeaders`, `redactJsonValueForExport`) + the browser-safe shared module;
  *   2. SARIF 2.1.0 export (`buildSarifLog`);
- *   3. v9 kernel narratives (`composeKernelFindingNarrative`, `brokerExchangeRowInput`) and corroborated copy
- *      (`corroboratedFindingCopy`, `corroboratedProofFields`);
+ *   3. v9 kernel narratives (`composeKernelFindingNarrative`, `brokerExchangeRowInput`);
  *   4. UI proof model (`redactSecretText`, `redactPromptText`, `redactHeaders`, `buildFindingFixPrompt`) and the
  *      cURL clipboard pipeline (`formatExchangeAsCurl` over a server-stored exchange + UI-redacted headers);
  *   5. report summary (`reportHighlights().priority.label`);
@@ -40,7 +39,6 @@ import {
   redact, redactForExport, redactHeaders, redactJsonValue, redactJsonValueForExport, redactProofReceiptDisplayText, redactSignedUrlQueryParams,
 } from '../src/server/redact.ts'
 import { buildSarifLog } from '../src/server/sarif-export.ts'
-import { corroboratedFindingCopy, corroboratedProofFields } from '../src/server/engine/corroborated-finding-copy.ts'
 import { brokerExchangeRowInput, composeKernelFindingNarrative } from '../src/server/engine/finding-narrative.ts'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -191,7 +189,7 @@ describe('redaction parity: one adversarial vector, every surface', () => {
     assert.ok(text.includes('page=2') && text.includes('limit=20'), 'benign query params survive SARIF export')
   })
 
-  it('3. v9 kernel narrative, replayed exchange rows, and corroborated copy / proof fields', () => {
+  it('3. v9 kernel narrative and replayed exchange rows', () => {
     const story = composeKernelFindingNarrative({
       vulnClass: 'bola',
       attribution: { label: `object access via ${S.stripe}`, impact: `Impact: Cookie: session=${S.cookie}`, remediation: `Revoke ${S.ghp}; Authorization: Bearer ${S.bearer}` },
@@ -208,13 +206,6 @@ describe('redaction parity: one adversarial vector, every surface', () => {
     const rowText = assertNoSecrets('brokerExchangeRowInput', row, SIGNED_URL_QUERY_SECRETS)
     assert.ok(row.pathAndQuery.startsWith('/upload/report.zip?') && rowText.includes('page=2'), 'route and benign params survive')
     assert.ok(row.pathAndQuery.includes(`X-Amz-Signature=${S.amzSigQuery}`), 'stored path keeps the signature for the oracle')
-
-    const evidence = { provider: 's3', bucket: `uploads-${S.stripe}`, objectKey: `u/1.zip?X-Amz-Signature=${S.amzSigQuery}`, handlerFile: 'src/upload.ts', status: 200 }
-    assertNoSecrets('corroboratedFindingCopy', corroboratedFindingCopy({ oracleId: 'signed_url_upload_policy', title: 't', method: 'POST', path: SIGNED_PATH, evidence }))
-    const fields = corroboratedProofFields('signed_url_upload_policy', evidence)
-    assertNoSecrets('corroboratedProofFields', fields)
-    assert.equal(fields.handlerFile, 'src/upload.ts')
-    assertNoSecrets('corroboratedProofFields(fallback)', corroboratedProofFields('unknown_oracle', { note: VECTOR, token: S.accessToken }))
   })
 
   it('4. UI proof model: free text, prompt text, header maps, fix prompt, cURL clipboard pipeline', () => {

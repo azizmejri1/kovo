@@ -51,7 +51,7 @@ export interface CodeGuidedHypothesis extends CodeAuditHypothesis {
   readonly evidenceSource: HypothesisEvidenceSource
   readonly authState?: CodeGuidedAuthState
   readonly verificationHint?: VerificationHint
-  /** sca_config only (exact `verify_corroborated` args). */ readonly packageName?: string
+  /** sca_config only (advisory package name). */ readonly packageName?: string
   readonly advisoryId?: string
   /** v10 P3: explicit role-restriction premise (`intra_tenant_rbac_bfla` sibling RBAC divergence dossiers only). */ readonly rolePremise?: ExtractedRolePremise
 }

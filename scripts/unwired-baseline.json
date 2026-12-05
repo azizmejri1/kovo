@@ -66,9 +66,11 @@
     "src/server/core/dedup/origin-policy.ts::originPolicyFromVerifyTranscript",
     "src/server/core/dedup/origin-policy.ts::originsEquivalentForAgentProofDedupe",
     "src/server/core/dedup/root-violation-edge.ts::withCallerDenials",
+    "src/server/core/redact/redact-heuristic.ts::redactJsonValueForExport",
     "src/server/core/scope/policy.ts::isBenignInfrastructureOrigin",
     "src/server/core/scope/policy.ts::resolveEffectiveHttpMethod",
     "src/server/cve-broker.ts::parseDependencyManifests",
+    "src/server/cve-broker.ts::parsePomDependencies",
     "src/server/discovery/audit/semantic-audit.ts::DEFAULT_AUDIT_SUSPECTS_BUDGET",
     "src/server/discovery/audit/semantic-audit.ts::MAX_AUDIT_SUSPECTS_CEILING",
     "src/server/discovery/audit/semantic-audit.ts::analyzeSinkBackwardPaths",
@@ -112,9 +114,12 @@
     "src/server/graph-coordinator.ts::formatChainHopsBrief",
     "src/server/graph-leads.ts::detLeadEvidenceFactFields",
     "src/server/graph-leads.ts::detLeadEvidenceFieldKeys",
+    "src/server/kernel/fact-graph/predicates.ts::evaluateFactGraphPredicate",
     "src/server/kernel/floor/engine-verdicts.ts::assessBflaImpact",
     "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
     "src/server/kernel/floor/recipe-verdicts.ts::assessHttpChainProofStrength",
+    "src/server/kernel/oracles/sca-corroborated-cve.ts::createHostVerifiedExchangeWitness",
+    "src/server/kernel/oracles/sca-corroborated-cve.ts::getHeaderCI",
     "src/server/kernel/receipts/composite-host.ts::inspectCompositeHostOrigin",
     "src/server/kernel/receipts/composite-host.ts::resolveAgentProofPersistenceGate",
     "src/server/lab-telemetry.ts::ingestLabTelemetry",
@@ -289,6 +294,18 @@
       "expires": "2026-12-17"
     },
     {
+      "key": "src/server/core/redact/redact-heuristic.ts::redactJsonValueForExport",
+      "owner": "c23-w0-dead-corroborator-purge",
+      "ticket": "C23-W0-CORROBORATOR-CASCADE-ORPHANS",
+      "expires": "2026-12-19"
+    },
+    {
+      "key": "src/server/cve-broker.ts::parsePomDependencies",
+      "owner": "c23-w0-dead-corroborator-purge",
+      "ticket": "C23-W0-CORROBORATOR-CASCADE-ORPHANS",
+      "expires": "2026-12-19"
+    },
+    {
       "key": "src/server/discovery/audit/semantic-audit.ts::analyzeSinkBackwardPaths",
       "owner": "kill-v8-stage2",
       "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
@@ -451,6 +468,12 @@
       "expires": "2026-12-17"
     },
     {
+      "key": "src/server/kernel/fact-graph/predicates.ts::evaluateFactGraphPredicate",
+      "owner": "c23-w0-dead-corroborator-purge",
+      "ticket": "C23-W0-CORROBORATOR-CASCADE-ORPHANS",
+      "expires": "2026-12-19"
+    },
+    {
       "key": "src/server/kernel/floor/engine-verdicts.ts::assessBflaImpact",
       "owner": "d2-delete-jq-vm",
       "ticket": "D2-RETAINED-DECLARATIVE-PARITY-ASSESSORS",
@@ -467,6 +490,18 @@
       "owner": "d2-delete-jq-vm",
       "ticket": "D2-RETAINED-DECLARATIVE-PARITY-ASSESSORS",
       "expires": "2026-12-12"
+    },
+    {
+      "key": "src/server/kernel/oracles/sca-corroborated-cve.ts::createHostVerifiedExchangeWitness",
+      "owner": "c23-w0-dead-corroborator-purge",
+      "ticket": "C23-W0-CORROBORATOR-CASCADE-ORPHANS",
+      "expires": "2026-12-19"
+    },
+    {
+      "key": "src/server/kernel/oracles/sca-corroborated-cve.ts::getHeaderCI",
+      "owner": "c23-w0-dead-corroborator-purge",
+      "ticket": "C23-W0-CORROBORATOR-CASCADE-ORPHANS",
+      "expires": "2026-12-19"
     },
     {
       "key": "src/server/kernel/receipts/composite-host.ts::inspectCompositeHostOrigin",

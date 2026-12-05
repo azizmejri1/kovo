@@ -12,7 +12,8 @@ import { personaAllowsOrigin, SYNTHETIC_INVALID_BEARER_SENTINEL } from './broker
 import { renderCrossAccountIdorRecipe } from './idor-prompt-helpers.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import {
-  applyBasePath, enrichHypothesesWithServerActions, hasCorroboratedModernSaasLead, isHeaderPresenceOrGatewayHypothesis, isHexActionId, normalizeBasePath, resolveServerActionPagePath,
+  applyBasePath, enrichHypothesesWithServerActions, isHeaderPresenceOrGatewayHypothesis, isHexActionId, normalizeBasePath,
+  resolveServerActionPagePath,
   type RuntimeServerAction,
 } from './probing-helpers.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
@@ -191,33 +192,6 @@ function hasServerActionHint(h: DossierHypothesis): boolean {
   return Boolean(h.routeOrAction?.toLowerCase().includes('next-action') || h.pathTemplate?.startsWith('action:'))
 }
 
-/** C14-A: same-parent nonexistent sibling of the live route (sca negative control); `undefined` without a concrete path. */
-function siblingCanaryPath(path: string | undefined): string | undefined {
-  const clean = (path ?? '').split('?')[0]!.replace(/\/+$/, '')
-  const cut = clean.lastIndexOf('/')
-  return clean.startsWith('/') && cut >= 0 && clean.length > 1 ? `${clean.slice(0, cut)}/nonexistent-canary-404` : undefined
-}
-
-/** C14-A: concise exact `verify_corroborated` recipe for a modern-SaaS corroborated lead (rendered ONLY for matching leads). */
-function renderCorroborateLine(h: DossierHypothesis, renderedPath: string | undefined): string | undefined {
-  const corrKind = hasCorroboratedModernSaasLead(h)
-  const method = (h.method ?? 'GET').toUpperCase(), route = renderedPath ? `${method} ${renderedPath}` : 'the live route'
-  if (corrKind === 'sca_corroborated_cve') {
-    const sibling = siblingCanaryPath(renderedPath) ?? '<same parent dir>/nonexistent-canary-404'
-    const args = JSON.stringify({ kind: 'sca_corroborated_cve', advisoryId: h.advisoryId ?? '<advisory= from this lead>', packageName: h.packageName ?? '<package= from this lead>', liveExchangeId: '<step 1 id>', negativeControlExchangeId: '<step 2 id>' })
-    return `  corroborate (REQUIRED): (1) http_send ${route} -> liveExchangeId; (2) http_send ${method} ${sibling} (ONE nonexistent sibling under the exact same parent dir) -> negativeControlExchangeId; (3) verify_corroborated(${args}).`
-  }
-  if (corrKind === 'signed_url_upload_policy') {
-    const args = JSON.stringify({ kind: 'signed_url_upload_policy', handlerFile: h.file || '<exact dossier file path>', handlerSymbol: h.pathTemplate || '<route path "/..." or handler function name>', liveExchangeId: '<mint exchange id>' })
-    return `  corroborate (REQUIRED): (1) http_send ${route} as anon/unprivileged to mint the upload URL -> liveExchangeId; (2) verify_corroborated(${args}) — handlerFile = the exact dossier file, handlerSymbol = the route path "/..." (or the named handler function).`
-  }
-  if (corrKind === 'xff_ratelimit_bypass') {
-    const args = JSON.stringify({ kind: 'xff_ratelimit_bypass', baselineExchangeIds: ['<b1>', '<b2>', '<b3>'], spoofedExchangeId: '<s1>', spoofedFollowUpExchangeId: '<s2>', postSpoofControlExchangeId: '<c1>' })
-    return `  corroborate (REQUIRED): on ${route} send (1) 3 baseline requests (same IP, NO X-Forwarded-For), (2) 2 requests with the SAME spoofed header X-Forwarded-For: 198.51.100.77 (TEST-NET-2), (3) 1 post-spoof baseline control (NO X-Forwarded-For); then verify_corroborated(${args}).`
-  }
-  return undefined
-}
-
 function renderHypothesisPreambleLines(shown: readonly DossierHypothesis[]): string[] {
   if (shown.length === 0) return []
   const basePaths = [...new Set(shown.map(h => normalizeBasePath(h.basePath)).filter(Boolean))]
@@ -229,7 +203,6 @@ function renderHypothesisPreambleLines(shown: readonly DossierHypothesis[]): str
     lines.push(`Active app basePath(s): ${basePaths.join(', ')} — ALWAYS preserve the basePath prefix on every live HTTP probe to that app (e.g. ${basePaths[0]}/api/...; never strip it and never double-prefix it).`)
   }
   if (shown.some(hasServerActionHint)) lines.push(NEXT_ACTION_USAGE_RULE)
-  if (shown.some(h => hasCorroboratedModernSaasLead(h) !== null)) lines.push('Leads marked "corroborate (REQUIRED)" are confirmed ONLY by verify_corroborated (not verify_chain): run each exact recipe and call verify_corroborated once per lead.')
   return lines
 }
 
@@ -263,8 +236,6 @@ function renderHypothesisEntryLines(h: DossierHypothesis, index: number, complet
   if (isHeaderPresenceOrGatewayHypothesis(h)) {
     lines.push(`  header_probe: Header-presence-only / missing-gateway route — run anon differential: (1) control principalId="anon" with NO Authorization header (expect 401/403), then (2) variant principalId="anon" with header Authorization: Bearer ${SYNTHETIC_INVALID_BEARER_SENTINEL} (the ONLY synthetic Authorization sentinel allowed on anon; never send on persona arms).`)
   }
-  const corroborateLine = renderCorroborateLine(h, renderedPath)
-  if (corroborateLine) lines.push(corroborateLine)
   return lines
 }
 

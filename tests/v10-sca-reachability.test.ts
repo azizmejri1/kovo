@@ -5,8 +5,7 @@
  *   2. a production import of that subpath is `imported_subpath` and keeps the advisory's own severity;
  *   3. polyglot reachability (Python submodules, settings app registries) and advisory subpath extraction;
  *   4. generic HTTP-framework advisories are never bound to unrelated mounted routes;
- *   5. the corroborator propagates the advisory severity (never inflates `low` -> `high`) and keeps `low`
- *      advisories inventory-only; 6. dependency advisories carry zero Wave-2 boost.
+ *   5. dependency advisories carry zero Wave-2 boost.
  * Synthetic benign fixtures and test-only advisory IDs only.
  */
 import assert from 'node:assert/strict'
@@ -18,11 +17,6 @@ import {
   classifyScaReachability, extractVulnerableSubpaths, scanAndCorrelateAppSca,
   type ScaAdvisoryEntry, type ScaCorrelatedLead,
 } from '../src/server/engine/sca-config-correlator.ts'
-import {
-  evaluateModernSaasCorroboration, normalizeScaAdvisorySeverity,
-  type HostRecordedExchange, type HostScaLeadRecord, type ModernSaasCorroboratorHost,
-} from '../src/server/verify/inline/modern-saas-corroborator.ts'
-import { extractScaLeadsFromResults } from '../src/server/engine/corroborated-verify.ts'
 import type { CodeAuditHypothesis, CrownJewelAsset } from '../src/server/engine/engine-types.ts'
 
 const put = (root: string, rel: string, content: string): void => {
@@ -97,12 +91,10 @@ test('positive: production import of the vulnerable subpath -> imported_subpath 
   assert.equal(low.matchStrength, 'dependency_only', 'low-severity advisories stay inventory-only (no live probe budget)')
   assert.deepEqual(low.candidateRoutes, [])
 
-  // Host lead extraction forwards the advisory's own severity (critical/high never collapse to the `medium` default).
+  // The correlated lead forwards the advisory's own severity (critical/high never collapse to the `medium` default).
   for (const severity of ['high', 'critical'] as const) {
     const res = await scanAndCorrelateAppSca(root, { catalog: [subpathAdvisory(severity)], trivy: 'off' })
-    const hostLeads = extractScaLeadsFromResults([res]).filter(l => l.record.advisoryId === SUBPATH_ADVISORY)
-    assert.ok(hostLeads.length > 0, `${severity}: host lead extracted`)
-    for (const l of hostLeads) assert.equal(l.record.severity, severity, `${severity}: host lead keeps the true advisory severity`)
+    assert.equal(leadFor(res.leads).severity, severity, `${severity}: lead keeps the true advisory severity`)
   }
 }))
 
@@ -165,62 +157,6 @@ test('advisory subpath extraction and classification are polyglot and prose-safe
   assert.equal(classifyScaReachability(goRec, { specs: new Map(), truncated: false }).tier, 'not_applicable')
   assert.equal(classifyScaReachability(goRec, { specs: new Map(), truncated: true }).tier, 'declared_only', 'an incomplete index never proves absence')
   assert.equal(classifyScaReachability({ ...goRec, title: 'Generic router flaw' }, { specs: new Map(), truncated: false }).tier, 'declared_only')
-})
-
-// ---------------------------------------------------------------------------------------------------------
-// Corroborator: true advisory severity, low stays inventory-only
-// ---------------------------------------------------------------------------------------------------------
-const ORIGIN = 'http://127.0.0.1:48123'
-const NOW_MS = Date.UTC(2026, 11, 2, 0, 5, 0)
-const exchange = (exchangeId: string, pathAndQuery: string, status: number, body: string, mediaType: string): HostRecordedExchange => ({
-  exchangeId, origin: ORIGIN, method: 'POST', pathAndQuery, status, mediaType, requestHeaders: {}, responseHeaders: { 'content-type': mediaType },
-  responseBody: body, timestampMs: NOW_MS - 1_000, personaPrivilege: 'anon', actor: 'anon', personaHandle: 'anon',
-})
-const scaLead = (severity?: string): HostScaLeadRecord => ({
-  advisoryId: SUBPATH_ADVISORY, packageName: 'widget-kit', installedVersion: '1.4.0', fixedVersion: '1.5.0',
-  vulnerableRange: { introduced: '1.0.0', fixed: '1.5.0' }, lockfilePath: 'package-lock.json', isDevOnly: false,
-  configStatus: 'confirmed_config_match', configFile: 'src/feature-config.ts', matchedSymbolOrDirective: 'widget feature enabled',
-  expectedRoutePattern: '/api/widgets/export', expectedMethod: 'POST', ...(severity !== undefined ? { severity } : {}),
-})
-const host = (lead: HostScaLeadRecord): ModernSaasCorroboratorHost => {
-  const exchanges = [exchange('x-live', '/api/widgets/export', 200, '{"ok":true}', 'application/json'), exchange('x-neg', '/api/widgets/zz-missing', 404, 'Not Found', 'text/plain')]
-  return {
-    inScopeOrigins: [ORIGIN], now: () => NOW_MS, loadExchange: id => exchanges.find(e => e.exchangeId === id) ?? null,
-    resolveScaLead: () => lead, resolveSignedUrlHandler: () => null,
-  }
-}
-const scaReq = { kind: 'sca_corroborated_cve' as const, advisoryId: SUBPATH_ADVISORY, packageName: 'widget-kit', liveExchangeId: 'x-live', negativeControlExchangeId: 'x-neg' }
-
-test('severity normalization never inflates: low stays low, moderate/unknown/absent -> medium', () => {
-  assert.equal(normalizeScaAdvisorySeverity('low'), 'low')
-  assert.equal(normalizeScaAdvisorySeverity('LOW '), 'low')
-  assert.equal(normalizeScaAdvisorySeverity('moderate'), 'medium')
-  assert.equal(normalizeScaAdvisorySeverity('unknown'), 'medium')
-  assert.equal(normalizeScaAdvisorySeverity(undefined), 'medium')
-  assert.equal(normalizeScaAdvisorySeverity('critical'), 'critical')
-  assert.equal(normalizeScaAdvisorySeverity('high'), 'high')
-})
-
-test('corroborator: reachable low advisory is never inflated to high and never live-verified', () => {
-  const out = evaluateModernSaasCorroboration(host(scaLead('low')), scaReq)
-  assert.equal(out.confirmed, false)
-  assert.equal(out.severity, 'low')
-  assert.equal(out.findingOrigin, 'sca_inventory')
-  assert.equal(out.verdict.rejectedBy, 'sca_low_severity_inventory_only')
-  assert.equal(out.receiptRow, undefined)
-})
-
-test('corroborator: actionable advisories carry their own severity on every outcome path', () => {
-  for (const [label, expected] of [['critical', 'critical'], ['high', 'high'], ['moderate', 'medium'], [undefined, 'medium']] as const) {
-    const out = evaluateModernSaasCorroboration(host(scaLead(label)), scaReq)
-    assert.equal(out.confirmed, true, `${label ?? 'absent'}: ${out.verdict.reason}`)
-    assert.equal(out.severity, expected, `${label ?? 'absent'} -> ${expected}`)
-    assert.equal(out.findingOrigin, 'sca_inventory')
-    assert.ok(out.receiptRow)
-  }
-  const missing = evaluateModernSaasCorroboration({ ...host(scaLead('high')), resolveScaLead: () => null }, scaReq)
-  assert.equal(missing.verdict.rejectedBy, 'host_sca_lead_not_found')
-  assert.equal(missing.severity, 'medium', 'no lead -> conservative default, never a hardcoded high')
 })
 
 // ---------------------------------------------------------------------------------------------------------

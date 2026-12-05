@@ -16,7 +16,7 @@ import type {
 } from './whitebox-dossiers.ts'
 import { normWorkspaceRel as normRel } from './whitebox-shard-paths.ts'
 
-/** Static `trust proxy` / `x-forwarded-for`-keyed limiter anomaly (`sibling-guard-diff.ts`), confirmed only by `verify_corroborated`. */
+/** Static `trust proxy` / `x-forwarded-for`-keyed limiter anomaly (`sibling-guard-diff.ts`). */
 const XFF_RATE_LIMIT_ANOMALY_KIND = 'trust_proxy_rate_limit_bypass'
 
 /** Control-vs-variant plan for an XFF rate-limit lead: baseline, spoofed `X-Forwarded-For`, post-spoof control (no payloads). */
@@ -25,7 +25,7 @@ function xffRateLimitVerificationHint(method: string, pathTemplate: string): Ver
     requiredHeaders: ['X-Forwarded-For'],
     controlVsVariant: `Run the rate-limit keying differential on ${method} ${pathTemplate} with ONE principal and identical method, path, body and non-XFF `
       + 'headers within 60s: 3 baseline requests without X-Forwarded-For, then 2 with one fresh benign X-Forwarded-For value, then 1 post-spoof '
-      + 'control without it; then call verify_corroborated kind=xff_ratelimit_bypass.',
+      + 'control without it.',
     inspectSignal: 'Compare RateLimit / RateLimit-Remaining / X-RateLimit-Remaining / Retry-After headers and 429 vs 2xx: the budget resets or the 429 clears only when X-Forwarded-For changes.',
   }
 }
