@@ -249,11 +249,24 @@ export function scrubSensitiveSubtree(value: unknown): unknown {
   return value
 }
 
+/**
+ * Structural JSON redaction: every string leaf AND object key is scrubbed as decoded text, and a numeric/boolean
+ * leaf whose literal text carries an exact needle becomes its redacted string. Redaction therefore never runs over
+ * serialized JSON syntax, so a needle can never eat a quote/escape or replace a bare token (`true`, a number) with an
+ * unquoted placeholder — the result always re-serializes to valid JSON. Prefer this over
+ * `JSON.parse(redact(JSON.stringify(x)))`, which corrupts the document whenever a needle meets JSON syntax.
+ */
 function redactJsonNode<T>(value: T, matcher?: SecretMatcher, forExport = false): T {
   const { sensitiveCredentialKeyPattern } = redactHost()
   if (typeof value === 'string') {
     const out = redactWithMatcher(value, matcher)
     return (forExport ? redactSignedUrlQueryParams(out) : out) as unknown as T
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    if (!matcher) return value
+    const literal = String(value)
+    const scrubbed = matcher.redact(literal)
+    return (scrubbed === literal ? value : scrubbed) as unknown as T
   }
   if (Array.isArray(value))
     return value.map(item => redactJsonNode(item, matcher, forExport)) as unknown as T
@@ -263,7 +276,7 @@ function redactJsonNode<T>(value: T, matcher?: SecretMatcher, forExport = false)
     for (const [k, v] of Object.entries(src)) {
       defineSafeOwnProperty(
         out,
-        k,
+        redactWithMatcher(k, matcher),
         sensitiveCredentialKeyPattern.test(k) || SENSITIVE_HTTP_HEADER_RE.test(k)
           ? scrubSensitiveSubtree(v)
           : redactJsonNode(v, matcher, forExport),

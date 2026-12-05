@@ -1,6 +1,6 @@
 import { id as evidenceId } from '../../../domain.ts'
 import type { EvidenceSummary } from '../../../domain.ts'
-import { redact, redactHeaders } from '../../redact.ts'
+import { redact, redactHeaders, redactJsonValue } from '../../redact.ts'
 import { isReportSource, projectReportEvidence } from '../../report-evidence.ts'
 import type { ReportExportContext } from './report-export-context.ts'
 import { evidenceLabels, linkTo } from './report-export-markdown.ts'
@@ -66,22 +66,25 @@ export function createReportEvidenceRegistry(ctx: ReportExportContext): ReportEv
     )
     entry.sources = sources.filter((source): source is Attachment => source !== undefined)
     if (sources.some(source => !source?.json)) return entry
-    const rawJson = JSON.stringify(
-      {
-        kind: record.kind,
-        artifactId: record.id,
-        assignmentId: assignment.id,
-        origin,
-        capturedAt: new Date(record.createdAt).toISOString(),
-        scopeRevision: record.scopeRevision,
-        goalRevision: record.goalRevision,
-        ...(projected.sources ? { inputEvidence: [...new Set(projected.sources)] } : {}),
-        ...projected.data,
-      },
+    // Structural redaction: scrubbing serialized JSON text can corrupt it (a needle meeting JSON syntax).
+    entry.json = JSON.stringify(
+      redactJsonValue(
+        {
+          kind: record.kind,
+          artifactId: record.id,
+          assignmentId: assignment.id,
+          origin,
+          capturedAt: new Date(record.createdAt).toISOString(),
+          scopeRevision: record.scopeRevision,
+          goalRevision: record.goalRevision,
+          ...(projected.sources ? { inputEvidence: [...new Set(projected.sources)] } : {}),
+          ...projected.data,
+        },
+        secrets,
+      ),
       null,
       2,
     )
-    entry.json = redact(rawJson, secrets)
     return entry
   }
 
@@ -94,26 +97,29 @@ export function createReportEvidenceRegistry(ctx: ReportExportContext): ReportEv
     const allOrigins = [ex.origin, ex.finalOrigin, ...ex.redirectOrigins]
     if (allOrigins.some(o => !approved.has(o))) return undefined
     const payload = JSON.stringify(
-      {
-        kind: 'exchange',
-        exchangeId: ex.id,
-        assignmentId: ex.assignmentId,
-        origin: ex.origin,
-        finalOrigin: ex.finalOrigin,
-        redirectOrigins: ex.redirectOrigins,
-        method: ex.method,
-        pathAndQuery: redact(ex.pathAndQuery, secrets),
-        personaHandle: ex.personaHandle,
-        status: ex.status,
-        mediaType: ex.mediaType,
-        reqHeaders: redactHeaders(ex.reqHeaders, secrets),
-        respHeaders: redactHeaders(ex.respHeaders, secrets),
-        bodySha256: ex.bodySha256,
-        // kovo-cap: render:redacted-body-preview-in-report-appendix
-        bodyPreview: redact(ex.bodyPreview.slice(0, 2048), secrets),
-        durationMs: ex.durationMs,
-        capturedAt: new Date(ex.createdAt).toISOString(),
-      },
+      redactJsonValue(
+        {
+          kind: 'exchange',
+          exchangeId: ex.id,
+          assignmentId: ex.assignmentId,
+          origin: ex.origin,
+          finalOrigin: ex.finalOrigin,
+          redirectOrigins: ex.redirectOrigins,
+          method: ex.method,
+          pathAndQuery: redact(ex.pathAndQuery, secrets),
+          personaHandle: ex.personaHandle,
+          status: ex.status,
+          mediaType: ex.mediaType,
+          reqHeaders: redactHeaders(ex.reqHeaders, secrets),
+          respHeaders: redactHeaders(ex.respHeaders, secrets),
+          bodySha256: ex.bodySha256,
+          // kovo-cap: render:redacted-body-preview-in-report-appendix
+          bodyPreview: redact(ex.bodyPreview.slice(0, 2048), secrets),
+          durationMs: ex.durationMs,
+          capturedAt: new Date(ex.createdAt).toISOString(),
+        },
+        secrets,
+      ),
       null,
       2,
     )
@@ -122,7 +128,7 @@ export function createReportEvidenceRegistry(ctx: ReportExportContext): ReportEv
       origin: ex.origin,
       kind: 'exchange',
       label: `Redacted HTTP exchange (${ex.method} ${ex.status})`,
-      json: redact(payload, secrets),
+      json: payload,
     }
     attachments.set(key, entry)
     return entry

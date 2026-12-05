@@ -28,6 +28,12 @@ export const MIN_GENERIC_COOKIE_NEEDLE_LENGTH = 16
 export type SecretNeedleProvenance = 'primary_credential' | 'heuristic_derived'
 
 const NON_SECRET_SENTINELS = new Set(['browser_session', 'browser-session-state'])
+/**
+ * JSON literal grammar tokens. A cookie flag pair such as XWiki's `rememberme=true` inside an operator-supplied
+ * `Cookie` header is not credential material; registering it as an exact needle rewrites every boolean/null token
+ * in serialized JSON into an unquoted `[persona:<handle>:secret]` and corrupts the document.
+ */
+const JSON_LITERAL_TOKENS = new Set(['true', 'false', 'null'])
 const PROVIDER_PROTOCOL_EVENT_RE =
   /^(?:response\.[a-z0-9_.]+|message_(?:start|delta|stop)|content_block_(?:start|delta|stop)|(?:text|thinking|signature|input_json)_delta)$/i
 const PLAIN_LOWERCASE_IDENT_RE = /^[a-z]+(?:[._-][a-z]+)+$/
@@ -182,12 +188,14 @@ export function isHighEntropySecretValue(value: string): boolean {
 
 /**
  * Minimal floor for primary operator-supplied credentials (R4-H-2):
- * accepts any non-sentinel secret of >= 4 chars regardless of dictionary class, casing, or entropy.
+ * accepts any non-sentinel secret of >= 4 chars regardless of dictionary class, casing, or entropy,
+ * except bare JSON literal tokens (`true`/`false`/`null`), which are flags, never credentials.
  */
 export function isAcceptablePrimarySecretNeedle(value: string): boolean {
   const trimmed = value.trim()
   if (trimmed.length < MIN_PRIMARY_SECRET_NEEDLE_LENGTH) return false
   if (NON_SECRET_SENTINELS.has(trimmed)) return false
+  if (JSON_LITERAL_TOKENS.has(trimmed.toLowerCase())) return false
   return true
 }
 
@@ -224,6 +232,29 @@ export function isScrubbableCookieNeedle(name: string, value: string): boolean {
     return isAcceptableSecretNeedle(cleaned)
   }
   return isHighEntropySecretValue(cleaned)
+}
+
+function stripBase64Padding(value: string): string {
+  let end = value.length
+  while (end > 0 && value[end - 1] === '=') end -= 1
+  return value.slice(0, end)
+}
+
+/**
+ * Secret parts of an HTTP `Basic` credential (`Basic <b64(user:password)>`): the bare base64 token, the decoded
+ * `user:password` pair, and the password. The user id alone is an identifier, never a needle. Returns `[]` for
+ * non-Basic values and only the token when it does not canonically decode as UTF-8 base64 (no garbage needles).
+ */
+function basicCredentialSecretParts(value: string): string[] {
+  const trimmed = value.trim()
+  if (trimmed.slice(0, 6).toLowerCase() !== 'basic ') return []
+  const token = trimmed.slice(6).trim()
+  if (!token) return []
+  const decoded = Buffer.from(token, 'base64').toString('utf8')
+  const canonical = Buffer.from(decoded, 'utf8').toString('base64')
+  if (!decoded || stripBase64Padding(canonical) !== stripBase64Padding(token)) return [token]
+  const colon = decoded.indexOf(':')
+  return colon < 0 ? [token, decoded] : [token, decoded, decoded.slice(colon + 1)]
 }
 
 export function looksLikeCookieHeaderString(raw: string): boolean {
@@ -307,12 +338,17 @@ export function createSecretNeedleBuilder(): SecretNeedleBuilder {
     provenance: SecretNeedleProvenance,
   ): boolean => {
     if (!value) return false
-    if (provenance === 'primary_credential') {
-      if (!isAcceptablePrimarySecretNeedle(value)) return false
-      return pushVerified(placeholder, value)
+    const accept =
+      provenance === 'primary_credential'
+        ? isAcceptablePrimarySecretNeedle
+        : isAcceptableSecretNeedle
+    if (!accept(value)) return false
+    const pushed = pushVerified(placeholder, value)
+    // A `Basic` credential also leaks as its bare token, decoded pair, or password: register each under the same gate.
+    for (const part of basicCredentialSecretParts(value)) {
+      if (accept(part)) pushVerified(placeholder, part)
     }
-    if (!isAcceptableSecretNeedle(value)) return false
-    return pushVerified(placeholder, value)
+    return pushed
   }
 
   const addCookiePair = (
