@@ -7575,7 +7575,8 @@ export async function crawlStateGraph(params: CrawlStateGraphParams): Promise<Cr
 
   // C14: SPA operations fold onto their TRUE origin (API-only origins included); `role_restricted` needs a paired proof.
   const ledgerFold = explorer.ledgerFold(), pairedRoleKeys = explorer.roleRestrictedKeys()
-  endpointsDiscovered += persistLedgerFold(ledgerFold, { storage, runId, scopeRevision, source: 'spa_crawl', canRead: o => grant.canRead(o), riskScore: scoreEndpointRisk }).endpoints
+  endpointsDiscovered += persistLedgerFold(ledgerFold, {
+    storage, runId, scopeRevision, source: 'spa_crawl', canRead: o => grant.canRead(o), riskScore: scoreEndpointRisk }).endpoints
   const visibleToPersonas: Record<string, string[]> = {}
   for (const [key, set] of visibility) {
     const spaceAt = key.indexOf(' ')

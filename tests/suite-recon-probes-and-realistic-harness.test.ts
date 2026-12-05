@@ -889,8 +889,11 @@ describe('discovered-route probing and soft-404 calibration', () => {
     function visitFor(runId: string, origin: string, pathAndQuery: string, xhr: Array<{ path: string; body: string }>) {
       const page = new URL(pathAndQuery, origin)
       for (const item of xhr) {
-        const intent = decodeOperationIntent({ url: new URL(item.path, origin), method: 'GET', headers: { accept: 'application/json' }, body: null, secrets: [] })
-        operationLedgerForRun(runId).record(intent, { persona: null, stateId: affordanceFingerprint(['', page.origin, page.pathname, '']), disposition: 'sent', source: 'wire' })
+        const intent = decodeOperationIntent({
+          url: new URL(item.path, origin), method: 'GET', headers: { accept: 'application/json' }, body: null, secrets: [],
+        })
+        const stateId = affordanceFingerprint(['', page.origin, page.pathname, ''])
+        operationLedgerForRun(runId).record(intent, { persona: null, stateId, disposition: 'sent', source: 'wire' })
       }
       const requests = xhr.map(item => ({
         method: 'GET',

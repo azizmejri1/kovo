@@ -781,7 +781,9 @@ function seamTransport(): LiveChoreographTransport {
 test('live choreography seam exposes probe_boundary over the broker sender; exchanges carry ids for the kernel', async () => {
   for (const [behavior, reproduced] of [['tp', true], ['denied', false]] as const) {
     await withFixture('rest', behavior, async (fixture) => {
-      const seam = createLiveChoreographySeam({ transport: seamTransport(), recordedExchanges: [], routes: [], isRunStop: err => err instanceof RunStopForTest })
+      const seam = createLiveChoreographySeam({
+        transport: seamTransport(), recordedExchanges: [], routes: [], isRunStop: err => err instanceof RunStopForTest,
+      })
       const args = seam.argsFor('term_1', fixture.origin, 'tenancy_canary')
       assert.ok(args, 'seam args are always available (unconditional control choreography)')
       const out = await args!.probeBoundary(specFor('rest', fixture.origin, canaryQueue().mint))

@@ -118,13 +118,20 @@ test('no-host refusal, standalone precondition, injected compiler relay and plan
     steps: env.plan.steps.map((s, i) => ({ ...s, exchangeId: `ex_${i + 1}` })),
     ledger: { planId: env.planId, handles: [], baselines: [], referencedWorldSeeds: [] },
   })
-  const ctx = { ...scope, host: { run: runner, factory: null }, onConfirmed: (o: { oracleId: string; vulnClass: string; confirmed: boolean }, attacker: string) => { confirmedOutcomes.push({ oracleId: o.oracleId, vulnClass: o.vulnClass, attacker, verified: o.confirmed }) } }
+  const ctx = {
+    ...scope, host: { run: runner, factory: null },
+    onConfirmed: (o: { oracleId: string; vulnClass: string; confirmed: boolean }, attacker: string) => {
+      confirmedOutcomes.push({ oracleId: o.oracleId, vulnClass: o.vulnClass, attacker, verified: o.confirmed })
+    },
+  }
   const out = parse(await executeProveHypothesis(ctx, asset, { ...validArgs(), hypothesisClass: 'intra_tenant_rbac' }))
   assert.deepEqual([out.ok, out.status, out.verified, out.wireSent], [true, 'confirmed', true, true])
   assert.deepEqual(confirmedOutcomes, [{ oracleId: 'intra_tenant_rbac_bfla', vulnClass: 'bfla', attacker: 'org_b_owner', verified: true }])
 
   const liar: ProveHypothesisRunner = async (spec, env) => ({ planId: `${env.planId}_other`, hypothesisClass: spec.hypothesisClass, status: 'confirmed', reasonCode: 'x', steps: [], ledger: { planId: 'other', handles: [], baselines: [], referencedWorldSeeds: [] } })
-  const mismatch = parse(await executeProveHypothesis({ ...scope, host: { run: liar }, onConfirmed: () => assert.fail('mismatched verdict must not record') }, asset, validArgs()))
+  const mismatch = parse(await executeProveHypothesis({
+    ...scope, host: { run: liar }, onConfirmed: () => assert.fail('mismatched verdict must not record'),
+  }, asset, validArgs()))
   assert.deepEqual([mismatch.ok, mismatch.errorCode, mismatch.reasonCode], [false, 'COMPILER_CONTRACT_VIOLATION', 'plan_mismatch'])
 })
 
@@ -173,7 +180,9 @@ test('static tool surface is identical across turns 1..10 and every surface tool
 
 test('single-hop authz verify_chain redirects to prove_hypothesis only with a wired compiler', () => {
   const host: ProveHypothesisHost = { run: async () => { throw new Error('unused') } }
-  const write = redirectAuthzVerifyChain(host, { tool: 'verify_chain', oracle: 'tenancy_canary', mode: 'write', terminalExchangeId: 'ex_3' })
+  const write = redirectAuthzVerifyChain(host, {
+    tool: 'verify_chain', oracle: 'tenancy_canary', mode: 'write', terminalExchangeId: 'ex_3',
+  })
   assert.ok(write)
   const w = parse(write)
   assert.deepEqual([w.ok, w.errorCode, w.reasonCode, w.redirectTo, w.suggestedClass, w.wireSent], [false, 'USE_PROVE_HYPOTHESIS', 'use_prove_hypothesis', PROVE_HYPOTHESIS_TOOL, 'tenancy_write', false])

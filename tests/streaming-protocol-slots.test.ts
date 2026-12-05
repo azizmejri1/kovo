@@ -129,7 +129,10 @@ test('executeMatrixSweep: no 15s wall cliff or 2048-slot default; exact coverage
   const { input } = largeSurface()
   let clock = 0, calls = 0
   const transport = async (_req: MatrixSweepHttpRequest) => { calls += 1; clock += 1_000; return { status: 404, exchangeId: `x${calls}`, bodyText: '{}' } }
-  const full = await executeMatrixSweep({ allowedOrigins: [ORIGIN], routes: input.routes, principals: PRINCIPALS, transport, personaLedger: sweepLedger(), sdlOperations: input.sdlOperations, runtimeServerActions: input.discoveredServerActions, now: () => clock, maxRequests: 100_000 })
+  const full = await executeMatrixSweep({
+    allowedOrigins: [ORIGIN], routes: input.routes, principals: PRINCIPALS, transport, personaLedger: sweepLedger(),
+    sdlOperations: input.sdlOperations, runtimeServerActions: input.discoveredServerActions, now: () => clock, maxRequests: 100_000,
+  })
   assert.equal(full.stopReason, 'completed'); assert.equal(full.aborted, false); assert.equal(full.slotsUnreached, 0)
   assert.equal(full.slotsTotal, full.slotsPlanned, 'no default slot cap truncates the plan')
   assert.ok(full.slotsPlanned >= 584, `all protocol slots planned (got ${full.slotsPlanned})`)
@@ -140,7 +143,11 @@ test('executeMatrixSweep: no 15s wall cliff or 2048-slot default; exact coverage
 
   let sent = 0; const stopAt = 50
   const counting = async (_req: MatrixSweepHttpRequest) => { sent += 1; return { status: 404, exchangeId: `y${sent}`, bodyText: '{}' } }
-  const cut = await executeMatrixSweep({ allowedOrigins: [ORIGIN], routes: input.routes, principals: PRINCIPALS, transport: counting, personaLedger: sweepLedger(), sdlOperations: input.sdlOperations, runtimeServerActions: input.discoveredServerActions, shouldStop: () => (sent >= stopAt ? 'timed_out' : null) })
+  const cut = await executeMatrixSweep({
+    allowedOrigins: [ORIGIN], routes: input.routes, principals: PRINCIPALS, transport: counting, personaLedger: sweepLedger(),
+    sdlOperations: input.sdlOperations, runtimeServerActions: input.discoveredServerActions,
+    shouldStop: () => (sent >= stopAt ? 'timed_out' : null),
+  })
   assert.equal(sent, stopAt, 'no request is sent after shouldStop flips')
   assert.equal(cut.stopReason, 'timed_out'); assert.equal(cut.aborted, true)
   assert.ok((cut.slotsUnreached ?? 0) > 0)

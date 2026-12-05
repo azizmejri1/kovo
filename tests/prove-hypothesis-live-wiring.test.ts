@@ -88,7 +88,11 @@ const readArgs = (): Record<string, unknown> => ({
 })
 
 test('live prove_hypothesis host is always built and constructing it is zero-wire / zero-persist', () => {
-  const h = createLiveProveHypothesisHost({ runId: 'run_build_only', allowedOrigins: [ORIGIN], personaLedger: new PersonaObjectLedger({ principals: [] }), personas: new Map(), transport: async () => assert.fail('no wire at construction'), getRecordedExchanges: () => [], persistFinding: () => assert.fail('no persist at construction') })
+  const h = createLiveProveHypothesisHost({
+    runId: 'run_build_only', allowedOrigins: [ORIGIN], personaLedger: new PersonaObjectLedger({ principals: [] }), personas: new Map(),
+    transport: async () => assert.fail('no wire at construction'), getRecordedExchanges: () => [],
+    persistFinding: () => assert.fail('no persist at construction'),
+  })
   assert.equal(typeof h.run, 'function')
   assert.ok(h.factory, 'run-scoped entity factory is wired')
 })
@@ -97,7 +101,10 @@ test('vulnerable twin: live wiring confirms via the untouched kernel over exact 
   const h = createLiveHarness('permissive')
   assert.ok(h.host?.run && h.host.factory, 'live host carries the compiler runner + RunEntityFactory')
   const confirmed: string[] = []
-  const out = parse(await executeProveHypothesis({ allowedOrigins: [ORIGIN], personaIds: h.personaIds, host: h.host, onConfirmed: (o, attacker) => confirmed.push(`${o.oracleId}:${attacker}:${o.findingId ?? ''}`) }, asset, readArgs()))
+  const out = parse(await executeProveHypothesis({
+    allowedOrigins: [ORIGIN], personaIds: h.personaIds, host: h.host,
+    onConfirmed: (o, attacker) => confirmed.push(`${o.oracleId}:${attacker}:${o.findingId ?? ''}`),
+  }, asset, readArgs()))
   assert.equal(out.status, 'confirmed', String(out.reasonCode))
   assert.equal(out.verified, true)
   assert.equal(out.oracle, 'tenancy_canary')
@@ -119,7 +126,9 @@ test('vulnerable twin: live wiring confirms via the untouched kernel over exact 
 
 test('clean twin: live wiring yields 0 FP and never persists', async () => {
   const h = createLiveHarness('strict')
-  const out = parse(await executeProveHypothesis({ allowedOrigins: [ORIGIN], personaIds: h.personaIds, host: h.host, onConfirmed: () => assert.fail('clean twin must not confirm') }, asset, readArgs()))
+  const out = parse(await executeProveHypothesis({
+    allowedOrigins: [ORIGIN], personaIds: h.personaIds, host: h.host, onConfirmed: () => assert.fail('clean twin must not confirm'),
+  }, asset, readArgs()))
   assert.equal(out.verified, false)
   assert.equal(out.status, 'refuted', 'clean twin reaches the kernel and is refuted (not a precondition skip)')
   assert.equal(h.persisted.length, 0)
@@ -128,7 +137,8 @@ test('clean twin: live wiring yields 0 FP and never persists', async () => {
 
 test('arm-only (high-privilege) personas are never a prove_hypothesis attacker (zero wire)', async () => {
   const h = createLiveHarness('permissive')
-  const out = parse(await executeProveHypothesis({ allowedOrigins: [ORIGIN], personaIds: h.personaIds, host: h.host }, asset, { ...readArgs(), attackerPersona: 'org_a_admin', victimPersona: 'org_b_owner' }))
+  const crossTenant = { ...readArgs(), attackerPersona: 'org_a_admin', victimPersona: 'org_b_owner' }
+  const out = parse(await executeProveHypothesis({ allowedOrigins: [ORIGIN], personaIds: h.personaIds, host: h.host }, asset, crossTenant))
   assert.equal(out.status, 'precondition_unsynthesizable')
   assert.equal(out.reasonCode, 'attacker_persona_arm_only')
   assert.equal(h.recorded.length, 0)

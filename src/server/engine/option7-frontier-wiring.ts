@@ -156,7 +156,8 @@ export class AssetFrontier {
     if (totals.queued !== queuedBacking || totals.inFlight !== inFlightBacking) {
       throw new FrontierConservationError(`asset frontier drift: backing queued ${queuedBacking} / inFlight ${inFlightBacking}, ledger queued ${totals.queued} / inFlight ${totals.inFlight}`)
     }
-    return { assets: this.assetLedger.getCoverageSnapshot(), operations: this.operationLedger.getCoverageSnapshot(), focusedSelections: this.focusedSelections }
+    const assets = this.assetLedger.getCoverageSnapshot(), operations = this.operationLedger.getCoverageSnapshot()
+    return { assets, operations, focusedSelections: this.focusedSelections }
   }
 
   /** Assets still waiting to be pulled. */
@@ -231,7 +232,8 @@ export interface AssetFrontierPhaseResult {
 
 /** Secret-free `v9.option7.asset_frontier` detail (counters only: no asset ids, origins, or paths). */
 export function assetFrontierEventDetail(snapshot: AssetFrontierSnapshot, owner: 'asset_owner' | 'lead_market'): Record<string, unknown> {
-  return { owner, focusedSelections: snapshot.focusedSelections, assets: frontierTelemetry(snapshot.assets), operations: frontierTelemetry(snapshot.operations) }
+  const assets = frontierTelemetry(snapshot.assets), operations = frontierTelemetry(snapshot.operations)
+  return { owner, focusedSelections: snapshot.focusedSelections, assets, operations }
 }
 
 /** Build the run's asset frontier (durable `store` when wired), drain it, and emit `v9.option7.asset_frontier`. */

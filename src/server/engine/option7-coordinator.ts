@@ -119,7 +119,8 @@ export interface Option7EngineDeps {
   readonly precomputedAuthXRay?: AuthXRayReport | null
   readonly codeAuditHypotheses?: readonly CodeAuditHypothesis[]; readonly runtimeServerActions?: readonly RuntimeServerAction[]
   readonly negativeCache?: NegativeKnowledgeCache | null; readonly principalScopePolicy?: PrincipalScopePolicy | readonly string[]
-  readonly maxAssets?: number; readonly frontierStore?: AssetFrontierStoreOptions; /* C7: durable frontier backing (the omitted triage tail always drains) */ readonly assetConcurrency?: number; readonly maxTurnsPerBranch?: number
+  readonly maxAssets?: number; readonly assetConcurrency?: number; readonly maxTurnsPerBranch?: number
+  readonly frontierStore?: AssetFrontierStoreOptions // C7: durable frontier backing (the omitted triage tail always drains)
   readonly maxConcurrentBranches?: number; readonly maxForkDepth?: number; readonly compileMaxDepth?: number
   readonly draftCompiler?: (input: CausalChainCompileInput, options?: CausalAutoCompilerOptions) => CompiledReplayDraft
   readonly raceBurstCount?: number; readonly raceTimeoutMs?: number; readonly raceTransport?: Option7RaceTransport | null
@@ -283,8 +284,11 @@ class Option7Engine implements Option7ToolContext {
           startedAtMs: finiteNum(this.deps.runStartedAtMs) ?? this.startedAtMs, now: this.now, ...(this.deps.requestBudget !== undefined ? { requestBudget: this.deps.requestBudget } : {}),
           ...(this.deps.hasReasoningPool !== undefined ? { hasReasoningPool: this.deps.hasReasoningPool } : {}), ...(this.deps.signal ? { signal: this.deps.signal } : {}),
           ...(this.deps.shouldStop ? { shouldStop: this.deps.shouldStop } : {}), ...(this.deps.oracleHandlers?.submitVerifyScript ? { submitVerifyScript: wrapConfirmedSubmitVerifyScript(this.deps.oracleHandlers.submitVerifyScript, this.confirmedEndpoints, () => `v10_script_${this.confirmed.length + 1}`) } : {}),
-          onNote: n => this.notes.push(n), ...(this.hasSourceTools ? { executeSourceTool: (sessionId: string, action: InvestigatorAction) => this.executeHunterTool(sessionId, action), sourceToolNames: this.activeToolNames.filter(t => SOURCE_CALL_TOOLS.has(t)) } : {}),
-          executeLiveTool: (sessionId: string, action: InvestigatorAction) => this.executeHunterTool(sessionId, action, true), liveToolNames: this.hunterLiveToolNames(), // full-duplex hunters
+          onNote: n => this.notes.push(n), ...(this.hasSourceTools ? {
+            executeSourceTool: (sessionId: string, action: InvestigatorAction) => this.executeHunterTool(sessionId, action),
+            sourceToolNames: this.activeToolNames.filter(t => SOURCE_CALL_TOOLS.has(t)) } : {}),
+          executeLiveTool: (sessionId: string, action: InvestigatorAction) => this.executeHunterTool(sessionId, action, true),
+          liveToolNames: this.hunterLiveToolNames(), // full-duplex hunters
           resolveHandlerSlice: lead => this.handlerSliceFor(lead, this.leadAssetIds.get(lead.id)), ...(this.deps.frontierStore ? { frontierStore: this.deps.frontierStore } : {}), // C7 durable lead frontier (same run SQLite handle, `lead` lane)
           // C11 Tier-2 hand-off: the run's compiler, whose confirmations land on the run ledgers through the SAME recorder a model `prove_hypothesis` call uses
           proveHypothesis: this.deps.oracleHandlers?.proveHypothesis ?? null,
@@ -297,7 +301,8 @@ class Option7Engine implements Option7ToolContext {
         })
         this.leadMarketResult = sweep.market; this.spendResult = sweep.spend
         this.huntersResult = { summaries: sweep.hunterSummaries, topology: sweep.topology, skepticDropped: sweep.skepticDropped, siblingLeadsEnqueued: sweep.siblingLeadsEnqueued, closedLoopPasses: sweep.closedLoopPasses, leadsStreamed: sweep.hunterLeadsStreamed, ...(sweep.firstHunterLeadMs !== undefined ? { firstLeadMs: sweep.firstHunterLeadMs } : {}) }
-        return this.buildResult([...(sweep.assets.length > 0 ? sweep.assets : assets), ...await this.drainAssetFrontier(triage, true)], browserSnapshot) // C7: the omitted triage tail drains through the asset-owner loop under the Lead Market
+        const tail = await this.drainAssetFrontier(triage, true) // C7: the omitted triage tail drains through the asset-owner loop under the Lead Market
+        return this.buildResult([...(sweep.assets.length > 0 ? sweep.assets : assets), ...tail], browserSnapshot)
       }
       return this.buildResult(await this.drainAssetFrontier(triage, false), browserSnapshot)
     } finally {
@@ -311,7 +316,8 @@ class Option7Engine implements Option7ToolContext {
   private async drainAssetFrontier(triage: AssetTriageResult, leadMarketOwnsWave: boolean): Promise<readonly CrownJewelAsset[]> {
     let assetsSucceeded = 0; const assetErrors: unknown[] = []
     const phase = await runAssetFrontierPhase({
-      triage, leadMarketOwnsWave, ...(this.deps.frontierStore ? { store: this.deps.frontierStore } : {}), ...(this.deps.onEvent ? { onEvent: this.deps.onEvent } : {}),
+      triage, leadMarketOwnsWave, ...(this.deps.frontierStore ? { store: this.deps.frontierStore } : {}),
+      ...(this.deps.onEvent ? { onEvent: this.deps.onEvent } : {}),
       concurrency: this.assetConcurrency(), stopReason: () => this.checkStopReason(), runAsset: async ({ asset }) => {
       try {
         await this.runAssetOwner(asset); await this.runOriginCoverage(asset); assetsSucceeded += 1
@@ -549,20 +555,17 @@ class Option7Engine implements Option7ToolContext {
     }
     if (settled) this.forks.completeBranch(branchId, 'investigator settled the asset sweep')
   }
-
   /** Explicit operator turn budget (`maxTotalTurns`); pure policy-rejection turns are credited back (bounded). */
   private totalTurnBudgetReached(): boolean {
     const cap = finiteNum(this.deps.maxTotalTurns)
     return cap !== undefined && cap > 0 && this.counts.turnsExecuted - this.policyOnlyTurns >= Math.floor(cap)
   }
-
   enqueueBranchHint(branchId: string, content: string): void {
     if (!content) return
     const list = this.pendingBranchHints.get(branchId)
     if (list) list.push(content)
     else this.pendingBranchHints.set(branchId, [content])
   }
-
   private renderRouteDirectory(asset: CrownJewelAsset): string {
     return renderOriginRouteDirectory({ asset, allowedOrigins: this.allowedOrigins, liveRoutes: this.liveRoutes, authXRay: this.authXRayState.report, serviceOriginMap: this.serviceOriginMap })
   }

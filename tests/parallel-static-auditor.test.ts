@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, describe, test } from 'node:test'
 import {
-  buildStaticAuditRoutes, collectStaticAuditGuardFiles, mergeStaticAuditSourceRoutes, parseStaticAuditReply, rankStaticAuditAnomalies, runParallelStaticAuditor,
+  buildStaticAuditRoutes, collectStaticAuditGuardFiles, mergeStaticAuditSourceRoutes, parseStaticAuditReply,
+  rankStaticAuditAnomalies, runParallelStaticAuditor,
   runStaticAuditPipeline, STATIC_AUDIT_PIPELINE_EVENT, staticAuditLeadsToHypotheses, staticAuditTextOf, stripCommentsAndLongStrings,
   type StaticAuditLlmRequest, type StaticAuditRoute,
 } from '../src/server/discovery/audit/parallel-static-auditor.ts'
@@ -213,14 +214,17 @@ describe('Option 7 coordinator wiring', () => {
     return { dir, report }
   }
 
-  async function runEngine(withSource: boolean): Promise<{ auditReqs: Option7TurnRequest[]; firstTurnSystems: string[]; recordedAuditTurns: number }> {
+  type EngineAuditRun = { auditReqs: Option7TurnRequest[]; firstTurnSystems: string[]; recordedAuditTurns: number }
+  async function runEngine(withSource: boolean): Promise<EngineAuditRun> {
     const { dir, report } = fixtureRepo()
     const auditReqs: Option7TurnRequest[] = [], firstTurnSystems: string[] = []
     let recordedAuditTurns = 0
     try {
       await runOption7V9Engine({
-        runId: `run_static_audit_${withSource}`, allowedOrigins: [ORIGIN], routes: paths.map((p, i) => route(i === 3 ? 'DELETE' : 'GET', p)), principals,
-        repoDir: withSource ? dir : null, precomputedAuthXRay: report, leadMarketEnabled: false, matrixSweepEnabled: false, worldBuilderEnabled: false,
+        runId: `run_static_audit_${withSource}`, allowedOrigins: [ORIGIN],
+        routes: paths.map((p, i) => route(i === 3 ? 'DELETE' : 'GET', p)), principals,
+        repoDir: withSource ? dir : null, precomputedAuthXRay: report,
+        leadMarketEnabled: false, matrixSweepEnabled: false, worldBuilderEnabled: false,
         maxTurnsPerBranch: 1, assetConcurrency: 1,
         transport: async () => ({ status: 200, exchangeId: 'x', bodyText: '{}' }), verifier: async () => ({ verified: false, reason: 'unused' }),
         onTurn: record => { if (record.assetId === 'asset_hunter_static_auditor') recordedAuditTurns += 1 },

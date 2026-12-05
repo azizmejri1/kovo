@@ -383,7 +383,10 @@ describe('static route sealing, Server Action page routes, and shared-origin lea
         if (turn === 1) return [{ tool: 'http_send', principalId: 'user-a', origin: APP_ORIGIN, method: 'POST', path: '/hub/api/graphql', body: '{"query":"mutation { promote { ok } }"}' }]
         // A canary mint before every retry advances the VerdictGate evidence epoch, so the branch is not halted by the
         // gate's identical-strike circuit and the engine's own structural cap is what stops the verifier.
-        if (turn >= 2 && turn <= 5) return [...(turn > 2 ? [{ tool: 'mint_canary' as const, purpose: 'victim_seed' }] : []), { tool: 'verify_chain', terminalExchangeId: 'ex_1' }]
+        if (turn >= 2 && turn <= 5) {
+          const mints = turn > 2 ? [{ tool: 'mint_canary' as const, purpose: 'victim_seed' }] : []
+          return [...mints, { tool: 'verify_chain', terminalExchangeId: 'ex_1' }]
+        }
         return [{ tool: 'complete', summary: 'done' }]
       },
       onTurn: rec => { for (const e of rec.entries) if (e.tool === 'verify_chain') { try { outputs.push(JSON.parse(e.result)) } catch { /* ignore */ } } },

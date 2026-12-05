@@ -752,7 +752,10 @@ export async function runChoreographedAdjudication(params: RunChoreographedAdjud
 export type LiveChoreographTransport = (req: { readonly origin: string; readonly method: string; readonly path: string; readonly headers: Readonly<Record<string, string>>; readonly body?: string; readonly principalId?: string }) => Promise<{ readonly status: number; readonly exchangeId: string; readonly headers?: Readonly<Record<string, string>>; readonly bodyText?: string }>
 export interface LiveChoreographRoute { readonly origin: string; readonly method: string; readonly pathTemplate: string; readonly isMutation?: boolean; readonly isAuthInfra?: boolean }
 export interface LiveChoreographRecordedExchange { readonly exchangeId: string; readonly responseHeaders?: Readonly<Record<string, string>>; readonly responseBody?: string; readonly responseJson?: unknown }
-export interface LiveChoreographySeamParams { readonly transport: LiveChoreographTransport; readonly recordedExchanges: readonly LiveChoreographRecordedExchange[]; readonly routes?: readonly LiveChoreographRoute[]; readonly isRunStop: (err: unknown) => boolean }
+export interface LiveChoreographySeamParams {
+  readonly transport: LiveChoreographTransport; readonly recordedExchanges: readonly LiveChoreographRecordedExchange[]
+  readonly routes?: readonly LiveChoreographRoute[]; readonly isRunStop: (err: unknown) => boolean
+}
 export interface LiveChoreographyArgs { readonly sendAsPersona: ChoreographSendAsPersona; readonly privilegedWitnessCandidates: readonly ExperimentArm[]; readonly probeBoundary: (spec: ProbeBoundarySpec) => Promise<ProbeBoundaryOverSenderResult> }
 export interface LiveChoreographySeam { argsFor(terminalExchangeId: string, origin: string, oracleId: string, terminalPath?: string): LiveChoreographyArgs | null }
 

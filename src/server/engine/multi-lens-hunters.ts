@@ -79,7 +79,10 @@ const HUNTER_LIVE_VERDICT_TOOLS: ReadonlySet<string> = new Set(['verify_claim', 
  * verdict host when its Proof Compiler host is wired. Hunter turns request this
  * exact set with `expand: false`, so the model never sees a tool the hunter cannot execute.
  */
-export function offeredHunterLiveTools(activeToolNames: readonly string[], handlers: { readonly verifyClaim?: boolean; readonly runExperiment?: boolean; readonly proveHypothesis?: boolean } = {}): string[] {
+export function offeredHunterLiveTools(
+  activeToolNames: readonly string[],
+  handlers: { readonly verifyClaim?: boolean; readonly runExperiment?: boolean; readonly proveHypothesis?: boolean } = {},
+): string[] {
   const hostsProof = activeToolNames.includes('verify_chain') || activeToolNames.includes('submit_verify_script')
   const proveHypothesis = hostsProof && handlers.proveHypothesis === true
   const offered = new Set([...activeToolNames, 'inspect_exchange', ...(handlers.verifyClaim ? ['verify_claim'] : []), ...(handlers.runExperiment ? ['run_experiment'] : []), ...(hostsProof ? ['prove_boundary'] : []), ...(proveHypothesis ? [PROVE_HYPOTHESIS_TOOL] : [])])

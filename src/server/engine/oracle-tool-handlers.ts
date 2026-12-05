@@ -395,7 +395,9 @@ function buildLiveExperimentRunner(deps: Parameters<typeof buildLiveExperimentTr
     async adjudicateLiveClaim(claim: V11OracleClaim, recorded: readonly RecordedRequestExchange[], vulnClassHint?: string): Promise<{ readonly out: TranscriptAdjudicationOutcome; readonly hostSteps: ReplayTranscriptExchange[]; readonly recorded: readonly RecordedRequestExchange[] }> { // LIVE transcript; choreographed controls are brokered, persisted + cited like arms
       bindHostMintsFromRecordedExchanges(deps.hostMintLedger, recorded, personas)
       const choreoRecorded: RecordedRequestExchange[] = [], broker = brokerFor([], choreoRecorded)
-      const out = await adjudicateTranscriptWithChoreography({ v11Claim: claim, recordedExchanges: recorded, personas, kisSink: liveKisSink(deps.host.storage, deps.run.id, liveClaimOpId(claim, recorded)), ...(vulnClassHint ? { vulnClassHint } : {}), ...hostHints, credentialProvenance, sendAsPersona: (persona, req) => broker.sendHttp({ ...req, principalId: persona }) })
+      const out = await adjudicateTranscriptWithChoreography({ v11Claim: claim, recordedExchanges: recorded, personas,
+        kisSink: liveKisSink(deps.host.storage, deps.run.id, liveClaimOpId(claim, recorded)), ...(vulnClassHint ? { vulnClassHint } : {}),
+        ...hostHints, credentialProvenance, sendAsPersona: (persona, req) => broker.sendHttp({ ...req, principalId: persona }) })
       const all = [...recorded, ...choreoRecorded], cited = all.filter(ex => out.exchangeIds.includes(ex.exchangeId))
       const probeId = out.receiptRow ? cited.findLast(ex => ex.pathAndQuery === out.receiptRow!.receipt.target.pathAndQuery)?.exchangeId : undefined
       return { out, hostSteps: cited.map(ex => toHostStep(ex, probeId)), recorded: all }

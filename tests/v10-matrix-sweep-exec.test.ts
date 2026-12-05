@@ -1347,7 +1347,9 @@ test('REST & tRPC cross_tenant_secondary_fk body-injection slots inject victim o
       missingPredicates: ['organization_id'], secondaryFkFields: ['team_id'], severityHint: 'high', summary: 'unverified team_id',
     }]
 
-    const res = await executeMatrixSweep({ allowedOrigins: [origin], routes, principals: PRINCIPALS, transport: makeLoopbackTransport(), personaLedger: ledger, obligations })
+    const res = await executeMatrixSweep({
+      allowedOrigins: [origin], routes, principals: PRINCIPALS, transport: makeLoopbackTransport(), personaLedger: ledger, obligations,
+    })
     assert.ok(wireLog.some(w => w.path === '/tasks' && w.body.includes('"team_id":"team_org-a_7"')), `${mode}: REST POST /tasks must inject victim team_id without path mangling`)
     assert.ok(wireLog.some(w => w.path === '/trpc/task.create' && w.body.includes('"projectId":"prj_org-a_9"')), `${mode}: plain tRPC POST /trpc/task.create must inject victim projectId`)
     assert.ok(wireLog.some(w => w.path === '/api/trpc/task.create' && w.body.startsWith('{"json":') && w.body.includes('"projectId":"prj_org-a_9"')), `${mode}: SuperJSON /api/trpc/task.create must inject victim projectId`)

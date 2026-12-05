@@ -523,7 +523,8 @@ export function createV9KernelVerifier(
   host: V9LiveSeamHost, run: Run, assignment: Assignment, grant: Grant, secrets: readonly NamedSecret[],
   metrics: V9LiveMetrics, recordedExchanges: RecordedRequestExchange[], coverage: V9CoverageLedger,
   opts?: {
-    readonly hostMintLedger?: readonly HostCanaryMintRecord[]; readonly hostRolePremises?: readonly IntraTenantRolePremise[]; readonly credentialProvenance?: CredentialProvenanceStore
+    readonly hostMintLedger?: readonly HostCanaryMintRecord[]
+    readonly hostRolePremises?: readonly IntraTenantRolePremise[]; readonly credentialProvenance?: CredentialProvenanceStore
     readonly choreography?: LiveChoreographySeam // control-choreography live broker + route-catalog K3 witnesses
     readonly nonProbeArms?: ReadonlyMap<string, NonProbeArm>
   },
@@ -699,7 +700,8 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   const sdlOperations = mergeGraphqlSdlOperations(diskSdlOperations, runtimeCatalogs.sdlOperations)
   // C11 Proof Compiler: always wired (model exposure of `prove_hypothesis` is decided by the tool surface).
   const proveHypothesis = createLiveProveHypothesisHost({
-    runId: run.id, allowedOrigins: approvedOrigins, personaLedger, wireCatalog, personas: grant.personas ?? new Map(), armOnlyPrincipalIds: scopePolicy.armOnlyPrincipalIds ?? [],
+    runId: run.id, allowedOrigins: approvedOrigins, personaLedger, wireCatalog, personas: grant.personas ?? new Map(),
+    armOnlyPrincipalIds: scopePolicy.armOnlyPrincipalIds ?? [],
     transport: v9Transport, getRecordedExchanges: () => recordedExchanges, hostRolePremises, kisSink: liveKisSink(host.storage, run.id),
     persistFinding: input => { const id = persistConfirmedKernelFinding({ storage: host.storage, run, assignment, secrets, coverage, ...input }); metrics.confirmedPersisted += 1; return id }, onEvent: (kind, message, detail) => { try { host.storage.event(run.id, kind, message, { assignmentId: assignment.id, ...detail }) } catch { /* ignore if closed */ } } })
   const baseOracleHandlers = createV9LiveOracleHandlers({ host, run, assignment, grant, secrets, metrics, approvedOrigins, repoRoot: v9RepoDir, proveHypothesis, verifyBackend: makeLocalVerifyBackend(host.backend, host.storage.project(run.projectId).environment === 'local-lab'), hostMintLedger, hostRolePremises, credentialProvenance, confirmVeto: { turnDriver: baseTurnDriver } })

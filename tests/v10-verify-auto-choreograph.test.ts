@@ -511,7 +511,10 @@ test('6) Missing state readback recovery (<= 4 exchanges) & strict 1-pass bounde
       onTurn: rec => {
         for (const e of rec.entries) if (e.tool === 'verify_chain') verifyResults.push(JSON.parse(e.result) as Record<string, unknown>)
       },
-      turnDriver: pinToWaveAsset(async () => { const next = actions[idx++]; return next ? [next as InvestigatorAction] : [{ tool: 'complete', summary: 'done' }] }),
+      turnDriver: pinToWaveAsset(async () => {
+        const next = actions[idx++]
+        return next ? [next as InvestigatorAction] : [{ tool: 'complete', summary: 'done' }]
+      }),
       maxAssets: 1, maxTurnsPerBranch: 6, leadMarketEnabled: false, matrixSweepEnabled: false,
     })
     assert.equal(verifierCalls, 2, 'must run at most 1 auto-choreography retry pass per verify_chain call')

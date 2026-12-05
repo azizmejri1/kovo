@@ -1455,7 +1455,10 @@ describe('program-graph origin binding, asset triage, and dedup', () => {
         if (turn === 3) return [{ tool: 'http_send', principalId: 'anon', origin: API, method: 'POST', path: '/api/uploads/2', body: '{}' }]
         // A canary mint before each cached retry advances the VerdictGate evidence epoch, so the gate's identical-strike
         // halt does not end the branch before the engine's own control-less cap answers both retries.
-        if (turn >= 4 && turn <= 6) return [...(turn > 4 ? [{ tool: 'mint_canary' as const, purpose: 'victim_seed' }] : []), { tool: 'verify_chain', terminalExchangeId: 'ex_2' }]
+        if (turn >= 4 && turn <= 6) {
+          const mints = turn > 4 ? [{ tool: 'mint_canary' as const, purpose: 'victim_seed' }] : []
+          return [...mints, { tool: 'verify_chain', terminalExchangeId: 'ex_2' }]
+        }
         return [{ tool: 'complete', summary: 'done' }]
       },
       onTurn: rec => { for (const e of rec.entries) if (e.tool === 'verify_chain') { try { outputs.push(JSON.parse(e.result)) } catch { /* ignore */ } } },
@@ -1641,7 +1644,8 @@ describe('sandboxed repo_bash over the read-only repos mount', () => {
 
     const optIn = buildV9LiveRepoBashAndBrowserSeam({ ...base, backend: undefined, browserDiscovery: true })
     assert.deepEqual(optIn.browser, { allowedOrigins: ['https://app.example.test'], entryUrls: ['https://app.example.test/'] })
-    assert.equal(buildV9LiveRepoBashAndBrowserSeam({ ...base, backend: undefined, browserDiscovery: false }).browser, undefined, 'explicit host opt-out wins')
+    const optedOut = buildV9LiveRepoBashAndBrowserSeam({ ...base, backend: undefined, browserDiscovery: false })
+    assert.equal(optedOut.browser, undefined, 'explicit host opt-out wins')
 
     const schema = OPTION7_PI_TOOLS.find(t => t.name === 'repo_bash')
     assert.ok(schema, 'repo_bash must be registered in OPTION7_PI_TOOLS or models.stream silently drops it')

@@ -97,7 +97,11 @@ test('1. Tier-2 use_prove_hypothesis redirect settles the lead on the compiler v
 test('2. Tier-2 synthesis offers exactly submit_verify_script + complete (expand: false)', async () => {
   const seen: Option7SurfaceTurnRequest[] = []
   const lead = { id: 'lead_x', operationKey: 'POST /api/run', origin: ORIGIN, method: 'POST', pathTemplate: '/api/run', vulnClass: 'command_injection', targetOracle: 'injection', requiredPersonas: [], expectedCostUsd: 0.1, severityWeight: 9, evidenceStrength: 0.9, priorityScore: 1, attempts: 1, kernelRejects: 2, escalated: false, status: 'in_flight', missingEvidenceHistory: [] } as unknown as ExecutableLead
-  await escalateStuckLead({ lead, asset, failedTrace: [], turnDriver: async (req: Option7TurnRequest) => { seen.push(req); return [{ tool: 'complete', summary: 'declined' }] }, submitVerifyScript: async () => ({ confirmed: false, reason: 'x' }) })
+  await escalateStuckLead({
+    lead, asset, failedTrace: [],
+    turnDriver: async (req: Option7TurnRequest) => { seen.push(req); return [{ tool: 'complete', summary: 'declined' }] },
+    submitVerifyScript: async () => ({ confirmed: false, reason: 'x' }),
+  })
   assert.equal(seen.length, 1)
   assert.equal(seen[0]!.expand, false)
   assert.deepEqual([...seen[0]!.toolNames], [...TIER2_SYNTHESIS_TOOL_NAMES])
@@ -148,7 +152,8 @@ test('5. read_source / grep_source schemas expose the source-tools paging + wind
 })
 
 test('6. prompt routes authz to prove_hypothesis (no authz verify_chain recipe), carries the verdict-gate rule; calls emit telemetry', async () => {
-  const on = renderAssetOwnerSystemPrompt({ asset, principals: PRINCIPALS, allowedOrigins: [ORIGIN] } as unknown as Parameters<typeof renderAssetOwnerSystemPrompt>[0])
+  type OwnerPromptInput = Parameters<typeof renderAssetOwnerSystemPrompt>[0]
+  const on = renderAssetOwnerSystemPrompt({ asset, principals: PRINCIPALS, allowedOrigins: [ORIGIN] } as unknown as OwnerPromptInput)
   assert.ok(!on.includes('"oracle":"tenancy_canary"') && !on.includes('"oracle":"intra_tenant_rbac_bfla"'), 'no contradictory authz verify_chain recipe beside prove_hypothesis')
   assert.ok(on.includes('prove_hypothesis({') && on.includes('revoked-token access'))
   assert.ok(on.includes(VERDICT_GATE_PROMPT_RULE))

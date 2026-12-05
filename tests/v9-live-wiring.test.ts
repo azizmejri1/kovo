@@ -376,7 +376,11 @@ test('2: live paygrid runs Option 7 through real adapters, confirms via kernel, 
     assert.ok(verifyResEv, 'expected a verified v9.option7.verify_result telemetry event on verify_chain')
     assert.equal(verifyResEv.detail?.verified, true)
     assert.ok(typeof verifyResEv.detail?.assetId === 'string' && typeof verifyResEv.detail?.invariant === 'string' && Number(verifyResEv.detail?.hopCount ?? 0) >= 1)
-    assert.ok(Number(completedEv.detail?.codeAuditHypotheses ?? 0) >= 1, `expected >=1 white-box hypotheses (pre-pass + hunter leads) in completed telemetry, got ${String(completedEv.detail?.codeAuditHypotheses)}`)
+    const completedHypotheses = completedEv.detail?.codeAuditHypotheses
+    assert.ok(
+      Number(completedHypotheses ?? 0) >= 1,
+      `expected >=1 white-box hypotheses (pre-pass + hunter leads) in completed telemetry, got ${String(completedHypotheses)}`,
+    )
     assert.equal(allowedOriginsSeen, true, 'expected Allowed Live Origins including IDP origin in Turn 1 system prompt')
     assert.equal(completedEv.detail?.terminationReason, 'completed')
     const persistedFacts = storage.runDetail(setup.runId).facts
@@ -1898,7 +1902,9 @@ test('17: V9-B10 live PayGrid PG-C4 state_conservation (GET balance -> duplicate
         }
         if (!ctx.systemPrompt.includes('crown-jewel asset owner')) return { kind: 'text', text: '[]' }
         // The step-indexed PG-C4 chain runs on the focused investigator of that lead (`asset_lead_*`); other leads settle.
-        if (!primaryPrompt && !ctx.systemPrompt.includes(LEAD_SUMMARY)) return { kind: 'tool_calls', calls: [{ name: 'complete', arguments: { summary: 'other lead settled' } }] }
+        if (!primaryPrompt && !ctx.systemPrompt.includes(LEAD_SUMMARY)) {
+          return { kind: 'tool_calls', calls: [{ name: 'complete', arguments: { summary: 'other lead settled' } }] }
+        }
         if (!primaryPrompt) primaryPrompt = ctx.systemPrompt
         if (ctx.systemPrompt !== primaryPrompt) return { kind: 'tool_calls', calls: [{ name: 'complete', arguments: { summary: 'secondary settled' } }] }
         const last = lastToolResultJson(ctx)

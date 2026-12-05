@@ -171,7 +171,10 @@ async function setupHarness(t: { after: (fn: () => void | Promise<void>) => void
       transport, verifier,
       onEvent: (kind, message, detail) => storage.event(run.id, kind, message, detail),
       onTurn: rec => { for (const e of rec.entries) if (e.tool === 'verify_chain') { try { outputs.push(JSON.parse(e.result) as Record<string, unknown>) } catch { /* ignore */ } } },
-      turnDriver: pinToWaveAsset(async () => { const next = actions[idx++]; return next ? [next] : [{ tool: 'complete', summary: 'done' }] }),
+      turnDriver: pinToWaveAsset(async () => {
+        const next = actions[idx++]
+        return next ? [next] : [{ tool: 'complete', summary: 'done' }]
+      }),
       maxAssets: 1, maxTurnsPerBranch: 6, leadMarketEnabled: false, matrixSweepEnabled: false,
     })
     return { res, outputs }
@@ -268,7 +271,9 @@ test('4: seam primitives — catalog witness filtering, per-terminal dedupe, fai
   assert.deepEqual(picked.map(a => a.path), [WITNESS_PATH, '/api/team/members', '/api/roles'], 'terminal route, unsafe, mutating, param, cross-origin and auth-infra routes excluded')
   assert.ok(picked.every(a => a.method === 'GET' && a.role === 'privileged_control'))
 
-  const failing = (err: Error) => createLiveChoreographySeam({ transport: async () => { throw err }, recordedExchanges: [], isRunStop: e => e instanceof Error && e.name === 'BudgetExceededError' })
+  const failing = (err: Error) => createLiveChoreographySeam({
+    transport: async () => { throw err }, recordedExchanges: [], isRunStop: e => e instanceof Error && e.name === 'BudgetExceededError',
+  })
   const seam = failing(Object.assign(new Error('origin_not_in_persona_allowlist'), { name: 'V9BrokerPolicyRejection' }))
   const args = seam.argsFor('ex_1', origin, 'intra_tenant_rbac_bfla')
   assert.ok(args)

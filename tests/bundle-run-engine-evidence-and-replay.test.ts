@@ -1163,7 +1163,12 @@ describe('option 7 probing fixes', () => {
         if (turn === 2) return [{ tool: 'verify_chain', terminalExchangeId: 'ex_1' }]
         // Re-sending the rejected route is not new evidence for the VerdictGate; the canary mints before each retry advance
         // its evidence epoch so the branch is not halted and the engine's own control-less cap is what is exercised.
-        if (turn === 3) return [{ tool: 'http_send', principalId: 'anon', origin: API_ORIGIN, method: 'POST', path: '/api/uploads/102', body: '{}' }, mint]
+        if (turn === 3) {
+          return [
+            { tool: 'http_send', principalId: 'anon', origin: API_ORIGIN, method: 'POST', path: '/api/uploads/102', body: '{}' },
+            mint,
+          ]
+        }
         if (turn === 4) return [{ tool: 'verify_chain', terminalExchangeId: 'ex_2' }]
         if (turn === 5) return [mint, { tool: 'verify_chain', terminalExchangeId: 'ex_2' }]
         if (turn === 6) return [mint, { tool: 'verify_chain', terminalExchangeId: 'ex_1' }]
@@ -1476,7 +1481,9 @@ describe('branch delta-tail compaction keeps exchange citations', () => {
         if (req.messages.some(m => m.role === 'user' && m.content.startsWith('Wave-2 deep-dive continuation'))) return [{ tool: 'complete', summary: 'w2' }]
         // Only the first investigator branch is scripted: lead-market hunter sessions and the frontier tail-drain branch
         // complete at once so their wire exchanges never take the early exchangeIds this test tracks.
-        if (req.branchId.startsWith('hunter_') || (owner ??= req.branchId) !== req.branchId) return [{ tool: 'complete', summary: 'scripted branch only' }]
+        if (req.branchId.startsWith('hunter_') || (owner ??= req.branchId) !== req.branchId) {
+          return [{ tool: 'complete', summary: 'scripted branch only' }]
+        }
         if (req.turn > TURNS) return [{ tool: 'complete', summary: 'done' }]
         lastSeen = req.messages
         return [{ tool: 'http_send', origin, method: 'GET', path: `/api/items/${req.turn}`, principalId: 'p1' }]

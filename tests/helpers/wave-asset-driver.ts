@@ -10,10 +10,15 @@
  * first asset that requests a turn (the frontier dispatches the best-first wave asset first). Every other session
  * (tail-asset branches, hunters, Stage 0.5 seeder, Tier-2 synthesis) settles with `complete` without touching the script.
  */
-import type { InvestigatorAction, Option7TurnDriver } from '../../src/server/engine/option7-coordinator.ts'
+import type {
+  InvestigatorAction,
+  Option7TurnDriver,
+} from '../../src/server/engine/option7-coordinator.ts'
 
 const INVESTIGATOR_BRANCH_RE = /^br_\d+$/
-const SETTLE = [{ tool: 'complete', summary: 'not the scripted wave-asset investigator' } as InvestigatorAction]
+const SETTLE = [
+  { tool: 'complete', summary: 'not the scripted wave-asset investigator' } as InvestigatorAction,
+]
 
 export function pinToWaveAsset(driver: Option7TurnDriver): Option7TurnDriver {
   let owner: string | undefined

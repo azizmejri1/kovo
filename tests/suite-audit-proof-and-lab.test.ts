@@ -2162,7 +2162,10 @@ describe('Bughunt batch-01: v9 engine guards', () => {
       ...(opts.raceTransport ? { raceTransport: opts.raceTransport } : {}),
       verifier: async () => ({ verified: false, reason: 'capture only' }),
       maxAssets: 1, assetConcurrency: 1, maxTurnsPerBranch: opts.turns.length + 1,
-      turnDriver: pinToWaveAsset(async req => { seen = req.messages; return opts.turns[req.turn - 1] ?? [{ tool: 'complete', summary: 'done' }] }),
+      turnDriver: pinToWaveAsset(async req => {
+        seen = req.messages
+        return opts.turns[req.turn - 1] ?? [{ tool: 'complete', summary: 'done' }]
+      }),
       ...(opts.extra ?? {}),
     })
     return { results: toolResults(seen), raceBurstsExecuted: result.raceBurstsExecuted }

@@ -374,7 +374,10 @@ function buildOrgRepos(reposDir: string, origins: { auth: string; api: string })
 // ---------------------------------------------------------------------------------------------
 
 interface MockTurn { reasoning: string; text: string; calls: Array<{ name: string; arguments: Json }> }
-interface MockRequest { kind: 'wb_plan' | 'static_auditor' | 'world_seeder' | 'hunter' | 'investigator' | 'other'; key: string; step: number; system: string; input: string }
+interface MockRequest {
+  kind: 'wb_plan' | 'static_auditor' | 'world_seeder' | 'hunter' | 'investigator' | 'other'
+  key: string; step: number; system: string; input: string
+}
 interface MockModel { baseUrl: string; requests: MockRequest[]; close(): Promise<void> }
 
 function textOf(value: unknown): string {
@@ -525,7 +528,10 @@ test('org-scale white-box + authenticated multi-origin v9 run: Phase-0 first, fa
     if (req.kind === 'hunter') {
       if (!leadSubmitted && req.key.includes(':v9:asset_hunter_authz')) {
         leadSubmitted = true
-        return { reasoning: 'The portal submission handler reads by id without an owner check.', text: 'Submitting the traced lead.', calls: [{ name: 'submit_specialist_leads', arguments: { leads: [submissionLead] } }] }
+        return {
+          reasoning: 'The portal submission handler reads by id without an owner check.', text: 'Submitting the traced lead.',
+          calls: [{ name: 'submit_specialist_leads', arguments: { leads: [submissionLead] } }],
+        }
       }
       return { reasoning: 'Lens exhausted on this fixture.', text: 'No further leads.', calls: [{ name: 'complete', arguments: { summary: 'hunter lens settled' } }] }
     }
@@ -640,7 +646,9 @@ test('org-scale white-box + authenticated multi-origin v9 run: Phase-0 first, fa
   const kinds = events.map(e => e.kind)
   const byKind = (kind: string) => events.filter(e => e.kind === kind)
   const evTime = (kind: string): number => (storage!.client.prepare('SELECT MIN(created_at) AS t FROM events WHERE run_id = ? AND kind = ?').get(runId, kind) as { t: number | null }).t ?? NaN
-  t.diagnostic(`run ${finalRun.status} in ${runMs}ms; model requests=${mock.requests.length} (${['wb_plan', 'static_auditor', 'world_seeder', 'hunter', 'investigator', 'other'].map(k => `${k}=${mock.requests.filter(r => r.kind === k).length}`).join(' ')}); phase0=${evTime('phase0.completed') - runStart}ms`)
+  const requestKinds: ReadonlyArray<MockRequest['kind']> = ['wb_plan', 'static_auditor', 'world_seeder', 'hunter', 'investigator', 'other']
+  const kindCounts = requestKinds.map(k => `${k}=${mock.requests.filter(r => r.kind === k).length}`).join(' ')
+  t.diagnostic(`run ${finalRun.status} in ${runMs}ms; model requests=${mock.requests.length} (${kindCounts}); phase0=${evTime('phase0.completed') - runStart}ms`)
   assert.equal(finalRun.status, 'complete', `run must complete, got ${finalRun.status}`)
   const completed = byKind('v9.option7.completed')[0]
   assert.ok(completed, `v9 Option 7 must run (default ON); events=${[...new Set(kinds)].join(',')}`)
@@ -700,13 +708,18 @@ test('org-scale white-box + authenticated multi-origin v9 run: Phase-0 first, fa
   assert.equal(wbEvent.detail.auditMode, 'hunters_stream', 'Execution runs the $0-LLM hunters_stream white-box pre-pass')
   const matrixEvent = byKind('v9.option7.wb_static_matrix')[0]
   assert.ok(matrixEvent, 'v9.option7.wb_static_matrix telemetry event')
-  t.diagnostic(`wb_static_matrix: repos ${String(matrixEvent.detail.reposIndexed)}/${String(matrixEvent.detail.reposDetected)} indexed, ${String(matrixEvent.detail.appsTotal)} app unit(s), ${String(matrixEvent.detail.staticRoutes)} static route(s)`)
+  const md = matrixEvent.detail
+  t.diagnostic(
+    `wb_static_matrix: repos ${String(md.reposIndexed)}/${String(md.reposDetected)} indexed, ${String(md.appsTotal)} app unit(s), ` +
+      `${String(md.staticRoutes)} static route(s)`,
+  )
   assert.equal(Number(matrixEvent.detail.reposDetected), REPOS.length, '15 repos detected')
   assert.equal(Number(matrixEvent.detail.appsTotal), REPOS.length, '15/15: every repo (code-only repos included) becomes an app unit')
   const staticAuditor = mock.requests.filter(r => r.kind === 'static_auditor')
   assert.ok(staticAuditor.length >= 1, 'the parallel static auditor runs on a white-box scan')
   const hunters = mock.requests.filter(r => r.kind === 'hunter')
-  t.diagnostic(`hunter turns=${hunters.length}; static auditor turns=${staticAuditor.length}; hunters=${JSON.stringify(completed.detail.hunters ?? {})}`)
+  const hunterDetail = JSON.stringify(completed.detail.hunters ?? {})
+  t.diagnostic(`hunter turns=${hunters.length}; static auditor turns=${staticAuditor.length}; hunters=${hunterDetail}`)
   assert.ok(hunters.length >= 1, 'the multi-lens hunters call the model')
   for (const h of hunters) assert.ok(h.input.includes(`${ORG}/zzz-learning-portal/`), 'every hunter brief must cover repo #4 (zzz-learning-portal) despite 450 files in repo #1')
   assert.ok(leadSubmitted, 'the authz/tenancy hunter submitted its traced lead')

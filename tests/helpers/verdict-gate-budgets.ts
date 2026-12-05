@@ -6,12 +6,17 @@
  *
  *   using _gate = liftVerdictGateRejectBudgets()
  */
-import { BRANCH_ECONOMY_ENV_KEYS, BRANCH_ECONOMY_HARD_CEILINGS } from '../../src/server/run-safety-budgets.ts'
+import {
+  BRANCH_ECONOMY_ENV_KEYS,
+  BRANCH_ECONOMY_HARD_CEILINGS,
+} from '../../src/server/run-safety-budgets.ts'
 import { withEnv } from './with-env.ts'
 
 export function liftVerdictGateRejectBudgets(): Disposable {
   return withEnv({
-    [BRANCH_ECONOMY_ENV_KEYS.maxIdenticalRejects]: String(BRANCH_ECONOMY_HARD_CEILINGS.maxIdenticalRejects),
+    [BRANCH_ECONOMY_ENV_KEYS.maxIdenticalRejects]: String(
+      BRANCH_ECONOMY_HARD_CEILINGS.maxIdenticalRejects,
+    ),
     [BRANCH_ECONOMY_ENV_KEYS.maxTotalRejects]: String(BRANCH_ECONOMY_HARD_CEILINGS.maxTotalRejects),
   })
 }

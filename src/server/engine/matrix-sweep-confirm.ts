@@ -186,7 +186,6 @@ export async function seedAuthenticatedBaselines(rawInput: SeedAuthenticatedBase
   for (const cand of candidates.filter(c => c.prio >= 3)) { if (!canContinue()) break; await runSeedReq(cand.origin, 'GET', cand.path) }
   return { victimOwnerId: victimOwner.id, attempted, succeeded, ...(mergedDiscovered.length > 0 ? { discoveredServerActions: mergedDiscovered } : {}) }
 }
-
 function extractCanaryObject(node: unknown, canary: string, depth = 0): { id: string; obj: Record<string, unknown> } | null {
   if (depth > 8 || !node || typeof node !== 'object') return null
   if (Array.isArray(node)) { for (const item of node) { const hit = extractCanaryObject(item, canary, depth + 1); if (hit) return hit } return null }
@@ -240,7 +239,6 @@ class SweepRecorder {
     } catch (err) { return err instanceof HostQuarantinedError ? null : null }
   }
 }
-
 const GQL_CREATE_FIELD_RE = /^(?:create|add|insert|new)(?:One)?([A-Z][A-Za-z0-9]*)$/, MAX_GQL_SEED_MUTATIONS = 6 // per-seed GraphQL create fan-out bound
 interface SeedCandidate { readonly kind: 'trpc' | 'rest' | 'graphql'; readonly path: string; readonly entityType: string; readonly bodies: readonly ((canary: string) => string)[] }
 /** Seed ONE victim object over tRPC (raw + superjson), REST `POST`, or a GraphQL create mutation; bind its host canary to the exact create exchange. */
@@ -290,7 +288,6 @@ async function seedVictimCanaryObject(rec: SweepRecorder, deps: MatrixSweepConfi
   }
   return null
 }
-
 async function discoverSelfReadbacks(rec: SweepRecorder, deps: MatrixSweepConfirmDeps, origin: string, actor: ActorProfile, targetField: string, targetPath?: string): Promise<Array<{ path: string; method: string; body?: string; initialValue: unknown }>> {
   const candidates: Array<{ method: string; path: string; body?: string }> = [], seen = new Set<string>()
   const add = (method: string, path: string, body?: string) => { const k = `${method} ${path} ${body ?? ''}`; if (!seen.has(k)) { seen.add(k); candidates.push({ method, path, ...(body ? { body } : {}) }) } }
@@ -792,7 +789,10 @@ export async function runOption7MatrixSweepPipeline(rawDeps: Option7MatrixSweepP
   const mergedServerActions = mergeServerActions(deps.runtimeServerActions, seedRes.discoveredServerActions), boundLeads = deps.policyLeads ? bindServerActionsToPolicyLeads(deps.policyLeads, mergedServerActions) : undefined
   const commonOpt = { ...(deps.obligations ? { obligations: deps.obligations } : {}), ...(mergedServerActions.length > 0 ? { runtimeServerActions: mergedServerActions } : {}), ...(deps.repoDir ? { repoDir: deps.repoDir } : {}), ...(deps.onConfirmed ? { onConfirmed: deps.onConfirmed } : {}), ...(deps.onEvent ? { onEvent: deps.onEvent } : {}) }
   const preConf = await confirmPreSweepSecondaryFkObligations({ ...shared, ...commonOpt })
-  const res = await executeMatrixSweep({ ...shared, ...(deps.repoDir !== undefined ? { repoDir: deps.repoDir } : {}), ...(deps.obligations ? { obligations: deps.obligations } : {}), ...(boundLeads ? { policyLeads: boundLeads } : {}), ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}), ...(mergedServerActions.length > 0 ? { runtimeServerActions: mergedServerActions } : {}) })
+  const res = await executeMatrixSweep({ ...shared, ...(deps.repoDir !== undefined ? { repoDir: deps.repoDir } : {}),
+    ...(deps.obligations ? { obligations: deps.obligations } : {}), ...(boundLeads ? { policyLeads: boundLeads } : {}),
+    ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}),
+    ...(mergedServerActions.length > 0 ? { runtimeServerActions: mergedServerActions } : {}) })
   const hasConfirmInputs = Boolean(res.anomalies?.length || deps.obligations?.length || boundLeads?.length || deps.sdlOperations?.length || mergedServerActions.length)
   const conf = hasConfirmInputs ? await confirmMatrixSweepAnomalies({ ...shared, ...commonOpt, anomalies: res.anomalies ?? [], leadsProduced: res.leadsProduced, ...(boundLeads ? { policyLeads: boundLeads } : {}), ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}), ...(preConf.confirmedOpKeys.size > 0 ? { preConfirmedOpKeys: preConf.confirmedOpKeys } : {}) }) : null
   const merged: MatrixSweepResult = { ...res, ...((conf || preConf.confirmed.length > 0) ? { confirmedCount: preConf.confirmed.length + (conf?.confirmed.length ?? 0) } : {}), seededObjectsCount: deps.personaLedger?.list().length ?? seedRes.succeeded, enrichedRoutesCount: routes.length }, remainingLeads = conf ? conf.remainingLeads : res.leadsProduced // `confirm`: pre + post-sweep kernel attempts

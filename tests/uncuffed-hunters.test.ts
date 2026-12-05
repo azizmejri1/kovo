@@ -92,7 +92,8 @@ test('direct-oracle verdict rejects (compiled:false) are recorded and drive Tier
   assert.equal(result.confirmedFindings.length, 0, '0 FP: rejected verdict stays unconfirmed')
   assert.ok((result.leadMarket?.totalEscalated ?? 0) >= 1, `a recorded direct-oracle reject must escalate the 0.9-confidence lead (snapshot ${JSON.stringify(result.leadMarket)}, verify keys ${JSON.stringify(verifyKeys)})`)
   assert.equal(escalationTools.length, 0, 'authz leads never spend a Tier-2 script-synthesis turn')
-  assert.ok(result.notes.some(n => n.includes('tier-2 prove_hypothesis on')), `the escalated authz lead hands off to prove_hypothesis: ${JSON.stringify(result.notes.filter(n => n.includes('tier-2')))}`)
+  const tier2Notes = JSON.stringify(result.notes.filter(n => n.includes('tier-2')))
+  assert.ok(result.notes.some(n => n.includes('tier-2 prove_hypothesis on')), `the escalated authz lead hands off to prove_hypothesis: ${tier2Notes}`)
 })
 
 test('source tools: no per-asset quota — 40 distinct calls all run; only an identical zero-progress repeat is refused', () => {

@@ -140,7 +140,10 @@ describe('CodeMemo + WorldEscrow + startStartupLanes run together', () => {
     const notes: string[] = []
     const rt = new Option7C12Runtime({ runId: 'run_c12_lane_b_failed', env: EMPTY_ENV, onNote: n => notes.push(n) })
     const gate = deferred<void>()
-    await rt.startup({ readiness: { origins: 1, principals: 1, seedOps: 1 }, laneB: async () => { await gate.promise; throw new Error('run stop') } })
+    await rt.startup({
+      readiness: { origins: 1, principals: 1, seedOps: 1 },
+      laneB: async () => { await gate.promise; throw new Error('run stop') },
+    })
     const parked = rt.awaitWorld()
     gate.resolve()
     const outcome = await parked

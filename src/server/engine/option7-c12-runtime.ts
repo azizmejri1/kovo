@@ -231,7 +231,9 @@ export class Option7C12Runtime {
     const signal = verdictRejectSignal(input)
     if (!signal) return null
     const decision = this.gate.recordReject({ branchId, ...signal, ...(input.evidenceEpoch !== undefined ? { evidenceEpoch: input.evidenceEpoch } : {}) })
-    return { opKey: normalizeVerdictOpKey(signal.opKey), summary: annotateSummary(input.summary, decision), decision, tripped: decision.tripped }
+    return {
+      opKey: normalizeVerdictOpKey(signal.opKey), summary: annotateSummary(input.summary, decision), decision, tripped: decision.tripped,
+    }
   }
 
   /**
@@ -372,6 +374,8 @@ export class Option7C12Runtime {
 
   #recordTrip(record: VerdictGateTripRecord): void {
     this.#trips.push(record)
-    this.#onNote(`verdict gate: branch ${record.branchId} ${record.haltCode} on ${record.opKey} [${record.oracleClass}/${record.reasonCode}] after ${record.attempt} identical / ${record.totalRejects} total reject(s) (evidence epoch ${record.evidenceEpoch}); advancing frontier`)
+    this.#onNote(`verdict gate: branch ${record.branchId} ${record.haltCode} on ${record.opKey}`
+      + ` [${record.oracleClass}/${record.reasonCode}] after ${record.attempt} identical / ${record.totalRejects} total reject(s)`
+      + ` (evidence epoch ${record.evidenceEpoch}); advancing frontier`)
   }
 }

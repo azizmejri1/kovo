@@ -107,7 +107,8 @@ describe('1 + 5: one verdict tool set, redirects are not strikes, evidence epoch
 })
 
 describe('2 + 5: Lead Market keeps the asset frontier and gates hunter verdicts', () => {
-  const leadMarketRun = (runId: string, db: DatabaseSync, events: Array<{ kind: string; detail: Record<string, unknown> }>, hunterReqs: Option7TurnRequest[]) =>
+  type SeamEvents = Array<{ kind: string; detail: Record<string, unknown> }>
+  const leadMarketRun = (runId: string, db: DatabaseSync, events: SeamEvents, hunterReqs: Option7TurnRequest[]) =>
     runOption7V9Engine(baseDeps(runId, {
       leadMarketEnabled: true, routes: MULTI_DOMAIN_ROUTES, frontierStore: { db, runId },
       onEvent: (kind, _message, detail) => { events.push({ kind, detail }) },
@@ -132,7 +133,8 @@ describe('2 + 5: Lead Market keeps the asset frontier and gates hunter verdicts'
       const event = events.find(e => e.kind === ASSET_FRONTIER_EVENT)
       assert.equal(event?.detail.owner, 'lead_market')
       assert.equal((event?.detail.assets as { probed: number }).probed, t.probed)
-      const rows = db.prepare(`SELECT count(*) AS n FROM ${FRONTIER_ITEMS_TABLE} WHERE run_id = ? AND lane = ?`).get('run_c12_seam_lm', ASSET_FRONTIER_LANE) as { n: number }
+      const rows = db.prepare(`SELECT count(*) AS n FROM ${FRONTIER_ITEMS_TABLE} WHERE run_id = ? AND lane = ?`)
+        .get('run_c12_seam_lm', ASSET_FRONTIER_LANE) as { n: number }
       assert.equal(rows.n, frontier.assets.discoveredTotal, 'every tail asset row lives in the run DB (durable FrontierStore; the Lead Market shares it on its own `lead` lane)')
       assert.ok(hunterReqs.length > 0, 'full-duplex hunters ran')
       const hunterTrips = result.turnEconomics?.verdictGate.trips.filter(t => t.branchId.startsWith('hunter_')) ?? []

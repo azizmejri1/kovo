@@ -59,18 +59,31 @@ test('300-op surface: AssetFrontier drains the wave best-first then the omitted 
 
   const frontier = new AssetFrontier({ triage, store: { db: ':memory:', runId: 'c7-run' } })
   const order: string[] = []
-  const snap = await drainAssetFrontier(frontier, { concurrency: 4, stopReason: () => null, runAsset: async ({ asset }) => { assert.ok(!order.includes(asset.assetId), 'no asset is pulled twice'); order.push(asset.assetId); await Promise.resolve(); return { confirmed: asset.assetId === triage.assets[0]!.assetId } } })
+  const snap = await drainAssetFrontier(frontier, {
+    concurrency: 4, stopReason: () => null,
+    runAsset: async ({ asset }) => {
+      assert.ok(!order.includes(asset.assetId), 'no asset is pulled twice')
+      order.push(asset.assetId); await Promise.resolve()
+      return { confirmed: asset.assetId === triage.assets[0]!.assetId }
+    },
+  })
   assert.equal(order.length, total)
-  assert.deepEqual([...order.slice(0, triage.assets.length)].sort(), triage.assets.map(a => a.assetId).sort(), 'the triage wave drains before the omitted tail')
+  const waveIds = triage.assets.map(a => a.assetId).sort()
+  assert.deepEqual([...order.slice(0, triage.assets.length)].sort(), waveIds, 'the triage wave drains before the omitted tail')
   assert.deepEqual(order.slice(0, 4), triage.assets.slice(0, 4).map(a => a.assetId), 'best-first pull reproduces the triage wave order')
   assert.equal(snap.operations.discoveredTotal, 300)
   assert.equal(snap.operations.totals.probed, 300, 'all 300 ops probed')
-  assert.equal(snap.operations.droppedByArbitraryCap + snap.operations.totals.physicallyTruncated, 0, 'no arbitrary wave cap drops the tail')
+  const opsDropped = snap.operations.droppedByArbitraryCap + snap.operations.totals.physicallyTruncated
+  assert.equal(opsDropped, 0, 'no arbitrary wave cap drops the tail')
   assert.equal(snap.assets.discoveredTotal, total)
   assert.equal(snap.assets.totals.confirmed, 1)
   assert.equal(snap.operations.stopReason, 'frontier_exhausted')
   assert.ok(snap.focusedSelections > 0)
-  assert.equal(snap.focusedSelections, triage.assets.filter(a => (a.codeAuditHypotheses?.length ?? 0) === 1).length, 'single-hypothesis assets are selected as focused 1-item dossiers (tail cards run hypothesis-free)')
+  const singleHypothesis = triage.assets.filter(a => (a.codeAuditHypotheses?.length ?? 0) === 1).length
+  assert.equal(
+    snap.focusedSelections, singleHypothesis,
+    'single-hypothesis assets are selected as focused 1-item dossiers (tail cards run hypothesis-free)',
+  )
 
   // A physical run envelope stops the drain: the remainder stays QUEUED (visible), never dropped.
   const stopped = new AssetFrontier({ triage })
@@ -87,7 +100,8 @@ test('300-op surface: AssetFrontier drains the wave best-first then the omitted 
 test('Option-7 asset-owner path reports the conserved asset frontier end-to-end: the omitted tail drains', async () => {
   const { routes } = surface300()
   const result = await runOption7V9Engine({
-    runId: 'run_frontier_drain', leadMarketEnabled: false, matrixSweepEnabled: false, routes, principals: [...PRINCIPALS], maxAssets: 3, assetConcurrency: 2,
+    runId: 'run_frontier_drain', leadMarketEnabled: false, matrixSweepEnabled: false,
+    routes, principals: [...PRINCIPALS], maxAssets: 3, assetConcurrency: 2,
     transport: async () => ({ status: 404, exchangeId: 'ex_none', bodyText: '{}' }), verifier: async () => ({ verified: false, reason: 'none' }),
     turnDriver: async () => [{ tool: 'complete', summary: 'done' }],
   })
@@ -117,7 +131,10 @@ test('seam parity: --no-llm and agentic share the same slot planner + slot-front
   const ledger = new PersonaObjectLedger({ principals: PRINCIPALS }), catalog = new WireTemplateCatalog()
   const enriched = enrichMatrixSweepRoutes({ baseRoutes: routes, primaryOrigin: ORIGIN, obligations: [], policyLeads: [], sdlOperations: [] })
   await seedAuthenticatedBaselines({ transport, routes: enriched, principals: PRINCIPALS, allowedOrigins: [ORIGIN], wireCatalog: catalog, personaLedger: ledger, sdlOperations: [] })
-  const noLlmSweep = await executeMatrixSweep({ allowedOrigins: [ORIGIN], routes: enriched, principals: PRINCIPALS, transport, wireCatalog: catalog, personaLedger: ledger, obligations: [], policyLeads: [], sdlOperations: [], repoDir: undefined })
+  const noLlmSweep = await executeMatrixSweep({
+    allowedOrigins: [ORIGIN], routes: enriched, principals: PRINCIPALS, transport, wireCatalog: catalog, personaLedger: ledger,
+    obligations: [], policyLeads: [], sdlOperations: [], repoDir: undefined,
+  })
   const noLlmTel = formatMatrixSweepSummary(noLlmSweep, ORIGIN).fact.data
 
   assert.ok((agenticRun.result.slotsTotal ?? 0) > 0, 'the surface plans matrix slots')

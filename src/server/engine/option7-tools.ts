@@ -167,7 +167,10 @@ export async function executeInvestigatorAction(ctx: Option7ToolContext, branchI
     if (tool === 'inspect_exchange') return executeInspectExchange(ctx, action as unknown as Readonly<Record<string, unknown>>)
     if (tool === 'verify_claim') return await executeVerifyClaim(ctx, branchId, asset, action as unknown as Readonly<Record<string, unknown>>)
     if (tool === 'run_experiment') return await executeRunExperiment(ctx, asset, action as unknown as Readonly<Record<string, unknown>>)
-    if (tool === 'prove_hypothesis') return await executeProveHypothesis({ allowedOrigins: ctx.allowedOrigins, personaIds: ctx.deps.principals.map(p => p.id), host: ctx.deps.oracleHandlers?.proveHypothesis ?? null, onConfirmed: (res, attacker) => recordHostAdjudicatedFinding(ctx, asset, res, `hypothesis_${res.oracleId}`, attacker) }, asset, action) // C11 declarative proof compiler adapter (typed compiler_unavailable without a wired host)
+    if (tool === 'prove_hypothesis') return await executeProveHypothesis({ allowedOrigins: ctx.allowedOrigins,
+      personaIds: ctx.deps.principals.map(p => p.id), host: ctx.deps.oracleHandlers?.proveHypothesis ?? null, // C11 proof compiler
+      onConfirmed: (res, attacker) => recordHostAdjudicatedFinding(ctx, asset, res, `hypothesis_${res.oracleId}`, attacker),
+    }, asset, action)
     if (tool === 'prove_boundary') return await executeProveBoundary(ctx, asset, action as unknown as Readonly<Record<string, unknown>>, { verify: a => executeVerifyChain(ctx, branchId, asset, a as unknown as VerifyChainActionInput), responseJson: (res, origin) => parseResponseJson(redactResponseBody(res, ctx), res.headers ?? ctx.rawCapture(res)?.headers, origin), isRunStop: err => isRunStopError(ctx, err) })
     if (tool === 'code_graph') {
       const denied = sourceBudgetDenied(ctx, tool, asset)
@@ -179,7 +182,8 @@ export async function executeInvestigatorAction(ctx: Option7ToolContext, branchI
       case 'hmac_sign': return executeHmacSign(ctx, action)
       case 'race_burst': return await executeRaceBurst(ctx, branchId, asset, action)
       case 'fork_branch': return await executeForkBranch(ctx, branchId, asset, action)
-      case 'verify_chain': return redirectAuthzVerifyChain(ctx.deps.oracleHandlers?.proveHypothesis, action) ?? await executeVerifyChain(ctx, branchId, asset, action) // model-issued single-hop authz -> typed use_prove_hypothesis (wired compiler only)
+      case 'verify_chain': return redirectAuthzVerifyChain(ctx.deps.oracleHandlers?.proveHypothesis, action)
+        ?? await executeVerifyChain(ctx, branchId, asset, action) // single-hop authz -> typed use_prove_hypothesis (wired compiler)
       case 'verify_corroborated': return await executeVerifyCorroborated(ctx, asset, action)
       case 'read_source':
       case 'grep_source':
@@ -199,7 +203,6 @@ export async function executeInvestigatorAction(ctx: Option7ToolContext, branchI
     return formatToolError(ctx, tool, err, policyTargetOf(branchId, action))
   }
 }
-
 const isAnonPrincipal = (id: string): boolean => id === '' || id === 'anon' || id === 'anonymous'
 const CAP_401_AUTH_HINT = "HTTP 401 with capabilityId on a route where this persona previously got 403 — retry with this persona's own session WITHOUT capabilityId (or check if session token needs refresh)."
 /** V10-P1: canonical Operation IR key of a recorded exchange (REST: `METHOD /normalized/path`, identical to the legacy shape match). */
@@ -221,14 +224,12 @@ function hasPriorRouteDenial(ctx: Option7ToolContext, origin: string, method: st
     return (ex.status === 401 || ex.status === 403) && (exPersona !== lowerPrincipal || (usedCap && (ex.consumedCapabilities?.length ?? 0) === 0))
   })
 }
-
 /** Parse the FULL redacted body (JSON object, JSON array e.g. tRPC batches, or Next.js RSC Flight) — never a truncated preview. */
 export function parseResponseJson(body: string, headers: Readonly<Record<string, string>> | undefined, origin: string): unknown {
   let parsed: unknown, t = body.trim()
   if (t.startsWith('{') || t.startsWith('[')) { try { parsed = JSON.parse(t) } catch { parsed = undefined } }
   return decodeRecordedResponseJson(parsed, headers, body, origin)
 }
-
 export type DiscoveredCapabilityKind = 'bearer' | 'cookie' | 'api_key' | 'header' | 'signing_key' | 'signed_url' | 'job_handle'
 export type DiscoveredCapabilityPassIn = 'headers' | 'url' | 'hmac_sign'
 export interface DiscoveredCapabilitySummary { readonly handle: string; readonly kind: DiscoveredCapabilityKind; readonly passIn: DiscoveredCapabilityPassIn; readonly headerName?: string; readonly source?: string; readonly usageHint: string }
@@ -320,7 +321,6 @@ async function probeMintedCapabilities(ctx: Option7ToolContext, asset: CrownJewe
   }
   return unlockCount
 }
-
 async function executeHttpSend(ctx: Option7ToolContext, asset: CrownJewelAsset, action: Extract<InvestigatorAction, { tool: 'http_send' }>): Promise<string> {
   const principalId = typeof action.principalId === 'string' ? action.principalId.trim() : ''
   if (principalId.length === 0) return toolErrorSummary('http_send', 'MISSING_PRINCIPAL', 'http_send requires a non-empty principalId', 'Specify an allowed principalId from the system prompt.')
@@ -425,7 +425,6 @@ async function executeHttpSend(ctx: Option7ToolContext, asset: CrownJewelAsset, 
     bodyPreview: redactedBody.slice(0, BODY_PREVIEW_CHARS), ...(redactedBody.length > BODY_PREVIEW_CHARS ? { bodyChars: redactedBody.length, bodyTruncated: true, inspectHint: `Preview truncated; call inspect_exchange({"exchangeId":"${exchangeId}","jsonPath":"$..."}) or page with offset/limit.` } : {}),
   })
 }
-
 async function executeRaceBurst(ctx: Option7ToolContext, branchId: string, asset: CrownJewelAsset, action: Extract<InvestigatorAction, { tool: 'race_burst' }>): Promise<string> {
   const principalId = typeof action.principalId === 'string' ? action.principalId.trim() : ''
   if (principalId.length === 0) return toolErrorSummary('race_burst', 'MISSING_PRINCIPAL', 'race_burst requires a non-empty principalId', 'Specify an allowed principalId from the system prompt.')
@@ -500,7 +499,6 @@ async function executeRaceBurst(ctx: Option7ToolContext, branchId: string, asset
     ctx.ledger.unregisterResource(branchId, resourceId)
   }
 }
-
 async function executeForkBranch(ctx: Option7ToolContext, branchId: string, asset: CrownJewelAsset, action: Extract<InvestigatorAction, { tool: 'fork_branch' }>): Promise<string> {
   const reason = typeof action.reason === 'string' ? action.reason.trim() : ''
   if (reason.length === 0) return toolErrorSummary('fork_branch', 'INVALID_TOOL_ARGS', 'fork_branch requires a non-empty reason', 'Provide a brief reason string describing the hypothesis for this branch.')
@@ -527,7 +525,6 @@ async function executeForkBranch(ctx: Option7ToolContext, branchId: string, asse
   else ctx.forks.pruneBranch(child.branchId, branchError ? `branch error: ${branchError}` : 'dead end: no confirmed finding on this branch')
   return outcomeSummary({ ...(branchError ? { ok: false, errorCode: 'BRANCH_ERROR', message: branchError } : {}), forked: true, childBranchId: child.branchId, depth: child.depth, prefixCachePreserved: identityOk, pruned: !producedFinding })
 }
-
 function pickInvariantForDraft(asset: CrownJewelAsset, draft: CompiledReplayDraft, preferredKind?: string, terminalIsRaceBurst = false): SecurityInvariant {
   const pref = typeof preferredKind === 'string' ? preferredKind.trim().toLowerCase() : ''
   if (pref.length > 0) { const explicit = asset.invariants.find(inv => inv.kind === pref); if (explicit) return explicit }
@@ -542,7 +539,6 @@ function pickInvariantForDraft(asset: CrownJewelAsset, draft: CompiledReplayDraf
   if (mutating) { const boundary = asset.invariants.find(invariant => invariant.kind === 'privilege_boundary'); if (boundary !== undefined) return boundary }
   return asset.invariants[0]!
 }
-
 type VerifyChainActionInput = Extract<InvestigatorAction, { tool: 'verify_chain' }> & {
   readonly oracle?: string; readonly mode?: string; readonly ownerExchangeId?: string; readonly controlExchangeId?: string
 }
@@ -568,7 +564,11 @@ export function isGenuineMultiHopDraft(draft: Pick<CompiledReplayDraft, 'causalE
   return draft.causalEdges.some(e => { const from = hops.get(e.fromHopId), to = hops.get(e.toHopId); return e.kind === 'derived_crypto_binding' || (!!from && !!to && who(from.personaId) === actor && stage(from) !== stage(to) && (e.kind !== 'value_binding' || MUTATING_METHODS.has(from.method.toUpperCase()))) })
 }
 /** Structured adjudicator `missingFacts` (verifier evidence first, else the typed slot of the kernel reason) so the agent knows the exact next request. */
-const missingFactFields = (v: Option7VerifyVerdict): { readonly missingFacts?: readonly MissingFactSlot[] } => { const slot = (typeof v.evidence?.missingFact === 'string' ? v.evidence.missingFact as MissingFactSlot : null) ?? classifyMissingFactSlot(undefined, undefined, v.reason); return slot ? { missingFacts: [slot] } : {} }; const v11ChoreoFields = (v: Option7VerifyVerdict) => v.evidence?.autoChoreographed === true ? { autoChoreographed: true, choreographedSteps: String(v.evidence.choreographedSteps ?? '').split(',').filter(Boolean) } : {} // verifier-side control auto-choreography pass
+const missingFactFields = (v: Option7VerifyVerdict): { readonly missingFacts?: readonly MissingFactSlot[] } => {
+  const slot = (typeof v.evidence?.missingFact === 'string' ? v.evidence.missingFact as MissingFactSlot : null)
+    ?? classifyMissingFactSlot(undefined, undefined, v.reason); return slot ? { missingFacts: [slot] } : {} }
+const v11ChoreoFields = (v: Option7VerifyVerdict) => v.evidence?.autoChoreographed === true // verifier-side control auto-choreography
+  ? { autoChoreographed: true, choreographedSteps: String(v.evidence.choreographedSteps ?? '').split(',').filter(Boolean) } : {}
 const AUTHZ_ORACLE_BY_CLASS: Readonly<Record<string, LiveTenancyOracleId>> = { authz_tenancy: 'tenancy_canary', authz_rbac: 'intra_tenant_rbac_bfla' }
 /** `submit_verify_script` hits `claims_missing` only when the reproducer's OWN host transcript was empty: re-judge the run's recorded brokered exchanges through the same direct-oracle HostTranscriptAdjudicator seam as `verify_chain({ oracle })` (zero extra wire traffic unless host control auto-choreography fills a typed missing control), else return typed `exchange_capture_missing` — `claims_missing` never reaches the agent. */
 export function withRecordedTranscriptAdjudication(handler: SubmitVerifyScriptHandler, verifier: Option7Verifier, exchanges: readonly RecordedRequestExchange[], personas: ReadonlyMap<string, ResolvedPersona>): SubmitVerifyScriptHandler {
