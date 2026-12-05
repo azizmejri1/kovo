@@ -66,10 +66,47 @@ export async function startLoopbackProxy(
     { credentials: LoopbackProxyCredentials; state: LoopbackProxyPolicy }
   >()
   const activeSockets = new Set<Duplex>()
+  /** Live sockets per authenticated binding (keyed by its policy state) for `severAll()`. */
+  const bindingSockets = new Map<LoopbackProxyPolicy, Set<Duplex>>()
 
-  const trackSocket = (socket: Duplex) => {
-    activeSockets.add(socket)
-    socket.once('close', () => activeSockets.delete(socket))
+  const trackSocket = (socket: Duplex, binding?: LoopbackProxyPolicy) => {
+    if (!activeSockets.has(socket)) {
+      activeSockets.add(socket)
+      socket.once('close', () => activeSockets.delete(socket))
+    }
+    if (!binding || socket.destroyed) return
+    let owned = bindingSockets.get(binding)
+    if (!owned) {
+      owned = new Set()
+      bindingSockets.set(binding, owned)
+    }
+    if (owned.has(socket)) return
+    const sockets = owned
+    sockets.add(socket)
+    socket.once('close', () => {
+      sockets.delete(socket)
+      if (sockets.size === 0 && bindingSockets.get(binding) === sockets) {
+        bindingSockets.delete(binding)
+      }
+    })
+  }
+
+  const destroyAll = (sockets: Iterable<Duplex>) => {
+    for (const socket of [...sockets]) {
+      try {
+        socket.destroy()
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  /** Destroys every live client + upstream socket tracked for `binding` (open tunnels included). */
+  const severBinding = (binding: LoopbackProxyPolicy) => {
+    const owned = bindingSockets.get(binding)
+    if (!owned) return
+    bindingSockets.delete(binding)
+    destroyAll(owned)
   }
 
   const { constantTimeStringEqual } = host
@@ -148,8 +185,12 @@ export async function startLoopbackProxy(
         updatePolicy(patch: Partial<LoopbackProxyPolicy>): void {
           Object.assign(ctxState, patch)
         },
+        severAll(): void {
+          severBinding(ctxState)
+        },
         unregister(): void {
           contextPolicies.delete(ctxAuth.credentials.username)
+          severBinding(ctxState)
         },
       }
     },
@@ -160,13 +201,8 @@ export async function startLoopbackProxy(
       if (closed) return
       closed = true
       contextPolicies.clear()
-      for (const socket of activeSockets) {
-        try {
-          socket.destroy()
-        } catch {
-          /* ignore */
-        }
-      }
+      bindingSockets.clear()
+      destroyAll(activeSockets)
       activeSockets.clear()
       await new Promise<void>(resolve => server.close(() => resolve()))
     },

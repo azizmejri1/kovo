@@ -108,6 +108,9 @@ export interface LoopbackProxyContextBinding {
   readonly authorizationHeader: string
   readonly proxyConfig: { server: string; username: string; password: string }
   updatePolicy(patch: Partial<LoopbackProxyPolicy>): void
+  /** Destroys every open client/upstream socket (incl. `CONNECT` tunnels) of this binding. */
+  severAll(): void
+  /** Revokes the binding's credentials and severs its open sockets. */
   unregister(): void
 }
 

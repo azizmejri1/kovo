@@ -776,6 +776,8 @@ describe('browser pool grants and warm-pool ownership', () => {
     on(): void { /* no-op */ }
     async goto(url: string): Promise<{ status(): number }> {
       this.urlValue = url
+      // Like Chromium, `about:blank` (lease-release blanking) issues no routed request or WS upgrade.
+      if (url === 'about:blank') return { status: () => 0 }
       if (this.context.routeHandler) {
         await this.context.routeHandler(new FakeRoute({ url, method: 'GET', resourceType: 'document' }, this.context))
       }
