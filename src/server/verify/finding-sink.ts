@@ -21,7 +21,12 @@ import {
   normalizeEndpointTemplate,
   normalizeOrigin,
 } from '../core/dedup/finding-fingerprint.ts'
-import { mintOperationKey } from '../protocol/operation-key.ts'
+import {
+  mintOperationKey,
+  protocolOpIdOf,
+  splitOperationSuffix,
+  withOperationSuffix,
+} from '../protocol/operation-key.ts'
 import { redact, type NamedSecret } from '../redact.ts'
 import type { ReplayProofReceiptRow } from '../storage/schema.ts'
 import {
@@ -64,6 +69,11 @@ interface ConfirmedOutcomeBase {
   readonly origin: string
   readonly method: string
   readonly path: string
+  /**
+   * Multiplexed protocol opId (`gql:…`, `next-action:…`, `trpc:…`, `jsonrpc:…`, `msg:…`) of the confirmed operation.
+   * Falls back to a protocol `#<opId>` suffix on `path`; REST outcomes omit it (keys stay byte-identical).
+   */
+  readonly opId?: string
   readonly vulnClass: string
   readonly sourceOrigins: readonly string[]
   readonly finding: ConfirmedFindingCopy
@@ -256,6 +266,11 @@ function resolveFindingEndpoint(
   }
 }
 
+/** Protocol opId of a confirmed outcome: explicit `opId` first, else a protocol `#<opId>` suffix on `path`, else `''`. */
+function confirmedOpIdOf(outcome: Pick<ConfirmedOutcomeBase, 'opId' | 'path'>): string {
+  return protocolOpIdOf(outcome.opId) || protocolOpIdOf(splitOperationSuffix(outcome.path).opId)
+}
+
 /** Canonical attribution fields persisted on the finding row JSON next to the `Finding` contract fields. */
 interface FindingAttribution extends Pick<Finding, 'fingerprintHash' | 'codeLocations'> {
   readonly endpointId: string
@@ -273,9 +288,12 @@ function resolveFindingAttribution(
   outcome: ConfirmedOutcome,
 ): { readonly attribution: FindingAttribution; readonly operationKey: string } {
   const resolved = resolveFindingEndpoint(deps.storage, deps.run, outcome)
+  const opId = confirmedOpIdOf(outcome)
+  // Multiplexed transports (one `/graphql`, one page receiving several Server Actions) key on the opId so distinct
+  // confirmed operations never collapse or supersede each other's leads; REST keeps the legacy `METHOD path` key.
   const operationKey = mintOperationKey({
     method: resolved.method,
-    endpoint: resolved.pathTemplate,
+    endpoint: withOperationSuffix(resolved.pathTemplate, opId),
   })
   const endpoint = redact(resolved.pathTemplate, deps.secrets)
   const { cwe, category } = outcome.finding
@@ -285,6 +303,7 @@ function resolveFindingAttribution(
     category,
     endpoint,
     method: resolved.method,
+    ...(opId ? { opId } : {}),
   }).hash
   const raw = outcome.finding.codeLocations?.length
     ? outcome.finding.codeLocations

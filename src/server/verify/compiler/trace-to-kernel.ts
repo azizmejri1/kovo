@@ -35,6 +35,7 @@ import {
 import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
 import { captureIntraTenantRbacSnapshot } from '../replay/kernel-input-snapshot.ts'
 import type { FindingSink } from '../finding-sink.ts'
+import { protocolOpIdOf, splitOperationSuffix } from '../../protocol/operation-key.ts'
 import {
   buildMinimalTenancyReplaySpec,
   evaluateLiveTenancyOrRbac,
@@ -298,12 +299,20 @@ function responsePreviewOf(round: WitnessReplayRound, secrets: readonly NamedSec
 function persistConfirmed(
   input: SettleKernelVerdictInput,
   replay: WitnessReplaySuccess,
-  outcome: RoundOutcome,
+  confirmed: RoundOutcome,
   exchangeIds: readonly string[],
+  requestedOracle: WitnessKernelOracleId,
 ): { findingId: string | null; created: boolean } {
-  if (!input.sink || !outcome.receiptRow) return { findingId: null, created: false }
+  if (!input.sink || !confirmed.receiptRow) return { findingId: null, created: false }
+  // `tenancy_secondary_fk` settles on the tenancy kernel's `secondary_fk_write` mode (reported as `tenancy_canary`):
+  // the persisted finding keeps the requested secondary-FK oracle identity (own profile/title), never the relabel.
+  const outcome: RoundOutcome =
+    requestedOracle === 'tenancy_secondary_fk' ? { ...confirmed, oracleId: requestedOracle } : confirmed
   const secrets = [...(input.secrets ?? [])]
   const { origin, method, pathAndQuery } = replay.terminal
+  // Multiplexed protocol opId (`#gql:` / `#next-action:` / `#jsonrpc:` / `#msg:`) of the witness-replayed terminal, so
+  // distinct confirmed operations on one transport route never collapse into one finding row.
+  const opId = protocolOpIdOf(splitOperationSuffix(replay.operationKey).opId)
   const spec = buildMinimalTenancyReplaySpec({
     origin,
     method,
@@ -318,9 +327,10 @@ function persistConfirmed(
     origin,
     method,
     path: pathAndQuery,
+    ...(opId ? { opId } : {}),
     vulnClass: outcome.vulnClass,
     sourceOrigins: [origin],
-    receipt: outcome.receiptRow,
+    receipt: confirmed.receiptRow,
     artifact: {
       title:
         `c17 witness-replayed kernel · ${outcome.oracleId} · ${method.toUpperCase()} ${pathAndQuery}`.slice(
@@ -330,7 +340,7 @@ function persistConfirmed(
       payload: {
         oracleId: outcome.oracleId,
         rounds: replay.rounds.length,
-        receipt: outcome.receiptRow,
+        receipt: confirmed.receiptRow,
         exchangeIds,
       },
     },
@@ -406,7 +416,7 @@ export function settleKernelVerdict(input: SettleKernelVerdictInput): KernelVerd
     confirmed: confirmed.confirmed,
     rounds: replay.rounds.length,
   })
-  const persisted = persistConfirmed(input, replay, confirmed, [...new Set(exchangeIds)])
+  const persisted = persistConfirmed(input, replay, confirmed, [...new Set(exchangeIds)], oracle)
   return {
     verified: true,
     oracleId: confirmed.oracleId,
