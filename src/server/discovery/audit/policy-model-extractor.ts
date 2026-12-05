@@ -24,6 +24,7 @@ import {
 import {
   classRoutePrefix, collectCalleeGuards, decoratorRoutePath, dropVacuousGuards, isOptOutGuard, nestGuardShape, nonRestrictiveRoleCheck, roleKeyGuardPart, stripOptOutGuards, unanchoredRouteHint,
 } from './policy-callee-guards.ts'; import { collectVacuousGuardNames, maskDeadCode } from './guard-body-liveness.ts'
+import { builderGuardHits, collectBuilderGuardRoles } from './policy-builder-guards.ts' // `role_procedure`: structural `.use()` builders
 
 export type PolicyLanguage = 'typescript' | 'python' | 'ruby' | 'go' | 'php' | 'java'
 export type PolicyGuardKind = 'role_decorator' | 'permission_decorator' | 'role_call' | 'ability_check' | 'role_comparison' | 'role_flag'
@@ -76,7 +77,6 @@ export interface PolicyModel {
   readonly guardTierCounts: Readonly<Record<GuardStrengthTier, number>>
   readonly truncated: boolean; readonly filesScanned: number
 }
-
 // ---- role vocabulary ------------------------------------------------------------------------------------------
 
 /** Canonical role ladder (most privileged first); `roleHierarchy` is the observed subset in this order. */
@@ -97,7 +97,7 @@ export const rankRoles = (roles: readonly string[]): string[] =>
   uniq(roles).sort((a, b) => (ROLE_RANK.indexOf(a) + 1 || 99) - (ROLE_RANK.indexOf(b) + 1 || 99) || a.localeCompare(b))
 /** Roles named explicitly in an argument / literal list (`'ADMIN'`, `Role.OWNER`, `:owner`, `ROLE_ADMIN`). */
 const rolesInArgs = (text: string): string[] => rankRoles(identifiersIn(text).map(roleOf).filter((r): r is string => !!r))
-/** Roles implied by an identifier name (`requireOrgAdmin`, `is_superuser`, `IsOrgOwner`, `adminProcedure`). */
+/** Roles implied by a guard identifier name (`requireOrgAdmin`, `is_superuser`, `IsOrgOwner`); never a procedure builder. */
 const rolesInName = (name: string): string[] => {
   const lower = name.toLowerCase().replace(/[^a-z]/g, '')
   if (lower.includes('ownership')) return []
@@ -163,8 +163,6 @@ const GUARD_RULES: readonly GuardRule[] = [
   [/\b(?:is|can)_?(?:org|team|workspace|organi[sz]ation|project|account|super|site|tenant|instance)?_?(?:admin|owner|superuser|superadmin|staff)\b/gi,
     'role_flag', null, m => named(m[0])],
   [/\.(admin|owner|superuser|superadmin|staff|manager)\?/g, 'role_flag', L('ruby'), m => named(m[1])],
-  [/\b([A-Za-z][A-Za-z0-9]{0,47})(?:Procedure|ActionClient)\b/g, 'role_procedure', L('typescript'), // `<scope?><Role>Procedure`
-    m => (NAME_ROLE_WORDS.some(w => m[1]!.toLowerCase().endsWith(w)) ? named(m[1]) : undefined)],
   [/(?:\.|->|\[['":])(?:get)?role\w*['"]?\]?(?:\(\))?(?:\.\w+)?\s*(?:===|!==|==|!=|\.equals\()\s*([\w.:'"-]+)/gi, 'role_comparison', null, m => args(m[1])],
   [/(['"][\w-]+['"]|\b[A-Z]\w*(?:\.|::)\w+)\s*(?:===|!==|==|!=)\s*[\w$?.>-]*(?:\.|->|\[['":])(?:get)?[rR]ole\b/g, 'role_comparison', null, m => args(m[1])],
   [/\[([^\]]*)\]\s*\.(?:includes|include\?)\(\s*[\w$?.>-]*(?:\.|->)role\w*\s*\)/gi, 'role_comparison', null, m => args(m[1])],
@@ -214,7 +212,6 @@ function actionFilter(text: string, key: 'only' | 'except'): string[] | undefine
   const m = (key === 'only' ? /\bonly(?::\s*|\(\s*)\[?([^\]\n)]*)/ : /\bexcept(?::\s*|\(\s*)\[?([^\]\n)]*)/).exec(text)
   return m ? identifiersIn(m[1] ?? '').map(s => s.toLowerCase()) : undefined
 }
-
 // ---- file structure: classes, handler units, routes ----------------------------------------------------------
 
 const LANG_BY_EXT: Readonly<Record<string, PolicyLanguage>> = {
@@ -660,7 +657,9 @@ export function extractPolicyModel(input: {
     return { ...g, roles: rankRoles(roles) }
   }
   const fileByRel = new Map(index.files.map(f => [f.rel, f.text])), callee = collectCalleeGuards(units, fileByRel, privRoles, rankRoles), vacuousGuards = collectVacuousGuardNames(index.files) // OWN guards, pre-resolution; body-inspected vacuous guard classes
-  if (callee.capped) truncated = true
+  const builders = collectBuilderGuardRoles(index.files, (t, n, pre, post) => privRoles(detectGuards(t, 'typescript', n, pre, post)
+    .flatMap(g => g.roles)), n => helperRoles.get(n), rankRoles), bld = builderGuardHits(units, fileByRel, builders.roles)
+  if (callee.capped || builders.truncatedDefinitions > 0) truncated = true
   const serverActions = buildServerActionMap(input.runtimeServerActions)
   const nameOwners = new Map<string, Set<string>>()
   for (const u of units) if (u.handlerLike) nameOwners.set(u.name.toLowerCase(), (nameOwners.get(u.name.toLowerCase()) ?? new Set()).add(u.resource))
@@ -678,6 +677,7 @@ export function extractPolicyModel(input: {
       u.guards = dropVacuousGuards([
         ...u.guards, ...classGs, ...[...exact, ...byName].flatMap(r => r.guards),
         ...helperHits.map(([h, roles]) => ({ kind: 'role_call' as const, roles, line: u.start, text: h, refs: [h] })),
+        ...(bld.byUnit.get(u) ?? []).map(b => ({ kind: 'role_procedure' as const, roles: [...b.roles], line: b.line, text: b.text })),
         ...(callee.byUnit.get(u) ?? []).filter(c => !helperHits.some(([h]) => h === c.ref)).map(c => ({ kind: 'role_call' as const, roles: [...c.roles], line: u.start, text: c.text, refs: [c.ref] })),
       ], vacuousGuards).map(g => resolve(g, u))
         .filter(g => g.roles.length > 0 || KEEP_WITHOUT_ROLES.has(g.kind)
@@ -700,7 +700,7 @@ export function extractPolicyModel(input: {
   // Resources, premises, sibling RBAC divergence leads.
   const groups = new Map<string, Unit[]>()
   for (const u of units) {
-    if (!u.handlerLike || u.isPrivate || helperRoles.has(u.name)) continue
+    if (!u.handlerLike || u.isPrivate || helperRoles.has(u.name) || bld.receivers.has(u.name)) continue
     const groupScope = u.lang === 'typescript' && !u.cls ? trpcRouterDirInfo(u.file)?.dir ?? u.file : u.file
     groups.set(`${groupScope}|${u.resource}`, [...(groups.get(`${groupScope}|${u.resource}`) ?? []), u])
   }

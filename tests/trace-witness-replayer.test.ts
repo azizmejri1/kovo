@@ -450,6 +450,16 @@ test('attestSiblingRolePremise: AST sibling-guard attestation is host-derived an
   mkdirSync(join(root, 'src/server/routers'), { recursive: true })
   mkdirSync(join(root, 'src/projects'), { recursive: true })
   writeFileSync(
+    join(root, 'src/server/trpc.ts'),
+    [
+      'export const protectedProcedure = t.procedure.use(enforceUserIsAuthed)',
+      'export const adminProcedure = protectedProcedure.use(({ ctx, next }) => {',
+      "  if (ctx.user.role !== 'ADMIN') throw new TRPCError({ code: 'FORBIDDEN' })",
+      '  return next()',
+      '})',
+    ].join('\n'),
+  )
+  writeFileSync(
     join(root, 'src/server/routers/team.router.ts'),
     [
       'export const teamRouter = createTRPCRouter({',

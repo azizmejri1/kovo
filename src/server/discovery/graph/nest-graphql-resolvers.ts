@@ -17,6 +17,7 @@
  * Linear, bounded scanning only (no nested-quantifier regex); strings, template literals and comments are
  * skipped when matching decorator argument parentheses.
  */
+import { DISCOVERY_PARSE_CEILINGS } from '../../run-safety-budgets.ts'
 import type { ProgramRouteInput } from './program-graph.ts'
 
 const NEST_GRAPHQL_DEFAULT_ENDPOINT = '/graphql'
@@ -44,7 +45,11 @@ interface NestGraphqlExtractCtx {
   routesRemaining(): boolean
   consumeMatchAttempt(): boolean
   addRoute(route: NestGraphqlRawRoute): boolean
+  /** Per-file structured parser warning sink (the program-graph `FileExtractCtx.addWarning`). */
+  addWarning(msg: string): void
 }
+/** Structured truncation sink (`category`, registered `cap`, `observed` lower bound). */
+export type NestGraphqlTruncationSink = (category: string, cap: number, observed: number) => void
 
 type GqlOpKind = 'query' | 'mutation'
 
@@ -290,15 +295,17 @@ const MOUNT_PATH_PROP_RE = /\bpath[ \t]{0,8}:[ \t\r\n]{0,8}['"`](\/[A-Za-z0-9._~
 /**
  * Every GraphQL mount path declared by `GraphQLModule.forRoot({ path })` / `forRootAsync({ useFactory: () => ({ path }) })`
  * in one module file, in declaration order (a dual data-plane + metadata-plane server declares two). Bounded scan of
- * each call's balanced argument window; string/comment aware.
+ * each call's balanced argument window ({@link DISCOVERY_PARSE_CEILINGS} `nestGraphqlMountScanChars`); string/comment aware.
+ * An unclosed window past the ceiling is reported to `onTruncate` (`nest_graphql_mount_scan`), never clipped silently.
  */
-export function resolveNestGraphqlMountPaths(content: string): string[] {
+export function resolveNestGraphqlMountPaths(content: string, onTruncate?: NestGraphqlTruncationSink): string[] {
   if (!content.includes('GraphQLModule')) return []
-  const out: string[] = []
+  const out: string[] = [], scanCap = DISCOVERY_PARSE_CEILINGS.nestGraphqlMountScanChars
   for (const m of content.matchAll(GRAPHQL_MODULE_ROOT_RE)) {
     const open = m.index + m[0].length - 1
-    const close = matchParen(content, open, MAX_DECORATOR_ARGS_SCAN * 4)
-    const window = content.slice(open + 1, close < 0 ? Math.min(content.length, open + MAX_DECORATOR_ARGS_SCAN) : close)
+    const close = matchParen(content, open, scanCap)
+    if (close < 0 && content.length - open > scanCap) onTruncate?.('nest_graphql_mount_scan', scanCap, content.length - open)
+    const window = content.slice(open + 1, close < 0 ? Math.min(content.length, open + scanCap) : close)
     const path = MOUNT_PATH_PROP_RE.exec(window)?.[1]?.replace(/\/+$/, '')
     if (path && !out.includes(path)) out.push(path)
   }
@@ -306,8 +313,8 @@ export function resolveNestGraphqlMountPaths(content: string): string[] {
 }
 
 /** The single GraphQL mount a file declares (ambiguous multi-mount files resolve through the caller hook). */
-export function resolveNestGraphqlMountPath(content: string): string | undefined {
-  const paths = resolveNestGraphqlMountPaths(content)
+export function resolveNestGraphqlMountPath(content: string, onTruncate?: NestGraphqlTruncationSink): string | undefined {
+  const paths = resolveNestGraphqlMountPaths(content, onTruncate)
   return paths.length === 1 ? paths[0] : undefined
 }
 
@@ -320,7 +327,8 @@ export function extractNestGraphqlResolvers(file: string, content: string, ctx: 
   const imports = graphqlImports(content)
   if (imports.ops.size === 0 && imports.namespaces.size === 0) return false
   let matched = false
-  const endpoint = resolveNestGraphqlMountPath(content) ?? NEST_GRAPHQL_DEFAULT_ENDPOINT
+  const endpoint = resolveNestGraphqlMountPath(content, (category, cap, observed) =>
+    ctx.addWarning(`Parse ceiling ${category} (${cap} chars, observed >=${observed}) hit in ${file}`)) ?? NEST_GRAPHQL_DEFAULT_ENDPOINT
   const classRe = /(?:^|\n)[ \t]{0,64}(?:export[ \t]+)?(?:default[ \t]+)?(?:abstract[ \t]+)?class[ \t]+[A-Za-z_$][\w$]{0,127}/g
   for (const cm of content.matchAll(classRe)) {
     if (!ctx.routesRemaining() || !ctx.consumeMatchAttempt()) break

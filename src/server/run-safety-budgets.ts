@@ -564,7 +564,8 @@ export const MAX_PROOF_MINTS_PER_RUN = 256
 
 /**
  * C20 Phase-0 discovery parse ceilings: physical OOM/CPU bounds on one fetched body. A clipped harvest is reported
- * through Phase-0 `noteTruncation` (`next_chunk_map_urls` / `next_chunk_template_window`), never silently dropped.
+ * through Phase-0 `noteTruncation` (`next_chunk_map_urls` / `next_chunk_template_window` / `next_chunk_map_literal_entries`)
+ * or the static parser's structured warning / `truncated` flag, never silently dropped.
  */
 export const DISCOVERY_PARSE_CEILINGS = {
   /** Chunk URLs harvested from one Next.js runtime / build-manifest body (the JS BFS queue applies its own budget). */
@@ -575,6 +576,14 @@ export const DISCOVERY_PARSE_CEILINGS = {
   graphqlEnvelopeSniffChars: 4_096,
   /** Leading Next.js HTML chars scanned for `/_next/static/chunks/*.js` script URLs (`next_html_chunk_scan` truncation). */
   nextHtmlChunkScanChars: 512_000,
+  /** Entries parsed from one webpack chunk id->hash/name object literal (`next_chunk_map_literal_entries` truncation). */
+  nextChunkMapLiteralEntries: 4_000,
+  /** Chars before a chunk-map literal searched for its `"."`/`"-"` filename separator (template grammar window). */
+  nextChunkTemplateSepLookbehindChars: 24,
+  /** Chars of one `GraphQLModule.forRoot[Async]({ ... })` argument window scanned for `path` (`nest_graphql_mount_scan`). */
+  nestGraphqlMountScanChars: 16_384,
+  /** Lines of one `const <builder> = <base>.use(...)` tRPC / safe-action builder definition (`policy_builder_definition`). */
+  policyBuilderDefinitionLines: 64,
 } as const
 /** Next.js chunk fetch budget: the full chunk map, floored at the default, finite DoS ceiling (`next_chunk_fetch_budget`). */
 const NEXT_CHUNK_FETCH_BUDGET = { default: 64, hardMax: 512, envKey: 'KOVO_NEXT_CHUNK_FETCH_MAX' } as const

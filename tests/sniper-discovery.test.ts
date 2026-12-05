@@ -239,6 +239,27 @@ test('Next.js chunk discovery: > 12 app chunks, webpack runtime + build-manifest
   extractNextChunkMapUrls(manifest, c => quiet.push(c))
   assert.deepEqual(quiet, [])
 
+  // One webpack id->hash literal larger than its registered entry ceiling is reported, not clipped silently.
+  const { nextChunkMapLiteralEntries } = DISCOVERY_PARSE_CEILINGS
+  const hashLiteral = Array.from(
+    { length: nextChunkMapLiteralEntries + 3 },
+    (_, i) => `${i}:"${(0xabc000 + i).toString(16)}"`,
+  ).join(',')
+  const literalRuntime = `e.u=e=>"static/chunks/"+e+"."+{${hashLiteral}}[e]+".js"`
+  const literalCaps: Array<[string, number, number]> = []
+  const fromLiteral = extractNextChunkMapUrls(literalRuntime, (c, cap, observed) =>
+    literalCaps.push([c, cap, observed]),
+  )
+  assert.equal(fromLiteral.length, Math.min(nextChunkMapLiteralEntries, nextChunkMapUrlsPerBody))
+  assert.ok(
+    literalCaps.some(
+      ([c, cap, observed]) =>
+        c === 'next_chunk_map_literal_entries' &&
+        cap === nextChunkMapLiteralEntries &&
+        observed === nextChunkMapLiteralEntries + 3,
+    ),
+  )
+
   assert.equal(
     inferPagePathFromChunkUrl('/_next/static/chunks/app/[scopeAlphaId]/settings/page-1.js'),
     null,
@@ -335,6 +356,7 @@ test('canonical operation identity: distinct GraphQL ops (incl. metadata plane) 
 
 function nestCtx(content: string) {
   const routes: Array<{ path: string; guards: string[] }> = []
+  const warnings: string[] = []
   const braceOpens: number[] = []
   for (let i = 0; i < content.length; i += 1) if (content[i] === '{') braceOpens.push(i)
   const ctx = {
@@ -354,8 +376,11 @@ function nestCtx(content: string) {
       routes.push(r)
       return true
     },
+    addWarning: (msg: string) => {
+      warnings.push(msg)
+    },
   }
-  return { ctx, routes }
+  return { ctx, routes, warnings }
 }
 
 test('NestJS GraphQL: GraphQLModule.forRoot({ path }) mount replaces the hardcoded /graphql endpoint', () => {
@@ -394,6 +419,21 @@ test('NestJS GraphQL: GraphQLModule.forRoot({ path }) mount replaces the hardcod
 
   const dual = `GraphQLModule.forRootAsync({ useFactory: () => ({ path: '/graphql' }) })\nGraphQLModule.forRoot({ path: "/metadata" })`
   assert.deepEqual(resolveNestGraphqlMountPaths(dual), ['/graphql', '/metadata'])
+  assert.deepEqual(a.warnings, [])
+
+  // An unclosed forRoot window past the registered scan ceiling is reported, never clipped silently.
+  const { nestGraphqlMountScanChars } = DISCOVERY_PARSE_CEILINGS
+  const unclosed = `GraphQLModule.forRoot({ driver: ApolloDriver, ${' '.repeat(nestGraphqlMountScanChars)}`
+  const mountCaps: Array<[string, number]> = []
+  assert.deepEqual(
+    resolveNestGraphqlMountPaths(unclosed, (c, cap) => mountCaps.push([c, cap])),
+    [],
+  )
+  assert.deepEqual(mountCaps, [['nest_graphql_mount_scan', nestGraphqlMountScanChars]])
+  const w = nestCtx(`${unclosed}\n${resolver}`)
+  extractNestGraphqlResolvers('wide.ts', `${unclosed}\n${resolver}`, w.ctx)
+  assert.equal(w.warnings.length, 1)
+  assert.match(w.warnings[0]!, /nest_graphql_mount_scan/)
 })
 
 test('structural policy guards (permission enum / role hierarchy / authorization checker) replace target-app nouns', () => {
@@ -433,20 +473,45 @@ test('structural policy guards (permission enum / role hierarchy / authorization
   )
   assert.equal(model.missingGuardLeads.length, 0)
 
-  // Role-named procedure / action-client builders: the role word must be the builder's trailing token.
-  const builders = [
-    `export const a = orgOwnerProcedure.mutation(() => 1)`,
-    `export const b = adminActionClient.action(async () => 1)`,
-    `export const c = listStaffMembersProcedure.query(() => 1)`,
-    `export const d = authenticatedProcedure.query(() => 1)`,
+  // Procedure / action-client builders are guards only when their DEFINITION chains `.use(...)` middleware carrying
+  // an explicit role guard (inline, via a referenced middleware, or inherited from the base builder). Names never count.
+  const builderDefs = [
+    `export const authedProcedure = t.procedure.use(isAuthed)`,
+    `const requireElevated = t.middleware(({ ctx, next }) => {`,
+    `  if (ctx.user.role !== 'OWNER') throw new TRPCError({ code: 'FORBIDDEN' })`,
+    `  return next()`,
+    `})`,
+    `export const gatedProcedure = authedProcedure.use(requireElevated)`,
+    `export const nestedProcedure = gatedProcedure.use(({ next }) => next())`,
+    `export const elevatedClient = createSafeActionClient()`,
+    `  .use(async ({ ctx, next }) => {`,
+    `    if (ctx.session.user.role !== 'ADMIN') throw new Error('forbidden')`,
+    `    return next()`,
+    `  })`,
+    `export const adminProcedure = t.procedure`,
+    `export const ownerActionClient = createSafeActionClient().use(logRequests)`,
   ].join('\n')
-  const builderModel = withRepo({ 'src/server/routers/builders.ts': builders }, root =>
-    extractPolicyModel({ repoRoot: root, env: {} }),
+  const builders = [
+    `export const a = gatedProcedure.mutation(() => 1)`,
+    `export const b = elevatedClient.action(async () => 1)`,
+    `export const c = nestedProcedure.query(() => 1)`,
+    `export const d = authedProcedure.query(() => 1)`,
+    `export const e = adminProcedure.mutation(() => 1)`,
+    `export const f = ownerActionClient.action(async () => 1)`,
+  ].join('\n')
+  const builderModel = withRepo(
+    { 'src/server/trpc.ts': builderDefs, 'src/server/routers/builders.ts': builders },
+    root => extractPolicyModel({ repoRoot: root, env: {} }),
   )
-  const procedureLines = new Set(
-    builderModel.rules.filter(r => r.guardKind === 'role_procedure').map(r => r.line),
+  const procedureRules = builderModel.rules.filter(
+    r => r.guardKind === 'role_procedure' && r.file.endsWith('builders.ts'),
   )
-  assert.deepEqual([...procedureLines].sort(), [1, 2])
+  assert.deepEqual([...new Set(procedureRules.map(r => r.line))].sort(), [1, 2, 3])
+  assert.deepEqual(Object.fromEntries(procedureRules.map(r => [r.line, r.role])), {
+    1: 'owner',
+    2: 'admin',
+    3: 'owner',
+  })
 
   const nouns = [
     'WorkspacePermission',

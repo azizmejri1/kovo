@@ -278,6 +278,16 @@ for (const k of KERNEL_MUTATORS) {
 /* ───────────────────────────── 5. Policy premise mutators ───────────────────────────── */
 
 type Files = Readonly<Record<string, string>>
+/** Structural tRPC builders: `adminProcedure` is a role guard because its definition chains a role-checking `.use()`. */
+const TRPC_ROLE_BUILDERS: Files = {
+  'src/server/trpc.ts': [
+    `export const protectedProcedure = t.procedure.use(enforceUserIsAuthed)`,
+    `export const adminProcedure = protectedProcedure.use(({ ctx, next }) => {`,
+    `  if (ctx.user.role !== 'ADMIN') throw new TRPCError({ code: 'FORBIDDEN' })`,
+    `  return next()`,
+    `})`,
+  ].join('\n'),
+}
 function modelOf(files: Files): PolicyModel {
   const index = { files: Object.entries(files).map(([rel, text]) => ({ rel, ext: rel.slice(rel.lastIndexOf('.')), text })), truncated: false, bytesRead: 0 }
   return extractPolicyModel({ index, env: {} })
@@ -353,7 +363,7 @@ test('policy mutators: opt-out guards, grant-only admin fast-paths, and sibling 
         '  list: protectedProcedure.query(async ({ ctx, req }) => {', `    if (${adminTest.replace('req.user', 'ctx.user')}) return true`,
         '    await assertProjectAccess(ctx)', '    return ctx.db.project.findMany()', '  }),',
       ]) },
-      trpc_dynamic_permission_procedure: { 'src/server/routers/project.router.ts': trpcRouter([
+      trpc_dynamic_permission_procedure: { ...TRPC_ROLE_BUILDERS, 'src/server/routers/project.router.ts': trpcRouter([
         `  byId: permissionProcedure(permissionFor('project', 'read')).input(z.object({ id: z.string() })).query(async ({ ctx, input }) => {`,
         '    return ctx.db.project.findUnique({ where: { id: input.id } })', '  }),',
         '  archive: adminProcedure.input(z.object({ id: z.string() })).mutation(async ({ ctx, input }) => {',
@@ -373,7 +383,7 @@ test('policy positive controls: unconditional admin guards on the same fixtures 
     .flatMap(p => (p.kind === 'whitebox_guard' && p.hostVerified ? [p.operationKey] : []))
   assert.deepEqual(premisesOf({ 'src/p/p.controller.ts': nest([`@Controller('projects')`], [...nestGet('a', [], []), ...ADMIN_DELETE]) }), ['DELETE /projects/:id'])
   for (const adminTest of ADMIN_TESTS) assert.deepEqual(premisesOf(expressDynamic(adminTest)), ['DELETE /reports/:id'], adminTest)
-  assert.deepEqual(premisesOf({ 'src/server/routers/project.router.ts': trpcRouter([
+  assert.deepEqual(premisesOf({ ...TRPC_ROLE_BUILDERS, 'src/server/routers/project.router.ts': trpcRouter([
     '  archive: adminProcedure.input(z.object({ id: z.string() })).mutation(async ({ ctx, input }) => {', '    return ctx.db.project.delete({ where: { id: input.id } })', '  }),',
   ]) }), ['POST /api/trpc/project.archive'])
   // An unconditional deny for non-admins on a GET is a genuine restriction and keeps its premise.

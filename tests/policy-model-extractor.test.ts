@@ -18,6 +18,16 @@ import { runWhiteBoxPipeline } from '../src/server/engine/whitebox-pipeline.ts'
 
 type Twin = 'vulnerable' | 'clean'
 type Files = Readonly<Record<string, string>>
+/** Structural tRPC builders: `adminProcedure` is a role guard because its definition chains a role-checking `.use()`. */
+const TRPC_ROLE_BUILDERS: Files = {
+  'src/server/trpc.ts': [
+    `export const protectedProcedure = t.procedure.use(enforceUserIsAuthed)`,
+    `export const adminProcedure = protectedProcedure.use(({ ctx, next }) => {`,
+    `  if (ctx.user.role !== 'ADMIN') throw new TRPCError({ code: 'FORBIDDEN' })`,
+    `  return next()`,
+    `})`,
+  ].join('\n'),
+}
 
 function modelOf(files: Files): PolicyModel {
   const root = mkdtempSync(join(tmpdir(), 'kovo-policy-model-'))
@@ -127,7 +137,8 @@ const trpcRouter = (twin: Twin): string => [
 ].join('\n')
 
 test('TS tRPC: role-defining mutation on protectedProcedure beside adminProcedure siblings', () => {
-  const m = assertTwin('trpc', twin => ({ 'src/server/routers/team.router.ts': trpcRouter(twin) }), { symbol: 'updateMemberRole', roles: ['admin'], language: 'typescript' })
+  const m = assertTwin('trpc', twin => ({ ...TRPC_ROLE_BUILDERS, 'src/server/routers/team.router.ts': trpcRouter(twin) }),
+    { symbol: 'updateMemberRole', roles: ['admin'], language: 'typescript' })
   assert.equal(m.missingGuardLeads[0]!.reason, 'role_defining_mutation')
   assert.equal(m.missingGuardLeads[0]!.resource, 'team')
   assert.ok(m.rules.some(r => r.guardKind === 'role_procedure' && r.enclosingSymbol === 'deleteTeam'))
@@ -644,6 +655,7 @@ test('Wave 5 TS tRPC: one-procedure-per-file router directories group siblings a
 
   // routers/<group>/*.ts also groups across files; flat /trpc/routers/<router>.ts files stay isolated by file.
   const routersGroup = modelOf({
+    ...TRPC_ROLE_BUILDERS,
     'src/server/routers/billing/updatePlan.ts': `export const updatePlanProcedure = adminProcedure.mutation(async () => ({ ok: true }))\n`,
     'src/server/routers/billing/rotateApiKey.ts': `export const rotateApiKeyProcedure = protectedProcedure.mutation(async () => ({ ok: true }))\n`,
   })
@@ -652,6 +664,7 @@ test('Wave 5 TS tRPC: one-procedure-per-file router directories group siblings a
   assert.equal(routersGroup.missingGuardLeads[0]!.resource, 'billing')
 
   const flatSeparateRouters = modelOf({
+    ...TRPC_ROLE_BUILDERS,
     'src/server/trpc/routers/team.ts': `export const deleteTeam = adminProcedure.mutation(async () => ({ ok: true }))\n`,
     'src/server/trpc/routers/billing.ts': `export const deleteBilling = protectedProcedure.mutation(async () => ({ ok: true }))\n`,
   })
