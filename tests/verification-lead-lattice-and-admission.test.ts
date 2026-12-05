@@ -410,6 +410,105 @@ test('premise_gap admits only with kernel counterfactual confirmation AND a P1/P
   )
 })
 
+// Privileged READ (Formbricks-shaped `GET /webhooks/:id`): no role-defining effect exists, so the premise must come
+// from an independent witness. `anonStatus: 200` models the clean twin's public read (kernel public-access veto).
+function readRbacSnapshot(opts: { probeStatus?: number; anonStatus?: number } = {}) {
+  const path = '/api/orgs/org-a/api-keys',
+    body = { keys: [{ id: 'k1', label: 'ops' }] }
+  const priv = kx('owner_read', 1, 'GET', path, 'owner_a', 'owner', 200, body)
+  const probe = kx('rprb', 2, 'GET', path, 'member_a', 'member', opts.probeStatus ?? 200, body)
+  const anon = kx('ranon', 3, 'GET', path, null, null, opts.anonStatus ?? 401)
+  const input: IntraTenantRbacInput = {
+    probeExchange: probe,
+    premise: null,
+    privilegedControlExchange: priv,
+    targetTenant: 'tenant-a',
+    anonExchanges: [anon],
+    transcript: [priv, anon],
+  }
+  const personas = [
+    { handle: 'owner_a', tenantRef: 'tenant-a', role: 'owner' },
+    { handle: 'member_a', tenantRef: 'tenant-a', role: 'member' },
+  ]
+  return captureIntraTenantRbacSnapshot(input, evaluateIntraTenantRbac(input), { personas })
+}
+const READ_PROBE = hx('rprb', { kind: 'probe', seq: 2, method: 'GET', operationKey: READ_OP })
+const READ_ANON = hx('ranon', {
+  ...ANON_DENIED,
+  exchangeId: 'ranon',
+  seq: 3,
+  method: 'GET',
+  operationKey: READ_OP,
+})
+const READ_VIEWER_403 = hx('rviewer', {
+  ...VIEWER_403,
+  exchangeId: 'rviewer',
+  method: 'GET',
+  operationKey: READ_OP,
+})
+const readCandidate = (over: Partial<LeadCandidate> = {}): LeadCandidate =>
+  candidate({
+    operationKey: READ_OP,
+    probeExchangeId: 'rprb',
+    exchanges: [READ_PROBE, READ_ANON],
+    kernelSnapshot: readRbacSnapshot(),
+    hostEffect: undefined,
+    ...over,
+  })
+
+test('read premise_gap admits with a P1/P3 witness-bound counterfactual premise the unchanged kernel confirms', () => {
+  const snap = readRbacSnapshot()
+  assert.equal(snap.verdict.reasonCode, 'missing_role_restriction_premise')
+  assert.equal(
+    bindHostRolePremise(snap, () => EFFECT),
+    null,
+    'reads have no role-defining effect',
+  )
+
+  const p1 = admit(readCandidate({ exchanges: [READ_PROBE, READ_ANON, READ_VIEWER_403] }))
+  assert.equal(p1.admitted, true)
+  assert.deepEqual(p1.admitted && p1.lead.witnesses.map(w => w.kind), ['P1_lower_role_denied'])
+
+  const guard = {
+    source: 'missing_role_guard',
+    operationKey: READ_OP,
+    requiredRoles: ['owner'],
+  } as const
+  const p3 = admit(readCandidate({ staticGuards: [guard] }))
+  assert.equal(p3.admitted, true)
+  assert.deepEqual(p3.admitted && p3.lead.witnesses.map(w => w.kind), ['P3_static_guard_asymmetry'])
+})
+
+test('read premise_gap without a witness, or on a clean twin, yields zero leads', () => {
+  assert.equal(dropReason(readCandidate()), 'premise_unsubstitutable')
+  const guard = { source: 'auth_xray', operationKey: READ_OP, requiredRoles: ['member'] } as const
+  assert.equal(dropReason(readCandidate({ staticGuards: [guard] })), 'premise_unsubstitutable')
+  const witnessed = { exchanges: [READ_PROBE, READ_ANON, READ_VIEWER_403] }
+  // Clean twin: the read is public (anonymous 200), so the kernel still rejects with the witnessed premise.
+  assert.equal(
+    dropReason(
+      readCandidate({ ...witnessed, kernelSnapshot: readRbacSnapshot({ anonStatus: 200 }) }),
+    ),
+    'counterfactual_not_confirmed',
+  )
+  // Clean twin: the lower-role probe was denied.
+  assert.equal(
+    dropReason(
+      readCandidate({
+        exchanges: [{ ...READ_PROBE, status: 403 }, READ_ANON, READ_VIEWER_403],
+        kernelSnapshot: readRbacSnapshot({ probeStatus: 403 }),
+      }),
+    ),
+    'probe_not_live_2xx',
+  )
+  const escrow = createReviewLeadEscrow()
+  escrow.observeRejection(readCandidate())
+  escrow.observeRejection(
+    readCandidate({ ...witnessed, kernelSnapshot: readRbacSnapshot({ anonStatus: 200 }) }),
+  )
+  assert.equal(escrow.flush().length, 0)
+})
+
 test('clean app: member 200 / anon 401 with no witness yields zero leads', () => {
   assert.equal(dropReason(candidate()), 'no_independent_witness')
   const escrow = createReviewLeadEscrow()
