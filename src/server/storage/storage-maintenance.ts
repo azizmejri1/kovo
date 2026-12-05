@@ -16,18 +16,33 @@
  *    missing required table, corrupt reference JSON) the whole GC aborts with zero rows/files deleted
  *    and the report carries the `StageResult` fault plus a `RunCompletenessReport`.
  */
-import { lstatSync, readdirSync, rmdirSync, unlinkSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { lstatSync, unlinkSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { buildRunCompletenessReport, stageFault, stageOk, unwrapStage, attempt } from '../core/result/stage-result.ts'
-import type { RunCompletenessReport, StageResult } from '../core/result/stage-result.ts'
+import type { StageResult } from '../core/result/stage-result.ts'
 import { isEligibleForArtifactTtlPurge } from '../run-status.ts'
 import { SqliteCanaryOutbox } from './repos/canary-outbox.ts'
 import { collectGcLivenessSnapshot } from './repos/evidence-pins.ts'
 import type { GcLivenessSnapshot } from './repos/evidence-pins.ts'
 import { purgeExpiredArtifacts } from './artifact-ttl.ts'
 import type { ArtifactTtlPolicy, ArtifactTtlPurgeResult } from './artifact-ttl.ts'
-import { isSafePathSegment, tenantBlobSegment } from './store-session.ts'
+import { sweepOrphansWithSnapshot } from './storage-maintenance-orphans.ts'
+import { emptyOrphanSweepReport } from './storage-maintenance-reports.ts'
+import type {
+  OperationsPruneReport,
+  OrphanSweepReport,
+  StorageMaintenanceReport,
+  WalCheckpointReport,
+} from './storage-maintenance-reports.ts'
+import { tenantBlobSegment } from './store-session.ts'
 import type { Store } from '../store.ts'
+
+export type {
+  OperationsPruneReport,
+  OrphanSweepReport,
+  StorageMaintenanceReport,
+  WalCheckpointReport,
+} from './storage-maintenance-reports.ts'
 
 export const DEFAULT_WAL_CHECKPOINT_INTERVAL_MS = 5 * 60_000
 export const DEFAULT_MAINTENANCE_INTERVAL_MS = 30 * 60_000
@@ -136,75 +151,6 @@ export interface StorageMaintenanceOptions {
   onError?: (stage: string, error: unknown) => void
 }
 
-export interface WalCheckpointReport {
-  mode: 'passive' | 'truncate'
-  busy: number
-  log: number
-  checkpointed: number
-  activeRuns: number
-  incrementalVacuumRan: boolean
-  incrementalVacuumPages: number
-}
-
-export interface OperationsPruneReport {
-  deleted: number
-  cutoff: number
-  retentionMs: number
-}
-
-export interface OrphanSweepReport {
-  scratchFilesDeleted: number
-  scratchDirsRemoved: number
-  scratchBytesFreed: number
-  artifactFilesDeleted: number
-  artifactDirsRemoved: number
-  artifactBytesFreed: number
-  sessionFilesDeleted: number
-  sessionDirsRemoved: number
-  sessionBytesFreed: number
-  symlinksSkipped: number
-  skippedActiveRuns: number
-}
-
-export interface StorageMaintenanceReport {
-  ranAt: string
-  activeRuns: number
-  checkpoint: WalCheckpointReport
-  ttl: ArtifactTtlPurgeResult | null
-  operations: OperationsPruneReport
-  orphans: OrphanSweepReport
-  errors: string[]
-  /** True when the liveness snapshot faulted and every destructive GC stage was skipped (0 deletions). */
-  gcAborted: boolean
-  /** Evidence pins written/released/expired by this cycle's liveness snapshot (zeros when aborted). */
-  pins: { pinned: number; released: number; expired: number }
-  /**
-   * Durable canary outbox backlog (`observed` = awaiting promotion, `deadLetter` = needs an operator)
-   * plus promoted rows pruned by retention this cycle. `null` when the outbox stage faulted.
-   */
-  canaryOutbox: { observed: number; promoted: number; deadLetter: number; pruned: number } | null
-  /** Aggregated per-stage verdict; `complete` only when every stage succeeded. */
-  completeness: RunCompletenessReport
-}
-
-function emptyOrphanSweepReport(): OrphanSweepReport {
-  return {
-    scratchFilesDeleted: 0,
-    scratchDirsRemoved: 0,
-    scratchBytesFreed: 0,
-    artifactFilesDeleted: 0,
-    artifactDirsRemoved: 0,
-    artifactBytesFreed: 0,
-    sessionFilesDeleted: 0,
-    sessionDirsRemoved: 0,
-    sessionBytesFreed: 0,
-    symlinksSkipped: 0,
-    skippedActiveRuns: 0,
-  }
-}
-
-const MAX_WALK_ENTRIES = 50_000
-
 function safeUnlinkFile(path: string): { deleted: boolean; bytes: number; skippedSymlink: boolean } {
   try {
     const info = lstatSync(path)
@@ -215,139 +161,6 @@ function safeUnlinkFile(path: string): { deleted: boolean; bytes: number; skippe
   } catch {
     return { deleted: false, bytes: 0, skippedSymlink: false }
   }
-}
-
-function isProtectedByActiveRunName(name: string, activeRunIds: ReadonlySet<string>): boolean {
-  if (activeRunIds.has(name)) return true
-  for (const runId of activeRunIds) {
-    if (runId.length >= 6 && name.includes(runId)) return true
-  }
-  return false
-}
-
-/**
- * Recursively sweep stale regular files (`mtimeMs <= cutoffMs`) and empty subdirectories inside
- * `root`, never following symlinks and skipping entries matching protected names.
- */
-function sweepStaleTree(
-  root: string,
-  cutoffMs: number,
-  options: {
-    removeRootIfEmpty: boolean
-    protectedNames?: ReadonlySet<string>
-    activeRunIds?: ReadonlySet<string>
-  },
-): { filesDeleted: number; dirsRemoved: number; bytesFreed: number; symlinksSkipped: number; skippedActive: number } {
-  let filesDeleted = 0
-  let dirsRemoved = 0
-  let bytesFreed = 0
-  let symlinksSkipped = 0
-  let skippedActive = 0
-  let seen = 0
-
-  const walk = (dir: string, isRoot: boolean): boolean => {
-    let entries
-    let initialDirMtimeMs = 0
-    try {
-      const stat = lstatSync(dir)
-      if (stat.isSymbolicLink()) {
-        symlinksSkipped += 1
-        return false
-      }
-      if (!stat.isDirectory()) return false
-      initialDirMtimeMs = stat.mtimeMs
-      entries = readdirSync(dir, { withFileTypes: true })
-    } catch {
-      return false
-    }
-
-    let remaining = 0
-    let removedAnyChild = false
-    for (const entry of entries) {
-      seen += 1
-      if (seen > MAX_WALK_ENTRIES) {
-        remaining += 1
-        continue
-      }
-      if (options.protectedNames?.has(entry.name)) {
-        remaining += 1
-        continue
-      }
-      if (options.activeRunIds && isProtectedByActiveRunName(entry.name, options.activeRunIds)) {
-        skippedActive += 1
-        remaining += 1
-        continue
-      }
-      const full = join(dir, entry.name)
-      let info
-      try {
-        info = lstatSync(full)
-      } catch {
-        continue
-      }
-      if (info.isSymbolicLink()) {
-        symlinksSkipped += 1
-        remaining += 1
-        continue
-      }
-      if (info.isDirectory()) {
-        const emptied = walk(full, false)
-        if (emptied) removedAnyChild = true
-        else remaining += 1
-      } else if (info.isFile()) {
-        if (info.mtimeMs <= cutoffMs) {
-          try {
-            unlinkSync(full)
-            filesDeleted += 1
-            bytesFreed += info.size
-            removedAnyChild = true
-          } catch {
-            remaining += 1
-          }
-        } else {
-          remaining += 1
-        }
-      } else {
-        remaining += 1
-      }
-    }
-
-    const canRemove = isRoot ? options.removeRootIfEmpty : true
-    // Note: unlinking a stale child updates the parent directory's mtime on POSIX, so check the
-    // directory's pre-unlink mtime (or whether we just emptied it of stale children).
-    if (canRemove && remaining === 0 && (removedAnyChild || initialDirMtimeMs <= cutoffMs)) {
-      try {
-        const dirStat = lstatSync(dir)
-        if (!dirStat.isSymbolicLink()) {
-          rmdirSync(dir)
-          dirsRemoved += 1
-          return true
-        }
-      } catch {
-        return false
-      }
-    }
-    return false
-  }
-
-  walk(root, true)
-  return { filesDeleted, dirsRemoved, bytesFreed, symlinksSkipped, skippedActive }
-}
-
-function parseSessionIdFromFileName(name: string): string | null {
-  for (const suffix of ['.sqlite-wal', '.sqlite-shm', '.sqlite']) {
-    if (name.endsWith(suffix) && name.length > suffix.length) {
-      return name.slice(0, -suffix.length)
-    }
-  }
-  return null
-}
-
-function parseArtifactIdFromFileName(name: string): string | null {
-  if (name.endsWith('.txt') && name.length > 4) {
-    return name.slice(0, -4)
-  }
-  return null
 }
 
 export class StorageMaintenanceController {
@@ -558,288 +371,10 @@ export class StorageMaintenanceController {
       if (liveness.status === 'fault') return stageFault('gc.orphans', liveness.failure)
       snapshot = liveness.value
     }
-    return stageOk('gc.orphans', this.sweepWithSnapshot(snapshot, now, options.graceMs))
+    const host = { dataDir: this.dataDir, scratchDirs: this.scratchDirs, orphanGraceMs: this.orphanGraceMs, safeUnlinkFile }
+    return stageOk('gc.orphans', sweepOrphansWithSnapshot(host, snapshot, now, options.graceMs))
   }
 
-  private sweepWithSnapshot(snapshot: GcLivenessSnapshot, now: number, graceMsOverride?: number): OrphanSweepReport {
-    const graceMs = Math.max(0, graceMsOverride ?? this.orphanGraceMs)
-    const cutoffMs = now - graceMs
-    const report = emptyOrphanSweepReport()
-    const {
-      protectedRunIds,
-      liveRunIds,
-      liveTenantSegments,
-      liveSessionIds,
-      activeSessionIds,
-      referencedArtifacts,
-      referencedBlobs,
-    } = snapshot
-
-    // 1. Sweep stale orphaned files & dirs under <dataDir>/scratch (and any extra scratchDirs).
-    const scratchRoots = new Set<string>([join(this.dataDir, 'scratch'), ...this.scratchDirs.map(dir => resolve(dir))])
-    const scratchProtected = new Set<string>([...protectedRunIds, ...activeSessionIds])
-    for (const root of scratchRoots) {
-      const swept = sweepStaleTree(root, cutoffMs, {
-        removeRootIfEmpty: false,
-        protectedNames: scratchProtected,
-        activeRunIds: protectedRunIds,
-      })
-      report.scratchFilesDeleted += swept.filesDeleted
-      report.scratchDirsRemoved += swept.dirsRemoved
-      report.scratchBytesFreed += swept.bytesFreed
-      report.symlinksSkipped += swept.symlinksSkipped
-      report.skippedActiveRuns += swept.skippedActive
-    }
-
-    // 2. Sweep stale unreferenced artifacts under <dataDir>/artifacts/.
-    this.sweepArtifactsDir(
-      join(this.dataDir, 'artifacts'),
-      cutoffMs,
-      { activeRuns: protectedRunIds, liveRunIds, liveTenantSegments, referencedArtifacts, referencedBlobs },
-      report,
-    )
-
-    // 3. Sweep orphaned agent session DBs / run directories under <dataDir>/agent-sessions/.
-    this.sweepAgentSessionsDir(
-      join(this.dataDir, 'agent-sessions'),
-      cutoffMs,
-      { activeRuns: protectedRunIds, liveRunIds, liveSessionIds },
-      report,
-    )
-
-    return report
-  }
-
-  private sweepArtifactsDir(
-    artifactsRoot: string,
-    cutoffMs: number,
-    refs: {
-      activeRuns: ReadonlySet<string>
-      liveRunIds: ReadonlySet<string>
-      liveTenantSegments: ReadonlySet<string>
-      referencedArtifacts: ReadonlySet<string>
-      referencedBlobs: ReadonlySet<string>
-    },
-    report: OrphanSweepReport,
-  ): void {
-    let entries
-    try {
-      const stat = lstatSync(artifactsRoot)
-      if (stat.isSymbolicLink() || !stat.isDirectory()) return
-      entries = readdirSync(artifactsRoot, { withFileTypes: true })
-    } catch {
-      return
-    }
-
-    let seen = 0
-    for (const entry of entries) {
-      seen += 1
-      if (seen > MAX_WALK_ENTRIES) break
-      if (!isSafePathSegment(entry.name)) continue
-      const full = join(artifactsRoot, entry.name)
-      let info
-      try {
-        info = lstatSync(full)
-      } catch {
-        continue
-      }
-      if (info.isSymbolicLink()) {
-        report.symlinksSkipped += 1
-        continue
-      }
-      if (info.isFile()) {
-        const artifactId = parseArtifactIdFromFileName(entry.name)
-        if (!artifactId) continue
-        if (refs.referencedArtifacts.has(artifactId)) continue
-        if (info.mtimeMs > cutoffMs) continue
-        const res = safeUnlinkFile(full)
-        if (res.skippedSymlink) report.symlinksSkipped += 1
-        if (res.deleted) {
-          report.artifactFilesDeleted += 1
-          report.artifactBytesFreed += res.bytes
-        }
-        continue
-      }
-      if (!info.isDirectory()) continue
-
-      if (refs.activeRuns.has(entry.name)) {
-        report.skippedActiveRuns += 1
-        continue
-      }
-
-      if (refs.liveRunIds.has(entry.name)) {
-        // Live inactive run directory: remove only unreferenced stale artifact/blob files.
-        this.sweepUnreferencedArtifactSubtree(full, cutoffMs, refs.referencedArtifacts, report, false)
-        continue
-      }
-
-      if (refs.liveTenantSegments.has(entry.name)) {
-        // Tenant blob partition (`artifacts/<tenant>/blobs/<bucket>/<blobId>.txt`): sweep only unreferenced stale blobs.
-        const blobsDir = join(full, 'blobs')
-        this.sweepUnreferencedArtifactSubtree(blobsDir, cutoffMs, refs.referencedBlobs, report, false)
-        continue
-      }
-
-      // Orphaned run directory (no longer in `runs` and not active): sweep stale files & empty dirs.
-      const swept = sweepStaleTree(full, cutoffMs, {
-        removeRootIfEmpty: true,
-        activeRunIds: refs.activeRuns,
-      })
-      report.artifactFilesDeleted += swept.filesDeleted
-      report.artifactDirsRemoved += swept.dirsRemoved
-      report.artifactBytesFreed += swept.bytesFreed
-      report.symlinksSkipped += swept.symlinksSkipped
-      report.skippedActiveRuns += swept.skippedActive
-    }
-  }
-
-  private sweepUnreferencedArtifactSubtree(
-    dir: string,
-    cutoffMs: number,
-    referencedIds: ReadonlySet<string>,
-    report: OrphanSweepReport,
-    removeRootIfEmpty: boolean,
-  ): boolean {
-    let entries
-    let initialDirMtimeMs = 0
-    try {
-      const stat = lstatSync(dir)
-      if (stat.isSymbolicLink()) {
-        report.symlinksSkipped += 1
-        return false
-      }
-      if (!stat.isDirectory()) return false
-      initialDirMtimeMs = stat.mtimeMs
-      entries = readdirSync(dir, { withFileTypes: true })
-    } catch {
-      return false
-    }
-
-    let remaining = 0
-    let removedAnyChild = false
-    for (const entry of entries) {
-      const full = join(dir, entry.name)
-      let info
-      try {
-        info = lstatSync(full)
-      } catch {
-        continue
-      }
-      if (info.isSymbolicLink()) {
-        report.symlinksSkipped += 1
-        remaining += 1
-        continue
-      }
-      if (info.isDirectory()) {
-        const emptied = this.sweepUnreferencedArtifactSubtree(full, cutoffMs, referencedIds, report, true)
-        if (emptied) removedAnyChild = true
-        else remaining += 1
-      } else if (info.isFile()) {
-        const artifactId = parseArtifactIdFromFileName(entry.name)
-        if (artifactId && !referencedIds.has(artifactId) && info.mtimeMs <= cutoffMs) {
-          const res = safeUnlinkFile(full)
-          if (res.skippedSymlink) {
-            report.symlinksSkipped += 1
-            remaining += 1
-          } else if (res.deleted) {
-            report.artifactFilesDeleted += 1
-            report.artifactBytesFreed += res.bytes
-            removedAnyChild = true
-          } else {
-            remaining += 1
-          }
-        } else {
-          remaining += 1
-        }
-      } else {
-        remaining += 1
-      }
-    }
-
-    if (removeRootIfEmpty && remaining === 0 && (removedAnyChild || initialDirMtimeMs <= cutoffMs)) {
-      try {
-        const stat = lstatSync(dir)
-        if (!stat.isSymbolicLink()) {
-          rmdirSync(dir)
-          report.artifactDirsRemoved += 1
-          return true
-        }
-      } catch {
-        return false
-      }
-    }
-    return false
-  }
-
-  private sweepAgentSessionsDir(
-    sessionsRoot: string,
-    cutoffMs: number,
-    refs: {
-      activeRuns: ReadonlySet<string>
-      liveRunIds: ReadonlySet<string>
-      liveSessionIds: ReadonlySet<string>
-    },
-    report: OrphanSweepReport,
-  ): void {
-    let entries
-    try {
-      const stat = lstatSync(sessionsRoot)
-      if (stat.isSymbolicLink() || !stat.isDirectory()) return
-      entries = readdirSync(sessionsRoot, { withFileTypes: true })
-    } catch {
-      return
-    }
-
-    let seen = 0
-    for (const entry of entries) {
-      seen += 1
-      if (seen > MAX_WALK_ENTRIES) break
-      if (!isSafePathSegment(entry.name)) continue
-      const full = join(sessionsRoot, entry.name)
-      let info
-      try {
-        info = lstatSync(full)
-      } catch {
-        continue
-      }
-      if (info.isSymbolicLink()) {
-        report.symlinksSkipped += 1
-        continue
-      }
-      if (info.isDirectory()) {
-        if (refs.activeRuns.has(entry.name)) {
-          report.skippedActiveRuns += 1
-          continue
-        }
-        if (refs.liveRunIds.has(entry.name)) continue
-        const swept = sweepStaleTree(full, cutoffMs, {
-          removeRootIfEmpty: true,
-          activeRunIds: refs.activeRuns,
-        })
-        report.sessionFilesDeleted += swept.filesDeleted
-        report.sessionDirsRemoved += swept.dirsRemoved
-        report.sessionBytesFreed += swept.bytesFreed
-        report.symlinksSkipped += swept.symlinksSkipped
-        report.skippedActiveRuns += swept.skippedActive
-        continue
-      }
-      if (!info.isFile()) continue
-      const sessionId = parseSessionIdFromFileName(entry.name)
-      if (!sessionId) continue
-      if (refs.liveSessionIds.has(sessionId)) continue
-      if (isProtectedByActiveRunName(sessionId, refs.activeRuns)) {
-        report.skippedActiveRuns += 1
-        continue
-      }
-      if (info.mtimeMs > cutoffMs) continue
-      const res = safeUnlinkFile(full)
-      if (res.skippedSymlink) report.symlinksSkipped += 1
-      if (res.deleted) {
-        report.sessionFilesDeleted += 1
-        report.sessionBytesFreed += res.bytes
-      }
-    }
-  }
 
   /**
    * Execute a full maintenance pass:
