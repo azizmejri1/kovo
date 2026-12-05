@@ -635,16 +635,19 @@ test('8: white-box read_source & grep_source are jailed to repoDir (rejecting ..
   try {
     mkdirSync(join(repoDir, 'services', 'idp'), { recursive: true })
     writeFileSync(outsideFile, 'OUTSIDE_CANARY_DO_NOT_READ\n', 'utf8')
-    const manyLines = Array.from({ length: 150 }, (_, i) => `line_${i + 1} const signingHeader = "x-delegation-key"`).join('\n')
+    const lineText = (i: number) => (i < 150 ? `line_${i + 1} const signingHeader = "x-delegation-key"` : `line_${i + 1}`)
+    const manyLines = Array.from({ length: 900 }, (_, i) => lineText(i)).join('\n')
     writeFileSync(join(repoDir, 'services', 'idp', 'handler.ts'), manyLines, 'utf8')
     writeFileSync(join(repoDir, 'oversized.txt'), 'A'.repeat(270 * 1024), 'utf8')
     symlinkSync(outsideFile, join(repoDir, 'escape-link.txt'))
 
-    // Direct jail checks: valid read capped at 120 lines
-    const okRead = JSON.parse(executeReadSource(repoDir, { path: 'services/idp/handler.ts', startLine: 1, endLine: 200 })) as Record<string, unknown>
+    // Direct jail checks: valid read capped at the 800-line whole-file window (C17), paged beyond via nextStartLine
+    const okArgs = { path: 'services/idp/handler.ts', startLine: 1, endLine: 1000 }
+    const okRead = JSON.parse(executeReadSource(repoDir, okArgs)) as Record<string, unknown>
     assert.equal(okRead.ok, true)
     assert.equal(okRead.startLine, 1)
-    assert.equal(okRead.endLine, 120)
+    assert.equal(okRead.endLine, 800)
+    assert.equal(okRead.nextStartLine, 801)
     assert.equal(okRead.truncated, true)
     assert.ok(String(okRead.content).includes('1: line_1'))
 
@@ -945,7 +948,7 @@ test('12: V9-B4 triage ranks auth-asymmetry & business assets ahead of pure tele
         return [{ tool: 'complete', summary: 'done' }]
       },
     })
-    assert.ok(wbPrompt.includes('pace read_source/grep_source at ~') && wbPrompt.includes('120 numbered lines per call'), 'white-box system prompt carries source pacing guidance + the 120-line read_source window')
+    assert.ok(!wbPrompt.includes('pace read_source/grep_source at ~') && wbPrompt.includes('800 numbered lines / 48 KB per call'), 'white-box system prompt carries the 800-line whole-file read_source window and no call-pacing gag')
     assert.ok(wbPrompt.includes('Available principalIds: anon, member_a'), 'system prompt must list available persona IDs')
     assert.deepEqual(result.toolCounts, {
       http_send: 1, hmac_sign: 0, read_source: 1, grep_source: 1, repo_bash: 0, verify_chain: 1, fork_branch: 1, race_burst: 0,

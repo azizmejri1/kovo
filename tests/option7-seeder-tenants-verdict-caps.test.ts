@@ -222,13 +222,16 @@ test('S4: semantic rejects never brick an operation — new evidence (exchange o
 
 test('S4: a canary mint alone resets the identical-retry key (mint watermark), identical zero-evidence retries are still cut', async () => {
   const semantic = 'victim_mint_unbound: no host-minted victim_seed canary bound'
-  // verify x2 with no new evidence: the 2nd identical reject trips the VerdictGate and ends the branch (3rd never sent).
+  // verify x3 with no new evidence: the 2nd identical reject cools the VerdictGate key (C17: soft, the branch lives on) and
+  // the 3rd identical zero-evidence retry is cut by the preflight structural cap before it reaches the kernel.
   const stuck = await runDirectOracleLoop(semantic, [del(), verify(), verify(), verify()])
-  assert.equal(stuck.verifierCalls, 2, 'identical zero-evidence retries are cut at the trip')
+  assert.equal(stuck.verifierCalls, 2, 'identical zero-evidence retries are cut')
+  assert.ok(stuck.outputs.some(o => o.includes('"nextValidAction":"pivot_to_new_evidence"')), 'the cooled key answers with a pivot hint')
   // mint_canary between retries opens a fresh evidence epoch: the post-mint retry reaches the kernel without tripping.
   const repaired = await runDirectOracleLoop(semantic, [del(), verify(), mint(), verify(), verify()])
   assert.equal(repaired.verifierCalls, 3, 'the post-mint retry is a repair, not an identical duplicate')
-  assert.equal(stuck.capEvents + repaired.capEvents, 0, 'the gate trip ends the loop before the structural cap is needed')
+  assert.equal(stuck.capEvents, 1, 'the structural cap (not a branch halt) cuts the identical zero-evidence retry')
+  assert.equal(repaired.capEvents, 0, 'a post-mint repair is never capped')
 })
 
 test('S4: structural rejects keep their evidence-shape cap even across unrelated new exchanges', async () => {

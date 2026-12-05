@@ -7,14 +7,13 @@
  * infinite-loop / stall guard: a source call whose canonical signature (tool + arguments) was already issued
  * `IDENTICAL_SOURCE_CALL_REPEAT_LIMIT` times since the last real progress (a live wire request or any NEW distinct
  * source call) is refused, because re-reading the same slice cannot produce new evidence. Run spend is governed by the
- * operator's `--budget-usd` / `--budget-requests` / `--timeout-sec` budgets, never by a per-asset call count.
+ * operator's `--budget-usd` / `--budget-requests` / `--timeout-sec` budgets, never by a per-asset call count (C17 also
+ * retired the `~12 calls per asset` prompt pacing figure).
+ *
+ * Compaction sync (C17-E3): the refusal tells the model the result "is still in context", which is only true while the
+ * earlier result has not been folded away by branch tail compaction. `compactBranchDeltaMessages` returns / clears the
+ * evicted source-call signatures through {@link forgetSourceCallSignatures}, so a re-read after eviction is always allowed.
  */
-
-/**
- * Prompt pacing figure quoted by the byte-stable asset-owner system prompt (`prompt-views.ts`). It is NOT enforced:
- * source calls are bounded only by the identical-call stall guard below plus the run budgets.
- */
-export const MAX_SOURCE_CALLS_PER_ASSET = 12
 
 /**
  * Identical-call stall guard: the same canonical source call may run this many times between two progress events
@@ -44,6 +43,8 @@ export interface SourceCallBudgetState {
   wireProgressResets: number
   /** Identical-call refusals (structured stall telemetry). */
   stallRefusals: number
+  /** Signatures re-allowed because compaction evicted their results from the branch context. */
+  compactionForgets: number
 }
 
 export interface SourceCallBudgetDecision {
@@ -56,7 +57,7 @@ export interface SourceCallBudgetDecision {
 }
 
 export function createSourceCallBudgetState(): SourceCallBudgetState {
-  return { totalCalls: 0, repeats: new Map(), wireProgressResets: 0, stallRefusals: 0 }
+  return { totalCalls: 0, repeats: new Map(), wireProgressResets: 0, stallRefusals: 0, compactionForgets: 0 }
 }
 
 /** Canonical, order-independent signature of one source-tool call (tool + sorted primitive arguments). */
@@ -76,6 +77,14 @@ export function recordSourceBudgetWireProgress(state: SourceCallBudgetState): bo
   state.repeats.clear()
   state.wireProgressResets += 1
   return true
+}
+
+/** Re-allow source calls whose results compaction folded out of the branch context; returns how many were forgotten. */
+export function forgetSourceCallSignatures(state: SourceCallBudgetState, signatures: Iterable<string>): number {
+  let forgotten = 0
+  for (const signature of signatures) if (state.repeats.delete(signature)) forgotten += 1
+  state.compactionForgets += forgotten
+  return forgotten
 }
 
 /**
@@ -115,7 +124,7 @@ export function renderSourceCapNudge(tool: string, state: SourceCallBudgetState,
     repeatLimit: IDENTICAL_SOURCE_CALL_REPEAT_LIMIT,
     totalUsed: state.totalCalls,
     wireProgressResets: state.wireProgressResets,
-    message: `This exact ${tool} call already ran ${IDENTICAL_SOURCE_CALL_REPEAT_LIMIT}x with no new evidence in between; its result is already in context.`,
+    message: `This exact ${tool} call already ran ${IDENTICAL_SOURCE_CALL_REPEAT_LIMIT}x with no new evidence in between; its result is still in your context above (results folded away by compaction are re-allowed).`,
     hint: 'Source tools stay available: read a different slice, follow a caller / guard / sink, or send a live http_send / race_burst / browser_verify probe.',
   })
 }

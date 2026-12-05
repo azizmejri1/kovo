@@ -30,7 +30,6 @@ import type {
 import { serializeTrivyRunner } from '../src/server/engine/sca-lockfile-scanner.ts'
 import { diffSiblingGuards } from '../src/server/engine/sibling-guard-diff.ts'
 import {
-  MAX_SOURCE_CALLS_PER_ASSET,
 } from '../src/server/engine/source-call-budgets.ts'
 import { executeReadSource, extractAuthXRayCodeSlices } from '../src/server/engine/source-tools.ts'
 import { buildStaticRouteMatrix } from '../src/server/engine/static-route-matrix.ts'
@@ -1699,12 +1698,13 @@ describe('sharded white-box auditor', () => {
 
       const defRead = JSON.parse(executeReadSource(root, { path: 'apps/api/src/routes/bigHandler.ts', startLine: 1, endLine: 200 })) as Record<string, unknown>
       assert.equal(defRead.ok, true)
-      assert.equal(defRead.endLine, 120, 'default window stays 120 lines when maxLines is omitted')
+      assert.equal(defRead.endLine, 170, 'C17 whole-file default window: the requested endLine past EOF reads the whole 170-line file')
       assert.equal(defRead.appRoot, 'apps/api')
 
-      const expanded = JSON.parse(executeReadSource(root, { path: 'apps/api/src/routes/bigHandler.ts', startLine: 1, maxLines: 250 })) as Record<string, unknown>
+      const expandedArgs = { path: 'apps/api/src/routes/bigHandler.ts', startLine: 1, maxLines: 800 }
+      const expanded = JSON.parse(executeReadSource(root, expandedArgs)) as Record<string, unknown>
       assert.equal(expanded.ok, true)
-      assert.equal(expanded.endLine, 170, 'opt-in maxLines=250 reads the complete handler file cleanly')
+      assert.equal(expanded.endLine, 170, 'maxLines=800 reads the complete handler file cleanly')
       assert.equal(expanded.truncated, false)
 
       // Directory path returns bounded sibling-file listing jailed to repoDir
@@ -2000,7 +2000,6 @@ describe('white-box exploration mode and authenticated SPA capture', () => {
     assert.equal(resolveShardedAuditBudgets({ appCount: 1, env: {}, maxFollowUpTurns: 500 }).maxFollowUpTurns, 64, 'OOM backstop')
     assert.equal(resolveShardedAuditBudgets({ appCount: 1, env: {}, maxFollowUpTurns: 3 }).maxFollowUpTurns, 3, 'operator override wins')
     assert.equal(resolveShardedAuditBudgets({ appCount: 1, env: { KOVO_WB_AUDITOR_FOLLOWUP_TURNS: '0' } }).maxFollowUpTurns, 0)
-    assert.equal(MAX_SOURCE_CALLS_PER_ASSET, 12)
   })
 
   test('Bug #2: grep_source follow-ups are jailed to the app root (traversal, absolute, symlink escape) and parse from JSON text', () => {

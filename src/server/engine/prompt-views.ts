@@ -23,14 +23,13 @@ import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import type { PersonaObjectEntry, PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { AuthXRayCodeSlice } from './source-tools.ts'
 import type { WireExemplar, WireTemplateCatalog } from './wire-template-catalog.ts'
-import { MAX_SOURCE_CALLS_PER_ASSET } from './source-call-budgets.ts'
 import { repoBashPromptRule } from './repo-bash.ts'
 import type { CodeGuidedHypothesis, VerificationHint } from './whitebox-app-auditor.ts'
 import { compareDossiersDeterministicFirst, isDeterministicDossier } from './whitebox-hypothesis-selection.ts'
 import { entityFitness, entityTokensOfPath } from '../verify/inline/live-tenancy-baseline-helpers.ts'
 
 /** Byte-stable rule for the structured `verdictGate` diagnostic on every verify reject (`verdict-gate.ts`): act on `nextValidAction`, never replay. */
-export const VERDICT_GATE_PROMPT_RULE = '- Verify rejects carry verdictGate {failedStage, reasonCode, nextValidAction, strikesRemaining}. nextValidAction "repair_then_retry": fix exactly the named failedStage / reasonCode with NEW evidence, then retry once (an identical retry is a counted strike). "advance_frontier": this operation + oracle circuit is tripped; stop retrying it and move to a different operation or hypothesis. "await_world_ready": the world is still materializing (zero penalty); do other work and retry later, unchanged.'
+export const VERDICT_GATE_PROMPT_RULE = '- Verify rejects carry verdictGate {failedStage, reasonCode, nextValidAction, strikesRemaining}. nextValidAction "repair_then_retry": fix exactly the named failedStage / reasonCode with NEW evidence, then retry once (an identical retry is a counted strike). "pivot_to_new_evidence": this operation + claim is cooling down (the branch stays alive); gather NEW evidence (a fresh exchange, canary, or source read) or move to a different operation or hypothesis — new evidence lifts the cooldown. "await_world_ready": the world is still materializing (zero penalty); do other work and retry later, unchanged.'
 
 export interface AssetOwnerSystemPromptInput {
   readonly asset: CrownJewelAsset
@@ -234,7 +233,7 @@ function renderHypothesisPreambleLines(shown: readonly DossierHypothesis[]): str
   const basePaths = [...new Set(shown.map(h => normalizeBasePath(h.basePath)).filter(Boolean))]
   const lines: string[] = [
     '## White-Box Code-Audit Hypotheses (Verify Live & Call verify_chain!)',
-    'Verify these concrete code-guided verification dossiers FIRST using read_source (up to 120 numbered lines per call / sibling appRoot files) + http_send + hmac_sign/duplicateKeyEntries/race_burst + verify_chain:',
+    'Verify these concrete code-guided verification dossiers FIRST using read_source (whole files up to 800 numbered lines per call / sibling appRoot files) + http_send + hmac_sign/duplicateKeyEntries/race_burst + verify_chain:',
   ]
   if (basePaths.length > 0) {
     lines.push(`Active app basePath(s): ${basePaths.join(', ')} — ALWAYS preserve the basePath prefix on every live HTTP probe to that app (e.g. ${basePaths[0]}/api/...; never strip it and never double-prefix it).`)
@@ -261,7 +260,7 @@ function renderHypothesisEntryLines(h: DossierHypothesis, index: number, complet
     h.sinkKind && `sink=${h.sinkKind}`, h.authCheck && `auth=${h.authCheck}`, h.ownershipCheck && `owner=${h.ownershipCheck}`].filter((m): m is string => Boolean(m))
   const header = [routePart, meta.length > 0 ? `(${meta.join('; ')})` : ''].filter(Boolean).join(' ')
   const fullBody = (h.detail && h.detail.trim().length > h.summary.trim().length ? h.detail : h.summary).trim()
-  const body = complete ? fullBody : fullBody.slice(0, 320)
+  const body = complete ? fullBody : fullBody.slice(0, 1200) // C17: widened from 320 chars
   lines.push(`- [H${index + 1}] ${header ? `${header} — ` : ''}${body}`)
   if (complete && h.detail && h.detail.trim() !== fullBody && h.summary.trim() !== fullBody) lines.push(`  summary: ${h.summary.trim()}`)
   if (Array.isArray(h.relatedFiles) && h.relatedFiles.length > 0) {
@@ -282,7 +281,8 @@ function renderHypothesisEntryLines(h: DossierHypothesis, index: number, complet
 /** Compact one-line index entry (pointer only) for a hypothesis past the full-render share. */
 function renderHypothesisIndexLine(h: DossierHypothesis, index: number): string {
   const { routePart, locPart } = hypothesisRoute(h)
-  return `- [H${index + 1}] ${[routePart, locPart ? `@ ${locPart}` : '', h.evidenceSource ? `source=${h.evidenceSource}` : ''].filter(Boolean).join(' ')} — ${h.summary.trim().slice(0, 120)}`
+  const head = [routePart, locPart ? `@ ${locPart}` : '', h.evidenceSource ? `source=${h.evidenceSource}` : ''].filter(Boolean).join(' ')
+  return `- [H${index + 1}] ${head} — ${h.summary.trim().slice(0, 400)}` // C17: widened from 120 chars
 }
 
 /** Zero-silent-drop accounting line for a budget-paged section (total + omitted + cursor). */
@@ -699,7 +699,7 @@ export function renderAssetOwnerSystemPrompt(input: AssetOwnerSystemPromptInput)
   lines.push('## Operating rules')
   lines.push('- Use http_send and race_burst ONLY against Allowed Live Origins above using exact Available principalIds; attach capabilityId when replaying a minted capability and omit it on controls.')
   if (input.hasSourceTools === true) {
-    lines.push(`- White-box budget discipline: read_source returns up to 120 numbered lines per call (page with startLine/endLine) and lists sibling files when given an appRoot directory path; pace read_source/grep_source at ~${MAX_SOURCE_CALLS_PER_ASSET} calls per asset (guidance, not a quota; top suspicious handler snippets are pre-inlined below), then IMMEDIATELY execute live http_send chains (POST/PATCH/PUT/GET), race_burst, and verify_chain across the mapped Allowed Live Origins.`)
+    lines.push('- White-box source reading: read_source returns whole files up to 800 numbered lines / 48 KB per call (page past that with startLine from nextStartLine) and lists sibling files when given an appRoot directory path; grep_source takes regex: true for linear-time patterns. Read as much code as the trace needs (top suspicious handler snippets are pre-inlined below), then execute live http_send chains (POST/PATCH/PUT/GET), race_burst, and verify_chain across the mapped Allowed Live Origins.')
     lines.push('- When code_graph is available, trace route -> middleware -> handler -> DB/ORM sink chains with it (route_handler, middleware_chain, callers) BEFORE raw grep_source/read_source.')
     if (input.hasRepoBash === true) lines.push(`${repoBashPromptRule()} Only an identical repo_bash call repeated with no new evidence is refused.`)
   }

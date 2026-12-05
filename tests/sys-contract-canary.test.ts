@@ -1624,9 +1624,13 @@ test('Check 9: C5-P1 — http_send exposes arm, submit_specialist_leads exposes 
   const personaLine = (id: string): string => prompt.split('\n').find(l => l.startsWith(`- ${id}: `)) ?? ''
   assert.ok(personaLine('org_a_owner').includes('[SETUP_CONTROL_ONLY — pass arm:"setup" or arm:"control"'), 'arm-only personas are rendered (never erased) with the setup/control tag')
   assert.ok(personaLine('org_b_owner').includes('[PROBE]'))
-  assert.ok(!prompt.includes('read_source supports up to 250') && !prompt.includes('AT MOST 3-5 turns'), 'no read_source line-window / pacing drift against the 120-line tool schema')
-  assert.ok(OPTION7_PI_TOOLS.find(t => t.name === 'read_source')!.description.includes('up to 120 numbered lines'))
-  assert.ok(prompt.includes('read_source returns up to 120 numbered lines per call'))
+  assert.ok(!prompt.includes('read_source supports up to 250') && !prompt.includes('AT MOST 3-5 turns'), 'no read_source line-window / pacing drift against the 800-line tool schema')
+  assert.ok(OPTION7_PI_TOOLS.find(t => t.name === 'read_source')!.description.includes('up to 800 numbered lines / 48 KB per call'))
+  assert.ok(prompt.includes('read_source returns whole files up to 800 numbered lines / 48 KB per call'))
+  const grep = schemaOf('grep_source')
+  const grepDescription = OPTION7_PI_TOOLS.find(t => t.name === 'grep_source')!.description
+  assert.ok(grep.properties?.regex && grepDescription.includes('regex: true'), 'grep_source regex mode: schema <-> description')
+  assert.ok(prompt.includes('grep_source takes regex: true') && !prompt.includes('calls per asset'), 'prompt advertises regex mode; the 12-call pacing gag is gone')
 })
 
 test('Check 10: C11/C12 — prove_hypothesis schema <-> prompt rule parity and the static tool surface never offers an undeclared tool', () => {

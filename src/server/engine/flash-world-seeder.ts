@@ -40,6 +40,7 @@ import { redact } from '../redact.ts'
 import { WORLD_BUILDER_WALL_CLOCK_DEFAULTS, WORLD_BUILDER_WALL_CLOCK_STOP_REASON } from '../run-safety-budgets.ts'
 import { mintHostTenancyCanary } from '../verify/inline/live-tenancy-baseline-helpers.ts'
 import type { CrownJewelAsset } from './asset-triage.ts'
+import { assistantTurnOf, encodeAssistantTurn } from './branch-compaction.ts'
 import type { ContextMessage } from './context-fork.ts'
 import type {
   CanaryDagNode, MaterializedDerivedCredential, PreconditionUnsynthesizable, WorldAppTenant,
@@ -314,20 +315,17 @@ class FlashSeederSession {
         const watermark = this.progressWatermark()
         const actions = await this.boundedTurn(signal, { asset, branchId: SEEDER_BRANCH_ID, turn, messages: [...messages], toolNames: FLASH_WORLD_SEEDER_TOOL_NAMES, role: 'tactical' })
         this.turnsUsed = turn
+        const { calls, ...turnOut } = assistantTurnOf(actions, () => `seed_${++callSeq}`) // ONE grouped turn per model turn (C17-E2)
+        if (calls.length > 0) messages.push(encodeAssistantTurn({ ...turnOut, calls }))
         let done = false
-        for (const action of actions) {
-          const callId = typeof action.callId === 'string' && action.callId ? action.callId : `seed_${++callSeq}`
-          const { tool, ...args } = action as { tool: string } & Record<string, unknown>
-          delete args.callId
-          messages.push({ role: 'assistant', name: callId, content: JSON.stringify({ tool, arguments: args }) })
+        for (const { id, tool, arguments: args } of calls) {
           if (tool === 'complete') {
             this.claims = parseFlashWorldClaims(args.summary)
             if (!this.claims) this.diag('persona', 'flash_world_seeder:complete', 'seeder_claims_unparseable')
-            messages.push({ role: 'tool', name: callId, content: JSON.stringify({ ok: true }) })
-            done = true
-            break
+            messages.push({ role: 'tool', name: id, content: JSON.stringify({ ok: true }) })
+            done = true // `complete` is always the turn's last call (assistantTurnOf)
           }
-          messages.push({ role: 'tool', name: callId, content: await this.execute(tool, args, signal) })
+          messages.push({ role: 'tool', name: id, content: await this.execute(tool, args, signal) })
         }
         if (done) return
         // Stall guard: a turn that recorded no new exchange / canary / distinct source read made zero progress.
@@ -367,6 +365,8 @@ class FlashSeederSession {
   private progressWatermark(): number { return this.exchanges.length + this.tokens.size + this.sourceReads.size }
 
   private async execute(tool: string, args: Record<string, unknown>, signal: AbortSignal): Promise<string> {
+    const malformed = args.argumentsError // C17: malformed streamed JSON is answered, never executed as a `{}` stand-in
+    if (typeof malformed === 'string') return JSON.stringify({ ok: false, error: 'TOOL_ARGS_MALFORMED', detail: malformed })
     switch (tool) {
       case 'read_source':
       case 'grep_source': {

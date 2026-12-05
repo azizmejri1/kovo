@@ -1,9 +1,10 @@
 /**
  * Council 12 Wave 1A — branch-local VerdictGate circuit breaker + finite branch-economy budgets.
  *
- * Pure behavioral suite (no I/O, no source-text reads, <2s): identical-reject loops halt at strike #2, keys get
- * independent strike budgets, `world_not_ready` escrow never costs a strike, the branch total-reject ceiling halts a
- * branch cycling through distinct broken attempts, and `resolveBranchMaxTurns` is always finite.
+ * Pure behavioral suite (no I/O, no source-text reads, <2s): identical-reject loops cool down at strike #2 (C17: a soft
+ * pivot hint, never a branch halt), keys get independent strike budgets, `world_not_ready` escrow never costs a strike,
+ * the branch total-reject ceiling cools a branch cycling through distinct broken attempts until new evidence arrives, and
+ * `resolveBranchMaxTurns` is always finite.
  */
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
@@ -25,8 +26,8 @@ function gate(onTrip?: (r: VerdictGateTripRecord) => void): VerdictGate {
   return new VerdictGate({ env: EMPTY_ENV, onTrip })
 }
 
-describe('VerdictGate identical-reject circuit', () => {
-  it('halts a 26x identical reject loop at attempt #2 and emits exactly one trip record', () => {
+describe('VerdictGate soft per-(opKey, claim) cooldown (C17: never fatal)', () => {
+  it('cools a 26x identical reject loop at attempt #2 with a pivot hint, emits one record, and never trips', () => {
     const trips: VerdictGateTripRecord[] = []
     const g = gate((r) => trips.push(r))
     const first = g.recordReject(REJECT)
@@ -34,22 +35,18 @@ describe('VerdictGate identical-reject circuit', () => {
     assert.equal(first.attempt, 1)
     assert.deepEqual(first.diagnostic, { failedStage: 'oracle', reasonCode: 'victim_anchor_public_or_shared', nextValidAction: 'repair_then_retry' })
     const second = g.recordReject(REJECT)
-    assert.equal(second.allowed, false)
-    assert.ok(second.tripped)
-    assert.equal(second.haltCode, 'branch_circuit_tripped')
+    assert.ok(second.allowed && !second.tripped && second.cooldown)
     assert.equal(second.attempt, 2)
-    assert.equal(second.opKey, 'GET /api/surveys/{id}')
-    assert.equal(second.oracleClass, 'tenancy_canary')
-    assert.equal(second.reasonCode, 'victim_anchor_public_or_shared')
-    assert.equal(second.diagnostic.nextValidAction, 'advance_frontier')
+    assert.equal(second.allowed && second.strikesRemaining, 0)
+    assert.equal(second.diagnostic.nextValidAction, 'pivot_to_new_evidence')
     for (let i = 3; i <= 26; i++) {
       const d = g.recordReject(REJECT)
-      assert.equal(d.allowed, false, `attempt ${i} must stay tripped`)
-      assert.ok(d.tripped && d.repeat && d.attempt === 2)
+      assert.equal(d.tripped, false, `attempt ${i} never halts the branch`)
+      assert.ok(d.allowed && d.cooldown && d.attempt === 2)
     }
     assert.equal(trips.length, 1)
     assert.deepEqual(trips[0], {
-      event: 'verdict_gate_trip', branchId: 'b1', haltCode: 'branch_circuit_tripped', opKey: 'GET /api/surveys/{id}',
+      event: 'verdict_gate_cooldown', branchId: 'b1', haltCode: 'key_cooldown', opKey: 'GET /api/surveys/{id}',
       oracleClass: 'tenancy_canary', reasonCode: 'victim_anchor_public_or_shared', failedStage: 'oracle', evidenceEpoch: 0, attempt: 2,
       totalRejects: 2, maxIdenticalRejects: 2, maxTotalRejects: MAX_TOTAL_REJECTS_PER_BRANCH,
     })
@@ -59,24 +56,26 @@ describe('VerdictGate identical-reject circuit', () => {
     assert.equal(s.trippedKeys, 1)
   })
 
-  it('keys strikes per evidence epoch: a retry after new evidence is a repair, the total budget still counts it', () => {
+  it('new evidence (a newer epoch) lifts the cooldown and refills the budget; stale epochs keep the current state', () => {
     const g = gate()
     assert.equal(g.recordReject({ ...REJECT, evidenceEpoch: 0 }).allowed, true)
+    assert.ok(g.recordReject({ ...REJECT, evidenceEpoch: 0 }).cooldown)
     const repaired = g.recordReject({ ...REJECT, evidenceEpoch: 1 })
-    assert.equal(repaired.allowed, true)
+    assert.ok(repaired.allowed && !repaired.cooldown)
     assert.equal(repaired.attempt, 1, 'fresh identical-strike budget after new evidence')
-    assert.equal(repaired.totalRejects, 2)
+    assert.equal(repaired.totalRejects, 1, 'the branch budget refills with new evidence')
     const identical = g.recordReject({ ...REJECT, evidenceEpoch: 1 })
-    assert.ok(identical.tripped && identical.haltCode === 'branch_circuit_tripped' && identical.attempt === 2)
-    assert.equal(g.recordReject({ ...REJECT, evidenceEpoch: Number.NaN }).allowed, false, 'non-finite epoch normalizes to epoch 0, whose identical strike #2 trips')
+    assert.ok(identical.allowed && identical.cooldown && identical.attempt === 2)
+    const stale = g.recordReject({ ...REJECT, evidenceEpoch: Number.NaN })
+    assert.ok(stale.allowed && stale.cooldown, 'non-finite epoch normalizes to 0 (not newer): the current cooldown holds')
   })
 
   it('treats concrete-ID / casing / query variants of one operation as the same key', () => {
     const g = gate()
     g.recordReject({ ...REJECT, opKey: 'get /api/Surveys/42?expand=1' })
     const d = g.recordReject({ ...REJECT, opKey: 'GET /api/surveys/7f3e2a10-1b2c-4d5e-8f90-a1b2c3d4e5f6', reasonCode: ' Victim_Anchor_Public_Or_Shared ' })
-    assert.ok(d.tripped)
-    assert.equal(d.opKey, 'GET /api/surveys/{id}')
+    assert.ok(d.allowed && d.cooldown)
+    assert.equal(normalizeVerdictOpKey('get /api/Surveys/42?expand=1'), 'GET /api/surveys/{id}')
     assert.equal(normalizeVerdictOpKey('POST /graphql#UpdateSurvey'), 'POST /graphql#updatesurvey')
     assert.equal(normalizeVerdictOpKey('  '), 'unknown')
   })
@@ -92,13 +91,13 @@ describe('VerdictGate identical-reject circuit', () => {
     ]
     for (const v of variants) {
       const d = g.recordReject(v)
-      assert.equal(d.allowed, true)
+      assert.ok(d.allowed && !d.cooldown)
       assert.equal(d.attempt, 1)
       assert.equal(d.allowed && d.strikesRemaining, 1)
     }
-    assert.ok(g.recordReject(REJECT).tripped)
+    assert.ok(g.recordReject(REJECT).cooldown)
     const fresh = g.recordReject({ ...REJECT, branchId: 'b2', opKey: 'GET /api/other' })
-    assert.equal(fresh.allowed, true)
+    assert.ok(fresh.allowed && !fresh.cooldown)
   })
 
   it('never counts world_not_ready escrow waits toward strikes or the branch total', () => {
@@ -106,14 +105,12 @@ describe('VerdictGate identical-reject circuit', () => {
     const g = gate((r) => trips.push(r))
     for (let i = 0; i < 50; i++) {
       const d = g.recordReject({ ...REJECT, reasonCode: i % 2 ? 'world_not_ready' : 'WORLD_NOT_READY:seed_pending' })
-      assert.equal(d.allowed, true)
-      assert.ok(d.allowed && d.escrow)
+      assert.ok(d.allowed && d.escrow && !d.cooldown)
       assert.equal(d.attempt, 0)
       assert.equal(d.diagnostic.nextValidAction, 'await_world_ready')
       assert.equal(d.totalRejects, 0)
     }
     assert.equal(trips.length, 0)
-    assert.equal(g.isBranchHalted('b1'), false)
     assert.equal(g.recordReject(REJECT).attempt, 1, 'escrow left the real key untouched')
     assert.equal(g.stats().escrowWaits, 50)
     assert.equal(isZeroPenaltyEscrow('world_not_ready'), true)
@@ -121,27 +118,29 @@ describe('VerdictGate identical-reject circuit', () => {
     assert.equal(isZeroPenaltyEscrow(undefined), false)
   })
 
-  it('halts a branch cycling through distinct broken attempts at the total reject ceiling', () => {
+  it('cools the whole branch at the total reject ceiling (distinct broken attempts) until new evidence, never halting it', () => {
     const trips: VerdictGateTripRecord[] = []
     const g = gate((r) => trips.push(r))
     let last
     for (let i = 1; i <= MAX_TOTAL_REJECTS_PER_BRANCH; i++) last = g.recordReject({ ...REJECT, opKey: `GET /api/op${'abcdefgh'[i]}` })
-    assert.ok(last?.tripped)
-    assert.equal(last?.tripped && last.haltCode, 'branch_reject_budget_exhausted')
-    assert.equal(g.isBranchHalted('b1'), true)
-    const after = g.recordReject({ ...REJECT, opKey: 'GET /api/never-seen', reasonCode: 'world_not_ready' })
-    assert.equal(after.allowed, false, 'a halted branch stays halted')
+    assert.ok(last?.allowed && last.cooldown && !last.tripped)
     assert.equal(trips.length, 1)
-    assert.equal(g.recordReject({ ...REJECT, branchId: 'b2' }).allowed, true, 'other branches are unaffected')
+    assert.equal(trips[0]?.haltCode, 'branch_reject_budget_cooldown')
+    const unseen = g.recordReject({ ...REJECT, opKey: 'GET /api/never-seen' })
+    assert.ok(unseen.allowed && unseen.cooldown, 'a spent branch budget cools every key in this epoch')
+    assert.ok(g.recordReject({ ...REJECT, opKey: 'GET /api/never-seen', reasonCode: 'world_not_ready' }).allowed, 'escrow is never cooled')
+    assert.ok(!g.recordReject({ ...REJECT, branchId: 'b2' }).cooldown, 'other branches are unaffected')
+    const repaired = g.recordReject({ ...REJECT, opKey: 'GET /api/never-seen', evidenceEpoch: 1 })
+    assert.ok(repaired.allowed && !repaired.cooldown && repaired.totalRejects === 1, 'new evidence lifts the branch cooldown')
     g.releaseBranch('b1')
-    assert.equal(g.isBranchHalted('b1'), false)
+    assert.equal(g.stats().branches, 1)
   })
 
   it('honors configurable strike ceilings, clamped to the hard ceiling', () => {
     const g = new VerdictGate({ env: EMPTY_ENV, overrides: { maxIdenticalRejects: 3 } })
-    assert.ok(g.recordReject(REJECT).allowed)
-    assert.ok(g.recordReject(REJECT).allowed)
-    assert.ok(g.recordReject(REJECT).tripped)
+    assert.ok(!g.recordReject(REJECT).cooldown)
+    assert.ok(!g.recordReject(REJECT).cooldown)
+    assert.ok(g.recordReject(REJECT).cooldown)
     const viaEnv = new VerdictGate({ env: { KOVO_MAX_IDENTICAL_REJECTS_PER_BRANCH: '999' } })
     assert.equal(viaEnv.budgets.maxIdenticalRejects, BRANCH_ECONOMY_HARD_CEILINGS.maxIdenticalRejects)
     assert.equal(gate().budgets.maxIdenticalRejects, MAX_IDENTICAL_REJECTS_PER_BRANCH)

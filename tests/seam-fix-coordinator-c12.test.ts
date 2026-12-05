@@ -49,6 +49,9 @@ const baseDeps = (runId: string, over: Partial<Option7EngineDeps> = {}): Option7
   turnDriver: async () => [act({ tool: 'complete', summary: 'done' })], ...over,
 })
 const REJECT = (op: string): string => JSON.stringify({ verified: false, compiled: false, directOracle: 'tenancy_canary', reason: `victim_anchor_public_or_shared: ${op}` })
+/** C17 soft VerdictGate: a cooled `(opKey, claim)` key answers with a pivot hint (never a branch-halting trip). */
+const cooled = (out: { readonly summary: string }): boolean =>
+  (JSON.parse(out.summary) as { verdictGate?: { nextValidAction?: string } }).verdictGate?.nextValidAction === 'pivot_to_new_evidence'
 const REDIRECT = JSON.stringify({ ok: false, tool: 'verify_chain', errorCode: 'USE_PROVE_HYPOTHESIS', reasonCode: 'use_prove_hypothesis', compiled: false, verified: false, wireSent: false })
 
 describe('1 + 5: one verdict tool set, redirects are not strikes, evidence epochs are op-aware', () => {
@@ -69,33 +72,37 @@ describe('1 + 5: one verdict tool set, redirects are not strikes, evidence epoch
     assert.equal(rt.snapshot().verdictGate.countedRejects, 0)
   })
 
-  it('re-sending the rejected operation is no new evidence (trips); a different operation is a repair (no trip)', () => {
+  it('re-sending the rejected operation is no new evidence (cools); a different operation is a repair (no cooldown)', () => {
     const ops: Record<string, string> = { ex_1: 'GET /api/items/1', ex_2: 'GET /api/items/2', ex_3: 'POST /api/items' }
     const rt = new Option7C12Runtime({ runId: 'run_c12_seam_epoch', env: EMPTY_ENV, resolveExchangeOp: id => ops[id] })
     const verify = (econ: ReturnType<Option7C12Runtime['economy']>, ex: string) => econ.observe({ tool: 'verify_chain', args: { terminalExchangeId: ex }, summary: REJECT(ex) })
     const same = rt.economy('same_op')
     assert.equal(verify(same, 'ex_1').tripped, false)
     same.observe({ tool: 'http_send', args: { method: 'GET', path: '/api/items/2' }, summary: JSON.stringify({ status: 200, exchangeId: 'ex_2', wireSent: true }) })
-    assert.equal(verify(same, 'ex_2').tripped, true, 'interleaving one http_send on the rejected operation cannot defeat identical-reject detection')
+    const again = verify(same, 'ex_2')
+    assert.ok(!again.tripped && cooled(again), 'interleaving one http_send on the rejected operation cannot defeat identical-reject detection')
     const other = rt.economy('other_op')
     assert.equal(verify(other, 'ex_1').tripped, false)
     other.observe({ tool: 'http_send', args: { method: 'POST', path: '/api/items' }, summary: JSON.stringify({ status: 201, exchangeId: 'ex_3', wireSent: true }) })
-    assert.equal(verify(other, 'ex_1').tripped, false, 'evidence on a different operation opens a fresh epoch (repair)')
+    assert.ok(!cooled(verify(other, 'ex_1')), 'evidence on a different operation opens a fresh epoch (repair)')
     assert.equal(rt.economy('same_op'), same, 'economies are stable per branch until released')
     rt.releaseBranch('same_op')
     assert.notEqual(rt.economy('same_op'), same)
   })
 
-  it('a tripped prove_hypothesis reporting wireSent:true is never progress: the identical loop ends at the trip', async () => {
+  it('a cooled prove_hypothesis loop never halts the branch (C17): it runs to the finite turn cap with pivot hints', async () => {
     const requests: Option7TurnRequest[] = []
     const result = await runOption7V9Engine(baseDeps('run_c12_seam_wire_trip', {
       maxTurnsPerBranch: 20,
       oracleHandlers: { proveHypothesis: { run: async (spec: { readonly hypothesisClass: string }, ctx: { readonly planId: string }) => ({ planId: ctx.planId, hypothesisClass: spec.hypothesisClass, status: 'refuted', reasonCode: 'variant_denied', steps: [{ stepId: `${ctx.planId}:variant`, kind: 'variant', persona: 'bob', refs: [], exchangeId: 'w1' }], ledger: { planId: ctx.planId, handles: [], baselines: [], referencedWorldSeeds: [] } }) } } as unknown as Option7EngineDeps['oracleHandlers'],
       turnDriver: async req => { requests.push(req); return [act({ tool: 'prove_hypothesis', hypothesisClass: 'tenancy_read', attackerPersona: 'bob', victimPersona: 'alice', target: { origin: ORIGIN, method: 'GET', path: '/api/items/7' } })] },
     }))
-    assert.equal(requests.length, 2, 'reject #1, then #2 trips and ends the branch (was: all 20 turns)')
-    assert.equal(result.toolCounts.prove_hypothesis, 2, 'prove_hypothesis is counted as a verdict tool')
+    assert.equal(requests.length, 20, 'the VerdictGate never ends the branch; the finite per-branch turn cap does')
+    assert.equal(result.toolCounts.prove_hypothesis, 20, 'prove_hypothesis is counted as a verdict tool')
+    assert.equal(result.turnEconomics?.verdictGate.trips.length, 1, 'one cooldown record, never re-emitted')
     assert.equal(result.turnEconomics?.verdictGate.trips[0]?.reasonCode, 'variant_denied')
+    assert.equal(result.turnEconomics?.verdictGate.trips[0]?.haltCode, 'key_cooldown')
+    assert.ok(requests[2]!.messages.some(m => m.role === 'tool' && m.content.includes('"nextValidAction":"pivot_to_new_evidence"')))
   })
 })
 
@@ -311,11 +318,11 @@ describe('7: audit-corroborated coordinator / C12 / discovery seams', () => {
     const pretty = rt.economy('pretty')
     assert.equal(verify(pretty).tripped, false)
     pretty.observe({ tool: 'http_send', args: { method: 'POST', path: '/api/items' }, summary: JSON.stringify({ status: 201, exchangeId: 'ex_3', wireSent: true }, null, 2) })
-    assert.equal(verify(pretty).tripped, false, 'pretty-printed wire evidence on another operation opens a fresh epoch')
+    assert.ok(!cooled(verify(pretty)), 'pretty-printed wire evidence on another operation opens a fresh epoch')
     const prose = rt.economy('prose')
     assert.equal(verify(prose).tripped, false)
     prose.observe({ tool: 'http_send', args: { method: 'POST', path: '/api/items' }, summary: 'policy refused before send; a prior result said "wireSent":true' })
-    assert.equal(verify(prose).tripped, true, 'a prose summary quoting "wireSent":true is not wire evidence')
+    assert.ok(cooled(verify(prose)), 'a prose summary quoting "wireSent":true is not wire evidence')
 
     let reads = 0
     const read = (out: string) => () => { reads += 1; return out }

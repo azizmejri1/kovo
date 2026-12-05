@@ -19,7 +19,7 @@ import { resolveV9GlobalTurnBudget } from '../run-safety-budgets.ts'
 import { recordProfileFailure, recordProfileSuccess, type ResolvedModelProfile } from '../runtime/llm/model-settings.ts'
 import { BudgetExceededError, classifyProviderFailure, ProviderFailureError, providerPool } from '../runtime/llm/provider.ts'
 import type { Run, Store } from '../store.ts'
-import { createKvPrefixGuard, type KvPrefixTelemetry } from './branch-compaction.ts'
+import { createKvPrefixGuard, decodeAssistantTurn, type KvPrefixTelemetry } from './branch-compaction.ts'
 import { createCassettePlayer, createCassetteRecorder } from './cassette.ts'
 import type { ContextMessage } from './context-fork.ts'
 import { attachAssistantOutput } from './live-transcript-writer.ts'
@@ -49,7 +49,12 @@ export interface V9TurnDriverMetrics {
   terminationReason: 'completed' | 'budget_exhausted' | 'timed_out' | 'aborted'
   /** Immutable messages[0..1] KV-cache prefix telemetry (`kvPrefixHash`, `kvPrefixStable`, `kvPrefixMutations` must stay 0). */
   kvPrefix?: KvPrefixTelemetry
+  /** Live-trace counters (C17-E2 `swarm.turn.assistant_text_preserved`: sent turns whose history replayed Flash's own prose). */
+  traceCounters?: Record<string, number>
 }
+
+/** C17-E2 live-trace counter key. */
+export const ASSISTANT_TEXT_PRESERVED_COUNTER = 'swarm.turn.assistant_text_preserved'
 
 export interface V9TurnDriverDeps {
   readonly storage: Store
@@ -120,12 +125,6 @@ export function option7ActiveTools(toolNames: readonly string[], expand = true):
   return OPTION7_PI_TOOLS.filter(t => allowed.has(t.name))
 }
 
-function tryJson(raw?: string): unknown {
-  const t = raw?.trim()
-  if (!t || (t[0] !== '{' && t[0] !== '[')) return undefined
-  try { return JSON.parse(t) } catch { return undefined }
-}
-
 function clampTimeoutMs(raw: number, remainingMs: number): number {
   return Math.max(50, Math.floor(Math.min(Math.max(50, remainingMs), raw)))
 }
@@ -170,46 +169,67 @@ function normalizeCallIdForApi(rawId: string, api: string): string {
   return sep > 0 ? rawId.slice(0, sep) : rawId
 }
 
-/** Convert v9 context messages into pi-ai messages aligned to the active candidate's API/model. */
+/**
+ * Convert v9 context messages into pi-ai messages aligned to the active candidate's API/model. An assistant turn replays
+ * whole: Flash's prose AND every parallel tool call stay in ONE assistant message (grouped `{ text, toolCalls }` history,
+ * `encodeAssistantTurn`); legacy one-call `{ tool, arguments }` messages and plain prose still decode.
+ * `assistantTextPreserved` counts assistant messages whose prose was replayed.
+ */
 export function toV9PiMessages(
   messages: readonly ContextMessage[],
   model: { api: string; provider: string; id: string },
-): { systemPrompt: string; piMessages: Message[] } {
+): { systemPrompt: string; piMessages: Message[]; assistantTextPreserved: number } {
   const systemPrompt = messages.find(m => m.role === 'system')?.content ?? ''
   const piMessages: Message[] = []
   const callNames = new Map<string, string>()
   const now = Date.now()
+  let assistantTextPreserved = 0
   type ApiT = Extract<Message, { role: 'assistant' }>['api']
+  type AssistantPart = Extract<Message, { role: 'assistant' }>['content'][number]
   for (const msg of messages) {
     if (msg.role === 'system') continue
     if (msg.role === 'user') { piMessages.push({ role: 'user', content: msg.content, timestamp: now }); continue }
-    if (msg.role === 'assistant') {
-      const parsed = tryJson(msg.content) as { tool?: unknown; arguments?: unknown } | null
-      const callId = normalizeCallIdForApi(msg.name ?? `call_${piMessages.length + 1}`, model.api)
-      if (parsed && typeof parsed.tool === 'string') {
-        callNames.set(callId, parsed.tool)
-        const args = (parsed.arguments && typeof parsed.arguments === 'object' && !Array.isArray(parsed.arguments) ? parsed.arguments : {}) as JsonObject
-        piMessages.push({ role: 'assistant', content: [{ type: 'toolCall', id: callId, name: parsed.tool, arguments: args }], api: model.api as ApiT, provider: model.provider, model: model.id, usage: ZERO_USAGE, stopReason: 'toolUse', timestamp: now })
-      } else {
-        piMessages.push({ role: 'assistant', content: [{ type: 'text', text: msg.content }], api: model.api as ApiT, provider: model.provider, model: model.id, usage: ZERO_USAGE, stopReason: 'stop', timestamp: now })
-      }
+    const turn = decodeAssistantTurn(msg)
+    if (turn) {
+      const content: AssistantPart[] = turn.text ? [{ type: 'text', text: turn.text }] : []
+      turn.calls.forEach((call, i) => {
+        const fallbackId = `call_${piMessages.length + 1}${i > 0 ? `_${i}` : ''}` // unnamed legacy call: pairs with its tool result
+        const callId = normalizeCallIdForApi(call.id || fallbackId, model.api)
+        callNames.set(callId, call.tool)
+        content.push({ type: 'toolCall', id: callId, name: call.tool, arguments: call.arguments as JsonObject })
+      })
+      if (content.length === 0) continue
+      if (turn.text && turn.calls.length > 0) assistantTextPreserved += 1
+      const stopReason = turn.calls.length > 0 ? 'toolUse' : 'stop'
+      const api = model.api as ApiT
+      const { provider, id: modelId } = model
+      piMessages.push({ role: 'assistant', content, api, provider, model: modelId, usage: ZERO_USAGE, stopReason, timestamp: now })
       continue
     }
     const callId = normalizeCallIdForApi(msg.name ?? `call_${piMessages.length}`, model.api)
     piMessages.push({ role: 'toolResult', toolCallId: callId, toolName: callNames.get(callId) ?? 'http_send', content: [{ type: 'text', text: msg.content }], isError: false, timestamp: now })
   }
-  return { systemPrompt, piMessages }
+  return { systemPrompt, piMessages, assistantTextPreserved }
 }
 
-type AssistantContentPart = { type: string; name?: string; id?: string; arguments?: unknown; text?: string; thinking?: string; redacted?: boolean }
+type AssistantContentPart = {
+  type: string; name?: string; id?: string; arguments?: unknown; argumentsError?: string
+  text?: string; thinking?: string; redacted?: boolean
+}
 
-/** Map assistant content to investigator actions, carrying thinking + interleaved prose via `attachAssistantOutput`. */
+/**
+ * Map assistant content to investigator actions, carrying thinking + interleaved prose via `attachAssistantOutput`. A tool
+ * call whose streamed JSON arguments were truncated/malformed keeps its name and carries `argumentsError` (the provider's
+ * repair hint) instead of silently passing as `{}`, so executors can answer with a structured `TOOL_ARGS_MALFORMED` error.
+ */
 export function extractActionsFromContent(content: ReadonlyArray<AssistantContentPart>): InvestigatorAction[] {
   const actions: InvestigatorAction[] = [], textParts: string[] = [], thinkingParts: string[] = []
   for (const part of content) {
     if (part.type === 'toolCall' && typeof part.name === 'string') {
       const args = (part.arguments && typeof part.arguments === 'object' && !Array.isArray(part.arguments)) ? part.arguments as Record<string, unknown> : {}
-      actions.push({ ...args, tool: part.name, callId: part.id } as InvestigatorAction)
+      const rawError = typeof part.argumentsError === 'string' ? part.argumentsError.trim() : ''
+      const argumentsError = rawError ? rawError.slice(0, 400) : undefined
+      actions.push({ ...args, tool: part.name, callId: part.id, ...(argumentsError ? { argumentsError } : {}) } as InvestigatorAction)
     } else if (part.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
       textParts.push(part.text.trim())
     } else if (part.type === 'thinking' && part.redacted !== true && typeof part.thinking === 'string' && part.thinking.trim()) {
@@ -302,7 +322,11 @@ async function runCandidateAttempt(
         try { recordProfileFailure(id, err, hard, deps.storage) } catch { /* ignore */ }
       },
     }))
-    const { systemPrompt, piMessages } = toV9PiMessages(req.messages, model)
+    const { systemPrompt, piMessages, assistantTextPreserved } = toV9PiMessages(req.messages, model)
+    if (assistantTextPreserved > 0) {
+      const counters = deps.metrics.traceCounters ??= {}
+      counters[ASSISTANT_TEXT_PRESERVED_COUNTER] = (counters[ASSISTANT_TEXT_PRESERVED_COUNTER] ?? 0) + 1
+    }
     const activeTools = option7ActiveTools(req.toolNames, req.expand !== false)
     const stream = models.stream(model, { systemPrompt, messages: piMessages, ...(activeTools.length > 0 ? { tools: activeTools } : {}) }, { sessionId: sessionKey, signal: attemptSignal })
     for await (const ev of stream) {

@@ -13,7 +13,7 @@
  *     the structured `ToolOutcome` verdict of a JSON tool summary (never substring sniffing).
  */
 import type { Tool } from '@earendil-works/pi-ai'
-import { arr, map, num, obj, opt, str, unknown, type Static } from '@earendil-works/pi-schema'
+import { arr, bool, map, num, obj, opt, str, unknown, type Static } from '@earendil-works/pi-schema'
 import type { NonProbeArm } from '../option7-coordinator.ts'
 import { PROVE_HYPOTHESIS_PI_TOOL } from '../option7-prove-hypothesis.ts'
 
@@ -256,7 +256,9 @@ export const SUBMIT_SPECIALIST_LEADS_TOOL = {
 export const READ_SOURCE_TOOL = {
   name: 'read_source' as const,
   description:
-    'Read up to 120 numbered lines of a white-box repository source file (repoDir-jailed) by default; maxLines widens the window up to 250 lines (12 KB); a startLine-only read extends to the end of the enclosing block. A directory path returns a cursor-paged sibling-file ' +
+    'Read a white-box repository source file (repoDir-jailed) whole: up to 800 numbered lines / 48 KB per call (maxLines narrows ' +
+    'the window; past that, page with startLine = the returned nextStartLine); a startLine-only read extends to the end of the ' +
+    'enclosing block. A directory path returns a cursor-paged sibling-file ' +
     'listing (offset / cursor from nextCursor, pageSize; default 120 per page).',
   parameters: obj({
     path: str(),
@@ -271,10 +273,14 @@ export const READ_SOURCE_TOOL = {
 export const GREP_SOURCE_TOOL = {
   name: 'grep_source' as const,
   description:
-    'Literal case-insensitive substring search across white-box repository source files, cursor-paged: default 25 hits per page, pageSize up to 60 (maxMatches is a legacy alias); every hit stays reachable by passing the previous nextCursor as cursor (or offset). Returns { ' +
+    'Case-insensitive search across white-box repository source files: literal substring by default, or regex: true for a ' +
+    'linear-time pattern (., [classes], \\d \\w \\s, ^ $, (groups), |, * + ? {m,n}; no backreferences / lookaround). ' +
+    'Cursor-paged: default 25 hits per page, pageSize up to 60 (maxMatches is a legacy alias); every hit stays reachable by ' +
+    'passing the previous nextCursor as cursor (or offset). Returns { ' +
     'matches, nextCursor, hasMore, totalMatches }.',
   parameters: obj({
     query: str(),
+    regex: opt(bool()),
     pathPrefix: opt(str()),
     maxMatches: opt(num()),
     offset: opt(num()),

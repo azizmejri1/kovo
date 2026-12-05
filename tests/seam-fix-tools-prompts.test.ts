@@ -147,7 +147,8 @@ test('5. read_source / grep_source schemas expose the source-tools paging + wind
   const props = (name: string): string[] => Object.keys((OPTION7_PI_TOOLS.find(t => t.name === name)!.parameters as unknown as { properties: Record<string, unknown> }).properties)
   for (const k of ['maxLines', 'offset', 'cursor', 'pageSize']) assert.ok(props('read_source').includes(k), `read_source.${k}`)
   for (const k of ['offset', 'cursor', 'pageSize', 'maxMatches']) assert.ok(props('grep_source').includes(k), `grep_source.${k}`)
-  assert.ok(OPTION7_PI_TOOLS.find(t => t.name === 'read_source')!.description.includes('250'))
+  assert.ok(OPTION7_PI_TOOLS.find(t => t.name === 'read_source')!.description.includes('800'))
+  assert.ok(props('grep_source').includes('regex'), 'grep_source.regex (C17 linear-time regex mode)')
   assert.ok(OPTION7_PI_TOOLS.find(t => t.name === 'grep_source')!.description.includes('nextCursor'))
 })
 
@@ -158,7 +159,7 @@ test('6. prompt routes authz to prove_hypothesis (no authz verify_chain recipe),
   assert.ok(on.includes('prove_hypothesis({') && on.includes('revoked-token access'))
   assert.ok(on.includes(VERDICT_GATE_PROMPT_RULE))
   assert.ok(!on.includes('principalId to http_send / race_burst / verify_chain'))
-  for (const action of ['repair_then_retry', 'advance_frontier', 'await_world_ready']) assert.ok(VERDICT_GATE_PROMPT_RULE.includes(action))
+  for (const action of ['repair_then_retry', 'pivot_to_new_evidence', 'await_world_ready']) assert.ok(VERDICT_GATE_PROMPT_RULE.includes(action))
 
   const events: Array<{ kind: string; detail: Readonly<Record<string, string | number | boolean>> }> = []
   const onEvent = (kind: string, _m: string, detail: Readonly<Record<string, string | number | boolean>>): void => { events.push({ kind, detail }) }
