@@ -28,6 +28,8 @@ import { runSwarm, type SwarmTranscriptSink } from '../src/server/engine/swarm-c
 import { createV9TurnDriver } from '../src/server/engine/live-turn-driver.ts'
 import { terminatedTurn, turnTerminationOf } from '../src/server/engine/option7-coordinator.ts'
 import {
+  renderModuleFocusLeads,
+  swarmModuleSignals,
   WorkingSetMemo,
   type SwarmWorkerTurnDriver,
   type SwarmWorkerTurnRequest,
@@ -148,6 +150,92 @@ describe('SwarmBlackboard', () => {
       units.map(u => `${u.origin}|${u.module}`),
       [`${A}|x`, `${B}|z`, `${T}|/`, `${A}|y`],
     )
+  })
+
+  it('collapses multiplexed GraphQL / Server Action / tRPC ops into compact family modules', () => {
+    assert.equal(routeModuleOf('/graphql#gql:mutation:createOnePerson'), 'graphql/mutations')
+    assert.equal(routeModuleOf('/metadata#gql:query:objects'), 'metadata/queries')
+    assert.equal(routeModuleOf('/api/graphql?x=1#gql:subscription:s'), 'api/graphql/subscriptions')
+    assert.equal(routeModuleOf('/dashboard/settings#next-action:abc'), 'dashboard/actions')
+    assert.equal(routeModuleOf('/api/trpc/document.delete'), 'api/trpc/document')
+    assert.equal(routeModuleOf('/api/trpc#trpc:document.get'), 'api/trpc/document')
+    assert.equal(routeModuleOf('trpc:team.invite'), 'trpc/team')
+    assert.equal(routeModuleOf('graphql:Mutation.updateUser'), 'mutations')
+    assert.equal(routeModuleOf('POST /api/members/{id}/promote'), 'api/members')
+    assert.equal(routeModuleOf('https://a.test/orders/{id}'), 'orders')
+    const routes: GridRoute[] = []
+    for (let i = 0; i < 300; i += 1) {
+      routes.push(route(A, 'POST', `/graphql#gql:mutation:op${i}`))
+      routes.push(route(A, 'POST', `/graphql#gql:query:q${i}`))
+    }
+    for (let i = 0; i < 150; i += 1) {
+      routes.push(route(A, 'POST', `/metadata#gql:mutation:m${i}`))
+      routes.push(route(A, 'POST', `/metadata#gql:query:mq${i}`))
+    }
+    const units = planSwarmWorkUnits([A], routes)
+    assert.ok(units.length <= 8, `expected <= 8 units, got ${units.length}`)
+    assert.deepEqual(units.map(u => u.module).sort(), [
+      'graphql/mutations',
+      'graphql/queries',
+      'metadata/mutations',
+      'metadata/queries',
+    ])
+  })
+
+  it('ranks policy-lead and mutation modules ahead of plain GET surface, keeping first-wave origin coverage', () => {
+    const routes = [
+      route(A, 'GET', '/static/a'),
+      route(A, 'GET', '/reports/{id}'),
+      route(A, 'POST', '/orders'),
+      route(A, 'GET', '/members'),
+      route(A, 'POST', '/graphql#gql:mutation:deleteOrg'),
+      route(A, 'GET', '/graphql#gql:query:org'),
+      route(B, 'GET', '/b-static'),
+    ]
+    const units = planSwarmWorkUnits([A, B], routes, [
+      { pathTemplate: 'POST /members/{id}/promote', tier: 0, label: 'role-guard lead' },
+    ])
+    assert.deepEqual(
+      units.map(u => `${u.origin}|${u.module}`),
+      [
+        `${A}|members`,
+        `${B}|b-static`,
+        `${A}|graphql/mutations`,
+        `${A}|orders`,
+        `${A}|static`,
+        `${A}|reports`,
+        `${A}|graphql/queries`,
+      ],
+    )
+  })
+
+  it('derives swarm priority signals and hunter focus leads from the knowledge index', () => {
+    const index = buildAppKnowledgeIndex({
+      routes: [
+        route(A, 'GET', '/static/a'),
+        route(A, 'POST', '/graphql#gql:mutation:deleteOrg'),
+        route(A, 'POST', '/api/trpc/team.delete'),
+      ],
+      serverActions: [
+        { origin: A, actionId: 'abc123', exportName: 'saveOrder', pageRoute: '/orders' },
+      ],
+    })
+    const units = planSwarmWorkUnits(
+      [A],
+      index.entries
+        .filter(e => e.kind === 'live_route')
+        .map(e => route(A, e.method!, e.pathTemplate!)),
+      swarmModuleSignals(index),
+    )
+    assert.equal(units.at(-1)?.module, 'static')
+    const focus = renderModuleFocusLeads(index, { origin: A, module: 'graphql/mutations' })
+    assert.match(focus, /GraphQL mutation deleteOrg/)
+    assert.doesNotMatch(focus, /tRPC/)
+    assert.match(
+      renderModuleFocusLeads(index, { origin: A, module: 'api/trpc/team' }),
+      /tRPC mutation team\.delete/,
+    )
+    assert.equal(renderModuleFocusLeads(index, { origin: A, module: 'static' }), '')
   })
 })
 

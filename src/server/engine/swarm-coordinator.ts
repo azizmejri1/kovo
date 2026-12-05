@@ -35,6 +35,7 @@ import {
 } from './swarm-blackboard.ts'
 import {
   runSwarmWorkerLoop,
+  swarmModuleSignals,
   type SwarmSpawnRequest,
   type SwarmSpawnResult,
   type SwarmToolExecutor,
@@ -176,7 +177,8 @@ export class SwarmCoordinator {
       opts.hunterPoolMax ?? DEFAULT_SWARM_HUNTER_MAX_CONCURRENCY,
     )
     this.maxTotalTurns = Math.max(1, opts.maxTotalTurns ?? V9_GLOBAL_TURN_BUDGET_DEFAULTS.minTurns)
-    this.units = planSwarmWorkUnits(opts.origins, opts.routes)
+    // High-signal modules (white-box role-guard leads, Server Actions, tRPC / GraphQL mutations) rank into wave 0.
+    this.units = planSwarmWorkUnits(opts.origins, opts.routes, swarmModuleSignals(opts.knowledge))
     if (opts.signal?.aborted) this.abort.abort()
     opts.signal?.addEventListener('abort', () => this.abort.abort(), { once: true })
     this.host = {

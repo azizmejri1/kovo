@@ -109,17 +109,90 @@ export interface SwarmBlackboardSnapshot {
   readonly truncated: Readonly<Partial<Record<SwarmTruncationKind, number>>>
 }
 
-/** First static path segment (`/api/v1/orders/{id}` -> `api/v1/orders`), the swarm's work-claim module. */
-export function routeModuleOf(pathTemplate: string): string {
-  const segs = pathTemplate.split('?')[0].split('/').filter(Boolean)
+/** Logical family of a multiplexed protocol operation (`gql:mutation:x` -> `mutations`, `next-action:id` -> `actions`). */
+const GQL_OP_FAMILY: Readonly<Record<string, string>> = {
+  mutation: 'mutations',
+  query: 'queries',
+  subscription: 'subscriptions',
+}
+const TRPC_SEGMENT = 'trpc'
+
+interface RouteShape {
+  readonly module: string
+  /** Operation family of a multiplexed protocol op (`mutations`, `queries`, `actions`, `trpc`, …), else `undefined`. */
+  readonly family?: string
+}
+
+const isParamSegment = (seg: string): boolean =>
+  seg.startsWith('{') || seg.startsWith(':') || seg.startsWith('[') || /^\d+$/.test(seg)
+
+/** Static path prefix module; a tRPC mount keeps its router (`/api/trpc/doc.get` -> `api/trpc/doc`). */
+function pathModuleOf(path: string): string {
+  const segs = path.split('/').filter(Boolean)
   const out: string[] = []
-  for (const seg of segs) {
-    if (seg.startsWith('{') || seg.startsWith(':') || seg.startsWith('[') || /^\d+$/.test(seg))
-      break
+  for (let i = 0; i < segs.length; i += 1) {
+    const seg = segs[i]!
+    if (isParamSegment(seg)) break
     out.push(seg.toLowerCase())
+    if (seg.toLowerCase() === TRPC_SEGMENT) {
+      const router = segs[i + 1]?.split('.')[0]?.split(',')[0]
+      if (router && !isParamSegment(router)) out.push(router.toLowerCase())
+      break
+    }
     if (!isPrefixSegment(seg.toLowerCase()) || out.length >= 3) break
   }
   return out.length > 0 ? out.join('/') : '/'
+}
+
+/**
+ * Structural route shape. Multiplexed protocol suffixes (`#gql:…`, `#next-action:…`, `#trpc:…`) and static
+ * `<scheme>:<op>` forms (`trpc:doc.get`, `action:save`, `graphql:Mutation.f`) collapse into one compact family
+ * module per mount (`graphql/mutations`, `metadata/queries`, `dashboard/actions`, `trpc/doc`) instead of one
+ * single-op fragment per operation. A leading `METHOD ` (policy route hints) and an absolute URL origin are dropped.
+ */
+function routeShapeOf(pathTemplate: string): RouteShape {
+  let t = pathTemplate.trim()
+  const sp = t.indexOf(' ')
+  if (sp > 0 && !t.startsWith('/')) t = t.slice(sp + 1).trim()
+  const scheme = t.indexOf('://')
+  if (scheme > 0) {
+    const slash = t.indexOf('/', scheme + 3)
+    t = slash >= 0 ? t.slice(slash) : '/'
+  }
+  const hash = t.indexOf('#')
+  let path = (hash >= 0 ? t.slice(0, hash) : t).split('?')[0] ?? ''
+  let op = hash >= 0 ? t.slice(hash + 1) : ''
+  if (!path.startsWith('/') && path.indexOf(':') > 0) {
+    op = path
+    path = '/'
+  }
+  const base = pathModuleOf(path)
+  const colon = op.indexOf(':')
+  if (colon <= 0)
+    return base.split('/').includes(TRPC_SEGMENT)
+      ? { module: base, family: TRPC_SEGMENT }
+      : { module: base }
+  const protocol = op.slice(0, colon).toLowerCase()
+  const rest = op.slice(colon + 1)
+  const join = (...parts: string[]): string => [...(base === '/' ? [] : [base]), ...parts].join('/')
+  if (protocol === TRPC_SEGMENT) {
+    const router = (rest.split('.')[0] ?? '').toLowerCase()
+    const mount = base.split('/').includes(TRPC_SEGMENT) ? [] : [TRPC_SEGMENT]
+    const parts = [...mount, ...(router && !base.endsWith(`/${router}`) ? [router] : [])]
+    return { module: parts.length > 0 ? join(...parts) : base, family: TRPC_SEGMENT }
+  }
+  let family = protocol
+  if (protocol === 'gql' || protocol === 'graphql') {
+    family = GQL_OP_FAMILY[(rest.split(/[:.]/)[0] ?? '').toLowerCase()] ?? 'operations'
+  } else if (protocol === 'next-action' || protocol === 'action') {
+    family = 'actions'
+  }
+  return { module: join(family), family }
+}
+
+/** Work-claim module: static path prefix (`/api/v1/orders/{id}` -> `api/v1/orders`), protocol ops grouped by family. */
+export function routeModuleOf(pathTemplate: string): string {
+  return routeShapeOf(pathTemplate).module
 }
 
 const isVersionLike = (seg: string): boolean => /^v\d+$/.test(seg)
@@ -141,28 +214,135 @@ export interface SwarmWorkUnit {
   readonly claimKey: string
 }
 
-/** One unit per (origin, module), interleaved round-robin across origins (route-less origins get `/`). */
+/**
+ * Structural priority tier of a work unit (lower runs first):
+ *   0 `policy_lead`        — a white-box role-guard lead / guard asymmetry / host role premise binds into the module;
+ *   1 `protocol_mutation`  — Server Actions, tRPC mutations, GraphQL mutations;
+ *   2 `mutation`           — mutating REST routes;
+ *   3 `read`               — GET-only / static surface.
+ */
+export type SwarmUnitTier = 0 | 1 | 2 | 3
+export const SWARM_UNIT_TIER = Object.freeze({
+  policy_lead: 0,
+  protocol_mutation: 1,
+  mutation: 2,
+  read: 3,
+} as const satisfies Record<string, SwarmUnitTier>)
+
+/** Host-known priority signal for a module (derived from the AppKnowledgeIndex; never a model claim). */
+export interface SwarmModuleSignal {
+  /** Absent = applies to the module on every origin that has it. */
+  readonly origin?: string
+  /** Route template, `METHOD /path` route hint, or protocol op template (`/graphql#gql:mutation:x`). */
+  readonly pathTemplate: string
+  readonly tier: SwarmUnitTier
+  /** Compact host-known label (hunter focus kickoff); never a raw body. */
+  readonly label: string
+}
+
+export interface SwarmPlanRoute {
+  readonly origin: string
+  readonly pathTemplate: string
+  readonly method?: string
+  readonly isMutation?: boolean
+}
+
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE', 'MUTATION'])
+
+function routeTier(r: SwarmPlanRoute, family: string | undefined): SwarmUnitTier {
+  const mutating = r.isMutation === true || MUTATING_METHODS.has((r.method ?? '').toUpperCase())
+  if (family === 'mutations' || family === 'actions' || (family === TRPC_SEGMENT && mutating))
+    return SWARM_UNIT_TIER.protocol_mutation
+  return mutating ? SWARM_UNIT_TIER.mutation : SWARM_UNIT_TIER.read
+}
+
+interface PlannedModule {
+  readonly module: string
+  readonly order: number
+  tier: SwarmUnitTier
+  /** Routes + signals at a tier better than `read` (tie-break: denser high-signal modules first). */
+  weight: number
+}
+
+/** Module a signal binds to on one origin: exact module, else its nearest planned ancestor (`graphql` for `graphql/mutations`). */
+function signalTarget(
+  mods: ReadonlyMap<string, PlannedModule>,
+  module: string,
+): PlannedModule | undefined {
+  const exact = mods.get(module)
+  if (exact) return exact
+  const segs = module.split('/')
+  for (let n = segs.length - 1; n > 0; n -= 1) {
+    const hit = mods.get(segs.slice(0, n).join('/'))
+    if (hit) return hit
+  }
+  return undefined
+}
+
+/**
+ * One unit per (origin, module), priority-ranked: the first round takes every origin's best module (so the first
+ * wave still reaches every in-scope origin, interleaved by tier then origin order); the rest follow by tier, then
+ * per-origin rank, then origin order — so policy-lead / protocol-mutation modules run before plain GET surface.
+ * Route-less origins get `/`. Signals only re-rank modules that exist; they never mint work for unknown modules.
+ */
 export function planSwarmWorkUnits(
   origins: readonly string[],
-  routes: ReadonlyArray<{ readonly origin: string; readonly pathTemplate: string }>,
+  routes: ReadonlyArray<SwarmPlanRoute>,
+  signals: ReadonlyArray<SwarmModuleSignal> = [],
 ): SwarmWorkUnit[] {
-  const perOrigin = new Map<string, string[]>(origins.map(o => [o, []]))
+  const perOrigin = new Map<string, Map<string, PlannedModule>>(origins.map(o => [o, new Map()]))
   for (const r of routes) {
     const mods = perOrigin.get(r.origin)
-    const mod = routeModuleOf(r.pathTemplate)
-    if (mods && !mods.includes(mod)) mods.push(mod)
+    if (!mods) continue
+    const shape = routeShapeOf(r.pathTemplate)
+    const tier = routeTier(r, shape.family)
+    const m = mods.get(shape.module)
+    if (!m) {
+      mods.set(shape.module, {
+        module: shape.module,
+        order: mods.size,
+        tier,
+        weight: tier < SWARM_UNIT_TIER.read ? 1 : 0,
+      })
+      continue
+    }
+    m.tier = Math.min(m.tier, tier) as SwarmUnitTier
+    if (tier < SWARM_UNIT_TIER.read) m.weight += 1
   }
-  const lists = [...perOrigin.entries()].map(
-    ([o, mods]) => [o, mods.length ? mods : ['/']] as const,
-  )
-  const units: SwarmWorkUnit[] = []
-  for (let i = 0; lists.some(([, mods]) => i < mods.length); i += 1) {
-    for (const [origin, mods] of lists) {
-      if (i < mods.length)
-        units.push({ origin, module: mods[i], claimKey: swarmClaimKey(origin, mods[i]) })
+  for (const s of signals) {
+    const module = routeModuleOf(s.pathTemplate)
+    for (const [origin, mods] of perOrigin) {
+      if (s.origin !== undefined && s.origin !== origin) continue
+      const m = signalTarget(mods, module)
+      if (!m) continue
+      m.tier = Math.min(m.tier, s.tier) as SwarmUnitTier
+      m.weight += 1
     }
   }
-  return units
+  const ranked = [...perOrigin.entries()].map(([origin, mods]) => {
+    const list = [...mods.values()].sort(
+      (a, b) => a.tier - b.tier || b.weight - a.weight || a.order - b.order,
+    )
+    return {
+      origin,
+      list:
+        list.length > 0 ? list : [{ module: '/', order: 0, tier: SWARM_UNIT_TIER.read, weight: 0 }],
+    }
+  })
+  const cells = ranked.flatMap(({ origin, list }, originIdx) =>
+    list.map((m, round) => ({ origin, module: m.module, tier: m.tier, round, originIdx })),
+  )
+  const firstRound = cells
+    .filter(c => c.round === 0)
+    .sort((a, b) => a.tier - b.tier || a.originIdx - b.originIdx)
+  const rest = cells
+    .filter(c => c.round > 0)
+    .sort((a, b) => a.tier - b.tier || a.round - b.round || a.originIdx - b.originIdx)
+  return [...firstRound, ...rest].map(c => ({
+    origin: c.origin,
+    module: c.module,
+    claimKey: swarmClaimKey(c.origin, c.module),
+  }))
 }
 
 export class SwarmBlackboard {

@@ -31,13 +31,18 @@ import {
   type Option7TurnRecord,
 } from './live-transcript-writer.ts'
 import {
+  graphqlOpTemplate,
   queryAppKnowledgeIndex,
   renderKnowledgeMatches,
   type AppKnowledgeIndex,
   type AppKnowledgeKind,
 } from './app-knowledge-index.ts'
 import {
+  routeModuleOf,
+  SWARM_UNIT_TIER,
   swarmErrorText,
+  type SwarmModuleSignal,
+  type SwarmWorkUnit,
   type SwarmBlackboard,
   type SwarmConfirmedFinding,
   type SwarmObservation,
@@ -256,6 +261,7 @@ function renderSystemPrompt(host: SwarmWorkerHost): string {
     repoBashPromptRule(),
     ...toolPromptRules(),
     'Swarm tools: spawn_worker {role,brief,origin,module} (async non-blocking), claim_work {origin,module}, record_recipe {entity,origin,method,pathTemplate,producedIdField}, complete {reason}.',
+    'Never complete() with an unverified anomaly: every observed cross-tenant read/write, missing role check, mass-assigned field, or cross-origin state change goes to verify_finding first (exchangeIds or scriptRunId).',
     VERIFY_FINDING_PROMPT_RULE,
     host.environmentContext ?? '',
     host.knowledge.architectureMap,
@@ -272,12 +278,30 @@ function renderSystemPrompt(host: SwarmWorkerHost): string {
  */
 function renderWorkerKickoff(spec: SwarmWorkerSpec, knowledge: AppKnowledgeIndex): ContextMessage {
   const focus = spec.focus ? `Focus: ${spec.focus.module} on ${spec.focus.origin}.` : ''
+  const leads = spec.focus ? renderModuleFocusLeads(knowledge, spec.focus) : ''
   const header = `--- Worker ${spec.workerId} (${spec.role}) ---`
   return {
     role: 'user',
-    content: [knowledge.turnOneBriefing, header, focus, spec.brief].filter(Boolean).join('\n'),
+    content: [
+      knowledge.turnOneBriefing,
+      header,
+      focus,
+      leads,
+      spec.focus ? FOCUS_VERIFY_BEFORE_COMPLETE_RULE : '',
+      spec.brief,
+    ]
+      .filter(Boolean)
+      .join('\n'),
   }
 }
+
+/** Focused hunters verify every observed anomaly in their module before giving the unit back. */
+const FOCUS_VERIFY_BEFORE_COMPLETE_RULE =
+  'Work this module before complete(): exercise its mutations and by-id reads across personas. Whenever you observe a ' +
+  'cross-tenant read/write, a missing role check, a mass-assigned field, or a cross-origin state change, call ' +
+  'verify_finding IMMEDIATELY citing the exact recorded exchangeIds (victim setup first, attacker probe last), or ' +
+  'record victim setup + attacker probe + readback in ONE run_sandbox_script and pass its scriptRunId. Call ' +
+  'complete() only after every such observation has a verify_finding verdict.'
 
 interface LoopState {
   spawned: number
@@ -510,4 +534,91 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
     if (idle >= stallLimit) return summary('stalled')
   }
   return summary('max_turns')
+}
+
+/**
+ * Host-known swarm priority signals (C17 work-unit ranking): white-box role premises + guard asymmetries (tier 0),
+ * policy-bound Server Actions (tier 0), other Server Actions / tRPC mutations / GraphQL mutations (tier 1). Purely
+ * structural over the frozen index; deterministic order. Signals re-rank existing modules only (never mint work).
+ */
+export function swarmModuleSignals(index: AppKnowledgeIndex): SwarmModuleSignal[] {
+  const { policy_lead: lead, protocol_mutation: proto } = SWARM_UNIT_TIER
+  const out: SwarmModuleSignal[] = []
+  for (const p of index.surface.rolePremises) {
+    out.push({
+      pathTemplate: p.operationKey,
+      tier: lead,
+      label: `${p.hostVerified ? 'host-verified role premise' : 'role-guard lead'} ${p.operationKey} requires ${p.requiredRoles.join('|')}`,
+    })
+  }
+  for (const e of index.entries) {
+    if (e.kind !== 'guard_asymmetry' || !e.pathTemplate) continue
+    out.push({ pathTemplate: e.pathTemplate, tier: lead, label: `guard asymmetry ${e.summary}` })
+  }
+  for (const a of index.surface.serverActions) {
+    if (!a.page) continue
+    out.push({
+      origin: a.origin,
+      pathTemplate: `${a.page}#next-action:${a.actionId}`,
+      tier: a.policyBound ? lead : proto,
+      label: `server action ${a.exportName ?? a.actionId} on POST ${a.page} (Next-Action: ${a.actionId})${a.policyBound ? ' [role-guard lead]' : ''}`,
+    })
+  }
+  for (const t of index.surface.trpcProcedures) {
+    if (t.kind !== 'mutation') continue
+    out.push({
+      origin: t.origin,
+      pathTemplate: t.path,
+      tier: proto,
+      label: `tRPC mutation ${t.procedure} -> ${t.method} ${t.path}`,
+    })
+  }
+  for (const op of index.surface.graphqlOperations) {
+    if (op.type !== 'Mutation') continue
+    out.push({
+      pathTemplate: graphqlOpTemplate(op),
+      tier: proto,
+      label: `GraphQL mutation ${op.field} @ POST ${op.mount}`,
+    })
+  }
+  return out
+}
+
+/** Hunter focus kickoff: the module's high-signal leads (rest stays in `repo_search`). */
+const MAX_FOCUS_LEADS = 24 // kovo-cap: render:hunter-focus-leads
+
+/** True when `signalModule` binds to `focusModule` (same module or one is a family/ancestor of the other). */
+const moduleBinds = (signalModule: string, focusModule: string): boolean =>
+  signalModule === focusModule ||
+  signalModule.startsWith(`${focusModule}/`) ||
+  focusModule.startsWith(`${signalModule}/`)
+
+/**
+ * Deterministic, bounded focus block for a hunter's kickoff: the policy leads / Server Actions / tRPC / GraphQL
+ * mutations whose module binds to the hunter's work unit, policy leads first. Empty string when none bind.
+ */
+export function renderModuleFocusLeads(
+  index: AppKnowledgeIndex,
+  focus: Pick<SwarmWorkUnit, 'origin' | 'module'>,
+  signals: readonly SwarmModuleSignal[] = swarmModuleSignals(index),
+): string {
+  const rows = signals
+    .filter(
+      s =>
+        (s.origin === undefined || s.origin === focus.origin) &&
+        moduleBinds(routeModuleOf(s.pathTemplate), focus.module),
+    )
+    .sort((a, b) => a.tier - b.tier || (a.label < b.label ? -1 : a.label > b.label ? 1 : 0))
+  const labels = [...new Set(rows.map(s => s.label))]
+  if (labels.length === 0) return ''
+  const shown = labels.slice(0, MAX_FOCUS_LEADS).map(l => `- ${l}`)
+  const more =
+    labels.length > MAX_FOCUS_LEADS
+      ? [`- …+${labels.length - MAX_FOCUS_LEADS} more (repo_search)`]
+      : []
+  return [
+    `High-signal leads in ${focus.module} (host-known hypotheses; verify live):`,
+    ...shown,
+    ...more,
+  ].join('\n')
 }

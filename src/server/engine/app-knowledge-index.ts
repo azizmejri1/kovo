@@ -24,6 +24,7 @@ import {
 import type { CodeGraphStats, RouteHandlerBinding } from '../discovery/graph/code-graph-port.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
 import { resolveGraphqlSurface, type GraphqlOperationAtMount } from './matrix-sweep-graphql-ops.ts'
+import { enrichMatrixSweepRoutes } from './matrix-sweep-confirm.ts'
 import { isTrpcPath } from './matrix-sweep-protocol-slots.ts'
 import {
   resolveStaticTenantHeaderSurface,
@@ -130,7 +131,8 @@ export function knowledgeTokens(...parts: readonly (string | undefined)[]): stri
   return [...out]
 }
 
-type Draft = Omit<AppKnowledgeEntry, 'tokens' | 'module'>
+/** `module` overrides the path-derived module when the entry's op template differs from its display path. */
+type Draft = Omit<AppKnowledgeEntry, 'tokens' | 'module'> & { readonly module?: string }
 const at = (file: string, line: number, symbol?: string) => ({ file, line, symbol })
 
 function collectDrafts(input: AppKnowledgeIndexInput, surface: ProtocolSurface): Draft[] {
@@ -206,6 +208,7 @@ function collectDrafts(input: AppKnowledgeIndexInput, surface: ProtocolSurface):
       kind: 'sdl_operation',
       method: 'POST',
       pathTemplate: op.mount,
+      module: routeModuleOf(graphqlOpTemplate(op)),
       ...at(src?.file ?? op.mount, src?.line ?? 0, op.field),
       summary: `GraphQL ${op.type}.${op.field} @ ${op.mount}`,
     })
@@ -227,6 +230,7 @@ function collectDrafts(input: AppKnowledgeIndexInput, surface: ProtocolSurface):
       kind: 'server_action',
       origin: a.origin,
       pathTemplate: page,
+      ...(page ? { module: routeModuleOf(`${page}#next-action:${a.actionId}`) } : {}),
       symbol: a.exportName,
       summary: `server action ${a.exportName ?? a.actionId.slice(0, 12) /* kovo-cap: render:action-id-excerpt */}${page ? ` on ${page}` : ''}`,
     })
@@ -257,6 +261,7 @@ export function buildAppKnowledgeIndex(input: AppKnowledgeIndexInput): AppKnowle
     ...(input.observedTenantHeaders ? { observedTenantHeaders: input.observedTenantHeaders } : {}),
     ...(input.hostRolePremises ? { hostRolePremises: input.hostRolePremises } : {}),
     repoDir: input.authXRay?.repoDir ?? null,
+    ...(input.authXRay ? { authXRay: input.authXRay } : {}),
   })
   const drafts = collectDrafts(input, surface)
   const seen = new Set<string>()
@@ -264,7 +269,7 @@ export function buildAppKnowledgeIndex(input: AppKnowledgeIndexInput): AppKnowle
   for (const d of drafts) {
     if (seen.has(d.id)) continue
     seen.add(d.id)
-    const module = d.pathTemplate ? routeModuleOf(d.pathTemplate) : undefined
+    const module = d.module ?? (d.pathTemplate ? routeModuleOf(d.pathTemplate) : undefined)
     const tokens = knowledgeTokens(d.pathTemplate, d.symbol, d.file, d.summary)
     entries.push(
       Object.freeze({ ...d, ...(module ? { module } : {}), tokens: Object.freeze(tokens) }),
@@ -441,6 +446,8 @@ export interface ProtocolSurfaceInput {
   readonly observedTenantHeaders?: readonly string[]
   readonly hostRolePremises?: readonly IntraTenantRolePremise[]
   readonly repoDir?: string | null
+  /** Precomputed AuthXRay report for `repoDir` (skips a re-scan in the shared route enrichment). */
+  readonly authXRay?: AuthXRayReport | null
 }
 
 export type BriefingSection =
@@ -460,19 +467,36 @@ export interface TurnOneBriefingStats {
 }
 
 const TRPC_PROCEDURE_RE = /\/trpc\/([^?#]+)/
+const TRPC_SCHEME = 'trpc:'
+const TRPC_SUFFIX = '#trpc:'
+const TRPC_MOUNT_PARAM_START = new Set(['{', '[', ':', '$', '*'])
 const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
-const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE', 'MUTATION'])
+
+/**
+ * Procedure list of every canonical tRPC route form the extractors emit: `/api/trpc/<proc>` / `/trpc/<proc>` (live +
+ * enriched static), `trpc:<proc>` (static route matrix), and `<mount>#trpc:<proc>` (Operation IR suffix).
+ */
+function trpcProceduresOfRoute(pathTemplate: string): string | undefined {
+  const t = pathTemplate.trim()
+  if (t.startsWith(TRPC_SCHEME)) return t.slice(TRPC_SCHEME.length).split(/[?#]/)[0]
+  const suffix = t.indexOf(TRPC_SUFFIX)
+  if (suffix >= 0) return t.slice(suffix + TRPC_SUFFIX.length).split(/[?#]/)[0]
+  return isTrpcPath(t) ? TRPC_PROCEDURE_RE.exec(t)?.[1] : undefined
+}
 
 function surfaceTrpcProcedures(routes: readonly GridRoute[]): BriefingTrpcProcedure[] {
   const out = new Map<string, BriefingTrpcProcedure>()
   for (const r of routes) {
-    if (r.isAuthInfra || !isTrpcPath(r.pathTemplate)) continue
-    const raw = TRPC_PROCEDURE_RE.exec(r.pathTemplate)?.[1]
+    if (r.isAuthInfra) continue
+    const raw = trpcProceduresOfRoute(r.pathTemplate)
+    if (raw === undefined) continue
     const method = r.method.toUpperCase()
     const kind = r.isMutation || MUTATING_METHODS.has(method) ? 'mutation' : 'query'
     for (const procedure of (raw ?? '').split(',').map(p => p.trim())) {
       const key = `${r.origin}|${kind}|${procedure}`
-      if (!procedure || out.has(key)) continue
+      // A catch-all mount (`/api/trpc/{trpc}`, `[trpc]`, `:path`, `$trpc`) is a handler, never a procedure.
+      if (!procedure || TRPC_MOUNT_PARAM_START.has(procedure[0]!) || out.has(key)) continue
       out.set(key, { procedure, kind, origin: r.origin, method, path: r.pathTemplate })
     }
   }
@@ -575,11 +599,26 @@ export function buildProtocolSurface(input: ProtocolSurfaceInput): ProtocolSurfa
   })
   return Object.freeze({
     serverActions: Object.freeze(serverActions),
-    trpcProcedures: Object.freeze(surfaceTrpcProcedures(input.routes)),
+    trpcProcedures: Object.freeze(surfaceTrpcProcedures(trpcSurfaceRoutes(input))),
     graphqlMounts: Object.freeze([...graphql.mounts]),
     graphqlOperations: Object.freeze([...graphql.operations]),
     tenantHeaders: Object.freeze([...tenant.hints]),
     rolePremises: Object.freeze(surfaceRolePremises(leads, input.hostRolePremises ?? [])),
+  })
+}
+
+/**
+ * Routes the tRPC surface reads: with a repo, the SAME `enrichMatrixSweepRoutes` primitive the `--no-llm` sweep runs
+ * (static `trpc:<proc>` procedures projected onto the app's live `/api/trpc` or `/trpc` mount), so the agentic
+ * briefing never lists `0` procedures for a tRPC app whose procedures only the static extractor sees.
+ */
+function trpcSurfaceRoutes(input: ProtocolSurfaceInput): readonly GridRoute[] {
+  if (!input.repoDir) return input.routes
+  return enrichMatrixSweepRoutes({
+    baseRoutes: input.routes,
+    primaryOrigin: input.routes.find(r => !r.isAuthInfra)?.origin ?? input.routes[0]?.origin,
+    repoDir: input.repoDir,
+    ...(input.authXRay !== undefined ? { precomputedAuthXRay: input.authXRay } : {}),
   })
 }
 
@@ -716,4 +755,9 @@ export function renderTurnOneBriefing(
   lines.push(footer)
   const text = lines.join('\n')
   return { text, stats: { chars: text.length, listed, truncated, charBudgetHit } }
+}
+
+/** Op-suffixed route template of a GraphQL operation (`/graphql#gql:mutation:updateOrder`), the live-route form. */
+export function graphqlOpTemplate(op: GraphqlOperationAtMount): string {
+  return `${op.mount}#gql:${op.type === 'Mutation' ? 'mutation' : 'query'}:${op.field}`
 }

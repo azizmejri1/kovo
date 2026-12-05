@@ -401,3 +401,56 @@ describe('agentic vs --no-llm protocol-surface seam parity', () => {
     assert.deepEqual(session, surface)
   })
 })
+
+describe('Turn-1 briefing tRPC surface (every discovery route form)', () => {
+  const trpcRepo = mkdtempSync(join(tmpdir(), 'kovo-briefing-trpc-'))
+  mkdirSync(join(trpcRepo, 'src', 'server'), { recursive: true })
+  writeFileSync(
+    join(trpcRepo, 'package.json'),
+    JSON.stringify({ name: 'docapp', dependencies: { '@trpc/server': '10.0.0' } }),
+  )
+  writeFileSync(
+    join(trpcRepo, 'src', 'server', 'router.ts'),
+    [
+      "import { initTRPC } from '@trpc/server'",
+      'const t = initTRPC.create()',
+      'export const router = t.router',
+      'export const procedure = t.procedure',
+      'export const documentRouter = router({',
+      '  getDocument: procedure.query(() => null),',
+      '  deleteDocument: procedure.mutation(() => null),',
+      '})',
+      'export const appRouter = router({ document: documentRouter })',
+      '',
+    ].join('\n'),
+  )
+  after(() => rmSync(trpcRepo, { recursive: true, force: true }))
+
+  it('lists static `trpc:` / `#trpc:` forms and never lists a catch-all mount as a procedure', () => {
+    const surface = buildProtocolSurface({
+      routes: [
+        route('GET', '/api/trpc/{trpc}'),
+        route('POST', 'trpc:team.invite'),
+        route('POST', '/api/trpc#trpc:envelope.send'),
+      ],
+    })
+    assert.deepEqual(
+      surface.trpcProcedures.map(t => `${t.kind} ${t.procedure}`),
+      ['mutation envelope.send', 'mutation team.invite'],
+    )
+  })
+
+  it('projects repo-extracted procedures onto the live tRPC mount exactly like the --no-llm sweep (non-zero)', () => {
+    const routes = [route('GET', '/api/trpc/{trpc}'), route('GET', '/api/health')]
+    const index = buildAppKnowledgeIndex({ routes, authXRay: analyzeRepoAuthXRay(trpcRepo) })
+    const procs = index.surface.trpcProcedures.map(t => `${t.kind} ${t.procedure} ${t.path}`)
+    assert.deepEqual(procs, [
+      'mutation document.deleteDocument /api/trpc/document.deleteDocument',
+      'query document.getDocument /api/trpc/document.getDocument',
+    ])
+    assert.equal(index.briefingStats.listed.trpc_procedures, 2)
+    assert.ok(index.turnOneBriefing.includes('mutation document.deleteDocument -> POST'))
+    const session = buildProtocolSurface({ routes, repoDir: trpcRepo })
+    assert.deepEqual(session.trpcProcedures, index.surface.trpcProcedures)
+  })
+})
