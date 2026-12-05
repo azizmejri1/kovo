@@ -169,7 +169,7 @@ export class AppRuntime {
 
   constructor(options: AppRuntimeOptions = {}) {
     this.config = options.config ?? loadKovoConfig()
-    this.dataDir = resolve(options.dataDir ?? dataDirectory())
+    this.dataDir = resolve(options.dataDir ?? this.config.safety.dataDir)
     this.useSharedStoreRegistry = options.useSharedStoreRegistry ?? false
     this.storeFactory = options.storeFactory
     this.defaultDrainTimeoutMs = options.defaultDrainTimeoutMs
@@ -643,7 +643,7 @@ export class AppRuntime {
  * and Node ESM (`scripts/serve.ts`) share identical `AppRuntime`, `Store`, and `GlobalKillSwitch`.
  */
 export function getAppRuntime(options: AppRuntimeOptions = {}): AppRuntime {
-  const dir = resolve(options.dataDir ?? dataDirectory())
+  const dir = resolve(options.dataDir ?? options.config?.safety.dataDir ?? dataDirectory())
   const registry = getAppRuntimeRegistry()
   const existing = registry.get(dir)
   if (existing && !existing.isDisposed) {

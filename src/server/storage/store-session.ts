@@ -29,6 +29,7 @@ import type {
   FindingVerificationClass,
 } from '../../report-summary.ts'
 import { accessPolicyReviews } from '../access-policy-checks.ts'
+import { resolveSafetyConfig } from '../core/config/index.ts'
 import {
   collectDirectArtifactIdsForRun,
   filterUnreferencedDirectArtifactIds,
@@ -688,7 +689,7 @@ export function evidenceTitle(run: Run, kind: EvidenceSummary['kind'], title: st
     ? suppliedResponseLabel : title
 }
 
-export const dataDirectory = () => resolve(process.env.KOVO_DATA_DIR ?? '.kovo')
+export const dataDirectory = () => resolve(resolveSafetyConfig().dataDir)
 
 export function assessmentAssignments(assignments: readonly Assignment[], assetId: string, goalRevision: number) {
   const ordered = assignments.filter(worker => worker.assetId === assetId && worker.goalRevision === goalRevision)

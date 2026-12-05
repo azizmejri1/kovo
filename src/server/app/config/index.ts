@@ -6,5 +6,4 @@ export type {
   KovoConfig,
   OperationalConfig,
   SafetyConfig,
-  TestOnlyConfig,
 } from '../../core/config/index.ts'

@@ -15,7 +15,6 @@ export {
   buildKovoConfig,
   buildSafetyConfig,
   KOVO_CONFIG_KEYS,
-  parseClampedInt,
   parsePortList,
   parseSafetyFlag,
   TARGET_LOAD_ENV_KEYS,
@@ -29,7 +28,7 @@ export type {
   OperationalConfig,
   SafetyConfig,
   TargetLoadKnob,
-  TestOnlyConfig,
+  TargetLoadOverrides,
 } from './schema.ts'
 
 /** Injected config (full or safety-only) or a raw env snapshot. */

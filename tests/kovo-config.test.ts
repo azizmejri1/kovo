@@ -9,7 +9,6 @@ import {
   grantAllowsLocalLab,
   isLocalLabAllowed,
   KOVO_CONFIG_KEYS,
-  parseClampedInt,
   parsePortList,
   parseSafetyFlag,
   readRuntimeConfig,
@@ -42,34 +41,61 @@ describe('KovoConfig schema', () => {
   it('loadKovoConfig builds a typed config from an injected env', () => {
     const config = loadKovoConfig({
       KOVO_ALLOW_LOCAL_LAB: '1',
-      KOVO_OFFLINE: '1',
       KOVO_ALLOWED_PORTS: '8443, 99999, x, 3000',
       KOVO_DATA_DIR: '/data',
-      KOVO_TELEMETRY: 'FALSE',
       KOVO_EXTERNAL_IP_MAX_RPS: ' 12 ',
       KOVO_PHASE0_ORIGIN_CONCURRENCY: 'nope',
-      NODE_ENV: 'test',
     })
     assert.deepEqual(config.safety, {
       allowLocalLab: true,
-      offline: true,
-      allowLocalModel: false,
       allowedPorts: [8443, 3000],
       dataDir: '/data',
     })
-    assert.equal(config.operational.telemetryKillSwitch, true)
-    assert.deepEqual(config.operational.targetLoad, { externalIpMaxRps: 12 })
-    assert.equal(config.testOnly.nodeEnvTest, true)
+    assert.deepEqual(config.operational.targetLoad, {
+      externalIpMaxRps: 12,
+      phase0OriginConcurrency: null,
+    })
+  })
+
+  it('carries only fields with live production readers (no telemetry / NODE_ENV duplicates)', () => {
+    const config = loadKovoConfig({ KOVO_TELEMETRY: '0', DO_NOT_TRACK: '1', NODE_ENV: 'test' })
+    assert.deepEqual(Object.keys(config), ['safety', 'operational'])
+    assert.deepEqual(Object.keys(config.operational), ['targetLoad'])
+    const envKeys = Object.values(KOVO_CONFIG_KEYS).map(descriptor => descriptor.env)
+    for (const owned of ['KOVO_TELEMETRY', 'DO_NOT_TRACK', 'NODE_ENV']) {
+      assert.equal(envKeys.includes(owned), false, `${owned} stays owned by telemetry.ts`)
+    }
+  })
+
+  it('target-load knobs keep per-knob legacy parse semantics', () => {
+    const { targetLoad } = loadKovoConfig({
+      KOVO_PHASE0_BROWSER_CONCURRENCY: '3abc',
+      KOVO_EXTERNAL_APEX_MAX_RPS: '1e1',
+      KOVO_PHASE_B_CONCURRENCY: '  ',
+      KOVO_WORKER_CONCURRENCY: '5',
+    }).operational
+    assert.deepEqual(targetLoad, {
+      externalApexMaxRps: 10,
+      phase0BrowserConcurrency: 3,
+      phaseBConcurrency: null,
+      workerConcurrency: 5,
+    })
+    const lanes = resolveTargetLoadPolicy({
+      env: { KOVO_PHASE_B_CONCURRENCY: '  ', KOVO_WORKER_CONCURRENCY: '5' },
+    }).lanes
+    assert.equal(
+      lanes.phaseBConcurrencyOverride,
+      null,
+      'a set-but-blank Phase-B key blocks the worker fallback',
+    )
   })
 
   it('defaults are fail-closed for an empty env', () => {
     const config = loadKovoConfig({})
     assert.equal(config.safety.allowLocalLab, false)
-    assert.equal(config.safety.offline, false)
     assert.deepEqual(config.safety.allowedPorts, [])
     assert.equal(config.safety.dataDir, '.kovo')
-    assert.equal(config.operational.telemetryKillSwitch, false)
-    assert.equal(config.testOnly.nodeEnvTest, false)
+    assert.deepEqual(config.operational.targetLoad, {})
   })
 
   it('is deeply frozen', () => {
@@ -80,7 +106,6 @@ describe('KovoConfig schema', () => {
       config.safety.allowedPorts,
       config.operational,
       config.operational.targetLoad,
-      config.testOnly,
     ]) {
       assert.ok(Object.isFrozen(node))
     }
@@ -92,8 +117,8 @@ describe('KovoConfig schema', () => {
     }, TypeError)
   })
 
-  it('registers only operational / safety / test-only keys (no pipeline flags)', () => {
-    const allowed: readonly ConfigKeyKind[] = ['operational', 'safety', 'test-only']
+  it('registers only operational / safety keys (no pipeline flags)', () => {
+    const allowed: readonly ConfigKeyKind[] = ['operational', 'safety']
     // @ts-expect-error — 'pipeline' is not a ConfigKeyKind (ZERO-FEATURE-FLAGS).
     const forbidden: ConfigKeyKind = 'pipeline'
     assert.equal(allowed.includes(forbidden), false)
@@ -107,14 +132,15 @@ describe('KovoConfig schema', () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'kovo-config-rt-'))
     process.env.KOVO_ALLOW_LOCAL_LAB = '1'
     const runtime = createAppRuntime({ dataDir, maintenance: false })
-    const injected = loadKovoConfig({ KOVO_OFFLINE: '1' })
-    const injectedRuntime = createAppRuntime({ dataDir, maintenance: false, config: injected })
+    const injected = loadKovoConfig({ KOVO_DATA_DIR: dataDir })
+    const injectedRuntime = createAppRuntime({ maintenance: false, config: injected })
     try {
       assert.equal(runtime.config.safety.allowLocalLab, true)
       assert.ok(Object.isFrozen(runtime.config) && Object.isFrozen(runtime.config.safety))
       delete process.env.KOVO_ALLOW_LOCAL_LAB
       assert.equal(runtime.config.safety.allowLocalLab, true, 'config is a boot-time snapshot')
       assert.equal(injectedRuntime.config, injected)
+      assert.equal(injectedRuntime.dataDir, dataDir, 'dataDir is read from the injected config')
     } finally {
       await runtime.dispose()
       await injectedRuntime.dispose()
@@ -130,13 +156,11 @@ describe('canonical parsers', () => {
       assert.equal(parseSafetyFlag(raw), false, String(raw))
   })
 
-  it('clamped ints keep the fallback on blank / invalid / below-min input', () => {
-    assert.equal(parseClampedInt(undefined, 7, 1, 10), 7)
-    assert.equal(parseClampedInt('  ', 7, 1, 10), 7)
-    assert.equal(parseClampedInt('NaN', 7, 1, 10), 7)
-    assert.equal(parseClampedInt('0', 7, 1, 10), 7)
-    assert.equal(parseClampedInt('4.9', 7, 1, 10), 4)
-    assert.equal(parseClampedInt('500', 7, 1, 10), 10)
+  it('clamped target-load knobs keep the fallback on blank / invalid / below-min input', () => {
+    const apex = (raw: string) => resolveExternalApexRpsCap({ KOVO_EXTERNAL_APEX_MAX_RPS: raw })
+    for (const raw of ['  ', 'NaN', '0']) assert.equal(apex(raw), 45, raw)
+    assert.equal(apex('4.9'), 4)
+    assert.equal(apex('500'), 200)
   })
 
   it('port lists drop out-of-range and non-integer entries', () => {

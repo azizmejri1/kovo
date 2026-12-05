@@ -12,7 +12,7 @@
  */
 
 /** The only legal config key kinds. Adding `'pipeline'` here is forbidden by AGENTS.md. */
-export type ConfigKeyKind = 'operational' | 'safety' | 'test-only'
+export type ConfigKeyKind = 'operational' | 'safety'
 
 /** Read-only env snapshot (compatible with `process.env` and plain test records). */
 export type ConfigEnv = Readonly<Record<string, string | undefined>>
@@ -57,16 +57,6 @@ export const KOVO_CONFIG_KEYS = Object.freeze({
     summary:
       'Operator opt-in for http / loopback / private local-lab targets (exactly "1"; fail-closed).',
   },
-  offline: {
-    env: 'KOVO_OFFLINE',
-    kind: 'safety',
-    summary: 'Air-gapped mode: no non-loopback egress (exactly "1").',
-  },
-  allowLocalModel: {
-    env: 'KOVO_ALLOW_LOCAL_MODEL',
-    kind: 'safety',
-    summary: 'Permit loopback model endpoints (exactly "1").',
-  },
   allowedPorts: {
     env: 'KOVO_ALLOWED_PORTS',
     kind: 'safety',
@@ -77,49 +67,32 @@ export const KOVO_CONFIG_KEYS = Object.freeze({
     kind: 'safety',
     summary: 'Kovo data directory (credentials, sqlite); defaults to ".kovo".',
   },
-  telemetry: {
-    env: 'KOVO_TELEMETRY',
-    kind: 'operational',
-    summary: 'Telemetry kill-switch when "0" / "false".',
-  },
-  doNotTrack: {
-    env: 'DO_NOT_TRACK',
-    kind: 'operational',
-    summary: 'Telemetry kill-switch when "1".',
-  },
   ...TARGET_LOAD_DESCRIPTORS,
-  nodeEnv: {
-    env: 'NODE_ENV',
-    kind: 'test-only',
-    summary: '"test" marks a test process (telemetry kill-switch).',
-  },
 } as const satisfies Record<string, ConfigKeyDescriptor>)
 
 export type KovoConfigKey = keyof typeof KOVO_CONFIG_KEYS
 
 export interface SafetyConfig {
   readonly allowLocalLab: boolean
-  readonly offline: boolean
-  readonly allowLocalModel: boolean
   readonly allowedPorts: readonly number[]
   readonly dataDir: string
 }
 
-export interface OperationalConfig {
-  /** True when `KOVO_TELEMETRY=0|false` or `DO_NOT_TRACK=1` (opt-in consent can never override). */
-  readonly telemetryKillSwitch: boolean
-  /** Finite numeric target-load overrides as set by the operator (clamping stays in target-load-policy). */
-  readonly targetLoad: Readonly<Partial<Record<TargetLoadKnob, number>>>
-}
+/**
+ * One parsed target-load knob: a finite number, `null` when the key is SET but blank / unparseable,
+ * or absent when the key is unset. `null` vs absent matters for `KOVO_PHASE_B_CONCURRENCY`, whose
+ * presence (even invalid) blocks the `KOVO_WORKER_CONCURRENCY` fallback. Clamping and defaults
+ * stay in `target-load-policy.ts`, which reads ONLY this map (no env parsing of its own).
+ */
+export type TargetLoadOverrides = Readonly<Partial<Record<TargetLoadKnob, number | null>>>
 
-export interface TestOnlyConfig {
-  readonly nodeEnvTest: boolean
+export interface OperationalConfig {
+  readonly targetLoad: TargetLoadOverrides
 }
 
 export interface KovoConfig {
   readonly safety: SafetyConfig
   readonly operational: OperationalConfig
-  readonly testOnly: TestOnlyConfig
 }
 
 // ---------------------------------------------------------------------------
@@ -129,19 +102,6 @@ export interface KovoConfig {
 /** Canonical safety opt-in: exactly `'1'`. Fail-closed — `'true'`, `'yes'`, `' 1'` stay OFF. */
 export function parseSafetyFlag(raw: string | undefined): boolean {
   return raw === '1'
-}
-
-/** Blank / non-finite / below-`min` keeps `fallback`; otherwise floored and clamped to `[min, max]`. */
-export function parseClampedInt(
-  raw: string | undefined,
-  fallback: number,
-  min: number,
-  max: number,
-): number {
-  if (raw === undefined || raw.trim() === '') return fallback
-  const parsed = Number(raw.trim())
-  if (!Number.isFinite(parsed) || parsed < min) return fallback
-  return Math.max(min, Math.min(max, Math.floor(parsed)))
 }
 
 /** Comma-separated TCP ports; keeps only integers in `[1, 65535]`. */
@@ -155,51 +115,48 @@ export function parsePortList(raw: string | undefined): number[] {
   return out
 }
 
-function parseFiniteNumber(raw: string | undefined): number | undefined {
-  if (raw === undefined || raw.trim() === '') return undefined
-  const parsed = Number(raw.trim())
-  return Number.isFinite(parsed) ? parsed : undefined
+/**
+ * Phase-0 lanes keep their legacy leading-integer parse (`'3abc'` → 3, `'1e1'` → 1); every other
+ * knob uses `Number` (`'1e1'` → 10, `'3abc'` → invalid). Frozen by `tests/target-load-lane-policy.test.ts`.
+ */
+const LEADING_INT_KNOBS: ReadonlySet<TargetLoadKnob> = new Set([
+  'phase0OriginConcurrency',
+  'phase0BrowserConcurrency',
+])
+
+function parseTargetLoadKnob(knob: TargetLoadKnob, raw: string): number | null {
+  const trimmed = raw.trim()
+  if (trimmed === '') return null
+  const parsed = LEADING_INT_KNOBS.has(knob) ? Number.parseInt(trimmed, 10) : Number(trimmed)
+  return Number.isFinite(parsed) ? parsed : null
 }
 
 // ---------------------------------------------------------------------------
 // Builders
 // ---------------------------------------------------------------------------
 
-/** Parse only the safety slice (hot-path friendly: touches five keys). */
+/** Parse only the safety slice (hot-path friendly: touches three keys). */
 export function buildSafetyConfig(env: ConfigEnv): Readonly<SafetyConfig> {
   return Object.freeze({
     allowLocalLab: parseSafetyFlag(env[KOVO_CONFIG_KEYS.allowLocalLab.env]),
-    offline: parseSafetyFlag(env[KOVO_CONFIG_KEYS.offline.env]),
-    allowLocalModel: parseSafetyFlag(env[KOVO_CONFIG_KEYS.allowLocalModel.env]),
     allowedPorts: Object.freeze(parsePortList(env[KOVO_CONFIG_KEYS.allowedPorts.env])),
     dataDir: env[KOVO_CONFIG_KEYS.dataDir.env] ?? '.kovo',
   })
 }
 
-function buildTargetLoadOverrides(
-  env: ConfigEnv,
-): Readonly<Partial<Record<TargetLoadKnob, number>>> {
-  const out: Partial<Record<TargetLoadKnob, number>> = {}
+function buildTargetLoadOverrides(env: ConfigEnv): TargetLoadOverrides {
+  const out: Partial<Record<TargetLoadKnob, number | null>> = {}
   for (const knob of Object.keys(TARGET_LOAD_ENV_KEYS) as TargetLoadKnob[]) {
-    const value = parseFiniteNumber(env[TARGET_LOAD_ENV_KEYS[knob]])
-    if (value !== undefined) out[knob] = value
+    const raw = env[TARGET_LOAD_ENV_KEYS[knob]]
+    if (raw !== undefined) out[knob] = parseTargetLoadKnob(knob, raw)
   }
   return Object.freeze(out)
 }
-
-/** Mirrors `telemetry.ts` exactly (`KOVO_TELEMETRY=0|false`); never widen without updating it. */
-const TELEMETRY_OFF = new Set(['0', 'false'])
 
 /** Pure: env snapshot → deeply frozen, typed `KovoConfig`. Never reads `process.env` itself. */
 export function buildKovoConfig(env: ConfigEnv): Readonly<KovoConfig> {
   return Object.freeze({
     safety: buildSafetyConfig(env),
-    operational: Object.freeze({
-      telemetryKillSwitch:
-        TELEMETRY_OFF.has((env[KOVO_CONFIG_KEYS.telemetry.env] ?? '').trim().toLowerCase()) ||
-        parseSafetyFlag(env[KOVO_CONFIG_KEYS.doNotTrack.env]?.trim()),
-      targetLoad: buildTargetLoadOverrides(env),
-    }),
-    testOnly: Object.freeze({ nodeEnvTest: env[KOVO_CONFIG_KEYS.nodeEnv.env] === 'test' }),
+    operational: Object.freeze({ targetLoad: buildTargetLoadOverrides(env) }),
   })
 }
