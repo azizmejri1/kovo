@@ -14,6 +14,7 @@ import { buildTenantHeaderBaselineHeaders, harvestExemplarTenantHeaders, planTen
 import { parsePersonaIdentity, SECONDARY_FK_SLOTS, type PersonaObjectEntry, type PersonaObjectLedger } from './persona-object-ledger.ts'
 import { buildPrincipalTopologyGraph, SYNTHETIC_FALLBACK_PERSONAS, type PrincipalTopologyGraph } from './principal-topology.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
+import { createGqlRepairCache, exemplarGqlScalarSelection, type GqlRepairStats } from './matrix-sweep-gql-repair.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import type { RedactedBodySkeleton, WireExemplar, WireTemplateCatalog } from './wire-template-catalog.ts'
 
@@ -82,6 +83,7 @@ export interface MatrixSweepResult {
   readonly sweepId: string; readonly slotsPlanned: number; readonly slotsExecuted: number; readonly anomaliesFound: number
   readonly leadsProduced: readonly ExecutableLeadInput[]; readonly anomalies?: readonly MatrixSweepAnomaly[]; readonly confirmedCount?: number
   readonly seededObjectsCount?: number; readonly enrichedRoutesCount?: number; readonly elapsedMs: number; readonly aborted: boolean
+  readonly gqlRepair?: GqlRepairStats // GraphQL validation repair/skip telemetry
   readonly slotsTotal?: number; readonly slotsProbed?: number; readonly slotsUnreached?: number; readonly stopReason?: string // exact coverage: total = probed + skipped + unreached; stopReason = envelope that ended it
 }
 export interface MatrixSweepTelemetry {
@@ -105,7 +107,7 @@ const GQL_VIEWER_RE = /^(?:me|viewer|self|whoami|currentUser|currentWorkspace|cu
 const GQL_PATH_RE = /^\/(?:api\/)?(?:graphql|gql|graphiql|graphql-api)$/i, GQL_META_PATH_RE = /^\/(?:api\/)?metadata$/i
 const GQL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/, GQL_GENERIC_RE = /^(?:node|record|entity|object|item)$/i
 const GQL_LIST_PREFIX_RE = /^(?:list|findMany|getAll|getMany|all)[A-Z]/, GQL_NON_PLURAL_S_RE = /(?:status|address|settings|access|auth|metrics|health|progress|alias|basis|exists|success|anonymous)$/i
-const GQL_CONN_ERR_RE = /(?:cannot query field ["']?id["']?|connection|edges)/i, API_REST_PREFIX_RE = /^\/(?:api|v\d+|rest)\//i
+const API_REST_PREFIX_RE = /^\/(?:api|v\d+|rest)\//i
 const REST_READ_SKIP_RE = /(?:^|\/)(?:auth|login|logout|signin|signout|signup|session|me|self|profile|health|ping|metrics|version|csrf|public|_next|assets|static|graphql|gql|metadata|trpc)(?:\/|$)/i
 const ENTITY_ID_KEY_RE = /^(?:id|_id|uuid|guid|uid|cuid|ulid|email|[a-z0-9]+(?:Id|_id))$/
 /** V11-M4: the planner's only role order (no numeric ROLE_RANK); anon/opaque roles rank -1, never 1. Kernel orders opaque roles by lattice. */
@@ -189,32 +191,8 @@ function pickEntityVictimEntry(entity: string, entries: readonly PersonaObjectEn
   }
   return allowFallback ? (entries.find(e => isPrimaryIdField(e.fieldName)) ?? entries[0]) : undefined
 }
-function discoverGqlScalarSelection(field: string, exemplars: readonly WireExemplar[], op?: GraphqlSdlOperation): string {
-  const extra = op as (GraphqlSdlOperation & { readonly scalarFields?: readonly string[]; readonly selectionSet?: readonly string[] }) | undefined
-  const meta = (extra?.scalarFields ?? extra?.selectionSet ?? []).filter(f => GQL_IDENT_RE.test(f))
-  if (meta.length > 0) return [...new Set(meta)].join(' ')
-  for (const ex of exemplars) {
-    const q = ex.redactedBodySkeleton?.kind === 'graphql' ? ex.redactedBodySkeleton.graphqlQuery : undefined
-    if (!q || !q.includes(field)) continue
-    for (let idx = q.indexOf(field); idx >= 0; idx = q.indexOf(field, idx + field.length)) {
-      if ((idx > 0 && /[A-Za-z0-9_]/.test(q[idx - 1]!)) || /[A-Za-z0-9_]/.test(q[idx + field.length] ?? ' ')) continue
-      let p = idx + field.length
-      while (p < q.length && /\s/.test(q[p]!)) p += 1
-      if (q[p] === '(') for (let d = 1, i = p + 1; i < q.length && d > 0; i += 1) { if (q[i] === '(') d += 1; else if (q[i] === ')') d -= 1; p = i + 1 }
-      while (p < q.length && /\s/.test(q[p]!)) p += 1
-      if (q[p] !== '{') continue
-      const scalars: string[] = []
-      for (let d = 1, cur = '', i = p + 1; i < q.length && d > 0; i += 1) {
-        const ch = q[i]!
-        if (ch === '{') { if (d === 1) scalars.pop(); d += 1; cur = '' }
-        else if (ch === '}') { if (d === 1 && GQL_IDENT_RE.test(cur) && cur !== '__typename') scalars.push(cur); d -= 1; cur = '' }
-        else if (d === 1) { if (/[A-Za-z0-9_]/.test(ch)) cur += ch; else { if (GQL_IDENT_RE.test(cur) && cur !== '__typename') scalars.push(cur); cur = '' } }
-      }
-      if (scalars.length > 0) return [...new Set(scalars)].slice(0, 12).join(' ')
-    }
-  }
-  return GQL_GENERIC_RE.test(field) ? '__typename id' : 'id'
-}
+const discoverGqlScalarSelection = (field: string, exemplars: readonly WireExemplar[], op?: GraphqlSdlOperation): string =>
+  exemplarGqlScalarSelection(field, exemplars, op) ?? (GQL_GENERIC_RE.test(field) ? '__typename id' : 'id')
 
 function planExpandedProtocolSlots(args: {
   readonly routes: readonly GridRoute[]; readonly sdlOperations: readonly GraphqlSdlOperation[]; readonly exemplars: readonly WireExemplar[]
@@ -689,6 +667,7 @@ export async function executeMatrixSweep(deps: ExecuteMatrixSweepDeps): Promise<
   const massOps = new Set<string>(plan.slots.filter(s => s.kind === 'permissive_mass_assignment').map(s => s.request.operationKey))
   const breaker = deps.hostBreaker ?? new HostTimeoutBreaker({ requestTimeoutMs: slotTimeoutMs, maxConsecutiveTimeouts: 2 }, {})
   const anonId = personas.find(p => p.anonymous)?.persona ?? 'anon', leadsProduced: ExecutableLeadInput[] = [], anomalies: MatrixSweepAnomaly[] = []
+  const gqlFix = createGqlRepairCache(); let lastAdaptText: string | null = null
   let slotsExecuted = 0, slotsVisited = 0, anomaliesFound = 0, requestsSent = 0, aborted = false, stopReason: string | null = null, stopHint: string | null = null
   const stopped = (): boolean => { const ss = deps.signal?.aborted ? 'aborted' : deps.shouldStop?.() ?? null; stopHint = ss !== null ? (ss || 'should_stop') : (now() - startedAt) >= maxDurationMs ? 'max_duration' : requestsSent >= maxRequests ? 'request_budget' : null; stopReason ??= stopHint; return stopHint !== null }
   const decodeRes = (dReq: DecodedRequest, res: MatrixSweepHttpResponse): DecodedResponse =>
@@ -706,6 +685,10 @@ export async function executeMatrixSweep(deps: ExecuteMatrixSweepDeps): Promise<
     const exemplar = findMatchingExemplar(slot, exemplars), origin = resolveSlotOrigin(slot, exemplar, entries, deps.routes, allowed)
     if (!origin || breaker.check(origin).quarantined) continue
     let wire = buildSlotWireRequest(slot, exemplar, entries, deps)
+    const gqlScope = `${origin} ${wire.path}`, plannedBody = wire.body
+    const gqlBody = slot.request.transport === 'graphql' ? gqlFix.prepare(plannedBody, gqlScope) : plannedBody
+    if (gqlBody === null) continue
+    if (gqlBody !== plannedBody) wire = { ...wire, body: gqlBody }
     let decodedReq = decodeProtocolRequest({ origin, method: wire.method, path: wire.path, headers: wire.headers, ...(wire.body !== undefined ? { body: wire.body } : {}) })
     let variantRes = await sendAs(origin, wire, slot.attackerPersona)
     slotsExecuted += 1
@@ -716,12 +699,18 @@ export async function executeMatrixSweep(deps: ExecuteMatrixSweepDeps): Promise<
       const nDecReq = decodeProtocolRequest({ origin, method: nextW.method, path: nextW.path, headers: nextW.headers, ...(nextW.body !== undefined ? { body: nextW.body } : {}) })
       const nRes = await sendAs(origin, nextW, slot.attackerPersona); if (!nRes) return
       const nDec = decodeRes(nDecReq, nRes)
+      lastAdaptText = nRes.status >= 200 && nRes.status < 300 && nDec.outcome === 'ok' ? null : (nRes.bodyText ?? '')
       if (nRes.status >= 200 && nRes.status < 300 && nDec.outcome === 'ok') { wire = { ...wire, ...nextW }; decodedReq = nDecReq; variantRes = nRes; variantDecoded = nDec }
     }
     if (decodedReq.transport === 'trpc' && (variantRes.status === 400 || variantRes.status === 404 || variantRes.status === 405 || variantDecoded.outcome === 'invalid')) await tryAdapt(toTrpcBatchWire(wire))
-    else if (decodedReq.transport === 'graphql' && variantDecoded.outcome !== 'ok' && wire.body && !wire.body.includes('edges') && GQL_CONN_ERR_RE.test(variantRes.bodyText ?? '')) {
-      const connBody = wire.body.replace(/\{\s*id\s*\}/, '{ edges { node { id } } }')
-      if (connBody !== wire.body) await tryAdapt({ ...wire, body: connBody })
+    else if (decodedReq.transport === 'graphql' && variantDecoded.outcome !== 'ok' && plannedBody) {
+      // Schema-validation repair, learned once per document (persona-agnostic); unrepairable documents skip later slots.
+      let text: string | null = variantRes.bodyText ?? '', next: string | null
+      while (text !== null && !stopped() && (next = gqlFix.repair(plannedBody, gqlScope, text)) !== null) {
+        lastAdaptText = null
+        await tryAdapt({ ...wire, body: next })
+        text = lastAdaptText
+      }
     }
     recordWorldState2xx(deps, origin, wire, variantRes, variantDecoded, slot.attackerPersona)
     const isRead = slot.kind === 'cross_tenant_primary_id', isIntraRead = slot.kind === 'intra_tenant_role_premise' && decodedReq.isReadOperation, isColRead = isRead && slot.reason.includes('[collection]')
@@ -768,6 +757,7 @@ export async function executeMatrixSweep(deps: ExecuteMatrixSweepDeps): Promise<
   return Object.freeze({
     sweepId: plan.sweepId, slotsPlanned: plan.slots.length, slotsExecuted, anomaliesFound, leadsProduced: Object.freeze(leadsProduced), anomalies: Object.freeze(anomalies),
     ...(deps.personaLedger ? { seededObjectsCount: deps.personaLedger.list().length } : {}), ...(deps.routes ? { enrichedRoutesCount: deps.routes.length } : {}),
+    gqlRepair: { ...gqlFix.stats },
     elapsedMs: Math.max(0, now() - startedAt), aborted, slotsTotal: plan.slotsTotal, slotsProbed: slotsExecuted, slotsUnreached: plan.slotsTotal - slotsVisited, stopReason: stopReason ?? (aborted ? 'aborted' : plan.slotsTotal > plan.slots.length ? 'slot_budget' : 'completed'),
   })
 }
@@ -787,6 +777,7 @@ export function formatMatrixSweepSummary(result: MatrixSweepResult, origin: stri
         ...(result.confirmedCount !== undefined ? { confirmedCount: result.confirmedCount } : {}), ...(result.seededObjectsCount !== undefined ? { seededObjectsCount: result.seededObjectsCount } : {}),
         ...(result.enrichedRoutesCount !== undefined ? { enrichedRoutesCount: result.enrichedRoutesCount } : {}),
         elapsedMs: result.elapsedMs, aborted: result.aborted,
+        ...(result.gqlRepair ? { gqlRepair: result.gqlRepair } : {}),
         ...(result.slotsTotal !== undefined
           ? {
               slotsTotal: result.slotsTotal, slotsProbed: result.slotsProbed ?? result.slotsExecuted,
