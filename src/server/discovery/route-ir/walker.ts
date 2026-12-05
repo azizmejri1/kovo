@@ -7,7 +7,7 @@
  * structured truncation telemetry; nothing is dropped silently. In-memory inputs (a `StaticWorkspaceSnapshot`
  * source map) go through the same eligibility + budget filter via `selectRouteIRFiles`.
  */
-import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import type { RouteIRBudget, RouteIRSourceFile, RouteIRTruncation } from './types.ts'
 
@@ -255,4 +255,144 @@ export function selectRouteIRFiles(
     if (acc.admit(file.content.length)) acc.files.push({ path, content: file.content })
   }
   return { files: acc.files, configs: acc.configs, truncated: acc.truncations() }
+}
+
+/** Repo-relative POSIX form of a route-IR `sourceFile` (`./a/b.ts`, `<repoDir>/a/b.ts`, `a\\b.ts` -> `a/b.ts`). */
+export function repoRelSourcePath(repoDir: string, path: string): string {
+  const root = repoDir.replace(/\\/g, '/').replace(/\/+$/, '')
+  const p = path.replace(/\\/g, '/')
+  const rel = root && p.startsWith(`${root}/`) ? p.slice(root.length + 1) : p
+  return rel
+    .split('/')
+    .filter(seg => seg && seg !== '.')
+    .join('/')
+}
+
+const PACKAGE_MANIFESTS: readonly string[] = [
+  'package.json',
+  'pyproject.toml',
+  'go.mod',
+  'pom.xml',
+  'Cargo.toml',
+  'composer.json',
+]
+
+/** Nearest ancestor directory (repo-relative) of `rel` holding a package manifest; `''` when only the repo root does. */
+function packageRootOf(repoDir: string, rel: string, memo: Map<string, string>): string {
+  const segs = rel.split('/').slice(0, -1)
+  const seen: string[] = []
+  let found = ''
+  for (let n = segs.length; n > 0; n--) {
+    const dir = segs.slice(0, n).join('/')
+    const hit = memo.get(dir)
+    if (hit !== undefined) {
+      found = hit
+      break
+    }
+    seen.push(dir)
+    if (
+      PACKAGE_MANIFESTS.some(m => {
+        try {
+          return statSync(join(repoDir, dir, m)).isFile()
+        } catch {
+          return false
+        }
+      })
+    ) {
+      found = dir
+      break
+    }
+  }
+  for (const dir of seen)
+    memo.set(dir, found.length > 0 && (dir === found || dir.startsWith(`${found}/`)) ? found : '')
+  return found
+}
+
+/** Repo-walk budget the anchored entry pass may still spend (physical OOM ceilings, never a route-count cap). */
+export interface AnchoredEntryBudget {
+  readonly maxFiles: number
+  readonly maxTotalBytes: number
+  readonly maxFileBytes: number
+}
+
+/**
+ * Anchored route-IR entry index: a bounded repo walk (alphabetical DFS) can exhaust its file / byte budget on sibling
+ * monorepo packages before it reaches the server package every route-IR record points at, so each discovered entry
+ * was dropped as `unresolvedEntrypoints`. Walk the package roots of the missing entry files first (their callees live
+ * beside them), then read any still-missing entry file directly; only the physical per-file / total ceilings apply.
+ */
+export function anchorRouteIrEntryFiles<F extends { readonly rel: string }>(
+  repoDir: string,
+  index: { readonly files: readonly F[]; readonly bytesRead: number },
+  entryFiles: readonly string[],
+  budget: AnchoredEntryBudget,
+  walk: (
+    absDir: string,
+    left: AnchoredEntryBudget,
+  ) => { readonly files: readonly F[]; readonly bytesRead: number },
+  fileOf: (rel: string, text: string) => F | null,
+): { readonly files: F[]; readonly anchoredFiles: number } {
+  const out = new Map(index.files.map(f => [f.rel, f] as const))
+  const isMissing = (rel: string): boolean =>
+    !out.has(rel) && rel.length > 0 && !rel.split('/').includes('..')
+  const missing = [...new Set(entryFiles)].filter(isMissing)
+  if (missing.length === 0) return { files: [...out.values()], anchoredFiles: 0 }
+  let bytes = index.bytesRead,
+    added = 0
+  const memo = new Map<string, string>(),
+    weight = new Map<string, number>()
+  for (const rel of missing) {
+    const root = packageRootOf(repoDir, rel, memo)
+    if (root) weight.set(root, (weight.get(root) ?? 0) + 1)
+  }
+  const roots = [...weight.keys()].sort(
+    (a, b) => weight.get(b)! - weight.get(a)! || (a < b ? -1 : 1),
+  )
+  for (const root of roots) {
+    if (!missing.some(isMissing)) break
+    const left = {
+      ...budget,
+      maxFiles: budget.maxFiles - out.size,
+      maxTotalBytes: budget.maxTotalBytes - bytes,
+    }
+    if (left.maxFiles <= 0 || left.maxTotalBytes <= 0) break
+    const sub = walk(join(repoDir, root), left)
+    bytes += sub.bytesRead
+    for (const f of sub.files) {
+      const rel = `${root}/${f.rel}`
+      if (!out.has(rel)) {
+        out.set(rel, { ...f, rel })
+        added++
+      }
+    }
+  }
+  let realRoot: string
+  try {
+    realRoot = realpathSync(repoDir)
+  } catch {
+    return { files: [...out.values()], anchoredFiles: added }
+  }
+  for (const rel of missing.filter(isMissing)) {
+    let size: number
+    try {
+      const st = lstatSync(join(repoDir, rel))
+      if (!st.isFile() || !realpathSync(join(repoDir, rel)).startsWith(`${realRoot}/`)) continue
+      size = st.size
+    } catch {
+      continue
+    }
+    if (size > budget.maxFileBytes || bytes + size > budget.maxTotalBytes) continue
+    let text: string
+    try {
+      text = readFileSync(join(repoDir, rel), 'utf8')
+    } catch {
+      continue
+    }
+    const file = text.includes('\u0000') ? null : fileOf(rel, text)
+    if (!file) continue
+    bytes += text.length
+    out.set(rel, file)
+    added++
+  }
+  return { files: [...out.values()], anchoredFiles: added }
 }

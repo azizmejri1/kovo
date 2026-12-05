@@ -26,6 +26,7 @@ import {
 } from './policy-callee-guards.ts'; import { collectVacuousGuardNames, maskDeadCode } from './guard-body-liveness.ts'
 import { builderGuardHits, collectBuilderGuardRoles } from './policy-builder-guards.ts' // `role_procedure`: structural `.use()` builders
 import { residualDenyText, type RoleLadder } from './sink-callgraph-binder.ts' // C21 privilege-tier lattice
+import { collectTrpcRouterKeys } from './trpc-router-keys.ts' // split-file tRPC router keys
 
 export type PolicyLanguage = 'typescript' | 'python' | 'ruby' | 'go' | 'php' | 'java'
 export type PolicyGuardKind = 'role_decorator' | 'permission_decorator' | 'role_call' | 'ability_check' | 'role_comparison' | 'role_flag'
@@ -362,7 +363,7 @@ interface Unit {
 }
 interface ParsedFile { readonly file: string; readonly lang: PolicyLanguage; readonly units: Unit[]; readonly classGuards: Array<{ cls: string; g: Guard }> }
 
-function parseFile(f: RepoSourceFile, lang: PolicyLanguage): ParsedFile {
+function parseFile(f: RepoSourceFile, lang: PolicyLanguage, trpcKeys: ReadonlyMap<string, string> = new Map()): ParsedFile {
   const lines = maskDeadCode(f.text).split('\n'), brace = lang !== 'python' && lang !== 'ruby', style = STYLE[lang] // live code only: dead / post-exit guards & denies never count
   // Route-registration lines bind their guards to the registered handler (see `collectRoutes`), not to the enclosing function.
   const lineGuards = lines.map((l, i) => (isRouteLine(l) ? [] : detectGuards(l, lang, i + 1, `${lines[i - 2] ?? ''}\n${lines[i - 1] ?? ''}\n`, () => lines.slice(i + 1, i + 5).join('\n'))))
@@ -432,7 +433,8 @@ function parseFile(f: RepoSourceFile, lang: PolicyLanguage): ParsedFile {
       const router = trpcRouterAt(i) ?? routerDir?.routerName ?? fileRes(f.rel)
       const isObjProp = /^\s*([A-Za-z_$]\w*)\s*:/.exec(raw)?.[1] === name
       const proc = isObjProp ? name : (name.replace(/(?:Route|Procedure)$/, '') || name)
-      routeHint = `${isQueryOnly ? 'GET' : 'POST'} /api/trpc/${router ? `${router}.` : ''}${proc}`
+      const mounted = isObjProp ? undefined : trpcKeys.get(name) // split-file router key (`get: getEnvelopeRoute`)
+      routeHint = `${isQueryOnly ? 'GET' : 'POST'} /api/trpc/${mounted ?? `${router ? `${router}.` : ''}${proc}`}`
     }
     if (!routeHint && NEXT_VERBS.has(name) && /(?:^|\/)app\/(.*)\/route\.\w+$/.test(f.rel)) {
       routeHint = `${name} ${joinPath(/(?:^|\/)app\/(.*)\/route\.\w+$/.exec(f.rel)![1]!.split('/').filter(s => !/^\(.*\)$/.test(s)).map(normNextSeg).join('/'))}`
@@ -607,11 +609,12 @@ export function extractPolicyModel(input: {
   if (!index) return { rules: [], roleHierarchy: [], resourcePolicies: [], missingGuardLeads: [], rolePremises: [], guardLevelLeads: [], guardTierCounts: emptyTierCounts(), truncated: false, filesScanned: 0 }
   const parsed: ParsedFile[] = [], routes = new Map<string, RouteEntry[]>()
   let truncated = index.truncated
+  const trpcKeys = collectTrpcRouterKeys(index.files)
   for (const f of index.files) {
     const lang = LANG_BY_EXT[f.ext]
     if (!lang) continue
     if (ROUTE_FILE_RE.test(f.text)) collectRoutes(f, lang, routes)
-    if (hasGuardWords(f.text) || isHandlerPath(f.rel)) parsed.push(parseFile(f, lang))
+    if (hasGuardWords(f.text) || isHandlerPath(f.rel)) parsed.push(parseFile(f, lang, trpcKeys))
   }
   const units = parsed.flatMap(p => p.units)
   // Helper guards (`require_owner!`, `requireOrgAdmin()`, DRF `IsOrgOwner`) and policy abilities (Pundit / Laravel / Gate).

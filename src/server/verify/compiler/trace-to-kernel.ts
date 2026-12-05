@@ -183,6 +183,9 @@ const NEXT_HINTS: Readonly<Record<string, string>> = Object.freeze({
     'The replayed attacker request was denied or returned no data: the boundary held for a fresh victim entity.',
   missing_or_invalid_after_readback:
     'Include a victim read of the mutated object after the attacker request.',
+  missing_before_readback:
+    'No same-target read bracketed the attacker write with the created row: neither the attacker nor the victim re-read ' +
+    'showed it. Cite a read (recorded after the write) that returns the victim parent object with the new child.',
   mutation_canary_not_in_bound_object:
     'The attacker write did not persist into the victim object; cite a write that changes a stored field.',
   missing_role_restriction_premise:
@@ -471,6 +474,17 @@ function persistConfirmed(
 }
 
 /**
+ * The secondary-FK kernel checks its readback pair before the probe outcome, so a denied replayed probe (no created
+ * row, hence no pair) surfaces as `missing_before_readback`. Report the probe denial the round actually recorded
+ * (diagnostic code only; the kernel verdict is unchanged).
+ */
+function refineFailureCode(code: string, round: WitnessReplayRound): string {
+  if (code !== 'missing_before_readback' || !round.arms.attacker_probe) return code
+  const status = round.factLog.getExchange(round.arms.attacker_probe)?.status ?? 0
+  return status >= 200 && status < 300 ? code : 'probe_not_ok_or_empty_data'
+}
+
+/**
  * Judge every witness round with the pure kernel; confirm (and persist via `FindingSink`) only when ALL rounds
  * confirm. A rejection is returned as a structured, non-fatal diagnostic (`failureCode`, `nextHint`, …).
  */
@@ -503,7 +517,7 @@ export function settleKernelVerdict(input: SettleKernelVerdictInput): KernelVerd
         confirmed: false,
         rounds: round.round + 1,
       })
-      const failureCode = outcome.rejectedBy ?? 'kernel_rejected'
+      const failureCode = refineFailureCode(outcome.rejectedBy ?? 'kernel_rejected', round)
       return {
         verified: false,
         failureCode,

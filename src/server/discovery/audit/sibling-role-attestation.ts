@@ -70,6 +70,18 @@ const no = (reason: SiblingAttestationRejectReason): SiblingRoleAttestation => (
   attested: false,
   reason,
 })
+/**
+ * tRPC procedure refs name one procedure regardless of transport verb: a query may be cited as `POST` (method
+ * override / batch link) or as the bare `/api/trpc/<router>.<proc>` path, so the procedure path alone identifies it.
+ */
+const trpcPath = (s: string): string | undefined => {
+  const m = /^(?:(?:GET|POST)\s+)?(\/api\/trpc\/[\w$.-]+)$/i.exec(s.trim())
+  return m?.[1]
+}
+const sameTrpcProcedure = (hint: string | undefined, ref: string): boolean => {
+  const h = hint ? trpcPath(hint) : undefined
+  return h !== undefined && h === trpcPath(ref)
+}
 const rankOf = (role: string | undefined): number =>
   role === undefined ? ROLE_RANK.length : ROLE_RANK.indexOf(role)
 
@@ -86,7 +98,9 @@ export function attestSiblingRolePremise(
 ): SiblingRoleAttestation {
   const model = extractPolicyModel({ repoRoot, ...(opts.index ? { index: opts.index } : {}) })
   const is = (ref: string, sym: string, hint?: string): boolean =>
-    sym.toLowerCase() === ref.trim().toLowerCase() || hint === ref.trim()
+    sym.toLowerCase() === ref.trim().toLowerCase() ||
+    hint === ref.trim() ||
+    sameTrpcProcedure(hint, ref)
   const lead = model.missingGuardLeads.find(l => is(handlerRef, l.enclosingSymbol, l.routeHint))
   const handlerRules = model.rules.filter(r => is(handlerRef, r.enclosingSymbol, r.routeHint))
   const levelLead = model.guardLevelLeads.find(l => is(handlerRef, l.enclosingSymbol, l.routeHint))

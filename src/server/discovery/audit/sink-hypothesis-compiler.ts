@@ -15,14 +15,12 @@
  * caller value (or an object fetched by it). Hypotheses are kernel leads, never findings.
  */
 import ts from 'typescript'
-import {
-  APP_KNOWLEDGE_BRIEFING_MAX_CHARS,
-  resolveDataAccessObligationScanBudgets,
-} from '../../run-safety-budgets.ts'
+import { APP_KNOWLEDGE_BRIEFING_MAX_CHARS } from '../../run-safety-budgets.ts'
 import type { RouteGuardIRRecord } from '../route-ir/types.ts'
 import * as dao from './data-access-obligations.ts'
 import { ROLE_LADDER, type NextServerActionBinding } from './policy-model-extractor.ts'
 import * as cg from './sink-callgraph-binder.ts'
+import { buildSinkEntryIndex } from './sink-entry-index.ts'
 
 export type SinkFamily =
   | 'orm_tenant_scope'
@@ -677,9 +675,8 @@ function sdlRecords(
 /** Compile route-bound sink hypotheses from the unified route IR over one repo (bounded, total). */
 const ACTION_MARK = '#action:'
 export function compileSinkHypotheses(input: CompileSinkHypothesesInput): CompiledSinkReport {
-  const budgets = resolveDataAccessObligationScanBudgets({})
-  const walked = cg.walkRelRoots(input, budgets, dao.buildRepoSourceIndex)
-  const index = { ...dao.restrictToRelRoots(walked, input.allowedRelRoots), roots: walked.roots }
+  const index = buildSinkEntryIndex(input)
+  const routeIr = index.routeIr
   const g = cg.buildSinkCallGraph(input.repoDir, index.files)
   const extra = new Set((input.tenantHeaders ?? []).map(h => h.toLowerCase()))
   const actions = new Map<string, SinkServerActionBinding>()
@@ -729,10 +726,7 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
       })
     }
   const entries: Entry[] = []
-  for (const rec of [
-    ...input.routeIr,
-    ...sdlRecords(input.sdlOperations ?? [], input.routeIr, g),
-  ]) {
+  for (const rec of [...routeIr, ...sdlRecords(input.sdlOperations ?? [], routeIr, g)]) {
     if (!g.files.has(rec.sourceFile))
       unresolved += cg.underRelRoots(rec.sourceFile, index.roots) ? 1 : 0
     if (!g.files.has(rec.sourceFile)) continue

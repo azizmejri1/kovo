@@ -673,13 +673,23 @@ async function runRound(
   const anon = anonControl(probe, plan.anonKeepsMutation ? null : mutationCanary)
   const termVals = carriedValues([plan.terminal])
   const consumed = [...ctx.caps].filter(([v]) => termVals.has(v)).map(([, h]) => h)
-  const steps: Array<[WitnessArm, CompileVariantResult | null, string | null]> = []
+  const steps: Array<[WitnessArm | null, CompileVariantResult | null, string | null]> = []
   const control = mutation.length > 0 ? compileWith(plan.terminal.tpl, ids) : probe
+  // Mode 3 victim readback pair: when the primary readback runs as the attacker, the victim also re-reads its anchor
+  // collection around the probe, so a child row persisted only under the victim parent still has a before/after pair
+  // (the kernel's `isVictimReadback` arm). Unrecorded as an arm: the plan resolver selects pairs from the fact log.
+  const vTpl = plan.secondaryFk?.victimBaseline.tpl
+  const victimRb =
+    vTpl && rbPersona !== plan.victimPersona && plan.mode === 'write'
+      ? canonicalBaseline(compileControlEnvelope(vTpl), vTpl)
+      : null
   if (plan.privilegedPersona && !isBaselineMode)
     steps.push(['privileged_control', control, plan.privilegedPersona])
   if (!plan.baselineRead) steps.push(['readback_before', readback, rbPersona])
+  if (victimRb) steps.push([null, victimRb, plan.victimPersona])
   steps.push(['attacker_probe', probe, plan.terminal.persona])
   if (plan.mode === 'write') steps.push(['readback_after', readback, rbPersona])
+  if (victimRb) steps.push([null, victimRb, plan.victimPersona])
   steps.push(['anon_control', anon, null])
   for (const [arm, frame, persona] of steps) {
     if (!frame) {
@@ -695,7 +705,7 @@ async function runRound(
       isProbe ? termCreds : [],
     )
     if (isFailure(fact)) return fact
-    arms[arm] = fact.exchangeId
+    if (arm) arms[arm] = fact.exchangeId
   }
   const capabilities = [...new Set([...ctx.caps.values(), ...ctx.sealedHopCreds.keys()])]
   return {
