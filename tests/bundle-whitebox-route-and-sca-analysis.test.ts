@@ -1187,6 +1187,25 @@ describe('static route matrix over a synthetic monorepo', () => {
     const routes: StaticRouteEntry[] = ['/a', '/b', '/c'].map((p, i) => ({ ...base, file: 'routes/public.ts', line: i + 1, method: 'GET', path: p, sinks: sink }))
     assert.deepEqual(diffSiblingGuards(routes), [])
   })
+
+  test('sibling diff stays sub-second on a 4k-route shared cohort (run-scale event-loop guard)', () => {
+    // Layer-2 org-in-a-box regression: per-sibling credential-path rescans made this O(routes x cohort) with a costly
+    // predicate, blocking the host event loop for seconds (keep-alive resets -> Web-RPC `fetch failed`).
+    const file = 'src/routes/api.ts', group = 'big:src/routes/api.ts#router'
+    const sink = [{ tag: 'db_query_or_orm' as const, callee: 'db.find', file, line: 1 }]
+    const auth = { name: 'requireAuth', role: 'auth' as const, strength: 'validated' as const, scope: 'router' as const, file, line: 1 }
+    const routes: StaticRouteEntry[] = Array.from({ length: 4000 }, (_, i) => ({
+      appId: 'big', file, line: i + 1, endLine: i + 1, kind: 'http_route' as const, routerGroup: group, method: 'GET',
+      path: i % 50 === 7 ? `/api/items/session-${i}` : `/api/items/r${i}`, middlewares: i === 0 ? [] : ['requireAuth'],
+      guards: i === 0 ? [] : [auth], authCalls: [], authStrength: i === 0 ? 'none' as const : 'validated' as const,
+      sinks: sink, configSignals: [], relatedFiles: [],
+    }))
+    const t0 = performance.now()
+    const out = diffSiblingGuards(routes)
+    const ms = performance.now() - t0
+    assert.deepEqual(out.filter(a => a.type === 'missing_auth_vs_siblings').map(a => a.path), ['/api/items/r0'])
+    assert.ok(ms < 1500, `diffSiblingGuards took ${Math.round(ms)}ms for 4000 routes`)
+  })
 })
 
 // Consolidated from tests/v9-sharded-whitebox-auditor.test.ts.

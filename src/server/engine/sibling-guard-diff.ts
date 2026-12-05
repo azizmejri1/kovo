@@ -92,6 +92,8 @@ interface RouteFacts {
   readonly headerOnly: boolean
   readonly privileged: boolean
   readonly exempt: boolean
+  /** `isCredentialEndpoint(r.path)`, computed once per route (cohort votes read it O(routes x siblings) times). */
+  readonly credential: boolean
 }
 
 function factsOf(r: StaticRouteEntry): RouteFacts {
@@ -102,6 +104,7 @@ function factsOf(r: StaticRouteEntry): RouteFacts {
   const authCalls = r.authCalls.filter(a => AUTH_FAMILY.has(a.role))
   const headerOnly = authGuards.length > 0 && authGuards.every(g => g.strength === 'header_presence_only') && !authCalls.some(a => a.validates)
   return {
+    credential: isCredentialEndpoint(r.path),
     r, roles, headerOnly, authStrong: (authGuards.length > 0 || authCalls.length > 0) && !headerOnly,
     privileged: r.sinks.some(s => PRIVILEGED_SINKS.has(s.tag)), exempt: isPublicInfra(r.path) || r.declaredPublic === true || r.kind === 'agent_skill',
   }
@@ -189,10 +192,10 @@ function majorityCohort(
 
 function guardDiffs(f: RouteFacts, cohorts: ReadonlyMap<string, RouteFacts[]>, out: SiblingGuardAnomaly[]): void {
   if (f.exempt || !f.privileged) return
-  const comparable = (s: RouteFacts): boolean => !s.exempt && !isCredentialEndpoint(s.r.path)
+  const comparable = (s: RouteFacts): boolean => !s.exempt && !s.credential
   const cohortOf = (c: CohortHit): SiblingGuardAnomaly['cohort'] => ({ key: c.key, withGuard: c.withGuard, total: c.total })
   if (!hasAuthFamily(f)) {
-    if (isCredentialEndpoint(f.r.path) || f.r.kind === 'webhook_handler') return
+    if (f.credential || f.r.kind === 'webhook_handler') return
     const c = majorityCohort(f, cohorts, comparable, hasAuthFamily, true)
     if (c) out.push(anomaly(f, 'missing_auth_vs_siblings', 'high', [...new Set(c.with.flatMap(s => s.r.guards.filter(g => g.role && AUTH_FAMILY.has(g.role)).map(g => g.name)))].slice(0, 4).concat(c.with.some(s => s.r.authCalls.length > 0) ? ['handler_auth_call'] : []), 'anonymous', c.with, cohortOf(c)))
     return
@@ -214,7 +217,7 @@ function guardDiffs(f: RouteFacts, cohorts: ReadonlyMap<string, RouteFacts[]>, o
 
 function rateLimitDiff(f: RouteFacts, cohorts: ReadonlyMap<string, RouteFacts[]>, out: SiblingGuardAnomaly[]): void {
   if (f.exempt || hasAuthFamily(f) || f.roles.has('rate_limit')) return
-  const abuse = f.r.sinks.some(s => ABUSE_SINKS.has(s.tag)) || (isCredentialEndpoint(f.r.path) && f.r.method !== 'GET')
+  const abuse = f.r.sinks.some(s => ABUSE_SINKS.has(s.tag)) || (f.credential && f.r.method !== 'GET')
   if (!abuse) return
   const c = majorityCohort(f, cohorts, s => !s.exempt, s => s.roles.has('rate_limit'), true)
   if (c) out.push(anomaly(f, 'missing_rate_limit_vs_siblings', 'medium', ['rate_limit'], 'anonymous', c.with, { key: c.key, withGuard: c.withGuard, total: c.total }))
