@@ -45,6 +45,7 @@ import type { CrownJewelAsset, SecurityInvariant } from './asset-triage.ts'
 import type { CompiledReplayDraft } from './causal-autocompiler.ts'
 import { buildV9LiveRepoBashAndBrowserSeam, resolveV9RepoDir } from './repo-bash.ts'
 import { serializeVerifierByOrigin } from './verify-origin-queue.ts'
+import { buildSameActorStateTransitionScript } from './same-actor-state-script.ts'
 import { hostOwnerSetupExchangeIds, isNamedPersona, isVictimSetupDraft, ownerSetupVulnClass, scopeV9ScriptPersonas, scopeV9TraceInputs, v9PersonaAdmitsOrigin, v9PersonaOriginScopesFromGrant, type V9PersonaOriginScopes } from './verify-persona-scope.ts'
 import { sendThroughHostBreaker, type HostTimeoutBreaker } from './host-timeout-breaker.ts'
 import { assertV9BrokerAdmissible, createV9RoundTracker, v9PersonaOriginScope, v9Wave2RoundOf, type V9CoverageLedger, type V9CoverageRecorder, type V9PriorQuarantine } from './live-seam-helpers.ts'
@@ -67,6 +68,9 @@ import type { RunCanaryRegistry } from './entity-factory.ts'
 import type { AssetFrontierStoreOptions } from './option7-frontier-wiring.ts'
 import type { WireTemplateCatalog } from './wire-template-catalog.ts'
 import { classifyV9VerifyRejection, type V9VerifyGap } from './verify-reject-telemetry.ts'
+import { settleV9RejectedVerify } from './verify-reject-leads.ts'
+import type { ReviewLeadEscrow } from '../verify/leads/lead-escrow.ts'
+import { createLeadRejectionTap, type LeadRejectionTap } from '../verify/leads/rejection-tap.ts'
 import type { ArmScopedPrincipalPolicy, EngineHttpRequest, EngineHttpResponse, NonProbeArm, Option7FactRecord, Option7HttpTransport,
   Option7RaceTransport, Option7RunResult, Option7TurnDriver, Option7Verifier, RawResponseCapture } from './option7-coordinator.ts'
 import type { GridPersonaPrincipal, GridPrincipal, GridRoute } from './proxy-grid.ts'
@@ -124,7 +128,7 @@ export interface LiveRunSession {
   readonly routes: GridRoute[]; readonly repoDir: string | null
   readonly runtimeServerActions: readonly RuntimeServerAction[]; readonly obligations: readonly DataAccessObligation[]
   readonly sdlOperations: readonly GraphqlSdlOperation[]; readonly policyLeads: readonly MissingRoleGuardLead[]
-  readonly hostRolePremises: readonly IntraTenantRolePremise[]
+  readonly hostRolePremises: readonly IntraTenantRolePremise[]; readonly reviewLeadEscrow: ReviewLeadEscrow // C19 W1: silent lead escrow
   close(input: LiveRunSessionClose): void
 }
 
@@ -132,10 +136,8 @@ const VALID_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'P
 const MUTATION_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const READ_ONLY_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS'])
 const PERSONA_OWNED_HEADERS: ReadonlySet<string> = new Set(['authorization', 'proxy-authorization', 'cookie'])
-const STRIPPED_STATE_HDRS: ReadonlySet<string> = new Set(['authorization', 'proxy-authorization', 'cookie', 'host', 'content-length', 'connection'])
 const STRUCTURED_LEAF_RE = /[\d_\-.@:/]/, UPPER_RE = /[A-Z]/, LOWER_RE = /[a-z]/
-const ENTITY_ID_SEG_RE = /^(?:\d+|[0-9a-f]{8,}|[a-z]{2,12}[_-][A-Za-z0-9_-]{2,}|[A-Za-z0-9_-]*\d[A-Za-z0-9_-]*)$/i
-const VERSION_SEG_RE = /^v\d+$/i, PRUNED_EX_RE = /pruned\s+[^\n"]*\bexchange\s+"([^"]+)"/
+const PRUNED_EX_RE = /pruned\s+[^\n"]*\bexchange\s+"([^"]+)"/
 const CACHE_ST_EDGE_RE = /ch\.stateTransition\(\{\s*fromHopId:\s*"step_(\d+)",\s*toHopId:\s*"step_(\d+)",\s*entityId:\s*"cache:/g
 const ST_EDGE_TO_RE = /ch\.stateTransition\(\{\s*fromHopId:\s*"step_(\d+)",\s*toHopId:\s*"step_(\d+)",[^}]*ablationExchange:\s*ctrl\s*\}\)/g
 const DIGEST_EDGE_RE = /ch\.edge\(\{\s*kind:\s*"value_binding",\s*fromHopId:\s*"step_(\d+)",\s*toHopId:\s*"step_(\d+)",\s*valueDigest:\s*await _sha256\(v_\d+\)\s*\}\)/g
@@ -153,17 +155,6 @@ function readJsonDotPath(root: unknown, dotPath: string): unknown {
     if (b >= 0) { const k = part.slice(0, b), idx = Number(part.slice(b + 1, part.indexOf(']'))), arr = k ? (cur as Record<string, unknown>)[k] : cur; cur = Array.isArray(arr) && Number.isInteger(idx) ? arr[idx] : undefined } else cur = (cur as Record<string, unknown>)[part]
   }
   return cur
-}
-const extractPathLiteralEntity = (pathAndQuery: string): string | undefined => (pathAndQuery.split('?')[0] ?? '/').split('/').filter(Boolean).find(seg => seg.length >= 3 && !VERSION_SEG_RE.test(seg) && ENTITY_ID_SEG_RE.test(seg))
-
-function buildSameActorStateTransitionScript(params: { mutEx: RecordedRequestExchange; termEx: RecordedRequestExchange; ctrlEx?: RecordedRequestExchange; vulnClass: string; persona: string; runOrigin: string; title: string }): string {
-  const { mutEx, termEx, ctrlEx, vulnClass, persona, runOrigin, title } = params
-  const cleanHdrs = (h?: Readonly<Record<string, string>>): Record<string, string> => Object.fromEntries(Object.entries(h ?? {}).filter(([k]) => !STRIPPED_STATE_HDRS.has(k.toLowerCase())))
-  const tgt = (ex: RecordedRequestExchange): string => { const pq = ex.pathAndQuery?.startsWith('/') ? ex.pathAndQuery : `/${ex.pathAndQuery ?? ''}`; return ex.origin.toLowerCase() === runOrigin.toLowerCase() ? JSON.stringify(pq) : `{ origin: ${JSON.stringify(ex.origin)}, path: ${JSON.stringify(pq)} }` }
-  const optsOf = (ex: RecordedRequestExchange, extra: string[]): string => { const hdrs = cleanHdrs(ex.requestHeaders), body = ex.requestBody ?? (ex.requestJson !== undefined ? JSON.stringify(ex.requestJson) : undefined); return `{ ${[`method: ${JSON.stringify(ex.method.toUpperCase())}`, `as: ${JSON.stringify(persona)}`, ...(Object.keys(hdrs).length ? [`headers: ${JSON.stringify(hdrs)}`] : []), ...(body !== undefined ? [`body: ${JSON.stringify(body)}`] : []), ...extra].join(', ')} }` }
-  const ctrlSrc = ctrlEx ?? termEx, entityId = extractPathLiteralEntity(mutEx.pathAndQuery) ?? extractPathLiteralEntity(termEx.pathAndQuery) ?? persona
-  const impact = `Verified ${vulnClass} state transition (${mutEx.method.toUpperCase()} ${mutEx.pathAndQuery.split('?')[0]} -> ${termEx.method.toUpperCase()} ${termEx.pathAndQuery.split('?')[0]}).`
-  return ['export default async function (ctx) {', `  const ch = ctx.chain(${JSON.stringify(`v9-st-${vulnClass}`)}, ${JSON.stringify(vulnClass)})`, `  const ctrl = await ch.control(${tgt(ctrlSrc)}, ${optsOf(ctrlSrc, ['session: "ctrl_clean"'])})`, `  const step_1 = await ch.step(${tgt(mutEx)}, ${optsOf(mutEx, ['hopId: "step_1"', `entityId: ${JSON.stringify(entityId)}`, `claimedDelta: ${JSON.stringify(`${mutEx.method.toUpperCase()} ${mutEx.pathAndQuery.split('?')[0]}`)}`])})`, `  const step_2 = await ch.step(${tgt(termEx)}, ${optsOf(termEx, ['hopId: "step_2"', `claimedDelta: ${JSON.stringify(`${termEx.method.toUpperCase()} ${termEx.pathAndQuery.split('?')[0]}`)}`])})`, `  ch.stateTransition({ fromHopId: "step_1", toHopId: "step_2", entityId: ${JSON.stringify(entityId)}, ablationExchange: ctrl })`, `  const proof = await ch.prove({ terminalHopId: "step_2", terminalExchange: step_2, control: ctrl, claimedImpact: ${JSON.stringify(impact)} })`, `  return ctx.result({ title: ${JSON.stringify(title.slice(0, 300))}, severity: "high", description: proof.reason || ${JSON.stringify(impact)} })`, '}'].join('\n')
 }
 
 export function compileV9TraceScript(params: {
@@ -542,6 +533,7 @@ export function createV9KernelVerifier(
     readonly choreography?: LiveChoreographySeam // control-choreography live broker + route-catalog K3 witnesses
     readonly nonProbeArms?: ReadonlyMap<string, NonProbeArm>
     readonly findingSink?: FindingSink // the run's ONE sink + counter
+    readonly leadTap?: LeadRejectionTap // C19 W1 silent rejection tap (never model-visible)
   },
 ): Option7Verifier & VerifyChainPreflightSink {
   const sink = opts?.findingSink ?? createFindingSink({ storage: host.storage, run, assignment, secrets, coverage, metrics })
@@ -575,7 +567,8 @@ export function createV9KernelVerifier(
       const rejectCodes = verified ? null : classifyV9VerifyRejection({ gap, kernelReason: kernelVerdict.reason, kernelRejectedBy: kernelVerdict.rejectedBy }) // enum-safe failedStage/rejectedBy, never reason text
       try { host.storage.event(run.id, 'v9.option7.verify_result', `v9 verify_chain ${verified ? 'confirmed' : 'rejected'} on ${asset.assetId}: ${cleanReason}`, { assetId: asset.assetId, terminalExchangeId, verified, outcome: verified ? 'confirmed' : 'rejected', ...(oracleId ? { oracleId } : {}), reason: cleanReason, ...(rejectCodes ?? {}), ...(kernelVerdict.compositeFailedStage ? { compositeFailedStage: kernelVerdict.compositeFailedStage } : {}), ...(sReason ? { scriptReason: sReason } : {}), ...(scopeWarnings.length ? { personaScopeWarnings: scopeWarnings.map(w => redact(w, secrets)) } : {}), ...(!verified && missingFact ? { missingFacts: [missingFact] } : {}), ...(choreo ?? {}), invariant: invariant.kind, hopCount: draft.hops.length }) } catch { /* ignore */ }
       const termEx = kernelRan ? recordedExchanges.find(ex => ex.exchangeId === terminalExchangeId && ex.origin.toLowerCase() === draft.terminal.origin.toLowerCase()) : undefined
-      if (!verified) coverage.report({ origin: draft.terminal.origin, category: agentProofAttribution(vulnClass).category, route: `${draft.terminal.method.toUpperCase()} ${draft.terminal.path.split('?')[0]}`, summary: `Option 7 v9 verify_chain rejected a ${vulnClass} candidate: ${cleanReason}`, ...(termEx ? { status: 'no_issue_found', exchangeIds: [termEx.exchangeId] } : { status: 'needs_follow_up', proofGapReason: gap }) })
+      if (!verified) settleV9RejectedVerify(coverage, opts?.leadTap, { origin: draft.terminal.origin, method: draft.terminal.method, path: draft.terminal.path, vulnClass, category: agentProofAttribution(vulnClass).category, cleanReason, gap, kernelRan,
+        kernelReason: kernelVerdict.reason, kernelRejectedBy: kernelVerdict.rejectedBy, oracle: oracleId, terminalExchangeId: termEx?.exchangeId ?? terminalExchangeId, terminalRecorded: !!termEx, exchangeIds: matched.exchangeIds })
       const rejectClass = gap === 'v9_kernel_rejected' ? 'kernel_semantic' : 'glue_preflight'
       const reject = rejectCodes ? { rejectClass, ...rejectCodes } : {} // C17
       const mf: Record<string, string> = !verified && missingFact ? { missingFact } : {}
@@ -728,17 +721,20 @@ export function buildV9LiveSeam(session: LiveRunSession): V9Option7ExecutionSeam
     persistFinding: input =>
       persistConfirmedKernelFinding({ storage: host.storage, run, assignment, secrets, sink: findingSink, ...input }),
     onEvent })
+  const leadTap = createLeadRejectionTap({ escrow: session.reviewLeadEscrow, runId: run.id, kisStore: host.storage, recordedExchanges: () => recordedExchanges,
+    personas: grant.personas, policyLeads, hostRolePremises, runWorkload: routes.length, onTapped: () => host.trace.count('seam.lead.tapped'),
+    onTapFailed: errorName => onEvent('v9.lead.tap_failed', 'Review lead tap failed.', { errorName }) })
   const baseOracleHandlers = createV9LiveOracleHandlers({
     host, run, assignment, grant, secrets, metrics, approvedOrigins: [...approvedOrigins], repoRoot: v9RepoDir, proveHypothesis,
     findingSink,
     verifyBackend: makeLocalVerifyBackend(host.backend ?? undefined, host.storage.project(run.projectId).environment === 'local-lab'),
-    hostMintLedger, hostRolePremises: [...hostRolePremises], credentialProvenance,
+    hostMintLedger, hostRolePremises: [...hostRolePremises], credentialProvenance, leadTap,
   })
   const mintOracleHandlers = baseOracleHandlers.mintCanary ? { ...baseOracleHandlers, mintCanary: async (args: Parameters<NonNullable<typeof baseOracleHandlers.mintCanary>>[0]) => mintTenancyCanaryIntoLedger(args as Parameters<typeof mintTenancyCanaryIntoLedger>[0], grant.personas, hostMintLedger) ?? baseOracleHandlers.mintCanary!(args) } : baseOracleHandlers
   const isRunStop = (err: unknown) => err instanceof BudgetExceededError || host.signal.aborted || metrics.terminationReason !== 'completed'
   const choreography = createLiveChoreographySeam({ transport: v9Transport, recordedExchanges, routes, isRunStop })
   const rawVerifier = createV9KernelVerifier(host, run, assignment, grant, secrets, metrics, recordedExchanges, coverage,
-    { hostMintLedger, hostRolePremises: [...hostRolePremises], credentialProvenance, nonProbeArms, findingSink, choreography })
+    { hostMintLedger, hostRolePremises: [...hostRolePremises], credentialProvenance, nonProbeArms, findingSink, choreography, leadTap })
   const onMatrixConfirmed = (outcome: MatrixTenancyCorroborationOutcome) =>
     persistMatrixTenancyFinding({ storage: host.storage, run, assignment, outcome, secrets, sink: findingSink })
   const v9Verifier: Option7Verifier & VerifyChainPreflightSink = serializeVerifierByOrigin(rawVerifier, {

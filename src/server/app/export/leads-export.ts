@@ -2,11 +2,14 @@
  * Unverified-lead export: the single formatter for `leads.json`, the Markdown
  * "Unverified Leads (Not Confirmed Findings)" appendix, and opt-in SARIF review rows. A lead is any
  * active `projectRunFindings` item whose disposition is `unverified` (needs_review, pending,
- * inconclusive, dismissed, or a `confirmed` status whose verification class is not runtime-confirmed).
+ * inconclusive, dismissed, or a `confirmed` status whose verification class is not runtime-confirmed),
+ * plus every live (non-superseded, non-dismissed) C19 kernel-rejected `verification_leads` row
+ * (`StoredVerificationLead`, the storage form of `src/lead.ts:VerificationLead`: no severity).
  * Leads are never confirmed findings and never feed confirmed counts, exit codes, or receipts.
  */
 import type { FindingsViewInputRow, ProjectedFindingItem } from '../../../findings-view.ts'
 import type { NamedSecret } from '../../redact.ts'
+import type { StoredVerificationLead } from '../../storage/repos/verification-leads.ts'
 import { codeSpan, inline } from './report-export-markdown.ts'
 
 /** Loose input row: any finding-shaped row, optionally carrying verifier diagnostics. */
@@ -32,9 +35,15 @@ export interface LeadSourceRow {
 }
 
 export interface UnverifiedLeadRecord {
-  findingId: string
+  /** Backing finding (legacy finding-backed lead); `null` for a stored verification lead. */
+  findingId: string | null
+  /** Stored C19 verification lead id (`verification_leads.id`); absent for finding-backed leads. */
+  leadId?: string
+  /** Stored verification leads only: the lead's origin (finding-backed rows keep it on the finding). */
+  origin?: string
   title: string
-  severity: string
+  /** Finding-backed leads only; a stored verification lead carries no severity (`null`). */
+  severity: string | null
   status: string
   method: string | null
   pathTemplate: string | null
@@ -105,6 +114,40 @@ export function buildUnverifiedLeadRecord(
   }
 }
 
+/** Project one stored kernel-rejected verification lead (no severity, no replay spec). */
+export function buildStoredLeadRecord(lead: StoredVerificationLead): UnverifiedLeadRecord {
+  return {
+    findingId: null,
+    leadId: lead.id,
+    origin: lead.origin,
+    title: `Unverified ${lead.vulnClass} lead on ${lead.method} ${lead.pathTemplate}`,
+    severity: null,
+    status: lead.operatorDisposition,
+    method: lead.method,
+    pathTemplate: templatePath(lead.pathTemplate) ?? lead.pathTemplate,
+    oracle: lead.oracle,
+    rejectCode: lead.rejectCode ?? lead.admitClass,
+    missingFact: lead.missingFact,
+    witnessKind: lead.witnessKind,
+    exchangeIds: [...lead.exchangeIds],
+  }
+}
+
+/** Live stored leads: never superseded by a confirmed finding, never operator-dismissed. */
+export function selectStoredLeads(
+  leads: readonly StoredVerificationLead[],
+): StoredVerificationLead[] {
+  return leads.filter(l => !l.supersededByFindingId && l.operatorDisposition !== 'dismissed')
+}
+
+const allLeadRecords = (
+  items: readonly ProjectedFindingItem<LeadSourceRow>[],
+  stored: readonly StoredVerificationLead[],
+): UnverifiedLeadRecord[] => [
+  ...selectUnverifiedLeads(items).map(buildUnverifiedLeadRecord),
+  ...selectStoredLeads(stored).map(buildStoredLeadRecord),
+]
+
 /**
  * Only active, non-dismissed `unverified` items become leads; confirmed, advisory, suppressed,
  * excluded and operator-dismissed rows never do.
@@ -124,8 +167,9 @@ export function selectUnverifiedLeads<T extends FindingsViewInputRow>(
 export function buildUnverifiedLeadsDocument(
   runId: string,
   items: readonly ProjectedFindingItem<LeadSourceRow>[],
+  stored: readonly StoredVerificationLead[] = [],
 ): UnverifiedLeadsDocument {
-  const leads = selectUnverifiedLeads(items).map(buildUnverifiedLeadRecord)
+  const leads = allLeadRecords(items, stored)
   return {
     schema: 'kovo.unverified-leads/v1',
     runId,
@@ -139,8 +183,9 @@ export function buildUnverifiedLeadsDocument(
 export function formatUnverifiedLeadsJson(
   runId: string,
   items: readonly ProjectedFindingItem<LeadSourceRow>[],
+  stored: readonly StoredVerificationLead[] = [],
 ): string {
-  return JSON.stringify(buildUnverifiedLeadsDocument(runId, items), null, 2) + '\n'
+  return JSON.stringify(buildUnverifiedLeadsDocument(runId, items, stored), null, 2) + '\n'
 }
 
 /** Markdown appendix lines; empty when there are no leads. */
@@ -148,8 +193,9 @@ export function buildUnverifiedLeadsAppendix(
   items: readonly ProjectedFindingItem<LeadSourceRow>[],
   secrets: readonly NamedSecret[],
   zdr = false,
+  stored: readonly StoredVerificationLead[] = [],
 ): string[] {
-  const leads = selectUnverifiedLeads(items).map(buildUnverifiedLeadRecord)
+  const leads = allLeadRecords(items, stored)
   if (!leads.length) return []
   const cell = (v: string | null) => (v ? inline(v, secrets) : '—')
   const lines = [

@@ -39,6 +39,8 @@ import type { InvestigatorAction, Option7ConfirmedFinding } from './option7-coor
 import type { ProveHypothesisHost } from './option7-prove-hypothesis.ts'
 import { validateSynthesizedVerifyScript } from './proof-synthesizer.ts'
 import { classifyV9VerifyRejection, type V9VerifyRejectCodes } from './verify-reject-telemetry.ts'
+import { tapAdjudicatedRejection } from './verify-reject-leads.ts'
+import type { LeadRejectionTap } from '../verify/leads/rejection-tap.ts'
 import type { ConfirmedEndpointLedger } from './confirmed-endpoint-ledger.ts'
 import { v9PersonaAdmitsOrigin, v9PersonaOriginScopesFromGrant } from './verify-persona-scope.ts'
 
@@ -293,6 +295,8 @@ export function createV9LiveOracleHandlers(deps: {
   /** Optional C11 Proof Compiler host for `prove_hypothesis` (absent => typed `compiler_unavailable`). */ readonly proveHypothesis?: ProveHypothesisHost | null
   /** Run-bound `FindingSink` (live seam); absent => a sink writing through to `metrics.confirmedPersisted`. */
   readonly findingSink?: FindingSink
+  /** C19 W1 silent kernel-rejection tap into the run's review-lead escrow (never changes a tool response). */
+  readonly leadTap?: LeadRejectionTap
 }): Option7OracleHandlers {
   const { host, run, assignment, grant, secrets, metrics, approvedOrigins, verifyBackend } = deps
   const sink = deps.findingSink ?? createFindingSink({ storage: host.storage, run, assignment, secrets, metrics })
@@ -404,6 +408,11 @@ export function createV9LiveOracleHandlers(deps: {
         if (!confirmed) {
           rejectedScriptDigests.add(scriptLoopKey)
           const codes = adj ? scriptAdjudicationRejectCodes(adj) : classifyV9VerifyRejection({ gap: 'v9_kernel_rejected', kernelReason: proof.verdict.reason, kernelRejectedBy: proof.verdict.rejectedBy })
+          tapAdjudicatedRejection(deps.leadTap, {
+            family: adj?.vulnClass ?? args.vulnClass ?? 'unknown', oracle: adj?.oracleId ?? 'submit_verify_script',
+            codes: [adj?.rejectedBy, proof.verdict.rejectedBy, proof.verdict.reason], operationKey: adj?.operationKey,
+            exchangeIds: adj?.exchangeIds ?? (proof.hostTranscript?.entries ?? []).map(e => e.exchangeId),
+          })
           return reject(null, rawReason, codes, extractRedactedScriptDiagnostics(proof, secrets), undefined, adj)
         }
         const reason = redact(rawReason, secrets).slice(0, 240)
@@ -440,6 +449,11 @@ export function createV9LiveOracleHandlers(deps: {
       host, run, assignment, script: null, adjudicatedReceiptRow: out.receiptRow!, reason, approvedOrigins, secrets, sink,
       hostSteps: cited.length > 0 ? cited : hostSteps.slice(-8), ...(vulnClassHint ? { vulnClassHint } : {}),
     }) : null
+    if (!persisted) {
+      tapAdjudicatedRejection(deps.leadTap, {
+        family: out.vulnClass, oracle: out.oracleId, codes: [out.rejectedBy], operationKey: out.operationKey, exchangeIds: out.exchangeIds,
+      })
+    }
     try { host.storage.event(run.id, `v9.option7.${tool}`, `${tool} ${persisted ? 'confirmed' : 'rejected'} (${out.oracleId})`, { assignmentId: assignment.id, confirmed: Boolean(persisted), oracleId: out.oracleId, adjudicatorPath: out.adjudicatorPath, ...(persisted ? { findingId: persisted.findingId } : { rejectedBy: base.rejectedBy, missingFacts: base.missingFact ? [base.missingFact] : [] }) }) } catch { /* ignore if closed */ }
     return persisted ? { ...base, confirmed: Boolean(out.confirmed && persisted), findingId: persisted.findingId, origin: persisted.origin, method: persisted.method, path: persisted.path, vulnClass: persisted.vulnClass } : base
   }

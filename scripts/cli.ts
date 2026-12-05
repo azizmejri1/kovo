@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url'
 import { assetOriginForEnvironment, personaHandle } from '../src/domain.ts'
 import type { CapabilityTier, Finding, PersonaPrivilege } from '../src/domain.ts'
 import { projectRunFindings } from '../src/findings-view.ts'
-import { formatUnverifiedLeadsJson, selectUnverifiedLeads } from '../src/server/app/export/leads-export.ts'
+import { formatUnverifiedLeadsJson, selectStoredLeads, selectUnverifiedLeads } from '../src/server/app/export/leads-export.ts'
 import { getAppRuntime } from '../src/server/app-runtime.ts'
 import { armRunSeedSurface, disarmRunSeedSurface, parseSeedSurfaceLeads, type SeedSurfaceLead } from '../src/server/engine/index.ts'
 import { Execution, productionTurnTimeouts } from '../src/server/execution.ts'
@@ -963,9 +963,11 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
     const findingsView = projectCliFindings(detail.findings, approvedOrigins)
     const exitCode = determineExitCode(detail.findings, opts.failOn, finalRun.status, approvedOrigins)
     const unverifiedLeads = selectUnverifiedLeads(findingsView.unverified)
+    // C19: kernel-rejected verification leads (finding-free store) join the same leads file.
+    const storedLeads = selectStoredLeads(storage.listVerificationLeadsForRun(runId))
     // Leads live in their own file, never in the SARIF failing results or the confirmed counts.
     const leadsPath = join(opts.outputDir, 'leads.json')
-    writeFileSync(leadsPath, formatUnverifiedLeadsJson(runId, unverifiedLeads), { mode: 0o600 })
+    writeFileSync(leadsPath, formatUnverifiedLeadsJson(runId, unverifiedLeads, storedLeads), { mode: 0o600 })
     const summary = {
       runId,
       status: finalRun.status,
@@ -975,7 +977,7 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
       // Reportable = runtime-confirmed + static-verified; unverified leads are counted separately.
       findingsTotal: findingsView.counts.reportable,
       confirmedCount: findingsView.counts.confirmed,
-      unverifiedLeadsCount: unverifiedLeads.length,
+      unverifiedLeadsCount: unverifiedLeads.length + storedLeads.length,
       leadsPath,
       spentUsd: cliSummarySpentUsd(finalRun),
       sarifPath: sarifOut,
