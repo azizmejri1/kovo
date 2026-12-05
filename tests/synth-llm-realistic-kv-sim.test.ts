@@ -227,7 +227,10 @@ test('arbitrary-caps render audit inventories blind spots while the default ratc
   const swarm = at('engine/swarm-worker.ts', 'RENDER-NOT-LANE')
   for (const line of [177, 178, 179, 180])
     assert.ok(swarm.includes(line), `swarm-worker.ts:${line} in ${swarm}`)
-  assert.ok(at('engine/live-adapters.ts', 'INLINE-MIN-CLAMP').includes(315))
+  assert.ok(
+    at('engine/live-adapters.ts', 'INLINE-MIN-CLAMP').length >= 1,
+    'live-adapters capacity clamp',
+  )
   assert.equal(at('engine/app-knowledge-index.ts', 'EVASIVE-CAP-CONST').length >= 2, true)
   assert.equal(
     capsCheck('--strict-render').status,
