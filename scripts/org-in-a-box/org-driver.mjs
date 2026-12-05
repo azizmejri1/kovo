@@ -227,7 +227,10 @@ async function inspect() {
     const boardIdle = byKind('run.invariant_violation').filter(e => /working_board_member_idle/.test(allText(e))).length
     const personaRefreshFailed = byKind('persona.refresh_failed').length
     const noTranscriptEvents = events.filter(e => e.message.includes(NO_TRANSCRIPT)).length
-    const wb = byKind('v9.option7.wb_plan')[0], wbMatrix = byKind('v9.option7.wb_static_matrix')[0]?.detail
+    // C21: the run session's SessionStaticSurface is the single white-box static index (`session.static_surface.built`);
+    // the retired v9 planner (`v9.option7.wb_plan`) is still read so a run that packs source for a planner fails closed.
+    const wb = byKind('v9.option7.wb_plan')[0], staticSurface = byKind('session.static_surface.built')[0]?.detail
+    const workspaceScope = byKind('phase0.workspace_scope.resolved')[0]?.detail
     const v9Done = byKind('v9.option7.completed')[0]
     const packed = ((wb?.detail?.chunkResults ?? [])).flatMap(c => c.files ?? [])
     const packedRepos = [...new Set(packed.map(f => String(f).split('/').slice(0, 2).join('/')))]
@@ -246,7 +249,11 @@ async function inspect() {
       sdkUnavailable, dockerProxyErrors, seedInvariantFailures, boardIdle, personaRefreshFailed, noTranscriptEvents, personaEvents,
       coverage: { exchangeOrigins: exOrigins.map(r => ({ origin: r.origin, n: Number(r.n) })), endpointOrigins: epOrigins, quarantined },
       wbPlan: { present: Boolean(wb), auditMode: wb?.detail?.auditMode ?? null, packedFiles: packed.length, packedRepos: packedRepos.length, parseSources: (wb?.detail?.chunkResults ?? []).map(c => c.source ?? c.parseSource ?? null) },
-      wbMatrix: wbMatrix ? { mode: wbMatrix.mode ?? null, reposDetected: wbMatrix.reposDetected ?? null, reposIndexed: wbMatrix.reposIndexed ?? null, appsTotal: wbMatrix.appsTotal ?? null, staticRoutes: wbMatrix.staticRoutes ?? null } : null,
+      staticSurface: staticSurface ? {
+        reposDetected: staticSurface.reposDetected ?? null, reposIndexed: staticSurface.reposIndexed ?? null, routeIrRecords: staticSurface.routeIrRecords ?? null,
+        staticRoutes: staticSurface.staticRoutes ?? null, sinkHypotheses: staticSurface.sinkHypotheses ?? null, policyLeads: staticSurface.policyLeads ?? null,
+        deployedApps: workspaceScope?.deployedApps ?? null, quarantinedApps: workspaceScope?.quarantinedApps ?? null,
+      } : null,
       v9: v9Done ? {
         repoDirResolved: v9Done.detail.repoDirResolved ?? null, codeAuditHypotheses: v9Done.detail.codeAuditHypotheses ?? null,
         codeAuditHypothesesPrePass: v9Done.detail.codeAuditHypothesesPrePass ?? null, hunters: v9Done.detail.hunters ?? null, policyDenials: v9Done.detail.policyDenials ?? null,

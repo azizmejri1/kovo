@@ -21,7 +21,8 @@
 #   (run under `newgrp docker -c '...'` if your shell lacks the docker group)
 # Env: ORG_SIM_KOVO_IMAGE (default kovo:org-sim), ORG_SIM_WORKER_IMAGE (default kovo-worker:local),
 #      ORG_SIM_PROJECT (default kovo-org-sim-$$; must start with kovo-org-sim), ORG_SIM_OUT_DIR (scorecard dir),
-#      ORG_SIM_MIN_CONFIRMED (default 1; set 2 once the kernel confirms a credential-less single-hop export).
+#      ORG_SIM_MIN_CONFIRMED (default 1; set 2 once the kernel confirms a credential-less single-hop export),
+#      ORG_SIM_STAGE_PARENT (default /tmp; world-traversable parent for the UID-10001-readable org-sim module mount).
 # Exit: 0 all invariants passed, 1 invariant/runtime failure, 2 bad arguments, 3 missing prerequisites.
 set -euo pipefail
 umask 077
@@ -44,7 +45,7 @@ while [[ $# -gt 0 ]]; do
     --keep) KEEP=1; shift ;;
     --skip-ui) SKIP_UI=1; shift ;;
     --budget-sec) BUDGET_SEC="${2:?--budget-sec needs a value}"; shift 2 ;;
-    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -66,7 +67,39 @@ OUT_DIR="${ORG_SIM_OUT_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/kovo-org-sim.XXXXXX")}"
 mkdir -p "$OUT_DIR"
 SCRATCH_VOLUME="${PROJECT}_scratch"
 export ORG_SIM_KOVO_IMAGE="$KOVO_IMAGE" ORG_SIM_WORKER_IMAGE="$WORKER_IMAGE" ORG_SIM_SCRATCH_VOLUME="$SCRATCH_VOLUME"
-COMPOSE=(docker compose -p "$PROJECT" -f "$COMPOSE_FILE")
+
+# Bind-mount readability: acme-org / acme-llm run as UID 10001 with `./:/org:ro`. A checkout created under `umask 077`
+# (0700 dirs, 0600 files) is unreadable to that UID and the twin dies with "Cannot find module
+# '/org/acme-org-server.mjs'". Stage the zero-dependency org-sim modules into a world-readable copy and bind THAT over
+# `/org` via a generated compose override (Compose merges volumes by target; user/read_only/cap_drop/seccomp unchanged).
+STAGE_PARENT="${ORG_SIM_STAGE_PARENT:-/tmp}"
+first_untraversable() {
+  local p="$1"
+  while [[ -n "$p" && "$p" != "/" ]]; do
+    find "$p" -maxdepth 0 -perm -0001 2>/dev/null | grep -q . || { printf '%s\n' "$p"; return 0; }
+    p="$(dirname "$p")"
+  done
+  return 1
+}
+ORG_MOUNT_DIR="$(mktemp -d "$STAGE_PARENT/kovo-org-sim-mount.XXXXXX")" \
+  || die "cannot create org-sim mount staging dir under '$STAGE_PARENT' (set ORG_SIM_STAGE_PARENT)"
+cp "$DIR"/*.mjs "$ORG_MOUNT_DIR/" && chmod 0644 "$ORG_MOUNT_DIR"/*.mjs && chmod 0755 "$ORG_MOUNT_DIR" \
+  || { rm -rf "$ORG_MOUNT_DIR"; die "cannot stage org-sim modules into $ORG_MOUNT_DIR"; }
+if blocked="$(first_untraversable "$ORG_MOUNT_DIR")"; then
+  rm -rf "$ORG_MOUNT_DIR"
+  die "org-sim mount '$ORG_MOUNT_DIR' is unreadable to the twin's UID 10001: '$blocked' lacks o+x (set ORG_SIM_STAGE_PARENT to a world-traversable dir)"
+fi
+ORG_MOUNT_OVERRIDE="$OUT_DIR/compose.org-mount.override.yml"
+cat >"$ORG_MOUNT_OVERRIDE" <<YAML
+services:
+  acme-org:
+    volumes:
+      - "$ORG_MOUNT_DIR:/org:ro"
+  acme-llm:
+    volumes:
+      - "$ORG_MOUNT_DIR:/org:ro"
+YAML
+COMPOSE=(docker compose -p "$PROJECT" -f "$COMPOSE_FILE" -f "$ORG_MOUNT_OVERRIDE")
 RUN_ID=""
 TORN_DOWN=0
 
@@ -91,6 +124,7 @@ teardown() {
   ids="$(stack_workers)"
   [[ -n "$ids" ]] && docker rm -f $ids >/dev/null 2>&1 || true
   docker volume rm -f "$SCRATCH_VOLUME" >/dev/null 2>&1 || true
+  rm -rf "$ORG_MOUNT_DIR"
 }
 trap teardown EXIT INT TERM
 
