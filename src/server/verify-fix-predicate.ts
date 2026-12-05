@@ -17,7 +17,7 @@ import type { ImpactStep } from './oracle-invariants.ts'
 import type { PolicyJudgeDecision } from './policy-judge.ts'
 import type { ProofReceipt } from './proof-receipt.ts'
 import type { RetestVerdict, VerifyReplaySpecParams } from './verify/replay/replay-verifier.ts'
-import { assessRetestHealth, calibrateAnonRedirects, classifyRetestArmOutcome, decodeRetestStatusesAsOutcomes, encodeRetestOutcomesAsStatuses, isDeniedRetestOutcome, observeRetestArm, retestArmOutcome, type RetestArmObservation, type RetestArmOutcome, type RetestExchangeInput, type RetestHealthAssessment } from './retest-health.ts'
+import { assessRetestHealth, calibrateAnonRedirects, classifyRetestArmOutcome, decodeRetestStatusesAsOutcomes, encodeRetestOutcomesAsStatuses, isDeniedRetestOutcome, isTargetGoneRetestOutcome, observeRetestArm, retestArmOutcome, type RetestArmObservation, type RetestArmOutcome, type RetestExchangeInput, type RetestHealthAssessment } from './retest-health.ts'
 import { UNIVERSAL_EVIDENCE_PRIMITIVES, evaluateUniversalPrimitive, resolveUniversalPrimitive, type HostSignedRecord, type UniversalEvidencePrimitive, type UniversalPrimitiveDecision, type UniversalPrimitiveInputMap } from './v8-oracle-families.ts'
 
 const STEP_ROLES = ['setup', 'control', 'probe', 'readback', 'prime', 'refusal_control'] as const
@@ -269,21 +269,50 @@ function armOf(step: CompiledVerifyFixStep, entry: HostTranscriptEntry, refusalK
   return observeRetestArm({ role, authenticated: Boolean(step.actorPersona), expectDenied: step.expectDenied, allowDenied: step.allowDenied, method: step.method }, exchangeOf(entry))
 }
 
-interface CompiledRetestArms { setupArms: RetestArmObservation[]; controlArms: RetestArmObservation[]; probeArms: RetestArmObservation[] }
+interface CompiledRetestArms {
+  setupArms: RetestArmObservation[]; controlArms: RetestArmObservation[]; probeArms: RetestArmObservation[]
+  /** Served-baseline entitled/liveness arms bound to a target-gone-shaped probe (`isTargetGoneRetestOutcome`). */
+  livenessArms: RetestArmObservation[]; goneProbe: boolean
+}
+
+/**
+ * R3-05 #1: a target-gone-shaped probe (`isTargetGoneRetestOutcome`: 404/409/400 — verbatim replay reuses the original,
+ * possibly deleted / consumed IDs) only counts as remediation when a served entitled/liveness arm on the same target
+ * proves it is still live (same origin + path; same method too for `conflict`/`invalid`). Typed 401/403 refusals are unaffected.
+ */
+const pathOnly = (pq: string): string => pq.split(/[?#]/, 1)[0] ?? pq
+const servedBaseline = (s: CompiledVerifyFixStep): boolean =>
+  s.role !== 'probe' && !s.expectDenied && s.baselineStatus !== null && s.baselineStatus >= 200 && s.baselineStatus < 300
+const livesFor = (s: CompiledVerifyFixStep, probe: CompiledVerifyFixStep, outcome: RetestArmOutcome): boolean =>
+  servedBaseline(s) && s.origin === probe.origin && pathOnly(s.pathAndQuery) === pathOnly(probe.pathAndQuery)
+  && (outcome === 'not_found' || s.method === probe.method)
 
 /** Semantic retest arms; probe 3xx targets are calibrated against the anonymous control's auth redirect. */
 function compiledArms(predicate: CompiledVerifyFixPredicate, entryOf: (id: string) => HostTranscriptEntry): CompiledRetestArms {
   const kind = predicate.primitiveConfig?.refusalControlKind
   const arms = predicate.steps.map(s => ({ step: s, arm: armOf(s, entryOf(s.id), kind) }))
   const controlArms = arms.filter(a => a.step.role === 'control' || a.step.role === 'refusal_control').map(a => a.arm)
+  const probes = arms.filter(a => a.step.role === 'probe'), probeArms = calibrateAnonRedirects(controlArms, probes.map(a => a.arm))
+  const gone = probes.flatMap((p, i) => {
+    const outcome = retestArmOutcome(probeArms[i]!)
+    return isTargetGoneRetestOutcome(outcome) ? [{ step: p.step, outcome }] : []
+  })
   return {
     setupArms: arms.filter(a => a.step.role === 'setup' || a.step.role === 'prime' || a.step.role === 'readback').map(a => a.arm),
-    controlArms, probeArms: calibrateAnonRedirects(controlArms, arms.filter(a => a.step.role === 'probe').map(a => a.arm)),
+    controlArms, probeArms,
+    livenessArms: arms.filter(a => gone.some(g => livesFor(a.step, g.step, g.outcome))).map(a => a.arm), goneProbe: gone.length > 0,
   }
 }
 
 function assessCompiledHealth(arms: CompiledRetestArms): RetestHealthAssessment {
-  return assessRetestHealth({ deniedRequirePassed: false, setupArms: arms.setupArms, controlArms: arms.controlArms }, { arms: arms.probeArms }, {})
+  // A target-gone-shaped probe is an access-boundary retest that needs every bound liveness arm served (fail closed when none exist).
+  const live = arms.livenessArms, notServed = live.find(a => retestArmOutcome(a) !== 'served')
+  const entitledControlOutcome: RetestArmOutcome = notServed ? retestArmOutcome(notServed) : 'served'
+  const entitled = arms.goneProbe
+    ? { accessBoundary: true, entitledControlPresent: live.length > 0, ...(live.length ? { entitledControlOutcome } : {}) }
+    : {}
+  const baseline = { deniedRequirePassed: false, setupArms: arms.setupArms, controlArms: arms.controlArms, ...entitled }
+  return assessRetestHealth(baseline, { arms: arms.probeArms }, {})
 }
 
 function buildPrimitiveInput(predicate: CompiledVerifyFixPredicate, recOf: (id: unknown) => HostSignedRecord | undefined, verifySignature: (r: HostSignedRecord) => boolean): UniversalPrimitiveInputMap[UniversalEvidencePrimitive] | null {

@@ -135,6 +135,9 @@ const UNAUTH_OUTCOMES: ReadonlySet<RetestArmOutcome> = new Set(['unauthenticated
 
 export function isDeniedRetestOutcome(outcome: RetestArmOutcome): boolean { return DENIAL_OUTCOMES.has(outcome) }
 export function isUnauthenticatedRetestOutcome(outcome: RetestArmOutcome): boolean { return UNAUTH_OUTCOMES.has(outcome) }
+/** Outcomes a deleted / already-consumed target produces exactly like a fix (unlike a typed 401/403/auth-redirect refusal). */
+const TARGET_GONE_OUTCOMES: ReadonlySet<RetestArmOutcome> = new Set(['not_found', 'conflict', 'invalid'])
+export function isTargetGoneRetestOutcome(outcome: RetestArmOutcome): boolean { return TARGET_GONE_OUTCOMES.has(outcome) }
 
 /** Status-only fallback (no response body / request context available). */
 export function retestOutcomeFromStatus(status: number | null): RetestArmOutcome {
@@ -439,12 +442,20 @@ export function assessRetestHealth(
     return unhealthy('probe_unhealthy', 'probe_unhealthy', probeArms.proofFailureReason || 'Deterministic proof-of-execution check could not confirm remediation on retest.')
   }
 
-  // 5. Access / disclosure boundary checks.
-  if (baseline.accessBoundary) {
+  // 5. Access / disclosure boundary checks. R3-05 #4 (fail closed): a target-gone-shaped probe (404/409/400) on an
+  // access-boundary or definitive-denial retest is indistinguishable from a deleted / consumed target unless a SERVED
+  // entitled control proves the target is still live; a typed 401/403/auth-redirect refusal needs no liveness witness.
+  if (baseline.accessBoundary || probeArms.requireDefinitiveDenial) {
     const entitledOutcome = baseline.entitledControlOutcome
-      ?? (baseline.entitledControlStatus !== undefined ? retestOutcomeFromStatus(baseline.entitledControlStatus) : undefined)
+      ?? (typeof baseline.entitledControlStatus === 'number' ? retestOutcomeFromStatus(baseline.entitledControlStatus) : undefined)
+    const entitledServed = baseline.entitledControlPresent === true && entitledOutcome === 'served'
     if (baseline.entitledControlPresent === false || (entitledOutcome !== undefined && entitledOutcome !== 'served')) {
       return unhealthy('control_status_unhealthy', 'baseline_unhealthy', 'Entitled control arm was not served (HTTP 2xx with a successful protocol envelope).')
+    }
+    const gone = probes.find(step => isTargetGoneRetestOutcome(retestArmOutcome(step)))
+    if (gone && !entitledServed) {
+      return unhealthy('control_status_unhealthy', 'baseline_unhealthy',
+        `Probe arm "${gone.role}" returned ${describeArm(gone)} with no served entitled control; the target may be gone or consumed, not fixed.`)
     }
   }
   if (probeArms.requireDefinitiveDenial) {
@@ -646,6 +657,17 @@ export function classifyRetestHealth(execution: FloorRecipeExecution): RetestHea
   return baseHealth
 }
 
+/**
+ * Entitled-control view for adapters whose control arms are untyped (any served control arm is the entitled one).
+ * Without one the entitlement stays unknown: a typed refusal can still be `fixed`, a target-gone-shaped probe cannot.
+ */
+function entitledControlOf(
+  controlArms: readonly RetestArmObservation[],
+): Pick<RetestBaselineInput, 'entitledControlPresent' | 'entitledControlOutcome'> {
+  const served = controlArms.some(arm => retestArmOutcome(arm) === 'served')
+  return served ? { entitledControlPresent: true, entitledControlOutcome: 'served' } : {}
+}
+
 const ACCESS_READ_CLASS_RE = /\b(?:bola|idor|bfla|authz|authorization|access|disclosure|cross[_-]?tenant[_-]?read)\b/i
 const AUTH_BOUNDARY_CLASS_RE = /\b(?:auth[_-]?bypass|cwe-287|cwe-306)\b/i
 
@@ -748,7 +770,8 @@ export function assessDeclarativeRetestHealth(
       requireControlArm: specKind === 'http_chain' || controlArms.length > 0 || probeArmsList.length > 0,
       missingControlReason: 'Declarative retest executed no control arm to prove baseline health.',
       controlPassed: replay.outcome.controlPassed,
-      accessBoundary: isAccessRead && controlArms.some(arm => retestArmOutcome(arm) === 'served'),
+      accessBoundary: isAccessRead,
+      ...entitledControlOf(controlArms),
     },
     {
       arms: probeArmsList,
@@ -841,6 +864,8 @@ export function buildAgentScriptRetestInputs(input: {
       controlArms,
       requireControlArm: true,
       missingControlReason: 'Agent-script retest executed no control arm to prove baseline health.',
+      accessBoundary: isAccessRead,
+      ...entitledControlOf(controlArms),
     },
     probeArms: {
       arms: probeArmsList,
