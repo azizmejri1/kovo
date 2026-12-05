@@ -13,6 +13,8 @@
  *  - `dispose()`: deterministic graceful shutdown of all active runs, OOB relay/broker, and store.
  */
 import { resolve } from 'node:path'
+import { loadKovoConfig } from './app/config/index.ts'
+import type { KovoConfig } from './app/config/index.ts'
 import { CanaryBroker } from './boundary/transport/canary-broker.ts'
 import {
   configureGlobalKillSwitch,
@@ -139,6 +141,8 @@ function getSharedStoreSlot(dir: string, autoRecover = true): Store {
 
 export class AppRuntime {
   readonly dataDir: string
+  /** C15: deeply frozen typed `KovoConfig`, loaded once per runtime at the composition root. */
+  readonly config: Readonly<KovoConfig> = loadKovoConfig()
   readonly killSwitch: GlobalKillSwitch
   readonly runs = new Map<string, RunContext>()
   /** W4-B1: frozen confirmation-kernel facade (pure synchronous verdict core; D6=B). */
@@ -162,7 +166,7 @@ export class AppRuntime {
   private startupRecovered = false
 
   constructor(options: AppRuntimeOptions = {}) {
-    this.dataDir = resolve(options.dataDir ?? dataDirectory())
+    this.dataDir = resolve(options.dataDir ?? this.config.safety.dataDir)
     this.useSharedStoreRegistry = options.useSharedStoreRegistry ?? false
     this.storeFactory = options.storeFactory
     this.defaultDrainTimeoutMs = options.defaultDrainTimeoutMs
