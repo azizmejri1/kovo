@@ -609,7 +609,7 @@ function persistHostClaim(
       claimedDelta: reason.slice(0, 400),
     },
     verification: {
-      confirmed: true,
+      confirmed: outcome.confirmed,
       vulnClass: input.custody.oracle,
       rule: `kernel:${outcome.oracleId}`,
       reason: reason.slice(0, 400),
