@@ -1,13 +1,7 @@
 /**
- * C17-E6 witness replay PLAN — pure (no transport) half of `TraceWitnessReplayer` (`trace-witness-replayer.ts`).
- *
- * Resolves the cited trace into an ordered replay plan: terminal + ordered attacker hops, the victim setup (cited, else
- * back-resolved from the session log: the latest earlier write by another approved persona whose response minted an id
- * the terminal carries), victim seed slots (value-flow only; enum-shaped tokens keep their recorded value), and a victim
- * readback (same template / operation, else bound to the victim entity, else a later query returning an id the terminal
- * minted). A same-tenant persona running the SAME operation is a privileged witness (RBAC control), never a victim
- * setup; with no victim setup at all, an `intra_tenant_rbac_bfla` trace with a same-tenant privileged persona plans
- * setup-free (privileged control + readbacks by that persona). No verdict here: the untouched kernel decides.
+ * C17-E6 + C21-W0e witness replay PLAN — pure (no transport) half of `TraceWitnessReplayer`.
+ * Resolves victim setup (or back-resolution), 4 AuthZ modes (`victim_seed`, `baseline_read`,
+ * `secondary_fk_write`, `hop_cap_auth`, plus setup-free RBAC), auto tenant headers, and readbacks.
  */
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
@@ -17,6 +11,19 @@ import { decodeTemplate, type CompiledRequestTemplate } from '../../protocol/req
 import type { SlotNode } from '../../protocol/slot-codec.ts'
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
 import { VERIFY_PAYLOAD_MAX_LEAF_DEPTH } from '../../run-safety-budgets.ts'
+import {
+  CREDENTIAL_HEADERS,
+  detectHopMintedCredentialRef,
+  extractFlightAwareJsonLeaves,
+  NON_TENANT_HEADERS,
+  planAuthzWitnessMode,
+  type AuthzWitnessMode,
+  type BaselineReadPlan,
+  type HopCredentialBinding,
+  type SecondaryFkWriteModePlan,
+} from './trace-witness-modes.ts'
+
+export { CREDENTIAL_HEADERS, type AuthzWitnessMode, type HopCredentialBinding }
 
 export const WITNESS_REPLAY_ROUNDS = 2
 // kovo-cap: physical:WITNESS_REPLAY_EGRESS_GUARD — cited exchanges re-executed per round (bounds target egress).
@@ -30,20 +37,19 @@ export const MAX_JSON_LEAVES = 4096
 const DETAIL_CHARS = 240
 // kovo-cap: render:longest single-token value treated as a closed-set (enum-shaped) slot value
 const ENUM_TOKEN_CHARS = 32
-/** Wire credential headers are owned by the broker (persona injection), never cloned from the recorded frame. */
-const BROKER_OWNED_HEADERS: ReadonlySet<string> = new Set(
-  'authorization proxy-authorization cookie content-length host'.split(' '),
-)
-/** Credential-bearing headers: never attested as rebindable slots, never carried by the anon control. */
-export const CREDENTIAL_HEADERS: ReadonlySet<string> = new Set(
-  'authorization proxy-authorization cookie x-api-key x-auth-token'.split(' '),
-)
-/** Single-case identifier-shaped token (`owner`, `ACTIVE`, `in_review`, `doc_9f2c`): a closed-set value, not free text. */
+const STRIPPED_TEMPLATE_HEADERS: ReadonlySet<string> = new Set([
+  ...'authorization proxy-authorization cookie content-length host'.split(' '),
+  ...CREDENTIAL_HEADERS,
+])
+const NON_BROKER_CRED_HEADERS: ReadonlySet<string> = new Set(['x-api-key', 'x-auth-token'])
 const ENUM_SHAPE_RE = /^(?:[a-z0-9]+(?:[_.:-][a-z0-9]+)*|[A-Z0-9]+(?:[_.:-][A-Z0-9]+)*)$/
 export const ANON_PRINCIPAL = 'anon'
 
 export type WitnessArm =
   | 'victim_setup'
+  | 'victim_baseline_read'
+  | 'attacker_baseline_read'
+  | 'attacker_own_fk_control'
   | 'privileged_control'
   | 'readback_before'
   | 'attacker_probe'
@@ -71,6 +77,7 @@ export interface WitnessReplaysExecutedEvent {
   readonly rounds: number
   readonly exchangesExecuted: number
   readonly mode: 'read' | 'write'
+  readonly witnessMode: AuthzWitnessMode
   readonly transport: string
   readonly arms: readonly WitnessArm[]
   readonly victimSeedSlots: number
@@ -85,19 +92,16 @@ export interface WitnessReplayRound {
   readonly mintLedger: readonly HostCanaryMintRecord[]
   readonly victimCanary: string
   readonly mutationCanary: string | null
-  /** Exchange id per synthesized arm (`victim_setup` = first setup exchange). */
   readonly arms: Readonly<Partial<Record<WitnessArm, string>>>
-  /** Replayed attacker hop exchange ids (recorded order, terminal excluded). */
   readonly hops: readonly string[]
-  /** Host capability handles minted by the hops and bound into later frames (`cap:hop_<k>:<path>`). */
   readonly capabilities: readonly string[]
-  /** Terminal-frame slots rebound to the fresh victim entity minted by this round's setup. */
   readonly reboundEntityIds: number
 }
 
 export interface WitnessReplaySuccess {
   readonly ok: true
   readonly mode: 'read' | 'write'
+  readonly witnessMode: AuthzWitnessMode
   readonly operationKey: string
   readonly transport: string
   readonly terminal: {
@@ -119,23 +123,20 @@ export interface WitnessReplayFailure {
 export type WitnessReplayResult = WitnessReplaySuccess | WitnessReplayFailure
 
 export interface ReplayTraceInput {
-  /** Log holding the investigator's broker-recorded working exchanges. */
   readonly sourceLog: HostFactLog
   readonly exchangeIds: readonly string[]
   readonly terminalExchangeId?: string
-  /** Ordered attacker hops (<= `MAX_ATTACKER_HOPS`); the last is the terminal unless `terminalExchangeId` is set. */
   readonly attackerSteps?: readonly string[]
-  /** Declared hop capability slots sealed per round (else the response diff decides what a hop re-issues). */
   readonly seals?: readonly { readonly exchangeId: string; readonly jsonPath: string }[]
-  /** Attested tenant-context header names (honored only when recorded on the frame; never credential headers). */
   readonly allowHeaderNames?: readonly string[]
-  /** Setup-response JSON path (`/id`, `data.id`) that pins the victim entity when several fresh slots compete. */
+  readonly observedTenantHeaders?: readonly string[]
+  readonly personaLedger?: {
+    listTenantHeaders(): readonly { headerName: string; value: string; tenant: string }[]
+  } | null
   readonly entitySlot?: string
   readonly personas: ReadonlyMap<string, ResolvedPersona>
   readonly transport: LiveChoreographTransport
-  /** Same-tenant persona at least as privileged as the required role (RBAC `privileged_control` arm). */
   readonly privilegedPersona?: string
-  /** Requested kernel oracle: setup-free same-tenant plans are only built for `intra_tenant_rbac_bfla` (or omitted). */
   readonly oracle?: string
   readonly rounds?: number
   readonly emit?: (event: WitnessReplaysExecutedEvent) => void
@@ -149,21 +150,17 @@ export interface TraceStep {
 export interface TracePlan {
   readonly terminal: TraceStep
   readonly hops: readonly TraceStep[]
-  /** Victim setup + attacker hops in recorded order (replayed before the arms). */
   readonly prelude: readonly TraceStep[]
   readonly readback: TraceStep | null
-  /** Victim persona; for a setup-free RBAC plan, the same-tenant privileged persona owning the readbacks. */
   readonly victimPersona: string
   readonly privilegedPersona: string | null
-  /**
-   * The anon control replays the probe's exact multiplexed body (mutation canary included): the kernel's non-REST
-   * same-object anon control is byte-equal on the body. RBAC keeps stripping it (its marker-provenance rule).
-   */
   readonly anonKeepsMutation: boolean
   readonly mode: 'read' | 'write'
-  /** Per setup step: body slot paths carrying victim data that flowed onward. */
+  readonly witnessMode: AuthzWitnessMode
+  readonly baselineRead: BaselineReadPlan | null
+  readonly secondaryFk: SecondaryFkWriteModePlan | null
+  readonly hopCredentialBindings: readonly HopCredentialBinding[]
   readonly seedSlots: ReadonlyMap<TraceStep, readonly string[]>
-  /** Victim anchor: the setup step whose minted entity the terminal binds (null for a setup-free RBAC plan). */
   readonly anchor: TraceStep | null
 }
 
@@ -221,82 +218,52 @@ function templateOf(
   const attested = new Set<string>()
   for (const [k, v] of Object.entries(fact.requestHeaders)) {
     const lower = k.toLowerCase()
-    if (BROKER_OWNED_HEADERS.has(lower)) continue
+    if (STRIPPED_TEMPLATE_HEADERS.has(lower)) continue
     headers[k] = v
     if (allow?.has(lower) && !CREDENTIAL_HEADERS.has(lower)) attested.add(lower)
   }
+  const body =
+    fact.rawRequestBody !== null && fact.rawRequestBody.length > 0 ? fact.rawRequestBody : undefined
   return decodeTemplate({
     origin: fact.origin,
     method: fact.method,
     path: fact.pathAndQuery,
     headers,
-    ...(fact.rawRequestBody !== null && fact.rawRequestBody.length > 0
-      ? { body: fact.rawRequestBody }
-      : {}),
+    ...(body !== undefined ? { body } : {}),
     ...(attested.size > 0 ? { allowHeaderNames: attested } : {}),
   })
 }
 
-/** Bounded JSON leaf walk; `truncated` marks a body past `MAX_JSON_LEAVES` / `VERIFY_PAYLOAD_MAX_LEAF_DEPTH`. */
 export interface JsonLeafWalk {
   readonly leaves: Map<string, string>
   readonly truncated: boolean
 }
 
-/** Path-keyed scalar leaves of a JSON document (bounded walk; never silently truncated — see `truncated`). */
-export function jsonLeaves(raw: string | null | undefined): JsonLeafWalk {
-  const leaves = new Map<string, string>()
-  let truncated = false
-  if (!raw) return { leaves, truncated }
-  let root: unknown
-  try {
-    root = JSON.parse(raw)
-  } catch {
-    return { leaves, truncated }
-  }
-  const walk = (node: unknown, path: string, depth: number): void => {
-    if (truncated) return
-    if (node !== null && typeof node === 'object') {
-      const entries = Object.entries(node as Record<string, unknown>)
-      if (depth >= VERIFY_PAYLOAD_MAX_LEAF_DEPTH) {
-        truncated = entries.length > 0
-        return
-      }
-      for (const [k, v] of entries) walk(v, `${path}/${k}`, depth + 1)
-    } else if (typeof node === 'string' || typeof node === 'number') {
-      if (leaves.size >= MAX_JSON_LEAVES) truncated = true
-      else leaves.set(path, String(node))
-    }
-  }
-  walk(root, '', 0)
-  return { leaves, truncated }
+export function jsonLeaves(
+  raw: string | null | undefined,
+  responseHeaders?: Readonly<Record<string, string>> | null,
+): JsonLeafWalk {
+  return extractFlightAwareJsonLeaves(raw, responseHeaders, MAX_JSON_LEAVES)
 }
 
-/** Fail closed when a frame's JSON response exceeds the leaf walk ceiling (ids past it would be silently dropped). */
 export function leafLimitFailure(
   walk: JsonLeafWalk,
   what: string,
   key: string | null,
 ): WitnessReplayFailure | null {
-  return walk.truncated
-    ? fail(
-        'response_leaf_limit_exceeded',
-        `${what} response exceeds ${MAX_JSON_LEAVES} JSON leaves or depth ${VERIFY_PAYLOAD_MAX_LEAF_DEPTH}`,
-        key,
-      )
-    : null
+  const msg = `${what} response exceeds ${MAX_JSON_LEAVES} JSON leaves or depth ${VERIFY_PAYLOAD_MAX_LEAF_DEPTH}`
+  return walk.truncated ? fail('response_leaf_limit_exceeded', msg, key) : null
 }
 
-/** Normalize a declared JSON path (`$.a.b[0]`, `a.b.0`, `/a/b/0`) to the `jsonLeaves` pointer form. */
 export function jsonPointer(raw: string): string {
   const segs = segments(raw.trim().replace(/^\$/, ''))
   return segs.length > 0 ? `/${segs.join('/')}` : ''
 }
 
-/** Values a setup step's response minted (server-side: never data the step's own request sent). */
 function mintedValues(s: TraceStep): string[] {
   const sent = requestText(s)
-  return [...jsonLeaves(s.fact.rawResponseBody).leaves.values()].filter(v => !sent.includes(v))
+  const leaves = jsonLeaves(s.fact.rawResponseBody, s.fact.responseHeaders).leaves
+  return [...leaves.values()].filter(v => !sent.includes(v))
 }
 
 const tenantOf = (input: ReplayTraceInput, persona: string): string =>
@@ -304,9 +271,8 @@ const tenantOf = (input: ReplayTraceInput, persona: string): string =>
 const sameTenant = (input: ReplayTraceInput, a: string, b: string): boolean =>
   tenantOf(input, a) !== '' && tenantOf(input, a) === tenantOf(input, b)
 const responseValues = (s: TraceStep): Set<string> =>
-  new Set(jsonLeaves(s.fact.rawResponseBody).leaves.values())
+  new Set(jsonLeaves(s.fact.rawResponseBody, s.fact.responseHeaders).leaves.values())
 
-/** Approved-persona source-log exchanges (not cited) other than the terminal persona, in recorded order. */
 function uncitedSteps(
   input: ReplayTraceInput,
   terminal: TraceStep,
@@ -314,23 +280,16 @@ function uncitedSteps(
   allow: ReadonlySet<string> | undefined,
   keep: (f: Readonly<HostExchangeFact>) => boolean,
 ): TraceStep[] {
-  return input.sourceLog
-    .orderedExchanges()
-    .filter(
-      f =>
-        !cited.has(f.exchangeId) &&
-        typeof f.actor === 'string' &&
-        f.actor !== terminal.persona &&
-        input.personas.has(f.actor) &&
-        keep(f),
-    )
-    .map(f => ({ fact: f, persona: f.actor as string, tpl: templateOf(f, allow) }))
+  const out: TraceStep[] = []
+  for (const f of input.sourceLog.orderedExchanges()) {
+    const ok =
+      typeof f.actor === 'string' && f.actor !== terminal.persona && input.personas.has(f.actor)
+    if (ok && !cited.has(f.exchangeId) && keep(f))
+      out.push({ fact: f, persona: f.actor as string, tpl: templateOf(f, allow) })
+  }
+  return out
 }
 
-/**
- * Victim-setup back-resolution: the latest uncited earlier write by another approved persona whose RESPONSE minted
- * a value the terminal request carries (the investigator observed the id in a script and cited only the probe).
- */
 function backResolveSetup(
   input: ReplayTraceInput,
   terminal: TraceStep,
@@ -340,45 +299,29 @@ function backResolveSetup(
   const carried = carriedValues([terminal])
   const earlier = uncitedSteps(input, terminal, cited, allow, f => f.seq < terminal.fact.seq)
   for (const s of earlier.reverse()) {
-    if (s.tpl.decoded.isReadOperation) continue
-    if (mintedValues(s).some(v => carried.has(v))) return s
+    if (!s.tpl.decoded.isReadOperation && mintedValues(s).some(v => carried.has(v))) return s
   }
   return null
 }
 
-/** Lower-cased camelCase words of an identifier (`createApiKey` -> create, api, key); structural, no lexicon. */
-function identWords(ident: string): string[] {
-  const out: string[] = []
-  let cur = ''
-  for (const ch of ident) {
-    const upper = ch !== ch.toLowerCase()
-    const sep = !/[A-Za-z0-9]/.test(ch)
-    if ((upper || sep) && cur) out.push(cur)
-    if (upper || sep) cur = sep ? '' : ch.toLowerCase()
-    else cur += ch
-  }
-  if (cur) out.push(cur)
-  return out
-}
+const identWords = (ident: string): string[] =>
+  ident
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean)
 
-/** GraphQL entity stem: a root field minus its leading verb word (`createApiKey` -> `apikey`; one word stays whole). */
 const gqlStem = (field: string): string => {
   const w = identWords(field)
   return (w.length > 1 ? w.slice(1) : w).join('')
 }
-const opParts = (tpl: CompiledRequestTemplate): { kind: string; names: string[] } => {
+const opParts = (tpl: CompiledRequestTemplate) => {
   const [, kind = '', names = ''] = tpl.decoded.opId.split(':')
   return { kind, names: names.split(',').filter(Boolean) }
 }
-const mountOf = (pathTemplate: string): string =>
-  pathTemplate.slice(0, pathTemplate.lastIndexOf('/'))
+const mountOf = (p: string): string => p.slice(0, p.lastIndexOf('/'))
 
-/**
- * Same-resource read family of a multiplexed write (the replayer re-issues it before AND after the probe):
- *   - tRPC `<mount>/<router>.<proc>` -> a single-procedure read query on the same mount and router prefix;
- *   - GraphQL mutation -> a query on the same endpoint whose root field shares the mutation's entity stem;
- *   - Next.js Server Action `POST /<page>#next-action:<id>` -> a REST read of the same page.
- */
+/** Same-resource read family of a multiplexed write (tRPC router, GraphQL stem, Next-Action page/API/Flight). */
 function sameFamilyRead(terminal: TraceStep, s: TraceStep): boolean {
   const t = terminal.tpl.decoded
   const r = s.tpl.decoded
@@ -393,35 +336,40 @@ function sameFamilyRead(terminal: TraceStep, s: TraceStep): boolean {
     if (r.transport !== 'graphql' || r.key.pathTemplate !== t.key.pathTemplate) return false
     const stems = opParts(terminal.tpl).names.map(gqlStem).filter(Boolean)
     const read = opParts(s.tpl)
-    if (read.kind !== 'query') return false
-    return read.names.some(n => stems.some(st => n.toLowerCase().includes(st)))
+    return (
+      read.kind === 'query' && read.names.some(n => stems.some(st => n.toLowerCase().includes(st)))
+    )
   }
-  if (t.transport === 'next-action')
-    return r.transport === 'rest' && r.key.pathTemplate === t.key.pathTemplate
+  if (t.transport === 'next-action') {
+    if (r.transport !== 'rest' || !r.isReadOperation) return false
+    if (r.key.pathTemplate === t.key.pathTemplate || r.key.pathTemplate.startsWith('/api/'))
+      return true
+    return Object.entries(s.fact.responseHeaders).some(
+      ([k, v]) =>
+        k.toLowerCase() === 'content-type' && v.toLowerCase().includes('text/x-component'),
+    )
+  }
   return false
 }
 
-/** Mutated-field overlap: request body leaf keys of the write that the read's response also returns. */
 function fieldOverlap(terminal: TraceStep, s: TraceStep): number {
   const sent = new Set(stringBodyLeaves(terminal.tpl).map(l => leafKey(l.path)))
-  const seen = new Set([...jsonLeaves(s.fact.rawResponseBody).leaves.keys()].map(leafKey))
+  const seen = new Set(
+    [...jsonLeaves(s.fact.rawResponseBody, s.fact.responseHeaders).leaves.keys()].map(leafKey),
+  )
   return [...sent].filter(k => seen.has(k)).length
 }
 
 const isOkRead = (s: TraceStep): boolean =>
   s.fact.status !== null && s.fact.status >= 200 && s.fact.status < 300
 
-/** Best same-family read: highest mutated-field overlap, then the latest recorded. */
 function bestFamilyRead(terminal: TraceStep, pool: readonly TraceStep[]): TraceStep | null {
   let best: TraceStep | null = null
   let bestScore = -1
   for (const s of pool) {
     if (!isOkRead(s) || !sameFamilyRead(terminal, s)) continue
     const score = fieldOverlap(terminal, s)
-    if (score >= bestScore) {
-      best = s
-      bestScore = score
-    }
+    if (score >= bestScore) [best, bestScore] = [s, score]
   }
   return best
 }
@@ -441,38 +389,28 @@ function pickReadback(
   victimPersona: string,
   allow: ReadonlySet<string> | undefined,
 ): TraceStep | null {
-  const isVictimRead = (s: TraceStep): boolean =>
+  const isVR = (s: TraceStep) =>
     s.persona === victimPersona && s !== terminal && s.tpl.decoded.isReadOperation
-  const reads = steps.filter(isVictimRead)
+  const reads = steps.filter(isVR)
   const rest = terminal.tpl.decoded.transport === 'rest'
+  const samePath = (s: TraceStep) =>
+    s.tpl.decoded.key.pathTemplate === terminal.tpl.decoded.key.pathTemplate
   const same = reads.find(s =>
-    rest
-      ? s.tpl.decoded.key.pathTemplate === terminal.tpl.decoded.key.pathTemplate
-      : s.tpl.operationKey === terminal.tpl.operationKey,
+    rest ? samePath(s) : s.tpl.operationKey === terminal.tpl.operationKey,
   )
   if (same) return same
-  // Server-minted setup values only (never data the victim itself sent): the shared entity binding.
   const minted = new Set(setup.flatMap(mintedValues))
   const bound = [...carriedValues([terminal])].filter(v => minted.has(v))
   const created = mintedValues(terminal)
-  const binds = (s: TraceStep): boolean => {
-    if (bound.some(v => carriedValues([s]).has(v))) return true
-    if (s.fact.seq <= terminal.fact.seq) return false
-    const seen = responseValues(s)
-    return created.some(v => seen.has(v))
-  }
-  const cited = reads.find(binds)
-  if (cited) return cited
-  const sameEndpoint = (s: TraceStep): boolean =>
-    s.tpl.decoded.key.pathTemplate === terminal.tpl.decoded.key.pathTemplate
-  const citedFamily = bestFamilyRead(terminal, reads)
-  if (citedFamily) return citedFamily
-  if (!rest) {
-    const endpoint = reads.find(sameEndpoint)
-    if (endpoint) return endpoint
-  }
-  // A Server Action carries no read operation of its own: any cited victim read of the trace is its readback.
-  if (terminal.tpl.decoded.transport === 'next-action' && reads.length > 0) return reads.at(-1)!
+  const binds = (s: TraceStep) =>
+    bound.some(v => carriedValues([s]).has(v)) ||
+    (s.fact.seq > terminal.fact.seq && created.some(v => responseValues(s).has(v)))
+  const hit =
+    reads.find(binds) ??
+    bestFamilyRead(terminal, reads) ??
+    (!rest ? reads.find(samePath) : undefined) ??
+    (terminal.tpl.decoded.transport === 'next-action' ? reads.at(-1) : undefined)
+  if (hit) return hit
   const citedIds = new Set(steps.map(s => s.fact.exchangeId))
   const logged = uncitedSteps(
     input,
@@ -480,12 +418,12 @@ function pickReadback(
     citedIds,
     allow,
     f => f.actor === victimPersona,
-  ).filter(isVictimRead)
-  const loggedBound = logged.find(s => binds(s) && (rest || sameEndpoint(s)))
+  ).filter(isVR)
+  const loggedBound = logged.find(s => binds(s) && (rest || samePath(s)))
   if (loggedBound) return loggedBound
-  if (!rest) return bestFamilyRead(terminal, logged)
-  // REST write without a cited read: the victim's run-observed 2xx read of the same collection template.
-  return [...logged].reverse().find(s => isOkRead(s) && sameEndpoint(s)) ?? null
+  return rest
+    ? ([...logged].reverse().find(s => isOkRead(s) && samePath(s)) ?? null)
+    : bestFamilyRead(terminal, logged)
 }
 
 function seedSlotsOf(
@@ -494,13 +432,11 @@ function seedSlotsOf(
   terminalResp: string,
 ): Map<TraceStep, string[]> {
   const out = new Map<TraceStep, string[]>()
-  // Enum-shaped values (roles, states, ids) keep their recorded value whenever a free-text slot exists.
-  const safe = (ls: SlotNode[]): SlotNode[] => {
+  const safe = (ls: SlotNode[]) => {
     const free = ls.filter(l => !isEnumShaped(String(l.value)))
     return free.length > 0 ? free : ls
   }
   for (const s of setup) {
-    // Data (not bindings): never a value the terminal / hop requests themselves carry.
     const leaves = stringBodyLeaves(s.tpl).filter(l => !carried.includes(String(l.value)))
     const leaked = leaves.filter(l => terminalResp.includes(String(l.value)))
     const echoed = leaves.filter(l => (s.fact.rawResponseBody ?? '').includes(String(l.value)))
@@ -508,8 +444,6 @@ function seedSlotsOf(
     if (paths.length > 0) out.set(s, paths)
   }
   if (out.size > 0) return out
-  // No echoed data (e.g. a GraphQL create returning only its id): seed the free-text leaves (never enum-shaped
-  // tokens) of the latest setup write so the kernel, not the planner, decides whether victim data flows.
   for (const s of [...setup].reverse()) {
     const free = stringBodyLeaves(s.tpl).filter(
       l => !carried.includes(String(l.value)) && !isEnumShaped(String(l.value)),
@@ -521,13 +455,72 @@ function seedSlotsOf(
 
 interface PlanSteps {
   readonly allow: ReadonlySet<string> | undefined
+  readonly tenantHeadersByTenant: ReadonlyMap<string, ReadonlyMap<string, string>>
   readonly cited: ReadonlySet<string>
   readonly steps: readonly TraceStep[]
   readonly terminal: TraceStep
   readonly hops: readonly TraceStep[]
 }
 
-/** Why no terminal resolved: an id absent from the fact log vs. a recorded exchange sent by an unapproved actor. */
+function discoverTenantHeaders(input: ReplayTraceInput) {
+  const allow = new Set<string>()
+  const byTenant = new Map<string, Map<string, string>>()
+  const put = (t: string, h: string, v: string) => {
+    if (!t || !v || CREDENTIAL_HEADERS.has(h)) return
+    const m = byTenant.get(t) ?? byTenant.set(t, new Map()).get(t)!
+    if (!m.has(h)) m.set(h, v)
+  }
+  for (const h of [...(input.allowHeaderNames ?? []), ...(input.observedTenantHeaders ?? [])]) {
+    const lc = h.trim().toLowerCase()
+    if (lc && !CREDENTIAL_HEADERS.has(lc)) allow.add(lc)
+  }
+  for (const r of input.personaLedger?.listTenantHeaders() ?? []) {
+    const lc = r.headerName.trim().toLowerCase()
+    if (lc && !CREDENTIAL_HEADERS.has(lc) && allow.add(lc))
+      put(r.tenant.trim().toLowerCase(), lc, r.value.trim())
+  }
+  const perHdr = new Map<string, Map<string, Set<string>>>()
+  for (const f of input.sourceLog.orderedExchanges()) {
+    const t = f.actor ? tenantOf(input, f.actor) : ''
+    if (!t) continue
+    for (const [k, rawV] of Object.entries(f.requestHeaders)) {
+      const lc = k.trim().toLowerCase()
+      if (!rawV.trim() || NON_TENANT_HEADERS.has(lc)) continue
+      const tm = perHdr.get(lc) ?? perHdr.set(lc, new Map()).get(lc)!
+      ;(tm.get(t) ?? tm.set(t, new Set()).get(t)!).add(rawV.trim())
+    }
+  }
+  for (const [lc, tm] of perHdr) {
+    const uniq = [...tm.values()].filter(s => s.size === 1).map(s => [...s][0]!)
+    if (tm.size >= 2 && new Set(uniq).size >= 2) allow.add(lc)
+    const claimed = new Set(uniq)
+    for (const [t, vs] of tm) {
+      const own = vs.size === 1 ? [...vs] : [...vs].filter(v => !claimed.has(v))
+      if (own.length === 1) put(t, lc, own[0]!)
+    }
+  }
+  return { allow: allow.size > 0 ? allow : undefined, tenantHeadersByTenant: byTenant }
+}
+
+function findStaticCredHeader(
+  step: TraceStep,
+  bindings: readonly HopCredentialBinding[],
+  personas: ReadonlyMap<string, ResolvedPersona>,
+): string | null {
+  const p = personas.get(step.persona)
+  const owned = new Set(
+    [p?.headerName, ...Object.keys(p?.extraHeaders ?? {})].map(s => (s ?? '').trim().toLowerCase()),
+  )
+  const bound = new Set(
+    bindings.filter(b => b.consumerExchangeId === step.fact.exchangeId).map(b => b.headerName),
+  )
+  for (const [k, v] of Object.entries(step.fact.requestHeaders)) {
+    const lc = k.trim().toLowerCase()
+    if (v.trim() && NON_BROKER_CRED_HEADERS.has(lc) && !owned.has(lc) && !bound.has(lc)) return lc
+  }
+  return null
+}
+
 function terminalFailure(
   terminalId: string | undefined,
   facts: readonly Readonly<HostExchangeFact>[],
@@ -540,38 +533,33 @@ function terminalFailure(
       `terminal ${terminalId} is not a recorded exchange in the host fact log`,
     )
   const approved = [...personas.keys()].join(', ') || '(none)'
+  const actor = fact.actor ?? ANON_PRINCIPAL
   return fail(
     'terminal_actor_unapproved',
-    `terminal ${fact.exchangeId} was sent by actor "${fact.actor ?? ANON_PRINCIPAL}", not an approved attacker persona (approved: ${approved})`,
+    `terminal ${fact.exchangeId} was sent by actor "${actor}", not an approved attacker persona (approved: ${approved})`,
   )
 }
 
 function resolveSteps(input: ReplayTraceInput): PlanSteps | WitnessReplayFailure {
-  const allow = input.allowHeaderNames?.length
-    ? new Set(input.allowHeaderNames.map(h => h.trim().toLowerCase()).filter(Boolean))
-    : undefined
-  // Fail closed on over-cap chains: silently dropping cited hops would replay a different chain.
+  const { allow, tenantHeadersByTenant } = discoverTenantHeaders(input)
   const hopIds = input.attackerSteps ?? []
-  if (hopIds.length > MAX_ATTACKER_HOPS)
-    return fail(
-      'attacker_steps_limit_exceeded',
-      `${hopIds.length} attackerSteps cited; at most ${MAX_ATTACKER_HOPS} hops are replayed per round`,
-    )
-  // The terminal is always replayed: citing it only via `terminalExchangeId` (not repeated in exchangeIds) is valid.
-  const terminalCite = input.terminalExchangeId ? [input.terminalExchangeId] : []
-  const cited = [...new Set([...input.exchangeIds, ...hopIds, ...terminalCite])]
-  if (cited.length > MAX_TRACE_EXCHANGES)
-    return fail(
-      'trace_exchange_limit_exceeded',
-      `${cited.length} unique exchanges cited; at most ${MAX_TRACE_EXCHANGES} are replayed per round`,
-    )
+  if (hopIds.length > MAX_ATTACKER_HOPS) {
+    const msg = `${hopIds.length} attackerSteps cited; at most ${MAX_ATTACKER_HOPS} hops are replayed per round`
+    return fail('attacker_steps_limit_exceeded', msg)
+  }
+  const termCite = input.terminalExchangeId ? [input.terminalExchangeId] : []
+  const cited = [...new Set([...input.exchangeIds, ...hopIds, ...termCite])]
+  if (cited.length > MAX_TRACE_EXCHANGES) {
+    const msg = `${cited.length} unique exchanges cited; at most ${MAX_TRACE_EXCHANGES} are replayed per round`
+    return fail('trace_exchange_limit_exceeded', msg)
+  }
   const facts = input.sourceLog.orderedExchanges(cited)
   if (facts.length === 0)
     return fail('trace_not_found', 'none of the cited exchange ids exist in the host fact log')
   const steps: TraceStep[] = facts
     .filter(f => typeof f.actor === 'string' && input.personas.has(f.actor))
     .map(f => ({ fact: f, persona: f.actor as string, tpl: templateOf(f, allow) }))
-  const byId = (id: string): TraceStep | undefined => steps.find(s => s.fact.exchangeId === id)
+  const byId = (id: string) => steps.find(s => s.fact.exchangeId === id)
   const terminalId = input.terminalExchangeId ?? hopIds.at(-1)
   const terminal = terminalId ? byId(terminalId) : steps.at(-1)
   if (!terminal) return terminalFailure(terminalId, facts, input.personas)
@@ -580,19 +568,17 @@ function resolveSteps(input: ReplayTraceInput): PlanSteps | WitnessReplayFailure
   for (const id of hopIds) {
     if (id === terminal.fact.exchangeId) continue
     const hop = byId(id)
-    const detail = `attacker step ${id} is not an approved-persona exchange before the terminal`
-    if (!hop || hop.fact.seq >= terminal.fact.seq) return fail('attacker_step_invalid', detail, key)
+    const msg = `attacker step ${id} is not an approved-persona exchange before the terminal`
+    if (!hop || hop.fact.seq >= terminal.fact.seq) return fail('attacker_step_invalid', msg, key)
     hops.push(hop)
   }
   hops.sort((a, b) => a.fact.seq - b.fact.seq)
-  return { allow, cited: new Set(cited), steps, terminal, hops }
+  return { allow, tenantHeadersByTenant, cited: new Set(cited), steps, terminal, hops }
 }
 
-/** Setup-free RBAC is only built when the caller asked for (or left open) the intra-tenant RBAC oracle. */
 const allowsSetupFree = (oracle: string | undefined): boolean =>
   oracle === undefined || oracle === 'intra_tenant_rbac_bfla'
 
-/** Non-REST, non-RBAC writes keep the probe body byte-identical in the anon control (see `anonKeepsMutation`). */
 function anonKeepsMutation(input: ReplayTraceInput, terminal: TraceStep, victim: string): boolean {
   if (terminal.tpl.decoded.transport === 'rest') return false
   const rbac = input.oracle
@@ -601,11 +587,6 @@ function anonKeepsMutation(input: ReplayTraceInput, terminal: TraceStep, victim:
   return !rbac
 }
 
-/**
- * A lower-role member's write that SUCCEEDED (2xx, semantic `ok`: no GraphQL / tRPC error envelope) is a setup-free
- * admin-mutation BFLA witness under an explicit `intra_tenant_rbac_bfla` request: the operation acts on the tenant
- * itself (settings, SSO, team), so it needs no victim-created seed object. The kernel still decides (premise, controls).
- */
 function isSetupFreeAdminMutation(
   input: ReplayTraceInput,
   terminal: TraceStep,
@@ -614,134 +595,156 @@ function isSetupFreeAdminMutation(
   if (input.oracle !== 'intra_tenant_rbac_bfla' || terminal.tpl.decoded.isReadOperation)
     return false
   if (!sameTenant(input, privilegedPersona, terminal.persona)) return false
-  const { status, responseHeaders, rawResponseBody } = terminal.fact
+  const { status, responseHeaders: headers, rawResponseBody: body } = terminal.fact
   if (status === null || status < 200 || status >= 300) return false
-  const res = decodeProtocolResponse(terminal.tpl.decoded, {
-    status,
-    headers: responseHeaders,
-    ...(rawResponseBody !== null ? { body: rawResponseBody } : {}),
-  })
-  return res.outcome === 'ok'
-}
-
-/** Setup-free intra-tenant RBAC: privileged control + readbacks by the same-tenant privileged persona. */
-function setupFreePlan(
-  input: ReplayTraceInput,
-  steps: readonly TraceStep[],
-  resolved: PlanSteps,
-  privilegedPersona: string,
-  mode: 'read' | 'write',
-): TracePlan {
-  const { allow, terminal, hops } = resolved
-  const readback = pickReadback(input, steps, terminal, [], privilegedPersona, allow)
-  return {
-    terminal,
-    hops,
-    prelude: hops,
-    readback,
-    victimPersona: privilegedPersona,
-    privilegedPersona,
-    anonKeepsMutation: false,
-    mode,
-    seedSlots: new Map(),
-    anchor: null,
-  }
+  return (
+    decodeProtocolResponse(terminal.tpl.decoded, {
+      status,
+      headers,
+      ...(body !== null ? { body } : {}),
+    }).outcome === 'ok'
+  )
 }
 
 export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFailure {
   const resolved = resolveSteps(input)
   if (isFailure(resolved)) return resolved
-  const { allow, cited, steps, terminal, hops } = resolved
+  const { allow, tenantHeadersByTenant, cited, steps, terminal, hops } = resolved
   const key = terminal.tpl.operationKey
-  const overLimit = (frames: readonly TraceStep[]): WitnessReplayFailure | null =>
-    frames
-      .map(s =>
-        leafLimitFailure(
-          jsonLeaves(s.fact.rawResponseBody),
-          `recorded exchange ${s.fact.exchangeId}`,
-          key,
-        ),
+  const overLimit = (frames: readonly TraceStep[]): WitnessReplayFailure | null => {
+    for (const s of frames) {
+      const f = leafLimitFailure(
+        jsonLeaves(s.fact.rawResponseBody, s.fact.responseHeaders),
+        `recorded exchange ${s.fact.exchangeId}`,
+        key,
       )
-      .find(f => f !== null) ?? null
-  const chainOverLimit = overLimit([terminal, ...hops])
-  if (chainOverLimit) return chainOverLimit
+      if (f) return f
+    }
+    return null
+  }
+  const chainErr = overLimit([terminal, ...hops])
+  if (chainErr) return chainErr
+  const hopCreds = [
+    ...hops.flatMap((h, i) => detectHopMintedCredentialRef(hops.slice(0, i), h)),
+    ...detectHopMintedCredentialRef(hops, terminal),
+  ]
+  for (const s of [...hops, terminal]) {
+    const bad = findStaticCredHeader(s, hopCreds, input.personas)
+    if (bad)
+      return fail(
+        'capability_unbound',
+        `static or unminted credential in header ${bad} is not bound to an earlier hop in this round`,
+        key,
+      )
+  }
   const before = steps.filter(
     s => s.fact.seq < terminal.fact.seq && s.persona !== terminal.persona && !hops.includes(s),
   )
-  // A same-tenant persona running the SAME operation is a privileged witness (RBAC control), never a victim setup.
   const witnesses = before.filter(
     s => s.tpl.operationKey === key && sameTenant(input, s.persona, terminal.persona),
   )
-  const configured =
-    input.privilegedPersona && input.privilegedPersona !== terminal.persona
+  const priv =
+    witnesses.at(-1)?.persona ??
+    (input.privilegedPersona && input.privilegedPersona !== terminal.persona
       ? input.privilegedPersona
-      : null
-  const privilegedPersona = witnesses.at(-1)?.persona ?? configured
+      : null)
   const candidates = before.filter(s => !witnesses.includes(s))
-  let victimPersona = candidates.find(s => !s.tpl.decoded.isReadOperation)?.persona
-  let setup = candidates.filter(s => s.persona === victimPersona && !s.tpl.decoded.isReadOperation)
-  if (!victimPersona) {
+  let victim = candidates.find(s => !s.tpl.decoded.isReadOperation)?.persona
+  let setup = candidates.filter(s => s.persona === victim && !s.tpl.decoded.isReadOperation)
+  if (!victim) {
     const found = backResolveSetup(input, terminal, cited, allow)
-    if (found) {
-      victimPersona = found.persona
-      setup = [found]
-    }
+    if (found) [victim, setup] = [found.persona, [found]]
   }
-  const setupOverLimit = overLimit(setup)
-  if (setupOverLimit) return setupOverLimit
+  const setupErr = overLimit(setup)
+  if (setupErr) return setupErr
   const mode = terminal.tpl.decoded.isReadOperation ? 'read' : 'write'
-  if (!victimPersona) {
-    const free =
-      allowsSetupFree(input.oracle) &&
-      privilegedPersona &&
-      sameTenant(input, privilegedPersona, terminal.persona)
-    if (!free)
-      return fail(
-        'no_victim_setup',
-        `no victim-persona write before the terminal (cited or in the session log) emits an id the terminal carries, and no same-tenant privileged persona is available for an RBAC control`,
-        key,
-      )
-    return setupFreePlan(input, steps, resolved, privilegedPersona, mode)
-  }
-  if (hops.some(h => h.persona === victimPersona))
-    return fail('attacker_step_invalid', 'an attacker step was sent by the victim persona', key)
   const carried = [terminal, ...hops].map(requestText).join('\n')
-  const allSeeds = seedSlotsOf(setup, carried, terminal.fact.rawResponseBody ?? '')
-  if (
-    allSeeds.size === 0 &&
-    privilegedPersona &&
-    isSetupFreeAdminMutation(input, terminal, privilegedPersona)
+  const allSeeds = victim
+    ? seedSlotsOf(setup, carried, terminal.fact.rawResponseBody ?? '')
+    : new Map<TraceStep, string[]>()
+  const samePriv = Boolean(priv && sameTenant(input, priv, terminal.persona))
+  const hasSetupFreeRbac =
+    samePriv &&
+    ((!victim && allowsSetupFree(input.oracle)) ||
+      (Boolean(victim) && allSeeds.size === 0 && isSetupFreeAdminMutation(input, terminal, priv!)))
+  const decision = planAuthzWitnessMode(
+    {
+      sourceLog: input.sourceLog,
+      personas: input.personas,
+      steps,
+      terminal,
+      hops,
+      ...(input.oracle ? { oracle: input.oracle } : {}),
+      hasVictimSeedSetup: Boolean(victim && allSeeds.size > 0),
+      hasSetupFreeRbac,
+      allowedTenantHeaders: allow ?? new Set(),
+      tenantHeadersByTenant,
+      templateOf: f => templateOf(f, allow),
+    },
+    hopCreds,
   )
-    return setupFreePlan(input, steps, resolved, privilegedPersona, mode)
-  if (allSeeds.size === 0)
+  const mkPlan = (victimPersona: string, extra: Partial<TracePlan>): TracePlan => ({
+    terminal,
+    hops,
+    prelude: hops,
+    readback: null,
+    victimPersona,
+    privilegedPersona: priv,
+    anonKeepsMutation: false,
+    mode,
+    witnessMode: decision.witnessMode,
+    baselineRead: null,
+    secondaryFk: null,
+    hopCredentialBindings: hopCreds,
+    seedSlots: new Map(),
+    anchor: null,
+    ...extra,
+  })
+  const anchorBase = decision.secondaryFk?.victimBaseline ?? decision.baselineRead?.victimBaseline
+  if (anchorBase) {
+    const baseErr = overLimit([anchorBase])
+    if (baseErr) return baseErr
+    if (hops.some(h => h.persona === anchorBase.persona))
+      return fail('attacker_step_invalid', 'an attacker step was sent by the victim persona', key)
+    return mkPlan(anchorBase.persona, {
+      baselineRead: decision.baselineRead,
+      secondaryFk: decision.secondaryFk,
+      readback: decision.secondaryFk?.readback ?? null,
+    })
+  }
+  if (decision.witnessMode === 'rbac_setup_free' && priv)
+    return mkPlan(priv, { readback: pickReadback(input, steps, terminal, [], priv, allow) })
+  if (!victim) {
+    const msg =
+      'no victim-persona write before the terminal (cited or in the session log) emits an id the terminal carries, and no same-tenant privileged persona is available for an RBAC control'
+    return fail('no_victim_setup', msg, key)
+  }
+  if (hops.some(h => h.persona === victim))
+    return fail('attacker_step_invalid', 'an attacker step was sent by the victim persona', key)
+  if (allSeeds.size === 0) {
+    const ops = setup.map(s => s.tpl.operationKey).join(', ')
     return fail(
       'victim_seed_slot_missing',
-      `victim setup ${setup.map(s => s.tpl.operationKey).join(', ')} has no free-text body field (string data not reused by the attacker request) to seed`,
+      `victim setup ${ops} has no free-text body field (string data not reused by the attacker request) to seed`,
       key,
     )
-  // The kernel binds the victim seed mint to the anchor exchange: seed ONLY the step minting the bound entity.
-  const terminalValues = carriedValues([terminal])
-  const pin = input.entitySlot ? jsonPointer(input.entitySlot) : ''
-  const binds = (s: TraceStep): boolean => {
-    if (!pin) return mintedValues(s).some(v => terminalValues.has(v))
-    const pinned = jsonLeaves(s.fact.rawResponseBody).leaves.get(pin)
-    return pinned !== undefined && terminalValues.has(pinned)
   }
+  const termVals = carriedValues([terminal])
+  const pin = input.entitySlot ? jsonPointer(input.entitySlot) : ''
+  const binds = (s: TraceStep) =>
+    pin
+      ? termVals.has(
+          jsonLeaves(s.fact.rawResponseBody, s.fact.responseHeaders).leaves.get(pin) ?? '\u0000',
+        )
+      : mintedValues(s).some(v => termVals.has(v))
   const bound = [...setup].reverse().find(binds)
   const anchor = bound && allSeeds.has(bound) ? bound : setup.find(s => allSeeds.has(s))!
   const seedSlots = anchor === bound ? new Map([[anchor, allSeeds.get(anchor)!]]) : allSeeds
-  const readback = pickReadback(input, steps, terminal, setup, victimPersona, allow)
-  const prelude = [...setup, ...hops].sort((a, b) => a.fact.seq - b.fact.seq)
-  return {
-    terminal,
-    hops,
-    prelude,
-    readback,
-    victimPersona,
-    privilegedPersona,
-    anonKeepsMutation: anonKeepsMutation(input, terminal, victimPersona),
-    mode,
+  return mkPlan(victim, {
+    prelude: [...setup, ...hops].sort((a, b) => a.fact.seq - b.fact.seq),
+    readback: pickReadback(input, steps, terminal, setup, victim, allow),
+    anonKeepsMutation: anonKeepsMutation(input, terminal, victim),
     seedSlots,
     anchor,
-  }
+  })
 }

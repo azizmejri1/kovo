@@ -1,20 +1,7 @@
 /**
- * C17-E6 `TraceWitnessReplayer` — differential witness replay for the defensive verification harness.
- *
- * Clones the exact wire frames of an investigator's broker-recorded trace (plain requests: no manual `kovo_tc_`
- * canaries or controls) through the `RequestCompiler` / `BidirectionalSlotCodec` slot trees and re-executes them in
- * isolated rounds, each into a fresh `HostFactLog`: fresh 128-bit `victim_seed` / `attacker_mutation` canaries swap
- * the victim data slots that flowed to the terminal (else were echoed by setup) and ONE free-text attacker body slot
- * (enum-shaped tokens such as roles / states / ids keep their recorded value); ids minted by the replayed setup
- * (response-path diff) are rebound so every round hits a FRESH victim entity; missing `readback_before/after`,
- * `privileged_control` and `anon_control` arms are synthesized. No verdict here (`trace-to-kernel.ts` settles rounds
- * with the untouched kernel). Slot choice is value-flow only, no wordlists.
- *
- * C20-W1: ordered `attackerSteps` (<= 4 hops) replay in recorded order with the setup; a value a hop's FRESH response
- * re-issues for a later frame (declared `seals` jsonPath, else the response diff) is a host capability `cap:hop_<k>:<path>`
- * (emitted / consumed facts). Readbacks may sit on another path template when bound to the same victim-created entity;
- * competing fresh entity slots fail `entity_slot_ambiguous` unless `entitySlot` pins one; `allowHeaderNames` makes
- * recorded tenant-context headers rebindable; the anon control is the probe's own wire bytes minus credentials/canaries.
+ * C17-E6 + C20-W1 + C21-W0e `TraceWitnessReplayer` — 4-mode differential witness replay:
+ * `victim_seed`, `baseline_read` (`victim_baseline_id`), `secondary_fk_write`, and same-round
+ * host-sealed `cap:hop_k:<path>` credentials across 2 isolated rounds. Untouched kernel decides.
  */
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import { HostFactLog, type HostExchangeFact } from '../../host-fact-log.ts'
@@ -30,7 +17,13 @@ import {
 } from '../../protocol/request-compiler.ts'
 import type { SlotNode, SlotValue } from '../../protocol/slot-codec.ts'
 import { mintTenancyCanaryIntoLedger } from '../inline/live-tenancy-verifier.ts'
+import {
+  extractBaselineObjectIds,
+  extractChildFkRefValues,
+  isValidBaselineId,
+} from '../inline/live-tenancy-baseline-helpers.ts'
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
+import { SET_COOKIE_CAP_PREFIX } from './trace-witness-modes.ts'
 import {
   ANON_PRINCIPAL,
   carriedValues,
@@ -46,6 +39,7 @@ import {
   planTrace,
   stringBodyLeaves,
   WITNESS_REPLAY_ROUNDS,
+  type HopCredentialBinding,
   type ReplayTraceInput,
   type TracePlan,
   type TraceStep,
@@ -62,6 +56,7 @@ export {
   WITNESS_REPLAY_ROUNDS,
 } from './trace-witness-plan.ts'
 export type {
+  AuthzWitnessMode,
   ReplayTraceInput,
   WitnessArm,
   WitnessReplayFailure,
@@ -72,43 +67,31 @@ export type {
   WitnessReplaysExecutedEvent,
 } from './trace-witness-plan.ts'
 
-/**
- * Cross-tenant persona-grant taint (zero-FP guard for `tenancy_canary`). A privileged persona (owner/admin) of tenant
- * X whose create/replace write (`POST`/`PUT`) carries — as a whole JSON leaf, quoted token, form value, or path/query
- * segment — the identity (handle or login email) of a scan persona of tenant Y != X has legitimately granted Y a
- * relation inside X (membership, invite, share, ACL...). Cross-tenant reads of X by Y are then authorized for the rest
- * of the run and can never witness broken isolation. Structural only: run personas + method + value equality; no
- * route or app vocabulary. `PATCH` (partial update of an existing object, e.g. profile overwrite) never grants.
- */
+/** Cross-tenant persona-grant taint (zero-FP guard for `tenancy_canary`). */
 const GRANTOR_PRIVILEGES: ReadonlySet<string> = new Set(['owner', 'admin'])
 const GRANT_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT'])
 const MIN_IDENTITY_CHARS = 3
 // @syntactic-regex: wire-grammar — double-quoted string tokens inside a text leaf (inline GraphQL literals).
 const QUOTED_TOKEN_RE = /"([^"\\\s]{3,320})"/g
 
-export interface ScanPersonaIdentity {
-  readonly handle: string
-  readonly tenant: string
-}
-/** Lower-cased identity value -> owning scan persona (values claimed by two tenants are dropped as ambiguous). */
-export type ScanPersonaIdentityIndex = ReadonlyMap<string, ScanPersonaIdentity>
-
+export type ScanPersonaIdentityIndex = ReadonlyMap<
+  string,
+  { readonly handle: string; readonly tenant: string }
+>
 const normTenant = (t: string | null | undefined): string => (t ?? '').trim().toLowerCase()
-
-export function isGrantorPrivilege(privilege: string | null | undefined): boolean {
-  return GRANTOR_PRIVILEGES.has((privilege ?? '').trim().toLowerCase())
-}
+export const isGrantorPrivilege = (p: string | null | undefined): boolean =>
+  GRANTOR_PRIVILEGES.has(normTenant(p))
 
 export function scanPersonaIdentityIndex(
   personas: Iterable<ResolvedPersona> | undefined,
 ): ScanPersonaIdentityIndex {
-  const out = new Map<string, ScanPersonaIdentity>()
+  const out = new Map<string, { readonly handle: string; readonly tenant: string }>()
   const ambiguous = new Set<string>()
   for (const p of personas ?? []) {
     const tenant = normTenant(p.tenantRef)
     if (!tenant) continue
     for (const raw of [p.handle, p.loginConfig?.email]) {
-      const v = (raw ?? '').trim().toLowerCase()
+      const v = normTenant(raw)
       if (v.length < MIN_IDENTITY_CHARS || ambiguous.has(v)) continue
       const prior = out.get(v)
       if (prior && prior.tenant !== tenant) {
@@ -120,14 +103,13 @@ export function scanPersonaIdentityIndex(
   return out
 }
 
-/** Every candidate identity value a request frame carries (path/query segments, JSON leaves, form values, quoted tokens). */
 function frameValues(pathAndQuery: string, body: string | null): Set<string> {
   const out = new Set<string>()
-  const add = (v: string): void => {
+  const add = (v: string) => {
     const t = v.trim().toLowerCase()
     if (t.length >= MIN_IDENTITY_CHARS) out.add(t)
   }
-  const addText = (v: string): void => {
+  const addText = (v: string) => {
     add(v)
     for (const m of v.matchAll(QUOTED_TOKEN_RE)) add(m[1]!)
   }
@@ -149,14 +131,11 @@ function frameValues(pathAndQuery: string, body: string | null): Set<string> {
 }
 
 export interface CrossTenantPersonaGrant {
-  /** Tenant whose privileged persona granted the relation (the would-be victim tenant). */
   readonly grantorTenant: string
-  /** Tenant of the scan persona the write referenced (the would-be attacker tenant). */
   readonly granteeTenant: string
   readonly granteeHandle: string
 }
 
-/** Classify one request frame; `null` unless it is a privileged create/replace write naming a foreign-tenant persona. */
 export function crossTenantPersonaGrant(
   frame: {
     readonly method: string
@@ -168,8 +147,8 @@ export function crossTenantPersonaGrant(
   index: ScanPersonaIdentityIndex,
 ): CrossTenantPersonaGrant | null {
   const grantor = normTenant(frame.actorTenant)
-  if (!frame.actorPrivileged || !grantor || index.size === 0) return null
-  if (!GRANT_METHODS.has(frame.method.toUpperCase())) return null
+  const ok = frame.actorPrivileged && grantor && index.size > 0
+  if (!ok || !GRANT_METHODS.has(frame.method.toUpperCase())) return null
   for (const v of frameValues(frame.pathAndQuery, frame.body)) {
     const hit = index.get(v)
     if (hit && hit.tenant !== grantor)
@@ -178,9 +157,8 @@ export function crossTenantPersonaGrant(
   return null
 }
 
-/** Run-scoped tainted `(victimTenant -> attackerTenant)` pairs, keyed by the run `HostFactLog` (kernel file untouched). */
 const taintLedger = new WeakMap<HostFactLog, Map<string, string>>()
-const pairKey = (victim: string, attacker: string): string =>
+const pairKey = (victim: string, attacker: string) =>
   `${normTenant(victim)}\u0000${normTenant(attacker)}`
 
 export function markTenantPairTainted(
@@ -190,13 +168,11 @@ export function markTenantPairTainted(
   exchangeId: string,
 ): void {
   if (!normTenant(victimTenant) || normTenant(victimTenant) === normTenant(attackerTenant)) return
-  let pairs = taintLedger.get(log)
-  if (!pairs) taintLedger.set(log, (pairs = new Map()))
+  const pairs = taintLedger.get(log) ?? taintLedger.set(log, new Map()).get(log)!
   const key = pairKey(victimTenant, attackerTenant)
   if (!pairs.has(key)) pairs.set(key, exchangeId)
 }
 
-/** Exchange id that tainted `(victimTenant -> attackerTenant)` in the run ledger, else `null`. */
 export function tenantPairTaintSource(
   log: HostFactLog,
   victimTenant: string,
@@ -205,7 +181,6 @@ export function tenantPairTaintSource(
   return taintLedger.get(log)?.get(pairKey(victimTenant, attackerTenant)) ?? null
 }
 
-/** Exchange that poisoned `victim -> attacker` isolation: the ledger first, else a scan of recorded `2xx` grants. */
 export function tenantIsolationPoisoning(
   log: HostFactLog,
   personas: ReadonlyMap<string, ResolvedPersona>,
@@ -246,8 +221,8 @@ function rebindings(
 ): VariantBinding[] {
   const out: VariantBinding[] = [...extra]
   for (const leaf of tpl.tree.leaves) {
-    if (!isPatchableLeaf(leaf) || leaf.value === null || leaf.value === undefined) continue
-    if (out.some(b => b.slotPath === leaf.path)) continue
+    if (!isPatchableLeaf(leaf) || leaf.value == null || out.some(b => b.slotPath === leaf.path))
+      continue
     const next = idMap.get(String(leaf.value))
     if (next === undefined) continue
     const value: SlotValue =
@@ -257,24 +232,18 @@ function rebindings(
   return out
 }
 
-const compileWith = (
-  tpl: CompiledRequestTemplate,
-  bindings: readonly VariantBinding[],
-): CompileVariantResult =>
+const compileWith = (tpl: CompiledRequestTemplate, bindings: readonly VariantBinding[]) =>
   bindings.length > 0 ? compileVariant(tpl, bindings) : compileControlEnvelope(tpl)
 
 interface RoundCtx {
   readonly input: ReplayTraceInput
   readonly log: HostFactLog
   readonly idMap: Map<string, string>
-  /** First fresh-response path each rebound value was learned from. */
   readonly idPaths: Map<string, string>
-  /** Recorded value -> competing fresh-response paths (unresolved rebind ambiguity). */
   readonly ambiguous: Map<string, string[]>
-  /** Values pinned by the caller's `entitySlot`. */
   readonly pinned: Set<string>
-  /** Recorded hop value -> host capability handle. */
   readonly caps: Map<string, string>
+  readonly sealedHopCreds: Map<string, string>
 }
 
 type WireRequest = Extract<CompileVariantResult, { ok: true }>['request']
@@ -284,31 +253,67 @@ interface CapabilityFacts {
   readonly consumed?: readonly string[]
 }
 
+function extractFreshHopCred(
+  binding: HopCredentialBinding,
+  resHeaders: Readonly<Record<string, string>> | undefined,
+  resBody: string | null | undefined,
+): string | null {
+  if (!binding.jsonPath.startsWith(SET_COOKIE_CAP_PREFIX))
+    return jsonLeaves(resBody, resHeaders).leaves.get(binding.jsonPath)?.trim() || null
+  const name = binding.jsonPath.slice(SET_COOKIE_CAP_PREFIX.length)
+  for (const [k, raw] of Object.entries(resHeaders ?? {})) {
+    if (k.trim().toLowerCase() !== 'set-cookie') continue
+    for (const part of raw.split(/\r?\n|,(?=\s*[A-Za-z0-9_.-]+=)/)) {
+      const [ck, ...rest] = (part.split(';', 1)[0] ?? '').split('=')
+      if (ck?.trim() === name && rest.length > 0) return rest.join('=').trim() || null
+    }
+  }
+  return null
+}
+
 async function transmit(
   ctx: RoundCtx,
   compiled: CompileVariantResult,
   persona: string | null,
-): Promise<{ req: WireRequest; res: TransportResponse } | WitnessReplayFailure> {
+  hopCreds: readonly HopCredentialBinding[] = [],
+): Promise<
+  { req: WireRequest; res: TransportResponse; consumedCreds: string[] } | WitnessReplayFailure
+> {
   if (!compiled.ok)
     return fail('frame_compile_failed', `${compiled.reasonCode}: ${compiled.detail}`)
   const req = compiled.request
+  const wireHeaders = { ...req.headers }
+  const loggedHeaders = { ...req.headers }
+  const consumedCreds: string[] = []
+  for (const b of hopCreds) {
+    const fresh = ctx.sealedHopCreds.get(b.handle)
+    if (!fresh) return fail('capability_unbound', `unminted ${b.handle}`, req.operationKey)
+    wireHeaders[b.rawHeaderName] = `${b.prefix}${fresh}${b.suffix}`
+    loggedHeaders[b.rawHeaderName] = b.handle
+    consumedCreds.push(b.handle)
+  }
   try {
-    const res = await ctx.input.transport({ ...req, principalId: persona ?? ANON_PRINCIPAL })
-    return { req, res }
+    const res = await ctx.input.transport({
+      ...req,
+      headers: wireHeaders,
+      principalId: persona ?? ANON_PRINCIPAL,
+    })
+    return { req: { ...req, headers: loggedHeaders }, res, consumedCreds }
   } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err)
-    return fail('transport_error', detail, req.operationKey)
+    const msg = err instanceof Error ? err.message : String(err)
+    return fail('transport_error', msg, req.operationKey)
   }
 }
 
 function record(
   ctx: RoundCtx,
-  sent: { req: WireRequest; res: TransportResponse },
+  sent: { req: WireRequest; res: TransportResponse; consumedCreds?: readonly string[] },
   persona: string | null,
   caps: CapabilityFacts = {},
 ): Readonly<HostExchangeFact> {
   const { req, res } = sent
   const p = persona ? ctx.input.personas.get(persona) : undefined
+  const consumed = [...new Set([...(caps.consumed ?? []), ...(sent.consumedCreds ?? [])])]
   return ctx.log.recordExchange({
     exchangeId: res.exchangeId,
     method: req.method,
@@ -324,7 +329,7 @@ function record(
     actorPrivilege: p?.privilege ?? null,
     replayAttempt: 'primary',
     ...(caps.emitted?.length ? { emittedCapabilities: caps.emitted } : {}),
-    ...(caps.consumed?.length ? { consumedCapabilities: caps.consumed } : {}),
+    ...(consumed.length ? { consumedCapabilities: consumed } : {}),
   })
 }
 
@@ -333,27 +338,25 @@ async function send(
   compiled: CompileVariantResult,
   persona: string | null,
   caps?: CapabilityFacts,
+  hopCreds: readonly HopCredentialBinding[] = [],
 ): Promise<Readonly<HostExchangeFact> | WitnessReplayFailure> {
-  const sent = await transmit(ctx, compiled, persona)
+  const sent = await transmit(ctx, compiled, persona, hopCreds)
   return isFailure(sent) ? sent : record(ctx, sent, persona, caps)
 }
 
-/** Learn recorded -> fresh rebinds from a replayed setup response; competing fresh values stay ambiguous. */
 function learnIds(
   ctx: RoundCtx,
-  recorded: string | null,
-  fresh: string | null,
+  rec: Readonly<HostExchangeFact>,
+  fresh: Readonly<HostExchangeFact>,
   key: string,
-): WitnessReplayFailure | null {
-  const freshWalk = jsonLeaves(fresh)
+) {
+  const freshWalk = jsonLeaves(fresh.rawResponseBody, fresh.responseHeaders)
   const overLimit = leafLimitFailure(freshWalk, 'replayed victim setup', key)
   if (overLimit) return overLimit
-  const after = freshWalk.leaves
   const pin = ctx.input.entitySlot ? jsonPointer(ctx.input.entitySlot) : ''
-  for (const [path, oldVal] of jsonLeaves(recorded).leaves) {
-    const nextVal = after.get(path)
-    if (nextVal === undefined || nextVal === oldVal || oldVal.length === 0) continue
-    if (ctx.pinned.has(oldVal)) continue
+  for (const [path, oldVal] of jsonLeaves(rec.rawResponseBody, rec.responseHeaders).leaves) {
+    const nextVal = freshWalk.leaves.get(path)
+    if (!nextVal || nextVal === oldVal || !oldVal || ctx.pinned.has(oldVal)) continue
     if (pin && path === pin) {
       ctx.idMap.set(oldVal, nextVal)
       ctx.pinned.add(oldVal)
@@ -365,46 +368,48 @@ function learnIds(
       ctx.idMap.set(oldVal, nextVal)
       ctx.idPaths.set(oldVal, path)
     } else if (prior !== nextVal) {
-      const seen = ctx.ambiguous.get(oldVal) ?? [ctx.idPaths.get(oldVal) ?? '']
-      ctx.ambiguous.set(oldVal, [...seen, path])
+      ctx.ambiguous.set(oldVal, [
+        ...(ctx.ambiguous.get(oldVal) ?? [ctx.idPaths.get(oldVal) ?? '']),
+        path,
+      ])
     }
   }
   return null
 }
 
-/** Fail closed (never guess) when a frame consumes a value rebound to competing fresh entity slots. */
 function ambiguityOf(ctx: RoundCtx, tpl: CompiledRequestTemplate): WitnessReplayFailure | null {
   for (const leaf of tpl.tree.leaves) {
-    if (!isPatchableLeaf(leaf) || leaf.value === null || leaf.value === undefined) continue
+    if (!isPatchableLeaf(leaf) || leaf.value == null) continue
     const paths = ctx.ambiguous.get(String(leaf.value))
-    if (paths)
-      return fail(
-        'entity_slot_ambiguous',
-        `${leaf.path} matches competing entity slots [${[...new Set(paths)].join(', ')}]; pass entitySlot`,
-        tpl.operationKey,
-      )
+    if (paths) {
+      const msg = `${leaf.path} matches competing entity slots [${[...new Set(paths)].join(', ')}]; pass entitySlot`
+      return fail('entity_slot_ambiguous', msg, tpl.operationKey)
+    }
   }
   return null
 }
 
-/** Replay one attacker hop and seal what its FRESH response re-issues for later frames as `cap:hop_<k>:<path>`. */
 async function replayHop(
   ctx: RoundCtx,
+  plan: TracePlan,
   hop: TraceStep,
   k: number,
   consumed: ReadonlySet<string>,
 ): Promise<Readonly<HostExchangeFact> | WitnessReplayFailure> {
+  const inCreds = plan.hopCredentialBindings.filter(
+    b => b.consumerExchangeId === hop.fact.exchangeId,
+  )
   const sent = await transmit(
     ctx,
     compileWith(hop.tpl, rebindings(hop.tpl, ctx.idMap)),
     hop.persona,
+    inCreds,
   )
   if (isFailure(sent)) return sent
-  const before = jsonLeaves(hop.fact.rawResponseBody).leaves
-  const afterWalk = jsonLeaves(sent.res.bodyText ?? null)
+  const before = jsonLeaves(hop.fact.rawResponseBody, hop.fact.responseHeaders).leaves
+  const afterWalk = jsonLeaves(sent.res.bodyText ?? null, sent.res.headers)
   const overLimit = leafLimitFailure(afterWalk, `replayed attacker step ${k}`, hop.tpl.operationKey)
   if (overLimit) return overLimit
-  const after = afterWalk.leaves
   const declared = (ctx.input.seals ?? [])
     .filter(s => s.exchangeId === hop.fact.exchangeId)
     .map(s => jsonPointer(s.jsonPath))
@@ -414,36 +419,38 @@ async function replayHop(
   const emitted: string[] = []
   for (const path of paths) {
     const oldVal = before.get(path)
-    const nextVal = after.get(path)
-    if (oldVal === undefined || nextVal === undefined)
-      return fail(
-        'capability_unbound',
-        `attacker step ${k} did not re-issue ${path} for the fresh victim entity (status ${sent.res.status})`,
-        hop.tpl.operationKey,
-      )
+    const nextVal = afterWalk.leaves.get(path)
+    if (oldVal === undefined || nextVal === undefined) {
+      const detail = `attacker step ${k} did not re-issue ${path} for the fresh victim entity (status ${sent.res.status})`
+      return fail('capability_unbound', detail, hop.tpl.operationKey)
+    }
     const handle = `cap:hop_${k}:${path}`
     if (nextVal !== oldVal) ctx.idMap.set(oldVal, nextVal)
     ctx.caps.set(oldVal, handle)
     emitted.push(handle)
   }
+  for (const cred of plan.hopCredentialBindings.filter(b => b.hopIndex === k)) {
+    const fresh = extractFreshHopCred(cred, sent.res.headers, sent.res.bodyText)
+    if (!fresh) {
+      const msg = `attacker step ${k} did not mint ${cred.handle} in this round (status ${sent.res.status})`
+      return fail('capability_unbound', msg, hop.tpl.operationKey)
+    }
+    ctx.sealedHopCreds.set(cred.handle, fresh)
+    if (!emitted.includes(cred.handle)) emitted.push(cred.handle)
+  }
   return record(ctx, sent, hop.persona, { emitted })
 }
 
-/** Replay setup + hops in recorded order; `victim_setup` is the replayed plan anchor (the seeded bound entity). */
-async function replayPrelude(
-  ctx: RoundCtx,
-  plan: TracePlan,
-  victimCanary: string,
-): Promise<{ setupId: string; hopIds: string[] } | WitnessReplayFailure> {
+async function replayPrelude(ctx: RoundCtx, plan: TracePlan, victimCanary: string) {
   let setupId = ''
   const hopIds: string[] = []
   for (const s of plan.prelude) {
-    const ambiguous = ambiguityOf(ctx, s.tpl)
-    if (ambiguous) return ambiguous
+    const amb = ambiguityOf(ctx, s.tpl)
+    if (amb) return amb
     const k = plan.hops.indexOf(s)
     if (k >= 0) {
       const later = carriedValues([...plan.hops.slice(k + 1), plan.terminal])
-      const fact = await replayHop(ctx, s, k + 1, later)
+      const fact = await replayHop(ctx, plan, s, k + 1, later)
       if (isFailure(fact)) return fact
       hopIds.push(fact.exchangeId)
       continue
@@ -452,35 +459,23 @@ async function replayPrelude(
     const fact = await send(ctx, compileWith(s.tpl, rebindings(s.tpl, ctx.idMap, seeds)), s.persona)
     if (isFailure(fact)) return fact
     if (s === plan.anchor) setupId = fact.exchangeId
-    const overLimit = learnIds(
-      ctx,
-      s.fact.rawResponseBody,
-      fact.rawResponseBody,
-      s.tpl.operationKey,
-    )
+    const overLimit = learnIds(ctx, s.fact, fact, s.tpl.operationKey)
     if (overLimit) return overLimit
   }
   return { setupId, hopIds }
 }
 
-/**
- * ONE attacker body slot carries the mutation canary: the victim's stored free-text field first. Enum-shaped tokens
- * keep their recorded value whenever a free-text slot exists (same rule as `seedSlotsOf`); a write whose only string
- * leaves are enum-shaped still carries the canary in one of them (else the write could never be witnessed).
- */
 function mutationBinding(
   plan: TracePlan,
   ids: readonly VariantBinding[],
   canary: string | null,
 ): VariantBinding[] {
   if (canary === null) return []
-  // Leaf keys of the victim's seeded data fields (the stored free-text fields readers see).
   const seedKeys = new Set([...plan.seedSlots.values()].flat().map(leafKey))
   const rank = (l: SlotNode): number => {
     const v = String(l.value)
     const stored = seedKeys.has(leafKey(l.path))
-    if (isEnumShaped(v)) return stored ? 1 : 0
-    return (stored ? 5 : 0) + (/\s/.test(v.trim()) ? 3 : 2)
+    return isEnumShaped(v) ? (stored ? 1 : 0) : (stored ? 5 : 0) + (/\s/.test(v.trim()) ? 3 : 2)
   }
   const best = stringBodyLeaves(plan.terminal.tpl)
     .filter(l => !ids.some(b => b.slotPath === l.path))
@@ -489,21 +484,14 @@ function mutationBinding(
   return best ? [{ slotPath: best.l.path, value: canary }] : []
 }
 
-/** Anon control = the probe's own compiled wire bytes (framing intact) minus credentials and `canary` (when given). */
 function anonControl(probe: CompileVariantResult, canary: string | null): CompileVariantResult {
   if (!probe.ok) return probe
+  const { origin, method, path, body } = probe.request
   const headers = Object.fromEntries(
     Object.entries(probe.request.headers).filter(([k]) => !CREDENTIAL_HEADERS.has(k.toLowerCase())),
   )
-  // Decoded from the probe's rebound request: the trace-time template still keys the exploration entity id.
   return compileControlEnvelope(
-    decodeTemplate({
-      origin: probe.request.origin,
-      method: probe.request.method,
-      path: probe.request.path,
-      headers,
-      ...(probe.request.body !== undefined ? { body: probe.request.body } : {}),
-    }),
+    decodeTemplate({ origin, method, path, headers, ...(body !== undefined ? { body } : {}) }),
     { stripCanaries: canary ? [canary] : [] },
   )
 }
@@ -513,25 +501,109 @@ function readbackFrame(
   idMap: ReadonlyMap<string, string>,
 ): CompileVariantResult | null {
   if (plan.readback) return compileWith(plan.readback.tpl, rebindings(plan.readback.tpl, idMap))
-  if (plan.mode === 'read')
-    return compileWith(plan.terminal.tpl, rebindings(plan.terminal.tpl, idMap))
-  if (plan.terminal.tpl.decoded.transport !== 'rest') return null
   const target = compileWith(plan.terminal.tpl, rebindings(plan.terminal.tpl, idMap))
-  if (!target.ok) return target
-  return compileReadbackEnvelope({ ...plan.terminal.tpl, tree: target.tree }, undefined, '')
+  if (plan.mode === 'read') return target
+  if (plan.terminal.tpl.decoded.transport !== 'rest') return null
+  return target.ok
+    ? compileReadbackEnvelope({ ...plan.terminal.tpl, tree: target.tree }, undefined, '')
+    : target
+}
+
+function compileStrippedBaseline(
+  step: TraceStep,
+  bindings: readonly VariantBinding[],
+  strip: readonly string[],
+): CompileVariantResult {
+  const c = compileWith(step.tpl, bindings)
+  if (!c.ok || !strip.length) return c
+  const drop = new Set(strip)
+  const headers = Object.fromEntries(
+    Object.entries(c.request.headers).filter(([k]) => !drop.has(k.trim().toLowerCase())),
+  )
+  return { ...c, request: { ...c.request, headers } }
+}
+
+function parseJson(raw: string | null | undefined): unknown {
+  if (!raw) return undefined
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return undefined
+  }
+}
+
+async function runBaselinePrelude(
+  ctx: RoundCtx,
+  plan: TracePlan,
+  ledger: HostCanaryMintRecord[],
+  arms: Partial<Record<WitnessArm, string>>,
+  termCreds: readonly HopCredentialBinding[],
+  usedBaselineIds: Set<string>,
+): Promise<{ victimCanary: string; hopIds: string[] } | WitnessReplayFailure> {
+  const secFk = plan.secondaryFk
+  const base = secFk ?? plan.baselineRead!
+  const vFact = await send(ctx, compileControlEnvelope(base.victimBaseline.tpl), plan.victimPersona)
+  if (isFailure(vFact)) return vFact
+  const recId = secFk ? secFk.victimFkId : plan.baselineRead!.baselineId
+  const idPath = secFk ? secFk.victimFkPath : plan.baselineRead!.baselineIdPath
+  const vLim = learnIds(ctx, base.victimBaseline.fact, vFact, plan.terminal.tpl.operationKey)
+  if (vLim) return vLim
+  const fallbackId =
+    ctx.idMap.get(recId) ??
+    (idPath
+      ? jsonLeaves(vFact.rawResponseBody, vFact.responseHeaders).leaves.get(idPath)
+      : undefined)
+  let freshId = (vFact.rawResponseBody ?? '').includes(recId) ? recId : (fallbackId ?? recId)
+  if (secFk && usedBaselineIds.has(freshId)) {
+    const alt = extractBaselineObjectIds(parseJson(vFact.rawResponseBody)).find(
+      id => !usedBaselineIds.has(id) && isValidBaselineId(id),
+    )
+    if (alt) freshId = alt
+  }
+  if (secFk) usedBaselineIds.add(freshId)
+  if (freshId !== recId) ctx.idMap.set(recId, freshId)
+  ledger.push({
+    canary: freshId,
+    ownerPersona: plan.victimPersona,
+    ownerTenant: normTenant(ctx.input.personas.get(plan.victimPersona)?.tenantRef),
+    purpose: 'victim_baseline_id',
+    mintedInExchangeId: vFact.exchangeId,
+    mintedSeq: vFact.seq,
+  })
+  arms.victim_baseline_read = arms.victim_setup = vFact.exchangeId
+  const attFrame = base.attackerBaseline
+    ? compileControlEnvelope(base.attackerBaseline.tpl)
+    : compileStrippedBaseline(base.victimBaseline, base.attBindings, base.stripHeaders)
+  const attBaseFact = await send(ctx, attFrame, plan.terminal.persona)
+  if (isFailure(attBaseFact)) return attBaseFact
+  arms.attacker_baseline_read = attBaseFact.exchangeId
+  const preHops = await replayPrelude(ctx, plan, '')
+  if (isFailure(preHops)) return preHops
+  if (secFk?.ownFkSlotPath && attBaseFact.rawResponseBody) {
+    const attJson = parseJson(attBaseFact.rawResponseBody)
+    const ownFk = [
+      ...extractBaselineObjectIds(attJson),
+      ...extractChildFkRefValues(attJson, secFk.fkField),
+    ].find(id => id !== freshId && isValidBaselineId(id))
+    if (ownFk) {
+      const ownFrame = compileVariant(plan.terminal.tpl, [
+        { slotPath: secFk.ownFkSlotPath, value: ownFk },
+      ])
+      const ownFact = await send(ctx, ownFrame, plan.terminal.persona, undefined, termCreds)
+      if (isFailure(ownFact)) return ownFact
+      arms.attacker_own_fk_control = ownFact.exchangeId
+    }
+  }
+  return { victimCanary: freshId, hopIds: preHops.hopIds }
 }
 
 async function runRound(
   input: ReplayTraceInput,
   plan: TracePlan,
   round: number,
+  usedBaselineIds: Set<string>,
 ): Promise<WitnessReplayRound | WitnessReplayFailure> {
   const ledger: HostCanaryMintRecord[] = []
-  const mint = (purpose: string, principalId: string): string =>
-    mintTenancyCanaryIntoLedger({ purpose, principalId }, input.personas, ledger)!.token
-  const victimCanary = mint('victim_seed', plan.victimPersona)
-  const mutationCanary =
-    plan.mode === 'write' ? mint('attacker_mutation', plan.terminal.persona) : null
   const ctx: RoundCtx = {
     input,
     log: new HostFactLog(),
@@ -540,40 +612,67 @@ async function runRound(
     ambiguous: new Map(),
     pinned: new Set(),
     caps: new Map(),
+    sealedHopCreds: new Map(),
   }
-  const pre = await replayPrelude(ctx, plan, victimCanary)
-  if (isFailure(pre)) return pre
+  const mint = (purpose: string, principalId: string): string =>
+    mintTenancyCanaryIntoLedger({ purpose, principalId }, input.personas, ledger)!.token
+  const isBaselineMode = Boolean(plan.baselineRead || plan.secondaryFk)
+  const mutationCanary =
+    plan.mode === 'write' ? mint('attacker_mutation', plan.terminal.persona) : null
+  const termCreds = plan.hopCredentialBindings.filter(
+    b => b.consumerExchangeId === plan.terminal.fact.exchangeId,
+  )
+  const arms: Partial<Record<WitnessArm, string>> = {}
+  let victimCanary: string
+  let hopIds: string[]
+  if (isBaselineMode) {
+    const pre = await runBaselinePrelude(ctx, plan, ledger, arms, termCreds, usedBaselineIds)
+    if (isFailure(pre)) return pre
+    ;[victimCanary, hopIds] = [pre.victimCanary, pre.hopIds]
+  } else {
+    victimCanary = mint('victim_seed', plan.victimPersona)
+    const pre = await replayPrelude(ctx, plan, victimCanary)
+    if (isFailure(pre)) return pre
+    if (pre.setupId) arms.victim_setup = pre.setupId
+    hopIds = pre.hopIds
+  }
   const ambiguous = ambiguityOf(ctx, plan.terminal.tpl)
   if (ambiguous) return ambiguous
-  const arms: Partial<Record<WitnessArm, string>> = pre.setupId ? { victim_setup: pre.setupId } : {}
   const ids = rebindings(plan.terminal.tpl, ctx.idMap)
   const mutation = mutationBinding(plan, ids, mutationCanary)
   const probe = compileWith(plan.terminal.tpl, [...ids, ...mutation])
-  const readback = readbackFrame(plan, ctx.idMap)
+  const readback = plan.baselineRead ? null : readbackFrame(plan, ctx.idMap)
+  const rbPersona = plan.secondaryFk
+    ? (plan.secondaryFk.readback?.persona ?? plan.terminal.persona)
+    : plan.victimPersona
   const anon = anonControl(probe, plan.anonKeepsMutation ? null : mutationCanary)
-  const terminalValues = carriedValues([plan.terminal])
-  const consumed = [...ctx.caps].filter(([v]) => terminalValues.has(v)).map(([, h]) => h)
+  const termVals = carriedValues([plan.terminal])
+  const consumed = [...ctx.caps].filter(([v]) => termVals.has(v)).map(([, h]) => h)
   const steps: Array<[WitnessArm, CompileVariantResult | null, string | null]> = []
-  // The privileged control never carries the attacker's mutation canary: a canary-carrying control would plant the
-  // marker into the victim's before-readback and erase the before/after attribution of the probe's own effect.
   const control = mutation.length > 0 ? compileWith(plan.terminal.tpl, ids) : probe
-  if (plan.privilegedPersona) steps.push(['privileged_control', control, plan.privilegedPersona])
-  steps.push(['readback_before', readback, plan.victimPersona])
+  if (plan.privilegedPersona && !isBaselineMode)
+    steps.push(['privileged_control', control, plan.privilegedPersona])
+  if (!plan.baselineRead) steps.push(['readback_before', readback, rbPersona])
   steps.push(['attacker_probe', probe, plan.terminal.persona])
-  if (plan.mode === 'write') steps.push(['readback_after', readback, plan.victimPersona])
+  if (plan.mode === 'write') steps.push(['readback_after', readback, rbPersona])
   steps.push(['anon_control', anon, null])
   for (const [arm, frame, persona] of steps) {
-    if (!frame)
-      return fail(
-        'readback_unavailable',
-        `no protocol-safe ${arm} frame: ${plan.terminal.tpl.decoded.transport} write ${plan.terminal.tpl.operationKey} needs a cited ${plan.victimPersona} read returning the mutated object`,
-        plan.terminal.tpl.operationKey,
-      )
-    const caps = arm === 'attacker_probe' ? { consumed } : undefined
-    const fact = await send(ctx, frame, persona, caps)
+    if (!frame) {
+      const msg = `no protocol-safe ${arm} frame for ${plan.terminal.tpl.decoded.transport} write ${plan.terminal.tpl.operationKey}`
+      return fail('readback_unavailable', msg, plan.terminal.tpl.operationKey)
+    }
+    const isProbe = arm === 'attacker_probe'
+    const fact = await send(
+      ctx,
+      frame,
+      persona,
+      isProbe ? { consumed } : undefined,
+      isProbe ? termCreds : [],
+    )
     if (isFailure(fact)) return fact
     arms[arm] = fact.exchangeId
   }
+  const capabilities = [...new Set([...ctx.caps.values(), ...ctx.sealedHopCreds.keys()])]
   return {
     round,
     factLog: ctx.log,
@@ -581,52 +680,53 @@ async function runRound(
     victimCanary,
     mutationCanary,
     arms,
-    hops: pre.hopIds,
-    capabilities: [...new Set(ctx.caps.values())],
+    hops: hopIds,
+    capabilities,
     reboundEntityIds: ids.length,
   }
 }
 
-/**
- * Replay an investigator trace `rounds` times (default 2) with fresh host canaries and fresh victim entities, each
- * round into its own fresh `HostFactLog`. Emits `swarm.verify_finding.witness_replays_executed` (C17-E6).
- */
 export async function replayTraceWithHostCanaries(
   input: ReplayTraceInput,
 ): Promise<WitnessReplayResult> {
   const plan = planTrace(input)
   if (isFailure(plan)) return plan
-  const tenantOf = (h: string | null): string => input.personas.get(h ?? '')?.tenantRef ?? ''
+  const tOf = (h: string | null) => input.personas.get(h ?? '')?.tenantRef ?? ''
   const poisonedBy = tenantIsolationPoisoning(
     input.sourceLog,
     input.personas,
-    tenantOf(plan.victimPersona),
-    tenantOf(plan.terminal.persona),
+    tOf(plan.victimPersona),
+    tOf(plan.terminal.persona),
   )
-  if (poisonedBy)
-    return fail(
-      'tenant_isolation_poisoned_by_prior_invite',
-      `prior exchange ${poisonedBy}: a privileged persona of ${plan.victimPersona}'s tenant granted ` +
-        `${plan.terminal.persona}'s tenant a legitimate relation (invite/membership/share) earlier in this run, so ` +
-        'this cross-tenant access is authorized and cannot witness broken isolation; test with never-invited personas',
-      plan.terminal.tpl.operationKey,
-    )
-  const total = Math.max(
-    1,
-    Math.min(WITNESS_REPLAY_ROUNDS, Math.floor(input.rounds ?? WITNESS_REPLAY_ROUNDS)),
+  if (poisonedBy) {
+    const msg =
+      `prior exchange ${poisonedBy}: ${plan.victimPersona}'s tenant granted ` +
+      `${plan.terminal.persona}'s tenant a legitimate relation earlier; use never-invited personas`
+    return fail('tenant_isolation_poisoned_by_prior_invite', msg, plan.terminal.tpl.operationKey)
+  }
+  const reqRounds = Math.floor(input.rounds ?? WITNESS_REPLAY_ROUNDS)
+  const total = Math.max(1, Math.min(WITNESS_REPLAY_ROUNDS, reqRounds))
+  const usedBaselineIds = new Set<string>()
+  const secRb = plan.secondaryFk?.readback
+  if (
+    secRb?.persona === plan.terminal.persona &&
+    secRb.fact.rawResponseBody?.includes(plan.secondaryFk!.victimFkId)
   )
+    usedBaselineIds.add(plan.secondaryFk!.victimFkId)
   const rounds: WitnessReplayRound[] = []
   for (let r = 0; r < total; r += 1) {
-    const res = await runRound(input, plan, r)
+    const res = await runRound(input, plan, r, usedBaselineIds)
     if (isFailure(res)) return res
     rounds.push(res)
   }
   const last = rounds.at(-1)!
+  const t = plan.terminal.fact
   input.emit?.({
     type: 'swarm.verify_finding.witness_replays_executed',
     rounds: rounds.length,
     exchangesExecuted: rounds.reduce((n, r) => n + r.factLog.size, 0),
     mode: plan.mode,
+    witnessMode: plan.witnessMode,
     transport: plan.terminal.tpl.decoded.transport,
     arms: Object.keys(last.arms) as WitnessArm[],
     victimSeedSlots: [...plan.seedSlots.values()].reduce((n, s) => n + s.length, 0),
@@ -634,10 +734,10 @@ export async function replayTraceWithHostCanaries(
     attackerHops: plan.hops.length,
     capabilities: last.capabilities.length,
   })
-  const t = plan.terminal.fact
   return {
     ok: true,
     mode: plan.mode,
+    witnessMode: plan.witnessMode,
     operationKey: plan.terminal.tpl.operationKey,
     transport: plan.terminal.tpl.decoded.transport,
     terminal: { origin: t.origin, method: t.method, pathAndQuery: t.pathAndQuery },
