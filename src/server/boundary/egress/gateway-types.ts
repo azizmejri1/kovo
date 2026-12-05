@@ -29,6 +29,7 @@ export type EgressDenyCode =
   | 'proxy_connect_denied'
   | 'proxy_auth_required'
   | 'kill_switch_active'
+  | 'tunnel_lifetime_exceeded'
 
 export class EgressDeniedError extends Error {
   readonly code: EgressDenyCode
@@ -108,6 +109,9 @@ export interface LoopbackProxyContextBinding {
   readonly authorizationHeader: string
   readonly proxyConfig: { server: string; username: string; password: string }
   updatePolicy(patch: Partial<LoopbackProxyPolicy>): void
+  /** Destroys every open client/upstream socket (incl. `CONNECT` tunnels) of this binding. */
+  severAll(): void
+  /** Revokes the binding's credentials and severs its open sockets. */
   unregister(): void
 }
 
