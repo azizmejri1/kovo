@@ -21,6 +21,7 @@ import { buildProtocolSurface } from '../engine/app-knowledge-index.ts'
 import { toBrokerRequest } from '../engine/live-adapters.ts'
 import { runOption7MatrixSweepPipeline } from '../engine/matrix-sweep-confirm.ts'
 import type { Run } from '../store.ts'
+import type { RecordedRequestExchange } from '../verify/compiler/trace-proof-compiler-types.ts'
 import { persistMatrixTenancyFinding } from '../verify/inline/matrix-tenancy-corroborator.ts'
 import { parseEnvPhaseBConcurrencyOverride } from './assignments/exec-dispatch.ts'
 import type { RunSession, TurnSource } from './run-session.ts'
@@ -149,7 +150,15 @@ function recordSessionProtocolSurface(session: RunSession): void {
   }
 }
 
-function sweepTransport(session: RunSession): MatrixSweepTransport {
+/**
+ * `--no-llm` sweep transport over the run's breaker + broker. Every executed exchange is appended to `executed` as a
+ * secret-free coverage tuple (id / origin / method / path / status / persona — never bodies or headers) so the
+ * session close can run the SAME per-origin `coverage.closeSweep` the agentic engine runs.
+ */
+function sweepTransport(
+  session: RunSession,
+  executed: RecordedRequestExchange[],
+): MatrixSweepTransport {
   const { graph, run, assignment, grant, secrets, metrics } = session
   const breaker = graph.originBudgetBreaker
   const hooks = {
@@ -187,6 +196,15 @@ function sweepTransport(session: RunSession): MatrixSweepTransport {
       testedClass: 'v10_matrix_sweep',
       source: 'surface_probe',
       status: res.status,
+    })
+    executed.push({
+      exchangeId: saved.id,
+      origin: res.origin,
+      method: res.method,
+      pathAndQuery: res.pathAndQuery,
+      status: res.status,
+      timestampMs: Date.now(),
+      ...(req.principalId ? { persona: req.principalId } : {}),
     })
     const finalPath = res.finalPathAndQuery ?? res.pathAndQuery
     const finalUrl = res.finalOrigin && finalPath ? `${res.finalOrigin}${finalPath}` : undefined
@@ -237,6 +255,7 @@ async function driveMatrixSweep(session: RunSession): Promise<MatrixNoLlmRunSumm
     elapsedMs: 0,
   }
   let completedCleanly = false
+  const executed: RecordedRequestExchange[] = []
   try {
     recordSessionProtocolSurface(session)
     if (session.approvedOrigins.length > 0 && !signal.aborted) {
@@ -245,12 +264,14 @@ async function driveMatrixSweep(session: RunSession): Promise<MatrixNoLlmRunSumm
         allowedOrigins: [...session.approvedOrigins],
         routes: session.routes,
         principals: session.principals,
-        transport: sweepTransport(session),
+        transport: sweepTransport(session, executed),
         wireCatalog: session.wireCatalog,
         personaLedger: session.personaLedger,
         obligations: session.obligations,
         policyLeads: session.policyLeads,
         sdlOperations: session.sdlOperations,
+        // Mode parity with the agentic lane: host-verified role premises gate privileged-read confirmation.
+        hostRolePremises: session.hostRolePremises,
         ...(session.runtimeServerActions.length > 0
           ? { runtimeServerActions: session.runtimeServerActions }
           : {}),
@@ -312,7 +333,7 @@ async function driveMatrixSweep(session: RunSession): Promise<MatrixNoLlmRunSumm
       runStatus: signal.aborted ? null : 'failed',
       partialReport: true,
       threatModel: null,
-      sweep: null,
+      sweep: { exchanges: executed, completed: false, terminationReason: 'failed' },
       // kovo-cap: render:worker-outcome-error-excerpt
       workerOutcome: `V10 matrix sweep (--no-llm) failed: ${message.slice(0, 180)}`,
     })
@@ -324,7 +345,13 @@ async function driveMatrixSweep(session: RunSession): Promise<MatrixNoLlmRunSumm
     runStatus: 'complete',
     partialReport: !completedCleanly,
     threatModel: null,
-    sweep: null,
+    sweep: {
+      exchanges: executed,
+      completed: completedCleanly,
+      terminationReason: completedCleanly
+        ? 'completed'
+        : (shouldStop() ?? sweep.stopReason ?? (sweep.aborted ? 'aborted' : 'incomplete')),
+    },
     workerOutcome: `V10 matrix sweep (--no-llm) completed: ${findingSink.confirmedPersisted} confirmed finding(s), ${metrics.probesSent} probe(s).`,
   })
   return {

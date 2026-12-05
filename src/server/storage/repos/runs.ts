@@ -39,7 +39,7 @@ import { normalizeScopeOrigin, provenanceOriginsFor } from '../../core/scope/pol
 import {
   evidenceTitle, normalizeTenantId,
   resolvePageLimit, resolvePageOffset, type ApprovalRequest, type Assignment,
-  type BoardMessageRow, type ExchangeSummary, type PaginationOptions, type Run,
+  type BoardMessageRow, type DbSession, type ExchangeSummary, type PaginationOptions, type Run,
   type RunDetailOptions, type RunShellIndexEntry, type RunShellSummary, type SerializableFact,
   type SerializableReplaySpecRow,
 } from '../store-session.ts'
@@ -52,6 +52,7 @@ import {
   raiseBudgetCommand, retestFindingCommand,
 } from './runs-commands.ts'
 import type { RunsFacadeHost } from './runs-host.ts'
+import { VerificationLeadsRepository } from './verification-leads.ts'
 import {
   buildReportCoverage, reportChainStepMetrics, reportOwaspCoverage, reportPatchProposals, runDetailExchangeColumns, runDetailFindings,
   runDetailPaging, selectReportFindings, type RetainedAccessVerification,
@@ -65,6 +66,22 @@ export interface ApprovalAuditFields {
 }
 
 export type ApprovalRequestWithAudit = ApprovalRequest & ApprovalAuditFields
+
+/**
+ * Live (non-superseded, non-dismissed) stored verification leads as run-detail `leads` rows, in the persisted-lead
+ * shape `projectRunLeads` reads (secret-free: no severity, no bodies; exchange ids only). Ids match the Leads tab's
+ * `lead:<leadId>` projection so a lead is one identity on every surface.
+ */
+function runDetailStoredLeads(session: DbSession, runId: string) {
+  return new VerificationLeadsRepository(session).listVerificationLeadsForRun(runId)
+    .filter(l => l.operatorDisposition !== 'dismissed')
+    .map(l => ({
+      id: `lead:${l.id}`, leadId: l.id, findingId: null, origin: l.origin,
+      title: `Unverified ${l.vulnClass} lead on ${l.method} ${l.pathTemplate}`,
+      rejectCode: l.rejectCode ?? l.admitClass, missingFact: l.missingFact, witnessKind: l.witnessKind,
+      exchangeIds: [...l.exchangeIds], state: 'open' as const, createdAt: l.createdAt,
+    }))
+}
 
 export class RunsRepository extends RunsScopeRepository {
   private facadeHost?: RunsFacadeHost
@@ -277,6 +294,9 @@ export class RunsRepository extends RunsScopeRepository {
     const findingsRows = this.session.db.select().from(tables.findings).where(eq(tables.findings.runId, runId)).all()
     const findings = runDetailFindings(findingsRows)
     const provenanceCounts = buildProvenanceReport(findings as (Finding & FindingProvenanceFields)[]).provenanceCounts
+    // The SAME live `verification_leads` rows the Leads tab lists, and the SAME rollup count every run summary shows.
+    const leads = runDetailStoredLeads(this.session, runId)
+    const leadsCount = this.findings.rollupFindingCountsByRunIds([runId]).get(runId)?.leadsCount ?? leads.length
 
     const messageBase = this.session.db.select().from(tables.messages).where(eq(tables.messages.runId, runId))
       .orderBy(asc(tables.messages.createdAt), sql`${tables.messages}.rowid`)
@@ -337,6 +357,8 @@ export class RunsRepository extends RunsScopeRepository {
       retestRuns,
       findings,
       provenanceCounts,
+      leads,
+      leadsCount,
       messages,
       boardMembers: this.listBoardMembers(runId),
       boardMessages,
