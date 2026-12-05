@@ -18,7 +18,7 @@ import {
   type RunFindingRollup,
   type TriagedFinding,
 } from '../../core/dedup/finding-codec.ts'
-import { redact, type NamedSecret } from '../../redact.ts'
+import { redact, redactJsonValue, type NamedSecret } from '../../redact.ts'
 import * as tables from '../schema.ts'
 import {
   artifactBucket,
@@ -381,10 +381,7 @@ export abstract class FindingsRetentionRepository extends FindingsQueriesReposit
     const enrichedData: Record<string, unknown> = isSubkind
       ? { subkind: input.kind, ...rawData }
       : rawData
-    const cleanData = JSON.parse(redact(JSON.stringify(enrichedData), secrets)) as Record<
-      string,
-      unknown
-    >
+    const cleanData = redactJsonValue(enrichedData, secrets)
     const fact = this.session.transaction(
       () => {
         const inserted = this.session.db

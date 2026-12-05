@@ -5,7 +5,7 @@
  * multi-step sessions.
  */
 import type { BrowserBuiltinCheck } from '../../../replay-spec.ts'
-import { redact } from '../../redact.ts'
+import { redact, redactJsonValue } from '../../redact.ts'
 import type { NamedSecret } from '../../redact.ts'
 import { waitForBrowserSettle } from './scoped-browser-context-capture.ts'
 import type {
@@ -403,10 +403,7 @@ export async function runInteractiveActions(
         }
       } else if (action.type === 'evaluate_builtin') {
         const data = await evaluateBuiltinCheck(page, action.builtinCheck, ctx.canaryToken)
-        const safeData = JSON.parse(redact(JSON.stringify(data), ctx.secrets)) as Record<
-          string,
-          unknown
-        >
+        const safeData = redactJsonValue(data, ctx.secrets) as Record<string, unknown>
         builtinResults[action.builtinCheck] = safeData
         actionResults.push({
           type: 'evaluate_builtin',
