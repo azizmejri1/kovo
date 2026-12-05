@@ -33,7 +33,7 @@ import { liveClaimOpId, liveKisSink } from '../verify/replay/live-kis-sink.ts'
 import type { CrownJewelAsset } from './engine-types.ts'
 import { createCodeGraphToolSession, type CodeGraphToolAction, type CodeGraphToolSession } from './code-graph-tool.ts'
 import { claimProbeExchangeId, roleTaggedClaimSteps, type ReplayTranscriptExchange } from './finding-narrative.ts'
-import { createUniversalProveSinkTap, persistConfirmedScriptProofFinding } from './script-proof-finding.ts'
+import { createUniversalProveSinkTap, persistConfirmedScriptProofFinding, settleUniversalWithScriptReceipt } from './script-proof-finding.ts'
 import type { V9LiveMetrics, LiveRunGraph } from './live-adapters.ts'
 import type { InvestigatorAction, Option7ConfirmedFinding } from './option7-coordinator.ts'
 import { classifyV9VerifyRejection, type V9VerifyRejectCodes } from './verify-reject-telemetry.ts'
@@ -83,6 +83,8 @@ export interface SubmitVerifyScriptOutcome {
   readonly method?: string
   readonly path?: string
   readonly vulnClass?: string
+  /** Every finding persisted by this submission (a settled universal `ctx.prove.*` plus any co-confirmed script receipt). */
+  readonly findingIds?: readonly string[]
   readonly errorCode?: string
   /** Enum-safe rejection stage (same leak-free contract as `v9.option7.verify_result`); absent when confirmed. */
   readonly failedStage?: string
@@ -365,7 +367,13 @@ export function createV9LiveOracleHandlers(deps: {
           ...(compositeOpts ? { compositeVerifyOptions: compositeOpts } : {}),
           findingSink: universal.sink, // universal ctx.prove.* verdicts persist exactly once, from the script's VerifyRpcServer
         })
-        const universalOutcome = universal.settle(); if (universalOutcome) return universalOutcome // persisted: never re-adjudicate
+        const persistBase = { host, run, assignment, proof, script: executedScript, approvedOrigins, secrets, sink,
+          ...(args.vulnClass ? { vulnClassHint: args.vulnClass } : {}) }
+        const persistAndEmit = async (reason: string, composite: boolean, r?: ReplayProofReceiptRow) => {
+          const p = await persistConfirmedScriptProofFinding({ ...persistBase, ...(r ? { adjudicatedReceiptRow: r } : {}), reason })
+          emit(true, reason, composite, null, null, p.findingId); return p
+        }
+        const settled = universal.settle(); if (settled) return settleUniversalWithScriptReceipt(settled, proof, secrets, persistAndEmit)
         const comp = proof.compositeReceipt?.verification.confirmed === true ? proof.compositeReceipt : null
         const single = proof.receipt?.verification.confirmed === true ? proof.receipt : null
         let confirmed = Boolean(proof.verdict.confirmed && (comp || single))
@@ -390,13 +398,7 @@ export function createV9LiveOracleHandlers(deps: {
           return reject(null, rawReason, codes, extractRedactedScriptDiagnostics(proof, secrets), undefined, adj)
         }
         const reason = redact(rawReason, secrets).slice(0, 240)
-        const persisted = await persistConfirmedScriptProofFinding({
-          host, run, assignment, proof, script: executedScript,
-          ...(args.vulnClass ? { vulnClassHint: args.vulnClass } : {}),
-          ...(adjudicatedReceiptRow ? { adjudicatedReceiptRow } : {}),
-          reason, approvedOrigins, secrets, sink,
-        })
-        emit(true, reason, Boolean(comp), null, null, persisted.findingId)
+        const persisted = await persistAndEmit(reason, Boolean(comp), adjudicatedReceiptRow)
         return { confirmed, reason, composite: Boolean(comp), findingId: persisted.findingId, origin: persisted.origin, method: persisted.method, path: persisted.path, vulnClass: persisted.vulnClass }
       } catch (err) {
         if (err instanceof BudgetExceededError || host.signal.aborted) throw err

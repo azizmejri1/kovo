@@ -160,6 +160,29 @@ function buildScriptProofReplaySpec(input: {
   }
 }
 
+/**
+ * Transcript records cited by the confirmed receipt (single receipt IDs plus, for composites, every hop / pre-chain
+ * control / post-chain readback ID), in transcript order. Falls back to the full transcript only when nothing matches.
+ */
+export function citedTranscriptOf(
+  transcript: readonly ReplayTranscriptExchange[],
+  row: ReplayProofReceiptRow,
+  comp: NonNullable<AgentScriptProofResult['compositeReceipt']> | null,
+): ReplayTranscriptExchange[] {
+  const ids = new Set<string>([
+    ...row.receipt.exchangeIds,
+    ...(comp
+      ? [
+          ...comp.receipt.hops.flatMap(h => h.exchangeIds),
+          ...comp.receipt.terminalImpact.preChainControlExchangeIds,
+          ...comp.receipt.terminalImpact.postChainReadbackExchangeIds,
+        ]
+      : []),
+  ])
+  const cited = transcript.filter(ex => ids.has(ex.exchangeId))
+  return cited.length > 0 ? cited : [...transcript]
+}
+
 export async function persistConfirmedScriptProofFinding(input: {
   readonly host: LiveRunGraph
   readonly run: Run
@@ -191,6 +214,10 @@ export async function persistConfirmedScriptProofFinding(input: {
       ? toSingleScriptReceiptRow(single)
       : input.adjudicatedReceiptRow!
   const transcript = proof ? replayTranscriptExchangesOf(proof) : [...(input.hostSteps ?? [])]
+  // Narrative, actor attribution, class selection and the replay spec describe ONLY the receipt-cited exchanges: uncited
+  // exploration requests (possibly by other personas) must never hijack the victim or crowd the proof out of the spec.
+  // The full transcript is kept solely for `linkReceiptExchangeIds` so every cited ID resolves.
+  const cited = citedTranscriptOf(transcript, rawReceiptRow, comp)
   const termHop = comp
     ? (comp.receipt.hops.find(h => h.hopId === comp.receipt.terminalImpact.terminalHopId) ??
       comp.receipt.hops[comp.receipt.hops.length - 1])
@@ -199,7 +226,7 @@ export async function persistConfirmedScriptProofFinding(input: {
     termHop?.target.origin ??
     single?.receipt.target.origin ??
     input.adjudicatedReceiptRow?.receipt.target.origin ??
-    transcript.at(-1)?.origin ??
+    cited.at(-1)?.origin ??
     approvedOrigins[0] ??
     run.candidates?.[0]?.origin ??
     'http://127.0.0.1'
@@ -207,14 +234,14 @@ export async function persistConfirmedScriptProofFinding(input: {
     termHop?.target.method ??
     single?.receipt.target.method ??
     input.adjudicatedReceiptRow?.receipt.target.method ??
-    transcript.at(-1)?.method ??
+    cited.at(-1)?.method ??
     'POST'
   const termPath =
     comp?.verification.terminalEndpoint ??
     termHop?.target.pathAndQuery ??
     single?.receipt.target.pathAndQuery ??
     input.adjudicatedReceiptRow?.receipt.target.pathAndQuery ??
-    transcript.at(-1)?.pathAndQuery ??
+    cited.at(-1)?.pathAndQuery ??
     '/'
   const rawVulnClass =
     comp?.receipt.terminalVulnClass ??
@@ -225,14 +252,14 @@ export async function persistConfirmedScriptProofFinding(input: {
     'broken_access_control'
   const shape = kernelReceiptShape(
     rawReceiptRow,
-    transcript.map(ex => ex.personaHandle),
+    cited.map(ex => ex.personaHandle),
   )
   const vulnClass = kernelFindingVulnClass({
     vulnClass: rawVulnClass,
     hopActors: shape.hopActors,
     method: termMethod,
     path: termPath,
-    exchanges: transcript,
+    exchanges: cited,
   })
   const attribution = agentProofAttribution(vulnClass)
   const findingId = randomUUID()
@@ -260,7 +287,7 @@ export async function persistConfirmedScriptProofFinding(input: {
     method: termMethod,
     path: termPath,
     ...shape,
-    exchanges: transcript,
+    exchanges: cited,
   })
   const scriptSha256 = createHash('sha256')
     .update(script ?? `// host adjudicator: ${receiptRow.verification.rule}`)
@@ -311,7 +338,7 @@ export async function persistConfirmedScriptProofFinding(input: {
         exchangeIds,
         transcriptDigests: proof?.transcriptDigests ?? [],
         artifactId,
-        transcript,
+        transcript: cited,
         secrets,
       }),
     finding: {
@@ -362,6 +389,41 @@ export interface UniversalProveOutcome {
   readonly method: string
   readonly path: string
   readonly vulnClass: string
+}
+
+/** Universal outcome plus every finding persisted by the same script submission (universal first). */
+export type UniversalWithReceiptOutcome = Omit<UniversalProveOutcome, 'composite'> & {
+  readonly composite: boolean
+  readonly findingIds: readonly string[]
+}
+
+/**
+ * A script whose host-settled universal `ctx.prove.*` confirmation is already persisted may ALSO carry a kernel-confirmed
+ * single-hop or composite receipt. That receipt is a distinct verdict: persist it too (never re-adjudicate the settled
+ * universal exchanges) so neither finding is silently dropped. Returns the universal outcome unchanged when no
+ * script receipt confirmed.
+ */
+export async function settleUniversalWithScriptReceipt(
+  universal: UniversalProveOutcome,
+  proof: Pick<AgentScriptProofResult, 'verdict' | 'receipt' | 'compositeReceipt'>,
+  secrets: readonly NamedSecret[],
+  persist: (reason: string, composite: boolean) => Promise<{ readonly findingId: string }>,
+): Promise<UniversalWithReceiptOutcome> {
+  const comp = proof.compositeReceipt?.verification.confirmed === true
+  const single = proof.receipt?.verification.confirmed === true
+  if (!proof.verdict.confirmed || (!comp && !single)) {
+    return { ...universal, findingIds: [universal.findingId] }
+  }
+  const rawReason =
+    (comp ? proof.compositeReceipt?.verification.reason : proof.receipt?.verification.reason) ||
+    universal.reason
+  // kovo-cap: render:model-facing — same 240-char redacted reason contract as every submit_verify_script outcome.
+  const persisted = await persist(redact(rawReason, secrets).slice(0, 240), comp)
+  return {
+    ...universal,
+    composite: comp,
+    findingIds: [...new Set([universal.findingId, persisted.findingId])],
+  }
 }
 
 /**
