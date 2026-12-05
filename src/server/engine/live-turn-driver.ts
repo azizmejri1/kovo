@@ -140,7 +140,7 @@ export const OPTION7_PI_TOOLS: readonly Tool[] = [
       })),
     }),
   },
-  PROVE_HYPOTHESIS_PI_TOOL, // C11 declarative authz proof; offered only via expandOption7ToolSurface (default-OFF: KOVO_PROVE_HYPOTHESIS_V1)
+  PROVE_HYPOTHESIS_PI_TOOL, // C11 declarative authz proof; offered only via expandOption7ToolSurface (static proof surface)
   { name: 'complete', description: 'Finish the current asset or branch verification sweep.', parameters: obj({ summary: opt(str()) }) },
 ]
 
@@ -151,13 +151,13 @@ export const OPTION7_PI_TOOLS: readonly Tool[] = [
  * tool its caller would drop. Wrappers that spread the request (`{ ...req }`) carry the flag through unchanged.
  */
 export interface Option7SurfaceTurnRequest extends Option7TurnRequest { readonly expand?: boolean }
-/** Model-visible tool names for one turn: the single authoritative `expandOption7ToolSurface` (companions, `KOVO_PROVE_HYPOTHESIS_V1`, `KOVO_STATIC_TOOL_SURFACE`); `expand: false` => exactly `toolNames`. */
-export function expandOption7ToolNames(toolNames: readonly string[], env: Readonly<Record<string, string | undefined>> = process.env, expand = true): string[] {
-  return expand ? expandOption7ToolSurface(toolNames, env) : [...new Set(toolNames)]
+/** Model-visible tool names for one turn: the single authoritative `expandOption7ToolSurface` (static proof surface incl. `prove_hypothesis`); `expand: false` => exactly `toolNames`. */
+export function expandOption7ToolNames(toolNames: readonly string[], expand = true): string[] {
+  return expand ? expandOption7ToolSurface(toolNames) : [...new Set(toolNames)]
 }
 /** Provider tool schemas offered on one turn (declared `OPTION7_PI_TOOLS` filtered by the turn surface; empty turn => none). */
-export function option7ActiveTools(toolNames: readonly string[], env: Readonly<Record<string, string | undefined>> = process.env, expand = true): Tool[] {
-  const allowed = new Set(expandOption7ToolNames(toolNames, env, expand))
+export function option7ActiveTools(toolNames: readonly string[], expand = true): Tool[] {
+  const allowed = new Set(expandOption7ToolNames(toolNames, expand))
   return OPTION7_PI_TOOLS.filter(t => allowed.has(t.name))
 }
 
@@ -332,7 +332,7 @@ async function runCandidateAttempt(
       },
     }))
     const { systemPrompt, piMessages } = toV9PiMessages(req.messages, model)
-    const activeTools = option7ActiveTools(req.toolNames, process.env, req.expand !== false)
+    const activeTools = option7ActiveTools(req.toolNames, req.expand !== false)
     const stream = models.stream(model, { systemPrompt, messages: piMessages, ...(activeTools.length > 0 ? { tools: activeTools } : {}) }, { sessionId: sessionKey, signal: attemptSignal })
     for await (const ev of stream) {
       const type = (ev as { type?: unknown }).type

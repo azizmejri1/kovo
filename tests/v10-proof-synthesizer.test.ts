@@ -63,6 +63,9 @@ const SAMPLE_ROUTES: readonly GridRoute[] = [
   { routeKey: `${ORIGIN} GET /api/items/:id`, origin: ORIGIN, method: 'GET', pathTemplate: '/api/items/:id', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
 ]
 
+/** Tier-2 script synthesis is oracle-agnostic; authz leads hand off to `prove_hypothesis` instead, so synthesis mechanics use a `script_proof` lead. */
+const SCRIPT_LEAD = (): ExecutableLead => makeSampleLead({ targetOracle: 'script_proof' })
+
 function makeSampleLead(over: Partial<ExecutableLead> = {}): ExecutableLead {
   return {
     id: 'lead_synth_1',
@@ -178,7 +181,7 @@ test('3: escalateStuckLead runs 1 bounded repair turn (maxTurns=2) on claims_mis
   let submitCount = 0
 
   const recovered = await escalateStuckLead({
-    lead: makeSampleLead(),
+    lead: SCRIPT_LEAD(),
     asset: makeSampleAsset(),
     targetOrigin: ORIGIN,
     availablePersonas: SAMPLE_PRINCIPALS,
@@ -219,7 +222,7 @@ test('3: escalateStuckLead runs 1 bounded repair turn (maxTurns=2) on claims_mis
   const precheckTurns: number[] = []
   let precheckFeedback = ''
   const precheckRecovered = await escalateStuckLead({
-    lead: makeSampleLead(),
+    lead: SCRIPT_LEAD(),
     asset: makeSampleAsset(),
     failedTrace: [],
     turnDriver: async req => {
@@ -239,7 +242,7 @@ test('3: escalateStuckLead runs 1 bounded repair turn (maxTurns=2) on claims_mis
   // Cap strictly at 2 turns even when turn 2 also fails (and even if caller asks for maxTurns=5)
   let capCalls = 0
   const capped = await escalateStuckLead({
-    lead: makeSampleLead(),
+    lead: SCRIPT_LEAD(),
     asset: makeSampleAsset(),
     failedTrace: [],
     maxTurns: 5,
@@ -257,7 +260,7 @@ test('3: escalateStuckLead runs 1 bounded repair turn (maxTurns=2) on claims_mis
   let stopTurns = 0
   let stopped = false
   const halted = await escalateStuckLead({
-    lead: makeSampleLead(),
+    lead: SCRIPT_LEAD(),
     asset: makeSampleAsset(),
     failedTrace: [],
     shouldStop: () => (stopped ? 'wall_clock_expired' : null),
@@ -276,7 +279,7 @@ test('3: escalateStuckLead runs 1 bounded repair turn (maxTurns=2) on claims_mis
   // Non-repairable backend unavailable does not waste turn 2
   let nonRepairCalls = 0
   await escalateStuckLead({
-    lead: makeSampleLead(),
+    lead: SCRIPT_LEAD(),
     asset: makeSampleAsset(),
     failedTrace: [],
     turnDriver: async () => {
@@ -479,7 +482,7 @@ test('5: executeLeadMarketSweep forwards targetOrigin, availablePersonas, and bo
       method: 'GET',
       pathTemplate: '/api/items/:id',
       vulnClass: 'cross_tenant_data_access',
-      targetOracle: 'authz',
+      targetOracle: 'script_proof', // authz leads hand off to prove_hypothesis; Tier-2 script synthesis is oracle-agnostic
       handlerFileLine: 'src/routes/items.ts:42',
       requiredPersonas: ['org_a_owner', 'org_b_owner'],
       evidenceStrength: 0.92,

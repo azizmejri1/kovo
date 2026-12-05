@@ -51,7 +51,7 @@ const route = (method: string, pathTemplate: string): GridRoute => ({
 })
 const act = (a: Record<string, unknown>): InvestigatorAction => a as unknown as InvestigatorAction
 
-test('direct-oracle verdict rejects (compiled:false) are recorded and drive Tier-2 escalation of a high-confidence lead', async () => {
+test('direct-oracle verdict rejects (compiled:false) are recorded and drive Tier-2 (prove_hypothesis) escalation of a high-confidence authz lead', async () => {
   const routes = [route('POST', '/api/prefs')]
   const focusedTurns: number[] = [], escalationTools: string[][] = [], verifyKeys: string[][] = []
   const result = await runOption7V9Engine({
@@ -91,7 +91,8 @@ test('direct-oracle verdict rejects (compiled:false) are recorded and drive Tier
   assert.ok(verifyKeys.length >= 1, 'verify_chain must execute')
   assert.equal(result.confirmedFindings.length, 0, '0 FP: rejected verdict stays unconfirmed')
   assert.ok((result.leadMarket?.totalEscalated ?? 0) >= 1, `a recorded direct-oracle reject must escalate the 0.9-confidence lead (snapshot ${JSON.stringify(result.leadMarket)}, verify keys ${JSON.stringify(verifyKeys)})`)
-  assert.ok(escalationTools.length >= 1, 'Tier-2 ProofSynthesizer turn must run')
+  assert.equal(escalationTools.length, 0, 'authz leads never spend a Tier-2 script-synthesis turn')
+  assert.ok(result.notes.some(n => n.includes('tier-2 prove_hypothesis on')), `the escalated authz lead hands off to prove_hypothesis: ${JSON.stringify(result.notes.filter(n => n.includes('tier-2')))}`)
 })
 
 test('source tools: no per-asset quota — 40 distinct calls all run; only an identical zero-progress repeat is refused', () => {

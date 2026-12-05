@@ -13,7 +13,7 @@ import type { EvidenceBusEvent } from './evidence-bus.ts'
 import { personaAllowsOrigin, SYNTHETIC_INVALID_BEARER_SENTINEL } from './broker-policy.ts'
 import { renderCrossAccountIdorRecipe } from './idor-prompt-helpers.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
-import { isProveHypothesisOffered, PROVE_HYPOTHESIS_PROMPT_RULE } from './option7-prove-hypothesis.ts'
+import { PROVE_HYPOTHESIS_PROMPT_RULE } from './option7-prove-hypothesis.ts'
 import {
   applyBasePath, enrichHypothesesWithServerActions, hasCorroboratedModernSaasLead, isHeaderPresenceOrGatewayHypothesis, isHexActionId, normalizeBasePath, resolveServerActionPagePath,
   type RuntimeServerAction,
@@ -704,9 +704,8 @@ export function renderAssetOwnerSystemPrompt(input: AssetOwnerSystemPromptInput)
     lines.push('- When code_graph is available, trace route -> middleware -> handler -> DB/ORM sink chains with it (route_handler, middleware_chain, callers) BEFORE raw grep_source/read_source.')
     if (input.hasRepoBash === true) lines.push(`${repoBashPromptRule()} Only an identical repo_bash call repeated with no new evidence is refused.`)
   }
-  // Run-constant flag => byte-stable messages[0]; prove_hypothesis redirects single-hop authz verify_chain, so that recipe is never advertised beside it.
-  if (isProveHypothesisOffered()) lines.push(PROVE_HYPOTHESIS_PROMPT_RULE, '- Call verify_chain({"terminalExchangeId":"ex_N"}) immediately as soon as a revoked-token access or forged-webhook state mutation succeeds (cross-tenant and role-boundary hypotheses go to prove_hypothesis). ALWAYS pass terminalExchangeId (the succeeding authenticated 2xx ex_N exchange — never anon).')
-  else lines.push('- Call verify_chain({"terminalExchangeId":"ex_N"}) immediately as soon as a cross-tenant read, privilege escalation, revoked-token access, or forged-webhook state mutation succeeds. ALWAYS pass terminalExchangeId (the succeeding authenticated attacker/member 2xx ex_N exchange — never anon).', '- Tenancy & RBAC differentials: record a baseline exchange as the owning persona (ownerExchangeId), a denied control exchange (controlExchangeId), then the same request as the attacker/member persona (terminalExchangeId: authenticated 2xx ex_N, never anon); call verify_chain({"terminalExchangeId":"ex_N","oracle":"tenancy_canary","mode":"read","ownerExchangeId":"ex_M","controlExchangeId":"ex_K"}) for cross-tenant isolation or verify_chain({"terminalExchangeId":"ex_N","oracle":"intra_tenant_rbac_bfla","ownerExchangeId":"ex_M","controlExchangeId":"ex_K"}) for member-vs-owner role boundaries.')
+  // prove_hypothesis redirects single-hop authz verify_chain, so that recipe is never advertised beside it (byte-stable messages[0]).
+  lines.push(PROVE_HYPOTHESIS_PROMPT_RULE, '- Call verify_chain({"terminalExchangeId":"ex_N"}) immediately as soon as a revoked-token access or forged-webhook state mutation succeeds (cross-tenant and role-boundary hypotheses go to prove_hypothesis). ALWAYS pass terminalExchangeId (the succeeding authenticated 2xx ex_N exchange — never anon).')
   lines.push('- Unique-identity create/register/signup/invite routes (unique email, username, slug): use a fresh, never-before-submitted identifier on every create attempt (never re-submit one an earlier exchange already created, which only yields a duplicate 400/409). verify_chain re-binds those fields to a fresh per-attempt nonce on replay, so cite the successful 2xx creation exchange. Open self-registration (201) alone is not a finding unless chained (register -> login -> access a denied protected route).')
   lines.push('- Follow acquired capabilities (session tokens, invite tokens, API keys, delegation keys, signing keys, cookies) straight to terminal reads/mutations across all allowed live origins.')
   lines.push('- Opaque capability handles: vaulted secrets appear in previews as cap:cap<N>; attach capabilityId for standard header/cookie injection OR embed cap:cap<N> directly in http_send/race_burst path, query, headers, or body (host substitutes raw values fail-closed).')

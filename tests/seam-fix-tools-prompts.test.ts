@@ -30,7 +30,6 @@ import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.t
 import { executeLeadMarketSweep } from '../src/server/engine/specialist-auditors.ts'
 
 const ORIGIN = 'https://items.kovo-fixture.test'
-const ON = { KOVO_PROVE_HYPOTHESIS_V1: '1' } as const
 const PRINCIPALS: readonly GridPrincipal[] = [
   { id: 'org_a_owner', tenantId: 'org_a', role: 'owner', privilegeTier: 'high', authState: 'active', multiTenant: false, originAllowlist: [ORIGIN] },
   { id: 'org_b_owner', tenantId: 'org_b', role: 'owner', privilegeTier: 'high', authState: 'active', multiTenant: false, originAllowlist: [ORIGIN] },
@@ -42,14 +41,6 @@ const asset: CrownJewelAsset = {
   assetId: 'asset_seam', category: 'tenancy', title: 'Items', origins: [ORIGIN], routes: [], principals: [],
   invariants: [{ id: 'inv_t', kind: 'tenant_isolation', targetRouteKeys: [], requiredEvidence: [], priority: 100 }],
   crossServiceSecretFlows: [], asymmetryCount: 0, score: 1,
-}
-
-/** Run `fn` with the prove_hypothesis flag set on `process.env` (the production gate reads it), then restore it. */
-async function withFlag<T>(value: string | undefined, fn: () => Promise<T> | T): Promise<T> {
-  const prev = process.env.KOVO_PROVE_HYPOTHESIS_V1
-  if (value === undefined) delete process.env.KOVO_PROVE_HYPOTHESIS_V1
-  else process.env.KOVO_PROVE_HYPOTHESIS_V1 = value
-  try { return await fn() } finally { if (prev === undefined) delete process.env.KOVO_PROVE_HYPOTHESIS_V1; else process.env.KOVO_PROVE_HYPOTHESIS_V1 = prev }
 }
 
 function stubHost(status: 'confirmed' | 'refuted', events: string[] = []): { host: ProveHypothesisHost; specs: Parameters<ProveHypothesisRunner>[0][] } {
@@ -77,27 +68,25 @@ async function sweepStuckLead(opts: { readonly host?: ProveHypothesisHost; reado
 }
 
 test('1. Tier-2 use_prove_hypothesis redirect settles the lead on the compiler verdict (never a blind refute)', async () => {
-  await withFlag('1', async () => {
-    const tier2Calls: string[] = [], events: string[] = []
-    const confirmed = stubHost('confirmed', events)
-    const ok = await sweepStuckLead({ host: confirmed.host, tier2Calls })
-    assert.ok(confirmed.specs.length >= 1)
-    assert.equal(ok.sweep.market.totalConfirmed, confirmed.specs.length, 'every kernel-confirmed prove_hypothesis hand-off confirms its lead (seeded + discovery-seeded twin)')
-    assert.equal(tier2Calls.length, 0, 'authz leads never spend a reasoning script-synthesis turn')
-    assert.deepEqual({ cls: confirmed.specs[0]!.hypothesisClass, path: confirmed.specs[0]!.target.path, victim: confirmed.specs[0]!.victimPersona, attacker: confirmed.specs[0]!.attackerPersona },
-      { cls: 'tenancy_read', path: '/api/items/{id}', victim: 'org_a_owner', attacker: 'org_b_owner' })
-    assert.ok(ok.notes.some(n => n.includes('tier-2 prove_hypothesis on lead_seam: confirmed')))
-    assert.ok(events.includes(PROVE_HYPOTHESIS_CALLED_EVENT), 'the hand-off emits the adapter call event')
+  const tier2Calls: string[] = [], events: string[] = []
+  const confirmed = stubHost('confirmed', events)
+  const ok = await sweepStuckLead({ host: confirmed.host, tier2Calls })
+  assert.ok(confirmed.specs.length >= 1)
+  assert.equal(ok.sweep.market.totalConfirmed, confirmed.specs.length, 'every kernel-confirmed prove_hypothesis hand-off confirms its lead (seeded + discovery-seeded twin)')
+  assert.equal(tier2Calls.length, 0, 'authz leads never spend a reasoning script-synthesis turn')
+  assert.deepEqual({ cls: confirmed.specs[0]!.hypothesisClass, path: confirmed.specs[0]!.target.path, victim: confirmed.specs[0]!.victimPersona, attacker: confirmed.specs[0]!.attackerPersona },
+    { cls: 'tenancy_read', path: '/api/items/{id}', victim: 'org_a_owner', attacker: 'org_b_owner' })
+  assert.ok(ok.notes.some(n => n.includes('tier-2 prove_hypothesis on lead_seam: confirmed')))
+  assert.ok(events.includes(PROVE_HYPOTHESIS_CALLED_EVENT), 'the hand-off emits the adapter call event')
 
-    const refuted = await sweepStuckLead({ host: stubHost('refuted').host })
-    assert.equal(refuted.sweep.market.totalConfirmed, 0)
-    assert.ok(refuted.notes.some(n => n.includes('tier-2 prove_hypothesis on lead_seam: refuted (attacker_denied)')))
+  const refuted = await sweepStuckLead({ host: stubHost('refuted').host })
+  assert.equal(refuted.sweep.market.totalConfirmed, 0)
+  assert.ok(refuted.notes.some(n => n.includes('tier-2 prove_hypothesis on lead_seam: refuted (attacker_denied)')))
 
-    const noHost = await sweepStuckLead({})
-    assert.equal(noHost.sweep.market.totalConfirmed, 0)
-    assert.ok(noHost.notes.some(n => n.includes('inconclusive (compiler_unavailable)')), 'no compiler => inconclusive, never refuted')
-    assert.ok(!noHost.notes.some(n => n.includes('confirmed=false (use_prove_hypothesis')), 'the redirect is never collapsed into a refute')
-  })
+  const noHost = await sweepStuckLead({})
+  assert.equal(noHost.sweep.market.totalConfirmed, 0)
+  assert.ok(noHost.notes.some(n => n.includes('inconclusive (compiler_unavailable)')), 'no compiler => inconclusive, never refuted')
+  assert.ok(!noHost.notes.some(n => n.includes('confirmed=false (use_prove_hypothesis')), 'the redirect is never collapsed into a refute')
   // Unprovable shapes are typed, never coerced.
   const base = { id: 'l', origin: ORIGIN, method: 'GET', vulnClass: 'bola', requiredPersonas: ['org_a_owner', 'org_b_owner'] }
   assert.deepEqual(proveHypothesisArgsForLead({ ...base, pathTemplate: '/orgs/:org/items/:id' }, ['org_a_owner', 'org_b_owner']), { ok: false, reasonCode: 'path_not_single_entity' })
@@ -108,18 +97,18 @@ test('1. Tier-2 use_prove_hypothesis redirect settles the lead on the compiler v
 test('2. Tier-2 synthesis offers exactly submit_verify_script + complete (expand: false)', async () => {
   const seen: Option7SurfaceTurnRequest[] = []
   const lead = { id: 'lead_x', operationKey: 'POST /api/run', origin: ORIGIN, method: 'POST', pathTemplate: '/api/run', vulnClass: 'command_injection', targetOracle: 'injection', requiredPersonas: [], expectedCostUsd: 0.1, severityWeight: 9, evidenceStrength: 0.9, priorityScore: 1, attempts: 1, kernelRejects: 2, escalated: false, status: 'in_flight', missingEvidenceHistory: [] } as unknown as ExecutableLead
-  await escalateStuckLead({ lead, asset, failedTrace: [], turnDriver: async (req: Option7TurnRequest) => { seen.push(req); return [{ tool: 'complete', summary: 'declined' }] }, submitVerifyScript: async () => ({ confirmed: false, reason: 'x' }), env: ON })
+  await escalateStuckLead({ lead, asset, failedTrace: [], turnDriver: async (req: Option7TurnRequest) => { seen.push(req); return [{ tool: 'complete', summary: 'declined' }] }, submitVerifyScript: async () => ({ confirmed: false, reason: 'x' }) })
   assert.equal(seen.length, 1)
   assert.equal(seen[0]!.expand, false)
   assert.deepEqual([...seen[0]!.toolNames], [...TIER2_SYNTHESIS_TOOL_NAMES])
-  assert.deepEqual(option7ActiveTools(seen[0]!.toolNames, ON, false).map(t => t.name).sort(), ['complete', 'submit_verify_script'])
-  assert.ok(option7ActiveTools(seen[0]!.toolNames, ON).some(t => t.name === 'prove_boundary'), 'default (expand) turns keep the companion surface')
+  assert.deepEqual(option7ActiveTools(seen[0]!.toolNames, false).map(t => t.name).sort(), ['complete', 'submit_verify_script'])
+  assert.ok(option7ActiveTools(seen[0]!.toolNames).some(t => t.name === 'prove_boundary'), 'default (expand) turns keep the companion surface')
 })
 
 test('3. Lead Market sweep writes through the durable FrontierStore when frontierStore is passed', async () => {
   const db = new DatabaseSync(':memory:')
   try {
-    await withFlag(undefined, () => sweepStuckLead({ frontierStore: { db, runId: 'run_seam' } }))
+    await sweepStuckLead({ frontierStore: { db, runId: 'run_seam' } })
     const reopened = new LeadMarket({ store: { db, runId: 'run_seam' } })
     const snap = reopened.snapshot()
     assert.ok(snap.totalQueued + snap.totalInFlight + snap.totalConfirmed + snap.totalRefuted + snap.totalEscalated > 0, 'the reopened durable frontier hydrates the swept lead')
@@ -127,9 +116,9 @@ test('3. Lead Market sweep writes through the durable FrontierStore when frontie
 })
 
 test('4. hunters: prove_hypothesis offered only with its host, exact tool set, unoffered calls answered TOOL_NOT_OFFERED', async () => {
-  assert.ok(!offeredHunterLiveTools(['http_send', 'verify_chain'], {}, ON).includes('prove_hypothesis'))
-  assert.ok(!offeredHunterLiveTools(['http_send', 'verify_chain'], { proveHypothesis: true }, {}).includes('prove_hypothesis'))
-  assert.ok(offeredHunterLiveTools(['http_send', 'verify_chain'], { proveHypothesis: true }, ON).includes('prove_hypothesis'))
+  assert.ok(!offeredHunterLiveTools(['http_send', 'verify_chain'], {}).includes('prove_hypothesis'))
+  assert.ok(!offeredHunterLiveTools(['http_send'], { proveHypothesis: true }).includes('prove_hypothesis'), 'only beside a verdict host')
+  assert.ok(offeredHunterLiveTools(['http_send', 'verify_chain'], { proveHypothesis: true }).includes('prove_hypothesis'))
 
   const requests: Option7SurfaceTurnRequest[] = []
   let liveCalls = 0
@@ -158,21 +147,17 @@ test('5. read_source / grep_source schemas expose the source-tools paging + wind
   assert.ok(OPTION7_PI_TOOLS.find(t => t.name === 'grep_source')!.description.includes('nextCursor'))
 })
 
-test('6. prompt gates the authz verify_chain recipe on prove_hypothesis, carries the verdict-gate rule; calls emit telemetry', async () => {
-  const render = (): string => renderAssetOwnerSystemPrompt({ asset, principals: PRINCIPALS, allowedOrigins: [ORIGIN] } as unknown as Parameters<typeof renderAssetOwnerSystemPrompt>[0])
-  const off = await withFlag(undefined, render), on = await withFlag('1', render)
-  assert.ok(off.includes('"oracle":"tenancy_canary"') && off.includes('"oracle":"intra_tenant_rbac_bfla"'))
+test('6. prompt routes authz to prove_hypothesis (no authz verify_chain recipe), carries the verdict-gate rule; calls emit telemetry', async () => {
+  const on = renderAssetOwnerSystemPrompt({ asset, principals: PRINCIPALS, allowedOrigins: [ORIGIN] } as unknown as Parameters<typeof renderAssetOwnerSystemPrompt>[0])
   assert.ok(!on.includes('"oracle":"tenancy_canary"') && !on.includes('"oracle":"intra_tenant_rbac_bfla"'), 'no contradictory authz verify_chain recipe beside prove_hypothesis')
   assert.ok(on.includes('prove_hypothesis({') && on.includes('revoked-token access'))
-  for (const p of [on, off]) {
-    assert.ok(p.includes(VERDICT_GATE_PROMPT_RULE))
-    assert.ok(!p.includes('principalId to http_send / race_burst / verify_chain'))
-  }
+  assert.ok(on.includes(VERDICT_GATE_PROMPT_RULE))
+  assert.ok(!on.includes('principalId to http_send / race_burst / verify_chain'))
   for (const action of ['repair_then_retry', 'advance_frontier', 'await_world_ready']) assert.ok(VERDICT_GATE_PROMPT_RULE.includes(action))
 
   const events: Array<{ kind: string; detail: Readonly<Record<string, string | number | boolean>> }> = []
   const onEvent = (kind: string, _m: string, detail: Readonly<Record<string, string | number | boolean>>): void => { events.push({ kind, detail }) }
-  const ctx = { allowedOrigins: [ORIGIN], personaIds: ['org_a_owner', 'org_b_owner'], env: ON, onEvent }
+  const ctx = { allowedOrigins: [ORIGIN], personaIds: ['org_a_owner', 'org_b_owner'], onEvent }
   await executeProveHypothesis({ ...ctx, host: null }, asset, { hypothesisClass: 'bogus', attackerPersona: 'org_b_owner', victimPersona: 'org_a_owner', target: { origin: ORIGIN, method: 'GET', path: '/api/items/{id}' } })
   await executeProveHypothesis({ ...ctx, host: stubHost('refuted').host }, asset, { hypothesisClass: 'tenancy_read', attackerPersona: 'org_b_owner', victimPersona: 'org_a_owner', target: { origin: ORIGIN, method: 'GET', path: '/api/items/{id}' } })
   assert.deepEqual(events.map(e => e.kind), [PROVE_HYPOTHESIS_REJECTED_EVENT, PROVE_HYPOTHESIS_CALLED_EVENT])

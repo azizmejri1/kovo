@@ -13,6 +13,7 @@ import test from 'node:test'
 import { LeadMarket, MAX_LEAD_DEEPENINGS } from '../src/server/engine/lead-market.ts'
 import type { InvestigatorAction, Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
 import { escalateStuckLead } from '../src/server/engine/proof-synthesizer.ts'
+import { PROVE_HYPOTHESIS_PROMPT_RULE } from '../src/server/engine/option7-prove-hypothesis.ts'
 import { renderAssetOwnerSystemPrompt } from '../src/server/engine/prompt-views.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 import { buildUncoveredFrontierLeads, executeLeadMarketSweep, runSpecialistAuditors } from '../src/server/engine/specialist-auditors.ts'
@@ -71,7 +72,7 @@ test('Flash-only: all 5 hunters and Tier-2 ProofSynthesizer invoke the LLM on th
   assert.ok(roles.every(r => r === 'tactical'), `hunters are Flash-native, got ${JSON.stringify(roles)}`)
 
   const market = new LeadMarket()
-  const lead = market.enqueue({ operationKey: 'GET /api/res0/:id', vulnClass: 'bola', targetOracle: 'authz' }).lead!
+  const lead = market.enqueue({ operationKey: 'GET /api/res0/:id', vulnClass: 'bola', targetOracle: 'script_proof' }).lead! // authz hands off to prove_hypothesis (0 turns)
   const synth = await escalateStuckLead({
     lead, asset: market.toFocusedAsset(lead, ROUTES, PRINCIPALS), failedTrace: [], turnDriver, spendController: spend,
     submitVerifyScript: async () => ({ confirmed: false, reason: 'n/a' }),
@@ -197,15 +198,16 @@ test('WhiteBox pipeline returns data-access obligations only when non-empty', { 
   } finally { rmSync(empty, { recursive: true, force: true }) }
 })
 
-test('asset-owner system prompt teaches code_graph tracing (white-box) and tenancy / RBAC differential exchanges', () => {
+test('asset-owner system prompt teaches code_graph tracing (white-box) and routes tenancy / RBAC differentials to prove_hypothesis', () => {
   const asset = { assetId: 'a1', category: 'bola', title: 't', origins: [ORIGIN], routes: ROUTES.slice(0, 2), principals: PRINCIPALS, invariants: [], crossServiceSecretFlows: [], asymmetryCount: 0, score: 1 }
   const wb = renderAssetOwnerSystemPrompt({ asset, principals: PRINCIPALS, allowedOrigins: [ORIGIN], hasSourceTools: true })
   assert.match(wb, /code_graph is available, trace route -> middleware -> handler -> DB\/ORM sink/)
-  assert.match(wb, /tenancy_canary/)
-  assert.match(wb, /intra_tenant_rbac_bfla/)
-  assert.match(wb, /baseline exchange.*denied control exchange.*attacker\/member persona.*verify_chain/)
+  assert.ok(wb.includes(PROVE_HYPOTHESIS_PROMPT_RULE), 'tenancy / RBAC hypotheses are compiled by the host via prove_hypothesis')
+  assert.match(wb, /tenancy_read/)
+  assert.match(wb, /intra_tenant_rbac/)
+  assert.doesNotMatch(wb, /"oracle":"tenancy_canary"/, 'no hand-stitched authz verify_chain recipe beside prove_hypothesis')
   const bb = renderAssetOwnerSystemPrompt({ asset, principals: PRINCIPALS, allowedOrigins: [ORIGIN] })
   assert.doesNotMatch(bb, /code_graph/, 'black-box prompts never advertise code_graph')
-  assert.match(bb, /tenancy_canary/)
+  assert.ok(bb.includes(PROVE_HYPOTHESIS_PROMPT_RULE))
   assert.equal(renderAssetOwnerSystemPrompt({ asset, principals: PRINCIPALS, allowedOrigins: [ORIGIN], hasSourceTools: true }), wb, 'prompt stays byte-stable')
 })

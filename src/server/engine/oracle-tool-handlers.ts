@@ -424,7 +424,7 @@ export function createV9LiveOracleHandlers(deps: {
   readonly budgetUsd?: number
   /** Optional env map (kept for call-site compatibility). */
   readonly env?: Readonly<Record<string, string | undefined>>
-  /** Optional C11 Proof Compiler host for `prove_hypothesis` (default-OFF behind `KOVO_PROVE_HYPOTHESIS_V1`). */ readonly proveHypothesis?: ProveHypothesisHost | null
+  /** Optional C11 Proof Compiler host for `prove_hypothesis` (absent => typed `compiler_unavailable`). */ readonly proveHypothesis?: ProveHypothesisHost | null
 }): Option7OracleHandlers {
   const { host, run, assignment, grant, secrets, metrics, approvedOrigins, verifyBackend } = deps
   const compositeOpts = buildCompositeVerifyOptionsFromGrant(grant)

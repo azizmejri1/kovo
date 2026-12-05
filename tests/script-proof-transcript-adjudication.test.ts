@@ -284,7 +284,7 @@ test('4: adjudicated rejections map typed missing facts to enum codes and ProofS
   const out = await escalateStuckLead({
     lead: {
       id: 'lead_r', operationKey: 'GET /api/docs/:id', origin, method: 'GET', pathTemplate: '/api/docs/:id', vulnClass: 'cross_tenant_data_access',
-      targetOracle: 'authz', requiredPersonas: ['org_a_owner', 'org_b_owner'], evidenceStrength: 0.9, kernelRejects: 2,
+      targetOracle: 'script_proof', requiredPersonas: ['org_a_owner', 'org_b_owner'], evidenceStrength: 0.9, kernelRejects: 2, // authz hands off to prove_hypothesis
       missingEvidenceHistory: ['probe denied'], escalated: false, createdAt: 0, lastUpdatedAt: 0, status: 'in_flight', source: 'specialist_auditor', attempts: 2,
     } as never,
     asset: { assetId: 'asset_docs', category: 'api', title: 'Docs API', origins: [origin], routes: [], principals: [], invariants: [], crossServiceSecretFlows: [], asymmetryCount: 0, score: 90 } as never,

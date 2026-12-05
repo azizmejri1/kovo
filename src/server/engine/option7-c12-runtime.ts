@@ -8,9 +8,7 @@
  *     canary mints so far, so a retry after new evidence is a repair, never an identical duplicate). Strike #1 returns
  *     structured repair guidance inside the tool result; strike #2 on the same key (`branch_circuit_tripped`) or the
  *     branch's total reject budget (`branch_reject_budget_exhausted`) trips the circuit. A tripped verdict never counts
- *     as branch progress, so rejected verdicts no longer reset the identical-action stall guard: an identical replay
- *     loop ends within `OPTION7_BRANCH_STALL_TURNS`. Ending the branch AT the trip (immediate frontier advance) is
- *     behavior-changing and stays default-OFF behind `KOVO_V12_VERDICT_GATE_HALT` until it clears the Layer-1/2 gate.
+ *     as branch progress and ends the branch AT the trip (immediate frontier advance).
  *     The gated set is {@link VERDICT_TOOL_NAMES} (the coordinator's `VERDICT_TOOLS` is the same constant); typed
  *     `use_prove_hypothesis` redirects are never strikes; full-duplex hunter sessions get the same per-session economy; a
  *     wire exchange on an already-rejected operation does not open a new evidence epoch.
@@ -18,9 +16,9 @@
  *     operator `maxTurnsPerBranch` is still honoured, clamped to the same hard ceiling.
  *   - `startStartupLanes` + {@link WorldEscrow}: Lane A (host-known reachability / principals / seed operations) and
  *     Lane B (Stage 0.5 World Builder) run through one coordinator. Lane B publishes every materialized persona /
- *     tenant plus {@link WORLD_READY_REQUIREMENT} into the run's escrow. By default the coordinator awaits Lane B
- *     before Turn 1 (identical ordering to the sequential path); `KOVO_V12_TWO_LANE_STARTUP=1` lets Turn-1 work
- *     proceed while Lane B runs, and investigator branches park on the escrow at zero turn penalty.
+ *     tenant plus {@link WORLD_READY_REQUIREMENT} into the run's escrow. Turn-1 work proceeds once Lane A is ready while
+ *     Lane B runs; investigator branches park on the escrow at zero turn penalty (a Lane B failure is a structured
+ *     `startup:` note and fails the escrow, which releases parked branches).
  *   - {@link CodeMemo}: run-shared, byte-bounded memo of handler source windows and model-issued `read_source` /
  *     `grep_source` results, so repeated Lead Market passes, branches, and hunters reuse one jailed read.
  *   - `withTrailingLiveContext`: live world state + confirmed digest ride in ONE trailing ephemeral user message, so the
@@ -35,11 +33,7 @@ import { startStartupLanes, type StartupLanesHandle, type StartupTimingMetrics }
 import { normalizeVerdictOpKey, VerdictGate, type VerdictGateDecision, type VerdictGateStats, type VerdictGateTripRecord } from './verdict-gate.ts'
 import { disposeWorldEscrow, getOrCreateWorldEscrow, type WorldEscrow, type WorldEscrowOutcome, type WorldEscrowStats, type WorldRequirement } from './world-escrow.ts'
 
-/** Behavior-changing 2-lane startup (Turn 1 without awaiting the World Builder) stays default-OFF behind this flag. */
-export const TWO_LANE_STARTUP_ENV = 'KOVO_V12_TWO_LANE_STARTUP'
-/** Immediate branch halt at a VerdictGate trip (default-OFF until Layer-1/2 dogfood; trips still end progress credit). */
-export const VERDICT_GATE_HALT_ENV = 'KOVO_V12_VERDICT_GATE_HALT'
-/** Requirement Lane B fulfills once the World Builder settled (branches park on it under 2-lane startup). */
+/** Requirement Lane B fulfills once the World Builder settled (branches park on it until then). */
 export const WORLD_READY_REQUIREMENT: WorldRequirement = Object.freeze({ kind: 'handle', id: 'world_builder' })
 /**
  * THE verdict-bearing tool set (compiled drafts, direct oracles, host-adjudicated proofs incl. `prove_hypothesis`): the
@@ -52,13 +46,6 @@ export const isVerdictRedirect = (out: Readonly<Record<string, unknown>>): boole
 const REASON_CODE_HEAD_RE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+(?::[a-z0-9_]+)?/i
 /** Reason-code byte bound when a reject carries only prose (digits / exchange ids templated first). */
 const PROSE_REASON_CODE_BYTES = 64
-
-function envFlag(env: Readonly<Record<string, string | undefined>>, key: string): boolean {
-  const raw = env[key]?.trim().toLowerCase()
-  return raw === '1' || raw === 'true' || raw === 'on' || raw === 'yes'
-}
-export const isTwoLaneStartupEnabled = (env: Readonly<Record<string, string | undefined>> = process.env): boolean => envFlag(env, TWO_LANE_STARTUP_ENV)
-export const isVerdictGateHaltEnabled = (env: Readonly<Record<string, string | undefined>> = process.env): boolean => envFlag(env, VERDICT_GATE_HALT_ENV)
 
 export interface VerdictRejectSignal {
   readonly opKey: string
@@ -130,8 +117,6 @@ export interface BranchVerdictOutcome {
   readonly decision: VerdictGateDecision
   /** The key's circuit (or the branch reject budget) is tripped: this verdict is never branch progress. */
   readonly tripped: boolean
-  /** True when the branch must end now and advance the frontier (tripped + `KOVO_V12_VERDICT_GATE_HALT`). */
-  readonly halt: boolean
 }
 
 function annotateSummary(summary: string, decision: VerdictGateDecision): string {
@@ -150,7 +135,7 @@ export interface BranchEconomy {
    * has NOT been rejected on this branch advance the evidence epoch (re-sending the rejected operation is no new evidence).
    */
   observe(input: Omit<VerdictSignalInput, 'evidenceEpoch'>): { readonly summary: string; readonly tripped: boolean }
-  /** True once a trip must end the branch (`KOVO_V12_VERDICT_GATE_HALT`). */
+  /** True once a trip ended the branch (the coordinator advances the frontier). */
   readonly halted: boolean
 }
 
@@ -171,14 +156,12 @@ export interface Option7TurnEconomicsSnapshot {
   readonly verdictGate: VerdictGateStats & { readonly trips: readonly VerdictGateTripRecord[] }
   readonly codeMemo: CodeMemoStats
   readonly escrow: WorldEscrowStats
-  readonly startup: (StartupTimingMetrics & { readonly twoLane: boolean }) | null
+  readonly startup: StartupTimingMetrics | null
 }
 
 export interface Option7C12RuntimeOptions {
   readonly runId: string
   readonly env?: Readonly<Record<string, string | undefined>>
-  readonly twoLaneStartup?: boolean
-  readonly haltOnTrip?: boolean
   readonly onNote?: (note: string) => void
   /** Default exchange-id -> `METHOD /path` resolver for every branch / hunter economy (verify terminals, wire evidence). */
   readonly resolveExchangeOp?: (exchangeId: string) => string | undefined
@@ -218,8 +201,6 @@ export class Option7C12Runtime {
   readonly gate: VerdictGate
   readonly memo: CodeMemo
   readonly escrow: WorldEscrow
-  readonly twoLaneStartup: boolean
-  readonly haltOnTrip: boolean
   readonly #env: Readonly<Record<string, string | undefined>>
   readonly #onNote: (note: string) => void
   readonly #resolveExchangeOp: ((exchangeId: string) => string | undefined) | undefined
@@ -228,15 +209,12 @@ export class Option7C12Runtime {
   /** One record per tripped key / exhausted branch; bounded by the gate itself (each record ends a branch). */
   readonly #trips: VerdictGateTripRecord[] = []
   #startup: StartupLanesHandle<number, number, number, StartupLaneBWorld | undefined> | null = null
-  #laneBError: { readonly error: unknown } | null = null
 
   constructor(options: Option7C12RuntimeOptions) {
     this.runId = options.runId
     this.#env = options.env ?? process.env
     this.#onNote = options.onNote ?? (() => undefined)
     this.#resolveExchangeOp = options.resolveExchangeOp
-    this.twoLaneStartup = options.twoLaneStartup ?? isTwoLaneStartupEnabled(this.#env)
-    this.haltOnTrip = options.haltOnTrip ?? isVerdictGateHaltEnabled(this.#env)
     this.gate = new VerdictGate({ env: this.#env, onTrip: record => this.#recordTrip(record) })
     this.memo = getOrCreateCodeMemo(options.runId)
     this.escrow = getOrCreateWorldEscrow(options.runId)
@@ -253,12 +231,12 @@ export class Option7C12Runtime {
     const signal = verdictRejectSignal(input)
     if (!signal) return null
     const decision = this.gate.recordReject({ branchId, ...signal, ...(input.evidenceEpoch !== undefined ? { evidenceEpoch: input.evidenceEpoch } : {}) })
-    return { opKey: normalizeVerdictOpKey(signal.opKey), summary: annotateSummary(input.summary, decision), decision, tripped: decision.tripped, halt: decision.tripped && this.haltOnTrip }
+    return { opKey: normalizeVerdictOpKey(signal.opKey), summary: annotateSummary(input.summary, decision), decision, tripped: decision.tripped }
   }
 
   /**
-   * Open a branch's economy handle. Under 2-lane startup the branch first parks on the escrow until Lane B published the
-   * world (zero turn penalty; a not-ready release is noted and the branch proceeds).
+   * Open a branch's economy handle. The branch first parks on the escrow until Lane B published the world (zero turn
+   * penalty; a not-ready release is noted and the branch proceeds).
    */
   async openBranch(branchId: string, signal?: AbortSignal): Promise<BranchEconomy> {
     const parked = await this.awaitWorld(signal)
@@ -283,7 +261,7 @@ export class Option7C12Runtime {
         }
         const gated = this.gateVerdict(branchId, { ...input, evidenceEpoch })
         if (gated && !(gated.decision.allowed && gated.decision.escrow)) rejectedOps.add(gated.opKey)
-        if (gated?.halt) halted = true
+        if (gated?.tripped) halted = true
         return { summary: gated?.summary ?? input.summary, tripped: gated?.tripped ?? false }
       },
     }
@@ -297,8 +275,8 @@ export class Option7C12Runtime {
   }
 
   /**
-   * Run Lane A + Lane B through `startStartupLanes`. Sequential mode (default) awaits Lane B and rethrows its error
-   * (run-stop errors keep propagating exactly as before); 2-lane mode returns once Lane A is ready.
+   * Run Lane A + Lane B through `startStartupLanes` and return once Lane A is ready (Turn 1 never waits on Lane B; its
+   * outcome is structured in `startStartupLanes` and noted, never thrown).
    */
   async startup(input: Option7StartupInput): Promise<void> {
     const { readiness } = input
@@ -313,16 +291,11 @@ export class Option7C12Runtime {
         seedOps: async () => readiness.seedOps,
       },
       laneB: async ctx => {
-        try {
-          const world = await input.laneB()
-          for (const p of world?.personas ?? []) ctx.publish({ kind: 'persona', id: p.personaId })
-          for (const t of world?.appTenants ?? []) ctx.publish({ kind: 'tenant', id: `${t.tenantId}:${t.appTenantId}` })
-          ctx.publish(WORLD_READY_REQUIREMENT)
-          return world
-        } catch (error) {
-          this.#laneBError = { error }
-          throw error
-        }
+        const world = await input.laneB()
+        for (const p of world?.personas ?? []) ctx.publish({ kind: 'persona', id: p.personaId })
+        for (const t of world?.appTenants ?? []) ctx.publish({ kind: 'tenant', id: `${t.tenantId}:${t.appTenantId}` })
+        ctx.publish(WORLD_READY_REQUIREMENT)
+        return world
       },
       onEvent: event => { if (event.kind !== 'startup.lane_a_ready') this.#onNote(`startup: ${event.kind}${'status' in event ? ` status=${event.status}` : ''}`) },
     })
@@ -333,18 +306,14 @@ export class Option7C12Runtime {
       if (!input.signal?.aborted) throw err
       // Aborted before Turn 1: the coordinator's stop checks end the run; Lane B was aborted with Lane A.
     }
-    if (this.twoLaneStartup) return
-    await handle.laneB
-    const failure = this.#laneBError
-    if (failure) throw failure.error
   }
 
   /**
-   * 2-lane startup only: park a branch until Lane B published the world (zero turn penalty, bounded by the escrow
-   * timeout). Returns `null` when nothing was awaited (sequential startup, or the world is already published).
+   * Park a branch until Lane B published the world (zero turn penalty, bounded by the escrow timeout). Returns `null`
+   * when nothing was awaited (startup never ran, or the world is already published).
    */
   async awaitWorld(signal?: AbortSignal): Promise<WorldEscrowOutcome | null> {
-    if (!this.twoLaneStartup || !this.#startup || this.escrow.isReady(WORLD_READY_REQUIREMENT)) return null
+    if (!this.#startup || this.escrow.isReady(WORLD_READY_REQUIREMENT)) return null
     return this.escrow.awaitOrEscrow(WORLD_READY_REQUIREMENT, undefined, signal)
   }
 
@@ -385,7 +354,7 @@ export class Option7C12Runtime {
       verdictGate: { ...this.gate.stats(), trips: [...this.#trips] },
       codeMemo: this.memo.stats(),
       escrow: this.escrow.stats(),
-      startup: this.#startup ? { ...this.#startup.metrics(), twoLane: this.twoLaneStartup } : null,
+      startup: this.#startup ? this.#startup.metrics() : null,
     }
   }
 
@@ -403,6 +372,6 @@ export class Option7C12Runtime {
 
   #recordTrip(record: VerdictGateTripRecord): void {
     this.#trips.push(record)
-    this.#onNote(`verdict gate: branch ${record.branchId} ${record.haltCode} on ${record.opKey} [${record.oracleClass}/${record.reasonCode}] after ${record.attempt} identical / ${record.totalRejects} total reject(s) (evidence epoch ${record.evidenceEpoch}); ${this.haltOnTrip ? 'advancing frontier' : 'identical retries no longer count as progress'}`)
+    this.#onNote(`verdict gate: branch ${record.branchId} ${record.haltCode} on ${record.opKey} [${record.oracleClass}/${record.reasonCode}] after ${record.attempt} identical / ${record.totalRejects} total reject(s) (evidence epoch ${record.evidenceEpoch}); advancing frontier`)
   }
 }

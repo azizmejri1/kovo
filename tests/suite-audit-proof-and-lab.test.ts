@@ -113,6 +113,7 @@ import {
 } from '../src/server/verify/rpc/verify-rpc.ts'
 import { retestPersistedAgentScript, runAgentScriptProof } from '../src/server/verify/script/agent-script-proof.ts'
 import { withEnv } from './helpers/with-env.ts'
+import { pinToWaveAsset } from './helpers/wave-asset-driver.ts'
 import { makeLabGrant, makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
@@ -2161,7 +2162,7 @@ describe('Bughunt batch-01: v9 engine guards', () => {
       ...(opts.raceTransport ? { raceTransport: opts.raceTransport } : {}),
       verifier: async () => ({ verified: false, reason: 'capture only' }),
       maxAssets: 1, assetConcurrency: 1, maxTurnsPerBranch: opts.turns.length + 1,
-      turnDriver: async req => { seen = req.messages; return opts.turns[req.turn - 1] ?? [{ tool: 'complete', summary: 'done' }] },
+      turnDriver: pinToWaveAsset(async req => { seen = req.messages; return opts.turns[req.turn - 1] ?? [{ tool: 'complete', summary: 'done' }] }),
       ...(opts.extra ?? {}),
     })
     return { results: toolResults(seen), raceBurstsExecuted: result.raceBurstsExecuted }

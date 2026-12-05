@@ -45,6 +45,8 @@ import { renderAssetOwnerSystemPrompt } from '../src/server/engine/prompt-views.
 import { createStubWorkerBackend } from './sim/flight-sim.ts'
 import { createMockResponsesServer, type MockReply, type MockRequestContext } from './sim/mock-provider.ts'
 import { setupApprovedRun, stopExecution } from './v4-tier-helpers.ts'
+import { liftVerdictGateRejectBudgets } from './helpers/verdict-gate-budgets.ts'
+import { pinToWaveAsset } from './helpers/wave-asset-driver.ts'
 
 function applyEnv(vars: Readonly<Record<string, string | undefined>>): () => void {
   const prev = new Map<string, string | undefined>()
@@ -363,8 +365,9 @@ test('2: live paygrid runs Option 7 through real adapters, confirms via kernel, 
     assert.ok(Number(wbPlanEv.detail?.filesPacked ?? 0) >= 1 && Number(wbPlanEv.detail?.sourceChars ?? 0) > 0 && Number(wbPlanEv.detail?.hypothesesCount ?? 0) >= 1,
       `expected populated v9.option7.wb_plan detail, got: ${JSON.stringify(wbPlanEv.detail)}`)
     assert.equal(events.filter(e => e.kind === 'code_audit.complete').length, 0, 'native white-box planner must replace slow runSourceFirstCodeAudit')
-    const verifyResEv = events.find(e => e.kind === 'v9.option7.verify_result')
-    assert.ok(verifyResEv, 'expected v9.option7.verify_result telemetry event on verify_chain')
+    // The drained triage tail runs its own branches, so other assets may log rejected verify_result events too.
+    const verifyResEv = events.find(e => e.kind === 'v9.option7.verify_result' && e.detail?.verified === true)
+    assert.ok(verifyResEv, 'expected a verified v9.option7.verify_result telemetry event on verify_chain')
     assert.equal(verifyResEv.detail?.verified, true)
     assert.ok(typeof verifyResEv.detail?.assetId === 'string' && typeof verifyResEv.detail?.invariant === 'string' && Number(verifyResEv.detail?.hopCount ?? 0) >= 1)
     assert.ok(Number(completedEv.detail?.codeAuditHypotheses ?? 0) >= 1, `expected >=1 bridged codeAuditHypotheses in completed telemetry, got ${String(completedEv.detail?.codeAuditHypotheses)}`)
@@ -2538,6 +2541,7 @@ test('21: V9-C3 buildVerifyRecoveryHint maps all 5 kernel reject classes to exac
   let memberExchangeId = ''
   const verifyOutputs: Array<Record<string, unknown>> = []
   const seenDraftIds = new Set<string>()
+  using _gate = liftVerdictGateRejectBudgets() // 6 verify_chain rejects on one terminal exercise the per-reason hints, not the gate
 
   await runOption7V9Engine({
     leadMarketEnabled: false,
@@ -2687,7 +2691,7 @@ test('22: V9-C3 capability extraction & discoveredCapabilities surface tokens, s
       return { status: 404, exchangeId, bodyText: '{"error":"not_found"}' }
     },
     verifier: async () => ({ verified: false, reason: 'unused' }),
-    turnDriver: async req => {
+    turnDriver: pinToWaveAsset(async req => {
       allTranscriptText += JSON.stringify(req.messages)
       for (const m of req.messages) {
         if (m.role === 'tool' && m.name && !seenToolIds.has(m.name)) {
@@ -2738,7 +2742,7 @@ test('22: V9-C3 capability extraction & discoveredCapabilities surface tokens, s
         }]
       }
       return [{ tool: 'complete', summary: 'verified capability discovery and cross-hop unlocks' }]
-    },
+    }),
   })
 
   // Raw secrets must never leak into model transcripts
@@ -3037,7 +3041,7 @@ test('25: V9-D1 role_mutation_requires_protected_effect recovery hint and person
       return { status: 404, exchangeId: id, bodyText: '{"error":"not_found"}' }
     },
     verifier: async () => ({ verified: false, reason: 'Confirmation kernel rejected candidate draft (role_mutation_requires_protected_effect: intermediate role change only).' }),
-    turnDriver: async req => {
+    turnDriver: pinToWaveAsset(async req => {
       for (const m of req.messages) {
         if (m.role !== 'tool' || !m.name || seenToolNames.has(m.name)) continue
         seenToolNames.add(m.name)
@@ -3068,7 +3072,7 @@ test('25: V9-D1 role_mutation_requires_protected_effect recovery hint and person
         return [{ tool: 'verify_chain', terminalExchangeId: patchExchangeId }]
       }
       return [{ tool: 'complete', summary: 'checked role mutation recovery hint and authHint' }]
-    },
+    }),
   })
 
   // 3) Also test wire-401 (not just negative-cache 401) by testing an uncached route where member_a got 403 first
@@ -3096,7 +3100,7 @@ test('25: V9-D1 role_mutation_requires_protected_effect recovery hint and person
       return { status: 404, exchangeId: id, bodyText: '{}' }
     },
     verifier: async () => ({ verified: false, reason: 'unused' }),
-    turnDriver: async req => {
+    turnDriver: pinToWaveAsset(async req => {
       for (const m of req.messages) {
         if (m.role !== 'tool' || !m.name || seenWireNames.has(m.name)) continue
         seenWireNames.add(m.name)
@@ -3116,7 +3120,7 @@ test('25: V9-D1 role_mutation_requires_protected_effect recovery hint and person
         return [{ tool: 'http_send', principalId: 'member_a', origin, method: 'GET', path: '/v1/audit/vault', capabilityId: wireCapId }]
       }
       return [{ tool: 'complete', summary: 'done' }]
-    },
+    }),
   })
   assert.equal(wireAuthHintSeen, true, 'wire-sent 401 with member_a + capabilityId after member_a 403 must emit authHint')
 

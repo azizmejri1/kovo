@@ -441,7 +441,7 @@ test('5: --no-llm v9-cutover-helper forwards runtimeServerActions into extractPo
       permitted: () => true,
     },
     approved,
-    { [KOVO_V10_MATRIX_SWEEP_ENV]: '1', KOVO_V10_POLICY_LEADS: '1' },
+    { [KOVO_V10_MATRIX_SWEEP_ENV]: '1' },
   )
 
   assert.equal(typeof summary.sweep.seededObjectsCount, 'number')

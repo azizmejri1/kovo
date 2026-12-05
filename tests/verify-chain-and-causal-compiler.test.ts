@@ -67,6 +67,7 @@ import type { CodeGuidedHypothesis } from '../src/server/engine/whitebox-app-aud
 import { extractHypothesesFromActions } from '../src/server/engine/whitebox-plan-json.ts'
 import { planWhiteBoxHypothesesDetailed } from '../src/server/engine/whitebox-planner.ts'
 import { withEnv } from './helpers/with-env.ts'
+import { pinToWaveAsset } from './helpers/wave-asset-driver.ts'
 
 // Consolidated from tests/v9-corroborated-sca-fixed-version.test.ts.
 describe('corroborated SCA multi-branch fixed-version selection', () => {
@@ -364,10 +365,10 @@ describe('Next.js Server Action live response capture', () => {
             : { status: 200, exchangeId: `host_${seq}`, headers: { 'content-type': FLIGHT_CT }, bodyText: SUCCESS_BODY }
         },
         verifier: async ({ draft }) => { drafts.push(draft); return { verified: false, reason: 'hermetic capture only' } },
-        turnDriver: async req => {
+        turnDriver: pinToWaveAsset(async req => { // full-duplex hunters (Lead Market default) never replay the investigator script
           if (req.messages.some(m => m.role === 'user' && m.content.startsWith('Wave-2 deep-dive continuation'))) return [{ tool: 'complete', summary: 'w2' }]
           return actionsByTurn[req.turn] ?? [{ tool: 'complete', summary: 'done' }]
-        },
+        }),
       })
       assert.ok(drafts.length >= 1, 'verify_chain must reach the verifier with a compiled draft')
       const draft = drafts[0]!

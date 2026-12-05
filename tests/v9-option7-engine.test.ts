@@ -43,6 +43,7 @@ import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.t
 import { createMockResponsesServer } from './sim/mock-provider.ts'
 import type { MockReply, MockRequestContext } from './sim/mock-provider.ts'
 import { withEnv } from './helpers/with-env.ts'
+import { pinToWaveAsset } from './helpers/wave-asset-driver.ts'
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 
@@ -687,7 +688,7 @@ test('8: white-box read_source & grep_source are jailed to repoDir (rejecting ..
       turnDriver: async (req): Promise<readonly InvestigatorAction[]> => {
         wbToolNames = req.toolNames
         if (req.turn === 1) return [{ tool: 'read_source', path: 'services/idp/handler.ts', startLine: 1, endLine: 5 }]
-        wbReadOut = req.messages[req.messages.length - 1]?.content ?? ''
+        wbReadOut = req.messages.findLast(m => m.role === 'tool')?.content ?? '' // trailing ephemeral [host] live context may follow (2-lane startup)
         return [{ tool: 'complete', summary: 'done' }]
       },
     })
@@ -702,7 +703,7 @@ test('8: white-box read_source & grep_source are jailed to repoDir (rejecting ..
       turnDriver: async (req): Promise<readonly InvestigatorAction[]> => {
         gbToolNames = req.toolNames
         if (req.turn === 1) return [{ tool: 'read_source', path: 'services/idp/handler.ts' }]
-        gbReadOut = req.messages[req.messages.length - 1]?.content ?? ''
+        gbReadOut = req.messages.findLast(m => m.role === 'tool')?.content ?? '' // trailing ephemeral [host] live context may follow (2-lane startup)
         return [{ tool: 'complete', summary: 'done' }]
       },
     })
@@ -1043,7 +1044,7 @@ test('13: V9-B5 pre-inlines jailed Auth X-Ray handler slices, no longer caps whi
         assertToolCallAdjacency(req.messages, `b5 ${req.asset.assetId} turn=${req.turn}`)
         if (req.messages[0]?.content.includes('## Pre-inlined suspicious handler snippets')) sawPreInlinedSnippet = true
         const list = seenToolResults.get(req.asset.assetId) ?? []
-        const last = req.messages[req.messages.length - 1]
+        const last = req.messages.findLast(m => !(m.role === 'user' && m.content.startsWith('[host] Live'))) // skip the trailing ephemeral live-context message (2-lane startup)
         if (last?.role === 'tool') {
           try { list.push(JSON.parse(last.content) as Record<string, unknown>) } catch { /* ignore */ }
           seenToolResults.set(req.asset.assetId, list)
@@ -1599,7 +1600,7 @@ test('17: V9-B9 end-to-end 4xx/5xx diagnostic capability extraction -> cap:capN 
       capturedDrafts.push(draft)
       return { verified: true, reason: `Verified ${draft.hops.length}-hop derived HMAC chain.` }
     },
-    turnDriver: async req => {
+    turnDriver: pinToWaveAsset(async req => {
       seenTranscript += JSON.stringify(req.messages)
       for (const m of req.messages) {
         if (m.role === 'tool' && m.name && !seenToolCallIds.has(m.name)) {
@@ -1638,7 +1639,7 @@ test('17: V9-B9 end-to-end 4xx/5xx diagnostic capability extraction -> cap:capN 
         return [{ tool: 'verify_chain', terminalExchangeId: String(settlement200?.exchangeId ?? ''), invariant: 'trust_boundary_forgery' }]
       }
       return [{ tool: 'complete', summary: 'b9 e2e verified' }]
-    },
+    }),
   })
 
   // 1) Raw secrets NEVER leak into transcripts or previews

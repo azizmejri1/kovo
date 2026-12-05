@@ -79,6 +79,7 @@ import {
 } from '../src/server/engine/whitebox-hypothesis-selection.ts'
 import { detectWorkspaceApps } from '../src/server/engine/workspace-apps.ts'
 import { withEnv } from './helpers/with-env.ts'
+import { liftVerdictGateRejectBudgets } from './helpers/verdict-gate-budgets.ts'
 
 // Consolidated from tests/v9-c12-sentinel-flight-refresh-split.test.ts.
 describe('sentinel redaction, Flight dossier, refresh lockout, and origin split ranking', () => {
@@ -359,6 +360,7 @@ describe('static route sealing, Server Action page routes, and shared-origin lea
   })
 
   test('C9-A Bug 1: identical structural verify_chain rejections are capped even when the placeholder suffix rotates', async () => {
+    using _gate = liftVerdictGateRejectBudgets() // exercise the inner cap layer the VerdictGate trip shadows
     let verifierCalls = 0, turn = 0, exSeq = 0
     const outputs: Array<Record<string, unknown>> = []
     await runOption7V9Engine({

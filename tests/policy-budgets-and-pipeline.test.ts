@@ -1,5 +1,5 @@
 /**
- * Policy-model extractor safety ceilings (`run-safety-budgets.ts`) and the default-ON `KOVO_V10_POLICY_LEADS`
+ * Policy-model extractor safety ceilings (`run-safety-budgets.ts`) and the unconditional policy-lead
  * promotion in the white-box pipeline (chunked AND sharded modes produce the same sibling RBAC dossiers).
  *
  * Hermetic: synthetic single-app repo (vulnerable / clean twin), scripted turn driver, Trivy off.
@@ -16,7 +16,6 @@ import {
 } from '../src/server/run-safety-budgets.ts'
 import type { InvestigatorAction, Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
 import type { CodeGuidedHypothesis } from '../src/server/engine/whitebox-app-auditor.ts'
-import { POLICY_LEADS_ENV } from '../src/server/engine/whitebox-deterministic-promotion.ts'
 import { runWhiteBoxPipeline, type WhiteBoxStaticMatrixStats } from '../src/server/engine/whitebox-pipeline.ts'
 
 const ORIGIN = 'http://127.0.0.1:4300'
@@ -124,28 +123,10 @@ const dossierShape = (h: CodeGuidedHypothesis) => ({
   evidenceSource: h.evidenceSource, origin: h.origin, rolePremise: h.rolePremise,
 })
 
-test('non-sharded pipeline: KOVO_V10_POLICY_LEADS=0|false|off opt-out emits zero policy leads and no policy telemetry', async () => {
-  const root = buildRepo('vulnerable')
-  try {
-    for (const optOut of ['0', 'false', 'off']) {
-      const env = { KOVO_WB_SHARDED_AUDITOR: '0', [POLICY_LEADS_ENV]: optOut }
-      const { hypotheses, matrix } = await runPipeline(root, env)
-      assert.equal(matrix.mode, 'chunked')
-      assert.equal(rbacOf(hypotheses).length, 0, 'flag OFF: no policy-derived dossiers')
-      assert.ok(hypotheses.every(h => h.rolePremise === undefined))
-      assert.equal(matrix.policyLeads, undefined, 'flag OFF: matrix stats unchanged')
-      assert.equal(matrix.policyModelTruncated, undefined)
-    }
-  } finally { rmSync(root, { recursive: true, force: true }) }
-})
-
-test('non-sharded pipeline: KOVO_V10_POLICY_LEADS unset (default ON) or =1 promotes intra_tenant_rbac_bfla dossiers with the role premise', async () => {
+test('non-sharded pipeline promotes intra_tenant_rbac_bfla dossiers with the role premise', async () => {
   const vuln = buildRepo('vulnerable'), clean = buildRepo('clean')
   try {
-    const unset = await runPipeline(vuln, { KOVO_WB_SHARDED_AUDITOR: '0' })
-    assert.equal(rbacOf(unset.hypotheses).length, 1, 'default ON: unset env promotes the sibling RBAC dossier')
-    assert.equal(unset.matrix.policyLeads, 1)
-    const { hypotheses, matrix } = await runPipeline(vuln, { KOVO_WB_SHARDED_AUDITOR: '0', [POLICY_LEADS_ENV]: '1' })
+    const { hypotheses, matrix } = await runPipeline(vuln, { KOVO_WB_SHARDED_AUDITOR: '0' })
     assert.equal(matrix.mode, 'chunked')
     const rbac = rbacOf(hypotheses)
     assert.equal(rbac.length, 1, `one sibling RBAC dossier (got ${JSON.stringify(rbac.map(h => h.pathTemplate))})`)
@@ -160,7 +141,7 @@ test('non-sharded pipeline: KOVO_V10_POLICY_LEADS unset (default ON) or =1 promo
     assert.equal(matrix.policyModelTruncated, false)
     assert.ok((matrix.deterministicAppended ?? 0) >= 1, 'policy dossiers count toward the deterministic append telemetry')
 
-    const cleanRun = await runPipeline(clean, { KOVO_WB_SHARDED_AUDITOR: '0', [POLICY_LEADS_ENV]: '1' })
+    const cleanRun = await runPipeline(clean, { KOVO_WB_SHARDED_AUDITOR: '0' })
     assert.equal(rbacOf(cleanRun.hypotheses).length, 0, 'clean twin: zero policy leads')
     assert.equal(cleanRun.matrix.policyLeads, 0)
   } finally {
@@ -168,11 +149,11 @@ test('non-sharded pipeline: KOVO_V10_POLICY_LEADS unset (default ON) or =1 promo
   }
 })
 
-test('sharded and non-sharded pipelines produce identical policy dossiers behind KOVO_V10_POLICY_LEADS=1', async () => {
+test('sharded and non-sharded pipelines produce identical policy dossiers', async () => {
   const root = buildRepo('vulnerable', 3)
   try {
-    const chunked = await runPipeline(root, { KOVO_WB_SHARDED_AUDITOR: '0', [POLICY_LEADS_ENV]: '1' })
-    const sharded = await runPipeline(root, { KOVO_WB_SHARDED_AUDITOR: '1', [POLICY_LEADS_ENV]: '1' })
+    const chunked = await runPipeline(root, { KOVO_WB_SHARDED_AUDITOR: '0' })
+    const sharded = await runPipeline(root, { KOVO_WB_SHARDED_AUDITOR: '1' })
     assert.equal(chunked.matrix.mode, 'chunked')
     assert.equal(sharded.matrix.mode, 'sharded_app')
     assert.equal(sharded.matrix.policyLeads, undefined, 'sharded mode: the auditor owns policy promotion (no double extraction)')

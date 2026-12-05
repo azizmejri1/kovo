@@ -41,6 +41,7 @@ import {
 } from '../src/server/verify/inline/verify-auto-choreograph.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
+import { pinToWaveAsset } from './helpers/wave-asset-driver.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -171,7 +172,7 @@ async function setupHarness(t: { after: (fn: () => void | Promise<void>) => void
       transport, verifier,
       onEvent: (kind, message, detail) => storage.event(run.id, kind, message, detail),
       onTurn: rec => { for (const e of rec.entries) if (e.tool === 'verify_chain') { try { outputs.push(JSON.parse(e.result) as Record<string, unknown>) } catch { /* ignore */ } } },
-      turnDriver: async () => { const next = actions[idx++]; return next ? [next] : [{ tool: 'complete', summary: 'done' }] },
+      turnDriver: pinToWaveAsset(async () => { const next = actions[idx++]; return next ? [next] : [{ tool: 'complete', summary: 'done' }] }),
       maxAssets: 1, maxTurnsPerBranch: 6, leadMarketEnabled: false, matrixSweepEnabled: false,
     })
     return { res, outputs }

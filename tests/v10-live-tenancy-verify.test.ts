@@ -45,6 +45,8 @@ import {
   selectSecondaryTenancyOracle, type HostCanaryMintRecord, type VerifyChainOracleHints,
 } from '../src/server/verify/inline/live-tenancy-verifier.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
+import { pinToWaveAsset } from './helpers/wave-asset-driver.ts'
+import { liftVerdictGateRejectBudgets } from './helpers/verdict-gate-budgets.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -493,6 +495,9 @@ test('secondary fail-closed evaluation after composite_stage_rejected confirms v
 })
 
 test('all 6 verify_chain preflight reject paths emit structured v9.option7.verify_result telemetry', async t => {
+  // The VerdictGate trips (and ends the branch) at the 2nd identical reject; lift its reject budgets so the scripted
+  // loops reach the preflight cap layer this test exercises.
+  using _gate = liftVerdictGateRejectBudgets()
   const origin = await startMultiTenantApp(t)
   const h = await setupHarness(t, origin)
   const realVerifier = createV9KernelVerifier(h.host, h.run, h.assignment, h.grant, h.secrets, h.metrics, h.recordedExchanges, h.coverage)
@@ -520,10 +525,10 @@ test('all 6 verify_chain preflight reject paths emit structured v9.option7.verif
       transport: async req => ({ status: req.path.includes('fail') ? 403 : 200, exchangeId: `host_${Date.now()}_${Math.random()}`, bodyText: '{"ok":true}' }),
       verifier: makeTrackedVerifier(rejectReason),
       ...(opts.failCompile ? { draftCompiler: () => { throw new (class extends Error { code = 'no_terminal_candidates' })('nope') } } : {}),
-      turnDriver: async () => {
+      turnDriver: pinToWaveAsset(async () => {
         const next = actions[idx++]
         return next ? [next] : [{ tool: 'complete', summary: 'done' }]
-      },
+      }),
       maxAssets: 1,
       maxTurnsPerBranch: 8,
     })
@@ -928,6 +933,8 @@ test('Wave 5: buildVerifyRecoveryHint covers RBAC/tenancy rejects & direct-oracl
   assert.match(buildVerifyRecoveryHint('no host-minted victim_seed canary exists for a tenant other than probe actor tenant "org-a"') ?? '', /victim_seed|org_b_owner/i)
 
   // 2) Direct-oracle structural cap blocks identical retry loop after 2 rejects, isolates GraphQL ops, and unblocks after executing missing HTTP step
+  //    (VerdictGate reject budgets lifted so the branch survives the trip and the cap layer itself is exercised)
+  using _gate = liftVerdictGateRejectBudgets()
   const origin = await startMultiTenantApp(t)
   const h = await setupHarness(t, origin)
   const realVerifier = createV9KernelVerifier(h.host, h.run, h.assignment, h.grant, h.secrets, h.metrics, h.recordedExchanges, h.coverage)
@@ -970,11 +977,11 @@ test('Wave 5: buildVerifyRecoveryHint covers RBAC/tenancy rejects & direct-oracl
     allowedOrigins: [origin],
     transport: async () => ({ status: 200, exchangeId: `host_${Date.now()}_${Math.random()}`, bodyText: '{"ok":true}' }),
     verifier: spyVerifier,
-    turnDriver: async req => {
+    turnDriver: pinToWaveAsset(async req => {
       for (const m of req.messages) if (m.role === 'tool') toolOutputs.push(m.content)
       const next = actions[idx++]
       return next ? [next] : [{ tool: 'complete', summary: 'done' }]
-    },
+    }),
     maxAssets: 1,
     maxTurnsPerBranch: 16,
   })

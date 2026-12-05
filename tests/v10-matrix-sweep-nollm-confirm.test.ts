@@ -349,17 +349,14 @@ test('runV10MatrixSweepNoLlm: persists kernel-confirmed findings into SQLite Sto
     }
     let confirmedPersisted: number
     if (entry === 'runner') {
-      const summary = await runV10MatrixSweepNoLlm(host, approved, { KOVO_V10_POLICY_LEADS: '1' })
+      const summary = await runV10MatrixSweepNoLlm(host, approved, {})
       confirmedPersisted = summary.confirmedPersisted
     } else {
-      const prevFlag = process.env[KOVO_V10_MATRIX_SWEEP_ENV], prevPolicy = process.env.KOVO_V10_POLICY_LEADS
+      const prevFlag = process.env[KOVO_V10_MATRIX_SWEEP_ENV]
       process.env[KOVO_V10_MATRIX_SWEEP_ENV] = '0'
-      process.env.KOVO_V10_POLICY_LEADS = '1'
       try { await runV10MatrixNoLlmCutover(host, approved) } finally {
         if (prevFlag === undefined) delete process.env[KOVO_V10_MATRIX_SWEEP_ENV]
         else process.env[KOVO_V10_MATRIX_SWEEP_ENV] = prevFlag
-        if (prevPolicy === undefined) delete process.env.KOVO_V10_POLICY_LEADS
-        else process.env.KOVO_V10_POLICY_LEADS = prevPolicy
       }
       confirmedPersisted = storage.queryFindings(approved.id).filter(f => f.status === 'confirmed').length
     }
