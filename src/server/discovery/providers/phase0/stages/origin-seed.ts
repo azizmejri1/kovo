@@ -16,8 +16,9 @@ import {
   normalizeDiscoveryTemplate,
 } from '../js-harvest.ts'
 import {
-  GRAPHQL_TRANSPORT_PATHS,
+  STANDARD_GRAPHQL_MOUNTS,
   extractJsonLinkTargets,
+  graphqlSeedMounts,
   looksLikeGraphqlResponse,
 } from '../json-harvest.ts'
 import { parseOpenApiDoc } from '../openapi-doc.ts'
@@ -190,7 +191,10 @@ export function phase0OriginRootSurface(run: Phase0RunCtx, oc: Phase0OriginCtx):
         }
         // Inline build manifests / flight payloads list lazily loaded chunks; they are not bound to this page
         // (an App Router page chunk path still carries its own route).
-        for (const sc of extractNextChunkMapUrls(ex.body)) queueJsChunk(sc, finalPage)
+        const noteChunkMapCap = (category: string, cap: number, observed: number): void =>
+          noteTruncation(category, cap, observed, origin)
+        for (const sc of extractNextChunkMapUrls(ex.body, noteChunkMapCap))
+          queueJsChunk(sc, finalPage)
         return landed
       },
     })
@@ -226,10 +230,12 @@ export async function phase0OriginSeedPool(run: Phase0RunCtx, oc: Phase0OriginCt
     writeOnlyPaths,
   } = oc
   // 2a-seeds. Probe remaining read-only seed paths in a bounded inner pool.
-  // GraphQL transport mounts beyond the shared seed list (metadata plane) ride the same seed budget.
+  // GraphQL transport mounts: the standard mounts plus every mount the static route graph declares for this origin
+  // (e.g. a second code-first schema plane); mounts beyond the shared seed list ride the same seed budget.
+  const graphqlMounts = graphqlSeedMounts(run.staticGraphqlMounts, origin)
   const seedPaths = [
     ...PHASE0_SEED_PATHS,
-    ...GRAPHQL_TRANSPORT_PATHS.filter(p => !PHASE0_SEED_PATHS.includes(p)),
+    ...[...graphqlMounts].filter(p => !PHASE0_SEED_PATHS.includes(p)),
   ]
   const remainingSeeds = seedPaths.slice(1, Math.max(1, seedBudget))
   const seedPoolConcurrency = oc.healthyResponses > 0 ? PHASE0_INNER_CONCURRENCY : 1
@@ -341,9 +347,10 @@ export async function phase0OriginSeedPool(run: Phase0RunCtx, oc: Phase0OriginCt
           run.routeMapEndpoints += expanded.endpoints
         }
       } else if (
-        GRAPHQL_TRANSPORT_PATHS.includes(seedPath) &&
-        // the default mounts keep their 2xx/3xx contract; any mount also counts on structural GraphQL evidence
-        ((ex.status < 400 && seedPath !== '/metadata') || looksLikeGraphqlResponse(ex))
+        graphqlMounts.has(seedPath) &&
+        // standard mounts keep their 2xx/3xx contract; a declared mount needs structural GraphQL evidence
+        ((ex.status < 400 && STANDARD_GRAPHQL_MOUNTS.includes(seedPath)) ||
+          looksLikeGraphqlResponse(ex))
       ) {
         recordEndpoint('POST', seedPath, 'graphql', { framework: 'graphql', riskScore: 85 })
         techFingerprint.add('graphql')

@@ -15,6 +15,7 @@ import { lstatSync, readdirSync, realpathSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import type { Store } from '../store.ts'
 import { readBoundedText } from './bounded-read.ts'
+import { DISCOVERY_PARSE_CEILINGS } from '../run-safety-budgets.ts'
 import { matchAppToOrigins, sharedNameTokens } from '../core/url/app-origin-match.ts'
 
 const MARKER = 'createServerReference'
@@ -185,7 +186,8 @@ const routeParamName = (seg: string): string => seg.replace(/^:/, '').replace(/^
 const idStem = (name: string): string => name.toLowerCase().replace(/[^a-z0-9]/g, '').replace(/(?:id|ids|slug|key)$/, '')
 const pathSegs = (raw: string): string[] => {
   let path = raw.trim()
-  if (/^https?:\/\//i.test(path)) { try { path = new URL(path).pathname } catch { return [] } }
+  // An unparseable absolute URL yields no segments, so its params stay unbound (fail-closed: never a guessed id).
+  if (/^https?:\/\//i.test(path)) { if (!URL.canParse(path)) return []; path = new URL(path).pathname }
   return (path.split(/[?#]/, 1)[0] ?? '').split('/').filter(Boolean)
 }
 
@@ -309,7 +311,7 @@ export function selectNextPageSeeds(input: {
   readonly origin: string; readonly origins: readonly string[]; readonly scripts: readonly string[]; readonly links: readonly string[]
   readonly repoSeeds?: readonly AppRouterPageSeed[]; readonly max?: number
   /** Concrete authenticated URLs (redirect targets / final URLs) that materialize `:param` page templates. */
-  readonly concreteUrls?: readonly string[]; readonly ids?: readonly RouteParamIdSource[]
+  readonly concreteUrls?: readonly string[]
   /** Routes already visited (excluded from the selection). */
   readonly exclude?: ReadonlySet<string>
 }): string[] {
@@ -329,11 +331,11 @@ export function selectNextPageSeeds(input: {
     const m = appNames.length > 1 && input.origins.length > 1 ? matchAppToOrigins({ name, allowedOrigins: input.origins, sharedTokens }) : null
     return [name, m ? (m.origins.includes(origin) ? 2 : -1) : 0] as const
   }))
+  const concreteUrls = [...(input.concreteUrls ?? []), ...input.links]
   for (const seed of repoSeeds) {
     const bind = appBinding.get(seed.appName) ?? 0
     if (bind < 0) continue
-    const concreteUrls = [...(input.concreteUrls ?? []), ...input.links]
-    const route = materializeAppRouterRoute(seed.route, { concreteUrls, ids: input.ids ?? [] })
+    const route = materializeAppRouterRoute(seed.route, { concreteUrls })
     if (route) add(withPrefix(seed.basePath ?? livePrefix, route), seed.score + bind)
   }
   for (const raw of input.links) {
@@ -350,13 +352,15 @@ const CHUNK_LITERAL_RE = /["'`]((?:\/?_next\/)?static\/chunks\/[A-Za-z0-9_.~%@()
 const WEBPACK_CHUNK_TEMPLATE_MARKER = '"static/chunks/"'
 const CHUNK_MAP_ENTRY_RE = /(?:^|[{,])\s*(?:"([^"\\]{1,128})"|(\d{1,12}))\s*:\s*"([^"\\]{1,128})"/g
 const HEX_HASH_RE = /^[0-9a-f]{6,64}$/i
-/** Physical guard: chunk URLs harvested from one runtime/manifest body (the BFS queue applies its own budget). */
-const MAX_CHUNK_MAP_URLS = 4_000 // kovo-cap: physical:next-chunk-map-parse
+const { nextChunkMapUrlsPerBody: chunkUrlCeiling, nextChunkTemplateWindowChars: chunkTemplateWindow } = DISCOVERY_PARSE_CEILINGS
+
+/** Structured truncation sink (`category`, `cap`, `observed` lower bound) — Phase-0 `noteTruncation`. */
+export type ChunkMapTruncationSink = (category: string, cap: number, observed: number) => void
 
 function parseChunkMapLiteral(text: string): Map<string, string> {
   const out = new Map<string, string>()
   CHUNK_MAP_ENTRY_RE.lastIndex = 0
-  for (let m = CHUNK_MAP_ENTRY_RE.exec(text); m && out.size < MAX_CHUNK_MAP_URLS; m = CHUNK_MAP_ENTRY_RE.exec(text)) {
+  for (let m = CHUNK_MAP_ENTRY_RE.exec(text); m && out.size < chunkUrlCeiling; m = CHUNK_MAP_ENTRY_RE.exec(text)) {
     out.set(m[1] ?? m[2]!, m[3]!)
   }
   return out
@@ -367,21 +371,26 @@ function parseChunkMapLiteral(text: string): Map<string, string> {
  * loaded route chunks are not missed. Harvests (1) `static/chunks/*.js` literals (`__BUILD_MANIFEST`, turbopack chunk
  * lists, app-build manifests) and (2) the webpack runtime chunk-URL template `"static/chunks/"+(names[e]||e)+"."+hashes[e]+".js"`,
  * reconstructing one URL per chunk id from its id->hash (and optional id->name) object literals. Same-origin
- * `/_next/static/chunks/...` paths only; pure and bounded.
+ * `/_next/static/chunks/...` paths only; pure and bounded by {@link DISCOVERY_PARSE_CEILINGS}. Every ceiling hit is
+ * reported to `onTruncate` (`next_chunk_map_urls` / `next_chunk_template_window`) instead of being dropped silently.
  */
-export function extractNextChunkMapUrls(code: string): string[] {
+export function extractNextChunkMapUrls(code: string, onTruncate?: ChunkMapTruncationSink): string[] {
   if (!code || !code.includes('static/chunks/')) return []
   const out = new Set<string>()
+  let full = false, oversizedTemplates = 0, widestTemplate = 0
   const add = (raw: string): void => {
-    if (out.size >= MAX_CHUNK_MAP_URLS || raw.includes('//') || raw.includes('..')) return
-    out.add(`/_next/${raw.replace(/^\/?(?:_next\/)?/, '')}`)
+    if (raw.includes('//') || raw.includes('..')) return
+    const url = `/_next/${raw.replace(/^\/?(?:_next\/)?/, '')}`
+    if (out.size < chunkUrlCeiling) out.add(url)
+    else if (!out.has(url)) full = true
   }
   CHUNK_LITERAL_RE.lastIndex = 0
-  for (let m = CHUNK_LITERAL_RE.exec(code); m && out.size < MAX_CHUNK_MAP_URLS; m = CHUNK_LITERAL_RE.exec(code)) add(m[1]!)
+  for (let m = CHUNK_LITERAL_RE.exec(code); m && !full; m = CHUNK_LITERAL_RE.exec(code)) add(m[1]!)
   const marker = WEBPACK_CHUNK_TEMPLATE_MARKER
-  for (let at = code.indexOf(marker); at >= 0 && out.size < MAX_CHUNK_MAP_URLS; at = code.indexOf(marker, at + 1)) {
+  for (let at = code.indexOf(marker); at >= 0 && !full; at = code.indexOf(marker, at + 1)) {
     const end = code.indexOf('".js"', at)
-    if (end < 0 || end - at > 262_144) continue
+    if (end < 0) continue
+    if (end - at > chunkTemplateWindow) { oversizedTemplates += 1; widestTemplate = Math.max(widestTemplate, end - at); continue }
     const tmpl = code.slice(at + marker.length, end)
     const maps: Array<{ map: Map<string, string>; sep: string }> = []
     for (let i = tmpl.indexOf('{'); i >= 0; i = tmpl.indexOf('{', i + 1)) {
@@ -399,6 +408,8 @@ export function extractNextChunkMapUrls(code: string): string[] {
       if (/^[A-Za-z0-9_.~@()[\]\/-]{1,200}$/.test(name)) add(`static/chunks/${name}${hashes.sep}${hash}.js`)
     }
   }
+  if (full) onTruncate?.('next_chunk_map_urls', chunkUrlCeiling, chunkUrlCeiling + 1)
+  if (oversizedTemplates > 0) onTruncate?.('next_chunk_template_window', chunkTemplateWindow, widestTemplate)
   return [...out]
 }
 
@@ -532,7 +543,7 @@ export class NextServerActionLedger {
    */
   async visitPageSeeds(input: {
     readonly origin: string; readonly origins: readonly string[]; readonly reposDir?: string
-    readonly scripts: readonly string[]; readonly links: readonly string[]; readonly ids?: readonly RouteParamIdSource[]
+    readonly scripts: readonly string[]; readonly links: readonly string[]
     /** Visit one route; may return concrete authenticated URLs it landed on (redirect targets / final URL). */
     readonly visit: (route: string) => Promise<readonly string[] | void>; readonly shouldStop: () => boolean
   }): Promise<number> {

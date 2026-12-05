@@ -9,6 +9,7 @@ import { operationSuffixOf, transportPathOf } from '../../../graph/nest-graphql-
 import { repoQualifiedPath } from '../../code-routes.ts'
 import type { Phase0RunCtx } from '../context.ts'
 import { ingestDeclaredApiSurfaceAsync } from '../declared-surface.ts'
+import { noteDeclaredGraphqlMount } from '../json-harvest.ts'
 import {
   CSRF_PARAM_RE,
   hasPrototypePollutionSegment,
@@ -282,6 +283,8 @@ function persistMergedStaticRoutes(
         codeLocation: route.codeLocation,
       })
     dynamicPaths.add(transportPathOf(route.pathTemplate))
+    // A declared GraphQL operation route names its transport mount: Phase 0 probes that mount live per origin.
+    noteDeclaredGraphqlMount(run.staticGraphqlMounts, origin, route.pathTemplate)
     for (const p of operationSuffixOf(route.pathTemplate) ? [] : route.params) {
       // operation args are GraphQL variables, not top-level JSON params
       if (!p.name || hasPrototypePollutionSegment(p.name)) continue

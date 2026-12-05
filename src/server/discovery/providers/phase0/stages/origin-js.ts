@@ -264,7 +264,9 @@ async function harvestOriginJsChunk(
   for (const specifier of extractJsModuleImports(ex.body)) queueJsChunk(specifier, jsPath)
   for (const chunk of harvested.scriptChunks ?? []) queueJsChunk(chunk, jsPath)
   // Next.js runtime / build-manifest chunk maps: every lazily loaded route chunk (Server Action references).
-  for (const chunk of extractNextChunkMapUrls(ex.body)) queueJsChunk(chunk, jsPath)
+  const noteChunkMapCap = (category: string, cap: number, observed: number): void =>
+    run.noteTruncation(category, cap, observed, origin)
+  for (const chunk of extractNextChunkMapUrls(ex.body, noteChunkMapCap)) queueJsChunk(chunk, jsPath)
   for (const asset of extractAssetReferences(ex.body)) {
     if (/\.json(?:$|[?#])/i.test(asset)) queueJsonDoc(asset)
     else queueJsChunk(asset, jsPath)

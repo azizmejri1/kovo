@@ -163,7 +163,8 @@ const GUARD_RULES: readonly GuardRule[] = [
   [/\b(?:is|can)_?(?:org|team|workspace|organi[sz]ation|project|account|super|site|tenant|instance)?_?(?:admin|owner|superuser|superadmin|staff)\b/gi,
     'role_flag', null, m => named(m[0])],
   [/\.(admin|owner|superuser|superadmin|staff|manager)\?/g, 'role_flag', L('ruby'), m => named(m[1])],
-  [/\b(?:admin|owner|superAdmin|orgAdmin|orgOwner|teamAdmin|teamOwner|workspaceAdmin|staff)(?:Procedure|ActionClient)\b/gi, 'role_procedure', L('typescript'), m => named(m[0])],
+  [/\b([A-Za-z][A-Za-z0-9]{0,47})(?:Procedure|ActionClient)\b/g, 'role_procedure', L('typescript'), // `<scope?><Role>Procedure`
+    m => (NAME_ROLE_WORDS.some(w => m[1]!.toLowerCase().endsWith(w)) ? named(m[1]) : undefined)],
   [/(?:\.|->|\[['":])(?:get)?role\w*['"]?\]?(?:\(\))?(?:\.\w+)?\s*(?:===|!==|==|!=|\.equals\()\s*([\w.:'"-]+)/gi, 'role_comparison', null, m => args(m[1])],
   [/(['"][\w-]+['"]|\b[A-Z]\w*(?:\.|::)\w+)\s*(?:===|!==|==|!=)\s*[\w$?.>-]*(?:\.|->|\[['":])(?:get)?[rR]ole\b/g, 'role_comparison', null, m => args(m[1])],
   [/\[([^\]]*)\]\s*\.(?:includes|include\?)\(\s*[\w$?.>-]*(?:\.|->)role\w*\s*\)/gi, 'role_comparison', null, m => args(m[1])],

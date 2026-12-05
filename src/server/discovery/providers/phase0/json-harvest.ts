@@ -2,6 +2,8 @@
  * Structural harvesting of JSON/XHR responses: link targets, field names, record ids, request
  * shapes, `Allow` methods, and validation-error field hints.
  */
+import { DISCOVERY_PARSE_CEILINGS } from '../../../run-safety-budgets.ts'
+import { operationSuffixOf, transportPathOf } from '../../graph/nest-graphql-resolvers.ts'
 import { phase0Host } from './host.ts'
 import {
   hasPrototypePollutionSegment,
@@ -12,12 +14,35 @@ import {
 import { HTTP_METHOD_SET } from './param-provenance.ts'
 
 /**
- * GraphQL transport mounts probed by Phase 0: the default `/graphql`, its API-prefixed form, and the dual-schema
- * metadata plane (`/metadata`) that code-first servers mount beside the data-plane endpoint.
+ * Standard GraphQL transport mounts (the server-library default `/graphql` and its API-prefixed form). Any other
+ * mount is never hardcoded: it is derived per origin from the static route graph's canonical
+ * `<mount>#gql:<kind>:<field>` operation routes (see `Phase0RunCtx.staticGraphqlMounts`).
  */
-export const GRAPHQL_TRANSPORT_PATHS: readonly string[] = ['/graphql', '/api/graphql', '/metadata']
-/** API-plane path prefixes whose JSON/link targets are surface (REST, versioned, GraphQL data + metadata, tRPC). */
-export const API_PLANE_PATH_RE = /^\/(?:api|rest|v\d|graphql|metadata|trpc)\//i
+export const STANDARD_GRAPHQL_MOUNTS: readonly string[] = ['/graphql', '/api/graphql']
+
+/** Record the transport mount of a declared GraphQL operation route (`/x#gql:query:f` -> `/x`) for one origin. */
+export function noteDeclaredGraphqlMount(
+  mounts: Map<string, Set<string>>,
+  origin: string,
+  pathTemplate: string,
+): void {
+  if (!operationSuffixOf(pathTemplate)) return
+  const mount = transportPathOf(pathTemplate).replace(/\/+$/, '')
+  if (!mount.startsWith('/') || mount.startsWith('//')) return
+  const set = mounts.get(origin) ?? new Set<string>()
+  set.add(mount)
+  mounts.set(origin, set)
+}
+
+/** GraphQL mounts Phase 0 probes on one origin: the standard mounts plus every statically declared mount. */
+export function graphqlSeedMounts(
+  mounts: ReadonlyMap<string, ReadonlySet<string>>,
+  origin: string,
+): Set<string> {
+  return new Set([...STANDARD_GRAPHQL_MOUNTS, ...(mounts.get(origin) ?? [])])
+}
+/** API-plane path prefixes whose JSON/link targets are surface (REST, versioned, GraphQL, tRPC). */
+export const API_PLANE_PATH_RE = /^\/(?:api|rest|v\d|graphql|trpc)\//i
 const GRAPHQL_BODY_RE =
   /"errors"\s*:\s*\[|"data"\s*:\s*[{n]|\bgraphql\b|must provide (?:a )?query|query (?:string )?(?:is )?missing/i
 
@@ -31,7 +56,7 @@ export function looksLikeGraphqlResponse(ex: {
   readonly body: string
 }): boolean {
   if (ex.status >= 500 || /html/i.test(ex.mediaType)) return false
-  return GRAPHQL_BODY_RE.test(ex.body.slice(0, 4_096))
+  return GRAPHQL_BODY_RE.test(ex.body.slice(0, DISCOVERY_PARSE_CEILINGS.graphqlEnvelopeSniffChars))
 }
 
 /**

@@ -22,8 +22,10 @@ import {
 import { rankAndClusterAstRoutes } from '../src/server/discovery/providers/phase0-recon.ts'
 import {
   API_PLANE_PATH_RE,
-  GRAPHQL_TRANSPORT_PATHS,
+  STANDARD_GRAPHQL_MOUNTS,
+  graphqlSeedMounts,
   looksLikeGraphqlResponse,
+  noteDeclaredGraphqlMount,
 } from '../src/server/discovery/providers/phase0/json-harvest.ts'
 import { routeKey } from '../src/server/discovery/providers/phase0/route-ranking.ts'
 import { sdlRootOperationTemplates } from '../src/server/discovery/providers/phase0/static-routes.ts'
@@ -38,6 +40,7 @@ import {
   resolveNextChunkFetchBudget,
 } from '../src/server/engine/next-action-hydrate.ts'
 import type { PersonaObjectEntry } from '../src/server/engine/persona-object-ledger.ts'
+import { DISCOVERY_PARSE_CEILINGS } from '../src/server/run-safety-budgets.ts'
 
 type Files = Record<string, string>
 function withRepo<T>(files: Files, fn: (root: string) => T): T {
@@ -197,6 +200,24 @@ test('Next.js chunk discovery: > 12 app chunks, webpack runtime + build-manifest
   ])
   assert.deepEqual(extractNextChunkMapUrls('"static/chunks/../../etc.js"'), [])
 
+  // Ceiling hits are reported as structured truncation telemetry, never dropped silently.
+  const { nextChunkMapUrlsPerBody } = DISCOVERY_PARSE_CEILINGS
+  const truncations: Array<[string, number, number]> = []
+  const huge = Array.from(
+    { length: nextChunkMapUrlsPerBody + 5 },
+    (_, i) => `"static/chunks/c${i}.js"`,
+  ).join(',')
+  const capped = extractNextChunkMapUrls(huge, (c, cap, observed) =>
+    truncations.push([c, cap, observed]),
+  )
+  assert.equal(capped.length, nextChunkMapUrlsPerBody)
+  assert.deepEqual(truncations, [
+    ['next_chunk_map_urls', nextChunkMapUrlsPerBody, nextChunkMapUrlsPerBody + 1],
+  ])
+  const quiet: string[] = []
+  extractNextChunkMapUrls(manifest, c => quiet.push(c))
+  assert.deepEqual(quiet, [])
+
   assert.equal(
     inferPagePathFromChunkUrl('/_next/static/chunks/app/[scopeAlphaId]/settings/page-1.js'),
     null,
@@ -244,10 +265,22 @@ test('canonical operation identity: distinct GraphQL ops (incl. metadata plane) 
     'every multiplexed operation is probed',
   )
 
-  assert.ok(
-    GRAPHQL_TRANSPORT_PATHS.includes('/metadata') && GRAPHQL_TRANSPORT_PATHS.includes('/graphql'),
-  )
-  assert.ok(API_PLANE_PATH_RE.test('/metadata/objects') && API_PLANE_PATH_RE.test('/graphql/x'))
+  // Non-standard GraphQL mounts are derived per origin from declared operation routes, never hardcoded.
+  assert.deepEqual([...STANDARD_GRAPHQL_MOUNTS], ['/graphql', '/api/graphql'])
+  const mounts = new Map<string, Set<string>>()
+  for (const r of routes) noteDeclaredGraphqlMount(mounts, 'http://a.test', r.pathTemplate)
+  noteDeclaredGraphqlMount(mounts, 'http://b.test', '/rest/items/:id')
+  assert.deepEqual([...graphqlSeedMounts(mounts, 'http://a.test')].sort(), [
+    '/api/graphql',
+    '/gql-meta',
+    '/graphql',
+    '/metadata',
+  ])
+  assert.deepEqual([...graphqlSeedMounts(mounts, 'http://b.test')].sort(), [
+    '/api/graphql',
+    '/graphql',
+  ])
+  assert.ok(API_PLANE_PATH_RE.test('/graphql/x') && !API_PLANE_PATH_RE.test('/metadata/objects'))
   assert.ok(
     looksLikeGraphqlResponse({
       status: 400,
@@ -387,7 +420,29 @@ test('structural policy guards (permission enum / role hierarchy / authorization
   )
   assert.equal(model.missingGuardLeads.length, 0)
 
-  const nouns = ['WorkspacePermission', 'isTeamRoleWithinUserHierarchy', 'survid', 'survey']
+  // Role-named procedure / action-client builders: the role word must be the builder's trailing token.
+  const builders = [
+    `export const a = orgOwnerProcedure.mutation(() => 1)`,
+    `export const b = adminActionClient.action(async () => 1)`,
+    `export const c = listStaffMembersProcedure.query(() => 1)`,
+    `export const d = authenticatedProcedure.query(() => 1)`,
+  ].join('\n')
+  const builderModel = withRepo({ 'src/server/routers/builders.ts': builders }, root =>
+    extractPolicyModel({ repoRoot: root, env: {} }),
+  )
+  const procedureLines = new Set(
+    builderModel.rules.filter(r => r.guardKind === 'role_procedure').map(r => r.line),
+  )
+  assert.deepEqual([...procedureLines].sort(), [1, 2])
+
+  const nouns = [
+    'WorkspacePermission',
+    'isTeamRoleWithinUserHierarchy',
+    'workspaceAdmin',
+    'teamOwner',
+    'survid',
+    'survey',
+  ]
   for (const file of [
     'src/server/discovery/audit/policy-model-extractor.ts',
     'src/server/engine/next-action-hydrate.ts',

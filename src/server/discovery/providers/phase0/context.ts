@@ -46,6 +46,8 @@ export interface Phase0RunCtx {
   signal: Phase0ReconParams['signal']
   normalizedOrigins: string[]
   nextActionLedger: NextServerActionLedger
+  /** origin -> GraphQL transport mounts declared by static `<mount>#gql:<kind>:<field>` operation routes. */
+  staticGraphqlMounts: Map<string, Set<string>>
   perOriginCap: number
   navOverflow: number
   prepassCeiling: number

@@ -562,6 +562,19 @@ export const MAX_FK_DEPTH = 4
 /** C11 EntityFactory: proof-entity mints per run at the minimum run workload (scales with run workload, see below). */
 export const MAX_PROOF_MINTS_PER_RUN = 256
 
+/**
+ * C20 Phase-0 discovery parse ceilings: physical OOM/CPU bounds on one fetched body. A clipped harvest is reported
+ * through Phase-0 `noteTruncation` (`next_chunk_map_urls` / `next_chunk_template_window`), never silently dropped.
+ */
+export const DISCOVERY_PARSE_CEILINGS = {
+  /** Chunk URLs harvested from one Next.js runtime / build-manifest body (the JS BFS queue applies its own budget). */
+  nextChunkMapUrlsPerBody: 4_000,
+  /** Chars between a webpack `"static/chunks/"` URL-template marker and its `".js"` close parsed for id maps. */
+  nextChunkTemplateWindowChars: 262_144,
+  /** Leading body chars sniffed for a GraphQL error/data envelope on a transport probe (detection window only). */
+  graphqlEnvelopeSniffChars: 4_096,
+} as const
+
 export const BRANCH_ECONOMY_DEFAULTS = {
   /** Finite branch turn curve: `baseTurns + turnsPerWorkloadUnit * workload`, clamped to the hard ceiling. */
   baseTurns: 24,

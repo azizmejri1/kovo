@@ -34,6 +34,7 @@ export function phase0PrepareRun(run: Phase0RunCtx): void {
     nextActionLedger = new NextServerActionLedger()
   run.normalizedOrigins = normalizedOrigins
   run.nextActionLedger = nextActionLedger
+  run.staticGraphqlMounts = new Map()
   for (const raw of params.origins) {
     try {
       const o = new URL(raw).origin
