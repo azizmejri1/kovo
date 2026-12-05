@@ -20,6 +20,14 @@
 #             2. scripts/org-in-a-box/run-org-in-a-box.sh: boots that topology with the production image + real
 #                kovo-worker siblings and drives a full scan over Web-RPC (/_serverFn/<id>), asserting on disk;
 #             => { layer2: { passed, dockerProxyExecZero, noDockerSockOnKovo, webRpcOk, ... } }
+#             BuildKit image reuse (before step 2): DOCKER_BUILDKIT=1 everywhere; the production image is keyed by
+#             `org.kovo.flip_input_sha` = sha256 over the Docker build-context CONTENT (git-tracked + untracked
+#             files minus .dockerignore; Dockerfile, worker/Dockerfile and both package-lock.json files are always
+#             pinned) + the KOVO_WORKER_IMAGE build arg. A local image with the exact label is reused (re-labelled
+#             in ~1s with the runner's commit-keyed `org.kovo.orgsim.fingerprint` so it does not rebuild); else it
+#             is rebuilt with BuildKit layer cache. --no-cache forces the rebuild. The full live docker-compose +
+#             docker-proxy EXEC=0 Web-RPC smoke runs EVERY time either way; a failed build fails Layer 2 closed.
+#             => { layer2: { ..., imageCache: { decision, inputSha, image, noCache } } }
 #
 #   --with-v10-flags  Export KOVO_V10_LEAD_MARKET=1 KOVO_V10_MATRIX_SWEEP=1 KOVO_V9_BROWSER_DISCOVERY=1 into every
 #             leg. Without it the flags are explicitly UNSET (`env -u`) so the baseline measures the default path
@@ -40,7 +48,8 @@
 #
 # Usage:
 #   bash scripts/verify-flip-gates.sh [--layer1] [--layer2] [--with-v10-flags] [--dry-run]
-#        [--skip-build] [--skip-org-ui] [--artifacts <dir> | --rescore <dir>] [--out <file.json>]
+#        [--skip-build] [--skip-org-ui] [--no-cache] [--artifacts <dir> | --rescore <dir>] [--out <file.json>]
+#   bash scripts/verify-flip-gates.sh --print-input-sha   (prints the Layer-2 image input sha and exits)
 #   (no layer flag = both layers; Layer 2 needs Docker: newgrp docker -c 'bash scripts/verify-flip-gates.sh --layer2')
 #
 # Output: ONE JSON line on stdout (also written to <artifacts>/flip-gates.json and --out). Progress goes to stderr.
@@ -64,6 +73,11 @@ readonly L1_E2E_TIMEOUT_MS=150000
 readonly README_COMPOSE="docker-compose.yml"
 readonly ORG_SIM_RUNNER="scripts/org-in-a-box/run-org-in-a-box.sh"
 readonly ORG_SIM_COMPOSE="scripts/org-in-a-box/compose.org-in-a-box.yml"
+readonly FLIP_KOVO_IMAGE="${ORG_SIM_KOVO_IMAGE:-kovo:org-sim}"
+readonly FLIP_WORKER_IMAGE="${ORG_SIM_WORKER_IMAGE:-kovo-worker:local}"
+readonly FLIP_SHA_LABEL="org.kovo.flip_input_sha"
+readonly ORG_SIM_FP_LABEL="org.kovo.orgsim.fingerprint"
+export DOCKER_BUILDKIT=1
 
 RUN_L1=0
 RUN_L2=0
@@ -72,12 +86,14 @@ DRY_RUN=0
 RESCORE=0
 SKIP_BUILD=0
 SKIP_ORG_UI=0
+NO_CACHE=0
+PRINT_INPUT_SHA=0
 ART_DIR=""
 OUT_FILE=""
 
 log() { printf '[%s] %s\n' "$SCRIPT_NAME" "$*" >&2; }
 usage_error() { log "ERROR: $*"; log "Run with --help for usage."; exit 2; }
-usage() { sed -n '2,50p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,59p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -87,6 +103,8 @@ while [[ $# -gt 0 ]]; do
     --dry-run) DRY_RUN=1; shift ;;
     --skip-build) SKIP_BUILD=1; shift ;;
     --skip-org-ui) SKIP_ORG_UI=1; shift ;;
+    --no-cache) NO_CACHE=1; shift ;;
+    --print-input-sha) PRINT_INPUT_SHA=1; shift ;;
     --artifacts) [[ $# -ge 2 && -n "$2" ]] || usage_error "--artifacts needs a directory"; ART_DIR="$2"; shift 2 ;;
     --rescore) [[ $# -ge 2 && -n "$2" ]] || usage_error "--rescore needs an artifact directory"; RESCORE=1; ART_DIR="$2"; shift 2 ;;
     --out) [[ $# -ge 2 && -n "$2" ]] || usage_error "--out needs a file path"; OUT_FILE="$2"; shift 2 ;;
@@ -100,6 +118,49 @@ if [[ "$RUN_L1" == 0 && "$RUN_L2" == 0 ]]; then RUN_L1=1; RUN_L2=1; fi
 command -v node >/dev/null 2>&1 || { log "missing prerequisite: node"; exit 3; }
 cd "$ROOT"
 
+# ------------------------------------------------------------------------------------------------
+# Layer-2 image input sha: deterministic content hash of the Docker build context (not the commit), so a
+# tests/docs/plans-only merge reuses the image. Conservative: any .dockerignore pattern this matcher does not
+# model exactly (negation, character classes, escapes) disables ALL exclusions (hash more, never less).
+# ------------------------------------------------------------------------------------------------
+flip_input_sha() {
+  FG_WORKER_IMAGE="$FLIP_WORKER_IMAGE" node --input-type=module - <<'EOF'
+import { createHash } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
+import { existsSync, lstatSync, readFileSync, readlinkSync } from 'node:fs'
+const PINNED = ['Dockerfile', 'worker/Dockerfile', 'package-lock.json', 'worker/package-lock.json']
+const ls = execFileSync('git', ['-c', 'core.quotepath=false', 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
+  { encoding: 'utf8', maxBuffer: 1 << 28 }).split('\0').filter(Boolean)
+const raw = existsSync('.dockerignore') ? readFileSync('.dockerignore', 'utf8').split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('#')) : []
+const exact = raw.every(p => /^[A-Za-z0-9._*?/-]+$/.test(p))
+const globRe = p => new RegExp('^' + p.replace(/^\/+|\/+$/g, '').split(/(\*\*|\*|\?)/).map(t =>
+  t === '**' ? '.*' : t === '*' ? '[^/]*' : t === '?' ? '[^/]' : t.replace(/[.+^${}()|[\]\\]/g, '\\$&')).join('') + '$')
+const ignores = exact ? raw.map(globRe) : []
+const ignored = f => { const seg = f.split('/'); return seg.some((_, i) => ignores.some(re => re.test(seg.slice(0, i + 1).join('/')))) }
+const entry = f => {
+  let st
+  try { st = lstatSync(f) } catch { return `D ${f}` }
+  if (st.isSymbolicLink()) return `L ${f} ${readlinkSync(f)}`
+  if (!st.isFile()) return `O ${f}`
+  return `F ${f} ${(st.mode & 0o111) ? 'x' : '-'} ${createHash('sha256').update(readFileSync(f)).digest('hex')}`
+}
+const files = [...new Set(ls)].filter(f => !ignored(f)).sort()
+const h = createHash('sha256').update(`kovo.flip-input/v1\0worker_image=${process.env.FG_WORKER_IMAGE}\0dockerignore_exact=${exact}\0`)
+for (const f of PINNED) h.update(`P ${entry(f)}\n`)
+for (const f of files) h.update(`${entry(f)}\n`)
+process.stdout.write(h.digest('hex') + '\n')
+EOF
+}
+# The org-sim runner keys its own image reuse on a commit-level fingerprint; reuse its function verbatim
+# (single source of truth) so a content-hash hit can be re-labelled instead of rebuilt. Absent -> runner builds.
+orgsim_fingerprint() {
+  local fn
+  fn="$(sed -n '/^fingerprint() {$/,/^}$/p' "$ROOT/$ORG_SIM_RUNNER")"
+  [[ -n "$fn" ]] || return 1
+  ( eval "$fn"; fingerprint )
+}
+if [[ "$PRINT_INPUT_SHA" == 1 ]]; then flip_input_sha; exit 0; fi
+
 if [[ -z "$ART_DIR" ]]; then
   if [[ "$DRY_RUN" == 1 ]]; then ART_DIR="@ARTIFACTS@"; else ART_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kovo-flip-gates.XXXXXX")"; fi
 fi
@@ -108,6 +169,8 @@ fi
 L1_RCS=""
 L2_RC=""
 L2_PREREQ=""
+L2_IMAGE=""
+L2_IMAGE_SHA=""
 if [[ "$RESCORE" == 1 ]]; then
   [[ -f "$ART_DIR/exit-codes" ]] || usage_error "--rescore: $ART_DIR/exit-codes not found (not a verify-flip-gates artifact dir)"
   while IFS='=' read -r key value; do
@@ -116,6 +179,8 @@ if [[ "$RESCORE" == 1 ]]; then
       L1_RCS) L1_RCS="$value" ;;
       L2_RC) L2_RC="$value" ;;
       L2_PREREQ) L2_PREREQ="$value" ;;
+      L2_IMAGE) L2_IMAGE="$value" ;;
+      L2_IMAGE_SHA) L2_IMAGE_SHA="$value" ;;
       # The flag state the artifacts were produced under wins over the rescore command line.
       WITH_V10) WITH_V10="$([[ "$value" == 1 ]] && echo 1 || echo 0)" ;;
     esac
@@ -147,7 +212,8 @@ for i in "${!L1_UNIT_SUITES[@]}"; do
 done
 L1_E2E_CMD=("${FLAG_ENV[@]}" "KOVO_L1_SHOT=$ART_DIR/layer1/workflow-durable-transcript-1280.png"
   node --test --test-reporter=tap "--test-timeout=$L1_E2E_TIMEOUT_MS" "$L1_E2E_SUITE")
-L2_ORG_CMD=("${FLAG_ENV[@]}" "ORG_SIM_OUT_DIR=$ART_DIR/layer2" bash "$ORG_SIM_RUNNER")
+L2_ORG_CMD=("${FLAG_ENV[@]}" DOCKER_BUILDKIT=1 "ORG_SIM_KOVO_IMAGE=$FLIP_KOVO_IMAGE" "ORG_SIM_WORKER_IMAGE=$FLIP_WORKER_IMAGE"
+  "ORG_SIM_OUT_DIR=$ART_DIR/layer2" bash "$ORG_SIM_RUNNER")
 [[ "$SKIP_ORG_UI" == 1 ]] && L2_ORG_CMD+=(--skip-ui)
 
 PLAN_L1=""
@@ -159,6 +225,9 @@ fi
 PLAN_L2=""
 if [[ "$RUN_L2" == 1 ]]; then
   PLAN_L2+="static: README $README_COMPOSE topology + docker-proxy env parity with $ORG_SIM_COMPOSE"$'\n'
+  PLAN_L2+="image: DOCKER_BUILDKIT=1 reuse $FLIP_KOVO_IMAGE iff label $FLIP_SHA_LABEL matches the build-context sha"
+  [[ "$NO_CACHE" == 1 ]] && PLAN_L2+=" (--no-cache: always rebuild)"
+  PLAN_L2+=$'\n'
   PLAN_L2+="$(render "${L2_ORG_CMD[@]}")"$'\n'
 fi
 
@@ -189,6 +258,34 @@ if [[ "$EXECUTE" == 1 && "$RUN_L1" == 1 ]]; then
   L1_RCS+="e2e=$rc"
 fi
 
+# Sets L2_IMAGE (decision) + L2_IMAGE_SHA. Only a reuse whose content sha matches EXACTLY skips the build;
+# every other path rebuilds (BuildKit layer cache) or hands the build to the runner's own fingerprint check.
+label_of() { docker image inspect -f "{{index .Config.Labels \"$1\"}}" "$FLIP_KOVO_IMAGE" 2>/dev/null || true; }
+prepare_kovo_image() {
+  local blog="$ART_DIR/layer2/image-build.log" org_fp=""
+  L2_IMAGE_SHA="$(flip_input_sha 2>>"$blog")" || L2_IMAGE_SHA=""
+  org_fp="$(orgsim_fingerprint 2>>"$blog")" || org_fp=""
+  if [[ ! "$L2_IMAGE_SHA" =~ ^[0-9a-f]{64}$ || ! "$org_fp" =~ ^[0-9a-f]{24}$ ]]; then
+    L2_IMAGE="delegated_to_runner"; L2_IMAGE_SHA=""
+    log "layer2: image input sha/runner fingerprint unavailable; the org-sim runner owns the (BuildKit) build"
+    return 0
+  fi
+  if [[ "$NO_CACHE" == 0 && "$(label_of "$FLIP_SHA_LABEL")" == "$L2_IMAGE_SHA" ]]; then
+    if [[ "$(label_of "$ORG_SIM_FP_LABEL")" == "$org_fp" ]]; then
+      L2_IMAGE="reused"; log "layer2: reusing $FLIP_KOVO_IMAGE ($FLIP_SHA_LABEL=${L2_IMAGE_SHA:0:16})"; return 0
+    fi
+    if printf 'FROM %s\n' "$FLIP_KOVO_IMAGE" | docker build -q --label "$ORG_SIM_FP_LABEL=$org_fp" \
+        --label "$FLIP_SHA_LABEL=$L2_IMAGE_SHA" -t "$FLIP_KOVO_IMAGE" - >/dev/null 2>>"$blog"; then
+      L2_IMAGE="reused_relabeled"; log "layer2: reusing $FLIP_KOVO_IMAGE (content sha hit; re-labelled for runner fp $org_fp)"; return 0
+    fi
+    log "layer2: re-label failed; falling back to a full BuildKit rebuild"
+  fi
+  L2_IMAGE="$([[ "$NO_CACHE" == 1 ]] && echo rebuilt_no_cache || echo rebuilt)"
+  log "layer2: BuildKit build of $FLIP_KOVO_IMAGE ($FLIP_SHA_LABEL=${L2_IMAGE_SHA:0:16})..."
+  docker build -q --label "$FLIP_SHA_LABEL=$L2_IMAGE_SHA" --label "$ORG_SIM_FP_LABEL=$org_fp" \
+    --build-arg "KOVO_WORKER_IMAGE=$FLIP_WORKER_IMAGE" -t "$FLIP_KOVO_IMAGE" "$ROOT" >/dev/null 2>>"$blog" || L2_IMAGE="build_failed"
+}
+
 if [[ "$EXECUTE" == 1 && "$RUN_L2" == 1 ]]; then
   if ! command -v docker >/dev/null 2>&1; then
     L2_PREREQ="docker_cli_missing"
@@ -200,13 +297,22 @@ if [[ "$EXECUTE" == 1 && "$RUN_L2" == 1 ]]; then
   if [[ -n "$L2_PREREQ" ]]; then
     log "layer2: missing prerequisite ($L2_PREREQ); run under: newgrp docker -c 'bash scripts/verify-flip-gates.sh --layer2'"
   else
-    log "layer2: README docker-compose + docker-proxy (EXEC=0) Web-RPC smoke via $ORG_SIM_RUNNER..."
-    rc=0; "${L2_ORG_CMD[@]}" >"$ART_DIR/layer2/org-sim.stdout" 2>"$ART_DIR/layer2/org-sim.stderr" || rc=$?
-    L2_RC="$rc"
+    prepare_kovo_image
+    if [[ "$L2_IMAGE" == build_failed ]]; then
+      L2_RC=1
+      log "layer2: image build failed (see $ART_DIR/layer2/image-build.log); Layer 2 fails closed"
+    else
+      log "layer2: README docker-compose + docker-proxy (EXEC=0) Web-RPC smoke via $ORG_SIM_RUNNER..."
+      rc=0; "${L2_ORG_CMD[@]}" >"$ART_DIR/layer2/org-sim.stdout" 2>"$ART_DIR/layer2/org-sim.stderr" || rc=$?
+      L2_RC="$rc"
+    fi
   fi
 fi
 
-[[ "$EXECUTE" == 1 ]] && printf 'L1_RCS=%s\nL2_RC=%s\nL2_PREREQ=%s\nWITH_V10=%s\n' "$L1_RCS" "$L2_RC" "$L2_PREREQ" "$WITH_V10" >"$ART_DIR/exit-codes"
+[[ "$EXECUTE" == 1 ]] && printf 'L1_RCS=%s\nL2_RC=%s\nL2_PREREQ=%s\nL2_IMAGE=%s\nL2_IMAGE_SHA=%s\nWITH_V10=%s\n' \
+  "$L1_RCS" "$L2_RC" "$L2_PREREQ" "$L2_IMAGE" "$L2_IMAGE_SHA" "$WITH_V10" >"$ART_DIR/exit-codes"
+
+if [[ "$DRY_RUN" == 1 && "$RUN_L2" == 1 ]]; then L2_IMAGE_SHA="$(flip_input_sha 2>/dev/null)" || L2_IMAGE_SHA=""; fi
 
 # ------------------------------------------------------------------------------------------------
 # Kernel post-review backstop: no default-ON flip while any optimistic kernel merge is unreviewed.
@@ -393,6 +499,7 @@ function layer1() {
 }
 
 // ---- Layer 2: static README topology + org-sim Web-RPC scorecard ----
+const imageCache = { decision: E.FG_L2_IMAGE || null, inputSha: E.FG_L2_IMAGE_SHA || null, image: E.FG_IMAGE, noCache: E.FG_NO_CACHE === '1' }
 function layer2() {
   if (E.FG_L2_PREREQ) return { ...nullL2, passed: false, prerequisiteMissing: E.FG_L2_PREREQ }
   const dir = join(art, 'layer2')
@@ -413,8 +520,9 @@ function layer2() {
   }
   const scorecardOk = score?.ok === true && E.FG_L2_RC === '0'
   const failedChecks = (score?.checks ?? []).filter(c => !c.pass).map(c => c.name)
-  const passed = scorecardOk && staticTopology.readme.ok && Object.values(out).every(v => v === true || v === null)
-  return { passed, ...out, scorecardOk, runnerExit: E.FG_L2_RC === '' ? null : Number(E.FG_L2_RC), failedChecks, knownGaps: score?.knownGaps ?? [] }
+  const imageOk = imageCache.decision !== 'build_failed'
+  const passed = scorecardOk && imageOk && staticTopology.readme.ok && Object.values(out).every(v => v === true || v === null)
+  return { passed, ...out, imageCache, scorecardOk, runnerExit: E.FG_L2_RC === '' ? null : Number(E.FG_L2_RC), failedChecks, knownGaps: score?.knownGaps ?? [] }
 }
 
 const flagWiring = kv(E.FG_FLAG_WIRING)
@@ -435,7 +543,7 @@ const result = {
   staticTopology,
   kernelPostReview: kernelPostReview(),
   ...(runL1 ? { layer1: dry ? nullL1 : layer1() } : {}),
-  ...(runL2 ? { layer2: dry ? { ...nullL2, v10FlagsForwarded: withV10 ? staticTopology.orgSimForwardsV10Flags : null } : layer2() } : {}),
+  ...(runL2 ? { layer2: dry ? { ...nullL2, imageCache, v10FlagsForwarded: withV10 ? staticTopology.orgSimForwardsV10Flags : null } : layer2() } : {}),
 }
 result.passed = dry ? null : result.kernelPostReview.passed === true && [runL1 && result.layer1, runL2 && result.layer2].filter(Boolean).every(l => l.passed === true)
 process.stdout.write(JSON.stringify(result) + '\n')
@@ -445,7 +553,8 @@ EOF
 SUMMARY="$(FG_ROOT="$ROOT" FG_ART="$ART_DIR" FG_SCHEMA="$SCHEMA" FG_DRY_RUN="$DRY_RUN" FG_RESCORE="$RESCORE" FG_WITH_V10="$WITH_V10" \
   FG_RUN_L1="$RUN_L1" FG_RUN_L2="$RUN_L2" FG_FLAGS="${V10_FLAGS[*]}" FG_FLAG_WIRING="$FLAG_WIRING" \
   FG_PLAN_L1="$PLAN_L1" FG_PLAN_L2="$PLAN_L2" FG_L1_UNITS="${L1_UNIT_SUITES[*]}" FG_L1_E2E="$L1_E2E_SUITE" FG_L1_RCS="$L1_RCS" \
-  FG_L2_RC="$L2_RC" FG_L2_PREREQ="$L2_PREREQ" FG_KR_RC="$KR_RC" FG_KR_JSON="$KR_JSON" FG_README_COMPOSE="$README_COMPOSE" FG_ORG_SIM_COMPOSE="$ORG_SIM_COMPOSE" \
+  FG_L2_RC="$L2_RC" FG_L2_PREREQ="$L2_PREREQ" FG_L2_IMAGE="$L2_IMAGE" FG_L2_IMAGE_SHA="$L2_IMAGE_SHA" FG_IMAGE="$FLIP_KOVO_IMAGE" \
+  FG_NO_CACHE="$NO_CACHE" FG_KR_RC="$KR_RC" FG_KR_JSON="$KR_JSON" FG_README_COMPOSE="$README_COMPOSE" FG_ORG_SIM_COMPOSE="$ORG_SIM_COMPOSE" \
   node --input-type=module - < <(summary_js))"
 
 printf '%s\n' "$SUMMARY"
