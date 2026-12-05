@@ -35,7 +35,7 @@
     "src/server/verify/script/verify-support.ts": 1
   },
   "optionalDeps": {
-    "Option7EngineDeps": 55,
+    "Option7EngineDeps": 50,
     "RunGraph": 0,
     "V9Option7ExecutionSeam": 46
   },
@@ -156,7 +156,7 @@
     "src/server/engine/idor-prompt-helpers.ts": 2,
     "src/server/engine/index.ts": 1,
     "src/server/engine/lead-operation-binding.ts": 1,
-    "src/server/engine/live-adapters.ts": 43,
+    "src/server/engine/live-adapters.ts": 39,
     "src/server/engine/matrix-sweep-confirm-helpers.ts": 3,
     "src/server/engine/matrix-sweep-confirm.ts": 44,
     "src/server/engine/matrix-sweep-protocol-slots.ts": 17,
@@ -164,10 +164,10 @@
     "src/server/engine/multi-lens-hunters.ts": 3,
     "src/server/engine/next-action-hydrate.ts": 3,
     "src/server/engine/option7-coordinator.ts": 24,
-    "src/server/engine/option7-helpers.ts": 6,
-    "src/server/engine/option7-prove-hypothesis.ts": 4,
-    "src/server/engine/option7-tools.ts": 64,
-    "src/server/engine/oracle-tool-handlers.ts": 11,
+    "src/server/engine/option7-helpers.ts": 4,
+    "src/server/engine/option7-prove-hypothesis.ts": 3,
+    "src/server/engine/option7-tools.ts": 53,
+    "src/server/engine/oracle-tool-handlers.ts": 10,
     "src/server/engine/probing-helpers.ts": 2,
     "src/server/engine/prompt-views.ts": 11,
     "src/server/engine/proof-synthesizer.ts": 2,
@@ -226,7 +226,6 @@
     "src/server/engine/live-adapters.ts": 885,
     "src/server/engine/matrix-sweep-confirm.ts": 982,
     "src/server/engine/matrix-sweep.ts": 865,
-    "src/server/engine/option7-coordinator.ts": 803,
-    "src/server/engine/option7-tools.ts": 981
+    "src/server/engine/option7-tools.ts": 967
   }
 }

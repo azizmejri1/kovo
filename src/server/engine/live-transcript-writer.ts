@@ -19,6 +19,7 @@ import type { ConversationId, EntryId } from '@earendil-works/pi-durable'
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node'
 import { compileSecretMatcher, redactJsonValue, redactWithMatcher, type NamedSecret, type SecretMatcher } from '../redact.ts'
 import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinator.ts'
+import { TURN_ERROR_REASON_MAX_CHARS } from '../run-safety-budgets.ts'
 
 /** One executed tool action inside a completed investigator turn. */
 export interface Option7TurnEntry {
@@ -120,8 +121,27 @@ export function createTurnEmitter(
  * billed): the transcript says the turn failed — never a fabricated success, never a silent gap.
  */
 export function failedTurnEntry(callId: string, err: unknown): Option7TurnEntry {
-  const detail = (err instanceof Error ? err.message : String(err)).slice(0, 200)
-  return toTurnEntry(callId, 'turn_error', {}, JSON.stringify({ ok: false, error: 'TURN_FAILED', detail }))
+  return toTurnEntry(callId, 'turn_error', {}, JSON.stringify({ ok: false, error: 'TURN_FAILED', ...turnErrorDetail(err) }))
+}
+
+/**
+ * Error reason for a failed / unwound turn row, bounded by `TURN_ERROR_REASON_MAX_CHARS`. An over-ceiling reason is
+ * never silently clipped: it carries `truncated`, the original `detailChars` and the `detailBudget` it was clipped to.
+ */
+function turnErrorDetail(err: unknown): { detail: string; truncated?: true; detailChars?: number; detailBudget?: string } {
+  const raw = err instanceof Error ? err.message : String(err)
+  if (raw.length <= TURN_ERROR_REASON_MAX_CHARS) return { detail: raw }
+  const detail = raw.slice(0, TURN_ERROR_REASON_MAX_CHARS)
+  return { detail, truncated: true, detailChars: raw.length, detailBudget: 'TURN_ERROR_REASON_MAX_CHARS' }
+}
+
+/**
+ * B3: a call of a turn whose execution unwound (run stop / budget / abort) before its result existed. The durable
+ * transcript records it as not completed — never dropped, never a fabricated success.
+ */
+export function unwoundCallEntry(callId: string, action: { readonly tool: string }, err: unknown): Option7TurnEntry {
+  const { tool, callId: _c, ...args } = action as { tool: string; callId?: unknown } & Record<string, unknown>
+  return toTurnEntry(callId, tool, args, JSON.stringify({ ok: false, error: 'TURN_UNWOUND', ...turnErrorDetail(err) }))
 }
 
 /**

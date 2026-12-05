@@ -1,12 +1,10 @@
 /**
  * V9 Bounded LLM Cassette Record & Replay Regression Suite (auto-run by `scripts/sim-gate.sh`).
  *
- * Enforces the hard bloat & secret-free ratchets over `tests/sim/cassettes/*`, verifies
- * record -> playback round-trip + origin port normalization + secret-guard rejection, and
- * auto-discovers every committed pre-flip (legacy-investigator profile) cassette to replay end-to-end
- * through the REAL `Execution` + `KOVO_V9_ENGINE=1` + live loopback apps at $0.00 LLM spend and zero
- * network calls (shared harness: `./cassette-replay-harness.ts`). Default-ON Recall v10 cassettes
- * (`recallProfile: 'v10-default-on'`) are replayed by `./recall-default-on-replay.test.ts`.
+ * Enforces the hard bloat & secret-free ratchets over `tests/sim/cassettes/*` and verifies the
+ * record -> replay round-trip (origin port normalization, `<exchange:last>` binding, secret-guard rejection). Replay is served by Synth-LLM's `replayCassettePolicy` over the real `/v1/responses` SSE wire —
+ * there is no in-process cassette player. Committed cassettes (`recallProfile: 'v10-default-on'`) replay end to
+ * end through the real `Execution` in `./recall-default-on-replay.test.ts`.
  */
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
@@ -14,17 +12,30 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import {
-  createCassettePlayer,
   createCassetteRecorder,
-  denormalizeLoopbackOrigins,
   hasSecretLeak,
   loadCassetteFile,
   normalizeLoopbackOrigins,
-  trimCassetteEntries,
-  type CassetteTurnEntry,
 } from '../../src/server/engine/cassette.ts'
 import type { Option7TurnRequest } from '../../src/server/engine/option7-coordinator.ts'
-import { discoverCassettes, MAX_CASSETTE_BYTES, MAX_COMMITTED_CASSETTES, replayCassetteThroughExecution } from './cassette-replay-harness.ts'
+import { replayCassettePolicy } from '../../scripts/lib/synth-llm/replay-policies.ts'
+import { createSynthLlmServer } from '../../scripts/lib/synth-llm/server.ts'
+import { discoverCassettes, MAX_CASSETTE_BYTES, MAX_COMMITTED_CASSETTES } from './cassette-replay-harness.ts'
+
+type WireOutput = { output: Array<{ type: string; name?: string; arguments?: string }> }
+
+/** One non-streaming `/v1/responses` call on a Synth replay session; returns the emitted function calls. */
+async function replayTurn(baseUrl: string, input: unknown[]): Promise<Array<{ name: string; args: Record<string, unknown> }>> {
+  const tools = ['http_send', 'verify_chain', 'complete'].map(name => ({ type: 'function', name, parameters: { type: 'object' } }))
+  const res = await fetch(`${baseUrl}/responses`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-session-id': 'kovo:run_cassette_rt:v9:asset_ledger' },
+    body: JSON.stringify({ model: 'kovo-synth', input, tools }),
+  })
+  const body = await res.json() as WireOutput
+  return body.output.filter(i => i.type === 'function_call')
+    .map(i => ({ name: String(i.name), args: JSON.parse(i.arguments ?? '{}') as Record<string, unknown> }))
+}
 
 /**
  * Turn-request asset shape derived structurally from the live `Option7TurnRequest` contract
@@ -58,7 +69,7 @@ test('cassette ratchet: count <= 8, total <= 100 KB, secret-free, and valid mani
   }
 })
 
-test('cassette unit: record -> playback round-trip, origin port normalization, secret guard, and trimming', () => {
+test('cassette unit: record -> SSE-wire replay round-trip, origin port normalization, and secret guard', async () => {
   const scratchDir = mkdtempSync(join(tmpdir(), 'kovo-v9-cassette-unit-'))
   try {
     const filePath = join(scratchDir, 'roundtrip.cassette.jsonl')
@@ -78,8 +89,6 @@ test('cassette unit: record -> playback round-trip, origin port normalization, s
 
     const norm = normalizeLoopbackOrigins('GET http://127.0.0.1:49999 and http://127.0.0.1:41002 and http://127.0.0.1:41001', recOrigins)
     assert.equal(norm, 'GET <origin:2> and <origin:1> and <origin:0>')
-    assert.equal(denormalizeLoopbackOrigins(norm, ['http://127.0.0.1:51001', 'http://127.0.0.1:51002', 'http://127.0.0.1:51003']),
-      'GET http://127.0.0.1:51003 and http://127.0.0.1:51002 and http://127.0.0.1:51001')
 
     const recorder = createCassetteRecorder(filePath, {
       knownOrigins: recOrigins,
@@ -113,48 +122,28 @@ test('cassette unit: record -> playback round-trip, origin port normalization, s
     assert.equal(hasSecretLeak(rawOnDisk), false, 'recorded cassette file must pass fail-closed secret scan')
 
     const liveOrigins = ['http://127.0.0.1:59001', 'http://127.0.0.1:59002']
-    const player = createCassettePlayer(filePath, liveOrigins)
-    const wbActions = player.nextTurn(stubTurnReq('asset_whitebox_planner', 1, 'wb_plan_root'))
-    assert.equal(wbActions.length, 1)
-    assert.equal(wbActions[0]!.tool, 'complete')
-    assert.ok(String((wbActions[0] as { summary?: string }).summary).includes('http://127.0.0.1:59001/items'))
+    const synth = await createSynthLlmServer()
+    try {
+      const policy = replayCassettePolicy(filePath, liveOrigins)
+      synth.registerSession('rt', { policy, seed: 1 })
+      const base = synth.baseUrlFor('rt'), kickoff = { role: 'user', content: 'go' }
+      const [t1] = await replayTurn(base, [kickoff])
+      assert.equal(t1?.name, 'http_send')
+      assert.equal(t1.args.origin, 'http://127.0.0.1:59002', '<origin:k> rebinds to the live origin on the wire')
+      const t2 = await replayTurn(base, [
+        kickoff,
+        { type: 'function_call', call_id: 'c1', name: 'http_send', arguments: JSON.stringify(t1.args) },
+        { type: 'function_call_output', call_id: 'c1', output: JSON.stringify({ exchangeId: 'ex-live-777' }) },
+      ])
+      assert.equal(t2[0]?.name, 'verify_chain')
+      assert.equal(t2[0].args.terminalExchangeId, 'ex-live-777', '<exchange:last> binds to the observed exchange')
+      assert.equal(synth.getTelemetry('rt').secretLeaksDetected, 0)
+      assert.ok(policy.served() >= 2)
+    } finally {
+      await synth.close()
+    }
 
-    const t1 = player.nextTurn(stubTurnReq('asset_ledger', 1))
-    assert.equal(t1.length, 1)
-    assert.equal(t1[0]!.tool, 'http_send')
-    assert.equal((t1[0] as { origin: string }).origin, 'http://127.0.0.1:59002')
-
-    const t2 = player.nextTurn({ ...stubTurnReq('asset_ledger', 2), messages: [{ role: 'tool', content: JSON.stringify({ exchangeId: 'ex-live-777' }) }] })
-    assert.equal(t2[0]!.tool, 'verify_chain')
-    assert.equal((t2[0] as { terminalExchangeId?: string }).terminalExchangeId, 'ex-live-777')
-
-    const t3 = player.nextTurn(stubTurnReq('asset_ledger', 3))
-    assert.equal(t3[0]!.tool, 'complete')
-
-    const pastEnd = player.nextTurn(stubTurnReq('asset_ledger', 4))
-    assert.equal(pastEnd.length, 1)
-    assert.equal(pastEnd[0]!.tool, 'complete', 'running past recorded turns must return a clean terminal stop')
-    assert.equal(player.remainingCount(), 0)
-
-    const noisy: CassetteTurnEntry[] = [
-      { seq: 1, callKind: 'turn', assetKey: 'a', turnIndex: 1, text: 'x'.repeat(500), toolCalls: [{ name: 'complete', arguments: { summary: 'x'.repeat(500) } }], stopReason: 'stop' },
-      { seq: 2, callKind: 'turn', assetKey: 'a', turnIndex: 2, text: 'dup', toolCalls: [{ name: 'complete', arguments: { summary: 'dup' } }], stopReason: 'stop' },
-    ]
-    const trimmed = trimCassetteEntries(noisy, { maxTextChars: 140 })
-    assert.equal(trimmed.length, 1, 'duplicate idle complete turns must be stripped')
-    assert.ok(trimmed[0]!.text.length <= 140)
   } finally {
     rmSync(scratchDir, { recursive: true, force: true })
   }
 })
-
-// Pre-flip cassettes (no manifest `recallProfile`) replay through the production pipeline (the classic-investigator
-// opt-out is retired: the Lead Market is unconditional), asserting the shared confirmed / FP floors only;
-// `recallProfile: 'v10-default-on'` cassettes replay with every Recall env flag unset in `recall-default-on-replay.test.ts`.
-for (const cassette of discoverCassettes().filter(c => c.profile === 'legacy-investigator')) {
-  const { manifest, label } = cassette
-  test(`cassette replay: ${label} (${manifest?.app ?? 'unknown'})`, async () => {
-    assert.ok(manifest, `missing manifest in ${label}`)
-    await replayCassetteThroughExecution(cassette.path, manifest, cassette.profile)
-  })
-}

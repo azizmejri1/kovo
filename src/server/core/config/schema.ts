@@ -82,15 +82,22 @@ const KOVO_CONFIG_KEYS = Object.freeze({
     kind: 'operational',
     summary: 'Host-level run wall-clock window in ms (positive finite; else unset).',
   },
+  llmTurnTimeoutMs: {
+    env: 'KOVO_LLM_TURN_TIMEOUT_MS',
+    kind: 'operational',
+    summary:
+      'Per-turn LLM provider total timeout in ms (positive finite; clamped by resolveLlmTurnTimeoutBudgets; else provider policy).',
+  },
   llmCassettePlayback: {
     env: CASSETTE_PLAYBACK_ENV,
     kind: 'operational',
-    summary: 'LLM cassette file to replay ($0 inner loop); wins over recording.',
+    summary:
+      'Retired in-process cassette playback: fails fast when set (replay over SSE via Synth-LLM replayCassettePolicy).',
   },
   llmCassetteRecord: {
     env: CASSETTE_RECORD_ENV,
     kind: 'operational',
-    summary: 'LLM cassette file to record live turns into (ignored while playback is set).',
+    summary: 'LLM cassette file to record live turns into.',
   },
 } as const satisfies Record<string, ConfigKeyDescriptor>)
 
@@ -126,6 +133,8 @@ export interface KovoConfig {
 export interface EngineRunConfig {
   /** Positive finite `KOVO_MAX_DURATION_MS`, else `undefined`. */
   readonly maxDurationMs: number | undefined
+  /** Positive finite `KOVO_LLM_TURN_TIMEOUT_MS`, else `undefined` (bounded by `resolveLlmTurnTimeoutBudgets`). */
+  readonly llmTurnTimeoutMs: number | undefined
   /** Trimmed playback path, or `''` when unset. */
   readonly llmCassettePlaybackPath: string
   /** Trimmed record path, or `''` when unset OR when playback is active (playback wins). */
@@ -184,6 +193,7 @@ export function buildEngineRunConfig(env: ConfigEnv): Readonly<EngineRunConfig> 
   const record = playback ? '' : env[KOVO_CONFIG_KEYS.llmCassetteRecord.env]?.trim() || ''
   return Object.freeze({
     maxDurationMs: parsePositiveNumber(env[KOVO_CONFIG_KEYS.maxDurationMs.env]),
+    llmTurnTimeoutMs: parsePositiveNumber(env[KOVO_CONFIG_KEYS.llmTurnTimeoutMs.env]),
     llmCassettePlaybackPath: playback,
     llmCassetteRecordPath: record,
   })

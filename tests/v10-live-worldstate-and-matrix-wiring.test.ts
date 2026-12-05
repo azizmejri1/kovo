@@ -47,7 +47,7 @@ const PRINCIPALS: GridPrincipal[] = [
 const systemOf = (req: Option7TurnRequest): string => req.messages.find(m => m.role === 'system')?.content ?? ''
 const lastUserOf = (req: Option7TurnRequest): string => [...req.messages].reverse().find(m => m.role === 'user')?.content ?? ''
 
-function baseDeps(over: Partial<Option7EngineDeps>): Option7EngineDeps {
+function baseDeps(over: Partial<Option7EngineDeps> & Pick<Option7EngineDeps, 'turnDriver'>): Option7EngineDeps {
   return {
     runId: 'run_v10_live_wiring', routes: ROUTES, principals: PRINCIPALS, allowedOrigins: [ORIGIN],
     assetConcurrency: 1, maxAssets: 1, maxTurnsPerBranch: 3, leadMarketEnabled: false,

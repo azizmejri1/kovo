@@ -1,6 +1,6 @@
 /**
- * V9 Bounded LLM Cassette Record & Replay — zero-network, $0.00 deterministic turn
- * recording and playback for Option 7 (`live-turn-driver.ts`; legacy `wb_plan` entries still replay).
+ * V9 Bounded LLM Cassette recording for Option 7 (`live-turn-driver.ts`). Playback is served over the real
+ * `/v1/responses` SSE wire by Synth-LLM's `replayCassettePolicy` (never an in-process driver bypass).
  * Loopback origins normalize to `<origin:k>`, ephemeral exchange IDs normalize to
  * `<exchange:last|k>`, and all recorded strings pass `redact()` + fail-closed secret scan.
  */
@@ -22,8 +22,6 @@ export interface CassetteManifest {
 export interface ParsedCassette { readonly manifest: CassetteManifest | null; readonly entries: readonly CassetteTurnEntry[] }
 
 const LOOPBACK_ORIGIN_RE = /https?:\/\/(?:127\.0\.0\.1|localhost):\d+/gi
-const ORIGIN_PLACEHOLDER_RE = /<origin:(\d+)>/g
-const EXCHANGE_PLACEHOLDER_RE = /<exchange:(last|\d+)>/g
 const API_KEY_SECRET_RE = /\b(?:sk-or-v1-[A-Za-z0-9_-]{8,}|sk-ant-[A-Za-z0-9_-]{8,}|sk-proj-[A-Za-z0-9_-]{8,}|sk-v9-[A-Za-z0-9_-]{8,}|github_pat_[A-Za-z0-9_]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|(?:AKIA|ASIA)[0-9A-Z]{16}|(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}|xox[baprs]-[0-9A-Za-z-]{10,}|glpat-[0-9A-Za-z_-]{16,}|AIza[0-9A-Za-z_-]{35})\b/
 const JWT_SECRET_RE = /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)?/
 const BEARER_SECRET_RE = /\bBearer\s+(?!cap:cap\d+\b|\[redacted\])([A-Za-z0-9._~+/=-]{8,})/i
@@ -54,15 +52,6 @@ export function normalizeLoopbackOrigins(text: string, knownOrigins: readonly st
   if (ordered.length === 0) return text
   const byOrigin = new Map<string, number>(ordered.map((o, i) => [o, i]))
   return text.replace(LOOPBACK_ORIGIN_RE, m => { const idx = byOrigin.get(m.toLowerCase()); return idx !== undefined ? `<origin:${idx}>` : m })
-}
-
-/** Rewrite `<origin:k>` placeholders back to live ephemeral loopback origins. */
-export function denormalizeLoopbackOrigins(text: string, targetOrigins: readonly string[]): string {
-  if (!text || targetOrigins.length === 0 || !text.includes('<origin:')) return text
-  return text.replace(ORIGIN_PLACEHOLDER_RE, (full, rawIdx: string) => {
-    const idx = Number(rawIdx)
-    return Number.isInteger(idx) && idx >= 0 && idx < targetOrigins.length ? targetOrigins[idx]! : full
-  })
 }
 
 function extractToolExchangeIds(req: Option7TurnRequest): string[] {
@@ -119,23 +108,6 @@ function actionsToCassetteParts(
   return { text, toolCalls }
 }
 
-function entryToActions(entry: CassetteTurnEntry, targetOrigins: readonly string[], exchangeIds: readonly string[]): readonly InvestigatorAction[] {
-  const restore = (s: string): string => {
-    const withOrigins = denormalizeLoopbackOrigins(s, targetOrigins)
-    if (exchangeIds.length === 0 || !withOrigins.includes('<exchange:')) return withOrigins
-    return withOrigins.replace(EXCHANGE_PLACEHOLDER_RE, (full, tok: string) => {
-      if (tok === 'last') return exchangeIds[exchangeIds.length - 1] ?? full
-      const idx = Number(tok)
-      return Number.isInteger(idx) && idx >= 0 && idx < exchangeIds.length ? exchangeIds[idx]! : full
-    })
-  }
-  if (entry.toolCalls.length === 0) return [{ tool: 'complete', summary: restore(entry.text) || 'cassette settled' }]
-  return entry.toolCalls.map(tc => {
-    const denorm = mapStrings(tc.arguments, restore)
-    return { ...(isPlainRecord(denorm) ? denorm : {}), tool: tc.name, ...(tc.callId ? { callId: tc.callId } : {}) } as InvestigatorAction
-  })
-}
-
 function parseEntryObject(obj: unknown, fallbackSeq: number): CassetteTurnEntry | null {
   if (!isPlainRecord(obj)) return null
   const callKind = obj.callKind === 'wb_plan' ? 'wb_plan' : obj.callKind === 'turn' ? 'turn' : null
@@ -180,25 +152,6 @@ export function parseCassetteContent(raw: string): ParsedCassette {
 
 export const loadCassetteFile = (filePath: string): ParsedCassette => parseCassetteContent(readFileSync(filePath, 'utf8'))
 
-/** Pure trim helper: drops idle/redundant complete turns and bounds prose so committed cassettes stay tiny. */
-export function trimCassetteEntries(entries: readonly CassetteTurnEntry[], options: { maxEntries?: number; maxTextChars?: number } = {}): CassetteTurnEntry[] {
-  const maxEntries = Math.max(1, Math.floor(options.maxEntries ?? 64))
-  const maxTextChars = Math.max(120, Math.floor(options.maxTextChars ?? 2_000))
-  const seenComplete = new Set<string>(), out: CassetteTurnEntry[] = []
-  for (const entry of entries) {
-    if (out.length >= maxEntries) break
-    const isIdle = entry.callKind === 'turn' && (entry.toolCalls.length === 0 || (entry.toolCalls.length === 1 && entry.toolCalls[0]!.name === 'complete'))
-    if (isIdle) { const key = `${entry.callKind}:${entry.assetKey}`; if (seenComplete.has(key)) continue; seenComplete.add(key) }
-    const text = entry.callKind === 'wb_plan' ? entry.text : entry.text.slice(0, maxTextChars)
-    const toolCalls = entry.toolCalls.map(tc => (
-      entry.callKind !== 'wb_plan' && tc.name === 'complete' && typeof tc.arguments.summary === 'string' && tc.arguments.summary.length > maxTextChars
-        ? { ...tc, arguments: { ...tc.arguments, summary: tc.arguments.summary.slice(0, maxTextChars) } } : tc
-    ))
-    out.push({ ...entry, seq: out.length + 1, text, toolCalls })
-  }
-  return out
-}
-
 export function createCassetteRecorder(filePath: string, options: { knownOrigins?: readonly string[]; secrets?: readonly NamedSecret[] } = {}) {
   const knownOrigins = [...(options.knownOrigins ?? [])], secrets = options.secrets ?? []
   let seq = 0, dirReady = false
@@ -214,29 +167,5 @@ export function createCassetteRecorder(filePath: string, options: { knownOrigins
       appendFileSync(filePath, `${safeLine}\n`, { encoding: 'utf8', mode: 0o600 })
       return entry
     },
-  }
-}
-
-export function createCassettePlayer(filePath: string, targetOrigins: readonly string[] = []) {
-  const loaded = loadCassetteFile(filePath)
-  const entries = trimCassetteEntries(loaded.entries, { maxEntries: 10_000, maxTextChars: 32_000 })
-  const origins = targetOrigins.map(o => canonicalOrigin(o) ?? o.trim().toLowerCase())
-  const consumed = new Array<boolean>(entries.length).fill(false)
-  const claim = (predicate: (e: CassetteTurnEntry) => boolean): CassetteTurnEntry | null => {
-    for (let i = 0; i < entries.length; i += 1) if (!consumed[i] && predicate(entries[i]!)) { consumed[i] = true; return entries[i]! }
-    return null
-  }
-  return {
-    nextTurn(req: Option7TurnRequest): readonly InvestigatorAction[] {
-      const callKind = classifyCassetteCallKind(req), assetKey = req.asset.assetId
-      const matched = claim(e => e.callKind === callKind && e.assetKey === assetKey && e.turnIndex === req.turn)
-        ?? claim(e => e.callKind === callKind && e.assetKey === assetKey)
-        ?? (callKind === 'wb_plan' ? claim(e => e.callKind === 'wb_plan') : null)
-        ?? claim(e => e.callKind === callKind && e.assetKey === '*' && e.turnIndex === req.turn)
-        ?? claim(e => e.callKind === callKind && e.assetKey === '*')
-      if (!matched) return [{ tool: 'complete', summary: callKind === 'wb_plan' ? '[]' : 'cassette exhausted' }]
-      return entryToActions(matched, origins, extractToolExchangeIds(req))
-    },
-    remainingCount: () => consumed.filter(c => !c).length,
   }
 }

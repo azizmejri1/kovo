@@ -29,7 +29,7 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
-import { createServer as createHttpServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http'
+import { createServer as createHttpServer, type Server as HttpServer, type ServerResponse } from 'node:http'
 import { createServer as createNetServer, type AddressInfo, type Server as NetServer, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -43,6 +43,7 @@ import { Store } from '../../src/server/store.ts'
 import { readWorkerSession } from '../../src/server/worker-session-reader.ts'
 import { createApp } from '../app.ts'
 import { createStubWorkerBackend } from '../sim/flight-sim.ts'
+import { createMockResponsesServer } from '../sim/mock-provider.ts'
 import { setupApprovedRun, stopExecution } from '../v4-tier-helpers.ts'
 
 // Healthy-vs-tarpit separation. The tarpit never replies, so ANY finite timeout quarantines it; these values only
@@ -162,66 +163,13 @@ interface MockTurn { reasoning: string; text: string; calls: Array<{ name: strin
 
 interface MockModel { baseUrl: string; calls: () => number; close(): Promise<void> }
 
-function readBody(req: IncomingMessage): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = []
-    req.on('data', (c: Buffer) => chunks.push(c))
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
-    req.on('error', reject)
-  })
-}
-
+/** Per-conversation scripted turns over the shared prompt-aware adapter (Synth-LLM wire serializer; no inline SSE). */
 async function startMockModel(script: (step: number) => MockTurn): Promise<MockModel> {
-  let calls = 0
-  const steps = new Map<string, number>()
-  const server = createHttpServer((req, res) => {
-    void readBody(req).then(raw => {
-      let body: Json = {}
-      try { body = JSON.parse(raw) as Json } catch { /* malformed -> empty */ }
-      const input = Array.isArray(body.input) ? body.input as Json[] : []
-      // The driver windows history, so count turns per conversation (asset session) instead of parsing `input`.
-      const key = String(body.prompt_cache_key ?? '') || String(body.instructions ?? '') || JSON.stringify(input[0] ?? null)
-      const step = steps.get(key) ?? 0
-      steps.set(key, step + 1)
-      const turn = script(step)
-      calls += 1
-      const seq = calls
-      const items: Json[] = [
-        { id: `rs_${seq}`, type: 'reasoning', summary: [{ type: 'summary_text', text: turn.reasoning }] },
-        { id: `msg_${seq}`, type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: turn.text, annotations: [] }] },
-        ...turn.calls.map((c, i) => ({ id: `fc_${seq}_${i}`, type: 'function_call', status: 'completed', call_id: `call_${seq}_${i}`, name: c.name, arguments: JSON.stringify(c.arguments) })),
-      ]
-      const usage = { input_tokens: 200, output_tokens: 60, total_tokens: 260, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } }
-      const response = { id: `resp_${seq}`, object: 'response', created_at: 0, status: 'completed', model: String(body.model ?? 'kovo-l1-mock'), output: items, usage }
-      if (body.stream !== true) return send(res, 200, 'application/json', JSON.stringify(response))
-      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' })
-      const emit = (data: Json) => res.write(`event: ${String(data.type)}\ndata: ${JSON.stringify(data)}\n\n`)
-      emit({ type: 'response.created', response: { ...response, status: 'in_progress', output: [] } })
-      items.forEach((item, outputIndex) => {
-        const id = String(item.id)
-        if (item.type === 'reasoning') {
-          emit({ type: 'response.output_item.added', output_index: outputIndex, item: { id, type: 'reasoning', summary: [] } })
-          emit({ type: 'response.reasoning_summary_text.delta', item_id: id, output_index: outputIndex, summary_index: 0, delta: turn.reasoning })
-          emit({ type: 'response.reasoning_summary_text.done', item_id: id, output_index: outputIndex, summary_index: 0, text: turn.reasoning })
-        } else if (item.type === 'message') {
-          emit({ type: 'response.output_item.added', output_index: outputIndex, item: { id, type: 'message', status: 'in_progress', role: 'assistant', content: [] } })
-          emit({ type: 'response.content_part.added', item_id: id, output_index: outputIndex, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } })
-          emit({ type: 'response.output_text.delta', item_id: id, output_index: outputIndex, content_index: 0, delta: turn.text })
-          emit({ type: 'response.output_text.done', item_id: id, output_index: outputIndex, content_index: 0, text: turn.text })
-          emit({ type: 'response.content_part.done', item_id: id, output_index: outputIndex, content_index: 0, part: { type: 'output_text', text: turn.text, annotations: [] } })
-        } else {
-          emit({ type: 'response.output_item.added', output_index: outputIndex, item: { ...item, status: 'in_progress', arguments: '' } })
-          emit({ type: 'response.function_call_arguments.delta', item_id: id, output_index: outputIndex, delta: String(item.arguments) })
-          emit({ type: 'response.function_call_arguments.done', item_id: id, output_index: outputIndex, name: item.name, arguments: item.arguments })
-        }
-        emit({ type: 'response.output_item.done', output_index: outputIndex, item })
-      })
-      emit({ type: 'response.completed', response })
-      res.end('data: [DONE]\n\n')
-    }, () => send(res, 400, 'application/json', '{"error":"bad request"}'))
+  const mock = await createMockResponsesServer({
+    model: 'kovo-l1-mock', usage: { input: 200, output: 60 },
+    strategy: ctx => { const turn = script(ctx.sessionStep); return { kind: 'tool_calls', ...turn } },
   })
-  const url = await listen(server)
-  return { baseUrl: `${url}/v1`, calls: () => calls, close: () => closeHttp(server) }
+  return { baseUrl: mock.baseUrl, calls: () => mock.telemetry.requests.length, close: () => mock.close() }
 }
 
 // ---------------------------------------------------------------------------------------------

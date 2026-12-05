@@ -22,6 +22,8 @@ import { getOrCreatePrincipalCustodyStore, mergeRunSecretsWithCustody } from './
 import { deferRunCleanup, disposeRunScope, settleOrReport, type RunScopeDisposeResult } from './run-disposers.ts'
 import { clearRunLivenessState } from './orchestration/execution-liveness.ts'
 import { RunWallClockBudgets, type ExecutionWallClockOptions } from './orchestration/run-wallclock-helper.ts'
+import { readEngineRunConfig } from './core/config/index.ts'
+import { resolveLlmTurnTimeoutBudgets } from './run-safety-budgets.ts'
 import { AssignmentClaimRegistry, claimAssignment, purgeActiveJobsForRun, type ClaimHandle } from './assignment-claim.ts'
  import {
   findFindingRow,
@@ -42,6 +44,7 @@ import { runRunSession } from './orchestration/run-session.ts'
 import { closeUnsettledRun } from './orchestration/run-session-close.ts'
 import { createLlmTurnSource, createNullTurnSource } from './orchestration/run-session-turn-sources.ts'
 import { openV9RunWorldState, releaseV9RunWorldState } from './engine/run-world-state.ts'
+import type { V9TurnTimeoutOverrides } from './engine/live-turn-driver.ts'
 import { privateModelProfiles, type ResolvedModelProfile } from './runtime/llm/model-settings.ts'
 import { generateAndReviewPatch } from './remediation/patch-workflow.ts'
 import type { PersonaAuthManager, PersonaSessionClone } from './boundary/auth/persona-auth.ts'
@@ -192,6 +195,11 @@ export interface ExecutionOptions extends ExecutionWallClockOptions {
   agentRequestBudget?: number
   /** Optional explicit Phase-B worker concurrency override (takes precedence over dynamic AIMD). */
   workerConcurrencyOverride?: number
+  /**
+   * Live v9 per-turn provider timeout overrides threaded to `composeRun`. Production factories (`execution()`, the CLI)
+   * always pass `productionTurnTimeouts()`; tests pass explicit short windows.
+   */
+  turnTimeouts?: V9TurnTimeoutOverrides
   /** Optional AppRuntime composition root (defaults to `getAppRuntime()`). */
   runtime?: AppRuntime
 }
@@ -290,6 +298,7 @@ export class Execution extends ExecutionScheduling {
   protected readonly runTraces = this.runState.mapView('runTrace')
   protected readonly onCheckpoint?: (event: { runId: string; checkpoint: ExecutionCheckpoint }) => void
   private readonly workerConcurrencyOverride?: number
+  private readonly turnTimeouts?: V9TurnTimeoutOverrides
   /** v5 M5: chain-scoped warm specialist lifecycle (pure in-memory; mirrored to board_members). */
   protected readonly warm = new WarmSpecialistController()
   protected readonly stagingTaggedMutations = this.runState.mapView('stagingTaggedMutations')
@@ -322,6 +331,7 @@ export class Execution extends ExecutionScheduling {
     this.wallClock = new RunWallClockBudgets({ storage, approvedHostCount: run => this.approvedOriginsSet(run).size, mountedRepoCount: projectId => this.projectReposMount(projectId).mountedRepos.length, event: (id, k, m, d) => this.safeEvent(id, k, m, d) }, options.maxDurationMs, options.requestedMaxDurationMs)
     this.maxDurationMs = this.wallClock.defaultMs
     this.onCheckpoint = options.onCheckpoint
+    if (options.turnTimeouts) this.turnTimeouts = { ...options.turnTimeouts }
     const concOverride = Number(options.workerConcurrencyOverride)
     this.workerConcurrencyOverride = Number.isFinite(concOverride) && concOverride > 0
       ? Math.max(1, Math.min(maxWorkerConcurrency, Math.floor(concOverride)))
@@ -823,6 +833,7 @@ export class Execution extends ExecutionScheduling {
     return {
       storage: this.storage, broker: this.broker, personaAuth: this.personaAuth, canaryBroker: this.canaryBroker, backend: this.backend,
       maxDurationMs: this.runMaxDurationMs(run), profiles, signal, permitted: (r, o) => this.permitted(r, o),
+      ...(this.turnTimeouts ? { turnTimeouts: this.turnTimeouts } : {}),
       claimLiveAssignment: a => {
         const registry = this.claimRegistry, reportError: typeof this.safeEvent = (id, k, m, d) => this.safeEvent(id, k, m, d)
         const h = claimAssignment(this.storage, { runId: a.runId, assignmentId: a.id, leaseKind: 'investigation', registry, reportError })
@@ -1080,12 +1091,17 @@ export class Execution extends ExecutionScheduling {
     return this.workerRunner.completeWorker(worker, run, summary, artifactIds, checks, secrets)
   }
 }
+/** Authoritative production `ExecutionOptions.turnTimeouts` (`KOVO_LLM_TURN_TIMEOUT_MS` bounded by run-safety budgets). */
+export function productionTurnTimeouts(): V9TurnTimeoutOverrides {
+  return resolveLlmTurnTimeoutBudgets(readEngineRunConfig())
+}
+
 export function execution(): Execution {
   const key = resolve(dataDirectory())
   const reg = getExecutionRegistry()
   let existing = reg.get(key)
   if (!existing) {
-    existing = new Execution(store())
+    existing = new Execution(store(), { turnTimeouts: productionTurnTimeouts() })
     reg.set(key, existing)
   }
   return existing
