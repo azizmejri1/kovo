@@ -5,7 +5,8 @@
  * resource samples, second-order canaries, lab telemetry, and benchmark runs.
  *
  * `FindingsRepository` is the most-derived class of a single-inheritance chain split by aggregate:
- * `findings-queries.ts` -> `findings-mutations.ts` -> `findings-remediation.ts` -> this module,
+ * `findings-queries.ts` -> `findings-retention.ts` -> `findings-mutations.ts` -> `findings-upsert.ts` ->
+ * `findings-remediation.ts` -> `findings-inventory.ts` -> this module,
  * which keeps exchange recording, retention `prune`, fact/endpoint pagination, coverage upserts
  * (`RECORD_COVERAGE_CONTRACT`), chain-finding upserts, endpoint inventory, and secondary composite
  * receipt preservation.
@@ -49,7 +50,7 @@ import {
 } from '../store-session.ts'
 import { type FactFilter, keysetWalk, type EndpointFilter } from './findings-queries.ts'
 import { type SecondaryReceiptSource, isConfirmedFloorFinding } from './findings-mutations.ts'
-import { FindingsRemediationRepository } from './findings-remediation.ts'
+import { FindingsInventoryRepository } from './findings-inventory.ts'
 export { listProtectedExchangeIdsForRun, type PruneExchangesWithProtectionOptions } from './findings-queries.ts'
 export { isConfirmedFloorFinding } from './findings-mutations.ts'
 export {
@@ -252,7 +253,8 @@ function preserveSecondaryCompositeReceipts(
     .sort((a, b) => (
       (Array.isArray(b.postChainReadbackEndpoints) && b.postChainReadbackEndpoints.length ? 1 : 0)
       - (Array.isArray(a.postChainReadbackEndpoints) && a.postChainReadbackEndpoints.length ? 1 : 0)
-    ) || (Number(b.hopCount ?? 0) - Number(a.hopCount ?? 0)) || String(a.chainSignature ?? '').localeCompare(String(b.chainSignature ?? '')))
+    ) || (Number(b.hopCount ?? 0) - Number(a.hopCount ?? 0))
+      || String(a.chainSignature ?? '').localeCompare(String(b.chainSignature ?? '')))
     .slice(0, MAX_SECONDARY_COMPOSITE_RECEIPTS)
   return { ...winner, evidence: { ...winnerEv, secondaryCompositeReceipts } } as Finding
 }
@@ -268,7 +270,7 @@ export function floorEnvelopeTrustForFinding(
   return isConfirmedFloorFinding(row) ? 'host_persisted' : 'untrusted'
 }
 
-export class FindingsRepository extends FindingsRemediationRepository {
+export class FindingsRepository extends FindingsInventoryRepository {
   // --- Broker Exchanges & FTS5 Search ---
 
   recordExchange(input: {
@@ -784,7 +786,8 @@ export class FindingsRepository extends FindingsRemediationRepository {
         ...finding,
         // A4: keep resolveProofChainShape single-hop proofs kind-less; legacy callers default to chain
         findingKind: finding.findingKind ?? (
-          ((ev?: { multiStepChain?: unknown; hopCount?: unknown }) => ev?.multiStepChain === false || (typeof ev?.hopCount === 'number' && ev.hopCount < 2))(
+          ((ev?: { multiStepChain?: unknown; hopCount?: unknown }) => ev?.multiStepChain === false
+            || (typeof ev?.hopCount === 'number' && ev.hopCount < 2))(
             (finding as { evidence?: { multiStepChain?: unknown; hopCount?: unknown } }).evidence,
           ) ? undefined : 'multi_step_chain'
         ),
@@ -1309,7 +1312,8 @@ export class FindingsRepository extends FindingsRemediationRepository {
       winner,
       sources,
       specId => {
-        if (!specCache.has(specId)) specCache.set(specId, this.session.db.select({ spec: tables.replaySpecs.spec, proofReceipt: tables.replaySpecs.proofReceipt })
+        if (!specCache.has(specId)) specCache.set(specId, this.session.db
+          .select({ spec: tables.replaySpecs.spec, proofReceipt: tables.replaySpecs.proofReceipt })
           .from(tables.replaySpecs).where(and(eq(tables.replaySpecs.runId, runId), eq(tables.replaySpecs.id, specId))).get())
         return specCache.get(specId)
       },

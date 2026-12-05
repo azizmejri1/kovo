@@ -5,8 +5,8 @@
  * run tenant isolation + append-only `tenant_audit_log`, and cascade-aware `deleteRun` + cleanup.
  *
  * `RunsRepository` is the most-derived class of a single-inheritance chain split by aggregate:
- * `runs-lifecycle.ts` -> `runs-events.ts` -> `runs-exchanges.ts` -> `runs-surface.ts` ->
- * `runs-artifacts.ts` -> this module. This module keeps the approval-lease projection
+ * `runs-lifecycle.ts` -> `runs-state.ts` -> `runs-events.ts` -> `runs-steps-audit.ts` -> `runs-exchanges.ts` ->
+ * `runs-surface.ts` -> `runs-approval-policy.ts` -> `runs-artifacts.ts` -> `runs-scope.ts` -> this module. This module keeps the approval-lease projection
  * (`approvedEndpointPatterns` is derived only here), `runDetail`, `writeReport`, `decideApproval`,
  * `command`, the claim-owner `claimAssignment`, and every upward (non-storage) import.
  *
@@ -54,7 +54,7 @@ import {
 import {
   NON_TERMINAL_ASSIGNMENT_STATUSES, terminalAssignmentOutcome, deriveDefaultEnvironmentMode,
 } from './runs-lifecycle.ts'
-import { RunsArtifactsRepository } from './runs-artifacts.ts'
+import { RunsScopeRepository } from './runs-scope.ts'
 
 export interface ApprovalAuditFields {
   originalJudgeDecision: ApprovalDecisionKind | null
@@ -65,7 +65,7 @@ export interface ApprovalAuditFields {
 
 export type ApprovalRequestWithAudit = ApprovalRequest & ApprovalAuditFields
 
-export class RunsRepository extends RunsArtifactsRepository {
+export class RunsRepository extends RunsScopeRepository {
   protected syncProjectedPatterns(runId: string, scopeRevision: number, now = Date.now()): ApprovedEndpointPattern[] {
     const liveLeases = this.session.db.select().from(tables.approvalLeases).where(and(
       eq(tables.approvalLeases.runId, runId),
