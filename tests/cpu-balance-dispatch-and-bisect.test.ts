@@ -236,6 +236,46 @@ describe('merge-batch bisect placement', () => {
     assert.equal(mb.pickBisectNodes([local, node('kovo-worker-1', { online: false })]), null)
   })
 
+  it('reports (never silently swallows) a pool config/probe failure before falling back to legacy hints', async () => {
+    const warnings: string[] = []
+    const warn = (m: string) => warnings.push(m)
+    const bad = await mb.defaultBisectHosts({
+      load: () => {
+        throw Object.assign(new Error('bad KOVO_COMPUTE_POOL spec'), { name: 'PoolConfigError' })
+      },
+      warn,
+    })
+    assert.equal(bad, null)
+    assert.equal(warnings.length, 1)
+    assert.match(
+      warnings[0],
+      /bisect placement failed \(PoolConfigError: bad KOVO_COMPUTE_POOL spec\)/,
+    )
+    const probeErr = await mb.defaultBisectHosts({
+      load: () => [local, node('kovo-worker-1')],
+      probe: async () => {
+        throw new Error('ssh exploded')
+      },
+      warn,
+    })
+    assert.equal(probeErr, null)
+    assert.equal(warnings.length, 2)
+    // no eligible remote is a normal outcome: null without a warning
+    const none = await mb.defaultBisectHosts({
+      load: () => [local],
+      probe: async ({ nodes }: { nodes: unknown[] }) => ({ nodes }),
+      warn,
+    })
+    assert.equal(none, null)
+    assert.equal(warnings.length, 2)
+    const ok = await mb.defaultBisectHosts({
+      load: () => [local, node('kovo-worker-1', { host: 'w1.internal' })],
+      probe: async ({ nodes }: { nodes: unknown[] }) => ({ nodes }),
+      warn,
+    })
+    assert.deepEqual(ok, ['w1.internal', 'local'])
+  })
+
   it('runMergeBatch hands the picked hosts to the two bisect halves', async () => {
     const root = tmp()
     const repo = join(root, 'repo')

@@ -143,15 +143,21 @@ export function pickBisectNodes(poolState, { jobKind = 'merge-gate' } = {}) {
   return remotes.length >= 2 ? remotes.slice(0, 2) : [remotes[0], 'local']
 }
 
-/** Default bisect placement: probe the pool once per bisect round; any probe/config error -> legacy hints. */
-async function defaultBisectHosts() {
+/**
+ * Default bisect placement: probe the pool once per bisect round. A probe/config error degrades to the
+ * legacy remote/local hints, but never silently: it is reported (distinct from "no eligible node").
+ */
+export async function defaultBisectHosts({ load = loadPoolConfig, probe = probePool, warn = (m) => process.stderr.write(m) } = {}) {
   try {
-    const nodes = loadPoolConfig()
-    const picked = pickBisectNodes(await probePool({ nodes }))
+    const nodes = load()
+    const picked = pickBisectNodes(await probe({ nodes }))
     if (!picked) return null
     const byName = new Map(nodes.map((n) => [n.name, n]))
     return picked.map((name) => (name === 'local' ? 'local' : byName.get(name)?.host ?? name))
-  } catch {
+  } catch (err) {
+    const kind = err?.name || 'Error'
+    const msg = String(err?.message ?? err).split('\n')[0].slice(0, 200)
+    warn(`merge-batch: bisect placement failed (${kind}: ${msg}); falling back to legacy remote/local hints\n`)
     return null
   }
 }
@@ -300,7 +306,7 @@ export async function runMergeBatch(rawOpts, deps = {}) {
   const gate = deps.gate || makeDefaultGate(opts)
   const remotePlacement = !process.env.KOVO_MERGE_BATCH_GATE_CMD && opts.remoteGate !== 'off'
   // Injected gates (tests) never probe the real pool unless a picker is injected too.
-  const bisectHosts = deps.pickBisectHosts || (deps.gate || !remotePlacement ? async () => null : defaultBisectHosts)
+  const bisectHosts = deps.pickBisectHosts || (deps.gate || !remotePlacement ? async () => null : () => defaultBisectHosts())
   const kernelReview = deps.kernelReview || defaultKernelReview
   const opusReview = deps.opusReview || defaultOpusReview
   const opusCleared = new Map() // branch sha -> 'PASS' | 'SKIP' | 'DEGRADED_ASYNC' (reviewed once; bisect/re-gates reuse it)
