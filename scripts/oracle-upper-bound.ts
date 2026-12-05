@@ -10,12 +10,15 @@
  *
  *   npx tsx scripts/oracle-upper-bound.ts --mode loopback [--pilot] [--case <id>] [--out <json>]
  *   npx tsx scripts/oracle-upper-bound.ts --farm-dir ~/warm-farm [--pilot] [--app <app>] [--case <id>] [--out <json>]
+ *     [--verifier stub|docker]
  *   npx tsx scripts/oracle-upper-bound.ts --target-url <origin> --personas <personas.json> --case <id>
  *
  * `--mode loopback` boots an in-process vulnerable + clean-twin notes server per case (127.0.0.1 only) so CI can
  * self-test the runner in seconds. Farm mode reads `state/<app>[-clean]/{farm.json,personas.json}`; missing or
  * unreachable targets are reported as `skipped` (never as kernel rejections). Scratch dirs live under
  * `resolveKovoTmpDir()` (`~/.cache/kovo/tmp`), never `/tmp`. The scorecard is secret-free structured JSON.
+ * `--verifier docker` runs sandbox trace modes (`B` / `D`, `ctx.prove.*`) on the real air-gapped Docker worker
+ * (run under `newgrp docker -c '<command>'`); the default `stub` backend reports them as `sandbox_backend_required`.
  * Exit codes: 0 every ran case matched `expectedConfirmed`, 1 mismatch / clean-twin FP / error, 2 usage error.
  */
 import { randomBytes, randomUUID } from 'node:crypto'
@@ -27,7 +30,12 @@ import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { resolveKovoTmpDir } from './lib/kovo-tmpdir.mjs'
-import type { SynthExecutionResult, SynthTargetPersona } from './lib/synth-llm/execution-harness.ts'
+import type {
+  SynthExecutionResult,
+  SynthPersonaSnapshot,
+  SynthTargetPersona,
+  SynthVerifierKind,
+} from './lib/synth-llm/execution-harness.ts'
 import { idealOraclePolicy } from './lib/synth-llm/policies.ts'
 import { createSynthLlmServer, type SynthLlmServer } from './lib/synth-llm/server.ts'
 import {
@@ -52,6 +60,8 @@ export interface UpperBoundPersona {
   readonly secret: string
   readonly tenantRef: string
   readonly privilege: string
+  /** Seeded canary markers (`personas.json` `canaryMarkers`): benign, non-credential strings. */
+  readonly canaryMarkers?: readonly string[]
   /** Persona extra headers from `personas.json` (`headers`): credential material, in-process only. */
   readonly extraHeaders?: Readonly<Record<string, string>>
 }
@@ -85,6 +95,8 @@ export interface UpperBoundCaseResult {
     reasonCode: string
     count: number
   }>
+  /** Persona rows as persisted in the run's `Store` (handle / authKind / tenantRef / privilege; secret-free). */
+  readonly personas: readonly SynthPersonaSnapshot[]
   readonly durationMs: number
 }
 
@@ -263,6 +275,9 @@ export function parseFarmPersonas(raw: unknown): UpperBoundPersona[] {
     if (!AUTH_KINDS.has(authKind) || typeof p.secret !== 'string' || !p.secret)
       throw new Error(`persona ${handle}: unsupported authKind or missing secret`)
     const extraHeaders = stringHeaders(p.headers)
+    const canaryMarkers = Array.isArray(p.canaryMarkers)
+      ? p.canaryMarkers.filter((m): m is string => typeof m === 'string' && m.length > 0)
+      : []
     return {
       handle,
       roleLabel: String(p.roleLabel ?? handle),
@@ -271,6 +286,7 @@ export function parseFarmPersonas(raw: unknown): UpperBoundPersona[] {
       secret: p.secret,
       tenantRef: String(p.tenantRef ?? ''),
       privilege: String(p.privilege ?? ''),
+      ...(canaryMarkers.length ? { canaryMarkers } : {}),
       ...(extraHeaders ? { extraHeaders } : {}),
     }
   })
@@ -397,6 +413,7 @@ function skipped(spec: UpperBoundCaseSpec, reason: string): UpperBoundCaseResult
     verifyConfirmations: 0,
     verifyRejections: 0,
     topRejectedAttempts: [],
+    personas: [],
     durationMs: 0,
   }
 }
@@ -404,7 +421,20 @@ function skipped(spec: UpperBoundCaseSpec, reason: string): UpperBoundCaseResult
 interface CaseRunContext {
   readonly server: SynthLlmServer
   readonly timeoutMs: number
+  readonly verifier: SynthVerifierKind
   seq: number
+}
+
+/**
+ * Personas exactly as the run seeds them: the case's credential-header projection when it applies, otherwise the
+ * persona with its extra headers. `tenantRef` / `privilege` always ride along (tenant-aware witness planning needs
+ * them persisted; stripping them collapses every victim / outsider pair into one empty tenant).
+ */
+export function upperBoundRunPersonas(
+  personas: readonly UpperBoundPersona[],
+  credentialHeader: string | undefined,
+): SynthTargetPersona[] {
+  return personas.map(p => projectPersonaCredential(p, credentialHeader))
 }
 
 /**
@@ -445,16 +475,7 @@ export async function runUpperBoundCase(
     manifest: { origins: [origin], chain: [...spec.turns(rt)], verdictTools: ['verify_finding'] },
     secrets: target.personas.flatMap(personaSecrets),
   })
-  // `setupApprovedRun` accepts bearer / header / cookie personas (+ `headerName`); the harness spreads each persona.
-  const personas = target.personas.map(persona => {
-    const {
-      tenantRef: _t,
-      privilege: _p,
-      extraHeaders: _h,
-      ...p
-    } = projectPersonaCredential(persona, spec.credentialHeader)
-    return p as unknown as SynthTargetPersona
-  })
+  const personas = upperBoundRunPersonas(target.personas, spec.credentialHeader)
   const started = Date.now()
   const run = await runSynthExecution({
     target: {
@@ -465,6 +486,7 @@ export async function runUpperBoundCase(
     server: ctx.server,
     sessionIds: [sid],
     timeoutMs: ctx.timeoutMs,
+    verifier: ctx.verifier,
   })
   const { confirmed, passed } = scoreUpperBoundRun(spec.expectedConfirmed, run)
   const top = topRejectedAttempts(run.topRejected)
@@ -480,6 +502,7 @@ export async function runUpperBoundCase(
     verifyConfirmations: run.verifyConfirmations,
     verifyRejections: run.verifyRejections,
     topRejectedAttempts: top,
+    personas: run.personas,
     durationMs: Date.now() - started,
   }
 }
@@ -507,6 +530,8 @@ export interface UpperBoundRunOptions extends FarmTargetOptions {
   readonly pilotOnly?: boolean
   readonly timeoutMs?: number
   readonly concurrency?: number
+  /** Worker backend (default `stub`); `docker` runs sandbox trace modes instead of skipping them. */
+  readonly verifier?: SynthVerifierKind
 }
 
 /** Run the selected cases (bounded concurrency; each case owns its data dir and, on loopback, its twin). */
@@ -519,9 +544,11 @@ export async function runUpperBound(opts: UpperBoundRunOptions): Promise<UpperBo
   })
   if (specs.length === 0) throw new UsageError('no upper-bound case matches the given filters')
   const server = await createSynthLlmServer()
+  const verifier = opts.verifier ?? 'stub'
   const ctx: CaseRunContext = {
     server,
     timeoutMs: opts.timeoutMs ?? (opts.targetMode === 'loopback' ? 20_000 : 180_000),
+    verifier,
     seq: 0,
   }
   const results = new Array<UpperBoundCaseResult>(specs.length)
@@ -529,7 +556,7 @@ export async function runUpperBound(opts: UpperBoundRunOptions): Promise<UpperBo
   const lane = async (): Promise<void> => {
     for (let i = next++; i < specs.length; i = next++) {
       const spec = specs[i]!
-      if (SANDBOX_TRACE_MODES.has(spec.mode)) {
+      if (verifier === 'stub' && SANDBOX_TRACE_MODES.has(spec.mode)) {
         results[i] = skipped(spec, 'sandbox_backend_required')
         continue
       }
@@ -598,11 +625,15 @@ export async function main(
         out: { type: 'string' },
         'timeout-ms': { type: 'string' },
         concurrency: { type: 'string' },
+        verifier: { type: 'string' },
       },
     })
     const mode = values.mode ?? 'farm'
     if (mode !== 'loopback' && mode !== 'farm')
       throw new UsageError(`--mode must be loopback|farm (got '${mode}')`)
+    const verifier = values.verifier ?? 'stub'
+    if (verifier !== 'stub' && verifier !== 'docker')
+      throw new UsageError(`--verifier must be stub|docker (got '${verifier}')`)
     const farmDir = values['farm-dir'] ? resolve(expandHome(values['farm-dir'])) : undefined
     const personasFile = values.personas ? resolve(expandHome(values.personas)) : undefined
     if (mode === 'farm' && !farmDir && !(values['target-url'] && personasFile))
@@ -611,7 +642,7 @@ export async function main(
       )
     if (mode === 'farm' && values['target-url'] && !values.case && !values.app)
       throw new UsageError('--target-url points at ONE app: pass --case <id> or --app <app>')
-    // Harness data dirs come from os.tmpdir(): pin it to the Kovo scratch dir (never the /tmp tmpfs).
+    // Harness data dirs use resolveKovoTmpDir(); also pin os.tmpdir() for any in-process scratch (never /tmp).
     const scratch = resolveKovoTmpDir(process.env)
     process.env.TMPDIR = scratch
     process.env.KOVO_TMPDIR = scratch
@@ -627,6 +658,7 @@ export async function main(
       ...(personasFile ? { personasFile } : {}),
       ...(timeoutMs ? { timeoutMs } : {}),
       ...(concurrency ? { concurrency } : {}),
+      verifier,
     })
     const doc = JSON.stringify(scorecard)
     if (values.out) writeFileSync(resolve(values.out), `${doc}\n`, { mode: 0o600 })

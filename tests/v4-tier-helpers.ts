@@ -11,7 +11,7 @@ import type { TestContext } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
-import type { ApprovedEndpointPattern, CapabilityTier, LabConfig, VerificationTier } from '../src/domain.ts'
+import type { ApprovedEndpointPattern, CapabilityTier, LabConfig, PersonaPrivilege, VerificationTier } from '../src/domain.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RawHttpResponse } from '../src/server/boundary/transport/broker.ts'
 import { createProjectPersona } from '../src/server/boundary/custody/vault.ts'
@@ -352,6 +352,11 @@ export async function setupApprovedRun(
       headerName?: string
       secret: string
       canaryMarkers?: string[]
+      /** Persisted on the persona row: tenant-aware witness planning keys victim/attacker tenancy off it. */
+      tenantRef?: string
+      privilege?: PersonaPrivilege
+      /** Credential headers sent alongside the primary credential (0600 `.headers` sidecar; in-process only). */
+      extraHeaders?: Record<string, string>
     }>
     sandboxWriteAllowlist?: ApprovedEndpointPattern[]
     labConfig?: V4LabConfig
@@ -382,19 +387,24 @@ export async function setupApprovedRun(
         originAllowlist: seeds,
         authKind: p.authKind,
         ...(p.headerName ? { headerName: p.headerName } : {}),
+        ...(p.tenantRef ? { tenantRef: p.tenantRef } : {}),
+        ...(p.privilege ? { privilege: p.privilege } : {}),
         secret: p.secret,
         canaryMarkers: p.canaryMarkers ?? [],
-      })
+      }, p.extraHeaders)
       personaIds.push(created.id)
       personaMap.set(p.handle, {
         id: created.id,
         handle: p.handle,
         roleLabel: p.roleLabel,
+        tenantRef: p.tenantRef ?? null,
+        privilege: p.privilege ?? null,
         originAllowlist: seeds,
         authKind: p.authKind,
         headerName: p.headerName ?? null,
         secret: p.secret,
         canaryMarkers: p.canaryMarkers ?? [],
+        ...(p.extraHeaders ? { extraHeaders: { ...p.extraHeaders } } : {}),
       })
     }
     const createdRun = storage.createRun({

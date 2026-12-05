@@ -6,27 +6,54 @@
  */
 import { randomUUID } from 'node:crypto'
 import { cpSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { type PersonaPrivilege, personaPrivileges } from '../../../src/domain.ts'
 import { getAppRuntime } from '../../../src/server/app-runtime.ts'
 import { Execution } from '../../../src/server/execution.ts'
+import { listProjectPersonas } from '../../../src/server/boundary/custody/vault.ts'
 import { projectReposDir } from '../../../src/server/remediation/github-connector.ts'
 import { saveModelProfile } from '../../../src/server/runtime/llm/model-settings.ts'
+import {
+  LinuxWorkerBackend,
+  type WorkerBackend,
+} from '../../../src/server/runtime/sandbox/worker-backend.ts'
 import { Store } from '../../../src/server/store.ts'
 import { readWorkerSession } from '../../../src/server/worker-session-reader.ts'
 import { applyEnv, SIM_GATE_NO_CHROMIUM } from '../../../tests/sim/cassette-replay-harness.ts'
 import { createStubWorkerBackend } from '../../../tests/sim/flight-sim.ts'
 import { setupApprovedRun, stopExecution } from '../../../tests/v4-tier-helpers.ts'
+import { inspectDockerWorkerImage, resolveWorkerImageRef } from '../../benchmark-backend.ts'
+import { resolveKovoTmpDir } from '../kovo-tmpdir.mjs'
 import { countLeadEvents, countVerificationLeads, type LeadEventCounts } from './invariants.ts'
 import type { SynthLlmServer } from './server.ts'
 
 export interface SynthTargetPersona {
   readonly handle: string
   readonly roleLabel: string
-  readonly authKind: 'bearer'
+  readonly authKind: 'bearer' | 'cookie' | 'header'
+  /** Credential header name for `header` personas (default `X-Api-Key` in the vault). */
+  readonly headerName?: string
   readonly secret: string
+  /** Tenant the persona belongs to: tenant-aware witness planning (victim vs attacker tenant) keys off it. */
+  readonly tenantRef?: string
+  /** `viewer | member | admin | owner`; empty = unset. Any other value fails fast (never silently dropped). */
+  readonly privilege?: string
+  readonly canaryMarkers?: readonly string[]
+  /** Credential headers sent alongside the primary credential (in-process only; 0600 vault sidecar). */
+  readonly extraHeaders?: Readonly<Record<string, string>>
 }
+
+/** Secret-free projection of a persona row as persisted in the run's `Store` (structured seam evidence). */
+export interface SynthPersonaSnapshot {
+  readonly handle: string
+  readonly authKind: string
+  readonly tenantRef: string | null
+  readonly privilege: string | null
+}
+
+/** Worker backend for the run: `stub` (hermetic default) or the real air-gapped Docker worker (`ctx.prove.*`). */
+export type SynthVerifierKind = 'stub' | 'docker'
 
 export interface SynthHermeticTarget {
   readonly seeds: readonly string[]
@@ -43,6 +70,8 @@ export interface SynthExecutionInput {
   readonly sessionIds: readonly string[]
   readonly timeoutMs?: number
   readonly budgetRequests?: number
+  /** Default `stub`; `docker` runs sandbox trace modes (scriptRunId / `ctx.prove.*`) on the real worker image. */
+  readonly verifier?: SynthVerifierKind
 }
 
 export interface SynthExecutionResult {
@@ -63,6 +92,8 @@ export interface SynthExecutionResult {
   readonly leadAdmissionEvaluated: number
   readonly leadRefutedCount: number
   readonly leadsAdmittedFromForbiddenCodes: number
+  /** Persona rows as persisted in the run's `Store` (handle / authKind / tenantRef / privilege only). */
+  readonly personas: readonly SynthPersonaSnapshot[]
 }
 
 const V9_WORKER_TITLE = 'Option 7 v9 Engine'
@@ -128,6 +159,64 @@ function transcriptTurns(storage: Store, runId: string): { turnsUsed: number; du
   }
 }
 
+const PRIVILEGES: ReadonlySet<string> = new Set(personaPrivileges)
+
+/** Map a target persona onto `setupApprovedRun`'s persona shape, keeping tenancy + extra-header fields intact. */
+export function toApprovedRunPersona(p: SynthTargetPersona) {
+  const privilege = p.privilege?.trim().toLowerCase() ?? ''
+  if (privilege && !PRIVILEGES.has(privilege))
+    throw new Error(
+      `persona ${p.handle}: unsupported privilege (want ${personaPrivileges.join('|')})`,
+    )
+  const extra = p.extraHeaders && Object.keys(p.extraHeaders).length ? p.extraHeaders : null
+  return {
+    handle: p.handle,
+    roleLabel: p.roleLabel,
+    authKind: p.authKind,
+    ...(p.headerName ? { headerName: p.headerName } : {}),
+    secret: p.secret,
+    ...(p.canaryMarkers?.length ? { canaryMarkers: [...p.canaryMarkers] } : {}),
+    ...(p.tenantRef?.trim() ? { tenantRef: p.tenantRef.trim() } : {}),
+    ...(privilege ? { privilege: privilege as PersonaPrivilege } : {}),
+    ...(extra ? { extraHeaders: { ...extra } } : {}),
+  }
+}
+
+/**
+ * Worker backend for one run. `docker` mirrors `kovo-bench --verifier docker`: the resolved worker image must be
+ * present (fail fast otherwise, never a silent stub fallback) and containers are tagged with the run's workspace.
+ */
+async function createRunBackend(
+  verifier: SynthVerifierKind,
+  storage: Store,
+): Promise<WorkerBackend> {
+  if (verifier === 'stub') return createStubWorkerBackend()
+  const imageRef = resolveWorkerImageRef()
+  const image = await inspectDockerWorkerImage(imageRef)
+  if (!image)
+    throw new Error(
+      `verifier docker: Docker or the ${imageRef} worker image is unavailable ` +
+        "(run under `newgrp docker -c '<command>'` with the worker image built)",
+    )
+  return new LinuxWorkerBackend({
+    image: imageRef,
+    imageId: image.imageId,
+    sourceHash: image.sourceHash,
+    workspace: { id: storage.workspace.id, directory: storage.directory },
+  })
+}
+
+function personaSnapshot(storage: Store, projectId: string): SynthPersonaSnapshot[] {
+  return listProjectPersonas(storage, projectId)
+    .map(p => ({
+      handle: p.handle,
+      authKind: p.authKind,
+      tenantRef: p.tenantRef ?? null,
+      privilege: p.privilege ?? null,
+    }))
+    .sort((a, b) => (a.handle < b.handle ? -1 : a.handle > b.handle ? 1 : 0))
+}
+
 /** Process-constant harness env (identical for every run), so concurrent runs may share one lease safely. */
 const HARNESS_ENV: Readonly<Record<string, string | undefined>> = {
   KOVO_ALLOW_LOCAL_LAB: '1',
@@ -161,11 +250,12 @@ function acquireHarnessEnv(): () => void {
  * seeds concurrently in isolated data dirs.
  */
 export async function runSynthExecution(input: SynthExecutionInput): Promise<SynthExecutionResult> {
-  const dataDir = mkdtempSync(join(tmpdir(), 'kovo-synth-llm-'))
+  const dataDir = mkdtempSync(join(resolveKovoTmpDir(process.env), 'kovo-synth-llm-'))
   const releaseEnv = acquireHarnessEnv()
   let storage: Store | null = null
   let runtime: ReturnType<typeof getAppRuntime> | null = null
   let execution: Execution | null = null
+  let backend: WorkerBackend | null = null
   try {
     storage = new Store(dataDir)
     runtime = getAppRuntime({ dataDir, store: storage })
@@ -197,7 +287,7 @@ export async function runSynthExecution(input: SynthExecutionInput): Promise<Syn
       tier: 3,
       budgetUsd: 5,
       budgetRequests: input.budgetRequests ?? 300,
-      personas: input.target.personas.map(p => ({ ...p })),
+      personas: input.target.personas.map(toApprovedRunPersona),
     })
     const wb = input.target.whitebox
     if (wb) {
@@ -214,9 +304,10 @@ export async function runSynthExecution(input: SynthExecutionInput): Promise<Syn
         source: 'openapi',
       })
     }
+    backend = await createRunBackend(input.verifier ?? 'stub', storage)
     const started = Date.now()
     execution = new Execution(storage, {
-      backend: createStubWorkerBackend(),
+      backend,
       deterministicSweep: false,
       runtime,
     })
@@ -236,9 +327,12 @@ export async function runSynthExecution(input: SynthExecutionInput): Promise<Syn
       durableTranscriptTurns: turns.durable,
       ...snapshot(storage, setup.runId),
       unverifiedLeadsCount: countVerificationLeads(storage, setup.runId),
+      personas: personaSnapshot(storage, setup.projectId),
     }
   } finally {
     if (execution) await stopExecution(execution as never).catch(() => undefined)
+    if (backend instanceof LinuxWorkerBackend)
+      await backend.reclaimInactive().catch(() => undefined)
     if (runtime) await runtime.dispose({ timeoutMs: 2_000 }).catch(() => undefined)
     if (storage) {
       try {
