@@ -307,7 +307,9 @@ function persistConfirmed(
   // `tenancy_secondary_fk` settles on the tenancy kernel's `secondary_fk_write` mode (reported as `tenancy_canary`):
   // the persisted finding keeps the requested secondary-FK oracle identity (own profile/title), never the relabel.
   const outcome: RoundOutcome =
-    requestedOracle === 'tenancy_secondary_fk' ? { ...confirmed, oracleId: requestedOracle } : confirmed
+    requestedOracle === 'tenancy_secondary_fk'
+      ? { ...confirmed, oracleId: requestedOracle }
+      : confirmed
   const secrets = [...(input.secrets ?? [])]
   const { origin, method, pathAndQuery } = replay.terminal
   // Multiplexed protocol opId (`#gql:` / `#next-action:` / `#jsonrpc:` / `#msg:`) of the witness-replayed terminal, so

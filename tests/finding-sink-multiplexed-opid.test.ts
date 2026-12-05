@@ -28,7 +28,13 @@ async function sinkHarness(t: TestContext) {
     labEnv[Symbol.dispose]()
   })
   const { run } = await setupApprovedRun(storage, { seeds: [ORIGIN] })
-  const assignment = storage.makeWorker(run, 'investigation', run.candidates[0]!, 'opid sink', 'test')
+  const assignment = storage.makeWorker(
+    run,
+    'investigation',
+    run.candidates[0]!,
+    'opid sink',
+    'test',
+  )
   const superseded: string[] = []
   const sink = createFindingSink({
     storage: {
