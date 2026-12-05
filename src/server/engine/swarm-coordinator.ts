@@ -17,11 +17,11 @@
  * durable transcript sink; `transcriptInvariantOk` reports `turnsUsed > 0 => durableTranscriptTurns > 0`.
  */
 import type { Option7TurnRecord } from './live-transcript-writer.ts'
-import type { AppKnowledgeIndex, AppKnowledgeKind } from './app-knowledge-index.ts'
+import type { AppKnowledgeIndex } from './app-knowledge-index.ts'
 import type { GridRoute } from './proxy-grid.ts'
 import { armedRunSeedSurface } from './seed-surface.ts'
 import {
-  resolveBranchMaxTurns,
+  BRANCH_ECONOMY_HARD_CEILINGS,
   RUN_WORKER_CONCURRENCY_HARD_CEILINGS,
   SWARM_ZERO_ACTION_STALL_CIRCUIT_WORKERS,
   V9_GLOBAL_TURN_BUDGET_DEFAULTS,
@@ -33,13 +33,16 @@ import {
   swarmClaimKey,
   swarmErrorText,
   swarmModuleIsDead,
-  whiteboxAuditBrief,
+  isHypothesisUnitModule,
+  isProtocolUnitModule,
   type SwarmBlackboardSnapshot,
   type SwarmConfirmedFinding,
+  type SwarmWorkUnit,
 } from './swarm-blackboard.ts'
 import {
   runSwarmWorkerLoop,
   swarmModuleSignals,
+  swarmProtocolClusters,
   type SwarmSpawnRequest,
   type SwarmSpawnResult,
   type SwarmToolExecutor,
@@ -88,7 +91,11 @@ export interface SwarmCoordinatorOptions {
   readonly hunterPoolMax?: number
   /** Shared physical LLM-turn budget across every worker (resolve from the run's V9 global turn budget). */
   readonly maxTotalTurns?: number
-  /** Per-worker turn ceiling (default: `resolveBranchMaxTurns()`). */
+  /**
+   * Explicit per-worker turn override (tests / operators), clamped to the runaway backstop. Default: none — workers end
+   * on `complete()`, `OPTION7_BRANCH_STALL_TURNS`, or the run's global USD / wall-clock / turn budget, with only the
+   * finite `SWARM_WORKER_RUNAWAY_TURN_BACKSTOP` behind them.
+   */
   readonly maxTurnsPerWorker?: number
   readonly scoutBrief?: string
   /** Optional shared environment header (allowed origins, personas, world state) in the KV prefix. */
@@ -120,6 +127,8 @@ const DEFAULT_SWARM_HUNTER_MIN_CONCURRENCY = 8
 const DEFAULT_SWARM_HUNTER_MAX_CONCURRENCY =
   RUN_WORKER_CONCURRENCY_HARD_CEILINGS.maxWorkerConcurrency
 const MAX_CATALOG_LINES = 160 // kovo-cap: render:route-catalog-prompt (tail counted, repo_search pages it)
+/** Finite single-conversation runaway backstop (480 = the branch economy hard ceiling), never a per-worker budget. */
+export const SWARM_WORKER_RUNAWAY_TURN_BACKSTOP = BRANCH_ECONOMY_HARD_CEILINGS.maxTurns
 
 interface PendingWorker {
   readonly spec: SwarmWorkerSpec
@@ -129,17 +138,10 @@ interface PendingWorker {
 
 const ZERO_COUNTS = { turnsUsed: 0, actionsExecuted: 0, confirmedFindings: 0, spawned: 0 } as const
 
-/** Knowledge kinds only a mounted source repo produces (AuthXRay / ORM obligations / code-graph handlers). */
-const SOURCE_KNOWLEDGE_KINDS = [
-  'static_route',
-  'guard_asymmetry',
-  'orm_obligation',
-  'route_handler',
-] as const satisfies readonly AppKnowledgeKind[]
-
-/** White-box run: the knowledge index carries source-derived entries (a repo is mounted and was analyzed). */
-function hasMountedSource(knowledge: AppKnowledgeIndex): boolean {
-  return SOURCE_KNOWLEDGE_KINDS.some(k => (knowledge.stats.byKind[k] ?? 0) > 0)
+const countBy = <T>(items: readonly T[], key: (item: T) => string): Record<string, number> => {
+  const out: Record<string, number> = {}
+  for (const item of items) out[key(item)] = (out[key(item)] ?? 0) + 1
+  return out
 }
 
 function renderRouteCatalog(routes: readonly GridRoute[]): string {
@@ -155,7 +157,7 @@ export class SwarmCoordinator {
   readonly blackboard: SwarmBlackboard
   private readonly abort = new AbortController()
   private readonly host: SwarmWorkerHost
-  private readonly units: SwarmWorkerFocus[]
+  private readonly units: SwarmWorkUnit[]
   private readonly pending: PendingWorker[] = []
   private readonly summaries: SwarmWorkerSummary[] = []
   private readonly sweptSiblings = new Set<string>()
@@ -197,11 +199,18 @@ export class SwarmCoordinator {
     )
     this.maxTotalTurns = Math.max(1, opts.maxTotalTurns ?? V9_GLOBAL_TURN_BUDGET_DEFAULTS.minTurns)
     // High-signal modules (white-box role-guard leads, Server Actions, tRPC / GraphQL mutations) rank into wave 0;
-    // a mounted repo prepends the source-first `wb-audit/*` units (never on a `--seed-surface-only` ablation run,
-    // which scopes the swarm to the seeded lead); observed all-404 modules rank last.
+    // Tier-0 `hyp/*` units come straight from the session's route-bound sink hypotheses and Tier-1 `proto/*` units
+    // from the protocol surface (never on a `--seed-surface-only` ablation run, which scopes the swarm to the seeded
+    // lead); observed all-404 modules rank last.
+    const seedOnly = armedRunSeedSurface(opts.runId)?.only === true
     this.units = planSwarmWorkUnits(opts.origins, opts.routes, swarmModuleSignals(opts.knowledge), {
-      whiteBox: hasMountedSource(opts.knowledge) && armedRunSeedSurface(opts.runId)?.only !== true,
       observations: this.blackboard.observationsFor(),
+      ...(seedOnly
+        ? {}
+        : {
+            hypotheses: opts.knowledge.surface.sinkHypotheses,
+            protocols: swarmProtocolClusters(opts.knowledge, opts.routes),
+          }),
     })
     // External run abort drains the queue (not just the signal) so `whenIdle()` resolves instead of hanging.
     if (opts.signal?.aborted) this.stop()
@@ -234,6 +243,17 @@ export class SwarmCoordinator {
       truncated: { ...briefing.truncated },
       charBudgetHit: briefing.charBudgetHit,
       graphqlMounts: [...this.opts.knowledge.surface.graphqlMounts],
+    })
+    const hypothesisUnits = this.units.filter(u => isHypothesisUnitModule(u.module))
+    this.event('swarm.hypothesis_units.scheduled', {
+      units: hypothesisUnits.length,
+      hypotheses: this.opts.knowledge.surface.sinkHypotheses.length,
+      byFamily: countBy(hypothesisUnits, u => u.module.split('/')[1] ?? ''),
+    })
+    const protocolUnits = this.units.filter(u => isProtocolUnitModule(u.module))
+    this.event('swarm.protocol_units.scheduled', {
+      units: protocolUnits.length,
+      byTransport: countBy(protocolUnits, u => u.module.split('/')[1] ?? ''),
     })
     if (this.abort.signal.aborted) return this.checkIdle()
     this.startMatrixSweep()
@@ -329,7 +349,10 @@ export class SwarmCoordinator {
     focus?: SwarmWorkerFocus,
   ): SwarmWorkerSpec {
     const workerId = `${role}-${++this.seq}`
-    const maxTurns = this.opts.maxTurnsPerWorker ?? resolveBranchMaxTurns()
+    const maxTurns = Math.min(
+      this.opts.maxTurnsPerWorker ?? SWARM_WORKER_RUNAWAY_TURN_BACKSTOP,
+      SWARM_WORKER_RUNAWAY_TURN_BACKSTOP,
+    )
     return { workerId, role, brief, maxTurns, ...(focus ? { focus } : {}) }
   }
 
@@ -396,9 +419,10 @@ export class SwarmCoordinator {
         continue
       }
       const brief =
-        whiteboxAuditBrief(unit.module) ??
+        unit.brief ??
         `Hunt and verify ${unit.module} on ${unit.origin}; spawn helpers for side leads.`
-      return { spec: this.spec('hunter', brief, unit), claimOnLaunch: true }
+      const focus: SwarmWorkerFocus = { origin: unit.origin, module: unit.module, claimKey: key }
+      return { spec: this.spec('hunter', brief, focus), claimOnLaunch: true }
     }
     return null
   }

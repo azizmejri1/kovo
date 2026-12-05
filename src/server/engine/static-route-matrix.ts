@@ -38,9 +38,12 @@ export interface StaticRouteMatrixOptions {
 }
 
 // Generous per-app ceilings (OOM / wall-clock bound, not a recall cap); hits surface as `telemetry.truncated`.
-const DEFAULT_MAX_FILES_PER_APP = 2_000, DEFAULT_MAX_BYTES_PER_APP = 15 * 1024 * 1024
+// The default file ceiling is the candidate-walk ceiling itself: a walk never yields more files than it stats.
+// kovo-cap: physical:STATIC_ROUTE_MATRIX_OOM_GUARD
+const MAX_WALK_ENTRIES = 50_000
+const DEFAULT_MAX_FILES_PER_APP = MAX_WALK_ENTRIES, DEFAULT_MAX_BYTES_PER_APP = 15 * 1024 * 1024
 const MAX_FILE_BYTES = 512 * 1024, MAX_WALK_DEPTH = 24, MAX_RELATED_FILES = 12
-const MAX_MOUNT_DEPTH = 4, MAX_RESOLVE_HOPS = 2, MAX_WALK_ENTRIES = 50_000
+const MAX_MOUNT_DEPTH = 4, MAX_RESOLVE_HOPS = 2
 
 const SKIP_DIRS: ReadonlySet<string> = new Set([
   'node_modules', '.git', 'dist', 'build', 'out', '.next', '.turbo', '.vercel', '.output', '.svelte-kit', '.nuxt', '.cache', 'coverage',

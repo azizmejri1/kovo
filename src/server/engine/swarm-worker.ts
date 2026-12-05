@@ -33,6 +33,7 @@ import {
   type Option7TurnEntry,
   type Option7TurnRecord,
 } from './live-transcript-writer.ts'
+import { buildUnitSinkDossier, type UnitSinkDossier } from './app-knowledge-unit-dossier.ts'
 import {
   graphqlOpTemplate,
   queryAppKnowledgeIndex,
@@ -40,12 +41,18 @@ import {
   type AppKnowledgeIndex,
   type AppKnowledgeKind,
 } from './app-knowledge-index.ts'
+import { isTrpcPath } from './matrix-sweep-protocol-slots.ts'
+import type { GridRoute } from './proxy-grid.ts'
 import {
-  isWhiteboxAuditModule,
+  isHypothesisUnitModule,
+  isProtocolUnitModule,
   routeModuleOf,
+  sinkHypothesisTransport,
   SWARM_UNIT_TIER,
   swarmErrorText,
   type SwarmModuleSignal,
+  type SwarmProtocolCluster,
+  type SwarmProtocolTransport,
   type SwarmWorkUnit,
   type SwarmBlackboard,
   type SwarmConfirmedFinding,
@@ -66,6 +73,7 @@ export interface SwarmWorkerSpec {
   readonly role: SwarmWorkerRole
   readonly brief: string
   readonly focus?: SwarmWorkerFocus
+  /** Finite runaway backstop only (`SWARM_WORKER_RUNAWAY_TURN_BACKSTOP`); never the governing termination signal. */
   readonly maxTurns: number
   readonly parentId?: string
 }
@@ -275,26 +283,47 @@ function renderSystemPrompt(host: SwarmWorkerHost): string {
     .join('\n')
 }
 
+export interface SwarmHunterPrompt {
+  readonly kickoff: ContextMessage
+  /** Sink dossier injected for the worker's unit (`null` when the worker has no focus). */
+  readonly dossier: UnitSinkDossier | null
+}
+
 /**
  * Immutable per-worker kickoff user message (messages[1] — built once per worker, never mutated across turns). The
  * run-wide Turn-1 Action/World Briefing leads it, so the byte-identical shared prefix extends through the briefing for
- * EVERY worker before the per-worker header diverges (provider prefix-cache friendly).
+ * EVERY worker before the per-worker header diverges (provider prefix-cache friendly). A focused worker then gets its
+ * unit's full sink dossier (`buildUnitSinkDossier`): every route-bound hypothesis bound to its `hyp/*` group,
+ * `proto/*` transport, or route module.
  */
-function renderWorkerKickoff(spec: SwarmWorkerSpec, knowledge: AppKnowledgeIndex): ContextMessage {
+export function buildSwarmHunterPrompt(
+  spec: SwarmWorkerSpec,
+  knowledge: AppKnowledgeIndex,
+): SwarmHunterPrompt {
   const focus = spec.focus ? `Focus: ${spec.focus.module} on ${spec.focus.origin}.` : ''
-  const audit = spec.focus !== undefined && isWhiteboxAuditModule(spec.focus.module)
-  const leads = spec.focus && !audit ? renderModuleFocusLeads(knowledge, spec.focus) : ''
-  const rule = audit
-    ? WHITEBOX_AUDIT_KICKOFF_RULE
-    : spec.focus
-      ? FOCUS_VERIFY_BEFORE_COMPLETE_RULE
+  const hypothesisUnit = spec.focus !== undefined && isHypothesisUnitModule(spec.focus.module)
+  const protocolUnit = spec.focus !== undefined && isProtocolUnitModule(spec.focus.module)
+  const leads =
+    spec.focus && !hypothesisUnit && !protocolUnit
+      ? renderModuleFocusLeads(knowledge, spec.focus)
       : ''
+  const dossier = spec.focus ? buildUnitSinkDossier(knowledge, spec.focus) : null
+  const rule = hypothesisUnit
+    ? HYPOTHESIS_UNIT_KICKOFF_RULE
+    : protocolUnit
+      ? PROTOCOL_UNIT_KICKOFF_RULE
+      : spec.focus
+        ? FOCUS_VERIFY_BEFORE_COMPLETE_RULE
+        : ''
   const header = `--- Worker ${spec.workerId} (${spec.role}) ---`
   return {
-    role: 'user',
-    content: [knowledge.turnOneBriefing, header, focus, leads, rule, spec.brief]
-      .filter(Boolean)
-      .join('\n'),
+    kickoff: {
+      role: 'user',
+      content: [knowledge.turnOneBriefing, header, focus, leads, dossier?.text, rule, spec.brief]
+        .filter(Boolean)
+        .join('\n'),
+    },
+    dossier,
   }
 }
 
@@ -306,14 +335,21 @@ const FOCUS_VERIFY_BEFORE_COMPLETE_RULE =
   'record victim setup + attacker probe + readback in ONE run_sandbox_script and pass its scriptRunId. Call ' +
   'complete() only after every such observation has a verify_finding verdict.'
 
-/** `wb-audit/*` source-first auditors: read the handlers, prove the missing check live, verify before complete. */
-const WHITEBOX_AUDIT_KICKOFF_RULE =
-  'Source-first audit unit (white-box): start in the mounted repo, not from URL prefixes. In your first 3-5 turns use ' +
-  'repo_bash / repo_search / grep_source / read_source to locate the handlers and queries for the bug class below and ' +
-  'read their authorization and scoping checks. For each missing check, build a 3-request run_sandbox_script proof ' +
-  '(victim setup, attacker probe, readback) against the live origin. The moment you observe ANY live anomaly, call ' +
-  'verify_finding IMMEDIATELY with its scriptRunId (or the exact exchangeIds); on reject, follow its nextHint and ' +
-  'retry. NEVER call complete() after observing a live anomaly without a verify_finding attempt.'
+/** Tier-0 `hyp/*` units: confirm each dossier hypothesis in source, prove it live, verify before complete. */
+const HYPOTHESIS_UNIT_KICKOFF_RULE =
+  'Sink-hypothesis unit (white-box): the dossier above lists route-bound hypotheses the host compiled from source. For ' +
+  'each one, read its entrypoint and sink with read_source / grep_source to confirm the missing check, then build a ' +
+  '3-request run_sandbox_script proof (victim setup, attacker probe, readback) against the live origin. The moment you ' +
+  'observe ANY live anomaly, call verify_finding IMMEDIATELY with its scriptRunId (or the exact exchangeIds); on ' +
+  'reject, follow its nextHint and retry. NEVER call complete() after observing a live anomaly without a ' +
+  'verify_finding attempt.'
+
+/** Tier-1 `proto/*` units: enumerate the transport's operations through the REPL catalog and exercise each mutation. */
+const PROTOCOL_UNIT_KICKOFF_RULE =
+  'Protocol cluster unit: list this transport with ctx.actions() in run_sandbox_script, then call its mutations ' +
+  '(ctx.nextAction / ctx.trpc / ctx.gql / ctx.http) as each persona, swapping object ids from ctx.ids(). Whenever you ' +
+  'observe a cross-tenant read/write, a missing role check, or a mass-assigned field, call verify_finding IMMEDIATELY ' +
+  'with the scriptRunId. Call complete() only after every such observation has a verify_finding verdict.'
 
 interface LoopState {
   spawned: number
@@ -441,7 +477,17 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
   const { spec, host } = opts
   const memo = new WorkingSetMemo(opts.memo)
   const system = renderSystemPrompt(host)
-  const kickoff = renderWorkerKickoff(spec, host.knowledge)
+  const { kickoff, dossier } = buildSwarmHunterPrompt(spec, host.knowledge)
+  if (dossier && dossier.listed > 0) {
+    host.onSeamEvent?.('swarm.hunter.dossier_ops_injected', {
+      workerId: spec.workerId,
+      module: spec.focus?.module ?? null,
+      hypotheses: dossier.listed,
+      total: dossier.total,
+      truncated: dossier.truncated,
+      chars: dossier.text.length,
+    })
+  }
   const stallLimit = Math.max(1, opts.stallTurns ?? OPTION7_BRANCH_STALL_TURNS)
   const state: LoopState = { spawned: 0, confirmed: 0, completed: false }
   let turnsUsed = 0,
@@ -569,6 +615,15 @@ export function swarmModuleSignals(index: AppKnowledgeIndex): SwarmModuleSignal[
   }
   for (const a of index.surface.serverActions) {
     if (!a.page) continue
+    if (a.sourceOnly) {
+      out.push({
+        origin: a.origin,
+        pathTemplate: `${a.page}#next-action:${a.exportName ?? ''}`,
+        tier: proto,
+        label: `server action ${a.exportName ?? '?'} on POST ${a.page} (source only: harvest its Next-Action id)`,
+      })
+      continue
+    }
     out.push({
       origin: a.origin,
       pathTemplate: `${a.page}#next-action:${a.actionId}`,
@@ -594,6 +649,56 @@ export function swarmModuleSignals(index: AppKnowledgeIndex): SwarmModuleSignal[
     })
   }
   return out
+}
+
+/** Mutating REST methods counted into the Tier-1 `proto/rest` cluster. */
+const REST_MUTATING_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+
+/**
+ * Host-known protocol clusters (Tier-1 `proto/*` units), counts only: Server Actions (live + source-only), tRPC
+ * procedures, GraphQL operations (on the first origin that carries a GraphQL mount), and mutating REST routes when
+ * white-box REST sink hypotheses exist.
+ */
+export function swarmProtocolClusters(
+  index: AppKnowledgeIndex,
+  routes: readonly GridRoute[],
+): SwarmProtocolCluster[] {
+  const cells = new Map<
+    string,
+    { origin: string; transport: SwarmProtocolTransport; ops: number; muts: number }
+  >()
+  const add = (origin: string, transport: SwarmProtocolTransport, mutation: boolean): void => {
+    if (!origin) return
+    const key = `${origin}|${transport}`
+    const c = cells.get(key) ?? { origin, transport, ops: 0, muts: 0 }
+    c.ops += 1
+    if (mutation) c.muts += 1
+    cells.set(key, c)
+  }
+  for (const a of index.surface.serverActions) add(a.origin, 'next-action', true)
+  for (const t of index.surface.trpcProcedures) add(t.origin, 'trpc', t.kind === 'mutation')
+  const gqlMounts = new Set(index.surface.graphqlMounts)
+  const gqlOrigin = routes.find(r =>
+    gqlMounts.has((r.pathTemplate.split('?')[0] ?? '').trim()),
+  )?.origin
+  for (const op of index.surface.graphqlOperations)
+    add(gqlOrigin ?? '', 'graphql', op.type === 'Mutation')
+  // REST is already partitioned into route-module units: a `proto/rest` cluster only hunts white-box REST sinks.
+  const restSinks = index.surface.sinkHypotheses.some(h => sinkHypothesisTransport(h) === 'rest')
+  for (const r of restSinks ? routes : []) {
+    const path = r.pathTemplate
+    const protocol =
+      path.includes('#') || isTrpcPath(path) || gqlMounts.has(path.split('?')[0] ?? '')
+    if (r.isAuthInfra || protocol) continue
+    const mutation = r.isMutation === true || REST_MUTATING_METHODS.has(r.method.toUpperCase())
+    if (mutation) add(r.origin, 'rest', true)
+  }
+  return [...cells.values()].map(c => ({
+    origin: c.origin,
+    transport: c.transport,
+    operations: c.ops,
+    mutations: c.muts,
+  }))
 }
 
 /** True when `signalModule` binds to `focusModule` (same module or one is a family/ancestor of the other). */

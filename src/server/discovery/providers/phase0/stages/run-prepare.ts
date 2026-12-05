@@ -239,7 +239,9 @@ export async function phase0PrepareRunTelemetry(run: Phase0RunCtx): Promise<void
         params.reposDir,
         undefined,
         {
-          maxFiles: 10_000,
+          // Equals the snapshot builder's own hard clamp (`static-workspace-snapshot.ts`); byte caps bound the cache.
+          // kovo-cap: physical:STATIC_SNAPSHOT_MAX_FILES_CLAMP
+          maxFiles: 20_000,
           workerTimeoutMs: MULTI_REPO_GRAPH_WORKER_TIMEOUT_MS,
           signal,
         },

@@ -529,6 +529,8 @@ function trpcProcMatches(pProc: string, probeProc: string, hintRes?: string): bo
   return strip(p.l) === strip(q.l)
 }
 
+/** Every match binds the full operation identity per transport (REST path template, multiplexed / RPC opId), so
+ * `matchHostRolePremise` may re-key a hit onto the probe; a bare-path premise never covers a multiplexed endpoint. */
 function premiseMatchesProbe(p: IntraTenantRolePremise, probeReq: DecodedRequest): boolean {
   if (p.operationKey === probeReq.operationKey) return true
   const raw = p.operationKey.trim()
@@ -558,6 +560,12 @@ function premiseMatchesProbe(p: IntraTenantRolePremise, probeReq: DecodedRequest
     if (pMethod && pMethod !== 'ANY' && pMethod !== probeReq.key.method) return false
     return trpcProcMatches(pProc, probeProc, p.kind === 'whitebox_guard' ? p.symbol : undefined)
   }
+  if (probeReq.transport === 'jsonrpc' || probeReq.transport === 'ws') { // multiplexed: only `METHOD /path#<opId>` binds, never a bare path
+    const m = /^(GET|POST|WS|ANY)\s+(\/[^#\s]*)#(.+)$/i.exec(raw), pm = m?.[1]!.toUpperCase()
+    const methodOk = pm === 'ANY' || pm === probeReq.key.method || (pm === 'WS' && probeReq.transport === 'ws')
+    return m !== null && methodOk && normalizeTemplatePath(m[2]!) === probeReq.key.pathTemplate && m[3]!.trim() === probeReq.opId
+  }
+  if (probeReq.transport !== 'rest') return false
   const m = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|ANY)\s+(\/[^\s#?]*)$/i.exec(raw)
   if (!m) return false
   const pMethod = m[1]!.toUpperCase()

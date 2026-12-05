@@ -1,6 +1,6 @@
 /**
- * Policy-model extractor safety ceilings (`run-safety-budgets.ts`) and the unconditional policy-lead
- * promotion in the $0-LLM white-box pipeline (sibling RBAC dossiers with the role premise).
+ * Policy-model extractor safety ceilings (`run-safety-budgets.ts`) and the sibling RBAC leads the run session's
+ * static surface (`session-static-surface.ts`) feeds both turn sources (role premise, clean twin, determinism).
  *
  * Hermetic: synthetic single-app repo (vulnerable / clean twin), Trivy off.
  */
@@ -14,10 +14,6 @@ import {
   DATA_ACCESS_OBLIGATION_SCAN_DEFAULTS, POLICY_MODEL_SCAN_DEFAULTS, POLICY_MODEL_SCAN_ENV_KEYS, POLICY_MODEL_SCAN_HARD_CEILINGS,
   resolvePolicyModelScanBudget,
 } from '../src/server/run-safety-budgets.ts'
-import type { CodeGuidedHypothesis } from '../src/server/engine/whitebox-dossiers.ts'
-import { runWhiteBoxPipeline, type WhiteBoxStaticMatrixStats } from '../src/server/engine/whitebox-pipeline.ts'
-
-const ORIGIN = 'http://127.0.0.1:4300'
 
 // ---- budgets -------------------------------------------------------------------------------------------------
 
@@ -100,61 +96,30 @@ function buildRepo(twin: 'vulnerable' | 'clean', controllers = 1): string {
   return root
 }
 
-async function runPipeline(
-  root: string, env: NodeJS.ProcessEnv = {},
-): Promise<{ hypotheses: readonly CodeGuidedHypothesis[]; matrix: WhiteBoxStaticMatrixStats }> {
-  let matrix: WhiteBoxStaticMatrixStats | undefined
-  const res = await runWhiteBoxPipeline({
-    repoDir: root, allowedOrigins: [ORIGIN], allowedPersonas: ['org_a_owner', 'org_a_member'], trivy: 'off', env,
-    onMatrixStats: m => { matrix = m },
-  })
-  assert.ok(matrix, 'matrix stats emitted')
-  return { hypotheses: res.hypotheses, matrix }
-}
+const rbacLeadShape = (root: string) =>
+  extractPolicyModel({ repoRoot: root, env: {} }).missingGuardLeads
+    .map(l => ({ routeHint: l.routeHint, file: l.file, line: l.line, requiredRoles: [...l.requiredRoles], premise: l.rolePremise?.kind }))
+    .sort((a, b) => `${a.routeHint}`.localeCompare(`${b.routeHint}`))
 
-const rbacOf = (hs: readonly CodeGuidedHypothesis[]) => hs.filter(h => h.anomalyKind === 'intra_tenant_rbac_bfla')
-const dossierShape = (h: CodeGuidedHypothesis) => ({
-  method: h.method, pathTemplate: h.pathTemplate, file: h.file, line: h.line, authCheck: h.authCheck, authState: h.authState,
-  evidenceSource: h.evidenceSource, origin: h.origin, rolePremise: h.rolePremise,
-})
-
-test('pipeline promotes intra_tenant_rbac_bfla dossiers with the role premise', async () => {
+test('policy model yields the sibling RBAC lead with its role premise; clean twin yields none', () => {
   const vuln = buildRepo('vulnerable'), clean = buildRepo('clean')
   try {
-    const { hypotheses, matrix } = await runPipeline(vuln)
-    assert.equal(matrix.mode, 'hunters_stream')
-    const rbac = rbacOf(hypotheses)
-    assert.equal(rbac.length, 1, `one sibling RBAC dossier (got ${JSON.stringify(rbac.map(h => h.pathTemplate))})`)
-    const h = rbac[0]!
-    assert.equal(h.method, 'DELETE')
-    assert.equal(h.pathTemplate, '/projects/:id/keys')
-    assert.equal(h.origin, ORIGIN)
-    assert.equal(h.authState, 'user')
-    assert.equal(h.rolePremise?.kind, 'sibling_handler_premise')
-    assert.deepEqual([...(h.rolePremise?.requiredRoles ?? [])], ['owner', 'admin'])
-    assert.equal(matrix.policyLeads, 1)
-    assert.equal(matrix.policyModelTruncated, false)
-    assert.ok((matrix.deterministicAppended ?? 0) >= 1, 'policy dossiers count toward the deterministic append telemetry')
-
-    const cleanRun = await runPipeline(clean)
-    assert.equal(rbacOf(cleanRun.hypotheses).length, 0, 'clean twin: zero policy leads')
-    assert.equal(cleanRun.matrix.policyLeads, 0)
+    const leads = rbacLeadShape(vuln)
+    assert.equal(leads.length, 1, `one sibling RBAC lead (got ${JSON.stringify(leads.map(l => l.routeHint))})`)
+    assert.equal(leads[0]!.premise, 'sibling_handler_premise')
+    assert.deepEqual(leads[0]!.requiredRoles, ['owner', 'admin'])
+    assert.equal(rbacLeadShape(clean).length, 0, 'clean twin: zero policy leads')
   } finally {
     rmSync(vuln, { recursive: true, force: true }); rmSync(clean, { recursive: true, force: true })
   }
 })
 
-test('multi-controller pipeline promotes one policy dossier per controller, deterministically across runs', async () => {
+test('multi-controller policy model yields one lead per controller, deterministically across runs', () => {
   const root = buildRepo('vulnerable', 3)
   try {
-    const first = await runPipeline(root)
-    const second = await runPipeline(root)
-    assert.equal(first.matrix.mode, 'hunters_stream')
-    assert.equal(first.matrix.policyLeads, 3, 'policy promotion runs exactly once per controller (no double extraction)')
-    const shape = (hs: readonly CodeGuidedHypothesis[]) => rbacOf(hs).map(dossierShape).sort((a, b) => `${a.pathTemplate}`.localeCompare(`${b.pathTemplate}`))
-    const c = shape(first.hypotheses), s = shape(second.hypotheses)
-    assert.equal(c.length, 3, 'one dossier per controller')
-    assert.deepEqual(c, s)
-    assert.ok(c.every(h => h.rolePremise !== undefined))
+    const first = rbacLeadShape(root), second = rbacLeadShape(root)
+    assert.equal(first.length, 3, 'one lead per controller (no double extraction)')
+    assert.deepEqual(first, second)
+    assert.ok(first.every(l => l.premise !== undefined))
   } finally { rmSync(root, { recursive: true, force: true }) }
 })

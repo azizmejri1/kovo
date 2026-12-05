@@ -9,13 +9,11 @@
 import { createHash } from 'node:crypto'
 import type { HostFactLog } from '../host-fact-log.ts'
 import { createHostFactLog } from '../verify/compiler/trace-to-kernel.ts'
-import { extractRouteGuardIR, type RouteGuardIRRecord } from '../discovery/route-ir/index.ts'
 import {
-  resolveBranchEconomyBudgets,
   resolveV9GlobalTurnBudget,
   RUN_WORKER_CONCURRENCY_HARD_CEILINGS,
 } from '../run-safety-budgets.ts'
-import { buildAppKnowledgeIndex } from './app-knowledge-index.ts'
+import { buildAppKnowledgeIndex, type AppKnowledgeStaticSurface } from './app-knowledge-index.ts'
 import { analyzeRepoAuthXRay, renderAuthXRayBrief } from './auth-xray.ts'
 import {
   buildBrowserDiscoverySessionOptions,
@@ -49,7 +47,7 @@ import type { ProviderCircuitBreakerRouter } from './provider-circuit-breaker.ts
 import { ProxyGrid, type GridRoute, type PrincipalScopePolicy } from './proxy-grid.ts'
 import { ResourceIsolationLedger } from './resource-isolation.ts'
 import { runProviderCircuit } from './run-provider-circuit.ts'
-import { routeModuleOf, SwarmBlackboard } from './swarm-blackboard.ts'
+import { routeModuleOf, SwarmBlackboard, type SwarmObservation } from './swarm-blackboard.ts'
 import {
   runSwarm,
   type SwarmMatrixSweepFiber,
@@ -160,6 +158,31 @@ function normalizeApprovedOrigins(deps: Option7EngineDeps): readonly string[] {
   return [...out]
 }
 
+/**
+ * C21 W1-B: the run session's ONE `SessionStaticSurface`, attached by the live seam (`buildV9LiveSeam`) to the run's own
+ * `HostFactLog` (the per-run object that already flows seam -> engine deps), so the knowledge index, the Tier-0 `hyp/*`
+ * units and the REPL catalog read the session's route IR + sink hypotheses instead of re-walking the repo. Weakly held:
+ * the surface lives exactly as long as the run's fact log (no run-keyed module state, no disposer).
+ */
+const sessionStaticSurfaces = new WeakMap<HostFactLog, AppKnowledgeStaticSurface>()
+
+/** Attach a run session's static surface to the run's fact log (the engine of that run reads it at index build). */
+export function attachSessionStaticSurface(factLog: HostFactLog, surface: AppKnowledgeStaticSurface): void {
+  sessionStaticSurfaces.set(factLog, surface)
+}
+
+/** Host-attested REPL observations: the broker exchanges a `run_sandbox_script` run recorded (never model claims). */
+function replObservations(factLog: HostFactLog, exchangeIds: readonly string[]): SwarmObservation[] {
+  return factLog.orderedExchanges(exchangeIds).map(ex => ({
+    source: 'repl' as const,
+    origin: ex.origin.toLowerCase(),
+    method: ex.method.toUpperCase(),
+    pathTemplate: ex.pathAndQuery.split('?')[0] || '/',
+    ...(typeof ex.status === 'number' ? { status: ex.status } : {}),
+    ...(ex.op ? { note: ex.op } : {}),
+  }))
+}
+
 /** Run the C17 Swarm + Parallel Lane 0 Matrix Sweep + Unified `verify_finding` engine. */
 export const runOption7V9Engine = (deps: Option7EngineDeps): Promise<Option7RunResult> =>
   new SwarmEngineSession(deps).run()
@@ -251,7 +274,9 @@ class SwarmEngineSession implements Option7ToolContext {
       this.liveRoutes = [...this.deps.routes, ...browserRoutes]
       this.confirmedEndpoints.setKnownRoutes(this.liveRoutes)
 
-      // C17-E9: build read-only AppKnowledgeIndex (never pushes unverified static tickets onto a queue).
+      // C17-E9: build read-only AppKnowledgeIndex (never pushes unverified static tickets onto a queue) over the run
+      // session's static surface (route IR, sink hypotheses, every static `'use server'` export): no repo re-walk.
+      const staticSurface = sessionStaticSurfaces.get(this.factLog) ?? null
       const knowledge = buildAppKnowledgeIndex({
         routes: this.liveRoutes,
         authXRay: this.authXRayState.report,
@@ -260,7 +285,7 @@ class SwarmEngineSession implements Option7ToolContext {
         ...(this.deps.sdlOperations ? { sdlOperations: this.deps.sdlOperations } : {}),
         ...(this.deps.runtimeServerActions ? { serverActions: this.deps.runtimeServerActions } : {}),
         // Static App Router route handlers + page-bound `'use server'` actions (paired with live ids by export name).
-        staticRoutes: this.runStaticRouteIR(),
+        staticSurface,
         // Turn-1 parity with `--no-llm`: the sweep's tenant-header planner merges ledger-observed names, and the kernel
         // binds the session's full host role premises (not only the missing-guard leads).
         ...(this.deps.personaLedger
@@ -272,6 +297,10 @@ class SwarmEngineSession implements Option7ToolContext {
         entries: knowledge.entries.length,
         byKind: knowledge.stats.byKind,
         origins: knowledge.stats.origins,
+        staticActionsCount: knowledge.stats.staticActionsCount,
+        sessionStaticSurface: staticSurface !== null,
+        briefingChars: knowledge.briefingStats.chars,
+        mapChars: knowledge.architectureMap.length,
       })
 
       const blackboard = new SwarmBlackboard()
@@ -371,6 +400,19 @@ class SwarmEngineSession implements Option7ToolContext {
           action as InvestigatorAction,
         )
         const parsed = parseToolSummary(result)
+        // Live REPL discoveries enrich the shared blackboard for peer hunters (host-recorded exchanges only).
+        if (action.tool === 'run_sandbox_script' && typeof parsed?.scriptRunId === 'string') {
+          const ids = this.scriptRunExchanges.get(parsed.scriptRunId) ?? []
+          const observations = ids.length > 0 ? replObservations(this.factLog, ids) : []
+          if (observations.length > 0) {
+            this.deps.onEvent?.('swarm.repl.blackboard_observations', `REPL script shared ${observations.length} observation(s)`, {
+              workerId, observations: observations.length,
+              total: blackboard.observationCount('repl') + observations.length,
+            })
+            return { result, observations }
+          }
+          return { result }
+        }
         if (action.tool === 'verify_finding' && parsed?.verified === true && typeof parsed.findingId === 'string') {
           return {
             result,
@@ -428,7 +470,8 @@ class SwarmEngineSession implements Option7ToolContext {
         hunterPoolMin: poolMin,
         hunterPoolMax: poolMax,
         maxTotalTurns,
-        maxTurnsPerWorker: this.deps.maxTurnsPerBranch ?? resolveBranchEconomyBudgets().maxTurns,
+        // No per-worker turn cliff: complete() / stall / the global budget govern (explicit overrides only).
+        ...(this.deps.maxTurnsPerBranch !== undefined ? { maxTurnsPerWorker: this.deps.maxTurnsPerBranch } : {}),
         environmentContext: envContext,
         ...(this.deps.signal ? { signal: this.deps.signal } : {}),
         onEvent: (kind, detail) =>
@@ -535,33 +578,6 @@ class SwarmEngineSession implements Option7ToolContext {
       return { report, brief: renderAuthXRayBrief(report) }
     } catch (err) {
       return { report: null, brief: '', error: err instanceof Error ? err.message : String(err) }
-    }
-  }
-
-  /** Bounded, syntax-only route IR over the attached repo (static handlers + `'use server'` actions with `file:line`). */
-  private runStaticRouteIR(): readonly RouteGuardIRRecord[] {
-    const repoDir = (typeof this.deps.repoDir === 'string' ? this.deps.repoDir.trim() : '') || this.authXRayState.report?.repoDir
-    if (!repoDir) return []
-    const startedAt = this.now()
-    try {
-      const ir = extractRouteGuardIR({ root: repoDir, ...(this.deps.signal ? { signal: this.deps.signal } : {}) })
-      this.deps.onEvent?.('swarm.knowledge_index.static_routes', `Route IR indexed ${ir.records.length} static operation(s)`, {
-        records: ir.records.length,
-        http: ir.records.filter(r => r.protocol === 'http').length,
-        serverActions: ir.records.filter(r => r.protocol === 'server_action').length,
-        filesScanned: ir.filesScanned,
-        unboundServerActions: ir.diagnostics.unboundServerActions,
-        parseFailures: ir.diagnostics.parseFailures,
-        truncated: ir.truncated,
-        durationMs: this.now() - startedAt,
-      })
-      return ir.records
-    } catch (err) {
-      this.deps.onEvent?.('swarm.knowledge_index.static_routes_failed', 'Route IR extraction failed; static routes not indexed', {
-        error: (err instanceof Error ? err.name : 'Error'),
-        durationMs: this.now() - startedAt,
-      })
-      return []
     }
   }
 

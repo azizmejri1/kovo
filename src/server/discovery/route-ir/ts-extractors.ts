@@ -29,7 +29,11 @@ export type TrpcEntry =
   | { readonly kind: 'ref'; readonly key: string; readonly ident: string; readonly line: number }
   | { readonly kind: 'nested'; readonly key: string; readonly entries: readonly TrpcEntry[]; readonly line: number }
 export interface TrpcRouterFact { readonly name: string; readonly entries: readonly TrpcEntry[]; readonly merges: readonly string[]; readonly line: number }
-export interface ActionFact { readonly name: string; readonly line: number; readonly slots: readonly RouteIRParamSlot[] }
+export interface ActionFact {
+  readonly name: string; readonly line: number; readonly slots: readonly RouteIRParamSlot[]
+  /** Wrapper / builder guard chain as written (`authActionClient`, `.use(mw)` args, `withAuth(...)` wrappers). */
+  readonly guardChain?: readonly string[]
+}
 export interface FileFacts {
   readonly file: string
   readonly local: LocalRecord[]
@@ -535,6 +539,18 @@ class FileWalker {
   }
 }
 
+/** Root client + `.use(mw)` args of a builder chain (`authActionClient.use(m).schema(s)` -> `authActionClient`, `m`). */
+function builderChainGuards(e: ts.Expression | undefined, sf: ts.SourceFile): string[] {
+  const out: string[] = []
+  let cur: ts.Expression | undefined = e
+  while (cur && ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
+    if (cur.expression.name.text === 'use') for (const a of cur.arguments) out.unshift(a.getText(sf).slice(0, LABEL_MAX_CHARS))
+    cur = cur.expression.expression
+  }
+  if (cur && ts.isIdentifier(cur)) out.unshift(cur.text)
+  return out
+}
+
 function hasDirective(stmts: ts.NodeArray<ts.Statement>, directive: string): boolean {
   for (const st of stmts) {
     if (!ts.isExpressionStatement(st) || !ts.isStringLiteral(st.expression)) return false
@@ -580,7 +596,13 @@ function nextFileRoutes(w: FileWalker, sf: ts.SourceFile, file: string): void {
     const guards: string[] = []
     let cur = e
     while (cur && ts.isIdentifier(cur) && w.topInits.has(cur.text)) cur = w.topInits.get(cur.text)
-    while (cur && ts.isCallExpression(cur) && cur.arguments.length > 0) { guards.push(w.label(cur.expression)); cur = cur.arguments[cur.arguments.length - 1] }
+    while (cur && ts.isCallExpression(cur) && cur.arguments.length > 0) {
+      // Multiline builder chains (`client.use(mw).schema(s).action(async () => ...)`) keep their root client + `.use()` guards.
+      const chain = ts.isPropertyAccessExpression(cur.expression) && ts.isCallExpression(cur.expression.expression)
+        ? builderChainGuards(cur.expression.expression, sf) : []
+      guards.push(...(chain.length > 0 ? chain : [w.label(cur.expression)]))
+      cur = cur.arguments[cur.arguments.length - 1]
+    }
     return { guards, fn: cur && isFnLike(cur) ? cur : undefined }
   }
   const exported: Array<{ name: string; node: ts.Node; value: ts.Expression | ts.FunctionDeclaration | undefined }> = []
@@ -603,7 +625,9 @@ function nextFileRoutes(w: FileWalker, sf: ts.SourceFile, file: string): void {
       w.facts.local.push({ framework: 'next-app', protocol: 'http', method: ex.name, path: appRoute, line, guardChain: guards, slots: w.slots(fn), proven: true })
     } else if (pagesApi !== null && ex.name === 'default') {
       for (const method of pagesMethods(fn ?? sf)) w.facts.local.push({ framework: 'next-pages', protocol: 'http', method, path: pagesApi, line, guardChain: guards, slots: w.slots(fn), proven: true })
-    } else if (fileLevelServer && (fn || ex.value)) w.facts.exportedActions.push({ name: ex.name, line, slots: w.slots(fn) })
+    } else if (fileLevelServer && (fn || ex.value)) {
+      w.facts.exportedActions.push({ name: ex.name, line, slots: w.slots(fn), guardChain: guards })
+    }
   }
   w.facts.pageRoute = nextAppPath(file, 'page')
 }

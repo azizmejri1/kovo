@@ -122,6 +122,16 @@ const FACADE_RUNTIME_EXPORTS = [
   'resolveMatrixSweepConfirmReserveMs',
   'resolveMatrixSweepUnboundFallbackCap',
   'resolveNextChunkFetchBudget',
+  // C21 sink-compiler / knowledge physical ceilings
+  'NEXT_ACTIONS_PER_CHUNK_MAX',
+  'NEXT_ACTIONS_PER_ORIGIN_MAX',
+  'MAX_SINK_CALL_DEPTH',
+  'SINK_REACH_FANOUT_MAX',
+  'APP_KNOWLEDGE_BRIEFING_MAX_CHARS',
+  'OPENAPI_DECLARED_OPERATIONS_MAX',
+  // C21 W1-A session SCA x config pass ceilings
+  'SESSION_SCA_APPS_MAX',
+  'SESSION_SCA_CONCURRENCY',
   'resolvePolicyModelScanBudget',
   'resolvePrepassRequestCeiling',
   'resolveRepoBashPoolSize',

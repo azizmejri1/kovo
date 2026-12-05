@@ -647,7 +647,6 @@
   "tests/wf-catalog-priority-and-policy.test.ts": 600,
   "tests/wf-priv-control-and-write-canary.test.ts": 1600,
   "tests/wf-trpc-crossfile-and-race-receipt.test.ts": 400,
-  "tests/whitebox-pipeline-and-planner.test.ts": 1700,
   "tests/wire-veto-and-kis-live.test.ts": 700,
   "tests/worker-analyzers-split.test.ts": 300,
   "tests/worker-backend-dood.test.ts": 400,

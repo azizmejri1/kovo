@@ -13,8 +13,6 @@ import test from 'node:test'
 import { bindServerActionsToPolicyLeads, extractPolicyModel, type NextServerActionBinding, type PolicyModel } from '../src/server/discovery/audit/policy-model-extractor.ts'
 import { decodeProtocolRequest } from '../src/server/protocol/operation-ir.ts'
 import { buildHostRolePremisesFromPolicy } from '../src/server/verify/inline/live-tenancy-verifier.ts'
-import { promoteDeterministicHypotheses } from '../src/server/engine/whitebox-dossiers.ts'
-import { runWhiteBoxPipeline } from '../src/server/engine/whitebox-pipeline.ts'
 
 type Twin = 'vulnerable' | 'clean'
 type Files = Readonly<Record<string, string>>
@@ -426,54 +424,6 @@ test('1-guarded-sibling rule: only clearly privileged tenant-level actions next 
   }
   // The single guarded sibling must itself be a mutation: a guarded read does not establish the premise.
   assert.deepEqual(modelOf(ctl(['deleteWorkspace'], 'listAuditLog', 'Get')).missingGuardLeads.map(l => l.enclosingSymbol), [])
-})
-
-// ---- white-box pipeline wiring -------------------------------------------------------------------------------
-
-test('promoteDeterministicHypotheses surfaces high-confidence leads as intra_tenant_rbac_bfla dossiers with the role premise', () => {
-  const model = extractPolicyModel({ repoRoot: join(KIT, 'railforge', 'vulnerable'), env: {} })
-  const medium = { ...model.missingGuardLeads[0]!, id: 'rbac_medium', confidence: 'medium' as const }
-  const hyps = promoteDeterministicHypotheses({
-    units: [{ appId: 'railforge', relRoot: '', origins: ['http://127.0.0.1:4100'] }], allowedOrigins: ['http://127.0.0.1:4100'],
-    policyLeads: [...model.missingGuardLeads, medium],
-  })
-  assert.equal(hyps.length, 1, 'medium-confidence leads are not promoted')
-  const h = hyps[0]!
-  assert.equal(h.anomalyKind, 'intra_tenant_rbac_bfla')
-  assert.equal(h.evidenceSource, 'sibling_diff')
-  assert.equal(h.authState, 'user')
-  assert.equal(h.method, 'PATCH')
-  assert.equal(h.pathTemplate, '/memberships/:id/role')
-  assert.equal(h.origin, 'http://127.0.0.1:4100')
-  assert.equal(h.rolePremise?.kind, 'sibling_handler_premise')
-  assert.deepEqual([...(h.rolePremise?.requiredRoles ?? [])], ['owner'])
-  assert.ok(h.verificationHint?.controlVsVariant?.includes('SAME tenant'))
-})
-
-test('runWhiteBoxPipeline always runs the policy extractor (sibling RBAC dossier with the role premise)', async () => {
-  const res = await runWhiteBoxPipeline({
-    repoDir: join(KIT, 'laradesk', 'vulnerable'), allowedOrigins: ['http://127.0.0.1:4200'], allowedPersonas: ['org_a_member'],
-    env: {}, trivy: 'off',
-  })
-  const on = res.hypotheses.filter(h => h.anomalyKind === 'intra_tenant_rbac_bfla')
-  assert.equal(on.length, 1)
-  assert.equal((on[0] as { routeOrAction?: string }).routeOrAction, 'POST /members/{member}/promote')
-})
-
-test('runWhiteBoxPipeline is fail-safe when the static policy-model pass throws (structured diagnostic, pass continues)', async () => {
-  // Fault injected inside `extractPolicyModel` itself: its scan-budget resolution reads this key from the env.
-  const env = new Proxy({} as Record<string, string | undefined>, {
-    get: (t, k) => { if (k === 'KOVO_POLICY_MAX_RULES') throw new Error('simulated policy model fault'); return t[k as string] },
-  })
-  const res = await runWhiteBoxPipeline({
-    repoDir: join(KIT, 'laradesk', 'vulnerable'), allowedOrigins: ['http://127.0.0.1:4200'], allowedPersonas: ['org_a_member'],
-    env, trivy: 'off',
-  })
-  assert.match(res.matrixStats.error ?? '', /policy_model: simulated policy model fault/)
-  assert.equal(res.hypotheses.filter(h => h.anomalyKind === 'intra_tenant_rbac_bfla').length, 0, 'no policy dossiers after the fault')
-  assert.equal(res.matrixStats.policyLeads, 0)
-  assert.ok(res.matrixStats.appsTotal >= 1 && (res.matrixStats.dataAccessObligations ?? 0) > 0, 'the other static phases still ran')
-  assert.ok(res.hypotheses.length > 0, 'non-policy deterministic dossiers are still promoted')
 })
 
 // ---- Wave 4: NestJS/GraphQL (Twenty), tRPC (Documenso), Next.js App Router (Formbricks) ----------------------

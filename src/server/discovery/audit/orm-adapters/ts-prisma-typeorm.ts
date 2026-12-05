@@ -4,9 +4,11 @@
  * `sqliteTable` + `.where()` chains), plus Zod loose-schema (`z.looseObject`, `.passthrough()`, `.catchall()`) and
  * raw request-body mass-assignment into ORM writes. Lexical + balanced-bracket analysis only (no eval, no typechecker).
  */
+import ts from 'typescript'
 import type { DataAccessObligationScanBudgets } from '../../../run-safety-budgets.ts'
 import {
-  balancedSlice, enclosingSymbolAt, fieldStem, hasIdPredicate, hasPostFetchTenantCheck, isFkLikeField, isRawRequestPayload,
+  balancedSlice, enclosingJsDeclaration, enclosingSymbolAt, fieldStem, identifiersIn,
+  hasIdPredicate, hasPostFetchTenantCheck, isFkLikeField, isRawRequestPayload,
   isSecondaryFkStem, lineIndexer, memberNamesOf, obligationId, tenantFieldNames, tenantStemOf, tenantStemsOfNames,
   verifiedSecondaryReference, type AdapterObligationResult, type DataAccessObligation, type OrmAccessSite,
   type OrmObligationAdapter, type RepoSourceFile, type RepoSourceIndex, type SchemaTenantKeys, type TenantModelInfo
@@ -172,7 +174,12 @@ function emitAccess(ctx: FileCtx, model: string, op: string, opKind: Op, callIdx
   if (whereText !== undefined) {
     const names = objectLiteralKeys(whereText), stems = tenantStemsOfNames(names)
     ctx.sites.push({ model: info?.model ?? model, file: ctx.f.rel, line, enclosingSymbol: sym.name, op: opKind, language: 'typescript', tenantPredicates: stems })
-    if (info && info.tenantKeys.length > 0 && PK_OPS.has(op) && stems.length === 0 && hasIdPredicate(names) && !hasPostFetchTenantCheck(ctx.lines, sym.line, line)) {
+    // Parameter-bound dominance: only a check consuming the looked-up id value(s) or the fetched row satisfies the access.
+    const lineHead = ctx.f.text.slice(Math.max(0, ctx.f.text.lastIndexOf('\n', callIdx)), callIdx)
+    const rowVar = /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?[\w$.]*$/.exec(lineHead)?.[1]
+    const bound = [...identifiersIn(whereText.replace(/[A-Za-z_$][\w$]*\s*:(?!:)/g, ' ')), ...(rowVar ? [rowVar] : [])]
+    if (info && info.tenantKeys.length > 0 && PK_OPS.has(op) && stems.length === 0 && hasIdPredicate(names)
+      && !hasPostFetchTenantCheck(ctx.lines, sym.line, line, undefined, bound)) {
       ctx.obligations.push({
         id: obligationId('unscoped_entity_lookup', ctx.f.rel, line, info.model), language: 'typescript', kind: 'unscoped_entity_lookup', model: info.model,
         file: ctx.f.rel, line, enclosingSymbol: sym.name, missingPredicates: tenantFieldNames(info), secondaryFkFields: [], severityHint: opKind === 'read' ? 'medium' : 'high',
@@ -184,8 +191,10 @@ function emitAccess(ctx: FileCtx, model: string, op: string, opKind: Op, callIdx
   const data = propValue(argText, 'data') ?? (op === 'save' || op === 'update' ? { kind: 'expr' as const, text: argText } : undefined)
   if (!data) return
   const windowText = ctx.lines.slice(Math.max(0, sym.line - 1), line).join('\n')
-  if (data.kind === 'object') secondaryFkBindings(ctx, info?.model ?? model, data.text, line, sym.name, windowText)
   const spread = data.kind === 'object' ? [...data.text.matchAll(/\.\.\.\s*([A-Za-z_$][\w$.]*)/g)].map(m => m[1]!) : [data.text.trim()]
+  // Variable-held DTOs (`...parsedInput`, `data: updatedObj`) carry every caller key of the handler's input schema.
+  const dtoKeys = spread.some(s => callerDerived(s, windowText)) ? (enclosingJsDeclaration(ctx.lines, line)?.inputKeys ?? []) : []
+  secondaryFkBindings(ctx, info?.model ?? model, data.kind === 'object' ? data.text : '', line, sym.name, windowText, dtoKeys)
   const raw = data.kind === 'expr' ? isRawRequestPayload(data.text) : spread.some(isRawRequestPayload) || data.text.includes('...req.body')
   const loose = spread.some(s => ctx.tainted.has(s.split('.')[0]!))
   if (!raw && !loose) return
@@ -197,12 +206,50 @@ function emitAccess(ctx: FileCtx, model: string, op: string, opKind: Op, callIdx
   })
 }
 
-function secondaryFkBindings(ctx: FileCtx, model: string, dataText: string, line: number, symbol: string, windowText: string): void {
+/** Every binding name a pattern introduces (`x`, `{ a, b: { c } }`, `[d, ...e]`). */
+function bindingNames(n: ts.BindingName, out: Set<string>): void {
+  if (ts.isIdentifier(n)) out.add(n.text)
+  else for (const el of n.elements) if (!ts.isOmittedExpression(el)) bindingNames(el.name, out)
+}
+/**
+ * Caller-derived (AST, no name vocabulary): the expression root is a parameter binding of a function in the handler
+ * window (`async ({ parsedInput }) =>`, `(dto: Dto)`), or a local whose initializer references one or a raw request
+ * payload (`const obj = { ...parsedInput }`), transitively in declaration order.
+ */
+function callerDerived(expr: string, windowText: string): boolean {
+  const root = (expr.split('.')[0] ?? '').trim()
+  if (!root) return false
+  const sf = ts.createSourceFile('window.tsx', windowText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+  const callers = new Set<string>()
+  const refsCaller = (n: ts.Node): boolean =>
+    (ts.isIdentifier(n) && callers.has(n.text)) || ts.forEachChild(n, refsCaller) === true
+  const visit = (n: ts.Node): void => {
+    if (ts.isParameter(n)) bindingNames(n.name, callers)
+    else if (ts.isVariableDeclaration(n) && n.initializer
+      && (refsCaller(n.initializer) || isRawRequestPayload(n.initializer.getText(sf)))) bindingNames(n.name, callers)
+    ts.forEachChild(n, visit)
+  }
+  visit(sf)
+  return callers.has(root)
+}
+
+function secondaryFkBindings(
+  ctx: FileCtx, model: string, dataText: string, line: number, symbol: string, windowText: string, dtoKeys: readonly string[] = [],
+): void {
   const flagged: string[] = []
-  for (const m of dataText.matchAll(/([A-Za-z_$][\w$]*)\s*:\s*\{\s*connect\s*:\s*\{([^}]{0,200})\}/g)) {
+  for (const key of dtoKeys) {
+    const stem = fieldStem(key)
+    if (isFkLikeField(key) && isSecondaryFkStem(stem, ctx.keys) && !verifiedSecondaryReference(windowText, stem, key)) flagged.push(key)
+  }
+  // Nested relation writes: `rel: { connect: { id } }` plus `connect: [{ id }]`, `set: [...]`, `connectOrCreate: {...}`.
+  const nested = [
+    ...dataText.matchAll(/([A-Za-z_$][\w$]*)\s*:\s*\{\s*connect\s*:\s*\{([^}]*)\}/g),
+    ...dataText.matchAll(/([A-Za-z_$][\w$]*)\s*:\s*\{\s*(?:connect\s*:\s*\[|set\s*:\s*\[?|connectOrCreate\s*:)\s*\{([^}]*)\}/g),
+  ]
+  for (const m of nested) {
     const stem = fieldStem(m[1]!), value = m[2]!.toLowerCase()
     if (!isSecondaryFkStem(stem, ctx.keys) || SESSION_VALUE_TOKENS.some(t => value.includes(t))) continue
-    if (!verifiedSecondaryReference(windowText, stem, `${m[1]}Id`)) flagged.push(m[1]!)
+    if (!flagged.includes(m[1]!) && !verifiedSecondaryReference(windowText, stem, `${m[1]}Id`)) flagged.push(m[1]!)
   }
   for (const key of objectLiteralKeys(dataText)) {
     if (!isFkLikeField(key) || flagged.includes(key)) continue
@@ -243,7 +290,18 @@ function scanTypeorm(ctx: FileCtx): void {
   const text = ctx.f.text, repos = new Map<string, string>()
   for (const m of text.matchAll(/([A-Za-z_$][\w$]*)\s*[!?]?\s*:\s*Repository<\s*([A-Za-z_$][\w$]*)\s*>/g)) repos.set(m[1]!, m[2]!)
   for (const m of text.matchAll(/([A-Za-z_$][\w$]*)\s*=\s*(?:[\w$.]+\.)?getRepository\(\s*([A-Za-z_$][\w$]*)\s*\)/g)) repos.set(m[1]!, m[2]!)
+  // Multiline `@InjectRepository(Entity)\n  private readonly repo: CustomRepo` binds the variable to the entity.
+  for (const m of text.matchAll(/@InjectRepository\(\s*([A-Za-z_$][\w$]*)[^)]*\)\s*(?:(?:private|public|protected|readonly)\s+)*([A-Za-z_$][\w$]*)/g)) repos.set(m[2]!, m[1]!)
+  // Custom ORM-manager wrappers: `repo = await mgr.getRepository[ForWorkspace](workspaceId, 'entity' | Entity)` are scoped by
+  // their tenant argument at the source (the scope key joins the filter), unscoped when no tenant argument is passed.
+  const scopeOf = new Map<string, string>()
+  for (const m of text.matchAll(/([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?[\w$.]+\.getRepository\w*\(\s*([^,()]+?)\s*,\s*['"]?([A-Za-z_$][\w$]*)['"]?\s*\)/g)) {
+    repos.set(m[1]!, m[3]!)
+    const scopeKey = identifiersIn(m[2]!).reverse().find(id => tenantStemOf(id) !== undefined)
+    if (scopeKey) scopeOf.set(m[1]!, scopeKey)
+  }
   for (const [repoVar, entity] of repos) {
+    queryBuilderAccess(ctx, repoVar, entity, scopeOf.get(repoVar))
     for (const op of Object.keys(TYPEORM_OPS)) {
       const needle = `${repoVar}.${op}(`
       let from = 0
@@ -257,9 +315,38 @@ function scanTypeorm(ctx: FileCtx): void {
         const where = op === 'findOne' || op === 'findOneOrFail' || op === 'find' ? propValue(argText, 'where')
           : first.startsWith('{') ? { kind: 'object' as const, text: balancedSlice(first, 0) } : op === 'save' ? undefined : { kind: 'object' as const, text: 'id' }
         const patch = op === 'update' ? argText.slice(argText.indexOf(',') + 1) : argText
-        emitAccess(ctx, entity, op === 'save' ? 'save' : op, TYPEORM_OPS[op]!, idx, op === 'update' ? `data: ${patch.trim()}` : argText, where?.kind === 'object' ? where.text : undefined)
+        const scope = scopeOf.get(repoVar)
+        const whereText = where?.kind === 'object' ? (scope ? `${where.text}, ${scope}` : where.text) : undefined
+        const accessArg = op === 'update' ? `data: ${patch.trim()}` : argText
+        emitAccess(ctx, entity, op === 'save' ? 'save' : op, TYPEORM_OPS[op]!, idx, accessArg, whereText)
       }
     }
+  }
+}
+
+/** End of the statement starting at `from`: a `;` or a newline at bracket depth 0 not followed by a `.` continuation line. */
+function statementEnd(text: string, from: number): number {
+  let depth = 0
+  for (let i = from; i < text.length; i += 1) {
+    const ch = text[i]!
+    if (ch === '(' || ch === '{' || ch === '[') depth += 1
+    else if (ch === ')' || ch === '}' || ch === ']') depth -= 1
+    else if (depth <= 0 && (ch === ';' || (ch === '\n' && !/^[ \t]*\./.test(text.slice(i + 1, text.indexOf('\n', i + 1) >>> 0))))) return i
+  }
+  return text.length
+}
+
+/** `repo.createQueryBuilder('a').where('a.id = :id', { id }).andWhere(...)` -> one PK-read site over the filtered columns. */
+function queryBuilderAccess(ctx: FileCtx, repoVar: string, entity: string, scope: string | undefined): void {
+  const text = ctx.f.text, needle = `${repoVar}.createQueryBuilder(`
+  for (let idx = text.indexOf(needle); idx >= 0; idx = text.indexOf(needle, idx + needle.length)) {
+    if (isIdentChar(text[idx - 1])) continue
+    const chain = text.slice(idx, statementEnd(text, idx))
+    const cols: string[] = []
+    for (const m of chain.matchAll(/\.(?:where|andWhere)\(\s*['"`]([^'"`]*)['"`]/g)) for (const c of m[1]!.matchAll(/\.([A-Za-z_$][\w$]*)/g)) cols.push(c[1]!)
+    if (cols.length === 0) continue
+    const op = chain.includes('.delete()') ? 'delete' : chain.includes('.update(') ? 'update' : 'findOne'
+    emitAccess(ctx, entity, op, TYPEORM_OPS[op]!, idx, '', [...cols, ...(scope ? [scope] : [])].join(', '))
   }
 }
 
@@ -314,7 +401,7 @@ export const tsPrismaTypeormAdapter: OrmObligationAdapter = {
       const { looseNames, tainted } = looseSchemaFacts(f.text)
       const ctx: FileCtx = { f, lines: f.text.split('\n'), at: lineIndexer(f.text), keys, looseNames, tainted, obligations, sites, budgets }
       scanPrisma(ctx)
-      if (f.text.includes('Repository<') || f.text.includes('getRepository(')) scanTypeorm(ctx)
+      if (f.text.includes('Repository<') || f.text.includes('getRepository') || f.text.includes('@InjectRepository(')) scanTypeorm(ctx)
       if (f.text.includes('.where(')) scanDrizzle(ctx)
       if (obligations.length - before > budgets.maxSitesPerFile) obligations.splice(before + budgets.maxSitesPerFile)
     }

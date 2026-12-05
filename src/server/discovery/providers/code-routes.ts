@@ -8,7 +8,9 @@
  * (`#gql:`) operations have no standalone HTTP path and are not projected. Zero network.
  *
  * Origin attribution mirrors `program-graph`: records are attributed only to a single approved origin; multi- or
- * zero-origin targets report the unattributed count as truncation telemetry. Extraction ceilings are forwarded
+ * zero-origin targets report the unattributed count as truncation telemetry. A single origin never receives every
+ * monorepo sub-app: `resolveWorkspaceRootScope` limits extraction to the deployed app(s) + their workspace deps
+ * (undeployed sibling apps are quarantined and reported as `workspaceScope` truncation). Extraction ceilings are forwarded
  * as structured truncation records. Without a repository source (black-box scans), `codeRoutesProviders` returns
  * no provider.
  */
@@ -17,6 +19,8 @@ import type { SurfaceParamLocation } from '../../probes/context.ts'
 import { extractRouteGuardIR } from '../route-ir/index.ts'
 import type { RouteGuardIRRecord, RouteIRResult, RouteIRSourceFile } from '../route-ir/index.ts'
 import type { RouteIRParamLocation } from '../route-ir/types.ts'
+import { DEFAULT_ROUTE_IR_BUDGET, isPathInRelRoots, walkRouteIRFiles } from '../route-ir/walker.ts'
+import { resolveWorkspaceRootScope } from '../workspace-scope.ts'
 import type {
   DiscoveredParamCandidate,
   DiscoveryEnv,
@@ -72,12 +76,45 @@ function routeIRDelta(target: DiscoveryTarget, result: RouteIRResult): SurfaceDe
   return { providerId: CODE_ROUTES_PROVIDER_ID, endpoints, params, schemas: [], origins: [], graphPatch: null, truncations }
 }
 
+interface ScopedExtraction { readonly result: RouteIRResult; readonly extra: readonly Phase0TruncationRecord[] }
+
+/** In-memory sources restricted to the workspace scope (`null` roots keep every file). */
+function scopedFiles(files: NonNullable<CodeRoutesSource['files']>, roots: readonly string[] | null): CodeRoutesSource['files'] {
+  if (!roots) return files
+  const entries: RouteIRSourceFile[] = files instanceof Map
+    ? [...(files as ReadonlyMap<string, string>).entries()].map(([path, content]) => ({ path, content }))
+    : [...(files as Iterable<RouteIRSourceFile>)]
+  return entries.filter(f => isPathInRelRoots(f.path.replace(/\\/g, '/').replace(/^\.\//, ''), roots, false))
+}
+
+/**
+ * Extract the route IR over the deployed workspace scope. Single-origin monorepo targets walk only the deployed app(s) +
+ * workspace deps (sibling apps never consume the file budget nor get stamped onto the origin); others fail open.
+ */
+function extractScoped(source: CodeRoutesSource, target: DiscoveryTarget, signal: AbortSignal): ScopedExtraction {
+  const scope = source.root ? resolveWorkspaceRootScope({ root: source.root, allowedOrigins: target.origins }) : null
+  const roots = scope?.allowedRelRoots ?? null
+  const extra: Phase0TruncationRecord[] = scope && roots && scope.counts.quarantinedApps > 0
+    ? [{
+        providerId: CODE_ROUTES_PROVIDER_ID, budget: 'workspaceScope',
+        limit: scope.counts.deployedApps, dropped: scope.counts.quarantinedApps,
+        reason: 'undeployed sibling workspace apps quarantined',
+      }]
+    : []
+  if (source.files) return { result: extractRouteGuardIR({ files: scopedFiles(source.files, roots)!, signal }), extra }
+  if (!roots) return { result: extractRouteGuardIR({ root: source.root, signal }), extra }
+  const walk = walkRouteIRFiles(source.root!, DEFAULT_ROUTE_IR_BUDGET, signal, roots)
+  const result = extractRouteGuardIR({ files: [...walk.configs, ...walk.files], signal })
+  return { result: { ...result, truncated: [...walk.truncated, ...result.truncated] }, extra }
+}
+
 /** Build the `code-routes` provider over one repository source (root walk or in-memory snapshot). */
 function createCodeRoutesProvider(source: CodeRoutesSource): DiscoveryProvider {
   const discover = async (target: DiscoveryTarget, env: DiscoveryEnv): Promise<SurfaceDelta> => {
     if (env.signal.aborted) throw env.signal.reason ?? new DOMException('discovery aborted', 'AbortError')
-    const result = extractRouteGuardIR({ ...(source.files ? { files: source.files } : { root: source.root }), signal: env.signal })
-    return routeIRDelta(target, result)
+    const { result, extra } = extractScoped(source, target, env.signal)
+    const delta = routeIRDelta(target, result)
+    return extra.length > 0 ? { ...delta, truncations: [...delta.truncations, ...extra] } : delta
   }
   return Object.freeze({ id: CODE_ROUTES_PROVIDER_ID, stage: 'static' as const, requires: Object.freeze(['repo'] as const), discover })
 }

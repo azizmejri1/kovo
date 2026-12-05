@@ -25,6 +25,7 @@ import {
   classRoutePrefix, collectCalleeGuards, decoratorRoutePath, dropVacuousGuards, isOptOutGuard, nestGuardShape, nonRestrictiveRoleCheck, roleKeyGuardPart, stripOptOutGuards, unanchoredRouteHint,
 } from './policy-callee-guards.ts'; import { collectVacuousGuardNames, maskDeadCode } from './guard-body-liveness.ts'
 import { builderGuardHits, collectBuilderGuardRoles } from './policy-builder-guards.ts' // `role_procedure`: structural `.use()` builders
+import { residualDenyText, type RoleLadder } from './sink-callgraph-binder.ts' // C21 privilege-tier lattice
 
 export type PolicyLanguage = 'typescript' | 'python' | 'ruby' | 'go' | 'php' | 'java'
 export type PolicyGuardKind = 'role_decorator' | 'permission_decorator' | 'role_call' | 'ability_check' | 'role_comparison' | 'role_flag'
@@ -83,6 +84,8 @@ export interface PolicyModel {
 export const ROLE_RANK: readonly string[] = [
   'superadmin', 'owner', 'admin', 'manager', 'maintainer', 'moderator', 'staff', 'billing', 'editor', 'member', 'viewer', 'guest',
 ]
+/** Canonical tier ladder for the C21 lattice: ranks at or above `admin` are `tenant_admin_or_owner`. */
+export const ROLE_LADDER: RoleLadder = { roles: ROLE_RANK, adminRank: ROLE_RANK.indexOf('admin') }
 const PRIVILEGED_ROLES: ReadonlySet<string> = new Set(['superadmin', 'owner', 'admin', 'manager', 'maintainer', 'moderator', 'staff'])
 const ROLE_ALIASES: Readonly<Record<string, string>> = { superuser: 'superadmin', administrator: 'admin', sysadmin: 'superadmin' }
 const NAME_ROLE_WORDS: readonly string[] = ['superadmin', 'superuser', 'owner', 'admin', 'staff', 'manager', 'maintainer', 'moderator']
@@ -247,9 +250,12 @@ const KEEP_WITHOUT_ROLES: ReadonlySet<PolicyGuardKind> = new Set(
 )
 const ROLE_WRITE_RE = /\brole['"]?\s*(?:=>|:)|(?:\.|->)role\s*=(?!=)|\bset_?role\s*\(|\[['"]role['"]\]\s*=(?!=)/i
 const WRITE_VERB_RE = /\b(?:update|create|save|upsert|insert|set|assign|promote|demote|change|patch|put)\w*[!?]?\s*\(|\.(?:update|save|create)\w*[!?]?\b/i
-/** Any authz / deny signal we may not interpret: such a handler is never a lead (conservative). */
+/** Authz / deny signal grammar. Only an OPAQUE one (uninterpretable, or >= admin tier) suppresses a lead; see {@link opaqueDeny}. */
 const DENY_SIGNAL_RE =
   /(?<!un)authori[sz]e|permission|forbidden|access_?denied|accessdenied|permission_?denied|statusforbidden|\b403\b|policy|ability|\bcan\?|abort\(/i
+/** A deny signal survives once AST-classified weak (authn / member-tier) gates are excised; non-TS stays conservative. */
+const opaqueDeny = (body: string, lang: PolicyLanguage): boolean =>
+  DENY_SIGNAL_RE.test(body) && (lang !== 'typescript' || DENY_SIGNAL_RE.test(residualDenyText(body, ROLE_LADDER)))
 const ROUTE_DECO_RE = /@(?:(Get|Post|Put|Patch|Delete|All)(?:Mapping)?|\w+\.(get|post|put|patch|delete|route))\(\s*(?:value\s*=\s*|path\s*=\s*)?['"]?([^'")]*)/
 const GQL_DECO_RE = /@(Mutation|Query)\s*\(((?:[^()]|\([^()]*\))*)\)/
 const TRPC_ROUTER_DECL_RE = /\b(?:const|let|var)\s+([A-Za-z_$]\w*)\s*=\s*(?:createTRPCRouter|createRouter|t\.router|router)\s*\(\s*\{/
@@ -437,7 +443,9 @@ function parseFile(f: RepoSourceFile, lang: PolicyLanguage): ParsedFile {
     units.push({
       name, file: f.rel, lang, start: i + 1, end: end + 1, deco: deco + 1, ...(cls ? { cls } : {}),
       resource: cls ? normRes(cls) : (routerDir?.resource || fileRes(f.rel)),
-      isPrivate, policyClass, isServerAction: useServer && !cls, mutatesRole, denySignal: DENY_SIGNAL_RE.test(lines.slice(i + 1, end + 1).join('\n')), tokens: new Set(identifiersIn(text)),
+      isPrivate, policyClass, isServerAction: useServer && !cls, mutatesRole,
+      denySignal: opaqueDeny(lines.slice(i + 1, end + 1).join('\n'), lang),
+      tokens: new Set(identifiersIn(text)),
       guards: lineGuards.slice(deco, end + 1).flat(), ...(routeHint ? { routeHint } : {}),
       handlerLike: !policyClass && (!!routeHint || useServer || /procedure/i.test(t0) || (cls ? HANDLER_CLASS_RE.test(cls) : isHandlerPath(f.rel))),
     })

@@ -51,6 +51,12 @@ import {
   toProtocolArm,
   type ScalarLeaf,
 } from './non-authz-choreo-primitives.ts'
+import {
+  extractProtocolInputScope,
+  framedReadback,
+  protocolArmOf,
+  unframePath,
+} from './protocol-input-scope.ts'
 
 export interface NonAuthzChoreoResult {
   readonly request: NonAuthzCustodyRequest
@@ -121,20 +127,13 @@ function resolveWriteSession(
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === 'object' && !Array.isArray(v)
 
-/**
- * GraphQL JSON envelope (`{ query: string, variables: object }`): leaf-path prefix of the mutation input object
- * (the `variables` member object with the most scalar leaves, else `variables` itself). The document, operation
- * name, and non-input variables stay untouched by every twin edit. `null` for non-GraphQL bodies.
- */
-function graphqlInputScope(body: Readonly<Record<string, unknown>>): readonly string[] | null {
-  if (typeof body.query !== 'string' || !isPlainObject(body.variables)) return null
-  let scope: readonly string[] = ['variables']
-  let most = 0
-  for (const [k, v] of Object.entries(body.variables)) {
-    const n = isPlainObject(v) ? scalarLeaves(v).length : 0
-    if (n > most) [scope, most] = [['variables', k], n]
-  }
-  return scope
+/** Request-body root of any supported envelope (`extractProtocolInputScope`: object, GraphQL, tRPC, JSON array). */
+const inputRoot = (raw: string | null | undefined) => extractProtocolInputScope(raw)?.root ?? null
+/** `deleteJsonPath` that descends through an array root's element (Server Action args / batch frames). */
+function deleteAt(root: Record<string, unknown>, path: readonly string[]): void {
+  const el = Array.isArray(root) && path.length > 1 ? (root as unknown[])[Number(path[0])] : null
+  if (isPlainObject(el)) deleteJsonPath(el, path.slice(1))
+  else deleteJsonPath(root, path)
 }
 const inScope =
   (scope: readonly string[] | null) =>
@@ -156,8 +155,8 @@ export function needsMassAssignChoreography(facts: readonly Readonly<HostExchang
   if ([benign, variant].some(f => !MUTATING_METHODS.has(f.method.toUpperCase()))) return true
   // Both writes must share one authenticated session; otherwise re-choreograph under one writer.
   if (!isAuthenticatedActor(variant.actor) || benign.actor !== variant.actor) return true
-  const benignObj = parseJsonObj(benign.rawRequestBody)
-  const variantObj = parseJsonObj(variant.rawRequestBody)
+  const benignObj = inputRoot(benign.rawRequestBody)
+  const variantObj = inputRoot(variant.rawRequestBody)
   if (!benignObj || !variantObj) return true
   const bLeaves = scalarLeaves(benignObj)
   return !scalarLeaves(variantObj).some(([vp]) => !bLeaves.some(([bp]) => samePath(bp, vp)))
@@ -190,7 +189,7 @@ function findExplicitMassDiff(
     f.method.toUpperCase() === variantFact.method.toUpperCase() &&
     pathOnly(f.pathAndQuery) === targetPath
   const prior = mutating.slice(0, -1).reverse().find(sameOp)
-  const priorObj = prior ? parseJsonObj(prior.rawRequestBody) : null
+  const priorObj = prior ? inputRoot(prior.rawRequestBody) : null
   if (priorObj) {
     const diff = findDiffLeaves(scalarLeaves(priorObj), variantLeaves)
     if (diff.length > 0) return diff
@@ -198,7 +197,7 @@ function findExplicitMassDiff(
   const subset = sourceLog.orderedExchanges().findLast(f => {
     if (f.exchangeId === variantFact.exchangeId || !sameOp(f)) return false
     if ((f.status ?? 0) < 200 || (f.status ?? 0) >= 300) return false
-    const obj = parseJsonObj(f.rawRequestBody)
+    const obj = inputRoot(f.rawRequestBody)
     if (!obj) return false
     const leaves = scalarLeaves(obj)
     return (
@@ -207,9 +206,7 @@ function findExplicitMassDiff(
       leaves.every(([lp]) => variantLeaves.some(([vp]) => samePath(vp, lp)))
     )
   })
-  return subset
-    ? findDiffLeaves(scalarLeaves(parseJsonObj(subset.rawRequestBody)!), variantLeaves)
-    : []
+  return subset ? findDiffLeaves(scalarLeaves(inputRoot(subset.rawRequestBody)), variantLeaves) : []
 }
 
 function pickRestrictedLeaves(
@@ -268,12 +265,12 @@ function synthesizeControlBody(
   const restrictedPaths = restrictedLeaves.map(([p]) => p)
   const restrictedValues = new Set(restrictedLeaves.map(([, v]) => v))
   const body = cloneJson(variantBody) as Record<string, unknown>
-  for (const p of restrictedPaths) deleteJsonPath(body, p)
+  for (const p of restrictedPaths) deleteAt(body, p)
   const emailMap = rotateUniqueEmails(body, ctrlSuffix)
   for (const [p, v] of scalarLeaves(body).filter(inScope(scope))) {
     if (!restrictedValues.has(v)) continue
     if (typeof v === 'string') setJsonPath(body, p, `${v}_ctrl_${ctrlSuffix}`)
-    else deleteJsonPath(body, p)
+    else deleteAt(body, p)
   }
   if (scalarLeaves(body).filter(inScope(scope)).length === 0) {
     const beforeLeaves = scalarLeaves(beforeJson).filter(
@@ -301,9 +298,9 @@ function synthesizeControlBody(
  * Host differential control-twin choreography for `mass_assignment` (`evaluateAuthorityTwinMassAssign`).
  * Replays before-readback, stripped control write (rotating unique emails), clean-twin readback,
  * restricted variant write (rotating unique emails), and after-readback through `transport`, with both writes
- * under ONE authenticated session (`resolveWriteSession`). GraphQL envelopes confine every twin edit to the
- * mutation input object inside `variables`. `null` = no buildable twin (fact-log projection); `ok: false` = a
- * structured preflight rejection (the kernel never ran).
+ * under ONE authenticated session. Twin edits stay inside the envelope's input DTO (`extractProtocolInputScope`:
+ * GraphQL `variables`, tRPC `{ json }`, Server Action `[{ ...dto }]`) in the original frame; kernel paths/arms are
+ * DTO-relative, readbacks protocol-decoded (Flight). `null` = no buildable twin; `ok: false` = preflight rejection.
  */
 export async function choreographMassAssignment(
   citedFacts: readonly Readonly<HostExchangeFact>[],
@@ -312,15 +309,17 @@ export async function choreographMassAssignment(
   writers: readonly WriterPersona[] = [],
 ): Promise<ChoreoOutcome | null> {
   const mutating = citedFacts.filter(
-    f => MUTATING_METHODS.has(f.method.toUpperCase()) && parseJsonObj(f.rawRequestBody) !== null,
+    f => MUTATING_METHODS.has(f.method.toUpperCase()) && inputRoot(f.rawRequestBody) !== null,
   )
   if (mutating.length === 0) return null
   const session = resolveWriteSession(mutating, writers)
   if (!session)
     return unavailable(`mass_assignment: mass_assign_${AUTH_ACTOR_REASON}`, AUTH_ACTOR_HINT)
   const { fact: variantFact, actor: writer } = session
-  const variantBody = parseJsonObj(variantFact.rawRequestBody)!
-  const scope = graphqlInputScope(variantBody)
+  const input = extractProtocolInputScope(variantFact.rawRequestBody)!
+  const { root: variantBody, scope, frame } = input
+  const readJson = (f: Readonly<HostExchangeFact>) => framedReadback(f, input)
+  const arm = (f: Readonly<HostExchangeFact>) => protocolArmOf(f, input.kind === 'trpc')
   const variantLeaves = scalarLeaves(variantBody).filter(inScope(scope))
   if (variantLeaves.length === 0) return null
 
@@ -343,7 +342,7 @@ export async function choreographMassAssignment(
 
   let beforeFact = await runGet(readback.pathAndQuery)
   if (!beforeFact) return null
-  const beforeJson = parseJsonSafe(beforeFact.rawResponseBody ?? '')
+  const beforeJson = readJson(beforeFact)
   const restrictedLeaves = pickRestrictedLeaves(variantLeaves, explicitDiff, beforeJson)
   if (restrictedLeaves.length === 0) return null
   const [writePath, attackerValue] = restrictedLeaves[0]!
@@ -379,7 +378,7 @@ export async function choreographMassAssignment(
     }
   }
 
-  if (scope && hasGraphqlErrors(benignFact))
+  if (input.kind === 'graphql' && hasGraphqlErrors(benignFact))
     return unavailable(
       `mass_assignment: the benign control write (restricted input field stripped) returned GraphQL errors (HTTP ${benignFact.status ?? 0})`,
       'Cite a GraphQL mutation whose input object stays valid without the restricted field (pass optional fields in variables).',
@@ -391,8 +390,8 @@ export async function choreographMassAssignment(
     : null
   if (!cleanFact || !probeFact || !afterFact) return null
 
-  const cleanJson = parseJsonSafe(cleanFact.rawResponseBody ?? '')
-  const afterJson = parseJsonSafe(afterFact.rawResponseBody ?? '')
+  const cleanJson = readJson(cleanFact)
+  const afterJson = readJson(afterFact)
   const leafName = writePath.at(-1)
   const exactAfter = readJsonPath(afterJson, writePath)
   const restrictedReadPath =
@@ -423,16 +422,16 @@ export async function choreographMassAssignment(
         oracle: 'authority_twin_mass_assign',
         input: {
           vulnClass: 'mass_assignment',
-          restrictedWritePath: [...writePath],
-          restrictedReadPath: [...restrictedReadPath],
+          restrictedWritePath: unframePath(writePath, frame),
+          restrictedReadPath: unframePath(restrictedReadPath, frame),
           attackerValue,
-          benignFieldPath: [...benignPath],
+          benignFieldPath: unframePath(benignPath, frame),
           benignValue,
-          beforeReadback: toProtocolArm(beforeFact),
-          benignControlWrite: toProtocolArm(benignFact),
-          cleanTwinReadback: toProtocolArm(cleanFact),
-          probeWrite: toProtocolArm(probeFact),
-          afterReadback: toProtocolArm(afterFact),
+          beforeReadback: arm(beforeFact),
+          benignControlWrite: arm(benignFact),
+          cleanTwinReadback: arm(cleanFact),
+          probeWrite: arm(probeFact),
+          afterReadback: arm(afterFact),
         },
       },
     },

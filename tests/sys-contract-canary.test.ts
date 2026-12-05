@@ -112,7 +112,7 @@ import { armOnlyPrincipalIdsOf } from '../src/server/engine/prompt-views.ts'
 import { RUN_SANDBOX_SCRIPT_PI_TOOL } from '../src/server/engine/sandbox-repl.ts'
 import { buildAppKnowledgeIndex } from '../src/server/engine/app-knowledge-index.ts'
 import { SwarmBlackboard } from '../src/server/engine/swarm-blackboard.ts'
-import { runSwarmWorkerLoop } from '../src/server/engine/swarm-worker.ts'
+import { buildSwarmHunterPrompt, runSwarmWorkerLoop } from '../src/server/engine/swarm-worker.ts'
 import {
   ALL_VERIFY_FINDING_ORACLES,
   VERIFY_FINDING_PI_TOOL,
@@ -1669,3 +1669,30 @@ test('Check 11: C17 — end-to-end verify_finding exposure: live-turn-driver too
   )
   for (const s of perTurn) assert.deepEqual(s, perTurn[0], 'static surface: verify companion tools stay stable across turns')
 })
+
+test('Check 12: C21 W1-B — hyp/* + proto/* unit kickoffs only name REPL helpers the run_sandbox_script contract declares; no wb-audit units', () => {
+  const sink = {
+    id: 'sink_c12', family: 'orm_tenant_scope' as const, kind: 'unscoped_orm_access' as const, file: 'src/a.ts', line: 3,
+    entrypointFile: 'src/a.ts', entrypointLine: 1, entrypointKind: 'http' as const, operationKey: 'http:POST /api/a',
+    hops: 0, unboundParams: ['id'], codeSlice: '', suggestedOracle: 'tenancy_canary', summary: 'unscoped write',
+  }
+  const knowledge = buildAppKnowledgeIndex({
+    routes: [{ routeKey: 'k', origin: 'https://a.test', method: 'POST', pathTemplate: '/api/a', authSchemes: [], isMutation: true, isAuthInfra: false, authoritative: true }],
+    staticSurface: { routeIr: [], sinkHypotheses: [sink], serverActions: { sourceOnly: [] } },
+  })
+  const declared = RUN_SANDBOX_SCRIPT_PI_TOOL.description
+  for (const module of ['hyp/orm_tenant_scope/api/a', 'proto/rest', 'api/a']) {
+    const { kickoff, dossier } = buildSwarmHunterPrompt(
+      { workerId: 'hunter-1', role: 'hunter', brief: 'b', maxTurns: 1, focus: { origin: 'https://a.test', module } },
+      knowledge,
+    )
+    const text = String(kickoff.content)
+    for (const helper of new Set(text.match(/ctx\.[A-Za-z]+/g) ?? [])) {
+      assert.ok(declared.includes(`${helper}(`), `${module} kickoff names ${helper} but run_sandbox_script does not declare it`)
+    }
+    assert.ok(text.includes('verify_finding'), `${module} kickoff must route anomalies to verify_finding`)
+    assert.ok(!text.includes('wb-audit/'), `${module} kickoff must not reference retired wb-audit units`)
+    assert.equal(dossier?.total, 1, `${module} binds the unit's sink dossier`)
+  }
+})
+

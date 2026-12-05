@@ -22,7 +22,6 @@ import {
 } from '../src/server/engine/index.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 import { routeModuleOf } from '../src/server/engine/swarm-blackboard.ts'
-import { WB_STATIC_MATRIX_EVENT } from '../src/server/engine/whitebox-pipeline.ts'
 import { Execution } from '../src/server/execution.ts'
 import type { Store } from '../src/server/store.ts'
 
@@ -366,7 +365,7 @@ test('engine: --seed-surface without -only keeps full swarm discovery (hunter po
   for (const [workerId, w] of full.workers) {
     for (const r of surface) assert.ok(w.routes.includes(r), `${workerId}: asset_swarm routes keep ${r}`)
   }
-  assert.ok(full.events.some(e => e.kind === WB_STATIC_MATRIX_EVENT), 'white-box static matrix pre-pass still runs ($0-LLM)')
+  assert.ok(!full.events.some(e => e.kind === 'v9.option7.wb_static_matrix'), 'no engine-side white-box re-walk (the session owns it)')
   const sweep = full.events.find(e => e.kind === 'v9.option7.completed')?.detail?.matrixSweep as Record<string, unknown> | undefined
   assert.ok(sweep && Number(sweep.slotsExecuted) > 0, `matrix sweep still runs: ${JSON.stringify(sweep)}`)
   assert.ok(full.swarmEvents.some(e => e.kind === 'swarm.matrix_parallel.completed'), 'matrix-sweep fiber ran beside the swarm')

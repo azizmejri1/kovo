@@ -6,13 +6,13 @@
  * All copy is framed in defensive QA / verification terminology. Every renderer clamps its
  * output to an explicit `maxChars` budget by trimming whole lines (never mid-semantic splices).
  */
-import type { CodeAuditHypothesis, CrownJewelAsset, SecurityInvariant, SecurityInvariantKind } from './engine-types.ts'
+import type { CodeAuditHypothesis, CodeGuidedHypothesis, CrownJewelAsset, SecurityInvariant, SecurityInvariantKind, VerificationHint } from './engine-types.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
 import { personaAllowsOrigin, SYNTHETIC_INVALID_BEARER_SENTINEL } from './broker-policy.ts'
 import { renderCrossAccountIdorRecipe } from './idor-prompt-helpers.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import {
-  applyBasePath, enrichHypothesesWithServerActions, isHeaderPresenceOrGatewayHypothesis, isHexActionId, normalizeBasePath,
+  applyBasePath, isHeaderPresenceOrGatewayHypothesis, isHexActionId, normalizeBasePath,
   resolveServerActionPagePath,
   type RuntimeServerAction,
 } from './probing-helpers.ts'
@@ -22,7 +22,6 @@ import type { AuthXRayCodeSlice } from './source-tools.ts'
 import type { WireExemplar, WireTemplateCatalog } from './wire-template-catalog.ts'
 import { repoBashPromptRule } from './repo-bash.ts'
 import { DOSSIER_HYPOTHESIS_BODY_MAX_CHARS, DOSSIER_HYPOTHESIS_INDEX_SUMMARY_MAX_CHARS } from '../run-safety-budgets.ts'
-import type { CodeGuidedHypothesis, VerificationHint } from './whitebox-dossiers.ts'
 import { entityFitness, entityTokensOfPath } from '../verify/inline/live-tenancy-baseline-helpers.ts'
 
 const isDeterministicDossier = (h: { readonly evidenceSource?: string; readonly leadSignal?: string }): boolean =>

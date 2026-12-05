@@ -2,7 +2,7 @@
  * Broker-routed HTTP / HTTP/2 / race exchange handlers of the `VerifyRpcServer` class chain, plus
  * host provenance and clean-session bookkeeping.
  */
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { BrokerApprovalRequired, BrokerDenied } from '../../boundary/transport/broker.ts'
 import type {
   BrokerExchangeResult,
@@ -19,12 +19,28 @@ import type { HostCryptoAttestation } from '../../composite-receipt.ts'
 import { isReadMethod, routeFamily } from '../../oracle-invariants.ts'
 import { buildHostAuthPlacement } from '../script/verify-support.ts'
 import type { HostAuthPlacement } from '../script/verify-support.ts'
+import { walkJsonLeaves } from '../../kernel/wire-leaves.ts'
 import { asRecord } from '../../verify-claims.ts'
 import type { VerifyTranscriptRequest } from '../../verify-claims.ts'
 import type { ProveHttpExchangeStamps } from '../../verify-prove-handlers.ts'
-import type { AuthCapabilityActor } from './verify-rpc-types.ts'
+import { buildPersonaHeader } from '../../boundary/custody/vault.ts'
+import type { AuthCapabilityActor, HostWireRecord } from './verify-rpc-types.ts'
+import { createCanaryVault, expandCanaryRefsForWire, scrubPlane2Body } from './canary-vault.ts'
 import { VerifyRpcSessionBase } from './verify-rpc-session.ts'
 import type { VerifyRpcServer } from './verify-rpc.ts'
+
+// kovo-cap: physical:SENTINEL_WALK_DEPTH — legacy redaction-sentinel walk depth (nodes deeper than 16 were skipped).
+const SENTINEL_WALK_DEPTH = 17
+const WIRE_PATH_SEG_RE = /\.([A-Za-z_$][A-Za-z0-9_$]*)|\[(\d+)\]|\[("(?:[^"\\]|\\.)*")\]/g
+
+/** Object-key / index segments of a canonical `json:$...` wire-leaf path (`json:$.a[0]["b c"]` -> `a`, `0`, `b c`). */
+function wireLeafPathSegments(path: string): string[] {
+  const out: string[] = []
+  for (const m of path.replace(/^json:\$/, '').matchAll(WIRE_PATH_SEG_RE)) {
+    out.push(m[1] ?? m[2] ?? (JSON.parse(m[3]!) as string))
+  }
+  return out
+}
 
 export const CAP_BODY_KEY_RE = /^[A-Za-z0-9_-]{1,64}$/,
   CAP_BODY_FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']),
@@ -35,14 +51,14 @@ export const CAP_BODY_KEY_RE = /^[A-Za-z0-9_-]{1,64}$/,
 export function findRedactedSentinel(
   args: Record<string, unknown>,
 ): { location: string; target: 'json' | 'header' | 'url' | null; field: string | null } | null {
-  const walk = (n: unknown, at: string[], d: number): string[] | null => {
-    if (typeof n === 'string') return REDACTION_SENTINEL_RE.test(n) ? at : null
-    if (d > 16 || !n || typeof n !== 'object') return null
-    for (const [k, v] of Object.entries(n)) {
-      const hit = walk(v, [...at, k], d + 1)
-      if (hit) return hit
-    }
-    return null
+  // Canonical bounded leaf walk (kernel `walkJsonLeaves`); the first redaction-sentinel string leaf wins.
+  const walk = (n: unknown): string[] | null => {
+    if (typeof n === 'string') return REDACTION_SENTINEL_RE.test(n) ? [] : null
+    if (!n || typeof n !== 'object') return null
+    const hit = walkJsonLeaves(n, { maxDepth: SENTINEL_WALK_DEPTH }).leaves.find(
+      l => l.kind === 'string' && REDACTION_SENTINEL_RE.test(l.value),
+    )
+    return hit ? wireLeafPathSegments(hit.path) : null
   }
   let doc: unknown = args.json
   if (doc === undefined && typeof args.body === 'string' && /^\s*[[{]/.test(args.body))
@@ -51,7 +67,7 @@ export function findRedactedSentinel(
     } catch {
       doc = undefined
     }
-  const jsonHit = doc !== null && typeof doc === 'object' ? walk(doc, [], 0) : null,
+  const jsonHit = doc !== null && typeof doc === 'object' ? walk(doc) : null,
     objPath = (segs: string[]) =>
       segs.length > 0 && segs.every(g => CAP_BODY_KEY_RE.test(g) && !CAP_BODY_FORBIDDEN_KEYS.has(g))
         ? segs.join('.')
@@ -68,7 +84,7 @@ export function findRedactedSentinel(
     ['headers', 'header', args.headers],
     ['query', 'url', args.query],
   ] as const) {
-    const hit = walk(v, [], 0)
+    const hit = walk(v)
     if (hit) return { location: [loc, ...hit].join('.'), target, field: hit[0] ?? null }
   }
   const path =
@@ -102,7 +118,126 @@ export function formatRedactedSentinelWarning(hit: {
   )
 }
 
+const credDigest = (v: string): string =>
+  `h${createHash('sha256').update(v.trim(), 'utf8').digest('hex').slice(0, 32)}`
+/** Digest-masked credential header value (the auth scheme survives so ambient HTTP-auth stays classifiable). */
+function maskCredential(name: string, value: string): string {
+  const v = value.trim()
+  if (name === 'cookie') {
+    return v
+      .split(';')
+      .map(p => p.trim())
+      .filter(Boolean)
+      .map(p =>
+        p.includes('=')
+          ? `${p.slice(0, p.indexOf('='))}=${credDigest(p.slice(p.indexOf('=') + 1))}`
+          : credDigest(p),
+      )
+      .join('; ')
+  }
+  const sp = v.indexOf(' ')
+  return name === 'authorization' && sp > 0
+    ? `${v.slice(0, sp)} ${credDigest(v.slice(sp + 1))}`
+    : credDigest(v)
+}
+type AppliedCapRequest = ReturnType<VerifyRpcServer['applyCapabilityInjection']>
+
 export abstract class VerifyRpcExchangeBase extends VerifyRpcSessionBase {
+  /** Blind host canaries: Plane-2 only sees `{{kovo_canary:<id>}}`; expansion happens on the outbound wire only. */
+  protected readonly canaryVault = createCanaryVault({
+    hmacKey: this.compositeSigningKey,
+    freshStateId: this.nonce,
+  })
+  /** Plane-1 host wire records (exact sent request, monotonic host seq, masked credential binding). */
+  protected readonly hostWireRecords = new Map<string, HostWireRecord>()
+  protected hostWireSeq = 0
+  protected readonly seamCounters = new Map<string, number>()
+
+  bumpSeamCounter(name: string, by = 1): void {
+    this.seamCounters.set(name, (this.seamCounters.get(name) ?? 0) + by)
+  }
+
+  /** Structured seam counters (universal prove, promoted capabilities, canary vault substitutions/redactions). */
+  getSeamCounters(): Record<string, number> {
+    return { ...Object.fromEntries(this.seamCounters), ...this.canaryVault.counters }
+  }
+
+  /** Deep Plane-2 scrub: every string leaving for the sandbox has plaintext canaries mapped back to handles. */
+  protected scrubPlane2View<T>(value: T, depth = 0): T {
+    if (typeof value === 'string') return scrubPlane2Body(this.canaryVault, value) as T
+    if (!value || typeof value !== 'object' || depth > SENTINEL_WALK_DEPTH) return value
+    if (Array.isArray(value)) return value.map(v => this.scrubPlane2View(v, depth + 1)) as T
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(value)) out[k] = this.scrubPlane2View(v, depth + 1)
+    return out as T
+  }
+
+  /** Acting principal of a prepared request: persona handle, consumed capability, or `anonymous`. */
+  protected wirePrincipal(applied: AppliedCapRequest): string {
+    return (
+      applied.brokerRequest.persona ?? applied.attestations[0]?.consumedCapabilityId ?? 'anonymous'
+    )
+  }
+
+  /** Expand blind canary handles on the outbound wire for this request's `(principal, arm, round)` binding. */
+  private expandCanaryWire(applied: AppliedCapRequest): AppliedCapRequest {
+    const req = applied.brokerRequest
+    const binding = {
+      persona: this.wirePrincipal(applied),
+      arm: req.sessionGroupRole ?? 'probe',
+      round: this.canaryVault.round,
+    }
+    const x = (t: string): string => expandCanaryRefsForWire(this.canaryVault, t, binding)
+    const headers = req.headers
+      ? Object.fromEntries(Object.entries(req.headers).map(([k, v]) => [k, x(v)]))
+      : undefined
+    return {
+      ...applied,
+      brokerRequest: {
+        ...req,
+        pathAndQuery: x(req.pathAndQuery),
+        ...(headers ? { headers } : {}),
+        ...(req.body !== undefined ? { body: x(req.body) } : {}),
+      },
+    }
+  }
+
+  /** Record the Plane-1 wire view of a sent exchange (raw credentials replaced by digests). */
+  protected recordHostWire(
+    exchangeId: string,
+    prep: { applied: AppliedCapRequest },
+    status: number,
+  ): void {
+    const req = prep.applied.brokerRequest
+    const personaObj = req.persona ? this.options.grant.personas?.get(req.persona) : undefined
+    // Structural credential set: exactly the headers the HOST injected (persona frame + capability custody).
+    const cred: Record<string, string> = {}
+    const frame = personaObj ? buildPersonaHeader(personaObj, req.origin) : null
+    for (const [k, v] of [
+      ...Object.entries(frame ?? {}),
+      ...Object.entries(prep.applied.injectedAuthHeaders),
+    ]) {
+      cred[k.toLowerCase()] = maskCredential(k.toLowerCase(), v)
+    }
+    const headers: Record<string, string> = {}
+    for (const [k, v] of Object.entries(req.headers ?? {}))
+      if (!Object.hasOwn(cred, k.toLowerCase())) headers[k.toLowerCase()] = v
+    const credKeys = Object.keys(cred).sort()
+    this.hostWireRecords.set(exchangeId, {
+      seq: ++this.hostWireSeq,
+      origin: req.origin,
+      method: req.method,
+      pathAndQuery: req.pathAndQuery,
+      status,
+      principal: this.wirePrincipal(prep.applied),
+      credentialFingerprint: credKeys.length
+        ? credDigest(JSON.stringify(credKeys.map(k => [k, cred[k]])))
+        : '',
+      requestHeaders: { ...headers, ...cred },
+      requestBody: req.body ?? null,
+    })
+  }
+
   protected abstract parseHttpArgs(
     ...args: Parameters<VerifyRpcServer['parseHttpArgs']>
   ): ReturnType<VerifyRpcServer['parseHttpArgs']>
@@ -302,10 +437,12 @@ export abstract class VerifyRpcExchangeBase extends VerifyRpcSessionBase {
 
   protected prepareCapRequest(args: Record<string, unknown>, nonce: string) {
     const parsed = this.parseHttpArgs(args)
-    const applied = this.applyCapabilityInjection(
-      parsed.brokerRequest,
-      parsed.requestMeta,
-      this.parseCapArg(args) ?? parsed.liftedCap,
+    const applied = this.expandCanaryWire(
+      this.applyCapabilityInjection(
+        parsed.brokerRequest,
+        parsed.requestMeta,
+        this.parseCapArg(args) ?? parsed.liftedCap,
+      ),
     )
     const consumedIds = applied.attestations.map(a => a.consumedCapabilityId)
     const cryptoAttestations = this.detectCryptoAttestationsForRequest(
@@ -439,6 +576,7 @@ export abstract class VerifyRpcExchangeBase extends VerifyRpcSessionBase {
           result.wireCredentialProvenance,
           authPlacement,
         )
+        this.recordHostWire(record.exchangeId, prep, result.status)
         const view = this.exchangeView(record, result, {
             consumedCapabilityId: prep.applied.attestation?.consumedCapabilityId ?? null,
             consumedCapabilities: prep.consumedIds,
@@ -446,17 +584,21 @@ export abstract class VerifyRpcExchangeBase extends VerifyRpcSessionBase {
             ...(proto === 'http2' ? { protocol: 'h2' as const } : {}),
           }),
           sentinel = findRedactedSentinel(args)
-        return sentinel
-          ? { ...view, redactedSentinelWarning: formatRedactedSentinelWarning(sentinel) }
-          : view
+        return this.scrubPlane2View(
+          sentinel
+            ? { ...view, redactedSentinelWarning: formatRedactedSentinelWarning(sentinel) }
+            : view,
+        )
       },
       error => {
-        const msg = this.scrub(
-          error instanceof Error
-            ? error.message
-            : proto === 'http2'
-              ? 'HTTP/2 exchange failed.'
-              : 'HTTP exchange failed.',
+        const msg = this.scrubPlane2View(
+          this.scrub(
+            error instanceof Error
+              ? error.message
+              : proto === 'http2'
+                ? 'HTTP/2 exchange failed.'
+                : 'HTTP exchange failed.',
+          ),
         )
         const isPolicyDeny =
           error instanceof BrokerDenied ||
@@ -590,6 +732,7 @@ export abstract class VerifyRpcExchangeBase extends VerifyRpcSessionBase {
             authPlacement,
           )
           this.getOrCreateProvenance(record.exchangeId, started).raceBatchId = raceBatchId
+          this.recordHostWire(record.exchangeId, prep, result.status)
           return {
             ...this.exchangeView(record, result, {
               consumedCapabilityId: prep.applied.attestation?.consumedCapabilityId ?? null,
@@ -599,16 +742,20 @@ export abstract class VerifyRpcExchangeBase extends VerifyRpcSessionBase {
             raceBatchId,
           }
         })
-        return this.scrubRecord({
-          mode: mode.mode,
-          fallbackReason: mode.fallbackReason,
-          raceBatchId,
-          summary: burst.summary,
-          results,
-        })
+        return this.scrubPlane2View(
+          this.scrubRecord({
+            mode: mode.mode,
+            fallbackReason: mode.fallbackReason,
+            raceBatchId,
+            summary: burst.summary,
+            results,
+          }),
+        )
       },
       error => {
-        const msg = this.scrub(error instanceof Error ? error.message : 'Race burst failed.'),
+        const msg = this.scrubPlane2View(
+            this.scrub(error instanceof Error ? error.message : 'Race burst failed.'),
+          ),
           dur = Math.max(0, this.nextHostTimestampMs() - started)
         const errorCode = /scope|denied|approval|forbidden|outside|header|tier/i.test(msg)
           ? ('denied' as const)

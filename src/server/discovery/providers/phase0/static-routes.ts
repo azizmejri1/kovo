@@ -15,7 +15,20 @@ import { phase0Host } from './host.ts'
 import { extractDynamicPathParams } from './js-harvest.ts'
 import { lineNumberAt, readRepoRegularFile, walkRepoFiles } from './repo-files.ts'
 import { routeKey } from './route-ranking.ts'
+import { extractServerActionDeclarations } from '../../route-ir/index.ts'
 import type { StaticExtractedRoute, StaticServerActionHint } from './types.ts'
+
+/** JS/TS sources the route-IR AST extractor parses for `'use server'` declarations. */
+const JS_TS_EXTS: ReadonlySet<string> = new Set([
+  '.ts',
+  '.tsx',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+  '.mts',
+  '.cts',
+])
 
 /** Identifier, dotted and hyphenated tokens of one source file (plus extension-less stems and sub-identifiers). */
 export function indexPageTokens(code: string): Set<string> {
@@ -189,28 +202,25 @@ function extractNextjsFileRoutes(ctx: StaticRouteFileContext): void {
 
   // 1c. Next.js "use server" Server Actions: NOT served at POST /_actions/<fn> (they invoke the
   // importing page route with a `Next-Action: <hash>` header). Record cleanly as metadata hints
-  // instead of minting synthetic /_actions/* HTTP routes that only produce 404 probe spam.
-  if (/['"]use server['"]/.test(code)) {
-    for (const m of code.matchAll(
-      /export\s+(?:async\s+)?function\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(/g,
-    )) {
-      const actionName = m[1]
-      const actionKey = `${rel}:${actionName}`
-      if (seenServerActions.has(actionKey)) continue
-      seenServerActions.add(actionKey)
-      const line = lineNumberAt(code, m.index ?? 0)
-      const pageRoute = inferServerActionPageRoute(rel, actionName)
-      frameworks.add('nextjs')
-      serverActions.push({
-        actionName,
-        framework: 'nextjs',
-        ...(pageRoute ? { pageRoute } : {}),
-        headerHint: 'Next-Action',
-        ...meta,
-        sinkKinds: [...new Set([...meta.sinkKinds, 'server_action'])],
-        codeLocation: { repo: repoName, file: rel, startLine: line, endLine: line + 5 },
-      })
-    }
+  // instead of minting synthetic /_actions/* HTTP routes that only produce 404 probe spam. The
+  // declarations come from the route-IR AST extractor (file-level exports + inline actions).
+  if (!JS_TS_EXTS.has(ctx.ext) || !code.includes('use server')) return
+  for (const action of extractServerActionDeclarations(rel, code)) {
+    const actionName = action.name
+    const actionKey = `${rel}:${actionName}`
+    if (seenServerActions.has(actionKey)) continue
+    seenServerActions.add(actionKey)
+    const pageRoute = inferServerActionPageRoute(rel, actionName)
+    frameworks.add('nextjs')
+    serverActions.push({
+      actionName,
+      framework: 'nextjs',
+      ...(pageRoute ? { pageRoute } : {}),
+      headerHint: 'Next-Action',
+      ...meta,
+      sinkKinds: [...new Set([...meta.sinkKinds, 'server_action'])],
+      codeLocation: { repo: repoName, file: rel, startLine: action.line, endLine: action.line + 5 },
+    })
   }
 }
 

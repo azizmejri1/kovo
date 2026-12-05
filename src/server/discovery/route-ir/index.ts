@@ -51,6 +51,8 @@ export interface ExtractRouteGuardIROptions {
   readonly files?: Iterable<RouteIRSourceFile> | ReadonlyMap<string, string>
   readonly budget?: Partial<RouteIRBudget>
   readonly signal?: AbortSignal
+  /** Root-relative deployed workspace roots (`resolveWorkspaceRootScope`); `null` / absent walks every unit. */
+  readonly allowedRelRoots?: readonly string[] | null
   /** Polyglot parser backend (optional SHA-256-pinned WASM grammars); default: built-in lexical scanner. */
   readonly polyglot?: PolyglotBackendOptions
 }
@@ -168,15 +170,29 @@ function bindServerActions(facts: readonly FileFacts[], graph: ImportGraph, sink
           if (!f) continue
           for (const a of actionsOf(f)) {
             bound.add(`${f.file}#${a.name}`)
-            sink.add({ protocol: 'server_action', framework: 'next-server-action', method: 'POST', path: route, file: f.file, line: a.line, guardChain: [], slots: a.slots, proven: depth === 1, action: a.name })
+            sink.add({
+              protocol: 'server_action', framework: 'next-server-action', method: 'POST', path: route, file: f.file, line: a.line,
+              guardChain: a.guardChain ?? [], slots: a.slots, proven: depth === 1, action: a.name,
+            })
           }
         }
       }
       frontier = nextFrontier
     }
   }
+  // Actions no page imports (client-component / aliased imports) are still reachable operations: emit them `inferred` on
+  // the root route instead of silently dropping them; the count stays as structured binding telemetry.
   let unbound = 0
-  for (const f of facts) for (const a of actionsOf(f)) if (!bound.has(`${f.file}#${a.name}`)) unbound++
+  for (const f of facts) {
+    for (const a of f.exportedActions) {
+      if (bound.has(`${f.file}#${a.name}`)) continue
+      unbound++
+      sink.add({
+        protocol: 'server_action', framework: 'next-server-action', method: 'POST', path: '/', file: f.file, line: a.line,
+        guardChain: a.guardChain ?? [], slots: a.slots, proven: false, action: a.name,
+      })
+    }
+  }
   return unbound
 }
 
@@ -276,12 +292,28 @@ function linkPolyglot(files: readonly PolyFile[], sink: RecordSink): { unresolve
   return { unresolved, depthDropped }
 }
 
+/**
+ * `'use server'` Server Action declarations of ONE JS/TS source (syntax-only AST): the exports of a file-level
+ * `'use server'` module plus inline `'use server'` functions, with their 1-based lines. A parse failure yields none.
+ */
+export function extractServerActionDeclarations(
+  path: string,
+  content: string,
+): ReadonlyArray<{ readonly name: string; readonly line: number }> {
+  try {
+    const facts = extractFileFacts(path, ts.createSourceFile(path, content, ts.ScriptTarget.Latest, true, scriptKind(path)))
+    return [...facts.exportedActions, ...facts.inlineActions].map(a => ({ name: a.name, line: a.line }))
+  } catch {
+    return []
+  }
+}
+
 /** Extract the unified route + guard IR for a repository root or an in-memory source set. */
 export function extractRouteGuardIR(options: ExtractRouteGuardIROptions): RouteIRResult {
   const budget: RouteIRBudget = { ...DEFAULT_ROUTE_IR_BUDGET, ...options.budget }
   const signal = options.signal
   const input = options.files ? selectRouteIRFiles(options.files, budget)
-    : options.root ? walkRouteIRFiles(options.root, budget, signal)
+    : options.root ? walkRouteIRFiles(options.root, budget, signal, options.allowedRelRoots)
       : { files: [], configs: [], truncated: [] }
   const parsed: ParsedSource[] = []
   const polyFiles: PolyFile[] = []

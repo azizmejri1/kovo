@@ -382,6 +382,7 @@
     "src/server/v8-oracle-families.ts": "kernel",
     "src/server/v8-oracle-hydrate.ts": "kernel",
     "src/server/engine/provider-circuit-breaker.ts": "runtime",
+    "src/server/engine/workspace-apps.ts": "discovery",
     "src/server/verify-claims.ts": "kernel",
     "src/server/verify-fix-predicate.ts": "kernel",
     "src/server/verify-prove-handlers.ts": "verify",

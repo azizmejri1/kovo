@@ -11,8 +11,8 @@ import { decodeTemplate, type CompiledRequestTemplate } from '../../protocol/req
 import type { SlotNode } from '../../protocol/slot-codec.ts'
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
 import { VERIFY_PAYLOAD_MAX_LEAF_DEPTH } from '../../run-safety-budgets.ts'
+import { BROKER_OWNED_HEADERS, CREDENTIAL_HEADERS } from '../../core/http/credential-headers.ts'
 import {
-  CREDENTIAL_HEADERS,
   detectHopMintedCredentialRef,
   extractFlightAwareJsonLeaves,
   NON_TENANT_HEADERS,
@@ -37,11 +37,8 @@ export const MAX_JSON_LEAVES = 4096
 const DETAIL_CHARS = 240
 // kovo-cap: render:longest single-token value treated as a closed-set (enum-shaped) slot value
 const ENUM_TOKEN_CHARS = 32
-const STRIPPED_TEMPLATE_HEADERS: ReadonlySet<string> = new Set([
-  ...'authorization proxy-authorization cookie content-length host'.split(' '),
-  ...CREDENTIAL_HEADERS,
-])
-const NON_BROKER_CRED_HEADERS: ReadonlySet<string> = new Set(['x-api-key', 'x-auth-token'])
+const isNonBrokerCredHeader = (name: string): boolean =>
+  CREDENTIAL_HEADERS.has(name) && name.startsWith('x-')
 const ENUM_SHAPE_RE = /^(?:[a-z0-9]+(?:[_.:-][a-z0-9]+)*|[A-Z0-9]+(?:[_.:-][A-Z0-9]+)*)$/
 export const ANON_PRINCIPAL = 'anon'
 
@@ -218,7 +215,7 @@ function templateOf(
   const attested = new Set<string>()
   for (const [k, v] of Object.entries(fact.requestHeaders)) {
     const lower = k.toLowerCase()
-    if (STRIPPED_TEMPLATE_HEADERS.has(lower)) continue
+    if (BROKER_OWNED_HEADERS.has(lower)) continue
     headers[k] = v
     if (allow?.has(lower) && !CREDENTIAL_HEADERS.has(lower)) attested.add(lower)
   }
@@ -516,7 +513,7 @@ function findStaticCredHeader(
   )
   for (const [k, v] of Object.entries(step.fact.requestHeaders)) {
     const lc = k.trim().toLowerCase()
-    if (v.trim() && NON_BROKER_CRED_HEADERS.has(lc) && !owned.has(lc) && !bound.has(lc)) return lc
+    if (v.trim() && isNonBrokerCredHeader(lc) && !owned.has(lc) && !bound.has(lc)) return lc
   }
   return null
 }
