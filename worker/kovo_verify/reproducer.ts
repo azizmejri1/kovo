@@ -7,15 +7,14 @@
  * host's `HostTranscriptAdjudicator` reads the HMAC-signed `HostFactLog` and adjudicates fail-closed
  * through the pure confirmation kernel. Universal host-settled proofs (`ctx.prove.{isolation,mutation,headerContract,
  * revocation,conservation}`) and `ctx.promoteCapability` reuse the staged SDK's ONE claim-recording implementation
- * (`createUniversalProveApi` / `promoteCapabilityVia` in `kovo_verify.ts`), so they behave exactly as in `VerifyContext`.
+ * (`createUniversalProveApi` / `promoteCapabilityVia` in `kovo_verify.ts`); their verdicts are settled host-side.
  */
 import { readFileSync, writeFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
-import type { BrowserExchange, HttpExchange, HttpOptions, HttpTarget, OobCheck, OobHandle, RaceBurstHopResult, RpcContext, RpcEnvelope, SealedCapabilityResult, VerifyClaim } from '../rpc-contract.ts'
+import type { BrowserExchange, HttpExchange, HttpOptions, HttpTarget, OobCheck, OobHandle, RaceBurstHopResult, RpcContext, RpcEnvelope, SealedCapabilityResult } from '../rpc-contract.ts'
 import {
   createUniversalProveApi,
   promoteCapabilityVia,
-  UNIVERSAL_PROVE_OPS,
   type PromoteCapabilityInput,
   type PromotedArm,
   type ProofHost,
@@ -101,9 +100,6 @@ export interface ReproducerContext {
   readonly summary: (meta: ReproducerSummaryInput) => ReproducerRunOutput
 }
 
-/** Universal `ctx.prove.*` method -> host RPC op: the staged SDK's table (one source, never re-declared). */
-export const REPRODUCER_PROVE_OPS = UNIVERSAL_PROVE_OPS
-
 export interface ReproducerRunOutput {
   readonly mode: 'plain_reproducer'
   readonly runtimeVersion: string
@@ -121,11 +117,9 @@ export interface ReproducerRunOutput {
     readonly parentPersona: string | null
     readonly kind: string
   }>
-  /** Claims recorded by claim-recording `ctx.prove.*` calls (same keep-on-ok / explain-on-fail rule as `VerifyContext`). */
-  readonly proofClaims?: readonly VerifyClaim[]
 }
 
-export type ReproducerRpcCaller = (op: string, args: Record<string, unknown>, timeoutMs?: number) => Promise<unknown>
+type ReproducerRpcCaller = (op: string, args: Record<string, unknown>, timeoutMs?: number) => Promise<unknown>
 
 interface RpcTransport { readonly socketPath: string; readonly token: string; readonly nonce: string }
 
@@ -349,22 +343,14 @@ export function createReproducerContext(opts?: {
     }
   }
 
-  // Same ProofHost contract as VerifyContext: accepted claims are kept; a failed proof's claims only explain the rejection.
-  const proofClaims: VerifyClaim[] = []
-  let lastFailedClaims: VerifyClaim[] = []
+  // Plain reproducers carry no claim DSL: the host settles every ctx.prove.* verdict itself (universal prove sink tap),
+  // so returned claims are not re-transported in the transcript summary.
   const proofHost: ProofHost = {
     callRpc: (op, args, timeoutMs) => callRpc(op, args, timeoutMs),
-    recordProofClaims: (ok, claims) => {
-      if (!claims.length) return
-      if (ok) {
-        lastFailedClaims = []
-        proofClaims.push(...claims)
-      } else lastFailedClaims = [...claims]
-    },
+    recordProofClaims: () => {},
   }
   const prove = createUniversalProveApi(proofHost)
   const promoteCapability: ReproducerContext['promoteCapability'] = input => promoteCapabilityVia(proofHost, input)
-  const effectiveProofClaims = (): VerifyClaim[] => (proofClaims.length > 0 ? [...proofClaims] : [...lastFailedClaims])
 
   const collectOutput = (meta: ReproducerSummaryInput = {}): ReproducerRunOutput => ({
     mode: 'plain_reproducer',
@@ -378,7 +364,6 @@ export function createReproducerContext(opts?: {
     oobTokens: [...oobTokens],
     raceBatchIds: [...raceBatchIds],
     derivedCredentials: [...derivedCredentials],
-    ...(effectiveProofClaims().length > 0 ? { proofClaims: effectiveProofClaims() } : {}),
   })
 
   const ctx: ReproducerContext = Object.freeze({

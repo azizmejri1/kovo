@@ -120,7 +120,6 @@ import {
   VERIFY_FINDING_PI_TOOL,
   VERIFY_FINDING_PROMPT_RULE,
 } from '../src/server/engine/tools/verify-finding.ts'
-import { REPRODUCER_PROVE_OPS } from '../worker/kovo_verify/reproducer.ts'
 import { PROMOTE_CAPABILITY_RPC_OP, UNIVERSAL_PROVE_OPS, VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
 import {
   UNIVERSAL_PROVE_SDK_METHODS,
@@ -1765,7 +1764,6 @@ test('Check 14: C23 — Mode D ctx.prove.* / ctx.promoteCapability: prompt guide
       const op = `prove.${m}`
       assert.ok(VERIFY_FINDING_MODE_D_PROVE_GUIDE.includes(`ctx.prove.${m}(`), `Mode D guide must teach ctx.prove.${m}`)
       assert.equal(UNIVERSAL_PROVE_OPS[m], op, `staged-SDK ctx.prove.${m} must send ${op}`)
-      assert.equal(REPRODUCER_PROVE_OPS[m], op, `plain reproducer ctx.prove.${m} must send ${op}`)
       assert.equal(unsupported(await rpcCall(rpc, op, {})), false, `VerifyRpcServer must dispatch ${op}`)
     }
     const promote = await rpcCall(rpc, PROMOTE_CAPABILITY_RPC_OP, { exchangeId: 'ex-unknown', leafPath: 'json:$.token' })

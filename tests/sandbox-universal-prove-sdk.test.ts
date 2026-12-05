@@ -47,7 +47,7 @@ import {
 import { prepareVerifyScript } from '../src/server/verify/script/verify-runner.ts'
 import { runVerifyScript } from '../worker/bridge.ts'
 import { UNIVERSAL_PROVE_OPS } from '../worker/kovo_verify/kovo_verify.ts'
-import { createReproducerContext, REPRODUCER_PROVE_OPS } from '../worker/kovo_verify/reproducer.ts'
+import { createReproducerContext } from '../worker/kovo_verify/reproducer.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
@@ -447,11 +447,6 @@ test(
 )
 
 test('SDK surface parity: the staged-SDK bridge, the plain reproducer runtime and the Mode D prompt teach the same ctx.prove.* methods', async () => {
-  assert.equal(
-    REPRODUCER_PROVE_OPS,
-    UNIVERSAL_PROVE_OPS,
-    'the reproducer reuses the staged SDK op table',
-  )
   for (const m of UNIVERSAL_PROVE_SDK_METHODS) {
     assert.equal(UNIVERSAL_PROVE_OPS[m], `prove.${m}`, `ctx.prove.${m} forwards to prove.${m}`)
     assert.ok(
@@ -484,7 +479,7 @@ test('SDK surface parity: the staged-SDK bridge, the plain reproducer runtime an
   assert.equal('exchange' in calls.at(-1)!.args, false)
 })
 
-test('reproducer ctx.prove.isolation / mutation share the staged SDK claim-recording contract (normalize, hydrate, keep-on-ok)', async () => {
+test('reproducer ctx.prove.isolation / mutation share the staged SDK proof-call contract (normalize, hydrate, route aliases)', async () => {
   const claim = (id: string) => ({ kind: 'status', exchangeId: id, expected: [200] }) as never
   let verdict = true
   const calls: Array<{ op: string; args: Record<string, unknown> }> = []
@@ -509,11 +504,6 @@ test('reproducer ctx.prove.isolation / mutation share the staged SDK claim-recor
   })
   verdict = false
   await ctx.prove.isolation({ route: '/a', probePersona: 'bob' })
-  assert.deepEqual(
-    collectOutput().proofClaims?.map(c => (c as { exchangeId?: string }).exchangeId),
-    ['ex-i1'],
-    'a rejected proof only explains itself',
-  )
   verdict = true
   const iso = await ctx.prove.isolation({
     route: '/a',
@@ -534,10 +524,10 @@ test('reproducer ctx.prove.isolation / mutation share the staged SDK claim-recor
   assert.equal(calls[2]!.op, 'prove.mutation')
   assert.equal(calls[2]!.args.readRoute, '/r', 'persisted-mutation route aliases apply')
   assert.deepEqual(calls[2]!.args.mutation, { method: 'POST', path: '/w' })
-  assert.deepEqual(
-    collectOutput().proofClaims?.map(c => (c as { exchangeId?: string }).exchangeId),
-    ['ex-i2', 'ex-m3'],
-    'accepted proofs record their claims',
+  assert.equal(
+    'proofClaims' in collectOutput(),
+    false,
+    'host-settled proofs are not re-transported in the transcript summary',
   )
   await assert.rejects(() => ctx.prove.isolation([] as never), /requires an argument object/)
 })
