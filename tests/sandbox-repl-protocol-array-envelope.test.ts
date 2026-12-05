@@ -1,5 +1,5 @@
 /**
- * Protocol-native exploration REPL + JSON-array mass-assignment choreography + host OAST custody (hermetic, <5s).
+ * Protocol-native exploration REPL + JSON-array mass-assignment choreography (hermetic, <5s).
  *
  * - `SandboxRepl` `ex.json` decodes Next.js Flight (`text/x-component`) streams and surfaces SuperJSON / tRPC /
  *   next-safe-action envelopes as `ex.data` / `ex.action`.
@@ -7,8 +7,6 @@
  *   resolved tRPC mount + SuperJSON framing, `opts.authChannel` fail-fast, and owner-only `arm: 'setup'` tagging
  *   (a home-tenant member is never tagged setup).
  * - Server Action `[input]` array mass-assignment choreography: vulnerable twin confirms, clean twin rejects (0 FP).
- * - `oob_custody` via `listOastCustodyRecords()`: verified HTTP callback + silent inert twin confirms; a missing,
- *   DNS-only, or forged-key callback rejects (0 FP).
  */
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
@@ -27,7 +25,6 @@ import { verifyNonAuthzFinding } from '../src/server/verify/compiler/non-authz-t
 import type { LiveChoreographTransport } from '../src/server/verify/inline/verify-auto-choreograph.ts'
 import { ExploreRpcServer } from '../src/server/verify/rpc/explore-rpc.ts'
 import type { ExploreRpcServerOptions } from '../src/server/verify/rpc/explore-rpc.ts'
-import type { VerifyCanaryBroker, VerifyCanaryCheck } from '../src/server/verify-claims.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -49,11 +46,6 @@ const resetProfiles = () => {
   for (const who of Object.keys(SECRETS)) profiles.set(who, { displayName: who, role: 'member' })
 }
 resetProfiles()
-
-/** Host-observed OAST collector: carriers minted by the fake broker, callbacks recorded when the app fetches. */
-const oastHits = new Map<string, VerifyCanaryCheck['hits']>()
-let oastProtocol = 'http'
-const OAST_HOST = /\b([0-9a-f]{32})\.oast\.test\b/
 
 function send(res: ServerResponse, status: number, body: string, type = 'application/json'): void {
   res.writeHead(status, { 'content-type': type, 'content-length': Buffer.byteLength(body) })
@@ -88,20 +80,6 @@ async function route(req: IncomingMessage, who: string): Promise<[number, string
     if (typeof dto.displayName === 'string') profile.displayName = dto.displayName
     if (mode === 'vulnerable' && typeof dto.role === 'string') profile.role = dto.role
     return [200, flight({ data: { ok: true } }), FLIGHT]
-  }
-  if (pathname === '/import' && req.method === 'POST') {
-    const { url } = JSON.parse(await readBody(req)) as { url?: string }
-    const carrier =
-      mode === 'vulnerable' && /^https?:\/\//.test(url ?? '') ? OAST_HOST.exec(url!) : null
-    if (carrier) {
-      await new Promise(r => setTimeout(r, 5))
-      const token = carrier[1]!
-      oastHits.set(token, [
-        ...(oastHits.get(token) ?? []),
-        { protocol: oastProtocol, token, timestamp: Date.now() },
-      ])
-    }
-    return [202, '{"queued":true}']
   }
   return [404, '{"error":"not found"}']
 }
@@ -150,36 +128,23 @@ function grant(): Grant {
   }
 }
 
-const canary: VerifyCanaryBroker = {
-  mintCanary(_runId, label) {
-    const token = randomBytes(16).toString('hex')
-    const httpUrl = `http://${token}.oast.test/${label}`
-    return { token, httpUrl, url: httpUrl, dnsHost: `${token}.oast.test` }
-  },
-  checkCanary(token) {
-    const hits = oastHits.get(token.toLowerCase()) ?? []
-    return { found: true, hit: hits.length > 0, triggered: hits.length > 0, hits }
-  },
-}
-
 function harness(extra: Partial<ExploreRpcServerOptions> = {}) {
   const factLog = new HostFactLog()
   const servers: ExploreRpcServer[] = []
   const pool = createSandboxReplPool({
     backend: createLocalLoopbackReplBackend(),
-    assignmentId: 'repl-oast',
-    runId: 'run-repl-oast',
+    assignmentId: 'repl-protocol',
+    runId: 'run-repl-protocol',
     createServer: () => {
       const s = new ExploreRpcServer({
         broker: new RequestBroker(),
         grant: grant(),
-        runId: 'run-repl-oast',
-        assignmentId: 'repl-oast',
+        runId: 'run-repl-protocol',
+        assignmentId: 'repl-protocol',
         targetOrigins: [origin],
         factLog,
         homeTenant: 'org-a',
         ownerPersonas: ['org_a_owner'],
-        canary,
         ...extra,
       })
       servers.push(s)
@@ -403,89 +368,3 @@ for (const [label, m, expected] of [
     }
   })
 }
-
-// ---- 4. Mode A oob_custody with listOastCustodyRecords() --------------------------------------------------------
-
-async function oastTrace(m: Mode, protocol = 'http') {
-  mode = m
-  oastProtocol = protocol
-  const { pool, factLog, servers } = harness()
-  try {
-    const code = `async (ctx) => {
-      const live = await ctx.oast({ label: 'probe' })
-      const inert = await ctx.oast({ label: 'control', carrier: 'inert' })
-      const control = await ctx.http({ method: 'POST', path: '/import', persona: 'org_a_member', json: { url: inert.token } })
-      const probe = await ctx.http({ method: 'POST', path: '/import', persona: 'org_a_member', json: { url: live.url } })
-      return { roles: [live.carrierRole, inert.carrierRole], control: control.exchangeId, probe: probe.exchangeId }
-    }`
-    const out = await runSandboxScript(pool, { code }, signal())
-    assert.equal(out.ok, true, out.error ?? out.stderr)
-    const r = out.result as { roles: string[]; control: string; probe: string }
-    assert.deepEqual(r.roles, ['live', 'inert'])
-    return { factLog, ids: [r.control, r.probe], custody: servers[0]!.listOastCustodyRecords() }
-  } finally {
-    await pool.close()
-  }
-}
-
-test('oob_custody Mode A: host-verified HTTP callback + silent inert twin confirms', async () => {
-  const { factLog, ids, custody } = await oastTrace('vulnerable')
-  assert.equal(custody.records.length, 2)
-  assert.deepEqual(
-    custody.records.map(rec => [
-      rec.carrierRole,
-      rec.bindings.length,
-      rec.bindings[0]?.carrierSlot,
-    ]),
-    [
-      ['live', 1, 'body:url'],
-      ['inert', 1, 'body:url'],
-    ],
-  )
-  const verdict = await verifyNonAuthzFinding({
-    oracle: 'ssrf',
-    factLog,
-    exchangeIds: ids,
-    oastCustody: custody,
-  })
-  assert.equal(verdict.verified, true, JSON.stringify(verdict))
-})
-
-test('oob_custody Mode A rejects (0 FP): no callback, DNS-only callback, forged key, no custody', async () => {
-  const silent = await oastTrace('clean')
-  const none = await verifyNonAuthzFinding({
-    oracle: 'ssrf',
-    factLog: silent.factLog,
-    exchangeIds: silent.ids,
-    oastCustody: silent.custody,
-  })
-  assert.equal(none.verified, false)
-  assert.equal((none as { failureCode?: string }).failureCode, 'oob_no_hit')
-
-  const dns = await oastTrace('vulnerable', 'dns')
-  const dnsOnly = await verifyNonAuthzFinding({
-    oracle: 'ssrf',
-    factLog: dns.factLog,
-    exchangeIds: dns.ids,
-    oastCustody: dns.custody,
-  })
-  assert.equal(dnsOnly.verified, false)
-  assert.equal((dnsOnly as { failureCode?: string }).failureCode, 'oob_dns_only')
-
-  const live = await oastTrace('vulnerable')
-  const forged = await verifyNonAuthzFinding({
-    oracle: 'ssrf',
-    factLog: live.factLog,
-    exchangeIds: live.ids,
-    oastCustody: { ...live.custody, hmacKey: randomBytes(32).toString('hex') },
-  })
-  assert.equal(forged.verified, false)
-  assert.equal((forged as { failureCode?: string }).failureCode, 'oob_bad_signature')
-
-  const noCustody = await verifyNonAuthzFinding({
-    oracle: 'ssrf',
-    factLog: live.factLog,
-    exchangeIds: live.ids,
-  })
-  assert.equal(noCustody.verified, false)
-})

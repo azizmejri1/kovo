@@ -22,9 +22,7 @@
  *
  * Catalog-seeded Turn 1: optional `surface` (static + live Server Actions, tRPC procedures, GraphQL operations,
  * resolved tRPC mount + SuperJSON flag) hydrates `ctx.actions()` / `ctx.nextAction(exportNameOrId, ...)` /
- * `ctx.trpc` framing, and an optional secret-free `personaLedger` backs `ctx.ids(persona?)`. Host OAST custody
- * (`ctx.oast` mints, carrying exchanges, collector callbacks) is exported via `listOastCustodyRecords()` for
- * `verifyNonAuthzFinding` (`oob_custody`); the HMAC key never reaches the container.
+ * `ctx.trpc` framing, and an optional secret-free `personaLedger` backs `ctx.ids(persona?)`.
  *
  * Owner calls are auto-tagged `arm: 'setup'` (seeding the caller's own data is setup, not a probe) unless the
  * script set an explicit arm: explicit `ownerPersonas` only; with no owner set, home-tenant personas that are not
@@ -38,11 +36,6 @@
 import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { relative, resolve, sep } from 'node:path'
 import type { HostFactLog } from '../../host-fact-log.ts'
-import {
-  OastCustodyLedger,
-  type OastCarrierRole,
-  type OastCustodySnapshot,
-} from '../compiler/oast-custody.ts'
 import { decodeProtocolRequest } from '../../protocol/operation-ir.ts'
 import type { ProtocolTransport } from '../../protocol/operation-ir.ts'
 import { redact } from '../../redact.ts'
@@ -211,14 +204,12 @@ export class ExploreRpcServer extends VerifyRpcServer {
   private readonly sealedSelectors = new Map<string, string>()
   private readonly ownerSet: ReadonlySet<string>
   private readonly identities: ScanPersonaIdentityIndex
-  private readonly oastLedger: OastCustodyLedger
 
   constructor(options: ExploreRpcServerOptions) {
     super(options)
     this.explore = options
     this.ownerSet = new Set(options.ownerPersonas ?? [])
     this.identities = scanPersonaIdentityIndex(options.grant.personas?.values())
-    this.oastLedger = new OastCustodyLedger(options.runId)
   }
 
   /** Monotonic position in the exchange log (pass to `exchangesSince` to slice one script run). */
@@ -282,7 +273,7 @@ export class ExploreRpcServer extends VerifyRpcServer {
         return this.handleRace({ ...args, requests: tagged }, nonce)
       }
       case 'ctx.oast':
-        return this.mintOast(args)
+        return this.handleOob(args)
       case 'ctx.canary':
         return this.handleMintTenancyCanary(args)
       case 'ctx.deriveCredential':
@@ -499,44 +490,6 @@ export class ExploreRpcServer extends VerifyRpcServer {
     assertAuthChannel(raw, handle ? this.options.grant.personas?.get(handle) : undefined)
     this.guardPersonaGrant(shaped)
     return this.withAutoArm(shaped)
-  }
-
-  /** `ctx.oast({ label, carrier?: 'live' | 'inert' })`: broker canary mint recorded into host OAST custody. */
-  private async mintOast(args: Record<string, unknown>): Promise<unknown> {
-    const action = typeof args.action === 'string' ? args.action : 'mint'
-    if (action !== 'mint') return this.handleOob(args)
-    const role: OastCarrierRole = args.carrier === 'inert' ? 'inert' : 'live'
-    const mintedAtMs = Date.now()
-    const minted = asRecord(await this.handleOob(args)) ?? {}
-    if (typeof minted.token === 'string') this.oastLedger.recordMint(minted.token, role, mintedAtMs)
-    return { ...minted, carrierRole: role }
-  }
-
-  /**
-   * Host-only OAST custody for `verifyNonAuthzFinding` (`oob_custody`): the session HMAC key, every minted carrier
-   * bound (kernel-format token) to the recorded exchanges that carried it, and the collector callbacks observed.
-   */
-  listOastCustodyRecords(): OastCustodySnapshot {
-    const canary = this.options.canary
-    const exchanges = this.transcript.list().flatMap(rec =>
-      RECORDED_OPS.has(rec.op) && rec.request
-        ? [
-            {
-              exchangeId: rec.exchangeId,
-              origin: rec.request.origin,
-              method: rec.request.method,
-              pathAndQuery: rec.request.pathAndQuery,
-              headers: rec.request.headers,
-              body: this.exchangeProvenance.get(rec.exchangeId)?.rawRequestBody ?? null,
-              startedAtMs: rec.startedAt,
-              durationMs: rec.durationMs,
-            },
-          ]
-        : [],
-    )
-    const callbacksOf = (carrier: string) =>
-      canary ? canary.checkCanary(carrier, { runId: this.options.runId }).hits : []
-    return this.oastLedger.snapshot(exchanges, callbacksOf, Date.now())
   }
 
   /** Caller persona's tenant + grantor privilege (typed privilege, explicit owner set, or home-tenant owner). */

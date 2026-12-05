@@ -55,7 +55,6 @@ import {
   type WriterPersona,
   type ChoreoOutcome,
 } from './non-authz-protocol-choreo.ts'
-import { oobCustodyFromOast, type OastCustodySnapshot } from './oast-custody.ts'
 import {
   decodeResponseJson,
   extractProtocolInputScope,
@@ -144,8 +143,6 @@ export interface VerifyNonAuthzInput {
   readonly transport?: LiveChoreographTransport
   /** Low-privilege authenticated personas (lowest first) an anonymous cited authority-twin write is re-issued under. */
   readonly writerPersonas?: readonly WriterPersona[]
-  /** Host OAST custody (`ExploreRpcServer.listOastCustodyRecords()`): HMAC key, minted carriers, observed callbacks. */
-  readonly oastCustody?: OastCustodySnapshot
   readonly runScriptProof?: NonAuthzScriptProofRunner
   readonly sink?: FindingSink
   readonly secrets?: readonly NamedSecret[]
@@ -198,13 +195,11 @@ function jwtTamperKind(
 /**
  * Project host-recorded `HostFactLog` exchanges into a typed `NonAuthzCustodyRequest` without synthesizing
  * any missing host custody facts (the pure kernel oracle rejects fail-closed and names `missingEvidence`).
- * `oob_custody` binds the cited carrier exchange to host OAST custody (`oastCustody`) when one carried a mint.
  */
 export function buildNonAuthzCustodyFromFactLog(
   oracle: NonAuthzOracleId,
   facts: readonly Readonly<HostExchangeFact>[],
   runId = 'verify_finding',
-  oastCustody?: OastCustodySnapshot,
 ): NonAuthzCustodyRequest {
   const family = NON_AUTHZ_ORACLE_FAMILY[oracle]!
   const last = facts.at(-1)
@@ -274,8 +269,6 @@ export function buildNonAuthzCustodyFromFactLog(
       return { family: 'timing_dose', input: { mechanism, trials } }
     }
     case 'oob_custody': {
-      const custody = oastCustody ? oobCustodyFromOast(oracle, facts, oastCustody) : null
-      if (custody) return custody
       const started = last?.startedAt ?? last?.timestampMs ?? Number.NaN
       return {
         family: 'oob_custody',
@@ -662,7 +655,7 @@ export async function verifyNonAuthzFinding(
       req = choreo.request
       facts = choreo.facts
     } else {
-      req = buildNonAuthzCustodyFromFactLog(input.oracle, facts, input.runId, input.oastCustody)
+      req = buildNonAuthzCustodyFromFactLog(input.oracle, facts, input.runId)
     }
   } catch (err) {
     if (!(err instanceof NonAuthzLeafDepthExceededError)) throw err
