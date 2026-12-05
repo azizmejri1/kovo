@@ -21,6 +21,7 @@ import {
 import {
   planSwarmWorkUnits,
   routeModuleOf,
+  SWARM_WHITEBOX_AUDIT_UNITS,
   SwarmBlackboard,
   type SwarmBlackboardEvent,
 } from '../src/server/engine/swarm-blackboard.ts'
@@ -68,6 +69,11 @@ const completeAll: SwarmWorkerTurnDriver = async () => ({
   actions: [{ tool: 'complete', reason: 'done' }],
 })
 const noTools: SwarmToolExecutor = async () => '{"ok":true}'
+
+/** Hunter kickoff message (the per-worker header) and the focus module it names. */
+const kickoffOf = (req: SwarmWorkerTurnRequest): string =>
+  String(req.messages.find(m => String(m.content).includes('--- Worker '))?.content ?? '')
+const focusOf = (kickoff: string): string => /Focus: (\S+) on/.exec(kickoff)?.[1] ?? ''
 
 function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
   let timer: NodeJS.Timeout | undefined
@@ -236,6 +242,52 @@ describe('SwarmBlackboard', () => {
       /tRPC mutation team\.delete/,
     )
     assert.equal(renderModuleFocusLeads(index, { origin: A, module: 'static' }), '')
+  })
+
+  it('prepends the Wave-0 wb-audit source-first units only when a repo is mounted', () => {
+    const routes = [route(A, 'POST', '/orders'), route(B, 'GET', '/b-static')]
+    const auditModules = SWARM_WHITEBOX_AUDIT_UNITS.map(u => u.module)
+    assert.deepEqual(auditModules, [
+      'wb-audit/tenant-scoping',
+      'wb-audit/rbac-and-escalation',
+      'wb-audit/mutations-actions-and-uploads',
+    ])
+    const whiteBox = planSwarmWorkUnits([A, B], routes, [], { whiteBox: true })
+    assert.deepEqual(
+      whiteBox.map(u => `${u.origin}|${u.module}`),
+      [...auditModules.map(m => `${A}|${m}`), `${A}|orders`, `${B}|b-static`],
+    )
+    const blackBox = planSwarmWorkUnits([A, B], routes)
+    assert.ok(blackBox.every(u => !u.module.startsWith('wb-audit/')))
+    assert.deepEqual(planSwarmWorkUnits([], routes, [], { whiteBox: true }), [])
+  })
+
+  it('ranks live mutating / policy-lead modules ahead of read-only and observed all-404 modules', () => {
+    const routes = [
+      route(A, 'POST', '/growth'),
+      route(A, 'GET', '/reports/{id}'),
+      route(A, 'POST', '/orders'),
+      route(A, 'GET', '/members'),
+      route(B, 'GET', '/landing'),
+      route(B, 'GET', '/docs'),
+    ]
+    const observations = [
+      { origin: A, pathTemplate: '/growth', status: 404 },
+      { origin: A, pathTemplate: '/growth/plans', status: 404 },
+      { origin: A, pathTemplate: '/reports/7', status: 200 },
+      { origin: A, pathTemplate: '/members' },
+      { origin: B, pathTemplate: '/landing', status: 404 },
+    ]
+    const units = planSwarmWorkUnits(
+      [A, B],
+      routes,
+      [{ pathTemplate: 'POST /members/{id}/promote', tier: 0, label: 'role-guard lead' }],
+      { observations },
+    )
+    assert.deepEqual(
+      units.map(u => `${u.origin}|${u.module}`),
+      [`${A}|members`, `${B}|docs`, `${A}|orders`, `${A}|reports`, `${B}|landing`, `${A}|growth`],
+    )
   })
 })
 
@@ -826,5 +878,117 @@ describe('SwarmCoordinator', () => {
     )
     assert.ok(!events.includes('swarm.stall_circuit_open'))
     assert.equal(result.workers.filter(w => w.role === 'hunter').length, 6)
+  })
+
+  it('schedules wb-audit units first with a source-first kickoff when the knowledge index carries a mounted repo', async () => {
+    const routes = [route(A, 'POST', '/orders'), route(A, 'GET', '/reports/{id}')]
+    const index = buildAppKnowledgeIndex({
+      routes,
+      codeGraph: {
+        stats: { filesIndexed: 1, symbolsIndexed: 1, languages: ['typescript'], truncated: false },
+        routeHandlers: [
+          {
+            framework: 'express',
+            method: 'POST',
+            path: '/orders',
+            handler: 'createOrder',
+            file: 'src/orders.ts',
+            line: 3,
+            language: 'typescript',
+            middleware: [],
+          },
+        ],
+      },
+    })
+    const kickoffs: string[] = []
+    const driver: SwarmWorkerTurnDriver = async req => {
+      if (req.role === 'hunter' && req.turn === 1) kickoffs.push(kickoffOf(req))
+      return completeAll(req)
+    }
+    const common = {
+      origins: [A],
+      routes,
+      executeTool: noTools,
+      hunterPoolMin: 1,
+      hunterPoolMax: 1,
+    } as const
+    await runSwarm({
+      ...common,
+      runId: 'r-wb-audit',
+      knowledge: index,
+      driver,
+      transcript: memorySink(),
+    })
+    assert.deepEqual(kickoffs.map(focusOf), [
+      'wb-audit/tenant-scoping',
+      'wb-audit/rbac-and-escalation',
+      'wb-audit/mutations-actions-and-uploads',
+      'orders',
+      'reports',
+    ])
+    const [audit, , , orders] = kickoffs
+    assert.match(audit!, /Source-first audit unit/)
+    assert.match(audit!, /repo_bash/)
+    assert.match(audit!, /run_sandbox_script/)
+    assert.match(audit!, /verify_finding IMMEDIATELY/)
+    assert.match(audit!, /nextHint/)
+    assert.match(audit!, /missing tenant\/org\/workspace\/environment/)
+    assert.doesNotMatch(audit!, /Work this module before complete/)
+    assert.match(orders!, /Work this module before complete/)
+    assert.doesNotMatch(orders!, /Source-first audit unit/)
+
+    kickoffs.length = 0
+    await runSwarm({
+      ...common,
+      runId: 'r-black-box',
+      knowledge: knowledge(routes),
+      driver,
+      transcript: memorySink(),
+    })
+    assert.deepEqual(kickoffs.map(focusOf), ['orders', 'reports'])
+  })
+
+  it('demotes a queued module once broker traffic observes it all-404', async () => {
+    const routes = [
+      route(A, 'POST', '/orders'),
+      route(A, 'GET', '/growth'),
+      route(A, 'GET', '/reports/{id}'),
+    ]
+    const seen: string[] = []
+    const driver: SwarmWorkerTurnDriver = async req => {
+      if (req.role !== 'hunter') return completeAll(req)
+      const focus = focusOf(kickoffOf(req))
+      if (req.turn === 1) seen.push(focus)
+      if (focus === 'orders' && req.turn === 1)
+        return { actions: [{ tool: 'http_send', origin: A }] }
+      return completeAll(req)
+    }
+    const executeTool: SwarmToolExecutor = async () => ({
+      result: '{"ok":true}',
+      observations: [
+        {
+          source: 'request_broker',
+          origin: A,
+          method: 'GET',
+          pathTemplate: '/growth',
+          status: 404,
+        },
+      ],
+    })
+    const events: string[] = []
+    await runSwarm({
+      runId: 'r-dead-module',
+      origins: [A],
+      routes,
+      knowledge: knowledge(routes),
+      driver,
+      executeTool,
+      transcript: memorySink(),
+      hunterPoolMin: 1,
+      hunterPoolMax: 1,
+      onEvent: kind => events.push(kind),
+    })
+    assert.deepEqual(seen, ['orders', 'reports', 'growth'])
+    assert.equal(events.filter(e => e === 'unit_demoted_dead_module').length, 1)
   })
 })

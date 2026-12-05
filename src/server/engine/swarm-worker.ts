@@ -41,6 +41,7 @@ import {
   type AppKnowledgeKind,
 } from './app-knowledge-index.ts'
 import {
+  isWhiteboxAuditModule,
   routeModuleOf,
   SWARM_UNIT_TIER,
   swarmErrorText,
@@ -281,18 +282,17 @@ function renderSystemPrompt(host: SwarmWorkerHost): string {
  */
 function renderWorkerKickoff(spec: SwarmWorkerSpec, knowledge: AppKnowledgeIndex): ContextMessage {
   const focus = spec.focus ? `Focus: ${spec.focus.module} on ${spec.focus.origin}.` : ''
-  const leads = spec.focus ? renderModuleFocusLeads(knowledge, spec.focus) : ''
+  const audit = spec.focus !== undefined && isWhiteboxAuditModule(spec.focus.module)
+  const leads = spec.focus && !audit ? renderModuleFocusLeads(knowledge, spec.focus) : ''
+  const rule = audit
+    ? WHITEBOX_AUDIT_KICKOFF_RULE
+    : spec.focus
+      ? FOCUS_VERIFY_BEFORE_COMPLETE_RULE
+      : ''
   const header = `--- Worker ${spec.workerId} (${spec.role}) ---`
   return {
     role: 'user',
-    content: [
-      knowledge.turnOneBriefing,
-      header,
-      focus,
-      leads,
-      spec.focus ? FOCUS_VERIFY_BEFORE_COMPLETE_RULE : '',
-      spec.brief,
-    ]
+    content: [knowledge.turnOneBriefing, header, focus, leads, rule, spec.brief]
       .filter(Boolean)
       .join('\n'),
   }
@@ -305,6 +305,15 @@ const FOCUS_VERIFY_BEFORE_COMPLETE_RULE =
   'verify_finding IMMEDIATELY citing the exact recorded exchangeIds (victim setup first, attacker probe last), or ' +
   'record victim setup + attacker probe + readback in ONE run_sandbox_script and pass its scriptRunId. Call ' +
   'complete() only after every such observation has a verify_finding verdict.'
+
+/** `wb-audit/*` source-first auditors: read the handlers, prove the missing check live, verify before complete. */
+const WHITEBOX_AUDIT_KICKOFF_RULE =
+  'Source-first audit unit (white-box): start in the mounted repo, not from URL prefixes. In your first 3-5 turns use ' +
+  'repo_bash / repo_search / grep_source / read_source to locate the handlers and queries for the bug class below and ' +
+  'read their authorization and scoping checks. For each missing check, build a 3-request run_sandbox_script proof ' +
+  '(victim setup, attacker probe, readback) against the live origin. The moment you observe ANY live anomaly, call ' +
+  'verify_finding IMMEDIATELY with its scriptRunId (or the exact exchangeIds); on reject, follow its nextHint and ' +
+  'retry. NEVER call complete() after observing a live anomaly without a verify_finding attempt.'
 
 interface LoopState {
   spawned: number

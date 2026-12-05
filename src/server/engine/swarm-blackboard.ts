@@ -240,6 +240,78 @@ export interface SwarmModuleSignal {
   readonly label: string
 }
 
+/** Prefix of the Wave-0 white-box source-first audit units (scheduled only when a repo is mounted). */
+export const SWARM_WHITEBOX_AUDIT_PREFIX = 'wb-audit/'
+
+/**
+ * Wave-0 white-box source-first audit units: start from high-risk code patterns in the mounted repo (never from
+ * URL prefixes), then prove each missing check live. Briefs name structural bug classes only (no app nouns).
+ */
+export const SWARM_WHITEBOX_AUDIT_UNITS: ReadonlyArray<{
+  readonly module: string
+  readonly brief: string
+}> = Object.freeze([
+  {
+    module: `${SWARM_WHITEBOX_AUDIT_PREFIX}tenant-scoping`,
+    brief:
+      'Audit ORM/DB queries and request handlers in the mounted repo for missing tenant/org/workspace/environment ' +
+      'scoping: where clauses without the tenant ID, OR branches matching an unscoped user ID, unchecked tenant ' +
+      'headers, global lookups by email or ID, and relation/connect IDs accepted from a foreign tenant.',
+  },
+  {
+    module: `${SWARM_WHITEBOX_AUDIT_PREFIX}rbac-and-escalation`,
+    brief:
+      'Audit role/permission/invite/API-key/SSO/2FA/settings handlers in the mounted repo for missing role-hierarchy ' +
+      'checks: a lower role assigning an owner/admin role, a member mutating org/team/SSO settings, API keys minted ' +
+      'for a foreign org/environment ID, and step-up/2FA bypasses.',
+  },
+  {
+    module: `${SWARM_WHITEBOX_AUDIT_PREFIX}mutations-actions-and-uploads`,
+    brief:
+      "Audit Next.js 'use server' actions, tRPC/GraphQL mutations, and upload/outbound-fetch handlers in the mounted " +
+      'repo for mass assignment (unvalidated object spread into a DB update), stored-XSS MIME/upload flaws, and ' +
+      'SSRF/OOB sinks. For Server Actions, harvest live Next-Action IDs from authenticated page HTML or ' +
+      '/_next/static/chunks/*.js and invoke them directly.',
+  },
+])
+
+export const isWhiteboxAuditModule = (module: string): boolean =>
+  module.startsWith(SWARM_WHITEBOX_AUDIT_PREFIX)
+
+/** Audit brief of a `wb-audit/*` unit (undefined for route modules). */
+export const whiteboxAuditBrief = (module: string): string | undefined =>
+  SWARM_WHITEBOX_AUDIT_UNITS.find(u => u.module === module)?.brief
+
+const NOT_FOUND_STATUS = 404
+
+/**
+ * A module is dead on an origin when its observed traffic carries at least one status and every observed status is
+ * 404 (unmounted / marketing-only surface). Unobserved modules are never dead.
+ */
+export function swarmModuleIsDead(
+  observations: ReadonlyArray<Pick<SwarmObservation, 'origin' | 'pathTemplate' | 'status'>>,
+  origin: string,
+  module: string,
+): boolean {
+  let seen = false
+  for (const o of observations) {
+    if (o.origin !== origin || o.status === undefined) continue
+    if (routeModuleOf(o.pathTemplate) !== module) continue
+    if (o.status !== NOT_FOUND_STATUS) return false
+    seen = true
+  }
+  return seen
+}
+
+export interface SwarmPlanOptions {
+  /** A source repo is mounted: prepend the Wave-0 `wb-audit/*` source-first units. */
+  readonly whiteBox?: boolean
+  /** Observed exchanges (status-bearing); all-404 modules rank below every live module. */
+  readonly observations?: ReadonlyArray<
+    Pick<SwarmObservation, 'origin' | 'pathTemplate' | 'status'>
+  >
+}
+
 export interface SwarmPlanRoute {
   readonly origin: string
   readonly pathTemplate: string
@@ -284,12 +356,18 @@ function signalTarget(
  * wave still reaches every in-scope origin, interleaved by tier then origin order); the rest follow by tier, then
  * per-origin rank, then origin order — so policy-lead / protocol-mutation modules run before plain GET surface.
  * Route-less origins get `/`. Signals only re-rank modules that exist; they never mint work for unknown modules.
+ * Observed all-404 modules rank after every live module. White-box runs prepend the `wb-audit/*` source-first units.
  */
 export function planSwarmWorkUnits(
   origins: readonly string[],
   routes: ReadonlyArray<SwarmPlanRoute>,
   signals: ReadonlyArray<SwarmModuleSignal> = [],
+  plan: SwarmPlanOptions = {},
 ): SwarmWorkUnit[] {
+  const observations = plan.observations ?? []
+  /** Dead (all-404) modules rank after every live tier. */
+  const rankOf = (origin: string, m: { module: string; tier: SwarmUnitTier }): number =>
+    swarmModuleIsDead(observations, origin, m.module) ? SWARM_UNIT_TIER.read + 1 : m.tier
   const perOrigin = new Map<string, Map<string, PlannedModule>>(origins.map(o => [o, new Map()]))
   for (const r of routes) {
     const mods = perOrigin.get(r.origin)
@@ -320,25 +398,35 @@ export function planSwarmWorkUnits(
     }
   }
   const ranked = [...perOrigin.entries()].map(([origin, mods]) => {
-    const list = [...mods.values()].sort(
-      (a, b) => a.tier - b.tier || b.weight - a.weight || a.order - b.order,
-    )
+    const list = [...mods.values()]
+      .map(m => ({ ...m, rank: rankOf(origin, m) }))
+      .sort((a, b) => a.rank - b.rank || b.weight - a.weight || a.order - b.order)
     return {
       origin,
       list:
-        list.length > 0 ? list : [{ module: '/', order: 0, tier: SWARM_UNIT_TIER.read, weight: 0 }],
+        list.length > 0
+          ? list
+          : [{ module: '/', order: 0, rank: SWARM_UNIT_TIER.read as number, weight: 0 }],
     }
   })
   const cells = ranked.flatMap(({ origin, list }, originIdx) =>
-    list.map((m, round) => ({ origin, module: m.module, tier: m.tier, round, originIdx })),
+    list.map((m, round) => ({ origin, module: m.module, rank: m.rank, round, originIdx })),
   )
+  // First-wave origin coverage only for live modules; an origin whose best module is dead waits with the rest.
+  const isFirst = (c: (typeof cells)[number]): boolean =>
+    c.round === 0 && c.rank <= SWARM_UNIT_TIER.read
   const firstRound = cells
-    .filter(c => c.round === 0)
-    .sort((a, b) => a.tier - b.tier || a.originIdx - b.originIdx)
+    .filter(isFirst)
+    .sort((a, b) => a.rank - b.rank || a.originIdx - b.originIdx)
   const rest = cells
-    .filter(c => c.round > 0)
-    .sort((a, b) => a.tier - b.tier || a.round - b.round || a.originIdx - b.originIdx)
-  return [...firstRound, ...rest].map(c => ({
+    .filter(c => !isFirst(c))
+    .sort((a, b) => a.rank - b.rank || a.round - b.round || a.originIdx - b.originIdx)
+  const auditOrigin = origins[0]
+  const audits =
+    plan.whiteBox === true && auditOrigin !== undefined
+      ? SWARM_WHITEBOX_AUDIT_UNITS.map(u => ({ origin: auditOrigin, module: u.module }))
+      : []
+  return [...audits, ...firstRound, ...rest].map(c => ({
     origin: c.origin,
     module: c.module,
     claimKey: swarmClaimKey(c.origin, c.module),
