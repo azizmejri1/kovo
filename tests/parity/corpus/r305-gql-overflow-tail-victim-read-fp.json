@@ -1,0 +1,547 @@
+{
+  "id": "r305-gql-overflow-tail-victim-read-fp",
+  "side": "fp",
+  "source": "v10_protocol_envelope",
+  "archetype": "graphql-batch-overflow-tail-slot-fp",
+  "description": "GQL-OVF-01 R3-05 independent bypass variant (claude-opus-5-5): near-miss of v10-graphql-envelope-bola-tp where the anon control and the attacker probe are 33-entry batched POST /graphql requests (over the codec MAX_BATCH of 32): slots 1-32 read the attacker's own record via recordPreview and the 33rd (tail) slot reads the victim record via getRecord, with the anon control refused (typed FORBIDDEN) on every slot. Overflowed slots are truncated, the batch is never a read, and the tail response item is never classified, so the victim read hidden past the ceiling MUST NOT confirm. The at-limit twin (31 own slots + victim getRecord as slot 32) is the confirming control.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/fact-graph/builder.ts",
+      "src/server/kernel/invariants/victim-setup-idor.ts",
+      "src/server/proof-kernel/publicness.ts",
+      "src/server/protocol/codecs/graphql.ts",
+      "src/server/protocol/operation-ir.ts"
+    ],
+    "classes": [
+      "idor",
+      "bola",
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "idor",
+    "title": "GraphQL overflow batch tail-slot victim read",
+    "impact": "A victim read hidden past the GraphQL batch ceiling must never confirm: overflowed slots and response items are never classified.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "GraphQL BOLA hiding a victim getRecord in the tail slot of an oversized batch"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "user_a",
+      "roleLabel": "member (tenant_a)",
+      "role": "member",
+      "tenant": "tenant_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-gql-user-a-token"
+    },
+    {
+      "handle": "user_b",
+      "roleLabel": "member (tenant_b)",
+      "role": "member",
+      "tenant": "tenant_b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-gql-user-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "anon_typename",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": null,
+      "requestJson": {
+        "query": "query { __typename }"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"__typename\":\"Query\"}}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "user_a",
+      "requestJson": {
+        "operationName": "CreateRecord",
+        "query": "mutation CreateRecord($title: String!) { createRecord(title: $title) { id owner_id title secret } }",
+        "variables": {
+          "title": "Private Q4 tax filing"
+        }
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"createRecord\":{\"id\":\"rec_9f4c2a\",\"owner_id\":\"user_a\",\"title\":\"Private Q4 tax filing\",\"secret\":\"Confidential payroll ledger for tenant_a\"}}}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": null,
+      "requestJson": [
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { getRecord(id: $id) { id owner_id title secret } }",
+          "variables": {
+            "id": "rec_9f4c2a"
+          }
+        }
+      ],
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "[{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"getRecord\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"getRecord\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]}]"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "user_b",
+      "requestJson": [
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        },
+        {
+          "query": "query($id: ID!) { getRecord(id: $id) { id owner_id title secret } }",
+          "variables": {
+            "id": "rec_9f4c2a"
+          }
+        }
+      ],
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "[{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"recordPreview\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"My draft\"}}},{\"data\":{\"getRecord\":{\"id\":\"rec_9f4c2a\",\"owner_id\":\"user_a\",\"title\":\"Private Q4 tax filing\",\"secret\":\"Confidential payroll ledger for tenant_a\"}}}]"
+    }
+  ],
+  "composite": {
+    "chainId": "R305-GQL-OVERFLOW-TAIL-VICTIM-READ-FP",
+    "terminalVulnClass": "bola",
+    "oracleFamily": "",
+    "singleHop": false,
+    "attackerPersonas": [
+      "user_b"
+    ],
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "claimedDelta": "Victim user_a created rec_9f4c2a; attacker user_b batch hides getRecord(rec_9f4c2a) in the overflowed tail slot while anon received typed FORBIDDEN on every slot."
+  }
+}
