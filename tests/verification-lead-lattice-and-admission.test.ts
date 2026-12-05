@@ -653,7 +653,11 @@ test('premise citation errors are premise_gap: never poison a pending lead, admi
   ]) {
     assert.equal(classifyKernelRejectCode(code), 'premise_gap', code)
   }
-  for (const code of ['probe_not_ok', 'canary_absent_from_probe_data', 'actor_role_not_below_required']) {
+  for (const code of [
+    'probe_not_ok',
+    'canary_absent_from_probe_data',
+    'actor_role_not_below_required',
+  ]) {
     assert.equal(classifyKernelRejectCode(code), 'refuted', code)
   }
   const miscited = rbacSnapshot({ premise: MISCITED_GUARD })
