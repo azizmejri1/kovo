@@ -11,8 +11,8 @@ import type { EvidenceFactGraph, FactExchange } from '../fact-graph/types.ts'
 import { isVolatileStateKey } from './effect-typing.ts'
 import {
   ROLE_FIELD_RE, assessCapabilityDominance, buildCapabilityLattice, collectSubjectIds, containsToken, credKey, credPair, evaluateSuperiorTargetMutation,
-  extractBoundRole, extractTargetHint, findFieldValue, intraTenantRoleRank, isBenignFieldOnlyPatch, isGraphqlNullDelete, pathHasSegment, probeRequestedRole,
-  samePathAndQuery, serializedState,
+  extractBoundRole, extractTargetHint, findFieldValue, intraTenantRoleRank, isBenignFieldOnlyPatch, isGraphqlNullDelete,
+  isNonSelfLatticeSubject, pathHasSegment, probeRequestedRole, samePathAndQuery, serializedState,
 } from './intra-tenant-rbac-helpers.ts'
 import {
   buildOracleFactGraph, canonicalBodyText, isAnonExchange, isDeniedOrNotFoundFact, isNamedTenant,
@@ -22,11 +22,14 @@ import {
 export type RoleDefiningEffectKind =
   | 'role_change' | 'owner_invite_or_remove' | 'billing_change'
   | 'org_delete' | 'sso_config_change' | 'api_key_rotation'
+const LATTICE = Object.freeze({
+  role_change: 1, permission_change: 1, api_key_mint: 1, mfa_or_reauth_factor: 1, member_privilege: 1, user_delete: 1, sso_config: 1 })
+type LatticeEffect = keyof typeof LATTICE
 type PremiseBase = { readonly hostVerified: boolean; readonly operationKey: string; readonly opId?: string; readonly requiredRole: string }
 export type IntraTenantRolePremise = PremiseBase & (
   | { readonly kind: 'whitebox_guard'; readonly file: string; readonly line: number; readonly symbol: string; readonly guardPattern: string
       readonly scope: 'target' | 'sibling'; readonly routeTemplate?: string
-      readonly effectKind?: RoleDefiningEffectKind }
+      readonly effectKind?: RoleDefiningEffectKind | LatticeEffect; readonly targetSubject?: string; readonly actorSubject?: string }
   | { readonly kind: 'schema_role_annotation'; readonly schemaRef: string; readonly operationRef: string; readonly annotation: string }
   | { readonly kind: 'role_defining_mutation'; readonly effectKind: RoleDefiningEffectKind; readonly changedField: string })
 export interface IntraTenantRbacExchange {
@@ -199,10 +202,13 @@ function validatePremise(
   const reqRole = normStr(premise.requiredRole)
   if (!reqRole || !below(reqRole)) return no('actor_role_not_below_required', `actor not below ${reqRole}`)
   if (premise.kind === 'whitebox_guard') {
+    // C20-M1: sibling = lattice write on a non-self subject
+    const sib = premise.scope === 'sibling' && Object.hasOwn(LATTICE, premise.effectKind!) && !pf.isReadOperation
+      && isNonSelfLatticeSubject(pf, premise.targetSubject, premise.actorSubject)
     if (!premise.file.trim() || !Number.isInteger(premise.line) || premise.line <= 0 || !premise.symbol.trim()
-      || premise.scope !== 'target' || !containsToken(premise.guardPattern, reqRole)
-      || (premise.routeTemplate !== undefined && premise.routeTemplate !== pf.pathTemplate)
-      || (premise.effectKind !== undefined && (!ROLE_DEFINING_KINDS.has(premise.effectKind) || pf.isReadOperation))) {
+      || (premise.scope !== 'target' && !sib) || !containsToken(premise.guardPattern, reqRole)
+      || (!sib && premise.routeTemplate !== undefined && premise.routeTemplate !== pf.pathTemplate)
+      || (!sib && premise.effectKind !== undefined && (!ROLE_DEFINING_KINDS.has(premise.effectKind) || pf.isReadOperation))) {
       return no('invalid_whitebox_guard_premise', 'guard must bind target route and role')
     }
   } else if (premise.kind === 'schema_role_annotation') {

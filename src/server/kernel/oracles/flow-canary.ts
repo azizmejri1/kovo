@@ -28,6 +28,8 @@ export interface FlowCanaryFact {
 export interface FlowCanaryInput {
   readonly canary: string; readonly mintLedger: ReadonlyMap<string, FlowCanaryMint>; readonly factLog: readonly FlowCanaryFact[]
   readonly seedExchangeId: string; readonly probeExchangeId: string; readonly anonControlExchangeId: string
+  /** Host-attested prober identities (e.g. login email); an unresolved seed grant is exempt only when supplied and unnamed. */
+  readonly probeIdentifiers?: readonly string[]
 }
 
 export type FlowCanaryMissingFact = 'mint' | 'seed' | 'probe' | 'anon_control'
@@ -227,8 +229,13 @@ export function evaluateFlowCanary(input: FlowCanaryInput): FlowCanaryVerdict {
     }
     const g = f.shareGrant
     if (victimSide && g !== undefined) {
-      const t = norm(g?.target)
-      if (!t || t === probeTenant || t === probePrincipal || PUBLIC_TARGETS.has(t)) {
+      const t = norm(g?.target), reaches = t === probeTenant || t === probePrincipal || PUBLIC_TARGETS.has(t)
+      // C20-M1 (R3-05): an unresolved seed grant (e.g. invite route) is exempt only under host-attested prober ids, none named
+      // (an email grantee needs an attested email); else it may be the share that legitimately reaches the prober.
+      const ids = Array.isArray(input.probeIdentifiers) ? [probePrincipal, probeTenant, ...input.probeIdentifiers.map(norm)] : null
+      const sv = r === seedR ? view(r.req) : '', seedNamesProber = !ids || ids.some(x => x.length >= 3 && sv.includes(x))
+        || (sv.includes('@') && !ids.some(x => x.includes('@')))
+      if (r === seedR ? reaches || (!t && seedNamesProber) : !t || reaches) {
         return verdict('intervening_share_grant', 'victim share reaches prober or public', f.exchangeId)
       }
     }

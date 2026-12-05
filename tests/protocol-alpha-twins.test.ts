@@ -381,10 +381,8 @@ test('alpha twins: every vulnerable protocol family confirms through the unchang
 })
 
 test('alpha twins: enforced clean twins stay at 0 FP with protocol-native denials', async () => {
-  // Server Action `serverError` frames are not yet a codec denial (see the todo case below); their
-  // 0-FP guarantee comes from the oracle's canary gate instead.
   const expectations: Readonly<Record<Family, { status: number; denial: boolean }>> = {
-    server_action: { status: 200, denial: false },
+    server_action: { status: 200, denial: true },
     header_trpc: { status: 403, denial: true },
     header_trpc_post: { status: 403, denial: true },
     gql_meta: { status: 200, denial: true },
@@ -408,20 +406,14 @@ test('alpha twins: Server Action HTTP 200 serverError frame is never confirmed a
   const { verdict, probe } = await runTwin('server_action', 'enforced')
   assert.equal(probe.status, 200)
   assert.equal(verdict.confirmed, false)
-  assert.equal(verdict.rejectedBy, 'canary_absent_from_probe_data', verdict.reason)
+  assert.equal(verdict.rejectedBy, 'probe_not_ok_or_empty_data', verdict.reason)
 })
 
-test(
-  'alpha twins: Server Action serverError frame is a protocol-native denial',
-  {
-    todo: 'next-action codec classifies a 200 `serverError` Flight frame as ok and the record-time decoder keeps it as data',
-  },
-  async () => {
-    const { probe } = await runTwin('server_action', 'enforced')
-    assert.equal(probe.responseJson, undefined, 'error frame stays undecoded at record time')
-    assert.equal(semanticDenial(probe), true, 'serverError frame is a semantic denial')
-  },
-)
+test('alpha twins: Server Action serverError frame is a protocol-native denial', async () => {
+  const { probe } = await runTwin('server_action', 'enforced')
+  assert.equal(probe.responseJson, undefined, 'error frame stays undecoded at record time')
+  assert.equal(semanticDenial(probe), true, 'serverError frame is a semantic denial')
+})
 
 test('alpha twins: GraphQL HTTP 200 UNAUTHENTICATED error body (data null) is a rejecting denial', async () => {
   const { verdict, probe } = await runTwin('gql_meta', 'enforced')

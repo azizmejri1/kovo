@@ -33,7 +33,7 @@ const MAX_FRAG_DEPTH = 8
 const NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
 const NAME_START_RE = /[A-Za-z_]/
 const NAME_CHAR_RE = /[A-Za-z0-9_]/
-const GRAPHQL_PATH_SEGMENTS: ReadonlySet<string> = new Set(['graphql', 'gql', 'graphiql', 'graphql-api'])
+const GRAPHQL_PATH_SEGMENTS: ReadonlySet<string> = new Set(['graphql', 'gql', 'graphiql', 'graphql-api', 'metadata'])
 const OP_KEYWORDS: ReadonlySet<string> = new Set(['query', 'mutation', 'subscription'])
 const PUNCT = '{}()[]:@$!=|&'
 

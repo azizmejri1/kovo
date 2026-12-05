@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 78,
-    "totalBytes": 2506644,
+    "totalBytes": 2510307,
     "over35KB": 11,
     "over160CharLines": 480,
     "is2xxCopies": 0,
@@ -29,7 +29,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/core/http/next-flight.ts": {
-      "bytes": 27691,
+      "bytes": 28337,
       "longLines": 6,
       "maxLineLength": 724,
       "is2xxCopies": 0,
@@ -204,7 +204,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/flow-canary.ts": {
-      "bytes": 17510,
+      "bytes": 18319,
       "longLines": 0,
       "maxLineLength": 158,
       "is2xxCopies": 0,
@@ -218,14 +218,14 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/intra-tenant-rbac-helpers.ts": {
-      "bytes": 11817,
+      "bytes": 13414,
       "longLines": 0,
       "maxLineLength": 147,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/intra-tenant-rbac.ts": {
-      "bytes": 35216,
+      "bytes": 35815,
       "longLines": 0,
       "maxLineLength": 159,
       "is2xxCopies": 0,
@@ -477,7 +477,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/protocol/codecs/graphql.ts": {
-      "bytes": 33426,
+      "bytes": 33438,
       "longLines": 9,
       "maxLineLength": 189,
       "is2xxCopies": 0,
