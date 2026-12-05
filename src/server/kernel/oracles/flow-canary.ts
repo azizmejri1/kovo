@@ -55,6 +55,13 @@ const PCT_RE = /%([0-9a-fA-F]{2})/g, UESC_RE = /\\u([0-9a-fA-F]{4})/g, XESC_RE =
 const ENT_HEX_RE = /&#x([0-9a-fA-F]{1,6});?/g, ENT_DEC_RE = /&#([0-9]{1,7});?/g
 
 const norm = (s: unknown): string => (typeof s === 'string' ? s.trim().toLowerCase() : '')
+const SAFE_READ_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS'])
+/** R3-05 (BH4-08 review): share/visibility/membership or mutating-verb tokens and method overrides on a safe-method request. */
+const SHARE_HINT_RE = /(?:shar|grant|invit|publi|visib|privat|access|acl|collab|join|accept|redeem|revok|transfer|assign|(?:^|[^a-z])add(?:[^a-z]|$))/i
+const VERB_HINT_RE = /(?:delet|remov|updat|creat|edit|enabl|disabl|archiv|restor|method|action)/i
+/** Bodiless `<METHOD> <path>` safe read without state hints; unparseable targets fail closed (not safe). */
+const isSafeRead = (r: Rec): boolean => SAFE_READ_METHODS.has((r.f.requestTarget.trim().split(/\s+/, 1)[0] ?? '').toUpperCase())
+  && !r.body.trim() && !SHARE_HINT_RE.test(r.f.requestTarget) && !VERB_HINT_RE.test(r.f.requestTarget) && !/method/i.test(r.hdr)
 const isAnon = (f: FlowCanaryFact): boolean => f.isAnonymous === true || ANON_IDS.has(norm(f.principalId))
 
 function bin(b: unknown): string | null {
@@ -182,10 +189,11 @@ export function evaluateFlowCanary(input: FlowCanaryInput): FlowCanaryVerdict {
   if (probePrincipal === owner) return verdict('same_principal', 'probe principal is seed principal', probe.exchangeId)
   if (probe.status < 200 || probe.status > 299) return verdict('probe_not_2xx', `probe status ${probe.status} is not 2xx`, probe.exchangeId)
   if (!isAnon(anon) || norm(anon.tenantId)) return verdict('anon_not_anonymous', 'anon control is authenticated', anon.exchangeId)
-  if (!`${seed.requestTarget}\n${seedR.body}`.includes(canary)) return verdict('seed_lacks_canary', 'seed lacks canary', seed.exchangeId)
-  if (!probeR.res.includes(canary)) return verdict('probe_lacks_canary', 'probe response lacks canary', probe.exchangeId)
-
+  // BH4-09: seed/probe custody uses the same encoded `full` needle set (raw, hex, base64, url/entity-decoded) as the vetoes.
   const { full, windowed } = needles(canary)
+  if (!carries(`${seed.requestTarget}\n${seedR.body}`, full)) return verdict('seed_lacks_canary', 'seed lacks canary', seed.exchangeId)
+  if (!carries(probeR.res, full)) return verdict('probe_lacks_canary', 'probe response lacks canary', probe.exchangeId)
+
   if (carries(probeR.req, windowed)) return verdict('probe_reflection', 'probe request carries the canary', probe.exchangeId)
   const ordered = [...idx.values()].sort((a, b) => a.f.seq - b.f.seq), horizon = Math.max(probe.seq, anon.seq)
   for (const r of ordered) {
@@ -213,7 +221,10 @@ export function evaluateFlowCanary(input: FlowCanaryInput): FlowCanaryVerdict {
     if (f.seq < seed.seq && carries(r.res, full)) return verdict('canary_predates_seed', 'canary in a pre-seed response', f.exchangeId)
     if (f.seq >= horizon) break
     const victimSide = norm(f.tenantId) === seedTenant || norm(f.principalId) === owner
-    if (victimSide && f.seq > lo) return verdict('anon_window_tainted', 'victim acted between probe and anon', f.exchangeId)
+    // BH4-08: only victim state changes (non-safe method or share/grant) taint the window; parallel safe reads do not.
+    if (victimSide && f.seq > lo && (f.shareGrant !== undefined || !isSafeRead(r))) {
+      return verdict('anon_window_tainted', 'victim acted between probe and anon', f.exchangeId)
+    }
     const g = f.shareGrant
     if (victimSide && g !== undefined) {
       const t = norm(g?.target)

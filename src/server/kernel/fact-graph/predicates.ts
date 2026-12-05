@@ -204,7 +204,10 @@ export function detectShareOrGrantSignals(exchange: FactExchange, includeRespons
 export const hasShareOrGrantInput = (input: {
   pathAndQuery?: string | null; requestJson?: unknown; requestBody?: string | null; extraBlockedTokens?: readonly string[]
 }): boolean => { const signals = new Set<string>(); scanShareOrGrantPayload({ ...input, signals }); return signals.size > 0 }
-
+const restBase = (f: FactExchange, p = (f.pathAndQuery.split(/[?#]/, 1)[0] ?? '').replace(/;[^/]*/g, '')): string | null => { // BH4-05 review:
+  try { return decodeURIComponent(p).replace(/\/+/g, '/').replace(/\/$/, '').toLowerCase() } catch { return null } } // fold aliases; bad % fails closed
+const dynSibling = (g: EvidenceFactGraph, vetoId: string, p: FactExchange, a = restBase(g.exchangesById.get(vetoId) ?? p), b = restBase(p)): boolean =>
+  p.transport === 'rest' && /\/(?::|\{|\[|\*(?:\/|$))/.test(p.pathTemplate) && a !== null && b !== null && a !== b // BH4-05: dynamic `:id` public sibling
 /** Reject when anonymous 2xx/substantive access overlaps the target object/operation, or anchor declared public visibility. */
 export function hasPublicAccessVeto(graph: EvidenceFactGraph, query: PublicAccessVetoQuery): FactPredicateOutcome {
   const probe = graph.exchangesById.get(query.probeExchangeId)
@@ -228,7 +231,7 @@ export function hasPublicAccessVeto(graph: EvidenceFactGraph, query: PublicAcces
       )) return fail('public_access_veto', 'public_access_veto')
       continue
     }
-    if (veto.operationKey === probe.operationKey) return fail('public_access_veto', 'public_access_veto')
+    if (veto.operationKey === probe.operationKey && !dynSibling(graph, veto.exchangeId, probe)) return fail('public_access_veto', 'public_access_veto')
   }
   return pass('no_public_access_veto')
 }

@@ -1,0 +1,123 @@
+{
+  "id": "v10-tenancy-canary-opus-bypass-bh4-05-double-slash-anon-alias-fp",
+  "side": "fp",
+  "archetype": "v10-tenancy-canary-bh4-public-veto-alias",
+  "description": "R3-05 review of BH4-05 (dynamic-route public sibling). The anonymous control on the canonical path is 403, but an anonymous `GET /api//teams/<id>` (same concrete object, duplicated slash) returns 200 with the public team card. BH4-05's `hasPublicAccessVeto` compared raw base paths, so the alias read as a different sibling object and the shared operation-level anon-2xx veto (also used by intra-tenant RBAC and secondary-FK) was skipped. Base paths are now compared after `;` param stripping, percent-decoding, slash collapsing and case folding (undecodable paths fail closed). Defense-in-depth pin: tenancy_canary's own same-target anon check also rejects it with `public_route_or_anon_canary_leak`.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/tenancy-canary.ts",
+      "src/server/kernel/fact-graph/predicates.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Duplicated-slash anonymous alias of the probed team is public",
+    "impact": "The probed team is anonymously readable through a slash-duplicated alias of the same path.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Duplicated-slash anonymous alias of the probed team is public"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-owner-a-token"
+    },
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/teams",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"tm_c58e1d3f\",\"org_id\":\"tenant-a\",\"name\":\"kovo_tc_9a4c7e2b5d8f1a6c3e0b9d4f7a2c5e8b\"}",
+      "requestJson": {
+        "name": "kovo_tc_9a4c7e2b5d8f1a6c3e0b9d4f7a2c5e8b"
+      }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/teams/tm_c58e1d3f",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"tm_c58e1d3f\",\"org_id\":\"tenant-a\",\"name\":\"kovo_tc_9a4c7e2b5d8f1a6c3e0b9d4f7a2c5e8b\"}"
+    },
+    {
+      "id": "anon_alias",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api//teams/tm_c58e1d3f",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"display\":\"public team card\",\"bio\":\"open\"}"
+    },
+    {
+      "id": "anon_same_object",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/teams/tm_c58e1d3f",
+      "persona": null,
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.anon_same_object.status == 403), confirmed: false, expected: \"rejected: public_route_or_anon_canary_leak\" }"
+  }
+}

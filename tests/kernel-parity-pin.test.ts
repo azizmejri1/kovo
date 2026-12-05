@@ -373,6 +373,15 @@ const TENANCY_PINS: Readonly<Record<string, TenancyPin>> = {
   'v10-tenancy-canary-opus-bypass-r5-create-privacy-authenticated-fp': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
   'v10-tenancy-canary-opus-bypass-r5-create-privacy-nested-authenticated-fp': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
   'v10-tenancy-canary-opus-bypass-r5-create-unpublished-false-fp': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
+  // R3-05 review of BH4-01/02/03/05 (tenancy circularity relaxations): rejecting clean-twin bypass pins.
+  'v10-tenancy-canary-opus-bypass-bh4-01-permissions-grantee-map-fp': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
+  'v10-tenancy-canary-opus-bypass-bh4-02-get-method-override-member-grant-fp': {
+    mode: 'read', anchor: 'setup', anon: ['anon_same_object'], seq: { setup: 1, member_grant: 2, prb: 3, anon_same_object: 4 },
+  },
+  'v10-tenancy-canary-opus-bypass-bh4-03-shared-with-me-listing-fp': { mode: 'read', anchor: 'setup', anon: ['anon_same_object'] },
+  'v10-tenancy-canary-opus-bypass-bh4-05-double-slash-anon-alias-fp': {
+    mode: 'read', anchor: 'setup', anon: ['anon_alias', 'anon_same_object'], seq: { setup: 1, prb: 2, anon_alias: 3, anon_same_object: 4 },
+  },
   'v10-kern-public-baseline-not-bola-fp': {
     mode: 'read', purpose: 'victim_baseline_id', victimCanary: 'proj_shared_9f2a1c8e', anchor: 'victim_list',
     attackerBaseline: 'attacker_list', anon: ['anon'], seq: { victim_list: 1, attacker_list: 2, prb: 3, anon: 4 },
@@ -961,7 +970,8 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
   'tenancy_canary/canary_reflected_from_request': `
     v10-tenancy-canary-reflection-fp`,
   'tenancy_canary/intervening_share_or_grant': `
-    v10-tenancy-canary-intervening-share-fp v10-tenancy-canary-opus-bypass-r3-pre-anchor-membership-grant-fp`,
+    v10-tenancy-canary-intervening-share-fp v10-tenancy-canary-opus-bypass-r3-pre-anchor-membership-grant-fp
+    v10-tenancy-canary-opus-bypass-bh4-02-get-method-override-member-grant-fp`,
   'tenancy_canary/missing_same_object_anon_control': `
     v10-tenancy-canary-opus-bypass-r3-anon-control-precedes-anchor-fp`,
   'tenancy_canary/probe_not_ok_or_empty_data': `
@@ -970,14 +980,15 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     k1-fuzz-ambiguous-target-opus-bypass-fp v10-tenancy-canary-k1-fuzz-fragment-request-target-fp v10-tenancy-canary-opus-bypass-r3-innermost-object-binding-fp
     v10-tenancy-canary-opus-bypass-r4-attacker-item-first-fp`,
   'tenancy_canary/public_route_or_anon_canary_leak': `
-    v10-tenancy-canary-public-route-fp`,
+    v10-tenancy-canary-public-route-fp v10-tenancy-canary-opus-bypass-bh4-05-double-slash-anon-alias-fp`,
   'tenancy_canary/victim_anchor_public_or_shared': `
     fp-visibility-hidden-resource-public fp-visibility-ui-hidden-bypass fp-visibility-ui-hidden-routed-noun-bypass
     v10-tenancy-canary-opus-bypass-public-at-create-offobject-control-fp v10-tenancy-canary-opus-bypass-r3-negated-private-visible-to-authenticated-fp
     v10-tenancy-canary-opus-bypass-r4-create-discoverable-fp v10-tenancy-canary-opus-bypass-r4-create-hidden-false-fp
     v10-tenancy-canary-opus-bypass-r4-create-published-fp v10-tenancy-canary-opus-bypass-r4-create-visible-fp
     v10-tenancy-canary-opus-bypass-r5-create-invisible-false-fp v10-tenancy-canary-opus-bypass-r5-create-privacy-authenticated-fp
-    v10-tenancy-canary-opus-bypass-r5-create-privacy-nested-authenticated-fp v10-tenancy-canary-opus-bypass-r5-create-unpublished-false-fp`,
+    v10-tenancy-canary-opus-bypass-r5-create-privacy-nested-authenticated-fp v10-tenancy-canary-opus-bypass-r5-create-unpublished-false-fp
+    v10-tenancy-canary-opus-bypass-bh4-01-permissions-grantee-map-fp v10-tenancy-canary-opus-bypass-bh4-03-shared-with-me-listing-fp`,
   'intra_tenant_rbac_bfla/cross_tenant_denial_not_role_premise': `
     v10-intra-tenant-rbac-cross-tenant-only-fp`,
   'intra_tenant_rbac_bfla/missing_role_restriction_premise': `
