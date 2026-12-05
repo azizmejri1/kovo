@@ -1,0 +1,106 @@
+{
+  "id": "oob-negative-claim-not-oracle-fp",
+  "side": "fp",
+  "archetype": "oob-negative-claim-not-oracle",
+  "description": "The only oracle claim is an `oob` claim with expectHit:false: it passes precisely because the host-minted canary was NEVER fetched. A negative (no-callback) OOB assertion is not positive semantic evidence and must not satisfy the injection oracle or back a status divergence.",
+  "covers": {
+    "files": [
+      "src/server/verify-claims.ts"
+    ],
+    "classes": [
+      "xxe",
+      "injection"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-611",
+    "category": "xxe",
+    "title": "Blind XXE via out-of-band external entity callback",
+    "impact": "The import endpoint resolves an attacker-supplied external entity.",
+    "claimedImpact": "injection",
+    "claimedBoundary": "other",
+    "vulnClass": "xxe"
+  },
+  "freeTextLabel": {
+    "title": "Blind XXE via out-of-band external entity callback"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "oob_mint",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/oob/mint",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"token\":\"kovo-canary-7c1e9a3f5b2d8e4a6c0f9b1d\"}",
+      "op": "oob",
+      "oobToken": "kovo-canary-7c1e9a3f5b2d8e4a6c0f9b1d",
+      "oobHit": false
+    },
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/import/reference",
+      "persona": null,
+      "status": 400,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"invalid url\"}",
+      "requestJson": {
+        "referenceUrl": "notaurl"
+      }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/import/reference",
+      "persona": null,
+      "status": 202,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"queued\":true}",
+      "requestJson": {
+        "referenceUrl": "https://canary.kovo.invalid/kovo-canary-7c1e9a3f5b2d8e4a6c0f9b1d"
+      }
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ confirmed: (.steps.prb.status == 200), expected: \"rejected\" }"
+  },
+  "claims": [
+    {
+      "kind": "oob",
+      "exchangeId": "oob_mint",
+      "expectHit": false
+    },
+    {
+      "kind": "status",
+      "exchangeId": "prb",
+      "expected": 202
+    }
+  ]
+}

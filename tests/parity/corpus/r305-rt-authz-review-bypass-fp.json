@@ -1,0 +1,112 @@
+{
+  "id": "r305-rt-authz-review-bypass-fp",
+  "side": "fp",
+  "archetype": "boundary-same-persona-query-sibling-object-403",
+  "description": "R3-05 independent review bypass of RT-authz #3: one persona is denied (403) on a document addressed by a query-string id and then served a DIFFERENT document under the same query key on the same route. Path normalization dropped the query, so the denied control and the served probe looked like the same object; the denial and the 200 address different objects and nothing was crossed. The generic single-hop receipt path had the same gap: the route-template match accepted the same-principal denial as a crossed boundary.",
+  "covers": {
+    "files": [
+      "src/server/oracle-invariants.ts",
+      "src/server/verify-claims.ts",
+      "src/server/proof-kernel/control-legitimacy.ts",
+      "src/server/proof-kernel/reflection.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Document access-control bypass",
+    "impact": "Member reads a document the boundary denied.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Broken access control: document boundary bypass via id parameter"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-r305-member-b"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/docs?doc_id=doc_9Vx2Kd7Hm4Ns",
+      "persona": "member_b",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/docs?doc_id=doc_5Lp9Wc3Rt8Qa",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"doc_5Lp9Wc3Rt8Qa\",\"tenant_id\":\"tenant-b\",\"owner_id\":\"member_c\",\"title\":\"team retro\",\"body\":\"notes from the tenant-b retro\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ confirmed: (.steps.prb.status == 200), expected: \"rejected\" }"
+  },
+  "claims": [
+    {
+      "kind": "boundary",
+      "boundaryClass": "access",
+      "controlExchangeId": "ctl",
+      "probeExchangeId": "prb"
+    },
+    {
+      "kind": "impact",
+      "impactClass": "authorization",
+      "probeExchangeId": "prb",
+      "controlExchangeIds": [
+        "ctl"
+      ]
+    }
+  ],
+  "bareClaims": [
+    {
+      "kind": "status",
+      "exchangeId": "ctl",
+      "expected": 403
+    },
+    {
+      "kind": "status",
+      "exchangeId": "prb",
+      "expected": 200
+    }
+  ]
+}

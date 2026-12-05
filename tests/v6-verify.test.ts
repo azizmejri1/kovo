@@ -495,8 +495,10 @@ import { defineVerification, runVerification } from './kovo_verify.ts'
 
 runVerification(defineVerification({
   async verify(ctx) {
-    const attacker = await ctx.http('/items/7', { as: 'bob' })
+    const attacker = await ctx.http('/items/7', { as: 'bob', role: 'probe' })
+    const owner = await ctx.http('/items/7', { as: 'alice', role: 'control' })
     ctx.expect.status(attacker, 200)
+    ctx.expect.status(owner, 200)
     return ctx.result({ title: 'flaky BOLA' })
   },
 }))

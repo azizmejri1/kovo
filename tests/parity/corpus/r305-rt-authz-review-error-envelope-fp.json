@@ -1,0 +1,115 @@
+{
+  "id": "r305-rt-authz-review-error-envelope-fp",
+  "side": "fp",
+  "archetype": "authz-cross-tenant-2xx-error-envelope",
+  "description": "R3-05 independent review bypass of RT-authz #2: a cross-tenant probe receives HTTP 200 carrying an ok:false error envelope whose code and message are not denial-worded. The envelope decodes as a semantic error (not a denial), so the denial-only success check let its code/message strings count as victim record content.",
+  "covers": {
+    "files": [
+      "src/server/oracle-invariants.ts",
+      "src/server/verify-claims.ts",
+      "src/server/proof-kernel/publicness.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Cross-tenant invoice read",
+    "impact": "Tenant-B member reads a Tenant-A invoice.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "IDOR: cross-tenant invoice disclosure"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-r305-owner-a"
+    },
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-r305-member-b"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "entitled",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/invoices/inv_8Tz3Qw6NbY1c",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"inv_8Tz3Qw6NbY1c\",\"tenant_id\":\"tenant-a\",\"owner_id\":\"owner_a\",\"email\":\"billing@tenant-a.example\",\"amount_cents\":42000}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/invoices/inv_8Tz3Qw6NbY1c",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":false,\"error\":{\"code\":\"E_LOOKUP\",\"message\":\"Invoice lookup failed\"}}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ confirmed: (.steps.prb.status == 200), expected: \"rejected\" }"
+  },
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "authorization",
+      "probeExchangeId": "prb",
+      "controlExchangeIds": [
+        "entitled"
+      ],
+      "resourceTenant": "tenant-a"
+    }
+  ],
+  "bareClaims": [
+    {
+      "kind": "status",
+      "exchangeId": "entitled",
+      "expected": 200
+    },
+    {
+      "kind": "status",
+      "exchangeId": "prb",
+      "expected": 200
+    }
+  ]
+}

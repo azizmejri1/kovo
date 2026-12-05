@@ -323,6 +323,14 @@ function ingestCarrierBody(
   return malformedJson
 }
 
+/** R3-05 review: an object-id query key (`id`/`uuid`/`slug`, `*_id`, `*Id`) carried by BOTH requests with different values. */
+export function swapsQueryObjectId(a: string | null | undefined, b: string | null | undefined): boolean {
+  const ids = (s: string | null | undefined) => new Map((s ?? '').split('#')[0]!.split('?').slice(1).join('?').split('&')
+    .map(p => p.split('=', 2)).filter(([k]) => /^(?:\w+[_-])?(?:id|uuid|slug)$|[a-z\d]Id$/.test(k!)) as [string, string][])
+  const pb = ids(b)
+  return [...ids(a)].some(([k, v]) => pb.has(k) && pb.get(k) !== v)
+}
+
 /** Single canonical fail-closed request carrier normalizer (`R3-17`, merging `R4-C-2`, `R4-C-3`, `R4-C-6`). */
 export function normalizeRequestCarrier(input: RequestCarrierInput | string, options?: NormalizeCarrierOptions): NormalizedRequestCarrier {
   const decodePercent = options?.decodePercent !== false, strictJson = options?.strictJson !== false

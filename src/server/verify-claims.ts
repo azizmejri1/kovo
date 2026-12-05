@@ -1583,17 +1583,13 @@ function claimProbeIsUnverifiedStub(store: TranscriptStore, c: VerifyClaimCheck)
     !afterReadbackIsIntermediateOnly(beforeBody, afterRec, afterBody).isStub)
 }
 
-const STATUS_INDEPENDENT_KINDS: ReadonlySet<VerifyClaim['kind']> = new Set<VerifyClaim['kind']>([
-  'structural_diff', 'timing', 'oob', 'race', 'impact', 'boundary', 'mfa',
-  'dom_sentinel', 'composite_receipt', 'host_evaluated_expression',
-])
-const isConservedRaceCheck = (c: VerifyClaimCheck): boolean =>
-  c.claim.kind === 'race' &&
+const STATUS_INDEPENDENT_KINDS: ReadonlySet<VerifyClaim['kind']> = new Set(['structural_diff', 'timing', 'oob', 'race', 'impact', 'boundary',
+  'mfa', 'dom_sentinel', 'composite_receipt', 'host_evaluated_expression'])
+const isConservedRaceCheck = (c: VerifyClaimCheck): boolean => c.claim.kind === 'race' &&
   (c.observed as { conservedBalanceConfirmed?: unknown } | undefined)?.conservedBalanceConfirmed === true
-const isStatusIndependentCheck = (c: VerifyClaimCheck): boolean =>
-  c.claim.kind === 'race' ? isConservedRaceCheck(c) : STATUS_INDEPENDENT_KINDS.has(c.claim.kind)
-const isTerminalCheck = (c: VerifyClaimCheck): boolean =>
-  isStatusIndependentCheck(c) && c.claim.kind !== 'structural_diff'
+const isStatusIndependentCheck = (c: VerifyClaimCheck): boolean => c.claim.kind === 'race' ? isConservedRaceCheck(c)
+  : c.claim.kind === 'oob' ? c.observed?.hit === true : STATUS_INDEPENDENT_KINDS.has(c.claim.kind)
+const isTerminalCheck = (c: VerifyClaimCheck): boolean => isStatusIndependentCheck(c) && c.claim.kind !== 'structural_diff'
 
 function findUnbackedRaceFailure(okChecks: readonly VerifyClaimCheck[], compFailed: boolean): string | null {
   if (compFailed) return null
@@ -1645,9 +1641,8 @@ export function evaluateClaims(
     }
   }
   const hasFp = (c: VerifyClaimCheck) => claimHasStrippedFingerprint(store, c, ctx.factLog, family, statusSteps)
-  const injPassed = okChecks.some(c =>
-    (c.claim.kind === 'impact' && c.claim.impactClass === 'injection') || c.claim.kind === 'host_evaluated_expression' ||
-    c.claim.kind === 'structural_diff' || c.claim.kind === 'timing' || c.claim.kind === 'oob' || hasFp(c))
+  const injPassed = okChecks.some(c => (c.claim.kind === 'impact' && c.claim.impactClass === 'injection') ||
+    ['host_evaluated_expression', 'structural_diff', 'timing', 'oob'].includes(c.claim.kind) && isStatusIndependentCheck(c) || hasFp(c))
   const hasTerminal = okChecks.some(isTerminalCheck)
   let effClaimed: Exclude<ImpactClass, 'other'> | undefined =
     ctx.claimedImpact && ctx.claimedImpact !== 'other' ? ctx.claimedImpact : undefined

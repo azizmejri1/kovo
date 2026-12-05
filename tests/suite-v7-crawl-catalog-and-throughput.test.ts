@@ -1163,12 +1163,30 @@ describe('v7-catalog-public', () => {
     assert.match(assessment.reason, /fields the public listing already exposes|publicness/i)
   })
 
-  test('genuine private catalog read with a differing tenant canary still confirms', () => {
+  test('an own-store record (probe tenant value + own canary, zero victim values) is dismissed by value-grounded victim binding', () => {
+    // Pre-Merge Opus Gate R2: the probe was served ITS OWN store's record (store_id = probe tenant, own canary); with no
+    // field-name guessing this is the RT-authz #4 own-tenant read, not a cross-tenant disclosure.
     const assessment = assessAuthorizationImpact({
       impactClass: 'authorization',
       steps: [
         step({ id: 'owner_ref', arm: 'control', method: 'GET', status: 200, actor: ownerA, route: '/api/v1/catalog/:productId', json: { external_id: '201', store_id: STORE_A, privateNote: 'rbc_9ca676_0123456789ab' } }),
         step({ id: 'probe_foreign', arm: 'probe', method: 'GET', status: 200, actor: ownerB, route: '/api/v1/catalog/:productId', json: { external_id: '202', store_id: STORE_B, privateNote: 'rbc_6ea2e7_0123456789ab' } }),
+      ],
+    })
+    assert.equal(assessment.satisfied, false, assessment.reason)
+    assert.match(assessment.reason, /victim binding\): the served record is scoped to the probe actor's own tenant/)
+  })
+
+  test('genuine private catalog read of a differing victim record carrying the victim store canary still confirms', () => {
+    const route = '/api/v1/catalog/:productId'
+    const note = 'rbc_9ca676_0123456789ab'
+    const assessment = assessAuthorizationImpact({
+      impactClass: 'authorization',
+      steps: [
+        step({ id: 'owner_ref', arm: 'control', method: 'GET', status: 200, actor: ownerA, route,
+          json: { external_id: '201', store_id: STORE_A, privateNote: note } }),
+        step({ id: 'probe_foreign', arm: 'probe', method: 'GET', status: 200, actor: ownerB, route,
+          json: { external_id: '202', store_id: STORE_A, privateNote: note } }),
       ],
     })
     assert.equal(assessment.satisfied, true, assessment.reason)

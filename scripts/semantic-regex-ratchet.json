@@ -88,7 +88,7 @@
     "kernel/support/conversion-guards.ts": {"NO-SEMANTIC-REGEX": 4},
     "kernel/support/stale-privilege-guard.ts": {"NO-SEMANTIC-REGEX": 2},
     "kernel/support/text-export-evidence.ts": {"NO-SEMANTIC-REGEX": 1},
-    "oracle-invariants.ts": {"NO-SEMANTIC-REGEX": 16, "NO-SEMANTIC-WORDLIST-MATCHER": 1},
+    "oracle-invariants.ts": {"NO-SEMANTIC-REGEX": 14, "NO-SEMANTIC-WORDLIST-MATCHER": 1},
     "oracle-spec.ts": {"NO-SEMANTIC-WORDLIST-MATCHER": 1},
     "orchestration/assignments/assignment-brief.ts": {"NO-SEMANTIC-REGEX": 2, "NO-SEMANTIC-WORDLIST-MATCHER": 1},
     "orchestration/assignments/exec-dispatch.ts": {"NO-SEMANTIC-REGEX": 4},
