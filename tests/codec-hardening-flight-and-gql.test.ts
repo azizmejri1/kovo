@@ -198,6 +198,16 @@ test('graphql: oversized batches fail closed on request slots and response outco
   const item = { query: '{ me { id } }' }
   const over = decodeProtocolRequest(gql(Array.from({ length: 33 }, () => item)))
   assert.ok(over.opId.endsWith(':overflow'), over.opId)
+  assert.equal(over.isReadOperation, false)
+  // GQL-OVF-01: a write hidden past MAX_BATCH must not let the batch read as a pure readback.
+  const tailWrite = decodeProtocolRequest(
+    gql([
+      ...Array.from({ length: 32 }, () => item),
+      { query: 'mutation { deleteRecord(id: "r_1") { id } }' },
+    ]),
+  )
+  assert.ok(tailWrite.opId.endsWith(':overflow'), tailWrite.opId)
+  assert.equal(tailWrite.isReadOperation, false)
   assert.ok(
     inspectGraphqlRequestSlots(gql(Array.from({ length: 33 }, () => item)))!.every(
       s => s.truncated,
@@ -217,6 +227,7 @@ test('graphql: oversized batches fail closed on request slots and response outco
   // Clean twin: an at-limit batch stays complete.
   const full = decodeProtocolRequest(gql(Array.from({ length: 32 }, () => item)))
   assert.ok(!full.opId.endsWith(':overflow'))
+  assert.equal(full.isReadOperation, true)
   assert.equal(
     decodeProtocolResponse(full, { status: 200, json: Array.from({ length: 32 }, () => okItem) })
       .outcome,

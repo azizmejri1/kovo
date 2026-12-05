@@ -26,7 +26,7 @@ import { rolePrivilegeRank } from '../../floor-heuristics.ts'
 import { CUT3_FLOOR_RECIPE_IDS, RETIRED_FLOOR_RECIPE_ID_SET, brokerFloorRecipeDeps, cut3FloorRecipe, floorRecipe, runCut3Recipe, runFloorRecipe } from './floor-recipes.ts'
 import type { Cut3FloorRecipeArgsMap, Cut3FloorRecipeId, FloorRecipeArgsMap, FloorRecipeDeps, FloorRecipeExecution } from './floor-recipes.ts'
 import type { RoleName } from '../../oracle-invariants.ts'
-import { classifyRetestHealth } from '../../retest-health.ts'
+import { classifyRetestHealth, isUnconfirmedOobRetest } from '../../retest-health.ts'
 import type { RetestHealthAssessment } from '../../retest-health.ts'
 import { HostFactLog } from '../../host-fact-log.ts'
 import { proofReceiptMode } from '../../proof-receipt.ts'
@@ -219,9 +219,11 @@ export async function retestPersistedRecipe(input: {
     ...baseReplay,
     evidencePayload: { ...baseReplay.evidencePayload, retestHealth: health },
   }
+  // LENS-C-02: retests carry no live OOB channel, so an unconfirmed OOB retest is never `fixed`.
+  const oobUnproven = isUnconfirmedOobRetest(activeRecipeId, execution.failure?.missingRoles ?? [])
   const verdict: RetestVerdict = execution.result.confirmed
     ? 'reproduced'
-    : health.healthy && health.failureReason === 'claim_not_reproduced'
+    : !oobUnproven && health.healthy && health.failureReason === 'claim_not_reproduced'
       ? 'fixed'
       : 'inconclusive'
   if (verdict === 'inconclusive') {

@@ -55,7 +55,9 @@ export function planNextChunkFetches<P extends { readonly html: string; readonly
 const MAX_JS_SCAN_CHARS = 2_000_000, MAX_EXTRACTED_REFS = 128, MAX_REPO_FILES_SCAN = 2_500, MAX_SERVER_FILE_BYTES = 131_072, MAX_CALL_ARG_WINDOW = 420
 const HEX_ACTION_ID_RE = /^[0-9a-f]{40,42}$/i, JS_IDENT_RE = /^[A-Za-z_$][\w$]{0,127}$/
 const SERVER_REF_TOKEN_RE = /\b(createServerReference|registerServerReference)\b/g
-const CHUNK_URL_RE = /(?:https?:\/\/[^"'`<>\\\s]+)?\/_next\/static\/chunks\/[^"'`<>\\\s]+\.js(?:\?[^"'`<>\\\s]*)?/gi
+// NAH-1: chunk URLs are found by a linear token scan (split on delimiters, then indexOf) — never an unbounded
+// backtracking regex, which went quadratic on adversarial `/_next/static/chunks/` repetitions.
+const CHUNK_TOKEN_SPLIT_RE = /["'`<>\\\s]+/, CHUNK_MARKER = '/_next/static/chunks/'
 const VENDOR_CHUNK_RE = /\/_next\/static\/chunks\/(?:webpack|framework|main(?:-app)?|polyfills|turbopack|vendors?|react|next(?:-devtools)?)[-.]/i
 const CHUNK_APP_ROUTE_RE = /\/_next\/static\/chunks\/app\/(.+?)\/(?:page|layout)-[A-Za-z0-9_-]+\.js$/i
 const USE_SERVER_DIRECTIVE_RE = /^\s*(?:\/\*[\s\S]*?\*\/|\/\/[^\n]*\n|\s)*["']use server["']/
@@ -165,6 +167,30 @@ export function extractServerActionRefsFromJs(jsSource: string): ExtractedServer
   return out
 }
 
+/**
+ * O(n) equivalent of `(?:https?://[^delims]+)?/_next/static/chunks/[^delims]+\.js(?:\?[^delims]*)?` (case-insensitive):
+ * within one delimiter-free token the greedy match runs from the earliest scheme (or marker) to the token's last
+ * `.js`, plus the whole remainder when a `?` query follows it.
+ */
+export function scanChunkUrlTokens(scan: string): string[] {
+  const out: string[] = []
+  for (const token of scan.split(CHUNK_TOKEN_SPLIT_RE)) {
+    if (token.length <= CHUNK_MARKER.length) continue
+    const lower = token.toLowerCase(), marker = lower.indexOf(CHUNK_MARKER)
+    if (marker < 0) continue
+    const jsAt = lower.lastIndexOf('.js')
+    if (jsAt < marker + CHUNK_MARKER.length + 1) continue
+    let start = marker
+    for (const scheme of ['http://', 'https://']) {
+      const at = lower.indexOf(scheme)
+      if (at >= 0 && at + scheme.length < marker && at < start) start = at
+    }
+    const end = token.charAt(jsAt + 3) === '?' ? token.length : jsAt + 3
+    out.push(token.slice(start, end))
+  }
+  return out
+}
+
 /** Extract same-origin app-relevant `/_next/static/chunks/*.js` paths from Next.js HTML (bounded & prioritized). */
 export function extractNextChunkUrlsFromHtml(html: string, baseOrigin: string, onTruncate?: NextChunkTruncationSink): string[] {
   if (!html || !html.includes('/_next/static/chunks/')) return []
@@ -172,9 +198,8 @@ export function extractNextChunkUrlsFromHtml(html: string, baseOrigin: string, o
   if (html.length > scanCap) onTruncate?.('next_html_chunk_scan', scanCap, html.length)
   const normBase = baseOrigin.trim().toLowerCase().replace(/\/+$/, ''), scan = html.slice(0, scanCap)
   const appChunks: string[] = [], otherChunks: string[] = [], seen = new Set<string>()
-  CHUNK_URL_RE.lastIndex = 0
-  for (let m = CHUNK_URL_RE.exec(scan); m; m = CHUNK_URL_RE.exec(scan)) {
-    let pathOnly = m[0]!
+  for (const raw of scanChunkUrlTokens(scan)) {
+    let pathOnly = raw
     if (/^https?:\/\//i.test(pathOnly)) { try { const u = new URL(pathOnly); if (u.origin.toLowerCase() !== normBase) continue; pathOnly = `${u.pathname}${u.search}` } catch { continue } }
     const cleanPath = pathOnly.split('?')[0] ?? pathOnly
     if (!cleanPath.startsWith('/_next/static/chunks/') || seen.has(cleanPath)) continue
