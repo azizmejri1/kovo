@@ -278,13 +278,13 @@ interface CompiledRetestArms {
 /**
  * R3-05 #1: a target-gone-shaped probe (`isTargetGoneRetestOutcome`: 404/409/400 — verbatim replay reuses the original,
  * possibly deleted / consumed IDs) only counts as remediation when a served entitled/liveness arm on the same target
- * proves it is still live (same origin + path; same method too for `conflict`/`invalid`). Typed 401/403 refusals are unaffected.
+ * proves it is still live (same origin + path AND query, so a query-selected sibling object is no witness; same method too for
+ * `conflict`/`invalid`). Typed 401/403 refusals are unaffected.
  */
-const pathOnly = (pq: string): string => pq.split(/[?#]/, 1)[0] ?? pq
 const servedBaseline = (s: CompiledVerifyFixStep): boolean =>
   s.role !== 'probe' && !s.expectDenied && s.baselineStatus !== null && s.baselineStatus >= 200 && s.baselineStatus < 300
 const livesFor = (s: CompiledVerifyFixStep, probe: CompiledVerifyFixStep, outcome: RetestArmOutcome): boolean =>
-  servedBaseline(s) && s.origin === probe.origin && pathOnly(s.pathAndQuery) === pathOnly(probe.pathAndQuery)
+  servedBaseline(s) && s.origin === probe.origin && s.pathAndQuery === probe.pathAndQuery
   && (outcome === 'not_found' || s.method === probe.method)
 
 /** Semantic retest arms; probe 3xx targets are calibrated against the anonymous control's auth redirect. */

@@ -315,6 +315,39 @@ test('#2 composite: a peer-credential ablation does not prove the bound paramete
   assert.deepEqual(digestModes(res), ['decorative'])
 })
 
+test('R3-05 review: a same-credential refused ablation that swaps the object id does not make an inert digest causal', () => {
+  // Bypass variant: the "ablation" drops the echoed value but ALSO targets another invoice (same route family, 404),
+  // so the refusal is explained by the swapped object. A valid ablation replays the target request minus the value.
+  const REV = loadCase('r305-rt-composite-review-bypass-fp'),
+    abl = REV.exchanges.find(e => e.id === 'hop2_abl')!
+  assert.equal(REV.side, 'fp')
+  const entries = echoTranscript()
+  for (const status of [404, 403]) {
+    const swapped = signedEntry(REV, abl, 1_350, {}, { status })
+    const res = verifyEcho(echoReceipt(true), [
+      ...entries.slice(0, 2),
+      swapped,
+      ...entries.slice(2),
+    ])
+    assert.equal(res.confirmed, false, `${status}: ${res.reason}`)
+    assert.deepEqual(digestModes(res), ['decorative'])
+  }
+  // Cross-origin twin of the valid same-object ablation is not an ablation either.
+  const crossOrigin = signedEntry(
+    REV,
+    abl,
+    1_350,
+    { origin: 'https://other.redteam-pins.test' },
+    { status: 403, pathAndQuery: '/api/v1/invoices/inv_a9' },
+  )
+  const res = verifyEcho(echoReceipt(true), [
+    ...entries.slice(0, 2),
+    crossOrigin,
+    ...entries.slice(2),
+  ])
+  assert.equal(res.confirmed, false, res.reason)
+})
+
 /* ───────────────────────── #1 compiled Verify Fix: gone / consumed target ───────────────────────── */
 
 const GONE = loadCase('verify-fix-gone-object-not-fixed-fp')
@@ -420,6 +453,26 @@ test('#1 compiled Verify Fix: a served entitled readback on the same target make
   const gone = evaluateCompiledVerifyFixPredicate(p, retestOf(p), RETEST_KEY)
   assert.equal(gone.verdict, 'inconclusive', gone.reason)
   assert.equal(gone.health?.failureReason, 'baseline_unhealthy')
+})
+
+test('R3-05 review: a served liveness arm on a query-selected sibling object is no witness for a 404 probe', () => {
+  // Bypass variant of #1: the object is selected by query (`?id=`), and the entitled readback reads ANOTHER object on the
+  // same path. Stripping the query made it a liveness witness, so a deleted victim object read as `fixed`.
+  const saved = GONE.exchanges.map(e => e.pathAndQuery)
+  try {
+    for (const ex of GONE.exchanges)
+      ex.pathAndQuery = `/api/invoices?id=${ex.id === 'entitled' ? 'inv_own_3' : 'inv_victim_9'}`
+    const p = compileAccess(true)
+    const sibling = evaluateCompiledVerifyFixPredicate(
+      p,
+      retestOf(p, { entitled: 200 }),
+      RETEST_KEY,
+    )
+    assert.equal(sibling.verdict, 'inconclusive', sibling.reason)
+    assert.equal(sibling.health?.failureReason, 'baseline_unhealthy')
+  } finally {
+    GONE.exchanges.forEach((e, i) => (e.pathAndQuery = saved[i]!))
+  }
 })
 
 test('#1 compiled Verify Fix: an already-consumed one-shot action (probe 409) is inconclusive without a same-method liveness arm', () => {

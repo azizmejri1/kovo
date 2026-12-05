@@ -468,14 +468,18 @@ function matchOrderedPair(outputs: readonly HopOutputEvent[], reqs: readonly Ex[
     outOfOrder = true }
   return { ok: false as const, outOfOrder }
 }
-/** Digest-only edge is causal iff first-emitted by its source AND host-injected/cap-consumed or same-credential ablation-refused. */
+/** Digest-only edge is causal iff first-emitted by its source AND host-injected/cap-consumed, or refused for the same credential,
+ *  origin and method on the same request minus the value (other leaves and every target path segment kept: no swapped id). */
 function liveDigest(d: string, p: { from: string; to: string; tFrom: number }, outs: readonly HopOutputEvent[], idx: IndexedTranscript, ci: CapOriginIndex) {
   const t = idx.entriesById.get(p.to)!, all = [...idx.entriesById.values()], rq = (e: Ex) => collectEntryDigests(e, 'request').has(d)
   const caps = outs.find(o => o.sourceId === p.from)?.capabilities
+  const lv = (e: Ex) => { const s = new Set<string>(); collectRequestLeaves(e, s, 'exclude'); return s }
+  const tl = [...lv(t)], vs = tl.filter(l => sha256Hex(l) === d), sg = new Set((t.step.pathAndQuery ?? '').split('?')[0]!.split('/'))
+  const keep = tl.filter(l => !vs.some(v => l.includes(v) || (v.includes(l) && !sg.has(l))))
   return !all.some(e => e.exchangeId !== p.from && !(e.timestampMs! >= p.tFrom) && (rq(e) || collectEntryDigests(e, 'response', undefined, 'exclude').has(d)))
     && (Boolean(t.injectedRequestDigests?.some(x => lc(x) === d) || t.consumedCapabilities?.some(c => caps?.has(c)))
-    || all.some(e => isCtrlArm(e) && !rq(e) && sameCredIdentity(e, t, ci) && e.step.method === t.step.method
-      && normRouteFam(e.step.pathAndQuery) === normRouteFam(t.step.pathAndQuery) && outcomeIsAblationDenial(foldStatus(e.step.status))))
+    || all.some(e => isCtrlArm(e) && !rq(e) && sameCredIdentity(e, t, ci) && e.step.method === t.step.method && e.origin === t.origin
+      && outcomeIsAblationDenial(foldStatus(e.step.status)) && (s => keep.every(l => s.has(l)))(lv(e))))
 }
 function verifyValueBinding(base: EdgeBase, edge: Extract<CausalEdgeBinding, { kind: 'value_binding' }>,
   fromHop: HopReceipt, toHop: HopReceipt, idx: IndexedTranscript, ci: CapOriginIndex, dagMintedDigests?: StrSet,
