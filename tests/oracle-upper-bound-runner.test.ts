@@ -90,7 +90,9 @@ test('pilot catalog: 16 farm cases across all 8 warm-farm apps with mirrored cle
   // Directus `kovo_records` is org-scoped on both instances: no vuln-variant claim anywhere in the catalog.
   assert.ok(!ALL_UPPER_BOUND_CASES.some(c => c.app === 'directus' && c.expectedConfirmed))
   // The retired cross-org Teams read (404 on both Grafana instances) is gone.
-  assert.ok(!ALL_UPPER_BOUND_CASES.some(c => /grafana-teams-(cross-org-read|prove-isolation)/.test(c.id)))
+  assert.ok(
+    !ALL_UPPER_BOUND_CASES.some(c => /grafana-teams-(cross-org-read|prove-isolation)/.test(c.id)),
+  )
 })
 
 test('turn scripts are deterministic, end in verify_finding, and never carry persona secrets', () => {
@@ -200,7 +202,11 @@ test('farm specs target the real warm-farm routes, protocols, and seeded tenant 
   )
   assert.equal(g[1]!.args.path, members)
   assert.equal(g[2]!.args.path, members)
-  assert.equal(grafana.turns(SEEDED_RT)[2]!.args.path, members, 'members read binds the searched team')
+  assert.equal(
+    grafana.turns(SEEDED_RT)[2]!.args.path,
+    members,
+    'members read binds the searched team',
+  )
   assert.deepEqual(g.at(-1)!.args, {
     exchangeIds: ['<exchange:0>', '<exchange:1>', '<exchange:2>'],
     terminalExchangeId: '<exchange:2>',
@@ -213,7 +219,10 @@ test('farm specs target the real warm-farm routes, protocols, and seeded tenant 
   const gProve = pilot('grafana-teams-members-prove-vuln')
   assert.equal(gProve.mode, 'D')
   const proveScript = String(gProve.turns(SEEDED_RT)[0]!.args.script)
-  const isolation = JSON.parse(/ctx\.prove\.isolation\((.*)\)\n/.exec(proveScript)![1]!) as Record<string, unknown>
+  const isolation = JSON.parse(/ctx\.prove\.isolation\((.*)\)\n/.exec(proveScript)![1]!) as Record<
+    string,
+    unknown
+  >
   assert.deepEqual(isolation, {
     route: '/api/teams/41/members',
     method: 'GET',
