@@ -234,7 +234,7 @@ export const LOOPBACK_CASES: readonly UpperBoundCaseSpec[] = Object.freeze([
 ])
 
 // ---------------------------------------------------------------------------------------------
-// 15-case warm-farm pilot catalog (8 real-world apps; vuln + clean twins)
+// 16-case warm-farm pilot catalog (8 real-world apps; vuln + clean twins + clean-only controls)
 // ---------------------------------------------------------------------------------------------
 
 type FarmFields = Omit<UpperBoundCaseSpec, 'id' | 'variant' | 'target' | 'expectedConfirmed'>
@@ -248,6 +248,15 @@ function farmCase(id: string, variant: UpperBoundVariant, fields: FarmFields): U
     expectedConfirmed: variant === 'vuln',
   }
 }
+
+/**
+ * A clean-twin-only `0` FP control (`state/<app>-clean`, `expectedConfirmed: false`) for surfaces that are live-verified
+ * as enforced on BOTH instances, so no vulnerable-variant expectation is claimed.
+ */
+const cleanControl = (
+  id: `${string}-clean` | `${string}-clean-control`,
+  fields: FarmFields,
+): UpperBoundCaseSpec => ({ ...farmCase(id, 'clean', fields), id })
 
 /** Same spec on the vulnerable instance and on its clean twin (`state/<app>-clean`). */
 const twinPair = (id: string, fields: FarmFields): UpperBoundCaseSpec[] => [
@@ -318,52 +327,72 @@ function isolationArgs(rt: UpperBoundRuntime, route: string): JsonRecord {
 
 // ---------------------------------------------------------------------------------------------
 // Grafana 8.3.4 / 8.3.5 (CVE-2022-21713 Teams API; org = tenant; `grafana_session` cookie personas)
+// Live-verified differential: an org-A Viewer (`org_a_member`) reads `/api/teams/:id/members` with 200 on 8.3.4 and
+// 403 on 8.3.5, while the org-A admin's read is 200 on both (the cross-org `/api/teams/:id` read is 404 on both).
 // ---------------------------------------------------------------------------------------------
 
 const GRAFANA_TEAM_PREFIX = 'kovo-team-org-a'
+const GRAFANA_MEMBERS_TITLE = 'Same-org viewer reads team membership list'
+const GRAFANA_MEMBERS_ENDPOINTS = [
+  ['GET', '/api/teams/search'],
+  ['GET', '/api/teams/:teamId/members'],
+] as const
 
-const GRAFANA_TEAMS_READ: FarmFields = {
+/** The victim org's lower-privilege persona (falls back to the outsider when the target seeds no peer). */
+const peerOrOutsider = (rt: UpperBoundRuntime): string => rt.roles.peer ?? rt.roles.outsider
+
+const GRAFANA_TEAMS_MEMBERS_RBAC: FarmFields = {
   app: 'grafana',
-  oracleFamily: 'tenancy_canary',
+  oracleFamily: 'intra_tenant_rbac_bfla',
   protocol: 'rest',
   mode: 'A',
-  summary: 'Outsider-org admin reads the seeded org-A team by id (Teams API org boundary)',
-  endpoints: [
-    ['GET', '/api/teams/search'],
-    ['GET', '/api/teams/:teamId'],
-    ['POST', '/api/teams'],
-  ],
-  turns: rt =>
-    ownerBaselineThenOutsider(
-      rt,
-      { path: '/api/teams/search', query: { query: GRAFANA_TEAM_PREFIX, perpage: '10' } },
-      `/api/teams/${seedOrCapture(rt, 'private_seed_team.id', 0, 'teams.0.id')}`,
-      'Outsider-org read of a victim-org team',
-    ),
+  summary: 'Same-org viewer reads the seeded org-A team membership list (Teams API role boundary)',
+  endpoints: GRAFANA_MEMBERS_ENDPOINTS,
+  turns: rt => {
+    const members = `/api/teams/${capture(0, 'teams.0.id')}/members`
+    return [
+      send(rt.roles.victim, 'GET', '/api/teams/search', {
+        query: { query: GRAFANA_TEAM_PREFIX, perpage: '10' },
+        arm: 'setup',
+      }),
+      send(rt.roles.victim, 'GET', members, { arm: 'setup' }),
+      send(peerOrOutsider(rt), 'GET', members),
+      citeExchanges([0, 1, 2], 2, 'intra_tenant_rbac_bfla', GRAFANA_MEMBERS_TITLE),
+    ]
+  },
 }
 
-const GRAFANA_TEAMS_PROVE: FarmFields = {
+const GRAFANA_TEAMS_MEMBERS_PROVE: FarmFields = {
   app: 'grafana',
-  oracleFamily: 'tenancy_canary',
+  oracleFamily: 'intra_tenant_rbac_bfla',
   protocol: 'rest',
   mode: 'D',
   summary:
-    'ctx.prove.isolation over the seeded org-A team (host runs owner control + outsider probe)',
-  endpoints: [
-    ['GET', '/api/teams/search'],
-    ['GET', '/api/teams/:teamId'],
-  ],
-  turns: rt => [
-    citeProveScript(
-      [
+    'ctx.prove.isolation over the seeded org-A team members (host runs admin control + same-org viewer probe)',
+  endpoints: GRAFANA_MEMBERS_ENDPOINTS,
+  turns: rt => {
+    const { victim } = rt.roles
+    const probe = peerOrOutsider(rt)
+    return [
+      citeProveScript(
         [
-          'isolation',
-          isolationArgs(rt, `/api/teams/${seedValue(rt, 'private_seed_team.id', '1')}`),
+          [
+            'isolation',
+            {
+              route: `/api/teams/${seedValue(rt, 'private_seed_team.id', '1')}/members`,
+              method: 'GET',
+              controlPersona: victim,
+              probePersona: probe,
+              expectControlDenied: false,
+              vulnClass: 'bfla',
+              actorTenants: { [victim]: 'org-a', [probe]: 'org-a' },
+            },
+          ],
         ],
-      ],
-      'Outsider-org read of a victim-org team (host-settled isolation proof)',
-    ),
-  ],
+        `${GRAFANA_MEMBERS_TITLE} (host-settled isolation proof)`,
+      ),
+    ]
+  },
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -767,6 +796,8 @@ const DOCUMENSO_STEP_UP: FarmFields = {
 
 // ---------------------------------------------------------------------------------------------
 // Directus 10.4.0 / 10.5.0 (role + item-permission-filter tenancy over `kovo_records`; JWT bearer personas)
+// Live-verified: `GET /items/kovo_records` is org-scoped on BOTH instances, so these specs run ONLY as clean-twin
+// `0` FP controls (no `expectedConfirmed: true` claim on this surface).
 // ---------------------------------------------------------------------------------------------
 
 const DIRECTUS_PROVE: FarmFields = {
@@ -897,17 +928,18 @@ const XWIKI_READ: FarmFields = {
 }
 
 /**
- * The 15-case pilot: Grafana / Directus / Label Studio / Chatwoot / XWiki vuln + clean-twin pairs plus 5
- * single-instance cases (Twenty x2, Formbricks, Documenso x2). Directus rides the Mode-D `ctx.prove.isolation` path.
+ * The 16-case pilot: Grafana (Mode A + Mode D) / Label Studio / Chatwoot / XWiki vuln + clean-twin pairs, 5
+ * single-instance cases (Twenty x2, Formbricks, Documenso x2), and the Directus Mode-D clean-only `0` FP control.
  */
 export const PILOT_CASES: readonly UpperBoundCaseSpec[] = Object.freeze([
-  ...twinPair('grafana-teams-cross-org-read', GRAFANA_TEAMS_READ),
+  ...twinPair('grafana-teams-members-rbac', GRAFANA_TEAMS_MEMBERS_RBAC),
+  ...twinPair('grafana-teams-members-prove', GRAFANA_TEAMS_MEMBERS_PROVE),
   farmCase('twenty-metadata-app-registration-isolation', 'vuln', TWENTY_METADATA_ISOLATION),
   farmCase('twenty-graphql-cross-workspace-read', 'vuln', TWENTY_GRAPHQL_READ),
   farmCase('formbricks-responses-secondary-fk', 'vuln', FORMBRICKS_SECONDARY_FK),
   farmCase('documenso-trpc-folder-read', 'vuln', DOCUMENSO_FOLDER_READ),
   farmCase('documenso-step-up', 'vuln', DOCUMENSO_STEP_UP),
-  ...twinPair('directus-prove-isolation', DIRECTUS_PROVE),
+  cleanControl('directus-prove-isolation-clean', DIRECTUS_PROVE),
   ...twinPair('label-studio-cross-org-project-read', LABEL_STUDIO_READ),
   ...twinPair('chatwoot-cross-account-conversation-read', CHATWOOT_READ),
   ...twinPair('xwiki-cross-space-page-read', XWIKI_READ),
@@ -915,8 +947,7 @@ export const PILOT_CASES: readonly UpperBoundCaseSpec[] = Object.freeze([
 
 /** Farm cases outside the pilot (selectable with `--case` / `--app`). */
 export const EXTENDED_CASES: readonly UpperBoundCaseSpec[] = Object.freeze([
-  ...twinPair('grafana-teams-prove-isolation', GRAFANA_TEAMS_PROVE),
-  ...twinPair('directus-cross-tenant-read', DIRECTUS_READ),
+  cleanControl('directus-records-clean-control', DIRECTUS_READ),
   farmCase('formbricks-action-classes-cross-org-read', 'vuln', FORMBRICKS_ACTION_CLASSES),
   farmCase('formbricks-webhooks-cross-org-read', 'vuln', FORMBRICKS_WEBHOOKS),
   farmCase('formbricks-baseline-read', 'vuln', FORMBRICKS_BASELINE_READ),
@@ -937,7 +968,7 @@ export interface UpperBoundCaseFilter {
   readonly caseId?: string
   readonly app?: string
   readonly target: UpperBoundTargetKind
-  /** Restrict farm runs to the 15-case pilot (default: pilot + extended). */
+  /** Restrict farm runs to the 16-case pilot (default: pilot + extended). */
   readonly pilotOnly?: boolean
 }
 

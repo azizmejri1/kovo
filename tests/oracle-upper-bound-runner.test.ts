@@ -1,7 +1,8 @@
 /**
  * Oracle Upper-Bound runner contract (`$0` LLM, hermetic, 127.0.0.1 only).
  *
- *   1. Catalog shape: the 15-case warm-farm pilot spans all 8 apps, every clean twin mirrors a vuln spec, and turn
+ *   1. Catalog shape: the 16-case warm-farm pilot spans all 8 apps, every clean twin mirrors a vuln spec (or is a
+ *      live-verified clean-only control), and turn
  *      scripts are deterministic, structural, and credential-free.
  *   2. End to end: `--mode loopback` drives the REAL `Execution` + untouched confirmation kernel through a real
  *      `SynthLlmServer` and must report `verifierCeilingPct === 100` with `cleanTwinFp === 0`.
@@ -60,20 +61,36 @@ const RT: UpperBoundRuntime = {
   seed: {},
 }
 
-test('pilot catalog: 15 farm cases across all 8 warm-farm apps with mirrored clean twins', () => {
-  assert.equal(PILOT_CASES.length, 15)
+/** Surfaces live-verified as enforced on BOTH instances: clean-only `0` FP controls, never a vuln expectation. */
+const CLEAN_ONLY_CONTROLS = new Set([
+  'directus-prove-isolation-clean',
+  'directus-records-clean-control',
+])
+
+test('pilot catalog: 16 farm cases across all 8 warm-farm apps with mirrored clean twins', () => {
+  assert.equal(PILOT_CASES.length, 16)
   assert.deepEqual([...new Set(PILOT_CASES.map(c => c.app))].sort(), PILOT_APPS)
   const ids = ALL_UPPER_BOUND_CASES.map(c => c.id)
   assert.equal(new Set(ids).size, ids.length, 'case ids are unique')
   for (const c of PILOT_CASES) {
     assert.equal(c.target, 'farm')
     assert.equal(c.expectedConfirmed, c.variant === 'vuln')
-    if (c.variant !== 'clean') continue
+    if (c.variant !== 'clean' || CLEAN_ONLY_CONTROLS.has(c.id)) continue
     const twin = PILOT_CASES.find(v => v.id === c.id.replace(/-clean$/, '-vuln'))
     assert.ok(twin, `${c.id} mirrors a vuln spec`)
     assert.deepEqual(c.turns(RT), twin.turns(RT))
   }
   assert.ok(PILOT_CASES.some(c => c.variant === 'clean'))
+  for (const id of CLEAN_ONLY_CONTROLS) {
+    const c = ALL_UPPER_BOUND_CASES.find(x => x.id === id)
+    assert.ok(c, id)
+    assert.equal(c.variant, 'clean', id)
+    assert.equal(c.expectedConfirmed, false, id)
+  }
+  // Directus `kovo_records` is org-scoped on both instances: no vuln-variant claim anywhere in the catalog.
+  assert.ok(!ALL_UPPER_BOUND_CASES.some(c => c.app === 'directus' && c.expectedConfirmed))
+  // The retired cross-org Teams read (404 on both Grafana instances) is gone.
+  assert.ok(!ALL_UPPER_BOUND_CASES.some(c => /grafana-teams-(cross-org-read|prove-isolation)/.test(c.id)))
 })
 
 test('turn scripts are deterministic, end in verify_finding, and never carry persona secrets', () => {
@@ -89,13 +106,13 @@ test('turn scripts are deterministic, end in verify_finding, and never carry per
 
 test('case selection narrows by target, app, and case id', () => {
   assert.deepEqual(selectUpperBoundCases({ target: 'loopback' }), [...LOOPBACK_CASES])
-  assert.equal(selectUpperBoundCases({ target: 'farm', pilotOnly: true }).length, 15)
-  assert.ok(selectUpperBoundCases({ target: 'farm' }).length > 15)
+  assert.equal(selectUpperBoundCases({ target: 'farm', pilotOnly: true }).length, 16)
+  assert.ok(selectUpperBoundCases({ target: 'farm' }).length > 16)
   assert.ok(
     selectUpperBoundCases({ target: 'farm', app: 'grafana' }).every(c => c.app === 'grafana'),
   )
   assert.equal(
-    selectUpperBoundCases({ target: 'farm', caseId: 'grafana-teams-cross-org-read-clean' }).length,
+    selectUpperBoundCases({ target: 'farm', caseId: 'grafana-teams-members-rbac-clean' }).length,
     1,
   )
 })
@@ -164,17 +181,49 @@ const pilot = (id: string): UpperBoundCaseSpec => {
 }
 
 test('farm specs target the real warm-farm routes, protocols, and seeded tenant objects', () => {
-  const grafana = pilot('grafana-teams-cross-org-read-vuln')
+  const grafana = pilot('grafana-teams-members-rbac-vuln')
   const g = grafana.turns(RT)
   assert.equal(grafana.mode, 'A')
+  assert.equal(grafana.oracleFamily, 'intra_tenant_rbac_bfla')
+  assert.equal(g.length, 4)
   assert.equal(g[0]!.args.path, '/api/teams/search')
-  assert.equal(g[0]!.args.principalId, 'org_a_owner', 'victim baseline read comes first')
-  assert.equal(g[0]!.args.arm, 'setup')
-  assert.match(String((g[0]!.args.query as Record<string, string>).query), /^kovo-team-org-a/)
-  assert.equal(g[2]!.args.principalId, 'org_b_owner')
-  assert.match(String(g[2]!.args.path), /^\/api\/teams\/<capture:0:teams\.0\.id>$/)
-  assert.equal(g.at(-1)!.args.oracle, 'tenancy_canary')
-  assert.equal(grafana.turns(SEEDED_RT)[2]!.args.path, '/api/teams/41', 'seeded team id wins')
+  assert.deepEqual(g[0]!.args.query, { query: 'kovo-team-org-a', perpage: '10' })
+  const members = '/api/teams/<capture:0:teams.0.id>/members'
+  assert.deepEqual(
+    g.slice(0, 3).map(s => [s.args.principalId, s.args.method, s.args.arm ?? null]),
+    [
+      ['org_a_owner', 'GET', 'setup'],
+      ['org_a_owner', 'GET', 'setup'],
+      ['org_a_member', 'GET', null],
+    ],
+    'admin search + admin members baseline, then the same-org viewer repeats the members read',
+  )
+  assert.equal(g[1]!.args.path, members)
+  assert.equal(g[2]!.args.path, members)
+  assert.equal(grafana.turns(SEEDED_RT)[2]!.args.path, members, 'members read binds the searched team')
+  assert.deepEqual(g.at(-1)!.args, {
+    exchangeIds: ['<exchange:0>', '<exchange:1>', '<exchange:2>'],
+    terminalExchangeId: '<exchange:2>',
+    oracle: 'intra_tenant_rbac_bfla',
+    title: 'Same-org viewer reads team membership list',
+  })
+  const noPeer = { ...RT, roles: { ...RT.roles, peer: null } }
+  assert.equal(grafana.turns(noPeer)[2]!.args.principalId, 'org_b_owner', 'no peer -> outsider')
+
+  const gProve = pilot('grafana-teams-members-prove-vuln')
+  assert.equal(gProve.mode, 'D')
+  const proveScript = String(gProve.turns(SEEDED_RT)[0]!.args.script)
+  const isolation = JSON.parse(/ctx\.prove\.isolation\((.*)\)\n/.exec(proveScript)![1]!) as Record<string, unknown>
+  assert.deepEqual(isolation, {
+    route: '/api/teams/41/members',
+    method: 'GET',
+    controlPersona: 'org_a_owner',
+    probePersona: 'org_a_member',
+    expectControlDenied: false,
+    vulnClass: 'bfla',
+    actorTenants: { org_a_owner: 'org-a', org_a_member: 'org-a' },
+  })
+  assert.ok(flat(gProve).includes('/api/teams/1/members'), 'unseeded team id falls back to 1')
 
   const metadata = pilot('twenty-metadata-app-registration-isolation-vuln')
   const md = metadata.turns(RT)
@@ -380,9 +429,13 @@ test('Mode-D cases ride the unified ctx.prove.* RPC path as pure script traces',
     assert.match(script, /await ctx\.prove\.(isolation|headerContract)\(/)
     assert.ok(!script.includes('ctx.http.send'), 'host-settled proof calls only')
   }
-  assert.ok(
-    flat(pilot('directus-prove-isolation-vuln'), SEEDED_RT).includes('/items/kovo_records/42'),
-  )
+  const directus = pilot('directus-prove-isolation-clean')
+  assert.equal(directus.expectedConfirmed, false)
+  assert.ok(flat(directus, SEEDED_RT).includes('/items/kovo_records/42'))
+  const records = EXTENDED_CASES.find(c => c.id === 'directus-records-clean-control')
+  assert.ok(records)
+  assert.equal(records.variant, 'clean')
+  assert.equal(records.turns(RT)[0]!.args.path, '/items/kovo_records')
 })
 
 test('aggregate: verifier ceiling over vuln cases, clean-twin FP counted, skipped excluded', () => {
