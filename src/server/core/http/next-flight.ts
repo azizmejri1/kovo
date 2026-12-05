@@ -17,6 +17,9 @@
  *  - Every Flight row (including bare string rows, `message`/`errorMessage`/`detail`/`reason`, string
  *    `status` `"error"|"401"|"403"`, and `redirect`/`redirectTo`/`location` auth paths) is checked so
  *    in-band error/denial probes never pass as `'success'`.
+ *  - Rows are read by a cursor (never a blind `\n` split): length-prefixed `<id>:T<hexlen>,` rows consume
+ *    exactly `hexlen` UTF-8 bytes, so embedded newlines / U+2028 never forge or drop rows. A stream cut
+ *    mid-chunk, over the byte ceiling, or with a cyclic/over-deep `$@<id>` outlined ref fails closed.
  */
 
 export const NEXT_ACTION_HEADER = 'next-action'
@@ -45,13 +48,16 @@ interface NextActionHeaderState {
 }
 
 const MAX_FLIGHT_BODY_CHARS = 65_536
-const MAX_FLIGHT_LINES = 128
+const MAX_FLIGHT_REF_DEPTH = 64
 const MAX_REQ_BODY_CHARS = 65_536
 const MAX_CANON_JSON_DEPTH = 16
 const MAX_CANON_JSON_TOKENS = 2048
 
 const CONTROL_CHAR_RE = /[\r\n\0]/
-const FLIGHT_ROW_RE = /^([0-9a-f]{1,8}):(.*)$/i
+const FLIGHT_ROW_HEAD_RE = /^([0-9a-f]{1,8}):/i
+/** Length-prefixed rows: `T` text plus React's binary typed-array / byte-stream tags (`<id>:<tag><hexlen>,<bytes>`). */
+const FLIGHT_LEN_ROW_RE = /^([0-9a-fA-F]{1,8}):([TAOoUSsLlGgMmVb])([0-9a-fA-F]{1,8}),/
+const FLIGHT_REF_RE = /^\$@?([0-9a-f]{1,8})$/i
 const ACTION_REDIRECT_MODE_SUFFIX_RE = /;(?:replace|push)\s*$/i
 const LOCALE_SEG_RE = /^[a-z]{2}(?:-[a-z]{2})?$/
 const REDIRECT_ELIGIBLE_STATUSES: ReadonlySet<number> = new Set([200, 301, 302, 303, 307, 308])
@@ -360,6 +366,8 @@ function classifyFlightObjectRow(
 }
 
 interface FlightScanResult {
+  /** Stream truncated mid length-prefixed chunk, over the byte ceiling, or with an unresolvable outlined ref. */
+  failClosed: boolean
   flightRowCount: number
   sawAuthRedirect: boolean
   sawRscAuthDenial: boolean
@@ -403,8 +411,94 @@ function scanFlightErrorFrame(payload: string, res: FlightScanResult, requestOri
   }
 }
 
+interface FlightRow { readonly id: string; readonly payload: string; readonly text?: string }
+
+/** Char index after consuming exactly `bytes` UTF-8 bytes from `s[start..]`; `-1` when the text ends first or mid-character. */
+function utf8CharEnd(s: string, start: number, bytes: number): number {
+  let i = start, b = 0
+  while (b < bytes) {
+    if (i >= s.length) return -1
+    const c = s.charCodeAt(i)
+    const pair = c >= 0xd800 && c <= 0xdbff && i + 1 < s.length
+    b += c < 0x80 ? 1 : c < 0x800 ? 2 : pair ? 4 : 3
+    i += pair ? 2 : 1
+  }
+  return b === bytes ? i : -1
+}
+
+/** NF-01/NF-02 cursor reader: `<id>:<tag><hexlen>,` rows consume an exact byte length; other rows end at `\n` only. */
+function readFlightRows(body: string): { rows: FlightRow[]; truncated: boolean } {
+  const rows: FlightRow[] = []
+  let p = 0
+  while (p < body.length) {
+    const nl = body.indexOf('\n', p)
+    const line = body.slice(p, nl < 0 ? body.length : nl)
+    const lenRow = FLIGHT_LEN_ROW_RE.exec(line)
+    if (lenRow) {
+      const start = p + lenRow[0].length
+      const end = utf8CharEnd(body, start, Number.parseInt(lenRow[3]!, 16))
+      if (end < 0) return { rows, truncated: true }
+      const tag = lenRow[2]!
+      rows.push({ id: lenRow[1]!.toLowerCase(), payload: tag, ...(tag === 'T' ? { text: body.slice(start, end) } : {}) })
+      p = end
+      continue
+    }
+    p = nl < 0 ? body.length : nl + 1
+    const head = FLIGHT_ROW_HEAD_RE.exec(line)
+    if (head) rows.push({ id: head[1]!.toLowerCase(), payload: (line.endsWith('\r') ? line.slice(0, -1) : line).slice(head[0].length) })
+  }
+  return { rows, truncated: false }
+}
+
+interface FlightRefState { bad: boolean; readonly active: Set<string>; readonly memo: Map<string, unknown> }
+
+/** NF-03: memoized, cycle-safe, depth-bounded `$@<id>`/`$<id>` outlined-row resolution (`$undefined`, `$$` escape); `__proto__`-safe copies. */
+function resolveFlightValue(v: unknown, rows: ReadonlyMap<string, unknown>, st: FlightRefState, depth: number): unknown {
+  if (depth > MAX_FLIGHT_REF_DEPTH) return void (st.bad = true)
+  if (typeof v === 'string') {
+    if (v === '$undefined') return undefined
+    if (v.startsWith('$$')) return v.slice(1)
+    const ref = FLIGHT_REF_RE.exec(v)
+    const id = ref ? ref[1]!.toLowerCase() : ''
+    if (!ref || !rows.has(id)) return v
+    if (st.memo.has(id)) return st.memo.get(id)
+    if (st.active.has(id)) return void (st.bad = true)
+    st.active.add(id)
+    const out = resolveFlightValue(rows.get(id), rows, st, depth + 1)
+    st.active.delete(id)
+    st.memo.set(id, out)
+    return out
+  }
+  if (Array.isArray(v)) return v.map(x => resolveFlightValue(x, rows, st, depth + 1))
+  if (!v || typeof v !== 'object') return v
+  const out: Record<string, unknown> = {}
+  for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
+    const value = resolveFlightValue(x, rows, st, depth + 1)
+    if (value !== undefined) Object.defineProperty(out, k, { value, enumerable: true, writable: true, configurable: true })
+  }
+  return out
+}
+
+function classifyFlightJsonRow(rowId: string, parsed: unknown, res: FlightScanResult, requestOrigin?: string | null): void {
+  if (isFlightRootEnvelope(rowId, parsed)) return
+  const isObj = Boolean(parsed && typeof parsed === 'object' && !Array.isArray(parsed))
+  const rowCls = typeof parsed === 'string'
+    ? isExplicitAuthDenialText(parsed) ? 'auth_denial' : isGenericErrorText(parsed) ? 'error' : 'data'
+    : isObj ? classifyFlightObjectRow(parsed as Record<string, unknown>, requestOrigin) : 'data'
+  if (rowCls === 'auth_redirect') res.sawAuthRedirect = true
+  else if (rowCls === 'auth_denial') res.sawRscAuthDenial = true
+  else if (rowCls === 'error') res.sawRscError = true
+  else {
+    res.sawDataRow = true
+    const obj = parsed as Record<string, unknown>
+    if (isObj && (obj.ok === true || obj.success === true)) res.sawExplicitSuccessRow = true
+    if (res.firstDataValue === undefined) res.firstDataValue = parsed
+  }
+}
+
 function scanFlightBody(rawBody: string | null | undefined, requestOrigin?: string | null): FlightScanResult {
   const res: FlightScanResult = {
+    failClosed: false,
     flightRowCount: 0,
     sawAuthRedirect: false,
     sawRscAuthDenial: false,
@@ -415,19 +509,18 @@ function scanFlightBody(rawBody: string | null | undefined, requestOrigin?: stri
     firstDataValue: undefined,
   }
   if (typeof rawBody !== 'string' || rawBody.trim().length === 0) return res
-  const bounded = rawBody.length > MAX_FLIGHT_BODY_CHARS ? rawBody.slice(0, MAX_FLIGHT_BODY_CHARS) : rawBody
-  const lines = bounded.split('\n').slice(0, MAX_FLIGHT_LINES)
+  // Never classify a silently clipped prefix as if it were the whole stream.
+  if (rawBody.length > MAX_FLIGHT_BODY_CHARS) return { ...res, failClosed: true }
+  const { rows, truncated } = readFlightRows(rawBody)
+  res.failClosed = truncated
+  const values = new Map<string, unknown>()
 
-  for (const rawLine of lines) {
-    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
-    if (!line.trim()) continue
-    const match = FLIGHT_ROW_RE.exec(line)
-    if (!match) continue
+  for (const { id: rowId, payload, text } of rows) {
     res.flightRowCount += 1
-    const rowId = match[1]!.toLowerCase()
-    const payload = match[2]!
-    if (!payload) continue
+    if (text !== undefined) values.set(rowId, text)
+    if (!payload || text !== undefined) continue
 
+    // Debug / hint / module / console / timing / binary rows never carry the action result (NF-08/09/10).
     if (
       payload.startsWith('I[') || payload.startsWith('HL[') || payload.startsWith('HS[')
       || payload.startsWith('HI[') || payload.startsWith('H[') || payload.startsWith('D{')
@@ -445,38 +538,17 @@ function scanFlightBody(rawBody: string | null | undefined, requestOrigin?: stri
     if (firstCh === '{' || firstCh === '[' || firstCh === '"' || firstCh === '-' || (firstCh! >= '0' && firstCh! <= '9') || payload === 'true' || payload === 'false' || payload === 'null') {
       try {
         const parsed = JSON.parse(payload) as unknown
-        if (isFlightRootEnvelope(rowId, parsed)) continue
-        if (typeof parsed === 'string') {
-          if (isExplicitAuthDenialText(parsed)) {
-            res.sawRscAuthDenial = true
-          } else if (isGenericErrorText(parsed)) {
-            res.sawRscError = true
-          } else {
-            res.sawDataRow = true
-            if (res.firstDataValue === undefined) res.firstDataValue = parsed
-          }
-        } else if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          const obj = parsed as Record<string, unknown>
-          const rowCls = classifyFlightObjectRow(obj, requestOrigin)
-          if (rowCls === 'auth_redirect') {
-            res.sawAuthRedirect = true
-          } else if (rowCls === 'auth_denial') {
-            res.sawRscAuthDenial = true
-          } else if (rowCls === 'error') {
-            res.sawRscError = true
-          } else {
-            res.sawDataRow = true
-            if (obj.ok === true || obj.success === true) res.sawExplicitSuccessRow = true
-            if (res.firstDataValue === undefined) res.firstDataValue = parsed
-          }
-        } else {
-          res.sawDataRow = true
-          if (res.firstDataValue === undefined) res.firstDataValue = parsed
-        }
+        values.set(rowId, parsed)
+        classifyFlightJsonRow(rowId, parsed, res, requestOrigin)
       } catch {
         // Ignore unparseable non-error auxiliary Flight framing line.
       }
     }
+  }
+  if (res.firstDataValue !== undefined) {
+    const st: FlightRefState = { bad: false, active: new Set(), memo: new Map() }
+    res.firstDataValue = resolveFlightValue(res.firstDataValue, values, st, 0)
+    if (st.bad) Object.assign(res, { failClosed: true, firstDataValue: undefined })
   }
   return res
 }
@@ -492,7 +564,7 @@ export function extractNextActionFlightData(
 ): unknown {
   if (!isFlightMediaType(headers)) return undefined
   const scan = scanFlightBody(body, requestOrigin)
-  if (scan.sawAuthRedirect || scan.sawRscAuthDenial || scan.sawRscError) return undefined
+  if (scan.failClosed || scan.sawAuthRedirect || scan.sawRscAuthDenial || scan.sawRscError) return undefined
   return scan.firstDataValue
 }
 
@@ -642,6 +714,8 @@ export function classifyNextActionResponse(input: NextActionResponseInput): Next
 
   if (flightCt) {
     const scan = scanFlightBody(input.body, input.requestOrigin)
+    // Truncated / malformed streams are never a denial (FP-unsafe for controls) nor a success.
+    if (scan.failClosed) return 'rsc_error'
     if (scan.sawAuthRedirect) {
       return status !== null && REDIRECT_ELIGIBLE_STATUSES.has(status) ? 'auth_redirect' : 'rsc_error'
     }
@@ -658,6 +732,11 @@ export function classifyNextActionResponse(input: NextActionResponseInput): Next
     return 'rsc_error'
   }
 
+  // NF-04: a no-JS Server Action POST answered by a 3xx `Location` to a same-origin auth page is an auth redirect.
+  if (hasReqAction && status !== null && status >= 300 && status < 400) {
+    const location = readHeaderCI(input.headers, 'location')
+    return REDIRECT_ELIGIBLE_STATUSES.has(status) && isAuthRedirectTarget(location, input.requestOrigin) ? 'auth_redirect' : 'rsc_error'
+  }
   if (hasReqAction && status !== null && status >= 500) return 'rsc_error'
   return 'not_next_action'
 }

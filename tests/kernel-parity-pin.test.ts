@@ -928,6 +928,7 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     kern-2persona-victim-setup-intervening-victim-delete-opus-fp kern-2persona-victim-setup-self-link-id-only-echo-opus-fp
     kern-2persona-victim-setup-unsighted-sibling-404-control-opus-fp kern-2persona-victim-setup-zero-delta-write-opus-fp
     kern-nextjs-action-cross-body-opus-fp kern-nextjs-action-same-principal-opus-fp kern-nextjs-action-unrecognized-error-probe-opus-fp
+    r305-flight-text-chunk-forged-denial-control-fp
     kernel-fp-guard-claude-bypass-fp kernel-singular-metadata-bypass-fp kernel-singular-metadata-wrapper-fp kpv2-csv-own-tenant-readback-fp
     kpv2-precreation-404-fp kpv2-precreation-404-search-echo-fp kpv2-self-owned-lifecycle-fp kpv2-tabular-csv-own-tenant-readback-fp
     m1-body-cap-missing-field-fp m1-sse-body-cap-cross-origin-custody-neon-fp m2-capability-mint-readback-stub-fp m2-r5-kernel-claude-bypass-fp
