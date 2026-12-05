@@ -9,6 +9,7 @@ import { DEFAULT_PROVIDER, isLocalModelEnvEnabled } from '../../../domain.ts'
 import type { ProviderSettings, RoleAffinity, ThinkingLevel } from '../../../domain.ts'
 import { EgressDeniedError, EgressGateway } from '../../boundary/egress/gateway.ts'
 import type { ResolvedModelProfile } from './model-settings.ts'
+import { registerLlmJudgePort, type ProviderFailureKind, type UsageCallback, type UsageCostSource, type UsageEvent } from '../../core/ports/llm-judge.ts'
 import {
   providerOptionsFor,
   resolveBillingPricing,
@@ -395,33 +396,9 @@ export type ProviderCall = {
 
 export type CallRecorder = (call: ProviderCall) => void
 
-export type UsageCostSource = 'provider_reported' | 'token_rates' | 'abort_delta_estimate'
-
-export type UsageEvent = {
-  inputTokens: number
-  cachedInputTokens?: number
-  outputTokens: number
-  reasoningTokens?: number
-  costUsd: number
-  /** True when cost/tokens were estimated from streamed deltas on a mid-stream abort/stall/drop. */
-  costEstimated?: boolean
-  /** Provenance of `costUsd` (`provider_reported`, `token_rates`, or `abort_delta_estimate`). */
-  costSource?: UsageCostSource
-  profileId?: string
-}
-
-export type UsageCallback = (usage: UsageEvent) => void
+export type { ProviderFailureKind, UsageCallback, UsageCostSource, UsageEvent } from '../../core/ports/llm-judge.ts'
 
 export type TelemetryCallback = (event: ProviderUsageTelemetryInput) => void
-
-export type ProviderFailureKind =
-  | 'rate_limited'
-  | 'quota'
-  | 'auth'
-  | 'server'
-  | 'stall'
-  | 'stream_drop'
-  | 'context_overflow'
 
 export interface ProviderFailureOptions {
   kind: ProviderFailureKind
@@ -2183,3 +2160,15 @@ export async function testProvider(
   }
   return { ok: true as const }
 }
+
+// Boundary -> runtime inversion: the Tier-3 Safety Judge opens its single tool-less `fast` stream through this port.
+registerLlmJudgePort({
+  classifyFailure: classifyProviderFailure,
+  openFastStream: async (profiles, purpose, request, { runId, fetch, ...callbacks }) => {
+    const { resolveProfilePoolForRole } = await import('./model-settings.ts') // lazy: model-settings value-imports this module
+    const routed = resolveProfilePoolForRole('fast', profiles as readonly ResolvedModelProfile[])
+    const options = providerOptionsFor(runId, 'fast', purpose, { profile: routed[0], ...callbacks, ...(fetch ? { fetch } : {}), maxCalls: 1, maxTransportRetries: 0, thinkingLevel: 'off' })
+    const { models, model } = providerPool(routed, purpose, options)
+    return models.stream(model, request)
+  },
+})
