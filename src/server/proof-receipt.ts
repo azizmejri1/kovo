@@ -667,6 +667,14 @@ export function verifyHostEvidence(evidence: HostEvidence, options: VerifyReceip
   }, { ...options, ...(runId ? { runId } : {}), ...(trustedOracleEvents ? { trustedOracleEvents } : {}) })
 }
 
+const NOSQL_RE = /^(?:nosqli|nosql_injection)$/i
+/** BH2-08: nosqli keeps its class (CWE-943) under the boolean rule of sqli. */
+function nosqlBooleanVerification(raw: ProofReceipt, t: ReceiptTranscript, o: VerifyReceiptOptions): ReceiptVerification | null {
+  if (!NOSQL_RE.test(raw.vulnClass)) return null
+  const b = verifyReceipt({ ...raw, vulnClass: 'sqli' }, t, o)
+  return b.confirmed && b.rule === 'boolean' ? { ...b, vulnClass: raw.vulnClass } : null
+}
+
 export function verifyReceipt(
   rawReceipt: unknown,
   transcript: ReceiptTranscript,
@@ -690,8 +698,8 @@ export function verifyReceipt(
   })
   const receipt: HostSanitizedReceipt = hostEvidence.receipt
   const { rule, impactClass } = receiptRuleFor(receipt.vulnClass, receipt)
+  const nosql = rule === 'impact' ? nosqlBooleanVerification(parsed.data, transcript, options) : null; if (nosql) return nosql
   if (rule === 'none') return reject(receipt, rule, `No confirmation rule for vulnerability class "${receipt.vulnClass}".`, 'receipt_unbuildable')
-
   const entries = hostEvidence.entries
   const entriesById = new Map(entries.map(entry => [entry.exchangeId, entry]))
   const oobById = new Map(hostEvidence.oobEvents.map(event => [event.id, event]))
@@ -1669,16 +1677,10 @@ function entryWindow(entry: ReceiptTranscriptEntry): { start: number; end: numbe
 }
 
 /**
- * Fail-closed `conserved_balance` receipt rule for race / double-spend / inventory-oversell proofs.
- * Requires host-recorded transcript evidence of:
- *   1. A 2xx baseline numeric readback strictly before the burst in host transcript order,
- *   2. >=2 acknowledged (2xx) concurrent burst mutations with genuine temporal overlap when
- *      host timestamps are recorded (rejecting 5xx/4xx-only or strictly sequential bursts),
- *   3. A 2xx post-burst numeric readback strictly after the burst in host transcript order on the
- *      same conserved field proving a conservation violation (under-debit, negative balance/stock,
- *      or cap/quota overshoot — never status-only),
- *   4. A passing serial control exchange proving the conservation boundary holds serially, with
- *      per-mutation debit derived/bounded strictly from host-recorded exchanges.
+ * Fail-closed `conserved_balance` rule (race / double-spend / oversell), all host-recorded, in host order:
+ * 1. 2xx baseline numeric readback before the burst; 2. >=2 acknowledged 2xx burst mutations, overlapping when
+ * timestamped; 3. 2xx post-burst readback of the same field showing a conservation violation (never status-only);
+ * 4. a passing serial control proving the boundary holds serially (per-mutation debit from host exchanges).
  */
 function verifyConservedBalanceReceipt(
   receipt: HostSanitizedReceipt,
@@ -2252,14 +2254,14 @@ function collectSubstantiveAuthDataFields(value: unknown, prefix = '', depth = 0
 }
 
 /**
- * Fail-closed `auth_bypass` receipt rule (`CWE-287` / `CWE-347`):
- * Proves authentication bypass or forged-token access on a protected route.
+ * Fail-closed `auth_bypass` rule (`CWE-287` / `CWE-347`):
+ * authentication bypass or forged-token access on a protected route.
  * Requires:
- *  1. A 401/403 control on the exact same route & HTTP method (proving the route IS gated, never public),
- *  2. A 2xx probe on the same route & method carrying a distinct auth header/token, bypass query param,
- *     or request body differential (never a normal Layer-1 vault-persona login crossing an anon-401!),
- *  3. Substantive structured private/account data in the probe response distinct from the control
- *     (rejecting status-only, empty, boilerplate `{ok:true}`, error-only, and HTML shell responses).
+ *  1. a 401/403 control on the same route & method (the route IS gated),
+ *  2. a 2xx probe there with a distinct auth header/token, bypass param,
+ *     or body differential (never a vault-persona login crossing an anon-401),
+ *  3. substantive private data in the probe response distinct from the control
+ *     (never status-only, empty, `{ok:true}`, error-only or HTML shell).
  */
 function verifyAuthBypassReceipt(
   receipt: HostSanitizedReceipt,
@@ -2769,6 +2771,8 @@ export function verifyHostExpressionProbe(i: {
     return fail('Probe response body does not contain the host-computed expected output.')
   if (i.controlBodies.some(cb => cb.includes(m)))
     return fail('Control response body already contains the expected output (control leakage).')
+  if (i.probeBody.includes(v.expressionSyntax))
+    return fail('Probe response echoes the raw host-minted expression.')
   if (carrierReflectsExpressionOutput(c, v))
     return fail('Expected output digits appear in the normalized probe request carrier (anti-reflection fail closed).')
   return { ok: true, reason: 'ok', challenge: v }
@@ -2927,11 +2931,12 @@ function verifyStampedBooleanPairRound(input: {
 function verifyEvaluatedExpression(
   receipt: HostSanitizedReceipt,
   entriesById: ReadonlyMap<string, ReceiptTranscriptEntry>,
-  _transcript: ReceiptTranscript,
+  transcript: ReceiptTranscript,
   oracle: HostMintedOracle,
   runId?: string,
 ): ReceiptVerification | null {
   const cited = receipt.exchangeIds.map(id => entriesById.get(id)!)
+  const order = new Map((transcript.entries ?? []).map((e, i) => [e.exchangeId, i]))
   const controls = cited.filter(entry => entry.step.arm === 'control' && is2xxStatus(entry.step.status))
   const probes = cited.filter(entry => entry.step.arm === 'probe' && is2xxStatus(entry.step.status))
   if (controls.length === 0 || probes.length === 0) return null
@@ -2964,6 +2969,7 @@ function verifyEvaluatedExpression(
       if (control.step.method.toUpperCase() !== probeMethod) return false
       if (routeOf(control.step) !== probeRoute) return false
       if ((control.step.actor.handle ?? '').trim().toLowerCase() !== probePersona) return false
+      if (entryHostOrder(control, order) >= entryHostOrder(probe, order)) return false
       const diff = diffRequestParams(control, probe)
       if (diff.differingKeys.length !== 1) return false
       const param = diff.differingKeys[0]!
@@ -2996,13 +3002,9 @@ function verifyEvaluatedExpression(
     verifiedProbes.push({ probe, control: matchingControl, challenge: check.challenge, param: differingParam })
   }
 
-  if (verifiedProbes.length === 0) return null
-  // When multiple probe exchanges are present, require varying host-minted outputs across attempts.
-  if (probes.length >= 2) {
-    if (verifiedProbes.length < 2) return null
-    const distinctOutputs = new Set(verifiedProbes.map(v => v.challenge.expectedOutput))
-    if (distinctOutputs.size < 2) return null
-  }
+  // BH2-01: kernel compute_expr parity (prior control above) — always >=2 challenges, distinct ids and outputs.
+  const n = verifiedProbes.length, outs = new Set(verifiedProbes.map(v => v.challenge.expectedOutput))
+  if (n < 2 || outs.size !== n || new Set(verifiedProbes.map(v => v.challenge.challengeId)).size !== n) return null
 
   const first = verifiedProbes[0]!
   const derivedClass = derivedExpressionVulnClassForFamily(first.challenge.family)
@@ -3016,7 +3018,7 @@ function verifyEvaluatedExpression(
     evidence: {
       evaluatedMarker: first.challenge.expectedOutput,
       challengeIds: verifiedProbes.map(v => v.challenge.challengeId),
-      distinctOutputs: [...new Set(verifiedProbes.map(v => v.challenge.expectedOutput))],
+      distinctOutputs: [...outs],
       route: routeOf(first.probe.step),
       param: first.param,
       family: first.challenge.family,
@@ -3165,7 +3167,7 @@ function entryToSignedUrlMintExchange(entry: ReceiptTranscriptEntry, fallbackOri
  * R4-C-6: Hardened kernel verification primitive for `signed_url_mint` differential proofs.
  * Shared by `verifySignedUrlMintReceipt()` (`proof-receipt.ts`) and `evaluateClaim('composite_receipt')`
  * (`verify-claims.ts`) so both paths enforce:
- *  - fail-closed per-component carrier normalization on BOTH control & probe (rejecting malformed percent & JSON unicode escapes),
+ *  - fail-closed per-component carrier normalization on BOTH arms (rejecting malformed percent & JSON unicode escapes),
  *  - fail-closed BOTH-arm echo check against decoded/unescaped carriers,
  *  - Variant A (`key_traversal`): same persona/session on both arms, non-host/bucket-only escape, and traversal/separator construct in probe input,
  *  - Variant B (`unauth_write_mint`): strictly 401/403 authentication-denied control (never 400/422 validation error).
@@ -3392,11 +3394,9 @@ export function buildProofReceipt(input: z.input<typeof proofReceiptSchema>): Pr
 }
 
 // ---------------------------------------------------------------------------
-// Agent-script receipts (v7 M5): turn a host-recorded Layer-3 transcript + the script's own claim
-// set into the same `ProofReceipt` the floor uses, so a script proof is re-checkable by
-// `verifyReceipt()` instead of by script stdout. The builder is deliberately conservative: it
-// returns null for any class it cannot map onto a receipt rule, and the caller then keeps the
-// script verdict alone (never a declarative re-interpretation).
+// Agent-script receipts (v7 M5): host transcript + script claims -> the floor's
+// `ProofReceipt`, re-checked by `verifyReceipt()`. Null for any class with no
+// receipt rule (the caller keeps the script verdict alone).
 // ---------------------------------------------------------------------------
 
 /** One host-recorded Layer-3 exchange, reduced to what a receipt needs. */
@@ -3716,9 +3716,9 @@ export function buildAgentScriptReceipt(input: {
     }
   }
 
-  // R2-C-6: Plain `body_contains` pairs with worker-chosen markers are downgraded to unconfirmed
-  // leads and NEVER build a confirming ProofReceipt. Only host-minted expression challenges
-  // registered in `defaultHostMintedOracle` can produce an evaluated-expression receipt.
+  // R2-C-6: worker `body_contains` markers stay leads;
+  // only `defaultHostMintedOracle` expression challenges build this receipt,
+  // confirmed only over >=2 distinct challenges (BH2-01).
   for (const claim of input.claims) {
     if (recordField(claim, 'kind') !== 'host_evaluated_expression') continue
     const controlIds = cited(stringArray(recordField(claim, 'controlIds')))
@@ -3777,7 +3777,7 @@ export function buildAgentScriptReceipt(input: {
       const variantExchange = factLog.getExchange(variants[0]!)
       return {
         receipt: buildProofReceipt({
-          vulnClass: 'sqli',
+          vulnClass: NOSQL_RE.test(String(recordField(claim, 'vulnClass') ?? '').trim()) ? 'nosqli' : 'sqli', // BH2-08
           target: {
             origin: variantExchange?.origin || input.origin,
             ...(probeEntry.step.method ? { method: probeEntry.step.method.toUpperCase() } : {}),

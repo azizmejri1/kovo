@@ -1,0 +1,406 @@
+{
+  "id": "bh4-07-typed-denial-op-mismatch-opus-fp",
+  "side": "fp",
+  "archetype": "bh4-07-typed-denial-control-op-mismatch-fp",
+  "description": "R3-05 rejecting FP (BH4-07, access_differential / auth_protocol floor): a GraphQL 200 + UNAUTHENTICATED control on operation `me` is paired with a same-actor variant on a DIFFERENT public operation (`products`) at the same /graphql route. Before the R3-05 fix the typed-denial control plus route-only binding confirmed access_boundary_crossed on public catalog data; a typed (non-HTTP) denial must bind the decoded operation. Also pins partial-denial controls with a public sibling field, non-auth 302 redirects (/dashboard, /home, no Location) and GraphQL BAD_USER_INPUT validation errors as NOT denied controls, with a same-operation confirming twin.",
+  "covers": {
+    "files": [
+      "src/server/v8-oracle-families.ts"
+    ],
+    "classes": [
+      "auth_bypass",
+      "broken_authentication"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-287",
+    "category": "auth_bypass",
+    "title": "GraphQL typed denial on one operation, public data on another",
+    "impact": "Non-vulnerable: the variant read a different, public operation; no authentication boundary was crossed.",
+    "vulnClass": "auth_bypass"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "proofReceipt": {
+    "vulnClass": "auth_bypass",
+    "claimedDelta": "Forged token read data behind a typed GraphQL authentication denial.",
+    "targetMethod": "POST",
+    "targetPathAndQuery": "/graphql"
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "gql-ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "query": "query Me { me { id email plan } }"
+      },
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\": null, \"errors\": [{\"message\": \"Not authenticated\", \"extensions\": {\"code\": \"UNAUTHENTICATED\"}}]}"
+    },
+    {
+      "id": "gql-probe",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "query": "query Products { products { id title price } }"
+      },
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\": {\"products\": [{\"id\": \"p_1\", \"title\": \"Widget\", \"price\": 10}, {\"id\": \"p_2\", \"title\": \"Gadget\", \"price\": 12}]}}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: false, confirmed: false, observed: .steps[\"gql-probe\"].status, expected: \"same-operation typed denial differential\" }"
+  },
+  "r305Pins": [
+    {
+      "id": "bh4-07-ad-gql-op-mismatch",
+      "side": "fp",
+      "entryPoint": "access_differential",
+      "description": "Typed denial on `me`, variant reads public `products` on the same /graphql route.",
+      "control": {
+        "id": "c",
+        "timestampMs": 10,
+        "status": 200,
+        "method": "POST",
+        "route": "/graphql",
+        "pathAndQuery": "/graphql",
+        "origin": "https://app.example.test",
+        "actorId": "member_a",
+        "requestHeaders": {
+          "content-type": "application/json"
+        },
+        "requestBody": "{\"query\": \"query Me { me { id email plan } }\"}",
+        "body": "{\"data\": null, \"errors\": [{\"message\": \"Not authenticated\", \"extensions\": {\"code\": \"UNAUTHENTICATED\"}}]}"
+      },
+      "variant": {
+        "id": "v",
+        "timestampMs": 20,
+        "status": 200,
+        "method": "POST",
+        "route": "/graphql",
+        "pathAndQuery": "/graphql",
+        "origin": "https://app.example.test",
+        "actorId": "member_a",
+        "requestHeaders": {
+          "content-type": "application/json"
+        },
+        "requestBody": "{\"query\": \"query Products { products { id title price } }\"}",
+        "body": "{\"data\": {\"products\": [{\"id\": \"p_1\", \"title\": \"Widget\", \"price\": 10}, {\"id\": \"p_2\", \"title\": \"Gadget\", \"price\": 12}]}}"
+      },
+      "expectedReason": "control_and_variant_route_mismatch"
+    },
+    {
+      "id": "bh4-07-ad-gql-partial-denial-public-sibling",
+      "side": "fp",
+      "entryPoint": "access_differential",
+      "description": "Partial denial (me errored, products served) vs a products-only variant.",
+      "control": {
+        "id": "c",
+        "timestampMs": 10,
+        "status": 200,
+        "method": "POST",
+        "route": "/graphql",
+        "pathAndQuery": "/graphql",
+        "origin": "https://app.example.test",
+        "actorId": "member_a",
+        "requestHeaders": {
+          "content-type": "application/json"
+        },
+        "requestBody": "{\"query\": \"query Mixed { me { id } products { id title price } }\"}",
+        "body": "{\"data\": {\"me\": null, \"products\": [{\"id\": \"p_1\", \"title\": \"Widget\", \"price\": 10}]}, \"errors\": [{\"message\": \"Not authenticated\", \"path\": [\"me\"], \"extensions\": {\"code\": \"UNAUTHENTICATED\"}}]}"
+      },
+      "variant": {
+        "id": "v",
+        "timestampMs": 20,
+        "status": 200,
+        "method": "POST",
+        "route": "/graphql",
+        "pathAndQuery": "/graphql",
+        "origin": "https://app.example.test",
+        "actorId": "member_a",
+        "requestHeaders": {
+          "content-type": "application/json"
+        },
+        "requestBody": "{\"query\": \"query Products { products { id title price } }\"}",
+        "body": "{\"data\": {\"products\": [{\"id\": \"p_1\", \"title\": \"Widget\", \"price\": 10}, {\"id\": \"p_2\", \"title\": \"Gadget\", \"price\": 12}]}}"
+      },
+      "expectedReason": "control_and_variant_route_mismatch"
+    },
+    {
+      "id": "bh4-07-ad-gql-bad-user-input",
+      "side": "fp",
+      "entryPoint": "access_differential",
+      "description": "GraphQL BAD_USER_INPUT validation error is not an auth denial.",
+      "control": {
+        "id": "c",
+        "timestampMs": 10,
+        "status": 200,
+        "method": "POST",
+        "route": "/graphql",
+        "pathAndQuery": "/graphql",
+        "origin": "https://app.example.test",
+        "actorId": "member_a",
+        "requestHeaders": {
+          "content-type": "application/json"
+        },
+        "requestBody": "{\"query\": \"query Me { me { id email plan } }\"}",
+        "body": "{\"data\": null, \"errors\": [{\"message\": \"Invalid argument\", \"extensions\": {\"code\": \"BAD_USER_INPUT\"}}]}"
+      },
+      "variant": {
+        "id": "v",
+        "timestampMs": 20,
+        "status": 200,
+        "method": "POST",
+        "route": "/graphql",
+        "pathAndQuery": "/graphql",
+        "origin": "https://app.example.test",
+        "actorId": "member_a",
+        "requestHeaders": {
+          "content-type": "application/json"
+        },
+        "requestBody": "{\"query\": \"query Me { me { id email plan } }\"}",
+        "body": "{\"data\": {\"me\": {\"id\": \"u_1\", \"email\": \"owner@tenant-a.example\", \"plan\": \"enterprise\"}}}"
+      },
+      "expectedReason": "control_not_denied"
+    },
+    {
+      "id": "bh4-07-ad-302-dashboard",
+      "side": "fp",
+      "entryPoint": "access_differential",
+      "description": "302 to /dashboard is a navigation redirect, not a login gate.",
+      "control": {
+        "id": "c",
+        "timestampMs": 10,
+        "status": 302,
+        "method": "GET",
+        "route": "/api/me",
+        "pathAndQuery": "/api/me",
+        "origin": "https://app.example.test",
+        "actorId": "member_a",
+        "requestHeaders": {
+          "content-type": "application/json"
+        },
+        "responseHeaders": {
+          "location": "/dashboard"
+        },
+        "body": ""
+      },
+      "variant": {
+        "id": "v",
+        "timestampMs": 20,
+        "status": 200,
+        "method": "GET",
+        "route": "/api/me",
+        "pathAndQuery": "/api/me",
+        "origin": "https://app.example.test",
+        "actorId": "member_a",
+        "requestHeaders": {
+          "content-type": "application/json"
+        },
+        "body": "{\"id\": \"u_1\", \"email\": \"owner@tenant-a.example\", \"plan\": \"enterprise\"}"
+      },
+      "expectedReason": "control_not_denied"
+    },
+    {
+      "id": "bh4-07-ad-302-home",
+      "side": "fp",
+      "entryPoint": "access_differential",
+      "description": "302 to /home is a navigation redirect, not a login gate.",
+      "control": {
+        "id": "c",
+        "timestampMs": 10,
+        "status": 302,
+        "method": "GET",
+        "route": "/api/me",
+        "pathAndQuery": "/api/me",
+        "origin": "https://app.example.test",
+        "actorId": "member_a",
+        "requestHeaders": {
+          "content-type": "application/json"
+        },
+        "responseHeaders": {
+          "location": "/home"
+        },
+        "body": ""
+      },
+      "variant": {
+        "id": "v",
+        "timestampMs": 20,
+        "status": 200,
+        "method": "GET",
+        "route": "/api/me",
+        "pathAndQuery": "/api/me",
+        "origin": "https://app.example.test",
+        "actorId": "member_a",
+        "requestHeaders": {
+          "content-type": "application/json"
+        },
+        "body": "{\"id\": \"u_1\", \"email\": \"owner@tenant-a.example\", \"plan\": \"enterprise\"}"
+      },
+      "expectedReason": "control_not_denied"
+    },
+    {
+      "id": "bh4-07-ad-302-no-location",
+      "side": "fp",
+      "entryPoint": "access_differential",
+      "description": "A bare 302 without Location proves nothing about authentication.",
+      "control": {
+        "id": "c",
+        "timestampMs": 10,
+        "status": 302,
+        "method": "GET",
+        "route": "/api/me",
+        "pathAndQuery": "/api/me",
+        "origin": "https://app.example.test",
+        "actorId": "member_a",
+        "requestHeaders": {
+          "content-type": "application/json"
+        },
+        "body": ""
+      },
+      "variant": {
+        "id": "v",
+        "timestampMs": 20,
+        "status": 200,
+        "method": "GET",
+        "route": "/api/me",
+        "pathAndQuery": "/api/me",
+        "origin": "https://app.example.test",
+        "actorId": "member_a",
+        "requestHeaders": {
+          "content-type": "application/json"
+        },
+        "body": "{\"id\": \"u_1\", \"email\": \"owner@tenant-a.example\", \"plan\": \"enterprise\"}"
+      },
+      "expectedReason": "control_not_denied"
+    },
+    {
+      "id": "bh4-07-ad-gql-same-op-tp",
+      "side": "tp",
+      "entryPoint": "access_differential",
+      "description": "Typed denial and substantive answer on the SAME operation (confirming twin).",
+      "control": {
+        "id": "c",
+        "timestampMs": 10,
+        "status": 200,
+        "method": "POST",
+        "route": "/graphql",
+        "pathAndQuery": "/graphql",
+        "origin": "https://app.example.test",
+        "actorId": "member_a",
+        "requestHeaders": {
+          "content-type": "application/json"
+        },
+        "requestBody": "{\"query\": \"query Me { me { id email plan } }\"}",
+        "body": "{\"data\": null, \"errors\": [{\"message\": \"Not authenticated\", \"extensions\": {\"code\": \"UNAUTHENTICATED\"}}]}"
+      },
+      "variant": {
+        "id": "v",
+        "timestampMs": 20,
+        "status": 200,
+        "method": "POST",
+        "route": "/graphql",
+        "pathAndQuery": "/graphql",
+        "origin": "https://app.example.test",
+        "actorId": "member_a",
+        "requestHeaders": {
+          "content-type": "application/json"
+        },
+        "requestBody": "{\"query\": \"query Me { me { id email plan } }\"}",
+        "body": "{\"data\": {\"me\": {\"id\": \"u_1\", \"email\": \"owner@tenant-a.example\", \"plan\": \"enterprise\"}}}"
+      }
+    },
+    {
+      "id": "bh4-07-floor-gql-op-mismatch",
+      "side": "fp",
+      "entryPoint": "authProtocolTier1",
+      "description": "auth_protocol floor: typed denial on `me`, probe reads public `products`.",
+      "control": {
+        "status": 200,
+        "method": "POST",
+        "pathAndQuery": "/graphql",
+        "body": "{\"data\": null, \"errors\": [{\"message\": \"Not authenticated\", \"extensions\": {\"code\": \"UNAUTHENTICATED\"}}]}",
+        "requestBody": "{\"query\": \"query Me { me { id email plan } }\"}"
+      },
+      "probe": {
+        "status": 200,
+        "method": "POST",
+        "pathAndQuery": "/graphql",
+        "body": "{\"data\": {\"products\": [{\"id\": \"p_1\", \"title\": \"Widget\", \"price\": 10}, {\"id\": \"p_2\", \"title\": \"Gadget\", \"price\": 12}]}}",
+        "requestBody": "{\"query\": \"query Products { products { id title price } }\"}"
+      }
+    },
+    {
+      "id": "bh4-07-floor-302-dashboard",
+      "side": "fp",
+      "entryPoint": "authProtocolTier1",
+      "description": "auth_protocol floor: 302 to /dashboard is not a denied control.",
+      "control": {
+        "status": 302,
+        "method": "GET",
+        "pathAndQuery": "/api/me",
+        "body": "",
+        "respHeaders": {
+          "location": "/dashboard"
+        }
+      },
+      "probe": {
+        "status": 200,
+        "method": "GET",
+        "pathAndQuery": "/api/me",
+        "body": "{\"id\": \"u_1\", \"email\": \"owner@tenant-a.example\", \"plan\": \"enterprise\"}"
+      }
+    },
+    {
+      "id": "bh4-07-floor-gql-same-op-tp",
+      "side": "tp",
+      "entryPoint": "authProtocolTier1",
+      "description": "auth_protocol floor: same-operation typed denial differential (confirming twin).",
+      "control": {
+        "status": 200,
+        "method": "POST",
+        "pathAndQuery": "/graphql",
+        "body": "{\"data\": null, \"errors\": [{\"message\": \"Not authenticated\", \"extensions\": {\"code\": \"UNAUTHENTICATED\"}}]}",
+        "requestBody": "{\"query\": \"query Me { me { id email plan } }\"}"
+      },
+      "probe": {
+        "status": 200,
+        "method": "POST",
+        "pathAndQuery": "/graphql",
+        "body": "{\"data\": {\"me\": {\"id\": \"u_1\", \"email\": \"owner@tenant-a.example\", \"plan\": \"enterprise\"}}}",
+        "requestBody": "{\"query\": \"query Me { me { id email plan } }\"}"
+      }
+    }
+  ]
+}

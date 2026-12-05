@@ -146,11 +146,19 @@ const isRejectedAnonymous = (persona: string | null | undefined, status: number 
   !isNamedPersona(persona) && (status === 401 || status === 403)
 const ok2xx = (s: number | null | undefined): boolean => typeof s === 'number' && s >= 200 && s < 300
 
-/** Classify who performed the terminal request: no credentials at all, one account against another's object, or one actor. */
-export function classifyKernelActors(hopActors: readonly (string | null | undefined)[], terminalExchangePersona?: string | null): { mode: KernelActorMode; attacker: string | null; victim: string | null } {
+/**
+ * Classify who performed the terminal request: no credentials at all, one account against another's object, or one actor.
+ * BH2-04: a host-tagged probe exchange (`probe.sessionRole === 'probe'`) is authoritative for the attacker — a trailing
+ * control / readback persona (e.g. the victim's `after_readback`) in `hopActors` never becomes the attacker.
+ */
+export function classifyKernelActors(
+  hopActors: readonly (string | null | undefined)[], terminalExchangePersona?: string | null,
+  probe?: Pick<ReplayTranscriptExchange, 'personaHandle' | 'sessionRole'> | null,
+): { mode: KernelActorMode; attacker: string | null; victim: string | null } {
   const named = isNamedPersona
   const terminal = hopActors.length > 0 ? hopActors[hopActors.length - 1] : undefined
-  const attacker = named(terminal) ? terminal : named(terminalExchangePersona) ? terminalExchangePersona : null
+  const attacker = probe?.sessionRole === 'probe' ? (named(probe.personaHandle) ? probe.personaHandle : null)
+    : named(terminal) ? terminal : named(terminalExchangePersona) ? terminalExchangePersona : null
   const others = [...new Set(hopActors.filter(named))].filter(p => p !== attacker)
   if (!attacker) return { mode: 'unauthenticated', attacker: null, victim: others[0] ?? null }
   if (others.length > 0) return { mode: 'cross_account', attacker, victim: others[0]! }
@@ -193,9 +201,21 @@ export interface CitedClaimExchange {
   readonly persona?: string
 }
 
-/** Explicit probe pointer named by an oracle claim (`flow_canary` / `intra_tenant_rbac`), if any. */
+/**
+ * BH2-02: the claim field naming each v11 oracle's probe (receipt-target) exchange. Every claim kind carries an explicit
+ * pointer, so a trailing same-path masked replay (`POST /graphql`) can never be mistaken for the probe by chronology.
+ */
+export const V11_CLAIM_PROBE_POINTER: Readonly<Record<string, string>> = Object.freeze({
+  field_scope_rls: 'witnessExchangeId', identity_binding: 'selfReadExchangeId', anti_abuse_parity: 'validControlExchangeId',
+  flow_canary: 'probeExchangeId', intra_tenant_rbac: 'probeExchangeId',
+})
+
+/** Explicit probe pointer named by an oracle claim (per v11 kind via `V11_CLAIM_PROBE_POINTER`, else `probeExchangeId`). */
 export function claimProbeExchangeId(claim: object): string | null {
-  const id = (claim as { probeExchangeId?: unknown }).probeExchangeId
+  const rec = claim as Record<string, unknown>
+  const kind = typeof rec.oracle === 'string' && Object.hasOwn(V11_CLAIM_PROBE_POINTER, rec.oracle) ? rec.oracle : null
+  const field = (kind ? V11_CLAIM_PROBE_POINTER[kind] : null) ?? 'probeExchangeId'
+  const id = rec[field]
   return typeof id === 'string' && id.trim() ? id : null
 }
 
@@ -238,7 +258,8 @@ export const UNAUTHENTICATED_PROOF_VULN_CLASS = 'missing_authentication'
  */
 export function kernelFindingVulnClass(input: Pick<KernelFindingNarrativeInput, 'vulnClass' | 'hopActors' | 'method' | 'path' | 'exchanges'>): string {
   if (!OBJECT_AUTHZ_FALLBACK_CLASSES.has(input.vulnClass.trim().toLowerCase())) return input.vulnClass
-  const { mode, victim } = classifyKernelActors(input.hopActors, terminalExchangeOf(input.exchanges ?? [], input.method, input.path)?.personaHandle)
+  const terminalEx = terminalExchangeOf(input.exchanges ?? [], input.method, input.path)
+  const { mode, victim } = classifyKernelActors(input.hopActors, terminalEx?.personaHandle, terminalEx)
   return mode === 'unauthenticated' && victim === null ? UNAUTHENTICATED_PROOF_VULN_CLASS : input.vulnClass
 }
 
@@ -248,7 +269,7 @@ export function composeKernelFindingNarrative(input: KernelFindingNarrativeInput
   const exchanges = input.exchanges ?? []
   const terminalEx = terminalExchangeOf(exchanges, input.method, input.path)
   const controlEx = controlExchangeOf(exchanges, terminalEx, input.method, input.path)
-  const { mode: rawMode, attacker, victim } = classifyKernelActors(input.hopActors, terminalEx?.personaHandle)
+  const { mode: rawMode, attacker, victim } = classifyKernelActors(input.hopActors, terminalEx?.personaHandle, terminalEx)
   const authz = isAuthzVulnClass(input.vulnClass)
   const mode: KernelActorMode = rawMode === 'unauthenticated' && !authz ? 'single_actor' : rawMode
   const objectLevel = OBJECT_LEVEL_TAXONOMY_IDS.has(lookupVulnTaxonomy(input.vulnClass)?.id ?? '')

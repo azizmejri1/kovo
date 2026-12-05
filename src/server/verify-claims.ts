@@ -1254,20 +1254,17 @@ export function evaluateClaim(store: TranscriptStore, claim: VerifyClaim, ctx: V
   switch (claim.kind) {
     case 'host_evaluated_expression': {
       const runId = ctx.runId ?? ctx.factLog?.runId ?? null
-      const missingDetail = 'host_evaluated_expression references an unknown or unverified host-minted challenge (or lacks a host runId).'
-      if (!runId || claim.hostMintedChallengeIds.length === 0) {
-        return failCheck(claim, missingDetail, { rejectedBy: 'host_evaluated_expression' })
-      }
-      const ctl = collectResponseRecords(store, ctx, claim.controlIds)
-      const prb = collectResponseRecords(store, ctx, claim.probeIds)
+      const missingDetail = 'host_evaluated_expression references an unknown or unverified host-minted challenge (or no host runId).'
+      const rej = { rejectedBy: 'host_evaluated_expression' }
+      if (!runId || claim.hostMintedChallengeIds.length === 0) return failCheck(claim, missingDetail, rej)
+      const ctl = collectResponseRecords(store, ctx, claim.controlIds), prb = collectResponseRecords(store, ctx, claim.probeIds)
       if (ctl.missingId || prb.missingId) {
-        return failCheck(claim, 'host_evaluated_expression references an unknown or failed control/probe exchange.',
-          { rejectedBy: 'host_evaluated_expression' })
+        return failCheck(claim, 'host_evaluated_expression references an unknown or failed control/probe exchange.', rej)
       }
       if ([...claim.controlIds, ...claim.probeIds].some(id => {
         const s = toTranscriptStep(store, id, 'probe', { factLog: ctx.factLog }); return Boolean(s && stepHasRedactedRequestPlane(s))
       })) {
-        return failCheck(claim, 'host_evaluated_expression rejected: kernel request plane contains a redacted placeholder ([redacted...]).',
+        return failCheck(claim, 'host_evaluated_expression rejected: redacted placeholder in the kernel request plane.',
           { rejectedBy: 'redacted_request_plane' })
       }
       const ctlBodies = claim.controlIds.map(id => store.body(id) ?? ''), prbBodies = claim.probeIds.map(id => store.body(id) ?? '')
@@ -1298,17 +1295,16 @@ export function evaluateClaim(store: TranscriptStore, claim: VerifyClaim, ctx: V
             })
           }) : []
       const chs = checks.map(c => c.challenge).filter((c): c is HostMintedExpressionChallenge => Boolean(c))
-      if (chs.length === 0 || chs.length !== claim.hostMintedChallengeIds.length) {
-        return failCheck(claim, missingDetail, { rejectedBy: 'host_evaluated_expression' })
-      }
-      const outputs = chs.map(c => c.expectedOutput)
-      const varying = outputs.length < 2 || new Set(outputs).size === outputs.length
+      if (chs.length === 0 || chs.length !== claim.hostMintedChallengeIds.length) return failCheck(claim, missingDetail, rej)
+      const outputs = chs.map(c => c.expectedOutput), n = chs.length // BH2-01: compute_expr parity, ctl prior
+      const varying = n >= 2 && new Set(outputs).size === n && new Set(chs.map(c => c.challengeId)).size === n
+        && (ctl.records[0]?.seq ?? NaN) < Math.min(...prb.records.map(r => r.seq))
       const matched = checks.every((c, i) => c.ok && outputs.every((o, j) => j === i || !prbBodies[i]!.includes(o)))
       const ok = ctl.records.every(hasOkStatus) && prb.records.every(hasOkStatus) && varying && matched
       const detail = ok
         ? `Host-minted ${chs[0]!.family} expression evaluation verified across ${chs.length} challenge(s).`
-        : 'Host-minted evaluated-expression verification failed (missing per-exchange stamp, malformed escape, ' +
-          'non-varying operands, control leakage, reflection, or absent computed output).'
+        : 'Host-minted evaluated-expression check failed (<2 distinct challenges, late control, missing stamp, bad escape, ' +
+          'leakage, reflection, or no output).'
       return mkCheck(claim, ok, detail, { passed: ok, family: chs[0]!.family, challengeCount: chs.length, vulnClass: claim.vulnClass ?? null })
     }
     case 'status': {

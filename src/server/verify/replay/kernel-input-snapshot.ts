@@ -103,8 +103,20 @@ export interface KernelInputSnapshotV1 {
   readonly canaries: readonly KisCanary[]
   readonly policyPremise: IntraTenantRolePremise | null
   readonly verdict: KisKernelResult
+  /**
+   * BH2-09 (`flow_canary`): `facts` / `verdict` are the adjudicated kernel input (replay reproduces the live verdict).
+   * When the adjudicator re-judged an envelope-only `anon_target_mismatch` over envelope-aligned facts, the RAW
+   * pre-alignment custody and raw kernel verdict are preserved verbatim in `rawFacts` / `rawVerdict`.
+   */
+  readonly flowEnvelopeAligned?: boolean
+  readonly rawFacts?: readonly KisFact[]
+  readonly rawVerdict?: KisKernelResult
 }
 export interface KisCaptureMeta { readonly opId?: string | null; readonly failedStage?: string | null; readonly personas?: readonly KisPersona[] }
+/** `flow_canary` capture extras: the RAW (pre-alignment) fact log + verdict when the envelope-aligned re-judgement ran. */
+export interface FlowCanaryCaptureMeta extends KisCaptureMeta {
+  readonly raw?: { readonly factLog: FlowCanaryInput['factLog']; readonly verdict: FlowCanaryVerdict } | null
+}
 
 // ------------------------------------------------------------------------------------------------
 // Capture (native kernel input -> snapshot)
@@ -164,8 +176,8 @@ function personasFromFacts(facts: readonly KisFact[], extra: readonly KisPersona
 const idOf = (ex: { exchangeId: string } | undefined | null): string | null => ex?.exchangeId ?? null
 const outcomeOf = (confirmed: boolean): KisOutcome => (confirmed ? 'confirmed' : 'rejected')
 
-export function captureFlowCanarySnapshot(input: FlowCanaryInput, verdict: FlowCanaryVerdict, meta: KisCaptureMeta = {}): KernelInputSnapshotV1 {
-  const facts: KisFact[] = (Array.isArray(input.factLog) ? input.factLog : []).map((f: FlowCanaryFact) => {
+function flowFactsOf(factLog: FlowCanaryInput['factLog']): KisFact[] {
+  return (Array.isArray(factLog) ? factLog : []).map((f: FlowCanaryFact) => {
     const sp = f.requestTarget.indexOf(' ')
     return {
       exchangeId: f.exchangeId, seq: f.seq, origin: '', method: sp > 0 ? f.requestTarget.slice(0, sp) : f.requestTarget,
@@ -175,6 +187,15 @@ export function captureFlowCanarySnapshot(input: FlowCanaryInput, verdict: FlowC
       ...(f.shareGrant !== undefined ? { shareGrant: { target: f.shareGrant.target } } : {}),
     }
   })
+}
+const flowKisVerdict = (v: FlowCanaryVerdict): KisKernelResult =>
+  ({ confirmed: v.confirmed, reasonCode: v.reasonCode, rejectedBy: v.rejectedBy, reason: v.reason, missingFact: v.missingFact })
+
+/** `input` / `verdict` are the adjudicated kernel input + verdict; `meta.raw` is the pre-alignment custody (BH2-09). */
+export function captureFlowCanarySnapshot(
+  input: FlowCanaryInput, verdict: FlowCanaryVerdict, meta: FlowCanaryCaptureMeta = {},
+): KernelInputSnapshotV1 {
+  const facts = flowFactsOf(input.factLog)
   const canaries: KisCanary[] = input.mintLedger instanceof Map ? [...input.mintLedger.values()].map((m: FlowCanaryMint) => ({
     value: m.value, purpose: m.purpose, ownerPersona: m.ownerPrincipalId, ownerTenant: m.ownerTenantId ?? null,
     mintedInExchangeId: null, mintedSeq: m.seq,
@@ -187,10 +208,8 @@ export function captureFlowCanarySnapshot(input: FlowCanaryInput, verdict: FlowC
       probe: input.probeExchangeId, anchor: input.seedExchangeId, anonControls: [input.anonControlExchangeId], controls: [],
       transcript: facts.map(f => f.exchangeId), victimCanary: input.canary,
     },
-    verdict: {
-      confirmed: verdict.confirmed, reasonCode: verdict.reasonCode, rejectedBy: verdict.rejectedBy, reason: verdict.reason,
-      missingFact: verdict.missingFact,
-    },
+    verdict: flowKisVerdict(verdict), flowEnvelopeAligned: Boolean(meta.raw),
+    ...(meta.raw ? { rawFacts: flowFactsOf(meta.raw.factLog), rawVerdict: flowKisVerdict(meta.raw.verdict) } : {}),
   }
 }
 
@@ -379,17 +398,20 @@ export function sanitizeKernelInputSnapshot(s: KernelInputSnapshotV1): KernelInp
   const canaries = [...new Set([...s.canaries.map(c => c.value), s.claims.victimCanary, s.claims.mutationCanary, s.claims.readbackMarker]
     .filter((x): x is string => typeof x === 'string' && x.length > 0))]
   const str = (v: string) => redactKeepingCanaries(v, canaries)
-  const facts = s.facts.map((f): KisFact => ({
+  const clean = (f: KisFact): KisFact => ({
     ...f, path: str(f.path), ...(f.query ? { query: sanitizeValue(f.query, canaries) as Record<string, string> } : {}),
     ...(f.requestHeaders ? { requestHeaders: sanitizeHeaders(f.requestHeaders, canaries)! } : {}),
     ...(f.responseHeaders ? { responseHeaders: sanitizeHeaders(f.responseHeaders, canaries)! } : {}),
     ...(f.requestBody !== undefined ? { requestBody: sanitizeValue(f.requestBody, canaries) } : {}),
     ...(f.responseBody !== undefined ? { responseBody: str(f.responseBody) } : {}),
     ...(f.responseJson !== undefined ? { responseJson: sanitizeValue(f.responseJson, canaries) } : {}),
-  }))
+  })
   return {
-    ...s, facts, policyPremise: s.policyPremise ? sanitizeValue(s.policyPremise, canaries) as IntraTenantRolePremise : null,
+    ...s, facts: s.facts.map(clean),
+    policyPremise: s.policyPremise ? sanitizeValue(s.policyPremise, canaries) as IntraTenantRolePremise : null,
     verdict: { ...s.verdict, reason: str(s.verdict.reason) },
+    ...(s.rawFacts ? { rawFacts: s.rawFacts.map(clean) } : {}),
+    ...(s.rawVerdict ? { rawVerdict: { ...s.rawVerdict, reason: str(s.rawVerdict.reason) } } : {}),
   }
 }
 

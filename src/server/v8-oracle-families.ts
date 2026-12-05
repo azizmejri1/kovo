@@ -1,7 +1,7 @@
-/** Universal Tier-1 Deterministic Evidence Primitives (A2) - pure, synchronous, fail-closed, 0-LLM evaluators over host-signed records. */
+/** Tier-1 evidence primitives (A2): pure, fail-closed, 0-LLM, over host-signed records. */
 import { ROLE_RANK, flattenJson, isReadMethod, normalizeRole, resolvePersonaIdentity, routeFamily, stepReadsState, type ImpactAssessment, type RoleName,
 } from './oracle-invariants.ts'; import type { HydratableEntry } from './v8-oracle-hydrate.ts'; import { resolveTerminalContractKind } from './oracle-spec.ts'
-import { isHttp2xx, isHttpAuthDenied as isDenied, isHttpDeniedOrNotFound } from './kernel/fact-graph/predicates.ts'
+import { buildEvidenceFactGraph, isAuthDenied, isHttp2xx, isHttpAuthDenied as isDenied, isHttpDeniedOrNotFound } from './kernel/fact-graph/index.ts'
 import { SENSITIVE_DATA_KEY_RE, SESSION_TOK_RE, classifyTerminalEffect, isVolatileStateKey } from './kernel/oracles/effect-typing.ts'
 import { boundedContains } from './kernel/oracles/tenancy-visibility.ts'; export {
   classifyTerminalEffect, isCapabilityMintReadback, isCapabilityOrGrantMintResponse,
@@ -14,7 +14,7 @@ export type SignatureVerifier = (record: HostSignedRecord) => boolean; type StrM
 type HRec = HostSignedRecord; type FamDec = V8OracleDecision; export interface HostSignedRecord {
   id: string; hostSignature: string; timestampMs: number; status?: number | null; method?: string; route?: string; pathAndQuery?: string
   surface?: V8SurfaceKind; actorId?: string | null; tenantId?: string | null; entityId?: string | null; body?: string; json?: unknown
-  requestHeaders?: StrMap | null; responseHeaders?: StrMap | null
+  requestHeaders?: StrMap | null; responseHeaders?: StrMap | null; requestBody?: string | null
   capabilityHandle?: string | null; artifactDigest?: string | null; derivedFromCapabilityId?: string | null; origin?: string }
 export interface V8OracleDecision extends ImpactAssessment { family: V8OracleFamily; primitive?: UniversalEvidencePrimitive; subRule?: string }
 interface WithVerifier { verifySignature?: SignatureVerifier } export interface OriginBearing {
@@ -291,7 +291,7 @@ function hasNonDeniedContent(v: unknown, d = 0): boolean { if (d > 4 || v === nu
   if (body) return !/^\s*\{\s*"(?:ok|success)"\s*:\s*(?:true|false)\s*\}\s*$/i.test(body) && !/^\s*\{\s*"(?:error|message)"\s*:/i.test(body)
   return Boolean(normStr(record.artifactDigest) || normStr(record.capabilityHandle)) }
 
-/* --- Universal Tier-1 Deterministic Evidence Primitives (strictly 0-LLM) --- */
+/* --- Tier-1 primitives (0-LLM) --- */
 export const UNIVERSAL_EVIDENCE_PRIMITIVES = [
   'causal_dag', 'access_differential', 'state_delta_and_conservation', 'wire_framing_and_cache_differential', 'oob_and_execution_witness', ] as const
 export type UniversalEvidencePrimitive = (typeof UNIVERSAL_EVIDENCE_PRIMITIVES)[number]; type UPrim = UniversalEvidencePrimitive
@@ -337,7 +337,7 @@ export function isMaskedReadPayload(json: unknown, body?: string): boolean { let
     if (typeof v === 'string') { if (MASKED_VALUE_RE.test(v.trim())) masked += 1; else if (v.trim()) clear += 1 }
     else if (typeof v === 'number' && !isMetaNum(k, v)) clear += 1 }; walk(parseJsonOrBody(json, body), '', 0); return masked > 0 && clear === 0 }
 
-/* -- Primitive 1: causal_dag -- */
+/* P1: causal_dag */
 export interface CausalDagHop { hopId: string; surface: V8SurfaceKind | string; record: HRec } export interface CausalDagEdge {
   kind: CausalBindingKind; fromHopId: string; toHopId: string; boundValue?: string | null; hostVerified?: boolean; ablationControl?: HRec }
 export interface CausalDagInput extends WithVerifier {
@@ -365,32 +365,32 @@ function edgeBindingError(e: CausalDagEdge, from: HRec, to: HRec, verify?: Signa
     return full(from).includes(v) && full(to).includes(v) ? null : 'unbound_state_transition_edge' }
   const toOk = recordRequestText(to).includes(v) || (e.kind === 'async_pivot_binding' && recordResponseText(to).includes(v))
   return recordResponseText(from).includes(v) && toOk ? null : 'unbound_causal_edge' } export function evaluateCausalDag(input: CausalDagInput): PrimDec {
-  const hops = Array.isArray(input?.hops) ? input.hops : [], edges = Array.isArray(input?.edges) ? input.edges : []
-  if (hops.length < 2) return pDeny(P_DAG, 'invalid_hop_count'); const byId = new Map<string, CausalDagHop>(), seen = new Set<string>()
-  for (const h of hops) { const id = normStr(h?.hopId); if (!id || byId.has(id)) return pDeny(P_DAG, 'duplicate_or_empty_hop_id'); byId.set(id, h) }
-  const recErr = checkRecs(input.verifySignature, ...hops.map(h => [h.record, `hop_${h.hopId}`] as [HRec, string])); if (recErr) return pDeny(P_DAG, recErr)
+  const no = (r: string) => pDeny(P_DAG, r); const hops = Array.isArray(input?.hops) ? input.hops : [], edges = Array.isArray(input?.edges) ? input.edges : []
+  if (hops.length < 2) return no('invalid_hop_count'); const byId = new Map<string, CausalDagHop>(), seen = new Set<string>()
+  for (const h of hops) { const id = normStr(h?.hopId); if (!id || byId.has(id)) return no('duplicate_or_empty_hop_id'); byId.set(id, h) }
+  const recErr = checkRecs(input.verifySignature, ...hops.map(h => [h.record, `hop_${h.hopId}`] as [HRec, string])); if (recErr) return no(recErr)
   for (const h of hops) { if (seen.has(h.record.id)) return pDeny(P_DAG, 'duplicate_hop_exchange_id', undefined, { hopId: h.hopId, exchangeId: h.record.id })
-    seen.add(h.record.id) } const term = byId.get(normStr(input.terminalHopId)); if (!term) return pDeny(P_DAG, 'missing_terminal_hop')
+    seen.add(h.record.id) } const term = byId.get(normStr(input.terminalHopId)); if (!term) return no('missing_terminal_hop')
   const inAdj = new Map<string, string[]>(), outAdj = new Map<string, string[]>(), inDeg = new Map<string, number>(hops.map(h => [h.hopId, 0]))
   const hopEntries = hops.map(h => recAsEntry(h.record)); for (const e of edges) {
     const from = byId.get(normStr(e?.fromHopId)), to = byId.get(normStr(e?.toHopId))
-    if (!from || !to || from === to) return pDeny(P_DAG, 'edge_references_unknown_hop')
+    if (!from || !to || from === to) return no('edge_references_unknown_hop')
     const err = edgeBindingError(e, from.record, to.record, input.verifySignature, hopEntries)
     if (err) return pDeny(P_DAG, err, e.kind, { fromHopId: from.hopId, toHopId: to.hopId }); inAdj.set(to.hopId, [...(inAdj.get(to.hopId) ?? []), from.hopId])
     outAdj.set(from.hopId, [...(outAdj.get(from.hopId) ?? []), to.hopId]); inDeg.set(to.hopId, (inDeg.get(to.hopId) ?? 0) + 1) }
   const q = [...inDeg.entries()].filter(([, d]) => d === 0).map(([id]) => id); let vis = 0; for (let i = 0; i < q.length; i++) {
     vis += 1; for (const n of outAdj.get(q[i]!) ?? []) { const d = (inDeg.get(n) ?? 0) - 1; inDeg.set(n, d); if (d === 0) q.push(n) } }
-  if (vis !== hops.length) return pDeny(P_DAG, 'causal_dag_cycle_detected'); const reach = new Set<string>([term.hopId]), rq = [term.hopId]
+  if (vis !== hops.length) return no('causal_dag_cycle_detected'); const reach = new Set<string>([term.hopId]), rq = [term.hopId]
   for (let i = 0; i < rq.length; i++) for (const p of inAdj.get(rq[i]!) ?? []) if (!reach.has(p)) { reach.add(p); rq.push(p) }
   const orphan = hops.find(h => !reach.has(h.hopId)); if (orphan) return pDeny(P_DAG, 'hop_does_not_reach_terminal', undefined, { hopId: orphan.hopId })
-  if (!isOk(term.record.status)) return pDeny(P_DAG, 'terminal_hop_not_accepted')
-  if (stubRec(term.record)) return pDeny(P_DAG, 'terminal_impact_unproven_intermediate_stub')
+  if (!isOk(term.record.status)) return no('terminal_hop_not_accepted')
+  if (stubRec(term.record)) return no('terminal_impact_unproven_intermediate_stub')
   const surfaceCount = distinctSurfaceCount(hops.map(h => h.surface))
-  if (input.requireCrossSurface && surfaceCount < 2) return pDeny(P_DAG, 'single_surface_not_cross_surface_pivot')
+  if (input.requireCrossSurface && surfaceCount < 2) return no('single_surface_not_cross_surface_pivot')
   return pOk(P_DAG, surfaceCount >= 2 ? 'cross_surface' : 'single_surface', 'causal_dag_lineage_verified', {
     hopCount: hops.length, edgeCount: edges.length, surfaceCount, crossSurface: surfaceCount >= 2, terminalHopId: term.hopId, }) }
 
-/* -- Primitive 2: access_differential -- */
+/* P2: access_differential */
 export interface AccessPrincipalScope {
   actor: DualTenantActor; inScopeTenant: string; outOfScopeTenant: string; requiredInScopeRole?: RoleName; requiredOutOfScopeRole?: RoleName }
 export function checkPrincipalScope(s: AccessPrincipalScope): string | null { if (!s?.actor || !normStr(s.actor.actorId)) return 'missing_actor_identity'
@@ -412,31 +412,38 @@ export interface AccessDifferentialInput extends WithVerifier {
   const markers = okM.size > 0 ? okM : extractTenantMarkers(v.json, v.body, false, own)
   if (own.size > 0 && markers.size > 0 && [...markers].every(m => own.has(m))) return 'own_tenant_only_response'
   return isMaskedReadPayload(v.json, v.body) ? 'masked_read_without_protected_data' : null }
+const factOf = (c: HRec) => buildEvidenceFactGraph({ exchanges: [{ ...c, exchangeId: c.id, seq: 0, method: c.method ?? 'GET',
+  responseBody: c.body, responseJson: c.json }] }).exchanges[0]
+/** BH4-07: HTTP, login-redirect or GraphQL/RPC typed auth denial. */
+export function authDeniedStatus(c: HRec): number | null { const s = c.status ?? 0; if (isDenied(s)) return s; const f = factOf(c)
+  return f && (isAuthDenied(f) || (isRedirect(s) && f.semanticOutcome === 'denied')) ? 401 : null }
+/** R3-05: a typed (non-HTTP) denial binds the decoded op, not just `/graphql`. */
+const opMismatch = (c: HRec, v: HRec): boolean => !isDenied(c.status) && factOf(c)?.opId !== factOf(v)?.opId
 export function evaluateAccessDifferential(input: AccessDifferentialInput): PrimDec { if (!input) return pDeny(P_ACCESS, 'missing_input')
   const lc = input.labels?.control ?? 'control', lv = input.labels?.variant ?? 'variant', lr = input.labels?.readback ?? 'readback'
-  if (input.scope) { const err = checkPrincipalScope(input.scope); if (err) return pDeny(P_ACCESS, err) }
+  const no = (r: string) => pDeny(P_ACCESS, r); if (input.scope) { const err = checkPrincipalScope(input.scope); if (err) return no(err) }
   const recErr = checkRecs(input.verifySignature, [input.control, lc], [input.variant, lv], [input.readback, lr, Boolean(input.requireReadback)])
-  if (recErr) return pDeny(P_ACCESS, recErr); const { control: c, variant: v, readback: rb } = input
-  if (!isDenied(c.status)) return pDeny(P_ACCESS, 'control_not_denied')
-  if (!isOk(v.status) || (input.requireMutatingVariant && isReadVerb(v.method))) return pDeny(P_ACCESS, 'variant_rejected')
-  if (c.id === v.id) return pDeny(P_ACCESS, 'control_reuses_variant_exchange'); const oErr = originErr(c, v); if (oErr) return pDeny(P_ACCESS, oErr)
-  if (input.requireReadback && (!isOk(rb!.status) || rb!.id === v.id)) return pDeny(P_ACCESS, 'readback_not_accepted')
+  if (recErr) return no(recErr); const { control: c, variant: v, readback: rb } = input
+  const cDen = authDeniedStatus(c); if (cDen === null) return no('control_not_denied')
+  if (!isOk(v.status) || (input.requireMutatingVariant && isReadVerb(v.method))) return no('variant_rejected')
+  if (c.id === v.id) return no('control_reuses_variant_exchange'); const oErr = originErr(c, v); if (oErr) return no(oErr)
+  if (input.requireReadback && (!isOk(rb!.status) || rb!.id === v.id)) return no('readback_not_accepted')
   const pAct = normKey(input.principalActorId ?? input.scope?.actor.actorId), cAct = normKey(c.actorId), vAct = normKey(v.actorId)
-  if (pAct && ((vAct && vAct !== pAct) || (cAct && cAct !== pAct))) return pDeny(P_ACCESS, 'actor_record_mismatch'); const ref = pAct || vAct
-  if ((input.controlPrincipal ?? 'same_actor') === 'same_actor' && c.status === 401 && (!cAct || !ref || cAct !== ref)) {
-    return pDeny(P_ACCESS, 'unauthenticated_baseline_control') }
-  if (input.bindRoute && routeMismatch(c, v)) return pDeny(P_ACCESS, 'control_and_variant_route_mismatch')
-  if (input.requireChronology && !input.isolatedControl && tsOf(v) < tsOf(c)) return pDeny(P_ACCESS, 'variant_precedes_control'); let mut = false; if (rb) {
-    if (!input.requireReadback) { const err = checkRecord(rb, lr, input.verifySignature); if (err) return pDeny(P_ACCESS, err) }
+  if (pAct && ((vAct && vAct !== pAct) || (cAct && cAct !== pAct))) return no('actor_record_mismatch'); const ref = pAct || vAct
+  if ((input.controlPrincipal ?? 'same_actor') === 'same_actor' && cDen === 401 && (!cAct || !ref || cAct !== ref)) {
+    return no('unauthenticated_baseline_control') }
+  if (input.bindRoute && (routeMismatch(c, v) || opMismatch(c, v))) return no('control_and_variant_route_mismatch')
+  if (input.requireChronology && !input.isolatedControl && tsOf(v) < tsOf(c)) return no('variant_precedes_control'); let mut = false; if (rb) {
+    if (!input.requireReadback) { const err = checkRecord(rb, lr, input.verifySignature); if (err) return no(err) }
     const rbErr = rbReuseOrOriginErr(rb, c, v, input.requireReadback ? 'readback_not_accepted' : 'readback_reuses_probe_exchange')
-    if (rbErr) return pDeny(P_ACCESS, rbErr); if (stubRec(rb)) return pDeny(P_ACCESS, 'terminal_impact_unproven_intermediate_stub')
-    if (input.requireReadback && tsOf(rb) < tsOf(v)) return pDeny(P_ACCESS, 'non_monotonic_readback_timestamp')
+    if (rbErr) return no(rbErr); if (stubRec(rb)) return no('terminal_impact_unproven_intermediate_stub')
+    if (input.requireReadback && tsOf(rb) < tsOf(v)) return no('non_monotonic_readback_timestamp')
     mut = isOk(rb.status) && tsOf(rb) >= tsOf(v) && input.persistedDelta === true }
-  if (input.requireReadback && !mut) return pDeny(P_ACCESS, 'mutation_not_persisted')
-  const readErr = mut ? null : accessReadImpactError(input); if (readErr) return pDeny(P_ACCESS, readErr); const mode = mut ? 'mutation' : 'read'
+  if (input.requireReadback && !mut) return no('mutation_not_persisted')
+  const readErr = mut ? null : accessReadImpactError(input); if (readErr) return no(readErr); const mode = mut ? 'mutation' : 'read'
   return pOk(P_ACCESS, mode, 'access_boundary_crossed', { controlId: c.id, variantId: v.id, ...(rb ? { readbackId: rb.id } : {}), impactMode: mode }) }
 
-/* -- Primitive 3: state_delta_and_conservation -- */
+/* P3: state_delta_and_conservation */
 export interface StateDeltaConservationInput extends WithVerifier {
   baselineReadback: HRec; actions: readonly HRec[]; finalReadback: HRec; tolerance?: number; quantitySelector?: string
   quantityBefore?: number; quantityAfter?: number; authorizedDelta?: number; controlDelta?: number; controlSuccessCount?: number; structuralOnly?: boolean }
@@ -488,7 +495,7 @@ export function evaluateStateDeltaAndConservation(input: StateDeltaConservationI
     ? pOk(P_STATE, 'quantity_conservation', 'conservation_violated', { ...ev, excess: round6(dec ? ceiling - observedDelta : observedDelta - ceiling) })
     : pDeny(P_STATE, 'quantity_conserved', 'quantity_conservation', ev) }
 
-/* -- Primitive 4: wire_framing_and_cache_differential -- */
+/* P4: wire_framing_and_cache_differential */
 const WIRE_DIFF_PROPERTIES = [ 'signature_validity', 'signature_scope', 'duplicate_json_key', 'path_normalization',
   'header_normalization', 'hop_by_hop_smuggling', 'content_type_confusion', 'cache_priming', ] as const
 export type WireDifferentialProperty = (typeof WIRE_DIFF_PROPERTIES)[number]; const WIRE_DIFF_SET: ReadonlySet<string> = new Set(WIRE_DIFF_PROPERTIES)
@@ -499,7 +506,7 @@ export interface WireFramingCacheDifferentialInput extends WithVerifier {
   impactKind?: 'read' | 'mutation'; readback?: HRec; persistedDelta?: boolean; unauthorizedDigest?: string
   isolatedControl?: boolean; bindActor?: boolean; labels?: { control?: string; variant?: string; prime?: string; readback?: string } }
 function wireControlError(input: WireFramingCacheDifferentialInput): string | null { const c = input.control, victim = normStr(input.victimDigest)
-  if (isDenied(c.status)) return null; if (input.property !== 'cache_priming' || !victim) return 'control_not_denied'
+  if (authDeniedStatus(c) !== null) return null; if (input.property !== 'cache_priming' || !victim) return 'control_not_denied'
   if (input.controlContainsVictimData === true || normStr(c.artifactDigest) === victim) return 'resource_already_exposed_in_clean_control'
   return isOk(c.status) || c.status === 404 ? null : 'invalid_clean_control_status' }
 function wireBindingError(input: WireFramingCacheDifferentialInput): string | null { const { control: c, variant: v, prime: p } = input
@@ -507,7 +514,8 @@ function wireBindingError(input: WireFramingCacheDifferentialInput): string | nu
   const wOrigErr = originErr(c, v) ?? (p ? originErr(p, v) : null); if (wOrigErr) return wOrigErr
   if (diffBoth(normKey(c.method), normKey(v.method))) return 'control_and_variant_method_mismatch'; const cAct = normKey(c.actorId), vAct = normKey(v.actorId)
   if (input.bindActor && cAct !== vAct && (cAct || vAct)) return 'control_and_variant_actor_mismatch'
-  if (input.property !== 'path_normalization' && routeMismatch(c, v)) return 'control_and_variant_route_mismatch'
+  if (input.property !== 'path_normalization' && (routeMismatch(c, v) || (authDeniedStatus(c) !== null && opMismatch(c, v)))) {
+    return 'control_and_variant_route_mismatch' }
   const ref = normKey(input.principalActorId) || vAct; if (c.status === 401 && ref && cAct !== ref) return 'unauthenticated_baseline_control'
   if (!input.isolatedControl && tsOf(p ?? v) < tsOf(c)) return p ? 'prime_precedes_control' : 'variant_precedes_control'
   if (p && tsOf(v) < tsOf(p)) return 'variant_precedes_prime'; if (input.requireDistinctPrincipals && p) {
@@ -541,7 +549,7 @@ export function evaluateWireFramingAndCacheDifferential(input: WireFramingCacheD
   return pOk(P_WIRE, sub, 'wire_differential_confirmed', { property: sub, controlId: input.control.id, variantId: input.variant.id,
     ...(input.prime ? { primeId: input.prime.id } : {}), impactKind: input.impactKind ?? 'read', }) }
 
-/* -- Primitive 5: oob_and_execution_witness -- */
+/* P5: oob_and_execution_witness */
 const EXECUTION_WITNESS_KINDS = ['oob_callback', 'dom_sentinel', 'redirect_canary', 'host_evaluated_expression', 'server_side_effect'] as const
 export type ExecutionWitnessKind = (typeof EXECUTION_WITNESS_KINDS)[number]; const WITNESS_KIND_SET: ReadonlySet<string> = new Set(EXECUTION_WITNESS_KINDS)
 export interface OobExecutionWitnessInput extends WithVerifier { kind: ExecutionWitnessKind; trigger: HRec; witness: HRec; hostCanary: string
@@ -821,7 +829,7 @@ export function findPreMutationDeniedControl<T extends GuardChronoEntry>( params
       m.exchangeId !== c.exchangeId && m.exchangeId !== c2.exchangeId && !stepReadsState(m.step) && isOk(m.step.status)
       && isChronoBefore(c, m) && isChronoBefore(m, c2) && params.normRouteFam(stepRt(m), m.entityId ?? eid) === mutFam, ))))[0] ?? null }
 
-/* --- Legacy v8 family adapters (thin normalization onto the primitives) --- */
+/* --- v8 family adapters onto the primitives --- */
 export interface DualTenantActor { actorId: string; rolesByTenant: Readonly<Record<string, RoleName | string | null | undefined>> }
 export interface DualTenantCrossOrgTransferInput extends WithVerifier {
   mode: 'cross_org_transfer'; actor: DualTenantActor; sourceTenantId: string; destTenantId: string; entityId: string

@@ -568,11 +568,26 @@ describe('R3-08 entry guard: host-minted-oracle-stamps', () => {
     const origin = 'https://app.northstar.example'
     const runId = 'run-r3-08-entry-guard'
     const oracle = new HostMintedOracle()
-    const ch = oracle.mintExpressionChallenge('ssti', '*', { runId, origin, method: 'GET', route: '/render', param: 'q', armRole: 'probe', exchangeId: 'p1' })
+    // BH2-01: host_evaluated_expression needs >=2 distinct host-minted challenges, so stamp two probes.
+    const mint = (exchangeId: string) =>
+      oracle.mintExpressionChallenge('ssti', '*', { runId, origin, method: 'GET', route: '/render', param: 'q', armRole: 'probe', exchangeId })
+    const ch = mint('p1')
+    const ch2 = mint('p2')
+    const stampedProbe = (id: string, c: typeof ch) => ({
+      exchangeId: id,
+      origin,
+      hostExpressionChallenge: c,
+      step: {
+        id, arm: 'probe' as const, method: 'GET', route: '/render',
+        pathAndQuery: `/render?q=${encodeURIComponent(c.expressionSyntax)}`,
+        status: 200, body: `out=${c.expectedOutput}`,
+        actor: { handle: null, role: null, tenant: null, auth: 'unknown' as const, sameSite: null },
+      },
+    })
     const receipt = buildProofReceipt({
       vulnClass: 'ssti',
       target: { origin, method: 'GET', pathAndQuery: '/render?q=hi', param: 'q' },
-      exchangeIds: ['c1', 'p1'],
+      exchangeIds: ['c1', 'p1', 'p2'],
       claimedDelta: 'Expression evaluation check',
     })
 
@@ -587,17 +602,8 @@ describe('R3-08 entry guard: host-minted-oracle-stamps', () => {
             status: 200, body: 'hi', actor: { handle: null, role: null, tenant: null, auth: 'unknown' as const, sameSite: null },
           },
         },
-        {
-          exchangeId: 'p1',
-          origin,
-          hostExpressionChallenge: ch,
-          step: {
-            id: 'p1', arm: 'probe' as const, method: 'GET', route: '/render',
-            pathAndQuery: `/render?q=${encodeURIComponent(ch.expressionSyntax)}`,
-            status: 200, body: `out=${ch.expectedOutput}`,
-            actor: { handle: null, role: null, tenant: null, auth: 'unknown' as const, sameSite: null },
-          },
-        },
+        stampedProbe('p1', ch),
+        stampedProbe('p2', ch2),
       ],
     }
 

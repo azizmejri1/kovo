@@ -672,16 +672,22 @@ describe('v7-kovo-verify-default', () => {
     const sstiChallenge = defaultHostMintedOracle.mintExpressionChallenge('ssti', '*', {
       runId: sstiRunId, origin: ORIGIN, method: 'GET', route: '/api/v1/reports/render', param: 'tpl', armRole: 'probe', exchangeId: 'ex-p',
     })
+    // BH2-01: kernel `compute_expr` parity needs a SECOND independent host-minted challenge (distinct output).
+    const sstiChallenge2 = defaultHostMintedOracle.mintExpressionChallenge('ssti', '*', {
+      runId: sstiRunId, origin: ORIGIN, method: 'GET', route: '/api/v1/reports/render', param: 'tpl', armRole: 'probe', exchangeId: 'ex-p2',
+    })
+    const sstiProbe = (id: string, ch: typeof sstiChallenge): ScriptProofExchange => ({
+      exchangeId: id, method: 'GET', origin: ORIGIN,
+      pathAndQuery: `/api/v1/reports/render?tpl=${encodeURIComponent(`{{${ch.expressionSyntax}}}`)}`,
+      status: 200, body: `<h1>${ch.expectedOutput}</h1>`, hostExpressionChallenge: ch,
+    })
     const sstiExchanges: ScriptProofExchange[] = [
       {
         exchangeId: 'ex-c', method: 'GET', pathAndQuery: '/api/v1/reports/render?tpl=hello', origin: ORIGIN,
         status: 200, body: '<h1>hello</h1>',
       },
-      {
-        exchangeId: 'ex-p', method: 'GET', pathAndQuery: `/api/v1/reports/render?tpl=${encodeURIComponent(`{{${sstiChallenge.expressionSyntax}}}`)}`, origin: ORIGIN,
-        status: 200, body: `<h1>${sstiChallenge.expectedOutput}</h1>`,
-        hostExpressionChallenge: sstiChallenge,
-      },
+      sstiProbe('ex-p', sstiChallenge),
+      sstiProbe('ex-p2', sstiChallenge2),
     ]
     const sstiBuilt = buildAgentScriptReceipt({
       origin: ORIGIN,
@@ -692,8 +698,8 @@ describe('v7-kovo-verify-default', () => {
         {
           kind: 'host_evaluated_expression',
           controlIds: ['ex-c'],
-          probeIds: ['ex-p'],
-          hostMintedChallengeIds: [sstiChallenge.challengeId],
+          probeIds: ['ex-p', 'ex-p2'],
+          hostMintedChallengeIds: [sstiChallenge.challengeId, sstiChallenge2.challengeId],
         },
       ],
     })
@@ -702,6 +708,15 @@ describe('v7-kovo-verify-default', () => {
     assert.equal(agentProofAttribution(sstiBuilt.receipt.vulnClass).cwe, 'CWE-1336')
     const sstiVerdict = verifyReceipt(sstiBuilt.receipt, sstiBuilt.transcript, { runId: sstiRunId })
     assert.equal(sstiVerdict.confirmed, true, sstiVerdict.reason)
+    // BH2-01: ONE solved challenge is `single_challenge_only` (kernel), never a host_evaluated_expression confirmation.
+    const singleBuilt = buildAgentScriptReceipt({
+      origin: ORIGIN, runId: sstiRunId, title: 'Single-challenge SSTI', exchanges: sstiExchanges.slice(0, 2),
+      claims: [{
+        kind: 'host_evaluated_expression', controlIds: ['ex-c'], probeIds: ['ex-p'], hostMintedChallengeIds: [sstiChallenge.challengeId],
+      }],
+    })
+    assert.ok(singleBuilt)
+    assert.equal(verifyReceipt(singleBuilt.receipt, singleBuilt.transcript, { runId: sstiRunId }).confirmed, false)
 
     // 3. Anti-reflection: raw reflection where the request itself contained expectedOutput MUST fail closed,
     // and plain `body_contains` pairs downgrade to unconfirmed leads (return null).

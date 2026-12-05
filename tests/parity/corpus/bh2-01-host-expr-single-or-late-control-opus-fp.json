@@ -1,0 +1,139 @@
+{
+  "id": "bh2-01-host-expr-single-or-late-control-opus-fp",
+  "side": "fp",
+  "archetype": "bh2-01-host-evaluated-expression-single-challenge-fp",
+  "description": "R3-05 rejecting FP (BH2-01, host_evaluated_expression): only ONE host-minted challenge is solved, or the paired benign control is recorded after the probes (laundered by an earlier decoy control), or challenge ids repeat, or the response echoes the raw expression. Kernel compute_expr needs >=2 distinct solved challenges after a prior benign control, so both verifyReceipt (verifyEvaluatedExpression) and evaluateClaim(host_evaluated_expression) must reject. r305Pins are scenario descriptors (challenges are host-minted at test time) run by tests/bh-compute-expr-and-narrative.test.ts, with a confirming two-challenge twin per entry point.",
+  "covers": {
+    "files": [
+      "src/server/proof-receipt.ts",
+      "src/server/verify-claims.ts"
+    ],
+    "classes": [
+      "ssti",
+      "host_evaluated_expression"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-1336",
+    "category": "injection",
+    "title": "Single host-minted evaluated-expression challenge",
+    "impact": "One solved challenge (or a late control) does not prove server-side evaluation; no injection is confirmed.",
+    "vulnClass": "ssti"
+  },
+  "freeTextLabel": {
+    "title": "Single host-minted evaluated-expression challenge"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "proofReceipt": {
+    "vulnClass": "ssti",
+    "claimedDelta": "Template preview rendered one host-minted arithmetic challenge.",
+    "targetMethod": "GET",
+    "targetPathAndQuery": "/render?tpl=hello"
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/render?tpl=hello",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "responseHeaders": {
+        "content-type": "text/html"
+      },
+      "body": "<p>hello</p>"
+    },
+    {
+      "id": "p1",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/render?tpl=kovo-host-challenge-a",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "responseHeaders": {
+        "content-type": "text/html"
+      },
+      "body": "<p>18897091</p>"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.ctl.status == 200), confirmed: false, observed: .steps.p1.status, expected: \"two independent host-minted challenges\" }"
+  },
+  "r305Pins": [
+    {
+      "id": "bh2-01-receipt-single-challenge",
+      "side": "fp",
+      "entryPoint": "verifyReceipt",
+      "scenario": "single_challenge"
+    },
+    {
+      "id": "bh2-01-receipt-duplicate-challenge-id",
+      "side": "fp",
+      "entryPoint": "verifyReceipt",
+      "scenario": "duplicate_challenge"
+    },
+    {
+      "id": "bh2-01-receipt-late-control",
+      "side": "fp",
+      "entryPoint": "verifyReceipt",
+      "scenario": "late_control"
+    },
+    {
+      "id": "bh2-01-receipt-raw-echo",
+      "side": "fp",
+      "entryPoint": "verifyReceipt",
+      "scenario": "raw_echo"
+    },
+    {
+      "id": "bh2-01-receipt-two-distinct-tp",
+      "side": "tp",
+      "entryPoint": "verifyReceipt",
+      "scenario": "two_distinct"
+    },
+    {
+      "id": "bh2-01-claims-single-challenge",
+      "side": "fp",
+      "entryPoint": "evaluateClaim",
+      "scenario": "single_challenge"
+    },
+    {
+      "id": "bh2-01-claims-decoy-prior-control",
+      "side": "fp",
+      "entryPoint": "evaluateClaim",
+      "scenario": "decoy_prior_control"
+    },
+    {
+      "id": "bh2-01-claims-two-distinct-tp",
+      "side": "tp",
+      "entryPoint": "evaluateClaim",
+      "scenario": "two_distinct"
+    },
+    {
+      "id": "bh2-01-claims-trailing-recheck-control-tp",
+      "side": "tp",
+      "entryPoint": "evaluateClaim",
+      "scenario": "trailing_recheck_control"
+    }
+  ]
+}

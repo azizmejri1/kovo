@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 78,
-    "totalBytes": 2492343,
+    "totalBytes": 2492788,
     "over35KB": 11,
     "over160CharLines": 481,
     "is2xxCopies": 0,
@@ -540,7 +540,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/v8-oracle-families.ts": {
-      "bytes": 130534,
+      "bytes": 130984,
       "longLines": 0,
       "maxLineLength": 160,
       "is2xxCopies": 0,

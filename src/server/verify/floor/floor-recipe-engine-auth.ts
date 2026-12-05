@@ -3,11 +3,16 @@
  * of `floor-recipe-engine.ts` (which re-exports it as `authProtocolTier1Decision`). The path-pinned
  * privilege-escalation detector stays in the facade and is injected; this module never imports the facade.
  */
-import { evaluateUniversalPrimitive } from '../../v8-oracle-families.ts'
+import { authDeniedStatus, evaluateUniversalPrimitive } from '../../v8-oracle-families.ts'
 import type { HostSignedRecord, UniversalPrimitiveDecision } from '../../v8-oracle-families.ts'
 import type { AuthMutation } from '../../../replay-spec.ts'
 import type { BrokerExchangeResult } from '../../boundary/transport/broker.ts'
-import { digestText, exchangeRecord, tier1HostSigner } from './floor-recipe-engine-tier1.ts'
+import {
+  digestText,
+  exchangeRecord,
+  tier1HostSigner,
+  type Tier1Signer,
+} from './floor-recipe-engine-tier1.ts'
 
 /** Input of the auth_protocol_proof Tier-1 decision (control/probe exchanges, token mints, OOB witness). */
 export interface AuthProtocolTier1Input {
@@ -124,6 +129,18 @@ function isTokenMintGrant(
   })
 }
 
+/** Re-sign a host record with its request body (BH4-07: typed GraphQL/RPC denials bind the decoded operation on both arms). */
+function withRequestBody(
+  signer: Tier1Signer,
+  rec: HostSignedRecord,
+  requestBody: string | undefined,
+): HostSignedRecord {
+  if (requestBody === undefined) return rec
+  const unsigned: Omit<HostSignedRecord, 'hostSignature'> & { hostSignature?: string } = { ...rec }
+  delete unsigned.hostSignature
+  return signer.sign({ ...unsigned, requestBody })
+}
+
 /**
  * auth_protocol_proof Tier-1 verdict (zero-jq): OOB witness, signature_validity wire diff, access_differential, or request-injected redirect canary.
  * The facade's `authProtocolTier1Decision` injects its path-pinned privilege-escalation detector.
@@ -143,8 +160,16 @@ export function authProtocolTier1DecisionWith(
     }
   const cEx = input.control.exchange,
     pEx = input.probe.exchange
-  const cRec = exchangeRecord(signer, input.control.exchangeId, 1, cEx),
-    pRec = exchangeRecord(signer, input.probe.exchangeId, 2, pEx)
+  const cRec = withRequestBody(
+      signer,
+      exchangeRecord(signer, input.control.exchangeId, 1, cEx),
+      input.control.requestBody,
+    ),
+    pRec = withRequestBody(
+      signer,
+      exchangeRecord(signer, input.probe.exchangeId, 2, pEx),
+      input.probe.requestBody,
+    )
   if (input.oob) {
     const witness = input.oob.triggered
       ? signer.sign({
@@ -181,7 +206,9 @@ export function authProtocolTier1DecisionWith(
     input.probe.authMutation,
     bodyTokenForged ? digestText(input.probe.requestBody!) : undefined,
   )
-  if (cEx.status === 401 || cEx.status === 403) {
+  // BH4-07: typed denial (HTTP 401/403, GraphQL/RPC 200 + UNAUTHENTICATED/FORBIDDEN, REST 3xx login redirect), never a
+  // raw status pair; 0-FP holds because the variant must still be a substantive 2xx on the same route and actor.
+  if (authDeniedStatus(cRec) !== null) {
     if (!hasMutation)
       return evaluateUniversalPrimitive('access_differential', {
         control: cRec,

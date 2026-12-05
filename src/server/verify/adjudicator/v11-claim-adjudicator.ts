@@ -350,7 +350,11 @@ function v11Outcome(ctx: V11ClaimContext, p: {
     transport: p.transport && p.transport !== 'unknown' ? p.transport : null, operationKey: p.operationKey ?? null,
     reason: p.reason, rejectedBy: confirmed ? null : (p.rejectedBy ?? 'v11_claim_target_unrecorded'),
     exchangeIds, oobEventIds: [], browserTraceIds: [], ...(receiptRow ? { receiptRow } : {}),
-    evidence: { ...p.evidence, adjudicator: 'host_transcript_adjudicator', v11Oracle: p.claim.oracle, kernelConfirmed: confirmed },
+    evidence: {
+      ...p.evidence, adjudicator: 'host_transcript_adjudicator', v11Oracle: p.claim.oracle, kernelConfirmed: confirmed,
+      // BH2-02: explicit probe (receipt-target) pointer for every claim kind; narrative role tagging never infers it.
+      ...(p.target ? { probeExchangeId: p.target.exchangeId } : {}),
+    },
   }
 }
 
@@ -409,8 +413,10 @@ export function evaluateV11Claim(claim: V11OracleClaim, ctx: V11ClaimContext): V
     // Raw custody bytes stay authoritative; only an envelope-only anon/probe mismatch is re-judged envelope-aligned.
     const aligned = raw.reasonCode === 'anon_target_mismatch' ? envelopeAlignedFlowFacts(facts, probeFact, get(claim.anonControlExchangeId)) : null
     const v = aligned ? kernel.evaluateFlowCanary({ ...flowIn, factLog: aligned }) : raw
-    persistV11Kis(ctx, 'flow_canary', personasMeta =>
-      captureFlowCanarySnapshot({ ...flowIn, factLog: aligned ?? facts }, v, { opId: ctx.kisSink?.opId ?? null, personas: personasMeta }))
+    // BH2-09: the KIS also preserves the RAW pre-alignment custody + raw verdict (and the alignment flag) for kovo-why.
+    persistV11Kis(ctx, 'flow_canary', personasMeta => captureFlowCanarySnapshot({ ...flowIn, factLog: aligned ?? facts }, v, {
+      opId: ctx.kisSink?.opId ?? null, personas: personasMeta, ...(aligned ? { raw: { factLog: facts, verdict: raw } } : {}),
+    }))
     const decoded = probeFact ? decodeProtocolRequest({
       origin: probeFact.origin, method: probeFact.method, path: probeFact.pathAndQuery, headers: probeFact.requestHeaders,
       ...(probeFact.rawRequestBody !== null ? { body: probeFact.rawRequestBody } : {}),

@@ -840,21 +840,27 @@ function buildHeeStoreFixture(
 
 test('host_evaluated_expression: host-minted challenge oracle verifies computed output across control/probe with leakage and reflection guards', () => {
   const runId = 'run-sys-host-autodag-1'
-  // (a) Single host-minted challenge: probe computes it, control does not leak it, request never echoes it.
+  // (a) Two host-minted challenges: probes compute them, control does not leak them, requests never echo them.
   const ch = defaultHostMintedOracle.mintExpressionChallenge('ssti', '*', { runId })
+  const ch2 = defaultHostMintedOracle.mintExpressionChallenge('ssti', '*', { runId })
   const probeBody = JSON.stringify({ rendered: `rendered marker ${ch.expectedOutput} ok` })
-  const fx = buildHeeStoreFixture([probeBody], 200, [ch])
+  const probeBody2 = JSON.stringify({ rendered: `rendered marker ${ch2.expectedOutput} ok` })
+  const fx = buildHeeStoreFixture([probeBody, probeBody2], 200, [ch, ch2])
   const claim = {
     kind: 'host_evaluated_expression' as const,
     controlIds: [fx.controlId],
     probeIds: fx.probeIds,
-    hostMintedChallengeIds: [ch.challengeId],
+    hostMintedChallengeIds: [ch.challengeId, ch2.challengeId],
   }
   const res = evaluateClaim(fx.store, claim, { runId })
   assert.equal(res.passed, true, res.detail)
   assert.match(res.detail, /ssti/)
   assert.equal((res.observed as { family?: string }).family, 'ssti')
-  assert.equal((res.observed as { challengeCount?: number }).challengeCount, 1)
+  assert.equal((res.observed as { challengeCount?: number }).challengeCount, 2)
+  // BH2-01: a single solved challenge is kernel `single_challenge_only` and must never confirm here either.
+  const singleClaim = { ...claim, probeIds: fx.probeIds.slice(0, 1), hostMintedChallengeIds: [ch.challengeId] }
+  const single = evaluateClaim(fx.store, singleClaim, { runId })
+  assert.equal(single.passed, false, 'a single host-minted challenge must not confirm')
 
   // (b) Unknown / unregistered challenge ids fail closed.
   const unknown = evaluateClaim(fx.store, { ...claim, hostMintedChallengeIds: ['expr_does_not_exist'] }, { runId })
@@ -912,10 +918,10 @@ test('host_evaluated_expression: host-minted challenge oracle verifies computed 
   assert.equal(reflectRes.passed, false, 'reflected (request-echoed) output must fail')
 
   // (e) Non-2xx probe or missing computed output fail closed.
-  const errFx = buildHeeStoreFixture([JSON.stringify({ rendered: 'nothing computed here' })], 500, [ch])
+  const errFx = buildHeeStoreFixture([probeBody, probeBody2], 500, [ch, ch2])
   const errRes = evaluateClaim(errFx.store, { ...claim, probeIds: errFx.probeIds }, { runId })
   assert.equal(errRes.passed, false, 'non-2xx probes must fail')
-  const absentFx = buildHeeStoreFixture([JSON.stringify({ rendered: 'no marker at all' })], 200, [ch])
+  const absentFx = buildHeeStoreFixture([JSON.stringify({ rendered: 'no marker at all' }), probeBody2], 200, [ch, ch2])
   const absentRes = evaluateClaim(absentFx.store, { ...claim, probeIds: absentFx.probeIds }, { runId })
   assert.equal(absentRes.passed, false, 'absent computed output must fail')
 })
