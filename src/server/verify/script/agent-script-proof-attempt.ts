@@ -118,6 +118,7 @@ export function createAgentScriptAttemptOpener(
       ...(params.canaryBroker ? { canary: params.canaryBroker } : {}),
       ...(params.hostMintLedger ? { hostMintLedger: params.hostMintLedger } : {}),
       ...(params.findingSink ? { findingSink: params.findingSink } : {}),
+      ...(params.exchangeRecorder ? { exchangeRecorder: params.exchangeRecorder } : {}),
       ...(effectiveCompositeVerifyOptions
         ? { compositeVerifyOptions: effectiveCompositeVerifyOptions }
         : {}),

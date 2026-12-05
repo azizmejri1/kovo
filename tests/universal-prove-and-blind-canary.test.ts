@@ -6,6 +6,7 @@
  *   E9 rpc.universal_prove.receipts_minted, E10 finding_sink.universal_prove_confirmed, E11 rpc.promote_capability.arms_bound.
  */
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import {
   createServer,
@@ -17,6 +18,8 @@ import type { AddressInfo } from 'node:net'
 import { after, before, test } from 'node:test'
 import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault-types.ts'
+import type { Store } from '../src/server/store.ts'
+import { recordWireExchange } from '../src/server/verify/exchange-recorder.ts'
 import type { ConfirmedOutcome, FindingSink } from '../src/server/verify/finding-sink.ts'
 import {
   createCanaryVault,
@@ -557,6 +560,79 @@ test('promoteCapability: leaked token -> promoted arm -> revocation impact; raw 
   })
   assert.equal(bogus.ok, false)
   assert.match(bogus.error ?? '', /Unknown promoted arm/)
+})
+
+test('prove.headerContract: a sink-persisted finding cites only persisted broker exchanges and stores its hashed receipt', async () => {
+  const stored = new Map<string, Parameters<Store['recordExchange']>[0]>()
+  const storage: Pick<Store, 'recordExchange'> = {
+    recordExchange: input => {
+      const id = `bx-${stored.size + 1}`
+      stored.set(id, input)
+      return { id } as ReturnType<Store['recordExchange']>
+    },
+  }
+  const run = { id: 'run-universal-persist', scopeRevision: 1 }
+  const s = new VerifyRpcServer({
+    broker: new RequestBroker(),
+    grant: grantFor(),
+    runId: run.id,
+    assignmentId: 'a-universal-persist',
+    targetOrigins: [origin],
+    findingSink: sink,
+    exchangeRecorder: {
+      record: exchange =>
+        recordWireExchange(storage, { run, assignmentId: 'a-universal-persist', exchange, secrets: [] }),
+    },
+  })
+  await s.start()
+  try {
+    const before = sinkCalls.length
+    const res = await call(s, 'prove.headerContract', {
+      mode: 'cors_credentialed_read',
+      path: '/api/cors/me',
+      persona: 'alice',
+    })
+    assert.equal(res.result?.confirmed, true, String(res.result?.rejectedBy))
+    assert.equal(sinkCalls.length, before + 1)
+    const outcome = sinkCalls.at(-1)!
+    const cited = [
+      ...(outcome.finding.exchangeIds ?? []),
+      ...outcome.receipt.receipt.exchangeIds,
+    ]
+    assert.ok(cited.length >= 2, 'control + variant exchanges cited across both rounds')
+    for (const id of cited) {
+      assert.ok(stored.has(id), `exchange ${id} must resolve to a persisted broker exchange`)
+    }
+    const transcriptIds = (res.result?.rounds as Array<{ exchangeIds: string[] }>).flatMap(
+      r => r.exchangeIds,
+    )
+    assert.equal(stored.size, new Set(transcriptIds).size, 'each cited exchange persists once')
+    assert.ok(
+      cited.every(id => !transcriptIds.includes(id)),
+      'no ephemeral transcript id is cited on the persisted finding',
+    )
+    for (const row of stored.values()) {
+      assert.equal(row.runId, run.id)
+      assert.equal(row.origin, origin)
+      assert.equal(row.pathAndQuery, '/api/cors/me')
+    }
+    const payload = outcome.artifact.payload as {
+      receiptSha256: string
+      receipt: { rounds: Array<{ exchangeIds: string[] }> }
+      exchangeIds: string[]
+    }
+    assert.equal(
+      createHash('sha256').update(JSON.stringify(payload.receipt)).digest('hex'),
+      payload.receiptSha256,
+      'artifact payload stores the exact receipt object receiptSha256 covers',
+    )
+    assert.equal(outcome.receipt.verification.observed, payload.receiptSha256)
+    for (const id of payload.receipt.rounds.flatMap(r => r.exchangeIds)) assert.ok(stored.has(id))
+    assert.deepEqual(payload.exchangeIds, outcome.finding.exchangeIds)
+    assert.equal((res.result?.receipt as { sha256: string }).sha256, payload.receiptSha256)
+  } finally {
+    await s.close()
+  }
 })
 
 test('seam edges E6-E11 all fired on the shared verification session', () => {

@@ -67,6 +67,11 @@ export interface UniversalProveHost {
   promotedArm(arm: string): PromotedArm | undefined
   promote(args: Record<string, unknown>): PromotedArm
   crossOriginRead?(request: VerifyCrossOriginReadRequest): Promise<VerifyCrossOriginReadResult>
+  /**
+   * Persist one Plane-1 exchange through the run exchange recorder and return its real `broker_exchanges` id (null when
+   * the exchange has no host wire record). Absent => no recorder is bound and cited exchanges cannot be persisted.
+   */
+  persistWireExchange?(exchangeId: string): string | null
   bump(counter: string): void
   /** Secret + canary scrub of a value leaving for Plane-2. */
   scrubRecord<T>(value: T): T
@@ -451,19 +456,55 @@ const VULN_CLASS: Readonly<Record<string, string>> = {
   economic_conservation: 'race_condition',
 }
 
+/** Host-minted universal receipt; `receiptSha256` is computed over exactly this object (stored verbatim). */
+interface UniversalReceipt {
+  readonly oracleId: string
+  readonly subRule: string | null
+  readonly rounds: readonly {
+    readonly exchangeIds: readonly string[]
+    readonly evidence: Readonly<Record<string, unknown>>
+  }[]
+}
+
+/**
+ * Persist every transcript exchange a confirmed receipt cites exactly once (→ real `broker_exchanges` ids). Ephemeral
+ * transcript ids are never cited on a persisted finding: an id the recorder cannot persist is dropped (and counted).
+ */
+function persistCitedExchanges(
+  host: UniversalProveHost,
+  cited: readonly string[],
+): ReadonlyMap<string, string> {
+  const map = new Map<string, string>()
+  if (!host.persistWireExchange) {
+    host.bump('rpc.universal_prove.exchange_recorder_absent')
+    return map
+  }
+  for (const id of cited) {
+    if (map.has(id)) continue
+    const saved = host.persistWireExchange(id)
+    if (saved) map.set(id, saved)
+    else host.bump('rpc.universal_prove.exchange_persist_missed')
+  }
+  return map
+}
+
 function persistConfirmed(
   host: UniversalProveHost,
+  sink: FindingSink,
   rounds: readonly RoundOutcome[],
-  receiptSha256: string,
+  minted: { readonly receipt: UniversalReceipt; readonly receiptSha256: string },
+  idMap: ReadonlyMap<string, string>,
 ) {
-  if (!host.findingSink) return null
+  const { receipt: universalReceipt, receiptSha256 } = minted
   const last = rounds.at(-1)!
   const { origin, path } = last.target
   const method = last.target.method as HttpMethod
   const sub = last.verdict.subRule ?? last.verdict.oracleId
   const vulnClass = VULN_CLASS[sub] ?? VULN_CLASS[last.verdict.oracleId] ?? last.verdict.oracleId
   const attribution = agentProofAttribution(vulnClass)
-  const exchangeIds = rounds.flatMap(r => r.exchangeIds)
+  // Only persisted `broker_exchanges` ids are cited (the receipt rounds already carry the rewritten ids).
+  const exchangeIds = [...new Set(universalReceipt.rounds.flatMap(r => r.exchangeIds))]
+  const transcriptExchangeIds = [...new Set(rounds.flatMap(r => r.exchangeIds))]
   const reason = host.scrubRecord(last.verdict.reason)
   // kovo-cap: render:finding-title
   const title = host.scrubRecord(`${attribution.label} on ${method} ${path}`).slice(0, 200)
@@ -506,7 +547,7 @@ function persistConfirmed(
     recheckInstructions: `Re-run ctx.prove on ${method} ${path} (two isolated host rounds).`,
     steps: [step, { ...step, id: 'proof_2', role: 'control' as const }],
   }
-  const ref = host.findingSink.confirm({
+  const ref = sink.confirm({
     kind: 'kernel',
     origin,
     method,
@@ -516,7 +557,15 @@ function persistConfirmed(
     receipt,
     artifact: {
       title: `universal prove · ${last.verdict.oracleId}:${sub} · ${method} ${path}`.slice(0, 200),
-      payload: { oracleId: last.verdict.oracleId, subRule: sub, receiptSha256, exchangeIds },
+      payload: {
+        oracleId: last.verdict.oracleId,
+        subRule: sub,
+        receiptSha256,
+        receipt: universalReceipt,
+        exchangeIds,
+        transcriptExchangeIds,
+        exchangeIdMap: Object.fromEntries(idMap),
+      },
     },
     replaySpec,
     finding: {
@@ -555,18 +604,26 @@ async function settleRounds(
   }
   const confirmed = rounds.length === ROUNDS && rounds.every(r => r.verdict.confirmed)
   const last = rounds.at(-1)!.verdict
-  const receipt = confirmed
+  const sink = confirmed ? host.findingSink : undefined
+  // A sink-bound confirmation cites persisted `broker_exchanges` ids; script-only verdicts keep transcript ids.
+  const idMap = sink ? persistCitedExchanges(host, rounds.flatMap(r => r.exchangeIds)) : null
+  const cite = (ids: readonly string[]): string[] =>
+    idMap ? [...new Set(ids.flatMap(id => idMap.get(id) ?? []))] : [...ids]
+  const receipt: UniversalReceipt | null = confirmed
     ? {
         oracleId: last.oracleId,
         subRule: last.subRule,
-        rounds: rounds.map(r => ({ exchangeIds: r.exchangeIds, evidence: r.verdict.evidence })),
+        rounds: rounds.map(r => ({ exchangeIds: cite(r.exchangeIds), evidence: r.verdict.evidence })),
       }
     : null
   const receiptSha256 = receipt
     ? createHash('sha256').update(JSON.stringify(receipt)).digest('hex')
     : null
   if (receipt) host.bump('rpc.universal_prove.receipts_minted')
-  const sinkRef = receiptSha256 ? persistConfirmed(host, rounds, receiptSha256) : null
+  const sinkRef =
+    sink && idMap && receipt && receiptSha256
+      ? persistConfirmed(host, sink, rounds, { receipt, receiptSha256 }, idMap)
+      : null
   return host.scrubRecord({
     ok: confirmed,
     confirmed,

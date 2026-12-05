@@ -53,6 +53,8 @@ export interface AgentScriptProofParams {
   hostMintLedger?: VerifyRpcSessionOptions['hostMintLedger']
   /** Run FindingSink for host-settled universal `ctx.prove.*` confirmations (absent => verdict returned to the script only). */
   findingSink?: VerifyRpcSessionOptions['findingSink']
+  /** Run exchange recorder: exchanges cited by a sink-persisted universal `ctx.prove.*` receipt persist through it. */
+  exchangeRecorder?: VerifyRpcSessionOptions['exchangeRecorder']
 }
 
 export type AgentScriptVerifyReason = VerifyReason | RetestFailureReason

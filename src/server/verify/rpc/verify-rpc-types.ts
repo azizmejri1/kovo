@@ -16,6 +16,7 @@ import type { HostAuthPlacement } from '../script/verify-support.ts'
 import type { VerifyTranscriptRequest, VerifyCanaryBroker } from '../../verify-claims.ts'
 import type { mintTenancyCanaryIntoLedger } from '../inline/live-tenancy-verifier.ts'
 import type { FindingSink } from '../finding-sink.ts'
+import type { WireExchange } from '../exchange-recorder.ts'
 
 declare module '../../verify-claims.ts' {
   interface VerifyTranscriptRequest {
@@ -137,6 +138,12 @@ export interface VerifyRpcSessionOptions {
   admissionEngine?: RequestAdmissionEngine
   /** Run FindingSink: universal `ctx.prove.*` kernel confirmations persist through it when present. */
   findingSink?: FindingSink
+  /**
+   * Run-bound exchange recorder (`recordWireExchange` with run/assignment/secrets bound by the caller): every Plane-1
+   * exchange a sink-persisted universal `ctx.prove.*` receipt cites is stored through it, so the confirmed finding
+   * cites real `broker_exchanges` ids instead of ephemeral transcript ids.
+   */
+  exchangeRecorder?: { record(exchange: WireExchange): { readonly id: string } }
 }
 
 export interface RpcPayload {
