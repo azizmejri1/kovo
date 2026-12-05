@@ -1,5 +1,6 @@
 // Probe family module — implementation moved verbatim from surface-engine.ts (no behavior change).
 import type { Grant } from '../boundary/transport/broker.ts'
+import { grantAllowsLocalLab } from '../core/config/index.ts'
 import type { CanaryBroker } from '../boundary/transport/canary-broker.ts'
 import { injectParam, isPrivateOrLoopbackHost, responseSimilarity } from './context.ts'
 import type { DiffContext, DiffOutcome, InjectedRequest } from './context.ts'
@@ -26,7 +27,7 @@ export async function diffCanaryCallback(ctx: DiffContext, canaryBroker: CanaryB
   let info = canaryBroker.listenerInfo()
   if (!info.running) info = await canaryBroker.startListener()
   const base = info.effectiveBaseUrl
-  const localLab = Boolean(grant.allowLocalLab && process.env.KOVO_ALLOW_LOCAL_LAB === '1')
+  const localLab = grantAllowsLocalLab(grant)
   if (base) {
     let host = ''
     try { host = new URL(base).hostname } catch { /* handled below */ }

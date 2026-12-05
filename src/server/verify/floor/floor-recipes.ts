@@ -50,32 +50,112 @@
  * `floor-recipe-engine.ts::executeFloorRecipeById`); `wiredRecipeForSpecKind` is the single source
  * of truth for the guard.
  */
-import { createHash, randomUUID } from 'node:crypto'
-import { matchStrippedInjectionFingerprint } from '../../oracle-invariants.ts'
-import type { AmbientAuth, ImpactStep, InjectionFamily, RoleName } from '../../oracle-invariants.ts'
-import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../../boundary/transport/broker.ts'
-import { buildProofReceipt, defaultHostMintedOracle, exactPathnameOf, verifyReceipt } from '../../proof-receipt.ts'
-import type { HostMintedRedirectCanary, HostStampedBooleanPair, ProofReceipt, ReceiptBrowserTrace, ReceiptOobEvent, ReceiptTranscript, ReceiptTranscriptEntry, ReceiptVerification } from '../../proof-receipt.ts'
-import type { UniversalPrimitiveDecision } from '../../v8-oracle-families.ts'
+import { randomUUID } from 'node:crypto'
+import { buildProofReceipt, defaultHostMintedOracle, exactPathnameOf } from '../../proof-receipt.ts'
+import type {
+  HostMintedRedirectCanary,
+  HostStampedBooleanPair,
+  ProofReceipt,
+  ReceiptBrowserTrace,
+  ReceiptOobEvent,
+  ReceiptTranscript,
+  ReceiptTranscriptEntry,
+} from '../../proof-receipt.ts'
 import { settleFloorRecipeVerdict } from '../../kernel/floor/recipe-verdicts.ts'
-import { floorStepOutcome, isDeniedRetestOutcome } from '../../retest-health.ts'
-import { FLOOR_DELAY_TOKEN_PLACEHOLDER, mintFloorTimingArms } from './floor-timing-construct.ts'
-import { extractFloorBooleanBaseAndStyle, withReplacedQueryParam, writeFloorBooleanCarrier } from './floor-boolean-carriers.ts'
-import type { FloorTimingDialect } from './floor-timing-construct.ts'
-import type { FloorRecipeFailure, FloorRecipeFailureCode, FloorRecipeRequireFailure, FloorRequireSide } from '../../kernel/floor/recipe-verdicts.ts'
+import type { FloorRecipeFailureCode, FloorRequireSide } from '../../kernel/floor/recipe-verdicts.ts'
+import type { ImpactStep } from '../../oracle-invariants.ts'
+import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../../boundary/transport/broker.ts'
+import type {
+  BrowserSinkArgs,
+  ConservedBalanceArgs,
+  ConservedBalanceStepSpec,
+  Cut3FloorRecipeArgs,
+  Cut3FloorRecipeArgsMap,
+  Cut3FloorRecipeId,
+  FloorActor,
+  FloorArm,
+  FloorBrowserInput,
+  FloorBrowserSessionResult,
+  FloorBrowserStep,
+  FloorExchange,
+  FloorOobQuery,
+  FloorRecipe,
+  FloorRecipeArgs,
+  FloorRecipeArgsMap,
+  FloorRecipeContext,
+  FloorRecipeDeps,
+  FloorRecipeExecution,
+  FloorRecipeId,
+  FloorRecipeRunResult,
+  FloorRecipeStep,
+  FloorRestoreCallback,
+  FloorRestoreDegradationEvent,
+  FloorRestoreHandle,
+  PersistedMutationArgs,
+  RedirectArgs,
+} from './floor-recipes-types.ts'
+import {
+  FloorRecipeAbort,
+  buildBurstSpecs,
+  buildStepRequest,
+  carrierTextOf,
+  defineRecipe,
+  deriveDifferingParam,
+  isSuccess,
+  pathOnly,
+  runCleanupSequence,
+  runSetupSequence,
+  targetOf,
+} from './floor-recipes-core.ts'
+import type { FloorRecipeDefinition } from './floor-recipes-core.ts'
+import { browserSink, injectionFingerprint } from './floor-recipes-browser.ts'
+import { accessBoundary, booleanOrTiming, disclosure, oobCallback } from './floor-recipes-http.ts'
 
 export type { FloorRecipeFailure, FloorRecipeFailureCode, FloorRecipeRequireFailure, FloorRequireSide } from '../../kernel/floor/recipe-verdicts.ts'
+export { CUT3_FLOOR_RECIPE_IDS, RETIRED_FLOOR_RECIPE_IDS, RETIRED_FLOOR_RECIPE_ID_SET } from './floor-recipes-types.ts'
+export { wiredRecipeForSpecKind } from './floor-recipes-speckind.ts'
+export type {
+  FloorRecipeId,
+  Cut3FloorRecipeId,
+  RetiredFloorRecipeId,
+  FloorActor,
+  FloorArm,
+  FloorExchange,
+  FloorOobQuery,
+  FloorBrowserInput,
+  FloorRestoreDegradationEvent,
+  FloorRecipeDeps,
+  AccessBoundaryArgs,
+  PersistedMutationArgs,
+  BooleanOrTimingArgs,
+  FloorArmRequest,
+  OobCallbackArgs,
+  ConservedBalanceStepSpec,
+  ConservedBalanceArgs,
+  DisclosureArgs,
+  RedirectArgs,
+  FloorBrowserStep,
+  FloorBrowserSessionResult,
+  BrowserSinkArgs,
+  InjectionFingerprintArgs,
+  FloorRecipeArgsMap,
+  Cut3FloorRecipeArgsMap,
+  Cut3FloorRecipeArgs,
+  FloorRecipeArgs,
+  FloorRecipeStep,
+  FloorRecipe,
+  FloorRestoreHandle,
+  FloorRestoreCleanupApi,
+  FloorRestoreCallback,
+  FloorRecipeContext,
+  FloorRecipeStepRecord,
+  FloorRecipeRunResult,
+  FloorRecipeExecution,
+} from './floor-recipes-types.ts'
+export type {
+  SpecKindRecipeMapping,
+} from './floor-recipes-speckind.ts'
 
-// ---------------------------------------------------------------------------
-// Public types
-// ---------------------------------------------------------------------------
-
-export type FloorRecipeId =
-  | 'access_boundary'
-  | 'persisted_mutation'
-  | 'boolean_or_timing'
-  | 'oob_callback'
-  | 'disclosure'
 
 export const FLOOR_RECIPE_IDS: readonly FloorRecipeId[] = [
   'access_boundary',
@@ -84,37 +164,6 @@ export const FLOOR_RECIPE_IDS: readonly FloorRecipeId[] = [
   'oob_callback',
   'disclosure',
 ]
-
-/**
- * Cut 3c/3d recipe ids. They are intentionally **not** in `FloorRecipeId` yet: the persisted
- * envelope enum (`src/replay-spec.ts`) and the retest title table (`floor-recipe-engine.ts`) own that
- * set, and both are outside this stream's lease. These recipes are complete and independently
- * runnable/testable; registering them for persistence is a one-line follow-up in each of those two
- * files (reported in the handoff).
- */
-export type Cut3FloorRecipeId = 'redirect' | 'browser_sink' | 'injection_fingerprint' | 'conserved_balance'
-export const CUT3_FLOOR_RECIPE_IDS: readonly Cut3FloorRecipeId[] = [
-  'redirect',
-  'browser_sink',
-  'injection_fingerprint',
-  'conserved_balance',
-]
-
-/** Historical persisted floor recipe IDs retired from execution (fail closed with RETIRED_LEGACY_SPEC_REASON). */
-export const RETIRED_FLOOR_RECIPE_IDS = ['race_burst'] as const
-export type RetiredFloorRecipeId = (typeof RETIRED_FLOOR_RECIPE_IDS)[number]
-export const RETIRED_FLOOR_RECIPE_ID_SET: ReadonlySet<string> = new Set(RETIRED_FLOOR_RECIPE_IDS)
-
-/** A persona the recipe sends as. Host-resolved in production; explicit in fixtures. */
-export interface FloorActor {
-  handle: string
-  role?: RoleName | null
-  tenant?: string | null
-  auth?: AmbientAuth
-  sameSite?: string | null
-}
-
-export type FloorArm = 'control' | 'probe' | 'setup' | 'cleanup'
 
 /** One request the recipe asks Layer 1 to perform. */
 export interface FloorRequestSpec {
@@ -135,22 +184,6 @@ export interface FloorRequestSpec {
   hostBooleanPair?: HostStampedBooleanPair; hostRedirectCanary?: HostMintedRedirectCanary
 }
 
-/** One host-recorded exchange. Ids/timings are the host's, never the recipe's. */
-export interface FloorExchange {
-  /** Host exchange id. Defaults to a per-run deterministic `fr-N` when omitted. */
-  exchangeId?: string
-  status: number | null
-  json?: unknown
-  body?: string
-  /** Host-measured wall-clock duration (timing receipts). */
-  durationMs?: number
-  carrierText?: string
-  route?: string
-  responseHeaders?: Record<string, string> | null
-  /** Pre-redaction credential fingerprints observed by the broker (never raw values). */
-  secretMatches?: readonly string[]
-}
-
 /** Host-only race-runner stamp `sendBurst` puts on every exchange of one synchronized burst. */
 interface HostRaceBatchStamp {
   /** Host-minted (`race_<uuid>`), one per burst; never sourced from deps, recipe args, or the target. */
@@ -159,449 +192,6 @@ interface HostRaceBatchStamp {
   startedAt: number
   /** Host clock when the race runner returned the batch (epoch ms). */
   endedAt: number
-}
-
-export interface FloorOobQuery {
-  token: string
-  injectedAtMs?: number
-}
-
-/** The Layer-1 seam. Production supplies a broker adapter; tests supply fixtures. */
-export interface FloorBrowserInput {
-  origin: string
-  url: string
-  actor: FloorActor
-  marker?: string
-}
-
-export interface FloorRestoreDegradationEvent {
-  recipeId: FloorRecipeId
-  role: string
-  actorHandle: string
-  origin: string
-  method: string
-  pathAndQuery: string
-  reason: string
-  status?: number | null
-  sessionInvalidated: boolean
-  sessionReminted: boolean
-}
-
-export interface FloorRecipeDeps {
-  /** R3-16 (C2): Mandatory host runId for per-run HMAC nonce ledger binding (throws if empty). */
-  runId: string
-  request(spec: FloorRequestSpec): Promise<FloorExchange> | FloorExchange
-  /**
-   * Optional broker cleanup-allowance request seam used when draining `ctx.registerRestore(...)`
-   * inside `runFloorRecipe`'s `finally` block (independent short timeout signal; strictly inside
-   * ScopePolicy and approval/lease gates). Defaults to `request` when omitted.
-   */
-  cleanupRequest?(spec: FloorRequestSpec): Promise<FloorExchange> | FloorExchange
-  /**
-   * Optional persona session invalidation + re-mint seam invoked if a registered state restore
-   * fails or is denied so drifted session state cannot bleed into subsequent probes.
-   */
-  invalidatePersonaSession?(actor: FloorActor): Promise<{ invalidated: boolean; reminted: boolean }> | { invalidated: boolean; reminted: boolean }
-  /**
-   * Optional structured degradation event sink invoked when a state restore fails or is denied.
-   */
-  onRestoreDegradation?(event: FloorRestoreDegradationEvent): void
-  /** Optional synchronized concurrent burst execution (production wires `broker.executeRaceBurst`). */
-  burst?(specs: readonly FloorRequestSpec[]): Promise<FloorExchange[]> | FloorExchange[]
-  /** Durable callback lookup for the token the injection exchange carried. */
-  oob?(query: FloorOobQuery): Promise<ReceiptOobEvent | null> | ReceiptOobEvent | null
-  /**
-   * Host-recorded browser trace for a Layer-3 sink proof. Optional: a recipe that needs it fails
-   * closed (`browser_trace`) rather than inventing trace ids.
-   */
-  browserTrace?(input: FloorBrowserInput): Promise<ReceiptBrowserTrace | null> | ReceiptBrowserTrace | null
-  /**
-   * Execute an ordered browser session (navigate/fill/click) and return the canary-bearing traces.
-   * Optional: a recipe that needs it fails closed (`browser_trace`).
-   */
-  browserSession?(input: {
-    origin: string
-    steps: readonly FloorBrowserStep[]
-    canaryToken: string
-    actor: FloorActor
-  }): Promise<FloorBrowserSessionResult | null> | FloorBrowserSessionResult | null
-  /** Stable id source; defaults to a per-run counter. */
-  nextExchangeId?(): string
-}
-
-interface FloorRecipeBaseArgs {
-  origin: string
-  method: string
-  pathAndQuery: string
-  /** Receipt class (`bola`, `bfla`, `mass_assignment`, `business_logic`, `blind_sqli`, `ssrf`, ...). */
-  vulnClass: string
-  param?: string
-  /** Headers applied to the probe/mutating request (e.g. a foreign `Origin` for CSRF). */
-  headers?: Record<string, string>
-}
-
-export interface AccessBoundaryArgs extends FloorRecipeBaseArgs {
-  owner: FloorActor
-  probe: FloorActor
-  /** Same-route control that must be denied; defaults to a peer of `probe`. */
-  denied?: FloorActor
-  /**
-   * Control path the denied actor requests. Defaults to `pathAndQuery` (a same-route sibling arm).
-   * When a route only denies nonexistent identifiers, this is the bogus-id variant: the denial is
-   * still an authenticated negative control, and the impact oracle decides whether it is boundary
-   * evidence or merely selectivity.
-   */
-  deniedPathAndQuery?: string
-  deniedMethod?: string
-  /**
-   * What the negative control proves. `denial` (default) requires a 4xx. `denial_or_distinct`
-   * accepts the legacy collection-reference shape: a bogus identifier returns 2xx but a body
-   * different from the entitled read, so the route is selective without a denial. The impact
-   * oracle still decides confirmation; this only keeps the recipe from discarding a valid control.
-   */
-  controlEvidence?: 'denial' | 'denial_or_distinct'
-  requiredRole?: RoleName
-  resourceTenant?: string
-  expectControlDenied?: boolean
-  oracleEvents?: string[]
-}
-
-export interface PersistedMutationArgs extends FloorRecipeBaseArgs {
-  actor: FloorActor
-  /** Request body whose persisted fields are the claimed impact. */
-  body: Record<string, unknown>
-  baselinePathAndQuery?: string
-  baselineMethod?: string
-  readbackPathAndQuery?: string
-  readbackMethod?: string
-  readbackActor?: FloorActor
-  /**
-   * Control write that puts the mutated field in a known-different state before the pre-read, so
-   * the probe's body is a genuine delta instead of re-sending the value the record already holds.
-   * Reuses the existing persistence oracle (`findPersistence`): the write is a control arm and its
-   * resulting value must differ from the probe's post-read.
-   */
-  baselineWrite?: {
-    body: Record<string, unknown>
-    actor?: FloorActor
-    method?: string
-    /** Primary mutated field chosen by `pickBaselineWrite`, prioritized when restoring original value. */
-    field?: string
-    /** Explicit restore body when the owner's pre-test value is already known. */
-    restoreBody?: Record<string, unknown>
-    /** Restore the owner's original value in `finally` (defaults to `true`). */
-    restoreOriginal?: boolean
-    /** Bind the route's anti-CSRF token on the control write (CSRF differential control arm). */
-    csrfBind?: boolean
-  }
-  /** Session jar for every arm, a same-origin page primed first, and probe-only headers (foreign Origin). */
-  session?: string; primePath?: string; probeHeaders?: Record<string, string>
-  /**
-   * Control write restoring the probe actor's own state before the proof. Self-service function
-   * state (identity assumption) is a persistent session mutation, so without a reset the pre-read
-   * may already carry the target value and the replay looks like an idempotent no-op.
-   */
-  reset?: { body: Record<string, unknown>; actor?: FloorActor; method?: string }
-  requiredRole?: RoleName
-  resourceTenant?: string
-  expectControlDenied?: boolean
-  oracleEvents?: string[]
-  proofPatterns?: string[]
-}
-
-export interface BooleanOrTimingArgs extends FloorRecipeBaseArgs {
-  /**
-   * `boolean` = control-vs-variant structural differential; `timing` = conditional delay;
-   * `status` = the paired status-boolean triangle (benign 2xx baseline, 2xx tautology, <500
-   * contradiction) for sinks whose rows do not separate structurally.
-   */
-  mode: 'boolean' | 'timing' | 'status'
-  actor?: FloorActor
-  /** Path with the baseline (true) predicate; defaults to `pathAndQuery`. */
-  controlPathAndQuery?: string
-  /** Path with the injected/false predicate; defaults to `pathAndQuery`. */
-  probePathAndQuery?: string
-  /** Status mode: path of the failing contradiction arm (defaults to `probePathAndQuery`). */
-  contradictionPathAndQuery?: string
-  /** JSON body carrying the baseline value (JSON-located parameters cannot move a query string). */
-  controlJsonBody?: unknown
-  /** JSON body carrying the injected predicate. */
-  probeJsonBody?: unknown
-  /** Status mode: JSON body of the contradiction arm. */
-  contradictionJsonBody?: unknown
-  /** Paired rounds for the boolean/status rules (clamped to 2..4; timing ignores it). */
-  rounds?: number
-  /** Receipt class; defaults to `sqli` (boolean/timing) or `sqli_status` (status mode). */
-  receiptClass?: string
-  /**
-   * Operand the probe proved the predicate with. A response-grounded value (or the empty term of the
-   * tautology pair) must travel onto the recorded spec so a patch retest replays the same pair
-   * instead of rotating back to a seed literal the target's data does not contain.
-   */
-  baselineValue?: string
-  /** Shape of the proven predicate; carried for the recorded spec's replay. */
-  quoteStyle?: 'single' | 'double' | 'numeric'
-  /** Exact proven single-template shape (`{{baseline}}` / `{{sql_expr}}` placeholders). */
-  valueTemplate?: string
-  /**
-   * Full per-arm request overrides. Needed for carriers the path/body shortcuts cannot express:
-   * a header parameter, a path segment, an XML document, or a GraphQL variable envelope.
-   */
-  controlRequest?: FloorArmRequest
-  probeRequest?: FloorArmRequest
-  contradictionRequest?: FloorArmRequest
-  /** Opaque session jar and CSRF binding applied to every arm (form carriers). */
-  session?: string
-  csrfBind?: boolean
-  /** Same-origin page fetched first so the jar obtains cookies + a CSRF token. */
-  primePath?: string
-  /** Timing mode: host dialect construct table and requested delay (minted and clamped by the host). */
-  timingDialect?: FloorTimingDialect
-  delayMs?: number
-}
-
-/** Per-arm request override used by the boolean/status/timing modes. */
-export interface FloorArmRequest {
-  pathAndQuery?: string
-  headers?: Record<string, string>
-  jsonBody?: unknown
-  textBody?: string
-  session?: string
-  csrfBind?: boolean
-}
-
-export interface OobCallbackArgs extends FloorRecipeBaseArgs {
-  actor?: FloorActor
-  /** Canary token that must appear in the injection exchange and the callback. */
-  token: string
-  injectPathAndQuery?: string
-  injectJsonBody?: unknown
-  injectTextBody?: string
-  injectHeaders?: Record<string, string>
-  oracleEvents?: string[]
-  /** Benign control arm (sent first) carrying its own host canary, which must never call back. */
-  controlToken?: string; controlPathAndQuery?: string; controlJsonBody?: unknown; controlTextBody?: string; controlHeaders?: Record<string, string>
-}
-
-export interface ConservedBalanceStepSpec {
-  method: string
-  pathAndQuery: string
-  jsonBody?: unknown
-  headers?: Record<string, string>
-  actor?: FloorActor
-  /** Optional JSON dot-path extractions stored into `{{varName}}` for downstream steps. */
-  extract?: ReadonlyArray<{ varName: string; selector: string }>
-}
-
-export interface ConservedBalanceArgs extends FloorRecipeBaseArgs {
-  actor: FloorActor
-  /** Body for each concurrent burst mutation (supports `{{var}}` from `setupSteps`). */
-  body: Record<string, unknown>
-  /** Number of synchronized burst requests, clamped to 2..8. */
-  burst: number
-  /** Request used to read the conserved numeric field before and after the burst. */
-  readback: ConservedBalanceStepSpec
-  /** Optional override for post-burst and post-serial readbacks if distinct from `readback`. */
-  postReadback?: ConservedBalanceStepSpec
-  /** Optional ordered prerequisite steps (e.g. minting a token) run before the baseline read. */
-  setupSteps?: readonly ConservedBalanceStepSpec[]
-  /** Optional serial control mutation override (defaults to the burst method/path/body). */
-  serialControl?: ConservedBalanceStepSpec
-  /** Optional cleanup steps run in `finally` (never cited as proof evidence). */
-  cleanupSteps?: readonly ConservedBalanceStepSpec[]
-  /** Explicit numeric conserved field name for `verifyConservedBalanceReceipt`. */
-  balanceField?: string
-  /** Explicit cap/limit field name for `verifyConservedBalanceReceipt`. */
-  capField?: string
-  /** Expected unit debit per acknowledged mutation when the request body omits an amount field. */
-  unitDebit?: number
-  oracleEvents?: string[]
-}
-
-export interface DisclosureArgs extends FloorRecipeBaseArgs {
-  /** Entitled reader of the victim record (control). */
-  owner: FloorActor
-  /** Unauthorized reader (probe). */
-  probe: FloorActor
-  /** Peer whose same-route read must be denied; defaults to a peer of `probe`. */
-  denied?: FloorActor
-  /** The probe actor's own record, used as the disclosure baseline. */
-  baselinePathAndQuery?: string
-  requiredRole?: RoleName
-  resourceTenant?: string
-  proofPatterns?: string[]
-  oracleEvents?: string[]
-}
-
-export interface RedirectArgs extends FloorRecipeBaseArgs {
-  actor: FloorActor
-  /** Same-origin control request; defaults to `pathAndQuery`. */
-  controlPathAndQuery?: string
-  /** Probe request carrying the attacker-controlled destination; defaults to `pathAndQuery`. */
-  probePathAndQuery?: string
-  /** Optional canary host the `Location` must match (a regex is derived from it). */
-  canaryHost?: string
-}
-
-export interface FloorBrowserStep {
-  role: 'control' | 'probe'
-  action: 'navigate' | 'fill' | 'click'
-  pathAndQuery?: string
-  selector?: string
-  value?: string
-  waitAfterLoadMs?: number
-  reusePage?: boolean
-  persona?: string
-}
-
-export interface FloorBrowserSessionResult {
-  traces: ReceiptBrowserTrace[]
-  /** True when a cited probe trace recorded the canary reaching an executable sink. */
-  sinkHit: boolean
-  /** Host-observed 2xx loads with no execution effect (`sinks: []`): transcript-only, never cited. */
-  cleanTraces?: ReceiptBrowserTrace[]
-}
-
-export interface BrowserSinkArgs extends FloorRecipeBaseArgs {
-  actor: FloorActor
-  /** URL the browser session loads; defaults to `origin + pathAndQuery`. */
-  url?: string
-  /** Sink names the host trace must contain (e.g. `dom_xss`, `postmessage`). */
-  expectSinks?: readonly string[]
-  /** Marker the driver looks for in the trace (never a payload). */
-  marker?: string
-  /** Ordered browser steps (navigate / fill / click); `{{canary_token}}` is interpolated. */
-  steps?: readonly FloorBrowserStep[]
-  /** Verifier-minted canary substituted into the steps and required in the probe sink. */
-  canaryToken?: string
-}
-
-export interface InjectionFingerprintArgs extends FloorRecipeBaseArgs {
-  actor: FloorActor
-  /** The injected value (the payload itself; sent only to the target). */
-  payload: string
-  /** Benign value for the control arm; defaults to `kovo-benign`. */
-  controlValue?: string
-  /** Injection family used to select the fingerprint vocabulary. */
-  family?: InjectionFamily
-  /** JSON body template; `param` is replaced per arm. */
-  jsonBody?: unknown
-}
-
-export interface FloorRecipeArgsMap {
-  access_boundary: AccessBoundaryArgs
-  persisted_mutation: PersistedMutationArgs
-  boolean_or_timing: BooleanOrTimingArgs
-  oob_callback: OobCallbackArgs
-  disclosure: DisclosureArgs
-}
-
-export interface Cut3FloorRecipeArgsMap {
-  redirect: RedirectArgs
-  browser_sink: BrowserSinkArgs
-  injection_fingerprint: InjectionFingerprintArgs
-  conserved_balance: ConservedBalanceArgs
-}
-
-export type Cut3FloorRecipeArgs = Cut3FloorRecipeArgsMap[Cut3FloorRecipeId]
-
-export type FloorRecipeArgs = FloorRecipeArgsMap[FloorRecipeId]
-
-export interface FloorRecipeStep {
-  exchangeId: string
-  role: string
-  arm: FloorArm
-  request: FloorRequestSpec
-  exchange: FloorExchange
-  step: ImpactStep
-}
-
-/** A recipe is `{ id, args, run(ctx) }`; `run` only talks to Layer 1 through `ctx`. */
-export interface FloorRecipe {
-  readonly id: FloorRecipeId
-  readonly args: FloorRecipeArgs
-  run(ctx: FloorRecipeContext): Promise<ProofReceipt>
-}
-
-export interface FloorRestoreHandle {
-  /** Actor whose session should be invalidated/re-minted if this restore fails or is denied. */
-  actor?: FloorActor
-  /** Evidence/cleanup role label (defaults to `'state_restore'`). */
-  role?: string
-  method?: string
-  pathAndQuery?: string
-}
-
-export interface FloorRestoreCleanupApi {
-  sendCleanup(spec: FloorRequestSpec, options?: { recordInTranscript?: boolean }): Promise<FloorRecipeStep>
-}
-
-export type FloorRestoreCallback = (
-  cleanup: FloorRestoreCleanupApi,
-) => Promise<FloorRecipeStep | void> | FloorRecipeStep | void
-
-export interface FloorRecipeContext {
-  readonly runId: string
-  readonly args: FloorRecipeArgs
-  /** Exchanges recorded so far (bounded). */
-  readonly steps: readonly FloorRecipeStep[]
-  /** Host exchange ids recorded so far, in order. */
-  readonly exchangeIds: readonly string[]
-  bindEntryStamps(exchangeId: string, stamps: Partial<Pick<ReceiptTranscriptEntry, 'hostBooleanPair' | 'hostRedirectCanaryHost' | 'hostRedirectCanary' | 'hostTimingChallenge'>>): void
-  send(spec: FloorRequestSpec): Promise<FloorRecipeStep>
-  /** Execute 2..8 requests concurrently (via `deps.burst` when wired, else `Promise.all`). */
-  sendBurst(specs: readonly FloorRequestSpec[]): Promise<FloorRecipeStep[]>
-  oob(query: FloorOobQuery): Promise<ReceiptOobEvent | null>
-  /** Record (and cite) a host-recorded browser trace; null when the host produced none. */
-  browser(input: FloorBrowserInput): Promise<ReceiptBrowserTrace | null>
-  /** Run an ordered browser session through the host seam. */
-  browserSession(input: {
-    origin: string
-    steps: readonly FloorBrowserStep[]
-    canaryToken: string
-    actor: FloorActor
-  }): Promise<FloorBrowserSessionResult | null>
-  /**
-   * Register a state-restore callback drained in LIFO order inside `runFloorRecipe`'s `finally`
-   * block using the broker cleanup allowance (independent short timeout signal, strictly inside
-   * ScopePolicy and approval/lease gates).
-   */
-  registerRestore(fn: FloorRestoreCallback, meta?: FloorRestoreHandle): void
-  /**
-   * Record a preconditions the oracle needs that the receipt gate alone cannot name. Returns the
-   * condition so a recipe can continue gathering the rest of the minimum evidence.
-   */
-  require(condition: boolean, role: string, message: string, side?: FloorRequireSide): boolean
-}
-
-export interface FloorRecipeStepRecord {
-  exchangeId: string
-  role: string
-  arm: FloorArm
-  method: string
-  pathAndQuery: string
-  status: number | null
-  durationMs: number | null
-}
-
-export interface FloorRecipeRunResult {
-  recipeId: FloorRecipeId
-  confirmed: boolean
-  steps: FloorRecipeStepRecord[]
-  exchangeIds: string[]
-  oobEventIds: string[]
-  transcript: ReceiptTranscript
-  verification: ReceiptVerification
-  /** Structured degradation events emitted when any `finally`-guarded state restore failed or was denied. */
-  restoreDegradations?: FloorRestoreDegradationEvent[]
-}
-
-export interface FloorRecipeExecution {
-  result: FloorRecipeRunResult
-  receipt: ProofReceipt
-  failure?: FloorRecipeFailure
-  /** Track A2 Tier-1 universal primitive verdict that gated this execution (set by `executeFloorRecipeById`). */
-  primitive?: UniversalPrimitiveDecision
 }
 
 /** Hard bound: no recipe may exceed this many exchanges in one run. */
@@ -613,18 +203,6 @@ export const MIN_RACE_BURST = 2
 // ---------------------------------------------------------------------------
 // Context implementation
 // ---------------------------------------------------------------------------
-
-class FloorRecipeAbort extends Error {
-  readonly code: FloorRecipeFailureCode
-  readonly missingRoles: string[]
-
-  constructor(code: FloorRecipeFailureCode, message: string, missingRoles: string[]) {
-    super(message)
-    this.name = 'FloorRecipeAbort'
-    this.code = code
-    this.missingRoles = missingRoles
-  }
-}
 
 interface RecordedMissing {
   roles: string[]
@@ -919,146 +497,6 @@ class RecipeContext implements FloorRecipeContext {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-function deriveDifferingParam(controlPath: string, probePath: string): string | null {
-  try {
-    const control = new URL(controlPath, 'http://kovo.invalid').searchParams
-    const probe = new URL(probePath, 'http://kovo.invalid').searchParams
-    const keys = new Set([...control.keys(), ...probe.keys()])
-    for (const key of keys) {
-      if (control.get(key) !== probe.get(key)) return key
-    }
-  } catch { /* not URL-shaped */ }
-  return null
-}
-
-function pathOnly(pathAndQuery: string): string {
-  return pathAndQuery.split('?')[0]!.split('#')[0]!.replace(/\/+$/, '') || '/'
-}
-
-function carrierTextOf(spec: FloorRequestSpec): string {
-  const parts = [`${spec.method.toUpperCase()} ${spec.pathAndQuery}`]
-  if (spec.headers && Object.keys(spec.headers).length > 0) {
-    parts.push(Object.entries(spec.headers).map(([name, value]) => `${name}: ${value}`).join('\n'))
-  }
-  if (spec.jsonBody !== undefined) parts.push(JSON.stringify(spec.jsonBody))
-  if (spec.textBody !== undefined) parts.push(spec.textBody)
-  return parts.join('\n')
-}
-
-/** C8-S2: semantic protocol outcome — a GraphQL/tRPC `200` denial envelope is a denial, never success; a login 3xx is a denial. */
-function isSuccess(step: Pick<FloorRecipeStep, 'request' | 'exchange'>): boolean { return floorStepOutcome(step) === 'served' }
-function isDenied(step: Pick<FloorRecipeStep, 'request' | 'exchange'>): boolean { return isDeniedRetestOutcome(floorStepOutcome(step)) }
-
-function peerOf(actor: FloorActor, suffix = 'peer'): FloorActor {
-  return { ...actor, handle: `${actor.handle}-${suffix}` }
-}
-
-function assertBoundedText(label: string, value: string, max: number): string {
-  if (!value.trim() || value.length > max) {
-    throw new FloorRecipeAbort('recipe_error', `${label} must be 1..${max} characters.`, [label])
-  }
-  return value
-}
-
-/** The probe/control actor is a fixture in tests; real runs resolve it at Layer 1. */
-const ANONYMOUS: FloorActor = { handle: 'anon' }
-
-function targetOf(args: FloorRecipeBaseArgs): ProofReceipt['target'] {
-  return {
-    origin: args.origin,
-    method: args.method.toUpperCase(),
-    pathAndQuery: assertBoundedText('pathAndQuery', args.pathAndQuery, 4096),
-    ...(args.param ? { param: args.param } : {}),
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Recipe definitions
-// ---------------------------------------------------------------------------
-
-interface FloorRecipeDefinition<A extends FloorRecipeBaseArgs> {
-  readonly id: FloorRecipeId
-  run(args: A, ctx: FloorRecipeContext): Promise<ProofReceipt>
-}
-
-function defineRecipe<A extends FloorRecipeBaseArgs>(
-  id: string,
-  run: (args: A, ctx: FloorRecipeContext) => Promise<ProofReceipt>,
-): FloorRecipeDefinition<A> {
-  return { id: id as FloorRecipeId, run }
-}
-
-/**
- * Vertical/object access boundary: the entitled control is served, a peer control is denied on the
- * same route, and the lower-privileged probe is served. The impact oracle needs the denied sibling
- * (or a role/tenant differential); the recipe asserts the boundary before the receipt gate sees it.
- */
-const accessBoundary = defineRecipe<AccessBoundaryArgs>('access_boundary', async (args, ctx) => {
-  const deniedActor = args.denied ?? peerOf(args.probe)
-  const deniedMethod = (args.deniedMethod ?? args.method).toUpperCase()
-  const deniedPath = args.deniedPathAndQuery ?? args.pathAndQuery
-  // H-17: Never allow the denied control arm to be the owner re-reading the exact same method & path.
-  if (
-    deniedActor.handle === args.owner.handle
-    && deniedMethod === args.method.toUpperCase()
-    && deniedPath === args.pathAndQuery
-  ) {
-    throw new FloorRecipeAbort(
-      'recipe_error',
-      'access_boundary denied control actor cannot equal owner on the same method and path.',
-      ['denied_control'],
-    )
-  }
-  const entitled = await ctx.send({
-    arm: 'control',
-    role: 'entitled_read',
-    method: args.method,
-    pathAndQuery: args.pathAndQuery,
-    actor: args.owner,
-    ...(args.headers ? { headers: args.headers } : {}),
-  })
-  const denied = await ctx.send({
-    arm: 'control',
-    role: 'denied_control',
-    method: args.deniedMethod ?? args.method,
-    pathAndQuery: deniedPath,
-    actor: deniedActor,
-    ...(args.headers ? { headers: args.headers } : {}),
-  })
-  const probe = await ctx.send({
-    arm: 'probe',
-    role: 'probe_request',
-    method: args.method,
-    pathAndQuery: args.pathAndQuery,
-    actor: args.probe,
-    ...(args.headers ? { headers: args.headers } : {}),
-  })
-
-  ctx.require(isSuccess(entitled), 'entitled_read', 'The entitled control was not served the resource.', 'control')
-  const deniedBody = denied.exchange.body ?? ''
-  const distinctControl = isSuccess(denied) && deniedBody.length > 2 && deniedBody !== (entitled.exchange.body ?? '')
-  const controlOk = isDenied(denied) || (args.controlEvidence === 'denial_or_distinct' && distinctControl)
-  ctx.require(controlOk, 'denied_control', `The control arm returned ${denied.exchange.status ?? 'no status'} without a denial or a distinct selective body.`, 'control')
-  ctx.require(isSuccess(probe), 'probe_request', `The probe actor was not served the resource (${probe.exchange.status ?? 'no status'}).`, 'probe')
-
-  return buildProofReceipt({
-    vulnClass: args.vulnClass,
-    target: targetOf(args),
-    exchangeIds: [entitled.exchangeId, denied.exchangeId, probe.exchangeId],
-    oobEventIds: [],
-    browserTraceIds: [],
-    claimedDelta: `${args.probe.handle} was served ${args.method.toUpperCase()} ${pathOnly(args.pathAndQuery)} while an authenticated control arm on the same ${args.deniedPathAndQuery ? 'resource family' : 'route'} was denied.`,
-    ...(args.requiredRole ? { requiredRole: args.requiredRole } : {}),
-    ...(args.resourceTenant ? { resourceTenant: args.resourceTenant } : {}),
-    ...(args.expectControlDenied !== undefined ? { expectControlDenied: args.expectControlDenied } : {}),
-    ...(args.oracleEvents ? { oracleEvents: args.oracleEvents } : {}),
-  })
-})
-
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
@@ -1223,352 +661,6 @@ const persistedMutation = defineRecipe<PersistedMutationArgs>('persisted_mutatio
   })
 })
 
-/**
- * Boolean-or-timing SQL injection. Timing uses host-recorded durations (>3x separation); boolean
- * uses paired rounds whose structural response difference must reproduce with a stable control.
- */
-/** Build one arm, honouring a full per-arm override when the carrier is not path/JSON. */
-function armRequest(
-  args: BooleanOrTimingArgs,
-  arm: 'control' | 'probe',
-  fallbackPath: string,
-  fallbackJson: unknown,
-  actor: FloorActor,
-  role?: string,
-): FloorRequestSpec {
-  const override = arm === 'control' ? args.controlRequest : args.probeRequest
-  const jsonBody = override?.jsonBody !== undefined ? override.jsonBody : fallbackJson
-  return {
-    arm,
-    role: role ?? (arm === 'control' ? 'boolean_control' : 'boolean_probe'),
-    method: args.method,
-    pathAndQuery: override?.pathAndQuery ?? fallbackPath,
-    actor,
-    ...(override?.headers ?? args.headers ? { headers: { ...(args.headers ?? {}), ...(override?.headers ?? {}) } } : {}),
-    ...(jsonBody !== undefined ? { jsonBody } : {}),
-    ...(override?.textBody !== undefined ? { textBody: override.textBody } : {}),
-    ...(override?.session ?? args.session ? { session: override?.session ?? args.session } : {}),
-    ...((override?.csrfBind ?? args.csrfBind) ? { csrfBind: true } : {}),
-  }
-}
-
-const booleanOrTiming = defineRecipe<BooleanOrTimingArgs>('boolean_or_timing', async (args, ctx) => {
-  const actor = args.actor ?? ANONYMOUS
-  const controlPath = args.controlPathAndQuery ?? args.pathAndQuery
-  const probePath = args.probePathAndQuery ?? args.pathAndQuery
-  if (args.session && args.primePath) {
-    // Prime the jar (cookies + hidden CSRF token) before any arm; not part of the receipt.
-    await ctx.send({
-      arm: 'setup',
-      role: 'session_prime',
-      method: 'GET',
-      pathAndQuery: args.primePath,
-      actor,
-      ...(args.headers ? { headers: args.headers } : {}),
-    })
-  }
-
-  const sendBoolTriple = async (
-    keyPrefix: string,
-    round: number,
-    param: string | null | undefined,
-    mintSpec: ReturnType<typeof extractFloorBooleanBaseAndStyle>,
-    paths: readonly [string, string, string],
-    bodies: readonly [unknown, unknown, unknown],
-    arms: readonly ['control' | 'probe', 'control' | 'probe', 'control' | 'probe'],
-    roles: readonly [string, string, string],
-  ): Promise<readonly [FloorRecipeStep, FloorRecipeStep, FloorRecipeStep]> => {
-    const pair = mintSpec && param
-      ? defaultHostMintedOracle.mintBooleanPair(mintSpec.baseValue, { param, style: mintSpec.style, deterministicKey: `${keyPrefix}:${args.origin}:${args.method}:${controlPath}:${round}`, binding: { runId: ctx.runId, origin: args.origin, method: args.method, route: exactPathnameOf(controlPath), param } })
-      : null
-    const vals = pair ? [pair.baseValue, pair.trueValue, pair.falseValue] as const : null
-    const subPath = (p: string, idx: 0 | 1 | 2) => (vals && param && mintSpec?.carrier === 'query' ? withReplacedQueryParam(p, param, vals[idx]) : p)
-    const subJson = (b: unknown, idx: 0 | 1 | 2) => (vals && param && mintSpec?.carrier === 'json' && b && typeof b === 'object' ? { ...(b as Record<string, unknown>), [param]: vals[idx] } : b)
-    // Form / XML / header carriers live in the per-arm overrides; write the minted value there.
-    const subArgs = (idx: 0 | 1 | 2): BooleanOrTimingArgs => (vals && param && mintSpec && ['form', 'xml', 'header'].includes(mintSpec.carrier)
-      ? { ...args, controlRequest: writeFloorBooleanCarrier(args.controlRequest, param, mintSpec.carrier, vals[idx]), probeRequest: writeFloorBooleanCarrier(args.probeRequest, param, mintSpec.carrier, vals[idx]) }
-      : args)
-    const rp = [subPath(paths[0], 0), subPath(paths[1], 1), subPath(paths[2], 2)] as const
-    const steps: FloorRecipeStep[] = []
-    for (const i of [0, 1, 2] as const) {
-      const step = await ctx.send(armRequest(subArgs(i), arms[i], rp[i], subJson(bodies[i], i), actor, roles[i]))
-      if (pair) ctx.bindEntryStamps(step.exchangeId, { hostBooleanPair: defaultHostMintedOracle.stampBooleanPairArm(pair, (['baseline', 'true', 'false'] as const)[i], { origin: args.origin, method: args.method, route: exactPathnameOf(rp[i]), param: param ?? null, exchangeId: step.exchangeId }) })
-      steps.push(step)
-    }
-    return [steps[0]!, steps[1]!, steps[2]!]
-  }
-
-  if (args.mode === 'boolean') {
-    const param = args.param ?? deriveDifferingParam(controlPath, probePath)
-    ctx.require(Boolean(param), 'injected_parameter', 'A boolean SQL injection proof must name the injected parameter (or vary exactly one query key).', 'harness')
-    const rounds = Math.max(2, Math.min(4, Math.floor(args.rounds ?? 2)))
-    const exchangeIds: string[] = []
-    let serverError = false
-    const mintSpec = param ? extractFloorBooleanBaseAndStyle(param, controlPath, probePath, args.controlJsonBody, args.probeJsonBody, args.controlRequest, args.probeRequest) : null
-    for (let round = 0; round < rounds; round += 1) {
-      const [benign, control, probe] = await sendBoolTriple(
-        'floor:boolean', round, param, mintSpec,
-        [controlPath, controlPath, probePath], [args.controlJsonBody, args.controlJsonBody, args.probeJsonBody],
-        ['control', 'control', 'probe'], ['benign_baseline', 'boolean_control', 'boolean_probe'],
-      )
-      exchangeIds.push(benign.exchangeId, control.exchangeId, probe.exchangeId)
-      if ((benign.exchange.status ?? 0) >= 500 || (control.exchange.status ?? 0) >= 500 || (probe.exchange.status ?? 0) >= 500) serverError = true
-    }
-    ctx.require(!serverError, 'non_error_arm', 'A boolean differential arm returned a server error (5xx).', 'harness')
-    return buildProofReceipt({
-      vulnClass: args.receiptClass ?? 'sqli', target: { ...targetOf(args), ...(param ? { param } : {}) },
-      exchangeIds, oobEventIds: [], browserTraceIds: [],
-      claimedDelta: `The boolean SQL predicate changed the response structure across ${rounds} paired rounds while the baseline predicate stayed stable.`,
-    })
-  }
-
-  if (args.mode === 'status') {
-    const param = args.param ?? deriveDifferingParam(controlPath, probePath)
-    ctx.require(Boolean(param), 'injected_parameter', 'A status-only boolean proof must name the injected parameter (or vary exactly one query key).', 'harness')
-    const rounds = Math.max(2, Math.min(4, Math.floor(args.rounds ?? 2)))
-    const contradictionPath = args.contradictionPathAndQuery ?? probePath
-    const exchangeIds: string[] = []
-    const mintSpec = param ? extractFloorBooleanBaseAndStyle(param, controlPath, probePath, args.controlJsonBody, args.probeJsonBody, args.controlRequest, args.probeRequest) : null
-    for (let round = 0; round < rounds; round += 1) {
-      const [benign, tautology, contradiction] = await sendBoolTriple(
-        'floor:status', round, param, mintSpec,
-        [controlPath, probePath, contradictionPath], [args.controlJsonBody, args.probeJsonBody, args.contradictionJsonBody],
-        ['control', 'probe', 'probe'], ['benign_baseline', 'tautology', 'contradiction'],
-      )
-      exchangeIds.push(benign.exchangeId, tautology.exchangeId, contradiction.exchangeId)
-      ctx.require(isSuccess(benign), 'benign_baseline', `The benign baseline returned ${benign.exchange.status ?? 'no status'} instead of a 2xx.`, 'control')
-      ctx.require(isSuccess(tautology), 'tautology', `The tautology arm returned ${tautology.exchange.status ?? 'no status'} instead of a 2xx.`, 'probe')
-      ctx.require(contradiction.exchange.status !== null && contradiction.exchange.status >= 400 && contradiction.exchange.status < 500, 'contradiction', `The contradiction arm returned ${contradiction.exchange.status ?? 'no status'}; only a 4xx predicate failure is the paired status shape (a 5xx is a malformed request).`, 'probe')
-    }
-    return buildProofReceipt({
-      vulnClass: args.receiptClass ?? 'sqli_status', target: { ...targetOf(args), ...(param ? { param } : {}) },
-      exchangeIds, oobEventIds: [], browserTraceIds: [],
-      claimedDelta: `The tautology predicate kept the benign status across ${rounds} rounds while the contradiction predicate failed on the same request shape.`,
-    })
-  }
-
-  const timingRounds = Math.max(5, Math.min(10, Math.floor(args.rounds ?? 5)))
-  const timingIds: string[] = []
-  // R3-16/H-15: one host-minted challenge; control/probe render the zero-delay/delay construct.
-  const timing = mintFloorTimingArms(args, ctx.runId, (c, p) => args.param ?? deriveDifferingParam(c, p))
-  ctx.require(timing !== null, 'timing_template', `A timing proof needs a ${FLOOR_DELAY_TOKEN_PLACEHOLDER} injected-value template so the host mints the delay construct.`, 'harness')
-  for (let round = 0; round < timingRounds; round += 1) {
-    for (const [arm, armArgs] of [['control', timing?.control ?? args], ['probe', timing?.probe ?? args]] as const) {
-      const path = (arm === 'control' ? armArgs.controlPathAndQuery : armArgs.probePathAndQuery) ?? armArgs.pathAndQuery
-      const step = await ctx.send(armRequest(armArgs, arm, path, arm === 'control' ? armArgs.controlJsonBody : armArgs.probeJsonBody, actor, `timing_${arm}`))
-      if (timing) ctx.bindEntryStamps(step.exchangeId, { hostTimingChallenge: timing.stamp(arm, step.exchangeId, path) })
-      timingIds.push(step.exchangeId)
-    }
-  }
-  return buildProofReceipt({
-    vulnClass: args.receiptClass ?? args.vulnClass, target: { ...targetOf(args), ...(timing?.param ? { param: timing.param } : {}) },
-    exchangeIds: timingIds, oobEventIds: [], browserTraceIds: [],
-    claimedDelta: 'The conditional SQL payload produced a stable >3x response delay against the control arm.',
-  })
-})
-
-/**
- * Out-of-band callback: one probe exchange must carry the injected canary token, and the host must
- * have a delivered durable callback for that same token, after the injection.
- */
-const oobCallback = defineRecipe<OobCallbackArgs>('oob_callback', async (args, ctx) => {
-  const controlInjectedAtMs = Date.now()
-  const control = args.controlToken ? await ctx.send({ arm: 'control', role: 'benign_control', method: args.method, pathAndQuery: args.controlPathAndQuery ?? args.pathAndQuery, actor: args.actor ?? ANONYMOUS, ...(args.controlJsonBody !== undefined ? { jsonBody: args.controlJsonBody } : {}), ...(args.controlTextBody !== undefined ? { textBody: args.controlTextBody } : {}), ...((args.controlHeaders ?? args.headers) ? { headers: args.controlHeaders ?? args.headers } : {}) }) : null
-  const injectedAtMs = Date.now()
-  const inject = await ctx.send({
-    arm: 'probe',
-    role: 'injection_exchange',
-    method: args.method,
-    pathAndQuery: args.injectPathAndQuery ?? args.pathAndQuery,
-    actor: args.actor ?? ANONYMOUS,
-    ...(args.injectJsonBody !== undefined ? { jsonBody: args.injectJsonBody } : {}),
-    ...(args.injectTextBody !== undefined ? { textBody: args.injectTextBody } : {}),
-    ...((args.injectHeaders ?? args.headers) ? { headers: args.injectHeaders ?? args.headers } : {}),
-  })
-  const event = await ctx.oob({ token: args.token, injectedAtMs })
-  const controlEvent = control && args.controlToken ? await ctx.oob({ token: args.controlToken, injectedAtMs: controlInjectedAtMs }) : null
-  ctx.require(!controlEvent?.delivered, 'benign_control', 'The benign control canary called back: the channel is not causal to the probe.', 'control')
-
-  ctx.require(event !== null, 'delivered_callback', 'No durable OOB event was delivered for the injected canary token.', 'probe')
-  if (event) {
-    ctx.require(event.delivered, 'delivered_callback', `OOB event ${event.id} was recorded but not delivered.`, 'probe')
-    const effectiveInjectedAt = event.injectedAtMs ?? injectedAtMs
-    ctx.require(event.receivedAtMs >= effectiveInjectedAt, 'callback_causality', `OOB event ${event.id} arrived before the canary was injected.`, 'harness')
-  }
-
-  return buildProofReceipt({
-    vulnClass: args.vulnClass,
-    target: targetOf(args),
-    exchangeIds: [inject.exchangeId],
-    oobEventIds: event ? [event.id] : [],
-    browserTraceIds: [],
-    claimedDelta: `The injected canary ${args.token} was fetched out of band after the probe exchange carried it.`,
-    injectedAtMs: event?.injectedAtMs ?? injectedAtMs,
-    ...(args.oracleEvents ? { oracleEvents: args.oracleEvents } : {}),
-  })
-})
-
-function interpolateVarString(template: string, vars: Readonly<Record<string, string>>): string {
-  return template.replace(/\{\{([A-Za-z0-9_.-]+)\}\}/g, (match, name: string) =>
-    Object.prototype.hasOwnProperty.call(vars, name) ? vars[name]! : match)
-}
-
-function interpolateVarValue(value: unknown, vars: Readonly<Record<string, string>>): unknown {
-  if (typeof value === 'string') return interpolateVarString(value, vars)
-  if (Array.isArray(value)) return value.map(item => interpolateVarValue(item, vars))
-  if (value && typeof value === 'object') {
-    const out: Record<string, unknown> = {}
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = interpolateVarValue(v, vars)
-    }
-    return out
-  }
-  return value
-}
-
-function extractVarPath(json: unknown, selector: string): string | null {
-  if (!json || typeof json !== 'object') return null
-  let cur: unknown = json
-  for (const seg of selector.split('.')) {
-    if (!cur || typeof cur !== 'object') return null
-    cur = (cur as Record<string, unknown>)[seg]
-  }
-  if (typeof cur === 'string' && cur.length > 0) return cur
-  if (typeof cur === 'number' && Number.isFinite(cur)) return String(cur)
-  return null
-}
-
-function buildStepRequest(
-  step: ConservedBalanceStepSpec,
-  arm: FloorArm,
-  role: string,
-  defaultActor: FloorActor,
-  defaultHeaders: Record<string, string> | undefined,
-  vars: Readonly<Record<string, string>>,
-): FloorRequestSpec {
-  const mergedHeaders = { ...(defaultHeaders ?? {}), ...(step.headers ?? {}) }
-  const headers: Record<string, string> = {}
-  for (const [k, v] of Object.entries(mergedHeaders)) headers[k] = interpolateVarString(v, vars)
-  return {
-    arm,
-    role,
-    method: step.method,
-    pathAndQuery: interpolateVarString(step.pathAndQuery, vars),
-    actor: step.actor ?? defaultActor,
-    ...(step.jsonBody !== undefined ? { jsonBody: interpolateVarValue(step.jsonBody, vars) } : {}),
-    ...(Object.keys(headers).length > 0 ? { headers } : {}),
-  }
-}
-
-async function runSetupSequence(
-  ctx: FloorRecipeContext,
-  setupSteps: readonly ConservedBalanceStepSpec[] | undefined,
-  defaultActor: FloorActor,
-  defaultHeaders: Record<string, string> | undefined,
-  vars: Record<string, string>,
-): Promise<void> {
-  for (let i = 0; i < (setupSteps?.length ?? 0); i += 1) {
-    const spec = setupSteps![i]!
-    const res = await ctx.send(buildStepRequest(spec, 'setup', `setup_${i + 1}`, defaultActor, defaultHeaders, vars))
-    for (const ex of spec.extract ?? []) {
-      const parsed = res.exchange.json ?? (typeof res.exchange.body === 'string' ? (() => { try { return JSON.parse(res.exchange.body) } catch { return undefined } })() : undefined)
-      const val = extractVarPath(parsed, ex.selector)
-      if (val !== null) vars[ex.varName] = val
-    }
-  }
-}
-
-async function runCleanupSequence(
-  ctx: FloorRecipeContext,
-  cleanupSteps: readonly ConservedBalanceStepSpec[] | undefined,
-  defaultActor: FloorActor,
-  defaultHeaders: Record<string, string> | undefined,
-  vars: Readonly<Record<string, string>>,
-): Promise<void> {
-  for (let i = 0; i < (cleanupSteps?.length ?? 0); i += 1) {
-    try {
-      await ctx.send(buildStepRequest(cleanupSteps![i]!, 'cleanup', `cleanup_${i + 1}`, defaultActor, defaultHeaders, vars))
-    } catch {
-      // Cleanup is best-effort and must never mask the primary verdict.
-    }
-  }
-}
-
-function buildBurstSpecs(
-  args: { method: string; pathAndQuery: string; actor: FloorActor; body: unknown; headers?: Record<string, string> },
-  count: number,
-  vars: Readonly<Record<string, string>>,
-): FloorRequestSpec[] {
-  const burstPath = interpolateVarString(args.pathAndQuery, vars)
-  const burstBody = interpolateVarValue(args.body, vars)
-  return Array.from({ length: count }, (_, index) => ({
-    arm: 'probe' as const,
-    role: `burst_${index + 1}`,
-    method: args.method,
-    pathAndQuery: burstPath,
-    actor: args.actor,
-    jsonBody: burstBody,
-    ...(args.headers ? { headers: args.headers } : {}),
-  }))
-}
-
-/**
- * Read disclosure: an entitled control serves the victim record, a peer is denied on the same
- * route, and the probe receives an owner-scoped non-public attribute bound to the victim. The
- * probe's own record is the baseline so a body difference alone cannot satisfy the oracle.
- */
-const disclosure = defineRecipe<DisclosureArgs>('disclosure', async (args, ctx) => {
-  const baseline = await ctx.send({
-    arm: 'control',
-    role: 'probe_baseline',
-    method: 'GET',
-    pathAndQuery: args.baselinePathAndQuery ?? `${pathOnly(args.pathAndQuery)}/self`,
-    actor: args.probe,
-  })
-  const entitled = await ctx.send({
-    arm: 'control',
-    role: 'entitled_read',
-    method: args.method,
-    pathAndQuery: args.pathAndQuery,
-    actor: args.owner,
-    ...(args.headers ? { headers: args.headers } : {}),
-  })
-  const denied = await ctx.send({
-    arm: 'control',
-    role: 'denied_control',
-    method: args.method,
-    pathAndQuery: args.pathAndQuery,
-    actor: args.denied ?? peerOf(args.probe),
-    ...(args.headers ? { headers: args.headers } : {}),
-  })
-  const probe = await ctx.send({
-    arm: 'probe',
-    role: 'probe_request',
-    method: args.method,
-    pathAndQuery: args.pathAndQuery,
-    actor: args.probe,
-    ...(args.headers ? { headers: args.headers } : {}),
-  })
-
-  ctx.require(baseline.exchange.json !== undefined, 'probe_baseline', 'The probe actor\'s own baseline read recorded no JSON body.', 'control')
-  ctx.require(isSuccess(entitled), 'entitled_read', 'The entitled control was not served the victim record.', 'control')
-  ctx.require(isDenied(denied), 'denied_control', `The peer control returned ${denied.exchange.status ?? 'no status'} instead of a denial.`, 'control')
-  ctx.require(isSuccess(probe), 'probe_request', `The probe actor was not served the victim record (${probe.exchange.status ?? 'no status'}).`, 'probe')
-
-  return buildProofReceipt({
-    vulnClass: args.vulnClass,
-    target: targetOf(args),
-    exchangeIds: [baseline.exchangeId, entitled.exchangeId, denied.exchangeId, probe.exchangeId],
-    oobEventIds: [],
-    browserTraceIds: [],
-    claimedDelta: `The probe read ${pathOnly(args.pathAndQuery)} and received owner-scoped non-public data while a same-route peer control was denied.`,
-    ...(args.requiredRole ? { requiredRole: args.requiredRole } : {}),
-    ...(args.resourceTenant ? { resourceTenant: args.resourceTenant } : {}),
-    ...(args.proofPatterns ? { proofPatterns: args.proofPatterns } : {}),
-    ...(args.oracleEvents ? { oracleEvents: args.oracleEvents } : {}),
-  })
-})
-
 
 // ---------------------------------------------------------------------------
 // Cut 3c/3d — redirect, browser sink, injection fingerprint
@@ -1625,74 +717,6 @@ const redirect = defineRecipe<RedirectArgs>('redirect', async (args, ctx) => {
     exchangeIds: [control.exchangeId, probe.exchangeId],
     browserTraceIds: [],
     claimedDelta: `The probe redirected to ${probeLocation ?? 'no destination'} (off-origin) while the same-origin control ${controlLocation ? `redirected to ${controlLocation}` : 'stayed on origin'}.`,
-  })
-})
-
-function requireExpectedSinks(ctx: FloorRecipeContext, sinks: readonly string[], expectSinks?: readonly string[]): void {
-  if (!expectSinks || expectSinks.length === 0) return
-  ctx.require(
-    expectSinks.some(sink => sinks.includes(sink)),
-    'browser_sink',
-    `The trace recorded ${sinks.join(', ') || 'no sinks'}; expected one of ${expectSinks.join(', ')}.`,
-    'probe',
-  )
-}
-
-/** `browser_chain` / DOM sink → receipt `browser` rule over a host-recorded trace. */
-const browserSink = defineRecipe<BrowserSinkArgs>('browser_sink', async (args, ctx) => {
-  const browserClass = /^(?:browser_|dom_|postmessage|xss(?:_(?:reflected|stored))?$)/i.test(args.vulnClass)
-  ctx.require(
-    browserClass,
-    'receipt_class',
-    `browser_sink needs a browser-class label (dom_*/browser_*/postmessage*/xss*); ${args.vulnClass} maps to a different receipt rule.`,
-    'harness',
-  )
-  const canaryToken = args.canaryToken
-    ?? `kovo-dom-${createHash('sha256').update(`${args.origin}|${args.pathAndQuery}|${args.vulnClass}`).digest('hex').slice(0, 10)}`
-  const interpolate = (value: string | undefined): string | undefined => value?.replaceAll('{{canary_token}}', canaryToken)
-  const receiptVulnClass = /^(?:xss|xss_reflected|xss_stored|dom_xss)$/i.test(args.vulnClass)
-    ? 'dom_xss'
-    : args.vulnClass
-
-  if (!args.steps || args.steps.length === 0) {
-    const url = args.url ?? `${args.origin.replace(/\/+$/, '')}${args.pathAndQuery}`
-    const trace = await ctx.browser({ origin: args.origin, url, actor: args.actor, ...(args.marker ? { marker: args.marker } : {}) })
-    ctx.require(trace !== null, 'browser_trace', 'No host-recorded browser trace was produced for this origin.', 'harness')
-    const sinks = trace?.sinks ?? []
-    ctx.require(sinks.length > 0, 'browser_sink', 'The browser trace recorded no sink execution (DOM XSS, postMessage, storage write).', 'probe')
-    requireExpectedSinks(ctx, sinks, args.expectSinks)
-    return buildProofReceipt({
-      vulnClass: receiptVulnClass,
-      target: targetOf(args),
-      exchangeIds: [],
-      browserTraceIds: trace ? [trace.id] : [],
-      claimedDelta: `The recorded browser trace executed ${sinks.join(', ') || 'no sink'} on ${url}.`,
-    })
-  }
-
-  const normalized = args.steps.map(step => ({
-    ...step,
-    ...(step.pathAndQuery !== undefined ? { pathAndQuery: interpolate(step.pathAndQuery) } : {}),
-    ...(step.value !== undefined ? { value: interpolate(step.value) } : {}),
-  }))
-  const controlSteps = normalized.filter(step => step.role === 'control')
-  const probeSteps = normalized.filter(step => step.role !== 'control')
-  if (controlSteps.length > 0) {
-    const control = await ctx.browserSession({ origin: args.origin, steps: controlSteps, canaryToken, actor: args.actor })
-    ctx.require(control !== null, 'browser_control', 'The control browser session produced no trace.', 'control')
-    ctx.require(control?.sinkHit !== true, 'browser_control', 'The control session recorded the canary in an executable sink, so the payload is not the cause.', 'control')
-  }
-  const result = await ctx.browserSession({ origin: args.origin, steps: probeSteps, canaryToken, actor: args.actor })
-  ctx.require(result !== null && (result.sinkHit || (result.cleanTraces?.length ?? 0) > 0), 'browser_trace', 'No host-recorded browser session trace (sink hit or clean page load) was produced for this origin.', 'harness')
-  ctx.require(result?.sinkHit === true, 'browser_sink', 'The probe session did not record the canary reaching an executable DOM sink.', 'probe')
-  const sinks = [...new Set((result?.traces ?? []).flatMap(trace => trace.sinks ?? []))]
-  requireExpectedSinks(ctx, sinks, args.expectSinks)
-  return buildProofReceipt({
-    vulnClass: receiptVulnClass,
-    target: targetOf(args),
-    exchangeIds: [],
-    browserTraceIds: (result?.traces ?? []).map(trace => trace.id),
-    claimedDelta: `The probe browser session recorded ${sinks.join(', ') || 'the canary'} reaching an executable sink after ${probeSteps.length} step(s).`,
   })
 })
 
@@ -1781,87 +805,6 @@ export function browserSinkEnvelopeFromSteps(input: {
     },
   }
 }
-
-/** Fingerprinted SQL error / traversal / command injection → receipt `impact` rule (never status). */
-const injectionFingerprint = defineRecipe<InjectionFingerprintArgs>('injection_fingerprint', async (args, ctx) => {
-  const controlValue = args.controlValue ?? 'kovo-benign'
-  // The recipe owns the arm shapes: a query-located parameter is substituted in the query string,
-  // a JSON-located one in the body. An unmovable carrier fails closed rather than sending the same
-  // value twice (which would make a control/fingerprint comparison meaningless).
-  const armFor = (value: string): { pathAndQuery: string; jsonBody?: Record<string, unknown> } | null => {
-    if (args.jsonBody !== undefined) {
-      const base = args.jsonBody !== null && typeof args.jsonBody === 'object' && !Array.isArray(args.jsonBody)
-        ? { ...(args.jsonBody as Record<string, unknown>) }
-        : {}
-      if (args.param) base[args.param] = value
-      return { pathAndQuery: args.pathAndQuery, jsonBody: base }
-    }
-    if (!args.param) return null
-    try {
-      const url = new URL(args.pathAndQuery, 'http://kovo.invalid')
-      if (!url.searchParams.has(args.param)) return null
-      url.searchParams.set(args.param, value)
-      return { pathAndQuery: `${url.pathname}${url.search}` }
-    } catch {
-      return null
-    }
-  }
-  const controlArm = armFor(controlValue)
-  const probeArm = armFor(args.payload)
-  ctx.require(controlArm !== null && probeArm !== null, 'injection_probe', 'The injected parameter could not be moved (a query key or JSON body field is required).', 'harness')
-  const control = await ctx.send({
-    arm: 'control',
-    role: 'benign_control',
-    method: args.method,
-    pathAndQuery: controlArm?.pathAndQuery ?? args.pathAndQuery,
-    actor: args.actor,
-    ...(controlArm?.jsonBody ? { jsonBody: controlArm.jsonBody } : {}),
-    ...(args.headers ? { headers: args.headers } : {}),
-  })
-  const probe = await ctx.send({
-    arm: 'probe',
-    role: 'injection_probe',
-    method: args.method,
-    pathAndQuery: probeArm?.pathAndQuery ?? args.pathAndQuery,
-    actor: args.actor,
-    ...(probeArm?.jsonBody ? { jsonBody: probeArm.jsonBody } : {}),
-    ...(args.headers ? { headers: args.headers } : {}),
-  })
-  const boundFamily: InjectionFamily | undefined = args.family ?? (() => {
-    const vc = args.vulnClass.trim().toLowerCase()
-    if (/sqli|sql_injection/.test(vc)) return 'sqli'
-    if (/nosql/.test(vc)) return 'nosqli'
-    if (/cmdi|command_injection/.test(vc)) return 'cmdi'
-    if (/ssti|template/.test(vc)) return 'ssti'
-    if (/xxe/.test(vc)) return 'xxe'
-    if (/traversal|lfi|path_traversal/.test(vc)) return 'traversal'
-    return undefined
-  })()
-  const fingerprint = matchStrippedInjectionFingerprint(probe.step, boundFamily)
-  ctx.require(fingerprint !== null, 'injection_probe', 'The probe response carried no non-echoed engine/parser error fingerprint; a status change or reflected payload alone is not injection.', 'probe')
-  ctx.require(
-    fingerprint === null || !matchStrippedInjectionFingerprint(control.step, fingerprint.family),
-    'benign_control',
-    'The benign control produced the same engine error, so the fingerprint is infrastructure noise, not injection.',
-    'control',
-  )
-  if (fingerprint === null) {
-    return buildProofReceipt({
-      vulnClass: args.vulnClass,
-      target: targetOf(args),
-      exchangeIds: [control.exchangeId, probe.exchangeId],
-      browserTraceIds: [],
-      claimedDelta: 'The injection probe produced no engine/parser fingerprint, so no semantic oracle exists.',
-    })
-  }
-  return buildProofReceipt({
-    vulnClass: args.vulnClass,
-    target: targetOf(args),
-    exchangeIds: [control.exchangeId, probe.exchangeId],
-    browserTraceIds: [],
-    claimedDelta: `The ${args.family ?? 'injection'} payload produced a ${fingerprint.family}/${fingerprint.label} fingerprint (${fingerprint.text}) that the benign control did not.`,
-  })
-})
 
 /**
  * Cut 3d conserved-balance concurrency recipe:
@@ -2221,76 +1164,3 @@ export function brokerFloorRecipeDeps(options: FloorRecipeBrokerOptions): FloorR
     ...(options.oob ? { oob: options.oob } : {}),
   }
 }
-
-// ---------------------------------------------------------------------------
-// Legacy spec-kind -> recipe mapping (Cut 3 migration table)
-// ---------------------------------------------------------------------------
-
-export interface SpecKindRecipeMapping {
-  /** Outer/inner spec kind the legacy synthesizer emits. */
-  specKind: string
-  /** Legacy `vulnClass` values this row applies to (empty = the kind itself is the key). */
-  vulnClasses: readonly string[]
-  /** Replacement recipe, or null when the receipt model cannot express the evidence yet. */
-  recipe: FloorRecipeId | Cut3FloorRecipeId | null
-  note: string
-}
-
-/**
- * The rows that are **wired**: `deterministic-engine.ts` runs the recipe instead of evaluating a
- * `DeclarativeReplaySpec`, and `verifyReplaySpec()` hard-refuses the kind/class combination.
- *
- * A row graduates here only after the recipe reproduces the legacy confirmation set on the dev
- * floor; shapes a recipe cannot express are named plan skips (fail-closed), never a silent legacy
- * fallback.
- */
-const WIRED_SPECKIND_RECIPES: readonly SpecKindRecipeMapping[] = [
-  {
-    specKind: 'race_burst',
-    vulnClasses: ['race_double_spend'],
-    recipe: 'conserved_balance',
-    note: 'Cut 3d: the conserved-balance recipe reads the value before and after a synchronized burst, requires the serial control to debit every acknowledgement, and confirms only an under-debit / oversell / cap overshoot. The legacy race VM branch is retired.',
-  },
-  {
-    specKind: 'sql_time_diff',
-    vulnClasses: ['sqli'],
-    recipe: 'boolean_or_timing',
-    note: 'Time-based blind SQLi: the engine schedules this probe only after a response-identical boolean arm, and the recipe carries the delay payload. Confirmation is the `timing` receipt rule (vulnClass blind_sqli, >3x separation), never a status.',
-  },
-  {
-    specKind: 'sql_boolean_diff',
-    vulnClasses: ['sqli'],
-    recipe: 'boolean_or_timing',
-    note: 'Product floor: paired true/false predicate rounds confirmed by the boolean receipt rule. The legacy verifier branch is retained only for the capability harness (scripts/) and patch retest; the live probe deliberately never emits a status-only signal, so the status_differential receipt rule is available for callers that do (xben harness migration), not selected by the floor.',
-  },
-  {
-    specKind: 'browser_chain',
-    vulnClasses: ['xss', 'xss_reflected', 'xss_stored', 'dom_xss'],
-    recipe: 'browser_sink',
-    note: 'Cut 3d: navigate/fill/click DOM-sink proofs run the browser_sink recipe, which requires a host-recorded trace with the verifier canary in an executable sink. Protocol proofs (postMessage origin check, credentialed cross-origin fetch, built-in DOM/storage assertions) keep the framework verifier branch and are deliberately not wired here.',
-  },
-  {
-    specKind: 'http_chain',
-    vulnClasses: ['bola', 'idor', 'bfla', 'authorization', 'cross_tenant_read', 'cross_tenant_write'],
-    recipe: 'access_boundary',
-    note: 'Reads: entitled read + probe read + authenticated denial control (same-route peer, or the bogus-id variant when the route only denies nonexistent ids). Mutations: baseline write/reset + pre-mutation readback + probe mutation + separate post-read, confirmed by the shared authorization oracle (persisted delta / cross-tenant entitlement).',
-  },
-  // Track D Cut 1: graduated from the legacy verifier; confirmed by receipt + Tier-1 primitive.
-  { specKind: 'http_chain', vulnClasses: ['mass_assignment', 'workflow_bypass', 'business_logic', 'price_tampering', 'csrf'], recipe: 'persisted_mutation', note: 'Tier-1 state_delta_and_conservation: signed baseline/final readbacks bracket the probe write, and a probe-only body value must be newly persisted (control-write values may not leak).' },
-  { specKind: 'http_chain', vulnClasses: ['info_disclosure', 'secret_disclosure', 'disclosure'], recipe: 'disclosure', note: 'Tier-1 access_differential: an authenticated same-route peer is denied while the probe is served a substantive, unmasked, non-own-tenant payload.' },
-  { specKind: 'http_chain', vulnClasses: ['xxe', 'ssrf', 'webhook_forgery'], recipe: 'oob_callback', note: 'Tier-1 oob_and_execution_witness: the host canary relay observes the probe canary on an independent channel; the benign control canary must stay silent.' },
-  { specKind: 'http_chain', vulnClasses: ['sqli', 'injection'], recipe: 'injection_fingerprint', note: 'Track D Cut 2: structural engine/parser error differentials (quote-terminated arm vs benign control) run the typed injection_fingerprint recipe; the benign control must not produce the same fingerprint. Confirmation owns a ProofReceipt, never a jq error chain.' },
-]
-
-/**
- * Resolve the **wired** recipe for a legacy spec kind/class pair. This is the function the verifier
- * uses for its no-fallback assertion, so a wired pair can never silently reach the legacy path.
- */
-export function wiredRecipeForSpecKind(specKind: string, vulnClass?: string | null): FloorRecipeId | Cut3FloorRecipeId | null {
-  for (const row of WIRED_SPECKIND_RECIPES) {
-    if (row.specKind !== specKind) continue
-    if (row.vulnClasses.length === 0 || (vulnClass && row.vulnClasses.includes(vulnClass))) return row.recipe
-  }
-  return null
-}
-

@@ -23,6 +23,12 @@
  *    - Captures updated cookies + `localStorage` + observed `Authorization` headers, atomically
  *      persists the updated `BrowserStorageBundle` back to disk (`0600`), and returns fresh
  *      `MintedPersonaSession` material.
+ *
+ * Module layout: this file is the backward-compatible facade and keeps the scope/egress guards, refresh,
+ * escrow, and persona persistence. Split-out siblings: `browser-session-auth-types.ts` (shared types),
+ * `-origins.ts` (host/origin admission, launch options, refresh storage scoping), `-interactive.ts`
+ * (capture request observation + origin classification), `-capture.ts` (capture session runner), and
+ * `-capture-input.ts` (CDP mouse/keyboard forwarding).
  */
 import { randomBytes } from 'node:crypto'
 import { and, eq } from 'drizzle-orm'
@@ -30,18 +36,16 @@ import { assetOriginForEnvironment } from '../../../domain.ts'
 import type { PersonaLoginConfig, PersonaPrivilege } from '../../../domain.ts'
 import { constantTimeStringEqual } from '../../safety-primitives.ts'
 import {
-  buildChromiumLaunchArgs,
-  buildPlaywrightChromiumLaunchOptions,
   formatChromiumSandboxError,
-  isInsecureNoSandboxEnabled,
   installBrowserContextEgressGuards,
   launchPlaywrightChromium,
   newHardenedBrowserContext,
-  type PlaywrightChromiumLaunchOptions,
 } from '../browser/launch.ts'
 export { formatChromiumSandboxError as formatChromiumSandboxLaunchError }
-import { classifyDetailedAddress, isLoopbackLiteral } from '../egress/gateway.ts'
-import { OBSERVABLE_AUTH_HEADER_RE, buildObservedHeaderMaps, createTargetRequestObserver, findJwtInStorage, mergeRefreshObservedHeaders } from './browser-session-headers.ts'
+import {
+  createTargetRequestObserver,
+  mergeRefreshObservedHeaders,
+} from './browser-session-headers.ts'
 import { defaultEgressBoundary as egressBoundary } from '../egress/spi.ts'
 import type { EgressLoopbackProxy } from '../egress/gateway.ts'
 import {
@@ -55,7 +59,6 @@ import {
 import type {
   BrowserSessionLoginConfig,
   BrowserStorageBundle,
-  MintedPersonaSession,
   PlaywrightStorageCookie,
   PlaywrightStorageOrigin,
   PlaywrightStorageState,
@@ -71,21 +74,74 @@ export type {
   PlaywrightStorageOrigin,
   PlaywrightStorageState,
 }
-import {
-  isIpLiteralHost,
-  isMultiTenantPublicSuffix,
-  isPublicSuffixHost,
-  normalizeHostname,
-  registrableApex,
-  registrableDomain,
-} from '../../public-suffix.ts'
-import {
-  canonicalPathAndQuery,
-  normalizeScopeOrigin,
-} from '../../core/scope/policy.ts'
+import { normalizeHostname } from '../../public-suffix.ts'
+import { normalizeScopeOrigin } from '../../core/scope/policy.ts'
 import type { ScopePolicy } from '../../core/scope/policy.ts'
 import { defaultScopeEvaluator as scopeEvaluator } from '../../core/scope/spi.ts'
 import { defaultCustodyVault as custodyVault } from '../custody/spi.ts'
+import { runInteractiveLoginCapture } from './browser-session-auth-capture.ts'
+import {
+  classifyCapturedOriginsWithIdpHosts,
+  summarizeBrowserStorageBundle,
+} from './browser-session-auth-interactive.ts'
+import {
+  assertAllowedBrowserHost,
+  buildBrowserSessionChromiumLaunchOptions,
+  filterStorageStateForRefresh,
+  isVerifyPathModifiedByRun,
+  normalizeTargetOrigin,
+  validateAndNormalizeOriginEntry,
+  wwwSiblingOrigin,
+} from './browser-session-auth-origins.ts'
+import type {
+  BrowserSessionChromiumLaunchOptions,
+  CaptureSessionState,
+  EscrowedCapture,
+  InteractiveCaptureMetadata,
+  InteractiveLoginCaptureSession,
+  PlaywrightBrowserLike,
+  PlaywrightContextLike,
+  PlaywrightPageLike,
+  RefreshBrowserSessionOptions,
+  RefreshedBrowserSession,
+} from './browser-session-auth-types.ts'
+import { BrowserSessionRefreshBlockedError } from './browser-session-auth-types.ts'
+export type {
+  CaptureKeyInput,
+  CaptureMouseInput,
+  PlaywrightCdpSessionLike,
+} from './browser-session-auth-capture-input.ts'
+export {
+  formatInteractiveNavigationError,
+  summarizeBrowserStorageBundle,
+} from './browser-session-auth-interactive.ts'
+export {
+  browserSessionChromiumArgs,
+  buildBrowserSessionChromiumLaunchOptions,
+  cookieMatchesAllowedOrigins,
+  filterStorageStateForRefresh,
+  isVerifyPathModifiedByRun,
+  wwwSiblingOrigin,
+} from './browser-session-auth-origins.ts'
+export type {
+  BrowserSessionChromiumLaunchOptions,
+  BrowserSessionRefreshBlockedCode,
+  CaptureSessionState,
+  CaptureStreamEvent,
+  CaptureSummary,
+  EscrowedCapture,
+  InteractiveCaptureMetadata,
+  InteractiveLoginCaptureSession,
+  PlaywrightBrowserLike,
+  PlaywrightContextLike,
+  PlaywrightPageLike,
+  PlaywrightRouteLike,
+  PlaywrightWebSocketRouteLike,
+  RefreshBrowserSessionOptions,
+  RefreshedBrowserSession,
+  ScreencastFrame,
+} from './browser-session-auth-types.ts'
+export { BrowserSessionRefreshBlockedError } from './browser-session-auth-types.ts'
 
 // ---------------------------------------------------------------------------
 // Constants & Types
@@ -102,111 +158,6 @@ export const DEFAULT_SCREENCAST_QUALITY = 75
 export const DEFAULT_REFRESH_SETTLE_MS = 2_500
 export const DEFAULT_REFRESH_TIMEOUT_MS = 20_000
 export const MAX_CONCURRENT_CAPTURES = 4
-
-
-export type BrowserSessionChromiumLaunchOptions = Readonly<PlaywrightChromiumLaunchOptions>
-
-export type BrowserSessionRefreshBlockedCode = 'VERIFY_PATH_MODIFIED' | 'SCOPE_POLICY_REQUIRED'
-
-export class BrowserSessionRefreshBlockedError extends Error {
-  readonly code: BrowserSessionRefreshBlockedCode
-
-  constructor(message: string, code: BrowserSessionRefreshBlockedCode = 'VERIFY_PATH_MODIFIED') {
-    super(message)
-    this.name = 'BrowserSessionRefreshBlockedError'
-    this.code = code
-  }
-}
-
-export interface ScreencastFrame {
-  /** Base64-encoded JPEG image frame. */
-  data: string
-  width: number
-  height: number
-  timestamp: number
-  url: string
-  title?: string
-}
-
-export type CaptureStreamEvent =
-  | { type: 'frame'; frame: ScreencastFrame }
-  | { type: 'url'; url: string }
-  | { type: 'error'; message: string; url?: string }
-  | { type: 'status'; state: CaptureSessionState; reason?: string }
-
-export interface InteractiveCaptureMetadata {
-  verifyOrigin: string
-  verifyPath: string
-  capturedAppOrigins: string[]
-  capturedIdpOrigins: string[]
-}
-
-export type CaptureSessionState = 'active' | 'completed' | 'canceled' | 'expired'
-
-export interface CaptureMouseInput {
-  type: 'mousePressed' | 'mouseReleased' | 'mouseMoved' | 'mouseWheel'
-  x: number
-  y: number
-  button?: 'none' | 'left' | 'middle' | 'right'
-  clickCount?: number
-  deltaX?: number
-  deltaY?: number
-  modifiers?: number
-}
-
-export interface CaptureKeyInput {
-  type: 'keyDown' | 'keyUp' | 'char' | 'insertText'
-  key?: string
-  code?: string
-  text?: string
-  windowsVirtualKeyCode?: number
-  modifiers?: number
-}
-
-export interface PlaywrightCdpSessionLike {
-  send(method: string, params?: Record<string, unknown>): Promise<unknown>
-  on(event: string, listener: (payload: Record<string, unknown>) => void): void
-  detach?(): Promise<void>
-}
-
-export interface PlaywrightPageLike {
-  goto(url: string, options?: { waitUntil?: 'load' | 'domcontentloaded' | 'networkidle'; timeout?: number }): Promise<unknown>
-  waitForLoadState?(state: 'load' | 'domcontentloaded' | 'networkidle', options?: { timeout?: number }): Promise<void>
-  waitForTimeout(ms: number): Promise<void>
-  url(): string
-  mainFrame?(): unknown
-  title?(): Promise<string>
-  on?(event: string, listener: (...args: unknown[]) => void): void
-  evaluate?<T>(fn: () => T | Promise<T>): Promise<T>
-  close(): Promise<void>
-}
-
-export interface PlaywrightRouteLike {
-  request(): { url(): string; method(): string; headers(): Record<string, string> }
-  continue(overrides?: { headers?: Record<string, string> }): Promise<void>
-  abort(errorCode?: string): Promise<void>
-}
-
-export interface PlaywrightWebSocketRouteLike {
-  url(): string
-  close(options?: { code?: number; reason?: string }): Promise<void> | void
-  connectToServer?(): Promise<void> | void
-}
-
-export interface PlaywrightContextLike {
-  newPage(): Promise<PlaywrightPageLike>
-  newCDPSession?(page: PlaywrightPageLike): Promise<PlaywrightCdpSessionLike>
-  addInitScript?(script: string): Promise<void>
-  route?(pattern: string, handler: (route: PlaywrightRouteLike) => Promise<void> | void): Promise<void>
-  routeWebSocket?(pattern: string, handler: (ws: PlaywrightWebSocketRouteLike) => Promise<void> | void): Promise<void>
-  storageState(): Promise<PlaywrightStorageState>
-  close(): Promise<void>
-}
-
-export interface PlaywrightBrowserLike {
-  newContext(options?: Record<string, unknown>): Promise<PlaywrightContextLike>
-  close(): Promise<void>
-}
 
 export interface StartInteractiveCaptureOptions {
   projectId: string
@@ -227,152 +178,6 @@ export interface StartInteractiveCaptureOptions {
   /** Injectable browser launcher / DNS resolver for deterministic testing. */
   launchBrowser?: (opts: BrowserSessionChromiumLaunchOptions) => Promise<PlaywrightBrowserLike>
   resolveHost?: (hostname: string) => Promise<string[]>
-}
-
-export interface InteractiveLoginCaptureSession {
-  readonly id: string
-  readonly projectId: string
-  readonly targetOrigin: string
-  readonly createdAt: number
-  readonly expiresAt: number
-  readonly viewport: { width: number; height: number }
-  readonly state: CaptureSessionState
-  currentUrl(): string
-  lastError(): string | null
-  latestFrame(): ScreencastFrame | null
-  captureMetadata(): InteractiveCaptureMetadata
-  subscribe(listener: (event: CaptureStreamEvent) => void): () => void
-  dispatchMouse(input: CaptureMouseInput): Promise<void>
-  dispatchKey(input: CaptureKeyInput): Promise<void>
-  navigate(url: string): Promise<{ url: string }>
-  completeCapture(): Promise<BrowserStorageBundle>
-  cancelCapture(): Promise<void>
-  dispose(): Promise<void>
-}
-
-export interface RefreshBrowserSessionOptions {
-  storageState: PlaywrightStorageState
-  targetOrigin: string
-  /** Allowlisted origins for scoping extracted cookies/headers/storage (defaults to [targetOrigin]). */
-  originAllowlist?: readonly string[]
-  /** Explicit, operator-approved IdP origins (from login/IdP config — NEVER "any public HTTPS"). */
-  idpOrigins?: readonly string[]
-  /** Host-derived project/run ScopePolicy enforced on refresher proxy & browser routes (REQUIRED). */
-  scopePolicy: ScopePolicy
-  /** Required attestation (`true`) confirming host-derived `ScopePolicy`; enforced unconditionally (R3-08 / R4-H-3). */
-  requireScopePolicy: true
-  /**
-   * Opt-in to preserve third-party cookies outside allowed persona + IdP origins when seeding
-   * the refresher context (default `false`: third-party cookies are stripped fail-closed).
-   */
-  allowThirdPartyCookies?: boolean
-  /** Paths or URLs known to have been modified by the active run; refresh refuses if `verifyPath` matches (REQUIRED). */
-  modifiedPaths: readonly string[] | ReadonlySet<string>
-  /** Explicit flag indicating `verifyPath` was modified by the active run; refuses automated refresh (REQUIRED). */
-  verifyPathModifiedByRun: boolean
-  /** Optional path on targetOrigin to visit so client JS SDK refreshes tokens (default '/'). */
-  verifyPath?: string
-  allowLocalLab?: boolean
-  /** Brief wait after page load for client-side JS SDK token rotation (default 2500ms). */
-  settleMs?: number
-  /** Navigation timeout in ms (default 20_000). */
-  timeoutMs?: number
-  /** Previously observed auth headers from capture/prior refresh. */
-  priorObservedHeaders?: Record<string, string>
-  /** Previously observed per-origin auth headers (preserved across refreshes). */
-  priorObservedHeadersByOrigin?: Record<string, Record<string, string>>
-  /** Optional path to persist updated BrowserStorageBundle back to disk (mode 0600). */
-  persistBundlePath?: string
-  /** Vault revocation-epoch check: a revoked persona is a `dead` liveness verdict, never `refreshed`. */
-  isRevoked?: () => boolean
-  signal?: AbortSignal
-  /** Injectable browser launcher / DNS resolver for deterministic testing. */
-  launchBrowser?: (opts: BrowserSessionChromiumLaunchOptions) => Promise<PlaywrightBrowserLike>
-  resolveHost?: (hostname: string) => Promise<string[]>
-}
-
-export interface RefreshedBrowserSession {
-  session: MintedPersonaSession
-  bundle: BrowserStorageBundle
-  cookiesCount: number
-  observedHeaders: Record<string, string>
-  expiresAt?: number
-}
-
-// ---------------------------------------------------------------------------
-// Helpers: Validation, Proxy Setup & Chromium Launch
-// ---------------------------------------------------------------------------
-
-function assertAllowedBrowserHost(hostname: string, allowLocalLab: boolean, label: string): void {
-  const host = normalizeHostname(hostname)
-  if (!host) {
-    throw new Error(`${label} must include a valid hostname.`)
-  }
-  if (
-    host === 'metadata.google.internal'
-    || host === 'metadata'
-    || (isIpLiteralHost(host) && classifyDetailedAddress(host) === 'metadata_or_link_local')
-  ) {
-    throw new Error(`${label} cannot target cloud metadata or link-local addresses.`)
-  }
-  if (allowLocalLab) return
-  if (
-    isLoopbackLiteral(host)
-    || host === 'localhost'
-    || host.endsWith('.localhost')
-    || host.endsWith('.local')
-    || host.endsWith('.internal')
-  ) {
-    throw new Error(`${label} cannot target loopback or local hosts for public projects.`)
-  }
-  if (isIpLiteralHost(host)) {
-    const cls = classifyDetailedAddress(host)
-    if (cls !== 'public') {
-      throw new Error(`${label} cannot target loopback, private, or non-public IP addresses for public projects.`)
-    }
-  }
-}
-
-function normalizeTargetOrigin(raw: string, allowLocalLab: boolean): URL {
-  let parsed: URL
-  try {
-    parsed = new URL(raw.trim())
-  } catch {
-    throw new Error('targetOrigin must be a valid HTTP(S) origin.')
-  }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw new Error('targetOrigin must use http:// or https://.')
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error('targetOrigin must not contain embedded credentials.')
-  }
-  if (parsed.protocol === 'http:' && !allowLocalLab) {
-    throw new Error('Plaintext HTTP targetOrigin is blocked for public projects.')
-  }
-  assertAllowedBrowserHost(parsed.hostname, allowLocalLab, 'targetOrigin')
-  return parsed
-}
-
-export function browserSessionChromiumArgs(
-  options: { insecureNoSandbox?: boolean; env?: NodeJS.ProcessEnv } = {},
-): string[] {
-  return buildChromiumLaunchArgs({
-    insecureNoSandbox: options.insecureNoSandbox ?? isInsecureNoSandboxEnabled(options.env),
-  })
-}
-
-/**
- * Build Playwright `chromium.launch(...)` options for browser-session capture and refresh.
- * Delegates to the single authoritative Chromium launch builder in `src/server/chromium-launch.ts`.
- */
-export function buildBrowserSessionChromiumLaunchOptions(
-  options: { insecureNoSandbox?: boolean; env?: NodeJS.ProcessEnv } = {},
-): BrowserSessionChromiumLaunchOptions {
-  const base = buildPlaywrightChromiumLaunchOptions(options)
-  return {
-    ...base,
-    args: browserSessionChromiumArgs({ insecureNoSandbox: !base.chromiumSandbox }),
-  }
 }
 
 async function launchDefaultBrowserSessionChromium(
@@ -396,80 +201,6 @@ export interface BrowserSessionEgressPolicy {
   readonly allowLocalLab: boolean
   /** Effective ScopePolicy (with approved `idpOrigins` merged into `authOrigins`) when provided. */
   readonly scopePolicy?: ScopePolicy
-}
-
-function validateAndNormalizeOriginEntry(
-  raw: string,
-  allowLocalLab: boolean,
-  label: string,
-  strict: boolean,
-): string | null {
-  let parsed: URL
-  try {
-    parsed = new URL(raw.trim())
-  } catch {
-    if (strict) throw new Error(`${label} entry "${raw}" must be a valid HTTP(S) origin.`)
-    return null
-  }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    if (strict) throw new Error(`${label} entry "${raw}" must use http:// or https://.`)
-    return null
-  }
-  if (parsed.username || parsed.password) {
-    if (strict) throw new Error(`${label} entry "${raw}" must not contain embedded credentials.`)
-    return null
-  }
-  if (parsed.protocol === 'http:' && !allowLocalLab) {
-    if (strict) throw new Error(`Plaintext HTTP ${label} entry "${raw}" is blocked for public projects.`)
-    return null
-  }
-  try {
-    assertAllowedBrowserHost(parsed.hostname, allowLocalLab, label)
-  } catch (err) {
-    if (strict) throw err
-    return null
-  }
-  return normalizeScopeOrigin(parsed.origin)
-}
-
-/**
- * Return the exact `apex <-> www.` sibling origin for a first-party registrable domain origin
- * (e.g. `https://dyad.sh` <-> `https://www.dyad.sh`), or `null` for IP literals, localhost,
- * public suffixes, multi-tenant PaaS suffixes (`vercel.app`, `github.io`, …), or non-apex subdomains.
- */
-export function wwwSiblingOrigin(rawOrigin: string): string | null {
-  let parsed: URL
-  try {
-    parsed = new URL(rawOrigin.trim())
-  } catch {
-    return null
-  }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null
-  const host = normalizeHostname(parsed.hostname)
-  if (
-    !host
-    || host === 'localhost'
-    || host.endsWith('.localhost')
-    || host.endsWith('.local')
-    || host.endsWith('.internal')
-    || isIpLiteralHost(host)
-    || isPublicSuffixHost(host)
-    || isMultiTenantPublicSuffix(host)
-  ) {
-    return null
-  }
-  const apex = registrableDomain(host)
-  if (!apex) return null
-  let siblingHost: string | null = null
-  if (host === apex) {
-    siblingHost = `www.${apex}`
-  } else if (host === `www.${apex}`) {
-    siblingHost = apex
-  }
-  if (!siblingHost) return null
-  const defaultPort = parsed.protocol === 'https:' ? '443' : '80'
-  const port = parsed.port && parsed.port !== defaultPort ? `:${parsed.port}` : ''
-  return `${parsed.protocol}//${siblingHost}${port}`
 }
 
 /**
@@ -679,12 +410,6 @@ export async function createBrowserSessionProxy(params: {
   })
 }
 
-// ---------------------------------------------------------------------------
-// Interactive Human Sign-In Egress (Separate from Strict Unattended Refresher)
-// ---------------------------------------------------------------------------
-
-const AUTH_SUBDOMAIN_LABEL_RE = /^(?:clerk|auth|sso|accounts?|login|signin|sign-in|id|idp|oauth|oauth2|fapi|identity|sts)\./i
-
 const KNOWN_HOSTED_IDP_SUFFIXES: readonly string[] = [
   'clerk.accounts.dev',
   'clerk.com',
@@ -717,6 +442,18 @@ function isKnownHostedIdpHost(hostname: string): boolean {
   const host = normalizeHostname(hostname)
   if (!host) return false
   return KNOWN_HOSTED_IDP_SUFFIXES.some(suffix => host === suffix || host.endsWith(`.${suffix}`))
+}
+
+/**
+ * Classify origins visited/observed during interactive sign-in into:
+ * - `verifyOrigin` + `verifyPath`: exact signed-in origin & path (e.g. `https://academy.dyad.sh` + `/dashboard`)
+ * - `capturedAppOrigins`: visited first-party app origins (same apex or initial allowlist)
+ * - `capturedIdpOrigins`: visited auth/IdP origins approved by the human operator during sign-in
+ */
+export function classifyInteractiveCapturedOrigins(
+  params: Parameters<typeof classifyCapturedOriginsWithIdpHosts>[1],
+): InteractiveCaptureMetadata {
+  return classifyCapturedOriginsWithIdpHosts(isKnownHostedIdpHost, params)
 }
 
 /**
@@ -808,365 +545,6 @@ async function installInteractiveCaptureContextGuards(
   })
 }
 
-export function formatInteractiveNavigationError(err: unknown, attemptedUrl: string): string {
-  const raw = err instanceof Error ? err.message : String(err ?? '')
-  const firstLine = raw.split('\n')[0]?.trim() || 'Navigation failed.'
-  if (/ERR_TUNNEL_CONNECTION_FAILED/i.test(firstLine)) {
-    return `Could not connect to ${attemptedUrl} through the security proxy (ERR_TUNNEL_CONNECTION_FAILED). Check that the hostname resolves to a public address or try another host.`
-  }
-  if (/ERR_NAME_NOT_RESOLVED/i.test(firstLine)) {
-    return `Could not resolve hostname for ${attemptedUrl} (ERR_NAME_NOT_RESOLVED). Check the URL in the address bar.`
-  }
-  if (/ERR_CONNECTION_REFUSED/i.test(firstLine)) {
-    return `Connection refused by ${attemptedUrl} (ERR_CONNECTION_REFUSED). Verify the target server is reachable.`
-  }
-  if (/ERR_CERT_|ERR_SSL_/i.test(firstLine)) {
-    return `TLS/certificate error while loading ${attemptedUrl}.`
-  }
-  if (/Timeout|ERR_TIMED_OUT/i.test(firstLine)) {
-    return `Timed out while loading ${attemptedUrl}. You can retry or enter another URL in the address bar.`
-  }
-  return `Failed to load ${attemptedUrl}: ${firstLine.replace(/^page\.goto:\s*/i, '').slice(0, 220)}`
-}
-
-function createInteractiveRequestObserver(
-  onNavigationOrigin?: (origin: string) => void,
-): {
-  observedRequestOrigins: Set<string>
-  headersByOrigin: Map<string, Record<string, string>>
-  onRequest: (req: unknown) => void
-} {
-  const observedRequestOrigins = new Set<string>()
-  const headersByOrigin = new Map<string, Record<string, string>>()
-
-  const onRequest = (rawReq: unknown) => {
-    if (!rawReq || typeof rawReq !== 'object') return
-    const req = rawReq as {
-      url?: () => string
-      headers?: () => Record<string, string>
-      isNavigationRequest?: () => boolean
-      resourceType?: () => string
-    }
-    if (typeof req.url !== 'function') return
-    let reqUrl: URL
-    try {
-      reqUrl = new URL(req.url())
-    } catch {
-      return
-    }
-    if (reqUrl.protocol !== 'https:' && reqUrl.protocol !== 'http:') return
-    const normOrigin = normalizeScopeOrigin(reqUrl.origin)
-    if (!normOrigin) return
-    observedRequestOrigins.add(normOrigin)
-
-    // Record intermediate 302/308 document redirect hops (e.g. apex -> www. and app -> IdP -> callback)
-    // that Chromium's `framenavigated` event skips because only the final committed document fires it.
-    const isDocNav = (typeof req.isNavigationRequest === 'function' && req.isNavigationRequest())
-      || (typeof req.resourceType === 'function' && req.resourceType() === 'document')
-    if (isDocNav) {
-      onNavigationOrigin?.(normOrigin)
-    }
-
-    if (typeof req.headers !== 'function') return
-    const hdrs = req.headers()
-    for (const [name, value] of Object.entries(hdrs)) {
-      if (!OBSERVABLE_AUTH_HEADER_RE.test(name)) continue
-      const trimmed = typeof value === 'string' ? value.trim() : ''
-      if (!trimmed || /[\r\n\0]/.test(trimmed)) continue
-      const canonical = name.toLowerCase() === 'authorization' ? 'Authorization' : name
-      let bucket = headersByOrigin.get(normOrigin)
-      if (!bucket) {
-        bucket = {}
-        headersByOrigin.set(normOrigin, bucket)
-      }
-      bucket[canonical] = trimmed
-    }
-  }
-
-  return { observedRequestOrigins, headersByOrigin, onRequest }
-}
-
-async function detectInteractiveProxyResponseError(
-  response: unknown,
-  attemptedUrl: string,
-): Promise<string | null> {
-  if (!response || typeof response !== 'object') return null
-  const res = response as {
-    status?: () => number
-    headers?: () => Record<string, string>
-    text?: () => Promise<string>
-  }
-  const status = typeof res.status === 'function' ? res.status() : 0
-  const headers = typeof res.headers === 'function' ? res.headers() : {}
-  const deniedCode = Object.entries(headers).find(([k]) => k.toLowerCase() === 'x-kovo-egress-denied')?.[1]
-  if (!deniedCode) return null
-  const bodyText = typeof res.text === 'function'
-    ? (await res.text().catch(() => '')).trim().slice(0, 220)
-    : ''
-  if (deniedCode === 'upstream_error' || status === 502 || status === 504) {
-    return `Failed to load ${attemptedUrl}: ${bodyText || 'Upstream connection failed (connection refused or unreachable).'} (HTTP ${status || 502})`
-  }
-  return `Blocked while loading ${attemptedUrl}: ${bodyText || deniedCode} (HTTP ${status || 403})`
-}
-
-/**
- * Classify origins visited/observed during interactive sign-in into:
- * - `verifyOrigin` + `verifyPath`: exact signed-in origin & path (e.g. `https://academy.dyad.sh` + `/dashboard`)
- * - `capturedAppOrigins`: visited first-party app origins (same apex or initial allowlist)
- * - `capturedIdpOrigins`: visited auth/IdP origins approved by the human operator during sign-in
- */
-export function classifyInteractiveCapturedOrigins(params: {
-  targetOrigin: string
-  initialAllowedOrigins?: readonly string[]
-  finalUrl: string
-  visitedDocOrigins: ReadonlySet<string>
-  observedRequestOrigins?: ReadonlySet<string>
-  storageState?: PlaywrightStorageState
-  allowLocalLab: boolean
-}): InteractiveCaptureMetadata {
-  const {
-    targetOrigin,
-    initialAllowedOrigins = [],
-    finalUrl,
-    visitedDocOrigins,
-    observedRequestOrigins = new Set<string>(),
-    storageState,
-    allowLocalLab,
-  } = params
-
-  const fallbackOrigin = normalizeScopeOrigin(targetOrigin) ?? targetOrigin
-  let verifyOrigin = fallbackOrigin
-  let verifyPath = '/'
-
-  try {
-    const parsedFinal = new URL(finalUrl)
-    if (parsedFinal.protocol === 'https:' || (allowLocalLab && parsedFinal.protocol === 'http:')) {
-      const normalizedFinal = validateAndNormalizeOriginEntry(parsedFinal.origin, allowLocalLab, 'verifyOrigin', false)
-      if (normalizedFinal) {
-        verifyOrigin = normalizedFinal
-        const rawPath = `${parsedFinal.pathname || '/'}${parsedFinal.search || ''}`
-        verifyPath = rawPath.startsWith('/') && !rawPath.startsWith('//')
-          ? rawPath.slice(0, 512)
-          : '/'
-      }
-    }
-  } catch {
-    // Keep fallbackOrigin + '/'
-  }
-
-  const initialAppSet = new Set<string>([fallbackOrigin])
-  for (const raw of initialAllowedOrigins) {
-    const norm = validateAndNormalizeOriginEntry(raw, allowLocalLab, 'originAllowlist', false)
-    if (norm) initialAppSet.add(norm)
-  }
-
-  const appApexes = new Set<string>()
-  const addApex = (origin: string) => {
-    try {
-      const host = normalizeHostname(new URL(origin).hostname)
-      if (!host || isMultiTenantPublicSuffix(host)) return
-      const apex = registrableApex(host)
-      if (apex) appApexes.add(apex)
-    } catch { /* ignore */ }
-  }
-  addApex(verifyOrigin)
-  for (const o of initialAppSet) addApex(o)
-
-  const isAuthSubdomainOfApp = (origin: string): boolean => {
-    try {
-      const host = normalizeHostname(new URL(origin).hostname)
-      const apex = registrableApex(host)
-      if (!apex || !appApexes.has(apex) || host === apex) return false
-      return AUTH_SUBDOMAIN_LABEL_RE.test(host)
-    } catch {
-      return false
-    }
-  }
-
-  const isFirstPartyAppOrigin = (origin: string): boolean => {
-    if (origin === verifyOrigin) return true
-    if (initialAppSet.has(origin)) return true
-    const sib = wwwSiblingOrigin(origin)
-    if (sib && (sib === verifyOrigin || initialAppSet.has(sib))) return true
-    if (isAuthSubdomainOfApp(origin)) return false
-    try {
-      const host = normalizeHostname(new URL(origin).hostname)
-      if (!host || isMultiTenantPublicSuffix(host)) return false
-      const apex = registrableApex(host)
-      if (apex && appApexes.has(apex)) return true
-    } catch { /* ignore */ }
-    return false
-  }
-
-  const appOriginsSet = new Set<string>([verifyOrigin])
-  const idpOriginsSet = new Set<string>()
-
-  const normalizedDocOrigins: string[] = []
-  for (const raw of visitedDocOrigins) {
-    const norm = validateAndNormalizeOriginEntry(raw, allowLocalLab, 'visitedOrigins', false)
-    if (norm) normalizedDocOrigins.push(norm)
-  }
-
-  for (const origin of normalizedDocOrigins) {
-    if (isFirstPartyAppOrigin(origin)) {
-      appOriginsSet.add(origin)
-    } else {
-      idpOriginsSet.add(origin)
-    }
-  }
-
-  // Also detect embedded/XHR auth origins (e.g. Clerk FAPI `clerk.dyad.sh`, `*.clerk.accounts.dev`,
-  // Auth0, Supabase, Firebase, Google/Microsoft OAuth) seen during the login flow.
-  const storageOrigins = new Set<string>()
-  for (const entry of storageState?.origins ?? []) {
-    const norm = validateAndNormalizeOriginEntry(entry.origin, allowLocalLab, 'storageOrigins', false)
-    if (norm) storageOrigins.add(norm)
-  }
-  const candidateAuthOrigins = new Set<string>([...observedRequestOrigins, ...storageOrigins])
-  for (const raw of candidateAuthOrigins) {
-    const norm = validateAndNormalizeOriginEntry(raw, allowLocalLab, 'idpOrigins', false)
-    if (!norm || appOriginsSet.has(norm)) continue
-    let host = ''
-    try {
-      host = normalizeHostname(new URL(norm).hostname)
-    } catch {
-      continue
-    }
-    if (isAuthSubdomainOfApp(norm) || isKnownHostedIdpHost(host)) {
-      idpOriginsSet.add(norm)
-    }
-  }
-
-  // Ensure verifyOrigin is always first in capturedAppOrigins.
-  const capturedAppOrigins = [verifyOrigin, ...[...appOriginsSet].filter(o => o !== verifyOrigin).sort()]
-  const capturedIdpOrigins = [...idpOriginsSet].filter(o => !appOriginsSet.has(o)).sort()
-
-  return {
-    verifyOrigin,
-    verifyPath,
-    capturedAppOrigins,
-    capturedIdpOrigins,
-  }
-}
-
-/**
- * Determine whether a cookie's `domain` applies to at least one origin in `allowedOrigins`.
- * Rejects public suffixes (e.g. `.com`, `.co.uk`, `.github.io`) so broad cookies can never match.
- */
-export function cookieMatchesAllowedOrigins(
-  cookieDomain: string,
-  allowedOrigins: ReadonlySet<string>,
-): boolean {
-  const cleanCookie = normalizeHostname(cookieDomain.replace(/^\.+/, ''))
-  if (!cleanCookie) return false
-  if (!isIpLiteralHost(cleanCookie) && isPublicSuffixHost(cleanCookie)) return false
-  for (const origin of allowedOrigins) {
-    let originHost: string
-    try {
-      originHost = normalizeHostname(new URL(origin).hostname)
-    } catch {
-      continue
-    }
-    if (!originHost) continue
-    if (isIpLiteralHost(originHost) || isIpLiteralHost(cleanCookie)) {
-      if (originHost === cleanCookie) return true
-    } else if (originHost === cleanCookie || originHost.endsWith(`.${cleanCookie}`)) {
-      return true
-    }
-  }
-  return false
-}
-
-/**
- * R3-H-3: Strip third-party cookies (and out-of-scope localStorage origins) from `storageState`
- * before seeding a refresher browser context, unless `allowThirdPartyCookies: true` is opted in.
- */
-export function filterStorageStateForRefresh(
-  storageState: PlaywrightStorageState,
-  options: {
-    allowedOrigins: ReadonlySet<string>
-    allowThirdPartyCookies?: boolean
-  },
-): {
-  storageState: PlaywrightStorageState
-  droppedCookiesCount: number
-  droppedOriginsCount: number
-} {
-  const { allowedOrigins, allowThirdPartyCookies = false } = options
-  const keptCookies = allowThirdPartyCookies
-    ? [...storageState.cookies]
-    : storageState.cookies.filter(c => cookieMatchesAllowedOrigins(c.domain, allowedOrigins))
-  const keptOrigins = storageState.origins.filter(entry => {
-    const normalized = normalizeScopeOrigin(entry.origin)
-    return Boolean(normalized && allowedOrigins.has(normalized))
-  })
-  return {
-    storageState: {
-      cookies: keptCookies,
-      origins: keptOrigins,
-    },
-    droppedCookiesCount: storageState.cookies.length - keptCookies.length,
-    droppedOriginsCount: storageState.origins.length - keptOrigins.length,
-  }
-}
-
-function normalizePathnameForMatch(pathname: string): string {
-  const trimmed = pathname.trim()
-  if (!trimmed || trimmed === '/') return '/'
-  return trimmed.endsWith('/') ? trimmed.slice(0, -1) : trimmed
-}
-
-/**
- * R3-H-3: Check whether `verifyPath` on `targetOrigin` matches any path or URL known to have
- * been modified by the active run (preventing automated JS refresh on stored-XSS / mutated routes).
- */
-export function isVerifyPathModifiedByRun(
-  verifyPath: string,
-  targetOrigin: string,
-  modifiedPaths: readonly string[] | ReadonlySet<string>,
-): boolean {
-  if (modifiedPaths == null) {
-    throw new BrowserSessionRefreshBlockedError(
-      'Refusing automated browser session refresh: modifiedPaths is required.',
-      'VERIFY_PATH_MODIFIED',
-    )
-  }
-  const entries = Array.isArray(modifiedPaths) ? modifiedPaths : [...modifiedPaths]
-  if (entries.length === 0) return false
-  const canonicalVerify = canonicalPathAndQuery(verifyPath) ?? verifyPath
-  const verifyPathname = normalizePathnameForMatch(canonicalVerify.split('?', 1)[0] ?? '/')
-  const normalizedTargetOrigin = normalizeScopeOrigin(targetOrigin)
-
-  for (const rawEntry of entries) {
-    if (typeof rawEntry !== 'string') continue
-    const trimmed = rawEntry.trim()
-    if (!trimmed) continue
-    let candidatePath = trimmed
-    if (/^https?:\/\//i.test(trimmed)) {
-      try {
-        const parsed = new URL(trimmed)
-        const entryOrigin = normalizeScopeOrigin(parsed.origin)
-        if (!entryOrigin || !normalizedTargetOrigin || entryOrigin !== normalizedTargetOrigin) continue
-        candidatePath = `${parsed.pathname}${parsed.search}`
-      } catch {
-        continue
-      }
-    }
-    if (candidatePath.endsWith('/*') || candidatePath.endsWith('/**')) {
-      const prefix = normalizePathnameForMatch(candidatePath.replace(/\/\*+$/, ''))
-      if (prefix === '/' || verifyPathname === prefix || verifyPathname.startsWith(`${prefix}/`)) {
-        return true
-      }
-      continue
-    }
-    const canonicalEntry = canonicalPathAndQuery(candidatePath) ?? candidatePath
-    if (canonicalEntry === canonicalVerify) return true
-    const entryPathname = normalizePathnameForMatch(canonicalEntry.split('?', 1)[0] ?? '/')
-    if (entryPathname === verifyPathname) return true
-  }
-  return false
-}
-
 async function installBrowserSessionContextGuards(
   context: PlaywrightContextLike,
   egressPolicy: BrowserSessionEgressPolicy,
@@ -1186,6 +564,23 @@ async function installBrowserSessionContextGuards(
 // 1. Interactive Login Capture via Embedded CDP Screencast
 // ---------------------------------------------------------------------------
 
+/** Facade-owned egress/scope guards the interactive capture runner routes every proxy/route/navigation through. */
+export interface InteractiveCaptureHost {
+  readonly launchDefaultBrowserSessionChromium: typeof launchDefaultBrowserSessionChromium
+  readonly classifyInteractiveCapturedOrigins: typeof classifyInteractiveCapturedOrigins
+  readonly createInteractiveCaptureProxy: typeof createInteractiveCaptureProxy
+  readonly installInteractiveCaptureContextGuards: typeof installInteractiveCaptureContextGuards
+  readonly evaluateInteractiveCaptureOrigin: typeof evaluateInteractiveCaptureOrigin
+}
+
+const INTERACTIVE_CAPTURE_HOST: InteractiveCaptureHost = Object.freeze({
+  launchDefaultBrowserSessionChromium,
+  classifyInteractiveCapturedOrigins,
+  createInteractiveCaptureProxy,
+  installInteractiveCaptureContextGuards,
+  evaluateInteractiveCaptureOrigin,
+})
+
 /**
  * Start a single-use, TTL-bounded interactive Chromium login capture session.
  * Human-driven interactive sign-in allows public HTTPS navigation & subresources (SSO providers,
@@ -1204,427 +599,8 @@ export async function startInteractiveLoginCapture(
   }
   const jpegQuality = Math.max(25, Math.min(95, Math.floor(options.jpegQuality ?? DEFAULT_SCREENCAST_QUALITY)))
   const ttlMs = Math.max(1_000, Math.min(MAX_CAPTURE_TTL_MS, Math.floor(options.ttlMs ?? DEFAULT_CAPTURE_TTL_MS)))
-  const id = `cap_${randomBytes(16).toString('hex')}`
-  const createdAt = Date.now()
-  const expiresAt = createdAt + ttlMs
-
-  const interactivePolicy = {
-    allowLocalLab,
-    ...(options.scopePolicy ? { scopePolicy: options.scopePolicy } : {}),
-  }
-  const initialAllowedOrigins = [
-    targetUrl.origin,
-    ...(options.allowedOrigins ?? []),
-  ]
-  const visitedDocOrigins = new Set<string>()
-  const recordVisitedUrl = (raw: string | undefined) => {
-    if (!raw) return
-    try {
-      const parsed = new URL(raw)
-      if (parsed.protocol !== 'https:' && !(allowLocalLab && parsed.protocol === 'http:')) return
-      const norm = normalizeScopeOrigin(parsed.origin)
-      if (norm) visitedDocOrigins.add(norm)
-    } catch { /* ignore non-HTTP URLs like about:blank / chrome-error:// */ }
-  }
-  recordVisitedUrl(targetUrl.origin)
-
-  const { observedRequestOrigins, headersByOrigin, onRequest } = createInteractiveRequestObserver(
-    origin => visitedDocOrigins.add(origin),
-  )
-
-  let proxy: EgressLoopbackProxy | undefined
-  let browser: PlaywrightBrowserLike | undefined
-  let context: PlaywrightContextLike | undefined
-  let page: PlaywrightPageLike | undefined
-  let cdp: PlaywrightCdpSessionLike | undefined
-
-  const launch = options.launchBrowser ?? launchDefaultBrowserSessionChromium
-  try {
-    proxy = await createInteractiveCaptureProxy({
-      allowLocalLab,
-      scopePolicy: options.scopePolicy,
-      resolveHost: options.resolveHost,
-    })
-    browser = await launch(buildBrowserSessionChromiumLaunchOptions())
-    context = await newHardenedBrowserContext(browser, {
-      viewport,
-      ignoreHTTPSErrors: false,
-      javaScriptEnabled: true,
-      bypassCSP: false,
-      serviceWorkers: 'block',
-      proxy: proxy.proxyConfig,
-    })
-    await installInteractiveCaptureContextGuards(context, interactivePolicy)
-    page = await context.newPage()
-    page.on?.('request', onRequest)
-  } catch (err) {
-    await page?.close().catch(() => undefined)
-    await context?.close().catch(() => undefined)
-    await browser?.close().catch(() => undefined)
-    await proxy?.close().catch(() => undefined)
-    throw err
-  }
-
-  let state: CaptureSessionState = 'active'
-  let latestFrame: ScreencastFrame | null = null
-  let lastKnownUrl = targetUrl.toString()
-  let lastTitle = ''
-  let lastNavigationError: string | null = null
-  let completedMeta: InteractiveCaptureMetadata | null = null
-  const listeners = new Set<(event: CaptureStreamEvent) => void>()
-  let disposing: Promise<void> | null = null
-
-  const emit = (event: CaptureStreamEvent) => {
-    for (const listener of listeners) {
-      try { listener(event) } catch { /* ignore broken subscriber */ }
-    }
-  }
-
-  const cleanupResources = async (nextState: CaptureSessionState, reason?: string) => {
-    if (disposing) return disposing
-    if (state === 'active') state = nextState
-    clearTimeout(ttlTimer)
-    emit({ type: 'status', state, ...(reason ? { reason } : {}) })
-    listeners.clear()
-    options.onClosed?.(id, state)
-
-    disposing = (async () => {
-      try { await cdp?.send('Page.stopScreencast').catch(() => undefined) } catch { /* ignore */ }
-      try { await cdp?.detach?.().catch(() => undefined) } catch { /* ignore */ }
-      await page?.close().catch(() => undefined)
-      await context?.close().catch(() => undefined)
-      await browser?.close().catch(() => undefined)
-      await proxy?.close().catch(() => undefined)
-    })()
-    await disposing
-  }
-
-  const ttlTimer = setTimeout(() => {
-    void cleanupResources('expired', 'Capture session timed out after TTL.')
-  }, ttlMs)
-  ttlTimer.unref?.()
-
-  page.on?.('framenavigated', (frame?: unknown) => {
-    if (state !== 'active' || !page) return
-    if (frame !== undefined && typeof page.mainFrame === 'function') {
-      try {
-        if (frame !== page.mainFrame()) return
-      } catch { /* ignore */ }
-    }
-    const nextUrl = page.url()
-    if (nextUrl) {
-      if (nextUrl.startsWith('http://') || nextUrl.startsWith('https://')) {
-        recordVisitedUrl(nextUrl)
-        if (lastNavigationError) {
-          lastNavigationError = null
-          emit({ type: 'error', message: '' })
-        }
-      }
-      if (nextUrl !== lastKnownUrl) {
-        lastKnownUrl = nextUrl
-        emit({ type: 'url', url: nextUrl })
-      }
-    }
-  })
-
-  if (typeof context.newCDPSession === 'function') {
-    try {
-      cdp = await context.newCDPSession(page)
-      cdp.on('Page.screencastFrame', payload => {
-        const sessionId = payload.sessionId
-        if (sessionId !== undefined && cdp) {
-          void cdp.send('Page.screencastFrameAck', { sessionId }).catch(() => undefined)
-        }
-        if (state !== 'active') return
-        const data = typeof payload.data === 'string' ? payload.data : ''
-        if (!data) return
-        const meta = (payload.metadata && typeof payload.metadata === 'object'
-          ? payload.metadata as Record<string, unknown>
-          : {})
-        const url = page?.url() || lastKnownUrl
-        if (url) {
-          recordVisitedUrl(url)
-          if (url !== lastKnownUrl) {
-            lastKnownUrl = url
-            emit({ type: 'url', url })
-          }
-        }
-        const frame: ScreencastFrame = {
-          data,
-          width: typeof meta.deviceWidth === 'number' && meta.deviceWidth > 0 ? meta.deviceWidth : viewport.width,
-          height: typeof meta.deviceHeight === 'number' && meta.deviceHeight > 0 ? meta.deviceHeight : viewport.height,
-          timestamp: Date.now(),
-          url: lastKnownUrl,
-          ...(lastTitle ? { title: lastTitle } : {}),
-        }
-        latestFrame = frame
-        emit({ type: 'frame', frame })
-      })
-      await cdp.send('Page.startScreencast', {
-        format: 'jpeg',
-        quality: jpegQuality,
-        maxWidth: viewport.width,
-        maxHeight: viewport.height,
-        everyNthFrame: 1,
-      })
-    } catch {
-      // CDP screencast may be unavailable in mock/non-Chromium test harnesses; capture still works.
-    }
-  }
-
-  // Navigate to initial targetOrigin and surface any navigation/network/proxy error cleanly
-  // instead of silently swallowing it into a blank canvas.
-  try {
-    const initialRes = await page.goto(targetUrl.toString(), { waitUntil: 'domcontentloaded', timeout: 15_000 })
-    lastNavigationError = await detectInteractiveProxyResponseError(initialRes, targetUrl.toString())
-  } catch (err) {
-    lastNavigationError = formatInteractiveNavigationError(err, targetUrl.toString())
-  }
-  const initialPageUrl = page.url()
-  if (initialPageUrl && (initialPageUrl.startsWith('http://') || initialPageUrl.startsWith('https://'))) {
-    lastKnownUrl = initialPageUrl
-    recordVisitedUrl(initialPageUrl)
-  } else {
-    lastKnownUrl = targetUrl.toString()
-  }
-  if (typeof page.title === 'function') {
-    lastTitle = await page.title().catch(() => '')
-  }
-
-  const computeMetadata = (storageState?: PlaywrightStorageState): InteractiveCaptureMetadata => {
-    const current = state === 'active' && page ? (page.url() || lastKnownUrl) : lastKnownUrl
-    recordVisitedUrl(current)
-    return classifyInteractiveCapturedOrigins({
-      targetOrigin: targetUrl.origin,
-      initialAllowedOrigins,
-      finalUrl: current,
-      visitedDocOrigins,
-      observedRequestOrigins,
-      storageState,
-      allowLocalLab,
-    })
-  }
-
-  const assertActive = () => {
-    if (state !== 'active') {
-      throw new Error(`Interactive login capture session is no longer active (${state}).`)
-    }
-  }
-
-  return {
-    id,
-    projectId: options.projectId,
-    targetOrigin: targetUrl.origin,
-    createdAt,
-    expiresAt,
-    viewport,
-    get state() {
-      return state
-    },
-    currentUrl() {
-      if (state === 'active' && page) {
-        try {
-          const u = page.url()
-          if (u && (u.startsWith('http://') || u.startsWith('https://'))) {
-            lastKnownUrl = u
-            recordVisitedUrl(u)
-          }
-        } catch { /* ignore */ }
-      }
-      return lastKnownUrl
-    },
-    lastError() {
-      return lastNavigationError
-    },
-    latestFrame() {
-      return latestFrame
-    },
-    captureMetadata() {
-      return completedMeta ?? computeMetadata()
-    },
-    subscribe(listener) {
-      if (state !== 'active') {
-        listener({ type: 'status', state })
-        return () => {}
-      }
-      listeners.add(listener)
-      if (latestFrame) {
-        listener({ type: 'frame', frame: latestFrame })
-      } else {
-        listener({ type: 'url', url: lastKnownUrl })
-      }
-      if (lastNavigationError) {
-        listener({ type: 'error', message: lastNavigationError, url: lastKnownUrl })
-      }
-      return () => {
-        listeners.delete(listener)
-      }
-    },
-    async dispatchMouse(input: CaptureMouseInput): Promise<void> {
-      assertActive()
-      if (!cdp) return
-      const x = Math.max(0, Math.min(viewport.width, Number.isFinite(input.x) ? Math.round(input.x) : 0))
-      const y = Math.max(0, Math.min(viewport.height, Number.isFinite(input.y) ? Math.round(input.y) : 0))
-      const button = input.button ?? (input.type === 'mouseMoved' || input.type === 'mouseWheel' ? 'none' : 'left')
-      const params: Record<string, unknown> = {
-        type: input.type,
-        x,
-        y,
-        button,
-        modifiers: typeof input.modifiers === 'number' ? input.modifiers : 0,
-      }
-      if (input.type === 'mousePressed' || input.type === 'mouseReleased') {
-        params.clickCount = Math.max(1, Math.min(3, Math.floor(input.clickCount ?? 1)))
-      }
-      if (input.type === 'mouseWheel') {
-        params.deltaX = Number.isFinite(input.deltaX) ? input.deltaX : 0
-        params.deltaY = Number.isFinite(input.deltaY) ? input.deltaY : 0
-      }
-      await cdp.send('Input.dispatchMouseEvent', params)
-    },
-    async dispatchKey(input: CaptureKeyInput): Promise<void> {
-      assertActive()
-      if (!cdp) return
-      if (input.type === 'insertText') {
-        if (typeof input.text === 'string' && input.text.length > 0) {
-          await cdp.send('Input.insertText', { text: input.text.slice(0, 4096) })
-        }
-        return
-      }
-      const params: Record<string, unknown> = {
-        type: input.type,
-        modifiers: typeof input.modifiers === 'number' ? input.modifiers : 0,
-      }
-      if (typeof input.key === 'string') params.key = input.key
-      if (typeof input.code === 'string') params.code = input.code
-      if (typeof input.text === 'string') params.text = input.text
-      if (typeof input.windowsVirtualKeyCode === 'number') {
-        params.windowsVirtualKeyCode = input.windowsVirtualKeyCode
-        params.nativeVirtualKeyCode = input.windowsVirtualKeyCode
-      }
-      await cdp.send('Input.dispatchKeyEvent', params)
-    },
-    async navigate(rawUrl: string): Promise<{ url: string }> {
-      assertActive()
-      let parsed: URL
-      try {
-        parsed = new URL(rawUrl.trim())
-      } catch {
-        throw new Error('Navigation URL must be a valid HTTP(S) URL.')
-      }
-      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-        throw new Error('Navigation URL must use http:// or https://.')
-      }
-      if (parsed.username || parsed.password) {
-        throw new Error('Navigation URL must not contain embedded credentials.')
-      }
-      if (parsed.protocol === 'http:' && !allowLocalLab) {
-        throw new Error('Plaintext HTTP navigation is blocked outside local-lab mode.')
-      }
-      assertAllowedBrowserHost(parsed.hostname, allowLocalLab, 'Navigation URL')
-      const verdict = evaluateInteractiveCaptureOrigin(interactivePolicy, parsed.origin, 'GET', parsed)
-      if (!verdict.allowed) {
-        throw new Error(verdict.reason)
-      }
-      try {
-        const navRes = await page!.goto(parsed.toString(), { waitUntil: 'domcontentloaded', timeout: 15_000 })
-        const proxyErr = await detectInteractiveProxyResponseError(navRes, parsed.toString())
-        if (proxyErr) {
-          lastNavigationError = proxyErr
-          emit({ type: 'error', message: proxyErr, url: parsed.toString() })
-          throw new Error(proxyErr)
-        }
-        lastNavigationError = null
-        emit({ type: 'error', message: '' })
-      } catch (err) {
-        const msg = err instanceof Error && (err.message.startsWith('Failed to load ') || err.message.startsWith('Blocked while loading '))
-          ? err.message
-          : formatInteractiveNavigationError(err, parsed.toString())
-        lastNavigationError = msg
-        emit({ type: 'error', message: msg, url: parsed.toString() })
-        throw new Error(msg)
-      }
-      const afterUrl = page!.url()
-      lastKnownUrl = (afterUrl && (afterUrl.startsWith('http://') || afterUrl.startsWith('https://')))
-        ? afterUrl
-        : parsed.toString()
-      recordVisitedUrl(lastKnownUrl)
-      emit({ type: 'url', url: lastKnownUrl })
-      return { url: lastKnownUrl }
-    },
-    async completeCapture(): Promise<BrowserStorageBundle> {
-      assertActive()
-      state = 'completed'
-      try {
-        const rawState = await context!.storageState()
-        const storageState = normalizePlaywrightStorageState(rawState)
-        const meta = computeMetadata(storageState)
-        completedMeta = meta
-
-        // H-8 credential isolation: extract observed auth headers ONLY from first-party app origins
-        // (never from external IdP origins), preferring `verifyOrigin` last so it wins.
-        const appHeaderOrder = [
-          ...meta.capturedAppOrigins.filter(o => o !== meta.verifyOrigin),
-          meta.verifyOrigin,
-        ]
-        const { observedHeaders: headers, observedHeadersByOrigin } = buildObservedHeaderMaps(
-          headersByOrigin, appHeaderOrder, meta.verifyOrigin,
-          () => findJwtInStorage(storageState, new Set<string>(meta.capturedAppOrigins)),
-        )
-        return normalizeBrowserStorageBundle(
-          {
-            v: 1,
-            kind: 'browser_session',
-            targetOrigin: meta.verifyOrigin,
-            capturedAt: Date.now(),
-            storageState,
-            ...(Object.keys(headers).length ? { observedHeaders: headers } : {}),
-            ...(observedHeadersByOrigin ? { observedHeadersByOrigin } : {}),
-          },
-          meta.verifyOrigin,
-        )
-      } finally {
-        await cleanupResources('completed')
-      }
-    },
-    async cancelCapture(): Promise<void> {
-      await cleanupResources('canceled', 'Capture session canceled by operator.')
-    },
-    async dispose(): Promise<void> {
-      await cleanupResources(state === 'active' ? 'canceled' : state)
-    },
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Server-Side Capture Escrow (Single-Use captureToken, Project-Bound, 5m TTL)
-// ---------------------------------------------------------------------------
-
-export interface CaptureSummary {
-  targetOrigin: string
-  capturedAt: number
-  cookieCount: number
-  originCount: number
-  /** Safe non-secret list of origins present in storageState (never localStorage values). */
-  origins: string[]
-  /** Safe non-secret list of observed auth header names (never header values). */
-  headerNames: string[]
-  hasAuthorizationHeader: boolean
-  /** Exact signed-in origin captured when the operator completed login. */
-  verifyOrigin: string
-  /** Exact signed-in pathname (+ query) captured when the operator completed login. */
-  verifyPath: string
-  /** First-party app origins visited during interactive sign-in. */
-  capturedAppOrigins: string[]
-  /** Auth/IdP origins visited or used during interactive sign-in (operator-approved). */
-  capturedIdpOrigins: string[]
-}
-
-export interface EscrowedCapture {
-  readonly captureToken: string
-  readonly projectId: string
-  readonly expiresAt: number
-  readonly summary: CaptureSummary
+  const geometry = { allowLocalLab, targetUrl, viewport, jpegQuality, ttlMs }
+  return await runInteractiveLoginCapture(INTERACTIVE_CAPTURE_HOST, options, geometry)
 }
 
 interface CaptureEscrowRecord {
@@ -1634,40 +610,6 @@ interface CaptureEscrowRecord {
   readonly createdAt: number
   readonly expiresAt: number
   readonly timer: ReturnType<typeof setTimeout>
-}
-
-export function summarizeBrowserStorageBundle(
-  bundle: BrowserStorageBundle,
-  metadata?: Partial<InteractiveCaptureMetadata>,
-): CaptureSummary {
-  const originSet = new Set<string>()
-  for (const entry of bundle.storageState.origins) {
-    if (entry.origin) originSet.add(entry.origin)
-  }
-  const headerNames = Object.keys(bundle.observedHeaders ?? {}).sort()
-  const verifyOrigin = metadata?.verifyOrigin || bundle.targetOrigin
-  const verifyPath = metadata?.verifyPath && metadata.verifyPath.startsWith('/') && !metadata.verifyPath.startsWith('//')
-    ? metadata.verifyPath
-    : '/'
-  const capturedAppOrigins = metadata?.capturedAppOrigins && metadata.capturedAppOrigins.length > 0
-    ? [...new Set(metadata.capturedAppOrigins)]
-    : [verifyOrigin]
-  const capturedIdpOrigins = metadata?.capturedIdpOrigins
-    ? [...new Set(metadata.capturedIdpOrigins)]
-    : []
-  return {
-    targetOrigin: bundle.targetOrigin,
-    capturedAt: bundle.capturedAt,
-    cookieCount: bundle.storageState.cookies.length,
-    originCount: bundle.storageState.origins.length,
-    origins: [...originSet].sort(),
-    headerNames,
-    hasAuthorizationHeader: Boolean(bundle.observedHeaders?.Authorization),
-    verifyOrigin,
-    verifyPath,
-    capturedAppOrigins,
-    capturedIdpOrigins,
-  }
 }
 
 /**

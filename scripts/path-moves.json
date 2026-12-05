@@ -70,7 +70,7 @@
       "wave": "W1",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "e9e03617a2c1327b04eee6a3af5de4236519cce0e98710fbf81c81a84a521384"
+      "astFingerprint": "f934d9491b16d74f971854fe77ac11ca68a06dc0af0b86504a307e31c345dac3"
     },
     {
       "from": "src/server/world-graph.ts",
@@ -94,7 +94,7 @@
       "wave": "W1",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "95f575ef29ed8690ddbb0410d860ded0af42e802002c3c2062742b126f869954"
+      "astFingerprint": "d2802f585d55ee55cf708a97d7b3334f384d949e46d0de4fee1d4a286e71e432"
     },
     {
       "from": "src/server/route-template.ts",
@@ -272,7 +272,7 @@
       "wave": "W2",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "3cdf1539314725535ad01f83478466c6e2d939188324359759bf37ab8c007eed"
+      "astFingerprint": "e5931b146f52c13746677c9a19a64190f406cc733760794e827a4b7fb6f7fb9e"
     },
     {
       "from": "src/server/request-admission.ts",
@@ -431,7 +431,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "3a26588087bf200cc0a2688625a6592ee1de7b6c179a9ee33337e5737fcc6d7c"
+      "astFingerprint": "3259e78669fc79014402b16d86ea94aee4a3e6cafb4ef5b3b01f828f4efac16d"
     },
     {
       "from": "src/server/exec-worker-runner.ts",
@@ -479,7 +479,7 @@
       "wave": "W4",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "9e5b8d140baebe78d1e683e235f7d1f15b9f44d956f7c8492736ba2268f29844"
+      "astFingerprint": "86f9dcabb9f4df459272a511c444b3af7b86c64b0d3aebcd0fdbd1b9790e611a"
     },
     {
       "from": "src/server/floor-recipe-engine.ts",
@@ -487,7 +487,7 @@
       "wave": "W4",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "c76ce83fb61044b843769728492c0878c43da3ab5f9de72f55c87e1a7b1e7702"
+      "astFingerprint": "c633653316f053ecc3077cf34b0589ae65f8136ffebe93cdb4e6377c9023904b"
     },
     {
       "from": "src/server/replay-verifier.ts",
@@ -503,7 +503,7 @@
       "wave": "W4",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "98ac0f72e3cd586e80d1d3e302ff0070991313937da8da19e09f6cb13863b97f"
+      "astFingerprint": "af7a4bfcdff53df041d6e6403b37b0668278883179cd629812e3c89b8facbbe6"
     },
     {
       "from": "src/server/verify-rpc.ts",
@@ -511,7 +511,7 @@
       "wave": "W4",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "329cac4033f9354395fa741c4cf96c86b6530a06fa4510892dc4ee37ad46d953"
+      "astFingerprint": "17e82ad2a6847333592e7d26c790a0cb429ba07ef6a71168d47341861b9665c7"
     },
     {
       "from": "src/server/verify-support.ts",

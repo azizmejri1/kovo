@@ -37,7 +37,7 @@ import type {
 } from '../../storage/oob-relay.ts'
 import { attempt, reportDegradedStages, stageFailureTelemetry, stageFault, stageOk } from '../../core/result/stage-result.ts'
 import type { StageFailure, StageResult } from '../../core/result/stage-result.ts'
-import { cancelOobDrainForRun } from '../../orchestration/assignments/oob-drain.ts'
+import { cancelOobDrainForRun } from '../../core/ports/oob-drain.ts'
 import { redact, redactHeaders } from '../../redact.ts'
 import type { NamedSecret } from '../../redact.ts'
 import { assertValidRunId } from '../../run-context.ts'

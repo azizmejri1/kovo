@@ -11,18 +11,14 @@ import { isProfileHealthy, resolveProfilePoolForRole, type ResolvedModelProfile 
 import { providerOptionsFor } from '../../provider-runtime-policy.ts'
 import { providerPool, type TelemetryCallback, type UsageCallback } from '../../runtime/llm/provider.ts'
 import { type NamedSecret, redact } from '../../redact.ts'
-import { isNextAppRouterUrlLessSegment } from '../../core/url/next-app-route.ts'
 import {
   diffMiddlewarePolicies,
   resolveRouteForLocation,
-  resolveRouteSinkPaths,
 } from '../graph/program-graph.ts'
 import type {
   ProgramGraph,
   ProgramNode,
   ProgramRoute,
-  ProgramSinkKind,
-  RouteSinkPath,
   StaticCodeLead,
 } from '../graph/program-graph.ts'
 import {
@@ -37,6 +33,100 @@ import type {
   WorkerBackend,
   WorkerSession,
 } from '../../runtime/sandbox/worker-backend.ts'
+import {
+  type AuditSinkKind,
+  type CallGraphEdge,
+  type CallGraphIndex,
+  type CallGraphNode,
+  type GitSecurityCommitSignal,
+  type RepoContextSummary,
+  type ResolvedEntrypoint,
+  type SemanticAuditLlmCall,
+  type SemanticAuditWarning,
+  type SinkBackwardPath,
+  projectSecuritySpecInvariantSchema,
+  projectSecuritySpecSanitizerSchema,
+  projectSecuritySpecSinkSchema,
+  projectSecuritySpecSourceSchema,
+} from './semantic-audit-types.ts'
+import {
+  type DynamicRuleSpec,
+  FORBIDDEN_RULE_TEXT_RE,
+  MAX_REGEX_LENGTH,
+  type ValidatedDynamicRule,
+  type VariantSweepQuery,
+  YAML_ANCHOR_ALIAS_RE,
+  YAML_TAG_RE,
+  checkPatternSafety,
+  dynamicRuleSpecSchema,
+  normalizeRepoIdentifier,
+  sanitizeGitDiffBase,
+  serializeAstGrepRule,
+  serializeOpengrepRule,
+  stripJsonFences,
+} from './semantic-audit-rules.ts'
+import {
+  EXT_TO_LANG,
+  PROGRAM_SINK_KIND_MAP,
+  SAFE_TAGGED_SQL_RE,
+  type SinkQualification,
+  UNSAFE_RAW_SQL_RE,
+  combineCallGraphs,
+  dedupeGuards,
+  detectRepoStackFromSnippets,
+  evidenceForCallGraphChain,
+  evidenceForProgramRoute,
+  extractBalancedParen,
+  formatAuditError,
+  hasDynamicConcat,
+  isConstantExpr,
+  isStringLiteral,
+  lookupSource,
+  makeSuspectFingerprint,
+  mapSinkToSpecialist,
+  pickApprovedOrigin,
+  reconcileSuspectWithEndpoints,
+  routeTemplateParamNames,
+  splitTopLevelArgs,
+} from './semantic-audit-helpers.ts'
+
+// Public surface split into cohesive sub-modules; re-exported here so every importer keeps one stable path.
+export {
+  auditSinkKindSchema,
+  projectSecuritySpecInvariantSchema,
+  projectSecuritySpecSanitizerSchema,
+  projectSecuritySpecSinkSchema,
+  projectSecuritySpecSourceSchema,
+} from './semantic-audit-types.ts'
+export type {
+  AuditSinkKind,
+  CallGraphEdge,
+  CallGraphIndex,
+  CallGraphNode,
+  GitSecurityCommitSignal,
+  RepoContextSummary,
+  ResolvedEntrypoint,
+  ResolvedEntrypointHop,
+  SemanticAuditLlmCall,
+  SemanticAuditPipelineOptions,
+  SemanticAuditWarning,
+  SinkBackwardPath,
+} from './semantic-audit-types.ts'
+export {
+  MAX_REGEX_LENGTH,
+  dynamicRuleSpecSchema,
+  normalizeRepoIdentifier,
+  sanitizeGitDiffBase,
+} from './semantic-audit-rules.ts'
+export type { DynamicRuleSpec, ValidatedDynamicRule, VariantSweepQuery } from './semantic-audit-rules.ts'
+export {
+  codeAuditSuspectLocationKey,
+  combineCallGraphs,
+  dedupeCodeAuditSuspects,
+  normalizeReconRoute,
+  reconcileSuspectWithEndpoints,
+  routeTemplateParamNames,
+} from './semantic-audit-helpers.ts'
 
 // ============================================================================
 // Constants & Security Guardrails
@@ -47,37 +137,12 @@ export const DEFAULT_AUDIT_SUSPECTS_BUDGET = 40
 export const MAX_DYNAMIC_RULES_PER_STAGE = 24
 export const MAX_GIT_COMMITS_TO_MINE = 200
 export const MAX_VARIANT_MATCHES_PER_FINDING = 40
-export const MAX_REGEX_LENGTH = 256
 
-const SAFE_REPO_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}(?:\/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}){0,3}$/
-const SAFE_GIT_REF_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$/
-const SAFE_RULE_ID_RE = /^[a-z0-9][a-z0-9._-]{2,96}$/i
 const SECURITY_COMMIT_RE = /\b(?:fix(?:e[sd])?|patch|vuln(?:erability)?|cve-\d{4}-\d+|cwe-\d+|auth(?:z|entication)?|perm(?:ission)?|idor|bola|bfla|csrf|xsrf|xss|sqli|sql\s*injection|ssrf|xxe|ssti|rce|bypass|sanitiz(?:e|er|ation)|escap(?:e|ing)|tenant|ownership|rbac|acl|jwt|oauth|redirect|traversal|prototype\s*pollution|mass\s*assignment|race)\b/i
 
 // ============================================================================
 // Zod Schemas & TypeScript Interfaces
 // ============================================================================
-
-export const auditSinkKindSchema = z.enum([
-  'api_route',
-  'server_action',
-  'webhook',
-  'db_query',
-  'outbound_fetch',
-  'redirect',
-  'postmessage_iframe',
-  'upload_storage',
-  'auth_config',
-  'other',
-])
-export type AuditSinkKind = z.infer<typeof auditSinkKindSchema>
-
-export const projectSecuritySpecSourceSchema = z.object({
-  name: z.string().trim().min(1).max(120),
-  kind: z.enum(['http_param', 'http_header', 'http_body', 'cookie', 'server_action_arg', 'graphql_arg', 'webhook_payload', 'ws_message', 'env_or_file']),
-  patterns: z.array(z.string().trim().min(1).max(200)).min(1).max(16),
-  framework: z.string().trim().max(64).optional(),
-})
 
 export const projectSecuritySpecGuardSchema = z.object({
   name: z.string().trim().min(1).max(120),
@@ -85,29 +150,6 @@ export const projectSecuritySpecGuardSchema = z.object({
   patterns: z.array(z.string().trim().min(1).max(200)).min(1).max(16),
   enforces: z.string().trim().min(1).max(240),
   file: z.string().trim().max(300).optional(),
-})
-
-export const projectSecuritySpecSanitizerSchema = z.object({
-  name: z.string().trim().min(1).max(120),
-  protectsAgainst: z.array(z.string().trim().min(1).max(64)).min(1).max(8),
-  patterns: z.array(z.string().trim().min(1).max(200)).min(1).max(16),
-})
-
-export const projectSecuritySpecSinkSchema = z.object({
-  name: z.string().trim().min(1).max(120),
-  sinkKind: auditSinkKindSchema,
-  cwe: z.string().trim().regex(/^CWE-\d{1,5}$/).optional(),
-  patterns: z.array(z.string().trim().min(1).max(200)).min(1).max(16),
-  severity: z.enum(['critical', 'high', 'medium', 'low']).default('high'),
-})
-
-export const projectSecuritySpecInvariantSchema = z.object({
-  id: z.string().trim().min(1).max(80),
-  description: z.string().trim().min(1).max(400),
-  appliesTo: z.string().trim().min(1).max(160),
-  requiredGuard: z.string().trim().min(1).max(160),
-  cwe: z.string().trim().regex(/^CWE-\d{1,5}$/).default('CWE-862'),
-  severity: z.enum(['critical', 'high', 'medium', 'low']).default('high'),
 })
 
 export const projectSecuritySpecSchema = z.object({
@@ -126,78 +168,7 @@ export const projectSecuritySpecSchema = z.object({
 })
 export type ProjectSecuritySpec = z.output<typeof projectSecuritySpecSchema>
 
-export const dynamicRuleSpecSchema = z.object({
-  id: z.string().trim().regex(SAFE_RULE_ID_RE),
-  engine: z.enum(['opengrep', 'ast-grep']),
-  languages: z.array(z.string().trim().regex(/^[a-z0-9_-]{1,32}$/i)).min(1).max(6),
-  severity: z.enum(['critical', 'high', 'medium', 'low']).default('high'),
-  cwe: z.string().trim().regex(/^CWE-\d{1,5}$/).optional(),
-  sinkKind: auditSinkKindSchema.default('other'),
-  message: z.string().trim().min(3).max(400),
-  mode: z.enum(['pattern', 'taint']).default('pattern'),
-  patterns: z.array(z.string().trim().min(3).max(1000)).max(8).optional(),
-  excludePatterns: z.array(z.string().trim().min(3).max(500)).max(6).optional(),
-  taintSources: z.array(z.string().trim().min(3).max(500)).max(8).optional(),
-  taintSinks: z.array(z.string().trim().min(3).max(500)).max(8).optional(),
-  taintSanitizers: z.array(z.string().trim().min(3).max(500)).max(8).optional(),
-  metavariableRegex: z.record(
-    z.string().regex(/^\$[A-Z0-9_]{1,32}$/),
-    z.string().min(1).max(MAX_REGEX_LENGTH),
-  ).optional(),
-})
-export type DynamicRuleSpec = z.output<typeof dynamicRuleSpecSchema>
-
-export interface ValidatedDynamicRule {
-  spec: DynamicRuleSpec
-  yaml: string
-  sha256: string
-}
-
-export interface CallGraphNode {
-  id: string
-  file: string
-  line: number
-  endLine?: number
-  symbol: string
-  kind: 'entrypoint' | 'function' | 'middleware' | 'sink' | 'guard' | 'sanitizer'
-  httpMethod?: string
-  routePath?: string
-  sinkKind?: AuditSinkKind
-  guards: string[]
-  sanitizers: string[]
-  calls: string[]
-  /** Sink taint qualification when source is available (`false` = constant/parameterized/safe). */
-  taintQualified?: boolean
-  taintReason?: string
-}
-
-export interface CallGraphEdge {
-  fromId: string
-  toId: string
-  file: string
-  line: number
-}
-
-export interface SemanticAuditWarning {
-  stage:
-    | 'stage1_context'
-    | 'stage1_spec_llm'
-    | 'stage1_dynamic_rules'
-    | 'stage2_call_graph'
-    | 'stage3_git_miner'
-    | 'variant_sweep'
-    | 'pipeline'
-  repo?: string
-  analyzer?: string
-  message: string
-}
-
 const MAX_SEMANTIC_AUDIT_WARNINGS = 64
-
-function formatAuditError(err: unknown, secrets: readonly NamedSecret[] = []): string {
-  const raw = err instanceof Error ? err.message : String(err ?? 'unknown error')
-  return redact(raw.replace(/\s+/g, ' ').trim().slice(0, 240), secrets) || 'unknown error'
-}
 
 function pushAuditWarning(
   warnings: SemanticAuditWarning[],
@@ -205,43 +176,6 @@ function pushAuditWarning(
 ): void {
   if (warnings.length >= MAX_SEMANTIC_AUDIT_WARNINGS) return
   warnings.push(warning)
-}
-
-export interface CallGraphIndex {
-  repo: string
-  filesScanned: number
-  nodes: CallGraphNode[]
-  edges: CallGraphEdge[]
-  analyzerSource: 'worker_analyzer' | 'offline_script_fallback'
-  /** Structured analyzer degradation warnings (replaces silent catch swallowing). */
-  warnings?: SemanticAuditWarning[]
-}
-
-export interface SinkBackwardPath {
-  entrypointId: string
-  entrypointSymbol: string
-  entrypointFile: string
-  entrypointLine: number
-  routeOrAction: string
-  httpMethod?: string
-  sinkId: string
-  sinkSymbol: string
-  sinkFile: string
-  sinkLine: number
-  sinkKind: AuditSinkKind
-  callChain: string[]
-  dominatingGuards: string[]
-  partialGuards: string[]
-  dominatingSanitizers: string[]
-  /** Missing authorization/tenant guard on an auth-sensitive route. */
-  isAuthUnguarded: boolean
-  /** Missing input sanitizer on an injection-capable sink. */
-  isInjectionUnsanitized: boolean
-  /** Either independent finding above (aggregate, backwards-compatible). */
-  isUnguardedPath: boolean
-  /** Source-backed taint qualification (`false` = provably constant/parameterized/safe sink). */
-  taintQualified?: boolean
-  taintReason?: string
 }
 
 export interface SemanticAuditSuspect {
@@ -274,23 +208,6 @@ export interface SemanticAuditSuspect {
   /** Phase-0 live endpoint that this suspect reconciles to (when discovered). */
   reconciledEndpoint?: string
   data: CodeAuditSuspectData
-}
-
-export interface GitSecurityCommitSignal {
-  commitSha: string
-  subject: string
-  committedAt?: string
-  matchedKeywords: string[]
-  touchedFiles: string[]
-  removedChecksOrGuards: string[]
-  /** Exact removed-guard locations parsed from `git show --unified=3`. */
-  removedGuardLocations?: Array<{ file: string; line: number; snippet: string }>
-  candidatePatterns: Array<{
-    file: string
-    line: number
-    snippet: string
-    reason: string
-  }>
 }
 
 const REMOVED_GUARD_RE = /\b(?:auth|authorize|authenticate|require[A-Z_]|require\s*\(|session|permission|ownership|tenant(?:Id|_id)?|org(?:Id|_id)?|csrf|xsrf|sanitiz|escape|validate|validateOrThrow|allowlist|whitelist|isAdmin|role|roles|acl|rbac|policy|req\.user|currentUser)\b/i
@@ -336,14 +253,6 @@ export interface GitHistoryMiningResult {
   warnings?: SemanticAuditWarning[]
 }
 
-export interface VariantSweepQuery {
-  id: string
-  engine: 'opengrep' | 'ast-grep'
-  description: string
-  rule: ValidatedDynamicRule
-  callGraphSymbol?: string
-}
-
 export interface VariantSweepResult {
   findingId: string
   repo: string
@@ -353,10 +262,6 @@ export interface VariantSweepResult {
   newSuspects: SemanticAuditSuspect[]
   warnings?: SemanticAuditWarning[]
   durationMs: number
-}
-
-export interface SemanticAuditLlmCall {
-  (prompt: { systemPrompt: string; userPrompt: string }): Promise<string>
 }
 
 export interface SemanticAuditContext {
@@ -382,17 +287,6 @@ export interface SemanticAuditContext {
   signal: AbortSignal
 }
 
-export interface SemanticAuditPipelineOptions {
-  suspectBudget?: number
-  enableStage1Llm?: boolean
-  enableStage3GitMiner?: boolean
-  gitMaxCommits?: number
-  gitDiffBase?: string
-  persistToStore?: boolean
-  /** Optional Phase A StaticWorkspaceSnapshot (overrides ctx.staticSnapshot when supplied). */
-  staticSnapshot?: StaticWorkspaceSnapshot
-}
-
 export interface SemanticAuditPipelineResult {
   specsByRepo: Record<string, ProjectSecuritySpec>
   dynamicRulesCount: number
@@ -413,14 +307,6 @@ export interface SemanticAuditPipelineResult {
 // Validation & Sanitization Layer
 // ============================================================================
 
-export function normalizeRepoIdentifier(raw: string): string {
-  const clean = raw.trim().replace(/^\/repos\//, '').replace(/\/+$/, '')
-  if (!clean || /[\0\r\n\\]/.test(clean) || clean.startsWith('/') || clean.split('/').includes('..') || !SAFE_REPO_ID_RE.test(clean)) {
-    throw new Error(`Invalid repository identifier: ${raw}`)
-  }
-  return clean
-}
-
 export function validateSafeRegex(pattern: string): { ok: true } | { ok: false; reason: string } {
   if (!pattern || typeof pattern !== 'string') return { ok: false, reason: 'Regex pattern must be non-empty.' }
   if (pattern.length > MAX_REGEX_LENGTH) return { ok: false, reason: `Regex exceeds ${MAX_REGEX_LENGTH} character limit.` }
@@ -436,103 +322,6 @@ export function validateSafeRegex(pattern: string): { ok: true } | { ok: false; 
     return { ok: false, reason: 'Invalid regular expression syntax.' }
   }
   return { ok: true }
-}
-
-const FORBIDDEN_RULE_TEXT_RE = /(?:^|\n)\s*(?:fix|fix-regex|paths|metadata)\s*:|https?:\/\/|\x00/i
-const YAML_ANCHOR_ALIAS_RE = /(?:^|\s)[&*][a-zA-Z0-9_-]+/
-const YAML_TAG_RE = /!![a-zA-Z0-9_:-]+/
-const TRIVIAL_WILDCARD_RE = /^(?:\$[A-Z0-9_]+|\.{3}|\$\$\$|\*+|\.\*|\.\+)$/
-
-function checkPatternSafety(p: string): string | null {
-  if (!p || p.length < 3) return 'Pattern too short.'
-  if (TRIVIAL_WILDCARD_RE.test(p.trim())) return `Overly broad wildcard pattern "${p.trim()}" rejected.`
-  if (FORBIDDEN_RULE_TEXT_RE.test(p)) return 'Pattern contains forbidden directive or URL.'
-  if (YAML_TAG_RE.test(p)) return 'Custom YAML tags (!!) are not allowed.'
-  if (/(?:^|\s)&[a-zA-Z_][a-zA-Z0-9_-]*\b|\*[a-zA-Z_][a-zA-Z0-9_-]*\b/.test(p) && !p.includes('SELECT *') && !p.includes('* FROM')) {
-    return 'YAML anchors/aliases (&/*) are not allowed.'
-  }
-  return null
-}
-
-function serializeOpengrepRule(spec: DynamicRuleSpec): string {
-  const ogSev = spec.severity === 'critical' || spec.severity === 'high' ? 'ERROR' : spec.severity === 'medium' ? 'WARNING' : 'INFO'
-  const lines: string[] = [
-    'rules:',
-    `  - id: ${JSON.stringify(spec.id)}`,
-    `    languages: [${spec.languages.map(l => JSON.stringify(l)).join(', ')}]`,
-    `    severity: ${ogSev}`,
-    `    message: ${JSON.stringify(spec.message)}`,
-    '    metadata:',
-    `      sinkKind: ${JSON.stringify(spec.sinkKind)}`,
-  ]
-  if (spec.cwe) lines.push(`      cwe: ${JSON.stringify(spec.cwe)}`)
-
-  if (spec.mode === 'taint' && spec.taintSources?.length && spec.taintSinks?.length) {
-    lines.push('    mode: taint')
-    lines.push('    pattern-sources:')
-    for (const s of spec.taintSources) lines.push(`      - pattern: ${JSON.stringify(s)}`)
-    if (spec.taintSanitizers?.length) {
-      lines.push('    pattern-sanitizers:')
-      for (const sn of spec.taintSanitizers) lines.push(`      - pattern: ${JSON.stringify(sn)}`)
-    }
-    lines.push('    pattern-sinks:')
-    for (const sk of spec.taintSinks) lines.push(`      - pattern: ${JSON.stringify(sk)}`)
-  } else {
-    const patterns = spec.patterns ?? []
-    if (spec.excludePatterns?.length || (spec.metavariableRegex && Object.keys(spec.metavariableRegex).length > 0)) {
-      lines.push('    patterns:')
-      if (patterns.length === 1) {
-        lines.push(`      - pattern: ${JSON.stringify(patterns[0])}`)
-      } else {
-        lines.push('      - pattern-either:')
-        for (const p of patterns) lines.push(`          - pattern: ${JSON.stringify(p)}`)
-      }
-      for (const ex of spec.excludePatterns ?? []) {
-        lines.push(`      - pattern-not: ${JSON.stringify(ex)}`)
-      }
-      for (const [mvar, re] of Object.entries(spec.metavariableRegex ?? {})) {
-        lines.push('      - metavariable-regex:')
-        lines.push(`          metavariable: ${JSON.stringify(mvar)}`)
-        lines.push(`          regex: ${JSON.stringify(re)}`)
-      }
-    } else if (patterns.length === 1) {
-      lines.push(`    pattern: ${JSON.stringify(patterns[0])}`)
-    } else {
-      lines.push('    pattern-either:')
-      for (const p of patterns) lines.push(`      - pattern: ${JSON.stringify(p)}`)
-    }
-  }
-  return lines.join('\n') + '\n'
-}
-
-function serializeAstGrepRule(spec: DynamicRuleSpec): string {
-  const sgLangMap: Record<string, string> = {
-    typescript: 'typescript', ts: 'typescript', tsx: 'tsx',
-    javascript: 'javascript', js: 'javascript', jsx: 'jsx',
-    python: 'python', py: 'python', go: 'go', java: 'java',
-  }
-  const lang = sgLangMap[spec.languages[0].toLowerCase()] ?? spec.languages[0].toLowerCase()
-  const sgSev = spec.severity === 'critical' || spec.severity === 'high' ? 'error' : spec.severity === 'medium' ? 'warning' : 'info'
-  const patterns = spec.patterns ?? []
-  const lines: string[] = [
-    `id: ${JSON.stringify(spec.id)}`,
-    `language: ${JSON.stringify(lang)}`,
-    `severity: ${sgSev}`,
-    `message: ${JSON.stringify(spec.message)}`,
-    'rule:',
-  ]
-  if (patterns.length === 1) {
-    lines.push(`  pattern: ${JSON.stringify(patterns[0])}`)
-  } else {
-    lines.push('  any:')
-    for (const p of patterns) lines.push(`    - pattern: ${JSON.stringify(p)}`)
-  }
-  if (spec.excludePatterns?.length) {
-    lines.push('  not:')
-    lines.push('    any:')
-    for (const ex of spec.excludePatterns) lines.push(`      - pattern: ${JSON.stringify(ex)}`)
-  }
-  return lines.join('\n') + '\n'
 }
 
 export function validateAndSerializeDynamicRule(
@@ -605,30 +394,9 @@ export function validateRawRuleYaml(yamlText: string, engine: 'opengrep' | 'ast-
   return { ok: true }
 }
 
-export function sanitizeGitDiffBase(ref?: string): string | undefined {
-  if (ref === undefined) return undefined
-  const clean = ref.trim()
-  if (!clean) return undefined
-  if (clean.startsWith('-') || clean.includes('..') || clean.includes('@{') || /[~^:\s\\*?\[\x00-\x1f]/.test(clean) || !SAFE_GIT_REF_RE.test(clean)) {
-    throw new Error(`Unsafe git diff base ref rejected: ${ref}`)
-  }
-  return clean
-}
-
 // ============================================================================
 // Stage 1: IRIS-Style ProjectSecuritySpec + Dynamic Rule Generation
 // ============================================================================
-
-export interface RepoContextSummary {
-  repo: string
-  filesScanned: number
-  languages: string[]
-  frameworks: string[]
-  ormLibraries: string[]
-  authLibraries: string[]
-  snippets: Array<{ file: string; excerpt: string }>
-  warnings?: SemanticAuditWarning[]
-}
 
 export function createReasoningLlmCall(
   profiles: readonly ResolvedModelProfile[],
@@ -677,40 +445,6 @@ export function createReasoningLlmCall(
     }
     return out.trim()
   }
-}
-
-function detectRepoStackFromSnippets(snippets: ReadonlyArray<{ file: string; excerpt: string }>): {
-  frameworks: string[]
-  ormLibraries: string[]
-  authLibraries: string[]
-} {
-  const combined = snippets.map(s => `${s.file}\n${s.excerpt}`).join('\n')
-  const frameworks: string[] = []
-  const ormLibraries: string[] = []
-  const authLibraries: string[] = []
-  if (/next\/server|NextResponse|__NEXT_DATA__|next\.config/i.test(combined)) frameworks.push('nextjs')
-  if (/\bexpress\b|app\.(?:get|post|put|delete)\(/i.test(combined)) frameworks.push('express')
-  if (/\bfastify\b/i.test(combined)) frameworks.push('fastify')
-  if (/@Controller|@Injectable|NestFactory/i.test(combined)) frameworks.push('nestjs')
-  if (/\bFastAPI\b|APIRouter/i.test(combined)) frameworks.push('fastapi')
-  if (/\bFlask\b|render_template_string/i.test(combined)) frameworks.push('flask')
-  if (/\bdjango\b/i.test(combined)) frameworks.push('django')
-  if (/prisma|\$queryRawUnsafe/i.test(combined)) ormLibraries.push('prisma')
-  if (/drizzle-orm/i.test(combined)) ormLibraries.push('drizzle')
-  if (/\bsequelize\b/i.test(combined)) ormLibraries.push('sequelize')
-  if (/\btypeorm\b/i.test(combined)) ormLibraries.push('typeorm')
-  if (/sqlalchemy/i.test(combined)) ormLibraries.push('sqlalchemy')
-  if (/next-auth|NextAuth/i.test(combined)) authLibraries.push('nextauth')
-  if (/@clerk/i.test(combined)) authLibraries.push('clerk')
-  if (/jsonwebtoken|PyJWT|jwt\.verify/i.test(combined)) authLibraries.push('jwt')
-  if (/passport/i.test(combined)) authLibraries.push('passport')
-  return { frameworks, ormLibraries, authLibraries }
-}
-
-const EXT_TO_LANG: Record<string, string> = {
-  '.ts': 'typescript', '.tsx': 'typescript',
-  '.js': 'javascript', '.jsx': 'javascript', '.mjs': 'javascript', '.cjs': 'javascript',
-  '.py': 'python', '.go': 'go', '.java': 'java', '.php': 'php', '.rb': 'ruby',
 }
 
 function fileSecurityRelevance(relPath: string): number {
@@ -920,16 +654,6 @@ export function inferProjectSecuritySpecDeterministic(
   })
 
   return { spec, candidateRules }
-}
-
-function stripJsonFences(raw: string): string {
-  const trimmed = raw.trim()
-  const fence = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i)
-  if (fence) return fence[1].trim()
-  const start = trimmed.indexOf('{')
-  const end = trimmed.lastIndexOf('}')
-  if (start >= 0 && end > start) return trimmed.slice(start, end + 1)
-  return trimmed
 }
 
 export async function extractProjectSecuritySpecAndRules(
@@ -1156,92 +880,9 @@ const SINK_CALL_PATTERNS: Partial<Record<AuditSinkKind, RegExp>> = {
   upload_storage: /\b(?:readFileSync|readFile|writeFileSync|writeFile|createReadStream|createWriteStream|FileInputStream|Files\.(?:read|write|newInputStream)|os\.(?:Open|ReadFile|WriteFile)|open)[ \t]{0,8}\(/,
   other: /\b(?:execSync|execFile|exec|spawnSync|spawn|os\.system|subprocess\.(?:run|call|Popen|check_output)|render_template_string|render_template|ejs\.render|pug\.render|res\.render|renderTemplate|renderToString|render|sendFile|system)[ \t]{0,8}\(/,
 }
-const SAFE_TAGGED_SQL_RE = /(?:\$queryRaw|\$executeRaw|\bsql)[ \t]*`/
-const UNSAFE_RAW_SQL_RE = /(?:\$queryRawUnsafe|\$executeRawUnsafe|sql\.raw|whereRaw|havingRaw|orderByRaw|unsafeExec|rawExec|execSql)\s*\(/i
 const UNTRUSTED_INPUT_RE = /\b(?:req\.(?:params|query|body|headers|cookies|url|originalUrl|path|file|files)|request\.(?:args|form|json|data|values|headers|cookies|GET|POST|query_params)|ctx\.(?:request|params|query|body)|searchParams\.get|formData\s*\(|c\.(?:Param|Query|PostForm|ShouldBind)|r\.URL\.Query|r\.FormValue|chi\.URLParam|getParameter\s*\(|params\s*\[)|@(?:Param|Query|Body|Headers|PathVariable|RequestParam|RequestBody)\b/
 const SANITIZER_CALL_RE = /\b(parseInt|Number|parseFloat|Boolean|encodeURIComponent|path\.basename|DOMPurify\.sanitize|escapeHtml|int|float|strconv\.Atoi|Integer\.parseInt|UUID\.fromString)\s*\(/g
 const DIRECT_SANITIZER_WRAP_RE = /^(?:parseInt|Number|parseFloat|Boolean|encodeURIComponent|path\.basename|int|float|strconv\.Atoi|Integer\.parseInt|UUID\.fromString)\s*\(/
-const DYNAMIC_STRING_OP_RE = /\$\{|\.format\s*\(|fmt\.Sprintf\s*\(|String\.format\s*\(|#\{|^[rfRF]{1,2}["'][\s\S]*\{/
-const CONSTANT_PATH_JOIN_RE = /^(?:path\.)?(?:join|resolve)\s*\(([\s\S]*)\)$/
-const CONSTANT_DIR_TOKEN_RE = /^(?:__dirname|__filename|import\.meta\.dirname|process\.cwd\(\))$/
-
-/** Single-pass delimiter-aware scanner supporting balanced parens, top-level arg splitting, and operator checks. */
-function scanOutsideQuotes(text: string, from: number, onChar: (ch: string, idx: number, depth: number) => boolean | void): void {
-  let depth = 0
-  let quote: string | null = null
-  for (let i = from; i < text.length; i += 1) {
-    const ch = text[i]!
-    if (quote) {
-      if (ch === '\\') { i += 1; continue }
-      if (ch === quote) quote = null
-      continue
-    }
-    if (ch === '"' || ch === "'" || ch === '`') { quote = ch; continue }
-    if (ch === '(' || ch === '[' || ch === '{') depth += 1
-    else if (ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1)
-    if (onChar(ch, i, depth) === true) return
-  }
-}
-
-function extractBalancedParen(text: string, openIndex: number): string | null {
-  let result: string | null = null
-  scanOutsideQuotes(text, openIndex, (ch, i, depth) => {
-    if (ch === ')' && depth === 0) { result = text.slice(openIndex + 1, i); return true }
-  })
-  return result
-}
-
-function splitTopLevelArgs(argList: string): string[] {
-  const args: string[] = []
-  let start = 0
-  scanOutsideQuotes(argList, 0, (ch, i, depth) => {
-    if (ch === ',' && depth === 0) { args.push(argList.slice(start, i).trim()); start = i + 1 }
-  })
-  const tail = argList.slice(start).trim()
-  if (tail) args.push(tail)
-  return args
-}
-
-function hasDynamicConcat(expr: string): boolean {
-  if (DYNAMIC_STRING_OP_RE.test(expr)) return true
-  let found = false
-  scanOutsideQuotes(expr, 0, (ch) => { if (ch === '+' || ch === '%') { found = true; return true } })
-  return found
-}
-
-function isStringLiteral(expr: string): boolean {
-  const s = expr.trim()
-  if (s.length < 2) return false
-  if (s[0] === 'r' && (s[1] === '"' || s[1] === "'")) return isStringLiteral(s.slice(1))
-  const q = s[0]
-  if ((q !== '"' && q !== "'" && q !== '`') || s[s.length - 1] !== q) return false
-  for (let i = 1; i < s.length - 1; i += 1) {
-    if (s[i] === '\\') { i += 1; continue }
-    if (s[i] === q || (q === '`' && s[i] === '$' && s[i + 1] === '{')) return false
-  }
-  return true
-}
-
-function isConstantExpr(expr: string): boolean {
-  const s = expr.trim()
-  if (!s || isStringLiteral(s) || /^(?:true|false|null|undefined|\d+(?:\.\d+)?)$/.test(s)) return true
-  const pathJoin = s.match(CONSTANT_PATH_JOIN_RE)
-  if (!pathJoin) return false
-  const parts = splitTopLevelArgs(pathJoin[1]!)
-  return parts.length > 0 && parts.every(p => isStringLiteral(p) || CONSTANT_DIR_TOKEN_RE.test(p.trim()))
-}
-
-function lookupSource(sourceByPath: ReadonlyMap<string, string> | undefined, file: string, repo?: string): string | undefined {
-  return sourceByPath?.get(file) ?? (repo ? sourceByPath?.get(`${repo}/${file}`) : undefined)
-}
-
-interface SinkQualification {
-  qualified: boolean
-  reason?: string
-  sanitizers: string[]
-  directInput: boolean
-  referencedParam?: string
-}
 
 function qualifySinkCallSite(source: string, line: number, sinkKind: AuditSinkKind): SinkQualification {
   const lines = source.split('\n')
@@ -1521,94 +1162,6 @@ export function analyzeSinkBackwardPaths(
   return results
 }
 
-export interface ResolvedEntrypointHop {
-  symbol: string
-  file: string
-  line: number
-  kind: 'route' | 'function' | 'middleware' | 'sink'
-}
-
-export interface ResolvedEntrypoint {
-  routePath: string
-  httpMethod?: string
-  symbol: string
-  file: string
-  line: number
-  paramNames: string[]
-  matchedBy: 'range' | 'nearest' | 'reverse' | 'none'
-  reconciledEndpoint?: string
-  /** Full route -> ... -> sink chain (route first, sink last) for briefs. */
-  chain?: ResolvedEntrypointHop[]
-  /** Union of route + hop guards, chain order, bounded. */
-  guards?: string[]
-  /** `chain.length - 1`; >= 6 when resolved through a deep Program Graph path. */
-  depth?: number
-  /** Terminal sink attached to the chain, when one was found. */
-  sink?: { kind: AuditSinkKind; at: string }
-}
-
-const ROUTE_PARAM_RE = /(?::([A-Za-z_][A-Za-z0-9_]*)|[{<]([A-Za-z_][A-Za-z0-9_]*)[}>])/g
-
-/** Extract parameter names from any common route-template syntax. */
-export function routeTemplateParamNames(routePath: string): string[] {
-  const names: string[] = []
-  for (const match of routePath.matchAll(ROUTE_PARAM_RE)) {
-    const name = match[1] ?? match[2]
-    if (name && !names.includes(name)) names.push(name)
-  }
-  return names
-}
-
-/** Normalize Next.js app-router paths and route-template syntax for reconciliation. */
-export function normalizeReconRoute(routePath: string): string {
-  let path = routePath.trim().replace(/^[a-z]+:\/\/[^/]+/i, '')
-  const appRel = path.replace(/^(?:\.?\/)?(?:src\/)?app\//, '/'), isAppRouterPath = appRel !== path
-  path = appRel.split('/').filter(seg => !/^\(.*\)$/.test(seg) && !(isAppRouterPath && isNextAppRouterUrlLessSegment(seg))).join('/')
-  path = path.replace(/\[\[?(?:\.\.\.)?([^\]]+)\]\]?/g, ':$1')
-  path = path.replace(/[{<]([A-Za-z_][A-Za-z0-9_]*)[}>]/g, ':$1')
-  path = path.replace(/\/+/g, '/')
-  if (!path.startsWith('/')) path = `/${path}`
-  return path.length > 1 ? path.replace(/\/$/, '') : '/'
-}
-
-function routeSegmentsMatch(left: string, right: string): boolean {
-  const a = left.split('/')
-  const b = right.split('/')
-  if (a.length !== b.length) return false
-  return a.every((seg, i) => {
-    const other = b[i]
-    if (seg === other) return true
-    return seg.startsWith(':') && other.startsWith(':')
-  })
-}
-
-/** Reconcile a code-derived route template with live Phase-0 endpoints. */
-export function reconcileSuspectWithEndpoints(
-  httpMethod: string | undefined,
-  routePath: string,
-  endpoints: ReadonlyArray<{ method: string; path: string }> | undefined,
-): string | undefined {
-  if (!endpoints?.length) return undefined
-  const target = normalizeReconRoute(routePath)
-  const method = httpMethod?.toUpperCase()
-  for (const endpoint of endpoints) {
-    if (method && endpoint.method.toUpperCase() !== method && endpoint.method.toUpperCase() !== 'ANY') continue
-    const candidate = normalizeReconRoute(endpoint.path)
-    if (candidate === target || routeSegmentsMatch(candidate, target)) return `${endpoint.method.toUpperCase()} ${endpoint.path}`
-  }
-  return undefined
-}
-
-const PROGRAM_SINK_KIND_MAP: Record<ProgramSinkKind, AuditSinkKind> = {
-  db_query: 'db_query',
-  outbound_fetch: 'outbound_fetch',
-  template: 'other',
-  file: 'upload_storage',
-  command: 'other',
-  redirect: 'redirect',
-  other: 'other',
-}
-
 function programNodeToCallGraphNode(
   node: ProgramNode,
   routeById: ReadonlyMap<string, ProgramRoute>,
@@ -1697,83 +1250,6 @@ export function callGraphFromProgramGraph(
   }
 }
 
-/** Union two call graphs, keeping the primary analyzer provenance and deduping nodes/edges by id. */
-export function combineCallGraphs(primary: CallGraphIndex | undefined, supplement: CallGraphIndex | undefined): CallGraphIndex | undefined {
-  if (!primary) return supplement
-  if (!supplement) return primary
-  const nodes = new Map<string, CallGraphNode>()
-  for (const node of [...supplement.nodes, ...primary.nodes]) nodes.set(node.id, node)
-  const edges = new Map<string, CallGraphEdge>()
-  for (const edge of [...supplement.edges, ...primary.edges]) edges.set(`${edge.fromId}|${edge.toId}|${edge.file}|${edge.line}`, edge)
-  const combinedWarnings = [...(primary.warnings ?? []), ...(supplement.warnings ?? [])]
-  return {
-    repo: primary.repo || supplement.repo,
-    filesScanned: primary.filesScanned + supplement.filesScanned,
-    nodes: [...nodes.values()],
-    edges: [...edges.values()],
-    analyzerSource: primary.nodes.length > 0 ? primary.analyzerSource : supplement.analyzerSource,
-    ...(combinedWarnings.length > 0 ? { warnings: combinedWarnings } : {}),
-  }
-}
-
-const PROGRAM_SINK_PATH_CACHE = new WeakMap<ProgramGraph, Map<string, RouteSinkPath[]>>()
-const PROGRAM_SINK_RANK: Record<ProgramSinkKind, number> = { db_query: 3, command: 3, outbound_fetch: 2, template: 2, file: 2, redirect: 1, other: 0 }
-
-function sinkPathsByRoute(graph: ProgramGraph): Map<string, RouteSinkPath[]> {
-  const cached = PROGRAM_SINK_PATH_CACHE.get(graph)
-  if (cached) return cached
-  const byRoute = new Map<string, RouteSinkPath[]>()
-  for (const path of resolveRouteSinkPaths(graph, { maxDepth: 16, maxPaths: 5000 })) {
-    const list = byRoute.get(path.routeId) ?? []
-    list.push(path)
-    byRoute.set(path.routeId, list)
-  }
-  PROGRAM_SINK_PATH_CACHE.set(graph, byRoute)
-  return byRoute
-}
-
-const dedupeGuards = (values: readonly string[], limit = 8): string[] =>
-  [...new Set(values.map(v => v.trim()).filter(Boolean))].slice(0, limit)
-
-const hopKind = (kind: CallGraphNode['kind']): ResolvedEntrypointHop['kind'] =>
-  kind === 'entrypoint' ? 'route' : kind === 'sink' ? 'sink' : kind === 'middleware' || kind === 'guard' ? 'middleware' : 'function'
-
-interface EntrypointEvidence {
-  chain: ResolvedEntrypointHop[]
-  guards: string[]
-  depth: number
-  sink?: { kind: AuditSinkKind; at: string }
-}
-
-function evidenceForProgramRoute(graph: ProgramGraph, route: ProgramRoute, maxHops: number): EntrypointEvidence {
-  const sinkPath = [...(sinkPathsByRoute(graph).get(route.id) ?? [])]
-    .filter(p => p.hops <= maxHops)
-    .sort((a, b) => PROGRAM_SINK_RANK[b.sinkKind] - PROGRAM_SINK_RANK[a.sinkKind] || b.hops - a.hops || a.sinkId.localeCompare(b.sinkId))[0]
-  if (!sinkPath) return { chain: [{ symbol: route.handler, file: route.file, line: route.line, kind: 'route' }], guards: dedupeGuards(route.guards), depth: 0 }
-  const nodeGuardsById = new Map(graph.nodes.map(node => [node.id, node.guards]))
-  const chain: ResolvedEntrypointHop[] = sinkPath.chain.slice(0, maxHops + 1).map(h => ({
-    symbol: h.symbol, file: h.file, line: h.line,
-    kind: h.kind === 'route' || h.kind === 'sink' || h.kind === 'middleware' ? h.kind : 'function',
-  }))
-  return {
-    chain,
-    guards: dedupeGuards([...route.guards, ...sinkPath.chain.flatMap(h => nodeGuardsById.get(h.id) ?? [])]),
-    depth: Math.max(0, chain.length - 1),
-    sink: { kind: PROGRAM_SINK_KIND_MAP[sinkPath.sinkKind] ?? 'other', at: `${sinkPath.sinkFile}:${sinkPath.sinkLine}` },
-  }
-}
-
-function evidenceForCallGraphChain(nodes: readonly CallGraphNode[]): EntrypointEvidence {
-  const chain = nodes.map(n => ({ symbol: n.symbol, file: n.file, line: n.line, kind: hopKind(n.kind) }))
-  const terminal = nodes[nodes.length - 1]
-  return {
-    chain,
-    guards: dedupeGuards(nodes.flatMap(n => n.guards)),
-    depth: Math.max(0, chain.length - 1),
-    ...(terminal?.kind === 'sink' && terminal.sinkKind ? { sink: { kind: terminal.sinkKind, at: `${terminal.file}:${terminal.line}` } } : {}),
-  }
-}
-
 /** Map a `file:line` suspect backwards to its enclosing HTTP entrypoint with route->sink chain evidence. */
 export function resolveSuspectEntrypoint(
   graph: CallGraphIndex | undefined,
@@ -1855,20 +1331,6 @@ export function resolveSuspectEntrypoint(
   }
 }
 
-function mapSinkToSpecialist(sinkKind: AuditSinkKind, cwe?: string): SpecialistProfile {
-  if (sinkKind === 'postmessage_iframe') return 'client-browser-dom-specialist'
-  if (sinkKind === 'webhook' || sinkKind === 'auth_config' || cwe === 'CWE-287' || cwe === 'CWE-347') {
-    return 'auth-session-oauth-specialist'
-  }
-  if (sinkKind === 'api_route' || sinkKind === 'server_action' || cwe === 'CWE-862' || cwe === 'CWE-639') {
-    return 'bola-bfla-specialist'
-  }
-  if (sinkKind === 'db_query' || sinkKind === 'outbound_fetch' || sinkKind === 'upload_storage' || sinkKind === 'redirect') {
-    return 'injection-parser-specialist'
-  }
-  return 'injection-parser-specialist'
-}
-
 function inferSinkKindFromFinding(f: SastFinding): AuditSinkKind {
   const hay = `${f.ruleId} ${f.message} ${f.cwe ?? ''}`.toLowerCase()
   if (hay.includes('sql') || hay.includes('cwe-89') || hay.includes('query')) return 'db_query'
@@ -1900,27 +1362,6 @@ function computePriorityScore(params: {
   else if (tier === 'low_value_static') score -= 20
   if (params.corroborated) score += 8
   return Math.max(0, Math.min(100, score))
-}
-
-function makeSuspectFingerprint(origin: string, repo: string, file: string, line: number, sinkKind: string, routeOrAction: string): string {
-  return createHash('sha256')
-    .update(`${origin}|${repo}|${file}|${line}|${sinkKind}|${routeOrAction}`)
-    .digest('hex')
-    .slice(0, 24)
-}
-
-function pickApprovedOrigin(approvedOrigins: readonly string[], hint: string): string | null {
-  if (approvedOrigins.length === 0) return null
-  const lower = hint.toLowerCase()
-  const match = approvedOrigins.find(o => {
-    try {
-      const host = new URL(o).hostname.toLowerCase()
-      return lower.includes(host)
-    } catch {
-      return false
-    }
-  })
-  return match ?? approvedOrigins[0]
 }
 
 function buildSuspect(
@@ -2067,7 +1508,6 @@ export function scoreAndBuildSuspects(params: {
 
   return suspects
 }
-
 
 // ============================================================================
 // Stage 3: Big Sleep / Aardvark-Style Git-History Miner & Variant Sweep
@@ -2501,39 +1941,5 @@ process.stdout.write(lines.slice(s, e).join('\\n').slice(0, 2000));
       await session.close().catch(() => undefined)
     }
   }
-}
-
-
-/**
- * Stable identity for a code-audit suspect: the same (repo, file, line, sinkKind)
- * location must not be queued twice, even when it is produced by multiple
- * semantic-audit stages or repeated worker passes.
- */
-export function codeAuditSuspectLocationKey(input: {
-  id?: string
-  repo?: unknown
-  file?: unknown
-  line?: unknown
-  sinkKind?: unknown
-}): string {
-  const repo = typeof input.repo === 'string' ? input.repo : ''
-  const file = typeof input.file === 'string' ? input.file : ''
-  if (!file) return `id:${input.id ?? ''}`
-  const line = typeof input.line === 'number' && Number.isFinite(input.line) ? input.line : 0
-  const sinkKind = typeof input.sinkKind === 'string' ? input.sinkKind : ''
-  return `${repo}|${file}|${line}|${sinkKind}`
-}
-
-export function dedupeCodeAuditSuspects<T extends { id: string; data: unknown }>(suspects: readonly T[]): T[] {
-  const seen = new Set<string>()
-  const out: T[] = []
-  for (const suspect of suspects) {
-    const data = (suspect.data && typeof suspect.data === 'object' ? suspect.data : {}) as Record<string, unknown>
-    const key = codeAuditSuspectLocationKey({ ...data, id: suspect.id })
-    if (seen.has(key)) continue
-    seen.add(key)
-    out.push(suspect)
-  }
-  return out
 }
 
