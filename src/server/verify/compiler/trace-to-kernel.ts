@@ -1,33 +1,24 @@
 /**
- * C17-E8 `TraceToKernelCompiler` — settles witness-replayed rounds against the UNTOUCHED confirmation kernel.
- *
- * Every round produced by `replayTraceWithHostCanaries` is projected (`buildRecordedExchangesFromFactLog`) and judged
- * by `evaluateLiveTenancyOrRbac` (the pure synchronous `tenancy_canary` / `intra_tenant_rbac_bfla` kernel path) with
- * the round-scoped host mint ledger and its synthesized arm ids. A finding is confirmed ONLY when every round
- * confirms; the first rejecting round yields a non-fatal structured diagnostic. Confirmed findings persist through
- * the authoritative `FindingSink`. Nothing here weakens or re-implements a kernel predicate.
- *
- * C20-W1 full witness oracle dispatch: `tenancy_secondary_fk` (the tenancy kernel's `secondary_fk_write` mode),
- * `flow_canary` (byte-level cross-tenant flow: round seed -> probe, anon control) and `identity_binding` (last attacker
- * hop = binding flow, probe = selector-free self-read) settle through `evaluateV11Claim` with the round's own fact log
- * and mint ledger — the same fail-closed host adapters the transcript adjudicator uses.
+ * C17-E8 + C20-W1 + C21-W1c `TraceToKernelCompiler` — settles witness-replayed AuthZ rounds (`tenancy_canary`,
+ * `intra_tenant_rbac_bfla`, `tenancy_secondary_fk`, `flow_canary`, `identity_binding`) and host-claim oracles
+ * (`step_up_bypass`, `field_scope_rls`, `signed_url_upload_policy`, `anti_abuse_parity`) against the UNTOUCHED
+ * confirmation kernel. Confirmed findings persist via `FindingSink`; rejections are structured non-fatal diagnostics.
  */
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import { HostFactLog } from '../../host-fact-log.ts'
 import {
   createKernel,
   type BoundKernel,
+  type HostCanaryMintRecord,
   type IntraTenantRbacInput,
   type IntraTenantRbacVerdict,
   type IntraTenantRolePremise,
 } from '../../kernel/index.ts'
-
-/** Create an empty run/session `HostFactLog` (verify-layer factory so engine modules avoid direct kernel value imports). */
-export const createHostFactLog = (): HostFactLog => new HostFactLog()
 import { redact, type NamedSecret } from '../../redact.ts'
 import { buildRecordedExchangesFromFactLog } from '../adjudicator/transcript-adjudicator.ts'
 import {
   evaluateV11Claim,
+  parseJsonSafe,
   persistV11Kis,
   type V11KisSink,
   type V11OracleClaim,
@@ -36,6 +27,12 @@ import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
 import { captureIntraTenantRbacSnapshot } from '../replay/kernel-input-snapshot.ts'
 import type { FindingSink } from '../finding-sink.ts'
 import { protocolOpIdOf, splitOperationSuffix } from '../../protocol/operation-key.ts'
+import { decodeProtocolRequest } from '../../protocol/operation-ir.ts'
+import { agentProofAttribution } from '../inline/exec-verify-finding-identity.ts'
+import {
+  dispatchHostClaimCustody,
+  type HostClaimCustodyRequest,
+} from '../inline/non-authz-dispatch.ts'
 import {
   buildMinimalTenancyReplaySpec,
   evaluateLiveTenancyOrRbac,
@@ -48,6 +45,9 @@ import type {
   WitnessReplayRound,
   WitnessReplaySuccess,
 } from './trace-witness-replayer.ts'
+
+/** Create an empty run/session `HostFactLog` (verify-layer factory so engine modules avoid direct kernel value imports). */
+export const createHostFactLog = (): HostFactLog => new HostFactLog()
 
 // kovo-cap: render:investigator-facing rejection preview
 const RESPONSE_PREVIEW_CHARS = 240
@@ -63,6 +63,18 @@ export const WITNESS_KERNEL_ORACLES = Object.freeze([
   'identity_binding',
 ] as const)
 export type WitnessKernelOracleId = (typeof WITNESS_KERNEL_ORACLES)[number]
+
+/** Kernel oracles settled from host-choreographed / host-cited custody (no 2x witness replay). */
+export const HOST_CLAIM_ORACLES = Object.freeze([
+  'step_up_bypass',
+  'field_scope_rls',
+  'signed_url_upload_policy',
+  'anti_abuse_parity',
+] as const)
+export type HostClaimOracleId = (typeof HOST_CLAIM_ORACLES)[number]
+const HOST_CLAIM_SET: ReadonlySet<string> = new Set(HOST_CLAIM_ORACLES)
+export const isHostClaimOracle = (oracle: string): oracle is HostClaimOracleId =>
+  HOST_CLAIM_SET.has(oracle)
 
 /** One round's kernel outcome (live tenancy / RBAC verifier or a v11 claim oracle). */
 interface RoundOutcome {
@@ -86,6 +98,24 @@ export interface KernelEvaluationsEvent {
   readonly rounds: number
 }
 
+/** Structured verify telemetry counter (secret-free run event; never product telemetry). */
+export interface VerifyTelemetryCounterEvent {
+  readonly type: 'swarm.verify_finding.telemetry_counter'
+  /** `verify.witness_replay.modes.<mode>`, `verify.rbac_premise.router_sibling_bound`, `verify.step_up.evaluated`, ... */
+  readonly counter: string
+  readonly oracleId: string
+}
+export type SettleKernelEvent = KernelEvaluationsEvent | VerifyTelemetryCounterEvent
+
+/** Host-attested router-directory admin sibling guard (AST `attestSiblingRolePremise`, `whitebox_guard` kind). */
+export interface RouterSiblingGuard {
+  readonly file: string
+  readonly line: number
+  readonly symbol: string
+  readonly guardPattern: string
+  readonly requiredRole: string
+}
+
 export interface SettleKernelVerdictInput {
   readonly replay: WitnessReplayResult
   readonly personas: ReadonlyMap<string, ResolvedPersona>
@@ -93,9 +123,11 @@ export interface SettleKernelVerdictInput {
   readonly oracle?: WitnessKernelOracleId
   /** Host-verified role premises (`attestSiblingRolePremise` / policy model) — never investigator-authored. */
   readonly hostRolePremises?: readonly IntraTenantRolePremise[]
+  /** Router-dir admin sibling: bound per round to a `tenant_resource_admin` premise on the replayed probe subject. */
+  readonly routerSiblingGuard?: RouterSiblingGuard
   readonly sink?: FindingSink
   readonly secrets?: readonly NamedSecret[]
-  readonly emit?: (event: KernelEvaluationsEvent) => void
+  readonly emit?: (event: SettleKernelEvent) => void
   /** Fresh diagnostic KIS sink per RBAC kernel evaluation (feeds the C19 review-lead tap); never alters a verdict. */
   readonly kisSink?: () => V11KisSink | undefined
 }
@@ -198,6 +230,64 @@ function defaultOracle(
   return a && v && a === v ? 'intra_tenant_rbac_bfla' : 'tenancy_canary'
 }
 
+/** A host-planned 5-arm `secondary_fk_write` witness settles on the secondary-FK kernel mode (never plain `write`). */
+function witnessOracle(
+  replay: WitnessReplaySuccess,
+  personas: ReadonlyMap<string, ResolvedPersona>,
+  requested: WitnessKernelOracleId | undefined,
+): WitnessKernelOracleId {
+  const oracle = requested ?? defaultOracle(replay, personas)
+  return replay.witnessMode === 'secondary_fk_write' && oracle === 'tenancy_canary'
+    ? 'tenancy_secondary_fk'
+    : oracle
+}
+
+const isParamSeg = (seg: string): boolean => seg.startsWith('{') || seg.startsWith(':')
+
+/**
+ * Bind the router-dir admin sibling guard to THIS round's replayed probe: the subject is the last templated path
+ * segment of the probe (host-rebound per round), the router template the probe template up to it, the actor subject
+ * the attacker persona handle. The kernel re-validates every premise field (`sameResourceRouter`, non-self subject).
+ */
+function bindRouterSiblingPremise(
+  guard: RouterSiblingGuard,
+  replay: WitnessReplaySuccess,
+  round: WitnessReplayRound,
+): IntraTenantRolePremise | null {
+  const probe = round.arms.attacker_probe
+    ? round.factLog.getExchange(round.arms.attacker_probe)
+    : undefined
+  if (!probe) return null
+  const dec = decodeProtocolRequest({
+    origin: probe.origin,
+    method: probe.method,
+    path: probe.pathAndQuery,
+    headers: probe.requestHeaders,
+    ...(probe.rawRequestBody !== null ? { body: probe.rawRequestBody } : {}),
+  })
+  const q = dec.key.pathTemplate.split('/').filter(Boolean)
+  const c = (probe.pathAndQuery.split(/[?#]/, 1)[0] ?? '').split('/').filter(Boolean)
+  if (q.length !== c.length) return null
+  const actor = replay.attackerPersona.trim().toLowerCase()
+  const i = q.findLastIndex((seg, k) => isParamSeg(seg) && c[k]!.toLowerCase() !== actor)
+  if (i < 1) return null
+  return {
+    kind: 'whitebox_guard',
+    hostVerified: true,
+    operationKey: dec.operationKey,
+    requiredRole: guard.requiredRole,
+    file: guard.file,
+    line: guard.line,
+    symbol: guard.symbol,
+    guardPattern: guard.guardPattern,
+    scope: 'sibling',
+    routeTemplate: `/${q.slice(0, i + 1).join('/')}`,
+    effectKind: 'tenant_resource_admin',
+    targetSubject: c[i]!,
+    actorSubject: replay.attackerPersona,
+  }
+}
+
 const ownerArmOf = (replay: WitnessReplaySuccess, round: WitnessReplayRound): string | undefined =>
   replay.mode === 'write'
     ? (round.arms.readback_before ?? round.arms.victim_setup)
@@ -256,6 +346,17 @@ function judgeLiveRound(
   oracle: LiveTenancyOracleId,
   secondaryFk: boolean,
 ): LiveTenancyVerificationOutcome {
+  const routerPremise =
+    oracle === 'intra_tenant_rbac_bfla' && input.routerSiblingGuard
+      ? bindRouterSiblingPremise(input.routerSiblingGuard, replay, round)
+      : null
+  const premises = [...(input.hostRolePremises ?? []), ...(routerPremise ? [routerPremise] : [])]
+  if (routerPremise && round.round === 0)
+    input.emit?.({
+      type: 'swarm.verify_finding.telemetry_counter',
+      counter: 'verify.rbac_premise.router_sibling_bound',
+      oracleId: oracle,
+    })
   return evaluateLiveTenancyOrRbac({
     oracle,
     mode: secondaryFk ? 'secondary_fk_write' : replay.mode,
@@ -279,9 +380,7 @@ function judgeLiveRound(
     ...(round.arms.anon_control ? { controlExchangeId: round.arms.anon_control } : {}),
     // Write/delete anchors on the victim read BEFORE the probe (same concrete target as the after-readback).
     ...(ownerArmOf(replay, round) ? { ownerExchangeId: ownerArmOf(replay, round) } : {}),
-    ...(input.hostRolePremises && input.hostRolePremises.length > 0
-      ? { hostRolePremises: input.hostRolePremises }
-      : {}),
+    ...(premises.length > 0 ? { hostRolePremises: premises } : {}),
   })
 }
 
@@ -383,7 +482,14 @@ export function settleKernelVerdict(input: SettleKernelVerdictInput): KernelVerd
       detail: 'no replay rounds',
       offendingKey: null,
     })
-  const oracle = input.oracle ?? defaultOracle(replay, input.personas)
+  const oracle = witnessOracle(replay, input.personas, input.oracle)
+  const counter = (name: string): void =>
+    input.emit?.({
+      type: 'swarm.verify_finding.telemetry_counter',
+      counter: name,
+      oracleId: oracle,
+    })
+  counter(`verify.witness_replay.modes.${replay.witnessMode}`)
   let last: RoundOutcome | null = null
   const exchangeIds: string[] = []
   for (const round of replay.rounds) {
@@ -429,4 +535,258 @@ export function settleKernelVerdict(input: SettleKernelVerdictInput): KernelVerd
     findingId: persisted.findingId,
     findingCreated: persisted.created,
   }
+}
+
+// ===== C21 host-claim oracles (no witness replay: host-choreographed / host-cited custody) =====
+
+/** Host-built custody for one host-claim oracle: a v11 claim (fact-graph adapters) or a non-authz custody request. */
+export type HostClaimCustody =
+  | {
+      readonly oracle: 'field_scope_rls' | 'anti_abuse_parity'
+      readonly claim: V11OracleClaim
+      readonly mintLedger?: readonly HostCanaryMintRecord[]
+    }
+  | {
+      readonly oracle: 'step_up_bypass' | 'signed_url_upload_policy'
+      readonly request: HostClaimCustodyRequest
+    }
+
+export interface SettleHostClaimInput {
+  readonly custody: HostClaimCustody
+  /** The fact log holding every cited / host-choreographed exchange (the kernel never sees anything else). */
+  readonly factLog: HostFactLog
+  /** Target exchange of the persisted finding (the factor-less probe, witness read, mint, or valid control). */
+  readonly targetExchangeId: string
+  readonly exchangeIds: readonly string[]
+  readonly personas: ReadonlyMap<string, ResolvedPersona>
+  readonly title?: string
+  readonly sink?: FindingSink
+  readonly secrets?: readonly NamedSecret[]
+  readonly emit?: (event: SettleKernelEvent) => void
+}
+
+function judgeHostClaim(input: SettleHostClaimInput): RoundOutcome {
+  const c = input.custody
+  if ('claim' in c) {
+    return evaluateV11Claim(c.claim, {
+      kernel: kernel(),
+      factLog: input.factLog,
+      personas: input.personas,
+      ...(c.mintLedger ? { scopedMintLedger: c.mintLedger } : {}),
+    })
+  }
+  const v = dispatchHostClaimCustody(c.request)
+  return {
+    confirmed: v.confirmed,
+    oracleId: v.oracle,
+    rejectedBy: v.confirmed ? null : v.reasonCode,
+    reason: v.reason,
+    vulnClass: c.oracle,
+    operationKey: null,
+    exchangeIds: input.exchangeIds,
+  }
+}
+
+function persistHostClaim(
+  input: SettleHostClaimInput,
+  outcome: RoundOutcome,
+): { findingId: string | null; created: boolean } {
+  const target = input.factLog.getExchange(input.targetExchangeId)
+  if (!input.sink || !target) return { findingId: null, created: false }
+  const secrets = [...(input.secrets ?? [])]
+  const { origin, pathAndQuery } = target
+  const method = target.method.toUpperCase()
+  const ids = [...new Set(input.exchangeIds)].slice(0, MAX_FINDING_EXCHANGE_IDS)
+  const attribution = agentProofAttribution(input.custody.oracle)
+  const reason = redact(outcome.reason, secrets)
+  const receipt: ReplayProofReceiptRow = outcome.receiptRow ?? {
+    receipt: {
+      vulnClass: input.custody.oracle,
+      target: { origin, method, pathAndQuery },
+      exchangeIds: ids,
+      oobEventIds: [],
+      browserTraceIds: [],
+      claimedDelta: reason.slice(0, 400),
+    },
+    verification: {
+      confirmed: true,
+      vulnClass: input.custody.oracle,
+      rule: `kernel:${outcome.oracleId}`,
+      reason: reason.slice(0, 400),
+      observed: 'confirmed',
+      expected: 'confirmed',
+    },
+  }
+  const spec = buildMinimalTenancyReplaySpec({
+    origin,
+    method,
+    pathAndQuery,
+    persona: target.actor,
+    oracle: outcome.oracleId,
+    reason: outcome.reason,
+  })
+  const opId = protocolOpIdOf(splitOperationSuffix(outcome.operationKey ?? '').opId)
+  const title = redact(
+    input.title?.trim() || `${attribution.label} on ${method} ${pathAndQuery.split('?')[0]}`,
+    secrets,
+  ).slice(0, 200)
+  const ref = input.sink.confirm({
+    kind: 'kernel',
+    origin,
+    method,
+    path: pathAndQuery,
+    ...(opId ? { opId } : {}),
+    vulnClass: input.custody.oracle,
+    sourceOrigins: [origin],
+    receipt,
+    artifact: {
+      title: `c21 host-claim kernel · ${outcome.oracleId} · ${method} ${pathAndQuery}`.slice(
+        0,
+        200,
+      ),
+      payload: { oracleId: outcome.oracleId, receipt, exchangeIds: ids },
+    },
+    replaySpec: { ...spec, title, category: attribution.category, cwe: attribution.cwe },
+    finding: {
+      title,
+      status: 'confirmed',
+      severity: spec.severity,
+      reason,
+      remediation: redact(attribution.remediation || spec.remediation, secrets),
+      impact: redact(attribution.impact || spec.impact, secrets),
+      recheck: redact(spec.recheckInstructions, secrets),
+      category: attribution.category,
+      cwe: attribution.cwe,
+      confidence: 'high',
+      verificationTier: 'runtime_confirmed',
+      verification: redact(
+        `Confirmed by host confirmation kernel (${outcome.oracleId}) over host-recorded custody: ${outcome.reason}`,
+        secrets,
+      ),
+      exchangeIds: ids,
+    },
+  })
+  return { findingId: ref.findingId, created: ref.created }
+}
+
+/**
+ * Settle one host-claim oracle against the UNTOUCHED kernel (`evaluateV11Claim` for `field_scope_rls` /
+ * `anti_abuse_parity`, `dispatchHostClaimCustody` for `step_up_bypass` / `signed_url_upload_policy`). Confirmed
+ * findings persist through the authoritative `FindingSink`; a rejection is a structured, non-fatal diagnostic.
+ */
+export function settleHostClaimVerdict(input: SettleHostClaimInput): KernelVerdictSettlement {
+  const oracle = input.custody.oracle
+  const outcome = judgeHostClaim(input)
+  const counter =
+    oracle === 'step_up_bypass'
+      ? 'verify.step_up.evaluated'
+      : `verify.host_claim.${oracle}.evaluated`
+  input.emit?.({ type: 'swarm.verify_finding.telemetry_counter', counter, oracleId: oracle })
+  input.emit?.({
+    type: 'swarm.verify_finding.kernel_evaluations',
+    oracleId: outcome.oracleId,
+    confirmed: outcome.confirmed,
+    rounds: 1,
+  })
+  const secrets = [...(input.secrets ?? [])]
+  if (!outcome.confirmed) {
+    const failureCode = outcome.rejectedBy ?? 'kernel_rejected'
+    const target = input.factLog.getExchange(input.targetExchangeId)
+    return {
+      verified: false,
+      failureCode,
+      rejectedBy: `kernel:${outcome.oracleId}`,
+      offendingKey: outcome.operationKey,
+      reason: redact(rejectionReason(failureCode, outcome.reason), secrets),
+      responsePreview: target
+        ? redact(
+            `${target.status ?? 0} ${(target.rawResponseBody ?? '').slice(0, RESPONSE_PREVIEW_CHARS)}`,
+            secrets,
+          )
+        : '',
+      nextHint: nextHintFor(failureCode),
+      round: null,
+    }
+  }
+  const persisted = persistHostClaim(input, outcome)
+  return {
+    verified: true,
+    oracleId: outcome.oracleId,
+    vulnClass: outcome.vulnClass,
+    reason: redact(outcome.reason, secrets),
+    roundsConfirmed: 1,
+    exchangeIds: [...new Set(input.exchangeIds)],
+    findingId: persisted.findingId,
+    findingCreated: persisted.created,
+  }
+}
+
+const PROTO_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype'])
+const PRIMARY_ID_KEYS: ReadonlySet<string> = new Set(['id', 'uuid', 'uid', 'objectid', 'nodeid'])
+const isPlainObj = (v: unknown): v is Record<string, unknown> =>
+  v !== null && typeof v === 'object' && !Array.isArray(v)
+
+export function readDottedJson(raw: string | null | undefined, segs: readonly string[]): unknown {
+  let cur: unknown = parseJsonSafe(raw)
+  for (const s of segs) {
+    if (!isPlainObj(cur) || PROTO_KEYS.has(s) || !Object.hasOwn(cur, s)) return undefined
+    cur = cur[s]
+  }
+  return cur
+}
+
+export function mutateJsonPath(
+  root: Record<string, unknown>,
+  segs: readonly string[],
+  op: 'set' | 'delete',
+  value?: unknown,
+): Record<string, unknown> | null {
+  if (segs.length === 0 || segs.some(s => PROTO_KEYS.has(s))) return null
+  const out: Record<string, unknown> = structuredClone(root)
+  let cur = out
+  for (const k of segs.slice(0, -1)) {
+    if (!isPlainObj(cur[k])) {
+      if (op === 'delete') return out
+      cur[k] = {}
+    }
+    cur = cur[k] as Record<string, unknown>
+  }
+  if (op === 'delete') delete cur[segs[segs.length - 1]!]
+  else cur[segs[segs.length - 1]!] = value
+  return out
+}
+
+export function extractPrimaryId(raw: string | null | undefined, needle?: string): string | null {
+  const ids = new Set<string>()
+  const walk = (n: unknown, d: number): void => {
+    if (d > 8 || !n || typeof n !== 'object') return
+    if (Array.isArray(n)) return n.forEach(x => walk(x, d + 1))
+    const es = Object.entries(n as Record<string, unknown>)
+    const hit = !needle || es.some(([, v]) => typeof v === 'string' && v.includes(needle))
+    for (const [k, v] of es) {
+      const idKey = PRIMARY_ID_KEYS.has(k.toLowerCase().replace(/[_-]+/g, ''))
+      if (hit && idKey && (typeof v === 'string' || typeof v === 'number')) ids.add(String(v))
+      walk(v, d + 1)
+    }
+  }
+  walk(parseJsonSafe(raw), 0)
+  return ids.size === 1 ? [...ids][0]! : null
+}
+
+export function injectFieldCanary(
+  raw: string | null,
+  segs: readonly string[],
+  c: string,
+): string | null {
+  const parsed = parseJsonSafe(raw)
+  if (!isPlainObj(parsed)) return null
+  const vars =
+    typeof parsed.query === 'string' && isPlainObj(parsed.variables) ? parsed.variables : null
+  const pre = vars
+    ? !Object.hasOwn(vars, segs[0]!) && isPlainObj(vars.input)
+      ? ['variables', 'input']
+      : ['variables']
+    : []
+  const text = JSON.stringify(mutateJsonPath(parsed, [...pre, ...segs], 'set', c) ?? '')
+  return text.includes(c) && text.indexOf(c) === text.lastIndexOf(c) ? text : null
 }

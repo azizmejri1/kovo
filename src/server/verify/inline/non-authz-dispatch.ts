@@ -10,9 +10,16 @@
  *   query_differential  sqli_boolean / sqli_error / nosqli (baseline ~ true != false over 2 independent pairs)
  *   oob_custody         ssrf / xxe / blind_oob            (HTTP-only HMAC token + inert-carrier control twin)
  *   browser_exec        xss_stored / xss_reflected / xss_dom (isolated sink binding + clean-twin navigation)
- *   protocol_state      jwt_oauth / csrf / race_condition / mass_assignment / prototype_pollution
+ *   protocol_state      jwt_oauth / csrf / race_condition / mass_assignment / prototype_pollution / step_up_bypass
  *   timing_dose         blind_time_sqli / blind_time_cmdi (interleaved multi-dose trials, linear sleeps only)
+ *   signed_url_policy   signed_url_upload_policy          (host-claim only: AST handler witness + 2xx JSON mint)
  */
+import { randomBytes } from 'node:crypto'
+import { readFileSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+import ts from 'typescript'
+import { BROKER_OWNED_HEADERS } from '../../core/http/credential-headers.ts'
+import type { HostExchangeFact } from '../../host-fact-log.ts'
 import { evaluateBrowserExec, type BrowserExecInput } from '../../kernel/oracles/browser-exec.ts'
 import {
   evaluateComputeExprOracle,
@@ -29,6 +36,17 @@ import {
   type QueryDiffInput,
   type QueryDiffVulnClass,
 } from '../../kernel/oracles/query-differential.ts'
+import {
+  computeHostExchangeContentDigest,
+  createHostVerifiedExchangeWitness,
+  isSafeRepoRelativePath,
+} from '../../kernel/oracles/sca-corroborated-cve.ts'
+import {
+  evaluateSignedUrlUploadPolicy,
+  type SignedUrlHandlerWitness,
+  type SignedUrlPersonaPrivilege,
+  type SignedUrlUploadPolicyInput,
+} from '../../kernel/oracles/signed-url-upload-policy.ts'
 import { evaluateTimingDose, type TimingDoseInput } from '../../kernel/oracles/timing-dose.ts'
 import type { TranscriptStore } from '../../verify-claims.ts'
 import { parseJsonSafe } from './verify-prove-handlers-shared.ts'
@@ -51,7 +69,7 @@ export type NonAuthzCustodyRequest =
 
 /** Normalized relay of one pure kernel verdict (the kernel's `confirmed` / reason code pass through verbatim). */
 export interface NonAuthzCustodyOutcome {
-  readonly family: NonAuthzOracleFamily
+  readonly family: NonAuthzOracleFamily | 'signed_url_policy'
   /** Sub-oracle id (`jwt_oauth_bypass`, `serial_twin_race`, ...) or the family id itself. */
   readonly oracle: string
   readonly confirmed: boolean
@@ -65,7 +83,7 @@ export interface NonAuthzCustodyOutcome {
 
 /** Relay one kernel verdict (`confirmed` / `reason` pass through verbatim) into the normalized outcome. */
 const outcome = (
-  family: NonAuthzOracleFamily,
+  family: NonAuthzCustodyOutcome['family'],
   oracle: string,
   v: { readonly confirmed: boolean; readonly reason: string },
   reasonCode: string,
@@ -115,6 +133,19 @@ export function dispatchNonAuthzCustody(req: NonAuthzCustodyRequest): NonAuthzCu
       return outcome(f, 'unknown', unknown, 'unknown_family', null, ['declared_custody_family'])
     }
   }
+}
+
+/** Host-claim custody: every non-authz family plus the AST + live signed-URL upload policy oracle. */
+export type HostClaimCustodyRequest =
+  | NonAuthzCustodyRequest
+  | { readonly family: 'signed_url_policy'; readonly input: SignedUrlUploadPolicyInput }
+
+/** Route one host-claim custody request (signed-URL policy, else the non-authz dispatcher) and relay the verdict. */
+export function dispatchHostClaimCustody(req: HostClaimCustodyRequest): NonAuthzCustodyOutcome {
+  if (req.family !== 'signed_url_policy') return dispatchNonAuthzCustody(req)
+  const v = evaluateSignedUrlUploadPolicy(req.input)
+  const witness = req.input.exchange.hostWitness?.signedExchangeId ?? null
+  return outcome(req.family, v.oracleId, v, v.rejectedBy ?? 'confirmed', witness, v.missingEvidence)
 }
 
 /** Flat `family:reasonCode` label of a custody outcome (scalar evidence slots). */
@@ -476,4 +507,289 @@ export function browserExecCustodyRequest(args: {
       cleanTwin: null,
     },
   }
+}
+
+// ===== C21 host-claim custody: step-up factor bypass + signed-URL upload policy =====
+
+/** Host-chosen step-up arm roles; the factor tag is host-known because the host built each request itself. */
+export interface StepUpCustodyArms {
+  readonly effect: 'factor_removal' | 'resource_deletion'
+  readonly statePath: readonly string[]
+  readonly wrongFactorControl: Readonly<HostExchangeFact>
+  readonly unauthControl: Readonly<HostExchangeFact>
+  readonly beforeStateReadback: Readonly<HostExchangeFact>
+  readonly factorlessProbe: Readonly<HostExchangeFact>
+  readonly afterStateReadback: Readonly<HostExchangeFact>
+  /** Every host-recorded exchange of the choreography window (zero-intervening-mutation veto input). */
+  readonly transcript: readonly Readonly<HostExchangeFact>[]
+  /** Host digest of the credential the broker presented for a persona (`null` = anonymous). */
+  readonly credentialFingerprintOf: (persona: string | null) => string | null
+}
+
+function stepUpArmOf(
+  f: Readonly<HostExchangeFact>,
+  fingerprintOf: (persona: string | null) => string | null,
+  stepUpFactor?: 'invalid' | 'omitted',
+) {
+  const requestJson = parseJsonSafe(f.rawRequestBody),
+    responseJson = parseJsonSafe(f.rawResponseBody)
+  return {
+    exchangeId: f.exchangeId,
+    seq: f.seq,
+    origin: f.origin,
+    method: f.method,
+    pathAndQuery: f.pathAndQuery,
+    status: f.status,
+    ...(requestJson !== undefined ? { requestJson } : {}),
+    ...(responseJson !== undefined ? { responseJson } : {}),
+    principalId: f.actor,
+    credentialFingerprint: fingerprintOf(f.actor),
+    requestHeaders: f.requestHeaders,
+    responseHeaders: f.responseHeaders,
+    responseBody: f.rawResponseBody ?? '',
+    ...(stepUpFactor ? { stepUpFactor } : {}),
+  }
+}
+
+/** Shape wrong-factor and factor-less request variants for `step_up_bypass` choreography. */
+export function shapeStepUpProbeVariants(
+  probe: Readonly<HostExchangeFact>,
+  factorField: string,
+  mutate: (
+    r: Record<string, unknown>,
+    s: readonly string[],
+    op: 'set' | 'delete',
+    v?: unknown,
+  ) => Record<string, unknown> | null,
+) {
+  const base = Object.fromEntries(
+    Object.entries(probe.requestHeaders).filter(
+      ([k]) => !BROKER_OWNED_HEADERS.has(k.trim().toLowerCase()),
+    ),
+  )
+  const raw = factorField.trim(),
+    forcedHdr = raw.toLowerCase().startsWith('header:')
+  const hdrTarget = (forcedHdr ? raw.slice(7) : raw).trim()
+  const existingHdr = Object.keys(base).find(k => k.toLowerCase() === hdrTarget.toLowerCase())
+  const wrongTok = `invalid-factor-${randomBytes(6).toString('hex')}`
+  if (forcedHdr || existingHdr) {
+    const name = existingHdr ?? hdrTarget
+    if (!name || BROKER_OWNED_HEADERS.has(name.toLowerCase())) return null
+    const factorlessHeaders = { ...base }
+    delete factorlessHeaders[name]
+    const b = probe.rawRequestBody ?? undefined
+    return {
+      wrongHeaders: { ...base, [name]: wrongTok },
+      factorlessHeaders,
+      ...(b !== undefined ? { wrongBody: b, factorlessBody: b } : {}),
+    }
+  }
+  const ct = Object.entries(base).find(([k]) => k.toLowerCase() === 'content-type')?.[1] ?? ''
+  if (ct.toLowerCase().includes('application/x-www-form-urlencoded')) {
+    const [w, c] = [
+      new URLSearchParams(probe.rawRequestBody ?? ''),
+      new URLSearchParams(probe.rawRequestBody ?? ''),
+    ]
+    w.set(raw, wrongTok)
+    c.delete(raw)
+    return {
+      wrongHeaders: base,
+      wrongBody: w.toString(),
+      factorlessHeaders: base,
+      factorlessBody: c.toString(),
+    }
+  }
+  const parsed = probe.rawRequestBody?.trim() ? asObj(parseJsonSafe(probe.rawRequestBody)) : {}
+  if (!parsed) return null
+  const segs = raw.split('.').filter(Boolean)
+  const [w, c] = [mutate(parsed, segs, 'set', wrongTok), mutate(parsed, segs, 'delete')]
+  if (!w || !c) return null
+  const h = ct ? base : { ...base, 'content-type': 'application/json' }
+  return {
+    wrongHeaders: h,
+    wrongBody: JSON.stringify(w),
+    factorlessHeaders: h,
+    factorlessBody: JSON.stringify(c),
+  }
+}
+
+/** Shape the 5-arm `step_up_bypass` request (protocol-state family) from host-choreographed exchanges. */
+export function stepUpBypassCustodyRequest(a: StepUpCustodyArms): NonAuthzCustodyRequest {
+  const fp = a.credentialFingerprintOf
+  return {
+    family: 'protocol_state',
+    input: {
+      oracle: 'step_up_bypass',
+      input: {
+        effect: a.effect,
+        statePath: [...a.statePath],
+        beforeStateReadback: stepUpArmOf(a.beforeStateReadback, fp),
+        wrongFactorControl: stepUpArmOf(a.wrongFactorControl, fp, 'invalid'),
+        unauthControl: stepUpArmOf(a.unauthControl, fp),
+        factorlessProbe: stepUpArmOf(a.factorlessProbe, fp, 'omitted'),
+        afterStateReadback: stepUpArmOf(a.afterStateReadback, fp),
+        transcript: a.transcript.map(f => stepUpArmOf(f, fp)),
+      },
+    },
+  }
+}
+
+const MINTED_URL_KEYS = ['uploadUrl', 'signedUrl', 'presignedUrl', 'url'] as const
+const asObj = (v: unknown): Record<string, unknown> | null =>
+  v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null
+const strField = (o: Record<string, unknown>, k: string): string | null =>
+  typeof o[k] === 'string' ? (o[k] as string).trim() : null
+
+/** Shape the signed-URL policy request from a host-attested handler witness and one host-recorded mint exchange. */
+export function signedUrlUploadPolicyCustodyRequest(args: {
+  readonly handler: SignedUrlHandlerWitness
+  readonly mint: Readonly<HostExchangeFact>
+  readonly personaPrivilege: SignedUrlPersonaPrivilege
+  readonly nowMs: number
+}): HostClaimCustodyRequest {
+  const m = args.mint
+  const json = asObj(parseJsonSafe(m.rawResponseBody)) ?? {}
+  const headers = asObj(json.headers)
+  const policy = typeof json.policy === 'string' ? json.policy : asObj(json.policy)
+  const contentType =
+    Object.entries(m.responseHeaders).find(([k]) => k.toLowerCase() === 'content-type')?.[1] ?? null
+  return {
+    family: 'signed_url_policy',
+    input: {
+      handler: args.handler,
+      nowMs: args.nowMs,
+      exchange: {
+        hostWitness: createHostVerifiedExchangeWitness(
+          m.exchangeId,
+          'broker_transcript',
+          computeHostExchangeContentDigest(m),
+        ),
+        signedExchangeId: m.exchangeId,
+        status: m.status,
+        persona: m.actor ?? 'anon',
+        personaPrivilege: args.personaPrivilege,
+        wireCredentialProvenance: m.wireCredentialProvenance ?? null,
+        requestBody: m.rawRequestBody,
+        requestHeaders: m.requestHeaders,
+        pathAndQuery: m.pathAndQuery,
+        contentType,
+        responseHeaders: m.responseHeaders,
+        responseJson: json,
+        mintedUrl: MINTED_URL_KEYS.map(k => strField(json, k)).find(Boolean) ?? '',
+        mintedMethod: strField(json, 'method')?.toUpperCase() ?? null,
+        mintedHeaders: headers
+          ? Object.fromEntries(
+              Object.entries(headers).filter(
+                (e): e is [string, string] => typeof e[1] === 'string',
+              ),
+            )
+          : null,
+        fields: asObj(json.fields),
+        policy: policy ?? null,
+      },
+    },
+  }
+}
+
+// kovo-cap: physical:SIGNED_URL_HANDLER_READ_OOM_GUARD — largest handler source file parsed for the AST witness.
+const MAX_HANDLER_SOURCE_BYTES = 512 * 1024
+/** Presigned-upload mint calls (AWS SDK v2/v3, GCS, MinIO, Supabase, Azure SAS helpers). */
+const PRESIGN_CALLEES: ReadonlySet<string> = new Set(
+  'getSignedUrl getSignedUrlPromise createPresignedPost presignedPutObject presignedPostPolicy createSignedUploadUrl generateSignedUrl generatePresignedUrl generateBlobSASQueryParameters'.split(
+    ' ',
+  ),
+)
+/** Any size-bound vocabulary (lower-cased identifier / property / string literal) => the handler is bounded. */
+const SIZE_BOUND_NAMES: ReadonlySet<string> = new Set(
+  'contentlength content-length content-length-range contentlengthrange x-goog-content-length-range x-amz-content-length-range maxsize maxfilesize maxbytes maxcontentlength sizelimit'.split(
+    ' ',
+  ),
+)
+const BUCKET_PROPS: ReadonlySet<string> = new Set(['bucket', 'bucketname'])
+const BUCKET_CALLS: ReadonlySet<string> = new Set(['bucket', 'from'])
+
+export type SignedUrlHandlerAttestation =
+  | { readonly attested: true; readonly witness: SignedUrlHandlerWitness }
+  | { readonly attested: false; readonly reason: string }
+
+const nameOf = (n: ts.Node | undefined): string =>
+  n && (ts.isIdentifier(n) || ts.isStringLiteralLike(n) || ts.isPrivateIdentifier(n)) ? n.text : ''
+
+function findHandlerNode(sf: ts.SourceFile, symbol: string): ts.Node | undefined {
+  let hit: ts.Node | undefined
+  const visit = (n: ts.Node): void => {
+    if (hit) return
+    const ok =
+      ts.isFunctionDeclaration(n) ||
+      ts.isMethodDeclaration(n) ||
+      ts.isVariableDeclaration(n) ||
+      ts.isPropertyAssignment(n)
+    if (ok && nameOf(n.name) === symbol) hit = n
+    else ts.forEachChild(n, visit)
+  }
+  visit(sf)
+  return hit
+}
+
+/** Host AST witness for `signed_url_upload_policy`: verifies presign call, size-bound absence, and literal buckets. */
+export function attestSignedUrlHandler(
+  repoRoot: string,
+  handlerRef: string,
+): SignedUrlHandlerAttestation {
+  const ref = handlerRef.trim(),
+    cut = Math.max(ref.lastIndexOf('#'), ref.lastIndexOf(':'))
+  const file = cut > 0 ? ref.slice(0, cut) : '',
+    symbol = cut > 0 ? ref.slice(cut + 1).trim() : ''
+  if (!isSafeRepoRelativePath(file) || !symbol)
+    return { attested: false, reason: 'handler_ref_invalid' }
+  let text: string
+  try {
+    const abs = join(repoRoot, file)
+    if (statSync(abs).size > MAX_HANDLER_SOURCE_BYTES)
+      return { attested: false, reason: 'handler_source_too_large' }
+    text = readFileSync(abs, 'utf8')
+  } catch {
+    return { attested: false, reason: 'handler_file_unreadable' }
+  }
+  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true)
+  const consts = new Map<string, string>()
+  for (const st of sf.statements)
+    if (ts.isVariableStatement(st))
+      for (const d of st.declarationList.declarations)
+        if (d.initializer && ts.isStringLiteralLike(d.initializer))
+          consts.set(nameOf(d.name), d.initializer.text)
+  const handler = findHandlerNode(sf, symbol)
+  if (!handler) return { attested: false, reason: 'handler_symbol_not_found' }
+  const str = (n: ts.Node | undefined) => (n && ts.isStringLiteralLike(n) ? n.text : null)
+  const lit = (n: ts.Node | undefined) =>
+    str(n) ?? (n && ts.isIdentifier(n) ? (consts.get(n.text) ?? null) : null)
+  let presign = false,
+    bounded = false
+  const buckets = new Set<string>()
+  const walk = (n: ts.Node): void => {
+    const word = nameOf(n).toLowerCase()
+    if (word && SIZE_BOUND_NAMES.has(word)) bounded = true
+    if (ts.isCallExpression(n)) {
+      const callee = ts.isPropertyAccessExpression(n.expression)
+        ? n.expression.name.text
+        : nameOf(n.expression)
+      if (PRESIGN_CALLEES.has(callee)) presign = true
+      const b = BUCKET_CALLS.has(callee.toLowerCase()) ? lit(n.arguments[0]) : null
+      if (b) buckets.add(b)
+    }
+    if (ts.isPropertyAssignment(n) && BUCKET_PROPS.has(nameOf(n.name).toLowerCase())) {
+      const b = lit(n.initializer)
+      if (b) buckets.add(b)
+    }
+    ts.forEachChild(n, walk)
+  }
+  walk(handler)
+  if (!presign) return { attested: false, reason: 'handler_presign_call_not_found' }
+  const witness = {
+    handlerFile: file,
+    handlerSymbol: symbol,
+    missingSizeBoundInSource: !bounded,
+    allowedBuckets: [...buckets],
+  }
+  return { attested: true, witness }
 }
