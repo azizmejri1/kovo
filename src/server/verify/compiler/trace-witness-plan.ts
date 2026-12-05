@@ -12,6 +12,7 @@
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
 import type { HostCanaryMintRecord } from '../../kernel/index.ts'
+import { decodeProtocolResponse } from '../../protocol/operation-ir.ts'
 import { decodeTemplate, type CompiledRequestTemplate } from '../../protocol/request-compiler.ts'
 import type { SlotNode } from '../../protocol/slot-codec.ts'
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
@@ -600,6 +601,53 @@ function anonKeepsMutation(input: ReplayTraceInput, terminal: TraceStep, victim:
   return !rbac
 }
 
+/**
+ * A lower-role member's write that SUCCEEDED (2xx, semantic `ok`: no GraphQL / tRPC error envelope) is a setup-free
+ * admin-mutation BFLA witness under an explicit `intra_tenant_rbac_bfla` request: the operation acts on the tenant
+ * itself (settings, SSO, team), so it needs no victim-created seed object. The kernel still decides (premise, controls).
+ */
+function isSetupFreeAdminMutation(
+  input: ReplayTraceInput,
+  terminal: TraceStep,
+  privilegedPersona: string,
+): boolean {
+  if (input.oracle !== 'intra_tenant_rbac_bfla' || terminal.tpl.decoded.isReadOperation)
+    return false
+  if (!sameTenant(input, privilegedPersona, terminal.persona)) return false
+  const { status, responseHeaders, rawResponseBody } = terminal.fact
+  if (status === null || status < 200 || status >= 300) return false
+  const res = decodeProtocolResponse(terminal.tpl.decoded, {
+    status,
+    headers: responseHeaders,
+    ...(rawResponseBody !== null ? { body: rawResponseBody } : {}),
+  })
+  return res.outcome === 'ok'
+}
+
+/** Setup-free intra-tenant RBAC: privileged control + readbacks by the same-tenant privileged persona. */
+function setupFreePlan(
+  input: ReplayTraceInput,
+  steps: readonly TraceStep[],
+  resolved: PlanSteps,
+  privilegedPersona: string,
+  mode: 'read' | 'write',
+): TracePlan {
+  const { allow, terminal, hops } = resolved
+  const readback = pickReadback(input, steps, terminal, [], privilegedPersona, allow)
+  return {
+    terminal,
+    hops,
+    prelude: hops,
+    readback,
+    victimPersona: privilegedPersona,
+    privilegedPersona,
+    anonKeepsMutation: false,
+    mode,
+    seedSlots: new Map(),
+    anchor: null,
+  }
+}
+
 export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFailure {
   const resolved = resolveSteps(input)
   if (isFailure(resolved)) return resolved
@@ -653,25 +701,18 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
         `no victim-persona write before the terminal (cited or in the session log) emits an id the terminal carries, and no same-tenant privileged persona is available for an RBAC control`,
         key,
       )
-    // Setup-free intra-tenant RBAC: privileged control + readbacks by the same-tenant privileged persona.
-    const readback = pickReadback(input, steps, terminal, [], privilegedPersona, allow)
-    return {
-      terminal,
-      hops,
-      prelude: hops,
-      readback,
-      victimPersona: privilegedPersona,
-      privilegedPersona,
-      anonKeepsMutation: false,
-      mode,
-      seedSlots: new Map(),
-      anchor: null,
-    }
+    return setupFreePlan(input, steps, resolved, privilegedPersona, mode)
   }
   if (hops.some(h => h.persona === victimPersona))
     return fail('attacker_step_invalid', 'an attacker step was sent by the victim persona', key)
   const carried = [terminal, ...hops].map(requestText).join('\n')
   const allSeeds = seedSlotsOf(setup, carried, terminal.fact.rawResponseBody ?? '')
+  if (
+    allSeeds.size === 0 &&
+    privilegedPersona &&
+    isSetupFreeAdminMutation(input, terminal, privilegedPersona)
+  )
+    return setupFreePlan(input, steps, resolved, privilegedPersona, mode)
   if (allSeeds.size === 0)
     return fail(
       'victim_seed_slot_missing',

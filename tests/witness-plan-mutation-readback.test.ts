@@ -74,6 +74,7 @@ async function startWorkspaceApp(
     environmentId: string
   }> = []
   const apiKeys: Array<{ id: string; tenant: string; name: string }> = []
+  const idps: Array<{ id: string; tenant: string; type: string; name: string }> = []
   const teams = new Map<string, { id: string; name: string; settings: { brandName: string } }>()
   const teamOf = (tenant: string) => {
     const found = teams.get(tenant)
@@ -167,6 +168,40 @@ async function startWorkspaceApp(
               .filter(k => k.tenant === actor.tenant)
               .reverse()
               .map(k => ({ id: k.id, name: k.name })),
+          },
+        })
+      // GraphQL tenant SSO config: create returns only its id; edit is admin-only (GraphQL FORBIDDEN on the twin).
+      const gql = route === '/metadata' && method === 'POST' ? String(body.query ?? '') : ''
+      const ssoInput = ((body.variables ?? {}) as Rec).input as Rec | undefined
+      if (gql.includes('createSSOIdentityProvider(')) {
+        const idp = {
+          id: `idp_${(seq += 19)}`,
+          tenant: actor.tenant,
+          type: String(ssoInput?.type ?? ''),
+          name: '',
+        }
+        idps.push(idp)
+        return reply(res, 200, { data: { createSSOIdentityProvider: { id: idp.id } } })
+      }
+      if (gql.includes('editSSOIdentityProvider(')) {
+        if (enforce && actor.role === 'member')
+          return reply(res, 200, {
+            data: { editSSOIdentityProvider: null },
+            errors: [{ message: 'Forbidden', extensions: { code: 'FORBIDDEN' } }],
+          })
+        const idp = idps.find(i => i.id === ssoInput?.id && i.tenant === actor.tenant)
+        if (!idp) return reply(res, 200, { data: null, errors: [{ message: 'not found' }] })
+        idp.name = String(ssoInput?.name ?? idp.name)
+        return reply(res, 200, {
+          data: { editSSOIdentityProvider: { id: idp.id, name: idp.name } },
+        })
+      }
+      if (gql.includes('listSSOIdentityProviders'))
+        return reply(res, 200, {
+          data: {
+            listSSOIdentityProviders: idps
+              .filter(i => i.tenant === actor.tenant)
+              .map(i => ({ id: i.id, type: i.type, name: i.name })),
           },
         })
       return reply(res, 404, { error: 'no_route' })
@@ -500,4 +535,94 @@ test('Mode B REST write script without a before read synthesizes before + after 
     'readback_after',
   ] as const)
     assert.ok(arms[arm], `${arm} replayed`)
+})
+
+const createIdp = (persona: string): Step => ({
+  persona,
+  method: 'POST',
+  path: () => '/metadata',
+  body: () => ({
+    query:
+      'mutation CreateIdp($input: CreateSsoInput!) { createSSOIdentityProvider(input: $input) { id } }',
+    variables: { input: { type: 'OIDC' } },
+  }),
+})
+const editIdp = (persona: string, name: string): Step => ({
+  persona,
+  method: 'POST',
+  path: () => '/metadata',
+  body: p => ({
+    query:
+      'mutation EditIdp($input: EditSsoInput!) { editSSOIdentityProvider(input: $input) { id name } }',
+    variables: {
+      input: { id: ((p[0]!.data as Rec).createSSOIdentityProvider as Rec).id, name },
+    },
+  }),
+})
+const listIdps = (persona: string): Step => ({
+  persona,
+  method: 'POST',
+  path: () => '/metadata',
+  body: () => ({ query: 'query Idps { listSSOIdentityProviders { id type name } }' }),
+})
+
+test('setup-free GraphQL admin mutation BFLA skips the victim seed slot; FORBIDDEN twin rejects (0 FP)', async t => {
+  // Live class: Twenty POST /metadata#gql:mutation:editSSOIdentityProvider — the admin's prior create carries only an
+  // enum-shaped field and returns only its id, so no victim seed slot exists (formerly `victim_seed_slot_missing`).
+  const steps: Step[] = [
+    createIdp('org_a_admin'),
+    editIdp('org_a_admin', 'Corporate identity provider'),
+    listIdps('org_a_admin'),
+    editIdp('org_a_member', 'Provider renamed by a member'),
+  ]
+  const cite = (ids: readonly string[]) => ({
+    exchangeIds: [ids[0]!, ids[1]!, ids[3]!],
+    terminalExchangeId: ids[3]!,
+  })
+  const op = 'POST /metadata#gql:mutation:editSSOIdentityProvider'
+  const [leaky, twin] = await wsVerify(
+    t,
+    steps,
+    ids => ({ ...cite(ids), oracle: 'intra_tenant_rbac_bfla' }),
+    { hostRolePremises: [premiseFor(op)] },
+  )
+  assert.ok(leaky.verified || leaky.rejectedBy.startsWith('kernel:'), JSON.stringify(leaky))
+  assert.equal(twin.verified, false, JSON.stringify(twin))
+
+  const { replay, before, after } = await readbackArmOf(t, steps, cite)
+  assert.ok(replay.ok, JSON.stringify(replay))
+  assert.equal(replay.ok && replay.privilegedPersona, 'org_a_admin')
+  assert.equal(before, 'POST /metadata org_a_admin')
+  assert.equal(after, 'POST /metadata org_a_admin')
+  const arms = replay.ok ? replay.rounds[0]!.arms : {}
+  assert.equal(arms.victim_setup, undefined, 'setup-free: no victim seed setup is replayed')
+  for (const arm of ['privileged_control', 'attacker_probe', 'anon_control'] as const)
+    assert.ok(arms[arm], `${arm} replayed`)
+
+  // Gated on the explicit RBAC oracle and a member write that semantically succeeded.
+  const origin = await startWorkspaceApp(t, false)
+  const log = new HostFactLog()
+  const ids = await wsRecord(log, origin, steps)
+  const base = {
+    sourceLog: log,
+    ...cite(ids),
+    personas: wsPersonas(origin),
+    transport: wsTransport(),
+  }
+  const unscoped = await replayTraceWithHostCanaries(base)
+  assert.ok(
+    !unscoped.ok && unscoped.failureCode === 'victim_seed_slot_missing',
+    JSON.stringify(unscoped),
+  )
+  const twinOrigin = await startWorkspaceApp(t, true)
+  const twinLog = new HostFactLog()
+  const twinIds = await wsRecord(twinLog, twinOrigin, steps)
+  const denied = await replayTraceWithHostCanaries({
+    sourceLog: twinLog,
+    ...cite(twinIds),
+    oracle: 'intra_tenant_rbac_bfla',
+    personas: wsPersonas(twinOrigin),
+    transport: wsTransport(),
+  })
+  assert.ok(!denied.ok && denied.failureCode === 'victim_seed_slot_missing', JSON.stringify(denied))
 })
