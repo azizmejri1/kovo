@@ -141,7 +141,7 @@
     "src/server/engine/idor-prompt-helpers.ts": 1,
     "src/server/engine/live-adapters.ts": 1,
     "src/server/engine/matrix-sweep-confirm-helpers.ts": 3,
-    "src/server/engine/matrix-sweep-confirm.ts": 42,
+    "src/server/engine/matrix-sweep-confirm.ts": 39,
     "src/server/engine/matrix-sweep-protocol-slots.ts": 17,
     "src/server/engine/matrix-sweep.ts": 27,
     "src/server/engine/next-action-hydrate.ts": 2,
@@ -194,7 +194,7 @@
     "src/server/verify/rpc/verify-rpc.ts": 7
   },
   "effectiveLines": {
-    "src/server/engine/matrix-sweep-confirm.ts": 979,
+    "src/server/engine/matrix-sweep-confirm.ts": 981,
     "src/server/engine/matrix-sweep.ts": 857
   }
 }
