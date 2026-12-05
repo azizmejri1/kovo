@@ -50,17 +50,6 @@ export interface PersonaRoleContext {
   readonly primaryPrivilegedRole: string | null
   readonly callerRole: string | null
 }
-export const PUBLIC_TENANTS: ReadonlySet<string> = new Set([
-  '',
-  'anon',
-  'anonymous',
-  'public',
-  'unauthenticated',
-  'unresolved',
-  'unknown',
-  'none',
-  'null',
-])
 export const ANTI_FORGERY_BODY_KEYS: ReadonlySet<string> = new Set([
   '_csrf',
   'csrftoken',
@@ -83,7 +72,8 @@ export const isAnonHandle = (s: string | null | undefined): boolean => {
 }
 export const isNamedTenant = (t: string | null | undefined): boolean => {
   const v = norm(t)
-  return v.length > 0 && !PUBLIC_TENANTS.has(v)
+  if (!v) return false
+  return classifyPersonaMetadata({ handle: '', tenantRef: v }).tenants.length > 0
 }
 export const basePathOf = (raw: string): string =>
   (raw.split(/[?#]/)[0] ?? '/').replace(/\/+$/, '') || '/'
@@ -100,7 +90,7 @@ export function lookupPersona(
   return undefined
 }
 export function tenantOf(p: ResolvedPersona | undefined): string {
-  if (!p) return ''
+  if (!p || isAnonHandle(p.handle) || norm(p.privilege) === 'anon') return ''
   const direct = norm(p.tenantRef)
   if (isNamedTenant(direct)) return direct
   const first = norm(

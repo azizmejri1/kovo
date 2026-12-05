@@ -16,13 +16,13 @@ import { findReusablePrivilegedControl, privilegedReplayWithConflictRetry } from
 import { probeBoundaryOverSender, type ProbeBoundaryOverSenderResult, type ProbeBoundarySpec } from './probe-boundary-macro.ts'
 import {
   basePathOf, buildPersonaRoleContext, ChoreographStepUnsent, decodeFact, findCrossTenantVictim, findSameTenantPeers,
-  isAnonHandle, isNamedTenant, lookupPersona, mergePathAndQuery, norm, parentPathOf, PUBLIC_TENANTS, rankOf,
+  isAnonHandle, isNamedTenant, lookupPersona, mergePathAndQuery, norm, parentPathOf, rankOf,
   requestFromArm as rawArmReq, requestFromFact as rawFactReq, roleOf, sanitizeReplayHeaders as rawSanitizeHeaders,
   stripAntiForgeryBody, tenantOf, TENANCY_CANARY_RE,
   type ChoreographRequest, type ChoreographResponse, type ChoreographSendAsPersona, type PersonaTenantContext,
 } from './choreograph-primitives.ts'
 import {
-  bindFreshMarker, hasReadbackBracket, isEnumRoleBody, isRoleMutationSurface, isSelfScopedEnumPath,
+  bindFreshMarker, hasCallerRoleBody, hasReadbackBracket, isEnumRoleBody, isSelfScopedEnumPath,
   needsAnonBeforeProbe, planReadbackStrategies, resolveMutationReadbackPlan, withEnumRole, type ReadbackStrategy,
 } from './choreograph-readback.ts'
 
@@ -32,7 +32,7 @@ export {
 } from './choreograph-primitives.ts'
 
 const NON_TENANT_TOKENS: ReadonlySet<string> = new Set([
-  ...PUBLIC_TENANTS, 'me', 'self', 'default', 'new', 'create', 'list', 'all', 'true', 'false', 'api', 'v1', 'v2', 'v3', 'trpc', 'graphql',
+  'me', 'self', 'default', 'new', 'create', 'list', 'all', 'true', 'false', 'api', 'v1', 'v2', 'v3', 'trpc', 'graphql',
 ])
 const TENANT_CONTEXT_HEADERS: ReadonlySet<string> = new Set([
   'x-tenant-id', 'x-org-id', 'x-organization-id', 'x-team-id', 'x-workspace-id', 'x-project-id', 'x-environment-id',
@@ -61,7 +61,7 @@ function isTenantArgKey(rawKey: string): boolean {
 function isUsableTenantVal(raw: unknown): raw is string {
   if (typeof raw !== 'string') return false
   const t = raw.trim()
-  return t.length >= 2 && t.length <= 128 && !NON_TENANT_TOKENS.has(t.toLowerCase()) && !/\s/.test(t)
+  return t.length >= 2 && t.length <= 128 && isNamedTenant(t) && !NON_TENANT_TOKENS.has(t.toLowerCase()) && !/\s/.test(t)
 }
 
 /** Resolve a persona's real observed app tenant IDs (UUIDs/slugs) from metadata, World Builder `appTenant`, and prior 2xx readback facts. */
@@ -416,7 +416,7 @@ export async function choreographMissingControls(input: ChoreographMissingContro
   const runReadbackBracket = async (rbActor: string, probeBase: ChoreographRequest): Promise<boolean> => {
     const enumRole = isEnumRoleBody(probeBase, roleCtx), selfPath = isSelfScopedEnumPath(probeBase.path)
     if (enumRole && selfPath && roleCtx.callerRole) {
-      await dispatch('reset_role', probePersona, withEnumRole(probeBase, roleCtx.callerRole)) // caller may already hold promoted role
+      await dispatch('reset_role', probePersona, withEnumRole(probeBase, roleCtx, roleCtx.callerRole)) // reset prior promotion
     }
     let opened: { readonly strategy: ReadbackStrategy; readonly actor: string } | null = null
     const strategies = planReadbackStrategies({
@@ -433,15 +433,16 @@ export async function choreographMissingControls(input: ChoreographMissingContro
       ? mintHostTenancyCanary(probePersona, 'attacker_mutation') : null
     const anonReq = requestFromFact(termFact, 'anon_control', true, true)
     let probeReq = marker ? bindFreshMarker(probeBase, marker, termFact.rawRequestBody ?? undefined) : probeBase
-    if (!enumRole && !opened.strategy.unlock && needsAnonBeforeProbe(probeReq, termDecoded)) {
+    if (!enumRole && !opened.strategy.unlock && needsAnonBeforeProbe(probeReq, roleCtx)) {
       const a = await dispatch('anon_control', 'anon', anonReq); if (a) nextControlId = a.exchangeId
     }
     let probeRes = await dispatch('probe_replay', probePersona, probeReq)
     if (
       probeRes && (probeRes.status === 400 || probeRes.status === 422) && !enumRole && roleCtx.primaryPrivilegedRole
-      && isRoleMutationSurface(probeBase)
+      && hasCallerRoleBody(probeBase, roleCtx)
     ) {
-      probeRes = await dispatch('probe_replay_enum', probePersona, probeReq = withEnumRole(probeReq, roleCtx.primaryPrivilegedRole))
+      probeReq = withEnumRole(probeReq, roleCtx, roleCtx.primaryPrivilegedRole)
+      probeRes = await dispatch('probe_replay_enum', probePersona, probeReq)
     }
     if (!probeRes || probeRes.status < 200 || probeRes.status >= 300 || probeRes.denied) return true
     nextTerminalId = probeRes.exchangeId
@@ -464,7 +465,7 @@ export async function choreographMissingControls(input: ChoreographMissingContro
     } else {
       const privBase = requestFromFact(termFact, 'privileged_control', true, true) // REST enum-role control demotes instead of promoting (the probe persona must stay below the required role)
       const privReq = termDecoded.transport === 'rest' && roleCtx.callerRole && isEnumRoleBody(privBase, roleCtx)
-        && !isSelfScopedEnumPath(privBase.path) ? withEnumRole(privBase, roleCtx.callerRole) : privBase
+        && !isSelfScopedEnumPath(privBase.path) ? withEnumRole(privBase, roleCtx, roleCtx.callerRole) : privBase
       const leg = await privilegedReplayWithConflictRetry({
         termDecoded, method: termFact.method, privReq,
         probeReq: requestFromFact(termFact, 'probe', false, false), send: (label, req) => dispatch(label, privHandle, req),

@@ -437,12 +437,12 @@ test('C16 choreo: isEnumRoleBody matches live peer roles (including opaque non-E
     role: 'probe' as const,
     origin: ORIGIN,
     method: 'PATCH',
-    path: '/api/memberships/mem_01/role',
+    path: '/api/accounts/acc_01/tier',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ role: 'tier_gold' }),
+    body: JSON.stringify({ accessLevel: 'tier_gold' }),
   }
   assert.equal(isEnumRoleBody(privReq, roleCtx), true)
-  const demoted = withEnumRole(privReq, roleCtx.callerRole!)
-  assert.equal(JSON.parse(demoted.body ?? '{}').role, 'tier_bronze')
+  const demoted = withEnumRole(privReq, roleCtx, roleCtx.callerRole!)
+  assert.equal(JSON.parse(demoted.body ?? '{}').accessLevel, 'tier_bronze')
   assert.equal(isEnumRoleBody(demoted, roleCtx), false)
 })

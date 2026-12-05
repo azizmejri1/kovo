@@ -21,32 +21,6 @@ import {
   type PersonaRoleContext,
 } from './choreograph-primitives.ts'
 
-/** Trailing REST action verbs: the readable resource is the parent collection, not the action leaf. */
-const ACTION_LEAF_SEGMENTS: ReadonlySet<string> = new Set([
-  'rotate',
-  'update',
-  'create',
-  'delete',
-  'remove',
-  'invite',
-  'revoke',
-  'enable',
-  'disable',
-  'reset',
-  'set',
-  'change',
-  'assign',
-  'promote',
-  'approve',
-  'cancel',
-  'archive',
-  'suspend',
-  'activate',
-  'trigger',
-  'sync',
-  'import',
-  'export',
-])
 /** Identity / protocol-control slots never carry the readback marker. */
 const SKIP_MARKER_KEYS: ReadonlySet<string> = new Set([
   'id',
@@ -65,23 +39,20 @@ const SKIP_MARKER_KEYS: ReadonlySet<string> = new Set([
 ])
 const FREETEXT_MARKER_KEY_RE =
   /(?:marker|label|note|description|title|name|config|domain|email|url|webhook|setting|value|secret|token|key)/i
-/** Destructive-effect verbs: the kernel orders the anon denial between the before-readback and the probe. */
-const DESTRUCTIVE_OP_RE = /(?:delete|destroy|purge|remove|collaborat|invite)/i
-const ROLE_KEY_RE = /role/i
-const ROLE_LEAF_PATH_RE = /\/(?:role|promote)\b/i
 const DIGIT_ID_SEG_RE = /(?:^\d+$|[0-9a-f]{8}-[0-9a-f]{4}|[0-9]{2,}|^:[A-Za-z_]|^\{[^}]+\}$)/i
+const VERSION_SEG_RE = /^v\d+$/i
 /** Benign field-only PATCH readback value (never a privilege-bearing field). */
 const BENIGN_READBACK_VALUE = 'kovo_qa_readback'
 // kovo-cap: physical:CHOREO_UNLOCK_CANDIDATES — bounds pre-probe denied reads tried per bracket inside MAX_CONTROL_CHOREOGRAPHY_EXCHANGES.
 const MAX_UNLOCK_CANDIDATES = 2
 const SLOT_CODEC = new BidirectionalSlotCodec()
 
+const isEntityIdSeg = (seg: string): boolean =>
+  DIGIT_ID_SEG_RE.test(seg) && !VERSION_SEG_RE.test(seg)
+
 /** A path with no target-entity id segment acts on the caller's own state rather than another user's record. */
 export function isSelfScopedEnumPath(path: string): boolean {
-  return !basePathOf(path)
-    .split('/')
-    .filter(Boolean)
-    .some(s => DIGIT_ID_SEG_RE.test(s) && !/^v\d+$/i.test(s))
+  return !basePathOf(path).split('/').filter(Boolean).some(isEntityIdSeg)
 }
 
 export interface MutationReadbackPlan {
@@ -167,8 +138,9 @@ export function resolveMutationReadbackPlan(
       ? { primary: mkGet(exact), alt: parent ? mkGet(parent) : null }
       : null
   }
-  const leaf = exact.split('/').filter(Boolean).at(-1)?.toLowerCase() ?? ''
-  if (ACTION_LEAF_SEGMENTS.has(leaf) && parent) return { primary: mkGet(parent), alt: mkGet(exact) }
+  const segs = exact.split('/').filter(Boolean)
+  const parentIsEntityId = segs.length >= 2 && isEntityIdSeg(segs[segs.length - 2]!)
+  if (parentIsEntityId && parent) return { primary: mkGet(parent), alt: mkGet(exact) }
   return { primary: mkGet(exact), alt: parent ? mkGet(parent) : null }
 }
 
@@ -234,20 +206,16 @@ export function bindFreshMarker(
   }
 }
 
-/** Destructive / role-change probes need their anon denial ordered BEFORE the probe (after the before-readback). */
+/** DELETE / role-change probes need their anon denial ordered BEFORE the probe (after the before-readback). */
 export function needsAnonBeforeProbe(
   probe: ChoreographRequest,
-  termDecoded: DecodedRequest,
+  roleCtx: PersonaRoleContext,
 ): boolean {
-  return (
-    probe.method.toUpperCase() === 'DELETE' ||
-    roleLeaves(probe).length > 0 ||
-    DESTRUCTIVE_OP_RE.test(`${probe.path} ${termDecoded.opId} ${probe.body ?? ''}`)
-  )
+  return probe.method.toUpperCase() === 'DELETE' || isEnumRoleBody(probe, roleCtx)
 }
 
-const roleLeaves = (req: ChoreographRequest) =>
-  req.body === undefined
+const matchingRoleLeaves = (req: ChoreographRequest, values: ReadonlySet<string>) =>
+  req.body === undefined || values.size === 0
     ? []
     : SLOT_CODEC.decode({
         method: req.method,
@@ -259,38 +227,44 @@ const roleLeaves = (req: ChoreographRequest) =>
           l.location === 'body' &&
           l.mutable &&
           typeof l.value === 'string' &&
-          ROLE_KEY_RE.test(l.name),
+          values.has(norm(l.value)),
       )
 
-/** True when a mutable body role slot carries a higher-privilege peer's actual role/privilege string (zero wordlist). */
+/** True when ANY mutable body string leaf carries a higher-privilege peer's actual role/privilege value (zero key/path regex). */
 export function isEnumRoleBody(req: ChoreographRequest, roleCtx: PersonaRoleContext): boolean {
-  if (roleCtx.privilegedRoles.size === 0) return false
-  return roleLeaves(req).some(l => roleCtx.privilegedRoles.has(norm(String(l.value))))
+  return matchingRoleLeaves(req, roleCtx.privilegedRoles).length > 0
 }
 
-/** Role mutation surface: a role slot in the body or a trailing `/role` / `/promote` path leaf. */
-export function isRoleMutationSurface(req: ChoreographRequest): boolean {
-  return ROLE_LEAF_PATH_RE.test(basePathOf(req.path)) || roleLeaves(req).length > 0
+/** True when ANY mutable body string leaf carries the caller's own role/privilege value. */
+export function hasCallerRoleBody(req: ChoreographRequest, roleCtx: PersonaRoleContext): boolean {
+  return Boolean(
+    roleCtx.callerRole && matchingRoleLeaves(req, new Set([roleCtx.callerRole])).length > 0,
+  )
 }
 
-/** Same request with every role slot set to `role` (a JSON object body without one gains a `role` key). */
-export function withEnumRole(req: ChoreographRequest, role: string): ChoreographRequest {
-  const leaves = roleLeaves(req)
-  if (leaves.length > 0) {
-    let tree = SLOT_CODEC.decode({
-      method: req.method,
-      path: req.path,
-      ...(req.headers ? { headers: req.headers } : {}),
-      body: req.body,
-    })
-    for (const l of leaves) tree = SLOT_CODEC.patchSlot(tree, l.path, role)
-    const enc = SLOT_CODEC.encode(tree)
-    return enc.body !== undefined ? { ...req, body: enc.body } : req
-  }
-  const parsed = parseJsonSafe(req.body)
-  return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-    ? { ...req, body: JSON.stringify({ ...(parsed as Record<string, unknown>), role }) }
-    : { ...req, body: JSON.stringify({ role }) }
+/** Patch every body leaf carrying a peer (or caller) role value to `nextRole` via `SlotTree` (zero key-name assumptions). */
+export function withEnumRole(
+  req: ChoreographRequest,
+  roleCtx: PersonaRoleContext,
+  nextRole: string,
+): ChoreographRequest {
+  const privLeaves = matchingRoleLeaves(req, roleCtx.privilegedRoles)
+  const leaves =
+    privLeaves.length > 0
+      ? privLeaves
+      : roleCtx.callerRole
+        ? matchingRoleLeaves(req, new Set([roleCtx.callerRole]))
+        : []
+  if (leaves.length === 0) return req
+  let tree = SLOT_CODEC.decode({
+    method: req.method,
+    path: req.path,
+    ...(req.headers ? { headers: req.headers } : {}),
+    body: req.body,
+  })
+  for (const l of leaves) tree = SLOT_CODEC.patchSlot(tree, l.path, nextRole)
+  const enc = SLOT_CODEC.encode(tree)
+  return enc.body !== undefined ? { ...req, body: enc.body } : req
 }
 
 function benignPatchRequest(
@@ -307,11 +281,7 @@ function benignPatchRequest(
     method: 'PATCH',
     path: probe.path,
     headers: sanitizeReplayHeaders(termFact.requestHeaders, 'PATCH', true, stripHeaders),
-    body: JSON.stringify(
-      hasMembership || /membership/i.test(basePathOf(probe.path))
-        ? { membership: benign, ...benign }
-        : benign,
-    ),
+    body: JSON.stringify(hasMembership ? { membership: benign, ...benign } : benign),
   }
 }
 
@@ -360,8 +330,8 @@ export function planReadbackStrategies(params: {
   const { factLog, termFact, termDecoded, probe, roleCtx, stripHeaders } = params,
     out: ReadbackStrategy[] = []
   const enumRole = isEnumRoleBody(probe, roleCtx),
-    roleOp = isRoleMutationSurface(probe),
-    selfRead = enumRole || (roleOp && isSelfScopedEnumPath(probe.path)),
+    selfPath = isSelfScopedEnumPath(probe.path),
+    selfRead = enumRole,
     readbackStrip = selfRead ? undefined : stripHeaders
   const plan = resolveMutationReadbackPlan(factLog, termFact, termDecoded, readbackStrip),
     actor = selfRead ? 'probe' : 'readback'
@@ -384,21 +354,17 @@ export function planReadbackStrategies(params: {
         unlock: false,
       })
   }
-  if (
-    probe.method.toUpperCase() === 'PATCH' &&
-    (enumRole || roleOp) &&
-    !ROLE_LEAF_PATH_RE.test(basePathOf(probe.path))
-  ) {
+  if (probe.method.toUpperCase() === 'PATCH' && enumRole && selfPath) {
     out.push({
       label: 'before_readback_patch',
       afterLabel: 'after_readback',
       actor: 'probe',
       expect: 'ok',
-      req: benignPatchRequest(termFact, probe, stripHeaders),
+      req: benignPatchRequest(termFact, probe, readbackStrip),
       unlock: false,
     })
   }
-  if (roleOp) {
+  if (enumRole) {
     const headers = sanitizeReplayHeaders(termFact.requestHeaders, 'GET', false, stripHeaders)
     for (const path of unlockCandidates(
       factLog,
