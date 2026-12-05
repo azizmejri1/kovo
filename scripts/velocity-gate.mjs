@@ -114,7 +114,14 @@ function slowTests(timingsFile, repoRoot) {
   try {
     parsed = JSON.parse(readText(timingsFile))
   } catch {
-    return { sampleCount: 0, maxSec: 0, top: [], excluded: 0, stale: 0, error: 'unparseable timings file' }
+    return {
+      sampleCount: 0,
+      maxSec: 0,
+      top: [],
+      excluded: 0,
+      stale: 0,
+      error: 'unparseable timings file',
+    }
   }
   const files = parsed && typeof parsed.files === 'object' && parsed.files ? parsed.files : {}
   const allow = new Set(Array.isArray(parsed?.allowSlow) ? parsed.allowSlow : [])
