@@ -1228,3 +1228,72 @@ test('code-first /api/trpc mount: sweep + Turn-1 briefing use /api/trpc/<proc>; 
   assert.ok(replayed.attempted >= 1 && kernelRejects.length >= 1, JSON.stringify(replayed.rejectedReasons))
   assert.equal(replay.sent.filter(s => s.method === 'GET' && s.hasBody).length, 0)
 })
+
+/**
+ * Lane under a sticky run deadline (mirrors `checkRunLimit` / `assertRunLimit`): a virtual clock advances `stepMs` per
+ * request, the run stop latches `timed_out` at the deadline, and the run transport refuses every send past it.
+ * `reserve: false` withholds `deadlineMs` from the stage (no grace reserve: the pre-fix wiring).
+ */
+async function runDeadlineLane(
+  t: { after: (fn: () => void | Promise<void>) => void },
+  mode: 'vulnerable' | 'clean',
+  opts: { readonly windowMs: number; readonly stepMs: number; readonly reserve: boolean; readonly padSlots: number },
+) {
+  const srv = await startMultiMechanismTwin(t, mode)
+  const base = makeFixtures(srv.origin)
+  // Unproductive collection reads (unknown root fields) model a large live surface that keeps the sweep busy.
+  const pad = Array.from({ length: opts.padSlots }, (_, i) => ({
+    type: 'Query' as const, field: `zzAuditFeed${i}s`, file: 'schema.graphql', line: i + 1,
+  }))
+  const fx = { ...base, sdlOperations: [...base.sdlOperations, ...pad] }
+  const events: Array<{ kind: string; detail: Record<string, unknown> }> = []
+  let clock = 1_000_000, latched: string | null = null, refused = 0
+  const deadlineMs = clock + opts.windowMs, inner = makeLoopbackTransport()
+  const runStop = (): string | null => (latched ??= clock >= deadlineMs ? 'timed_out' : null)
+  const transport: MatrixSweepTransport = req => {
+    if (runStop() !== null) { refused += 1; throw new Error('Run duration limit reached.') }
+    clock += opts.stepMs
+    return inner(req)
+  }
+  const host = {
+    deps: {
+      runId: `run_mxs_deadline_${mode}`, principals: PRINCIPALS, transport, wireCatalog: fx.catalog, personaLedger: fx.ledger,
+      dataAccessObligations: fx.obligations, sdlOperations: fx.sdlOperations, shouldStop: runStop,
+      ...(opts.reserve ? { deadlineMs } : {}),
+      onEvent: (kind: string, _message: string, detail: Record<string, unknown>) => events.push({ kind, detail }),
+    },
+    now: () => clock, bus: { publish: () => undefined }, confirmed: [] as unknown[], allowedOrigins: [srv.origin],
+  } as unknown as MatrixSweepStageHost
+  const out = await runCoordinatorMatrixSweep(host, fx.routes, null)
+  const summary = events.find(e => e.kind === 'v10.matrix_sweep.lane_summary')?.detail
+  return { out, events, summary, refused }
+}
+
+test('matrix sweep yields a confirmation grace window before the run deadline: found anomalies confirm, never confirm_stopped (0 clean-twin FP)', async t => {
+  const lane = { windowMs: 60_000, stepMs: 1_000, padSlots: 40 }
+  // Without the reserve the sweep runs into the sticky run deadline and confirmation starts on a tripped stop.
+  const starved = await runDeadlineLane(t, 'vulnerable', { ...lane, reserve: false })
+  assert.equal(starved.summary?.stopReason, 'timed_out')
+  assert.ok(Number(starved.summary?.anomaliesFound) > 0, 'the deadline-bound sweep found anomalies')
+  assert.equal(starved.out.confirm.confirmed.length, 0)
+  const starvedReasons = Object.keys(starved.summary?.rejectedReasons as Record<string, number>)
+  assert.ok(starvedReasons.length > 0 && starvedReasons.every(r => r.endsWith(':confirm_stopped')), 'failure class reproduced')
+
+  const vuln = await runDeadlineLane(t, 'vulnerable', { ...lane, reserve: true })
+  assert.equal(vuln.summary?.stopReason, 'confirm_grace_reserved')
+  assert.equal(vuln.summary?.confirmGraceReserved, true)
+  assert.equal(vuln.summary?.confirmReserveMs, 15_000, 'reserve = min(grace, 25% of the lane window)')
+  assert.equal(vuln.events.filter(e => e.kind === 'v10.matrix_sweep.confirm_grace_reserved').length, 1)
+  assert.equal(vuln.refused, 0, 'confirmation finished inside the run deadline')
+  const found = vuln.out.result.anomalies ?? []
+  assert.ok(found.length > 0, 'the sweep still found anomalies before yielding')
+  const confirmedKeys = new Set(vuln.out.confirm.confirmed.map(c => `${c.method} ${c.path}`))
+  assert.ok(found.some(a => confirmedKeys.has(`${a.method} ${a.slot.request.pathTemplate}`)), 'a sweep-found anomaly confirmed via the kernel')
+  const reasons = Object.keys(vuln.summary?.rejectedReasons as Record<string, number>)
+  assert.equal(reasons.some(r => r.endsWith(':confirm_stopped')), false, `no confirm_stopped: ${reasons.join(',')}`)
+
+  const clean = await runDeadlineLane(t, 'clean', { ...lane, reserve: true })
+  assert.equal(clean.summary?.stopReason, 'confirm_grace_reserved')
+  assert.equal(clean.out.confirm.confirmed.length, 0, 'clean twin: 0 FP')
+  assert.ok(Number(clean.summary?.confirmAttempted) > 0, 'clean twin still reaches the kernel (fail-closed reject)')
+})

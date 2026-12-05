@@ -675,6 +675,20 @@ export function resolveMatrixSweepUnboundFallbackCap(boundSlots: number): number
   return Math.min(d.ceiling, Math.max(d.floor, bound * d.perBoundSlot))
 }
 
+/**
+ * Matrix-sweep confirmation grace: sweep slots stop `reserve` ms BEFORE the run deadline so kernel confirmation of the
+ * anomalies they already found starts on a live run (the run transport refuses sends past the deadline). The reserve is
+ * `min(graceMs, share * lane window)`, so short runs keep most of their window for the sweep; no deadline => no reserve.
+ */
+export const MATRIX_SWEEP_CONFIRM_GRACE_DEFAULTS = { graceMs: 45_000, share: 0.25 } as const
+export const MATRIX_SWEEP_CONFIRM_GRACE_MS = MATRIX_SWEEP_CONFIRM_GRACE_DEFAULTS.graceMs
+/** Stop reason the sweep slots record when they yield the reserved confirmation window. */
+export const MATRIX_SWEEP_CONFIRM_RESERVE_STOP_REASON = 'confirm_grace_reserved'
+export function resolveMatrixSweepConfirmReserveMs(laneWindowMs: number): number {
+  const d = MATRIX_SWEEP_CONFIRM_GRACE_DEFAULTS
+  return Number.isFinite(laneWindowMs) && laneWindowMs > 0 ? Math.min(d.graceMs, Math.floor(laneWindowMs * d.share)) : 0
+}
+
 // ---------------------------------------------------------------------------
 // Table bindings for the resolver sub-modules (`src/server/core/budgets/run-safety-budgets-*.ts`)
 // ---------------------------------------------------------------------------
