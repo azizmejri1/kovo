@@ -1109,7 +1109,7 @@ describe('proxy grid, negative-knowledge cache, and capability prober', () => {
     const ORIGIN = 'http://127.0.0.1:43291'
     const anon: GridPrincipal = { id: 'anon', tenantId: 'public', role: 'unauthenticated', privilegeTier: 'anon', authState: 'active', multiTenant: false }
     const wireHeaders: Array<Record<string, string>> = []
-    const outputs: Array<{ wireSent?: boolean; negativeCacheHit?: boolean }> = []
+    const outputs: Array<{ wireSent?: boolean; previouslySeenStatus?: number }> = []
     {
       using _env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
       const send = (headers?: Record<string, string>) => [{ tool: 'http_send' as const, principalId: 'anon', origin: ORIGIN, method: 'GET', path: '/api/projects/2002/secret-notes', ...(headers ? { headers } : {}) }]
@@ -1137,11 +1137,11 @@ describe('proxy grid, negative-knowledge cache, and capability prober', () => {
         }),
       })
     }
-    assert.equal(wireHeaders.length, 3, 'control + tenant variant + origin variant reach the wire; volatile-only and identical retries dedup')
-    assert.deepEqual(outputs.slice(0, 5).map(o => o.wireSent), [true, false, true, true, false])
-    assert.equal(outputs[1]?.negativeCacheHit, true, 'volatile x-request-id alone does not bust the control proof')
-    assert.equal(outputs[4]?.negativeCacheHit, true, 'identical tenant-variant retry dedups')
-    assert.equal(wireHeaders[1]?.['x-acme-tenant'], 'tenant-b')
+    // C17: negative knowledge is advisory metadata (`previouslySeenStatus`), never a wire blocker.
+    assert.deepEqual(outputs.slice(0, 5).map(o => o.wireSent), [true, true, true, true, true])
+    const seen = outputs.slice(0, 5).map(o => o.previouslySeenStatus)
+    assert.deepEqual(seen, [undefined, 403, undefined, undefined, 403], 'volatile-only + identical retries flagged; tenant / origin variants fresh')
+    assert.equal(wireHeaders[2]?.['x-acme-tenant'], 'tenant-b')
   })
 })
 

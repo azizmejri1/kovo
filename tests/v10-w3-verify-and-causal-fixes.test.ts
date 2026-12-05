@@ -245,7 +245,7 @@ test('direct tenancy_canary and intra_tenant_rbac_bfla dispatch bypasses compile
   })
 
   assert.equal(compilerCalls, 0, 'compileCausalReplayDraft must NEVER be called for direct tenancy_canary / intra_tenant_rbac_bfla')
-  assert.ok(toolResults.some(r => r.includes('UNKNOWN_EXCHANGE_ID') && r.includes('ex_1')), 'unknown terminalExchangeId must return UNKNOWN_EXCHANGE_ID with recent ex_N IDs')
+  assert.ok(toolResults.some(r => r.includes('UNKNOWN_EXCHANGE_ID') && r.includes(hostIds[0]!)), 'unknown terminalExchangeId must return UNKNOWN_EXCHANGE_ID with recent verbatim host exchange IDs (C17-E1)')
   assert.equal(metrics.confirmedPersisted, 2, 'must confirm exactly 2 findings (cross-tenant read + intra-tenant RBAC) and reject public clean twin')
   const findings = storage.queryFindings(run.id)
   assert.equal(findings.length, 2)

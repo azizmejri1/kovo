@@ -433,15 +433,16 @@ describe('negative-cache credential tags, origin split, and HTML refresh paths',
     assert.equal(httpOutcomes.length, 3, `expected 3 http_send outcomes, got ${httpOutcomes.length}`)
     assert.equal(httpOutcomes[0]!.wireSent, true)
     assert.equal(httpOutcomes[0]!.status, 401)
-    assert.equal(httpOutcomes[1]!.wireSent, false)
+    assert.equal(httpOutcomes[1]!.wireSent, true, 'C17: negative knowledge is advisory, never a wire blocker')
     assert.equal(httpOutcomes[1]!.negativeCacheHit, true)
-    assert.equal(httpOutcomes[1]!.cachedStatus, 401)
+    assert.equal(httpOutcomes[1]!.previouslySeenStatus, 401)
     assert.equal(httpOutcomes[2]!.wireSent, true, `synthetic sentinel must NOT be suppressed by cached no-header 401: ${JSON.stringify(httpOutcomes[2])}`)
     assert.equal(httpOutcomes[2]!.negativeCacheHit, undefined)
     assert.equal(httpOutcomes[2]!.status, 200)
 
     assert.deepEqual(wireCalls, [
       { method: 'POST', path: '/v1/relay' },
+      { method: 'POST', path: '/v1/relay' }, // C17: the advisory negative-cache repeat still reaches the wire
       { method: 'POST', path: '/v1/relay', auth: SENTINEL_AUTH },
     ])
   })
@@ -902,10 +903,10 @@ describe('rate-limit header visibility, cache-key isolation, and verify gating',
           return [{ tool: 'complete', summary: 'done' }]
         },
       }))
-      assert.equal(wireCount, 5, 'first 5 distinct probes must reach the wire; only exact duplicate 6th hits negativeCache')
-      assert.equal(outputs.slice(0, 5).every(o => o.wireSent === true), true)
+      assert.equal(wireCount, 6, 'C17: every probe reaches the wire; only the exact duplicate 6th is flagged by negativeCache')
+      assert.equal(outputs.slice(0, 5).every(o => o.wireSent === true && o.negativeCacheHit === undefined), true)
       assert.equal(outputs[5]?.negativeCacheHit, true)
-      assert.equal(outputs[5]?.wireSent, false)
+      assert.equal(outputs[5]?.wireSent, true)
     })
 
     test('rate-limited 401 route never gets blocked by negativeCache on repeated baseline or same-XFF probes', async () => {
@@ -1024,7 +1025,7 @@ describe('rate-limit header visibility, cache-key isolation, and verify gating',
           ? [{ tool: 'http_send', principalId: 'anon', origin: ORIGIN_A, method: 'GET', path: '/api/static' }]
           : [{ tool: 'complete', summary: 'done' }]),
       }))
-      assert.equal(wirePlain, 1, 'ordinary passive GET without RateLimit headers, XFF header, or XFF lead still deduplicates')
+      assert.equal(wirePlain, 2, 'C17: ordinary passive GET dedup is advisory (previouslySeenStatus), never a wire blocker')
     })
   })
 

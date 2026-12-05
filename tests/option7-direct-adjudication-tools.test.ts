@@ -90,8 +90,9 @@ test('1: >600B JSON objects and JSON arrays parse into responseJson from the FUL
   // The causal compiler receives the run's exchange ledger: both bodies parsed from the full text.
   assert.equal(compiled.length, 1, 'verify_chain without an oracle still compiles (spy)')
   const exchanges = (compiled[0] as { brokerExchanges: Array<{ exchangeId: string; responseJson?: unknown }> }).brokerExchanges
-  assert.deepEqual(exchanges.find(e => e.exchangeId === 'ex_1')?.responseJson, BIG_OBJECT, 'JSON object > 600 B must land in responseJson')
-  assert.deepEqual(exchanges.find(e => e.exchangeId === 'ex_2')?.responseJson, BIG_ARRAY, 'JSON array (tRPC batch) > 600 B must land in responseJson')
+  const [id1, id2] = [send1.exchangeId, parse(results[1]!).exchangeId] // verbatim host exchange ids (no ex_N re-mint)
+  assert.deepEqual(exchanges.find(e => e.exchangeId === id1)?.responseJson, BIG_OBJECT, 'JSON object > 600 B must land in responseJson')
+  assert.deepEqual(exchanges.find(e => e.exchangeId === id2)?.responseJson, BIG_ARRAY, 'JSON array (tRPC batch) > 600 B must land in responseJson')
 })
 
 test('2: inspect_exchange returns nested JSON-path values and paged body slices with zero wire traffic', async () => {

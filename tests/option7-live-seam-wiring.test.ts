@@ -476,7 +476,7 @@ test('7: exception inside one asset owner is isolated and does NOT abort sibling
   )
 })
 
-test('8: batch capability-matrix probe isolates BrokerDenied on a malformed candidate route while unlocking healthy routes', async () => {
+test('8: malformed http_send paths stay structured and minted capabilities never trigger hidden matrix probes', async () => {
   const origin = 'http://127.0.0.1:41010'
   const toolOutputs: Array<Record<string, unknown>> = []
   let turnNum = 0
@@ -599,13 +599,15 @@ test('8: batch capability-matrix probe isolates BrokerDenied on a malformed cand
     toolOutputs.some(o => o.ok === false && o.errorCode === 'MALFORMED_PATH'),
     'protocol-relative path must return structured MALFORMED_PATH',
   )
-  assert.ok(
-    result.capabilityUnlocks >= 1,
-    `healthy sibling route /good-route must still unlock despite /bad-route BrokerDenied, got ${result.capabilityUnlocks}`,
+  // C17: a minted capability is surfaced to the agent but NEVER auto-probed by hidden host traffic.
+  assert.equal(
+    result.capabilityUnlocks,
+    0,
+    'no hidden capability-matrix probe unlocks routes behind the agent',
   )
   assert.ok(
-    result.notes.some(n => n.includes('matrix probe skipped')),
-    `expected matrix probe skip note, got: ${JSON.stringify(result.notes)}`,
+    !result.notes.some(n => n.includes('matrix probe skipped')),
+    `no hidden matrix probe ran: ${JSON.stringify(result.notes)}`,
   )
 })
 

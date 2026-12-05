@@ -15,7 +15,7 @@ import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import type { CrownJewelAsset } from '../src/server/engine/asset-triage.ts'
 import type { EngineHttpRequest, EngineHttpResponse } from '../src/server/engine/option7-coordinator.ts'
 import {
-  createLiveProveHypothesisHost, executeProveHypothesis, redirectAuthzVerifyChain, type ProveHypothesisPersistInput,
+  createLiveProveHypothesisHost, executeProveHypothesis, type ProveHypothesisPersistInput,
 } from '../src/server/engine/option7-prove-hypothesis.ts'
 import { PersonaObjectLedger } from '../src/server/engine/persona-object-ledger.ts'
 import { WireTemplateCatalog } from '../src/server/engine/wire-template-catalog.ts'
@@ -145,10 +145,3 @@ test('arm-only (high-privilege) personas are never a prove_hypothesis attacker (
   assert.equal(h.persisted.length, 0)
 })
 
-test('wired live host turns single-hop authz verify_chain into a typed prove_hypothesis redirect', () => {
-  const h = createLiveHarness('permissive')
-  const redirect = redirectAuthzVerifyChain(h.host, { oracle: 'tenancy_canary', mode: 'read', terminalExchangeId: 'bx_1' })
-  assert.ok(redirect)
-  assert.equal(parse(redirect).redirectTo, 'prove_hypothesis')
-  assert.equal(h.recorded.length, 0)
-})

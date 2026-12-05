@@ -235,9 +235,7 @@ export function compileV9TraceScript(params: {
   }
   return { reason: 'compile: exceeded sanitization iterations', ...scopeWarnings }
 }
-
 const normalizeMethod = (raw?: string): HttpMethod => { const u = (raw ?? 'GET').trim().toUpperCase(); return (VALID_METHODS.has(u) ? u : 'GET') as HttpMethod }
-
 function tryJson(raw?: string): unknown { const t = raw?.trim(); if (!t || (t[0] !== '{' && t[0] !== '[')) return undefined; try { return JSON.parse(t) } catch { return undefined } }
 function buildPathAndQuery(path: string, query?: Readonly<Record<string, string>>): string {
   const raw = typeof path === 'string' ? path.trim() : '', base = raw.length === 0 ? '/' : (raw.startsWith('/') ? raw : `/${raw}`)
@@ -250,7 +248,7 @@ export const effectiveV9DurationMs = (run: Run, fallbackMaxMs: number): number =
   const cap = Number((run as { maxDurationMs?: number }).maxDurationMs)
   return Number.isFinite(cap) && cap > 0 ? cap : (Number.isFinite(fallbackMaxMs) && fallbackMaxMs > 0 ? fallbackMaxMs : 30 * 60_000)
 }
-/** Operator per-branch turn budget (`workerMaxTurns`) passed through UNCLAMPED; absent/invalid -> `undefined` so `Option7Engine.maxTurns()` (run budgets + stall guard) governs. */
+/** Operator per-branch turn budget (`workerMaxTurns`), UNCLAMPED; absent/invalid -> `undefined` (`Option7Engine.maxTurns()` governs). */
 export const computeV9MaxTurnsPerBranch = (run: Pick<Run, 'workerMaxTurns'>): number | undefined => { const raw = Number((run as { config?: { workerMaxTurns?: number } }).config?.workerMaxTurns ?? run.workerMaxTurns); return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : undefined }
 /** Reserve a 15s graceful shutdown margin when run duration >= 30s so Option 7 completes before external stop timers fire. */
 export const computeV9DeadlineMs = (startedAt: number, maxDurationMs: number): number => { const effective = Number.isFinite(maxDurationMs) && maxDurationMs > 0 ? maxDurationMs : 30 * 60_000; return startedAt + (effective >= 30_000 ? Math.max(10_000, effective - 15_000) : effective) }
@@ -284,13 +282,11 @@ function extractOpenApiSpecRoutes(storage: Store, run: Run, approvedOrigins: rea
   }
   return out
 }
-
 export interface Phase0RuntimeOpenApiOp { readonly method: string; readonly path: string; readonly serviceOrigin?: string; readonly operationId?: string }
 export interface Phase0RuntimeApiDep { readonly producer: string; readonly consumer: string; readonly resourceKey: string; readonly producerOrigin?: string; readonly consumerOrigin?: string }
 export interface Phase0RuntimeCatalogs { readonly sdlOperations: readonly GraphqlSdlOperation[]; readonly openApiOperations: readonly Phase0RuntimeOpenApiOp[]; readonly apiDependencies: readonly Phase0RuntimeApiDep[]; readonly graphqlEndpoints: ReadonlyArray<{ readonly origin: string; readonly endpoint: string }> }
 const GQL_KIND_TO_SDL_TYPE: Readonly<Record<string, GraphqlSdlOperation['type']>> = { query: 'Query', mutation: 'Mutation', subscription: 'Subscription' }
 const strTrim = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
-
 /** Merge primary (on-disk SDL) and secondary (Phase-0 runtime catalog) GraphQL operations, deduped by `type:field`. */
 export function mergeGraphqlSdlOperations(primary: readonly GraphqlSdlOperation[], secondary: readonly GraphqlSdlOperation[]): GraphqlSdlOperation[] {
   const out: GraphqlSdlOperation[] = [], seen = new Set<string>()
@@ -301,7 +297,6 @@ export function mergeGraphqlSdlOperations(primary: readonly GraphqlSdlOperation[
   }
   return out
 }
-
 /** Read Phase-0 `runtime_graphql_catalog`, `runtime_openapi_catalog`, and `runtime_api_dependencies` note facts from storage. */
 export function loadPhase0RuntimeCatalogsFromStorage(storage: { listFacts?: (runId: string, filter?: { includeTainted?: boolean; kind?: string; limit?: number }) => ReadonlyArray<{ id: string; kind: string; origin?: string | null; data?: Record<string, unknown> | null; tainted?: boolean }> }, runId: string): Phase0RuntimeCatalogs {
   const sdlOperations: GraphqlSdlOperation[] = [], openApiOperations: Phase0RuntimeOpenApiOp[] = [], apiDependencies: Phase0RuntimeApiDep[] = [], graphqlEndpoints: Array<{ readonly origin: string; readonly endpoint: string }> = []
@@ -337,7 +332,6 @@ export function loadPhase0RuntimeCatalogsFromStorage(storage: { listFacts?: (run
   } catch { /* Phase-0 runtime catalogs are additive */ }
   return { sdlOperations, openApiOperations, apiDependencies, graphqlEndpoints }
 }
-
 /** Merge in-scope Phase-0 runtime catalog endpoints (GraphQL, OpenAPI, API dependencies) into `routes` (deduped). */
 export function mergePhase0CatalogRoutes(baseRoutes: readonly GridRoute[], catalogs: Phase0RuntimeCatalogs, approvedOrigins: readonly string[]): GridRoute[] {
   const approvedSet = new Set(approvedOrigins.map(o => o.trim().toLowerCase()).filter(Boolean)), seen = new Set(baseRoutes.map(r => r.routeKey)), out: GridRoute[] = [...baseRoutes]
@@ -351,7 +345,6 @@ export function mergePhase0CatalogRoutes(baseRoutes: readonly GridRoute[], catal
   for (const dep of catalogs.apiDependencies) for (const [spec, origin] of [[dep.producer, dep.producerOrigin], [dep.consumer, dep.consumerOrigin]] as const) { const m = /^([A-Za-z]+)\s+(\/\S*)$/.exec(spec); if (m) addOp(origin, m[1]!, m[2]!) }
   return out
 }
-
 /** Seed ProxyGrid routes from discovered storage endpoints (paged up to MAX_V9_BOOTSTRAP_ENDPOINTS), OpenAPI specs, and approved origins. */ const V9_ROUTE_PAGE = 500, MAX_V9_BOOTSTRAP_ENDPOINTS = 5000
 export function bootstrapV9Routes(storage: Store, run: Run): GridRoute[] {
   const approvedOrigins = run.candidates.filter(c => run.approved.includes(c.id)).map(c => c.origin), seen = new Set<string>(), routes: GridRoute[] = []
@@ -362,15 +355,13 @@ export function bootstrapV9Routes(storage: Store, run: Run): GridRoute[] {
   for (const rawOrigin of approvedOrigins) { const origin = rawOrigin.toLowerCase(); if (!covered.has(origin)) add({ routeKey: `${origin} GET /`, origin, method: 'GET', pathTemplate: '/', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true }) }
   return routes
 }
-
 function mapPrivilegeTier(p: ResolvedPersona, elevated: boolean, multiTenant: boolean): GridPrincipal['privilegeTier'] {
   const handle = p.handle.trim().toLowerCase()
   if (handle === 'anon' || handle === 'anonymous') return 'anon'
   if (multiTenant && !elevated) return 'low'
   return (p.privilege === 'admin' || p.privilege === 'owner' || elevated) ? 'high' : 'low'
 }
-
-/** C5-P1 live persona scope: only HOME victim-tenant (matrix-sweep `victimOwner` tenant) high-privilege personas are withheld as arm-only (setup/control arms, never probe); cross-tenant owners (`org_b_owner` = matrix-sweep `crossAttacker`) and tenantless/unresolved admins keep the prior rule. */
+/** C5-P1: only HOME victim-tenant high-privilege personas are arm-only (setup/control, never probe; C17: untagged sends auto-tag setup at dispatch). */
 export function splitV9PrincipalScope(authPrincipals: readonly GridPersonaPrincipal[]): { readonly allowedPrincipalIds: string[]; readonly armOnlyPrincipalIds: string[] } {
   const named = (t: string | undefined): string => { const n = (t ?? '').trim().toLowerCase().replace(/_/g, '-'); return n === 'unresolved' || n === 'public' ? '' : n }, victimId = resolveMatrixSweepActors(authPrincipals).victimOwner?.id // fail-closed: authoritative tenantIds only (never handle-parsed)
   const homeTenant = named(authPrincipals.find(p => p.id === victimId)?.tenantId), isCrossTenant = (p: GridPrincipal): boolean => Boolean(homeTenant && named(p.tenantId) && named(p.tenantId) !== homeTenant)
@@ -391,7 +382,6 @@ export function projectV9Principals(
   const armOnly = armOnlyPrincipalIds.length > 0 ? { armOnlyPrincipalIds } : {}
   return { principals, scopePolicy: { allowedPrincipalIds, ...armOnly, policyName: 'v9-live-run-scope', stage: 'option7' } }
 }
-
 export type V9CsrfMode = 'auto' | 'omit'
 export type V9EngineHttpRequest = EngineHttpRequest & { readonly csrfMode?: V9CsrfMode; readonly followRedirects?: boolean } // `false`: keep the 3xx + `Location` (EntityFactory 303-create readback)
 export interface V9WebSocketRequest {
@@ -405,7 +395,6 @@ export interface V9WebSocketCapableBroker {
   executeWebSocket?(req: BrokerWebsocketRequest, grant: Grant, signal: AbortSignal): Promise<BrokerWebsocketResult>
   probeWebsocket?(req: BrokerWebsocketRequest, grant: Grant, signal: AbortSignal): Promise<BrokerWebsocketResult>
 }
-
 export interface V9EgressCtx {
   readonly host: LiveRunGraph
   readonly run: Run; readonly assignmentId: string; readonly grant: Grant; readonly secrets: readonly NamedSecret[]
@@ -414,14 +403,12 @@ export interface V9EgressCtx {
   readonly personaLedger?: PersonaObjectLedger; readonly wireCatalog?: WireTemplateCatalog; readonly hostMintLedger?: HostCanaryMintRecord[]; readonly credentialProvenance?: CredentialProvenanceStore | null
   readonly nonProbeArms?: Map<string, NonProbeArm> // host-side `http_send` setup/control arm tags: provenance only, never a verify terminal
 }
-
 const isCookieAuthPersona = (p: ResolvedPersona | undefined): boolean => Boolean(
   p && (p.authKind === 'cookie' || p.authKind === 'login' || p.headerName?.trim().toLowerCase() === 'cookie'
     || p.session?.headerType === 'cookie' || p.session?.headerName?.trim().toLowerCase() === 'cookie' || (p.session?.bundle?.cookies?.length ?? 0) > 0),
 )
 const hasHeaderCI = (h: Readonly<Record<string, string>>, targetLower: string): boolean => Object.keys(h).some(k => k.toLowerCase() === targetLower)
-
-/** Engine request -> broker request (persona injection, default auto-CSRF + same-origin Origin/Referer on auth mutations unless `csrfMode: 'omit'`). */
+/** Engine request -> broker request (persona injection, default auto-CSRF + same-origin Origin/Referer on auth mutations unless `omit`). */
 export function toBrokerRequest(e: Pick<V9EgressCtx, 'run' | 'assignmentId' | 'grant' | 'secrets'>, req: V9EngineHttpRequest, onRaw: (raw: RawResponseCapture) => void, timeoutMs?: number): { brokerReq: BrokerHttpRequest; usePersona: boolean } {
   const persona = req.principalId ? e.grant.personas?.get(req.principalId) : undefined, usePersona = Boolean(req.principalId && !req.capabilityId && persona), method = normalizeMethod(req.method)
   const headers: Record<string, string> = Object.fromEntries(Object.entries(req.headers).filter(([k]) => !usePersona || !PERSONA_OWNED_HEADERS.has(k.toLowerCase())))
@@ -430,8 +417,7 @@ export function toBrokerRequest(e: Pick<V9EgressCtx, 'run' | 'assignmentId' | 'g
   if (isAuthMutation && !omitCsrf) { const sameOrigin = URL.canParse(req.origin) ? new URL(req.origin).origin : req.origin.trim().replace(/\/+$/, ''); if (!hasHeaderCI(headers, 'origin')) headers.Origin = sameOrigin; if (!hasHeaderCI(headers, 'referer')) headers.Referer = `${sameOrigin}/` }
   return { usePersona, brokerReq: { origin: req.origin, method, pathAndQuery: buildPathAndQuery(req.path, req.query), headers, ...(req.body !== undefined ? { body: req.body } : {}), ...(usePersona && req.principalId ? { persona: req.principalId } : {}), ...(isAuthMutation && !omitCsrf && isCookieAuthPersona(persona) ? { csrfBind: true } : {}), ...(timeoutMs !== undefined && timeoutMs > 0 ? { timeoutMs } : {}), ...(typeof req.followRedirects === 'boolean' ? { followRedirects: req.followRedirects } : {}), runId: e.run.id, assignmentId: e.assignmentId, scopeRevision: e.run.scopeRevision, secrets: e.secrets, onRawResponse: onRaw } }
 }
-
-/** Execute a scoped WebSocket request through `broker.executeWebSocket` (or `broker.probeWebsocket`) with persona admission + default same-origin `Origin`. */
+/** Scoped WebSocket request via `broker.executeWebSocket` (or `probeWebsocket`) with persona admission + default same-origin `Origin`. */
 export async function executeV9BrokerWebSocket(broker: V9WebSocketCapableBroker, grant: Grant, signal: AbortSignal, secrets: readonly NamedSecret[], req: V9WebSocketRequest): Promise<BrokerWebsocketResult> {
   const wsFn = typeof broker.executeWebSocket === 'function' ? broker.executeWebSocket.bind(broker) : typeof broker.probeWebsocket === 'function' ? broker.probeWebsocket.bind(broker) : null
   if (!wsFn) throw new Error('RequestBroker does not expose executeWebSocket or probeWebsocket.')
@@ -447,7 +433,7 @@ function createV9BrokerWebSocketTransport(e: V9EgressCtx): V9WebSocketTransport 
   return async req => { assertRunLimit(e.host, e.run.id, e.metrics, e.deadlineMs); return viaHostBreaker(e, req.origin, () => executeV9BrokerWebSocket(broker, e.grant, e.host.signal, e.secrets, { ...req, timeoutMs: req.timeoutMs ?? e.breaker.requestTimeoutMs })) }
 }
 
-/** Harvest parent entity ids from server-chosen redirect targets (3xx `Location`/`x-nextjs-redirect`, or followed same-origin `redirectPaths` on 2xx) via the shared ledger primitive. */
+/** Harvest parent entity ids from server-chosen redirect targets (3xx `Location` / followed same-origin `redirectPaths`) via the shared ledger. */
 function ingestV9RedirectIds(e: V9EgressCtx, res: BrokerExchangeResult, ownerPersona: string, exchangeId: string): void {
   const followed = res.status < 300 && (res.redirectPaths?.length ?? 0) > 0 && (!res.finalOrigin || res.finalOrigin.toLowerCase() === res.origin.toLowerCase())
   if (!e.personaLedger || (res.status < 300 && !followed)) return
@@ -578,7 +564,9 @@ export function createV9KernelVerifier(
     let vulnClass = vulnClassForInvariant(invariant, draft, isMultiTenant, personaMetadata)
     const matched = isDirectTenancy && hints?.terminalExchangeId
       ? { exchangeIds: [hints.terminalExchangeId], terminalExchangeId: hints.terminalExchangeId }
-      : matchHostExchangeIds(draft, recordedExchanges, vulnClass, { victimSetup: isVictimSetupDraft(draft) })
+      : matchHostExchangeIds(draft, recordedExchanges, vulnClass, {
+        victimSetup: isVictimSetupDraft(draft), terminalExchangeId: hints?.terminalExchangeId,
+      })
     if (vulnClass === 'temporal_revocation' && !('revocationExchangeId' in matched && matched.revocationExchangeId)) vulnClass = draft.terminal.impactTier === 'privileged_state_mutation' ? 'privilege_escalation' : 'broken_access_control'
     let scriptReason: string | undefined, kernelRan = false, gap: V9VerifyGap = 'v9_kernel_rejected', scopeWarnings: string[] = [], kernelVerdict: { reason?: string | null; rejectedBy?: string | null; compositeFailedStage?: string | null } = {}, oracleId: LiveTenancyOracleId | undefined, missingFact: string | null = null, choreo: Record<string, string | number | boolean> | null = null, preAdj: { readonly scriptReason?: string; readonly kernelVerdict: typeof kernelVerdict; readonly oracleId?: LiveTenancyOracleId; readonly missingFact: string | null } | null = null // preAdj: first single-hop HostTranscriptAdjudicator rejection (authoritative typed single-hop verdict)
     const clean = (raw?: string): string | undefined => (raw ? redact(raw, secrets).slice(0, 240) : undefined)
@@ -588,7 +576,14 @@ export function createV9KernelVerifier(
       try { host.storage.event(run.id, 'v9.option7.verify_result', `v9 verify_chain ${verified ? 'confirmed' : 'rejected'} on ${asset.assetId}: ${cleanReason}`, { assetId: asset.assetId, terminalExchangeId, verified, outcome: verified ? 'confirmed' : 'rejected', ...(oracleId ? { oracleId } : {}), reason: cleanReason, ...(rejectCodes ?? {}), ...(kernelVerdict.compositeFailedStage ? { compositeFailedStage: kernelVerdict.compositeFailedStage } : {}), ...(sReason ? { scriptReason: sReason } : {}), ...(scopeWarnings.length ? { personaScopeWarnings: scopeWarnings.map(w => redact(w, secrets)) } : {}), ...(!verified && missingFact ? { missingFacts: [missingFact] } : {}), ...(choreo ?? {}), invariant: invariant.kind, hopCount: draft.hops.length }) } catch { /* ignore */ }
       const termEx = kernelRan ? recordedExchanges.find(ex => ex.exchangeId === terminalExchangeId && ex.origin.toLowerCase() === draft.terminal.origin.toLowerCase()) : undefined
       if (!verified) coverage.report({ origin: draft.terminal.origin, category: agentProofAttribution(vulnClass).category, route: `${draft.terminal.method.toUpperCase()} ${draft.terminal.path.split('?')[0]}`, summary: `Option 7 v9 verify_chain rejected a ${vulnClass} candidate: ${cleanReason}`, ...(termEx ? { status: 'no_issue_found', exchangeIds: [termEx.exchangeId] } : { status: 'needs_follow_up', proofGapReason: gap }) })
-      return { verified, reason: verified ? rawReason : `Confirmation kernel rejected candidate draft (${cleanReason}).`, ...(sReason ? { scriptReason: sReason } : {}), ...(evidence || choreo || rejectCodes ? { evidence: { ...choreo, ...evidence, ...(!verified && missingFact ? { missingFact } : {}), ...(rejectCodes ? { rejectClass: gap === 'v9_kernel_rejected' ? 'kernel_semantic' : 'glue_preflight', failedStage: rejectCodes.failedStage } : {}) } } : {}) }
+      const rejectClass = gap === 'v9_kernel_rejected' ? 'kernel_semantic' : 'glue_preflight'
+      const reject = rejectCodes ? { rejectClass, ...rejectCodes } : {} // C17
+      const mf: Record<string, string> = !verified && missingFact ? { missingFact } : {}
+      return {
+        verified, reason: verified ? rawReason : `Confirmation kernel rejected candidate draft (${cleanReason}).`,
+        ...(sReason ? { scriptReason: sReason } : {}),
+        ...(evidence || choreo || rejectCodes ? { evidence: { ...choreo, ...evidence, ...mf, ...reject } } : {}),
+      }
     }
     const runHostAdjudicator = async (targetOracle: LiveTenancyOracleId) => { // typed missing-fact rejects auto-choreograph controls + K3 witnesses through the live broker (flag-gated)
       const effectiveTermId = hints?.terminalExchangeId ?? matched.terminalExchangeId ?? draftTermId, choreoArgs = opts?.choreography?.argsFor(effectiveTermId, draft.terminal.origin, targetOracle, draft.terminal.path) ?? null
@@ -608,12 +603,17 @@ export function createV9KernelVerifier(
     }
     const termArm = opts?.nonProbeArms?.get(hints?.terminalExchangeId ?? matched.terminalExchangeId ?? draftTermId); if (termArm) { gap = 'v9_no_matched_host_exchanges'; return finish(false, `non_probe_arm_terminal: the cited terminal is ${termArm}-arm traffic (never violation evidence); cite an attacker probe exchange`) }
     if (isDirectTenancy && hints?.oracle) return (await runHostAdjudicator(hints.oracle)) ?? finish(false, scriptReason ?? 'no confirmed receipt')
-    // Single-hop drafts (incl. `oracle: null`) adjudicate FIRST via HostTranscriptAdjudicator over every applicable authz oracle (transcript-evidenced, then vuln-class); composite-receipt is reserved for >=2-hop chains: the first adjudicator rejection is FINAL (no fallthrough to a 1-hop composite) unless an owner-setup hop makes a 2-hop victim-setup composite.
+    // Single-hop drafts adjudicate FIRST via HostTranscriptAdjudicator per applicable authz oracle; the most actionable rejection is FINAL (no 1-hop composite) unless an owner-setup hop makes a 2-hop composite.
     const singleHop = !isGenuineMultiHopDraft(draft), legacyDirect = draft.causalEdges.length === 0 && (invariant.kind === 'tenant_isolation' || invariant.kind === 'privilege_boundary'), hintClass = bugClassFromVulnClassHint(vulnClass), hintOracle: LiveTenancyOracleId | null = hintClass === 'authz_tenancy' ? 'tenancy_canary' : hintClass === 'authz_rbac' ? 'intra_tenant_rbac_bfla' : null
     const evidencedOracle = singleHop && (legacyDirect || hintOracle) ? selectSecondaryTenancyOracle(recordedExchanges, grant.personas ?? new Map(), matched.terminalExchangeId, opts?.hostMintLedger) : null
     for (const directOracle of singleHop ? [...new Set([evidencedOracle, hintOracle])] : []) {
       const directRes = directOracle ? await runHostAdjudicator(directOracle) : null; if (directRes) return directRes; if (!directOracle) continue
-      preAdj ??= { ...(scriptReason ? { scriptReason } : {}), kernelVerdict, ...(oracleId ? { oracleId } : {}), missingFact }; if (legacyDirect && directOracle === evidencedOracle && (kernelVerdict.reason === 'public_access_veto' || kernelVerdict.reason === 'cross_tenant_denial_not_role_premise' || kernelVerdict.reason === 'missing_role_restriction_premise')) break; oracleId = undefined; kernelRan = false; scriptReason = undefined; kernelVerdict = {}; missingFact = null
+      const rej = { ...(scriptReason ? { scriptReason } : {}), kernelVerdict, ...(oracleId ? { oracleId } : {}), missingFact }
+      if (!preAdj || (missingFact && !preAdj.missingFact)) preAdj = rej // non-sticky: a later typed missing-fact rejection wins
+      const kr = kernelVerdict.reason
+      const vetoed = kr === 'public_access_veto' || kr === 'cross_tenant_denial_not_role_premise' || kr === 'missing_role_restriction_premise'
+      if (legacyDirect && directOracle === evidencedOracle && vetoed) break
+      oracleId = undefined; kernelRan = false; scriptReason = undefined; kernelVerdict = {}; missingFact = null
     }
     if (preAdj && !isVictimSetupDraft(draft)) { ({ scriptReason, kernelVerdict, oracleId, missingFact } = preAdj); kernelRan = true; gap = 'v9_kernel_rejected'; return finish(false, scriptReason ?? 'no confirmed receipt') }
     if (verifyBackend && recordedExchanges.length > 0 && matched.exchangeIds.length > 0) {
@@ -661,7 +661,12 @@ export function createV9KernelVerifier(
           const adjCodes = adj ? scriptAdjudicationRejectCodes(adj) : null; kernelVerdict = adjCodes ? { reason: adjCodes.failedStage, rejectedBy: adjCodes.rejectedBy, compositeFailedStage: null } : { reason: proof.verdict.reason, rejectedBy: proof.verdict.rejectedBy, compositeFailedStage: proof.compositeReceipt?.verification.failedStage ?? null }
           const cv = singleHop && proof.compositeReceipt?.verification.failedStage === 'terminal_impact' ? proof.compositeReceipt.verification : undefined, vetoCode = [cv?.rejectedBy, cv?.reason.split(':')[0]?.trim()].find(c => c && PUBLIC_TERMINAL_VETO_CODES.has(c)) // a definitive public-ness veto from the terminal oracle outranks a softer re-judgment
           if (vetoCode) { scriptReason = cv?.reason; kernelVerdict = { reason: vetoCode, rejectedBy: 'terminal_oracle', compositeFailedStage: null }; missingFact = null }
-          else if (!adj && ((singleHop && proof.compositeReceipt) || proof.verdict.reason === 'claims_missing')) { if (preAdj) ({ scriptReason, kernelVerdict, oracleId, missingFact } = preAdj); else if (proof.verdict.reason === 'claims_missing') gap = 'v9_no_recorded_exchanges'; else kernelVerdict = { reason: 'transcript_adjudication_rejected', rejectedBy: 'host_transcript_adjudicator', compositeFailedStage: null } } else missingFact = adj?.missingFact ?? missingFact
+          else if (!adj && ((singleHop && proof.compositeReceipt) || proof.verdict.reason === 'claims_missing')) {
+            const cv = proof.compositeReceipt?.verification // C17: the exact composite / kernel code, never a bare collapsed rejection
+            if (preAdj) ({ scriptReason, kernelVerdict, oracleId, missingFact } = preAdj)
+            else if (proof.verdict.reason === 'claims_missing') gap = 'v9_no_recorded_exchanges'
+            else kernelVerdict = { reason: cv?.failedStage ?? proof.verdict.reason, rejectedBy: cv?.rejectedBy ?? proof.verdict.rejectedBy }
+          } else missingFact = adj?.missingFact ?? missingFact
         } catch (err) {
           if (err instanceof BudgetExceededError || host.signal.aborted) throw err
           scriptReason = `script proof error: ${err instanceof Error ? err.message : String(err)}`; gap = 'v9_kernel_script_error'

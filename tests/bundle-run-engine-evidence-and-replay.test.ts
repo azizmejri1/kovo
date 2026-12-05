@@ -1472,7 +1472,10 @@ describe('branch delta-tail compaction keeps exchange citations', () => {
       runId: 'run_gap2_compaction', allowedOrigins: [origin], routes,
       principals: [{ id: 'p1', tenantId: 't1', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false }],
       principalScopePolicy: ['p1'],
-      transport: async req => ({ status: 200, exchangeId: `host_${req.path}`, bodyText: JSON.stringify({ secret: BODY_CANARY }) }),
+      transport: async req => {
+        const exchangeId = `host_${req.path.split('/').pop()}` // id-shaped like real (UUID) broker ids; surfaced verbatim
+        return { status: 200, exchangeId, bodyText: JSON.stringify({ secret: BODY_CANARY }) }
+      },
       verifier: async () => ({ verified: false, reason: 'capture only' }),
       maxAssets: 1, assetConcurrency: 1, maxTurnsPerBranch: TURNS + 1,
       turnDriver: pinToWaveAsset(async req => {
@@ -1490,7 +1493,7 @@ describe('branch delta-tail compaction keeps exchange citations', () => {
     const summary = lastSeen.find(m => m.role === 'user' && m.content.startsWith('Context tail compaction'))
     assert.ok(summary, 'branch tail was compacted before the final turn')
     const ids = indexOf(summary).map(e => e.exchangeId)
-    assert.ok(ids.includes('ex_1') && ids.includes('ex_2') && ids.includes('ex_3'), `early exchangeIds survive compaction: ${ids.join(',')}`)
+    assert.ok(['host_1', 'host_2', 'host_3'].every(id => ids.includes(id)), `early verbatim host exchangeIds survive compaction: ${ids.join(',')}`)
     assert.ok(!summary.content.includes(BODY_CANARY))
     assert.ok(lastSeen.filter(m => m.role !== 'system').length < 2 * TURNS, 'delta tail stays bounded')
   })

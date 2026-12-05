@@ -349,10 +349,10 @@ test('3: Option 7 engine via mock-provider on LIVE paygrid proves EvidenceBus cr
       assert.ok(result.policyDenials >= 1, `expected >=1 policy denial, got ${result.policyDenials}`)
       assert.equal(wireRequests.filter(r => r.principalId === 'dual_member').length, 0, 'disallowed persona must never hit wire')
 
-      // Verify NegativeKnowledgeCache short-circuited the repeat 401 in 0ms without hitting wire twice.
+      // C17: NegativeKnowledgeCache recognises the repeat 401 as advisory metadata (`previouslySeenStatus`) and never blocks the wire.
       assert.ok(result.negativeCacheHits >= 1, `expected >=1 negative cache hit, got ${result.negativeCacheHits}`)
       const unauthOrgHits = wireRequests.filter(r => r.origin === apiOrigin && r.path === '/api/v1/orgs' && !r.capabilityId)
-      assert.equal(unauthOrgHits.length, 1, `expected exactly 1 unauth wire probe for /api/v1/orgs, got ${unauthOrgHits.length}`)
+      assert.equal(unauthOrgHits.length, 2, `advisory negative knowledge: the repeat unauth probe reaches the wire, got ${unauthOrgHits.length}`)
 
       // Verify $0 CapabilityMatrixProber unlocked cross-origin route + EvidenceBus propagated digest to Owner B.
       assert.ok(result.capabilityUnlocks >= 1, `expected >=1 $0 capability unlock, got ${result.capabilityUnlocks}`)
@@ -868,9 +868,12 @@ test('11: capability extraction uses real transport headers (cookie, x-api-key, 
     assetConcurrency: 1,
   })
 
-  assert.ok(seenHeaders.some(h => h['x-api-key'] === 'apikey_real_value_123456'), 'apiKey must be probed via x-api-key header, not Authorization: Bearer')
-  assert.ok(seenHeaders.some(h => h['x-delegation-key'] === 'deleg_key_value_123456'), 'delegationKey must be probed via x-delegation-key header')
-  assert.ok(seenHeaders.some(h => h.cookie === 'sid=cookie_session_value_123456'), 'Set-Cookie must be probed via Cookie header, not Authorization: Bearer')
+  // C17: minted capabilities are surfaced with their real transport but NEVER auto-probed by hidden host traffic.
+  assert.ok(!seenHeaders.some(h => h['x-api-key'] || h['x-delegation-key'] || h.cookie), 'no hidden host probe ever replays a minted capability (the agent never sent one)')
+  const transports = toolOutputs.flatMap(o => Object.values((o.mintedTransports ?? {}) as Record<string, string>))
+  assert.ok(transports.includes('header:x-api-key'), 'apiKey is minted as an x-api-key header capability, not Authorization: Bearer')
+  assert.ok(transports.includes('header:x-delegation-key'), 'delegationKey is minted as an x-delegation-key header capability')
+  assert.ok(transports.includes('cookie'), 'Set-Cookie is minted as a Cookie capability, not Authorization: Bearer')
   assert.ok(!seenHeaders.some(h => (h.authorization ?? '').includes('hmac_salt_secret_123456')), 'signingSalt must never be sent as Authorization: Bearer')
   const mintOutputs = toolOutputs.filter(o => o.exchangeId === 'ex_mint_1' || o.exchangeId === 'ex_mint_2' || (Array.isArray(o.mintedCapabilities) && o.mintedCapabilities.length > 0))
   const uniqueMintEvents = mintOutputs.filter(o => Array.isArray(o.mintedCapabilities) && o.mintedCapabilities.length > 0)
@@ -1355,16 +1358,13 @@ test('15: V9-B7 white-box hypothesis Wave-1 triage & prompt view, duplicate 200 
   // The host matrix sweep (awaited before Turn 1) probes the collection once per topology pair (both directions), never the agent dedup cache.
   const sweepGets = wireCalls.filter(c => c.turn === 0 && c.method === 'GET' && c.path === '/v1/payouts' && c.principalId !== 'anon').map(c => c.principalId).sort()
   assert.deepEqual(sweepGets, ['dual_member', 'member_a'], 'matrix sweep must probe GET /v1/payouts once per (victim, attacker) tenant pair')
-  // Duplicate 200 GET short-circuited on Turn 1, then hit wire again on Turn 3 after PATCH succeeded (agent traffic only)
+  // C17: a duplicate 200 GET is advisory (`previouslySeenStatus`) and still reaches the wire; the post-PATCH readback is fresh again.
   const getWireCalls = wireCalls.filter(c => c.turn > 0 && c.method === 'GET' && c.path === '/v1/payouts' && c.principalId === 'member_a')
-  assert.equal(getWireCalls.length, 2, `expected exactly 2 wire GET /v1/payouts calls (initial + post-PATCH readback), got ${getWireCalls.length}`)
-  const cachedDup = toolOutputs.find(o => o.cachedDuplicateGet === true)
-  assert.ok(cachedDup, 'expected cachedDuplicateGet: true on repeated 200 GET with no intervening mutation')
-  assert.equal(cachedDup.ok, true)
-  assert.equal(cachedDup.status, 200)
-  assert.equal(cachedDup.wireSent, false)
-  assert.ok(typeof cachedDup.exchangeId === 'string' && cachedDup.exchangeId.length > 0)
-  assert.ok(typeof cachedDup.hint === 'string' && cachedDup.hint.includes('Do NOT repeat passive GETs'))
+  assert.equal(getWireCalls.length, 3, `expected 3 wire GET /v1/payouts calls (initial + advisory repeat + post-PATCH readback), got ${getWireCalls.length}`)
+  const seenDup = toolOutputs.find(o => o.previouslySeenStatus === 200)
+  assert.ok(seenDup, 'expected previouslySeenStatus: 200 on repeated 200 GET with no intervening mutation')
+  assert.equal(seenDup.wireSent, true)
+  assert.ok(typeof seenDup.previouslySeenExchangeId === 'string' && seenDup.previouslySeenExchangeId.length > 0)
 
   // 403 as viewer_a on PATCH and 401 as anon on POST both return retryHint suggesting write-capable allowed personas
   const viewer403 = toolOutputs.find(o => o.status === 403 && typeof o.retryHint === 'string')
@@ -1509,10 +1509,10 @@ test('16: V9-B8 planWhiteBoxHypotheses packs jailed source (skipping tests/node_
     })
 
     const keyGets = wireLog.filter(w => w.method === 'GET' && w.path === '/keys')
-    assert.equal(keyGets.length, 2, `expected exactly 2 wire GET /keys (Asset 1 initial + Asset 2 post-POST readback), got ${keyGets.length}`)
+    assert.equal(keyGets.length, 3, `expected 3 wire GET /keys (Asset 1 initial + Asset 2 advisory repeat + post-POST readback), got ${keyGets.length}`)
     const allAsset2Outs = [...toolOutsByAsset.values()].flat()
-    const crossAssetHit = allAsset2Outs.find(o => o.cachedDuplicateGet === true && o.wireSent === false && o.durationMs === 0)
-    assert.ok(crossAssetHit, 'Asset 2 repeated GET /keys must short-circuit cross-asset at 0ms with cachedDuplicateGet: true')
+    const crossAssetHit = allAsset2Outs.find(o => o.previouslySeenStatus === 200 && o.wireSent === true)
+    assert.ok(crossAssetHit, 'Asset 2 repeated GET /keys carries the cross-asset previouslySeenStatus advisory (C17: never a wire blocker)')
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

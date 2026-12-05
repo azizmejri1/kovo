@@ -103,11 +103,10 @@ export const MAX_HUNTER_BRIEF_CHARS = 48_000
 /** Consecutive zero-progress turns (only identical / refused calls, no new leads) that prove a stalled session. */
 export const HUNTER_STALL_TURNS = 2
 /**
- * Hunter-phase share of the operator run budget: once the hunt has consumed this fraction of the USD / request /
- * wall-clock headroom that remained when it started, hunters stop at the next turn boundary so live verification of
- * the streamed leads keeps the rest (C3-P1: 0.25, so hunting never starves verification / exploitation). Inert on unbounded runs. `KOVO_HUNTER_BUDGET_SHARE` (0 < share <= 1) overrides.
+ * Optional hunter-phase share of the operator run budget (explicit `budgetShare` or `KOVO_HUNTER_BUDGET_SHARE`,
+ * 0 < share < 1). C17: there is NO default cap — hunters are governed by the shared run `SpendController` (USD /
+ * requests / deadline) like every other session; an unset share leaves the guard inert.
  */
-export const HUNTER_DEFAULT_RUN_BUDGET_SHARE = 0.25
 export const HUNTER_BUDGET_SHARE_ENV = 'KOVO_HUNTER_BUDGET_SHARE'
 /**
  * Lead-quiet window: source calls a session may spend since its last fresh lead / observation before it stops
@@ -238,7 +237,7 @@ export interface MultiLensHuntInput {
   readonly onObservation?: (observation: CodeObservation) => void
   /** Topology stream: the deterministic manifest at hunt start, re-emitted once the authz lens adds model evidence. */
   readonly onManifest?: (manifest: DomainTopologyManifest) => void
-  /** Hunter-phase share of the operator run budget (default `HUNTER_DEFAULT_RUN_BUDGET_SHARE`; env override). */
+  /** Optional hunter-phase share of the operator run budget (default: none — shared `SpendController` only; env override). */
   readonly budgetShare?: number
   /** Base lead-quiet window in source calls (default: workload-scaled `HUNTER_QUIET_WINDOW_DEFAULTS`; env override). */
   readonly quietSourceCalls?: number
@@ -430,10 +429,10 @@ const envNumber = (env: Readonly<Record<string, string | undefined>> | undefined
   return Number.isFinite(n) ? n : undefined
 }
 
-/** Resolve the hunter budget share (explicit > env > default); `>= 1` disables the share guard (run budget still applies). */
+/** Resolve the hunter budget share (explicit > env > 1); `>= 1` (the default) disables the share guard (run budget still applies). */
 export function resolveHunterBudgetShare(input: Pick<MultiLensHuntInput, 'budgetShare' | 'env'>): number {
   const raw = input.budgetShare ?? envNumber(input.env, HUNTER_BUDGET_SHARE_ENV)
-  return raw !== undefined && raw > 0 ? Math.min(1, raw) : HUNTER_DEFAULT_RUN_BUDGET_SHARE
+  return raw !== undefined && raw > 0 ? Math.min(1, raw) : 1
 }
 
 /** Workload-scaled base lead-quiet window (explicit > env > routes / obligations scaled default), finitely bounded. */
@@ -543,9 +542,9 @@ async function runHunterSession(spec: SessionSpec, input: MultiLensHuntInput, to
       } else if (action.tool === 'complete') {
         settled = true; result = JSON.stringify({ ok: true, settled: true })
       } else if (liveTools.has(action.tool)) {
-        // Full-duplex live hands: identical readbacks are legitimate (before / after), so no identical-call refusal; each
-        // call still counts toward the lead-quiet window, and live evidence re-opens identical source reads (Option 7).
-        liveCalls += 1; quiet += 1; progress = true
+        // Full-duplex live hands: identical readbacks are legitimate (before / after), so no identical-call refusal; active
+        // probing is progress and NEVER counts toward the lead-quiet window (C17); live evidence re-opens identical source reads.
+        liveCalls += 1; progress = true
         recordSourceBudgetWireProgress(sourceGuard)
         try { result = await input.executeLiveTool!(spec.sessionId, action) } catch (err) {
           result = JSON.stringify({ ok: false, errorCode: 'LIVE_TOOL_ERROR', message: errText(err, 160) })

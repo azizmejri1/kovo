@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { triageCrownJewelAssetsDetailed, type AssetTriageResult, type CodeAuditHypothesis, type CrownJewelAsset, type SecurityInvariant, type SecurityInvariantKind } from './asset-triage.ts'
 import { analyzeRepoAuthXRay, renderAuthXRayBrief, type AuthXRayReport } from './auth-xray.ts'
 import { buildBrowserDiscoverySessionOptions, createProxyWiredBrowserSession, type BrowserAuthCookie, type BrowserCaptureSnapshot } from './browser-proxy-bridge.ts'
-import { isPolicyOnlySummary, V9_MAX_POLICY_ONLY_TURN_CREDIT, V9BrokerPolicyRejection } from './broker-policy.ts'
+import { isPolicyOnlySummary, V9_MAX_POLICY_ONLY_TURN_CREDIT } from './broker-policy.ts'
 import type { DataAccessObligation, GraphqlSdlOperation } from '../discovery/audit/data-access-obligations.ts'
 import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
 import type { MatrixSweepResult } from './matrix-sweep.ts'
@@ -14,8 +14,8 @@ import { executeOracleToolAction, isOracleToolAction, type Option7OracleHandlers
 import { executeLeadMarketSweep } from './specialist-auditors.ts'
 import { runAssetFrontierPhase, type AssetFrontierSnapshot, type AssetFrontierStoreOptions } from './option7-frontier-wiring.ts'
 import type { SpendControllerTelemetry } from './spend-controller.ts'
-import { isAuthInfraRoute, type BrokerSendFn, type CapabilityUnlockEvent } from './capability-matrix-prober.ts'
-import { CausalChainAutoCompiler, type BrokerExchangeRecord, type CapabilityNodeRecord, type CausalAutoCompilerOptions, type CausalChainCompileInput, type CompiledReplayDraft, type DerivedCryptoBindingRecord } from './causal-autocompiler.ts'
+import { isAuthInfraRoute, type CapabilityUnlockEvent } from './capability-matrix-prober.ts'
+import { CausalChainAutoCompiler, type CapabilityNodeRecord, type CausalAutoCompilerOptions, type CausalChainCompileInput, type CompiledReplayDraft, type DerivedCryptoBindingRecord } from './causal-autocompiler.ts'
 import type { NamedSecret } from '../redact.ts'
 import { ContextForkManager, type ContextMessage } from './context-fork.ts'
 import { compactBranchDeltaMessages } from './branch-compaction.ts'
@@ -23,7 +23,7 @@ import { assistantOutputOf, createTurnEmitter, deferTurnResults, failedTurnEntry
 import { EvidenceBus, type EvidenceBusStats } from './evidence-bus.ts'
 import { NegativeKnowledgeCache, normalizePathTemplate } from './negative-knowledge.ts'
 import { createBranchSecondPersonaTracker } from './idor-prompt-helpers.ts'
-import { createVerifyDedupLedger, extractNextActionResponseCapture, renderVerifyCorroboratedReminder, type RuntimeServerAction } from './probing-helpers.ts'
+import { createVerifyDedupLedger, renderVerifyCorroboratedReminder, type RuntimeServerAction } from './probing-helpers.ts'
 import { ProxyGrid, type GridPrincipal, type GridRoute, type PrincipalScopePolicy } from './proxy-grid.ts'
 import { createResponsesModelClient } from './option7-model-client.ts'
 import { correlateServiceOrigins, renderAssetOwnerSystemPrompt, renderEvidenceBusDigest } from './prompt-views.ts'
@@ -38,7 +38,7 @@ import { CredentialProvenanceStore } from '../core/auth/credential-provenance.ts
 import { materializeDomainState, renderMaterializedWorldDigest, type MaterializedWorld, type WorldCredentialSecret } from './domain-state-materializer.ts'
 import { bindingForTransport, extractMintedCandidates, selectAutoVerifyCandidates, type GridCapabilityTransport } from './option7-helpers.ts'
 import { bumpToolCount, initialToolCounts, investigatorToolNames, parseToolSummary, VERDICT_TOOLS, type InvestigatorAction, type Option7ToolMixCounts } from './tools/index.ts'
-import { executeInvestigatorAction, isRunStopError, recordHostAdjudicatedFinding, type AuthXRayState, type Option7ToolContext, type Option7ToolCounts } from './option7-tools.ts'
+import { executeInvestigatorAction, isRunStopError, recordHostAdjudicatedFinding, type ArmedExchangeRecord, type AuthXRayState, type Option7ToolContext, type Option7ToolCounts } from './option7-tools.ts'
 
 export interface EngineHttpRequest {
   readonly origin: string; readonly method: string; readonly path: string
@@ -166,7 +166,7 @@ class Option7Engine implements Option7ToolContext {
   readonly ledger = new ResourceIsolationLedger(); readonly forks: ContextForkManager; readonly circuit: ProviderCircuitBreakerRouter
   readonly compiler: CausalChainAutoCompiler; readonly allowedOrigins: readonly string[]
   readonly vault = new Map<string, { value: string; transport: GridCapabilityTransport }>()
-  readonly exchanges: BrokerExchangeRecord[] = []; readonly capabilityNodes: CapabilityNodeRecord[] = []
+  readonly exchanges: ArmedExchangeRecord[] = []; readonly capabilityNodes: CapabilityNodeRecord[] = []
   readonly confirmed: Option7ConfirmedFinding[] = []; readonly notes: string[] = []
   /** C10-A: one `verify_chain` dedup ledger & v10 confirmed-endpoint ledger per run (never per wave/branch). */
   readonly verifyDedup = createVerifyDedupLedger(); readonly confirmedEndpoints = new ConfirmedEndpointLedger()
@@ -174,12 +174,12 @@ class Option7Engine implements Option7ToolContext {
   private readonly toolCounts = initialToolCounts() // registry-derived slots (`core` / `eager` at zero; `lazy` verdict companions counted on first use)
   private readonly modelClient: Option7ModelClient | null; private readonly hasSourceTools: boolean
   private readonly activeToolNames: readonly string[]; private readonly pendingBranchHints = new Map<string, string[]>()
-  private readonly assetActivity = new Map<string, AssetActivity>(); private readonly policyBlockedCaps = new Set<string>()
+  private readonly assetActivity = new Map<string, AssetActivity>()
   private readonly assetPrefixes = new Map<string, readonly ContextMessage[]>(); private readonly branchDigestVersion = new Map<string, number>()
   private liveRoutes: readonly GridRoute[] = []; private matrixRemainingLeads: readonly ExecutableLeadInput[] = []; private startedAtMs = 0; private policyOnlyTurns = 0
   private leadMarketResult?: LeadMarketSnapshot; private spendResult?: SpendControllerTelemetry; private matrixSweepResult?: MatrixSweepResult; private huntersResult?: Option7RunResult['hunters']; private assetFrontierResult?: AssetFrontierSnapshot
   private readonly succeededGets = new Map<string, Map<string, { status: number; exchangeId: string }>>()
-  private readonly verifiedExchangeIds = new Set<string>(); private readonly hostExchangeIds = new Map<string, string>()
+  private readonly verifiedExchangeIds = new Set<string>(); private readonly exchangeIds = new Set<string>()
   private readonly mintedValues = new Set<string>(); private readonly hunterAssets = new Map<string, CrownJewelAsset>(); private readonly leadAssetIds = new Map<string, string>(); private serviceOriginMap: Record<string, readonly string[]> = {}
   private authXRayState: AuthXRayState = { report: null, brief: '', error: undefined }
   readonly credentialProvenance: CredentialProvenanceStore; private worldResult?: MaterializedWorld; private worldDigest = ''
@@ -554,13 +554,22 @@ class Option7Engine implements Option7ToolContext {
     catch (err) { this.notes.push(`model turn failed: ${err instanceof Error ? err.message : String(err)}`); return [] }
   }
 
-  /** C2-P1: `http_send` `arm: 'setup' | 'control'` runs through a per-call view admitting arm-only (high-privilege) personas and tagging the transport request as a non-probe arm (live seam: never a verify terminal). */
+  /** C2-P1: `http_send` `arm: setup|control` runs via a per-call view admitting arm-only personas + tagging the request non-probe (never a verify terminal).
+   *  C17: an untagged `http_send` by an arm-only (home-tenant owner) persona is auto-tagged `setup` instead of denied. */
   private dispatchCtx(action: InvestigatorAction, memoLens?: ReturnType<typeof codeMemoLensOf>): Option7ToolContext { // `memoLens`: a hunter session's lens, recorded as the CodeMemo producer of its source reads
-    const arm = action.tool === 'http_send' && (action.arm === 'setup' || action.arm === 'control') ? action.arm : undefined, base = this.principalPolicy()
+    const base = this.principalPolicy(), scoped = 'allowedPrincipalIds' in base ? base as ArmScopedPrincipalPolicy : null
+    const send = action.tool === 'http_send' ? action : null, sender = typeof send?.principalId === 'string' ? send.principalId.trim() : ''
+    const autoSetup = Boolean(sender && scoped?.armOnlyPrincipalIds?.includes(sender) && !scoped.allowedPrincipalIds.includes(sender))
+    const arm: NonProbeArm | undefined = send?.arm === 'setup' || send?.arm === 'control' ? send.arm : autoSetup ? 'setup' : undefined
     if (!arm && !memoLens) return this
-    const scoped = 'allowedPrincipalIds' in base ? base as ArmScopedPrincipalPolicy : null, policy = scoped ? { ...scoped, allowedPrincipalIds: [...new Set([...scoped.allowedPrincipalIds, ...(scoped.armOnlyPrincipalIds ?? [])])] } : base
+    const armIds = scoped ? [...new Set([...scoped.allowedPrincipalIds, ...(scoped.armOnlyPrincipalIds ?? [])])] : []
+    const policy = scoped ? { ...scoped, allowedPrincipalIds: armIds } : base
     const deps: Option7EngineDeps = { ...this.deps, transport: req => this.deps.transport({ ...req, arm }) }, memo = memoLens ? (tool: string, args: Readonly<Record<string, unknown>>, read: () => string): string => this.c12.sourceToolResult(tool, args, read, memoLens) : undefined
-    return new Proxy(this, { get: (t, k) => (arm && k === 'principalPolicy' ? () => policy : arm && k === 'deps' ? deps : memo && k === 'memoSourceTool' ? memo : (v => (typeof v === 'function' ? v.bind(t) : v))(Reflect.get(t, k, t))) })
+    const own = (t: this, k: string | symbol): unknown => (v => (typeof v === 'function' ? v.bind(t) : v))(Reflect.get(t, k, t))
+    return new Proxy(this, {
+      get: (t, k) => (arm && k === 'principalPolicy' ? () => policy : arm && k === 'deps' ? deps : k === 'exchangeArm' ? arm
+        : memo && k === 'memoSourceTool' ? memo : own(t, k)),
+    })
   }
   /** C2-P1 `resolveHandlerSlice`: typed `missingFacts` + up to ±60 repo-jailed handler lines centred on the lead's `file:line` (within the 4 KB Tier-2 slice budget); `undefined` without readable source. */
   private handlerSliceFor(lead: ExecutableLead, assetId?: string): string | undefined {
@@ -603,11 +612,15 @@ class Option7Engine implements Option7ToolContext {
     origin: string; method: string; path: string; status: number; query?: Record<string, string>; headers?: Record<string, string>
     body?: string; principalId?: string; consumedCapabilities?: string[]; mintedCapabilities?: string[]
     derivedCryptoBindings?: readonly DerivedCryptoBindingRecord[]; responseJson?: unknown; isRaceBurst?: boolean; hostExchangeId?: string; responseHeaders?: Record<string, string>; responseBody?: string
+    arm?: NonProbeArm
   }): string {
-    const exchangeId = `ex_${++this.exchangeSeq}`
-    if (input.hostExchangeId) this.hostExchangeIds.set(exchangeId, input.hostExchangeId)
+    const seq = ++this.exchangeSeq // C17-E1: ONE id namespace — the broker's host exchange id verbatim; `ex_N` only when no (unused) host id exists
+    let exchangeId = input.hostExchangeId && !this.exchangeIds.has(input.hostExchangeId) ? input.hostExchangeId : `ex_${seq}`
+    for (let n = 1; this.exchangeIds.has(exchangeId); n += 1) exchangeId = `ex_${seq}_${n}`
+    this.exchangeIds.add(exchangeId)
     this.exchanges.push({
-      exchangeId, seq: this.exchangeSeq, timestamp: this.now(), origin: input.origin, method: input.method.toUpperCase(), path: input.path, status: input.status,
+      exchangeId, seq, arm: input.arm ?? 'probe', timestamp: this.now(), origin: input.origin, method: input.method.toUpperCase(),
+      path: input.path, status: input.status,
       ...(input.query !== undefined ? { query: { ...input.query } } : {}), ...(input.headers !== undefined ? { headers: { ...input.headers } } : {}),
       ...(input.body !== undefined ? { body: input.body.slice(0, MAX_TRACE_BYTES) } : {}), ...(input.principalId !== undefined ? { personaId: input.principalId } : {}),
       ...(input.consumedCapabilities && input.consumedCapabilities.length > 0 ? { consumedCapabilities: [...input.consumedCapabilities] } : {}),
@@ -618,7 +631,8 @@ class Option7Engine implements Option7ToolContext {
     })
     return exchangeId
   }
-  resolveHostExchangeId(exchangeId: string): string { return this.hostExchangeIds.get(exchangeId) ?? exchangeId }
+
+  resolveHostExchangeId(exchangeId: string): string { return exchangeId }
 
   detectMintedCapabilities(response: EngineHttpResponse, origin: string, principalId: string, exchangeId: string): string[] {
     if (response.status < 200 || response.status >= 600) return []
@@ -641,26 +655,6 @@ class Option7Engine implements Option7ToolContext {
       if (ex) ex.mintedCapabilities = [...(ex.mintedCapabilities ?? []), ...minted.map(id => `cap:${id}`)]
     }
     return minted
-  }
-
-  brokerSendFn(asset: CrownJewelAsset, principalId: string | undefined, capabilityId: string): BrokerSendFn {
-    return async probeReq => {
-      if (this.policyBlockedCaps.has(capabilityId)) return { status: 0, exchangeId: '' } // broker-owned transport (e.g. Cookie): never re-send per route
-      const headers = { ...probeReq.headers, ...this.capabilityHeaders(capabilityId) }
-      try {
-        const response = await this.deps.transport({
-          origin: probeReq.origin, method: probeReq.method, path: probeReq.path, headers,
-          query: probeReq.query, ...(principalId !== undefined ? { principalId } : {}), capabilityId,
-        })
-        const raw = RAW_CAPTURES.get(response), nextCapture = extractNextActionResponseCapture(headers, response.headers ?? raw?.headers, raw?.body ?? response.bodyText, () => [...(raw?.secrets ?? []), ...[...this.vault].map(([id, r]) => ({ value: r.value, placeholder: `cap:${id}` }))])
-        this.recordExchange({ origin: probeReq.origin, method: probeReq.method, path: probeReq.path, status: response.status, headers: { ...headers }, principalId, consumedCapabilities: [`cap:${capabilityId}`], ...nextCapture })
-        return { status: response.status, exchangeId: response.exchangeId, ...(response.stateMutated === true ? { stateMutated: true } : {}), ...(response.crossTenantData === true ? { crossTenantData: true } : {}) }
-      } catch (err) {
-        if (isRunStopError(this, err)) throw err; if (err instanceof V9BrokerPolicyRejection) this.policyBlockedCaps.add(capabilityId)
-        this.notes.push(`matrix probe skipped on ${asset.assetId} ${probeReq.method} ${probeReq.path}: ${(err instanceof Error ? err.message : String(err)).slice(0, 140)}`)
-        return { status: 0, exchangeId: '' }
-      }
-    }
   }
 
   publishUnlocks(asset: CrownJewelAsset, capabilityId: string, principalId: string | undefined, unlocks: readonly CapabilityUnlockEvent[]): void {

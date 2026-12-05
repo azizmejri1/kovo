@@ -22,7 +22,7 @@ import {
   backfillAttestedAppTenants, FLASH_WORLD_SEEDER_MAX_TURNS, FLASH_WORLD_SEEDER_STALL_TURNS, runFlashWorldSeeder, type AppTenantPersonaGrant,
 } from '../src/server/engine/flash-world-seeder.ts'
 import {
-  buildHunterAsset, defaultHunterInvariants, HUNTER_DEFAULT_RUN_BUDGET_SHARE, resolveHunterBudgetShare,
+  buildHunterAsset, defaultHunterInvariants, resolveHunterBudgetShare,
 } from '../src/server/engine/multi-lens-hunters.ts'
 import { runOption7V9Engine, type EngineHttpRequest, type InvestigatorAction, type Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
@@ -295,9 +295,8 @@ test('S5: executeLeadMarketSweep hands hunters a live executor by default — fu
   assert.ok(hunterToolResults.some(c => !c.includes('TOOL_NOT_OFFERED') && !c.includes('LIVE_TOOL_ERROR')), 'live hunter call executed host-side')
 })
 
-test('S5: hunter budget share is 0.25 by default (env still overrides); hunter assets always carry authz invariants', () => {
-  assert.equal(HUNTER_DEFAULT_RUN_BUDGET_SHARE, 0.25)
-  assert.equal(resolveHunterBudgetShare({}), 0.25)
+test('S5: hunters carry no default budget share (shared SpendController governs; env still overrides); hunter assets always carry authz invariants', () => {
+  assert.equal(resolveHunterBudgetShare({}), 1)
   assert.equal(resolveHunterBudgetShare({ env: { KOVO_HUNTER_BUDGET_SHARE: '0.6' } }), 0.6)
   const asset = buildHunterAsset('authz', 'Authz Hunter', { allowedOrigins: [ORIGIN], routes: [], principals: [] })
   assert.deepEqual(asset.invariants.map(i => i.kind), ['tenant_isolation', 'privilege_boundary'])

@@ -22,7 +22,6 @@ type MintedSpec = Omit<MintedCandidate, 'value' | 'source'>
 
 const MAX_MINT_PARSE_BYTES = 16 * 1024
 const SAFE_JSON_KEY_RE = /^[A-Za-z0-9_-]{1,64}$/
-
 const MUTATING_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const SENSITIVE_PATH_STEMS: ReadonlySet<string> = new Set([
   'admin', 'internal', 'payout', 'payouts', 'export', 'exports', 'treasury', 'vault', 'webhook', 'webhooks',
@@ -36,12 +35,10 @@ const API_KEY_HDR: MintedSpec = { kind: 'api_key', transport: { kind: 'header', 
 const DELEGATION_HDR: MintedSpec = { kind: 'api_key', transport: { kind: 'header', headerName: 'x-delegation-key' } }
 const SIGNING_KEY_SPEC: MintedSpec = { kind: 'signing_key', transport: { kind: 'signing_key' } }
 const URL_HANDLE_SPEC: MintedSpec = { kind: 'scoped_token', transport: { kind: 'signing_key' } }
-
 export const SIGNED_URL_KEYS: ReadonlySet<string> = new Set(['signedurl', 'downloadurl', 'presignedurl', 'exporturl', 'artifacturl', 'traceurl', 'redirecturl', 'inviteurl', 'callbackurl'])
 export const JOB_HANDLE_KEYS: ReadonlySet<string> = new Set(['jobid', 'exportid', 'jobhandle', 'exporthandle', 'downloadhandle', 'tracehandle', 'artifactid', 'batchid'])
 const URL_QUERY_SECRET_PARAMS: ReadonlySet<string> = new Set(['sig', 'signature', 'token', 'accesstoken', 'key', 'apikey', 'auth', 'hmac', 'downloadtoken', 'code'])
 const NON_AUTH_TOKEN_KEYS: ReadonlySet<string> = new Set(['pagetoken', 'nextpagetoken', 'prevpagetoken', 'continuationtoken', 'cursortoken'])
-
 const TOKEN_FIELD_SPECS: ReadonlyMap<string, MintedSpec> = new Map<string, MintedSpec>([
   ...(['token', 'sessiontoken', 'sessionid', 'authtoken', 'bearertoken', 'bearer', 'jwt'] as const).map(k => [k, SESSION_BEARER] as const),
   ...(['accesstoken', 'idtoken', 'refreshtoken', 'pat', 'pattoken', 'scopedtoken', 'invitetoken', 'invitationtoken', 'delegationtoken', 'scimtoken'] as const).map(k => [k, SCOPED_BEARER] as const),
@@ -56,7 +53,6 @@ const RESPONSE_HEADER_SPECS: Readonly<Record<string, MintedSpec>> = {
   'x-session-token': { kind: 'session', transport: { kind: 'header', headerName: 'x-session-token' } },
   'x-signing-key': SIGNING_KEY_SPEC, 'x-signing-salt': SIGNING_KEY_SPEC, 'x-webhook-secret': SIGNING_KEY_SPEC, 'x-hmac-secret': SIGNING_KEY_SPEC,
 }
-
 const NON_SECRET_DIAGNOSTIC_WORDS: ReadonlySet<string> = new Set([
   'required', 'invalid', 'missing', 'expired', 'unauthorized', 'forbidden', 'expected', 'mismatch',
   'undefined', 'rejected', 'disabled', 'revoked', 'unknown', 'anonymous', 'internal', 'external',
@@ -67,7 +63,6 @@ const normalizeFieldKey = (raw: string): string => { let o = ''; for (const c of
 const isKeyIdentChar = (code: number): boolean => (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 45
 const isWordBoundaryBreak = (code: number): boolean => !((code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95)
 const isUnquotedStop = (code: number): boolean => code <= 0x20 || code === 0x7f || code === 44 || code === 59 || code === 125 || code === 93 || code === 41 || code === 34 || code === 39 || code === 60 || code === 62 || code === 38
-
 function lookupFieldSpec(rawKey: string): MintedSpec | undefined {
   const lower = rawKey.toLowerCase()
   const norm = normalizeFieldKey(lower.startsWith('data-') ? lower.slice(5) : lower)
@@ -79,7 +74,6 @@ function lookupFieldSpec(rawKey: string): MintedSpec | undefined {
   if (norm.endsWith('token') && !NON_AUTH_TOKEN_KEYS.has(norm)) return SCOPED_BEARER
   return undefined
 }
-
 function isUsableDiagnosticSecret(val: string): boolean {
   if (val.length < 8 || val.length > 512 || hasControlOrSpace(val)) return false
   if (val.startsWith('[') || val.startsWith('cap:') || val.startsWith('{{') || val.startsWith('${')) return false
@@ -87,7 +81,6 @@ function isUsableDiagnosticSecret(val: string): boolean {
   if (lower.startsWith('http://') || lower.startsWith('https://') || lower.startsWith('//')) return false
   return !NON_SECRET_DIAGNOSTIC_WORDS.has(lower)
 }
-
 function extractUrlCandidates(rawUrl: string, baseSource: string | null, explicitSignedField: boolean, seenValues: Set<string>, out: MintedCandidate[], maxOut: number): boolean {
   const val = rawUrl.trim()
   if (out.length >= maxOut || val.length < 8 || val.length > 1024 || hasControlOrSpace(val)) return false
@@ -113,7 +106,6 @@ function extractUrlCandidates(rawUrl: string, baseSource: string | null, explici
   }
   return foundParam
 }
-
 /** Zero-RegExp O(n) character scanner for key=value, key: value, CSS custom props, and diagnostic dumps. */
 function scanDiagnosticText(text: string, seenValues: Set<string>, out: MintedCandidate[], maxOut: number): void {
   const n = Math.min(text.length, MAX_MINT_PARSE_BYTES)
@@ -162,7 +154,6 @@ function scanDiagnosticText(text: string, seenValues: Set<string>, out: MintedCa
     out.push({ value: val, kind: spec.kind, transport: spec.transport, source: isSigParam ? `${prefix}:url?sig` : `${prefix}:${rawKey}` })
   }
 }
-
 /** Consumption binding is derived from the transport kind (single source of truth, never a parallel table). */
 export const bindingForTransport = (t: GridCapabilityTransport): string =>
   (t.kind === 'bearer' ? 'Authorization' : t.kind === 'cookie' ? 'Cookie' : t.kind === 'header' ? (t.headerName ?? 'x-api-key') : 'signing_key')
@@ -234,14 +225,12 @@ export function extractMintedCandidates(response: { readonly status?: number; re
   }
   return out
 }
-
 export interface MintedCapabilitySummary {
   readonly id: string
   readonly kind: string
   readonly transport: string
   readonly source?: string
 }
-
 export function buildMintedCapabilitySummaries(
   mintedIds: readonly string[],
   getCapability: (id: string) => { readonly kind: string } | undefined,
@@ -260,10 +249,8 @@ export function buildMintedCapabilitySummaries(
   }
   return { mintedTransports, capabilitiesMinted }
 }
-
 export const isPlainRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
 export const summarizeText = (value: string): string => (value.length <= 80 ? value : `${value.slice(0, 80)}...`)
-
 /** Raw C0 control chars or DEL (NUL, TAB, CR, LF): never valid in any wire field. `hasWhitespace`: any `\s` (valid only in query values). */
 export const hasControlChars = (value: string): boolean => /[\u0000-\u001f\u007f]/.test(value)
 export const hasWhitespace = (value: string): boolean => /\s/u.test(value)
@@ -274,18 +261,15 @@ function encodeQueryWhitespace(pathAndQuery: string): string | null {
   const q = pathAndQuery.indexOf('?'), pathPart = q < 0 ? pathAndQuery : pathAndQuery.slice(0, q)
   return hasWhitespace(pathPart) ? null : q < 0 ? pathAndQuery : `${pathPart}${pathAndQuery.slice(q).replace(/\s/gu, encodeURIComponent)}`
 }
-
 export function coerceStringRecord(value: unknown): Record<string, string> {
   if (!isPlainRecord(value)) return {}
   const out: Record<string, string> = {}
   for (const [k, v] of Object.entries(value)) if (typeof k === 'string' && k.length > 0 && v !== undefined && v !== null) out[k] = String(v)
   return out
 }
-
 const INTERNAL_TOOL_NAMES: ReadonlySet<string> = new Set(['http_send', 'hmac_sign', 'race_burst', 'fork_branch', 'verify_chain', 'read_source', 'grep_source', 'complete'])
 const ASYNC_STUB_KEYS: ReadonlySet<string> = new Set(['jobid', 'exportid', 'signedurl', 'downloadurl', 'pollurl', 'statusurl', 'traceurl'])
 const ASYNC_NEXT_STEP_HINT = '202/async job or download URL returned — do NOT call verify_chain on this stub! Poll the job/export/trace endpoint with the exact returned ID and fetch any returned signed/download URL to reach terminal impact, then call verify_chain on that terminal exchange.'
-
 /** Coerce `action.query` while stripping leaked internal tool metadata (`tool`, `callId`). */
 export function sanitizeQueryRecord(value: unknown): Record<string, string> | undefined {
   if (!isPlainRecord(value)) return undefined
@@ -299,7 +283,6 @@ export function sanitizeQueryRecord(value: unknown): Record<string, string> | un
   }
   return Object.keys(out).length > 0 ? out : undefined
 }
-
 /** Detect 202 Accepted or async job/signed-URL JSON stubs so the investigator polls/fetches instead of verifying the stub. */
 export function buildAsyncNextStepHint(status: number, bodyText?: string): string | undefined {
   if (status === 202) return ASYNC_NEXT_STEP_HINT
@@ -318,7 +301,6 @@ export function buildAsyncNextStepHint(status: number, bodyText?: string): strin
   }
   return undefined
 }
-
 export function normalizeHttpOriginAndPath(
   rawOrigin: unknown,
   rawPath: unknown,
@@ -350,22 +332,18 @@ export function normalizeHttpOriginAndPath(
     return { ok: true, origin: parsedOrigin.origin.toLowerCase(), rawOriginTrimmed: parsedOrigin.origin, path: trimmedPath }
   } catch { return errP(`Path is malformed: ${summarizeText(trimmedPath)}`, 'Pass a valid relative path starting with / (e.g. /v1/resource).') }
 }
-
 export function transportLabel(t: GridCapabilityTransport): string {
   return t.kind === 'header' ? `header:${t.headerName ?? 'x-api-key'}` : t.kind
 }
-
 function isSensitivePath(pathTemplate: string): boolean {
   for (const seg of pathTemplate.toLowerCase().split('/')) for (const tok of seg.split('-')) if (SENSITIVE_PATH_STEMS.has(tok)) return true
   return false
 }
-
 export interface CreatedResourceIdCandidate {
   readonly value: string
   readonly jsPath: string
   readonly isIdKey: boolean
 }
-
 const CREATED_ID_KEY_RE = /^(?:id|.*_id|.*Id|slug|ref|handle|code)$/i
 const SAFE_JS_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/
 
@@ -448,6 +426,7 @@ export interface AutoVerifyExchangeView {
   readonly query?: Readonly<Record<string, string>>; readonly headers?: Readonly<Record<string, string>>; readonly status: number
   readonly personaId?: string; readonly consumedCapabilities?: readonly string[]; readonly mintedCapabilities?: readonly string[]
   readonly derivedCryptoBindings?: ReadonlyArray<{ readonly kind: string }>; readonly isRaceBurst?: boolean
+  readonly arm?: 'probe' | 'setup' | 'control' // experiment arm (absent => probe)
 }
 
 export interface AutoVerifyCandidate {
@@ -489,6 +468,7 @@ export function selectAutoVerifyCandidates(params: {
   const ranked: Array<{ score: number; seq: number; dedupKey: string; candidate: AutoVerifyCandidate }> = []
   for (let i = 0; i < branchEx.length; i += 1) {
     const ex = branchEx[i]!
+    if ((ex.arm ?? 'probe') !== 'probe') continue // C17: setup / control arms are never verify terminals
     if (alreadyVerifiedIds.has(ex.exchangeId) || ex.status < 200 || ex.status >= 300 || ex.status === 202) continue
     const method = ex.method.toUpperCase(), origin = ex.origin.toLowerCase(), pathTpl = normalizePathTemplate(ex.path)
     const routeKey = `${origin} ${method} ${pathTpl}`, persona = (ex.personaId ?? '').trim().toLowerCase()
@@ -590,12 +570,12 @@ export function isRevocationExchange(ex: Pick<DerivedScriptRecordedExchange, 'me
   return segs.some(s => REVOCATION_ACTION_SEGMENTS.has(s)) || (method === 'DELETE' && segs.slice(-3).some(s => REVOCATION_CRED_SEGMENTS.has(s)))
 }
 
-/** Resolve a draft to host exchange ids: every threaded `hostExchangeId` (terminal/hops/control/readback) resolves EXACTLY; origin/method/path matching is only the fallback for drafts without one (recorded-transcript stubs, legacy callers) — never on multiplexed GraphQL/tRPC/RSC endpoints. */
+/** Resolve a draft to host exchange ids: every threaded `hostExchangeId` (terminal/hops/control/readback, or the caller's verbatim `terminalExchangeId`) resolves VERBATIM by id — never fuzzily re-matched to a different exchange; origin/method/path matching is only the fallback for draft nodes that carry no host id (recorded-transcript stubs, legacy callers). */
 export function matchHostExchangeIds(
   draft: Pick<DerivedScriptDraftView, 'terminal' | 'hops' | 'control'> & { readonly causalEdges?: DerivedScriptDraftView['causalEdges'] },
   recorded: readonly DerivedScriptRecordedExchange[],
   vulnClass?: string,
-  opts: { readonly victimSetup?: boolean } = {},
+  opts: { readonly victimSetup?: boolean; readonly terminalExchangeId?: string | undefined } = {},
 ): { exchangeIds: string[]; terminalExchangeId?: string; controlExchangeId?: string; readbackExchangeId?: string; revocationExchangeId?: string } {
   const used = new Set<string>()
   const pathMatches = (recPath: string, draftPath: string): boolean => {
@@ -621,8 +601,16 @@ export function matchHostExchangeIds(
     }
     return undefined
   }
-  const exact = (hostId: string | undefined, origin: string, method: string, ok: (ex: DerivedScriptRecordedExchange) => boolean = () => true): string | undefined => { const ex = hostId ? recorded.find(r => r.exchangeId === hostId) : undefined; if (!ex || ex.origin.toLowerCase() !== origin.toLowerCase() || ex.method.toUpperCase() !== method.toUpperCase() || !ok(ex)) return undefined; used.add(ex.exchangeId); return ex.exchangeId }
-  let terminalExchangeId = exact(draft.terminal.hostExchangeId, draft.terminal.origin, draft.terminal.method) ?? pick(draft.terminal.origin, draft.terminal.method, draft.terminal.path, draft.terminal.status)
+  // C17-E1 verbatim host id (the broker id IS the engine id): never fuzzily re-matched; unresolved / mis-threaded => unbound.
+  type Ok = (ex: DerivedScriptRecordedExchange) => boolean
+  const exact = (id: string | undefined, n: { origin: string; method: string }, fuzzy: () => string | undefined, ok: Ok = () => true) => {
+    if (!id) return fuzzy() // legacy fallback ONLY for draft nodes carrying no host id
+    const ex = recorded.find(r => r.exchangeId === id), sameOrigin = ex?.origin.toLowerCase() === n.origin.toLowerCase()
+    if (!ex || !sameOrigin || ex.method.toUpperCase() !== n.method.toUpperCase() || !ok(ex)) return undefined
+    used.add(ex.exchangeId); return ex.exchangeId
+  }
+  const t = draft.terminal
+  let terminalExchangeId = exact(opts.terminalExchangeId ?? t.hostExchangeId, t, () => pick(t.origin, t.method, t.path, t.status))
   let termIdx = terminalExchangeId ? recorded.findIndex(ex => ex.exchangeId === terminalExchangeId) : recorded.length - 1
   let termEx = termIdx >= 0 ? recorded[termIdx] : undefined, readbackExchangeId: string | undefined
 
@@ -647,8 +635,10 @@ export function matchHostExchangeIds(
   for (let i = 0; i < draft.hops.length; i += 1) {
     const hop = draft.hops[i]!
     if (opts.victimSetup && hop.origin.toLowerCase() !== termOrigin && !edgeHops.has(hop.hopId)) continue
-    const id = exact(hop.hostExchangeId, hop.origin, hop.method) ?? (i === draft.hops.length - 1 && terminalExchangeId && hop.method.toUpperCase() === termEx?.method.toUpperCase()
-      ? terminalExchangeId : pick(hop.origin, hop.method, hop.path, hop.status, termIdx >= 0 ? termIdx : recorded.length - 1, hop.personaId))
+    const lastSame = i === draft.hops.length - 1 && hop.method.toUpperCase() === termEx?.method.toUpperCase() ? terminalExchangeId : ''
+    const maxIdx = termIdx >= 0 ? termIdx : recorded.length - 1
+    const fuzzy = (): string | undefined => (lastSame || pick(hop.origin, hop.method, hop.path, hop.status, maxIdx, hop.personaId))
+    const id = exact(hop.hostExchangeId, hop, fuzzy)
     if (id && id !== readbackExchangeId && !matchedHops.includes(id)) matchedHops.push(id)
   }
   if (terminalExchangeId && !matchedHops.includes(terminalExchangeId)) matchedHops.push(terminalExchangeId)
@@ -679,8 +669,12 @@ export function matchHostExchangeIds(
     }
     return undefined
   }
+  const ctrlReq = draft.control?.request, obsStatus = draft.control?.observedStatus
+  const observedCtrl = (): string | undefined => (ctrlReq ? pickCtrl(ctrlReq.origin, ctrlReq.method, ctrlReq.path, obsStatus) : undefined)
+  const ctrlOk: Ok = ex => !used.has(ex.exchangeId) && (obsStatus === undefined || ex.status === obsStatus)
+    && (!requireExactCtrlPersona || ctrlPersonaOk(ex.persona))
   let controlExchangeId = draft.control?.source === 'observed'
-    ? exact(draft.control.hostExchangeId, draft.control.request.origin, draft.control.request.method, ex => !used.has(ex.exchangeId) && (draft.control?.observedStatus === undefined || ex.status === draft.control.observedStatus) && (!requireExactCtrlPersona || ctrlPersonaOk(ex.persona))) ?? pickCtrl(draft.control.request.origin, draft.control.request.method, draft.control.request.path, draft.control.observedStatus)
+    ? exact(draft.control.hostExchangeId, draft.control.request, observedCtrl, ctrlOk) ?? observedCtrl() // guarded fallback, never weaker
     : (pickCtrl(draft.terminal.origin, draft.terminal.method, draft.terminal.path, 403) ?? pickCtrl(draft.terminal.origin, draft.terminal.method, draft.terminal.path, 401))
   if (vulnClass === 'temporal_revocation' && termEx) {
     const revIdx = revocationExchangeId ? recorded.findIndex(ex => ex.exchangeId === revocationExchangeId) : -1
@@ -691,7 +685,10 @@ export function matchHostExchangeIds(
   }
   if (termEx && !readbackExchangeId && (vulnClass === 'economic_conservation' || MUTATING_METHODS.has(termEx.method.toUpperCase()))) {
     const obsRbD = draft.terminal.readbacks?.postMutation?.source === 'observed' ? draft.terminal.readbacks.postMutation : (vulnClass === 'economic_conservation' && draft.terminal.readbacks?.preMutation?.source === 'observed' ? draft.terminal.readbacks.preMutation : undefined), obsRb = obsRbD?.request
-    if (obsRb) readbackExchangeId = exact(obsRbD?.hostExchangeId, obsRb.origin, obsRb.method, ex => ex.exchangeId !== terminalExchangeId && (vulnClass !== 'economic_conservation' || ex.status === 200)) ?? pick(obsRb.origin, obsRb.method, obsRb.path, vulnClass === 'economic_conservation' ? 200 : undefined, recorded.length - 1, obsRb.personaId)
+    const econ = vulnClass === 'economic_conservation', rb = obsRb
+    const rbOk: Ok = ex => ex.exchangeId !== terminalExchangeId && (!econ || ex.status === 200)
+    const rbPick = (): string | undefined => rb && pick(rb.origin, rb.method, rb.path, econ ? 200 : undefined, undefined, rb.personaId)
+    if (rb) readbackExchangeId = exact(obsRbD?.hostExchangeId, rb, rbPick, rbOk)
     if (!readbackExchangeId && vulnClass === 'economic_conservation') {
       readbackExchangeId = recorded.filter(ex => ex.method.toUpperCase() === 'GET' && ex.status >= 200 && ex.status < 300 && ex.origin.toLowerCase() === termEx.origin.toLowerCase() && ex.exchangeId !== terminalExchangeId && sameAccountOrAnon(ex.persona, termEx.persona))
         .map(ex => {

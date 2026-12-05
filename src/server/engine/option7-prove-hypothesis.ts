@@ -430,23 +430,6 @@ export async function proveLeadHypothesis(input: {
   return { verdict, reasonCode: out.reasonCode, ...(out.findingId ? { findingId: out.findingId } : {}) }
 }
 
-/** Direct single-hop authz oracles that `prove_hypothesis` supersedes on `verify_chain`. */
-const AUTHZ_VERIFY_CHAIN_ORACLES: ReadonlySet<string> = new Set(['tenancy_canary', 'intra_tenant_rbac_bfla', 'capability_lattice'])
-/**
- * With a wired Proof Compiler, a model-issued single-hop authz `verify_chain` gets a typed `use_prove_hypothesis`
- * redirect (zero wire) instead of hand-stitched transcript adjudication. Returns null when the call must proceed
- * (no compiler, or not a direct authz oracle). Host-internal verify_chain calls
- * (`verify_claim`) never pass through here.
- */
-export function redirectAuthzVerifyChain(host: ProveHypothesisHost | null | undefined, action: unknown): string | null {
-  if (!host?.run || !isPlainRecord(action)) return null
-  const oracle = typeof action.oracle === 'string' ? action.oracle.trim() : ''
-  if (!AUTHZ_VERIFY_CHAIN_ORACLES.has(oracle)) return null
-  const mode = typeof action.mode === 'string' ? action.mode.trim() : ''
-  const suggestedClass: ProveHypothesisClass = oracle !== 'tenancy_canary' ? 'intra_tenant_rbac' : mode === 'write' ? 'tenancy_write' : mode === 'delete' ? 'tenancy_delete' : 'tenancy_read'
-  return summary({ ok: false, tool: 'verify_chain', errorCode: 'USE_PROVE_HYPOTHESIS', reasonCode: 'use_prove_hypothesis', redirectTo: PROVE_HYPOTHESIS_TOOL, suggestedClass, compiled: false, verified: false, wireSent: false, message: `verify_chain (${oracle}): single-hop authz proofs are compiled by prove_hypothesis on this run.`, hint: PROVE_HYPOTHESIS_PROMPT_RULE.slice(2) })
-}
-
 /** `persistConfirmedKernelFinding` input minus the run-bound storage / assignment / secrets / coverage (injected by the live seam). */
 export interface ProveHypothesisPersistInput {
   readonly draft: CompiledReplayDraft; readonly vulnClass: string; readonly reason: string; readonly script: string

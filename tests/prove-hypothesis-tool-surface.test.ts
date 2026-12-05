@@ -14,7 +14,7 @@ import { expandOption7ToolNames } from '../src/server/engine/live-turn-driver.ts
 import type { InvestigatorAction, Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
 import {
   buildProofPlan, executeProveHypothesis, expandOption7ToolSurface, parseProveHypothesisArgs, PROVE_HYPOTHESIS_CLASSES,
-  PROVE_HYPOTHESIS_PI_TOOL, PROVE_HYPOTHESIS_PROMPT_RULE, PROVE_HYPOTHESIS_TOOL, redirectAuthzVerifyChain, type ProveHypothesisHost, type ProveHypothesisRunner,
+  PROVE_HYPOTHESIS_PI_TOOL, PROVE_HYPOTHESIS_PROMPT_RULE, PROVE_HYPOTHESIS_TOOL, type ProveHypothesisHost, type ProveHypothesisRunner,
 } from '../src/server/engine/option7-prove-hypothesis.ts'
 import { executeInvestigatorAction, type Option7ToolContext } from '../src/server/engine/option7-tools.ts'
 import { executeOracleToolAction, isOracleToolAction } from '../src/server/engine/oracle-tool-handlers.ts'
@@ -176,7 +176,7 @@ test('static tool surface is identical across turns 1..10 and every surface tool
   const viaDispatch = parse(await executeInvestigatorAction(ctx, 'b1', asset, { tool: PROVE_HYPOTHESIS_TOOL, ...validArgs() } as unknown as InvestigatorAction))
   assert.deepEqual([viaDispatch.ok, viaDispatch.reasonCode], [true, 'no_recipe'], 'prove_hypothesis reaches its adapter through the investigator dispatcher')
   assert.equal(confirmed.length, 0)
-  // Wired compiler: a relayed kernel verdict lands in the coordinator finding ledger; model-issued authz verify_chain redirects.
+  // Wired compiler: a relayed kernel verdict lands in the coordinator finding ledger; model-issued authz verify_chain runs directly (no redirect).
   const published: unknown[] = [], run: ProveHypothesisRunner = async (spec, env) => ({ planId: env.planId, hypothesisClass: spec.hypothesisClass, status: 'confirmed', reasonCode: 'kernel_confirmed', steps: env.plan.steps.map((st, i) => ({ ...st, exchangeId: `ex_${i + 1}` })), ledger: { planId: env.planId, handles: [], baselines: [], referencedWorldSeeds: [] } })
   const wired = { ...(ctx as object), deps: { ...(ctx as unknown as { deps: object }).deps, oracleHandlers: { proveHypothesis: { run } } }, bus: { publish: (e: unknown) => published.push(e) } } as unknown as Option7ToolContext
   const proved = parse(await executeInvestigatorAction(wired, 'b1', asset, { tool: PROVE_HYPOTHESIS_TOOL, ...validArgs() } as unknown as InvestigatorAction))
@@ -184,22 +184,9 @@ test('static tool surface is identical across turns 1..10 and every surface tool
   assert.equal(confirmed.length, 1)
   assert.equal((confirmed[0] as { terminal: { path: string } }).terminal.path, '/api/notes/n_1')
   assert.equal(published.length, 1)
-  const redirected = parse(await executeInvestigatorAction(wired, 'b1', asset, { tool: 'verify_chain', oracle: 'tenancy_canary', terminalExchangeId: 'ex_1' } as InvestigatorAction))
-  assert.equal(redirected.errorCode, 'USE_PROVE_HYPOTHESIS')
-})
-
-test('single-hop authz verify_chain redirects to prove_hypothesis only with a wired compiler', () => {
-  const host: ProveHypothesisHost = { run: async () => { throw new Error('unused') } }
-  const write = redirectAuthzVerifyChain(host, {
-    tool: 'verify_chain', oracle: 'tenancy_canary', mode: 'write', terminalExchangeId: 'ex_3',
-  })
-  assert.ok(write)
-  const w = parse(write)
-  assert.deepEqual([w.ok, w.errorCode, w.reasonCode, w.redirectTo, w.suggestedClass, w.wireSent], [false, 'USE_PROVE_HYPOTHESIS', 'use_prove_hypothesis', PROVE_HYPOTHESIS_TOOL, 'tenancy_write', false])
-  assert.equal(parse(redirectAuthzVerifyChain(host, { oracle: 'capability_lattice' })!).suggestedClass, 'intra_tenant_rbac')
-  assert.equal(redirectAuthzVerifyChain({ factory: noRecipeFactory }, { oracle: 'tenancy_canary' }), null, 'no compiler: never brick authz verification')
-  assert.equal(redirectAuthzVerifyChain(host, { terminalExchangeId: 'ex_1' }), null, 'causal / multi-hop verify_chain proceeds')
-  assert.equal(redirectAuthzVerifyChain(host, { oracle: 'field_scope_rls' }), null)
+  const directAction = { tool: 'verify_chain', oracle: 'tenancy_canary', terminalExchangeId: 'ex_1' } as InvestigatorAction
+  const direct = parse(await executeInvestigatorAction(wired, 'b1', asset, directAction))
+  assert.notEqual(direct.errorCode, 'USE_PROVE_HYPOTHESIS', 'C17: verify_chain is never bounced to prove_hypothesis')
 })
 
 test('proof-synthesizer skips authz transcript stitching (non-authz unchanged)', async () => {

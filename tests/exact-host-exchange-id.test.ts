@@ -57,11 +57,11 @@ for (const c of MUX_CASES) {
   })
 }
 
-test('exact host ids that do not resolve (or mismatch origin/method) fall back fail-closed to path matching', () => {
+test('exact host ids that do not resolve (or mismatch origin/method) stay unbound — never fuzzily re-matched to a sibling (C17-E1)', () => {
   const { broker, recorded } = muxFixture(MUX_CASES[0]!)
   const draft = compileCausalReplayDraft({ brokerExchanges: broker, capabilityNodes: [], terminalExchangeId: 'ex_2' })
   const foreign = { ...draft, terminal: { ...draft.terminal, hostExchangeId: 'hx-unknown' }, hops: draft.hops.map(h => ({ ...h, hostExchangeId: 'hx-unknown' })) }
-  assert.equal(matchHostExchangeIds(foreign, recorded).terminalExchangeId, broker[2]!.hostExchangeId)
+  assert.equal(matchHostExchangeIds(foreign, recorded).terminalExchangeId, undefined, 'an unknown verbatim id never binds the latest same-path sibling')
   const wrongMethod = recorded.map(ex => ex.exchangeId === broker[1]!.hostExchangeId ? { ...ex, method: 'GET' } : ex)
   assert.notEqual(matchHostExchangeIds(draft, wrongMethod).terminalExchangeId, broker[1]!.hostExchangeId, 'a mis-threaded id never binds a different operation')
 })
