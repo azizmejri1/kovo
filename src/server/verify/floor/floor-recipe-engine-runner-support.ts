@@ -1,6 +1,7 @@
 /**
  * Floor recipe engine — shared support for the Cut 3e typed legacy-spec runners (exchange recorder,
- * nonce minting, OOB receipt evaluation, error projection) plus the `static_ast_proof` runner.
+ * nonce minting, OOB receipt evaluation, error projection, exchange summaries) plus the
+ * `static_ast_proof` runner.
  * Split out of `floor-recipe-engine.ts`, which re-exports the public surface.
  */
 import { createHash, randomBytes, randomInt } from 'node:crypto'
@@ -299,3 +300,55 @@ export function runnerResult(
     ...extra,
   }
 }
+
+/** Evidence summary of one brokered exchange (body preview window + secret-match fingerprints). */
+export function summarizeExchange(ex: BrokerExchangeResult) {
+  let json: unknown = null
+  if (ex.mediaType.includes('json')) {
+    try {
+      json = JSON.parse(ex.body)
+    } catch {
+      json = null
+    }
+  }
+  return {
+    origin: ex.origin,
+    finalOrigin: ex.finalOrigin,
+    redirectOrigins: ex.redirectOrigins,
+    method: ex.method,
+    pathAndQuery: ex.pathAndQuery,
+    personaHandle: ex.personaHandle,
+    status: ex.status,
+    mediaType: ex.mediaType,
+    headers: ex.respHeaders,
+    setCookies: ex.setCookies,
+    // kovo-cap: render:evidence body preview window; the full exchange is persisted via recordExchange (bodyBytes/bodySha256 kept)
+    body: ex.body.slice(0, 64 * 1024),
+    bodyPreview: ex.bodyPreview,
+    bodyBytes: ex.bodyBytes,
+    bodySha256: ex.bodySha256,
+    durationMs: ex.durationMs,
+    // Pre-redaction structural proof: fingerprints only (never the raw value), so an assertion can
+    // prove a disclosed secret matched the entitled view even after the body was scrubbed.
+    ...(ex.secretMatches?.length
+      ? {
+          // kovo-cap: render:evidence secret-match fingerprint window (summary only; the exchange keeps every match)
+          secretMatches: ex.secretMatches.slice(0, 16).map(m => ({
+            kind: m.kind,
+            sha256Prefix: m.sha256Prefix,
+            ...(m.fieldPath ? { fieldPath: m.fieldPath } : {}),
+            count: m.count,
+          })),
+        }
+      : {}),
+    ...(json !== null ? { json } : {}),
+  }
+}
+
+/** SPA catch-all control (owned by the facade, which holds the worker diff edge); injected into runners. */
+export type RunnerSpaCatchall = (input: {
+  origin: string
+  ctx: LegacySpecRunnerContext
+  recordExchange: (ex: BrokerExchangeResult) => string
+  targets: readonly { id: string; exchange: BrokerExchangeResult }[]
+}) => Promise<{ summary: Record<string, unknown>; allProbesMatchedCatchall: boolean }>
