@@ -36,7 +36,6 @@ import { buildV11ClaimFromArgs, executeOracleToolAction, VERIFY_CLAIM_ORACLES, t
 import { decodeRecordedResponseJson } from './corroborated-verify-helpers.ts'
 import type { AdjudicatorBugClass, ExperimentArm, ExperimentArmRole } from '../verify/adjudicator/transcript-adjudicator.ts'
 import { checkVerifyChainLedgerShortCircuit, formatAlreadyConfirmedVerifyResponse, matchConfirmedForVerifyChain, recordVerifyChainNonRecoverableReject, type ConfirmedEndpointLedger } from './confirmed-endpoint-ledger.ts'
-import { autoChoreographDirectOracleVerify } from './verify-auto-choreograph.ts'
 import { bugClassFromVulnClassHint, classifyMissingFactSlot, describeMissingFactRecovery, isAdjudicableTerminalStatus, type MissingFactSlot } from '../verify/adjudicator/transcript-adjudicator.ts'
 import { buildAsyncNextStepHint, buildMintedCapabilitySummaries, buildVerifyHint, coerceStringRecord, hasControlOrSpace, isPlainRecord, JOB_HANDLE_KEYS, normalizeHttpOriginAndPath, sanitizeQueryRecord, SIGNED_URL_KEYS, summarizeText, type GridCapabilityTransport } from './option7-helpers.ts'
 import { selectSecondaryTenancyOracle, type LiveTenancyOracleId, type LiveTenancyVerifyMode, type VerifyChainOracleHints, type VerifyChainPreflightRejectEvent, type VerifyChainPreflightSink } from '../verify/inline/live-tenancy-verifier.ts'
@@ -642,21 +641,23 @@ async function executeVerifyChain(
     const preferredInv = action.invariant ?? (oracle === 'tenancy_canary' ? 'tenant_isolation' : 'privilege_boundary')
     const invariant = pickInvariantForDraft(asset, draft, preferredInv, false)
     const oracleHints: VerifyChainOracleHints = { oracle, ...(mode ? { mode } : {}), ...(ownerExId ? { ownerExchangeId: ctx.resolveHostExchangeId(ownerExId) } : {}), ...(ctrlExId ? { controlExchangeId: ctx.resolveHostExchangeId(ctrlExId) } : {}), terminalExchangeId: ctx.resolveHostExchangeId(termEx.exchangeId) }
-    const firstVerdict = await ctx.deps.verifier({ draft, asset, invariant, replay: ctx.deps.transport, oracleHints } as Option7VerifyRequest & { readonly oracleHints?: VerifyChainOracleHints })
-    const v11Choreo = v11ChoreoFields(firstVerdict), choreo = firstVerdict.verified || v11Choreo.autoChoreographed ? null : await autoChoreographDirectOracleVerify({ ctx, asset, invariant, oracle, termEx, draft, oracleHints, firstVerdict, buildDraft: buildMinimalTenancyDraftStub, isRunStop: err => isRunStopError(ctx, err) })
-    const verdict = choreo ? choreo.verdict : firstVerdict, finalDraft = choreo ? choreo.draft : draft, finalTerm = choreo ? choreo.termEx : termEx
-    const choreoFields = choreo?.choreographed ? { autoChoreographed: true, choreographedSteps: choreo.steps } : v11Choreo // v11 verifier-side choreography supersedes the v10 pass (never stacked)
-    const principalId = finalTerm.personaId ?? 'unknown'
+    const vReq = { draft, asset, invariant, replay: ctx.deps.transport, oracleHints }
+    const verdict = await ctx.deps.verifier(vReq as Option7VerifyRequest & { readonly oracleHints?: VerifyChainOracleHints })
+    const choreoFields = v11ChoreoFields(verdict), principalId = termEx.personaId ?? 'unknown'
+    const { origin, method, path, impactTier } = draft.terminal, opKey = exOperationKey(termEx)
     if (!verdict.verified) {
-      recordVerifyChainNonRecoverableReject(ctx.confirmedEndpoints, { origin: finalDraft.terminal.origin, method: finalDraft.terminal.method, path: finalDraft.terminal.path, operationKey: exOperationKey(finalTerm), oracle, reason: verdict.reason, ...(verdict.evidence ? { evidence: verdict.evidence } : {}) })
+      const rej = { origin, method, path, operationKey: opKey, oracle, reason: verdict.reason }
+      recordVerifyChainNonRecoverableReject(ctx.confirmedEndpoints, verdict.evidence ? { ...rej, evidence: verdict.evidence } : rej)
       const srec = ctx.verifyDedup && structuralCap ? recordDirectOracleStructuralReject(ctx, oracle, termEx, draft, verdict.reason) : { count: 0 }
-      if (ctx.verifyDedup && choreo?.choreographed && finalTerm.exchangeId !== termEx.exchangeId) recordDirectOracleStructuralReject(ctx, oracle, finalTerm, finalDraft, verdict.reason)
       const nextActionHint = buildVerifyRecoveryHint(verdict.reason, ctx.deps.principals) ?? srec.hint
       return outcomeSummary({ compiled: false, directOracle: oracle, draftId, verified: false, reason: verdict.reason, ...missingFactFields(verdict), ...choreoFields, ...(srec.count > 0 ? { structuralRejects: srec.count } : {}), ...(nextActionHint !== undefined ? { nextActionHint } : {}) })
     }
-    const finding: Option7ConfirmedFinding = { findingId: `v9_finding_${ctx.confirmed.length + 1}`, assetId: asset.assetId, invariantKind: invariant.kind, principalId, draftId, summary: verdict.reason, terminal: { origin: finalDraft.terminal.origin, method: finalDraft.terminal.method, path: finalDraft.terminal.path, impactTier: finalDraft.terminal.impactTier }, verifierReason: verdict.reason }
+    const findingId = `v9_finding_${ctx.confirmed.length + 1}`, vc = verdict.evidence?.vulnClass
+    const finding: Option7ConfirmedFinding = { findingId, assetId: asset.assetId, invariantKind: invariant.kind, principalId, draftId,
+      summary: verdict.reason, terminal: { origin, method, path, impactTier }, verifierReason: verdict.reason }
     ctx.confirmed.push(finding)
-    ctx.confirmedEndpoints?.record({ findingId: finding.findingId, origin: finalDraft.terminal.origin, method: finalDraft.terminal.method, path: finalDraft.terminal.path, operationKey: exOperationKey(finalTerm), oracleId: oracle, ...(typeof verdict.evidence?.vulnClass === 'string' ? { vulnClass: verdict.evidence.vulnClass } : {}), invariantKind: invariant.kind, source: 'verify_chain' })
+    const rec = { findingId, origin, method, path, operationKey: opKey, oracleId: oracle, invariantKind: invariant.kind }
+    ctx.confirmedEndpoints?.record({ ...rec, ...(typeof vc === 'string' ? { vulnClass: vc } : {}), source: 'verify_chain' })
     ctx.bus.publish({ kind: 'invariant_falsified', assetId: asset.assetId, invariantKind: invariant.kind, principalId, findingId: finding.findingId, draftId, summary: verdict.reason })
     return outcomeSummary({ compiled: false, directOracle: oracle, draftId, verified: true, findingId: finding.findingId, reason: verdict.reason, ...choreoFields })
   }
