@@ -57,6 +57,10 @@ export const REMOTE_PATH_PREFIX = '$HOME/.local/bin:$HOME/.local/share/mise/shim
 export const DEFAULT_REMOTE_REPO_DIR = '~/guardian-lab/repo'
 export const DEFAULT_GATE_CMD = 'bash scripts/worker-gate.sh'
 const REMOTE_OUT_SHA_MARKER = '__KOVO_REMOTE_OUT_SHA__='
+/** Build stamp (one line, full commit sha the shared build/ was produced from); written by merge-stream / sync-remote-main. */
+export const BUILD_SHA_STAMP = 'build/.kovo-build-sha'
+/** SSH keepalives for long remote jobs: a dead link fails within ~90s instead of hanging until the job timeout. */
+export const SSH_KEEPALIVE_OPTS = Object.freeze(['-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3'])
 const REMOTE_PREFLIGHT_MARKER = '__KOVO_PREFLIGHT__='
 /** Remote probe hard kill = ssh timeout + this grace (ConnectTimeout only bounds the TCP connect). */
 export const SSH_KILL_GRACE_MS = 2000
@@ -299,6 +303,17 @@ export async function probeLocal(node = DEFAULT_POOL[0], deps = {}) {
  * Remote probe script (POSIX sh, read-only). The KOVO_POOL_PROBE marker keeps the probe's own
  * command line out of the heavy-process count.
  */
+/**
+ * awk program counting heavy processes in remote `ps -eo args=` output (parity with
+ * countHeavyProcesses): skips the probe itself and chromium helpers (`--type=renderer|gpu-process|...`),
+ * so one headless browser counts once instead of once per helper. Exported for hermetic tests.
+ */
+export const REMOTE_HEAVY_PROC_AWK =
+  '/KOVO_POOL_PROBE/{next} ' +
+  '/(^|\\/)(chromium|chrome|headless_shell)( |$)/ && /--type=/{next} ' +
+  '/(^|\\/)(tsc|docker|docker-compose|buildkitd|chromium|chrome|headless_shell|claude)( |$)|--test( |$)/{n++} ' +
+  'END{print n+0}'
+
 export const REMOTE_PROBE_SCRIPT = [
   'KOVO_POOL_PROBE=1',
   `PATH="${REMOTE_PATH_PREFIX}:$PATH"; export PATH`,
@@ -309,7 +324,7 @@ export const REMOTE_PROBE_SCRIPT = [
   'c=0; { command -v claude || [ -x "$HOME/.local/bin/claude" ]; } >/dev/null 2>&1 && c=1',
   'd=0; command -v docker >/dev/null 2>&1 && d=1',
   'k=0; [ -e /dev/kvm ] && k=1',
-  "h=$(ps -eo args= 2>/dev/null | awk '/KOVO_POOL_PROBE/{next} /(^|\\/)(tsc|docker|docker-compose|buildkitd|chromium|chrome|claude)( |$)|--test( |$)/{n++} END{print n+0}')",
+  `h=$(ps -eo args= 2>/dev/null | awk '${REMOTE_HEAVY_PROC_AWK}')`,
   'echo "$l1 $l5 $n $t $a $c $d $k $h"',
 ].join('; ')
 
@@ -651,8 +666,13 @@ export function buildRemoteGateScript({
     'git -C "$REMOTE_REPO" worktree add --quiet --detach "$WT" "$SHA"',
     'if [ -e "$REMOTE_REPO/node_modules" ] && [ ! -e "$WT/node_modules" ] && [ ! -L "$WT/node_modules" ]; then ln -s "$REMOTE_REPO/node_modules" "$WT/node_modules"; fi',
     'if [ -e "$REMOTE_REPO/worker/node_modules" ] && [ -d "$WT/worker" ] && [ ! -e "$WT/worker/node_modules" ] && [ ! -L "$WT/worker/node_modules" ]; then ln -s "$REMOTE_REPO/worker/node_modules" "$WT/worker/node_modules"; fi',
-    'if [ -f "$REMOTE_REPO/build/server/server.js" ] && [ -d "$REMOTE_REPO/build/client" ] && [ ! -e "$WT/build" ] && [ ! -L "$WT/build" ]; then',
-    '  if [ -z "$BASE_SHA" ] || [ "$SHA" = "$BASE_SHA" ] || ! git -C "$WT" diff --name-only "$BASE_SHA..$SHA" | grep -Eq \'^src/(components|routes|styles|root\\.tsx|app\\.css|entry\\.|findings-view)|^(vite|react-router|tsconfig)\\.config|^package\\.json\'; then',
+    // BH7-11: share the remote build/ only when its `.kovo-build-sha` stamp proves which commit built it
+    // (the gated SHA itself, or BASE_SHA with no UI/build-config change in BASE..SHA); no stamp -> rebuild.
+    `BUILD_STAMP=$(head -n1 "$REMOTE_REPO/${BUILD_SHA_STAMP}" 2>/dev/null | tr -d '[:space:]' || true)`,
+    'if [ -f "$REMOTE_REPO/build/server/server.js" ] && [ -d "$REMOTE_REPO/build/client" ] && [ ! -e "$WT/build" ] && [ ! -L "$WT/build" ] && [ -n "$BUILD_STAMP" ]; then',
+    '  if [ "$BUILD_STAMP" = "$SHA" ]; then',
+    '    ln -s "$REMOTE_REPO/build" "$WT/build"',
+    '  elif [ -n "$BASE_SHA" ] && [ "$BUILD_STAMP" = "$BASE_SHA" ] && ! git -C "$WT" diff --name-only "$BASE_SHA..$SHA" | grep -Eq \'^src/(components|routes|styles|root\\.tsx|app\\.css|entry\\.|findings-view)|^(vite|react-router|tsconfig)\\.config|^package\\.json\'; then',
     '    ln -s "$REMOTE_REPO/build" "$WT/build"',
     '  fi',
     'fi',
@@ -718,9 +738,32 @@ export function buildRemoteJobScript({
     'if [ -e "$REMOTE_REPO/worker/node_modules" ] && [ -d "$WT/worker" ] && [ ! -e "$WT/worker/node_modules" ] && [ ! -L "$WT/worker/node_modules" ]; then ln -s "$REMOTE_REPO/worker/node_modules" "$WT/worker/node_modules"; fi',
     ...envExports,
     ...(validBranch ? [`export KOVO_REMOTE_BRANCH=${shellQuote(validBranch)}`] : []),
+    // BH7-08: run the job in its own session/process group so an ssh hangup / INT / TERM terminates the
+    // whole remote tree (no orphaned workers), then exits 128+signal through the cleanup trap.
+    'CMD_PID=""',
+    'on_signal() {',
+    '  sig_rc=$1',
+    '  trap - INT TERM HUP',
+    '  if [ -n "$CMD_PID" ]; then',
+    '    kill -TERM -- "-$CMD_PID" 2>/dev/null || kill -TERM "$CMD_PID" 2>/dev/null || true',
+    '    i=0; while [ "$i" -lt 30 ] && kill -0 -- "-$CMD_PID" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done',
+    '    kill -KILL -- "-$CMD_PID" 2>/dev/null || true',
+    '  fi',
+    '  exit "$sig_rc"',
+    '}',
+    "trap 'on_signal 130' INT",
+    "trap 'on_signal 143' TERM",
+    "trap 'on_signal 129' HUP",
     'set +e',
-    `(cd "$WT" && bash -c ${shellQuote(cmd)})`,
+    'if command -v setsid >/dev/null 2>&1; then',
+    `  (cd "$WT" && exec setsid bash -c ${shellQuote(cmd)}) &`,
+    'else',
+    `  (cd "$WT" && exec bash -c ${shellQuote(cmd)}) &`,
+    'fi',
+    'CMD_PID=$!',
+    'wait "$CMD_PID"',
     'cmd_rc=$?',
+    'CMD_PID=""',
     'set -e',
     'if [ "$cmd_rc" -ne 0 ]; then exit "$cmd_rc"; fi',
     'OUT_SHA=""',
@@ -739,7 +782,8 @@ export function buildRemoteJobScript({
     `    git -C "$REMOTE_REPO" bundle create "$REMOTE_TMP/out.bundle" ${shellQuote(outRef)} >/dev/null 2>&1`,
     '  fi',
     '  KEEP_TMP=1',
-    `  printf '%s%s\\n' ${shellQuote(REMOTE_OUT_SHA_MARKER)} "$OUT_SHA" >&2`,
+    // Leading newline: a job whose last stderr write lacked a trailing \n must not glue the marker onto it.
+    `  printf '\\n%s%s\\n' ${shellQuote(REMOTE_OUT_SHA_MARKER)} "$OUT_SHA" >&2`,
     'fi',
   )
   return lines.join('\n')
@@ -950,7 +994,7 @@ export async function runRemoteGate({
     })
     const runRes = await streamCmd(
       sshBin,
-      ['-o', `ConnectTimeout=${connectSec}`, '-o', 'BatchMode=yes', '--', host, gateScript],
+      ['-o', `ConnectTimeout=${connectSec}`, '-o', 'BatchMode=yes', ...SSH_KEEPALIVE_OPTS, '--', host, gateScript],
       { env, stdout, stderr },
     )
     if (runRes.code === 0) {
@@ -1106,7 +1150,7 @@ export async function runRemoteJob({
     let outSha = null
     const runRes = await streamCmd(
       sshBin,
-      ['-o', `ConnectTimeout=${connectSec}`, '-o', 'BatchMode=yes', '--', host, jobScript],
+      ['-o', `ConnectTimeout=${connectSec}`, '-o', 'BatchMode=yes', ...SSH_KEEPALIVE_OPTS, '--', host, jobScript],
       {
         env,
         stdout,

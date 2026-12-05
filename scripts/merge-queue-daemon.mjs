@@ -369,6 +369,15 @@ export function discoverBranches(opts) {
 
 let activeChild = null
 
+/**
+ * BH7-14: forward a non-default `--base` to the merge command so a daemon serving another base never
+ * lands onto merge-stream.sh's default `main`. Omitted for `main` (merge-stream's own default), which
+ * keeps the invocation identical for the common case.
+ */
+export function baseArgs(opts) {
+  return opts.base && opts.base !== 'main' ? ['--base', opts.base] : []
+}
+
 /** Run `<mergeCmd> <args...>` with stderr folded into stdout; resolves `{ code, output }`. */
 export function runMergeCmd(opts, args) {
   return new Promise((resolvePromise) => {
@@ -693,7 +702,7 @@ function slim(list) {
 
 async function retryFlake(opts, ctx, branch, entry, firstText) {
   log(`${branch}: flake signature (${ctx.verdicts[branch].flakeSignals.join(', ')}) — retrying once in isolation`)
-  const r = await runMergeCmd(opts, [branch])
+  const r = await runMergeCmd(opts, [branch, ...baseArgs(opts)])
   const logFile = saveTrainLog(r.output, `retry-${branchSlug(branch)}`)
   const status = parseSingleStatus(r.output)
   ctx.retried.push({ branch, status, log: logFile })
@@ -782,7 +791,7 @@ async function runLockedPass(opts, startedAt) {
   }
   const names = found.ready.map((e) => e.branch)
   log(`train: ${names.length} branch(es) -> ${opts.base}: ${names.join(', ')}`)
-  const r = await runMergeCmd(opts, ['--train', ...names])
+  const r = await runMergeCmd(opts, ['--train', ...names, ...baseArgs(opts)])
   const trainLog = saveTrainLog(r.output, 'train')
   const summary = parseTrainSummary(r.output)
   const ctx = { merged: [...summary.merged], retried: [], failedRework: [], verdicts: {}, blockedDuringRun: summary.status === 'BLOCKED_RED_MAIN' }

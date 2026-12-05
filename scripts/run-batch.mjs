@@ -499,10 +499,41 @@ export function createPoolPlanner(opts, mode, deps = {}) {
 }
 
 /**
+ * Cross-batch inflight ledger. Concurrent `runBatch` calls (e.g. the eager ready nodes of a
+ * `kovo-dispatch --dag`) share ONE ledger so placement counts every sibling batch's running jobs, the
+ * POOL_FLOOR progress token is granted only when the WHOLE ledger is idle (one token, not one per batch),
+ * and POOL_WAIT backpressure holds across batches. A release wakes every waiting batch immediately.
+ */
+export function createInflightLedger() {
+  const live = new Set()
+  const waiters = new Set()
+  return {
+    add(job) {
+      live.add(job)
+    },
+    remove(job) {
+      if (!live.delete(job)) return
+      for (const w of [...waiters]) w()
+    },
+    entries() {
+      return [...live]
+    },
+    get size() {
+      return live.size
+    },
+    onRelease(fn) {
+      waiters.add(fn)
+      return () => waiters.delete(fn)
+    },
+  }
+}
+
+/**
  * Run the batch. deps: { env, stdout, stderr, now, signalTarget, killGraceMs, hookDrainMs } (signalTarget:
  * EventEmitter receiving 'SIGTERM'/'SIGINT'; defaults to `process`). Resolves `{ exitCode, jobs, table }`.
  * Pool mode (opts.pool auto|local|remote) also takes deps { poolNodes, probePool(nodes), poolPollMs,
- * sshTimeoutMs } (defaults: loadPoolConfig(), pool-scheduler probePool, --pool-poll-sec).
+ * sshTimeoutMs } (defaults: loadPoolConfig(), pool-scheduler probePool, --pool-poll-sec) and an optional
+ * shared `inflightLedger` (createInflightLedger) for concurrent batches.
  */
 export function runBatch(opts, deps = {}) {
   const env = deps.env ?? process.env
@@ -518,6 +549,7 @@ export function runBatch(opts, deps = {}) {
   const jobs = opts.jobs.map((j) => ({ ...j, state: 'pending', exit: null, last: '', logPath: join(logDir, `batch-${stamp}-${process.pid}-${j.name}.log`) }))
   const poolMode = opts.pool && opts.pool !== 'off' ? opts.pool : undefined
   const pool = poolMode ? createPoolPlanner(opts, poolMode, { ...deps, env }) : undefined
+  const ledger = pool ? deps.inflightLedger : undefined
 
   return new Promise((resolveBatch) => {
     let finished = false
@@ -526,6 +558,7 @@ export function runBatch(opts, deps = {}) {
       finished = true
       signalTarget.off?.('SIGTERM', onSigterm)
       signalTarget.off?.('SIGINT', onSigint)
+      offLedger?.()
       for (const j of jobs) clearJobTimers(j)
       if (waitTimer) clearTimeout(waitTimer)
       const running = jobs.filter((j) => j.state === 'running')
@@ -540,12 +573,16 @@ export function runBatch(opts, deps = {}) {
         ])
         for (const j of running) {
           if (j.state === 'running') killGroup(j, 'SIGKILL')
+          ledger?.remove(j)
           j.state = 'killed'
           j.endedAt ??= Date.now()
           j.last = statusLine(readTail(j.logPath)) || j.last
         }
       } else {
-        for (const j of running) j.child?.unref?.()
+        for (const j of running) {
+          ledger?.remove(j)
+          j.child?.unref?.()
+        }
       }
       if (hooks.size > 0) {
         // Signals only get a short grace for in-flight hooks; a normal end waits up to HOOK_DRAIN_MS.
@@ -571,6 +608,15 @@ export function runBatch(opts, deps = {}) {
     let again = false
     let waiting = false
     const running = () => jobs.filter((j) => j.state === 'running')
+    /** Running jobs of OTHER batches sharing the ledger (counted for load + the single floor token). */
+    const siblings = () => (ledger ? ledger.entries().filter((j) => !jobs.includes(j)) : [])
+    const offLedger = ledger?.onRelease(() => {
+      if (!waiting || finished) return
+      if (waitTimer) clearTimeout(waitTimer)
+      waitTimer = undefined
+      pool.invalidate()
+      schedulePool()
+    })
     const failUnplaceable = (job, decision) => {
       job.state = 'done'
       job.exit = POOL_UNAVAILABLE_EXIT_CODE
@@ -596,20 +642,22 @@ export function runBatch(opts, deps = {}) {
         if (live.length >= opts.maxParallel) return
         job.kind ??= opts.jobKind ?? DEFAULT_JOB_KIND
         const view = pool.view(state, job)
-        const decision = selectNode(view, job.kind, inflightLoad(live.map((j) => ({ node: j.node, kind: j.kind, startedAt: j.startedAt }))))
+        const others = siblings()
+        const load = [...live, ...others].map((j) => ({ node: j.node, kind: j.kind, startedAt: j.startedAt }))
+        const decision = selectNode(view, job.kind, inflightLoad(load))
         let node = decision.action === 'place' ? decision.node : undefined
-        if (!node && live.length === 0) {
-          if (decision.reason !== 'pool_saturated') {
-            failUnplaceable(job, decision)
-            continue
-          }
-          node = decision.bestNode // progress floor: an idle batch always runs one job
+        if (!node && live.length === 0 && decision.reason !== 'pool_saturated') {
+          failUnplaceable(job, decision)
+          continue
+        }
+        if (!node && live.length === 0 && others.length === 0) {
+          node = decision.bestNode // progress floor: an idle pool (every ledger batch) runs exactly one job
           stderr.write(`[run-batch] POOL_FLOOR job=${job.name} node=${node} headroom=${Math.round(decision.bestHeadroom * 100)}% (pool saturated; batch idle)\n`)
         }
         if (!node) {
           if (!waiting) {
             const best = decision.bestNode ? ` best=${decision.bestNode}:${Math.round(decision.bestHeadroom * 100)}%` : ''
-            stderr.write(`[run-batch] POOL_WAIT reason=${decision.reason}${best} running=${live.length} pending=${jobs.filter((j) => j.state === 'pending').length} retry=${pool.pollMs / 1000}s\n`)
+            stderr.write(`[run-batch] POOL_WAIT reason=${decision.reason}${best} running=${live.length + others.length} pending=${jobs.filter((j) => j.state === 'pending').length} retry=${pool.pollMs / 1000}s\n`)
           }
           waiting = true
           if (!waitTimer) {
@@ -672,6 +720,7 @@ export function runBatch(opts, deps = {}) {
       job.remoteBundleDispatch = false
       if (node) {
         job.node = node.name
+        ledger?.add(job) // synchronous with placement: a sibling batch's next decision already sees it
         jobEnv = { ...env, ...poolJobEnv(node, job.kind) }
         if (!node.local) {
           if (job.remoteCmd) {
@@ -784,6 +833,7 @@ export function runBatch(opts, deps = {}) {
     }
 
     const onJobDone = (job) => {
+      ledger?.remove(job)
       if (job.exit === HANDOFF_EXIT_CODE) stderr.write(handoffLine(job))
       if (opts.onJobDone) runHook(job)
       if (opts.failFast && job.exit !== 0 && job.exit !== HANDOFF_EXIT_CODE) {
