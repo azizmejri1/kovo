@@ -53,7 +53,7 @@ import { harvestSeedRedirectIds } from './matrix-sweep-protocol-slots.ts'
 import { armOnlyPrincipalIdsOf } from './prompt-views.ts'
 import { createV9TurnDriver, type V9TurnTimeoutOverrides } from './live-turn-driver.ts'
 import { createV9LiveOracleHandlers } from './oracle-tool-handlers.ts'
-import { liveKisSink } from './live-confirm-veto.ts'
+import { liveKisSink } from '../verify/replay/live-kis-sink.ts'
 import { createLiveProveHypothesisHost } from './option7-prove-hypothesis.ts'
 import { resolveSpecialistModelPool } from './specialist-auditors.ts'
 import { captureV9ExchangeCustody, createV9CorroboratedVerifier, type HostExchangeCustodyMeta } from './corroborated-verify.ts'
@@ -732,7 +732,7 @@ export function buildV9LiveSeam(session: LiveRunSession): V9Option7ExecutionSeam
     host, run, assignment, grant, secrets, metrics, approvedOrigins: [...approvedOrigins], repoRoot: v9RepoDir, proveHypothesis,
     findingSink,
     verifyBackend: makeLocalVerifyBackend(host.backend ?? undefined, host.storage.project(run.projectId).environment === 'local-lab'),
-    hostMintLedger, hostRolePremises: [...hostRolePremises], credentialProvenance, confirmVeto: { turnDriver: baseTurnDriver },
+    hostMintLedger, hostRolePremises: [...hostRolePremises], credentialProvenance,
   })
   const mintOracleHandlers = baseOracleHandlers.mintCanary ? { ...baseOracleHandlers, mintCanary: async (args: Parameters<NonNullable<typeof baseOracleHandlers.mintCanary>>[0]) => mintTenancyCanaryIntoLedger(args as Parameters<typeof mintTenancyCanaryIntoLedger>[0], grant.personas, hostMintLedger) ?? baseOracleHandlers.mintCanary!(args) } : baseOracleHandlers
   const isRunStop = (err: unknown) => err instanceof BudgetExceededError || host.signal.aborted || metrics.terminationReason !== 'completed'

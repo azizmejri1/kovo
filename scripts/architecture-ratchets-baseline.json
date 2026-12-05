@@ -15,7 +15,6 @@
     "src/server/engine/entity-factory.ts": 1,
     "src/server/engine/evidence-bus.ts": 1,
     "src/server/engine/index.ts": 2,
-    "src/server/engine/live-confirm-veto.ts": 1,
     "src/server/engine/matrix-sweep-confirm.ts": 2,
     "src/server/engine/matrix-sweep.ts": 1,
     "src/server/engine/option7-coordinator.ts": 4,
@@ -32,6 +31,7 @@
     "src/server/runtime/llm/retry-backoff.ts": 1,
     "src/server/runtime/llm/token-telemetry.ts": 1,
     "src/server/runtime/sandbox/run-container-pool.ts": 1,
+    "src/server/verify/replay/live-kis-sink.ts": 1,
     "src/server/verify/script/verify-support.ts": 1
   },
   "optionalDeps": {
@@ -95,7 +95,6 @@
     "src/server/storage/oob-relay.ts": 2,
     "src/server/storage/storage-maintenance.ts": 1,
     "src/server/surface-engine.ts": 1,
-    "src/server/verify/confirm-veto-judge.ts": 1,
     "src/server/verify/floor/floor-recipe-engine.ts": 1,
     "src/server/verify/script/agent-script-proof.ts": 1,
     "src/server/verify/script/verify-runner.ts": 1
@@ -121,7 +120,6 @@
     "src/server/runtime/sandbox/worker-backend.ts": 10,
     "src/server/storage/oob-relay.ts": 1,
     "src/server/storage/storage-maintenance.ts": 1,
-    "src/server/verify/confirm-veto-judge.ts": 1,
     "src/server/verify/script/agent-script-proof.ts": 1
   },
   "packedLines": {

@@ -134,7 +134,7 @@ function verificationConfirmed(resultText: string): boolean {
   try {
     const out = JSON.parse(trimmed) as Record<string, unknown>
     if (out.ok === false) return false
-    return out.verified === true || out.confirmed === true || out.status === 'confirmed' || out.status === 'verified'
+    return out.verified === true || out.confirmed === true || out.status === 'confirmed'
   } catch {
     return false
   }
