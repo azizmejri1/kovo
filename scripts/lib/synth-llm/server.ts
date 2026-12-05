@@ -79,6 +79,8 @@ interface SessionState {
   readonly declared: Map<string, Set<string>>
   readonly sessionKeys: Set<string>
   readonly labels: string[]
+  /** Per-session reply sequence (never bumped by pings): response / call ids stay tape-deterministic under concurrency. */
+  seq: number
 }
 
 export interface SynthLlmServer {
@@ -136,6 +138,7 @@ function newState(config: SynthSessionConfig): SessionState {
     declared: new Map(),
     sessionKeys: new Set(),
     labels: [],
+    seq: 0,
   }
 }
 
@@ -175,10 +178,16 @@ function observeRequest(st: SessionState, view: SynthRequestView, rawBody: strin
     for (const p of tool.properties) set.add(p)
     st.declared.set(tool.name, set)
   }
+  // Key each `function_call_output` by its occurrence index per call id: a `duplicate_call_id` fault yields twin outputs
+  // sharing one id, and every one of them must be inspected (I8) — history replay re-sends the same occurrence keys.
+  const occurrences = new Map<string, number>()
   for (const r of view.results) {
     const meta = st.emitted.get(r.callId)
-    if (!meta || st.observed.has(r.callId)) continue
-    st.observed.add(r.callId)
+    const nth = occurrences.get(r.callId) ?? 0
+    occurrences.set(r.callId, nth + 1)
+    const key = `${r.callId}#${nth}`
+    if (!meta || st.observed.has(key)) continue
+    st.observed.add(key)
     if (meta.verdict) {
       if (r.verified === true) t.verdictConfirmations += 1
       else t.verdictRejections += 1
@@ -215,7 +224,7 @@ function planTurn(
   st: SessionState,
   view: SynthRequestView,
   seq: number,
-): { reply: PlannedSynthReply; calls: SynthToolCall[] } {
+): { reply: PlannedSynthReply; calls: SynthToolCall[]; attempt: number } {
   const attemptKey = `${view.sessionKey}|${view.conversationTurn}|${view.itemHashes.at(-1) ?? ''}`
   const attempt = st.attempts.get(attemptKey) ?? 0
   st.attempts.set(attemptKey, attempt + 1)
@@ -247,13 +256,15 @@ function planTurn(
     }
     const verdict = offered ? isVerdictTool(offered, st.config.manifest) : false
     if (verdict) st.telemetry.verdictCalls += 1
-    st.emitted.set(call.callId ?? `call_${seq}_${i}`, {
-      tool: call.name,
-      verdict,
-      argFault: argFault !== undefined && i === 0,
+    const callId = call.callId ?? `call_${seq}_${i}`
+    const prev = st.emitted.get(callId) // duplicate_call_id twins share one id: OR-merge, never downgrade a fault
+    st.emitted.set(callId, {
+      tool: prev?.tool ?? call.name,
+      verdict: verdict || prev?.verdict === true,
+      argFault: (argFault !== undefined && i === 0) || prev?.argFault === true,
     })
   })
-  return { reply, calls }
+  return { reply, calls, attempt }
 }
 
 /** Start the single-listener Synth-LLM server. */
@@ -263,7 +274,6 @@ export async function createSynthLlmServer(
   const sessions = new Map<string, SessionState>()
   if (defaultSession) sessions.set(DEFAULT_SYNTH_SESSION, newState(defaultSession))
   const timers = new Set<{ timer: ReturnType<typeof setTimeout>; done: () => void }>()
-  let seq = 0
   let closed = false
   const sleep = (ms: number): Promise<void> =>
     new Promise(resolve => {
@@ -302,24 +312,34 @@ export async function createSynthLlmServer(
         error: { message: 'Invalid JSON body.', type: 'invalid_request_error' },
       })
     const view = parseResponsesRequest({ body, headers: req.headers })
-    const n = ++seq
     const usage: WireUsage = { ...DEFAULT_USAGE, ...(st.config.usage ?? {}) }
     const model = st.config.model ?? (view.model || 'kovo-synth')
     if (view.isPing) {
-      st.telemetry.pings += 1
+      const p = ++st.telemetry.pings
       const ping: WireReply = {
-        responseId: `resp_${n}`,
+        responseId: `resp_ping_${p}`,
         model,
         text: '',
         usage,
-        calls: prepareCalls([{ name: CONNECTION_PING_TOOL, arguments: { status: 'ready' } }], n),
+        // seq 0 is reserved for pings (replies start at 1), so ping ids never collide with tape-planned call ids.
+        calls: prepareCalls(
+          [
+            {
+              name: CONNECTION_PING_TOOL,
+              arguments: { status: 'ready' },
+              callId: `call_ping_${p}`,
+            },
+          ],
+          0,
+        ),
       }
       if (!view.stream) return sendJson(res, 200, responsesJson(ping))
       await writeSseReply(res, ping, undefined, { sleep })
       return
     }
     observeRequest(st, view, raw)
-    const { reply, calls } = planTurn(st, view, n)
+    const n = ++st.seq
+    const { reply, calls, attempt } = planTurn(st, view, n)
     recompute(st)
     const faults = reply.faults
     if (faults?.http) {
@@ -336,7 +356,7 @@ export async function createSynthLlmServer(
     if (!view.stream) return sendJson(res, 200, responsesJson(wire))
     if (faults?.sse) countFault(st, `sse:${faults.sse.kind}`)
     const deltaChunks =
-      1 + st.tape.forTurn(view.sessionKey, view.conversationTurn, 0).pick('wire.chunks', 4)
+      1 + st.tape.forTurn(view.sessionKey, view.conversationTurn, attempt).pick('wire.chunks', 4)
     const out = await writeSseReply(res, wire, faults?.sse, { sleep, deltaChunks })
     st.telemetry.sseFramesSent += out.frames
     if (out.completed) st.telemetry.sseStreamsCompleted += 1

@@ -198,20 +198,19 @@ export class PrefixMonitor {
 
   /** Returns true when this request drifted from the session's previously observed stable prefix. */
   observe(view: SynthRequestView): boolean {
-    const prev = this.#last.get(view.sessionKey)
-    if (!prev || view.conversationTurn <= prev.turn) {
-      this.#last.set(view.sessionKey, {
-        turn: view.conversationTurn,
-        head: view.prefixHeadHash,
-        items: view.itemHashes,
-      })
-      return false
+    // A turn-0 request (no assistant items yet) opens a fresh conversation — e.g. a wave-2 branch whose brief changed —
+    // and resets the baseline. Otherwise the system prompt + tool head must stay byte-stable; a retry or branch
+    // compaction (`0 < conversationTurn <= prev.turn`) may rewrite later history but must keep the first item pinned;
+    // a later turn must extend the prior items (the previous request's trailing item is an ephemeral tail — a turn
+    // nudge — that may be replaced without a cache miss upstream).
+    const prev = view.conversationTurn === 0 ? undefined : this.#last.get(view.sessionKey)
+    let drift = prev !== undefined && prev.head !== view.prefixHeadHash
+    if (prev && view.conversationTurn <= prev.turn) {
+      drift ||= prev.items.length > 0 && prev.items[0] !== view.itemHashes[0]
+    } else if (prev) {
+      for (let i = 0; i < prev.items.length - 1 && !drift; i += 1)
+        drift = prev.items[i] !== view.itemHashes[i]
     }
-    // The system prompt + tool head must stay byte-stable and prior items must prefix the new items; the previous
-    // request's trailing item is an ephemeral tail (turn nudge) that may be replaced without a cache miss upstream.
-    let drift = prev.head !== view.prefixHeadHash
-    for (let i = 0; i < prev.items.length - 1 && !drift; i += 1)
-      drift = prev.items[i] !== view.itemHashes[i]
     this.#last.set(view.sessionKey, {
       turn: view.conversationTurn,
       head: view.prefixHeadHash,
