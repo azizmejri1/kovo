@@ -14,6 +14,7 @@ import { maxWorkerConcurrency } from '../src/domain.ts'
 import { resolvePhase0OriginConcurrency } from '../src/server/discovery/providers/phase0-concurrency.ts'
 import { parseEnvPhaseBConcurrencyOverride } from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import { resolveTargetLoadPolicy, TARGET_LOAD_POLICY_ENV_KEYS } from '../src/server/target-load-policy.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 /** Messy operator inputs: blanks, junk, negatives, fractions, trailing junk, exponent/hex forms, overflow. */
 const MESSY: ReadonlyArray<string | undefined> = [
@@ -67,31 +68,18 @@ describe('DD-05: lane concurrency resolves only through resolveTargetLoadPolicy(
   })
 
   test('resolvers default to process.env through the same snapshot', () => {
-    const keys = [
-      TARGET_LOAD_POLICY_ENV_KEYS.phase0OriginConcurrency,
-      TARGET_LOAD_POLICY_ENV_KEYS.phase0BrowserConcurrency,
-      TARGET_LOAD_POLICY_ENV_KEYS.baselineCaptureConcurrency,
-      TARGET_LOAD_POLICY_ENV_KEYS.phaseBConcurrency,
-      TARGET_LOAD_POLICY_ENV_KEYS.workerConcurrency,
-    ]
-    const saved = keys.map(k => [k, process.env[k]] as const)
-    try {
-      process.env[TARGET_LOAD_POLICY_ENV_KEYS.phase0OriginConcurrency] = '9'
-      process.env[TARGET_LOAD_POLICY_ENV_KEYS.phase0BrowserConcurrency] = '2'
-      process.env[TARGET_LOAD_POLICY_ENV_KEYS.baselineCaptureConcurrency] = '0'
-      process.env[TARGET_LOAD_POLICY_ENV_KEYS.phaseBConcurrency] = '7.8'
-      delete process.env[TARGET_LOAD_POLICY_ENV_KEYS.workerConcurrency]
-      const lanes = resolveTargetLoadPolicy().lanes
-      assert.deepEqual(
-        [resolvePhase0OriginConcurrency(), parseEnvPhaseBConcurrencyOverride()],
-        [lanes.phase0OriginConcurrency, lanes.phaseBConcurrencyOverride],
-      )
-      assert.deepEqual([lanes.phase0OriginConcurrency, lanes.phase0BrowserConcurrency, lanes.baselineCaptureConcurrency, lanes.phaseBConcurrencyOverride], [9, 2, 1, 7])
-    } finally {
-      for (const [k, v] of saved) {
-        if (v === undefined) delete process.env[k]
-        else process.env[k] = v
-      }
-    }
+    using _env = withEnv({
+      [TARGET_LOAD_POLICY_ENV_KEYS.phase0OriginConcurrency]: '9',
+      [TARGET_LOAD_POLICY_ENV_KEYS.phase0BrowserConcurrency]: '2',
+      [TARGET_LOAD_POLICY_ENV_KEYS.baselineCaptureConcurrency]: '0',
+      [TARGET_LOAD_POLICY_ENV_KEYS.phaseBConcurrency]: '7.8',
+      [TARGET_LOAD_POLICY_ENV_KEYS.workerConcurrency]: undefined,
+    })
+    const lanes = resolveTargetLoadPolicy().lanes
+    assert.deepEqual(
+      [resolvePhase0OriginConcurrency(), parseEnvPhaseBConcurrencyOverride()],
+      [lanes.phase0OriginConcurrency, lanes.phaseBConcurrencyOverride],
+    )
+    assert.deepEqual([lanes.phase0OriginConcurrency, lanes.phase0BrowserConcurrency, lanes.baselineCaptureConcurrency, lanes.phaseBConcurrencyOverride], [9, 2, 1, 7])
   })
 })

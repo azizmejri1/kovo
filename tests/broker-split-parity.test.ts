@@ -62,6 +62,7 @@ import type {
   WireCredentialProvenance,
   WireCredentialSource,
 } from '../src/server/boundary/transport/broker.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 /** Compile-time pin: every type `broker.ts` exported before the split still resolves from it. */
 export type BrokerSplitTypeSurface = [
@@ -259,17 +260,11 @@ describe('request broker split parity', () => {
       resolve: async () => [publicAddr],
       transport: async () => ({ status: 200, headers: {}, body: '' }),
     })
-    const prev = process.env.KOVO_OFFLINE
-    process.env.KOVO_OFFLINE = '1'
-    try {
-      await assert.rejects(
-        instance.readPublicRoot(makeGrant(), AbortSignal.timeout(5_000)),
-        (err: unknown) => err instanceof BrokerDenied && /offline mode/.test(err.message),
-      )
-    } finally {
-      if (prev === undefined) delete process.env.KOVO_OFFLINE
-      else process.env.KOVO_OFFLINE = prev
-    }
+    using _env = withEnv({ KOVO_OFFLINE: '1' })
+    await assert.rejects(
+      instance.readPublicRoot(makeGrant(), AbortSignal.timeout(5_000)),
+      (err: unknown) => err instanceof BrokerDenied && /offline mode/.test(err.message),
+    )
   })
 
   it('captures a jar CSRF cookie, binds it decoded on the next hop, and disposes per-run state', async () => {

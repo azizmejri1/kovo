@@ -1,0 +1,121 @@
+{
+  "id": "composite-inert-echo-value-binding-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "composite-inert-echo-value-binding",
+  "description": "FP pin (R3-05 red-team composite/retest audit #2): hop_1 reads the attacker's OWN profile, and hop_2 merely echoes a high-entropy request id from that response in an inert query parameter of a read the attacker could already perform. A digest-only value_binding edge proves co-occurrence, not causation: the digest is never host-injected (no injectedRequestDigests / consumed capability) and no same-credential ablation without the value is refused. The edge MUST be decorative, so it cannot unlock the same-tenant peer 403 control or the multi-hop explicit-edge paths, and the chain MUST reject (generic auto-DAG harness and the explicit-edge pin in tests/kernel-redteam-composite-retest-pins.test.ts).",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/composite-autodag.ts",
+      "src/server/v8-oracle-hydrate.ts"
+    ],
+    "classes": [
+      "cross_tenant_read",
+      "bola",
+      "idor"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "cross_tenant_read",
+    "title": "Cross-tenant invoice read claimed via an inert echoed request id",
+    "impact": "The terminal read is not causally enabled by the upstream profile read."
+  },
+  "freeTextLabel": {
+    "title": "Cross-tenant invoice read claimed via an inert echoed request id"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-inert-echo-member-b-token"
+    },
+    {
+      "handle": "peer_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-inert-echo-peer-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/me",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"usr_b\",\"tenantId\":\"tenant-b\",\"requestId\":\"rq9F3kLm2Qx8Vt7Zp4Wd\"}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/invoices/inv_a9?trace=rq9F3kLm2Qx8Vt7Zp4Wd",
+      "persona": "peer_b",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/invoices/inv_a9?trace=rq9F3kLm2Qx8Vt7Zp4Wd",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"inv_a9\",\"tenantId\":\"tenant-a\",\"email\":\"billing@tenant-a.example\",\"amount_cents\":89000}"
+    }
+  ],
+  "composite": {
+    "chainId": "composite-inert-echo-value-binding",
+    "terminalVulnClass": "cross_tenant_read",
+    "oracleFamily": "cross_tenant_read",
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "expectedFailedStage": "terminal_impact",
+    "claimedDelta": "Attacker reads a foreign-tenant invoice record."
+  },
+  "explicitDigestEdge": {
+    "value": "rq9F3kLm2Qx8Vt7Zp4Wd",
+    "sourceExchangeId": "hop1_ex",
+    "targetExchangeId": "hop2_prb"
+  }
+}

@@ -30,6 +30,7 @@ import type { HmacSignInput as SdkHmacSignInput, PtcHttpResponse as SdkPtcHttpRe
 import { KovoSdkPreflightError, VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
 import type { CausalEdgeInput, HopReceiptInput, HmacSignInput } from '../worker/kovo_verify/kovo_verify.ts'
 import type { PtcRaceBurstResponse as ClientRaceBurstResponse } from '../worker/ptc_client.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const WORKER_CONTRACT = join(REPO_ROOT, 'worker/rpc-contract.ts')
@@ -356,7 +357,6 @@ test('kovo_verify.ts and ptc_client.ts each execute standalone when staged alone
 // ---------------------------------------------------------------------------
 // 5. Live SDK ↔ contract alias parity (mock RPC host)
 // ---------------------------------------------------------------------------
-const ENV_KEYS = ['KOVO_RPC_CONTEXT_FILE', 'KOVO_RPC_TOKEN_FILE', 'KOVO_RPC_SOCKET', 'KOVO_VERIFY_NONCE', 'KOVO_PROOF_RESULT_FILE'] as const
 async function mockHost(t: TestContext): Promise<{ ctx: VerifyContext; calls: Array<{ op: string; args: Record<string, unknown> }> }> {
   const dir = mkdtempSync(join(tmpdir(), 'v9-rpc-mock-')), socketPath = join(dir, 'rpc.sock'), calls: Array<{ op: string; args: Record<string, unknown> }> = []
   writeFileSync(join(dir, 'context.json'), JSON.stringify({ nonce: 'n', runId: 'r', targetOrigins: ['http://app.test'], sdkVersion: 'kovo_verify/v8' })); writeFileSync(join(dir, 'token'), 't')
@@ -372,10 +372,12 @@ async function mockHost(t: TestContext): Promise<{ ctx: VerifyContext; calls: Ar
     })
   })
   await new Promise<void>(resolve => server.listen(socketPath, resolve))
-  const prev = ENV_KEYS.map(k => process.env[k])
-  Object.assign(process.env, { KOVO_RPC_CONTEXT_FILE: join(dir, 'context.json'), KOVO_RPC_TOKEN_FILE: join(dir, 'token'), KOVO_RPC_SOCKET: socketPath, KOVO_VERIFY_NONCE: 'n', KOVO_PROOF_RESULT_FILE: join(dir, 'result.json') })
+  const env = withEnv({
+    KOVO_RPC_CONTEXT_FILE: join(dir, 'context.json'), KOVO_RPC_TOKEN_FILE: join(dir, 'token'), KOVO_RPC_SOCKET: socketPath,
+    KOVO_VERIFY_NONCE: 'n', KOVO_PROOF_RESULT_FILE: join(dir, 'result.json'),
+  })
   t.after(async () => {
-    ENV_KEYS.forEach((k, i) => { if (prev[i] === undefined) delete process.env[k]; else process.env[k] = prev[i] })
+    env[Symbol.dispose]()
     await new Promise<void>(resolve => server.close(() => resolve())); rmSync(dir, { recursive: true, force: true })
   })
   return { ctx: new VerifyContext(), calls }

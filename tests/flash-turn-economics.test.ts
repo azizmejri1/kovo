@@ -12,6 +12,7 @@ import { Option7C12Runtime, verdictRejectSignal, WORLD_READY_REQUIREMENT } from 
 import { runOption7V9Engine, type InvestigatorAction, type Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 import { BRANCH_ECONOMY_HARD_CEILINGS, resolveBranchMaxTurns } from '../src/server/run-safety-budgets.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const ORIGIN = 'http://app.c12-economics.test'
 const EMPTY_ENV: Readonly<Record<string, string | undefined>> = {}
@@ -91,24 +92,21 @@ describe('finite branch turns (no Infinity)', () => {
   })
 
   it('a budgeted run (deadline, no per-branch cap) ends its branch at the finite workload-scaled ceiling', async () => {
-    const saved = process.env.KOVO_BRANCH_MAX_TURNS
-    delete process.env.KOVO_BRANCH_MAX_TURNS
-    try {
-      let turns = 0
-      const result = await runOption7V9Engine({
-        ...baseDeps('run_c12_finite_turns'), deadlineMs: Date.now() + 60_000,
-        transport: async () => ({ status: 200, exchangeId: `h${turns}`, bodyText: '{}' }),
-        // Every turn is a NEW distinct wire probe (real progress), so only the branch turn ceiling can end it.
-        turnDriver: async () => { turns += 1; return [act({ tool: 'http_send', principalId: 'alice', origin: ORIGIN, method: 'GET', path: `/api/items/${turns}` })] },
-      })
-      const expected = resolveBranchMaxTurns({ workload: 1, env: EMPTY_ENV })
-      assert.ok(Number.isFinite(expected))
-      assert.equal(turns, expected)
-      assert.equal(result.turnEconomics?.verdictGate.countedRejects, 0)
-    } finally {
-      if (saved === undefined) delete process.env.KOVO_BRANCH_MAX_TURNS
-      else process.env.KOVO_BRANCH_MAX_TURNS = saved
-    }
+    using _env = withEnv({ KOVO_BRANCH_MAX_TURNS: undefined })
+    let turns = 0
+    const result = await runOption7V9Engine({
+      ...baseDeps('run_c12_finite_turns'), deadlineMs: Date.now() + 60_000,
+      transport: async () => ({ status: 200, exchangeId: `h${turns}`, bodyText: '{}' }),
+      // Every turn is a NEW distinct wire probe (real progress), so only the branch turn ceiling can end it.
+      turnDriver: async () => {
+        turns += 1
+        return [act({ tool: 'http_send', principalId: 'alice', origin: ORIGIN, method: 'GET', path: `/api/items/${turns}` })]
+      },
+    })
+    const expected = resolveBranchMaxTurns({ workload: 1, env: EMPTY_ENV })
+    assert.ok(Number.isFinite(expected))
+    assert.equal(turns, expected)
+    assert.equal(result.turnEconomics?.verdictGate.countedRejects, 0)
   })
 })
 

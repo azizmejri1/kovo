@@ -468,8 +468,21 @@ function matchOrderedPair(outputs: readonly HopOutputEvent[], reqs: readonly Ex[
     outOfOrder = true }
   return { ok: false as const, outOfOrder }
 }
+/** Digest-only edge is causal iff first-emitted by its source AND host-injected/cap-consumed, or refused for the same credential,
+ *  origin and method on the same request minus the value (other leaves and every target path segment kept: no swapped id). */
+function liveDigest(d: string, p: { from: string; to: string; tFrom: number }, outs: readonly HopOutputEvent[], idx: IndexedTranscript, ci: CapOriginIndex) {
+  const t = idx.entriesById.get(p.to)!, all = [...idx.entriesById.values()], rq = (e: Ex) => collectEntryDigests(e, 'request').has(d)
+  const caps = outs.find(o => o.sourceId === p.from)?.capabilities
+  const lv = (e: Ex) => { const s = new Set<string>(); collectRequestLeaves(e, s, 'exclude'); return s }
+  const tl = [...lv(t)], vs = tl.filter(l => sha256Hex(l) === d), sg = new Set((t.step.pathAndQuery ?? '').split('?')[0]!.split('/'))
+  const keep = tl.filter(l => !vs.some(v => l.includes(v) || (v.includes(l) && !sg.has(l))))
+  return !all.some(e => e.exchangeId !== p.from && !(e.timestampMs! >= p.tFrom) && (rq(e) || collectEntryDigests(e, 'response', undefined, 'exclude').has(d)))
+    && (Boolean(t.injectedRequestDigests?.some(x => lc(x) === d) || t.consumedCapabilities?.some(c => caps?.has(c)))
+    || all.some(e => isCtrlArm(e) && !rq(e) && sameCredIdentity(e, t, ci) && e.step.method === t.step.method && e.origin === t.origin
+      && outcomeIsAblationDenial(foldStatus(e.step.status)) && (s => keep.every(l => s.has(l)))(lv(e))))
+}
 function verifyValueBinding(base: EdgeBase, edge: Extract<CausalEdgeBinding, { kind: 'value_binding' }>,
-  fromHop: HopReceipt, toHop: HopReceipt, idx: IndexedTranscript, dagMintedDigests?: StrSet,
+  fromHop: HopReceipt, toHop: HopReceipt, idx: IndexedTranscript, ci: CapOriginIndex, dagMintedDigests?: StrSet,
 ): VerifiedEdgeResult { const allOut = collectHopOutputs(fromHop, idx, dagMintedDigests)
   const sealRec = edge.sourceExchangeId && edge.capabilityHandle ? idx.entriesById.get(edge.sourceExchangeId) : undefined
   const directOut = edge.sourceExchangeId ? allOut.filter(o => o.sourceId === edge.sourceExchangeId) : allOut
@@ -496,7 +509,8 @@ function verifyValueBinding(base: EdgeBase, edge: Extract<CausalEdgeBinding, { k
   if (edge.valueDigest) {
     const dig = edge.valueDigest.toLowerCase(), m = matchOrderedPair(outputs, reqs, o => o.digests.has(dig), r => collectEntryDigests(r, 'request').has(dig))
     if (!m.ok) return bindErr(m, 'digest', 'value_binding sha256 digest not matched.')
-    ev.valueDigest = dig; ev.digestPair = m.pair }
+    ev.valueDigest = dig; ev.digestPair = m.pair
+    if (!edge.capabilityHandle && !liveDigest(dig, m.pair, outputs, idx, ci)) ev.bindingMode = 'decorative' }
   return edgeOk(base, 'Host-signed value_binding verified with monotonic timestamps.', ev)
 }
 function hasBoundToHopPollRecord(poll: HostAsyncPollRecord, toHop: HopReceipt, cid: string, idx: IndexedTranscript, isTermTo: boolean, notBeforeMs: number,
@@ -548,7 +562,7 @@ function verifyAsyncPivotBinding(base: EdgeBase, edge: Extract<CausalEdgeBinding
 }
 function verifyCausalEdge(base: EdgeBase, edge: CausalEdgeBinding, fromHop: HopReceipt, toHop: HopReceipt, idx: IndexedTranscript,
   knownCaps: StrSet, dagMintedDigests: StrSet, capIdx: CapOriginIndex, termHopId: string, alias: AliasResolver, signingKey?: string,
-): VerifiedEdgeResult { if (edge.kind === 'value_binding') return verifyValueBinding(base, edge, fromHop, toHop, idx, dagMintedDigests)
+): VerifiedEdgeResult { if (edge.kind === 'value_binding') return verifyValueBinding(base, edge, fromHop, toHop, idx, capIdx, dagMintedDigests)
   if (edge.kind === 'derived_crypto_binding') { const w = verifyDerivedCryptoBindingWitness(edge, fromHop.hopId, toHop.hopId,
       collectHopOutputs(fromHop, idx).filter(o => o.capabilities.has(edge.sourceCapabilityId)), toHop.exchangeIds.map(id => idx.entriesById.get(id)!))
     return w.ok ? edgeOk(base, w.reason, w.evidence) : edgeFail(base, w.reason) }
@@ -1081,7 +1095,8 @@ function verifyTerminalImpactGate(c: ReceiptCtx, prov: ProvenanceOk, explicitEdg
   const hasPostMutation = Boolean(postMutRb), termRawActor = termEx ? actorOf(termEx) : null
   const termAuthd = Boolean(termRawActor && !ANON_RE.test(termRawActor)); const isEconomicTerminal = contract === 'v8_economic'
     || (!customOk && contract === 'auth_or_logic' && c.famRes.ok && c.famRes.family === 'economic_conservation' && !matchesAny(AUTH_LOGIC_CLS_RES, cls))
-  const isPrecondEdge = (ve: VerifiedEdgeResult): boolean => !isEconomicTerminal && ve.evidence?.bindingMode === 'state_precondition'
+  const isPrecondEdge = (ve: VerifiedEdgeResult): boolean => ve.evidence?.bindingMode === 'decorative'
+    || (!isEconomicTerminal && ve.evidence?.bindingMode === 'state_precondition')
   const hasTermEdge = c.ves.some(e => { if (isPrecondEdge(e)) return false
     const ce = c.r.causalEdges[e.edgeIndex], ev = e.evidence
     return e.toHopId === termHop.hopId && e.verified && (e.edgeIndex < explicitEdgeCount || e.kind === 'derived_crypto_binding'

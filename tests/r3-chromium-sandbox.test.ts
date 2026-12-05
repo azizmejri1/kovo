@@ -19,6 +19,7 @@ import {
   launchChromium,
   type PlaywrightBrowserLike,
 } from '../src/server/boundary/browser/scoped-browser.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 describe('R3-H-6 Chromium sandbox enforcement', () => {
   test('default launch options in scoped-browser and persona-auth set chromiumSandbox: true without --no-sandbox', () => {
@@ -38,23 +39,19 @@ describe('R3-H-6 Chromium sandbox enforcement', () => {
     }
   })
 
-  test('KOVO_INSECURE_NO_SANDBOX=1 explicitly opts into chromiumSandbox: false', t => {
-    const prev = process.env.KOVO_INSECURE_NO_SANDBOX
-    t.after(() => {
-      if (prev === undefined) delete process.env.KOVO_INSECURE_NO_SANDBOX
-      else process.env.KOVO_INSECURE_NO_SANDBOX = prev
-    })
+  test('KOVO_INSECURE_NO_SANDBOX=1 explicitly opts into chromiumSandbox: false', () => {
+    {
+      using _env = withEnv({ KOVO_INSECURE_NO_SANDBOX: '1' })
+      const scoped = buildChromiumLaunchOptions()
+      assert.equal(scoped.chromiumSandbox, false)
+      assert.equal(scoped.args.includes('--no-sandbox'), true)
 
-    process.env.KOVO_INSECURE_NO_SANDBOX = '1'
-    const scoped = buildChromiumLaunchOptions()
-    assert.equal(scoped.chromiumSandbox, false)
-    assert.equal(scoped.args.includes('--no-sandbox'), true)
+      const form = buildFormChromiumLaunchOptions()
+      assert.equal(form.chromiumSandbox, false)
+      assert.equal(form.args.includes('--no-sandbox'), true)
+    }
 
-    const form = buildFormChromiumLaunchOptions()
-    assert.equal(form.chromiumSandbox, false)
-    assert.equal(form.args.includes('--no-sandbox'), true)
-
-    delete process.env.KOVO_INSECURE_NO_SANDBOX
+    using _unset = withEnv({ KOVO_INSECURE_NO_SANDBOX: undefined })
     assert.equal(buildChromiumLaunchOptions().chromiumSandbox, true)
     assert.equal(buildFormChromiumLaunchOptions().chromiumSandbox, true)
   })
