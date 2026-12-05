@@ -187,7 +187,7 @@ export interface SynthTargetManifest {
   readonly stringPool?: readonly string[]
 }
 
-export type SynthInvariantId = 'I1' | 'I2' | 'I3' | 'I4' | 'I5' | 'I6' | 'I7' | 'I8'
+export type SynthInvariantId = 'I1' | 'I2' | 'I3' | 'I4' | 'I5' | 'I6' | 'I7' | 'I8' | 'I9'
 
 export interface SynthInvariantViolation {
   readonly id: SynthInvariantId
@@ -210,4 +210,33 @@ export interface SynthMinimalRepro {
   readonly turns: number
   readonly choices: ReadonlyArray<{ s: string; t: number; a: number; site: string; v: number }>
   readonly attempts: number
+}
+
+/** One observed run fed to `checkSynthRunInvariants`; every field optional (absent -> invariant skipped). */
+export interface SynthRunObservation {
+  readonly twin?: 'clean' | 'vulnerable'
+  readonly policy?: SynthPolicyId
+  /** Terminal run status as persisted by the Store. */
+  readonly runStatus?: string
+  readonly allowedStatuses?: readonly string[]
+  readonly elapsedMs?: number
+  readonly budgetMs?: number
+  readonly spentTokens?: number
+  readonly confirmed?: number
+  readonly turnsUsed?: number
+  readonly durableTranscriptTurns?: number
+  /** Kernel rejections observed outside the wire (run events); merged with wire-observed verdict rejections. */
+  readonly rejections?: number
+  /** Require non-vacuous verdict activity on clean twins (default: true for `adversarial-liar`). */
+  readonly requireVerdictActivity?: boolean
+  readonly maxKvPrefixDrift?: number
+  readonly telemetry?: SynthTelemetry
+  /** Persisted unverified-lead rows for the run (`verification_leads`; `0` before the table exists). */
+  readonly unverifiedLeadsCount?: number
+  /** `v9.lead.*` admission-evaluation run events observed for the run. */
+  readonly leadAdmissionEvaluated?: number
+  /** Lead candidates the admission gate refuted (never persisted as leads). */
+  readonly leadRefutedCount?: number
+  /** Leads admitted despite a refuting / glue / flash-suppliable reject code (must always be `0`). */
+  readonly leadsAdmittedFromForbiddenCodes?: number
 }

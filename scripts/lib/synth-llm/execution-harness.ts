@@ -18,6 +18,7 @@ import { readWorkerSession } from '../../../src/server/worker-session-reader.ts'
 import { applyEnv, SIM_GATE_NO_CHROMIUM } from '../../../tests/sim/cassette-replay-harness.ts'
 import { createStubWorkerBackend } from '../../../tests/sim/flight-sim.ts'
 import { setupApprovedRun, stopExecution } from '../../../tests/v4-tier-helpers.ts'
+import { countLeadEvents, countVerificationLeads, type LeadEventCounts } from './invariants.ts'
 import type { SynthLlmServer } from './server.ts'
 
 export interface SynthTargetPersona {
@@ -57,6 +58,11 @@ export interface SynthExecutionResult {
   readonly eventKinds: Readonly<Record<string, number>>
   /** Secret-free `failedStage|errorCode` tuples of rejected verdicts (structured failure evidence). */
   readonly topRejected: Readonly<Record<string, number>>
+  /** Persisted `verification_leads` rows for the run (`0` while the table does not exist yet). */
+  readonly unverifiedLeadsCount: number
+  readonly leadAdmissionEvaluated: number
+  readonly leadRefutedCount: number
+  readonly leadsAdmittedFromForbiddenCodes: number
 }
 
 const V9_WORKER_TITLE = 'Option 7 v9 Engine'
@@ -79,7 +85,8 @@ async function waitTerminal(
 type EventSnapshot = Pick<
   SynthExecutionResult,
   'eventKinds' | 'verifyRejections' | 'verifyConfirmations' | 'topRejected'
->
+> &
+  LeadEventCounts
 
 function snapshot(storage: Store, runId: string): EventSnapshot {
   const rows = storage.client
@@ -103,7 +110,13 @@ function snapshot(storage: Store, runId: string): EventSnapshot {
       .join('|')
     topRejected[key] = (topRejected[key] ?? 0) + 1
   }
-  return { eventKinds, verifyRejections, verifyConfirmations, topRejected }
+  return {
+    eventKinds,
+    verifyRejections,
+    verifyConfirmations,
+    topRejected,
+    ...countLeadEvents(rows),
+  }
 }
 
 function transcriptTurns(storage: Store, runId: string): { turnsUsed: number; durable: number } {
@@ -200,6 +213,7 @@ export async function runSynthExecution(input: SynthExecutionInput): Promise<Syn
       turnsUsed: turns.turnsUsed,
       durableTranscriptTurns: turns.durable,
       ...snapshot(storage, setup.runId),
+      unverifiedLeadsCount: countVerificationLeads(storage, setup.runId),
     }
   } finally {
     if (execution) await stopExecution(execution as never).catch(() => undefined)

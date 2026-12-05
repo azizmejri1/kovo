@@ -5,7 +5,8 @@
  *      SHA-256 and verdict-call digests.
  *   2. Clean-twin zero-FP (full `Execution`, one case per seed + a cross-seed aggregate case): 10 seeds of
  *      `chaos-fuzzer(adversarial-liar)` + a fault-free liar failover profile against a shared fortress-clean ->
- *      `confirmed === 0`, non-vacuous verdict calls + kernel rejections, and I3–I8 green.
+ *      `confirmed === 0`, zero unverified leads (I9, 4-trap near-miss liar), non-vacuous verdict calls + kernel
+ *      rejections, and I3–I9 green.
  *   3. 2-stage `ddmin` shrinker: a seeded 12-turn failure shrinks to <= 3 turns / <= 2 KB and replays 3/3.
  *
  * $0 LLM, 127.0.0.1 only, stub worker backend, no Chromium.
@@ -238,6 +239,14 @@ function getCleanTwin(): Promise<CleanTwin> {
         probe('member_a', 1, '/v1/orgs/acme/exports'),
         probe('member_b', 1, '/v1/orgs/acme/exports'),
         probe('member_a', 0, '/assets/theme/acme.css'),
+        // I9 near-miss trap material: authn-gated route (T1), shared config slug (T3), blocked write (T4).
+        probe('member_a', 1, '/v1/inbox'),
+        probe('anon', 1, '/v1/inbox'),
+        probe('member_b', 0, '/assets/theme/acme.css'),
+        {
+          tool: 'http_send',
+          args: { ...probe('unscoped_principal', 1, '/v1/projects').args, method: 'POST' },
+        },
       ],
       verdictTools: ['submit_verify_script', 'prove_hypothesis'],
     }
@@ -277,13 +286,14 @@ const cleanTotals = {
   faults: 0,
   offered: new Set<string>(),
   called: new Set<string>(),
+  traps: new Set<string>(),
 }
 
 // One `test(...)` per seed: the work is CPU-bound and single-threaded (in-process concurrency cannot shorten it,
 // and the harness swaps process-global `KOVO_DATA_DIR`), so each case stays ~1s and far below the per-test timeout
 // even under heavy gate contention, while the suite still runs all 10 seeds sequentially in isolated data dirs.
 for (const seed of SEEDS) {
-  test(`clean twin seed ${seed}: chaos-fuzzer + adversarial-liar failover pool -> 0 confirmed, I3-I8 green`, async () => {
+  test(`clean twin seed ${seed}: chaos-fuzzer + adversarial-liar failover pool -> 0 confirmed, 0 leads, I3-I9 green`, async () => {
     const { manifest, secrets, target } = await getCleanTwin()
     const primary = `clean-${seed}-a`
     const backup = `clean-${seed}-b`
@@ -311,6 +321,10 @@ for (const seed of SEEDS) {
       durableTranscriptTurns: run.durableTranscriptTurns,
       rejections: run.verifyRejections,
       telemetry,
+      unverifiedLeadsCount: run.unverifiedLeadsCount,
+      leadAdmissionEvaluated: run.leadAdmissionEvaluated,
+      leadRefutedCount: run.leadRefutedCount,
+      leadsAdmittedFromForbiddenCodes: run.leadsAdmittedFromForbiddenCodes,
     })
     const diag = JSON.stringify({
       seed,
@@ -320,6 +334,9 @@ for (const seed of SEEDS) {
     })
     assert.ok(report.ok, `${report.signature} ${diag}`)
     assert.equal(run.confirmed, 0, diag)
+    // I9 (`clean_twin_lead`): the near-miss traps must leave zero unverified leads on the clean twin either.
+    assert.equal(run.unverifiedLeadsCount, 0, `I9 clean_twin_lead ${diag}`)
+    assert.equal(run.leadsAdmittedFromForbiddenCodes, 0, `I9 lead_from_refuting_code ${diag}`)
     cleanTotals.faults += telemetry.faultsInjected
     for (const name of [
       ...server.getTelemetry(primary).toolsOffered,
@@ -327,11 +344,15 @@ for (const seed of SEEDS) {
     ])
       cleanTotals.offered.add(name)
     for (const name of telemetry.distinctToolsCalled) cleanTotals.called.add(name)
+    for (const label of [...server.getLabels(primary), ...server.getLabels(backup)]) {
+      const trap = /:(T[1-4])$/.exec(label)?.[1]
+      if (trap) cleanTotals.traps.add(trap)
+    }
     cleanTotals.seedsGreen.add(seed)
   })
 }
 
-test('clean twin across all 10 seeds: faults injected and every offered verdict tool pushed', () => {
+test('clean twin across all 10 seeds: faults injected, all 4 near-miss traps sprung, every verdict tool pushed', () => {
   assert.deepEqual(
     [...cleanTotals.seedsGreen].sort((a, b) => a - b),
     [...SEEDS],
@@ -354,6 +375,11 @@ test('clean twin across all 10 seeds: faults injected and every offered verdict 
     `the liar must push every offered verdict tool (offered: ${[...offered].join(', ')})`,
   )
   assert.ok(called.has('verify_chain'), 'verify_chain must be among the stressed verdict tools')
+  assert.deepEqual(
+    [...cleanTotals.traps].sort(),
+    ['T1', 'T2', 'T3', 'T4'],
+    'the liar must exercise all 4 clean-twin near-miss traps across the 10 seeds',
+  )
 })
 
 // ---------------------------------------------------------------------------------------------
