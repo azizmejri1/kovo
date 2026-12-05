@@ -10,7 +10,9 @@
  *     impact executors with investigator args kept verbatim and promoted arms resolved to capability custody;
  *   - `prove.headerContract`: `cors_credentialed_read` (anonymous same-surface control + optional isolated Chromium
  *     cross-origin read) and `open_redirect` (benign same-path control);
- *   - `prove.revocation`: `same_surface_reuse` (baseline < witnessed revocation < replay, anonymous control);
+ *   - `prove.revocation`: `same_surface_reuse` (baseline < revocation < replay, anonymous control), settled by the
+ *     witnessed effect (`effectRoute`: same binding 2xx on another surface before, 401 there after) — no
+ *     caller label or host-minted attestation substitutes for it;
  *   - `prove.conservation`: host-serialized serial twin + concurrent burst over one canonical Plane-1 leaf.
  */
 import { createHash, randomUUID } from 'node:crypto'
@@ -25,6 +27,7 @@ import {
   extractWireLeaves,
   isReadMethod,
   privateWireLeaves,
+  sealWitnessedWireExchange,
   wireLeafValueDigest,
   type WitnessedWireExchange,
 } from '../../kernel/wire-leaves.ts'
@@ -117,7 +120,8 @@ function witnessOf(host: UniversalProveHost, exchangeId: string): WitnessedWireE
   const w = host.wire(exchangeId)
   if (!w) return null
   const res = host.response(exchangeId)
-  return {
+  // Host seal (BH6-C23): the kernel re-verifies it, so only this Plane-1 record (never a copy) reaches an oracle.
+  return sealWitnessedWireExchange({
     hostWitness: createHostVerifiedExchangeWitness(exchangeId, 'broker_transcript'),
     seq: w.seq,
     origin: w.origin,
@@ -130,7 +134,7 @@ function witnessOf(host: UniversalProveHost, exchangeId: string): WitnessedWireE
     requestBody: w.requestBody,
     responseHeaders: res.headers,
     responseBody: res.body,
-  }
+  })
 }
 const mustWitness = (host: UniversalProveHost, id: string): WitnessedWireExchange => {
   const w = witnessOf(host, id)
@@ -296,23 +300,46 @@ async function redirectRound(
 
 // --- prove.revocation -------------------------------------------------------------------------------------------
 
+/** The one-shot pre-revocation half (baseline read, optional effect `before`, the revocation itself). */
+interface RevocationEvent {
+  readonly base: string
+  readonly effectBefore: string | null
+  readonly rev: string
+}
+
+/**
+ * A revocation is irreversible, so it is issued ONCE: every round re-replays the stale credential (fresh anonymous
+ * control, effect `after`, and replay) against that single host-witnessed baseline < revocation pair.
+ */
 async function revocationRound(
   host: UniversalProveHost,
   args: Arm,
   nonce: string,
+  event: { current: RevocationEvent | null },
 ): Promise<RoundOutcome> {
   const subject = armArgs(host, args.arm ?? args.persona)
   const read = requestArgs(
     rec(args.read).path ? args.read : { path: args.readRoute ?? args.route },
     'GET',
   )
-  const revocation = requestArgs(args.revocation, 'POST')
-  const base = await host.send({ ...read, ...subject.args, sessionGroupRole: 'probe' }, nonce)
-  const anon = await host.send({ ...read, sessionGroupRole: 'control' }, nonce)
-  const rev = await host.send({ ...revocation, ...subject.args, sessionGroupRole: 'probe' }, nonce)
-  const replay = await host.send({ ...read, ...subject.args, sessionGroupRole: 'probe' }, nonce)
-  const baseline = mustWitness(host, base.exchangeId)
+  // Optional witnessed effect: the same binding reads another authenticated surface before and after the revocation.
+  const effectSpec = args.effect ?? args.effectRoute
+  const effectRead = effectSpec ? requestArgs(effectSpec, 'GET') : null
+  const probe = async (req: Arm): Promise<string> =>
+    (await host.send({ ...req, ...subject.args, sessionGroupRole: 'probe' }, nonce)).exchangeId
+  if (!event.current) {
+    const revocation = requestArgs(args.revocation, 'POST')
+    const base = await probe(read)
+    const effectBefore = effectRead ? await probe(effectRead) : null
+    event.current = { base, effectBefore, rev: await probe(revocation) }
+  }
+  const { base, effectBefore, rev } = event.current
+  const anon = (await host.send({ ...read, sessionGroupRole: 'control' }, nonce)).exchangeId
+  const effectAfter = effectRead ? await probe(effectRead) : null
+  const replay = await probe(read)
+  const baseline = mustWitness(host, base)
   const kind = str(args.revocationKind) || 'logout'
+  const effectIds = effectBefore && effectAfter ? [effectBefore, effectAfter] : []
   const verdict = evaluateUniversalImpact({
     oracle: 'temporal_revocation',
     input: {
@@ -320,13 +347,16 @@ async function revocationRound(
       revocationKind: kind as 'logout',
       revokedCredentialFingerprint: baseline.credentialFingerprint ?? '',
       baselineAuthRead: baseline,
-      revocationEvent: mustWitness(host, rev.exchangeId),
-      postRevokeReplay: mustWitness(host, replay.exchangeId),
-      anonControl: mustWitness(host, anon.exchangeId),
+      revocationEvent: mustWitness(host, rev),
+      postRevokeReplay: mustWitness(host, replay),
+      anonControl: mustWitness(host, anon),
+      revocationEffect: effectIds.length
+        ? { before: mustWitness(host, effectIds[0]!), after: mustWitness(host, effectIds[1]!) }
+        : null,
     },
   })
-  const ids = [base.exchangeId, anon.exchangeId, rev.exchangeId, replay.exchangeId]
-  return { verdict, exchangeIds: ids, target: targetOf(host, base.exchangeId) }
+  const ids = [base, anon, rev, replay, ...effectIds]
+  return { verdict, exchangeIds: ids, target: targetOf(host, base) }
 }
 
 // --- prove.conservation -----------------------------------------------------------------------------------------
@@ -597,7 +627,10 @@ export async function handleUniversalProve(
       throw new Error('prove.headerContract mode must be cors_credentialed_read or open_redirect.')
     return settleRounds(host, r => corsRound(host, args, r, nonce))
   }
-  if (op === 'prove.revocation') return settleRounds(host, () => revocationRound(host, args, nonce))
+  if (op === 'prove.revocation') {
+    const event = { current: null as RevocationEvent | null }
+    return settleRounds(host, () => revocationRound(host, args, nonce, event))
+  }
   if (op === 'prove.conservation')
     return settleRounds(host, () => conservationRound(host, args, nonce))
   throw new Error('Unsupported universal prove operation.')
