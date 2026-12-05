@@ -1,4 +1,4 @@
-// @isolated: process.env writes (worker SDK compiler) and real worker-pool/docker-host isolation fixtures
+// @isolated: real worker-pool/docker-host isolation fixtures
 /**
  * Worker pool isolation, worker SDK / trace compiler, and worker throughput suite.
  *
@@ -460,24 +460,16 @@ describe('worker SDK and trace compiler regressions', () => {
     })
     await new Promise<void>((res, rej) => { server.once('error', rej); server.listen(socketPath, () => res()) })
 
-    const savedEnv = {
-      KOVO_RPC_SOCKET: process.env.KOVO_RPC_SOCKET,
-      KOVO_RPC_TOKEN_FILE: process.env.KOVO_RPC_TOKEN_FILE,
-      KOVO_RPC_CONTEXT_FILE: process.env.KOVO_RPC_CONTEXT_FILE,
-      KOVO_VERIFY_NONCE: process.env.KOVO_VERIFY_NONCE,
-      KOVO_PROOF_RESULT_FILE: process.env.KOVO_PROOF_RESULT_FILE,
-    }
-    process.env.KOVO_RPC_SOCKET = socketPath
-    process.env.KOVO_RPC_TOKEN_FILE = tokenPath
-    process.env.KOVO_RPC_CONTEXT_FILE = contextPath
-    process.env.KOVO_VERIFY_NONCE = 'nonce-r9-1'
-    process.env.KOVO_PROOF_RESULT_FILE = resultPath
+    const env = withEnv({
+      KOVO_RPC_SOCKET: socketPath,
+      KOVO_RPC_TOKEN_FILE: tokenPath,
+      KOVO_RPC_CONTEXT_FILE: contextPath,
+      KOVO_VERIFY_NONCE: 'nonce-r9-1',
+      KOVO_PROOF_RESULT_FILE: resultPath,
+    })
 
     t.after(async () => {
-      for (const [k, v] of Object.entries(savedEnv)) {
-        if (v === undefined) delete process.env[k]
-        else process.env[k] = v
-      }
+      env[Symbol.dispose]()
       await new Promise<void>(r => { server.closeAllConnections(); server.close(() => r()) })
       rmSync(dir, { recursive: true, force: true })
     })

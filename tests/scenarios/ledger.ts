@@ -41,6 +41,7 @@ import {
   MONOREPO, MONOREPO_OUTSIDE, ORM_PY_CLEAN, ORM_PY_VULNERABLE, ORM_RB_CLEAN, ORM_RB_VULNERABLE, ORM_TS_CLEAN, ORM_TS_VULNERABLE,
   SCA_SUBPATH_CATALOG, SCA_SUBPATH_CVE, SCA_UNUSED_SUBPATH, SCA_USED_SUBPATH, withTempRepo, type FileMap,
 } from './fixtures/repos.ts'
+import { withEnv } from '../helpers/with-env.ts'
 
 export type ScenarioId = 'graphql-multiplexed' | 'monorepo-closure' | 'orm-obligations' | 'sca-subpath' | 'trpc-next-action'
 export type FixtureId =
@@ -206,8 +207,7 @@ function signalsFromToolOutput(prefix: string, label: string, out: Readonly<Reco
 async function runEngineScenario(prefix: string, mode: FixtureMode, script: readonly ScriptStep[]): Promise<Set<string>> {
   const app = await startMultiplexedSaasApp(mode)
   const signals = new Set<string>()
-  const prevLab = process.env.KOVO_ALLOW_LOCAL_LAB
-  process.env.KOVO_ALLOW_LOCAL_LAB = '1'
+  const env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
   try {
     const origin = app.origin
     let scriptedAsset: string | null = null
@@ -249,8 +249,7 @@ async function runEngineScenario(prefix: string, mode: FixtureMode, script: read
     })
     if (step < script.length) signals.add(`${prefix}:script-incomplete`)
   } finally {
-    if (prevLab === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-    else process.env.KOVO_ALLOW_LOCAL_LAB = prevLab
+    env[Symbol.dispose]()
     await app.close()
   }
   return signals

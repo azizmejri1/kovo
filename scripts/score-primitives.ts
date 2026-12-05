@@ -45,6 +45,8 @@ export interface ScorecardReadMeta {
   llm?: ScorecardLlmMode
   durationMs?: number
   costUsd?: number | null
+  /** Fallback wasted provider spend (`getRunTokenTelemetrySummary().retryStallWasteUsd`) when absent from the JSON. */
+  wastedUsd?: number | null
   /** Human-readable failure reason from child logs. */
   error?: string
 }
@@ -78,6 +80,11 @@ export interface NormalizedScorecardCell {
   strictPrecision: number | null
   /** Observed spend in USD: `0` for `--no-llm` when absent; `null` when agentic cost telemetry is missing. */
   costUsd: number | null
+  /**
+   * Record-only wasted provider spend (stalls, retries, aborts, truncated calls) from run token
+   * telemetry (`retryStallWasteUsd`): `0` for `--no-llm` when absent; `null` when agentic telemetry is missing.
+   */
+  wastedUsd: number | null
   durationMs: number
   benchmarkVersion: string | null
   effectiveConfigHash: string | null
@@ -105,6 +112,8 @@ export interface BuildLedgerRowInput {
   reportable?: boolean
   validUnplantedCount?: number
   costUsd?: number | null
+  /** Explicit wasted spend override; `null` forces honest-missing, `undefined` defers to the cell. */
+  wastedUsd?: number | null
   durationMs?: number
   siteOutcomes?: Record<string, string>
   notes?: string[]
@@ -147,6 +156,26 @@ function resolveHonestCostUsd(llm: ScorecardLlmMode, ...candidates: readonly unk
     if (n !== null) return Math.max(0, n)
   }
   return llm === 'deterministic-no-llm' ? 0 : null
+}
+
+/**
+ * Resolve record-only wasted spend with the same honesty rules as `resolveHonestCostUsd`, reading
+ * the scorecard's `wastedUsd`, the run token telemetry summary's `retryStallWasteUsd` (flat or nested
+ * under `tokenTelemetry`), then the read-meta fallback.
+ */
+function resolveHonestWastedUsd(
+  llm: ScorecardLlmMode,
+  raw: Record<string, unknown> | null,
+  meta: ScorecardReadMeta,
+): number | null {
+  const telemetry = raw && isRecord(raw.tokenTelemetry) ? raw.tokenTelemetry : null
+  return resolveHonestCostUsd(
+    llm,
+    raw?.wastedUsd,
+    raw?.retryStallWasteUsd,
+    telemetry?.retryStallWasteUsd,
+    meta.wastedUsd,
+  )
 }
 
 function nonNegativeIntOrNull(value: unknown): number | null {
@@ -267,6 +296,7 @@ export class ScorecardReader {
         rawPrecision: null,
         strictPrecision: null,
         costUsd: resolveHonestCostUsd(llm, meta.costUsd),
+        wastedUsd: resolveHonestWastedUsd(llm, null, meta),
         durationMs: Math.max(0, finiteNumberOrNull(meta.durationMs) ?? 0),
         benchmarkVersion: null,
         effectiveConfigHash: null,
@@ -345,6 +375,7 @@ export class ScorecardReader {
     )
 
     const costUsd = resolveHonestCostUsd(llm, raw.totalCostUsd, raw.costUsd, meta.costUsd)
+    const wastedUsd = resolveHonestWastedUsd(llm, raw, meta)
     const durationMs = Math.max(
       0,
       finiteNumberOrNull(raw.durationMs ?? raw.wallMs) ?? meta.durationMs ?? 0,
@@ -385,6 +416,7 @@ export class ScorecardReader {
         rawPrecision: null,
         strictPrecision: null,
         costUsd,
+        wastedUsd,
         durationMs,
         benchmarkVersion,
         effectiveConfigHash,
@@ -442,6 +474,7 @@ export class ScorecardReader {
       rawPrecision,
       strictPrecision,
       costUsd,
+      wastedUsd,
       durationMs,
       benchmarkVersion,
       effectiveConfigHash,
@@ -502,6 +535,10 @@ export function buildLedgerRow(input: BuildLedgerRowInput): LedgerRow {
     input.costUsd === null
       ? null
       : resolveHonestCostUsd(resolvedLlm, input.costUsd, cell.costUsd)
+  const resolvedWastedUsd: number | null =
+    input.wastedUsd === null
+      ? null
+      : resolveHonestCostUsd(resolvedLlm, input.wastedUsd, cell.wastedUsd)
 
   const row: LedgerRow = {
     schemaVersion: LEDGER_SCHEMA_VERSION,
@@ -533,6 +570,7 @@ export function buildLedgerRow(input: BuildLedgerRowInput): LedgerRow {
     unmatchedFalsePositives: cell.unmatchedFalsePositives,
     ...(input.validUnplantedCount !== undefined ? { validUnplantedCount: input.validUnplantedCount } : {}),
     costUsd: resolvedCostUsd,
+    wastedUsd: resolvedWastedUsd,
     ...(input.durationMs !== undefined || cell.durationMs > 0
       ? { durationMs: input.durationMs ?? cell.durationMs }
       : {}),

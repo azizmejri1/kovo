@@ -16,8 +16,8 @@
  * throws if it is called for one (`assertRecipeWiredKind`).
  *
  * Module layout: this file is the public facade and owns the recipe dispatch, Tier-1 gate, retest,
- * and the rce/cache/auth typed runners; cohesive helpers live in `floor-recipe-engine-*.ts` siblings
- * (`-tier1`, `-results`, `-runner-support`, `-replay-steps`), which never import this facade.
+ * and the rce runner; the cache/auth runners take their path-pinned helpers by injection from here.
+ * Siblings: `-tier1`, `-results`, `-runner-support`, `-replay-steps`, `-cache`, `-auth`, `-auth-runner`.
  */
 import { createHash, randomUUID } from 'node:crypto'
 import { diffResponse } from '../../../../worker/analyzers.ts'
@@ -25,7 +25,6 @@ import type { StateChangeApprovalContext } from '../../boundary/transport/approv
 import { rolePrivilegeRank } from '../../floor-heuristics.ts'
 import { CUT3_FLOOR_RECIPE_IDS, RETIRED_FLOOR_RECIPE_ID_SET, brokerFloorRecipeDeps, cut3FloorRecipe, floorRecipe, runCut3Recipe, runFloorRecipe } from './floor-recipes.ts'
 import type { Cut3FloorRecipeArgsMap, Cut3FloorRecipeId, FloorRecipeArgsMap, FloorRecipeDeps, FloorRecipeExecution } from './floor-recipes.ts'
-import { assessBoundary, assessMfaBypass, classifyBoundaryClaim } from '../../oracle-invariants.ts'
 import type { RoleName } from '../../oracle-invariants.ts'
 import { classifyRetestHealth } from '../../retest-health.ts'
 import type { RetestHealthAssessment } from '../../retest-health.ts'
@@ -33,26 +32,28 @@ import { HostFactLog } from '../../host-fact-log.ts'
 import { proofReceiptMode } from '../../proof-receipt.ts'
 import type { ProofReceipt, ReceiptTranscript, ReceiptTranscriptEntry, ReceiptVerification } from '../../proof-receipt.ts'
 import { defaultTerminalOracleRegistry } from '../../terminal-oracle-registry.ts'
-import { evaluateUniversalPrimitive } from '../../v8-oracle-families.ts'
-import type { HostSignedRecord, UniversalPrimitiveDecision } from '../../v8-oracle-families.ts'
+import type { UniversalPrimitiveDecision } from '../../v8-oracle-families.ts'
 import type { ReplayVerificationResult, RetestReplayResult, RetestVerdict } from '../replay/replay-verifier.ts'
 import { CWE_NUMBER_RE, impactStepsFromStepsOut, receiptVulnClassFor, typedRunnerDecision, vulnClassForImpactClass } from '../../kernel/floor/engine-verdicts.ts'
 import type { BuiltReplayReceipt } from '../../kernel/floor/engine-verdicts.ts'
-import { cacheBusterValueRegex, containsDestructivePayload, extractCacheBusterParam } from '../../../replay-spec.ts'
+import { containsDestructivePayload } from '../../../replay-spec.ts'
 import type { AuthMutation, DeclarativeReplaySpec, FloorRecipeEnvelope, ReplayStep } from '../../../replay-spec.ts'
-import type { BrokerExchangeResult, BrokerHttpRequest, RequestBroker, Grant } from '../../boundary/transport/broker.ts'
+import type { BrokerExchangeResult, RequestBroker, Grant } from '../../boundary/transport/broker.ts'
 import type { CanaryBroker } from '../../boundary/transport/canary-broker.ts'
 import { redactJsonValue } from '../../redact.ts'
 import type { Store } from '../../store.ts'
-import { normalizeStructuralTokens, openCanarySession, structuralDiffNormalized } from '../script/verify-support.ts'
+import { openCanarySession } from '../script/verify-support.ts'
 import type { EphemeralCanarySession } from '../script/verify-support.ts'
-import { cacheDifferentialDecision, digestText, exchangeRecord, rceWitnessDecision, tier1Decision, tier1HostSigner, tier1PrimitiveForRecipe } from './floor-recipe-engine-tier1.ts'
+import { rceWitnessDecision, tier1Decision, tier1PrimitiveForRecipe } from './floor-recipe-engine-tier1.ts'
 import type { PersistedFloorRecipeArgs, PersistedFloorRecipeId } from './floor-recipe-engine-tier1.ts'
 import { recipeRetestResult } from './floor-recipe-engine-results.ts'
 import type { FloorRecipePlan } from './floor-recipe-engine-results.ts'
-import { evaluateRunnerOobReceipt, makeRunnerRecorder, runnerAlphaToken, runnerBase64urlJson, runnerFiveDigitPrime, runnerHandleError, runnerResult, runnerSecrets } from './floor-recipe-engine-runner-support.ts'
+import { evaluateRunnerOobReceipt, makeRunnerRecorder, runnerAlphaToken, runnerFiveDigitPrime, runnerHandleError, runnerResult, runnerSecrets, summarizeExchange } from './floor-recipe-engine-runner-support.ts'
 import type { LegacySpecRunnerContext } from './floor-recipe-engine-runner-support.ts'
-import { defaultRequireControlNonError, inconclusiveResult, interpolateValue, isUnexpectedErrorStatus, retiredFloorRecipeResult, stepToBrokerRequest } from './floor-recipe-engine-replay-steps.ts'
+import { runCacheDifferentialRecipeWith } from './floor-recipe-engine-cache.ts'
+import { authProtocolTier1DecisionWith } from './floor-recipe-engine-auth.ts'
+import { runAuthProtocolProofRecipeWith } from './floor-recipe-engine-auth-runner.ts'
+import { inconclusiveResult, isUnexpectedErrorStatus, retiredFloorRecipeResult, stepToBrokerRequest } from './floor-recipe-engine-replay-steps.ts'
 
 // Stable engine surface re-exported from the confirmation kernel (definitions live in `kernel/floor/*`).
 export { CWE_TO_RECEIPT_CLASS, RECEIPT_EXEMPT_HOST_SPEC_KINDS, impactStepsFromStepsOut, isReceiptExemptHostSpec, receiptVulnClassFor } from '../../kernel/floor/engine-verdicts.ts'
@@ -67,7 +68,7 @@ export { cacheDifferentialDecision, mutationBindingError, rceWitnessDecision, ti
 export type { PersistedFloorRecipeArgs, PersistedFloorRecipeId } from './floor-recipe-engine-tier1.ts'
 export { SEVERITY_BY_CLASS, browserSessionSeam, recipeRetestResult } from './floor-recipe-engine-results.ts'
 export type { FloorRecipePlan } from './floor-recipe-engine-results.ts'
-export { runStaticAstProofRecipe } from './floor-recipe-engine-runner-support.ts'
+export { runStaticAstProofRecipe, summarizeExchange } from './floor-recipe-engine-runner-support.ts'
 export type { LegacySpecRunnerContext } from './floor-recipe-engine-runner-support.ts'
 export {
   RETIRED_LEGACY_SPEC_KINDS, RETIRED_LEGACY_SPEC_REASON, defaultRequireControlNonError, inconclusiveResult,
@@ -472,182 +473,13 @@ export async function runCacheDifferentialRecipe(
   spec: Extract<DeclarativeReplaySpec, { kind: 'cache_differential' }>,
   ctx: LegacySpecRunnerContext,
 ): Promise<ReplayVerificationResult> {
-  const { exchanges, exchangeIds, recordExchange } = makeRunnerRecorder(ctx, 'cache')
-  const basePayload: Record<string, unknown> = { kind: spec.kind, origin: spec.origin, replayedAt: new Date().toISOString() }
-
-  try {
-    const controlGcb = randomUUID(), probeGcb = randomUUID(), repeatGcb = randomUUID()
-    const resolveCachePath = (raw: string, token: string): string =>
-      raw.replaceAll('{{control_gcb}}', controlGcb).replaceAll('{{probe_gcb}}', probeGcb).replaceAll('{{repeat_gcb}}', repeatGcb).replaceAll('{{cache_buster}}', token)
-
-    const controlPath = resolveCachePath(spec.controlPath, controlGcb), probePath = resolveCachePath(spec.probePath, probeGcb)
-    const verifyPath = spec.verifyPath ? resolveCachePath(spec.verifyPath, probeGcb) : probePath
-    const repeatPath = spec.repeatPath ? resolveCachePath(spec.repeatPath, repeatGcb) : null
-
-    const actualCtrlGcb = extractCacheBusterParam(controlPath), actualProbeGcb = extractCacheBusterParam(probePath)
-    if (!actualCtrlGcb || !cacheBusterValueRegex.test(actualCtrlGcb) || !actualProbeGcb || !cacheBusterValueRegex.test(actualProbeGcb)) {
-      return inconclusiveResult('cache_differential requires valid ?_gcb=<16-36 hex/uuid> tokens.', exchanges, exchangeIds, { kind: spec.kind })
-    }
-    if (actualCtrlGcb.toLowerCase() === actualProbeGcb.toLowerCase()) {
-      return inconclusiveResult('cache_differential cannot reuse _gcb between control and probe.', exchanges, exchangeIds, { kind: spec.kind })
-    }
-    if (spec.proofMode === 'body_repeat' && !repeatPath) {
-      return inconclusiveResult('cache_differential body_repeat proof requires a repeatPath.', exchanges, exchangeIds, { kind: spec.kind })
-    }
-
-    const executeCacheReq = (pathAndQuery: string, extra: Partial<BrokerHttpRequest>) =>
-      ctx.broker.executeHttp({ origin: spec.targetOrigin, method: spec.method, pathAndQuery, followRedirects: false, runId: ctx.runId, assignmentId: ctx.assignmentId, ...extra }, ctx.grant, ctx.signal)
-
-    const controlEx = await executeCacheReq(controlPath, { ...(spec.controlPersona ? { persona: spec.controlPersona } : {}), probeClass: 'cache_differential' })
-    const controlId = recordExchange(controlEx)
-    const probeEx = await executeCacheReq(probePath, { headers: spec.poisonHeaders, persona: spec.poisonPersona, probeClass: 'cache_poison_deception' })
-    const probeId = recordExchange(probeEx)
-    const verifyEx = await executeCacheReq(verifyPath, { ...(spec.verifyPersona ? { persona: spec.verifyPersona } : {}), probeClass: 'cache_differential', cacheVerify: true })
-    const verifyId = recordExchange(verifyEx)
-
-    let repeatEx: BrokerExchangeResult | null = null
-    if (spec.proofMode === 'body_repeat' && repeatPath) {
-      await runnerSleepAbortable(150, ctx.signal)
-      repeatEx = await executeCacheReq(repeatPath, { ...(spec.verifyPersona ? { persona: spec.verifyPersona } : {}), probeClass: 'cache_differential', cacheVerify: true })
-      recordExchange(repeatEx)
-    }
-
-    const guardControlErrors = spec.requireControlNonError ?? defaultRequireControlNonError(spec)
-    let forcedInconclusiveReason: string | null = null
-    if (guardControlErrors) {
-      if (isUnexpectedErrorStatus(controlEx.status, spec.expectedStatus)) forcedInconclusiveReason = `Unexpected HTTP ${controlEx.status} on cache_differential control step (requireControlNonError).`
-      else if (isUnexpectedErrorStatus(verifyEx.status, spec.expectedStatus)) forcedInconclusiveReason = `Unexpected HTTP ${verifyEx.status} on cache_differential verify step (requireControlNonError).`
-    }
-
-    const ageRaw = verifyEx.respHeaders.age, age = ageRaw !== undefined ? Number(ageRaw) : NaN
-    const cacheHeaderSignal = [verifyEx.respHeaders['x-cache'], verifyEx.respHeaders['cf-cache-status'], verifyEx.respHeaders['x-cache-status'], verifyEx.respHeaders['x-proxy-cache'], verifyEx.respHeaders['cache-status']].some(v => typeof v === 'string' && /\bhit\b/i.test(v))
-    const normControlBody = normalizeStructuralTokens(controlEx.body), normProbeBody = normalizeStructuralTokens(probeEx.body), normVerifyBody = normalizeStructuralTokens(verifyEx.body)
-    const simControlVsVerify = structuralDiffNormalized(normControlBody, normVerifyBody).similarity
-    const simProbeVsVerify = structuralDiffNormalized(normProbeBody, normVerifyBody).similarity
-
-    let cacheHitObserved: boolean, poisonPersistedToVictim: boolean
-    let markerInControl = false, markerInProbe = false, markerInVerify = false, markerInRepeat = false, repeatBodyMatches = false, timingSignal = false
-    let victimDigest: string, controlDigest: string, verifyDigest: string, controlContainsVictimData: boolean
-    if (spec.proofMode === 'body_repeat') {
-      const marker = spec.marker
-      markerInControl = Boolean(marker && controlEx.body.includes(marker))
-      markerInProbe = Boolean(marker && probeEx.body.includes(marker))
-      markerInVerify = Boolean(marker && verifyEx.body.includes(marker))
-      markerInRepeat = Boolean(marker && repeatEx?.body.includes(marker))
-      const actorDifferential = Boolean(spec.poisonPersona) && (spec.verifyPersona ?? null) !== spec.poisonPersona
-      const bodyPersisted = verifyEx.body === probeEx.body && verifyEx.body !== controlEx.body
-      repeatBodyMatches = Boolean(repeatEx && repeatEx.body === verifyEx.body && repeatEx.body !== controlEx.body)
-      const markerPersisted = Boolean(marker) && markerInProbe && markerInVerify && !markerInControl
-      cacheHitObserved = Boolean(marker) ? markerPersisted : bodyPersisted
-      poisonPersistedToVictim = actorDifferential && cacheHitObserved && repeatBodyMatches && (!marker || markerInRepeat)
-      timingSignal = Boolean(repeatEx) && repeatBodyMatches
-      victimDigest = marker ? digestText(`marker:${marker}`) : digestText(probeEx.body)
-      controlDigest = marker && markerInControl ? victimDigest : digestText(controlEx.body)
-      verifyDigest = (marker ? markerInVerify && repeatBodyMatches : verifyEx.body === probeEx.body) ? victimDigest : digestText(verifyEx.body)
-      controlContainsVictimData = marker ? markerInControl : controlEx.body === probeEx.body
-    } else {
-      cacheHitObserved = (Number.isFinite(age) && age > 0) || cacheHeaderSignal
-      const poisonValues = Object.values(spec.poisonHeaders ?? {}).map(v => String(v ?? '').trim()).filter(v => v.length >= 4)
-      const poisonReflected = poisonValues.length === 0 || poisonValues.some(v =>
-        (probeEx.body.includes(v) || String(probeEx.respHeaders.location ?? '').includes(v)) &&
-        (verifyEx.body.includes(v) || String(verifyEx.respHeaders.location ?? '').includes(v)) &&
-        !controlEx.body.includes(v) && !String(controlEx.respHeaders.location ?? '').includes(v))
-      poisonPersistedToVictim = (simControlVsVerify < 0.95 || verifyEx.status !== controlEx.status) && simProbeVsVerify >= 0.85 && verifyEx.status === probeEx.status && poisonReflected
-      controlDigest = digestText(`${controlEx.status}|${normControlBody}`)
-      victimDigest = digestText(`${probeEx.status}|${normProbeBody}`)
-      verifyDigest = digestText(`${verifyEx.status}|${normVerifyBody}`)
-      controlContainsVictimData = controlDigest === victimDigest
-    }
-
-    const primitive = cacheDifferentialDecision({
-      controlEx, probeEx, verifyEx, controlId, probeId, verifyId, victimDigest, controlDigest, verifyDigest, controlContainsVictimData,
-      ...((spec.proofMode === 'body_repeat' || (Boolean(spec.poisonPersona) && Object.keys(spec.poisonHeaders ?? {}).length === 0)) ? { requireDistinctPrincipals: true } : {}),
-    })
-    const deterministicProofPassed = cacheHitObserved && poisonPersistedToVictim && primitive.satisfied
-    const proofFailureReason = deterministicProofPassed ? ''
-      : !primitive.satisfied ? `tier1_primitive_rejected: ${primitive.primitive} ${primitive.reason}`
-        : spec.proofMode === 'body_repeat'
-          ? (!cacheHitObserved ? 'Header-free cache proof: the clean verify did not receive the warm marker/body.' : 'Header-free cache proof: repeat fetch did not reproduce the poisoned body, or the control did not differ.')
-          : !cacheHitObserved ? 'Verify request did not observe a cache hit (missing HIT header or Age > 0).' : 'Clean unauthenticated verify response matched clean control rather than poisoned probe.'
-
-    let spaCatchall: Record<string, unknown> | undefined
-    if (spec.spaCatchallControl) {
-      const catchall = await runRunnerSpaCatchall({ origin: spec.targetOrigin, ctx, recordExchange, targets: [{ id: 'verify', exchange: verifyEx }] })
-      spaCatchall = catchall.summary
-      if (catchall.allProbesMatchedCatchall) forcedInconclusiveReason = 'cache_differential verify response is structurally indistinguishable from an HTTP 200 SPA catch-all route.'
-    }
-
-    const controlSummary = { id: 'control', role: 'control', ...summarizeExchange(controlEx) }
-    const probeSummary = { id: 'probe', role: 'probe', ...summarizeExchange(probeEx) }
-    const verifySummary = { id: 'verify', role: 'probe', ...summarizeExchange(verifyEx) }
-    const repeatSummary = repeatEx ? { id: 'repeat', role: 'probe', ...summarizeExchange(repeatEx) } : undefined
-
-    const evidencePayload = redactJsonValue({
-      ...basePayload, targetOrigin: spec.targetOrigin, mode: spec.mode,
-      control: controlSummary, probe: probeSummary, verify: verifySummary, ...(repeatSummary ? { repeat: repeatSummary } : {}),
-      steps: { control: controlSummary, probe: probeSummary, verify: verifySummary, ...(repeatSummary ? { repeat: repeatSummary } : {}) },
-      ...(spaCatchall ? { spaCatchall } : {}),
-      cacheProof: {
-        mode: spec.mode, proofMode: spec.proofMode, controlGcb: actualCtrlGcb, probeGcb: actualProbeGcb,
-        cacheHitObserved, poisonPersistedToVictim, simControlVsVerify, simProbeVsVerify, age: Number.isFinite(age) ? age : null,
-        markerPresent: Boolean(spec.marker), markerInControl, markerInProbe, markerInVerify, markerInRepeat, repeatBodyMatches, timingSignal,
-        tier1Primitive: { primitive: primitive.primitive, subRule: primitive.subRule, satisfied: primitive.satisfied, reason: primitive.reason },
-      },
-    }, runnerSecrets(ctx.grant, ctx.broker))
-    const evidenceSha256 = createHash('sha256').update(JSON.stringify(evidencePayload)).digest('hex')
-
-    const expected = 'Unkeyed input or victim response is not cached and served across clients.'
-    if (forcedInconclusiveReason) {
-      return runnerResult('inconclusive', { confirmed: false, controlPassed: false, observed: verifyEx.bodyPreview.slice(0, 400), expected: 'Clean uncached or isolated response.', reason: forcedInconclusiveReason }, exchanges, exchangeIds, evidencePayload, evidenceSha256)
-    }
-    const controlPassed = controlEx.status >= 200 && controlEx.status < 500
-    const decision = typedRunnerDecision({
-      proofPassed: deterministicProofPassed, controlPassed, expected,
-      confirmedObserved: `Cache ${spec.mode} persisted poisoned response to clean verify (simControl=${simControlVsVerify.toFixed(2)}, simProbe=${simProbeVsVerify.toFixed(2)}).`,
-      rejectedObserved: verifyEx.bodyPreview.slice(0, 400) || `verifyStatus=${verifyEx.status}`,
-      rejectedReason: proofFailureReason || `Control step returned HTTP ${controlEx.status}.`,
-      primitive, forcedInconclusiveReason,
-    })
-    return runnerResult(decision.verdict, decision.outcome, exchanges, exchangeIds, evidencePayload, evidenceSha256)
-  } catch (err) {
-    return runnerHandleError(err, ctx, exchanges, exchangeIds, basePayload)
-  }
+  return runCacheDifferentialRecipeWith(spec, ctx, { sleep: runnerSleepAbortable, spaCatchall: runRunnerSpaCatchall })
 }
 
-const AUTH_WIRE_HEADER_RE = /^(?:authorization|proxy-authorization|cookie|x-api-key|x-auth-token|x-access-token|x-csrf-token|x-(?:hub-|webhook-)?signature(?:-256)?)$/i
 const PRIV_BOOL_KEYS = ['isAdmin', 'is_admin', 'admin', 'bypassed', 'elevated', 'superuser', 'isSuperuser', 'is_superuser', 'staff', 'is_staff'] as const
 const ROLE_STR_KEYS = ['role', 'privilege', 'accountRole', 'userRole'] as const
 const IDENTITY_CLAIM_KEYS = ['sub', 'userId', 'user_id', 'tenant', 'tenantId', 'tenant_id', 'orgId', 'org_id'] as const
 const ELEVATED_SCOPE_RE = /^(?:admin|owner|superadmin|root|\*|write:admin|manage(?::.*)?)$/i
-
-const JWT_LITERAL_RE = /eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g
-function hasBodyMintedTokenDiff(cBody: string | undefined, pBody: string | undefined, minted: readonly string[] | undefined): boolean {
-  if (!cBody || !pBody || !minted?.length) return false
-  if (!minted.some(t => t.length >= 12 && pBody.includes(t) && !cBody.includes(t))) return false
-  const strip = (s: string) => minted.reduce((acc, t) => (t.length >= 12 ? acc.replaceAll(t, '<TOKEN>') : acc), s).replace(JWT_LITERAL_RE, '<TOKEN>')
-  return strip(cBody) === strip(pBody)
-}
-
-function authWireFingerprint(ex: BrokerExchangeResult, authMutation?: AuthMutation, bodyTokenDigest?: string): string {
-  const hdrs = Object.entries(ex.reqHeaders ?? {}).filter(([k]) => AUTH_WIRE_HEADER_RE.test(k)).sort(([a], [b]) => (a.toLowerCase() < b.toLowerCase() ? -1 : 1)).map(([k, v]) => `${k.toLowerCase()}=${v}`)
-  const prov = ex.wireCredentialProvenance
-  return digestText([...hdrs, `mut=${prov?.authMutated === true ? (authMutation?.kind ?? 'mutated') : 'none'}`, `caller=${(prov?.callerAuthHeaderNames ?? []).join(',')}`, `vault=${(prov?.vaultHeaderNames ?? []).join(',')}`, `jar=${(prov?.jarCookieNames ?? []).join(',')}`, ...(bodyTokenDigest ? [`bodyTok=${bodyTokenDigest}`] : [])].join('|'))
-}
-
-const authRequestText = (ex: BrokerExchangeResult, extra?: string): string => [ex.pathAndQuery, ...Object.entries(ex.reqHeaders ?? {}).map(([k, v]) => `${k}:${v}`), extra ?? ''].join('\n').toLowerCase()
-const TOKEN_MINT_KEY_RE = /^(?:access_?token|id_?token|session_?token|jwt|bearer_?token|auth_?token)$/i
-const TOKEN_MINT_DISQ_RE = /^(?:job_?id|export_?id|task_?id|upload_?id|delivery_?id|webhook_?id|signed_?url|presigned_?url|download_?url|url|href|link|location|error|err|errorCode|error_description)$/i
-function isTokenMintGrant(json: unknown, status: number, method: string, secretMatches?: readonly unknown[], minted?: readonly string[], reqBody?: string): boolean {
-  if (status !== 200 || !/^(?:POST|PUT)$/i.test(method) || !json || typeof json !== 'object' || Array.isArray(json)) return false
-  const entries = Object.entries(json as Record<string, unknown>)
-  if (entries.some(([k, v]) => TOKEN_MINT_DISQ_RE.test(k) || ((k === 'ok' || k === 'success' || k === 'valid' || k === 'authenticated' || k === 'active' || k === 'verified') && v === false))) return false
-  return entries.some(([k, v]) => {
-    if (!TOKEN_MINT_KEY_RE.test(k) || typeof v !== 'string') return false
-    const tv = v.trim()
-    if (minted?.includes(tv) || (reqBody && tv.length >= 8 && reqBody.includes(tv))) return false
-    return tv.length >= 12 || (/^\[redacted(?::[^\]]+)?\]$/i.test(tv) && (secretMatches?.length ?? 0) > 0)
-  })
-}
 
 function hasAuthPrivilegeEscalation(cJson: unknown, pJson: unknown): boolean {
   if (!cJson || typeof cJson !== 'object' || Array.isArray(cJson) || !pJson || typeof pJson !== 'object' || Array.isArray(pJson)) return false
@@ -665,43 +497,7 @@ export function authProtocolTier1Decision(input: {
   probe?: { exchange: BrokerExchangeResult; exchangeId: string; authMutation?: AuthMutation; requestText?: string; requestBody?: string }
   origin?: string; hasTokenMints?: boolean; mintedTokenValues?: readonly string[]; oob?: { triggered: boolean; controlTriggered: boolean; token: string }
 }): UniversalPrimitiveDecision {
-  const signer = tier1HostSigner(), verifySignature = signer.verify
-  if (!input.control || !input.probe) return { primitive: 'access_differential', required: true, satisfied: false, reason: 'missing_control_or_probe_exchange' }
-  const cEx = input.control.exchange, pEx = input.probe.exchange
-  const cRec = exchangeRecord(signer, input.control.exchangeId, 1, cEx), pRec = exchangeRecord(signer, input.probe.exchangeId, 2, pEx)
-  if (input.oob) {
-    const witness = input.oob.triggered ? signer.sign({ id: `${input.probe.exchangeId}:oob`, timestampMs: 3, status: 200, surface: 'webhook' }) : undefined
-    return evaluateUniversalPrimitive('oob_and_execution_witness', { kind: 'oob_callback', trigger: pRec, witness: witness as HostSignedRecord, hostCanary: input.oob.token, observedCanary: input.oob.triggered ? input.oob.token : null, control: cRec, controlObservedCanary: input.oob.controlTriggered ? input.oob.token : null, verifySignature })
-  }
-  const bodyTokenForged = hasBodyMintedTokenDiff(input.control.requestBody, input.probe.requestBody, input.mintedTokenValues)
-  const hasMutation = Boolean(input.probe.authMutation?.kind || input.hasTokenMints)
-  const cWire = authWireFingerprint(cEx, undefined, bodyTokenForged ? digestText(input.control.requestBody!) : undefined)
-  const pWire = authWireFingerprint(pEx, input.probe.authMutation, bodyTokenForged ? digestText(input.probe.requestBody!) : undefined)
-  if (cEx.status === 401 || cEx.status === 403) {
-    if (!hasMutation) return evaluateUniversalPrimitive('access_differential', { control: cRec, variant: pRec, bindRoute: true, requireChronology: true, verifySignature })
-    const res = evaluateUniversalPrimitive('wire_framing_and_cache_differential', { property: 'signature_validity', control: cRec, variant: pRec, controlWireValue: cWire, variantWireValue: pWire, bindActor: true, verifySignature })
-    return !res.satisfied && res.reason === 'terminal_impact_unproven_intermediate_stub' && (bodyTokenForged || pEx.wireCredentialProvenance?.authMutated === true) && isTokenMintGrant(pRec.json, pEx.status, pEx.method, pEx.secretMatches, input.mintedTokenValues, input.probe.requestBody)
-      ? { ...res, satisfied: true, reason: 'wire_differential_token_mint_confirmed', evidence: { controlId: cRec.id, variantId: pRec.id } }
-      : res
-  }
-  if (pEx.status >= 300 && pEx.status < 400) {
-    const loc = Object.entries(pEx.respHeaders ?? {}).find(([k]) => k.toLowerCase() === 'location')?.[1]?.trim() ?? ''
-    let locHost = '', targetHost = ''
-    try { if (/^https?:\/\//i.test(loc) || loc.startsWith('//')) locHost = new URL(loc.startsWith('//') ? `https:${loc}` : loc).hostname.toLowerCase() } catch { /* ignore */ }
-    try { if (input.origin || pEx.origin) targetHost = new URL(input.origin ?? pEx.origin).hostname.toLowerCase() } catch { /* ignore */ }
-    if (locHost.length >= 8 && locHost !== targetHost && authRequestText(pEx, input.probe.requestText).includes(locHost) && !authRequestText(cEx, input.control.requestText).includes(locHost)) {
-      return evaluateUniversalPrimitive('oob_and_execution_witness', { kind: 'redirect_canary', trigger: pRec, witness: pRec, hostCanary: locHost, observedCanary: null, control: cRec, verifySignature })
-    }
-  }
-  if (cEx.status >= 200 && cEx.status < 300 && pEx.status >= 200 && pEx.status < 300 && hasMutation) {
-    if (!signer.verify(cRec) || !signer.verify(pRec)) return { primitive: 'wire_framing_and_cache_differential', required: true, satisfied: false, reason: 'invalid_host_signature' }
-    if (cRec.route !== pRec.route) return { primitive: 'wire_framing_and_cache_differential', required: true, satisfied: false, reason: 'control_and_variant_route_mismatch' }
-    if (!cRec.actorId || cRec.actorId !== pRec.actorId) return { primitive: 'wire_framing_and_cache_differential', required: true, satisfied: false, reason: 'control_and_variant_actor_mismatch' }
-    if (cWire === pWire) return { primitive: 'wire_framing_and_cache_differential', required: true, satisfied: false, reason: 'no_wire_differential_between_control_and_variant' }
-    if (!hasAuthPrivilegeEscalation(cRec.json, pRec.json)) return { primitive: 'wire_framing_and_cache_differential', required: true, satisfied: false, reason: 'no_privilege_escalation_in_200_response' }
-    return { primitive: 'wire_framing_and_cache_differential', subRule: 'signature_validity', required: true, satisfied: true, reason: 'wire_differential_privilege_escalation_confirmed', evidence: { controlId: cRec.id, variantId: pRec.id } }
-  }
-  return { primitive: hasMutation ? 'wire_framing_and_cache_differential' : 'access_differential', required: true, satisfied: false, reason: pEx.status >= 200 && pEx.status < 300 ? 'control_not_denied' : 'variant_rejected' }
+  return authProtocolTier1DecisionWith(input, hasAuthPrivilegeEscalation)
 }
 
 /**
@@ -711,164 +507,9 @@ export async function runAuthProtocolProofRecipe(
   spec: Extract<DeclarativeReplaySpec, { kind: 'auth_protocol_proof' }>,
   ctx: LegacySpecRunnerContext,
 ): Promise<ReplayVerificationResult> {
-  const { exchanges, exchangeIds, recordExchange } = makeRunnerRecorder(ctx, 'auth')
-  const basePayload: Record<string, unknown> = { kind: spec.kind, origin: spec.origin, replayedAt: new Date().toISOString() }
-  const vars: Record<string, string> = {}, stepsOut: Record<string, unknown> = {}
-  const probeStepExchanges: Array<{ id: string; exchange: BrokerExchangeResult; exchangeId: string; request: BrokerHttpRequest; authMutation?: AuthMutation }> = []
-  const replayJarPrefix = randomUUID().slice(0, 8)
-  let firstControlStep: Record<string, unknown> | undefined, firstProbeStep: Record<string, unknown> | undefined
-  let firstControlExchange: { exchange: BrokerExchangeResult; exchangeId: string; requestText?: string; requestBody?: string } | undefined
-
-  const mintedTokens: Array<{ name: string; alg: string }> = []
-  if (spec.tokenMints?.length) {
-    const nowSeconds = Math.floor(Date.now() / 1000)
-    vars.now = String(nowSeconds)
-    vars.now_plus_1h = String(nowSeconds + 3600)
-    for (const mint of spec.tokenMints) {
-      const header = { alg: mint.signature === 'none' ? 'none' : 'HS256', typ: 'JWT', ...(mint.header ?? {}) }
-      const resolveClaims = (value: unknown): unknown => {
-        if (value === '{{now}}') return nowSeconds
-        if (value === '{{now_plus_1h}}') return nowSeconds + 3600
-        if (Array.isArray(value)) return value.map(resolveClaims)
-        if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, resolveClaims(v)]))
-        return value
-      }
-      const headerJson = interpolateValue(resolveClaims(header), vars) as Record<string, unknown>
-      const payloadJson = interpolateValue(resolveClaims(mint.payload), vars) as Record<string, unknown>
-      vars[mint.name] = `${runnerBase64urlJson(headerJson)}.${runnerBase64urlJson(payloadJson)}.`
-      mintedTokens.push({ name: mint.name, alg: String(headerJson.alg ?? 'none') })
-    }
-  }
-
-  const serializedSteps = JSON.stringify(spec.steps)
-  const needsCanary = spec.steps.some(s => s.request.authMutation?.kind === 'jku_x5u_canary') || /\{\{canary_(?:url|token|dns_host)\}\}/.test(serializedSteps)
-  let canarySession: EphemeralCanarySession | undefined
-  let ctrlCanary: { url: string; token: string; dnsHost: string } | undefined
-  let prbCanary: { url: string; token: string; dnsHost: string } | undefined
-  let forcedInconclusiveReason: string | null = null, deterministicProofPassed = true, proofFailureReason = ''
-
-  try {
-    if (needsCanary) {
-      canarySession = await openCanarySession(ctx.canaryBroker, ctx.storage, ctx.runId, ctx.assignmentId, spec.origin)
-      ctrlCanary = canarySession.mint(`auth_protocol_proof:control:${spec.title}`)
-      prbCanary = canarySession.mint(`auth_protocol_proof:probe:${spec.title}`)
-    }
-
-    const injectedAtMs = Date.now()
-    for (const step of spec.steps) {
-      ctx.signal.throwIfAborted()
-      const stepVars: Record<string, string> = { ...vars }
-      if (ctrlCanary && prbCanary) {
-        const activeCanary = step.role === 'control' ? ctrlCanary : prbCanary
-        stepVars.canary_url = activeCanary.url; stepVars.canary_token = activeCanary.token; stepVars.canary_dns_host = activeCanary.dnsHost
-      }
-      const brokerReq = stepToBrokerRequest(step, stepVars, { replayJarPrefix, runId: ctx.runId, assignmentId: ctx.assignmentId })
-      if (brokerReq.authMutation?.kind === 'jku_x5u_canary' && !brokerReq.authMutation.url && !brokerReq.authMutation.value && ctrlCanary && prbCanary) {
-        brokerReq.authMutation = { ...brokerReq.authMutation, url: step.role === 'control' ? ctrlCanary.url : prbCanary.url }
-      }
-      const ex = await ctx.broker.executeHttp(brokerReq, ctx.grant, ctx.signal)
-      const exId = recordExchange(ex)
-      extractVariables(step, ex, vars)
-      const stepEntry: Record<string, unknown> = { id: step.id, role: step.role, ...summarizeExchange(ex) }
-      stepsOut[step.id] = stepEntry
-      if (step.role === 'control' && !firstControlStep) { firstControlStep = stepEntry; firstControlExchange = { exchange: ex, exchangeId: exId, requestText: `${brokerReq.pathAndQuery}\n${brokerReq.body ?? ''}`, ...(brokerReq.body !== undefined ? { requestBody: brokerReq.body } : {}) } }
-      if (step.role === 'probe') {
-        if (!firstProbeStep) firstProbeStep = stepEntry
-        probeStepExchanges.push({ id: step.id, exchange: ex, exchangeId: exId, request: brokerReq, authMutation: step.request.authMutation })
-      }
-    }
-
-    const guardControlErrors = spec.requireControlNonError ?? defaultRequireControlNonError(spec)
-    if (guardControlErrors) {
-      for (const step of spec.steps) {
-        if (step.role !== 'control' && step.role !== 'probe') continue
-        const status = (stepsOut[step.id] as { status?: number } | undefined)?.status
-        if (typeof status === 'number' && isUnexpectedErrorStatus(status, step.expectedStatus, spec.expectedStatus)) {
-          forcedInconclusiveReason = `Unexpected HTTP ${status} on ${step.role} step "${step.id}" (requireControlNonError); declare expectedStatus ${status} to test error behavior.`
-          break
-        }
-      }
-    }
-
-    let canaryProof: Record<string, unknown> | undefined
-    let oobReceiptCheck: ReplayVerificationResult['receipt']
-    let oobWitness: { triggered: boolean; controlTriggered: boolean; token: string } | undefined
-    if (canarySession && prbCanary && ctrlCanary) {
-      const probeWait = await canarySession.waitForCallback(prbCanary.token, ctx.signal)
-      const controlCheck = canarySession.check(ctrlCanary.token)
-      oobWitness = { triggered: probeWait.triggered, controlTriggered: controlCheck.triggered, token: prbCanary.token }
-      deterministicProofPassed = probeWait.triggered && !controlCheck.triggered
-      if (!deterministicProofPassed) proofFailureReason = 'auth_protocol_proof OOB canary callback did not trigger exclusively on probe step.'
-      canaryProof = { probeTriggered: probeWait.triggered, probeStage: probeWait.stage, probePromoted: probeWait.promoted, controlTriggered: controlCheck.triggered, probeDetail: probeWait.detail, controlDetail: controlCheck.detail }
-      const primaryProbe = probeStepExchanges[0]
-      if (primaryProbe) {
-        const carrierExtra = primaryProbe.request.authMutation?.kind === 'jku_x5u_canary' ? (primaryProbe.request.authMutation.url ?? primaryProbe.request.authMutation.value ?? '') : ''
-        oobReceiptCheck = evaluateRunnerOobReceipt({
-          origin: spec.origin, stepId: primaryProbe.id, exchange: primaryProbe.exchange, exchangeId: primaryProbe.exchangeId, request: primaryProbe.request,
-          oobEventId: 'auth-oob-canary', callbackPrefix: 'auth', token: prbCanary.token, probeWait, controlTriggered: controlCheck.triggered,
-          claimedDelta: 'Auth protocol token header triggered an out-of-band canary fetch on probe only.', injectedAtMs, carrierExtra,
-        })
-        if (!oobReceiptCheck.verification.confirmed) { deterministicProofPassed = false; proofFailureReason = oobReceiptCheck.verification.reason }
-      }
-    }
-
-    let spaCatchall: Record<string, unknown> | undefined
-    if (spec.spaCatchallControl) {
-      const catchall = await runRunnerSpaCatchall({ origin: spec.origin, ctx, recordExchange, targets: probeStepExchanges })
-      spaCatchall = catchall.summary
-      if (catchall.allProbesMatchedCatchall) forcedInconclusiveReason = 'Probe response is structurally indistinguishable from an HTTP 200 SPA catch-all route.'
-    }
-
-    const authSteps = impactStepsFromStepsOut(spec, stepsOut)
-    const authBoundaryClass = canaryProof ? 'other' as const : classifyBoundaryClaim({ cwe: spec.cwe, category: spec.category, title: spec.title, impact: spec.impact })
-    const authBoundaryGate = authBoundaryClass === 'mfa'
-      ? assessMfaBypass({ impactClass: 'other', steps: authSteps, targetOrigin: spec.origin })
-      : authBoundaryClass === 'auth' || authBoundaryClass === 'access'
-        ? assessBoundary({ impactClass: 'other', steps: authSteps, boundaryClass: authBoundaryClass, expectControlDenied: spec.expectControlDenied, targetOrigin: spec.origin })
-        : null
-    if (authBoundaryGate?.required && !authBoundaryGate.satisfied) { deterministicProofPassed = false; proofFailureReason = authBoundaryGate.reason }
-
-    const primaryProbe = probeStepExchanges[probeStepExchanges.length - 1]
-    const primitive = authProtocolTier1Decision({
-      origin: spec.origin,
-      control: firstControlExchange,
-      probe: primaryProbe ? { exchange: primaryProbe.exchange, exchangeId: primaryProbe.exchangeId, authMutation: primaryProbe.authMutation, requestText: `${primaryProbe.request.pathAndQuery}\n${primaryProbe.request.body ?? ''}`, ...(primaryProbe.request.body !== undefined ? { requestBody: primaryProbe.request.body } : {}) } : undefined,
-      hasTokenMints: Boolean(spec.tokenMints?.length),
-      ...(mintedTokens.length > 0 ? { mintedTokenValues: mintedTokens.map(m => vars[m.name]).filter((v): v is string => typeof v === 'string' && v.length > 0) } : {}),
-      ...(oobWitness ? { oob: oobWitness } : {}),
-    })
-    if (!primitive.satisfied) {
-      deterministicProofPassed = false
-      proofFailureReason = proofFailureReason || `tier1_primitive_rejected: ${primitive.primitive} ${primitive.reason}`
-    }
-
-    const evidencePayload = redactJsonValue({
-      ...basePayload, protocol: spec.protocol, steps: stepsOut,
-      ...(firstControlStep ? { control: firstControlStep } : {}), ...(firstProbeStep ? { probe: firstProbeStep } : {}),
-      extractedVars: vars, ...(mintedTokens.length > 0 ? { mintedTokens } : {}), ...(canaryProof ? { canaryProof } : {}),
-      ...(spaCatchall ? { spaCatchall } : {}), ...(authBoundaryGate ? { boundaryGate: authBoundaryGate } : {}),
-      tier1Primitive: { primitive: primitive.primitive, subRule: primitive.subRule, satisfied: primitive.satisfied, reason: primitive.reason },
-    }, runnerSecrets(ctx.grant, ctx.broker))
-    const evidenceSha256 = createHash('sha256').update(JSON.stringify(evidencePayload, null, 2)).digest('hex')
-    const receiptExtra = oobReceiptCheck ? { receipt: oobReceiptCheck } : {}
-    const controlStatus = (firstControlStep as { status?: number } | undefined)?.status ?? null
-    const controlPassed = forcedInconclusiveReason === null && controlStatus !== null && controlStatus >= 200 && controlStatus < 500
-    const expected = canaryProof ? 'Token header URL is never fetched.' : 'Invalid, forged, or unauthorized protocol token is rejected.'
-    if (forcedInconclusiveReason) {
-      return runnerResult('inconclusive', { confirmed: false, controlPassed: false, observed: canaryProof ? 'oob_canary' : `status=${primaryProbe?.exchange.status ?? 'none'}`, expected, reason: forcedInconclusiveReason }, exchanges, exchangeIds, evidencePayload, evidenceSha256, receiptExtra)
-    }
-    const decision = typedRunnerDecision({
-      proofPassed: deterministicProofPassed, controlPassed, expected,
-      confirmedObserved: canaryProof ? 'jku_x5u_oob_confirmed' : `auth_protocol_tier1_confirmed (${primitive.primitive}:${primitive.subRule ?? 'ok'}, probeStatus=${primaryProbe?.exchange.status ?? 'none'})`,
-      rejectedObserved: canaryProof ? 'jku_x5u_oob_not_triggered' : `auth_protocol_rejected (${primitive.reason}, probeStatus=${primaryProbe?.exchange.status ?? 'none'})`,
-      rejectedReason: proofFailureReason || 'Auth protocol Tier-1 proof did not pass.', primitive, ...(oobReceiptCheck ? { oobVerification: oobReceiptCheck.verification } : {}), boundaryGate: authBoundaryGate, forcedInconclusiveReason,
-    })
-    return runnerResult(decision.verdict, decision.outcome, exchanges, exchangeIds, evidencePayload, evidenceSha256, receiptExtra)
-  } catch (err) {
-    return runnerHandleError(err, ctx, exchanges, exchangeIds, basePayload)
-  } finally {
-    await canarySession?.close()
-  }
+  return runAuthProtocolProofRecipeWith(spec, ctx, {
+    tier1Decision: authProtocolTier1Decision, spaCatchall: runRunnerSpaCatchall, extractVariables,
+  })
 }
 
 function readJsonPath(obj: unknown, path: string): string | null {
@@ -917,43 +558,6 @@ export function extractVariables(step: ReplayStep, exchange: BrokerExchangeResul
       }
     }
     if (extracted !== null) vars[rule.varName] = extracted.slice(0, 512)
-  }
-}
-
-export function summarizeExchange(ex: BrokerExchangeResult) {  let json: unknown = null
-  if (ex.mediaType.includes('json')) {
-    try { json = JSON.parse(ex.body) } catch { json = null }
-  }
-  return {
-    origin: ex.origin,
-    finalOrigin: ex.finalOrigin,
-    redirectOrigins: ex.redirectOrigins,
-    method: ex.method,
-    pathAndQuery: ex.pathAndQuery,
-    personaHandle: ex.personaHandle,
-    status: ex.status,
-    mediaType: ex.mediaType,
-    headers: ex.respHeaders,
-    setCookies: ex.setCookies,
-    // kovo-cap: render:evidence body preview window; the full exchange is persisted via recordExchange (bodyBytes/bodySha256 kept)
-    body: ex.body.slice(0, 64 * 1024),
-    bodyPreview: ex.bodyPreview,
-    bodyBytes: ex.bodyBytes,
-    bodySha256: ex.bodySha256,
-    durationMs: ex.durationMs,
-    // Pre-redaction structural proof: fingerprints only (never the raw value), so an assertion can
-    // prove a disclosed secret matched the entitled view even after the body was scrubbed.
-    ...(ex.secretMatches?.length
-      ? {
-          secretMatches: ex.secretMatches.slice(0, 16).map(m => ({
-            kind: m.kind,
-            sha256Prefix: m.sha256Prefix,
-            ...(m.fieldPath ? { fieldPath: m.fieldPath } : {}),
-            count: m.count,
-          })),
-        }
-      : {}),
-    ...(json !== null ? { json } : {}),
   }
 }
 

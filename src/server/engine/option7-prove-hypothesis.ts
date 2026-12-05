@@ -15,14 +15,18 @@
  */
 import { createHash } from 'node:crypto'
 import type { Tool } from '@earendil-works/pi-ai'
-import { arr, obj, opt, str } from '@earendil-works/pi-schema'
+import { arr, map, obj, opt, str, unknown } from '@earendil-works/pi-schema'
 import type { ResolvedPersona } from '../boundary/custody/vault.ts'
+import { HYPOTHESIS_CLASS_SPECS, PROVE_HYPOTHESIS_CLASSES, resolveHypothesisClass } from '../protocol/hypothesis-registry.ts'
+import { SENSITIVE_HTTP_HEADER_RE } from '../redact.ts'
 import type { ReplayProofReceiptRow } from '../storage/schema.ts'
+import { decodeProtocolRequest } from '../protocol/operation-ir.ts'
 import type { RecordedRequestExchange } from '../trace-proof-compiler.ts'
 import type { V11KisSink } from '../verify/adjudicator/v11-claim-adjudicator.ts'
 import { buildMinimalTenancyReplaySpec, mintHostTenancyCanary } from '../verify/inline/live-tenancy-baseline-helpers.ts'
 import type { IntraTenantRolePremise } from '../verify/inline/live-tenancy-verifier.ts'
-import { executeProofPlan, type CompiledProofOutcome, type ProofCompilerTransport } from '../verify/inline/prove-hypothesis-compiler.ts'
+import { appendQueryParams } from '../verify/inline/prove-hypothesis-classes.ts'
+import { executeProofPlan, type CompiledProofOutcome, type ProofCompilerTransport, type ProveHypothesisClassOptions } from '../verify/inline/prove-hypothesis-compiler.ts'
 import type { ProofOperationRef, ProofPlan, ProofStep, ProveHypothesisClass, ProveHypothesisResult, ProveHypothesisSpec } from '../verify/inline/prove-hypothesis-types.ts'
 import type { CrownJewelAsset } from './asset-triage.ts'
 import type { CompiledReplayDraft } from './causal-autocompiler.ts'
@@ -30,36 +34,47 @@ import { getRunCanaryRegistry, type RunEntityFactory } from './entity-factory.ts
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { HostAdjudicatedToolOutcome } from './oracle-tool-handlers.ts'
 import type { Option7HttpTransport } from './option7-coordinator.ts'
-import { hasControlOrSpace, isPlainRecord, normalizeHttpOriginAndPath } from './option7-helpers.ts'
+import { hasControlChars, hasControlOrSpace, isPlainRecord, normalizeHttpOriginAndPath } from './option7-helpers.ts'
 import { inferEntityKindFromPath, type PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { WireTemplateCatalog } from './wire-template-catalog.ts'
 
 export const PROVE_HYPOTHESIS_TOOL = 'prove_hypothesis' as const
 
-export const PROVE_HYPOTHESIS_CLASSES: readonly ProveHypothesisClass[] = ['tenancy_read', 'tenancy_write', 'tenancy_delete', 'secondary_fk_write', 'intra_tenant_rbac', 'field_scope_rls', 'identity_binding', 'anti_abuse_parity']
-const CLASS_SET: ReadonlySet<string> = new Set(PROVE_HYPOTHESIS_CLASSES)
-/** Classes whose variant mutates victim state: the plan ends with a victim readback. */
-const READBACK_CLASSES: ReadonlySet<ProveHypothesisClass> = new Set(['tenancy_write', 'tenancy_delete', 'secondary_fk_write', 'field_scope_rls'])
-const ORACLE_BY_CLASS: Readonly<Record<ProveHypothesisClass, string>> = {
-  tenancy_read: 'tenancy_canary', tenancy_write: 'tenancy_canary', tenancy_delete: 'tenancy_canary', secondary_fk_write: 'tenancy_canary',
-  intra_tenant_rbac: 'intra_tenant_rbac_bfla', field_scope_rls: 'field_scope_rls', identity_binding: 'identity_binding', anti_abuse_parity: 'anti_abuse_parity',
-}
-const VULN_CLASS_BY_CLASS: Readonly<Record<ProveHypothesisClass, string>> = {
-  tenancy_read: 'bola', tenancy_write: 'cross_tenant_write', tenancy_delete: 'cross_tenant_write', secondary_fk_write: 'secondary_fk_bola',
-  intra_tenant_rbac: 'bfla', field_scope_rls: 'field_scope_rls', identity_binding: 'identity_binding', anti_abuse_parity: 'anti_abuse_parity',
-}
+/** Canonical class list (owned by the core `HypothesisClassRegistry`; re-exported for the tool surface + contract tests). */
+export { PROVE_HYPOTHESIS_CLASSES }
 const HTTP_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])
 const ANON_IDS: ReadonlySet<string> = new Set(['anon', 'anonymous'])
 /** Physical guard on any single string argument (bytes): oversize args are rejected, never truncated. */
 const MAX_ARG_BYTES = 2048
+/** Physical guards on the operation wire envelope (serialized body bytes, header / query entry counts). */
+const MAX_BODY_BYTES = 16 * 1024
+const MAX_ENVELOPE_ENTRIES = 32 // kovo-cap: physical:prove_hypothesis.envelope_entries
+/** Hop-by-hop / framing headers the host transport owns (never model-supplied); credentials are rejected via `SENSITIVE_HTTP_HEADER_RE`. */
+const HOST_OWNED_HEADERS: ReadonlySet<string> = new Set([
+  'host', 'content-length', 'transfer-encoding', 'connection', 'keep-alive', 'upgrade', 'te', 'trailer', 'expect',
+])
+const HEADER_NAME_RE = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/
+/** Class-specific consumer of `target.slotPath` (JSON pointer); classes without one reject it instead of dropping it. */
+const SLOT_OPTION_BY_CLASS: Partial<Readonly<Record<ProveHypothesisClass, 'uniquePostPointer' | 'varyingPointer' | 'fieldPath'>>> = {
+  intra_tenant_rbac: 'uniquePostPointer', anti_abuse_parity: 'varyingPointer', field_scope_rls: 'fieldPath',
+}
 
-const operationSchema = (): ReturnType<typeof obj> => obj({ origin: str(), method: str(), path: str() })
+/** `{ origin, method, path }` core (backward compatible) + the optional non-REST wire envelope. */
+const operationSchema = (): ReturnType<typeof obj> => obj({
+  origin: str(), method: str(), path: str(),
+  headers: opt(map(str())), body: opt(unknown()), query: opt(map(str())), slotPath: opt(str()), operationKey: opt(str()),
+})
 /** Byte-stable operating rule (prompt view); contract-tested against the schema and the handler's accepted keys. */
-export const PROVE_HYPOTHESIS_PROMPT_RULE = `- ${PROVE_HYPOTHESIS_TOOL}({"hypothesisClass":"tenancy_read","attackerPersona":"<attacker>","victimPersona":"<victim>","target":{"origin":"<origin>","method":"GET","path":"/<literal path>"}}) states ONE authz hypothesis; the HOST mints the victim entity + canary, runs victim control, attacker variant and readback, and asks the confirmation kernel. hypothesisClass: ${PROVE_HYPOTHESIS_CLASSES.join(' | ')}. Optional: entityKind, listOperation {origin, method, path}, secondaryFkField (required for secondary_fk_write), worldSeedRefs[], hypothesisId. Malformed args are rejected with typed reasonCode, never repaired.`
+export const PROVE_HYPOTHESIS_PROMPT_RULE = `- ${PROVE_HYPOTHESIS_TOOL}({"hypothesisClass":"tenancy_read","attackerPersona":"<attacker>",`
+  + `"victimPersona":"<victim>","target":{"origin":"<origin>","method":"GET","path":"/<literal path>"}}) states ONE authz hypothesis; `
+  + 'the HOST mints the victim entity + canary, runs victim control, attacker variant and readback, and asks the confirmation kernel. '
+  + `hypothesisClass: ${PROVE_HYPOTHESIS_CLASSES.join(' | ')} (aliases like bola / bfla normalize). Optional: entityKind, listOperation, `
+  + 'secondaryFkField (secondary_fk_write), worldSeedRefs[], hypothesisId; operation headers / body / query / slotPath / operationKey '
+  + 'for GraphQL / tRPC / JSON-RPC. Malformed args get a typed reasonCode, never repaired.'
 /** Provider tool declaration (`OPTION7_PI_TOOLS` entry); its `parameters` keys are the handler's ONLY accepted keys. */
 export const PROVE_HYPOTHESIS_PI_TOOL = {
   name: PROVE_HYPOTHESIS_TOOL,
-  description: `PREFERRED declarative authz proof (replaces manual canary / arm / readback choreography and single-hop authz verify_chain). Pass hypothesisClass (${PROVE_HYPOTHESIS_CLASSES.join(' | ')}), attackerPersona, victimPersona and target {origin, method, path} (literal path, no probe strings). The HOST mints the victim entity + canary, runs victim control -> attacker variant -> readback and asks the confirmation kernel. Optional: entityKind, listOperation {origin, method, path} (victim/attacker list baseline), secondaryFkField (required for secondary_fk_write), worldSeedRefs (Stage 0.5 seed canaries), hypothesisId.`,
+  description: `PREFERRED declarative authz proof (replaces manual canary / arm / readback choreography and single-hop authz verify_chain). Pass hypothesisClass (${PROVE_HYPOTHESIS_CLASSES.join(' | ')}), attackerPersona, victimPersona and target {origin, method, path} (literal path, no probe strings; optional wire envelope headers, body, query, slotPath, operationKey for GraphQL / tRPC / JSON-RPC operations). The HOST mints the victim entity + canary, runs victim control -> attacker variant -> readback and asks the confirmation kernel. Optional: entityKind, listOperation {origin, method, path} (victim/attacker list baseline), secondaryFkField (required for secondary_fk_write), worldSeedRefs (Stage 0.5 seed canaries), hypothesisId.`,
   parameters: obj({
     hypothesisClass: str(), attackerPersona: str(), victimPersona: str(), target: operationSchema(),
     entityKind: opt(str()), listOperation: opt(operationSchema()), secondaryFkField: opt(str()), worldSeedRefs: opt(arr(str())), hypothesisId: opt(str()),
@@ -69,7 +84,7 @@ interface SchemaShape { readonly properties: Readonly<Record<string, unknown>>; 
 const SCHEMA = PROVE_HYPOTHESIS_PI_TOOL.parameters as unknown as SchemaShape
 const ACCEPTED_KEYS: ReadonlySet<string> = new Set(Object.keys(SCHEMA.properties))
 const REQUIRED_KEYS: readonly string[] = SCHEMA.required ?? []
-const OPERATION_KEYS: ReadonlySet<string> = new Set(['origin', 'method', 'path'])
+const OPERATION_KEYS: ReadonlySet<string> = new Set(Object.keys((operationSchema() as unknown as SchemaShape).properties))
 /** Dispatcher envelope keys (never model arguments). */
 const ENVELOPE_KEYS: ReadonlySet<string> = new Set(['tool', 'callId'])
 
@@ -132,36 +147,87 @@ const REJECT_HINTS: Readonly<Record<ProveHypothesisRejectReason, string>> = {
   args_not_object: 'Pass one JSON object of named arguments.',
   unknown_keys: `Use only the schema keys: ${[...ACCEPTED_KEYS].join(', ')}.`,
   missing_required: `Pass every required key: ${REQUIRED_KEYS.join(', ')} (secondaryFkField for secondary_fk_write).`,
-  invalid_type: 'Persona / class / field args are non-empty strings without whitespace; target and listOperation are objects {origin, method, path}; worldSeedRefs is a string array.',
+  invalid_type: 'Persona / class / field args are non-empty strings without whitespace; target and listOperation are objects {origin, method, path} (+ optional headers / query string maps, body, slotPath, operationKey); worldSeedRefs is a string array.',
   arg_too_large: `Keep each string argument under ${MAX_ARG_BYTES} bytes.`,
   unknown_hypothesis_class: `hypothesisClass must be one of ${PROVE_HYPOTHESIS_CLASSES.join(' | ')}.`,
-  invalid_operation: 'Operations need an http(s) origin (scheme://host[:port] only), an HTTP method, and a literal path starting with a single /.',
+  invalid_operation: 'Operations need an http(s) origin (scheme://host[:port] only), an HTTP method, a literal path starting with a single / '
+    + '(whitespace only inside the query), protocol headers without credentials, and slotPath (a JSON pointer) only for intra_tenant_rbac / anti_abuse_parity / field_scope_rls.',
   origin_not_allowed: 'Use one of the approved live origins for this run.',
   unknown_persona: 'Use persona ids from the run roster (anon only as attackerPersona).',
   same_persona: 'attackerPersona and victimPersona must be different personas.',
 }
 
 type FieldCheck = { readonly value?: string; readonly bad?: 'invalid_type' | 'arg_too_large' }
+/** Opaque tokens reject any whitespace; `allowSpaces` fields (paths, operation keys) still reject raw control chars / CR / LF. */
 function checkString(v: unknown, allowSpaces = false): FieldCheck {
   if (typeof v !== 'string') return { bad: 'invalid_type' }
   const t = v.trim()
   if (Buffer.byteLength(t, 'utf8') > MAX_ARG_BYTES) return { bad: 'arg_too_large' }
-  return t.length === 0 || (!allowSpaces && hasControlOrSpace(t)) ? { bad: 'invalid_type' } : { value: t }
+  return t.length === 0 || (allowSpaces ? hasControlChars(t) : hasControlOrSpace(t)) ? { bad: 'invalid_type' } : { value: t }
 }
 
-function parseOperation(raw: unknown, label: string): { readonly op?: ProofOperationRef; readonly bad?: { reason: ProveHypothesisRejectReason; fields: string[] } } {
-  if (!isPlainRecord(raw)) return { bad: { reason: 'invalid_type', fields: [label] } }
+type EnvelopeBad = 'invalid_type' | 'arg_too_large'
+/** Header / query map: token keys, string values (spaces allowed, control chars never), bounded entry count. */
+function parseStringMap(raw: unknown): { readonly value?: Readonly<Record<string, string>>; readonly bad?: EnvelopeBad } {
+  if (raw === undefined) return {}
+  if (!isPlainRecord(raw)) return { bad: 'invalid_type' }
+  const entries = Object.entries(raw)
+  if (entries.length > MAX_ENVELOPE_ENTRIES) return { bad: 'arg_too_large' }
+  const out: Record<string, string> = {}
+  for (const [k, v] of entries) {
+    const key = checkString(k)
+    if (key.bad || typeof v !== 'string' || hasControlChars(v)) return { bad: key.bad ?? 'invalid_type' }
+    if (Buffer.byteLength(v, 'utf8') > MAX_ARG_BYTES) return { bad: 'arg_too_large' }
+    out[key.value!] = v.trim()
+  }
+  return { value: Object.freeze(out) }
+}
+
+function checkBody(raw: unknown): { readonly bad?: EnvelopeBad } {
+  if (raw === undefined) return {}
+  let text: string | undefined
+  try { text = JSON.stringify(raw) } catch { return { bad: 'invalid_type' } }
+  if (text === undefined) return { bad: 'invalid_type' }
+  return Buffer.byteLength(text, 'utf8') > MAX_BODY_BYTES ? { bad: 'arg_too_large' } : {}
+}
+
+type OperationParse = { readonly op?: ProofOperationRef; readonly bad?: { reason: ProveHypothesisRejectReason; fields: string[] } }
+const opBad = (reason: ProveHypothesisRejectReason, fields: string[]): OperationParse => ({ bad: { reason, fields } })
+
+/** Strict operation parser: `{origin, method, path}` + optional wire envelope; `query` is folded into the percent-encoded path. */
+function parseOperation(raw: unknown, label: string): OperationParse {
+  if (!isPlainRecord(raw)) return opBad('invalid_type', [label])
   const extra = Object.keys(raw).filter(k => !OPERATION_KEYS.has(k))
-  if (extra.length > 0) return { bad: { reason: 'unknown_keys', fields: extra.map(k => `${label}.${k}`) } }
-  const origin = checkString(raw.origin), method = checkString(raw.method), path = checkString(raw.path)
-  const typeBad = ([['origin', origin], ['method', method], ['path', path]] as const).filter(([, c]) => c.bad).map(([k]) => `${label}.${k}`)
-  if (typeBad.length > 0) return { bad: { reason: [origin, method, path].some(c => c.bad === 'arg_too_large') ? 'arg_too_large' : 'invalid_type', fields: typeBad } }
-  const m = method.value!.toUpperCase(), p = path.value!, o = origin.value!.replace(/\/$/, '')
-  if (!HTTP_METHODS.has(m)) return { bad: { reason: 'invalid_operation', fields: [`${label}.method`] } }
-  if (!p.startsWith('/') || p.startsWith('//')) return { bad: { reason: 'invalid_operation', fields: [`${label}.path`] } }
-  const norm = normalizeHttpOriginAndPath(o, p)
-  if (!norm.ok || norm.origin !== o.toLowerCase()) return { bad: { reason: 'invalid_operation', fields: [`${label}.${!norm.ok && norm.errorCode === 'MALFORMED_PATH' ? 'path' : 'origin'}`] } }
-  return { op: { origin: norm.origin, method: m, path: norm.path } }
+  if (extra.length > 0) return opBad('unknown_keys', extra.map(k => `${label}.${k}`))
+  const origin = checkString(raw.origin), method = checkString(raw.method), path = checkString(raw.path, true)
+  const slot = raw.slotPath === undefined ? {} : checkString(raw.slotPath)
+  const opKey = raw.operationKey === undefined ? {} : checkString(raw.operationKey, true)
+  const headers = parseStringMap(raw.headers), query = parseStringMap(raw.query), body = checkBody(raw.body)
+  const checks = [
+    ['origin', origin], ['method', method], ['path', path], ['slotPath', slot],
+    ['operationKey', opKey], ['headers', headers], ['query', query], ['body', body],
+  ] as const
+  const typeBad = checks.filter(([, c]) => c.bad)
+  const tooLarge = typeBad.some(([, c]) => c.bad === 'arg_too_large')
+  if (typeBad.length > 0) return opBad(tooLarge ? 'arg_too_large' : 'invalid_type', typeBad.map(([k]) => `${label}.${k}`))
+  const m = method.value!.toUpperCase(), o = origin.value!.replace(/\/$/, '')
+  if (!HTTP_METHODS.has(m)) return opBad('invalid_operation', [`${label}.method`])
+  if (!path.value!.startsWith('/') || path.value!.startsWith('//')) return opBad('invalid_operation', [`${label}.path`])
+  if (slot.value !== undefined && !slot.value.startsWith('/')) return opBad('invalid_operation', [`${label}.slotPath`])
+  const hdrs = headers.value
+  const badHeader = (h: string): boolean =>
+    !HEADER_NAME_RE.test(h) || SENSITIVE_HTTP_HEADER_RE.test(h) || HOST_OWNED_HEADERS.has(h.toLowerCase())
+  if (hdrs && Object.keys(hdrs).some(badHeader)) return opBad('invalid_operation', [`${label}.headers`])
+  const norm = normalizeHttpOriginAndPath(o, appendQueryParams(path.value!, query.value))
+  const badField = !norm.ok && norm.errorCode === 'MALFORMED_PATH' ? 'path' : 'origin'
+  if (!norm.ok || norm.origin !== o.toLowerCase()) return opBad('invalid_operation', [`${label}.${badField}`])
+  return {
+    op: {
+      origin: norm.origin, method: m, path: norm.path,
+      ...(hdrs && Object.keys(hdrs).length > 0 ? { headers: hdrs } : {}), ...(raw.body !== undefined ? { body: raw.body } : {}),
+      ...(slot.value ? { slotPath: slot.value } : {}), ...(opKey.value ? { operationKey: opKey.value } : {}),
+    },
+  }
 }
 
 /** Strict, total parser: model args -> frozen `ProveHypothesisSpec`, or ONE typed reject (never a coerced default). */
@@ -175,10 +241,17 @@ export function parseProveHypothesisArgs(raw: unknown, scope: Pick<ProveHypothes
   const strings = Object.fromEntries(['hypothesisClass', 'attackerPersona', 'victimPersona', 'entityKind', 'secondaryFkField', 'hypothesisId'].filter(k => args[k] !== undefined).map(k => [k, checkString(args[k])]))
   const badStrings = Object.entries(strings).filter(([, c]) => c.bad)
   if (badStrings.length > 0) return reject('INVALID_TOOL_ARGS', badStrings.some(([, c]) => c.bad === 'arg_too_large') ? 'arg_too_large' : 'invalid_type', badStrings.map(([k]) => k), 'prove_hypothesis: malformed string argument(s)')
-  const cls = strings.hypothesisClass!.value!
-  if (!CLASS_SET.has(cls)) return reject('INVALID_TOOL_ARGS', 'unknown_hypothesis_class', ['hypothesisClass'], `prove_hypothesis: unsupported hypothesisClass '${cls}'`)
+  const clsRaw = strings.hypothesisClass!.value!
+  if (!resolveHypothesisClass(clsRaw)) return reject('INVALID_TOOL_ARGS', 'unknown_hypothesis_class', ['hypothesisClass'], `prove_hypothesis: unsupported hypothesisClass '${clsRaw}'`)
   const target = parseOperation(args.target, 'target'), list = args.listOperation === undefined ? {} : parseOperation(args.listOperation, 'listOperation')
   for (const r of [target, list]) if (r.bad) return reject('INVALID_TOOL_ARGS', r.bad.reason, r.bad.fields, `prove_hypothesis: malformed operation (${r.bad.fields.join(', ')})`)
+  // Registry normalization: canonical names pass through; authz aliases resolve by the target's decoded read/write semantics.
+  const cls = resolveHypothesisClass(clsRaw, target.op)!.hypothesisClass
+  const slotBad = [
+    ...(target.op?.slotPath && !SLOT_OPTION_BY_CLASS[cls] ? ['target.slotPath'] : []),
+    ...(list.op?.slotPath ? ['listOperation.slotPath'] : []),
+  ]
+  if (slotBad.length > 0) return reject('INVALID_TOOL_ARGS', 'invalid_operation', slotBad, `prove_hypothesis: slotPath has no consumer for ${cls} (${slotBad.join(', ')})`)
   const refsRaw = args.worldSeedRefs, refs = refsRaw === undefined ? [] : Array.isArray(refsRaw) ? refsRaw.map(r => checkString(r)) : null
   if (refs === null || refs.some(r => r.bad)) return reject('INVALID_TOOL_ARGS', refs?.some(r => r.bad === 'arg_too_large') ? 'arg_too_large' : 'invalid_type', ['worldSeedRefs'], 'prove_hypothesis: worldSeedRefs must be an array of non-empty strings')
   if (cls === 'secondary_fk_write' && !strings.secondaryFkField) return reject('INVALID_TOOL_ARGS', 'missing_required', ['secondaryFkField'], 'prove_hypothesis: secondary_fk_write needs secondaryFkField')
@@ -191,8 +264,13 @@ export function parseProveHypothesisArgs(raw: unknown, scope: Pick<ProveHypothes
   const unknownPersona = roster.size === 0 ? [] : [['attackerPersona', attacker, true], ['victimPersona', victim, false]].filter(([, id, anonOk]) => !roster.has((id as string).toLowerCase()) && !(anonOk && ANON_IDS.has((id as string).toLowerCase()))).map(([k]) => k as string)
   if (unknownPersona.length > 0) return reject('UNKNOWN_PERSONA', 'unknown_persona', unknownPersona, `prove_hypothesis: unknown persona(s) ${unknownPersona.join(', ')}`)
   const targetOp = target.op!, worldSeedRefs = refs.map(r => r.value!)
-  const entityKind = strings.entityKind?.value ?? inferEntityKindFromPath(targetOp.path)
-  const core = { hypothesisClass: cls as ProveHypothesisClass, attackerPersona: attacker, victimPersona: victim, entityKind, target: targetOp, ...(list.op ? { listOperation: list.op } : {}), ...(strings.secondaryFkField ? { secondaryFkField: strings.secondaryFkField.value! } : {}), ...(worldSeedRefs.length > 0 ? { worldSeedRefs } : {}) }
+  const entityKind = strings.entityKind?.value ?? inferEntityKindFromPath(targetOp.path, decodeProtocolRequest(targetOp).opId)
+  const core = {
+    hypothesisClass: cls, attackerPersona: attacker, victimPersona: victim, entityKind, target: targetOp,
+    ...(list.op ? { listOperation: list.op } : {}),
+    ...(strings.secondaryFkField ? { secondaryFkField: strings.secondaryFkField.value! } : {}),
+    ...(worldSeedRefs.length > 0 ? { worldSeedRefs } : {}),
+  }
   const hypothesisId = strings.hypothesisId?.value ?? `ph_${createHash('sha256').update(JSON.stringify(core)).digest('hex').substring(0, 16)}`
   return { ok: true, spec: Object.freeze({ hypothesisId, ...core }) }
 }
@@ -205,7 +283,8 @@ export function buildProofPlan(spec: ProveHypothesisSpec, planId: string): Proof
   const baseline = spec.listOperation ? [step('baseline', spec.victimPersona, [mint.stepId], spec.listOperation)] : []
   const control = step('control', spec.victimPersona, [mint.stepId, ...baseline.map(b => b.stepId)], spec.target)
   const variant = step('variant', spec.attackerPersona, [mint.stepId, control.stepId], spec.target)
-  const readback = READBACK_CLASSES.has(spec.hypothesisClass) || !['GET', 'HEAD', 'OPTIONS'].includes(spec.target.method) ? [step('readback', spec.victimPersona, [variant.stepId])] : []
+  const mutates = HYPOTHESIS_CLASS_SPECS[spec.hypothesisClass].readback || !['GET', 'HEAD', 'OPTIONS'].includes(spec.target.method)
+  const readback = mutates ? [step('readback', spec.victimPersona, [variant.stepId])] : []
   return Object.freeze({ planId, spec, steps: Object.freeze([mint, ...baseline, control, variant, ...readback]) })
 }
 
@@ -218,9 +297,11 @@ const stepView = (s: ProofStep): Record<string, unknown> => ({ stepId: s.stepId,
 
 /** Host outcome for a relayed compiler verdict (the coordinator's finding ledger records it when confirmed). */
 function toHostOutcome(spec: ProveHypothesisSpec, result: ProveHypothesisResult & { readonly findingId?: string }): HostAdjudicatedToolOutcome {
+  const classSpec = HYPOTHESIS_CLASS_SPECS[spec.hypothesisClass]
   return {
-    ...(result.findingId ? { findingId: result.findingId } : {}), confirmed: result.status === 'confirmed', reason: `prove_hypothesis ${spec.hypothesisClass}: ${result.reasonCode}`, oracleId: ORACLE_BY_CLASS[spec.hypothesisClass],
-    adjudicatorPath: PROVE_HYPOTHESIS_TOOL, vulnClass: VULN_CLASS_BY_CLASS[spec.hypothesisClass], rejectedBy: null, missingFact: null,
+    ...(result.findingId ? { findingId: result.findingId } : {}), confirmed: result.status === 'confirmed',
+    reason: `prove_hypothesis ${spec.hypothesisClass}: ${result.reasonCode}`, oracleId: classSpec.oracleId,
+    adjudicatorPath: PROVE_HYPOTHESIS_TOOL, vulnClass: classSpec.vulnClass, rejectedBy: null, missingFact: null,
     exchangeIds: result.steps.flatMap(s => (s.exchangeId ? [s.exchangeId] : [])), origin: spec.target.origin, method: spec.target.method, path: spec.target.path,
   }
 }
@@ -285,11 +366,8 @@ export async function executeProveHypothesis(ctx: ProveHypothesisToolContext, as
 export interface ProvableLead {
   readonly id: string; readonly origin?: string; readonly method?: string; readonly pathTemplate?: string; readonly vulnClass: string; readonly requiredPersonas: readonly string[]
 }
-/** Lead vuln class -> hypothesis class family (tenancy classes are refined by method); unmapped classes are not provable here. */
-const LEAD_CLASS_FAMILY: Readonly<Record<string, 'tenancy' | 'intra_tenant_rbac' | 'field_scope_rls'>> = {
-  bola: 'tenancy', idor: 'tenancy', cross_tenant_data_access: 'tenancy', tenant_isolation: 'tenancy', privileged_read_bola: 'tenancy', broken_access_control: 'tenancy', cross_tenant_write: 'tenancy',
-  bfla: 'intra_tenant_rbac', weak_guard_bfla: 'intra_tenant_rbac', privilege_escalation: 'intra_tenant_rbac', field_scope_rls: 'field_scope_rls',
-}
+/** Hypothesis classes a bare lead (operation + personas, no body / FK field / class-specific operations) can state on its own. */
+const LEAD_PROVABLE_CLASSES: ReadonlySet<ProveHypothesisClass> = new Set(['tenancy_read', 'tenancy_write', 'tenancy_delete', 'intra_tenant_rbac', 'field_scope_rls'])
 const isPathParamSegment = (seg: string): boolean => seg.startsWith(':') || (seg.startsWith('{') && seg.endsWith('}')) || (seg.startsWith('[') && seg.endsWith(']'))
 export type LeadHypothesisArgs = { readonly ok: true; readonly args: Readonly<Record<string, unknown>> } | { readonly ok: false; readonly reasonCode: string }
 
@@ -300,17 +378,19 @@ export type LeadHypothesisArgs = { readonly ok: true; readonly args: Readonly<Re
  * `reasonCode`; the args still pass through the strict `parseProveHypothesisArgs` like any model call.
  */
 export function proveHypothesisArgsForLead(lead: ProvableLead, personaIds: readonly string[], fallbackOrigin?: string): LeadHypothesisArgs {
-  const family = LEAD_CLASS_FAMILY[lead.vulnClass.trim().toLowerCase()]
+  const family = resolveHypothesisClass(lead.vulnClass)
   if (!family) return { ok: false, reasonCode: 'unmapped_vuln_class' }
+  if (!LEAD_PROVABLE_CLASSES.has(family.hypothesisClass)) return { ok: false, reasonCode: 'lead_class_underspecified' }
   const method = (lead.method ?? '').trim().toUpperCase(), origin = (lead.origin ?? fallbackOrigin ?? '').trim()
   if (!method || !origin || !lead.pathTemplate?.startsWith('/')) return { ok: false, reasonCode: 'operation_unbound' }
   const segs = lead.pathTemplate.split('/'), params = segs.filter(isPathParamSegment)
-  if (params.length > 1 || (family !== 'intra_tenant_rbac' && params.length === 0)) return { ok: false, reasonCode: 'path_not_single_entity' }
+  const singleEntity = params.length === 1 || (params.length === 0 && family.hypothesisClass === 'intra_tenant_rbac')
+  if (!singleEntity) return { ok: false, reasonCode: 'path_not_single_entity' }
   const path = segs.map(seg => (isPathParamSegment(seg) ? '{id}' : seg)).join('/')
   const roster = personaIds.filter(p => !ANON_IDS.has(p.trim().toLowerCase()))
   const ordered = [...new Set([...lead.requiredPersonas.filter(p => roster.length === 0 || roster.includes(p)), ...roster])].filter(p => !ANON_IDS.has(p.trim().toLowerCase()))
   if (ordered.length < 2) return { ok: false, reasonCode: 'personas_unavailable' }
-  const hypothesisClass: ProveHypothesisClass = family !== 'tenancy' ? family : READ_METHODS.has(method) ? 'tenancy_read' : method === 'DELETE' ? 'tenancy_delete' : 'tenancy_write'
+  const hypothesisClass = resolveHypothesisClass(lead.vulnClass, { origin, method, path })!.hypothesisClass
   return { ok: true, args: { hypothesisClass, victimPersona: ordered[0]!, attackerPersona: ordered[1]!, target: { origin, method, path } } }
 }
 
@@ -400,6 +480,19 @@ function buildProofPersistDraft(out: CompiledProofOutcome, probe: RecordedReques
   }
 }
 
+/** JSON pointer -> dot-separated field path (`field_scope_rls` `fieldPath`). */
+const pointerToDotPath = (pointer: string): string =>
+  pointer.split('/').slice(1).map(k => k.replace(/~1/g, '/').replace(/~0/g, '~')).join('.')
+
+/** Wire-envelope compiler options for a spec: target headers / body (probe body) / class-specific slot. */
+function envelopeOptions(spec: ProveHypothesisSpec): Partial<ProveHypothesisClassOptions> {
+  const t = spec.target, slotOption = t.slotPath ? SLOT_OPTION_BY_CLASS[spec.hypothesisClass] : undefined
+  return {
+    ...(t.headers ? { headers: t.headers } : {}), ...(t.body !== undefined ? { probeBody: t.body } : {}),
+    ...(slotOption && t.slotPath ? { [slotOption]: slotOption === 'fieldPath' ? pointerToDotPath(t.slotPath) : t.slotPath } : {}),
+  }
+}
+
 /** Compiler transport over the live broker: probe arms are probe traffic, setup / control arms stay provenance-only. */
 const liveCompilerTransport = (transport: Option7HttpTransport): ProofCompilerTransport => async req => {
   const res = await transport({
@@ -432,7 +525,11 @@ export function createLiveProveHypothesisHost(deps: LiveProveHypothesisDeps): Pr
     if (armOnly.has(spec.attackerPersona.trim().toLowerCase())) return settle({ ...base, status: 'precondition_unsynthesizable', reasonCode: 'attacker_persona_arm_only', steps: [], ledger: registry.scopedLedger(env.planId) })
     factory.learnFromCatalog() // the catalog grows with live traffic: refresh unattested create recipes before planning
     const out = await executeProofPlan({
-      spec, options: { planId: env.planId, ...(deps.hostRolePremises && deps.hostRolePremises.length > 0 ? { hostRolePremises: deps.hostRolePremises } : {}) },
+      spec,
+      options: {
+        planId: env.planId, ...envelopeOptions(spec),
+        ...(deps.hostRolePremises && deps.hostRolePremises.length > 0 ? { hostRolePremises: deps.hostRolePremises } : {}),
+      },
       factory, registry, transport: send, personas: deps.personas, getRecordedExchanges: deps.getRecordedExchanges, runId: deps.runId, ...(deps.kisSink ? { kisSink: deps.kisSink } : {}),
     })
     const result: ProveHypothesisResult = { ...base, status: out.status, reasonCode: out.reasonCode, steps: out.steps, ledger: out.ledger }

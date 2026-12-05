@@ -104,3 +104,12 @@ export function resolveSpaCrawlMaxPages(crawlBudget: number, hostsTotal: number)
   const ceiling = hostsTotal <= 3 ? 24 : hostsTotal <= 8 ? 16 : 10
   return Math.min(ceiling, Math.max(1, Math.floor(crawlBudget / 2)))
 }
+
+/** The URL origin of `origin`, or the raw value unchanged when it does not parse as a URL. */
+export function originOrRaw(origin: string): string {
+  try {
+    return new URL(origin).origin
+  } catch {
+    return origin
+  }
+}

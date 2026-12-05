@@ -45,6 +45,7 @@ import { toolNamesFor, toolOutcomeOf, VERDICT_TOOLS } from './tools/index.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import { consumeSourceCallSlot, createSourceCallBudgetState, isSourceCallTool, recordSourceBudgetWireProgress, sourceCallSignature } from './source-call-budgets.ts'
 import type { SpendController } from './spend-controller.ts'
+import { runtimeConfigEnv } from '../core/config/index.ts'
 
 /** Lead operation normalization lives in `lead-operation-binding.ts` (800-line split); re-exported for hunter callers. */
 export { normalizeHunterOperation, type HunterLeadOperation } from './lead-operation-binding.ts'
@@ -422,7 +423,7 @@ export interface HunterPhaseBudget {
 }
 
 const envNumber = (env: Readonly<Record<string, string | undefined>> | undefined, key: string): number | undefined => {
-  const raw = (env ?? process.env)[key]?.trim()
+  const raw = (env ?? runtimeConfigEnv())[key]?.trim()
   const n = raw ? Number(raw) : NaN
   return Number.isFinite(n) ? n : undefined
 }

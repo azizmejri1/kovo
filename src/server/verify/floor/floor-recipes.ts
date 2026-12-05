@@ -50,21 +50,16 @@
  * `floor-recipe-engine.ts::executeFloorRecipeById`); `wiredRecipeForSpecKind` is the single source
  * of truth for the guard.
  */
-import { randomUUID } from 'node:crypto'
 import { buildProofReceipt, defaultHostMintedOracle, exactPathnameOf } from '../../proof-receipt.ts'
 import type {
   HostMintedRedirectCanary,
   HostStampedBooleanPair,
   ProofReceipt,
-  ReceiptBrowserTrace,
-  ReceiptOobEvent,
-  ReceiptTranscript,
-  ReceiptTranscriptEntry,
 } from '../../proof-receipt.ts'
 import { settleFloorRecipeVerdict } from '../../kernel/floor/recipe-verdicts.ts'
-import type { FloorRecipeFailureCode, FloorRequireSide } from '../../kernel/floor/recipe-verdicts.ts'
+import type { FloorRecipeFailureCode } from '../../kernel/floor/recipe-verdicts.ts'
 import type { ImpactStep } from '../../oracle-invariants.ts'
-import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../../boundary/transport/broker.ts'
+import type { BrokerExchangeResult } from '../../boundary/transport/broker.ts'
 import type {
   BrowserSinkArgs,
   ConservedBalanceArgs,
@@ -74,11 +69,8 @@ import type {
   Cut3FloorRecipeId,
   FloorActor,
   FloorArm,
-  FloorBrowserInput,
-  FloorBrowserSessionResult,
   FloorBrowserStep,
   FloorExchange,
-  FloorOobQuery,
   FloorRecipe,
   FloorRecipeArgs,
   FloorRecipeArgsMap,
@@ -88,9 +80,6 @@ import type {
   FloorRecipeId,
   FloorRecipeRunResult,
   FloorRecipeStep,
-  FloorRestoreCallback,
-  FloorRestoreDegradationEvent,
-  FloorRestoreHandle,
   PersistedMutationArgs,
   RedirectArgs,
 } from './floor-recipes-types.ts'
@@ -108,12 +97,18 @@ import {
   targetOf,
 } from './floor-recipes-core.ts'
 import type { FloorRecipeDefinition } from './floor-recipes-core.ts'
-import { browserSink, injectionFingerprint } from './floor-recipes-browser.ts'
+import { SIMPLE_BROWSER_ACTIONS, browserSink, injectionFingerprint, isProtocolBrowserSpec } from './floor-recipes-browser.ts'
 import { accessBoundary, booleanOrTiming, disclosure, oobCallback } from './floor-recipes-http.ts'
+import { ANONYMOUS_ACTOR_HANDLES, RecipeContextBase } from './floor-recipes-context.ts'
+import { deriveBaselineRestoreBody } from './floor-recipes-snapshot.ts'
+import { buildBrokerFloorRecipeDeps } from './floor-recipes-broker.ts'
+import type { FloorRecipeBrokerOptions } from './floor-recipes-broker.ts'
 
 export type { FloorRecipeFailure, FloorRecipeFailureCode, FloorRecipeRequireFailure, FloorRequireSide } from '../../kernel/floor/recipe-verdicts.ts'
 export { CUT3_FLOOR_RECIPE_IDS, RETIRED_FLOOR_RECIPE_IDS, RETIRED_FLOOR_RECIPE_ID_SET } from './floor-recipes-types.ts'
 export { wiredRecipeForSpecKind } from './floor-recipes-speckind.ts'
+export { isProtocolBrowserSpec } from './floor-recipes-browser.ts'
+export type { FloorRecipeBrokerOptions } from './floor-recipes-broker.ts'
 export type {
   FloorRecipeId,
   Cut3FloorRecipeId,
@@ -184,15 +179,6 @@ export interface FloorRequestSpec {
   hostBooleanPair?: HostStampedBooleanPair; hostRedirectCanary?: HostMintedRedirectCanary
 }
 
-/** Host-only race-runner stamp `sendBurst` puts on every exchange of one synchronized burst. */
-interface HostRaceBatchStamp {
-  /** Host-minted (`race_<uuid>`), one per burst; never sourced from deps, recipe args, or the target. */
-  raceBatchId: string
-  /** Host clock when the batch was dispatched to the race runner (epoch ms). */
-  startedAt: number
-  /** Host clock when the race runner returned the batch (epoch ms). */
-  endedAt: number
-}
 
 /** Hard bound: no recipe may exceed this many exchanges in one run. */
 export const MAX_FLOOR_RECIPE_STEPS = 16
@@ -204,53 +190,15 @@ export const MIN_RACE_BURST = 2
 // Context implementation
 // ---------------------------------------------------------------------------
 
-interface RecordedMissing {
-  roles: string[]
-  side: FloorRequireSide
-  message: string
-}
-
-function inferRequireSide(role: string): FloorRequireSide {
-  if (/control|baseline|entitled|reset/i.test(role)) return 'control'
-  if (/probe|tautology|contradiction|burst|sink|callback/i.test(role)) return 'probe'
-  return 'harness'
-}
-
 const MAX_FLOOR_RESTORE_STEPS = 4
 
-class RecipeContext implements FloorRecipeContext {
-  readonly runId: string
-  readonly args: FloorRecipeArgs
-  readonly steps: FloorRecipeStep[] = []
-  readonly missing: RecordedMissing[] = []
-  readonly restoreDegradations: FloorRestoreDegradationEvent[] = []
-  private readonly deps: FloorRecipeDeps
-  private readonly entries: ReceiptTranscriptEntry[] = []
-  private readonly oobEvents: ReceiptOobEvent[] = []
-  private readonly traces: ReceiptBrowserTrace[] = []
-  private readonly restores: Array<{ fn: FloorRestoreCallback; meta?: FloorRestoreHandle }> = []
-  private exchangeCount = 0
-  private cleanupCount = 0
-
+/** The host recipe context; the facade owns the step projection and the exchange budgets. */
+class RecipeContext extends RecipeContextBase {
   constructor(args: FloorRecipeArgs, deps: FloorRecipeDeps) {
-    const cleanRunId = typeof deps.runId === 'string' ? deps.runId.trim() : ''
-    if (!cleanRunId) throw new Error('FloorRecipeDeps.runId is required (silent synthetic runId fallback is forbidden).')
-    this.runId = cleanRunId
-    this.args = args
-    this.deps = deps
+    super(args, deps, { maxSteps: MAX_FLOOR_RECIPE_STEPS, maxRestoreSteps: MAX_FLOOR_RESTORE_STEPS })
   }
 
-  get exchangeIds(): string[] { return this.steps.map(step => step.exchangeId) }
-  get oobEventIds(): string[] { return this.oobEvents.map(event => event.id) }
-  bindEntryStamps(exchangeId: string, stamps: Partial<Pick<ReceiptTranscriptEntry, 'hostBooleanPair' | 'hostRedirectCanaryHost' | 'hostRedirectCanary' | 'hostTimingChallenge'>>): void {
-    const idx = this.entries.findIndex(e => e.exchangeId === exchangeId)
-    if (idx >= 0) this.entries[idx] = { ...this.entries[idx]!, ...stamps }
-  }
-  transcript(): ReceiptTranscript {
-    return { runId: this.runId, entries: [...this.entries], oobEvents: [...this.oobEvents], ...(this.traces.length > 0 ? { browserTraces: [...this.traces] } : {}) }
-  }
-
-  private buildRecordedStep(
+  protected buildRecordedStep(
     spec: FloorRequestSpec,
     exchange: FloorExchange,
     index: number,
@@ -293,280 +241,6 @@ class RecipeContext implements FloorRecipeContext {
       step,
     }
   }
-
-  /**
-   * `race` is stamped only by `sendBurst` (never by the recipe, deps fixture, or target response):
-   * the host-minted batch id plus the host clock's dispatch/completion bounds for the batch, which
-   * mark the entry as one exchange of a host race-runner burst (`op: 'race'`).
-   */
-  private recordExchange(spec: FloorRequestSpec, exchange: FloorExchange, index: number, measuredDurationMs?: number, race?: HostRaceBatchStamp): FloorRecipeStep {
-    const rawId = exchange.exchangeId
-      ?? this.deps.nextExchangeId?.()
-      ?? `fr-${index}`
-    const exchangeId = this.entries.some(e => e.exchangeId === rawId) ? `${rawId}-${index}` : rawId
-    const recorded = this.buildRecordedStep(spec, exchange, index, exchangeId)
-    this.steps.push(recorded)
-    this.entries.push({
-      exchangeId,
-      origin: this.args.origin,
-      step: recorded.step,
-      durationMs: exchange.durationMs ?? measuredDurationMs ?? 0,
-      carrierText: exchange.carrierText ?? carrierTextOf(spec),
-      evidenceRole: spec.role,
-      ...(spec.hostBooleanPair ? { hostBooleanPair: spec.hostBooleanPair } : {}),
-      ...(spec.hostRedirectCanary ? { hostRedirectCanaryHost: spec.hostRedirectCanary.host, hostRedirectCanary: spec.hostRedirectCanary } : {}),
-      ...(race ? { op: 'race', raceBatchId: race.raceBatchId, startedAt: race.startedAt, endedAt: race.endedAt } : {}),
-    })
-    return recorded
-  }
-
-  /**
-   * Best-effort non-transcript read used before `baseline_write` so a mutating recipe can capture
-   * the owner's pre-test value for `finally` restoration without altering receipt transcripts.
-   */
-  async readPreBaselineSnapshot(spec: FloorRequestSpec): Promise<FloorExchange | null> {
-    if (!spec.pathAndQuery.trim()) return null
-    try {
-      return await this.deps.request(spec)
-    } catch {
-      return null
-    }
-  }
-
-  registerRestore(fn: FloorRestoreCallback, meta?: FloorRestoreHandle): void {
-    this.restores.push({ fn, meta })
-  }
-
-  private async sendCleanup(
-    spec: FloorRequestSpec,
-    options: { recordInTranscript?: boolean } = {},
-  ): Promise<FloorRecipeStep> {
-    if (this.cleanupCount >= MAX_FLOOR_RESTORE_STEPS) {
-      throw new Error(`Cleanup exceeded the ${MAX_FLOOR_RESTORE_STEPS}-exchange restore budget.`)
-    }
-    if (!spec.pathAndQuery.trim()) {
-      throw new Error(`Cleanup sent an empty path for role ${spec.role}.`)
-    }
-    this.cleanupCount += 1
-    const startedAt = Date.now()
-    const sender = this.deps.cleanupRequest ?? this.deps.request
-    const exchange = await sender(spec)
-    const durationMs = Math.max(0, Date.now() - startedAt)
-    if (options.recordInTranscript) {
-      this.exchangeCount += 1
-      return this.recordExchange(spec, exchange, this.exchangeCount, durationMs)
-    }
-    const exchangeId = exchange.exchangeId ?? `fr-cleanup-${this.cleanupCount}`
-    return this.buildRecordedStep(spec, exchange, this.cleanupCount, exchangeId)
-  }
-
-  async drainRestores(recipeId: FloorRecipeId): Promise<void> {
-    if (this.restores.length === 0) return
-    const pending = [...this.restores].reverse()
-    this.restores.length = 0
-    for (const item of pending) {
-      let lastSpec: FloorRequestSpec | undefined
-      let failedReason: string | null = null
-      let failedStatus: number | null | undefined
-      try {
-        const result = await item.fn({
-          sendCleanup: async (spec, opts) => {
-            lastSpec = spec
-            return this.sendCleanup(spec, opts)
-          },
-        })
-        if (result && !isSuccess(result)) {
-          failedStatus = result.exchange.status
-          failedReason = `State restore returned non-2xx status (${result.exchange.status ?? 'no status'}).`
-        }
-      } catch (err) {
-        failedReason = err instanceof Error ? err.message.slice(0, 300) : String(err).slice(0, 300)
-      }
-      if (failedReason !== null) {
-        const actor = item.meta?.actor ?? lastSpec?.actor
-        let sessionInvalidated = false
-        let sessionReminted = false
-        if (actor && !ANONYMOUS_ACTOR_HANDLES.has(actor.handle.trim().toLowerCase()) && this.deps.invalidatePersonaSession) {
-          try {
-            const outcome = await this.deps.invalidatePersonaSession(actor)
-            sessionInvalidated = Boolean(outcome?.invalidated)
-            sessionReminted = Boolean(outcome?.reminted)
-          } catch {
-            // Session invalidation failure is itself captured by the degradation event below.
-          }
-        }
-        const event: FloorRestoreDegradationEvent = {
-          recipeId,
-          role: item.meta?.role ?? lastSpec?.role ?? 'state_restore',
-          actorHandle: actor?.handle ?? 'anonymous',
-          origin: this.args.origin,
-          method: (item.meta?.method ?? lastSpec?.method ?? this.args.method).toUpperCase(),
-          pathAndQuery: item.meta?.pathAndQuery ?? lastSpec?.pathAndQuery ?? this.args.pathAndQuery,
-          reason: failedReason,
-          ...(failedStatus !== undefined ? { status: failedStatus } : {}),
-          sessionInvalidated,
-          sessionReminted,
-        }
-        this.restoreDegradations.push(event)
-        try {
-          this.deps.onRestoreDegradation?.(event)
-        } catch {
-          // Degradation telemetry must never mask the primary recipe result.
-        }
-      }
-    }
-  }
-
-  async send(spec: FloorRequestSpec): Promise<FloorRecipeStep> {
-    if (this.exchangeCount >= MAX_FLOOR_RECIPE_STEPS) {
-      throw new FloorRecipeAbort(
-        'step_budget_exceeded',
-        `Recipe exceeded the ${MAX_FLOOR_RECIPE_STEPS}-exchange budget.`,
-        ['step_budget'],
-      )
-    }
-    if (!spec.pathAndQuery.trim()) {
-      throw new FloorRecipeAbort('recipe_error', `Recipe sent an empty path for role ${spec.role}.`, [spec.role])
-    }
-    this.exchangeCount += 1
-    const index = this.exchangeCount
-    const startedAt = Date.now()
-    const exchange = await this.deps.request(spec)
-    return this.recordExchange(spec, exchange, index, Math.max(0, Date.now() - startedAt))
-  }
-
-  async sendBurst(specs: readonly FloorRequestSpec[]): Promise<FloorRecipeStep[]> {
-    if (specs.length === 0) return []
-    if (this.exchangeCount + specs.length > MAX_FLOOR_RECIPE_STEPS) {
-      throw new FloorRecipeAbort(
-        'step_budget_exceeded',
-        `Recipe exceeded the ${MAX_FLOOR_RECIPE_STEPS}-exchange budget.`,
-        ['step_budget'],
-      )
-    }
-    for (const spec of specs) {
-      if (!spec.pathAndQuery.trim()) {
-        throw new FloorRecipeAbort('recipe_error', `Recipe sent an empty path for role ${spec.role}.`, [spec.role])
-      }
-    }
-    const startIndex = this.exchangeCount + 1
-    this.exchangeCount += specs.length
-    // C-5: one host-minted batch id per synchronized burst, stamped on every burst entry together
-    // with the host clock's dispatch/completion bounds, so the conserved_balance receipt rule can
-    // prove the mutations ran in ONE host race-runner batch. The unsynchronized `Promise.all`
-    // fallback is not the race runner and stays unstamped (the receipt rule then fails closed).
-    if (!this.deps.burst) {
-      const exchanges = await Promise.all(specs.map(spec => Promise.resolve(this.deps.request(spec))))
-      return specs.map((spec, idx) => this.recordExchange(spec, exchanges[idx]!, startIndex + idx))
-    }
-    const raceBatchId = `race_${randomUUID()}`
-    const startedAt = Date.now()
-    const exchanges = await this.deps.burst(specs)
-    const race: HostRaceBatchStamp = { raceBatchId, startedAt, endedAt: Math.max(startedAt, Date.now()) }
-    return specs.map((spec, idx) => this.recordExchange(spec, exchanges[idx]!, startIndex + idx, undefined, race))
-  }
-
-  async oob(query: FloorOobQuery): Promise<ReceiptOobEvent | null> {
-    const event = this.deps.oob ? await this.deps.oob(query) : null
-    if (event && !this.oobEvents.some(existing => existing.id === event.id)) this.oobEvents.push(event)
-    return event
-  }
-
-  async browser(input: FloorBrowserInput): Promise<ReceiptBrowserTrace | null> {
-    const trace = this.deps.browserTrace ? await this.deps.browserTrace(input) : null
-    if (trace && !this.traces.some(existing => existing.id === trace.id)) this.traces.push(trace)
-    return trace
-  }
-
-  async browserSession(input: {
-    origin: string
-    steps: readonly FloorBrowserStep[]
-    canaryToken: string
-    actor: FloorActor
-  }): Promise<FloorBrowserSessionResult | null> {
-    const result = this.deps.browserSession ? await this.deps.browserSession(input) : null
-    if (result) for (const trace of [...result.traces, ...(result.cleanTraces ?? []).map(clean => ({ ...clean, sinks: [] }))]) {
-      if (!this.traces.some(existing => existing.id === trace.id)) this.traces.push(trace)
-    }
-    return result
-  }
-
-  require(condition: boolean, role: string, message: string, side?: FloorRequireSide): boolean {
-    if (!condition) this.missing.push({ roles: [role], side: side ?? inferRequireSide(role), message })
-    return condition
-  }
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
-}
-
-function trailingResourceId(pathAndQuery: string): string | null {
-  const segments = pathOnly(pathAndQuery).split('/').filter(Boolean)
-  return segments.length > 0 ? segments[segments.length - 1]! : null
-}
-
-function findSnapshotRecord(
-  json: unknown,
-  targetKeys: readonly string[],
-  resourceId: string | null,
-): Record<string, unknown> | null {
-  const hasAnyKey = (obj: Record<string, unknown>) =>
-    targetKeys.some(key => Object.prototype.hasOwnProperty.call(obj, key) && obj[key] !== undefined)
-
-  if (Array.isArray(json)) {
-    const records = json.filter(isPlainRecord)
-    if (resourceId) {
-      const matched = records.find(rec =>
-        String(rec.id ?? rec._id ?? rec.uuid ?? rec.slug ?? '') === resourceId && hasAnyKey(rec))
-      if (matched) return matched
-    }
-    if (records.length === 1 && hasAnyKey(records[0]!)) return records[0]!
-    return null
-  }
-  if (!isPlainRecord(json)) return null
-  if (hasAnyKey(json)) return json
-  for (const wrapperKey of ['data', 'item', 'record', 'result']) {
-    const nested = findSnapshotRecord(json[wrapperKey], targetKeys, resourceId)
-    if (nested) return nested
-  }
-  for (const value of Object.values(json)) {
-    if (Array.isArray(value)) {
-      const nested = findSnapshotRecord(value, targetKeys, resourceId)
-      if (nested) return nested
-    }
-  }
-  return null
-}
-
-function deriveBaselineRestoreBody(
-  baselineWrite: NonNullable<PersistedMutationArgs['baselineWrite']>,
-  probeBody: Record<string, unknown>,
-  pathAndQuery: string,
-  snapshots: readonly unknown[],
-): Record<string, unknown> {
-  if (baselineWrite.restoreBody) return { ...baselineWrite.restoreBody }
-  const targetKeys = [...new Set([
-    ...(baselineWrite.field ? [baselineWrite.field] : []),
-    ...Object.keys(probeBody),
-    ...Object.keys(baselineWrite.body),
-  ])]
-  const resourceId = trailingResourceId(pathAndQuery)
-  for (const snapshot of snapshots) {
-    if (snapshot === undefined) continue
-    const record = findSnapshotRecord(snapshot, targetKeys, resourceId)
-    if (!record) continue
-    const restored: Record<string, unknown> = { ...baselineWrite.body }
-    let applied = false
-    for (const key of targetKeys) {
-      if (Object.prototype.hasOwnProperty.call(record, key) && record[key] !== undefined) {
-        restored[key] = record[key]
-        applied = true
-      }
-    }
-    if (applied) return restored
-  }
-  return { ...baselineWrite.body }
 }
 
 /**
@@ -720,24 +394,6 @@ const redirect = defineRecipe<RedirectArgs>('redirect', async (args, ctx) => {
   })
 })
 
-const SIMPLE_BROWSER_ACTIONS = new Set(['navigate', 'fill', 'click', 'dom_xss_sink_hook'])
-
-/**
- * True when a browser spec carries a protocol proof (postMessage origin check, credentialed
- * cross-origin fetch, built-in DOM/storage assertion). Those stay on the framework verifier; only
- * navigate/fill/click DOM-sink proofs map onto the `browser_sink` recipe.
- */
-export function isProtocolBrowserSpec(steps: ReadonlyArray<Record<string, unknown>> | undefined): boolean {
-  if (!steps || steps.length === 0) return false
-  return steps.some(step => {
-    const action = typeof step.action === 'string' ? step.action : 'navigate'
-    if (!SIMPLE_BROWSER_ACTIONS.has(action)) return true
-    return step.builtinCheck !== undefined ||
-      step.fetchTarget !== undefined ||
-      step.postMessagePayload !== undefined ||
-      step.postMessageOrigin !== undefined
-  })
-}
 
 /** Map a navigate/fill/click `browser_chain` spec onto the browser_sink recipe envelope. */
 export function browserSinkEnvelopeFromSteps(input: {
@@ -1000,43 +656,6 @@ function fallbackReceipt(args: FloorRecipeArgs, exchangeIds: readonly string[], 
 // Layer-1 broker adapter (production `FloorRecipeDeps`)
 // ---------------------------------------------------------------------------
 
-/** Persona handles the broker treats as unauthenticated. */
-const ANONYMOUS_ACTOR_HANDLES = new Set(['', 'anon', 'anonymous', 'guest', 'public', 'unauthenticated'])
-
-const BROKER_HTTP_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'])
-
-export interface FloorRecipeBrokerOptions {
-  broker: RequestBroker
-  grant: Grant
-  signal: AbortSignal
-  /** Assignment origin every recipe exchange is sent to. */
-  origin: string
-  /** R3-16 (C2): Mandatory host runId for per-run HMAC nonce ledger binding (throws if empty). */
-  runId: string
-  assignmentId?: string
-  /**
-   * Probe class carried on every brokered request. The broker uses it for the same policy,
-   * evidence and telemetry it applies to a probe exchange (`5xx` evidence, tracer tags, logs).
-   */
-  probeClass?: string
-  /** Run-scoped headers (staging tenant/run tag) every exchange inherits. */
-  headers?: Record<string, string>
-  /** Host recorder; its return value is the persisted exchange id the receipt cites. */
-  recordExchange?: (exchange: BrokerExchangeResult) => string | void
-  /** Reflection canary header for probes that prove in-band execution. */
-  traceId?: string
-  /** Durable callback lookup (Layer-2 relay) for `oob_callback` recipes. */
-  oob?: FloorRecipeDeps['oob']
-  /** Brokers authenticate by persona handle; recipes name their actors by handle. */
-  personaFor?: (actor: FloorActor) => string | null
-  /** Independent bounded timeout in ms for `finally`-guarded cleanup/restore requests (default 5000ms). */
-  cleanupTimeoutMs?: number
-  /** Optional observer for structured restore degradation events. */
-  onRestoreDegradation?: (event: FloorRestoreDegradationEvent) => void
-  /** Test seam: override the exchange projection (never used in production). */
-  mapExchange?: (exchange: BrokerExchangeResult, spec: FloorRequestSpec) => Omit<FloorExchange, 'exchangeId'>
-}
-
 /**
  * Map one host-recorded broker exchange onto the recipe's Layer-1 view. JSON is parsed only when the
  * broker says the wire body was JSON, so an HTML error page is never mistaken for a record.
@@ -1070,97 +689,5 @@ export function exchangeToFloorExchange(
  * receipt cites persisted exchange ids.
  */
 export function brokerFloorRecipeDeps(options: FloorRecipeBrokerOptions): FloorRecipeDeps {
-  const cleanRunId = typeof options.runId === 'string' ? options.runId.trim() : ''
-  if (!cleanRunId) throw new Error('FloorRecipeBrokerOptions.runId is required (silent synthetic runId fallback is forbidden).')
-  const personaFor = options.personaFor
-    ?? ((actor: FloorActor) => (ANONYMOUS_ACTOR_HANDLES.has(actor.handle.trim().toLowerCase()) ? null : actor.handle))
-  const toBrokerRequest = (spec: FloorRequestSpec): BrokerHttpRequest => {
-    const method = spec.method.toUpperCase()
-    if (!BROKER_HTTP_METHODS.has(method)) {
-      throw new FloorRecipeAbort('recipe_error', `Recipe asked for unsupported method ${method}.`, [spec.role])
-    }
-    const persona = personaFor(spec.actor)
-    const body = spec.textBody ?? (spec.jsonBody !== undefined ? JSON.stringify(spec.jsonBody) : undefined)
-    const headers = { ...(options.headers ?? {}), ...(spec.headers ?? {}) }
-    return {
-      origin: options.origin,
-      method: method as BrokerHttpRequest['method'],
-      pathAndQuery: spec.pathAndQuery,
-      ...(Object.keys(headers).length > 0 ? { headers } : {}),
-      ...(persona ? { persona } : {}),
-      ...(body !== undefined ? { body } : {}),
-      ...(options.probeClass ? { probeClass: options.probeClass } : {}),
-      ...(options.runId ? { runId: options.runId } : {}),
-      ...(options.assignmentId ? { assignmentId: options.assignmentId } : {}),
-      ...(options.traceId ? { traceId: options.traceId } : {}),
-      ...(spec.session ? { session: spec.session } : {}),
-      ...(spec.csrfBind ? { csrfBind: true as never } : {}),
-      followRedirects: false,
-    }
-  }
-  const project = (exchange: BrokerExchangeResult, spec: FloorRequestSpec): FloorExchange => {
-    const exchangeId = options.recordExchange?.(exchange)
-    const projected = options.mapExchange
-      ? options.mapExchange(exchange, spec)
-      : exchangeToFloorExchange(exchange, spec)
-    return {
-      ...projected,
-      ...(typeof exchangeId === 'string' && exchangeId ? { exchangeId } : {}),
-    }
-  }
-  return {
-    runId: cleanRunId,
-    async request(spec: FloorRequestSpec): Promise<FloorExchange> {
-      const exchange = await options.broker.executeHttp(toBrokerRequest(spec), options.grant, options.signal)
-      return project(exchange, spec)
-    },
-    async cleanupRequest(spec: FloorRequestSpec): Promise<FloorExchange> {
-      const exchange = await options.broker.executeCleanupHttp(
-        toBrokerRequest(spec),
-        options.grant,
-        ...(options.cleanupTimeoutMs !== undefined ? [{ timeoutMs: options.cleanupTimeoutMs }] : []),
-      )
-      return project(exchange, spec)
-    },
-    async invalidatePersonaSession(actor: FloorActor): Promise<{ invalidated: boolean; reminted: boolean }> {
-      const persona = personaFor(actor)
-      if (!persona) return { invalidated: false, reminted: false }
-      const outcome = await options.broker.invalidateAndRemintPersonaSession({
-        personaHandle: persona,
-        runId: options.runId,
-        origin: options.origin,
-        grant: options.grant,
-      })
-      return {
-        invalidated: outcome.invalidatedJars > 0 || outcome.reminted,
-        reminted: outcome.reminted,
-      }
-    },
-    onRestoreDegradation(event: FloorRestoreDegradationEvent): void {
-      options.broker.emitRestoreDegradationEvent({
-        runId: options.runId,
-        grant: options.grant,
-        message: `Floor recipe ${event.recipeId} state restore failed for ${event.actorHandle} on ${event.method} ${event.pathAndQuery}: ${event.reason}`,
-        detail: {
-          recipeId: event.recipeId,
-          role: event.role,
-          actorHandle: event.actorHandle,
-          origin: event.origin,
-          method: event.method,
-          pathAndQuery: event.pathAndQuery,
-          reason: event.reason,
-          ...(event.status !== undefined ? { status: event.status } : {}),
-          sessionInvalidated: event.sessionInvalidated,
-          sessionReminted: event.sessionReminted,
-        },
-      })
-      options.onRestoreDegradation?.(event)
-    },
-    async burst(specs: readonly FloorRequestSpec[]): Promise<FloorExchange[]> {
-      const brokerReqs = specs.map(toBrokerRequest)
-      const burstResult = await options.broker.executeRaceBurst(brokerReqs, options.grant, options.signal)
-      return specs.map((spec, idx) => project(burstResult.results[idx]!, spec))
-    },
-    ...(options.oob ? { oob: options.oob } : {}),
-  }
+  return buildBrokerFloorRecipeDeps(options, exchangeToFloorExchange)
 }

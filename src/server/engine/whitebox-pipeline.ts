@@ -45,6 +45,7 @@ import { planWhiteBoxHypothesesDetailed, type WhiteBoxPlanInput, type WhiteBoxPl
 import type { WireExemplar } from './wire-template-catalog.ts'
 import { DEFAULT_MAX_WORKFLOW_PLANS, synthesizeWorkflowPlans, type RoleRestrictionPremise, type WorkflowPlan } from './workflow-synthesizer.ts'
 import { workspaceDependencyClosure, type WorkspaceAppUnit } from './workspace-apps.ts'
+import { runtimeConfigEnv } from '../core/config/index.ts'
 
 export const WB_STATIC_MATRIX_EVENT = 'v9.option7.wb_static_matrix'
 
@@ -572,7 +573,7 @@ function synthesizeWhiteBoxWorkflows(input: {
  * degrades to the plain planner and is surfaced through `matrixStats.error` (no silent fallback).
  */
 export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise<WhiteBoxPipelineResult> {
-  const startedAt = Date.now(), env = input.env ?? process.env, hunters = input.llmAudit === 'hunters'
+  const startedAt = Date.now(), env = input.env ?? runtimeConfigEnv(), hunters = input.llmAudit === 'hunters'
   let matrix: WorkspaceAuditMatrix | null = null, error: string | undefined
   const layout = detectRepoLayout(input.repoDir)
   try { matrix = buildWorkspaceAuditMatrix(input.repoDir, { layout }) } catch (err) { error = `static_matrix: ${errText(err)}` }

@@ -33,6 +33,7 @@ import {
   jsHarvest,
   secretScan,
 } from '../worker/analyzers.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 /**
  * CPU-load-resilient complexity guard (not a wall-clock benchmark). Every DoS case pairs
@@ -161,8 +162,7 @@ describe('R2-H-23: jsHarvest nesting guard, iterative walk, linear regexes & chi
       ].join('\n'),
     )
 
-    const prevSecret = process.env.KOVO_WS19_TEST_SECRET
-    process.env.KOVO_WS19_TEST_SECRET = 'must-never-leak-to-child'
+    const secretEnv = withEnv({ KOVO_WS19_TEST_SECRET: 'must-never-leak-to-child' })
     const pool = new UntrustedComputePool({
       isolation: 'process',
       maxConcurrency: 1,
@@ -209,8 +209,7 @@ describe('R2-H-23: jsHarvest nesting guard, iterative walk, linear regexes & chi
       const afterTimeout = await pool.run<{ echoed: string }>('echo', 'after-timeout')
       assert.equal(afterTimeout.echoed, 'after-timeout')
     } finally {
-      if (prevSecret === undefined) delete process.env.KOVO_WS19_TEST_SECRET
-      else process.env.KOVO_WS19_TEST_SECRET = prevSecret
+      secretEnv[Symbol.dispose]()
     }
 
     // 5. Real jsHarvestInWorker runs in the shared disposable child process pool

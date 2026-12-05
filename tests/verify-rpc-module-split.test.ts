@@ -18,6 +18,8 @@ import { VerifyRpcExchangeBase } from '../src/server/verify/rpc/verify-rpc-excha
 import { VerifyRpcBrowserOobBase } from '../src/server/verify/rpc/verify-rpc-browser-oob.ts'
 import { VerifyRpcCryptoBase } from '../src/server/verify/rpc/verify-rpc-crypto.ts'
 import { VerifyRpcTranscriptBase } from '../src/server/verify/rpc/verify-rpc-transcript.ts'
+import { VerifyRpcCapabilityBase } from '../src/server/verify/rpc/verify-rpc-capability.ts'
+import { VerifyRpcAsyncPollBase } from '../src/server/verify/rpc/verify-rpc-async-poll.ts'
 
 const PRE_SPLIT_RUNTIME_EXPORTS = [
   'KOVO_VERIFY_STDERR_PREVIEW_MAX_CHARS',
@@ -52,6 +54,8 @@ const PRE_SPLIT_RUNTIME_EXPORTS = [
 
 const CHAIN = [
   VerifyRpcServer,
+  VerifyRpcCapabilityBase,
+  VerifyRpcAsyncPollBase,
   VerifyRpcTranscriptBase,
   VerifyRpcCryptoBase,
   VerifyRpcBrowserOobBase,

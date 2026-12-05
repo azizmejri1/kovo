@@ -29,6 +29,7 @@ import {
 } from '../src/server/runtime/llm/provider-stream.ts'
 import type { NamedSecret } from '../src/server/redact.ts'
 import { Store } from '../src/server/store.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const key = 'inert-provider-fixture-secret-z68'
 const left = key.slice(0, 16)
@@ -65,12 +66,8 @@ function readEvents(text: string) {
 }
 
 function allowLocalModelForTest(t: { after: (fn: () => void) => void }): void {
-  const prev = process.env.KOVO_ALLOW_LOCAL_MODEL
-  process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
-  t.after(() => {
-    if (prev === undefined) delete process.env.KOVO_ALLOW_LOCAL_MODEL
-    else process.env.KOVO_ALLOW_LOCAL_MODEL = prev
-  })
+  const env = withEnv({ KOVO_ALLOW_LOCAL_MODEL: '1' })
+  t.after(() => env[Symbol.dispose]())
 }
 
 test('sanitizes joined Responses tool arguments with API keys and persona secrets while preserving order', async () => {

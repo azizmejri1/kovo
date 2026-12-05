@@ -18,6 +18,7 @@ import {
   parseRequirements, parseYarnLock,
 } from './sca-lockfile-parsers.ts'
 import type { RawDep, ScaAdvisoryRange } from './sca-lockfile-parsers.ts'
+import { runtimeConfigEnv } from '../core/config/index.ts'
 
 export type { ScaAdvisoryRange } from './sca-lockfile-parsers.ts'
 
@@ -280,7 +281,7 @@ export function serializeTrivyRunner(base: TrivyRunner): TrivyRunner {
 const execTrivy: TrivyRunner = (args, opts) => new Promise(resolve => {
   execFile('trivy', [...args], {
     cwd: opts.cwd, timeout: opts.timeoutMs, killSignal: 'SIGKILL', maxBuffer: TRIVY_MAX_BUFFER_BYTES, windowsHide: true,
-    env: { ...process.env, TRIVY_NO_PROGRESS: 'true' },
+    env: { ...runtimeConfigEnv(), TRIVY_NO_PROGRESS: 'true' },
   }, (err, stdout, stderr) => {
     if (!err) { resolve({ ok: true, stdout: String(stdout) }); return }
     const e = err as NodeJS.ErrnoException & { killed?: boolean; signal?: string | null }
@@ -483,7 +484,7 @@ export async function scanAppDependencies(appDir: string, opts: ScaScanOptions =
   const recordKey = (eco: ScaEcosystem, pkg: string, advisory: string): string => `${eco}\u0000${pkg}\u0000${advisory}`
 
   // 1) Trivy (authoritative when it runs).
-  const env = opts.env ?? process.env
+  const env = opts.env ?? runtimeConfigEnv()
   const trivyEnabled = (opts.trivy ?? 'auto') === 'auto' && env.KOVO_SCA_TRIVY !== '0' && env.KOVO_SCA_TRIVY !== 'off'
   const runs: TrivyRunReport[] = []
   if (trivyEnabled && scanDirs.size > 0) {

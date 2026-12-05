@@ -26,6 +26,7 @@ import {
   type RuntimeEnv,
 } from '../core/fx/index.ts'
 import { normalizeRouteTemplate } from '../core/url/route-template.ts'
+import { decodeProtocolRequest } from '../protocol/operation-ir.ts'
 import { redact, redactJsonValue, redactSignedUrlQueryParams, SENSITIVE_HTTP_HEADER_RE, type NamedSecret } from '../redact.ts'
 import { registerRunDisposer } from '../run-disposers.ts'
 import { extractDeepEntityIds, type DeepExtractedEntityId } from './persona-object-ledger.ts'
@@ -62,6 +63,8 @@ export interface WireExemplar {
   readonly responseStatus: number
   readonly extractedEntityIds: readonly DeepExtractedEntityId[]
   readonly personaLabel: string
+  /** Canonical protocol `OperationKey` (`POST /graphql#gql:mutation:createInvoice`): the multiplexed-endpoint identity. */
+  readonly operationKey?: string
 }
 
 export interface WireExemplarCaptureInput {
@@ -369,6 +372,12 @@ export class WireTemplateCatalog {
       ? unwrapOr(mapResult(parseWireJson(input.responseBody), json => extractDeepEntityIds(json, { path: pathTemplate, secrets })), [])
       : []
     const personaLabel = input.personaLabel?.trim() || 'browser'
+    // Decode over the sanitized path (never the raw query) so GraphQL / tRPC batch / JSON-RPC / Next-Action share no key.
+    const operationKey = decodeProtocolRequest({
+      origin, method, path,
+      ...(input.requestHeaders ? { headers: input.requestHeaders } : {}),
+      ...(input.requestBody !== undefined ? { body: input.requestBody } : {}),
+    }).operationKey
     const exemplar: WireExemplar = {
       origin,
       method,
@@ -379,15 +388,9 @@ export class WireTemplateCatalog {
       responseStatus: input.responseStatus,
       extractedEntityIds,
       personaLabel,
+      operationKey,
     }
-    const key = [
-      personaLabel.toLowerCase(),
-      method,
-      origin,
-      pathTemplate,
-      redactedBodySkeleton?.graphqlOperationName ?? '',
-      protocolHeaders.nextAction ?? '',
-    ].join('|')
+    const key = [personaLabel.toLowerCase(), origin, operationKey].join('|')
     const prev = this.exemplars.get(key)
     if (prev) {
       if (exemplarRichness(exemplar) > exemplarRichness(prev)) {

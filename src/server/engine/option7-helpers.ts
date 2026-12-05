@@ -264,12 +264,15 @@ export function buildMintedCapabilitySummaries(
 export const isPlainRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
 export const summarizeText = (value: string): string => (value.length <= 80 ? value : `${value.slice(0, 80)}...`)
 
-export function hasControlOrSpace(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i)
-    if (code <= 0x20 || code === 0x7f) return true
-  }
-  return false
+/** Raw C0 control chars or DEL (NUL, TAB, CR, LF): never valid in any wire field. `hasWhitespace`: any `\s` (valid only in query values). */
+export const hasControlChars = (value: string): boolean => /[\u0000-\u001f\u007f]/.test(value)
+export const hasWhitespace = (value: string): boolean => /\s/u.test(value)
+/** Combined guard for opaque single-token fields (origins, URLs, secrets, persona / class ids). */
+export const hasControlOrSpace = (value: string): boolean => hasControlChars(value) || hasWhitespace(value)
+/** Percent-encode whitespace inside the query component only (path segments with whitespace stay invalid -> null). */
+function encodeQueryWhitespace(pathAndQuery: string): string | null {
+  const q = pathAndQuery.indexOf('?'), pathPart = q < 0 ? pathAndQuery : pathAndQuery.slice(0, q)
+  return hasWhitespace(pathPart) ? null : q < 0 ? pathAndQuery : `${pathPart}${pathAndQuery.slice(q).replace(/\s/gu, encodeURIComponent)}`
 }
 
 export function coerceStringRecord(value: unknown): Record<string, string> {
@@ -329,8 +332,9 @@ export function normalizeHttpOriginAndPath(
   try { parsedOrigin = new URL(originTrimmed) } catch { return errO(`Origin is not a valid URL: ${summarizeText(originTrimmed)}`, 'Include scheme and host, e.g. http://127.0.0.1:PORT.') }
   if (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') return errO(`Unsupported origin protocol '${parsedOrigin.protocol}'.`, 'Use an approved http:// or https:// target origin.')
   if (typeof rawPath !== 'string') return errP('http_send requires path to be a string.', 'Pass a relative path starting with / (e.g. /v1/orgs).')
-  let trimmedPath = rawPath.trim()
-  if (hasControlOrSpace(trimmedPath)) return errP(`Path contains whitespace or control characters: ${summarizeText(trimmedPath)}`, 'URL-encode spaces and remove control characters; pass a clean relative /path.')
+  const encodedPath = hasControlChars(rawPath.trim()) ? null : encodeQueryWhitespace(rawPath.trim())
+  if (encodedPath === null) return errP(`Path contains whitespace or control characters: ${summarizeText(rawPath.trim())}`, 'URL-encode spaces and remove control characters; pass a clean relative /path.')
+  let trimmedPath = encodedPath
   if (trimmedPath.length === 0) trimmedPath = '/'
   else if (trimmedPath.startsWith('http://') || trimmedPath.startsWith('https://')) {
     try {

@@ -71,6 +71,7 @@ import type { ArmScopedPrincipalPolicy, EngineHttpRequest, EngineHttpResponse, N
   Option7RaceTransport, Option7RunResult, Option7TurnDriver, Option7Verifier, RawResponseCapture } from './option7-coordinator.ts'
 import type { GridPersonaPrincipal, GridPrincipal, GridRoute } from './proxy-grid.ts'
 import type { V9Option7ExecutionSeam } from './index.ts'
+import { isLocalLabAllowed } from '../core/config/index.ts'
 
 export { resolveV9RepoDir }
 export { persistConfirmedKernelFinding }
@@ -506,7 +507,7 @@ const createV9BrokerRaceTransport = (e: V9EgressCtx): Option7RaceTransport => as
 }
 
 function makeLocalVerifyBackend(base: WorkerBackend | undefined, allowLocalLab: boolean): WorkerBackend | null {
-  if (!allowLocalLab || process.env.KOVO_ALLOW_LOCAL_LAB !== '1') return base ?? null
+  if (!allowLocalLab || !isLocalLabAllowed()) return base ?? null
   const emptyAst = (r: { engine: 'opengrep' | 'ast-grep'; repo: string; file: string; startLine: number; endLine: number }) =>
     ({ verified: false, engine: r.engine, repo: r.repo, file: r.file, startLine: r.startLine, endLine: r.endLine, matchedLines: [] as number[], codeExcerpt: '', matchCount: 0, durationMs: 1 })
   return {
