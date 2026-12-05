@@ -496,6 +496,7 @@ export function buildVelocityPreamble(prompt, { worktree, readFile = (p) => read
     `- Typecheck ONLY incrementally: \`${INCREMENTAL_TSC_COMMAND}\` (~5s warm vs ~28s cold). If \`.kovo/tsc.tsbuildinfo\` is missing, seed it first with \`bash scripts/wt-new.sh --seed-only .\`.`,
     `- NEVER run the full \`scripts/worker-gate.sh\`; the merge gate runs it once on the merged tree. Validate with ${validate.join(' + ')}.`,
     '- `node_modules` / `worker/node_modules` symlinks are excluded via `.git/info/exclude`; do not spend turns removing them unless `git status --short` lists them as untracked.',
+    '- Before committing, run `npm run fmt:write` (oxfmt on your new / already-canonical changed files) then `npm run fmt:check`; in legacy files only wrap the lines you add to <=140 chars — never mass-reformat untouched files.',
     `- Test parallelism is capped (\`KOVO_FAST_TEST_JOBS=${workerEnv.KOVO_FAST_TEST_JOBS}\`) so worker runs never starve the main merge gate.`,
   ]
   if (headroom.length > 0) {

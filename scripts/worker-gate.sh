@@ -174,6 +174,18 @@ static_checks_declare() {
   if [[ -f scripts/check-architecture-ratchets.ts && -f scripts/architecture-ratchets-baseline.json ]]; then
     static_check "architecture anti-entropy ratchets (G2/G3/G4/G5/G7 monotone)" node scripts/check-architecture-ratchets.ts
   fi
+  # OXFMT-SETUP step 1 changed-files formatter gate (<0.5s): new + already-canonical changed files must be
+  # oxfmt-canonical; legacy files only fail on NEW >140-char packed lines; kernel files are skipped. Exports
+  # main(). Registered only when the tree ships the script, config and binary (synthetic fixture mini-repos
+  # copy worker-gate.sh without them). No explicit base -> the script's main/origin/main/HEAD~1 fallback.
+  if [[ -f scripts/check-oxfmt-changed.mjs && -f .oxfmtrc.json && -x node_modules/.bin/oxfmt ]]; then
+    local fmt_base="${KOVO_GATE_BASE_REF:-${KOVO_CONTRACT_BASE:-}}"
+    if [[ -n "$fmt_base" ]]; then
+      static_check "oxfmt changed-files format gate" node scripts/check-oxfmt-changed.mjs --base "$fmt_base"
+    else
+      static_check "oxfmt changed-files format gate" node scripts/check-oxfmt-changed.mjs
+    fi
+  fi
   # Every static bare-package import reachable at runtime (scripts/serve.ts closure + src/server/**, plus
   # bundler externals in build/server/** whenever it exists, e.g. on merge-stream's merged tree) must
   # survive `npm ci --omit=dev` (v0.0.3 container boot crash: ERR_MODULE_NOT_FOUND 'typescript').
