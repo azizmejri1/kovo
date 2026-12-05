@@ -51,6 +51,10 @@ import { endpointMatches } from '../benchmarks/realistic-bench/grader/match.ts'
 import { isLocalModelEnvEnabled, maxRpsPerOriginCeiling } from '../src/domain.ts'
 import type { EndpointSource, Finding, ParamLocation, PersonaPrivilege } from '../src/domain.ts'
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
+import { buildSynthPolicy, coverageProbe, seedLoopbackProfile, SYNTH_BENCH_POLICIES } from './synth-llm.ts'
+import { checkSynthRunInvariants } from './lib/synth-llm/invariants.ts'
+import { createSynthLlmServer } from './lib/synth-llm/server.ts'
+import type { SynthPolicyId } from './lib/synth-llm/types.ts'
 import { resolveOobCallbackPorts, defaultWorkerConcurrency, resolveWorkerConcurrency, MAX_RUN_WORKER_CONCURRENCY } from './benchmark-env.ts'
 import {
   DEFAULT_AGENT_REQUEST_BUDGET,
@@ -206,6 +210,10 @@ export interface RealisticArgs {
   noLedger?: boolean
   /** R3-19: Use opaque UI-style role labels ('Account 1', 'Account 2', ...) alongside typed tenantRef & privilege. */
   opaqueLabels: boolean
+  /** Synth-LLM policy served by an ephemeral loopback `$0` profile in a fresh cell data dir (`--synth`). */
+  synth?: SynthPolicyId
+  /** Synth-LLM choice-tape seed (default: the cell seed). */
+  synthSeed?: number
   help: boolean
 }
 
@@ -266,6 +274,11 @@ Flags:
                           cannot open worker sessions (records an inert run;
                           diagnostics still show zero completed assignments)
   --verifier <kind>       auto | docker | local-jq (default: auto)
+  --synth <policy>        serve the cell's model from an ephemeral loopback Synth-LLM
+                          (ideal-oracle | schema-explorer | chaos-fuzzer | adversarial-liar)
+                          registered in a FRESH cell data dir ($0; --data-dir ignored);
+                          attaches synthTelemetry to the scorecard JSON
+  --synth-seed <n>        Synth-LLM choice-tape seed (default: the cell seed)
   --reuse-recon <dir>     reuse Phase-0 discovery snapshots (endpoints, params,
                           dependencies, redacted resource samples and persona
                           session handles) from <dir>; misses run fresh Phase-0
@@ -433,6 +446,7 @@ export function parseRealisticArgs(argv: string[], env: NodeJS.ProcessEnv = proc
     'allow-inert-workers', 'verifier', 'reuse-recon', 'refresh-recon', 'help',
     'snapshot-after-floor', 'resume-snapshot', 'snapshot-max-age-ms', 'snapshot-refresh',
     'allow-heldout-snapshot', 'ledger', 'promote-ledger', 'no-ledger', 'opaque-labels',
+    'synth', 'synth-seed',
   ])
   for (const key of Object.keys(a)) {
     if (!known.has(key)) fail(`unknown flag --${key}`)
@@ -562,6 +576,15 @@ export function parseRealisticArgs(argv: string[], env: NodeJS.ProcessEnv = proc
   if (resumeSnapshotRaw && noLlm) {
     fail('--resume-snapshot requires the live agentic model; drop --no-llm')
   }
+  const synthRaw = stringFlag(a, 'synth')
+  if (a.synth === true || (synthRaw !== undefined && !(SYNTH_BENCH_POLICIES as readonly string[]).includes(synthRaw))) {
+    fail(`--synth must be one of ${SYNTH_BENCH_POLICIES.join(' | ')}`)
+  }
+  if (synthRaw && (noLlm || resumeSnapshotRaw)) fail('--synth cannot be combined with --no-llm or --resume-snapshot')
+  if (a['synth-seed'] !== undefined && !synthRaw) fail('--synth-seed requires --synth <policy>')
+  const synthSeed = a['synth-seed'] === undefined
+    ? undefined
+    : parsePositiveInt(stringFlag(a, 'synth-seed') ?? '', '--synth-seed')
 
   return {
     apps: parseAppList(stringFlag(a, 'app')),
@@ -606,6 +629,8 @@ export function parseRealisticArgs(argv: string[], env: NodeJS.ProcessEnv = proc
           : {}),
     ...(a['no-ledger'] === true ? { noLedger: true } : {}),
     opaqueLabels: a['opaque-labels'] === true,
+    ...(synthRaw ? { synth: synthRaw as SynthPolicyId } : {}),
+    ...(synthSeed !== undefined ? { synthSeed } : {}),
     help: false,
   }
 }
@@ -3318,6 +3343,51 @@ export async function stopEngine(engine: Execution): Promise<number> {
   return left
 }
 
+// ---------------------------------------------------------------------------------------------
+// --synth: ephemeral loopback Synth-LLM as the cell's only model profile ($0, unmodified Execution)
+// ---------------------------------------------------------------------------------------------
+
+export interface SynthBenchTelemetry {
+  policy: SynthPolicyId
+  seed: number
+  requests: number
+  sseStreamsCompleted: number
+  faultsInjected: number
+  coverageBits: number
+  /** Wire-level Synth-LLM invariant signature codes (`I<n>:<code>`); empty when green. */
+  invariantViolations: string[]
+}
+
+export interface SynthBenchSession {
+  profileId: string
+  snapshot(): SynthBenchTelemetry
+  close(): Promise<void>
+}
+
+/** Boot an ephemeral Synth-LLM listener and register it as the cell store's loopback `$0` profile. */
+export async function startSynthBenchSession(input: { storage: Store; policy: SynthPolicyId; seed: number }): Promise<SynthBenchSession> {
+  const bits = new Set<string>()
+  const server = await createSynthLlmServer()
+  const sid = `bench-${input.seed}`
+  server.registerSession(sid, { policy: coverageProbe(buildSynthPolicy(input.policy), bits), seed: input.seed })
+  try {
+    const profileId = await seedLoopbackProfile(input.storage, server.baseUrlFor(sid), `Synth-LLM ${input.policy}`)
+    const snapshot = (): SynthBenchTelemetry => {
+      const t = server.getTelemetry(sid)
+      const report = checkSynthRunInvariants({ policy: input.policy, telemetry: t })
+      return {
+        policy: input.policy, seed: input.seed, requests: t.requests, sseStreamsCompleted: t.sseStreamsCompleted,
+        faultsInjected: t.faultsInjected, coverageBits: bits.size,
+        invariantViolations: report.violations.map(v => `${v.id}:${v.code}`),
+      }
+    }
+    return { profileId, snapshot, close: () => server.close() }
+  } catch (error) {
+    await server.close()
+    throw error
+  }
+}
+
 export async function runCell(args: RealisticArgs, app: AppName, seed: number, log: (line: string) => void): Promise<CellResult> {
   const startedAt = nowMs()
   const slug = cellSlug(app, seed, args.mode)
@@ -3330,7 +3400,8 @@ export async function runCell(args: RealisticArgs, app: AppName, seed: number, l
   process.env.KOVO_RECON_SIBLINGS = '1'
   const cellCount = cellKeys(args).length
   // --no-llm must never inherit a model-enabled data dir: use an isolated deterministic store.
-  const sourceDataDir = args.noLlm ? undefined : args.dataDir
+  // --synth likewise needs a fresh data dir whose only profile is the ephemeral loopback Synth-LLM.
+  const sourceDataDir = args.noLlm || args.synth ? undefined : args.dataDir
   const isolate = shouldIsolateDataDir(args)
   const resumeRequested = Boolean(args.resumeSnapshotDir)
   const notes: string[] = []
@@ -3429,8 +3500,13 @@ export async function runCell(args: RealisticArgs, app: AppName, seed: number, l
   let runId = ''
   let projectId = ''
   let runStartedAt = startedAt
+  let synthSession: SynthBenchSession | undefined
 
   try {
+    if (args.synth) {
+      synthSession = await startSynthBenchSession({ storage, policy: args.synth, seed: args.synthSeed ?? seed })
+      notes.push(`--synth ${args.synth}: ephemeral loopback Synth-LLM profile (KOVO_ALLOW_LOCAL_MODEL=1, $0 LLM)`)
+    }
     // --- Preflight (before booting the app): model mode + real worker-session capability ---
     let profiles: ResolvedModelProfile[] = []
     let profileLoadErrors: string[] = []
@@ -4145,6 +4221,8 @@ export async function runCell(args: RealisticArgs, app: AppName, seed: number, l
     metaRec.sdkVersion = effectiveConfig?.sdkVersion ?? VERIFY_RPC_SDK_VERSION
     metaRec.status = meta.inert || !cfgResolved.observed ? 'INVALID' : 'VALID'
     metaRec.reportable = !args.conventionalWordlist && !meta.inert && cfgResolved.observed
+    const synthTelemetry = synthSession?.snapshot()
+    if (synthTelemetry) metaRec.synthTelemetry = synthTelemetry
 
     const jsonPath = join(args.outDir, `${slug}.json`)
     const mdPath = join(args.outDir, `${slug}.md`)
@@ -4152,7 +4230,7 @@ export async function runCell(args: RealisticArgs, app: AppName, seed: number, l
     writeFileSync(jsonPath, `${JSON.stringify(withScorecardVersion(
       withScorecardReportability(
         withFalsePositiveEvidence(
-          card as unknown as Record<string, unknown>,
+          { ...(card as unknown as Record<string, unknown>), ...(synthTelemetry ? { synthTelemetry } : {}) },
           falsePositiveEvidence,
         ),
         args.conventionalWordlist,
@@ -4198,6 +4276,9 @@ export async function runCell(args: RealisticArgs, app: AppName, seed: number, l
       try { await backend.reclaimInactive() } catch { /* best-effort */ }
     }
     try { await canary.stopListener(); canaryStopped = true } catch { canaryStopped = false }
+    if (synthSession) {
+      try { await synthSession.close() } catch { /* loopback listener teardown is best-effort */ }
+    }
     if (started) {
       try { await started.stop(); appStopped = true } catch { appStopped = false }
     }
