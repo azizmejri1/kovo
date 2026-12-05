@@ -31,7 +31,6 @@
  * `-capture-input.ts` (CDP mouse/keyboard forwarding).
  */
 import { randomBytes } from 'node:crypto'
-import { and, eq } from 'drizzle-orm'
 import { assetOriginForEnvironment } from '../../../domain.ts'
 import type { PersonaLoginConfig, PersonaPrivilege } from '../../../domain.ts'
 import { constantTimeStringEqual } from '../../safety-primitives.ts'
@@ -53,8 +52,10 @@ import {
   createBrowserSessionPersona,
   normalizeBrowserStorageBundle,
   normalizePlaywrightStorageState,
+  readProjectPersonaLoginConfig,
   updateBrowserSessionPersona,
   writeBrowserSessionCredentialFile,
+  writeProjectPersonaLoginConfig,
 } from '../custody/vault.ts'
 import type {
   BrowserSessionLoginConfig,
@@ -63,10 +64,9 @@ import type {
   PlaywrightStorageOrigin,
   PlaywrightStorageState,
 } from '../custody/vault.ts'
-import { personas } from '../../storage/schema.ts'
 import { createOrderedRefreshTeardown, normalizeRefreshAbortError, throwIfRefreshAborted } from './refresh-abort.ts'
 import { assertBrowserSessionLive, normalizeVerifyPath, wireTruthStorageBearer } from './session-liveness.ts'
-import type { Store } from '../../store.ts'
+import type { BoundaryStore as Store } from '../../core/ports/boundary-storage.ts'
 
 export type {
   BrowserStorageBundle,
@@ -788,14 +788,7 @@ function readExistingBrowserSessionMeta(
   projectId: string,
   personaId: string,
 ): { verifyOrigin?: string; idpOrigins?: string[] } {
-  const row = db.db.select({ loginConfig: personas.loginConfig })
-    .from(personas)
-    .where(and(
-      eq(personas.id, personaId),
-      eq(personas.projectId, projectId),
-      eq(personas.workspaceId, db.workspace.id),
-    ))
-    .get()
+  const row = readProjectPersonaLoginConfig(db, projectId, personaId)
   const cfg = row?.loginConfig as BrowserSessionLoginConfig | null | undefined
   if (!cfg || cfg.adapter !== 'browser_session') return {}
   return {
@@ -815,18 +808,7 @@ function persistBrowserSessionLoginMeta(
   },
 ): void {
   const project = db.project(projectId)
-  const row = db.db.select({
-    id: personas.id,
-    originAllowlist: personas.originAllowlist,
-    loginConfig: personas.loginConfig,
-  })
-    .from(personas)
-    .where(and(
-      eq(personas.id, personaId),
-      eq(personas.projectId, projectId),
-      eq(personas.workspaceId, db.workspace.id),
-    ))
-    .get()
+  const row = readProjectPersonaLoginConfig(db, projectId, personaId)
   if (!row) throw new Error('Persona not found.')
   const currentCfg = (row.loginConfig ?? {}) as BrowserSessionLoginConfig
   if (currentCfg.adapter !== 'browser_session') return
@@ -875,14 +857,7 @@ function persistBrowserSessionLoginMeta(
     }
   }
 
-  db.db.update(personas)
-    .set({ loginConfig: nextCfg as unknown as PersonaLoginConfig })
-    .where(and(
-      eq(personas.id, personaId),
-      eq(personas.projectId, projectId),
-      eq(personas.workspaceId, db.workspace.id),
-    ))
-    .run()
+  writeProjectPersonaLoginConfig(db, projectId, personaId, nextCfg as unknown as PersonaLoginConfig)
 }
 
 export function updateBrowserSessionPersonaMeta(

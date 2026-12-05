@@ -22,7 +22,7 @@ import {
 } from './persona-extra-headers.ts'
 import { normalizeScopeOrigin } from '../../core/scope/policy.ts'
 import { registerRunDisposer } from '../../run-disposers.ts'
-import type { Store } from '../../store.ts'
+import type { BoundaryStore as Store } from '../../core/ports/boundary-storage.ts'
 import {
   type BrowserSessionLoginConfig, type BrowserStorageBundle, isBrowserSessionConfig,
   type LoginCredentialFilePayload, type ResolvedPersona,
@@ -190,12 +190,41 @@ export function createProjectPersona(storage: Store, input: z.output<typeof crea
   })
 }
 
+/** Workspace- and project-scoped `personas` row lookup (custody owns every persona row read/write). */
+function findProjectPersonaRow(storage: Store, projectId: string, personaId: string): typeof personas.$inferSelect | undefined {
+  return storage.db.select().from(personas).where(and(
+    eq(personas.id, personaId), eq(personas.projectId, projectId), eq(personas.workspaceId, storage.workspace.id),
+  )).get()
+}
+
+/** The single persona-row UPDATE path, scoped to the owning project and workspace. */
+function updateProjectPersonaRow(
+  storage: Store, projectId: string, personaId: string, patch: Partial<typeof personas.$inferInsert>,
+): void {
+  storage.db.update(personas).set(patch).where(and(
+    eq(personas.id, personaId), eq(personas.projectId, projectId), eq(personas.workspaceId, storage.workspace.id),
+  )).run()
+}
+
+/** Read one persona's stored login config; `undefined` when the persona does not exist in this project. */
+export function readProjectPersonaLoginConfig(
+  storage: Store, projectId: string, personaId: string,
+): { loginConfig: PersonaLoginConfig | null } | undefined {
+  const row = findProjectPersonaRow(storage, projectId, personaId)
+  return row ? { loginConfig: row.loginConfig } : undefined
+}
+
+/** Replace one persona's stored login config (browser-session verify/IdP metadata edits). */
+export function writeProjectPersonaLoginConfig(
+  storage: Store, projectId: string, personaId: string, loginConfig: PersonaLoginConfig,
+): void {
+  updateProjectPersonaRow(storage, projectId, personaId, { loginConfig })
+}
+
 export function updateProjectPersona(storage: Store, input: z.output<typeof updatePersona>): { id: string; handle: string } {
   return storage.operate(input, () => {
     storage.project(input.projectId)
-    const existing = storage.db.select().from(personas).where(and(
-      eq(personas.id, input.personaId), eq(personas.projectId, input.projectId), eq(personas.workspaceId, storage.workspace.id),
-    )).get()
+    const existing = findProjectPersonaRow(storage, input.projectId, input.personaId)
     if (!existing) throw new Error('Persona not found.')
 
     const dir = join(storage.directory, 'credentials')
@@ -296,7 +325,7 @@ export function updateProjectPersona(storage: Store, input: z.output<typeof upda
 
     const dedupedAllowlist = [...new Set(input.originAllowlist)]
     try {
-      storage.db.update(personas).set({
+      updateProjectPersonaRow(storage, input.projectId, existing.id, {
         roleLabel: input.roleLabel,
         tenantRef: input.tenantRef !== undefined ? (input.tenantRef ?? null) : existing.tenantRef,
         privilege: input.privilege !== undefined ? (input.privilege ?? null) : existing.privilege,
@@ -306,7 +335,7 @@ export function updateProjectPersona(storage: Store, input: z.output<typeof upda
         loginConfig: storedLoginConfig,
         credentialId: nextCredentialId,
         canaryMarkers,
-      }).where(eq(personas.id, existing.id)).run()
+      })
     } catch (error) {
       if (rotatedPath) {
         try { unlinkSync(rotatedPath) } catch { /* ignore */ }
@@ -520,9 +549,7 @@ export function updateBrowserSessionPersona(
 export function deleteProjectPersona(storage: Store, input: z.output<typeof deletePersona>): { id: string } {
   return storage.operate(input, () => {
     storage.project(input.projectId)
-    const existing = storage.db.select().from(personas).where(and(
-      eq(personas.id, input.personaId), eq(personas.projectId, input.projectId), eq(personas.workspaceId, storage.workspace.id),
-    )).get()
+    const existing = findProjectPersonaRow(storage, input.projectId, input.personaId)
     if (!existing) throw new Error('Persona not found.')
     storage.db.delete(personas).where(eq(personas.id, existing.id)).run()
     const basePath = join(storage.directory, 'credentials', existing.credentialId)

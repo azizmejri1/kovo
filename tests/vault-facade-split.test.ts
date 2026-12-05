@@ -46,6 +46,7 @@ const FACADE_VALUE_EXPORTS = [
   'personaSecrets',
   'readBrowserSessionCredentialFile',
   'readLoginCredentialFile',
+  'readProjectPersonaLoginConfig',
   'refreshPersonaSecret',
   'refreshPersonaSession',
   'resolveRunPersonas',
@@ -55,6 +56,7 @@ const FACADE_VALUE_EXPORTS = [
   'updateProjectPersona',
   'writeBrowserSessionCredentialFile',
   'writePersonaSessionFile',
+  'writeProjectPersonaLoginConfig',
 ]
 
 test('vault facade keeps its exact runtime export surface', () => {
