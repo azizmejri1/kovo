@@ -13,6 +13,7 @@
  */
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import { availableParallelism } from 'node:os'
 import { after, before, test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { startFortressClean } from '../../benchmarks/multihop-v2/apps/fortress-clean/index.ts'
@@ -35,7 +36,7 @@ import {
   shrinkSynthFailure,
 } from '../../scripts/lib/synth-llm/shrink.ts'
 import type { SynthTelemetry } from '../../scripts/lib/synth-llm/types.ts'
-import { runExportInLightWorker } from '../helpers/run-export-in-worker.ts'
+import { streamExportInLightWorker } from '../helpers/run-export-in-worker.ts'
 
 let server: SynthLlmServer
 const priorLabEnv = process.env.KOVO_ALLOW_LOCAL_LAB
@@ -294,8 +295,12 @@ const cleanTotals = {
   traps: new Set<string>(),
 }
 
-/** Clean-twin worker fan-out: CPU-bound seeds need real threads (5 x ~0.4 GB) to stay fast under gate load. */
-const CLEAN_TWIN_WORKERS = 5
+/**
+ * Clean-twin worker fan-out, sized to the CPU budget: every in-flight seed is a CPU-bound `Execution` with a 30s
+ * wall-clock run budget, so oversubscribing a small runner (e.g. 4 vCPU shared by 2 test files) stretches every
+ * run past that budget. One ~0.4 GB worker per 4 available cores, clamped to [1, 5].
+ */
+const CLEAN_TWIN_WORKERS = Math.min(5, Math.max(1, Math.floor(availableParallelism() / 4)))
 /** Seeds in flight per worker (overlaps each run's idle waits; every run owns an explicit data dir). */
 const CLEAN_TWIN_SEEDS_PER_WORKER = 2
 const HARNESS_URL = new URL('../../scripts/lib/synth-llm/execution-harness.ts', import.meta.url)
@@ -304,7 +309,8 @@ const cleanSessions = (seed: number) => ({ primary: `clean-${seed}-a`, backup: `
 
 /**
  * Start all 10 clean-twin seeds once (sessions registered on the main-thread server, `Execution` runs on light
- * worker threads in isolated data dirs); each per-seed case awaits only its own result.
+ * worker threads in isolated data dirs). Each seed's result streams back the moment its own run finishes, so a
+ * per-seed case awaits only that run (never its worker's whole batch).
  */
 let cleanRuns: Map<number, Promise<SynthExecutionResult>> | undefined
 function cleanRun(seed: number): Promise<SynthExecutionResult> {
@@ -316,6 +322,12 @@ function startCleanRuns(): Map<number, Promise<SynthExecutionResult>> {
   const out = new Map<number, Promise<SynthExecutionResult>>()
   for (let w = 0; w < CLEAN_TWIN_WORKERS; w += 1) {
     const chunk = SEEDS.filter((_, i) => i % CLEAN_TWIN_WORKERS === w)
+    const settle = chunk.map(seed => {
+      const one = Promise.withResolvers<SynthExecutionResult>()
+      one.promise.catch(() => {})
+      out.set(seed, one.promise)
+      return one
+    })
     const batch = twin.then(({ manifest, secrets, target }) => {
       const jobs = chunk.map(seed => {
         const { primary, backup } = cleanSessions(seed)
@@ -330,19 +342,23 @@ function startCleanRuns(): Map<number, Promise<SynthExecutionResult>> {
         const baseUrls = Object.fromEntries(sessionIds.map(sid => [sid, server.baseUrlFor(sid)]))
         return { target, sessionIds, baseUrls, timeoutMs: 30_000 }
       })
-      return runExportInLightWorker<typeof ExecutionHarness, 'runSynthExecutionBatch'>(
+      return streamExportInLightWorker<typeof ExecutionHarness, 'streamSynthExecutionBatch'>(
         HARNESS_URL,
-        'runSynthExecutionBatch',
+        'streamSynthExecutionBatch',
+        ({ index, result }) => settle[index]!.resolve(result),
         jobs,
         CLEAN_TWIN_SEEDS_PER_WORKER,
       )
     })
-    batch.catch(() => {})
-    chunk.forEach((seed, i) => {
-      const one = batch.then(results => results[i]!)
-      one.catch(() => {})
-      out.set(seed, one)
-    })
+    // A failed batch rejects every seed still pending (already-resolved seeds keep their result).
+    batch.then(
+      () => {
+        for (const one of settle) one.reject(new Error('clean-twin batch finished without this seed'))
+      },
+      (error: unknown) => {
+        for (const one of settle) one.reject(error)
+      },
+    )
   }
   return out
 }

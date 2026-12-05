@@ -253,31 +253,66 @@ export async function runSynthExecution(input: SynthExecutionInput): Promise<Syn
 }
 
 /**
- * Structured-clone variant of `SynthExecutionInput` for `runSynthExecutionBatch`: session base URLs (`baseUrlFor`)
+ * Structured-clone variant of `SynthExecutionInput` for `streamSynthExecutionBatch`: session base URLs (`baseUrlFor`)
  * resolved by the thread that owns the Synth-LLM server, so a batch can run on a `worker_threads` worker.
  */
 export interface SynthExecutionJob extends Omit<SynthExecutionInput, 'server'> {
   readonly baseUrls: Readonly<Record<string, string>>
 }
 
-/** Run jobs with bounded in-process concurrency (each in its own explicit data dir); results keep job order. */
-export async function runSynthExecutionBatch(
+/** One finished batch job: `index` is the job's position in the input array. */
+export interface SynthExecutionBatchItem {
+  readonly index: number
+  readonly result: SynthExecutionResult
+}
+
+/**
+ * Run jobs with bounded in-process concurrency (each in its own explicit data dir) and yield every result as soon
+ * as its own run finishes (completion order, tagged with the job index), so a caller never waits on a sibling run.
+ * The first job failure rejects the stream.
+ */
+export async function* streamSynthExecutionBatch(
   jobs: readonly SynthExecutionJob[],
   concurrency = 1,
-): Promise<SynthExecutionResult[]> {
-  const results: SynthExecutionResult[] = new Array(jobs.length)
+): AsyncGenerator<SynthExecutionBatchItem> {
+  const done: SynthExecutionBatchItem[] = []
+  let failure: { readonly error: unknown } | undefined
+  let wake: (() => void) | undefined
+  const notify = (): void => {
+    wake?.()
+    wake = undefined
+  }
   let next = 0
   const lane = async (): Promise<void> => {
-    for (let i = next++; i < jobs.length; i = next++) {
+    for (let i = next++; i < jobs.length && !failure; i = next++) {
       const { baseUrls, ...rest } = jobs[i]!
       const baseUrlFor = (sid: string): string => {
         const url = baseUrls[sid]
-        if (!url) throw new Error(`runSynthExecutionBatch: no base URL for session ${sid}`)
+        if (!url) throw new Error(`streamSynthExecutionBatch: no base URL for session ${sid}`)
         return url
       }
-      results[i] = await runSynthExecution({ ...rest, server: { baseUrlFor } })
+      try {
+        done.push({ index: i, result: await runSynthExecution({ ...rest, server: { baseUrlFor } }) })
+      } catch (error) {
+        failure ??= { error }
+      }
+      notify()
     }
   }
-  await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, jobs.length)) }, lane))
-  return results
+  const lanes = Promise.all(
+    Array.from({ length: Math.max(1, Math.min(concurrency, jobs.length)) }, lane),
+  )
+  for (let yielded = 0; yielded < jobs.length; ) {
+    if (failure) throw failure.error
+    const item = done.shift()
+    if (item) {
+      yielded += 1
+      yield item
+      continue
+    }
+    await new Promise<void>(resolve => {
+      wake = resolve
+    })
+  }
+  await lanes
 }
