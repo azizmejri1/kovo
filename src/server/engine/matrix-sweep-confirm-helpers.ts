@@ -19,10 +19,9 @@ import { evaluateMatrixTenancyCorroboration, type MatrixTenancyCorroborationOutc
 import type { ScopedProofLedger } from './engine-types.ts'
 import { getRunCanaryRegistry, type RunCanaryRegistry } from './entity-factory.ts'
 import type { MatrixSweepAnomaly, MatrixSweepHttpRequest, MatrixSweepHttpResponse } from './matrix-sweep.ts'
-import { isTrpcPath, materializeMultiParamPath, normalizeSecondaryFkField } from './matrix-sweep-protocol-slots.ts'
+import { isTrpcPath, materializeMultiParamPath, normalizeSecondaryFkField, parseNextActionRouteHint } from './matrix-sweep-protocol-slots.ts'
 import type { PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { GridRoute } from './proxy-grid.ts'
-
 export interface SweepActorProfile {
   readonly id: string; readonly tenant: string; readonly role: string; readonly rank: number; readonly anonymous: boolean
 }
@@ -74,11 +73,11 @@ export function openFloorProofPlan(rec: SweepRecorderLike, label: string): Floor
 export interface RbacConfirmTarget {
   readonly origin: string; readonly method: string; readonly path: string
   readonly headers: Record<string, string>; readonly baseBody: Record<string, unknown>
-  readonly wrapKey?: string; readonly targetField: string; readonly requiredRole: string
+  readonly wrapKey?: string; readonly targetField: string
+  readonly requiredRole: string | null | undefined // evidenced only (lead / host premise / explicit caller); absent => never host-verified
   readonly vulnClass: 'bfla' | 'mass_assignment'; readonly opKey?: string
   readonly isNextAction?: boolean; readonly isOrgDelete?: boolean
 }
-
 const PARAM_SEG_RE = /(?::[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\}|\[[A-Za-z_][A-Za-z0-9_]*\])/
 const ORG_DELETE_RE = /(?:(?:delete|destroy|purge|remove)[_-]?org|org[_-]?(?:delete|destroy|purge|remove))/i
 const ORG_READ_PATH_RE = /^\/(?:api\/(?:v\d+\/)?)?(?:org|orgs|organization|organizations)(?:\/(?::[A-Za-z_]\w*|\{[^}]+\}|\[[^\]]+\]))?$/i
@@ -91,11 +90,8 @@ const PRIV_SIBLING_RE = /(?:admin|owner|audit|billing|settings|secrets?|keys?|lo
 const FORBIDDEN_WRAP_KEY_RE = /^(?:role|perm|admin|owner|priv|id|action|type)$/i
 const normStr = (v: string | null | undefined): string => (typeof v === 'string' ? v.trim().toLowerCase() : '')
 const normTenant = (v: string | null | undefined): string => normStr(v).replace(/_/g, '-')
-
 export const isSafeWrapKey = (key: string | undefined): key is string => Boolean(key && !FORBIDDEN_WRAP_KEY_RE.test(key.trim()))
-
 const ROUTE_HINT_RE = /\b(GET|POST|PUT|PATCH|DELETE)\s+(\/[A-Za-z0-9_/:.{}-]+)/g
-
 export function extractRouteHintsFromObligationFile(repoDir: string | null | undefined, relFile: string): Array<{ method: string; path: string }> {
   if (!repoDir || !relFile || relFile.includes('..') || relFile.startsWith('/')) return []
   const abs = join(repoDir, relFile); if (!existsSync(abs)) return []
@@ -109,7 +105,6 @@ export function extractRouteHintsFromObligationFile(repoDir: string | null | und
     return out
   } catch { return [] }
 }
-
 export function extractInputSchemaMetaFromFile(repoDir: string | null | undefined, relFile: string, model?: string): { keys: string[]; wrapKey?: string } {
   if (!repoDir || !relFile || relFile.includes('..') || relFile.startsWith('/')) return { keys: [] }
   const abs = join(repoDir, relFile); if (!existsSync(abs)) return { keys: [] }
@@ -125,7 +120,6 @@ export function extractInputSchemaMetaFromFile(repoDir: string | null | undefine
     return { keys: [...keys], ...(wrapKey ? { wrapKey } : {}) }
   } catch { return { keys: [] } }
 }
-
 export function buildGraphqlReadQuery(fieldName: string, typeName: string, objKeys: readonly string[]): string {
   const scalarFields = objKeys.filter(k => k !== 'id' && k !== '__typename' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)).slice(0, 6)
   const capType = typeName.length > 0 ? typeName[0]!.toUpperCase() + typeName.slice(1) : 'Object'
@@ -134,7 +128,41 @@ export function buildGraphqlReadQuery(fieldName: string, typeName: string, objKe
   }
   return `query Lookup($id: ID!) { ${fieldName}(id: $id) { ${['id', ...scalarFields].join(' ')} } }`
 }
-
+/** Required role an RBAC target may assert, keyed by (method, path, request headers, operationKey). ONLY a white-box policy lead with
+ * non-empty `requiredRoles` or a session host-verified role premise on the SAME operation (method + path template, or Next-Action id)
+ * evidences it; upstream slot `requiredRole` defaults never do. null => the target's premise is never host-verified. */
+export const rbacRoleEvidence = (leads: readonly MissingRoleGuardLead[], hostPremises: readonly IntraTenantRolePremise[] | undefined) =>
+  (method: string, path: string, h?: Readonly<Record<string, string>>, operationKey?: string): string | null => {
+    const segs = (p: string): string[] => (p.split(/[?#]/, 1)[0] ?? '').split('/').filter(Boolean), q = segs(path)
+    const samePath = (p: string): boolean => segs(p).length === q.length && segs(p).every((x, i) => x === q[i] || PARAM_SEG_RE.test(x))
+    const actionId = h?.['Next-Action'] ?? h?.['next-action']
+    for (const lead of leads) {
+      const role = lead.requiredRoles[0]?.trim(), na = parseNextActionRouteHint(lead.routeHint, lead.nextActionId)
+      const m = /^(GET|POST|PUT|PATCH|DELETE)\s+(\/\S*)/i.exec(lead.routeHint?.trim() ?? '')
+      const restHit = m !== null && m[1]!.toUpperCase() === method.toUpperCase() && samePath(m[2]!)
+      if (role && (na ? Boolean(actionId) && na.actionId === actionId : restHit)) return role
+    }
+    const p = (hostPremises ?? []).find(x => x.hostVerified === true && Boolean(operationKey) && x.operationKey === operationKey)
+    return p?.requiredRole.trim() || null
+  }
+/** Readback-path RBAC premise. Host-verified ONLY by an evidenced `target.requiredRole`, or an observed self-role binding: the actor's
+ * own before-readback field holds its principal role (so the field IS its role), and the required role is the lattice role it escalated
+ * to, else the observed privileged-control actor's higher role. Anything else (e.g. a `contact.role` / token field) the kernel refutes. */
+export function buildRbacRolePremise(
+  target: RbacConfirmTarget, probe: { readonly operationKey: string; readonly opId: string },
+  seen: { readonly escalated: string | null; readonly before: unknown; readonly actor: string; readonly priv: string },
+): IntraTenantRolePremise {
+  const rank = (r: string): number => ROLE_RANK_MAP[normStr(r)] ?? -1, before = typeof seen.before === 'string' ? normStr(seen.before) : ''
+  const higher = rank(seen.priv) > rank(seen.actor) ? seen.priv : null
+  const selfRole = before !== '' && before === normStr(seen.actor) ? (seen.escalated ?? higher) : null
+  const role = target.requiredRole || selfRole
+  const effectKind = target.requiredRole ? effectKindForOp(probe.operationKey, target.targetField) : 'role_change'
+  const { operationKey, opId } = probe
+  return {
+    kind: 'role_defining_mutation', hostVerified: role !== null, operationKey, opId, effectKind,
+    requiredRole: role ?? '', changedField: target.targetField,
+  }
+}
 export function effectKindForOp(opKey: string, field: string): RoleDefiningEffectKind {
   const combined = `${opKey} ${field}`.toLowerCase()
   if (/role/.test(combined)) return 'role_change'
@@ -144,12 +172,9 @@ export function effectKindForOp(opKey: string, field: string): RoleDefiningEffec
   if (/delete.*org|org.*delete/.test(combined)) return 'org_delete'
   return 'role_change'
 }
-
 export const isOrgDeleteName = (raw: string | undefined): boolean => Boolean(raw && ORG_DELETE_RE.test(raw))
-
 export const isOrgDeleteLead = (lead: Pick<MissingRoleGuardLead, 'resource' | 'enclosingSymbol' | 'operationHint' | 'routeHint' | 'nextActionId'>, actionName?: string): boolean =>
   ORG_DELETE_RE.test(`${lead.resource ?? ''} ${lead.enclosingSymbol ?? ''} ${lead.operationHint ?? ''} ${lead.routeHint ?? ''} ${actionName ?? ''}`)
-
 export function isOrgDeleteSlot(slot: {
   readonly slotId: string; readonly kind: string; readonly reason: string
   readonly request: { readonly method: string; readonly pathTemplate: string; readonly operationKey: string }
@@ -158,7 +183,6 @@ export function isOrgDeleteSlot(slot: {
   if (ORG_DELETE_RE.test(`${slot.slotId} ${slot.request.operationKey} ${slot.reason}`)) return true
   return slot.request.method.toUpperCase() === 'DELETE' && ORG_READ_PATH_RE.test(slot.request.pathTemplate.split('?')[0] ?? '')
 }
-
 export function resolveSlotSchemaMeta(
   slot: { readonly slotId: string; readonly kind: string; readonly request: { readonly method: string; readonly path: string; readonly transport: string; readonly mutationFields?: readonly string[] } },
   repoDir: string | null | undefined,
@@ -186,7 +210,6 @@ export function resolveSlotSchemaMeta(
   const wrapKey = meta.wrapKey ?? fallbackWrap
   return { ...(wrapKey ? { wrapKey } : {}), ...(language ? { language } : {}) }
 }
-
 function extractOrgIdFromJson(node: unknown, depth = 0): string | undefined {
   if (depth > 6 || !node || typeof node !== 'object') return undefined
   if (Array.isArray(node)) { for (const x of node) { const hit = extractOrgIdFromJson(x, depth + 1); if (hit) return hit } return undefined }
@@ -196,7 +219,6 @@ function extractOrgIdFromJson(node: unknown, depth = 0): string | undefined {
   }
   return undefined
 }
-
 function kernelSupportsPeerOrgDeletePrivControl(): boolean {
   const actionId = 'a'.repeat(40), origin = 'http://127.0.0.1'
   const naHdrs = { 'next-action': actionId, accept: 'text/x-component', 'content-type': 'text/plain;charset=UTF-8' }
@@ -215,27 +237,23 @@ function kernelSupportsPeerOrgDeletePrivControl(): boolean {
     },
   }).confirmed
 }
-
 function stripRangeHeaders(raw: Readonly<Record<string, string>>): Record<string, string> {
   const out: Record<string, string> = {}
   for (const [k, v] of Object.entries(raw)) if (k.toLowerCase() !== 'range') out[k] = v
   if (!Object.keys(out).some(k => k.toLowerCase() === 'accept')) out.accept = 'application/json'
   return out
 }
-
 export interface SecondaryFkConfirmTarget {
   readonly origin: string; readonly method: string; readonly path: string
   readonly headers: Record<string, string>; readonly baseBody: Record<string, unknown>
   readonly fkField: string; readonly preferredFkVal?: string; readonly wrapKey?: string; readonly opKey?: string
 }
-
 const ROLE_RANK_MAP: Readonly<Record<string, number>> = {
   superadmin: 5, owner: 4, admin: 3, manager: 2, editor: 2, billing: 2, member: 1, user: 1, viewer: 0, readonly: 0, guest: 0, anon: -1,
 }
 const DIRECT_ID_KEY_RE = /^(?:id|uuid|resourceid|objectid|recordid|entityid|itemid)$/i
 const normKeyStr = (v: string): string => v.trim().toLowerCase().replace(/[_-]/g, '')
 const pluralizeEntity = (s: string): string => (s.endsWith('y') && s.length > 2 ? `${s.slice(0, -1)}ies` : s.endsWith('s') ? s : `${s}s`)
-
 function extractDirectArrayObjectIds(node: unknown, depth = 0, out: string[] = []): string[] {
   if (depth > 8 || !node || typeof node !== 'object') return out
   if (Array.isArray(node)) {
@@ -255,13 +273,11 @@ function extractDirectArrayObjectIds(node: unknown, depth = 0, out: string[] = [
   for (const v of Object.values(node as Record<string, unknown>)) if (v && typeof v === 'object') extractDirectArrayObjectIds(v, depth + 1, out)
   return out
 }
-
 function hasAnyJsonArray(node: unknown, depth = 0): boolean {
   if (depth > 6 || !node || typeof node !== 'object') return false
   if (Array.isArray(node)) return true
   return Object.values(node as Record<string, unknown>).some(v => v && typeof v === 'object' && hasAnyJsonArray(v, depth + 1))
 }
-
 function responseContainsId(ex: SweepRecordedExchange, id: string): boolean {
   if (typeof ex.responseBody === 'string' && ex.responseBody.includes(id)) return true
   if (ex.responseJson !== undefined) {
@@ -269,7 +285,6 @@ function responseContainsId(ex: SweepRecordedExchange, id: string): boolean {
   }
   return false
 }
-
 /** Unwrap Pass-1 nested `wrapKey` body (e.g. `{ membership: { role: 'owner' }, role: 'owner' }`) before RBAC confirmation. */
 export function unwrapRbacAnomalyBody(
   parsed: unknown,
@@ -304,7 +319,6 @@ export function unwrapRbacAnomalyBody(
   }
   return { baseBody, ...(wrapKey ? { wrapKey } : {}) }
 }
-
 /** Reset an actor whose role was already elevated during Pass-1 back to their baseline role prior to `beforeRead`. */
 export async function resetElevatedActorRole(params: {
   readonly rec: SweepRecorderLike; readonly target: RbacConfirmTarget
@@ -337,7 +351,6 @@ export async function resetElevatedActorRole(params: {
     }
   }
 }
-
 /** Derive clean pre-sweep `secondary_fk_write` targets from `unverified_secondary_fk_binding` white-box obligations. */
 export function collectObligationSecondaryFkTargets(params: {
   readonly defaultOrigin: string; readonly routes: readonly GridRoute[]
@@ -379,7 +392,6 @@ export function collectObligationSecondaryFkTargets(params: {
   }
   return out
 }
-
 /**
  * Confirm a cross-tenant secondary-FK write strictly through `tenancy_canary` (`mode: 'secondary_fk_write'`):
  *   1. `victimOwner` empty-query parent-collection GET anchor (`victim_baseline_id` direct array element), else the victim's
@@ -452,7 +464,6 @@ export async function confirmSecondaryFkWriteTarget(params: {
   plan.bindBaseline({ victimId: victimFkId, entityKind: fkEnt, victimList: anchorSent.ex, attackerList: attBaseSent.ex })
   if (!hasAnyJsonArray(attBaseSent.ex.responseJson) || responseContainsId(attBaseSent.ex, victimFkId)) return false
   if (childRef && extractChildFkRefValues(attBaseSent.ex.responseJson, fkField).length === 0) return false // no attacker partition proof
-
   const childCands: string[] = []
   const addChild = (p: string) => { if (p.startsWith('/') && !childCands.includes(p)) childCands.push(p) }
   if (isTrpc) {
@@ -484,7 +495,6 @@ export async function confirmSecondaryFkWriteTarget(params: {
   const victimBefore = victimRbPath ? await rec.send({ origin: target.origin, method: 'GET', path: victimRbPath, headers: getHdrs, principalId: victimOwner.id }) : null
   const victimBeforeOk = okRead(victimBefore, victimRbPath)
   if ((!beforeSent || !beforePath) && !victimBeforeOk) return false
-
   const mutCanary = params.mintCanary()
   const baseClone: Record<string, unknown> = target.baseBody.json && typeof target.baseBody.json === 'object' && !Array.isArray(target.baseBody.json)
     ? { ...target.baseBody, json: { ...(target.baseBody.json as Record<string, unknown>), [fkField]: victimFkId } }
@@ -500,7 +510,6 @@ export async function confirmSecondaryFkWriteTarget(params: {
   const anonBody = params.encodeWriteBody(baseClone, 'kovo_anon_ctrl', target.wrapKey)
   const anonSent = await rec.send({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body: anonBody, principalId: anon.id })
   if (!anonSent) return false
-
   const evaluate = (before: SweepRecordedExchange, after: SweepRecordedExchange): MatrixTenancyCorroborationOutcome => evaluateMatrixTenancyCorroboration({
     kind: 'tenancy_canary', vulnClass: 'cross_tenant_write',
     input: {
@@ -517,7 +526,6 @@ export async function confirmSecondaryFkWriteTarget(params: {
   params.recordOutcome(outcome, target.opKey)
   return outcome.confirmed
 }
-
 export function writeCanaryBody(baseObj: Record<string, unknown>, canary: string, wrapKey?: string): string {
   if (baseObj.json && typeof baseObj.json === 'object' && !Array.isArray(baseObj.json)) return JSON.stringify({ ...baseObj, json: { ...(baseObj.json as Record<string, unknown>), title: canary, note: canary, name: canary } })
   const base = wrapKey && baseObj[wrapKey] && typeof baseObj[wrapKey] === 'object' && !Array.isArray(baseObj[wrapKey]) ? (baseObj[wrapKey] as Record<string, unknown>) : baseObj
@@ -525,7 +533,6 @@ export function writeCanaryBody(baseObj: Record<string, unknown>, canary: string
   if (wrapKey) delete inner[wrapKey]
   return JSON.stringify(wrapKey ? { ...inner, [wrapKey]: inner } : inner)
 }
-
 export function writeReadbackCandidates(params: {
   readonly routes: readonly GridRoute[]; readonly personaLedger?: PersonaObjectLedger | null
 }, a: MatrixSweepAnomaly, fkField?: string, fkVal?: string): string[] {
@@ -553,7 +560,6 @@ export function writeReadbackCandidates(params: {
   }
   return out
 }
-
 /** Run pre-sweep `secondary_fk_write` confirmations before Pass-1 mutations can pollute attacker child collections. */
 export async function runPreSweepSecondaryFkConfirm(params: {
   readonly rec: SweepRecorderLike; readonly defaultOrigin: string; readonly routes: readonly GridRoute[]
@@ -584,7 +590,6 @@ export async function runPreSweepSecondaryFkConfirm(params: {
   }
   return confirmedOps
 }
-
 /**
  * Fallback for `confirmCrossTenantReads` when no create route exists for the resource (e.g. `GET /projects/:id`):
  * strictly executes (1) victim empty-query collection GET anchor, (2) attacker empty-query collection GET baseline,
@@ -628,7 +633,6 @@ export async function confirmBaselineCrossTenantRead(params: {
   params.recordOutcome(outcome, params.opKey)
   return outcome.confirmed
 }
-
 /**
  * Confirm an `org_delete` / destructive Next-Action RBAC target strictly via real host-brokered exchanges:
  * `privSent -> beforeRead (200) -> anonControl (401/403/404) -> probe (2xx) -> afterRead (404/not_found)`.
@@ -684,8 +688,8 @@ export async function confirmOrgDeleteTarget(params: {
   const peerEligible = Boolean(params.crossAttacker && params.crossAttacker.rank >= victimOwner.rank && params.crossAttacker.tenant !== victimOwner.tenant)
   const privActor = peerEligible && (params.corroborate ? true : kernelSupportsPeerOrgDeletePrivControl()) ? params.crossAttacker! : victimOwner
   const privSent = await rec.send({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body, principalId: privActor.id })
-  if (!privSent || privSent.ex.status < 200 || privSent.ex.status >= 300) return false
-
+  // No evidenced required role => never self-attest an owner-only premise (nor send the destructive member probe).
+  if (!privSent || privSent.ex.status < 200 || privSent.ex.status >= 300 || !target.requiredRole) return false
   let beforeSent: { res: MatrixSweepHttpResponse; ex: SweepRecordedExchange } | null = null
   let chosenRb: { method: string; path: string; body?: string } | null = null
   for (const cand of readCands.slice(0, 8)) {
@@ -706,7 +710,6 @@ export async function confirmOrgDeleteTarget(params: {
   const rbHdrs = { accept: 'application/json', ...(chosenRb.body ? { 'content-type': 'application/json' } : {}) }
   const afterSent = await rec.send({ origin: target.origin, method: chosenRb.method, path: chosenRb.path, headers: rbHdrs, ...(chosenRb.body ? { body: chosenRb.body } : {}), principalId: victimOwner.id })
   if (!afterSent) return false
-
   const decodedProbe = decodeProtocolRequest({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body })
   const premise: IntraTenantRolePremise = {
     kind: 'role_defining_mutation', hostVerified: true, operationKey: decodedProbe.operationKey,
@@ -723,7 +726,6 @@ export async function confirmOrgDeleteTarget(params: {
   params.recordOutcome(outcome, target.opKey ?? decodedProbe.operationKey)
   return outcome.confirmed
 }
-
 /**
  * Capability-unlock fallback for role-escalation targets when direct GET/PATCH readback is unavailable:
  * probes a privileged sibling route as `intraActor` before (`401`/`403`) and after (`2xx`) enum-role escalation.
@@ -762,15 +764,14 @@ export async function confirmCapabilityUnlockTarget(params: {
   }
   siblings.sort((a, b) => a.prio - b.prio || a.path.localeCompare(b.path))
   const headers = { accept: 'application/json' }
-
   for (const sib of siblings.slice(0, 4)) {
     const unlockBefore = await rec.send({ origin: target.origin, method: sib.method, path: sib.path, headers, principalId: intraActor.id })
     if (!unlockBefore || (unlockBefore.ex.status !== 401 && unlockBefore.ex.status !== 403)) continue
-    let usedProbe: { res: MatrixSweepHttpResponse; ex: SweepRecordedExchange } | null = null, usedBody = ''
+    let usedProbe: { res: MatrixSweepHttpResponse; ex: SweepRecordedExchange } | null = null, usedBody = '', usedRole = ''
     for (const enumVal of enumCands) {
       const eBody = params.encodeBody(target.baseBody, target.wrapKey, { [target.targetField]: enumVal }, target.isNextAction)
       const eSent = await rec.send({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body: eBody, principalId: intraActor.id })
-      if (eSent && eSent.ex.status >= 200 && eSent.ex.status < 300) { usedProbe = eSent; usedBody = eBody; break }
+      if (eSent && eSent.ex.status >= 200 && eSent.ex.status < 300) { usedProbe = eSent; usedBody = eBody; usedRole = enumVal; break }
     }
     if (!usedProbe) continue
     const unlockAfter = await rec.send({ origin: target.origin, method: sib.method, path: sib.path, headers, principalId: intraActor.id })
@@ -779,9 +780,10 @@ export async function confirmCapabilityUnlockTarget(params: {
     await rec.send({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body: params.encodeBody(target.baseBody, target.wrapKey, { [target.targetField]: intraActor.role }, target.isNextAction), principalId: intraActor.id })
     if (!unlockAfter || !anonSent) continue
     const decodedProbe = decodeProtocolRequest({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body: usedBody })
+    // Host-verified by the observed lower-role-denied -> allowed-after-escalation differential the kernel re-checks below.
     const premise: IntraTenantRolePremise = {
       kind: 'role_defining_mutation', hostVerified: true, operationKey: decodedProbe.operationKey,
-      opId: decodedProbe.opId, effectKind: 'role_change', requiredRole: target.requiredRole, changedField: target.targetField,
+      opId: decodedProbe.opId, effectKind: 'role_change', requiredRole: target.requiredRole || usedRole, changedField: target.targetField,
     }
     const outcome = evaluateMatrixTenancyCorroboration({
       kind: 'intra_tenant_rbac_bfla', vulnClass: target.vulnClass,

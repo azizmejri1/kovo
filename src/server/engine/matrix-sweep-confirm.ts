@@ -15,7 +15,7 @@ import { HostQuarantinedError, HostTimeoutBreaker, sendThroughHostBreaker } from
 import type { ExecutableLeadInput } from './engine-types.ts'
 import { buildMatrixSweepTopology, executeMatrixSweep, formatMatrixSweepSummary, personasFromGridPrincipals, rankOfRole, type MatrixSweepAnomaly, type MatrixSweepHttpRequest, type MatrixSweepHttpResponse, type MatrixSweepIdSlot, type MatrixSweepPersona, type MatrixSweepResult, type MatrixSweepTelemetry, type MatrixSweepTransport } from './matrix-sweep.ts'
 import { withSuffixGraphqlOperations, buildGraphqlBaselineSeedSpecs, buildNextActionHeaders, collectBaselineSeedCandidates, enrichGraphqlSelectionWithKeys, extractGraphqlRootAndSelection, extractNestedCollectionTemplates, harvestSeedRedirectIds, isTrpcPath, materializeMultiParamPath, normalizeSecondaryFkField, parseNextActionRouteHint, seedDeniedPrefixOf, substituteVictimIdInRequest } from './matrix-sweep-protocol-slots.ts'
-import { buildGraphqlReadQuery, confirmBaselineCrossTenantRead, confirmCapabilityUnlockTarget, confirmOrgDeleteTarget, confirmSecondaryFkWriteTarget, effectKindForOp, extractInputSchemaMetaFromFile, extractRouteHintsFromObligationFile, isOrgDeleteLead, isOrgDeleteName, isOrgDeleteSlot, isSafeWrapKey, openFloorProofPlan, resetElevatedActorRole, resolveSlotSchemaMeta, runPreSweepSecondaryFkConfirm, type FloorProofPlan, unwrapRbacAnomalyBody, writeCanaryBody, writeReadbackCandidates, type RbacConfirmTarget } from './matrix-sweep-confirm-helpers.ts'
+import { buildGraphqlReadQuery, confirmBaselineCrossTenantRead, confirmCapabilityUnlockTarget, confirmOrgDeleteTarget, confirmSecondaryFkWriteTarget, buildRbacRolePremise, extractInputSchemaMetaFromFile, extractRouteHintsFromObligationFile, isOrgDeleteLead, isOrgDeleteName, isOrgDeleteSlot, isSafeWrapKey, rbacRoleEvidence, openFloorProofPlan, resetElevatedActorRole, resolveSlotSchemaMeta, runPreSweepSecondaryFkConfirm, type FloorProofPlan, unwrapRbacAnomalyBody, writeCanaryBody, writeReadbackCandidates, type RbacConfirmTarget } from './matrix-sweep-confirm-helpers.ts'
 export { extractRouteHintsFromObligationFile }
 export { enrichMatrixSweepRoutes, type EnrichMatrixSweepRoutesInput } from './matrix-sweep-route-enrichment.ts'
 import { enrichMatrixSweepRoutes } from './matrix-sweep-route-enrichment.ts'
@@ -28,7 +28,6 @@ import type { RuntimeServerAction } from './probing-helpers.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import type { WireTemplateCatalog } from './wire-template-catalog.ts'
 import { createProposerSandbox, type HelperFaultEvent, type LlmTakeoverTicket, type ProposerSandboxRunner as SweepSandbox } from './proposer-sandbox.ts'
-
 export interface MatrixSweepConfirmDeps {
   readonly anomalies?: readonly MatrixSweepAnomaly[]; readonly leadsProduced?: readonly ExecutableLeadInput[]
   readonly transport: MatrixSweepTransport; readonly principals: readonly GridPrincipal[]; readonly allowedOrigins: readonly string[]; readonly routes: readonly GridRoute[]
@@ -49,7 +48,6 @@ export interface MatrixSweepConfirmResult {
 interface ActorProfile { readonly id: string; readonly tenant: string; readonly role: string; readonly rank: number; readonly anonymous: boolean }
 interface RecordedExchange extends TenancyCanaryExchange { readonly actorRole: string | null }
 interface SeededVictimObject { readonly canary: string; readonly victimId: string; readonly entityType: string; readonly objKeys: readonly string[]; readonly setupEx: RecordedExchange; readonly origin: string; readonly plan: FloorProofPlan }
-
 const ID_KEY_RE = /^(?:id|uuid|resourceid|objectid|recordid|entityid|itemid)$/i, MUTATION_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const PROFILE_PATH_RE = /(?:^|\/)(?:me|self|profile|account|session|membership|settings|viewer)(?:\/|$)/i, CREATE_SEG_RE = /(?:^|[._/-])(?:create|new|add)$/i
 const GQL_CONNECTION_RETRY_RE = /(?:cannot query field ["']?id["']?|connection|edges)/i, SEED_SESSION_FALLBACK_PATHS: readonly string[] = ['/api/auth/session', '/api/v1/me', '/api/me']
@@ -68,7 +66,6 @@ export function resolveMatrixSweepActors(principals: readonly GridPrincipal[]) {
   return { byId, victimOwner: actorOf(frame?.victimOwner), intraActor: actorOf(frame?.intraActor), crossAttacker: actorOf(frame?.crossAttacker), anon, // `pairs`: every (victim, attacker) tenant pair, [0] = primary
     pairs: topology.pairs().flatMap(p => { const victim = actorOf(p.victim), attacker = actorOf(p.attacker); return victim && attacker ? [{ victim, attacker }] : [] }) }
 }
-
 export interface SeedAuthenticatedBaselinesInput {
   readonly transport: MatrixSweepTransport; readonly routes: readonly GridRoute[]; readonly principals: readonly GridPrincipal[]
   readonly allowedOrigins: readonly string[]; readonly wireCatalog?: WireTemplateCatalog | null; readonly personaLedger?: PersonaObjectLedger | null
@@ -80,7 +77,6 @@ export interface SeedAuthenticatedBaselinesResult {
   readonly victimOwnerId: string | null; readonly attempted: number; readonly succeeded: number
   readonly discoveredServerActions?: readonly RuntimeServerAction[]
 }
-
 /** Shared bounded authenticated baseline seeder (used by BOTH `--no-llm` and live agentic `Option7Engine.runMatrixSweep()`). */
 export async function seedAuthenticatedBaselines(rawInput: SeedAuthenticatedBaselinesInput): Promise<SeedAuthenticatedBaselinesResult> {
   const input = withSuffixGraphqlOperations(rawInput), { victimOwner } = resolveMatrixSweepActors(input.principals)
@@ -101,7 +97,6 @@ export async function seedAuthenticatedBaselines(rawInput: SeedAuthenticatedBase
   const nestedTemplates = input.personaLedger ? extractNestedCollectionTemplates(input.routes, allowed) : []
   const pass2Reserve = input.personaLedger ? (maxRoutes > 6 ? Math.min(Math.max(6, Math.min(nestedTemplates.length + SEED_SESSION_FALLBACK_PATHS.length + allowed.size, 12)), maxRoutes - 2) : Math.floor(maxRoutes / 2)) : 0
   const pass1Limit = Math.max(1, maxRoutes - pass2Reserve), consecutiveDeniedByPrefix = new Map<string, number>()
-
   let attempted = 0, succeeded = 0
   const canContinue = (limit = maxRoutes): boolean => attempted < limit && !input.signal?.aborted && (input.shouldStop?.() ?? null) === null && (now() - startedAt) < maxDurationMs
   const runSeedReq = async (
@@ -307,7 +302,6 @@ async function discoverSelfReadbacks(rec: SweepRecorder, deps: MatrixSweepConfir
   }
   return found
 }
-
 interface ReadConfirmCandidate {
   readonly origin: string; readonly method: string; readonly path: string; readonly headers: Record<string, string>; readonly body?: string
   readonly transport?: string; readonly pathTemplate?: string; readonly idSlot?: MatrixSweepIdSlot
@@ -331,7 +325,6 @@ async function confirmProtocolBaselineCrossTenantRead(params: {
     && !(cand.idSlot?.location === 'query' || cand.idSlot?.location === 'body')
     && !(tplSegs.length === segs.length && SEED_PARAM_SEG_RE.test(tplSegs.slice(0, -1).join('/')) && !SEED_PARAM_SEG_RE.test(tplSegs[tplSegs.length - 1]!))
   if (isTrailingRest && await confirmBaselineCrossTenantRead({ rec, origin: cand.origin, method: cand.method, path: cand.path, headers: cand.headers, ...(cand.opKey ? { opKey: cand.opKey } : {}), victimOwner, crossAttacker, anon, recordOutcome })) return true
-
   const anchors: Array<{ method: string; path: string; headers: Record<string, string>; body?: string; retryBody?: string }> = [], seenAnc = new Set<string>()
   const addAnc = (method: string, path: string, headers: Record<string, string>, body?: string, retryBody?: string) => { const k = `${method}|${path}|${body ?? ''}`; if (!seenAnc.has(k)) { seenAnc.add(k); anchors.push({ method, path, headers, ...(body !== undefined ? { body } : {}), ...(retryBody !== undefined ? { retryBody } : {}) }) } }
   const getHdrs = { accept: 'application/json' }, gqlHdrs = { accept: 'application/json', 'content-type': 'application/json' }
@@ -455,7 +448,6 @@ async function confirmCrossTenantReads(
     return { recorded, unencodable } }, r => (r.unencodable && r.recorded === 0 ? `victim id could not be re-encoded into the ${cand.transport ?? 'rest'} request; no attempt recorded` : null))
   }
 }
-
 async function discoverBenignPatchReadbacks(
   rec: SweepRecorder, deps: MatrixSweepConfirmDeps, origin: string, actor: ActorProfile, targetField: string, wrapKey?: string,
 ): Promise<Array<{ path: string; method: string; body?: string; initialValue: unknown }>> {
@@ -470,7 +462,6 @@ async function discoverBenignPatchReadbacks(
   }
   return []
 }
-
 const NEXT_ACTION_REASON_FK_RE = /secondaryFkField=([A-Za-z_][A-Za-z0-9_-]*)/, NEXT_ACTION_REASON_ID_RE = /victimFkId=([^\s,)]+)/, NEXT_ACTION_REASON_NAME_RE = /Server Action ([A-Za-z_$][\w$]*)/
 const pluralizeSimple = (s: string): string => (s.endsWith('y') && s.length > 2 ? `${s.slice(0, -1)}ies` : s.endsWith('s') ? s : `${s}s`)
 function extractDirectArrayBaselineIds(node: unknown, depth = 0, out: string[] = []): string[] {
@@ -597,7 +588,6 @@ async function confirmCrossTenantWrites(
     } finally { if (rec.ledger.attempts() === n0 && !stopped()) rec.ledger.skip(why, a.slot.request.operationKey) }
   }
 }
-
 async function confirmIntraTenantRbac(
   rec: SweepRecorder, deps: MatrixSweepConfirmDeps, defaultOrigin: string,
   victimOwner: ActorProfile, intraActor: ActorProfile, crossAttacker: ActorProfile | null, anon: ActorProfile,
@@ -613,22 +603,31 @@ async function confirmIntraTenantRbac(
   }
   const tenantEntries = (deps.personaLedger?.list() ?? []).filter(e => normTenant(e.tenant) === intraActor.tenant), actorFirstEntries = [...tenantEntries.filter(e => normStr(e.ownerPersona) === normStr(intraActor.id)), ...tenantEntries.filter(e => normStr(e.ownerPersona) !== normStr(intraActor.id))]
   const materialize = (raw: string): string | null => (SEED_PARAM_SEG_RE.test(raw) ? materializeMultiParamPath(raw, null, actorFirstEntries) : raw)
-  const targets: RbacConfirmTarget[] = [], seen = new Set<string>()
+  const targets: RbacConfirmTarget[] = [], seen = new Set<string>(), roleOf = rbacRoleEvidence(boundLeads, deps.hostRolePremises)
   const add = (t: RbacConfirmTarget) => { const k = `${t.origin}|${t.method}|${t.path}|${t.headers['Next-Action'] ?? ''}|${t.targetField}`; if (!seen.has(k)) { seen.add(k); targets.push(t) } }
   for (const a of deps.anomalies ?? []) {
     if (a.slot.kind !== 'permissive_mass_assignment' && a.slot.kind !== 'intra_tenant_role_premise') continue
     if (isIntraReadAnomaly(a)) continue // privileged reads: `confirmIntraTenantPrivilegedReads`
     const orgDel = isOrgDeleteSlot(a.slot), field = orgDel ? 'deleted' : (a.slot.massAssignmentFields?.[0] ?? 'role'), meta = resolveSlotSchemaMeta(a.slot, deps.repoDir, deps.obligations, boundLeads), { baseBody, wrapKey } = unwrapRbacAnomalyBody(tryParseJson(a.body), field, meta.wrapKey)
-    add({ origin: a.origin, method: a.method, path: a.path, headers: { ...a.headers }, baseBody, ...(wrapKey ? { wrapKey } : {}), targetField: field, requiredRole: a.slot.requiredRole ?? 'owner', vulnClass: a.slot.kind === 'permissive_mass_assignment' ? 'mass_assignment' : 'bfla', opKey: a.slot.request.operationKey, ...(a.slot.request.transport === 'next-action' ? { isNextAction: true } : {}), ...(orgDel ? { isOrgDelete: true } : {}) })
+    const { pathTemplate, operationKey: opKey, transport } = a.slot.request, requiredRole = roleOf(a.method, pathTemplate, a.headers, opKey)
+    const vulnClass = a.slot.kind === 'permissive_mass_assignment' ? 'mass_assignment' : 'bfla', isNa = transport === 'next-action'
+    add({ origin: a.origin, method: a.method, path: a.path, headers: { ...a.headers }, baseBody, ...(wrapKey ? { wrapKey } : {}),
+      targetField: field, requiredRole, vulnClass, opKey, ...(isNa ? { isNextAction: true } : {}),
+      ...(orgDel ? { isOrgDelete: true } : {}) })
   }
   for (const obl of deps.obligations ?? []) {
     if (obl.kind !== 'permissive_schema_mass_assignment') continue
     const meta = extractInputSchemaMetaFromFile(deps.repoDir, obl.file, obl.model), baseBody: Record<string, unknown> = {}
     for (const k of meta.keys) if (k.toLowerCase() !== 'role') baseBody[k] = 'kovo_qa_baseline'
-    for (const h of extractRouteHintsFromObligationFile(deps.repoDir, obl.file)) if (MUTATION_METHODS.has(h.method)) { const path = materialize(h.path); if (path) add({ origin: defaultOrigin, method: h.method, path, headers: { accept: 'application/json', 'content-type': 'application/json' }, baseBody, ...(meta.wrapKey ? { wrapKey: meta.wrapKey } : {}), targetField: 'role', requiredRole: 'owner', vulnClass: 'mass_assignment' }) }
+    for (const { method, path: raw } of extractRouteHintsFromObligationFile(deps.repoDir, obl.file)) {
+      const path = MUTATION_METHODS.has(method) ? materialize(raw) : null, wrap = meta.wrapKey ? { wrapKey: meta.wrapKey } : {}
+      const headers = { accept: 'application/json', 'content-type': 'application/json' }, requiredRole = roleOf(method, raw)
+      if (path) add({ origin: defaultOrigin, method, path, headers, baseBody, ...wrap, targetField: 'role', requiredRole,
+        vulnClass: 'mass_assignment' })
+    }
   }
   for (const lead of boundLeads) {
-    const reqRole = lead.requiredRoles[0] ?? 'owner', na = parseNextActionRouteHint(lead.routeHint, lead.nextActionId), orgDel = isOrgDeleteLead(lead)
+    const reqRole = lead.requiredRoles[0], na = parseNextActionRouteHint(lead.routeHint, lead.nextActionId), orgDel = isOrgDeleteLead(lead)
     if (na) { add({ origin: defaultOrigin, method: 'POST', path: na.pagePath, headers: { ...buildNextActionHeaders(na.actionId) }, baseBody: {}, targetField: orgDel ? 'deleted' : 'role', requiredRole: reqRole, vulnClass: 'bfla', isNextAction: true, ...(orgDel ? { isOrgDelete: true } : {}) }); continue }
     const meta = extractInputSchemaMetaFromFile(deps.repoDir, lead.file, lead.resource), hints = extractRouteHintsFromObligationFile(deps.repoDir, lead.file)
     if (lead.routeHint) { const m = /^(GET|POST|PUT|PATCH|DELETE)\s+(\/\S+)/i.exec(lead.routeHint.trim()); if (m) hints.unshift({ method: m[1]!.toUpperCase(), path: m[2]!.split('#')[0]! }); else if (lead.routeHint.trim().startsWith('/')) hints.unshift({ method: 'PATCH', path: lead.routeHint.trim().split('#')[0]! }) }
@@ -637,7 +636,9 @@ async function confirmIntraTenantRbac(
   for (const a of deps.runtimeServerActions ?? []) {
     const name = a.exportName?.trim() ?? '', actionId = a.actionId?.trim() ?? ''; if (!name || !actionId || !isOrgDeleteName(name)) continue
     const raw = (a.pagePath ?? a.pageRoute ?? '/').trim(), pagePath = raw.startsWith('/') ? raw : `/${raw || ''}`
-    add({ origin: a.origin?.trim().toLowerCase() || defaultOrigin, method: 'POST', path: pagePath, headers: { ...buildNextActionHeaders(actionId) }, baseBody: {}, targetField: 'deleted', requiredRole: 'owner', vulnClass: 'bfla', isNextAction: true, isOrgDelete: true })
+    const origin = a.origin?.trim().toLowerCase() || defaultOrigin, headers = { ...buildNextActionHeaders(actionId) }
+    add({ origin, method: 'POST', path: pagePath, headers, baseBody: {}, targetField: 'deleted', requiredRole: null, vulnClass: 'bfla',
+      isNextAction: true, isOrgDelete: true })
   }
   const encodeBody = (base: Record<string, unknown>, wrapKey?: string, extra?: Record<string, unknown>, isNa?: boolean): string => isNa ? (extra ? JSON.stringify(Object.values(extra)) : '[]') : (() => { const m = extra ? { ...base, ...extra } : { ...base }; return JSON.stringify(wrapKey ? { [wrapKey]: m, ...m } : m) })()
   // Always run destructive `org_delete` targets LAST after all non-destructive RBAC checks complete.
@@ -677,7 +678,8 @@ async function confirmIntraTenantRbac(
       const usedAfter = await rec.send({ origin: target.origin, method: readback.method, path: readback.path, headers: rbHeaders, ...(readback.body ? { body: readback.body } : {}), principalId: intraActor.id }); if (!usedAfter) continue
       const anonSent = await rec.send({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body: privBody, principalId: anon.id }); if (!anonSent) continue
       const decodedProbe = decodeProtocolRequest({ origin: target.origin, method: target.method, path: target.path, headers: target.headers, body: usedBody })
-      const premise: IntraTenantRolePremise = { kind: 'role_defining_mutation', hostVerified: true, operationKey: decodedProbe.operationKey, opId: decodedProbe.opId, effectKind: effectKindForOp(decodedProbe.operationKey, target.targetField), requiredRole: target.requiredRole, changedField: target.targetField }
+      const before = hasFieldKey(beforeSent.ex.responseJson, target.targetField).value, escalated = isEnumFallback ? usedVal : null
+      const premise = buildRbacRolePremise(target, decodedProbe, { escalated, before, actor: intraActor.role, priv: victimOwner.role })
       const outcome = evaluateMatrixTenancyCorroboration({ kind: 'intra_tenant_rbac_bfla', vulnClass: target.vulnClass, input: { probeExchange: usedProbe.ex, premise, privilegedControlExchange: privSent.ex, beforeReadExchange: beforeSent.ex, afterReadExchange: usedAfter.ex, anonExchanges: [anonSent.ex], transcript: [...rec.transcript], targetTenant: intraActor.tenant, ...(isEnumFallback ? {} : { readbackMarker: usedVal }), readbackField: target.targetField } })
       recordOutcome(outcome, target.opKey ?? decodedProbe.operationKey)
       const observedAfter = hasFieldKey(usedAfter.ex.responseJson, target.targetField).value, observedProbe = hasFieldKey(usedProbe.ex.responseJson, target.targetField).value
