@@ -32,7 +32,8 @@ import {
   joinPathsBounded, lineAtFromOffsets, mergeBoundedUnique, resolveImportTarget, routeParamNames,
 } from './program-graph-helpers.ts'
 import { buildSiblingGuardIndex, deriveGraphCodeHints, extractStaticSecretsAndIacLeads } from './program-graph-query.ts'
-import { extractFile, languageOfFile } from './program-graph-extract.ts'
+import { extractFile } from './program-graph-extract.ts'
+import { languageOfFile } from './program-graph-extract-helpers.ts'
 
 export type {
   ProgramFramework, ProgramSinkKind, ProgramExtractionMode, ProgramRouteInput, ProgramRoute, ProgramNodeKind,

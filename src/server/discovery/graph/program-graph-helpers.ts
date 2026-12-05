@@ -666,127 +666,12 @@ export function detectSinks(body: string): Array<{ kind: ProgramSinkKind; index:
   return hits
 }
 
-export const JS_METHOD_MODIFIERS = new Set([
-  'public',
-  'private',
-  'protected',
-  'static',
-  'async',
-  'readonly',
-])
-const JAVA_VISIBILITY_MODIFIERS = new Set(['public', 'protected', 'private'])
-
-export function isJsIdentStart(code: number): boolean {
-  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 36
-}
-
-export function isJsIdentPart(code: number): boolean {
-  return isJsIdentStart(code) || (code >= 48 && code <= 57)
-}
-
-function isJavaIdentStart(code: number): boolean {
+export function isJavaIdentStart(code: number): boolean {
   return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95
 }
 
-function isJavaIdentPart(code: number): boolean {
+export function isJavaIdentPart(code: number): boolean {
   return isJavaIdentStart(code) || (code >= 48 && code <= 57)
-}
-
-function isJavaTypePrefixChar(code: number): boolean {
-  return (
-    isJavaIdentPart(code) ||
-    code === 32 ||
-    code === 9 || // space, tab
-    code === 60 ||
-    code === 62 || // < >
-    code === 91 ||
-    code === 93 || // [ ]
-    code === 44 ||
-    code === 46 ||
-    code === 63
-  ) // , . ?
-}
-
-export function isWsChar(code: number): boolean {
-  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11
-}
-
-/** Linear-time O(n) Java/Kotlin method header scanner (no backtracking regexes). */
-export function scanJavaMethodHeaders(
-  content: string,
-  requireVisibility = false,
-): Array<{ name: string; index: number; openParen: number }> {
-  const matches: Array<{ name: string; index: number; openParen: number }> = []
-  const len = content.length
-  let lineStart = 0
-  while (lineStart < len) {
-    const nl = content.indexOf('\n', lineStart)
-    const lineEnd = nl < 0 ? len : nl
-    let p = lineStart
-    while (
-      p < lineEnd &&
-      (content.charCodeAt(p) === 32 || content.charCodeAt(p) === 9 || content.charCodeAt(p) === 13)
-    )
-      p += 1
-    const nextLineStart = nl < 0 ? len : nl + 1
-
-    if (p < lineEnd) {
-      const c0 = content.charCodeAt(p)
-      const c1 = p + 1 < lineEnd ? content.charCodeAt(p + 1) : 0
-      const isCommentOrAnnotation =
-        c0 === 64 || c0 === 42 || (c0 === 47 && (c1 === 47 || c1 === 42))
-      if (!isCommentOrAnnotation) {
-        const openParen = content.indexOf('(', p)
-        if (openParen > p && openParen < lineEnd) {
-          let nameEnd = openParen - 1
-          while (
-            nameEnd >= p &&
-            (content.charCodeAt(nameEnd) === 32 || content.charCodeAt(nameEnd) === 9)
-          )
-            nameEnd -= 1
-          nameEnd += 1
-          let nameStart = nameEnd
-          while (nameStart > p && isJavaIdentPart(content.charCodeAt(nameStart - 1))) nameStart -= 1
-          if (nameStart < nameEnd && isJavaIdentStart(content.charCodeAt(nameStart))) {
-            let prefixEnd = nameStart
-            while (
-              prefixEnd > p &&
-              (content.charCodeAt(prefixEnd - 1) === 32 || content.charCodeAt(prefixEnd - 1) === 9)
-            )
-              prefixEnd -= 1
-            if (prefixEnd < nameStart && prefixEnd > p) {
-              let validPrefix = true
-              let hasWord = false
-              for (let k = p; k < prefixEnd; k += 1) {
-                const ck = content.charCodeAt(k)
-                if (!isJavaTypePrefixChar(ck)) {
-                  validPrefix = false
-                  break
-                }
-                if (isJavaIdentPart(ck)) hasWord = true
-              }
-              if (validPrefix && hasWord) {
-                let visOk = true
-                if (requireVisibility) {
-                  let wEnd = p
-                  while (wEnd < prefixEnd && isJavaIdentPart(content.charCodeAt(wEnd))) wEnd += 1
-                  visOk = JAVA_VISIBILITY_MODIFIERS.has(content.slice(p, wEnd))
-                }
-                if (visOk) {
-                  const name = content.slice(nameStart, nameEnd)
-                  if (!CALL_KEYWORDS.has(name)) {
-                    matches.push({ name, index: p, openParen })
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-    lineStart = nextLineStart
-  }
-  return matches
 }
 
 export function valueOrFallback(value: string): ProgramRouteInput {
