@@ -40,6 +40,7 @@ import {
 } from '../scripts/gen-kernel-manifest.ts'
 import type * as GenKernelManifest from '../scripts/gen-kernel-manifest.ts'
 import { hasProtectedTestTag, parseTestFileTags, readTestFileTags } from '../scripts/test-tiers.ts'
+import { kernelScanInputKey, memoKernelScan } from './helpers/kernel-scan-memo.ts'
 import { runExportInWorker, withHeavyWalkSlot } from './helpers/run-export-in-worker.ts'
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
@@ -81,11 +82,29 @@ function spawnNodeCli(args: readonly string[]): Promise<NodeCliResult> {
 const GEN_MANIFEST_URL = pathToFileURL(GEN_MANIFEST_TS)
 // The in-process calls run the REAL gen-kernel-manifest.ts exports on worker threads (same args,
 // structured-clone results) so each ts.Program heap dies with its worker.
-const repoKernelExportScan = runExportInWorker<typeof GenKernelManifest, 'scanKernelExportFiles'>(
-  GEN_MANIFEST_URL, 'scanKernelExportFiles', REPO_ROOT)
-const repoManifestCheckCli = spawnNodeCli([GEN_MANIFEST_TS, '--check'])
-const repoManifestFreshness = runExportInWorker<typeof GenKernelManifest, 'checkKernelManifestFreshness'>(
-  GEN_MANIFEST_URL, 'checkKernelManifestFreshness', REPO_ROOT)
+// All three live-repo scans go through the content-addressed kernel-scan memo: a hit returns exactly
+// what the same scan computed over byte-identical inputs (src/**, its import closure, the manifest,
+// path-moves.json, generator script, TS/Node versions); any input change recomputes cold.
+const repoKernelExportScan = memoKernelScan(
+  REPO_ROOT,
+  'scanKernelExportFiles',
+  () => runExportInWorker<typeof GenKernelManifest, 'scanKernelExportFiles'>(
+    GEN_MANIFEST_URL, 'scanKernelExportFiles', REPO_ROOT),
+  { encode: scan => [...scan.entries()], decode: entries => new Map(entries) },
+)
+const repoManifestCheckCli = memoKernelScan(
+  REPO_ROOT,
+  'gen-kernel-manifest-check-cli',
+  () => spawnNodeCli([GEN_MANIFEST_TS, '--check']),
+  // Exit 0/1 are the CLI's verdicts; anything else (signal, OOM, usage error) is never memoized.
+  { cacheIf: res => res.status === 0 || res.status === 1 },
+)
+const repoManifestFreshness = memoKernelScan(
+  REPO_ROOT,
+  'checkKernelManifestFreshness',
+  () => runExportInWorker<typeof GenKernelManifest, 'checkKernelManifestFreshness'>(
+    GEN_MANIFEST_URL, 'checkKernelManifestFreshness', REPO_ROOT),
+)
 
 function makeTempDir(t: { after: (fn: () => void) => void }, prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
@@ -217,6 +236,75 @@ test('R3-04 manifest freshness: scripts/kernel-manifest.json matches ts.Program 
   const cliFail = await cliFailRun
   assert.equal(cliFail.status, 1)
   assert.ok(cliFail.stderr.includes('src/server/new-oracle.ts'))
+})
+
+test('kernel-scan memo: key covers every scan input (src, import closure, manifest, ledger, generator) and nothing else', (t) => {
+  const dir = makeTempDir(t, 'kernel-scan-key-')
+  const files: Record<string, string> = {
+    'src/server/oracle.ts': "import { w } from '../../worker/protocol.ts'\nexport function assessX() { return w }\n",
+    'src/routes/page.tsx': 'export const page = 1\n',
+    'worker/protocol.ts': "export { w } from './wire'\n",
+    'worker/wire.ts': 'export const w = 1\n',
+    'scripts/gen-kernel-manifest.ts': "import { a } from './lib/aliases.ts'\nexport const g = a\n",
+    'scripts/lib/aliases.ts': 'export const a = 1\n',
+    'scripts/kernel-manifest.json': '{"files":[]}\n',
+    'scripts/path-moves.json': '{"moves":[]}\n',
+    'tests/unrelated.test.ts': 'export {}\n',
+    'docs/notes.md': '# notes\n',
+  }
+  for (const [rel, text] of Object.entries(files)) {
+    mkdirSync(join(dir, rel, '..'), { recursive: true })
+    writeFileSync(join(dir, rel), text)
+  }
+  const base = kernelScanInputKey(dir, true)
+  assert.equal(kernelScanInputKey(dir, true), base, 'key is deterministic')
+  for (const rel of Object.keys(files)) {
+    writeFileSync(join(dir, rel), `${files[rel]}// edited\n`)
+    const edited = kernelScanInputKey(dir, true)
+    writeFileSync(join(dir, rel), files[rel]!)
+    const isInput = !rel.startsWith('tests/') && !rel.startsWith('docs/')
+    assert.equal(edited !== base, isInput, `${rel} ${isInput ? 'must' : 'must not'} change the key`)
+  }
+  // A newly resolvable import target changes the key (unresolved specifiers are hashed too).
+  writeFileSync(join(dir, 'src/server/oracle.ts'), "import './later.ts'\nexport function assessX() {}\n")
+  const unresolved = kernelScanInputKey(dir, true)
+  writeFileSync(join(dir, 'src/server/later.ts'), 'export {}\n')
+  assert.notEqual(kernelScanInputKey(dir, true), unresolved)
+})
+
+test('kernel-scan memo: hits skip the scan; corrupt, rejected, disabled, or mid-scan-edited results recompute', async (t) => {
+  const root = makeTempDir(t, 'kernel-scan-root-')
+  const memoDir = makeTempDir(t, 'kernel-scan-memo-')
+  mkdirSync(join(root, 'src/server'), { recursive: true })
+  writeFileSync(join(root, 'src/server/a.ts'), 'export const a = 1\n')
+  let calls = 0
+  const scan = () => Promise.resolve(new Map([['src/server/a.ts', [`assessA${++calls}`]]]))
+  const codec = { dir: memoDir, encode: (m: Map<string, string[]>) => [...m.entries()], decode: (e: [string, string[]][]) => new Map(e) }
+  const first = await memoKernelScan(root, 'scan', scan, codec)
+  assert.equal(kernelScanInputKey(root, true), kernelScanInputKey(root))
+  const second = await memoKernelScan(root, 'scan', scan, codec)
+  assert.equal(calls, 1, 'a hit must not rerun the scan')
+  assert.deepEqual(second, first)
+  assert.ok(second instanceof Map)
+
+  const [entry] = readdirSync(memoDir).filter(f => f.startsWith('scan-'))
+  writeFileSync(join(memoDir, entry!), '{"schema":"kovo-kernel-scan-memo-v1","kind":"scan","key":"other","value":[]}')
+  assert.deepEqual(await memoKernelScan(root, 'scan', scan, codec), new Map([['src/server/a.ts', ['assessA2']]]))
+  writeFileSync(join(memoDir, entry!), '{torn')
+  await memoKernelScan(root, 'scan', scan, codec)
+  assert.equal(calls, 3, 'mismatched and corrupt entries are recomputed, never trusted')
+
+  await memoKernelScan(root, 'cli', () => Promise.resolve({ status: null }), { dir: memoDir, cacheIf: r => r.status === 0 })
+  assert.equal(readdirSync(memoDir).some(f => f.startsWith('cli-')), false, 'cacheIf=false results are not stored')
+  await memoKernelScan(root, 'scan', scan, { ...codec, dir: null })
+  assert.equal(calls, 4, 'a disabled memo always recomputes')
+
+  const editing = () => {
+    writeFileSync(join(root, 'src/server/a.ts'), 'export const a = 2\n')
+    return Promise.resolve('mid-edit')
+  }
+  await memoKernelScan(root, 'edited', editing, { dir: memoDir })
+  assert.equal(readdirSync(memoDir).some(f => f.startsWith('edited-')), false, 'a result racing an input edit is not stored')
 })
 
 // ============================================================================
