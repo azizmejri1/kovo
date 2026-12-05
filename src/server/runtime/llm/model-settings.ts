@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { accessSync, chmodSync, constants, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { and, desc, eq } from 'drizzle-orm'
 import type { z } from 'zod'
 import { providerSettings } from '../../../domain.ts'
 import type { ProviderSettings, PublicModelProfile, RoleAffinity } from '../../../domain.ts'
@@ -30,9 +29,9 @@ import {
 } from './model-settings-credentials.ts'
 import { normalizeModelProfilePricingInput } from './model-settings-pricing.ts'
 import { persistWorkspaceProfileFailureMeta, readWorkspaceProfileFailureMap } from './model-settings-profile-failures.ts'
-import { modelProfiles } from '../../storage/schema.ts'
 import type { Store } from '../../store.ts'
-import { store } from '../../store.ts'
+import type { ModelProfileRow } from '../../storage/repos/model-profiles.ts'
+import { defaultStore } from '../../core/ports/storage-boundary-ports.ts'
 
 export { computeCredentialEndpointPin, normalizeModelEndpoint } from './model-settings-credentials.ts'
 
@@ -103,7 +102,7 @@ export function resolveCredentialsDir(
 }
 
 
-function toPublicProfile(row: typeof modelProfiles.$inferSelect): PublicModelProfile {
+function toPublicProfile(row: ModelProfileRow): PublicModelProfile {
   const now = Date.now()
   const healthState: PublicModelProfile['healthState'] =
     row.healthState === 'open' && row.cooldownUntil !== null && row.cooldownUntil <= now
@@ -131,15 +130,11 @@ function toPublicProfile(row: typeof modelProfiles.$inferSelect): PublicModelPro
   }
 }
 
-export function listModelProfiles(storage: Store = store()): PublicModelProfile[] {
-  return storage.db.select().from(modelProfiles)
-    .where(eq(modelProfiles.workspaceId, storage.workspace.id))
-    .orderBy(desc(modelProfiles.priority), desc(modelProfiles.updatedAt))
-    .all()
-    .map(toPublicProfile)
+export function listModelProfiles(storage: Store = defaultStore()): PublicModelProfile[] {
+  return storage.modelProfileRows.list().map(toPublicProfile)
 }
 
-export function publicModelSettings(storage: Store = store()) {
+export function publicModelSettings(storage: Store = defaultStore()) {
   const profiles = listModelProfiles(storage)
   const head = profiles.find(item => item.enabled) ?? profiles[0]
   return head ? { ...head, profiles } : null
@@ -151,12 +146,9 @@ export interface ModelProfileLoadResult {
   errors: string[]
 }
 
-export function inspectModelProfileLoad(storage: Store = store()): ModelProfileLoadResult {
+export function inspectModelProfileLoad(storage: Store = defaultStore()): ModelProfileLoadResult {
   const now = Date.now()
-  const rows = storage.db.select().from(modelProfiles)
-    .where(and(eq(modelProfiles.workspaceId, storage.workspace.id), eq(modelProfiles.enabled, true)))
-    .orderBy(desc(modelProfiles.priority), desc(modelProfiles.updatedAt))
-    .all()
+  const rows = storage.modelProfileRows.list({ enabledOnly: true })
   let credTarget: ResolvedCredentialsDir
   try {
     credTarget = resolveCredentialsDir(storage.directory)
@@ -254,8 +246,7 @@ export function inspectModelProfileLoad(storage: Store = store()): ModelProfileL
       if (healthState === 'open' && cooldownUntil !== null && cooldownUntil <= now) {
         healthState = 'half_open'
         cooldownUntil = null
-        storage.db.update(modelProfiles).set({ healthState: 'half_open', cooldownUntil: null })
-          .where(and(eq(modelProfiles.id, row.id), eq(modelProfiles.workspaceId, storage.workspace.id))).run()
+        storage.modelProfileRows.setHealth(row.id, { healthState: 'half_open', cooldownUntil: null })
       }
       const resolvedPricing = resolveProfilePricing({
         model: row.model,
@@ -295,15 +286,15 @@ export function inspectModelProfileLoad(storage: Store = store()): ModelProfileL
   return { profiles: resolved, enabledRows: rows.length, errors }
 }
 
-export function privateModelProfiles(storage: Store = store()): ResolvedModelProfile[] {
+export function privateModelProfiles(storage: Store = defaultStore()): ResolvedModelProfile[] {
   return inspectModelProfileLoad(storage).profiles
 }
 
-export function privateModelSettings(storage: Store = store()): ResolvedModelProfile | null {
+export function privateModelSettings(storage: Store = defaultStore()): ResolvedModelProfile | null {
   return privateModelProfiles(storage)[0] ?? null
 }
 
-export function modelReady(storage: Store = store()): boolean {
+export function modelReady(storage: Store = defaultStore()): boolean {
   return privateModelProfiles(storage).length > 0
 }
 
@@ -313,7 +304,7 @@ export function isProfileHealthy(p: ResolvedModelProfile, now = Date.now()): boo
 
 export function resolveProfilePoolForRole(
   role: RoleAffinity,
-  source: readonly ResolvedModelProfile[] | Store = store(),
+  source: readonly ResolvedModelProfile[] | Store = defaultStore(),
 ): ResolvedModelProfile[] {
   const all = 'db' in source
     ? privateModelProfiles(source)
@@ -344,21 +335,17 @@ export function resolveProfilePoolForRole(
   return primaryPool
 }
 
-export function recordProfileSuccess(profileId: string, storage: Store = store()): void {
+export function recordProfileSuccess(profileId: string, storage: Store = defaultStore()): void {
   transientFailures.delete(profileId)
   persistWorkspaceProfileFailureMeta(storage, profileId, null)
-  storage.db.update(modelProfiles).set({
-    healthState: 'closed',
-    cooldownUntil: null,
-    lastError: null,
-  }).where(and(eq(modelProfiles.id, profileId), eq(modelProfiles.workspaceId, storage.workspace.id))).run()
+  storage.modelProfileRows.setHealth(profileId, { healthState: 'closed', cooldownUntil: null, lastError: null })
 }
 
 export function recordProfileFailure(
   profileId: string,
   err: string | Error,
   hard: boolean,
-  storage: Store = store(),
+  storage: Store = defaultStore(),
   meta?: {
     failureKind?: ProviderFailureCode | null
     status?: number | null
@@ -431,11 +418,7 @@ export function recordProfileFailure(
         }
       : null,
   )
-  storage.db.update(modelProfiles).set({
-    healthState,
-    cooldownUntil,
-    lastError: safeError,
-  }).where(and(eq(modelProfiles.id, profileId), eq(modelProfiles.workspaceId, storage.workspace.id))).run()
+  storage.modelProfileRows.setHealth(profileId, { healthState, cooldownUntil, lastError: safeError })
 }
 
 function findExistingProfile(
@@ -443,9 +426,7 @@ function findExistingProfile(
   settings: Pick<ProviderSettings, 'id'>,
 ) {
   if (!settings.id) return undefined
-  return storage.db.select().from(modelProfiles).where(and(
-    eq(modelProfiles.id, settings.id), eq(modelProfiles.workspaceId, storage.workspace.id),
-  )).get()
+  return storage.modelProfileRows.find(settings.id)
 }
 
 function resolveUniqueProfileName(
@@ -455,10 +436,7 @@ function resolveUniqueProfileName(
 ): string {
   const base = requestedName.trim()
   const existingNames = new Set(
-    storage.db.select({ id: modelProfiles.id, name: modelProfiles.name })
-      .from(modelProfiles)
-      .where(eq(modelProfiles.workspaceId, storage.workspace.id))
-      .all()
+    storage.modelProfileRows.listNames()
       .filter(row => row.id !== excludeId)
       .map(row => row.name.trim().toLowerCase()),
   )
@@ -475,7 +453,7 @@ function resolveUniqueProfileName(
 function resolveEffectiveKey(
   storage: Store,
   settings: ProviderSettings,
-  existing: typeof modelProfiles.$inferSelect | undefined,
+  existing: ModelProfileRow | undefined,
 ): string {
   if (settings.key) return settings.key
   if (!existing) throw new Error('API key is required when adding a new model profile.')
@@ -513,7 +491,7 @@ function resolveEffectiveKey(
 
 export async function checkModelConnection(
   input: z.input<typeof providerSettings>,
-  storage: Store = store(),
+  storage: Store = defaultStore(),
 ): Promise<{ ok: true }> {
   const existing = typeof input.id === 'string' ? findExistingProfile(storage, { id: input.id }) : undefined
   const normalizedInput = normalizeModelProfilePricingInput(input, { existing })
@@ -549,7 +527,7 @@ export async function checkModelConnection(
 
 export async function saveModelProfile(
   input: z.input<typeof providerSettings>,
-  storage: Store = store(),
+  storage: Store = defaultStore(),
   options: { skipConnectionCheck?: boolean; requireExplicitPricing?: boolean } = {},
 ): Promise<{ ok: true; id: string }> {
   const existingPreParse = typeof input.id === 'string' ? findExistingProfile(storage, { id: input.id }) : undefined
@@ -619,13 +597,9 @@ export async function saveModelProfile(
       updatedAt: Date.now(),
     }
     if (existing) {
-      storage.db.update(modelProfiles).set(values).where(eq(modelProfiles.id, existing.id)).run()
+      storage.modelProfileRows.update(existing.id, values)
     } else {
-      storage.db.insert(modelProfiles).values({
-        ...values,
-        id: profileId,
-        workspaceId: storage.workspace.id,
-      }).run()
+      storage.modelProfileRows.insert(profileId, values)
     }
     transientFailures.delete(profileId)
     persistWorkspaceProfileFailureMeta(storage, profileId, null)
@@ -654,27 +628,23 @@ export const saveModelSettings = saveModelProfile
 export function setModelProfileEnabled(
   profileId: string,
   enabled: boolean,
-  storage: Store = store(),
+  storage: Store = defaultStore(),
 ): { ok: true; id: string; enabled: boolean } {
-  const row = storage.db.select().from(modelProfiles).where(and(
-    eq(modelProfiles.id, profileId), eq(modelProfiles.workspaceId, storage.workspace.id),
-  )).get()
+  const row = storage.modelProfileRows.find(profileId)
   if (!row) throw new Error('Model profile not found.')
-  storage.db.update(modelProfiles).set({
+  storage.modelProfileRows.update(row.id, {
     enabled,
     ...(enabled ? { healthState: 'closed' as const, cooldownUntil: null } : {}),
     updatedAt: Date.now(),
-  }).where(eq(modelProfiles.id, row.id)).run()
+  })
   if (enabled) transientFailures.delete(row.id)
   return { ok: true as const, id: row.id, enabled }
 }
 
-export function deleteModelProfile(profileId: string, storage: Store = store()): { ok: true; id: string } {
-  const row = storage.db.select().from(modelProfiles).where(and(
-    eq(modelProfiles.id, profileId), eq(modelProfiles.workspaceId, storage.workspace.id),
-  )).get()
+export function deleteModelProfile(profileId: string, storage: Store = defaultStore()): { ok: true; id: string } {
+  const row = storage.modelProfileRows.find(profileId)
   if (!row) throw new Error('Model profile not found.')
-  storage.db.delete(modelProfiles).where(eq(modelProfiles.id, row.id)).run()
+  storage.modelProfileRows.delete(row.id)
   transientFailures.delete(row.id)
   try { unlinkSync(join(storage.directory, 'credentials', row.credentialId)) } catch { /* ignore */ }
   try { unlinkSync(credentialPinPath(storage.directory, row.credentialId)) } catch { /* ignore */ }

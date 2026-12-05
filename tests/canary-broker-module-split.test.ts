@@ -17,6 +17,8 @@ import {
   parseDnsQuery,
 } from '../src/server/boundary/transport/canary-broker-dns.ts'
 import * as facade from '../src/server/boundary/transport/canary-broker.ts'
+// Composition: storage registers the canary broker's OOB relay module port when it loads.
+import '../src/server/storage/oob-relay.ts'
 import {
   CanaryBroker,
   resetSecondOrderSurfaceTracking,

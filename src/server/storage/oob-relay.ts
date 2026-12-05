@@ -26,6 +26,7 @@
  * This module never opens public listeners on its own. The listener wiring lives in
  * `canary-broker.ts` behind `startPublicProfile()`.
  */
+import { registerOobRelayModule } from '../core/ports/storage-boundary-ports.ts'
 import { resolveRunSafetyBudgets } from '../run-safety-budgets.ts'
 import { OobRelayCorrelator } from './oob-relay-correlate.ts'
 import { maxWindowMs } from './oob-relay-ingest.ts'
@@ -310,6 +311,22 @@ function resolveOobRelaySettings(options: OobRelayOptions): OobRelaySettings {
 export class OobRelay extends OobRelayCorrelator {
   constructor(options: OobRelayOptions = {}) {
     super(options, resolveOobRelaySettings(options))
+  }
+}
+
+// Boundary-facing relay module port (`canary-broker.ts` builds and starts its relay through it).
+const oobRelayModule = {
+  OobRelay,
+  OobProfileError,
+  resolveOobRelayProfile,
+  assertPublicProfileStartable,
+  normalizePublicBaseUrl,
+}
+registerOobRelayModule(oobRelayModule)
+
+declare module '../core/ports/storage-boundary-ports.ts' {
+  interface StorageBoundaryTypeRegistry {
+    oobRelayModule: typeof oobRelayModule
   }
 }
 

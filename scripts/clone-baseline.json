@@ -50,17 +50,6 @@
       ]
     },
     {
-      "hash": "3320698f0224e5d0",
-      "lines": 12,
-      "files": [
-        "src/server/boundary/transport/canary-broker.ts",
-        "src/server/storage/oob-relay.ts"
-      ],
-      "sampleNames": [
-        "normalizePublicBaseUrl"
-      ]
-    },
-    {
       "hash": "3a68cbf432ca8f36",
       "lines": 7,
       "files": [
@@ -104,17 +93,6 @@
       "sampleNames": [
         "runnerSleepAbortable",
         "sleepAbortable"
-      ]
-    },
-    {
-      "hash": "6d3ee105e378fdd6",
-      "lines": 6,
-      "files": [
-        "src/server/storage/store-session.ts",
-        "src/server/store.ts"
-      ],
-      "sampleNames": [
-        "tableExists"
       ]
     },
     {
@@ -210,17 +188,6 @@
       "sampleNames": [
         "decodePathSegment",
         "decodeURIComponentSafe"
-      ]
-    },
-    {
-      "hash": "d16efc32b2a50158",
-      "lines": 7,
-      "files": [
-        "src/server/storage/store-session.ts",
-        "src/server/store.ts"
-      ],
-      "sampleNames": [
-        "ensureColumn"
       ]
     },
     {

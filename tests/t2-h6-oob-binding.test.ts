@@ -14,6 +14,8 @@ import test from 'node:test'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
+// Composition: storage registers the canary broker's OOB relay module port when it loads.
+import '../src/server/storage/oob-relay.ts'
 import { VERIFY_NONCE_HEADER, VERIFY_RPC_HEADER, VerifyRpcServer } from '../src/server/verify/rpc/verify-rpc.ts'
 import { evaluateClaims } from '../src/server/verify-claims.ts'
 import type { VerifyClaim } from '../src/server/verify/rpc/verify-rpc.ts'

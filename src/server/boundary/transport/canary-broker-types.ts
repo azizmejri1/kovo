@@ -4,11 +4,12 @@
  */
 import type { StageFailure, StageResult } from '../../core/result/stage-result.ts'
 import type { NamedSecret } from '../../redact.ts'
-import type { CanaryBroker, CanaryListenerOptions } from './canary-broker.ts'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { CanaryBroker } from './canary-broker.ts'
+import type { OobDnsProvider } from './canary-broker-relay.ts'
 
-// Storage types re-derived from the facade's public signatures: only the facade carries the
-// baselined boundary -> storage edges (scripts/layer-baseline.json), so sibling layers never import
-// `storage/**` or `store.ts` directly.
+// Storage types re-derived from the facade's public signatures (the facade itself names them only
+// through `core/ports/storage-boundary-ports.ts`), so no canary layer imports `storage/**` or `store.ts`.
 /** The full `Store` (`CanaryBroker.check` storage). */
 export type CanaryStore = Parameters<CanaryBroker['check']>[0]
 /** The durable `OobRelay`. */
@@ -16,7 +17,7 @@ export type CanaryRelay = CanaryBroker['oob']
 /** `OobRelayProfile`. */
 export type CanaryRelayProfile = ReturnType<CanaryBroker['relayProfile']>
 /** `OobDnsProvider`. */
-export type CanaryDnsProvider = NonNullable<CanaryListenerOptions['dnsProvider']>
+export type CanaryDnsProvider = OobDnsProvider
 /** `OobDnsAnswer`. */
 export type CanaryDnsAnswer = NonNullable<Awaited<ReturnType<CanaryDnsProvider['resolve']>>>
 
@@ -232,4 +233,27 @@ export interface SecondOrderSurface {
   mediaType: string | null
   exchangeId: string | null
   observedAt: number
+}
+
+export interface CanaryListenerOptions {
+  host?: string
+  port?: number
+  publicBaseUrl?: string
+  dnsDomain?: string
+  enableDns?: boolean
+  dnsHost?: string
+  dnsPort?: number
+  dnsSinkIp?: string
+  /** Optional authoritative DNS hook; consulted before the built-in token answers. */
+  dnsProvider?: OobDnsProvider
+  /** Override the HTTP callback handler (used by the public profile for ACME HTTP-01). */
+  httpHandler?: (req: IncomingMessage, res: ServerResponse) => void
+}
+
+export interface CanaryDnsListenerOptions {
+  dnsHost?: string
+  dnsPort?: number
+  dnsDomain?: string
+  dnsSinkIp?: string
+  dnsProvider?: OobDnsProvider
 }
