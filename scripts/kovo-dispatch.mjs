@@ -57,6 +57,7 @@ import { buildMergeBatchCommand, buildMergeCommand, runDeferredMerges } from './
 import { ABORT_EXIT_CODE, DONE_PREFIX, KovoDispatchUsageError, RESCUE_MARKER, RESULT_MARKER } from './lib/kovo-dispatch-results.mjs'
 import { defaultGit, extractFinalResult, finalExitCode, formatSummary, parseJobLog, readOr } from './lib/kovo-dispatch-results.mjs'
 import { mergeFailureDetail, resolveJobExit, runJobDone, statusForExit } from './lib/kovo-dispatch-results.mjs'
+import { applyPathPreflight, indexTrackedFiles, listTrackedFiles } from './lib/dispatch-preflight.mjs'
 import { PoolConfigError, REMOTE_PATH_PREFIX, loadPoolConfig, shellQuote, validateBranchName } from './pool-scheduler.mjs'
 import { MAX_JOB_TIMEOUT_SEC, TIMEOUT_EXIT_CODE, createInflightLedger, poolOffByEnv, runBatch } from './run-batch.mjs'
 
@@ -86,14 +87,14 @@ export { parseJobLog, resolveJobExit, runJobDone } from './lib/kovo-dispatch-res
 
 const STREAM_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const SHA_RE = /^[0-9a-f]{40}$/
-const JOB_KEYS = new Set(['stream', 'promptFile', 'model', 'mode', 'out'])
+const JOB_KEYS = new Set(['stream', 'promptFile', 'model', 'mode', 'out', 'kernelReview'])
 
 export const USAGE = `Usage:
   node scripts/kovo-dispatch.mjs --stream <name> --prompt-file <path> [--model opus|fable]
       [--mode implement|research|review] [--out <path>] [--pool auto|local|remote] [--auto-merge]
-      [--timeout-sec <n>] [--dry-run]
+      [--kernel-review] [--timeout-sec <n>] [--dry-run]
   node scripts/kovo-dispatch.mjs --batch <jobs.json> | --dag <dag.json> [--pool auto|local|remote]
-      [--auto-merge] [--auto-repair <n>] [--timeout-sec <n>] [--red-lock-wait-sec <n>] [--dry-run]
+      [--auto-merge] [--kernel-review] [--auto-repair <n>] [--timeout-sec <n>] [--red-lock-wait-sec <n>] [--dry-run]
 
 One declarative Claude Code dispatcher for the compute pool (local + kovo-worker-1). Every job (a
 single job too) is placed by scripts/pool-scheduler.mjs on the node with the most headroom and runs
@@ -105,7 +106,7 @@ scripts/dispatch-worker.mjs (pinned-model watchdog, 12G MemoryMax, exit-42 hando
   --mode <m>             implement (default): own worktree + branch agents/<stream>;
                          research | review: read-only (Read,Grep,Glob), no commits.
   --out <path>           research/review: write the worker's final result text here (local path).
-  --batch <jobs.json>    JSON array of {"stream", "promptFile", "model"?, "mode"?, "out"?}; relative
+  --batch <jobs.json>    JSON array of {"stream", "promptFile", "model"?, "mode"?, "out"?, "kernelReview"?}; relative
                          paths resolve against the manifest's directory. Unknown keys are rejected.
   --dag <dag.json>       Dependency DAG: --batch fields plus "id"? (default stream), "dependsOn"?: [ids],
                          "autoMerge"? (per-job override) or a local {"id", "cmd", "dependsOn"?} shell job.
@@ -118,14 +119,22 @@ scripts/dispatch-worker.mjs (pinned-model watchdog, 12G MemoryMax, exit-42 hando
                          with >= 2 implement jobs lands every green branch through ONE
                          node ${MERGE_BATCH_SCRIPT} <branches...> --remote-gate ${MERGE_REMOTE_GATE} (one gate,
                          O(log N) bisect) after the batch; a single green branch uses merge-stream.sh.
+                         Before any merge, a clean branch failing check-oxfmt-changed on formatting only gets
+                         a "style: auto-oxfmt before merge gate" commit (PRE_GATE_OXFMT, zero LLM).
   --auto-repair <n>      Mechanical merge bounces (oxfmt, check-unwired, ratchets, function growth, tsc,
                          fast tests, conflict / moved main) rebase agents/<stream> onto main and re-dispatch a
                          focused repair worker on the same local worktree, then re-merge, up to n times
                          (default ${DEFAULT_AUTO_REPAIR} with --auto-merge; 0 disables). Red main / R3-05 kernel review never repair.
+  --kernel-review        implement jobs that exit 0 and touch scripts/kernel-manifest.json files: a fresh
+                         independent claude-opus-5-5 session runs the R3-05 review on agents/<stream>, then
+                         check-kernel-review.ts (--base main and --fail-on-pending) must pass, else the job
+                         fails closed and never merges. Per job: "kernelReview": true|false.
   --timeout-sec <n>      Kill a job (or --dag cmd job) still running after n seconds (exit ${TIMEOUT_EXIT_CODE}).
   --red-lock-wait-sec <n> --dag: a job whose merge is blocked by main-red.lock waits up to n seconds
                          (default ${DEFAULT_RED_LOCK_WAIT_SEC}; DAG_WAIT_RED_MAIN) for the lock to clear, then
                          re-merges before its dependents are skipped.
+  Path preflight: backticked src/ scripts/ tests/ packages/ paths in a brief that are not tracked at
+                         HEAD but uniquely match a tracked file get a "## Path Preflight Notes" section.
   --dry-run              Print the JSON plan (placement candidates, worker argv, remote bundle
                          transport, pull-back refspec, merge wiring); spawn nothing, probe nothing.
   -h, --help             Show this help.
@@ -170,12 +179,16 @@ export function normalizeJob(raw, { baseDir = process.cwd(), where = 'job' } = {
     if (typeof raw.out !== 'string' || !raw.out.trim()) throw new KovoDispatchUsageError(`${where} (${stream}): out must be a non-empty path`)
     if (!READ_ONLY_MODES.includes(mode)) throw new KovoDispatchUsageError(`${where} (${stream}): out only applies to research/review (implement results land on agents/${stream})`)
   }
+  if (raw.kernelReview !== undefined && typeof raw.kernelReview !== 'boolean') {
+    throw new KovoDispatchUsageError(`${where} (${stream}): kernelReview must be a boolean`)
+  }
   return {
     stream,
     promptFile: resolve(baseDir, promptFile),
     model,
     mode,
     ...(raw.out !== undefined ? { out: resolve(baseDir, raw.out) } : {}),
+    ...(raw.kernelReview !== undefined ? { kernelReview: raw.kernelReview } : {}),
   }
 }
 
@@ -200,7 +213,7 @@ function readManifest(flag, file, { readFile, cwd }) {
 /** Parse dispatcher argv. `readFile` and `env` are injectable (env only picks the default pool). */
 export function parseDispatchArgs(argv, { readFile = (p) => readFileSync(p, 'utf8'), env = {}, cwd = process.cwd() } = {}) {
   const opts = {
-    jobs: [], dag: null, pool: undefined, autoMerge: false, autoRepair: undefined,
+    jobs: [], dag: null, pool: undefined, autoMerge: false, kernelReview: false, autoRepair: undefined,
     timeoutSec: undefined, redLockWaitSec: undefined, dryRun: false, help: false,
   }
   const single = {}
@@ -221,6 +234,7 @@ export function parseDispatchArgs(argv, { readFile = (p) => readFileSync(p, 'utf
     if (flag === '-h' || flag === '--help') opts.help = true
     else if (flag === '--dry-run') opts.dryRun = true
     else if (flag === '--auto-merge') opts.autoMerge = true
+    else if (flag === '--kernel-review') opts.kernelReview = true
     else if (SINGLE_FLAGS[flag]) single[SINGLE_FLAGS[flag]] = take()
     else if (flag === '--batch') batch = take()
     else if (flag === '--dag') dag = take()
@@ -356,7 +370,8 @@ export function localPinReason(job, ctx) {
 }
 
 /** Pure plan for one job. `prompt` is the brief text. */
-export function buildJobPlan(job, ctx, { prompt, pool = 'auto', autoMerge = false } = {}) {
+export function buildJobPlan(job, ctx, opts = {}) {
+  const { prompt, pool = 'auto', autoMerge = false, kernelReview = false, pathPreflight = [] } = opts
   const promptBytes = Buffer.byteLength(prompt, 'utf8')
   if (promptBytes === 0) throw new KovoDispatchUsageError(`${job.stream}: prompt file ${job.promptFile} is empty`)
   if (promptBytes > MAX_PROMPT_BYTES) throw new KovoDispatchUsageError(`${job.stream}: prompt is ${promptBytes} bytes (max ${MAX_PROMPT_BYTES}); trim the brief and point at files instead`)
@@ -410,6 +425,8 @@ export function buildJobPlan(job, ctx, { prompt, pool = 'auto', autoMerge = fals
       memoryMax: 'dispatch-worker default (12G scope)',
     },
     autoMerge: implement && autoMerge ? { cmd: buildMergeCommand(branch), lock: ctx.mergeLockDir } : null,
+    kernelReview: implement && Boolean(job.kernelReview ?? kernelReview),
+    ...(pathPreflight.length ? { pathPreflight } : {}),
     runBatchJob: {
       name: job.stream,
       cmd,
@@ -423,7 +440,8 @@ export function buildJobPlan(job, ctx, { prompt, pool = 'auto', autoMerge = fals
   }
 }
 
-export function buildDispatchPlan(opts, ctx, { readFile = (p) => readFileSync(p, 'utf8') } = {}) {
+export function buildDispatchPlan(opts, ctx, { readFile = (p) => readFileSync(p, 'utf8'), trackedFiles } = {}) {
+  let tracked = trackedFiles
   const planned = opts.jobs.map((job) => {
     let prompt
     try {
@@ -431,7 +449,12 @@ export function buildDispatchPlan(opts, ctx, { readFile = (p) => readFileSync(p,
     } catch (err) {
       throw new KovoDispatchUsageError(`${job.stream}: cannot read prompt file ${job.promptFile}: ${err?.code ?? err?.message ?? err}`)
     }
-    return buildJobPlan(job, ctx, { prompt, pool: opts.pool, autoMerge: opts.autoMerge })
+    tracked ??= indexTrackedFiles(listTrackedFiles(ctx.repoRoot))
+    const pre = applyPathPreflight(prompt, tracked)
+    const fits = Buffer.byteLength(pre.prompt, 'utf8') <= MAX_PROMPT_BYTES
+    const { pool, autoMerge, kernelReview } = opts
+    const pathPreflight = fits ? pre.notes : []
+    return buildJobPlan(job, ctx, { prompt: fits ? pre.prompt : prompt, pool, autoMerge, kernelReview, pathPreflight })
   })
   // >= 2 auto-merge implement jobs: defer every per-job merge to ONE merge-batch.mjs run after the batch.
   const mergeBranches = planned.filter((j) => j.autoMerge).map((j) => j.branch)
@@ -632,7 +655,8 @@ async function executePlan(plan, opts, deps) {
   const jobCtx = Object.fromEntries(
     plan.jobs.map((j) => [
       j.stream,
-      { stream: j.stream, mode: j.mode, branch: j.branch, baseSha: j.baseSha, localWorktree: j.local.worktree, out: j.out ?? null, autoMerge: Boolean(j.autoMerge), deferMerge: Boolean(j.autoMerge?.deferred) },
+      { stream: j.stream, mode: j.mode, branch: j.branch, baseSha: j.baseSha, localWorktree: j.local.worktree, out: j.out ?? null,
+        autoMerge: Boolean(j.autoMerge), deferMerge: Boolean(j.autoMerge?.deferred), kernelReview: Boolean(j.kernelReview) },
     ]),
   )
   writeFileSync(ctxFile, JSON.stringify({ repoRoot: plan.repoRoot, mergeLockDir: plan.mergeLock, resultsDir, jobs: jobCtx }), { mode: 0o600 })
