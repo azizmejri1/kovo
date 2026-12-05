@@ -12,6 +12,19 @@
  */
 import type { RunScope as NativeRunScope } from '../fx/run-scope.ts'
 
+/** C22 LLM runtime seam edges (profile resolution, wire compat, prompt budget, compactor, tool-result bytes). */
+const C22_LLM_SEAM_COUNTERS = [
+  'llm.runtime_profile.resolved',
+  'llm.wire_compat.cache_policy_applied',
+  'llm.turn.context_rows',
+  'swarm.prompt_budget.allocated',
+  'swarm.compactor.turns_metered',
+  'swarm.compactor.folded',
+  'swarm.compactor.overflow_recovered',
+  'swarm.compactor.amnesia_rereads',
+  'llm.tool_result.bytes_recorded',
+] as const
+
 /** Structured seam-edge counters (blueprint §5 E7–E9) recorded on `RunGraph.trace`. */
 const SEAM_COUNTERS = [
   'seam.compose.run',
@@ -44,6 +57,7 @@ const SEAM_COUNTERS = [
   'seam.lead.persisted',
   'seam.lead.refuted',
   'seam.lead.confirmed_observed',
+  ...C22_LLM_SEAM_COUNTERS,
 ] as const
 export type SeamCounter = (typeof SEAM_COUNTERS)[number]
 const SEAM_COUNTER_SET: ReadonlySet<string> = new Set(SEAM_COUNTERS)
