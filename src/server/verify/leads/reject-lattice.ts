@@ -31,6 +31,12 @@ const KERNEL_CODE_CLASS: Readonly<Record<string, C>> = Object.freeze({
   unverified_role_restriction_premise: P,
   premise_operation_mismatch: P,
   cross_tenant_denial_not_role_premise: P,
+  // A malformed role-premise CITATION (bad whitebox guard / schema annotation / effect field, unknown kind) says nothing
+  // about the security claim: it is the same gap as a missing premise and must never poison a pending premise_gap key.
+  invalid_whitebox_guard_premise: P,
+  invalid_schema_role_premise: P,
+  invalid_role_defining_mutation_premise: P,
+  unknown_premise_kind: P,
   canary_unminted: U,
   unminted_or_untrusted_canary: U,
   canary_mint_unbound: U,

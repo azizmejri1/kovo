@@ -45,6 +45,7 @@ import {
 import { runOption7MatrixSweepPipeline } from '../src/server/engine/matrix-sweep-confirm.ts'
 import { confirmOrgDeleteTarget, type SweepRecordedExchange } from '../src/server/engine/matrix-sweep-confirm-helpers.ts'
 import { buildNextActionHeaders } from '../src/server/engine/matrix-sweep-protocol-slots.ts'
+import { runCoordinatorMatrixSweep, type MatrixSweepStageHost } from '../src/server/engine/option7-matrix-sweep-stage.ts'
 import type { MatrixTenancyCorroborationOutcome, MatrixTenancyCorroborationRequest } from '../src/server/verify/inline/matrix-tenancy-corroborator.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 
@@ -1020,4 +1021,66 @@ test('Wave 7 Pass-2 org_delete: harvests runtimeServerActions, runs LAST after n
       assert.equal(outcomes[0]?.confirmed, false)
     }
   }
+})
+
+// C17 runs the sweep as a T=0 lane CONCURRENT with the swarm: the run-total request counter includes hunter traffic.
+async function runSweepLane(
+  t: { after: (fn: () => void | Promise<void>) => void },
+  mode: 'vulnerable' | 'clean',
+  spentRequests: () => number,
+) {
+  const srv = await startMultiMechanismTwin(t, mode)
+  const fx = makeFixtures(srv.origin)
+  const events: Array<{ kind: string; detail: Record<string, unknown> }> = []
+  const confirmed: unknown[] = []
+  const host = {
+    deps: {
+      runId: `run_mxs_lane_${mode}`,
+      principals: PRINCIPALS,
+      transport: makeLoopbackTransport(),
+      wireCatalog: fx.catalog,
+      personaLedger: fx.ledger,
+      dataAccessObligations: fx.obligations,
+      sdlOperations: fx.sdlOperations,
+      requestBudget: 10_000,
+      spentRequests,
+      onEvent: (kind: string, _message: string, detail: Record<string, unknown>) => events.push({ kind, detail }),
+    },
+    now: () => Date.now(),
+    bus: { publish: () => undefined },
+    confirmed,
+    allowedOrigins: [srv.origin],
+  } as unknown as MatrixSweepStageHost
+  const out = await runCoordinatorMatrixSweep(host, fx.routes, null)
+  const summary = events.find(e => e.kind === 'v10.matrix_sweep.lane_summary')?.detail
+  return { out, events, summary, confirmed }
+}
+
+test('matrix sweep lane meters its OWN requests: concurrent swarm spend never starves confirmation (0 clean-twin FP)', async t => {
+  // 100 run requests at lane start, then the concurrently running swarm pushes the run past the 50% pre-investigator share.
+  const swarmBurst = () => {
+    let reads = 0
+    return () => (reads++ === 0 ? 100 : 6_000)
+  }
+  const vuln = await runSweepLane(t, 'vulnerable', swarmBurst())
+  assert.ok(vuln.out.confirm.confirmed.length >= 2, `lane must still confirm, got ${vuln.out.confirm.confirmed.length}`)
+  assert.equal(vuln.confirmed.length, vuln.out.confirm.confirmed.length, 'every confirmation reaches the coordinator ledger')
+  assert.equal(vuln.events.some(e => e.kind === 'run.prepass_request_ceiling'), false)
+  assert.equal(vuln.summary?.prepassCeilingTripped, false)
+  assert.equal(vuln.summary?.spentAtLaneStart, 100)
+  assert.ok(Number(vuln.summary?.laneRequests) > 0)
+  assert.equal(vuln.summary?.confirmed, vuln.out.confirm.confirmed.length)
+  assert.ok(Number(vuln.summary?.confirmAttempted) >= Number(vuln.summary?.confirmed))
+
+  const clean = await runSweepLane(t, 'clean', swarmBurst())
+  assert.equal(clean.out.confirm.confirmed.length, 0, 'clean twin: 0 confirmed')
+  assert.equal(clean.confirmed.length, 0)
+  assert.equal(clean.summary?.confirmed, 0)
+  assert.equal(typeof clean.summary?.rejectedReasons, 'object', 'reject codes are reported, never raw bodies')
+
+  // The share still bounds the lane's own spend: 4_990 already spent at lane start leaves 10 lane requests.
+  const capped = await runSweepLane(t, 'vulnerable', () => 4_990)
+  assert.equal(capped.summary?.prepassCeilingTripped, true)
+  assert.ok(Number(capped.summary?.laneRequests) <= 11, `lane overspent: ${String(capped.summary?.laneRequests)}`)
+  assert.ok(capped.events.some(e => e.kind === 'run.prepass_request_ceiling'))
 })
