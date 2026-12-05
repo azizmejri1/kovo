@@ -50,7 +50,7 @@ export interface AuthenticateResult {
   session?: MintedPersonaSession
 }
 
-interface PlaywrightFormCookie {
+export interface PlaywrightFormCookie {
   name: string
   value: string
   domain: string

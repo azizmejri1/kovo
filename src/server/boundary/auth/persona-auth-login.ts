@@ -25,11 +25,7 @@ import {
 } from './persona-auth-tokens.ts'
 import { isLoopbackLiteral } from '../egress/gateway.ts'
 import type { EgressLoopbackProxy } from '../egress/gateway.ts'
-import type {
-  MintedPersonaSession,
-  PersonaCookieRecord,
-  ResolvedPersona,
-} from '../custody/vault.ts'
+import type { MintedPersonaSession, ResolvedPersona } from '../custody/vault.ts'
 import type { PersonaLoginConfig } from '../../../domain.ts'
 import {
   allowedHostnames,
@@ -38,15 +34,16 @@ import {
   captureStorageSnapshot,
   extractSetCookies,
   isOriginInScope,
+  personaCookieRecords,
 } from './persona-auth-cookies.ts'
 import {
   bindWireTruthBearers,
   harvestStorageTokenCandidates,
-  observeWireBearer,
   selectLoginWireTruthBearers,
 } from './session-liveness.ts'
 import {
   installFormContextEgressGuards,
+  installFormLoginRouteGuard,
   resolveValidatedFormHosts,
 } from './persona-auth-browser.ts'
 import { isCredentialScopeHost, normalizeHostname, registrableDomain } from '../../public-suffix.ts'
@@ -370,6 +367,37 @@ export async function clerkLoginStrategy(
   }
 }
 
+/** OIDC challenge probe: a blocked challenge route, a challenge frame, or a rendered widget / challenge copy. */
+async function oidcCaptchaVisible(
+  p: PlaywrightFormPage,
+  captchaRouteHit: boolean,
+): Promise<boolean> {
+  if (captchaRouteHit) return true
+  const frameUrls = p.frames?.().map(f => f.url()) ?? []
+  if (frameUrls.some(u => CAPTCHA_PATTERN.test(u))) return true
+  const dom = (await p.evaluate(() => {
+    const selectors = [
+      'iframe[src*="challenges.cloudflare.com"]',
+      'iframe[src*="turnstile"]',
+      'iframe[src*="recaptcha"]',
+      'iframe[src*="hcaptcha"]',
+      'iframe[src*="arkoselabs"]',
+      'input[name="cf-turnstile-response"]',
+      '.cf-turnstile',
+      '.g-recaptcha',
+      '.h-captcha',
+      '[data-captcha-provider]',
+    ]
+    if (selectors.some(selector => document.querySelector(selector))) return { captcha: true }
+    const text = (document.body?.innerText || '').slice(0, 4000)
+    return {
+      captcha: /verify you are human|complete the captcha|cloudflare security check/i.test(text),
+    }
+  })) as unknown as { captcha?: boolean } | boolean
+  if (typeof dom === 'boolean') return dom
+  return Boolean(dom && typeof dom === 'object' && dom.captcha)
+}
+
 /**
  * Interactive enterprise SSO login: Playwright-driven OIDC/OAuth2 through the persona's
  * existing origin allowlist (the `authOrigins` contract), with optional TOTP generation.
@@ -449,32 +477,8 @@ export async function oidcLoginStrategy(
   const interceptedBearer = new Set<string>()
   const wireBearers = new Map<string, Record<string, string>>()
 
-  const captchaVisible = async (p: PlaywrightFormPage): Promise<boolean> => {
-    if (captchaRouteHit) return true
-    const frameUrls = p.frames?.().map(f => f.url()) ?? []
-    if (frameUrls.some(u => CAPTCHA_PATTERN.test(u))) return true
-    const dom = (await p.evaluate(() => {
-      const selectors = [
-        'iframe[src*="challenges.cloudflare.com"]',
-        'iframe[src*="turnstile"]',
-        'iframe[src*="recaptcha"]',
-        'iframe[src*="hcaptcha"]',
-        'iframe[src*="arkoselabs"]',
-        'input[name="cf-turnstile-response"]',
-        '.cf-turnstile',
-        '.g-recaptcha',
-        '.h-captcha',
-        '[data-captcha-provider]',
-      ]
-      if (selectors.some(selector => document.querySelector(selector))) return { captcha: true }
-      const text = (document.body?.innerText || '').slice(0, 4000)
-      return {
-        captcha: /verify you are human|complete the captcha|cloudflare security check/i.test(text),
-      }
-    })) as unknown as { captcha?: boolean } | boolean
-    if (typeof dom === 'boolean') return dom
-    return Boolean(dom && typeof dom === 'object' && dom.captcha)
-  }
+  const captchaVisible = (p: PlaywrightFormPage): Promise<boolean> =>
+    oidcCaptchaVisible(p, captchaRouteHit)
   const otpVisible = async (p: PlaywrightFormPage): Promise<boolean> =>
     (await p
       .locator(
@@ -507,68 +511,16 @@ export async function oidcLoginStrategy(
       proxy: loopbackProxy.proxyConfig,
     })
     await installFormContextEgressGuards(deps, context, allowedOrigins, scopeForSubresources)
-    await context.route('**/*', async route => {
-      const reqUrl = route.request().url()
-      const bearer = observeWireBearer(wireBearers, reqUrl, route.request().headers?.(), origin =>
-        isOriginInScope(origin, persona.originAllowlist),
-      )
-      if (bearer) interceptedBearer.add(bearer)
-      if (CAPTCHA_PATTERN.test(reqUrl)) {
+    await installFormLoginRouteGuard(deps, context, {
+      originAllowlist: persona.originAllowlist,
+      allowedOrigins,
+      scopeForSubresources,
+      pinnedHosts,
+      wireBearers,
+      interceptedBearer,
+      onCaptchaRoute: () => {
         captchaRouteHit = true
-        await route.abort('blockedbyclient')
-        return
-      }
-      let parsed: URL
-      try {
-        parsed = new URL(reqUrl)
-      } catch {
-        await route.abort('blockedbyclient')
-        return
-      }
-      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-        if (
-          parsed.protocol === 'about:' ||
-          parsed.protocol === 'data:' ||
-          parsed.protocol === 'blob:'
-        ) {
-          if (route.fulfill)
-            await route.fulfill({ status: 200, contentType: 'text/plain', body: '' })
-          else await route.abort('blockedbyclient')
-        } else {
-          await route.abort('blockedbyclient')
-        }
-        return
-      }
-      try {
-        const origin = parsed.origin
-        const method = (route.request().method?.() ?? 'GET').toUpperCase()
-        const resourceType = route.request().resourceType?.() ?? 'document'
-        const isReadOnly = method === 'GET' || method === 'HEAD'
-        const exactAllowed = allowedOrigins.has(origin)
-        const inScopeSubresource =
-          isReadOnly && resourceType !== 'document' && isOriginInScope(origin, scopeForSubresources)
-        if (parsed.protocol === 'http:' && !exactAllowed) {
-          await route.abort('blockedbyclient')
-          return
-        }
-        if (!exactAllowed && !inScopeSubresource) {
-          await route.abort('blockedbyclient')
-          return
-        }
-        const safety = await deps.browserHostSafety(origin, scopeForSubresources)
-        if (!safety.safe) {
-          await route.abort('blockedbyclient')
-          return
-        }
-        const pinned = pinnedHosts.get(normalizeHostname(parsed.hostname))
-        if (pinned && !safety.addresses.some(address => pinned.includes(address))) {
-          await route.abort('blockedbyclient')
-          return
-        }
-        await route.continue()
-      } catch {
-        await route.abort('blockedbyclient')
-      }
+      },
     })
 
     page = await context.newPage()
@@ -643,23 +595,7 @@ export async function oidcLoginStrategy(
       )
     }
 
-    const rawCookies = await context.cookies([...persona.originAllowlist])
-    const cookieRecords: PersonaCookieRecord[] = []
-    for (const cookie of rawCookies) {
-      if (!cookie.name || !cookie.value || !cookie.domain) continue
-      cookieRecords.push({
-        name: cookie.name,
-        value: cookie.value,
-        domain: cookie.domain,
-        path: cookie.path ?? '/',
-        ...(cookie.httpOnly ? { httpOnly: true } : {}),
-        ...(cookie.secure ? { secure: true } : {}),
-        ...(cookie.sameSite ? { sameSite: cookie.sameSite } : {}),
-        ...(typeof cookie.expires === 'number' && cookie.expires > 0
-          ? { expires: Math.floor(cookie.expires * 1000) }
-          : {}),
-      })
-    }
+    const cookieRecords = personaCookieRecords(await context.cookies([...persona.originAllowlist]))
     const loginBearers = selectLoginWireTruthBearers(
       targetOrigin,
       wireBearers,

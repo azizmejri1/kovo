@@ -14,7 +14,7 @@ import * as facade from '../src/server/boundary/auth/persona-auth.ts'
 import * as browser from '../src/server/boundary/auth/persona-auth-browser.ts'
 import * as cookies from '../src/server/boundary/auth/persona-auth-cookies.ts'
 import * as login from '../src/server/boundary/auth/persona-auth-login.ts'
-import * as refresh from '../src/server/boundary/auth/persona-auth-refresh.ts'
+import * as pool from '../src/server/boundary/auth/persona-auth-pool.ts'
 import * as tokens from '../src/server/boundary/auth/persona-auth-tokens.ts'
 import * as types from '../src/server/boundary/auth/persona-auth-types.ts'
 import { createProjectPersona } from '../src/server/boundary/custody/vault.ts'
@@ -67,9 +67,9 @@ test('every moved facade export is the sub-module binding itself (re-export, nev
     ['normalizeTotpSeed', tokens],
     ['isHostInScope', cookies],
     ['isOriginInScope', cookies],
-    ['PersonaSessionPool', refresh],
-    ['PersonaSessionCloneImpl', refresh],
-    ['personaPoolKey', refresh],
+    ['PersonaSessionPool', pool],
+    ['PersonaSessionCloneImpl', pool],
+    ['personaPoolKey', pool],
     ['isClerkCredentialHost', login],
     ['formChromiumLaunchArgs', browser],
     ['buildFormChromiumLaunchOptions', browser],

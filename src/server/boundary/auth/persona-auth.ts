@@ -33,7 +33,8 @@ import type { GlobalKillSwitch } from '../../kill-switch.ts'
 import { mintedSessionToIsolatedResult, resolveIsolatedPersonaTarget } from '../../broker-session-isolation.ts'
 import type { IsolatedPersonaSession } from '../../broker-session-isolation.ts'
 import type { PersonaLoginAdapter, PersonaLoginConfig } from '../../../domain.ts'
-import { PersonaSessionPool, bootstrapEphemeralPersonaSessions, normalizePoolRunId, personaPoolKey, startPersonaRunRefreshers } from './persona-auth-refresh.ts'
+import { PersonaSessionPool, normalizePoolRunId, personaPoolKey } from './persona-auth-pool.ts'
+import { bootstrapEphemeralPersonaSessions, startPersonaRunRefreshers } from './persona-auth-refresh.ts'
 import type { PersonaRunRefresherHost } from './persona-auth-refresh.ts'
 import { detectSoft200SessionExpiry, poolRefreshToReauthOutcome, reauthErrorClass, reauthSucceeded } from './session-expiry.ts'
 import type { ReauthOutcome, SessionExpiryResponseInput, SessionExpirySignal } from './session-expiry.ts'
@@ -92,7 +93,7 @@ export {
   PersonaSessionCloneImpl,
   PersonaSessionPool,
   personaPoolKey,
-} from './persona-auth-refresh.ts'
+} from './persona-auth-pool.ts'
 export {
   isClerkCredentialHost,
 } from './persona-auth-login.ts'

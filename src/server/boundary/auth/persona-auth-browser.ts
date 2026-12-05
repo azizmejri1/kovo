@@ -25,7 +25,6 @@ import {
 import type {
   BrowserSessionLoginConfig,
   MintedPersonaSession,
-  PersonaCookieRecord,
   ResolvedPersona,
 } from '../custody/vault.ts'
 import {
@@ -64,6 +63,7 @@ import {
   captureStorageSnapshot,
   cookiesToHeader,
   isOriginInScope,
+  personaCookieRecords,
 } from './persona-auth-cookies.ts'
 import { normalizeHostname } from '../../public-suffix.ts'
 import { personaRefreshFlightKey, runPersonaRefreshFlight } from './persona-refresh-flight.ts'
@@ -172,6 +172,102 @@ export async function installFormContextEgressGuards(
     allowWebSocket: async url =>
       allowedOrigins.has(url.origin) &&
       (await deps.browserHostSafety(url.origin, scopeForSubresources)).safe,
+  })
+}
+
+/** Scope, pinning, and wire-bearer state shared by the form/OIDC login request router. */
+export interface FormLoginRouteGuard {
+  originAllowlist: readonly string[]
+  allowedOrigins: ReadonlySet<string>
+  scopeForSubresources: readonly string[]
+  pinnedHosts: ReadonlyMap<string, readonly string[]>
+  wireBearers: Map<string, Record<string, string>>
+  interceptedBearer: Set<string>
+  onCaptchaRoute: () => void
+}
+
+/**
+ * Form/OIDC login request router: records in-scope wire bearers, aborts CAPTCHA endpoints, and only
+ * continues exact-allowed (or read-only in-scope subresource) requests whose DNS still matches the pins.
+ */
+export async function installFormLoginRouteGuard(
+  deps: PersonaAuthStrategyDeps,
+  context: PlaywrightFormContext,
+  guard: FormLoginRouteGuard,
+): Promise<void> {
+  await context.route('**/*', async route => {
+    const reqUrl = route.request().url()
+    const bearer = observeWireBearer(
+      guard.wireBearers,
+      reqUrl,
+      route.request().headers?.(),
+      origin => isOriginInScope(origin, guard.originAllowlist),
+    )
+    if (bearer) guard.interceptedBearer.add(bearer)
+    if (CAPTCHA_PATTERN.test(reqUrl)) {
+      guard.onCaptchaRoute()
+      await route.abort('blockedbyclient')
+      return
+    }
+    let parsed: URL
+    try {
+      parsed = new URL(reqUrl)
+    } catch {
+      await route.abort('blockedbyclient')
+      return
+    }
+    // Non-HTTP(S) schemes are never credential or subresource channels. Inert local
+    // schemes are fulfilled empty; `file:` (and anything else) is aborted.
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      if (
+        parsed.protocol === 'about:' ||
+        parsed.protocol === 'data:' ||
+        parsed.protocol === 'blob:'
+      ) {
+        if (route.fulfill) await route.fulfill({ status: 200, contentType: 'text/plain', body: '' })
+        else await route.abort('blockedbyclient')
+      } else {
+        await route.abort('blockedbyclient')
+      }
+      return
+    }
+    try {
+      const origin = parsed.origin
+      const method = (route.request().method?.() ?? 'GET').toUpperCase()
+      const resourceType = route.request().resourceType?.() ?? 'document'
+      const isReadOnly = method === 'GET' || method === 'HEAD'
+      const exactAllowed = guard.allowedOrigins.has(origin)
+      const inScopeSubresource =
+        isReadOnly &&
+        resourceType !== 'document' &&
+        isOriginInScope(origin, guard.scopeForSubresources)
+      // Plaintext HTTP is only reachable for an exact allowlisted origin (loopback lab).
+      if (parsed.protocol === 'http:' && !exactAllowed) {
+        await route.abort('blockedbyclient')
+        return
+      }
+      if (!exactAllowed && !inScopeSubresource) {
+        await route.abort('blockedbyclient')
+        return
+      }
+      // Re-check DNS immediately before connect: empty/unknown resolution is refused, and a
+      // host pinned at launch must still resolve to the pinned address set.
+      const safety = await deps.browserHostSafety(origin, guard.scopeForSubresources)
+      if (!safety.safe) {
+        await route.abort('blockedbyclient')
+        return
+      }
+      const pinned = guard.pinnedHosts.get(normalizeHostname(parsed.hostname))
+      if (pinned && !safety.addresses.some(address => pinned.includes(address))) {
+        await route.abort('blockedbyclient')
+        return
+      }
+      await route.continue()
+      return
+    } catch {
+      await route.abort('blockedbyclient')
+      return
+    }
   })
 }
 
@@ -288,75 +384,16 @@ export async function formLoginStrategy(
     // WebSocket upgrades are never brokered HTTP. Only exactly allowed origins that pass
     // SSRF/host safety may open a socket; everything else is closed before Chromium connects.
     await installFormContextEgressGuards(deps, context, allowedOrigins, scopeForSubresources)
-    await context.route('**/*', async route => {
-      const reqUrl = route.request().url()
-      const bearer = observeWireBearer(wireBearers, reqUrl, route.request().headers?.(), origin =>
-        isOriginInScope(origin, persona.originAllowlist),
-      )
-      if (bearer) interceptedBearer.add(bearer)
-      if (CAPTCHA_PATTERN.test(reqUrl)) {
+    await installFormLoginRouteGuard(deps, context, {
+      originAllowlist: persona.originAllowlist,
+      allowedOrigins,
+      scopeForSubresources,
+      pinnedHosts,
+      wireBearers,
+      interceptedBearer,
+      onCaptchaRoute: () => {
         captchaRouteHit = true
-        await route.abort('blockedbyclient')
-        return
-      }
-      let parsed: URL
-      try {
-        parsed = new URL(reqUrl)
-      } catch {
-        await route.abort('blockedbyclient')
-        return
-      }
-      // Non-HTTP(S) schemes are never credential or subresource channels. Inert local
-      // schemes are fulfilled empty; `file:` (and anything else) is aborted.
-      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-        if (
-          parsed.protocol === 'about:' ||
-          parsed.protocol === 'data:' ||
-          parsed.protocol === 'blob:'
-        ) {
-          if (route.fulfill)
-            await route.fulfill({ status: 200, contentType: 'text/plain', body: '' })
-          else await route.abort('blockedbyclient')
-        } else {
-          await route.abort('blockedbyclient')
-        }
-        return
-      }
-      try {
-        const origin = parsed.origin
-        const method = (route.request().method?.() ?? 'GET').toUpperCase()
-        const resourceType = route.request().resourceType?.() ?? 'document'
-        const isReadOnly = method === 'GET' || method === 'HEAD'
-        const exactAllowed = allowedOrigins.has(origin)
-        const inScopeSubresource =
-          isReadOnly && resourceType !== 'document' && isOriginInScope(origin, scopeForSubresources)
-        // Plaintext HTTP is only reachable for an exact allowlisted origin (loopback lab).
-        if (parsed.protocol === 'http:' && !exactAllowed) {
-          await route.abort('blockedbyclient')
-          return
-        }
-        if (!exactAllowed && !inScopeSubresource) {
-          await route.abort('blockedbyclient')
-          return
-        }
-        // Re-check DNS immediately before connect: empty/unknown resolution is refused, and a
-        // host pinned at launch must still resolve to the pinned address set.
-        const safety = await deps.browserHostSafety(origin, scopeForSubresources)
-        if (!safety.safe) {
-          await route.abort('blockedbyclient')
-          return
-        }
-        const pinned = pinnedHosts.get(normalizeHostname(parsed.hostname))
-        if (pinned && !safety.addresses.some(address => pinned.includes(address))) {
-          await route.abort('blockedbyclient')
-          return
-        }
-        await route.continue()
-        return
-      } catch {
-        await route.abort('blockedbyclient')
-        return
-      }
+      },
     })
 
     page = await context.newPage()
@@ -414,25 +451,8 @@ export async function formLoginStrategy(
     await page.waitForTimeout(600)
     await assertNoCaptchaInPage(page)
 
-    const cookies = await context.cookies([...persona.originAllowlist])
-    const cookieMap = new Map<string, string>()
-    const cookieRecords: PersonaCookieRecord[] = []
-    for (const c of cookies) {
-      if (!c.name || !c.value || !c.domain) continue
-      cookieMap.set(c.name, c.value)
-      cookieRecords.push({
-        name: c.name,
-        value: c.value,
-        domain: c.domain,
-        path: c.path ?? '/',
-        ...(c.httpOnly ? { httpOnly: true } : {}),
-        ...(c.secure ? { secure: true } : {}),
-        ...(c.sameSite ? { sameSite: c.sameSite } : {}),
-        ...(typeof c.expires === 'number' && c.expires > 0
-          ? { expires: Math.floor(c.expires * 1000) }
-          : {}),
-      })
-    }
+    const cookieRecords = personaCookieRecords(await context.cookies([...persona.originAllowlist]))
+    const cookieMap = new Map<string, string>(cookieRecords.map(c => [c.name, c.value]))
 
     // Wire-truth bearers (intercepted XHR Authorization, opaque or JWT) beat storage tokens (access > id_token).
     const loginBearers = selectLoginWireTruthBearers(

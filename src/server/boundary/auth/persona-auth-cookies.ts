@@ -12,7 +12,7 @@ import type {
   PersonaStorageSnapshot,
 } from '../custody/vault.ts'
 import { PersonaAuthError } from './persona-auth-types.ts'
-import type { PlaywrightFormPage } from './persona-auth-types.ts'
+import type { PlaywrightFormCookie, PlaywrightFormPage } from './persona-auth-types.ts'
 import { normalizeHostname, registrableDomain } from '../../public-suffix.ts'
 
 /**
@@ -365,4 +365,27 @@ export async function captureStorageSnapshot(
     // Storage access can fail on opaque origins; a cookie-only bundle remains valid.
   }
   return out
+}
+
+/** Browser-context cookies (named, valued, domain-bound only) as persisted `PersonaCookieRecord`s. */
+export function personaCookieRecords(
+  cookies: readonly PlaywrightFormCookie[],
+): PersonaCookieRecord[] {
+  const records: PersonaCookieRecord[] = []
+  for (const c of cookies) {
+    if (!c.name || !c.value || !c.domain) continue
+    records.push({
+      name: c.name,
+      value: c.value,
+      domain: c.domain,
+      path: c.path ?? '/',
+      ...(c.httpOnly ? { httpOnly: true } : {}),
+      ...(c.secure ? { secure: true } : {}),
+      ...(c.sameSite ? { sameSite: c.sameSite } : {}),
+      ...(typeof c.expires === 'number' && c.expires > 0
+        ? { expires: Math.floor(c.expires * 1000) }
+        : {}),
+    })
+  }
+  return records
 }
