@@ -63,8 +63,6 @@ export type V9CsrfMode = 'auto' | 'omit'
 export type V9EngineHttpRequest = EngineHttpRequest & {
   readonly csrfMode?: V9CsrfMode
   readonly followRedirects?: boolean
-  /** Verification oracle driving this step; only `identity_binding` bypasses the cross-tenant self-grant guard. */
-  readonly oracle?: string
 }
 export interface V9WebSocketRequest {
   readonly origin: string
@@ -196,7 +194,6 @@ export function toBrokerRequest(
     method,
     url: pathAndQuery,
     bodyText: req.body ?? null,
-    oracle: req.oracle ?? null,
   })
   const omitCsrf = req.csrfMode === 'omit'
   const isAuthMutation = usePersona && MUTATION_METHODS.has(method)

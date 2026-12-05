@@ -76,6 +76,8 @@ import type { VerifyRpcSessionOptions, RpcPayload } from './verify-rpc-types.ts'
 export const SWARM_REPL_BROKER_EXCHANGES_RECORDED = 'swarm.repl.broker_exchanges_recorded'
 export const CROSS_TENANT_PERSONA_INVITE_BLOCKED = 'cross_tenant_persona_invite_blocked'
 const EXPLORE_RPC_MODE = 'explore'
+/** Grantor-tenant placeholder that can never equal a seeded tenant label (NUL is not a valid tenant character). */
+const UNRESOLVED_GRANTOR_TENANT = '\u0000unresolved-grantor'
 
 /** Exploration RPC surface (the container-side `ctx` prelude calls exactly these ops). */
 const EXPLORE_RPC_OPS = [
@@ -565,24 +567,40 @@ export class ExploreRpcServer extends VerifyRpcServer {
     }
   }
 
-  /** Taint `(grantor -> grantee)` on the run fact log when a cross-tenant persona grant reached the target (2xx). */
+  /**
+   * Taint `(grantor -> grantee)` on the run fact log when a cross-tenant persona grant reached the target (2xx).
+   * Anonymous exchanges cannot grant a persona relation. A possible-grantor persona caller whose tenant cannot be
+   * resolved (unknown to the grant, or no tenant) fails closed: a 2xx write naming a scan persona taints that grantee against EVERY other
+   * seeded tenant, so a later leak report by the grantee can never be authorized by an unattributed grant.
+   */
   private taintPersonaGrant(rec: VerifyTranscriptRecord, body: string | null): void {
     const log = this.explore.factLog
     const status = rec.response?.status ?? 0
     if (!log || !rec.request || status < 200 || status >= 300) return
-    const grantor = this.grantorOf(rec.request.personaHandle ?? '')
-    if (!grantor) return
-    const grant = crossTenantPersonaGrant(
-      {
-        method: rec.request.method,
-        pathAndQuery: rec.request.pathAndQuery,
-        body,
-        actorTenant: grantor.tenant,
-        actorPrivileged: grantor.privileged,
-      },
+    const handle = rec.request.personaHandle?.trim()
+    if (!handle) return
+    const grantor = this.grantorOf(handle)
+    const frame = { method: rec.request.method, pathAndQuery: rec.request.pathAndQuery, body }
+    if (grantor?.tenant) {
+      const grant = crossTenantPersonaGrant(
+        { ...frame, actorTenant: grantor.tenant, actorPrivileged: grantor.privileged },
+        this.identities,
+      )
+      if (grant)
+        markTenantPairTainted(log, grant.grantorTenant, grant.granteeTenant, rec.exchangeId)
+      return
+    }
+    // Unresolved caller: only a DECLARED non-grantor privilege can never grant; unknown privilege may (fail closed).
+    const declared = this.options.grant.personas?.get(handle)?.privilege
+    if (declared && !isGrantorPrivilege(declared)) return
+    const named = crossTenantPersonaGrant(
+      { ...frame, actorTenant: UNRESOLVED_GRANTOR_TENANT, actorPrivileged: true },
       this.identities,
     )
-    if (grant) markTenantPairTainted(log, grant.grantorTenant, grant.granteeTenant, rec.exchangeId)
+    if (!named) return
+    for (const tenant of new Set([...this.identities.values()].map(o => o.tenant)))
+      if (tenant !== named.granteeTenant)
+        markTenantPairTainted(log, tenant, named.granteeTenant, rec.exchangeId)
   }
 
   /**

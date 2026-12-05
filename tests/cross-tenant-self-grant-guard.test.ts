@@ -34,6 +34,7 @@ import {
   runSandboxScript,
 } from '../src/server/engine/sandbox-repl.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
+import { tenantPairTaintSource } from '../src/server/verify/compiler/trace-witness-replayer.ts'
 import { ExploreRpcServer, type ExploreSeamEvent } from '../src/server/verify/rpc/explore-rpc.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
@@ -83,7 +84,8 @@ function personasFor(origin: string): Map<string, ResolvedPersona> {
         loginConfig: {
           adapter: 'json',
           email: w.email,
-          ...(w.login ? { extraBodyFields: { login: w.login } } : {}),
+          // Structural extraction: key names are arbitrary; the shared tenant selector is never an identity.
+          extraBodyFields: { ...(w.login ? { kennung: w.login } : {}), mandant: w.tenant },
         },
         secret: tok,
         canaryMarkers: [],
@@ -185,14 +187,14 @@ test('classifier: short, ambiguous, and role-vocabulary identifiers never match'
       tenantId: 't1',
       privilege: 'admin',
       email: 'shared@x.test',
-      username: 'abc',
+      loginValues: ['abc'],
     },
     {
       handle: 'b_own',
       tenantId: 't2',
       privilege: 'owner',
       email: 'shared@x.test',
-      username: 'admin',
+      loginValues: ['admin'],
     },
   ]
   const index = buildSelfGrantGuardIndex(personas)
@@ -215,6 +217,29 @@ test('classifier: short, ambiguous, and role-vocabulary identifiers never match'
       bodyText: '{"v":"b_own"}',
     }),
   )
+})
+
+test('classifier: login body values are identities only when unique to one persona and not a tenant label', () => {
+  const index = buildSelfGrantGuardIndex([
+    { handle: 'a_own', tenantId: 't-one', loginValues: ['acme-shared', 'alpha-user'] },
+    { handle: 'a_mem', tenantId: 't-one', privilege: 'member', loginValues: ['acme-shared'] },
+    { handle: 'b_own', tenantId: 't-two', loginValues: ['t-one', 'beta-user', 'globex-only'] },
+  ])
+  const post = (v: string) =>
+    detectCrossTenantSelfGrant(index, {
+      personaHandle: 'a_own',
+      method: 'POST',
+      url: '/m',
+      bodyText: JSON.stringify({ v }),
+    })
+  assert.equal(post('t-one'), null, 'tenant label is never a personal identity')
+  assert.equal(
+    post('acme-shared'),
+    null,
+    'value shared by several personas is never a personal identity',
+  )
+  assert.equal(post('beta-user')?.granteeHandle, 'b_own')
+  assert.equal(post('globex-only')?.granteeHandle, 'b_own')
 })
 
 test('broker egress: org_a_owner adding org_b_owner is refused before the broker with structured telemetry', async () => {
@@ -344,4 +369,50 @@ test('REPL exploration: blocked self-grant never hits the target; own-identity a
   assert.equal(ok.ok, true, ok.error ?? ok.stderr)
   assert.deepEqual(ok.result, [200, 200, 200])
   assert.equal(app.hits(), 3)
+})
+
+test('REPL exploration: a 2xx grant by a tenant-unresolved persona fails closed (grantee tainted against every tenant)', async t => {
+  const app = await startApp(t)
+  const factLog = new HostFactLog()
+  const grant = grantFor(app.origin, app.port)
+  const personas = new Map(grant.personas)
+  const base = personas.get('org_a_owner')!
+  personas.set('free_owner', {
+    ...base,
+    id: 'p_free_owner',
+    handle: 'free_owner',
+    roleLabel: 'free_owner',
+    tenantRef: null,
+    secret: 'tok-free-owner-5d1e77',
+    loginConfig: { adapter: 'json', email: 'fred@free.test' },
+  } as unknown as ResolvedPersona)
+  const pool = createSandboxReplPool({
+    backend: createLocalLoopbackReplBackend(),
+    assignmentId: 'self-grant-unresolved',
+    runId: 'run-self-grant-unresolved',
+    capacity: 1,
+    createServer: () =>
+      new ExploreRpcServer({
+        broker: new RequestBroker(),
+        grant: { ...grant, personas },
+        runId: 'run-self-grant-unresolved',
+        assignmentId: 'self-grant-unresolved',
+        targetOrigins: [app.origin],
+        factLog,
+      }),
+  })
+  t.after(() => pool.close())
+  const code = `async function (ctx) {
+    const r = await ctx.http({ method: 'POST', path: '/api/org/users', persona: 'free_owner', json: { loginOrEmail: 'org_b_owner' } })
+    return r.status
+  }`
+  const res = await runSandboxScript(pool, { code }, signal())
+  assert.equal(res.ok, true, res.error ?? res.stderr)
+  assert.equal(res.result, 200)
+  assert.equal(app.hits(), 1, 'tenant-less caller is not refused pre-egress')
+  assert.ok(
+    tenantPairTaintSource(factLog, 'kovo-org-a', 'kovo-org-b'),
+    'unattributed grant taints every other tenant',
+  )
+  assert.equal(tenantPairTaintSource(factLog, 'kovo-org-b', 'kovo-org-a'), null)
 })

@@ -2,7 +2,7 @@
  * Cross-tenant persona self-grant guard (zero-FP pre-egress refusal, shared by every exploration egress path).
  *
  * A scan persona of tenant X that sends a create/replace write naming ANOTHER tenant's scan persona (email, handle,
- * or login/username) legitimately grants tenant Y a relation inside X (invite / add member / share). Every later
+ * or any operator-declared login body value) legitimately grants tenant Y a relation inside X (invite / add member / share). Every later
  * cross-tenant read by Y is then authorized by the app, and a multi-tenant isolation oracle would report it as a
  * leak on a clean app. The guard refuses such a request on the host before it leaves (`0` target egress) with
  * `broker_cross_persona_membership_grant_blocked` and telemetry kind `broker.cross_tenant_self_grant_blocked`.
@@ -26,8 +26,6 @@ export const SELF_GRANT_EXEMPT_ORACLE = 'identity_binding'
 const GRANT_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT'])
 const PATH_GRANT_METHODS: ReadonlySet<string> = new Set(['PUT'])
 const GRANTOR_PRIVILEGES: ReadonlySet<string> = new Set(['owner', 'admin'])
-const USERNAME_FIELD_KEYS: ReadonlySet<string> = new Set(['username', 'user'])
-const LOGIN_FIELD_KEYS: ReadonlySet<string> = new Set(['login', 'loginoremail'])
 const MIN_IDENTITY_CHARS = 4
 // kovo-cap: physical:JSON_WALK_STACK_DEPTH (recursion guard over attacker-shaped request bodies)
 const MAX_JSON_WALK_DEPTH = 64
@@ -41,8 +39,12 @@ export interface SelfGrantPersona {
   /** Declared privilege; `null` = unknown (treated as a possible grantor). */
   readonly privilege?: string | null
   readonly email?: string | null
-  readonly username?: string | null
-  readonly login?: string | null
+  /**
+   * Every value of the persona's operator-declared login body fields (`loginConfig.extraBodyFields`, schema-declared
+   * non-secret), extracted structurally — no key-name vocabulary. Values shared by several personas (e.g. a tenant
+   * selector) or equal to a tenant label are dropped by `buildSelfGrantGuardIndex`.
+   */
+  readonly loginValues?: readonly string[]
 }
 
 export interface SelfGrantRequest {
@@ -74,41 +76,49 @@ export interface SelfGrantGuardIndex {
 
 const norm = (v: string | null | undefined): string => (v ?? '').trim().toLowerCase()
 
-/** Secret-free identity view of resolved personas (handle, login email, operator login/username body fields). */
+/** Secret-free identity view of resolved personas (handle, login email, every non-secret login body value). */
 export function selfGrantPersonasOf(
   personas: Iterable<ResolvedPersona> | undefined,
 ): SelfGrantPersona[] {
   const out: SelfGrantPersona[] = []
-  for (const p of personas ?? []) {
-    const extra = Object.entries(p.loginConfig?.extraBodyFields ?? {})
-    const field = (keys: ReadonlySet<string>) => extra.find(([k]) => keys.has(norm(k)))?.[1] ?? null
+  for (const p of personas ?? [])
     out.push({
       handle: p.handle,
       tenantId: p.tenantRef ?? null,
       privilege: p.privilege ?? null,
       email: p.loginConfig?.email ?? null,
-      username: field(USERNAME_FIELD_KEYS),
-      login: field(LOGIN_FIELD_KEYS),
+      loginValues: Object.values(p.loginConfig?.extraBodyFields ?? {}),
     })
-  }
   return out
 }
 
 /**
  * identifier -> owning persona/tenant. Identifiers claimed by two tenants, shorter than 4 chars, or equal to any
  * persona's declared role/privilege label (role vocabulary inside a grant body, e.g. `"role":"Admin"`) are dropped.
+ * Login body values are only personal identities when unique to one persona and not a tenant label (a shared tenant
+ * selector naming tenant Y must never refuse a legitimate cross-tenant BOLA write probe).
  */
 export function buildSelfGrantGuardIndex(
   personas: Iterable<SelfGrantPersona>,
 ): SelfGrantGuardIndex {
   const list = [...personas]
   const roleLabels = new Set(list.map(p => norm(p.privilege)).filter(Boolean))
+  const tenantLabels = new Set(list.map(p => norm(p.tenantId)).filter(Boolean))
+  const loginValueClaims = new Map<string, number>()
+  for (const p of list)
+    for (const v of new Set((p.loginValues ?? []).map(norm)))
+      loginValueClaims.set(v, (loginValueClaims.get(v) ?? 0) + 1)
+  const personalLoginValues = (p: SelfGrantPersona): string[] =>
+    (p.loginValues ?? []).filter(raw => {
+      const v = norm(raw)
+      return loginValueClaims.get(v) === 1 && !tenantLabels.has(v)
+    })
   const identities = new Map<string, IdentityOwner>()
   const ambiguous = new Set<string>()
   for (const p of list) {
     const tenant = norm(p.tenantId)
     if (!tenant) continue
-    for (const raw of [p.handle, p.email, p.username, p.login]) {
+    for (const raw of [p.handle, p.email, ...personalLoginValues(p)]) {
       const v = norm(raw)
       if (v.length < MIN_IDENTITY_CHARS || ambiguous.has(v) || roleLabels.has(v)) continue
       const prior = identities.get(v)
