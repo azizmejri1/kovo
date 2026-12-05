@@ -162,6 +162,8 @@ const NEXT_HINTS: Readonly<Record<string, string>> = Object.freeze({
     'Too many attackerSteps: cite only the minimal ordered attacker hops (terminal included) that carry the chain.',
   trace_exchange_limit_exceeded:
     'Too many exchanges cited: cite only the victim setup, attacker hops and readbacks the chain needs.',
+  response_leaf_limit_exceeded:
+    'A replayed response is too large to diff safely: cite a narrower request (paginate or select fewer fields).',
 })
 const DEFAULT_HINT =
   'Inspect the rejecting round: the attacker response must expose victim-only state that the denied control does not.'

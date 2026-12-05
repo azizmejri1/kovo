@@ -28,6 +28,8 @@ import {
   MAX_TRACE_EXCHANGES,
   replayTraceWithHostCanaries,
 } from '../src/server/verify/compiler/trace-witness-replayer.ts'
+import { jsonLeaves, MAX_JSON_LEAVES } from '../src/server/verify/compiler/trace-witness-plan.ts'
+import { VERIFY_PAYLOAD_MAX_LEAF_DEPTH } from '../src/server/run-safety-budgets.ts'
 import type { ConfirmedOutcome, FindingSink } from '../src/server/verify/finding-sink.ts'
 import { buildMinimalTenancyReplaySpec } from '../src/server/verify/inline/live-tenancy-baseline-helpers.ts'
 import type { LiveChoreographTransport } from '../src/server/verify/inline/verify-auto-choreograph.ts'
@@ -770,6 +772,47 @@ test('over-cap attackerSteps / cited exchanges fail explicitly instead of silent
     transport,
   })
   assert.ok(!atCap.ok && atCap.failureCode === 'trace_not_found', JSON.stringify(atCap))
+})
+
+test('JSON leaf walk reports truncation; an over-ceiling recorded setup fails closed (never drops ids silently)', async () => {
+  const items = (n: number): string =>
+    JSON.stringify({ items: Array.from({ length: n }, (_, i) => ({ id: `doc_${i}` })) })
+  const atCap = jsonLeaves(items(MAX_JSON_LEAVES))
+  assert.equal(atCap.truncated, false)
+  assert.equal(atCap.leaves.get(`/items/${MAX_JSON_LEAVES - 1}/id`), `doc_${MAX_JSON_LEAVES - 1}`)
+  const over = jsonLeaves(items(MAX_JSON_LEAVES + 1))
+  assert.equal(over.truncated, true)
+  assert.equal(over.leaves.size, MAX_JSON_LEAVES)
+  let deep: unknown = { id: 'deep' }
+  for (let i = 0; i < VERIFY_PAYLOAD_MAX_LEAF_DEPTH; i++) deep = { n: deep }
+  assert.equal(jsonLeaves(JSON.stringify(deep)).truncated, true)
+  assert.equal(jsonLeaves(JSON.stringify({ a: {}, b: [] })).truncated, false)
+
+  const origin = 'http://127.0.0.1:1'
+  const log = new HostFactLog()
+  const record = (id: string, actor: string, method: string, path: string, res: string): void => {
+    log.recordExchange({
+      exchangeId: id,
+      origin,
+      method,
+      pathAndQuery: path,
+      status: 200,
+      requestHeaders: { 'content-type': 'application/json' },
+      rawRequestBody: method === 'GET' ? null : JSON.stringify({ title: 'Q3 board notes' }),
+      responseHeaders: { 'content-type': 'application/json' },
+      rawResponseBody: res,
+      actor,
+    })
+  }
+  record('ex-setup', 'org_a_owner', 'POST', '/api/docs', items(MAX_JSON_LEAVES + 1))
+  record('ex-probe', 'org_b_owner', 'GET', `/api/docs/doc_${MAX_JSON_LEAVES}`, '{"id":"x"}')
+  const res = await replayTraceWithHostCanaries({
+    sourceLog: log,
+    exchangeIds: ['ex-setup', 'ex-probe'],
+    personas: makePersonas(origin),
+    transport: makeTransport(),
+  })
+  assert.ok(!res.ok && res.failureCode === 'response_leaf_limit_exceeded', JSON.stringify(res))
 })
 
 // ---------------------------------------------------------------------------------------------------------------

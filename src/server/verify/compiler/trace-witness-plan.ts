@@ -22,8 +22,9 @@ export const WITNESS_REPLAY_ROUNDS = 2
 export const MAX_TRACE_EXCHANGES = 32
 // kovo-cap: physical:WITNESS_HOP_EGRESS_GUARD — ordered attacker hops (terminal included) replayed per round.
 export const MAX_ATTACKER_HOPS = 4
-// kovo-cap: physical:WITNESS_JSON_WALK_OOM_GUARD — response leaves diffed per setup frame.
-const MAX_JSON_LEAVES = 512
+// kovo-cap: physical:WITNESS_JSON_WALK_OOM_GUARD — response leaves diffed per frame; a larger body fails closed
+// (`response_leaf_limit_exceeded`) instead of silently dropping victim ids / canaries past the ceiling.
+export const MAX_JSON_LEAVES = 4096
 // kovo-cap: render:diagnostic detail shown to the investigator
 const DETAIL_CHARS = 240
 // kovo-cap: render:longest single-token value treated as a closed-set (enum-shaped) slot value
@@ -60,6 +61,7 @@ export type WitnessReplayFailureCode =
   | 'entity_slot_ambiguous'
   | 'attacker_steps_limit_exceeded'
   | 'trace_exchange_limit_exceeded'
+  | 'response_leaf_limit_exceeded'
 
 export interface WitnessReplaysExecutedEvent {
   readonly type: 'swarm.verify_finding.witness_replays_executed'
@@ -163,8 +165,6 @@ export interface TracePlan {
   readonly seedSlots: ReadonlyMap<TraceStep, readonly string[]>
   /** Victim anchor: the setup step whose minted entity the terminal binds (null for a setup-free RBAC plan). */
   readonly anchor: TraceStep | null
-  /** Leaf keys of the victim's seeded data fields (the stored free-text fields readers see). */
-  readonly seedKeys: ReadonlySet<string>
 }
 
 export const fail = (
@@ -237,25 +237,54 @@ function templateOf(
   })
 }
 
-/** Path-keyed scalar leaves of a JSON document (bounded walk). */
-export function jsonLeaves(raw: string | null | undefined): Map<string, string> {
-  const out = new Map<string, string>()
-  if (!raw) return out
+/** Bounded JSON leaf walk; `truncated` marks a body past `MAX_JSON_LEAVES` / `VERIFY_PAYLOAD_MAX_LEAF_DEPTH`. */
+export interface JsonLeafWalk {
+  readonly leaves: Map<string, string>
+  readonly truncated: boolean
+}
+
+/** Path-keyed scalar leaves of a JSON document (bounded walk; never silently truncated — see `truncated`). */
+export function jsonLeaves(raw: string | null | undefined): JsonLeafWalk {
+  const leaves = new Map<string, string>()
+  let truncated = false
+  if (!raw) return { leaves, truncated }
   let root: unknown
   try {
     root = JSON.parse(raw)
   } catch {
-    return out
+    return { leaves, truncated }
   }
   const walk = (node: unknown, path: string, depth: number): void => {
-    if (out.size >= MAX_JSON_LEAVES || depth > VERIFY_PAYLOAD_MAX_LEAF_DEPTH) return
+    if (truncated) return
     if (node !== null && typeof node === 'object') {
-      for (const [k, v] of Object.entries(node as Record<string, unknown>))
-        walk(v, `${path}/${k}`, depth + 1)
-    } else if (typeof node === 'string' || typeof node === 'number') out.set(path, String(node))
+      const entries = Object.entries(node as Record<string, unknown>)
+      if (depth >= VERIFY_PAYLOAD_MAX_LEAF_DEPTH) {
+        truncated = entries.length > 0
+        return
+      }
+      for (const [k, v] of entries) walk(v, `${path}/${k}`, depth + 1)
+    } else if (typeof node === 'string' || typeof node === 'number') {
+      if (leaves.size >= MAX_JSON_LEAVES) truncated = true
+      else leaves.set(path, String(node))
+    }
   }
   walk(root, '', 0)
-  return out
+  return { leaves, truncated }
+}
+
+/** Fail closed when a frame's JSON response exceeds the leaf walk ceiling (ids past it would be silently dropped). */
+export function leafLimitFailure(
+  walk: JsonLeafWalk,
+  what: string,
+  key: string | null,
+): WitnessReplayFailure | null {
+  return walk.truncated
+    ? fail(
+        'response_leaf_limit_exceeded',
+        `${what} response exceeds ${MAX_JSON_LEAVES} JSON leaves or depth ${VERIFY_PAYLOAD_MAX_LEAF_DEPTH}`,
+        key,
+      )
+    : null
 }
 
 /** Normalize a declared JSON path (`$.a.b[0]`, `a.b.0`, `/a/b/0`) to the `jsonLeaves` pointer form. */
@@ -267,7 +296,7 @@ export function jsonPointer(raw: string): string {
 /** Values a setup step's response minted (server-side: never data the step's own request sent). */
 function mintedValues(s: TraceStep): string[] {
   const sent = requestText(s)
-  return [...jsonLeaves(s.fact.rawResponseBody).values()].filter(v => !sent.includes(v))
+  return [...jsonLeaves(s.fact.rawResponseBody).leaves.values()].filter(v => !sent.includes(v))
 }
 
 const tenantOf = (input: ReplayTraceInput, persona: string): string =>
@@ -275,7 +304,7 @@ const tenantOf = (input: ReplayTraceInput, persona: string): string =>
 const sameTenant = (input: ReplayTraceInput, a: string, b: string): boolean =>
   tenantOf(input, a) !== '' && tenantOf(input, a) === tenantOf(input, b)
 const responseValues = (s: TraceStep): Set<string> =>
-  new Set(jsonLeaves(s.fact.rawResponseBody).values())
+  new Set(jsonLeaves(s.fact.rawResponseBody).leaves.values())
 
 /** Approved-persona source-log exchanges (not cited) other than the terminal persona, in recorded order. */
 function uncitedSteps(
@@ -465,6 +494,18 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
   if (isFailure(resolved)) return resolved
   const { allow, cited, steps, terminal, hops } = resolved
   const key = terminal.tpl.operationKey
+  const overLimit = (frames: readonly TraceStep[]): WitnessReplayFailure | null =>
+    frames
+      .map(s =>
+        leafLimitFailure(
+          jsonLeaves(s.fact.rawResponseBody),
+          `recorded exchange ${s.fact.exchangeId}`,
+          key,
+        ),
+      )
+      .find(f => f !== null) ?? null
+  const chainOverLimit = overLimit([terminal, ...hops])
+  if (chainOverLimit) return chainOverLimit
   const before = steps.filter(
     s => s.fact.seq < terminal.fact.seq && s.persona !== terminal.persona && !hops.includes(s),
   )
@@ -489,6 +530,8 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
       setup = [found]
     }
   }
+  const setupOverLimit = overLimit(setup)
+  if (setupOverLimit) return setupOverLimit
   const mode = terminal.tpl.decoded.isReadOperation ? 'read' : 'write'
   if (!victimPersona) {
     const free =
@@ -515,7 +558,6 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
       mode,
       seedSlots: new Map(),
       anchor: null,
-      seedKeys: new Set(),
     }
   }
   if (hops.some(h => h.persona === victimPersona))
@@ -533,13 +575,12 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
   const pin = input.entitySlot ? jsonPointer(input.entitySlot) : ''
   const binds = (s: TraceStep): boolean => {
     if (!pin) return mintedValues(s).some(v => terminalValues.has(v))
-    const pinned = jsonLeaves(s.fact.rawResponseBody).get(pin)
+    const pinned = jsonLeaves(s.fact.rawResponseBody).leaves.get(pin)
     return pinned !== undefined && terminalValues.has(pinned)
   }
   const bound = [...setup].reverse().find(binds)
   const anchor = bound && allSeeds.has(bound) ? bound : setup.find(s => allSeeds.has(s))!
   const seedSlots = anchor === bound ? new Map([[anchor, allSeeds.get(anchor)!]]) : allSeeds
-  const seedKeys = new Set([...seedSlots.values()].flat().map(leafKey))
   const readback = pickReadback(input, steps, terminal, setup, victimPersona, allow)
   const prelude = [...setup, ...hops].sort((a, b) => a.fact.seq - b.fact.seq)
   return {
@@ -553,7 +594,6 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
     anonKeepsMutation: anonKeepsMutation(input, terminal, victimPersona),
     mode,
     seedSlots,
-    seedKeys,
     anchor,
   }
 }

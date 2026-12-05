@@ -39,6 +39,7 @@ import {
   isFailure,
   isPatchableLeaf,
   jsonLeaves,
+  leafLimitFailure,
   jsonPointer,
   leafKey,
   planTrace,
@@ -170,10 +171,18 @@ async function send(
 }
 
 /** Learn recorded -> fresh rebinds from a replayed setup response; competing fresh values stay ambiguous. */
-function learnIds(ctx: RoundCtx, recorded: string | null, fresh: string | null): void {
-  const after = jsonLeaves(fresh)
+function learnIds(
+  ctx: RoundCtx,
+  recorded: string | null,
+  fresh: string | null,
+  key: string,
+): WitnessReplayFailure | null {
+  const freshWalk = jsonLeaves(fresh)
+  const overLimit = leafLimitFailure(freshWalk, 'replayed victim setup', key)
+  if (overLimit) return overLimit
+  const after = freshWalk.leaves
   const pin = ctx.input.entitySlot ? jsonPointer(ctx.input.entitySlot) : ''
-  for (const [path, oldVal] of jsonLeaves(recorded)) {
+  for (const [path, oldVal] of jsonLeaves(recorded).leaves) {
     const nextVal = after.get(path)
     if (nextVal === undefined || nextVal === oldVal || oldVal.length === 0) continue
     if (ctx.pinned.has(oldVal)) continue
@@ -192,6 +201,7 @@ function learnIds(ctx: RoundCtx, recorded: string | null, fresh: string | null):
       ctx.ambiguous.set(oldVal, [...seen, path])
     }
   }
+  return null
 }
 
 /** Fail closed (never guess) when a frame consumes a value rebound to competing fresh entity slots. */
@@ -222,8 +232,11 @@ async function replayHop(
     hop.persona,
   )
   if (isFailure(sent)) return sent
-  const before = jsonLeaves(hop.fact.rawResponseBody)
-  const after = jsonLeaves(sent.res.bodyText ?? null)
+  const before = jsonLeaves(hop.fact.rawResponseBody).leaves
+  const afterWalk = jsonLeaves(sent.res.bodyText ?? null)
+  const overLimit = leafLimitFailure(afterWalk, `replayed attacker step ${k}`, hop.tpl.operationKey)
+  if (overLimit) return overLimit
+  const after = afterWalk.leaves
   const declared = (ctx.input.seals ?? [])
     .filter(s => s.exchangeId === hop.fact.exchangeId)
     .map(s => jsonPointer(s.jsonPath))
@@ -271,7 +284,13 @@ async function replayPrelude(
     const fact = await send(ctx, compileWith(s.tpl, rebindings(s.tpl, ctx.idMap, seeds)), s.persona)
     if (isFailure(fact)) return fact
     if (s === plan.anchor) setupId = fact.exchangeId
-    learnIds(ctx, s.fact.rawResponseBody, fact.rawResponseBody)
+    const overLimit = learnIds(
+      ctx,
+      s.fact.rawResponseBody,
+      fact.rawResponseBody,
+      s.tpl.operationKey,
+    )
+    if (overLimit) return overLimit
   }
   return { setupId, hopIds }
 }
@@ -287,9 +306,11 @@ function mutationBinding(
   canary: string | null,
 ): VariantBinding[] {
   if (canary === null) return []
+  // Leaf keys of the victim's seeded data fields (the stored free-text fields readers see).
+  const seedKeys = new Set([...plan.seedSlots.values()].flat().map(leafKey))
   const rank = (l: SlotNode): number => {
     const v = String(l.value)
-    const stored = plan.seedKeys.has(leafKey(l.path))
+    const stored = seedKeys.has(leafKey(l.path))
     if (isEnumShaped(v)) return stored ? 1 : 0
     return (stored ? 5 : 0) + (/\s/.test(v.trim()) ? 3 : 2)
   }
