@@ -7,6 +7,7 @@
 import { createHash } from 'node:crypto'
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
 import { VERIFY_PAYLOAD_MAX_LEAF_DEPTH } from '../../run-safety-budgets.ts'
+import { ANTI_FORGERY_BODY_KEYS } from '../inline/choreograph-primitives.ts'
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
 import { parseJsonSafe } from '../inline/verify-prove-handlers-shared.ts'
 
@@ -275,8 +276,127 @@ export function buildReplayHeaders(
   }
   if (opts.overrideOrigin) out.origin = opts.overrideOrigin
   if (opts.bodyCodec && !hasContentType)
-    out['content-type'] = opts.bodyCodec === 'form' ? FORM_CONTENT_TYPE : 'application/json'
+    out['content-type'] = opts.bodyCodec === 'form' ? FORM_CONTENT_TYPE : JSON_CONTENT_TYPE
   return out
+}
+
+/** Request headers a cross-origin browser `<form>` / no-cors fetch may set itself (CORS-safelisted, non-credential). */
+const CORS_SAFELISTED_FORWARD: ReadonlySet<string> = new Set(
+  'accept accept-language content-language'.split(' '),
+)
+export const JSON_CONTENT_TYPE = 'application/json'
+
+/** Content-type a cross-origin page can send WITHOUT a CORS preflight for the given body codec. */
+export const browserSimpleContentType = (codec: BodyCodec): string =>
+  codec === 'form' ? FORM_CONTENT_TYPE : 'text/plain'
+
+/** Query-param, body-key, or header name that carries an anti-forgery token (exact-name set membership). */
+export const isAntiForgeryName = (name: string): boolean => {
+  const lc = name.trim().toLowerCase()
+  return ANTI_FORGERY_BODY_KEYS.has(lc) || ANTI_FORGERY_HEADERS.has(lc)
+}
+
+/** Drops anti-forgery query params; `stripped` reports whether any token param was present. */
+export function stripAntiForgeryQuery(pathAndQuery: string): {
+  readonly pathAndQuery: string
+  readonly stripped: boolean
+} {
+  const qIdx = pathAndQuery.indexOf('?')
+  if (qIdx < 0) return { pathAndQuery, stripped: false }
+  const params = [...new URLSearchParams(pathAndQuery.slice(qIdx + 1))]
+  const kept = params.filter(([k]) => !isAntiForgeryName(k))
+  if (kept.length === params.length) return { pathAndQuery, stripped: false }
+  const qs = new URLSearchParams(kept).toString()
+  return { pathAndQuery: `${pathAndQuery.slice(0, qIdx)}${qs ? `?${qs}` : ''}`, stripped: true }
+}
+
+/**
+ * Deep clone with every anti-forgery key removed at any nesting level (arrays included). Throws
+ * `NonAuthzLeafDepthExceededError` past `VERIFY_PAYLOAD_MAX_LEAF_DEPTH` so a token can never hide below the ceiling.
+ */
+export function stripAntiForgeryDeep(node: unknown): {
+  readonly value: unknown
+  readonly stripped: boolean
+} {
+  let stripped = false
+  const walk = (cur: unknown, depth: number): unknown => {
+    if (cur === null || typeof cur !== 'object') return cur
+    if (depth >= VERIFY_PAYLOAD_MAX_LEAF_DEPTH)
+      throw new NonAuthzLeafDepthExceededError(VERIFY_PAYLOAD_MAX_LEAF_DEPTH)
+    if (Array.isArray(cur)) return cur.map(item => walk(item, depth + 1))
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(cur as Record<string, unknown>)) {
+      if (isAntiForgeryName(k)) stripped = true
+      else ownSet(out, k, walk(v, depth + 1))
+    }
+    return out
+  }
+  return { value: walk(node, 0), stripped }
+}
+
+/** True when the request carries an anti-forgery token in a header, query param, or (nested) body field. */
+export function hasAntiForgeryArtifact(fact: Readonly<HostExchangeFact>): boolean {
+  if (Object.keys(fact.requestHeaders).some(isAntiForgeryName)) return true
+  if (stripAntiForgeryQuery(fact.pathAndQuery).stripped) return true
+  const obj = decodeRequestBody(fact)?.obj
+  if (!obj) return false
+  try {
+    return stripAntiForgeryDeep(obj).stripped
+  } catch (err) {
+    // An over-deep sibling is simply not an eligible valid-token base; the probe itself fails closed upstream.
+    if (err instanceof NonAuthzLeafDepthExceededError) return false
+    throw err
+  }
+}
+
+/**
+ * Headers for a cross-origin CSRF probe exactly as a hostile page's browser would send them: CORS-safelisted
+ * headers only (custom/anti-forgery/credential headers dropped), attacker `Origin` + `Referer`, and the given
+ * content-type. Ambient cookies are attached by the transport for the victim principal.
+ */
+export function buildCrossOriginProbeHeaders(
+  raw: Readonly<Record<string, string>>,
+  opts: { readonly origin: string; readonly contentType: string },
+): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(raw)) {
+    const lc = k.toLowerCase()
+    if (CORS_SAFELISTED_FORWARD.has(lc)) out[lc] = v
+  }
+  out.origin = opts.origin
+  out.referer = `${opts.origin}/`
+  out['content-type'] = opts.contentType
+  return out
+}
+
+const headerList = (v: string | undefined): Set<string> =>
+  new Set(
+    (v ?? '')
+      .split(',')
+      .map(s => s.trim().toLowerCase())
+      .filter(Boolean),
+  )
+
+/**
+ * Whether a CORS preflight response grants a credentialed cross-origin `content-type: application/json` write:
+ * 2xx, exact (non-wildcard) `Access-Control-Allow-Origin`, `Allow-Credentials: true`, `content-type` in
+ * `Allow-Headers`, and the method in `Allow-Methods` unless it is the CORS-simple `POST`.
+ */
+export function preflightGrantsCredentialedJson(
+  fact: Readonly<HostExchangeFact>,
+  crossOrigin: string,
+  method: string,
+): boolean {
+  const status = fact.status ?? 0
+  if (status < 200 || status >= 300) return false
+  const h: Record<string, string> = {}
+  for (const [k, v] of Object.entries(fact.responseHeaders ?? {})) h[k.toLowerCase()] = v
+  if ((h['access-control-allow-origin'] ?? '').trim().toLowerCase() !== crossOrigin.toLowerCase())
+    return false
+  if ((h['access-control-allow-credentials'] ?? '').trim().toLowerCase() !== 'true') return false
+  if (!headerList(h['access-control-allow-headers']).has('content-type')) return false
+  const m = method.toUpperCase()
+  return m === 'POST' || headerList(h['access-control-allow-methods']).has(m.toLowerCase())
 }
 
 export function makeSender(transport: LiveChoreographTransport, log: HostFactLog, origin: string) {

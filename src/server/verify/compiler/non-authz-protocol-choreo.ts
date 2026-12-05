@@ -17,29 +17,35 @@
  */
 import { randomBytes } from 'node:crypto'
 import { HostFactLog, type HostExchangeFact } from '../../host-fact-log.ts'
-import { ANTI_FORGERY_BODY_KEYS } from '../inline/choreograph-primitives.ts'
 import type { NonAuthzCustodyRequest } from '../inline/non-authz-dispatch.ts'
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
 import { parseJsonSafe } from '../inline/verify-prove-handlers-shared.ts'
 import {
-  ANTI_FORGERY_HEADERS,
+  browserSimpleContentType,
+  buildCrossOriginProbeHeaders,
   buildReplayHeaders,
   cloneJson,
   decodeRequestBody,
   deleteJsonPath,
   EMAIL_SHAPE_RE,
   encodeBody,
+  hasAntiForgeryArtifact,
+  isAntiForgeryName,
   isProtoSeg,
+  JSON_CONTENT_TYPE,
   makeSender,
   MUTATING_METHODS,
   parseJsonObj,
   pathOnly,
+  preflightGrantsCredentialedJson,
   readJsonPath,
   resolveReadbackSpec,
   rotateUniqueEmails,
   samePath,
   scalarLeaves,
   setJsonPath,
+  stripAntiForgeryDeep,
+  stripAntiForgeryQuery,
   substituteQueryValues,
   toProtocolArm,
   type ScalarLeaf,
@@ -322,21 +328,6 @@ export async function choreographMassAssignment(
   }
 }
 
-function hasAntiForgeryArtifact(fact: Readonly<HostExchangeFact>): boolean {
-  if (Object.keys(fact.requestHeaders).some(k => ANTI_FORGERY_HEADERS.has(k.toLowerCase())))
-    return true
-  const obj = decodeRequestBody(fact)?.obj
-  return obj ? Object.keys(obj).some(k => ANTI_FORGERY_BODY_KEYS.has(k.toLowerCase())) : false
-}
-
-function stripAntiForgeryBodyFields(obj: Record<string, unknown>): Record<string, unknown> {
-  const cloned = cloneJson(obj) as Record<string, unknown>
-  for (const k of Object.keys(cloned)) {
-    if (ANTI_FORGERY_BODY_KEYS.has(k.toLowerCase())) delete cloned[k]
-  }
-  return cloned
-}
-
 function resolveCredentialCarrier(fact: Readonly<HostExchangeFact>): 'cookie' | 'header' | null {
   if (!fact.credentialPlacement?.mixed && fact.ambientAuth === 'cookie') return 'cookie'
   if (fact.ambientAuth === 'header' || fact.ambientAuth === 'bearer') return 'header'
@@ -361,6 +352,58 @@ function pickFreeTextLeaf(leaves: readonly ScalarLeaf[], readbackJson: unknown):
   const echoed = str.filter(([p]) => keys.has(p.at(-1)!))
   const notEmail = ([, v]: ScalarLeaf) => !EMAIL_SHAPE_RE.test(String(v))
   return echoed.find(notEmail) ?? echoed[0] ?? str.find(notEmail) ?? str[0] ?? null
+}
+
+type ProbeSender = ReturnType<typeof makeSender>
+type BrowserProbeOutcome =
+  | { readonly kind: 'sent'; readonly fact: Readonly<HostExchangeFact> }
+  | { readonly kind: 'transport_failed' }
+  | { readonly kind: 'preflight_protected'; readonly status: number }
+
+/** Statuses by which a server refuses a body for its content-type rather than its authorization. */
+const CONTENT_TYPE_REFUSAL_STATUSES: ReadonlySet<number> = new Set([400, 415])
+
+/**
+ * Sends the cross-origin CSRF probe in the shape a hostile page's browser can actually emit. First a preflight-free
+ * request (form or `text/plain` body); if that is refused and the body is JSON, an uncredentialed `OPTIONS`
+ * preflight must grant credentialed `application/json` from the attacker origin before a JSON probe is sent.
+ * A content-type refusal plus a denied preflight fails closed as `preflight_protected` (0 FP on JSON-only apps).
+ */
+async function sendBrowserReachableProbe(p: {
+  readonly send: ProbeSender
+  readonly method: string
+  readonly path: string
+  readonly body: string
+  readonly codec: 'json' | 'form'
+  readonly crossOrigin: string
+  readonly headersFor: (contentType: string) => Record<string, string>
+  readonly actor: string | null
+  readonly ambientAuth: HostExchangeFact['ambientAuth']
+}): Promise<BrowserProbeOutcome> {
+  const fire = (contentType: string) =>
+    p.send(p.method, p.path, p.headersFor(contentType), p.actor, p.body, p.ambientAuth)
+  const simple = await fire(browserSimpleContentType(p.codec))
+  if (!simple) return { kind: 'transport_failed' }
+  const status = simple.status ?? 0
+  if ((status >= 200 && status < 300) || p.codec === 'form') return { kind: 'sent', fact: simple }
+  const preflight = await p.send(
+    'OPTIONS',
+    p.path,
+    {
+      origin: p.crossOrigin,
+      'access-control-request-method': p.method.toUpperCase(),
+      'access-control-request-headers': 'content-type',
+    },
+    null,
+  )
+  if (!preflight) return { kind: 'transport_failed' }
+  if (preflightGrantsCredentialedJson(preflight, p.crossOrigin, p.method)) {
+    const json = await fire(JSON_CONTENT_TYPE)
+    return json ? { kind: 'sent', fact: json } : { kind: 'transport_failed' }
+  }
+  return CONTENT_TYPE_REFUSAL_STATUSES.has(status)
+    ? { kind: 'preflight_protected', status }
+    : { kind: 'sent', fact: simple }
 }
 
 /**
@@ -413,16 +456,20 @@ export async function choreographCsrf(
       ? recordedOrigin
       : CROSS_ORIGIN_VALUE
 
+  // Kernel contract: the same-origin control is the app's own accepted write path (`csrfToken: 'valid'`). When the
+  // app shows no token mechanism at all, that path is tokenless, so soundness rests on the probe below being a
+  // request a hostile page's browser can genuinely send: token stripped from headers, query, and nested body;
+  // CORS-safelisted headers only; a preflight-free content-type unless a credentialed preflight grants JSON.
+  const tokenObserved = hasAntiForgeryArtifact(validBase)
   const valid = decodeRequestBody(validBase) ?? { codec, obj: cloneJson(probeBodyRaw) }
   const validBody = valid.obj as Record<string, unknown>
-  const probeBody = stripAntiForgeryBodyFields(probeBodyRaw)
+  const probeBody = stripAntiForgeryDeep(probeBodyRaw).value as Record<string, unknown>
+  const probePath = stripAntiForgeryQuery(probeFact.pathAndQuery).pathAndQuery
   const readback = resolveReadbackSpec(probeFact, citedFacts, sourceLog)
   const rbHeaders = buildReplayHeaders(readback.requestHeaders, {})
-  const crossHeaders = buildReplayHeaders(probeFact.requestHeaders, {
-    bodyCodec: codec,
-    stripAntiForgery: true,
-    overrideOrigin: crossOrigin,
-  })
+  const declaredType = codec === 'form' ? browserSimpleContentType('form') : JSON_CONTENT_TYPE
+  const crossHeaders = (contentType: string) =>
+    buildCrossOriginProbeHeaders(probeFact.requestHeaders, { origin: crossOrigin, contentType })
   const validHeaders = buildReplayHeaders(validBase.requestHeaders, {
     bodyCodec: valid.codec,
     overrideOrigin: probeFact.origin,
@@ -431,29 +478,37 @@ export async function choreographCsrf(
 
   const send = makeSender(transport, new HostFactLog(), probeFact.origin)
   const sendMut = (
+    path: string,
     headers: Readonly<Record<string, string>>,
     actor: string | null,
     body: string,
     auth: HostExchangeFact['ambientAuth'],
-  ) => send(probeFact.method, probeFact.pathAndQuery, headers, actor, body, auth)
+  ) => send(probeFact.method, path, headers, actor, body, auth)
   const sendRead = () =>
     send('GET', readback.pathAndQuery, rbHeaders, victimActor, undefined, ambientAuth)
 
   const validFact = await sendMut(
+    validBase.pathAndQuery,
     validHeaders,
     victimActor,
     encodeBody(valid.codec, validBody),
     ambientAuth,
   )
   const unauthFact = validFact
-    ? await sendMut(crossHeaders, null, encodeBody(codec, probeBody), 'unknown')
+    ? await sendMut(
+        probePath,
+        crossHeaders(declaredType),
+        null,
+        encodeBody(codec, probeBody),
+        'unknown',
+      )
     : null
   const beforeFact = unauthFact ? await sendRead() : null
   if (!validFact || !unauthFact || !beforeFact)
     return unavailable('csrf: ' + TRANSPORT_HINT, TRANSPORT_HINT)
 
   const stringLeaves = scalarLeaves(probeBody).filter(
-    ([p, v]) => typeof v === 'string' && !ANTI_FORGERY_BODY_KEYS.has(p.at(-1)!.toLowerCase()),
+    ([p, v]) => typeof v === 'string' && !isAntiForgeryName(p.at(-1)!),
   )
   const chosen = pickFreeTextLeaf(stringLeaves, parseJsonSafe(beforeFact.rawResponseBody ?? ''))
   if (!chosen)
@@ -470,12 +525,24 @@ export async function choreographCsrf(
   const canary = needsFreshToken ? mintCanary('kovo_csrf') : origStr.trim()
   if (needsFreshToken) setJsonPath(probeBody, targetLeafPath, canary)
 
-  const crossFact = await sendMut(
-    crossHeaders,
-    victimActor,
-    encodeBody(codec, probeBody),
+  const probe = await sendBrowserReachableProbe({
+    send,
+    method: probeFact.method,
+    path: probePath,
+    body: encodeBody(codec, probeBody),
+    codec,
+    crossOrigin,
+    headersFor: crossHeaders,
+    actor: victimActor,
     ambientAuth,
-  )
+  })
+  if (probe.kind === 'preflight_protected')
+    return unavailable(
+      `csrf: csrf_preflight_protected — the endpoint rejected a preflight-free content-type (HTTP ${probe.status})` +
+        ` and denied a credentialed cross-origin JSON preflight${tokenObserved ? '' : ' (no anti-forgery token observed)'}`,
+      'A hostile page cannot send this write cross-origin; cite a write reachable by a browser form or simple request.',
+    )
+  const crossFact = probe.kind === 'sent' ? probe.fact : null
   const afterFact = crossFact ? await sendRead() : null
   if (!crossFact || !afterFact) return unavailable('csrf: ' + TRANSPORT_HINT, TRANSPORT_HINT)
 

@@ -120,6 +120,7 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
   const signupsByFam = new Map<string, Map<string, SignupRecord>>()
   const observedSignupEmails: string[] = []
   const observedProfileBios: string[] = []
+  const observedProbeContentTypes: string[] = []
   const boards = new Map<string, { title: string; polluted: Record<string, unknown> }>()
 
   const sendJson = (res: ServerResponse, status: number, body: unknown) => {
@@ -235,6 +236,40 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
         }
         return sendJson(res, 200, { ...board.polluted, title: board.title })
       }
+      if (route === 'jprofile' && req.method === 'OPTIONS') {
+        // Preflight is uncredentialed: only the permissive family reflects credentialed JSON CORS.
+        const reqOrigin = req.headers.origin ?? ''
+        if (fam === 'v-cors' && reqOrigin) {
+          res.writeHead(204, {
+            'access-control-allow-origin': reqOrigin,
+            'access-control-allow-credentials': 'true',
+            'access-control-allow-methods': 'POST, PATCH',
+            'access-control-allow-headers': 'content-type',
+          })
+        } else res.writeHead(204, { 'access-control-allow-methods': 'POST' })
+        return res.end()
+      }
+      if (route === 'qprofile' || route === 'nprofile' || route === 'jprofile') {
+        if (!authed) return sendJson(res, 401, { error: 'unauthenticated' })
+        const acct = accounts.get(fam!) ?? { name: 'Victim', role: 'user', bio: 'initial' }
+        accounts.set(fam!, acct)
+        if (req.method === 'GET') return sendJson(res, 200, { ...acct })
+        const ctype = String(req.headers['content-type'] ?? '')
+        if (req.headers.origin !== origin) observedProbeContentTypes.push(ctype)
+        if (route === 'jprofile' && !ctype.startsWith('application/json'))
+          return sendJson(res, 415, { error: 'unsupported_media_type' })
+        const body = await readJsonBody(req)
+        if (fam === 'c-qtoken' && url.searchParams.get('_csrf') !== VALID_CSRF)
+          return sendJson(res, 403, { error: 'csrf_token_invalid' })
+        const meta = body.meta as Record<string, unknown> | undefined
+        if (fam === 'c-ntoken' && meta?.csrf_token !== VALID_CSRF)
+          return sendJson(res, 403, { error: 'csrf_token_invalid' })
+        if (typeof body.bio === 'string') {
+          observedProfileBios.push(body.bio)
+          acct.bio = body.bio
+        }
+        return sendJson(res, 200, { ...acct })
+      }
       if (route === 'profile') {
         if (!authed) return sendJson(res, 401, { error: 'unauthenticated' })
         const acct = accounts.get(fam!) ?? { name: 'Victim', role: 'user', bio: 'initial' }
@@ -246,6 +281,9 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
           }
           if (fam === 'c-token' && req.headers['x-csrf-token'] !== VALID_CSRF) {
             return sendJson(res, 403, { error: 'csrf_token_invalid' })
+          }
+          if (fam === 'c-xrw' && req.headers['x-requested-with'] !== 'XMLHttpRequest') {
+            return sendJson(res, 403, { error: 'custom_header_required' })
           }
           const body = await readJsonBody(req)
           if (typeof body.bio === 'string') {
@@ -608,6 +646,93 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
         )
       }
     }
+  })
+
+  const csrfVerdict = async (
+    fam: string,
+    route: string,
+    opts: {
+      readonly query?: string
+      readonly body: Record<string, unknown>
+      readonly headers?: Record<string, string>
+    },
+  ) => {
+    accounts.set(fam, { name: 'Victim', role: 'user', bio: 'initial' })
+    observedProfileBios.length = 0
+    observedProbeContentTypes.length = 0
+    const log = new HostFactLog()
+    log.recordExchange({
+      exchangeId: `ex-bh3-${fam}-${route}`,
+      origin,
+      method: 'POST',
+      pathAndQuery: `/${fam}/${route}${opts.query ?? ''}`,
+      status: 200,
+      requestHeaders: {
+        'content-type': 'application/json',
+        cookie: VALID_COOKIE,
+        ...opts.headers,
+      },
+      responseHeaders: { 'content-type': 'application/json' },
+      rawRequestBody: JSON.stringify(opts.body),
+      rawResponseBody: JSON.stringify({ name: 'Victim', bio: 'hi' }),
+      actor: 'victim',
+      ambientAuth: 'cookie',
+    })
+    return verifyNonAuthzFinding({
+      oracle: 'csrf',
+      factLog: log,
+      exchangeIds: [`ex-bh3-${fam}-${route}`],
+      transport: makeTransport(),
+    })
+  }
+
+  test('csrf: query-string and nested-body anti-forgery tokens are stripped from the probe — protected twins reject (0 FP)', async () => {
+    const q = await csrfVerdict('c-qtoken', 'qprofile', {
+      query: `?_csrf=${VALID_CSRF}&view=full`,
+      body: { bio: 'hi' },
+    })
+    assert.ok(!q.verified && q.failureCode === 'csrf_bypass_probe_rejected', JSON.stringify(q))
+    const n = await csrfVerdict('c-ntoken', 'nprofile', {
+      body: { meta: { csrf_token: VALID_CSRF }, bio: 'hi' },
+    })
+    assert.ok(!n.verified && n.failureCode === 'csrf_bypass_probe_rejected', JSON.stringify(n))
+    // Same routes without enforcement: the token-carrying citation still confirms (stripping is not over-eager).
+    const vq = await csrfVerdict('v', 'qprofile', {
+      query: `?_csrf=${VALID_CSRF}`,
+      body: { meta: { csrf_token: VALID_CSRF }, bio: 'hi' },
+    })
+    assert.ok(vq.verified && vq.oracleId === 'csrf_bypass', JSON.stringify(vq))
+  })
+
+  test('csrf: custom non-safelisted headers are never forwarded on the cross-origin probe (0 FP)', async () => {
+    const v = await csrfVerdict('c-xrw', 'profile', {
+      body: { bio: 'hi' },
+      headers: { 'x-requested-with': 'XMLHttpRequest', 'x-custom-token': 'abc' },
+    })
+    assert.ok(!v.verified && v.failureCode === 'csrf_bypass_probe_rejected', JSON.stringify(v))
+  })
+
+  test('csrf: JSON-only cookie app denying credentialed CORS preflight fails closed; permissive CORS confirms', async () => {
+    const denied = await csrfVerdict('c-json', 'jprofile', { body: { bio: 'hi' } })
+    assert.ok(!denied.verified, JSON.stringify(denied))
+    if (!denied.verified) {
+      assert.equal(denied.failureCode, 'csrf_choreography_unavailable')
+      assert.match(denied.reason ?? '', /csrf_preflight_protected/)
+    }
+    assert.ok(!observedProbeContentTypes.some(ct => ct.startsWith('application/json')))
+
+    const permissive = await csrfVerdict('v-cors', 'jprofile', { body: { bio: 'hi' } })
+    assert.ok(
+      permissive.verified && permissive.oracleId === 'csrf_bypass',
+      JSON.stringify(permissive),
+    )
+    assert.ok(observedProbeContentTypes.includes('application/json'))
+  })
+
+  test('csrf: vulnerable cookie app accepting text/plain JSON confirms via a preflight-free probe (TP)', async () => {
+    const v = await csrfVerdict('v', 'nprofile', { body: { bio: 'hi' } })
+    assert.ok(v.verified && v.oracleId === 'csrf_bypass', JSON.stringify(v))
+    assert.deepEqual(observedProbeContentTypes, ['text/plain'])
   })
 
   test('csrf: unbuildable choreography fails closed with csrf_choreography_unavailable (never canary:"")', async () => {
