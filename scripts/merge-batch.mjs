@@ -130,7 +130,7 @@ function pickPoolHost(repo) {
 /**
  * Pure bisect placement over probePool() state: the top-2 distinct eligible nodes for a merge gate,
  * headless remote workers first (by headroom, then pool order); `local` fills the second slot only when
- * < 2 remotes are eligible. null when no remote is eligible (caller keeps the legacy remote/local hints).
+ * < 2 remotes are eligible. null when no remote is eligible (the gate's own remote/local placement applies).
  */
 export function pickBisectNodes(poolState, { jobKind = 'merge-gate' } = {}) {
   const nodes = Array.isArray(poolState) ? poolState : poolState?.nodes ?? []
@@ -143,21 +143,26 @@ export function pickBisectNodes(poolState, { jobKind = 'merge-gate' } = {}) {
   return remotes.length >= 2 ? remotes.slice(0, 2) : [remotes[0], 'local']
 }
 
+/** Pure: map picked pool node names to SSH host aliases (`local` stays `local`; unknown names pass through). */
+export function resolveBisectHosts(picked, nodes) {
+  if (!picked) return null
+  const byName = new Map((nodes ?? []).map((n) => [n.name, n]))
+  return picked.map((name) => (name === 'local' ? 'local' : byName.get(name)?.host ?? name))
+}
+
 /**
- * Default bisect placement: probe the pool once per bisect round. A probe/config error degrades to the
- * legacy remote/local hints, but never silently: it is reported (distinct from "no eligible node").
+ * Bisect placement: probe the pool once per bisect round and pin the two halves to the top-2 nodes.
+ * null (no eligible remote, or a config/probe error) leaves both halves on the gate's own remote/local
+ * placement; an error is reported on stderr so it is never confused with "no eligible node".
  */
-export async function defaultBisectHosts({ load = loadPoolConfig, probe = probePool, warn = (m) => process.stderr.write(m) } = {}) {
+export async function defaultBisectHosts() {
   try {
-    const nodes = load()
-    const picked = pickBisectNodes(await probe({ nodes }))
-    if (!picked) return null
-    const byName = new Map(nodes.map((n) => [n.name, n]))
-    return picked.map((name) => (name === 'local' ? 'local' : byName.get(name)?.host ?? name))
+    const nodes = loadPoolConfig()
+    return resolveBisectHosts(pickBisectNodes(await probePool({ nodes })), nodes)
   } catch (err) {
     const kind = err?.name || 'Error'
     const msg = String(err?.message ?? err).split('\n')[0].slice(0, 200)
-    warn(`merge-batch: bisect placement failed (${kind}: ${msg}); falling back to legacy remote/local hints\n`)
+    process.stderr.write(`merge-batch: bisect placement failed (${kind}: ${msg}); using the gate's remote/local placement\n`)
     return null
   }
 }
