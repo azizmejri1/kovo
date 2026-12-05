@@ -326,7 +326,7 @@ function collectProtocolSlotCandidates(input: ProtocolSlotSurfaceInput): Protoco
       const name = a.exportName?.trim() ?? '', id = a.actionId.trim(); if (!name || !id) continue
       const matchedLead = leadByActionKey.get(id.toLowerCase()) ?? leadByActionKey.get(name.toLowerCase())
       if (!matchedLead && !PRIVILEGED_ROLE_OP_RE.test(name)) continue
-      const shape = shapeByName.get(name.toLowerCase()), pagePath = resolveNextActionPagePath(a, shape, routes)
+      const shape = shapeByName.get(name.toLowerCase()), pagePath = resolveNextActionPagePath(a, shape, routes, victimEntries)
       addNextAction(pagePath, id, name, matchedLead?.requiredRoles[0] ?? 'owner', matchedLead ? `white-box policy lead ${matchedLead.id} (${matchedLead.file}:${matchedLead.line})` : `Next.js Server Action ${name} (${pagePath})`, shape, matchedLead)
     }
   }
@@ -339,7 +339,8 @@ function collectProtocolSlotCandidates(input: ProtocolSlotSurfaceInput): Protoco
       const effectiveShape = repoShape ?? synthesizeBlackBoxActionShape(name, victimEntries); if (!effectiveShape || effectiveShape.fkFields.length === 0) continue
       const hydrated = hydrateServerActionBody(effectiveShape, victimEntries, attackerEntries, { mode: 'secondary_fk' })
       if (!hydrated.secondaryFkField || !hydrated.victimFkId) continue
-      const fkEntry = resolveSecondaryFkValue(hydrated.secondaryFkField, victimEntries), pagePath = resolveNextActionPagePath(a, repoShape, routes)
+      const fkEntry = resolveSecondaryFkValue(hydrated.secondaryFkField, victimEntries)
+      const pagePath = resolveNextActionPagePath(a, repoShape, routes, victimEntries)
       const dedupKey = `${pagePath}|${id.toLowerCase()}|${hydrated.secondaryFkField.toLowerCase()}`; if (seenNaFk.has(dedupKey)) continue; seenNaFk.add(dedupKey)
       const headers = buildNextActionHeaders(id), dec = decodeProtocolRequest({ method: 'POST', path: pagePath, headers, body: hydrated.body })
       add({

@@ -18,7 +18,7 @@ import { withSuffixGraphqlOperations, buildGraphqlBaselineSeedSpecs, buildNextAc
 import { buildGraphqlReadQuery, confirmBaselineCrossTenantRead, confirmCapabilityUnlockTarget, confirmOrgDeleteTarget, confirmSecondaryFkWriteTarget, effectKindForOp, extractInputSchemaMetaFromFile, extractRouteHintsFromObligationFile, isOrgDeleteLead, isOrgDeleteName, isOrgDeleteSlot, isSafeWrapKey, openFloorProofPlan, resetElevatedActorRole, resolveSlotSchemaMeta, runPreSweepSecondaryFkConfirm, type FloorProofPlan, unwrapRbacAnomalyBody, writeCanaryBody, writeReadbackCandidates, type RbacConfirmTarget } from './matrix-sweep-confirm-helpers.ts'
 export { extractRouteHintsFromObligationFile }
 import { buildWorkspaceAuditMatrix } from './multirepo-layout.ts'
-import { attachDiscoveredServerActions, attachServerActionShapes, extractNextChunkUrlsFromHtml, extractServerActionParamShapesFromRepo, extractServerActionRefsFromJs, getDiscoveredServerActions, getServerActionShapes, hydrateServerActionBody, inferActionChildResource, inferPagePathFromChunkUrl, isMutatingActionName, MAX_NEXT_CHUNK_FETCHES, mergeServerActions, resolveNextActionPagePath, synthesizeBlackBoxActionShape, type ServerActionParamShape } from './next-action-hydrate.ts'
+import { attachDiscoveredServerActions, attachServerActionShapes, extractServerActionParamShapesFromRepo, extractServerActionRefsFromJs, getDiscoveredServerActions, getServerActionShapes, hydrateServerActionBody, inferActionChildResource, inferPagePathFromChunkUrl, isMutatingActionName, mergeServerActions, nextChunkTruncationSink, planNextChunkFetches, resolveNextActionPagePath, synthesizeBlackBoxActionShape, type NextChunkTruncationSink, type ServerActionParamShape } from './next-action-hydrate.ts'
 import { getRunCanaryRegistry, type RunCanaryRegistry } from './entity-factory.ts'
 import { parsePersonaIdentity, type PersonaObjectEntry, type PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
@@ -69,7 +69,7 @@ export function resolveMatrixSweepActors(principals: readonly GridPrincipal[]) {
 export interface SeedAuthenticatedBaselinesInput {
   readonly transport: MatrixSweepTransport; readonly routes: readonly GridRoute[]; readonly principals: readonly GridPrincipal[]
   readonly allowedOrigins: readonly string[]; readonly wireCatalog?: WireTemplateCatalog | null; readonly personaLedger?: PersonaObjectLedger | null
-  readonly sdlOperations?: readonly GraphqlSdlOperation[]
+  readonly sdlOperations?: readonly GraphqlSdlOperation[]; readonly onTruncate?: NextChunkTruncationSink
   readonly maxRoutes?: number; readonly maxDurationMs?: number; readonly hostBreaker?: HostTimeoutBreaker | null
   readonly signal?: AbortSignal; readonly shouldStop?: () => string | null; readonly now?: () => number
 }
@@ -167,10 +167,8 @@ export async function seedAuthenticatedBaselines(rawInput: SeedAuthenticatedBase
   }
   const discoveredServerActions: RuntimeServerAction[] = []
   if (nextHtmlPages.length > 0 && canContinue()) {
-    let chunksFetched = 0; const seenChunks = new Set<string>()
-    for (const page of nextHtmlPages) for (const chunkPath of extractNextChunkUrlsFromHtml(page.html, page.origin)) {
-      if (chunksFetched >= MAX_NEXT_CHUNK_FETCHES || !canContinue() || input.hostBreaker?.check(page.origin).quarantined) break
-      const ck = `${page.origin} ${chunkPath}`; if (seenChunks.has(ck)) continue; seenChunks.add(ck); chunksFetched += 1; attempted += 1
+    for (const { page, chunkPath } of planNextChunkFetches(nextHtmlPages, input.onTruncate)) {
+      if (!canContinue() || input.hostBreaker?.check(page.origin).quarantined) break; attempted += 1
       try {
         const send = () => input.transport({ origin: page.origin, method: 'GET', path: chunkPath, headers: { accept: 'application/javascript,text/javascript,*/*' }, principalId: victimOwner.id })
         const res = input.hostBreaker ? await sendThroughHostBreaker(input.hostBreaker, page.origin, { aborted: () => Boolean(input.signal?.aborted), emitQuarantined: () => undefined }, send) : await send()
@@ -772,7 +770,8 @@ export async function confirmPreSweepSecondaryFkObligations(deps: Pick<MatrixSwe
       const repoShape = shapeByName.get(name.toLowerCase()); if (!(repoShape ? repoShape.isMutating : isMutatingActionName(name))) continue
       const effectiveShape = repoShape ?? synthesizeBlackBoxActionShape(name, victimEntries); if (!effectiveShape || effectiveShape.fkFields.length === 0) continue
       const hydrated = hydrateServerActionBody(effectiveShape, victimEntries, attackerEntries, { mode: 'secondary_fk' }), fkField = hydrated.secondaryFkField ?? effectiveShape.fkFields[0]; if (!fkField) continue
-      const pagePath = resolveNextActionPagePath(a, repoShape, deps.routes), origin = a.origin?.trim().toLowerCase() || defaultOrigin
+      const pagePath = resolveNextActionPagePath(a, repoShape, deps.routes, victimEntries)
+      const origin = a.origin?.trim().toLowerCase() || defaultOrigin
       if (await confirmNextActionSecondaryFkTarget({ rec, origin, pagePath, actionId, actionName: name, fkField, ...(hydrated.victimFkId ? { preferredFkVal: hydrated.victimFkId } : {}), shape: effectiveShape, routes: deps.routes, victimEntries, attackerEntries, victimOwner: actors.victimOwner, crossAttacker: actors.crossAttacker, anon: actors.anon, recordOutcome })) confirmedOpKeys.add(`POST ${pagePath}#next-action:${actionId.toLowerCase()}`)
     }
   }
@@ -785,7 +784,8 @@ export async function runOption7MatrixSweepPipeline(rawDeps: Option7MatrixSweepP
   const deps = withSuffixGraphqlOperations(rawDeps), initialBoundLeads = deps.policyLeads ? bindServerActionsToPolicyLeads(deps.policyLeads, deps.runtimeServerActions) : undefined
   const routes = enrichMatrixSweepRoutes({ baseRoutes: deps.routes, primaryOrigin: deps.allowedOrigins[0] ?? deps.routes[0]?.origin, ...(deps.repoDir !== undefined ? { repoDir: deps.repoDir } : {}), ...(deps.obligations ? { obligations: deps.obligations } : {}), ...(initialBoundLeads ? { policyLeads: initialBoundLeads } : {}), ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}), ...(deps.precomputedAuthXRay !== undefined ? { precomputedAuthXRay: deps.precomputedAuthXRay } : {}) })
   const shared = { transport: deps.transport, principals: deps.principals, allowedOrigins: deps.allowedOrigins, routes, wireCatalog: deps.wireCatalog, personaLedger: deps.personaLedger, ...(deps.signal ? { signal: deps.signal } : {}), ...(deps.shouldStop ? { shouldStop: deps.shouldStop } : {}), ...(deps.now ? { now: deps.now } : {}), ...(deps.hostBreaker ? { hostBreaker: deps.hostBreaker } : {}), ...(deps.canaryRunId ? { canaryRunId: deps.canaryRunId } : {}) }
-  const seedRes = await seedAuthenticatedBaselines({ ...shared, ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}) })
+  const seedSdl = deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}
+  const seedRes = await seedAuthenticatedBaselines({ ...shared, ...seedSdl, onTruncate: nextChunkTruncationSink(deps.onEvent) })
   const mergedServerActions = mergeServerActions(deps.runtimeServerActions, seedRes.discoveredServerActions), boundLeads = deps.policyLeads ? bindServerActionsToPolicyLeads(deps.policyLeads, mergedServerActions) : undefined
   const commonOpt = { ...(deps.obligations ? { obligations: deps.obligations } : {}), ...(mergedServerActions.length > 0 ? { runtimeServerActions: mergedServerActions } : {}), ...(deps.repoDir ? { repoDir: deps.repoDir } : {}), ...(deps.onConfirmed ? { onConfirmed: deps.onConfirmed } : {}), ...(deps.onEvent ? { onEvent: deps.onEvent } : {}) }
   const preConf = await confirmPreSweepSecondaryFkObligations({ ...shared, ...commonOpt })

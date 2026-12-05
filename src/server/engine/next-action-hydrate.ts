@@ -4,8 +4,8 @@
  */
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { extname, join, relative, sep } from 'node:path'
-import { materializeAppRouterRoute } from '../discovery/nextjs-server-actions.ts'
-import { resolveBoundedBudgetCap } from '../run-safety-budgets.ts'
+import { materializeAppRouterRoute, type ChunkMapTruncationSink } from '../discovery/nextjs-server-actions.ts'
+import { DISCOVERY_PARSE_CEILINGS, resolveNextChunkFetchBudget } from '../run-safety-budgets.ts'
 import type { PersonaObjectEntry } from './persona-object-ledger.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
 import type { GridRoute } from './proxy-grid.ts'
@@ -28,17 +28,30 @@ export interface HydratedServerActionBody {
   readonly body: string; readonly secondaryFkField?: string; readonly victimEntityKind?: string; readonly victimFkId?: string
 }
 
-/**
- * Next.js client-chunk fetch budget: the full discovered chunk map, floored at the default and bounded by a finite
- * DoS ceiling (`KOVO_NEXT_CHUNK_FETCH_MAX` overrides the floor). Never a fixed micro-cap on app chunks.
- */
-export const NEXT_CHUNK_FETCH_BUDGET = { default: 64, hardMax: 512, envKey: 'KOVO_NEXT_CHUNK_FETCH_MAX' } as const
-export const resolveNextChunkFetchBudget = (chunkMapSize = 0, explicit?: number): number =>
-  resolveBoundedBudgetCap(
-    explicit, NEXT_CHUNK_FETCH_BUDGET.envKey, Math.max(NEXT_CHUNK_FETCH_BUDGET.default, chunkMapSize), NEXT_CHUNK_FETCH_BUDGET.hardMax,
-  )
 /** Run-level chunk fetch ceiling across every Next.js page of a sweep. */
 export const MAX_NEXT_CHUNK_FETCHES = resolveNextChunkFetchBudget()
+/** Structured `v10.matrix_sweep.truncation` sink for the Next.js chunk ceilings (HTML scan, per-page and per-run budgets). */
+export type NextChunkTruncationSink = ChunkMapTruncationSink
+type MatrixEventSink = (kind: string, message: string, detail: Record<string, unknown>) => void
+export const nextChunkTruncationSink = (onEvent?: MatrixEventSink): NextChunkTruncationSink =>
+  (category, cap, observed) => onEvent?.('v10.matrix_sweep.truncation', `Matrix sweep ${category} capped at ${cap}`, { category, cap, observed })
+/**
+ * Deduplicated `(page, chunk)` fetch plan across every Next.js page of a sweep, bounded by the run-level
+ * {@link MAX_NEXT_CHUNK_FETCHES} ceiling; every ceiling hit (HTML scan, per-page, per-run) is reported to `onTruncate`.
+ */
+export function planNextChunkFetches<P extends { readonly html: string; readonly origin: string }>(
+  pages: readonly P[], onTruncate?: NextChunkTruncationSink,
+): Array<{ readonly page: P; readonly chunkPath: string }> {
+  const plan: Array<{ readonly page: P; readonly chunkPath: string }> = [], seen = new Set<string>()
+  for (const page of pages) for (const chunkPath of extractNextChunkUrlsFromHtml(page.html, page.origin, onTruncate)) {
+    const key = `${page.origin} ${chunkPath}`; if (seen.has(key)) continue
+    if (plan.length >= MAX_NEXT_CHUNK_FETCHES) {
+      onTruncate?.('next_chunk_fetches_per_run', MAX_NEXT_CHUNK_FETCHES, plan.length + 1); return plan
+    }
+    seen.add(key); plan.push({ page, chunkPath })
+  }
+  return plan
+}
 const MAX_JS_SCAN_CHARS = 2_000_000, MAX_EXTRACTED_REFS = 128, MAX_REPO_FILES_SCAN = 2_500, MAX_SERVER_FILE_BYTES = 131_072, MAX_CALL_ARG_WINDOW = 420
 const HEX_ACTION_ID_RE = /^[0-9a-f]{40,42}$/i, JS_IDENT_RE = /^[A-Za-z_$][\w$]{0,127}$/
 const SERVER_REF_TOKEN_RE = /\b(createServerReference|registerServerReference)\b/g
@@ -153,9 +166,11 @@ export function extractServerActionRefsFromJs(jsSource: string): ExtractedServer
 }
 
 /** Extract same-origin app-relevant `/_next/static/chunks/*.js` paths from Next.js HTML (bounded & prioritized). */
-export function extractNextChunkUrlsFromHtml(html: string, baseOrigin: string): string[] {
+export function extractNextChunkUrlsFromHtml(html: string, baseOrigin: string, onTruncate?: NextChunkTruncationSink): string[] {
   if (!html || !html.includes('/_next/static/chunks/')) return []
-  const normBase = baseOrigin.trim().toLowerCase().replace(/\/+$/, ''), scan = html.slice(0, 512_000)
+  const scanCap = DISCOVERY_PARSE_CEILINGS.nextHtmlChunkScanChars
+  if (html.length > scanCap) onTruncate?.('next_html_chunk_scan', scanCap, html.length)
+  const normBase = baseOrigin.trim().toLowerCase().replace(/\/+$/, ''), scan = html.slice(0, scanCap)
   const appChunks: string[] = [], otherChunks: string[] = [], seen = new Set<string>()
   CHUNK_URL_RE.lastIndex = 0
   for (let m = CHUNK_URL_RE.exec(scan); m; m = CHUNK_URL_RE.exec(scan)) {
@@ -166,8 +181,9 @@ export function extractNextChunkUrlsFromHtml(html: string, baseOrigin: string): 
     if (VENDOR_CHUNK_RE.test(cleanPath) && !cleanPath.includes('/chunks/app/')) continue
     seen.add(cleanPath); (cleanPath.includes('/chunks/app/') ? appChunks : otherChunks).push(cleanPath)
   }
-  const ordered = [...appChunks, ...otherChunks]
-  return ordered.slice(0, resolveNextChunkFetchBudget(ordered.length))
+  const ordered = [...appChunks, ...otherChunks], budget = resolveNextChunkFetchBudget(ordered.length)
+  if (ordered.length > budget) onTruncate?.('next_chunk_fetch_budget', budget, ordered.length)
+  return ordered.slice(0, budget)
 }
 
 /**
@@ -186,7 +202,7 @@ export function inferPagePathFromChunkUrl(chunkPath: string): string | null {
 /** Resolve the POST page route for a Server Action using action metadata, repo shape, or non-API POST page routes. */
 export function resolveNextActionPagePath(
   action: Pick<RuntimeServerAction, 'pagePath' | 'pageRoute'>, shape: ServerActionParamShape | undefined, routes: readonly GridRoute[],
-  ids: readonly PersonaObjectEntry[] = [],
+  ids: readonly PersonaObjectEntry[],
 ): string {
   const raw = (action.pagePath ?? action.pageRoute ?? '').trim()
   // `:param` / `[param]` page templates are materialized from persona-ledger ids; an unbound template is never POSTed.

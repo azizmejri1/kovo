@@ -115,6 +115,7 @@ const FACADE_RUNTIME_EXPORTS = [
   'resolveExternalIpRpsCap',
   'resolveLlmTurnTimeoutBudgets',
   'resolveMatrixSweepUnboundFallbackCap',
+  'resolveNextChunkFetchBudget',
   'resolvePolicyModelScanBudget',
   'resolvePrepassRequestCeiling',
   'resolveRepoBashPoolSize',

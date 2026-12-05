@@ -26,9 +26,6 @@ import { PHASE0_INNER_CONCURRENCY, isHtmlLikeResponse } from '../origin-runtime.
 import { isUsefulParamForLocation, isUsefulParamName } from '../param-discovery.ts'
 import { harvestRouteMapDocument, parseRouteMapDoc } from '../route-map.ts'
 
-/** Sign-in wall landing paths (a page seed that bounced here is unauthenticated, not the requested page). */
-const AUTH_WALL_PATH_RE = /(?:^|\/)(?:login|signin|sign-in|log-in|auth|sso)(?:\/|$)/i
-
 export function phase0OriginParamRecorders(run: Phase0RunCtx, oc: Phase0OriginCtx): void {
   const { capRecordedParams } = run.host
   const { noteTruncation, storage, runId, dynamicParams } = run
@@ -182,10 +179,16 @@ export function phase0OriginRootSurface(run: Phase0RunCtx, oc: Phase0OriginCtx):
           ...(ex.finalPathAndQuery ? [ex.finalPathAndQuery] : []),
         ]
         const finalPage = (ex.finalPathAndQuery ?? p).split(/[?#]/, 1)[0] || p
-        // A page that bounced to a sign-in wall carries the sign-in page's chunks, not this route's actions.
-        if (finalPage !== p && AUTH_WALL_PATH_RE.test(finalPage)) return landed
+        const surface = await safeExtractHtmlInWorker(ex.body, origin, signal)
+        // A page seed redirected onto a credential form (structural: an HTML `type=password` input) landed on a
+        // sign-in wall; its chunks belong to that wall, not this route's actions.
+        if (
+          finalPage !== p &&
+          surface.inputs.some(i => i.type?.trim().toLowerCase() === 'password')
+        )
+          return landed
         recordEndpoint('GET', finalPage, 'surface_probe')
-        for (const sc of (await safeExtractHtmlInWorker(ex.body, origin, signal)).scripts) {
+        for (const sc of surface.scripts) {
           queueJsChunk(sc, finalPage)
           jsPageByScript.set(sc, finalPage)
         }

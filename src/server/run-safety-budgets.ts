@@ -573,7 +573,13 @@ export const DISCOVERY_PARSE_CEILINGS = {
   nextChunkTemplateWindowChars: 262_144,
   /** Leading body chars sniffed for a GraphQL error/data envelope on a transport probe (detection window only). */
   graphqlEnvelopeSniffChars: 4_096,
+  /** Leading Next.js HTML chars scanned for `/_next/static/chunks/*.js` script URLs (`next_html_chunk_scan` truncation). */
+  nextHtmlChunkScanChars: 512_000,
 } as const
+/** Next.js chunk fetch budget: the full chunk map, floored at the default, finite DoS ceiling (`next_chunk_fetch_budget`). */
+const NEXT_CHUNK_FETCH_BUDGET = { default: 64, hardMax: 512, envKey: 'KOVO_NEXT_CHUNK_FETCH_MAX' } as const
+export const resolveNextChunkFetchBudget = (chunkMapSize = 0, explicit?: number): number => resolveBoundedBudgetCap(
+  explicit, NEXT_CHUNK_FETCH_BUDGET.envKey, Math.max(NEXT_CHUNK_FETCH_BUDGET.default, chunkMapSize), NEXT_CHUNK_FETCH_BUDGET.hardMax)
 
 export const BRANCH_ECONOMY_DEFAULTS = {
   /** Finite branch turn curve: `baseTurns + turnsPerWorkloadUnit * workload`, clamped to the hard ceiling. */
