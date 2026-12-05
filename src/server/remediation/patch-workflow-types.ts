@@ -553,8 +553,8 @@ export interface HttpPreconditionDriftInput {
 
 /**
  * Capabilities owned by the `patch-workflow.ts` facade that the split stages call: the confirmation-kernel
- * primitives (the facade remains the only remediation module with value edges into the kernel layer) and the
- * facade-owned transcript classifiers. The facade binds the port once at module load; the stages are only
+ * primitives (bound from the verify-layer `patchRetestKernel` handoff; remediation never value-imports the
+ * kernel) and the facade-owned transcript classifiers. The facade binds the port once at module load; the stages are only
  * reachable through the facade, so an unbound port is a wiring bug and fails closed.
  */
 export interface PatchWorkflowHostPort {
