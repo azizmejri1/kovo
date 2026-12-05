@@ -11,7 +11,7 @@ import { CapabilityLedger, type CapabilityLedgerOptions } from './capability-led
 import { SqliteNonceLedgerPersistence } from './storage/repos/nonces.ts'
 import { FindingCodec } from './core/dedup/finding-codec.ts'
 import { cancelOobDrainForRun } from './core/ports/oob-drain.ts'
-import { listProjectPersonas } from './boundary/custody/vault.ts'
+import { listStoredProjectPersonas } from './storage/store-facade-personas.ts'
 import { recordStoreStartupReclaimedContainers } from './core/ports/lifecycle.ts'
 import * as tables from './storage/schema.ts'
 import { FindingsRepository } from './storage/repos/findings.ts'
@@ -385,7 +385,7 @@ export class Store {
         db: this.db, client: this.client, rawClient, workspace: this.workspace, directory: this.directory,
         emitter: this.emitter, ftsMode: this.ftsMode, ftsMaxBodyBytes: this.ftsMaxBodyBytes,
         maxFullFtsDbBytes: this.maxFullFtsDbBytes, ftsAvailable: this.ftsAvailable, ftsTableExists: this.ftsTableExists,
-        listProjectPersonas: projectId => listProjectPersonas(this, projectId),
+        listProjectPersonas: projectId => listStoredProjectPersonas(this, projectId),
       })
       this.projectsRepo = new ProjectsRepository(this.session)
       this.findingsRepo = new FindingsRepository(this.session)

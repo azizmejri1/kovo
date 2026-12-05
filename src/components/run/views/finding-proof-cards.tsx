@@ -25,12 +25,39 @@ import { fmtN } from '../format.ts'
 import { CopyMorphIcon, useCopyFlash } from '../glyphs.tsx'
 import { Icon } from '../icons.tsx'
 import type { Exchange } from '../model.ts'
+import { useToast } from '../toast.tsx'
 import { cn, httpCodeClass, runBtn, RW } from '../tw.ts'
 import { redactedCurlFor } from './queue-read.tsx'
 import { arrow, endpointLabel, fmtTtl, fmtUtc, humanActor, statusText, uploadSchemeLabel } from './finding-proof-model.ts'
 import type { RateLimitProof, ReproTarget, UploadPolicyProof } from './finding-proof-model.ts'
 
 export * from './finding-proof-model.ts'
+
+// ---------------------------------------------------------------- honest clipboard + receipt-target cURL
+
+/** Error toast copy shared by every proof copy control (never a silent no-op, never a false "Copied!"). */
+export const CLIPBOARD_ERROR = 'Could not copy to clipboard'
+export const CLIPBOARD_ERROR_SUB = 'Clipboard access is unavailable here (it needs HTTPS or localhost and permission).'
+
+/** Clipboard write that fails loudly: a missing Clipboard API (plain-HTTP, non-localhost origins) throws instead of no-op'ing. */
+export async function writeClipboard(text: string): Promise<void> {
+  const clip = typeof navigator === 'undefined' ? undefined : navigator.clipboard
+  if (!clip || typeof clip.writeText !== 'function') throw new Error('Clipboard API unavailable')
+  await clip.writeText(text)
+}
+
+/** Label for a cURL built from the proof receipt's target instead of a recorded, cited exchange. */
+export const RECEIPT_TARGET_NOTE = 'receipt target, not replayed'
+
+/**
+ * cURL built from `receipt.target` when the finding cites no recorded exchange, prefixed with a shell comment so
+ * the provenance survives a paste. `null` when the receipt names no method + origin (never a guessed `GET /`).
+ */
+export function receiptTargetCurl(target: ReproTarget | null | undefined): string | null {
+  if (!target?.origin || !target.method) return null
+  const cmd = formatExchangeAsCurl({ method: target.method, origin: target.origin, pathAndQuery: target.path ?? '/' })
+  return `# Kovo ${RECEIPT_TARGET_NOTE}: built from the proof receipt, not a recorded request\n${cmd}`
+}
 
 // ---------------------------------------------------------------- shared card chrome
 
@@ -169,27 +196,32 @@ export function AccessSequenceCard({ steps, confirmed, claimedImpact, children }
 
 // ---------------------------------------------------------------- Reproduce (cURL)
 
-/** Collapsible inline "Reproduce (cURL)" block: redacted command from the primary proof exchange, 1-click copy. */
+/**
+ * Collapsible inline "Reproduce (cURL)" block: redacted command from the primary cited proof exchange, or the
+ * receipt target (labeled "receipt target, not replayed") when nothing was cited; 1-click copy.
+ */
 export function ReproduceBlock({ exchangeId, fallback }: { exchangeId?: string; fallback?: ReproTarget | null }) {
   const { detail } = useRun()
   const model = useRunModel()
+  const toast = useToast()
   const [open, setOpen] = useState(false)
   const [cmd, setCmd] = useState<string | null>(null)
+  const [fromReceipt, setFromReceipt] = useState(!exchangeId)
   const [state, setState] = useState<'idle' | 'loading' | 'ready' | 'none'>('idle')
   const [copied, flash] = useCopyFlash()
   const summary: Exchange | undefined = exchangeId ? model.exchangeById.get(exchangeId) : undefined
-  const canFallback = Boolean(fallback?.origin && fallback.method)
-  if (!exchangeId && !canFallback) return null
+  const receiptCmd = receiptTargetCurl(fallback)
+  if (!exchangeId && !receiptCmd) return null
 
   const build = async (): Promise<string | null> => {
     if (exchangeId) {
       try {
         const out = await redactedCurlFor(detail.run.id, exchangeId, summary)
-        if (out) return out
-      } catch { /* fall back to the receipt target below */ }
+        if (out) { setFromReceipt(false); return out }
+      } catch { /* fall back to the (labeled) receipt target below */ }
     }
-    if (fallback?.origin && fallback.method) return formatExchangeAsCurl({ method: fallback.method, origin: fallback.origin, pathAndQuery: fallback.path ?? '/' })
-    return null
+    setFromReceipt(true)
+    return receiptCmd
   }
   const ensure = async () => {
     if (state === 'ready' || state === 'loading') return cmd
@@ -202,8 +234,13 @@ export function ReproduceBlock({ exchangeId, fallback }: { exchangeId?: string; 
   const toggle = () => { setOpen(o => !o); if (!open) void ensure() }
   const copy = async () => {
     const out = cmd ?? await ensure()
-    if (!out) return
-    try { await navigator.clipboard?.writeText(out); flash() } catch { /* clipboard denied: the command stays visible */ }
+    if (!out) { toast.show('Request details were not recorded for this finding.', { tone: 'error' }); return }
+    try {
+      await writeClipboard(out)
+      flash()
+    } catch {
+      toast.show(CLIPBOARD_ERROR, { tone: 'error', sub: CLIPBOARD_ERROR_SUB })
+    }
   }
   const label = summary ? `${summary.method} ${summary.pathAndQuery.split('?')[0]}` : fallback?.method ? `${fallback.method} ${(fallback.path ?? '/').split('?')[0]}` : ''
   return <div data-slot="repro-block" className="mb-3 min-w-0 rounded-[8px] border border-line">
@@ -213,6 +250,7 @@ export function ReproduceBlock({ exchangeId, fallback }: { exchangeId?: string; 
         <Icon name="chev" className={cn('flex-none text-fg-subtle transition-transform duration-[var(--d2)] ease-kovo', !open && '-rotate-90')} />
         <span className="flex-none">Reproduce (cURL)</span>
         {label && <span className="min-w-0 truncate font-mono text-[11.5px] font-normal text-fg-subtle" title={label}>{label}</span>}
+        {fromReceipt && <span data-slot="repro-receipt-note" className="flex-none text-[11px] font-normal text-warn">{RECEIPT_TARGET_NOTE}</span>}
       </button>
       <button type="button" data-testid="repro-copy" className={cn(runBtn({ variant: 'ghost', size: 'sm' }), 'flex-none')} onClick={() => void copy()} title="Copy the redacted cURL command">
         <CopyMorphIcon copied={copied} />
@@ -223,7 +261,9 @@ export function ReproduceBlock({ exchangeId, fallback }: { exchangeId?: string; 
       {state === 'ready' && cmd
         ? <pre data-slot="repro-curl" className={cn(RW.pre, 'mb-1.5 max-h-[200px] text-[11.5px]')}>{cmd}</pre>
         : <p className="m-0! text-[12px]! text-fg-subtle!">{state === 'none' ? 'Request details were not recorded for this finding.' : 'Building the command…'}</p>}
-      <p className="m-0! text-[11.5px]! leading-[16px]! text-fg-subtle!">Credentials and session cookies are redacted — supply your own test account before running it.</p>
+      <p className="m-0! text-[11.5px]! leading-[16px]! text-fg-subtle!">
+        {fromReceipt ? 'Built from the proof receipt target — Kovo did not record this exact request. ' : ''}Credentials and session cookies are redacted — supply your own test account before running it.
+      </p>
     </div>}
   </div>
 }

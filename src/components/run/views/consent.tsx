@@ -787,7 +787,7 @@ function ScopeCard({
             onChange={e => setHostQuery(e.target.value)}
             placeholder={`Filter ${hosts.length} hosts…`}
             aria-label="Filter hosts"
-            className="h-[24px] w-full rounded-[5px] border-0 bg-panel pl-7 pr-2 font-sans text-[12px] text-fg shadow-hairline outline-none placeholder:text-fg-faint focus:shadow-[0_0_0_1px_var(--accent-line),0_0_0_3px_var(--accent-soft)]"
+            className="h-[24px] w-full rounded-[5px] border-0 bg-panel pl-7 pr-2 font-sans text-[12px] text-fg shadow-hairline outline-none placeholder:text-fg-subtle focus:shadow-[0_0_0_1px_var(--accent-line),0_0_0_3px_var(--accent-soft)]"
           />
         </div>
         <div className="flex flex-none items-center gap-1">{quickBtns}</div>
@@ -801,8 +801,8 @@ function ScopeCard({
             return <label
               key={h.id}
               className={cn(
-                'flex cursor-pointer items-center gap-[7px] overflow-hidden whitespace-nowrap rounded-[4px] px-2 py-[3px] hover:bg-hover',
-                on ? 'text-fg-muted' : 'text-fg-faint',
+                'flex min-w-0 cursor-pointer items-center gap-[7px] whitespace-nowrap rounded-[4px] px-2 py-[3px] hover:bg-hover',
+                on ? 'text-fg-muted' : 'text-fg-subtle',
               )}
               title={h.sameApexOutsideAnchor
                 ? `${h.origin} · ${h.source} · Same apex (different host) — unchecked by default`
@@ -982,6 +982,36 @@ export function ConsentView() {
   }
   useShortcuts([{ key: 'a', run: () => { if (!canApprove) return false; void approve() } }])
 
+  // Reset touches ONLY the host selection (mode / budget / rate / accounts are kept) and is undoable.
+  const resetHosts = () => {
+    const previousIds = draft.assetIds
+    const previousTouched = userTouchedHosts
+    setUserTouchedHosts(false)
+    setDraftState(d => ({ ...d, assetIds: defaults }))
+    const undo = () => {
+      setUserTouchedHosts(previousTouched)
+      setDraftState(d => ({ ...d, assetIds: previousIds }))
+      toast.dismiss()
+    }
+    toast.show(
+      <span className="flex items-center justify-between gap-3" data-testid="consent-reset-toast">
+        <span className="min-w-0">Hosts reset to defaults ({plural(defaults.length, 'host')})</span>
+        <button
+          type="button"
+          data-testid="consent-reset-undo"
+          className={cn(
+            'h-auto flex-none whitespace-normal rounded-[4px] border-0 bg-transparent px-1.5 py-0.5 font-sans text-[12.5px] font-semibold',
+            'text-current underline underline-offset-2 shadow-none hover:bg-transparent hover:opacity-80',
+          )}
+          onClick={undo}
+        >
+          Undo
+        </button>
+      </span>,
+      { icon: 'undo', ms: 6000 },
+    )
+  }
+
   const eyebrow = awaitingApprovalTitle(r.phase)
   const customGoal = isCustomRunGoal(r.goal) ? r.goal.trim() : null
   const stickySummary = consentStickySummary({
@@ -1022,7 +1052,11 @@ export function ConsentView() {
       </header>
       {customGoal && nw < 6 && <div className="mb-3.5 flex items-start gap-2.5 rounded-lg bg-warn-soft px-3 py-2 text-[12px] leading-[18px] text-fg-muted shadow-[inset_0_0_0_1px_var(--warn-line)]">
         <Icon name="alert" className="mt-[2px] flex-none text-warn" />
-        <div>This goal is {words(nw)} word{nw === 1 ? '' : 's'} long. The coordinator will plan broadly across all {plural(count, 'host')}. Sharpen it in the coordinator chat to focus the {fmtUsd(draft.budgetUsd)} budget.</div>
+        <div>{[
+          `This goal is ${words(nw)} word${nw === 1 ? '' : 's'} long.`,
+          `The coordinator will plan broadly across all ${plural(count, 'host')} with the ${fmtUsd(draft.budgetUsd)} budget.`,
+          'You can sharpen it in the coordinator chat once the run starts.',
+        ].join(' ')}</div>
       </div>}
       {!hasModel && <ModelRequiredCallout className="mb-3.5" />}
       <PhaseTrack phase={r.phase} variant="stepper" className="mb-4" />
@@ -1043,8 +1077,8 @@ export function ConsentView() {
       <div className="mx-auto flex w-full max-w-[780px] items-center justify-between gap-3 px-6 py-2.5">
         <div className="min-w-0 flex-1 truncate text-[12px]" data-testid="consent-bar-summary">
           {footerNote
-            ? <span className="inline-flex items-center gap-1.5 font-medium text-warn">
-                <Icon name="alert" size={13} className="flex-none" />
+            ? <span className="inline-flex max-w-full items-center gap-1.5 font-medium text-warn-text">
+                <Icon name="alert" size={13} className="flex-none text-warn" />
                 <span className="truncate" title={footerNote} data-testid="consent-footer-note">{footerNote}</span>
               </span>
             : <span className="num text-fg-muted">{stickySummary}</span>}
@@ -1061,7 +1095,12 @@ export function ConsentView() {
           >
             Cancel
           </Link>
-          {!discovery && <button type="button" className={runBtn({ variant: 'ghost' })} onClick={() => { if (editing) { setUserTouchedHosts(false); setDraftState(initialDraft(r, defaults, rpsMax)) } else { setEditing(true) } }}>{editing ? 'Reset' : 'Edit scope'}</button>}
+          {!discovery && <button
+            type="button"
+            className={runBtn({ variant: 'ghost' })}
+            data-testid="consent-reset-hosts"
+            onClick={() => { if (editing) resetHosts(); else setEditing(true) }}
+          >{editing ? 'Reset hosts' : 'Edit scope'}</button>}
           {!hasModel && <button
             type="button"
             className={runBtn({ variant: 'primary' })}

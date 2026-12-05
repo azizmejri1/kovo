@@ -94,7 +94,7 @@
       "wave": "W1",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "72e2e30a7327f054cdfc70e247c481f1840d39b57f85ec40b92e1a1fc9fc150b"
+      "astFingerprint": "b60ec149f820d73a00292cd6c54e012b2528c43df8ceae732bef2248a0cb20bc"
     },
     {
       "from": "src/server/route-template.ts",
@@ -399,7 +399,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "c58ad8c58e2b8bd6b606c590d31858ef2959002489f7c414a7e26d1b8ebda00f"
+      "astFingerprint": "abae9d21a6b4554cf90ebec70284256b5daff64747206df89e6df71a0e0120ce"
     },
     {
       "from": "src/server/exec-recon-multiorigin.ts",
@@ -503,7 +503,7 @@
       "wave": "W4",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "af7a4bfcdff53df041d6e6403b37b0668278883179cd629812e3c89b8facbbe6"
+      "astFingerprint": "2ec67886e3c3cdd49897f1082528d70f38b0ca159bb478f13420cc48f3759258"
     },
     {
       "from": "src/server/verify-rpc.ts",
@@ -519,7 +519,7 @@
       "wave": "W4",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "bc688aa1b9d8b77f2a32caf17d16e4c99399ce4c192084125f8618f8f602abf6"
+      "astFingerprint": "8844d731405e86cbd3d9999e7fb9dece24c3d7482083e76f1274e62f68ce473e"
     },
     {
       "from": "src/server/verify-runner.ts",

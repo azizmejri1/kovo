@@ -8,15 +8,12 @@
  * `runs-lifecycle.ts` -> `runs-state.ts` -> `runs-events.ts` -> `runs-steps-audit.ts` -> `runs-exchanges.ts` ->
  * `runs-surface.ts` -> `runs-approval-policy.ts` -> `runs-artifacts.ts` -> `runs-scope.ts` -> this module. This module keeps the approval-lease projection
  * (`approvedEndpointPatterns` is derived only here), `runDetail`, `writeReport`, `decideApproval`,
- * `command`, the claim-owner `claimAssignment`, and every upward (non-storage) import.
+ * `command`, and the `claimAssignment` seam over `runs-claim.ts`; it imports nothing above `storage`.
  *
  * Strictly acyclic: depends only on `store-session.ts` plus type-only collaborator references to
  * `ProjectsRepository` and `FindingsRepository` (never imports `store.ts`).
  */
 import { randomUUID } from 'node:crypto'
-import {
-  claimAssignment as claimAssignmentHandle, type ClaimAssignmentInput, type ClaimHandle,
-} from '../../assignment-claim.ts'
 import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm'
 import type { z } from 'zod'
 import {
@@ -39,10 +36,13 @@ import {
 } from '../../approval-pattern.ts'
 import type {
   ApprovalDecidedBy, ApprovalDecisionKind, ApprovalFailSafeReason, ApprovalRiskLevel,
-} from '../../boundary/transport/approval-judge.ts'
+} from '../../core/ports/storage-upward.ts'
 import { redact, type NamedSecret } from '../../redact.ts'
-import { restrictAccessVerification } from '../../report-evidence.ts'
 import * as tables from '../schema.ts'
+import { restrictAccessVerification } from './runs-access-verification.ts'
+import {
+  claimAssignment as claimAssignmentHandle, type ClaimAssignmentInput, type ClaimHandle,
+} from './runs-claim.ts'
 import { isProvenanceOriginAllowed, normalizeScopeOrigin, provenanceOriginsFor } from '../../core/scope/policy.ts'
 import {
   assessmentAssignments, evidenceTitle, inconclusiveReasons, normalizeTenantId, reportAccessOperation,

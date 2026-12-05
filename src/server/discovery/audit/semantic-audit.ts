@@ -6,10 +6,14 @@ import {
   type Finding,
   type SpecialistProfile,
 } from '../../../domain.ts'
-import { type CodeAuditSuspectData, type HostTier, classifyHostTier } from '../../runtime/agent/agent-session.ts'
-import { isProfileHealthy, resolveProfilePoolForRole, type ResolvedModelProfile } from '../../runtime/llm/model-settings.ts'
-import { providerOptionsFor } from '../../provider-runtime-policy.ts'
-import { providerPool, type TelemetryCallback, type UsageCallback } from '../../runtime/llm/provider.ts'
+import type { LlmJudgeStreamOptions, UsageCallback } from '../../core/ports/llm-judge.ts'
+import type {
+  SemanticAuditCallGraphResult,
+  SemanticAuditLlmPort,
+  SemanticAuditSastFinding,
+  SemanticAuditWorkerBackend,
+  SemanticAuditWorkerSession,
+} from '../../core/ports/semantic-audit-runtime.ts'
 import { type NamedSecret, redact } from '../../redact.ts'
 import {
   diffMiddlewarePolicies,
@@ -27,14 +31,10 @@ import {
   type StaticWorkspaceSnapshot,
 } from '../../static-workspace-snapshot.ts'
 import type { Assignment, Run, Store } from '../../store.ts'
-import type {
-  CallGraphResult,
-  SastFinding,
-  WorkerBackend,
-  WorkerSession,
-} from '../../runtime/sandbox/worker-backend.ts'
 import {
   type AuditSinkKind,
+  type CodeAuditSuspectData,
+  type HostTier,
   type CallGraphEdge,
   type CallGraphIndex,
   type CallGraphNode,
@@ -258,7 +258,7 @@ export interface VariantSweepResult {
   repo: string
   queriesExecuted: number
   rejectedQueries: Array<{ id: string; reason: string }>
-  rawMatches: SastFinding[]
+  rawMatches: SemanticAuditSastFinding[]
   newSuspects: SemanticAuditSuspect[]
   warnings?: SemanticAuditWarning[]
   durationMs: number
@@ -269,10 +269,12 @@ export interface SemanticAuditContext {
   approvedOrigins: readonly string[]
   reposDir: string
   mountedRepos: readonly string[]
-  backend: WorkerBackend
-  session?: WorkerSession
-  modelProfiles?: readonly ResolvedModelProfile[]
+  backend: SemanticAuditWorkerBackend
+  session?: SemanticAuditWorkerSession
+  /** Reasoning-role LLM adapter bound to the caller's routed profiles (omit for the deterministic-only audit). */
+  reasoningLlm?: SemanticAuditLlmPort
   llmCall?: SemanticAuditLlmCall
+  /** Host value tiers keyed by origin; unlisted origins score as `standard` (no crown-jewel boost, no static penalty). */
   hostTiers?: Record<string, HostTier>
   secrets?: readonly NamedSecret[]
   storage?: Store
@@ -398,40 +400,20 @@ export function validateRawRuleYaml(yamlText: string, engine: 'opengrep' | 'ast-
 // Stage 1: IRIS-Style ProjectSecuritySpec + Dynamic Rule Generation
 // ============================================================================
 
+/** Wrap the injected reasoning port as a redacting single-shot text call (prompts never leave unredacted). */
 export function createReasoningLlmCall(
-  profiles: readonly ResolvedModelProfile[],
-  options: {
-    runId?: string
-    signal?: AbortSignal
-    secrets?: readonly NamedSecret[]
-    onUsage?: UsageCallback
-    onTelemetry?: TelemetryCallback
-  } = {},
-): SemanticAuditLlmCall | undefined {
-  const routed = resolveProfilePoolForRole('reasoning', profiles)
-  if (routed.length === 0) return undefined
+  port: SemanticAuditLlmPort,
+  options: Omit<LlmJudgeStreamOptions, 'fetch'> = {},
+): SemanticAuditLlmCall {
   return async ({ systemPrompt, userPrompt }) => {
-    const now = Date.now()
-    const primary = routed.find(p => isProfileHealthy(p, now)) ?? routed[0]
-    const effectiveThinking = primary?.thinkingLevel === 'off' ? 'off' : 'high'
-    const { models, model } = providerPool(
-      routed,
-      'semantic-audit',
-      providerOptionsFor(options.runId, 'reasoning', 'semantic-audit', {
-        profile: primary,
-        signal: options.signal,
-        secrets: options.secrets,
-        onUsage: options.onUsage,
-        onTelemetry: options.onTelemetry,
-        maxCalls: 4,
-        thinkingLevel: effectiveThinking,
-      }),
+    const stream = port.openReasoningStream(
+      {
+        systemPrompt: redact(systemPrompt, options.secrets),
+        messages: [{ role: 'user', content: redact(userPrompt, options.secrets), timestamp: Date.now() }],
+        tools: [],
+      },
+      options,
     )
-    const stream = models.stream(model, {
-      systemPrompt: redact(systemPrompt, options.secrets),
-      messages: [{ role: 'user', content: redact(userPrompt, options.secrets), timestamp: Date.now() }],
-      tools: [],
-    })
     let out = ''
     for await (const ev of stream) {
       if (ev.type === 'text_delta' && typeof ev.delta === 'string') out += ev.delta
@@ -445,6 +427,12 @@ export function createReasoningLlmCall(
     }
     return out.trim()
   }
+}
+
+function reasoningCallFor(ctx: SemanticAuditContext): SemanticAuditLlmCall | undefined {
+  if (ctx.llmCall) return ctx.llmCall
+  if (!ctx.reasoningLlm) return undefined
+  return createReasoningLlmCall(ctx.reasoningLlm, { runId: ctx.run.id, signal: ctx.signal, secrets: ctx.secrets, onUsage: ctx.onUsage })
 }
 
 function fileSecurityRelevance(relPath: string): number {
@@ -485,7 +473,7 @@ function collectRepoContextFromSnapshot(snapshot: StaticWorkspaceSnapshot, clean
 }
 
 export async function collectRepoContextForSpec(
-  session: WorkerSession,
+  session: SemanticAuditWorkerSession,
   repo: string,
   signal: AbortSignal,
   staticSnapshot?: StaticWorkspaceSnapshot,
@@ -659,7 +647,7 @@ export function inferProjectSecuritySpecDeterministic(
 export async function extractProjectSecuritySpecAndRules(
   ctx: SemanticAuditContext,
   repo: string,
-  session: WorkerSession,
+  session: SemanticAuditWorkerSession,
   options: { enableLlm?: boolean; staticSnapshot?: StaticWorkspaceSnapshot } = {},
 ): Promise<{
   spec: ProjectSecuritySpec
@@ -673,11 +661,7 @@ export async function extractProjectSecuritySpecAndRules(
   let spec = deterministic.spec
   const rawRuleCandidates: unknown[] = [...deterministic.candidateRules]
 
-  const llmCall = options.enableLlm !== false
-    ? (ctx.llmCall ?? (ctx.modelProfiles?.length
-      ? createReasoningLlmCall(ctx.modelProfiles, { runId: ctx.run.id, signal: ctx.signal, secrets: ctx.secrets, onUsage: ctx.onUsage })
-      : undefined))
-    : undefined
+  const llmCall = options.enableLlm !== false ? reasoningCallFor(ctx) : undefined
 
   if (llmCall && context.snippets.length > 0) {
     try {
@@ -746,13 +730,13 @@ export async function extractProjectSecuritySpecAndRules(
 }
 
 export async function runValidatedDynamicRulesInWorker(
-  session: WorkerSession,
+  session: SemanticAuditWorkerSession,
   repo: string,
   rules: readonly ValidatedDynamicRule[],
   signal: AbortSignal,
   secrets: readonly NamedSecret[] = [],
   warningsOut?: SemanticAuditWarning[],
-): Promise<SastFinding[]> {
+): Promise<SemanticAuditSastFinding[]> {
   if (rules.length === 0) return []
   const cleanRepo = normalizeRepoIdentifier(repo)
   const ogRules = rules.filter(r => r.spec.engine === 'opengrep')
@@ -826,12 +810,14 @@ process.stdout.write(JSON.stringify({ findings, errors }));
 `
   }
 
-  const runOne = async (engine: 'opengrep' | 'ast-grep', engineRules: ReadonlyArray<ValidatedDynamicRule>): Promise<SastFinding[]> => {
+  type SastHit = SemanticAuditSastFinding
+  const runOne = async (engine: 'opengrep' | 'ast-grep', engineRules: ReadonlyArray<ValidatedDynamicRule>): Promise<SastHit[]> => {
     if (engineRules.length === 0) return []
     try {
       // Reuse the warm session; each engine runs independently (never short-circuited by grep).
       const res = await session.runScript({ runtime: 'node', code: buildScript(engine, engineRules), timeoutMs: 60_000 }, signal)
-      const parsed = JSON.parse(res.stdout || '[]') as SastFinding[] | { findings?: SastFinding[]; errors?: Array<{ ruleId?: string; message?: string }> }
+      const parsed = JSON.parse(res.stdout || '[]') as
+        SastHit[] | { findings?: SastHit[]; errors?: Array<{ ruleId?: string; message?: string }> }
       const raw = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.findings) ? parsed.findings : [])
       if (!Array.isArray(parsed) && Array.isArray(parsed?.errors) && warningsOut) {
         for (const e of parsed.errors) {
@@ -997,7 +983,7 @@ function callerPassesOnlyConstants(caller: CallGraphNode, calleeSymbol: string, 
 }
 
 export async function buildRepoCallGraph(
-  session: WorkerSession | undefined,
+  session: SemanticAuditWorkerSession | undefined,
   repo: string,
   spec: ProjectSecuritySpec,
   signal: AbortSignal,
@@ -1022,7 +1008,7 @@ export async function buildRepoCallGraph(
   const warnings: SemanticAuditWarning[] = []
   if (session && typeof session.callGraph === 'function') {
     try {
-      const res: CallGraphResult = await session.callGraph(req, signal)
+      const res: SemanticAuditCallGraphResult = await session.callGraph(req, signal)
       workerGraph = { repo: cleanRepo, filesScanned: res.filesScanned, nodes: res.nodes as CallGraphNode[], edges: res.edges, analyzerSource: 'worker_analyzer' }
     } catch (err) {
       pushAuditWarning(warnings, {
@@ -1331,7 +1317,7 @@ export function resolveSuspectEntrypoint(
   }
 }
 
-function inferSinkKindFromFinding(f: SastFinding): AuditSinkKind {
+function inferSinkKindFromFinding(f: SemanticAuditSastFinding): AuditSinkKind {
   const hay = `${f.ruleId} ${f.message} ${f.cwe ?? ''}`.toLowerCase()
   if (hay.includes('sql') || hay.includes('cwe-89') || hay.includes('query')) return 'db_query'
   if (hay.includes('ssrf') || hay.includes('cwe-918') || hay.includes('fetch')) return 'outbound_fetch'
@@ -1357,7 +1343,7 @@ function computePriorityScore(params: {
   if (params.isUnguarded) score += 28
   if (params.hasPartialGuards) score += 15
   if (['db_query', 'server_action', 'webhook', 'outbound_fetch', 'auth_config'].includes(params.sinkKind)) score += 12
-  const tier = params.hostTiers?.[params.origin] ?? classifyHostTier(params.origin)
+  const tier = params.hostTiers?.[params.origin] ?? 'standard'
   if (tier === 'crown_jewel') score += 10
   else if (tier === 'low_value_static') score -= 20
   if (params.corroborated) score += 8
@@ -1395,7 +1381,7 @@ export function scoreAndBuildSuspects(params: {
   repo: string
   approvedOrigins: readonly string[]
   spec: ProjectSecuritySpec
-  dynamicFindings: readonly SastFinding[]
+  dynamicFindings: readonly SemanticAuditSastFinding[]
   backwardPaths: readonly SinkBackwardPath[]
   hostTiers?: Record<string, HostTier>
   callGraph?: CallGraphIndex
@@ -1516,7 +1502,7 @@ export function scoreAndBuildSuspects(params: {
 export async function mineGitSecurityHistory(
   ctx: SemanticAuditContext,
   repo: string,
-  session: WorkerSession,
+  session: SemanticAuditWorkerSession,
   _spec: ProjectSecuritySpec,
   options: { maxCommits?: number; diffBase?: string } = {},
 ): Promise<GitHistoryMiningResult> {
@@ -1745,9 +1731,7 @@ export async function generateVariantSweepQueries(
   }
 
   // Optional reasoning LLM query synthesis
-  const llmCall = ctx.llmCall ?? (ctx.modelProfiles?.length
-    ? createReasoningLlmCall(ctx.modelProfiles, { runId: ctx.run.id, signal: ctx.signal, secrets: ctx.secrets, onUsage: ctx.onUsage })
-    : undefined)
+  const llmCall = reasoningCallFor(ctx)
   if (llmCall) {
     try {
       const resp = await llmCall({
@@ -1877,13 +1861,13 @@ process.stdout.write(lines.slice(s, e).join('\\n').slice(0, 2000));
     }
     const reposToScan = targetRepos.length ? targetRepos : [cleanRepo]
 
-    const allMatches: SastFinding[] = []
+    const allMatches: SemanticAuditSastFinding[] = []
     for (const rName of reposToScan) {
       const hits = await runValidatedDynamicRulesInWorker(session, rName, queries.map(q => q.rule), ctx.signal, ctx.secrets, warnings)
       allMatches.push(...hits)
     }
 
-    const overlapsOriginal = (m: SastFinding) => locs.some(l =>
+    const overlapsOriginal = (m: SemanticAuditSastFinding) => locs.some(l =>
       m.file === l.file && m.line >= l.startLine - 1 && m.line <= l.endLine + 1,
     )
     const maxOut = Math.max(1, Math.min(params.maxMatches ?? MAX_VARIANT_MATCHES_PER_FINDING, MAX_VARIANT_MATCHES_PER_FINDING))

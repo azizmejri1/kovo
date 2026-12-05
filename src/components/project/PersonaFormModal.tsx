@@ -226,6 +226,20 @@ export function suggestNextAccountLabel(
   return 'User'
 }
 
+/** Text fields a form session opens with; edits away from them mark the wizard dirty. */
+type PersonaFormBaseline = {
+  roleLabel: string
+  origins: string
+  tenantRef: string
+  loginEmail: string
+  loginUrl: string
+  headerName: string
+}
+
+function blankFormBaseline(roleLabel: string, origins: readonly string[]): PersonaFormBaseline {
+  return { roleLabel, origins: origins.join('\n'), tenantRef: '', loginEmail: '', loginUrl: '', headerName: '' }
+}
+
 function getKeyModifiers(event: { altKey?: boolean; ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean }): number {
   let mask = 0
   if (event.altKey) mask |= 1
@@ -294,6 +308,11 @@ export function PersonaFormModal({
   const [curlPaste, setCurlPaste] = useState('')
   const [curlNote, setCurlNote] = useState('')
   const [advancedOpen, setAdvancedOpen] = useState(false)
+  // Any edit away from the opening values (or a pasted secret / captured session)
+  // makes a backdrop click non-dismissing.
+  const [formBaseline, setFormBaseline] = useState<PersonaFormBaseline>(
+    () => blankFormBaseline(suggestNextAccountLabel(existingPersonas), defaultProjectOrigins),
+  )
 
   // Browser Session live-capture (server-side escrow captureToken) & explicit storageState import state
   const [activeCapture, setActiveCapture] = useState<ActiveCaptureSession | null>(null)
@@ -482,6 +501,14 @@ export function PersonaFormModal({
       setIdpOriginsText(Array.isArray(cfg?.idpOrigins) ? cfg.idpOrigins.join('\n') : '')
       setHeaderName(editingPersona.headerName ?? '')
       setOrigins(editingPersona.originAllowlist.join('\n'))
+      setFormBaseline({
+        roleLabel: editingPersona.roleLabel,
+        origins: editingPersona.originAllowlist.join('\n'),
+        tenantRef: editingPersona.tenantRef ?? '',
+        loginEmail: editingPersona.loginConfig?.email ?? '',
+        loginUrl: editingPersona.loginConfig?.loginUrl ?? '',
+        headerName: editingPersona.headerName ?? '',
+      })
       setSelectedStartOrigin(
         (nextVerifyOrigin && editingPersona.originAllowlist.includes(nextVerifyOrigin))
           ? nextVerifyOrigin
@@ -493,7 +520,9 @@ export function PersonaFormModal({
       setAdvancedOpen(false)
       return
     }
-    setRoleLabel(suggestNextAccountLabel(existingPersonas))
+    const nextRoleLabel = suggestNextAccountLabel(existingPersonas)
+    setRoleLabel(nextRoleLabel)
+    setFormBaseline(blankFormBaseline(nextRoleLabel, defaultProjectOrigins))
     setTenantRef('')
     setPrivilege('')
     setHeaderName('')
@@ -619,7 +648,9 @@ export function PersonaFormModal({
 
   function resetForm() {
     void cancelActiveCaptureSession()
-    setRoleLabel(suggestNextAccountLabel(existingPersonas))
+    const nextRoleLabel = suggestNextAccountLabel(existingPersonas)
+    setRoleLabel(nextRoleLabel)
+    setFormBaseline(blankFormBaseline(nextRoleLabel, defaultProjectOrigins))
     setTenantRef('')
     setPrivilege('')
     setHeaderName('')
@@ -1232,11 +1263,16 @@ export function PersonaFormModal({
     keepsExistingSession: keepingSameAuthKind,
   })
   const isSecureRemoteUrl = currentRemoteUrl.startsWith('https://')
+  const currentFields: PersonaFormBaseline = { roleLabel, origins, tenantRef, loginEmail, loginUrl, headerName }
+  const isDirty = [secret, curlPaste, capturedToken, importJsonText, importedStorageStateJson].some(v => v.trim() !== '')
+    || (Object.keys(currentFields) as (keyof PersonaFormBaseline)[]).some(key => currentFields[key] !== formBaseline[key])
 
   return (
     <Dialog
       open={open}
       closeOnEscape={!personaAction.pending && !activeCapture}
+      // A stray backdrop click must never kill a live sign-in session or drop pasted credentials.
+      disablePointerDismissal={Boolean(activeCapture) || isDirty || personaAction.pending}
       onOpenChange={nextOpen => {
         if (!nextOpen && !personaAction.pending) {
           void cancelActiveCaptureSession()

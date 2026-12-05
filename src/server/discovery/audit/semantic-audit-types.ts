@@ -168,6 +168,23 @@ export interface SemanticAuditLlmCall {
   (prompt: { systemPrompt: string; userPrompt: string }): Promise<string>
 }
 
+/** Host value tier used to bias suspect priority (same union the runtime prompt builder classifies into). */
+export type HostTier = 'crown_jewel' | 'standard' | 'low_value_static'
+
+/** `code_audit_suspect` fact payload persisted for each suspect (read back by the runtime agent prompts). */
+export interface CodeAuditSuspectData {
+  subkind: 'code_audit_suspect'
+  repo: string
+  file: string
+  line: number
+  routeOrAction: string
+  authCheck: string
+  ownershipCheck: string
+  sinkKind: AuditSinkKind
+  hypothesis: string
+  recommendedTier: 1 | 2 | 3
+}
+
 export interface SemanticAuditPipelineOptions {
   suspectBudget?: number
   enableStage1Llm?: boolean

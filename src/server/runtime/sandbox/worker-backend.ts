@@ -17,7 +17,11 @@ import { PTC_CONTAINER_DIR, ptcExecRequestSchema, ptcExecResultSchema, type PtcE
 import { SANDBOX_RUNTIMES } from './runtimes/index.ts' // W1-C SandboxRuntime SPI registry (docker + process)
 import { WORKER_IPC_CONTAINER_DIR } from './worker-ipc.ts'
 import { VERIFY_ROOT_CONTAINER_DIR } from './run-container-pool.ts'
-import { VERIFY_RPC_CONTAINER_DIR, VERIFY_RPC_CONTEXT_ENV, VERIFY_RPC_CONTEXT_NAME, VERIFY_RPC_SOCKET_ENV, VERIFY_RPC_SOCKET_NAME, VERIFY_RPC_TOKEN_ENV, VERIFY_RPC_TOKEN_NAME, prepareVerifyScript } from '../../verify/rpc/verify-rpc.ts'
+import {
+  VERIFY_RPC_CONTAINER_DIR, VERIFY_RPC_CONTEXT_ENV, VERIFY_RPC_CONTEXT_NAME, VERIFY_RPC_SOCKET_ENV, VERIFY_RPC_SOCKET_NAME,
+  VERIFY_RPC_TOKEN_ENV, VERIFY_RPC_TOKEN_NAME,
+} from '../../core/ports/runtime-and-boundary.ts'
+import { prepareVerifyScript } from '../../verify/rpc/verify-rpc.ts'
 import * as sandboxDocker from './worker-backend-docker.ts'
 import { clamp, formatWorkerFailure, isContainerUid10001 } from './worker-backend-docker.ts'
 import * as sandboxHelpers from './worker-backend-helpers.ts'
