@@ -20,7 +20,11 @@ const ORIGIN = 'http://127.0.0.1:4498'
 
 test('LENS-C-02: oob_callback retest with a controlToken against a 2xx target is inconclusive, never fixed', async () => {
   const broker = new RequestBroker({
-    transport: async () => ({ status: 200, headers: { 'content-type': 'application/json' }, body: '{"queued":true}' }),
+    transport: async () => ({
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+      body: '{"queued":true}',
+    }),
   })
   const res = await retestPersistedRecipe({
     envelope: {
