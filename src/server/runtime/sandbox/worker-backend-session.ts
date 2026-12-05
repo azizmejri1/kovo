@@ -405,21 +405,12 @@ class WorkerSessionChannel {
       for (const line of lines) this.handleLine(line)
     })
     cli.once('close', code => {
-      this.closed = true
-      this.exited = true
-      this.resolveExit?.()
-      this.failAll(
-        new Error(
-          formatWorkerFailure(Buffer.concat(this.sessionStderr).toString('utf8'), code).replace(
-            /^The isolated worker failed/,
-            'Isolated worker session exited unexpectedly',
-          ),
-        ),
+      const stderr = Buffer.concat(this.sessionStderr).toString('utf8')
+      const message = formatWorkerFailure(stderr, code).replace(
+        /^The isolated worker failed/,
+        'Isolated worker session exited unexpectedly',
       )
-      if (input.verifyLease) {
-        void input.verifyLease.release().finally(() => input.releaseVerify?.())
-        return
-      }
+      if (this.onChildGone(new Error(message))) return
       input.activeContainers.delete(input.name)
       if (!this.preserveOnExit) {
         input.host.liveContainers.delete(input.name)
@@ -427,14 +418,7 @@ class WorkerSessionChannel {
       }
     })
     cli.once('error', error => {
-      this.closed = true
-      this.exited = true
-      this.resolveExit?.()
-      this.failAll(error)
-      if (input.verifyLease) {
-        void input.verifyLease.release().finally(() => input.releaseVerify?.())
-        return
-      }
+      if (this.onChildGone(error)) return
       this.preserveOnExit = false
       input.activeContainers.delete(input.name)
       input.host.liveContainers.delete(input.name)
@@ -442,6 +426,18 @@ class WorkerSessionChannel {
     })
     signal.addEventListener('abort', this.onAbort, { once: true })
     if (signal.aborted) void this.close()
+  }
+
+  /** Child exit/error: settle every waiter; a verify-lease session hands teardown to its lease (true). */
+  private onChildGone(err: Error): boolean {
+    this.closed = true
+    this.exited = true
+    this.resolveExit?.()
+    this.failAll(err)
+    const { verifyLease } = this.s
+    if (!verifyLease) return false
+    void verifyLease.release().finally(() => this.s.releaseVerify?.())
+    return true
   }
 
   private releaseAll(): void {
@@ -513,23 +509,29 @@ class WorkerSessionChannel {
     return this.closing
   }
 
+  /** Best-effort in-band shutdown + kill of the attached child; fails every still-pending waiter. */
+  private terminateChild(): void {
+    const { cli } = this.s
+    try {
+      if (cli.stdin && !cli.stdin.writableEnded && !cli.stdin.destroyed)
+        cli.stdin.end(JSON.stringify({ id: 'shutdown', op: 'shutdown' }) + '\n')
+    } catch {
+      /* ignore */
+    }
+    try {
+      cli.kill()
+    } catch {
+      /* ignore */
+    }
+    this.failAll(new Error('Isolated worker session closed.'))
+    cli.stdout?.removeAllListeners('data')
+  }
+
   private async closeOnce(): Promise<void> {
     this.closed = true
     const { cli, name, verifyLease, activePool, activeSlot } = this.s
     if (verifyLease) {
-      try {
-        if (cli.stdin && !cli.stdin.writableEnded && !cli.stdin.destroyed)
-          cli.stdin.end(JSON.stringify({ id: 'shutdown', op: 'shutdown' }) + '\n')
-      } catch {
-        /* ignore */
-      }
-      try {
-        cli.kill()
-      } catch {
-        /* ignore */
-      }
-      this.failAll(new Error('Isolated worker session closed.'))
-      cli.stdout?.removeAllListeners('data')
+      this.terminateChild()
       await verifyLease.release().finally(() => this.s.releaseVerify?.())
       return
     }
@@ -568,20 +570,7 @@ class WorkerSessionChannel {
         recycled = true
       }
     }
-    try {
-      if (cli.stdin && !cli.stdin.writableEnded && !cli.stdin.destroyed) {
-        cli.stdin.end(JSON.stringify({ id: 'shutdown', op: 'shutdown' }) + '\n')
-      }
-    } catch {
-      /* ignore */
-    }
-    try {
-      cli.kill()
-    } catch {
-      /* ignore */
-    }
-    this.failAll(new Error('Isolated worker session closed.'))
-    cli.stdout?.removeAllListeners('data')
+    this.terminateChild()
     if (recycled && activePool) {
       const kept = await activePool.release(name)
       if (kept) {
@@ -617,6 +606,7 @@ class WorkerSessionChannel {
         const id = randomUUID()
         const timer = setTimeout(() => {
           this.pending.delete(id)
+          opSignal.removeEventListener('abort', abortHandler)
           void this.close()
           reject(new Error('Worker session operation timed out.'))
         }, timeoutMs)

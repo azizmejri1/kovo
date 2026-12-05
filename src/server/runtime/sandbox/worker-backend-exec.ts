@@ -717,17 +717,18 @@ export abstract class WorkerBackendCore {
     await this.host.ensureWorkerImageAvailable(this.image, this.docker, signal)
     await this.reclaimInactive()
     signal.throwIfAborted()
-    const releaseVerify = await this.verifySemaphore.acquire(signal)
+    const releaseVerify = await this.verifySemaphore.acquire(signal) // released in `finally` below
     const name = 'kovo-' + randomUUID()
-    const timeoutMs = (req.timeoutMs ?? 30_000) + 15_000
-    const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
-    const repoAcquisition = this.acquireReposForCall(options, `ast-${randomUUID()}`)
-    const effectiveOptions = repoAcquisition
-      ? { ...options, reposDir: repoAcquisition.mountDir }
-      : options
-    this.activeContainers.add(name)
-    this.host.trackLiveContainer(name)
+    let repoAcquisition: { mountDir: string; release: () => void } | null = null
     try {
+      this.activeContainers.add(name)
+      this.host.trackLiveContainer(name)
+      const timeoutMs = (req.timeoutMs ?? 30_000) + 15_000
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+      repoAcquisition = this.acquireReposForCall(options, `ast-${randomUUID()}`)
+      const effectiveOptions = repoAcquisition
+        ? { ...options, reposDir: repoAcquisition.mountDir }
+        : options
       await this.docker(
         this.containerCreateArgs(name, assignmentId, [], effectiveOptions),
         deadline,

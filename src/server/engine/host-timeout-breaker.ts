@@ -45,6 +45,13 @@ export interface HostTimeoutBreakerOptions {
 }
 
 export interface HostCheckResult { readonly quarantined: boolean; readonly reason?: string; readonly halfOpenProbe?: boolean }
+/** Admission with explicit half-open probe ownership: `probeToken` is non-null ONLY for the caller that claimed the slot. */
+export interface HostAdmission extends HostCheckResult { readonly probeToken: number | null }
+/**
+ * Probe ownership passed to verdict methods: the admission's token (`null` = this request owns no probe). Omitted only by
+ * trusted direct callers (quarantine inheritance, single-threaded tests), which act on the current probe.
+ */
+export type HostProbeOwner = number | null | undefined
 export interface HostTimeoutRecord { readonly newlyQuarantined: boolean; readonly count: number; readonly reason?: string }
 export interface HostBreakerOriginStats {
   readonly origin: string; readonly responses: number; readonly timeouts: number
@@ -54,7 +61,7 @@ export interface HostBreakerOriginStats {
 
 interface OriginState {
   responses: number; timeouts: number; consecutive: number; quarantineReason: string | null
-  throttled: number; recoveries: number; trips: number; quarantinedUntil: number; probing: boolean
+  throttled: number; recoveries: number; trips: number; quarantinedUntil: number; probeToken: number
 }
 
 /** Structured fail-fast error for a quarantined origin (named like the broker's circuit error for engine mapping). */
@@ -125,6 +132,7 @@ export class HostTimeoutBreaker {
   readonly quarantineCooldownMs: number
   private readonly now: () => number
   private readonly origins = new Map<string, OriginState>()
+  private nextProbeToken = 1
 
   constructor(opts: HostTimeoutBreakerOptions = {}, env: ConfigEnv = runtimeConfigEnv()) {
     const resolved = resolveHostTimeoutBreakerOptions(opts, env)
@@ -138,7 +146,10 @@ export class HostTimeoutBreaker {
     const key = normalizeBreakerOrigin(origin)
     let s = this.origins.get(key)
     if (!s) {
-      s = { responses: 0, timeouts: 0, consecutive: 0, quarantineReason: null, throttled: 0, recoveries: 0, trips: 0, quarantinedUntil: 0, probing: false }
+      s = {
+        responses: 0, timeouts: 0, consecutive: 0, quarantineReason: null,
+        throttled: 0, recoveries: 0, trips: 0, quarantinedUntil: 0, probeToken: 0,
+      }
       this.origins.set(key, s)
     }
     return s
@@ -148,14 +159,33 @@ export class HostTimeoutBreaker {
   check(origin: string): HostCheckResult {
     const s = this.origins.get(normalizeBreakerOrigin(origin))
     if (!s?.quarantineReason) return { quarantined: false }
-    return !s.probing && this.now() >= s.quarantinedUntil ? { quarantined: false, halfOpenProbe: true } : { quarantined: true, reason: s.quarantineReason }
+    return s.probeToken === 0 && this.now() >= s.quarantinedUntil
+      ? { quarantined: false, halfOpenProbe: true }
+      : { quarantined: true, reason: s.quarantineReason }
   }
 
   /** Admission: like `check`, but an expired cooldown claims the single half-open probe slot (concurrent callers fail fast). */
   admit(origin: string): HostCheckResult {
-    const res = this.check(origin)
-    if (res.halfOpenProbe) this.state(origin).probing = true
+    const { probeToken: _probeToken, ...res } = this.admitOwned(origin)
     return res
+  }
+
+  /** `admit` + the half-open probe token: only that token may later release the slot or escalate the cooldown. */
+  admitOwned(origin: string): HostAdmission {
+    const res = this.check(origin)
+    if (!res.halfOpenProbe) return { ...res, probeToken: null }
+    const probeToken = this.nextProbeToken++
+    this.state(origin).probeToken = probeToken
+    return { ...res, probeToken }
+  }
+
+  /** True when `owner` holds the active half-open probe (an omitted owner is a trusted direct caller). */
+  private ownsProbe(s: OriginState, owner: HostProbeOwner): boolean {
+    return s.probeToken !== 0 && (owner === undefined || owner === s.probeToken)
+  }
+
+  private releaseIfOwner(s: OriginState, owner: HostProbeOwner): void {
+    if (this.ownsProbe(s, owner)) s.probeToken = 0
   }
 
   /** Any HTTP response (any status) proves the origin is live: reset its counter and close any quarantine. */
@@ -164,25 +194,27 @@ export class HostTimeoutBreaker {
     s.responses += 1
     s.consecutive = 0
     if (s.quarantineReason) { s.quarantineReason = null; s.trips = 0; s.recoveries += 1 }
-    s.probing = false
+    // Proof of life closes the quarantine, so any outstanding probe claim is moot.
+    s.probeToken = 0
   }
 
   /** A rate-limit deferral is neither a hang nor proof of life: it only releases a half-open probe slot. */
-  recordThrottled(origin: string): void {
+  recordThrottled(origin: string, owner?: HostProbeOwner): void {
     const s = this.state(origin)
     s.throttled += 1
-    s.probing = false
+    this.releaseIfOwner(s, owner)
   }
 
   /** Non-timeout, non-response failure (denied, aborted…): release a claimed half-open probe slot without a verdict. */
-  releaseProbe(origin: string): void { this.state(origin).probing = false }
+  releaseProbe(origin: string, owner?: HostProbeOwner): void { this.releaseIfOwner(this.state(origin), owner) }
 
-  recordTimeout(origin: string, detail?: string): HostTimeoutRecord {
+  /** A stale (non-owner) timeout during a half-open probe counts but never clears the claim or escalates the cooldown. */
+  recordTimeout(origin: string, detail?: string, owner?: HostProbeOwner): HostTimeoutRecord {
     const s = this.state(origin)
     s.timeouts += 1
     s.consecutive += 1
-    const halfOpenFailure = s.probing
-    s.probing = false
+    const halfOpenFailure = this.ownsProbe(s, owner)
+    if (halfOpenFailure) s.probeToken = 0
     if (s.quarantineReason && !halfOpenFailure) return { newlyQuarantined: false, count: s.consecutive, reason: s.quarantineReason }
     if (!halfOpenFailure && s.consecutive < this.maxConsecutiveTimeouts) return { newlyQuarantined: false, count: s.consecutive }
     s.trips += 1
@@ -213,14 +245,16 @@ export class HostTimeoutBreaker {
 export async function sendThroughHostBreaker<T>(breaker: HostTimeoutBreaker, origin: string, opts: {
   readonly aborted: () => boolean; readonly emitQuarantined: (message: string, detail: Record<string, string | number>) => void
 }, send: () => Promise<T>): Promise<T> {
-  const key = normalizeBreakerOrigin(origin), q = breaker.admit(key)
+  const key = normalizeBreakerOrigin(origin), q = breaker.admitOwned(key)
   if (q.quarantined) throw new HostQuarantinedError(key, q.reason ?? 'consecutive request timeouts')
+  const owner = q.probeToken
   let out: T
   try { out = await send() } catch (err) {
     const throttled = isThrottleError(err)
-    if (throttled) breaker.recordThrottled(key)
-    const rec = !throttled && !opts.aborted() && isTimeoutError(err) ? breaker.recordTimeout(key, err instanceof Error ? err.message : String(err)) : null
-    if (!rec && !throttled) breaker.releaseProbe(key)
+    if (throttled) breaker.recordThrottled(key, owner)
+    const detail = err instanceof Error ? err.message : String(err)
+    const rec = !throttled && !opts.aborted() && isTimeoutError(err) ? breaker.recordTimeout(key, detail, owner) : null
+    if (!rec && !throttled) breaker.releaseProbe(key, owner)
     if (rec?.newlyQuarantined) {
       opts.emitQuarantined(`Quarantined ${key} after ${rec.count} consecutive request timeouts; further probes fail fast.`,
         { origin: key, consecutiveTimeouts: rec.count, reason: rec.reason ?? 'consecutive request timeouts', requestTimeoutMs: breaker.requestTimeoutMs })

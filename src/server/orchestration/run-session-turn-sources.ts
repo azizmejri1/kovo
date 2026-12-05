@@ -260,17 +260,30 @@ async function driveMatrixSweep(session: RunSession): Promise<MatrixNoLlmRunSumm
       })
     }
     completedCleanly = !sweep.aborted && shouldStop() === null
-  } finally {
+  } catch (err) {
+    // A crashed sweep must never settle as `complete`: fail the worker (and the run unless an abort owns it), then rethrow.
+    const message = stripNamedSecrets(err instanceof Error ? err.message : String(err), secrets)
     session.close({
-      workerStatus: 'complete',
+      workerStatus: 'failed',
       turnsUsed: 0,
-      runStatus: 'complete',
-      partialReport: !completedCleanly,
+      runStatus: signal.aborted ? null : 'failed',
+      partialReport: true,
       threatModel: null,
       sweep: null,
-      workerOutcome: `V10 matrix sweep (--no-llm) completed: ${findingSink.confirmedPersisted} confirmed finding(s), ${metrics.probesSent} probe(s).`,
+      // kovo-cap: render:worker-outcome-error-excerpt
+      workerOutcome: `V10 matrix sweep (--no-llm) failed: ${message.slice(0, 180)}`,
     })
+    throw err
   }
+  session.close({
+    workerStatus: 'complete',
+    turnsUsed: 0,
+    runStatus: 'complete',
+    partialReport: !completedCleanly,
+    threatModel: null,
+    sweep: null,
+    workerOutcome: `V10 matrix sweep (--no-llm) completed: ${findingSink.confirmedPersisted} confirmed finding(s), ${metrics.probesSent} probe(s).`,
+  })
   return {
     sweep,
     confirm,

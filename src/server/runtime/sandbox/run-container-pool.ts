@@ -344,13 +344,14 @@ export class RunContainerPool {
     if (this.runSlots.size <= this.opts.maxRuns) return
     for (const candidate of [...this.runSlots.values()]) {
       if (this.runSlots.size <= this.opts.maxRuns) break
-      if (candidate.activeAttempts === 0) void this.retireSlot(candidate)
+      // An unsettled slot (docker create/start in flight) is never an idle victim.
+      if (candidate.activeAttempts === 0 && candidate.ready) void this.retireSlot(candidate)
     }
   }
 
   private createSlot(key: string, runKey: string, options?: RunVerifyResourceOptions): RunVerifySlot {
     while (this.runSlots.size >= this.opts.maxRuns) {
-      const idle = [...this.runSlots.values()].find(s => s.activeAttempts === 0)
+      const idle = [...this.runSlots.values()].find(s => s.activeAttempts === 0 && s.ready)
       if (!idle) break
       void this.retireSlot(idle)
     }
@@ -366,9 +367,18 @@ export class RunContainerPool {
     this.opts.trackContainer(containerName)
     // Only resource limits shape the shared container: a per-attempt `rpcMountDir` must never be baked in.
     const resources: RunVerifyResourceOptions = { memoryMb: options?.memoryMb, cpus: options?.cpus, pidsLimit: options?.pidsLimit, tmpfsMb: options?.tmpfsMb }
+    // A slot retired mid-init (evictRun/closeAll) may have run `rm --force` before the container existed: remove it again.
+    const failIfRetired = async (): Promise<void> => {
+      if (!slot.retired && !slot.destroyed) return
+      slot.mux?.kill()
+      const rmArgs = ['container', 'rm', '--force', containerName]
+      await this.opts.docker(rmArgs, AbortSignal.timeout(5_000)).catch(() => undefined)
+      throw new Error('Per-run verify slot was retired during container init.')
+    }
     slot.readyPromise = (async () => {
       await this.opts.docker(this.opts.buildVerifyCreateArgs({ name: containerName, runKey, verifyRootHostDir, ipcDir, options: resources }), AbortSignal.timeout(15_000))
       this.verifyContainersCreated += 1
+      await failIfRetired()
       // `container start --attach --interactive` runs `bridge.ts --session` on stdio; the bridge exiting
       // (crash/OOM/kill) retires the slot so the next attempt gets a fresh container or a cold fallback.
       slot.mux = new VerifyBridgeMux(this.opts.spawnAttached(containerName), {
@@ -376,6 +386,7 @@ export class RunContainerPool {
         onAbandon: () => { void this.retireSlot(slot) },
       })
       await slot.mux.ready(AbortSignal.timeout(15_000))
+      await failIfRetired()
       slot.ready = true
     })().catch(async err => { await this.retireSlot(slot, true); throw err })
     return slot

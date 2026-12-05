@@ -440,7 +440,10 @@ export async function phase0BuildResult(run: Phase0RunCtx): Promise<Phase0ReconR
         ...(params.reposDir ? { repoRoot: params.reposDir } : {}),
         ...(run.staticSnapshot ? { sourceFiles: run.staticSnapshot.sourceByPath } : {}),
       })
-  storage.updateRunPhase0Completed(runId, Date.now())
+  // An aborted Phase 0 never settled: leave `phase0CompletedAt` unset so a resume re-runs it.
+  if (!signal.aborted && run.stoppedReason !== 'aborted') {
+    storage.updateRunPhase0Completed(runId, Date.now())
+  }
   return {
     requestsUsed: run.requestsUsed,
     perOriginCap,
