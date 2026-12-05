@@ -408,7 +408,7 @@ only see the short *Room orchestration & multi-stream rules* pointer in `AGENTS.
 4. **Merge as streams finish.** Do not batch merges behind the slowest stream; integrate completed streams through `scripts/merge-stream.sh <branch>` — or, for several ready branches, one `merge-queue-daemon.mjs --once` merge train (pace rule 5) — and re-run the smoke floor.
 5. **Parallelize validation too.** Independent suites and benchmark legs (dev, held-out, agentic) run concurrently with isolated dirs. Use the smoke tier between tweaks; full matrices/gates only at batch boundaries.
 6. **Report the plan.** Before dispatching, state the parallel streams, their file leases, the merge order, and any serialization exception.
-7. **Feed the swarm from the backlog.** Keep `plans/STREAM-BACKLOG.md` current and maintain **≥3 active streams** whenever a `ready` task has a free lease. One stage per stream; split tasks touching >2 files or spanning >1 milestone. The pulse prints **UNDER-PARALLELIZED** when this is violated.
+7. **Feed the swarm from the backlog.** Keep `plans/STREAM-BACKLOG.md` current and dispatch **every** `ready` task with a free disjoint lease (Dynamic Pool Saturation, pace rule 1) — no static stream floor or cap. One stage per stream; split tasks touching >2 files or spanning >1 milestone. The pulse's **UNDER-PARALLELIZED** warning is a floor alarm, never a target.
 8. **Merge clean branches within one pulse via the merged-tree fast gate (<60s).** Any `clean + ahead` branch older than ~15 minutes is an **ACTION MERGE NOW**, not a later batch. Every branch — including docs/tests/bench-only branches — merges through `scripts/merge-stream.sh <branch>`, which checks latest `verify.yml` CI status on `main` (auto-setting `${KOVO_GATE_STATE_DIR:-$HOME/.config/kovo}/main-red.lock` if CI concluded `failure`), merges onto a temporary worktree, runs the fast `<60s` `scripts/worker-gate.sh` on the merged tree (typecheck + `check-v8-contamination.ts` + `check-contract-change.ts` + `check-unwired.ts` + hermetic fast suites; never slow Playwright/Docker/dogfood suites), stamps `refs/notes/merge-gate` (`merge-gate: PASS <digest> <tree-sha>`) onto `MERGED_SHA`, fast-forwards `main` only on PASS, and refuses merges while `main-red.lock` exists (clear via `--clear-red-lock` only after verifying green). Install the local main-ref guard via `scripts/install-main-guard.sh` (`.githooks/reference-transaction` refuses direct `refs/heads/main` updates without a valid `refs/notes/merge-gate` note; emergency `KOVO_MAIN_GUARD_OVERRIDE=1` appends an audit entry to `main-guard-overrides.log`).
 9. **Interrupt dirty streams at 30 minutes.** A dirty tree with no commit for 30 minutes is an **ACTION CHECKPOINT/SPLIT**; park or split it rather than waiting.
 
@@ -418,8 +418,14 @@ Read-only audits, compatibility analysis, docs, and verifier-only changes are us
 
 Operator-approved and permanent; they override any slower default above.
 
-1. **4–6 wide parallel waves & phase overlap.** Whenever independent work exists, default to `4–6`
-   disjoint streams in **one** `node scripts/kovo-dispatch.mjs --batch <jobs.json>` call. Never serialize Phase N+1 coding behind
+1. **Dynamic Pool Saturation (zero static concurrency caps) & phase overlap.** Auto-saturate without
+   waiting for `/max-throughput`: whenever a batch finishes or a plan is approved, run
+   `node scripts/pool-scheduler.mjs status` and dispatch **ALL** disjoint approved streams from the roadmap
+   in **one** `node scripts/kovo-dispatch.mjs --pool auto --batch <jobs.json>` call across `local` +
+   `kovo-worker-1`. Never invent a width (`>=3`, `4–6`, `6–10`, a guessed `--max-parallel`); back off
+   ONLY when `pool-scheduler.mjs` reports real constraint (`POOL_WAIT` / `<15%` headroom — its admission
+   backpressure queues the excess for you) or zero disjoint approved streams remain (see
+   [`max-throughput` §1/§3](../max-throughput/SKILL.md)). Never serialize Phase N+1 coding behind
    Phase N certification. Keep kernel PRs micro-scoped (`<= 250–300` LOC of pure core) and separate from
    non-kernel wiring PRs.
 2. **Optimistic post-merge kernel review (`Post-review: pending <review-id>`).** Merge a kernel PR once
@@ -576,7 +582,7 @@ When the operator authorizes a timed or goal-boxed autonomous window ("run until
    summaries-only brief), kill it once it answers; stay on
    `gemini-4-neon-medium` otherwise (routine helpers `inherit`, never `flash`).
 6. Batch in flight? → pulse every ~30 min, consult at each threshold and at least
-   hourly, keep ≥3 active streams ([§6](#6-orchestration-cadence-consult-parallelize-pulse));
+   hourly, saturate the pool with every disjoint approved stream ([§6](#6-orchestration-cadence-consult-parallelize-pulse), pace rule 1);
    auto-trigger the 7 [Proactive Reflexes](#proactive-reflexes-auto-trigger-without-waiting-to-be-asked)
    (pre-flight `pool-scheduler.mjs status`, fan out safe tracks, "Do all of the above" in non-exclusive `<pino-action>` cards, 60s `run_workflow` autopsy on `0` TP / `< 50%` recall / reject cluster `>= 10`, 2-strike architecture escalation, every audit ends in dispatched fixes or a card with a first-principles structural option, every `FOLLOW_THROUGH_DUE` plan in `priorities.md` advances to its next unblocked wave until its exit gate is `[x]`).
 6b. Multi-stream architectural wave? → it integrates on `agents/<wave>-int`,
