@@ -446,6 +446,8 @@ export function buildV9LiveRepoBashAndBrowserSeam(input: {
   /** The run's HTTP `HostTimeoutBreaker` (+ its `host.quarantined` hooks): browser navigations share its quarantine + hang budget. */
   readonly hostBreaker?: { readonly breaker: HostTimeoutBreaker; readonly hooks: Parameters<typeof sendThroughHostBreaker>[2] }
   readonly env?: NodeJS.ProcessEnv
+  /** C22 `SwarmContextBudget.toolResultBytes`: the `repo_bash` combined output byte budget. */
+  readonly toolResultBytes?: number
 }): { repoBash?: RepoBashExecutor; closeRepoBash?: () => Promise<void>; browser?: Option7BrowserLaunch } {
   const originGuard = input.hostBreaker ? createBreakerBrowserOriginGuard(input.hostBreaker.breaker, input.hostBreaker.hooks) : undefined
   const browser = buildLiveOption7BrowserLaunch({
@@ -460,7 +462,7 @@ export function buildV9LiveRepoBashAndBrowserSeam(input: {
   if (!input.repoDir || !input.backend || !isRepoBashSupportedBackend(input.backend)) return out
   const handle = createWorkerRepoBashHandle({
     backend: input.backend, reposDir: input.repoDir, runId: input.runId,
-    poolSize: resolveRepoBashPoolSize({ env: input.env ?? runtimeConfigEnv() }),
+    poolSize: resolveRepoBashPoolSize({ env: input.env ?? runtimeConfigEnv() }), toolResultBytes: input.toolResultBytes,
     ...(input.signal ? { signal: input.signal } : {}), ...(input.scope ? { scope: input.scope } : {}), ...(input.onError ? { onError: input.onError } : {}),
   })
   return { ...out, repoBash: handle.exec, closeRepoBash: handle.close }

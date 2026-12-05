@@ -8,7 +8,8 @@ import { join } from 'node:path'
 import { getOrCreatePrincipalCustodyStore } from '../boundary/custody/principal.ts'
 import { isLocalLabAllowed } from '../core/config/index.ts'
 import { isSeamCounter } from '../core/ports/run-graph.ts'
-import { RUN_WORKER_CONCURRENCY_HARD_CEILINGS } from '../run-safety-budgets.ts'
+import { resolveSandboxReplPoolSize } from '../core/budgets/run-safety-budgets-llm.ts'
+import { resolvePoolMinContextWindow, resolveProviderRuntimePolicy } from '../provider-runtime-policy.ts'
 import { resolveAppAsset } from '../runtime/app-paths.ts'
 import {
   resolveProfilePoolForRole,
@@ -86,6 +87,7 @@ import {
 import { createV9TurnDriver } from './live-turn-driver.ts'
 import { resolveMatrixSweepActors } from './matrix-sweep-confirm.ts'
 import {
+  attachSessionContextBudget,
   attachSessionStaticSurface,
   type NonProbeArm,
   type Option7FactRecord,
@@ -106,6 +108,7 @@ import {
   type VerifyFindingArgs,
   type VerifyFindingOutcome,
 } from './tools/verify-finding.ts'
+import { resolveSwarmContextBudget } from './swarm-worker.ts'
 import { createSessionLeadTap, settleVerifyFindingRejection } from './verify-reject-leads.ts'
 import { tenantCustodyKeysForActors, withTenantCustodyLease } from '../verify/inline/tenant-custody-lease.ts'
 
@@ -281,6 +284,14 @@ export function buildV9LiveSeam(
     if (isSeamCounter(kind)) host.trace.count(kind)
     try { host.storage.event(run.id, kind, message, { assignmentId: assignment.id, ...detail }) } catch { /* ignore */ }
   }
+  // C22: ONE pool-minimum runtime policy sizes every worker's ContextCompactor, prefix and tool-result budgets.
+  const poolMinContextWindow = resolvePoolMinContextWindow(pool)
+  const runtimePolicy = resolveProviderRuntimePolicy(pool[0], { role: 'tactical', purpose: 'worker', poolMinContextWindow })
+  const contextBudget = resolveSwarmContextBudget(runtimePolicy.contextBudget)
+  attachSessionContextBudget(factLog, contextBudget)
+  onEvent('llm.runtime_profile.resolved', `LLM runtime profile resolved (${runtimePolicy.model}, window ${contextBudget.effectiveContextWindow})`, {
+    model: runtimePolicy.model, cacheStrategy: runtimePolicy.cacheStrategy, poolSize: pool.length, ...contextBudget,
+  })
   const project = host.storage.project(run.projectId)
   const allowLocal = project.environment === 'local-lab'
   const verifyBackend = makeLocalVerifyBackend(host.backend ?? undefined, allowLocal)
@@ -288,6 +299,7 @@ export function buildV9LiveSeam(
   const baseOracleHandlers = createV9LiveOracleHandlers({
     host, run, assignment, grant, secrets, metrics, approvedOrigins: [...approvedOrigins], repoRoot: v9RepoDir,
     findingSink, verifyBackend, hostMintLedger, hostRolePremises: [...hostRolePremises], credentialProvenance, leadTap,
+    toolResultBytes: contextBudget.toolResultBytes,
   })
   const v9OracleHandlers = baseOracleHandlers.mintCanary
     ? {
@@ -326,8 +338,8 @@ export function buildV9LiveSeam(
         assignmentId: assignment.id,
         runId: run.id,
         ...(v9RepoDir ? { reposDir: v9RepoDir } : {}),
-        // One warm slot per concurrent hunter (slots open lazily), bounded by the run worker-concurrency ceiling.
-        capacity: Math.min(RUN_WORKER_CONCURRENCY_HARD_CEILINGS.maxWorkerConcurrency, Math.max(1, run.workerConcurrency)),
+        // One warm slot per concurrent hunter (slots open lazily), bounded by the LLM-runtime REPL pool ceiling.
+        capacity: resolveSandboxReplPoolSize(run.workerConcurrency),
         onSeamEvent: ev => onEvent(ev.name, `Sandbox REPL script completed (ok=${ev.ok}, exchanges=${ev.exchangeCount})`, { ...ev }),
       })
     : null
@@ -451,7 +463,7 @@ export function buildV9LiveSeam(
       backend: host.backend ?? undefined, repoDir: v9RepoDir, runId: run.id, signal: host.signal, scope: host.scope.native,
       allowedOrigins: [...approvedOrigins], browserDiscovery: host.config.browserDiscovery,
       edgeProtectedOrigins: [...session.edgeProtectedOrigins], hostBreaker: { breaker, hooks: hostBreakerHooks(egress) },
-      onError: message => onEvent('v9.repo_bash.error', message, {}),
+      onError: message => onEvent('v9.repo_bash.error', message, {}), toolResultBytes: contextBudget.toolResultBytes,
     }),
     deadlineMs, ...(session.edgeProtectedOrigins.length > 0 ? { edgeProtectedOrigins: [...session.edgeProtectedOrigins] } : {}),
     shouldStop: () => checkRunLimit(host, run.id, metrics, deadlineMs), onFact, onEvent,

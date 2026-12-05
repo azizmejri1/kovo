@@ -5,8 +5,10 @@
  * sandbox script to `verify_finding`, never handing a discovery to a cold verifier. The loop:
  *
  *   - keeps full `{ text, toolCalls }` assistant memory (tool calls are serialized next to the prose);
- *   - compacts with `WorkingSetMemo`, which folds the oldest turns into a digest in CHUNKS, so the
- *     prompt prefix stays byte-stable between compactions (KV-cache friendly);
+ *   - meters its context with ONE closed-loop `ContextCompactor` (provider-reported usage calibrates the gauge): the
+ *     history is strictly append-only below the high-water mark (every turn reuses the whole previous prompt as a
+ *     KV-cached prefix) and folds in one stride to the low-water mark, or on a `context_overflow` (emergency fold +
+ *     retry of the same turn);
  *   - sees the T=0 Architecture Map + route catalog in its stable system prompt, the run-wide Turn-1
  *     Action/World Briefing (Server Actions, tRPC, GraphQL mounts, tenant headers, role premises) at the
  *     head of its kickoff, and the live
@@ -22,7 +24,15 @@ import {
   OPTION7_BRANCH_STALL_TURNS,
   SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX,
 } from '../run-safety-budgets.ts'
-import { encodeAssistantTurn } from './branch-compaction.ts'
+import {
+  resolveCompactionTokens,
+  resolvePromptPrefixChars,
+  resolveToolOutputMaxBytes,
+} from '../core/budgets/run-safety-budgets-llm.ts'
+import { DEFAULT_PROVIDER } from '../../domain.ts'
+import { resolveProviderRuntimePolicy, type ContextBudget } from '../provider-runtime-policy.ts'
+import { createContextCompactor, type ContextTurnUsage } from './context-compactor.ts'
+import { fitPagedToolResult, resolveToolResultBytes } from './source-tools.ts'
 import type { ContextMessage } from './context-fork.ts'
 import { repoBashPromptRule } from './repo-bash.ts'
 import { toolPromptRules } from './tools/index.ts'
@@ -102,6 +112,8 @@ export interface SwarmWorkerTurnResult {
   readonly thinking?: string
   /** Set when the driver served no turn because the run (or this request) stopped: deadline / abort / budget. */
   readonly terminated?: TurnTerminationReason
+  /** Provider-reported usage of the served request (calibrates the worker's `ContextCompactor`). */
+  readonly usage?: ContextTurnUsage
 }
 
 export type SwarmWorkerTurnDriver = (req: SwarmWorkerTurnRequest) => Promise<SwarmWorkerTurnResult>
@@ -138,8 +150,10 @@ export interface SwarmWorkerHost {
   readonly routeCatalog: string
   /** Optional persona / origin / capability header injected into the shared KV prefix. */
   readonly environmentContext?: string
-  /** Optional seam-event observer (e.g. C17-E3 `swarm.working_set.turns_guarded`). */
+  /** Optional seam-event observer (e.g. C22 `swarm.compactor.turns_metered`). */
   readonly onSeamEvent?: (kind: string, detail: Readonly<Record<string, unknown>>) => void
+  /** Per-tool-result size observer (run token telemetry `topToolResultDrivers`); tool name + serialized result. */
+  readonly onToolResult?: (tool: string, result: string) => void
   /** MUST return synchronously (enqueue only); the spawning worker never waits on its child. */
   spawnWorker(req: SwarmSpawnRequest): SwarmSpawnResult
   isOriginQuarantined(origin: string): boolean
@@ -173,89 +187,62 @@ export interface SwarmWorkerSummary {
   readonly terminationReason?: TurnTerminationReason
 }
 
-export interface WorkingSetMemoOptions {
-  /** Most recent turns kept verbatim. */
-  readonly windowTurns?: number
-  /** Turns folded per compaction (prefix changes only once per chunk). */
-  readonly compactChunk?: number
-  /** Digest character budget (oldest digest lines are dropped first). */
-  readonly maxDigestChars?: number
+/**
+ * Per-run LLM context budget shared by every worker conversation and tool executor, resolved ONCE from the pool's
+ * `ProviderRuntimePolicy.contextBudget` (pool-minimum window, so failover never overflows the smallest candidate).
+ */
+export interface SwarmContextBudget {
+  readonly effectiveContextWindow: number
+  readonly maxOutputTokens: number
+  /** `ContextCompactor` high-water mark (whole prompt tokens). */
+  readonly compactTriggerTokens: number
+  /** `ContextCompactor` low-water mark a fold drives the prompt down to. */
+  readonly compactTargetTokens: number
+  /** Per-tool-result serialized byte budget (`read_source` / `grep_source` / `repo_bash` / `code_graph` / `repo_search`). */
+  readonly toolResultBytes: number
+  /** Frozen prefix (architecture map + Turn-1 briefing) char budget. */
+  readonly promptPrefixChars: number
 }
 
-const DEFAULT_WINDOW_TURNS = 24 // kovo-cap: render:working-set-context-window
-const DEFAULT_COMPACT_CHUNK = 4 // kovo-cap: render:working-set-context-window
-const DEFAULT_DIGEST_CHARS = 64 * 1024 // kovo-cap: render:working-set-context-window
-const MAX_RESULT_HEADLINE_CHARS = 120 // kovo-cap: render:working-set-digest-line
-
-interface MemoTurn {
-  readonly assistant: ContextMessage
-  readonly tools: readonly ContextMessage[]
-  readonly headline: string
+/** Resolve the swarm context budget from one policy context budget (env overrides clamp inside the LLM budgets). */
+export function resolveSwarmContextBudget(
+  budget: Pick<ContextBudget, 'effectiveContextWindow' | 'maxOutputTokens'>,
+): SwarmContextBudget {
+  const window = budget.effectiveContextWindow
+  const compaction = resolveCompactionTokens(window, budget.maxOutputTokens)
+  return Object.freeze({
+    effectiveContextWindow: window,
+    maxOutputTokens: budget.maxOutputTokens,
+    compactTriggerTokens: compaction.compactTrigger,
+    compactTargetTokens: compaction.compactTarget,
+    toolResultBytes: resolveToolOutputMaxBytes(window),
+    promptPrefixChars: resolvePromptPrefixChars(window),
+  })
 }
 
-/** Sliding working set: verbatim recent turns + a chunk-compacted digest of older ones. */
-export class WorkingSetMemo {
-  private readonly window: number
-  private readonly chunk: number
-  private readonly maxDigestChars: number
-  private readonly turns: MemoTurn[] = []
-  private digest: string[] = []
-  private compactions = 0
+/** Budget for callers without a resolved pool (tests / embedders): the built-in default provider profile. */
+export const defaultSwarmContextBudget = (): SwarmContextBudget =>
+  resolveSwarmContextBudget(
+    resolveProviderRuntimePolicy({ model: DEFAULT_PROVIDER.model }).contextBudget,
+  )
 
-  constructor(options: WorkingSetMemoOptions = {}) {
-    this.window = Math.max(1, options.windowTurns ?? DEFAULT_WINDOW_TURNS)
-    this.chunk = Math.max(1, options.compactChunk ?? DEFAULT_COMPACT_CHUNK)
-    this.maxDigestChars = Math.max(200, options.maxDigestChars ?? DEFAULT_DIGEST_CHARS)
-  }
+const TURN_USAGE = new WeakMap<readonly object[], ContextTurnUsage>()
 
-  /** Remember one turn: assistant prose + grouped toolCalls (`encodeAssistantTurn`), then paired tool results by callId. */
-  push(turn: number, text: string | undefined, entries: readonly Option7TurnEntry[]): void {
-    const trimmed = text?.trim()
-    const assistant: ContextMessage =
-      entries.length > 0
-        ? encodeAssistantTurn({
-            ...(trimmed ? { text: trimmed } : {}),
-            calls: entries.map(e => ({
-              id: e.callId,
-              tool: e.tool,
-              arguments: (e.arguments && typeof e.arguments === 'object'
-                ? e.arguments
-                : {}) as Record<string, unknown>,
-            })),
-          })
-        : { role: 'assistant', content: trimmed || '(no output)' }
-    const tools = entries.map(e => ({ role: 'tool' as const, name: e.callId, content: e.result }))
-    const outcomes = entries.map(e => `${e.tool}:${e.isError ? 'err' : 'ok'}`).join(',')
-    const head =
-      entries[0]?.result.slice(0, MAX_RESULT_HEADLINE_CHARS) ??
-      text?.slice(0, MAX_RESULT_HEADLINE_CHARS) ??
-      ''
-    this.turns.push({ assistant, tools, headline: `t${turn} [${outcomes || 'none'}] ${head}` })
-    if (this.turns.length >= this.window + this.chunk) this.compact()
-  }
-
-  messages(): ContextMessage[] {
-    const out: ContextMessage[] = []
-    if (this.digest.length > 0) {
-      const content = `Working-set digest of earlier turns:\n${this.digest.join('\n')}`
-      out.push({ role: 'user', content })
-    }
-    for (const t of this.turns) out.push(t.assistant, ...t.tools)
-    return out
-  }
-
-  stats(): { readonly verbatimTurns: number; readonly compactions: number } {
-    return { verbatimTurns: this.turns.length, compactions: this.compactions }
-  }
-
-  private compact(): void {
-    for (const t of this.turns.splice(0, this.chunk)) this.digest.push(t.headline)
-    let size = this.digest.reduce((n, l) => n + l.length + 1, 0)
-    while (size > this.maxDigestChars && this.digest.length > 1)
-      size -= this.digest.shift()!.length + 1
-    this.compactions += 1
-  }
+/** Driver -> worker channel: the provider-reported usage of the request that produced `actions`. */
+export function attachTurnUsage<T extends readonly object[]>(
+  actions: T,
+  usage: ContextTurnUsage,
+): T {
+  if (usage.actualInputTokens > 0) TURN_USAGE.set(actions, usage)
+  return actions
 }
+
+export const turnUsageOf = (actions: readonly object[]): ContextTurnUsage | undefined =>
+  TURN_USAGE.get(actions)
+
+/** A turn the provider rejected because the prompt exceeded the model window (`ProviderFailureError.kind`). */
+const isContextOverflow = (err: unknown): boolean =>
+  typeof err === 'object' && err !== null && (err as { kind?: unknown }).kind === 'context_overflow'
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v : undefined)
 const ok = (data: Record<string, unknown>): string => JSON.stringify({ ok: true, ...data })
@@ -355,6 +342,8 @@ interface LoopState {
   spawned: number
   confirmed: number
   completed: boolean
+  /** `SwarmContextBudget.toolResultBytes`: the host-served `repo_search` result budget. */
+  readonly toolResultBytes: number
 }
 
 function handleHostTool(
@@ -398,7 +387,14 @@ function handleHostTool(
         file: str(action.file),
         limit: typeof action.limit === 'number' ? action.limit : undefined,
       }
-      return renderKnowledgeMatches(queryAppKnowledgeIndex(host.knowledge, query))
+      const matches = queryAppKnowledgeIndex(host.knowledge, query)
+      // Byte-fit to the run's tool-result budget; held-back matches are counted (`total` / `truncated`), never silent.
+      return JSON.stringify(
+        fitPagedToolResult(matches, state.toolResultBytes, (shown, meta) => ({
+          ...(JSON.parse(renderKnowledgeMatches(shown)) as Record<string, unknown>),
+          ...(meta ? { ...meta, total: matches.length } : {}),
+        })).result,
+      )
     }
     case 'record_recipe': {
       const [entity, origin, method, pathTemplate] = [
@@ -465,7 +461,8 @@ export interface RunSwarmWorkerOptions {
   readonly onDriverOutcome?: (
     outcome: { readonly ok: true } | { readonly ok: false; readonly err: unknown },
   ) => void
-  readonly memo?: WorkingSetMemoOptions
+  /** Per-run context budget (default: the built-in provider profile's budget). */
+  readonly contextBudget?: SwarmContextBudget
   readonly stallTurns?: number
 }
 
@@ -475,7 +472,16 @@ export interface RunSwarmWorkerOptions {
  */
 export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<SwarmWorkerSummary> {
   const { spec, host } = opts
-  const memo = new WorkingSetMemo(opts.memo)
+  const budget = opts.contextBudget ?? defaultSwarmContextBudget()
+  const seam = (kind: string, detail: Readonly<Record<string, unknown>>): void =>
+    host.onSeamEvent?.(kind, { workerId: spec.workerId, ...detail })
+  const compactor = createContextCompactor({
+    triggerTokens: budget.compactTriggerTokens,
+    targetTokens: budget.compactTargetTokens,
+    onFold: ev => seam('swarm.compactor.folded', { ...ev }),
+    onAmnesiaReread: () => seam('swarm.compactor.amnesia_rereads', {}),
+  })
+  let calibratedTurns = 0
   const system = renderSystemPrompt(host)
   const { kickoff, dossier } = buildSwarmHunterPrompt(spec, host.knowledge)
   if (dossier && dossier.listed > 0) {
@@ -489,7 +495,12 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
     })
   }
   const stallLimit = Math.max(1, opts.stallTurns ?? OPTION7_BRANCH_STALL_TURNS)
-  const state: LoopState = { spawned: 0, confirmed: 0, completed: false }
+  const state: LoopState = {
+    spawned: 0,
+    confirmed: 0,
+    completed: false,
+    toolResultBytes: resolveToolResultBytes(budget.toolResultBytes, budget.toolResultBytes),
+  }
   let turnsUsed = 0,
     actionsExecuted = 0,
     idle = 0,
@@ -533,24 +544,36 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
       role: 'user',
       content: `Live blackboard (turn ${turn}):\n${host.blackboard.renderDigest()}`,
     }
-    let res: SwarmWorkerTurnResult
-    try {
-      res = await opts.driver({
-        workerId: spec.workerId,
-        role: spec.role,
-        turn,
-        system,
-        messages: [kickoff, ...memo.messages(), live],
-        signal: host.signal,
-      })
-    } catch (err) {
-      turnsUsed += 1
-      emit(turn, [failedTurnEntry(`${spec.workerId}_${++callSeq}`, err)])
-      if (!host.signal?.aborted) opts.onDriverOutcome?.({ ok: false, err })
-      return summary(host.signal?.aborted ? 'aborted' : 'driver_error')
+    let res: SwarmWorkerTurnResult | undefined
+    while (res === undefined) {
+      try {
+        res = await opts.driver({
+          workerId: spec.workerId,
+          role: spec.role,
+          turn,
+          system,
+          messages: [kickoff, ...compactor.messages(), live],
+          signal: host.signal,
+        })
+      } catch (err) {
+        // Context overflow: fold the oldest turns (one emergency stride) and re-send the SAME turn. Bounded: every
+        // fold removes >= 1 verbatim turn and `compactEmergency()` returns false once nothing is foldable.
+        if (isContextOverflow(err) && !host.signal?.aborted && compactor.compactEmergency()) {
+          seam('swarm.compactor.overflow_recovered', { turn, ...compactor.stats() })
+          continue
+        }
+        turnsUsed += 1
+        emit(turn, [failedTurnEntry(`${spec.workerId}_${++callSeq}`, err)])
+        if (!host.signal?.aborted) opts.onDriverOutcome?.({ ok: false, err })
+        return summary(host.signal?.aborted ? 'aborted' : 'driver_error')
+      }
     }
     // A terminated turn was never served: not an idle turn, not a driver success, never a stall.
     if (res.terminated !== undefined) return summary('terminated', res.terminated)
+    if (res.usage) {
+      compactor.observeTurnUsage(res.usage)
+      calibratedTurns += 1
+    }
     opts.onDriverOutcome?.({ ok: true })
     turnsUsed += 1
     const entries: Option7TurnEntry[] = []
@@ -562,6 +585,7 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
         const { tool, callId, ...args } = action
         const result = await executeAction(spec, host, opts.executeTool, action, state)
         actionsExecuted += 1
+        host.onToolResult?.(tool, result)
         entries.push(toTurnEntry(callId ?? `${spec.workerId}_${++callSeq}`, tool, args, result))
       }
     } catch (err) {
@@ -581,11 +605,12 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
         res.thinking,
       )
     }
-    memo.push(turn, res.text, entries)
-    host.onSeamEvent?.('swarm.working_set.turns_guarded', {
-      workerId: spec.workerId,
+    compactor.push(turn, res.text, entries)
+    seam('swarm.compactor.turns_metered', {
       turn,
-      ...memo.stats(),
+      closedLoopCalibrated: calibratedTurns,
+      triggerTokens: budget.compactTriggerTokens,
+      ...compactor.stats(),
     })
     if (state.completed) return summary('complete')
     idle = entries.length === 0 ? idle + 1 : 0

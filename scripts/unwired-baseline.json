@@ -35,30 +35,6 @@
       "disposition": "keep-unwired",
       "ticket": "FOUNDRY-PHASE1B-QA-DOGFOOD",
       "reason": "Consumed by the extracted qa-dogfood harness (foundry) through the KOVO_WHITEBOX_MODULES qaAnomalies seam; no in-repo caller after Phase 1B."
-    },
-    {
-      "key": "src/server/provider-runtime-policy.ts::resolveTurnTimeouts",
-      "disposition": "keep-unwired",
-      "ticket": "C22-W1-LLM-RUNTIME-ENGINE-WIRING",
-      "reason": "Prefill-aware first-event/idle windows; live-turn-driver.ts (engine, outside the C22-W0a lease) owns hasBackup + uncached-token inputs and must call it."
-    },
-    {
-      "key": "src/server/provider-runtime-policy.ts::resolvePoolMinContextWindow",
-      "disposition": "keep-unwired",
-      "ticket": "C22-W1-LLM-RUNTIME-ENGINE-WIRING",
-      "reason": "Pool-minimum window for byte-identical frozen prefixes; provider-core-pool / swarm-worker (outside the C22-W0a lease) pass it as poolMinContextWindow."
-    },
-    {
-      "key": "src/server/provider-runtime-policy.ts::overflowHalveWindow",
-      "disposition": "keep-unwired",
-      "ticket": "C22-W1-LLM-RUNTIME-ENGINE-WIRING",
-      "reason": "Context-overflow window halving; the engine overflow recovery path (outside the C22-W0a lease) must call it."
-    },
-    {
-      "key": "src/server/runtime/llm/token-telemetry.ts::recordToolResultSizeTelemetry",
-      "disposition": "keep-unwired",
-      "ticket": "C22-W1-LLM-RUNTIME-ENGINE-WIRING",
-      "reason": "Per-tool result byte telemetry for topToolResultDrivers; the engine tool-result spill seam (outside the C22-W0a lease) must call it."
     }
   ],
   "baselinedExports": [
@@ -187,8 +163,6 @@
     "src/server/remediation/patch-workflow.ts::summarizeCompositePatchClosure",
     "src/server/remediation/patch-workflow.ts::verifyCompositePatchRetestProofIntegrity",
     "src/server/replay-feedback.ts::verifyReplaySpecInline",
-    "src/server/run-safety-budgets.ts::DOSSIER_HYPOTHESIS_BODY_MAX_CHARS",
-    "src/server/run-safety-budgets.ts::DOSSIER_HYPOTHESIS_INDEX_SUMMARY_MAX_CHARS",
     "src/server/run-safety-budgets.ts::resolveBranchEconomyBudgets",
     "src/server/run-safety-budgets.ts::resolveBranchMaxTurns",
     "src/server/run-snapshot.ts::readSnapshotDatabase",
@@ -653,18 +627,6 @@
       "owner": "purge-2-dead-v8-verify",
       "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
       "expires": "2026-12-17"
-    },
-    {
-      "key": "src/server/run-safety-budgets.ts::DOSSIER_HYPOTHESIS_BODY_MAX_CHARS",
-      "owner": "c22-w0c-prompt-budget-purge",
-      "ticket": "C22-W0C-PROMPT-VIEW-PURGE-CASCADE-ORPHANS",
-      "expires": "2026-12-19"
-    },
-    {
-      "key": "src/server/run-safety-budgets.ts::DOSSIER_HYPOTHESIS_INDEX_SUMMARY_MAX_CHARS",
-      "owner": "c22-w0c-prompt-budget-purge",
-      "ticket": "C22-W0C-PROMPT-VIEW-PURGE-CASCADE-ORPHANS",
-      "expires": "2026-12-19"
     },
     {
       "key": "src/server/run-safety-budgets.ts::resolveBranchEconomyBudgets",

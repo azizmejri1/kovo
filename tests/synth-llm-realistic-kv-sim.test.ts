@@ -224,9 +224,12 @@ test('arbitrary-caps render audit inventories blind spots while the default ratc
   assert.equal(report.ratchetOk, true)
   const at = (file: string, rule: string): number[] =>
     report.hits.filter(h => h.file.endsWith(file) && h.rule === rule).map(h => h.line)
-  const swarm = at('engine/swarm-worker.ts', 'RENDER-NOT-LANE')
-  for (const line of [185, 186, 187, 188])
-    assert.ok(swarm.includes(line), `swarm-worker.ts:${line} in ${swarm}`)
+  // C22-W1 retired the fixed-window WorkingSetMemo render caps: the ContextCompactor is token-metered.
+  assert.deepEqual(
+    at('engine/swarm-worker.ts', 'RENDER-NOT-LANE'),
+    [],
+    'swarm-worker working-set render caps',
+  )
   // C21 W1-B retired the literal REPL-pool clamp and the per-section architecture-map micro-caps.
   assert.equal(
     at('engine/live-adapters.ts', 'INLINE-MIN-CLAMP').length,

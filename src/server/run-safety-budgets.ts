@@ -187,9 +187,7 @@ export const HARD_MAX_SEALS_PER_ENDPOINT = RUN_SAFETY_BUDGET_HARD_CEILINGS.maxSe
 export const HARD_MAX_VAULT_ENTRIES = RUN_SAFETY_BUDGET_HARD_CEILINGS.maxVaultEntries
 export const HARD_MAX_SEAL_ATTEMPTS = RUN_SAFETY_BUDGET_HARD_CEILINGS.maxSealAttempts
 
-// ---------------------------------------------------------------------------
-// C2-B: Workload-scaled run wall-clock budget (replaces the unscaled 600s fallback)
-// ---------------------------------------------------------------------------
+// ---- C2-B: Workload-scaled run wall-clock budget (replaces the unscaled 600s fallback) ----
 
 /**
  * Scaling coefficients for the run wall-clock budget. A 1-host / 0-repo / `$1` scan keeps the
@@ -215,9 +213,7 @@ export const RUN_WALL_CLOCK_BUDGET_ENV_KEYS = {
   maxDurationMs: 'KOVO_MAX_DURATION_MS',
 } as const
 
-// ---------------------------------------------------------------------------
-// v10: Polyglot data-access obligation scan ceilings (repo-root walk; OOM / wall-clock bounded)
-// ---------------------------------------------------------------------------
+// ---- v10: Polyglot data-access obligation scan ceilings (repo-root walk; OOM / wall-clock bounded) ----
 
 /**
  * Default `maxFiles` is 20k: the Phase 1 KVM run showed 4k truncating large monorepos (e.g. `twenty`) before the
@@ -235,9 +231,7 @@ export const DATA_ACCESS_OBLIGATION_SCAN_ENV_KEYS = {
   maxFiles: 'KOVO_DAO_MAX_FILES', maxTotalBytes: 'KOVO_DAO_MAX_TOTAL_BYTES', maxObligations: 'KOVO_DAO_MAX_OBLIGATIONS',
 } as const
 
-// ---------------------------------------------------------------------------
-// v10 P3: Polyglot policy-model extractor ceilings (repo-root walk + rule / lead / premise / resource caps)
-// ---------------------------------------------------------------------------
+// ---- v10 P3: Polyglot policy-model extractor ceilings (repo-root walk + rule / lead / premise / resource caps) ----
 
 /**
  * The policy extractor reuses the bounded, secret-free repo source walk (`buildRepoSourceIndex`), so its walk ceilings
@@ -258,9 +252,7 @@ export const POLICY_MODEL_SCAN_ENV_KEYS = {
   maxLeads: 'KOVO_POLICY_MAX_LEADS', maxPremises: 'KOVO_POLICY_MAX_PREMISES', maxResources: 'KOVO_POLICY_MAX_RESOURCES',
 } as const
 
-// ---------------------------------------------------------------------------
-// v10: Bounded `repo_bash` read-only worker session pool (shards no longer serialize on one session)
-// ---------------------------------------------------------------------------
+// ---- v10: Bounded `repo_bash` read-only worker session pool (shards no longer serialize on one session) ----
 
 export const REPO_BASH_POOL_DEFAULTS = { poolSize: 4 } as const
 export const REPO_BASH_POOL_HARD_CEILINGS = { poolSize: 8 } as const
@@ -286,9 +278,7 @@ export function resolveReviewLeadRunBudget(input: { readonly explicit?: number; 
   return { maxLeads, maxObserved: Math.min(h.maxObserved, Math.max(d.maxObserved, maxLeads * 32)) }
 }
 
-// ---------------------------------------------------------------------------
-// R2-08: Fail-closed per-run async-poll safety budget policy & ledger
-// ---------------------------------------------------------------------------
+// ---- R2-08: Fail-closed per-run async-poll safety budget policy & ledger ----
 
 export const DEFAULT_MAX_ASYNC_POLL_CALLS_PER_RUN = 128
 export const HARD_MAX_ASYNC_POLL_CALLS_PER_RUN = 2_048
@@ -311,9 +301,7 @@ export class RunAsyncPollBudgetLedger extends RunAsyncPollBudgetLedgerBase {
   }
 }
 
-// ---------------------------------------------------------------------------
-// R2-16: Single host-owned TargetLoadPolicy & unified HTTP status taxonomy
-// ---------------------------------------------------------------------------
+// ---- R2-16: Single host-owned TargetLoadPolicy & unified HTTP status taxonomy ----
 export {
   classifyTargetClass,
   classifyTargetLoadStatus,
@@ -343,9 +331,7 @@ export type {
   TargetLoadStatusClass,
 } from './target-load-policy.ts'
 
-// ---------------------------------------------------------------------------
-// SPEEDUP-DYAD(d): parallel run startup + workload-scaled worker concurrency
-// ---------------------------------------------------------------------------
+// ---- SPEEDUP-DYAD(d): parallel run startup + workload-scaled worker concurrency ----
 const DEFAULT_AUTH_CONCURRENCY = 4
 const DEFAULT_REPO_SYNC_CONCURRENCY = 5
 
@@ -422,9 +408,7 @@ export const V9_GLOBAL_TURN_BUDGET_HARD_CEILINGS = {
   maxTurns: 6_000,
 } as const
 
-// ---------------------------------------------------------------------------
-// Option 7 branch stall guard (per-branch turn ceilings: `resolveBranchMaxTurns`, Council 12 below)
-// ---------------------------------------------------------------------------
+// ---- Option 7 branch stall guard (per-branch turn ceilings: `resolveBranchMaxTurns`, Council 12 below) ----
 
 /**
  * Consecutive zero-progress turns that end a branch as stalled. A turn makes progress when it issues any new distinct
@@ -454,9 +438,7 @@ export const SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX = 24
  */
 export const OPTION7_REJECT_PREVIEW_CHARS = 1_500
 
-// ---------------------------------------------------------------------------
-// C17: Option 7 investigator turn-output & dossier render ceilings (UTF-16 chars)
-// ---------------------------------------------------------------------------
+// ---- C17: Option 7 investigator turn-output & dossier render ceilings (UTF-16 chars) ----
 
 /**
  * Finite OOM bounds on one model turn's assistant output carried by `attachAssistantOutput` (durable transcript +
@@ -474,49 +456,16 @@ export const TOOL_ARGUMENTS_ERROR_MAX_CHARS = 400
  */
 export const TURN_ERROR_REASON_MAX_CHARS = 200
 
-// ---------------------------------------------------------------------------
-// C18: Live per-turn LLM provider timeout budget (production producer of `ExecutionOptions.turnTimeouts`)
-// ---------------------------------------------------------------------------
-
+// ---- C18 per-turn LLM provider timeout budget: lives with the other LLM runtime budgets (re-exported) ----
+export { LLM_TURN_TIMEOUT_BOUNDS, resolveLlmTurnTimeoutBudgets } from './core/budgets/run-safety-budgets-llm.ts'
+export type { LlmTurnTimeoutBudgets } from './core/budgets/run-safety-budgets-llm.ts'
 /**
- * Finite bounds on an operator `KOVO_LLM_TURN_TIMEOUT_MS` total per-turn ceiling (read via `readEngineRunConfig`). The
- * floor keeps a typo from starving every turn; the cap keeps one silent provider from holding a run for >10 min.
+ * C22 `ContextCompactor` verbatim floor: the most recent turns a high-water fold always keeps verbatim (emergency
+ * overflow folds keep half). The fold thresholds themselves are token-metered (`run-safety-budgets-llm.ts`).
  */
-export const LLM_TURN_TIMEOUT_BOUNDS = { minTotalTimeoutMs: 1_000, maxTotalTimeoutMs: 600_000 } as const
-
-/** Per-turn provider timeout overrides (structurally `V9TurnTimeoutOverrides`; absent fields keep the per-candidate policy). */
-export interface LlmTurnTimeoutBudgets {
-  readonly firstEventTimeoutMs?: number
-  readonly idleTimeoutMs?: number
-  readonly totalTimeoutMs?: number
-}
-
+export const BRANCH_COMPACTION_BUDGET = { keepRecentFloor: 8 } as const
 /**
- * Authoritative production `turnTimeouts` for `new Execution(...)`: the operator total-turn ceiling clamped to
- * `LLM_TURN_TIMEOUT_BOUNDS`, else `{}` so `resolveV9TurnTimeouts` keeps the per-candidate provider policy (including
- * the fast failover switch windows, which explicit overrides would otherwise pin).
- */
-export function resolveLlmTurnTimeoutBudgets(config: { readonly llmTurnTimeoutMs: number | undefined }): LlmTurnTimeoutBudgets {
-  const raw = config.llmTurnTimeoutMs
-  if (raw === undefined || !Number.isFinite(raw) || raw <= 0) return {}
-  const { minTotalTimeoutMs, maxTotalTimeoutMs } = LLM_TURN_TIMEOUT_BOUNDS
-  return { totalTimeoutMs: Math.min(maxTotalTimeoutMs, Math.max(minTotalTimeoutMs, Math.floor(raw))) }
-}
-/**
- * Multi-hypothesis dossier render clips (focused 1-item dossiers render the full detail). Over-ceiling bodies keep an
- * explicit `…[+N chars]` marker so the omission is visible to the model; the full text stays on the hypothesis record.
- */
-export const DOSSIER_HYPOTHESIS_BODY_MAX_CHARS = 1_200
-export const DOSSIER_HYPOTHESIS_INDEX_SUMMARY_MAX_CHARS = 400
-/**
- * C17-E3 Option 7 branch tail compaction (`foldBranchDelta`): a branch delta past `foldThreshold` messages folds into one
- * structured summary (16 caused source-read amnesia within ~4 reads), keeping at least `keepRecentFloor` messages verbatim
- * and sliding the tail up to `windowMessages` / `windowBytes` (UTF-8). Folded turns survive in the bounded exchange index
- * + WorkingSetMemo; evicted source calls are re-allowed in the stall guard and reported as a run note (never silent).
- */
-export const BRANCH_COMPACTION_BUDGET = { foldThreshold: 48, keepRecentFloor: 8, windowMessages: 24, windowBytes: 64 * 1024 } as const
-/**
- * C17-E3 `WorkingSetMemo` render bounds (one compact marker line per compaction summary). Section caps keep the newest
+ * C22 `ContextCompactor` fold-summary (`working-set-memo.ts`) render bounds (one compact marker line per compaction summary). Section caps keep the newest
  * entries; everything aged out or skipped by a per-entry / per-body bound is counted in the memo's `omitted` tallies,
  * which render with the memo (never a silent drop). Chars are UTF-16; `walkDepth` / `idSampleElements` bound the
  * entity-ID walk over one response body.
@@ -526,9 +475,7 @@ export const WORKING_SET_MEMO_BUDGET = {
   noteChars: 240, deductionChars: 600, shapeKeys: 16, idValueChars: 40, grepLocations: 4, walkDepth: 3, idSampleElements: 8,
 } as const
 
-// ---------------------------------------------------------------------------
-// v10 Wave 5: Budget-scaled Tier-2 `submit_verify_script` per-run submission cap
-// ---------------------------------------------------------------------------
+// ---- v10 Wave 5: Budget-scaled Tier-2 `submit_verify_script` per-run submission cap ----
 
 export const VERIFY_SCRIPT_CAP_DEFAULTS = {
   base: 16,
@@ -545,9 +492,7 @@ export const VERIFY_SCRIPT_CAP_ENV_KEYS = {
   maxSubmissions: 'KOVO_VERIFY_SCRIPT_CAP',
 } as const
 
-// ---------------------------------------------------------------------------
-// Stage 0.5 World Builder (Rail 1 + Flash seeder Rail 2) wall-clock cap
-// ---------------------------------------------------------------------------
+// ---- Stage 0.5 World Builder (Rail 1 + Flash seeder Rail 2) wall-clock cap ----
 
 /**
  * Stage 0.5 is setup, never the scan: live 10-minute runs spent 403-505s inside `world_builder` (20 Flash seeder turns),
@@ -555,9 +500,7 @@ export const VERIFY_SCRIPT_CAP_ENV_KEYS = {
  * wall clock, clamped to `[minCapMs, maxCapMs]`; each seeder LLM turn is bounded by `seederTurnTimeoutMs` and the session by
  * `seederMaxTurns`. On cap the stage stops with `stopReason: 'wall_clock_cap'` and keeps whatever it already attested.
  */
-// ---------------------------------------------------------------------------
-// Council 12 Wave 1A: finite branch turns & proof-compiler ceilings
-// ---------------------------------------------------------------------------
+// ---- Council 12 Wave 1A: finite branch turns & proof-compiler ceilings ----
 
 /** Identical verify rejects per branch ceiling. */
 export const MAX_IDENTICAL_REJECTS_PER_BRANCH = 2
@@ -652,9 +595,7 @@ export const BRANCH_ECONOMY_ENV_KEYS = {
 export type BranchEconomyBudgetKey = keyof typeof BRANCH_ECONOMY_HARD_CEILINGS
 export type BranchEconomyBudgets = { readonly [K in BranchEconomyBudgetKey]: number }
 
-// ---------------------------------------------------------------------------
-// Pre-investigator request share (Phase-0 live recon + the $0-LLM matrix sweep / baseline seeder)
-// ---------------------------------------------------------------------------
+// ---- Pre-investigator request share (Phase-0 live recon + the $0-LLM matrix sweep / baseline seeder) ----
 
 /**
  * Deterministic pre-investigator stages (Phase-0 live recon, then the agentic run's $0-LLM matrix sweep + baseline
@@ -695,9 +636,7 @@ export function resolveMatrixSweepConfirmReserveMs(laneWindowMs: number): number
   return Number.isFinite(laneWindowMs) && laneWindowMs > 0 ? Math.min(d.graceMs, Math.floor(laneWindowMs * d.share)) : 0
 }
 
-// ---------------------------------------------------------------------------
-// Table bindings for the resolver sub-modules (`src/server/core/budgets/run-safety-budgets-*.ts`)
-// ---------------------------------------------------------------------------
+// ---- Table bindings for the resolver sub-modules (`src/server/core/budgets/run-safety-budgets-*.ts`) ----
 
 const ASYNC_POLL_LEDGER_TABLES: AsyncPollLedgerTables = Object.freeze({
   DEFAULT_MAX_ASYNC_POLL_CALLS_PER_RUN, HARD_MAX_ASYNC_POLL_CALLS_PER_RUN,
@@ -733,9 +672,7 @@ const BRANCH_ECONOMY_TABLES: BranchEconomyBudgetTables = Object.freeze({
   MAX_FK_DEPTH, MAX_PROOF_MINTS_PER_RUN,
 })
 
-// ---------------------------------------------------------------------------
-// Public resolvers (same signatures as before the split; docs live on each `*With` implementation)
-// ---------------------------------------------------------------------------
+// ---- Public resolvers (same signatures as before the split; docs live on each `*With` implementation) ----
 
 /** Unified run-scaled DoS safety budgets bounded by strict finite OOM ceilings (`resolveRunSafetyBudgetsWith`). */
 export function resolveRunSafetyBudgets(options: RunSafetyBudgetOptions = {}): RunSafetyBudgets {
