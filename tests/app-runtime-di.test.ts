@@ -1,7 +1,5 @@
 import assert from 'node:assert/strict'
-import { once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
-import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
@@ -22,6 +20,7 @@ import {
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import { OobRelay } from '../src/server/storage/oob-relay.ts'
 import { store as legacyStore } from '../src/server/store.ts'
+import { listenOnFreePort } from './helpers/kovo-server.ts'
 import { withEnv } from './helpers/with-env.ts'
 
 function makeTempDir(t: { after(fn: () => void | Promise<void>): void }, prefix = 'kovo-app-runtime-'): string {
@@ -30,15 +29,6 @@ function makeTempDir(t: { after(fn: () => void | Promise<void>): void }, prefix 
     rmSync(dir, { recursive: true, force: true })
   })
   return dir
-}
-
-async function availablePort(): Promise<number> {
-  const probe = createServer().listen(0, '127.0.0.1')
-  await once(probe, 'listening')
-  const address = probe.address()
-  if (!address || typeof address === 'string') throw new Error('Could not allocate port')
-  await new Promise<void>(r => probe.close(() => r()))
-  return address.port
 }
 
 // ============================================================================
@@ -171,14 +161,13 @@ test('serve.ts /api/ops/kill-switch revokes active SSE /events requests bound th
   const runtime = createAppRuntime({ dataDir: join(dir, 'data') })
   t.after(() => runtime.dispose())
 
-  const port = await availablePort()
   let sseAborted = false
   let resolveSseConnected: (() => void) | null = null
   const sseConnected = new Promise<void>(r => { resolveSseConnected = r })
   let resolveSseClosed: (() => void) | null = null
   const sseClosed = new Promise<void>(r => { resolveSseClosed = r })
 
-  const local = createKovoLocalServer({
+  const { local, port } = await listenOnFreePort(p => createKovoLocalServer({
     app: {
       fetch(request) {
         const url = new URL(request.url)
@@ -202,12 +191,10 @@ test('serve.ts /api/ops/kill-switch revokes active SSE /events requests bound th
       },
     },
     directory: join(dir, 'srv'),
-    port,
+    port: p,
     runtime,
-  })
+  }))
   assert.strictEqual(local.runtime, runtime)
-  local.server.listen(port, '127.0.0.1')
-  await once(local.server, 'listening')
   t.after(async () => {
     local.server.closeAllConnections()
     await new Promise<void>(r => local.server.close(() => r()))

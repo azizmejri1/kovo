@@ -1,10 +1,7 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { once } from 'node:events'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
-import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -24,7 +21,8 @@ import { PersonaAuthManager, personaPoolKey, PersonaSessionPool } from '../src/s
 import type { MintedPersonaSession } from '../src/server/boundary/custody/vault.ts'
 import { Store, store } from '../src/server/store.ts'
 import type { RunDiscoverySubdomainsResult } from '../src/server/discovery/surface/subdomain-discovery.ts'
-import { HARDENED_NODE_FLAGS } from './app.ts'
+import { listenOnFreePort, spawnKovoServer } from './helpers/kovo-server.ts'
+import type { KovoServerProcess } from './helpers/kovo-server.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 
@@ -38,15 +36,6 @@ function makeGrant(tenantId?: string): Grant {
     audit: () => {},
     ...(tenantId ? { tenantId } : {}),
   }
-}
-
-async function availablePort(): Promise<number> {
-  const probe = createServer().listen(0, '127.0.0.1')
-  await once(probe, 'listening')
-  const address = probe.address()
-  if (!address || typeof address === 'string') throw new Error('Could not allocate port')
-  await new Promise<void>(r => probe.close(() => r()))
-  return address.port
 }
 
 function makeCookieSession(cookieValue: string, origin = 'https://app.example.test'): MintedPersonaSession {
@@ -91,16 +80,13 @@ test('H-1 + M-18: serve.ts wires shared globalKillSwitch & store; HTTP /api/ops/
   const storage = new Store(join(dir, 'data'))
   t.after(() => storage.close())
 
-  const port = await availablePort()
-  const local = createKovoLocalServer({
+  const { local, port } = await listenOnFreePort(p => createKovoLocalServer({
     app: { fetch: () => new Response('ok', { status: 200 }) },
     directory: join(dir, 'srv'),
-    port,
+    port: p,
     // Default killSwitch must resolve to globalKillSwitch; store attached explicitly
     store: storage,
-  })
-  local.server.listen(port, '127.0.0.1')
-  await once(local.server, 'listening')
+  }))
   t.after(async () => {
     local.server.closeAllConnections()
     await new Promise<void>(r => local.server.close(() => r()))
@@ -682,59 +668,33 @@ test('booting scripts/serve.ts against built build/server/server.js succeeds wit
   }
 
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-serve-boot-'))
-  const port = await availablePort()
-  let output = ''
-  const child = spawn(process.execPath, [...HARDENED_NODE_FLAGS, 'scripts/serve.ts'], {
-    cwd: REPO_ROOT,
-    env: {
-      ...process.env,
-      KOVO_DATA_DIR: dataDir,
-      KOVO_OFFLINE: '1',
-      KOVO_PUBLIC_ORIGIN: '',
-      PORT: String(port),
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  })
-  child.stdout.on('data', chunk => { output += String(chunk) })
-  child.stderr.on('data', chunk => { output += String(chunk) })
+  let server: KovoServerProcess | undefined
+  let startFailure = ''
+  try {
+    server = await spawnKovoServer({
+      dataDir,
+      cwd: REPO_ROOT,
+      env: { KOVO_OFFLINE: '1', KOVO_PUBLIC_ORIGIN: '' },
+    })
+  } catch (error) {
+    // The helper's error carries the child's full output; keep it for the assertions below.
+    startFailure = error instanceof Error ? error.message : String(error)
+  }
 
   t.after(async () => {
-    if (child.exitCode === null && child.signalCode === null) {
-      const exited = once(child, 'exit')
-      child.kill('SIGTERM')
-      const timedOut = await Promise.race([
-        exited.then(() => false),
-        delay(3_000).then(() => true),
-      ])
-      if (timedOut && child.exitCode === null && child.signalCode === null) {
-        child.kill('SIGKILL')
-        await once(child, 'exit')
-      }
-    }
+    await server?.stop()
     rmSync(dataDir, { recursive: true, force: true })
   })
 
-  const healthUrl = `http://127.0.0.1:${port}/health`
-  let healthy = false
-  for (let attempt = 0; attempt < 130; attempt += 1) {
-    if (child.exitCode !== null) break
-    try {
-      const res = await fetch(healthUrl, { signal: AbortSignal.timeout(300) })
-      if (res.ok) {
-        healthy = true
-        break
-      }
-    } catch {
-      // Server still starting up.
-    }
-    await delay(70)
-  }
+  const output = server?.output() ?? startFailure
+  const healthy = server !== undefined
+  const exitCode = server?.child.exitCode
 
   assert.equal(
     output.includes('Another Kovo server is using this data directory'),
     false,
     `serve.ts hit process-lock self-collision:\n${output}`,
   )
-  assert.equal(healthy, true, `serve.ts failed to reach /health (exitCode=${String(child.exitCode)}):\n${output}`)
-  assert.equal(child.exitCode, null, `serve.ts exited prematurely:\n${output}`)
+  assert.equal(healthy, true, `serve.ts failed to reach /health (exitCode=${String(exitCode)}):\n${output}`)
+  assert.equal(server?.child.exitCode, null, `serve.ts exited prematurely:\n${output}`)
 })

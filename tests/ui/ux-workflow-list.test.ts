@@ -1,21 +1,18 @@
 import assert from 'node:assert/strict'
-import { execFileSync, spawn } from 'node:child_process'
-import type { ChildProcess } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { once } from 'node:events'
 import { existsSync, mkdirSync } from 'node:fs'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
-import { createServer as createNetServer } from 'node:net'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { after, before, describe, it } from 'node:test'
-import { setTimeout as delay } from 'node:timers/promises'
 import type { Browser, BrowserContext, Page } from '@playwright/test'
 import { newProject, newRun, runCommand } from '../../src/domain.ts'
 import { VIEWS } from '../../src/components/run/meta.ts'
 import { Store } from '../../src/server/store.ts'
-import { HARDENED_NODE_FLAGS } from '../app.ts'
+import { spawnKovoServer } from '../helpers/kovo-server.ts'
+import type { KovoServerProcess } from '../helpers/kovo-server.ts'
 import { seedEnabledModelProfile } from '../helpers/seed-model-profile.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../..')
@@ -65,15 +62,6 @@ async function loadPlaywright(): Promise<{ pw: PlaywrightModule; executablePath:
   return null
 }
 
-async function findFreePort(): Promise<number> {
-  const srv = createNetServer().listen(0, '127.0.0.1')
-  await once(srv, 'listening')
-  const addr = srv.address()
-  if (!addr || typeof addr === 'string') throw new Error('Could not allocate an ephemeral port.')
-  await new Promise<void>(done => srv.close(() => done()))
-  return addr.port
-}
-
 function ensureBuilt(): void {
   const serverEntry = resolve(REPO_ROOT, 'build/server/server.js')
   const clientDir = resolve(REPO_ROOT, 'build/client')
@@ -92,77 +80,29 @@ async function startKovoServer(): Promise<SpawnedKovoServer> {
   const dataDir = await mkdtemp(join(tmpdir(), 'kovo-workflow-list-'))
   // Web-UI scans require an enabled model profile (MODEL_REQUIRED); seed an inert loopback one.
   await seedEnabledModelProfile(dataDir)
-  const port = await findFreePort()
-  const origin = `http://127.0.0.1:${port}`
-  let output = ''
-
-  const child: ChildProcess = spawn(process.execPath, [...HARDENED_NODE_FLAGS, 'scripts/serve.ts'], {
-    cwd: REPO_ROOT,
-    env: {
-      ...process.env,
-      PORT: String(port),
-      KOVO_DATA_DIR: dataDir,
-      KOVO_ALLOW_LOCAL_LAB: '1',
-      KOVO_ALLOW_LOCAL_MODEL: '1',
-      KOVO_OFFLINE: '',
-      KOVO_PUBLIC_ORIGIN: '',
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  })
-  child.stdout?.on('data', chunk => { output += String(chunk) })
-  child.stderr?.on('data', chunk => { output += String(chunk) })
-
+  let server: KovoServerProcess
+  try {
+    server = await spawnKovoServer({
+      dataDir,
+      cwd: REPO_ROOT,
+      env: { KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_OFFLINE: '', KOVO_PUBLIC_ORIGIN: '' },
+      // CI runners start the server slower; keep the old CI-extended health budget.
+      readyTimeoutMs: process.env.CI ? 60_000 : 30_000,
+    })
+  } catch (error) {
+    await rm(dataDir, { recursive: true, force: true })
+    throw error
+  }
   const stop = async () => {
-    if (child.exitCode === null && child.signalCode === null) {
-      const exited = once(child, 'exit')
-      child.kill('SIGTERM')
-      const timedOut = await Promise.race([
-        exited.then(() => false),
-        delay(3_000, true, { ref: false }),
-      ])
-      if (timedOut && child.exitCode === null && child.signalCode === null) {
-        child.kill('SIGKILL')
-        await once(child, 'exit')
-      }
-    }
+    await server.stop()
     await rm(dataDir, { recursive: true, force: true })
   }
-
-  let healthy = false
-  const healthAttempts = process.env.CI ? 700 : 420
-  const healthReqTimeoutMs = process.env.CI ? 1_000 : 300
-  for (let attempt = 0; attempt < healthAttempts; attempt += 1) {
-    if (child.exitCode !== null) break
-    try {
-      const res = await fetch(`${origin}/health`, { signal: AbortSignal.timeout(healthReqTimeoutMs) })
-      if (res.ok) {
-        healthy = true
-        break
-      }
-    } catch {
-      // Server not bound yet
-    }
-    await delay(25)
-  }
-  if (!healthy) {
-    await stop()
-    throw new Error(`scripts/serve.ts failed to start on ${origin}.\n${output}`)
-  }
-
-  let bootstrapSecret = ''
-  for (let read = 0; read < 30 && !bootstrapSecret; read += 1) {
-    try {
-      bootstrapSecret = (await readFile(join(dataDir, 'bootstrap'), 'utf8')).trim()
-    } catch {
-      await delay(50)
-    }
-  }
+  const bootstrapSecret = await server.readBootstrapSecret().catch(() => '')
   if (!bootstrapSecret) {
     await stop()
-    throw new Error(`Bootstrap secret file was not written in ${dataDir}.\n${output}`)
+    throw new Error(`Bootstrap secret file was not written in ${dataDir}.\n${server.output()}`)
   }
-
-  return { origin, dataDir, bootstrapSecret, stop }
+  return { origin: server.origin, dataDir, bootstrapSecret, stop }
 }
 
 async function waitForHydrated(page: Page, selector: string, timeoutMs: number): Promise<void> {

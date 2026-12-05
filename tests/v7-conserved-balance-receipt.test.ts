@@ -843,11 +843,13 @@ test('R9: async.awaitResult multi-attempt POST and uncited browser op fail close
   let crossCallMutations = 0
   let crossCallClosed = false
   let postCloseMutations = 0
+  const firstCrossCallMutation = Promise.withResolvers<void>()
   const srv2 = createServer((req, res) => {
     req.resume()
     req.on('end', () => {
       if (req.method === 'POST' && req.url === '/api/wallets/1001/withdraw') {
         crossCallMutations += 1
+        firstCrossCallMutation.resolve()
         if (crossCallClosed) postCloseMutations += 1
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ ok: true, n: crossCallMutations }))
@@ -888,8 +890,10 @@ test('R9: async.awaitResult multi-attempt POST and uncited browser op fail close
     req.on('error', () => resolve())
     req.end(body)
   })
-  // Wait briefly for attempt 1 to fire, then close Call 1's RPC server.
-  await new Promise(r => setTimeout(r, 80))
+  // Wait (event-driven) until attempt 1 has reached the target, then close Call 1's RPC server.
+  // A failed background request settles bgPoll first, so the race never hangs on a broken poll.
+  await Promise.race([firstCrossCallMutation.promise, bgPoll])
+  assert.ok(crossCallMutations >= 1, 'background poll attempt 1 must reach the target before close()')
   await rpc1.close()
   crossCallClosed = true
   await bgPoll
