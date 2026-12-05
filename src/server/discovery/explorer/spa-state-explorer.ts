@@ -1,8 +1,7 @@
 /**
- * C14 Wave 2B: novelty-driven SPA state explorer (default-OFF behind `KOVO_V12_SPA_EXPLORER`).
+ * C14 Wave 2B: novelty-driven SPA state explorer (the only crawl path).
  *
- * The single crawl frontier of `crawlStateGraph`. Flag OFF it reproduces the legacy BFS exactly (exact-URL
- * dedupe per persona, <= 2 visits per route template). Flag ON it explores UI STATES:
+ * The single crawl frontier of `crawlStateGraph`. It explores UI STATES:
  *   - identity `(origin, normalizedRouteWithHash, affordanceFingerprint, persona)`;
  *   - at most {@link MAX_AFFORDANCES_PER_ROUTE} distinct affordance fingerprints per route template (a
  *     `/items/:id` or `#/page/:id` tarpit saturates its template after 3 UI variants);
@@ -22,20 +21,10 @@ import type { AccessCalibration, AccessExchange } from './access-verdict.ts'
 import { foldOperationLedger } from './ledger-fold.ts'
 import type { OriginOperationFold } from './ledger-fold.ts'
 
-export const SPA_EXPLORER_ENV = 'KOVO_V12_SPA_EXPLORER'
-
-/** Default-OFF until the Layer-1/2 flip: only `1|true|on` enables the novelty explorer. */
-export function spaExplorerEnabled(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
-  const raw = (env[SPA_EXPLORER_ENV] ?? '').trim().toLowerCase()
-  return raw === '1' || raw === 'true' || raw === 'on'
-}
-
 // kovo-cap: physical:SPA_STATE_EXPLOSION_GUARD — distinct UI variants admitted per route template.
 const MAX_AFFORDANCES_PER_ROUTE = 3
 // kovo-cap: physical:SPA_STATE_EXPLOSION_GUARD — consecutive zero-novelty visits that end one persona's exploration.
 const MAX_STARVED_STREAK = 8
-// kovo-cap: physical:SPA_STATE_EXPLOSION_GUARD — legacy (flag OFF) instances visited per route template.
-const MAX_LEGACY_TEMPLATE_VISITS = 2
 
 const ANONYMOUS = 'anonymous'
 
@@ -56,7 +45,6 @@ export interface ExplorerVisit {
 
 export interface SpaStateExplorerOptions {
   readonly origin: string
-  readonly enabled: boolean
   readonly maxDepth: number
   /** Same-origin sanitizer for candidate paths (returns null to drop). */
   readonly clean: (raw: string) => string | null
@@ -71,7 +59,6 @@ interface PersonaFrontier {
   readonly queue: ExplorerItem[]
   head: number
   readonly visited: Set<string>
-  readonly templateVisits: Map<string, number>
   readonly routeAffordances: Map<string, Set<string>>
   readonly closedRoutes: Set<string>
   readonly seen: Set<string>
@@ -134,7 +121,6 @@ export class SpaStateExplorer {
       queue: [{ pathAndQuery: '/', depth: 0 }],
       head: 0,
       visited: new Set(),
-      templateVisits: new Map(),
       routeAffordances: new Map(),
       closedRoutes: new Set(),
       seen: new Set(),
@@ -152,14 +138,7 @@ export class SpaStateExplorer {
       f.head += 1
       if (f.visited.has(item.pathAndQuery)) continue
       f.visited.add(item.pathAndQuery)
-      if (this.opts.enabled) {
-        if (f.closedRoutes.has(normalizedRouteWithHash(item.pathAndQuery, this.opts.origin))) continue
-        return item
-      }
-      const template = normalizeRouteTemplate(item.pathAndQuery)
-      const count = f.templateVisits.get(template) ?? 0
-      if (count >= MAX_LEGACY_TEMPLATE_VISITS) continue
-      f.templateVisits.set(template, count + 1)
+      if (f.closedRoutes.has(normalizedRouteWithHash(item.pathAndQuery, this.opts.origin))) continue
       return item
     }
     return null
@@ -169,17 +148,17 @@ export class SpaStateExplorer {
     const f = this.frontier
     const clean = f ? this.opts.clean(raw) : null
     if (!f || !clean || f.visited.has(clean)) return
-    if (this.opts.enabled && f.closedRoutes.has(normalizedRouteWithHash(clean, this.opts.origin))) return
+    if (f.closedRoutes.has(normalizedRouteWithHash(clean, this.opts.origin))) return
     f.queue.push({ pathAndQuery: clean, depth })
   }
 
   /**
-   * Observe one visited state. Returns whether the caller should expand the state's links (always on the
-   * legacy path; only for novel states on the explorer path).
+   * Observe one visited state. Returns whether the caller should expand the state's links (only for novel
+   * states; true when no persona pass is active).
    */
   observe(item: ExplorerItem, visit: ExplorerVisit): boolean {
     const f = this.frontier
-    if (!this.opts.enabled || !f) return true
+    if (!f) return true
     this.noteAccess(f, item, visit)
     const novelty = this.novelty(f, item, visit)
     if (novelty === 0) {
@@ -238,15 +217,14 @@ export class SpaStateExplorer {
     return novel
   }
 
-  /** Per-origin fold of every ledger row issued from a state this explorer visited (null on the legacy path). */
-  ledgerFold(): ReadonlyMap<string, OriginOperationFold> | null {
-    if (!this.opts.enabled) return null
+  /** Per-origin fold of every ledger row issued from a state this explorer visited. */
+  ledgerFold(): ReadonlyMap<string, OriginOperationFold> {
     return foldOperationLedger(this.opts.ledgerRows?.() ?? [], row => this.stateIds.has(row.stateId))
   }
 
-  /** Paired-proof `role_restricted` keys for `origin` (null on the legacy path -> persona-union heuristic). */
-  roleRestrictedKeys(origin: string = this.opts.origin): Set<string> | null {
-    return this.opts.enabled ? this.access.roleRestrictedKeys(origin) : null
+  /** Paired-proof `role_restricted` keys for `origin`. */
+  roleRestrictedKeys(origin: string = this.opts.origin): Set<string> {
+    return this.access.roleRestrictedKeys(origin)
   }
 
   /** Structured termination telemetry. */

@@ -1,5 +1,5 @@
 /**
- * B1 Parallel Map-Reduce Static Guard-Anomaly Auditor (layer `discovery`, default-OFF `KOVO_V11_STATIC_AUDITOR`).
+ * B1 Parallel Map-Reduce Static Guard-Anomaly Auditor (layer `discovery`, always on for white-box + LLM runs).
  *
  * Large monorepos expose hundreds of AST routes; the white-box pre-pass and per-asset prompts only ever see a small
  * slice of them. This auditor batches EVERY extracted handler + guard slice (~25 routes per batch), fans the batches
@@ -86,7 +86,6 @@ export interface ParallelStaticAuditResult {
   readonly guardLeads: readonly StaticAuditGuardAnomaly[]
 }
 
-export const STATIC_AUDITOR_ENV = 'KOVO_V11_STATIC_AUDITOR'
 export const STATIC_AUDIT_DEFAULTS = Object.freeze({
   batchSize: 25, maxConcurrency: 8, minRoutes: 5,
   /** DoS ceiling on routes considered (the run budget normally binds first: ~25 routes/batch at a few mills per batch). */
@@ -98,10 +97,12 @@ export const STATIC_AUDIT_DEFAULTS = Object.freeze({
   sliceMaxLines: 40, sliceMaxChars: 1_800, sliceLeadLines: 3, longStringChars: 40,
 })
 
-/** Default-OFF flag: a new default stage only flips after the Live Public + UI Dogfood Gate (AGENTS.md). */
-export function isParallelStaticAuditorEnabled(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
-  const raw = (env[STATIC_AUDITOR_ENV] ?? '').trim().toLowerCase()
-  return raw === '1' || raw === 'true' || raw === 'on'
+/**
+ * The auditor is an unconditional stage (no env flag); only an explicit host/DI `staticAuditorEnabled: false` skips it.
+ * Black-box runs self-skip inside `runStaticAuditPipeline` (`no_source`).
+ */
+export function isParallelStaticAuditorEnabled(): boolean {
+  return true
 }
 
 // ---- Comment / long-literal stripping (prompt-injection hardening) ------------------------------------------------

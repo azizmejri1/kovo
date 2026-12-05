@@ -374,11 +374,11 @@ describe('7: audit-corroborated coordinator / C12 / discovery seams', () => {
     const events: Array<{ kind: string; detail: Record<string, unknown> }> = [], origins = ['http://a.c12-seam.test', 'http://b.c12-seam.test'], allowed = new Set(origins)
     const grant = { runId: 'run_c12_seam_fold', scopeRevision: 1, tier: 1, allowLocalLab: true, origin: origins[0], maxRpsPerOrigin: 1000, canRead: (o: string) => allowed.has(o), canWrite: () => false, canUseAuth: () => false, audit: () => undefined } as unknown as Grant
     const storage = { upsertEndpoint: () => ({ id: 'ep' }), upsertEndpointParam: () => undefined, event: (_runId: string, kind: string, _message: string, detail: Record<string, unknown>) => { events.push({ kind, detail }) } } as unknown as Parameters<typeof finalizePhase0DiscoverySurface>[0]['storage']
-    const out = await withEnv({ KOVO_ROUTE_IR_V2: '1' }, () => finalizePhase0DiscoverySurface({
+    const out = await finalizePhase0DiscoverySurface({
       storage, runId: 'run_c12_seam_fold', origins, broker: new RequestBroker({ resolve: async () => [] }), grant, signal: new AbortController().signal, maxRequests: 0,
       sourceFiles: new Map([['local/seam/app.ts', "import express from 'express'\nconst app = express()\napp.get('/api/items/:id', (req, res) => res.json({}))\n"]]),
       classify: { riskOf: () => 50, isCsrf: () => false, isObjectId: n => /id$/i.test(n), isUseful: n => n.length > 0 },
-    }))
+    })
     const fold = events.find(e => e.kind === 'phase0.surface_fold')
     assert.ok(fold && out.truncations.length >= 1, 'a multi-origin target without per-route origin mapping truncates')
     assert.equal(fold.detail.truncationCount, out.truncations.length)

@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { after, describe, test } from 'node:test'
 import {
   buildStaticAuditRoutes, collectStaticAuditGuardFiles, isParallelStaticAuditorEnabled, mergeStaticAuditSourceRoutes, parseStaticAuditReply, rankStaticAuditAnomalies, runParallelStaticAuditor,
-  runStaticAuditPipeline, STATIC_AUDIT_PIPELINE_EVENT, STATIC_AUDITOR_ENV, staticAuditLeadsToHypotheses, staticAuditTextOf, stripCommentsAndLongStrings,
+  runStaticAuditPipeline, STATIC_AUDIT_PIPELINE_EVENT, staticAuditLeadsToHypotheses, staticAuditTextOf, stripCommentsAndLongStrings,
   type StaticAuditLlmRequest, type StaticAuditRoute,
 } from '../src/server/discovery/audit/parallel-static-auditor.ts'
 import { closeSharedUntrustedComputePool } from '../src/server/runtime/sandbox/untrusted-compute-pool.ts'
@@ -178,9 +178,8 @@ describe('parallel static guard-anomaly auditor', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }) }
   })
 
-  test('flag is default-OFF and adapters map leads to prioritized hypotheses', () => {
-    assert.equal(isParallelStaticAuditorEnabled({}), false)
-    assert.equal(isParallelStaticAuditorEnabled({ [STATIC_AUDITOR_ENV]: '1' }), true)
+  test('auditor is unconditionally on and adapters map leads to prioritized hypotheses', () => {
+    assert.equal(isParallelStaticAuditorEnabled(), true)
     assert.equal(staticAuditTextOf([{ tool: 'http_send' }, { tool: 'complete', summary: '{"anomalies":[]}' }]), '{"anomalies":[]}')
     assert.equal(staticAuditTextOf([]), '')
     const parsed = parseStaticAuditReply('{"anomalies":[{"ref":"r2","vulnClass":"bola","confidence":"high","citedLine":12,"reason":"no owner predicate"}]}', syntheticRoutes(3))!

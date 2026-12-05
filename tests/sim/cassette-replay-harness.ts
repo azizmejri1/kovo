@@ -33,8 +33,8 @@ export const MAX_COMMITTED_CASSETTES = 8
 export const MAX_CASSETTE_BYTES = 100_000
 export const CASSETTES_DIR = join(dirname(fileURLToPath(import.meta.url)), 'cassettes')
 
-/** The 4 Recall v10 flags flipped default-ON in cf62a8cf (unset => ON; `0|false|off|no` opts out). */
-export const RECALL_V10_FLAGS = ['KOVO_V10_LEAD_MARKET', 'KOVO_V10_MATRIX_SWEEP', 'KOVO_V10_POLICY_LEADS', 'KOVO_V9_BROWSER_DISCOVERY'] as const
+/** The 3 Recall v10 flags flipped default-ON in cf62a8cf (unset => ON; `0|false|off|no` opts out). Browser discovery is unconditional. */
+export const RECALL_V10_FLAGS = ['KOVO_V10_LEAD_MARKET', 'KOVO_V10_MATRIX_SWEEP', 'KOVO_V10_POLICY_LEADS'] as const
 
 export type RecallProfile = 'legacy-investigator' | 'v10-default-on'
 export const DEFAULT_ON_RECALL_PROFILE: RecallProfile = 'v10-default-on'
@@ -42,10 +42,10 @@ export const DEFAULT_ON_RECALL_PROFILE: RecallProfile = 'v10-default-on'
 /** Env overrides per profile; every Recall v10 flag is pinned explicitly (value or `undefined` = unset). */
 export const RECALL_PROFILE_ENV: Readonly<Record<RecallProfile, Readonly<Record<string, string | undefined>>>> = {
   'legacy-investigator': {
-    KOVO_V10_LEAD_MARKET: '0', KOVO_V10_MATRIX_SWEEP: undefined, KOVO_V10_POLICY_LEADS: undefined, KOVO_V9_BROWSER_DISCOVERY: undefined,
+    KOVO_V10_LEAD_MARKET: '0', KOVO_V10_MATRIX_SWEEP: undefined, KOVO_V10_POLICY_LEADS: undefined,
   },
   'v10-default-on': {
-    KOVO_V10_LEAD_MARKET: undefined, KOVO_V10_MATRIX_SWEEP: undefined, KOVO_V10_POLICY_LEADS: undefined, KOVO_V9_BROWSER_DISCOVERY: undefined,
+    KOVO_V10_LEAD_MARKET: undefined, KOVO_V10_MATRIX_SWEEP: undefined, KOVO_V10_POLICY_LEADS: undefined,
   },
 }
 
