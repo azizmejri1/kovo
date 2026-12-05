@@ -62,6 +62,9 @@ async function route(req: IncomingMessage, who: string): Promise<[number, string
   const [pathname = '/', search = ''] = (req.url ?? '/').split('?')
   if (pathname === '/flight')
     return [200, flight({ data: { id: 'd1' }, serverError: null }), FLIGHT]
+  if (pathname === '/flight-partial')
+    return [200, `${flight({ data: { id: 'd2' } })}2:{"truncated\n`, FLIGHT]
+  if (pathname === '/flight-malformed') return [200, '0:{"a":"$@1"\n1:[unterminated\n', FLIGHT]
   if (pathname === '/superjson')
     return [200, JSON.stringify({ result: { data: { json: { n: 1 }, meta: { values: {} } } } })]
   if (pathname.startsWith('/rpc/')) {
@@ -164,7 +167,10 @@ test('SandboxRepl ex.json decodes a Next.js Flight stream and surfaces SuperJSON
     const code = `async (ctx) => {
       const f = await ctx.http({ path: '/flight', persona: 'org_a_owner' })
       const s = await ctx.http({ path: '/superjson', persona: 'org_a_owner' })
-      return { json: f.json, data: f.data, action: f.action, rows: f.flight.rows, sj: s.data, sjRaw: s.json }
+      const p = await ctx.http({ path: '/flight-partial', persona: 'org_a_owner' })
+      const m = await ctx.http({ path: '/flight-malformed', persona: 'org_a_owner' })
+      return { json: f.json, data: f.data, action: f.action, flight: f.flight, sj: s.data, sjRaw: s.json,
+        partial: { data: p.data, flight: p.flight }, malformed: { json: m.json, flight: m.flight } }
     }`
     const out = await runSandboxScript(pool, { code }, signal())
     assert.equal(out.ok, true, out.error ?? out.stderr)
@@ -172,9 +178,13 @@ test('SandboxRepl ex.json decodes a Next.js Flight stream and surfaces SuperJSON
       json: { data: { id: 'd1' }, serverError: null },
       data: { id: 'd1' },
       action: { data: { id: 'd1' }, serverError: null, validationErrors: null },
-      rows: 2,
+      flight: { rows: 2, error: null, malformedRows: 0 },
       sj: { n: 1 },
       sjRaw: { result: { data: { json: { n: 1 }, meta: { values: {} } } } },
+      // A Flight row with an unparseable payload is counted, not silently dropped; an all-malformed stream still
+      // reports a flight decode instead of collapsing to "not Flight".
+      partial: { data: { id: 'd2' }, flight: { rows: 2, error: null, malformedRows: 1 } },
+      malformed: { json: null, flight: { rows: 0, error: null, malformedRows: 2 } },
     })
   } finally {
     await pool.close()

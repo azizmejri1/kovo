@@ -285,15 +285,17 @@ const __kovoIsObj = v => v !== null && typeof v === 'object' && !Array.isArray(v
 function __kovoFlight(body) {
   const rows = new Map()
   let error = null
+  // Rows that match the Flight row shape but carry an unparseable JSON payload are counted, never silently dropped.
+  let malformedRows = 0
   for (const line of body.split('\\n')) {
     const m = /^([0-9a-fA-F]{1,8}):([A-Z]?)([[{"].*|-?\\d.*|true|false|null)$/.exec(line.trim())
     if (!m) continue
     const parsed = __kovoParse(m[3])
-    if (!parsed.ok) continue
+    if (!parsed.ok) { malformedRows++; continue }
     if (m[2] === 'E') error = parsed.value
     else if (!m[2]) rows.set(m[1].toLowerCase(), parsed.value)
   }
-  if (rows.size === 0 && error === null) return null
+  if (rows.size === 0 && error === null) return malformedRows > 0 ? { json: null, flight: { rows: 0, error, malformedRows } } : null
   const seen = new Set()
   const resolve = (v, depth) => {
     if (depth > 32) return v
@@ -313,7 +315,7 @@ function __kovoFlight(body) {
   const ref = __kovoIsObj(root) && typeof root.a === 'string' ? root.a : Array.isArray(root) ? root[0] : null
   const first = [...rows.entries()].find(([id]) => id !== '0')
   const data = typeof ref === 'string' && ref.startsWith('$@') ? resolve(ref, 0) : first ? resolve(first[1], 0) : resolve(root, 0)
-  return { json: data === undefined ? null : data, flight: { rows: rows.size, error } }
+  return { json: data === undefined ? null : data, flight: { rows: rows.size, error, malformedRows } }
 }
 function __kovoUnwrap(json) {
   let v = Array.isArray(json) && json.length === 1 && __kovoIsObj(json[0]) && 'result' in json[0] ? json[0] : json
