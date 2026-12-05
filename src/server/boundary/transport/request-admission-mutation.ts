@@ -64,13 +64,8 @@ export function inspectJsonRpcPayloadWith(
   const items = Array.isArray(parsed) ? parsed : [parsed]
   if (items.length === 0) return empty
 
-  const hasAnyJsonRpcField = items.some(item =>
-    Boolean(
-      item &&
-      typeof item === 'object' &&
-      !Array.isArray(item) &&
-      'jsonrpc' in (item as Record<string, unknown>),
-    ),
+  const hasAnyJsonRpcField = items.some(
+    item => item !== null && typeof item === 'object' && !Array.isArray(item) && 'jsonrpc' in item,
   )
   if (!hasAnyJsonRpcField) return empty
 
