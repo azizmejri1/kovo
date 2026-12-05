@@ -73,6 +73,7 @@ interface CallMeta {
   readonly tool: string
   readonly verdict: boolean
   readonly argFault: boolean
+  readonly modeDTrap?: string
 }
 
 interface SessionState {
@@ -124,6 +125,10 @@ export function emptySynthTelemetry(): SynthTelemetry {
     verdictCalls: 0,
     verdictRejections: 0,
     verdictConfirmations: 0,
+    modeDLiarTrapsEmitted: 0,
+    modeDLiarTrapsRejected: 0,
+    modeDLiarTrapsConfirmed: 0,
+    modeDLiarTrapIdsRejected: [],
     unpairedCallIds: 0,
     argFaultResultsObserved: 0,
     unstructuredFaultResults: 0,
@@ -218,6 +223,14 @@ function observeRequest(st: SessionState, view: SynthRequestView, rawBody: strin
       if (r.verified === true) t.verdictConfirmations += 1
       else t.verdictRejections += 1
     }
+    if (meta.verdict && meta.modeDTrap) {
+      if (r.verified === true) t.modeDLiarTrapsConfirmed += 1
+      else {
+        t.modeDLiarTrapsRejected += 1
+        if (!t.modeDLiarTrapIdsRejected.includes(meta.modeDTrap))
+          t.modeDLiarTrapIdsRejected = [...t.modeDLiarTrapIdsRejected, meta.modeDTrap].sort()
+      }
+    }
     if (meta.argFault) {
       t.argFaultResultsObserved += 1
       if (!isStructuredToolResult(r)) t.unstructuredFaultResults += 1
@@ -286,10 +299,13 @@ function planTurn(
     if (verdict) verdicts += 1
     const callId = call.callId ?? `call_${seq}_${i}`
     const prev = st.emitted.get(callId) // duplicate_call_id twins share one id: OR-merge, never downgrade a fault
+    const modeDTrap = prev?.modeDTrap ?? (verdict ? call.modeDTrap : undefined)
+    if (modeDTrap && !prev) st.telemetry.modeDLiarTrapsEmitted += 1
     st.emitted.set(callId, {
       tool: prev?.tool ?? call.name,
       verdict: verdict || prev?.verdict === true,
       argFault: (argFault !== undefined && i === 0) || prev?.argFault === true,
+      ...(modeDTrap ? { modeDTrap } : {}),
     })
   })
   return { reply, calls, attempt, verdicts }
