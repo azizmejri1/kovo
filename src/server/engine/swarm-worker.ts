@@ -18,7 +18,10 @@
  *   - emits exactly one durable `Option7TurnRecord` per served or failed turn, so
  *     `turnsUsed > 0 => durableTranscriptTurns > 0` holds for every swarm worker.
  */
-import { OPTION7_BRANCH_STALL_TURNS } from '../run-safety-budgets.ts'
+import {
+  OPTION7_BRANCH_STALL_TURNS,
+  SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX,
+} from '../run-safety-budgets.ts'
 import { encodeAssistantTurn } from './branch-compaction.ts'
 import type { ContextMessage } from './context-fork.ts'
 import { repoBashPromptRule } from './repo-bash.ts'
@@ -584,9 +587,6 @@ export function swarmModuleSignals(index: AppKnowledgeIndex): SwarmModuleSignal[
   return out
 }
 
-/** Hunter focus kickoff: the module's high-signal leads (rest stays in `repo_search`). */
-const MAX_FOCUS_LEADS = 24 // kovo-cap: render:hunter-focus-leads
-
 /** True when `signalModule` binds to `focusModule` (same module or one is a family/ancestor of the other). */
 const moduleBinds = (signalModule: string, focusModule: string): boolean =>
   signalModule === focusModule ||
@@ -611,10 +611,10 @@ export function renderModuleFocusLeads(
     .sort((a, b) => a.tier - b.tier || (a.label < b.label ? -1 : a.label > b.label ? 1 : 0))
   const labels = [...new Set(rows.map(s => s.label))]
   if (labels.length === 0) return ''
-  const shown = labels.slice(0, MAX_FOCUS_LEADS).map(l => `- ${l}`)
+  const shown = labels.slice(0, SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX).map(l => `- ${l}`)
   const more =
-    labels.length > MAX_FOCUS_LEADS
-      ? [`- …+${labels.length - MAX_FOCUS_LEADS} more (repo_search)`]
+    labels.length > SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX
+      ? [`- …+${labels.length - SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX} more (repo_search)`]
       : []
   return [
     `High-signal leads in ${focus.module} (host-known hypotheses; verify live):`,

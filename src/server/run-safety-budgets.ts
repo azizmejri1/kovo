@@ -446,6 +446,13 @@ export const OPTION7_BRANCH_STALL_TURNS = 3
 export const SWARM_ZERO_ACTION_STALL_CIRCUIT_WORKERS = 3
 
 /**
+ * Hunter focus kickoff prompt-render display cap: at most this many of the focus module's high-signal leads are listed
+ * in the Turn-1 briefing. Display-only — never silent: the overflow renders an explicit `…+N more (repo_search)` line and
+ * the full lead set stays searchable via `repo_search`.
+ */
+export const SWARM_HUNTER_FOCUS_LEADS_RENDER_MAX = 24
+
+/**
  * C17 exact kernel rejection feedback: ceiling (chars) on the engine-redacted terminal `responsePreview` returned with
  * a `verify_chain` rejection. Never silent: a longer body reports the dropped tail as `responsePreviewTruncatedChars`.
  */
