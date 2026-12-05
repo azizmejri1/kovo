@@ -20,7 +20,7 @@ import type { RouteGuardIRRecord } from '../route-ir/types.ts'
 import * as dao from './data-access-obligations.ts'
 import { ROLE_LADDER, type NextServerActionBinding } from './policy-model-extractor.ts'
 import * as cg from './sink-callgraph-binder.ts'
-import { buildSinkEntryIndex } from './sink-entry-index.ts'
+import { buildSinkEntryIndex, resolveEntryHandler } from './sink-entry-index.ts'
 
 export type SinkFamily =
   | 'orm_tenant_scope'
@@ -79,6 +79,8 @@ export interface CompiledSinkReport {
   readonly hypotheses: readonly CompiledSinkHypothesis[]
   readonly entrypoints: number
   readonly unresolvedEntrypoints: number
+  /** Route-IR records whose value is pure data (generated client type maps), not a handler (never unresolved). */
+  readonly nonHandlerRecords: number
   readonly byKind: Readonly<Partial<Record<SinkHypothesisKind, number>>>
   /** Walk, reach fan-out, or briefing char ceiling was hit (structured truncation telemetry). */
   readonly truncated: boolean
@@ -686,7 +688,8 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
   const out = new Map<string, CompiledSinkHypothesis>()
   let briefingChars = 0
   let slicesDropped = 0
-  let unresolved = 0
+  let unresolved = 0,
+    nonHandler = 0
   const mk =
     (entry: Entry): Emit =>
     (kind, at, line, unbound, summary) => {
@@ -727,9 +730,10 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
     }
   const entries: Entry[] = []
   for (const rec of [...routeIr, ...sdlRecords(input.sdlOperations ?? [], routeIr, g)]) {
-    if (!g.files.has(rec.sourceFile))
+    if (!g.files.has(rec.sourceFile)) {
       unresolved += cg.underRelRoots(rec.sourceFile, index.roots) ? 1 : 0
-    if (!g.files.has(rec.sourceFile)) continue
+      continue
+    }
     const poly = /\.(?:py|go|rb|java|kt|php|rs)$/.test(rec.sourceFile)
     const mark = rec.opKey.indexOf(ACTION_MARK)
     const actionName = mark >= 0 ? rec.opKey.slice(mark + ACTION_MARK.length) : undefined
@@ -749,22 +753,23 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
       polyglotEntry(e, g.files.get(rec.sourceFile) ?? '', extra, mk(e))
       continue
     }
-    const fn = g.entryFunctionAt(rec.sourceFile, rec.line)
-    if (!fn) {
-      unresolved += 1
+    const fn = resolveEntryHandler(g, rec.sourceFile, rec.line)
+    if (fn.kind !== 'handler') {
+      if (fn.kind === 'non_handler') nonHandler += 1
+      else unresolved += 1
       continue
     }
-    const sf = g.sourceFile(rec.sourceFile)!
+    const sf = g.sourceFile(fn.file)!
     const isDecl = (n: ts.Node): boolean =>
       ts.isVariableStatement(n) || ts.isPropertyAssignment(n) || ts.isExpressionStatement(n)
     const zod = callsIn(ts.findAncestor(fn.node, isDecl) ?? fn.node).find(
       c => /\.(?:object|strictObject|looseObject)$/.test(calleeOf(c, sf)) && objArg(c),
     )
     const schemaKeys = zod ? keysOf(objArg(zod)!, sf) : []
-    const dtoKeys = g.inputDtoKeys(rec.sourceFile, fn.node)
+    const dtoKeys = g.inputDtoKeys(fn.file, fn.node)
     const inputKeys = [...new Set([...rec.paramSlots.map(p => p.name), ...schemaKeys, ...dtoKeys])]
     const name = actionName ?? fn.name
-    const e: Entry = { ...base, name, inputKeys, reached: g.reach(rec.sourceFile, fn.node, name) }
+    const e: Entry = { ...base, name, inputKeys, reached: g.reach(fn.file, fn.node, name) }
     e.tier = entryTier(e, g)
     entries.push(e)
     const emit = mk(e)
@@ -786,6 +791,7 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
     hypotheses,
     entrypoints: entries.length,
     unresolvedEntrypoints: unresolved,
+    nonHandlerRecords: nonHandler,
     byKind,
     truncated,
     slicesDropped,
