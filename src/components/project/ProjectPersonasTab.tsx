@@ -217,6 +217,7 @@ export function ProjectPersonasTab({ data, assets, personaTests, onTestPersona, 
   const [notice, setNotice] = useState('')
   const [dismissedErrorKeys, setDismissedErrorKeys] = useState<Record<string, string>>({})
   const [copiedPersonaId, setCopiedPersonaId] = useState<string | null>(null)
+  const [copyFailedPersonaId, setCopyFailedPersonaId] = useState<string | null>(null)
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const personaAction = useAction()
 
@@ -237,6 +238,7 @@ export function ProjectPersonasTab({ data, assets, personaTests, onTestPersona, 
   }
 
   function handleRetryPersona(persona: PublicPersona) {
+    setCopyFailedPersonaId(prev => (prev === persona.id ? null : prev))
     setDismissedErrorKeys(prev => {
       if (!(persona.id in prev)) return prev
       const next = { ...prev }
@@ -248,14 +250,18 @@ export function ProjectPersonasTab({ data, assets, personaTests, onTestPersona, 
 
   async function handleCopyError(personaId: string, message: string) {
     try {
-      await navigator.clipboard?.writeText(message)
+      // The Clipboard API is absent in non-secure contexts; treat that like a rejected write.
+      if (!navigator.clipboard) throw new Error('clipboard unavailable')
+      await navigator.clipboard.writeText(message)
+      setCopyFailedPersonaId(null)
       setCopiedPersonaId(personaId)
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
       copyTimerRef.current = setTimeout(() => {
         setCopiedPersonaId(prev => (prev === personaId ? null : prev))
       }, 2000)
     } catch {
-      // Clipboard API may be unavailable in non-secure contexts; ignore silently.
+      setCopiedPersonaId(null)
+      setCopyFailedPersonaId(personaId)
     }
   }
 
@@ -306,6 +312,11 @@ export function ProjectPersonasTab({ data, assets, personaTests, onTestPersona, 
             const isFailure = test?.status === 'error' || test?.status === 'warn'
             const showCallout = Boolean(isFailure && test && dismissedErrorKeys[persona.id] !== test.message)
             const isCopied = copiedPersonaId === persona.id
+            const allowlistHosts = persona.originAllowlist.map(safeHost).filter(Boolean).join(', ')
+            const metaLine = [
+              `Allowlist: ${allowlistHosts || 'none'}`,
+              test?.status === 'ok' ? `Last check: ${test.message}` : '',
+            ].filter(Boolean).join(' · ')
             return (
               <div key={persona.id} className="border-b border-line">
                 <div className="flex min-h-[44px] items-center justify-between gap-3 px-1 py-2 transition-colors hover:bg-hover max-[720px]:flex-wrap max-[720px]:gap-y-1">
@@ -322,25 +333,30 @@ export function ProjectPersonasTab({ data, assets, personaTests, onTestPersona, 
                         <Badge
                           variant={testVariant}
                           className={testVariant === 'neutral' ? 'bg-sunk' : undefined}
-                          title={isFailure ? test.message : undefined}
+                          title={isFailure || test.status === 'ok' ? test.message : undefined}
                         >
-                          {formatPersonaTestStatusLabel(test)}
+                          {/* The badge carries the verdict; the check detail stays on the row's meta line. */}
+                          {test.status === 'ok' ? 'Verified' : formatPersonaTestStatusLabel(test)}
                         </Badge>
                       )}
                     </div>
-                    <div className="text-[12px] text-fg-subtle [overflow-wrap:anywhere]">
-                      Allowlist: {persona.originAllowlist.map(safeHost).join(', ')}
+                    <div className="text-[12px] text-fg-subtle [overflow-wrap:anywhere]" data-slot="persona-meta">
+                      {metaLine}
                     </div>
                   </div>
                   <div className="flex flex-none items-center gap-2 max-[720px]:min-w-0 max-[720px]:max-w-full max-[720px]:basis-full max-[720px]:flex-wrap max-[720px]:gap-1" data-slot="persona-row-actions">
+                    {/* Stable label + min width so the row's actions never shift; the badge carries the result. */}
                     <Button
                       type="button"
                       variant="ghost"
-                      className="pointer-coarse:after:inset-x-0"
+                      className="min-w-[104px] pointer-coarse:after:inset-x-0"
+                      data-slot="persona-verify"
+                      data-verify-status={test?.status ?? 'idle'}
+                      aria-busy={test?.status === 'testing' ? true : undefined}
                       disabled={test?.status === 'testing'}
                       onClick={() => handleRetryPersona(persona)}
                     >
-                      {test?.status === 'testing' ? 'Verifying…' : test?.status === 'ok' ? 'Verify sign-in ✓' : 'Verify sign-in'}
+                      Verify sign-in
                     </Button>
                     <Button
                       type="button"
@@ -418,6 +434,11 @@ export function ProjectPersonasTab({ data, assets, personaTests, onTestPersona, 
                         <Icon name="close" size={13} />
                       </Button>
                     </div>
+                    {copyFailedPersonaId === persona.id && (
+                      <p role="status" data-slot="persona-copy-failed" className="m-0 basis-full text-[12px] text-fg-muted">
+                        Copy unavailable — select the text manually.
+                      </p>
+                    )}
                   </div>
                 )}
               </div>

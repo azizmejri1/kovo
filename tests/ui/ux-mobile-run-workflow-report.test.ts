@@ -429,7 +429,7 @@ describe('UX-B run shell geometry + hydration (Playwright, America/Los_Angeles)'
             await settle(page)
             const pane = await page.locator('aside[aria-label="Inspector"]').boundingBox()
             assert.ok(pane && pane.x >= -1 && pane.x + pane.width <= combo.width + 1, `inspector sheet fits the viewport: ${JSON.stringify(pane)}`)
-            await page.locator('aside[aria-label="Inspector"]').getByRole('link', { name: /Open full page/ }).waitFor({ state: 'visible' })
+            await page.locator('aside[aria-label="Inspector"]').getByRole('button', { name: 'Copy worker link' }).waitFor({ state: 'visible' })
             assert.equal((await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)), true)
             await shot(page, `worker-sheet-${label(combo)}`)
           }

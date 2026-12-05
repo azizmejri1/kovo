@@ -45,6 +45,34 @@ export function isBrowserConnected(browser: PlaywrightBrowserLike | null): boole
   return true
 }
 
+/** Upper bound on the best-effort `about:blank` navigation when a lease is released. */
+const LEASE_RELEASE_BLANK_NAV_TIMEOUT_MS = 2_000
+
+function severBindingSockets(runtime: PooledRuntime): void {
+  try {
+    runtime.proxyBinding.severAll()
+  } catch {
+    /* best-effort: unregister() on close severs again */
+  }
+}
+
+/**
+ * Lease isolation: before the grant is cleared, sever every open proxy socket of this context
+ * (`CONNECT` / WebSocket tunnels stay open past per-request grant checks), navigate the page away
+ * so no in-flight document re-dials under the next lease, and drop the WebSocket capture.
+ */
+async function severLeaseTunnels(runtime: PooledRuntime): Promise<void> {
+  severBindingSockets(runtime)
+  if (!runtime.closed) {
+    try {
+      await runtime.page.goto('about:blank', { timeout: LEASE_RELEASE_BLANK_NAV_TIMEOUT_MS })
+    } catch {
+      /* best-effort: a closed or crashed page has no live document to re-dial from */
+    }
+  }
+  runtime.sockets.clear()
+}
+
 export interface PooledRuntime {
   key: string
   runId: string | undefined
@@ -477,11 +505,14 @@ export abstract class ScopedBrowserPool implements AsyncDisposable {
   protected async releaseRuntimeLease(runtime: PooledRuntime, owner: symbol): Promise<void> {
     // Ownership-checked release: a caller that does not own the lease can never clobber an active visit.
     if (runtime.leaseOwner !== owner) return
+    await severLeaseTunnels(runtime)
     runtime.active = null
     runtime.activeGrant = null
     runtime.activeAllowLocalLab = false
     runtime.activeAttestor = null
     runtime.leaseOwner = null
+    // Second sever after the grant is cleared closes any tunnel opened during the blank navigation.
+    severBindingSockets(runtime)
     runtime.activeLeases = Math.max(0, runtime.activeLeases - 1)
     runtime.lastUsed = Date.now()
     if (runtime.runId) {

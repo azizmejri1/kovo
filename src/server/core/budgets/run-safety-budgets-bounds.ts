@@ -8,6 +8,14 @@ import { defaultRuntimeEnv } from '../fx/runtime-env.ts'
 
 const POSITIVE_INT_RE = /^\d+$/
 
+/**
+ * DoS ceiling on one `EgressGateway` loopback-proxied flow (a `CONNECT` tunnel or a plain-HTTP exchange): 10 minutes.
+ * Enforced on top of the per-socket idle timeout so a chatty long-lived tunnel can never pin sockets, file
+ * descriptors, and kill-switch registrations past it. Hitting it records a structured `tunnel_lifetime_exceeded`
+ * egress denial (`onDenied`) before both legs are destroyed — never a silent close.
+ */
+export const DEFAULT_MAX_TUNNEL_LIFETIME_MS = 10 * 60_000
+
 export function clampBoundedInt(value: number, hardMax: number): number {
   const safeMax = Math.max(1, Math.floor(hardMax))
   return Math.max(1, Math.min(safeMax, Math.floor(value)))

@@ -11,11 +11,11 @@ import { test } from 'node:test'
 import * as facade from '../src/server/runtime/sandbox/untrusted-compute-pool.ts'
 import * as contract from '../src/server/runtime/sandbox/untrusted-compute-pool-contract.ts'
 import * as core from '../src/server/runtime/sandbox/untrusted-compute-pool-core.ts'
-import * as parsers from '../src/server/runtime/sandbox/untrusted-compute-pool-parsers.ts'
 import * as searchRepo from '../src/server/runtime/sandbox/untrusted-compute-pool-search-repo.ts'
+import * as parsers from '../src/server/discovery/providers/phase0/surface-parsers.ts'
 
 test('facade re-exports the identical sub-module bindings', () => {
-  const modules: ReadonlyArray<Record<string, unknown>> = [contract, core, parsers, searchRepo]
+  const modules: ReadonlyArray<Record<string, unknown>> = [contract, core, searchRepo]
   let reexported = 0
   for (const mod of modules) {
     for (const [name, value] of Object.entries(mod)) {
@@ -28,7 +28,10 @@ test('facade re-exports the identical sub-module bindings', () => {
       reexported += 1
     }
   }
-  assert.equal(reexported, 17)
+  assert.equal(reexported, 13)
+  // The pure surface parsers moved to discovery (`phase0/surface-parsers.ts`); runtime no longer re-exports them.
+  for (const name of Object.keys(parsers))
+    assert.equal(name in facade, false, `facade must not re-export ${name}`)
   assert.equal(facade.UntrustedComputePool, core.UntrustedComputePool)
   assert.equal(facade.executeSearchRepoScan, searchRepo.executeSearchRepoScan)
   assert.equal(facade.DEFAULT_UNTRUSTED_MAX_QUEUE_SIZE, 64)
@@ -54,13 +57,16 @@ test('moved pool admission control rejects before any worker is spawned', async 
 })
 
 test('moved pure parsers keep their bounded behavior', () => {
-  assert.deepEqual(facade.parseJsonOrYaml('openapi: 3.0.0\npaths:\n  /a:\n    get: {}\n'), {
+  assert.deepEqual(parsers.parseJsonOrYaml('openapi: 3.0.0\npaths:\n  /a:\n    get: {}\n'), {
     openapi: '3.0.0',
     paths: { '/a': { get: {} } },
   })
-  assert.equal(facade.sanitizeSameOriginPath('#/admin/users', 'https://app.test'), '/#/admin/users')
-  assert.equal(facade.sanitizeSameOriginPath('https://other.test/x', 'https://app.test'), null)
-  const surface = facade.extractHtmlLinksAndScripts(
+  assert.equal(
+    parsers.sanitizeSameOriginPath('#/admin/users', 'https://app.test'),
+    '/#/admin/users',
+  )
+  assert.equal(parsers.sanitizeSameOriginPath('https://other.test/x', 'https://app.test'), null)
+  const surface = parsers.extractHtmlLinksAndScripts(
     '<a href="/docs">d</a><a href="/logo.png">l</a><form method="post"><input name="q"></form>',
     'https://app.test',
   )

@@ -26,8 +26,8 @@ import {
   UntrustedComputeTimeoutError,
   UntrustedComputeWorkerError,
   closeSharedUntrustedComputePool,
-  jsHarvestInWorker,
 } from '../src/server/runtime/sandbox/untrusted-compute-pool.ts'
+import { jsHarvestInWorker } from '../src/server/discovery/providers/phase0/untrusted-tasks.ts'
 import {
   exceedsJsAstNestingDepth,
   jsHarvest,

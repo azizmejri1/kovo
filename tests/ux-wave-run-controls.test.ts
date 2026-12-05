@@ -419,7 +419,7 @@ test('Header and Consent/ScopeOverlay structural invariants hold cleanly', () =>
 
   const consentSrc = readFileSync(join(REPO_ROOT, 'src/components/run/views/consent.tsx'), 'utf8')
   assert.doesNotMatch(consentSrc, /workerMaxTurns|workerConcurrency/, 'ScopeCard KV must omit Workers / Max turns')
-  assert.match(consentSrc, /\{!discovery && <button[\s\S]*?\{editing \? 'Reset' : 'Edit scope'\}/, 'Edit scope button must be hidden during phase === consent')
+  assert.match(consentSrc, /\{!discovery && <button[\s\S]*?\{editing \? 'Reset hosts' : 'Edit scope'\}/, 'Edit scope button must be hidden during phase === consent')
   assert.match(consentSrc, /<ScopeCard[\s\S]*?inDialog[\s\S]*?scopeOnly/, 'ScopeOverlay must render scopeOnly (hosts + personas + tier only)')
   assert.match(consentSrc, /await send\(command\)[\s\S]*?overlays\.closeScope\(\)/, 'ScopeOverlay must commit BEFORE closing modal')
   assert.match(consentSrc, /Reload latest scope/, 'ScopeOverlay must offer inline 1-click Reload latest scope on revision conflict')

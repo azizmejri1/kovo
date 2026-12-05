@@ -30,6 +30,9 @@ import {
   parseRepoFullName,
   withRepoOperationLock,
 } from './github-repo-sync-helpers.ts'
+import { listMountedRepos } from '../static-workspace-snapshot.ts'
+
+export { listMountedRepos }
 
 const safeSegmentPattern = /^[a-zA-Z0-9_.-]{1,128}$/
 export const activeStagingDirs = new Set<string>()
@@ -143,42 +146,6 @@ export function projectReposDir(dataDir: string, projectId: string): string {
     throw new Error(`Invalid project ID for repository directory: "${projectId}".`)
   }
   return join(dataDir, 'repos', projectId)
-}
-
-export function listMountedRepos(reposDir: string): string[] {
-  if (!reposDir || /[\0,\r\n]/.test(reposDir) || !existsSync(reposDir)) return []
-  let rootStat
-  try {
-    rootStat = lstatSync(reposDir)
-  } catch {
-    return []
-  }
-  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return []
-
-  const mounted: string[] = []
-  let owners
-  try {
-    owners = readdirSync(reposDir, { withFileTypes: true })
-  } catch {
-    return []
-  }
-  for (const ownerEntry of owners) {
-    if (ownerEntry.name.startsWith('.') || !safeSegmentPattern.test(ownerEntry.name)) continue
-    if (!ownerEntry.isDirectory() || ownerEntry.isSymbolicLink()) continue
-    const ownerPath = join(reposDir, ownerEntry.name)
-    let repos
-    try {
-      repos = readdirSync(ownerPath, { withFileTypes: true })
-    } catch {
-      continue
-    }
-    for (const repoEntry of repos) {
-      if (repoEntry.name.startsWith('.') || !safeSegmentPattern.test(repoEntry.name)) continue
-      if (!repoEntry.isDirectory() || repoEntry.isSymbolicLink()) continue
-      mounted.push(`/repos/${ownerEntry.name}/${repoEntry.name}`)
-    }
-  }
-  return mounted.sort()
 }
 
 function resolveMeasureOptions(dirPath: string, options: MeasureDirectoryOptions = {}) {
