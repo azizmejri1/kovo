@@ -1,7 +1,8 @@
 /**
  * Remediation patch workflow facade: author -> reviewer -> Gate-6 dynamic retest orchestration, plus the
  * multi-hop CompositeProofReceipt DAG patch-retest public surface. The stages live in sibling modules
- * (`patch-workflow-{types,git,context,generate,validate}.ts`); this module re-exports their public API
+ * (`patch-workflow-*.ts`: types, git, persist, context, replay-state, generate, hop-targets, validate,
+ * composite, composite-hops); this module re-exports their public API
  * unchanged and keeps the confirmation-kernel value bindings, which it hands to the stages through the
  * `PatchWorkflowHostPort` bound below.
  */
@@ -34,9 +35,10 @@ import { extractJsonBlock, makeFreshProviderCall } from './patch-workflow-genera
 import {
   SKIP_SCAN_DIRS, buildIdentityDiffForDir, buildUnifiedDiffFromSnippet, collectHdrTokens, collectLeafTokens,
   computeCompositeRetestProofDigest, copyRepoTreeWithoutSymlinks, hasValidCompositeProofDigest, is2xx, isSymlink,
-  normalizeRepoRelPath, persistProposalGate6CompositeArtifact, readRegularFileNoFollow, resolvePersistedCompositeProofForGate6,
-  restoreWorkspaceSnapshot, safeReadRepoFile, validateRepoPath, workspaceMatchesBackupForPaths,
+  normalizeRepoRelPath, readRegularFileNoFollow, restoreWorkspaceSnapshot, safeReadRepoFile, validateRepoPath,
+  workspaceMatchesBackupForPaths,
 } from './patch-workflow-git.ts'
+import { persistProposalGate6CompositeArtifact, resolvePersistedCompositeProofForGate6 } from './patch-workflow-persist.ts'
 import {
   authorOutputSchema, bindPatchWorkflowHostPort, reviewerOutputSchema, type BrokerCompositeReplayContext,
   type CallerCompatibility, type CompositePatchClosureSummary, type CompositePatchRetestProof, type CompositePatchRetestVerdict,
@@ -45,7 +47,8 @@ import {
   type PatchLlmCall, type PatchProposalResult,
   type PatchReviewOutput, type PatchStatus, type PatchWorkflowParams, type SynthesizedBaselineCaller,
 } from './patch-workflow-types.ts'
-import { retestCompositeChainPatch, verifyPatchApplicability } from './patch-workflow-validate.ts'
+import { retestCompositeChainPatch } from './patch-workflow-composite.ts'
+import { verifyPatchApplicability } from './patch-workflow-validate.ts'
 
 export type {
   PatchStatus, CallerCompatibility, DynamicRetestVerdict, PatchCodeLocation, CoverageInventoryEntry, PatchSyntaxCheckResult,
@@ -58,7 +61,8 @@ export type {
 export {
   copyRepoTreeWithoutSymlinks, buildUnifiedDiffFromSnippet, computeCompositeRetestProofDigest, toPortablePatchRetestProof,
 } from './patch-workflow-git.ts'
-export { verifyStaticAstPostPatch, verifyPatchApplicability, retestCompositeChainPatch } from './patch-workflow-validate.ts'
+export { verifyStaticAstPostPatch, verifyPatchApplicability } from './patch-workflow-validate.ts'
+export { retestCompositeChainPatch } from './patch-workflow-composite.ts'
 
 const MAX_FULL_FILE_CONTEXT_CHARS = 48_000
 const CONTEXT_HEADER_LINES = 40
