@@ -17,10 +17,10 @@ import { buildCompositeVerifyOptionsFromGrant } from '../verify/script/agent-scr
 import {
   buildReplayedCompositeReceipt,
   createRetestTranscript,
+  runReplayedCompositeReceiptCheck,
   runRetestHopStage,
   snapshotRetestTranscript,
   verdictFromReplayVerification,
-  verifyReplayedCompositeReceipt,
   type CompositeDag,
   type RetestEmitters,
   type RetestFinalizeOpts,
@@ -534,7 +534,7 @@ export async function retestCompositeChainPatch(
   if (readbackProof) return readbackProof
 
   const replayedReceipt = buildReplayedCompositeReceipt(receipt, st)
-  const verification = verifyReplayedCompositeReceipt(replayedReceipt, st, verifyOptions)
+  const verification = runReplayedCompositeReceiptCheck(replayedReceipt, st, verifyOptions)
   return verdictFromReplayVerification({
     receipt,
     replayedReceipt,

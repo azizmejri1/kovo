@@ -618,7 +618,7 @@ function remapReplayedCausalEdges(
 }
 
 /** Verifies the replayed receipt against the fresh transcript (verified edges capped to the receipt's). */
-export function verifyReplayedCompositeReceipt(
+export function runReplayedCompositeReceiptCheck(
   replayedReceipt: CompositeProofReceipt,
   st: RetestTranscript,
   verifyOptions: CompositeVerifyOptions | undefined,
