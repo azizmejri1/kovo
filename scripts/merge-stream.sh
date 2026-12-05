@@ -289,6 +289,8 @@ fi
 
 STATE_DIR="${KOVO_GATE_STATE_DIR:-${HOME}/.config/kovo}"
 LOCK_FILE="${STATE_DIR}/main-red.lock"
+# ci-auto-heal's per-run classifications (default: same dir as main-red.lock, as ci-auto-heal does).
+CI_HEAL_STATE_DIR="${KOVO_CI_HEAL_STATE_DIR:-$STATE_DIR}"
 
 json_escape() {
   local s="$1"
@@ -446,12 +448,25 @@ else
   setup_quiet_log "${STREAM_REF:-${BASE_REF}-clear-red-lock}"
 fi
 
+# ci_local_green_timeout <runId> <runAttempt>: exit 0 iff ci-auto-heal classified this exact run
+# attempt LOCAL_GREEN_CI_TIMEOUT (a pure GHA timeout whose timed-out test files all pass locally).
+ci_local_green_timeout() {
+  node -e '
+    try {
+      const s = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+      const c = s && s.runs && s.runs[process.argv[2]] && s.runs[process.argv[2]].classification;
+      process.exit(c && c.status === "LOCAL_GREEN_CI_TIMEOUT" && Number(c.runAttempt) === Number(process.argv[3]) ? 0 : 1);
+    } catch { process.exit(1) }
+  ' "${CI_HEAL_STATE_DIR}/ci-heal-state.json" "$1" "$2" 2>/dev/null
+}
+
 # 0. Query GitHub Actions verify.yml status on BASE_REF and auto-set main-red.lock on failure.
-#    (Identical for single-branch and --train mode.)
+#    (Identical for single-branch and --train mode.) Never lock on a GHA-only timeout whose test files
+#    pass locally: an unclassified failed run is first classified by `ci-auto-heal.mjs --check`.
 if [[ "$CLEAR_RED_LOCK" -eq 0 && "$SKIP_CI_CHECK" != "1" ]]; then
   if command -v "$GH_BIN" >/dev/null 2>&1 || [[ -x "$GH_BIN" ]]; then
     set +e
-    ci_raw="$("$GH_BIN" run list --workflow verify.yml --branch "$BASE_REF" --event push --limit 10 --json conclusion,status,databaseId,headSha,createdAt 2>/dev/null)"
+    ci_raw="$("$GH_BIN" run list --workflow verify.yml --branch "$BASE_REF" --event push --limit 10 --json conclusion,status,databaseId,headSha,createdAt,attempt 2>/dev/null)"
     ci_rc=$?
     set -e
     if (( ci_rc == 0 )) && [[ -n "$ci_raw" ]]; then
@@ -465,12 +480,13 @@ if [[ "$CLEAR_RED_LOCK" -eq 0 && "$SKIP_CI_CHECK" != "1" ]]; then
             const live = runs.filter((r) => r && r.conclusion !== "cancelled" && r.conclusion !== "skipped");
             live.sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
             const r = live.find((x) => x.headSha && x.headSha === process.argv[2]) || live[0];
-            if (r) console.log(`${r.status === "completed" ? r.conclusion || "" : ""}|${r.status || ""}|${r.databaseId || ""}|${r.headSha || ""}`);
+            const attempt = r && Number.isInteger(Number(r.attempt)) && Number(r.attempt) >= 1 ? Number(r.attempt) : 1;
+            if (r) console.log(`${r.status === "completed" ? r.conclusion || "" : ""}|${r.status || ""}|${r.databaseId || ""}|${r.headSha || ""}|${attempt}`);
           }
         } catch {}
       ' "$ci_raw" "$BASE_SHA" 2>/dev/null || true)"
       if [[ -n "$ci_parsed" ]]; then
-        IFS='|' read -r ci_conclusion ci_status ci_run_id ci_head_sha <<< "$ci_parsed"
+        IFS='|' read -r ci_conclusion ci_status ci_run_id ci_head_sha ci_attempt <<< "$ci_parsed"
         # Never stamp the current BASE_SHA from an older failed run: when the failed run's headSha is a
         # strict ancestor of BASE_SHA (a newer commit has no run yet / fixed it), do not lock. The lock
         # records the failed run's own headSha (fallback BASE_SHA when gh omits it) and is written
@@ -480,7 +496,21 @@ if [[ "$CLEAR_RED_LOCK" -eq 0 && "$SKIP_CI_CHECK" != "1" ]]; then
           && git -C "$REPO_ROOT" merge-base --is-ancestor "$ci_head_sha" "$BASE_SHA" 2>/dev/null; then
           ci_stale=1
         fi
-        if [[ "$ci_conclusion" == "failure" ]] && (( ci_stale == 0 )); then
+        ci_local_green=0
+        if [[ "$ci_conclusion" == "failure" ]] && (( ci_stale == 0 )) && [[ "$ci_run_id" =~ ^[0-9]+$ ]]; then
+          if ! ci_local_green_timeout "$ci_run_id" "${ci_attempt:-1}" && [[ -f "${SCRIPT_DIR}/ci-auto-heal.mjs" ]]; then
+            # Not yet classified: let ci-auto-heal (the single classifier) re-run timed-out files locally.
+            KOVO_GATE_STATE_DIR="$STATE_DIR" KOVO_CI_HEAL_STATE_DIR="$CI_HEAL_STATE_DIR" KOVO_GH_BIN="$GH_BIN" \
+              node "${SCRIPT_DIR}/ci-auto-heal.mjs" --check --json --root "$REPO_ROOT" --branch "$BASE_REF" >/dev/null 2>&1 || true
+          fi
+          ci_local_green_timeout "$ci_run_id" "${ci_attempt:-1}" && ci_local_green=1
+        fi
+        if (( ci_local_green == 1 )); then
+          echo "merge-stream: notice — CI run #${ci_run_id} failed only on GHA timeouts whose test files pass locally (LOCAL_GREEN_CI_TIMEOUT); not locking main" >&2
+          if [[ -f "$LOCK_FILE" ]] && grep -Eq "^reason=CI [^ ]+ run #${ci_run_id} concluded" "$LOCK_FILE" 2>/dev/null; then
+            rm -f -- "$LOCK_FILE"
+          fi
+        elif [[ "$ci_conclusion" == "failure" ]] && (( ci_stale == 0 )); then
           mkdir -p "$STATE_DIR"
           ci_reason="CI verify.yml run #${ci_run_id:-unknown} concluded failure on ${BASE_REF}"
           ci_lock_tmp="${LOCK_FILE}.tmp.$$"
