@@ -12,6 +12,12 @@
  *      `TIMEOUT (>`, zero assertion/compile/lint evidence) on runAttempt 1 -> rerun once
  *      (RERUN_TRANSIENT, reason `pure_timeout_flake`) WITHOUT writing `main-red.lock`; a timeout
  *      reproduced on attempt >= 2 locks and heals like any real failure;
+ *   a''. pure timeout whose timed-out test files ALL PASS locally (`npx tsx --test <file>` at the local
+ *      25000ms / 55s budgets, on a checkout containing the run's headSha) -> LOCAL_GREEN_CI_TIMEOUT:
+ *      never writes `main-red.lock` (clears one stamped for this exact runId), reruns failed jobs on
+ *      runAttempt 1, exits 0, and records `runs[<id>].classification` for merge-stream's ci_check.
+ *      A timed-out file that also fails/times out locally locks and heals like any real failure;
+ *      an unverifiable timeout (no/missing/too many files, stale checkout) keeps the a' ladder;
  *   b. real failure -> Claude Opus 5.5 fix via `scripts/kovo-dispatch.mjs` on
  *      `agents/ci-heal-<runId>`; if the branch touches a confirmation-kernel file
  *      (`scripts/kernel-manifest.json`), a fresh Opus R3-05 review session adds a rejecting FP pin
@@ -46,6 +52,10 @@ export const MAX_FAILING_TESTS = 25
 export const MAX_SUSPECT_COMMITS = 20
 export const MAX_LOG_BYTES = 16 * 1024 * 1024
 export const HEAL_MODEL_ID = 'claude-opus-5-5'
+// Local re-verification of GHA-only timeouts runs at the LOCAL fast budgets (never the 2x CI ones).
+export const MAX_LOCAL_VERIFY_FILES = 8
+export const LOCAL_CASE_TIMEOUT_MS = 25_000
+export const LOCAL_FILE_TIMEOUT_MS = 55_000
 const IGNORED_CONCLUSIONS = new Set(['cancelled', 'skipped'])
 const FAILED_CONCLUSIONS = new Set(['failure', 'timed_out', 'startup_failure'])
 const RUNNER_LOST_RE = /lost communication with the server|hosted runner encountered an error|runner has received a shutdown signal|The operation was canceled\.?$|job was not acquired by Runner/i
@@ -62,6 +72,8 @@ const NON_TIMEOUT_FAILURE_RE =
 // run-fast-tests failing-file line: `FAIL tests/x.test.ts (1 unlisted / 4 cases, 120ms) — <reason>`.
 const FAIL_FILE_REASON_RE = /^\s*FAIL (?:\[[^\]]*\] )?tests\/\S+ \([^)]*\) — (.*)$/
 const TEST_STEP_RE = /\b(?:test|tests|suites?|shard)\b/i
+const TEST_FILE_PATH_RE = /\btests\/[\w./-]+?\.test\.tsx?(?![\w.])/g
+const LOCK_RUN_ID_RE = /^reason=CI \S+ run #(\d+) concluded\b/m
 
 export const USAGE = `Usage: node scripts/ci-auto-heal.mjs [--check | --heal] [options]
 
@@ -131,8 +143,11 @@ export function resolvePaths(env = process.env) {
 }
 
 export function defaultExec(cmd, args, opts = {}) {
-  const r = spawnSync(cmd, args, { cwd: opts.cwd, encoding: 'utf8', maxBuffer: opts.maxBuffer ?? MAX_LOG_BYTES, stdio: ['ignore', 'pipe', opts.inheritStderr ? 'inherit' : 'pipe'], env: opts.env })
-  return { code: r.status ?? (r.error ? 1 : 0), stdout: r.stdout ?? '', stderr: r.stderr ?? '' }
+  const stdio = ['ignore', 'pipe', opts.inheritStderr ? 'inherit' : 'pipe']
+  const maxBuffer = opts.maxBuffer ?? MAX_LOG_BYTES
+  const r = spawnSync(cmd, args, { cwd: opts.cwd, encoding: 'utf8', maxBuffer, stdio, env: opts.env, timeout: opts.timeout })
+  // A signal kill (incl. `timeout`) has status null: never report it as exit 0.
+  return { code: r.status ?? (r.error || r.signal ? 1 : 0), stdout: r.stdout ?? '', stderr: r.stderr ?? '' }
 }
 
 /** Pick the newest non-cancelled run and classify it. Pure. */
@@ -252,6 +267,46 @@ export function isPureTimeoutFlake(failureSummary) {
   return steps.every((st) => TEST_STEP_RE.test(String(st)) && !NON_TIMEOUT_FAILURE_RE.test(String(st)))
 }
 
+/**
+ * Timed-out test files (`tests/**\/*.test.ts[x]`) named in a pure-timeout failure log. Accepts the
+ * same input shapes as `isPureTimeoutFlake`. Sorted, de-duplicated, traversal-free. Pure.
+ */
+export function extractTimedOutTestFiles(failureSummary) {
+  const isObj = failureSummary && typeof failureSummary === 'object' && !Array.isArray(failureSummary)
+  const log = isObj ? failureSummary.log : failureSummary
+  const raw = redact(Array.isArray(log) ? log.join('\n') : String(log ?? ''))
+  const files = new Set()
+  for (const m of raw.matchAll(TEST_FILE_PATH_RE)) if (!m[0].split('/').includes('..')) files.add(m[0])
+  return [...files].sort()
+}
+
+/**
+ * Re-run GHA-timed-out test files locally at the fast local budgets. Verdicts: `local_green` (every
+ * file passed), `local_fail` (any file failed or timed out locally: a real red), or `unverifiable`
+ * (no files, too many, missing locally, or the checkout lacks the run's headSha). Never throws.
+ */
+export function verifyTimedOutFilesLocally({ exec, root, headSha, files }) {
+  const out = (verdict, reason, extra = {}) => ({ verdict, reason, files, ...extra })
+  if (files.length === 0) return out('unverifiable', 'no_timed_out_test_files')
+  if (files.length > MAX_LOCAL_VERIFY_FILES) return out('unverifiable', 'too_many_timed_out_files')
+  const missing = files.filter((f) => !existsSync(join(root, f)))
+  if (missing.length > 0) return out('unverifiable', 'test_file_missing_locally', { missing })
+  const localHead = gitLines(exec, root, ['rev-parse', 'HEAD'])[0] ?? ''
+  if (!/^[0-9a-f]{7,40}$/.test(String(headSha)) || exec('git', ['-C', root, 'merge-base', '--is-ancestor', headSha, 'HEAD']).code !== 0) {
+    return out('unverifiable', 'local_checkout_lacks_run_head', { localHead })
+  }
+  const results = []
+  for (const file of files) {
+    const t0 = Date.now()
+    const args = ['tsx', '--test', `--test-timeout=${LOCAL_CASE_TIMEOUT_MS}`, file]
+    const r = exec('npx', args, { cwd: root, timeout: LOCAL_FILE_TIMEOUT_MS, maxBuffer: 32 * 1024 * 1024 })
+    results.push({ file, code: r.code, ms: Date.now() - t0 })
+  }
+  const failed = results.filter((r) => r.code !== 0).map((r) => r.file)
+  if (failed.length > 0) return out('local_fail', 'timed_out_file_fails_locally', { localHead, results, failedLocally: failed })
+  return out('local_green', 'all_timed_out_files_pass_locally', { localHead, results })
+}
+
 export function loadState(paths) {
   try {
     const s = JSON.parse(readFileSync(paths.stateFile, 'utf8'))
@@ -284,6 +339,13 @@ export function saveState(paths, state) {
 function appendEvent(paths, now, event) {
   mkdirSync(paths.stateDir, { recursive: true })
   appendFileSync(paths.logFile, `${JSON.stringify({ at: now(), ...event })}\n`, { mode: 0o600 })
+}
+
+/** runId a ci_check / ci_auto_heal lock was stamped for (`reason=CI <wf> run #<id> concluded ...`). */
+function readLockRunId(lockFile) {
+  if (!existsSync(lockFile)) return null
+  const m = LOCK_RUN_ID_RE.exec(readFileSync(lockFile, 'utf8'))
+  return m ? m[1] : null
 }
 
 function readLockSha(lockFile) {
@@ -472,20 +534,67 @@ export function runCiAutoHeal(opts, deps = {}) {
   // only a reproduced timeout (runAttempt >= 2) or any non-timeout failure takes the red lock.
   const runAttempt = Number.isInteger(Number(run.attempt)) && Number(run.attempt) >= 1 ? Number(run.attempt) : 1
   const failedSteps = dossier.failedJobs.flatMap((j) => j.failedSteps)
-  const timeoutFlake = !dossier.transient && runAttempt < 2 && rs.rerunCount < 1 && isPureTimeoutFlake({ log: logRes.stdout, failedSteps })
+  const pureTimeout = !dossier.transient && isPureTimeoutFlake({ log: logRes.stdout, failedSteps })
+  // A pure GHA timeout is re-run locally (cached per runId + attempt) before main is ever locked.
+  let localVerify = null
+  if (pureTimeout) {
+    const cached = rs.localVerify
+    const reusable = cached && cached.runAttempt === runAttempt && cached.headSha === run.headSha && cached.verdict !== 'unverifiable'
+    const verifyLocally = () => {
+      const files = extractTimedOutTestFiles(logRes.stdout)
+      const verdict = verifyTimedOutFilesLocally({ exec, root, headSha: run.headSha, files })
+      return { ...verdict, runAttempt, headSha: run.headSha, at: now() }
+    }
+    localVerify = reusable ? cached : verifyLocally()
+    rs.localVerify = localVerify
+  } else delete rs.localVerify
+  const localGreen = localVerify?.verdict === 'local_green'
+  const localRed = localVerify?.verdict === 'local_fail'
+  // Unverifiable pure timeouts keep the attempt-1 rerun-without-lock ladder.
+  const timeoutFlake = pureTimeout && !localGreen && !localRed && runAttempt < 2 && rs.rerunCount < 1
+  const classificationStatus = localGreen ? 'LOCAL_GREEN_CI_TIMEOUT' : localRed ? 'LOCAL_RED_CI_TIMEOUT' : timeoutFlake ? 'PURE_TIMEOUT_UNVERIFIED' : 'RED'
+  rs.classification = { status: classificationStatus, runAttempt, headSha: run.headSha, at: now() }
   const ensureLock = () => {
     if (dry || existsSync(paths.lockFile)) return
     const reason = `CI ${opts.workflow} run #${runId} concluded ${run.conclusion} on ${opts.branch}`
     const lockBody = `locked_at=${now()}\nbase=${opts.branch}\nsha=${run.headSha}\nreason=${reason}\nsource=ci_auto_heal\n`
     writeFileAtomic(paths.lockFile, lockBody, 0o644)
   }
-  if (!timeoutFlake) ensureLock()
+  if (!timeoutFlake && !localGreen) ensureLock()
   const persist = () => { if (!dry) saveState(paths, state) }
+  if (localGreen) return localGreenCiTimeout()
   if (opts.mode === 'check') {
     persist()
     const flakeTag = timeoutFlake ? { pureTimeoutFlake: true, runAttempt } : {}
     event({ type: 'failed', ...base, transient: dossier.transient, ...flakeTag, ...summary(dossier) })
     return { code: EXIT.RED, result: { status: 'FAILED', ...base, dossier } }
+  }
+
+  // (a'') GHA-only timeout that passes locally: never lock main; clear a lock stamped for this run,
+  // rerun failed jobs once on attempt 1 (--heal only), and exit 0.
+  function localGreenCiTimeout() {
+    let lockCleared = false
+    if (readLockRunId(paths.lockFile) === runId) {
+      if (!dry) rmSync(paths.lockFile, { force: true })
+      lockCleared = true
+    }
+    let rerunQueued = false
+    let rerunError = null
+    if (opts.mode === 'heal' && runAttempt === 1 && rs.rerunCount < 1 && !dry) {
+      const rr = exec(gh, ['run', 'rerun', runId, '--repo', opts.repo, '--failed'])
+      if (rr.code === 0) {
+        rs.rerunCount += 1
+        rerunQueued = true
+      } else rerunError = 'rerun_failed'
+    }
+    persist()
+    const localVerifiedFiles = localVerify.files
+    const localHead = localVerify.localHead ?? null
+    const out = { status: 'LOCAL_GREEN_CI_TIMEOUT', ...base, runAttempt, localVerifiedFiles, localHead }
+    Object.assign(out, { rerunQueued, lockCleared, dryRun: dry })
+    if (rerunError) out.rerunError = rerunError
+    event({ type: 'local_green_ci_timeout', ...out })
+    return { code: EXIT.OK, result: out }
   }
 
   const escalate = (reason) => {
