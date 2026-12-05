@@ -178,13 +178,14 @@ test('default-ON engine flow: matrix sweep -> lead-market specialists -> focused
         ]
         // 1st attempt hits the kernel and records the PERMANENT non-recoverable reject.
         case 2: return [{ tool: 'verify_chain', terminalExchangeId: 'ex_1', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction]
-        // Retries on the same route + oracle must short-circuit from the cache (no verifier call).
-        case 3: return [
+        // The matrix sweep already confirmed PATCH /membership: the ledger must dedup without a verifier call.
+        case 3: return [{ tool: 'verify_chain', terminalExchangeId: 'ex_2', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction]
+        // Retries on the same route + oracle must short-circuit from the cache (no verifier call); the 2nd identical
+        // zero-evidence reject trips the VerdictGate, which ends the branch and advances the frontier.
+        case 4: return [
           { tool: 'verify_chain', terminalExchangeId: 'ex_1', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
           { tool: 'verify_chain', terminalExchangeId: 'ex_1', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
         ]
-        // The matrix sweep already confirmed PATCH /membership: the ledger must dedup without a verifier call.
-        case 4: return [{ tool: 'verify_chain', terminalExchangeId: 'ex_2', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction]
         default: return [{ tool: 'complete', summary: 'default-ON lead settled' }]
       }
     },
@@ -203,7 +204,7 @@ test('default-ON engine flow: matrix sweep -> lead-market specialists -> focused
     assert.ok(r.toolNames.includes('submit_specialist_leads'))
   }
   assert.equal(result.hunters?.summaries.find(h => h.lensId === 'authz_tenancy_sessions')?.stopReason, 'identical_call_stall', 'a hunter repeating the same lead set stalls out')
-  assert.ok(focusedReqs.length >= 5, `focused lead investigator must run all replayed turns, got ${focusedReqs.length}`)
+  assert.ok(focusedReqs.length >= 4, `focused lead investigator must run all 4 replayed turns (the gate trip ends the branch), got ${focusedReqs.length}`)
   const firstSpecialist = timeline.indexOf('specialist'), firstFocused = timeline.indexOf('focused_turn_1')
   assert.ok(timeline.indexOf('matrix_confirmed') >= 0 && timeline.indexOf('matrix_confirmed') < firstSpecialist, `matrix sweep must precede specialists: ${timeline.join(' > ')}`)
   assert.ok(firstSpecialist < firstFocused, `specialists must precede the focused investigator: ${timeline.join(' > ')}`)

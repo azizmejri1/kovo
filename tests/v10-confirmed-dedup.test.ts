@@ -40,6 +40,9 @@ import {
 } from '../src/server/engine/option7-coordinator.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 import type { VerifyChainPreflightRejectEvent, VerifyChainPreflightSink } from '../src/server/verify/inline/live-tenancy-verifier.ts'
+import { pinToWaveAsset } from './helpers/wave-asset-driver.ts'
+import { withEnv } from './helpers/with-env.ts'
+import { BRANCH_ECONOMY_ENV_KEYS } from '../src/server/run-safety-budgets.ts'
 
 const ORIGIN = 'http://127.0.0.1:4666'
 const ORIGIN_B = 'http://127.0.0.1:4667'
@@ -243,7 +246,7 @@ test('3: runOption7V9Engine short-circuits duplicate verify_chain after matrix_s
         }
       }
     },
-    turnDriver: async req => {
+    turnDriver: pinToWaveAsset(async req => {
       phase = 'llm'
       turnRequests.push(req)
       if (req.turn === 1) {
@@ -267,7 +270,7 @@ test('3: runOption7V9Engine short-circuits duplicate verify_chain after matrix_s
         return [{ tool: 'verify_chain', terminalExchangeId: 'ex_2', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction]
       }
       return [{ tool: 'complete', summary: 'verified remaining endpoint' }]
-    },
+    }),
   })
 
   // Matrix sweep confirmed PATCH /membership upfront
@@ -592,6 +595,9 @@ test('6: Permanent non-recoverable reject cache matches ONLY permanent codes, sc
 })
 
 test('7: runOption7V9Engine short-circuits repeated permanent rejects (zero auto-choreo/verifier/structuralRejects), allows other oracles & recoverable retries, and clears between runs', async () => {
+  // The VerdictGate would end the branch at the 2nd identical reject; lift its reject budgets so the scripted retries
+  // reach the non-recoverable reject cache layer this test exercises.
+  using _gate = withEnv({ [BRANCH_ECONOMY_ENV_KEYS.maxIdenticalRejects]: '8', [BRANCH_ECONOMY_ENV_KEYS.maxTotalRejects]: '64' })
   const routes: GridRoute[] = [
     { routeKey: `${ORIGIN} POST /api/user-preferences`, origin: ORIGIN, method: 'POST', pathTemplate: '/api/user-preferences', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
     { routeKey: `${ORIGIN} POST /api/team/invite`, origin: ORIGIN, method: 'POST', pathTemplate: '/api/team/invite', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
@@ -650,7 +656,7 @@ test('7: runOption7V9Engine short-circuits repeated permanent rejects (zero auto
           if (e.tool === 'verify_chain') verifyOuts.push(JSON.parse(e.result) as Record<string, unknown>)
         }
       },
-      turnDriver: async req => {
+      turnDriver: pinToWaveAsset(async req => {
         turnRequests.push(req)
         if (req.turn === 1) {
           return [
@@ -689,7 +695,7 @@ test('7: runOption7V9Engine short-circuits repeated permanent rejects (zero auto
           ]
         }
         return [{ tool: 'complete', summary: 'done' }]
-      },
+      }),
     })
     return { res, verifierCalls, preflightRejects, verifyOuts, turnRequests, httpBeforeCachedRetries, httpAfterCachedRetries }
   }

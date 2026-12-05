@@ -27,6 +27,7 @@ import {
 import { runOption7V9Engine, type EngineHttpRequest, type InvestigatorAction, type Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 import { WORLD_BUILDER_WALL_CLOCK_DEFAULTS } from '../src/server/run-safety-budgets.ts'
+import { pinToWaveAsset } from './helpers/wave-asset-driver.ts'
 
 const act = (a: Record<string, unknown>): InvestigatorAction => a as unknown as InvestigatorAction
 const ORIGIN = 'http://app.c3p1.test'
@@ -195,11 +196,11 @@ async function runDirectOracleLoop(reason: string, actions: readonly Investigato
     principals: [principal('org_a_owner', 'org-a', 'owner'), principal('org_a_member', 'org-a', 'member')], allowedOrigins: [ORIGIN],
     transport: async () => ({ status: 200, exchangeId: `host_${++n}`, bodyText: '{"ok":true}' }), verifier,
     oracleHandlers: { mintCanary: async () => ({ token: `kovo_tc_${String(++n).padStart(32, '0')}`, httpUrl: '', url: '', dnsHost: '', listenerActive: false, dnsListenerActive: false, synthetic: true }) },
-    turnDriver: async req => {
+    turnDriver: pinToWaveAsset(async req => {
       for (const m of req.messages) if (m.role === 'tool') outputs.push(m.content)
       const next = actions[idx++]
       return next ? [next] : [act({ tool: 'complete', summary: 'done' })]
-    },
+    }),
     maxAssets: 1, maxTurnsPerBranch: actions.length + 2,
   })
   return { verifierCalls, capEvents, outputs }
@@ -219,12 +220,15 @@ test('S4: semantic rejects never brick an operation — new evidence (exchange o
   }
 })
 
-test('S4: a canary mint alone resets the identical-retry key (mint watermark), identical zero-evidence retries are still deduped', async () => {
+test('S4: a canary mint alone resets the identical-retry key (mint watermark), identical zero-evidence retries are still cut', async () => {
   const semantic = 'victim_mint_unbound: no host-minted victim_seed canary bound'
-  // verify x2 (no new evidence) -> 3rd blocked; mint_canary -> retry reaches the kernel again.
-  const r = await runDirectOracleLoop(semantic, [del(), verify(), verify(), verify(), mint(), verify()])
-  assert.equal(r.verifierCalls, 3, 'identical zero-evidence retry is deduped; the post-mint retry is not')
-  assert.equal(r.capEvents, 1)
+  // verify x2 with no new evidence: the 2nd identical reject trips the VerdictGate and ends the branch (3rd never sent).
+  const stuck = await runDirectOracleLoop(semantic, [del(), verify(), verify(), verify()])
+  assert.equal(stuck.verifierCalls, 2, 'identical zero-evidence retries are cut at the trip')
+  // mint_canary between retries opens a fresh evidence epoch: the post-mint retry reaches the kernel without tripping.
+  const repaired = await runDirectOracleLoop(semantic, [del(), verify(), mint(), verify(), verify()])
+  assert.equal(repaired.verifierCalls, 3, 'the post-mint retry is a repair, not an identical duplicate')
+  assert.equal(stuck.capEvents + repaired.capEvents, 0, 'the gate trip ends the loop before the structural cap is needed')
 })
 
 test('S4: structural rejects keep their evidence-shape cap even across unrelated new exchanges', async () => {

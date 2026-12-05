@@ -201,7 +201,8 @@ describe('4: read_source / grep_source go through the run CodeMemo', () => {
       const memo = result.turnEconomics!.codeMemo
       assert.ok(memo.hits >= 2, `second asset's read_source + grep_source hit the memo (hits=${memo.hits})`)
       assert.ok(memo.stores >= 2)
-      assert.equal(result.toolCounts.read_source, 2, 'both branches still issued (and were credited for) the call')
+      assert.equal(result.assets.length, MULTI_DOMAIN_ROUTES.length / 2, 'the wave (2) plus the drained tail asset each ran a branch')
+      assert.equal(result.toolCounts.read_source, result.assets.length, 'every branch still issued (and was credited for) the call')
     } finally { rmSync(repoDir, { recursive: true, force: true }) }
   })
 })

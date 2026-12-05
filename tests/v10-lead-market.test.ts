@@ -578,8 +578,9 @@ test('W3-4: Tier-2 ProofSynthesizer is reachable from the sweep via a detected s
   const sweep = await executeLeadMarketSweep({
     routes: [W3_ROUTE('POST', '/api/w3/invites'), W3_ROUTE('PATCH', '/api/w3/roles/:id')], principals: PRINCIPALS, allowedOrigins: [ORIGIN],
     seedLeads: [
-      { operationKey: 'POST /api/w3/invites', vulnClass: 'w3_setup_wall', targetOracle: 'authz', evidenceStrength: 0.9 },
-      { operationKey: 'PATCH /api/w3/roles/:id', vulnClass: 'w3_single_reject', targetOracle: 'authz', evidenceStrength: 0.8 },
+      // script_proof: authz leads hand off to prove_hypothesis; Tier-2 script synthesis reachability is oracle-agnostic.
+      { operationKey: 'POST /api/w3/invites', vulnClass: 'w3_setup_wall', targetOracle: 'script_proof', evidenceStrength: 0.9 },
+      { operationKey: 'PATCH /api/w3/roles/:id', vulnClass: 'w3_single_reject', targetOracle: 'script_proof', evidenceStrength: 0.8 },
     ],
     turnDriver: async req => {
       if (req.toolNames.includes('submit_verify_script')) return [{ tool: 'submit_verify_script', script: W3_VALID_SCRIPT, vulnClass: 'authz', leadId: req.asset.assetId }]
