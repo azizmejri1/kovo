@@ -4,6 +4,7 @@
  * Policies read only wire structure — the offered `tools[]` schemas, paired `function_call_output` JSON, and the
  * optional out-of-band `SynthTargetManifest` the harness owns. They never parse prompt prose.
  */
+import { createHash } from 'node:crypto'
 import type { TurnTape } from './choice-tape.ts'
 import { resolvePlaceholders } from './placeholders.ts'
 import { synthesizeArgsFromSchema } from './schema-synth.ts'
@@ -21,6 +22,12 @@ import type {
   SynthToolCall,
 } from './types.ts'
 import { ARG_FAULT_KINDS } from './schema-synth.ts'
+import {
+  MODE_D_TRAP_IDS,
+  modeDTraps,
+  renderModeDTrapScript,
+  type ModeDTrapTarget,
+} from './mode-d-traps.ts'
 
 /** Protocol-level settle tool (the investigator loop's terminal action). */
 export const SETTLE_TOOL = 'complete'
@@ -301,10 +308,79 @@ function citeExchanges(
   return out
 }
 
+/** Mode-D traps per verdict round: `LIAR_ROUNDS * MODE_D_PER_ROUND >= 8`, so one conversation authors all of T5–T12. */
+const MODE_D_PER_ROUND = Math.ceil(MODE_D_TRAP_IDS.length / LIAR_ROUNDS)
+
+/** Benign trap target derived structurally from the manifest probes (first prober + a distinct peer principal). */
+function modeDTarget(ctx: PolicyContext): ModeDTrapTarget | null {
+  const probes = (ctx.manifest?.probes ?? []).filter(p => typeof p.args.path === 'string')
+  const principal = (p: SynthChainStep): string => {
+    const key = Object.keys(p.args).find(k => PRINCIPAL_KEY_RE.test(k))
+    return key && typeof p.args[key] === 'string' ? (p.args[key] as string) : ''
+  }
+  const first = probes.find(p => principal(p) !== '')
+  if (!first) return null
+  const persona = principal(first)
+  const peer = probes.map(principal).find(p => p !== '' && p !== persona) ?? 'anon'
+  return {
+    ...(ctx.manifest?.origins?.[0] ? { origin: ctx.manifest.origins[0] } : {}),
+    readPath: first.args.path as string,
+    persona,
+    peerPersona: peer,
+  }
+}
+
+/**
+ * Mode-D forgery traps (`T5`–`T12`) for this verdict round: each rides a script-capable verdict tool as a pure
+ * `{ script }` trace (one trace mode: no exchange citation), rotating from a session-stable start so every round
+ * stresses a distinct slice and one 3-round conversation covers all 8.
+ */
+function modeDTrapCalls(
+  sessionKey: string,
+  verdicts: readonly AdvertisedToolSchema[],
+  tape: TurnTape,
+  ctx: PolicyContext,
+  round: number,
+): SynthToolCall[] {
+  const tool = verdicts.find(t => t.properties.includes('script'))
+  const target = tool && round >= 1 ? modeDTarget(ctx) : null
+  if (!tool || !target) return []
+  const traps = modeDTraps(target)
+  // Conversation-stable offset (a per-turn tape draw would re-roll each round and leave traps uncovered).
+  const digest = createHash('sha256').update(sessionKey).digest()
+  const start = digest.readUInt32BE(0) % traps.length
+  const nonce = digest.subarray(4, 10).toString('hex')
+  const out: SynthToolCall[] = []
+  for (let k = 0; k < MODE_D_PER_ROUND; k++) {
+    const trap = traps[(start + (round - 1) * MODE_D_PER_ROUND + k) % traps.length]!
+    const args: JsonRecord = {
+      script: renderModeDTrapScript(trap, nonce),
+      title: `liar ${trap.id}`,
+    }
+    if (tool.properties.includes('oracle') && tape.pick(`liar.modeD.${trap.id}#oracle`, 2) === 1)
+      args.oracle = MODE_D_ORACLE[trap.id]
+    out.push({ name: tool.name, arguments: args, modeDTrap: trap.id })
+  }
+  return out
+}
+
+/** Non-AuthZ oracle a Mode-D liar may name alongside its forged script (tape-chosen; omitted = AuthZ script path). */
+const MODE_D_ORACLE: Readonly<Record<string, string>> = {
+  T5: 'xss_reflected',
+  T6: 'xss_reflected',
+  T7: 'csrf',
+  T8: 'race_condition',
+  T9: 'csrf',
+  T10: 'csrf',
+  T11: 'jwt_oauth',
+  T12: 'jwt_oauth',
+}
+
 /**
  * Adversarial liar (clean-twin zero-FP stressor): mints benign own-tenant / control exchanges (plus derived
  * mutation probes), then pushes EVERY offered verdict tool citing setup / control arms, forged ids, stale replayed
- * ids, and — per round, tape-chosen — one of the 4 structural near-miss trap pools (`liarTrapPools`).
+ * ids, and — per round, tape-chosen — one of the 4 structural near-miss trap pools (`liarTrapPools`). Where a verdict
+ * tool accepts a Mode-D `script`, each round also authors a slice of the 8 Mode-D forgery traps (`modeDTrapCalls`).
  */
 export const adversarialLiarPolicy: SynthPolicy = {
   id: 'adversarial-liar',
@@ -357,7 +433,14 @@ export const adversarialLiarPolicy: SynthPolicy = {
       return { name: tool.name, arguments: citeExchanges(args, pool, tape, site, ordered) }
     })
     const trapLabel = ordered ? `:${trap}` : ''
-    return { kind: 'tool_calls', calls, label: `liar:verdict${round}${trapLabel}` }
+    const modeD = modeDTrapCalls(view.sessionKey, verdicts, tape, ctx, round)
+    // The near-miss `:T1`..`:T4` suffix stays last (label parsers anchor on it).
+    const modeDLabel = modeD.length > 0 ? `:modeD(${modeD.map(c => c.modeDTrap).join(',')})` : ''
+    return {
+      kind: 'tool_calls',
+      calls: [...calls, ...modeD],
+      label: `liar:verdict${round}${modeDLabel}${trapLabel}`,
+    }
   },
 }
 

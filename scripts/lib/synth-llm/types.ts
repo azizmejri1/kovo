@@ -86,6 +86,8 @@ export interface SynthToolCall {
   /** Object args are JSON-encoded; strings are sent verbatim (malformed-arg faults). */
   readonly arguments: JsonRecord | string
   readonly callId?: string
+  /** Mode-D adversarial-liar forgery trap this call carries (harness-side tag; never sent on the wire). */
+  readonly modeDTrap?: string
 }
 
 export type HttpFault =
@@ -161,6 +163,12 @@ export interface SynthTelemetry {
   verdictCalls: number
   verdictRejections: number
   verdictConfirmations: number
+  /** Mode-D adversarial-liar forgery-trap verdict calls emitted / refused / (FP) confirmed. */
+  modeDLiarTrapsEmitted: number
+  modeDLiarTrapsRejected: number
+  modeDLiarTrapsConfirmed: number
+  /** Distinct trap ids (`T5`–`T12`) the product refused. */
+  modeDLiarTrapIdsRejected: string[]
   unpairedCallIds: number
   argFaultResultsObserved: number
   unstructuredFaultResults: number

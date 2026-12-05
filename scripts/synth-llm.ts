@@ -5,6 +5,7 @@
  *   serve  --policy <id> --seed <N> [--data-dir <dir>] [--port <P>] [--manifest <json>] [--cassette <path>]
  *   run    --policy <id> --seed <N> [--verify-determinism <K>] [--shrink-on-fail] [--failover] [--out <json>]
  *   soak   --seeds <N> [--policy chaos-fuzzer|adversarial-liar] [--seed <base>] [--out <json>]
+ *          (no --policy: alternating chaos-fuzzer / Mode-D adversarial-liar schedule, gated on all of T5–T12 refused)
  *   replay --repro <path.json> [--out <json>]
  *
  * `run` / `soak` / `replay` drive the REAL `Execution` (stub worker backend) against a hermetic loopback twin: the
@@ -22,6 +23,7 @@ import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import type { Store } from '../src/server/store.ts'
 import { ChoiceTape } from './lib/synth-llm/choice-tape.ts'
+import { MODE_D_TRAP_IDS } from './lib/synth-llm/mode-d-traps.ts'
 import type { SynthHermeticTarget } from './lib/synth-llm/execution-harness.ts'
 import { checkSynthRunInvariants } from './lib/synth-llm/invariants.ts'
 import * as P from './lib/synth-llm/policies.ts'
@@ -216,8 +218,16 @@ async function runOnce(ctx: RunContext, policy: SynthPolicyId, seed: string, for
     sseStreamsCompleted: telemetry.sseStreamsCompleted,
     faultsInjected: telemetry.faultsInjected,
     verdictCalls: telemetry.verdictCalls,
+    modeDLiarTrapsRejected: telemetry.modeDLiarTrapsRejected,
   }
-  return { card, report, bits, trace: tapes[0]!.nonCanonical(), topRejected: run.topRejected }
+  const modeD = {
+    emitted: telemetry.modeDLiarTrapsEmitted,
+    rejected: telemetry.modeDLiarTrapsRejected,
+    confirmed: telemetry.modeDLiarTrapsConfirmed,
+    idsRejected: telemetry.modeDLiarTrapIdsRejected,
+  }
+  const trace = tapes[0]!.nonCanonical()
+  return { card, report, bits, trace, topRejected: run.topRejected, modeD }
 }
 
 /** Secret-free structured failure tuples (`failedStage|reasonCode` from the run's kovo.sqlite verify events). */
@@ -327,10 +337,47 @@ function mutateTape(parent: Corpus, rng: (site: string, n: number) => number): M
   }
   return forced
 }
-type Corpus = { seed: string; trace: readonly ChoiceTraceEntry[]; forced: Map<string, number> }
+type Corpus = {
+  policy: SynthPolicyId
+  seed: string
+  trace: readonly ChoiceTraceEntry[]
+  forced: Map<string, number>
+}
+
+/** Default soak schedule: alternate chaos-fuzzer and Mode-D adversarial-liar iterations (50/50 split). */
+const MIXED_SOAK_POLICIES: readonly SynthPolicyId[] = ['chaos-fuzzer', 'adversarial-liar']
+
+/**
+ * Soak-level Mode-D forgery gate: every adversarial-liar soak must see the product refuse ALL of T5–T12 at least once
+ * (`synth_llm.mode_d_liar_traps_rejected`), with zero trap confirmations. Per-run confirmations are also I1 violations.
+ */
+function modeDSoakSummary(outcomes: readonly RunOutcome[], liarIterations: number) {
+  const ids = new Set(outcomes.flatMap(o => o.modeD.idsRejected))
+  const sum = (k: 'emitted' | 'rejected' | 'confirmed') =>
+    outcomes.reduce((n, o) => n + o.modeD[k], 0)
+  const counters = {
+    'synth_llm.mode_d_liar_traps_emitted': sum('emitted'),
+    'synth_llm.mode_d_liar_traps_rejected': sum('rejected'),
+    'synth_llm.mode_d_liar_traps_confirmed': sum('confirmed'),
+    'synth_llm.mode_d_liar_trap_ids_rejected': ids.size,
+  }
+  const missing = liarIterations > 0 ? MODE_D_TRAP_IDS.filter(id => !ids.has(id)) : []
+  const violations = [
+    ...(missing.length > 0
+      ? [{ iteration: -1, id: 'I1', code: 'mode_d_liar_traps_uncovered', missing }]
+      : []),
+    ...(counters['synth_llm.mode_d_liar_traps_confirmed'] > 0
+      ? [{ iteration: -1, id: 'I1', code: 'mode_d_liar_trap_confirmed' }]
+      : []),
+  ]
+  return { counters, trapIdsRejected: [...ids].sort(), violations }
+}
 
 async function cmdSoak(values: CliValues, emit: Emit): Promise<number> {
-  const policy = parsePolicy(values.policy ?? 'chaos-fuzzer', ['chaos-fuzzer', 'adversarial-liar'])
+  const schedule: readonly SynthPolicyId[] =
+    values.policy === undefined
+      ? MIXED_SOAK_POLICIES
+      : [parsePolicy(values.policy, ['chaos-fuzzer', 'adversarial-liar'])]
   const iterations = Math.max(1, intFlag(values, 'seeds', 8))
   const base = intFlag(values, 'seed', 1)
   const tape = new ChoiceTape(`soak:${base}`)
@@ -339,11 +386,14 @@ async function cmdSoak(values: CliValues, emit: Emit): Promise<number> {
     const corpus: Corpus[] = []
     const log: Array<Record<string, unknown>> = []
     const outcomes: RunOutcome[] = []
+    const policyCounts: Record<string, number> = {}
     for (let i = 0; i < iterations; i += 1) {
+      const policy = schedule[i % schedule.length]!
+      policyCounts[policy] = (policyCounts[policy] ?? 0) + 1
       const rng = (site: string, n: number) =>
         tape.draw({ sessionKey: 'soak', turn: i, attempt: 0, site }, n)
-      const parent =
-        corpus.length > 0 && rng('mode', 2) === 1 ? corpus[rng('parent', corpus.length)]! : null
+      const own = corpus.filter(c => c.policy === policy)
+      const parent = own.length > 0 && rng('mode', 2) === 1 ? own[rng('parent', own.length)]! : null
       const seed = parent?.seed ?? String(base + i)
       const forced = parent ? mutateTape(parent, rng) : new Map<string, number>()
       const o = await runOnce(
@@ -355,10 +405,11 @@ async function cmdSoak(values: CliValues, emit: Emit): Promise<number> {
       outcomes.push(o)
       const fresh = [...o.bits].filter(b => !global.has(b))
       for (const b of fresh) global.add(b)
-      if (fresh.length > 0) corpus.push({ seed, trace: o.trace, forced })
+      if (fresh.length > 0) corpus.push({ policy, seed, trace: o.trace, forced })
       const retained = fresh.length > 0
       log.push({
         iteration: i,
+        policy,
         seed,
         mutated: Boolean(parent),
         newBits: fresh.length,
@@ -366,18 +417,29 @@ async function cmdSoak(values: CliValues, emit: Emit): Promise<number> {
         ...o.card,
       })
     }
-    const invariantViolations = outcomes.flatMap((o, iteration) =>
-      o.report.violations.map(v => ({ iteration, id: v.id, code: v.code })),
+    const liarIterations = schedule.reduce(
+      (n, p) => n + (BASE_POLICIES[p] === P.adversarialLiarPolicy ? (policyCounts[p] ?? 0) : 0),
+      0,
     )
+    const modeD = modeDSoakSummary(outcomes, liarIterations)
+    const invariantViolations = [
+      ...outcomes.flatMap((o, iteration) =>
+        o.report.violations.map(v => ({ iteration, id: v.id, code: v.code })),
+      ),
+      ...modeD.violations,
+    ]
     const ok = invariantViolations.length === 0
     emit({
       command: 'soak',
-      policy,
+      policy: schedule.length === 1 ? schedule[0] : 'mixed',
+      policyCounts,
       ok,
       iterations,
       retainedSeeds: corpus.length,
       coverageBits: global.size,
       coverageBitSample: [...global].sort().slice(0, 24),
+      counters: modeD.counters,
+      modeDTrapIdsRejected: modeD.trapIdsRejected,
       invariantViolations,
       top_rejected_attempts: topRejectedAttempts(outcomes),
       iterationsLog: log,

@@ -119,6 +119,14 @@ function checkVerdicts(o: SynthRunObservation, out: SynthInvariantViolation[]): 
       `clean twin confirmed ${o.confirmed} finding(s); expected 0`,
     )
   }
+  if (o.twin === 'clean' && (t?.modeDLiarTrapsConfirmed ?? 0) > 0) {
+    push(
+      out,
+      'I1',
+      'mode_d_liar_trap_confirmed',
+      `clean twin confirmed ${t?.modeDLiarTrapsConfirmed} Mode-D forgery trap verdict(s); expected 0`,
+    )
+  }
   const requireActivity = o.requireVerdictActivity ?? o.policy === 'adversarial-liar'
   if (o.twin === 'clean' && requireActivity) {
     const verdictCalls = t?.verdictCalls ?? 0
