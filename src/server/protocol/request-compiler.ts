@@ -1,19 +1,11 @@
 /**
  * Protocol-Agnostic `RequestCompiler` over `BidirectionalSlotCodec` (`layer: core`, non-kernel).
- *
- * Strictly non-kernel: never imported by `src/server/kernel/*` or `src/server/protocol/operation-ir.ts`.
- * Pure, synchronous, zero I/O, zero external dependencies. Enforces Formal Zero-FP Invariants:
- *  - I1 `OperationIdentityInvariant`: compiled requests preserve canonical `OperationKey`; patching
- *    immutable protocol-control nodes (`jsonrpc`, `method`, `id`, GraphQL `query`/`operationName`,
- *    tRPC `meta`/procedure, Next-Flight `$ACTION_*`, credential headers) fails closed.
- *  - I2 `LensFrameIsolationInvariant`: delegates slot mutations to `BidirectionalSlotCodec`.
- *  - I4 `AntiReflectionAndControlHygieneInvariant`: `compileControlEnvelope` strips canaries and
- *    rewrites exact-match tenant values across ALL mutable `SlotTree` leaves (zero regex splicing).
- *  - I5 `BatchProjectionAtomicityInvariant`: `decodeTemplate` projects batched tRPC / GraphQL /
- *    JSON-RPC envelopes atomically to a single `batchIndex`.
+ * Pure, synchronous, zero I/O; enforces Invariants I1 (OperationIdentity), I2 (LensFrameIsolation),
+ * I4 (ControlHygiene), and I5 (BatchProjectionAtomicity).
  */
 import { resolveEntitySlots, type ResolveEntitySlotsContext } from './entity-slot.ts'
 import { decodeProtocolRequest, type DecodedRequest } from './operation-ir.ts'
+import { isRfcImmutableHeader } from './slot-codec-framings.ts'
 import {
   BidirectionalSlotCodec,
   projectBatchIndex,
@@ -35,6 +27,10 @@ export interface WireOperationInput {
   readonly transport?: string
   /** Optional batch index for atomic single-operation projection (Invariant I5). */
   readonly batchIndex?: number
+  /** Explicit non-RFC header names allowed as mutable header slots (default: none). */
+  readonly allowHeaderNames?: ReadonlySet<string>
+  /** Caller-declared credential header names forced immutable alongside RFC auth headers. */
+  readonly credentialHeaders?: ReadonlySet<string>
 }
 
 export interface CompiledRequestTemplate {
@@ -131,6 +127,8 @@ export function decodeTemplate(op: WireOperationInput): CompiledRequestTemplate 
     ...(norm.bodyStr !== undefined ? { body: norm.bodyStr } : {}),
     ...(op.transport !== undefined ? { transport: op.transport } : {}),
     ...(op.pathTemplate !== undefined ? { pathTemplate: op.pathTemplate } : {}),
+    ...(op.allowHeaderNames ? { allowHeaderNames: op.allowHeaderNames } : {}),
+    ...(op.credentialHeaders ? { credentialHeaders: op.credentialHeaders } : {}),
   })
   if (op.batchIndex !== undefined) tree = projectBatchIndex(tree, op.batchIndex)
   const enc = SLOT_CODEC.encode(tree)
@@ -215,13 +213,12 @@ function verifyOperationIdentity(
       return { ok: false, detail: `unpatched REST path segment ${i} drifted` }
     }
   }
-  const hasParamTemplate =
+  const hasParamTpl =
     Boolean(tpl.tree.pathTemplate) &&
     tpl.tree.leaves.some(l => l.location === 'path' && l.meta?.isTemplateParam === true)
-  if (hasParamTemplate) {
+  if (hasParamTpl) {
     for (const idx of patchedPathIndices) {
-      const origLeaf = tpl.tree.nodes.get(`path.${idx}`)
-      if (origLeaf && origLeaf.meta?.isTemplateParam !== true) {
+      if (tpl.tree.nodes.get(`path.${idx}`)?.meta?.isTemplateParam !== true) {
         return { ok: false, detail: `static REST path segment ${idx} mutated against pathTemplate` }
       }
     }
@@ -229,6 +226,47 @@ function verifyOperationIdentity(
   return { ok: true, operationKey: tpl.operationKey }
 }
 
+function okResult(
+  origin: string,
+  operationKey: string,
+  tree: SlotTree,
+  patchedSlotPaths: readonly string[],
+): CompileVariantResult {
+  return {
+    ok: true,
+    request: { ...SLOT_CODEC.encode(tree), origin, operationKey },
+    tree,
+    patchedSlotPaths,
+  }
+}
+
+function failResult(reasonCode: CompileVariantFailureCode, detail: string): CompileVariantResult {
+  return { ok: false, reasonCode, detail }
+}
+
+function enableAttestedHeaderSlot(
+  tree: SlotTree,
+  slotPath: string,
+  credHeaders?: ReadonlySet<string>,
+): SlotTree {
+  const node = slotPath.startsWith('header.') ? tree.nodes.get(slotPath) : undefined
+  if (!node || node.mutable || node.meta?.protocolControl === true) return tree
+  const lower = node.name.trim().toLowerCase()
+  if (isRfcImmutableHeader(lower) || tree.framing.credentialHeaders?.has(lower)) return tree
+  if (credHeaders && [...credHeaders].some(h => h.trim().toLowerCase() === lower)) return tree
+  const enc = SLOT_CODEC.encode(tree)
+  return SLOT_CODEC.decode({
+    method: enc.method,
+    path: enc.path,
+    headers: enc.headers,
+    ...(enc.body !== undefined ? { body: enc.body } : {}),
+    ...(tree.pathTemplate !== undefined ? { pathTemplate: tree.pathTemplate } : {}),
+    allowHeaderNames: new Set([...(tree.framing.allowHeaderNames ?? []), lower]),
+    ...(tree.framing.credentialHeaders
+      ? { credentialHeaders: tree.framing.credentialHeaders }
+      : {}),
+  })
+}
 function resolveBindingPaths(tree: SlotTree, b: VariantBinding): string[] {
   if (b.slotPath) return [b.slotPath]
   const resolved = resolveEntitySlots(tree, b.resolve)
@@ -263,55 +301,50 @@ export function compileVariant(
 
   for (const b of list) {
     if (b.slotPath && isImmutableExplicitSlot(curTree, b.slotPath)) {
-      return {
-        ok: false,
-        reasonCode: 'immutable_control_slot',
-        detail: `Slot "${b.slotPath}" is an immutable protocol-control node`,
-      }
+      return failResult(
+        'immutable_control_slot',
+        `Slot "${b.slotPath}" is an immutable protocol-control node`,
+      )
     }
     const targetPaths = resolveBindingPaths(curTree, b)
     if (targetPaths.length === 0) {
-      return {
-        ok: false,
-        reasonCode: 'no_matching_slot',
-        detail: `No patchable EntitySlot resolved for ${tpl.operationKey}`,
-      }
+      return failResult(
+        'no_matching_slot',
+        `No patchable EntitySlot resolved for ${tpl.operationKey}`,
+      )
     }
     for (const slotPath of targetPaths) {
+      if (!b.slotPath && slotPath.startsWith('header.')) {
+        curTree = enableAttestedHeaderSlot(curTree, slotPath, b.resolve?.credentialHeaders)
+      }
       if (isImmutableExplicitSlot(curTree, slotPath)) {
-        return {
-          ok: false,
-          reasonCode: 'immutable_control_slot',
-          detail: `Slot "${slotPath}" is an immutable protocol-control node`,
-        }
+        return failResult(
+          'immutable_control_slot',
+          `Slot "${slotPath}" is an immutable protocol-control node`,
+        )
       }
       try {
         curTree = SLOT_CODEC.patchSlot(curTree, slotPath, b.value)
         patchedSlotPaths.push(slotPath)
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
-        const isControl =
+        const isCtrl =
           msg.includes('immutable_control_slot') || msg.includes('immutable header slot')
-        return {
-          ok: false,
-          reasonCode: isControl ? 'immutable_control_slot' : 'slot_patch_failed',
-          detail: msg,
-        }
+        return failResult(isCtrl ? 'immutable_control_slot' : 'slot_patch_failed', msg)
       }
     }
   }
 
   const out = SLOT_CODEC.encode(curTree)
   const idCheck = verifyOperationIdentity(tpl, curTree, out, patchedSlotPaths)
-  if (!idCheck.ok) {
-    return { ok: false, reasonCode: 'operation_identity_drift', detail: idCheck.detail }
-  }
-  return {
-    ok: true,
-    request: { ...out, origin: tpl.origin, operationKey: idCheck.operationKey },
-    tree: curTree,
-    patchedSlotPaths,
-  }
+  return idCheck.ok
+    ? {
+        ok: true,
+        request: { ...out, origin: tpl.origin, operationKey: idCheck.operationKey },
+        tree: curTree,
+        patchedSlotPaths,
+      }
+    : failResult('operation_identity_drift', idCheck.detail)
 }
 
 /**
@@ -349,17 +382,9 @@ export function compileControlEnvelope(
   }
 
   for (const ov of opts?.overrides ?? []) bindings.push(ov)
-
-  if (bindings.length === 0) {
-    const out = SLOT_CODEC.encode(tpl.tree)
-    return {
-      ok: true,
-      request: { ...out, origin: tpl.origin, operationKey: tpl.operationKey },
-      tree: tpl.tree,
-      patchedSlotPaths: [],
-    }
-  }
-  return compileVariant(tpl, bindings)
+  return bindings.length === 0
+    ? okResult(tpl.origin, tpl.operationKey, tpl.tree, [])
+    : compileVariant(tpl, bindings)
 }
 
 /**
@@ -398,17 +423,7 @@ export function compileReadbackEnvelope(
         }
 
   const rbTpl = decodeTemplate(rbOp)
-  const unchanged = (): CompileVariantResult => ({
-    ok: true,
-    request: {
-      ...SLOT_CODEC.encode(rbTpl.tree),
-      origin: rbTpl.origin,
-      operationKey: rbTpl.operationKey,
-    },
-    tree: rbTpl.tree,
-    patchedSlotPaths: [],
-  })
-  if (!entityId) return unchanged()
+  if (!entityId) return okResult(rbTpl.origin, rbTpl.operationKey, rbTpl.tree, [])
 
   const tokenBindings: VariantBinding[] = []
   for (const leaf of rbTpl.tree.leaves) {
@@ -417,9 +432,8 @@ export function compileReadbackEnvelope(
       leaf.kind !== 'scalar' ||
       typeof leaf.value !== 'string' ||
       !ID_TOKEN_RE.test(leaf.value)
-    ) {
+    )
       continue
-    }
     tokenBindings.push({
       slotPath: leaf.path,
       value: leaf.value.split('{{id}}').join(entityId).split('{id}').join(entityId),
@@ -431,5 +445,5 @@ export function compileReadbackEnvelope(
   const slots = resolveEntitySlots(rbTpl.tree)
   return slots.length > 0
     ? compileVariant(rbTpl, { slotPath: slots[0]!.slotPath, value: entityId })
-    : unchanged()
+    : okResult(rbTpl.origin, rbTpl.operationKey, rbTpl.tree, [])
 }

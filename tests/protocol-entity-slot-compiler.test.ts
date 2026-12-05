@@ -155,30 +155,82 @@ test('1: slot-codec — JSON-RPC 2.0 (single + batch) immutable control nodes & 
   assert.throws(() => projectBatchIndex(batchTree, 5), /batch_index_out_of_bounds/)
 })
 
-test('2: slot-codec — allowlisted non-credential header slots & credential exclusion + I5 batch projection for tRPC & GraphQL', () => {
+test('2: slot-codec — explicit allowHeaderNames / attested header value match, RFC auth immutability & I5 batch projection', () => {
+  const baseHeaders = {
+    Authorization: 'Bearer secret_tok_abc',
+    Cookie: 'sid=secret_cookie',
+    'X-Api-Key': 'sk_live_secret',
+    'X-Custom-Token': 'custom_cred_xyz',
+    'X-Tenant-Id': 'tenant_a_100',
+  }
+  // Without allowHeaderNames, ALL headers default to mutable: false (zero name-guessing!)
+  const defaultTree = decodeWireEnvelope({
+    method: 'GET',
+    path: '/api/v1/docs',
+    headers: baseHeaders,
+  })
+  assert.equal(defaultTree.nodes.get('header.x-tenant-id')?.mutable, false)
+  for (const [k, v] of [
+    ['authorization', true],
+    ['cookie', true],
+    ['x-api-key', true],
+  ] as const) {
+    assert.equal(defaultTree.nodes.get(`header.${k}`)?.mutable, false)
+    assert.equal(defaultTree.nodes.get(`header.${k}`)?.meta?.protocolControl, v)
+  }
+  assert.equal(defaultTree.nodes.get('header.authorization')?.value, undefined)
+  assert.throws(
+    () => patchWireSlot(defaultTree, 'header.x-tenant-id', 'tenant_b_200'),
+    /immutable_control_slot/,
+  )
+  assert.equal(resolveEntitySlots(defaultTree).length, 0, 'must never guess header slots by name')
+
+  // Attested runtime value match resolves custom header, while skipping RFC auth & caller credentialHeaders
+  const attested = resolveEntitySlots(defaultTree, {
+    attestedValues: ['tenant_a_100', 'custom_cred_xyz', 'Bearer secret_tok_abc'],
+    credentialHeaders: new Set(['x-custom-token']),
+  })
+  assert.deepEqual(
+    attested.map(s => s.slotPath),
+    ['header.x-tenant-id'],
+  )
+  const attestedCompile = compileVariant(
+    decodeTemplate({ method: 'GET', path: '/api/v1/docs', headers: baseHeaders }),
+    {
+      value: 'tenant_b_200',
+      resolve: { attestedValues: ['tenant_a_100'], credentialHeaders: new Set(['x-custom-token']) },
+    },
+  )
+  assert.equal(attestedCompile.ok, true)
+  if (attestedCompile.ok)
+    assert.equal(attestedCompile.request.headers['X-Tenant-Id'], 'tenant_b_200')
+
+  // Explicit allowHeaderNames enables mutation ONLY for non-RFC / non-credential headers
   const hdrReq: WireEnvelopeInput = {
     method: 'GET',
     path: '/api/v1/docs',
-    headers: {
-      Authorization: 'Bearer secret_tok_abc',
-      Cookie: 'sid=secret_cookie',
-      'X-Api-Key': 'sk_live_secret',
-      'X-Tenant-Id': 'tenant_a_100',
-    },
+    headers: baseHeaders,
+    allowHeaderNames: new Set([
+      'x-tenant-id',
+      'authorization',
+      'cookie',
+      'x-api-key',
+      'x-custom-token',
+    ]),
+    credentialHeaders: new Set(['x-custom-token']),
   }
   const hTree = decodeWireEnvelope(hdrReq)
-  assert.ok(hTree.nodes.has('header.x-tenant-id'))
   assert.equal(hTree.nodes.get('header.x-tenant-id')?.location, 'header')
   assert.equal(hTree.nodes.get('header.x-tenant-id')?.mutable, true)
-  assert.equal(hTree.nodes.has('header.authorization'), false)
-  assert.equal(hTree.nodes.has('header.cookie'), false)
-  assert.equal(hTree.nodes.has('header.x-api-key'), false)
-  assert.throws(
-    () => patchWireSlot(hTree, 'header.authorization', 'Bearer evil'),
-    /immutable_control_slot/,
-  )
-  assert.throws(() => patchWireSlot(hTree, 'header.cookie', 'sid=evil'), /immutable_control_slot/)
-  assert.throws(() => patchWireSlot(hTree, 'header.x-api-key', 'evil'), /immutable_control_slot/)
+  for (const blocked of [
+    'header.authorization',
+    'header.cookie',
+    'header.x-api-key',
+    'header.x-custom-token',
+  ]) {
+    assert.equal(hTree.nodes.get(blocked)?.mutable, false)
+    assert.throws(() => patchWireSlot(hTree, blocked, 'evil'), /immutable_control_slot/)
+  }
   assert.throws(
     () => patchWireSlot(hTree, 'header.x-tenant-id', 'bad\r\nX-Injected: 1'),
     /invalid or immutable/,
@@ -271,7 +323,10 @@ test('3: resolveEntitySlots — strict 5-tier priority & fail-closed on immutabl
 
   const p5 = resolved.filter(s => s.source === 'protocol_id_key')
   assert.ok(p5.some(s => s.slotPath === 'query.refId'))
-  assert.ok(p5.some(s => s.slotPath === 'header.x-tenant-id'))
+  assert.equal(
+    p5.some(s => s.slotPath === 'header.x-tenant-id'),
+    false,
+  )
 
   // Explicit slot pointing to immutable JSON-RPC method is ignored by resolveEntitySlots
   const rpcTree = decodeWireEnvelope({
@@ -332,6 +387,7 @@ test('4: RequestCompiler I1 & I4 — multi-protocol compileVariant, compileContr
     method: 'POST',
     path: '/graphql',
     headers: { 'content-type': 'application/json', 'x-tenant-id': 'org-a' },
+    allowHeaderNames: new Set(['x-tenant-id']),
     body: {
       operationName: 'UpdateDoc',
       query: 'mutation UpdateDoc { updateDoc(id: "doc_a_1", note: "kovo_mut_canary_1") { id } }',

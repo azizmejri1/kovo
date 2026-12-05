@@ -37,9 +37,10 @@ import {
   detectTrpcFormat,
   extractMultipartBoundary,
   getJsonAtPath,
-  isAllowlistedHeaderSlot,
   isImmutableProtocolControlSlot,
+  isMutableHeaderSlot,
   isPlainObj,
+  normalizeHeaderNameSet,
   occurrenceSlotPath,
   parseJsonSafe,
   patchMultipartFraming,
@@ -87,6 +88,10 @@ export interface WireEnvelopeInput {
   readonly body?: string
   readonly transport?: string
   readonly pathTemplate?: string
+  /** Explicit non-RFC header names allowed as mutable header slots (default: none). */
+  readonly allowHeaderNames?: ReadonlySet<string>
+  /** Caller-declared credential header names forced immutable alongside RFC auth headers. */
+  readonly credentialHeaders?: ReadonlySet<string>
 }
 
 export interface WireEnvelopeOutput {
@@ -179,6 +184,8 @@ export interface WireFramingState {
   readonly jsonrpc?: {
     readonly isBatch: boolean
   }
+  readonly allowHeaderNames?: ReadonlySet<string>
+  readonly credentialHeaders?: ReadonlySet<string>
   readonly targets: ReadonlyMap<string, SlotTarget>
 }
 
@@ -389,12 +396,12 @@ function buildTreeFromFraming(
   baseFraming: FramingInput,
 ): SlotTree {
   const ctx: BuildIndexCtx = { nodes: new Map(), leaves: [], targets: new Map() }
-  // Order matters: path, query, body, then allowlisted non-credential headers.
+  // Order matters: path, query, body, then header slots (RFC/default immutable unless explicitly allowed).
   const rootChildren = [
     buildPathSlots(pathTemplate, baseFraming, ctx),
     buildQuerySlots(baseFraming, ctx),
     buildBodySlots(baseFraming, ctx),
-    buildHeaderSlots(headers, ctx),
+    buildHeaderSlots(headers, baseFraming.allowHeaderNames, baseFraming.credentialHeaders, ctx),
   ].filter((n): n is SlotNode => n !== null)
 
   const root: SlotNode = {
@@ -480,6 +487,9 @@ export function decodeWireEnvelope(req: WireEnvelopeInput): SlotTree {
   const format = detectFormat(req, pathOnly, queryEntries)
   const bodyFraming = decodeBodyFraming(format, method, headers, queryEntries, req.body)
 
+  const allowHeaderNames = normalizeHeaderNameSet(req.allowHeaderNames)
+  const credentialHeaders = normalizeHeaderNameSet(req.credentialHeaders)
+
   return buildTreeFromFraming(method, req.pathTemplate, headers, {
     format,
     rawPath: req.path,
@@ -492,6 +502,8 @@ export function decodeWireEnvelope(req: WireEnvelopeInput): SlotTree {
     queryDirty: false,
     ...(req.body !== undefined ? { rawBody: req.body } : {}),
     bodyDirty: false,
+    ...(allowHeaderNames ? { allowHeaderNames } : {}),
+    ...(credentialHeaders ? { credentialHeaders } : {}),
     ...bodyFraming,
   })
 }
@@ -611,7 +623,7 @@ export function patchWireSlot(tree: SlotTree, slotPath: string, nextValue: SlotV
   }
   if (target !== 'append_form' && target.kind === 'header') {
     const strVal = String(nextValue ?? '')
-    if (/[\r\n]/.test(strVal) || !isAllowlistedHeaderSlot(target.headerKey)) {
+    if (/[\r\n]/.test(strVal) || !isMutableHeaderSlot(target.headerKey, f.allowHeaderNames, f.credentialHeaders)) {
       throw new Error(`slot-codec: invalid or immutable header slot "${slotPath}"`)
     }
     const nextHeaders = { ...tree.headers, [target.headerKey]: strVal }
@@ -630,7 +642,12 @@ export function patchWireSlot(tree: SlotTree, slotPath: string, nextValue: SlotV
 export function projectBatchIndex(tree: SlotTree, idx: number): SlotTree {
   const projected = projectBatchToEnvelopeInput(tree, idx)
   if (!projected) return tree
-  return decodeWireEnvelope(tree.pathTemplate !== undefined ? { ...projected, pathTemplate: tree.pathTemplate } : projected)
+  return decodeWireEnvelope({
+    ...projected,
+    ...(tree.pathTemplate !== undefined ? { pathTemplate: tree.pathTemplate } : {}),
+    ...(tree.framing.allowHeaderNames ? { allowHeaderNames: tree.framing.allowHeaderNames } : {}),
+    ...(tree.framing.credentialHeaders ? { credentialHeaders: tree.framing.credentialHeaders } : {}),
+  })
 }
 
 /**

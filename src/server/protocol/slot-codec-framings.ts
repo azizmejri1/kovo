@@ -32,8 +32,13 @@ const NUMERIC_KEY_RE = /^\d+$/
 const JSONRPC_METHOD_RE = /^[A-Za-z_][\w.:/-]{0,127}$/
 const JSONRPC_CONTROL_KEYS: ReadonlySet<string> = new Set(['jsonrpc', 'method', 'id'])
 const GQL_CONTROL_KEYS: ReadonlySet<string> = new Set(['query', 'operationName', 'extensions'])
-const CONTEXT_HEADER_SLOT_RE = /^x-[a-z][a-z0-9-]{1,28}-(?:id|slug)$/
-const AUTH_HEADER_TOKEN_RE = /(?:^|-)(?:auth|token|key|secret|csrf|xsrf|sig|signature|credential|password)(?:-|$)/
+/** Exact RFC / HTTP / Next.js wire-grammar headers that are always immutable protocol controls. */
+const RFC_IMMUTABLE_HEADERS: ReadonlySet<string> = new Set([
+  'authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'www-authenticate', 'x-api-key',
+  'host', 'content-type', 'content-length', 'transfer-encoding', 'connection', 'origin', 'referer',
+  'accept', 'accept-encoding', 'accept-language', 'user-agent', 'cache-control', 'pragma',
+  'next-action', 'next-router-state-tree', 'rsc',
+])
 export const MAX_JSON_DEPTH = 16
 
 type JsonPath = readonly (string | number)[]
@@ -590,12 +595,8 @@ export function detectJsonRpcFormat(
 }
 
 function buildJsonRpcCallNode(
-  call: Record<string, unknown>,
-  slotPath: string,
-  name: string,
-  jsonPath: JsonPath,
-  batchIndex: number | undefined,
-  ctx: BuildIndexCtx,
+  call: Record<string, unknown>, slotPath: string, name: string,
+  jsonPath: JsonPath, batchIndex: number | undefined, ctx: BuildIndexCtx,
 ): SlotNode {
   const baseMeta: Record<string, unknown> = { jsonrpc: true, ...(batchIndex !== undefined ? { batchIndex } : {}) }
   const children: SlotNode[] = []
@@ -608,10 +609,9 @@ function buildJsonRpcCallNode(
     }))
   }
   if ('params' in call && call.params !== undefined) {
-    children.push(buildJsonSubtree(
-      call.params, joinSlotPath(slotPath, 'params'), 'params', 'body', [...jsonPath, 'params'],
-      jp => ({ kind: 'body_json', jsonPath: jp }), ctx, baseMeta,
-    ))
+    const pPath = joinSlotPath(slotPath, 'params'), jpBase = [...jsonPath, 'params']
+    const mk = (jp: JsonPath): SlotTarget => ({ kind: 'body_json', jsonPath: jp })
+    children.push(buildJsonSubtree(call.params, pPath, 'params', 'body', jpBase, mk, ctx, baseMeta))
   }
   return registerGroup(ctx, { path: slotPath, name, location: 'body', kind: 'object', mutable: false, children, meta: baseMeta })
 }
@@ -630,41 +630,54 @@ export function buildJsonRpcBody(jsonRoot: unknown, ctx: BuildIndexCtx): SlotNod
   return isPlainObj(jsonRoot) ? buildJsonRpcCallNode(jsonRoot, 'body', 'body', [], undefined, ctx) : null
 }
 
-export function isAllowlistedHeaderSlot(name: string): boolean {
-  const lower = name.trim().toLowerCase()
-  if (!CONTEXT_HEADER_SLOT_RE.test(lower) || AUTH_HEADER_TOKEN_RE.test(lower)) return false
-  return !lower.includes('session') && !lower.includes('cookie')
+export function normalizeHeaderNameSet(names: Iterable<string> | undefined): ReadonlySet<string> | undefined {
+  if (!names) return undefined
+  const out = new Set<string>()
+  for (const n of names) { const t = n.trim().toLowerCase(); if (t) out.add(t) }
+  return out.size > 0 ? out : undefined
 }
-
-export function buildHeaderSlots(headers: Readonly<Record<string, string>>, ctx: BuildIndexCtx): SlotNode | null {
+export function isRfcImmutableHeader(name: string): boolean {
+  const lower = name.trim().toLowerCase()
+  return RFC_IMMUTABLE_HEADERS.has(lower) || lower.startsWith('sec-')
+}
+export function isMutableHeaderSlot(name: string, allow?: ReadonlySet<string>, cred?: ReadonlySet<string>): boolean {
+  const lower = name.trim().toLowerCase()
+  return !isRfcImmutableHeader(lower) && !cred?.has(lower) && Boolean(allow?.has(lower))
+}
+export function buildHeaderSlots(
+  headers: Readonly<Record<string, string>>, allow: ReadonlySet<string> | undefined,
+  cred: ReadonlySet<string> | undefined, ctx: BuildIndexCtx,
+): SlotNode | null {
   const seen = new Set<string>(), children: SlotNode[] = []
   for (const [rawKey, val] of Object.entries(headers)) {
     const lower = rawKey.trim().toLowerCase()
-    if (!isAllowlistedHeaderSlot(lower) || seen.has(lower)) continue
+    if (!lower || seen.has(lower)) continue
     seen.add(lower)
-    children.push(registerLeaf(ctx, {
-      path: joinSlotPath('header', lower), name: lower, location: 'header', kind: 'scalar', value: val,
-      mutable: true, meta: { headerName: rawKey },
-    }, { kind: 'header', headerKey: rawKey }))
+    const base = { path: joinSlotPath('header', lower), name: lower, location: 'header' as const, kind: 'scalar' as const }
+    if (isRfcImmutableHeader(lower) || cred?.has(lower)) {
+      children.push(registerGroup(ctx, { ...base, mutable: false, meta: { headerName: rawKey, protocolControl: true } }))
+    } else if (allow?.has(lower)) {
+      const n = { ...base, value: val, mutable: true, meta: { headerName: rawKey } }
+      children.push(registerLeaf(ctx, n, { kind: 'header', headerKey: rawKey }))
+    } else {
+      children.push(registerGroup(ctx, { ...base, value: val, mutable: false, meta: { headerName: rawKey } }))
+    }
   }
-  return children.length === 0
-    ? null
-    : registerGroup(ctx, { path: 'header', name: 'header', location: 'header', kind: 'object', mutable: false, children })
+  const grp = { path: 'header', name: 'header', location: 'header' as const, kind: 'object' as const, mutable: false, children }
+  return children.length === 0 ? null : registerGroup(ctx, grp)
 }
-
 export function isImmutableProtocolControlSlot(tree: SlotTree, slotPath: string): boolean {
   const existing = tree.nodes.get(slotPath)
-  if (existing && (!existing.mutable || existing.meta?.protocolControl === true || existing.meta?.flightControlPart === true)) {
-    return true
+  if (existing && (!existing.mutable || existing.meta?.protocolControl === true || existing.meta?.flightControlPart === true)) return true
+  if (slotPath.startsWith('header.')) {
+    return !isMutableHeaderSlot(slotPath.slice(7), tree.framing.allowHeaderNames, tree.framing.credentialHeaders)
   }
-  if (slotPath.startsWith('header.')) return !isAllowlistedHeaderSlot(slotPath.slice('header.'.length))
   const parts = slotPath.split('.')
   const key = parts.length === 2 ? parts[1] : parts.length === 3 && NUMERIC_KEY_RE.test(parts[1] ?? '') ? parts[2] : ''
-  if (tree.format === 'jsonrpc' && JSONRPC_CONTROL_KEYS.has(key ?? '')) return true
-  if (tree.format === 'graphql-json' && GQL_CONTROL_KEYS.has(key ?? '')) return true
-  const isTrpc = tree.format === 'trpc-superjson' || tree.format === 'trpc-batch'
-  if (isTrpc && parts[parts.length - 1] === 'meta' && !existing?.mutable) return true
-  return false
+  const isRpcCtrl = tree.format === 'jsonrpc' && JSONRPC_CONTROL_KEYS.has(key ?? '')
+  const isGqlCtrl = tree.format === 'graphql-json' && GQL_CONTROL_KEYS.has(key ?? '')
+  if (isRpcCtrl || isGqlCtrl) return true
+  return (tree.format === 'trpc-superjson' || tree.format === 'trpc-batch') && parts[parts.length - 1] === 'meta' && !existing?.mutable
 }
 
 function updateContentLengthHeader(headers: Readonly<Record<string, string>>, body: string | undefined): Record<string, string> {

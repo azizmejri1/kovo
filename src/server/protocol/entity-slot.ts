@@ -1,13 +1,9 @@
 /**
  * Protocol-Agnostic `EntitySlot` Resolver & Envelope Entity-ID Extractor (`layer: core`, non-kernel).
- *
- * Pure, synchronous, zero I/O, static regex literals only. Resolves entity-carrying slots across
- * REST, GraphQL, tRPC, JSON-RPC 2.0, Next.js Flight, form-urlencoded, multipart, and allowlisted
- * non-credential headers in strict priority order:
- *   1. explicit `slotPath` -> 2. ledger value match -> 3. template param ->
- *   4. attested reflection -> 5. protocol-scoped ID key.
+ * Pure, synchronous, zero I/O, static regexes. Priority: explicit -> ledger -> template -> attested -> key.
  */
 import { decodeProtocolRequest } from './operation-ir.ts'
+import { isRfcImmutableHeader, normalizeHeaderNameSet } from './slot-codec-framings.ts'
 import {
   decodeWireEnvelope,
   type SlotLocation,
@@ -43,14 +39,15 @@ export interface ResolveEntitySlotsContext {
   readonly fieldName?: string
   readonly preferredLocation?: SlotLocation
   readonly batchIndex?: number
+  /** Caller-declared credential header names excluded from attested header value matching. */
+  readonly credentialHeaders?: ReadonlySet<string>
 }
 
 export interface EnvelopeEntityIdInput extends WireEnvelopeInput {
   readonly explicitEntityId?: string
 }
 
-const ID_KEY_RE =
-  /^(?:id|_id|uuid|guid|uid|cuid|ulid|[a-z][a-z0-9]*(?:Id|_id|Uuid|_uuid)|x-[a-z0-9-]+-id)$/
+const ID_KEY_RE = /^(?:id|_id|uuid|guid|uid|cuid|ulid|[a-z][a-z0-9]*(?:Id|_id|Uuid|_uuid))$/
 const TEMPLATE_TOKEN_RE = /^(?:\{id\}|\{\{id\}\}|\{\{fk\}\}|:[A-Za-z_][A-Za-z0-9_]*)$/
 const DYNAMIC_PARAM_RE = /^:[A-Za-z_][A-Za-z0-9_]*$/
 const VERSION_SEG_RE = /^(?:v\d+|2fa|oauth2)$/i
@@ -183,9 +180,23 @@ export function resolveEntitySlots(tree: SlotTree, ctx?: ResolveEntitySlotsConte
       leafOrderScore(b, tree, ctx?.preferredLocation),
   )
 
+  const credSet = normalizeHeaderNameSet([
+    ...(tree.framing.credentialHeaders ?? []),
+    ...(ctx?.credentialHeaders ?? []),
+  ])
+  const attestableHeaders = [...tree.nodes.values()].filter(
+    n =>
+      n.location === 'header' &&
+      n.kind === 'scalar' &&
+      !n.mutable &&
+      n.meta?.protocolControl !== true &&
+      !isRfcImmutableHeader(n.name) &&
+      !credSet?.has(n.name.toLowerCase()),
+  )
+  const exactPool = [...ordered, ...attestableHeaders]
   const pushExact = (vals: Set<string>, src: EntitySlotResolutionSource, p: 2 | 4): void => {
     if (vals.size === 0) return
-    for (const l of ordered) {
+    for (const l of exactPool) {
       const s = scalarText(l.value)
       if (s !== null && vals.has(s)) push(l, src, p)
     }
@@ -203,7 +214,9 @@ export function resolveEntitySlots(tree: SlotTree, ctx?: ResolveEntitySlotsConte
 
   pushExact(toValueSet(ctx?.attestedValues), 'attested_reflection', 4)
 
-  const keyPool = isRpcFmt(tree.format) ? ordered.filter(l => l.location !== 'path') : ordered
+  const keyPool = isRpcFmt(tree.format)
+    ? ordered.filter(l => l.location !== 'path' && l.location !== 'header')
+    : ordered.filter(l => l.location !== 'header')
   for (const l of keyPool) {
     const s = scalarText(l.value)
     const matched = wantNorm && (normKey(l.name) === wantNorm || normKey(leafName(l)) === wantNorm)
