@@ -21,7 +21,7 @@ import {
   resolveSavedReportTriage,
   runTaintedFactIds,
 } from '../src/findings-view.ts'
-import { patchApprovalRisk } from '../src/components/run/views/findings-inspector.tsx'
+import { patchApprovalRisk } from '../src/components/run/views/finding-proof-model.ts'
 import { exportReportSarif } from '../src/server/sarif-export.ts'
 import { Store } from '../src/server/store.ts'
 import { findPatchableFindingRow } from '../src/server/verify/inline/exec-verify-exchange.ts'
