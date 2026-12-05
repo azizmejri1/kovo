@@ -510,3 +510,33 @@ test('vulnerable twin: before/after read by different actors confirms when the p
   }
   confirms('projection pair, probe wrote role', wrote, f.claims)
 })
+
+test('Pre-merge R2: victim binding / self-read stay structural (metadata-only, denial-token and foreign-contact variants reject)', () => {
+  const swapProbe = (f: Fixture, body: string): Fixture => ({
+    ...f,
+    exchanges: f.exchanges.map(ex => (ex.id === 'prb' ? { ...ex, body } : ex)),
+  })
+  const env = load('authz-cross-tenant-2xx-denial-envelope-fp')
+  for (const body of [
+    JSON.stringify({ id: 'inv_8Tz3Qw6NbY1c', message: 'Invoice not found' }),
+    JSON.stringify({ id: 'inv_8Tz3Qw6NbY1c', detail: 'Access Denied', __typename: 'Invoice' }),
+    'Not Found',
+  ]) {
+    const res = evaluate(swapProbe(env, body), env.claims)
+    assert.equal(res.passed, false, `2xx without record content confirmed: ${body}`)
+    assert.match(res.failures[0] ?? '', /victim binding\): the probe 2xx carries no record content/)
+  }
+  const self = load('authz-owner-only-policy-admin-denied-fp')
+  const prb = self.exchanges.find(ex => ex.id === 'prb')!
+  const withContact = {
+    ...(JSON.parse(prb.body) as Record<string, unknown>),
+    username: 'reviewer_x',
+  }
+  const res = evaluate(swapProbe(self, JSON.stringify(withContact)), self.claims)
+  assert.equal(
+    res.passed,
+    false,
+    'a foreign contact leaf on an owned record broke the self-read guard',
+  )
+  assert.match(res.failures[0] ?? '', /names the probe actor as its owner \(self-read\)/)
+})

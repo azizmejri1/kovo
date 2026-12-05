@@ -1,21 +1,6 @@
 /**
- * Proof Kernel — Unified Budgeted Publicness (`must_be_non_public`) Stage (`R3-17`).
- *
- * Single concept-owned publicness oracle executed for EVERY confidentiality / authentication
- * boundary `OracleSpec` (`spec.publicnessPolicy === 'non_public_required'`):
- *   - `impact:authorization`
- *   - `impact:bfla`
- *   - `impact:disclosure`
- *   - `impact:signed_url_mint`
- *   - `auth_bypass`
- *   - `v8:dual_tenant_abac`
- *   - `v8:temporal_revocation`
- *   - `v8:cryptographic_scope_replay`
- *   - `v8:cross_surface_pivot`
- *
- * Also owns the bounded publicness replay policy (`PublicnessReplayBudgetLedger`) backed by
- * `src/server/run-safety-budgets.ts` with strict `prod_readonly` enforcement (zero mutating
- * or unauthorized probes; read-only GET/HEAD checks strictly bounded with truncation telemetry).
+ * Proof Kernel — budgeted publicness (`must_be_non_public`) stage (`R3-17`) for every `non_public_required` spec,
+ * plus its run-safety-budgeted replay ledger (`prod_readonly`: bounded GET/HEAD only).
  */
 
 import type { OracleSpec } from '../oracle-spec.ts'
@@ -38,6 +23,7 @@ import {
   type ProtocolResponseInput,
 } from '../protocol/operation-ir.ts'
 import type { ActorIdentity, ImpactStep, RegisteredCanaryMarker } from '../oracle-invariants.ts'
+import { hasSubstantiveJson, isSubstantiveMetaKey } from '../kernel/fact-graph/predicates.ts'
 
 export type PublicnessReplayEnvironmentMode = 'prod_readonly' | 'staging_isolated' | 'ephemeral_lab'
 
@@ -70,25 +56,17 @@ export interface PublicnessStageInput {
   readonly steps: readonly ImpactStep[]
   readonly probe?: ImpactStep | null
   readonly canaryMarkers?: ReadonlyArray<string | RegisteredCanaryMarker> | null
-  /** Optional runtime canary matcher injected from `oracle-invariants.ts` to check global registered canaries. */
+  /** Global registered-canary matcher (injected by `oracle-invariants.ts`). */
   readonly matchCanary?: (value: string, extra?: ReadonlyArray<string | RegisteredCanaryMarker> | null) => unknown
-  /** Optional role differential flag (preserves existing role-differential exemption for BFLA). */
+  /** Keeps the BFLA role-differential exemption. */
   readonly roleDifferential?: boolean
-  /** Optional active replay budget ledger + environment mode for bounded GET/HEAD publicness checks. */
+  /** Replay budget + environment mode for bounded GET/HEAD checks. */
   readonly replayBudget?: PublicnessReplayBudgetLedger
   readonly runId?: string
   readonly environmentMode?: PublicnessReplayEnvironmentMode
-  /**
-   * Optional active unauthenticated replay probe executor invoked ONLY when `replayBudget.admit()`
-   * returns `allowed: true` (`R3-17` B2b). Never invoked under `prod_readonly` for non-read methods
-   * or after budget exhaustion.
-   */
+  /** Unauthenticated replay executor, invoked ONLY when `replayBudget.admit()` allows it (`R3-17` B2b). */
   readonly replayProbe?: (target: { method: string; route: string }) => ImpactStep | null
-  /**
-   * When `true` (default whenever `replayProbe` is supplied), denying an active replay via
-   * `replayBudget.admit()` (`allowed: false`) fails closed (`passed: false`) instead of proceeding
-   * with transcript-only evidence. Pass `false` explicitly to allow transcript-only pass on denial.
-   */
+  /** Default `true` with `replayProbe`: a denied replay admit fails closed; `false` allows a transcript-only pass. */
   readonly failClosedOnReplayDenied?: boolean
 }
 
@@ -185,7 +163,7 @@ function sameOperationSteps(a: ImpactStep, b: ImpactStep, aReq?: DecodedRequest,
   return sameRouteSteps(a, b)
 }
 
-/** B4: Anonymous public-route overlap check — splits batches, resolves GraphQL fragment spreads, and checks root-field overlap against probe data-bearing fields. */
+/** B4: anonymous public-route overlap (batches split, fragments resolved, root fields vs probe data fields). */
 function anonOverlapsProbeOperation(anonStep: ImpactStep, probe: ImpactStep, anonReq?: DecodedRequest, probeReq?: DecodedRequest): boolean {
   const da = anonReq ?? decodeStepRequest(anonStep)
   const db = probeReq ?? decodeStepRequest(probe)
@@ -226,7 +204,7 @@ function matchesLocalCanary(value: string, extra?: ReadonlyArray<string | Regist
 export function isOwnerBoundIdentityLocal(
   leaf: string,
   value: string,
-  reference: ImpactStep | null | undefined,
+  reference: Pick<ImpactStep, 'actor'> | null | undefined,
   canaryMarkers: ReadonlyArray<string | RegisteredCanaryMarker> | null | undefined,
   matchCanary?: (value: string, extra?: ReadonlyArray<string | RegisteredCanaryMarker> | null) => unknown,
 ): boolean {
@@ -276,16 +254,31 @@ function hasPayload(step: ImpactStep): boolean {
 }
 
 const leafOf = (path: string): string => path.replace(/\[\d+\]/g, '').split('.').pop() ?? ''
-const OWNER_LEAF_RE = /^(?:[a-z0-9]+[_-])*(?:owner|user|created_?by|author|email|username)(?:_?id)?$/i
-const ID_OR_SCOPE_LEAF_RE = /^(?:[a-z0-9]+[_-])*(?:slug|tenant|org|__typename)$|(?:id|uuid)$/i
-const DENIAL_PHRASE_RE = /\b(?:not found|forbidden|denied|unauthori[sz]ed|not (?:allowed|permitted)|no access)\b/i
+const SCOPE_LEAF_SEGMENTS: ReadonlySet<string> = new Set(['slug', 'tenant', 'org'])
+const TRIVIAL_VALUES: ReadonlySet<string> = new Set(['', '0', 'null', 'true', 'false', 'undefined'])
+/** Lowercased leaf minus a trailing `id` suffix (`owner_id`/`ownerId` -> `owner`). */
+function idStem(leaf: string): string {
+  const l = leaf.toLowerCase(), s = l.length > 2 && l.endsWith('id') ? l.slice(0, -2) : l
+  return s.endsWith('_') || s.endsWith('-') ? s.slice(0, -1) : s
+}
+/** `slug`/`tenant`/`org` scope (optionally `id`-suffixed) or GraphQL `__` meta-field. */
+const isScopeLeaf = (leaf: string): boolean =>
+  leaf.startsWith('__') || SCOPE_LEAF_SEGMENTS.has(idStem(leaf).split('_').pop()!.split('-').pop()!)
+/** Content leaf: no envelope metadata / scope; an `...id` reference counts only when it names a principal. */
+const isContentLeaf = (leaf: string): boolean => !isSubstantiveMetaKey(leaf) && !isScopeLeaf(leaf) &&
+  (!leaf.toLowerCase().endsWith('id') || PRINCIPAL_IDENTITY_FIELD_RE.test(idStem(leaf)) || ATTRIBUTION_FIELD_RE.test(idStem(leaf)))
+/** Not trivial and not a bare denial token (whitespace-insensitive). */
+const isContentValue = (v: string): boolean => !TRIVIAL_VALUES.has(v) && hasSubstantiveJson(v.replace(/\s+/g, ''))
 
-/** RT-authz #6: every owner/user/author leaf of the served record names the probe actor (an owner self-read). */
+/** RT-authz #6 (self-read): a principal leaf (attribution only when bound) names the probe actor; no `...id` reference names another. */
 export function probeOwnsServedRecord(probe: Pick<ImpactStep, 'json' | 'actor'>): boolean {
   const me = isAnonymousActor(probe.actor) ? '' : (probe.actor.handle ?? '').toLowerCase()
-  const owners = probe.json && typeof probe.json === 'object' ? [...flattenJson(probe.json)].filter(([p, v]) =>
-    /^(?:[a-z0-9]+[_-])*(?:owner|user|created_?by|author)(?:_?id)?$/i.test(leafOf(p)) && !/^(?:|null)$/.test(v.trim())) : []
-  return me !== '' && owners.length > 0 && owners.every(([, v]) => deRedactIdentityValue(v.trim()) === me)
+  const named = probe.json && typeof probe.json === 'object' ? [...flattenJson(probe.json)].flatMap(([p, raw]) => {
+    const leaf = leafOf(p), v = deRedactIdentityValue(raw.trim())
+    return TRIVIAL_VALUES.has(v) || EMAIL_VALUE_RE.test(v) || isScopeLeaf(leaf) || !isOwnerBoundIdentityLocal(idStem(leaf), v, probe, null)
+      ? [] : [{ ref: leaf.toLowerCase().endsWith('id'), mine: v === me }]
+  }) : []
+  return me !== '' && named.some(n => n.mine) && !named.some(n => n.ref && !n.mine)
 }
 
 /** R3-05 review: a 2xx denial/error envelope (`ok:false`, `errors[]` without data) or null `data`/`result` serves no record. */
@@ -297,7 +290,7 @@ export function stepServesRecord(step: ImpactStep): boolean {
 
 /**
  * RT-authz #2: a cross-tenant 2xx discloses a record only as a semantic success carrying >= 1 content value (another
- * principal's identity counts; ids / tenant scope, denial phrases, the probe's own identity and request echoes do not).
+ * principal's identity counts; ids, scope, envelope metadata, denial tokens, own identity and request echoes do not).
  */
 export function crossTenantReadBindsVictimRecord(probe: ImpactStep): { bound: boolean; reason: string } {
   if (!stepServesRecord(probe)) return { bound: false, reason: 'the probe 2xx is a semantic denial/error envelope, not a served record' }
@@ -306,10 +299,9 @@ export function crossTenantReadBindsVictimRecord(probe: ImpactStep): { bound: bo
   const own = new Set([probe.actor.handle, ...stepActorTenants(probe.actor)].map(v => (v ?? '').toLowerCase()))
   const served = probe.json && typeof probe.json === 'object' ? [...flattenJson(probe.json)].some(([path, raw]) => {
     const v = raw.trim().toLowerCase()
-    return (OWNER_LEAF_RE.test(leafOf(path)) || !ID_OR_SCOPE_LEAF_RE.test(leafOf(path))) && !/^(?:0|null|true|false|undefined)?$/.test(v) &&
-      !own.has(v) && !echo.includes(v) && !DENIAL_PHRASE_RE.test(v)
-  }) : !/^\s*$/.test(probe.body ?? '') && !DENIAL_PHRASE_RE.test(probe.body ?? '')
-  return { bound: served, reason: 'the probe 2xx carries no record content (only ids, attribution, a denial phrase or request echoes)' }
+    return isContentLeaf(leafOf(path)) && isContentValue(v) && !own.has(v) && !echo.includes(v)
+  }) : isContentValue((probe.body ?? '').trim())
+  return { bound: served, reason: 'the probe 2xx carries no record content (only ids, scope, metadata, a denial token or request echoes)' }
 }
 
 export function isAnonymousActor(actor: ActorIdentity): boolean {
@@ -324,9 +316,8 @@ export function specRequiresNonPublic(spec: OracleSpec): boolean {
 }
 
 /**
- * Core evidence-based publicness assessor (`assessPublicness`, moved from `oracle-invariants.ts` into `proof-kernel/publicness.ts`).
- * A surface readable without authentication, or one where a non-owner receives a payload identical
- * to the owner reference (without binding an owner-scoped identity or canary), is publicly readable.
+ * Evidence-based publicness: a surface readable without authentication, or one where a non-owner receives the owner
+ * reference's payload (without binding an owner-scoped identity or canary), is publicly readable.
  */
 export function assessPublicness(args: {
   steps: readonly ImpactStep[]
@@ -425,12 +416,7 @@ function resolvePureBoundedCap(
   return Math.max(0, Math.min(ceiling, chosen))
 }
 
-/**
- * Per-run, per-route finite budget ledger for active publicness replay probes (`R3-17`).
- * Pure kernel implementation (Cut C2: zero module-level mutable state, zero disposer I/O imports);
- * strictly respects `prod_readonly` (zero mutating/non-read publicness probes; bounded GET/HEAD
- * probes with structured truncation telemetry).
- */
+/** Per-run, per-route finite publicness replay budget (`R3-17`; pure, Cut C2; `prod_readonly`: bounded GET/HEAD only). */
 export class PublicnessReplayBudgetLedger {
   private readonly runCounts = new Map<string, number>()
   private readonly routeCounts = new Map<string, number>()
@@ -614,9 +600,7 @@ function hasAnonymousSameRoutePublicAccess(
     const sameVerb = step.method.toUpperCase() === probe.method.toUpperCase()
     const readAccess = isStepReadOp(step, stepReq)
     if (!sameVerb && !readAccess) continue
-    // On `impact:signed_url_mint` key-traversal proofs, the benign baseline may be an unauthenticated
-    // upload-URL mint when the probe explicitly introduces a path traversal / separator differential
-    // over that baseline. Any non-traversal bare-anonymous 2xx mint still proves publicness (`R3-17` B2c).
+    // signed_url_mint: an anonymous baseline mint is benign only under a probe traversal/separator differential (B2c).
     if (spec.id === 'impact:signed_url_mint' && probeCarrier) {
       const stepCarrier = normalizeRequestCarrier({
         pathAndQuery: step.pathAndQuery ?? step.route ?? null,
@@ -627,8 +611,7 @@ function hasAnonymousSameRoutePublicAccess(
     }
     const anonKey = payloadKey(step)
     const bodyMatches = Boolean(probeKey && anonKey && probeKey === anonKey)
-    // R3-17 B2c: For signed-URL minting, auth_bypass, and cryptographic_scope_replay, any bare-anonymous
-    // same-operation same-verb 2xx with a non-empty payload proves public access even when each minted token/URL differs.
+    // B2c: on unauth-bypass surfaces a same-verb anonymous 2xx payload proves public access even if minted tokens differ.
     if (readAccess || bodyMatches || (isUnauthBypassSurface && sameVerb)) {
       return {
         public: true,
@@ -668,11 +651,8 @@ function checkRecordedStepsPublicness(
 }
 
 /**
- * Single `must_be_non_public` kernel stage (`R3-17`).
- * Executes for EVERY boundary spec declaring `publicnessPolicy: 'non_public_required'`
- * (`authorization`, `bfla`, `disclosure`, `signed_url_mint`, `auth_bypass`, `v8:dual_tenant_abac`,
- * `v8:temporal_revocation`, `v8:cryptographic_scope_replay`, `v8:cross_surface_pivot`).
- * Fails closed whenever no 2xx probe can be resolved or when active replay is required and denied.
+ * `must_be_non_public` stage (`R3-17`) for every `non_public_required` spec (authorization, bfla, disclosure,
+ * signed_url_mint, auth_bypass, v8 tenancy/revocation/scope-replay/pivot). Fails closed without a 2xx probe or on denied replay.
  */
 export function evaluateMustBeNonPublicStage(input: PublicnessStageInput): PublicnessStageResult {
   if (!specRequiresNonPublic(input.spec)) {
