@@ -1,35 +1,16 @@
 /**
- * Branch delta-tail compaction that preserves recorded exchange citations.
+ * Branch exchange-index primitives + the immutable KV-cache prefix guard.
  *
- * When an investigator branch's delta tail grows past the coordinator threshold, older
- * assistant(toolCall)/tool(toolResult) turns are folded into one summary message. A prose-only
- * summary drops every `exchangeId` the worker recorded earlier (baselines, controls, spoofed
- * variants), so a later `verify_chain` / `verify_corroborated` call cannot cite them. This helper
- * folds the same turns but appends a bounded, structured exchange index — `(exchangeId, method,
- * origin+path, status, principalId)` only — to the summary. Response bodies, request headers,
- * request bodies, and query strings are never copied. The index carries forward across repeated
- * compactions (it is re-parsed from a previous summary message) and is deduplicated to `maxIndexEntries`
- * unique exchange IDs by FITNESS, not blind FIFO: receipts cited by a verdict tool (`verify_chain` /
- * `verify_claim` / `verify_corroborated` / `run_experiment` exchange-id arguments) and anomaly receipts
- * (5xx, or 2xx on a mutating method) are pinned and evicted last; plain reads age out first. Entries
- * that do fall off are never silently lost: they fold into an aggregated ledger summary
- * (`METHOD status principal xN` counts) that also carries forward across compactions.
- *
- * Pure: takes the delta tail and returns a new array; the frozen shared prefix is never passed in,
- * so it stays byte-identical by construction. Tool-call/tool-result adjacency is preserved: the cut
- * never starts the kept tail with an orphaned `tool` message.
- *
- * Immutable KV-cache prefix (C12): `messages[0]` (system prompt + static tool rules) and `messages[1]` (branch
- * dossier) are frozen at branch start. `createKvPrefixGuard` (applied at the provider seam by `live-turn-driver.ts`)
- * re-emits the frozen pair byte-for-byte on every turn and moves any upstream rewrite of them (live digests, world
- * updates) into ONE append-only tail delta (`buildTurnDeltaMessage`), recording `kvPrefixHash` / `kvPrefixMutations`.
+ * The index helpers extract a bounded `(exchangeId, method, origin+path, status, principalId)` index from EVERY (parallel)
+ * tool result of a run of delta messages (incl. `run_sandbox_script` `hostExchangeId(s)`); never bodies, headers, or
+ * queries. Verdict-cited and anomaly receipts (5xx, or 2xx on a mutating method) are pinned and evicted last. The single
+ * fold engine using them is `context-compactor.ts`. `createKvPrefixGuard` (provider seam, `live-turn-driver.ts`) re-emits
+ * the frozen head (`messages[0..1]`: system prompt + dossier) byte-for-byte, moves upstream rewrites into ONE append-only
+ * tail delta (`kvPrefixHash` / `kvPrefixMutations`), and tracks WHOLE-conversation prefix reuse between consecutive sent
+ * arrays (`conversationPrefixReuseBytes`, `conversationPrefixInvalidations`) so `messages[2..N]` thrash is visible.
  */
-import { BRANCH_COMPACTION_BUDGET } from '../run-safety-budgets.ts'
 import { hashContextPrefix, type ContextMessage } from './context-fork.ts'
-import { assistantOutputOf } from './live-transcript-writer.ts'
-import { forgetSourceCallSignatures, isSourceCallTool, sourceCallSignature, type SourceCallBudgetState } from './source-call-budgets.ts'
 import { VERDICT_TOOLS } from './tools/index.ts'
-import { buildWorkingSetMemo, parseWorkingSetMemo, renderWorkingSetMemo, type WorkingSetMemo, type WorkingSetObservation } from './working-set-memo.ts'
 
 // kovo-cap: render:prompt index window; evicted entries fold into the aggregated ledger summary, pins are evicted last
 export const DEFAULT_BRANCH_EXCHANGE_INDEX_ENTRIES = 24
@@ -40,22 +21,6 @@ export interface BranchExchangeIndexEntry {
   readonly url?: string
   readonly status?: number
   readonly principalId?: string
-}
-
-export interface CompactBranchDeltaOptions {
-  /** Max unique exchange IDs kept in the index (most recent wins). */
-  readonly maxIndexEntries?: number
-  /**
-   * Sliding keep window: the verbatim tail extends past the caller's `keepRecent` floor up to this many messages while it
-   * fits {@link windowBytes} (default `BRANCH_COMPACTION_BUDGET.windowMessages`; pass 0 for an exact `keepRecent` cut).
-   */
-  readonly windowMessages?: number
-  /** UTF-8 byte budget of the sliding keep window (default `BRANCH_COMPACTION_BUDGET.windowBytes`). */
-  readonly windowBytes?: number
-  /** Branch/asset source-call stall guard: signatures whose results this fold evicted are re-allowed (C17-E3). */
-  readonly sourceBudget?: SourceCallBudgetState
-  /** Structured run note when the fold re-allows evicted source calls in {@link sourceBudget} (never a silent reset). */
-  readonly onNote?: (note: string) => void
 }
 
 /** One tool call inside an assistant turn (`id` pairs it with the `tool` message carrying the same `name`). */
@@ -71,12 +36,6 @@ export interface AssistantTurn {
   readonly calls: readonly AssistantToolCall[]
 }
 
-const INDEX_MARKER = 'Recorded exchange index (oldest->newest; cite these exchangeIds verbatim in verify_chain/verify_corroborated): '
-const PINNED_MARKER = 'Pinned evidence receipts (verdict-cited or anomaly; kept across compactions): '
-const EVICTED_MARKER = 'Older exchanges summarized (not individually indexed; re-run to cite): '
-/** Distinct aggregate rows kept in the evicted-ledger summary (byte guard; overflow folds into one `other` row). */
-// kovo-cap: render:evicted-summary rows; overflow counts fold into the `other` row, never dropped
-const MAX_EVICTED_SUMMARY_ROWS = 32
 const MUTATING_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const EXCHANGE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/
 const EXCHANGE_ID_SCAN_RE = /"(?:exchangeId|exchangeIds)"\s*:\s*(?:"([^"\\]{1,80})"|\[([^\]]{0,4000})\])/g
@@ -125,7 +84,7 @@ function cleanExchangeId(v: unknown): string | undefined {
 }
 
 /** origin + path with query/fragment stripped and token-like path segments masked; never a body. */
-function cleanUrl(origin: unknown, path: unknown): string | undefined {
+export function cleanUrl(origin: unknown, path: unknown): string | undefined {
   const rawPath = typeof path === 'string' ? path.trim() : ''
   const rawOrigin = typeof origin === 'string' ? origin.trim() : ''
   if (!rawPath && !rawOrigin) return undefined
@@ -167,28 +126,11 @@ function scanExchangeIds(text: string): string[] {
   return out
 }
 
-function parsePriorIndex(content: string): BranchExchangeIndexEntry[] {
-  const at = content.indexOf(INDEX_MARKER)
-  if (at < 0) return []
-  const parsed = parseJson(content.slice(at + INDEX_MARKER.length).split('\n', 1)[0] ?? '')
-  if (!Array.isArray(parsed)) return []
-  const out: BranchExchangeIndexEntry[] = []
-  for (const raw of parsed) {
-    if (!isRecord(raw)) continue
-    const exchangeId = cleanExchangeId(raw.exchangeId)
-    if (!exchangeId) continue
-    const e = entryFrom(exchangeId, { method: raw.method, path: raw.url, principalId: raw.principalId }, cleanStatus(raw.status))
-    out.push(e)
-  }
-  return out
-}
-
 /** Extract the structured exchange index from a run of delta messages (chronological, not yet deduped). */
 export function extractBranchExchangeIndex(messages: readonly ContextMessage[]): BranchExchangeIndexEntry[] {
   const argsByCall = new Map<string, { tool: string; args: Record<string, unknown> }>()
   const out: BranchExchangeIndexEntry[] = []
   for (const msg of messages) {
-    if (msg.role === 'user') { out.push(...parsePriorIndex(msg.content)); continue }
     if (msg.role === 'assistant') {
       for (const call of decodeAssistantTurn(msg)?.calls ?? []) {
         if (call.id) argsByCall.set(call.id, { tool: call.tool, args: call.arguments })
@@ -205,9 +147,22 @@ export function extractBranchExchangeIndex(messages: readonly ContextMessage[]):
     const defaultMethod = call?.tool === 'race_burst' ? 'POST' : undefined
     const single = cleanExchangeId(result.exchangeId)
     if (single) out.push(entryFrom(single, call?.args, cleanStatus(result.status), defaultMethod))
-    if (Array.isArray(result.exchangeIds)) {
-      // race_burst only records 2xx successes; individual statuses are not in the summary.
-      for (const raw of result.exchangeIds) { const id = cleanExchangeId(raw); if (id) out.push(entryFrom(id, call?.args, undefined, defaultMethod)) }
+    const host = cleanExchangeId(result.hostExchangeId)
+    if (host) out.push(entryFrom(host, call?.args, cleanStatus(result.status), defaultMethod))
+    // run_sandbox_script: per-exchange `{ hostExchangeId, method, path, status }` rows carry their own wire facts.
+    if (Array.isArray(result.exchanges)) {
+      for (const ex of result.exchanges) {
+        const id = isRecord(ex) ? cleanExchangeId(ex.hostExchangeId ?? ex.exchangeId) : undefined
+        if (id && isRecord(ex)) out.push(entryFrom(id, ex, cleanStatus(ex.status)))
+      }
+    }
+    // race_burst only records 2xx successes; individual statuses are not in the summary.
+    for (const list of [result.exchangeIds, result.hostExchangeIds]) {
+      if (!Array.isArray(list)) continue
+      for (const raw of list) {
+        const id = cleanExchangeId(raw)
+        if (id) out.push(entryFrom(id, call?.args, undefined, defaultMethod))
+      }
     }
   }
   return out
@@ -233,35 +188,13 @@ export function extractVerdictCitedExchangeIds(messages: readonly ContextMessage
     }
   }
   for (const msg of messages) {
-    if (msg.role === 'user') { out.push(...parsePriorPinned(msg.content)); continue }
     for (const call of decodeAssistantTurn(msg)?.calls ?? []) if (VERDICT_TOOLS.has(call.tool)) walk(call.arguments, 0)
   }
   return out
 }
 
-function parseMarkerJson(content: string, marker: string): unknown {
-  const at = content.indexOf(marker)
-  return at < 0 ? undefined : parseJson(content.slice(at + marker.length).split('\n', 1)[0] ?? '')
-}
-
-function parsePriorPinned(content: string): string[] {
-  const parsed = parseMarkerJson(content, PINNED_MARKER)
-  return Array.isArray(parsed) ? parsed.map(cleanExchangeId).filter((x): x is string => x !== undefined) : []
-}
-
-/** Aggregate key of one evicted entry: never an id, body, or query — method, status, principal, path-free. */
-const evictedKeyOf = (e: BranchExchangeIndexEntry): string => `${e.method ?? '?'} ${e.status ?? '?'} ${e.principalId ?? '?'}`
-
-function parsePriorEvicted(messages: readonly ContextMessage[]): Map<string, number> {
-  const out = new Map<string, number>()
-  for (const msg of messages) {
-    if (msg.role !== 'user') continue
-    const parsed = parseMarkerJson(msg.content, EVICTED_MARKER)
-    if (!isRecord(parsed)) continue
-    for (const [k, v] of Object.entries(parsed)) if (typeof v === 'number' && Number.isInteger(v) && v > 0 && k.length <= 120) out.set(k, (out.get(k) ?? 0) + v)
-  }
-  return out
-}
+/** Aggregate ledger key of one evicted entry: never an id, body, or query — method, status, principal, path-free. */
+export const exchangeLedgerKey = (e: BranchExchangeIndexEntry): string => `${e.method ?? '?'} ${e.status ?? '?'} ${e.principalId ?? '?'}`
 
 export interface BranchExchangeIndexSelection {
   readonly kept: BranchExchangeIndexEntry[]
@@ -291,101 +224,8 @@ export function selectBranchExchangeIndex(entries: readonly BranchExchangeIndexE
   return { kept: all.filter(e => !evictedIds.has(e.exchangeId)), evicted: all.filter(e => evictedIds.has(e.exchangeId)) }
 }
 
-function renderEvictedSummary(counts: Map<string, number>): string | undefined {
-  if (counts.size === 0) return undefined
-  const rows = [...counts.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
-  const out: Record<string, number> = {}
-  let other = 0
-  rows.forEach(([k, v], i) => { if (i < MAX_EVICTED_SUMMARY_ROWS) out[k] = v; else other += v })
-  if (other > 0) out.other = (out.other ?? 0) + other
-  return `${EVICTED_MARKER}${JSON.stringify(out)}`
-}
-
-/** Paired tool calls (+ parsed results) and assistant prose of a folded run, in order, for the WorkingSetMemo. */
-function foldedObservations(messages: readonly ContextMessage[]): WorkingSetObservation[] {
-  const calls = new Map<string, AssistantToolCall>()
-  const out: WorkingSetObservation[] = []
-  for (const msg of messages) {
-    const turn = decodeAssistantTurn(msg)
-    if (turn) {
-      if (turn.text) out.push({ kind: 'text', text: turn.text })
-      for (const c of turn.calls) calls.set(c.id, c)
-      continue
-    }
-    const call = msg.role === 'tool' && msg.name ? calls.get(msg.name) : undefined
-    const url = call ? cleanUrl(call.arguments.origin, call.arguments.path ?? call.arguments.url) : undefined
-    if (call) out.push({ kind: 'call', tool: call.tool, args: call.arguments, result: parseJson(msg.content), ...(url ? { url } : {}) })
-  }
-  return out
-}
-
-function sourceSignaturesOf(messages: readonly ContextMessage[]): Set<string> {
-  const out = new Set<string>()
-  for (const msg of messages) {
-    for (const c of decodeAssistantTurn(msg)?.calls ?? []) if (isSourceCallTool(c.tool)) out.add(sourceCallSignature(c.tool, c.arguments))
-  }
-  return out
-}
-
-/** Verbatim tail length: the `keepRecent` floor, extended by the sliding window while it fits the byte budget. */
-function keptTailLength(deltaMessages: readonly ContextMessage[], keepRecent: number, options: CompactBranchDeltaOptions): number {
-  const floor = Math.max(0, Math.floor(keepRecent))
-  const windowMessages = Math.max(floor, Math.floor(options.windowMessages ?? BRANCH_COMPACTION_BUDGET.windowMessages))
-  const windowBytes = Math.max(0, Math.floor(options.windowBytes ?? BRANCH_COMPACTION_BUDGET.windowBytes))
-  let keep = 0, bytes = 0
-  for (let i = deltaMessages.length - 1; i >= 0 && keep < windowMessages; i -= 1) {
-    bytes += Buffer.byteLength(deltaMessages[i]!.content, 'utf8')
-    if (keep >= floor && bytes > windowBytes) break
-    keep += 1
-  }
-  return keep
-}
-
-/**
- * Fold everything before the verbatim tail into one summary message carrying the bounded structured exchange index and
- * the {@link WorkingSetMemo} (audited source notes, deductions, response shapes, entity IDs; re-parsed and merged across
- * repeated folds). The tail keeps at least `keepRecent` messages and slides up to `windowMessages` / `windowBytes`.
- * Source calls whose results left the context are re-allowed in `options.sourceBudget` (C17-E3) and reported on `onNote`.
- */
-function compactBranchDeltaMessages(
-  branchId: string, deltaMessages: readonly ContextMessage[], keepRecent: number, options: CompactBranchDeltaOptions = {},
-): ContextMessage[] {
-  const unchanged = [...deltaMessages]
-  const keep = keptTailLength(deltaMessages, keepRecent, options)
-  if (deltaMessages.length <= keep) return unchanged
-  let cut = deltaMessages.length - keep
-  while (cut > 0 && cut < deltaMessages.length && deltaMessages[cut]!.role === 'tool') cut -= 1
-  if (cut === 0 && deltaMessages[0]?.role === 'tool') while (cut < deltaMessages.length && deltaMessages[cut]!.role === 'tool') cut += 1
-  if (cut === 0) return unchanged
-  const folded = deltaMessages.slice(0, cut), tail = deltaMessages.slice(cut)
-  const cited = new Set(extractVerdictCitedExchangeIds(folded))
-  const { kept: index, evicted } = selectBranchExchangeIndex(extractBranchExchangeIndex(folded), options.maxIndexEntries ?? DEFAULT_BRANCH_EXCHANGE_INDEX_ENTRIES, cited)
-  const evictedCounts = parsePriorEvicted(folded)
-  for (const e of evicted) evictedCounts.set(evictedKeyOf(e), (evictedCounts.get(evictedKeyOf(e)) ?? 0) + 1)
-  const pinnedKept = index.filter(e => cited.has(e.exchangeId)).map(e => e.exchangeId)
-  // Each summary already merged every earlier memo, so the latest folded summary's memo is the full prior working set.
-  const priorMemo = folded.reduce<WorkingSetMemo | undefined>(
-    (acc, m) => (m.role === 'user' ? parseWorkingSetMemo(m.content) ?? acc : acc), undefined)
-  const workingSet = buildWorkingSetMemo(priorMemo, foldedObservations(folded))
-  const prose = `Context tail compaction: ${cut} earlier delta message(s) on branch '${branchId}' were folded into this structured summary; the immutable shared prefix above is unchanged and remains byte-identical.`
-  const evictedLine = renderEvictedSummary(evictedCounts), memoLine = renderWorkingSetMemo(workingSet)
-  const lines = [
-    prose, ...(index.length > 0 ? [`${INDEX_MARKER}${JSON.stringify(index)}`] : []),
-    ...(pinnedKept.length > 0 ? [`${PINNED_MARKER}${JSON.stringify(pinnedKept)}`] : []),
-    ...(evictedLine ? [evictedLine] : []), ...(memoLine ? [memoLine] : []),
-  ]
-  const stillVisible = sourceSignaturesOf(tail)
-  const evictedSourceSignatures = new Set([...sourceSignaturesOf(folded)].filter(sig => !stillVisible.has(sig)))
-  const sb = options.sourceBudget, forgotten = sb ? forgetSourceCallSignatures(sb, evictedSourceSignatures) : 0
-  if (sb && forgotten > 0) {
-    const totals = `evicted=${evictedSourceSignatures.size} compactionForgets=${sb.compactionForgets} stallRefusals=${sb.stallRefusals}`
-    options.onNote?.(`branch ${branchId} compaction re-allowed ${forgotten} evicted source call(s) in the stall guard (${totals})`)
-  }
-  return [{ role: 'user', content: lines.join('\n') }, ...tail]
-}
-
-/** `messages[0]` (system prompt + static tool rules) and `messages[1]` (immutable branch dossier) form the KV-cache prefix. */
-const KV_PREFIX_MESSAGES = 2
+/** Default frozen head: `messages[0]` (system prompt + static tool rules) and `messages[1]` (immutable branch dossier). */
+const KV_FROZEN_HEAD_MESSAGES = 2
 const TURN_DELTA_HEADER = '[host] Turn delta (append-only; supersedes the matching lines of the frozen prompt prefix above):'
 const PREFIX_LABELS: readonly string[] = ['Updated system-prompt lines', 'Updated branch-dossier lines']
 
@@ -410,25 +250,33 @@ function changedLineWindow(frozen: string, next: string): string[] {
 }
 
 export interface KvPrefixTelemetry {
-  /** SHA-256 over the most recently SENT messages[0..1]. */
+  /** SHA-256 over the most recently SENT frozen head (`messages[0..prefixMessages-1]`). */
   readonly kvPrefixHash: string | null
-  /** True while no guarded turn ever sent a messages[0..1] that differed from its branch's frozen prefix. */
+  /** True while no guarded turn ever sent a frozen head that differed from its branch's frozen prefix. */
   readonly kvPrefixStable: boolean
-  /** Guarded turns whose SENT messages[0..1] differed from the branch's frozen prefix (must stay 0). */
+  /** Guarded turns whose SENT frozen head differed from the branch's frozen prefix (must stay 0). */
   readonly kvPrefixMutations: number
-  /** Turns whose upstream rewrite of messages[0..1] was healed into an append-only tail delta. */
+  /** Turns whose upstream rewrite of the frozen head was healed into an append-only tail delta. */
   readonly kvPrefixDriftAbsorbed: number
   readonly guardedTurns: number
   readonly branches: number
+  /** UTF-8 bytes of each sent array's longest common message prefix with the branch's previous sent array (cache reuse). */
+  readonly conversationPrefixReuseBytes: number
+  /** UTF-8 bytes of every sent array after the branch's first turn (denominator of the reuse ratio). */
+  readonly conversationPrefixSentBytes: number
+  /** Turns whose sent array did not extend the previous one verbatim (any `messages[k]` rewrite / fold / dropped delta). */
+  readonly conversationPrefixInvalidations: number
 }
 
 export interface KvPrefixGuardOutcome {
   readonly messages: readonly ContextMessage[]
   readonly kvPrefixHash: string
-  /** messages[0..1] indexes whose upstream rewrite was moved into the tail delta this turn. */
+  /** Frozen-head indexes whose upstream rewrite was moved into the tail delta this turn. */
   readonly driftedIndexes: readonly number[]
   /** True on the first drift-absorbing turn of this branch (one structured event per branch). */
   readonly firstDrift: boolean
+  /** Index of the first sent message that differs from the previous sent array (= its length when it was extended). */
+  readonly conversationPrefixMessages: number
 }
 
 export interface KvPrefixGuard {
@@ -436,28 +284,59 @@ export interface KvPrefixGuard {
   telemetry(): KvPrefixTelemetry
 }
 
+export interface KvPrefixGuardOptions {
+  /** Frozen head size (default 2: system prompt + branch dossier). */
+  readonly prefixMessages?: number
+}
+
 const sameRoles = (a: readonly ContextMessage[], b: readonly ContextMessage[]): boolean => a.length === b.length && a.every((m, i) => m.role === b[i]!.role)
+const sameMessage = (a: ContextMessage, b: ContextMessage): boolean =>
+  a.role === b.role && (a.name ?? '') === (b.name ?? '') && a.content === b.content
+const messageBytes = (m: ContextMessage): number =>
+  Buffer.byteLength(m.content, 'utf8') + Buffer.byteLength(m.name ?? '', 'utf8') + m.role.length
+
+interface GuardBranchState { hash: string; drifted: boolean; lastSent?: readonly ContextMessage[] }
 
 /**
- * Branch-scoped immutable-prefix guard. Turn 1 (or the first sighting of a branch key) freezes messages[0..1]; every later
- * turn re-sends that frozen pair byte-for-byte and appends the changed line window of any upstream rewrite as a tail delta,
+ * Branch-scoped immutable-prefix guard. Turn 1 (or the first sighting of a branch key) freezes the head; every later
+ * turn re-sends that frozen head byte-for-byte and appends the changed line window of any upstream rewrite as a tail delta,
  * so the provider KV prefix cache is never invalidated by host-side state. Frozen prefixes are content-addressed by hash
- * (branches of one asset share one copy), so memory scales with distinct prefixes, not turns.
+ * (branches of one asset share one copy), so memory scales with distinct prefixes, not turns. Whole-conversation reuse
+ * compares each sent array with the branch's previous one (by reference-held content, O(bytes) per turn).
  */
-export function createKvPrefixGuard(): KvPrefixGuard {
+export function createKvPrefixGuard(options: KvPrefixGuardOptions = {}): KvPrefixGuard {
+  const prefixN = Math.max(1, Math.floor(options.prefixMessages ?? KV_FROZEN_HEAD_MESSAGES))
   const frozenByHash = new Map<string, readonly ContextMessage[]>()
-  const branches = new Map<string, { hash: string; drifted: boolean }>()
+  const branches = new Map<string, GuardBranchState>()
   let mutations = 0, absorbed = 0, guardedTurns = 0, lastHash: string | null = null
-  const freeze = (branchKey: string, head: readonly ContextMessage[], hash: string): { hash: string; drifted: boolean } => {
+  let reuseBytes = 0, sentBytes = 0, invalidations = 0
+  const freeze = (branchKey: string, head: readonly ContextMessage[], hash: string): GuardBranchState => {
     if (!frozenByHash.has(hash)) frozenByHash.set(hash, Object.freeze(head.map(m => Object.freeze({ ...m }))))
-    const state = { hash, drifted: false }
+    const state: GuardBranchState = { hash, drifted: false }
     branches.set(branchKey, state)
     return state
   }
+  /** Common prefix of consecutive sent arrays: reuse bytes on extension, one invalidation on any earlier rewrite. */
+  const trackConversation = (state: GuardBranchState, out: readonly ContextMessage[], continued: boolean): number => {
+    const prev = continued ? state.lastSent : undefined
+    state.lastSent = out
+    if (!prev) return 0
+    let common = 0
+    while (common < prev.length && common < out.length && sameMessage(prev[common]!, out[common]!)) common += 1
+    for (let i = 0; i < out.length; i += 1) {
+      const bytes = messageBytes(out[i]!)
+      sentBytes += bytes
+      if (i < common) reuseBytes += bytes
+    }
+    if (common < prev.length) invalidations += 1
+    return common
+  }
   return {
     apply(branchKey, turn, messages) {
-      const head = messages.slice(0, KV_PREFIX_MESSAGES), headHash = hashContextPrefix(head)
-      if (head.length < KV_PREFIX_MESSAGES) return { messages, kvPrefixHash: headHash, driftedIndexes: [], firstDrift: false }
+      const head = messages.slice(0, prefixN), headHash = hashContextPrefix(head)
+      if (head.length < prefixN) {
+        return { messages, kvPrefixHash: headHash, driftedIndexes: [], firstDrift: false, conversationPrefixMessages: 0 }
+      }
       guardedTurns += 1
       const prior = turn > 1 ? branches.get(branchKey) : undefined
       // A structural (role) change under a live branch key is a genuine new prefix: re-freeze and count it honestly.
@@ -476,16 +355,23 @@ export function createKvPrefixGuard(): KvPrefixGuard {
           sections.push({ label: PREFIX_LABELS[i] ?? `Updated prefix message ${i}`, lines: changedLineWindow(m.content, cur.content) })
         })
         const delta = buildTurnDeltaMessage(sections)
-        out = [...frozen, ...messages.slice(KV_PREFIX_MESSAGES), ...(delta ? [delta] : [])]
+        out = [...frozen, ...messages.slice(prefixN), ...(delta ? [delta] : [])]
         absorbed += 1
       }
-      const sentHash = hashContextPrefix(out.slice(0, KV_PREFIX_MESSAGES))
+      const sentHash = hashContextPrefix(out.slice(0, prefixN))
       if (sentHash !== state.hash) mutations += 1
       lastHash = sentHash
       const firstDrift = driftedIndexes.length > 0 && !state.drifted
       if (firstDrift) state.drifted = true
-      return { messages: out, kvPrefixHash: sentHash, driftedIndexes, firstDrift }
+      const conversationPrefixMessages = trackConversation(state, out, state === prior)
+      return { messages: out, kvPrefixHash: sentHash, driftedIndexes, firstDrift, conversationPrefixMessages }
     },
-    telemetry: () => ({ kvPrefixHash: lastHash, kvPrefixStable: mutations === 0, kvPrefixMutations: mutations, kvPrefixDriftAbsorbed: absorbed, guardedTurns, branches: branches.size }),
+    telemetry: () => ({
+      kvPrefixHash: lastHash, kvPrefixStable: mutations === 0, kvPrefixMutations: mutations, kvPrefixDriftAbsorbed: absorbed, guardedTurns,
+      branches: branches.size,
+      conversationPrefixReuseBytes: reuseBytes,
+      conversationPrefixSentBytes: sentBytes,
+      conversationPrefixInvalidations: invalidations,
+    }),
   }
 }
