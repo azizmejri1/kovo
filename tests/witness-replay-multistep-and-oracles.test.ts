@@ -771,3 +771,492 @@ test('over-cap attackerSteps / cited exchanges fail explicitly instead of silent
   })
   assert.ok(!atCap.ok && atCap.failureCode === 'trace_not_found', JSON.stringify(atCap))
 })
+
+// ---------------------------------------------------------------------------------------------------------------
+// Live Core-3 / Grafana reject classes: setup-free RBAC create, victim-setup back-resolution, GraphQL nested-variable
+// seeding + cross-query readback, and never-empty `reason` + `nextHint` on every witness rejection.
+// ---------------------------------------------------------------------------------------------------------------
+
+const WS_TOKENS: Readonly<Record<string, { tenant: string; role: string }>> = {
+  'tok-wa-admin': { tenant: 'org-a', role: 'admin' },
+  'tok-wa-member': { tenant: 'org-a', role: 'member' },
+  'tok-wb-owner': { tenant: 'org-b', role: 'owner' },
+}
+const WS_PERSONA_TOKEN: Readonly<Record<string, string>> = {
+  org_a_admin: 'tok-wa-admin',
+  org_a_member: 'tok-wa-member',
+  org_b_owner: 'tok-wb-owner',
+}
+
+/** Workspace app: admin-only webhook creation, tenant notes, GraphQL `/metadata` views. `enforce` = clean twin. */
+async function startWorkspaceApp(
+  t: { after: (fn: () => void | Promise<void>) => void },
+  enforce: boolean,
+): Promise<string> {
+  const hooks: Array<{ id: string; tenant: string; url: string; description: string }> = []
+  const notes = new Map<string, { id: string; tenant: string; title: string; text: string }>()
+  const views = new Map<string, { id: string; tenant: string; name: string; kind: string }>()
+  let seq = 7000
+  const server = createServer((req, res) => {
+    void (async () => {
+      const method = (req.method ?? 'GET').toUpperCase()
+      const route = (req.url ?? '/').split('?')[0]!.replace(/\/+$/, '')
+      const actor = WS_TOKENS[req.headers.authorization?.replace(/^Bearer\s+/, '') ?? ''] ?? null
+      const raw = method === 'GET' ? '' : await readBody(req)
+      const body = (raw ? JSON.parse(raw) : {}) as Rec
+      if (!actor) return reply(res, 401, { error: 'auth_required' })
+      if (route === '/api/webhooks' && method === 'POST') {
+        if (enforce && actor.role === 'member') return reply(res, 403, { error: 'admin_only' })
+        const hook = {
+          id: `wh_${(seq += 3)}`,
+          tenant: actor.tenant,
+          url: String(body.url ?? ''),
+          description: String(body.description ?? ''),
+        }
+        hooks.push(hook)
+        return reply(res, 201, hook)
+      }
+      if (route === '/api/webhooks' && method === 'GET')
+        return reply(res, 200, {
+          webhooks: hooks.filter(h => h.tenant === actor.tenant).reverse(),
+        })
+      if (route === '/api/notes' && method === 'POST') {
+        const note = {
+          id: `nt_${(seq += 5)}`,
+          tenant: actor.tenant,
+          title: String(body.title ?? ''),
+          text: String(body.text ?? ''),
+        }
+        notes.set(note.id, note)
+        return reply(res, 201, note)
+      }
+      const noteId = /^\/api\/notes\/([^/]+)$/.exec(route)?.[1]
+      if (noteId && method === 'GET') {
+        const note = notes.get(noteId)
+        if (!note || (enforce && note.tenant !== actor.tenant))
+          return reply(res, 404, { error: 'not_found' })
+        return reply(res, 200, note)
+      }
+      if (route === '/metadata' && method === 'POST') {
+        const query = String(body.query ?? '')
+        const vars = (body.variables ?? {}) as Rec
+        const input = (vars.input ?? {}) as Rec
+        if (query.includes('createView(')) {
+          const view = {
+            id: `vw_${(seq += 11)}`,
+            tenant: actor.tenant,
+            name: String(input.name ?? ''),
+            kind: String(input.kind ?? 'TABLE'),
+          }
+          views.set(view.id, view)
+          return reply(res, 200, { data: { createView: { id: view.id } } })
+        }
+        if (query.includes('updateView(')) {
+          const view = views.get(String(input.id ?? ''))
+          if (!view || (enforce && view.tenant !== actor.tenant))
+            return reply(res, 200, {
+              data: { updateView: null },
+              errors: [{ message: 'forbidden' }],
+            })
+          if (typeof input.name === 'string') view.name = input.name
+          return reply(res, 200, { data: { updateView: { id: view.id } } })
+        }
+        if (query.includes('view(')) {
+          const view = views.get(String(vars.id ?? ''))
+          if (!view || view.tenant !== actor.tenant)
+            return reply(res, 200, { data: { view: null }, errors: [{ message: 'not_found' }] })
+          return reply(res, 200, {
+            data: { view: { id: view.id, name: view.name, kind: view.kind } },
+          })
+        }
+      }
+      return reply(res, 404, { error: 'no_route' })
+    })().catch(() => reply(res, 500, { error: 'internal' }))
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => new Promise<void>(r => server.close(() => r())))
+  const addr = server.address()
+  return `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`
+}
+
+function wsPersonas(origin: string): Map<string, ResolvedPersona> {
+  const mk = (handle: string, tenantRef: string, privilege: string): ResolvedPersona =>
+    ({
+      id: `p_${handle}`,
+      handle,
+      roleLabel: `${handle} (${tenantRef} ${privilege})`,
+      tenantRef,
+      privilege,
+      originAllowlist: [origin],
+      authKind: 'bearer',
+      headerName: 'Authorization',
+      secret: WS_PERSONA_TOKEN[handle]!,
+      canaryMarkers: [],
+    }) as ResolvedPersona
+  return new Map([
+    ['org_a_admin', mk('org_a_admin', 'org-a', 'admin')],
+    ['org_a_member', mk('org_a_member', 'org-a', 'member')],
+    ['org_b_owner', mk('org_b_owner', 'org-b', 'owner')],
+  ])
+}
+
+function wsTransport(): LiveChoreographTransport {
+  let n = 0
+  return async req => {
+    n += 1
+    const headers: Record<string, string> = { ...req.headers }
+    const tok = req.principalId ? WS_PERSONA_TOKEN[req.principalId] : undefined
+    if (tok) headers.authorization = `Bearer ${tok}`
+    const r = await fetch(`${req.origin}${req.path}`, {
+      method: req.method,
+      headers,
+      ...(req.body !== undefined ? { body: req.body } : {}),
+    })
+    return {
+      status: r.status,
+      exchangeId: `ws_${n}`,
+      headers: Object.fromEntries(r.headers),
+      bodyText: await r.text(),
+    }
+  }
+}
+
+/** Record a plain working session; returns every recorded id (the caller chooses which ones to cite). */
+async function wsRecord(
+  log: HostFactLog,
+  origin: string,
+  steps: readonly Step[],
+): Promise<string[]> {
+  const transport = wsTransport()
+  const ids: string[] = [],
+    prev: Rec[] = []
+  for (const s of steps) {
+    const raw = s.body?.(prev)
+    const body = raw === undefined ? undefined : JSON.stringify(raw)
+    const headers: Record<string, string> = body ? { 'content-type': 'application/json' } : {}
+    const path = s.path(prev)
+    const res = await transport({
+      origin,
+      method: s.method,
+      path,
+      headers,
+      ...(body ? { body } : {}),
+      principalId: s.persona ?? 'anon',
+    })
+    const id = `sess_${ids.length}`
+    log.recordExchange({
+      exchangeId: id,
+      origin,
+      method: s.method,
+      pathAndQuery: path,
+      status: res.status,
+      requestHeaders: headers,
+      rawRequestBody: body ?? null,
+      responseHeaders: res.headers ?? {},
+      rawResponseBody: res.bodyText ?? null,
+      actor: s.persona,
+    })
+    ids.push(id)
+    try {
+      prev.push(JSON.parse(res.bodyText ?? '{}') as Rec)
+    } catch {
+      prev.push({})
+    }
+  }
+  return ids
+}
+
+/** Run the same recorded session shape against the vulnerable app and its enforced clean twin. */
+async function wsVerify(
+  t: { after: (fn: () => void | Promise<void>) => void },
+  steps: readonly Step[],
+  args: (ids: readonly string[]) => VerifyFindingArgs,
+  extra: Partial<VerifyFindingDeps> = {},
+) {
+  const out = []
+  for (const enforce of [false, true]) {
+    const origin = await startWorkspaceApp(t, enforce)
+    const log = new HostFactLog()
+    const ids = await wsRecord(log, origin, steps)
+    out.push(
+      await executeVerifyFinding(args(ids), {
+        factLog: log,
+        personas: wsPersonas(origin),
+        transport: wsTransport(),
+        ...extra,
+      }),
+    )
+  }
+  return out as [(typeof out)[0], (typeof out)[0]]
+}
+
+const WEBHOOK_PREMISE = {
+  kind: 'whitebox_guard',
+  hostVerified: true,
+  operationKey: 'POST /api/webhooks',
+  file: 'routes/webhooks.ts',
+  line: 14,
+  symbol: 'createWebhook',
+  guardPattern: 'requireRole("admin")',
+  requiredRole: 'admin',
+  scope: 'target',
+} as const
+const createHook = (persona: string, description: string): Step => ({
+  persona,
+  method: 'POST',
+  path: () => '/api/webhooks',
+  body: () => ({ url: 'https://hooks.example.test/in', description }),
+})
+const listHooks = (persona: string): Step => ({
+  persona,
+  method: 'GET',
+  path: () => '/api/webhooks',
+})
+
+test('setup-free intra_tenant_rbac_bfla on an admin-create mutation confirms; enforced twin rejects (0 FP)', async t => {
+  // Live class: Formbricks createWebhook / Twenty createViewField — a member runs an admin-only CREATE; there is no
+  // victim-created object, only a same-tenant privileged control running the same operation.
+  const steps: Step[] = [
+    createHook('org_a_admin', 'Deploy notifications for ops'),
+    listHooks('org_a_admin'),
+    createHook('org_a_member', 'Forward events to my inbox'),
+    listHooks('org_a_admin'),
+  ]
+  const [leaky, twin] = await wsVerify(
+    t,
+    steps,
+    ids => ({
+      exchangeIds: [...ids],
+      terminalExchangeId: ids[2]!,
+      oracle: 'intra_tenant_rbac_bfla',
+    }),
+    { hostRolePremises: [WEBHOOK_PREMISE] },
+  )
+  assert.equal(leaky.verified, true, JSON.stringify(leaky))
+  assert.ok(leaky.verified && leaky.oracleId === 'intra_tenant_rbac_bfla', JSON.stringify(leaky))
+  assert.equal(twin.verified, false, JSON.stringify(twin))
+  assert.ok(
+    !twin.verified && twin.rejectedBy === 'kernel:intra_tenant_rbac_bfla',
+    JSON.stringify(twin),
+  )
+  assert.ok(!twin.verified && twin.reason && twin.nextHint, JSON.stringify(twin))
+
+  // The plan is setup-free: privileged control + readbacks by the same-tenant admin, no victim_setup arm.
+  const origin = await startWorkspaceApp(t, false)
+  const log = new HostFactLog()
+  const ids = await wsRecord(log, origin, steps)
+  const replay = await replayTraceWithHostCanaries({
+    sourceLog: log,
+    exchangeIds: ids,
+    terminalExchangeId: ids[2]!,
+    oracle: 'intra_tenant_rbac_bfla',
+    personas: wsPersonas(origin),
+    transport: wsTransport(),
+  })
+  assert.ok(replay.ok, JSON.stringify(replay))
+  assert.equal(replay.victimSetup, 'setup_free')
+  assert.equal(replay.privilegedPersona, 'org_a_admin')
+  assert.equal(replay.victimPersona, 'org_a_admin')
+  const arms = replay.rounds[0]!.arms
+  assert.equal(arms.victim_setup, undefined)
+  for (const arm of [
+    'privileged_control',
+    'readback_before',
+    'attacker_probe',
+    'readback_after',
+    'anon_control',
+  ] as const)
+    assert.ok(arms[arm], `${arm} replayed`)
+
+  // Without a premise the untouched kernel still refuses (the setup-free plan never weakens the RBAC premise rule).
+  const [noPremise] = await wsVerify(t, steps, i => ({
+    exchangeIds: [...i],
+    terminalExchangeId: i[2]!,
+    oracle: 'intra_tenant_rbac_bfla',
+  }))
+  assert.equal(noPremise.verified, false, JSON.stringify(noPremise))
+})
+
+test('setup-free planning is refused for a cross-tenant oracle and without a same-tenant privileged persona', async t => {
+  const origin = await startWorkspaceApp(t, false)
+  const log = new HostFactLog()
+  const ids = await wsRecord(log, origin, [
+    createHook('org_b_owner', 'Other tenant hook'),
+    createHook('org_a_member', 'Forward events to my inbox'),
+  ])
+  const base = { sourceLog: log, personas: wsPersonas(origin), transport: wsTransport() }
+  const tenancy = await replayTraceWithHostCanaries({
+    ...base,
+    exchangeIds: [ids[1]!],
+    oracle: 'tenancy_canary',
+  })
+  assert.ok(!tenancy.ok && tenancy.failureCode === 'no_victim_setup', JSON.stringify(tenancy))
+  assert.ok(!tenancy.ok && tenancy.detail.length > 0)
+  // org_b_owner is another tenant: never a privileged control for an org-a member.
+  const crossTenantPriv = await replayTraceWithHostCanaries({
+    ...base,
+    exchangeIds: [ids[1]!],
+    privilegedPersona: 'org_b_owner',
+  })
+  assert.ok(
+    !crossTenantPriv.ok && crossTenantPriv.failureCode === 'no_victim_setup',
+    JSON.stringify(crossTenantPriv),
+  )
+})
+
+const createNote: Step = {
+  persona: 'org_b_owner',
+  method: 'POST',
+  path: () => '/api/notes',
+  body: () => ({ title: 'Salary bands', text: 'Confidential compensation review' }),
+}
+
+test('victim setup is back-resolved from the session log when only the attacker exchange is cited', async t => {
+  // Live class: Formbricks GET /api/v1/webhooks/:id, Documenso team.get, Grafana /api/teams/:id/preferences — the
+  // investigator ran the victim write first, then cited ONLY the attacker probe.
+  const steps: Step[] = [
+    createNote,
+    { persona: 'org_a_member', method: 'GET', path: p => `/api/notes/${String(p[0]!.id)}` },
+  ]
+  const [leaky, twin] = await wsVerify(t, steps, ids => ({
+    exchangeIds: [ids[1]!],
+    oracle: 'tenancy_canary',
+  }))
+  assert.equal(leaky.verified, true, JSON.stringify(leaky))
+  assert.equal(twin.verified, false, JSON.stringify(twin))
+  assert.ok(!twin.verified && twin.rejectedBy === 'kernel:tenancy_canary', JSON.stringify(twin))
+
+  const origin = await startWorkspaceApp(t, false)
+  const log = new HostFactLog()
+  const ids = await wsRecord(log, origin, steps)
+  const replay = await replayTraceWithHostCanaries({
+    sourceLog: log,
+    exchangeIds: [ids[1]!],
+    personas: wsPersonas(origin),
+    transport: wsTransport(),
+  })
+  assert.ok(replay.ok && replay.victimSetup === 'back_resolved', JSON.stringify(replay))
+  assert.equal(replay.victimPersona, 'org_b_owner')
+  const r0 = replay.rounds[0]!
+  const setup = r0.factLog.getExchange(r0.arms.victim_setup!)!
+  assert.ok(setup.rawRequestBody?.includes(r0.victimCanary), 'back-resolved setup carries the seed')
+
+  // An unrelated earlier write (its minted id is not what the attacker requests) is never adopted as the setup.
+  const unrelated = new HostFactLog()
+  const uIds = await wsRecord(unrelated, origin, [
+    createNote,
+    { persona: 'org_a_member', method: 'GET', path: () => '/api/notes/nt_missing' },
+  ])
+  const none = await replayTraceWithHostCanaries({
+    sourceLog: unrelated,
+    exchangeIds: [uIds[1]!],
+    oracle: 'tenancy_canary',
+    personas: wsPersonas(origin),
+    transport: wsTransport(),
+  })
+  assert.ok(!none.ok && none.failureCode === 'no_victim_setup', JSON.stringify(none))
+})
+
+const gqlCreateView: Step = {
+  persona: 'org_b_owner',
+  method: 'POST',
+  path: () => '/metadata',
+  body: () => ({
+    query: 'mutation CreateView($input: CreateViewInput!) { createView(input: $input) { id } }',
+    variables: { input: { name: 'Quarterly pipeline review', kind: 'TABLE' } },
+  }),
+}
+const gqlUpdateView: Step = {
+  persona: 'org_a_member',
+  method: 'POST',
+  path: () => '/metadata',
+  body: p => ({
+    query: 'mutation UpdateView($input: UpdateViewInput!) { updateView(input: $input) { id } }',
+    variables: {
+      input: {
+        id: (p[0]!.data as Rec).createView && ((p[0]!.data as Rec).createView as Rec).id,
+        name: 'Renamed by a peer',
+      },
+    },
+  }),
+}
+const gqlReadView: Step = {
+  persona: 'org_b_owner',
+  method: 'POST',
+  path: () => '/metadata',
+  body: p => ({
+    query: 'query View($id: ID!) { view(id: $id) { id name kind } }',
+    variables: { id: ((p[0]!.data as Rec).createView as Rec).id },
+  }),
+}
+
+test('GraphQL mutation: nested variables.input seeding + cross-operation query readback; clean twin rejects', async t => {
+  // Live class: Twenty POST /metadata createView/createViewField — the create returns only its id (no echoed data,
+  // formerly victim_seed_slot_missing) and the readback is a DIFFERENT GraphQL operation (formerly readback_unavailable).
+  const steps: Step[] = [gqlCreateView, gqlUpdateView, gqlReadView]
+  const [leaky, twin] = await wsVerify(t, steps, ids => ({
+    exchangeIds: [ids[0]!, ids[1]!],
+    terminalExchangeId: ids[1]!,
+    oracle: 'tenancy_canary',
+  }))
+  assert.equal(leaky.verified, true, JSON.stringify(leaky))
+  assert.equal(twin.verified, false, JSON.stringify(twin))
+  assert.ok(!twin.verified && twin.rejectedBy === 'kernel:tenancy_canary', JSON.stringify(twin))
+
+  const origin = await startWorkspaceApp(t, false)
+  const log = new HostFactLog()
+  const ids = await wsRecord(log, origin, steps)
+  const replay = await replayTraceWithHostCanaries({
+    sourceLog: log,
+    exchangeIds: [ids[0]!, ids[1]!],
+    terminalExchangeId: ids[1]!,
+    personas: wsPersonas(origin),
+    transport: wsTransport(),
+  })
+  assert.ok(replay.ok && replay.mode === 'write', JSON.stringify(replay))
+  const r0 = replay.rounds[0]!
+  const setup = JSON.parse(r0.factLog.getExchange(r0.arms.victim_setup!)!.rawRequestBody!) as Rec
+  const input = (setup.variables as Rec).input as Rec
+  assert.equal(input.name, r0.victimCanary, 'nested variables.input free-text leaf seeded')
+  assert.equal(input.kind, 'TABLE', 'enum-shaped variable keeps its recorded value')
+  const after = r0.factLog.getExchange(r0.arms.readback_after!)!
+  assert.match(
+    after.rawRequestBody ?? '',
+    /view\(id/,
+    'readback is the cross-operation victim query',
+  )
+  assert.ok(after.rawResponseBody?.includes(r0.mutationCanary!))
+})
+
+test('every witness rejection carries a non-empty reason and an actionable nextHint', async t => {
+  const origin = await startWorkspaceApp(t, false)
+  const log = new HostFactLog()
+  const ids = await wsRecord(log, origin, [
+    createHook('org_a_member', 'Forward events to my inbox'),
+    { persona: 'org_a_member', method: 'GET', path: () => '/api/notes/nt_missing' },
+  ])
+  const deps: VerifyFindingDeps = {
+    factLog: log,
+    personas: wsPersonas(origin),
+    transport: wsTransport(),
+  }
+  const cases: VerifyFindingArgs[] = [
+    { exchangeIds: [ids[1]!], oracle: 'tenancy_canary' },
+    { exchangeIds: ['missing_id'] },
+    { exchangeIds: [ids[0]!], attackerSteps: ['a', 'b', 'c', 'd', 'e'] },
+    {},
+  ]
+  for (const args of cases) {
+    const out = await executeVerifyFinding(args, deps)
+    assert.equal(out.verified, false, JSON.stringify(out))
+    if (out.verified) continue
+    assert.ok(out.failureCode.length > 0)
+    assert.ok((out.reason ?? '').startsWith(out.failureCode), JSON.stringify(out))
+    assert.ok(out.nextHint.trim().length > 0, JSON.stringify(out))
+  }
+  const noSetup = await executeVerifyFinding(cases[0]!, deps)
+  assert.ok(!noSetup.verified && noSetup.failureCode === 'no_victim_setup')
+  assert.ok(!noSetup.verified && noSetup.reason!.length > 'no_victim_setup: '.length)
+  assert.match(!noSetup.verified ? noSetup.nextHint : '', /victim write|privileged/)
+})

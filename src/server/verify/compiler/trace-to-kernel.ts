@@ -115,7 +115,10 @@ export interface KernelVerdictRejected {
   /** `witness_replay` (could not build the replay) or `kernel:<oracleId>` (the kernel rejected a round). */
   readonly rejectedBy: string
   readonly offendingKey: string | null
+  /** Exact failure detail: replay detail or the kernel's own rejection reason (`verify_finding` never leaves it empty). */
+  readonly reason?: string
   readonly responsePreview: string
+  /** Concise actionable step for the investigator (never empty). */
   readonly nextHint: string
   readonly round: number | null
   /** Host-side only: the rejecting round's replayed attacker probe (keys its KIS snapshot for the review-lead tap). */
@@ -130,13 +133,13 @@ const NEXT_HINTS: Readonly<Record<string, string>> = Object.freeze({
   no_attacker_terminal:
     'The terminal exchange must be sent by an approved attacker persona (not anon).',
   no_victim_setup:
-    'Include the victim persona creating the target object before the attacker request.',
+    'Cite the victim write that created the target object (or run it first via http_send); for a same-tenant role bypass on a create/config action, cite the privileged persona running the same request and use oracle intra_tenant_rbac_bfla.',
   victim_seed_slot_missing:
-    'Have the victim create an object whose stored text fields are returned to readers.',
+    'Have the victim create the object with a free-text field (name, label, description) so the host can seed a canary into it.',
   frame_compile_failed:
     'Re-send the trace with a well-formed request body for its protocol envelope.',
   readback_unavailable:
-    'Include a victim read of the mutated object so the effect can be read back.',
+    'Cite a victim read/query (recorded after the attacker write) that returns the mutated or created object.',
   transport_error:
     'The target was unreachable during witness replay; retry once the origin responds.',
   public_route_or_anon_canary_leak:
@@ -163,13 +166,21 @@ const NEXT_HINTS: Readonly<Record<string, string>> = Object.freeze({
 const DEFAULT_HINT =
   'Inspect the rejecting round: the attacker response must expose victim-only state that the denied control does not.'
 
+/** Never-empty rejection detail: the structured code always prefixes whatever detail the producer gave. */
+export const rejectionReason = (code: string, detail: string | null | undefined): string => {
+  const d = (detail ?? '').trim()
+  return d.length === 0 ? code : d.startsWith(code) ? d : `${code}: ${d}`
+}
+export const nextHintFor = (code: string): string => NEXT_HINTS[code] ?? DEFAULT_HINT
+
 const rejectFromReplay = (r: WitnessReplayFailure): KernelVerdictRejected => ({
   verified: false,
   failureCode: r.failureCode,
   rejectedBy: 'witness_replay',
   offendingKey: r.offendingKey,
+  reason: rejectionReason(r.failureCode, r.detail),
   responsePreview: '',
-  nextHint: NEXT_HINTS[r.failureCode] ?? DEFAULT_HINT,
+  nextHint: nextHintFor(r.failureCode),
   round: null,
 })
 
@@ -374,8 +385,9 @@ export function settleKernelVerdict(input: SettleKernelVerdictInput): KernelVerd
         failureCode,
         rejectedBy: `kernel:${outcome.oracleId}`,
         offendingKey: outcome.operationKey ?? replay.operationKey,
+        reason: redact(rejectionReason(failureCode, outcome.reason), [...(input.secrets ?? [])]),
         responsePreview: responsePreviewOf(round, input.secrets ?? []),
-        nextHint: NEXT_HINTS[failureCode] ?? DEFAULT_HINT,
+        nextHint: nextHintFor(failureCode),
         round: round.round,
         ...(round.arms.attacker_probe ? { probeExchangeId: round.arms.attacker_probe } : {}),
       }
