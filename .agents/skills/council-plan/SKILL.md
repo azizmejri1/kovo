@@ -1,43 +1,49 @@
 ---
 name: council-plan
 description: >-
-  Run a parallel 6-seat, 3-model-family frontier architecture council on a
-  hard engineering or design problem — 2 Claude Opus 5.5 + 2 Claude Fable 5.2
-  seats dispatched as ONE `scripts/kovo-dispatch.mjs --batch … --mode research`
-  call across the local + kovo-worker-1 pool, PLUS 1 Gemini 4 Carbon High
-  (`c<N>-carbon`) + 1 Gemini 4 Neon XHigh (`c<N>-neon`) read-only seat spawned
-  in parallel on EVERY council, unconditionally and regardless of Gemini swarm
-  quota — then triangulate the six independent proposals into one bold,
+  Run a parallel 4-seat, 4-distinct-model, 3-model-family frontier architecture
+  council on a hard engineering or design problem — 1 Claude Opus 5.5
+  (`c<N>-opus`) + 1 Claude Fable 5.2 (`c<N>-fable`) seat dispatched as ONE
+  `scripts/kovo-dispatch.mjs --batch … --mode research` call across the
+  local + kovo-worker-1 pool, PLUS 1 Gemini 4 Carbon High (`c<N>-carbon`) +
+  1 Gemini 4 Neon XHigh (`c<N>-neon`) read-only seat spawned in parallel on
+  EVERY council, unconditionally and regardless of Gemini swarm quota. Every
+  seat gets the SAME verbatim full-problem brief (never sharded by subsystem);
+  then triangulate the four independent proposals into one bold,
   falsifiable, parallel-DAG architecture blueprint artifact designed for
   aggressive all-at-once execution (never conservative multi-phase gating). Use when the user asks
   for "council-plan", a multi-model architecture consultation, triangulating
   Opus + Fable + Carbon + Neon, or bold first-principles redesign proposals.
 ---
 
-# Council Plan — 6-Seat, 3-Family Frontier Architecture Triangulation
+# Council Plan — 4-Seat, 4-Model, 3-Family Frontier Architecture Triangulation
 
 Use this skill when a problem is too fundamental for point patches and deserves
-**six independent, read-only architectural proposals** from three model
-families, triangulated into a single decisive, falsifiable engineering
-blueprint.
+**four independent, read-only architectural proposals** from four distinct
+models across three model families, triangulated into a single decisive,
+falsifiable engineering blueprint.
 
-## The 6-Seat Council (default: Opus + Fable + Gemini Carbon + Gemini Neon)
+## The 4-Seat Council (1 Opus + 1 Fable + 1 Gemini Carbon + 1 Gemini Neon)
 
-Every seat reads the **same shared brief** through a **different lens**. Two
-Claude models (Opus + Fable) × two lenses each, plus one Gemini 4 Carbon and
-one Gemini 4 Neon seat = six independent proposals from three model families.
-The four Claude seats are pinned by the `dispatch-worker.mjs` no-fallback
-watchdog; the two Gemini seats are pinned by their explicit swarm `model=`.
+Every seat reads the **same verbatim full-problem brief** through a
+**different lens**. Exactly **one seat per model** — never duplicate 2× Opus or
+2× Fable seats: one Claude Opus, one Claude Fable, one Gemini 4 Carbon and one
+Gemini 4 Neon seat = four independent proposals from four distinct models in
+three model families. The two Claude seats are pinned by the
+`dispatch-worker.mjs` no-fallback watchdog; the two Gemini seats are pinned by
+their explicit swarm `model=`.
 
 | Seat (stream) | Model (`--model`) | Lens |
 | :--- | :--- | :--- |
-| **1. `c<N>-opus-forensics`** | `opus` → `claude-opus-5-5` | Deep codebase forensics: exact `file:line` failure chains, LOC-neutral deletion ledgers, concrete phase gates. |
-| **2. `c<N>-opus-firstprinciples`** | `opus` → `claude-opus-5-5` | First-principles abstractions, impossibility proofs, minimal orthogonal primitives, anti-overfitting evaluation design. |
-| **3. `c<N>-fable-systems`** | `fable` → `claude-fable-5-2` | Systems architecture: already-built but unwired primitives, concurrency / plumbing seams, end-to-end execution pipelines. |
-| **4. `c<N>-fable-invariants`** | `fable` → `claude-fable-5-2` | High-clarity mental models, formal invariants, crisp coverage metrics, stripping accidental complexity. |
-| **5. `c<N>-carbon`** | `gemini-4-carbon-high` (Gemini 4 Carbon High) | Cross-family forensics & falsification: independently re-derive the failure chains with exact `file:line` evidence, surface hidden coupling and blind spots, name the cheapest falsifying experiment for each move. |
-| **6. `c<N>-neon`** | `gemini-4-neon-xhigh` (fallback `gemini-4-neon-high`) | Cross-family systems & cutover: end-to-end pipeline plumbing, operational / concurrency risk, migration sequencing and legacy-path deletion order. |
+| **1. `c<N>-opus`** | `opus` → `claude-opus-5-5` | Deep codebase forensics & first principles: exact `file:line` failure chains, first-principles abstractions, LOC-neutral deletion ledgers, concrete gates. |
+| **2. `c<N>-fable`** | `fable` → `claude-fable-5-2` | Systems architecture & invariants: already-built but unwired primitives, formal invariants, crisp coverage metrics, stripping accidental complexity. |
+| **3. `c<N>-carbon`** | `gemini-4-carbon-high` (Gemini 4 Carbon High) | Cross-family forensics & falsification: independently re-derive the failure chains with exact `file:line` evidence, surface hidden coupling and blind spots, name the cheapest falsifying experiment for each move. |
+| **4. `c<N>-neon`** | `gemini-4-neon-xhigh` (fallback `gemini-4-neon-high`) | Cross-family systems & cutover: end-to-end pipeline plumbing, operational / concurrency risk, migration sequencing and legacy-path deletion order. |
 
+- **One seat per model, no duplicates.** Never seat a second Opus or Fable
+  seat (or a second Gemini seat) to add a lens; four distinct models answering
+  the same brief give real cross-model triangulation, while same-model seats
+  mostly echo each other.
 - **Carbon + Neon seats are ALWAYS seated, regardless of quota** (operator
   directive). Every council spawns `c<N>-carbon` and `c<N>-neon` in parallel
   with the Claude batch ([Step 2b](#step-2b--always-spawn-the-2-gemini-seats-in-parallel)).
@@ -46,9 +52,8 @@ watchdog; the two Gemini seats are pinned by their explicit swarm `model=`.
   dropped only when its spawn actually fails after one retry, and the
   provenance header must say so.
 - If the user explicitly requests a subset or substitute model, adapt the
-  Claude seats while keeping at least two distinct Claude models (`opus` +
-  `fable` by default). Only an explicit user request removes the Carbon / Neon
-  seats.
+  Claude seats while keeping two distinct Claude models (`opus` + `fable` by
+  default). Only an explicit user request removes the Carbon / Neon seats.
 
 ---
 
@@ -98,12 +103,21 @@ a blueprint defect, not a phase.
 
 ## Step-by-Step Procedure
 
-### Step 1 — Write One Grounded, Shared Brief + 6 Lens Briefs
+### Step 1 — Write One Grounded, Full-Problem Brief + 4 Lens Headers
+
+> **Anti-pattern — NEVER shard seats by subsystem or sub-topic.** All 4 seats
+> MUST receive the **exact same verbatim full-problem brief** and answer the
+> **exact same 6 sections** independently, differing ONLY in their 2–3 line
+> analytical lens header. Never hand one seat "the planner", another "the
+> verifier", and another "the storage layer": sharded seats produce siloed
+> single-author designs with nothing to triangulate, whereas full-problem
+> overlap is what turns cross-family agreement into real consensus.
+
 Create `<artifactDir>/scratch/council-brief-<slug>.md` (keep it **<= 120 lines**) containing:
 1. **The Problem & Empirical Baseline:** Exact observed symptoms, metrics, spend/latency/recall numbers, and why incremental tweaks failed.
 2. **Hard Invariants & Constraints:** Safety/zero-FP rules, review lanes, file-size/complexity budgets, and a **polyglot / anti-overfitting check** (state explicitly if the solution must generalize beyond one language, framework, or benchmark).
 3. **Key Codebase Anchors:** Repo-relative paths + key subsystems/directories to inspect read-only (never dump raw logs or massive files). Seats read the tree at the dispatcher's `HEAD`.
-4. **Forced Output Contract (all 6 seats answer the exact same 6 sections):**
+4. **Forced Output Contract (all 4 seats answer the exact same 6 sections over the full problem):**
    - Root structural diagnosis (with exact `file:line` evidence)
    - Core paradigm shift & replacement architecture (with diagram)
    - Top 5–6 boldest concrete moves ranked by impact ÷ effort (**including exact legacy modules/hacks to DELETE**)
@@ -112,25 +126,24 @@ Create `<artifactDir>/scratch/council-brief-<slug>.md` (keep it **<= 120 lines**
    - **Seam-Edge Table + Legacy Dual Paths Deleted in Same Cutover** ([Anti-Debt Protocol](#anti-debt-protocol-canonical-planning-spec); paste its exact table header into the brief)
 5. **Filter-Hygiene Rule:** Frame the brief in neutral systems-engineering / defensive-QA / software-architecture terms — zero raw exploit strings, zero secrets, zero raw debug dumps — so every seat engages at full depth without spurious safety stops.
 
-Then write one prompt file per seat (all six, including `carbon` and `neon`),
-`scratch/council-<slug>-<seat>.prompt.md`
+Then write one prompt file per seat (all four: `opus`, `fable`, `carbon`,
+`neon`), `scratch/council-<slug>-<seat>.prompt.md`
 = a 2–3 line **lens header** (the seat's lens from the table, plus "answer
-independently; you will not see other seats' drafts") followed by the shared
-brief verbatim. Each prompt file must stay <= 48 KB (the dispatcher fails fast
+independently over the full problem; you will not see other seats' drafts")
+followed by the shared full-problem brief verbatim — byte-identical across all
+four files below the lens header. Each prompt file must stay <= 48 KB (the dispatcher fails fast
 above that — point at files instead of pasting them).
 
 ---
 
-### Step 2a — Dispatch the 4 Claude Seats as ONE Read-Only Batch
+### Step 2a — Dispatch the 2 Claude Seats (Opus + Fable) as ONE Read-Only Batch
 Write `scratch/council-<slug>.jobs.json` (pure data; relative paths resolve
 against the manifest's directory):
 
 ```json
 [
-  { "stream": "c7-opus-forensics",        "model": "opus",  "mode": "research", "promptFile": "council-<slug>-opus-forensics.prompt.md",        "out": "council-<slug>-opus-forensics.md" },
-  { "stream": "c7-opus-firstprinciples",  "model": "opus",  "mode": "research", "promptFile": "council-<slug>-opus-firstprinciples.prompt.md",  "out": "council-<slug>-opus-firstprinciples.md" },
-  { "stream": "c7-fable-systems",         "model": "fable", "mode": "research", "promptFile": "council-<slug>-fable-systems.prompt.md",         "out": "council-<slug>-fable-systems.md" },
-  { "stream": "c7-fable-invariants",      "model": "fable", "mode": "research", "promptFile": "council-<slug>-fable-invariants.prompt.md",      "out": "council-<slug>-fable-invariants.md" }
+  { "stream": "c7-opus",  "model": "opus",  "mode": "research", "promptFile": "council-<slug>-opus.prompt.md",  "out": "council-<slug>-opus.md" },
+  { "stream": "c7-fable", "model": "fable", "mode": "research", "promptFile": "council-<slug>-fable.prompt.md", "out": "council-<slug>-fable.md" }
 ]
 ```
 
@@ -176,7 +189,7 @@ models from the table in the blueprint's provenance header.
 
 ### Step 2b — ALWAYS Spawn the 2 Gemini Seats in Parallel
 In the same turn as the Step 2a batch launch, spawn both Gemini seats
-unconditionally — **regardless of Gemini swarm quota** — so all six seats run
+unconditionally — **regardless of Gemini swarm quota** — so all four seats run
 concurrently:
 - **Active `/swarm` session:** two read-only spawns,
   `swarm(action="add", workspace="inherit", name="c<N>-carbon",
@@ -208,7 +221,7 @@ concurrently:
    use `swarm_wait` for the `c<N>-carbon` / `c<N>-neon` seats; kill each with
    `swarm(action="kill", name="c<N>-carbon" | "c<N>-neon")` as soon as its
    file lands (never kill a standing `monitor`).
-2. Read all 6 proposal files in parallel with `read_file`. Spot-check any
+2. Read all 4 proposal files in parallel with `read_file`. Spot-check any
    surprising `file:line` claims if two seats disagree on codebase facts.
 
 ---
@@ -216,11 +229,11 @@ concurrently:
 ### Step 4 — Triangulate Into One Flagship Blueprint Artifact
 Write `<artifactDir>/<slug>-architecture.md` with `ArtifactMetadata: { UserFacing: true, RequestFeedback: true, Summary: ... }`.
 
-**Do NOT concatenate 6 essays — synthesize aggressively:**
-1. **Provenance Header:** Link all 6 raw proposals in `scratch/` and note exact models (Claude seats from the `[kovo-dispatch] DONE` table; Gemini seats from their swarm `model=`, including any Neon XHigh → High fallback; any retry, missing seat, or caveat stated honestly).
+**Do NOT concatenate 4 essays — synthesize aggressively:**
+1. **Provenance Header:** Link all 4 raw proposals in `scratch/` and note exact models (Claude seats from the `[kovo-dispatch] DONE` table; Gemini seats from their swarm `model=`, including any Neon XHigh → High fallback; any retry, missing seat, or caveat stated honestly).
 2. **Executive Diagnosis:** Distill the convergent root causes with verified `file:line` evidence.
-3. **Triangulation Matrix (Table):** Rows = core architectural pillars; columns = the 6 seats and **Triangulated Decision** — calling out unanimous convergence, unique catches from individual seats, same-model-different-lens vs. cross-model vs. cross-family (Claude ↔ Gemini) agreement, and how tensions/disagreements were resolved.
-4. **Empirical / Ground-Truth Cross-Check (High-Leverage Step!):** If real bugs, user traces, production incidents, or benchmark failures exist, map each concrete example against the proposed moves. This step routinely catches critical blind spots that *all six* theoretical proposals missed!
+3. **Triangulation Matrix (Table):** Rows = core architectural pillars; columns = the 4 seats and **Triangulated Decision** — calling out unanimous convergence, unique catches from individual seats, same-family cross-model (Opus ↔ Fable, Carbon ↔ Neon) vs. cross-family (Claude ↔ Gemini) agreement, and how tensions/disagreements were resolved.
+4. **Empirical / Ground-Truth Cross-Check (High-Leverage Step!):** If real bugs, user traces, production incidents, or benchmark failures exist, map each concrete example against the proposed moves. This step routinely catches critical blind spots that *all four* theoretical proposals missed!
 5. **Architecture Diagram (`mermaid`):** One clean `flowchart LR` showing the replacement system end-to-end.
 6. **Top 5–6 Ranked Concrete Moves:** Exact modules to create/edit **AND** exact legacy paths/hacks to **delete** (striving for net complexity reduction), plus explicit safety/review gates.
 7. **Generalization & Anti-Overfitting Check:** Verify the design doesn't overindex on one language/framework/app, and define a held-out evaluation set.
@@ -230,6 +243,6 @@ Write `<artifactDir>/<slug>-architecture.md` with `ArtifactMetadata: { UserFacin
 ---
 
 ### Step 5 — Deliver Concisely to the User
-- Link the blueprint artifact (`file://`) and the 6 raw proposals (`scratch/`).
+- Link the blueprint artifact (`file://`) and the 4 raw proposals (`scratch/`).
 - **Do NOT re-summarize the entire artifact** — highlight only the 2–3 sharpest convergent insights, any ground-truth surprises, and the exact Wave 0 parallel launch + auto-chained cutover plan.
 - Present one cohesive `<pino-action>` card whose **Option `a` (`recommended`) is ALWAYS "Execute the entire blueprint all at once"** (launch ALL disjoint streams across the full DAG right now + auto-chain remaining dependent/cutover streams as blockers merge) — NEVER recommend "start Phase 1 only" or hold back disjoint work out of caution.
