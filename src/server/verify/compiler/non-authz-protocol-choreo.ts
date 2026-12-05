@@ -20,6 +20,7 @@ import { HostFactLog, type HostExchangeFact } from '../../host-fact-log.ts'
 import type { NonAuthzCustodyRequest } from '../inline/non-authz-dispatch.ts'
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
 import { parseJsonSafe } from '../inline/verify-prove-handlers-shared.ts'
+import { ANON_PRINCIPAL } from './trace-witness-plan.ts'
 import {
   browserSimpleContentType,
   buildCrossOriginProbeHeaders,
@@ -75,10 +76,9 @@ export interface WriterPersona {
   readonly originAllowlist: readonly string[]
 }
 
-const ANON_ACTOR_IDS: ReadonlySet<string> = new Set(['', 'anon', 'anonymous'])
-/** Authenticated session actor (never the anonymous principal). */
+/** Authenticated session actor (never the canonical anonymous principal). */
 export const isAuthenticatedActor = (actor: string | null | undefined): actor is string =>
-  typeof actor === 'string' && !ANON_ACTOR_IDS.has(actor.trim().toLowerCase())
+  typeof actor === 'string' && actor.trim() !== '' && actor.trim() !== ANON_PRINCIPAL
 
 const sameWriteOp = (a: Readonly<HostExchangeFact>, b: Readonly<HostExchangeFact>): boolean =>
   a.origin === b.origin &&
