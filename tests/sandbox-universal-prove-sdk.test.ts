@@ -25,6 +25,7 @@ import {
   VERIFY_FINDING_PROMPT_RULE,
   type VerifyFindingOutcome,
 } from '../src/server/engine/tools/verify-finding.ts'
+import { scriptProveVulnClass } from '../src/server/engine/tools/verify-finding-script-hint.ts'
 import {
   readVerifySdkFiles,
   type VerifyScriptResult,
@@ -959,4 +960,62 @@ test('callable ctx.canary / ctx.oast: staged SDK fallback, host-bridge wrapping 
     ],
   )
   assert.deepEqual(collectOutput().oobTokens, ['rt-1', 'rt-2', 'rt-3'])
+})
+
+test('Mode-D oracle hint: explicit oracle maps faithfully; an omitted oracle follows the script ctx.prove.*({ vulnClass })', async () => {
+  const seen: string[] = []
+  const run = (script: string, oracle?: string, confirmed = true) =>
+    executeVerifyFinding(
+      { script, title: 'routing', ...(oracle ? { oracle } : {}) },
+      {
+        factLog: createHostFactLog(),
+        personas: new Map(),
+        transport: async () => {
+          throw new Error('Mode D never uses the choreography transport')
+        },
+        runScriptProof: async req => {
+          seen.push(req.vulnClass)
+          return {
+            confirmed,
+            reason: confirmed ? 'host_settled' : 'missing_role_restriction_premise',
+          }
+        },
+      },
+    )
+  const prove = (method: string, vulnClass?: string) =>
+    modeD(
+      `  await ctx.prove.${method}({ route: '/r', ${vulnClass ? `vulnClass: '${vulnClass}'` : ''} })`,
+    )
+  const bfla = await run(prove('isolation', 'bfla'))
+  assert.ok(
+    bfla.verified && bfla.oracleId === 'bfla',
+    'same-tenant bfla never lands on tenancy_canary',
+  )
+  await run(prove('isolation', 'bfla'), 'intra_tenant_rbac_bfla')
+  await run(prove('isolation', 'csrf'))
+  await run(prove('isolation', 'csrf'), 'csrf')
+  await run(prove('isolation', 'bfla'), 'tenancy_canary')
+  await run(prove('isolation'))
+  await run(modeD("  const vulnClass = 'bfla'\n  await ctx.http.send({ vulnClass: 'csrf' })"))
+  assert.deepEqual(seen, [
+    'bfla',
+    'intra_tenant_rbac_bfla',
+    'csrf',
+    'csrf',
+    'tenancy_canary',
+    'tenancy_canary',
+    'tenancy_canary',
+  ])
+  const clean = await run(prove('isolation', 'bfla'), undefined, false)
+  assert.equal(
+    clean.verified,
+    false,
+    'routing never confirms: the host proof still fails closed on a clean twin',
+  )
+  assert.equal(scriptProveVulnClass(prove('headerContract', ' xss_stored ')), 'xss_stored')
+  assert.equal(
+    scriptProveVulnClass('export default async function ( {'),
+    undefined,
+    'unparseable -> no hint',
+  )
 })

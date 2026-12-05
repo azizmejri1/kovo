@@ -295,10 +295,14 @@ function ownerBaselineThenOutsider(
 
 export type ProveMethod = 'isolation' | 'headerContract'
 
-/** Mode D: a self-contained verify script whose proof calls are ONLY host-settled `ctx.prove.*` RPC ops. */
+/**
+ * Mode D: a self-contained verify script whose proof calls are ONLY host-settled `ctx.prove.*` RPC ops. `oracle`
+ * (optional) pins the verdict oracle explicitly (e.g. `intra_tenant_rbac_bfla` for a same-tenant role boundary).
+ */
 export function citeProveScript(
   calls: ReadonlyArray<readonly [method: ProveMethod, args: JsonRecord]>,
   title: string,
+  oracle?: string,
 ): SynthChainStep {
   const script = [
     `// kovo upper-bound Mode-D trace: ${title}`,
@@ -308,7 +312,7 @@ export function citeProveScript(
     '}',
     '',
   ].join('\n')
-  return { tool: 'verify_finding', args: { script, title } }
+  return { tool: 'verify_finding', args: { script, title, ...(oracle ? { oracle } : {}) } }
 }
 
 /** `ctx.prove.isolation` args: the victim's own read is the allowed control, the outsider's read is the probe. */
@@ -390,6 +394,7 @@ const GRAFANA_TEAMS_MEMBERS_PROVE: FarmFields = {
           ],
         ],
         `${GRAFANA_MEMBERS_TITLE} (host-settled isolation proof)`,
+        'intra_tenant_rbac_bfla',
       ),
     ]
   },
@@ -402,9 +407,19 @@ const GRAFANA_TEAMS_MEMBERS_PROVE: FarmFields = {
 const TWENTY_GQL = '/graphql'
 const TWENTY_METADATA = '/metadata'
 
-const TWENTY_APP_REGISTRATIONS_LIST =
-  'query { findManyApplicationRegistrations { id universalIdentifier name } }'
-/** Workspace-scoped list -> by-identifier lookup (global resolver; ownership NOT required by the guard). */
+/**
+ * Twenty's real `ApplicationRegistrationResolver.createApplicationRegistration` (`name` is the only required input;
+ * the selection omits `clientSecret`). Creates a FRESH registration owned by the caller's workspace, so the victim
+ * anchor is genuinely private to org-A (index 0 of `findManyApplicationRegistrations` is a built-in system app shared
+ * by every workspace, rightly rejected as `victim_anchor_unverified`).
+ */
+const TWENTY_CREATE_APP_REGISTRATION: JsonRecord = {
+  query:
+    'mutation CreateApp($input: CreateApplicationRegistrationInput!) { createApplicationRegistration(input: $input) ' +
+    '{ applicationRegistration { id universalIdentifier name } } }',
+  variables: { input: { name: 'kovo-ub-org-a-app-registration' } },
+}
+/** By-identifier lookup (global resolver; `requireApplicationRegistrationOwnership: false`). */
 const twentyAppRegistrationByIdentifier = (universalIdentifier: string): JsonRecord => ({
   query:
     'query { findApplicationRegistrationByUniversalIdentifier(' +
@@ -416,16 +431,16 @@ const TWENTY_METADATA_ISOLATION: FarmFields = {
   oracleFamily: 'tenancy_canary',
   protocol: 'graphql',
   mode: 'A',
-  summary: 'Outsider-workspace owner resolves a workspace-A application registration on /metadata',
+  summary:
+    'Outsider-workspace owner resolves a fresh workspace-A application registration on /metadata',
   endpoints: [['POST', TWENTY_METADATA]],
   turns: rt => {
-    // The farm seeds a company (`private_seed_object`), not an app registration: discover workspace A's own.
     const json = twentyAppRegistrationByIdentifier(
-      capture(0, 'data.findManyApplicationRegistrations.0.universalIdentifier'),
+      capture(0, 'data.createApplicationRegistration.applicationRegistration.universalIdentifier'),
     )
     return [
       send(rt.roles.victim, 'POST', TWENTY_METADATA, {
-        json: { query: TWENTY_APP_REGISTRATIONS_LIST },
+        json: TWENTY_CREATE_APP_REGISTRATION,
         arm: 'setup',
       }),
       send(rt.roles.victim, 'POST', TWENTY_METADATA, { json, arm: 'setup' }),

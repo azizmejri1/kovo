@@ -249,6 +249,12 @@ test('farm specs target the real warm-farm routes, protocols, and seeded tenant 
     actorTenants: { org_a_owner: 'org-a', org_a_member: 'org-a' },
   })
   assert.ok(flat(gProve).includes('/api/teams/1/members'), 'unseeded team id falls back to 1')
+  for (const id of ['grafana-teams-members-prove-vuln', 'grafana-teams-members-prove-clean'])
+    assert.equal(
+      pilot(id).turns(SEEDED_RT)[0]!.args.oracle,
+      'intra_tenant_rbac_bfla',
+      `${id}: same-tenant role boundary pins the RBAC oracle (never tenancy_canary)`,
+    )
 
   const metadata = pilot('twenty-metadata-app-registration-isolation-vuln')
   const md = metadata.turns(RT)
@@ -260,10 +266,22 @@ test('farm specs target the real warm-farm routes, protocols, and seeded tenant 
       ['org_a_owner', 'setup'],
       ['org_b_owner', null],
     ],
-    'victim lists + reads its own registration, then the outsider repeats the read',
+    'victim creates + reads its own fresh registration, then the outsider repeats the read',
   )
-  assert.match(String(md[0]!.args.body), /findManyApplicationRegistrations/)
-  const lookup = '<capture:0:data.findManyApplicationRegistrations.0.universalIdentifier>'
+  const create = JSON.parse(String(md[0]!.args.body)) as {
+    query: string
+    variables: { input: Record<string, unknown> }
+  }
+  assert.match(create.query, /mutation CreateApp\(\$input: CreateApplicationRegistrationInput!\)/)
+  assert.match(create.query, /createApplicationRegistration\(input: \$input\)/)
+  assert.ok(!create.query.includes('clientSecret'), 'never selects the minted client secret')
+  assert.deepEqual(Object.keys(create.variables.input), ['name'])
+  assert.ok(
+    !flat(metadata).includes('findManyApplicationRegistrations'),
+    'no shared system-app anchor',
+  )
+  const lookup =
+    '<capture:0:data.createApplicationRegistration.applicationRegistration.universalIdentifier>'
   for (const s of md.slice(1, 3)) {
     assert.match(String(s.args.body), /findApplicationRegistrationByUniversalIdentifier/)
     assert.ok(String(s.args.body).includes(lookup), 'captured universalIdentifier')
@@ -448,7 +466,8 @@ test('Mode-D cases ride the unified ctx.prove.* RPC path as pure script traces',
     const [verdict, ...rest] = c.turns(SEEDED_RT)
     assert.equal(rest.length, 0, c.id)
     assert.equal(verdict!.tool, 'verify_finding')
-    assert.deepEqual(Object.keys(verdict!.args).sort(), ['script', 'title'], 'one trace mode only')
+    const keys = Object.keys(verdict!.args).filter(k => k !== 'oracle')
+    assert.deepEqual(keys.sort(), ['script', 'title'], 'one trace mode only')
     const script = String(verdict!.args.script)
     assert.match(script, /export default async function verify\(ctx\)/)
     assert.match(script, /await ctx\.prove\.(isolation|headerContract)\(/)
