@@ -418,21 +418,32 @@ export async function choreographMissingControls(input: ChoreographMissingContro
     if (enumRole && selfPath && roleCtx.callerRole) {
       await dispatch('reset_role', probePersona, withEnumRole(probeBase, roleCtx, roleCtx.callerRole)) // reset prior promotion
     }
-    let opened: { readonly strategy: ReadbackStrategy; readonly actor: string } | null = null
+    let opened: { readonly strategy: ReadbackStrategy; readonly actor: string; readonly json?: unknown } | null = null
     const strategies = planReadbackStrategies({
       factLog: input.factLog, termFact, termDecoded, probe: probeBase, roleCtx, stripHeaders: TENANT_CONTEXT_HEADERS,
       ...(input.privilegedWitnessCandidates ? { witnessCandidates: input.privilegedWitnessCandidates } : {}),
     })
     for (const strategy of strategies) {
       const actor = strategy.actor === 'probe' ? probePersona : rbActor, res = await dispatch(strategy.label, actor, strategy.req)
-      if (res && (strategy.expect === 'ok' ? res.ok : res.denied)) { opened = { strategy, actor }; break }
+      if (res && (strategy.expect === 'ok' ? res.ok : res.denied)) {
+        opened = { strategy, actor, ...(res.json !== undefined ? { json: res.json } : {}) }; break
+      }
     }
     if (!opened) return false
     const isDelete = termFact.method.toUpperCase() === 'DELETE' || DELETE_OP_RE.test(termDecoded.operationKey)
     const marker = termDecoded.transport === 'rest' && !enumRole && !opened.strategy.unlock && !isDelete
       ? mintHostTenancyCanary(probePersona, 'attacker_mutation') : null
     const anonReq = requestFromFact(termFact, 'anon_control', true, true)
-    let probeReq = marker ? bindFreshMarker(probeBase, marker, termFact.rawRequestBody ?? undefined) : probeBase
+    const protectedValues = new Set<string>([
+      ...allHostTenants, ...roleCtx.privilegedRoles, ...(roleCtx.callerRole ? [roleCtx.callerRole] : []),
+    ])
+    let probeReq = marker
+      ? bindFreshMarker(probeBase, marker, {
+          ...(termFact.rawRequestBody !== null ? { originalBody: termFact.rawRequestBody } : {}),
+          ...(opened.json !== undefined ? { beforeReadbackJson: opened.json } : {}),
+          protectedValues,
+        })
+      : probeBase
     if (!enumRole && !opened.strategy.unlock && needsAnonBeforeProbe(probeReq, roleCtx)) {
       const a = await dispatch('anon_control', 'anon', anonReq); if (a) nextControlId = a.exchangeId
     }

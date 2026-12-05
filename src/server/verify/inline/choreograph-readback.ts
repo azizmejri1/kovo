@@ -21,24 +21,13 @@ import {
   type PersonaRoleContext,
 } from './choreograph-primitives.ts'
 
-/** Identity / protocol-control slots never carry the readback marker. */
-const SKIP_MARKER_KEYS: ReadonlySet<string> = new Set([
-  'id',
-  'orgid',
-  'tenantid',
-  'userid',
-  'projectid',
-  'workspaceid',
-  'teamid',
-  'action',
-  'type',
-  'method',
-  'op',
-  'operationname',
-  'query',
-])
-const FREETEXT_MARKER_KEY_RE =
-  /(?:marker|label|note|description|title|name|config|domain|email|url|webhook|setting|value|secret|token|key)/i
+const ID_SLOT_NAME_RE = /^(?:id|[a-z][a-zA-Z0-9]*Id|[a-z][a-z0-9_]*_id)$/
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const ISO_DATE_RE =
+  /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/
+const URI_RE = /^[a-z][a-z0-9+.-]*:\/\//i
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+const SCALAR_LITERAL_RE = /^(?:\d+(?:\.\d+)?|true|false)$/i
 const DIGIT_ID_SEG_RE = /(?:^\d+$|[0-9a-f]{8}-[0-9a-f]{4}|[0-9]{2,}|^:[A-Za-z_]|^\{[^}]+\}$)/i
 const VERSION_SEG_RE = /^v\d+$/i
 /** Benign field-only PATCH readback value (never a privilege-bearing field). */
@@ -46,6 +35,17 @@ const BENIGN_READBACK_VALUE = 'kovo_qa_readback'
 // kovo-cap: physical:CHOREO_UNLOCK_CANDIDATES — bounds pre-probe denied reads tried per bracket inside MAX_CONTROL_CHOREOGRAPHY_EXCHANGES.
 const MAX_UNLOCK_CANDIDATES = 2
 const SLOT_CODEC = new BidirectionalSlotCodec()
+
+const isWireFormatScalar = (v: string): boolean => {
+  const t = v.trim()
+  return (
+    UUID_RE.test(t) ||
+    ISO_DATE_RE.test(t) ||
+    URI_RE.test(t) ||
+    EMAIL_RE.test(t) ||
+    SCALAR_LITERAL_RE.test(t)
+  )
+}
 
 const isEntityIdSeg = (seg: string): boolean =>
   DIGIT_ID_SEG_RE.test(seg) && !VERSION_SEG_RE.test(seg)
@@ -144,27 +144,51 @@ export function resolveMutationReadbackPlan(
   return { primary: mkGet(exact), alt: parent ? mkGet(parent) : null }
 }
 
-/** Fallback marker key for a JSON object body without any free-text string slot. */
-function fallbackMarkerKey(path: string): string {
-  const p = path.toLowerCase()
-  return p.includes('billing') || p.includes('plan')
-    ? 'plan'
-    : p.includes('sso')
-      ? 'ssoConfig'
-      : p.includes('key') || p.includes('token')
-        ? 'label'
-        : 'marker'
+/** Collect keys and plain-string keys observed in the pre-probe readback response (bounded depth, zero field-name guesses). */
+function collectReadbackKeys(
+  node: unknown,
+  allKeys: Set<string>,
+  plainStringKeys: string[],
+  depth = 0,
+): void {
+  if (depth > 6 || node === null || node === undefined || typeof node !== 'object') return
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length && i < 8; i += 1) {
+      collectReadbackKeys(node[i], allKeys, plainStringKeys, depth + 1)
+    }
+    return
+  }
+  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+    allKeys.add(k)
+    if (
+      depth === 0 &&
+      typeof v === 'string' &&
+      !ID_SLOT_NAME_RE.test(k) &&
+      !isWireFormatScalar(v)
+    ) {
+      plainStringKeys.push(k)
+    } else if (v && typeof v === 'object') {
+      collectReadbackKeys(v, allKeys, plainStringKeys, depth + 1)
+    }
+  }
+}
+
+export interface BindFreshMarkerOptions {
+  readonly originalBody?: string
+  readonly beforeReadbackJson?: unknown
+  readonly protectedValues?: ReadonlySet<string>
 }
 
 /**
- * Bind a fresh host marker into the probe body: an existing host marker is replaced in place, else the best free-text
- * SlotTree body leaf (JSON, tRPC, GraphQL variables / inline args, form, multipart) still carrying its `originalBody` value
- * is patched, else a JSON object body gains one marker key. Bodies with no bindable slot are returned unchanged.
+ * Bind a fresh host marker into the probe body structurally (zero English field-name regex): an existing host marker is
+ * replaced in place, else a mutable plain-string SlotTree body leaf (excluding ID/FK slots, protocol controls, protected
+ * tenant/role/entity values, and strict wire-format scalars) is patched — preferring a key observed in `beforeReadbackJson` —
+ * else a JSON object body gains one readback-observed (or `'marker'`) key.
  */
 export function bindFreshMarker(
   req: ChoreographRequest,
   marker: string,
-  originalBody?: string,
+  opts: BindFreshMarkerOptions = {},
 ): ChoreographRequest {
   if (req.body === undefined) return req
   const replaced = req.body.replace(HOST_MARKER_GLOBAL_RE, marker)
@@ -175,33 +199,42 @@ export function bindFreshMarker(
     ...(req.headers ? { headers: req.headers } : {}),
     body: req.body,
   })
+  const protectedVals = opts.protectedValues
+  const pathEntityIds = new Set(
+    basePathOf(req.path).split('/').filter(Boolean).filter(isEntityIdSeg).map(norm),
+  )
   // Slots perturbed for uniqueness (conflict retry) keep their fresh value: only slots carrying the original probe value are bindable.
   const leaves = tree.leaves.filter(
     l =>
       l.location === 'body' &&
       l.mutable &&
+      l.meta?.protocolControl !== true &&
       typeof l.value === 'string' &&
-      !SKIP_MARKER_KEYS.has(l.name.toLowerCase()) &&
-      (originalBody === undefined || originalBody.includes(JSON.stringify(l.value).slice(1, -1))),
+      !ID_SLOT_NAME_RE.test(l.name) &&
+      !isWireFormatScalar(l.value) &&
+      !pathEntityIds.has(norm(l.value)) &&
+      !(protectedVals && protectedVals.has(norm(l.value))) &&
+      (opts.originalBody === undefined ||
+        opts.originalBody.includes(JSON.stringify(l.value).slice(1, -1))),
   )
-  const chosen = leaves.find(l => FREETEXT_MARKER_KEY_RE.test(l.name)) ?? leaves[0]
+  const readbackKeys = new Set<string>()
+  const readbackPlainKeys: string[] = []
+  if (opts.beforeReadbackJson !== undefined) {
+    collectReadbackKeys(opts.beforeReadbackJson, readbackKeys, readbackPlainKeys)
+  }
+  const chosen = leaves.find(l => readbackKeys.has(l.name)) ?? leaves[0]
   if (chosen) {
-    const enc = SLOT_CODEC.encode(
-      SLOT_CODEC.patchSlot(
-        tree,
-        chosen.path,
-        String(chosen.value).includes('@') ? `${marker}@example.com` : marker,
-      ),
-    )
+    const enc = SLOT_CODEC.encode(SLOT_CODEC.patchSlot(tree, chosen.path, marker))
     return enc.body !== undefined ? { ...req, body: enc.body } : req
   }
   const parsed = parseJsonSafe(req.body)
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return req
+  const fallbackKey = readbackPlainKeys[0] ?? 'marker'
   return {
     ...req,
     body: JSON.stringify({
       ...(parsed as Record<string, unknown>),
-      [fallbackMarkerKey(req.path)]: marker,
+      [fallbackKey]: marker,
     }),
   }
 }
