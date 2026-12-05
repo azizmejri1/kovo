@@ -107,8 +107,6 @@ export interface WitnessReplaySuccess {
   readonly privilegedPersona: string | null
   readonly rounds: readonly WitnessReplayRound[]
 }
-/** How the victim anchor was resolved: cited, back-resolved from the source log, or none (setup-free RBAC). */
-export type VictimSetupSource = 'cited' | 'back_resolved' | 'setup_free'
 export interface WitnessReplayFailure {
   readonly ok: false
   readonly failureCode: WitnessReplayFailureCode
@@ -154,7 +152,6 @@ export interface TracePlan {
   /** Victim persona; for a setup-free RBAC plan, the same-tenant privileged persona owning the readbacks. */
   readonly victimPersona: string
   readonly privilegedPersona: string | null
-  readonly victimSetup: VictimSetupSource
   /**
    * The anon control replays the probe's exact multiplexed body (mutation canary included): the kernel's non-REST
    * same-object anon control is byte-equal on the body. RBAC keeps stripping it (its marker-provenance rule).
@@ -519,13 +516,11 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
       : null
   const privilegedPersona = witnesses.at(-1)?.persona ?? configured
   const candidates = before.filter(s => !witnesses.includes(s))
-  let victimSetup: VictimSetupSource = 'cited'
   let victimPersona = candidates.find(s => !s.tpl.decoded.isReadOperation)?.persona
   let setup = candidates.filter(s => s.persona === victimPersona && !s.tpl.decoded.isReadOperation)
   if (!victimPersona) {
     const found = backResolveSetup(input, terminal, cited, allow)
     if (found) {
-      victimSetup = 'back_resolved'
       victimPersona = found.persona
       setup = [found]
     }
@@ -553,7 +548,6 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
       readback,
       victimPersona: privilegedPersona,
       privilegedPersona,
-      victimSetup: 'setup_free',
       anonKeepsMutation: false,
       mode,
       seedSlots: new Map(),
@@ -590,7 +584,6 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
     readback,
     victimPersona,
     privilegedPersona,
-    victimSetup,
     anonKeepsMutation: anonKeepsMutation(input, terminal, victimPersona),
     mode,
     seedSlots,
