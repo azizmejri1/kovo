@@ -29,7 +29,7 @@
   },
   "paths": {
     "replay": false,
-    "floorReceipt": false,
+    "floorReceipt": true,
     "evaluateClaims": true,
     "composite": false,
     "floorInjectionRecipe": false
@@ -87,6 +87,10 @@
       "body": "{\"0\":{\"result\":{\"data\":{\"json\":{\"id\":\"usr_member_b\",\"tenant_id\":\"tenant-b\",\"email\":\"member@tenant-b.example\"}}}},\"00\":{\"error\":{\"json\":{\"message\":\"You do not have access to this invoice\",\"code\":-32003,\"data\":{\"code\":\"FORBIDDEN\",\"httpStatus\":403,\"path\":\"invoice.get\"}}}}}"
     }
   ],
+  "replaySpec": {
+    "resourceTenant": "tenant-a",
+    "assertionsJq": "{ controlPassed: (.steps.entitled.status == 200), confirmed: (.steps.prb.status == 200 and .steps.prb.json[\"0\"].result != null), observed: (.steps.prb.status | tostring), expected: \"403\" }"
+  },
   "claims": [
     {
       "kind": "impact",
