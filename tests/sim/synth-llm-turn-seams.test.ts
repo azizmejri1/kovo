@@ -220,6 +220,7 @@ test('B3: a run stop unwinding a branch turn mid-execution still flushes the dur
     const records: Option7TurnRecord[] = []
     let wireSends = 0
     const outcome = await runOption7V9Engine({
+      hostRolePremises: [],
       runId: 'run_synth_b3_midturn_unwind',
       routes: ROUTES,
       principals: PRINCIPALS,

@@ -103,6 +103,7 @@ import {
   type VerifyFindingOutcome,
 } from './tools/verify-finding.ts'
 import { createSessionLeadTap, settleVerifyFindingRejection } from './verify-reject-leads.ts'
+import { tenantCustodyKeysForActors, withTenantCustodyLease } from '../verify/inline/tenant-custody-lease.ts'
 
 export {
   bootstrapV9Routes,
@@ -316,8 +317,17 @@ export function buildV9LiveSeam(session: LiveRunSession): V9Option7ExecutionSeam
       })
     : null
 
+  // C20: the cited trace's actors (reproducer principals, or the cited exchanges' host-recorded actors) whose
+  // `seed -> probe -> anon` witness replay must not interleave with another worker acting as the same tenant.
+  const verifyFindingCustodyKeys = (args: VerifyFindingArgs): string[] => {
+    const cited = args.exchangeIds ?? (args.scriptRunId ? scriptRunExchanges.get(args.scriptRunId.trim()) : undefined) ?? []
+    return tenantCustodyKeysForActors([
+      ...(args.reproducer ?? []).map(step => ({ origin: step.origin, principalId: step.principalId })),
+      ...factLog.orderedExchanges(cited).map(ex => ({ origin: ex.origin, principalId: ex.actor })),
+    ], grant.personas ?? new Map())
+  }
   const verifyFinding = async (args: VerifyFindingArgs): Promise<VerifyFindingOutcome> => {
-    const out = await executeVerifyFinding(args, {
+    const out = await withTenantCustodyLease(host.tenantCustodyLease, verifyFindingCustodyKeys(args), () => executeVerifyFinding(args, {
       factLog, personas: grant.personas ?? new Map(), runId: run.id, repoRoot: v9RepoDir,
       resolveScriptRun: id => scriptRunExchanges.get(id),
       ...(v9OracleHandlers.submitVerifyScript
@@ -350,7 +360,7 @@ export function buildV9LiveSeam(session: LiveRunSession): V9Option7ExecutionSeam
       sink: findingSink, secrets, hostRolePremises: [...hostRolePremises],
       ...(victimOwner?.id ? { privilegedPersona: victimOwner.id } : {}),
       emit: ev => onEvent(ev.type, ev.type, { ...ev }), kisSink: () => liveKisSink(host.storage, run.id),
-    })
+    }), host.signal)
     const citedIds = args.exchangeIds ?? (args.scriptRunId ? scriptRunExchanges.get(args.scriptRunId.trim()) : undefined) ?? []
     settleVerifyFindingRejection(session.coverage, leadTap, args, out, citedIds, recordedExchanges) // C19 coverage + tap
     onEvent('v9.option7.verify_result', `verify_finding ${out.verified ? 'confirmed' : 'rejected'}`, {
@@ -409,6 +419,7 @@ export function buildV9LiveSeam(session: LiveRunSession): V9Option7ExecutionSeam
     },
     ...(session.obligations.length > 0 ? { dataAccessObligations: session.obligations } : {}),
     ...(policyLeads.length > 0 ? { policyLeads } : {}),
+    hostRolePremises: [...hostRolePremises],
     ...(sdlOperations.length > 0 ? { sdlOperations } : {}),
     ...(runtimeServerActions.length > 0 ? { runtimeServerActions } : {}),
     maxTurnsPerBranch: computeV9MaxTurnsPerBranch(run), principals, principalScopePolicy: scopePolicy, signal: host.signal,

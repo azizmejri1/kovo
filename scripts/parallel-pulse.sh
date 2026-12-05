@@ -154,7 +154,7 @@ done < <(git worktree list --porcelain | awk '/^worktree / {print $2}')
 r310_json="$(node -e '
   const { execFileSync } = require("node:child_process");
   const { existsSync, readFileSync } = require("node:fs");
-  const { join, basename } = require("node:path");
+  const { join, basename, resolve } = require("node:path");
 
   const root = process.argv[1];
   const nowEpoch = Number(process.argv[2]) || Math.floor(Date.now() / 1000);
@@ -175,6 +175,27 @@ r310_json="$(node -e '
     } catch {
       return "";
     }
+  };
+
+  // Shallow clones (CI actions/checkout depth=1) graft their oldest commits as parentless roots, so
+  // git log --name-only/--numstat reports the WHOLE TREE as the diff of that commit. Attributing that
+  // snapshot to a fix commit escalates every source file and inflates net LOC; skip those commits.
+  const shallowBoundary = new Set();
+  const shallowPath = git(["rev-parse", "--git-path", "shallow"]).trim();
+  if (shallowPath) {
+    const abs = resolve(root, shallowPath);
+    if (existsSync(abs)) {
+      for (const line of readFileSync(abs, "utf8").split(/\r?\n/)) {
+        const sha = line.trim();
+        if (sha) shallowBoundary.add(sha);
+      }
+    }
+  }
+  const skippedBoundary = new Set();
+  const isShallowBoundary = (sha) => {
+    if (!shallowBoundary.has(sha)) return false;
+    skippedBoundary.add(sha.slice(0, 7));
+    return true;
   };
 
   let baseRef = "";
@@ -258,6 +279,7 @@ r310_json="$(node -e '
       baseRef,
     ]);
     for (const c of parseLogBlocks(recentRaw)) {
+      if (isShallowBoundary(c.sha)) continue;
       const fixesIds = extractFixesIds(c.body);
       const isFix =
         fixesIds.length > 0 ||
@@ -287,6 +309,7 @@ r310_json="$(node -e '
       baseRef,
     ]);
     for (const c of parseLogBlocks(histRaw)) {
+      if (isShallowBoundary(c.sha)) continue;
       const fixesIds = extractFixesIds(c.body);
       if (fixesIds.length === 0) continue;
       const uniqueFiles = new Set(c.files.filter(isTrackedSourceFile));
@@ -450,6 +473,7 @@ r310_json="$(node -e '
       if (!chunk.trim()) continue;
       const lines = chunk.split(/\r?\n/);
       const header = (lines[0] || "").split("\x1f");
+      if (isShallowBoundary(header[0] || "")) continue;
       const shortSha = header[1] || "";
       const subject = header[2] || "";
       let added = 0;
@@ -487,6 +511,10 @@ r310_json="$(node -e '
       repeatPatchEscalations,
       deletionDebt,
       netServerLoc,
+      shallowHistory: {
+        shallow: shallowBoundary.size > 0,
+        skippedBoundaryCommits: [...skippedBoundary].sort(),
+      },
     }),
   );
 ' "$ROOT" "$now_epoch" "$rows" 2>/dev/null || echo '{}')"
@@ -626,13 +654,15 @@ followthrough_json="$(node -e '
   console.log(JSON.stringify(out));
 ' "$LEASE_STATE_DIR" 2>/dev/null || echo '{"path":"priorities.md","present":true,"error":"follow-through check failed","plans":[],"due":[]}')"
 
+# The R3-10 payload grows with repo history (escalations, LOC streams) and can exceed the kernel's
+# 128 KiB per-argument cap (E2BIG), so it is always piped through stdin, never passed in argv.
 if (( json )); then
-  node -e '
+  printf '%s' "$r310_json" | node -e '
     const rows=process.argv[1].trim();
     const nq=process.argv[4].trim();
-    const extra=JSON.parse(process.argv[9]||"{}");
-    let lease={state:"invalid"}; try { lease=JSON.parse(process.argv[10]||"{}"); } catch {}
-    let followThrough={present:false,plans:[],due:[]}; try { followThrough=JSON.parse(process.argv[11]||"{}"); } catch {}
+    const extra=JSON.parse(require("node:fs").readFileSync(0,"utf8")||"{}");
+    let lease={state:"invalid"}; try { lease=JSON.parse(process.argv[9]||"{}"); } catch {}
+    let followThrough={present:false,plans:[],due:[]}; try { followThrough=JSON.parse(process.argv[10]||"{}"); } catch {}
     const parse=s=>s? s.split("\n").map(l=>{const p=l.split("|");return {branch:p[0],commitsAhead:Number(p[1]),state:p[2],lastCommitAge:p[3],worktree:p[4]}}):[];
     const parseNq=s=>s? s.split("\n").map(l=>{const p=l.split("|");return {sha:p[0],subject:p[1],reason:p[2]}}):[];
     console.log(JSON.stringify({
@@ -646,11 +676,16 @@ if (( json )); then
       repeatPatchEscalations:extra.repeatPatchEscalations??[],
       deletionDebt:extra.deletionDebt??{path:"plans/STREAM-BACKLOG.md",open:0,overdue:0,retired:0,entries:[]},
       netServerLoc:extra.netServerLoc??{baseRef:null,window:8,totalAdded:0,totalDeleted:0,totalNet:0,streams:[]},
+      shallowHistory:extra.shallowHistory??{shallow:false,skippedBoundaryCommits:[]},
       autonomousLease:lease,
       followThrough
     },null,1));
-  ' "$rows" "$now" "$main_rev" "$non_queue_rows" "$ci_state" "$ci_conclusion" "$ci_run_id" "$ci_head_sha" "$r310_json" "$lease_json" "$followthrough_json"
-  exit 0
+  ' "$rows" "$now" "$main_rev" "$non_queue_rows" "$ci_state" "$ci_conclusion" "$ci_run_id" "$ci_head_sha" "$lease_json" "$followthrough_json"
+  json_status=$?
+  if (( json_status != 0 )); then
+    printf 'parallel-pulse: --json emitter failed (exit %s); refusing to report success with empty output\n' "$json_status" >&2
+  fi
+  exit "$json_status"
 fi
 
 printf 'parallel pulse %s  (main %s)\n' "$now" "$main_rev"
@@ -788,8 +823,8 @@ stale="$(ps -eo pid,etimes,args 2>/dev/null | grep -E 'benchmark-(realistic|reca
 if [[ -n "$stale" ]]; then printf '%s\n' "$stale"; else printf '  none\n'; fi
 
 # Print R3-10 repeat-patch escalation tripwire, deletion debt, and net src/server LOC summary.
-node -e '
-  const data = JSON.parse(process.argv[1] || "{}");
+printf '%s' "$r310_json" | node -e '
+  const data = JSON.parse(require("node:fs").readFileSync(0, "utf8") || "{}");
   const esc = Array.isArray(data.repeatPatchEscalations) ? data.repeatPatchEscalations : [];
   const win = data.repeatPatchWindow ?? 30;
   if (esc.length > 0) {
@@ -825,7 +860,17 @@ node -e '
   for (const s of touched.slice(0, 8)) {
     console.log(`  ${s.sha}  net ${fmtSigned(s.net)} (+${s.added}/-${s.deleted})  ${s.subject}`);
   }
-' "$r310_json"
+  const sh = data.shallowHistory || { shallow: false, skippedBoundaryCommits: [] };
+  if (sh.shallow) {
+    const skipped = sh.skippedBoundaryCommits || [];
+    console.log(
+      `WARN shallow clone: ${skipped.length} grafted boundary commit(s) excluded from repeat-patch/LOC history` +
+        (skipped.length > 0 ? ` (${skipped.join(", ")})` : "") +
+        " — fetch full history for a complete audit",
+    );
+  }
+'
+
 
 cat <<'CHECK'
 pulse questions:

@@ -165,7 +165,16 @@ describe('AppKnowledgeIndex', () => {
       maxMapChars: 400,
     })
     assert.ok(Object.isFrozen(index) && Object.isFrozen(index.entries))
-    assert.deepEqual(Object.keys(index).sort(), ['architectureMap', 'entries', 'stats'])
+    // Read-only views only (no work queue): the Turn-1 briefing and its surface are frozen render inputs.
+    assert.deepEqual(Object.keys(index).sort(), [
+      'architectureMap',
+      'briefingStats',
+      'entries',
+      'stats',
+      'surface',
+      'turnOneBriefing',
+    ])
+    assert.ok(Object.isFrozen(index.surface) && Object.isFrozen(index.surface.serverActions))
     assert.ok(index.architectureMap.length <= 420)
     assert.match(index.architectureMap, /T=0 Architecture Map/)
     const hits = queryAppKnowledgeIndex(index, { text: 'order', origin: A })

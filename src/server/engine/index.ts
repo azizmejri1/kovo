@@ -313,6 +313,7 @@ export interface V9Option7ExecutionSeam {
   readonly matrixSweepEnabled?: Option7EngineDeps['matrixSweepEnabled']
   readonly onMatrixConfirmed?: Option7EngineDeps['onMatrixConfirmed']
   readonly policyLeads?: Option7EngineDeps['policyLeads']
+  readonly hostRolePremises: Option7EngineDeps['hostRolePremises']
   readonly sdlOperations?: Option7EngineDeps['sdlOperations']
   readonly onEvent?: Option7EngineDeps['onEvent']
   readonly v9RepoDir?: string | null
@@ -650,6 +651,7 @@ async function runV9EngineWithTranscript(
       ...(mergedObligations.length > 0 ? { dataAccessObligations: mergedObligations } : {}),
       ...(runtimeServerActions.length > 0 ? { runtimeServerActions } : {}),
       ...(seam.policyLeads ? { policyLeads: seam.policyLeads } : {}),
+      hostRolePremises: seam.hostRolePremises,
       ...(seam.sdlOperations ? { sdlOperations: seam.sdlOperations } : {}),
       ...(seam.allowedOrigins ? { allowedOrigins: seam.allowedOrigins } : {}),
       ...(seam.assetConcurrency !== undefined ? { assetConcurrency: seam.assetConcurrency } : {}),

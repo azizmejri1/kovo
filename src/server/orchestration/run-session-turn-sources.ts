@@ -17,6 +17,7 @@ import {
   type MatrixSweepResult,
   type MatrixSweepTransport,
 } from '../engine/index.ts'
+import { buildProtocolSurface } from '../engine/app-knowledge-index.ts'
 import { toBrokerRequest } from '../engine/live-adapters.ts'
 import { runOption7MatrixSweepPipeline } from '../engine/matrix-sweep-confirm.ts'
 import type { Run } from '../store.ts'
@@ -73,6 +74,7 @@ export function createLlmTurnSource(
       return concurrency ? scaleRunWorkerConcurrency(graph.storage, run, concurrency) : run
     },
     async drive(session) {
+      recordSessionProtocolSurface(session)
       const assetConcurrency = resolveV9AssetConcurrency(
         session.run,
         concurrency?.explicitOverride,
@@ -104,6 +106,46 @@ export function createNullTurnSource(): TurnSource<MatrixNoLlmRunSummary> {
     },
     prepare: (_graph, run) => run,
     drive: driveMatrixSweep,
+  }
+}
+
+/**
+ * Seam parity: BOTH turn sources record the protocol surface (Server Actions, tRPC, GraphQL mounts/ops, tenant-header
+ * slots, role premises) resolved by ONE primitive over the SAME session inputs the agentic briefing and the `--no-llm`
+ * sweep consume, so a mode that silently drops a capability shows up as a structured count diff between runs.
+ */
+function recordSessionProtocolSurface(session: RunSession): void {
+  const { graph, run, assignment } = session
+  const surface = buildProtocolSurface({
+    routes: session.routes,
+    policyLeads: session.policyLeads,
+    sdlOperations: session.sdlOperations,
+    serverActions: session.runtimeServerActions,
+    observedTenantHeaders: session.personaLedger.listTenantHeaders().map(h => h.headerName),
+    hostRolePremises: session.hostRolePremises,
+    repoDir: session.repoDir,
+  })
+  const detail = {
+    assignmentId: assignment.id,
+    turnSource: session.turnSource,
+    serverActions: surface.serverActions.length,
+    trpcProcedures: surface.trpcProcedures.length,
+    graphqlMounts: [...surface.graphqlMounts],
+    graphqlOperations: surface.graphqlOperations.length,
+    tenantHeaders: surface.tenantHeaders.map(h => h.headerName),
+    rolePremiseLeads: surface.rolePremises.length,
+    hostVerifiedRolePremiseLeads: surface.rolePremises.filter(p => p.hostVerified).length,
+    sessionHostRolePremises: session.hostRolePremises.length,
+  }
+  try {
+    graph.storage.event(
+      run.id,
+      'session.protocol_surface',
+      'Session protocol surface resolved.',
+      detail,
+    )
+  } catch {
+    /* ignore if closed */
   }
 }
 
@@ -196,6 +238,7 @@ async function driveMatrixSweep(session: RunSession): Promise<MatrixNoLlmRunSumm
   }
   let completedCleanly = false
   try {
+    recordSessionProtocolSurface(session)
     if (session.approvedOrigins.length > 0 && !signal.aborted) {
       // ONE authoritative pipeline for BOTH modes (enrich -> seed -> pre-sweep FK confirm -> sweep -> kernel confirm) over the run's registry + breaker.
       const out = await runOption7MatrixSweepPipeline({

@@ -7,7 +7,9 @@
  *   - keeps full `{ text, toolCalls }` assistant memory (tool calls are serialized next to the prose);
  *   - compacts with `WorkingSetMemo`, which folds the oldest turns into a digest in CHUNKS, so the
  *     prompt prefix stays byte-stable between compactions (KV-cache friendly);
- *   - sees the T=0 Architecture Map + route catalog in its stable system prompt, and the live
+ *   - sees the T=0 Architecture Map + route catalog in its stable system prompt, the run-wide Turn-1
+ *     Action/World Briefing (Server Actions, tRPC, GraphQL mounts, tenant headers, role premises) at the
+ *     head of its kickoff, and the live
  *     `SwarmBlackboard` digest as a trailing (never memorized) message each turn;
  *   - handles the host swarm tools itself (`spawn_worker` — non-blocking, `claim_work`, `repo_search`,
  *     `record_recipe`, `complete`) and delegates every other tool to the injected executor;
@@ -254,14 +256,17 @@ function renderSystemPrompt(host: SwarmWorkerHost): string {
     .join('\n')
 }
 
-/** Immutable per-worker kickoff user message (messages[1] — never mutated across turns for KV-cache stability). */
-function renderWorkerKickoff(spec: SwarmWorkerSpec): ContextMessage {
+/**
+ * Immutable per-worker kickoff user message (messages[1] — built once per worker, never mutated across turns). The
+ * run-wide Turn-1 Action/World Briefing leads it, so the byte-identical shared prefix extends through the briefing for
+ * EVERY worker before the per-worker header diverges (provider prefix-cache friendly).
+ */
+function renderWorkerKickoff(spec: SwarmWorkerSpec, knowledge: AppKnowledgeIndex): ContextMessage {
   const focus = spec.focus ? `Focus: ${spec.focus.module} on ${spec.focus.origin}.` : ''
+  const header = `--- Worker ${spec.workerId} (${spec.role}) ---`
   return {
     role: 'user',
-    content: [`--- Worker ${spec.workerId} (${spec.role}) ---`, focus, spec.brief]
-      .filter(Boolean)
-      .join('\n'),
+    content: [knowledge.turnOneBriefing, header, focus, spec.brief].filter(Boolean).join('\n'),
   }
 }
 
@@ -391,7 +396,7 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
   const { spec, host } = opts
   const memo = new WorkingSetMemo(opts.memo)
   const system = renderSystemPrompt(host)
-  const kickoff = renderWorkerKickoff(spec)
+  const kickoff = renderWorkerKickoff(spec, host.knowledge)
   const stallLimit = Math.max(1, opts.stallTurns ?? OPTION7_BRANCH_STALL_TURNS)
   const state: LoopState = { spawned: 0, confirmed: 0, completed: false }
   let turnsUsed = 0,

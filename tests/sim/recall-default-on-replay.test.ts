@@ -177,6 +177,7 @@ test('C17 default-ON engine flow: parallel Lane 0 matrix sweep + SwarmCoordinato
     const verifyOuts: Array<Record<string, unknown>> = []
     const matrixConfirmed: string[] = []
     const result = await runOption7V9Engine({
+      hostRolePremises: [],
       runId: 'run_sim_c17_default_on_engine',
       routes: ROUTES,
       principals: PRINCIPALS,

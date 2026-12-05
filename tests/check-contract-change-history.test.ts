@@ -126,7 +126,7 @@ function makeTempGitRepo(t: { after: (fn: () => void) => void }, prefix: string)
 }
 
 // ============================================================================
-// 1. Complete kernel file set + export staleness + manifest freshness
+// 1. Complete kernel file set (live-repo export staleness + manifest freshness: section 6)
 // ============================================================================
 
 test('R3-04: isConfirmationKernelFile and kernel-manifest.json include all 7 previously missing kernel files', () => {
@@ -168,74 +168,6 @@ test('R3-04: isConfirmationKernelFile and kernel-manifest.json include all 7 pre
   assert.equal(isConfirmationKernelFile('src/server/safe-regex.ts'), true)
   assert.equal(isConfirmationKernelFile('src/server/ui-server.ts'), false)
   assert.equal(isConfirmationKernelFile('src/server/store.ts'), false)
-})
-
-test('R3-04 export staleness: every src/server/*.ts exporting assess*, verify*Receipt, or evaluate*Oracle is gated', async () => {
-  const manifestFiles = loadKernelManifestFiles(REPO_ROOT)
-  assert.ok(manifestFiles, 'scripts/kernel-manifest.json must exist')
-
-  const exportedKernelFiles = await repoKernelExportScan
-  assert.ok(exportedKernelFiles.size >= 8, `expected >= 8 server files with kernel export signatures, found ${exportedKernelFiles.size}`)
-
-  const missingFromGate: string[] = []
-  const missingFromManifest: string[] = []
-  for (const [relFile, symbols] of exportedKernelFiles) {
-    if (!isConfirmationKernelFile(relFile, REPO_ROOT)) {
-      missingFromGate.push(`${relFile} (${symbols.join(', ')})`)
-    }
-    if (!manifestFiles.has(relFile)) {
-      missingFromManifest.push(`${relFile} (${symbols.join(', ')})`)
-    }
-  }
-  assert.deepEqual(missingFromGate, [], `ungated kernel-exporting files: ${missingFromGate.join('; ')}`)
-  assert.deepEqual(missingFromManifest, [], `manifest-missing kernel-exporting files: ${missingFromManifest.join('; ')}`)
-})
-
-test('R3-04 manifest freshness: scripts/kernel-manifest.json matches ts.Program output and fails when stale', async (t) => {
-  const freshness = await repoManifestFreshness
-  assert.equal(freshness.ok, true, `scripts/kernel-manifest.json is stale: added=${freshness.addedFiles.join(',')} removed=${freshness.removedFiles.join(',')}`)
-  assert.equal(freshness.missingFromDisk, false)
-  assert.deepEqual(freshness.addedFiles, [])
-  assert.deepEqual(freshness.removedFiles, [])
-
-  const cliPass = await repoManifestCheckCli
-  assert.equal(cliPass.status, 0, `gen-kernel-manifest.ts --check failed: ${cliPass.stderr}`)
-  assert.ok(cliPass.stdout.includes('PASS'))
-
-  // Synthetic repo: adding a new file exporting `assessSyntheticOracle` makes a prior manifest stale.
-  const dir = makeTempDir(t, 'r304-manifest-')
-  mkdirSync(join(dir, 'src/server'), { recursive: true })
-  mkdirSync(join(dir, 'scripts'), { recursive: true })
-  writeFileSync(
-    join(dir, 'src/server/proof-receipt.ts'),
-    "import { helperCheck } from './receipt-helper.ts'\nexport function verifyReceipt(): boolean { return helperCheck() }\n",
-  )
-  writeFileSync(
-    join(dir, 'src/server/receipt-helper.ts'),
-    'export function helperCheck(): boolean { return true }\n',
-  )
-
-  const initial = generateKernelManifest(dir)
-  assert.deepEqual(initial.files, ['src/server/proof-receipt.ts', 'src/server/receipt-helper.ts'])
-  writeFileSync(join(dir, 'scripts/kernel-manifest.json'), serializeKernelManifest(initial))
-  assert.equal(checkKernelManifestFreshness(dir).ok, true)
-  // Custom manifest is consumed by isConfirmationKernelFile(file, dir).
-  assert.equal(isConfirmationKernelFile('src/server/receipt-helper.ts', dir), true)
-
-  // Introduce a new oracle-exporting file without regenerating the manifest -> staleness check MUST FAIL!
-  writeFileSync(
-    join(dir, 'src/server/new-oracle.ts'),
-    'export function assessSyntheticOracle(): boolean { return false }\n',
-  )
-  // The synthetic-repo CLI run only reads the now-stale tree, so it overlaps the in-process check.
-  const cliFailRun = spawnNodeCli([GEN_MANIFEST_TS, '--check', '--root', dir])
-  const stale = checkKernelManifestFreshness(dir)
-  assert.equal(stale.ok, false, 'adding an assess* file without regenerating manifest must fail freshness')
-  assert.deepEqual(stale.addedFiles, ['src/server/new-oracle.ts'])
-
-  const cliFail = await cliFailRun
-  assert.equal(cliFail.status, 1)
-  assert.ok(cliFail.stderr.includes('src/server/new-oracle.ts'))
 })
 
 test('kernel-scan memo: key covers every scan input (src, import closure, manifest, ledger, generator) and nothing else', (t) => {
@@ -965,4 +897,83 @@ test('contract-change multi-merge: untrailed single-ID commit cannot be laundere
   const mistargeted = checkGitRepo({ rootDir: repo, baseRef: baseSha })
   assert.equal(mistargeted.ok, false)
   assert.ok(mistargeted.committed.missingTrailerIds.includes('tests/r2-alpha-security.test.ts'))
+})
+
+// ============================================================================
+// 6. Live-repo ts.Program scans (export staleness + manifest freshness) — declared LAST on purpose
+// ============================================================================
+// The three heavy scans were queued at module load on worker threads / a child process; declaring the
+// tests that await them last lets the main thread run the ~2.5s of serial git-repo tests above while
+// those ts.Programs build, instead of idling on them first. Await order (export scan, then freshness +
+// CLI) still matches queue order.
+
+test('R3-04 export staleness: every src/server/*.ts exporting assess*, verify*Receipt, or evaluate*Oracle is gated', async () => {
+  const manifestFiles = loadKernelManifestFiles(REPO_ROOT)
+  assert.ok(manifestFiles, 'scripts/kernel-manifest.json must exist')
+
+  const exportedKernelFiles = await repoKernelExportScan
+  assert.ok(exportedKernelFiles.size >= 8, `expected >= 8 server files with kernel export signatures, found ${exportedKernelFiles.size}`)
+
+  const missingFromGate: string[] = []
+  const missingFromManifest: string[] = []
+  for (const [relFile, symbols] of exportedKernelFiles) {
+    if (!isConfirmationKernelFile(relFile, REPO_ROOT)) {
+      missingFromGate.push(`${relFile} (${symbols.join(', ')})`)
+    }
+    if (!manifestFiles.has(relFile)) {
+      missingFromManifest.push(`${relFile} (${symbols.join(', ')})`)
+    }
+  }
+  assert.deepEqual(missingFromGate, [], `ungated kernel-exporting files: ${missingFromGate.join('; ')}`)
+  assert.deepEqual(missingFromManifest, [], `manifest-missing kernel-exporting files: ${missingFromManifest.join('; ')}`)
+})
+
+test('R3-04 manifest freshness: scripts/kernel-manifest.json matches ts.Program output and fails when stale', async (t) => {
+  // Synthetic-repo half first: its in-process ts.Program work and slotted CLI run overlap the live-repo
+  // freshness worker (queued at module load) instead of starting only after it settles.
+  // Adding a new file exporting `assessSyntheticOracle` makes a prior manifest stale.
+  const dir = makeTempDir(t, 'r304-manifest-')
+  mkdirSync(join(dir, 'src/server'), { recursive: true })
+  mkdirSync(join(dir, 'scripts'), { recursive: true })
+  writeFileSync(
+    join(dir, 'src/server/proof-receipt.ts'),
+    "import { helperCheck } from './receipt-helper.ts'\nexport function verifyReceipt(): boolean { return helperCheck() }\n",
+  )
+  writeFileSync(
+    join(dir, 'src/server/receipt-helper.ts'),
+    'export function helperCheck(): boolean { return true }\n',
+  )
+
+  const initial = generateKernelManifest(dir)
+  assert.deepEqual(initial.files, ['src/server/proof-receipt.ts', 'src/server/receipt-helper.ts'])
+  writeFileSync(join(dir, 'scripts/kernel-manifest.json'), serializeKernelManifest(initial))
+  assert.equal(checkKernelManifestFreshness(dir).ok, true)
+  // Custom manifest is consumed by isConfirmationKernelFile(file, dir).
+  assert.equal(isConfirmationKernelFile('src/server/receipt-helper.ts', dir), true)
+
+  // Introduce a new oracle-exporting file without regenerating the manifest -> staleness check MUST FAIL!
+  writeFileSync(
+    join(dir, 'src/server/new-oracle.ts'),
+    'export function assessSyntheticOracle(): boolean { return false }\n',
+  )
+  // The synthetic-repo CLI run only reads the now-stale tree, so it overlaps the in-process check.
+  const cliFailRun = spawnNodeCli([GEN_MANIFEST_TS, '--check', '--root', dir])
+  const stale = checkKernelManifestFreshness(dir)
+  assert.equal(stale.ok, false, 'adding an assess* file without regenerating manifest must fail freshness')
+  assert.deepEqual(stale.addedFiles, ['src/server/new-oracle.ts'])
+
+  // Live repo: the committed manifest matches ts.Program output (in-process worker + real CLI).
+  const freshness = await repoManifestFreshness
+  assert.equal(freshness.ok, true, `scripts/kernel-manifest.json is stale: added=${freshness.addedFiles.join(',')} removed=${freshness.removedFiles.join(',')}`)
+  assert.equal(freshness.missingFromDisk, false)
+  assert.deepEqual(freshness.addedFiles, [])
+  assert.deepEqual(freshness.removedFiles, [])
+
+  const cliPass = await repoManifestCheckCli
+  assert.equal(cliPass.status, 0, `gen-kernel-manifest.ts --check failed: ${cliPass.stderr}`)
+  assert.ok(cliPass.stdout.includes('PASS'))
+
+  const cliFail = await cliFailRun
+  assert.equal(cliFail.status, 1)
+  assert.ok(cliFail.stderr.includes('src/server/new-oracle.ts'))
 })

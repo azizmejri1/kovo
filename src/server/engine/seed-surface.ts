@@ -120,6 +120,7 @@ interface SeedOnlySeamFields {
   readonly v9RunCodeAudit?: ((signal: AbortSignal) => Promise<unknown>) | null
   readonly matrixSweepEnabled?: Option7EngineDeps['matrixSweepEnabled']
   readonly policyLeads?: Option7EngineDeps['policyLeads']
+  readonly hostRolePremises?: Option7EngineDeps['hostRolePremises']
   readonly sdlOperations?: Option7EngineDeps['sdlOperations']
   readonly browser?: Option7EngineDeps['browser']
 }
@@ -128,7 +129,7 @@ export function seedSurfaceOnlySeam<S extends SeedOnlySeamFields>(seam: S, seed:
   const driver = seam.v9TurnDriver!
   return {
     ...seam, routes: seed.routes, codeAuditHypotheses: [], dataAccessObligations: [], runtimeServerActions: [],
-    v9RunCodeAudit: null, matrixSweepEnabled: false, policyLeads: [], sdlOperations: [], browser: null,
+    v9RunCodeAudit: null, matrixSweepEnabled: false, policyLeads: [], hostRolePremises: [], sdlOperations: [], browser: null,
     v9TurnDriver: async req => driver(req),
   }
 }

@@ -827,8 +827,10 @@ describe('R3 gate speedups (narrow-diff scoping, seeded incremental tsc)', () =>
       `import { appendFileSync } from 'node:fs'\n` +
         `import { test } from 'node:test'\n` +
         `test('backend suite starts while the bundle is still building', () => {\n` +
-        `  appendFileSync(new URL('../.gate-probe/backend-started', import.meta.url), 'x')\n` +
+        // Log BEFORE releasing the fake build: the build polls the marker and would otherwise race
+        // build:overlapped/build:done ahead of backend:ran on a slow runner.
         `  appendFileSync(new URL('../.gate-probe/events.log', import.meta.url), 'backend:ran\\n')\n` +
+        `  appendFileSync(new URL('../.gate-probe/backend-started', import.meta.url), 'x')\n` +
         `})\n`,
     )
     writeFileSync(
