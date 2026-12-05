@@ -352,7 +352,7 @@ Run Playbook B only when Step 0 reports not busy and `main` is green
    | `verify` | `src/server/verify/`, oracles, choreography (kernel files are **report-only**) |
    | `core/discovery` | discovery, surface / route enrichment, protocol codecs |
    | `orchestration/ui` | `src/server/orchestration/` (telemetry **excluded**), `src/components/`, RPC |
-   | `scripts/skills` | `scripts/`, `.agents/skills/`, `src/skills/*.md` (slice-only reads), `scripts/unwired-baseline.json` |
+   | `scripts/skills` | `scripts/`, `.agents/skills/`, `scripts/unwired-baseline.json` |
    | `tests` | `tests/` orphan suites, dead fixtures, stale `QUARANTINE.json` entries |
 
 2. **Mandatory grep-caller proof.** A slice may not list a symbol without
@@ -471,7 +471,7 @@ rule):
 | :--- | :--- | :--- |
 | `tool-schemas` | tool names, params, and caps registered in `src/server/engine/live-turn-driver.ts` and the handlers it routes to | tool lists and examples in `src/server/engine/prompt-views.ts` and `src/server/runtime/agent/agent-prompts.ts` |
 | `prompts` | budgets and ceilings in `src/server/run-safety-budgets.ts`, receipt stages, RPC selectors | every numeric cap, stage name, and selector quoted in prompt text |
-| `skills` | the same runtime surfaces | `.agents/skills/*/SKILL.md` and `src/skills/*.md` (slice-only reads); cited script paths and flags are Playbook H3's job |
+| `skills` | the same runtime surfaces | `.agents/skills/*/SKILL.md`; cited script paths and flags are Playbook H3's job |
 | `foundry` (optional) | `~/foundry/scripts/*.sh` usage blocks | flags cited in guardian skills and AGENTS.md |
 
 - Each row is `{surface, file:line, drift class (stale tool name | removed
@@ -581,8 +581,8 @@ the 06:00 fan-out batch (for example `h-dedup-agents-vs-coord-room`,
 
    | Owner | Rules it owns |
    | :--- | :--- |
-   | `AGENTS.md` | every-worker invariants: defensive framing, credentials, telemetry privacy, flip gate, R3-05 kernel lane, systemic fixes, meta-process, coding/UI guidelines, action cards |
-   | `room-manager` | hill-climb consult, push cadence, parallelization, parallel pulse, room hosting |
+   | `AGENTS.md` | every-worker invariants: defensive framing, credentials, telemetry privacy, flip gate, R3-05 kernel lane, systemic fixes, meta-process, coding/UI guidelines |
+   | `room-manager` | hill-climb consult, push cadence, parallelization, parallel pulse, room hosting, Opus-first ladder, `<pino-action>` cards, critical-path focus |
    | `coordinator` | dispatch ladder mechanics, merge queue, stream leases |
    | `max-throughput`, `council-plan`, `release-kovo`, `hygiene-and-retro` | their own workflow only; they cite `AGENTS.md` invariants and never restate them |
 

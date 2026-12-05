@@ -393,7 +393,7 @@ only see the short *Room orchestration & multi-stream rules* pointer in `AGENTS.
 
 ### Hill-climb consultation & push cadence
 
-1. **Consult after every major threshold AND at least hourly.** Thresholds: a recall move of ≥5 percentage points on any suite, a class milestone flip, a capability/release gate status change, or a merged stream that changes the funnel, precision, or worker reliability. While a batch is in flight, also check in at least once an hour even without a threshold. Load the `hillclimb-consult` skill and use its helper (`scripts/consult.sh`); the operator's review pane is `0:2.1` when it is running `agy`, otherwise discover the `agy` pane.
+1. **Consult after every major threshold AND at least hourly.** Thresholds: a recall move of ≥5 percentage points on any suite, a class milestone flip, a capability/release gate status change, or a merged stream that changes the funnel, precision, or worker reliability. While a batch is in flight, also check in at least once an hour even without a threshold. Load the `hillclimb-consult` skill and use its helper (`.opencode/skills/hillclimb-consult/scripts/consult.sh`); the operator's review pane is `0:2.1` when it is running `agy`, otherwise discover the `agy` pane.
 2. **Ask for an architecture review, not just metrics.** Each hourly check-in must ask whether the design is still sound: unwired primitives accumulating beside live v5 code, dual paths, default-flip/deletion debt, LOC direction, safety invariants, and the realism-gate plan. Give the reviewer current metrics, what merged, what is unwired, and specific questions. The room host's own architecture reasoning for this review runs as a one-shot Neon High consult ([§3 *Room host model*](#room-host-model-neon-medium-default-one-shot-neon-high-consults)), never by switching the host to High.
 3. **The reviewer gets summaries, not raw data.** Send current metrics, what changed, per-class gaps, blockers, and specific questions. Explicitly state: do not re-read raw benchmark JSON/logs and do not re-run benchmarks unless the operator asks for a fresh independent measurement. Never include secrets.
 4. **Triage every recommendation.** Record accept/reject/defer with a reason and an owner stream, then log a short entry in the “Consult log” section of `plans/ROADMAP-v5.md`.
@@ -422,6 +422,8 @@ Read-only audits, compatibility analysis, docs, and verifier-only changes are us
 ### Standing pace rules (`PACE-RULES: a`)
 
 Operator-approved and permanent; they override any slower default above.
+
+0. **Critical-path focus over parallel hygiene.** Never burn coordinator review/merge bandwidth on non-blocking refactors (file-size diets, test folding, cosmetic cleanups) while the P0 product conversion loop is blocked; dedicate active streams to the P0 bottleneck until its acceptance gate flips green.
 
 1. **Dynamic Pool Saturation (zero static concurrency caps) & phase overlap.** Auto-saturate without
    waiting for `/max-throughput`: whenever a batch finishes or a plan is approved, run

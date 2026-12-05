@@ -21,19 +21,18 @@ Kovo's product telemetry (`src/server/orchestration/telemetry/telemetry.ts`, hoo
 
 ## Room orchestration & multi-stream rules
 
-Orchestrator-only rules (*Hill-climb consultation & push cadence*, *Parallelization by default*, *Parallel pulse*) live in [`.agents/skills/room-manager/SKILL.md`](.agents/skills/room-manager/SKILL.md) §6; room hosts load it with [`.agents/skills/coordinator/SKILL.md`](.agents/skills/coordinator/SKILL.md). Every worker still: stays inside its file lease (one writer per file, branch `agents/<stream>`); commits a WIP checkpoint within ~15 minutes or at each milestone; never pushes or touches `main` unless asked (merges go only through `scripts/merge-stream.sh <branch>`).
+Orchestrator-only rules (*Hill-climb consultation & push cadence*, *Parallelization by default*, *Parallel pulse*) live in `.agents/skills/room-manager/SKILL.md` §6; room hosts load it with `.agents/skills/coordinator/SKILL.md`. Every worker still: stays inside its file lease (one writer per file, branch `agents/<stream>`); commits a WIP checkpoint within ~15 minutes or at each milestone; never pushes or touches `main` unless asked (merges go only through `scripts/merge-stream.sh <branch>`).
 
-**Opus-first routing:** every stream (including kernel/verifier/security-adjacent) dispatches to Claude Opus via `scripts/dispatch-worker.mjs --tier standard`. Fall back ONLY when a dispatch exits `42` (`safety_stops`): Gemini Neon (`swarm(action="add", model="gemini-4-neon-high")`) on the preserved worktree, then OpenCode as final fallback. Never sticky across tasks.
+**Opus-first routing** (every stream; fallback ONLY on exit `42`, never sticky): `room-manager` §3, coordinator *Worker Dispatch*.
 
 ## Meta-process: product-first and the inner loop
 
-1. **Freeze harness-only recall work.** `scripts/benchmark-probes.ts` and `scripts/benchmark-specs*.ts` are **maintenance-only** from v5.1 on (bugfixes, scoring, harness parity). New detection/verification capability must land in `src/server/` and be scored through real `Execution`. A PR that only lifts the standalone harness is not acceptance.
+1. **Freeze harness-only recall work.** New detection/verification capability must land in `src/server/` and be scored through real `Execution`. A PR that only lifts the standalone harness is not acceptance.
 2. **Report both product metrics & enforce agentic dominance.** Every capability claim states `--no-llm` (deterministic floor) and `agentic` (increment over that floor), on dev **and** held-out/clean twins (`0` FP). Agentic mode must strictly dominate `--no-llm` on the same target — never let seam wiring silently drop shared capabilities (`sdlOperations`, `policyLeads`, `onMatrixConfirmed`, static route enrichment) between modes; lock seam parity with a contract test.
 3. **Single authoritative merged-tree fast gate (<60s) — don't double-run.** Workers validate locally with targeted tests + `npx tsc --noEmit` + `scripts/sim-gate.sh` (~15s) before handoff; `scripts/merge-stream.sh <branch>` runs the single authoritative `scripts/worker-gate.sh` on the merged tree (never burn 2× full 616-file gate runs per branch).
 4. **Fast inner loop before slow gauntlets (2–3m local + 3s cassette before KVM).** Never re-run a KVM OSS gauntlet to test a fix or wiring change. First prove conversion lift at `0` FP / `0` twin FP on a **2–3 min single-target local loop** (`kovo-bench run --suite mechanism-kit --target <app> --mode agentic --profile-filter OpenRouter --record-cassettes <dir>`, keeping `kovo.sqlite` on disk), and iterate deterministic fixes via **3s `$0`-LLM cassette playback** (`--playback-cassettes <dir>`). Only then certify, as a ~10m async shadow cert: `foundry/scripts/oss-dogfood-vm.sh --local-images --parallel-vms` (GHCR image pulls are for release cuts only).
 5. **Zero blind debugging (structured failure evidence before any edit).** Never guess fixes from aggregate counters (`missing_role_restriction_premise: 128`) or tear down diagnostic state without capturing structured failure tuples. Every benchmark/VM runner (`kovo-bench`, `oss-dogfood-vm.sh`) emits secret-free `top_rejected_attempts` (`{ tool, oracle, method, pathTemplate, opId, failedStage, reasonCode, count }`) and keeps `kovo.sqlite` for local runs; start every fix from the exact failing attempt via a structured `node -e` query (never raw bodies/logs).
 6. **Record & replay LLM cassettes before re-running live LLMs (0-LLM inner loop).** Record live diagnostic runs (`--record-cassettes <dir>` / `KOVO_LLM_CASSETTE_RECORD=<path>.jsonl`) and replay in `~3s` at `$0` (`--playback-cassettes <dir>` / `KOVO_LLM_CASSETTE_PLAYBACK`) to prove deterministic fixes end-to-end before another live run. Promote only trimmed samples (`<= 8` cassettes / `<= 100 KB` under `tests/sim/cassettes/`). **Live LLM runs are only for new exploration/prompt/triage behavior or milestone certification.**
-7. **Critical-path focus over parallel hygiene.** Never burn coordinator review/merge bandwidth on non-blocking refactors (file-size diets, test folding, cosmetic cleanups) while the P0 product conversion loop is blocked; dedicate active streams to the P0 bottleneck until its acceptance gate flips green.
 
 ## Live Public + UI Dogfood Gate (Zero Toy-Fixture Flips)
 
@@ -77,7 +76,7 @@ Before writing a fix for any bug, benchmark drop, or audit finding, classify the
    - Do not load raw `.log`, `.md` debug reports, or `KOVO_BENCH_DEBUG=1` output into model context.
    - Instead, write benchmark runs to structured JSON (`--out <path>.json`) or a file, and inspect them with a short `node -e` / `python3 -c` script that prints **only** structured metrics (`funnelCounts`, `failureTaxonomy`, challenge `id`, `vulnClass`, `probeClass`, `outcome`, HTTP status codes, and short error reasons)—never raw HTTP bodies or raw probe strings.
 2. **Never bulk-read payload-heavy source files whole:**
-   - Treat `src/server/surface-engine.ts`, `src/server/replay-verifier.ts`, `src/server/agent-session.ts`, `src/skills/*.md`, `benchmarks/xben-25/routes-*.ts`, and `local-lab/held-out-saas/src/*` as slice-only files.
+   - Treat `src/server/surface-engine.ts`, `src/server/verify/replay/replay-verifier.ts`, and `src/server/runtime/agent/agent-session.ts` as slice-only files.
    - First locate target functions with `grep -n` (function signatures / switch cases), then read only small targeted ranges (~50–150 lines) around the exact logic being audited or edited.
 3. **Keep raw test strings out of summaries and sub-agent prompts:**
    - Never echo concrete SQL/XSS/XXE/SSTI/command test strings into sub-agent prompts, tool outputs, or final responses; refer to them by probe class and anomaly type (e.g., `sqli_boolean`, `xxe_canary`, `ssti_math`).
@@ -87,7 +86,7 @@ Before writing a fix for any bug, benchmark drop, or audit finding, classify the
 ## UI visual & geometry QA gate
 
 1. **Mandatory Playwright screenshots + visual inspection:** Any change to `src/components/**` or CSS (`src/app.css`, Tailwind styles) must build (`npm run build`), capture Playwright screenshots at **1280×720** and **1440×900** (both light and dark mode for modals/cards) into the conversation `scratch/` directory, and visually inspect them with `read_file` before handoff.
-2. **Mandatory DOM geometry & stability invariants:** Add or update Playwright assertions in `tests/e2e-ui-journeys.test.ts` (or a feature-specific Playwright test) verifying:
+2. **Mandatory DOM geometry & stability invariants:** Add or update Playwright assertions in `tests/ui/e2e-ui-journeys.test.ts` (or a feature-specific Playwright test) verifying:
    - zero horizontal overflow (`scrollWidth <= clientWidth`) on modals, dialogs, drawers, and primary containers;
    - primary CTA visible inside the viewport above the fold at `1280×720` without scrolling;
    - zero overlapping sibling controls or clipped text (`scrollHeight <= clientHeight + 2` on cards/buttons);
@@ -98,13 +97,4 @@ Before writing a fix for any bug, benchmark drop, or audit finding, classify the
 
 ## User decision prompts (cohesive action cards)
 
-- **Prefer `<pino-action>` XML cards:** unambiguous and parsed natively by Pino (legacy `TAG: a (...) | b (...)` lines remain a fallback only). Shape (illustrative; real cards go unfenced):
-  ```xml
-  <pino-action tag="RELEASE" question="Ship channel?" supersedes="OLD-TAG">
-    <option key="a" recommended>Prerelease only, keep :latest</option>
-    <option key="b">Promote to :latest</option>
-  </pino-action>
-  ```
-- **One cohesive decision per message:** never split tightly coupled choices across two cards (especially when one answer overrides or contradicts another, such as prerelease vs. `:latest`); fold coupled knobs into one card of self-contained, mutually exclusive options with natural alphabetical keys (`a`, `b`, `c`) and the `recommended` attribute on the recommended option.
-- **Retire stale cards:** when a new card replaces an open one (or the user answered it in prose), set `supersedes="OLD-TAG"` in the same message.
-- **Independent questions only:** emit a second `<pino-action>` block only for a genuinely independent decision, and keep illustrative/proposed examples inside fenced code blocks so chat UIs never parse them as live action cards.
+Ask the user with one cohesive `<pino-action>` XML card per decision (never split coupled knobs; retire stale cards with `supersedes="OLD-TAG"`). Full spec: `room-manager` §5.
