@@ -464,14 +464,20 @@ test('CC-08: over-deep subtrees are immutable `truncated` markers and compilatio
   assert.equal(!below.ok && below.reasonCode, 'immutable_control_slot')
 })
 
-test('CC-09: tenant selectors rank below entity IDs and are excluded from patchAllMatches unless requested', () => {
+test('CC-09: caller-declared tenant selectors rank below entity IDs and are excluded from patchAllMatches unless requested', () => {
   const tpl = decodeTemplate({
     method: 'POST',
     path: '/api/docs/share',
     headers: JSON_CT,
     body: '{"orgId":"o-1","documentId":"d-1"}',
   })
-  const slots = resolveEntitySlots(tpl.tree)
+  // Tenant selectors come from the caller's program / schema model, never a hardcoded name vocabulary.
+  assert.equal(
+    resolveEntitySlots(tpl.tree).find(s => s.slotPath === 'body.orgId')?.tenantSelector,
+    undefined,
+  )
+  const tenantSelectorKeys = ['orgId']
+  const slots = resolveEntitySlots(tpl.tree, { tenantSelectorKeys })
   assert.equal(slots[0]?.slotPath, 'body.documentId')
   assert.equal(slots.find(s => s.slotPath === 'body.orgId')?.tenantSelector, true)
 
@@ -484,14 +490,14 @@ test('CC-09: tenant selectors rank below entity IDs and are excluded from patchA
   const all = compileVariant(same, {
     value: '8',
     patchAllMatches: true,
-    resolve: { ledgerValues: ['7'] },
+    resolve: { ledgerValues: ['7'], tenantSelectorKeys },
   })
   assert.ok(all.ok)
   assert.deepEqual(all.ok && all.patchedSlotPaths, ['body.documentId'])
   const asked = compileVariant(same, {
     value: '8',
     patchAllMatches: true,
-    resolve: { ledgerValues: ['7'], fieldName: 'orgId' },
+    resolve: { ledgerValues: ['7'], fieldName: 'orgId', tenantSelectorKeys },
   })
   assert.ok(asked.ok && asked.patchedSlotPaths.includes('body.orgId'))
 })

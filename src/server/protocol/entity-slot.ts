@@ -29,7 +29,7 @@ export interface EntitySlot {
   readonly pathSegmentIndex?: number
   readonly batchIndex?: number
   readonly superjson?: boolean
-  /** Tenant-selector key (`orgId` / `teamId` / ...): ranked below entity IDs, never swept by `patchAllMatches`. */
+  /** Caller-declared tenant-selector key: ranked below entity IDs, never swept by `patchAllMatches`. */
   readonly tenantSelector?: boolean
 }
 
@@ -43,6 +43,11 @@ export interface ResolveEntitySlotsContext {
   readonly batchIndex?: number
   /** Caller-declared credential header names excluded from attested header value matching. */
   readonly credentialHeaders?: ReadonlySet<string>
+  /**
+   * Caller-declared tenant-selector field names (from the program / schema model, never a hardcoded vocabulary):
+   * matching ID keys rank below entity IDs and are flagged `tenantSelector`.
+   */
+  readonly tenantSelectorKeys?: Iterable<string>
 }
 
 export interface EnvelopeEntityIdInput extends WireEnvelopeInput {
@@ -60,14 +65,6 @@ const DIGIT_RE = /\d/
 // ID keys need a word boundary before `id`: `userId` / `user_id` / `USER_ID` / `entityid`, never `paid` / `android` / `grid`.
 const BODY_ID_KEY_RE =
   /^(?:id|ID|Id|_id|uuid|UUID|guid|GUID|uid|UID|cuid|ulid|entity_?id|[A-Za-z][A-Za-z0-9_]*(?:_id|_ID|-id|[a-z0-9]Id|[a-z0-9]ID|_uuid|Uuid|UUID))$/
-const TENANT_SELECTOR_KEYS: ReadonlySet<string> = new Set([
-  'orgid',
-  'organizationid',
-  'teamid',
-  'tenantid',
-  'workspaceid',
-  'accountid',
-])
 const FORM_BODY_RE = /^[A-Za-z0-9_%.+-]+=[^&]*(?:&[A-Za-z0-9_%.+-]+=[^&]*)*$/
 const GQL_RAW_PREFIX_RE = /^(?:#[^\n]*\n|\s)*(?:query|mutation|subscription|\{)/i
 
@@ -89,8 +86,8 @@ const scalarText = (v: SlotNode['value']): string | null =>
 const isEntitySeg = (val: string): boolean =>
   val.length <= 256 &&
   (ENTITY_SEG_SHAPE_RE.test(val) || (ID_CHARSET_RE.test(val) && DIGIT_RE.test(val)))
-const isTenantSelector = (l: SlotNode): boolean =>
-  TENANT_SELECTOR_KEYS.has(normKey(l.name)) || TENANT_SELECTOR_KEYS.has(normKey(leafName(l)))
+const isTenantSelector = (l: SlotNode, keys: ReadonlySet<string>): boolean =>
+  keys.size > 0 && (keys.has(normKey(l.name)) || keys.has(normKey(leafName(l))))
 const isRpcFmt = (fmt: SlotTree['format']): boolean =>
   fmt === 'graphql-json' ||
   fmt === 'graphql-raw' ||
@@ -118,6 +115,7 @@ function toEntitySlot(
   tree: SlotTree,
   source: EntitySlotResolutionSource,
   priority: 1 | 2 | 3 | 4 | 5,
+  tenantKeys: ReadonlySet<string>,
 ): EntitySlot {
   const pathIdx = typeof l.meta?.pathSegmentIndex === 'number' ? l.meta.pathSegmentIndex : undefined
   const rb = l.meta?.batchIndex
@@ -139,7 +137,7 @@ function toEntitySlot(
     ...(tree.format.startsWith('trpc-')
       ? { superjson: Boolean(l.meta?.superjson || tree.framing.trpc?.superjson) }
       : {}),
-    ...(isTenantSelector(l) ? { tenantSelector: true } : {}),
+    ...(isTenantSelector(l, tenantKeys) ? { tenantSelector: true } : {}),
   }
 }
 
@@ -172,10 +170,11 @@ function dynamicPathIndices(tree: SlotTree): Set<number> {
 export function resolveEntitySlots(tree: SlotTree, ctx?: ResolveEntitySlotsContext): EntitySlot[] {
   const out: EntitySlot[] = []
   const seen = new Set<string>()
+  const tenantKeys = new Set([...(ctx?.tenantSelectorKeys ?? [])].map(normKey).filter(Boolean))
   const push = (l: SlotNode, src: EntitySlotResolutionSource, prio: 1 | 2 | 3 | 4 | 5): void => {
     if (seen.has(l.path)) return
     seen.add(l.path)
-    out.push(toEntitySlot(l, tree, src, prio))
+    out.push(toEntitySlot(l, tree, src, prio, tenantKeys))
   }
 
   if (ctx?.explicitSlotPath) {
@@ -249,14 +248,14 @@ export function resolveEntitySlots(tree: SlotTree, ctx?: ResolveEntitySlotsConte
     if (matched && ((s !== null && s.trim().length > 0) || l.value === null))
       push(l, 'protocol_id_key', 5)
   }
-  // Entity IDs first, then tenant selectors (`orgId` / `teamId` ...): a tenant key is never the default target.
+  // Entity IDs first, then caller-declared tenant selectors: a tenant key is never the default target.
   const idKeyLeaves = keyPool.filter(l => {
     const s = scalarText(l.value)
     return (
       (ID_KEY_RE.test(l.name) || ID_KEY_RE.test(leafName(l))) && s !== null && s.trim().length > 0
     )
   })
-  for (const l of idKeyLeaves) if (!isTenantSelector(l)) push(l, 'protocol_id_key', 5)
+  for (const l of idKeyLeaves) if (!isTenantSelector(l, tenantKeys)) push(l, 'protocol_id_key', 5)
   for (const l of idKeyLeaves) push(l, 'protocol_id_key', 5)
   if (tree.format.startsWith('trpc-') || tree.format === 'jsonrpc') {
     for (const l of keyPool) {
