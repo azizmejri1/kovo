@@ -83,11 +83,22 @@ function readFiniteNonNegativeNumber(value: unknown): number | undefined {
   return undefined
 }
 
+export interface SseUsageSnapshot {
+  /** Total prompt tokens (uncached + cache reads + cache writes). */
+  inputTokens: number
+  cachedInputTokens: number
+  /** Prompt tokens written to the provider prompt cache (cache-write rate); present only when non-zero. */
+  cacheWriteInputTokens?: number
+  outputTokens: number
+}
+
 export class SseUsageAccumulator {
   private rawInputTokens = 0
   private cachedInputTokens = 0
   private outputTokens = 0
   private anthropicCacheRead = 0
+  private anthropicCacheWrite = 0
+  private openaiCacheWrite = 0
   private reasoningTokens = 0
   private providerReportedCostUsd: number | undefined
   private streamedDeltaChars = 0
@@ -148,6 +159,16 @@ export class SseUsageAccumulator {
         0,
     )
     const msgCached = Number(usage.cache_read_input_tokens ?? 0)
+    // Anthropic Messages: `cache_creation_input_tokens` (prompt-cache writes, excluded from `input_tokens`).
+    const msgCacheWrite = Number(usage.cache_creation_input_tokens ?? 0)
+    // OpenAI-shaped relays (OpenRouter): cache writes reported inside the inclusive prompt-token count.
+    const openaiCacheWrite = Number(
+      inputDetails?.cache_write_tokens ??
+        promptDetails?.cache_write_tokens ??
+        inputDetails?.cache_creation_tokens ??
+        promptDetails?.cache_creation_tokens ??
+        0,
+    )
     const reasoning = Number(
       outputDetails?.reasoning_tokens ??
         completionDetails?.reasoning_tokens ??
@@ -161,6 +182,10 @@ export class SseUsageAccumulator {
       this.cachedInputTokens = openaiCached
     if (Number.isFinite(msgCached) && msgCached > this.anthropicCacheRead)
       this.anthropicCacheRead = msgCached
+    if (Number.isFinite(msgCacheWrite) && msgCacheWrite > this.anthropicCacheWrite)
+      this.anthropicCacheWrite = msgCacheWrite
+    if (Number.isFinite(openaiCacheWrite) && openaiCacheWrite > this.openaiCacheWrite)
+      this.openaiCacheWrite = openaiCacheWrite
     if (Number.isFinite(reasoning) && reasoning > this.reasoningTokens)
       this.reasoningTokens = reasoning
   }
@@ -189,16 +214,16 @@ export class SseUsageAccumulator {
     return this.streamedDeltaChars
   }
 
-  snapshot(protocol: ProviderSettings['protocol'] = 'responses'): {
-    inputTokens: number
-    cachedInputTokens: number
-    outputTokens: number
-  } {
-    if (protocol === 'messages' && this.anthropicCacheRead > 0) {
-      // Anthropic Messages reports `input_tokens` excluding `cache_read_input_tokens`.
+  snapshot(protocol: ProviderSettings['protocol'] = 'responses'): SseUsageSnapshot {
+    if (protocol === 'messages' && (this.anthropicCacheRead > 0 || this.anthropicCacheWrite > 0)) {
+      // Anthropic Messages reports `input_tokens` excluding both `cache_read_input_tokens` and
+      // `cache_creation_input_tokens`; total prompt tokens are the sum of all three.
       return {
-        inputTokens: this.rawInputTokens + this.anthropicCacheRead,
+        inputTokens: this.rawInputTokens + this.anthropicCacheRead + this.anthropicCacheWrite,
         cachedInputTokens: this.anthropicCacheRead,
+        ...(this.anthropicCacheWrite > 0
+          ? { cacheWriteInputTokens: this.anthropicCacheWrite }
+          : {}),
         outputTokens: this.outputTokens,
       }
     }
@@ -206,9 +231,14 @@ export class SseUsageAccumulator {
       this.rawInputTokens,
       Math.max(this.cachedInputTokens, this.anthropicCacheRead),
     )
+    const cacheWriteInputTokens = Math.min(
+      Math.max(0, this.rawInputTokens - effectiveCached),
+      Math.max(this.openaiCacheWrite, this.anthropicCacheWrite),
+    )
     return {
       inputTokens: this.rawInputTokens,
       cachedInputTokens: effectiveCached,
+      ...(cacheWriteInputTokens > 0 ? { cacheWriteInputTokens } : {}),
       outputTokens: this.outputTokens,
     }
   }

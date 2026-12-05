@@ -1,4 +1,10 @@
-import { DEFAULT_PROVIDER } from '../domain.ts'
+import {
+  CONSERVATIVE_UNKNOWN_CONTEXT_WINDOW,
+  DEFAULT_PROVIDER,
+  defaultContextWindowForModel,
+  isFlashFamilyModelId,
+  MIN_EXPLICIT_CONTEXT_WINDOW,
+} from '../domain.ts'
 import type { RoleAffinity, ThinkingLevel } from '../domain.ts'
 import type {
   CallRecorder,
@@ -21,6 +27,15 @@ export const FAILOVER_FIRST_EVENT_SWITCH_MS = 15_000
 export const FAILOVER_PLANNER_FIRST_EVENT_SWITCH_MS = 20_000
 /** Per-chunk idle switch window for a v9 turn attempt with a fallback queued; the last candidate keeps the full window (ms). */
 export const FAILOVER_IDLE_SWITCH_MS = 25_000
+
+export { CONSERVATIVE_UNKNOWN_CONTEXT_WINDOW, MIN_EXPLICIT_CONTEXT_WINDOW }
+/** Largest explicit context window accepted for a profile (tokens). */
+// kovo-cap: physical:CONTEXT_WINDOW_TOKENS
+export const MAX_EXPLICIT_CONTEXT_WINDOW = 2_000_000
+/** Assumed worst-case uncached prefill throughput used to extend first-event timeouts (tokens / second). */
+export const PREFILL_TOKENS_PER_SECOND = 2_500
+/** Upper bound on a prefill-extended first-event timeout (ms). */
+export const MAX_PREFILL_FIRST_EVENT_TIMEOUT_MS = 240_000
 
 /**
  * Conservatively high fallback pricing (USD per 1M tokens) applied whenever a non-default
@@ -51,6 +66,8 @@ export interface ProfilePricingInput {
   inputCostPerMtok?: number | null
   cachedInputCostPerMtok?: number | null
   outputCostPerMtok?: number | null
+  /** Optional explicit prompt-cache write rate; defaults to `CACHE_WRITE_INPUT_RATE_MULTIPLIER x` input rate. */
+  cacheWriteCostPerMtok?: number | null
 }
 
 export interface ProfilePricingResolution {
@@ -60,7 +77,45 @@ export interface ProfilePricingResolution {
   source: PricingSource
 }
 
-export interface RuntimePolicyProfileInput extends ProfilePricingInput {
+/** Anthropic-style 5-minute ephemeral cache writes bill at 1.25x the base input rate. */
+export const CACHE_WRITE_INPUT_RATE_MULTIPLIER = 1.25
+
+/** Per-Mtok prompt-cache write rate: explicit `cacheWriteCostPerMtok` when valid, else 1.25x the resolved input rate. */
+export function resolveCacheWriteCostPerMtok(
+  profile: object | undefined,
+  pricing: Pick<ProfilePricingResolution, 'inputCostPerMtok'>,
+): number {
+  const explicit = (profile as Pick<ProfilePricingInput, 'cacheWriteCostPerMtok'> | undefined)?.cacheWriteCostPerMtok
+  if (isValidNonNegativeRate(explicit)) return explicit
+  return pricing.inputCostPerMtok * CACHE_WRITE_INPUT_RATE_MULTIPLIER
+}
+
+export type CacheStrategy = 'implicit_prefix' | 'anthropic_ephemeral' | 'openrouter_anthropic' | 'disabled'
+
+export interface CacheStrategyInput {
+  endpoint?: string
+  protocol?: 'responses' | 'messages' | 'chat-completions'
+  model?: string
+}
+
+/** Derived per-candidate context budget; every field scales with the effective (pool-minimum) window. */
+export interface ContextBudget {
+  /** `min(profile window, pool-minimum window)` so failover never overflows the smallest candidate. */
+  effectiveContextWindow: number
+  maxOutputTokens: number
+  /** Prompt tokens available once output + safety margin are reserved. */
+  inputBudget: number
+  /** Fold / compact the transcript once prompt tokens reach this level. */
+  compactAtTokens: number
+  /** Compaction target after a fold. */
+  compactToTokens: number
+  /** Frozen system/tool prefix ceiling (chars); identical across a pool when `poolMinContextWindow` is passed. */
+  prefixBudgetChars: number
+  /** Per-tool-result inline ceiling (bytes) before spilling. */
+  toolResultMaxBytes: number
+}
+
+export interface RuntimePolicyProfileInput extends ProfilePricingInput, CacheStrategyInput {
   id?: string
   contextWindow?: number
   maxTokens?: number
@@ -73,6 +128,8 @@ export interface ResolveRuntimePolicyOptions {
   purpose?: ProviderCallPurpose
   thinkingLevel?: ThinkingLevel
   env?: NodeJS.ProcessEnv
+  /** Smallest context window across the failover pool; keeps the frozen prefix byte-identical across candidates. */
+  poolMinContextWindow?: number
 }
 
 export interface ProviderRuntimePolicy {
@@ -89,7 +146,8 @@ export interface ProviderRuntimePolicy {
   idleTimeoutMs: number
   totalTimeoutMs: number
   slowTurnThresholdMs: number
-  compactionReserveTokens: number
+  contextBudget: ContextBudget
+  cacheStrategy: CacheStrategy
   pricing: ProfilePricingResolution
 }
 
@@ -135,13 +193,9 @@ export function isDefaultFlashModel(model: string | undefined | null): boolean {
   return model.trim().toLowerCase() === DEFAULT_FLASH_MODEL_NORMALIZED
 }
 
-/**
- * DeepSeek V4.1 Flash served under any provider's model alias, case-insensitive: vendor-prefixed or bare, any date
- * suffix (`deepseek/deepseek-v4.1-flash-1017`, `DeepSeek-V4.1-Flash-1017`, `deepseek-v4.1-flash`, `<vendor>-dsv41flash-1017`).
- */
-const FLASH_FAMILY_MODEL_RE = /(?:^|[/:_-])(?:deepseek[-_.]?v4[-_.]?1|dsv4[-_.]?1)[-_.]?flash(?:$|[-_.:@])/i
+/** DeepSeek V4.1 Flash under any provider alias (single source: `isFlashFamilyModelId` in `domain.ts`). */
 export function isFlashFamilyModel(model: string | undefined | null): boolean {
-  return typeof model === 'string' && (isDefaultFlashModel(model) || FLASH_FAMILY_MODEL_RE.test(model.trim()))
+  return isFlashFamilyModelId(model)
 }
 
 /**
@@ -213,11 +267,125 @@ export function resolveBillingPricing(profile?: ProfilePricingInput): ProfilePri
   }
 }
 
-function clampContextWindow(value?: number): number {
-  const raw = typeof value === 'number' && Number.isFinite(value) && value > 0
-    ? value
-    : DEFAULT_PROVIDER.contextWindow
-  return Math.max(32_000, Math.min(2_000_000, Math.floor(raw)))
+function isPositiveFinite(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+}
+
+function clampExplicitContextWindow(value: number): number {
+  return Math.max(MIN_EXPLICIT_CONTEXT_WINDOW, Math.min(MAX_EXPLICIT_CONTEXT_WINDOW, Math.floor(value)))
+}
+
+/**
+ * Context window for a profile: an explicit `contextWindow` is honored (clamped to `[8_192, 2_000_000]`); when omitted,
+ * only the known 1M Flash family inherits `DEFAULT_PROVIDER.contextWindow` and every other (unknown / custom / local)
+ * model gets the conservative `32_768` floor instead of silently assuming 1M tokens.
+ */
+export function resolveProfileContextWindow(profile?: { model?: string; contextWindow?: number | null }): number {
+  if (isPositiveFinite(profile?.contextWindow)) return clampExplicitContextWindow(profile.contextWindow)
+  return defaultContextWindowForModel(profile?.model)
+}
+
+/**
+ * Context-window counterpart of `normalizeModelProfilePricingInput`: an omitted `contextWindow` on a same-model update
+ * keeps the stored window; otherwise the schema applies `defaultContextWindowForModel` (1M only for the known Flash
+ * family, a conservative 32K for unknown / custom / local models).
+ */
+export function preserveExistingContextWindow<T extends { model?: unknown; contextWindow?: number | null }>(
+  input: T,
+  existing?: { readonly model: string; readonly contextWindow: number },
+): T {
+  if (typeof input.contextWindow === 'number' || !existing) return input
+  const model = typeof input.model === 'string' ? input.model.trim().toLowerCase() : ''
+  if (existing.model.trim().toLowerCase() !== model) return input
+  return { ...input, contextWindow: existing.contextWindow }
+}
+
+/** Smallest resolved context window across a failover pool (`undefined` for an empty pool). */
+export function resolvePoolMinContextWindow(
+  profiles: readonly { model?: string; contextWindow?: number | null }[],
+): number | undefined {
+  let min: number | undefined
+  for (const profile of profiles) {
+    const window = resolveProfileContextWindow(profile)
+    if (min === undefined || window < min) min = window
+  }
+  return min
+}
+
+/** Context-overflow recovery: halve the working window, never below `MIN_EXPLICIT_CONTEXT_WINDOW`. */
+export function overflowHalveWindow(currentWindow: number): number {
+  const current = isPositiveFinite(currentWindow) ? Math.floor(currentWindow) : CONSERVATIVE_UNKNOWN_CONTEXT_WINDOW
+  return Math.max(MIN_EXPLICIT_CONTEXT_WINDOW, Math.floor(current / 2))
+}
+
+/** Derive every context-scaled budget from one effective window (the pool minimum when supplied). */
+export function resolveContextBudget(contextWindow: number, maxTokens: number, poolMinContextWindow?: number): ContextBudget {
+  const own = clampExplicitContextWindow(isPositiveFinite(contextWindow) ? contextWindow : CONSERVATIVE_UNKNOWN_CONTEXT_WINDOW)
+  const effectiveContextWindow = isPositiveFinite(poolMinContextWindow)
+    ? Math.min(own, clampExplicitContextWindow(poolMinContextWindow))
+    : own
+  const maxOutputTokens = Math.max(512, Math.min(clampMaxTokens(maxTokens), Math.floor(effectiveContextWindow * 0.25)))
+  const safetyMargin = Math.max(512, Math.floor(effectiveContextWindow * 0.02))
+  const inputBudget = Math.max(1_024, effectiveContextWindow - maxOutputTokens - safetyMargin)
+  const compactAtTokens = Math.floor(inputBudget * 0.8)
+  const compactToTokens = Math.floor(inputBudget * 0.5)
+  // ~4 chars per token; the frozen prefix may use at most 15% of the input budget (capped at 240K chars).
+  const prefixBudgetChars = Math.min(240_000, Math.floor(inputBudget * 0.15) * 4)
+  // A single tool result may use at most 5% of the input budget inline (clamped to [4 KiB, 64 KiB]).
+  const toolResultMaxBytes = Math.max(4_096, Math.min(65_536, Math.floor(inputBudget * 0.05) * 4))
+  return {
+    effectiveContextWindow,
+    maxOutputTokens,
+    inputBudget,
+    compactAtTokens,
+    compactToTokens,
+    prefixBudgetChars,
+    toolResultMaxBytes,
+  }
+}
+
+/** True for loopback endpoints (`127.0.0.1`, `localhost`, `*.localhost`, `::1`) served by local OpenAI-compatible stacks. */
+export function isLoopbackEndpoint(endpoint: string | undefined): boolean {
+  if (typeof endpoint !== 'string' || !endpoint) return false
+  let host: string
+  try {
+    host = new URL(endpoint).hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  } catch {
+    return false
+  }
+  return host === 'localhost' || host.endsWith('.localhost') || host === '::1' || /^127(?:\.\d{1,3}){3}$/.test(host)
+}
+
+function endpointHost(endpoint: string | undefined): string {
+  if (typeof endpoint !== 'string') return ''
+  try {
+    return new URL(endpoint).hostname.toLowerCase()
+  } catch {
+    return ''
+  }
+}
+
+export function isOpenRouterEndpoint(endpoint: string | undefined): boolean {
+  const host = endpointHost(endpoint)
+  if (host) return host === 'openrouter.ai' || host.endsWith('.openrouter.ai')
+  return typeof endpoint === 'string' && endpoint.toLowerCase().includes('openrouter.ai')
+}
+
+/**
+ * Prompt-cache strategy from endpoint + protocol + routed vendor namespace (never a model-name regex):
+ *  - loopback servers: `disabled` (strict vLLM / Ollama / llama.cpp reject cache keys / affinity headers);
+ *  - Anthropic Messages: `anthropic_ephemeral` (explicit `cache_control` breakpoints);
+ *  - OpenRouter `anthropic/*` / `google/*`: `openrouter_anthropic` (explicit breakpoints passed through);
+ *  - everything else: `implicit_prefix` (automatic prefix caching keyed by `prompt_cache_key`).
+ */
+export function resolveCacheStrategy(input: CacheStrategyInput): CacheStrategy {
+  if (isLoopbackEndpoint(input.endpoint)) return 'disabled'
+  if (input.protocol === 'messages') return 'anthropic_ephemeral'
+  const vendor = (input.model ?? '').trim().toLowerCase().split('/')[0]
+  if (isOpenRouterEndpoint(input.endpoint) && (vendor === 'anthropic' || vendor === 'google')) {
+    return 'openrouter_anthropic'
+  }
+  return 'implicit_prefix'
 }
 
 function clampMaxTokens(value?: number): number {
@@ -225,12 +393,6 @@ function clampMaxTokens(value?: number): number {
     ? value
     : DEFAULT_PROVIDER.maxTokens
   return Math.max(512, Math.min(393_216, Math.floor(raw)))
-}
-
-function computeCompactionReserveTokens(contextWindow: number, maxTokens: number): number {
-  const scaled = Math.floor(contextWindow * 0.15)
-  const desired = Math.max(maxTokens, Math.min(scaled, Math.max(8_192, maxTokens * 2)))
-  return Math.max(2_048, Math.min(Math.floor(contextWindow * 0.35), desired))
 }
 
 function resolveTierTimeouts(
@@ -304,12 +466,13 @@ export function resolveProviderRuntimePolicy(
 ): ProviderRuntimePolicy {
   const env = opts.env ?? process.env
   const purpose: ProviderCallPurpose = opts.purpose ?? 'worker'
-  const contextWindow = clampContextWindow(profile?.contextWindow)
+  const contextWindow = resolveProfileContextWindow(profile)
   const maxTokens = clampMaxTokens(profile?.maxTokens)
   const roleAffinity: RoleAffinity = opts.role ?? profile?.roleAffinity ?? DEFAULT_PROVIDER.roleAffinity
+  // Unset thinking stays `off` for every role (callers opt into reasoning explicitly).
   const thinkingLevel: ThinkingLevel = purpose === 'connection'
     ? 'off'
-    : (opts.thinkingLevel ?? profile?.thinkingLevel ?? (opts.role === 'fast' ? 'off' : 'off'))
+    : (opts.thinkingLevel ?? profile?.thinkingLevel ?? 'off')
 
   const reasoningCapable =
     purpose !== 'connection' &&
@@ -331,7 +494,8 @@ export function resolveProviderRuntimePolicy(
         : DEFAULT_NO_TOKEN_WATCHDOG_MS
 
   const timeouts = resolveTierTimeouts(timeoutTier, purpose)
-  const compactionReserveTokens = computeCompactionReserveTokens(contextWindow, maxTokens)
+  const contextBudget = resolveContextBudget(contextWindow, maxTokens, opts.poolMinContextWindow)
+  const cacheStrategy = resolveCacheStrategy({ endpoint: profile?.endpoint, protocol: profile?.protocol, model: profile?.model })
   const pricing = resolveProfilePricing(profile)
 
   return {
@@ -348,9 +512,45 @@ export function resolveProviderRuntimePolicy(
     idleTimeoutMs: timeouts.idleTimeoutMs,
     totalTimeoutMs: timeouts.totalTimeoutMs,
     slowTurnThresholdMs: timeouts.slowTurnThresholdMs,
-    compactionReserveTokens,
+    contextBudget,
+    cacheStrategy,
     pricing,
   }
+}
+
+export interface TurnTimeoutInput {
+  /** Prompt tokens the provider must prefill (i.e. NOT served from the prompt cache). */
+  uncachedPromptTokens?: number
+  /** True when a failover candidate is queued (fast-switch windows apply). */
+  hasBackup?: boolean
+}
+
+export interface TurnTimeouts {
+  firstEventTimeoutMs: number
+  idleTimeoutMs: number
+  totalTimeoutMs: number
+  /** Extra first-event allowance granted for the uncached prefill (ms). */
+  prefillAllowanceMs: number
+}
+
+/**
+ * Prefill-aware per-turn timeouts. The first-event window grows linearly with uncached prompt tokens
+ * (`PREFILL_TOKENS_PER_SECOND`) so a 150K-token cold prefill never false-stalls at the 15s/28s switch windows; the
+ * extension is capped at `MAX_PREFILL_FIRST_EVENT_TIMEOUT_MS` and the total timeout always covers first-event + idle.
+ */
+export function resolveTurnTimeouts(policy: ProviderRuntimePolicy, input: TurnTimeoutInput = {}): TurnTimeouts {
+  const uncached = isPositiveFinite(input.uncachedPromptTokens) ? Math.floor(input.uncachedPromptTokens) : 0
+  const prefillAllowanceMs = Math.ceil((uncached / PREFILL_TOKENS_PER_SECOND) * 1_000)
+  const baseFirstEvent = input.hasBackup
+    ? Math.min(policy.firstEventTimeoutMs, FAILOVER_FIRST_EVENT_SWITCH_MS)
+    : policy.firstEventTimeoutMs
+  const firstEventTimeoutMs = Math.max(
+    baseFirstEvent,
+    Math.min(MAX_PREFILL_FIRST_EVENT_TIMEOUT_MS, baseFirstEvent + prefillAllowanceMs),
+  )
+  const idleTimeoutMs = input.hasBackup ? Math.min(policy.idleTimeoutMs, FAILOVER_IDLE_SWITCH_MS) : policy.idleTimeoutMs
+  const totalTimeoutMs = Math.max(policy.totalTimeoutMs, firstEventTimeoutMs + idleTimeoutMs)
+  return { firstEventTimeoutMs, idleTimeoutMs, totalTimeoutMs, prefillAllowanceMs }
 }
 
 function extractRunId(run: { id?: string } | string | null | undefined, fallback?: string): string | undefined {

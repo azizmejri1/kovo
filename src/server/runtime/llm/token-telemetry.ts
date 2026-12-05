@@ -15,6 +15,8 @@ export const MAX_TRACKED_RUN_TELEMETRY = 512
 const MAX_RUN_ID_CHARS = 128
 const MAX_PROVIDER_KEY_CHARS = 96
 const MAX_PROVIDERS_PER_RUN_TELEMETRY = 64
+// kovo-cap: physical:TELEMETRY_TOOL_BUCKETS (bounded per-run map; overflow aggregates into `__other__`)
+const TOOL_BUCKETS_PER_RUN_TELEMETRY = 128
 const OVERFLOW_TOOL_BUCKET = '__other__'
 const CONTROL_OR_SPACE_RE = /[\s\0-\x1f\x7f]+/g
 const CONTROL_CHAR_RE = /[\0-\x1f\x7f]+/g
@@ -38,6 +40,8 @@ export interface ProviderUsageTelemetryInput {
   inputTokens?: number
   cachedInputTokens?: number
   uncachedInputTokens?: number
+  /** Prompt tokens written to the provider prompt cache (Anthropic `cache_creation_input_tokens`). */
+  cacheWriteInputTokens?: number
   outputTokens?: number
   reasoningTokens?: number
   costUsd?: number
@@ -55,6 +59,8 @@ export interface ProviderUsageTelemetryInput {
   wallClockRotation?: boolean
   /** Set false when attributing a retry/failover marker onto an already-counted stalled attempt. */
   countCall?: boolean
+  /** Optional wall-clock duration of the attempt (ms); feeds per-turn latency buckets. */
+  elapsedMs?: number
 }
 
 export interface ProviderTelemetryBreakdownEntry {
@@ -96,10 +102,75 @@ export interface ToolResultByteDriver extends ToolResultBytesStats {
   toolName: string
 }
 
+/** Per-turn prompt-size quartile buckets (prompt tokens). */
+export const TURN_CONTEXT_BUCKETS = ['0-64K', '64-128K', '128-200K', '200-400K', '400K+'] as const
+export type TurnContextBucket = (typeof TURN_CONTEXT_BUCKETS)[number]
+const TURN_CONTEXT_BUCKET_UPPER = [65_536, 131_072, 200_000, 400_000, Number.POSITIVE_INFINITY] as const
+
+export interface TurnContextTelemetryInput {
+  runId: string
+  workerId?: string
+  turn?: number
+  profileId?: string
+  /** Total prompt tokens for the turn (uncached + cache reads + cache writes). */
+  inputTokens?: number
+  cachedInputTokens?: number
+  cacheWriteInputTokens?: number
+  outputTokens?: number
+  reasoningTokens?: number
+  /** Bytes of the request prefix that were byte-identical to the previous turn (prompt-cache reusable). */
+  prefixReuseBytes?: number
+  /** True when the transcript was folded / compacted before this turn. */
+  folded?: boolean
+  /** Time to first streamed token (ms). */
+  ttftMs?: number
+  /** Wall-clock turn duration (ms). */
+  elapsedMs?: number
+}
+
+export interface TurnContextBucketStats {
+  turns: number
+  inputTokens: number
+  cachedInputTokens: number
+  cacheWriteInputTokens: number
+  cacheHitRate: number
+  foldedTurns: number
+  prefixReuseBytes: number
+  avgTtftMs: number
+  maxTtftMs: number
+  avgElapsedMs: number
+  maxElapsedMs: number
+}
+
+export interface TurnContextTelemetrySummary {
+  turns: number
+  foldedTurns: number
+  prefixReuseBytes: number
+  maxInputTokens: number
+  buckets: Record<TurnContextBucket, TurnContextBucketStats>
+}
+
+interface TurnContextBucketAccumulator {
+  turns: number
+  inputTokens: number
+  cachedInputTokens: number
+  cacheWriteInputTokens: number
+  foldedTurns: number
+  prefixReuseBytes: number
+  ttftSamples: number
+  ttftTotalMs: number
+  maxTtftMs: number
+  elapsedSamples: number
+  elapsedTotalMs: number
+  maxElapsedMs: number
+}
+
 export interface RunTokenTelemetrySummary {
   runId: string
   inputTokens: number
   cachedInputTokens: number
+  /** Prompt tokens written to the provider prompt cache (subset of `uncachedInputTokens`). */
+  cacheWriteInputTokens: number
   uncachedInputTokens: number
   outputTokens: number
   reasoningTokens: number
@@ -120,11 +191,14 @@ export interface RunTokenTelemetrySummary {
   topToolResultDrivers: ToolResultByteDriver[]
   /** Per-provider token, cost, cache, retry, and stall breakdown keyed by provider name / profile ID / model. */
   providerBreakdown: Record<string, ProviderTelemetryBreakdownEntry>
+  /** Per-turn prompt-size quartile latency / cache stats from `recordTurnContext`. */
+  turnContext: TurnContextTelemetrySummary
 }
 
 interface RunTokenTelemetryState {
   inputTokens: number
   cachedInputTokens: number
+  cacheWriteInputTokens: number
   uncachedInputTokens: number
   outputTokens: number
   reasoningTokens: number
@@ -139,6 +213,8 @@ interface RunTokenTelemetryState {
   toolResultSpills: number
   toolResultBytesByTool: Map<string, ToolResultBytesStats>
   providerBreakdown: Map<string, ProviderBreakdownAccumulator>
+  turnBuckets: TurnContextBucketAccumulator[]
+  maxTurnInputTokens: number
 }
 
 const runTelemetryStore = new Map<string, RunTokenTelemetryState>()
@@ -172,6 +248,7 @@ function createEmptyState(): RunTokenTelemetryState {
   return {
     inputTokens: 0,
     cachedInputTokens: 0,
+    cacheWriteInputTokens: 0,
     uncachedInputTokens: 0,
     outputTokens: 0,
     reasoningTokens: 0,
@@ -186,7 +263,33 @@ function createEmptyState(): RunTokenTelemetryState {
     toolResultSpills: 0,
     toolResultBytesByTool: new Map(),
     providerBreakdown: new Map(),
+    turnBuckets: TURN_CONTEXT_BUCKETS.map(() => createEmptyTurnBucket()),
+    maxTurnInputTokens: 0,
   }
+}
+
+function createEmptyTurnBucket(): TurnContextBucketAccumulator {
+  return {
+    turns: 0,
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    cacheWriteInputTokens: 0,
+    foldedTurns: 0,
+    prefixReuseBytes: 0,
+    ttftSamples: 0,
+    ttftTotalMs: 0,
+    maxTtftMs: 0,
+    elapsedSamples: 0,
+    elapsedTotalMs: 0,
+    maxElapsedMs: 0,
+  }
+}
+
+/** Quartile bucket index for a turn's total prompt tokens. */
+export function turnContextBucketFor(inputTokens: number): TurnContextBucket {
+  const tokens = nonNegInt(inputTokens)
+  const index = TURN_CONTEXT_BUCKET_UPPER.findIndex(upper => tokens < upper)
+  return TURN_CONTEXT_BUCKETS[index < 0 ? TURN_CONTEXT_BUCKETS.length - 1 : index]!
 }
 
 function getOrCreateRunState(runId: string): RunTokenTelemetryState {
@@ -257,6 +360,7 @@ export function recordProviderUsageTelemetry(input: ProviderUsageTelemetryInput)
     addUncached = Math.max(0, addInput - addCached)
   }
 
+  const addCacheWrite = Math.min(addUncached, nonNegInt(input.cacheWriteInputTokens))
   const addOutput = nonNegInt(input.outputTokens)
   const addReasoning = nonNegInt(input.reasoningTokens)
   const addCost = nonNegFloat(input.costUsd)
@@ -279,6 +383,7 @@ export function recordProviderUsageTelemetry(input: ProviderUsageTelemetryInput)
 
   state.inputTokens += addInput
   state.cachedInputTokens += addCached
+  state.cacheWriteInputTokens += addCacheWrite
   state.uncachedInputTokens += addUncached
   state.outputTokens += addOutput
   state.reasoningTokens += addReasoning
@@ -329,6 +434,97 @@ export function recordProviderUsageTelemetry(input: ProviderUsageTelemetryInput)
 }
 
 /**
+ * Record one worker turn's prompt size, cache reuse, fold, and latency into its quartile bucket. Totals for tokens /
+ * cost stay owned by `recordProviderUsageTelemetry` (no double counting); this only feeds `turnContext`.
+ * `workerId` / `turn` / `profileId` are accepted for call-site symmetry but never stored (bounded memory).
+ */
+export function recordTurnContext(input: TurnContextTelemetryInput): void {
+  const runId = normalizeRunId(input.runId)
+  if (!runId) return
+  const state = getOrCreateRunState(runId)
+  const inputTokens = nonNegInt(input.inputTokens)
+  const cached = Math.min(inputTokens, nonNegInt(input.cachedInputTokens))
+  const cacheWrite = Math.min(inputTokens - cached, nonNegInt(input.cacheWriteInputTokens))
+  const bucket = state.turnBuckets[TURN_CONTEXT_BUCKETS.indexOf(turnContextBucketFor(inputTokens))]!
+  bucket.turns += 1
+  bucket.inputTokens += inputTokens
+  bucket.cachedInputTokens += cached
+  bucket.cacheWriteInputTokens += cacheWrite
+  bucket.prefixReuseBytes += nonNegInt(input.prefixReuseBytes)
+  if (input.folded) bucket.foldedTurns += 1
+  if (typeof input.ttftMs === 'number' && Number.isFinite(input.ttftMs) && input.ttftMs >= 0) {
+    bucket.ttftSamples += 1
+    bucket.ttftTotalMs += input.ttftMs
+    bucket.maxTtftMs = Math.max(bucket.maxTtftMs, input.ttftMs)
+  }
+  if (typeof input.elapsedMs === 'number' && Number.isFinite(input.elapsedMs) && input.elapsedMs >= 0) {
+    bucket.elapsedSamples += 1
+    bucket.elapsedTotalMs += input.elapsedMs
+    bucket.maxElapsedMs = Math.max(bucket.maxElapsedMs, input.elapsedMs)
+  }
+  state.maxTurnInputTokens = Math.max(state.maxTurnInputTokens, inputTokens)
+}
+
+function sanitizeToolName(toolName: unknown): string {
+  if (typeof toolName !== 'string') return ''
+  return toolName.replace(CONTROL_OR_SPACE_RE, '_').trim().slice(0, MAX_PROVIDER_KEY_CHARS)
+}
+
+/**
+ * Record one tool result's inline byte size (and whether it spilled) so `topToolResultDrivers` ranks the real
+ * context-bloat drivers. Tool names only; never bodies or arguments.
+ */
+export function recordToolResultSizeTelemetry(input: ToolResultSizeTelemetryInput): void {
+  const runId = normalizeRunId(input.runId)
+  const rawName = sanitizeToolName(input.toolName)
+  if (!runId || !rawName) return
+  const state = getOrCreateRunState(runId)
+  const toolName = state.toolResultBytesByTool.has(rawName) || state.toolResultBytesByTool.size < TOOL_BUCKETS_PER_RUN_TELEMETRY
+    ? rawName
+    : OVERFLOW_TOOL_BUCKET
+  let stats = state.toolResultBytesByTool.get(toolName)
+  if (!stats) {
+    stats = { calls: 0, bytes: 0, spilledCount: 0 }
+    state.toolResultBytesByTool.set(toolName, stats)
+  }
+  const bytes = nonNegInt(input.bytes)
+  stats.calls += 1
+  stats.bytes += bytes
+  state.totalToolResultBytes += bytes
+  if (input.spilled) {
+    stats.spilledCount += 1
+    state.toolResultSpills += 1
+  }
+}
+
+function summarizeTurnContext(state: RunTokenTelemetryState | undefined): TurnContextTelemetrySummary {
+  const buckets = {} as Record<TurnContextBucket, TurnContextBucketStats>
+  let turns = 0
+  let foldedTurns = 0
+  let prefixReuseBytes = 0
+  TURN_CONTEXT_BUCKETS.forEach((label, index) => {
+    const acc = state?.turnBuckets[index] ?? createEmptyTurnBucket()
+    turns += acc.turns
+    foldedTurns += acc.foldedTurns
+    prefixReuseBytes += acc.prefixReuseBytes
+    buckets[label] = {
+      turns: acc.turns,
+      inputTokens: acc.inputTokens,
+      cachedInputTokens: acc.cachedInputTokens,
+      cacheWriteInputTokens: acc.cacheWriteInputTokens,
+      cacheHitRate: acc.inputTokens > 0 ? acc.cachedInputTokens / acc.inputTokens : 0,
+      foldedTurns: acc.foldedTurns,
+      prefixReuseBytes: acc.prefixReuseBytes,
+      avgTtftMs: acc.ttftSamples > 0 ? acc.ttftTotalMs / acc.ttftSamples : 0,
+      maxTtftMs: acc.maxTtftMs,
+      avgElapsedMs: acc.elapsedSamples > 0 ? acc.elapsedTotalMs / acc.elapsedSamples : 0,
+      maxElapsedMs: acc.maxElapsedMs,
+    }
+  })
+  return { turns, foldedTurns, prefixReuseBytes, maxInputTokens: state?.maxTurnInputTokens ?? 0, buckets }
+}
+
+/**
  * Return a fresh, secret-free structured snapshot of token & cost telemetry for `runId`.
  * Does not allocate state for unknown or already-disposed runs.
  */
@@ -340,6 +536,7 @@ export function getRunTokenTelemetrySummary(runId: string): RunTokenTelemetrySum
       runId: normalized,
       inputTokens: 0,
       cachedInputTokens: 0,
+      cacheWriteInputTokens: 0,
       uncachedInputTokens: 0,
       outputTokens: 0,
       reasoningTokens: 0,
@@ -356,6 +553,7 @@ export function getRunTokenTelemetrySummary(runId: string): RunTokenTelemetrySum
       toolResultBytesByTool: {},
       topToolResultDrivers: [],
       providerBreakdown: {},
+      turnContext: summarizeTurnContext(undefined),
     }
   }
 
@@ -399,6 +597,7 @@ export function getRunTokenTelemetrySummary(runId: string): RunTokenTelemetrySum
     runId: normalized,
     inputTokens: state.inputTokens,
     cachedInputTokens: state.cachedInputTokens,
+    cacheWriteInputTokens: state.cacheWriteInputTokens,
     uncachedInputTokens: state.uncachedInputTokens,
     outputTokens: state.outputTokens,
     reasoningTokens: state.reasoningTokens,
@@ -415,6 +614,7 @@ export function getRunTokenTelemetrySummary(runId: string): RunTokenTelemetrySum
     toolResultBytesByTool,
     topToolResultDrivers,
     providerBreakdown,
+    turnContext: summarizeTurnContext(state),
   }
 }
 
