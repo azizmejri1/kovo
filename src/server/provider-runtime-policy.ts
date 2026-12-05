@@ -15,6 +15,12 @@ export const DEFAULT_NO_TOKEN_WATCHDOG_MS = 28_000
 export const MEDIUM_THINKING_NO_TOKEN_WATCHDOG_MS = 45_000
 /** High-thinking / reasoning-model no-token watchdog window (ms). */
 export const REASONING_NO_TOKEN_WATCHDOG_MS = 60_000
+/** Fast first-byte switch window for a v9 turn attempt that still has a fallback profile queued (ms). */
+export const FAILOVER_FIRST_EVENT_SWITCH_MS = 15_000
+/** Fast first-byte switch window for a large one-shot planner attempt with a fallback queued (ms). */
+export const FAILOVER_PLANNER_FIRST_EVENT_SWITCH_MS = 20_000
+/** Per-chunk idle switch window for a v9 turn attempt with a fallback queued; the last candidate keeps the full window (ms). */
+export const FAILOVER_IDLE_SWITCH_MS = 25_000
 
 /**
  * Conservatively high fallback pricing (USD per 1M tokens) applied whenever a non-default
