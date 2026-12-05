@@ -540,3 +540,48 @@ test('Pre-merge R2: victim binding / self-read stay structural (metadata-only, d
   )
   assert.match(res.failures[0] ?? '', /names the probe actor as its owner \(self-read\)/)
 })
+
+test('Pre-merge R2: victim binding / self-read / tenant scope are value-grounded (opaque keys change no verdict)', () => {
+  const swapProbe = (f: Fixture, body: unknown): Fixture => ({
+    ...f,
+    exchanges: f.exchanges.map(ex =>
+      ex.id === 'prb' ? { ...ex, body: JSON.stringify(body) } : ex,
+    ),
+  })
+  // Vulnerable twin with schema-free keys: the victim's control-only values still bind the record.
+  const env = load('authz-cross-tenant-2xx-denial-envelope-fp')
+  const opaque = {
+    k1: 'inv_8Tz3Qw6NbY1c',
+    k2: 'tenant-a',
+    k3: 'owner_a',
+    k4: 'billing@tenant-a.example',
+    k5: 42000,
+  }
+  confirms('opaque-key victim record', swapProbe(env, opaque), env.claims)
+  // A served id + the victim tenant value alone is tenant-wide scope, never victim record content.
+  const scopeOnly = evaluate(swapProbe(env, { k1: 'inv_8Tz3Qw6NbY1c', k2: 'tenant-a' }), env.claims)
+  assert.equal(scopeOnly.passed, false, 'a tenant-scope-only 2xx bound the victim record')
+  assert.match(
+    scopeOnly.failures[0] ?? '',
+    /victim binding\): the probe 2xx carries no record content/,
+  )
+  // Own-tenant sibling object under an opaque tenant key: the probe's own tenant value, zero victim values.
+  const sib = load('authz-cross-tenant-sibling-object-own-read-fp')
+  const ownSib = {
+    k1: 'doc_7Rw4Tc9Lm1Ze',
+    k2: 'tenant-b',
+    owner_id: 'member_b',
+    k4: 'standup notes',
+  }
+  const sibRes = evaluate(swapProbe(sib, ownSib), sib.claims)
+  assert.equal(sibRes.passed, false, 'an opaque-key own-tenant record confirmed')
+  assert.match(sibRes.failures[0] ?? '', /scoped to the probe actor's own tenant\/owner/)
+  // Self-read under an opaque owner key: the caller's handle value and no other persona's value.
+  const self = load('authz-owner-only-policy-admin-denied-fp')
+  const selfRes = evaluate(
+    swapProbe(self, { k1: 'note_6Wd1Bq8Zk3Mf', zz: 'member_a', k3: '1:1 prep' }),
+    self.claims,
+  )
+  assert.equal(selfRes.passed, false, 'an opaque-key self-read confirmed')
+  assert.match(selfRes.failures[0] ?? '', /names the probe actor as its owner \(self-read\)/)
+})

@@ -253,32 +253,59 @@ function hasPayload(step: ImpactStep): boolean {
   return typeof step.body === 'string' && step.body.trim().length > 0
 }
 
-const leafOf = (path: string): string => path.replace(/\[\d+\]/g, '').split('.').pop() ?? ''
-const SCOPE_LEAF_SEGMENTS: ReadonlySet<string> = new Set(['slug', 'tenant', 'org'])
+const leafOf = (path: string): string => path.replace(/\[\d*\]/g, '').split('.').pop() ?? ''
 const TRIVIAL_VALUES: ReadonlySet<string> = new Set(['', '0', 'null', 'true', 'false', 'undefined'])
-/** Lowercased leaf minus a trailing `id` suffix (`owner_id`/`ownerId` -> `owner`). */
-function idStem(leaf: string): string {
-  const l = leaf.toLowerCase(), s = l.length > 2 && l.endsWith('id') ? l.slice(0, -2) : l
-  return s.endsWith('_') || s.endsWith('-') ? s.slice(0, -1) : s
-}
-/** `slug`/`tenant`/`org` scope (optionally `id`-suffixed) or GraphQL `__` meta-field. */
-const isScopeLeaf = (leaf: string): boolean =>
-  leaf.startsWith('__') || SCOPE_LEAF_SEGMENTS.has(idStem(leaf).split('_').pop()!.split('-').pop()!)
-/** Content leaf: no envelope metadata / scope; an `...id` reference counts only when it names a principal. */
-const isContentLeaf = (leaf: string): boolean => !isSubstantiveMetaKey(leaf) && !isScopeLeaf(leaf) &&
-  (!leaf.toLowerCase().endsWith('id') || PRINCIPAL_IDENTITY_FIELD_RE.test(idStem(leaf)) || ATTRIBUTION_FIELD_RE.test(idStem(leaf)))
 /** Not trivial and not a bare denial token (whitespace-insensitive). */
 const isContentValue = (v: string): boolean => !TRIVIAL_VALUES.has(v) && hasSubstantiveJson(v.replace(/\s+/g, ''))
+const normVal = (v: string | null | undefined): string => deRedactIdentityValue((v ?? '').trim())
+/** De-redacted scalar leaf values of a JSON payload (`[[indexFreePath, value]]`). */
+const leaves = (json: unknown): [string, string][] => json && typeof json === 'object'
+  ? [...flattenJson(json)].map(([p, v]) => [p.replace(/\[\d+\]/g, '[]'), normVal(v)]) : []
+const served = (st: ImpactStep): string[] => (isSuccessStatus(st.status) ? leaves(st.json).map(([, v]) => v) : [])
+const tenantsOf = (steps: readonly ImpactStep[]): string[] => steps.flatMap(st => [...stepActorTenants(st.actor)])
+const requestEcho = (st: ImpactStep): string => normalizeRequestCarrier({ pathAndQuery: st.pathAndQuery ?? st.route ?? null,
+  requestJson: st.requestJson, requestBody: st.requestBody ?? null }, { strictJson: false }).combinedDecoded.toLowerCase()
 
-/** RT-authz #6 (self-read): a principal leaf (attribution only when bound) names the probe actor; no `...id` reference names another. */
-export function probeOwnsServedRecord(probe: Pick<ImpactStep, 'json' | 'actor'>): boolean {
-  const me = isAnonymousActor(probe.actor) ? '' : (probe.actor.handle ?? '').toLowerCase()
-  const named = probe.json && typeof probe.json === 'object' ? [...flattenJson(probe.json)].flatMap(([p, raw]) => {
-    const leaf = leafOf(p), v = deRedactIdentityValue(raw.trim())
-    return TRIVIAL_VALUES.has(v) || EMAIL_VALUE_RE.test(v) || isScopeLeaf(leaf) || !isOwnerBoundIdentityLocal(idStem(leaf), v, probe, null)
-      ? [] : [{ ref: leaf.toLowerCase().endsWith('id'), mine: v === me }]
-  }) : []
-  return me !== '' && named.some(n => n.mine) && !named.some(n => n.ref && !n.mine)
+/**
+ * Value-grounded victim set (no field names): victim handles + values served to a victim that no probe-principal or
+ * anonymous control also got, minus own handle, topology tenants and echoes. `addressed`: the probe's path/body targets one.
+ */
+function victimValues(probe: ImpactStep, steps: readonly ImpactStep[], isVictim: (a: ActorIdentity) => boolean) {
+  const own = new Set([normVal(probe.actor.handle), ...tenantsOf(steps)]), seen = new Set<string>(), out = new Set<string>()
+  for (const st of steps.filter(x => x !== probe)) {
+    const text = st.json === undefined && isSuccessStatus(st.status) ? [normVal(st.body)] : []
+    if (isVictim(st.actor)) for (const v of [normVal(st.actor.handle), ...served(st), ...text]) out.add(v)
+    else if (st.arm === 'control') for (const v of served(st)) seen.add(v)
+  }
+  const only = [...out].filter(v => isContentValue(v) && !own.has(v) && !seen.has(v)), echo = requestEcho(probe)
+  const tokens = new Set([...(probe.pathAndQuery ?? probe.route ?? '').split(/[/?&=#;]/), ...leaves(probe.requestJson).map(([, v]) => v)].map(normVal))
+  return { values: new Set(only.filter(v => !echo.includes(v))), addressed: only.some(v => tokens.has(v)) }
+}
+
+/** RT-authz #6 (self-read): the record carries the probe persona's own handle value and no value bound to another persona. */
+export function probeOwnsServedRecord(probe: ImpactStep, steps: readonly ImpactStep[]): boolean {
+  const me = isAnonymousActor(probe.actor) ? '' : normVal(probe.actor.handle), got = leaves(probe.json).map(([, v]) => v)
+  const victim = victimValues(probe, steps, a => !isAnonymousActor(a) && normVal(a.handle) !== me).values
+  return me !== '' && got.includes(me) && !got.some(v => victim.has(v))
+}
+
+/** RT-authz #4: the record carries the probe's own tenant value and no other tenant (topology or own-tenant column) value. */
+export function responseScopedToOwnTenant(probe: ImpactStep, steps: readonly ImpactStep[], resourceTenant?: string | null): boolean {
+  const own = stepActorTenants(probe.actor), got = leaves(probe.json).map(([, v]) => v), all = new Set([normVal(resourceTenant), ...tenantsOf(steps)])
+  return got.some(v => own.has(v)) && !got.some(v => all.has(v) && !own.has(v)) && [...tenantColumnValues(probe.json, own)].every(v => own.has(v))
+}
+
+/** RT-authz #7: tenant-wide (non-principal) values: topology tenants, request echoes, values a peer/anonymous control got. */
+export function isTenantWideValue(probe: ImpactStep, steps: readonly ImpactStep[], resourceTenant?: string | null): (value: string) => boolean {
+  const echo = requestEcho(probe), wide = new Set([normVal(resourceTenant), ...tenantsOf(steps), ...steps.flatMap(st => st !== probe &&
+    st.arm === 'control' && (isAnonymousActor(st.actor) || stepActorsShareTenant(st.actor, probe.actor)) ? served(st) : [])])
+  return value => wide.has(normVal(value)) || echo.includes(normVal(value))
+}
+
+/** Values at every index-free position holding one of `anchors` (a collection's tenant column, located by value). */
+export function tenantColumnValues(json: unknown, anchors: ReadonlySet<string>): Set<string> {
+  const flat = leaves(json), cols = new Set(flat.filter(([p, v]) => p.includes('[]') && anchors.has(v)).map(([p]) => p))
+  return new Set(flat.filter(([p, v]) => cols.has(p) && !TRIVIAL_VALUES.has(v)).map(([, v]) => v))
 }
 
 /** R3-05 review: a 2xx denial/error envelope (`ok:false`, `errors[]` without data) or null `data`/`result` serves no record. */
@@ -289,19 +316,25 @@ export function stepServesRecord(step: ImpactStep): boolean {
 }
 
 /**
- * RT-authz #2: a cross-tenant 2xx discloses a record only as a semantic success carrying >= 1 content value (another
- * principal's identity counts; ids, scope, envelope metadata, denial tokens, own identity and request echoes do not).
+ * RT-authz #2: a served cross-tenant record binds the victim only via a non-envelope content value that is victim-bound
+ * (handle, victim-tenant canary, victim-control-only value) or, when the probe addressed a victim-only id, any non-echo,
+ * non-tenant-wide content value. Envelope keys and GraphQL reserved `__` fields are protocol structure, not content.
  */
-export function crossTenantReadBindsVictimRecord(probe: ImpactStep): { bound: boolean; reason: string } {
+export function crossTenantReadBindsVictimRecord(probe: ImpactStep, ctx: {
+  steps: readonly ImpactStep[]
+  canaryMarkers?: ReadonlyArray<string | RegisteredCanaryMarker> | null
+  matchCanary?: (value: string, extra?: ReadonlyArray<string | RegisteredCanaryMarker> | null) => RegisteredCanaryMarker | null
+}): { bound: boolean; reason: string } {
   if (!stepServesRecord(probe)) return { bound: false, reason: 'the probe 2xx is a semantic denial/error envelope, not a served record' }
-  const echo = normalizeRequestCarrier({ pathAndQuery: probe.pathAndQuery ?? probe.route ?? null, requestJson: probe.requestJson,
-    requestBody: probe.requestBody ?? null }, { strictJson: false }).combinedDecoded.toLowerCase()
-  const own = new Set([probe.actor.handle, ...stepActorTenants(probe.actor)].map(v => (v ?? '').toLowerCase()))
-  const served = probe.json && typeof probe.json === 'object' ? [...flattenJson(probe.json)].some(([path, raw]) => {
-    const v = raw.trim().toLowerCase()
-    return isContentLeaf(leafOf(path)) && isContentValue(v) && !own.has(v) && !echo.includes(v)
-  }) : isContentValue((probe.body ?? '').trim())
-  return { bound: served, reason: 'the probe 2xx carries no record content (only ids, scope, metadata, a denial token or request echoes)' }
+  const own = stepActorTenants(probe.actor), echo = requestEcho(probe), wide = isTenantWideValue(probe, ctx.steps), body = normVal(probe.body)
+  const { values, addressed } = victimValues(probe, ctx.steps, a =>
+    !isAnonymousActor(a) && a.handle !== probe.actor.handle && !stepActorsShareTenant(a, probe.actor))
+  const canary = (v: string): boolean => { const t = normVal(ctx.matchCanary?.(v, ctx.canaryMarkers)?.tenant); return t !== '' && !own.has(t) }
+  const binds = (v: string): boolean => isContentValue(v) && !echo.includes(v) && (values.has(v) || canary(v) || (addressed && !wide(v)))
+  const bound = probe.json && typeof probe.json === 'object'
+    ? leaves(probe.json).some(([p, v]) => { const k = leafOf(p); return !k.startsWith('__') && !isSubstantiveMetaKey(k) && binds(v) })
+    : binds(body) || [...values].some(v => v.length >= 4 && body.includes(v))
+  return { bound, reason: 'the probe 2xx carries no record content bound to the victim (only metadata, own identity, denial tokens or echoes)' }
 }
 
 export function isAnonymousActor(actor: ActorIdentity): boolean {
