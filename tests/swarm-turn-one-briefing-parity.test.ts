@@ -1,0 +1,333 @@
+/**
+ * Turn-1 Action/World Briefing + `--no-llm` vs `agentic` protocol-surface seam parity (<2s, hermetic).
+ *
+ * Locks that:
+ *   1. the read-only `AppKnowledgeIndex` renders a deterministic Turn-1 briefing that surfaces Next.js Server Actions,
+ *      tRPC procedures, GraphQL ops on every mount (incl. `/metadata`), tenant-context headers, and role premises;
+ *   2. the briefing leads every swarm worker kickoff and stays byte-identical across turns (and shared across workers),
+ *      so the provider prompt prefix never churns;
+ *   3. every GraphQL op/mount, bound role premise, Server Action, and tenant-header slot the deterministic floor
+ *      (matrix sweep) consumes is visible to the agentic swarm (agentic dominates or equals `--no-llm`);
+ *   4. truncation is bounded and fully counted; an empty surface renders nothing.
+ */
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { after, describe, it } from 'node:test'
+import type { GraphqlSdlOperation } from '../src/server/discovery/audit/data-access-obligations.ts'
+import {
+  bindServerActionsToPolicyLeads,
+  type MissingRoleGuardLead,
+} from '../src/server/discovery/audit/policy-model-extractor.ts'
+import {
+  buildAppKnowledgeIndex,
+  buildProtocolSurface,
+} from '../src/server/engine/app-knowledge-index.ts'
+import { analyzeRepoAuthXRay } from '../src/server/engine/auth-xray.ts'
+import type { ContextMessage } from '../src/server/engine/context-fork.ts'
+import { withSuffixGraphqlOperations } from '../src/server/engine/matrix-sweep-graphql-ops.ts'
+import {
+  planTenantHeaderSwapSlots,
+  resolveStaticTenantHeaderSurface,
+} from '../src/server/engine/matrix-sweep-tenant-headers.ts'
+import { mergeServerActions } from '../src/server/engine/next-action-hydrate.ts'
+import { PersonaObjectLedger } from '../src/server/engine/persona-object-ledger.ts'
+import type { RuntimeServerAction } from '../src/server/engine/probing-helpers.ts'
+import type { GridRoute } from '../src/server/engine/proxy-grid.ts'
+import { SwarmBlackboard } from '../src/server/engine/swarm-blackboard.ts'
+import {
+  runSwarmWorkerLoop,
+  type SwarmWorkerHost,
+  type SwarmWorkerSpec,
+} from '../src/server/engine/swarm-worker.ts'
+import { buildHostRolePremisesFromPolicy } from '../src/server/verify/inline/live-tenancy-verifier.ts'
+
+const O = 'http://app.local'
+const ACTION_ID = 'a'.repeat(39) + '1'
+
+const route = (method: string, pathTemplate: string): GridRoute => ({
+  routeKey: `${O} ${method} ${pathTemplate}`,
+  origin: O,
+  method,
+  pathTemplate,
+  authSchemes: [],
+  isMutation: method !== 'GET',
+  isAuthInfra: false,
+  authoritative: true,
+})
+
+const ROUTES: GridRoute[] = [
+  route('GET', '/api/projects'),
+  route('POST', '/api/trpc/project.delete'),
+  route('GET', '/api/trpc/project.list'),
+  route('POST', '/graphql'),
+  route('POST', '/graphql#gql:mutation:deleteProject'),
+  route('POST', '/metadata#gql:mutation:createOneField'),
+]
+
+const SDL: GraphqlSdlOperation[] = [
+  { type: 'Query', field: 'project', file: 'schema.graphql', line: 4 },
+  { type: 'Mutation', field: 'updateObject', file: 'runtime:/metadata', line: 0 },
+]
+
+const ACTIONS: RuntimeServerAction[] = [
+  { origin: O, actionId: ACTION_ID, exportName: 'archiveProject', pageRoute: '/projects/[id]' },
+]
+
+const lead = (
+  over: Partial<MissingRoleGuardLead> & Pick<MissingRoleGuardLead, 'id'>,
+): MissingRoleGuardLead => {
+  const operationHint = over.routeHint ?? over.operationHint ?? 'archiveProject'
+  return {
+    language: 'typescript',
+    resource: 'workspace',
+    file: 'server/policy.ts',
+    line: 10,
+    enclosingSymbol: 'archiveProject',
+    operationHint,
+    requiredRoles: ['admin'],
+    guardedSiblings: ['deleteProject'],
+    confidence: 'high',
+    reason: 'privileged_sibling_divergence',
+    rolePremise: {
+      kind: 'whitebox_guard_premise',
+      resource: 'workspace',
+      operationHint,
+      requiredRoles: ['admin'],
+      file: 'server/policy.ts',
+      line: 10,
+      evidenceSummary: "requireRole('admin')",
+    },
+    ...over,
+  } as MissingRoleGuardLead
+}
+
+const LEADS: MissingRoleGuardLead[] = [
+  lead({
+    id: 'lead-meta',
+    enclosingSymbol: 'removeMember',
+    routeHint: 'POST /metadata#removeWorkspaceMember',
+  }),
+  lead({ id: 'lead-action', confidence: 'medium', reason: 'role_defining_mutation' }),
+]
+
+const repoDir = mkdtempSync(join(tmpdir(), 'kovo-briefing-'))
+mkdirSync(join(repoDir, 'server'), { recursive: true })
+writeFileSync(
+  join(repoDir, 'server', 'team-context.ts'),
+  "export const teamOf = (req: any) => req.headers['x-team-id'] ?? fetchTeam('/api/projects')\n",
+)
+after(() => rmSync(repoDir, { recursive: true, force: true }))
+
+const authXRay = analyzeRepoAuthXRay(repoDir)
+const indexOf = (routes = ROUTES, leads = LEADS, sdl = SDL, actions = ACTIONS) =>
+  buildAppKnowledgeIndex({
+    routes,
+    authXRay,
+    policyLeads: leads,
+    sdlOperations: sdl,
+    serverActions: actions,
+  })
+
+describe('Turn-1 Action/World Briefing', () => {
+  it('surfaces Server Actions, tRPC, GraphQL /metadata ops, tenant headers and role premises deterministically', () => {
+    const index = indexOf()
+    const text = index.turnOneBriefing
+    for (const needle of [
+      '# Turn-1 Action/World Briefing',
+      `next-action=${ACTION_ID} export=archiveProject [role-guard lead]`,
+      'mutation project.delete -> POST',
+      'query project.list -> GET',
+      'GraphQL operations (mounts: /graphql, /metadata)',
+      '/metadata mutation createOneField',
+      '/metadata mutation updateObject',
+      '/metadata mutation removeWorkspaceMember',
+      '/graphql mutation deleteProject',
+      '/graphql query project',
+      'x-team-id read in server/team-context.ts',
+      'host-verified POST /metadata#removeWorkspaceMember requires admin',
+    ])
+      assert.ok(text.includes(needle), `briefing must include: ${needle}\n${text}`)
+    // Host-verified, high-confidence sibling premises rank first.
+    assert.equal(index.surface.rolePremises[0]?.leadId, 'lead-meta')
+    // Pure function of the surface: shuffled inputs render byte-identical text.
+    const shuffled = indexOf([...ROUTES].reverse(), [...LEADS].reverse(), [...SDL].reverse())
+    assert.equal(shuffled.turnOneBriefing, text)
+    assert.deepEqual(shuffled.surface, index.surface)
+    assert.equal(index.briefingStats.chars, text.length)
+    assert.equal(index.briefingStats.charBudgetHit, false)
+    assert.ok(Object.values(index.briefingStats.truncated).every(n => n === 0))
+  })
+
+  it('leads every worker kickoff and stays byte-stable across turns and shared across workers', async () => {
+    const index = indexOf()
+    const seen = new Map<string, { system: string[]; kickoff: string[] }>()
+    const host: SwarmWorkerHost = {
+      blackboard: new SwarmBlackboard(),
+      knowledge: index,
+      routeCatalog: ROUTES.map(r => `${r.method} ${r.origin}${r.pathTemplate}`).join('\n'),
+      spawnWorker: () => ({ accepted: false, reason: 'test' }),
+      isOriginQuarantined: () => false,
+      turnBudgetExhausted: () => false,
+    }
+    const runWorker = (spec: SwarmWorkerSpec) =>
+      runSwarmWorkerLoop({
+        spec,
+        host,
+        onTurn: () => undefined,
+        executeTool: async () => JSON.stringify({ ok: true }),
+        driver: async req => {
+          const rec = seen.get(req.workerId) ?? { system: [], kickoff: [] }
+          rec.system.push(req.system)
+          rec.kickoff.push(String((req.messages[0] as ContextMessage).content))
+          seen.set(req.workerId, rec)
+          const actions = [{ tool: 'repo_search', kinds: ['tenant_header'] }]
+          return req.turn >= 3 ? { actions: [{ tool: 'complete' }] } : { actions }
+        },
+      })
+    const focus = { origin: O, module: 'projects' }
+    await runWorker({
+      workerId: 'hunter-1',
+      role: 'hunter',
+      brief: 'Hunt projects.',
+      focus,
+      maxTurns: 5,
+    })
+    await runWorker({ workerId: 'hunter-2', role: 'hunter', brief: 'Hunt metadata.', maxTurns: 5 })
+    const a = seen.get('hunter-1')!
+    const b = seen.get('hunter-2')!
+    assert.equal(a.kickoff.length, 3)
+    assert.ok(
+      a.kickoff.every(k => k === a.kickoff[0]),
+      'kickoff is byte-identical on every turn',
+    )
+    assert.ok(
+      a.system.every(s => s === a.system[0]),
+      'system prompt is byte-identical on every turn',
+    )
+    assert.ok(a.kickoff[0]!.startsWith(index.turnOneBriefing), 'briefing leads the kickoff')
+    assert.ok(
+      b.kickoff[0]!.startsWith(`${index.turnOneBriefing}\n--- Worker hunter-2 (hunter) ---`),
+    )
+    assert.equal(a.system[0], b.system[0], 'run-wide system prefix shared by every worker')
+    // The tenant-header slots stay reachable through repo_search beyond the briefing page.
+    assert.ok(index.entries.some(e => e.kind === 'tenant_header' && e.symbol === 'x-team-id'))
+  })
+
+  it('bounds every section and counts each dropped row; an empty surface renders nothing', () => {
+    const many = Array.from({ length: 40 }, (_, i) =>
+      route('POST', `/api/trpc/proc${String(i).padStart(2, '0')}.run`),
+    )
+    const big = buildAppKnowledgeIndex({ routes: many })
+    assert.equal(big.briefingStats.listed.trpc_procedures, 10)
+    assert.equal(big.briefingStats.truncated.trpc_procedures, 30)
+    assert.ok(big.turnOneBriefing.includes('- …+30 more'))
+    const tight = buildAppKnowledgeIndex({ routes: many, maxBriefingChars: 400 })
+    assert.equal(tight.briefingStats.charBudgetHit, true)
+    assert.ok(tight.turnOneBriefing.length <= 400)
+    const { listed, truncated } = tight.briefingStats
+    assert.equal(listed.trpc_procedures + truncated.trpc_procedures, 40)
+    const empty = buildAppKnowledgeIndex({ routes: [route('GET', '/healthz')] })
+    assert.equal(empty.turnOneBriefing, '')
+    assert.equal(empty.briefingStats.chars, 0)
+  })
+})
+
+describe('agentic vs --no-llm protocol-surface seam parity', () => {
+  const index = indexOf()
+  const { surface } = index
+
+  it('every GraphQL op and mount the floor sweeps (SDL + suffix + policy-lead + runtime /metadata) is visible', () => {
+    const floor = withSuffixGraphqlOperations({
+      routes: ROUTES,
+      sdlOperations: SDL,
+      policyLeads: LEADS,
+    })
+    const agentic = new Set(surface.graphqlOperations.map(op => `${op.type}:${op.field}`))
+    for (const op of floor.sdlOperations ?? [])
+      assert.ok(agentic.has(`${op.type}:${op.field}`), `${op.type}.${op.field}`)
+    for (const r of floor.routes ?? []) {
+      const path = r.pathTemplate.split('?')[0] ?? ''
+      if (/^\/(?:graphql|metadata)$/.test(path))
+        assert.ok(surface.graphqlMounts.includes(path), path)
+    }
+    assert.ok(surface.graphqlMounts.includes('/metadata'))
+  })
+
+  it('every bound role premise and Server Action the floor consumes is visible to the agentic swarm', () => {
+    const merged = mergeServerActions(ACTIONS)
+    const bound = bindServerActionsToPolicyLeads(LEADS, merged)
+    const byLead = new Map(surface.rolePremises.map(p => [p.leadId, p] as const))
+    for (const l of bound) {
+      const p = byLead.get(l.id)
+      assert.ok(p, `premise for ${l.id}`)
+      assert.deepEqual(p.requiredRoles, l.requiredRoles)
+    }
+    const hostKeys = new Set(
+      surface.rolePremises.filter(p => p.hostVerified).map(p => p.operationKey),
+    )
+    for (const hp of buildHostRolePremisesFromPolicy(bound.map(l => l.rolePremise)))
+      assert.ok(hostKeys.has(hp.operationKey), `host premise ${hp.operationKey}`)
+    const ids = new Set(surface.serverActions.map(a => a.actionId))
+    for (const a of merged) assert.ok(ids.has(a.actionId))
+    assert.ok(
+      index.turnOneBriefing.includes(`#next-action:${ACTION_ID}`),
+      'action-bound lead carries its Next-Action op',
+    )
+  })
+
+  it('every tenant-header slot the --no-llm planner builds is visible to the agentic swarm', () => {
+    const statics = resolveStaticTenantHeaderSurface({ repoDir })
+    const names = new Set(surface.tenantHeaders.map(h => h.headerName))
+    assert.deepEqual(statics.headers, ['x-team-id'])
+    for (const h of statics.headers) assert.ok(names.has(h))
+    const principals = [
+      {
+        id: 'team_a_owner',
+        tenantId: 'team-a',
+        role: 'owner',
+        privilegeTier: 'high',
+        authState: 'active',
+        multiTenant: false,
+      },
+      {
+        id: 'team_b_owner',
+        tenantId: 'team-b',
+        role: 'owner',
+        privilegeTier: 'high',
+        authState: 'active',
+        multiTenant: false,
+      },
+    ] as const
+    const ledger = new PersonaObjectLedger({ principals: [...principals] })
+    ledger.recordObservedTenantHeaders('team_a_owner', { 'x-team-id': 'team_a_9f2k' })
+    ledger.recordObservedTenantHeaders('team_b_owner', { 'x-team-id': 'team_b_4c7q' })
+    const persona = (p: (typeof principals)[number]) => ({
+      persona: p.id,
+      tenant: p.tenantId,
+      role: p.role,
+      anonymous: false,
+    })
+    const slots = planTenantHeaderSwapSlots({
+      ledger,
+      routes: ROUTES,
+      repoDir,
+      victimOwner: persona(principals[0]),
+      attackerOwner: persona(principals[1]),
+    })
+    assert.ok(slots.length > 0, 'floor plans tenant-header swap slots')
+    for (const s of slots) assert.ok(names.has(s.tenantHeaderSwap!.headerName), s.slotId)
+  })
+
+  it('the session-level surface (recorded by both turn sources) equals the agentic briefing surface', () => {
+    const session = buildProtocolSurface({
+      routes: ROUTES,
+      policyLeads: LEADS,
+      sdlOperations: SDL,
+      serverActions: ACTIONS,
+      repoDir,
+    })
+    assert.deepEqual(session, surface)
+  })
+})

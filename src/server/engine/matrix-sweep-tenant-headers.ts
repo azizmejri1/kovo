@@ -130,6 +130,38 @@ export function extractStaticTenantHeaders(repoDir: string | null | undefined): 
   return { headers, hints, filesScanned: files.length }
 }
 
+export type StaticTenantHeaderSources = Pick<PlanTenantHeaderSwapInput, 'repoDir' | 'staticHeaders' | 'staticHints'>
+
+/**
+ * ONE static tenant-header resolver for every mode: the `--no-llm` slot planner and the agentic Turn-1 briefing both read
+ * header names + route/file hints here (explicit static inputs merged with the bounded repo scan), so neither mode can
+ * silently see a header slot the other misses. Names are normalized + allowlisted; output order is stable.
+ */
+export function resolveStaticTenantHeaderSurface(input: StaticTenantHeaderSources): StaticTenantHeaderScanResult {
+  const scanned = input.repoDir ? extractStaticTenantHeaders(input.repoDir) : null
+  const byHeader = new Map<string, { files: Set<string>; routes: Set<string> }>()
+  const entry = (raw: string): { files: Set<string>; routes: Set<string> } | null => {
+    const name = raw.trim().toLowerCase()
+    if (!TENANT_CONTEXT_HEADER_RE.test(name)) return null
+    const cur = byHeader.get(name) ?? { files: new Set<string>(), routes: new Set<string>() }
+    byHeader.set(name, cur)
+    return cur
+  }
+  for (const h of [...(input.staticHeaders ?? []), ...(scanned?.headers ?? [])]) entry(h)
+  for (const hint of [...(input.staticHints ?? []), ...(scanned?.hints ?? [])]) {
+    const cur = entry(hint.headerName)
+    if (!cur) continue
+    for (const f of hint.files) cur.files.add(f)
+    for (const r of hint.routeHints) cur.routes.add(r)
+  }
+  const headers = [...byHeader.keys()].sort()
+  const hints = headers.map(headerName => {
+    const cur = byHeader.get(headerName)!
+    return { headerName, files: [...cur.files].sort(), routeHints: [...cur.routes].sort() }
+  })
+  return { headers, hints, filesScanned: scanned?.filesScanned ?? 0 }
+}
+
 function resolveActorHeaderValue(
   allHeaders: readonly ObservedTenantHeader[], actor: MatrixSweepPersona, headerName: string,
 ): string | null {
@@ -225,19 +257,9 @@ export function planTenantHeaderSwapSlots(input: PlanTenantHeaderSwapInput): Mat
   const cap = Math.max(0, Math.min(MAX_TENANT_HEADER_SLOTS, Math.floor(input.maxSlots ?? MAX_TENANT_HEADER_SLOTS)))
   if (cap === 0) return []
 
-  const scanned = input.repoDir ? extractStaticTenantHeaders(input.repoDir) : null
-  const staticNames = new Set<string>()
-  for (const h of [...(input.staticHeaders ?? []), ...(scanned?.headers ?? [])]) {
-    const norm = h.trim().toLowerCase()
-    if (TENANT_CONTEXT_HEADER_RE.test(norm)) staticNames.add(norm)
-  }
-  const hintsByHeader = new Map<string, Set<string>>()
-  for (const hint of [...(input.staticHints ?? []), ...(scanned?.hints ?? [])]) {
-    const norm = hint.headerName.trim().toLowerCase()
-    const set = hintsByHeader.get(norm) ?? new Set<string>()
-    for (const r of hint.routeHints) set.add(r)
-    hintsByHeader.set(norm, set)
-  }
+  const statics = resolveStaticTenantHeaderSurface(input)
+  const staticNames = new Set(statics.headers)
+  const hintsByHeader = new Map(statics.hints.map(h => [h.headerName, new Set(h.routeHints)] as const))
 
   const allLedgerHeaders = input.ledger ? input.ledger.listTenantHeaders(undefined, { staticHeaderNames: [...staticNames] }) : []
   const candidateHeaderNames = [...new Set([...allLedgerHeaders.map(h => h.headerName), ...staticNames])].sort()

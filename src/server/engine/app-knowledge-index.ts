@@ -17,12 +17,23 @@ import type {
   DataAccessObligation,
   GraphqlSdlOperation,
 } from '../discovery/audit/data-access-obligations.ts'
-import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
+import {
+  bindServerActionsToPolicyLeads,
+  type MissingRoleGuardLead,
+} from '../discovery/audit/policy-model-extractor.ts'
 import type { CodeGraphStats, RouteHandlerBinding } from '../discovery/graph/code-graph-port.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
+import { resolveGraphqlSurface, type GraphqlOperationAtMount } from './matrix-sweep-graphql-ops.ts'
+import { isTrpcPath } from './matrix-sweep-protocol-slots.ts'
+import {
+  resolveStaticTenantHeaderSurface,
+  type StaticTenantHeaderHint,
+} from './matrix-sweep-tenant-headers.ts'
+import { getDiscoveredServerActions, mergeServerActions } from './next-action-hydrate.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
 import type { GridRoute } from './proxy-grid.ts'
 import { routeModuleOf } from './swarm-blackboard.ts'
+import { buildHostRolePremisesFromPolicy } from '../verify/inline/live-tenancy-verifier.ts'
 
 export type AppKnowledgeKind =
   | 'live_route'
@@ -33,6 +44,7 @@ export type AppKnowledgeKind =
   | 'sdl_operation'
   | 'server_action'
   | 'route_handler'
+  | 'tenant_header'
 
 export interface AppKnowledgeEntry {
   readonly id: string
@@ -61,6 +73,8 @@ export interface AppKnowledgeIndexInput {
   } | null
   /** Architecture-map character budget (one page). */
   readonly maxMapChars?: number
+  /** Turn-1 Action/World Briefing character budget. */
+  readonly maxBriefingChars?: number
 }
 
 export interface AppKnowledgeIndexStats {
@@ -72,6 +86,11 @@ export interface AppKnowledgeIndex {
   readonly entries: readonly AppKnowledgeEntry[]
   readonly stats: AppKnowledgeIndexStats
   readonly architectureMap: string
+  /** Host-known protocol surfaces, resolved by the SAME primitives the `--no-llm` matrix sweep consumes. */
+  readonly surface: ProtocolSurface
+  /** Deterministic, run-wide byte-stable Turn-1 briefing (worker kickoff head; KV-prefix shared by every worker). */
+  readonly turnOneBriefing: string
+  readonly briefingStats: TurnOneBriefingStats
 }
 
 export interface AppKnowledgeQuery {
@@ -109,7 +128,7 @@ export function knowledgeTokens(...parts: readonly (string | undefined)[]): stri
 type Draft = Omit<AppKnowledgeEntry, 'tokens' | 'module'>
 const at = (file: string, line: number, symbol?: string) => ({ file, line, symbol })
 
-function collectDrafts(input: AppKnowledgeIndexInput): Draft[] {
+function collectDrafts(input: AppKnowledgeIndexInput, surface: ProtocolSurface): Draft[] {
   const drafts: Draft[] = []
   for (const r of input.routes) {
     const summary = `${r.method} ${r.pathTemplate}${r.isMutation ? ' (mutation)' : ''}`
@@ -162,12 +181,29 @@ function collectDrafts(input: AppKnowledgeIndexInput): Draft[] {
       summary,
     })
   }
-  for (const s of input.sdlOperations ?? []) {
+  // SDL + route/policy-lead suffix ops (one merged list, as the sweep sees it), each on its resolved transport mount.
+  const sdlByKey = new Map(
+    (input.sdlOperations ?? []).map(op => [`${op.type}:${op.field}`, op] as const),
+  )
+  for (const op of surface.graphqlOperations) {
+    const src = sdlByKey.get(`${op.type}:${op.field}`)
     drafts.push({
-      id: `sdl:${s.type}:${s.field}`,
+      id: `sdl:${op.type}:${op.field}`,
       kind: 'sdl_operation',
-      ...at(s.file, s.line, s.field),
-      summary: `GraphQL ${s.type}.${s.field}`,
+      method: 'POST',
+      pathTemplate: op.mount,
+      ...at(src?.file ?? op.mount, src?.line ?? 0, op.field),
+      summary: `GraphQL ${op.type}.${op.field} @ ${op.mount}`,
+    })
+  }
+  for (const h of surface.tenantHeaders) {
+    const hints = h.routeHints.length > 0 ? `; route hints ${h.routeHints.join(', ')}` : ''
+    drafts.push({
+      id: `tenant_header:${h.headerName}`,
+      kind: 'tenant_header',
+      ...(h.files[0] ? at(h.files[0], 0) : {}),
+      symbol: h.headerName,
+      summary: `tenant-context header ${h.headerName} read in ${h.files.length} file(s)${hints}`,
     })
   }
   for (const a of input.serverActions ?? []) {
@@ -195,9 +231,18 @@ function collectDrafts(input: AppKnowledgeIndexInput): Draft[] {
   return drafts
 }
 
-/** Build the frozen read-only index (pure; no I/O; inputs are pre-bounded by their own scan budgets). */
+/** Build the frozen read-only index (inputs pre-bounded by their own scan budgets; the only I/O is the bounded
+ * static tenant-header scan shared with the `--no-llm` planner). */
 export function buildAppKnowledgeIndex(input: AppKnowledgeIndexInput): AppKnowledgeIndex {
-  const drafts = collectDrafts(input)
+  // The engine's AuthXRay report carries the repo root the `--no-llm` tenant-header planner scans (seam parity).
+  const surface = buildProtocolSurface({
+    routes: input.routes,
+    ...(input.policyLeads ? { policyLeads: input.policyLeads } : {}),
+    ...(input.sdlOperations ? { sdlOperations: input.sdlOperations } : {}),
+    ...(input.serverActions ? { serverActions: input.serverActions } : {}),
+    repoDir: input.authXRay?.repoDir ?? null,
+  })
+  const drafts = collectDrafts(input, surface)
   const seen = new Set<string>()
   const entries: AppKnowledgeEntry[] = []
   for (const d of drafts) {
@@ -217,7 +262,15 @@ export function buildAppKnowledgeIndex(input: AppKnowledgeIndexInput): AppKnowle
     origins: Object.freeze(origins),
   })
   const architectureMap = renderArchitectureMap(entries, stats, input)
-  return Object.freeze({ entries: Object.freeze(entries), stats, architectureMap })
+  const briefing = renderTurnOneBriefing(surface, input.maxBriefingChars)
+  return Object.freeze({
+    entries: Object.freeze(entries),
+    stats,
+    architectureMap,
+    surface,
+    turnOneBriefing: briefing.text,
+    briefingStats: briefing.stats,
+  })
 }
 
 function renderArchitectureMap(
@@ -319,4 +372,279 @@ export function renderKnowledgeMatches(matches: readonly AppKnowledgeMatch[]): s
     ...(e.file ? { file: e.file, line: e.line } : {}),
   }))
   return JSON.stringify({ ok: true, matches: rows })
+}
+
+// ---- Shared protocol surface + Turn-1 Action/World Briefing ----------------------------------------------------------
+
+export interface BriefingServerAction {
+  readonly actionId: string
+  readonly origin: string
+  readonly exportName?: string
+  readonly page?: string
+  /** A white-box role-guard lead binds to this action (`bindServerActionsToPolicyLeads`). */
+  readonly policyBound: boolean
+}
+
+export interface BriefingTrpcProcedure {
+  readonly procedure: string
+  readonly kind: 'mutation' | 'query'
+  readonly origin: string
+  readonly method: string
+  readonly path: string
+}
+
+export interface BriefingRolePremise {
+  readonly leadId: string
+  readonly operationKey: string
+  readonly requiredRoles: readonly string[]
+  readonly reason: MissingRoleGuardLead['reason']
+  readonly confidence: MissingRoleGuardLead['confidence']
+  /** True when `buildHostRolePremisesFromPolicy` (the kernel's premise builder) accepts the lead's premise. */
+  readonly hostVerified: boolean
+  readonly file: string
+  readonly line: number
+}
+
+export interface ProtocolSurface {
+  readonly serverActions: readonly BriefingServerAction[]
+  readonly trpcProcedures: readonly BriefingTrpcProcedure[]
+  readonly graphqlMounts: readonly string[]
+  readonly graphqlOperations: readonly GraphqlOperationAtMount[]
+  readonly tenantHeaders: readonly StaticTenantHeaderHint[]
+  readonly rolePremises: readonly BriefingRolePremise[]
+}
+
+export interface ProtocolSurfaceInput {
+  readonly routes: readonly GridRoute[]
+  readonly policyLeads?: readonly MissingRoleGuardLead[]
+  readonly sdlOperations?: readonly GraphqlSdlOperation[]
+  readonly serverActions?: readonly RuntimeServerAction[]
+  readonly repoDir?: string | null
+}
+
+export type BriefingSection =
+  | 'server_actions'
+  | 'trpc_procedures'
+  | 'graphql_operations'
+  | 'tenant_headers'
+  | 'role_premises'
+
+export interface TurnOneBriefingStats {
+  readonly chars: number
+  /** Rows rendered per section. */
+  readonly listed: Readonly<Record<BriefingSection, number>>
+  /** Rows dropped per section (row ceiling or character budget); the full list stays in `repo_search`. */
+  readonly truncated: Readonly<Record<BriefingSection, number>>
+  readonly charBudgetHit: boolean
+}
+
+export const DEFAULT_TURN_ONE_BRIEFING_CHARS = 3_600 // kovo-cap: render:turn-one-briefing-page
+const BRIEFING_ROWS_PER_SECTION = 10 // kovo-cap: render:turn-one-briefing-section
+const BRIEFING_HINTS_PER_ROW = 3 // kovo-cap: render:turn-one-briefing-row
+const TRPC_PROCEDURE_RE = /\/trpc\/([^?#]+)/
+const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+
+function surfaceTrpcProcedures(routes: readonly GridRoute[]): BriefingTrpcProcedure[] {
+  const out = new Map<string, BriefingTrpcProcedure>()
+  for (const r of routes) {
+    if (r.isAuthInfra || !isTrpcPath(r.pathTemplate)) continue
+    const raw = TRPC_PROCEDURE_RE.exec(r.pathTemplate)?.[1]
+    const method = r.method.toUpperCase()
+    const kind = r.isMutation || MUTATING_METHODS.has(method) ? 'mutation' : 'query'
+    for (const procedure of (raw ?? '').split(',').map(p => p.trim())) {
+      const key = `${r.origin}|${kind}|${procedure}`
+      if (!procedure || out.has(key)) continue
+      out.set(key, { procedure, kind, origin: r.origin, method, path: r.pathTemplate })
+    }
+  }
+  return [...out.values()].sort(
+    (a, b) => cmp(a.kind, b.kind) || cmp(a.procedure, b.procedure) || cmp(a.origin, b.origin),
+  )
+}
+
+function surfaceRolePremises(leads: readonly MissingRoleGuardLead[]): BriefingRolePremise[] {
+  const out = leads.map(lead => {
+    const host = buildHostRolePremisesFromPolicy([lead.rolePremise])[0]
+    return {
+      leadId: lead.id,
+      operationKey: host?.operationKey ?? lead.routeHint ?? lead.operationHint,
+      requiredRoles: [...lead.requiredRoles],
+      reason: lead.reason,
+      confidence: lead.confidence,
+      hostVerified: host !== undefined,
+      file: lead.file,
+      line: lead.line,
+    }
+  })
+  const rank = (p: BriefingRolePremise): number =>
+    (p.hostVerified ? 0 : 4) +
+    (p.confidence === 'high' ? 0 : 2) +
+    (p.reason === 'privileged_sibling_divergence' ? 0 : 1)
+  return out.sort(
+    (a, b) => rank(a) - rank(b) || cmp(a.operationKey, b.operationKey) || cmp(a.leadId, b.leadId),
+  )
+}
+
+/**
+ * Resolve the host-known protocol surfaces through the SAME primitives the `--no-llm` matrix sweep uses
+ * (`mergeServerActions` + `bindServerActionsToPolicyLeads`, `withSuffixGraphqlOperations` via `resolveGraphqlSurface`,
+ * `resolveStaticTenantHeaderSurface`, `buildHostRolePremisesFromPolicy`), so the agentic briefing can never silently
+ * drop a capability the deterministic floor sees. Output order is stable (no input-order or locale dependence).
+ */
+export function buildProtocolSurface(input: ProtocolSurfaceInput): ProtocolSurface {
+  const actions = mergeServerActions(input.serverActions, getDiscoveredServerActions(input.routes))
+  const leads = input.policyLeads ? bindServerActionsToPolicyLeads(input.policyLeads, actions) : []
+  const boundIds = new Set(
+    leads.map(l => l.nextActionId?.trim().toLowerCase()).filter((id): id is string => !!id),
+  )
+  const serverActions = actions
+    .map(a => {
+      const page = a.pageRoute ?? a.pagePath
+      return {
+        actionId: a.actionId,
+        origin: a.origin,
+        ...(a.exportName ? { exportName: a.exportName } : {}),
+        ...(page ? { page } : {}),
+        policyBound: boundIds.has(a.actionId.trim().toLowerCase()),
+      }
+    })
+    .sort(
+      (a, b) =>
+        Number(b.policyBound) - Number(a.policyBound) ||
+        cmp(a.page ?? '', b.page ?? '') ||
+        cmp(a.actionId, b.actionId),
+    )
+  const graphql = resolveGraphqlSurface({
+    routes: input.routes,
+    ...(input.sdlOperations ? { sdlOperations: input.sdlOperations } : {}),
+    ...(input.policyLeads ? { policyLeads: input.policyLeads } : {}),
+  })
+  const tenant = resolveStaticTenantHeaderSurface({ repoDir: input.repoDir ?? null })
+  return Object.freeze({
+    serverActions: Object.freeze(serverActions),
+    trpcProcedures: Object.freeze(surfaceTrpcProcedures(input.routes)),
+    graphqlMounts: Object.freeze([...graphql.mounts]),
+    graphqlOperations: Object.freeze([...graphql.operations]),
+    tenantHeaders: Object.freeze([...tenant.hints]),
+    rolePremises: Object.freeze(surfaceRolePremises(leads)),
+  })
+}
+
+/** Round-robin GraphQL ops across mounts (mutations first per mount) so a non-default mount is never crowded out. */
+function interleaveByMount(ops: readonly GraphqlOperationAtMount[]): GraphqlOperationAtMount[] {
+  const byMount = new Map<string, GraphqlOperationAtMount[]>()
+  for (const op of ops) byMount.set(op.mount, [...(byMount.get(op.mount) ?? []), op])
+  const queues = [...byMount.keys()].sort().map(m => byMount.get(m)!)
+  const out: GraphqlOperationAtMount[] = []
+  for (let i = 0; out.length < ops.length; i += 1) for (const q of queues) if (q[i]) out.push(q[i]!)
+  return out
+}
+
+const hintList = (items: readonly string[]): string =>
+  items.slice(0, BRIEFING_HINTS_PER_ROW).join(', ') +
+  (items.length > BRIEFING_HINTS_PER_ROW ? ` +${items.length - BRIEFING_HINTS_PER_ROW}` : '')
+
+function briefingSections(
+  surface: ProtocolSurface,
+): ReadonlyArray<{ section: BriefingSection; title: string; rows: string[] }> {
+  const mounts = surface.graphqlMounts.join(', ')
+  return [
+    {
+      section: 'role_premises',
+      title: 'Role premises (white-box sibling RBAC guard diffs; host-verified bind the kernel)',
+      rows: surface.rolePremises.map(
+        p =>
+          `${p.hostVerified ? 'host-verified' : 'lead'} ${p.operationKey} requires ${p.requiredRoles.join('|')} ` +
+          `(${p.reason}, ${p.confidence}) @ ${p.file}:${p.line}`,
+      ),
+    },
+    {
+      section: 'server_actions',
+      title: 'Next.js Server Actions (POST <page> with header Next-Action: <id>)',
+      rows: surface.serverActions.map(
+        a =>
+          `${a.page ?? '/'} next-action=${a.actionId}${a.exportName ? ` export=${a.exportName}` : ''}` +
+          `${a.policyBound ? ' [role-guard lead]' : ''} @ ${a.origin}`,
+      ),
+    },
+    {
+      section: 'trpc_procedures',
+      title: 'tRPC procedures',
+      rows: surface.trpcProcedures.map(
+        t => `${t.kind} ${t.procedure} -> ${t.method} ${t.origin}${t.path}`,
+      ),
+    },
+    {
+      section: 'graphql_operations',
+      title: `GraphQL operations (mounts: ${mounts || 'none'})`,
+      rows: interleaveByMount(surface.graphqlOperations).map(
+        op => `${op.mount} ${op.type === 'Mutation' ? 'mutation' : 'query'} ${op.field}`,
+      ),
+    },
+    {
+      section: 'tenant_headers',
+      title: 'Tenant-context headers (swap per persona for cross-tenant checks)',
+      rows: surface.tenantHeaders.map(
+        h =>
+          `${h.headerName} read in ${hintList(h.files) || '(declared)'}` +
+          (h.routeHints.length > 0 ? `; route hints ${hintList(h.routeHints)}` : ''),
+      ),
+    },
+  ]
+}
+
+const zeroCounts = (): Record<BriefingSection, number> => ({
+  server_actions: 0,
+  trpc_procedures: 0,
+  graphql_operations: 0,
+  tenant_headers: 0,
+  role_premises: 0,
+})
+
+/**
+ * Deterministic Turn-1 briefing: a pure function of the frozen surface (stable sort, no clocks / counters / per-turn
+ * state), so the same run renders byte-identical text for every worker and every turn (provider prefix-cache hits).
+ * Bounded by a per-section row ceiling and one character budget; every dropped row is counted in `truncated`.
+ */
+export function renderTurnOneBriefing(
+  surface: ProtocolSurface,
+  maxChars?: number,
+): { readonly text: string; readonly stats: TurnOneBriefingStats } {
+  const budget = Math.max(400, maxChars ?? DEFAULT_TURN_ONE_BRIEFING_CHARS)
+  const listed = zeroCounts()
+  const truncated = zeroCounts()
+  const sections = briefingSections(surface).filter(s => s.rows.length > 0)
+  if (sections.length === 0) {
+    return { text: '', stats: { chars: 0, listed, truncated, charBudgetHit: false } }
+  }
+  const footer =
+    'Full lists: repo_search kinds [role_premise, server_action, live_route, sdl_operation, tenant_header].'
+  let text = '# Turn-1 Action/World Briefing (host-known surfaces; hypotheses until verified live)'
+  let charBudgetHit = false
+  const fits = (line: string): boolean => text.length + line.length + footer.length + 2 <= budget
+  for (const { section, title, rows } of sections) {
+    const header = `## ${title} (${rows.length})`
+    if (charBudgetHit || !fits(header)) {
+      charBudgetHit = true
+      truncated[section] += rows.length
+      continue
+    }
+    text += `\n${header}`
+    const shown = rows.slice(0, BRIEFING_ROWS_PER_SECTION)
+    for (const row of shown) {
+      const line = `- ${row}`
+      if (charBudgetHit || !fits(line)) {
+        charBudgetHit = true
+        continue
+      }
+      text += `\n${line}`
+      listed[section] += 1
+    }
+    truncated[section] += rows.length - listed[section]
+    if (truncated[section] > 0 && fits(`- …+${truncated[section]} more`))
+      text += `\n- …+${truncated[section]} more`
+  }
+  text += `\n${footer}`
+  return { text, stats: { chars: text.length, listed, truncated, charBudgetHit } }
 }
