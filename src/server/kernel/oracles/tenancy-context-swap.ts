@@ -1,0 +1,122 @@
+/**
+ * C21 tenancy-canary leaves (pure, sync, zero I/O, fail-closed): canary subtree binding, Next-Flight response leaf decode,
+ * and the tenant-context (header / arg) swapped collection baseline gate for `victim_baseline_id` reads.
+ */
+import { extractNextActionFlightData } from '../../core/http/next-flight.ts'
+import { AUTH_HDR_KEYS } from '../fact-graph/builder.ts'
+import { isHttp2xx } from '../fact-graph/predicates.ts'
+import type { EvidenceFactGraph, FactExchange } from '../fact-graph/types.ts'
+import { ID_KEY_RE, TENANT_MARKER_RE, dataPayloadContainsCanary, hasOwnId, rawResponseContainsCanary } from './tenancy-secondary-fk.ts'
+import { PUBLIC_TENANTS, isAnonExchange, isDeniedOrNotFoundFact, normStr, oracleFactId, type OracleExchangeLike } from './tenancy-visibility.ts'
+
+/** Response data leaf: parsed JSON, else the clean first Flight data row of a `text/x-component` body (error/redirect frames: none). */
+export const responseLeaf = (f: FactExchange): unknown =>
+  f.responseJson !== undefined ? f.responseJson : extractNextActionFlightData(f.responseHeaders, f.responseBody, f.origin)
+
+export function subtreeContainsCanary(node: unknown, canary: string, depth = 0): boolean {
+  if (depth > 8 || node === null || node === undefined) return false
+  if (typeof node === 'string') return node.includes(canary)
+  if (typeof node === 'number') return String(node).includes(canary)
+  if (typeof node !== 'object') return false
+  return Object.values(node as Record<string, unknown>).some(v => subtreeContainsCanary(v, canary, depth + 1))
+}
+export function innermostCanaryObjectId(node: unknown, canary: string, d = 0): string | null {
+  if (d > 8 || !node || typeof node !== 'object' || !subtreeContainsCanary(node, canary, d)) return null
+  if (Array.isArray(node)) { for (const x of node) { const h = innermostCanaryObjectId(x, canary, d + 1); if (h) return h } return null }
+  const rec = node as Record<string, unknown>
+  for (const v of Object.values(rec)) {
+    if (v && typeof v === 'object' && subtreeContainsCanary(v, canary, d + 1)) { const h = innermostCanaryObjectId(v, canary, d + 1); if (h) return h }
+  }
+  for (const [k, v] of Object.entries(rec)) {
+    if (ID_KEY_RE.test(k.toLowerCase().replace(/[_-]/g, '')) && (typeof v === 'string' || typeof v === 'number')) {
+      const s = String(v).trim(); if (s.length > 0 && s.length <= 128 && !PUBLIC_TENANTS.has(s.toLowerCase())) return s
+    }
+  }
+  return null
+}
+export function objectBoundCanary(node: unknown, id: string, canary: string, d = 0): boolean {
+  if (d > 8 || !node || typeof node !== 'object') return false
+  if (Array.isArray(node)) return node.some(x => objectBoundCanary(x, id, canary, d + 1))
+  const rec = node as Record<string, unknown>
+  if (hasOwnId(rec, id)) return subtreeContainsCanary(rec, canary, d)
+  return Object.values(rec).some(v => v && typeof v === 'object' && objectBoundCanary(v, id, canary, d + 1))
+}
+
+/** `x-tenant-id` / `x-org-id` / `workspace` style header names carrying a tenant context. */
+const isTenantHeader = (k: string): boolean => TENANT_MARKER_RE.test(k.replace(/^x-/, '').replace(/-/g, '_'))
+/** Credential (same persona already bound) and body-length headers never count as a request difference. */
+const isIgnoredHeader = (k: string): boolean => AUTH_HDR_KEYS.has(k) || k === 'content-length'
+const lcHeaders = (h: Readonly<Record<string, string>>): Map<string, string> =>
+  new Map(Object.entries(h).map(([k, v]) => [k.trim().toLowerCase(), String(v).trim()]))
+
+/** Tenant-context header swaps `fromT -> toT` between two requests; `-1` when any other non-credential header differs. */
+export function tenantHeaderSwaps(a: FactExchange, b: FactExchange, fromT: string, toT: string): number {
+  const ah = lcHeaders(a.requestHeaders), bh = lcHeaders(b.requestHeaders)
+  let n = 0
+  for (const k of new Set([...ah.keys(), ...bh.keys()])) {
+    const av = ah.get(k), bv = bh.get(k)
+    if (isIgnoredHeader(k) || av === bv) continue
+    if (!isTenantHeader(k) || normStr(av) !== fromT || normStr(bv) !== toT) return -1
+    n += 1
+  }
+  return n
+}
+
+/** Tenant arg-leaf swap between two arg maps (`-1` misaligned, `0` identical, `1` only tenant-keyed leaves swapped). */
+export type TenantArgSwap = (
+  probeArgs: Readonly<Record<string, unknown>>, baseArgs: Readonly<Record<string, unknown>>, victimT: string, attackerT: string,
+) => number
+
+export interface TenantContextSwapInput {
+  readonly graph: EvidenceFactGraph
+  readonly baseline: OracleExchangeLike | undefined; readonly probe: OracleExchangeLike; readonly pf: FactExchange
+  readonly pool: readonly OracleExchangeLike[]; readonly anon: readonly OracleExchangeLike[]
+  readonly victimT: string; readonly attackerT: string; readonly victimId: string; readonly argSwap: TenantArgSwap
+}
+
+/** `x` requests exactly `ref`'s tenant context modulo credentials (header and arg leaves identical). */
+const sameContext = (w: TenantContextSwapInput, ref: FactExchange, x: FactExchange): boolean =>
+  tenantHeaderSwaps(ref, x, w.victimT, w.victimT) === 0 && w.argSwap(x.args, ref.args, w.victimT, w.victimT) === 0
+
+/**
+ * C21 tenant-context swapped collection disclosure (`victim_baseline_id`). `null` = not engaged (no same-operation
+ * attacker baseline), `'ok'` = invariants 1, 2 and 4 hold (invariant 3, non-reflected victim attribution, stays with the
+ * caller's `verifyBaselineAttribution`), else the fail-closed reject code:
+ *  1. baseline + probe: same operation / route / origin / attacker persona, differing ONLY in tenant-context header(s)
+ *     or tenant arg leaves (attacker tenant in the baseline, victim tenant in the probe);
+ *  2. the baseline succeeds (2xx ok) and omits `victimId`, and no attacker own-context read of the operation lists it;
+ *  4. an anonymous replay of the probe's exact tenant context is denied and leak-free (none may leak).
+ */
+export function tenantContextSwap(w: TenantContextSwapInput): string | null {
+  const { graph, baseline: b, probe, pf, victimT, attackerT, victimId } = w
+  const bf = b && graph.exchangesById.get(oracleFactId(b))
+  if (!b || !bf || bf.operationKey !== pf.operationKey) return null
+  if (isAnonExchange(b) || normStr(b.actorTenant) !== attackerT || normStr(b.actorPersona) !== normStr(probe.actorPersona)) {
+    return 'tenant_context_actor_mismatch'
+  }
+  if (bf.opId !== pf.opId || bf.origin !== pf.origin || bf.method !== pf.method || bf.pathTemplate !== pf.pathTemplate
+    || !bf.isReadOperation || (pf.transport === 'rest' && bf.pathAndQuery !== pf.pathAndQuery) || !(bf.seq < pf.seq)) {
+    return 'tenant_context_operation_mismatch'
+  }
+  const h = tenantHeaderSwaps(bf, pf, attackerT, victimT), a = w.argSwap(pf.args, bf.args, victimT, attackerT)
+  if (h < 0 || a < 0) return 'tenant_context_request_mismatch'
+  if (h + a === 0) return 'tenant_context_not_swapped'
+  if (!isHttp2xx(bf.status) || bf.semanticOutcome !== 'ok' || bf.hasTypedDenialError) return 'tenant_context_baseline_not_ok'
+  const lists = (x: OracleExchangeLike, f: FactExchange) => dataPayloadContainsCanary(x, f, victimId) || rawResponseContainsCanary(x, victimId)
+  if (lists(b, bf)) return 'baseline_object_in_attacker_collection'
+  for (const x of w.pool) {
+    const xf = graph.exchangesById.get(oracleFactId(x))
+    if (!xf || xf.exchangeId === pf.exchangeId || isAnonExchange(x) || normStr(x.actorTenant) !== attackerT) continue
+    if (xf.operationKey === pf.operationKey && isHttp2xx(xf.status) && lists(x, xf) && !sameContext(w, pf, xf)) {
+      return 'baseline_object_in_attacker_collection'
+    }
+  }
+  let denied = false
+  for (const x of w.anon) {
+    const xf = graph.exchangesById.get(oracleFactId(x))
+    if (!xf || !isAnonExchange(x) || xf.operationKey !== pf.operationKey || !sameContext(w, pf, xf)) continue
+    if (isHttp2xx(xf.status) && lists(x, xf)) return 'public_route_or_anon_canary_leak'
+    if (isDeniedOrNotFoundFact(xf)) denied = true
+  }
+  return denied ? 'ok' : 'tenant_context_anon_not_denied'
+}

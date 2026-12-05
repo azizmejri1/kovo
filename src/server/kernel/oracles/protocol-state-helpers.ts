@@ -37,6 +37,7 @@ export type ProtocolStateOracleId =
   | 'csrf_bypass'
   | 'serial_twin_race'
   | 'authority_twin_mass_assign'
+  | 'step_up_bypass'
   | 'protocol_state'
 
 export interface ProtocolStateVerdict {

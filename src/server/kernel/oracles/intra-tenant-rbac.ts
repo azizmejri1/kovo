@@ -4,15 +4,14 @@
  */
 import type { ProtocolTransport } from '../../protocol/operation-ir.ts'
 import {
-  hasPublicAccessVeto, hasReflectionInRequest, hasSubstantiveJson, isAuthDenied, isHttp2xx, isHttpAuthDenied,
+  hasPublicAccessVeto, hasReflectionInRequest, isAuthDenied, isHttp2xx, isHttpAuthDenied,
   isNotFoundOutcome, isSubstantiveSuccess,
 } from '../fact-graph/predicates.ts'
 import type { EvidenceFactGraph, FactExchange } from '../fact-graph/types.ts'
-import { isVolatileStateKey } from './effect-typing.ts'
 import {
   ROLE_FIELD_RE, assessCapabilityDominance, buildCapabilityLattice, collectSubjectIds, containsToken, credKey, credPair, evaluateSuperiorTargetMutation,
   extractBoundRole, extractTargetHint, findFieldValue, intraTenantRoleRank, isBenignFieldOnlyPatch, isGraphqlNullDelete,
-  isNonSelfLatticeSubject, pathHasSegment, probeRequestedRole, samePathAndQuery, serializedState,
+  isNonSelfLatticeSubject, pathHasSegment, probeRequestedRole, readBflaStatesMatch, sameResourceRouter, samePathAndQuery, serializedState,
 } from './intra-tenant-rbac-helpers.ts'
 import {
   buildOracleFactGraph, canonicalBodyText, isAnonExchange, isDeniedOrNotFoundFact, isNamedTenant,
@@ -23,12 +22,13 @@ export type RoleDefiningEffectKind =
   | 'role_change' | 'owner_invite_or_remove' | 'billing_change'
   | 'org_delete' | 'sso_config_change' | 'api_key_rotation'
 const LATTICE = Object.freeze({
-  role_change: 1, permission_change: 1, api_key_mint: 1, mfa_or_reauth_factor: 1, member_privilege: 1, user_delete: 1, sso_config: 1 })
+  role_change: 1, permission_change: 1, api_key_mint: 1, mfa_or_reauth_factor: 1, member_privilege: 1, user_delete: 1, sso_config: 1,
+  tenant_resource_admin: 1 })
 type LatticeEffect = keyof typeof LATTICE
 type PremiseBase = { readonly hostVerified: boolean; readonly operationKey: string; readonly opId?: string; readonly requiredRole: string }
 export type IntraTenantRolePremise = PremiseBase & (
   | { readonly kind: 'whitebox_guard'; readonly file: string; readonly line: number; readonly symbol: string; readonly guardPattern: string
-      readonly scope: 'target' | 'sibling'; readonly routeTemplate?: string
+      readonly scope: 'target' | 'sibling' | 'route'; readonly routeTemplate?: string
       readonly effectKind?: RoleDefiningEffectKind | LatticeEffect; readonly targetSubject?: string; readonly actorSubject?: string }
   | { readonly kind: 'schema_role_annotation'; readonly schemaRef: string; readonly operationRef: string; readonly annotation: string }
   | { readonly kind: 'role_defining_mutation'; readonly effectKind: RoleDefiningEffectKind; readonly changedField: string })
@@ -73,99 +73,6 @@ const HOST_MARKER_RE = /^(?:kovo_rb_|kovo_tc_)[A-Za-z0-9_-]{16,128}$/
 const NO_ROLE_RE = /^(?:|unknown|none|null|undefined)$/
 /** C10: sibling-unlocking effects. */
 const UNLOCK_EFFECTS: ReadonlySet<string> = new Set(['role_change', 'owner_invite_or_remove', 'billing_change'])
-const CALLER_SELF_KEY_RE = /^(?:viewer|me|current_?user|session)$/i
-const CALLER_SELF_LEAVES: ReadonlySet<string> = new Set((
-  'id uid uuid user_id account_id actor_id handle username name display_name email role roles tenant tenant_id ' +
-  'org org_id organization organization_id workspace workspace_id sid expires_at issued_at created_at updated_at ' +
-  'locale timezone avatar avatar_url permissions scopes is_admin plan'
-).split(' '))
-const ISO_DATETIME_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$/
-const UUID_VAL_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-const ETAG_VAL_RE = /^(?:W\/)?"[^"\r\n]{1,128}"$/
-const OPAQUE_VOLATILE_VAL_RE = /^[A-Za-z0-9._:/"-]{1,128}$/
-const REDACTED_WORDS: ReadonlySet<string> = new Set((
-  'redacted masked hidden censored omitted stripped scrubbed filtered restricted forbidden unauthorized denied ' +
-  'none null nil n/a na unknown unavailable private confidential secret'
-).split(' '))
-const REDACTED_SHAPE_RE = /^(?:\*+|x+|<[^>]*>|\[[^\]]*\])$/i
-const EXPLICIT_VOLATILE_TOKEN_KEY_RE =
-  /^(?:request_?id|trace_?id|correlation_?id|span_?id|nonce|csrf(?:_?token)?|xsrf(?:_?token)?|etag|jti|sid|version|rev|revision|timestamp|ts)$/i
-const NUMERIC_VOLATILE_KEY_RE = /(?:_?at|time|timestamp|ts|epoch|ms|latency|duration|elapsed|ttl|expires_?in|version|rev|revision|seq|nonce|count)$/i
-const STRIPPED_WRAPPER = Symbol('stripped_wrapper')
-const snakeKey = (k: string): string => k.trim().replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[\s-]+/g, '_').toLowerCase()
-const isRedactedScalar = (v: unknown): boolean => {
-  if (typeof v !== 'string') return false
-  const t = v.trim(); return REDACTED_WORDS.has(t.toLowerCase()) || REDACTED_SHAPE_RE.test(t) || /\*{2,}/.test(t)
-}
-function isSafeCallerSelfPair(pv: unknown, qv: unknown): boolean {
-  if (!pv || !qv || typeof pv !== 'object' || typeof qv !== 'object' || Array.isArray(pv) || Array.isArray(qv)) return false
-  const po = pv as Record<string, unknown>, qo = qv as Record<string, unknown>
-  const pk = Object.keys(po).sort(), qk = Object.keys(qo).sort()
-  if (pk.length === 0 || pk.length !== qk.length || pk.some((k, i) => k !== qk[i])) return false
-  return pk.every(k => {
-    if (!CALLER_SELF_LEAVES.has(snakeKey(k))) return false
-    const a = po[k], b = qo[k]
-    if (a == null || b == null || typeof a !== typeof b || isRedactedScalar(a) || isRedactedScalar(b)) return false
-    if (typeof a === 'string' || typeof a === 'number' || typeof a === 'boolean') return true
-    return Array.isArray(a) && Array.isArray(b) && [...a, ...b].every(x => typeof x === 'string' && !isRedactedScalar(x))
-  })
-}
-function isGenuineVolatilePair(key: string, pv: unknown, qv: unknown): boolean {
-  if (pv === null || pv === undefined || qv === null || qv === undefined || typeof pv !== typeof qv) return false
-  if (typeof pv === 'string' && typeof qv === 'string') {
-    const a = pv.trim(), b = qv.trim()
-    if (!a || !b || isRedactedScalar(a) || isRedactedScalar(b)) return false
-    if (ISO_DATETIME_RE.test(a) && ISO_DATETIME_RE.test(b)) return true
-    if (UUID_VAL_RE.test(a) && UUID_VAL_RE.test(b)) return true
-    if (ETAG_VAL_RE.test(a) && ETAG_VAL_RE.test(b)) return true
-    return EXPLICIT_VOLATILE_TOKEN_KEY_RE.test(snakeKey(key)) && OPAQUE_VOLATILE_VAL_RE.test(a) && OPAQUE_VOLATILE_VAL_RE.test(b)
-  }
-  if (typeof pv === 'number' && typeof qv === 'number' && Number.isFinite(pv) && Number.isFinite(qv)) {
-    return NUMERIC_VOLATILE_KEY_RE.test(snakeKey(key))
-  }
-  return false
-}
-function diffReadBflaPair(priv: unknown, probe: unknown, depth = 0): { readonly ok: boolean; readonly kept: unknown } {
-  if (depth > 8) return { ok: false, kept: null }
-  if (priv === probe) return { ok: true, kept: priv }
-  if (priv === null || probe === null || typeof priv !== typeof probe || typeof priv !== 'object') return { ok: false, kept: null }
-  if (Array.isArray(priv) || Array.isArray(probe)) {
-    if (!Array.isArray(priv) || !Array.isArray(probe) || priv.length !== probe.length) return { ok: false, kept: null }
-    const out: unknown[] = []
-    for (let i = 0; i < priv.length; i += 1) {
-      const r = diffReadBflaPair(priv[i], probe[i], depth + 1)
-      if (!r.ok) return { ok: false, kept: null }
-      if (r.kept !== STRIPPED_WRAPPER) out.push(r.kept)
-    }
-    return { ok: true, kept: out }
-  }
-  const pObj = priv as Record<string, unknown>, qObj = probe as Record<string, unknown>
-  const pKeys = Object.keys(pObj).sort(), qKeys = Object.keys(qObj).sort()
-  if (pKeys.length !== qKeys.length || pKeys.some((k, i) => k !== qKeys[i])) return { ok: false, kept: null }
-  if (pKeys.length === 0) return { ok: true, kept: {} }
-  const out: Record<string, unknown> = {}
-  let kept = 0
-  for (const k of pKeys) {
-    const pv = pObj[k], qv = qObj[k]
-    if (CALLER_SELF_KEY_RE.test(k) && isSafeCallerSelfPair(pv, qv)) continue
-    if (isVolatileStateKey(k) && isGenuineVolatilePair(k, pv, qv)) continue
-    const r = diffReadBflaPair(pv, qv, depth + 1)
-    if (!r.ok) return { ok: false, kept: null }
-    if (r.kept === STRIPPED_WRAPPER) continue
-    out[k] = r.kept; kept += 1
-  }
-  return kept === 0 ? { ok: true, kept: STRIPPED_WRAPPER } : { ok: true, kept: out }
-}
-function readBflaStatesMatch(privFact: FactExchange, probeFact: FactExchange): boolean {
-  if (privFact.responseJson !== undefined && probeFact.responseJson !== undefined) {
-    const res = diffReadBflaPair(privFact.responseJson, probeFact.responseJson)
-    return res.ok && res.kept !== STRIPPED_WRAPPER && hasSubstantiveJson(res.kept)
-  }
-  if (privFact.responseJson !== undefined || probeFact.responseJson !== undefined) return false
-  const a = typeof privFact.responseBody === 'string' ? privFact.responseBody.trim() : ''
-  const b = typeof probeFact.responseBody === 'string' ? probeFact.responseBody.trim() : ''
-  return a.length > 0 && a === b
-}
 const isOk = (f: FactExchange): boolean => f.semanticOutcome === 'ok' && !f.hasTypedDenialError
 const isOk2xx = (f: FactExchange): boolean => isHttp2xx(f.status) && isOk(f)
 const seqOrdered = (a: Ex, b: Ex): boolean =>
@@ -202,9 +109,11 @@ function validatePremise(
   const reqRole = normStr(premise.requiredRole)
   if (!reqRole || !below(reqRole)) return no('actor_role_not_below_required', `actor not below ${reqRole}`)
   if (premise.kind === 'whitebox_guard') {
-    // C20-M1: sibling = lattice write on a non-self subject
-    const sib = premise.scope === 'sibling' && Object.hasOwn(LATTICE, premise.effectKind!) && !pf.isReadOperation
-      && isNonSelfLatticeSubject(pf, premise.targetSubject, premise.actorSubject)
+    // C20-M1: sibling = lattice write on a non-self subject; C21: `route` (router guard) only for tenant_resource_admin.
+    const tra = premise.effectKind === 'tenant_resource_admin'
+    const sib = (premise.scope === 'sibling' || (tra && premise.scope === 'route')) && Object.hasOwn(LATTICE, premise.effectKind!)
+      && !pf.isReadOperation && isNonSelfLatticeSubject(pf, premise.targetSubject, premise.actorSubject)
+      && (!tra || (intraTenantRoleRank(reqRole) >= 3 && sameResourceRouter(premise.routeTemplate, pf, premise.targetSubject, premise.scope)))
     if (!premise.file.trim() || !Number.isInteger(premise.line) || premise.line <= 0 || !premise.symbol.trim()
       || (premise.scope !== 'target' && !sib) || !containsToken(premise.guardPattern, reqRole)
       || (!sib && premise.routeTemplate !== undefined && premise.routeTemplate !== pf.pathTemplate)
@@ -339,6 +248,17 @@ export function evaluateIntraTenantRbac(input: IntraTenantRbacInput): IntraTenan
   let readbackVerified = false
   if (!probeFact.isReadOperation) {
     const evRb = { ...evBase, anonControlId }
+    if (eff === 'tenant_resource_admin') {
+      // C21: shared tenant resource state = host-marker readback bound to the non-self subject, never the actor's own rows.
+      const { targetSubject: ts = '', actorSubject: as = '' } = input.premise as { targetSubject?: string; actorSubject?: string }
+      const unbound = (x: Ex | undefined) => {
+        const f = x && graph.exchangesById.get(oracleFactId(x))
+        return !f || !f.isReadOperation || !requestContainsLiteral(f, ts) || requestContainsLiteral(f, as)
+      }
+      if (!HOST_MARKER_RE.test(input.readbackMarker ?? '') || unbound(input.beforeReadExchange) || unbound(input.afterReadExchange)) {
+        return fail('tenant_resource_readback_unbound', 'marker readback must bind the shared resource subject', evRb)
+      }
+    }
     const peerFail = () => fail('peer_privileged_control_requires_delete_effect', 'peer control needs delete proof', evRb)
     const hasExplicitUnlock = input.capabilityUnlockBeforeExchange !== undefined || input.capabilityUnlockAfterExchange !== undefined
     const allowEnumOrUnlock = !input.readbackMarker?.trim() && (premiseKind === 'role_defining_mutation' || premiseKind === 'whitebox_guard')

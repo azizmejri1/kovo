@@ -48,6 +48,9 @@ export * from './oracles/field-scope-rls.ts'
 export * from './oracles/flow-canary.ts'
 export * from './oracles/identity-binding.ts'
 export * from './oracles/intra-tenant-rbac.ts'
+export {
+  evaluateStepUpFactorBypass, type ProtocolReadArm, type StepUpArm, type StepUpFactorBypassInput, type StepUpFactorState,
+} from './oracles/protocol-state.ts'
 export * from './oracles/sca-corroborated-cve.ts'
 export * from './oracles/signed-url-upload-policy.ts'
 export * from './oracles/tenancy-canary.ts'

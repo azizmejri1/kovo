@@ -79,6 +79,9 @@ const KERNEL_CODE_CLASS: Readonly<Record<string, C>> = Object.freeze({
   pre_binding_control_missing: F,
   missing_spoof_followup: F,
   missing_persona: F,
+  // C21 R3-05: an unbound shared-resource readback / absent victim-context anon replay is suppliable evidence.
+  tenant_resource_readback_unbound: F,
+  tenant_context_anon_not_denied: F,
   // C20 W0: scheduling artifacts (a concurrent worker tainted the anon window / the anon control was inconclusive) are
   // retryable once with a fresh canary; they never prove the target safe, so they must not poison the lead escrow.
   anon_window_tainted: F,
@@ -86,6 +89,7 @@ const KERNEL_CODE_CLASS: Readonly<Record<string, C>> = Object.freeze({
   graph_integrity: I,
   transcript_integrity_failed: I,
   missing_host_transcript: I,
+  missing_transcript: I,
   missing_exchange_sequence: I,
   unverified_exchange: I,
   duplicate_exchange: I,
