@@ -668,7 +668,9 @@ describe('R3-05 independent kernel review lane (verdict-flip, kernel review, mer
     git('commit', '--allow-empty', '-m', 'test(parity): close post-review\n\nCloses-post-review: k1-guard-r2\nReviewed-by: claude-opus-5-5 k1-bypass-fp')
     const closedSha = git('rev-parse', 'HEAD')
 
-    const [preDatedJson, text, listed, noReviewedByJson, placeholderJson, tpCaseJson, absentCaseJson, noClosesJson, pass] = await Promise.all([
+    const [
+      preDatedJson, text, listed, noReviewedByJson, placeholderJson, tpCaseJson, absentCaseJson, noClosesJson, pass,
+    ] = await Promise.all([
       cli(preDated, '--fail-on-pending', '--json'),
       cli(preDated, '--fail-on-pending'),
       cli(preDated, '--list-pending', '--json'),
