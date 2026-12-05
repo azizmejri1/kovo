@@ -4,6 +4,7 @@
  */
 import { lookup as dnsLookup } from 'node:dns/promises'
 import ipaddr from 'ipaddr.js'
+import { isLoopbackLiteral, stripBracketsAndZone } from '../../core/ports/floor-and-load.ts'
 import { isIpLiteralHost, normalizeHostname } from '../../public-suffix.ts'
 import { EgressDeniedError } from './gateway-types.ts'
 import type {
@@ -13,6 +14,8 @@ import type {
   PinnedAddress,
 } from './gateway-types.ts'
 import type { EgressPolicy } from './gateway.ts'
+
+export { stripBracketsAndZone }
 
 // ---------------------------------------------------------------------------
 // Constants & Address Classification (IPv4 + IPv6 via ipaddr.js)
@@ -25,12 +28,6 @@ const CLOUD_METADATA_IPS = new Set([
   '100.100.100.200', // Alibaba Cloud metadata
   'fd00:ec2::254', // AWS IPv6 IMDS
 ])
-
-export function stripBracketsAndZone(address: string): string {
-  const bare = address.trim().replace(/^\[|\]$/g, '')
-  const zoneIdx = bare.indexOf('%')
-  return zoneIdx >= 0 ? bare.slice(0, zoneIdx) : bare
-}
 
 /**
  * Fine-grained IPv4/IPv6 classification using `ipaddr.js`.
@@ -78,14 +75,6 @@ export function isPublicIpAddress(address: string): boolean {
 
 export function isMetadataOrLinkLocalAddress(address: string): boolean {
   return classifyDetailedAddress(address) === 'metadata_or_link_local'
-}
-
-export function isLoopbackLiteral(host: string): boolean {
-  const bare = stripBracketsAndZone(host)
-  if (!bare) return false
-  if (bare.toLowerCase() === 'localhost') return true
-  if (!ipaddr.isValid(bare)) return false
-  return ipaddr.process(bare).range() === 'loopback'
 }
 
 // ---------------------------------------------------------------------------
