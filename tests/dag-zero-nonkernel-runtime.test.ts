@@ -130,7 +130,9 @@ describe('verify-prove-handlers split', () => {
 describe('worker-backend split', () => {
   test('the facade stays <= 750 lines and re-exports the split helpers as the same binding', () => {
     assert.ok(lineCount('src/server/runtime/sandbox/worker-backend.ts') <= 750)
-    assert.equal(workerBackend.ensureRpcMountReadable, workerMounts.ensureRpcMountReadable)
+    // `ensureRpcMountReadable` (UID 10001 mode hardening) stays defined in the facade; the mounts module only builds args.
+    assert.equal(typeof workerBackend.ensureRpcMountReadable, 'function')
+    assert.equal('ensureRpcMountReadable' in workerMounts, false)
     assert.equal(workerBackend.currentPidNamespace, workerOwner.currentPidNamespace)
     assert.equal(workerBackend.readProcStartTicks, workerOwner.readProcStartTicks)
     assert.equal(workerBackend.isOwnerPidAlive, workerOwner.isOwnerPidAlive)
