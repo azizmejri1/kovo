@@ -383,7 +383,7 @@
     "src/server/engine/provider-circuit-breaker.ts": "runtime",
     "src/server/verify-claims.ts": "kernel",
     "src/server/verify-fix-predicate.ts": "kernel",
-    "src/server/verify-prove-handlers.ts": "kernel",
+    "src/server/verify-prove-handlers.ts": "verify",
     "src/server/worker-session-reader.ts": "runtime",
     "src/step-status.ts": "shared",
     "src/templates/**": "discovery",

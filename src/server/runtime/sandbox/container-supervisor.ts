@@ -13,7 +13,6 @@
  * `-records` (crash-recovery record files), `-signals` (signal/exit reaping hooks), and the class
  * chain `-registry` -> `-reaper` -> `ContainerSupervisor` (option resolution, label scans, recovery).
  */
-import { readFileSync, readlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import {
@@ -38,6 +37,7 @@ import type {
   PersistedLabContainerRef,
 } from './container-supervisor-contract.ts'
 import { ContainerSupervisorReaper, isMissingContainerError } from './container-supervisor-reaper.ts'
+import { currentPidNamespace, normalizeDockerLabel, readProcStartTicks } from './worker-backend-owner.ts'
 import {
   labRunRecordPath,
   readTrustedLabRunRecordText,
@@ -67,35 +67,6 @@ export { bindLabSignalHooks } from './container-supervisor-signals.ts'
 export type { LabSignalHookOptions, LabSignalHookTarget } from './container-supervisor-signals.ts'
 
 export const DEFAULT_LAB_FOREIGN_OWNER_TTL_MS = 30 * 60_000
-
-function readSupervisorPidNamespace(): string | null {
-  try {
-    const link = readlinkSync('/proc/self/ns/pid').trim()
-    return link || null
-  } catch {
-    return null
-  }
-}
-
-function readSupervisorStartTicks(pid: number | 'self' = 'self'): string | null {
-  try {
-    const raw = readFileSync(`/proc/${pid}/stat`, 'utf8')
-    const closeParen = raw.lastIndexOf(')')
-    if (closeParen < 0) return null
-    const rest = raw.slice(closeParen + 1).trim().split(/\s+/)
-    const ticks = rest[19]
-    return ticks && /^\d+$/.test(ticks) ? ticks : null
-  } catch {
-    return null
-  }
-}
-
-function normalizeLabelValue(raw: string | undefined): string | null {
-  if (!raw) return null
-  const trimmed = raw.trim()
-  if (!trimmed || trimmed === '<no value>') return null
-  return trimmed
-}
 
 const MAX_RECOVERED_RUNS = 32
 
@@ -168,11 +139,11 @@ export class ContainerSupervisor extends ContainerSupervisorReaper {
       env,
       stateDir: options.stateDir ?? labStateDir(env),
       ownerPid: options.ownerPid ?? process.pid,
-      ownerPidNs: options.ownerPidNs !== undefined ? options.ownerPidNs : readSupervisorPidNamespace(),
-      ownerStartTime: options.ownerStartTime !== undefined ? options.ownerStartTime : readSupervisorStartTicks('self'),
+      ownerPidNs: options.ownerPidNs !== undefined ? options.ownerPidNs : currentPidNamespace(),
+      ownerStartTime: options.ownerStartTime !== undefined ? options.ownerStartTime : readProcStartTicks('self'),
     })
     this.isPidAliveFn = options.isPidAlive ?? defaultIsPidAlive
-    this.readPidStartTimeFn = options.readPidStartTime ?? readSupervisorStartTicks
+    this.readPidStartTimeFn = options.readPidStartTime ?? readProcStartTicks
     this.foreignOwnerTtlMs = Math.max(0, options.foreignOwnerTtlMs ?? DEFAULT_LAB_FOREIGN_OWNER_TTL_MS)
   }
 
@@ -364,7 +335,7 @@ export class ContainerSupervisor extends ContainerSupervisorReaper {
     createdAtMs?: number | null
   }): boolean {
     if (input.pid <= 0) return false
-    const pidNs = normalizeLabelValue(input.pidNs ?? undefined)
+    const pidNs = normalizeDockerLabel(input.pidNs ?? undefined)
     if (pidNs !== null && (!this.ownerPidNs || pidNs !== this.ownerPidNs)) {
       if (input.createdAtMs === null || input.createdAtMs === undefined || !Number.isFinite(input.createdAtMs)) {
         return true
@@ -375,7 +346,7 @@ export class ContainerSupervisor extends ContainerSupervisorReaper {
       return false
     }
     if (!this.isPidAliveFn(input.pid)) return false
-    const startTime = normalizeLabelValue(input.startTime ?? undefined)
+    const startTime = normalizeDockerLabel(input.startTime ?? undefined)
     if (startTime !== null) {
       const liveStart = this.readPidStartTimeFn(input.pid)
       if (liveStart !== null && liveStart !== startTime) return false

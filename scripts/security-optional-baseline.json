@@ -55,8 +55,8 @@
     "src/server/runtime/llm/model-settings.ts::saveModelProfile.param:options::skipConnectionCheck",
     "src/server/verify-claims.ts::VerifyTranscriptRecord::hostBooleanPair",
     "src/server/verify-claims.ts::VerifyTranscriptRecord::hostExpressionChallenge",
-    "src/server/verify-prove-handlers.ts::ProveHttpExchangeStamps::hostBooleanPair",
-    "src/server/verify-prove-handlers.ts::ProveHttpExchangeStamps::hostExpressionChallenge",
+    "src/server/verify/inline/verify-prove-handlers-shared.ts::ProveHttpExchangeStamps::hostBooleanPair",
+    "src/server/verify/inline/verify-prove-handlers-shared.ts::ProveHttpExchangeStamps::hostExpressionChallenge",
     "src/server/verify/floor/floor-recipes.ts::FloorRequestSpec::hostBooleanPair",
     "src/server/worker-session-reader.ts::testPersonaAuth.brokerKs.options::killSwitch"
   ]
