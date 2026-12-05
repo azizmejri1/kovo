@@ -41,6 +41,7 @@ import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph
 import {
   CREDENTIAL_HEADERS,
   isProtoSeg,
+  MUTATING_METHODS,
   NonAuthzLeafDepthExceededError,
   readJsonPath,
   samePath,
@@ -621,7 +622,9 @@ export async function verifyNonAuthzFinding(
     } else if (
       input.transport &&
       input.oracle === 'mass_assignment' &&
-      needsMassAssignChoreography(facts)
+      needsMassAssignChoreography(facts) &&
+      // With no cited write the kernel rejects on its own (a mutating probe arm is mandatory).
+      facts.some(f => MUTATING_METHODS.has(f.method.toUpperCase()))
     ) {
       const choreo = await choreographMassAssignment(
         facts,
@@ -629,13 +632,10 @@ export async function verifyNonAuthzFinding(
         input.transport,
         input.writerPersonas,
       )
-      if (choreo && !choreo.ok) return choreographyUnavailable(input.oracle, choreo)
-      if (choreo) {
-        req = choreo.request
-        facts = choreo.facts
-      } else {
-        req = buildNonAuthzCustodyFromFactLog(input.oracle, facts, input.runId)
-      }
+      // An unbuildable twin is a structured preflight rejection, never arbitrary positional cited exchanges.
+      if (!choreo.ok) return choreographyUnavailable(input.oracle, choreo)
+      req = choreo.request
+      facts = choreo.facts
     } else if (input.oracle === 'csrf' || input.oracle === 'prototype_pollution') {
       const choreo: ChoreoOutcome = input.transport
         ? input.oracle === 'csrf'

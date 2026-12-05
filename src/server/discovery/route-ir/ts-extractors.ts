@@ -60,7 +60,10 @@ const POTHOS_SINGLE: ReadonlyMap<string, OpType> = new Map([['queryField', 'QUER
 const POTHOS_MULTI: ReadonlyMap<string, OpType> = new Map([['queryFields', 'QUERY'], ['mutationFields', 'MUTATION'], ['subscriptionFields', 'SUBSCRIPTION']])
 const POTHOS_TYPE: ReadonlyMap<string, OpType> = new Map([['queryType', 'QUERY'], ['mutationType', 'MUTATION'], ['subscriptionType', 'SUBSCRIPTION']])
 const INPUT_CONTAINERS: ReadonlyMap<string, RouteIRParamLocation> = new Map([['body', 'body'], ['query', 'query'], ['params', 'path']])
-const NEST_PARAM_DECORATORS: ReadonlyMap<string, RouteIRParamLocation> = new Map([['Param', 'path'], ['Query', 'query'], ['Body', 'body']])
+/** NestJS input decorators (`@Args` = GraphQL arguments, carried in the request body). */
+const NEST_PARAM_DECORATORS: ReadonlyMap<string, RouteIRParamLocation> = new Map([
+  ['Param', 'path'], ['Query', 'query'], ['Body', 'body'], ['Args', 'body'],
+])
 const LABEL_MAX_CHARS = 96
 
 type FnLike = ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction | ts.MethodDeclaration
@@ -108,8 +111,13 @@ class FileWalker {
 
   line(n: ts.Node): number { return this.sf.getLineAndCharacterOfPosition(n.getStart(this.sf)).line + 1 }
 
-  label(e: ts.Expression): string {
+  /** Guard-chain label; `keepArgs` preserves a guard factory call with its arguments (`Guard(Flag.X)`) as written. */
+  label(e: ts.Expression, keepArgs = false): string {
     if (ts.isIdentifier(e)) return e.text
+    if (ts.isCallExpression(e) && keepArgs && e.arguments.length > 0) {
+      const text = e.getText(this.sf).replace(/\s+/g, '')
+      if (text.length <= LABEL_MAX_CHARS) return text
+    }
     if (ts.isCallExpression(e)) return this.label(e.expression)
     if (isFnLike(e)) return `inline@L${this.line(e)}`
     if (ts.isAwaitExpression(e) || ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e)) return this.label(e.expression)
@@ -449,12 +457,14 @@ class FileWalker {
     const ctl = decs.find(d => d.name === 'Controller')
     const isResolver = decs.some(d => d.name === 'Resolver')
     if (!ctl && !isResolver) return
-    const classGuards = decs.filter(d => d.name === 'UseGuards').flatMap(d => d.args.map(a => this.label(a)))
+    const useGuards = (ds: typeof decs): string[] =>
+      ds.filter(d => d.name === 'UseGuards').flatMap(d => d.args.map(a => this.label(a, true)))
+    const classGuards = useGuards(decs)
     const prefix = ctl ? this.nestPrefix(ctl.args[0]) : { text: '', proven: true }
     for (const m of node.members) {
       if (!ts.isMethodDeclaration(m)) continue
       const mdecs = this.decorators(m)
-      const guards = [...classGuards, ...mdecs.filter(d => d.name === 'UseGuards').flatMap(d => d.args.map(a => this.label(a)))]
+      const guards = [...classGuards, ...useGuards(mdecs)]
       const methodName = propName(m.name) ?? 'anonymous'
       for (const d of mdecs) {
         const verb = ctl ? NEST_VERBS.get(d.name) : undefined

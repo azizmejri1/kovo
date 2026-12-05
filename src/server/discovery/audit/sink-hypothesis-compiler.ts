@@ -267,7 +267,7 @@ function dominated(
   if (names.size === 0) return false
   return e.reached.some(r => {
     const sf = g.sourceFile(r.file)!
-    const hits = (n: ts.Node): boolean => dao.identifiersIn(n.getText(sf)).some(id => names.has(id))
+    const hits = (n: ts.Node): boolean => cg.consumesTaint(n, names, r.tainted)
     let found = false
     const visit = (n: ts.Node): void => {
       if (found || n === sink) return
@@ -527,8 +527,7 @@ const roleLits = (ns: readonly ts.Node[]): cg.GuardEvidence[] =>
  * role literals compared / membership-tested in the handler and 1st hop. Second-factor callees reuse {@link STEP_UP_CALL}.
  */
 function entryTier(e: Entry, g: cg.SinkCallGraph): cg.PrivilegeTier {
-  const ev: cg.GuardEvidence[] = e.rec.guardChain.map(token => ({ kind: 'role', token }))
-  if (ev.length) ev.push({ kind: 'identity_gate' })
+  const ev = cg.guardChainEvidence(e.rec.guardChain)
   if (e.rec.guardChain.some(n => has(norm(n), STEP_UP_CALL))) ev.push({ kind: 'step_up' })
   for (const s of sitesOf(e, g)) {
     if (s.r.depth > 1 || !gateCall(s.c, s.op)) continue
@@ -678,11 +677,10 @@ function sdlRecords(
 /** Compile route-bound sink hypotheses from the unified route IR over one repo (bounded, total). */
 const ACTION_MARK = '#action:'
 export function compileSinkHypotheses(input: CompileSinkHypothesesInput): CompiledSinkReport {
-  const index = dao.buildRepoSourceIndex(input.repoDir, resolveDataAccessObligationScanBudgets({}))
+  const budgets = resolveDataAccessObligationScanBudgets({})
+  const walked = cg.walkRelRoots(input, budgets, dao.buildRepoSourceIndex)
+  const index = { ...dao.restrictToRelRoots(walked, input.allowedRelRoots), roots: walked.roots }
   const g = cg.buildSinkCallGraph(input.repoDir, index.files)
-  const inRoots = new Set(
-    dao.restrictToRelRoots(index, input.allowedRelRoots).files.map(f => f.rel),
-  )
   const extra = new Set((input.tenantHeaders ?? []).map(h => h.toLowerCase()))
   const actions = new Map<string, SinkServerActionBinding>()
   for (const a of input.runtimeServerActions ?? []) {
@@ -735,7 +733,9 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
     ...input.routeIr,
     ...sdlRecords(input.sdlOperations ?? [], input.routeIr, g),
   ]) {
-    if (!inRoots.has(rec.sourceFile)) continue
+    if (!g.files.has(rec.sourceFile))
+      unresolved += cg.underRelRoots(rec.sourceFile, index.roots) ? 1 : 0
+    if (!g.files.has(rec.sourceFile)) continue
     const poly = /\.(?:py|go|rb|java|kt|php|rs)$/.test(rec.sourceFile)
     const mark = rec.opKey.indexOf(ACTION_MARK)
     const actionName = mark >= 0 ? rec.opKey.slice(mark + ACTION_MARK.length) : undefined
@@ -767,7 +767,8 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
       c => /\.(?:object|strictObject|looseObject)$/.test(calleeOf(c, sf)) && objArg(c),
     )
     const schemaKeys = zod ? keysOf(objArg(zod)!, sf) : []
-    const inputKeys = [...new Set([...rec.paramSlots.map(p => p.name), ...schemaKeys])]
+    const dtoKeys = g.inputDtoKeys(rec.sourceFile, fn.node)
+    const inputKeys = [...new Set([...rec.paramSlots.map(p => p.name), ...schemaKeys, ...dtoKeys])]
     const name = actionName ?? fn.name
     const e: Entry = { ...base, name, inputKeys, reached: g.reach(rec.sourceFile, fn.node, name) }
     e.tier = entryTier(e, g)

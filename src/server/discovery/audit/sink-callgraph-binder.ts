@@ -41,15 +41,17 @@ export interface RoleLadder {
  * - `role`: a role literal / guard identifier, ranked ONLY against the caller's {@link RoleLadder};
  * - `identity_gate`: a deny gate on the caller's identity alone (presence of a 0/1-reference lookup result) -> `authenticated`;
  * - `resource_binding`: a deny gate on a lookup binding >= 2 caller references (identity x resource) -> `tenant_member`;
- * - `step_up`: a host-classified second-factor check -> `step_up_mfa`.
+ * - `step_up`: a host-classified second-factor check -> `step_up_mfa`;
+ * - `capability_gate`: a guard factory pinned to a fixed capability (`Guard(Flag.X)`) -> `tenant_admin_or_owner`.
  */
 export type GuardEvidence =
   | { readonly kind: 'role'; readonly token: string }
-  | { readonly kind: 'identity_gate' | 'resource_binding' | 'step_up' }
+  | { readonly kind: 'identity_gate' | 'resource_binding' | 'step_up' | 'capability_gate' }
 const EVIDENCE_TIER: Readonly<Record<Exclude<GuardEvidence['kind'], 'role'>, PrivilegeTier>> = {
   identity_gate: 'authenticated',
   resource_binding: 'tenant_member',
   step_up: 'step_up_mfa',
+  capability_gate: 'tenant_admin_or_owner',
 }
 const norm = (s: string): string => s.toLowerCase().split('_').join('').split('-').join('')
 
@@ -91,6 +93,26 @@ export function lookupCallEvidence(c: ts.CallExpression): GuardEvidence[] {
   if (c.arguments.some(isLiteralArg)) return []
   const refs = c.arguments.filter(a => !ts.isObjectLiteralExpression(a) && !isFn(a)).length
   return [{ kind: refs >= 2 ? 'resource_binding' : 'identity_gate' }]
+}
+/** A guard factory label whose args are all literals / enum members (`Guard(Flag.X)`) pins a fixed capability. */
+function guardLabelEvidence(label: string): GuardEvidence[] {
+  const sf = ts.createSourceFile('guard.ts', `(${label})`, ts.ScriptTarget.Latest, true)
+  const st = sf.statements[0]
+  const e = st && ts.isExpressionStatement(st) ? stripTrivia(st.expression) : undefined
+  if (!e || !ts.isCallExpression(e) || e.arguments.length === 0) return []
+  const fixed = (a: ts.Expression): boolean =>
+    isLiteralArg(a) ||
+    isLiteralList(a) ||
+    (ts.isPropertyAccessExpression(a) && ts.isIdentifier(a.expression))
+  return e.arguments.every(fixed) ? [{ kind: 'capability_gate' }] : []
+}
+/** Route-level guard-chain evidence: each label as a role token (+ capability gate), plus an identity gate when non-empty. */
+export function guardChainEvidence(chain: readonly string[]): GuardEvidence[] {
+  const ev = chain.flatMap((token): GuardEvidence[] => [
+    { kind: 'role', token },
+    ...guardLabelEvidence(token),
+  ])
+  return ev.length ? [...ev, { kind: 'identity_gate' }] : ev
 }
 const PRESENCE_OPS: ReadonlySet<ts.SyntaxKind> = new Set([
   ts.SyntaxKind.EqualsEqualsEqualsToken,
@@ -229,7 +251,92 @@ export function residualDenyText(body: string, ladder: RoleLadder): string {
   return out + body.slice(at)
 }
 
+/**
+ * Does `n` consume a caller value in `names` along a TAINTED path? Bare references match by name; a member leaf
+ * (`input.id`) only under a tainted root, so a principal path (`workspace.id`) never matches. Key slots never match.
+ */
+export function consumesTaint(
+  n: ts.Node,
+  names: ReadonlySet<string>,
+  tainted: ReadonlySet<string>,
+): boolean {
+  let hit = false
+  const visit = (x: ts.Node): void => {
+    if (hit) return
+    const p = x.parent
+    if (ts.isIdentifier(x) && names.has(x.text) && p) {
+      if (ts.isPropertyAccessExpression(p) && p.name === x) {
+        let root: ts.Expression = p.expression
+        while (
+          ts.isPropertyAccessExpression(root) ||
+          ts.isElementAccessExpression(root) ||
+          ts.isNonNullExpression(root) ||
+          ts.isParenthesizedExpression(root)
+        )
+          root = root.expression
+        hit = ts.isIdentifier(root) && tainted.has(root.text)
+      } else hit = !(ts.isPropertyAssignment(p) && p.name === x)
+    }
+    ts.forEachChild(x, visit)
+  }
+  visit(n)
+  return hit
+}
+
 // ---- repo files + resolution --------------------------------------------------------------------------------------
+
+interface WalkedIndex<F> {
+  readonly files: readonly F[]
+  readonly truncated: boolean
+  readonly bytesRead: number
+}
+/** Normalized repo-relative roots (`./apps/web/` -> `apps/web`); absolute-escaping / `..` roots are dropped. */
+function normalizeRelRoots(roots: readonly string[] | undefined): string[] {
+  const segs = (r: string): string[] =>
+    r
+      .split('\\')
+      .join('/')
+      .split('/')
+      .filter(x => x && x !== '.')
+  return [...new Set((roots ?? []).map(segs).filter(x => x.length && !x.includes('..')))].map(x =>
+    x.join('/'),
+  )
+}
+/** In-root entrypoints the bounded walk never indexed count as unresolved; out-of-root ones are simply skipped. */
+export const underRelRoots = (rel: string, roots: readonly string[]): boolean =>
+  roots.length === 0 || roots.some(r => rel === r || rel.startsWith(`${r}/`))
+/** Walk ONLY the allowed roots (pruned during the walk) on the budget earlier roots left; rels re-prefixed to repo. */
+export function walkRelRoots<
+  F extends { readonly rel: string },
+  B extends { readonly maxFiles: number; readonly maxTotalBytes: number },
+>(
+  at: { readonly repoDir: string; readonly allowedRelRoots?: readonly string[] | undefined },
+  budgets: B,
+  walk: (dir: string, budgets: B) => WalkedIndex<F>,
+): WalkedIndex<F> & { readonly roots: readonly string[] } {
+  const { repoDir } = at
+  const rels = normalizeRelRoots(at.allowedRelRoots)
+  if (rels.length === 0) return { ...walk(repoDir, budgets), roots: [] }
+  const files = new Map<string, F>()
+  let bytesRead = 0,
+    truncated = false
+  for (const r of rels) {
+    const left = {
+      ...budgets,
+      maxFiles: budgets.maxFiles - files.size,
+      maxTotalBytes: budgets.maxTotalBytes - bytesRead,
+    }
+    if (left.maxFiles <= 0 || left.maxTotalBytes <= 0) {
+      truncated = true
+      break
+    }
+    const sub = walk(join(repoDir, r), left)
+    for (const f of sub.files) files.set(`${r}/${f.rel}`, { ...f, rel: `${r}/${f.rel}` })
+    bytesRead += sub.bytesRead
+    truncated ||= sub.truncated
+  }
+  return { files: [...files.values()], truncated, bytesRead, roots: rels }
+}
 
 export const isTsLike = (rel: string): boolean =>
   /\.(?:[cm]?[jt]sx?)$/.test(rel) && !rel.endsWith('.d.ts')
@@ -257,6 +364,8 @@ export interface SinkCallGraph {
   reach(rel: string, entry: ts.FunctionLikeDeclaration, name: string): ReachedFn[]
   /** Entrypoints whose reach set hit {@link SINK_REACH_FANOUT_MAX} (structured truncation telemetry). */
   fanoutTruncatedEntries(): number
+  /** Property names of the decorated DTO classes (`@InputType` / class-validator) bound by `fn`'s input parameters. */
+  inputDtoKeys(rel: string, fn: ts.FunctionLikeDeclaration): string[]
 }
 
 interface ImportRef {
@@ -266,6 +375,18 @@ interface ImportRef {
 const NON_CALLER_PARAMS: ReadonlySet<string> = new Set(
   'ctx context res reply response next session info h c'.split(' '),
 )
+/** Framework input decorators: the ONLY decorated parameters carrying caller data (never `@AuthUser`-style principals). */
+const INPUT_PARAM_DECORATORS: ReadonlySet<string> = new Set('Args Body Param Query'.split(' '))
+const decoratorNames = (n: ts.Node): string[] =>
+  (ts.canHaveDecorators(n) ? (ts.getDecorators(n) ?? []) : []).map(d => {
+    const e = ts.isCallExpression(d.expression) ? d.expression.expression : d.expression
+    return ts.isIdentifier(e) ? e.text : ''
+  })
+const isInputParam = (p: ts.ParameterDeclaration): boolean =>
+  decoratorNames(p).some(d => INPUT_PARAM_DECORATORS.has(d))
+/** Undecorated params are caller data by position; decorated ones only through an input decorator. */
+const isCallerParam = (p: ts.ParameterDeclaration): boolean =>
+  decoratorNames(p).length === 0 || isInputParam(p)
 const lineOf = (sf: ts.SourceFile, pos: number): number =>
   sf.getLineAndCharacterOfPosition(pos).line + 1
 const isFn = (n: ts.Node): n is ts.FunctionLikeDeclaration =>
@@ -273,6 +394,39 @@ const isFn = (n: ts.Node): n is ts.FunctionLikeDeclaration =>
   ts.isFunctionExpression(n) ||
   ts.isArrowFunction(n) ||
   ts.isMethodDeclaration(n)
+
+/** `constructor(private readonly svc: Service)` -> `svc` -> `Service` (NestJS-style injected collaborators). */
+const ctorTypes = (cls: ts.ClassLikeDeclaration | undefined): Map<string, string> => {
+  const out = new Map<string, string>()
+  const add = (n: ts.ParameterDeclaration | ts.PropertyDeclaration): void => {
+    const t = n.type && ts.isTypeReferenceNode(n.type) ? n.type.typeName : undefined
+    if (ts.isIdentifier(n.name) && t && ts.isIdentifier(t)) out.set(n.name.text, t.text)
+  }
+  for (const m of cls?.members ?? []) {
+    if (ts.isConstructorDeclaration(m)) m.parameters.forEach(add)
+    if (ts.isPropertyDeclaration(m)) add(m)
+  }
+  return out
+}
+const taintOf = (expr: ts.Expression, tainted: ReadonlySet<string>): boolean => {
+  let hit = false
+  const visit = (n: ts.Node): void => {
+    const p = n.parent
+    const nameSlot =
+      (ts.isPropertyAccessExpression(p) || ts.isPropertyAssignment(p)) && p.name === n
+    hit ||= ts.isIdentifier(n) && tainted.has(n.text) && !nameSlot
+    if (!hit) ts.forEachChild(n, visit)
+  }
+  visit(expr)
+  return hit
+}
+/** Property names of a decorated DTO class (`@InputType` / class-validator: the class or any property decorated). */
+function dtoKeysOf(cls: ts.ClassDeclaration | undefined): string[] {
+  const props = cls?.members.filter(ts.isPropertyDeclaration) ?? []
+  const decorated = (n: ts.Node): boolean => decoratorNames(n).length > 0
+  if (!cls || !(decorated(cls) || props.some(decorated))) return []
+  return props.flatMap(m => (ts.isIdentifier(m.name) ? [m.name.text] : []))
+}
 
 /** Binding names in a parameter / destructuring pattern. */
 function bindingNames(n: ts.BindingName): string[] {
@@ -416,11 +570,16 @@ export function buildSinkCallGraph(repoDir: string, files: readonly SinkRepoFile
     importsCache.set(rel, m)
     return m
   }
-  /** Function-like declarations named `name` in `rel` (top-level fn / const, class methods, object-literal members). */
-  const declsNamed = (rel: string, name: string): ts.FunctionLikeDeclaration[] => {
+  /** Function-like declarations named `name` in `rel` (fn / const / methods), else from a resolved `extends Base<T>`. */
+  const declsNamed = (
+    rel: string,
+    name: string,
+    seen = new Set<string>(),
+  ): ts.FunctionLikeDeclaration[] => {
     const sf = sourceFile(rel),
       out: ts.FunctionLikeDeclaration[] = []
-    if (!sf) return out
+    if (!sf || seen.has(rel)) return out
+    seen.add(rel)
     const visit = (n: ts.Node): void => {
       if (ts.isFunctionDeclaration(n) && n.name?.text === name && n.body) out.push(n)
       else if (ts.isMethodDeclaration(n) && n.name.getText(sf) === name && n.body) out.push(n)
@@ -434,6 +593,15 @@ export function buildSinkCallGraph(repoDir: string, files: readonly SinkRepoFile
       ts.forEachChild(n, visit)
     }
     visit(sf)
+    if (out.length) return out
+    for (const cls of sf.statements.filter(ts.isClassDeclaration))
+      for (const h of cls.heritageClauses ?? [])
+        for (const t of h.token === ts.SyntaxKind.ExtendsKeyword ? h.types : []) {
+          const base = ts.isIdentifier(t.expression)
+            ? fileOfIdent(rel, t.expression.text)
+            : undefined
+          if (base && base.name !== '*') out.push(...declsNamed(base.file, name, seen))
+        }
     return out
   }
   /** Resolve the file declaring local identifier `ident` of `rel` (itself when not imported). */
@@ -447,19 +615,6 @@ export function buildSinkCallGraph(repoDir: string, files: readonly SinkRepoFile
     if (!target) return undefined
     if (imp.imported === '*') return { file: target, name: '*' }
     return graph.resolveExport(target, imp.imported) ?? { file: target, name: imp.imported }
-  }
-  /** `constructor(private readonly svc: Service)` -> `svc` -> `Service` (NestJS-style injected collaborators). */
-  const ctorTypes = (cls: ts.ClassLikeDeclaration | undefined): Map<string, string> => {
-    const out = new Map<string, string>()
-    const add = (n: ts.ParameterDeclaration | ts.PropertyDeclaration): void => {
-      const t = n.type && ts.isTypeReferenceNode(n.type) ? n.type.typeName : undefined
-      if (ts.isIdentifier(n.name) && t && ts.isIdentifier(t)) out.set(n.name.text, t.text)
-    }
-    for (const m of cls?.members ?? []) {
-      if (ts.isConstructorDeclaration(m)) m.parameters.forEach(add)
-      if (ts.isPropertyDeclaration(m)) add(m)
-    }
-    return out
   }
   const calleeTargets = (
     rel: string,
@@ -492,19 +647,12 @@ export function buildSinkCallGraph(repoDir: string, files: readonly SinkRepoFile
       (file === rel && ts.isPropertyAccessExpression(e) && !ts.isIdentifier(e.expression))
     )
       return []
-    return declsNamed(file, member).map(fn => ({ file: file!, fn, name: member! }))
-  }
-  const taintOf = (expr: ts.Expression, tainted: ReadonlySet<string>): boolean => {
-    let hit = false
-    const visit = (n: ts.Node): void => {
-      const p = n.parent
-      const nameSlot =
-        (ts.isPropertyAccessExpression(p) || ts.isPropertyAssignment(p)) && p.name === n
-      hit ||= ts.isIdentifier(n) && tainted.has(n.text) && !nameSlot
-      if (!hit) ts.forEachChild(n, visit)
-    }
-    visit(expr)
-    return hit
+    // Inherited methods live in their base-class file (source files are keyed by repo-relative `fileName`).
+    return declsNamed(file, member).map(fn => ({
+      file: fn.getSourceFile().fileName,
+      fn,
+      name: member!,
+    }))
   }
   /** Forward taint through `const x = <tainted>` / `const { a } = <tainted>` declarations in source order. */
   const propagate = (fn: ts.FunctionLikeDeclaration, seed: Set<string>): Set<string> => {
@@ -561,7 +709,10 @@ export function buildSinkCallGraph(repoDir: string, files: readonly SinkRepoFile
     const sf0 = sourceFile(rel)
     if (!sf0) return []
     const seed = new Set(
-      entry.parameters.flatMap(p => bindingNames(p.name)).filter(n => !NON_CALLER_PARAMS.has(n)),
+      entry.parameters
+        .filter(isCallerParam)
+        .flatMap(p => bindingNames(p.name))
+        .filter(n => !NON_CALLER_PARAMS.has(n)),
     )
     for (const p of entry.parameters)
       if (ts.isObjectBindingPattern(p.name))
@@ -624,11 +775,24 @@ export function buildSinkCallGraph(repoDir: string, files: readonly SinkRepoFile
     if (capped) fanoutTruncated += 1
     return out
   }
+  const inputDtoKeys = (rel: string, fn: ts.FunctionLikeDeclaration): string[] => {
+    const out: string[] = []
+    for (const p of fn.parameters.filter(isInputParam)) {
+      const tn = p.type && ts.isTypeReferenceNode(p.type) ? p.type.typeName : undefined
+      const at = tn && ts.isIdentifier(tn) ? fileOfIdent(rel, tn.text) : undefined
+      const cls = (at && sourceFile(at.file)?.statements.filter(ts.isClassDeclaration))?.find(
+        c => c.name?.text === at!.name,
+      )
+      out.push(...dtoKeysOf(cls))
+    }
+    return out
+  }
   return {
     files: texts,
     sourceFile,
     entryFunctionAt,
     reach,
     fanoutTruncatedEntries: () => fanoutTruncated,
+    inputDtoKeys,
   }
 }
