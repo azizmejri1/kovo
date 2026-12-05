@@ -210,7 +210,8 @@ export function genuinePersonaJwts(
 ): Set<string> {
   const out = new Set<string>()
   for (const f of facts) {
-    if (f.exchangeId !== probe?.exchangeId && !isAnonymousActor(f.actor)) for (const t of presentedJwts(f)) out.add(t.join('.'))
+    if (f.exchangeId !== probe?.exchangeId && !isAnonymousActor(f.actor))
+      for (const t of presentedJwts(f)) out.add(t.join('.'))
   }
   return out
 }
@@ -238,7 +239,8 @@ export function observeJwtTamper(
     if (sig === '') return { ok: true, kind: 'unverified_signature' }
     for (const [bh = '', bp = '', bsig = ''] of baseTokens) {
       if (h === bh && p === bp) return { ok: true, kind: 'unverified_signature' }
-      if (sig === bsig) return { ok: true, kind: h === bh ? 'tampered_claim' : 'unverified_signature' }
+      if (sig === bsig)
+        return { ok: true, kind: h === bh ? 'tampered_claim' : 'unverified_signature' }
     }
     if (isAnonymousActor(probe?.actor)) return { ok: true, kind: 'unverified_signature' }
   }
