@@ -1,29 +1,26 @@
 /**
  * C17 Phase 2B — THE single unified `verify_finding` verdict tool (AuthZ + all 10 Wave 3 Non-AuthZ oracles).
- *
- * The investigator cites WHAT it observed; the host owns every verification ceremony (canaries, controls,
- * readbacks, fresh entities, AST sibling-guard attestation, non-authz custody dispatch) and the UNTOUCHED
- * confirmation kernel (`src/server/kernel/**`) decides every verdict:
- *   - AuthZ (`tenancy_canary`, `intra_tenant_rbac_bfla` — default when `oracle` omitted — plus
- *     `tenancy_secondary_fk`, `flow_canary`, `identity_binding`): 2x isolated `replayTraceWithHostCanaries` ->
- *     `settleKernelVerdict`, plus optional on-demand AST `attestSiblingRolePremise`. Multi-step chains cite ordered
- *     `attackerSteps` (+ optional `seals` jsonPaths, e.g. from the REPL's `ctx.seal`); `allowHeaderNames` forwards
- *     attested tenant-context headers; `entitySlot` pins the victim entity when fresh setup slots compete.
+ * The investigator cites WHAT it observed; the host owns every verification ceremony (canaries, controls, readbacks,
+ * fresh entities, AST sibling-guard attestation, non-authz custody dispatch) and the UNTOUCHED confirmation kernel
+ * (`src/server/kernel/**`) decides every verdict:
+ *   - AuthZ (`tenancy_canary`, `intra_tenant_rbac_bfla` — default when `oracle` omitted — plus `tenancy_secondary_fk`,
+ *     `flow_canary`, `identity_binding`): 2x isolated `replayTraceWithHostCanaries` -> `settleKernelVerdict`, plus
+ *     optional on-demand AST `attestSiblingRolePremise`. Multi-step chains cite ordered `attackerSteps` (+ optional
+ *     `seals` jsonPaths, e.g. from the REPL's `ctx.seal`); `allowHeaderNames` forwards attested tenant-context
+ *     headers; `entitySlot` pins the victim entity when fresh setup slots compete.
  *   - Non-AuthZ (`ssti`, `cmdi`, `code_eval`, `sqli_boolean`, `sqli_error`, `nosqli`, `ssrf`, `xxe`, `blind_oob`,
  *     `xss_stored`, `xss_reflected`, `xss_dom`, `jwt_oauth`, `csrf`, `race_condition`, `mass_assignment`,
  *     `prototype_pollution`, `blind_time_sqli`, `blind_time_cmdi`): routed through `verifyNonAuthzFinding` ->
  *     `dispatchNonAuthzCustody` (`non-authz-dispatch.ts`) or the host `runScriptProof` seam (`prove.*`).
- *
  *   - Host-claim (`step_up_bypass`, `field_scope_rls`, `signed_url_upload_policy`, `anti_abuse_parity`): the host
  *     choreographs (step-up 5-arm factor controls; field-scope canary mint + bracketing masked reads) or attests (AST
  *     signed-URL handler witness; anti-abuse burst completeness) the custody, then `settleHostClaimVerdict`.
- *
- * Four mutually exclusive trace modes:
- *   - Mode A `exchangeIds`: verbatim broker-recorded `hostExchangeId`s from this session's `http_send` calls;
- *   - Mode B `scriptRunId`: the exchanges recorded by a `run_sandbox_script` run in this session;
- *   - Mode C `reproducer`: a self-contained step list (`{{stepN.field}}` reads step N's JSON response);
- *   - Mode D `script`: a self-contained TS reproducer for non-authz / multi-primitive `ctx.prove.*` verification.
- * Rejections are structured and non-fatal (`failureCode`, `rejectedBy`, `offendingKey`, `responsePreview`, `nextHint`).
+ * Four mutually exclusive trace modes: Mode A `exchangeIds` (verbatim broker-recorded `hostExchangeId`s from this
+ * session's `http_send` calls); Mode B `scriptRunId` (the exchanges of a `run_sandbox_script` run in this session);
+ * Mode C `reproducer` (a self-contained step list; `{{stepN.field}}` reads step N's JSON response); Mode D `script`
+ * (a self-contained TS reproducer for `ctx.prove.*` verification; an omitted `oracle` follows the script's own
+ * `ctx.prove.*({ vulnClass })` before defaulting to `tenancy_canary`). Rejections are structured and non-fatal
+ * (`failureCode`, `rejectedBy`, `offendingKey`, `responsePreview`, `nextHint`).
  */
 import type { Tool } from '@earendil-works/pi-ai'
 import { arr, map, num, obj, opt, str, type Static } from '@earendil-works/pi-schema'
@@ -86,6 +83,7 @@ import {
   personaMetaOf,
   pickFieldScopePersonas,
 } from './verify-finding-arms.ts'
+import { scriptProveVulnClass } from './verify-finding-script-hint.ts'
 import { SCRIPT_MODE_D_PROVE_IDIOM } from '../../verify/adjudicator/script-proof-adjudication.ts'
 import type { LiveChoreographTransport } from '../../verify/inline/verify-auto-choreograph.ts'
 import {
@@ -446,23 +444,24 @@ async function dispatchVerifyFinding(
         'Cite exchangeIds, scriptRunId, or reproducer for AuthZ verification (or pass a non-AuthZ oracle with script).',
         'D',
       )
+    const hint = oracle ?? scriptProveVulnClass(trace.script!) ?? 'tenancy_canary'
     const res = await deps.runScriptProof({
       script: trace.script!,
-      vulnClass: oracle ?? 'tenancy_canary',
+      vulnClass: hint,
       ...(args.title ? { title: args.title } : {}),
       ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
     })
     deps.emit?.({
       type: 'swarm.verify_finding.kernel_evaluations',
-      oracleId: oracle ?? 'tenancy_canary',
+      oracleId: hint,
       confirmed: res.confirmed,
       rounds: 1,
     })
     return res.confirmed
       ? {
           verified: true,
-          oracleId: oracle ?? 'tenancy_canary',
-          vulnClass: res.vulnClass ?? oracle ?? 'tenancy_canary',
+          oracleId: hint,
+          vulnClass: res.vulnClass ?? hint,
           reason: res.reason,
           roundsConfirmed: 1,
           exchangeIds: res.exchangeIds ?? [],
