@@ -22,6 +22,11 @@
  *
  * Owner calls from the home tenant are auto-tagged `arm: 'setup'` (seeding the caller's own data is setup,
  * not a probe) unless the script set an explicit arm.
+ *
+ * Cross-tenant persona-grant guard: a privileged (owner/admin) persona of tenant X may not send a create/replace write
+ * naming another tenant's scan persona (`cross_tenant_persona_invite_blocked`): that legitimately grants tenant Y a
+ * relation inside X and poisons multi-tenant isolation for the rest of the run. Any such 2xx grant that still reaches
+ * the target (e.g. via `ctx.browser`) taints the `(X -> Y)` pair on the run `HostFactLog`.
  */
 import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { relative, resolve, sep } from 'node:path'
@@ -30,11 +35,19 @@ import { decodeProtocolRequest } from '../../protocol/operation-ir.ts'
 import type { ProtocolTransport } from '../../protocol/operation-ir.ts'
 import { redact } from '../../redact.ts'
 import { asRecord } from '../../verify-claims.ts'
+import {
+  crossTenantPersonaGrant,
+  isGrantorPrivilege,
+  markTenantPairTainted,
+  scanPersonaIdentityIndex,
+  type ScanPersonaIdentityIndex,
+} from '../compiler/trace-witness-replayer.ts'
 import type { VerifyTranscriptRecord } from '../../verify-claims.ts'
 import { VerifyRpcServer } from './verify-rpc.ts'
 import type { VerifyRpcSessionOptions, RpcPayload } from './verify-rpc-types.ts'
 
 export const SWARM_REPL_BROKER_EXCHANGES_RECORDED = 'swarm.repl.broker_exchanges_recorded'
+export const CROSS_TENANT_PERSONA_INVITE_BLOCKED = 'cross_tenant_persona_invite_blocked'
 const EXPLORE_RPC_MODE = 'explore'
 
 /** Exploration RPC surface (the container-side `ctx` prelude calls exactly these ops). */
@@ -289,11 +302,13 @@ export class ExploreRpcServer extends VerifyRpcServer {
   /** `exchangeId + jsonPath` → minted handle, so re-sealing the same value is idempotent (bounded by seal budgets). */
   private readonly sealedSelectors = new Map<string, string>()
   private readonly ownerSet: ReadonlySet<string>
+  private readonly identities: ScanPersonaIdentityIndex
 
   constructor(options: ExploreRpcServerOptions) {
     super(options)
     this.explore = options
     this.ownerSet = new Set(options.ownerPersonas ?? [])
+    this.identities = scanPersonaIdentityIndex(options.grant.personas?.values())
   }
 
   /** Monotonic position in the exchange log (pass to `exchangesSince` to slice one script run). */
@@ -343,6 +358,7 @@ export class ExploreRpcServer extends VerifyRpcServer {
           ops: EXPLORE_RPC_OPS,
         }
       case 'ctx.http':
+        this.guardPersonaGrant(args)
         return args.http2 === true
           ? this.handleHttp2(this.withAutoArm(args), nonce)
           : this.handleHttp(this.withAutoArm(args), nonce, 'http')
@@ -350,6 +366,7 @@ export class ExploreRpcServer extends VerifyRpcServer {
         return this.handleBrowser(args, nonce)
       case 'ctx.race': {
         const reqs = Array.isArray(args.requests) ? args.requests : []
+        for (const r of reqs) if (asRecord(r)) this.guardPersonaGrant(asRecord(r)!)
         const tagged = reqs.map(r => (asRecord(r) ? this.withAutoArm(asRecord(r)!) : r))
         return this.handleRace({ ...args, requests: tagged }, nonce)
       }
@@ -370,11 +387,11 @@ export class ExploreRpcServer extends VerifyRpcServer {
       case 'ctx.actions':
         return this.listActions()
       case 'ctx.nextAction':
-        return this.handleHttp(this.withAutoArm(shapeNextAction(args)), nonce, 'http')
+        return this.handleHttp(this.guarded(shapeNextAction(args)), nonce, 'http')
       case 'ctx.trpc':
-        return this.handleHttp(this.withAutoArm(shapeTrpc(args)), nonce, 'http')
+        return this.handleHttp(this.guarded(shapeTrpc(args)), nonce, 'http')
       case 'ctx.gql':
-        return this.handleHttp(this.withAutoArm(shapeGql(args)), nonce, 'http')
+        return this.handleHttp(this.guarded(shapeGql(args)), nonce, 'http')
       case 'ctx.seal':
         return this.sealSelector(args, nonce)
     }
@@ -524,6 +541,70 @@ export class ExploreRpcServer extends VerifyRpcServer {
     throw new Error('ctx.deriveCredential kind must be "hmac", "hash", or "jwt".')
   }
 
+  private guarded(args: Record<string, unknown>): Record<string, unknown> {
+    this.guardPersonaGrant(args)
+    return this.withAutoArm(args)
+  }
+
+  /** Caller persona's tenant + grantor privilege (typed privilege, explicit owner set, or home-tenant owner). */
+  private grantorOf(handle: string): { tenant: string | null; privileged: boolean } | null {
+    const persona = handle ? this.options.grant.personas?.get(handle) : undefined
+    if (!persona) return null
+    const owner = this.ownerSet.has(handle)
+    const tenant = persona.tenantRef ?? (owner ? (this.explore.homeTenant ?? null) : null)
+    return { tenant, privileged: owner || isGrantorPrivilege(persona.privilege) }
+  }
+
+  /** Refuse (0 egress) a privileged create/replace write that names another tenant's scan persona. */
+  private guardPersonaGrant(args: Record<string, unknown>): void {
+    const handle = nonEmpty(args.persona) || nonEmpty(args.as)
+    const grantor = this.grantorOf(handle)
+    if (!grantor) return
+    const body =
+      typeof args.body === 'string'
+        ? args.body
+        : args.json !== undefined
+          ? JSON.stringify(args.json)
+          : null
+    const grant = crossTenantPersonaGrant(
+      {
+        method: nonEmpty(args.method) || 'GET',
+        pathAndQuery: nonEmpty(args.path) || nonEmpty(args.url) || '/',
+        body,
+        actorTenant: grantor.tenant,
+        actorPrivileged: grantor.privileged,
+      },
+      this.identities,
+    )
+    if (!grant) return
+    throw new Error(
+      `${CROSS_TENANT_PERSONA_INVITE_BLOCKED}: privileged persona "${handle}" of tenant ${grant.grantorTenant} may not ` +
+        `invite/add scan persona "${grant.granteeHandle}" of tenant ${grant.granteeTenant} (it legitimately grants ` +
+        `cross-tenant access and poisons multi-tenant isolation for the rest of the run). Test unauthorized ` +
+        `cross-tenant membership from the attacker persona of tenant ${grant.granteeTenant} instead.`,
+    )
+  }
+
+  /** Taint `(grantor -> grantee)` on the run fact log when a cross-tenant persona grant reached the target (2xx). */
+  private taintPersonaGrant(rec: VerifyTranscriptRecord, body: string | null): void {
+    const log = this.explore.factLog
+    const status = rec.response?.status ?? 0
+    if (!log || !rec.request || status < 200 || status >= 300) return
+    const grantor = this.grantorOf(rec.request.personaHandle ?? '')
+    if (!grantor) return
+    const grant = crossTenantPersonaGrant(
+      {
+        method: rec.request.method,
+        pathAndQuery: rec.request.pathAndQuery,
+        body,
+        actorTenant: grantor.tenant,
+        actorPrivileged: grantor.privileged,
+      },
+      this.identities,
+    )
+    if (grant) markTenantPairTainted(log, grant.grantorTenant, grant.granteeTenant, rec.exchangeId)
+  }
+
   /** Home-tenant owner calls default to `arm: 'setup'`; an explicit arm/sessionGroupRole always wins. */
   private withAutoArm(args: Record<string, unknown>): Record<string, unknown> {
     if (EXPLICIT_ARM_KEYS.some(k => args[k] !== undefined)) return args
@@ -580,6 +661,7 @@ export class ExploreRpcServer extends VerifyRpcServer {
     if (!log || !req || !rec.response) return
     const raw = this.rawBodies.get(rec.exchangeId) ?? this.transcript.body(rec.exchangeId) ?? null
     const prov = this.exchangeProvenance.get(rec.exchangeId)
+    this.taintPersonaGrant(rec, prov?.rawRequestBody ?? null)
     log.recordExchange({
       exchangeId: rec.exchangeId,
       op: rec.op,

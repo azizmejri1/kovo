@@ -63,6 +63,7 @@ export type WitnessReplayFailureCode =
   | 'attacker_steps_limit_exceeded'
   | 'trace_exchange_limit_exceeded'
   | 'response_leaf_limit_exceeded'
+  | 'tenant_isolation_poisoned_by_prior_invite'
 
 export interface WitnessReplaysExecutedEvent {
   readonly type: 'swarm.verify_finding.witness_replays_executed'

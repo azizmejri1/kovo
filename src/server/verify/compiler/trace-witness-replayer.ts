@@ -16,6 +16,7 @@
  * competing fresh entity slots fail `entity_slot_ambiguous` unless `entitySlot` pins one; `allowHeaderNames` makes
  * recorded tenant-context headers rebindable; the anon control is the probe's own wire bytes minus credentials/canaries.
  */
+import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import { HostFactLog, type HostExchangeFact } from '../../host-fact-log.ts'
 import type { HostCanaryMintRecord } from '../../kernel/index.ts'
 import {
@@ -70,6 +71,173 @@ export type {
   WitnessReplaySuccess,
   WitnessReplaysExecutedEvent,
 } from './trace-witness-plan.ts'
+
+/**
+ * Cross-tenant persona-grant taint (zero-FP guard for `tenancy_canary`). A privileged persona (owner/admin) of tenant
+ * X whose create/replace write (`POST`/`PUT`) carries — as a whole JSON leaf, quoted token, form value, or path/query
+ * segment — the identity (handle or login email) of a scan persona of tenant Y != X has legitimately granted Y a
+ * relation inside X (membership, invite, share, ACL...). Cross-tenant reads of X by Y are then authorized for the rest
+ * of the run and can never witness broken isolation. Structural only: run personas + method + value equality; no
+ * route or app vocabulary. `PATCH` (partial update of an existing object, e.g. profile overwrite) never grants.
+ */
+const GRANTOR_PRIVILEGES: ReadonlySet<string> = new Set(['owner', 'admin'])
+const GRANT_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT'])
+const MIN_IDENTITY_CHARS = 3
+// @syntactic-regex: wire-grammar — double-quoted string tokens inside a text leaf (inline GraphQL literals).
+const QUOTED_TOKEN_RE = /"([^"\\\s]{3,320})"/g
+
+export interface ScanPersonaIdentity {
+  readonly handle: string
+  readonly tenant: string
+}
+/** Lower-cased identity value -> owning scan persona (values claimed by two tenants are dropped as ambiguous). */
+export type ScanPersonaIdentityIndex = ReadonlyMap<string, ScanPersonaIdentity>
+
+const normTenant = (t: string | null | undefined): string => (t ?? '').trim().toLowerCase()
+
+export function isGrantorPrivilege(privilege: string | null | undefined): boolean {
+  return GRANTOR_PRIVILEGES.has((privilege ?? '').trim().toLowerCase())
+}
+
+export function scanPersonaIdentityIndex(
+  personas: Iterable<ResolvedPersona> | undefined,
+): ScanPersonaIdentityIndex {
+  const out = new Map<string, ScanPersonaIdentity>()
+  const ambiguous = new Set<string>()
+  for (const p of personas ?? []) {
+    const tenant = normTenant(p.tenantRef)
+    if (!tenant) continue
+    for (const raw of [p.handle, p.loginConfig?.email]) {
+      const v = (raw ?? '').trim().toLowerCase()
+      if (v.length < MIN_IDENTITY_CHARS || ambiguous.has(v)) continue
+      const prior = out.get(v)
+      if (prior && prior.tenant !== tenant) {
+        out.delete(v)
+        ambiguous.add(v)
+      } else if (!prior) out.set(v, { handle: p.handle, tenant })
+    }
+  }
+  return out
+}
+
+/** Every candidate identity value a request frame carries (path/query segments, JSON leaves, form values, quoted tokens). */
+function frameValues(pathAndQuery: string, body: string | null): Set<string> {
+  const out = new Set<string>()
+  const add = (v: string): void => {
+    const t = v.trim().toLowerCase()
+    if (t.length >= MIN_IDENTITY_CHARS) out.add(t)
+  }
+  const addText = (v: string): void => {
+    add(v)
+    for (const m of v.matchAll(QUOTED_TOKEN_RE)) add(m[1]!)
+  }
+  const [path = '', query = ''] = pathAndQuery.split('?', 2)
+  for (const seg of path.split('/')) {
+    try {
+      add(decodeURIComponent(seg))
+    } catch {
+      add(seg)
+    }
+  }
+  for (const v of new URLSearchParams(query).values()) addText(v)
+  if (!body) return out
+  const walk = jsonLeaves(body)
+  if (walk.leaves.size > 0) for (const v of walk.leaves.values()) addText(v)
+  else if (/^[^\s{[]+=/.test(body)) for (const v of new URLSearchParams(body).values()) addText(v)
+  else addText(body)
+  return out
+}
+
+export interface CrossTenantPersonaGrant {
+  /** Tenant whose privileged persona granted the relation (the would-be victim tenant). */
+  readonly grantorTenant: string
+  /** Tenant of the scan persona the write referenced (the would-be attacker tenant). */
+  readonly granteeTenant: string
+  readonly granteeHandle: string
+}
+
+/** Classify one request frame; `null` unless it is a privileged create/replace write naming a foreign-tenant persona. */
+export function crossTenantPersonaGrant(
+  frame: {
+    readonly method: string
+    readonly pathAndQuery: string
+    readonly body: string | null
+    readonly actorTenant: string | null | undefined
+    readonly actorPrivileged: boolean
+  },
+  index: ScanPersonaIdentityIndex,
+): CrossTenantPersonaGrant | null {
+  const grantor = normTenant(frame.actorTenant)
+  if (!frame.actorPrivileged || !grantor || index.size === 0) return null
+  if (!GRANT_METHODS.has(frame.method.toUpperCase())) return null
+  for (const v of frameValues(frame.pathAndQuery, frame.body)) {
+    const hit = index.get(v)
+    if (hit && hit.tenant !== grantor)
+      return { grantorTenant: grantor, granteeTenant: hit.tenant, granteeHandle: hit.handle }
+  }
+  return null
+}
+
+/** Run-scoped tainted `(victimTenant -> attackerTenant)` pairs, keyed by the run `HostFactLog` (kernel file untouched). */
+const taintLedger = new WeakMap<HostFactLog, Map<string, string>>()
+const pairKey = (victim: string, attacker: string): string =>
+  `${normTenant(victim)}\u0000${normTenant(attacker)}`
+
+export function markTenantPairTainted(
+  log: HostFactLog,
+  victimTenant: string,
+  attackerTenant: string,
+  exchangeId: string,
+): void {
+  if (!normTenant(victimTenant) || normTenant(victimTenant) === normTenant(attackerTenant)) return
+  let pairs = taintLedger.get(log)
+  if (!pairs) taintLedger.set(log, (pairs = new Map()))
+  const key = pairKey(victimTenant, attackerTenant)
+  if (!pairs.has(key)) pairs.set(key, exchangeId)
+}
+
+/** Exchange id that tainted `(victimTenant -> attackerTenant)` in the run ledger, else `null`. */
+export function tenantPairTaintSource(
+  log: HostFactLog,
+  victimTenant: string,
+  attackerTenant: string,
+): string | null {
+  return taintLedger.get(log)?.get(pairKey(victimTenant, attackerTenant)) ?? null
+}
+
+/** Exchange that poisoned `victim -> attacker` isolation: the ledger first, else a scan of recorded `2xx` grants. */
+export function tenantIsolationPoisoning(
+  log: HostFactLog,
+  personas: ReadonlyMap<string, ResolvedPersona>,
+  victimTenant: string,
+  attackerTenant: string,
+): string | null {
+  const victim = normTenant(victimTenant)
+  const attacker = normTenant(attackerTenant)
+  if (!victim || !attacker || victim === attacker) return null
+  const marked = tenantPairTaintSource(log, victim, attacker)
+  if (marked) return marked
+  const index = scanPersonaIdentityIndex(personas.values())
+  for (const f of log.orderedExchanges()) {
+    if (f.status === null || f.status < 200 || f.status >= 300) continue
+    const p = f.actor ? personas.get(f.actor) : undefined
+    const grant = crossTenantPersonaGrant(
+      {
+        method: f.method,
+        pathAndQuery: f.pathAndQuery,
+        body: f.rawRequestBody,
+        actorTenant: p?.tenantRef ?? f.actorTenant,
+        actorPrivileged: isGrantorPrivilege(p?.privilege ?? f.actorPrivilege ?? f.actorRole),
+      },
+      index,
+    )
+    if (grant && grant.grantorTenant === victim && grant.granteeTenant === attacker) {
+      markTenantPairTainted(log, victim, attacker, f.exchangeId)
+      return f.exchangeId
+    }
+  }
+  return null
+}
 
 function rebindings(
   tpl: CompiledRequestTemplate,
@@ -428,6 +596,21 @@ export async function replayTraceWithHostCanaries(
 ): Promise<WitnessReplayResult> {
   const plan = planTrace(input)
   if (isFailure(plan)) return plan
+  const tenantOf = (h: string | null): string => input.personas.get(h ?? '')?.tenantRef ?? ''
+  const poisonedBy = tenantIsolationPoisoning(
+    input.sourceLog,
+    input.personas,
+    tenantOf(plan.victimPersona),
+    tenantOf(plan.terminal.persona),
+  )
+  if (poisonedBy)
+    return fail(
+      'tenant_isolation_poisoned_by_prior_invite',
+      `prior exchange ${poisonedBy}: a privileged persona of ${plan.victimPersona}'s tenant granted ` +
+        `${plan.terminal.persona}'s tenant a legitimate relation (invite/membership/share) earlier in this run, so ` +
+        'this cross-tenant access is authorized and cannot witness broken isolation; test with never-invited personas',
+      plan.terminal.tpl.operationKey,
+    )
   const total = Math.max(
     1,
     Math.min(WITNESS_REPLAY_ROUNDS, Math.floor(input.rounds ?? WITNESS_REPLAY_ROUNDS)),
