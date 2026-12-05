@@ -9,7 +9,8 @@
  * Per class:
  *   - `premise_gap`: the UNCHANGED kernel must confirm the saved KIS with a host-bound role premise substituted, AND a
  *     P1 (same-tenant lower-role 403) / P2 (higher-rank principal state readback changed) / P3 (static guard
- *     asymmetry) witness must hold. A plain `member 200 / anon 401` route with no witness drops.
+ *     asymmetry) witness must hold. A plain `member 200 / anon 401` route with no witness drops. A READ probe has no
+ *     role-defining effect, so its counterfactual premise is a target `whitebox_guard` bound to the P3/P1 witness.
  *   - `unseedable_custody`: cross-tenant 2xx on a victim-owned ledger entity absent from the attacker baseline, plus
  *     a same-operation anonymous 401/403 or a host-recorded independent witness exchange.
  *   - `safety_blocked_destructive`: never on an unsent probe alone; needs a live sibling 2xx, an anonymous 401/403 on
@@ -23,11 +24,17 @@ import {
   type LeadAdmitClass,
   type LeadHostExchange,
   type LeadRejectClass,
+  type LeadStaticGuardAsymmetry,
   type LeadWitness,
   type RejectedVerifyCandidate,
 } from '../../../lead.ts'
 import { intraTenantRoleRank } from '../../kernel/oracles/intra-tenant-rbac-helpers.ts'
-import type { KernelInputSnapshotV1 } from '../replay/kernel-input-snapshot.ts'
+import type { IntraTenantRolePremise } from '../../kernel/oracles/intra-tenant-rbac.ts'
+import { buildOracleFactGraph, oracleFactId } from '../../kernel/oracles/tenancy-visibility.ts'
+import {
+  hydrateIntraTenantRbacInput,
+  type KernelInputSnapshotV1,
+} from '../replay/kernel-input-snapshot.ts'
 import {
   bindHostRolePremise,
   evaluateCounterfactualPremiseKernel,
@@ -145,15 +152,19 @@ function witnessP2(c: LeadCandidate, probe: LeadHostExchange): LeadWitness | nul
 }
 
 /** P3: a static guard asymmetry on the same operation requires roles all ranked above the probe actor. */
-function witnessP3(c: LeadCandidate, probe: LeadHostExchange): LeadWitness | null {
+function p3Guard(c: LeadCandidate, probe: LeadHostExchange): LeadStaticGuardAsymmetry | undefined {
   const actorRank = rank(probe.actorRole)
-  const hit = (c.staticGuards ?? []).find(
+  return (c.staticGuards ?? []).find(
     g =>
       g.operationKey === c.operationKey &&
       g.requiredRoles.length > 0 &&
       g.requiredRoles.every(r => rank(r) >= 0 && rank(r) > actorRank),
   )
-  return hit ? { kind: 'P3_static_guard_asymmetry', exchangeIds: [probe.exchangeId] } : null
+}
+function witnessP3(c: LeadCandidate, probe: LeadHostExchange): LeadWitness | null {
+  return p3Guard(c, probe)
+    ? { kind: 'P3_static_guard_asymmetry', exchangeIds: [probe.exchangeId] }
+    : null
 }
 
 function premiseEffect(c: LeadCandidate, snapshot: KernelInputSnapshotV1): HostRoleEffect | null {
@@ -175,14 +186,69 @@ function admitPremiseGap(c: LeadCandidate, probe: LeadHostExchange): LeadWitness
   const rejected = prior
     ? { ...snapshot, policyPremise: { ...prior, hostVerified: false } }
     : snapshot
-  const edited = effect ? bindHostRolePremise(rejected, () => effect) : null
-  if (!edited) return 'premise_unsubstitutable'
-  if (!evaluateCounterfactualPremiseKernel(snapshot, edited.policyPremise).confirmed)
-    return 'counterfactual_not_confirmed'
   const w = [witnessP1(c, probe), witnessP2(c, probe), witnessP3(c, probe)].filter(
     (x): x is LeadWitness => x !== null,
   )
+  const edited = effect ? bindHostRolePremise(rejected, () => effect)?.policyPremise : null
+  // Read probes carry no role-defining effect: derive the counterfactual premise from the P3/P1 witness instead.
+  const premise = edited ?? (effect ? null : witnessedReadPremise(c, probe, snapshot))
+  if (!premise) return 'premise_unsubstitutable'
+  if (!evaluateCounterfactualPremiseKernel(snapshot, premise).confirmed)
+    return 'counterfactual_not_confirmed'
   return w.length > 0 ? w : 'no_independent_witness'
+}
+
+/** Probe operation key exactly as the kernel derives it (`buildOracleFactGraph`). */
+function kernelOperationKey(s: KernelInputSnapshotV1): string | null {
+  const p = hydrateIntraTenantRbacInput(s).probeExchange
+  return buildOracleFactGraph([p]).exchangesById.get(oracleFactId(p))?.operationKey ?? null
+}
+
+/**
+ * Counterfactual target-scope `whitebox_guard` premise for a READ probe, bound to an independent host witness:
+ * P3 (static guard asymmetry -> its lowest required role) or P1 (same-tenant lower-role 403 -> lowest recorded role
+ * above the actor). Never a verdict: the UNCHANGED kernel must still confirm probe, controls, and tenancy with it.
+ */
+function witnessedReadPremise(
+  c: LeadCandidate,
+  probe: LeadHostExchange,
+  s: KernelInputSnapshotV1,
+): IntraTenantRolePremise | null {
+  if (!READ_METHODS.has(probe.method.trim().toUpperCase())) return null
+  const snapProbe = s.facts.find(f => f.exchangeId === s.claims.probe)
+  const operationKey = kernelOperationKey(s)
+  if (!snapProbe || !READ_METHODS.has(snapProbe.method.trim().toUpperCase()) || !operationKey)
+    return null
+  const actorRank = rank(probe.actorRole),
+    tenant = norm(probe.actorTenant)
+  const lowestAbove = (roles: readonly (string | null | undefined)[]): string | undefined =>
+    roles
+      .map(r => norm(r))
+      .filter(r => r && rank(r) >= 0 && rank(r) > actorRank)
+      .sort((a, b) => rank(a) - rank(b))[0]
+  const p3 = p3Guard(c, probe),
+    p1 = p3 ? null : witnessP1(c, probe)
+  const via = p3 ? 'P3_static_guard_asymmetry' : p1 ? 'P1_lower_role_denied' : null
+  const requiredRole = p3
+    ? lowestAbove(p3.requiredRoles)
+    : p1
+      ? lowestAbove([
+          ...s.facts.filter(f => norm(f.actorTenant) === tenant).map(f => f.actorRole),
+          ...s.personas.map(p => p.role),
+        ])
+      : undefined
+  if (!via || !requiredRole) return null
+  return {
+    kind: 'whitebox_guard',
+    hostVerified: true,
+    operationKey,
+    requiredRole,
+    file: `host-witness:${via}`,
+    line: 1,
+    symbol: p1?.exchangeIds[1] ?? probe.exchangeId,
+    guardPattern: requiredRole,
+    scope: 'target',
+  }
 }
 
 function admitCustody(c: LeadCandidate, probe: LeadHostExchange): LeadWitness[] | string {
