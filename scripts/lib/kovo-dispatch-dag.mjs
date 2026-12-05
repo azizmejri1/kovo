@@ -347,8 +347,19 @@ export async function runAutoRepair(
 }
 
 /**
+ * Pool for an auto-repair re-dispatch: `auto` (freest headless worker; dispatch resumes a clean
+ * agents/<stream> from its tip) unless the run is local-only (`--pool local` / KOVO_POOL_OFF=1) or the
+ * local rebase left the worktree in an unknown/dirty state (neither clean nor an aborted conflict).
+ */
+export function repairPoolFor({ rebase, pool, env = {} }) {
+  if (env.KOVO_POOL_OFF === '1' || pool === 'local') return 'local'
+  if (!rebase || (!rebase.ok && !rebase.conflict)) return 'local'
+  return 'auto' // never 'remote': a resume pinned by a late dirty edit must still fall back local
+}
+
+/**
  * `--auto-repair` for one merge-failed implement row of an executed plan. `dispatchRepair(opts)` runs a
- * single-job local implement plan (auto-merge on, auto-repair off) and resolves `{ rows }`.
+ * single-job implement plan (auto-merge on, auto-repair off; pool from repairPoolFor) and resolves `{ rows }`.
  */
 export async function repairMergeFailedRow(row, deps) {
   const {
@@ -364,8 +375,18 @@ export async function repairMergeFailedRow(row, deps) {
   const job = plan.jobs.find(j => j.stream === row.stream)
   const tmp = mkdtempSync(join(tmpdir(), 'kovo-dispatch-repair-'))
   const { repoRoot, baseSha } = plan
-  const rebase = () =>
-    rebaseStream({ repoRoot, branch: row.branch, worktree: job.local.worktree, baseSha, env, git })
+  let lastRebase = null
+  const rebase = async () => {
+    lastRebase = await rebaseStream({
+      repoRoot,
+      branch: row.branch,
+      worktree: job.local.worktree,
+      baseSha,
+      env,
+      git,
+    })
+    return lastRebase
+  }
   const remerge = async () => {
     const merged = await runDeferredMerges([row.branch], {
       repoRoot,
@@ -384,7 +405,7 @@ export async function repairMergeFailedRow(row, deps) {
     const timeoutSec = plan.timeoutSec ?? undefined
     const { rows } = await dispatchRepair({
       jobs,
-      pool: 'local',
+      pool: repairPoolFor({ rebase: lastRebase, pool: deps.pool ?? plan.pool, env }),
       autoMerge: true,
       autoRepair: 0,
       timeoutSec,
