@@ -1191,6 +1191,7 @@ describe('static route matrix over a synthetic monorepo', () => {
   test('sibling diff stays sub-second on a 4k-route shared cohort (run-scale event-loop guard)', () => {
     // Layer-2 org-in-a-box regression: per-sibling credential-path rescans made this O(routes x cohort) with a costly
     // predicate, blocking the host event loop for seconds (keep-alive resets -> Web-RPC `fetch failed`).
+    // Cohort votes now read precomputed tallies (~20ms here); the budget leaves headroom for gate CPU contention.
     const file = 'src/routes/api.ts', group = 'big:src/routes/api.ts#router'
     const sink = [{ tag: 'db_query_or_orm' as const, callee: 'db.find', file, line: 1 }]
     const auth = { name: 'requireAuth', role: 'auth' as const, strength: 'validated' as const, scope: 'router' as const, file, line: 1 }
@@ -1204,7 +1205,7 @@ describe('static route matrix over a synthetic monorepo', () => {
     const out = diffSiblingGuards(routes)
     const ms = performance.now() - t0
     assert.deepEqual(out.filter(a => a.type === 'missing_auth_vs_siblings').map(a => a.path), ['/api/items/r0'])
-    assert.ok(ms < 1500, `diffSiblingGuards took ${Math.round(ms)}ms for 4000 routes`)
+    assert.ok(ms < 500, `diffSiblingGuards took ${Math.round(ms)}ms for 4000 routes`)
   })
 })
 

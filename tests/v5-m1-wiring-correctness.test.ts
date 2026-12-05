@@ -441,11 +441,21 @@ test('M1.1: Execution attaches storage to broker, browser and grant, and mints v
   assert.equal(check.found, true, 'grant.mintCanary must register the token with the broker')
 })
 
-test('M1.1: Execution constructs broker/browser with the run store and hydrates grant storage + canary broker', () => {
-  // Broker/browser construction and grant hydration.
-  assert.ok(/new ScopedBrowser\(this\.broker, \{ storage \}\)/.test(executionSource))
-  assert.ok(/createBroker\(\{ storage, canaryBroker: this\.canaryBroker \}\)/.test(executionSource))
+test('M1.1: Execution constructs broker/browser with the run store and hydrates grant storage + canary broker', (t) => {
+  // Construction moved to the composition root (`composeExecutionServices`); Execution only adopts the composed services.
+  assert.ok(/this\.runtime\.composeExecutionServices\(storage, options, createBroker\)/.test(executionSource))
+  assert.ok(/this\.runtime\.composeRun\(/.test(executionSource), 'Execution must delegate per-run wiring to composeRun')
   assert.ok(/storage: this\.storage,\s*canaryBroker: this\.canaryBroker,/.test(executionSource))
+
+  const storage = makeStore(t)
+  const execution = new Execution(storage)
+  t.after(() => execution.stop())
+  const browser = execution.browser as unknown as { broker: unknown; options: { storage?: unknown } }
+  const brokerOptions = (execution.broker as unknown as { options: { storage?: unknown; canaryBroker?: unknown } }).options
+  assert.equal(browser.broker, execution.broker, 'ScopedBrowser must wrap the composed broker')
+  assert.equal(browser.options.storage, storage, 'ScopedBrowser must receive the run store')
+  assert.equal(brokerOptions.storage, storage, 'createBroker must receive the run store')
+  assert.equal(brokerOptions.canaryBroker, execution.canaryBroker, 'createBroker must receive the composed canary broker')
 })
 
 // ============================================================================
