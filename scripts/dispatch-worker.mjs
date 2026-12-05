@@ -11,8 +11,10 @@
  *  - Option 3 (pinned-model watchdog): `--tier standard` spawns `claude` with
  *    the three fallback kill-switch env vars, never passes `--fallback-model`,
  *    and inspects every `stream-json` / `json` frame live. Any model downgrade
- *    (assistant/init/modelUsage/canonicalModel not matching
- *    `--expected-model`), `safety_stops > 0`, `is_error`, a refusal stop,
+ *    on a ROOT frame (assistant/init/modelUsage/canonicalModel not matching
+ *    `--expected-model`), a non-Claude model on a subagent frame (`parent_tool_use_id`
+ *    set; any `claude-*` model is allowed there and tracked in `subagentModels`),
+ *    `safety_stops > 0` / `fallback_credit` on ANY frame, `is_error`, a refusal stop,
  *    `usage.fallback_credit != null`, or a non-clean exit kills the child,
  *    preserves the worktree untouched, writes `.kovo-handoff.json`, and
  *    escalates (`--fallback handoff` -> exit 42; `--fallback opencode` ->
@@ -36,7 +38,8 @@
  *    `src/server/*.ts` file the prompt names). Disable with `--no-preamble`.
  *
  *  - Read-only research (`--mode research`): same pinned-model watchdog and escalation
- *    ladder as `review` (`--safe-mode --tools "Read,Grep,Glob"`, no velocity preamble),
+ *    ladder as `review` (`--safe-mode --tools "Read,Grep,Glob,Agent"` plus a read-only
+ *    `--agents` explorer subagent, no write/Bash tools, no velocity preamble),
  *    but aimed at ANY repo directory (typically a main checkout, no scratch worktree).
  *    Its `.kovo-handoff.json` is written OUTSIDE the repo (`$KOVO_DISPATCH_RESEARCH_HANDOFF_DIR`,
  *    default `$TMPDIR/kovo-research-handoffs/`) so a refusal never dirties a tracked tree,
@@ -87,6 +90,23 @@ export const NEXT_TIER = 'gemini-neon'
 export const TERTIARY_TIER = OPENCODE_MODEL
 export const SECURITY_ADJACENT_REASON = 'pre-routed:security-adjacent'
 export const REVIEW_TOOLS = 'Read,Grep,Glob'
+/**
+ * research mode: read-only tools + `Agent`. `--tools` bounds EVERY subagent's tool pool too (built-in
+ * `Explore`/`general-purpose` subagents only see Read/Grep/Glob/Agent), so research stays write/Bash-free.
+ * The explicit read-only `explorer` (`--agents`) is belt-and-braces: current CLIs drop custom agents under `--safe-mode`.
+ */
+export const RESEARCH_TOOLS = `${REVIEW_TOOLS},Agent`
+export const RESEARCH_AGENTS = Object.freeze({
+  explorer: Object.freeze({
+    description: 'Read-only parallel codebase explorer',
+    prompt:
+      'You are a read-only codebase explorer. Locate code with Read, Grep, and Glob and report concise findings (file:line). ' +
+      'Never modify anything.',
+    tools: Object.freeze(REVIEW_TOOLS.split(',')),
+  }),
+})
+/** Subagent frames (`parent_tool_use_id` set) may run any Anthropic Claude model, never a foreign one. */
+export const SUBAGENT_MODEL_RE = /^claude-/i
 /** Default out-of-repo directory for `--mode research` handoff records. */
 export const RESEARCH_HANDOFF_DIRNAME = 'kovo-research-handoffs'
 /** Prefix for the OpenCode fallback prompt of a read-only research dispatch. */
@@ -141,7 +161,8 @@ Options:
   --prompt-file <path>                 Read the task prompt from a UTF-8 file.
   --expected-model <id>                Pinned model id (default: ${DEFAULT_EXPECTED_MODEL}).
   --mode <implement|review|research>   implement: --permission-mode bypassPermissions;
-                                       review/research: --safe-mode --tools "${REVIEW_TOOLS}" (read-only,
+                                       review: --safe-mode --tools "${REVIEW_TOOLS}"; research: --safe-mode
+                                       --tools "${RESEARCH_TOOLS}" + a read-only --agents explorer (read-only,
                                        no velocity preamble). research writes ${HANDOFF_FILENAME} outside
                                        the repo (default $TMPDIR/${RESEARCH_HANDOFF_DIRNAME}/) (default: implement).
   --fallback <handoff|opencode>        On violation: handoff -> write ${HANDOFF_FILENAME}, exit ${HANDOFF_EXIT_CODE};
@@ -355,9 +376,11 @@ export function resolveWorkerEnv(baseEnv = process.env) {
 export function buildClaudeInvocation({ mode = 'implement', worktree, prompt, baseEnv = process.env, claudeBin = 'claude' }) {
   assertChoice('--mode', mode, MODES)
   const modeArgs =
-    READ_ONLY_MODES.includes(mode)
-      ? ['--safe-mode', '--tools', REVIEW_TOOLS]
-      : ['--permission-mode', 'bypassPermissions']
+    mode === 'research'
+      ? ['--safe-mode', '--tools', RESEARCH_TOOLS, '--agents', JSON.stringify(RESEARCH_AGENTS)]
+      : READ_ONLY_MODES.includes(mode)
+        ? ['--safe-mode', '--tools', REVIEW_TOOLS]
+        : ['--permission-mode', 'bypassPermissions']
   const args = ['-p', ...modeArgs, '--no-session-persistence', '--model', 'opus', '--output-format', 'stream-json', '--verbose']
   const envOverrides = { ...CLAUDE_KILL_SWITCH_ENV }
   const workerEnv = resolveWorkerEnv(baseEnv)
@@ -497,6 +520,9 @@ export function buildVelocityPreamble(prompt, { worktree, readFile = (p) => read
     `- NEVER run the full \`scripts/worker-gate.sh\`; the merge gate runs it once on the merged tree. Validate with ${validate.join(' + ')}.`,
     '- `node_modules` / `worker/node_modules` symlinks are excluded via `.git/info/exclude`; do not spend turns removing them unless `git status --short` lists them as untracked.',
     '- Before committing, run `npm run fmt:write` (oxfmt on your new / already-canonical changed files) then `npm run fmt:check`; in legacy files only wrap the lines you add to <=140 chars — never mass-reformat untouched files.',
+    '- Subagents enabled: fast Haiku/Sonnet `Explore` for parallel reads/greps; parallel `Agent` subagents for >=4 disjoint files ' +
+      'with strictly non-overlapping file paths.',
+    '  Run `tsc`/tests ONCE after they all return (never inside each subagent).',
     `- Test parallelism is capped (\`KOVO_FAST_TEST_JOBS=${workerEnv.KOVO_FAST_TEST_JOBS}\`) so worker runs never starve the main merge gate.`,
   ]
   if (headroom.length > 0) {
@@ -530,6 +556,7 @@ export function prepareWorkerPrompt(prompt, opts, { worktree, exists = existsSyn
 export function buildHandoffRecord({
   reason,
   detectedModels = [],
+  subagentModels = [],
   safetyStops = 0,
   fallbackCredit = null,
   tier,
@@ -557,6 +584,7 @@ export function buildHandoffRecord({
     claudeExitCode,
     createdAt: now.toISOString(),
   }
+  if (subagentModels.length > 0) record.subagentModels = [...subagentModels]
   if (promptFile !== undefined) record.promptFile = resolve(promptFile)
   if (typeof prompt === 'string') record.promptSha256 = createHash('sha256').update(prompt).digest('hex')
   return record
@@ -595,6 +623,7 @@ export function createFrameInspector(expectedModel = DEFAULT_EXPECTED_MODEL) {
   const state = {
     frames: 0,
     detectedModels: [],
+    subagentModels: [],
     safetyStops: 0,
     fallbackCredit: null,
     sawResult: false,
@@ -611,33 +640,57 @@ export function createFrameInspector(expectedModel = DEFAULT_EXPECTED_MODEL) {
     noteModel(m)
     if (!isExpectedModel(m, expectedModel)) reasons.push(`model-mismatch:${where}:${m}`)
   }
+  // Subagent frames may run any Claude model (fast Explore/Agent subagents); never a foreign one.
+  const checkSubagentModel = (m, where, reasons) => {
+    if (typeof m !== 'string' || !m) return
+    if (!SUBAGENT_MODEL_RE.test(m)) {
+      noteModel(m)
+      reasons.push(`model-mismatch:subagent.${where}:${m}`)
+    } else if (!state.subagentModels.includes(m)) {
+      state.subagentModels.push(m)
+    }
+  }
+  // Root `modelUsage` aggregates subagent usage too: a non-pinned key passes only when it was
+  // already observed on a subagent frame (a silent root downgrade never appears there).
+  const checkUsageModel = (m, where, reasons) => {
+    if (typeof m !== 'string' || !m || isExpectedModel(m, expectedModel)) return checkModel(m, where, reasons)
+    if (state.subagentModels.some((s) => isExpectedModel(m, s) || isExpectedModel(s, m))) return
+    checkModel(m, where, reasons)
+  }
+  // safety_stops / fallback_credit are enforced on EVERY frame (root and subagent).
+  const checkStops = (frame, reasons) => {
+    const usages = [frame, frame.usage, frame.message?.usage]
+    const stops = Math.max(0, ...usages.map((u) => finiteNumber(u?.safety_stops) ?? 0))
+    if (stops > 0) {
+      state.safetyStops = Math.max(state.safetyStops, stops)
+      reasons.push(`safety_stops:${stops}`)
+    }
+    const credit = usages.map((u) => u?.fallback_credit).find((c) => c != null)
+    if (credit != null) {
+      state.fallbackCredit = credit
+      reasons.push('fallback_credit')
+    }
+  }
 
   function inspectOne(frame) {
     if (!frame || typeof frame !== 'object') return
     state.frames++
     const reasons = []
     const type = frame.type
+    const isSubagentFrame = typeof frame.parent_tool_use_id === 'string' && frame.parent_tool_use_id.length > 0
+    const check = isSubagentFrame ? checkSubagentModel : checkModel
 
-    if (type === 'system' && frame.subtype === 'init') checkModel(frame.model, 'init', reasons)
-    if (type === 'assistant') checkModel(frame.message?.model, 'assistant', reasons)
+    if (type === 'system' && frame.subtype === 'init') check(frame.model, 'init', reasons)
+    if (type === 'assistant') check(frame.message?.model, 'assistant', reasons)
     if (type === 'stream_event' && frame.event?.type === 'message_start') {
-      checkModel(frame.event.message?.model, 'stream_event', reasons)
+      check(frame.event.message?.model, 'stream_event', reasons)
     }
-    checkModel(frame.canonicalModel, `${type ?? 'frame'}.canonicalModel`, reasons)
+    check(frame.canonicalModel, `${type ?? 'frame'}.canonicalModel`, reasons)
+    checkStops(frame, reasons)
 
-    if (type === 'result') {
+    if (type === 'result' && !isSubagentFrame) {
       state.sawResult = true
       if (typeof frame.result === 'string') state.resultText = frame.result
-      const stops = finiteNumber(frame.safety_stops) ?? finiteNumber(frame.usage?.safety_stops) ?? 0
-      if (stops > 0) {
-        state.safetyStops = stops
-        reasons.push(`safety_stops:${stops}`)
-      }
-      const credit = frame.usage?.fallback_credit ?? frame.fallback_credit
-      if (credit != null) {
-        state.fallbackCredit = credit
-        reasons.push('fallback_credit')
-      }
       const subtype = typeof frame.subtype === 'string' ? frame.subtype : ''
       if (frame.is_error === true) {
         reasons.push(`is_error:${subtype || 'unknown'}`)
@@ -647,8 +700,8 @@ export function createFrameInspector(expectedModel = DEFAULT_EXPECTED_MODEL) {
       if (frame.stop_reason === 'refusal') reasons.push('stop_reason:refusal')
       if (frame.modelUsage && typeof frame.modelUsage === 'object') {
         for (const [key, entry] of Object.entries(frame.modelUsage)) {
-          checkModel(key, 'modelUsage', reasons)
-          checkModel(entry?.canonicalModel, 'modelUsage.canonicalModel', reasons)
+          checkUsageModel(key, 'modelUsage', reasons)
+          checkUsageModel(entry?.canonicalModel, 'modelUsage.canonicalModel', reasons)
         }
       }
       if (reasons.length === 0) state.sawCleanResult = true
@@ -1424,7 +1477,9 @@ export async function runDispatch(options, deps = {}) {
     const { violation, exitCode, state, mem } = run
     if (mem.oom) return { action: 'oom', reason: `oom-kill:${mem.unit}`, ...oomResult(mem) }
     if (!violation) {
-      note(`[dispatch-worker] clean ${opts.expectedModel} session (models: ${state.detectedModels.join(', ') || 'none'})${retriedReason ? ' after a transient retry' : ''}`)
+      const subagents = state.subagentModels.length > 0 ? `; subagents: ${state.subagentModels.join(', ')}` : ''
+      const models = `${state.detectedModels.join(', ') || 'none'}${subagents}`
+      note(`[dispatch-worker] clean ${opts.expectedModel} session (models: ${models})${retriedReason ? ' after a transient retry' : ''}`)
       return { exitCode: 0, action: 'claude', memPeak, ...(retriedReason ? { retriedReason } : {}) }
     }
     if (violation.reason === 'dispatcher-aborted') {
@@ -1436,6 +1491,7 @@ export async function runDispatch(options, deps = {}) {
         ...handoffBase,
         reason: retriedReason ? `${violation.reason} (after transient retry: ${retriedReason})` : violation.reason,
         detectedModels: state.detectedModels,
+        subagentModels: state.subagentModels,
         safetyStops: state.safetyStops,
         fallbackCredit: state.fallbackCredit,
         claudeExitCode: exitCode,
