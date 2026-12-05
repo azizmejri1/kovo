@@ -114,8 +114,12 @@ export function unwoundCallEntry(callId: string, action: { readonly tool: string
   return toTurnEntry(callId, tool, args, JSON.stringify({ ok: false, error: 'TURN_UNWOUND', ...turnErrorDetail(err) }))
 }
 
-/** Per-string ceiling so a single huge response body or reasoning dump cannot bloat the session DB. */
-export const MAX_TRANSCRIPT_STRING_CHARS = 16_000
+/**
+ * Per-string physical OOM guard so a single huge response body or reasoning dump cannot bloat the session DB. Sized
+ * so ordinary tool outputs (repo_search pages, code_graph slices, HTTP bodies) persist intact instead of being
+ * mangled at 16 KB; anything larger is cut with an explicit `[truncated N chars]` marker (never silently).
+ */
+export const MAX_TRANSCRIPT_STRING_CHARS = 64_000 // kovo-cap: physical:TRANSCRIPT_STRING_OOM_GUARD
 const MAX_ARG_DEPTH = 8
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._-]{1,160}$/
 

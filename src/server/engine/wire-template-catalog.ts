@@ -80,8 +80,20 @@ export interface WireExemplarCaptureInput {
   readonly secrets?: readonly NamedSecret[]
 }
 
-const DEFAULT_MAX_EXEMPLARS = 200
-const MAX_QUERY_CHARS = 600
+/**
+ * Catalog memory guard. Reaching it never silently drops later routes: richness-based eviction (below) keeps the
+ * richest, most distinct method+path+auth+status exemplars and counts every eviction / rejection in `stats()`.
+ */
+const DEFAULT_MAX_EXEMPLARS = 200 // kovo-cap: physical:WIRE_CATALOG_MEMORY_GUARD
+/** GraphQL query skeleton ceiling: large enough for real fragment-heavy documents, bounded against OOM. */
+const MAX_QUERY_CHARS = 4_096 // kovo-cap: physical:WIRE_QUERY_SKELETON_OOM_GUARD
+/**
+ * Keep-score weights for eviction (each above the max `exemplarRichness`, 84): covering a route no other exemplar
+ * covers dominates, then a distinct auth context (persona) on that route, then a distinct status class.
+ */
+const DISTINCT_ROUTE_WEIGHT = 400
+const DISTINCT_AUTH_WEIGHT = 200
+const DISTINCT_STATUS_WEIGHT = 100
 const MAX_SKELETON_DEPTH = 8
 const MAX_SKELETON_KEYS = 24
 const MAX_SKELETON_ARRAY = 4
@@ -319,6 +331,36 @@ function exemplarRichness(ex: WireExemplar): number {
   return score
 }
 
+/** Eviction / rejection accounting: a full catalog never drops an exemplar without counting it. */
+interface WireCatalogStats {
+  readonly size: number
+  readonly maxExemplars: number
+  /** Stored exemplars displaced by a richer / more distinct newcomer. */
+  readonly evicted: number
+  /** Newcomers refused because every stored exemplar kept a higher keep-score. */
+  readonly rejected: number
+}
+
+const routeIdentity = (ex: WireExemplar): string => `${ex.origin}|${ex.method}|${ex.pathTemplate}`
+const authIdentity = (ex: WireExemplar): string => `${routeIdentity(ex)}|${ex.personaLabel.toLowerCase()}`
+const statusIdentity = (ex: WireExemplar): string => `${routeIdentity(ex)}|${Math.floor(ex.responseStatus / 100)}`
+
+function bump(counts: Map<string, number>, key: string, by: number): void {
+  counts.set(key, (counts.get(key) ?? 0) + by)
+}
+
+/**
+ * Keep-score of `ex` given identity counts over the catalog (`ex` included when stored): richness plus a bonus for
+ * each identity (route, route+auth, route+status class) that only `ex` covers.
+ */
+function keepScore(ex: WireExemplar, counts: ReadonlyMap<string, number>, selfCounted: boolean): number {
+  const solo = (key: string): boolean => (counts.get(key) ?? 0) <= (selfCounted ? 1 : 0)
+  return exemplarRichness(ex)
+    + (solo(routeIdentity(ex)) ? DISTINCT_ROUTE_WEIGHT : 0)
+    + (solo(authIdentity(ex)) ? DISTINCT_AUTH_WEIGHT : 0)
+    + (solo(statusIdentity(ex)) ? DISTINCT_STATUS_WEIGHT : 0)
+}
+
 export class WireTemplateCatalog {
   private readonly exemplars = new Map<string, WireExemplar>()
   private readonly maxExemplars: number
@@ -326,6 +368,8 @@ export class WireTemplateCatalog {
   private readonly runtime: RuntimeEnv
   private readonly scope = new RunScope()
   private lastRecordedAt: number | null = null
+  private evicted = 0
+  private rejected = 0
 
   constructor(opts: { readonly maxExemplars?: number; readonly runtime?: RuntimeEnv } = {}) {
     this.maxExemplars = Math.max(16, opts.maxExemplars ?? DEFAULT_MAX_EXEMPLARS)
@@ -336,6 +380,37 @@ export class WireTemplateCatalog {
 
   get size(): number {
     return this.exemplars.size
+  }
+
+  /** Structured capacity telemetry (size, ceiling, evictions, rejections). */
+  stats(): WireCatalogStats {
+    return { size: this.exemplars.size, maxExemplars: this.maxExemplars, evicted: this.evicted, rejected: this.rejected }
+  }
+
+  /**
+   * Richness-based eviction at the memory guard: displace the stored exemplar with the lowest keep-score (oldest on
+   * ties) when the newcomer scores strictly higher; otherwise refuse the newcomer. Both outcomes are counted.
+   */
+  private makeRoomFor(candidate: WireExemplar): boolean {
+    const counts = new Map<string, number>()
+    for (const ex of this.exemplars.values()) {
+      bump(counts, routeIdentity(ex), 1)
+      bump(counts, authIdentity(ex), 1)
+      bump(counts, statusIdentity(ex), 1)
+    }
+    let victimKey: string | undefined
+    let victimScore = Number.POSITIVE_INFINITY
+    for (const [key, ex] of this.exemplars) {
+      const score = keepScore(ex, counts, true)
+      if (score < victimScore) { victimScore = score; victimKey = key }
+    }
+    if (victimKey === undefined || keepScore(candidate, counts, false) <= victimScore) {
+      this.rejected += 1
+      return false
+    }
+    this.exemplars.delete(victimKey)
+    this.evicted += 1
+    return true
   }
 
   /** Clock time (from the injected `RuntimeEnv`) of the last stored or upgraded exemplar. */
@@ -400,7 +475,7 @@ export class WireTemplateCatalog {
       }
       return this.exemplars.get(key)!
     }
-    if (this.exemplars.size >= this.maxExemplars) return null
+    if (this.exemplars.size >= this.maxExemplars && !this.makeRoomFor(exemplar)) return null
     this.exemplars.set(key, exemplar)
     this.lastRecordedAt = this.runtime.now()
     for (const fn of this.listeners) fn(exemplar)

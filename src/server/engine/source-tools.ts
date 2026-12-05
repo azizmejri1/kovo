@@ -105,9 +105,62 @@ const MAX_GREP_RETAINED_MATCHES = 20_000
 const MAX_GREP_FILES = 6000
 const MAX_GREP_SNIPPET_CHARS = 180
 const MAX_QUERY_CHARS = 200
+/**
+ * Hard physical ceiling on one tool result's serialized bytes, equal to the durable transcript's per-string OOM guard
+ * (`MAX_TRANSCRIPT_STRING_CHARS`) so a budgeted result is never re-mangled when the transcript persists it.
+ */
+const TOOL_RESULT_HARD_CEILING_BYTES = 64_000
+/** Smallest honoured `toolResultBytes`: one result envelope plus a usable page always fits. */
+const TOOL_RESULT_FLOOR_BYTES = 1024
+/** grep_source default result budget: ~60 snippets fit the smallest downstream tool-result clip (16 KB hunter guard). */
+const GREP_RESULT_DEFAULT_BYTES = 16 * 1024
+/** Directory-listing default result budget (120 paths per page). */
+const DIR_RESULT_DEFAULT_BYTES = 24 * 1024
+/** Bytes reserved for the read_source envelope (path, line numbers, appRoot, hint) around the content window. */
+const READ_ENVELOPE_RESERVE_BYTES = 2 * 1024
 const EXCLUDED_DIRS: ReadonlySet<string> = new Set([
   'node_modules', '.git', 'dist', 'build', '.next', 'coverage', '.cache', 'vendor', '__pycache__',
 ])
+
+/** Per-call tool-result byte budget (C22-W1 threads `contextBudget.toolResultBytes`); omitted -> the tool's own default. */
+export interface ToolResultBudget {
+  readonly toolResultBytes?: number
+}
+
+/** Clamp a caller-supplied tool-result byte budget into `[1 KiB, 64,000]`; non-finite / non-positive -> `fallbackBytes`. */
+export function resolveToolResultBytes(raw: number | undefined, fallbackBytes: number): number {
+  const v = typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : fallbackBytes
+  return Math.max(TOOL_RESULT_FLOOR_BYTES, Math.min(TOOL_RESULT_HARD_CEILING_BYTES, v))
+}
+
+/** Structured byte-cap metadata: present only when trailing page items were held back (never a silent drop). */
+export interface ToolResultByteTruncation {
+  readonly truncated: true
+  readonly totalBytes: number
+  readonly shownBytes: number
+}
+
+const jsonBytes = (v: unknown): number => Buffer.byteLength(JSON.stringify(v), 'utf8')
+
+/**
+ * Fit one paged tool result into `maxBytes`: trailing page items are held back (at least one item is kept) until
+ * `build(shown, meta)` serializes within budget. `meta` is set exactly when items were held back, so the caller emits
+ * `truncated / totalBytes / shownBytes` and advances its cursor by `shown.length` — held-back items stay reachable.
+ */
+export function fitPagedToolResult<T, R>(
+  items: readonly T[], maxBytes: number, build: (shown: readonly T[], meta?: ToolResultByteTruncation) => R,
+): { readonly result: R; readonly shown: readonly T[] } {
+  const full = build(items)
+  const totalBytes = jsonBytes(full)
+  if (totalBytes <= maxBytes || items.length <= 1) return { result: full, shown: items }
+  // `shownBytes: totalBytes` is a same-or-wider placeholder, so the measured rebuild below never grows past budget.
+  const placeholder: ToolResultByteTruncation = { truncated: true, totalBytes, shownBytes: totalBytes }
+  let n = items.length - 1
+  while (n > 1 && jsonBytes(build(items.slice(0, n), placeholder)) > maxBytes) n -= 1
+  const shown = items.slice(0, n)
+  const shownBytes = jsonBytes(build(shown, placeholder))
+  return { result: build(shown, { truncated: true, totalBytes, shownBytes }), shown }
+}
 
 function sourceError(tool: 'read_source' | 'grep_source', errorCode: string, message: string, hint: string): string {
   return JSON.stringify({ ok: false, tool, errorCode, message: message.slice(0, 260), hint })
@@ -226,7 +279,8 @@ function nearestAppRoot(canonicalRoot: string, relPath: string): string {
  * `endLine` auto-extends to the end of the enclosing brace block; content is capped at 48 KB (serialized).
  */
 export function readJailedSourceWindow(
-  rootDir: string, rawPath: string, opts: { readonly startLine?: unknown; readonly endLine?: unknown; readonly maxLines?: unknown } = {},
+  rootDir: string, rawPath: string,
+  opts: { readonly startLine?: unknown; readonly endLine?: unknown; readonly maxLines?: unknown; readonly maxContentBytes?: number } = {},
 ): JailedReadResult {
   const jailed = resolveJailedPath(rootDir, rawPath, false)
   if (!jailed.ok) return jailed
@@ -260,13 +314,14 @@ export function readJailedSourceWindow(
       ? enclosingBlockEnd(rawLines, startLine, Math.min(totalLines, startLine + MAX_READ_LINES - 1)) : undefined
     endLine = Math.min(totalLines, Math.max(startLine + window - 1, blockEnd ?? 0))
   }
+  const contentBudget = Math.min(MAX_READ_CONTENT_BYTES, Math.max(TOOL_RESULT_FLOOR_BYTES, opts.maxContentBytes ?? MAX_READ_CONTENT_BYTES))
   const numbered: string[] = []
   let chars = 0, lastLine = startLine - 1
   for (let ln = startLine; ln <= endLine; ln += 1) {
     const raw = rawLines[ln - 1] ?? ''
     const text = `${ln}: ${raw.length > MAX_LINE_CHARS ? `${raw.slice(0, MAX_LINE_CHARS)}...` : raw}`
     const bytes = Buffer.byteLength(JSON.stringify(text), 'utf8') // escaped size: what the JSON tool result really carries
-    if (numbered.length > 0 && chars + bytes > MAX_READ_CONTENT_BYTES) break
+    if (numbered.length > 0 && chars + bytes > contentBudget) break
     numbered.push(text); chars += bytes; lastLine = ln
   }
   return { ok: true, relPath: jailed.relPath, startLine, endLine: lastLine, totalLines, truncated: lastLine < totalLines, content: numbered.join('\n') }
@@ -321,7 +376,7 @@ function listJailedDirectory(canonicalRoot: string, fullDir: string): { entries:
 }
 
 /** Read one `repoDir`-jailed file window (<= 256KB file; see {@link readJailedSourceWindow}) or list a jailed directory (cursor-paged). */
-export function executeReadSource(repoDir: string, args: ReadSourceArgs): string {
+export function executeReadSource(repoDir: string, args: ReadSourceArgs, budget: ToolResultBudget = {}): string {
   if (typeof args.path !== 'string' || args.path.trim().length === 0) {
     return sourceError('read_source', 'INVALID_TOOL_ARGS', 'read_source requires a non-empty relative path string.', 'Pass path (e.g. "services/idp/index.ts") and optional startLine/endLine/maxLines.')
   }
@@ -332,16 +387,24 @@ export function executeReadSource(repoDir: string, args: ReadSourceArgs): string
   if (isDir) {
     const listing = listJailedDirectory(jailed.canonicalRoot, jailed.fullPath)
     const { offset, pageSize } = resolveSourcePage('dir', args, DEFAULT_DIR_PAGE_SIZE)
-    const page = sourcePageOf('dir', offset, pageSize, listing.entries.length)
-    const entries = listing.entries.slice(offset, offset + pageSize)
-    return JSON.stringify({
-      ok: true, tool: 'read_source', kind: 'directory', path: jailed.relPath, appRoot: nearestAppRoot(jailed.canonicalRoot, `${jailed.relPath}/_`),
-      entryCount: entries.length, totalEntries: listing.entries.length, offset, pageSize, hasMore: page.hasMore, nextCursor: page.nextCursor,
-      truncated: page.hasMore || listing.walkTruncated, ...(listing.walkTruncated ? { walkTruncated: true } : {}), entries,
-      ...(page.hasMore ? { hint: `More entries: call read_source again with the same path and cursor "${page.nextCursor}".` } : {}),
+    const total = listing.entries.length
+    const appRoot = nearestAppRoot(jailed.canonicalRoot, `${jailed.relPath}/_`)
+    const maxBytes = resolveToolResultBytes(budget.toolResultBytes, DIR_RESULT_DEFAULT_BYTES)
+    const { result } = fitPagedToolResult(listing.entries.slice(offset, offset + pageSize), maxBytes, (entries, meta) => {
+      const page = sourcePageOf('dir', offset, entries.length, total)
+      return {
+        ok: true, tool: 'read_source', kind: 'directory', path: jailed.relPath, appRoot,
+        entryCount: entries.length, totalEntries: total, total, offset, pageSize, hasMore: page.hasMore, nextCursor: page.nextCursor,
+        nextOffset: page.hasMore ? offset + entries.length : null,
+        ...(listing.walkTruncated ? { walkTruncated: true } : {}), ...meta, truncated: page.hasMore || listing.walkTruncated, entries,
+        ...(page.hasMore ? { hint: `More entries: call read_source again with the same path and cursor "${page.nextCursor}".` } : {}),
+      }
     })
+    return JSON.stringify(result)
   }
-  const read = readJailedSourceWindow(repoDir, args.path, args)
+  const maxContentBytes = resolveToolResultBytes(budget.toolResultBytes, MAX_READ_CONTENT_BYTES + READ_ENVELOPE_RESERVE_BYTES)
+    - READ_ENVELOPE_RESERVE_BYTES
+  const read = readJailedSourceWindow(repoDir, args.path, { ...args, maxContentBytes })
   if (!read.ok) return sourceError('read_source', read.errorCode, read.message, read.hint)
   return JSON.stringify({
     ok: true, tool: 'read_source', path: read.relPath, startLine: read.startLine, endLine: read.endLine, totalLines: read.totalLines,
@@ -355,7 +418,7 @@ export function executeReadSource(repoDir: string, args: ReadSourceArgs): string
  * linear-time Pike VM above with `regex: true`. The full prioritized file set is scanned once per call, `totalMatches`
  * counts every hit, and `{ offset, pageSize }` selects the returned window so every match stays reachable via `nextCursor`.
  */
-export function executeGrepSource(repoDir: string, args: GrepSourceArgs): string {
+export function executeGrepSource(repoDir: string, args: GrepSourceArgs, resultBudget: ToolResultBudget = {}): string {
   const query = typeof args.query === 'string' ? args.query.trim() : ''
   if (query.length === 0 || query.length > MAX_QUERY_CHARS) {
     return sourceError('grep_source', 'INVALID_TOOL_ARGS', `grep_source requires a non-empty query (1..${MAX_QUERY_CHARS} chars).`, 'Pass a case-insensitive substring (route path, header name, function name) or a pattern with regex: true.')
@@ -412,16 +475,24 @@ export function executeGrepSource(repoDir: string, args: GrepSourceArgs): string
   }
 
   const reachable = matches.length
-  const page = sourcePageOf('grep', offset, pageSize, reachable)
-  const shown = matches.slice(offset, offset + pageSize)
-  return JSON.stringify({
-    ok: true, tool: 'grep_source', query, ...(regexMode ? { regex: true } : {}), pathPrefix: jailed.relPath,
-    matchCount: shown.length, totalMatches, offset, pageSize, hasMore: page.hasMore, nextCursor: page.nextCursor,
-    truncated: page.hasMore || filesDeferred > 0 || totalMatches > reachable || budget.steps > MAX_REGEX_VM_STEPS, filesScanned,
-    ...(budget.steps > MAX_REGEX_VM_STEPS ? { regexBudgetExhausted: true } : {}),
-    ...(filesDeferred > 0 ? { filesDeferred } : {}), ...(totalMatches > reachable ? { unretainedMatches: totalMatches - reachable } : {}), matches: shown,
-    ...(page.hasMore ? { hint: `More matches: call grep_source again with the same query/pathPrefix and cursor "${page.nextCursor}" (or narrow pathPrefix).` } : {}),
+  const regexExhausted = budget.steps > MAX_REGEX_VM_STEPS
+  const maxBytes = resolveToolResultBytes(resultBudget.toolResultBytes, GREP_RESULT_DEFAULT_BYTES)
+  // A byte-capped page advances the cursor by the matches actually shown, so held-back matches stay reachable.
+  const { result } = fitPagedToolResult(matches.slice(offset, offset + pageSize), maxBytes, (shown, meta) => {
+    const page = sourcePageOf('grep', offset, shown.length, reachable)
+    return {
+      ok: true, tool: 'grep_source', query, ...(regexMode ? { regex: true } : {}), pathPrefix: jailed.relPath,
+      matchCount: shown.length, totalMatches, total: reachable, offset, pageSize, hasMore: page.hasMore, nextCursor: page.nextCursor,
+      nextOffset: page.hasMore ? offset + shown.length : null, ...meta,
+      truncated: page.hasMore || filesDeferred > 0 || totalMatches > reachable || regexExhausted, filesScanned,
+      ...(regexExhausted ? { regexBudgetExhausted: true } : {}),
+      ...(filesDeferred > 0 ? { filesDeferred } : {}), ...(totalMatches > reachable ? { unretainedMatches: totalMatches - reachable } : {}), matches: shown,
+      ...(page.hasMore
+        ? { hint: `More matches: call grep_source again with the same query/pathPrefix and cursor "${page.nextCursor}" (or narrow pathPrefix).` }
+        : {}),
+    }
   })
+  return JSON.stringify(result)
 }
 
 interface SliceCandidate {

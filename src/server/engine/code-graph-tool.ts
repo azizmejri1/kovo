@@ -8,12 +8,15 @@
  * Scoping: a `CodeGraphToolSession` is created per run (inside `createV9LiveOracleHandlers`) and bound to that run's
  * jailed repo root; the agent can never choose the root. The `CodeGraphPort` index is built lazily on the first query,
  * cached for the rest of the run, and released by `dispose()` (no module-level state, so nothing leaks across runs).
- * Output is capped at `CODE_GRAPH_MAX_RESULTS` rows and `CODE_GRAPH_MAX_OUTPUT_BYTES` of JSON, and every path returned
+ * Output is cursor-paged (`offset` -> `{ offset, nextOffset, total }`) at `CODE_GRAPH_MAX_RESULTS` rows per page and
+ * capped at the session's `toolResultBytes` (default `CODE_GRAPH_MAX_OUTPUT_BYTES`) of JSON; a byte-capped page reports
+ * `truncated / totalBytes / shownBytes` and its `nextOffset` resumes at the first held-back row. Every path returned
  * is a repo-relative POSIX path inside the root (anything else is dropped and counted in `droppedUnsafePaths`).
  */
 import { realpathSync, statSync } from 'node:fs'
 import { isAbsolute, posix, relative, sep } from 'node:path'
 import { createPolyglotCodeGraph, type CodeGraphOptions, type CodeGraphPort, type CodeLanguage } from '../discovery/graph/code-graph-port.ts'
+import { fitPagedToolResult, resolveToolResultBytes, type ToolResultByteTruncation } from './source-tools.ts'
 
 const CODE_GRAPH_ACTIONS = ['definitions', 'callers', 'route_handler', 'middleware_chain', 'stats'] as const
 const CODE_LANGUAGES: readonly CodeLanguage[] = ['typescript', 'python', 'ruby', 'go', 'php', 'java']
@@ -36,6 +39,8 @@ export interface CodeGraphToolArgs {
   readonly routeHint?: unknown
   readonly file?: unknown
   readonly maxResults?: unknown
+  /** 0-based index of the first row to return (pass the previous page's `nextOffset`). */
+  readonly offset?: unknown
 }
 
 export interface CodeGraphToolAction extends CodeGraphToolArgs {
@@ -51,8 +56,15 @@ export interface CodeGraphToolOutcome {
   readonly errorCode?: string
   readonly message?: string
   readonly results?: readonly Record<string, unknown>[]
-  /** Safe rows the index returned (queried with a `maxResults + 1` probe) before the count / byte caps were applied. */
+  /** Safe rows the index returned (queried with an `offset + maxResults + 1` probe) before the count / byte caps were applied. */
   readonly total?: number
+  readonly offset?: number
+  /** Cursor for the next page (`offset` of the first row not shown), or `null` when every row was shown. */
+  readonly nextOffset?: number | null
+  /** Byte-cap metadata: present when trailing rows were held back to fit the session's `toolResultBytes`. */
+  readonly truncated?: true
+  readonly totalBytes?: number
+  readonly shownBytes?: number
   readonly resultCap?: number
   readonly truncatedResults?: boolean
   readonly droppedUnsafePaths?: number
@@ -76,10 +88,15 @@ export interface CodeGraphToolSessionOptions {
   readonly graphOptions?: Pick<CodeGraphOptions, 'external' | 'maxFiles' | 'maxFileBytes' | 'maxTotalBytes'>
   /** Index builder seam (defaults to the built-in polyglot provider). */
   readonly build?: (root: string, opts: CodeGraphOptions) => CodeGraphPort
+  /** Serialized result byte budget (C22-W1 passes `contextBudget.toolResultBytes`); default `CODE_GRAPH_MAX_OUTPUT_BYTES`. */
+  readonly toolResultBytes?: number
 }
 
 type Validated =
-  | { ok: true; action: CodeGraphQueryAction; symbol: string; language?: CodeLanguage; routeHint: string; file: string; limit: number }
+  | {
+    ok: true; action: CodeGraphQueryAction; symbol: string; language?: CodeLanguage; routeHint: string; file: string; limit: number
+    offset: number
+  }
   | { ok: false; message: string }
 
 const fail = (errorCode: string, message: string, action?: CodeGraphQueryAction): CodeGraphToolOutcome =>
@@ -108,6 +125,13 @@ function validate(args: CodeGraphToolArgs): Validated {
     if (typeof args.maxResults !== 'number' || !Number.isFinite(args.maxResults)) return { ok: false, message: '`maxResults` must be a finite number.' }
     limit = Math.max(1, Math.min(CODE_GRAPH_MAX_RESULTS, Math.floor(args.maxResults)))
   }
+  let offset = 0
+  if (args.offset !== undefined) {
+    if (typeof args.offset !== 'number' || !Number.isFinite(args.offset) || args.offset < 0) {
+      return { ok: false, message: '`offset` must be a non-negative number (pass the previous `nextOffset`).' }
+    }
+    offset = Math.min(Number.MAX_SAFE_INTEGER, Math.floor(args.offset))
+  }
   let language: CodeLanguage | undefined
   if (args.language !== undefined) {
     language = CODE_LANGUAGES.find(l => l === args.language)
@@ -129,7 +153,7 @@ function validate(args: CodeGraphToolArgs): Validated {
     if (!rel) return { ok: false, message: 'code_graph middleware_chain requires a repo-relative `file` inside the repo root.' }
     file = rel
   }
-  return { ok: true, action, symbol, ...(language ? { language } : {}), routeHint, file, limit }
+  return { ok: true, action, symbol, ...(language ? { language } : {}), routeHint, file, limit, offset }
 }
 
 const clipField = (v: unknown): unknown => (typeof v === 'string' && v.length > MAX_FIELD_CHARS ? `${v.slice(0, MAX_FIELD_CHARS)}…` : v)
@@ -148,16 +172,14 @@ function sanitizeRow(root: string, row: object): Record<string, unknown> | null 
   return out
 }
 
-function bytesOf(v: unknown): number { return Buffer.byteLength(JSON.stringify(v), 'utf8') }
-
-function runQuery(port: CodeGraphPort, root: string, q: Extract<Validated, { ok: true }>): CodeGraphToolOutcome {
+function runQuery(port: CodeGraphPort, root: string, q: Extract<Validated, { ok: true }>, maxBytes: number): CodeGraphToolOutcome {
   const base = { ok: true, tool: 'code_graph', wireSent: false, action: q.action } as const
   const rawStats = port.stats()
   const stats = { filesIndexed: rawStats.filesIndexed, symbolsIndexed: rawStats.symbolsIndexed, languages: [...rawStats.languages],
     truncated: rawStats.truncated, ...(rawStats.adapterErrors !== undefined ? { adapterErrors: rawStats.adapterErrors } : {}) }
   if (q.action === 'stats') return { ...base, stats }
-  // Ask the index for one row beyond the cap so `total` / `truncatedResults` stay truthful without unbounded work.
-  const probe = q.limit + 1
+  // Ask the index for one row beyond the page so `total` / `nextOffset` stay truthful without unbounded work.
+  const probe = q.offset + q.limit + 1
   const rows: readonly object[] = q.action === 'definitions' ? port.findDefinitions(q.symbol, { limit: probe, ...(q.language ? { language: q.language } : {}) })
     : q.action === 'callers' ? port.findCallers(q.symbol, { limit: probe })
       : q.action === 'route_handler' ? port.resolveRouteHandler(q.routeHint)
@@ -168,18 +190,20 @@ function runQuery(port: CodeGraphPort, root: string, q: Extract<Validated, { ok:
     const s = sanitizeRow(root, row)
     if (s) safe.push(s); else dropped += 1
   }
-  const results = safe.slice(0, q.limit)
-  let truncatedResults = safe.length > q.limit
-  const outcome = (): CodeGraphToolOutcome => ({ ...base, results, total: safe.length, resultCap: q.limit, truncatedResults,
-    ...(dropped > 0 ? { droppedUnsafePaths: dropped } : {}), indexTruncated: stats.truncated })
-  while (results.length > 0 && bytesOf(outcome()) > CODE_GRAPH_MAX_OUTPUT_BYTES) { results.pop(); truncatedResults = true }
-  return outcome()
+  const outcome = (results: readonly Record<string, unknown>[], meta?: ToolResultByteTruncation): CodeGraphToolOutcome => {
+    const next = q.offset + results.length
+    const more = next < safe.length
+    return { ...base, results, total: safe.length, offset: q.offset, nextOffset: more ? next : null, resultCap: q.limit,
+      truncatedResults: more, ...meta, ...(dropped > 0 ? { droppedUnsafePaths: dropped } : {}), indexTruncated: stats.truncated }
+  }
+  return fitPagedToolResult(safe.slice(q.offset, q.offset + q.limit), maxBytes, outcome).result
 }
 
 /** Run-scoped `code_graph` session bound to one repo root; the index is built lazily and cached until `dispose()`. */
 export function createCodeGraphToolSession(opts: CodeGraphToolSessionOptions = {}): CodeGraphToolSession {
   const requested = typeof opts.repoRoot === 'string' ? opts.repoRoot.trim() : ''
   const build = opts.build ?? createPolyglotCodeGraph
+  const maxBytes = resolveToolResultBytes(opts.toolResultBytes, CODE_GRAPH_MAX_OUTPUT_BYTES)
   let port: CodeGraphPort | null = null
   let root: string | null = null
   let disposed = false
@@ -209,7 +233,7 @@ export function createCodeGraphToolSession(opts: CodeGraphToolSessionOptions = {
       }
       try {
         port ??= build(dir, { ...(opts.graphOptions ?? {}) })
-        return runQuery(port, dir, q)
+        return runQuery(port, dir, q, maxBytes)
       } catch (err) {
         const name = err instanceof Error ? err.name : 'Error'
         return fail('CODE_GRAPH_ERROR', `code_graph index query failed (${name}); fall back to grep_source/read_source.`, q.action)

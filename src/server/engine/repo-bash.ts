@@ -29,6 +29,7 @@ import { resolveMatrixSweepActors } from './matrix-sweep-confirm.ts'
 import type { Option7BrowserLaunch } from './option7-coordinator.ts'
 import type { GridPrincipal } from './proxy-grid.ts'
 import { runtimeConfigEnv } from '../core/config/index.ts'
+import { resolveToolResultBytes } from './source-tools.ts'
 
 export const REPO_BASH_TOOL_NAME = 'repo_bash'
 export const REPO_BASH_MAX_OUTPUT_BYTES = 16 * 1024
@@ -49,6 +50,8 @@ export interface RepoBashRequest { readonly command: string; readonly cwd?: stri
 export interface RepoBashResult {
   readonly ok: boolean; readonly exitCode: number; readonly stdout: string; readonly stderr: string
   readonly truncated: boolean; readonly timedOut: boolean; readonly error?: string
+  /** Byte-cap metadata (set only when `truncated`): combined stdout+stderr bytes produced vs. bytes kept. */
+  readonly totalBytes?: number; readonly shownBytes?: number
 }
 export type RepoBashExecutor = (req: RepoBashRequest) => Promise<RepoBashResult>
 /** `close()` and `[Symbol.asyncDispose]()` share one idempotent, never-throwing disposal of every pooled session. */
@@ -65,6 +68,8 @@ export interface WorkerRepoBashOptions {
   readonly onError?: (message: string) => void
   /** Max concurrent read-only worker sessions (default 1; live runs use `resolveRepoBashPoolSize`, default 4, max 8). */
   readonly poolSize?: number
+  /** Combined stdout+stderr byte budget per call (C22-W1 passes `contextBudget.toolResultBytes`); default 16 KiB. */
+  readonly toolResultBytes?: number
 }
 
 const failure = (exitCode: number, error: string): RepoBashResult =>
@@ -115,12 +120,27 @@ function truncateUtf8(text: string, maxBytes: number): string {
   return buf.subarray(0, maxBytes).toString('utf8').replace(/�+$/u, '')
 }
 
-/** Cap combined stdout + stderr to `REPO_BASH_MAX_OUTPUT_BYTES` (stdout first), marking the trimmed stream. */
-export function capRepoBashOutput(stdout: string, stderr: string, maxBytes = REPO_BASH_MAX_OUTPUT_BYTES): { stdout: string; stderr: string; truncated: boolean } {
+const truncationMarker = (maxBytes: number): string =>
+  maxBytes === REPO_BASH_MAX_OUTPUT_BYTES ? REPO_BASH_TRUNCATION_MARKER : `\n...[output truncated at ${maxBytes} bytes]`
+
+/**
+ * Cap combined stdout + stderr to `maxBytes` (default `REPO_BASH_MAX_OUTPUT_BYTES`; stdout first), marking the trimmed
+ * stream and reporting `totalBytes` / `shownBytes` so the cut is never silent.
+ */
+export function capRepoBashOutput(
+  stdout: string, stderr: string, maxBytes = REPO_BASH_MAX_OUTPUT_BYTES,
+): { stdout: string; stderr: string; truncated: boolean; totalBytes?: number; shownBytes?: number } {
   const outBytes = Buffer.byteLength(stdout, 'utf8'), errBytes = Buffer.byteLength(stderr, 'utf8')
-  if (outBytes + errBytes <= maxBytes) return { stdout, stderr, truncated: false }
-  if (outBytes >= maxBytes) return { stdout: truncateUtf8(stdout, maxBytes) + REPO_BASH_TRUNCATION_MARKER, stderr: '', truncated: true }
-  return { stdout, stderr: truncateUtf8(stderr, maxBytes - outBytes) + REPO_BASH_TRUNCATION_MARKER, truncated: true }
+  const totalBytes = outBytes + errBytes
+  if (totalBytes <= maxBytes) return { stdout, stderr, truncated: false }
+  const marker = truncationMarker(maxBytes)
+  const kept = outBytes >= maxBytes
+    ? { stdout: truncateUtf8(stdout, maxBytes), stderr: '' }
+    : { stdout, stderr: truncateUtf8(stderr, maxBytes - outBytes) }
+  const shownBytes = Buffer.byteLength(kept.stdout, 'utf8') + Buffer.byteLength(kept.stderr, 'utf8')
+  return outBytes >= maxBytes
+    ? { stdout: kept.stdout + marker, stderr: '', truncated: true, totalBytes, shownBytes }
+    : { stdout, stderr: kept.stderr + marker, truncated: true, totalBytes, shownBytes }
 }
 
 /**
@@ -162,6 +182,7 @@ export function createWorkerRepoBashHandle(opts: WorkerRepoBashOptions): RepoBas
   const scope = new RunScope(parentSignals.length > 1 ? AbortSignal.any(parentSignals) : parentSignals[0])
   const sessionSignal = scope.signal
   const poolSize = Math.max(1, Math.min(REPO_BASH_POOL_HARD_CEILINGS.poolSize, Math.floor(opts.poolSize ?? 1)))
+  const outputBytes = resolveToolResultBytes(opts.toolResultBytes, REPO_BASH_MAX_OUTPUT_BYTES)
   const live = new Set<WorkerSession>(), idle: WorkerSession[] = [], openings = new Set<Promise<WorkerSession>>()
   let waiters: Array<{ resolve: () => void; reject: (err: unknown) => void }> = []
   let closed = false
@@ -241,7 +262,7 @@ export function createWorkerRepoBashHandle(opts: WorkerRepoBashOptions): RepoBas
       const res = await active.exec(buildRepoBashScript(cwdPath, command), [], sessionSignal, timeoutMs)
       release(active)
       const timedOut = res.timedOut === true
-      const capped = capRepoBashOutput(res.stdout, res.stderr)
+      const capped = capRepoBashOutput(res.stdout, res.stderr, outputBytes)
       return { ok: res.exitCode === 0 && !timedOut, exitCode: res.exitCode, ...capped, timedOut, ...(timedOut ? { error: `timed_out after ${timeoutMs}ms` } : {}) }
     } catch (err) {
       // The worker session closes itself on host-side timeouts, aborts, and crashes: forget it so the next call reopens.
@@ -293,6 +314,7 @@ export function toRepoBashRequest(raw: unknown): RepoBashRequest | null {
 export function formatRepoBashToolResult(result: RepoBashResult): string {
   return JSON.stringify({
     tool: REPO_BASH_TOOL_NAME, ok: result.ok, exit_code: result.exitCode, timed_out: result.timedOut, truncated: result.truncated,
+    ...(result.truncated && result.totalBytes !== undefined ? { totalBytes: result.totalBytes, shownBytes: result.shownBytes } : {}),
     ...(result.error ? { error: result.error } : {}), stdout: result.stdout, stderr: result.stderr,
   })
 }
