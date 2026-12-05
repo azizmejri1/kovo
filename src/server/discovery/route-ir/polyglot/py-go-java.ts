@@ -284,7 +284,7 @@ const extractPython: PolyExtractor = (_file, s) => {
 
 const GO_CTORS: ReadonlySet<string> = new Set(['gin.Default', 'gin.New', 'chi.NewRouter', 'chi.NewMux', 'echo.New', 'http.NewServeMux'])
 /** Parameter type names that make a Go function a router-taking unit. */
-const GO_ROUTER_TYPES: ReadonlySet<string> = new Set(['Engine', 'RouterGroup', 'IRouter', 'IRoutes', 'Router', 'Mux', 'ServeMux', 'Echo', 'Group'])
+const GO_ROUTER_TYPES: ReadonlySet<string> = new Set(['Engine', 'RouterGroup', 'IRouter', 'IRoutes', 'Router', 'Mux', 'ServeMux', 'Echo', 'Group', 'RouteRegister'])
 /** Registration method -> HTTP method (`ARG` = taken from the first argument). */
 const GO_VERBS: ReadonlyMap<string, string> = new Map([
   ...['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS', 'CONNECT', 'TRACE'].flatMap(m => [[m, m], [m[0] + m.slice(1).toLowerCase(), m]] as Array<[string, string]>),
@@ -340,6 +340,22 @@ function goSubrouter(ctx: GoCtx, env: Map<string, GoRouter>, parent: GoRouter, p
   return child
 }
 
+/** `func(` at token `i`: a Go function literal (callback-scoped router body). */
+function goFuncLit(t: readonly PolyToken[], i: number): boolean {
+  return t[i]?.text === 'func' && isP(t[i + 1], '(')
+}
+
+/** `x.Group(.., func(p R) {..})` / `x.Route(..)` on an unbound `x`: the callback form proves `x` is a router. */
+function goScopedReceiver(ctx: GoCtx, env: Map<string, GoRouter>, i: number): boolean {
+  const s = ctx.s, t = s.toks, name = t[i + 2]?.text
+  if (!isP(t[i + 1], '.') || (name !== 'Group' && name !== 'Route') || !isP(t[i + 3], '(')) return false
+  if (!argSpans(s, i + 3).some(a => goFuncLit(t, a.s))) return false
+  const unit = `${ctx.fn}.${t[i]!.text}`
+  declare(ctx.facts, { name: unit, framework: ctx.framework, prefix: '', guards: [], root: false })
+  env.set(t[i]!.text, { unit, uses: [] })
+  return true
+}
+
 /** `x.With(..).Use(..).Group(..).GET(..)` call chain on a router variable; returns the router it evaluates to. */
 function goChain(ctx: GoCtx, env: Map<string, GoRouter>, i: number): { router: GoRouter | null; end: number } {
   const s = ctx.s, t = s.toks
@@ -351,8 +367,12 @@ function goChain(ctx: GoCtx, env: Map<string, GoRouter>, i: number): { router: G
     const guardTexts = args.map(a => exprText(s, a))
     if (name === 'Use') router.uses.push(...guardTexts)
     else if (name === 'With') inline.push(...guardTexts)
-    else if (name === 'Group' && lit !== null) router = goSubrouter(ctx, env, router, lit, [...router.uses, ...inline, ...guardTexts.filter((_, k) => k > 0)], open, undefined)
-    else if (name === 'Group' || name === 'Route') router = goSubrouter(ctx, env, router, lit ?? '', [...router.uses, ...inline], open, args[name === 'Route' ? 1 : 0])
+    else if (name === 'Group' || name === 'Route') {
+      // Middleware may sit before or after the callback: `Group("/api", mw, func(r R) {..}, mw2)`.
+      const fnLit = args.find(a => goFuncLit(t, a.s))
+      const extra = guardTexts.filter((_, k) => args[k] !== fnLit && !(k === 0 && lit !== null))
+      router = goSubrouter(ctx, env, router, lit ?? '', [...router.uses, ...inline, ...extra], open, fnLit)
+    }
     else if (name === 'Mount' && args[1]) {
       const target = pathAt(s, args[1].s), bound = target ? env.get(target.text) : undefined
       const child: PolyRef = bound ? { name: bound.unit } : { name: target?.last ?? '', ...(target && target.text !== target.last ? { module: target.head } : {}) }
@@ -366,6 +386,11 @@ function goChain(ctx: GoCtx, env: Map<string, GoRouter>, i: number): { router: G
 
 function goBlock(ctx: GoCtx, env: Map<string, GoRouter>, from: number, to: number): void {
   const s = ctx.s, t = s.toks
+  // Pre-bind block-level scoped receivers so registrations preceding their first `Group(.., func ..)` resolve too.
+  for (let i = from; i < to; i++) {
+    if (isP(t[i], '{') || isP(t[i], '(')) i = Math.max(i, matchOf(s, i))
+    else if (t[i]!.kind === 'id' && !isP(t[i - 1], '.') && !env.has(t[i]!.text)) goScopedReceiver(ctx, env, i)
+  }
   for (let i = from; i < to; i++) {
     const tok = t[i]!
     if (tok.kind !== 'id' || isP(t[i - 1], '.')) continue
@@ -379,7 +404,7 @@ function goBlock(ctx: GoCtx, env: Map<string, GoRouter>, from: number, to: numbe
       declare(ctx.facts, { name: unit, framework: p.head === 'http' ? 'net-http' : ctx.framework, prefix: '', guards: [], root: true })
       if (assign) env.set(name, { unit, uses: [] })
       i = Math.max(i, matchOf(s, p.end))
-    } else if (env.has(t[rhs]!.text) && isP(t[rhs + 1], '.')) {
+    } else if ((env.has(t[rhs]!.text) || goScopedReceiver(ctx, env, rhs)) && isP(t[rhs + 1], '.')) {
       const res = goChain(ctx, env, rhs)
       if (assign && res.router) env.set(tok.text, res.router)
       i = res.end - 1
