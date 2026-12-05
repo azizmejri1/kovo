@@ -112,6 +112,62 @@ const denies = (st: ts.Statement): boolean =>
   ts.isReturnStatement(st) ||
   (ts.isBlock(st) && st.statements.some(x => ts.isThrowStatement(x) || ts.isReturnStatement(x)))
 
+/** Structural shape of a call whose outcome can only deny the request (see {@link denyGateShape}). */
+export interface DenyGateCall {
+  readonly shape: 'assertion' | 'decision' | 'lookup'
+  /** >= 2 reference arguments: the gate binds identity x resource (not identity alone). */
+  readonly bindsResource: boolean
+}
+const isLiteralList = (a: ts.Expression): boolean =>
+  ts.isArrayLiteralExpression(a) && a.elements.length > 0 && a.elements.every(isLiteralArg)
+/** The function / source-file scope a call lives in (where its result binding can be deny-tested). */
+const scopeOf = (n: ts.Node): ts.Node =>
+  ts.findAncestor(n.parent, x => isFn(x) || ts.isSourceFile(x)) ?? n.getSourceFile()
+/**
+ * Deny-gate shape of `c`, purely from syntax (never callee-name grammar):
+ *  - `assertion`: the result is discarded (`await assertX(a, b)` as a statement) and the call binds caller state:
+ *    >= 2 reference arguments, or >= 1 reference plus a literal / literal-list token (`requireRole(u, ['ADMIN'])`).
+ *    Object-literal (ORM `where` / `data`) and callback arguments are never references;
+ *  - `decision`: the call sits inside the condition of an `if` that denies (`if (!(await svc.canEdit(d, u))) throw`);
+ *  - `lookup`: the call initializes a local that a deny gate in the same scope presence-tests (`if (!m) throw`).
+ */
+export function denyGateShape(c: ts.CallExpression): DenyGateCall | undefined {
+  const refs = c.arguments.filter(
+    a => !ts.isObjectLiteralExpression(a) && !isFn(a) && !isLiteralArg(a) && !isLiteralList(a),
+  ).length
+  const bindsResource = refs >= 2
+  const gate = ts.findAncestor(c, ts.isIfStatement)
+  if (
+    gate &&
+    c.pos >= gate.expression.pos &&
+    c.end <= gate.expression.end &&
+    denies(gate.thenStatement)
+  )
+    return { shape: 'decision', bindsResource }
+  let p: ts.Node = c.parent
+  while (ts.isAwaitExpression(p) || ts.isParenthesizedExpression(p) || ts.isAsExpression(p))
+    p = p.parent
+  if (ts.isExpressionStatement(p)) {
+    const tokens = c.arguments.length - refs
+    return bindsResource || (refs >= 1 && tokens >= 1)
+      ? { shape: 'assertion', bindsResource }
+      : undefined
+  }
+  if (!ts.isVariableDeclaration(p) || !ts.isIdentifier(p.name)) return undefined
+  const local = p.name.text
+  let tested = false
+  const visit = (n: ts.Node): void => {
+    if (tested) return
+    if (ts.isIfStatement(n) && denies(n.thenStatement)) {
+      const op = presenceOperand(n.expression)
+      if (op && ts.isIdentifier(op) && op.text === local) tested = true
+    }
+    ts.forEachChild(n, visit)
+  }
+  visit(scopeOf(c))
+  return tested ? { shape: 'lookup', bindsResource } : undefined
+}
+
 /** One deny gate (`if (<cond>) throw|return`) with the structural evidence of the lookup it tests. */
 interface DenyGate {
   readonly gate: ts.IfStatement
@@ -199,6 +255,8 @@ export interface SinkCallGraph {
   ): { readonly node: ts.FunctionLikeDeclaration; readonly name: string } | undefined
   /** Entry + callee functions within {@link MAX_SINK_CALL_DEPTH} levels, with positional caller taint. */
   reach(rel: string, entry: ts.FunctionLikeDeclaration, name: string): ReachedFn[]
+  /** Entrypoints whose reach set hit {@link SINK_REACH_FANOUT_MAX} (structured truncation telemetry). */
+  fanoutTruncatedEntries(): number
 }
 
 interface ImportRef {
@@ -498,6 +556,7 @@ export function buildSinkCallGraph(repoDir: string, files: readonly SinkRepoFile
     visit(sf)
     return found
   }
+  let fanoutTruncated = 0
   const reach = (rel: string, entry: ts.FunctionLikeDeclaration, name: string): ReachedFn[] => {
     const sf0 = sourceFile(rel)
     if (!sf0) return []
@@ -513,7 +572,8 @@ export function buildSinkCallGraph(repoDir: string, files: readonly SinkRepoFile
       { file: rel, name, node: entry, depth: 0, tainted: propagate(entry, seed) },
     ]
     const seen = new Set<ts.Node>([entry])
-    for (let i = 0; i < out.length && out.length < SINK_REACH_FANOUT_MAX; i += 1) {
+    let capped = false
+    for (let i = 0; i < out.length && !capped; i += 1) {
       const cur = out[i]!
       if (cur.depth >= MAX_SINK_CALL_DEPTH - 1 || !cur.node.body) continue
       const sf = sourceFile(cur.file)!,
@@ -521,7 +581,11 @@ export function buildSinkCallGraph(repoDir: string, files: readonly SinkRepoFile
       const visit = (n: ts.Node): void => {
         if (ts.isCallExpression(n)) {
           for (const t of calleeTargets(cur.file, n, cls)) {
-            if (seen.has(t.fn) || out.length >= SINK_REACH_FANOUT_MAX) continue
+            if (seen.has(t.fn)) continue
+            if (out.length >= SINK_REACH_FANOUT_MAX) {
+              capped = true
+              continue
+            }
             seen.add(t.fn)
             const tsf = sourceFile(t.file)!,
               taint = new Set<string>()
@@ -557,7 +621,14 @@ export function buildSinkCallGraph(repoDir: string, files: readonly SinkRepoFile
       }
       visit(cur.node.body)
     }
+    if (capped) fanoutTruncated += 1
     return out
   }
-  return { files: texts, sourceFile, entryFunctionAt, reach }
+  return {
+    files: texts,
+    sourceFile,
+    entryFunctionAt,
+    reach,
+    fanoutTruncatedEntries: () => fanoutTruncated,
+  }
 }

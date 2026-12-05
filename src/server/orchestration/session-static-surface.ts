@@ -1,0 +1,258 @@
+/**
+ * C21 W1-A `SessionStaticSurface`: the run's ONE static white-box pass, built by `openRunSession` for BOTH turn sources
+ * (`agentic` and `--no-llm` see the identical surface; `tests/mode-parity-run-session.test.ts`).
+ *
+ *   1. deployed workspace scope (`resolveWorkspaceRootScope` over the mounted repo(s), fails open);
+ *   2. unified route + guard IR, walked once inside the deployed scope;
+ *   3. Next.js Server Actions: live Phase-0 action ids paired with their AST `'use server'` exports, plus the
+ *      source-only exports no live id paired with;
+ *   4. policy model + ORM data-access obligations (+ disk GraphQL SDL operations);
+ *   5. route-bound sink hypotheses (`compileSinkHypotheses`, kernel leads, never findings) over that same IR + scope;
+ *   6. the repo static route projection the matrix sweep / knowledge index enrich routes from (held for the session);
+ *   7. a background catalog-only SCA x config pass over the deployed units (`session-sca.ts`, aborted on release).
+ *
+ * Every stage is advisory: a degraded stage is one structured `session.advisory_stage.degraded` event and contributes
+ * an empty slice. Telemetry is counts only (no routes, files, sink text, or source).
+ */
+import { attempt, degradeTo, reportDegradedStages } from '../core/result/stage-result.ts'
+import {
+  collectDataAccessObligations,
+  type DataAccessObligation,
+  type GraphqlSdlOperation,
+} from '../discovery/audit/data-access-obligations.ts'
+import { POLYGLOT_ORM_ADAPTERS } from '../discovery/audit/orm-adapters/polyglot-ruby-go-java.ts'
+import { pythonDjangoSqlaAdapter } from '../discovery/audit/orm-adapters/python-django-sqla.ts'
+import { tsPrismaTypeormAdapter } from '../discovery/audit/orm-adapters/ts-prisma-typeorm.ts'
+import {
+  extractPolicyModel,
+  type MissingRoleGuardLead,
+} from '../discovery/audit/policy-model-extractor.ts'
+import {
+  compileSinkHypotheses,
+  type CompiledSinkHypothesis,
+} from '../discovery/audit/sink-hypothesis-compiler.ts'
+import { extractRouteGuardIR, type RouteGuardIRRecord } from '../discovery/route-ir/index.ts'
+import { resolveWorkspaceRootScope, type WorkspaceRootScope } from '../discovery/workspace-scope.ts'
+import { pairStaticServerActions } from '../engine/app-knowledge-static-ops.ts'
+import type { LiveRunGraph } from '../engine/live-adapters.ts'
+import type { RuntimeServerAction } from '../engine/probing-helpers.ts'
+import { diffOrmQueryScoping } from '../engine/sibling-guard-diff.ts'
+import type { ScaCorrelationResult } from '../engine/sca-config-correlator.ts'
+import { acquireStaticRouteProjection } from '../engine/static-route-projection.ts'
+import type { Run } from '../store.ts'
+import {
+  buildHostRolePremisesFromPolicy,
+  type IntraTenantRolePremise,
+} from '../verify/inline/live-tenancy-verifier.ts'
+import { correlateSessionSca } from './session-sca.ts'
+
+const SESSION_ORM_ADAPTERS = [
+  tsPrismaTypeormAdapter,
+  pythonDjangoSqlaAdapter,
+  ...POLYGLOT_ORM_ADAPTERS,
+]
+
+export interface SessionStaticSurface {
+  /** Deployed workspace scope of the mounted repo(s); `null` on black-box runs (no repo). */
+  readonly workspaceScope: WorkspaceRootScope | null
+  /** Unified route + guard IR inside the deployed scope. */
+  readonly routeIr: readonly RouteGuardIRRecord[]
+  /** Live Phase-0 actions paired with their static export, and the static exports no live id paired with. */
+  readonly serverActions: ReturnType<typeof pairStaticServerActions>
+  readonly obligations: readonly DataAccessObligation[]
+  readonly diskSdlOperations: readonly GraphqlSdlOperation[]
+  readonly policyLeads: readonly MissingRoleGuardLead[]
+  readonly hostRolePremises: readonly IntraTenantRolePremise[]
+  readonly sinkHypotheses: readonly CompiledSinkHypothesis[]
+  /** Background catalog-only SCA x config results per deployed unit (never rejects; `[]` on abort / black-box). */
+  readonly sca: Promise<readonly ScaCorrelationResult[]>
+  /** Drop the session's hold on the repo static route projection (idempotent; called by session close). */
+  release(): void
+}
+
+export interface BuildSessionStaticSurfaceInput {
+  readonly graph: LiveRunGraph
+  readonly run: Run
+  readonly assignmentId: string
+  readonly repoDir: string | null
+  readonly approvedOrigins: readonly string[]
+  /** Live (stored + Phase-0 catalog) route paths: deploy evidence for the workspace scope. */
+  readonly livePaths: readonly string[]
+  readonly runtimeServerActions: readonly RuntimeServerAction[]
+}
+
+function emptySurface(): SessionStaticSurface {
+  return {
+    workspaceScope: null,
+    routeIr: [],
+    serverActions: { live: [], sourceOnly: [] },
+    obligations: [],
+    diskSdlOperations: [],
+    policyLeads: [],
+    hostRolePremises: [],
+    sinkHypotheses: [],
+    sca: Promise.resolve([]),
+    release: () => {},
+  }
+}
+
+/** Build the session's static surface ONCE (empty on black-box runs or an aborted graph). */
+export function buildSessionStaticSurface(
+  input: BuildSessionStaticSurfaceInput,
+): SessionStaticSurface {
+  const { graph, run, assignmentId, repoDir } = input
+  if (!repoDir || graph.signal.aborted) return emptySurface()
+  const event = (kind: string, message: string, detail: Record<string, unknown>): void => {
+    graph.storage.event(run.id, kind, message, { assignmentId, ...detail })
+  }
+  const actions = input.runtimeServerActions
+  const actionInput = actions.length > 0 ? { runtimeServerActions: actions } : {}
+
+  const scopeStage = degradeTo(
+    attempt('session.workspace_scope', () =>
+      resolveWorkspaceRootScope({
+        root: repoDir,
+        allowedOrigins: input.approvedOrigins,
+        liveRoutes: input.livePaths,
+        ...actionInput,
+      }),
+    ),
+    null,
+  )
+  const scope = scopeStage.value
+  if (scope) {
+    event(
+      'phase0.workspace_scope.resolved',
+      scope.allowedRelRoots
+        ? `Run session scoped to ${scope.counts.deployedApps} deployed workspace app(s); ` +
+            `quarantined ${scope.counts.quarantinedApps} sibling app(s).`
+        : 'Workspace scope not discriminated; the run session keeps every workspace unit.',
+      {
+        ...scope.counts,
+        scoped: scope.allowedRelRoots !== null,
+        reasons: [...new Set(scope.reasons)],
+        source: 'run_session',
+      },
+    )
+  }
+  const allowedRelRoots = scope?.allowedRelRoots ?? null
+  const scoped = allowedRelRoots ? { allowedRelRoots } : {}
+
+  const routeIrStage = degradeTo(
+    attempt('session.route_ir', () =>
+      extractRouteGuardIR({ root: repoDir, signal: graph.signal, allowedRelRoots }),
+    ),
+    null,
+  )
+  const routeIr = routeIrStage.value?.records ?? []
+  const policyStage = degradeTo(
+    attempt('session.policy_model', () =>
+      extractPolicyModel({ repoRoot: repoDir, ...actionInput }),
+    ),
+    null,
+  )
+  const dataStage = degradeTo(
+    attempt('session.data_access_obligations', () =>
+      collectDataAccessObligations(repoDir, {
+        adapters: SESSION_ORM_ADAPTERS,
+        scopingDiff: diffOrmQueryScoping,
+        signal: graph.signal,
+      }),
+    ),
+    null,
+  )
+  const diskSdlOperations = dataStage.value?.sdlOperations ?? []
+  // Route-bound 0-2 hop sink hypotheses over the SAME scoped IR, disk SDL operations and Phase-0 action bindings.
+  const sinkStage = degradeTo(
+    attempt('session.sink_hypotheses', () =>
+      compileSinkHypotheses({
+        repoDir,
+        routeIr,
+        sdlOperations: diskSdlOperations,
+        ...scoped,
+        ...actionInput,
+      }),
+    ),
+    null,
+  )
+  const projectionStage = degradeTo(
+    attempt('session.static_route_projection', () => acquireStaticRouteProjection(repoDir)),
+    null,
+  )
+  reportDegradedStages(
+    [scopeStage, routeIrStage, policyStage, dataStage, sinkStage, projectionStage],
+    (message, detail) => event('session.advisory_stage.degraded', message, detail),
+  )
+
+  const sinkReport = sinkStage.value
+  if (sinkReport) {
+    // Structured, secret-free bind telemetry: counts by hypothesis kind only (no routes, files, or sink text).
+    event(
+      'session.sink_compiler.hypotheses_bound',
+      `${sinkReport.hypotheses.length} sink hypotheses bound`,
+      {
+        count: sinkReport.hypotheses.length,
+        byKind: { ...sinkReport.byKind },
+        entrypoints: sinkReport.entrypoints,
+        unresolvedEntrypoints: sinkReport.unresolvedEntrypoints,
+        truncated: sinkReport.truncated,
+        slicesDropped: sinkReport.slicesDropped,
+        reachFanoutTruncated: sinkReport.reachFanoutTruncated,
+        scoped: allowedRelRoots !== null,
+      },
+    )
+  }
+  // Off the critical path; aborted with the run or when the session releases its surface.
+  const scaAbort = new AbortController()
+  const onRunAbort = (): void => scaAbort.abort()
+  graph.signal.addEventListener('abort', onRunAbort, { once: true })
+  const sca = correlateSessionSca({
+    repoDir,
+    audit: projectionStage.value?.projection.audit,
+    allowedRelRoots,
+    signal: scaAbort.signal,
+    emit: (kind, message, detail) => {
+      if (!scaAbort.signal.aborted) event(kind, message, detail)
+    },
+  }).catch((err: unknown) => {
+    if (!scaAbort.signal.aborted)
+      event('session.advisory_stage.degraded', 'session.sca failed', {
+        stage: 'session.sca',
+        error: err instanceof Error ? err.name : 'unknown',
+      })
+    return [] as readonly ScaCorrelationResult[]
+  })
+  const releaseProjection = projectionStage.value?.release
+  const release = (): void => {
+    graph.signal.removeEventListener('abort', onRunAbort)
+    scaAbort.abort()
+    releaseProjection?.()
+  }
+  const serverActions = pairStaticServerActions(actions, routeIr)
+  const surface: SessionStaticSurface = {
+    workspaceScope: scope,
+    routeIr,
+    serverActions,
+    obligations: dataStage.value?.obligations ?? [],
+    diskSdlOperations,
+    policyLeads: policyStage.value?.missingGuardLeads ?? [],
+    hostRolePremises: policyStage.value
+      ? buildHostRolePremisesFromPolicy(policyStage.value.rolePremises)
+      : [],
+    sinkHypotheses: sinkReport?.hypotheses ?? [],
+    sca,
+    release,
+  }
+  event('session.static_surface.built', 'Run session static surface built', {
+    routeIrRecords: routeIr.length,
+    routeIrTruncated: (routeIrStage.value?.truncated.length ?? 0) > 0,
+    serverActionsPaired: serverActions.live.filter(a => a.source !== undefined).length,
+    serverActionsSourceOnly: serverActions.sourceOnly.length,
+    obligations: surface.obligations.length,
+    policyLeads: surface.policyLeads.length,
+    sinkHypotheses: surface.sinkHypotheses.length,
+    staticRoutes: projectionStage.value?.projection.httpRoutes.length ?? 0,
+    trpcProcedures: projectionStage.value?.projection.trpcProcedures.length ?? 0,
+  })
+  return surface
+}

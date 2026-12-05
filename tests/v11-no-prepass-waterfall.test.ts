@@ -5,7 +5,8 @@
  * planner (`wb_mode=sharded_app`, ~170-195 planner turns) BEFORE the engine started, so the whole 25-minute window went to
  * the pre-pass: `matrix_sweep` aborted with 0 slots, `http_send=0`. With the Lead Market on, the 5 multi-lens hunters are
  * the single LLM white-box path (streaming leads beside live verification), so the pre-pass is now $0-LLM: static route
- * matrix + data-access obligations + policy model (seconds), and Trivy-backed SCA runs in the background.
+ * matrix + data-access obligations + policy model (seconds). C21 W1-A: that pass is the run session's ONE
+ * `SessionStaticSurface`; the engine consumes its obligations and never re-walks the workspace.
  *
  * C17: the hunters are replaced by ONE zero-waterfall `SwarmCoordinator` (scout + elastic hunter pool sharing asset
  * `asset_swarm`, branchId = workerId) that launches beside the `$0`-LLM matrix-sweep fiber at T=0. Static knowledge
@@ -31,9 +32,7 @@ import { maybeRunV9Option7Engine, type V9Option7ExecutionSeam } from '../src/ser
 import { enrichMatrixSweepRoutes } from '../src/server/engine/matrix-sweep-confirm.ts'
 import type { InvestigatorAction, Option7RunResult, Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
-import type { TrivyRunner } from '../src/server/engine/sca-lockfile-scanner.ts'
 import { diffOrmQueryScoping } from '../src/server/engine/sibling-guard-diff.ts'
-import { runWhiteBoxPipeline, WB_STATIC_MATRIX_EVENT } from '../src/server/engine/whitebox-pipeline.ts'
 
 const ORIGIN = 'http://127.0.0.1:4732'
 const PRINCIPALS: readonly GridPrincipal[] = [
@@ -90,50 +89,27 @@ function buildWorkspace(): string {
   return root
 }
 
-/** Gated `trivy fs` runner (argv-only mock): it never answers until released, modelling a slow vulnerability-DB scan. */
-function gatedTrivy(): { runner: TrivyRunner; calls: () => number; release: () => void } {
-  let calls = 0, release!: () => void
-  const gate = new Promise<void>(resolve => { release = resolve })
-  const runner: TrivyRunner = async () => { calls += 1; await gate; return { ok: true, stdout: JSON.stringify({ SchemaVersion: 2, Results: [] }) } }
-  return { runner, calls: () => calls, release }
-}
+/** The run session's ORM obligation pass (`session-static-surface.ts`): the same adapters + scoping diff in every mode. */
+const sessionObligations = (root: string) => collectDataAccessObligations(root, {
+  adapters: [tsPrismaTypeormAdapter, pythonDjangoSqlaAdapter, ...POLYGLOT_ORM_ADAPTERS],
+  scopingDiff: diffOrmQueryScoping, env: process.env,
+}).obligations
 
-test('1: the $0-LLM white-box pre-pass never blocks on Trivy; its sibling-diff evidence reaches the swarm read-only', async () => {
+test('1: the $0-LLM session static pass returns in seconds; its sibling-diff evidence reaches the swarm read-only', () => {
   const root = buildWorkspace()
-  const trivy = gatedTrivy()
   try {
     const started = Date.now()
-    const res = await Promise.race([
-      runWhiteBoxPipeline({
-        repoDir: root, allowedOrigins: [ORIGIN], allowedPersonas: PRINCIPALS.map(p => p.id), trivyRunner: trivy.runner,
-        env: { ...process.env, KOVO_SCA_TRIVY: '1' },
-      }),
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('pre-pass blocked on the gated Trivy scan')), 2_500).unref()),
-    ])
-    assert.ok(Date.now() - started < 2_500, 'the pre-pass returns in seconds')
-    assert.equal(res.matrixStats.mode, 'hunters_stream')
-    assert.equal(res.planStats.auditMode, 'hunters_stream')
-    assert.equal(res.planStats.filesPacked, 0, 'no source packed for an LLM planner (the input has no turn driver at all)')
-    // C17: the $0-LLM pre-pass still promotes deterministic dossiers (sibling diff / SCA / obligations); the engine
-    // consumes only its obligations, so they never become swarm work (static knowledge stays read-only in the index).
-    assert.equal(res.planStats.hypothesesCount, res.hypotheses.length)
-    assert.ok(res.hypotheses.length > 0, 'deterministic dossiers are promoted with zero LLM calls')
-    assert.equal(res.matrixStats.deterministicAppended, res.hypotheses.length)
-    assert.ok(res.hypotheses.some(h => h.anomalyKind === 'missing_auth_vs_siblings'
-      && (h as { routeOrAction?: string }).routeOrAction === 'GET /api/invoices/export'), 'sibling-diff dossier promoted')
-    assert.ok(res.matrixStats.siblingAnomalies >= 1, 'the sibling-diff anomaly (export route lost requireAuth) is found at T=0')
-    assert.ok((res.obligations?.length ?? 0) > 0, 'data-access obligations ready for the matrix sweep + AppKnowledgeIndex')
-    // The same evidence reaches every swarm worker through the engine's AuthXRay -> read-only AppKnowledgeIndex seam.
-    const index = buildAppKnowledgeIndex({ routes: [], authXRay: analyzeRepoAuthXRay(root), obligations: res.obligations })
+    const obligations = sessionObligations(root)
+    const authXRay = analyzeRepoAuthXRay(root)
+    assert.ok(Date.now() - started < 2_500, 'the static pass returns in seconds (no Trivy, no LLM planner)')
+    assert.ok(obligations.length > 0, 'data-access obligations ready for the matrix sweep + AppKnowledgeIndex')
+    // Static knowledge is never promoted into swarm work: it reaches every worker through the read-only index.
+    const index = buildAppKnowledgeIndex({ routes: [], authXRay, obligations })
     const asym = index.entries.filter(e => e.kind === 'guard_asymmetry')
     assert.ok(asym.some(e => e.method === 'GET' && (e.pathTemplate ?? '').endsWith('/invoices/export')), 'sibling-diff evidence indexed')
-    assert.equal(index.stats.byKind.orm_obligation, res.obligations?.length, 'every pre-pass obligation is indexed')
+    assert.equal(index.stats.byKind.orm_obligation, obligations.length, 'every session obligation is indexed')
     assert.ok(index.architectureMap.includes('## guard_asymmetry') && index.architectureMap.includes('/invoices/export'))
-    assert.ok(res.deferredScaResults, 'Trivy-backed SCA is deferred to the background')
-    trivy.release()
-    const deferred = await res.deferredScaResults!
-    assert.ok(trivy.calls() >= 1 && deferred.length >= 1, 'the background pass runs Trivy and resolves with app results')
-  } finally { trivy.release(); rmSync(root, { recursive: true, force: true }) }
+  } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
 const POLICY_LEADS: readonly MissingRoleGuardLead[] = [{
@@ -206,10 +182,13 @@ test('2: runV9EngineBody launches matrix_sweep + the swarm together at T≈0 wit
   let nonSwarmTurns = 0, firstSwarmTurnMs: number | null = null, repoSearchResult = ''
   const startedAt = Date.now()
   const systemPrompts = new Map<string, string>()
+  // The run session's static surface hands the engine its obligations (the engine never re-walks the workspace).
+  const noLlmObligations = sessionObligations(root)
   try {
     const ok = await maybeRunV9Option7Engine(h.seam({
       policyLeads: POLICY_LEADS,
       sdlOperations: SDL_OPERATIONS,
+      dataAccessObligations: noLlmObligations,
       v9TurnDriver: async req => {
         if (!isSwarmTurn(req)) { nonSwarmTurns += 1; return [act({ tool: 'complete', summary: 'n/a' })] }
         firstSwarmTurnMs ??= Date.now() - startedAt
@@ -238,10 +217,6 @@ test('2: runV9EngineBody launches matrix_sweep + the swarm together at T≈0 wit
 
     // Seam parity (agentic >= --no-llm): the agentic matrix sweep is enriched by at least the --no-llm inputs
     // (repo static routes + obligation route hints + policyLeads + sdlOperations), computed with the --no-llm primitive.
-    const noLlmObligations = collectDataAccessObligations(root, {
-      adapters: [tsPrismaTypeormAdapter, pythonDjangoSqlaAdapter, ...POLYGLOT_ORM_ADAPTERS],
-      scopingDiff: diffOrmQueryScoping, env: process.env,
-    }).obligations
     const noLlmRoutes = enrichMatrixSweepRoutes({
       baseRoutes: BASE_ROUTES, primaryOrigin: ORIGIN, repoDir: root, obligations: noLlmObligations,
       policyLeads: POLICY_LEADS, sdlOperations: SDL_OPERATIONS,
@@ -253,9 +228,7 @@ test('2: runV9EngineBody launches matrix_sweep + the swarm together at T≈0 wit
       'static repo routes reached the matrix sweep on the wire')
     const sweep = h.events.find(e => e.kind === 'v9.option7.completed')?.detail?.matrixSweep as Record<string, unknown> | undefined
     assert.ok(sweep && sweep.aborted === false && Number(sweep.slotsExecuted) > 0, `matrix sweep executed slots: ${JSON.stringify(sweep)}`)
-    const matrixStats = h.events.find(e => e.kind === WB_STATIC_MATRIX_EVENT)?.detail
-    assert.equal(matrixStats?.mode, 'hunters_stream')
-    assert.ok(Number(matrixStats?.dataAccessObligations ?? 0) > 0, 'obligations collected at T=0 ($0-LLM)')
+    assert.ok(!h.events.some(e => e.kind === 'v9.option7.wb_static_matrix'), 'no engine-side white-box re-walk')
 
     // ... and the same static knowledge reaches the swarm through the read-only AppKnowledgeIndex (C17-E9).
     const byKind = knowledgeByKind(h)

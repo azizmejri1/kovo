@@ -9,14 +9,13 @@
  * Strictly generic defensive QA framing; zero dynamic `RegExp`, zero prose regexes.
  */
 import { createHash } from 'node:crypto'
-import type { BrokerExchangeRecord, CodeAuditHypothesis, CompiledReplayDraft } from './engine-types.ts'
+import type { BrokerExchangeRecord, CodeAuditHypothesis, CodeGuidedHypothesis, CompiledReplayDraft } from './engine-types.ts'
 import { callerAuthorizationCredentialTag, SYNTHETIC_INVALID_BEARER_SENTINEL } from './broker-policy.ts'
 import { isGlueOrPreflightVerifyReject, type VerifyRejectEvidence } from './confirmed-endpoint-ledger.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import { extractNextActionHeader } from '../core/http/next-flight.ts'
 import { decodeProtocolRequest, decodeProtocolResponse, isSemanticDenial, type DecodedResponse } from '../protocol/index.ts'
 import { redact, type NamedSecret } from '../redact.ts'
-import type { CodeGuidedHypothesis, VerificationHint } from './whitebox-dossiers.ts'
 
 /** Live Next.js App Router Server Action extracted during Phase-0 client-bundle analysis. */
 export interface RuntimeServerAction {
@@ -29,7 +28,6 @@ export interface RuntimeServerAction {
 
 const HEX_ACTION_ID_RE = /^[0-9a-f]{40,42}$/i
 const REPEATED_SLASH_RE = /\/{2,}/g
-const HTTP_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE', 'ANY'])
 
 /** True when `raw` is a live 40- or 42-hex Next.js Server Action hash (never a JS export name). */
 export function isHexActionId(raw: string | undefined): boolean {
@@ -76,19 +74,6 @@ export function applyBasePath(basePath: string | undefined, rawPath: string): st
   return `${joined}${queryPart}`
 }
 
-/** Apply `basePath` to a route token (`"POST /api/users"`, `"POST https://host/api/users"`, or `"/api/users"`). */
-export function applyBasePathToRouteToken(basePath: string | undefined, token: string): string {
-  const bp = normalizeBasePath(basePath)
-  const trimmed = token.trim()
-  if (!bp || !trimmed) return trimmed
-  const parts = trimmed.split(' ').filter(Boolean)
-  if (parts.length >= 2 && HTTP_METHODS.has(parts[0]!.toUpperCase())) {
-    const rest = parts.slice(1).join(' ')
-    return `${parts[0]!.toUpperCase()} ${applyBasePath(bp, rest)}`
-  }
-  return applyBasePath(bp, trimmed)
-}
-
 /** Resolve the concrete page path on which a live Next.js Server Action is invoked (`POST <pagePath>`). */
 export function resolveServerActionPagePath(action: Pick<RuntimeServerAction, 'pagePath' | 'pageRoute'>): string {
   const raw = (action.pagePath ?? action.pageRoute ?? '/').trim()
@@ -96,112 +81,6 @@ export function resolveServerActionPagePath(action: Pick<RuntimeServerAction, 'p
   const withSlash = raw.startsWith('/') ? raw : `/${raw}`
   const collapsed = withSlash.replace(REPEATED_SLASH_RE, '/')
   return collapsed.length > 1 && collapsed.endsWith('/') ? collapsed.slice(0, -1) : collapsed
-}
-
-function cleanActionLookupKey(raw: string | undefined): string {
-  if (typeof raw !== 'string') return ''
-  let s = raw.trim()
-  if (s.startsWith('/')) s = s.slice(1)
-  if (s.toLowerCase().startsWith('action:')) s = s.slice('action:'.length)
-  return s.trim().toLowerCase()
-}
-
-/** Match an export name or action hash against Phase-0 `runtimeServerActions`, preferring the app's bound origins. */
-export function matchRuntimeServerAction(
-  exportOrId: string | undefined,
-  actions: readonly RuntimeServerAction[] | undefined,
-  preferredOrigins?: readonly string[],
-): RuntimeServerAction | undefined {
-  const needle = cleanActionLookupKey(exportOrId)
-  if (!needle || !actions || actions.length === 0) return undefined
-  const pref = new Set((preferredOrigins ?? []).map(o => o.trim().toLowerCase()).filter(Boolean))
-  const candidates = actions.filter(a => {
-    if (!isHexActionId(a.actionId)) return false
-    const idMatch = a.actionId.trim().toLowerCase() === needle
-    const nameMatch = typeof a.exportName === 'string' && a.exportName.trim().toLowerCase() === needle
-    return idMatch || nameMatch
-  })
-  if (candidates.length === 0) return undefined
-  candidates.sort((a, b) => {
-    const aPref = pref.has(a.origin.trim().toLowerCase()) ? 1 : 0
-    const bPref = pref.has(b.origin.trim().toLowerCase()) ? 1 : 0
-    if (bPref !== aPref) return bPref - aPref
-    const aHasPage = Boolean((a.pagePath ?? a.pageRoute ?? '').trim()) ? 1 : 0
-    const bHasPage = Boolean((b.pagePath ?? b.pageRoute ?? '').trim()) ? 1 : 0
-    return bHasPage - aHasPage
-  })
-  return candidates[0]
-}
-
-/** Build a Server Action `VerificationHint` carrying the exact 40-hex `Next-Action` header when matched. */
-export function buildServerActionVerificationHint(
-  exportName: string,
-  matched: RuntimeServerAction | undefined,
-  baseHint?: VerificationHint,
-): VerificationHint {
-  if (!matched || !isHexActionId(matched.actionId)) {
-    return baseHint ?? { requiredHeaders: ['Next-Action'], actionId: exportName }
-  }
-  const actionId = matched.actionId.trim().toLowerCase()
-  const pagePath = resolveServerActionPagePath(matched)
-  const label = matched.exportName?.trim() || exportName
-  const lead = `POST ${pagePath} with header Next-Action: ${actionId} (40-hex hash for '${label}', NEVER the JS export name), Accept: text/x-component, Content-Type: text/plain;charset=UTF-8, and a JSON-array body of positional args ([] for 0-arg; never a {} object).`
-  const controlVsVariant = baseHint?.controlVsVariant && !baseHint.controlVsVariant.includes(actionId)
-    ? `${lead} ${baseHint.controlVsVariant}`.slice(0, 380)
-    : lead
-  return {
-    ...(baseHint ?? {}),
-    requiredHeaders: [`Next-Action: ${actionId}`, 'Accept: text/x-component', 'Content-Type: text/plain;charset=UTF-8'],
-    actionId,
-    controlVsVariant,
-    inspectSignal: baseHint?.inspectSignal ?? 'Check whether the action executes (2xx + persisted side effect) where guarded siblings are denied.',
-  }
-}
-
-function extractActionCandidateFromHypothesis(h: CodeAuditHypothesis): string | undefined {
-  const guided = h as Partial<CodeGuidedHypothesis>
-  if (guided.verificationHint?.actionId) return guided.verificationHint.actionId
-  if (h.pathTemplate && (h.pathTemplate.startsWith('action:') || h.pathTemplate.startsWith('/action:'))) return h.pathTemplate
-  if (h.routeOrAction) {
-    const idx = h.routeOrAction.toLowerCase().indexOf('action:')
-    if (idx >= 0) {
-      const tail = h.routeOrAction.slice(idx + 'action:'.length).trim()
-      const end = tail.search(/[\s),;]/u)
-      const token = end >= 0 ? tail.slice(0, end) : tail
-      if (token) return token
-    }
-  }
-  return undefined
-}
-
-/** Join Phase-0 `runtimeServerActions` 40-hex IDs + page paths into any matching Server Action hypotheses. */
-export function enrichHypothesesWithServerActions<T extends CodeAuditHypothesis>(
-  hypotheses: readonly T[],
-  actions: readonly RuntimeServerAction[] | undefined,
-): T[] {
-  if (!actions || actions.length === 0) return [...hypotheses]
-  return hypotheses.map(h => {
-    const candidate = extractActionCandidateFromHypothesis(h)
-    if (!candidate) return h
-    const matched = matchRuntimeServerAction(candidate, actions, h.origin ? [h.origin] : undefined)
-    if (!matched) return h
-    const pagePath = resolveServerActionPagePath(matched)
-    const exportName = matched.exportName?.trim() || (isHexActionId(candidate) ? matched.actionId.toLowerCase() : cleanActionLookupKey(candidate))
-    const guided = h as Partial<CodeGuidedHypothesis>
-    const verificationHint = buildServerActionVerificationHint(exportName, matched, guided.verificationHint)
-    const needsPagePath = !h.pathTemplate || h.pathTemplate.startsWith('action:') || h.pathTemplate.startsWith('/action:')
-    const pathTemplate = needsPagePath ? pagePath : h.pathTemplate
-    const routeOrAction = `POST ${pathTemplate} (Next-Action: ${matched.actionId.trim().toLowerCase()} -> ${exportName})`
-    const origin = h.origin || matched.origin.trim().toLowerCase()
-    return {
-      ...h,
-      ...(origin ? { origin } : {}),
-      method: 'POST',
-      pathTemplate,
-      routeOrAction,
-      verificationHint,
-    }
-  })
 }
 
 /** Read Phase-0 `next_server_actions` note facts persisted by `NextServerActionLedger.flush` from storage. */

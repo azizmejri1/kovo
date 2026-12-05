@@ -8,6 +8,7 @@
 import type { z } from 'zod'
 import type { httpChainReplaySpecSchema } from '../../replay-spec.ts'
 import type { CausalEdgeBinding } from '../composite-receipt.ts'
+import type { ExtractedRolePremise } from '../discovery/audit/policy-model-extractor.ts'
 import type { FrontierStoreOptions } from '../storage/repos/frontier-store.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 
@@ -52,6 +53,39 @@ export interface CodeAuditHypothesis {
   readonly summary: string
   readonly detail?: string
   readonly leadSignal?: HighSignalLeadKind
+}
+
+export type HypothesisEvidenceSource =
+  | 'static_matrix'
+  | 'sibling_diff'
+  | 'sca_config'
+  | 'llm_audit'
+  | 'data_access_obligation'
+export type CodeGuidedAuthState = 'anon' | 'self_register' | 'user' | 'cross_tenant' | 'admin'
+
+/** Defensive QA verification guidance attached to a code-guided dossier (zero exploit payloads). */
+export interface VerificationHint {
+  readonly requiredHeaders?: readonly string[]
+  readonly actionId?: string
+  readonly selfRegisterEndpoint?: string
+  readonly controlVsVariant?: string
+  readonly inspectSignal?: string
+}
+/** Backwards-compatible extension of `CodeAuditHypothesis` carrying rich code-guided dossier fields. */
+export interface CodeGuidedHypothesis extends CodeAuditHypothesis {
+  readonly appId?: string
+  readonly basePath?: string
+  readonly anomalyKind?: string
+  readonly authStrength?: string
+  readonly relatedFiles?: readonly string[]
+  readonly evidenceSource: HypothesisEvidenceSource
+  readonly authState?: CodeGuidedAuthState
+  readonly verificationHint?: VerificationHint
+  /** sca_config only (advisory package name). */
+  readonly packageName?: string
+  readonly advisoryId?: string
+  /** Explicit role-restriction premise (`intra_tenant_rbac_bfla` sibling RBAC divergence dossiers only). */
+  readonly rolePremise?: ExtractedRolePremise
 }
 
 export interface CrownJewelAsset {

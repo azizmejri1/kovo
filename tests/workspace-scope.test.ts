@@ -20,7 +20,6 @@ import {
   resolveDeployedWorkspaceScope,
   resolveWorkspaceRootScope,
 } from '../src/server/discovery/workspace-scope.ts'
-import { correlateRepoOrigins, detectRepoLayout } from '../src/server/engine/multirepo-layout.ts'
 
 const ORIGIN = 'https://app.example.test'
 const roots: string[] = []
@@ -94,7 +93,6 @@ describe('resolveDeployedWorkspaceScope', () => {
     })
     assert.equal(scope.reason, 'scoped')
     assert.deepEqual(scope.allowedRelRoots, ['apps/web', 'packages/lib'])
-    assert.deepEqual(scope.quarantined, ['apps/aux', 'apps/docs'])
     assert.deepEqual(scope.counts, { deployedApps: 1, quarantinedApps: 2, allowedRelRoots: 2 })
     assert.ok(scope.deployed[0]!.signals.some(s => s.startsWith('root-deploy-ref:')))
   })
@@ -196,21 +194,5 @@ describe('route-IR walker allowedRelRoots', () => {
     assert.equal(isPathInRelRoots('apps/docs/page.tsx', r, false), false)
     assert.equal(isPathInRelRoots('scripts', r, true), false)
     assert.equal(isPathInRelRoots('anything/at/all.ts', null, false), true)
-  })
-})
-
-describe('engine consumers', () => {
-  test('single-layout single-origin monorepo correlation binds the deployed app instead of returning []', () => {
-    const root = fixture(MONOREPO)
-    const bindings = correlateRepoOrigins({
-      rootDir: root,
-      layout: detectRepoLayout(root),
-      allowedOrigins: [ORIGIN],
-    })
-    assert.deepEqual(
-      bindings.map(b => b.relRoot),
-      ['apps/web', 'packages/lib'],
-    )
-    assert.ok(bindings.every(b => b.origins.length === 1 && b.origins[0] === ORIGIN))
   })
 })

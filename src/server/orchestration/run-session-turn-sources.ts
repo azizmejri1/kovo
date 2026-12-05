@@ -64,7 +64,6 @@ export function createLlmTurnSource(
 ): TurnSource<void> {
   return {
     kind: 'llm',
-    eagerObligations: true,
     worker: {
       title: 'Option 7 v9 Engine',
       objective:
@@ -99,7 +98,6 @@ export function createLlmTurnSource(
 export function createNullTurnSource(): TurnSource<MatrixNoLlmRunSummary> {
   return {
     kind: 'null',
-    eagerObligations: true,
     worker: {
       title: 'V10 Matrix Sweep (--no-llm)',
       objective:

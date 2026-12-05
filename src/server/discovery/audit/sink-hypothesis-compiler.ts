@@ -82,9 +82,11 @@ export interface CompiledSinkReport {
   readonly entrypoints: number
   readonly unresolvedEntrypoints: number
   readonly byKind: Readonly<Partial<Record<SinkHypothesisKind, number>>>
-  /** Walk ceiling or the briefing char ceiling was hit (structured truncation telemetry). */
+  /** Walk, reach fan-out, or briefing char ceiling was hit (structured truncation telemetry). */
   readonly truncated: boolean
   readonly slicesDropped: number
+  /** Entrypoints whose call reach hit `SINK_REACH_FANOUT_MAX` (deeper callees were not inspected). */
+  readonly reachFanoutTruncated: number
 }
 
 /** kind -> [family, suggested kernel oracle]. */
@@ -103,11 +105,8 @@ const PK_OPS = new Set(
     .concat('findOneOrFail findOneByOrFail softDelete remove'.split(' ')),
 )
 const WRITE_OPS = new Set('create createMany update updateMany upsert save insert'.split(' '))
-/** Ownership / membership check callee grammar (dominance also accepts {@link MEMBER_CALL} callees). */
-const OWNER_CALL = 'assert ensure check verify authoriz can require access belongs'.split(' ')
-const MEMBER_CALL = 'member membership access belong assert ensure verify check authoriz can'.split(
-  ' ',
-)
+/** Line-based polyglot (no TS AST) membership grammar; every JS/TS path uses the structural {@link gateCall}. */
+const POLY_MEMBER = 'member access belong assert ensure verify check authoriz can'.split(' ')
 const OUTBOUND = new Set(
   'fetch axios axios.get axios.post axios.put axios.patch axios.request got got.get got.post'
     .split(' ')
@@ -159,6 +158,9 @@ const EQ_OPS = new Set([
 const RENDER = { before: 6, lines: 30, lineChars: 200, summaryChars: 240 } as const
 const norm = (s: string): string => s.toLowerCase().replace(/[_.-]/g, '')
 const has = (text: string, toks: readonly string[]): boolean => toks.some(t => text.includes(t))
+/** A structural deny gate (`cg.denyGateShape`) that is not itself an ORM data operation (`repo.update(id, data)`). */
+const gateCall = (c: ts.CallExpression, op: string): cg.DenyGateCall | undefined =>
+  PK_OPS.has(op) || WRITE_OPS.has(op) ? undefined : cg.denyGateShape(c)
 const fnv = (s: string): string => {
   let h = 0x811c9dc5
   for (const ch of s) h = Math.imul(h ^ ch.charCodeAt(0), 0x01000193) >>> 0
@@ -273,8 +275,11 @@ function dominated(
         const where = propOf(objArg(n), 'where', sf)
         const scoped =
           where && dao.tenantStemsIn(keysOf(where, sf).join(' ')).length > 0 && hits(where)
-        const last = norm(calleeOf(n, sf).split('.').pop() ?? '')
-        found = has(last, OWNER_CALL) || has(last, MEMBER_CALL) || Boolean(scoped)
+        // A resource-binding assertion, or a deny-tested decision / lookup, consuming the names.
+        const gate = gateCall(n, calleeOf(n, sf).split('.').pop() ?? '')
+        found =
+          Boolean(scoped) ||
+          (gate !== undefined && (gate.shape !== 'assertion' || gate.bindsResource))
       } else if (ts.isBinaryExpression(n) && EQ_OPS.has(n.operatorToken.kind) && hits(n)) {
         found = dao.tenantStemsIn(n.getText(sf)).length > 0
       }
@@ -402,7 +407,7 @@ function headerFamily(e: Entry, g: cg.SinkCallGraph, extra: ReadonlySet<string>,
       const userScoped = Boolean(
         where && ts.isObjectLiteralExpression(where) && where.properties.some(ownerKey),
       )
-      return hit && (has(norm(s.callee), MEMBER_CALL) || userScoped)
+      return hit && (gateCall(s.c, s.op) !== undefined || userScoped)
     })
   for (const r of e.reached) {
     const sf = g.sourceFile(r.file)!
@@ -526,7 +531,7 @@ function entryTier(e: Entry, g: cg.SinkCallGraph): cg.PrivilegeTier {
   if (ev.length) ev.push({ kind: 'identity_gate' })
   if (e.rec.guardChain.some(n => has(norm(n), STEP_UP_CALL))) ev.push({ kind: 'step_up' })
   for (const s of sitesOf(e, g)) {
-    if (s.r.depth > 1 || !has(norm(s.op), OWNER_CALL)) continue
+    if (s.r.depth > 1 || !gateCall(s.c, s.op)) continue
     if (has(norm(s.callee), STEP_UP_CALL)) ev.push({ kind: 'step_up' })
     ev.push(
       { kind: 'role', token: s.callee },
@@ -618,7 +623,7 @@ function polyglotEntry(e: Entry, text: string, extra: ReadonlySet<string>, emit:
       const v = assigned.exec(l)?.[1]
       const h = m[1]!.toLowerCase()
       if (!isTenantHeader(h, extra) || !/header/i.test(l)) continue
-      if (v && body.slice(k + 1).some(x => x.includes(v) && has(norm(x), MEMBER_CALL))) continue
+      if (v && body.slice(k + 1).some(x => x.includes(v) && has(norm(x), POLY_MEMBER))) continue
       const why = `${e.name} reads tenant-context header ${h} without a membership predicate`
       emit('unchecked_tenant_header', at, start + k + 1, [h], why)
     }
@@ -780,7 +785,8 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
   const hypotheses = [...out.values()].sort(order)
   const byKind: Partial<Record<SinkHypothesisKind, number>> = {}
   for (const h of hypotheses) byKind[h.kind] = (byKind[h.kind] ?? 0) + 1
-  const truncated = index.truncated || slicesDropped > 0
+  const reachFanoutTruncated = g.fanoutTruncatedEntries()
+  const truncated = index.truncated || slicesDropped > 0 || reachFanoutTruncated > 0
   return {
     hypotheses,
     entrypoints: entries.length,
@@ -788,5 +794,6 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
     byKind,
     truncated,
     slicesDropped,
+    reachFanoutTruncated,
   }
 }

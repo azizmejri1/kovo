@@ -612,6 +612,10 @@ export const MAX_SINK_CALL_DEPTH = 3
 export const SINK_REACH_FANOUT_MAX = 64
 export const APP_KNOWLEDGE_BRIEFING_MAX_CHARS = 64_000
 export const OPENAPI_DECLARED_OPERATIONS_MAX = 2_000
+// C21 W1-A session SCA x config pass (catalog-only, Trivy off): physical ceiling on in-scope app units scanned per run
+// (skips are reported as `appsSkipped` telemetry) and the lockfile-parse / correlation lane width.
+export const SESSION_SCA_APPS_MAX = 48
+export const SESSION_SCA_CONCURRENCY = 4
 export const BRANCH_ECONOMY_DEFAULTS = {
   /** Finite branch turn curve: `baseTurns + turnsPerWorkloadUnit * workload`, clamped to the hard ceiling. */
   baseTurns: 24,

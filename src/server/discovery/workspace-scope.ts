@@ -18,8 +18,6 @@ export interface WorkspaceScopeInput {
   readonly liveRoutes?: ReadonlyArray<string | { readonly pathTemplate: string }>
   /** Runtime-observed Next.js server action ids (presence is a Next.js app-router signal). */
   readonly runtimeServerActions?: readonly unknown[]
-  /** Live HTML / asset markers (`__NEXT_DATA__`, `__remixContext`, `/_nuxt/`, ...). */
-  readonly htmlSignals?: readonly string[]
   /** Live tech fingerprint tags (`nextjs`, `remix`, `express`, ...). */
   readonly frameworkHints?: readonly string[]
 }
@@ -48,8 +46,6 @@ export interface DeployedWorkspaceScope {
   /** Repo-relative posix roots in scope, or `null` (fail open: every path stays in scope). */
   readonly allowedRelRoots: readonly string[] | null
   readonly deployed: readonly DeployedWorkspaceApp[]
-  /** Repo-relative roots of quarantined (unverified sibling) app units. */
-  readonly quarantined: readonly string[]
   readonly counts: WorkspaceScopeCounts
   readonly reason: WorkspaceScopeReason
 }
@@ -65,7 +61,7 @@ const ROOT_DEPLOY_FILES = [
 const ROUTE_DIRS = words('app src/app pages src/pages app/routes src/routes routes src/api api')
 /** Generic path segments that never discriminate one app from another. */
 const GENERIC_SEGMENTS = new Set(['', ...words('api v1 v2 v3 trpc graphql _next index route page')])
-/** Framework runtime markers in live paths / HTML (`marker=family+family`) -> unit framework families. */
+/** Framework runtime markers in live paths (`marker=family+family`) -> unit framework families. */
 const RUNTIME_MARKERS = words(`/_next/=nextjs-app+nextjs-pages __NEXT_DATA__=nextjs-pages+nextjs-app
   self.__next_f=nextjs-app /api/trpc=trpc /graphql=graphql __remixContext=remix __remixManifest=remix
   /__manifest=remix __reactRouterContext=remix /_nuxt/=nuxt __NUXT__=nuxt __sveltekit=sveltekit
@@ -190,8 +186,7 @@ function buildScoreCtx(input: WorkspaceScopeInput, origin: URL, repoAbs: string)
     words(p.split('?')[0]!.toLowerCase().replaceAll('/', ' ')).filter(
       s => !GENERIC_SEGMENTS.has(s) && !/^[:{[]/.test(s),
     )
-  const markerText = [...paths, ...(input.htmlSignals ?? [])]
-  const markers = RUNTIME_MARKERS.filter(m => markerText.some(t => t.includes(m.marker)))
+  const markers = RUNTIME_MARKERS.filter(m => paths.some(t => t.includes(m.marker)))
   const rootDeployTexts = ROOT_DEPLOY_FILES.flatMap(file => {
     const text = readBoundedText(join(repoAbs, file), MAX_DEPLOY_CONFIG_BYTES)
     return text === undefined ? [] : [{ file, text }]
@@ -213,7 +208,6 @@ const countsOf = (deployedApps: number, quarantinedApps: number, allowedRelRoots
 const openScope = (reason: WorkspaceScopeReason): DeployedWorkspaceScope => ({
   allowedRelRoots: null,
   deployed: [],
-  quarantined: [],
   counts: countsOf(0, 0, 0),
   reason,
 })
@@ -251,7 +245,6 @@ export function resolveDeployedWorkspaceScope(input: WorkspaceScopeInput): Deplo
   return {
     allowedRelRoots,
     deployed: deployed.map(s => s.app),
-    quarantined,
     counts: countsOf(deployed.length, quarantined.length, allowedRelRoots.length),
     reason: 'scoped',
   }

@@ -75,12 +75,6 @@ import {
   type VerifyFindingOutcome,
 } from './tools/verify-finding.ts'
 import {
-  describeWhiteBoxStaticMatrix,
-  runWhiteBoxPipeline,
-  WB_STATIC_MATRIX_EVENT,
-  type WhiteBoxPlanStats,
-} from './whitebox-pipeline.ts'
-import {
   registerRunWireCatalog,
   unregisterRunWireCatalog,
   WireTemplateCatalog,
@@ -129,7 +123,6 @@ export type {
   Option7Wave2Stats,
   SecurityInvariant,
   SecurityInvariantKind,
-  WhiteBoxPlanStats,
 }
 export type {
   Option7AssistantOutput,
@@ -422,13 +415,6 @@ function resolveAllowedOriginsForPlan(seam: V9Option7ExecutionSeam, routes: Opti
   return [...out]
 }
 
-function resolveAllowedPersonasForPlan(seam: V9Option7ExecutionSeam, principals: Option7EngineDeps['principals']): string[] {
-  const pol = seam.principalScopePolicy
-  if (Array.isArray(pol)) return [...pol]
-  if (pol && typeof pol === 'object' && 'allowedPrincipalIds' in pol) return [...pol.allowedPrincipalIds]
-  return principals.map(p => p.id)
-}
-
 function openV9Transcript(seam: V9Option7ExecutionSeam, runId: string): V9DurableTranscriptWriter | null {
   const t = seam.transcript
   if (!t || !t.directory || !t.sessionId) return null
@@ -602,24 +588,9 @@ async function runV9EngineWithTranscript(
   }
   if (seed?.only && precomputedAuthXRay) precomputedAuthXRay = scopeAuthXRayToSeedSurface(precomputedAuthXRay, seed)
   const runtimeServerActions = seam.runtimeServerActions ?? loadRuntimeServerActionsFromStorage(seam.storage, runRef.id)
-  let plannedObligations: readonly DataAccessObligation[] = []
-  if (repoDir && !seam.signal?.aborted) {
-    const wbResult = await runWhiteBoxPipeline({
-      repoDir,
-      allowedOrigins: resolveAllowedOriginsForPlan(seam, routes),
-      allowedPersonas: resolveAllowedPersonasForPlan(seam, principals),
-      liveRoutes: routes
-        .filter(r => r.origin.startsWith('http://') || r.origin.startsWith('https://'))
-        .map(r => ({ origin: r.origin, pathTemplate: r.pathTemplate })),
-      ...(runtimeServerActions.length > 0 ? { runtimeServerActions } : {}),
-      ...(seam.signal ? { signal: seam.signal } : {}),
-      onMatrixStats: m => {
-        try { seam.storage.event(runRef.id, WB_STATIC_MATRIX_EVENT, describeWhiteBoxStaticMatrix(m), { ...m }) } catch { /* ignore */ }
-      },
-    })
-    plannedObligations = wbResult.obligations ?? []
-  }
-  const mergedObligations = [...(seam.dataAccessObligations ?? []), ...plannedObligations]
+  // The run session's `SessionStaticSurface` (`orchestration/session-static-surface.ts`) collected the ORM data-access
+  // obligations ONCE for both modes; the engine never re-walks the workspace.
+  const obligations = seam.dataAccessObligations ?? []
   const wireCatalog = seam.wireCatalog ?? new WireTemplateCatalog()
   const ownsCatalog = !seam.wireCatalog
   if (ownsCatalog) registerRunWireCatalog(runRef.id, wireCatalog)
@@ -639,7 +610,7 @@ async function runV9EngineWithTranscript(
       ...(seam.repoBash ? { repoBash: seam.repoBash } : {}),
       ...(seam.browser ? { browser: seam.browser } : {}),
       ...(precomputedAuthXRay ? { precomputedAuthXRay } : {}),
-      ...(mergedObligations.length > 0 ? { dataAccessObligations: mergedObligations } : {}),
+      ...(obligations.length > 0 ? { dataAccessObligations: obligations } : {}),
       ...(runtimeServerActions.length > 0 ? { runtimeServerActions } : {}),
       ...(seam.policyLeads ? { policyLeads: seam.policyLeads } : {}),
       hostRolePremises: seam.hostRolePremises,

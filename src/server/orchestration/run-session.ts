@@ -5,9 +5,10 @@
  * `RunGraph` (`app/compose/compose-run.ts:composeRun`): worker assignment + live claim, persona sessions/clones +
  * principal custody, grid principals + arm scope, grant, prior-quarantine breaker seeding, persona ledger + wire
  * catalog world state, coverage ledger, the run's ONE `FindingSink`, Phase-0 runtime catalogs/routes, SDL operations
- * and the static policy model. The mode is ONLY the `TurnSource`: `createLlmTurnSource` (live Option 7 engine) or
- * `createNullTurnSource` (`$0`-LLM matrix sweep + host confirmation kernel). `RunSession.close` settles the worker,
- * coverage, seeded steps and run status for both, and `runRunSession` always drains `graph.scope`.
+ * and the ONE `SessionStaticSurface` (`session-static-surface.ts`: workspace scope, route IR, Server Actions, policy
+ * model, obligations, sink hypotheses). The mode is ONLY the `TurnSource`: `createLlmTurnSource` (live Option 7
+ * engine) or `createNullTurnSource` (`$0`-LLM matrix sweep + host confirmation kernel). `RunSession.close` settles
+ * the worker, coverage, seeded steps and run status for both, and `runRunSession` always drains `graph.scope`.
  */
 import type { PersonaSessionClone } from '../boundary/auth/persona-auth.ts'
 import {
@@ -21,30 +22,8 @@ import {
 } from '../boundary/custody/vault.ts'
 import type { NamedSecret } from '../redact.ts'
 import type { RunScopeDrainReport } from '../core/ports/run-graph.ts'
-import { attempt, degradeTo, reportDegradedStages } from '../core/result/stage-result.ts'
-import {
-  collectDataAccessObligations,
-  type DataAccessObligation,
-  type GraphqlSdlOperation,
-} from '../discovery/audit/data-access-obligations.ts'
-import { POLYGLOT_ORM_ADAPTERS } from '../discovery/audit/orm-adapters/polyglot-ruby-go-java.ts'
-import { pythonDjangoSqlaAdapter } from '../discovery/audit/orm-adapters/python-django-sqla.ts'
-import { tsPrismaTypeormAdapter } from '../discovery/audit/orm-adapters/ts-prisma-typeorm.ts'
-import {
-  extractPolicyModel,
-  type MissingRoleGuardLead,
-} from '../discovery/audit/policy-model-extractor.ts'
-import {
-  compileSinkHypotheses,
-  type CompiledSinkHypothesis,
-} from '../discovery/audit/sink-hypothesis-compiler.ts'
-import { extractRouteGuardIR } from '../discovery/route-ir/index.ts'
 import { cloneWorkerPersona } from '../session-isolation.ts'
 import type { Run } from '../store.ts'
-import {
-  buildHostRolePremisesFromPolicy,
-  type IntraTenantRolePremise,
-} from '../verify/inline/live-tenancy-verifier.ts'
 import {
   bootstrapV9Routes,
   buildV9Grant,
@@ -71,13 +50,7 @@ import { loadRuntimeServerActionsFromStorage } from '../engine/probing-helpers.t
 import { closeRunSession } from './run-session-close.ts'
 import { createRunSessionLeadEscrow, observeLeadConfirmed } from './run-session-leads.ts'
 import { adoptV9RunWorldState } from '../engine/run-world-state.ts'
-import { diffOrmQueryScoping } from '../engine/sibling-guard-diff.ts'
-
-const SESSION_ORM_ADAPTERS = [
-  tsPrismaTypeormAdapter,
-  pythonDjangoSqlaAdapter,
-  ...POLYGLOT_ORM_ADAPTERS,
-]
+import { buildSessionStaticSurface, type SessionStaticSurface } from './session-static-surface.ts'
 
 type TurnSourceKind = 'llm' | 'null'
 
@@ -85,8 +58,6 @@ type TurnSourceKind = 'llm' | 'null'
 export interface TurnSource<R> {
   readonly kind: TurnSourceKind
   readonly worker: { readonly title: string; readonly objective: string }
-  /** The null source has no white-box planner, so the session collects ORM data-access obligations eagerly. */
-  readonly eagerObligations: boolean
   /** Fail fast BEFORE any session state exists (model configured, worker pool scaled); returns the run to open. */
   prepare(graph: LiveRunGraph, run: Run): Run
   drive(session: RunSession): Promise<R>
@@ -103,6 +74,10 @@ interface RunSessionDigest {
   readonly sdlOperations: number
   readonly policyLeads: number
   readonly sinkHypotheses: number
+  readonly obligations: number
+  readonly routeIrRecords: number
+  readonly sourceOnlyServerActions: number
+  readonly workspaceScoped: boolean
   readonly secrets: number
   readonly findingSinkBound: boolean
   readonly exchangeRecorder: boolean
@@ -114,8 +89,10 @@ export interface RunSession extends LiveRunSession {
   digest(): RunSessionDigest
   /** Close a session no turn source settled (resources only, run row untouched) and drain `graph.scope`. */
   dispose(): Promise<RunScopeDrainReport>
-  /** C21 white-box route-bound sink hypotheses (kernel leads, never findings); empty on black-box runs. */
-  readonly sinkHypotheses: readonly CompiledSinkHypothesis[]
+  /** C21 W1-A: the run's ONE static white-box surface (identical for every turn source; empty on black-box runs). */
+  readonly staticSurface: SessionStaticSurface
+  /** C21 white-box route-bound sink hypotheses (`staticSurface.sinkHypotheses`: kernel leads, never findings). */
+  readonly sinkHypotheses: SessionStaticSurface['sinkHypotheses']
 }
 
 interface SessionPersonas {
@@ -168,97 +145,11 @@ function bootstrapSessionPersonas(
   }
 }
 
-interface StaticAdvisory {
-  readonly obligations: readonly DataAccessObligation[]
-  readonly diskSdlOperations: readonly GraphqlSdlOperation[]
-  readonly policyLeads: readonly MissingRoleGuardLead[]
-  readonly hostRolePremises: readonly IntraTenantRolePremise[]
-  readonly sinkHypotheses: readonly CompiledSinkHypothesis[]
-}
-
-/** Static white-box advisory (policy model + SDL, and ORM obligations for the null source); degraded stages are one event. */
-function collectStaticAdvisory(
-  graph: LiveRunGraph,
-  run: Run,
-  assignmentId: string,
-  repoDir: string | null,
-  eagerObligations: boolean,
-  runtimeServerActions: ReturnType<typeof loadRuntimeServerActionsFromStorage>,
-): StaticAdvisory {
-  if (!repoDir || graph.signal.aborted)
-    return {
-      obligations: [],
-      diskSdlOperations: [],
-      policyLeads: [],
-      hostRolePremises: [],
-      sinkHypotheses: [],
-    }
-  const actions = runtimeServerActions.length > 0 ? { runtimeServerActions } : {}
-  const policyStage = degradeTo(
-    attempt('session.policy_model', () => extractPolicyModel({ repoRoot: repoDir, ...actions })),
-    null,
-  )
-  const dataStage = degradeTo(
-    attempt('session.data_access_obligations', () =>
-      collectDataAccessObligations(repoDir, {
-        adapters: eagerObligations ? SESSION_ORM_ADAPTERS : [],
-        ...(eagerObligations ? { scopingDiff: diffOrmQueryScoping } : {}),
-        signal: graph.signal,
-      }),
-    ),
-    null,
-  )
-  // C21: unified route IR -> 0-2 hop sink hypotheses, sharing the disk SDL operations + Phase-0 Server Action bindings.
-  const sinkStage = degradeTo(
-    attempt('session.sink_hypotheses', () =>
-      compileSinkHypotheses({
-        repoDir,
-        routeIr: extractRouteGuardIR({ root: repoDir, signal: graph.signal }).records,
-        sdlOperations: dataStage.value?.sdlOperations ?? [],
-        ...actions,
-      }),
-    ),
-    null,
-  )
-  reportDegradedStages([policyStage, dataStage, sinkStage], (message, detail) =>
-    graph.storage.event(run.id, 'session.advisory_stage.degraded', message, {
-      assignmentId,
-      ...detail,
-    }),
-  )
-  const sinkReport = sinkStage.value
-  if (sinkReport) {
-    // Structured, secret-free bind telemetry: counts by hypothesis kind only (no routes, files, or sink text).
-    const byKind: Record<string, number> = {}
-    for (const h of sinkReport.hypotheses) byKind[h.kind] = (byKind[h.kind] ?? 0) + 1
-    graph.storage.event(
-      run.id,
-      'session.sink_compiler.hypotheses_bound',
-      `${sinkReport.hypotheses.length} sink hypotheses bound`,
-      {
-        assignmentId,
-        count: sinkReport.hypotheses.length,
-        byKind,
-        truncated: sinkReport.truncated,
-      },
-    )
-  }
-  return {
-    obligations: eagerObligations ? (dataStage.value?.obligations ?? []) : [],
-    diskSdlOperations: dataStage.value?.sdlOperations ?? [],
-    policyLeads: policyStage.value?.missingGuardLeads ?? [],
-    hostRolePremises: policyStage.value
-      ? buildHostRolePremisesFromPolicy(policyStage.value.rolePremises)
-      : [],
-    sinkHypotheses: sinkStage.value?.hypotheses ?? [],
-  }
-}
-
 /** Open the run's ONE session over its `RunGraph`; identical for every `TurnSource` except the worker label. */
 export function openRunSession(
   graph: LiveRunGraph,
   run: Run,
-  source: Pick<TurnSource<unknown>, 'kind' | 'worker' | 'eagerObligations'>,
+  source: Pick<TurnSource<unknown>, 'kind' | 'worker'>,
 ): RunSession {
   const { storage, trace } = graph
   const startedAt = Date.now()
@@ -333,14 +224,6 @@ export function openRunSession(
   })
   const repoDir = resolveV9RepoDir(storage, run.projectId)
   const runtimeServerActions = loadRuntimeServerActionsFromStorage(storage, run.id)
-  const statics = collectStaticAdvisory(
-    graph,
-    run,
-    assignment.id,
-    repoDir,
-    source.eagerObligations,
-    runtimeServerActions,
-  )
   // Seam parity: Phase-0 runtime GraphQL/OpenAPI/API-dependency catalogs feed routes + SDL operations in every mode.
   const runtimeCatalogs = loadPhase0RuntimeCatalogsFromStorage(storage, run.id)
   const routes = mergePhase0CatalogRoutes(
@@ -348,6 +231,16 @@ export function openRunSession(
     runtimeCatalogs,
     approvedOrigins,
   )
+  // C21 W1-A: the ONE static white-box pass (workspace scope, route IR, Server Actions, policy, obligations, sinks).
+  const statics = buildSessionStaticSurface({
+    graph,
+    run,
+    assignmentId: assignment.id,
+    repoDir,
+    approvedOrigins,
+    livePaths: routes.map(r => r.pathTemplate),
+    runtimeServerActions,
+  })
   // C19 W1 (C19-E1): ONE silent review-lead escrow per session, identical for both turn sources (the sink's confirm
   // hook above only fires once the session is open).
   const reviewLeadEscrow = createRunSessionLeadEscrow(graph, run, routes.length)
@@ -355,6 +248,7 @@ export function openRunSession(
   const close = (input: LiveRunSessionClose): void => {
     if (closed) return
     closed = true
+    statics.release()
     closeRunSession(session, input, disposeClones, releaseLiveClaim)
   }
   const session: RunSession = {
@@ -383,6 +277,7 @@ export function openRunSession(
     obligations: statics.obligations,
     policyLeads: statics.policyLeads,
     hostRolePremises: statics.hostRolePremises,
+    staticSurface: statics,
     sinkHypotheses: statics.sinkHypotheses,
     reviewLeadEscrow,
     sdlOperations: mergeGraphqlSdlOperations(
@@ -429,6 +324,10 @@ function digestSession(session: RunSession): RunSessionDigest {
     sdlOperations: session.sdlOperations.length,
     policyLeads: session.policyLeads.length,
     sinkHypotheses: session.sinkHypotheses.length,
+    obligations: session.obligations.length,
+    routeIrRecords: session.staticSurface.routeIr.length,
+    sourceOnlyServerActions: session.staticSurface.serverActions.sourceOnly.length,
+    workspaceScoped: (session.staticSurface.workspaceScope?.allowedRelRoots ?? null) !== null,
     secrets: session.secrets.length,
     findingSinkBound: session.graph.findingSink.bound === session.findingSink,
     exchangeRecorder: typeof session.graph.exchangeRecorder.record === 'function',
