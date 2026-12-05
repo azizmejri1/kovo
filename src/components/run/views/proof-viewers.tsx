@@ -16,8 +16,9 @@ import { CopyMorphIcon, useCopyFlash } from '../glyphs.tsx'
 import { Icon } from '../icons.tsx'
 import type { FullExchange } from '../data.tsx'
 import type { Exchange } from '../model.ts'
+import { useToast } from '../toast.tsx'
 import { cn, httpCodeClass, runBtn, RW } from '../tw.ts'
-import { statusClass } from './finding-proof-cards.tsx'
+import { CLIPBOARD_ERROR, CLIPBOARD_ERROR_SUB, statusClass, writeClipboard } from './finding-proof-cards.tsx'
 import {
   differentialExchangePair, hopStatus, humanActor, isSensitiveHeader, NON_DIFFERENTIAL_ORACLES, parseLooseJson, receiptOracleId, REDACTED, redactHeaders,
   redactSecretText, statusText,
@@ -241,13 +242,17 @@ const lowerKeys = (h: Record<string, string>) => Object.fromEntries(Object.entri
 
 function LeafCopy({ value, label }: { value: string; label: string }) {
   const [copied, flash] = useCopyFlash()
+  const toast = useToast()
   return <button
     type="button"
     className="inline-flex h-[18px] w-[18px] flex-none cursor-pointer items-center justify-center rounded-[4px] border-0 bg-transparent p-0 text-fg-faint shadow-none hover:bg-hover hover:text-fg"
     aria-label={'Copy ' + label}
     title={copied ? 'Copied' : 'Copy value'}
     data-slot="json-leaf-copy"
-    onClick={e => { e.stopPropagation(); void navigator.clipboard?.writeText(value).then(flash, () => undefined) }}
+    onClick={e => {
+      e.stopPropagation()
+      void writeClipboard(value).then(flash, () => toast.show(CLIPBOARD_ERROR, { tone: 'error', sub: CLIPBOARD_ERROR_SUB }))
+    }}
   >
     <CopyMorphIcon copied={copied} size={12} />
   </button>
