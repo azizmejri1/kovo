@@ -12,8 +12,8 @@ import {
   type CompiledSinkHypothesis,
 } from '../src/server/discovery/audit/sink-hypothesis-compiler.ts'
 import {
-  denyLineEvidence,
   privilegeTierOf,
+  residualDenyText,
 } from '../src/server/discovery/audit/sink-callgraph-binder.ts'
 import { ROLE_LADDER, ROLE_RANK } from '../src/server/discovery/audit/policy-model-extractor.ts'
 import { extractRouteGuardIR } from '../src/server/discovery/route-ir/index.ts'
@@ -398,31 +398,39 @@ describe('sink hypothesis compiler', () => {
       'tenant_admin_or_owner',
     )
   })
-  it('derives deny-gate evidence from AST shape: binding vs identity vs opaque literal checks', () => {
-    const kinds = (src: string) => denyLineEvidence(src.split('\n')).map(e => e.kind)
-    assert.deepEqual(
-      kinds(
-        'const m = await svc.membership(id, req.user.id)\nif (!m) throw new ForbiddenException()',
-      ),
-      ['resource_binding'],
+  it('excises only AST-classified weak deny gates: binding / identity gates go, opaque or owner checks stay', () => {
+    const vetoes = (src: string) => residualDenyText(src, ROLE_LADDER).includes('Forbidden')
+    assert.equal(
+      vetoes('const m = await svc.lookup(id, req.user.id)\nif (!m) throw new ForbiddenException()'),
+      false,
     )
-    assert.deepEqual(
-      kinds('const s = await getServerSession()\nif (!s) return res.status(401).end()'),
-      ['identity_gate'],
+    assert.equal(
+      vetoes('const s = await getServerSession()\nif (!s) throw new ForbiddenException()'),
+      false,
     )
-    assert.deepEqual(
-      kinds("if (!(await policy.check(req.user, 'team:delete'))) throw new ForbiddenException()"),
-      [],
+    assert.equal(
+      vetoes("if (!(await policy.check(req.user, 'team:delete'))) throw new ForbiddenException()"),
+      true,
     )
     // A decision call tested directly is opaque policy, whatever its argument shape.
-    assert.deepEqual(
-      kinds('if (!(await svc.canEdit(doc, req.user))) throw new ForbiddenException()'),
-      [],
+    assert.equal(
+      vetoes('if (!(await svc.canEdit(doc, req.user))) throw new ForbiddenException()'),
+      true,
     )
     // An operand that does not resolve to a lookup in the window stays opaque (conservative).
-    assert.deepEqual(kinds('if (!allowed) throw new ForbiddenException()'), [])
+    assert.equal(vetoes('if (!allowed) throw new ForbiddenException()'), true)
+    // Role tokens are AST nodes ranked on the canonical ladder: an owner-tier gate stays a veto.
+    assert.equal(
+      vetoes(
+        "const m = await svc.lookup(id, req.user.id)\nif (m.role !== 'owner') throw new ForbiddenException()",
+      ),
+      true,
+    )
     // A presence test that does not deny is not a gate.
-    assert.deepEqual(kinds('const s = await getServerSession()\nif (!s) log(s)'), [])
+    assert.equal(
+      vetoes('const s = await getServerSession()\nif (!s) log(s)\nthrow new ForbiddenException()'),
+      true,
+    )
   })
 })
 
@@ -558,10 +566,10 @@ describe('data-access obligations: AST builder unwrapping + parameter-bound domi
     await import('../src/server/discovery/audit/data-access-obligations.ts')
   const { tsPrismaTypeormAdapter } =
     await import('../src/server/discovery/audit/orm-adapters/ts-prisma-typeorm.ts')
-  const run = (guarded: boolean, allowedRelRoots?: readonly string[]) =>
+  const run = (guarded: boolean) =>
     collectDataAccessObligations(
       repo({ ...OBLIGATION_BASE, 'src/actions/item-actions.ts': actionsFile(guarded) }),
-      { adapters: [tsPrismaTypeormAdapter], ...(allowedRelRoots ? { allowedRelRoots } : {}) },
+      { adapters: [tsPrismaTypeormAdapter] },
     ).obligations
 
   it('resolves multiline builder-chain actions to their exported symbol and flags DTO-spread FKs + unbound post-fetch checks', () => {
@@ -590,11 +598,6 @@ describe('data-access obligations: AST builder unwrapping + parameter-bound domi
       o => o.file === 'src/services/widget.service.ts' && o.kind === 'unscoped_entity_lookup',
     )
     assert.deepEqual(widget.map(o => o.enclosingSymbol).sort(), ['one', 'viaBuilder'])
-  })
-
-  it('limits the scan to allowedRelRoots', () => {
-    const obs = run(false, ['src/services', 'src/entities'])
-    assert.ok(obs.length > 0 && obs.every(o => o.file.startsWith('src/services/')))
   })
 })
 
@@ -625,11 +628,10 @@ export class TeamController {
   }
 }
 `
-  const leadsFor = (denyCondition: string, allowedRelRoots?: readonly string[]) =>
+  const leadsFor = (denyCondition: string) =>
     extractPolicyModel({
       repoRoot: repo({ 'src/teams/team.controller.ts': controller(denyCondition) }),
       env: {},
-      ...(allowedRelRoots ? { allowedRelRoots } : {}),
     }).missingGuardLeads.map(l => l.enclosingSymbol)
 
   it('a member-only 403 among owner/admin-guarded siblings is a lead (no blanket deny veto)', () => {
@@ -650,15 +652,6 @@ export class TeamController {
     assert.deepEqual(
       leadsFor(
         "if (!(await this.policy.check(req.user, 'team:delete'))) throw new ForbiddenException()",
-      ),
-      [],
-    )
-  })
-  it('honours allowedRelRoots', () => {
-    assert.deepEqual(
-      leadsFor(
-        'const membership = await this.svc.membership(id, req.user.id)\n    if (!membership) throw new ForbiddenException()',
-        ['lib'],
       ),
       [],
     )

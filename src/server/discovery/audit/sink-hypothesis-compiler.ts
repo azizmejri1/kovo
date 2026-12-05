@@ -671,6 +671,7 @@ function sdlRecords(
 }
 
 /** Compile route-bound sink hypotheses from the unified route IR over one repo (bounded, total). */
+const ACTION_MARK = '#action:'
 export function compileSinkHypotheses(input: CompileSinkHypothesesInput): CompiledSinkReport {
   const index = dao.buildRepoSourceIndex(input.repoDir, resolveDataAccessObligationScanBudgets({}))
   const g = cg.buildSinkCallGraph(input.repoDir, index.files)
@@ -731,8 +732,8 @@ export function compileSinkHypotheses(input: CompileSinkHypothesesInput): Compil
   ]) {
     if (!inRoots.has(rec.sourceFile)) continue
     const poly = /\.(?:py|go|rb|java|kt|php|rs)$/.test(rec.sourceFile)
-    const mark = rec.opKey.indexOf('#action:')
-    const actionName = mark >= 0 ? rec.opKey.slice(mark + 8) : undefined
+    const mark = rec.opKey.indexOf(ACTION_MARK)
+    const actionName = mark >= 0 ? rec.opKey.slice(mark + ACTION_MARK.length) : undefined
     const bound = actionName ? actions.get(actionName.toLowerCase()) : undefined
     const page = bound ? `POST ${bound.pageRoute ?? bound.pagePath ?? rec.pathTemplate}` : ''
     const base = {

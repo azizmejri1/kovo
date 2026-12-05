@@ -605,12 +605,13 @@ const NEXT_CHUNK_FETCH_BUDGET = { default: 64, hardMax: 512, envKey: 'KOVO_NEXT_
 export const resolveNextChunkFetchBudget = (chunkMapSize = 0, explicit?: number): number => resolveBoundedBudgetCap(
   explicit, NEXT_CHUNK_FETCH_BUDGET.envKey, Math.max(NEXT_CHUNK_FETCH_BUDGET.default, chunkMapSize), NEXT_CHUNK_FETCH_BUDGET.hardMax)
 // C21 physical OOM ceilings: Next action refs per chunk / origin, entrypoint->sink call levels (entry + 2 hops), reached
-// functions per entrypoint (bounds the per-entry AST walk), KV-cached briefing chars.
+// functions per entrypoint (bounds the per-entry AST walk), KV-cached briefing chars, declared OpenAPI operations.
 export const NEXT_ACTIONS_PER_CHUNK_MAX = 500
 export const NEXT_ACTIONS_PER_ORIGIN_MAX = 2_000
 export const MAX_SINK_CALL_DEPTH = 3
 export const SINK_REACH_FANOUT_MAX = 64
 export const APP_KNOWLEDGE_BRIEFING_MAX_CHARS = 64_000
+export const OPENAPI_DECLARED_OPERATIONS_MAX = 2_000
 export const BRANCH_ECONOMY_DEFAULTS = {
   /** Finite branch turn curve: `baseTurns + turnsPerWorkloadUnit * workload`, clamped to the hard ceiling. */
   baseTurns: 24,

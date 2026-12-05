@@ -19,13 +19,13 @@
  */
 import { resolvePolicyModelScanBudget, type PolicyModelScanOverrides } from '../../run-safety-budgets.ts'
 import {
-  buildRepoSourceIndex, enclosingSymbolAt, identifiersIn, restrictToRelRoots, type RepoSourceFile, type RepoSourceIndex, type SymbolStyle,
+  buildRepoSourceIndex, enclosingSymbolAt, identifiersIn, type RepoSourceFile, type RepoSourceIndex, type SymbolStyle,
 } from './data-access-obligations.ts'
 import {
   classRoutePrefix, collectCalleeGuards, decoratorRoutePath, dropVacuousGuards, isOptOutGuard, nestGuardShape, nonRestrictiveRoleCheck, roleKeyGuardPart, stripOptOutGuards, unanchoredRouteHint,
 } from './policy-callee-guards.ts'; import { collectVacuousGuardNames, maskDeadCode } from './guard-body-liveness.ts'
 import { builderGuardHits, collectBuilderGuardRoles } from './policy-builder-guards.ts' // `role_procedure`: structural `.use()` builders
-import { denyLineEvidence, privilegeTierOf, type RoleLadder } from './sink-callgraph-binder.ts' // C21 privilege-tier lattice
+import { residualDenyText, type RoleLadder } from './sink-callgraph-binder.ts' // C21 privilege-tier lattice
 
 export type PolicyLanguage = 'typescript' | 'python' | 'ruby' | 'go' | 'php' | 'java'
 export type PolicyGuardKind = 'role_decorator' | 'permission_decorator' | 'role_call' | 'ability_check' | 'role_comparison' | 'role_flag'
@@ -253,14 +253,9 @@ const WRITE_VERB_RE = /\b(?:update|create|save|upsert|insert|set|assign|promote|
 /** Authz / deny signal grammar. Only an OPAQUE one (uninterpretable, or >= admin tier) suppresses a lead; see {@link opaqueDeny}. */
 const DENY_SIGNAL_RE =
   /(?<!un)authori[sz]e|permission|forbidden|access_?denied|accessdenied|permission_?denied|statusforbidden|\b403\b|policy|ability|\bcan\?|abort\(/i
-/** Deny lines (+ their condition line) classified on the tier lattice: a member / authn-only deny is a weak guard, not a veto. */
-const opaqueDeny = (body: readonly string[]): boolean => {
-  const at = body.flatMap((l, k) => (DENY_SIGNAL_RE.test(l) ? [body[k - 1] ?? '', l] : []))
-  const roles = at.flatMap(l => [...identifiersIn(stripStrings(l)), /["'`](\w+)["'`]/.exec(l)?.[1] ?? ''])
-    .map(token => ({ kind: 'role' as const, token }))
-  const tier = privilegeTierOf([...roles, ...denyLineEvidence(at)], ROLE_LADDER)
-  return at.length > 0 && tier !== 'authenticated' && tier !== 'tenant_member'
-}
+/** A deny signal survives once AST-classified weak (authn / member-tier) gates are excised; non-TS stays conservative. */
+const opaqueDeny = (body: string, lang: PolicyLanguage): boolean =>
+  DENY_SIGNAL_RE.test(body) && (lang !== 'typescript' || DENY_SIGNAL_RE.test(residualDenyText(body, ROLE_LADDER)))
 const ROUTE_DECO_RE = /@(?:(Get|Post|Put|Patch|Delete|All)(?:Mapping)?|\w+\.(get|post|put|patch|delete|route))\(\s*(?:value\s*=\s*|path\s*=\s*)?['"]?([^'")]*)/
 const GQL_DECO_RE = /@(Mutation|Query)\s*\(((?:[^()]|\([^()]*\))*)\)/
 const TRPC_ROUTER_DECL_RE = /\b(?:const|let|var)\s+([A-Za-z_$]\w*)\s*=\s*(?:createTRPCRouter|createRouter|t\.router|router)\s*\(\s*\{/
@@ -448,7 +443,8 @@ function parseFile(f: RepoSourceFile, lang: PolicyLanguage): ParsedFile {
     units.push({
       name, file: f.rel, lang, start: i + 1, end: end + 1, deco: deco + 1, ...(cls ? { cls } : {}),
       resource: cls ? normRes(cls) : (routerDir?.resource || fileRes(f.rel)),
-      isPrivate, policyClass, isServerAction: useServer && !cls, mutatesRole, denySignal: opaqueDeny(lines.slice(i + 1, end + 1)),
+      isPrivate, policyClass, isServerAction: useServer && !cls, mutatesRole,
+      denySignal: opaqueDeny(lines.slice(i + 1, end + 1).join('\n'), lang),
       tokens: new Set(identifiersIn(text)),
       guards: lineGuards.slice(deco, end + 1).flat(), ...(routeHint ? { routeHint } : {}),
       handlerLike: !policyClass && (!!routeHint || useServer || /procedure/i.test(t0) || (cls ? HANDLER_CLASS_RE.test(cls) : isHandlerPath(f.rel))),
@@ -605,12 +601,9 @@ export function extractPolicyModel(input: {
   readonly limits?: PolicyModelScanOverrides
   /** Optional Phase-0 Next.js Server Actions (`pageRoute` + `Next-Action` ID) to bind onto matching `'use server'` leads & premises. */
   readonly runtimeServerActions?: readonly NextServerActionBinding[]
-  /** Repo-relative roots (app + workspace dependency closure) the extraction is limited to; all files when absent. */
-  readonly allowedRelRoots?: readonly string[]
 }): PolicyModel {
   const lim = resolvePolicyModelScanBudget({ env: input.env ?? process.env, ...(input.limits ? { overrides: input.limits } : {}) })
-  const walked = input.index ?? (input.repoRoot ? buildRepoSourceIndex(input.repoRoot, lim.walk) : undefined)
-  const index = walked && restrictToRelRoots(walked, input.allowedRelRoots)
+  const index = input.index ?? (input.repoRoot ? buildRepoSourceIndex(input.repoRoot, lim.walk) : undefined)
   if (!index) return { rules: [], roleHierarchy: [], resourcePolicies: [], missingGuardLeads: [], rolePremises: [], guardLevelLeads: [], guardTierCounts: emptyTierCounts(), truncated: false, filesScanned: 0 }
   const parsed: ParsedFile[] = [], routes = new Map<string, RouteEntry[]>()
   let truncated = index.truncated

@@ -56,7 +56,7 @@
     "src/server/discovery/graph/program-graph-routes.ts": { "ARBITRARY-SLICE": 1 },
     "src/server/discovery/graph/program-graph.ts": { "WORDLIST-REGEX": 6 },
     "src/server/discovery/graph/world-graph-bound-routes.ts": { "COUNT-CAP-CONST": 1 },
-    "src/server/discovery/graph/world-graph-openapi.ts": { "COUNT-CAP-CONST": 6, "WORDLIST-REGEX": 1 },
+    "src/server/discovery/graph/world-graph-openapi.ts": { "COUNT-CAP-CONST": 3, "WORDLIST-REGEX": 1 },
     "src/server/discovery/graph/world-graph.ts": { "ARBITRARY-SLICE": 3, "COUNT-CAP-CONST": 12, "UNPAGED-STORE-READ": 2 },
     "src/server/discovery/nextjs-server-actions.ts": { "ARBITRARY-SLICE": 2, "COUNT-CAP-CONST": 7 },
     "src/server/discovery/providers/greybox-behavioral-dossier.ts": { "ARBITRARY-SLICE": 15, "COUNT-CAP-CONST": 3, "WORDLIST-REGEX": 11 },

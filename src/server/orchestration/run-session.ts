@@ -102,6 +102,7 @@ interface RunSessionDigest {
   readonly routes: readonly string[]
   readonly sdlOperations: number
   readonly policyLeads: number
+  readonly sinkHypotheses: number
   readonly secrets: number
   readonly findingSinkBound: boolean
   readonly exchangeRecorder: boolean
@@ -225,6 +226,23 @@ function collectStaticAdvisory(
       ...detail,
     }),
   )
+  const sinkReport = sinkStage.value
+  if (sinkReport) {
+    // Structured, secret-free bind telemetry: counts by hypothesis kind only (no routes, files, or sink text).
+    const byKind: Record<string, number> = {}
+    for (const h of sinkReport.hypotheses) byKind[h.kind] = (byKind[h.kind] ?? 0) + 1
+    graph.storage.event(
+      run.id,
+      'session.sink_compiler.hypotheses_bound',
+      `${sinkReport.hypotheses.length} sink hypotheses bound`,
+      {
+        assignmentId,
+        count: sinkReport.hypotheses.length,
+        byKind,
+        truncated: sinkReport.truncated,
+      },
+    )
+  }
   return {
     obligations: eagerObligations ? (dataStage.value?.obligations ?? []) : [],
     diskSdlOperations: dataStage.value?.sdlOperations ?? [],
@@ -410,6 +428,7 @@ function digestSession(session: RunSession): RunSessionDigest {
     routes: session.routes.map(r => r.routeKey).sort(),
     sdlOperations: session.sdlOperations.length,
     policyLeads: session.policyLeads.length,
+    sinkHypotheses: session.sinkHypotheses.length,
     secrets: session.secrets.length,
     findingSinkBound: session.graph.findingSink.bound === session.findingSink,
     exchangeRecorder: typeof session.graph.exchangeRecorder.record === 'function',

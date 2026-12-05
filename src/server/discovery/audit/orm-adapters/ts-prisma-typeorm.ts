@@ -4,6 +4,7 @@
  * `sqliteTable` + `.where()` chains), plus Zod loose-schema (`z.looseObject`, `.passthrough()`, `.catchall()`) and
  * raw request-body mass-assignment into ORM writes. Lexical + balanced-bracket analysis only (no eval, no typechecker).
  */
+import ts from 'typescript'
 import type { DataAccessObligationScanBudgets } from '../../../run-safety-budgets.ts'
 import {
   balancedSlice, enclosingJsDeclaration, enclosingSymbolAt, fieldStem, identifiersIn,
@@ -205,19 +206,31 @@ function emitAccess(ctx: FileCtx, model: string, op: string, opKind: Op, callIdx
   })
 }
 
-const CALLER_ROOTS: readonly string[] = ['input', 'parsedinput', 'body', 'args', 'params', 'payload', 'dto', 'data', 'values', 'form', 'variables']
-/** `parsedInput` / `dto.x`, or a local assigned from a caller value or its spread (`const obj = { ...parsedInput }`). */
+/** Every binding name a pattern introduces (`x`, `{ a, b: { c } }`, `[d, ...e]`). */
+function bindingNames(n: ts.BindingName, out: Set<string>): void {
+  if (ts.isIdentifier(n)) out.add(n.text)
+  else for (const el of n.elements) if (!ts.isOmittedExpression(el)) bindingNames(el.name, out)
+}
+/**
+ * Caller-derived (AST, no name vocabulary): the expression root is a parameter binding of a function in the handler
+ * window (`async ({ parsedInput }) =>`, `(dto: Dto)`), or a local whose initializer references one or a raw request
+ * payload (`const obj = { ...parsedInput }`), transitively in declaration order.
+ */
 function callerDerived(expr: string, windowText: string): boolean {
-  const root = (expr.split('.')[0] ?? '').trim(), lower = root.toLowerCase()
+  const root = (expr.split('.')[0] ?? '').trim()
   if (!root) return false
-  if (CALLER_ROOTS.some(t => lower === t || lower.endsWith(t))) return true
-  for (const l of windowText.split('\n')) {
-    const at = l.indexOf(`${root} =`)
-    if (at < 0 || !/(?:const|let|var)\s+$/.test(l.slice(0, at))) continue
-    const rhs = l.slice(at + root.length + 2).toLowerCase()
-    if (isRawRequestPayload(rhs) || CALLER_ROOTS.some(t => rhs.includes(`...${t}`) || rhs.trimStart().startsWith(t))) return true
+  const sf = ts.createSourceFile('window.tsx', windowText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+  const callers = new Set<string>()
+  const refsCaller = (n: ts.Node): boolean =>
+    (ts.isIdentifier(n) && callers.has(n.text)) || ts.forEachChild(n, refsCaller) === true
+  const visit = (n: ts.Node): void => {
+    if (ts.isParameter(n)) bindingNames(n.name, callers)
+    else if (ts.isVariableDeclaration(n) && n.initializer
+      && (refsCaller(n.initializer) || isRawRequestPayload(n.initializer.getText(sf)))) bindingNames(n.name, callers)
+    ts.forEachChild(n, visit)
   }
-  return false
+  visit(sf)
+  return callers.has(root)
 }
 
 function secondaryFkBindings(

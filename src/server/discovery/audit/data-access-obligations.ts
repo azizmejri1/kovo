@@ -483,8 +483,12 @@ function hasLiveTenantComparison(l: string): boolean {
   return false
 }
 
+// kovo-cap: physical:POST_FETCH_LEXICAL_WINDOW (lines scanned after the call when no AST / next-symbol bound exists)
+const POST_FETCH_LEXICAL_WINDOW_LINES = 25
+
 /**
- * True when the enclosing symbol (strictly AFTER `callLine` up to `nextSymbolLine` or `callLine + 25`) compares a
+ * True when the enclosing symbol (strictly AFTER `callLine` up to `nextSymbolLine` or the JS/TS AST handler end, else
+ * `callLine + POST_FETCH_LEXICAL_WINDOW_LINES`) compares a
  * tenant key against a non-literal expression or calls an access / permission check after the fetch (a post-fetch
  * authorization satisfies the obligation). Only LIVE code counts: checks inside constant-false branches or after an
  * unconditional `return` / `throw` are dead (`maskDeadCode`).
@@ -494,7 +498,8 @@ export function hasPostFetchTenantCheck(
 ): boolean {
   // JS/TS: the AST handler span bounds the window (no fixed 25-line guess); other styles keep the lexical window.
   const declEnd = nextSymbolLine === undefined ? jsDeclCache.get(lines)?.find(d => d.line === symbolLine)?.endLine : undefined
-  const end = Math.min(lines.length, nextSymbolLine !== undefined ? nextSymbolLine - 1 : declEnd ?? callLine + 25)
+  const lexicalEnd = declEnd ?? callLine + POST_FETCH_LEXICAL_WINDOW_LINES
+  const end = Math.min(lines.length, nextSymbolLine !== undefined ? nextSymbolLine - 1 : lexicalEnd)
   const start = Math.max(0, symbolLine - 1), live = maskDeadCodeLines(lines.slice(start, end))
   // Parameter-bound dominance: with `boundNames`, a check only counts when it consumes the looked-up id or the fetched row.
   const bound = boundNames && boundNames.length > 0 ? new Set(boundNames) : undefined
@@ -704,11 +709,9 @@ export function collectDataAccessObligations(repoRoot: string, opts: {
   readonly env?: Readonly<Record<string, string | undefined>>; readonly signal?: AbortSignal
   /** ORM query-scoping sibling diff (`engine/sibling-guard-diff.ts#diffOrmQueryScoping`), injected by the composition root. */
   readonly scopingDiff?: (sites: readonly OrmAccessSite[]) => readonly OrmScopingFinding[]
-  /** Repo-relative roots (an app + its workspace dependency closure) the scan is limited to; all files when absent. */
-  readonly allowedRelRoots?: readonly string[]
 }): DataAccessObligationReport {
   const startedAt = Date.now(), budgets = opts.budgets ?? resolveDataAccessObligationScanBudgets({ env: opts.env })
-  const index = restrictToRelRoots(buildRepoSourceIndex(repoRoot, budgets), opts.allowedRelRoots)
+  const index = buildRepoSourceIndex(repoRoot, budgets)
   const adapterErrors: string[] = [], models: TenantModelInfo[] = []
   for (const a of opts.adapters) {
     try { models.push(...a.inferSchemaTenantKeys(repoRoot, index)) } catch (err) { adapterErrors.push(`${a.id}.schema: ${(err instanceof Error ? err.message : String(err)).slice(0, 120)}`) }

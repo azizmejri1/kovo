@@ -112,14 +112,19 @@ const denies = (st: ts.Statement): boolean =>
   ts.isReturnStatement(st) ||
   (ts.isBlock(st) && st.statements.some(x => ts.isThrowStatement(x) || ts.isReturnStatement(x)))
 
+/** One deny gate (`if (<cond>) throw|return`) with the structural evidence of the lookup it tests. */
+interface DenyGate {
+  readonly gate: ts.IfStatement
+  readonly evidence: readonly GuardEvidence[]
+}
 /**
- * Structural evidence of every deny gate (`if (<presence test>) throw|return`) under `root`: the tested operand is a
- * local bound to a lookup call earlier in the same window ({@link lookupCallEvidence}). A decision call tested directly
- * (`if (!(await policy.check(u)))`) or an operand that does not resolve inside `root` yields no evidence (conservative).
+ * Every deny gate under `root`: a presence-tested operand bound to a lookup call earlier in the same window yields
+ * {@link lookupCallEvidence}; a decision call tested directly (`if (!(await policy.check(u)))`) or an operand that does
+ * not resolve inside `root` yields no evidence (conservative).
  */
-export function denyGateEvidence(root: ts.Node): GuardEvidence[] {
+function denyGates(root: ts.Node): DenyGate[] {
   const inits = new Map<string, ts.Expression>()
-  const out: GuardEvidence[] = []
+  const out: DenyGate[] = []
   const visit = (n: ts.Node): void => {
     if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer)
       inits.set(n.name.text, stripTrivia(n.initializer))
@@ -127,7 +132,10 @@ export function denyGateEvidence(root: ts.Node): GuardEvidence[] {
       // Only presence of a LOOKED-UP ROW is interpretable; a decision call inside the condition is opaque policy.
       const op = presenceOperand(n.expression)
       const src = op && ts.isIdentifier(op) ? inits.get(op.text) : undefined
-      if (src && ts.isCallExpression(src)) out.push(...lookupCallEvidence(src))
+      out.push({
+        gate: n,
+        evidence: src && ts.isCallExpression(src) ? lookupCallEvidence(src) : [],
+      })
     }
     ts.forEachChild(n, visit)
   }
@@ -135,9 +143,35 @@ export function denyGateEvidence(root: ts.Node): GuardEvidence[] {
   return out
 }
 
-/** {@link denyGateEvidence} over a line-based deny window (syntax-only parse; non-TS text yields no gate evidence). */
-export const denyLineEvidence = (lines: readonly string[]): GuardEvidence[] =>
-  denyGateEvidence(ts.createSourceFile('deny.ts', lines.join('\n'), ts.ScriptTarget.Latest, true))
+/** Tier of one gate: its lookup evidence plus every identifier / string-literal NODE in it, ranked only on `ladder`. */
+function gateTier(g: DenyGate, ladder: RoleLadder): PrivilegeTier {
+  const roles: GuardEvidence[] = []
+  const visit = (n: ts.Node): void => {
+    if (ts.isIdentifier(n) || ts.isStringLiteralLike(n)) roles.push({ kind: 'role', token: n.text })
+    ts.forEachChild(n, visit)
+  }
+  visit(g.gate)
+  return privilegeTierOf([...roles, ...g.evidence], ladder)
+}
+
+/**
+ * Residual text of a JS/TS handler body once every WEAK deny gate (an `authenticated` / `tenant_member` tier gate) is
+ * excised (syntax-only AST). The caller re-tests its own deny grammar on the residue: whatever survives (an
+ * admin/owner-tier gate, an opaque policy decision, a deny outside any interpretable gate) stays a veto.
+ */
+export function residualDenyText(body: string, ladder: RoleLadder): string {
+  const sf = ts.createSourceFile('deny.ts', body, ts.ScriptTarget.Latest, true)
+  let out = '',
+    at = 0
+  for (const g of denyGates(sf)) {
+    const tier = gateTier(g, ladder)
+    const start = g.gate.getStart(sf)
+    if (start < at || (tier !== 'authenticated' && tier !== 'tenant_member')) continue
+    out += body.slice(at, start)
+    at = g.gate.getEnd()
+  }
+  return out + body.slice(at)
+}
 
 // ---- repo files + resolution --------------------------------------------------------------------------------------
 
