@@ -86,7 +86,6 @@ export const ROLE_RANK: readonly string[] = [
 const PRIVILEGED_ROLES: ReadonlySet<string> = new Set(['superadmin', 'owner', 'admin', 'manager', 'maintainer', 'moderator', 'staff'])
 const ROLE_ALIASES: Readonly<Record<string, string>> = { superuser: 'superadmin', administrator: 'admin', sysadmin: 'superadmin' }
 const NAME_ROLE_WORDS: readonly string[] = ['superadmin', 'superuser', 'owner', 'admin', 'staff', 'manager', 'maintainer', 'moderator']
-
 const roleOf = (token: string): string | undefined => {
   let t = token.toLowerCase().replace(/[^a-z0-9]/g, '')
   if (t.startsWith('role') && t.length > 4) t = t.slice(4)
@@ -115,14 +114,12 @@ interface Guard {
 }
 type GuardPart = Partial<Pick<Guard, 'roles' | 'action' | 'objectType' | 'refs'>>
 type GuardRule = readonly [RegExp, PolicyGuardKind, ReadonlySet<PolicyLanguage> | null, (m: RegExpExecArray, before: string) => GuardPart | undefined]
-
 const L = (...langs: PolicyLanguage[]): ReadonlySet<PolicyLanguage> => new Set(langs)
 const args = (s: string | undefined): GuardPart => ({ roles: rolesInArgs(s ?? '') })
 const named = (s: string | undefined): GuardPart => ({ roles: rolesInName(s ?? '') })
 /** True when a `role:` key sits inside a query filter (`where: { role: ... }`) rather than a write payload. */
 const inWhereCtx = (before: string): boolean => before.lastIndexOf('where') > Math.max(before.lastIndexOf('data'), before.lastIndexOf('values'))
 const AUTHN_ONLY = /^(?:IsAuthenticated|AllowAny|IsAuthenticatedOrReadOnly|permissions\.IsAuthenticated|permissions\.AllowAny)$/
-
 const GUARD_RULES: readonly GuardRule[] = [
   [/@Roles\s*\(([^)]*)\)/g, 'role_decorator', L('typescript'), m => args(m[1])],
   [/@UseGuards\s*\(((?:[^()]|\([^()]*\))*)\)/g, 'permission_decorator', L('typescript'), m => {
@@ -137,12 +134,16 @@ const GUARD_RULES: readonly GuardRule[] = [
   }],
   [/\b(\w*(?:SuperAdmin|Admin|Owner|Staff)\w*Guard)\b/g, 'role_decorator', L('typescript'), (m, b) =>
     (/@UseGuards\s*\(/.test(b) && !/@UseGuards\s*\([^)\n]*$/.test(b) && !/\bclass\s+$/.test(b) && !isOptOutGuard(m[1]!) ? named(m[1]) : undefined)],
-  [/\bWorkspacePermission\.([A-Z0-9_]+)/g, 'permission_decorator', L('typescript'), (m, b) => {
+  // Structural permission-enum gate: any PascalCase `<Scope>Permission(s).MEMBER` reference outside a guard call.
+  [/\b[A-Z][A-Za-z0-9]{0,48}Permissions?\.([A-Z][A-Z0-9_]{1,63})\b/g, 'permission_decorator', L('typescript'), (m, b) => {
     if (/@UseGuards\s*\([^)\n]*$|\w*PermissionGuard\s*\([^)\n]*$/.test(b)) return undefined
     const explicit = rankRoles([...rolesInArgs(m[1] ?? ''), ...rolesInName(m[1] ?? '')])
     return { roles: explicit.length ? explicit : ['admin'], action: m[1] }
   }],
-  [/\bis(?:Team|Organi[sz]ation|Workspace)RoleWithinUserHierarchy\s*\(([^)]*)\)/g, 'role_call', L('typescript'), m => args(m[1])],
+  // Structural role-hierarchy comparison call (`is<Scope>Role<...>Hierarchy(actorRole, MIN_ROLE)`).
+  [/\b(?:is|has|check|assert|ensure)[A-Za-z]{0,32}Role[A-Za-z]{0,32}Hierarch[A-Za-z]{0,8}\s*\(([^)]*)\)/g, 'role_call', L('typescript'), m => args(m[1])],
+  [/\b(?:checkAuthori[sz]ation|assertAuthori[sz]ed|requireAuthori[sz]ation)\s*\(\s*(?:['"]([\w:.-]+)['"])?([^)]*)\)/g, 'policy_authorize', L('typescript'),
+    m => ({ roles: rolesInArgs(m[2] ?? ''), action: m[1] || 'authorize' })],
   [/\bminimum(?:Team|Organi[sz]ation|Workspace)Role\s*[:=]\s*([\w.'"-]+)/g, 'role_comparison', L('typescript'), m => args(m[1])],
   [/\b[A-Z][A-Z0-9_]*_ROLE_PERMISSIONS_MAP\s*(?:\[\s*['"]([\w-]+)['"]\s*\]|\.([A-Z0-9_]+))/g, 'role_comparison', L('typescript'), m => {
     const key = m[1] ?? m[2] ?? ''
@@ -162,7 +163,7 @@ const GUARD_RULES: readonly GuardRule[] = [
   [/\b(?:is|can)_?(?:org|team|workspace|organi[sz]ation|project|account|super|site|tenant|instance)?_?(?:admin|owner|superuser|superadmin|staff)\b/gi,
     'role_flag', null, m => named(m[0])],
   [/\.(admin|owner|superuser|superadmin|staff|manager)\?/g, 'role_flag', L('ruby'), m => named(m[1])],
-  [/\b(?:admin|owner|superAdmin|orgAdmin|orgOwner|teamAdmin|teamOwner|workspaceAdmin|staff)Procedure\b/gi, 'role_procedure', L('typescript'), m => named(m[0])],
+  [/\b(?:admin|owner|superAdmin|orgAdmin|orgOwner|teamAdmin|teamOwner|workspaceAdmin|staff)(?:Procedure|ActionClient)\b/gi, 'role_procedure', L('typescript'), m => named(m[0])],
   [/(?:\.|->|\[['":])(?:get)?role\w*['"]?\]?(?:\(\))?(?:\.\w+)?\s*(?:===|!==|==|!=|\.equals\()\s*([\w.:'"-]+)/gi, 'role_comparison', null, m => args(m[1])],
   [/(['"][\w-]+['"]|\b[A-Z]\w*(?:\.|::)\w+)\s*(?:===|!==|==|!=)\s*[\w$?.>-]*(?:\.|->|\[['":])(?:get)?[rR]ole\b/g, 'role_comparison', null, m => args(m[1])],
   [/\[([^\]]*)\]\s*\.(?:includes|include\?)\(\s*[\w$?.>-]*(?:\.|->)role\w*\s*\)/gi, 'role_comparison', null, m => args(m[1])],
@@ -207,7 +208,6 @@ function detectGuards(text: string, lang: PolicyLanguage, line: number, pre = ''
   }
   return out
 }
-
 /** `only:` / `except:` (Rails) and `->only([...])` / `->except([...])` (Laravel) action filters on a class-level guard. */
 function actionFilter(text: string, key: 'only' | 'except'): string[] | undefined {
   const m = (key === 'only' ? /\bonly(?::\s*|\(\s*)\[?([^\]\n)]*)/ : /\bexcept(?::\s*|\(\s*)\[?([^\]\n)]*)/).exec(text)

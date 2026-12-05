@@ -5,6 +5,7 @@ import type { ParamLocation } from '../../../../../domain.ts'
 import { mergeTechTags, techTagsFromResponse } from '../../../../../templates/tech-tags.ts'
 import { normalizeRouteTemplate } from '../../../../core/url/route-template.ts'
 import { accessKey } from '../../../explorer/access-verdict.ts'
+import { extractNextChunkMapUrls } from '../../../nextjs-server-actions.ts'
 import { runBoundedPool } from '../../phase0-concurrency.ts'
 import type { Phase0OriginCtx, Phase0RunCtx } from '../context.ts'
 import { safeExtractHtmlInWorker, safeParseJsonOrYamlInWorker } from '../declared-surface.ts'
@@ -14,11 +15,18 @@ import {
   PHASE0_SEED_PATHS,
   normalizeDiscoveryTemplate,
 } from '../js-harvest.ts'
-import { extractJsonLinkTargets } from '../json-harvest.ts'
+import {
+  GRAPHQL_TRANSPORT_PATHS,
+  extractJsonLinkTargets,
+  looksLikeGraphqlResponse,
+} from '../json-harvest.ts'
 import { parseOpenApiDoc } from '../openapi-doc.ts'
 import { PHASE0_INNER_CONCURRENCY, isHtmlLikeResponse } from '../origin-runtime.ts'
 import { isUsefulParamForLocation, isUsefulParamName } from '../param-discovery.ts'
 import { harvestRouteMapDocument, parseRouteMapDoc } from '../route-map.ts'
+
+/** Sign-in wall landing paths (a page seed that bounced here is unauthenticated, not the requested page). */
+const AUTH_WALL_PATH_RE = /(?:^|\/)(?:login|signin|sign-in|log-in|auth|sso)(?:\/|$)/i
 
 export function phase0OriginParamRecorders(run: Phase0RunCtx, oc: Phase0OriginCtx): void {
   const { capRecordedParams } = run.host
@@ -166,12 +174,24 @@ export function phase0OriginRootSurface(run: Phase0RunCtx, oc: Phase0OriginCtx):
         oc.originHalted || signal.aborted || oc.originUsed + jsReserve >= perOriginCap,
       visit: async p => {
         const ex = await safeGet(p)
-        if (!ex || ex.status >= 400 || softNotFoundResponse(ex)) return
-        recordEndpoint('GET', p, 'surface_probe')
+        if (!ex || ex.status >= 400 || softNotFoundResponse(ex)) return []
+        // Authenticated redirect targets / final URL materialize `[param]` page templates in the next pass.
+        const landed = [
+          ...(ex.redirectPaths ?? []),
+          ...(ex.finalPathAndQuery ? [ex.finalPathAndQuery] : []),
+        ]
+        const finalPage = (ex.finalPathAndQuery ?? p).split(/[?#]/, 1)[0] || p
+        // A page that bounced to a sign-in wall carries the sign-in page's chunks, not this route's actions.
+        if (finalPage !== p && AUTH_WALL_PATH_RE.test(finalPage)) return landed
+        recordEndpoint('GET', finalPage, 'surface_probe')
         for (const sc of (await safeExtractHtmlInWorker(ex.body, origin, signal)).scripts) {
-          queueJsChunk(sc, p)
-          jsPageByScript.set(sc, p)
+          queueJsChunk(sc, finalPage)
+          jsPageByScript.set(sc, finalPage)
         }
+        // Inline build manifests / flight payloads list lazily loaded chunks; they are not bound to this page
+        // (an App Router page chunk path still carries its own route).
+        for (const sc of extractNextChunkMapUrls(ex.body)) queueJsChunk(sc, finalPage)
+        return landed
       },
     })
   }
@@ -206,7 +226,12 @@ export async function phase0OriginSeedPool(run: Phase0RunCtx, oc: Phase0OriginCt
     writeOnlyPaths,
   } = oc
   // 2a-seeds. Probe remaining read-only seed paths in a bounded inner pool.
-  const remainingSeeds = PHASE0_SEED_PATHS.slice(1, Math.max(1, seedBudget))
+  // GraphQL transport mounts beyond the shared seed list (metadata plane) ride the same seed budget.
+  const seedPaths = [
+    ...PHASE0_SEED_PATHS,
+    ...GRAPHQL_TRANSPORT_PATHS.filter(p => !PHASE0_SEED_PATHS.includes(p)),
+  ]
+  const remainingSeeds = seedPaths.slice(1, Math.max(1, seedBudget))
   const seedPoolConcurrency = oc.healthyResponses > 0 ? PHASE0_INNER_CONCURRENCY : 1
   await runBoundedPool(
     remainingSeeds,
@@ -315,9 +340,12 @@ export async function phase0OriginSeedPool(run: Phase0RunCtx, oc: Phase0OriginCt
           run.paramsDiscovered += expanded.params
           run.routeMapEndpoints += expanded.endpoints
         }
-      } else if ((seedPath === '/graphql' || seedPath === '/api/graphql') && ex.status < 400) {
-        const gqlPath = seedPath.startsWith('/api/') ? seedPath : '/graphql'
-        recordEndpoint('POST', gqlPath, 'graphql', { framework: 'graphql', riskScore: 85 })
+      } else if (
+        GRAPHQL_TRANSPORT_PATHS.includes(seedPath) &&
+        // the default mounts keep their 2xx/3xx contract; any mount also counts on structural GraphQL evidence
+        ((ex.status < 400 && seedPath !== '/metadata') || looksLikeGraphqlResponse(ex))
+      ) {
+        recordEndpoint('POST', seedPath, 'graphql', { framework: 'graphql', riskScore: 85 })
         techFingerprint.add('graphql')
       } else if (ex.status >= 200 && ex.status < 300) {
         if (softNotFoundResponse(ex)) {

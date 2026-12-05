@@ -1,4 +1,5 @@
 import type { StaticExtractedRoute } from './types.ts'
+import { mintOperationKey, splitOperationSuffix } from '../../../protocol/operation-key.ts'
 import {
   buildCodeDataflowSlice,
   type CodeDataflowSlice,
@@ -36,8 +37,17 @@ export interface RankedAstProbePlan {
 
 export const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 
-export function routeKey(route: StaticExtractedRoute): string {
-  return `${route.method.toUpperCase()} ${route.pathTemplate}`
+/**
+ * Canonical operation identity of a static route (`METHOD /path`, `POST /graphql#gql:query:x`,
+ * `POST /settings#next-action:<id>`): multiplexed RPC operations sharing one transport path stay distinct.
+ */
+export function routeKey(route: Pick<StaticExtractedRoute, 'method' | 'pathTemplate'>): string {
+  return mintOperationKey({ method: route.method, endpoint: route.pathTemplate })
+}
+
+/** Protocol opId (`gql:…`, `next-action:…`, `trpc:…`) carried by a route template, or `''` for plain REST. */
+export function routeProtocolOpId(pathTemplate: string): string {
+  return splitOperationSuffix(pathTemplate).opId
 }
 
 /** Bounded accounting for Phase-0 code-slice attachment (metrics + result payload). */
@@ -131,7 +141,7 @@ export function attachCodeSlicesToPhase0Hypotheses(input: {
       typeof hypothesis.path === 'string' && hypothesis.path ? hypothesis.path : undefined
     if (!routeId && !path) return null
     return {
-      key: routeId ?? `${method ?? ''} ${path ?? ''}`,
+      key: routeId ?? routeKey({ method: method ?? '', pathTemplate: path ?? '' }),
       ref: {
         ...(routeId ? { routeId } : {}),
         ...(method ? { method } : {}),
@@ -154,11 +164,11 @@ export function attachCodeSlicesToPhase0Hypotheses(input: {
     return { hypotheses: input.hypotheses.map(hypothesis => hypothesis), summary }
   }
 
-  const routeKey = (method?: string, path?: string) =>
-    `${(method ?? '').toUpperCase()} ${path ?? ''}`
+  const hypothesisKey = (method?: string, path?: string) =>
+    routeKey({ method: method ?? '', pathTemplate: path ?? '' })
   const tierOf = (hypothesis: CodeToRuntimeHypothesis): number => {
     const id = hypothesis.routeId
-    const key = routeKey(hypothesis.method, hypothesis.path)
+    const key = hypothesisKey(hypothesis.method, hypothesis.path)
     if (
       (id && input.priorityRouteIds?.has(id)) ||
       (hypothesis.path && input.priorityRouteKeys?.has(key))

@@ -4,6 +4,8 @@
  */
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { extname, join, relative, sep } from 'node:path'
+import { materializeAppRouterRoute } from '../discovery/nextjs-server-actions.ts'
+import { resolveBoundedBudgetCap } from '../run-safety-budgets.ts'
 import type { PersonaObjectEntry } from './persona-object-ledger.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
 import type { GridRoute } from './proxy-grid.ts'
@@ -16,6 +18,8 @@ export interface ServerActionParamShape {
   readonly paramNames: readonly string[]; readonly positionalParams?: readonly ServerActionPositionalParam[]
   readonly fkFields: readonly string[]; readonly stringFields: readonly string[]
   readonly isMutating: boolean; readonly inferredPagePath?: string
+  /** Parameterized App Router page template (`/:envId/settings`) for actions colocated under `[param]` segments. */
+  readonly inferredPageTemplate?: string
 }
 export interface HydrateServerActionBodyOptions {
   readonly canary?: string; readonly overrideFk?: { readonly field: string; readonly value: string }; readonly mode?: 'secondary_fk' | 'intra_rbac'
@@ -24,7 +28,17 @@ export interface HydratedServerActionBody {
   readonly body: string; readonly secondaryFkField?: string; readonly victimEntityKind?: string; readonly victimFkId?: string
 }
 
-export const MAX_NEXT_CHUNK_FETCHES = 12
+/**
+ * Next.js client-chunk fetch budget: the full discovered chunk map, floored at the default and bounded by a finite
+ * DoS ceiling (`KOVO_NEXT_CHUNK_FETCH_MAX` overrides the floor). Never a fixed micro-cap on app chunks.
+ */
+export const NEXT_CHUNK_FETCH_BUDGET = { default: 64, hardMax: 512, envKey: 'KOVO_NEXT_CHUNK_FETCH_MAX' } as const
+export const resolveNextChunkFetchBudget = (chunkMapSize = 0, explicit?: number): number =>
+  resolveBoundedBudgetCap(
+    explicit, NEXT_CHUNK_FETCH_BUDGET.envKey, Math.max(NEXT_CHUNK_FETCH_BUDGET.default, chunkMapSize), NEXT_CHUNK_FETCH_BUDGET.hardMax,
+  )
+/** Run-level chunk fetch ceiling across every Next.js page of a sweep. */
+export const MAX_NEXT_CHUNK_FETCHES = resolveNextChunkFetchBudget()
 const MAX_JS_SCAN_CHARS = 2_000_000, MAX_EXTRACTED_REFS = 128, MAX_REPO_FILES_SCAN = 2_500, MAX_SERVER_FILE_BYTES = 131_072, MAX_CALL_ARG_WINDOW = 420
 const HEX_ACTION_ID_RE = /^[0-9a-f]{40,42}$/i, JS_IDENT_RE = /^[A-Za-z_$][\w$]{0,127}$/
 const SERVER_REF_TOKEN_RE = /\b(createServerReference|registerServerReference)\b/g
@@ -36,7 +50,10 @@ const SOURCE_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs'])
 const SKIP_DIRS = new Set(['node_modules', '.git', '.next', 'dist', 'build', 'coverage', 'out', '.turbo', 'tests', '__tests__', 'benchmarks'])
 const EXPORT_FN_RE = /export\s+(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*(?:<[^>{]*>)?\s*\(/g
 const EXPORT_ARROW_RE = /export\s+const\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s+)?\(/g
-const EXPORT_WRAPPED_ACTION_RE = /export\s+const\s+([A-Za-z_$][\w$]*)\s*=\s*[A-Za-z_$][\w$.]*\s*\.(?:schema|inputSchema|input)\s*\(/g
+const EXPORT_CONST_HEAD_RE = /export\s+const\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*([A-Za-z_$][\w$]*)/g
+const SCHEMA_LINK_NAMES: ReadonlySet<string> = new Set(['schema', 'inputSchema', 'input'])
+const MAX_WRAPPER_CHAIN_LINKS = 8 // kovo-cap: physical:SAFE_ACTION_WRAPPER_CHAIN_PARSE
+const MAX_WRAPPER_LINK_ARGS = 4_096 // kovo-cap: physical:SAFE_ACTION_WRAPPER_CHAIN_PARSE
 const MUTATING_PREFIX_RE = /^(?:create|new|add|insert|update|edit|patch|set|upsert|delete|remove|destroy|assign|invite|transfer|revoke|rotate|enable|disable|toggle|archive|restore|move|copy|duplicate|clone|link|unlink|attach|detach|grant|promote|demote|save|submit|publish|unpublish|reset|regenerate)/i
 const MUTATING_INNER_RE = /(?:Create|Update|Delete|Remove|Assign|Invite|Transfer|Revoke|Rotate|Attach|Detach)/
 const READ_PREFIX_RE = /^(?:get|fetch|load|read|list|find|check|verify|search|count|has|is)[A-Z]/
@@ -46,19 +63,21 @@ const ROUTE_PARAM_RE = /(?::[A-Za-z_]|\[|\{)/
 const PRIMARY_ID_NORM = new Set(['id', 'uuid', 'guid', 'uid', 'cuid', 'ulid'])
 const SECONDARY_FK_PRIORITY: ReadonlyArray<readonly [string, string]> = [
   ['environment', 'environmentId'], ['project', 'projectId'], ['team', 'teamId'], ['workspace', 'workspaceId'],
-  ['organization', 'organizationId'], ['survey', 'surveyId'], ['folder', 'folderId'], ['document', 'documentId'],
+  ['organization', 'organizationId'], ['folder', 'folderId'], ['document', 'documentId'],
   ['account', 'accountId'], ['company', 'companyId'], ['space', 'spaceId'], ['channel', 'channelId'],
   ['group', 'groupId'], ['member', 'memberId'], ['tenant', 'tenantId'],
 ]
 const FK_NORM_TO_ENTITY = new Map<string, string>([
   ...SECONDARY_FK_PRIORITY.map(([e, f]) => [f.toLowerCase(), e] as const),
   ['orgid', 'organization'], ['organisationid', 'organization'], ['envid', 'environment'], ['projid', 'project'],
-  ['prjid', 'project'], ['wsid', 'workspace'], ['docid', 'document'], ['acctid', 'account'], ['survid', 'survey'],
+  ['prjid', 'project'], ['wsid', 'workspace'], ['docid', 'document'], ['acctid', 'account'],
 ])
 const ENTITY_ALIASES: Readonly<Record<string, string>> = {
   org: 'organization', organisation: 'organization', env: 'environment', proj: 'project', prj: 'project',
-  doc: 'document', ws: 'workspace', acct: 'account', surv: 'survey', srv: 'survey', tm: 'team', fld: 'folder',
+  doc: 'document', ws: 'workspace', acct: 'account', tm: 'team', fld: 'folder',
 }
+/** Structural foreign-key field shape (`<entity>Id`, `<entity>_id`, `<entity>ID`): any schema field naming another entity. */
+const STRUCTURAL_FK_RE = /^[A-Za-z][A-Za-z0-9]{1,63}?(?:Id|_id|ID|_ID)$/
 
 const normKey = (raw: string): string => raw.trim().toLowerCase().replace(/[_-]/g, '')
 const singularize = (raw: string): string => {
@@ -68,7 +87,10 @@ const singularize = (raw: string): string => {
   return s.endsWith('ses') && s.length > 4 ? s.slice(0, -2) : (s.endsWith('s') && !s.endsWith('ss') && s.length > 3 ? s.slice(0, -1) : s)
 }
 const canonicalEntity = (raw: string): string => ENTITY_ALIASES[singularize(raw)] ?? singularize(raw)
-export const isSecondaryFkName = (raw: string): boolean => FK_NORM_TO_ENTITY.has(normKey(raw))
+export const isSecondaryFkName = (raw: string): boolean => {
+  const n = normKey(raw)
+  return FK_NORM_TO_ENTITY.has(n) || (!PRIMARY_ID_NORM.has(n) && STRUCTURAL_FK_RE.test(raw.trim()))
+}
 export const entityForFkName = (raw: string): string => FK_NORM_TO_ENTITY.get(normKey(raw)) ?? canonicalEntity(raw.replace(/_?id$/i, ''))
 export const isMutatingActionName = (name: string): boolean => { const n = name.trim(); return Boolean(n && !AUTH_SKIP_RE.test(n) && !READ_PREFIX_RE.test(n) && (MUTATING_PREFIX_RE.test(n) || MUTATING_INNER_RE.test(n))) }
 export const inferActionChildResource = (name: string): string => canonicalEntity(name.trim().replace(/^(?:create|new|add|insert|update|edit|patch|set|upsert|delete|remove|destroy|assign|invite|transfer|revoke|rotate|generate)/i, '').replace(/(?:ServerAction|Action|Mutation|Handler)$/i, ''))
@@ -144,30 +166,48 @@ export function extractNextChunkUrlsFromHtml(html: string, baseOrigin: string): 
     if (VENDOR_CHUNK_RE.test(cleanPath) && !cleanPath.includes('/chunks/app/')) continue
     seen.add(cleanPath); (cleanPath.includes('/chunks/app/') ? appChunks : otherChunks).push(cleanPath)
   }
-  return [...appChunks, ...otherChunks].slice(0, MAX_NEXT_CHUNK_FETCHES)
+  const ordered = [...appChunks, ...otherChunks]
+  return ordered.slice(0, resolveNextChunkFetchBudget(ordered.length))
 }
 
-/** Infer a static Next.js App Router page path from a chunk URL (`/chunks/app/dashboard/page-x.js` -> `/dashboard`). */
+/**
+ * Infer a static Next.js App Router page path from a chunk URL (`/chunks/app/dashboard/page-x.js` -> `/dashboard`).
+ * A chunk under a dynamic `[param]` segment has no static path: `null`, so callers keep the concrete page URL that
+ * loaded it (dropping the segment would POST the action to a different page).
+ */
 export function inferPagePathFromChunkUrl(chunkPath: string): string | null {
   const m = CHUNK_APP_ROUTE_RE.exec(chunkPath.split('?')[0] ?? chunkPath); if (!m) return null
-  const segs = m[1]!.split('/').filter(s => s && !s.startsWith('(') && !s.startsWith('@') && !s.startsWith('['))
+  const raw = m[1]!.split('/').map(s => { try { return decodeURIComponent(s) } catch { return s } })
+  if (raw.some(s => s.startsWith('['))) return null
+  const segs = raw.filter(s => s && !s.startsWith('(') && !s.startsWith('@'))
   return segs.length > 0 ? `/${segs.join('/')}` : null
 }
 
 /** Resolve the POST page route for a Server Action using action metadata, repo shape, or non-API POST page routes. */
 export function resolveNextActionPagePath(
   action: Pick<RuntimeServerAction, 'pagePath' | 'pageRoute'>, shape: ServerActionParamShape | undefined, routes: readonly GridRoute[],
+  ids: readonly PersonaObjectEntry[] = [],
 ): string {
   const raw = (action.pagePath ?? action.pageRoute ?? '').trim()
-  if (raw && raw !== '/') return raw.startsWith('/') ? raw : `/${raw}`
+  // `:param` / `[param]` page templates are materialized from persona-ledger ids; an unbound template is never POSTed.
+  const concrete = (route: string): string | undefined => (ROUTE_PARAM_RE.test(route) ? materializeAppRouterRoute(route, { ids }) : route)
+  const rawPath = raw && raw !== '/' ? concrete(raw.startsWith('/') ? raw : `/${raw}`) : undefined
+  if (rawPath) return rawPath
   if (shape?.inferredPagePath && shape.inferredPagePath !== '/') return shape.inferredPagePath
+  const fromTemplate = shape?.inferredPageTemplate ? concrete(shape.inferredPageTemplate) : undefined
+  if (fromTemplate) return fromTemplate
   return routes.find(r => !r.isAuthInfra && r.method.toUpperCase() === 'POST' && r.pathTemplate.startsWith('/') && r.pathTemplate !== '/' && !NON_PAGE_ROUTE_RE.test(r.pathTemplate) && !ROUTE_PARAM_RE.test(r.pathTemplate))?.pathTemplate ?? '/'
 }
 
-function inferPagePathFromRelFile(relFile: string): string | undefined {
-  const norm = relFile.split(sep).join('/'), idx = norm.search(/(?:^|\/)app\//); if (idx < 0) return undefined
-  const segs = norm.slice(idx).replace(/^\/?app\//, '').split('/').slice(0, -1).filter(s => s && !s.startsWith('(') && !s.startsWith('@') && !s.startsWith('[') && !s.startsWith('_'))
-  return segs.length > 0 ? `/${segs.join('/')}` : undefined
+/** App Router page of a colocated `"use server"` file: a static path, or a `:param` template under `[param]` segments. */
+function inferPageFromRelFile(relFile: string): { path?: string; template?: string } {
+  const norm = relFile.split(sep).join('/'), idx = norm.search(/(?:^|\/)app\//); if (idx < 0) return {}
+  const segs = norm.slice(idx).replace(/^\/?app\//, '').split('/').slice(0, -1)
+    .filter(s => s && !s.startsWith('(') && !s.startsWith('@') && !s.startsWith('_'))
+  if (segs.length === 0) return {}
+  if (!segs.some(s => s.startsWith('['))) return { path: `/${segs.join('/')}` }
+  if (segs.some(s => s.startsWith('[['))) return {}
+  return { template: `/${segs.map(s => (s.startsWith('[') ? `:${s.replace(/^\[(?:\.\.\.)?/, '').replace(/\]$/, '')}` : s)).join('/')}` }
 }
 function extractObjectKeysFromBlock(block: string): string[] {
   const keys: string[] = [], seen = new Set<string>()
@@ -208,15 +248,44 @@ function parseParamSpec(raw: string, defs: ReadonlyMap<string, string[]>, bodySn
   return propSet.size > 0 && !isSecondaryFkName(name) && !PRIMARY_ID_NORM.has(normKey(name)) ? { name, isObject: true, objectFields: [...propSet] } : { name, isObject: false }
 }
 
+/**
+ * Walk a safe-action client wrapper chain (`client.metadata({...}).schema(z.object({...})).action(...)`, any order,
+ * multi-line) from just after its root identifier; returns the `.schema/.inputSchema/.input(...)` argument text.
+ */
+function wrappedActionSchemaArg(src: string, from: number): string | undefined {
+  let i = from
+  for (let link = 0; link < MAX_WRAPPER_CHAIN_LINKS; link += 1) {
+    while (i < src.length && /\s/.test(src[i]!)) i += 1
+    if (src[i] === '(') {
+      const g = readBalancedGroup(src, i, '(', ')', MAX_WRAPPER_LINK_ARGS); if (g === null) return undefined
+      i += g.length + 2; continue
+    }
+    if (src[i] !== '.') return undefined
+    i += 1; while (i < src.length && /\s/.test(src[i]!)) i += 1
+    const name = /^[A-Za-z_$][\w$]*/.exec(src.slice(i, i + 64))?.[0]; if (!name) return undefined
+    i += name.length; while (i < src.length && /\s/.test(src[i]!)) i += 1
+    if (src[i] !== '(') continue
+    const args = readBalancedGroup(src, i, '(', ')', MAX_WRAPPER_LINK_ARGS); if (args === null) return undefined
+    if (SCHEMA_LINK_NAMES.has(name)) return args.trim() || undefined
+    i += args.length + 2
+  }
+  return undefined
+}
+
 function parseServerActionShapesFromSource(src: string, relFile: string): ServerActionParamShape[] {
   if (!USE_SERVER_DIRECTIVE_RE.test(src)) return []
-  const defs = collectNamedObjectDefs(src), inferredPagePath = inferPagePathFromRelFile(relFile), out: ServerActionParamShape[] = [], seen = new Set<string>()
+  const defs = collectNamedObjectDefs(src), page = inferPageFromRelFile(relFile)
+  const out: ServerActionParamShape[] = [], seen = new Set<string>()
   const pushShape = (actionName: string, params: readonly ServerActionPositionalParam[]): void => {
     if (!actionName || seen.has(actionName)) return; seen.add(actionName)
     const paramKind: ServerActionParamKind = params.length === 0 ? 'none' : (params.length === 1 && params[0]!.isObject) ? 'object' : 'positional'
     const paramNames = paramKind === 'object' ? [...(params[0]!.objectFields ?? [])] : params.flatMap(p => (p.isObject && p.objectFields?.length ? [p.name, ...p.objectFields] : [p.name]))
     const allFields = paramKind === 'object' ? paramNames : params.flatMap(p => (p.isObject ? (p.objectFields ?? []) : [p.name]))
-    out.push({ actionName, file: relFile, paramKind, paramNames, ...(paramKind === 'positional' ? { positionalParams: params } : {}), fkFields: [...new Set(allFields.filter(isSecondaryFkName))], stringFields: [...new Set(allFields.filter(f => !isSecondaryFkName(f) && !PRIMARY_ID_NORM.has(normKey(f))))], isMutating: isMutatingActionName(actionName), ...(inferredPagePath ? { inferredPagePath } : {}) })
+    out.push({ actionName, file: relFile, paramKind, paramNames, ...(paramKind === 'positional' ? { positionalParams: params } : {}),
+      fkFields: [...new Set(allFields.filter(isSecondaryFkName))],
+      stringFields: [...new Set(allFields.filter(f => !isSecondaryFkName(f) && !PRIMARY_ID_NORM.has(normKey(f))))],
+      isMutating: isMutatingActionName(actionName),
+      ...(page.path ? { inferredPagePath: page.path } : {}), ...(page.template ? { inferredPageTemplate: page.template } : {}) })
   }
   for (const re of [EXPORT_FN_RE, EXPORT_ARROW_RE]) {
     re.lastIndex = 0
@@ -226,12 +295,18 @@ function parseServerActionShapesFromSource(src: string, relFile: string): Server
       pushShape(m[1]!, splitTopLevelCommas(paramBlock).map(p => parseParamSpec(p, defs, bodySnippet)).filter((p): p is ServerActionPositionalParam => p !== null))
     }
   }
-  EXPORT_WRAPPED_ACTION_RE.lastIndex = 0
-  for (let m = EXPORT_WRAPPED_ACTION_RE.exec(src); m; m = EXPORT_WRAPPED_ACTION_RE.exec(src)) {
-    const schemaArg = readBalancedGroup(src, m.index + m[0].length - 1, '(', ')', 2_048)?.trim(); if (!schemaArg) continue
+  EXPORT_CONST_HEAD_RE.lastIndex = 0
+  for (let m = EXPORT_CONST_HEAD_RE.exec(src); m; m = EXPORT_CONST_HEAD_RE.exec(src)) {
+    if (seen.has(m[1]!)) continue
+    const schemaArg = wrappedActionSchemaArg(src, m.index + m[0].length); if (!schemaArg) continue
     const inlineObj = schemaArg.match(/z\.(?:object|strictObject|looseObject)\s*\(\s*\{/)
     const blk = inlineObj ? readBalancedGroup(schemaArg, inlineObj.index! + inlineObj[0].length - 1, '{', '}', 2_048) : null
-    const keys = blk ? extractObjectKeysFromBlock(blk) : (JS_IDENT_RE.test(schemaArg) ? (defs.get(schemaArg) ?? []) : [])
+    // Named schema (`ZInput`), optionally composed (`ZInput.extend({ ... })` / `.merge(...)`): base keys + inline keys.
+    const baseKeys = defs.get(/^([A-Za-z_$][\w$]*)/.exec(schemaArg)?.[1] ?? '') ?? []
+    const extendAt = inlineObj ? -1 : schemaArg.search(/\.(?:extend|merge)\s*\(\s*\{/)
+    const extBlock = extendAt >= 0 ? readBalancedGroup(schemaArg, schemaArg.indexOf('{', extendAt), '{', '}', 2_048) : null
+    const extKeys = extBlock ? extractObjectKeysFromBlock(extBlock) : []
+    const keys = blk ? extractObjectKeysFromBlock(blk) : [...new Set([...baseKeys, ...extKeys])]
     if (keys.length > 0) pushShape(m[1]!, [{ name: 'input', isObject: true, objectFields: keys }])
   }
   return out

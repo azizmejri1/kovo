@@ -6,6 +6,7 @@ import type { Phase0OriginCtx, Phase0RunCtx } from '../context.ts'
 import { safeExtractHtmlInWorker } from '../declared-surface.ts'
 import { CSRF_PARAM_RE, OBJECT_ID_PARAM_RE, normalizeDiscoveryTemplate } from '../js-harvest.ts'
 import {
+  API_PLANE_PATH_RE,
   extractJsonFieldNames,
   extractJsonLinkTargets,
   extractJsonRecordIds,
@@ -286,7 +287,7 @@ export async function phase0OriginNavigation(
     const surfaceStatus =
       ex.status < 400 || ex.status === 401 || ex.status === 403 || ex.status === 405
     if (!surfaceStatus) continue
-    if (!isJson && !/^\/(?:api|rest|v\d|graphql|trpc)\//i.test(bare) && !/\.json$/i.test(bare)) {
+    if (!isJson && !API_PLANE_PATH_RE.test(bare) && !/\.json$/i.test(bare)) {
       // HTML pages reached only through links are real surface too (soft-404 already filtered the
       // SPA catch-all above). Record them instead of silently dropping every non-API navigation hit.
       if (!/html/i.test(ex.mediaType)) continue

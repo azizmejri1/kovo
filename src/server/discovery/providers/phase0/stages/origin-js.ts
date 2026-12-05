@@ -5,6 +5,7 @@ import type { ParamLocation } from '../../../../../domain.ts'
 import { BrokerCircuitOpen } from '../../../../boundary/transport/broker.ts'
 import { normalizeRouteTemplate } from '../../../../core/url/route-template.ts'
 import { runSafeTemplates, surfaceProbeTimeoutMs } from '../../../../surface-engine.ts'
+import { extractNextChunkMapUrls } from '../../../nextjs-server-actions.ts'
 import { runBoundedPool } from '../../phase0-concurrency.ts'
 import type { Phase0OriginCtx, Phase0RunCtx } from '../context.ts'
 import { safeJsHarvestInWorker, safeParseJsonOrYamlInWorker } from '../declared-surface.ts'
@@ -262,6 +263,8 @@ async function harvestOriginJsChunk(
   // Module imports + build-asset references (manifest/chunk maps) extend the BFS queue.
   for (const specifier of extractJsModuleImports(ex.body)) queueJsChunk(specifier, jsPath)
   for (const chunk of harvested.scriptChunks ?? []) queueJsChunk(chunk, jsPath)
+  // Next.js runtime / build-manifest chunk maps: every lazily loaded route chunk (Server Action references).
+  for (const chunk of extractNextChunkMapUrls(ex.body)) queueJsChunk(chunk, jsPath)
   for (const asset of extractAssetReferences(ex.body)) {
     if (/\.json(?:$|[?#])/i.test(asset)) queueJsonDoc(asset)
     else queueJsChunk(asset, jsPath)

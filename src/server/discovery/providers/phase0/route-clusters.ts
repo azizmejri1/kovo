@@ -6,6 +6,7 @@ import { phase0Host } from './host.ts'
 import {
   MUTATING_METHODS,
   routeKey,
+  routeProtocolOpId,
   type AstRouteCluster,
   type RankedAstProbePlan,
 } from './route-ranking.ts'
@@ -23,14 +24,20 @@ export function rankAndClusterAstRoutes(input: {
   /** Upper bound on sampled long-tail clusters (default 24). */
   maxLongTailClusters?: number
 }): RankedAstProbePlan {
-  const { astRouteClusterSignature } = phase0Host()
+  const { astRouteClusterSignature: transportSignature } = phase0Host()
+  // A multiplexed RPC operation (`#gql:` / `#next-action:` / `#trpc:` opId) is its own cluster: distinct
+  // operations on one transport path are never sampled away behind a single representative.
+  const astRouteClusterSignature = (route: StaticExtractedRoute): string => {
+    const opId = routeProtocolOpId(route.pathTemplate)
+    return opId ? `${transportSignature(route)}#${opId}` : transportSignature(route)
+  }
   const perCluster = Math.max(1, Math.min(input.maxRepresentativesPerCluster ?? 1, 8))
   const maxClusters = Math.max(1, Math.min(input.maxLongTailClusters ?? 24, 200))
   const hypothesisKeys = new Set<string>()
   for (const hypothesis of input.hypotheses ?? []) {
     if (hypothesis.routeId) hypothesisKeys.add(`id:${hypothesis.routeId}`)
     if (hypothesis.method && hypothesis.path)
-      hypothesisKeys.add(`${hypothesis.method.toUpperCase()} ${hypothesis.path}`)
+      hypothesisKeys.add(routeKey({ method: hypothesis.method, pathTemplate: hypothesis.path }))
   }
   const isPriority = (route: StaticExtractedRoute) =>
     (route.routeId ? hypothesisKeys.has(`id:${route.routeId}`) : false) ||

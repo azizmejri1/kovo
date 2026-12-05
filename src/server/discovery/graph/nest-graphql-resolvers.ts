@@ -11,7 +11,8 @@
  * protocol operation key of `src/server/protocol/operation-ir.ts` — carrying the decorator line, the handler
  * method (so code slices bind to its function node), `@Args` inputs, and the class + method guard chain
  * (`@UseGuards(A, B)` is split into one `UseGuards(A)` token per guard so a long first guard can never
- * truncate a later admin guard out of the chain). `/graphql` is the `@nestjs/graphql` default endpoint path.
+ * truncate a later admin guard out of the chain). The endpoint is the `GraphQLModule.forRoot({ path })` mount (caller
+ * hook or same-file module), else the `@nestjs/graphql` default `/graphql`.
  *
  * Linear, bounded scanning only (no nested-quantifier regex); strings, template literals and comments are
  * skipped when matching decorator argument parentheses.
@@ -43,6 +44,8 @@ interface NestGraphqlExtractCtx {
   routesRemaining(): boolean
   consumeMatchAttempt(): boolean
   addRoute(route: NestGraphqlRawRoute): boolean
+  /** Repo-level `GraphQLModule.forRoot({ path })` mount resolved by the caller (cross-file module wiring). */
+  graphqlMountPath?(file: string): string | undefined
 }
 
 type GqlOpKind = 'query' | 'mutation'
@@ -283,6 +286,33 @@ function operationName(args: string | undefined, method: string): string {
     ?? method
 }
 
+const GRAPHQL_MODULE_ROOT_RE = /\bGraphQLModule[ \t\r\n]{0,16}\.[ \t\r\n]{0,16}forRoot(?:Async)?[ \t\r\n]{0,16}(?:<[^>()]{0,256}>)?[ \t\r\n]{0,16}\(/g
+const MOUNT_PATH_PROP_RE = /\bpath[ \t]{0,8}:[ \t\r\n]{0,8}['"`](\/[A-Za-z0-9._~\/-]{0,127})['"`]/
+
+/**
+ * Every GraphQL mount path declared by `GraphQLModule.forRoot({ path })` / `forRootAsync({ useFactory: () => ({ path }) })`
+ * in one module file, in declaration order (a dual data-plane + metadata-plane server declares two). Bounded scan of
+ * each call's balanced argument window; string/comment aware.
+ */
+export function resolveNestGraphqlMountPaths(content: string): string[] {
+  if (!content.includes('GraphQLModule')) return []
+  const out: string[] = []
+  for (const m of content.matchAll(GRAPHQL_MODULE_ROOT_RE)) {
+    const open = m.index + m[0].length - 1
+    const close = matchParen(content, open, MAX_DECORATOR_ARGS_SCAN * 4)
+    const window = content.slice(open + 1, close < 0 ? Math.min(content.length, open + MAX_DECORATOR_ARGS_SCAN) : close)
+    const path = MOUNT_PATH_PROP_RE.exec(window)?.[1]?.replace(/\/+$/, '')
+    if (path && !out.includes(path)) out.push(path)
+  }
+  return out
+}
+
+/** The single GraphQL mount a file declares (ambiguous multi-mount files resolve through the caller hook). */
+export function resolveNestGraphqlMountPath(content: string): string | undefined {
+  const paths = resolveNestGraphqlMountPaths(content)
+  return paths.length === 1 ? paths[0] : undefined
+}
+
 /**
  * Extract NestJS code-first GraphQL root operations from one file. Returns true when the file declared at
  * least one resolver operation (so the caller can skip unrelated extractors).
@@ -292,6 +322,7 @@ export function extractNestGraphqlResolvers(file: string, content: string, ctx: 
   const imports = graphqlImports(content)
   if (imports.ops.size === 0 && imports.namespaces.size === 0) return false
   let matched = false
+  const endpoint = ctx.graphqlMountPath?.(file) ?? resolveNestGraphqlMountPath(content) ?? NEST_GRAPHQL_DEFAULT_ENDPOINT
   const classRe = /(?:^|\n)[ \t]{0,64}(?:export[ \t]+)?(?:default[ \t]+)?(?:abstract[ \t]+)?class[ \t]+[A-Za-z_$][\w$]{0,127}/g
   for (const cm of content.matchAll(classRe)) {
     if (!ctx.routesRemaining() || !ctx.consumeMatchAttempt()) break
@@ -323,7 +354,7 @@ export function extractNestGraphqlResolvers(file: string, content: string, ctx: 
       if (!ctx.addRoute({
         framework: 'nestjs',
         method: 'POST',
-        path: `${NEST_GRAPHQL_DEFAULT_ENDPOINT}#gql:${kind}:${opName}`,
+        path: `${endpoint}#gql:${kind}:${opName}`,
         file,
         line: ctx.lineAt(opDecorator.start),
         handler: method.name,

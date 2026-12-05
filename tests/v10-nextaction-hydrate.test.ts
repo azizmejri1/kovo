@@ -105,7 +105,7 @@ test('1: extractServerActionRefsFromJs parses webpack, turbopack, direct, and re
   ])
 })
 
-test('2: extractNextChunkUrlsFromHtml prioritizes app chunks, skips vendor/cross-origin chunks, and enforces cap', () => {
+test('2: extractNextChunkUrlsFromHtml prioritizes app chunks, skips vendor/cross-origin chunks, and keeps the full chunk map within budget', () => {
   const origin = 'http://127.0.0.1:4321'
   const extraChunks = Array.from({ length: 16 }, (_, i) => `<script src="/_next/static/chunks/page-${i}.js"></script>`).join('')
   const html = `
@@ -120,7 +120,9 @@ test('2: extractNextChunkUrlsFromHtml prioritizes app chunks, skips vendor/cross
     </head></html>
   `
   const urls = extractNextChunkUrlsFromHtml(html, origin)
-  assert.equal(urls.length, MAX_NEXT_CHUNK_FETCHES)
+  // full same-origin app chunk map (16 extra + app page + app-page.js), bounded by the scaled budget, never a 12-cap
+  assert.equal(urls.length, 18)
+  assert.ok(urls.length <= MAX_NEXT_CHUNK_FETCHES)
   assert.equal(urls[0], '/_next/static/chunks/app/(dashboard)/settings/page-xyz.js')
   assert.ok(urls.includes('/_next/static/chunks/app-page.js'))
   assert.ok(urls.every(u => !u.includes('webpack-') && !u.includes('framework-') && !u.includes('main-app-') && !u.includes('evil')))

@@ -14,6 +14,7 @@ import type { Phase0Host } from '../phase0-recon.ts'
 import { phase0Host } from './host.ts'
 import { extractDynamicPathParams } from './js-harvest.ts'
 import { lineNumberAt, readRepoRegularFile, walkRepoFiles } from './repo-files.ts'
+import { routeKey } from './route-ranking.ts'
 import type { StaticExtractedRoute, StaticServerActionHint } from './types.ts'
 
 /** Identifier, dotted and hyphenated tokens of one source file (plus extension-less stems and sub-identifiers). */
@@ -439,6 +440,42 @@ function extractGoFileRoutes(ctx: StaticRouteFileContext): void {
   }
 }
 
+const SDL_ROOT_TYPE_RE = /\b(?:extend\s+)?type\s+(Query|Mutation)\b[^{]{0,256}\{/g
+const SDL_FIELD_RE = /^\s*([A-Za-z_][A-Za-z0-9_]{0,127})\s*[(:]/
+
+/**
+ * Canonical operation templates (`<endpoint>#gql:<query|mutation>:<field>`) for every root field of a GraphQL SDL
+ * document. Descriptions, comments and multi-line argument lists are skipped (only depth-0 field heads count).
+ */
+export function sdlRootOperationTemplates(sdl: string, endpoint: string): string[] {
+  const clean = sdl
+    .replace(/"""[\s\S]*?"""/g, '')
+    .replace(/"(?:[^"\\\n]|\\.)*"/g, '""')
+    .replace(/#[^\n]*/g, '')
+  const out = new Set<string>()
+  for (const m of clean.matchAll(SDL_ROOT_TYPE_RE)) {
+    const kind = m[1] === 'Mutation' ? 'mutation' : 'query'
+    let depth = 0
+    let line = ''
+    for (let i = m.index + m[0].length; i < clean.length; i += 1) {
+      const ch = clean[i]!
+      if (ch === '}' && depth === 0) break
+      if (ch === '(') depth += 1
+      else if (ch === ')') depth = Math.max(0, depth - 1)
+      if (ch === '\n' || ch === ',') line = ''
+      else if (depth === 0 || ch === '(') {
+        line += ch
+        const field = ch === '(' || ch === ':' ? SDL_FIELD_RE.exec(line)?.[1] : undefined
+        if (field) {
+          out.add(`${endpoint}#gql:${kind}:${field}`)
+          line = '\u0000'
+        }
+      }
+    }
+  }
+  return [...out]
+}
+
 /**
  * Deterministic 11-framework static route & sink extractor over mounted `/repos`.
  * Covers: Next.js (App/Pages/Server Actions), Express, Fastify, NestJS, Django/DRF,
@@ -464,7 +501,7 @@ export function extractStaticFrameworkRoutes(
   const inferServerActionPageRoute = buildServerActionPageRouteInferer(sourceEntries)
 
   const pushRoute = (r: StaticExtractedRoute) => {
-    const key = `${r.method.toUpperCase()} ${r.pathTemplate}`
+    const key = routeKey(r)
     if (seen.has(key)) return
     seen.add(key)
     frameworks.add(r.framework)
@@ -495,22 +532,26 @@ export function extractStaticFrameworkRoutes(
     extractRailsFileRoutes(ctx)
     extractGoFileRoutes(ctx)
 
-    // 11. GraphQL SDL files
+    // 11. GraphQL SDL files: the transport route plus one canonical operation route per root field
+    // (`POST /graphql#gql:mutation:x`) so distinct operations never collapse into one `POST /graphql`.
     if (ext === '.graphql' || ext === '.gql') {
-      pushRoute({
-        method: 'POST',
-        pathTemplate: '/graphql',
-        framework: 'graphql',
-        ...meta,
-        riskScore: 85,
-        params: [],
-        codeLocation: {
-          repo: repoName,
-          file: rel,
-          startLine: 1,
-          endLine: Math.min(40, code.split('\n').length),
-        },
-      })
+      const codeLocation = {
+        repo: repoName,
+        file: rel,
+        startLine: 1,
+        endLine: Math.min(40, code.split('\n').length),
+      }
+      for (const pathTemplate of ['/graphql', ...sdlRootOperationTemplates(code, '/graphql')]) {
+        pushRoute({
+          method: 'POST',
+          pathTemplate,
+          framework: 'graphql',
+          ...meta,
+          riskScore: 85,
+          params: [],
+          codeLocation,
+        })
+      }
     }
   }
 

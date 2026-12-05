@@ -12,6 +12,29 @@ import {
 import { HTTP_METHOD_SET } from './param-provenance.ts'
 
 /**
+ * GraphQL transport mounts probed by Phase 0: the default `/graphql`, its API-prefixed form, and the dual-schema
+ * metadata plane (`/metadata`) that code-first servers mount beside the data-plane endpoint.
+ */
+export const GRAPHQL_TRANSPORT_PATHS: readonly string[] = ['/graphql', '/api/graphql', '/metadata']
+/** API-plane path prefixes whose JSON/link targets are surface (REST, versioned, GraphQL data + metadata, tRPC). */
+export const API_PLANE_PATH_RE = /^\/(?:api|rest|v\d|graphql|metadata|trpc)\//i
+const GRAPHQL_BODY_RE =
+  /"errors"\s*:\s*\[|"data"\s*:\s*[{n]|\bgraphql\b|must provide (?:a )?query|query (?:string )?(?:is )?missing/i
+
+/**
+ * Structural GraphQL transport evidence on a GET probe: a GraphQL error/data envelope or a GraphQL-server
+ * "missing query" diagnostic. 5xx and HTML soft pages never count.
+ */
+export function looksLikeGraphqlResponse(ex: {
+  readonly status: number
+  readonly mediaType: string
+  readonly body: string
+}): boolean {
+  if (ex.status >= 500 || /html/i.test(ex.mediaType)) return false
+  return GRAPHQL_BODY_RE.test(ex.body.slice(0, 4_096))
+}
+
+/**
  * Bounded walk of an authenticated JSON document collecting same-origin navigation targets
  * (HATEOAS `_links`/`href`, `next`, API paths) without treating arbitrary response fields as routes.
  */
@@ -37,8 +60,7 @@ export function extractJsonLinkTargets(rawBody: string, origin: string): string[
     if (visited > 700 || depth > 6 || out.size >= 40) return
     visited += 1
     if (typeof node === 'string') {
-      if (JSON_LINK_KEYS.test(key) || /^\/(?:api|rest|v\d|graphql|trpc)\//i.test(node))
-        consider(node)
+      if (JSON_LINK_KEYS.test(key) || API_PLANE_PATH_RE.test(node)) consider(node)
       return
     }
     if (!node || typeof node !== 'object') return

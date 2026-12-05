@@ -155,14 +155,76 @@ function pageSourceScore(src: string): number {
   return score
 }
 
-/** Map `app/...` directory segments to a static URL route; `undefined` for dynamic, private, parallel or intercepting pages. */
-function staticAppRoute(dirSegs: readonly string[]): string | undefined {
+/**
+ * Map `app/...` directory segments to a URL route template: dynamic `[param]` / `[...param]` segments are preserved as
+ * `:param` (materialized later from authenticated URLs / persona ids); `undefined` for private, parallel, intercepting,
+ * or optional catch-all (`[[...param]]`) pages.
+ */
+function appRouteTemplate(dirSegs: readonly string[]): string | undefined {
   const out: string[] = []
   for (const seg of dirSegs) {
     if (seg.startsWith('(') && seg.endsWith(')')) { if (seg.startsWith('(.')) return undefined; continue }
-    if (seg.startsWith('@') || seg.startsWith('_') || seg.startsWith('[')) return undefined
+    if (seg.startsWith('@') || seg.startsWith('_') || seg.startsWith('[[')) return undefined
+    const dyn = DYNAMIC_ROUTE_SEG_RE.exec(seg)
+    if (dyn) { out.push(`:${dyn[1]}`); continue }
     if (!STATIC_ROUTE_SEG_RE.test(seg)) return undefined
     out.push(seg)
+  }
+  return `/${out.join('/')}`
+}
+
+/** Structural id source for {@link materializeAppRouterRoute} (mirrors the persona object ledger entry shape). */
+export interface RouteParamIdSource {
+  readonly fieldName: string
+  readonly entityKind: string
+  readonly resourceId: string
+}
+
+const isRouteParamSeg = (seg: string): boolean => seg.startsWith(':') || (seg.startsWith('[') && seg.endsWith(']'))
+const routeParamName = (seg: string): string => seg.replace(/^:/, '').replace(/^\[+(?:\.\.\.)?/, '').replace(/\]+$/, '')
+const idStem = (name: string): string => name.toLowerCase().replace(/[^a-z0-9]/g, '').replace(/(?:id|ids|slug|key)$/, '')
+const pathSegs = (raw: string): string[] => {
+  let path = raw.trim()
+  if (/^https?:\/\//i.test(path)) { try { path = new URL(path).pathname } catch { return [] } }
+  return (path.split(/[?#]/, 1)[0] ?? '').split('/').filter(Boolean)
+}
+
+/**
+ * Materialize a parameterized App Router route template (`/:envId/settings`, `/[envId]/settings`) into a concrete
+ * URL. Each param binds positionally from a concrete authenticated URL (redirect target, final URL, or page link)
+ * that shares the template's static segments up to that param; otherwise from an id source whose field name or
+ * entity kind shares the param's stem (`envId` <- `environmentId` / entity `environment`). Returns `undefined` when
+ * any param stays unbound (never guesses an id). Templates without params are returned unchanged.
+ */
+export function materializeAppRouterRoute(
+  template: string, sources: { readonly concreteUrls?: readonly string[]; readonly ids?: readonly RouteParamIdSource[] },
+): string | undefined {
+  const tSegs = pathSegs(template)
+  if (!tSegs.some(isRouteParamSeg)) return template.split(/[?#]/, 1)[0] || '/'
+  const bound = new Map<number, string>()
+  for (const url of sources.concreteUrls ?? []) {
+    const cSegs = pathSegs(url)
+    for (let i = 0; i < tSegs.length && i < cSegs.length; i += 1) {
+      const t = tSegs[i]!, c = cSegs[i]!
+      if (!isRouteParamSeg(t)) { if (t !== c) break; continue }
+      if (!bound.has(i) && STATIC_ROUTE_SEG_RE.test(c)) bound.set(i, c)
+    }
+  }
+  const out: string[] = []
+  for (let i = 0; i < tSegs.length; i += 1) {
+    const t = tSegs[i]!
+    if (!isRouteParamSeg(t)) { out.push(t); continue }
+    let value = bound.get(i)
+    if (!value) {
+      const stem = idStem(routeParamName(t))
+      const hit = stem.length >= 2 ? (sources.ids ?? []).find(e => {
+        const f = idStem(e.fieldName), k = idStem(e.entityKind)
+        return f === stem || k === stem || (stem.length >= 3 && (k.startsWith(stem) || f.startsWith(stem)))
+      }) : undefined
+      value = hit?.resourceId
+    }
+    if (!value) return undefined
+    out.push(encodeURIComponent(value))
   }
   return `/${out.join('/')}`
 }
@@ -177,8 +239,8 @@ function nextConfigBasePath(appRootAbs: string): string | undefined {
 }
 
 /**
- * C10-A: bounded walk of the mounted repo(s) for static App Router pages (`[src/]app/<route>/page.{tsx,ts,jsx,js,mdx}`),
- * scored by Server Action / form signals and high-value route stems. Dynamic segments are skipped (no concrete URL);
+ * C10-A: bounded walk of the mounted repo(s) for App Router pages (`[src/]app/<route>/page.{tsx,ts,jsx,js,mdx}`),
+ * scored by Server Action / form signals and high-value route stems. Dynamic segments stay `:param` templates;
  * route groups are stripped; the owning app's `next.config.*` `basePath` is attached. Never follows symlinks.
  */
 export function discoverAppRouterPageSeeds(repoDir: string | undefined): AppRouterPageSeed[] {
@@ -203,7 +265,7 @@ export function discoverAppRouterPageSeeds(repoDir: string | undefined): AppRout
       }
       const appIdx = dir.segs.lastIndexOf('app')
       if (!APP_PAGE_FILE_RE.test(name) || appIdx < 0) continue
-      const route = staticAppRoute(dir.segs.slice(appIdx + 1))
+      const route = appRouteTemplate(dir.segs.slice(appIdx + 1))
       if (!route || route === '/') continue
       const ownerSegs = dir.segs.slice(0, appIdx), rootSegs = ownerSegs[ownerSegs.length - 1] === 'src' ? ownerSegs.slice(0, -1) : ownerSegs
       const appRootRel = rootSegs.join('/')
@@ -246,6 +308,10 @@ const isNextScript = (s: string): boolean => s.includes('/_next/')
 export function selectNextPageSeeds(input: {
   readonly origin: string; readonly origins: readonly string[]; readonly scripts: readonly string[]; readonly links: readonly string[]
   readonly repoSeeds?: readonly AppRouterPageSeed[]; readonly max?: number
+  /** Concrete authenticated URLs (redirect targets / final URLs) that materialize `:param` page templates. */
+  readonly concreteUrls?: readonly string[]; readonly ids?: readonly RouteParamIdSource[]
+  /** Routes already visited (excluded from the selection). */
+  readonly exclude?: ReadonlySet<string>
 }): string[] {
   if (!input.scripts.some(isNextScript)) return []
   const origin = input.origin.trim().toLowerCase(), livePrefix = liveNextPrefix(origin, input.scripts)
@@ -253,6 +319,7 @@ export function selectNextPageSeeds(input: {
   const add = (route: string, score: number): void => {
     const clean = route.split(/[?#]/, 1)[0]!.replace(/\/+$/, '')
     if (!clean.startsWith('/') || clean.startsWith('//') || clean === livePrefix || clean.includes('/_next/') || clean.includes('.')) return
+    if (input.exclude?.has(clean)) return
     scored.set(clean, Math.max(scored.get(clean) ?? -Infinity, score))
   }
   const repoSeeds = input.repoSeeds ?? []
@@ -265,7 +332,9 @@ export function selectNextPageSeeds(input: {
   for (const seed of repoSeeds) {
     const bind = appBinding.get(seed.appName) ?? 0
     if (bind < 0) continue
-    add(withPrefix(seed.basePath ?? livePrefix, seed.route), seed.score + bind)
+    const concreteUrls = [...(input.concreteUrls ?? []), ...input.links]
+    const route = materializeAppRouterRoute(seed.route, { concreteUrls, ids: input.ids ?? [] })
+    if (route) add(withPrefix(seed.basePath ?? livePrefix, route), seed.score + bind)
   }
   for (const raw of input.links) {
     let path = raw
@@ -275,6 +344,62 @@ export function selectNextPageSeeds(input: {
     add(path, 1 + routeStemScore(path))
   }
   return [...scored].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).map(([route]) => route).slice(0, Math.max(0, input.max ?? MAX_NEXT_PAGE_SEEDS_PER_ORIGIN))
+}
+
+const CHUNK_LITERAL_RE = /["'`]((?:\/?_next\/)?static\/chunks\/[A-Za-z0-9_.~%@()[\]\/-]{1,240}\.m?js)\\?["'`]/g
+const WEBPACK_CHUNK_TEMPLATE_MARKER = '"static/chunks/"'
+const CHUNK_MAP_ENTRY_RE = /(?:^|[{,])\s*(?:"([^"\\]{1,128})"|(\d{1,12}))\s*:\s*"([^"\\]{1,128})"/g
+const HEX_HASH_RE = /^[0-9a-f]{6,64}$/i
+/** Physical guard: chunk URLs harvested from one runtime/manifest body (the BFS queue applies its own budget). */
+const MAX_CHUNK_MAP_URLS = 4_000 // kovo-cap: physical:next-chunk-map-parse
+
+function parseChunkMapLiteral(text: string): Map<string, string> {
+  const out = new Map<string, string>()
+  CHUNK_MAP_ENTRY_RE.lastIndex = 0
+  for (let m = CHUNK_MAP_ENTRY_RE.exec(text); m && out.size < MAX_CHUNK_MAP_URLS; m = CHUNK_MAP_ENTRY_RE.exec(text)) {
+    out.set(m[1] ?? m[2]!, m[3]!)
+  }
+  return out
+}
+
+/**
+ * C20: every client chunk URL a Next.js runtime or build manifest can load, so Server Action references in lazily
+ * loaded route chunks are not missed. Harvests (1) `static/chunks/*.js` literals (`__BUILD_MANIFEST`, turbopack chunk
+ * lists, app-build manifests) and (2) the webpack runtime chunk-URL template `"static/chunks/"+(names[e]||e)+"."+hashes[e]+".js"`,
+ * reconstructing one URL per chunk id from its id->hash (and optional id->name) object literals. Same-origin
+ * `/_next/static/chunks/...` paths only; pure and bounded.
+ */
+export function extractNextChunkMapUrls(code: string): string[] {
+  if (!code || !code.includes('static/chunks/')) return []
+  const out = new Set<string>()
+  const add = (raw: string): void => {
+    if (out.size >= MAX_CHUNK_MAP_URLS || raw.includes('//') || raw.includes('..')) return
+    out.add(`/_next/${raw.replace(/^\/?(?:_next\/)?/, '')}`)
+  }
+  CHUNK_LITERAL_RE.lastIndex = 0
+  for (let m = CHUNK_LITERAL_RE.exec(code); m && out.size < MAX_CHUNK_MAP_URLS; m = CHUNK_LITERAL_RE.exec(code)) add(m[1]!)
+  const marker = WEBPACK_CHUNK_TEMPLATE_MARKER
+  for (let at = code.indexOf(marker); at >= 0 && out.size < MAX_CHUNK_MAP_URLS; at = code.indexOf(marker, at + 1)) {
+    const end = code.indexOf('".js"', at)
+    if (end < 0 || end - at > 262_144) continue
+    const tmpl = code.slice(at + marker.length, end)
+    const maps: Array<{ map: Map<string, string>; sep: string }> = []
+    for (let i = tmpl.indexOf('{'); i >= 0; i = tmpl.indexOf('{', i + 1)) {
+      const close = tmpl.indexOf('}', i)
+      if (close < 0) break
+      const map = parseChunkMapLiteral(tmpl.slice(i, close + 1))
+      if (map.size > 0) maps.push({ map, sep: /"([.-])"\s*\+\s*\(?\s*$/.exec(tmpl.slice(Math.max(0, i - 24), i))?.[1] ?? '.' })
+      i = close
+    }
+    const hashes = [...maps].reverse().find(e => [...e.map.values()].every(v => HEX_HASH_RE.test(v)))
+    if (!hashes) continue
+    const names = maps.find(e => e !== hashes)?.map
+    for (const [id, hash] of hashes.map) {
+      const name = names?.get(id) ?? id
+      if (/^[A-Za-z0-9_.~@()[\]\/-]{1,200}$/.test(name)) add(`static/chunks/${name}${hashes.sep}${hash}.js`)
+    }
+  }
+  return [...out]
 }
 
 export interface NextServerActionHint extends NextServerActionRef {
@@ -407,20 +532,28 @@ export class NextServerActionLedger {
    */
   async visitPageSeeds(input: {
     readonly origin: string; readonly origins: readonly string[]; readonly reposDir?: string
-    readonly scripts: readonly string[]; readonly links: readonly string[]
-    readonly visit: (route: string) => Promise<void>; readonly shouldStop: () => boolean
+    readonly scripts: readonly string[]; readonly links: readonly string[]; readonly ids?: readonly RouteParamIdSource[]
+    /** Visit one route; may return concrete authenticated URLs it landed on (redirect targets / final URL). */
+    readonly visit: (route: string) => Promise<readonly string[] | void>; readonly shouldStop: () => boolean
   }): Promise<number> {
     if (!input.scripts.some(isNextScript)) return 0
     const key = input.reposDir ?? ''
     if (!this.repoPageSeeds.has(key)) this.repoPageSeeds.set(key, discoverAppRouterPageSeeds(input.reposDir))
-    let visited = 0
-    for (const route of selectNextPageSeeds({ ...input, repoSeeds: this.repoPageSeeds.get(key)! })) {
-      if (input.shouldStop()) break
-      await input.visit(route)
-      visited += 1
+    const repoSeeds = this.repoPageSeeds.get(key)!, max = MAX_NEXT_PAGE_SEEDS_PER_ORIGIN
+    const visitedRoutes = new Set<string>(), concreteUrls: string[] = []
+    // Pass 1 visits what is concrete now; pass 2 visits `:param` templates materialized from URLs learned in pass 1.
+    for (let pass = 0; pass < 2 && visitedRoutes.size < max; pass += 1) {
+      const routes = selectNextPageSeeds({ ...input, repoSeeds, concreteUrls, exclude: visitedRoutes, max: max - visitedRoutes.size })
+      for (const route of routes) {
+        if (input.shouldStop()) break
+        visitedRoutes.add(route)
+        const learned = await input.visit(route)
+        for (const url of learned ?? []) if (url && !concreteUrls.includes(url)) concreteUrls.push(url)
+      }
+      if (input.shouldStop() || concreteUrls.length === 0) break
     }
-    this.pageSeedsVisited += visited
-    return visited
+    this.pageSeedsVisited += visitedRoutes.size
+    return visitedRoutes.size
   }
 
   /** Persist one structured fact per origin (worker briefs / planner snapshot); no-op without a run + assignment row. */
