@@ -18,11 +18,7 @@ import {
   type ReviewLeadEscrow,
   type ReviewLeadEscrowEvent,
 } from '../verify/leads/lead-escrow.ts'
-import {
-  leadOperationCovers,
-  leadOperationKey,
-  leadOrigin,
-} from '../verify/leads/rejection-tap.ts'
+import { leadOperationCovers, leadOperationKey, leadOrigin } from '../verify/leads/rejection-tap.ts'
 
 /** Bind the session's escrow (both modes); `runWorkload` scales the finite lead ceiling. */
 export function createRunSessionLeadEscrow(
@@ -57,7 +53,8 @@ const coveredByConfirmed = (escrow: object, lead: VerificationLead): boolean =>
   (confirmedOps.get(escrow) ?? []).some(
     c =>
       c.origin === lead.origin &&
-      (leadOperationCovers(c.op, lead.operationKey) || leadOperationCovers(lead.operationKey, c.op)),
+      (leadOperationCovers(c.op, lead.operationKey) ||
+        leadOperationCovers(lead.operationKey, c.op)),
   )
 
 /** FindingSink confirm hook: an operation confirmed in the run suppresses every lead on it (`C19-E7`). */

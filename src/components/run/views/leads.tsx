@@ -103,10 +103,7 @@ export function LeadsView({
   const stored = useStoredLeads(run.id, run.candidates[0]?.origin ?? '', verdict.leads)
   const allLeads = useMemo(() => [...verdict.leads, ...stored.leads], [verdict.leads, stored.leads])
 
-  const leads = useMemo(
-    () => allLeads.filter(l => leadMatches(l, filter)),
-    [allLeads, filter],
-  )
+  const leads = useMemo(() => allLeads.filter(l => leadMatches(l, filter)), [allLeads, filter])
   const open = leads.filter(l => l.state === 'open')
   const dismissed = leads.filter(l => l.state === 'dismissed')
 
