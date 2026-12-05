@@ -1,0 +1,422 @@
+/**
+ * kovo-dispatch dependency-DAG runner (`--dag <dag.json>`) + hot-resume merge repair (`--auto-repair <N>`).
+ *
+ * DAG: a JSON array of `--batch` jobs plus `id?` (default: stream), `dependsOn?: string[]`, `autoMerge?`
+ * (per-job override of `--auto-merge`) and `cmd?` (a local post-dependency shell command instead of a
+ * worker). Validated up front (missing reference / cycle fail fast). `runDag()` launches every ready
+ * node the moment its upstreams succeed (no wave barriers); a failure skips only its transitive
+ * dependents (`skipped-upstream-failed`) while independent branches finish.
+ *
+ * Auto-repair: a mechanical merge bounce (see `classifyMergeFailure`) rebases `agents/<stream>` onto
+ * `main`, then either re-merges (clean rebase of a conflict / moved base) or re-dispatches a focused
+ * repair worker on the same local worktree, up to N attempts. Red main and R3-05 kernel-review blocks
+ * are never repaired.
+ */
+
+import { spawn as nodeSpawn, spawnSync as nodeSpawnSync } from 'node:child_process'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  KovoDispatchUsageError,
+  classifyMergeFailure,
+  extractMergeErrorSummary,
+} from './kovo-dispatch-results.mjs'
+import { finalExitCode, formatSummary, runDeferredMerges } from './kovo-dispatch-results.mjs'
+
+export const DAG_SKIPPED = 'skipped-upstream-failed'
+export const DEFAULT_AUTO_REPAIR = 2
+export const MAX_AUTO_REPAIR = 10
+export const REPAIR_BASE_REF = 'main'
+const DAG_KEYS = new Set(['id', 'dependsOn', 'autoMerge', 'cmd'])
+const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+/** Reasons a clean rebase alone resolves (re-merge without a worker). */
+const REBASE_ONLY = new Set(['conflict', 'base-moved'])
+
+function parseDagEntry(raw, where, { baseDir, normalizeJob, UsageError }) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+    throw new UsageError(`${where} must be an object`)
+  const jobFields = Object.fromEntries(Object.entries(raw).filter(([k]) => !DAG_KEYS.has(k)))
+  const dependsOn = raw.dependsOn ?? []
+  if (!Array.isArray(dependsOn) || dependsOn.some(d => typeof d !== 'string' || !d)) {
+    throw new UsageError(`${where}: dependsOn must be an array of job ids`)
+  }
+  if (raw.autoMerge !== undefined && typeof raw.autoMerge !== 'boolean') {
+    throw new UsageError(`${where}: autoMerge must be a boolean`)
+  }
+  if (raw.cmd !== undefined) {
+    if (typeof raw.cmd !== 'string' || !raw.cmd.trim())
+      throw new UsageError(`${where}: cmd must be a non-empty string`)
+    if (typeof raw.id !== 'string' || !ID_RE.test(raw.id)) {
+      throw new UsageError(`${where}: a cmd job needs an id ([A-Za-z0-9._-], max 64)`)
+    }
+    if (Object.keys(jobFields).length || raw.autoMerge !== undefined) {
+      throw new UsageError(`${where} (${raw.id}): a cmd job takes only id, dependsOn and cmd`)
+    }
+    return { id: raw.id, kind: 'cmd', cmd: raw.cmd, dependsOn: [...new Set(dependsOn)] }
+  }
+  const job = normalizeJob(jobFields, { baseDir, where })
+  const id = raw.id ?? job.stream
+  if (typeof id !== 'string' || !ID_RE.test(id))
+    throw new UsageError(`${where}: invalid id ${JSON.stringify(id)}`)
+  return { id, kind: 'job', job, autoMerge: raw.autoMerge, dependsOn: [...new Set(dependsOn)] }
+}
+
+/** Fail fast on a missing `dependsOn` reference or a cycle (reported as `a -> b -> a`). */
+export function validateDag(nodes, UsageError = Error) {
+  const byId = new Map(nodes.map(n => [n.id, n]))
+  for (const n of nodes) {
+    for (const d of n.dependsOn) {
+      if (!byId.has(d))
+        throw new UsageError(`--dag: job ${n.id} dependsOn unknown job ${JSON.stringify(d)}`)
+      if (d === n.id) throw new UsageError(`--dag: job ${n.id} depends on itself`)
+    }
+  }
+  const color = new Map()
+  const stack = []
+  const visit = id => {
+    color.set(id, 1)
+    stack.push(id)
+    for (const d of byId.get(id).dependsOn) {
+      if (color.get(d) === 1) {
+        const cycle = [...stack.slice(stack.indexOf(d)), d].join(' -> ')
+        throw new UsageError(`--dag: dependency cycle ${cycle}`)
+      }
+      if (!color.has(d)) visit(d)
+    }
+    stack.pop()
+    color.set(id, 2)
+  }
+  for (const n of nodes) if (!color.has(n.id)) visit(n.id)
+  return nodes
+}
+
+/** Parse + validate a `--dag` manifest (already JSON-decoded). `normalizeJob` validates job fields. */
+export function parseDagManifest(list, { baseDir, normalizeJob, UsageError = Error }) {
+  if (!Array.isArray(list) || list.length === 0)
+    throw new UsageError('--dag must be a non-empty JSON array of jobs')
+  const nodes = list.map((raw, i) =>
+    parseDagEntry(raw, `--dag[${i}]`, { baseDir, normalizeJob, UsageError }),
+  )
+  const ids = new Set()
+  const streams = new Set()
+  for (const n of nodes) {
+    if (ids.has(n.id)) throw new UsageError(`--dag: duplicate id ${JSON.stringify(n.id)}`)
+    ids.add(n.id)
+    if (n.job && streams.has(n.job.stream)) {
+      throw new UsageError(`--dag: duplicate stream ${JSON.stringify(n.job.stream)}`)
+    }
+    if (n.job) streams.add(n.job.stream)
+  }
+  return validateDag(nodes, UsageError)
+}
+
+/** Topological waves (display only; the runner never waits on a wave barrier). */
+export function dagWaves(nodes) {
+  const byId = new Map(nodes.map(n => [n.id, n]))
+  const depth = new Map()
+  const level = id => {
+    if (!depth.has(id)) depth.set(id, 1 + Math.max(0, ...byId.get(id).dependsOn.map(level)))
+    return depth.get(id)
+  }
+  const waves = []
+  for (const n of nodes) (waves[level(n.id) - 1] ??= []).push(n.id)
+  return waves
+}
+
+function describeNode(n, autoMerge) {
+  if (n.kind === 'cmd') return `${n.id} [cmd] ${n.cmd}`
+  const merge = (n.autoMerge ?? autoMerge) && n.job.mode === 'implement' ? ' auto-merge' : ''
+  return `${n.id} [${n.job.mode}/${n.job.model}${merge}]`
+}
+
+/** Human `--dag --dry-run` plan: one line per wave, then each job's dependencies. */
+export function formatDagPlan(nodes, { autoMerge = false } = {}) {
+  const byId = new Map(nodes.map(n => [n.id, n]))
+  const waves = dagWaves(nodes)
+  const lines = [
+    `[kovo-dispatch] DAG dry-run jobs=${nodes.length} waves=${waves.length} (eager launch; no wave barriers)`,
+  ]
+  waves.forEach((ids, i) => {
+    lines.push(`wave ${i + 1}: ${ids.join(', ')}`)
+    for (const id of ids) {
+      const n = byId.get(id)
+      const deps = n.dependsOn.length ? ` <- ${n.dependsOn.join(', ')}` : ''
+      lines.push(`  ${describeNode(n, autoMerge)}${deps}`)
+    }
+  })
+  return `${lines.join('\n')}\n`
+}
+
+/**
+ * Eager DAG execution. `runNode(node)` resolves `{ exit, ... }` (exit 0 = success, i.e. merged when
+ * auto-merge applies). Resolves `Map<id, { status: ok|failed|skipped-upstream-failed, exit, ... }>`.
+ */
+export function runDag(nodes, { runNode, say = () => {} }) {
+  const results = new Map()
+  const started = new Set()
+  let running = 0
+  return new Promise(resolveAll => {
+    const pump = () => {
+      for (let changed = true; changed;) {
+        changed = false
+        for (const n of nodes) {
+          if (started.has(n.id) || results.has(n.id)) continue
+          const bad = n.dependsOn.find(d => results.has(d) && results.get(d).status !== 'ok')
+          if (!bad) continue
+          results.set(n.id, { status: DAG_SKIPPED, exit: null, detail: `upstream ${bad}` })
+          say(`[kovo-dispatch] DAG_SKIP id=${n.id} reason=upstream-failed upstream=${bad}`)
+          changed = true
+        }
+      }
+      for (const n of nodes) {
+        if (started.has(n.id) || results.has(n.id)) continue
+        if (!n.dependsOn.every(d => results.get(d)?.status === 'ok')) continue
+        started.add(n.id)
+        running++
+        say(
+          `[kovo-dispatch] DAG_START id=${n.id}${n.dependsOn.length ? ` after=${n.dependsOn.join(',')}` : ''}`,
+        )
+        Promise.resolve()
+          .then(() => runNode(n))
+          .catch(err => ({
+            exit: 1,
+            detail: `error: ${String(err?.message ?? err).slice(0, 200)}`,
+          }))
+          .then(r => {
+            running--
+            const exit = Number.isInteger(r?.exit) ? r.exit : 1
+            results.set(n.id, { ...r, exit, status: exit === 0 ? 'ok' : 'failed' })
+            say(`[kovo-dispatch] DAG_DONE id=${n.id} exit=${exit}`)
+            pump()
+          })
+      }
+      if (running > 0) return
+      for (const n of nodes) {
+        if (!results.has(n.id))
+          results.set(n.id, { status: DAG_SKIPPED, exit: null, detail: 'unreachable' })
+      }
+      resolveAll(results)
+    }
+    pump()
+  })
+}
+
+export function formatDagSummary(nodes, results, exitCode) {
+  const rows = nodes.map(n => ({ n, r: results.get(n.id) ?? { status: DAG_SKIPPED, exit: null } }))
+  const count = s => rows.filter(x => x.r.status === s).length
+  const lines = [
+    `[kovo-dispatch] DAG_DONE exit=${exitCode} jobs=${nodes.length} ok=${count('ok')} ` +
+      `failed=${count('failed')} skipped=${count(DAG_SKIPPED)}`,
+    'ID | KIND | STATUS | EXIT | REPAIRED | DETAIL',
+  ]
+  for (const { n, r } of rows) {
+    const detail = String(r.detail ?? '-').slice(0, 200)
+    lines.push(
+      `${n.id} | ${n.kind} | ${r.status} | ${r.exit ?? '-'} | ${r.repaired ?? 0} | ${detail}`,
+    )
+  }
+  return `${lines.join('\n')}\n`
+}
+
+/** Rebase `branch` (checked out at `worktree`, re-created via wt-new.sh if missing) onto main. */
+export function rebaseStreamOntoMain({
+  repoRoot,
+  branch,
+  worktree,
+  baseSha,
+  env,
+  git,
+  spawnSync = nodeSpawnSync,
+}) {
+  if (!existsSync(worktree)) {
+    const args = ['scripts/wt-new.sh', '--reuse', branch, worktree, baseSha]
+    const r = spawnSync('bash', args, { cwd: repoRoot, env, encoding: 'utf8' })
+    if (r.status !== 0)
+      return { ok: false, conflict: false, note: 'local worktree re-create failed' }
+  }
+  if (git(worktree, ['rebase', REPAIR_BASE_REF]).code === 0) {
+    return { ok: true, conflict: false, note: `rebased onto ${REPAIR_BASE_REF}` }
+  }
+  const unmerged = git(worktree, ['diff', '--name-only', '--diff-filter=U']).stdout
+  git(worktree, ['rebase', '--abort'])
+  const files = unmerged.split('\n').filter(Boolean).slice(0, 20)
+  return files.length
+    ? {
+        ok: false,
+        conflict: true,
+        note: `rebase onto ${REPAIR_BASE_REF} conflicts in: ${files.join(', ')}`,
+      }
+    : {
+        ok: false,
+        conflict: false,
+        note: `rebase onto ${REPAIR_BASE_REF} failed (dirty worktree?); aborted`,
+      }
+}
+
+export function buildRepairPrompt({ stream, branch, reason, summary, rebase, attempt, attempts }) {
+  const rebaseLine = rebase.conflict
+    ? `Rebasing onto ${REPAIR_BASE_REF} hit conflicts and was aborted (${rebase.note}). ` +
+      `Run \`git merge ${REPAIR_BASE_REF}\` in this worktree and resolve the conflicts first.`
+    : `Branch state: ${rebase.note}.`
+  return [
+    `# Auto-repair ${attempt}/${attempts}: merge gate bounce on ${branch} (stream ${stream})`,
+    '',
+    `\`scripts/merge-stream.sh ${branch}\` failed with a mechanical bounce (reason: ${reason}).`,
+    rebaseLine,
+    '',
+    'Structured failure summary (secret-free excerpt of the merge log):',
+    '```',
+    summary || '(no summary lines captured)',
+    '```',
+    '',
+    'Fix ONLY what this failure needs (formatting, wiring, ratchets, types, the failing test); keep the',
+    "original stream's intent and file lease. Re-run the targeted check locally (e.g.",
+    '`node scripts/check-oxfmt-changed.mjs --write --base main`, `npx tsc --noEmit`, the failing test),',
+    `then commit on ${branch}. Do not push or merge.`,
+  ].join('\n')
+}
+
+/**
+ * Hot-resume loop for one merge-failed implement row. Deps: `rebase(row)` -> rebase verdict,
+ * `remerge(row)` / `redispatch(row, prompt, attempt)` -> `{ exit, detail, merge }`.
+ */
+export async function runAutoRepair(
+  row,
+  { attempts, rebase, remerge, redispatch, say = () => {} },
+) {
+  let current = row
+  let repaired = 0
+  for (let k = 1; k <= attempts; k++) {
+    const text = current.merge?.summary || current.merge?.line || ''
+    const verdict = classifyMergeFailure(text)
+    if (!verdict.repairable) {
+      say(
+        `[kovo-dispatch] AUTO_REPAIR_STOP job=${row.stream} reason=${verdict.reason} (not mechanically repairable)`,
+      )
+      break
+    }
+    say(
+      `[kovo-dispatch] AUTO_REPAIR job=${row.stream} attempt=${k}/${attempts} reason=${verdict.reason}`,
+    )
+    repaired = k
+    const rb = await rebase(row)
+    const summary = extractMergeErrorSummary(text)
+    const prompt = buildRepairPrompt({
+      ...row,
+      ...verdict,
+      summary,
+      rebase: rb,
+      attempt: k,
+      attempts,
+    })
+    const next =
+      REBASE_ONLY.has(verdict.reason) && rb.ok
+        ? await remerge(row)
+        : await redispatch(row, prompt, k)
+    current = { ...current, ...next }
+    if (current.exit === 0 || current.detail !== 'merge-failed') break
+  }
+  return { ...current, repaired }
+}
+
+/**
+ * `--auto-repair` for one merge-failed implement row of an executed plan. `dispatchRepair(opts)` runs a
+ * single-job local implement plan (auto-merge on, auto-repair off) and resolves `{ rows }`.
+ */
+export async function repairMergeFailedRow(row, deps) {
+  const {
+    plan,
+    attempts,
+    env,
+    say,
+    git,
+    rebaseStream = rebaseStreamOntoMain,
+    mergeDeps,
+    dispatchRepair,
+  } = deps
+  const job = plan.jobs.find(j => j.stream === row.stream)
+  const tmp = mkdtempSync(join(tmpdir(), 'kovo-dispatch-repair-'))
+  const { repoRoot, baseSha } = plan
+  const rebase = () =>
+    rebaseStream({ repoRoot, branch: row.branch, worktree: job.local.worktree, baseSha, env, git })
+  const remerge = async () => {
+    const merged = await runDeferredMerges([row.branch], {
+      repoRoot,
+      lockDir: plan.mergeLock,
+      env,
+      say,
+      ...mergeDeps,
+    })
+    const m = merged[row.branch] ?? { exit: 1, line: 'merge: no result' }
+    return { exit: m.exit, merge: m, detail: m.exit === 0 ? null : 'merge-failed' }
+  }
+  const redispatch = async (_row, prompt, k) => {
+    const promptFile = join(tmp, `repair-${k}.md`)
+    writeFileSync(promptFile, prompt, { mode: 0o600 })
+    const jobs = [{ stream: row.stream, promptFile, model: row.model, mode: 'implement' }]
+    const timeoutSec = plan.timeoutSec ?? undefined
+    const { rows } = await dispatchRepair({
+      jobs,
+      pool: 'local',
+      autoMerge: true,
+      autoRepair: 0,
+      timeoutSec,
+    })
+    return rows[0]
+  }
+  try {
+    return await runAutoRepair(row, { attempts, rebase, remerge, redispatch, say })
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+}
+
+/** One `cmd` DAG node: `bash -c <cmd>` at the repo root; output forwarded to stderr. */
+function runDagCmd(node, { repoRoot, env, stderr, spawnImpl = nodeSpawn }) {
+  return new Promise(resolveExit => {
+    const stdio = ['ignore', 'pipe', 'pipe']
+    const child = spawnImpl('bash', ['-c', node.cmd], { cwd: repoRoot, env, stdio })
+    child.stdout?.on('data', c => stderr.write(c))
+    child.stderr?.on('data', c => stderr.write(c))
+    child.on('error', () => resolveExit({ exit: 1, detail: 'cmd-spawn-failed' }))
+    child.on('close', code =>
+      resolveExit({ exit: code ?? 1, detail: code === 0 ? null : 'cmd-failed' }),
+    )
+  })
+}
+
+/**
+ * `--dag` CLI body. Host callbacks: `planFor(opts)` -> dispatch plan at the CURRENT HEAD (so downstream
+ * jobs start from the merged upstream), `executePlan(plan, opts)` -> `{ exitCode, rows }`, `poolOk()`.
+ */
+export async function runDagDispatch(
+  opts,
+  { planFor, executePlan, poolOk, env, stdout, stderr, cmdSpawn },
+) {
+  if (opts.dryRun) {
+    stdout.write(formatDagPlan(opts.dag, { autoMerge: opts.autoMerge }))
+    return 0
+  }
+  let repoRoot
+  try {
+    repoRoot = planFor(opts).repoRoot // fail fast: repo + every prompt readable and within limits
+  } catch (err) {
+    if (!(err instanceof KovoDispatchUsageError)) throw err
+    stderr.write(`[kovo-dispatch] error: ${err.message}\n`)
+    return 2
+  }
+  if (opts.jobs.length && !poolOk()) return 2
+  const runNode = async node => {
+    if (node.kind === 'cmd') return runDagCmd(node, { repoRoot, env, stderr, spawnImpl: cmdSpawn })
+    const nodeOpts = { ...opts, jobs: [node.job], autoMerge: node.autoMerge ?? opts.autoMerge }
+    const { exitCode, rows } = await executePlan(planFor(nodeOpts), nodeOpts)
+    stdout.write(formatSummary(rows, exitCode))
+    return { exit: exitCode, repaired: rows[0]?.repaired ?? 0, detail: rows[0]?.detail ?? null }
+  }
+  const results = await runDag(opts.dag, { runNode, say: l => stderr.write(`${l}\n`) })
+  const exits = [...results.values()].filter(r => r.exit !== null).map(r => r.exit)
+  const exitCode = finalExitCode(exits)
+  stdout.write(formatDagSummary(opts.dag, results, exitCode))
+  return exitCode
+}

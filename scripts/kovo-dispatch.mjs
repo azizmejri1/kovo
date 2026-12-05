@@ -31,14 +31,12 @@
  *   - research/review: read-only, on the repo root (local) or the shipped HEAD (remote); on exit 0
  *     the final `result` frame of the worker JSONL log is relayed (base64 RESULT marker) and written
  *     to `--out <path>` locally.
- * The run-level `job-done` hook (run-batch `--on-job-done`) fires the moment each job finishes:
- * writes `--out`, prints `[kovo-dispatch] HANDOFF_IMMEDIATE` for rescued remote handoffs, and with
- * `--auto-merge` runs `bash scripts/merge-stream.sh agents/<stream> --remote-gate auto` under a
- * repo-wide merge lock (`<git-common-dir>/kovo-dispatch-merge.lock`), so parallel completions — and
- * concurrent kovo-dispatch runs — never collide. A `--batch` with >= 2 auto-merge implement jobs
- * defers those per-job merges instead: once every job finished, the green branches land through ONE
- * `node scripts/merge-batch.mjs <b1> <b2> ... --remote-gate auto --json` (one combined gate, parallel
- * O(log N) bisect on failure); exactly one green branch still goes through merge-stream.sh.
+ * The run-level `job-done` hook (run-batch `--on-job-done`) fires the moment each job finishes: writes
+ * `--out`, prints HANDOFF_IMMEDIATE for rescued remote handoffs, and with `--auto-merge` runs
+ * `scripts/merge-stream.sh agents/<stream>` under a repo-wide merge lock. A `--batch` with >= 2 auto-merge
+ * implement jobs defers those merges to ONE `scripts/merge-batch.mjs` run after the batch. Merge plumbing:
+ * scripts/lib/kovo-dispatch-merge.mjs. `--auto-repair <N>` hot-resumes mechanical merge bounces and
+ * `--dag <dag.json>` runs an eager dependency DAG (scripts/lib/kovo-dispatch-dag.mjs).
  *
  * Zero dependencies. Pure helpers are exported for hermetic tests; the CLI runs only when executed.
  * Exit: 0 all clean; 42 when the only failures are exit-42 handoffs; 2 usage; else first failure.
@@ -46,26 +44,24 @@
 
 import { spawn as nodeSpawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { hostname, tmpdir } from 'node:os'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import {
-  buildClaudeInvocation,
-  HANDOFF_EXIT_CODE,
-  HANDOFF_FILENAME,
-  registerWorkerExit,
-  registerWorkerStart,
-  runDispatch,
-} from './dispatch-worker.mjs'
+import { buildClaudeInvocation, HANDOFF_EXIT_CODE, HANDOFF_FILENAME } from './dispatch-worker.mjs'
+import { registerWorkerExit, registerWorkerStart, runDispatch } from './dispatch-worker.mjs'
+import { DEFAULT_AUTO_REPAIR, MAX_AUTO_REPAIR, parseDagManifest, repairMergeFailedRow, runDagDispatch } from './lib/kovo-dispatch-dag.mjs'
+import { MERGE_BATCH_SCRIPT, MERGE_LOCK_NAME, MERGE_LOCK_TIMEOUT_MS, MERGE_REMOTE_GATE } from './lib/kovo-dispatch-results.mjs'
+import { buildMergeBatchCommand, buildMergeCommand, runDeferredMerges } from './lib/kovo-dispatch-results.mjs'
+import { ABORT_EXIT_CODE, DONE_PREFIX, KovoDispatchUsageError, RESCUE_MARKER, RESULT_MARKER } from './lib/kovo-dispatch-results.mjs'
+import { defaultGit, extractFinalResult, finalExitCode, formatSummary, parseJobLog, readOr } from './lib/kovo-dispatch-results.mjs'
+import { resolveJobExit, runJobDone, statusForExit } from './lib/kovo-dispatch-results.mjs'
 import { PoolConfigError, REMOTE_PATH_PREFIX, loadPoolConfig, shellQuote, validateBranchName } from './pool-scheduler.mjs'
-import { MAX_JOB_TIMEOUT_SEC, POOL_UNAVAILABLE_EXIT_CODE, TIMEOUT_EXIT_CODE, poolOffByEnv, runBatch } from './run-batch.mjs'
+import { MAX_JOB_TIMEOUT_SEC, TIMEOUT_EXIT_CODE, poolOffByEnv, runBatch } from './run-batch.mjs'
 
 export const SELF = fileURLToPath(import.meta.url)
 export const SELF_REL = 'scripts/kovo-dispatch.mjs'
 export const USAGE_EXIT_CODE = 2
-export const OOM_EXIT_CODE = 137
-export const ABORT_EXIT_CODE = 130
 
 export const MODEL_MAP = Object.freeze({
   opus: Object.freeze({ alias: 'opus', expectedModel: 'claude-opus-5-5' }),
@@ -81,34 +77,22 @@ export const BRANCH_PREFIX = 'agents/'
 /** Prompts travel inside the job command (one SSH argv string; Linux MAX_ARG_STRLEN = 128 KiB). */
 export const MAX_PROMPT_BYTES = 48 * 1024
 export const ANTHROPIC_ENV_FILE = '$HOME/.config/kovo/anthropic-env.sh'
-export const MERGE_LOCK_NAME = 'kovo-dispatch-merge.lock'
-export const MERGE_LOCK_POLL_MS = 2000
-export const MERGE_LOCK_TIMEOUT_MS = 6 * 3600 * 1000
-/** Stale lock without a readable owner file (crash between mkdir and write) is reclaimed after this. */
-export const MERGE_LOCK_ORPHAN_MS = 60_000
 /** run-batch waits this long for job-done hooks (serialized merges) before printing the batch summary. */
 export const HOOK_DRAIN_MS = MERGE_LOCK_TIMEOUT_MS
-export const MERGE_REMOTE_GATE = 'auto'
-export const MERGE_BATCH_SCRIPT = 'scripts/merge-batch.mjs'
-/** merge-batch.mjs per-branch statuses that count as landed. */
-export const MERGE_BATCH_OK = Object.freeze(['MERGED', 'WOULD_MERGE', 'NOOP'])
-
-export const RESULT_MARKER = '[kovo-dispatch] RESULT b64='
-export const RESCUE_MARKER = '[kovo-dispatch] RESCUE '
-export const DONE_PREFIX = '[kovo-dispatch] DONE'
+export { parseMergeBatchResult, runDeferredMerges, withMergeLock } from './lib/kovo-dispatch-results.mjs'
+export { KovoDispatchUsageError, RESCUE_MARKER, RESULT_MARKER, extractFinalResult, finalExitCode } from './lib/kovo-dispatch-results.mjs'
+export { parseJobLog, resolveJobExit, runJobDone } from './lib/kovo-dispatch-results.mjs'
 
 const STREAM_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const SHA_RE = /^[0-9a-f]{40}$/
 const JOB_KEYS = new Set(['stream', 'promptFile', 'model', 'mode', 'out'])
 
-export class KovoDispatchUsageError extends Error {}
-
 export const USAGE = `Usage:
   node scripts/kovo-dispatch.mjs --stream <name> --prompt-file <path> [--model opus|fable]
       [--mode implement|research|review] [--out <path>] [--pool auto|local|remote] [--auto-merge]
       [--timeout-sec <n>] [--dry-run]
-  node scripts/kovo-dispatch.mjs --batch <jobs.json> [--pool auto|local|remote] [--auto-merge]
-      [--timeout-sec <n>] [--dry-run]
+  node scripts/kovo-dispatch.mjs --batch <jobs.json> | --dag <dag.json> [--pool auto|local|remote]
+      [--auto-merge] [--auto-repair <n>] [--timeout-sec <n>] [--dry-run]
 
 One declarative Claude Code dispatcher for the compute pool (local + kovo-worker-1). Every job (a
 single job too) is placed by scripts/pool-scheduler.mjs on the node with the most headroom and runs
@@ -122,12 +106,21 @@ scripts/dispatch-worker.mjs (pinned-model watchdog, 12G MemoryMax, exit-42 hando
   --out <path>           research/review: write the worker's final result text here (local path).
   --batch <jobs.json>    JSON array of {"stream", "promptFile", "model"?, "mode"?, "out"?}; relative
                          paths resolve against the manifest's directory. Unknown keys are rejected.
+  --dag <dag.json>       Dependency DAG: --batch fields plus "id"? (default stream), "dependsOn"?: [ids],
+                         "autoMerge"? (per-job override) or a local {"id", "cmd", "dependsOn"?} shell job.
+                         Validated up front (missing ref / cycle). Each job starts the moment its upstreams
+                         succeed (and merge, when auto-merge applies); a failure skips only its transitive
+                         dependents (skipped-upstream-failed). --dry-run prints the topological wave plan.
   --pool <mode>          auto (default; local under CI / KOVO_POOL_OFF=1) | local | remote.
   --auto-merge           implement jobs that exit 0: bash scripts/merge-stream.sh agents/<stream>
                          --remote-gate ${MERGE_REMOTE_GATE}, serialized by a repo-wide merge lock. A --batch
                          with >= 2 implement jobs lands every green branch through ONE
                          node ${MERGE_BATCH_SCRIPT} <branches...> --remote-gate ${MERGE_REMOTE_GATE} (one gate,
                          O(log N) bisect) after the batch; a single green branch uses merge-stream.sh.
+  --auto-repair <n>      Mechanical merge bounces (oxfmt, check-unwired, ratchets, function growth, tsc,
+                         fast tests, conflict / moved main) rebase agents/<stream> onto main and re-dispatch a
+                         focused repair worker on the same local worktree, then re-merge, up to n times
+                         (default ${DEFAULT_AUTO_REPAIR} with --auto-merge; 0 disables). Red main / R3-05 kernel review never repair.
   --timeout-sec <n>      Kill a job still running after n seconds (exit ${TIMEOUT_EXIT_CODE}).
   --dry-run              Print the JSON plan (placement candidates, worker argv, remote bundle
                          transport, pull-back refspec, merge wiring); spawn nothing, probe nothing.
@@ -182,11 +175,32 @@ export function normalizeJob(raw, { baseDir = process.cwd(), where = 'job' } = {
   }
 }
 
+const SINGLE_FLAGS = { '--stream': 'stream', '--prompt-file': 'promptFile', '--model': 'model', '--mode': 'mode', '--out': 'out' }
+
+function intFlag(flag, v, min, max) {
+  if (!/^\d{1,7}$/.test(v) || Number(v) < min || Number(v) > max) {
+    throw new KovoDispatchUsageError(`${flag} must be an integer ${min}..${max} (got ${JSON.stringify(v)})`)
+  }
+  return Number(v)
+}
+
+function readManifest(flag, file, { readFile, cwd }) {
+  const path = resolve(cwd, file)
+  try {
+    return { path, list: JSON.parse(readFile(path)) }
+  } catch (err) {
+    throw new KovoDispatchUsageError(`cannot read ${flag} ${file}: ${err?.message ?? err}`)
+  }
+}
+
 /** Parse dispatcher argv. `readFile` and `env` are injectable (env only picks the default pool). */
 export function parseDispatchArgs(argv, { readFile = (p) => readFileSync(p, 'utf8'), env = {}, cwd = process.cwd() } = {}) {
-  const opts = { jobs: [], pool: undefined, autoMerge: false, timeoutSec: undefined, dryRun: false, help: false }
+  const opts = {
+    jobs: [], dag: null, pool: undefined, autoMerge: false, autoRepair: undefined, timeoutSec: undefined, dryRun: false, help: false,
+  }
   const single = {}
   let batch
+  let dag
   for (let i = 0; i < argv.length; i++) {
     let flag = argv[i]
     let inline
@@ -199,67 +213,35 @@ export function parseDispatchArgs(argv, { readFile = (p) => readFileSync(p, 'utf
       if (i + 1 >= argv.length) throw new KovoDispatchUsageError(`${flag} requires a value`)
       return argv[++i]
     }
-    switch (flag) {
-      case '-h':
-      case '--help':
-        opts.help = true
-        break
-      case '--dry-run':
-        opts.dryRun = true
-        break
-      case '--auto-merge':
-        opts.autoMerge = true
-        break
-      case '--stream':
-        single.stream = take()
-        break
-      case '--prompt-file':
-        single.promptFile = take()
-        break
-      case '--model':
-        single.model = take()
-        break
-      case '--mode':
-        single.mode = take()
-        break
-      case '--out':
-        single.out = take()
-        break
-      case '--batch':
-        batch = take()
-        break
-      case '--pool':
-        opts.pool = choice('--pool', take(), POOL_CHOICES)
-        break
-      case '--timeout-sec': {
-        const v = take()
-        if (!/^[1-9]\d{0,6}$/.test(v) || Number(v) > MAX_JOB_TIMEOUT_SEC) {
-          throw new KovoDispatchUsageError(`--timeout-sec must be an integer 1..${MAX_JOB_TIMEOUT_SEC} (got ${JSON.stringify(v)})`)
-        }
-        opts.timeoutSec = Number(v)
-        break
-      }
-      default:
-        throw new KovoDispatchUsageError(flag.startsWith('-') ? `unknown option ${flag}` : `unexpected argument ${JSON.stringify(flag)}`)
-    }
+    if (flag === '-h' || flag === '--help') opts.help = true
+    else if (flag === '--dry-run') opts.dryRun = true
+    else if (flag === '--auto-merge') opts.autoMerge = true
+    else if (SINGLE_FLAGS[flag]) single[SINGLE_FLAGS[flag]] = take()
+    else if (flag === '--batch') batch = take()
+    else if (flag === '--dag') dag = take()
+    else if (flag === '--pool') opts.pool = choice('--pool', take(), POOL_CHOICES)
+    else if (flag === '--timeout-sec') opts.timeoutSec = intFlag('--timeout-sec', take(), 1, MAX_JOB_TIMEOUT_SEC)
+    else if (flag === '--auto-repair') opts.autoRepair = intFlag('--auto-repair', take(), 0, MAX_AUTO_REPAIR)
+    else throw new KovoDispatchUsageError(flag.startsWith('-') ? `unknown option ${flag}` : `unexpected argument ${JSON.stringify(flag)}`)
   }
   if (opts.help) return opts
   const singleGiven = Object.keys(single).length > 0
-  if (batch !== undefined && singleGiven) {
-    throw new KovoDispatchUsageError(`--batch cannot be combined with ${Object.keys(single).map((k) => `--${k.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`).join(', ')} (put them in the manifest)`)
+  if (batch !== undefined && dag !== undefined) throw new KovoDispatchUsageError('--batch cannot be combined with --dag')
+  const manifestFlag = batch !== undefined ? '--batch' : '--dag'
+  if ((batch ?? dag) !== undefined && singleGiven) {
+    const flags = Object.keys(single).map((k) => `--${k.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`)
+    throw new KovoDispatchUsageError(`${manifestFlag} cannot be combined with ${flags.join(', ')} (put them in the manifest)`)
   }
-  if (batch !== undefined) {
-    const path = resolve(cwd, batch)
-    let list
-    try {
-      list = JSON.parse(readFile(path))
-    } catch (err) {
-      throw new KovoDispatchUsageError(`cannot read --batch ${batch}: ${err?.message ?? err}`)
-    }
+  if (dag !== undefined) {
+    const { path, list } = readManifest('--dag', dag, { readFile, cwd })
+    opts.dag = parseDagManifest(list, { baseDir: dirname(path), normalizeJob, UsageError: KovoDispatchUsageError })
+    opts.jobs = opts.dag.filter((n) => n.job).map((n) => n.job)
+  } else if (batch !== undefined) {
+    const { path, list } = readManifest('--batch', batch, { readFile, cwd })
     if (!Array.isArray(list) || list.length === 0) throw new KovoDispatchUsageError(`--batch ${batch} must be a non-empty JSON array of jobs`)
     list.forEach((raw, i) => opts.jobs.push(normalizeJob(raw, { baseDir: dirname(path), where: `--batch[${i}]` })))
   } else {
-    if (!single.stream || !single.promptFile) throw new KovoDispatchUsageError('need --stream <name> --prompt-file <path>, or --batch <jobs.json>')
+    if (!single.stream || !single.promptFile) throw new KovoDispatchUsageError('need --stream <name> --prompt-file <path>, or --batch / --dag')
     opts.jobs.push(normalizeJob(single, { baseDir: cwd, where: 'job' }))
   }
   const seen = new Set()
@@ -271,6 +253,9 @@ export function parseDispatchArgs(argv, { readFile = (p) => readFileSync(p, 'utf
   return opts
 }
 
+/** Effective --auto-repair budget for a job: explicit value, else 2 under auto-merge, else 0. */
+const repairBudget = (opts, autoMerge) => (autoMerge ? opts.autoRepair ?? DEFAULT_AUTO_REPAIR : 0)
+
 export function resolveModel(model) {
   const m = MODEL_MAP[model]
   if (!m) throw new KovoDispatchUsageError(`unknown model ${JSON.stringify(model)} (use ${Object.keys(MODEL_MAP).join('|')})`)
@@ -280,11 +265,6 @@ export function resolveModel(model) {
 // ---------------------------------------------------------------------------------------------
 // Repo context + plan (pure given the injected git runner)
 // ---------------------------------------------------------------------------------------------
-
-function defaultGit(cwd, args) {
-  const r = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8' })
-  return { code: r.status ?? 1, stdout: (r.stdout ?? '').trim(), stderr: (r.stderr ?? '').trim() }
-}
 
 /** Map `refs/heads/<branch>` -> worktree dir from `git worktree list --porcelain`. */
 export function parseWorktreeList(text) {
@@ -357,14 +337,6 @@ export function buildJobCommand({ stream, mode, model, baseSha, localWorktree, p
     'if [ -z "${KOVO_DISPATCH_CLAUDE_BIN:-}" ]; then KOVO_DISPATCH_CLAUDE_BIN="$(command -v claude || echo claude)"; export KOVO_DISPATCH_CLAUDE_BIN; fi',
     `exec node ${SELF_REL} ${args.map(shellQuote).join(' ')}`,
   ].join('\n')
-}
-
-export function buildMergeCommand(branch) {
-  return ['bash', 'scripts/merge-stream.sh', branch, '--remote-gate', MERGE_REMOTE_GATE]
-}
-
-export function buildMergeBatchCommand(branches) {
-  return ['node', MERGE_BATCH_SCRIPT, ...branches, '--remote-gate', MERGE_REMOTE_GATE, '--json']
 }
 
 /** Why an implement job must stay local (null = remote-eligible). */
@@ -465,6 +437,7 @@ export function buildDispatchPlan(opts, ctx, { readFile = (p) => readFileSync(p,
     baseSha: ctx.headSha,
     pool: opts.pool,
     autoMerge: opts.autoMerge,
+    autoRepair: repairBudget(opts, opts.autoMerge),
     batchMerge,
     timeoutSec: opts.timeoutSec ?? null,
     mergeLock: ctx.mergeLockDir,
@@ -485,191 +458,6 @@ export function buildRunBatchOptions(plan, { hookCmd, logDir } = {}) {
     pool: plan.pool,
     jobKind: JOB_KIND,
   }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Log markers + results (pure)
-// ---------------------------------------------------------------------------------------------
-
-/** Final `result` text of a claude stream-json log (last `type:"result"` frame with a string result). */
-export function extractFinalResult(text) {
-  let result = null
-  for (const line of String(text ?? '').split('\n')) {
-    const t = line.trim()
-    if (!t.startsWith('{')) continue
-    try {
-      const frame = JSON.parse(t)
-      if (frame && frame.type === 'result' && typeof frame.result === 'string') result = frame.result
-    } catch {
-      // not a JSON frame (interleaved stderr / progress note)
-    }
-  }
-  return result
-}
-
-const decodeB64 = (s) => (s && s !== '-' ? Buffer.from(s, 'base64').toString('utf8') : null)
-
-/** Parse the kovo-dispatch markers a worker-exec job leaves in its run-batch log. */
-export function parseJobLog(text) {
-  const out = { resultText: null, rescue: null, done: null }
-  for (const line of String(text ?? '').split('\n')) {
-    if (line.startsWith(RESULT_MARKER)) out.resultText = decodeB64(line.slice(RESULT_MARKER.length).trim())
-    else if (line.startsWith(RESCUE_MARKER)) {
-      const kv = Object.fromEntries(line.slice(RESCUE_MARKER.length).trim().split(/\s+/).map((p) => [p.slice(0, p.indexOf('=')), p.slice(p.indexOf('=') + 1)]))
-      const exitCode = Number(kv.exit)
-      if (Number.isInteger(exitCode)) {
-        let handoff = null
-        try {
-          handoff = kv.handoff_b64 ? JSON.parse(decodeB64(kv.handoff_b64) ?? 'null') : null
-        } catch {
-          handoff = null
-        }
-        out.rescue = { exitCode, committed: kv.committed === '1', handoff }
-      }
-    } else if (line.startsWith(DONE_PREFIX)) out.done = line
-  }
-  return out
-}
-
-export function statusForExit(exit) {
-  if (exit === 0) return 'clean'
-  if (exit === HANDOFF_EXIT_CODE) return 'handoff'
-  if (exit === TIMEOUT_EXIT_CODE) return 'timeout'
-  if (exit === OOM_EXIT_CODE) return 'oom'
-  if (exit === POOL_UNAVAILABLE_EXIT_CODE) return 'pool-unavailable'
-  if (exit === ABORT_EXIT_CODE) return 'aborted'
-  return 'failed'
-}
-
-/** True exit of a job: a remote RESCUE (transport exit 0) carries the worker's real exit code. */
-export function resolveJobExit(transportExit, markers) {
-  if (transportExit === 0 && markers?.rescue) return markers.rescue.exitCode
-  return transportExit
-}
-
-/** Batch exit: 0 all clean; 42 if every failure is a handoff; else the first failure (completion order). */
-export function finalExitCode(exits) {
-  const bad = exits.filter((e) => e !== 0)
-  if (bad.length === 0) return 0
-  if (bad.every((e) => e === HANDOFF_EXIT_CODE)) return HANDOFF_EXIT_CODE
-  return bad.find((e) => e !== HANDOFF_EXIT_CODE)
-}
-
-// ---------------------------------------------------------------------------------------------
-// Merge lock (mkdir-atomic, stale-owner reclaim) — serializes merges across jobs AND runs
-// ---------------------------------------------------------------------------------------------
-
-function pidAlive(pid) {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (err) {
-    return err?.code === 'EPERM'
-  }
-}
-
-const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms))
-
-export async function withMergeLock(lockDir, fn, deps = {}) {
-  const { pollMs = MERGE_LOCK_POLL_MS, timeoutMs = MERGE_LOCK_TIMEOUT_MS, isAlive = pidAlive, sleep = sleepMs, now = Date.now, onWait } = deps
-  const ownerFile = join(lockDir, 'owner.json')
-  const startedAt = now()
-  let waited = false
-  for (;;) {
-    try {
-      mkdirSync(lockDir)
-      writeFileSync(ownerFile, JSON.stringify({ pid: process.pid, host: hostname(), at: new Date(now()).toISOString() }))
-      break
-    } catch (err) {
-      if (err?.code !== 'EEXIST') throw err
-    }
-    let stale = false
-    try {
-      const owner = JSON.parse(readFileSync(ownerFile, 'utf8'))
-      stale = owner.host === hostname() && Number.isInteger(owner.pid) && !isAlive(owner.pid)
-    } catch {
-      try {
-        stale = now() - statSync(lockDir).mtimeMs > MERGE_LOCK_ORPHAN_MS
-      } catch {
-        stale = false // vanished between mkdir and stat: just retry
-      }
-    }
-    if (stale) {
-      rmSync(lockDir, { recursive: true, force: true })
-      continue
-    }
-    if (now() - startedAt > timeoutMs) throw new Error(`merge lock ${lockDir} still held after ${Math.round(timeoutMs / 1000)}s`)
-    if (!waited) onWait?.()
-    waited = true
-    await sleep(pollMs)
-  }
-  try {
-    return await fn()
-  } finally {
-    rmSync(lockDir, { recursive: true, force: true })
-  }
-}
-
-/** Last `<prefix>` line (else the last non-empty line) of a merge command's combined output, clipped. */
-function mergeStatusLine(r, prefix) {
-  const text = `${r.stdout ?? ''}\n${r.stderr ?? ''}`
-  const line = text.split('\n').filter((l) => l.startsWith(prefix)).pop() ?? text.trim().split('\n').pop() ?? ''
-  return line.slice(0, 400)
-}
-
-/** Map one merge-batch.mjs `--json` run to `{ [branch]: { exit, status, line } }` (unparseable -> every branch fails). */
-export function parseMergeBatchResult(r, branches) {
-  let summary = null
-  try {
-    summary = JSON.parse(String(r.stdout ?? '').trim().split('\n').pop() || 'null')
-  } catch {
-    summary = null
-  }
-  const out = {}
-  for (const b of branches) {
-    const row = Array.isArray(summary?.results) ? summary.results.find((x) => x?.branch === b) : undefined
-    if (!row) {
-      out[b] = { exit: r.status || 1, status: 'UNKNOWN', line: `merge-batch: no verdict for ${b} (exit ${r.status ?? 'signal'}) ${mergeStatusLine(r, 'merge-batch:')}`.slice(0, 400) }
-      continue
-    }
-    const ok = MERGE_BATCH_OK.includes(row.status)
-    out[b] = { exit: ok ? 0 : 1, status: row.status, line: `merge-batch: ${row.status} ${b}${row.sha ? ` ${String(row.sha).slice(0, 8)}` : ''}${row.note ? ` — ${row.note}` : ''}`.slice(0, 400) }
-  }
-  return out
-}
-
-/**
- * Land the green branches of a deferred --batch --auto-merge run under the repo-wide merge lock:
- * >= 2 -> ONE merge-batch.mjs (one gate + O(log N) bisect); 1 -> merge-stream.sh. When the repo has no
- * merge-batch.mjs yet, falls back to serial merge-stream.sh calls with an explicit MERGE_BATCH_UNAVAILABLE.
- * Returns `{ [branch]: { exit, line, status? } }`.
- */
-export async function runDeferredMerges(branches, { repoRoot, lockDir, env = process.env, spawnSync: spawn = spawnSync, exists = existsSync, say = () => {}, lockDeps } = {}) {
-  if (branches.length === 0) return {}
-  const run = (cmd) => spawn(cmd[0] === 'node' ? process.execPath : cmd[0], cmd.slice(1), { cwd: repoRoot, env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
-  const serial = () => {
-    const out = {}
-    for (const b of branches) {
-      const cmd = buildMergeCommand(b)
-      say(`[kovo-dispatch] MERGE_START branch=${b} cmd=${cmd.join(' ')}`)
-      const r = run(cmd)
-      out[b] = { exit: r.status ?? 1, line: mergeStatusLine(r, 'merge-stream:') }
-    }
-    return out
-  }
-  return withMergeLock(lockDir, () => {
-    if (branches.length < 2) return serial()
-    if (!exists(join(repoRoot, MERGE_BATCH_SCRIPT))) {
-      say(`[kovo-dispatch] MERGE_BATCH_UNAVAILABLE ${MERGE_BATCH_SCRIPT} missing in ${repoRoot}; falling back to ${branches.length} serial merge-stream.sh runs`)
-      return serial()
-    }
-    const cmd = buildMergeBatchCommand(branches)
-    say(`[kovo-dispatch] MERGE_BATCH_START branches=${branches.length} cmd=${cmd.join(' ')}`)
-    const r = run(cmd)
-    const out = parseMergeBatchResult(r, branches)
-    say(`[kovo-dispatch] MERGE_BATCH_DONE exit=${r.status ?? 'signal'} landed=${Object.values(out).filter((m) => m.exit === 0).length}/${branches.length}`)
-    return out
-  }, { ...lockDeps, onWait: () => say(`[kovo-dispatch] MERGE_WAIT batch=${branches.length} lock=${lockDir}`) })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -813,143 +601,24 @@ export async function runWorkerExec(argv, deps = {}) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// job-done hook (local; fires as each job finishes)
-// ---------------------------------------------------------------------------------------------
-
-export async function runJobDone(argv, deps = {}) {
-  const env = deps.env ?? process.env
-  const stderr = deps.stderr ?? process.stderr
-  const i = argv.indexOf('--ctx')
-  if (i < 0 || !argv[i + 1]) throw new KovoDispatchUsageError('job-done needs --ctx <file>')
-  const ctx = JSON.parse(readFileSync(argv[i + 1], 'utf8'))
-  const job = ctx.jobs?.[env.JOB_NAME]
-  if (!job) return 0
-  const node = env.JOB_NODE || 'local'
-  let logText = ''
-  try {
-    logText = env.JOB_LOG ? readFileSync(env.JOB_LOG, 'utf8') : ''
-  } catch {
-    logText = ''
-  }
-  const markers = parseJobLog(logText)
-  const result = { stream: job.stream, node, exit: resolveJobExit(Number(env.JOB_EXIT), markers), detail: null, out: null, merge: null, worktree: null, handoffPath: null }
-  const say = (line) => stderr.write(`${line}\n`)
-
-  if (result.exit === 0 && job.out) {
-    if (markers.resultText) {
-      mkdirSync(dirname(job.out), { recursive: true })
-      writeFileSync(job.out, markers.resultText.endsWith('\n') ? markers.resultText : `${markers.resultText}\n`)
-      result.out = job.out
-    } else {
-      result.exit = 1
-      result.detail = 'no-result-text'
-    }
-  }
-
-  if (markers.rescue && Number(env.JOB_EXIT) === 0) {
-    // Remote implement failure: commits are already on agents/<stream>; re-create the preserved worktree here.
-    const setup = spawnSync('bash', ['scripts/wt-new.sh', '--reuse', job.branch, job.localWorktree, job.baseSha], { cwd: ctx.repoRoot, env, encoding: 'utf8' })
-    if (setup.status === 0) {
-      result.worktree = job.localWorktree
-      if (markers.rescue.handoff) {
-        const record = { ...markers.rescue.handoff, worktree: job.localWorktree, remote: { node, worktree: markers.rescue.handoff.worktree ?? null } }
-        result.handoffPath = join(job.localWorktree, HANDOFF_FILENAME)
-        writeFileSync(result.handoffPath, `${JSON.stringify(record, null, 2)}\n`)
-      }
-    } else {
-      result.detail = `local worktree re-create failed: ${(setup.stderr || '').trim().split('\n').pop()}`
-    }
-    if (result.exit === HANDOFF_EXIT_CODE) {
-      say(`[kovo-dispatch] HANDOFF_IMMEDIATE job=${job.stream} exit=${HANDOFF_EXIT_CODE} node=${node} worktree=${result.worktree ?? '-'} handoff=${result.handoffPath ?? '-'} log=${env.JOB_LOG ?? '-'}`)
-    } else {
-      say(`[kovo-dispatch] REMOTE_FAILED_PRESERVED job=${job.stream} exit=${result.exit} node=${node} worktree=${result.worktree ?? '-'} log=${env.JOB_LOG ?? '-'}`)
-    }
-  }
-
-  // Remote implement with zero new commits pulls nothing back: report it instead of merging a missing branch.
-  const branchMissing = job.mode === 'implement' && result.exit === 0 && job.branch && (deps.git ?? defaultGit)(ctx.repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${job.branch}`]).code !== 0
-  if (branchMissing) result.detail = 'no-commits'
-
-  if (result.exit === 0 && job.autoMerge && !branchMissing && job.deferMerge) {
-    result.mergePending = true
-    say(`[kovo-dispatch] MERGE_DEFERRED job=${job.stream} branch=${job.branch} (lands with the batch via ${MERGE_BATCH_SCRIPT})`)
-  } else if (result.exit === 0 && job.autoMerge && !branchMissing) {
-    const cmd = buildMergeCommand(job.branch)
-    const merged = await withMergeLock(ctx.mergeLockDir, () => {
-      say(`[kovo-dispatch] MERGE_START job=${job.stream} cmd=${cmd.join(' ')}`)
-      const r = (deps.spawnSync ?? spawnSync)(cmd[0], cmd.slice(1), { cwd: ctx.repoRoot, env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
-      return { exit: r.status ?? 1, line: mergeStatusLine(r, 'merge-stream:') }
-    }, { onWait: () => say(`[kovo-dispatch] MERGE_WAIT job=${job.stream} lock=${ctx.mergeLockDir}`) })
-    result.merge = merged
-    say(`[kovo-dispatch] MERGE_DONE job=${job.stream} exit=${merged.exit} ${merged.line}`)
-    if (merged.exit !== 0) {
-      result.exit = merged.exit
-      result.detail = 'merge-failed'
-    }
-  }
-  writeFileSync(join(ctx.resultsDir, `${job.stream}.json`), JSON.stringify(result))
-  return 0
-}
-
-// ---------------------------------------------------------------------------------------------
 // Dispatcher main
 // ---------------------------------------------------------------------------------------------
 
-const clip = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
-
-export function formatSummary(rows, exitCode) {
-  const ok = rows.filter((r) => r.exit === 0).length
-  const handoff = rows.filter((r) => r.exit === HANDOFF_EXIT_CODE).length
-  const merged = rows.filter((r) => r.merge?.exit === 0).length
-  const lines = [`[kovo-dispatch] DONE exit=${exitCode} jobs=${rows.length} ok=${ok} handoff=${handoff} failed=${rows.length - ok - handoff} merged=${merged}`]
-  lines.push('STREAM | MODE | MODEL | NODE | EXIT | STATUS | LOG')
-  for (const r of rows) {
-    const status = [r.detail ?? statusForExit(r.exit), r.merge ? `merge=${r.merge.exit}` : '', r.out ? `out=${r.out}` : '', r.worktree ? `worktree=${r.worktree}` : '']
-      .filter(Boolean)
-      .join(' ')
-    lines.push(`${r.stream} | ${r.mode} | ${r.model} | ${r.node ?? '-'} | ${r.exit} | ${clip(status, 240)} | ${r.log ?? '-'}`)
-    if (r.exit !== 0 && r.tail) {
-      const tail = r.tail.split('\n').filter((l) => l.trim() && !l.startsWith(RESULT_MARKER) && !l.startsWith(RESCUE_MARKER)).slice(-8)
-      for (const t of tail) lines.push(`    ${clip(t, 300)}`)
-    }
-  }
-  return `${lines.join('\n')}\n`
-}
-
-export async function runKovoDispatch(argv, deps = {}) {
-  const env = deps.env ?? process.env
-  const stdout = deps.stdout ?? process.stdout
-  const stderr = deps.stderr ?? process.stderr
-  const cwd = deps.cwd ?? process.cwd()
-  let opts
-  let plan
-  try {
-    opts = parseDispatchArgs(argv, { env, cwd })
-    if (opts.help) {
-      stdout.write(USAGE)
-      return 0
-    }
-    const ctx = resolveRepoContext(cwd, { env, git: deps.git })
-    plan = buildDispatchPlan(opts, ctx)
-  } catch (err) {
-    if (err instanceof KovoDispatchUsageError) {
-      stderr.write(`[kovo-dispatch] error: ${err.message}\n\n${USAGE}`)
-      return USAGE_EXIT_CODE
-    }
-    throw err
-  }
-  if (opts.dryRun) {
-    stdout.write(`${JSON.stringify(plan, null, 2)}\n`)
-    return 0
-  }
+function poolConfigOk(env, deps, stderr) {
   try {
     ;(deps.loadPoolConfig ?? loadPoolConfig)({ env }) // fail fast on a malformed pool registry
+    return true
   } catch (err) {
     if (!(err instanceof PoolConfigError)) throw err
     stderr.write(`[kovo-dispatch] error: ${err.message}\n`)
-    return USAGE_EXIT_CODE
+    return false
   }
+}
 
+/** run-batch + job-done hooks + deferred batch merge + auto-repair for one plan -> { exitCode, rows }. */
+async function executePlan(plan, opts, deps) {
+  const env = deps.env ?? process.env
+  const stderr = deps.stderr ?? process.stderr
   const tmp = mkdtempSync(join(tmpdir(), 'kovo-dispatch-run-'))
   const resultsDir = join(tmp, 'results')
   mkdirSync(resultsDir)
@@ -962,27 +631,16 @@ export async function runKovoDispatch(argv, deps = {}) {
   )
   writeFileSync(ctxFile, JSON.stringify({ repoRoot: plan.repoRoot, mergeLockDir: plan.mergeLock, resultsDir, jobs: jobCtx }), { mode: 0o600 })
   const hookCmd = `${shellQuote(process.execPath)} ${shellQuote(SELF)} job-done --ctx ${shellQuote(ctxFile)}`
-  stderr.write(
-    `[kovo-dispatch] start jobs=${plan.jobs.length} pool=${plan.pool} base=${plan.baseSha.slice(0, 8)} auto_merge=${plan.autoMerge ? 1 : 0} ${plan.jobs.map((j) => `${j.stream}:${j.mode}/${j.model}${j.placement.pinnedLocal ? '@local' : ''}`).join(' ')}\n`,
-  )
+  const jobsLine = plan.jobs.map((j) => `${j.stream}:${j.mode}/${j.model}${j.placement.pinnedLocal ? '@local' : ''}`).join(' ')
+  const head = `jobs=${plan.jobs.length} pool=${plan.pool} base=${plan.baseSha.slice(0, 8)} auto_merge=${plan.autoMerge ? 1 : 0}`
+  stderr.write(`[kovo-dispatch] start ${head} ${jobsLine}\n`)
   try {
     const sink = { write: () => true } // run-batch's own table is replaced by the summary below
     const { jobs } = await (deps.runBatch ?? runBatch)(buildRunBatchOptions(plan, { hookCmd }), { env, stdout: sink, stderr, hookDrainMs: HOOK_DRAIN_MS })
     const rows = jobs.map((bj) => {
       const p = plan.jobs.find((j) => j.stream === bj.name)
-      let hook = null
-      try {
-        hook = JSON.parse(readFileSync(join(resultsDir, `${bj.name}.json`), 'utf8'))
-      } catch {
-        hook = null
-      }
-      let logText = ''
-      try {
-        logText = readFileSync(bj.logPath, 'utf8')
-      } catch {
-        logText = ''
-      }
-      const exit = hook ? hook.exit : resolveJobExit(bj.exit ?? 1, parseJobLog(logText))
+      const hook = JSON.parse(readOr(join(resultsDir, `${bj.name}.json`), 'null'))
+      const exit = hook ? hook.exit : resolveJobExit(bj.exit ?? 1, parseJobLog(readOr(bj.logPath, '')))
       return { stream: bj.name, mode: p.mode, model: p.model, branch: p.branch, mergePending: Boolean(hook?.mergePending), node: bj.node ?? hook?.node, exit, detail: hook?.detail ?? null, merge: hook?.merge ?? null, out: hook?.out ?? null, worktree: hook?.worktree ?? null, log: bj.logPath, tail: bj.tail ?? '' }
     })
     const pending = rows.filter((r) => r.mergePending && r.exit === 0)
@@ -1000,13 +658,56 @@ export async function runKovoDispatch(argv, deps = {}) {
         }
       }
     }
+    const attempts = repairBudget(opts, plan.autoMerge)
+    const repair = {
+      plan, attempts, env, say: (l) => stderr.write(`${l}\n`), git: deps.git ?? defaultGit, rebaseStream: deps.rebaseStream,
+      mergeDeps: { spawnSync: deps.mergeSpawnSync, exists: deps.mergeScriptExists },
+      dispatchRepair: (o) => executePlan(buildDispatchPlan(o, resolveRepoContext(plan.repoRoot, { env, git: deps.git })), o, deps),
+    }
+    const repairs = rows.filter((r) => r.detail === 'merge-failed' && r.mode === 'implement' && attempts > 0)
+    await Promise.all(repairs.map(async (r) => Object.assign(r, await repairMergeFailedRow(r, repair))))
     const order = [...rows].sort((a, b) => (jobs.find((j) => j.name === a.stream)?.endedAt ?? 0) - (jobs.find((j) => j.name === b.stream)?.endedAt ?? 0))
-    const exitCode = finalExitCode(order.map((r) => r.exit))
-    stdout.write(formatSummary(rows, exitCode))
-    return exitCode
+    return { exitCode: finalExitCode(order.map((r) => r.exit)), rows }
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }
+}
+
+export async function runKovoDispatch(argv, deps = {}) {
+  const env = deps.env ?? process.env
+  const stdout = deps.stdout ?? process.stdout
+  const stderr = deps.stderr ?? process.stderr
+  const cwd = deps.cwd ?? process.cwd()
+  let opts
+  let plan
+  try {
+    opts = parseDispatchArgs(argv, { env, cwd })
+    if (opts.help) {
+      stdout.write(USAGE)
+      return 0
+    }
+    if (!opts.dag) plan = buildDispatchPlan(opts, resolveRepoContext(cwd, { env, git: deps.git }))
+  } catch (err) {
+    if (err instanceof KovoDispatchUsageError) {
+      stderr.write(`[kovo-dispatch] error: ${err.message}\n\n${USAGE}`)
+      return USAGE_EXIT_CODE
+    }
+    throw err
+  }
+  if (opts.dag) {
+    const planFor = (o) => buildDispatchPlan(o, resolveRepoContext(cwd, { env, git: deps.git }))
+    const executor = (p, o) => executePlan(p, o, deps)
+    const poolOk = () => poolConfigOk(env, deps, stderr)
+    return runDagDispatch(opts, { planFor, executePlan: executor, poolOk, env, stdout, stderr, cmdSpawn: deps.cmdSpawn })
+  }
+  if (opts.dryRun) {
+    stdout.write(`${JSON.stringify(plan, null, 2)}\n`)
+    return 0
+  }
+  if (!poolConfigOk(env, deps, stderr)) return USAGE_EXIT_CODE
+  const { exitCode, rows } = await executePlan(plan, opts, deps)
+  stdout.write(formatSummary(rows, exitCode))
+  return exitCode
 }
 
 async function main() {
