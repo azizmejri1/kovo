@@ -115,6 +115,24 @@ export type {
   RawResponseCapture,
 }
 
+/** Why a turn returned no actions without being served: a run stop, or a request-scoped (stage) abort. */
+export type Option7TurnTermination = 'budget_exhausted' | 'timed_out' | 'aborted' | 'request_aborted'
+const TERMINATED_TURNS = new WeakMap<readonly InvestigatorAction[], Option7TurnTermination>()
+
+/** A fresh empty action list tagged as terminated, so callers never mistake a stop for an idle model turn. */
+export function terminatedTurn(reason: Option7TurnTermination): readonly InvestigatorAction[] {
+  const actions: readonly InvestigatorAction[] = Object.freeze([])
+  TERMINATED_TURNS.set(actions, reason)
+  return actions
+}
+
+/** Non-null when `actions` came from a turn the driver terminated (deadline / abort / budget / request abort). */
+export function turnTerminationOf(
+  actions: readonly InvestigatorAction[],
+): Option7TurnTermination | null {
+  return TERMINATED_TURNS.get(actions) ?? null
+}
+
 const valueDigest = (value: string): string =>
   `sha256:${createHash('sha256').update(value, 'utf8').digest('hex').slice(0, 12)}`
 
@@ -319,6 +337,11 @@ class SwarmEngineSession implements Option7ToolContext {
           role: 'tactical',
           ...(req.signal ? { signal: req.signal } : {}),
         })
+        // A deadline / abort / budget stop is never an idle model turn: surface it so the swarm stops pumping.
+        const termination =
+          turnTerminationOf(actions) ??
+          (actions.length === 0 ? this.runStopReason(req.signal) : null)
+        if (termination !== null) return { actions: [], terminated: termination }
         const out = assistantOutputOf(actions)
         return {
           actions: actions.map(a => ({ ...a })),
@@ -440,6 +463,15 @@ class SwarmEngineSession implements Option7ToolContext {
     } finally {
       this.deps.oracleHandlers?.codeGraph?.dispose()
     }
+  }
+
+  /** Run-level stop (abort / deadline / budget) behind an empty turn; `request_aborted` for a stage-scoped abort. */
+  private runStopReason(requestSignal?: AbortSignal): Option7TurnTermination | null {
+    const stop = this.deps.shouldStop?.() ?? null
+    if (stop === 'budget_exhausted' || stop === 'timed_out') return stop
+    if (stop !== null || this.deps.signal?.aborted) return 'aborted'
+    if (this.deps.deadlineMs !== undefined && this.now() >= this.deps.deadlineMs) return 'timed_out'
+    return requestSignal?.aborted ? 'request_aborted' : null
   }
 
   private buildEnvironmentContext(): string {

@@ -113,6 +113,8 @@ export interface SwarmRunResult {
 const DEFAULT_SWARM_HUNTER_MIN_CONCURRENCY = 8
 const DEFAULT_SWARM_HUNTER_MAX_CONCURRENCY =
   RUN_WORKER_CONCURRENCY_HARD_CEILINGS.maxWorkerConcurrency
+/** Consecutive workers ending `stalled` with zero executed actions that open the stall circuit (pool stops). */
+const SWARM_ZERO_ACTION_STALL_CIRCUIT_WORKERS = 3
 const MAX_CATALOG_LINES = 160 // kovo-cap: render:route-catalog-prompt (tail counted, repo_search pages it)
 
 interface PendingWorker {
@@ -160,6 +162,9 @@ export class SwarmCoordinator {
   /** First model-driver failure; rethrown when no driver call succeeded all run (unusable pool fails, never inert). */
   private firstDriverError: { readonly err: unknown } | null = null
   private driverOk = 0
+  /** Consecutive finished workers that stalled with 0 actions executed (reset by any worker that acted). */
+  private zeroActionStalls = 0
+  private stallCircuitOpen = false
 
   private readonly opts: SwarmCoordinatorOptions
 
@@ -410,7 +415,37 @@ export class SwarmCoordinator {
       stopReason: summary.stopReason,
       turns: summary.turnsUsed,
     })
+    this.observeTermination(summary)
     this.pump()
+  }
+
+  /** Run deadline / abort / budget surfaced by the turn driver, or a zero-action stall streak: stop pumping. */
+  private observeTermination(summary: SwarmWorkerSummary): void {
+    if (summary.stopReason === 'terminated') {
+      if (!this.abort.signal.aborted) {
+        this.event('swarm.run_terminated', {
+          workerId: summary.workerId,
+          unitsDropped: this.units.length,
+          pendingDropped: this.pending.length,
+        })
+      }
+      this.stop()
+      return
+    }
+    if (summary.actionsExecuted > 0) this.zeroActionStalls = 0
+    else if (summary.stopReason === 'stalled') this.zeroActionStalls += 1
+    if (this.stallCircuitOpen || this.zeroActionStalls < SWARM_ZERO_ACTION_STALL_CIRCUIT_WORKERS)
+      return
+    this.stallCircuitOpen = true
+    this.event('swarm.stall_circuit_open', {
+      consecutiveZeroActionStalls: this.zeroActionStalls,
+      threshold: SWARM_ZERO_ACTION_STALL_CIRCUIT_WORKERS,
+      lastWorkerId: summary.workerId,
+      unitsDropped: this.units.length,
+      pendingDropped: this.pending.length,
+      workersFinished: this.summaries.length,
+    })
+    this.stop()
   }
 
   private recordTurn(record: Option7TurnRecord): void {

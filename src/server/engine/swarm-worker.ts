@@ -80,6 +80,8 @@ export interface SwarmWorkerTurnResult {
   readonly actions: readonly SwarmWorkerAction[]
   readonly text?: string
   readonly thinking?: string
+  /** Set when the driver served no turn because the run (or this request) stopped: deadline / abort / budget. */
+  readonly terminated?: string
 }
 
 export type SwarmWorkerTurnDriver = (req: SwarmWorkerTurnRequest) => Promise<SwarmWorkerTurnResult>
@@ -136,6 +138,8 @@ export type SwarmWorkerStopReason =
   | 'driver_error'
   | 'quarantined'
   | 'turn_budget'
+  /** The turn driver terminated the turn (run deadline / abort / budget): the whole swarm stops. */
+  | 'terminated'
 
 export interface SwarmWorkerSummary {
   readonly workerId: string
@@ -454,6 +458,8 @@ export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<S
       if (!host.signal?.aborted) opts.onDriverOutcome?.({ ok: false, err })
       return summary(host.signal?.aborted ? 'aborted' : 'driver_error')
     }
+    // A terminated turn was never served: not an idle turn, not a driver success, never a stall.
+    if (res.terminated !== undefined) return summary('terminated')
     opts.onDriverOutcome?.({ ok: true })
     turnsUsed += 1
     const entries: Option7TurnEntry[] = []

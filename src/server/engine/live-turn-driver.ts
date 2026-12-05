@@ -25,7 +25,7 @@ import { createKvPrefixGuard, decodeAssistantTurn, type KvPrefixTelemetry } from
 import { createCassetteRecorder } from './cassette.ts'
 import type { ContextMessage } from './context-fork.ts'
 import { attachAssistantOutput } from './live-transcript-writer.ts'
-import type { InvestigatorAction, Option7TurnDriver, Option7TurnRequest } from './option7-coordinator.ts'
+import { terminatedTurn, type InvestigatorAction, type Option7TurnDriver, type Option7TurnRequest } from './option7-coordinator.ts'
 import type { ProviderCircuitFailureKind } from './provider-circuit-breaker.ts'
 import { runProviderCircuit } from './run-provider-circuit.ts'
 import { RUN_SANDBOX_SCRIPT_PI_TOOL } from './sandbox-repl.ts'
@@ -492,7 +492,12 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
         })
       } catch { /* telemetry is additive; the stop signal above is authoritative */ }
     }
-    return []
+    return terminatedTurn('budget_exhausted')
+  }
+  /** Tag an unserved turn with the run's stop reason (or a request-scoped abort when the run itself is live). */
+  const terminated = (): readonly InvestigatorAction[] => {
+    const stop = deps.checkRunLimit()
+    return terminatedTurn(stop === null ? 'request_aborted' : stop === 'completed' ? 'aborted' : stop)
   }
   // Multi-turn branches send a byte-frozen messages[0..1]; upstream prefix rewrites ride in an append-only tail delta.
   const guardKvPrefix = (req: Option7TurnRequest): Option7TurnRequest => {
@@ -513,7 +518,7 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
   }
 
   return async (req: Option7TurnRequest): Promise<readonly InvestigatorAction[]> => {
-    if (deps.checkRunLimit() !== null || req.signal?.aborted) return []
+    if (deps.checkRunLimit() !== null || req.signal?.aborted) return terminated()
     if (logicalTurns >= maxGlobalTurns) return onTurnCap()
     logicalTurns += 1
     const oneShotPlanner = isOneShotPlannerRequest(req)
@@ -527,9 +532,9 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
     const failureSummaries: string[] = []
 
     for (let i = 0; i < plan.length; i += 1) {
-      if (deps.checkRunLimit() !== null || req.signal?.aborted) return []
+      if (deps.checkRunLimit() !== null || req.signal?.aborted) return terminated()
       const remainingMs = deps.deadlineMs - Date.now()
-      if (remainingMs <= 0) { deps.metrics.terminationReason = 'timed_out'; return [] }
+      if (remainingMs <= 0) { deps.metrics.terminationReason = 'timed_out'; return terminated() }
       if (i > 0 && !single && !allOpenFallback) {
         // Re-route the remaining hops through the shared run circuit: a sibling may have cooled one of them
         // while this turn's previous hop was in flight. All-cooling keeps ONE earliest-expiry hop (fail-available).
@@ -560,7 +565,7 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
         siblings.delete(attempt)
         if (siblings.size === 0 && inFlight.get(candidate.id) === siblings) inFlight.delete(candidate.id)
       }
-      if (outcome.terminated) return []
+      if (outcome.terminated) return terminated()
       if (outcome.ok && outcome.actions) {
         circuitRouter.recordSuccess(candidate.id, oneShotPlanner ? undefined : sessionKey, { startedAtMs: attempt.startedAtMs })
         if (recorder) { try { recorder.recordTurn(req, outcome.actions, 'stop') } catch { /* never disrupt live turns */ } }
