@@ -8,6 +8,8 @@ import { describe, test } from 'node:test'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
+// Composition: storage registers the canary broker's OOB relay module port when it loads.
+import '../src/server/storage/oob-relay.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { probeDifferential } from '../src/server/surface-engine.ts'
 

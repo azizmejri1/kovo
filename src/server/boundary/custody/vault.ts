@@ -7,7 +7,6 @@
 import { randomUUID } from 'node:crypto'
 import { chmodSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { and, eq } from 'drizzle-orm'
 import type { z } from 'zod'
 import type {
   PersonaLoginConfig, PersonaPrivilege, PublicPersona, createPersona, deletePersona, updatePersona,
@@ -16,13 +15,13 @@ import type { NamedSecret } from '../../redact.ts'
 import {
   isIpLiteralHost, isMultiTenantPublicSuffix, normalizeHostname, registrableApex,
 } from '../../public-suffix.ts'
-import { personas, projectAssets } from '../../storage/schema.ts'
 import {
   readPersonaExtraHeadersFile, writePersonaExtraHeadersFile,
 } from './persona-extra-headers.ts'
 import { normalizeScopeOrigin } from '../../core/scope/policy.ts'
 import { registerRunDisposer } from '../../run-disposers.ts'
 import type { BoundaryStore as Store } from '../../core/ports/boundary-storage.ts'
+import type { PersonaRow, PersonaRowInsert } from '../../core/ports/storage-boundary-ports.ts'
 import {
   type BrowserSessionLoginConfig, type BrowserStorageBundle, isBrowserSessionConfig,
   type LoginCredentialFilePayload, type ResolvedPersona,
@@ -158,10 +157,9 @@ export function createProjectPersona(storage: Store, input: z.output<typeof crea
     }
     const personaId = randomUUID()
     try {
-      storage.db.insert(personas).values({
+      storage.boundaryRows.insertPersona({
         id: personaId,
         projectId: project.id,
-        workspaceId: storage.workspace.id,
         handle: input.handle,
         roleLabel: input.roleLabel,
         tenantRef: input.tenantRef ?? null,
@@ -173,7 +171,7 @@ export function createProjectPersona(storage: Store, input: z.output<typeof crea
         credentialId,
         canaryMarkers,
         createdAt: Date.now(),
-      }).run()
+      })
     } catch (error) {
       for (const p of [path, `${path}.session`, `${path}.headers`]) { try { unlinkSync(p) } catch { /* ignore */ } }
       throw error
@@ -191,19 +189,15 @@ export function createProjectPersona(storage: Store, input: z.output<typeof crea
 }
 
 /** Workspace- and project-scoped `personas` row lookup (custody owns every persona row read/write). */
-function findProjectPersonaRow(storage: Store, projectId: string, personaId: string): typeof personas.$inferSelect | undefined {
-  return storage.db.select().from(personas).where(and(
-    eq(personas.id, personaId), eq(personas.projectId, projectId), eq(personas.workspaceId, storage.workspace.id),
-  )).get()
+function findProjectPersonaRow(storage: Store, projectId: string, personaId: string): PersonaRow | undefined {
+  return storage.boundaryRows.findProjectPersona(projectId, personaId)
 }
 
 /** The single persona-row UPDATE path, scoped to the owning project and workspace. */
 function updateProjectPersonaRow(
-  storage: Store, projectId: string, personaId: string, patch: Partial<typeof personas.$inferInsert>,
+  storage: Store, projectId: string, personaId: string, patch: Partial<PersonaRowInsert>,
 ): void {
-  storage.db.update(personas).set(patch).where(and(
-    eq(personas.id, personaId), eq(personas.projectId, projectId), eq(personas.workspaceId, storage.workspace.id),
-  )).run()
+  storage.boundaryRows.updateProjectPersona(projectId, personaId, patch)
 }
 
 /** Read one persona's stored login config; `undefined` when the persona does not exist in this project. */
@@ -399,12 +393,7 @@ function collectProjectScopeAnchorOrigins(storage: Store, projectId: string): Se
   }
   for (const seed of project.seeds ?? []) add(seed)
   for (const origin of project.defaultScope ?? []) add(origin)
-  const assets = storage.db
-    .select({ origin: projectAssets.origin, thirdParty: projectAssets.thirdParty })
-    .from(projectAssets)
-    .where(eq(projectAssets.projectId, project.id))
-    .all()
-  for (const asset of assets) {
+  for (const asset of storage.boundaryRows.projectAssetOrigins(project.id)) {
     if (!asset.thirdParty) add(asset.origin)
   }
   return anchors
@@ -551,7 +540,7 @@ export function deleteProjectPersona(storage: Store, input: z.output<typeof dele
     storage.project(input.projectId)
     const existing = findProjectPersonaRow(storage, input.projectId, input.personaId)
     if (!existing) throw new Error('Persona not found.')
-    storage.db.delete(personas).where(eq(personas.id, existing.id)).run()
+    storage.boundaryRows.deletePersona(existing.id)
     const basePath = join(storage.directory, 'credentials', existing.credentialId)
     for (const p of [basePath, basePath + '.session', basePath + '.headers']) { try { unlinkSync(p) } catch { /* ignore */ } }
     storage.event(null, 'persona.deleted', `Removed persona ${existing.handle}.`, { projectId: input.projectId, personaId: existing.id })
@@ -563,9 +552,9 @@ export function resolveRunPersonas(storage: Store, projectId: string, approvedPe
   const allowed = new Set(approvedPersonaIds)
   const map = new Map<string, ResolvedPersona>()
   if (!allowed.size) return map
-  const rows = storage.db.select().from(personas)
-    .where(and(eq(personas.projectId, projectId), eq(personas.workspaceId, storage.workspace.id)))
-    .all().sort((a, b) => approvedPersonaIds.indexOf(a.id) - approvedPersonaIds.indexOf(b.id)) // approved order, never SQLite row order
+  // Approved order, never SQLite row order.
+  const rows = storage.boundaryRows.listProjectPersonaRows(projectId)
+    .sort((a, b) => approvedPersonaIds.indexOf(a.id) - approvedPersonaIds.indexOf(b.id))
   for (const row of rows) {
     if (!allowed.has(row.id)) continue
     const path = join(storage.directory, 'credentials', row.credentialId)

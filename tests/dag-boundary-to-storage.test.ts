@@ -4,8 +4,8 @@
  * Boundary modules (persona custody/auth, the canary broker, broker session isolation, tier-3
  * approval grants) name the storage facade only through the structural `core/ports/boundary-storage.ts`
  * views, never `store.ts`. Persona rows are read and written only by `boundary/custody/vault.ts`, so
- * `browser-session-auth.ts` reaches them through vault. The remaining drizzle-table / OOB-relay value
- * edges are pinned exactly: the list may only shrink.
+ * `browser-session-auth.ts` reaches them through vault. The residual value-edge list is pinned
+ * exactly and is now empty.
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
@@ -35,13 +35,12 @@ const runSatisfiesPort: (run: Run) => BoundaryRunRow = run => run
 void storeSatisfiesPort
 void runSatisfiesPort
 
-/** Remaining boundary -> storage value edges: tables used for drizzle writes and the OOB relay class. */
-const RESIDUAL_VALUE_EDGES = [
-  'src/server/boundary/auth/persona-auth.ts -> src/server/storage/schema.ts',
-  'src/server/boundary/custody/vault.ts -> src/server/storage/schema.ts',
-  'src/server/boundary/transport/canary-broker.ts -> src/server/storage/oob-relay.ts',
-  'src/server/boundary/transport/canary-broker.ts -> src/server/storage/schema.ts',
-]
+/**
+ * Remaining boundary -> storage value edges: none. Persona/canary/asset/run-write rows go through
+ * `store.boundaryRows` and the OOB relay through the registered factory port
+ * (`core/ports/storage-boundary-ports.ts`; see `tests/dag-zero-nonkernel-storage.test.ts`).
+ */
+const RESIDUAL_VALUE_EDGES: string[] = []
 
 function leaseFiles(): string[] {
   const families: ReadonlyArray<readonly [string, RegExp]> = [

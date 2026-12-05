@@ -1,26 +1,19 @@
 /**
  * Canary broker facade: OOB canary minting/checks, listener start-up, and the durable OOB relay
  * surface. Layers live in `canary-broker-*.ts` (`CanaryBrokerListenerBase` -> `CanaryBrokerLedgerBase`
- * -> `CanaryBroker`, plus the DNS codec, callback parsing, and second-order promotion); everything
- * that touches storage, `process.env`, or the run-scoped surface maps stays here.
+ * -> `CanaryBroker`, plus the DNS codec, callback parsing, second-order promotion and surfaces). Storage is
+ * reached only through `store.boundaryRows` and the registered OOB relay port (`canary-broker-relay.ts`).
  */
 import { createHmac, randomBytes, randomUUID } from 'node:crypto'
 import { createSocket } from 'node:dgram'
 import type { RemoteInfo } from 'node:dgram'
 import { once } from 'node:events'
-import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
-import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
 import { createServer as createTcpServer, isIP } from 'node:net'
-import { and, eq } from 'drizzle-orm'
-import {
-  OobProfileError,
-  OobRelay,
-  assertPublicProfileStartable,
-  resolveOobRelayProfile,
-} from '../../storage/oob-relay.ts'
+import { canaryOobRelayOptions, loadCanaryTlsMaterial } from './canary-broker-relay.ts'
 import type {
+  CanaryRelayOptions,
   OobAwaitOptions,
   OobCallback,
   OobCallbackInput,
@@ -31,40 +24,37 @@ import type {
   OobPublicRelayConfig,
   OobQuotaTelemetry,
   OobRecordResult,
+  OobRelay,
   OobRelayProfile,
   OobRelayStatus,
   OobSubscription,
   OobSubscriptionInput,
   OobUnsubscribeRunResult,
-} from '../../storage/oob-relay.ts'
+} from './canary-broker-relay.ts'
+import { createSecondOrderSurfaceIndex } from './canary-broker-surfaces.ts'
+import { oobRelayModulePort, type CanaryRow } from '../../core/ports/storage-boundary-ports.ts'
 import { attempt, stageFault, stageOk } from '../../core/result/stage-result.ts'
 import type { StageFailure, StageResult } from '../../core/result/stage-result.ts'
 import { cancelOobDrainForRun } from '../../core/ports/oob-drain.ts'
 import { assertValidRunId } from '../../run-context.ts'
-import { canaries } from '../../storage/schema.ts'
 import type { BoundaryStore } from '../../core/ports/boundary-storage.ts'
-import {
-  detailToCanaryHit,
-  formatHostForUrl,
-  secondOrderGlobalPattern,
-} from './canary-broker-callback.ts'
+import { detailToCanaryHit, formatHostForUrl } from './canary-broker-callback.ts'
 import { CanaryBrokerLedgerBase, maxTrackedTokens } from './canary-broker-ledger.ts'
 import {
   CANARY_BUSY_RETRY,
   canaryDegradation,
-  normalizeSurfaceEndpoint,
   promoteSecondOrderScan,
   reportCanaryStageFailure,
   secondOrderOutboxes,
   secondOrderScanFromPayload,
-  surfaceKey,
   toCorruptPayloadError,
 } from './canary-broker-second-order.ts'
-import type { SecondOrderSurfaceTracker } from './canary-broker-second-order.ts'
 import type {
   CanaryCheckResult,
+  CanaryDnsListenerOptions,
   CanaryHit,
   CanaryListenerInfo,
+  CanaryListenerOptions,
   CanaryOutboxPort,
   CanaryPublicListenerOptions,
   MintedCanary,
@@ -72,13 +62,14 @@ import type {
   ScanSecondOrderInput,
   SecondOrderCanaryRecord,
   SecondOrderStore,
-  SecondOrderSurface,
 } from './canary-broker-types.ts'
 
 export type {
   CanaryCheckResult,
+  CanaryDnsListenerOptions,
   CanaryHit,
   CanaryListenerInfo,
+  CanaryListenerOptions,
   CanaryOutboxEntryLike,
   CanaryOutboxPort,
   CanaryPublicListenerOptions,
@@ -90,50 +81,21 @@ export type {
   SecondOrderSurface,
 } from './canary-broker-types.ts'
 
-export interface CanaryListenerOptions {
-  host?: string
-  port?: number
-  publicBaseUrl?: string
-  dnsDomain?: string
-  enableDns?: boolean
-  dnsHost?: string
-  dnsPort?: number
-  dnsSinkIp?: string
-  /** Optional authoritative DNS hook; consulted before the built-in token answers. */
-  dnsProvider?: OobDnsProvider
-  /** Override the HTTP callback handler (used by the public profile for ACME HTTP-01). */
-  httpHandler?: (req: IncomingMessage, res: ServerResponse) => void
-}
-
-export interface CanaryDnsListenerOptions {
-  dnsHost?: string
-  dnsPort?: number
-  dnsDomain?: string
-  dnsSinkIp?: string
-  dnsProvider?: OobDnsProvider
-}
+/** Secondary runId -> canaryIds index so `unsubscribeRun(runId)` evicts observed surfaces cleanly. */
+const observedSecondOrderByRun = new Map<string, Set<string>>()
+const observedSurfaceTracker = createSecondOrderSurfaceIndex(observedSecondOrderByRun)
+/** Test/diagnostic helper: drop in-memory surface tracking. */
+export function resetSecondOrderSurfaceTracking(): void { observedSurfaceTracker.reset() }
+/** Evict all in-memory second-order surface entries owned by `runId`. */
+export function evictSecondOrderSurfacesForRun(runId: string): number { return observedSurfaceTracker.evictRun(runId) }
+/** Diagnostic count of tracked second-order canary surface sets (tests/telemetry). */
+export function trackedSecondOrderSurfaceCount(runId?: string): number { return observedSurfaceTracker.count(runId) }
+export function scanSecondOrderMarkers(input: ScanSecondOrderInput): SecondOrderCanaryRecord[] { return observedSurfaceTracker.scan(input) }
 
 /** Full storage facade: boundary slice plus the second-order canary ledger (`Store` satisfies both). */
 type Store = BoundaryStore & SecondOrderStore
 
 const defaultDnsDomain = 'canary.kovo.invalid'
-
-function isFullStore(s: Store | SecondOrderStore | undefined): s is Store {
-  return Boolean(s && 'db' in s && (s as Store).db)
-}
-
-function normalizePublicBaseUrl(raw: string | undefined): string | null {
-  if (!raw) return null
-  const trimmed = raw.trim().replace(/\/+$/, '')
-  if (!trimmed) return null
-  try {
-    const parsed = new URL(trimmed)
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
-    return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '')
-  } catch {
-    return null
-  }
-}
 
 function inferDnsDomain(explicit: string | undefined, publicBaseUrl: string | null): string {
   const fromExplicit = explicit?.trim().toLowerCase().replace(/^\.+|\.+$/g, '')
@@ -161,99 +123,8 @@ function parsePort(explicit: number | undefined, envKey = 'KOVO_CANARY_PORT'): n
   return 0
 }
 
-const maxTrackedSecondOrderSurfaces = 5_000
-const maxSurfacesPerCanary = 20
-/** Distinct surfaces already observed per canary id, keyed `(origin, endpoint, persona, mediaType)`. */
-const observedSecondOrderSurfaces = new Map<string, Map<string, SecondOrderSurface>>()
-/** Secondary runId -> canaryIds index so `unsubscribeRun(runId)` evicts observed surfaces cleanly. */
-const observedSecondOrderByRun = new Map<string, Set<string>>()
-
-function recordObservedSurface(
-  canaryId: string,
-  input: ScanSecondOrderInput,
-): { isNew: boolean; surfaces: SecondOrderSurface[] } {
-  let byKey = observedSecondOrderSurfaces.get(canaryId)
-  if (!byKey) {
-    if (observedSecondOrderSurfaces.size >= maxTrackedSecondOrderSurfaces) {
-      const oldest = observedSecondOrderSurfaces.keys().next().value
-      if (oldest !== undefined) observedSecondOrderSurfaces.delete(oldest)
-    }
-    byKey = new Map<string, SecondOrderSurface>()
-    observedSecondOrderSurfaces.set(canaryId, byKey)
-  }
-  if (input.runId) {
-    let runCanaries = observedSecondOrderByRun.get(input.runId)
-    if (!runCanaries) {
-      runCanaries = new Set<string>()
-      observedSecondOrderByRun.set(input.runId, runCanaries)
-    }
-    runCanaries.add(canaryId)
-  }
-  const endpoint = normalizeSurfaceEndpoint(input.endpoint)
-  const mediaType = input.mediaType?.trim().toLowerCase() || null
-  const persona = input.persona?.trim() || null
-  const key = surfaceKey(input)
-  const isNew = !byKey.has(key)
-  if (isNew) {
-    if (byKey.size >= maxSurfacesPerCanary) {
-      const oldest = byKey.keys().next().value
-      if (oldest !== undefined) byKey.delete(oldest)
-    }
-    byKey.set(key, {
-      origin: input.origin,
-      endpoint,
-      persona,
-      mediaType,
-      exchangeId: input.exchangeId ?? null,
-      observedAt: Date.now(),
-    })
-  }
-  return { isNew, surfaces: [...byKey.values()] }
-}
-
-/** Undo `recordObservedSurface` for a sighting whose promotion failed, so a retry is not deduped away. */
-function forgetObservedSurface(canaryId: string, input: ScanSecondOrderInput): void {
-  observedSecondOrderSurfaces.get(canaryId)?.delete(surfaceKey(input))
-}
-
-const observedSurfaceTracker: SecondOrderSurfaceTracker = {
-  record: recordObservedSurface,
-  forget: forgetObservedSurface,
-}
-
-/** Test/diagnostic helper: drop in-memory surface tracking. */
-export function resetSecondOrderSurfaceTracking(): void {
-  observedSecondOrderSurfaces.clear()
-  observedSecondOrderByRun.clear()
-}
-
-/** Evict all in-memory second-order surface entries owned by `runId`. */
-export function evictSecondOrderSurfacesForRun(runId: string): number {
-  const ids = observedSecondOrderByRun.get(runId)
-  if (!ids) return 0
-  let removed = 0
-  for (const canaryId of ids) {
-    if (observedSecondOrderSurfaces.delete(canaryId)) removed += 1
-  }
-  observedSecondOrderByRun.delete(runId)
-  return removed
-}
-
-/** Diagnostic count of tracked second-order canary surface sets (tests/telemetry). */
-export function trackedSecondOrderSurfaceCount(runId?: string): number {
-  if (runId !== undefined) return observedSecondOrderByRun.get(runId)?.size ?? 0
-  return observedSecondOrderSurfaces.size
-}
-
-export function scanSecondOrderMarkers(input: ScanSecondOrderInput): SecondOrderCanaryRecord[] {
-  if (!input.runId || !input.storage || !input.text || !input.text.includes('gn2o_')) {
-    return []
-  }
-  const matches = input.text.match(secondOrderGlobalPattern)
-  if (!matches || matches.length === 0) return []
-  const found = [...new Set(matches.map(m => m.toLowerCase()))].sort()
-  const outbox = secondOrderOutboxes.get(input.storage) ?? null
-  return promoteSecondOrderScan(input, found, outbox, observedSurfaceTracker).records
+function isFullStore(s: Store | SecondOrderStore | undefined): s is Store {
+  return Boolean(s && 'boundaryRows' in s && (s as Store).boundaryRows)
 }
 
 export class CanaryBroker extends CanaryBrokerLedgerBase {
@@ -265,7 +136,7 @@ export class CanaryBroker extends CanaryBrokerLedgerBase {
   protected readonly outbox: CanaryOutboxPort | null
   private lastRecovery: StageResult<OutboxDrainReport> | null = null
 
-  constructor(options: {
+  constructor(options: CanaryRelayOptions & {
     storage?: Store | SecondOrderStore
     /**
      * C8-S5 durable canary outbox (e.g. `new SqliteCanaryOutbox(store.client)`). When set, every inbound
@@ -275,55 +146,22 @@ export class CanaryBroker extends CanaryBrokerLedgerBase {
     outbox?: CanaryOutboxPort
     recoverOutboxOnStart?: boolean
     dnsDomain?: string
-    oobRelay?: OobRelay
-    publicProfile?: OobPublicRelayConfig
-    oobDirectory?: string
-    oobWindowMs?: number
-    oobImmediateMs?: number
-    now?: () => number
-    maxCallbacksPerToken?: number
-    maxCallbacksPerRun?: number
-    maxProtectedCallbacks?: number
-    maxCallbacksPerIpWindow?: number
-    ipRateLimitWindowMs?: number
-    maxTrackedSourceIps?: number
-    maxAssignments?: number
   } = {}) {
     super()
     this.defaultStorage = options.storage
     this.outbox = options.outbox ?? null
     this.now = options.now ?? (() => Date.now())
     this.publicProfileConfig = options.publicProfile
-    this.publicBaseUrl = normalizePublicBaseUrl(
+    this.publicBaseUrl = oobRelayModulePort().normalizePublicBaseUrl(
       process.env.KOVO_CANARY_PUBLIC_URL ?? process.env.KOVO_CANARY_BASE_URL,
     )
     this.dnsDomain = inferDnsDomain(options.dnsDomain, this.publicBaseUrl)
     const directory = options.oobDirectory ?? (isFullStore(options.storage) ? options.storage.directory : undefined)
-    this.oobRelayInstance = options.oobRelay ?? new OobRelay({
-      ...(directory ? { directory } : {}),
-      ...(options.publicProfile ? { profile: options.publicProfile } : {}),
-      ...(options.now ? { now: options.now } : {}),
-      ...(options.oobWindowMs !== undefined ? { windowMs: options.oobWindowMs } : {}),
-      ...(options.oobImmediateMs !== undefined ? { immediateMs: options.oobImmediateMs } : {}),
-      ...(options.maxCallbacksPerToken !== undefined ? { maxCallbacksPerToken: options.maxCallbacksPerToken } : {}),
-      ...(options.maxCallbacksPerRun !== undefined ? { maxCallbacksPerRun: options.maxCallbacksPerRun } : {}),
-      ...(options.maxProtectedCallbacks !== undefined ? { maxProtectedCallbacks: options.maxProtectedCallbacks } : {}),
-      ...(options.maxCallbacksPerIpWindow !== undefined ? { maxCallbacksPerIpWindow: options.maxCallbacksPerIpWindow } : {}),
-      ...(options.ipRateLimitWindowMs !== undefined ? { ipRateLimitWindowMs: options.ipRateLimitWindowMs } : {}),
-      ...(options.maxTrackedSourceIps !== undefined ? { maxTrackedSourceIps: options.maxTrackedSourceIps } : {}),
-      ...(options.maxAssignments !== undefined ? { maxAssignments: options.maxAssignments } : {}),
-      logger: rejection => {
-        // Structured, token-free rejection log line; full detail stays in the relay store.
-        try {
-          console.warn(JSON.stringify({
-            event: rejection.event,
-            reason: rejection.reason,
-            callbackId: rejection.callbackId,
-            at: rejection.at,
-          }))
-        } catch { /* logging is best-effort */ }
-      },
-    })
+    if (options.oobRelay) this.oobRelayInstance = options.oobRelay
+    else {
+      const { OobRelay } = oobRelayModulePort()
+      this.oobRelayInstance = new OobRelay(canaryOobRelayOptions(options, directory))
+    }
     if (this.outbox && this.defaultStorage) secondOrderOutboxes.set(this.defaultStorage, this.outbox)
     if (this.outbox && options.recoverOutboxOnStart !== false) this.recoverOutbox()
   }
@@ -379,15 +217,9 @@ export class CanaryBroker extends CanaryBrokerLedgerBase {
     let firstFault: StageFailure | null = null
     if (canaryId && isFullStore(storage)) {
       const hits = Array.isArray(payload.hits) ? (payload.hits as CanaryHit[]).slice(-10) : [hit]
-      const updated = attempt('canary.promote_oob.canary_row', () => storage.db.update(canaries).set({
-        triggered: true,
-        triggerDetail: {
-          ...hit,
-          hitCount: typeof payload.hitCount === 'number' ? payload.hitCount : hits.length,
-          hits,
-        },
-        triggeredAt: hit.timestamp,
-      }).where(eq(canaries.id, canaryId)).run(), CANARY_BUSY_RETRY)
+      const detail = { ...hit, hitCount: typeof payload.hitCount === 'number' ? payload.hitCount : hits.length, hits }
+      const updated = attempt('canary.promote_oob.canary_row',
+        () => storage.boundaryRows.markCanaryTriggered(canaryId, detail, hit.timestamp), CANARY_BUSY_RETRY)
       if (updated.status === 'fault') firstFault ??= updated.failure
     }
 
@@ -596,7 +428,7 @@ export class CanaryBroker extends CanaryBrokerLedgerBase {
   }
 
   async startListener(options: CanaryListenerOptions = {}): Promise<CanaryListenerInfo> {
-    const resolvedPublic = normalizePublicBaseUrl(
+    const resolvedPublic = oobRelayModulePort().normalizePublicBaseUrl(
       options.publicBaseUrl ?? process.env.KOVO_CANARY_PUBLIC_URL ?? process.env.KOVO_CANARY_BASE_URL,
     )
     if (resolvedPublic) this.publicBaseUrl = resolvedPublic
@@ -653,9 +485,8 @@ export class CanaryBroker extends CanaryBrokerLedgerBase {
     config?: OobPublicRelayConfig,
   ): Promise<CanaryListenerInfo> {
     const effectiveConfig = config ?? this.publicProfileConfig
-    const profile = assertPublicProfileStartable(
-      resolveOobRelayProfile(effectiveConfig, process.env),
-    )
+    const { assertPublicProfileStartable, resolveOobRelayProfile } = oobRelayModulePort()
+    const profile = assertPublicProfileStartable(resolveOobRelayProfile(effectiveConfig, process.env))
     this.activeRelayProfile = profile
     if (profile.dns.provider) this.dnsProvider = profile.dns.provider
     if (profile.publicBaseUrl) this.publicBaseUrl = profile.publicBaseUrl
@@ -694,8 +525,8 @@ export class CanaryBroker extends CanaryBrokerLedgerBase {
   /** HTTPS callback listener backed by operator ACME hooks (no embedded CA). */
   async startHttpsListener(profile: OobRelayProfile = this.relayProfile()): Promise<CanaryListenerInfo> {
     if (this.httpsServer) return this.listenerInfo()
-    assertPublicProfileStartable(profile)
-    const tls = await this.loadTlsMaterial(profile)
+    oobRelayModulePort().assertPublicProfileStartable(profile)
+    const tls = await loadCanaryTlsMaterial(profile)
     const server = createHttpsServer({ cert: tls.cert, key: tls.key }, this.callbackHandler(profile.https.host))
     server.listen(profile.https.port, profile.https.host)
     await once(server, 'listening')
@@ -703,30 +534,16 @@ export class CanaryBroker extends CanaryBrokerLedgerBase {
     const addr = server.address()
     if (!addr || typeof addr === 'string') {
       server.close()
-      throw new OobProfileError('Could not bind the public HTTPS OOB listener.')
+      throw new (oobRelayModulePort().OobProfileError)('Could not bind the public HTTPS OOB listener.')
     }
     this.httpsServer = server
     this.httpsBoundPort = addr.port
     return this.listenerInfo()
   }
 
-  private async loadTlsMaterial(profile: OobRelayProfile): Promise<{ cert: string; key: string }> {
-    if (profile.https.acme) return await profile.https.acme.loadCertificate()
-    if (profile.https.certPath && profile.https.keyPath) {
-      return {
-        cert: readFileSync(profile.https.certPath, 'utf8'),
-        key: readFileSync(profile.https.keyPath, 'utf8'),
-      }
-    }
-    throw new OobProfileError(
-      'Public HTTPS profile has no certificate source; configure ACME hooks or cert/key files.',
-      profile.problems,
-    )
-  }
-
   private async startSmtpProvider(profile: OobRelayProfile): Promise<void> {
     const provider = profile.smtp.provider
-    if (!provider) throw new OobProfileError('SMTP profile requires an operator-provided provider.')
+    if (!provider) throw new (oobRelayModulePort().OobProfileError)('SMTP profile requires an operator-provided provider.')
     await provider.start({
       onCallback: input => {
         this.recordCallback({
@@ -820,15 +637,14 @@ export class CanaryBroker extends CanaryBrokerLedgerBase {
 
     if (isFullStore(storage)) {
       const purpose = (origin ? `${label} (${origin})` : label).slice(0, 200)
-      storage.db.insert(canaries).values({
+      storage.boundaryRows.insertCanary({
         id,
         runId: validRunId,
         assignmentId: options?.assignmentId ?? 'canary-broker',
         token,
         purpose,
-        triggered: false,
         createdAt,
-      }).run()
+      })
     }
 
     const effective = this.effectiveBaseUrl()
@@ -865,11 +681,9 @@ export class CanaryBroker extends CanaryBrokerLedgerBase {
     const storage = options?.storage ?? meta?.storage ?? this.defaultStorage
     const runId = options?.runId ?? meta?.runId
 
-    let row: typeof canaries.$inferSelect | undefined
+    let row: CanaryRow | undefined
     if (isFullStore(storage)) {
-      const lookup = attempt('canary.check_row', () => runId
-        ? storage.db.select().from(canaries).where(and(eq(canaries.runId, runId), eq(canaries.token, normalized))).get()
-        : storage.db.select().from(canaries).where(eq(canaries.token, normalized)).get(), CANARY_BUSY_RETRY)
+      const lookup = attempt('canary.check_row', () => storage.boundaryRows.findCanary(normalized, runId), CANARY_BUSY_RETRY)
       // Degrade to in-memory hits only, visibly (never an unreported "not found").
       if (lookup.status === 'fault') reportCanaryStageFailure(storage, runId ?? null, lookup)
       else row = lookup.value
@@ -884,15 +698,9 @@ export class CanaryBroker extends CanaryBrokerLedgerBase {
     if (row && memHits.length > 0 && !row.triggered && isFullStore(storage)) {
       const latest = memHits[memHits.length - 1]
       const rowId = row.id
-      const backfill = attempt('canary.check_backfill', () => storage.db.update(canaries).set({
-        triggered: true,
-        triggerDetail: {
-          ...latest,
-          hitCount: memHits.length,
-          hits: memHits.slice(-10),
-        },
-        triggeredAt: latest.timestamp,
-      }).where(eq(canaries.id, rowId)).run(), CANARY_BUSY_RETRY)
+      const detail = { ...latest, hitCount: memHits.length, hits: memHits.slice(-10) }
+      const backfill = attempt('canary.check_backfill',
+        () => storage.boundaryRows.markCanaryTriggered(rowId, detail, latest.timestamp), CANARY_BUSY_RETRY)
       if (backfill.status === 'fault') reportCanaryStageFailure(storage, runId ?? null, backfill)
     }
 
@@ -933,7 +741,7 @@ export class CanaryBroker extends CanaryBrokerLedgerBase {
 
   /** Backwards-compatible DB-backed check method. */
   check(storage: Store, runId: string, token: string): CanaryCheckResult {
-    const row = storage.db.select().from(canaries).where(and(eq(canaries.runId, runId), eq(canaries.token, token))).get()
+    const row = storage.boundaryRows.findCanary(token, runId)
     if (!row) return { found: false, hit: false, triggered: false, hits: [], detail: null }
     return this.checkCanary(token, { storage, runId })
   }
