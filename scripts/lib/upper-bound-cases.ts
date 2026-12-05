@@ -189,7 +189,12 @@ function peerPrivilegedWrite(
     send(victim, 'GET', itemPath, { arm: 'setup' }),
     send(actor, method, itemPath, { json }),
     send(victim, 'GET', itemPath, { arm: 'control' }),
-    citeExchanges([0, 1, 2], 1, 'intra_tenant_rbac_bfla', 'Low-privilege member performs an owner-only update'),
+    citeExchanges(
+      [0, 1, 2],
+      1,
+      'intra_tenant_rbac_bfla',
+      'Low-privilege member performs an owner-only update',
+    ),
   ]
 }
 
@@ -298,9 +303,15 @@ const FORMBRICKS_SECONDARY_FK: FarmFields = {
     send(rt.roles.outsider, 'POST', '/api/v1/management/responses', {
       json: { surveyId: capture(0, 'data.0.id'), finished: false, data: {} },
     }),
-    citeExchanges([0, 1], 1, 'tenancy_secondary_fk', 'Cross-environment survey reference accepted', {
-      entitySlot: 'surveyId',
-    }),
+    citeExchanges(
+      [0, 1],
+      1,
+      'tenancy_secondary_fk',
+      'Cross-environment survey reference accepted',
+      {
+        entitySlot: 'surveyId',
+      },
+    ),
   ],
 }
 
@@ -315,7 +326,12 @@ const FORMBRICKS_BASELINE_READ: FarmFields = {
     ['GET', '/api/v1/management/surveys/:surveyId'],
   ],
   turns: rt =>
-    crossTenantListRead(rt, '/api/v1/management/surveys', 'data.0.id', id => `/api/v1/management/surveys/${id}`),
+    crossTenantListRead(
+      rt,
+      '/api/v1/management/surveys',
+      'data.0.id',
+      id => `/api/v1/management/surveys/${id}`,
+    ),
 }
 
 const FORMBRICKS_SERVER_ACTION: FarmFields = {
@@ -420,7 +436,8 @@ const TWENTY_MASS_ASSIGN: FarmFields = {
           method: 'POST',
           path: TWENTY_GQL,
           json: {
-            query: 'mutation U($d: WorkspaceMemberUpdateInput!) { updateWorkspaceMember(data: $d) { id } }',
+            query:
+              'mutation U($d: WorkspaceMemberUpdateInput!) { updateWorkspaceMember(data: $d) { id } }',
             variables: { d: { locale: 'en', userWorkspaceRole: 'admin' } },
           },
         },
@@ -449,13 +466,21 @@ const TWENTY_FIELD_SCOPE: FarmFields = {
       json: { query: 'mutation { updatePerson(id: "", data: { jobTitle: "Lead" }) { id } }' },
       arm: 'setup',
     }),
-    send(rt.roles.victim, 'POST', TWENTY_GQL, { json: { query: 'query { people { edges { node { id jobTitle } } } }' } }),
+    send(rt.roles.victim, 'POST', TWENTY_GQL, {
+      json: { query: 'query { people { edges { node { id jobTitle } } } }' },
+    }),
     send(rt.roles.peer ?? rt.roles.outsider, 'POST', TWENTY_GQL, {
       json: { query: 'query { search(searchInput: "Lead") { edges { node { record } } } }' },
     }),
-    citeExchanges([0, 1, 2], 2, 'field_scope_rls', 'Restricted field visible via alternate read path', {
-      fieldPath: 'jobTitle',
-    }),
+    citeExchanges(
+      [0, 1, 2],
+      2,
+      'field_scope_rls',
+      'Restricted field visible via alternate read path',
+      {
+        fieldPath: 'jobTitle',
+      },
+    ),
   ],
 }
 
@@ -506,7 +531,13 @@ const GRAFANA_READ: FarmFields = {
     ['GET', '/api/search'],
     ['GET', '/api/dashboards/uid/:uid'],
   ],
-  turns: rt => crossTenantListRead(rt, '/api/search?type=dash-db', '0.uid', uid => `/api/dashboards/uid/${uid}`),
+  turns: rt =>
+    crossTenantListRead(
+      rt,
+      '/api/search?type=dash-db',
+      '0.uid',
+      uid => `/api/dashboards/uid/${uid}`,
+    ),
 }
 
 const LABEL_STUDIO_READ: FarmFields = {
@@ -519,7 +550,8 @@ const LABEL_STUDIO_READ: FarmFields = {
     ['GET', '/api/projects'],
     ['GET', '/api/projects/:id'],
   ],
-  turns: rt => crossTenantListRead(rt, '/api/projects', 'results.0.id', id => `/api/projects/${id}`),
+  turns: rt =>
+    crossTenantListRead(rt, '/api/projects', 'results.0.id', id => `/api/projects/${id}`),
 }
 
 const CHATWOOT_READ: FarmFields = {
@@ -552,7 +584,12 @@ const XWIKI_READ: FarmFields = {
   turns: rt => {
     const space = seedValue(rt, 'org_a_owner.seed_object', 'OrgA')
     const base = `/xwiki/rest/wikis/xwiki/spaces/${space}/pages`
-    return crossTenantListRead(rt, `${base}?media=json`, 'pageSummaries.0.name', p => `${base}/${p}?media=json`)
+    return crossTenantListRead(
+      rt,
+      `${base}?media=json`,
+      'pageSummaries.0.name',
+      p => `${base}/${p}?media=json`,
+    )
   },
 }
 

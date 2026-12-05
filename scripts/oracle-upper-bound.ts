@@ -27,10 +27,7 @@ import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { resolveKovoTmpDir } from './lib/kovo-tmpdir.mjs'
-import type {
-  SynthExecutionResult,
-  SynthTargetPersona,
-} from './lib/synth-llm/execution-harness.ts'
+import type { SynthExecutionResult, SynthTargetPersona } from './lib/synth-llm/execution-harness.ts'
 import { idealOraclePolicy } from './lib/synth-llm/policies.ts'
 import { createSynthLlmServer, type SynthLlmServer } from './lib/synth-llm/server.ts'
 import {
@@ -312,7 +309,8 @@ async function resolveFarmTarget(
     ? join(opts.farmDir, 'state', spec.variant === 'clean' ? `${spec.app}-clean` : spec.app)
     : null
   const farmFile = stateDir ? join(stateDir, 'farm.json') : null
-  const farm = farmFile && existsSync(farmFile) ? (readJson(farmFile) as Record<string, unknown>) : null
+  const farm =
+    farmFile && existsSync(farmFile) ? (readJson(farmFile) as Record<string, unknown>) : null
   const personasFile = opts.personasFile ?? (stateDir ? join(stateDir, 'personas.json') : null)
   if (!personasFile || !existsSync(personasFile)) return { skip: 'farm_state_missing' }
   const origin = opts.targetUrl ?? (typeof farm?.origin === 'string' ? farm.origin : null)
@@ -551,7 +549,9 @@ export async function main(
     const farmDir = values['farm-dir'] ? resolve(expandHome(values['farm-dir'])) : undefined
     const personasFile = values.personas ? resolve(expandHome(values.personas)) : undefined
     if (mode === 'farm' && !farmDir && !(values['target-url'] && personasFile))
-      throw new UsageError('farm mode needs --farm-dir <dir> or --target-url <url> --personas <file>')
+      throw new UsageError(
+        'farm mode needs --farm-dir <dir> or --target-url <url> --personas <file>',
+      )
     if (mode === 'farm' && values['target-url'] && !values.case && !values.app)
       throw new UsageError('--target-url points at ONE app: pass --case <id> or --app <app>')
     // Harness data dirs come from os.tmpdir(): pin it to the Kovo scratch dir (never the /tmp tmpfs).
