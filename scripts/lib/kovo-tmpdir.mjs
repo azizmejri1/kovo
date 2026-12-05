@@ -29,7 +29,7 @@ export const KOVO_TMPDIR_SHELL_PRELUDE =
 export function resolveKovoTmpDir(env = process.env, deps = {}) {
   const explicit = typeof env?.KOVO_TMPDIR === 'string' ? env.KOVO_TMPDIR.trim() : ''
   const dir = explicit || join(deps.home ?? homedir(), ...KOVO_TMPDIR_HOME_SEGMENTS)
-  ;(deps.mkdir ?? ((d) => mkdirSync(d, { recursive: true })))(dir)
+  ;(deps.mkdir ?? (d => mkdirSync(d, { recursive: true })))(dir)
   return dir
 }
 

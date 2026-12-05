@@ -141,7 +141,10 @@ const tail = r =>
 function ensureWorktree(job, { repoRoot, env, spawnSync, exists }) {
   if (job.localWorktree && exists(job.localWorktree)) return true
   const args = ['scripts/wt-new.sh', '--reuse', job.branch, job.localWorktree, job.baseSha]
-  return spawnSync('bash', args, { cwd: repoRoot, env: ensureKovoTmpEnv(env), encoding: 'utf8' }).status === 0
+  return (
+    spawnSync('bash', args, { cwd: repoRoot, env: ensureKovoTmpEnv(env), encoding: 'utf8' })
+      .status === 0
+  )
 }
 
 /**
@@ -184,7 +187,12 @@ export function runKernelReviewChain(job, deps) {
     say(
       `[kovo-dispatch] KERNEL_REVIEW_START job=${job.stream} files=${kernelFiles.length} model=${KERNEL_REVIEW_MODEL}`,
     )
-    const opts = { cwd: repoRoot, env: ensureKovoTmpEnv(env), encoding: 'utf8', maxBuffer: 64 << 20 }
+    const opts = {
+      cwd: repoRoot,
+      env: ensureKovoTmpEnv(env),
+      encoding: 'utf8',
+      maxBuffer: 64 << 20,
+    }
     const rev = spawnSync(
       process.execPath,
       buildReviewerArgv({ worktree: job.localWorktree, promptFile }),

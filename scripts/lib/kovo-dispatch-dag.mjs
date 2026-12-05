@@ -257,7 +257,11 @@ export function rebaseStreamOntoMain({
 }) {
   if (!existsSync(worktree)) {
     const args = ['scripts/wt-new.sh', '--reuse', branch, worktree, baseSha]
-    const r = spawnSync('bash', args, { cwd: repoRoot, env: ensureKovoTmpEnv(env), encoding: 'utf8' })
+    const r = spawnSync('bash', args, {
+      cwd: repoRoot,
+      env: ensureKovoTmpEnv(env),
+      encoding: 'utf8',
+    })
     if (r.status !== 0)
       return { ok: false, conflict: false, note: 'local worktree re-create failed' }
   }
