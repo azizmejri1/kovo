@@ -252,17 +252,20 @@ function buildLiveExperimentRunner(deps: Parameters<typeof buildLiveExperimentTr
   const hostHints = { ...(deps.hostMintLedger ? { hostMintLedger: deps.hostMintLedger } : {}), ...(deps.hostRolePremises ? { hostRolePremises: deps.hostRolePremises } : {}) }
   return {
     runExperiment: (plan: ExperimentPlan, steps: ReplayTranscriptExchange[], recorded: RecordedRequestExchange[]): Promise<TranscriptAdjudicationOutcome> => executeExperimentPlan({ plan: { ...hostHints, ...plan }, personas, credentialProvenance, transport: brokerFor(steps, recorded), kisSink: liveKisSink(deps.host.storage, deps.run.id) }),
-    async adjudicateLiveClaim(claim: V11OracleClaim, recorded: readonly RecordedRequestExchange[], vulnClassHint?: string): Promise<{ readonly out: TranscriptAdjudicationOutcome; readonly hostSteps: ReplayTranscriptExchange[]; readonly recorded: readonly RecordedRequestExchange[] }> { // LIVE transcript; choreographed controls are brokered, persisted + cited like arms
+    // LIVE transcript; choreographed controls are brokered, persisted + cited like arms
+    async adjudicateLiveClaim(
+      claim: V11OracleClaim, recorded: readonly RecordedRequestExchange[], vulnClassHint?: string,
+    ): Promise<{ readonly out: TranscriptAdjudicationOutcome; readonly hostSteps: ReplayTranscriptExchange[] }> {
       bindHostMintsFromRecordedExchanges(deps.hostMintLedger, recorded, personas)
       const choreoRecorded: RecordedRequestExchange[] = [], broker = brokerFor([], choreoRecorded)
       const out = await adjudicateTranscriptWithChoreography({ v11Claim: claim, recordedExchanges: recorded, personas,
         kisSink: liveKisSink(deps.host.storage, deps.run.id, liveClaimOpId(claim, recorded)), ...(vulnClassHint ? { vulnClassHint } : {}),
         ...hostHints, credentialProvenance, sendAsPersona: (persona, req) => broker.sendHttp({ ...req, principalId: persona }) })
-      const all = [...recorded, ...choreoRecorded], cited = all.filter(ex => out.exchangeIds.includes(ex.exchangeId))
+      const cited = [...recorded, ...choreoRecorded].filter(ex => out.exchangeIds.includes(ex.exchangeId))
       const hostSteps = roleTaggedClaimSteps(cited, {
         probeExchangeId: claimProbeExchangeId(claim), targetPathAndQuery: out.receiptRow?.receipt.target.pathAndQuery ?? null,
       })
-      return { out, hostSteps, recorded: all }
+      return { out, hostSteps }
     },
   }
 }
@@ -426,7 +429,10 @@ export function createV9LiveOracleHandlers(deps: {
   )
 
   // One authoritative persistence seam for host-adjudicated `verify_claim` / `run_experiment` verdicts (enum-only event detail).
-  const settleAdjudication = async (tool: 'verify_claim' | 'run_experiment', out: TranscriptAdjudicationOutcome, hostSteps: readonly ReplayTranscriptExchange[], vulnClassHint?: string): Promise<HostAdjudicatedToolOutcome> => {
+  const settleAdjudication = async (
+    tool: 'verify_claim' | 'run_experiment', out: TranscriptAdjudicationOutcome,
+    hostSteps: readonly ReplayTranscriptExchange[], vulnClassHint?: string,
+  ): Promise<HostAdjudicatedToolOutcome> => {
     const reason = redact(out.reason, secrets).slice(0, 240), confirmed = out.confirmed && out.receiptRow !== undefined
     const base: HostAdjudicatedToolOutcome = { confirmed: false, reason, oracleId: out.oracleId, adjudicatorPath: out.adjudicatorPath, vulnClass: out.vulnClass, rejectedBy: confirmed ? null : (out.rejectedBy ?? 'host_transcript_adjudicator'), missingFact: confirmed ? null : out.missingFact, ...(!confirmed && out.recoveryHint ? { recoveryHint: out.recoveryHint } : {}), exchangeIds: [...out.exchangeIds], ...(out.replayVerifiedCount !== undefined ? { replayVerifiedCount: out.replayVerifiedCount } : {}) }
     const cited = hostSteps.filter(st => out.exchangeIds.includes(st.exchangeId)) // receipt-cited exchanges only (never earlier replay passes)
@@ -438,7 +444,12 @@ export function createV9LiveOracleHandlers(deps: {
     return persisted ? { ...base, confirmed: Boolean(out.confirmed && persisted), findingId: persisted.findingId, origin: persisted.origin, method: persisted.method, path: persisted.path, vulnClass: persisted.vulnClass } : base
   }
   const { runExperiment, adjudicateLiveClaim } = buildLiveExperimentRunner(deps)
-  const adjudicateClaim = async (claim: V11OracleClaim, recorded: readonly RecordedRequestExchange[], vulnClassHint?: string): Promise<HostAdjudicatedToolOutcome> => { const { out, hostSteps } = await adjudicateLiveClaim(claim, recorded, vulnClassHint); return settleAdjudication('verify_claim', out, hostSteps, vulnClassHint) }
+  const adjudicateClaim = async (
+    claim: V11OracleClaim, recorded: readonly RecordedRequestExchange[], vulnClassHint?: string,
+  ): Promise<HostAdjudicatedToolOutcome> => {
+    const { out, hostSteps } = await adjudicateLiveClaim(claim, recorded, vulnClassHint)
+    return settleAdjudication('verify_claim', out, hostSteps, vulnClassHint)
+  }
 
   return {
     codeGraph: createCodeGraphToolSession({ repoRoot: deps.repoRoot ?? null }), ...(deps.proveHypothesis ? { proveHypothesis: deps.proveHypothesis } : {}),
@@ -450,7 +461,9 @@ export function createV9LiveOracleHandlers(deps: {
         return { confirmed: false, reason: mint ? 'canary_already_bound: canary was already written by an earlier exchange' : 'canary_unknown: canary was not minted by the host this run', oracleId: plan.bugClass, adjudicatorPath: 'none', vulnClass: plan.vulnClassHint ?? plan.bugClass, rejectedBy: 'host_preflight', missingFact: 'victim_anchor', recoveryHint: 'Next step: mint a FRESH canary with mint_canary({"purpose":"victim_seed","principalId":"<victim>"}) and write it in this experiment\'s victim_setup arm (never reuse a canary another request already carried).', exchangeIds: [] }
       }
       const steps: ReplayTranscriptExchange[] = [], recorded: RecordedRequestExchange[] = [], out = await runExperiment(plan, steps, recorded)
-      bindHostMintsFromRecordedExchanges(deps.hostMintLedger, recorded, grant.personas ?? new Map()); return settleAdjudication('run_experiment', out, steps, plan.vulnClassHint) // bind AFTER every clean replay pass (each re-seeds a fresh fact log)
+      // bind AFTER every clean replay pass (each re-seeds a fresh fact log)
+      bindHostMintsFromRecordedExchanges(deps.hostMintLedger, recorded, grant.personas ?? new Map())
+      return settleAdjudication('run_experiment', out, steps, plan.vulnClassHint)
     },
 
     async mintCanary(args) {
