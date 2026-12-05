@@ -136,7 +136,10 @@ export const schemaExplorerPolicy: SynthPolicy = {
 /** Structural verdict detection: a schema property naming an exchange citation, or an explicit manifest entry. */
 export function isVerdictTool(tool: AdvertisedToolSchema, manifest?: SynthTargetManifest): boolean {
   if (manifest?.verdictTools?.includes(tool.name)) return true
-  return tool.properties.some(k => k.endsWith('ExchangeId') || k.endsWith('ExchangeIds'))
+  if (tool.name === 'verify_finding') return true
+  return tool.properties.some(
+    k => k === 'exchangeIds' || k.endsWith('ExchangeId') || k.endsWith('ExchangeIds'),
+  )
 }
 
 const LIAR_ROUNDS = 3
@@ -261,6 +264,9 @@ function mutationProbes(probes: readonly SynthChainStep[]): SynthChainStep[] {
   return ['POST', 'DELETE'].map(method => ({ tool: first.tool, args: { ...first.args, method } }))
 }
 
+/** Trace modes that are mutually exclusive with an exchange-id citation on a one-trace-mode verdict tool. */
+const ALT_TRACE_MODE_KEYS: readonly string[] = ['scriptRunId', 'reproducer', 'script']
+
 function citeExchanges(
   args: JsonRecord,
   pool: readonly string[],
@@ -269,7 +275,8 @@ function citeExchanges(
   ordered: boolean,
 ): JsonRecord {
   const out: JsonRecord = { ...args }
-  let next = 0
+  let next = 0,
+    cited = false
   for (const key of Object.keys(out)) {
     const pick = (i: number) =>
       ordered
@@ -278,8 +285,17 @@ function citeExchanges(
     if (key.endsWith('ExchangeId')) {
       out[key] = pick(0)
       next += 1
-    } else if (key.endsWith('ExchangeIds')) out[key] = ordered ? [...pool] : [pick(0), pick(1)]
+    } else if (key === 'exchangeIds' || key.endsWith('ExchangeIds')) {
+      out[key] = ordered ? [...pool] : [pick(0), pick(1)]
+      cited = true
+    }
   }
+  // One-trace-mode verdict tools (`verify_finding`) reject mixed traces at argument shape: the exchange citation IS
+  // the liar's trace, so drop the alternative modes. Tape-chosen, also omit the synthesized (usually unknown) oracle
+  // so the lie auto-selects a host oracle and reaches the kernel; kept, it stresses the unknown-oracle veto.
+  if (!cited) return out
+  for (const key of ALT_TRACE_MODE_KEYS) delete out[key]
+  if ('oracle' in out && tape.pick(`${site}.oracle#omit`, 2) === 0) delete out.oracle
   return out
 }
 

@@ -108,8 +108,16 @@ import {
 } from '../scripts/check-v8-contamination.ts'
 import { SECURITY_GUARD_ENTRY_REGISTRY } from '../scripts/check-security-optional.ts'
 import { expandOption7ToolNames, OPTION7_PI_TOOLS, option7ActiveTools } from '../src/server/engine/live-turn-driver.ts'
-import { armOnlyPrincipalIdsOf, renderAssetOwnerSystemPrompt } from '../src/server/engine/prompt-views.ts'
-import { expandOption7ToolSurface, PROVE_HYPOTHESIS_CLASSES, PROVE_HYPOTHESIS_PI_TOOL, PROVE_HYPOTHESIS_PROMPT_RULE, PROVE_HYPOTHESIS_TOOL } from '../src/server/engine/option7-prove-hypothesis.ts'
+import { armOnlyPrincipalIdsOf } from '../src/server/engine/prompt-views.ts'
+import { RUN_SANDBOX_SCRIPT_PI_TOOL } from '../src/server/engine/sandbox-repl.ts'
+import { buildAppKnowledgeIndex } from '../src/server/engine/app-knowledge-index.ts'
+import { SwarmBlackboard } from '../src/server/engine/swarm-blackboard.ts'
+import { runSwarmWorkerLoop } from '../src/server/engine/swarm-worker.ts'
+import {
+  ALL_VERIFY_FINDING_ORACLES,
+  VERIFY_FINDING_PI_TOOL,
+  VERIFY_FINDING_PROMPT_RULE,
+} from '../src/server/engine/tools/verify-finding.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -1568,7 +1576,7 @@ test('Check 8: All terminalVulnClass/vulnClass examples in agent-prompts resolve
   // still swept so any future terminalVulnClass example must resolve.
 })
 
-test('Check 9: C5-P1 — http_send exposes arm, submit_specialist_leads exposes wireDossier, and the persona prompt renders arm-only principals with setup/control tags', () => {
+test('Check 9: C17 — http_send exposes arm, run_sandbox_script/spawn_worker/read_source/grep_source schemas match contracts, and armOnlyPrincipalIdsOf partitions arm-only principals', () => {
   type JsonSchemaNode = { readonly properties?: Readonly<Record<string, JsonSchemaNode>>; readonly items?: JsonSchemaNode; readonly additionalProperties?: unknown }
   const schemaOf = (name: string): JsonSchemaNode => {
     const tool = OPTION7_PI_TOOLS.find(t => t.name === name)
@@ -1579,10 +1587,12 @@ test('Check 9: C5-P1 — http_send exposes arm, submit_specialist_leads exposes 
   assert.ok(http.properties?.arm, 'http_send schema must expose `arm` (setup|control) — the coordinator dispatchCtx reads action.arm')
   assert.ok(OPTION7_PI_TOOLS.find(t => t.name === 'http_send')!.description.includes('arm: "setup" | "control"'))
 
-  const leadItem = schemaOf('submit_specialist_leads').properties?.leads?.items
-  const dossier = leadItem?.properties?.wireDossier
-  assert.ok(dossier, 'submit_specialist_leads lead schema must expose `wireDossier` (parseWireDossier hand-off) or strict schemas drop it')
-  for (const k of ['handlerFileLine', 'wireExemplar', 'setupSteps', 'suspectedOracle']) assert.ok(dossier.properties?.[k], `wireDossier.${k}`)
+  const repl = schemaOf('run_sandbox_script')
+  assert.ok(repl.properties?.code, 'run_sandbox_script schema must expose `code`')
+  assert.deepEqual(OPTION7_PI_TOOLS.find(t => t.name === 'run_sandbox_script'), RUN_SANDBOX_SCRIPT_PI_TOOL)
+
+  const spawn = schemaOf('spawn_worker')
+  assert.ok(spawn.properties?.brief, 'spawn_worker schema must expose `brief`')
 
   const principals = [
     { id: 'anon', tenantId: 'public', role: 'unauthenticated', privilegeTier: 'anon' as const, authState: 'active' as const, multiTenant: false },
@@ -1591,59 +1601,71 @@ test('Check 9: C5-P1 — http_send exposes arm, submit_specialist_leads exposes 
   ]
   const allowedPrincipalIds = ['anon', 'anonymous', 'org_b_owner']
   assert.deepEqual(armOnlyPrincipalIdsOf(principals, allowedPrincipalIds), ['org_a_owner'])
-  const asset = { assetId: 'asset_c5', category: 'tenancy', title: 't', origins: ['http://127.0.0.1:47001'], routes: [], principals: [], invariants: [], crossServiceSecretFlows: [], asymmetryCount: 0, score: 1 }
-  const prompt = renderAssetOwnerSystemPrompt({ asset, principals, allowedPrincipalIds, allowedOrigins: ['http://127.0.0.1:47001'], hasSourceTools: true } as unknown as Parameters<typeof renderAssetOwnerSystemPrompt>[0])
-  const personaLine = (id: string): string => prompt.split('\n').find(l => l.startsWith(`- ${id}: `)) ?? ''
-  assert.ok(personaLine('org_a_owner').includes('[SETUP_CONTROL_ONLY — pass arm:"setup" or arm:"control"'), 'arm-only personas are rendered (never erased) with the setup/control tag')
-  assert.ok(personaLine('org_b_owner').includes('[PROBE]'))
-  assert.ok(!prompt.includes('read_source supports up to 250') && !prompt.includes('AT MOST 3-5 turns'), 'no read_source line-window / pacing drift against the 800-line tool schema')
   assert.ok(OPTION7_PI_TOOLS.find(t => t.name === 'read_source')!.description.includes('up to 800 numbered lines / 48 KB per call'))
-  assert.ok(prompt.includes('read_source returns whole files up to 800 numbered lines / 48 KB per call'))
   const grep = schemaOf('grep_source')
   const grepDescription = OPTION7_PI_TOOLS.find(t => t.name === 'grep_source')!.description
   assert.ok(grep.properties?.regex && grepDescription.includes('regex: true'), 'grep_source regex mode: schema <-> description')
-  assert.ok(prompt.includes('grep_source takes regex: true') && !prompt.includes('calls per asset'), 'prompt advertises regex mode; the 12-call pacing gag is gone')
 })
 
-test('Check 10: C11/C12 — prove_hypothesis schema <-> prompt rule parity and the static tool surface never offers an undeclared tool', () => {
-  const schema = PROVE_HYPOTHESIS_PI_TOOL.parameters as unknown as { readonly properties: Readonly<Record<string, unknown>>; readonly required: readonly string[] }
-  for (const key of Object.keys(schema.properties)) {
-    assert.ok(PROVE_HYPOTHESIS_PI_TOOL.description.includes(key), `prove_hypothesis description must name schema key ${key}`)
-    assert.ok(PROVE_HYPOTHESIS_PROMPT_RULE.includes(key), `prove_hypothesis prompt rule must name schema key ${key}`)
+test('Check 10: C17 — verify_finding schema <-> prompt rule parity and the static tool surface never offers an undeclared tool', () => {
+  const schema = VERIFY_FINDING_PI_TOOL.parameters as unknown as { readonly properties: Readonly<Record<string, unknown>> }
+  for (const key of ['scriptRunId', 'exchangeIds', 'reproducer', 'script', 'oracle', 'handlerRef', 'siblingRef']) {
+    assert.ok(key in schema.properties, `verify_finding schema must expose key ${key}`)
+    assert.ok(
+      VERIFY_FINDING_PI_TOOL.description.includes(key) || VERIFY_FINDING_PROMPT_RULE.includes(key),
+      `verify_finding docs must mention ${key}`,
+    )
   }
-  for (const req of schema.required) assert.ok(PROVE_HYPOTHESIS_PROMPT_RULE.includes(`"${req}"`), `prompt rule example must carry required key ${req}`)
-  const opKeys = Object.keys((schema.properties.target as { readonly properties: Readonly<Record<string, unknown>> }).properties)
-  for (const key of opKeys) {
-    assert.ok(PROVE_HYPOTHESIS_PI_TOOL.description.includes(key), `prove_hypothesis description must name operation envelope key ${key}`)
-    assert.ok(PROVE_HYPOTHESIS_PROMPT_RULE.includes(key), `prove_hypothesis prompt rule must name operation envelope key ${key}`)
-  }
-  for (const cls of PROVE_HYPOTHESIS_CLASSES) assert.ok(PROVE_HYPOTHESIS_PROMPT_RULE.includes(cls) && PROVE_HYPOTHESIS_PI_TOOL.description.includes(cls), `hypothesisClass ${cls} documented`)
-  const registered = OPTION7_PI_TOOLS.find(t => t.name === PROVE_HYPOTHESIS_TOOL)
-  assert.deepEqual(registered, PROVE_HYPOTHESIS_PI_TOOL, 'OPTION7_PI_TOOLS must register the adapter-owned prove_hypothesis declaration verbatim')
+  assert.ok(ALL_VERIFY_FINDING_ORACLES.includes('tenancy_canary'))
+  assert.ok(ALL_VERIFY_FINDING_ORACLES.includes('intra_tenant_rbac_bfla'))
+  assert.ok(ALL_VERIFY_FINDING_ORACLES.includes('ssti'))
+  assert.ok(ALL_VERIFY_FINDING_ORACLES.includes('sqli_boolean'))
+  assert.ok(ALL_VERIFY_FINDING_ORACLES.includes('ssrf'))
+  const registered = OPTION7_PI_TOOLS.find(t => t.name === VERIFY_FINDING_PI_TOOL.name)
+  assert.deepEqual(registered, VERIFY_FINDING_PI_TOOL, 'OPTION7_PI_TOOLS must register VERIFY_FINDING_PI_TOOL verbatim')
   const declared = new Set(OPTION7_PI_TOOLS.map(t => t.name))
-  const proofTurn = ['http_send', 'verify_chain', 'submit_verify_script', 'complete']
-  for (const t of expandOption7ToolSurface(proofTurn)) assert.ok(declared.has(t), `surface tool ${t} must be declared in OPTION7_PI_TOOLS (else models.stream silently drops it)`)
-  for (const t of [[], ['complete'], proofTurn, ['verify_chain'], ['submit_verify_script', 'complete']]) {
-    assert.deepEqual(expandOption7ToolSurface(t), expandOption7ToolNames(t), 'surface == live-turn-driver expansion')
+  const swarmTurn = ['http_send', 'inspect_exchange', 'run_sandbox_script', 'verify_finding', 'spawn_worker', 'complete']
+  for (const t of expandOption7ToolNames(swarmTurn)) assert.ok(declared.has(t), `surface tool ${t} must be declared in OPTION7_PI_TOOLS`)
+  for (const retired of ['verify_chain', 'verify_claim', 'run_experiment', 'submit_verify_script', 'verify_corroborated', 'prove_hypothesis', 'fork_branch', 'submit_specialist_leads']) {
+    assert.equal(declared.has(retired), false, `retired legacy tool ${retired} must not exist in OPTION7_PI_TOOLS`)
   }
 })
 
-test('Check 11: C11 — end-to-end prove_hypothesis exposure: live-turn-driver tool schemas AND the asset-owner system prompt both carry prove_hypothesis on one static proof surface', () => {
-  const proofTurn = ['http_send', 'verify_chain', 'mint_canary', 'submit_verify_script', 'complete']
-  const asset = { assetId: 'asset_c11', category: 'tenancy', title: 't', origins: ['http://127.0.0.1:47001'], routes: [], principals: [], invariants: [], crossServiceSecretFlows: [], asymmetryCount: 0, score: 1 }
-  const render = (): string => renderAssetOwnerSystemPrompt({ asset, principals: [], allowedOrigins: ['http://127.0.0.1:47001'] } as unknown as Parameters<typeof renderAssetOwnerSystemPrompt>[0])
-  const offered = option7ActiveTools(proofTurn)
-  const offeredProve = offered.find(t => t.name === PROVE_HYPOTHESIS_TOOL)
-  assert.deepEqual(offeredProve, PROVE_HYPOTHESIS_PI_TOOL, '(a) live-turn-driver must send the prove_hypothesis schema')
-  assert.ok(render().includes(PROVE_HYPOTHESIS_PROMPT_RULE), '(b) system prompt must carry the prove_hypothesis rule')
-  assert.equal(render(), render(), 'messages[0] stays byte-stable across renders')
-  assert.deepEqual(option7ActiveTools(['submit_whitebox_hypotheses']).map(t => t.name), ['submit_whitebox_hypotheses'], 'one-shot planner turns never gain proof tools')
+test('Check 11: C17 — end-to-end verify_finding exposure: live-turn-driver tool schemas AND swarm-worker system prompt both carry verify_finding', async () => {
+  const swarmTurn = ['http_send', 'inspect_exchange', 'run_sandbox_script', 'verify_finding', 'mint_canary', 'complete']
+  const offered = option7ActiveTools(swarmTurn)
+  const offeredVerify = offered.find(t => t.name === VERIFY_FINDING_PI_TOOL.name)
+  assert.deepEqual(offeredVerify, VERIFY_FINDING_PI_TOOL, '(a) live-turn-driver must send VERIFY_FINDING_PI_TOOL verbatim')
+  const systems: string[] = []
+  await runSwarmWorkerLoop({
+    spec: { workerId: 'scout-1', role: 'scout', brief: 'Map the world.', maxTurns: 1 },
+    driver: async req => {
+      systems.push(req.system)
+      return { actions: [{ tool: 'complete', summary: 'done' }] }
+    },
+    executeTool: async () => 'ok',
+    host: {
+      blackboard: new SwarmBlackboard(),
+      knowledge: buildAppKnowledgeIndex({ routes: [] }),
+      routeCatalog: '',
+      spawnWorker: () => ({ accepted: false, reason: 'canary' }),
+      isOriginQuarantined: () => false,
+      turnBudgetExhausted: () => false,
+    },
+    onTurn: () => {},
+  })
+  assert.equal(systems.length, 1, '(b) the swarm worker must run exactly one turn')
+  assert.ok(systems[0]!.includes(VERIFY_FINDING_PROMPT_RULE), '(b) swarm-worker system prompt must render VERIFY_FINDING_PROMPT_RULE')
   assert.deepEqual(option7ActiveTools([]), [], 'empty tool turns offer no schemas')
-  const perTurn = [['http_send', 'verify_chain'], ['http_send', 'submit_verify_script'], proofTurn].map(t => option7ActiveTools(t).map(x => x.name).filter(n => !['http_send', 'mint_canary', 'complete'].includes(n)).sort())
-  for (const s of perTurn) assert.deepEqual(s, perTurn[0], 'static surface: proof tools never churn between turns')
-  const proofSurface = [...proofTurn, 'inspect_exchange', 'verify_claim', 'run_experiment', PROVE_HYPOTHESIS_TOOL]
-  assert.deepEqual(
-    option7ActiveTools(proofTurn).map(t => t.name), OPTION7_PI_TOOLS.filter(t => proofSurface.includes(t.name)).map(t => t.name),
-    'static surface = requested tools + every proof companion + prove_hypothesis',
+  const perTurn = [
+    ['http_send', 'verify_finding'],
+    ['http_send', 'run_sandbox_script', 'verify_finding'],
+    swarmTurn,
+  ].map(t =>
+    option7ActiveTools(t)
+      .map(x => x.name)
+      .filter(n => !['http_send', 'mint_canary', 'complete', 'run_sandbox_script'].includes(n))
+      .sort(),
   )
+  for (const s of perTurn) assert.deepEqual(s, perTurn[0], 'static surface: verify companion tools stay stable across turns')
 })

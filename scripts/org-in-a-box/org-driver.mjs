@@ -239,7 +239,10 @@ async function inspect() {
       workers: workers.map(w => ({ id: w.id, title: w.title, status: w.status, turns: Number(w.turns ?? 0) })),
       findingsTotal: findings.length, confirmedTotal: confirmed.length, seededConfirmed, falsePositives,
       verifyCalls: verify.length, verifyConfirmed: verify.filter(e => e.detail.verified === true).length,
-      verifyReasons: verify.map(e => String(e.detail.scriptReason ?? e.detail.reason ?? "").slice(0, 320)),
+      verifyReasons: verify.map(e => {
+        const staged = [e.detail.failedStage, e.detail.rejectedBy].filter(Boolean).join(': ') // C17 verify_result detail
+        return String(e.detail.scriptReason ?? e.detail.reason ?? staged).slice(0, 320)
+      }),
       sdkUnavailable, dockerProxyErrors, seedInvariantFailures, boardIdle, personaRefreshFailed, noTranscriptEvents, personaEvents,
       coverage: { exchangeOrigins: exOrigins.map(r => ({ origin: r.origin, n: Number(r.n) })), endpointOrigins: epOrigins, quarantined },
       wbPlan: { present: Boolean(wb), auditMode: wb?.detail?.auditMode ?? null, packedFiles: packed.length, packedRepos: packedRepos.length, parseSources: (wb?.detail?.chunkResults ?? []).map(c => c.source ?? c.parseSource ?? null) },

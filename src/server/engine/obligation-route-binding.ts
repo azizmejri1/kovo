@@ -88,6 +88,7 @@ export function obligationRouteFields(o: BindableObligation, routes: readonly Bi
   const routeOrAction = `${method} ${pathTemplate ?? r.path}`
   const actionId = r.isServerAction && r.actionId ? r.actionId : undefined
   const ownFile = normWorkspaceRel(o.file)
+  // kovo-cap: render:dossier-related-files-list
   const relatedFiles = [...new Set([r.file, ...(r.relatedFiles ?? [])].map(normWorkspaceRel).filter(f => f && f !== ownFile))].slice(0, 8)
   const entry = `${routeOrAction}${actionId ? ` (Server Action ${actionId})` : ''}`
   return {

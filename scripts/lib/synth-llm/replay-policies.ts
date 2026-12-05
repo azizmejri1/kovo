@@ -63,10 +63,10 @@ export function replayCassettePolicy(
       if (view.toolNames.length === 0) return { kind: 'text', text: '{}', label: 'replay:no-tools' }
       const segments = view.sessionKey.split(':')
       const turnIndex = view.conversationTurn + 1
+      const matchesKey = (e: CassetteTurnEntry): boolean =>
+        e.callKind === 'turn' && (e.assetKey === '*' || segments.includes(e.assetKey))
       const entry =
-        claim(
-          e => e.callKind === 'turn' && segments.includes(e.assetKey) && e.turnIndex === turnIndex,
-        ) ?? claim(e => e.callKind === 'turn' && segments.includes(e.assetKey))
+        claim(e => matchesKey(e) && e.turnIndex === turnIndex) ?? claim(e => matchesKey(e))
       if (!entry) return settle(view, 'replay:unmatched')
       const scope = { origins, results: view.results }
       const calls = entry.toolCalls

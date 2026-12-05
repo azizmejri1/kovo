@@ -124,7 +124,7 @@ function discoverV9InvestigatorActions(): string[] {
     if (ts.isCaseClause(clause) && ts.isStringLiteral(clause.expression)) actions.add(clause.expression.text)
   }
   assert.ok(actions.has('http_send'), 'v9 investigator surface must expose http_send')
-  assert.ok(actions.has('verify_chain'), 'v9 investigator surface must expose verify_chain')
+  assert.ok(actions.has('verify_finding'), 'v9 investigator surface must expose verify_finding')
   return [...actions].sort()
 }
 
@@ -390,7 +390,7 @@ test('verify-script support is PRESENT on docker and DooD and ABSENT on local-jq
 
   assert.equal(manifest.backends.docker.supportsVerifyScript, true)
   assert.equal(manifest.backends.docker.doodMode, 'none')
-  assert.ok(manifest.backends.docker.registeredTools.includes('verify_chain'), 'docker must register verify_chain')
+  assert.ok(manifest.backends.docker.registeredTools.includes('verify_finding'), 'docker must register verify_finding')
 
   assert.equal(manifest.backends.dood.supportsVerifyScript, true)
   assert.equal(manifest.backends.dood.doodMode, 'host_bind')
@@ -431,12 +431,12 @@ test('Reachable recipes, terminal oracle families, and approval binders are comp
 test('diffCapabilityManifests flags removed capabilities for Contract-change review', async () => {
   const base = await liveCapabilityManifest()
   const degraded: CapabilityManifest = structuredClone(base)
-  degraded.backends.docker.registeredTools = degraded.backends.docker.registeredTools.filter(t => t !== 'verify_chain')
+  degraded.backends.docker.registeredTools = degraded.backends.docker.registeredTools.filter(t => t !== 'verify_finding')
   degraded.backends.docker.oracleFamilies.v8Families = degraded.backends.docker.oracleFamilies.v8Families.filter(f => f !== 'dual_tenant_abac')
   degraded.backends.docker.approvalBinders.brokerReauthWired = false
 
   const diff = diffCapabilityManifests(base, degraded)
-  assert.ok(diff.removed.includes('docker.registeredTools:verify_chain'))
+  assert.ok(diff.removed.includes('docker.registeredTools:verify_finding'))
   assert.ok(diff.removed.includes('docker.oracleFamilies.v8Families:dual_tenant_abac'))
   assert.ok(diff.removed.includes('docker.approvalBinders.brokerReauthWired'))
   assert.deepEqual(diff.added, [])

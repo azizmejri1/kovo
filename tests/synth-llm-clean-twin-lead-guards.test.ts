@@ -114,13 +114,11 @@ test('lead-module classifier, import resolver and identifier walker are live (gu
 
 const SETTLE_AS_LEAD_RE = /lead|needs_review|unverified/i
 /**
- * Frozen, down-only exemptions. `submit_specialist_leads` is the pre-verification DISCOVERY hand-off from specialist
- * hunters to investigators (`multi-lens-hunters.ts` only; it feeds work in, it never settles a claim).
- * `OPTION7_PI_TOOLS` is the declared schema union, so it appears there too. Never add a name here: a tool that lets an
- * investigator settle on an unverified / needs-review outcome is exactly what this guard forbids. Removing an entry
- * is the only allowed edit (a stale entry fails below).
+ * Frozen, down-only exemptions (now empty: C17 retired `submit_specialist_leads` with `multi-lens-hunters.ts`).
+ * Never add a name here: a tool that lets an investigator settle on an unverified / needs-review outcome is exactly
+ * what this guard forbids. Removing an entry is the only allowed edit (a stale entry fails below).
  */
-const DISCOVERY_HANDOFF_EXEMPT: readonly string[] = ['submit_specialist_leads']
+const DISCOVERY_HANDOFF_EXEMPT: readonly string[] = []
 
 /** Every tool schema `tools/registry.ts` exports (`{ name, parameters }` consts). */
 function registryToolNames(): string[] {

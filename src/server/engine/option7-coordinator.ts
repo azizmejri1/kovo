@@ -1,771 +1,695 @@
-/** V9-B Option 7 Coordinator — Crown-Jewel / v10 Lead Market engine over ProxyGrid, ContextForkManager, EvidenceBus & confirmation kernel. */
+/**
+ * C17 Swarm Coordinator Production Entrypoint (`runOption7V9Engine`).
+ *
+ * Replaces the retired v9–v11 waterfall (`LeadMarket`, `specialist-auditors`, `multi-lens-hunters`,
+ * `flash-world-seeder`, `world-escrow`, `startup-lanes`, `option7-c12-runtime`, `asset-triage`) with
+ * ONE zero-waterfall `SwarmCoordinator` + `SwarmBlackboard` + read-only `AppKnowledgeIndex` +
+ * parallel Lane 0 `$0`-LLM `matrix_sweep` + pooled `run_sandbox_script` + single `verify_finding`.
+ */
 import { createHash } from 'node:crypto'
-import { triageCrownJewelAssetsDetailed, type AssetTriageResult, type CodeAuditHypothesis, type CrownJewelAsset, type SecurityInvariant, type SecurityInvariantKind } from './asset-triage.ts'
-import { analyzeRepoAuthXRay, renderAuthXRayBrief, type AuthXRayReport } from './auth-xray.ts'
-import { buildBrowserDiscoverySessionOptions, createProxyWiredBrowserSession, type BrowserAuthCookie, type BrowserCaptureSnapshot } from './browser-proxy-bridge.ts'
-import { isPolicyOnlySummary, V9_MAX_POLICY_ONLY_TURN_CREDIT } from './broker-policy.ts'
-import type { DataAccessObligation, GraphqlSdlOperation } from '../discovery/audit/data-access-obligations.ts'
-import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
-import type { MatrixSweepResult } from './matrix-sweep.ts'
-import { resolveMatrixSweepActors } from './matrix-sweep-confirm.ts'; import { runCoordinatorMatrixSweep } from './option7-matrix-sweep-stage.ts'
-import { renderOriginRouteDirectory, type ExecutableLead, type ExecutableLeadInput, type LeadMarketSnapshot } from './lead-market.ts'
-import { applyLiveWorldStateAndDigest, ConfirmedEndpointLedger, renderConfirmedStatusDigest, wrapConfirmedSubmitVerifyScript } from './confirmed-endpoint-ledger.ts'
-import { executeOracleToolAction, isOracleToolAction, type Option7OracleHandlers } from './oracle-tool-handlers.ts'
-import { executeLeadMarketSweep } from './specialist-auditors.ts'
-import { runAssetFrontierPhase, type AssetFrontierSnapshot, type AssetFrontierStoreOptions } from './option7-frontier-wiring.ts'
-import type { SpendControllerTelemetry } from './spend-controller.ts'
+import type { HostFactLog } from '../host-fact-log.ts'
+import { createHostFactLog } from '../verify/compiler/trace-to-kernel.ts'
+import {
+  resolveBranchEconomyBudgets,
+  resolveV9GlobalTurnBudget,
+  RUN_WORKER_CONCURRENCY_HARD_CEILINGS,
+} from '../run-safety-budgets.ts'
+import { buildAppKnowledgeIndex } from './app-knowledge-index.ts'
+import { analyzeRepoAuthXRay, renderAuthXRayBrief } from './auth-xray.ts'
+import {
+  buildBrowserDiscoverySessionOptions,
+  createProxyWiredBrowserSession,
+  type BrowserCaptureSnapshot,
+} from './browser-proxy-bridge.ts'
 import { isAuthInfraRoute, type CapabilityUnlockEvent } from './capability-matrix-prober.ts'
-import { CausalChainAutoCompiler, type CapabilityNodeRecord, type CausalAutoCompilerOptions, type CausalChainCompileInput, type CompiledReplayDraft, type DerivedCryptoBindingRecord } from './causal-autocompiler.ts'
-import type { NamedSecret } from '../redact.ts'
-import { ContextForkManager, type ContextMessage } from './context-fork.ts'
-import { assistantTurnOf, encodeAssistantTurn, foldBranchDelta } from './branch-compaction.ts'
-import { assistantOutputOf, createTurnEmitter, deferTurnResults, failedTurnEntry, notOfferedResult, toTurnEntry, type HostTurnOwner, type Option7TurnEntry, type Option7TurnRecord } from './live-transcript-writer.ts'
-import { unwoundCallEntry } from './live-transcript-writer.ts'
-import { EvidenceBus, type EvidenceBusStats } from './evidence-bus.ts'
-import { NegativeKnowledgeCache, normalizePathTemplate } from './negative-knowledge.ts'
-import { createBranchSecondPersonaTracker } from './idor-prompt-helpers.ts'
-import { createVerifyDedupLedger, renderVerifyCorroboratedReminder, type RuntimeServerAction } from './probing-helpers.ts'
-import { ProxyGrid, type GridPrincipal, type GridRoute, type PrincipalScopePolicy } from './proxy-grid.ts'
-import { correlateServiceOrigins, renderAssetOwnerSystemPrompt, renderEvidenceBusDigest } from './prompt-views.ts'
-import type { ProviderCircuitBreakerRouter, ProviderCircuitRouterSnapshot } from './provider-circuit-breaker.ts'
-import { runProviderCircuit } from './run-provider-circuit.ts'
-import { ResourceIsolationLedger } from './resource-isolation.ts'
-import { extractAuthXRayCodeSlices, readJailedSourceWindow } from './source-tools.ts'
-import { consumeSourceCallSlot, createSourceCallBudgetState, IDENTICAL_SOURCE_CALL_REPEAT_LIMIT, recordSourceBudgetWireProgress, renderSourceCapNudge, SOURCE_CALL_TOOLS, sourceCallSignature, type SourceCallBudgetState } from './source-call-budgets.ts'
-import { OPTION7_BRANCH_STALL_TURNS } from '../run-safety-budgets.ts'; import { codeMemoLensOf, isVerdictRedirect, Option7C12Runtime, withTrailingLiveContext, type Option7TurnEconomicsSnapshot } from './option7-c12-runtime.ts'
-import { buildDomainTopologyManifest, buildHunterAsset, offeredHunterLiveTools, type DomainTopologyManifest, type HunterSessionSummary } from './multi-lens-hunters.ts'
-import { backfillAttestedAppTenants, type AppTenantPersonaGrant } from './flash-world-seeder.ts'
-import { CredentialProvenanceStore } from '../core/auth/credential-provenance.ts'
-import { materializeDomainState, renderMaterializedWorldDigest, type MaterializedWorld, type WorldCredentialSecret } from './domain-state-materializer.ts'
-import { bindingForTransport, extractMintedCandidates, selectAutoVerifyCandidates, type GridCapabilityTransport } from './option7-helpers.ts'
+import { ConfirmedEndpointLedger } from './confirmed-endpoint-ledger.ts'
+import type { ContextMessage } from './context-fork.ts'
+import type { CapabilityNodeRecord, CrownJewelAsset } from './engine-types.ts'
+import { EvidenceBus } from './evidence-bus.ts'
+import { assistantOutputOf } from './live-transcript-writer.ts'
+import type { MatrixSweepResult } from './matrix-sweep.ts'
+import { NegativeKnowledgeCache } from './negative-knowledge.ts'
+import { runCoordinatorMatrixSweep } from './option7-matrix-sweep-stage.ts'
 import {
-  bumpToolCount, initialToolCounts, investigatorToolNames, malformedToolArgsSummary, parseToolSummary, VERDICT_TOOLS,
-  type InvestigatorAction, type Option7ToolMixCounts,
-} from './tools/index.ts'
+  bindingForTransport,
+  extractMintedCandidates,
+  type GridCapabilityTransport,
+} from './option7-helpers.ts'
 import {
-  executeInvestigatorAction, isRunStopError, recordHostAdjudicatedFinding,
-  type ArmedExchangeRecord, type AuthXRayState, type Option7ToolContext, type Option7ToolCounts,
+  executeInvestigatorAction,
+  isRunStopError,
+  type ArmedExchangeRecord,
+  type AuthXRayState,
+  type Option7ToolContext,
+  type Option7ToolCounts,
 } from './option7-tools.ts'
+import { correlateServiceOrigins, renderPersonaWorldState } from './prompt-views.ts'
+import type { ProviderCircuitBreakerRouter } from './provider-circuit-breaker.ts'
+import { ProxyGrid, type GridRoute, type PrincipalScopePolicy } from './proxy-grid.ts'
+import { ResourceIsolationLedger } from './resource-isolation.ts'
+import { runProviderCircuit } from './run-provider-circuit.ts'
+import { routeModuleOf, SwarmBlackboard } from './swarm-blackboard.ts'
+import {
+  runSwarm,
+  type SwarmMatrixSweepFiber,
+  type SwarmTranscriptSink,
+} from './swarm-coordinator.ts'
+import type { SwarmToolOutcome, SwarmWorkerTurnDriver } from './swarm-worker.ts'
+import {
+  bumpToolCount,
+  initialToolCounts,
+  investigatorToolNames,
+  malformedToolArgsSummary,
+  parseToolSummary,
+  VERDICT_TOOLS,
+  type InvestigatorAction,
+  type Option7ToolMixCounts,
+} from './tools/index.ts'
 
-export interface EngineHttpRequest {
-  readonly origin: string; readonly method: string; readonly path: string
-  readonly headers: Readonly<Record<string, string>>; readonly query?: Readonly<Record<string, string>>
-  readonly body?: string; readonly principalId?: string; readonly capabilityId?: string
-  /** Non-probe arm (World Builder / agent `setup`, baseline `control`): provenance-only, never violation evidence (absent => probe traffic). */
-  readonly arm?: NonProbeArm
-}
-export type NonProbeArm = 'setup' | 'control'
-/** Live scope policy: `armOnlyPrincipalIds` (high-privilege personas) are admitted ONLY for `http_send` `arm: 'setup' | 'control'`. */
-export type ArmScopedPrincipalPolicy = PrincipalScopePolicy & { readonly armOnlyPrincipalIds?: readonly string[] }
-export interface EngineHttpResponse {
-  readonly status: number; readonly exchangeId: string; readonly headers?: Readonly<Record<string, string>>
-  readonly bodyText?: string; readonly stateMutated?: boolean; readonly crossTenantData?: boolean; readonly durationMs?: number
-}
-export type Option7HttpTransport = (req: EngineHttpRequest) => Promise<EngineHttpResponse>
-export interface EngineRaceBurstRequest extends EngineHttpRequest { readonly count: number; readonly timeoutMs?: number }
-/** Scoped synchronized-burst seam (live: broker `executeRaceBurst`); returns one response per request actually sent. */
-export type Option7RaceTransport = (req: EngineRaceBurstRequest) => Promise<readonly EngineHttpResponse[]>
-export type RawResponseCapture = { readonly body: string; readonly headers: Readonly<Record<string, string>>; readonly secrets?: readonly NamedSecret[] }
-/** Host-private pre-redaction captures (capability minting only); a WeakMap is never serialized or model-visible. */
-const RAW_CAPTURES = new WeakMap<EngineHttpResponse, RawResponseCapture>()
-export function attachRawCapture(res: EngineHttpResponse, raw: RawResponseCapture | null): EngineHttpResponse { if (raw) RAW_CAPTURES.set(res, raw); return res }
+import {
+  attachRawCapture,
+  getRawCapture,
+  type ArmScopedPrincipalPolicy,
+  type EngineHttpRequest,
+  type EngineHttpResponse,
+  type EngineRaceBurstRequest,
+  type NonProbeArm,
+  type Option7BrowserLaunch,
+  type Option7ConfirmedFinding,
+  type Option7EngineDeps,
+  type Option7FactRecord,
+  type Option7HttpTransport,
+  type Option7RaceTransport,
+  type Option7RunResult,
+  type Option7TurnDriver,
+  type Option7TurnRequest,
+  type Option7Verifier,
+  type Option7VerifyRequest,
+  type Option7VerifyVerdict,
+  type Option7Wave2Stats,
+  type RawResponseCapture,
+} from './option7-types.ts'
 
-/** Typed model tool call + per-run tool mix: both derived from the single tool registry (`tools/registry.ts`). */
-export type { InvestigatorAction, Option7ToolMixCounts } from './tools/index.ts'
-export interface Option7FactRecord {
-  readonly kind: 'auth' | 'endpoint' | 'note' | 'policy_gap'; readonly origin: string; readonly summary: string; readonly data?: Record<string, unknown>
-}
-export interface Option7TurnRequest {
-  readonly asset: CrownJewelAsset; readonly branchId: string; readonly turn: number
-  readonly messages: readonly ContextMessage[]; readonly toolNames: readonly string[]; readonly role?: 'tactical' | 'reasoning'; /** Stage-scoped abort (e.g. Stage 0.5 wall-clock cap): drivers cancel the in-flight call and resolve `[]`. */ readonly signal?: AbortSignal
-  /** The caller executes the returned actions and settles their real results (`settleTurnResults`). */ readonly settlesResults?: boolean
-}
-export type Option7TurnDriver = (request: Option7TurnRequest) => Promise<readonly InvestigatorAction[]>
-export interface Option7VerifyRequest { readonly draft: CompiledReplayDraft; readonly asset: CrownJewelAsset; readonly invariant: SecurityInvariant; readonly replay: Option7HttpTransport }
-export interface Option7VerifyVerdict { readonly verified: boolean; readonly reason: string; readonly evidence?: Readonly<Record<string, string | number | boolean>> }
-export type Option7Verifier = (request: Option7VerifyRequest) => Promise<Option7VerifyVerdict> // the run's provenance store rides on `deps.credentialProvenance`, never on the verifier
-export interface Option7BrowserLaunch {
-  readonly allowedOrigins: readonly string[]; readonly entryUrls: readonly string[]; readonly extraHTTPHeaders?: Readonly<Record<string, string>>
-  readonly cookies?: readonly BrowserAuthCookie[]; readonly initScript?: string; readonly personaLabel?: string; readonly secrets?: readonly NamedSecret[]
-}
-
-export interface Option7EngineDeps {
-  readonly runId: string; readonly routes: readonly GridRoute[]; readonly principals: readonly GridPrincipal[]
-  readonly transport: Option7HttpTransport; readonly verifier: Option7Verifier; readonly corroboratedVerifier?: import('./corroborated-verify.ts').Option7CorroboratedVerifier | null; readonly allowedOrigins?: readonly string[]
-  /** The ONE model seam (live: `createV9TurnDriver` over the real `/v1/responses` SSE provider path). */
-  readonly turnDriver: Option7TurnDriver
-  readonly repoDir?: string | null; readonly repoBash?: import('./repo-bash.ts').RepoBashExecutor | null; readonly browser?: Option7BrowserLaunch | null
-  readonly precomputedAuthXRay?: AuthXRayReport | null
-  readonly codeAuditHypotheses?: readonly CodeAuditHypothesis[]; readonly runtimeServerActions?: readonly RuntimeServerAction[]
-  readonly negativeCache?: NegativeKnowledgeCache | null; readonly principalScopePolicy?: PrincipalScopePolicy | readonly string[]
-  readonly maxAssets?: number; readonly assetConcurrency?: number; readonly maxTurnsPerBranch?: number
-  readonly frontierStore?: AssetFrontierStoreOptions // C7: durable frontier backing (the omitted triage tail always drains)
-  readonly maxConcurrentBranches?: number; readonly maxForkDepth?: number; readonly compileMaxDepth?: number
-  readonly draftCompiler?: (input: CausalChainCompileInput, options?: CausalAutoCompilerOptions) => CompiledReplayDraft
-  readonly raceTimeoutMs?: number; readonly raceTransport?: Option7RaceTransport | null
-  readonly signal?: AbortSignal; readonly shouldStop?: () => string | null; readonly now?: () => number
-  readonly onFact?: (fact: Option7FactRecord) => void; readonly onTurn?: (record: Option7TurnRecord) => void; readonly onEvent?: (kind: string, message: string, detail: Record<string, unknown>) => void
-  readonly deadlineMs?: number; readonly runStartedAtMs?: number; readonly budgetUsd?: number; readonly spentUsd?: () => number; readonly maxTotalTurns?: number
-  /** Live run-total request counter; with `requestBudget` it arms the pre-investigator request ceiling on the matrix sweep. */
-  readonly spentRequests?: () => number
-  readonly edgeProtectedOrigins?: readonly string[]; readonly oracleHandlers?: Option7OracleHandlers | null
-  readonly dataAccessObligations?: readonly DataAccessObligation[]; readonly policyLeads?: readonly MissingRoleGuardLead[]; readonly sdlOperations?: readonly GraphqlSdlOperation[]; readonly leadMarketEnabled?: boolean; readonly hasReasoningPool?: boolean; readonly requestBudget?: number
-  /** V10-P2 deterministic path/ID matrix inputs (unconditional stage; `matrixSweepEnabled: false` only for seed-surface-only composition). */
-  readonly wireCatalog?: import('./wire-template-catalog.ts').WireTemplateCatalog | null; readonly personaLedger?: import('./persona-object-ledger.ts').PersonaObjectLedger | null; readonly workflowPlans?: readonly import('./workflow-synthesizer.ts').WorkflowPlan[]; readonly matrixSweepEnabled?: boolean; readonly onMatrixConfirmed?: (outcome: import('../verify/inline/matrix-tenancy-corroborator.ts').MatrixTenancyCorroborationOutcome) => { readonly findingId: string; readonly created: boolean } | void
-  readonly initialWorldState?: string; readonly renderWorldState?: (() => string) | null // live Persona World State, re-read every turn
-  /** v11 Stage 0.5 World Builder (unconditional stage; `worldBuilderEnabled: false` only for seed-surface-only composition); `credentialProvenance` receives derived-credential lineage (run-scoped store when absent). */
-  readonly worldBuilderEnabled?: boolean; readonly credentialProvenance?: CredentialProvenanceStore | null
-  /** Live `grant.personas` (or ride on `verifier.personaGrants`): attested app tenants backfill missing `tenantRef`s. */
-  readonly personaGrants?: ReadonlyMap<string, AppTenantPersonaGrant> | null
-}
-
-/** Retired Wave-2 continuation stats (kept for result-shape compatibility; Lead Market owns continuation). */
-export interface Option7Wave2Stats { readonly rounds: number; readonly slices: number; readonly turns: number; readonly turnCap: number | null; readonly skippedReason?: string; readonly policyOnlyTurns?: number }
-
-export interface Option7ConfirmedFinding {
-  readonly findingId: string; readonly assetId: string; readonly invariantKind: SecurityInvariantKind
-  readonly principalId: string; readonly draftId: string; readonly summary: string
-  readonly terminal: { readonly origin: string; readonly method: string; readonly path: string; readonly impactTier: string }
-  readonly verifierReason: string
+export { attachRawCapture, VERDICT_TOOLS }
+export type {
+  ArmScopedPrincipalPolicy,
+  EngineHttpRequest,
+  EngineHttpResponse,
+  EngineRaceBurstRequest,
+  InvestigatorAction,
+  NonProbeArm,
+  Option7BrowserLaunch,
+  Option7ConfirmedFinding,
+  Option7EngineDeps,
+  Option7FactRecord,
+  Option7HttpTransport,
+  Option7RaceTransport,
+  Option7RunResult,
+  Option7ToolMixCounts,
+  Option7TurnDriver,
+  Option7TurnRequest,
+  Option7Verifier,
+  Option7VerifyRequest,
+  Option7VerifyVerdict,
+  Option7Wave2Stats,
+  RawResponseCapture,
 }
 
-export interface Option7RunResult {
-  readonly runId: string; readonly assets: readonly CrownJewelAsset[]
-  readonly forksCreated: number; readonly prefixCachePreservedCount: number; readonly negativeCacheHits: number
-  readonly capabilityUnlocks: number; readonly raceBurstsExecuted: number; readonly autoCompiledDrafts: number
-  readonly confirmedFindings: readonly Option7ConfirmedFinding[]; readonly policyDenials: number
-  readonly toolCounts: Option7ToolMixCounts
-  readonly authXRaySummary: { readonly filesScanned: number; readonly totalRoutes: number; readonly asymmetryCount: number; readonly highSeverityAsymmetryCount: number
-    readonly crossServiceEdgeCount: number; readonly guardConsistencyRatio: number; readonly briefChars: number; readonly error?: string } | null
-  readonly browserEndpointsDiscovered: number; readonly circuitBreakerSnapshot: ProviderCircuitRouterSnapshot
-  readonly busStats: EvidenceBusStats; readonly turnsExecuted: number; readonly notes: readonly string[]; readonly wave2?: Option7Wave2Stats
-  readonly leadMarket?: LeadMarketSnapshot; readonly spendController?: SpendControllerTelemetry; readonly matrixSweep?: MatrixSweepResult
-  readonly hunters?: { readonly summaries: readonly HunterSessionSummary[]; readonly topology: DomainTopologyManifest; readonly skepticDropped: number; readonly siblingLeadsEnqueued: number; readonly closedLoopPasses: number; readonly leadsStreamed: number; readonly firstLeadMs?: number }
-  readonly world?: MaterializedWorld; readonly assetFrontier?: AssetFrontierSnapshot; readonly turnEconomics?: Option7TurnEconomicsSnapshot // C12: VerdictGate trips, CodeMemo, WorldEscrow, startup lanes // C7 conservation-asserted asset + operation coverage (asset-owner path)
-}
-
-const DEFAULT_ASSET_CONCURRENCY = 4, MAX_TRACE_BYTES = 16 * 1024
-const WAVE2_RETIRED_REASON = 'retired: Lead Market closed loop owns continuation', WORLD_STATE_HEADER = '## Persona World State', EMPTY_TURN_NOTE = { text: '[host] model turn returned no tool calls.' }
-/** Per-asset live activity; `origins` = canonical HTTP origins any of the asset's branches recorded an exchange on (origin-coverage frontier). */
-type AssetActivity = { sourceBudget: SourceCallBudgetState; mutations: number; verifyCalls: number; nudged: boolean; verifyRejects: string[]; missingFacts: string[]; origins: Set<string> }
-const canonicalOrigin = (raw: unknown): string | null => { if (typeof raw !== 'string') return null; try { const o = new URL(raw.trim()).origin.toLowerCase(); return o.startsWith('http://') || o.startsWith('https://') ? o : null } catch { return null } }
-const finiteNum = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
-const pushBounded = (list: string[], item: string, max: number): void => { list.push(item); if (list.length > max) list.splice(0, list.length - max) }
-const MUTATION_VERBS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
-/** Verdict-bearing tools whose `verified: false` outcomes are kernel rejects: THE registry set (also the VerdictGate set). */
-export { VERDICT_TOOLS }
-const MAX_RECORDED_REJECTS = 8
-const valueDigest = (value: string): string => `sha256:${createHash('sha256').update(value, 'utf8').digest('hex').slice(0, 12)}`
+const valueDigest = (value: string): string =>
+  `sha256:${createHash('sha256').update(value, 'utf8').digest('hex').slice(0, 12)}`
 
 function normalizeApprovedOrigins(deps: Option7EngineDeps): readonly string[] {
-  const raw = deps.allowedOrigins && deps.allowedOrigins.length > 0 ? deps.allowedOrigins : [...deps.routes.map(r => r.origin), ...(deps.browser?.allowedOrigins ?? [])]
+  const raw =
+    deps.allowedOrigins && deps.allowedOrigins.length > 0
+      ? deps.allowedOrigins
+      : [...deps.routes.map(r => r.origin), ...(deps.browser?.allowedOrigins ?? [])]
   const out = new Set<string>()
-  for (const item of raw) { const t = typeof item === 'string' ? item.trim() : ''; if (t.startsWith('http://') || t.startsWith('https://')) try { out.add(new URL(t).origin.toLowerCase()) } catch { /* ignore */ } }
+  for (const item of raw) {
+    const t = typeof item === 'string' ? item.trim() : ''
+    if (t.startsWith('http://') || t.startsWith('https://')) {
+      try {
+        out.add(new URL(t).origin.toLowerCase())
+      } catch {
+        /* ignore */
+      }
+    }
+  }
   return [...out]
 }
 
-/** Run the complete Option 7 v9 engine for one authorized scan run. */
-export const runOption7V9Engine = (deps: Option7EngineDeps): Promise<Option7RunResult> => new Option7Engine(deps).run()
+/** Run the C17 Swarm + Parallel Lane 0 Matrix Sweep + Unified `verify_finding` engine. */
+export const runOption7V9Engine = (deps: Option7EngineDeps): Promise<Option7RunResult> =>
+  new SwarmEngineSession(deps).run()
 
-class Option7Engine implements Option7ToolContext {
-  deps: Option7EngineDeps; readonly now: () => number; readonly bus: EvidenceBus; readonly grid: ProxyGrid
-  readonly ledger = new ResourceIsolationLedger(); readonly forks: ContextForkManager; readonly circuit: ProviderCircuitBreakerRouter
-  readonly compiler: CausalChainAutoCompiler; readonly allowedOrigins: readonly string[]
+class SwarmEngineSession implements Option7ToolContext {
+  readonly deps: Option7EngineDeps
+  readonly now: () => number
+  readonly bus: EvidenceBus
+  readonly grid: ProxyGrid
+  readonly factLog: HostFactLog
+  readonly ledger = new ResourceIsolationLedger()
+  readonly circuit: ProviderCircuitBreakerRouter
+  readonly allowedOrigins: readonly string[]
   readonly vault = new Map<string, { value: string; transport: GridCapabilityTransport }>()
-  readonly exchanges: ArmedExchangeRecord[] = []; readonly capabilityNodes: CapabilityNodeRecord[] = []
-  readonly confirmed: Option7ConfirmedFinding[] = []; readonly notes: string[] = []
-  /** C10-A: one `verify_chain` dedup ledger & v10 confirmed-endpoint ledger per run (never per wave/branch). */
-  readonly verifyDedup = createVerifyDedupLedger(); readonly confirmedEndpoints = new ConfirmedEndpointLedger()
-  readonly counts: Option7ToolCounts = { forksCreated: 0, prefixCachePreservedCount: 0, negativeCacheHits: 0, capabilityUnlocks: 0, raceBurstsExecuted: 0, autoCompiledDrafts: 0, policyDenials: 0, turnsExecuted: 0 }
-  private readonly toolCounts = initialToolCounts() // registry-derived slots (`core` / `eager` at zero; `lazy` verdict companions counted on first use)
-  private readonly hasSourceTools: boolean
-  private readonly activeToolNames: readonly string[]; private readonly pendingBranchHints = new Map<string, string[]>()
-  private readonly assetActivity = new Map<string, AssetActivity>()
-  private readonly assetPrefixes = new Map<string, readonly ContextMessage[]>(); private readonly branchDigestVersion = new Map<string, number>()
-  private liveRoutes: readonly GridRoute[] = []; private matrixRemainingLeads: readonly ExecutableLeadInput[] = []; private startedAtMs = 0; private policyOnlyTurns = 0
-  private leadMarketResult?: LeadMarketSnapshot; private spendResult?: SpendControllerTelemetry; private matrixSweepResult?: MatrixSweepResult; private huntersResult?: Option7RunResult['hunters']; private assetFrontierResult?: AssetFrontierSnapshot
+  readonly exchanges: ArmedExchangeRecord[] = []
+  readonly capabilityNodes: CapabilityNodeRecord[] = []
+  readonly scriptRunExchanges: Map<string, readonly string[]>
+  readonly confirmed: Option7ConfirmedFinding[] = []
+  readonly notes: string[] = []
+  readonly confirmedEndpoints = new ConfirmedEndpointLedger()
+  readonly counts: Option7ToolCounts = {
+    forksCreated: 0,
+    prefixCachePreservedCount: 0,
+    negativeCacheHits: 0,
+    capabilityUnlocks: 0,
+    raceBurstsExecuted: 0,
+    autoCompiledDrafts: 0,
+    policyDenials: 0,
+    turnsExecuted: 0,
+  }
+  private readonly toolCounts = initialToolCounts()
+  private readonly activeToolNames: readonly string[]
   private readonly succeededGets = new Map<string, Map<string, { status: number; exchangeId: string }>>()
-  private readonly verifiedExchangeIds = new Set<string>(); private readonly exchangeIds = new Set<string>()
-  private readonly mintedValues = new Set<string>(); private readonly hunterAssets = new Map<string, CrownJewelAsset>(); private readonly leadAssetIds = new Map<string, string>(); private serviceOriginMap: Record<string, readonly string[]> = {}
+  private readonly mintedValues = new Set<string>()
+  private readonly exchangeIds = new Set<string>()
   private authXRayState: AuthXRayState = { report: null, brief: '', error: undefined }
-  readonly credentialProvenance: CredentialProvenanceStore; private worldResult?: MaterializedWorld; private worldDigest = ''
-  private readonly c12: Option7C12Runtime // C12 run-scoped turn economics: VerdictGate, finite branch turns, 2-lane startup + WorldEscrow, CodeMemo
-  private browserEndpointCount = 0; private exchangeSeq = 0; private capabilitySeq = 0; private callSeq = 0; private failedTurns = 0; private worldStateFailed = false
-  private emitSeq = 0; private readonly emitTurn: ReturnType<typeof createTurnEmitter> = (emit => (base, assistant) => emit({ ...base, turnsExecuted: ++this.emitSeq }, assistant))(createTurnEmitter(() => this.deps.onTurn, note => this.notes.push(note))) // `turnsExecuted` stamped at EMIT time: branch turns (numbered before their awaited tools) and concurrent full-duplex hunter turns never emit out of order
+  private liveRoutes: readonly GridRoute[] = []
+  private browserEndpointCount = 0
+  private matrixSweepResult?: MatrixSweepResult
+  private exchangeSeq = 0
+  private capabilitySeq = 0
 
   constructor(deps: Option7EngineDeps) {
-    this.deps = deps; this.now = deps.now ?? (() => Date.now())
-    if (deps.negativeCache !== undefined && deps.negativeCache !== null && !(deps.negativeCache instanceof NegativeKnowledgeCache)) throw new TypeError('Option 7 deps.negativeCache must be a NegativeKnowledgeCache instance (fail-closed).')
+    this.deps = deps
+    this.now = deps.now ?? (() => Date.now())
+    if (
+      deps.negativeCache !== undefined &&
+      deps.negativeCache !== null &&
+      !(deps.negativeCache instanceof NegativeKnowledgeCache)
+    ) {
+      throw new TypeError('Option 7 deps.negativeCache must be a NegativeKnowledgeCache instance.')
+    }
     this.allowedOrigins = normalizeApprovedOrigins(deps)
-    this.credentialProvenance = deps.credentialProvenance ?? new CredentialProvenanceStore() // the RunGraph store (composeRun) on live runs
-    this.hasSourceTools = typeof deps.repoDir === 'string' && deps.repoDir.trim().length > 0
-    const source = this.hasSourceTools, oracle = deps.oracleHandlers
+    this.factLog = deps.factLog ?? createHostFactLog()
+    this.scriptRunExchanges = deps.scriptRunExchanges ?? new Map()
+    const source = typeof deps.repoDir === 'string' && deps.repoDir.trim().length > 0
+    const oracle = deps.oracleHandlers
     this.activeToolNames = investigatorToolNames({
-      source, repo_bash: source && Boolean(deps.repoBash), oracle_host: Boolean(oracle), code_graph: source && Boolean(oracle?.codeGraph) })
-    this.bus = new EvidenceBus({ runId: deps.runId }); this.grid = new ProxyGrid({ runId: deps.runId })
-    this.forks = new ContextForkManager({
-      runId: deps.runId, maxConcurrentBranches: deps.maxConcurrentBranches ?? Math.max(16, this.assetConcurrency() * 2), // >= 8-12 concurrent Flash workers
-      ...(deps.maxForkDepth !== undefined ? { maxForkDepth: deps.maxForkDepth } : {}), now: this.now,
+      source,
+      repo_bash: source && Boolean(deps.repoBash),
+      oracle_host: Boolean(oracle),
+      code_graph: source && Boolean(oracle?.codeGraph),
+      sandbox_repl: Boolean(deps.sandboxReplPool),
     })
+    this.bus = new EvidenceBus({ runId: deps.runId })
+    this.grid = new ProxyGrid({ runId: deps.runId })
     this.circuit = runProviderCircuit(deps.runId, { now: this.now }) // the run-shared circuit the live turn driver records into
-    this.compiler = new CausalChainAutoCompiler(deps.compileMaxDepth !== undefined ? { maxDepth: deps.compileMaxDepth } : {})
-    if (typeof deps.turnDriver !== 'function') throw new TypeError('runOption7V9Engine requires a turnDriver (no silent fallback).')
-    this.c12 = new Option7C12Runtime({ runId: deps.runId, onNote: note => this.notes.push(note), resolveExchangeOp: id => { const ex = this.exchanges.findLast(e => e.exchangeId === id); return ex ? `${ex.method} ${ex.path}` : undefined } })
+    if (typeof deps.turnDriver !== 'function') {
+      throw new TypeError('runOption7V9Engine requires a turnDriver (no silent fallback).')
+    }
   }
 
   async run(): Promise<Option7RunResult> {
     try {
-      this.startedAtMs = this.now()
       this.seedGrid()
       this.authXRayState = this.runAuthXRay()
       const browserSnapshot = await this.runBrowserDiscovery()
       this.browserEndpointCount = browserSnapshot?.endpoints.length ?? 0
       const browserRoutes: GridRoute[] = (browserSnapshot?.endpoints ?? []).map(ep => ({
-        routeKey: `${ep.origin.toLowerCase()} ${ep.method.toUpperCase()} ${ep.pathTemplate}`, origin: ep.origin.toLowerCase(),
-        method: ep.method.toUpperCase(), pathTemplate: ep.pathTemplate, authSchemes: [],
-        isMutation: ['POST', 'PUT', 'PATCH', 'DELETE'].includes(ep.method.toUpperCase()), isAuthInfra: false, authoritative: true,
+        routeKey: `${ep.origin.toLowerCase()} ${ep.method.toUpperCase()} ${ep.pathTemplate}`,
+        origin: ep.origin.toLowerCase(),
+        method: ep.method.toUpperCase(),
+        pathTemplate: ep.pathTemplate,
+        authSchemes: [],
+        isMutation: ['POST', 'PUT', 'PATCH', 'DELETE'].includes(ep.method.toUpperCase()),
+        isAuthInfra: false,
+        authoritative: true,
       }))
-      this.liveRoutes = [...this.deps.routes, ...browserRoutes]; this.confirmedEndpoints.setKnownRoutes(this.liveRoutes)
-      this.serviceOriginMap = correlateServiceOrigins({ allowedOrigins: this.allowedOrigins, liveRoutes: this.liveRoutes, authXRay: this.authXRayState.report })
-      // Lane A host-known readiness || Lane B World Builder (2-lane: Turn 1 proceeds, branches park on the WorldEscrow)
-      await this.c12.startup({
-        ...(this.deps.signal ? { signal: this.deps.signal } : {}), laneB: () => this.runWorldBuilder().then(() => this.worldResult),
-        readiness: { origins: this.allowedOrigins.length, principals: this.deps.principals.length, seedOps: this.liveRoutes.length },
+      this.liveRoutes = [...this.deps.routes, ...browserRoutes]
+      this.confirmedEndpoints.setKnownRoutes(this.liveRoutes)
+
+      // C17-E9: build read-only AppKnowledgeIndex (never pushes unverified static tickets onto a queue).
+      const knowledge = buildAppKnowledgeIndex({
+        routes: this.liveRoutes,
+        authXRay: this.authXRayState.report,
+        ...(this.deps.dataAccessObligations ? { obligations: this.deps.dataAccessObligations } : {}),
+        ...(this.deps.policyLeads ? { policyLeads: this.deps.policyLeads } : {}),
+        ...(this.deps.sdlOperations ? { sdlOperations: this.deps.sdlOperations } : {}),
+        ...(this.deps.runtimeServerActions ? { serverActions: this.deps.runtimeServerActions } : {}),
       })
-      const matrixLeads = await this.runMatrixSweep()
-      const triage = triageCrownJewelAssetsDetailed({
-        routes: this.deps.routes, authXRay: this.authXRayState.report, browserSnapshot,
-        ...(this.deps.codeAuditHypotheses?.length ? { codeAuditHypotheses: this.deps.codeAuditHypotheses } : {}),
-        principals: this.deps.principals, ...(this.deps.maxAssets !== undefined ? { maxAssets: this.deps.maxAssets } : {}),
-        ...(this.deps.edgeProtectedOrigins?.length ? { edgeProtectedOrigins: this.deps.edgeProtectedOrigins } : {}), ...(this.deps.runtimeServerActions?.length ? { runtimeServerActions: this.deps.runtimeServerActions } : {}),
-      }), assets = triage.assets
-      if (this.deps.leadMarketEnabled !== false) {
-        const sweep = await executeLeadMarketSweep({
-          routes: this.liveRoutes, principals: this.deps.principals, allowedOrigins: this.allowedOrigins, authXRay: this.authXRayState.report,
-          ...(this.deps.dataAccessObligations ? { obligations: this.deps.dataAccessObligations } : {}), ...(this.deps.codeAuditHypotheses ? { codeAuditHypotheses: this.deps.codeAuditHypotheses } : {}), ...(this.deps.workflowPlans?.length ? { workflowPlans: this.deps.workflowPlans } : {}), ...(matrixLeads.length > 0 ? { seedLeads: matrixLeads } : {}),
-          turnDriver: this.recordedLeadMarketDriver(this.deps.turnDriver),
-          ...(this.deps.budgetUsd !== undefined ? { budgetUsd: this.deps.budgetUsd } : {}),
-          ...(this.deps.spentUsd ? { spentUsd: this.deps.spentUsd } : {}), ...(this.deps.deadlineMs !== undefined ? { deadlineMs: this.deps.deadlineMs } : {}),
-          startedAtMs: finiteNum(this.deps.runStartedAtMs) ?? this.startedAtMs, now: this.now, ...(this.deps.requestBudget !== undefined ? { requestBudget: this.deps.requestBudget } : {}),
-          ...(this.deps.hasReasoningPool !== undefined ? { hasReasoningPool: this.deps.hasReasoningPool } : {}), ...(this.deps.signal ? { signal: this.deps.signal } : {}),
-          ...(this.deps.shouldStop ? { shouldStop: this.deps.shouldStop } : {}), ...(this.deps.oracleHandlers?.submitVerifyScript ? { submitVerifyScript: wrapConfirmedSubmitVerifyScript(this.deps.oracleHandlers.submitVerifyScript, this.confirmedEndpoints, () => `v10_script_${this.confirmed.length + 1}`) } : {}),
-          onNote: n => this.notes.push(n), ...(this.hasSourceTools ? {
-            executeSourceTool: (sessionId: string, action: InvestigatorAction) => this.executeHunterTool(sessionId, action),
-            sourceToolNames: this.activeToolNames.filter(t => SOURCE_CALL_TOOLS.has(t)) } : {}),
-          executeLiveTool: (sessionId: string, action: InvestigatorAction) => this.executeHunterTool(sessionId, action, true),
-          liveToolNames: this.hunterLiveToolNames(), // full-duplex hunters
-          resolveHandlerSlice: lead => this.handlerSliceFor(lead, this.leadAssetIds.get(lead.id)), ...(this.deps.frontierStore ? { frontierStore: this.deps.frontierStore } : {}), // C7 durable lead frontier (same run SQLite handle, `lead` lane)
-          // C11 Tier-2 hand-off: the run's compiler, whose confirmations land on the run ledgers through the SAME recorder a model `prove_hypothesis` call uses
-          proveHypothesis: this.deps.oracleHandlers?.proveHypothesis ?? null,
-          onProveHypothesisConfirmed: asset => (outcome, attacker) => recordHostAdjudicatedFinding(this, asset, outcome, `hypothesis_${outcome.oracleId}`, attacker),
-          runFocusedAsset: async (focusedAsset, lead) => {
-            const cBefore = this.confirmed.length, exBefore = this.exchanges.length; this.leadAssetIds.set(lead.id, focusedAsset.assetId); await this.runAssetOwner(focusedAsset)
-            const act = this.assetActivity.get(focusedAsset.assetId)
-            return { confirmedDelta: this.confirmed.length - cBefore, kernelRejectReasons: [...(act?.verifyRejects ?? [])], failedTrace: this.exchanges.slice(exBefore).map(ex => ({ exchangeId: ex.exchangeId, method: ex.method, origin: ex.origin, path: ex.path, status: ex.status, ...(ex.personaId ? { principalId: ex.personaId } : {}) })) }
-          },
-        })
-        this.leadMarketResult = sweep.market; this.spendResult = sweep.spend
-        this.huntersResult = { summaries: sweep.hunterSummaries, topology: sweep.topology, skepticDropped: sweep.skepticDropped, siblingLeadsEnqueued: sweep.siblingLeadsEnqueued, closedLoopPasses: sweep.closedLoopPasses, leadsStreamed: sweep.hunterLeadsStreamed, ...(sweep.firstHunterLeadMs !== undefined ? { firstLeadMs: sweep.firstHunterLeadMs } : {}) }
-        const tail = await this.drainAssetFrontier(triage, true) // C7: the omitted triage tail drains through the asset-owner loop under the Lead Market
-        return this.buildResult([...(sweep.assets.length > 0 ? sweep.assets : assets), ...tail], browserSnapshot)
+      this.deps.onEvent?.('swarm.knowledge_index.built', `AppKnowledgeIndex built (${knowledge.entries.length} entries)`, {
+        entries: knowledge.entries.length,
+        byKind: knowledge.stats.byKind,
+        origins: knowledge.stats.origins,
+      })
+
+      const blackboard = new SwarmBlackboard()
+      const matrixSweep: SwarmMatrixSweepFiber | null =
+        this.deps.matrixSweepEnabled === false
+          ? null
+          : async ({ blackboard: bb }) => {
+              const out = await runCoordinatorMatrixSweep(this, this.liveRoutes, this.authXRayState.report)
+              this.matrixSweepResult = out.result
+              for (const anomaly of out.result.anomalies ?? []) {
+                bb.ingestObservation({
+                  source: 'matrix_sweep',
+                  origin: anomaly.origin,
+                  method: anomaly.method,
+                  pathTemplate: anomaly.slot.request.pathTemplate,
+                  note: anomaly.lead.summary,
+                })
+              }
+              for (const finding of this.confirmed) {
+                bb.recordConfirmedFinding({
+                  findingId: finding.findingId,
+                  origin: finding.terminal.origin,
+                  method: finding.terminal.method,
+                  pathTemplate: finding.terminal.path,
+                  oracle: finding.draftId.replace(/^matrix_/, ''),
+                  summary: finding.summary,
+                  workerId: 'matrix_sweep',
+                })
+              }
+              return {
+                anomalies: out.result.anomaliesFound,
+                confirmed: out.confirm.confirmed.length,
+              }
+            }
+
+      let durableTurns = 0
+      const transcript: SwarmTranscriptSink = {
+        recordTurn: record => {
+          durableTurns += 1
+          this.counts.turnsExecuted = durableTurns
+          this.deps.onTurn?.({ ...record, turnsExecuted: durableTurns })
+        },
+        flush: async () => undefined,
+        turnsWritten: () => durableTurns,
       }
-      return this.buildResult(await this.drainAssetFrontier(triage, false), browserSnapshot)
+
+      const envContext = this.buildEnvironmentContext()
+      const swarmAsset: CrownJewelAsset = {
+        assetId: 'asset_swarm',
+        category: 'swarm',
+        title: 'C17 Autonomous Flash Swarm',
+        origins: [...this.allowedOrigins],
+        routes: [...this.liveRoutes],
+        principals: [...this.deps.principals],
+        invariants: [],
+        crossServiceSecretFlows: [],
+        ...(this.deps.codeAuditHypotheses ? { codeAuditHypotheses: this.deps.codeAuditHypotheses } : {}),
+        asymmetryCount: this.authXRayState.report?.asymmetries.length ?? 0,
+        score: 100,
+      }
+
+      const driver: SwarmWorkerTurnDriver = async req => {
+        const messages: ContextMessage[] = [{ role: 'system', content: req.system }, ...req.messages]
+        const actions = await this.deps.turnDriver({
+          asset: swarmAsset,
+          branchId: req.workerId,
+          turn: req.turn,
+          messages,
+          toolNames: this.activeToolNames,
+          role: 'tactical',
+          ...(req.signal ? { signal: req.signal } : {}),
+        })
+        const out = assistantOutputOf(actions)
+        return {
+          actions: actions.map(a => ({ ...a })),
+          ...(out?.text ? { text: out.text } : {}),
+          ...(out?.thinking ? { thinking: out.thinking } : {}),
+        }
+      }
+
+      const executeTool = async (
+        workerId: string,
+        action: { readonly tool: string; readonly callId?: string; readonly [arg: string]: unknown },
+      ): Promise<SwarmToolOutcome> => {
+        const malformed = malformedToolArgsSummary(action)
+        if (malformed !== undefined) return { result: malformed }
+        bumpToolCount(this.toolCounts, action.tool)
+        const result = await executeInvestigatorAction(
+          this,
+          workerId,
+          swarmAsset,
+          action as InvestigatorAction,
+        )
+        const parsed = parseToolSummary(result)
+        if (action.tool === 'verify_finding' && parsed?.verified === true && typeof parsed.findingId === 'string') {
+          return {
+            result,
+            confirmedFinding: {
+              findingId: parsed.findingId,
+              origin: String(parsed.origin ?? this.allowedOrigins[0] ?? ''),
+              method: String(parsed.method ?? 'GET'),
+              pathTemplate: String(parsed.path ?? '/'),
+              oracle: String(parsed.oracleId ?? 'tenancy_canary'),
+              summary: String(parsed.reason ?? 'kernel confirmed'),
+            },
+          }
+        }
+        if (action.tool === 'http_send' && parsed?.wireSent === true && typeof action.origin === 'string') {
+          const path = typeof action.path === 'string' ? action.path : '/'
+          return {
+            result,
+            observations: [
+              {
+                source: 'request_broker',
+                origin: action.origin.toLowerCase(),
+                method: typeof action.method === 'string' ? action.method.toUpperCase() : 'GET',
+                pathTemplate: path.split('?')[0] ?? '/',
+                ...(typeof parsed.status === 'number' ? { status: parsed.status } : {}),
+              },
+            ],
+          }
+        }
+        return { result }
+      }
+
+      const maxTotalTurns =
+        this.deps.maxTotalTurns ??
+        resolveV9GlobalTurnBudget({
+          ...(this.deps.budgetUsd !== undefined ? { budgetUsd: this.deps.budgetUsd } : {}),
+        }).maxTurns
+      const poolMax = Math.min(
+        RUN_WORKER_CONCURRENCY_HARD_CEILINGS.maxWorkerConcurrency,
+        Math.max(1, this.deps.assetConcurrency ?? 8),
+      )
+      const poolMin = Math.min(poolMax, Math.max(1, Math.min(8, poolMax)))
+
+      const swarm = await runSwarm({
+        runId: this.deps.runId,
+        origins: this.allowedOrigins,
+        routes: this.liveRoutes,
+        knowledge,
+        driver,
+        executeTool,
+        transcript,
+        blackboard,
+        matrixSweep,
+        breaker: this.deps.hostBreaker ?? null,
+        isRunStop: err => isRunStopError(this, err),
+        hunterPoolMin: poolMin,
+        hunterPoolMax: poolMax,
+        maxTotalTurns,
+        maxTurnsPerWorker: this.deps.maxTurnsPerBranch ?? resolveBranchEconomyBudgets().maxTurns,
+        environmentContext: envContext,
+        ...(this.deps.signal ? { signal: this.deps.signal } : {}),
+        onEvent: (kind, detail) =>
+          this.deps.onEvent?.(kind, `Swarm event ${kind}`, { ...detail }),
+      })
+
+      const assets: CrownJewelAsset[] =
+        this.allowedOrigins.length > 0
+          ? this.allowedOrigins.map((origin, idx) => ({
+              ...swarmAsset,
+              assetId: `asset_origin_${idx + 1}`,
+              title: `Origin ${origin}`,
+              origins: [origin],
+              routes: this.liveRoutes.filter(r => r.origin.toLowerCase() === origin),
+            }))
+          : [swarmAsset]
+
+      return {
+        runId: this.deps.runId,
+        assets,
+        forksCreated: swarm.siblingSweepsSpawned,
+        prefixCachePreservedCount: this.counts.prefixCachePreservedCount,
+        negativeCacheHits: this.counts.negativeCacheHits,
+        capabilityUnlocks: this.counts.capabilityUnlocks,
+        raceBurstsExecuted: this.counts.raceBurstsExecuted,
+        autoCompiledDrafts: this.counts.autoCompiledDrafts,
+        confirmedFindings: [...this.confirmed],
+        policyDenials: this.counts.policyDenials,
+        toolCounts: { ...this.toolCounts },
+        authXRaySummary: this.buildAuthXRaySummary(),
+        browserEndpointsDiscovered: this.browserEndpointCount,
+        circuitBreakerSnapshot: this.circuit.getSnapshot(),
+        busStats: this.bus.getStats(),
+        turnsExecuted: swarm.turnsUsed,
+        notes: [...this.notes],
+        ...(this.matrixSweepResult ? { matrixSweep: this.matrixSweepResult } : {}),
+        swarm,
+      }
     } finally {
-      await this.c12.dispose(); this.ledger.dispose(); this.forks.dispose(); this.bus.dispose(); this.grid.dispose(); this.deps.oracleHandlers?.codeGraph?.dispose()
-      this.vault.clear(); this.mintedValues.clear(); this.pendingBranchHints.clear(); this.assetActivity.clear(); this.leadAssetIds.clear(); this.assetPrefixes.clear(); this.branchDigestVersion.clear(); this.confirmedEndpoints.clear(); this.matrixRemainingLeads = []; this.succeededGets.clear(); this.verifiedExchangeIds.clear()
-      this.exchanges.length = 0; this.capabilityNodes.length = 0
+      this.deps.oracleHandlers?.codeGraph?.dispose()
     }
   }
 
-  /** C7 asset frontier (durable `frontierStore` when wired; emits `v9.option7.asset_frontier`): the triage wave best-first + the omitted tail, or only the tail when the Lead Market owns the wave. */
-  private async drainAssetFrontier(triage: AssetTriageResult, leadMarketOwnsWave: boolean): Promise<readonly CrownJewelAsset[]> {
-    let assetsSucceeded = 0; const assetErrors: unknown[] = []
-    const phase = await runAssetFrontierPhase({
-      triage, leadMarketOwnsWave, ...(this.deps.frontierStore ? { store: this.deps.frontierStore } : {}),
-      ...(this.deps.onEvent ? { onEvent: this.deps.onEvent } : {}),
-      concurrency: this.assetConcurrency(), stopReason: () => this.checkStopReason(), runAsset: async ({ asset }) => {
-      try {
-        await this.runAssetOwner(asset); await this.runOriginCoverage(asset); assetsSucceeded += 1
-        this.emitFact({ kind: 'note', origin: this.preferredOriginForAsset(asset), summary: `Asset '${asset.assetId}' (${asset.category}) sweep completed (${this.confirmed.length} confirmed finding(s) run-wide).`, data: { assetId: asset.assetId, category: asset.category, turnsExecuted: this.counts.turnsExecuted } })
-      } catch (err) {
-        if (isRunStopError(this, err)) return { confirmed: false, halt: true }
-        this.notes.push(`asset '${asset.assetId}' isolated error: ${(err instanceof Error ? err.message : String(err)).slice(0, 220)}`); assetErrors.push(err)
+  private buildEnvironmentContext(): string {
+    const lines: string[] = []
+    if (this.allowedOrigins.length > 0) {
+      lines.push(`Allowed Live Origins: ${this.allowedOrigins.join(', ')}`)
+    }
+    const serviceMap = correlateServiceOrigins({
+      allowedOrigins: this.allowedOrigins,
+      liveRoutes: this.liveRoutes,
+      authXRay: this.authXRayState.report,
+    })
+    for (const [svc, origins] of Object.entries(serviceMap).slice(0, 8)) {
+      lines.push(`Service ${svc} -> ${origins.join(', ')}`)
+    }
+    if (this.deps.principals.length > 0) {
+      const allowed = new Set(this.allowedPrincipalIds())
+      lines.push('Available principals:')
+      for (const p of this.deps.principals) {
+        const tag = allowed.has(p.id) ? '[PROBE]' : '[SETUP_CONTROL_ONLY — pass arm:"setup" or arm:"control"]'
+        lines.push(`- ${p.id}: role=${p.role} tenant=${p.tenantId} tier=${p.privilegeTier} ${tag}`)
       }
-      return { confirmed: this.confirmed.some(f => f.assetId === asset.assetId) }
-    } })
-    this.assetFrontierResult = phase.snapshot; if (assetsSucceeded === 0 && this.counts.turnsExecuted === 0 && assetErrors.length > 0 && this.checkStopReason() === null) throw assetErrors[0]
-    return phase.assets
+    }
+    const world = renderPersonaWorldState({
+      personaLedger: this.deps.personaLedger,
+      wireCatalog: this.deps.wireCatalog,
+      allowedOrigins: this.allowedOrigins,
+    })
+    if (world) lines.push(world)
+    return lines.join('\n')
   }
 
   private seedGrid(): void {
-    for (const principal of this.deps.principals) this.grid.registerPrincipal(principal); const coveredOrigins = new Set<string>()
-    for (const route of this.deps.routes) {
-      const origin = route.origin.trim().toLowerCase(); coveredOrigins.add(origin)
-      const candidate: GridRoute = { routeKey: route.routeKey, origin, method: route.method, pathTemplate: route.pathTemplate, authSchemes: route.authSchemes, isMutation: route.isMutation, isAuthInfra: route.isAuthInfra || isAuthInfraRoute(route), authoritative: route.authoritative }
-      this.grid.upsertRoute(candidate)
+    for (const p of this.deps.principals) this.grid.registerPrincipal(p)
+    for (const r of this.deps.routes) {
+      const route: GridRoute = { ...r, isAuthInfra: r.isAuthInfra || isAuthInfraRoute(r) }
+      this.grid.upsertRoute(route)
     }
-    for (const origin of this.allowedOrigins) if (!coveredOrigins.has(origin)) this.grid.upsertRoute({ routeKey: `${origin} GET /`, origin, method: 'GET', pathTemplate: '/', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true })
   }
 
   private runAuthXRay(): AuthXRayState {
-    if (!this.hasSourceTools) return { report: null, brief: '', error: undefined }
+    if (this.deps.precomputedAuthXRay) {
+      return {
+        report: this.deps.precomputedAuthXRay,
+        brief: renderAuthXRayBrief(this.deps.precomputedAuthXRay),
+      }
+    }
+    const repoDir = typeof this.deps.repoDir === 'string' ? this.deps.repoDir.trim() : ''
+    if (!repoDir) return { report: null, brief: '' }
     try {
-      const knownLivePaths = this.deps.routes.map(r => r.pathTemplate)
-      const report = this.deps.precomputedAuthXRay ?? analyzeRepoAuthXRay(this.deps.repoDir!, knownLivePaths.length > 0 ? { knownLivePaths } : {})
-      const brief = renderAuthXRayBrief(report)
-      for (const f of report.asymmetries.slice(0, 24)) this.bus.publish({ kind: 'auth_asymmetry', assetId: `asset_service_${f.service.toLowerCase()}`, service: f.service, method: f.method, path: f.path, asymmetryKind: f.kind, missingGuards: [f.expectedGuard], severity: f.severity })
-      if (report.summary.totalRoutes > 0) this.emitFact({ kind: 'auth', origin: this.allowedOrigins[0] ?? 'http://127.0.0.1', summary: `Auth X-Ray scanned ${report.summary.filesScanned} file(s): ${report.summary.totalRoutes} route(s), ${report.summary.asymmetryCount} asymmetry(ies), ${report.summary.crossServiceEdgeCount} cross-service edge(s).`, data: { filesScanned: report.summary.filesScanned, totalRoutes: report.summary.totalRoutes, asymmetryCount: report.summary.asymmetryCount, crossServiceEdgeCount: report.summary.crossServiceEdgeCount } })
-      return { report, brief, error: undefined }
+      const report = analyzeRepoAuthXRay(repoDir, {
+        knownLivePaths: this.deps.routes.map(r => r.pathTemplate),
+      })
+      return { report, brief: renderAuthXRayBrief(report) }
     } catch (err) {
-      const error = err instanceof Error ? err.message : String(err); this.notes.push(`auth-xray failed: ${error}`); return { report: null, brief: '', error }
+      return { report: null, brief: '', error: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
+  private buildAuthXRaySummary(): Option7RunResult['authXRaySummary'] {
+    const r = this.authXRayState.report
+    if (!r) return null
+    return {
+      filesScanned: r.summary.filesScanned,
+      totalRoutes: r.summary.totalRoutes,
+      asymmetryCount: r.summary.asymmetryCount,
+      highSeverityAsymmetryCount: r.summary.highSeverityAsymmetryCount,
+      crossServiceEdgeCount: r.summary.crossServiceEdgeCount,
+      guardConsistencyRatio: r.summary.guardConsistencyRatio,
+      briefChars: this.authXRayState.brief.length,
+      ...(this.authXRayState.error ? { error: this.authXRayState.error } : {}),
     }
   }
 
   private async runBrowserDiscovery(): Promise<BrowserCaptureSnapshot | null> {
-    if (this.deps.browser === null || this.deps.browser === undefined) return null
-    let session: Awaited<ReturnType<typeof createProxyWiredBrowserSession>> | null = null
+    if (!this.deps.browser || this.deps.signal?.aborted) return null
     try {
-      const b = this.deps.browser
-      session = await createProxyWiredBrowserSession(buildBrowserDiscoverySessionOptions({ ...b, runId: this.deps.runId, wireCatalog: this.deps.wireCatalog,
-        fallbackVictimOwnerId: resolveMatrixSweepActors(this.deps.principals).victimOwner?.id ?? null }))
-      for (const entryUrl of b.entryUrls) await session.navigate(entryUrl)
-      const snapshot = session.snapshot()
-      if (snapshot.wireExemplars.length > 0) this.deps.personaLedger?.hydrateFromWireExemplars(snapshot.wireExemplars, b.secrets)
-      for (const ep of snapshot.endpoints.slice(0, 64)) this.bus.publish({ kind: 'browser_endpoint', assetId: 'asset_origin_browser', origin: ep.origin, method: ep.method, pathTemplate: ep.pathTemplate, source: 'browser_network' })
-      return snapshot
-    } catch (err) { this.notes.push(`browser discovery failed: ${err instanceof Error ? err.message : String(err)}`); return null }
-    finally { await session?.close().catch(err => this.notes.push(`browser close failed: ${err instanceof Error ? err.message : String(err)}`)) }
-  }
-
-  private async runAssetOwner(asset: CrownJewelAsset): Promise<void> {
-    const policy = this.principalPolicy()
-    const allowedPrincipalIds = 'allowedPrincipalIds' in policy ? policy.allowedPrincipalIds : policy
-    const preInlinedCodeSlices = this.hasSourceTools && this.authXRayState.report
-      ? extractAuthXRayCodeSlices(this.deps.repoDir!, asset, this.authXRayState.report) : undefined
-    const systemPrompt = renderAssetOwnerSystemPrompt({
-      asset, principals: this.deps.principals, allowedPrincipalIds, allowedOrigins: this.allowedOrigins,
-      serviceOriginMap: this.serviceOriginMap, hasSourceTools: this.hasSourceTools, hasRepoBash: this.activeToolNames.includes('repo_bash'),
-      authXRayBrief: this.authXRayState.brief,
-      ...(asset.codeAuditHypotheses?.length ? { codeAuditHypotheses: asset.codeAuditHypotheses } : {}),
-      ...(this.deps.runtimeServerActions?.length ? { runtimeServerActions: this.deps.runtimeServerActions } : {}),
-      preInlinedCodeSlices, browserEndpointsCount: this.browserEndpointCount,
-    })
-    const kickoffLines = [`Begin the defensive verification sweep for asset '${asset.assetId}'. Falsify or refute each listed invariant with differential probes, then settle.`]
-    if (this.hasSourceTools) kickoffLines.push(`Source tools (${this.activeToolNames.filter(t => SOURCE_CALL_TOOLS.has(t)).join('/')}) have no per-asset quota: interleave them freely with live http_send / race_burst / browser_verify probes. Only an identical call repeated ${IDENTICAL_SOURCE_CALL_REPEAT_LIMIT}x with no new evidence is refused.`)
-    if (this.activeToolNames.includes('code_graph')) kickoffLines.push('code_graph answers definitions / callers / route_handler / middleware_chain / stats in one bounded call — use it before multi-turn grep_source or repo_bash scans.')
-    const directory = this.renderRouteDirectory(asset); if (directory.length > 0) kickoffLines.push(directory)
-    const statusDigest = this.renderConfirmedDigest(asset); if (statusDigest.length > 0) kickoffLines.push(statusDigest)
-    const initialWorldState = this.initialWorldState(), prefix: ContextMessage[] = [{ role: 'system', content: initialWorldState && !systemPrompt.includes(WORLD_STATE_HEADER) ? `${systemPrompt}\n${initialWorldState}` : systemPrompt }, { role: 'user', content: kickoffLines.join('\n') }] // world state baked ONCE into the cached prefix (never rewritten per turn)
-    this.assetPrefixes.set(asset.assetId, prefix)
-    const root = this.forks.createRootBranch(asset.assetId, prefix); this.branchDigestVersion.set(root.branchId, this.confirmedEndpoints.version)
-    try { await this.runBranchLoop(root.branchId, asset, this.maxTurns(asset)) } finally {
-      this.pendingBranchHints.delete(root.branchId); this.c12.releaseBranch(root.branchId); this.branchDigestVersion.delete(root.branchId)
-      const cur = this.forks.getBranch(root.branchId)
-      if (cur && cur.status === 'active') this.forks.pruneBranch(root.branchId, 'asset owner loop ended')
-    }
-  }
-
-  /** Origin-coverage frontier exhaustion (classic investigator path): an asset owner runs ONE root branch, so a multi-origin asset (e.g. sibling vhosts) can settle after probing one origin. Once engaged (>= 1 recorded exchange), the first approved HTTP origin of the asset none of its branches touched gets a focused continuation over the same cached prefix, repeated while that frontier remains. A continuation probing no new origin exhausts its target, so the frontier strictly shrinks (bounded by the asset's own origins, no turn/round micro-cap); operator budgets, `shouldStop` and the identical-action stall guard still govern every branch. */
-  private async runOriginCoverage(asset: CrownJewelAsset): Promise<void> {
-    const prefix = this.assetPrefixes.get(asset.assetId), act = this.assetActivity.get(asset.assetId)
-    const origins = [...new Set(asset.origins.map(canonicalOrigin).filter((o): o is string => o !== null && this.allowedOrigins.includes(o)))]
-    if (!prefix || !act || act.origins.size === 0 || origins.length < 2) return
-    const exhausted = new Set<string>(), next = (): string | undefined => origins.find(o => !act.origins.has(o) && !exhausted.has(o))
-    for (let origin = next(); origin !== undefined; origin = next()) {
-      if (this.checkStopReason() !== null || this.totalTurnBudgetReached()) return
-      const probedBefore = act.origins.size
-      this.notes.push(`origin coverage: '${asset.assetId}' continuation on unprobed origin ${origin} (${act.origins.size}/${origins.length} probed)`)
-      const branch = this.forks.createRootBranch(asset.assetId, prefix)
-      this.branchDigestVersion.set(branch.branchId, this.confirmedEndpoints.version)
-      const directory = this.renderRouteDirectory(asset)
-      this.forks.appendDelta(branch.branchId, { role: 'user', content: [
-        `Origin-coverage continuation for asset '${asset.assetId}': approved origin ${origin} belongs to this asset but no branch has probed it yet (already probed: ${[...act.origins].join(', ')}).`,
-        `Run the same differential verification against ${origin} (controls first, then the cross-principal variant) and call verify_chain on the terminal exchange, or call complete if the invariant holds there.`,
-        ...(directory.length > 0 ? [directory] : []),
-      ].join('\n') })
-      try { await this.runBranchLoop(branch.branchId, asset, this.maxTurns(asset)) } finally {
-        this.pendingBranchHints.delete(branch.branchId); this.c12.releaseBranch(branch.branchId); this.branchDigestVersion.delete(branch.branchId)
-        if (this.forks.getBranch(branch.branchId)?.status === 'active') this.forks.pruneBranch(branch.branchId, 'origin-coverage continuation ended')
-      }
-      if (act.origins.size === probedBefore) exhausted.add(origin)
-    }
-  }
-
-  private activityFor(assetId: string): AssetActivity {
-    let act = this.assetActivity.get(assetId)
-    if (!act) this.assetActivity.set(assetId, act = { sourceBudget: createSourceCallBudgetState(), mutations: 0, verifyCalls: 0, nudged: false, verifyRejects: [], missingFacts: [], origins: new Set() })
-    return act
-  }
-
-  /** Source tools carry no per-asset quota: the identical-call stall guard runs before dispatch (`runBranchLoop` / hunters). */
-  consumeSourceReadBudget(assetId: string): { allowed: boolean; used: number; limit: number } { return { allowed: true, used: this.activityFor(assetId).sourceBudget.totalCalls, limit: Number.MAX_SAFE_INTEGER } }
-
-  /**
-   * C3-P1 S5 full-duplex hunter live tools this run can execute
-   * (verify_claim / run_experiment / prove_hypothesis only with their host handlers).
-   */
-  private hunterLiveToolNames(): string[] {
-    const h = this.deps.oracleHandlers
-    const handlers = {
-      verifyClaim: !!h?.submitVerifyScript?.verifyClaim, runExperiment: !!h?.runExperimentPlan,
-      proveHypothesis: Boolean(h?.proveHypothesis),
-    }
-    return offeredHunterLiveTools(this.activeToolNames, handlers)
-  }
-  /** Dispatch one hunter call host-side: repo-jailed source tools under the identical-call stall guard, or (`live`) wire / verdict tools with the same executors, tool-mix + verdict accounting as an investigator branch. */
-  private async executeHunterTool(sessionId: string, action: InvestigatorAction, live = false): Promise<string> {
-    if (!(live ? this.hunterLiveToolNames().includes(action.tool) : SOURCE_CALL_TOOLS.has(action.tool) && this.activeToolNames.includes(action.tool))) return JSON.stringify({ ok: false, errorCode: 'TOOL_NOT_OFFERED', tool: action.tool })
-    const malformed = malformedToolArgsSummary(action); if (malformed !== undefined) return malformed
-    const asset = this.hunterAssets.get(sessionId) ?? this.hunterAssets.set(sessionId, buildHunterAsset(sessionId, `Hunter ${sessionId}`, { allowedOrigins: this.allowedOrigins, routes: [], principals: this.deps.principals })).get(sessionId)!
-    const act = this.activityFor(asset.assetId), { tool: _t, callId: _c, ...args } = action as unknown as Record<string, unknown>, signature = sourceCallSignature(action.tool, args)
-    if (!live && !consumeSourceCallSlot(act.sourceBudget, action.tool, signature).allowed) return renderSourceCapNudge(action.tool, act.sourceBudget, signature)
-    bumpToolCount(this.toolCounts, action.tool); if (live && VERDICT_TOOLS.has(action.tool)) act.verifyCalls += 1
-    const summary: string = isOracleToolAction(action) ? await executeOracleToolAction({ allowedOrigins: this.allowedOrigins, oracleHandlers: this.deps.oracleHandlers, confirmed: this.confirmed, confirmedEndpoints: this.confirmedEndpoints, notes: this.notes }, asset, action) : await executeInvestigatorAction(this.dispatchCtx(action, codeMemoLensOf(sessionId)), `hunter_${sessionId}`, asset, action)
-    if (!live) return summary; const gated = this.c12.economy(`hunter_${sessionId}`).observe({ tool: action.tool, args, summary }).summary // C12 VerdictGate: hunter verdicts strike like branch verdicts
-    this.recordSignal(act, action, gated); return gated
-  }
-  memoSourceTool(tool: string, args: Readonly<Record<string, unknown>>, read: () => string): string { return this.c12.sourceToolResult(tool, args, read, codeMemoLensOf(undefined)) } /* C12 CodeMemo: identical read_source / grep_source across branches + hunters reuse one jailed read */
-  mintWatermark(): number { return this.toolCounts.mint_canary } // direct-oracle verify-cap evidence watermark (C3-P1 S4)
-
-  /** Attribute structured (JSON) tool outcomes to the asset: EVERY `verified: false` verdict (compiled-draft AND direct-oracle `compiled: false`) is a kernel reject eligible for repair / Tier-2 escalation; live wire sends reset the source-call stall window. */
-  private recordSignal(act: AssetActivity, action: InvestigatorAction, summary: string): void {
-    const verdictTool = VERDICT_TOOLS.has(action.tool)
-    if (!verdictTool && action.tool !== 'http_send' && action.tool !== 'race_burst') return
-    const out = parseToolSummary(summary); if (!out) return
-    if (verdictTool) {
-      if (out.alreadyConfirmed === true) { act.verifyCalls = Math.max(0, act.verifyCalls - 1); return }
-      if (out.verified === false && !isVerdictRedirect(out)) { // a typed `use_prove_hypothesis` redirect is routing, not a kernel reject
-        const oracle = typeof out.directOracle === 'string' ? `${out.directOracle}: ` : out.compiled === true ? 'compiled: ' : ''
-        pushBounded(act.verifyRejects, `${oracle}${String(out.reason ?? out.reasonCode ?? out.errorCode ?? 'rejected')}`.slice(0, 160), MAX_RECORDED_REJECTS)
-        for (const f of Array.isArray(out.missingFacts) ? out.missingFacts : []) if (typeof f === 'string' && !act.missingFacts.includes(f)) pushBounded(act.missingFacts, f.slice(0, 64), MAX_RECORDED_REJECTS)
-      }
-      return
-    }
-    if (out.wireSent === true) recordSourceBudgetWireProgress(act.sourceBudget)
-    const ids = [out.exchangeId, ...(Array.isArray(out.exchangeIds) ? out.exchangeIds : [])].filter((id): id is string => typeof id === 'string')
-    for (const id of ids) { const origin = canonicalOrigin(this.exchanges.findLast(ex => ex.exchangeId === id)?.origin); if (origin) act.origins.add(origin) }
-  }
-
-  async runBranchLoop(branchId: string, asset: CrownJewelAsset, maxTurns: number): Promise<void> {
-    const act = this.activityFor(asset.assetId), confirmedBefore = this.confirmed.length, branchStartIndex = this.exchanges.length
-    const secondPersonaNudge = createBranchSecondPersonaTracker({ principals: this.deps.principals, allowedPrincipalIds: this.allowedPrincipalIds() })
-    let settled = false, stallTurns = 0
-    const seenActions = new Set<string>(), turnCap = Math.min(maxTurns, this.maxTurns(asset)) // finite even if a caller passes Infinity
-    const econ = await this.c12.openBranch(branchId, this.deps.signal) // C12: 2-lane escrow park + VerdictGate strikes keyed per evidence epoch (new exchange / mint = repair)
-    for (let turn = 1; turn <= turnCap; turn += 1) {
-      if (this.checkStopReason() !== null) return
-      if (this.totalTurnBudgetReached()) { this.notes.push(`explicit maxTotalTurns budget ${this.deps.maxTotalTurns} reached`); break }
-      const unread = this.bus.drainForAsset(asset.assetId)
-      if (unread.length > 0) { const digest = renderEvidenceBusDigest(unread); if (digest.length > 0) this.forks.appendDelta(branchId, { role: 'user', content: digest }) }
-      const branch = this.forks.getBranch(branchId)
-      if (!branch || branch.status !== 'active') return
-      const messages = this.withLiveWorldState(this.forks.materializeMessages(branchId), 'trailing', branchId, asset)
-      const turnReq = { asset, branchId, turn, messages, toolNames: this.activeToolNames }
-      const actions = await this.durableTurn({ assetId: asset.assetId, branchId, turn }, () => this.deps.turnDriver(turnReq))
-      this.counts.turnsExecuted += 1
-      const assistant = assistantOutputOf(actions), entries: Option7TurnEntry[] = [], base = { assetId: asset.assetId, branchId, turn, turnsExecuted: this.counts.turnsExecuted + this.failedTurns, entries }
-      if (actions.length === 0) { this.emitTurn(base, assistant ?? EMPTY_TURN_NOTE); break }
-      let progress = false
-      // C17-E2: ONE grouped assistant turn (prose + every call up to a settling `complete`), appended after its results exist
-      const turnOf = assistantTurnOf(actions, () => `call_${++this.callSeq}`), results: ContextMessage[] = []
-      // B3: a stop / budget / abort unwinding mid-turn still flushes this durable turn (unexecuted calls recorded)
-      let unwound: { readonly err: unknown } | null = null
-      try { // body kept at loop indentation (minimal legacy diff)
-      for (const [i, action] of actions.slice(0, turnOf.calls.length).entries()) {
-        const callId = turnOf.calls[i]!.id
-        bumpToolCount(this.toolCounts, action.tool)
-        if ((action.tool === 'http_send' && MUTATION_VERBS.has(String(action.method ?? '').trim().toUpperCase())) || (action.tool === 'race_burst' && MUTATION_VERBS.has(String(action.method ?? 'POST').trim().toUpperCase()))) act.mutations += 1
-        if (VERDICT_TOOLS.has(action.tool)) act.verifyCalls += 1
-        const { tool: _t, callId: _c, ...cleanArgs } = action as Record<string, unknown>
-        const signature = sourceCallSignature(action.tool, cleanArgs)
-        if (!seenActions.has(signature)) { seenActions.add(signature); progress = true }
-        const sourceCapped = this.hasSourceTools && SOURCE_CALL_TOOLS.has(action.tool) && !consumeSourceCallSlot(act.sourceBudget, action.tool, signature).allowed
-        const rawSummary = sourceCapped
-          ? renderSourceCapNudge(action.tool, act.sourceBudget, signature)
-          : malformedToolArgsSummary(action) ?? (isOracleToolAction(action)
-            ? await executeOracleToolAction({ allowedOrigins: this.allowedOrigins, oracleHandlers: this.deps.oracleHandlers, confirmed: this.confirmed, confirmedEndpoints: this.confirmedEndpoints, notes: this.notes, onWireProgress: () => { recordSourceBudgetWireProgress(act.sourceBudget) } }, asset, action)
-            : await executeInvestigatorAction(this.dispatchCtx(action), branchId, asset, action))
-        const { summary } = econ.observe({ tool: action.tool, args: cleanArgs, summary: rawSummary }) // C12 VerdictGate (never halts)
-        this.recordSignal(act, action, summary); secondPersonaNudge.observe(action, summary, turn)
-        // verdicts and live evidence are progress even when repeated (a cooled verdict carries a pivot hint, never a halt)
-        if (!progress && (VERDICT_TOOLS.has(action.tool) || parseToolSummary(summary)?.wireSent === true)) progress = true
-        results.push({ role: 'tool', name: callId, content: summary })
-        entries.push(toTurnEntry(callId, action.tool, cleanArgs, summary))
-        if (action.tool === 'complete') settled = true
-      }
-      for (const msg of [encodeAssistantTurn(turnOf), ...results]) this.forks.appendDelta(branchId, msg)
-      if (entries.every(e => isPolicyOnlySummary(e.result)) && this.policyOnlyTurns < V9_MAX_POLICY_ONLY_TURN_CREDIT) this.policyOnlyTurns += 1
-      } catch (err) { unwound = { err }; throw err } finally {
-        for (let k = entries.length; unwound && k < turnOf.calls.length; k += 1) {
-          entries.push(unwoundCallEntry(turnOf.calls[k]!.id, actions[k]!, unwound.err))
+      const session = await createProxyWiredBrowserSession(
+        buildBrowserDiscoverySessionOptions({
+          runId: this.deps.runId,
+          allowedOrigins: this.deps.browser.allowedOrigins,
+          ...(this.deps.browser.extraHTTPHeaders
+            ? { extraHTTPHeaders: this.deps.browser.extraHTTPHeaders }
+            : {}),
+          ...(this.deps.browser.cookies ? { cookies: this.deps.browser.cookies } : {}),
+          ...(this.deps.browser.initScript ? { initScript: this.deps.browser.initScript } : {}),
+          ...(this.deps.browser.personaLabel ? { personaLabel: this.deps.browser.personaLabel } : {}),
+          ...(this.deps.browser.secrets ? { secrets: this.deps.browser.secrets } : {}),
+          ...(this.deps.wireCatalog ? { wireCatalog: this.deps.wireCatalog } : {}),
+        }),
+      )
+      try {
+        for (const url of this.deps.browser.entryUrls) {
+          if (this.deps.signal?.aborted) break
+          await session.navigate(url)
         }
-        this.emitTurn(base, assistant)
+        return session.snapshot()
+      } finally {
+        await session.close()
       }
-      const queuedHints = this.pendingBranchHints.get(branchId)
-      if (queuedHints && queuedHints.length > 0) {
-        this.pendingBranchHints.delete(branchId)
-        for (const hint of queuedHints) this.forks.appendDelta(branchId, { role: 'user', content: hint })
-      }
-      if (!settled && turn >= 10 && act.mutations === 0 && act.verifyCalls === 0 && !act.nudged) {
-        act.nudged = true
-        this.forks.appendDelta(branchId, { role: 'user', content: ['Action nudge: turn 10 reached with 0 state-changing requests and 0 verify_chain/verify_corroborated calls. Execute your concrete multi-step live chain (POST/PATCH/PUT/DELETE via http_send or race_burst) and call verify_chain({"terminalExchangeId":"..."}), or call complete.', renderVerifyCorroboratedReminder(asset.codeAuditHypotheses)].filter(Boolean).join(' ') })
-      }
-      const crossAcctNudge = !settled && this.confirmed.length === confirmedBefore ? secondPersonaNudge.consumeNudge(turn) : undefined
-      if (crossAcctNudge) this.forks.appendDelta(branchId, { role: 'user', content: crossAcctNudge })
-      if (settled) break
-      // Identical-action stall guard: consecutive turns that only repeat already-answered calls make zero progress.
-      stallTurns = progress ? 0 : stallTurns + 1
-      if (stallTurns >= OPTION7_BRANCH_STALL_TURNS) { this.notes.push(`branch ${branchId} ended: ${stallTurns} consecutive identical-action turn(s) (stall guard)`); break }
-      const current = this.forks.getBranch(branchId)
-      if (current) foldBranchDelta(current, act.sourceBudget, this.notes) // delta-only fold + C17-E3 stall-guard sync
+    } catch (err) {
+      this.notes.push(
+        `browser discovery degraded: ${err instanceof Error ? err.message : String(err)}`.slice(0, 200),
+      )
+      return null
     }
-    // Bounded end-of-branch deterministic auto-verify safety net (max 2 automatic verify_chain calls per branch).
-    if (this.checkStopReason() === null && this.confirmed.length === confirmedBefore && asset.invariants.length > 0) {
-      const candidates = selectAutoVerifyCandidates({
-        allExchanges: this.exchanges, branchStartIndex, alreadyVerifiedIds: this.verifiedExchangeIds,
-        normalizePathTemplate, maxCandidates: 2,
-      })
-      for (const cand of candidates) {
-        if (this.checkStopReason() !== null || this.confirmed.length > confirmedBefore) break
-        this.verifiedExchangeIds.add(cand.exchangeId)
-        this.toolCounts.verify_chain += 1
-        act.verifyCalls += 1
-        try {
-          const autoAction: InvestigatorAction = { tool: 'verify_chain', terminalExchangeId: cand.exchangeId, ...(cand.invariant ? { invariant: cand.invariant } : {}) }
-          this.recordSignal(act, autoAction, await executeInvestigatorAction(this, branchId, asset, autoAction))
-          this.notes.push(`auto-verify safety net checked ${cand.exchangeId} (${cand.reason})`)
-        } catch (err) {
-          if (isRunStopError(this, err)) throw err
-          this.notes.push(`auto-verify safety net error on ${cand.exchangeId}: ${(err instanceof Error ? err.message : String(err)).slice(0, 140)}`)
-        }
-      }
-    }
-    if (settled) this.forks.completeBranch(branchId, 'investigator settled the asset sweep')
-  }
-  /** Explicit operator turn budget (`maxTotalTurns`); pure policy-rejection turns are credited back (bounded). */
-  private totalTurnBudgetReached(): boolean {
-    const cap = finiteNum(this.deps.maxTotalTurns)
-    return cap !== undefined && cap > 0 && this.counts.turnsExecuted - this.policyOnlyTurns >= Math.floor(cap)
-  }
-  enqueueBranchHint(branchId: string, content: string): void {
-    if (!content) return
-    const list = this.pendingBranchHints.get(branchId)
-    if (list) list.push(content)
-    else this.pendingBranchHints.set(branchId, [content])
-  }
-  private renderRouteDirectory(asset: CrownJewelAsset): string {
-    return renderOriginRouteDirectory({ asset, allowedOrigins: this.allowedOrigins, liveRoutes: this.liveRoutes, authXRay: this.authXRayState.report, serviceOriginMap: this.serviceOriginMap })
   }
 
-  /** C2-P1: `http_send` `arm: setup|control` runs via a per-call view admitting arm-only personas + tagging the request non-probe (never a verify terminal).
-   *  C17: an untagged `http_send` by an arm-only (home-tenant owner) persona is auto-tagged `setup` instead of denied. */
-  private dispatchCtx(action: InvestigatorAction, memoLens?: ReturnType<typeof codeMemoLensOf>): Option7ToolContext { // `memoLens`: a hunter session's lens, recorded as the CodeMemo producer of its source reads
-    const base = this.principalPolicy(), scoped = 'allowedPrincipalIds' in base ? base as ArmScopedPrincipalPolicy : null
-    const send = action.tool === 'http_send' ? action : null, sender = typeof send?.principalId === 'string' ? send.principalId.trim() : ''
-    const autoSetup = Boolean(sender && scoped?.armOnlyPrincipalIds?.includes(sender) && !scoped.allowedPrincipalIds.includes(sender))
-    const arm: NonProbeArm | undefined = send?.arm === 'setup' || send?.arm === 'control' ? send.arm : autoSetup ? 'setup' : undefined
-    if (!arm && !memoLens) return this
-    const armIds = scoped ? [...new Set([...scoped.allowedPrincipalIds, ...(scoped.armOnlyPrincipalIds ?? [])])] : []
-    const policy = scoped ? { ...scoped, allowedPrincipalIds: armIds } : base
-    const deps: Option7EngineDeps = { ...this.deps, transport: req => this.deps.transport({ ...req, arm }) }, memo = memoLens ? (tool: string, args: Readonly<Record<string, unknown>>, read: () => string): string => this.c12.sourceToolResult(tool, args, read, memoLens) : undefined
-    const own = (t: this, k: string | symbol): unknown => (v => (typeof v === 'function' ? v.bind(t) : v))(Reflect.get(t, k, t))
-    return new Proxy(this, {
-      get: (t, k) => (arm && k === 'principalPolicy' ? () => policy : arm && k === 'deps' ? deps : k === 'exchangeArm' ? arm
-        : memo && k === 'memoSourceTool' ? memo : own(t, k)),
-    })
-  }
-  /** C2-P1 `resolveHandlerSlice`: typed `missingFacts` + up to ±60 repo-jailed handler lines centred on the lead's `file:line` (within the 4 KB Tier-2 slice budget); `undefined` without readable source. */
-  private handlerSliceFor(lead: ExecutableLead, assetId?: string): string | undefined {
-    const loc = lead.handlerFileLine?.trim() ?? '', m = /^(.+?):(\d+)(?::\d+)?$/.exec(loc), file = m?.[1] ?? loc, line = Math.max(1, Number(m?.[2] ?? 1))
-    const read = this.hasSourceTools && file ? this.c12.sourceWindow(file, line, () => { const r = readJailedSourceWindow(this.deps.repoDir!, file, { startLine: Math.max(1, line - 60), endLine: line + 60, maxLines: 121 }); return r.ok ? r : null }, codeMemoLensOf(lead.specialistId)) : null // C12 CodeMemo: one jailed read per handler window per run
-    if (!read) return undefined
-    const facts = [...new Set([...(assetId ? this.assetActivity.get(assetId)?.missingFacts ?? [] : []), ...(lead.missingCheck ? [lead.missingCheck] : [])])], head = `${facts.length ? `missingFacts: ${facts.join(', ')}\n` : ''}// ${read.relPath}:${read.startLine}-${read.endLine}\n`
-    const rows = read.content.split('\n'), at = Math.max(0, line - read.startLine)
-    return head + ([60, 40, 25, 12, 0].map(r => rows.slice(Math.max(0, at - r), at + r + 1).join('\n')).find(t => head.length + t.length <= 3800) ?? '')
-  }
   principalPolicy(): PrincipalScopePolicy | readonly string[] {
-    return this.deps.principalScopePolicy !== undefined ? this.deps.principalScopePolicy : this.deps.principals.map(p => p.id)
-  }
-  allowedPrincipalIds(): readonly string[] {
-    const policy = this.principalPolicy()
-    return 'allowedPrincipalIds' in policy ? policy.allowedPrincipalIds : policy
+    return this.deps.principalScopePolicy ?? this.deps.principals.map(p => p.id)
   }
 
-  checkDuplicateGet(origin: string, dedupKey: string): { status: number; exchangeId: string } | undefined { return this.succeededGets.get(origin)?.get(dedupKey) }
+  allowedPrincipalIds(): readonly string[] {
+    const pol = this.principalPolicy()
+    return Array.isArray(pol) ? pol : (pol as PrincipalScopePolicy).allowedPrincipalIds
+  }
+
+  checkDuplicateGet(origin: string, dedupKey: string): { status: number; exchangeId: string } | undefined {
+    return this.succeededGets.get(origin)?.get(dedupKey)
+  }
+
   recordSucceededGet(origin: string, dedupKey: string, entry: { status: number; exchangeId: string }): void {
-    let byKey = this.succeededGets.get(origin)
-    if (!byKey) { byKey = new Map(); this.succeededGets.set(origin, byKey) }
-    byKey.set(dedupKey, entry)
+    let bucket = this.succeededGets.get(origin)
+    if (!bucket) {
+      bucket = new Map()
+      this.succeededGets.set(origin, bucket)
+    }
+    bucket.set(dedupKey, entry)
   }
-  invalidateOriginGets(origin: string): void { this.succeededGets.delete(origin) }
+
+  invalidateOriginGets(origin: string): void {
+    this.succeededGets.delete(origin)
+  }
+
   capabilityHeaders(capabilityId: string | undefined): Record<string, string> {
-    if (capabilityId === undefined) return {}
-    const record = this.vault.get(capabilityId)
-    if (!record) return {}
-    if (record.transport.kind === 'bearer') return { authorization: `Bearer ${record.value}` }
-    if (record.transport.kind === 'cookie') return { cookie: record.value }
-    if (record.transport.kind === 'signing_key') return {}
-    return { [record.transport.headerName ?? 'x-api-key']: record.value }
+    if (!capabilityId) return {}
+    const entry = this.vault.get(capabilityId)
+    if (!entry) return {}
+    if (entry.transport.kind === 'bearer') return { Authorization: `Bearer ${entry.value}` }
+    if (entry.transport.kind === 'cookie') return { Cookie: entry.value }
+    if (entry.transport.kind === 'header') {
+      return { [entry.transport.headerName ?? 'x-api-key']: entry.value }
+    }
+    return {}
   }
+
   rawCapture(response: EngineHttpResponse): RawResponseCapture | undefined {
-    return RAW_CAPTURES.get(response)
+    return getRawCapture(response)
   }
-  markExchangeVerified(exchangeId: string): void { if (exchangeId) this.verifiedExchangeIds.add(exchangeId) }
-  recordExchange(input: {
-    origin: string; method: string; path: string; status: number; query?: Record<string, string>; headers?: Record<string, string>
-    body?: string; principalId?: string; consumedCapabilities?: string[]; mintedCapabilities?: string[]
-    derivedCryptoBindings?: readonly DerivedCryptoBindingRecord[]; responseJson?: unknown; isRaceBurst?: boolean; hostExchangeId?: string; responseHeaders?: Record<string, string>; responseBody?: string
-    arm?: NonProbeArm
-  }): string {
-    const seq = ++this.exchangeSeq // C17-E1: ONE id namespace — the broker's host exchange id verbatim; `ex_N` only when no (unused) host id exists
-    let exchangeId = input.hostExchangeId && !this.exchangeIds.has(input.hostExchangeId) ? input.hostExchangeId : `ex_${seq}`
-    for (let n = 1; this.exchangeIds.has(exchangeId); n += 1) exchangeId = `ex_${seq}_${n}`
+
+  recordExchange(input: Parameters<Option7ToolContext['recordExchange']>[0]): string {
+    const seq = ++this.exchangeSeq
+    const rawHostId = typeof input.hostExchangeId === 'string' ? input.hostExchangeId.trim() : ''
+    const exchangeId = rawHostId && !this.exchangeIds.has(rawHostId) ? rawHostId : `ex_${seq}`
     this.exchangeIds.add(exchangeId)
-    this.exchanges.push({
-      exchangeId, seq, arm: input.arm ?? 'probe', timestamp: this.now(), origin: input.origin, method: input.method.toUpperCase(),
-      path: input.path, status: input.status,
-      ...(input.query !== undefined ? { query: { ...input.query } } : {}), ...(input.headers !== undefined ? { headers: { ...input.headers } } : {}),
-      ...(input.body !== undefined ? { body: input.body.slice(0, MAX_TRACE_BYTES) } : {}), ...(input.principalId !== undefined ? { personaId: input.principalId } : {}),
-      ...(input.consumedCapabilities && input.consumedCapabilities.length > 0 ? { consumedCapabilities: [...input.consumedCapabilities] } : {}),
-      ...(input.mintedCapabilities && input.mintedCapabilities.length > 0 ? { mintedCapabilities: [...input.mintedCapabilities] } : {}),
-      ...(input.derivedCryptoBindings && input.derivedCryptoBindings.length > 0 ? { derivedCryptoBindings: [...input.derivedCryptoBindings] } : {}),
-      ...(input.responseJson !== undefined ? { responseJson: input.responseJson } : {}), ...(input.isRaceBurst === true ? { isRaceBurst: true } : {}), ...(input.hostExchangeId ? { hostExchangeId: input.hostExchangeId } : {}),
-      ...(input.responseHeaders !== undefined ? { responseHeaders: { ...input.responseHeaders } } : {}), ...(input.responseBody !== undefined ? { responseBody: input.responseBody } : {}),
-    })
+    const rec: ArmedExchangeRecord = {
+      exchangeId,
+      ...(rawHostId ? { hostExchangeId: rawHostId } : {}),
+      seq,
+      timestamp: this.now(),
+      origin: input.origin,
+      method: input.method,
+      path: input.path,
+      status: input.status,
+      ...(input.query ? { query: input.query } : {}),
+      ...(input.headers ? { headers: input.headers } : {}),
+      ...(input.body !== undefined ? { body: input.body } : {}),
+      ...(input.principalId ? { personaId: input.principalId } : {}),
+      ...(input.arm ? { arm: input.arm } : { arm: 'probe' }),
+      ...(input.consumedCapabilities ? { consumedCapabilities: input.consumedCapabilities } : {}),
+      ...(input.mintedCapabilities ? { mintedCapabilities: input.mintedCapabilities } : {}),
+      ...(input.derivedCryptoBindings ? { derivedCryptoBindings: [...input.derivedCryptoBindings] } : {}),
+      ...(input.responseJson !== undefined ? { responseJson: input.responseJson } : {}),
+      ...(input.isRaceBurst ? { isRaceBurst: true } : {}),
+      ...(input.responseHeaders ? { responseHeaders: input.responseHeaders } : {}),
+      ...(input.responseBody !== undefined ? { responseBody: input.responseBody } : {}),
+    }
+    this.exchanges.push(rec)
     return exchangeId
   }
 
-  resolveHostExchangeId(exchangeId: string): string { return exchangeId }
-
-  detectMintedCapabilities(response: EngineHttpResponse, origin: string, principalId: string, exchangeId: string): string[] {
-    if (response.status < 200 || response.status >= 600) return []
-    const minted: string[] = [], raw = RAW_CAPTURES.get(response)
-    for (const c of extractMintedCandidates(raw ? { status: response.status, bodyText: raw.body, headers: raw.headers } : response)) {
-      if (c.value.length < 8 || c.value.length > 512 || minted.length >= 6 || this.mintedValues.has(c.value)) continue
+  detectMintedCapabilities(
+    response: EngineHttpResponse,
+    origin: string,
+    principalId: string,
+    exchangeId: string,
+  ): string[] {
+    const raw = this.rawCapture(response)
+    const body = raw?.body ?? response.bodyText ?? ''
+    const headers = raw?.headers ?? response.headers ?? {}
+    const candidates = extractMintedCandidates({
+      status: response.status,
+      bodyText: body,
+      headers,
+    })
+    const minted: string[] = []
+    for (const c of candidates) {
+      if (this.mintedValues.has(c.value)) continue
       this.mintedValues.add(c.value)
       const capabilityId = `cap${++this.capabilitySeq}`
       this.vault.set(capabilityId, { value: c.value, transport: c.transport })
-      this.grid.recordCapability({
-        id: capabilityId, kind: c.kind, transport: c.transport, mintedOrigin: origin, mintedByExchangeId: exchangeId,
-        parentExchangeIds: [], ...(principalId ? { ownerPrincipalId: principalId } : {}), valueDigest: valueDigest(c.value),
-      }, c.value)
-      this.capabilityNodes.push({ capabilityId, handle: `cap:${capabilityId}`, mintedByExchangeId: exchangeId, bindingLocation: bindingForTransport(c.transport),
-        ...(c.source !== undefined ? { sourceSelector: c.source } : {}), secretValueForRedaction: c.value })
+      const gridKind =
+        c.kind === 'signing_key'
+          ? 'signing_key'
+          : c.kind === 'api_key'
+            ? 'api_key'
+            : c.transport.kind === 'header'
+              ? 'header_token'
+              : 'session'
+      this.grid.recordCapability(
+        {
+          id: capabilityId,
+          kind: gridKind,
+          transport: c.transport,
+          mintedOrigin: origin,
+          mintedByExchangeId: exchangeId,
+          parentExchangeIds: [],
+          ownerPrincipalId: principalId,
+          valueDigest: valueDigest(c.value),
+        },
+        c.value,
+      )
+      this.capabilityNodes.push({
+        capabilityId,
+        handle: `cap:${capabilityId}`,
+        kind: c.kind,
+        mintedByExchangeId: exchangeId,
+        bindingLocation: bindingForTransport(c.transport),
+        ...(c.source ? { sourceSelector: c.source } : {}),
+      })
       minted.push(capabilityId)
-    }
-    if (minted.length > 0) {
-      const ex = this.exchanges.find(e => e.exchangeId === exchangeId)
-      if (ex) ex.mintedCapabilities = [...(ex.mintedCapabilities ?? []), ...minted.map(id => `cap:${id}`)]
     }
     return minted
   }
 
-  publishUnlocks(asset: CrownJewelAsset, capabilityId: string, principalId: string | undefined, unlocks: readonly CapabilityUnlockEvent[]): void {
+  publishUnlocks(
+    asset: CrownJewelAsset,
+    capabilityId: string,
+    principalId: string | undefined,
+    unlocks: readonly CapabilityUnlockEvent[],
+  ): void {
     for (const u of unlocks) {
       this.counts.capabilityUnlocks += 1
       this.bus.publish({
-        kind: 'access_unlocked', assetId: asset.assetId, principalId: principalId ?? 'unknown', capabilityId,
-        origin: u.origin, method: u.method, pathTemplate: u.pathTemplate, fromStatus: u.previousStatus, toStatus: u.unlockedStatus,
-        ...(u.exchangeId !== '' ? { exchangeId: u.exchangeId } : {}),
+        kind: 'access_unlocked',
+        assetId: asset.assetId,
+        capabilityId,
+        principalId: principalId ?? u.principalId ?? 'anon',
+        origin: u.origin,
+        method: u.method,
+        pathTemplate: u.pathTemplate,
+        fromStatus: u.previousStatus,
+        toStatus: u.unlockedStatus,
       })
-    }
-    if (unlocks.length > 0) {
-      const f = unlocks[0]!
-      this.emitFact({
-        kind: 'auth', origin: f.origin,
-        summary: `Capability ${capabilityId} (${principalId ?? 'unknown'}) unlocked ${unlocks.length} route(s), e.g. ${f.method} ${f.pathTemplate} (${f.previousStatus ?? 'none'} -> ${f.unlockedStatus}).`,
-        data: { capabilityId, principalId: principalId ?? 'unknown', unlockCount: unlocks.length, sampleRoute: `${f.method} ${f.pathTemplate}` },
-      })
-    }
-  }
-
-  /** C12 finite per-branch turn ceiling (never `Infinity`): operator `maxTurnsPerBranch` when set, else scaled by the asset's operations (run's live operations when no asset is given; `runBranchLoop` re-clamps to the asset). */
-  maxTurns(asset?: CrownJewelAsset): number { return this.c12.branchMaxTurns({ ...(this.deps.maxTurnsPerBranch !== undefined ? { explicit: this.deps.maxTurnsPerBranch } : {}), workload: asset ? asset.routes.length : this.liveRoutes.length }) }
-  private assetConcurrency(): number { const raw = this.deps.assetConcurrency; return typeof raw === 'number' && Number.isFinite(raw) ? Math.min(8, Math.max(1, Math.floor(raw))) : DEFAULT_ASSET_CONCURRENCY }
-  private preferredOriginForAsset(asset: CrownJewelAsset): string { return asset.origins.find(o => o.startsWith('http://') || o.startsWith('https://')) ?? this.allowedOrigins[0] ?? 'http://127.0.0.1' }
-  private emitFact(fact: Option7FactRecord): void { try { this.deps.onFact?.(fact) } catch { /* ignore */ } }
-  private async runMatrixSweep() {
-    if (this.deps.matrixSweepEnabled === false) return []
-    const out = await runCoordinatorMatrixSweep(this, this.liveRoutes, this.authXRayState.report)
-    this.matrixSweepResult = out.result; this.matrixRemainingLeads = out.remainingLeads; this.notes.push(out.telemetry.note); this.emitFact(out.telemetry.fact); return out.remainingLeads
-  }
-  private renderConfirmedDigest(asset?: CrownJewelAsset): string {
-    return renderConfirmedStatusDigest({ ledger: this.confirmedEndpoints, matrixRemainingLeads: this.matrixRemainingLeads, ...(this.deps.policyLeads?.length ? { policyLeads: this.deps.policyLeads } : {}), ...(asset?.codeAuditHypotheses?.length ? { codeAuditHypotheses: asset.codeAuditHypotheses } : this.deps.codeAuditHypotheses?.length ? { codeAuditHypotheses: this.deps.codeAuditHypotheses } : {}), ...(asset?.routes.length ? { assetRoutes: asset.routes } : {}) })
-  }
-  /** World state + confirmed digest. `'trailing'` (branch turns): the cached prefix is never rewritten; live state + digest ride in ONE trailing ephemeral user message (zero self-inflicted KV drift). */
-  private withLiveWorldState(messages: readonly ContextMessage[], into: 'trailing' | 'user', branchId?: string, asset?: CrownJewelAsset): readonly ContextMessage[] {
-    const initialWorldState = this.initialWorldState(); let liveWorldState = initialWorldState; try { if (this.deps.renderWorldState) liveWorldState = this.withWorldDigest(this.deps.renderWorldState()) } catch (err) { if (!this.worldStateFailed) { this.worldStateFailed = true; this.notes.push(`world state render failed (using initial snapshot): ${(err instanceof Error ? err.message : String(err)).slice(0, 160)}`) } }
-    const confirmedDigest = into === 'user' || branchId === undefined || this.branchDigestVersion.get(branchId) !== this.confirmedEndpoints.version ? this.renderConfirmedDigest(asset) : ''
-    return into === 'trailing' ? withTrailingLiveContext(messages, { liveWorldState, confirmedDigest, worldStateHeader: WORLD_STATE_HEADER }) : applyLiveWorldStateAndDigest({ messages, into, initialWorldState, liveWorldState, worldStateHeader: WORLD_STATE_HEADER, confirmedDigest })
-  }
-  private initialWorldState(): string { return this.withWorldDigest(this.deps.initialWorldState ?? '') }
-  /** A driver throw (every provider failed) may already be billed: persist a `turn_error` row, then rethrow (turnsUsed > 0 => durable turns > 0). */
-  private async durableTurn(at: { assetId: string; branchId: string; turn: number }, run: () => Promise<readonly InvestigatorAction[]>): Promise<readonly InvestigatorAction[]> { try { return await run() } catch (err) { this.emitTurn({ ...at, turnsExecuted: this.counts.turnsExecuted + ++this.failedTurns, entries: [failedTurnEntry(`call_${++this.callSeq}`, err)] }, undefined); throw err } }
-  /** Lead-market hunter / specialist / proof-synthesizer and Stage 0.5 Flash world-seeder LLM turns count in `turnsExecuted` and reach `onTurn`, so turnsUsed > 0 => durable transcript turns > 0. */
-  private recordedLeadMarketDriver(driver: Option7TurnDriver, handledBy: HostTurnOwner = 'lead_market'): Option7TurnDriver {
-    return async req => {
-      const at = { assetId: req.asset.assetId, branchId: req.branchId, turn: req.turn }, handled = JSON.stringify({ ok: true, handledBy })
-      const messages = this.withLiveWorldState(req.messages, 'user', req.branchId, req.asset)
-      const actions = await this.durableTurn(at, () => driver({ ...req, messages })), n = ++this.counts.turnsExecuted + this.failedTurns
-      const emit = (rs: readonly (string | undefined)[]): void => this.emitTurn({ ...at, turnsExecuted: n, entries: actions.map((a, i) => {
-        const { tool, callId, ...args } = a as { tool: string; callId?: string } & Record<string, unknown>
-        const result = rs[i] ?? (req.toolNames.includes(tool) ? handled : notOfferedResult(tool, handledBy))
-        return toTurnEntry(callId ?? `call_${++this.callSeq}`, tool, args, result)
-      }) }, assistantOutputOf(actions) ?? EMPTY_TURN_NOTE)
-      return req.settlesResults && actions.length > 0 ? deferTurnResults(actions, emit) : (emit([]), actions) // executors settle results
-    }
-  }
-  /** Stage 0.5 World Builder: materialize personas / canary child DAGs / derived credentials from the domain topology (white-box only). */
-  private async runWorldBuilder(): Promise<void> {
-    if (this.deps.worldBuilderEnabled === false) return
-    const manifest = this.hasSourceTools ? buildDomainTopologyManifest({ routes: this.liveRoutes, principals: this.deps.principals }) : null, adopted: string[] = []
-    try {
-      this.worldResult = await materializeDomainState({
-        manifest, canaryRunId: this.deps.runId, routes: this.liveRoutes, principals: this.deps.principals, testPrincipalIds: this.allowedPrincipalIds(), allowedOrigins: this.allowedOrigins,
-        provenance: this.credentialProvenance, ...(finiteNum(this.deps.deadlineMs) !== undefined ? { remainingRunMs: this.deps.deadlineMs! - this.now() } : {}), ...(this.deps.signal ? { signal: this.deps.signal } : {}), shouldStop: () => this.checkStopReason(), ...(this.deps.personaLedger ? { personaLedger: this.deps.personaLedger } : {}), // Rail 2 (Flash seeder, white-box like Stage 0.5 itself): the run's own driver, durably recorded, + the repo for read_source/grep_source
-        ...(this.hasSourceTools
-          ? {
-              flashSeeder: { turnDriver: this.recordedLeadMarketDriver(this.deps.turnDriver, 'world_seeder'), repoDir: this.deps.repoDir! },
-            }
-          : {}),
-        onCredential: s => { const cap = this.adoptWorldCredential(s); if (cap) adopted.push(`- capability cap:${cap} -> persona ${s.personaId} (owner ${s.ownerPrincipalId}, tenant ${s.tenantId})`); return cap }, // materializer binds `cap:<id>` on the provenance entry
-        transport: async req => { // setup-arm traffic: host-private raw capture, never recorded as evidence exchanges
-          const res = await this.deps.transport({ ...req }), raw = RAW_CAPTURES.get(res), body = raw?.body ?? res.bodyText, headers = raw?.headers ?? res.headers
-          return { status: res.status, exchangeId: res.exchangeId, ...(body !== undefined ? { bodyText: body } : {}), ...(headers ? { headers } : {}) }
-        } })
-    } catch (err) { if (isRunStopError(this, err)) throw err; this.notes.push(`world builder failed: ${(err instanceof Error ? err.message : String(err)).slice(0, 160)}`); return }
-    const w = this.worldResult, digest = renderMaterializedWorldDigest(w); this.worldDigest = digest && adopted.length > 0 ? `${digest}\n${adopted.join('\n')}` : digest
-    const tenantFill = backfillAttestedAppTenants(w.appTenants, this.deps.personaGrants ?? (this.deps.verifier as { personaGrants?: ReadonlyMap<string, AppTenantPersonaGrant> }).personaGrants, this.deps.principals); if (tenantFill.backfilled.size + tenantFill.skipped.length > 0) this.notes.push(`world builder app-tenant backfill: ${tenantFill.backfilled.size} persona tenantRef(s) set${tenantFill.skipped.length ? `; skipped ${tenantFill.skipped.map(x => `${x.principalId}:${x.reason}`).join(', ')}` : ''}`)
-    const detail = { personas: w.personas.length, canaryNodes: w.canaryDag.length, derivedCredentials: w.derivedCredentials.length, appTenants: w.appTenants.length, appTenantsBackfilled: tenantFill.backfilled.size, unsynthesizable: w.diagnostics.length, setupRequests: w.setupExchanges.length, ...(w.skippedReason ? { skippedReason: w.skippedReason } : {}), ...(w.stopReason ? { stopReason: w.stopReason } : {}), ...(w.flashSeeder ? { flashSeederStatus: w.flashSeeder.status, flashSeederTurns: w.flashSeeder.turnsUsed, ...(w.flashSeeder.fault ? { flashSeederFault: w.flashSeeder.fault.reasonCode } : {}), ...(w.flashSeeder.stopReason ? { flashSeederStopReason: w.flashSeeder.stopReason } : {}), ...(w.flashSeeder.turnTimeouts ? { flashSeederTurnTimeouts: w.flashSeeder.turnTimeouts } : {}) } : {}), ...(w.wallClock ? { wallClockCapMs: w.wallClock.capMs, elapsedMs: w.wallClock.elapsedMs } : {}) }
-    this.notes.push(`world builder: ${Object.entries(detail).map(([k, v]) => `${k}=${v}`).join(' ')}`); this.deps.onEvent?.('world_builder', 'Stage 0.5 World Builder materialized setup state', detail)
-  }
-  private adoptWorldCredential(s: WorldCredentialSecret): string | null {
-    if (this.mintedValues.has(s.value)) return null; this.mintedValues.add(s.value); const capabilityId = `cap${++this.capabilitySeq}`; this.vault.set(capabilityId, { value: s.value, transport: s.transport })
-    this.grid.recordCapability({ id: capabilityId, kind: s.kind, transport: s.transport, mintedOrigin: s.origin, mintedByExchangeId: s.mintedExchangeId, parentExchangeIds: [], ownerPrincipalId: s.ownerPrincipalId, ownerTenant: s.tenantId, valueDigest: valueDigest(s.value) }, s.value); return capabilityId
-  }
-  private withWorldDigest(state: string): string { return !this.worldDigest ? state : state.includes(WORLD_STATE_HEADER) ? `${state}\n${this.worldDigest}` : `${WORLD_STATE_HEADER}\n${state ? `${state}\n` : ''}${this.worldDigest}` }
-  private checkStopReason(): string | null {
-    if (this.deps.signal?.aborted) { this.notes.push('aborted via signal'); return 'aborted' }
-    const reason = this.deps.shouldStop?.() ?? null; if (reason !== null) this.notes.push(`stopped: ${reason}`); return reason
-  }
-
-  private buildResult(assets: readonly CrownJewelAsset[], browserSnapshot: BrowserCaptureSnapshot | null): Option7RunResult {
-    const s = this.authXRayState.report?.summary
-    const authXRaySummary = s === undefined
-      ? (this.authXRayState.error !== undefined ? { filesScanned: 0, totalRoutes: 0, asymmetryCount: 0, highSeverityAsymmetryCount: 0, crossServiceEdgeCount: 0, guardConsistencyRatio: 1, briefChars: 0, error: this.authXRayState.error } : null)
-      : { filesScanned: s.filesScanned, totalRoutes: s.totalRoutes, asymmetryCount: s.asymmetryCount, highSeverityAsymmetryCount: s.highSeverityAsymmetryCount, crossServiceEdgeCount: s.crossServiceEdgeCount, guardConsistencyRatio: s.guardConsistencyRatio, briefChars: this.authXRayState.brief.length }
-    return {
-      runId: this.deps.runId, assets, forksCreated: this.counts.forksCreated,
-      prefixCachePreservedCount: this.counts.prefixCachePreservedCount, negativeCacheHits: this.counts.negativeCacheHits,
-      capabilityUnlocks: this.counts.capabilityUnlocks, raceBurstsExecuted: this.counts.raceBurstsExecuted,
-      autoCompiledDrafts: this.counts.autoCompiledDrafts, confirmedFindings: [...this.confirmed],
-      policyDenials: this.counts.policyDenials, toolCounts: { ...this.toolCounts }, authXRaySummary,
-      browserEndpointsDiscovered: browserSnapshot?.endpoints.length ?? 0,
-      circuitBreakerSnapshot: this.circuit.getSnapshot(), busStats: this.bus.getStats(),
-      turnsExecuted: this.counts.turnsExecuted, notes: [...this.notes], wave2: { rounds: 0, slices: 0, turns: 0, turnCap: null, skippedReason: WAVE2_RETIRED_REASON, policyOnlyTurns: this.policyOnlyTurns },
-      ...(this.leadMarketResult ? { leadMarket: this.leadMarketResult } : {}), ...(this.spendResult ? { spendController: this.spendResult } : {}), ...(this.matrixSweepResult ? { matrixSweep: this.matrixSweepResult } : {}),
-      ...(this.huntersResult ? { hunters: this.huntersResult } : {}), ...(this.worldResult ? { world: this.worldResult } : {}), turnEconomics: this.c12.snapshot(), ...(this.assetFrontierResult ? { assetFrontier: this.assetFrontierResult } : {}),
     }
   }
 }
 
+export { routeModuleOf }

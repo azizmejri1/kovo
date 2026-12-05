@@ -11,7 +11,7 @@
  * `RegExp`, zero prose regexes.
  */
 import { createHash, createHmac } from 'node:crypto'
-import type { DerivedCryptoBindingRecord } from './causal-autocompiler.ts'
+import type { DerivedCryptoBindingRecord } from './engine-types.ts'
 import type { InvestigatorAction } from './option7-coordinator.ts'
 import type { Option7ToolContext } from './option7-tools.ts'
 import type { CryptoAttestation, ProxyGrid } from './proxy-grid.ts'

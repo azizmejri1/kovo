@@ -5,7 +5,7 @@
  * the coordinator's confirmed-finding / confirmed-endpoint ledgers and evidence bus.
  */
 import { withPrepassRequestCeiling } from '../run-safety-budgets.ts'
-import type { SecurityInvariantKind } from './asset-triage.ts'
+import type { SecurityInvariantKind } from './engine-types.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
 import { runOption7MatrixSweepPipeline } from './matrix-sweep-confirm.ts'
 import type { MatrixTenancyCorroborationOutcome } from '../verify/inline/matrix-tenancy-corroborator.ts'

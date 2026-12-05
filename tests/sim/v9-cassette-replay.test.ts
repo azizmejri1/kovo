@@ -26,7 +26,7 @@ type WireOutput = { output: Array<{ type: string; name?: string; arguments?: str
 
 /** One non-streaming `/v1/responses` call on a Synth replay session; returns the emitted function calls. */
 async function replayTurn(baseUrl: string, input: unknown[]): Promise<Array<{ name: string; args: Record<string, unknown> }>> {
-  const tools = ['http_send', 'verify_chain', 'complete'].map(name => ({ type: 'function', name, parameters: { type: 'object' } }))
+  const tools = ['http_send', 'verify_finding', 'complete'].map(name => ({ type: 'function', name, parameters: { type: 'object' } }))
   const res = await fetch(`${baseUrl}/responses`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-session-id': 'kovo:run_cassette_rt:v9:asset_ledger' },
@@ -48,7 +48,7 @@ function stubTurnReq(assetId: string, turn: number, branchId = 'root'): Option7T
     assetId, category: assetId.replace(/^asset_/, ''), title: assetId,
     origins: [], routes: [], principals: [], invariants: [], crossServiceSecretFlows: [], asymmetryCount: 0, score: 1,
   }
-  return { asset, branchId, turn, messages: [], toolNames: ['http_send', 'verify_chain', 'complete'] }
+  return { asset, branchId, turn, messages: [], toolNames: ['http_send', 'verify_finding', 'complete'] }
 }
 
 test('cassette ratchet: count <= 8, total <= 100 KB, secret-free, and valid manifest', () => {
@@ -105,7 +105,7 @@ test('cassette unit: record -> SSE-wire replay round-trip, origin port normaliza
       },
     ], 'toolUse')
     recorder.recordTurn({ ...stubTurnReq('asset_ledger', 2), messages: [{ role: 'tool', content: JSON.stringify({ exchangeId: 'ex-rec-999' }) }] }, [
-      { tool: 'verify_chain', terminalExchangeId: 'ex-rec-999' },
+      { tool: 'verify_finding', exchangeIds: ['ex-rec-999'] },
     ], 'toolUse')
     recorder.recordTurn(stubTurnReq('asset_ledger', 3), [
       { tool: 'complete', summary: 'done' },
@@ -135,8 +135,8 @@ test('cassette unit: record -> SSE-wire replay round-trip, origin port normaliza
         { type: 'function_call', call_id: 'c1', name: 'http_send', arguments: JSON.stringify(t1.args) },
         { type: 'function_call_output', call_id: 'c1', output: JSON.stringify({ exchangeId: 'ex-live-777' }) },
       ])
-      assert.equal(t2[0]?.name, 'verify_chain')
-      assert.equal(t2[0].args.terminalExchangeId, 'ex-live-777', '<exchange:last> binds to the observed exchange')
+      assert.equal(t2[0]?.name, 'verify_finding')
+      assert.deepEqual(t2[0].args.exchangeIds, ['ex-live-777'], '<exchange:last> binds to the observed exchange')
       assert.equal(synth.getTelemetry('rt').secretLeaksDetected, 0)
       assert.ok(policy.served() >= 2)
     } finally {

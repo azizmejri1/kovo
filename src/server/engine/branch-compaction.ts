@@ -100,20 +100,6 @@ export function encodeAssistantTurn(turn: AssistantTurn): ContextMessage {
 }
 
 /**
- * Group one model turn's actions into an {@link AssistantTurn}: prose from `attachAssistantOutput` (thinking stays
- * host-private), every parallel call in order up to and including a settling `complete` (later calls never execute).
- */
-export function assistantTurnOf(
-  actions: readonly ({ readonly tool: string; readonly callId?: unknown } & object)[],
-  nextId: () => string,
-): AssistantTurn {
-  const doneAt = actions.findIndex(a => a.tool === 'complete'), text = assistantOutputOf(actions)?.text
-  const calls = (doneAt >= 0 ? actions.slice(0, doneAt + 1) : actions).map(({ tool, callId, ...args }): AssistantToolCall =>
-    ({ id: typeof callId === 'string' && callId ? callId : nextId(), tool, arguments: args as Record<string, unknown> }))
-  return { ...(text?.trim() ? { text } : {}), calls }
-}
-
-/**
  * Decode an assistant history message: the grouped `{ text?, toolCalls }` turn, the legacy one-call `{ tool, arguments }`
  * message (id = `msg.name`), or plain prose. Returns null for non-assistant messages.
  */
@@ -361,7 +347,7 @@ function keptTailLength(deltaMessages: readonly ContextMessage[], keepRecent: nu
  * repeated folds). The tail keeps at least `keepRecent` messages and slides up to `windowMessages` / `windowBytes`.
  * Source calls whose results left the context are re-allowed in `options.sourceBudget` (C17-E3) and reported on `onNote`.
  */
-export function compactBranchDeltaMessages(
+function compactBranchDeltaMessages(
   branchId: string, deltaMessages: readonly ContextMessage[], keepRecent: number, options: CompactBranchDeltaOptions = {},
 ): ContextMessage[] {
   const unchanged = [...deltaMessages]
@@ -396,21 +382,6 @@ export function compactBranchDeltaMessages(
     options.onNote?.(`branch ${branchId} compaction re-allowed ${forgotten} evicted source call(s) in the stall guard (${totals})`)
   }
   return [{ role: 'user', content: lines.join('\n') }, ...tail]
-}
-
-/**
- * The Option 7 branch loop's fold step (C17-E3): once `branch.deltaMessages` passes the run-safety fold threshold, fold it
- * in place under the {@link BRANCH_COMPACTION_BUDGET} keep window (the frozen prefix is never passed in) and sync the
- * asset's source-call stall guard; re-allowed evicted source calls are reported on `notes`.
- */
-export function foldBranchDelta(
-  branch: { readonly branchId: string; deltaMessages: ContextMessage[] }, sourceBudget: SourceCallBudgetState, notes: string[],
-): void {
-  const { foldThreshold, keepRecentFloor, windowMessages, windowBytes } = BRANCH_COMPACTION_BUDGET
-  if (branch.deltaMessages.length <= foldThreshold) return
-  branch.deltaMessages = compactBranchDeltaMessages(branch.branchId, branch.deltaMessages, keepRecentFloor, {
-    windowMessages, windowBytes, sourceBudget, onNote: note => notes.push(note),
-  })
 }
 
 /** `messages[0]` (system prompt + static tool rules) and `messages[1]` (immutable branch dossier) form the KV-cache prefix. */

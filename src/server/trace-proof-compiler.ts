@@ -342,7 +342,7 @@ function resolveAuxPersona(
   const hadAuth = Object.keys(auxPlan.exchange.requestHeaders ?? {}).some(k => AUTH_HDR_RE.test(k))
   return hadAuth ? attackerPersona : undefined
 }
-export function compileTraceToKovoVerifyScript(input: {
+function compileTraceToKovoVerifyScript(input: {
   submission: ExploitTraceSubmission
   exchanges: RecordedRequestExchange[]
   allowedPersonas?: string[]

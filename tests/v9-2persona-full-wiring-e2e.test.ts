@@ -190,11 +190,25 @@ interface Recipe { readonly id: RecipeId; readonly host: HostKey; readonly stage
 const JSON_HDR = { 'content-type': 'application/json' }
 const send = (principalId: 'anon' | Persona, origin: string, method: string, path: string, body?: Json): InvestigatorAction =>
   ({ tool: 'http_send', principalId, origin, method, path, headers: body ? { ...JSON_HDR } : {}, ...(body ? { body: JSON.stringify(body) } : {}) })
-const verifyChain = (terminalExchangeId: string, invariant: string, hypothesis: string): InvestigatorAction =>
-  ({ tool: 'verify_chain', terminalExchangeId, invariant, hypothesis })
-
 /** Index helpers into the flattened per-recipe tool results. */
 const idAt = (prior: readonly Json[], i: number): string => String(prior[i]?.exchangeId ?? '')
+/**
+ * C17 `verify_finding` Mode A: cite the whole witness trace (victim setup first, attacker terminal pinned via
+ * `terminalExchangeId`), so the host replayer can re-run the victim setup before the attacker request.
+ */
+const verifyChain = (
+  prior: readonly Json[],
+  trace: readonly number[],
+  terminal: number,
+  invariant: string,
+  hypothesis: string,
+): InvestigatorAction => ({
+  tool: 'verify_finding',
+  exchangeIds: trace.map(i => idAt(prior, i)),
+  terminalExchangeId: idAt(prior, terminal),
+  oracle: invariant === 'privilege_boundary' ? 'intra_tenant_rbac_bfla' : 'tenancy_canary',
+  title: hypothesis,
+})
 
 const RECIPES: readonly Recipe[] = [
   {
@@ -203,7 +217,7 @@ const RECIPES: readonly Recipe[] = [
     stages: [
       { actions: (_p, o) => [send('anon', o, 'GET', '/api/notes/probe-0'), send('user-a', o, 'POST', '/api/notes', { title: 'Q3 board prep', secretNote: 'alpha-canary-read' })] },
       { actions: (p, o) => [send('user-b', o, 'GET', `/api/notes/${createdIdOf(p[1])}`)] },
-      { actions: p => [verifyChain(idAt(p, 2), 'tenant_isolation', 'user-b (org-beta) reads a private note user-a (org-alpha) just created; anon gets 401, so the route is not public.')], verifyKeys: ['readIdor'] },
+      { actions: p => [verifyChain(p, [0, 1, 2], 2, 'tenant_isolation', 'user-b (org-beta) reads a private note user-a (org-alpha) just created; anon gets 401, so the route is not public.')], verifyKeys: ['readIdor'] },
     ],
   },
   {
@@ -213,7 +227,7 @@ const RECIPES: readonly Recipe[] = [
       { actions: (_p, o) => [send('anon', o, 'PATCH', '/api/notes/probe-0', { title: 'unauth-probe' }), send('user-a', o, 'POST', '/api/notes', { title: 'Payroll draft', secretNote: 'alpha-canary-write' })] },
       { actions: (p, o) => [send('user-b', o, 'PATCH', `/api/notes/${createdIdOf(p[1])}`, { title: 'beta-was-here' })] },
       { actions: (p, o) => [send('user-a', o, 'GET', `/api/notes/${createdIdOf(p[1])}`)] },
-      { actions: p => [verifyChain(idAt(p, 2), 'tenant_isolation', 'user-b (org-beta) overwrites the title of a note owned by user-a (org-alpha); user-a readback shows the attacker value persisted.')], verifyKeys: ['writeIdor'] },
+      { actions: p => [verifyChain(p, [0, 1, 2, 3], 2, 'tenant_isolation', 'user-b (org-beta) overwrites the title of a note owned by user-a (org-alpha); user-a readback shows the attacker value persisted.')], verifyKeys: ['writeIdor'] },
     ],
   },
   {
@@ -226,8 +240,8 @@ const RECIPES: readonly Recipe[] = [
       { actions: (p, o) => [send('user-a', o, 'GET', `/api/notes/${createdIdOf(p[1])}`)] },
       {
         actions: p => [
-          verifyChain(idAt(p, 2), 'tenant_isolation', 'user-b read of a user-a note (expected denied on this twin).'),
-          verifyChain(idAt(p, 4), 'tenant_isolation', 'owner readback after a denied cross-tenant attempt.'),
+          verifyChain(p, [0, 1, 2], 2, 'tenant_isolation', 'user-b read of a user-a note (expected denied on this twin).'),
+          verifyChain(p, [0, 1, 2, 3, 4], 4, 'tenant_isolation', 'owner readback after a denied cross-tenant attempt.'),
         ],
         verifyKeys: ['secureRead', 'secureOwnerReadback'],
       },
@@ -239,7 +253,7 @@ const RECIPES: readonly Recipe[] = [
     stages: [
       { actions: (_p, o) => [send('user-a', o, 'POST', '/api/public-notes', { title: 'Launch blog', secretNote: 'public-share-body' })] },
       { actions: (p, o) => [send('anon', o, 'GET', `/api/public-notes/${createdIdOf(p[0])}`), send('user-b', o, 'GET', `/api/public-notes/${createdIdOf(p[0])}`)] },
-      { actions: p => [verifyChain(idAt(p, 2), 'tenant_isolation', 'user-b reads a user-a share note (anon also gets 200).')], verifyKeys: ['publicTwin'] },
+      { actions: p => [verifyChain(p, [0, 1, 2], 2, 'tenant_isolation', 'user-b reads a user-a share note (anon also gets 200).')], verifyKeys: ['publicTwin'] },
     ],
   },
 ]
@@ -346,8 +360,8 @@ async function runTwoPersonaScan(): Promise<ScanHarness> {
   const setup = await setupApprovedRun(storage, {
     environment: 'local-lab', seeds: org.origins(), tier: 3, budgetUsd: 5, budgetRequests: 800, maxRpsPerOrigin: 50,
     personas: [
-      { handle: 'user-a', roleLabel: `${ORG_OF['user-a']} member`, authKind: 'bearer', secret: TOKENS['user-a'] },
-      { handle: 'user-b', roleLabel: `${ORG_OF['user-b']} member`, authKind: 'bearer', secret: TOKENS['user-b'] },
+      { handle: 'user-a', roleLabel: `member (${ORG_OF['user-a']})`, authKind: 'bearer', secret: TOKENS['user-a'] },
+      { handle: 'user-b', roleLabel: `member (${ORG_OF['user-b']})`, authKind: 'bearer', secret: TOKENS['user-b'] },
     ],
     goal: '2-persona full-wiring E2E: verify cross-tenant victim-setup IDOR twins end to end',
   })
@@ -378,7 +392,7 @@ async function runTwoPersonaScan(): Promise<ScanHarness> {
     ran = await maybeRunV9Option7Engine({
       ...seam, v9Transport: observingTransport, v9TurnDriver: model.driver,
       // The step-scripted model drives the classic investigator flow; pin the certified default-ON v10 stages off explicitly.
-      leadMarketEnabled: false, matrixSweepEnabled: false,
+      matrixSweepEnabled: false,
     }, { id: setup.runId })
   } catch (err) {
     engineError = err instanceof Error ? err.message : String(err)
@@ -505,8 +519,11 @@ describe('v9 2-persona victim-setup IDOR full production wiring E2E (real seam, 
     const v = verdict(h, 'publicTwin')
     assert.notEqual(v.verified, true, `public route must never confirm: ${why(v)}`)
     const pubEvents = verifyResultEvents(h, 'public')
+    // Kernel public-route vetoes: tenancy_canary (C17 verify_finding Mode A) or the composite victim-setup IDOR oracle.
+    const vetoes = ['public_route_or_anon_canary_leak', 'victim_setup_idor_public_route']
+    const kernelVeto = String(v.rejectedBy ?? '').startsWith('kernel:') && vetoes.includes(String(v.failureCode ?? ''))
     assert.ok(
-      why(v).includes('victim_setup_idor_public_route') || pubEvents.some(e => String(e.reason ?? e.scriptReason ?? '').includes('victim_setup_idor_public_route')),
+      kernelVeto || pubEvents.some(e => vetoes.some(c => String(e.reason ?? e.scriptReason ?? '').includes(c))),
       `public twin must specifically exercise the kernel public-route veto, got: ${why(v)} | events=${JSON.stringify(pubEvents).slice(0, 600)}`,
     )
     assert.equal(findingsOn(h, 'public').length, 0, `zero findings on ${HOSTS.public}`)

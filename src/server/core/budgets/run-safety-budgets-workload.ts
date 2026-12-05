@@ -25,8 +25,6 @@ export type WorkloadBudgetTables = Pick<
   | 'VERIFY_SCRIPT_CAP_DEFAULTS'
   | 'VERIFY_SCRIPT_CAP_HARD_CEILINGS'
   | 'VERIFY_SCRIPT_CAP_ENV_KEYS'
-  | 'WORLD_BUILDER_WALL_CLOCK_DEFAULTS'
-  | 'WORLD_BUILDER_WALL_CLOCK_HARD_CEILINGS'
   | 'PREPASS_REQUEST_SHARE_DEFAULTS'
   | 'PREPASS_REQUEST_CEILING_STOP_REASON'
 >
@@ -48,11 +46,6 @@ export type VerifyScriptSubmissionCapInput = {
   readonly budgetUsd?: number
   readonly explicit?: number
   readonly env?: Readonly<Record<string, string | undefined>>
-}
-
-export type WorldBuilderWallClockCapInput = {
-  readonly remainingRunMs?: number
-  readonly explicitCapMs?: number
 }
 
 export type PrepassRequestCeilingInput = {
@@ -322,53 +315,6 @@ export function resolveVerifyScriptSubmissionCapWith(
     minOverride: d.minOverride,
     scaled,
     clamped: usd > 0 && rawScaled !== scaled,
-  }
-}
-
-export interface ResolvedWorldBuilderWallClockCap {
-  readonly capMs: number
-  readonly seederTurnTimeoutMs: number
-  readonly seederMaxTurns: number
-  readonly graceMs: number
-  readonly source: 'explicit' | 'remaining_run' | 'default'
-}
-
-/** `capMs = min(45s, max(10s, floor(remainingRunMs * 0.12)))`; no known run deadline => `maxCapMs`; `explicit` wins, clamped to `[1, 120s]`. */
-export function resolveWorldBuilderWallClockCapWith(
-  tables: WorkloadBudgetTables,
-  input: WorldBuilderWallClockCapInput = {},
-): ResolvedWorldBuilderWallClockCap {
-  const { WORLD_BUILDER_WALL_CLOCK_DEFAULTS, WORLD_BUILDER_WALL_CLOCK_HARD_CEILINGS } = tables
-  const d = WORLD_BUILDER_WALL_CLOCK_DEFAULTS
-  const explicit =
-    input.explicitCapMs !== undefined &&
-    Number.isFinite(input.explicitCapMs) &&
-    input.explicitCapMs > 0
-      ? Math.max(
-          1,
-          Math.min(
-            WORLD_BUILDER_WALL_CLOCK_HARD_CEILINGS.maxCapMs,
-            Math.floor(input.explicitCapMs),
-          ),
-        )
-      : undefined
-  const remaining =
-    input.remainingRunMs !== undefined && Number.isFinite(input.remainingRunMs)
-      ? Math.max(0, input.remainingRunMs)
-      : undefined
-  const capMs =
-    explicit ??
-    (remaining === undefined
-      ? d.maxCapMs
-      : Math.min(d.maxCapMs, Math.max(d.minCapMs, Math.floor(remaining * d.remainingRunShare))))
-  const source =
-    explicit !== undefined ? 'explicit' : remaining === undefined ? 'default' : 'remaining_run'
-  return {
-    capMs,
-    seederTurnTimeoutMs: Math.min(d.seederTurnTimeoutMs, capMs),
-    seederMaxTurns: d.seederMaxTurns,
-    graceMs: d.graceMs,
-    source,
   }
 }
 

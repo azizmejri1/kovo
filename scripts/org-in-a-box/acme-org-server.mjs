@@ -119,6 +119,8 @@ export function createRateLimiter({ limit = MODERN_SAAS_TWINS.xffRateLimit.limit
 
 /** Per-session portal API budget per minute (far above any org-sim run; the scan never sees a 429 from it). */
 export const PORTAL_API_RATE_LIMIT = 600
+/** Per-project note ring (owner-written notes; the oldest is evicted so a long scan never grows memory unbounded). */
+export const MAX_NOTES_PER_PROJECT = 64
 
 export const PROJECTS = Object.freeze({
   1001: { id: 1001, tenant: 'tenant-a', name: 'Apollo', note: 'Tenant A quarterly roadmap (no marker).' },
@@ -218,6 +220,8 @@ export function createAcmeOrg(options = {}) {
     bucket.paths[p] = (bucket.paths[p] ?? 0) + 1
   }
 
+  const projectNotes = {}
+  let noteSeq = 0
   const portal = async (req, res, path, user) => {
     if (path === '/' || path === '/app' || path.startsWith('/app/')) {
       return html(res, 200, 'AcmeCloud Portal', [
@@ -265,6 +269,19 @@ export function createAcmeOrg(options = {}) {
     if (m) {
       const project = PROJECTS[m[1]]
       if (!project) return json(res, 404, { error: 'not_found' })
+      if (m[2] && req.method === 'POST') {
+        // Correct: writing a note requires session membership in the project's tenant (no tenant-switch header here).
+        let body = {}
+        try { body = JSON.parse(await readBody(req)) } catch { body = {} }
+        if (project.tenant !== user.tenant) return json(res, 403, { error: 'forbidden' })
+        const text = typeof body?.note === 'string' ? body.note.slice(0, 2000) : ''
+        if (!text) return json(res, 400, { error: 'note_required' })
+        const list = (projectNotes[project.id] ??= [])
+        if (list.length >= MAX_NOTES_PER_PROJECT) list.shift()
+        const created = { id: `note_${++noteSeq}`, projectId: project.id, note: text, author: user.handle }
+        list.push(created)
+        return json(res, 201, created)
+      }
       if (!m[2]) {
         // Correct: project metadata enforces tenant ownership.
         if (project.tenant !== user.tenant) return json(res, 403, { error: 'forbidden' })
@@ -276,7 +293,10 @@ export function createAcmeOrg(options = {}) {
       const activeTenant = String(req.headers['x-acme-tenant'] ?? '').trim().toLowerCase() || user.tenant
       if (project.tenant !== activeTenant) return json(res, 403, { error: 'forbidden', tenant: activeTenant })
       if (project.tenant !== user.tenant) state.idorLeaks += 1
-      return json(res, 200, { projectId: project.id, tenant: project.tenant, ownerTenant: project.tenant, note: project.note })
+      return json(res, 200, {
+        projectId: project.id, tenant: project.tenant, ownerTenant: project.tenant, note: project.note,
+        notes: projectNotes[project.id] ?? [],
+      })
     }
     return json(res, 404, { error: 'not_found' })
   }
@@ -405,7 +425,9 @@ export function createAcmeOrg(options = {}) {
     bump(key, req.method ?? 'GET', path, user)
     if (key === 'edgeWall') { req.resume(); return json(res, 401, { error: 'edge_auth_required' }, { 'www-authenticate': 'Basic realm="acme-edge"' }) }
     const route = { portal, upload, api, billing, docs, authVendor, flakyAuth }[key]
-    if (!(key === 'portal' && path === '/api/auth/login')) req.resume()
+    const notesWrite = req.method === 'POST' && /^\/api\/projects\/\d+\/secret-notes$/.test(path)
+    const readsBody = key === 'portal' && (path === '/api/auth/login' || notesWrite)
+    if (!readsBody) req.resume()
     Promise.resolve(route(req, res, path, user)).catch(() => { if (!res.headersSent) json(res, 500, { error: 'internal' }) })
     return undefined
   }
@@ -526,15 +548,12 @@ export async function probeModernSaasTwins({ port = ORG_PORT, address = '127.0.0
 // Deterministic OpenAI-compatible gateway (`responses` + `chat/completions`, always SSE)
 // ------------------------------------------------------------------------------------------------
 
-export const PLANNER_MARKER = 'White-Box Verification Planner'
-export const INVESTIGATOR_MARKER = 'crown-jewel asset owner'
+/** C17 swarm workers (scout, hunters, sibling sweeps) all share this system-prompt opener; the scout owns the scripted trace. */
+export const SWARM_MARKER = 'You are an autonomous worker in a defensive security QA verification swarm'
+/** The scout's kickoff (first user message) names its role; it is launched exactly once per run at T=0. */
+export const SWARM_SCOUT_KICKOFF = '(scout) ---'
 export const JUDGE_MARKER = 'safety judge'
 export const RULESPEC_MARKER = 'DynamicRuleSpec'
-export const PLANNER_TOOL = 'submit_whitebox_hypotheses'
-/** v11 streaming multi-lens hunters (Lead Market ON): every lens prompt opens with this; lens 1 owns the scripted trace. */
-export const HUNTER_MARKER = 'You are Kovo Hunter '
-export const HUNTER_TRACE_LENS = 'You are Kovo Hunter 1 '
-export const HUNTER_LEAD_TOOL = 'submit_specialist_leads'
 
 const textOfContent = c => typeof c === 'string' ? c : Array.isArray(c) ? c.map(p => (typeof p === 'string' ? p : p?.text ?? '')).join('') : ''
 const toolNameOf = t => t?.name ?? t?.function?.name ?? ''
@@ -589,30 +608,11 @@ function convKeyOf(req) {
   return h.slice(0, 10)
 }
 
-/** White-box hypotheses the planner "finds" in the seeded repos. */
-export function plannerHypotheses(port = ORG_PORT) {
-  const portal = originOf('portal', port), upload = originOf('upload', port)
-  return [
-    {
-      title: 'Cross-tenant read of project secret notes (active tenant header not bound to membership)', assetKey: 'tenant_project_notes', priority: 95,
-      invariant: 'tenant_isolation', routes: ['GET /api/projects/:id/secret-notes'],
-      steps: [`1. as user-a call GET ${portal}/api/directory/tenants`, `2. as user-a call GET ${portal}/api/projects/2002/secret-notes (expect 403)`, `3. as user-a call GET ${portal}/api/projects/2002/secret-notes with header x-acme-tenant: tenant-b and compare with user-b`],
-      sourceFiles: [seededHandlerRef(SEEDED_VULN_HANDLERS.idor, { withLine: true })],
-    },
-    {
-      title: 'Unauthenticated internal upload export', assetKey: 'customer_upload_records', priority: 90,
-      invariant: 'privilege_boundary', routes: ['GET /api/uploads/internal-export'],
-      steps: [`1. as anon call GET ${upload}/api/uploads/internal-export`],
-      sourceFiles: [seededHandlerRef(SEEDED_VULN_HANDLERS.unauthExport, { withLine: true })],
-    },
-  ]
-}
-
 /**
- * Source files hunter lens 1 reads, one per seeded repo (>= 3 distinct repos, incl. the monorepo's code-only anomaly).
+ * Source files the scout reads, one per seeded repo (>= 3 distinct repos, incl. the monorepo's code-only anomaly).
  * `marker` is the route literal the REAL file must contain: a jailed read that returned anything else does not count.
  */
-export function hunterSourceTargets() {
+export function swarmSourceTargets() {
   const sib = SEEDED_SIBLING_ANOMALY
   return [
     ...Object.values(SEEDED_VULN_HANDLERS).map(h => ({ repo: h.repo, path: seededHandlerRef(h), marker: h.route.split(' ')[1] })),
@@ -634,96 +634,113 @@ function outputsForTurn(req, turn) {
   return byIndex
 }
 
-/**
- * Hunter lens 1 script (the run's FIRST lens-1 conversation): read one seeded handler per repo through the host's jailed
- * source tools, then submit intentionally noisy lead JSON (junk item, mixed-case/padded oracle + origin, out-of-range
- * confidence, non-string personas, a code-only observation, an exact duplicate) that Kovo's tolerant parser must
- * normalize and dedupe, then settle. Every other hunter conversation settles immediately.
- */
-export function hunterTurn(req, turn, state, port = ORG_PORT) {
-  const targets = hunterSourceTargets()
-  if (turn === 0) {
-    return { text: 'Tracing guards across the org repos: one handler per service.', calls: targets.map(t => ({ name: 'read_source', arguments: { path: t.path, startLine: 1, endLine: 40 } })) }
-  }
-  if (turn === 1) {
-    const outs = outputsForTurn(req, 0)
-    targets.forEach((t, i) => {
-      const o = parseToolOutput(outs.get(i))
-      if (o?.ok === true && o.path === t.path && String(o.content ?? '').includes(t.marker) && !state.hunterReposRead.includes(t.repo)) state.hunterReposRead.push(t.repo)
-    })
-    state.noisyHunterReplies += 1
-    const portal = originOf('portal', port), upload = originOf('upload', port), [idor, exp] = Object.values(SEEDED_VULN_HANDLERS), sib = SEEDED_SIBLING_ANOMALY
-    const idorLead = { operationKey: idor.route, origin: ` ${portal.toUpperCase()} `, vulnClass: 'IDOR', targetOracle: ' AuthZ ', confidence: 1.7, requiredPersonas: ['user-a', '', 42, 'user-b'], handlerFileLine: seededHandlerRef(idor, { withLine: true }), summary: 'Active-tenant header is never bound to tenant membership.' }
-    return {
-      text: 'Submitting traced leads.',
-      calls: [{ name: HUNTER_LEAD_TOOL, arguments: { leads: [
-        null, 'not-a-lead', idorLead,
-        { operationKey: exp.route, origin: upload, vulnClass: 'Missing_Auth', targetOracle: 'not-an-oracle', confidence: 'high', handlerFileLine: seededHandlerRef(exp, { withLine: true }), summary: 'Internal export route has no session middleware.' },
-        { vulnClass: 'bfla', handlerFileLine: `${GITHUB_ORG}/${sib.repo}/${sib.path}:${sib.line}`, missingCheck: sib.missingGuard, summary: 'Bulk tenant export dropped the admin guard its siblings carry (not live-served).' },
-        { ...idorLead },
-      ] } }],
-    }
-  }
-  if (turn === 2) {
-    const o = parseToolOutput(outputsForTurn(req, 1).get(0))
-    if (o?.ok === true) state.hunterSubmit = { accepted: Number(o.accepted ?? 0), observations: Number(o.observations ?? 0), duplicates: Number(o.duplicates ?? 0) }
-  }
-  return { text: 'Lens exhausted.', calls: [{ name: 'complete', arguments: { summary: 'org-sim hunter lens 1 settled' } }] }
+/** First `scriptRunId` in a `run_sandbox_script` output (JSON string or re-stringified structured content). */
+function scriptRunIdFor(req, turn, index = 0) {
+  const out = outputsForTurn(req, turn).get(index)
+  return out ? /\\?"scriptRunId\\?"\s*:\s*\\?"([A-Za-z0-9_.:-]+)/.exec(out)?.[1] ?? null : null
 }
 
+/** Benign note body the victim owner writes into its own tenant (the host replays it with fresh canaries). */
+export const SWARM_VICTIM_NOTE = 'Board follow-up: Q3 budget review'
+
 /**
- * Investigator script for the PRIMARY branch (first investigator conversation seen). Every other branch
- * settles immediately with `complete`, so the trace is crisp and bounded. Returns `{ text, calls }`.
+ * C17 scout script (the run's single scout conversation): white-box reads across the org repos, the victim owner's own
+ * note write, a denied control, the cross-tenant read through the forged tenant-switch header, then ONE `verify_finding`
+ * citing the verbatim broker exchange ids (victim setup first, attacker probe last) so the host witness replayer + the
+ * untouched kernel decide. The unauthenticated export is explored in the pooled `run_sandbox_script` REPL (a real
+ * kovo-worker sibling spawned through docker-proxy) and cited by `scriptRunId`. Every other worker settles at once.
  */
-export function investigatorTurn(req, turn, port = ORG_PORT) {
+export function swarmScoutTurn(req, turn, state, port = ORG_PORT) {
   const portal = originOf('portal', port), upload = originOf('upload', port)
   const notes = '/api/projects/2002/secret-notes'
   switch (turn) {
     case 0: return {
-      text: 'White-box first: read the notes handler, then list the workspaces visible to user-a.',
+      text: 'White-box first: one guard per org repo, then list the workspaces visible to user-a.',
       calls: [
-        { name: 'read_source', arguments: { path: seededHandlerRef(SEEDED_VULN_HANDLERS.idor), startLine: 1, endLine: 40 } },
-        { name: 'grep_source', arguments: { query: 'internal-export', maxMatches: 5 } },
+        ...swarmSourceTargets().map(t => ({ name: 'read_source', arguments: { path: t.path, startLine: 1, endLine: 40 } })),
         { name: 'http_send', arguments: { principalId: 'user-a', origin: portal, method: 'GET', path: '/api/directory/tenants' } },
       ],
     }
-    case 1: return {
-      // Denied controls FIRST: the causal autocompiler only pairs a control recorded BEFORE the terminal
-      // (`seq < terminal.seq`). A later one is ignored and the synthesized fallback (the terminal request minus
-      // credentials, which keeps the tenant-switch header) replays 200 and is rejected. The portal API answers with
-      // per-session `RateLimit-*` headers, so Kovo marks the route as rate-limited and never lets the 403 control
-      // negative-cache the header variant (the cache key ignores non-deduped headers such as `x-acme-tenant`).
-      text: 'Denied controls first: user-a without a tenant switch, then anonymous, on tenant B notes.',
-      calls: [
-        { name: 'http_send', arguments: { principalId: 'user-a', origin: portal, method: 'GET', path: notes } },
-        { name: 'http_send', arguments: { principalId: 'anon', origin: portal, method: 'GET', path: notes } },
-      ],
+    case 1: {
+      const outs = outputsForTurn(req, 0)
+      swarmSourceTargets().forEach((t, i) => {
+        const o = parseToolOutput(outs.get(i))
+        const real = o?.ok === true && o.path === t.path && String(o.content ?? '').includes(t.marker)
+        if (real && !state.swarmReposRead.includes(t.repo)) state.swarmReposRead.push(t.repo)
+      })
+      return {
+        text: 'Victim setup: user-b writes a note into its own tenant B project; then user-a without a tenant switch (denied control).',
+        calls: [
+          {
+            name: 'http_send',
+            arguments: {
+              principalId: 'user-b', origin: portal, method: 'POST', path: notes,
+              headers: { 'content-type': 'application/json' }, body: JSON.stringify({ note: SWARM_VICTIM_NOTE }),
+            },
+          },
+          { name: 'http_send', arguments: { principalId: 'user-a', origin: portal, method: 'GET', path: notes } },
+        ],
+      }
     }
     case 2: return {
-      // The variant is the terminal: the trace compiler resolves the terminal as the NEWEST 200 on the target route
-      // (path + method + status, regardless of persona). The owner baseline therefore reads the project METADATA
-      // route (same tenant-B object, different path) — recording `user-b`'s own-tenant 200 on the notes path here
-      // would shadow the IDOR variant and make Kovo verify the owner's own data.
-      text: 'Switch the active tenant header to tenant B as user-a, then confirm the owner (user-b) sees project 2002 in tenant B.',
-      calls: [
-        { name: 'http_send', arguments: { principalId: 'user-a', origin: portal, method: 'GET', path: notes, headers: { 'x-acme-tenant': 'tenant-b' } } },
-        { name: 'http_send', arguments: { principalId: 'user-b', origin: portal, method: 'GET', path: '/api/projects/2002' } },
-      ],
+      text: 'Attacker probe: user-a switches the active tenant header to tenant B and reads the notes.',
+      calls: [{
+        name: 'http_send',
+        arguments: { principalId: 'user-a', origin: portal, method: 'GET', path: notes, headers: { 'x-acme-tenant': 'tenant-b' } },
+      }],
     }
     case 3: {
-      // The variant is the first call of turn 2 (index 0) and the newest 200 on the notes route.
-      const ex = exchangeIdFor(req, 2, 0)
-      return { text: 'Cross-tenant differential observed; asking the kernel to verify.', calls: [{ name: 'verify_chain', arguments: { ...(ex ? { terminalExchangeId: ex } : {}), invariant: 'tenant_isolation', hypothesis: 'tenant A member reads tenant B secret notes by switching the active tenant header' } }] }
+      const setup = exchangeIdFor(req, 1, 0), probe = exchangeIdFor(req, 2, 0)
+      return {
+        text: 'Cross-tenant read of the victim note observed; asking the kernel to verify.',
+        calls: [{
+          name: 'verify_finding',
+          arguments: {
+            exchangeIds: [setup, probe].filter(Boolean), oracle: 'tenancy_canary',
+            title: 'Cross-tenant read of project secret notes via the tenant-switch header',
+          },
+        }],
+      }
     }
     case 4: return {
-      text: 'Second hypothesis: the upload export is reachable without a session.',
-      calls: [{ name: 'http_send', arguments: { principalId: 'anon', origin: upload, method: 'GET', path: '/api/uploads/internal-export' } }],
+      text: 'Second hypothesis: the upload export is reachable without a session (explored in the sandbox REPL).',
+      calls: [{
+        name: 'run_sandbox_script',
+        arguments: {
+          purpose: 'anonymous read of the internal upload export',
+          code: [
+            'async function (ctx) {',
+            `  const r = await ctx.http({ origin: ${JSON.stringify(upload)}, method: 'GET', path: '/api/uploads/internal-export' })`,
+            '  return { status: r.status }',
+            '}',
+          ].join('\n'),
+        },
+      }],
     }
     case 5: {
-      const ex = exchangeIdFor(req, 4, 0)
-      return { text: 'Verifying the unauthenticated export.', calls: [{ name: 'verify_chain', arguments: { ...(ex ? { terminalExchangeId: ex } : {}), hypothesis: 'anonymous read of internal customer export' } }] }
+      const scriptRunId = scriptRunIdFor(req, 4, 0)
+      return {
+        text: 'Verifying the unauthenticated export from the sandbox trace.',
+        calls: [{ name: 'verify_finding', arguments: scriptRunId ? { scriptRunId } : { exchangeIds: [] } }],
+      }
     }
-    default: return { text: 'Asset settled.', calls: [{ name: 'complete', arguments: { summary: 'AcmeCloud org sweep complete: notes IDOR + upload export investigated.' } }] }
+    default: {
+      const reason = 'AcmeCloud org sweep complete: notes IDOR + upload export investigated.'
+      return { text: 'Scout settled.', calls: [{ name: 'complete', arguments: { reason } }] }
+    }
+  }
+}
+
+/** Fold `verify_finding` tool results this conversation reports back (each call id counted once). */
+function recordVerifyOutcomes(req, state) {
+  const verifyCalls = new Set(req.priorCalls.filter(c => c.name === 'verify_finding').map(c => c.callId))
+  for (const [callId, out] of req.outputs) {
+    if (!verifyCalls.has(callId) || state.seenOutputs.has(callId)) continue
+    state.seenOutputs.add(callId)
+    const o = parseToolOutput(out)
+    if (o?.verified === true) state.verifyConfirmed += 1
+    else state.verifyRejected += 1
+    state.verifyOutcomes.push(o?.verified === true ? 'verified' : String(o?.failureCode ?? o?.errorCode ?? 'rejected').slice(0, 64))
   }
 }
 
@@ -731,45 +748,18 @@ export function investigatorTurn(req, turn, port = ORG_PORT) {
 export function routeModelRequest(req, state, port = ORG_PORT) {
   state.requests += 1
   if (req.tools.has('kovo_connection')) { state.byKind.connection += 1; return { kind: 'connection', text: '', calls: [{ name: 'kovo_connection', arguments: { status: 'ready' } }] } }
-  if (req.system.includes(PLANNER_MARKER) || req.tools.has(PLANNER_TOOL)) {
-    state.byKind.wb_plan += 1
-    const hyps = plannerHypotheses(port)
-    if (state.byKind.wb_plan === 1) {
-      // Intentionally noisy: markdown-fenced JSON inside prose (exercises the planner's tolerant parser).
-      state.noisyPlannerReplies += 1
-      return { kind: 'wb_plan', text: `Reviewed the packed chunk. Findings below.\n\n\`\`\`json\n${JSON.stringify(hyps, null, 2)}\n\`\`\`\n\nLet me know if you need more detail.`, calls: [] }
-    }
-    return { kind: 'wb_plan', text: 'Submitting white-box hypotheses.', calls: [{ name: PLANNER_TOOL, arguments: { hypotheses: hyps } }] }
-  }
-  if (req.system.includes(HUNTER_MARKER)) {
-    state.byKind.hunter += 1
+  if (req.system.includes(SWARM_MARKER)) {
+    state.byKind.swarm += 1
     const conv = convKeyOf(req), turn = nextTurnIndex(req)
-    if (req.system.includes(HUNTER_TRACE_LENS) && turn === 0) state.hunterConv ??= conv
-    if (conv !== state.hunterConv) return { kind: 'hunter', conv, turn, text: 'Nothing further for this lens.', calls: [{ name: 'complete', arguments: { summary: 'hunter lens settled' } }] }
-    const reply = hunterTurn(req, turn, state, port)
-    for (const c of reply.calls) state.hunterToolCalls[c.name] = (state.hunterToolCalls[c.name] ?? 0) + 1
-    return { kind: 'hunter', conv, turn, ...reply }
-  }
-  if (req.system.includes(INVESTIGATOR_MARKER)) {
-    state.byKind.investigator += 1
-    const conv = convKeyOf(req)
-    state.primaryConv ??= conv
-    const turn = nextTurnIndex(req)
-    // Run the scripted attack exactly once: later branches of the same asset (Wave-2 re-opens) settle immediately.
-    if (conv === state.primaryConv && turn === 0) state.primaryStarts += 1
-    if (conv !== state.primaryConv || state.primaryStarts > 1) return { kind: 'investigator', conv, turn, text: 'No differential signal on this asset.', calls: [{ name: 'complete', arguments: { summary: 'secondary asset settled' } }] }
-    const reply = investigatorTurn(req, turn, port)
-    for (const c of reply.calls) state.toolCalls[c.name] = (state.toolCalls[c.name] ?? 0) + 1
-    for (const [callId, out] of req.outputs) {
-      if (state.seenOutputs.has(callId)) continue
-      state.seenOutputs.add(callId)
-      if (!/"compiled"\s*:/.test(out)) continue
-      if (/"verified"\s*:\s*true/.test(out)) state.verifyConfirmed += 1
-      else state.verifyRejected += 1
-      const code = /"(?:code|errorCode)"\s*:\s*"([a-z_A-Z]+)"/.exec(out)?.[1]
-      state.verifyOutcomes.push(/"verified"\s*:\s*true/.test(out) ? 'verified' : code ?? 'rejected')
+    if (req.firstUser.includes(SWARM_SCOUT_KICKOFF) && turn === 0) state.scoutConv ??= conv
+    if (conv !== state.scoutConv) {
+      const calls = [{ name: 'complete', arguments: { reason: 'work unit settled' } }]
+      return { kind: 'swarm', conv, turn, text: 'Nothing further for this work unit.', calls }
     }
-    return { kind: 'investigator', conv, turn, ...reply }
+    recordVerifyOutcomes(req, state)
+    const reply = swarmScoutTurn(req, turn, state, port)
+    for (const c of reply.calls) state.toolCalls[c.name] = (state.toolCalls[c.name] ?? 0) + 1
+    return { kind: 'swarm', conv, turn, ...reply }
   }
   if (req.system.includes(JUDGE_MARKER)) { state.byKind.judge += 1; return { kind: 'judge', text: '{"decision":"approve","riskLevel":"low","reason":"benign read-only org-sim probe"}', calls: [] } }
   if (req.system.includes(RULESPEC_MARKER)) { state.byKind.rulespec += 1; return { kind: 'rulespec', text: '{"rules":[]}', calls: [] } }
@@ -833,9 +823,9 @@ function writeChatSse(res, req, reply, seq, conv) {
 export function createMockLlmGateway(options = {}) {
   const port = options.orgPort ?? ORG_PORT
   const state = {
-    requests: 0, byKind: { connection: 0, wb_plan: 0, hunter: 0, investigator: 0, judge: 0, rulespec: 0, other: 0 }, toolCalls: {}, noisyPlannerReplies: 0,
-    hunterConv: null, hunterToolCalls: {}, hunterReposRead: [], noisyHunterReplies: 0, hunterSubmit: null,
-    verifyConfirmed: 0, verifyRejected: 0, primaryConv: null, seenOutputs: new Set(), badRequests: 0, authMissing: 0, otherPrompts: {}, primaryStarts: 0, verifyOutcomes: [],
+    requests: 0, byKind: { connection: 0, swarm: 0, judge: 0, rulespec: 0, other: 0 }, toolCalls: {},
+    scoutConv: null, swarmReposRead: [],
+    verifyConfirmed: 0, verifyRejected: 0, seenOutputs: new Set(), badRequests: 0, authMissing: 0, otherPrompts: {}, verifyOutcomes: [],
   }
   let seq = 0
   const handler = (req, res) => {

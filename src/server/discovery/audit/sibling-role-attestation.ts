@@ -1,0 +1,137 @@
+/**
+ * C17-E7 on-demand host AST sibling-guard attestation.
+ *
+ * Deterministically attests — from the extracted AST policy model (`extractPolicyModel`), never from LLM text and
+ * with no app-specific keyword lists — that a cited sibling handler enforces a stricter privileged role guard than
+ * the target handler in the same controller / router scope, and emits a host-verified role premise.
+ *
+ * The premise type mirrors the kernel `IntraTenantRolePremise` members structurally (the `discovery` layer may not
+ * import `kernel`). Only a premise the kernel accepts as-is is marked `kernelBindable`: the target handler's OWN
+ * role-defining mutation. A `scope: 'sibling'` white-box guard is advisory — the kernel's fail-closed C4-P1 rule
+ * never lets a sibling's guard launder a role restriction onto the target.
+ */
+import type { RepoSourceIndex } from './data-access-obligations.ts'
+import { extractPolicyModel, privRoles, rankRoles, ROLE_RANK } from './policy-model-extractor.ts'
+
+/** Structural mirror of the kernel `IntraTenantRolePremise` members this attestation can emit. */
+export type AttestedRolePremise =
+  | {
+      readonly kind: 'role_defining_mutation'
+      readonly hostVerified: true
+      readonly operationKey: string
+      readonly requiredRole: string
+      readonly effectKind: 'role_change'
+      readonly changedField: string
+    }
+  | {
+      readonly kind: 'whitebox_guard'
+      readonly hostVerified: true
+      readonly operationKey: string
+      readonly requiredRole: string
+      readonly scope: 'sibling'
+      readonly file: string
+      readonly line: number
+      readonly symbol: string
+      readonly guardPattern: string
+    }
+
+export type SiblingAttestationRejectReason =
+  | 'handler_not_found'
+  | 'sibling_not_found'
+  | 'sibling_not_privileged'
+  | 'not_same_scope'
+  | 'handler_not_weaker'
+
+export type SiblingRoleAttestation =
+  | {
+      readonly attested: true
+      readonly handlerRoles: readonly string[]
+      readonly siblingRoles: readonly string[]
+      readonly requiredRole: string
+      /** True only when the kernel accepts the premise as-is (the handler's OWN role-defining mutation). */
+      readonly kernelBindable: boolean
+      readonly premise: AttestedRolePremise
+      readonly file: string
+    }
+  | { readonly attested: false; readonly reason: SiblingAttestationRejectReason }
+
+export interface SiblingAttestationOptions {
+  /** Canonical operation key of the replayed probe (defaults to the handler's extracted route hint). */
+  readonly operationKey?: string
+  /** Prebuilt source index (skips the bounded repo walk). */
+  readonly index?: RepoSourceIndex
+}
+
+const no = (reason: SiblingAttestationRejectReason): SiblingRoleAttestation => ({
+  attested: false,
+  reason,
+})
+const rankOf = (role: string | undefined): number =>
+  role === undefined ? ROLE_RANK.length : ROLE_RANK.indexOf(role)
+
+/**
+ * Attest that `siblingRef` (symbol or route hint) enforces a stricter privileged role guard than `handlerRef` in the
+ * same scope. Fail-closed: unknown refs, unprivileged siblings, cross-scope pairs and equally guarded handlers attest
+ * nothing.
+ */
+export function attestSiblingRolePremise(
+  repoRoot: string,
+  handlerRef: string,
+  siblingRef: string,
+  opts: SiblingAttestationOptions = {},
+): SiblingRoleAttestation {
+  const model = extractPolicyModel({ repoRoot, ...(opts.index ? { index: opts.index } : {}) })
+  const is = (ref: string, sym: string, hint?: string): boolean =>
+    sym.toLowerCase() === ref.trim().toLowerCase() || hint === ref.trim()
+  const lead = model.missingGuardLeads.find(l => is(handlerRef, l.enclosingSymbol, l.routeHint))
+  const handlerRules = model.rules.filter(r => is(handlerRef, r.enclosingSymbol, r.routeHint))
+  const handlerFile =
+    lead?.file ??
+    handlerRules[0]?.file ??
+    model.guardLevelLeads.find(l => is(handlerRef, l.enclosingSymbol, l.routeHint))?.file
+  if (!handlerFile) return no('handler_not_found')
+  const siblingRules = model.rules.filter(r => is(siblingRef, r.enclosingSymbol, r.routeHint))
+  if (siblingRules.length === 0) return no('sibling_not_found')
+  const siblingRoles = rankRoles(privRoles(siblingRules.map(r => r.role)))
+  if (siblingRoles.length === 0) return no('sibling_not_privileged')
+  if (!siblingRules.some(r => r.file === handlerFile)) return no('not_same_scope')
+  const handlerRoles = rankRoles(privRoles(handlerRules.map(r => r.role)))
+  // Least-privileged role the sibling accepts: the actor must sit below it (conservative 0-FP direction).
+  const requiredRole = siblingRoles[siblingRoles.length - 1]!
+  if (rankOf(handlerRoles[handlerRoles.length - 1]) <= rankOf(requiredRole))
+    return no('handler_not_weaker')
+  const operationKey =
+    opts.operationKey ?? lead?.routeHint ?? handlerRules[0]?.routeHint ?? handlerRef.trim()
+  const sib = siblingRules[0]!
+  const premise: AttestedRolePremise =
+    lead?.reason === 'role_defining_mutation'
+      ? {
+          kind: 'role_defining_mutation',
+          hostVerified: true,
+          operationKey,
+          requiredRole,
+          effectKind: 'role_change',
+          changedField: 'role',
+        }
+      : {
+          kind: 'whitebox_guard',
+          hostVerified: true,
+          operationKey,
+          requiredRole,
+          scope: 'sibling',
+          file: sib.file,
+          line: sib.line,
+          symbol: sib.enclosingSymbol,
+          guardPattern: `${sib.guardKind} on ${sib.enclosingSymbol} requires ${siblingRoles.join('|')}`,
+        }
+  const kernelBindable = premise.kind === 'role_defining_mutation'
+  return {
+    attested: true,
+    handlerRoles,
+    siblingRoles,
+    requiredRole,
+    kernelBindable,
+    premise,
+    file: handlerFile,
+  }
+}

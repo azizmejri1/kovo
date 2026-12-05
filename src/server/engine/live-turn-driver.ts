@@ -26,17 +26,28 @@ import { createCassetteRecorder } from './cassette.ts'
 import type { ContextMessage } from './context-fork.ts'
 import { attachAssistantOutput } from './live-transcript-writer.ts'
 import type { InvestigatorAction, Option7TurnDriver, Option7TurnRequest } from './option7-coordinator.ts'
-import { expandOption7ToolSurface, PROVE_HYPOTHESIS_PI_TOOL } from './option7-prove-hypothesis.ts'
 import type { ProviderCircuitFailureKind } from './provider-circuit-breaker.ts'
 import { runProviderCircuit } from './run-provider-circuit.ts'
+import { RUN_SANDBOX_SCRIPT_PI_TOOL } from './sandbox-repl.ts'
+import { VERIFY_FINDING_PI_TOOL } from './tools/verify-finding.ts'
 import {
-  HTTP_SEND_TOOL, HMAC_SIGN_TOOL, RACE_BURST_TOOL, FORK_BRANCH_TOOL, VERIFY_CHAIN_TOOL, VERIFY_CORROBORATED_TOOL,
-  MINT_CANARY_TOOL, INSPECT_EXCHANGE_TOOL, VERIFY_CLAIM_TOOL, RUN_EXPERIMENT_TOOL,
-  CHECK_CANARY_TOOL, BROWSER_VERIFY_TOOL, SUBMIT_VERIFY_SCRIPT_TOOL, SUBMIT_SPECIALIST_LEADS_TOOL, READ_SOURCE_TOOL,
-  GREP_SOURCE_TOOL, REPO_BASH_TOOL, CODE_GRAPH_TOOL, READ_APP_FILES_TOOL, SUBMIT_WHITEBOX_HYPOTHESES_TOOL,
+  HTTP_SEND_TOOL,
+  INSPECT_EXCHANGE_TOOL,
+  SPAWN_WORKER_TOOL,
+  CLAIM_WORK_TOOL,
+  REPO_SEARCH_TOOL,
+  RECORD_RECIPE_TOOL,
+  HMAC_SIGN_TOOL,
+  RACE_BURST_TOOL,
+  MINT_CANARY_TOOL,
+  CHECK_CANARY_TOOL,
+  BROWSER_VERIFY_TOOL,
+  READ_SOURCE_TOOL,
+  GREP_SOURCE_TOOL,
+  REPO_BASH_TOOL,
+  CODE_GRAPH_TOOL,
   COMPLETE_TOOL,
 } from './tools/registry.ts'
-import { toolNamesFor } from './tools/index.ts'
 import { readEngineRunConfig } from '../core/config/index.ts'
 
 export interface V9TurnTimeoutOverrides {
@@ -85,12 +96,9 @@ const PLANNER_TOTAL_MS = 75_000
 const MAX_TURN_TOTAL_MS = 180_000
 const ZERO_USAGE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }
 
-/** True for one-shot planner/specialist turns whose prompts must never poison normal exploration turns. */
+/** True for empty-tool turns whose prompts must never poison normal exploration turns. */
 export function isOneShotPlannerRequest(req: Pick<Option7TurnRequest, 'asset' | 'toolNames'>): boolean {
-  return req.asset.assetId === 'asset_whitebox_planner'
-    || req.asset.assetId.startsWith('asset_specialist_')
-    || req.toolNames.length === 0
-    || (req.toolNames.length === 1 && toolNamesFor('one_shot').includes(req.toolNames[0]!))
+  return req.toolNames.length === 0
 }
 
 /**
@@ -106,22 +114,34 @@ export function computeV9MaxGlobalTurns(maxDurationMs?: number, budgetUsd?: numb
 
 /** Provider tool schemas (declared once in the tool registry; a static list so the seam guard resolves every name). */
 export const OPTION7_PI_TOOLS: readonly Tool[] = [
-  HTTP_SEND_TOOL, HMAC_SIGN_TOOL, RACE_BURST_TOOL, FORK_BRANCH_TOOL, VERIFY_CHAIN_TOOL, VERIFY_CORROBORATED_TOOL, MINT_CANARY_TOOL,
-  INSPECT_EXCHANGE_TOOL, VERIFY_CLAIM_TOOL, RUN_EXPERIMENT_TOOL, CHECK_CANARY_TOOL, BROWSER_VERIFY_TOOL,
-  SUBMIT_VERIFY_SCRIPT_TOOL, SUBMIT_SPECIALIST_LEADS_TOOL, READ_SOURCE_TOOL, GREP_SOURCE_TOOL, REPO_BASH_TOOL, CODE_GRAPH_TOOL,
-  READ_APP_FILES_TOOL, SUBMIT_WHITEBOX_HYPOTHESES_TOOL, PROVE_HYPOTHESIS_PI_TOOL, COMPLETE_TOOL,
+  HTTP_SEND_TOOL,
+  INSPECT_EXCHANGE_TOOL,
+  RUN_SANDBOX_SCRIPT_PI_TOOL,
+  VERIFY_FINDING_PI_TOOL,
+  SPAWN_WORKER_TOOL,
+  CLAIM_WORK_TOOL,
+  REPO_SEARCH_TOOL,
+  RECORD_RECIPE_TOOL,
+  HMAC_SIGN_TOOL,
+  RACE_BURST_TOOL,
+  MINT_CANARY_TOOL,
+  CHECK_CANARY_TOOL,
+  BROWSER_VERIFY_TOOL,
+  READ_SOURCE_TOOL,
+  GREP_SOURCE_TOOL,
+  REPO_BASH_TOOL,
+  CODE_GRAPH_TOOL,
+  COMPLETE_TOOL,
 ]
 
-/**
- * Turn request with an explicit tool-surface mode. `expand` (default `true`) runs the authoritative
- * `expandOption7ToolSurface` (proof-host companions, `prove_hypothesis`); `expand: false` offers EXACTLY `toolNames`
- * for callers that only execute their own closed tool set (Tier-2 proof synthesis, hunters) so the model is never shown a
- * tool its caller would drop. Wrappers that spread the request (`{ ...req }`) carry the flag through unchanged.
- */
+/** Turn request with an explicit tool-surface mode (`expand: false` offers `toolNames` verbatim). */
 export interface Option7SurfaceTurnRequest extends Option7TurnRequest { readonly expand?: boolean }
-/** Model-visible tool names for one turn: the single authoritative `expandOption7ToolSurface` (static proof surface incl. `prove_hypothesis`); `expand: false` => exactly `toolNames`. */
+/** Static C17 surface: when any verification/probe tool is offered and `expand` is true, always include `inspect_exchange` + `verify_finding`. */
 export function expandOption7ToolNames(toolNames: readonly string[], expand = true): string[] {
-  return expand ? expandOption7ToolSurface(toolNames) : [...new Set(toolNames)]
+  const unique = [...new Set(toolNames)]
+  if (!expand || unique.length === 0) return unique
+  if (!unique.some(t => t === 'http_send' || t === 'run_sandbox_script' || t === 'verify_finding')) return unique
+  return [...new Set([...unique, 'inspect_exchange', 'verify_finding'])]
 }
 /** Provider tool schemas offered on one turn (declared `OPTION7_PI_TOOLS` filtered by the turn surface; empty turn => none). */
 export function option7ActiveTools(toolNames: readonly string[], expand = true): Tool[] {
@@ -499,9 +519,7 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
     const oneShotPlanner = isOneShotPlannerRequest(req)
     const sendReq = oneShotPlanner ? req : guardKvPrefix(req)
     const activePool = req.role === 'reasoning' && deps.reasoningPool && deps.reasoningPool.length > 0 ? deps.reasoningPool : deps.pool
-    const sessionKey = oneShotPlanner
-      ? `kovo:${deps.run.id}:v9:${req.asset.assetId}:${req.branchId}`
-      : `kovo:${deps.run.id}:v9:${req.asset.assetId}`
+    const sessionKey = `kovo:${deps.run.id}:v9:${req.asset.assetId}:${req.branchId}`
     const { ordered, allOpenFallback } = circuitRouter.orderCandidates(activePool, oneShotPlanner ? undefined : { sessionId: sessionKey })
     if (allOpenFallback && ordered.length > 1) noteAllCooling(req, ordered.map(c => c.id))
     const single = ordered.length === 1

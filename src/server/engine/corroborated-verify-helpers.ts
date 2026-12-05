@@ -189,9 +189,24 @@ export function corroboratedVerifyEventParams(
   }
 }
 
-/** Worker `verify_corroborated` args -> typed request, or the INVALID_TOOL_ARGS reason. Exchange ids go through `resolveId`. */
-export function parseVerifyCorroboratedAction(
-  action: Extract<InvestigatorAction, { tool: 'verify_corroborated' }>,
+export interface VerifyCorroboratedAction {
+  readonly tool: 'verify_corroborated'
+  readonly kind: 'sca_corroborated_cve' | 'signed_url_upload_policy' | 'xff_ratelimit_bypass'
+  readonly advisoryId?: string
+  readonly packageName?: string
+  readonly expectedRoutePattern?: string
+  readonly handlerFile?: string
+  readonly handlerSymbol?: string
+  readonly liveExchangeId?: string
+  readonly negativeControlExchangeId?: string
+  readonly baselineExchangeIds?: readonly string[]
+  readonly spoofedExchangeId?: string
+  readonly spoofedFollowUpExchangeId?: string
+  readonly postSpoofControlExchangeId?: string
+}
+
+function parseVerifyCorroboratedAction(
+  action: VerifyCorroboratedAction,
   resolveId: (raw: unknown) => string,
 ): { readonly req: CorroboratedVerifyRequest } | { readonly error: string } {
   const str = (raw: unknown): string => (typeof raw === 'string' ? raw.trim() : '')
