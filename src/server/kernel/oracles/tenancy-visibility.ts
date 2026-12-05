@@ -1,7 +1,7 @@
 /** V10-P2 tenancy visibility + FactGraph bridge (tenancy/RBAC oracles); pure, sync, fail-closed. */
 import { buildEvidenceFactGraph } from '../fact-graph/builder.ts'
 import {
-  detectShareOrGrantSignals, isAuthDenied, isHttpDeniedOrNotFound, isNotFoundOutcome,
+  detectShareOrGrantSignals, hasShareOrGrantInput, isAuthDenied, isHttp2xx, isHttpDeniedOrNotFound, isNotFoundOutcome,
 } from '../fact-graph/predicates.ts'
 import type { EvidenceFactGraph, FactExchange, MintedCanaryInput, RawFactExchangeInput } from '../fact-graph/types.ts'
 
@@ -341,12 +341,104 @@ export function objectHasPublicShareIntent(node: unknown, depth = 0, res?: Nouns
   }
   return false
 }
-/** `detectShareOrGrantSignals` + RC-1 polarity; routed path nouns (`/cards/:id`) never read as UI layout nouns. */
-export function isShareOrGrantFact(fact: FactExchange, explicitFlag = false, includeResponse = false): boolean {
+/**
+ * `detectShareOrGrantSignals` + RC-1 polarity; routed path nouns (`/cards/:id`) never read as UI layout nouns.
+ * BH4-01: with `victimId`, the response is scanned only over the victim object's subtree (+ its ancestors' scalars),
+ * where scalar caller-relation metadata (`permission: 0`, `access: "proxy"`, `role: "member"`) is not a share; an
+ * unresolvable subtree falls back to the full-response scan.
+ */
+export function isShareOrGrantFact(fact: FactExchange, explicitFlag?: boolean, includeResponse = false, victimId: string | null = null): boolean {
   const pathPart = fact.pathAndQuery.split('?', 1)[0] ?? ''
-  if (explicitFlag || isShareSegment(pathPart) || isShareSegment(fact.opId)) return true
-  if (detectShareOrGrantSignals(fact, includeResponse).some(s => s !== 'path_share_grant')) return true
+  if (explicitFlag === true || isShareSegment(pathPart) || isShareSegment(fact.opId)) return true
+  const scope = includeResponse && victimId ? victimResponseScope(fact.responseJson, victimId) : null
+  const fullResponse = includeResponse && scope === null
+  if (detectShareOrGrantSignals(fact, fullResponse).some(s => s !== 'path_share_grant')) return true
   const res = new Set(splitKeyTokens(`${pathPart} ${fact.opId}`).map(sing))
   const hit = (j: unknown): boolean => objectHasShareKey(j, 0, res) || objectHasPublicShareIntent(j, 0, res)
-  return hit(fact.requestJson) || (includeResponse && hit(fact.responseJson))
+  if (hit(fact.requestJson) || (fullResponse && hit(fact.responseJson))) return true
+  return scope !== null && responseScopeHasShare(scope, res)
+}
+
+const SAFE_READ_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS'])
+/**
+ * BH4-02: an intervening share/grant must have succeeded (2xx or semantic `ok`, never a typed/clean refusal) and be
+ * state-changing: safe reads count only on share/join/accept/redeem routes (mirrors `interveningMutations`).
+ */
+export function isEffectiveGrant(fact: FactExchange, explicitFlag?: boolean): boolean {
+  if (!(isHttp2xx(fact.status) || fact.semanticOutcome === 'ok') || fact.hasTypedDenialError || isDeniedOrNotFoundFact(fact)) return false
+  if (fact.semanticOutcome === 'invalid' && !fact.isSubstantive) return false
+  const pathPart = fact.pathAndQuery.split('?', 1)[0] ?? ''
+  const safeRead = SAFE_READ_METHODS.has(fact.method.trim().toUpperCase()) || (fact.transport !== 'rest' && fact.isReadOperation)
+  if (safeRead && explicitFlag !== true && !SHARE_GRANT_SEG_A_RE.test(pathPart) && !SHARE_GRANT_SEG_A_RE.test(fact.opId)) return false
+  return isShareOrGrantFact(fact, explicitFlag, false)
+}
+
+const VICTIM_ID_KEYS: ReadonlySet<string> = new Set(['id', 'uuid', 'resourceid', 'objectid', 'recordid', 'entityid', 'itemid'])
+const ownsId = (rec: Record<string, unknown>, id: string): boolean => Object.entries(rec).some(([k, v]) =>
+  VICTIM_ID_KEYS.has(k.toLowerCase().replace(/[_-]/g, '')) && (typeof v === 'string' || typeof v === 'number') && String(v).trim() === id)
+const isScalar = (v: unknown): boolean => v === null || typeof v !== 'object'
+/** Innermost object owning `id`, plus the scalar (and scalar-array) fields of its ancestors; siblings excluded. */
+function victimResponseScope(node: unknown, id: string, d = 0): unknown[] | null {
+  if (d > 8 || !node || typeof node !== 'object') return null
+  if (Array.isArray(node)) {
+    for (const x of node) { const h = victimResponseScope(x, id, d + 1); if (h) return h }
+    return null
+  }
+  const rec = node as Record<string, unknown>
+  for (const v of Object.values(rec)) {
+    if (!v || typeof v !== 'object') continue
+    const h = victimResponseScope(v, id, d + 1)
+    if (!h) continue
+    const own: Record<string, unknown> = {}
+    for (const [k, x] of Object.entries(rec)) if (isScalar(x) || (Array.isArray(x) && x.every(isScalar))) own[k] = x
+    h.push(own)
+    return h
+  }
+  return ownsId(rec, id) ? [rec] : null
+}
+/** Caller-relation keys: scalars here describe the reader's own access, never a cross-tenant grant. */
+const CALLER_RELATION_KEYS: ReadonlySet<string> = new Set(['permission', 'permissions', 'role', 'roles', 'access', 'acl'])
+const STRONG_SHARE_STEMS: readonly string[] = Object.freeze(['share', 'grant', 'collaborat', 'invite'])
+const PUBLICISH_TOKENS: ReadonlySet<string> = new Set(['public', 'anyone', 'everyone', 'anonymous', 'anon', 'unauthenticated', 'world', 'all'])
+const publicishScalar = (v: unknown): boolean => typeof v === 'string' && splitKeyTokens(v).some(t => PUBLICISH_TOKENS.has(t))
+function nonEmptyGrantValue(v: unknown): boolean {
+  if (typeof v === 'boolean') return v
+  if (typeof v === 'number') return v !== 0
+  if (typeof v === 'string') { const s = v.trim(); return s.length > 0 && !PRIVATE_VALUE_RE.test(s) }
+  if (Array.isArray(v)) return v.length > 0
+  return Boolean(v && typeof v === 'object' && Object.keys(v as Record<string, unknown>).length > 0)
+}
+/** Caller-relation value: public-ish scalars, grantee-entry arrays, a non-empty `acl`, or a nested grantee list. */
+function callerRelationIsShare(norm: string, v: unknown): boolean {
+  if (isScalar(v)) return publicishScalar(v)
+  if (norm === 'acl') return nonEmptyGrantValue(v)
+  if (Array.isArray(v)) return v.some(x => publicishScalar(x) || (Boolean(x) && typeof x === 'object' && nonEmptyGrantValue(x)))
+  return Object.values(v as Record<string, unknown>).some(x => Array.isArray(x) && x.length > 0)
+}
+/** Copy without caller-relation keys (judged by `callerRelationIsShare` instead of the generic share-list scanner). */
+function withoutCallerRelation(node: unknown, d = 0): unknown {
+  if (d > 8 || !node || typeof node !== 'object') return node
+  if (Array.isArray(node)) return node.map(x => withoutCallerRelation(x, d + 1))
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+    if (!CALLER_RELATION_KEYS.has(k.toLowerCase().replace(/[_-]/g, ''))) out[k] = withoutCallerRelation(v, d + 1)
+  }
+  return out
+}
+function responseNodeHasShare(node: unknown, depth: number, res: Nouns): boolean {
+  if (depth > 6 || !node || typeof node !== 'object') return false
+  if (Array.isArray(node)) return node.some(item => responseNodeHasShare(item, depth + 1, res))
+  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+    const norm = k.toLowerCase().replace(/[_-]/g, '')
+    if (visibilityValueIsPublic(k, v, res) === true) return true
+    if (CALLER_RELATION_KEYS.has(norm)) {
+      if (callerRelationIsShare(norm, v)) return true
+    } else if ((SHARE_GRANT_KEYS.has(norm) || STRONG_SHARE_STEMS.some(stem => norm.includes(stem))) && nonEmptyGrantValue(v)) return true
+    if (v && typeof v === 'object' && responseNodeHasShare(v, depth + 1, res)) return true
+  }
+  return false
+}
+/** Explicit visibility/public-boolean and non-empty share-list/grant signals inside the victim response scope. */
+function responseScopeHasShare(scope: readonly unknown[], res: Nouns): boolean {
+  return hasShareOrGrantInput({ requestJson: withoutCallerRelation(scope) }) || responseNodeHasShare(scope, 0, res)
 }

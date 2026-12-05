@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 78,
-    "totalBytes": 2480167,
+    "totalBytes": 2488724,
     "over35KB": 11,
     "over160CharLines": 481,
     "is2xxCopies": 0,
@@ -78,7 +78,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/fact-graph/predicates.ts": {
-      "bytes": 25956,
+      "bytes": 26392,
       "longLines": 0,
       "maxLineLength": 159,
       "is2xxCopies": 0,
@@ -204,7 +204,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/flow-canary.ts": {
-      "bytes": 16375,
+      "bytes": 17024,
       "longLines": 0,
       "maxLineLength": 158,
       "is2xxCopies": 0,
@@ -274,21 +274,21 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/tenancy-canary.ts": {
-      "bytes": 34181,
+      "bytes": 35561,
       "longLines": 0,
       "maxLineLength": 159,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/tenancy-secondary-fk.ts": {
-      "bytes": 35805,
+      "bytes": 35832,
       "longLines": 0,
       "maxLineLength": 159,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/tenancy-visibility.ts": {
-      "bytes": 20692,
+      "bytes": 26757,
       "longLines": 0,
       "maxLineLength": 148,
       "is2xxCopies": 0,

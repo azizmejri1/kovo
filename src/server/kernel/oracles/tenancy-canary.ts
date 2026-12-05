@@ -15,8 +15,9 @@ import {
   stripErrorSubtrees, targetsExactObject,
 } from './tenancy-secondary-fk.ts'
 import {
-  PUBLIC_TENANTS, boundedContains, buildOracleFactGraph, isAnonExchange, isDeniedOrNotFoundFact, isNamedTenant,
-  isShareOrGrantFact, normStr, oracleFactId, requestContainsLiteral, sameConcreteTarget, type OracleExchangeLike,
+  PUBLIC_TENANTS, ambiguousTarget, boundedContains, buildOracleFactGraph, isAnonExchange, isDeniedOrNotFoundFact,
+  isEffectiveGrant, isNamedTenant, isShareOrGrantFact, normStr, oracleFactId, requestContainsLiteral, sameConcreteTarget,
+  type OracleExchangeLike,
 } from './tenancy-visibility.ts'
 import { evaluateBoundaryWitness } from './boundary-witness.ts'
 
@@ -255,6 +256,15 @@ function objectBoundCanary(node: unknown, id: string, canary: string, d = 0): bo
   if (hasOwnId(rec, id)) return subtreeContainsCanary(rec, canary, d)
   return Object.values(rec).some(v => v && typeof v === 'object' && objectBoundCanary(v, id, canary, d + 1))
 }
+/** BH4-03: canonical unfiltered collection/search read whose data binds the seed canary to the victim object. */
+function isSeedCollectionProbe(
+  probe: TenancyCanaryExchange, pf: FactExchange, victimId: string, canary: string, gqlPartial: unknown,
+): boolean {
+  const last = pf.pathTemplate.split(/[?#]/, 1)[0]!.split('/').filter(Boolean).pop() ?? ''
+  if (/[:{[*]/.test(last[0] ?? '') || /[;#%]/.test(probe.path) || ambiguousTarget(probe.path)) return false
+  if ([probe.path, pf.pathAndQuery].some(s => s.includes(victimId)) || !isCanonicalUnfilteredReadSingle(probe, pf, [victimId, canary])) return false
+  return objectBoundCanary(gqlPartial ?? stripErrorSubtrees(pf.responseJson), victimId, canary)
+}
 function findDeniedControl(
   graph: EvidenceFactGraph, pool: readonly TenancyCanaryExchange[], probe: TenancyCanaryExchange, anchor: TenancyCanaryExchange,
   pf: FactExchange, victimT: string, attackerT: string, victimCanary: string, mode: TenancyCanaryMode, isBaseline = false,
@@ -365,7 +375,8 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
       ? (requestContainsLiteral(anchorFact, input.victimCanary) || dataPayloadContainsCanary(anchor, anchorFact, input.victimCanary))
       : (isSubstantiveSuccess(anchorFact) && dataPayloadContainsCanary(anchor, anchorFact, input.victimCanary)))
   if (!anchorOk) return fail('victim_anchor_unverified', 'victim anchor unverified', ev)
-  if (isShareOrGrantFact(anchorFact, anchor.isShareOrGrantMutation === true, true)) return fail('victim_anchor_public_or_shared', 'anchor public/shared', ev)
+  const victimId = isBaseline ? input.victimCanary : innermostCanaryObjectId(stripErrorSubtrees(anchorFact.responseJson), input.victimCanary)
+  if (isShareOrGrantFact(anchorFact, anchor.isShareOrGrantMutation, true, victimId)) return fail('victim_anchor_public_or_shared', 'anchor public/shared', ev)
   if (!seqOrderValid(anchor, probe)) return fail('probe_precedes_victim_anchor', 'probe precedes victim anchor', ev)
   const gqlPartial = mode === 'read' && probeFact.transport === 'graphql' && isHttp2xx(probeFact.status) && probeFact.hasTypedDenialError
     ? gqlPartialSurvivingData(probeFact.responseJson) : null
@@ -395,15 +406,22 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
       return fail('mutation_canary_not_sent_by_attacker', 'write omitted mutationCanary', evRefl)
     }
   }
-  const victimId = isBaseline ? input.victimCanary : innermostCanaryObjectId(stripErrorSubtrees(anchorFact.responseJson), input.victimCanary)
   if (!victimId) return fail('victim_object_binding_missing', 'anchor lacks object id', evRefl)
-  if (!targetsExactObject(probe, victimId, probeFact, true)) return fail('probe_target_object_mismatch', 'probe target mismatch', evRefl)
+  // BH4-03: seed mode only (fresh 128-bit victim_seed) accepts a canonical unfiltered collection read binding the canary to the victim object.
+  const seedCollection = mode === 'read' && !isBaseline
+    && isSeedCollectionProbe(probe, probeFact, victimId, input.victimCanary, gqlPartial)
+  if (!seedCollection && !targetsExactObject(probe, victimId, probeFact, true)) return fail('probe_target_object_mismatch', 'probe target mismatch', evRefl)
+  if (seedCollection && isShareOrGrantFact(probeFact, false, true, victimId)) {
+    return fail('victim_anchor_public_or_shared', 'listed object is public/shared', ev)
+  }
   if (isBaseline) {
-    if (isShareOrGrantFact(probeFact, false, true)) return fail('victim_anchor_public_or_shared', 'probed object is public/shared', ev)
+    if (isShareOrGrantFact(probeFact, false, true, victimId)) return fail('victim_anchor_public_or_shared', 'probed object is public/shared', ev)
     const attPool = [...(input.attackerBaselineExchange ? [input.attackerBaselineExchange] : []), ...(input.controlExchanges ?? []), ...input.transcript]
     const seen = new Set<string>(), baselines: TenancyCanaryExchange[] = []
     for (const ex of attPool) {
       const ek = oracleFactId(ex); if (seen.has(ek) || ek === probeKey) continue; seen.add(ek)
+      // BH4-04: only pre-probe attacker reads can show prior visibility; a later crawl never retroactively vetoes.
+      if (!(ex.seq! < probe.seq!)) continue
       const ef = graph.exchangesById.get(ek); if (!ef || sameConcreteTarget(ef, probeFact)) continue
       if (!isAnonExchange(ex) && normStr(ex.actorTenant) === attackerTenant && ef.isReadOperation && isHttp2xx(ef.status)
         && (rawResponseContainsCanary(ex, victimId) || dataPayloadContainsCanary(ex, ef, victimId))) {
@@ -470,7 +488,7 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
     const ek = oracleFactId(ex); if (excluded.has(ek)) continue
     const ef = graph.exchangesById.get(ek); if (!ef) continue
     const withinEnd = typeof ex.seq !== 'number' || typeof endWindow.seq !== 'number' || ex.seq <= endWindow.seq
-    if (withinEnd && isShareOrGrantFact(ef, ex.isShareOrGrantMutation === true, false)) {
+    if (withinEnd && isEffectiveGrant(ef, ex.isShareOrGrantMutation)) {
       return fail('intervening_share_or_grant', `share/grant ${ex.exchangeId}`, { ...evPub, interveningShareFree: false })
     }
     if (!isBetweenSeq(ex, anchor, endWindow) || ef.semanticOutcome !== 'ok' || ef.hasTypedDenialError) continue

@@ -8,7 +8,7 @@ import type {
   TenancyCanaryEvidence, TenancyCanaryExchange, TenancyCanaryInput, TenancyCanaryMode, TenancyCanaryVerdict,
 } from './tenancy-canary.ts'
 import {
-  PUBLIC_TENANTS, ambiguousTarget, boundedContains, buildOracleFactGraph, isAnonExchange, isNamedTenant,
+  PUBLIC_TENANTS, ambiguousTarget, boundedContains, buildOracleFactGraph, isAnonExchange, isEffectiveGrant, isNamedTenant,
   isShareOrGrantFact, normStr, oracleFactId, requestContainsLiteral, safeSerialize, sameConcreteTarget,
 } from './tenancy-visibility.ts'
 
@@ -363,7 +363,7 @@ export function evaluateSecondaryFkWrite(
   const anchorOk = readChecks.isCanonicalSingle(anchor, anchorFact, [victimFkId]) && isHttp2xx(anchorFact.status)
     && anchorFact.semanticOutcome === 'ok' && !anchorFact.hasTypedDenialError && isSubstantiveSuccess(anchorFact) && victimObj !== null
   if (!anchorOk) return fail('victim_anchor_unverified', 'victim setup unverified', ev)
-  if (isShareOrGrantFact(anchorFact, anchor.isShareOrGrantMutation === true, true)) return fail('victim_anchor_public_or_shared', 'setup public/shared', ev)
+  if (isShareOrGrantFact(anchorFact, anchor.isShareOrGrantMutation, true, victimFkId)) return fail('victim_anchor_public_or_shared', 'setup public/shared', ev)
   if (victimObjBelongsToAttacker(victimObj, attackerTenant)) return fail('baseline_object_belongs_to_attacker', 'victim FK has attacker tenant', ev)
   if (!seqOrderValid(anchor, probe)) return fail('probe_precedes_victim_anchor', 'probe precedes setup', ev)
 
@@ -446,7 +446,7 @@ export function evaluateSecondaryFkWrite(
   }
   const afterData = stripErrorSubtrees(afterFact.responseJson)
   if (isVictimReadback) {
-    if (isShareOrGrantFact(beforeFact, false, true) || isShareOrGrantFact(afterFact, false, true)) {
+    if (isShareOrGrantFact(beforeFact, false, true, victimFkId) || isShareOrGrantFact(afterFact, false, true, victimFkId)) {
       return fail('victim_anchor_public_or_shared', 'victim readback public/shared', { ...ev, antiReflectionPassed: true })
     }
     const bound = findObjectById(afterData, victimFkId) !== null
@@ -479,7 +479,7 @@ export function evaluateSecondaryFkWrite(
   for (const ex of input.transcript) {
     const ek = oracleFactId(ex); if (excluded.has(ek)) continue
     const ef = graph.exchangesById.get(ek); if (!ef) continue
-    if (ex.seq! <= after.seq! && isShareOrGrantFact(ef, ex.isShareOrGrantMutation === true, false)) {
+    if (ex.seq! <= after.seq! && isEffectiveGrant(ef, ex.isShareOrGrantMutation)) {
       return fail('intervening_share_or_grant', `share/grant ${ex.exchangeId}`, { ...evPub, interveningShareFree: false })
     }
     if (isBetweenSeq(ex, before, after) && !ef.isReadOperation && (isHttp2xx(ef.status) || (ef.semanticOutcome === 'ok' && !ef.hasTypedDenialError))) {
