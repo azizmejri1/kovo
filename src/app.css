@@ -80,9 +80,11 @@ button, select {
   font-weight: 500;
   white-space: nowrap;
 }
-/* Hover only on devices that really hover, so taps never leave a sticky fill. */
+/* Hover only on devices that really hover, so taps never leave a sticky fill.
+   Lift toward --fg (never --sunk, which is darker than the page in dark mode);
+   `background-color` (not the shorthand) so Tailwind `bg-*` utilities still win. */
 @media (hover: hover) and (pointer: fine) {
-  button:where(:hover) { background: var(--sunk); }
+  button:where(:hover) { background-color: color-mix(in oklab, var(--raise), var(--fg) 6%); }
 }
 /* Press feedback for every enabled bare button; (0,0,1) so `scale-*` /
    `active:scale-*` utilities can opt wide rows out. Reduced motion disables it. */
@@ -249,10 +251,16 @@ button:where([data-slot=dropdown-menu-trigger][data-popup-open]) {
 .state[data-status=complete] i, .state[data-status=approved] i, .state[data-status=confirmed] i, .state[data-status=fixed] i, .state[data-status=closed] i { background: var(--ok); }
 .state[data-status=running], .state[data-status="Threat model"], .state[data-status=Investigation], .state[data-status=Verification], .state[data-status=Discovery] { color: var(--accent); }
 .state[data-status=running] i, .state[data-status="Threat model"] i, .state[data-status=Investigation] i, .state[data-status=Verification] i, .state[data-status=Discovery] i { background: var(--accent); }
-.state[data-status=failed], .state[data-status=paused], .state[data-status=budget_paused], .state[data-status=waiting_approval], .state[data-status=half_open], .state[data-status=inconclusive], .state[data-status="Awaiting scope approval"] { color: var(--warn); }
-.state[data-status=failed] i, .state[data-status=paused] i, .state[data-status=budget_paused] i, .state[data-status=waiting_approval] i, .state[data-status=half_open] i, .state[data-status=inconclusive] i, .state[data-status="Awaiting scope approval"] i { background: var(--warn); }
-.state[data-status=reproduced], .state[data-status=open], .state[data-status=denied], .state[data-status=tainted] { color: var(--bad); }
-.state[data-status=reproduced] i, .state[data-status=open] i, .state[data-status=denied] i, .state[data-status=tainted] i { background: var(--bad); }
+/* Warning labels use the AA text token; the dot keeps the brighter --warn (3:1 non-text). */
+.state[data-status=paused], .state[data-status=budget_paused], .state[data-status=waiting_approval],
+.state[data-status=half_open], .state[data-status=inconclusive], .state[data-status="Awaiting scope approval"] { color: var(--warn-text); }
+.state[data-status=paused] i, .state[data-status=budget_paused] i, .state[data-status=waiting_approval] i,
+.state[data-status=half_open] i, .state[data-status=inconclusive] i,
+.state[data-status="Awaiting scope approval"] i { background: var(--warn); }
+.state[data-status=failed], .state[data-status=reproduced], .state[data-status=open],
+.state[data-status=denied], .state[data-status=tainted] { color: var(--bad); }
+.state[data-status=failed] i, .state[data-status=reproduced] i, .state[data-status=open] i,
+.state[data-status=denied] i, .state[data-status=tainted] i { background: var(--bad); }
 
 /* Touch devices: 16px fields so iOS Safari never zooms the viewport on focus,
    and a 44px checkbox hit area (visual size unchanged). */
