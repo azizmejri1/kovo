@@ -191,7 +191,8 @@ function recorder(origin: string): Recorder {
   let seq = 0
   return {
     async send(req, actor, credential) {
-      const auth = actor && !credential ? { authorization: `Bearer ${actor.token}` } : {}
+      const auth: Record<string, string> =
+        actor && !credential ? { authorization: `Bearer ${actor.token}` } : {}
       const res = await fetch(`${origin}${req.path}`, {
         method: req.method,
         headers: { ...req.headers, ...auth, ...credential },
