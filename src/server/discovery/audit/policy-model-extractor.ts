@@ -27,6 +27,7 @@ import {
 import { builderGuardHits, collectBuilderGuardRoles } from './policy-builder-guards.ts' // `role_procedure`: structural `.use()` builders
 import { residualDenyText, type RoleLadder } from './sink-callgraph-binder.ts' // C21 privilege-tier lattice
 import { collectTrpcRouterKeys } from './trpc-router-keys.ts' // split-file tRPC router keys
+import { applyGoRouteTable, goRouteSiblingReads } from './policy-go-routes.ts' // Go route-group table -> METHOD /full/path
 
 export type PolicyLanguage = 'typescript' | 'python' | 'ruby' | 'go' | 'php' | 'java'
 export type PolicyGuardKind = 'role_decorator' | 'permission_decorator' | 'role_call' | 'ability_check' | 'role_comparison' | 'role_flag'
@@ -357,7 +358,7 @@ function multiLineTsMethodName(lines: readonly string[], i: number): string | un
 interface ClassInfo { readonly name: string; readonly start: number; readonly end: number; readonly ext: string; readonly prefix?: string }
 interface Unit {
   readonly name: string; readonly file: string; readonly lang: PolicyLanguage; readonly start: number; readonly end: number; readonly deco: number
-  readonly cls?: string; readonly resource: string; readonly isPrivate: boolean; readonly policyClass: boolean; readonly handlerLike: boolean
+  readonly cls?: string; readonly resource: string; readonly isPrivate: boolean; readonly policyClass: boolean; handlerLike: boolean
   readonly isServerAction: boolean; readonly mutatesRole: boolean; readonly denySignal: boolean; readonly tokens: ReadonlySet<string>
   guards: Guard[]; routeHint?: string; nextActionId?: string; ambiguous?: boolean
 }
@@ -679,6 +680,7 @@ export function extractPolicyModel(input: {
         .filter((g, k, all) => all.findIndex(o => o.line === g.line && o.roles.join() === g.roles.join() && (o.action ?? '') === (g.action ?? '')) === k)
     }
   }
+  const goBound = applyGoRouteTable(units, index.files, (ids, a) => privRoles(rankRoles([...ids.flatMap(rolesInName), ...rolesInArgs(a)])))
   // Rules.
   const rules: PolicyRule[] = []
   for (const u of units) {
@@ -723,13 +725,15 @@ export function extractPolicyModel(input: {
         evidenceSummary: `${g.kind} on ${u.name} requires ${urPriv(u).join('|')}`,
       })
     }
-    for (const c of priv) {
+    const goReads = goRouteSiblingReads(hs, guarded, goBound) // unguarded GET on a stem whose mutations are all role-guarded
+    for (const c of new Set([...priv, ...goReads])) {
       if (c.guards.length || c.denySignal || c.ambiguous) continue
       const sibs = guarded.filter(u => u !== c), guardedPriv = sibs.filter(isPriv).length
       if (!sibs.length) continue
       const share = guardedPriv / Math.max(1, priv.length - 1)
       const reason = c.mutatesRole ? 'role_defining_mutation' as const : 'privileged_sibling_divergence' as const
-      const confidence = c.mutatesRole || (sibs.length >= 3 && guardedPriv >= 2 && share >= 0.6) ? 'high' as const
+      const confidence = goReads.has(c) && !priv.includes(c) ? 'medium' as const
+        : c.mutatesRole || (sibs.length >= 3 && guardedPriv >= 2 && share >= 0.6) ? 'high' as const
         // 1-guarded-sibling rule: one owner/admin-guarded sibling mutation suffices for a clearly privileged tenant-level action.
         : (sibs.length >= 2 && guardedPriv >= 1) || (isTenantPriv(c) && sibs.some(isMutation)) ? 'medium' as const : undefined
       if (!confidence) continue

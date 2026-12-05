@@ -1,0 +1,402 @@
+/**
+ * Go route-group grammar for the policy model extractor (framework grammar only, no target-app identifiers).
+ *
+ * Resolves every Go route registration to a full `METHOD /joined/path` template plus the handler symbol it binds,
+ * walking nested route groups across the common router shapes:
+ *
+ *   - Macaron-style `r.Group("/p", func(sub T) { ... }, mw...)` (middleware before or after the func literal);
+ *   - chi `r.Route("/p", func(r chi.Router) { r.Use(mw); r.Get(...) })` (`Use` applies to later registrations);
+ *   - Gin / Echo `g := r.Group("/p", mw...); g.GET(...)` (assigned group variables chain their parent prefix).
+ *
+ * Local middleware aliases (`guard := mw.SomethingAdmin(cfg)`) resolve to their defining expression. Roles come from
+ * the caller-supplied `rolesOf` (the extractor's role vocabulary), so authentication-only middleware yields none.
+ */
+import type { RepoSourceFile } from './data-access-obligations.ts'
+
+/** One Go route registration with its joined path and the privileged roles its group / route middleware requires. */
+export interface GoRouteBinding {
+  readonly method: string
+  readonly path: string
+  readonly symbol: string
+  readonly qualifier?: string
+  readonly roles: readonly string[]
+  readonly file: string
+  readonly line: number
+  readonly text: string
+}
+/** Privileged roles implied by a middleware expression: callee identifiers + the raw argument text. */
+export type GoRolesOf = (calleeIdents: readonly string[], argText: string) => readonly string[]
+
+type Span = readonly [number, number]
+interface GroupNode {
+  readonly idx: number
+  readonly receiver: string
+  readonly assigned?: string
+  readonly body?: Span
+  readonly param?: string
+  readonly rel: string
+  readonly roles: readonly string[]
+}
+interface Ctx {
+  readonly prefix: string
+  readonly roles: readonly string[]
+}
+interface UseCall {
+  readonly idx: number
+  readonly receiver: string
+  readonly roles: readonly string[]
+}
+
+const GROUP_RE = /(?:\b(\w+)\s*:?=\s*)?\b(\w+)\s*\.\s*(?:Group|Route)\s*\(/g
+const USE_RE = /\b(\w+)\s*\.\s*Use\s*\(/g
+const ROUTE_RE =
+  /(\w+|\))\s*\.\s*(Get|Post|Put|Patch|Delete|Head|Options|Any|GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|Handle|HandleFunc)\s*\(/g
+const ALIAS_RE = /\b(\w+)\s*(?::=|=(?!=))\s*([^\n;]+)/g
+const IDENT_RE = /[A-Za-z_]\w*/g
+const PARAM_SEG_RE = /^(?::|\*|\{|<)/
+
+const uniq = <T>(xs: readonly T[]): T[] => [...new Set(xs)]
+const idents = (s: string): string[] => s.match(IDENT_RE) ?? []
+const joinPath = (...parts: readonly string[]): string =>
+  `/${parts
+    .flatMap(p => p.split('/'))
+    .filter(Boolean)
+    .join('/')}`
+
+/** Blank out string interiors and comments (same length, newlines kept) so brackets / calls are structural. */
+export function maskGoSource(text: string): string {
+  const out = [...text]
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!
+    if (ch === '/' && text[i + 1] === '/') {
+      for (; i < text.length && text[i] !== '\n'; i += 1) out[i] = ' '
+    } else if (ch === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2)
+      const stop = end < 0 ? text.length : end + 2
+      for (; i < stop; i += 1) if (text[i] !== '\n') out[i] = ' '
+      i -= 1
+    } else if (ch === '"' || ch === '`' || ch === "'") {
+      for (i += 1; i < text.length && text[i] !== ch; i += 1) {
+        if (ch !== '`' && text[i] === '\\') out[i++] = ' '
+        if (ch !== '`' && text[i] === '\n') break
+        if (text[i] !== '\n') out[i] = ' '
+      }
+    }
+  }
+  return out.join('')
+}
+
+/** Index of the bracket matching the opener at `open` in masked source (or the text end when unbalanced). */
+function matchClose(masked: string, open: number): number {
+  let depth = 0
+  for (let i = open; i < masked.length; i += 1) {
+    const ch = masked[i]
+    if (ch === '(' || ch === '[' || ch === '{') depth += 1
+    else if (ch === ')' || ch === ']' || ch === '}') {
+      depth -= 1
+      if (depth === 0) return i
+    }
+  }
+  return masked.length
+}
+
+/** Top-level comma-separated argument spans between `open` (exclusive) and `close` (exclusive). */
+function splitArgs(masked: string, open: number, close: number): Span[] {
+  const spans: Span[] = []
+  let depth = 0
+  let start = open + 1
+  for (let i = open + 1; i < close; i += 1) {
+    const ch = masked[i]
+    if (ch === '(' || ch === '[' || ch === '{') depth += 1
+    else if (ch === ')' || ch === ']' || ch === '}') depth -= 1
+    else if (ch === ',' && depth === 0) {
+      spans.push([start, i])
+      start = i + 1
+    }
+  }
+  if (masked.slice(start, close).trim()) spans.push([start, close])
+  return spans
+}
+
+/** Value of a Go string literal argument, or undefined when the argument is not a literal. */
+function literalOf(text: string, [s, e]: Span): string | undefined {
+  const t = text.slice(s, e).trim()
+  return (t.startsWith('"') && t.endsWith('"')) || (t.startsWith('`') && t.endsWith('`'))
+    ? t.slice(1, -1)
+    : undefined
+}
+
+/** Body span + first parameter name of a `func(p T) { ... }` literal argument. */
+function funcLiteral(masked: string, [s, e]: Span): { body: Span; param?: string } | undefined {
+  const t = masked.slice(s, e)
+  const lead = t.length - t.trimStart().length
+  if (!t.trimStart().startsWith('func')) return undefined
+  const paren = masked.indexOf('(', s + lead)
+  if (paren < 0 || paren >= e) return undefined
+  const pClose = matchClose(masked, paren)
+  const brace = masked.indexOf('{', pClose)
+  if (brace < 0 || brace >= e) return undefined
+  const param = idents(masked.slice(paren + 1, pClose))[0]
+  return { body: [brace, matchClose(masked, brace)], ...(param ? { param } : {}) }
+}
+
+/** Callee identifiers outside any parentheses of an expression (`mw.Foo(cfg)` -> `mw`, `Foo`). */
+function calleeIdents(expr: string): string[] {
+  let depth = 0
+  let outer = ''
+  for (const ch of expr) {
+    if (ch === '(' || ch === '[' || ch === '{') depth += 1
+    else if (ch === ')' || ch === ']' || ch === '}') depth -= 1
+    outer += depth === 0 && ch !== ')' && ch !== ']' && ch !== '}' ? ch : ' '
+  }
+  return idents(outer)
+}
+
+/** Roles of one middleware expression, following local alias assignments (cycle-safe). */
+function exprRoles(
+  expr: string,
+  aliases: ReadonlyMap<string, string>,
+  rolesOf: GoRolesOf,
+  seen: Set<string>,
+): string[] {
+  const callee = calleeIdents(expr)
+  const open = expr.indexOf('(')
+  const own = [...rolesOf(callee, open >= 0 ? expr.slice(open) : '')]
+  for (const id of idents(expr)) {
+    const def = aliases.get(id)
+    if (def === undefined || seen.has(id)) continue
+    seen.add(id)
+    own.push(...exprRoles(def, aliases, rolesOf, seen))
+  }
+  return uniq(own)
+}
+
+const lineAt = (text: string, idx: number): number => text.slice(0, idx).split('\n').length
+
+/** Walk one Go file into route bindings. */
+function fileRoutes(f: RepoSourceFile, rolesOf: GoRolesOf): GoRouteBinding[] {
+  const { text } = f
+  const masked = maskGoSource(text)
+  const aliases = new Map<string, string>()
+  for (const m of masked.matchAll(ALIAS_RE)) {
+    const rhs = m[2]!.trim()
+    if (!/\.\s*(?:Group|Route)\s*\(/.test(rhs) && !rhs.startsWith('func'))
+      aliases.set(
+        m[1]!,
+        text.slice(m.index + m[0].length - m[2]!.length, m.index + m[0].length).trim(),
+      )
+  }
+  const roles = (s: Span): string[] =>
+    exprRoles(text.slice(s[0], s[1]), aliases, rolesOf, new Set())
+  const topFuncAt = (idx: number): number => masked.lastIndexOf('\nfunc ', idx)
+  const uses: UseCall[] = []
+  for (const m of masked.matchAll(USE_RE)) {
+    const open = m.index + m[0].length - 1
+    uses.push({
+      idx: m.index,
+      receiver: m[1]!,
+      roles: splitArgs(masked, open, matchClose(masked, open)).flatMap(roles),
+    })
+  }
+  const groups: Array<GroupNode & { ctx: Ctx }> = []
+  /** Prefix + roles in force for a call on `receiver` at `idx` (assigned group var, enclosing group body, `Use`). */
+  const ctxAt = (idx: number, receiver: string): Ctx => {
+    const viaVar = groups
+      .filter(g => g.assigned === receiver && g.idx < idx && topFuncAt(g.idx) === topFuncAt(idx))
+      .pop()
+    const body = groups.filter(g => g.body && g.body[0] < idx && idx < g.body[1]).pop()
+    const base = viaVar?.ctx ?? body?.ctx ?? { prefix: '', roles: [] }
+    const from = viaVar?.idx ?? body?.body?.[0] ?? topFuncAt(idx)
+    const scopeBody = (u: UseCall): boolean =>
+      groups.filter(g => g.body && g.body[0] < u.idx && u.idx < g.body[1]).pop() === body
+    const used = uses.filter(
+      u =>
+        u.receiver === receiver &&
+        from < u.idx &&
+        u.idx < idx &&
+        topFuncAt(u.idx) === topFuncAt(idx) &&
+        scopeBody(u),
+    )
+    return { prefix: base.prefix, roles: uniq([...base.roles, ...used.flatMap(u => u.roles)]) }
+  }
+  for (const m of masked.matchAll(GROUP_RE)) {
+    const open = m.index + m[0].length - 1
+    const args = splitArgs(masked, open, matchClose(masked, open))
+    const rel = args[0] ? literalOf(text, args[0]) : undefined
+    if (rel === undefined) continue
+    let fn: ReturnType<typeof funcLiteral>
+    const mw: string[] = []
+    for (const a of args.slice(1)) {
+      const lit = funcLiteral(masked, a)
+      if (lit) fn = lit
+      else mw.push(...roles(a))
+    }
+    const parent = ctxAt(m.index, m[2]!)
+    const node: GroupNode = {
+      idx: m.index,
+      receiver: m[2]!,
+      rel,
+      roles: mw,
+      ...(m[1] ? { assigned: m[1] } : {}),
+      ...(fn ? { body: fn.body, ...(fn.param ? { param: fn.param } : {}) } : {}),
+    }
+    groups.push({
+      ...node,
+      ctx: { prefix: joinPath(parent.prefix, rel), roles: uniq([...parent.roles, ...mw]) },
+    })
+  }
+  const out: GoRouteBinding[] = []
+  for (const m of masked.matchAll(ROUTE_RE)) {
+    const open = m.index + m[0].length - 1
+    const args = splitArgs(masked, open, matchClose(masked, open))
+    const path = args[0] ? literalOf(text, args[0]) : undefined
+    const last = args[args.length - 1]
+    if (
+      path === undefined ||
+      (path && !path.startsWith('/')) ||
+      args.length < 2 ||
+      !last ||
+      funcLiteral(masked, last)
+    )
+      continue
+    const hIds = idents(text.slice(last[0], last[1]))
+    const symbol = hIds[hIds.length - 1]
+    if (!symbol) continue
+    const hText = text.slice(last[0], last[1])
+    const before = hText.slice(0, hText.lastIndexOf(symbol)).trimEnd()
+    const qualifier = before.endsWith('.') ? idents(before).pop() : undefined
+    const chained = m[1] === ')' ? [[masked.lastIndexOf('\n', m.index) + 1, m.index] as Span] : []
+    const ctx = ctxAt(m.index, m[1] === ')' ? '' : m[1]!)
+    const own = [...chained, ...args.slice(1, -1)].flatMap(roles)
+    const verb = m[2]!.toUpperCase()
+    out.push({
+      method: verb === 'HANDLE' || verb === 'HANDLEFUNC' ? 'ANY' : verb,
+      path: joinPath(ctx.prefix, path),
+      symbol,
+      ...(qualifier ? { qualifier } : {}),
+      roles: uniq([...ctx.roles, ...own]),
+      file: f.rel,
+      line: lineAt(text, m.index),
+      text: text.slice(m.index, matchClose(masked, open) + 1).trim(),
+    })
+  }
+  return out
+}
+
+/** Route table over every `.go` file in the index. */
+export function collectGoRouteTable(
+  files: readonly RepoSourceFile[],
+  rolesOf: GoRolesOf,
+): GoRouteBinding[] {
+  return files
+    .filter(
+      f =>
+        f.ext === '.go' &&
+        /\.\s*(?:Get|Post|Put|Patch|Delete|GET|POST|PUT|PATCH|DELETE|Handle\w*|Any)\s*\(/.test(
+          f.text,
+        ),
+    )
+    .flatMap(f => fileRoutes(f, rolesOf))
+}
+
+// ---- binding onto extractor handler units ---------------------------------------------------------------------
+
+interface GoGuardShape {
+  readonly kind: string
+  roles: string[]
+  readonly line: number
+  readonly text: string
+}
+/** Structural mirror of the extractor's handler unit (only the fields route binding reads / writes). */
+export interface GoUnitShape {
+  readonly name: string
+  readonly lang: string
+  readonly file: string
+  readonly start: number
+  handlerLike: boolean
+  routeHint?: string
+  guards: GoGuardShape[]
+}
+
+const RECV_VAR_RE = /^\s*func\s*\(\s*(\w+)\s/
+const dirName = (rel: string): string => rel.split('/').slice(-2, -1)[0] ?? ''
+
+/**
+ * Bind Go route-table entries onto handler units: the full `METHOD /path` becomes the unit's route hint and the
+ * group / route middleware roles (when EVERY registration of the handler requires them) become a `middleware` guard.
+ * A symbol binds to the unit whose receiver variable / package matches the handler qualifier, else to the only Go
+ * unit of that name; ambiguous symbols never bind. Returns the units bound this way.
+ */
+export function applyGoRouteTable<U extends GoUnitShape>(
+  units: readonly U[],
+  files: readonly RepoSourceFile[],
+  rolesOf: GoRolesOf,
+): Set<U> {
+  const bound = new Set<U>()
+  const table = collectGoRouteTable(files, rolesOf)
+  if (!table.length) return bound
+  const textOf = new Map(files.map(f => [f.rel, f.text.split('\n')]))
+  const byName = new Map<string, U[]>()
+  for (const u of units) if (u.lang === 'go') byName.set(u.name, [...(byName.get(u.name) ?? []), u])
+  const regs = new Map<U, GoRouteBinding[]>()
+  for (const b of table) {
+    const cands = byName.get(b.symbol) ?? []
+    const recvOf = (u: U): string | undefined =>
+      RECV_VAR_RE.exec(textOf.get(u.file)?.[u.start - 1] ?? '')?.[1]
+    const qualified = b.qualifier
+      ? cands.filter(u => recvOf(u) === b.qualifier || dirName(u.file) === b.qualifier)
+      : []
+    const pick = qualified.length ? qualified : cands
+    if (pick.length !== 1) continue
+    regs.set(pick[0]!, [...(regs.get(pick[0]!) ?? []), b])
+  }
+  for (const [u, bs] of regs) {
+    const first = bs[0]!
+    u.routeHint = `${first.method} ${first.path}`
+    u.handlerLike = true
+    bound.add(u)
+    const roles = first.roles.filter(r => bs.every(b => b.roles.includes(r)))
+    if (roles.length)
+      u.guards.push({
+        kind: 'middleware',
+        roles: [...roles],
+        line: u.start,
+        text: first.text.slice(0, 160),
+      })
+  }
+  return bound
+}
+
+const pathOf = (hint: string | undefined): string => hint?.split(' ')[1] ?? ''
+const methodOf = (hint: string | undefined): string => hint?.split(' ')[0] ?? ''
+/** Route collection stem: the path with trailing parameter segments dropped (`/a/:id/members/:uid` -> `/a/:id/members`). */
+const stemOf = (path: string): string => {
+  const segs = path.split('/').filter(Boolean)
+  while (segs.length && PARAM_SEG_RE.test(segs[segs.length - 1]!)) segs.pop()
+  return `/${segs.join('/')}`
+}
+
+/**
+ * Unguarded Go read handlers (route-table bound `GET`) whose route collection stem is shared ONLY by role-guarded
+ * mutation siblings in the same handler group: at least two of them, one registered on the read's exact path (the
+ * collection write). Any unguarded mutation or other read on the stem disqualifies it; a bare collection list next
+ * to a guarded item delete (`GET /x` vs `DELETE /x/{id}`) never qualifies.
+ */
+export function goRouteSiblingReads<U extends GoUnitShape>(
+  group: readonly U[],
+  guarded: readonly U[],
+  bound: ReadonlySet<U>,
+): Set<U> {
+  const out = new Set<U>()
+  for (const c of group) {
+    if (!bound.has(c) || c.guards.length || methodOf(c.routeHint) !== 'GET') continue
+    const stem = stemOf(pathOf(c.routeHint))
+    const sibs = group.filter(u => u !== c && bound.has(u) && stemOf(pathOf(u.routeHint)) === stem)
+    const allGuardedMutations = sibs.every(
+      u => guarded.includes(u) && methodOf(u.routeHint) !== 'GET',
+    )
+    const samePathMutation = sibs.some(u => pathOf(u.routeHint) === pathOf(c.routeHint))
+    if (sibs.length >= 2 && allGuardedMutations && samePathMutation) out.add(c)
+  }
+  return out
+}
