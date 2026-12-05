@@ -569,7 +569,8 @@ export function createV9KernelVerifier(
       const termEx = kernelRan ? recordedExchanges.find(ex => ex.exchangeId === terminalExchangeId && ex.origin.toLowerCase() === draft.terminal.origin.toLowerCase()) : undefined
       if (!verified) settleV9RejectedVerify(coverage, opts?.leadTap, { ...draft.terminal, vulnClass, cleanReason, gap, kernelRan,
         category: agentProofAttribution(vulnClass).category, kernelReason: kernelVerdict.reason, kernelRejectedBy: kernelVerdict.rejectedBy,
-        oracle: oracleId, terminalExchangeId: termEx?.exchangeId ?? terminalExchangeId, terminalRecorded: !!termEx, exchangeIds: matched.exchangeIds })
+        oracle: oracleId, terminalExchangeId: termEx?.exchangeId ?? terminalExchangeId, terminalRecorded: !!termEx,
+        exchangeIds: matched.exchangeIds })
       const rejectClass = gap === 'v9_kernel_rejected' ? 'kernel_semantic' : 'glue_preflight'
       const reject = rejectCodes ? { rejectClass, ...rejectCodes } : {} // C17
       const mf: Record<string, string> = !verified && missingFact ? { missingFact } : {}
