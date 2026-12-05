@@ -7,7 +7,7 @@
  * execution adapter used by `src/server/execution.ts` (which never calls it for `--no-llm` /
  * `deterministicOnly` runs); a structural seam without a v9 driver/transport/verifier records
  * `v9.option7.deferred` and returns `null`. The live
- * `Execution` cutover (`orchestration/v9-cutover-helper.ts`) treats any `null` on a v9-owned run as a
+ * `Execution` run session (`orchestration/run-session.ts`) treats any `null` on a v9-owned run as a
  * hard failure — pure v9 never silently falls back to legacy v8 workers. All seam types are
  * structural — no orchestration-layer imports (layer map: `orchestration` may import `v9`,
  * never the reverse).
@@ -58,7 +58,7 @@ export type { EvidenceBusEvent, EvidenceBusStats } from './evidence-bus.ts'
 export { ContextForkManager, hashContextPrefix } from './context-fork.ts'
 export type { ContextMessage, ContextMessageRole, ForkBranch, ForkBranchResult } from './context-fork.ts'
 export { assertV9ModelConfigured, buildV9LiveSeam, bootstrapV9Routes, computeV9DeadlineMs, executeV9BrokerWebSocket, resolveV9RepoDir, toBrokerRequest, V9_MODEL_REQUIRED_CODE, vulnClassForInvariant } from './live-adapters.ts'
-export type { V9CoverageEntry, V9CoverageRecorder, V9CsrfMode, V9EgressCtx, V9EngineHttpRequest, V9LiveMetrics, V9LiveSeamHost, V9TerminationReason, V9WebSocketCapableBroker, V9WebSocketRequest, V9WebSocketTransport } from './live-adapters.ts'
+export type { V9CoverageEntry, V9CoverageRecorder, V9CsrfMode, V9EgressCtx, V9EngineHttpRequest, V9LiveMetrics, LiveRunGraph, LiveRunSession, V9TerminationReason, V9WebSocketCapableBroker, V9WebSocketRequest, V9WebSocketTransport } from './live-adapters.ts'
 export { executeGrepSource, executeReadSource } from './source-tools.ts'
 export { armedRunSeedSurface, armRunSeedSurface, disarmRunSeedSurface, MAX_SEED_SURFACE_LEADS, parseSeedSurfaceLeads } from './seed-surface.ts'
 export type { SeedSurfaceConfig, SeedSurfaceLead } from './seed-surface.ts'
@@ -107,8 +107,6 @@ export interface V9Option7StorageSeam {
     sourceOrigins?: readonly string[] | null; status?: string; dependsOnFactIds?: readonly string[] | null
   }>
   listResourceSamples?(runId: string): ReadonlyArray<ResourceSampleRow>
-  /** The run DB's shared `node:sqlite` handle (`Store.client`, borrowed): backs the durable Option-7 asset `FrontierStore`. */
-  readonly client?: import('node:sqlite').DatabaseSync
 }
 
 /** Structural execution seam satisfied by `Execution` plus optional v9 execution callbacks. */
@@ -125,6 +123,10 @@ export interface V9Option7ExecutionSeam {
   /** Run-wide secret-redacted WireTemplateCatalog populated from browser discovery and live 2xx responses. */
   readonly wireCatalog?: WireTemplateCatalog | null
   readonly v9Verifier?: Option7Verifier | null
+  /** The run's ONE credential-provenance store (`RunGraph.credentialProvenance`), shared by World Builder + verifier + adjudicator. */
+  readonly credentialProvenance?: Option7EngineDeps['credentialProvenance']
+  /** Durable asset frontier on the run DB (`RunGraph.frontierStore`); absent keeps the frontier in memory. */
+  readonly frontierStore?: Option7EngineDeps['frontierStore']
   readonly v9CorroboratedVerifier?: Option7CorroboratedVerifier | null
   readonly v9OracleHandlers?: Option7OracleHandlers | null
   readonly hasReasoningPool?: boolean
@@ -141,9 +143,6 @@ export interface V9Option7ExecutionSeam {
    */
   readonly v9SetPrecomputedScaResults?: ((results: readonly ScaCorrelationResult[]) => void) | null
   readonly v9RepoDir?: string | null
-  /** Optional white-box code-audit pre-pass executed before Crown-Jewel Asset triage (capped <= 120s). */
-  readonly v9RunCodeAudit?: ((signal: AbortSignal) => Promise<unknown>) | null
-  readonly v9CodeAuditTimeoutMs?: number
   readonly codeAuditHypotheses?: readonly CodeAuditHypothesis[]
   readonly workflowPlans?: readonly WorkflowPlan[]
   readonly dataAccessObligations?: readonly DataAccessObligation[]
@@ -195,8 +194,6 @@ export interface V9Option7ExecutionSeam {
   readonly onComplete?: (result: Option7RunResult) => void
   readonly onError?: (err: unknown) => void
 }
-
-const DEFAULT_V9_CODE_AUDIT_CAP_MS = 120_000
 
 const positiveNum = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : undefined)
 
@@ -327,28 +324,6 @@ export function loadCodeAuditHypothesesFromStorage(storage: V9Option7StorageSeam
     }
   } catch { /* chain steps are additive */ }
   return out
-}
-
-async function runCappedV9CodeAudit(seam: V9Option7ExecutionSeam, runId: string): Promise<void> {
-  if (!seam.v9RepoDir || !seam.v9RunCodeAudit || seam.signal?.aborted) return
-  const capMs = Math.min(DEFAULT_V9_CODE_AUDIT_CAP_MS, Math.max(2_000, Math.floor(seam.v9CodeAuditTimeoutMs ?? DEFAULT_V9_CODE_AUDIT_CAP_MS)))
-  const controller = new AbortController()
-  const onParentAbort = () => controller.abort(seam.signal?.reason)
-  seam.signal?.addEventListener('abort', onParentAbort, { once: true })
-  const timer = setTimeout(() => controller.abort(new Error(`v9 white-box code audit time cap (${capMs}ms) reached`)), capMs)
-  timer.unref?.()
-  try {
-    await seam.v9RunCodeAudit(controller.signal)
-  } catch (err) {
-    if (seam.signal?.aborted) return
-    const msg = (err instanceof Error ? err.message : String(err)).slice(0, 240)
-    try {
-      seam.storage.event(runId, 'v9.option7.code_audit_skipped', `Option 7 white-box code audit skipped cleanly: ${msg}`, { error: msg, capMs })
-    } catch { /* ignore */ }
-  } finally {
-    clearTimeout(timer)
-    seam.signal?.removeEventListener('abort', onParentAbort)
-  }
 }
 
 function routesFromEndpoints(
@@ -712,9 +687,7 @@ async function runV9EngineWithTranscript(
   // beside live verification, so the pre-pass is $0-LLM (seconds) and never awaits a multi-turn planner ahead of the matrix
   // sweep. Only the test-composed classic flow (`leadMarketEnabled: false`, no streaming hunters) keeps the inline planner.
   const llmAudit = seam.leadMarketEnabled !== false ? 'hunters' as const : 'inline' as const
-  if (repoDir && seam.v9RunCodeAudit) {
-    await runCappedV9CodeAudit(seam, runRef.id)
-  } else if (repoDir && seam.codeAuditHypotheses === undefined && !seam.signal?.aborted) {
+  if (repoDir && seam.codeAuditHypotheses === undefined && !seam.signal?.aborted) {
     const wbPlan = await runNativeWhiteBoxPlan(
       seam, runRef.id, repoDir, precomputedAuthXRay,
       resolveAllowedOriginsForPlan(seam, routes), resolveAllowedPersonasForPlan(seam, principals), routes,
@@ -764,7 +737,8 @@ async function runV9EngineWithTranscript(
       ...(seam.allowedOrigins !== undefined ? { allowedOrigins: seam.allowedOrigins } : {}),
       ...(seam.assetConcurrency !== undefined ? { assetConcurrency: seam.assetConcurrency } : {}),
       ...(seam.maxTurnsPerBranch !== undefined ? { maxTurnsPerBranch: seam.maxTurnsPerBranch } : {}),
-      ...(seam.storage.client ? { frontierStore: { db: seam.storage.client, runId: runRef.id } } : {}), // C7/C12: durable asset frontier on the run's SQLite handle (Lead Market + asset-owner paths)
+      ...(seam.frontierStore ? { frontierStore: seam.frontierStore } : {}), // C7/C12: durable asset frontier (Lead Market + asset-owner paths)
+      ...(seam.credentialProvenance ? { credentialProvenance: seam.credentialProvenance } : {}),
       principals,
       ...(seam.principalScopePolicy !== undefined ? { principalScopePolicy: seam.principalScopePolicy } : {}),
       ...(seam.edgeProtectedOrigins?.length ? { edgeProtectedOrigins: seam.edgeProtectedOrigins } : {}),

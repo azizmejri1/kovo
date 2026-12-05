@@ -144,12 +144,16 @@ describe('2 + 5: Lead Market keeps the asset frontier and gates hunter verdicts'
     } finally { db.close() }
   })
 
-  it('maybeRunV9Option7Engine backs the frontier with the Store client (classic path, durable rows + event)', async () => {
+  it('maybeRunV9Option7Engine threads the RunGraph durable frontierStore (classic path, durable rows + event)', async () => {
     const db = new DatabaseSync(':memory:'), events: string[] = []
     try {
       const ok = await maybeRunV9Option7Engine({
         leadMarketEnabled: false, matrixSweepEnabled: false, worldBuilderEnabled: false,
-        storage: { client: db, event: (_runId, kind) => { events.push(kind) }, listEndpoints: () => [], run: () => ({ id: 'run-c12-seam-store', approvedPersonaIds: ['alice', 'bob'] }) },
+        storage: {
+          event: (_runId, kind) => { events.push(kind) }, listEndpoints: () => [],
+          run: () => ({ id: 'run-c12-seam-store', approvedPersonaIds: ['alice', 'bob'] }),
+        },
+        frontierStore: { db, runId: 'run-c12-seam-store' },
         routes: [...MULTI_DOMAIN_ROUTES], principals: [...PRINCIPALS], allowedOrigins: [ORIGIN], assetConcurrency: 1, maxTurnsPerBranch: 1,
         v9Transport: async () => ({ status: 200, exchangeId: 'h1', headers: {}, bodyText: '{}' }), v9Verifier: async () => ({ verified: false, reason: 'none' }),
         v9TurnDriver: async () => [act({ tool: 'complete', summary: 'done' })],

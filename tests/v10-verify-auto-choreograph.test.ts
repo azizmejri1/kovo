@@ -19,6 +19,7 @@
  *   5. Single-step missing-anon recovery (1 extra exchange), non-recoverable reject skip (0 extra
  *      exchanges), and strict 1-pass bounded budget (never loops).
  */
+import { composeRun } from '../src/server/app/compose/compose-run.ts'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -32,7 +33,7 @@ import { RequestBroker, type Grant } from '../src/server/boundary/transport/brok
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import { Store } from '../src/server/store.ts'
 import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
-import { createV9KernelVerifier, type V9LiveMetrics, type V9LiveSeamHost } from '../src/server/engine/live-adapters.ts'
+import { createV9KernelVerifier, type V9LiveMetrics } from '../src/server/engine/live-adapters.ts'
 import { createV9CoverageLedger } from '../src/server/engine/live-seam-helpers.ts'
 import {
   attachRawCapture, runOption7V9Engine,
@@ -227,9 +228,9 @@ async function setupEngineHarness(
     isStateChangeApproved: () => true, personas, secrets,
   }
   const ac = new AbortController()
-  const host: V9LiveSeamHost = {
+  const host = composeRun({
     storage, broker, personaAuth, canaryBroker, maxDurationMs: 60_000, profiles: [], signal: ac.signal, permitted: () => true,
-  }
+  }, run)
   const metrics: V9LiveMetrics = { probesSent: 0, costUsd: 0, tokens: 0, confirmedPersisted: 0, startedAt: Date.now(), terminationReason: 'completed' }
   const coverage = createV9CoverageLedger(host, run, assignment.id)
   const recordedExchanges: RecordedRequestExchange[] = []

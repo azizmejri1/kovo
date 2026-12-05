@@ -11,6 +11,7 @@
  *      return the PERSISTED row id;
  *   7. live v9 exchanges persist the broker's alias-invariant principal `credential_fingerprint` (additive migration on legacy DBs).
  */
+import { recordWireExchange } from '../src/server/verify/exchange-recorder.ts'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -34,7 +35,7 @@ import { runOption7V9Engine } from '../src/server/engine/option7-coordinator.ts'
 import { PersonaObjectLedger } from '../src/server/engine/persona-object-ledger.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 import { WireTemplateCatalog } from '../src/server/engine/wire-template-catalog.ts'
-import { runV10MatrixSweepNoLlm } from '../src/server/orchestration/v9-cutover-helper.ts'
+import { runNullTestSession } from './helpers/live-run-graph.ts'
 import { Store } from '../src/server/store.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 
@@ -167,7 +168,10 @@ test('--no-llm runner: Phase-0 runtime catalog routes reach the shared pipeline;
     const events: string[] = []; storage.onRunEvent(run.id, ev => { events.push(ev.kind) })
     const ctrl = new AbortController(); if (aborted) ctrl.abort()
     seen.length = 0
-    await runV10MatrixSweepNoLlm({ storage, broker: new RequestBroker(), personaAuth: new PersonaAuthManager(), canaryBroker: new CanaryBroker({ storage }), maxDurationMs: 10_000, profiles: [], signal: ctrl.signal, permitted: () => true } as unknown as Parameters<typeof runV10MatrixSweepNoLlm>[0], run, {})
+    await runNullTestSession({
+      storage, broker: new RequestBroker(), personaAuth: new PersonaAuthManager(), canaryBroker: new CanaryBroker({ storage }),
+      maxDurationMs: 10_000, profiles: [], signal: ctrl.signal, permitted: () => true,
+    } as unknown as Parameters<typeof runNullTestSession>[0], run)
     assert.equal(storage.run(run.id).status, 'complete')
     if (aborted) { assert.ok(events.includes('report.partial') && !events.includes('report.complete'), 'aborted run writes a partial report'); continue }
     assert.ok(seen.some(s => s.startsWith('GET /api/phase0-only/widgets')), `Phase-0 catalog route seeded by --no-llm, saw ${seen.slice(0, 8).join(', ')}`)
@@ -193,7 +197,10 @@ test('live v9 exchanges persist the alias-invariant principal credential_fingerp
   const brokerRes = (persona: string | null, principalFp: string | undefined) => ({ origin: ORIGIN, finalOrigin: ORIGIN, redirectOrigins: [], method: 'GET', pathAndQuery: '/api/notes', personaHandle: persona, status: 200, mediaType: 'application/json',
     reqHeaders: {}, respHeaders: { 'content-type': 'application/json' }, body: '[]', bodySha256: 'x', bodyBytes: 2, bodyTruncated: false, durationMs: 1, credentialFingerprint: `salted-${persona}`, ...(principalFp ? { principalCredentialFingerprint: principalFp } : {}) })
   const queue = [brokerRes('org_a_owner', '0123456789abcdef0123456789abcdef'), brokerRes(null, undefined)]
-  const e = { host: { storage, signal: new AbortController().signal, broker: { executeHttp: async () => queue.shift()! } }, run, assignmentId: assignment.id, grant: { personas: new Map() }, secrets: [],
+  const e = { host: { storage, signal: new AbortController().signal, broker: { executeHttp: async () => queue.shift()! },
+    exchangeRecorder: {
+      record: (input: Omit<Parameters<typeof recordWireExchange>[1], 'run'>) => recordWireExchange(storage, { run, ...input }),
+    } }, run, assignmentId: assignment.id, grant: { personas: new Map() }, secrets: [],
     metrics: { terminationReason: 'completed', probesSent: 0 }, recordedExchanges: [], exchangeMeta: new Map(), principalTiers: new Map(), deadlineMs: Date.now() + 60_000, breaker: new HostTimeoutBreaker({ requestTimeoutMs: 5_000, maxConsecutiveTimeouts: 2 }, {}) } as unknown as V9EgressCtx
   const send = createV9BrokerTransport(e)
   const persona = await send({ origin: ORIGIN, method: 'GET', path: '/api/notes', headers: {}, principalId: 'org_a_owner' }), anon = await send({ origin: ORIGIN, method: 'GET', path: '/api/notes', headers: {} })

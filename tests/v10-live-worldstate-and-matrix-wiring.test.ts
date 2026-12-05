@@ -10,6 +10,7 @@
  *      tool calls still records one host note, so `turnsUsed > 0 => durableTranscriptTurns > 0` always holds.
  * Hermetic: fake transports/drivers only, no network, no LLM.
  */
+import { buildLiveTestSeam } from './helpers/live-run-graph.ts'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
@@ -24,7 +25,7 @@ import type { CodeGraphToolArgs, CodeGraphToolOutcome, CodeGraphToolSession } fr
 import { projectReposDir } from '../src/server/remediation/github-connector.ts'
 import { privateModelProfiles, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
-import { buildV9LiveSeam, enrichMatrixSweepRoutes, maybeRunV9Option7Engine } from '../src/server/engine/index.ts'
+import { enrichMatrixSweepRoutes, maybeRunV9Option7Engine } from '../src/server/engine/index.ts'
 import { seedAuthenticatedBaselines } from '../src/server/engine/matrix-sweep-confirm.ts'
 import { OPTION7_PI_TOOLS } from '../src/server/engine/live-turn-driver.ts'
 import type { Option7TurnRecord } from '../src/server/engine/live-transcript-writer.ts'
@@ -192,7 +193,7 @@ test('2b: code_graph JSON schema is registered and the live seam binds the run r
     const appDir = join(projectReposDir(dataDir, setup.projectId), 'acme', 'orders')
     mkdirSync(appDir, { recursive: true })
     writeFileSync(join(appDir, 'orders.ts'), 'export function loadOrder(id: string) { return { id } }\n', 'utf8')
-    const seam = buildV9LiveSeam({
+    const seam = buildLiveTestSeam({
       storage, broker: {} as never, canaryBroker: {} as never, maxDurationMs: 600_000, permitted: () => true,
       personaAuth: { cloneSession: () => null, sessions: { session: () => null }, stopRunRefreshers: () => undefined } as never,
       profiles: privateModelProfiles(storage), signal: new AbortController().signal,

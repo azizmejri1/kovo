@@ -73,7 +73,7 @@ describe('architecture ratchets fail closed on fresh regressions', () => {
     const root = tempRoot('kovo-arch-ratchets-')
     put(root, 'src/server/engine/option7-coordinator.ts', 'export interface Option7EngineDeps {\n  broker: unknown\n  relay?: unknown\n}\n')
     put(root, 'src/server/engine/index.ts', 'export interface V9Option7ExecutionSeam {\n  run(): void\n  probe?: () => void\n}\n')
-    put(root, 'src/server/engine/live-adapters.ts', 'export interface V9LiveSeamHost {\n  host: string\n}\n')
+    put(root, 'src/server/core/ports/run-graph.ts', 'export interface RunGraph {\n  runId: string\n}\n')
     put(root, 'src/server/app/composition.ts', 'export const wire = (): unknown => null\n')
     put(root, 'src/server/core/plain.ts', 'export const PLAIN = 1\n')
     const baseline = scanArchitecture(root).counts
@@ -87,7 +87,7 @@ describe('architecture ratchets fail closed on fresh regressions', () => {
     const { root, baseline } = ratchetRepo()
     const r = checkArchitectureRatchets(root, baseline)
     assert.equal(r.ok, true, JSON.stringify(r.violations))
-    assert.deepEqual(baseline.optionalDeps, { Option7EngineDeps: 1, V9LiveSeamHost: 0, V9Option7ExecutionSeam: 1 })
+    assert.deepEqual(baseline.optionalDeps, { Option7EngineDeps: 1, RunGraph: 0, V9Option7ExecutionSeam: 1 })
   })
 
   test('G7: a new 320-char packed line fails; an engine module packed past the effective-line cap fails', () => {
@@ -138,9 +138,9 @@ describe('architecture ratchets fail closed on fresh regressions', () => {
 
   test('G3: a new optional DI-bag field fails; a vanished tracked interface fails closed', () => {
     const { root, baseline } = ratchetRepo()
-    put(root, 'src/server/engine/live-adapters.ts', 'export interface V9LiveSeamHost {\n  host: string\n  extra?: number\n}\n')
+    put(root, 'src/server/core/ports/run-graph.ts', 'export interface RunGraph {\n  runId: string\n  extra?: number\n}\n')
     assert.deepEqual(metricsOf(checkArchitectureRatchets(root, baseline)), ['G3:optionalDeps'])
-    put(root, 'src/server/engine/live-adapters.ts', 'export interface RenamedHost {\n  host: string\n}\n')
+    put(root, 'src/server/core/ports/run-graph.ts', 'export interface RenamedGraph {\n  runId: string\n}\n')
     const r = checkArchitectureRatchets(root, baseline)
     assert.deepEqual(metricsOf(r), ['G3:optionalDeps'])
     assert.match(r.violations[0]!.detail, /not found/)

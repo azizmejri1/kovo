@@ -13,6 +13,8 @@
  *
  * Cases run concurrently so the suite stays under ~3s (case 3 needs 2 x the 1s minimum breaker timeout).
  */
+import type { RunComposeDeps } from '../src/server/app/compose/compose-run.ts'
+import { buildLiveTestSeam } from './helpers/live-run-graph.ts'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -29,7 +31,7 @@ import { privateModelProfiles, saveModelProfile } from '../src/server/runtime/ll
 import { Store } from '../src/server/store.ts'
 import { triageCrownJewelAssets } from './helpers/triage-wave.ts'
 import { isTimeoutError } from '../src/server/engine/host-timeout-breaker.ts'
-import { bootstrapV9Routes, buildV9LiveSeam, type V9LiveSeamHost } from '../src/server/engine/live-adapters.ts'
+import { bootstrapV9Routes } from '../src/server/engine/live-adapters.ts'
 import { createV9DurableTranscriptWriter, MAX_TRANSCRIPT_STRING_CHARS } from '../src/server/engine/live-transcript-writer.ts'
 import type { Option7RunResult } from '../src/server/engine/option7-coordinator.ts'
 import { readWorkerSession } from '../src/server/worker-session-reader.ts'
@@ -142,12 +144,12 @@ describe('Layer 3: messy real-world inputs', { concurrency: true }, () => {
         thinkingLevel: 'medium', roleAffinity: 'tactical', inputCostPerMtok: 0, cachedInputCostPerMtok: 0, outputCostPerMtok: 0,
       }, storage, { skipConnectionCheck: true })
       const { runId } = await setupApprovedRun(storage, { environment: 'local-lab', seeds: [HEALTHY, SSL, WAF, TARPIT], tier: 2, budgetRequests: 200 })
-      const host: V9LiveSeamHost = {
+      const host: RunComposeDeps = {
         storage, broker: new RequestBroker(), canaryBroker: {} as never, maxDurationMs: 600_000, profiles: privateModelProfiles(storage),
         signal: ac.signal, permitted: () => true, hostTimeouts: { requestTimeoutMs: 1_000, maxConsecutiveTimeouts: 2 },
         personaAuth: { cloneSession: () => null, sessions: { session: () => null }, stopRunRefreshers: () => undefined } as never,
       }
-      const seam = buildV9LiveSeam(host, storage.run(runId))
+      const seam = buildLiveTestSeam(host, storage.run(runId))
       assert.ok(seam.v9Transport, 'live v9 transport')
       const send = (origin: string, path = '/') => seam.v9Transport!({ origin, method: 'GET', path, headers: {} })
 

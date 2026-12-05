@@ -16,7 +16,7 @@ import test from 'node:test'
 import { buildAdjudicatorFixtureInput, loadFixtures } from '../scripts/lib/golden-kernel-corpus.ts'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
-import type { V9LiveMetrics, V9LiveSeamHost } from '../src/server/engine/live-adapters.ts'
+import type { V9LiveMetrics, LiveRunGraph } from '../src/server/engine/live-adapters.ts'
 import {
   flashJudgeCallFromTurnDriver, judgeLiveKernelConfirm, liveClaimOpId, liveKisSink, type LiveConfirmVetoSeam,
 } from '../src/server/engine/live-confirm-veto.ts'
@@ -59,7 +59,7 @@ async function withLive<T>(opts: {
     const run = storage.run(runId)
     const assignment = storage.makeWorker(run, 'investigation', run.candidates[0]!, 'wire veto + kis', 'verify live claims')
     const grant = { canRead: () => true, audit: () => undefined, allowLocalLab: true, tier: 3, isStateChangeApproved: () => true, personas: opts.personas } as unknown as Grant
-    const host = { storage, broker: undefined, canaryBroker: undefined, signal: new AbortController().signal } as unknown as V9LiveSeamHost
+    const host = { storage, broker: undefined, canaryBroker: undefined, signal: new AbortController().signal } as unknown as LiveRunGraph
     const metrics: V9LiveMetrics = { probesSent: 0, costUsd: 0, tokens: 0, confirmedPersisted: 0, startedAt: Date.now(), terminationReason: 'completed' }
     const handlers = createV9LiveOracleHandlers({
       host, run, assignment, grant, secrets: [], metrics, approvedOrigins: [origin], verifyBackend: null,

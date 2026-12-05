@@ -25,7 +25,7 @@ import { eq } from 'drizzle-orm'
 import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import type { HostSignedTranscript } from '../src/server/composite-receipt.ts'
-import type { V9LiveMetrics, V9LiveSeamHost } from '../src/server/engine/live-adapters.ts'
+import type { V9LiveMetrics, LiveRunGraph } from '../src/server/engine/live-adapters.ts'
 import { createV9LiveOracleHandlers } from '../src/server/engine/oracle-tool-handlers.ts'
 import { escalateStuckLead } from '../src/server/engine/proof-synthesizer.ts'
 import { VERIFY_REJECT_CODE_RE } from '../src/server/engine/verify-reject-telemetry.ts'
@@ -133,7 +133,8 @@ async function submitPlainReproducer(vulnerable: boolean) {
       events.push({ kind, detail: detail ?? {} })
       return realEvent(rid, kind, message, detail)
     }) as typeof storage.event
-    const host = { storage, broker: new RequestBroker({ rejectUnauthorized: false }), canaryBroker: undefined, signal: new AbortController().signal } as unknown as V9LiveSeamHost
+    const broker = new RequestBroker({ rejectUnauthorized: false })
+    const host = { storage, broker, canaryBroker: undefined, signal: new AbortController().signal } as unknown as LiveRunGraph
     const metrics: V9LiveMetrics = { probesSent: 0, costUsd: 0, tokens: 0, confirmedPersisted: 0, startedAt: Date.now(), terminationReason: 'completed' }
     const executed: string[] = []
     const handlers = createV9LiveOracleHandlers({

@@ -14,6 +14,7 @@
  *   3. Live `fortress-clean`: runs end-to-end, emits `v9.option7.completed`,
  *      transitions cleanly to `'complete'`, and persists EXACTLY `0` confirmed findings.
  */
+import { buildLiveTestSeam } from './helpers/live-run-graph.ts'
 import assert from 'node:assert/strict'
 import { createHmac, randomUUID } from 'node:crypto'
 import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -1007,7 +1008,7 @@ test('9: computeV9DeadlineMs reserves 15s shutdown margin when maxDurationMs >= 
     const run = storage.run(setup.runId)
     const profiles = privateModelProfiles(storage)
     const ac = new AbortController()
-    const seam = buildV9LiveSeam({
+    const seam = buildLiveTestSeam({
       storage,
       broker: {} as never,
       personaAuth: { cloneSession: () => null, sessions: { session: () => null }, stopRunRefreshers: () => undefined } as never,
@@ -1090,13 +1091,13 @@ test('10: V9-B4 buildV9LiveSeam wires maxTurnsPerBranch (>=24), allows low-priv/
     })
 
     // 1. maxTurnsPerBranch is the operator's run workerMaxTurns, passed through UNCLAMPED (C2-P1: no hidden [18, 28] micro-cap)
-    const defaultSeam = buildV9LiveSeam(makeHost(), baseRun)
+    const defaultSeam = buildLiveTestSeam(makeHost(), baseRun)
     assert.equal(defaultSeam.maxTurnsPerBranch, baseRun.workerMaxTurns, 'default seam carries the run workerMaxTurns budget')
-    const lowSeam = buildV9LiveSeam(makeHost(), { ...baseRun, workerMaxTurns: 10 })
+    const lowSeam = buildLiveTestSeam(makeHost(), { ...baseRun, workerMaxTurns: 10 })
     assert.equal(lowSeam.maxTurnsPerBranch, 10, 'workerMaxTurns=10 must pass through unclamped')
-    const midSeam = buildV9LiveSeam(makeHost(), { ...baseRun, workerMaxTurns: 22 })
+    const midSeam = buildLiveTestSeam(makeHost(), { ...baseRun, workerMaxTurns: 22 })
     assert.equal(midSeam.maxTurnsPerBranch, 22, 'workerMaxTurns=22 must pass through unclamped')
-    const highSeam = buildV9LiveSeam(makeHost(), { ...baseRun, workerMaxTurns: 180 })
+    const highSeam = buildLiveTestSeam(makeHost(), { ...baseRun, workerMaxTurns: 180 })
     assert.equal(highSeam.maxTurnsPerBranch, 180, 'workerMaxTurns=180 must pass through unclamped')
 
     // 2. PrincipalScopePolicy allows low-priv & anon personas on admin/cross-tenant routes, blocks pre-seeded owner control shortcut
@@ -1213,7 +1214,7 @@ test('11: V9-B6 scales global turn budget by duration (>240 for 10m/30m), retain
         { handle: 'member_b', roleLabel: 'org_b member', authKind: 'bearer', secret: 'tok_member_b_b6_1234' },
       ],
     })
-    const seam = buildV9LiveSeam({
+    const seam = buildLiveTestSeam({
       storage,
       broker: {} as never,
       personaAuth: { cloneSession: () => null, sessions: { session: () => null }, stopRunRefreshers: () => undefined } as never,
@@ -1260,7 +1261,7 @@ test('11: V9-B6 scales global turn budget by duration (>240 for 10m/30m), retain
       tier: 3, budgetUsd: 5, budgetRequests: 200,
       personas: [{ handle: 'revoked_or_demoted', roleLabel: 'org_a viewer (demoted)', authKind: 'bearer', secret: 'tok_revoked_only_1234' }],
     })
-    const revokedSeam = buildV9LiveSeam({
+    const revokedSeam = buildLiveTestSeam({
       storage,
       broker: {} as never,
       personaAuth: { cloneSession: () => null, sessions: { session: () => null }, stopRunRefreshers: () => undefined } as never,
@@ -1279,7 +1280,7 @@ test('11: V9-B6 scales global turn budget by duration (>240 for 10m/30m), retain
   }
 })
 
-test('12: V9-B7 loadCodeAuditHypothesesFromStorage bridges Store suspects into Wave 1 + system prompt and skips cleanly when codeAudit fails', async () => {
+test('12: V9-B7 loadCodeAuditHypothesesFromStorage bridges Store suspects into Wave 1 + system prompt (no repo pre-pass hook: stored suspects alone rank Wave 1)', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b7-bridge-'))
   const restoreEnv = applyEnv({
     KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
@@ -1319,8 +1320,6 @@ test('12: V9-B7 loadCodeAuditHypothesesFromStorage bridges Store suspects into W
     const ok = await maybeRunV9Option7Engine({
       leadMarketEnabled: false, worldBuilderEnabled: false,
       storage,
-      v9RepoDir: dataDir,
-      v9RunCodeAudit: async () => { throw new Error('simulated transient code-audit timeout') },
       allowedOrigins: [apiOrigin],
       assetConcurrency: 1,
       routes: [
@@ -1340,9 +1339,8 @@ test('12: V9-B7 loadCodeAuditHypothesesFromStorage bridges Store suspects into W
       },
     }, { id: setup.runId })
 
-    assert.equal(ok, true, 'Option 7 must still run cleanly when v9RunCodeAudit fails')
+    assert.equal(ok, true, 'Option 7 runs cleanly on stored code-audit suspects')
     const events = listEventKinds(storage, setup.runId)
-    assert.ok(events.some(e => e.kind === 'v9.option7.code_audit_skipped'), 'expected v9.option7.code_audit_skipped event on codeAudit failure')
     assert.equal(seenOrder[0], 'asset_documents_storage', `asset with white-box hypothesis must rank first in Wave 1 ahead of non-hypothesis write cluster, got order: ${seenOrder.join(', ')}`)
     const docPrompt = promptByAsset.get('asset_documents_storage') ?? ''
     assert.ok(docPrompt.includes('## White-Box Code-Audit Hypotheses (Verify Live & Call verify_chain!)'), 'expected hypothesis section in matching asset prompt')
@@ -1383,7 +1381,7 @@ test('13: V9-B8 records v9.option7.verify_result in SQLite on verify_chain (with
       ],
     })
     const run = storage.run(setup.runId)
-    const seam = buildV9LiveSeam({
+    const seam = buildLiveTestSeam({
       storage,
       broker: {} as never,
       personaAuth: { cloneSession: () => null, sessions: { session: () => null }, stopRunRefreshers: () => undefined } as never,
@@ -1553,7 +1551,7 @@ test('14: V9-B9/D1 v9.option7.verify_result logs primary scriptReason cleanly wi
       },
     }
 
-    const seam = buildV9LiveSeam({
+    const seam = buildLiveTestSeam({
       storage,
       broker: fakeBroker as never,
       backend: fakeBackend as never,
@@ -1678,7 +1676,7 @@ test('15: V9-B9/C1 createV9TurnDriver sends only the submit_whitebox_hypotheses 
 
     const apiOrigin = 'http://127.0.0.1:49953'
     const setup = await setupApprovedRun(storage, { environment: 'local-lab', seeds: [apiOrigin], tier: 3, budgetUsd: 5, budgetRequests: 100 })
-    const seam = buildV9LiveSeam({
+    const seam = buildLiveTestSeam({
       storage, broker: {} as never,
       personaAuth: { cloneSession: () => null, sessions: { session: () => null }, stopRunRefreshers: () => undefined } as never,
       canaryBroker: {} as never, maxDurationMs: 600_000, profiles: privateModelProfiles(storage), signal: new AbortController().signal, permitted: () => true,
@@ -2864,7 +2862,7 @@ test('23: V9-D1 createV9KernelVerifier fails closed with 0 findings when runAgen
       },
     }
 
-    const seam = buildV9LiveSeam({
+    const seam = buildLiveTestSeam({
       storage,
       broker: fakeBroker as never,
       backend: fakeBackend as never,
@@ -3290,7 +3288,7 @@ test('26: V9-D2 live loopback confirmation — non-adjacent 4-hop value_binding 
     runtime = getAppRuntime({ dataDir, store: storage })
     const personaAuth = new PersonaAuthManager()
     const broker = new RequestBroker({ storage, canaryBroker: runtime.canaryBroker })
-    const seam = buildV9LiveSeam({
+    const seam = buildLiveTestSeam({
       storage,
       broker,
       personaAuth,

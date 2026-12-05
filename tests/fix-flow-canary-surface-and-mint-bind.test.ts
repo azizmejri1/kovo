@@ -22,7 +22,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
-import type { V9LiveMetrics, V9LiveSeamHost } from '../src/server/engine/live-adapters.ts'
+import type { V9LiveMetrics, LiveRunGraph } from '../src/server/engine/live-adapters.ts'
 import { OPTION7_PI_TOOLS } from '../src/server/engine/live-turn-driver.ts'
 import { runOption7V9Engine, type EngineHttpRequest, type EngineHttpResponse, type InvestigatorAction, type Option7EngineDeps } from '../src/server/engine/option7-coordinator.ts'
 import {
@@ -210,7 +210,8 @@ async function withLiveHandlers<T>(vulnerable: boolean, fn: (ctx: { origin: stri
       canRead: (candidate: string) => { try { return new URL(candidate).origin === app.origin } catch { return false } },
       audit: () => undefined, allowLocalLab: true, tier: 3, isStateChangeApproved: () => true, personas,
     } as unknown as Grant
-    const host = { storage, broker: new RequestBroker({ rejectUnauthorized: false }), canaryBroker: undefined, signal: new AbortController().signal } as unknown as V9LiveSeamHost
+    const broker = new RequestBroker({ rejectUnauthorized: false })
+    const host = { storage, broker, canaryBroker: undefined, signal: new AbortController().signal } as unknown as LiveRunGraph
     const metrics: V9LiveMetrics = { probesSent: 0, costUsd: 0, tokens: 0, confirmedPersisted: 0, startedAt: Date.now(), terminationReason: 'completed' }
     const ledger: HostCanaryMintRecord[] = []
     const handlers = createV9LiveOracleHandlers({ host, run, assignment, grant, secrets: [], metrics, approvedOrigins: [app.origin], verifyBackend: null, hostMintLedger: ledger })

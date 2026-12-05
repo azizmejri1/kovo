@@ -9,6 +9,7 @@
  *      enforce multiplexed request-body equality (`sameConcreteTarget`), HTTP 2xx, `requiredRole`
  *      rank filtering, and highest-rank-before-recency tie-breaking on tRPC / GraphQL / REST.
  */
+import { composeRun } from '../src/server/app/compose/compose-run.ts'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -21,7 +22,7 @@ import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import { HostTimeoutBreaker } from '../src/server/engine/host-timeout-breaker.ts'
-import { createV9BrokerTransport, createV9KernelVerifier, type V9EgressCtx, type V9LiveMetrics, type V9LiveSeamHost } from '../src/server/engine/live-adapters.ts'
+import { createV9BrokerTransport, createV9KernelVerifier, type V9EgressCtx, type V9LiveMetrics } from '../src/server/engine/live-adapters.ts'
 import { createV9CoverageLedger } from '../src/server/engine/live-seam-helpers.ts'
 import { runOption7V9Engine, type InvestigatorAction } from '../src/server/engine/option7-coordinator.ts'
 import type { Option7OracleHandlers } from '../src/server/engine/oracle-tool-handlers.ts'
@@ -234,10 +235,10 @@ async function setupHarness(
     audit: () => undefined, allowLocalLab: true, maxRpsPerOrigin: 200, tier: 3, isStateChangeApproved: () => true, personas, secrets,
   }
   const ac = new AbortController()
-  const host: V9LiveSeamHost = {
+  const host = composeRun({
     storage, broker: new RequestBroker(), personaAuth: new PersonaAuthManager(), canaryBroker: new CanaryBroker({ storage }),
     maxDurationMs: 60_000, profiles: [], signal: ac.signal, permitted: () => true,
-  }
+  }, run)
   const metrics: V9LiveMetrics = { probesSent: 0, costUsd: 0, tokens: 0, confirmedPersisted: 0, startedAt: Date.now(), terminationReason: 'completed' }
   const recordedExchanges: RecordedRequestExchange[] = [], hostMintLedger: HostCanaryMintRecord[] = []
   const principals = makePrincipals(origin), routes = makeRoutes(origin)

@@ -32,6 +32,7 @@
  *   - A 429 carrying a 60s `Retry-After` parks every later probe to that origin until the 12s host timeout breaker
  *     quarantines it (the fixture limiter therefore emits draft `RateLimit-*` headers only).
  */
+import { buildLiveTestSeam } from './helpers/live-run-graph.ts'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
@@ -312,7 +313,7 @@ async function runFullWiringScan(): Promise<ScanHarness> {
 
   runtime = getAppRuntime({ dataDir, store: storage })
   const broker = new RequestBroker({ storage, canaryBroker: runtime.canaryBroker, resolve: async () => [{ address: '127.0.0.1', family: 4 }] })
-  const seam = buildV9LiveSeam({
+  const seam = buildLiveTestSeam({
     storage, broker, personaAuth: new PersonaAuthManager(), canaryBroker: runtime.canaryBroker,
     maxDurationMs: 120_000, profiles: privateModelProfiles(storage), signal: abort.signal, permitted: () => true,
   }, storage.run(setup.runId))
