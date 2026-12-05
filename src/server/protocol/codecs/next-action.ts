@@ -8,7 +8,7 @@
  * RSC auth-denial frames are `denied`; RSC error frames, stale action ids, and any unrecognized 2xx
  * shape are never `ok`. Defensive QA framing only; pure, synchronous, zero I/O.
  */
-import { classifyNextActionResponse, extractNextActionHeader } from '../../core/http/next-flight.ts'
+import { classifyNextActionResponse, decodeNextFlightPayload, extractNextActionHeader } from '../../core/http/next-flight.ts'
 import type { ArgSlot, CodecRequestMatch, CodecResponseDecode, ProtocolRequestView, ProtocolResponseView } from '../operation-ir.ts'
 import {
   assignArgs, headerCI, isRecord, outcomeFromHttpStatus, parseMultipartFields, setArg, slotsFromRecord, valueTypeOf,
@@ -57,7 +57,10 @@ export function decodeNextActionResponse(req: ProtocolRequestView, res: Protocol
     ...(req.origin ? { requestOrigin: req.origin } : {}),
   })
   if (cls === 'auth_redirect' || cls === 'rsc_auth_denial') return { outcome: 'denied', denialReason: cls, hasSubstantiveData: false }
-  if (cls === 'success') return { outcome: 'ok', hasSubstantiveData: true }
+  if (cls === 'success') {
+    const data = decodeNextFlightPayload(res.bodyText ?? '', headerCI(res.headers, 'content-type'), req.origin ?? null)
+    return { outcome: 'ok', hasSubstantiveData: true, ...(data !== undefined ? { dataPayload: data } : {}) }
+  }
   if (cls === 'rsc_error') return { outcome: 'error', hasSubstantiveData: false }
   const base = outcomeFromHttpStatus(res.status)
   if (base === 'denied') return { outcome: 'denied', denialReason: `http_${res.status}`, hasSubstantiveData: false }

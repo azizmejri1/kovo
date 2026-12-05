@@ -1,9 +1,8 @@
 /**
  * Pure, zero-dependency Next.js App Router Flight / Server Action wire classifier.
  *
- * Strictly deterministic, bounded-scan, regex-literal-only (zero dynamic `RegExp`, zero Node/IO
- * imports, zero module-level mutable state). Designed for both confirmation-kernel enforcement
- * (K1/K2/K3) and non-kernel transport/compiler consumers.
+ * Deterministic, bounded-scan, regex-literal-only (no dynamic `RegExp`, Node/IO imports, or module-level
+ * mutable state); shared by confirmation-kernel enforcement (K1/K2/K3) and transport/compiler consumers.
  *
  * Fail-closed invariants:
  *  - Generic HTTP 200 HTML/JSON without `text/x-component` or `x-action-redirect` is NEVER
@@ -37,7 +36,7 @@ export interface NextActionResponseInput {
   body?: string | null
   json?: unknown
   requestHeaders?: Readonly<Record<string, string>> | null
-  /** Optional request origin (e.g. `https://app.acme.test`) used to reject cross-origin `x-action-redirect` URLs. */
+  /** Request origin; rejects cross-origin `x-action-redirect` URLs. */
   requestOrigin?: string | null
 }
 
@@ -114,10 +113,7 @@ function inspectNextActionHeader(
   return { present, value, invalid: false }
 }
 
-/**
- * Extract the unambiguous trimmed `Next-Action` header value (case-insensitive header name).
- * Returns `null` when absent, empty, containing control characters, or duplicated with differing values.
- */
+/** Unambiguous trimmed `Next-Action` value (case-insensitive name); `null` if absent, empty, control-char, or conflicting. */
 export function extractNextActionHeader(
   headers: Readonly<Record<string, string>> | null | undefined,
 ): string | null {
@@ -126,11 +122,8 @@ export function extractNextActionHeader(
 }
 
 /**
- * K2: Strict `Next-Action` header equality across control and terminal exchanges.
- * - Neither carries `Next-Action` -> `true` (non-Server-Action route).
- * - Either carries an empty/invalid/conflicting-duplicate `Next-Action` -> `false` (fail-closed).
- * - Either carries `Next-Action` while the other omits it -> `false`.
- * - Both carry `Next-Action` -> `true` iff exact trimmed values are identical.
+ * K2: strict `Next-Action` equality: neither carries one -> `true`; an invalid / conflicting-duplicate value or
+ * only one side carrying it -> `false` (fail-closed); both -> `true` iff the trimmed values are identical.
  */
 export function nextActionHeadersAgree(
   aHeaders: Readonly<Record<string, string>> | null | undefined,
@@ -452,7 +445,7 @@ function readFlightRows(body: string): { rows: FlightRow[]; truncated: boolean }
 
 interface FlightRefState { bad: boolean; readonly active: Set<string>; readonly memo: Map<string, unknown> }
 
-/** NF-03: memoized, cycle-safe, depth-bounded `$@<id>`/`$<id>` outlined-row resolution (`$undefined`, `$$` escape); `__proto__`-safe copies. */
+/** NF-03: memoized, cycle-safe, depth-bounded `$@<id>`/`$<id>` outlined-row resolution (`$undefined`, `$$`); `__proto__`-safe. */
 function resolveFlightValue(v: unknown, rows: ReadonlyMap<string, unknown>, st: FlightRefState, depth: number): unknown {
   if (depth > MAX_FLIGHT_REF_DEPTH) return void (st.bad = true)
   if (typeof v === 'string') {
@@ -554,21 +547,25 @@ function scanFlightBody(rawBody: string | null | undefined, requestOrigin?: stri
 }
 
 /**
- * Extract the first non-envelope parsed JSON data value from a clean `text/x-component` Flight
- * response (returns `undefined` if not Flight, or if any error/auth-denial/redirect frame is present).
+ * Clean Flight stream (`0:{..}\n1:{"data":..}`) -> first non-envelope data row, outlined refs resolved; `undefined` for a
+ * non-Flight `contentType` or a truncated / error / denial / redirect stream. Raw bytes are never rewritten.
  */
+export function decodeNextFlightPayload(rawBody: string, contentType?: string, requestOrigin?: string | null): unknown {
+  if (contentType !== undefined && !isFlightMediaType({ 'content-type': contentType })) return undefined
+  const scan = scanFlightBody(rawBody, requestOrigin)
+  return scan.failClosed || scan.sawAuthRedirect || scan.sawRscAuthDenial || scan.sawRscError ? undefined : scan.firstDataValue
+}
+
+/** {@link decodeNextFlightPayload} gated on a `text/x-component` response. */
 export function extractNextActionFlightData(
   headers: Readonly<Record<string, string>> | null | undefined,
   body: string | null | undefined,
   requestOrigin?: string | null,
 ): unknown {
-  if (!isFlightMediaType(headers)) return undefined
-  const scan = scanFlightBody(body, requestOrigin)
-  if (scan.failClosed || scan.sawAuthRedirect || scan.sawRscAuthDenial || scan.sawRscError) return undefined
-  return scan.firstDataValue
+  return isFlightMediaType(headers) ? decodeNextFlightPayload(body ?? '', undefined, requestOrigin) : undefined
 }
 
-/** Deterministic canonical serialization of `requestJson` (sorted object keys; returns null on depth/size overflow). */
+/** Canonical `requestJson` serialization (sorted keys; null on depth/size overflow). */
 function canonicalizeNextActionJson(
   node: unknown,
   depth = 0,
@@ -602,11 +599,7 @@ function canonicalizeNextActionJson(
   return `{${pairs.join(',')}}`
 }
 
-/**
- * True when a control request body is malformed (unparseable JSON or non-array when the terminal
- * probe sent a Flight JSON array), preventing decode-error 500s or broken bodies from spoofing a
- * clean semantic denial.
- */
+/** Control body unparseable, or non-array vs a Flight-array probe: a decode-error 500 never spoofs a clean denial. */
 export function hasMalformedNextActionRequestBody(
   ctrlRequestJson: unknown,
   ctrlRequestBody: string | null | undefined,
@@ -636,9 +629,8 @@ export function hasMalformedNextActionRequestBody(
 }
 
 /**
- * Strict canonical request-body equality between control and terminal Next.js Server Action
- * exchanges (fails closed on malformed JSON, depth/token cap overflow, or body divergence such
- * as `[{"orgId":"org_b"}]` control vs `[{"orgId":"org_a"}]` probe).
+ * Strict canonical control-vs-terminal Server Action body equality; fails closed on malformed JSON, depth/token
+ * overflow, or divergence (`[{"orgId":"org_b"}]` control vs `[{"orgId":"org_a"}]` probe).
  */
 export function nextActionRequestBodiesAgree(
   ctrlRequestJson: unknown,
@@ -666,10 +658,7 @@ function comparableRequestHeadersMap(headers: Readonly<Record<string, string>> |
   return out
 }
 
-/**
- * True when control and terminal requests carry an actual wire differential (path normalization
- * or non-hop-by-hop request header difference), preventing identical flaky requests from confirming.
- */
+/** Control vs terminal carry a real wire differential (normalized path or non-hop-by-hop header), so identical flaky requests never confirm. */
 export function hasNextActionRequestDifferential(
   ctrlRawPath: string | null | undefined,
   ctrlHeaders: Readonly<Record<string, string>> | null | undefined,
