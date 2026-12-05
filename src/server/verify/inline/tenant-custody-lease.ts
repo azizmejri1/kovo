@@ -30,7 +30,7 @@ export function canonicalTenantCustodyKeys(tenantKeys: readonly string[]): strin
   return [...new Set(keys)].sort()
 }
 
-/** One actor in a custody window: the origin it acts on and its persona id/handle (`null` / anonymous = no custody). */
+/** One actor in a custody window: the origin it acts on and its persona id/handle (`null` / unknown persona = no custody). */
 export interface TenantCustodyActor {
   readonly origin: string
   readonly principalId: string | null | undefined
@@ -43,7 +43,6 @@ export interface TenantCustodyPersona {
   readonly tenantRef?: string | null
 }
 
-const ANON_PRINCIPAL_RE = /^(?:anon|anonymous|none|unauthenticated)$/
 const normKey = (v: string | null | undefined): string => (v ?? '').trim().toLowerCase()
 
 function findCustodyPersona(
@@ -59,8 +58,10 @@ function findCustodyPersona(
 }
 
 /**
- * Lease keys for the actors of one custody window: each named actor's tenant (persona handle when untenanted),
- * scoped by origin. Anonymous actors hold no custody.
+ * Lease keys for the actors of one custody window: each approved persona's tenant (persona handle when untenanted),
+ * scoped by origin. Custody is structural: an actor holds custody only when its principal resolves to a persona in
+ * the run's approved `personas` map with a concrete id/handle. Empty principals and principals that are not approved
+ * personas (anonymous / unauthenticated actors) hold no custody.
  */
 export function tenantCustodyKeysForActors(
   actors: readonly TenantCustodyActor[],
@@ -68,13 +69,13 @@ export function tenantCustodyKeysForActors(
 ): string[] {
   const keys = actors.flatMap(({ origin, principalId }) => {
     const principal = normKey(principalId)
-    if (!principal || ANON_PRINCIPAL_RE.test(principal)) return []
+    if (!principal) return []
     const p = findCustodyPersona(personas, principal)
-    const tenant = normKey(p?.tenantRef)
+    const personaKey = normKey(p?.handle) || normKey(p?.id)
+    if (!p || !personaKey) return []
+    const tenant = normKey(p.tenantRef)
     const scope = normKey(origin)
-    return [
-      tenant ? `${scope}|tenant:${tenant}` : `${scope}|persona:${normKey(p?.handle) || principal}`,
-    ]
+    return [tenant ? `${scope}|tenant:${tenant}` : `${scope}|persona:${personaKey}`]
   })
   return canonicalTenantCustodyKeys(keys)
 }

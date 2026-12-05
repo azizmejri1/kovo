@@ -177,11 +177,12 @@ test('custody lease releases on throw and on abort (aborted waiter leaves the qu
   assert.equal(await grantsNow(lease, ['a']), true)
 })
 
-test('custody keys: tenant per origin, persona fallback when untenanted, anonymous holds no custody', () => {
+test('custody keys: tenant per origin, persona fallback when untenanted, non-persona principals hold no custody', () => {
   const personas = new Map([
     ['owner', { id: 'owner', handle: 'owner', tenantRef: 'Team-A' }],
     ['peer', { id: 'peer', handle: 'peer', tenantRef: 'team-a' }],
     ['solo', { id: 'solo', handle: 'Solo', tenantRef: null }],
+    ['blank', { id: ' ', handle: '', tenantRef: 'team-b' }],
   ])
   const o = 'http://127.0.0.1:4100'
   assert.deepEqual(
@@ -192,6 +193,9 @@ test('custody keys: tenant per origin, persona fallback when untenanted, anonymo
         { origin: o, principalId: 'solo' },
         { origin: o, principalId: null },
         { origin: o, principalId: 'anonymous' },
+        { origin: o, principalId: 'ghost-not-approved' },
+        { origin: o, principalId: '   ' },
+        { origin: o, principalId: 'blank' },
         { origin: 'http://other:1', principalId: 'owner' },
       ],
       personas,
