@@ -58,11 +58,11 @@ import {
   type ExecCoreServices,
   type ExecReviewInput,
   type ExecTier3ApprovalInput,
-} from '../../orchestration/exec-exchange.ts'
+} from './exec-verify-exchange.ts'
 import { normalizeCwe, normalizeOrigin } from '../../core/dedup/finding-fingerprint.ts'
 import { resolvePersonaIdentity, type RoleName } from '../../oracle-invariants.ts'
 import { resolveBasePersonaHandle, resolveSealedCapabilitySyncContext } from '../../own-org-terminal-guard.ts'
-import type { ProofReceipt, ReceiptVerification } from '../../proof-receipt.ts'
+import { proofReceiptMode, type ProofReceipt, type ReceiptVerification } from '../../proof-receipt.ts'
 import { redact, type NamedSecret } from '../../redact.ts'
 import { buildInlineVerifyFeedback, retestReplaySpec, verifyReplaySpec } from '../replay/replay-verifier.ts'
 import { responseReview } from '../../response-checks.ts'
@@ -155,6 +155,14 @@ export interface ExecVerifyHost extends ExecCoreServices {
   resolveInlineVerdictRow: (runId: string, findingRow: typeof findings.$inferSelect | undefined) => typeof findings.$inferSelect | undefined
   /** Shared run-scoped Layer-1 DerivedCapabilityVault across all VerifyRpcServer worker sessions. */
   capabilityVaultFor?: (runId: string) => DerivedCapabilityVault
+}
+
+/**
+ * Effective proof-receipt mode recorded in `run.effective_config` telemetry: the validated
+ * `KOVO_PROOF_RECEIPT` mode, or its normalized raw value when validation rejects it.
+ */
+export function effectiveProofReceiptMode(env: Readonly<Record<string, string | undefined>>): string {
+  try { return proofReceiptMode(env) } catch { return (env.KOVO_PROOF_RECEIPT ?? 'strict').trim().toLowerCase() || 'strict' }
 }
 
 export const STATIC_AST_LIVE_TARGET_REJECT_MESSAGE =

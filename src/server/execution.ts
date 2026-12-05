@@ -28,7 +28,7 @@ import { resetRunCustodyBudgets, type DerivedCapabilityVault } from './boundary/
 import { disposePrincipalCustodyStore, getOrCreatePrincipalCustodyStore, mergeRunSecretsWithCustody } from './boundary/custody/principal.ts'
 import { deferRunCleanup, disposeRunScope, settleOrReport, settleOrReportAsync, type RunScopeDisposeResult } from './run-disposers.ts'
 import { recordRunCompletedTelemetry } from './orchestration/telemetry/telemetry-hooks.ts'
-import { clearRunLivenessState, emitRunLivenessViolations } from './lifecycle.ts'
+import { clearRunLivenessState, emitRunLivenessViolations } from './orchestration/execution-liveness.ts'
 import { RunWallClockBudgets, settleTerminalBoardMembers, type ExecutionWallClockOptions } from './orchestration/run-wallclock-helper.ts'
 import { AssignmentClaimRegistry, claimAssignment, purgeActiveJobsForRun, reapOrphanedRunningAssignments, type ClaimHandle } from './assignment-claim.ts'
 import { normalizeEndpointTemplate } from './core/dedup/dedupe.ts'
@@ -38,7 +38,6 @@ import {
   defaultEngineMaxRequests,
   deterministicWallMarginMs,
 } from './discovery/detectors/deterministic-engine.ts'
-import { proofReceiptMode } from './proof-receipt.ts'
 import { VERIFY_RPC_SDK_VERSION } from './verify/rpc/verify-rpc.ts'
  import {
   findFindingRow,
@@ -49,7 +48,7 @@ import { VERIFY_RPC_SDK_VERSION } from './verify/rpc/verify-rpc.ts'
 import {
   ExecReconPlanner,
 } from './orchestration/planner/exec-recon-planner.ts'
-import { ExecVerifier } from './verify/inline/exec-verify.ts'
+import { ExecVerifier, effectiveProofReceiptMode } from './verify/inline/exec-verify.ts'
 import { ExecWorkerRunner } from './orchestration/assignments/exec-worker-runner.ts'
 export { agentProofAttribution, probeCanaryClass, runV8AgentScriptProof, syncVerifyArtifactsToLedger } from './verify/inline/exec-verify.ts'
 import { listMountedRepos, projectReposDir } from './remediation/github-connector.ts'
@@ -1600,9 +1599,7 @@ export class Execution {
         return 0
       }
     })()
-    const resolvedReceiptMode = (() => {
-      try { return proofReceiptMode(process.env) } catch { return (process.env.KOVO_PROOF_RECEIPT ?? 'strict').trim().toLowerCase() || 'strict' }
-    })()
+    const resolvedReceiptMode = effectiveProofReceiptMode(process.env)
     const siblings = /^(?:1|true|on|yes)$/i.test((process.env.KOVO_RECON_SIBLINGS ?? '').trim())
     const effectiveMaxDurationMs = this.runMaxDurationMs(run)
     const floorDurationMs = this.deterministicOnly
