@@ -54,8 +54,6 @@ const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]
 const PARAM_SEG_RE = /^(?:\{[^}]+\}|:[A-Za-z_]\w*|\[[^\]]+\])$/
 const FORM_PLACEHOLDER = 'kovo'
 const MULTIPART_BOUNDARY = 'kovoEntityFactoryBoundary'
-const GQL_ROOT_FIELD_RE = /\{\s*(?:[A-Za-z_]\w*\s*:\s*)?([A-Za-z_]\w*)/
-const GQL_CREATE_VERB_RE = /^(?:create|add|new|insert|upsert)(?:_|(?=[A-Z]))/
 const QUERY_CANARY_TARGETS: ReadonlySet<string> = new Set(['query_json', 'query_graphql_inline_arg'])
 const codec = new BidirectionalSlotCodec()
 
@@ -238,11 +236,11 @@ function exemplarBody(sk: RedactedBodySkeleton, ct: string | undefined): Exempla
   return { wireBody, contentType: 'application/x-www-form-urlencoded' }
 }
 
-/** GraphQL creates share one endpoint path: the entity kind comes from the root mutation field (`createX` -> `x`). */
-function exemplarKind(ex: WireExemplar, sk: RedactedBodySkeleton): string {
-  const field = sk.kind === 'graphql' ? GQL_ROOT_FIELD_RE.exec(sk.graphqlQuery ?? '')?.[1]?.replace(GQL_CREATE_VERB_RE, '') : undefined
-  const fromField = field ? kindOf(field) : 'resource'
-  return fromField !== 'resource' ? fromField : inferEntityKindFromPath(ex.pathTemplate)
+/** Multiplexed exemplars (GraphQL/tRPC/JSON-RPC) carry their canonical `opId` after `#` in `operationKey`. */
+function exemplarKind(ex: WireExemplar): string {
+  const hash = ex.operationKey?.indexOf('#') ?? -1
+  const opId = hash >= 0 ? ex.operationKey!.slice(hash + 1) : undefined
+  return inferEntityKindFromPath(ex.pathTemplate, opId)
 }
 
 function recipeFromExemplar(ex: WireExemplar, all: readonly WireExemplar[]): WireRecipe | null {
@@ -258,7 +256,7 @@ function recipeFromExemplar(ex: WireExemplar, all: readonly WireExemplar[]): Wir
   })())
   const base = pathOnly(ex.path).replace(/\/+$/, '')
   return {
-    entityKind: exemplarKind(ex, sk), origin: ex.origin, method: ex.method, path: ex.path, source: 'wire_exemplar', ...wire,
+    entityKind: exemplarKind(ex), origin: ex.origin, method: ex.method, path: ex.path, source: 'wire_exemplar', ...wire,
     ...(wireHeaders ? { wireHeaders } : {}), ...(hasChildRead ? { readbackPath: `${base}/${ID_PLACEHOLDER}` } : {}),
   }
 }
