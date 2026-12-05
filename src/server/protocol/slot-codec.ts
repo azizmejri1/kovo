@@ -27,7 +27,7 @@ import {
 } from './slot-codec-graphql.ts'
 import {
   buildHeaderSlots, buildJsonRpcBody, buildJsonSubtree, buildMultipartBody, buildTrpcPayloadNode, cloneJsonTree,
-  decodeMultipartFraming, decodeTrpcFraming, detectJsonRpcFormat, detectTrpcFormat, extractMultipartBoundary,
+  decodeComponentSafe, decodeMultipartFraming, decodeTrpcFraming, detectJsonRpcFormat, detectTrpcFormat, extractMultipartBoundary,
   getJsonAtPath, isImmutableProtocolControlSlot, isMutableHeaderSlot, isPlainObj, MAX_SLOT_BODY_BYTES,
   normalizeHeaderNameSet, normalizeSlotPath, occurrenceSlotPath, parseJsonSafe, patchMultipartFraming, patchQueryEntry,
   projectBatchToEnvelopeInput, registerGroup, registerLeaf, serializeMultipartEnvelope, writeJsonSlot,
@@ -202,11 +202,6 @@ const ABSOLUTE_URL_PREFIX_RE = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i
 function headerCI(headers: Readonly<Record<string, string>> | undefined, name: string): string | undefined {
   const target = name.toLowerCase()
   return Object.entries(headers ?? {}).find(([k]) => k.toLowerCase() === target)?.[1]
-}
-
-/** Percent-decode one URI/form component; malformed escapes keep the raw text (never throws). */
-function decodeComponentSafe(raw: string, plusAsSpace = false): string {
-  try { return decodeURIComponent(plusAsSpace ? raw.replace(/\+/g, ' ') : raw) } catch { return raw }
 }
 
 function encodeFormComponent(val: string): string {

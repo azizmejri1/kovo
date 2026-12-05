@@ -9,6 +9,11 @@ import type { BuildIndexCtx, FramingInput, MultipartPartFrame, RawKeyValueEntry,
 import type { SlotTarget, SlotTree, SlotValue, WireEnvelopeFormat, WireEnvelopeInput, WireFramingState } from './slot-codec.ts'
 import { trpcProceduresOf } from './codecs/trpc.ts'
 
+/** Percent-decode one URI/form component; malformed escapes keep the raw text (never throws). */
+export function decodeComponentSafe(raw: string, plusAsSpace = false): string {
+  try { return decodeURIComponent(plusAsSpace ? raw.replace(/\+/g, ' ') : raw) } catch { return raw }
+}
+
 const BOUNDARY_QUOTED_RE = /;\s*boundary="([^"]+)"/i
 const BOUNDARY_PLAIN_RE = /;\s*boundary=([^;\s]+)/i
 const CD_NAME_RE = /\bname="([^"]*)"|\bname=([^;\s]+)/i

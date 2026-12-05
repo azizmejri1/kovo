@@ -20,6 +20,7 @@ import type {
 } from './slot-codec.ts'
 import {
   buildJsonSubtree,
+  decodeComponentSafe,
   escapePathSegment,
   getJsonAtPath,
   isPlainObj,
@@ -485,15 +486,6 @@ function getParamsLookGraphql(path: string): boolean {
   return extensions.ok && isPersistedQueryExtensions(extensions.value)
 }
 
-/** Percent-decode a form-encoded GET param value (`+` = space); malformed escapes keep the raw text. */
-function decodeFormValue(raw: string): string {
-  try {
-    return decodeURIComponent(raw.replace(/\+/g, ' '))
-  } catch {
-    return raw
-  }
-}
-
 /**
  * Decode `graphql-json` framing: JSON body envelope(s) plus, for GET, the `variables` JSON and
  * `query` document query entries (annotated in place on `queryEntries`).
@@ -512,7 +504,7 @@ export function decodeGraphqlJsonFraming(
   if (method !== 'GET') return out
   queryEntries.forEach((entry, idx) => {
     if (GQL_FORM_DECODED_PARAMS.has(entry.key) && entry.rawValue.includes('+')) {
-      queryEntries[idx] = { ...entry, value: decodeFormValue(entry.rawValue) }
+      queryEntries[idx] = { ...entry, value: decodeComponentSafe(entry.rawValue, true) }
     }
   })
   const varIdx = queryEntries.findIndex(e => e.key === 'variables')

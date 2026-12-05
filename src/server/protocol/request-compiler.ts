@@ -9,7 +9,11 @@ import {
   type ResolveEntitySlotsContext,
 } from './entity-slot.ts'
 import { decodeProtocolRequest, type DecodedRequest } from './operation-ir.ts'
-import { isRfcImmutableHeader, normalizeSlotPath } from './slot-codec-framings.ts'
+import {
+  decodeComponentSafe,
+  isRfcImmutableHeader,
+  normalizeSlotPath,
+} from './slot-codec-framings.ts'
 import {
   BidirectionalSlotCodec,
   patchWireSlots,
@@ -118,14 +122,6 @@ function withoutBodyFraming(headers?: Readonly<Record<string, string>>): Record<
     if (!BODY_FRAMING_HEADERS.has(k.trim().toLowerCase())) out[k] = v
   }
   return out
-}
-
-function safeDecode(text: string): string {
-  try {
-    return decodeURIComponent(text.replace(/\+/g, ' '))
-  } catch {
-    return text
-  }
 }
 
 /**
@@ -457,9 +453,9 @@ function survivingCanaryCarrier(
   const scrub = (text: string): string => text.split(placeholder).join('')
   const carriers: [string, string][] = [
     ['path', req.path],
-    ['path', safeDecode(req.path)],
+    ['path', decodeComponentSafe(req.path, true)],
     ['body', req.body ?? ''],
-    ['body', safeDecode(req.body ?? '')],
+    ['body', decodeComponentSafe(req.body ?? '', true)],
     ...Object.entries(req.headers).map(([k, v]): [string, string] => [
       `header:${k.toLowerCase()}`,
       v,
