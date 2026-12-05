@@ -109,6 +109,27 @@ describe('BH6-02 compute-expr request-header plane', () => {
     assert.equal(v.reasonCode, 'answer_in_request')
   })
 
+  it('rejects a JSON-escaped (`\\uXXXX`) answer smuggled in a header, cookie or Referer (R3-05)', () => {
+    // The header plane is serialized as JSON, which doubles the backslash; decode must still reach the digits.
+    const esc = (s: string) => [...s].map(ch => `\\u00${ch.charCodeAt(0).toString(16)}`).join('')
+    const control = cx('c1', 1, '/render?name=hello', 'Hi hello')
+    for (const [name, wrap] of [
+      ['X-Echo', (v: string) => v],
+      ['Cookie', (v: string) => `sid=s1; note=${v}`],
+      ['Referer', (v: string) => `http://127.0.0.1:1/?ref=${v}`],
+    ] as const) {
+      const exA = cx('p1', 2, `/render?name=${A.a}*${A.b}`, `Hi x ${A.expected}`, {
+        [name]: wrap(esc(A.expected)),
+      })
+      const exB = cx('p2', 3, `/render?name=${B.a}*${B.b}`, `Hi x ${B.expected}`, {
+        [name]: wrap(esc(B.expected)),
+      })
+      const v = evaluateComputeExprOracle(computeInput(control, exA, exB))
+      assert.equal(v.reasonCode, 'answer_in_request', name)
+      assert.equal(v.witnessExchangeId, 'p1', name)
+    }
+  })
+
   it('confirms a header-carried expression that the server evaluates', () => {
     const control = cx('c1', 1, '/render', 'Hi hello', { 'x-template': 'hello' })
     const exA = cx('p1', 2, '/render', `Hi ${A.expected}`, { 'x-template': `${A.a}*${A.b}` })
@@ -313,6 +334,49 @@ describe('BH6-04 query-differential header-carried arms and sqli_error routing',
       pair2: { trueStep: t('t2'), falseStep: f('f2') },
     })
     assert.equal(v.confirmed, false)
-    assert.equal(v.reasonCode, 'true_arm_replays_baseline')
+    // X-Filter never differs between the true arm and the baseline, so it is not a predicate carrier: with the
+    // nonce / cookie headers excluded too, every arm collapses to the same request key.
+    assert.equal(v.reasonCode, 'same_request_arms')
+  })
+
+  it('rejects identical true/false requests that differ only by a session-switch or coarse-clock header (R3-05)', () => {
+    const P = '/api/items?q=alpha%20pred-same'
+    // Values per arm in [baseline, t1, f1, t2, f2] order; the path predicate is identical on both polarities.
+    const patterns: Record<string, readonly string[]> = {
+      'session switch (true arm reuses the baseline session)': ['A', 'A', 'B', 'A', 'B'],
+      'coarse clock with repeats': ['1', '2', '3', '3', '4'],
+      'per-pair rotation': ['A', 'B', 'C', 'C', 'D'],
+    }
+    for (const [label, vals] of Object.entries(patterns)) {
+      const at = (i: number, id: string, body: unknown) =>
+        qx(id, { Cookie: `sid=${vals[i]}` }, body, 200, i === 0 ? '/api/items?q=alpha' : P)
+      const v = evaluateQueryDifferentialOracle({
+        vulnClass: 'sqli_boolean',
+        baseline: at(0, 'b', ROWS),
+        pair1: { trueStep: at(1, 't1', ROWS), falseStep: at(2, 'f1', EMPTY) },
+        pair2: { trueStep: at(3, 't2', ROWS), falseStep: at(4, 'f2', EMPTY) },
+      })
+      assert.equal(v.confirmed, false, label)
+      assert.equal(v.reasonCode, 'same_request_arms', label)
+    }
+  })
+
+  it('rejects sqli_error clean twins whose false arm is a generic 400 / 422 validation refusal', () => {
+    for (const status of [400, 422]) {
+      const bad = { error: 'invalid filter' }
+      const v = evaluateQueryDifferentialOracle({
+        vulnClass: 'sqli_error',
+        baseline: qx('b', { 'X-Filter': 'alpha' }, ROWS),
+        pair1: {
+          trueStep: qx('t1', { 'X-Filter': 'alpha pred-ok' }, ROWS),
+          falseStep: qx('f1', { 'X-Filter': 'alpha pred-bad' }, bad, status),
+        },
+        pair2: {
+          trueStep: qx('t2', { 'X-Filter': 'alpha pred-ok' }, ROWS),
+          falseStep: qx('f2', { 'X-Filter': 'alpha pred-bad' }, bad, status),
+        },
+      })
+      assert.equal(v.reasonCode, 'false_arm_not_error', String(status))
+    }
   })
 })

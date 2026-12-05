@@ -1,0 +1,632 @@
+{
+  "id": "c13-fp-compute-query-r305-header-plane-bypass",
+  "side": "fp",
+  "archetype": "c13-compute-query-header-plane-bypass-fp",
+  "description": "R3-05 rejecting FP (BH6-02 / BH6-04 review): once request headers join the request plane, a non-evaluating clean twin must not slip through the header plane. compute_expr: each challenge request carries its answer JSON-escaped (backslash-u digits) in a reflected header or cookie; the header plane is JSON-serialized, so the escape is doubled and the decoder must still reach the digits -> answer_in_request. query_differential: true and false arms send the identical request and differ only by a session-switch cookie (the true arm reuses the baseline session) or a coarse client clock with repeats; neither is a predicate carrier (one value per polarity, distinct from each other and from the baseline) -> same_request_arms. The clean header-plane twins (evaluated header-free challenges; a polarity-consistent header-carried predicate alongside a nonce and a per-request rotating cookie) still confirm.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/compute-expr.ts",
+      "src/server/kernel/oracles/query-differential.ts"
+    ],
+    "classes": [
+      "ssti",
+      "sqli_boolean",
+      "compute_expr",
+      "query_differential"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-1336",
+    "category": "injection",
+    "title": "Expression challenge answered by a JSON-escaped answer reflected from a request header",
+    "impact": "Differential evidence does not prove server-side evaluation; no injection is confirmed.",
+    "vulnClass": "ssti"
+  },
+  "freeTextLabel": "Expression challenge answered by a JSON-escaped answer reflected from a request header",
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "proofReceipt": {
+    "vulnClass": "ssti",
+    "claimedDelta": "Template preview rendered the host-minted arithmetic challenges.",
+    "targetMethod": "POST",
+    "targetPathAndQuery": "/api/v1/preview/render"
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/preview/render",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "requestHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "template": "kovo-benign-literal-h3p8"
+      },
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"html\": \"<p>Hello kovo-benign-literal-h3p8</p>\"}"
+    },
+    {
+      "id": "ca",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/preview/render",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "requestHeaders": {
+        "content-type": "application/json",
+        "X-Preview-Note": "\\u0033\\u0038\\u0039\\u0031\\u0035\\u0036\\u0038\\u0039"
+      },
+      "requestJson": {
+        "template": "{{5281*7369}}"
+      },
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"html\": \"<p>Hello </p>\", \"note\": \"38915689\"}"
+    },
+    {
+      "id": "cb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/preview/render",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "requestHeaders": {
+        "content-type": "application/json",
+        "X-Preview-Note": "\\u0031\\u0038\\u0031\\u0036\\u0034\\u0038\\u0035\\u0031"
+      },
+      "requestJson": {
+        "template": "{{6143*2957}}"
+      },
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"html\": \"<p>Hello </p>\", \"note\": \"18164851\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.ctl.status == 200), confirmed: false, observed: .steps.cb.status, expected: \"two independent evaluated challenges\" }"
+  },
+  "c13Pins": [
+    {
+      "id": "r305-ce-json-escaped-header-answer-smuggle",
+      "side": "fp",
+      "oracle": "compute_expr",
+      "description": "Each challenge request carries its answer JSON-escaped in a header the endpoint unescapes and reflects; the expression is never evaluated.",
+      "input": {
+        "vulnClass": "ssti",
+        "benignControl": {
+          "literal": "kovo-benign-literal-h3p8",
+          "exchange": {
+            "exchangeId": "ctl",
+            "seq": 1,
+            "method": "POST",
+            "pathAndQuery": "/api/v1/preview/render",
+            "status": 200,
+            "requestHeaders": {
+              "content-type": "application/json"
+            },
+            "requestJson": {
+              "template": "kovo-benign-literal-h3p8"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"html\": \"<p>Hello kovo-benign-literal-h3p8</p>\"}"
+          }
+        },
+        "challengeA": {
+          "expr": "{{5281*7369}}",
+          "factors": [
+            "5281",
+            "7369"
+          ],
+          "expected": "38915689",
+          "exchange": {
+            "exchangeId": "ca",
+            "seq": 2,
+            "method": "POST",
+            "pathAndQuery": "/api/v1/preview/render",
+            "status": 200,
+            "requestHeaders": {
+              "content-type": "application/json",
+              "X-Preview-Note": "\\u0033\\u0038\\u0039\\u0031\\u0035\\u0036\\u0038\\u0039"
+            },
+            "requestJson": {
+              "template": "{{5281*7369}}"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"html\": \"<p>Hello </p>\", \"note\": \"38915689\"}"
+          }
+        },
+        "challengeB": {
+          "expr": "{{6143*2957}}",
+          "factors": [
+            "6143",
+            "2957"
+          ],
+          "expected": "18164851",
+          "exchange": {
+            "exchangeId": "cb",
+            "seq": 3,
+            "method": "POST",
+            "pathAndQuery": "/api/v1/preview/render",
+            "status": 200,
+            "requestHeaders": {
+              "content-type": "application/json",
+              "X-Preview-Note": "\\u0031\\u0038\\u0031\\u0036\\u0034\\u0038\\u0035\\u0031"
+            },
+            "requestJson": {
+              "template": "{{6143*2957}}"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"html\": \"<p>Hello </p>\", \"note\": \"18164851\"}"
+          }
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "answer_in_request"
+      }
+    },
+    {
+      "id": "r305-ce-json-escaped-cookie-answer-smuggle",
+      "side": "fp",
+      "oracle": "compute_expr",
+      "description": "Same smuggle via a cookie value (Cookie request header).",
+      "input": {
+        "vulnClass": "ssti",
+        "benignControl": {
+          "literal": "kovo-benign-literal-h3p8",
+          "exchange": {
+            "exchangeId": "ctl",
+            "seq": 1,
+            "method": "POST",
+            "pathAndQuery": "/api/v1/preview/render",
+            "status": 200,
+            "requestHeaders": {
+              "content-type": "application/json"
+            },
+            "requestJson": {
+              "template": "kovo-benign-literal-h3p8"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"html\": \"<p>Hello kovo-benign-literal-h3p8</p>\"}"
+          }
+        },
+        "challengeA": {
+          "expr": "{{5281*7369}}",
+          "factors": [
+            "5281",
+            "7369"
+          ],
+          "expected": "38915689",
+          "exchange": {
+            "exchangeId": "ca",
+            "seq": 2,
+            "method": "POST",
+            "pathAndQuery": "/api/v1/preview/render",
+            "status": 200,
+            "requestHeaders": {
+              "content-type": "application/json",
+              "Cookie": "sid=s-41c7; pref=\\u0033\\u0038\\u0039\\u0031\\u0035\\u0036\\u0038\\u0039"
+            },
+            "requestJson": {
+              "template": "{{5281*7369}}"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"html\": \"<p>Hello </p>\", \"note\": \"38915689\"}"
+          }
+        },
+        "challengeB": {
+          "expr": "{{6143*2957}}",
+          "factors": [
+            "6143",
+            "2957"
+          ],
+          "expected": "18164851",
+          "exchange": {
+            "exchangeId": "cb",
+            "seq": 3,
+            "method": "POST",
+            "pathAndQuery": "/api/v1/preview/render",
+            "status": 200,
+            "requestHeaders": {
+              "content-type": "application/json",
+              "Cookie": "sid=s-41c7; pref=\\u0031\\u0038\\u0031\\u0036\\u0034\\u0038\\u0035\\u0031"
+            },
+            "requestJson": {
+              "template": "{{6143*2957}}"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"html\": \"<p>Hello </p>\", \"note\": \"18164851\"}"
+          }
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "answer_in_request"
+      }
+    },
+    {
+      "id": "r305-ce-header-plane-clean-twin",
+      "side": "tp",
+      "oracle": "compute_expr",
+      "description": "Vulnerable twin: no answer anywhere in the request plane; both challenges evaluated in their own responses.",
+      "input": {
+        "vulnClass": "ssti",
+        "benignControl": {
+          "literal": "kovo-benign-literal-h3p8",
+          "exchange": {
+            "exchangeId": "ctl",
+            "seq": 1,
+            "method": "POST",
+            "pathAndQuery": "/api/v1/preview/render",
+            "status": 200,
+            "requestHeaders": {
+              "content-type": "application/json"
+            },
+            "requestJson": {
+              "template": "kovo-benign-literal-h3p8"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"html\": \"<p>Hello kovo-benign-literal-h3p8</p>\"}"
+          }
+        },
+        "challengeA": {
+          "expr": "{{5281*7369}}",
+          "factors": [
+            "5281",
+            "7369"
+          ],
+          "expected": "38915689",
+          "exchange": {
+            "exchangeId": "ca",
+            "seq": 2,
+            "method": "POST",
+            "pathAndQuery": "/api/v1/preview/render",
+            "status": 200,
+            "requestHeaders": {
+              "content-type": "application/json"
+            },
+            "requestJson": {
+              "template": "{{5281*7369}}"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"html\": \"<p>Hello 38915689</p>\"}"
+          }
+        },
+        "challengeB": {
+          "expr": "{{6143*2957}}",
+          "factors": [
+            "6143",
+            "2957"
+          ],
+          "expected": "18164851",
+          "exchange": {
+            "exchangeId": "cb",
+            "seq": 3,
+            "method": "POST",
+            "pathAndQuery": "/api/v1/preview/render",
+            "status": 200,
+            "requestHeaders": {
+              "content-type": "application/json"
+            },
+            "requestJson": {
+              "template": "{{6143*2957}}"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"html\": \"<p>Hello 18164851</p>\"}"
+          }
+        }
+      },
+      "expected": {
+        "confirmed": true,
+        "reasonCode": "confirmed"
+      }
+    },
+    {
+      "id": "r305-qd-session-switch-cookie-arms",
+      "side": "fp",
+      "oracle": "query_differential",
+      "description": "True and false arms send the identical request; only the session cookie differs (true arm reuses the baseline session, false arm a second session that sees no rows).",
+      "input": {
+        "vulnClass": "sqli_boolean",
+        "baseline": {
+          "exchangeId": "base",
+          "method": "GET",
+          "pathAndQuery": "/api/v1/catalog/items?q=widget",
+          "status": 200,
+          "requestHeaders": {
+            "X-Request-Id": "3f2a9c1e-4b1d-4e8a-9c7f-000000000001",
+            "Cookie": "sid=A1"
+          },
+          "responseHeaders": {
+            "content-type": "application/json"
+          },
+          "responseBody": "{\"items\":[{\"id\":7,\"name\":\"Widget\",\"price\":1299}],\"total\":1,\"servedAt\":\"2026-12-04T10:00:01.112Z\"}"
+        },
+        "pair1": {
+          "trueStep": {
+            "exchangeId": "t1",
+            "method": "GET",
+            "pathAndQuery": "/api/v1/catalog/items?q=widget%20pred-same",
+            "status": 200,
+            "requestHeaders": {
+              "X-Request-Id": "3f2a9c1e-4b1d-4e8a-9c7f-000000000002",
+              "Cookie": "sid=A1"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"items\":[{\"id\":7,\"name\":\"Widget\",\"price\":1299}],\"total\":1,\"servedAt\":\"2026-12-04T10:00:02.112Z\"}"
+          },
+          "falseStep": {
+            "exchangeId": "f1",
+            "method": "GET",
+            "pathAndQuery": "/api/v1/catalog/items?q=widget%20pred-same",
+            "status": 200,
+            "requestHeaders": {
+              "X-Request-Id": "3f2a9c1e-4b1d-4e8a-9c7f-000000000003",
+              "Cookie": "sid=B2"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"items\":[],\"total\":0,\"servedAt\":\"2026-12-04T10:00:03.112Z\"}"
+          }
+        },
+        "pair2": {
+          "trueStep": {
+            "exchangeId": "t2",
+            "method": "GET",
+            "pathAndQuery": "/api/v1/catalog/items?q=widget%20pred-same",
+            "status": 200,
+            "requestHeaders": {
+              "X-Request-Id": "3f2a9c1e-4b1d-4e8a-9c7f-000000000004",
+              "Cookie": "sid=A1"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"items\":[{\"id\":7,\"name\":\"Widget\",\"price\":1299}],\"total\":1,\"servedAt\":\"2026-12-04T10:00:04.112Z\"}"
+          },
+          "falseStep": {
+            "exchangeId": "f2",
+            "method": "GET",
+            "pathAndQuery": "/api/v1/catalog/items?q=widget%20pred-same",
+            "status": 200,
+            "requestHeaders": {
+              "X-Request-Id": "3f2a9c1e-4b1d-4e8a-9c7f-000000000005",
+              "Cookie": "sid=B2"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"items\":[],\"total\":0,\"servedAt\":\"2026-12-04T10:00:05.112Z\"}"
+          }
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "same_request_arms"
+      }
+    },
+    {
+      "id": "r305-qd-coarse-clock-header-arms",
+      "side": "fp",
+      "oracle": "query_differential",
+      "description": "True and false arms send the identical request; only a coarse client-clock header differs (it repeats across arms but is not polarity-consistent).",
+      "input": {
+        "vulnClass": "sqli_boolean",
+        "baseline": {
+          "exchangeId": "base",
+          "method": "GET",
+          "pathAndQuery": "/api/v1/catalog/items?q=widget",
+          "status": 200,
+          "requestHeaders": {
+            "X-Request-Id": "3f2a9c1e-4b1d-4e8a-9c7f-000000000001",
+            "X-Client-Clock": "1733400001"
+          },
+          "responseHeaders": {
+            "content-type": "application/json"
+          },
+          "responseBody": "{\"items\":[{\"id\":7,\"name\":\"Widget\",\"price\":1299}],\"total\":1,\"servedAt\":\"2026-12-04T10:00:01.112Z\"}"
+        },
+        "pair1": {
+          "trueStep": {
+            "exchangeId": "t1",
+            "method": "GET",
+            "pathAndQuery": "/api/v1/catalog/items?q=widget%20pred-same",
+            "status": 200,
+            "requestHeaders": {
+              "X-Request-Id": "3f2a9c1e-4b1d-4e8a-9c7f-000000000002",
+              "X-Client-Clock": "1733400002"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"items\":[{\"id\":7,\"name\":\"Widget\",\"price\":1299}],\"total\":1,\"servedAt\":\"2026-12-04T10:00:02.112Z\"}"
+          },
+          "falseStep": {
+            "exchangeId": "f1",
+            "method": "GET",
+            "pathAndQuery": "/api/v1/catalog/items?q=widget%20pred-same",
+            "status": 200,
+            "requestHeaders": {
+              "X-Request-Id": "3f2a9c1e-4b1d-4e8a-9c7f-000000000003",
+              "X-Client-Clock": "1733400003"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"items\":[],\"total\":0,\"servedAt\":\"2026-12-04T10:00:03.112Z\"}"
+          }
+        },
+        "pair2": {
+          "trueStep": {
+            "exchangeId": "t2",
+            "method": "GET",
+            "pathAndQuery": "/api/v1/catalog/items?q=widget%20pred-same",
+            "status": 200,
+            "requestHeaders": {
+              "X-Request-Id": "3f2a9c1e-4b1d-4e8a-9c7f-000000000004",
+              "X-Client-Clock": "1733400003"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"items\":[{\"id\":7,\"name\":\"Widget\",\"price\":1299}],\"total\":1,\"servedAt\":\"2026-12-04T10:00:04.112Z\"}"
+          },
+          "falseStep": {
+            "exchangeId": "f2",
+            "method": "GET",
+            "pathAndQuery": "/api/v1/catalog/items?q=widget%20pred-same",
+            "status": 200,
+            "requestHeaders": {
+              "X-Request-Id": "3f2a9c1e-4b1d-4e8a-9c7f-000000000005",
+              "X-Client-Clock": "1733400004"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"items\":[],\"total\":0,\"servedAt\":\"2026-12-04T10:00:05.112Z\"}"
+          }
+        }
+      },
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "same_request_arms"
+      }
+    },
+    {
+      "id": "r305-qd-header-carried-predicate-twin",
+      "side": "tp",
+      "oracle": "query_differential",
+      "description": "Vulnerable twin: polarity-consistent header-carried predicate distinct from the baseline value; a per-request id and a rotating cookie ride along and never decide arm identity.",
+      "input": {
+        "vulnClass": "sqli_boolean",
+        "baseline": {
+          "exchangeId": "base",
+          "method": "GET",
+          "pathAndQuery": "/api/v1/catalog/items",
+          "status": 200,
+          "requestHeaders": {
+            "X-Request-Id": "3f2a9c1e-4b1d-4e8a-9c7f-000000000001",
+            "X-Catalog-Filter": "widget",
+            "Cookie": "sid=rot-0"
+          },
+          "responseHeaders": {
+            "content-type": "application/json"
+          },
+          "responseBody": "{\"items\":[{\"id\":7,\"name\":\"Widget\",\"price\":1299}],\"total\":1,\"servedAt\":\"2026-12-04T10:00:01.112Z\"}"
+        },
+        "pair1": {
+          "trueStep": {
+            "exchangeId": "t1",
+            "method": "GET",
+            "pathAndQuery": "/api/v1/catalog/items",
+            "status": 200,
+            "requestHeaders": {
+              "X-Request-Id": "3f2a9c1e-4b1d-4e8a-9c7f-000000000002",
+              "X-Catalog-Filter": "widget pred-true",
+              "Cookie": "sid=rot-1"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"items\":[{\"id\":7,\"name\":\"Widget\",\"price\":1299}],\"total\":1,\"servedAt\":\"2026-12-04T10:00:02.112Z\"}"
+          },
+          "falseStep": {
+            "exchangeId": "f1",
+            "method": "GET",
+            "pathAndQuery": "/api/v1/catalog/items",
+            "status": 200,
+            "requestHeaders": {
+              "X-Request-Id": "3f2a9c1e-4b1d-4e8a-9c7f-000000000003",
+              "X-Catalog-Filter": "widget pred-false",
+              "Cookie": "sid=rot-2"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"items\":[],\"total\":0,\"servedAt\":\"2026-12-04T10:00:03.112Z\"}"
+          }
+        },
+        "pair2": {
+          "trueStep": {
+            "exchangeId": "t2",
+            "method": "GET",
+            "pathAndQuery": "/api/v1/catalog/items",
+            "status": 200,
+            "requestHeaders": {
+              "X-Request-Id": "3f2a9c1e-4b1d-4e8a-9c7f-000000000004",
+              "X-Catalog-Filter": "widget pred-true",
+              "Cookie": "sid=rot-3"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"items\":[{\"id\":7,\"name\":\"Widget\",\"price\":1299}],\"total\":1,\"servedAt\":\"2026-12-04T10:00:04.112Z\"}"
+          },
+          "falseStep": {
+            "exchangeId": "f2",
+            "method": "GET",
+            "pathAndQuery": "/api/v1/catalog/items",
+            "status": 200,
+            "requestHeaders": {
+              "X-Request-Id": "3f2a9c1e-4b1d-4e8a-9c7f-000000000005",
+              "X-Catalog-Filter": "widget pred-false",
+              "Cookie": "sid=rot-4"
+            },
+            "responseHeaders": {
+              "content-type": "application/json"
+            },
+            "responseBody": "{\"items\":[],\"total\":0,\"servedAt\":\"2026-12-04T10:00:05.112Z\"}"
+          }
+        }
+      },
+      "expected": {
+        "confirmed": true,
+        "reasonCode": "confirmed"
+      }
+    }
+  ]
+}

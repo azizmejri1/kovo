@@ -141,12 +141,13 @@ const NAMED_ENTITIES: Readonly<Record<string, string>> = Object.freeze({
   ast: '*',
 })
 
-/** Single-pass form `+` / percent / HTML-entity / `\uXXXX` decode (char scanner, no regex). */
+/** Single-pass form `+` / percent / HTML-entity / `\\` / `\uXXXX` decode (char scanner, no regex). */
 function decodeOnce(s: string): string {
   let out = ''
   for (let i = 0; i < s.length; i++) {
     const ch = s[i]!
     if (ch === '+') out += ' '
+    else if (ch === '\\' && s[i + 1] === '\\') out += s[i++] // JSON-escaped `\\uXXXX` (serialized planes)
     else if (
       ch === '%' &&
       i + 2 < s.length &&

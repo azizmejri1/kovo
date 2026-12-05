@@ -271,16 +271,12 @@ const headerMap = (ex: QueryDiffExchange): Map<string, string> => {
   )
 }
 
-/** Predicate headers: flip true/false in a pair AND repeat a value (never nonces / rotated cookies). */
-function carrierHeaders(
-  all: readonly QueryDiffExchange[],
-  pairs: readonly QueryDiffPair[],
-): string[] {
-  const hm = new Map(all.map(e => [e, headerMap(e)] as const))
-  return [...new Set(all.flatMap(e => [...hm.get(e)!.keys()]))].sort().filter(k => {
-    const v = (e: QueryDiffExchange): string | null => hm.get(e)!.get(k) ?? null
-    const vals = all.map(v).filter(x => x !== null)
-    return pairs.some(p => v(p.trueStep) !== v(p.falseStep)) && new Set(vals).size < vals.length
+/** Predicate headers: one value per polarity, distinct from each other and the baseline (no nonces / sessions). */
+function carrierHeaders(all: readonly QueryDiffExchange[]): string[] {
+  const hm = all.map(headerMap)
+  return [...new Set(hm.flatMap(m => [...m.keys()]))].sort().filter(k => {
+    const [b, t1, f1, t2, f2] = hm.map(m => m.get(k) ?? null)
+    return t1 === t2 && f1 === f2 && new Set([b, t1, f1]).size === 3
   })
 }
 
@@ -316,7 +312,7 @@ export function evaluateQueryDifferentialOracle(input: QueryDiffInput): QueryDif
   const off = all.find(e => routeKey(e) !== routeKey(base))
   if (off) return no('route_mismatch', off)
   const pairs = [p1, p2]
-  const hdrs = carrierHeaders(all, pairs)
+  const hdrs = carrierHeaders(all)
   const key = (e: QueryDiffExchange): string => requestKey(e, hdrs)
   const sameReq = pairs.find(p => key(p.trueStep) === key(p.falseStep))
   if (sameReq) return no('same_request_arms', sameReq.falseStep)
