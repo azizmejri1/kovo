@@ -38,7 +38,7 @@ export interface SynthHermeticTarget {
 
 export interface SynthExecutionInput {
   readonly target: SynthHermeticTarget
-  readonly server: SynthLlmServer
+  readonly server: Pick<SynthLlmServer, 'baseUrlFor'>
   /** Synth session ids, one model profile each, in priority order (first = primary). */
   readonly sessionIds: readonly string[]
   readonly timeoutMs?: number
@@ -128,19 +128,41 @@ function transcriptTurns(storage: Store, runId: string): { turnsUsed: number; du
   }
 }
 
-/** Run one hermetic scan through the real `Execution` against Synth-LLM sessions. */
+/** Process-constant harness env (identical for every run), so concurrent runs may share one lease safely. */
+const HARNESS_ENV: Readonly<Record<string, string | undefined>> = {
+  KOVO_ALLOW_LOCAL_LAB: '1',
+  KOVO_ALLOW_LOCAL_MODEL: '1',
+  PLAYWRIGHT_BROWSERS_PATH: SIM_GATE_NO_CHROMIUM,
+  KOVO_OFFLINE: undefined,
+  KOVO_NETWORK_FIXTURE: undefined,
+  KOVO_LLM_CASSETTE_PLAYBACK: undefined,
+  KOVO_LLM_CASSETTE_RECORD: undefined,
+}
+let envLeases = 0
+let restoreHarnessEnv: (() => void) | null = null
+
+/** Ref-counted env lease: the first concurrent run applies `HARNESS_ENV`, the last one restores the caller's env. */
+function acquireHarnessEnv(): () => void {
+  if (envLeases++ === 0) restoreHarnessEnv = applyEnv(HARNESS_ENV)
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    if (--envLeases === 0) {
+      restoreHarnessEnv?.()
+      restoreHarnessEnv = null
+    }
+  }
+}
+
+/**
+ * Run one hermetic scan through the real `Execution` against Synth-LLM sessions. The run's data dir is passed
+ * explicitly to the `Store` / app runtime (never via process-global `KOVO_DATA_DIR`), so callers may run several
+ * seeds concurrently in isolated data dirs.
+ */
 export async function runSynthExecution(input: SynthExecutionInput): Promise<SynthExecutionResult> {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-synth-llm-'))
-  const restoreEnv = applyEnv({
-    KOVO_DATA_DIR: dataDir,
-    KOVO_ALLOW_LOCAL_LAB: '1',
-    KOVO_ALLOW_LOCAL_MODEL: '1',
-    PLAYWRIGHT_BROWSERS_PATH: SIM_GATE_NO_CHROMIUM,
-    KOVO_OFFLINE: undefined,
-    KOVO_NETWORK_FIXTURE: undefined,
-    KOVO_LLM_CASSETTE_PLAYBACK: undefined,
-    KOVO_LLM_CASSETTE_RECORD: undefined,
-  })
+  const releaseEnv = acquireHarnessEnv()
   let storage: Store | null = null
   let runtime: ReturnType<typeof getAppRuntime> | null = null
   let execution: Execution | null = null
@@ -225,7 +247,37 @@ export async function runSynthExecution(input: SynthExecutionInput): Promise<Syn
         /* already closed */
       }
     }
-    restoreEnv()
+    releaseEnv()
     rmSync(dataDir, { recursive: true, force: true })
   }
+}
+
+/**
+ * Structured-clone variant of `SynthExecutionInput` for `runSynthExecutionBatch`: session base URLs (`baseUrlFor`)
+ * resolved by the thread that owns the Synth-LLM server, so a batch can run on a `worker_threads` worker.
+ */
+export interface SynthExecutionJob extends Omit<SynthExecutionInput, 'server'> {
+  readonly baseUrls: Readonly<Record<string, string>>
+}
+
+/** Run jobs with bounded in-process concurrency (each in its own explicit data dir); results keep job order. */
+export async function runSynthExecutionBatch(
+  jobs: readonly SynthExecutionJob[],
+  concurrency = 1,
+): Promise<SynthExecutionResult[]> {
+  const results: SynthExecutionResult[] = new Array(jobs.length)
+  let next = 0
+  const lane = async (): Promise<void> => {
+    for (let i = next++; i < jobs.length; i = next++) {
+      const { baseUrls, ...rest } = jobs[i]!
+      const baseUrlFor = (sid: string): string => {
+        const url = baseUrls[sid]
+        if (!url) throw new Error(`runSynthExecutionBatch: no base URL for session ${sid}`)
+        return url
+      }
+      results[i] = await runSynthExecution({ ...rest, server: { baseUrlFor } })
+    }
+  }
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, jobs.length)) }, lane))
+  return results
 }
