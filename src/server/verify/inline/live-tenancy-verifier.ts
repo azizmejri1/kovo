@@ -26,7 +26,7 @@ import {
   attributeOwnerlessMutationMint, buildMinimalTenancyReplaySpec, extractBaselineObjectIds, findAttackerBaselineExchange, findCapabilityUnlockPair,
   findMarkerField, hasSecondaryFkWriteSignal, isBenignFieldOnlyPatchExchange, isBindableCreateResponse, isCleanEmptyQueryGet, isValidBaselineId,
   parsePathAndQuery, registerBaselineIdsFromExchange, resolveSecondaryFkWritePlan, responseHasRoleField,
-  sameConcretePathAndQuery,
+  sameConcretePathAndQuery, walkJsonBfs,
 } from './live-tenancy-baseline-helpers.ts'
 
 export { buildMinimalTenancyReplaySpec, registerBaselineIdsFromExchange }
@@ -76,42 +76,28 @@ const PUBLIC_TENANTS: ReadonlySet<string> = new Set(['', 'anon', 'anonymous', 'p
 const TENANCY_CANARY_RE = /^(?:kovo_tc_|kovo_canary_)[A-Za-z0-9_-]{22,128}$/
 const HOST_MARKER_RE = /^(?:kovo_rb_|kovo_tc_)[A-Za-z0-9_-]{16,128}$/
 const TOKEN_BOUNDARY_RE = /[^a-z0-9]+/
-type SiblingLatticeEffect = 'role_change' | 'permission_change' | 'api_key_mint' | 'mfa_or_reauth_factor' | 'member_privilege' | 'user_delete' | 'sso_config'
-type StructuralEffect = { readonly kind: SiblingLatticeEffect | 'tenant_resource_admin' | 'billing_change'; readonly tok: RegExp
-  readonly destructive?: true; readonly legacy?: RoleDefiningEffectKind; readonly sibling?: true }
-/** C21 identifier-token effect map (first class with the facet wins): `legacy` = kernel role-defining kind, `sibling` = kernel lattice effect. */
-const STRUCTURAL_EFFECTS: readonly StructuralEffect[] = [
-  { kind: 'mfa_or_reauth_factor', tok: /^(?:mfa|2fa|totp|otp|webauthn|passkeys?|factors?|reauth\w*)$/, sibling: true },
-  { kind: 'sso_config', tok: /^(?:sso|saml|oidc|idp|scim)$/, legacy: 'sso_config_change', sibling: true },
-  { kind: 'api_key_mint', tok: /^(?:apikeys?|keys?|tokens?|secrets?|credentials?|rotate|rotation)$/, legacy: 'api_key_rotation', sibling: true },
-  { kind: 'role_change', tok: /^roles?$/, legacy: 'role_change', sibling: true },
-  { kind: 'permission_change', tok: /^(?:permissions?|privileges?|scopes?|acls?|grants?)$/, legacy: 'role_change', sibling: true },
-  { kind: 'member_privilege', tok: /^(?:members?|memberships?|invites?|invitations?|collaborators?|owners?)$/, legacy: 'owner_invite_or_remove', sibling: true },
-  { kind: 'user_delete', tok: /^(?:users?|accounts?)$/, destructive: true, legacy: 'owner_invite_or_remove', sibling: true },
-  { kind: 'tenant_resource_admin', tok: /^(?:orgs?|organi[sz]ations?|workspaces?|tenants?|teams?)$/, destructive: true, legacy: 'org_delete' },
-  { kind: 'billing_change', tok: /^(?:plans?|billing|invoices?|payments?|subscriptions?|seats?)$/, legacy: 'billing_change' },
+const EFFECT_FIELD_PATTERNS: ReadonlyArray<readonly [RoleDefiningEffectKind, RegExp, RegExp]> = [
+  ['api_key_rotation', /(?:api[-_]?key|token|secret|credential|rotat)/i, /(?:key|token|secret|credential|rotat)/i],
+  ['role_change', /(?:role|permission|privilege)/i, /role/i],
+  ['owner_invite_or_remove', /(?:owner|member|collaborat|invite|membership)/i, /(?:owner|member|collaborat|invite|membership)/i],
+  ['billing_change', /(?:plan|billing|invoice|payment|subscription|seat)/i, /(?:plan|billing|invoice|payment|subscription|seat)/i],
+  ['sso_config_change', /(?:sso|saml|oidc|idp)/i, /(?:sso|saml|oidc|idp|config)/i],
+  ['org_delete', /(?:org|orgs|organi[sz]ation|workspace|tenant|team)/i, /(?:org|deleted|deletion)/i],
 ]
-/** Mirror of the kernel's role-defining `changedField` validators. */
-const LEGACY_FIELD_RE: Readonly<Record<RoleDefiningEffectKind, RegExp>> = Object.freeze({
-  role_change: /role/i, owner_invite_or_remove: /(?:owner|member|collaborat|invite|membership)/i, billing_change: /(?:plan|billing|invoice|payment|subscription|seat)/i,
-  org_delete: /(?:org|deleted|deletion)/i, sso_config_change: /(?:sso|saml|oidc|idp|config)/i, api_key_rotation: /(?:key|token|secret|credential|rotat)/i,
-})
-const DESTRUCTIVE_VERB_RE = /^(?:delete|destroy|purge|remove|deactivate|ban|suspend)$/
-/** Caller-self surfaces (own profile / preferences / membership exit) never carry a sibling lattice effect. */
-const SELF_SURFACE_RE = /^(?:me|my|mine|self|own|profile|preferences?|leave)$/
-const ID_SHAPED_RE = /^(?=.*\d)[\w.:@-]{3,128}$|^[\w.:@-]{16,128}$/
-const identTokens = (text: string): string[] =>
-  text.replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2').replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean)
-function inferStructuralEffect(text: string, facet: 'legacy' | 'sibling'): StructuralEffect | null {
-  const toks = identTokens(text)
-  if (facet === 'sibling' && toks.some(t => SELF_SURFACE_RE.test(t))) return null
-  const destructive = toks.some(t => DESTRUCTIVE_VERB_RE.test(t))
-  return STRUCTURAL_EFFECTS.find(e => e[facet] !== undefined && (!e.destructive || destructive) && toks.some(t => e.tok.test(t))) ?? null
-}
 const DYNAMIC_PARAM_SEG_RE = /^(?::[A-Za-z_]\w*|\{[^}]+\}|\[\[?(?:\.\.\.)?[^\]]+\]\]?)$/
+const DELETE_OP_RE = /(?:delete|destroy|purge)/i
+type SiblingLatticeEffect = 'role_change' | 'member_privilege' | 'api_key_mint' | 'sso_config'
+/** C21: kernel C20-M1 lattice effect of each role-defining kind (typed total map, no vocabulary of its own). Billing and org
+ * deletion carry none: tenant-resource admin binds only on a router-scoped guard. */
+const SIBLING_LATTICE_EFFECT: Readonly<Record<RoleDefiningEffectKind, SiblingLatticeEffect | null>> = Object.freeze({
+  role_change: 'role_change', owner_invite_or_remove: 'member_privilege', api_key_rotation: 'api_key_mint',
+  sso_config_change: 'sso_config', billing_change: null, org_delete: null,
+})
 const PRIVILEGED_GUARD_ROLES: ReadonlySet<string> = new Set(['superadmin', 'owner', 'admin', 'billing', 'manager', 'editor', 'maintainer', 'moderator', 'staff'])
 /** A `:id` premise segment binds only dynamic/ID-shaped probe segments (digit-bearing, non-version), never static nouns like `companies`. */
-const idLikeSeg = (seg: string): boolean => seg === ':id' || DYNAMIC_PARAM_SEG_RE.test(seg) || (/\d/.test(seg) && !/^v\d+(?:\.\d+)*$/i.test(seg))
+const idLikeSeg = (seg: string): boolean => seg === ':id' || DYNAMIC_PARAM_SEG_RE.test(seg) || isConcreteIdValue(seg)
+/** Concrete id-shaped value: digit-bearing and not a `v1` / `v2.1` version tag (the kernel's lattice-subject shape, minus vocabulary). */
+function isConcreteIdValue(v: string): boolean { return /\d/.test(v) && !/^v\d+(?:\.\d+)*$/i.test(v) }
 export const DEFAULT_EFFECT_FIELD: Readonly<Record<RoleDefiningEffectKind, string>> = Object.freeze({
   org_delete: 'deleted', owner_invite_or_remove: 'membership', api_key_rotation: 'keys',
   role_change: 'role', billing_change: 'plan', sso_config_change: 'sso_config',
@@ -167,6 +153,15 @@ function canonicalizePremiseOpKey(rawHint: string): string {
     ? `${method} ${normalizeTemplatePath(rest.slice(0, hashIdx))}#${rest.slice(hashIdx + 1)}` : `${method} ${normalizeTemplatePath(rest)}`
 }
 
+function inferEffectKindFromText(text: string): RoleDefiningEffectKind | null {
+  for (const [effectKind, pathRe] of EFFECT_FIELD_PATTERNS) {
+    if (!pathRe.test(text)) continue
+    if (effectKind === 'org_delete' && !/\bDELETE\b/i.test(text) && !DELETE_OP_RE.test(text)) continue
+    return effectKind
+  }
+  return null
+}
+
 /** Convert policy-model premises into kernel-valid `IntraTenantRolePremise` entries. C4-P1: only an explicit privileged role literally in the
  * target handler's own guard evidence binds a `scope: 'target'` guard; sibling evidence yields the target's own role-defining mutation and (C21)
  * a `scope: 'sibling'` lattice guard whose host-attested subjects are bound per probe (`bindSiblingSubjects`). Roles never default. */
@@ -183,12 +178,12 @@ export function buildHostRolePremisesFromPolicy(rolePremises: readonly PolicyRol
     }
     if (/^(?:GET|HEAD|OPTIONS)\s+/i.test(operationKey) || operationKey.includes('#gql:query:')) continue
     const text = `${rp.operationHint} ${rp.resource} ${/;\s*([\w$]+) enforces no role guard/.exec(rp.evidenceSummary)?.[1] ?? ''}`
-    const effectKind = inferStructuralEffect(text, 'legacy')?.legacy, sib = inferStructuralEffect(text, 'sibling')
+    const effectKind = inferEffectKindFromText(text), sib = effectKind ? SIBLING_LATTICE_EFFECT[effectKind] : null
     if (effectKind) out.push({ kind: 'role_defining_mutation', hostVerified: true, operationKey, effectKind, requiredRole, changedField: DEFAULT_EFFECT_FIELD[effectKind] })
     const guardNamesRole = rp.evidenceSummary.toLowerCase().split(TOKEN_BOUNDARY_RE).includes(requiredRole)
     if (sib && rp.line > 0 && rp.file.trim() && rp.resource.trim() && guardNamesRole) {
       out.push({ kind: 'whitebox_guard', hostVerified: true, operationKey, file: rp.file, line: rp.line, symbol: rp.resource,
-        guardPattern: rp.evidenceSummary, requiredRole, scope: 'sibling', effectKind: sib.kind as SiblingLatticeEffect })
+        guardPattern: rp.evidenceSummary, requiredRole, scope: 'sibling', effectKind: sib })
     }
   }
   return out
@@ -549,7 +544,7 @@ function premiseMatchesProbe(p: IntraTenantRolePremise, probeReq: DecodedRequest
     return opMatch !== null && opMatch[1]!.toLowerCase() === frag.toLowerCase()
   }
   if (probeReq.transport === 'next-action') { // C21: the action id binds regardless of the concrete (dynamic / locale) page prefix
-    const m = /^(?:(GET|POST|ANY)\s+(?:\/[^\s#]*)?#|(?:\/[^\s#]*)?#?)next-action:([0-9a-z_-]{1,128})$/i.exec(raw)
+    const m = /^(?:(GET|POST|ANY)\s+(?:\/[^\s#]*)?#|(?:\/[^\s#]*)?#?)next-action:([0-9a-z_-]+)$/i.exec(raw)
     const method = m?.[1]?.toUpperCase()
     const methodOk = !method || method === 'ANY' || method === probeReq.key.method
     return m !== null && methodOk && `next-action:${m[2]!.toLowerCase()}` === probeReq.opId
@@ -581,18 +576,18 @@ function bindSiblingSubjects(
 ): IntraTenantRolePremise {
   if (p.kind !== 'whitebox_guard' || p.scope !== 'sibling' || !email) return p
   const selfIds = new Set<string>()
-  const walk = (n: unknown, d: number): void => {
-    if (d > 8 || !n || typeof n !== 'object') return
-    if (Array.isArray(n)) { for (const x of n) walk(x, d + 1); return }
+  let exhausted = false
+  const visit = (n: object): void => {
+    if (Array.isArray(n)) return
     const r = n as Record<string, unknown>
     const idOf = typeof r.id === 'string' || typeof r.id === 'number' ? norm(String(r.id)) : ''
     if (typeof r.email === 'string' && norm(r.email) === email && idOf) selfIds.add(idOf)
-    for (const v of Object.values(r)) walk(v, d + 1)
   }
   const own = all.filter(ex => norm(ex.actorPersona) === norm(probe.actorPersona) && ex.status >= 200 && ex.status < 300)
-  for (const ex of own) walk(ex.responseJson ?? decodeEx(ex).dataPayload, 0)
-  const actor = selfIds.size === 1 ? [...selfIds][0]! : ''
-  const idOk = (v: string): boolean => ID_SHAPED_RE.test(v) && v !== actor && !HOST_MARKER_RE.test(v) && !/^v\d+(?:\.\d+)*$/.test(v)
+  // Shared budgeted BFS (MAX_JSON_WALK_NODES OOM guard); an exhausted walk may hide a second self id, so it binds no actor.
+  for (const ex of own) exhausted = walkJsonBfs(ex.responseJson ?? decodeEx(ex).dataPayload, visit).exhausted || exhausted
+  const actor = !exhausted && selfIds.size === 1 ? [...selfIds][0]! : ''
+  const idOk = (v: string): boolean => isConcreteIdValue(v) && v !== actor && !HOST_MARKER_RE.test(v)
   const decodeSeg = (x: string): string => { try { return norm(decodeURIComponent(x)) } catch { return norm(x) } }
   const segs = pathOnly(probe.path).split('/').map(decodeSeg).filter(idOk)
   const selectors = extractSelectorValues(decodeRequestArgsMeta(requestInputOf(probe), probeReq).args, true) ?? []
@@ -619,14 +614,20 @@ function matchHostRolePremise(
 function inferHostRoleDefiningPremise(params: {
   probe: IntraTenantRbacExchange; probeReq: DecodedRequest; requiredRole: string; readbackField: string | null
 }): IntraTenantRolePremise | null {
-  const { probe, probeReq, readbackField: field } = params
+  const { probe, probeReq, readbackField: field, requiredRole } = params
   if (probeReq.isReadOperation || /^(?:GET|HEAD|OPTIONS)$/i.test(probe.method) || probeReq.opId.startsWith('gql:query:')) return null
-  const surface = `${probe.method} ${probe.path} ${probeReq.opId} ${field ?? ''} ${safeSerialize(probe.requestBody)}`
-  const effectKind = inferStructuralEffect(surface, 'legacy')?.legacy
-  if (!effectKind) return null
-  const changedField = field && LEGACY_FIELD_RE[effectKind].test(field) ? field : DEFAULT_EFFECT_FIELD[effectKind]
-  const { requiredRole } = params
-  return { kind: 'role_defining_mutation', hostVerified: true, operationKey: probeReq.operationKey, effectKind, requiredRole, changedField }
+  const bodyText = safeSerialize(probe.requestBody)
+  const surface = `${probe.method} ${probe.path} ${probeReq.opId} ${field ?? ''} ${bodyText}`
+  for (const [effectKind, pathRe, fieldRe] of EFFECT_FIELD_PATTERNS) {
+    if (!pathRe.test(surface)) continue
+    const deleteOp = probe.method === 'DELETE' || DELETE_OP_RE.test(`${probe.path} ${probeReq.opId} ${bodyText}`)
+    if (effectKind === 'org_delete' && !deleteOp) continue
+    const changedField = field && fieldRe.test(field) ? field : DEFAULT_EFFECT_FIELD[effectKind]
+    if (!fieldRe.test(changedField)) continue
+    const { operationKey } = probeReq
+    return { kind: 'role_defining_mutation', hostVerified: true, operationKey, effectKind, requiredRole, changedField }
+  }
+  return null
 }
 
 function evaluateLiveIntraTenantRbac(
@@ -697,9 +698,9 @@ function evaluateLiveIntraTenantRbac(
     }
   }
   const useUnlock = Boolean(unlock && !readbackMarker && (!beforeRead || !afterRead || (!responseHasRoleField(afterRead.responseJson) && afterRead.status >= 200 && afterRead.status < 300)))
-  const preferredKind = rawExplicitPremise?.kind === 'role_defining_mutation'
-    ? rawExplicitPremise.effectKind : inferStructuralEffect(`${probe.method} ${probe.path} ${probeDec.req.opId}`, 'legacy')?.legacy
-  const preferredFieldRe = preferredKind ? LEGACY_FIELD_RE[preferredKind] : undefined
+  const preferredFieldRe = rawExplicitPremise?.kind === 'role_defining_mutation'
+    ? EFFECT_FIELD_PATTERNS.find(([k]) => k === rawExplicitPremise.effectKind)?.[2]
+    : EFFECT_FIELD_PATTERNS.find(([, pathRe]) => pathRe.test(`${probe.method} ${probe.path} ${probeDec.req.opId}`))?.[2]
   const rawMarkerField = readbackMarker && afterRead
     ? findMarkerField(decodeEx(afterRead).dataPayload ?? afterRead.responseJson, beforeRead ? (decodeEx(beforeRead).dataPayload ?? beforeRead.responseJson) : undefined, readbackMarker, preferredFieldRe)
     : null

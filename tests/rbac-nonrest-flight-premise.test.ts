@@ -287,62 +287,46 @@ const siblingPolicy = (
   evidenceSummary: `2 sibling handler(s) on ${resource} (deleteUser, updateRole) enforce owner; ${handler} enforces no role guard`,
 })
 
-test('policy sibling premises map structurally to kernel lattice effects; self-service never maps', () => {
-  const mfa = buildHostRolePremisesFromPolicy([
-    siblingPolicy('POST /api/users/:id/mfa', 'users', 'resetMfa'),
-  ])
-  assert.deepEqual(
-    mfa.map(p => [p.kind, p.kind === 'whitebox_guard' ? `${p.scope}:${p.effectKind}` : '']),
-    [['whitebox_guard', 'sibling:mfa_or_reauth_factor']],
-  )
-  const keys = buildHostRolePremisesFromPolicy([
-    siblingPolicy('POST /api/users/:id/api-keys', 'users', 'createApiKey'),
-  ])
-  assert.deepEqual(
-    keys.map(p =>
+test('policy sibling premises map through the typed role-defining -> lattice effect table; reads never map', () => {
+  const effects = (hint: string, resource: string, handler: string): string[] =>
+    buildHostRolePremisesFromPolicy([siblingPolicy(hint, resource, handler)]).map(p =>
       p.kind === 'whitebox_guard'
-        ? p.effectKind
+        ? `${p.scope}:${p.effectKind}`
         : p.kind === 'role_defining_mutation'
           ? p.effectKind
           : '',
-    ),
-    ['api_key_rotation', 'api_key_mint'],
-  )
-  const del = buildHostRolePremisesFromPolicy([
-    siblingPolicy('DELETE /api/users/:id', 'users', 'deleteUser'),
+    )
+  assert.deepEqual(effects('POST /api/users/:id/api-keys', 'users', 'createApiKey'), [
+    'api_key_rotation',
+    'sibling:api_key_mint',
   ])
-  assert.deepEqual(
-    del.map(p =>
-      p.kind === 'whitebox_guard' || p.kind === 'role_defining_mutation' ? p.effectKind : '',
-    ),
-    ['owner_invite_or_remove', 'user_delete'],
-  )
-  // Tenant-resource admin is not a kernel sibling lattice effect: only the role-defining delete premise is emitted.
-  assert.deepEqual(
-    buildHostRolePremisesFromPolicy([
-      siblingPolicy('DELETE /api/teams/:id', 'teams', 'deleteTeam'),
-    ]).map(p => p.kind),
-    ['role_defining_mutation'],
-  )
+  assert.deepEqual(effects('PATCH /api/members/:id/role', 'members', 'updateMemberRole'), [
+    'role_change',
+    'sibling:role_change',
+  ])
+  assert.deepEqual(effects('POST /api/teams/:id/invites', 'teams', 'inviteCollaborator'), [
+    'owner_invite_or_remove',
+    'sibling:member_privilege',
+  ])
+  // Tenant-resource admin and billing carry no sibling lattice effect: only the role-defining premise is emitted.
+  assert.deepEqual(effects('DELETE /api/teams/:id', 'teams', 'deleteTeam'), ['org_delete'])
+  assert.deepEqual(effects('POST /api/billing/plan', 'billing', 'changePlan'), ['billing_change'])
+  // No role-defining effect -> no sibling premise (no vocabulary of its own); reads never map.
   for (const hint of [
+    'POST /api/users/:id/mfa',
     'PATCH /api/users/me/profile',
     'PUT /api/users/:id/preferences',
-    'GET /api/users/:id/mfa',
+    'GET /api/users/:id/role',
   ]) {
-    assert.equal(
-      buildHostRolePremisesFromPolicy([siblingPolicy(hint, 'users', 'updateProfile')]).some(
-        p => p.kind === 'whitebox_guard',
-      ),
-      false,
-      hint,
-    )
+    assert.deepEqual(effects(hint, 'users', 'updateProfile'), [], hint)
   }
 })
 
 test('sibling lattice premise confirms only with host-bound subjects; own-id self-service and unattested actors reject', () => {
   const premises = buildHostRolePremisesFromPolicy([
-    siblingPolicy('POST /api/users/:id/mfa', 'users', 'resetMfa'),
-  ])
+    siblingPolicy('POST /api/users/:id/membership', 'users', 'updateMembership'),
+  ]).filter(p => p.kind === 'whitebox_guard' && p.scope === 'sibling') // isolate the subject-binding path
+  assert.equal(premises.length, 1)
   const transcript = (target: string): RecordedRequestExchange[] => [
     rec({
       exchangeId: 'self',
@@ -352,7 +336,7 @@ test('sibling lattice premise confirms only with host-bound subjects; own-id sel
       status: 200,
       responseJson: { user: { id: 'u_member3', email: 'member@org-a.test' } },
     }),
-    write('priv', 'org_a_owner', `/api/users/${target}/mfa`, { note: 'owner-set' }, 200, {
+    write('priv', 'org_a_owner', `/api/users/${target}/membership`, { note: 'owner-set' }, 200, {
       responseJson: { ok: true },
     }),
     rec({
@@ -363,7 +347,7 @@ test('sibling lattice premise confirms only with host-bound subjects; own-id sel
       status: 200,
       responseJson: { id: target, note: 'owner-set' },
     }),
-    write('probe', 'org_a_member', `/api/users/${target}/mfa`, { note: MARK }, 200, {
+    write('probe', 'org_a_member', `/api/users/${target}/membership`, { note: MARK }, 200, {
       responseJson: { ok: true },
     }),
     rec({
@@ -374,7 +358,7 @@ test('sibling lattice premise confirms only with host-bound subjects; own-id sel
       status: 200,
       responseJson: { id: target, note: MARK },
     }),
-    write('anon', undefined, `/api/users/${target}/mfa`, { note: 'anon-probe' }, 401, {
+    write('anon', undefined, `/api/users/${target}/membership`, { note: 'anon-probe' }, 401, {
       responseJson: { error: 'unauthorized' },
     }),
   ]
@@ -388,9 +372,10 @@ test('sibling lattice premise confirms only with host-bound subjects; own-id sel
   assert.equal(tp.out.confirmed, true, tp.out.reason)
   // Clean twins (0 FP): the actor's OWN id as target, and an actor with no attested self record.
   const own = runRbac(transcript('u_member3'), premises, true)
-  assert.equal(own.out.confirmed, false)
+  assert.equal(own.out.confirmed, false, own.out.reason)
+  const ownPremise = own.kernelIn?.premise
   assert.equal(
-    own.kernelIn?.premise?.kind === 'whitebox_guard' ? own.kernelIn.premise.actorSubject : 'x',
+    ownPremise?.kind === 'whitebox_guard' ? ownPremise.actorSubject : undefined,
     undefined,
   )
   const unattested = runRbac(transcript('u_admin7'), premises, false)
@@ -398,7 +383,7 @@ test('sibling lattice premise confirms only with host-bound subjects; own-id sel
   assert.equal(unattested.out.rejectedBy, 'invalid_whitebox_guard_premise')
 })
 
-test('split-file router sibling attestation: same router dir + admin guard binds; self-profile and cross-dir never bind', t => {
+test('split-file router sibling attestation: same router dir + admin guard scopes; sibling guards advisory; cross-dir out of scope', t => {
   const root = mkdtempSync(join(tmpdir(), 'kovo-sibling-dir-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const dir = join(root, 'src/server/routers/team')
@@ -454,46 +439,24 @@ test('split-file router sibling attestation: same router dir + admin guard binds
     'protectedProcedure',
     "return ctx.db.plan.update({ where: { id: input.id }, data: { tier: 'pro' } })",
   )
-  const subjects = { targetSubject: 'u_admin7', actorSubject: 'u_member3' }
-
-  const role = attestSiblingRolePremise(root, 'updateMemberRole', 'deleteTeam', subjects)
+  const role = attestSiblingRolePremise(root, 'updateMemberRole', 'deleteTeam')
   assert.ok(
     role.attested && role.kernelBindable && role.premise.kind === 'role_defining_mutation',
     JSON.stringify(role),
   )
-  const mfa = attestSiblingRolePremise(root, 'resetMemberMfa', 'deleteTeam', subjects)
-  assert.ok(mfa.attested && mfa.kernelBindable, JSON.stringify(mfa))
-  assert.ok(mfa.attested && mfa.premise.kind === 'whitebox_guard')
+  // A split-file sibling guard is attested in scope but stays advisory (the live verifier binds lattice subjects).
+  const mfa = attestSiblingRolePremise(root, 'resetMemberMfa', 'deleteTeam')
+  assert.ok(mfa.attested && !mfa.kernelBindable, JSON.stringify(mfa))
   assert.deepEqual(
     mfa.attested && mfa.premise.kind === 'whitebox_guard'
-      ? [
-          mfa.premise.scope,
-          mfa.premise.effectKind,
-          mfa.premise.targetSubject,
-          mfa.premise.actorSubject,
-          mfa.premise.requiredRole,
-        ]
+      ? [mfa.premise.scope, mfa.premise.requiredRole]
       : [],
-    ['sibling', 'mfa_or_reauth_factor', 'u_admin7', 'u_member3', 'admin'],
+    ['sibling', 'admin'],
   )
-  // Without host-attested subjects the sibling guard stays advisory.
-  const noSubjects = attestSiblingRolePremise(root, 'resetMemberMfa', 'deleteTeam')
-  assert.ok(noSubjects.attested && !noSubjects.kernelBindable)
-  // Self-profile update: attested sibling scope, but never a lattice effect, never kernel-bindable.
-  const self = attestSiblingRolePremise(root, 'updateProfile', 'deleteTeam', subjects)
+  const self = attestSiblingRolePremise(root, 'updateProfile', 'deleteTeam')
   assert.ok(self.attested && !self.kernelBindable, JSON.stringify(self))
-  assert.equal(
-    self.attested && self.premise.kind === 'whitebox_guard' ? self.premise.effectKind : 'x',
-    undefined,
-  )
-  // Self-referential subjects never bind.
-  const sameSubject = attestSiblingRolePremise(root, 'resetMemberMfa', 'deleteTeam', {
-    targetSubject: 'u_member3',
-    actorSubject: 'u_member3',
-  })
-  assert.ok(sameSubject.attested && !sameSubject.kernelBindable)
   // A sibling in another router directory is out of scope.
-  assert.deepEqual(attestSiblingRolePremise(root, 'updatePlan', 'deleteTeam', subjects), {
+  assert.deepEqual(attestSiblingRolePremise(root, 'updatePlan', 'deleteTeam'), {
     attested: false,
     reason: 'not_same_scope',
   })
