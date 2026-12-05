@@ -12,6 +12,25 @@ import type { ChoiceTraceEntry, SynthMinimalRepro, SynthPolicyId } from './types
 
 export const MAX_REPRO_BYTES = 2048
 
+/** Serialized UTF-8 size of a repro (the unit `MAX_REPRO_BYTES` is enforced in). */
+export function reproBytes(repro: SynthMinimalRepro): number {
+  return Buffer.byteLength(JSON.stringify(repro), 'utf8')
+}
+
+/** Thrown (fail closed) instead of emitting a repro over `MAX_REPRO_BYTES`; carries only sizes, never choices. */
+export class SynthReproTooLargeError extends Error {
+  readonly bytes: number
+  readonly choices: number
+  constructor(bytes: number, choices: number) {
+    super(
+      `minimal repro is ${bytes} bytes (${choices} kept choices), above MAX_REPRO_BYTES=${MAX_REPRO_BYTES}`,
+    )
+    this.name = 'SynthReproTooLargeError'
+    this.bytes = bytes
+    this.choices = choices
+  }
+}
+
 export interface ShrinkInput {
   readonly seed: string
   readonly policy: SynthPolicyId
@@ -108,7 +127,7 @@ export function buildMinimalRepro(
   attempts: number,
 ): SynthMinimalRepro {
   const turns = new Set(kept.map(e => `${e.sessionKey}\u0000${e.turn}`)).size
-  return {
+  const repro: SynthMinimalRepro = {
     format: 'kovo-synth-repro-v1',
     seed: input.seed,
     policy: input.policy,
@@ -123,6 +142,9 @@ export function buildMinimalRepro(
     })),
     attempts,
   }
+  const bytes = reproBytes(repro)
+  if (bytes > MAX_REPRO_BYTES) throw new SynthReproTooLargeError(bytes, kept.length)
+  return repro
 }
 
 /** Forced-override map that replays a minimal repro. */

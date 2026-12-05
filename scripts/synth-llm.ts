@@ -27,7 +27,13 @@ import { checkSynthRunInvariants } from './lib/synth-llm/invariants.ts'
 import * as P from './lib/synth-llm/policies.ts'
 import { replayCassettePolicy } from './lib/synth-llm/replay-policies.ts'
 import { createSynthLlmServer, type SynthLlmServer } from './lib/synth-llm/server.ts'
-import { forcedFromRepro, MAX_REPRO_BYTES, shrinkSynthFailure } from './lib/synth-llm/shrink.ts'
+import {
+  forcedFromRepro,
+  MAX_REPRO_BYTES,
+  reproBytes,
+  shrinkSynthFailure,
+  SynthReproTooLargeError,
+} from './lib/synth-llm/shrink.ts'
 import type {
   SynthMinimalRepro,
   SynthPolicyId,
@@ -275,17 +281,23 @@ async function cmdRun(values: CliValues, emit: Emit): Promise<number> {
     const first = runs[0]!
     const digests = [...new Set(runs.map(r => r.card.tapeSha256))]
     let minimalRepro: SynthMinimalRepro | null = null
+    let reproTooLarge: { bytes: number; choices: number } | null = null
     if (first.report.signature && values['shrink-on-fail'] === true) {
-      const shrunk = await shrinkSynthFailure({
-        seed,
-        policy,
-        signature: first.report.signature,
-        trace: first.trace,
-        maxAttempts: intFlag(values, 'shrink-budget', 24),
-        reproduce: async map =>
-          (await runOnce(ctx, policy, seed, { map, canonical: true })).report.signature,
-      })
-      minimalRepro = shrunk.repro
+      try {
+        const shrunk = await shrinkSynthFailure({
+          seed,
+          policy,
+          signature: first.report.signature,
+          trace: first.trace,
+          maxAttempts: intFlag(values, 'shrink-budget', 24),
+          reproduce: async map =>
+            (await runOnce(ctx, policy, seed, { map, canonical: true })).report.signature,
+        })
+        minimalRepro = shrunk.repro
+      } catch (error) {
+        if (!(error instanceof SynthReproTooLargeError)) throw error
+        reproTooLarge = { bytes: error.bytes, choices: error.choices }
+      }
     }
     const ok = runs.every(r => r.report.ok) && digests.length === 1
     emit({
@@ -298,7 +310,8 @@ async function cmdRun(values: CliValues, emit: Emit): Promise<number> {
       determinism: { runs: k, identical: digests.length === 1, tapeSha256: digests },
       top_rejected_attempts: topRejectedAttempts(runs),
       minimalRepro,
-      ...(minimalRepro ? { reproBytes: JSON.stringify(minimalRepro).length, MAX_REPRO_BYTES } : {}),
+      ...(minimalRepro ? { reproBytes: reproBytes(minimalRepro), MAX_REPRO_BYTES } : {}),
+      ...(reproTooLarge ? { reproTooLarge: { ...reproTooLarge, MAX_REPRO_BYTES } } : {}),
     })
     return ok ? 0 : 1
   })
@@ -395,17 +408,25 @@ async function cmdReplay(values: CliValues, emit: Emit): Promise<number> {
 }
 
 /** Seed an enabled `$0` loopback `responses` profile into a Kovo data dir; returns the profile id. */
+/** `KOVO_ALLOW_LOCAL_MODEL` is scoped to the save and restored after; callers that run against it own their scope. */
 export async function seedLoopbackProfile(storage: Store, endpoint: string, name: string) {
+  const prior = process.env.KOVO_ALLOW_LOCAL_MODEL
   process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
-  const { saveModelProfile } = await import('../src/server/runtime/llm/model-settings.ts')
-  const key = `sk-synth-${randomBytes(16).toString('hex')}`
-  const pricing = { inputCostPerMtok: 0, cachedInputCostPerMtok: 0, outputCostPerMtok: 0 }
-  const limits = { contextWindow: 128_000, maxTokens: 4096, thinkingLevel: 'medium' as const }
-  const profile = { name, endpoint, key, model: 'kovo-synth', protocol: 'responses' as const }
-  const routing = { priority: 100, enabled: true, roleAffinity: 'tactical' as const }
-  const opts = { skipConnectionCheck: true }
-  return (await saveModelProfile({ ...profile, ...routing, ...limits, ...pricing }, storage, opts))
-    .id
+  try {
+    const { saveModelProfile } = await import('../src/server/runtime/llm/model-settings.ts')
+    const key = `sk-synth-${randomBytes(16).toString('hex')}`
+    const pricing = { inputCostPerMtok: 0, cachedInputCostPerMtok: 0, outputCostPerMtok: 0 }
+    const limits = { contextWindow: 128_000, maxTokens: 4096, thinkingLevel: 'medium' as const }
+    const profile = { name, endpoint, key, model: 'kovo-synth', protocol: 'responses' as const }
+    const routing = { priority: 100, enabled: true, roleAffinity: 'tactical' as const }
+    const opts = { skipConnectionCheck: true }
+    return (
+      await saveModelProfile({ ...profile, ...routing, ...limits, ...pricing }, storage, opts)
+    ).id
+  } finally {
+    if (prior === undefined) delete process.env.KOVO_ALLOW_LOCAL_MODEL
+    else process.env.KOVO_ALLOW_LOCAL_MODEL = prior
+  }
 }
 
 /** Fixed-port loopback forwarder in front of the ephemeral synth listener (`serve --port`). */

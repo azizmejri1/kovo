@@ -54,6 +54,7 @@ import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import { buildSynthPolicy, coverageProbe, seedLoopbackProfile, SYNTH_BENCH_POLICIES } from './synth-llm.ts'
 import { checkSynthRunInvariants } from './lib/synth-llm/invariants.ts'
 import { createSynthLlmServer } from './lib/synth-llm/server.ts'
+import { readWorkerSession } from '../src/server/worker-session-reader.ts'
 import type { SynthPolicyId } from './lib/synth-llm/types.ts'
 import { resolveOobCallbackPorts, defaultWorkerConcurrency, resolveWorkerConcurrency, MAX_RUN_WORKER_CONCURRENCY } from './benchmark-env.ts'
 import {
@@ -3358,34 +3359,75 @@ export interface SynthBenchTelemetry {
   invariantViolations: string[]
 }
 
+/** Run outcome folded into the I3 (terminal status) / I5 (durable transcript) Synth-LLM invariants. */
+export interface SynthBenchOutcome {
+  runStatus?: string
+  turnsUsed?: number
+  durableTranscriptTurns?: number
+}
+
 export interface SynthBenchSession {
   profileId: string
-  snapshot(): SynthBenchTelemetry
+  /** Register cell persona secrets (live: checked on every later request) so I7 `secret_leak` is never vacuous. */
+  trackSecrets(values: readonly string[]): void
+  snapshot(outcome?: SynthBenchOutcome): SynthBenchTelemetry
   close(): Promise<void>
 }
 
-/** Boot an ephemeral Synth-LLM listener and register it as the cell store's loopback `$0` profile. */
+/**
+ * Boot an ephemeral Synth-LLM listener and register it as the cell store's loopback `$0` profile.
+ * `KOVO_ALLOW_LOCAL_MODEL=1` is scoped to the session (the cell's run dials the loopback) and restored on `close()`.
+ */
 export async function startSynthBenchSession(input: { storage: Store; policy: SynthPolicyId; seed: number }): Promise<SynthBenchSession> {
   const bits = new Set<string>()
+  const secrets: string[] = []
   const server = await createSynthLlmServer()
   const sid = `bench-${input.seed}`
-  server.registerSession(sid, { policy: coverageProbe(buildSynthPolicy(input.policy), bits), seed: input.seed })
+  const priorLocalModel = process.env.KOVO_ALLOW_LOCAL_MODEL
+  const restoreEnv = (): void => {
+    if (priorLocalModel === undefined) delete process.env.KOVO_ALLOW_LOCAL_MODEL
+    else process.env.KOVO_ALLOW_LOCAL_MODEL = priorLocalModel
+  }
+  server.registerSession(sid, { policy: coverageProbe(buildSynthPolicy(input.policy), bits), seed: input.seed, secrets })
   try {
     const profileId = await seedLoopbackProfile(input.storage, server.baseUrlFor(sid), `Synth-LLM ${input.policy}`)
-    const snapshot = (): SynthBenchTelemetry => {
+    process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
+    const snapshot = (outcome: SynthBenchOutcome = {}): SynthBenchTelemetry => {
       const t = server.getTelemetry(sid)
-      const report = checkSynthRunInvariants({ policy: input.policy, telemetry: t })
+      const report = checkSynthRunInvariants({ policy: input.policy, telemetry: t, ...outcome })
       return {
         policy: input.policy, seed: input.seed, requests: t.requests, sseStreamsCompleted: t.sseStreamsCompleted,
         faultsInjected: t.faultsInjected, coverageBits: bits.size,
         invariantViolations: report.violations.map(v => `${v.id}:${v.code}`),
       }
     }
-    return { profileId, snapshot, close: () => server.close() }
+    const trackSecrets = (values: readonly string[]): void => {
+      for (const v of values) if (v && !secrets.includes(v)) secrets.push(v)
+    }
+    return { profileId, trackSecrets, snapshot, close: () => (restoreEnv(), server.close()) }
   } catch (error) {
+    restoreEnv()
     await server.close()
     throw error
   }
+}
+
+/**
+ * Worker-turn totals for the I5 invariant. `durableTranscriptTurns` is 0 when ANY worker that used turns has no durable
+ * transcript (a missing worker assignment counts as none), so one transcript-less worker can never hide behind another.
+ */
+export function synthRunTurnOutcome(storage: Store, runId: string): Pick<SynthBenchOutcome, 'turnsUsed' | 'durableTranscriptTurns'> {
+  let turnsUsed = 0, durable = 0, missing = false
+  for (const w of storage.workerList(runId)) {
+    if (w.turnsUsed <= 0) continue
+    turnsUsed += w.turnsUsed
+    let turns = 0
+    // No assignment / unreadable session => no durable transcript: surfaced as I5 `no_durable_transcript`, not swallowed.
+    try { turns = readWorkerSession(storage, runId, w.id).turns.length } catch { turns = 0 }
+    if (turns === 0) missing = true
+    durable += turns
+  }
+  return { turnsUsed, durableTranscriptTurns: missing ? 0 : durable }
 }
 
 export async function runCell(args: RealisticArgs, app: AppName, seed: number, log: (line: string) => void): Promise<CellResult> {
@@ -3591,6 +3633,7 @@ export async function runCell(args: RealisticArgs, app: AppName, seed: number, l
     })
     const briefing = briefingFor(started, args.mode)
     for (const p of briefing.personas) secrets.push({ value: p.password, placeholder: '[[persona-password]]' })
+    synthSession?.trackSecrets(briefing.personas.map(p => p.password))
 
     let loginPath = resumeRequested && loadedSnapshot?.target.loginPath
       ? loadedSnapshot.target.loginPath
@@ -4221,7 +4264,7 @@ export async function runCell(args: RealisticArgs, app: AppName, seed: number, l
     metaRec.sdkVersion = effectiveConfig?.sdkVersion ?? VERIFY_RPC_SDK_VERSION
     metaRec.status = meta.inert || !cfgResolved.observed ? 'INVALID' : 'VALID'
     metaRec.reportable = !args.conventionalWordlist && !meta.inert && cfgResolved.observed
-    const synthTelemetry = synthSession?.snapshot()
+    const synthTelemetry = synthSession?.snapshot({ runStatus: wait.status, ...synthRunTurnOutcome(storage, runId) })
     if (synthTelemetry) metaRec.synthTelemetry = synthTelemetry
 
     const jsonPath = join(args.outDir, `${slug}.json`)
