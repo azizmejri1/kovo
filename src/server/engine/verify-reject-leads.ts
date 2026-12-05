@@ -9,7 +9,12 @@
  */
 import { classifyKernelRejectCode, isClassifiedRejectCode } from '../verify/leads/reject-lattice.ts'
 import type { RecordedRequestExchange } from '../verify/compiler/trace-proof-compiler-types.ts'
-import { createLeadRejectionTap, type LeadRejectionTap } from '../verify/leads/rejection-tap.ts'
+import {
+  createLeadRejectionTap,
+  leadOperationKey,
+  type LeadRejectionTap,
+} from '../verify/leads/rejection-tap.ts'
+import { isNonAuthzOracle } from '../verify/compiler/non-authz-trace-verify.ts'
 import type { LiveRunSession } from './live-bootstrap.ts'
 import { V9_SWEEP_COVERAGE_CATEGORY, type V9CoverageLedger } from './live-seam-helpers.ts'
 import { isAuthzVerifyFindingOracle } from './tools/verify-finding.ts'
@@ -102,10 +107,31 @@ export function tapAdjudicatedRejection(
   })
 }
 
+/** Structured, secret-free settlement of one rejected `verify_finding` (feeds `v9.option7.verify_result`). */
+export interface VerifyFindingRejectSettlement {
+  /** Vulnerability family the lead/coverage cell is keyed by (the requested non-AuthZ class, else the oracle). */
+  readonly family: string
+  /** Kernel (sub-)oracle that judged, else the requested oracle. */
+  readonly oracleId: string
+  /** Lattice reject code the tap/escrow classified (never blank). */
+  readonly reason: string
+  readonly rejectClass: string
+  readonly failedStage: string
+  readonly operationKey: string | null
+}
+
+/**
+ * Witness-replay preflight failures (`rejectedBy: witness_replay`, e.g. `no_victim_setup`) never reached the kernel:
+ * they settle as `preflight_<code>` (lattice `glue`), so they can neither poison the escrow key nor report the cell
+ * `no_issue_found`.
+ */
+const WITNESS_REPLAY_REJECTOR = 'witness_replay'
+
 /**
  * C17 `verify_finding` kernel rejection (Modes A/B/C) -> the ONE settlement (`settleV9RejectedVerify`: coverage cell +
  * silent tap) when the terminal resolves to an origin, else a bare tap. Mode D rides on `submit_verify_script`, which
  * taps itself; argument-shape rejections (`verify_finding_args`) carry no kernel evidence and are never settled.
+ * Returns the structured settlement (null when nothing settled) for the caller's verify-result telemetry.
  */
 export function settleVerifyFindingRejection(
   coverage: Pick<V9CoverageLedger, 'report'>,
@@ -129,11 +155,18 @@ export function settleVerifyFindingRejection(
   },
   exchangeIds: readonly string[],
   recordedExchanges: readonly RecordedRequestExchange[],
-): void {
-  if (out.verified || out.mode === 'D' || out.rejectedBy === 'verify_finding_args') return
-  const oracle = out.rejectedBy?.startsWith('kernel:')
+): VerifyFindingRejectSettlement | null {
+  if (out.verified || out.mode === 'D' || out.rejectedBy === 'verify_finding_args') return null
+  const requested = args.oracle?.trim() || null
+  const kernelOracle = out.rejectedBy?.startsWith('kernel:')
     ? out.rejectedBy.slice('kernel:'.length)
-    : (args.oracle?.trim() ?? 'verify_finding')
+    : null
+  const oracle = kernelOracle ?? requested ?? 'verify_finding'
+  // Non-AuthZ kernels judge under sub-oracle ids (`authority_twin_mass_assign`); the family is the requested class.
+  const nonAuthz = !!requested && isNonAuthzOracle(requested)
+  const family = nonAuthz ? requested : oracle
+  const preflight = out.rejectedBy === WITNESS_REPLAY_REJECTOR
+  const failureCode = out.failureCode?.trim() || null
   const probeExchangeId = args.terminalExchangeId ?? exchangeIds.at(-1) ?? null
   const termEx = probeExchangeId
     ? recordedExchanges.find(ex => ex.exchangeId === probeExchangeId)
@@ -142,34 +175,48 @@ export function settleVerifyFindingRejection(
   const target = termEx
     ? { origin: termEx.origin, method: termEx.method, path: termEx.pathAndQuery }
     : last
-  if (!target) {
-    tap?.observe({
-      family: oracle,
-      oracle,
-      reasonCode: out.failureCode ?? out.rejectedBy ?? null,
-      probeExchangeId,
-      exchangeIds,
-    })
-    return
-  }
-  settleV9RejectedVerify(coverage, tap, {
-    origin: target.origin,
-    method: target.method,
-    path: target.path,
-    vulnClass: oracle,
-    // AuthZ oracles cover the access-control cell; non-AuthZ oracle ids are class names the coverage recorder maps.
-    category: isAuthzVerifyFindingOracle(oracle) ? V9_SWEEP_COVERAGE_CATEGORY : oracle,
-    cleanReason: `verify_finding ${out.failureCode ?? out.rejectedBy ?? 'rejected'}`,
-    gap: 'v9_kernel_rejected',
-    kernelRan: true,
-    kernelReason: out.failureCode ?? null,
-    kernelRejectedBy: out.rejectedBy ?? null,
+  const failedStage = failureCode ?? out.rejectedBy ?? 'rejected'
+  const r: Omit<V9RejectedVerify, 'origin' | 'method' | 'path'> = {
+    vulnClass: family,
+    // AuthZ (incl. the omitted-oracle default) covers the access-control cell; non-AuthZ families are class names.
+    category: nonAuthz && !isAuthzVerifyFindingOracle(oracle) ? family : V9_SWEEP_COVERAGE_CATEGORY,
+    cleanReason: `verify_finding ${failedStage}`,
+    gap: preflight ? `preflight_${failureCode ?? WITNESS_REPLAY_REJECTOR}` : 'v9_kernel_rejected',
+    kernelRan: !preflight,
+    kernelReason: preflight ? null : failureCode,
+    kernelRejectedBy: preflight ? null : (out.rejectedBy ?? null),
     oracle,
     terminalExchangeId: termEx?.exchangeId ?? probeExchangeId ?? '',
     terminalRecorded: !!termEx,
     exchangeIds,
     ...(out.probeExchangeId ? { tapProbeExchangeId: out.probeExchangeId } : {}),
+  }
+  const reason = v9RejectCode(r)
+  const settled: VerifyFindingRejectSettlement = {
+    family,
+    oracleId: oracle,
+    reason,
+    rejectClass: classifyKernelRejectCode(reason),
+    failedStage,
+    operationKey: target ? leadOperationKey(target.method, target.path) : null,
+  }
+  if (!target) {
+    tap?.observe({
+      family,
+      oracle,
+      reasonCode: reason,
+      probeExchangeId: out.probeExchangeId ?? probeExchangeId,
+      exchangeIds,
+    })
+    return settled
+  }
+  settleV9RejectedVerify(coverage, tap, {
+    ...r,
+    origin: target.origin,
+    method: target.method,
+    path: target.path,
   })
+  return settled
 }
 
 /** `verify_claim` / `run_experiment` host-adjudicated rejection (unpersisted outcome) -> silent tap. */

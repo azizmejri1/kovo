@@ -362,12 +362,16 @@ export function buildV9LiveSeam(session: LiveRunSession): V9Option7ExecutionSeam
       emit: ev => onEvent(ev.type, ev.type, { ...ev }), kisSink: () => liveKisSink(host.storage, run.id),
     }), host.signal)
     const citedIds = args.exchangeIds ?? (args.scriptRunId ? scriptRunExchanges.get(args.scriptRunId.trim()) : undefined) ?? []
-    settleVerifyFindingRejection(session.coverage, leadTap, args, out, citedIds, recordedExchanges) // C19 coverage + tap
+    const settled = settleVerifyFindingRejection(session.coverage, leadTap, args, out, citedIds, recordedExchanges) // C19 coverage + tap
     onEvent('v9.option7.verify_result', `verify_finding ${out.verified ? 'confirmed' : 'rejected'}`, {
       verified: out.verified, outcome: out.verified ? 'confirmed' : 'rejected', mode: out.mode,
       ...(out.verified
         ? { oracleId: out.oracleId, vulnClass: out.vulnClass, findingId: out.findingId, roundsConfirmed: out.roundsConfirmed }
-        : { failedStage: out.failureCode, rejectedBy: out.rejectedBy, offendingKey: out.offendingKey }),
+        : {
+            failedStage: out.failureCode, rejectedBy: out.rejectedBy, offendingKey: out.offendingKey,
+            reason: settled?.reason ?? out.failureCode, oracleId: settled?.oracleId ?? args.oracle ?? null,
+            operationKey: settled?.operationKey ?? null, ...(settled ? { family: settled.family, rejectClass: settled.rejectClass } : {}),
+          }),
     })
     return out
   }
