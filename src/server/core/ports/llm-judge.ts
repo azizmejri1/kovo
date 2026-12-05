@@ -71,7 +71,10 @@ export interface LlmJudgeStreamRequest {
 }
 
 /** Structural view of a provider completion stream: text deltas plus the final assistant message. */
-export interface LlmJudgeTextStream extends AsyncIterable<{ readonly type: string; readonly delta?: unknown }> {
+export interface LlmJudgeTextStream extends AsyncIterable<{
+  readonly type: string
+  readonly delta?: unknown
+}> {
   result(): Promise<{
     readonly stopReason?: string
     readonly errorMessage?: string
@@ -96,7 +99,11 @@ export interface LlmJudgePort {
 
 const UNREGISTERED_PORT: LlmJudgePort = Object.freeze({
   openFastStream: () =>
-    Promise.reject(new Error('LLM judge runtime adapter is not registered (runtime/llm/provider.ts was never loaded).')),
+    Promise.reject(
+      new Error(
+        'LLM judge runtime adapter is not registered (runtime/llm/provider.ts was never loaded).',
+      ),
+    ),
   classifyFailure: () => null,
 })
 

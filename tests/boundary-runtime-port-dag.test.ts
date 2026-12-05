@@ -41,15 +41,23 @@ const PROFILE = { id: 'judge-profile' } as LlmJudgeProfile
 
 describe('boundary -> runtime/orchestration port inversion', () => {
   test('approval-judge and canary-broker import no runtime/orchestration/app module', () => {
-    for (const file of ['src/server/boundary/transport/approval-judge.ts', 'src/server/boundary/transport/canary-broker.ts']) {
-      const upward = [...importedLayers(file)].filter(([, layer]) => ['runtime', 'orchestration', 'engine', 'app'].includes(layer))
+    for (const file of [
+      'src/server/boundary/transport/approval-judge.ts',
+      'src/server/boundary/transport/canary-broker.ts',
+    ]) {
+      const upward = [...importedLayers(file)].filter(([, layer]) =>
+        ['runtime', 'orchestration', 'engine', 'app'].includes(layer),
+      )
       assert.deepEqual(upward, [], file)
     }
   })
 
   test('core/ports/llm-judge.ts imports only shared/core', () => {
     const layers = new Set(importedLayers('src/server/core/ports/llm-judge.ts').values())
-    assert.deepEqual([...layers].filter(l => l !== 'shared' && l !== 'core'), [])
+    assert.deepEqual(
+      [...layers].filter(l => l !== 'shared' && l !== 'core'),
+      [],
+    )
   })
 
   test('provider.ts registers the authoritative classifier on load', () => {
@@ -58,22 +66,53 @@ describe('boundary -> runtime/orchestration port inversion', () => {
 
   test('judge call routes redacted prompts through the port and rethrows typed provider failures', async () => {
     const real = llmJudgePort()
-    const seen: Array<{ purpose: string; profiles: number; systemPrompt: string; user: string; runId?: string; hasFetch: boolean }> = []
+    const seen: Array<{
+      purpose: string
+      profiles: number
+      systemPrompt: string
+      user: string
+      runId?: string
+      hasFetch: boolean
+    }> = []
     const fake: LlmJudgePort = {
       classifyFailure: real.classifyFailure,
       openFastStream: async (profiles, purpose, request, options) => {
-        seen.push({ purpose, profiles: profiles.length, systemPrompt: request.systemPrompt, user: request.messages[0]!.content, runId: options.runId, hasFetch: typeof options.fetch === 'function' })
+        seen.push({
+          purpose,
+          profiles: profiles.length,
+          systemPrompt: request.systemPrompt,
+          user: request.messages[0]!.content,
+          runId: options.runId,
+          hasFetch: typeof options.fetch === 'function',
+        })
         return {
-          async *[Symbol.asyncIterator]() { yield { type: 'text_delta', delta: '  {"ok":true}  ' } },
+          async *[Symbol.asyncIterator]() {
+            yield { type: 'text_delta', delta: '  {"ok":true}  ' }
+          },
           result: async () => ({ stopReason: 'stop' }),
         }
       },
     }
     const unregister = registerLlmJudgePort(fake)
     try {
-      const call = createSafetyJudgeLlmCall([PROFILE], { runId: 'run-1', secrets: [{ value: 'hunter2-secret', placeholder: '[s]' }] })
-      assert.equal(await call({ systemPrompt: 'sys hunter2-secret', userPrompt: 'user hunter2-secret' }), '{"ok":true}')
-      assert.deepEqual(seen, [{ purpose: 'approval-safety-judge', profiles: 1, systemPrompt: 'sys [s]', user: 'user [s]', runId: 'run-1', hasFetch: false }])
+      const call = createSafetyJudgeLlmCall([PROFILE], {
+        runId: 'run-1',
+        secrets: [{ value: 'hunter2-secret', placeholder: '[s]' }],
+      })
+      assert.equal(
+        await call({ systemPrompt: 'sys hunter2-secret', userPrompt: 'user hunter2-secret' }),
+        '{"ok":true}',
+      )
+      assert.deepEqual(seen, [
+        {
+          purpose: 'approval-safety-judge',
+          profiles: 1,
+          systemPrompt: 'sys [s]',
+          user: 'user [s]',
+          runId: 'run-1',
+          hasFetch: false,
+        },
+      ])
     } finally {
       unregister()
     }
@@ -82,12 +121,18 @@ describe('boundary -> runtime/orchestration port inversion', () => {
       classifyFailure: real.classifyFailure,
       openFastStream: async () => ({
         async *[Symbol.asyncIterator]() {},
-        result: async () => ({ stopReason: 'error', errorMessage: '402 Insufficient credits (quota exhausted)' }),
+        result: async () => ({
+          stopReason: 'error',
+          errorMessage: '402 Insufficient credits (quota exhausted)',
+        }),
       }),
     })
     try {
       const call = createSafetyJudgeLlmCall([PROFILE])
-      await assert.rejects(() => call({ systemPrompt: 's', userPrompt: 'u' }), (err: unknown) => err instanceof QuotaExhaustedError)
+      await assert.rejects(
+        () => call({ systemPrompt: 's', userPrompt: 'u' }),
+        (err: unknown) => err instanceof QuotaExhaustedError,
+      )
     } finally {
       failing()
       registerLlmJudgePort(real)

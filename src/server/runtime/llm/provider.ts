@@ -2167,7 +2167,14 @@ registerLlmJudgePort({
   openFastStream: async (profiles, purpose, request, { runId, fetch, ...callbacks }) => {
     const { resolveProfilePoolForRole } = await import('./model-settings.ts') // lazy: model-settings value-imports this module
     const routed = resolveProfilePoolForRole('fast', profiles as readonly ResolvedModelProfile[])
-    const options = providerOptionsFor(runId, 'fast', purpose, { profile: routed[0], ...callbacks, ...(fetch ? { fetch } : {}), maxCalls: 1, maxTransportRetries: 0, thinkingLevel: 'off' })
+    const options = providerOptionsFor(runId, 'fast', purpose, {
+      profile: routed[0],
+      ...callbacks,
+      ...(fetch ? { fetch } : {}),
+      maxCalls: 1,
+      maxTransportRetries: 0,
+      thinkingLevel: 'off',
+    })
     const { models, model } = providerPool(routed, purpose, options)
     return models.stream(model, request)
   },
