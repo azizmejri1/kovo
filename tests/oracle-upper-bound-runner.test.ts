@@ -14,8 +14,18 @@
  *      persisted on the run's `Store` persona rows (empty tenants collapse witness planning to `no_victim_setup`).
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
+import {
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import {
   ALL_UPPER_BOUND_CASES,
@@ -28,12 +38,17 @@ import {
   type UpperBoundRuntime,
 } from '../scripts/lib/upper-bound-cases.ts'
 import { resolveKovoTmpDir } from '../scripts/lib/kovo-tmpdir.mjs'
-import { toApprovedRunPersona } from '../scripts/lib/synth-llm/execution-harness.ts'
+import {
+  attachWhiteboxRepo,
+  toApprovedRunPersona,
+} from '../scripts/lib/synth-llm/execution-harness.ts'
 import {
   aggregateUpperBound,
   main,
   parseFarmPersonas,
   projectPersonaCredential,
+  resolveFarmRepoDir,
+  resolveFarmTarget,
   resolveRoles,
   scoreUpperBoundRun,
   UPPER_BOUND_SCORECARD_FORMAT,
@@ -41,6 +56,7 @@ import {
   type UpperBoundScorecard,
 } from '../scripts/oracle-upper-bound.ts'
 import { listProjectPersonas } from '../src/server/boundary/custody/vault.ts'
+import { listMountedRepos, projectReposDir } from '../src/server/remediation/github-connector.ts'
 import { Store } from '../src/server/store.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 
@@ -518,6 +534,7 @@ test('loopback mode: real Execution + kernel reach a 100% verifier ceiling at 0 
     assert.equal(card.cases.length, LOOPBACK_CASES.length)
     for (const c of card.cases) {
       assert.equal(c.outcome, 'ran')
+      assert.equal(c.whiteboxAttached, false, `${c.id} loopback stays black-box`)
       assert.equal(c.confirmed, c.expectedConfirmed, c.id)
       if (c.variant === 'clean')
         assert.ok(c.verifyRejections > 0, `${c.id} was judged by the kernel`)
@@ -549,6 +566,7 @@ test('farm mode without farm state reports structured skips, and usage errors ex
       const sandbox = SANDBOX_TRACE_MODES.has(c.mode)
       assert.equal(c.outcome, 'skipped', c.id)
       assert.equal(c.skipReason, sandbox ? 'sandbox_backend_required' : 'farm_state_missing', c.id)
+      assert.equal(c.whiteboxAttached, false, c.id)
     }
     assert.ok(card.cases.some(c => c.skipReason === 'farm_state_missing'))
     assert.equal(card.aggregate.totalCases, 0)
@@ -570,5 +588,95 @@ test('farm mode without farm state reports structured skips, and usage errors ex
     assert.equal(await main([], () => undefined), 2)
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('whitebox link: zero-copy CoW attach mounts a real repo dir and teardown never touches the source', () => {
+  const root = mkdtempSync(join(resolveKovoTmpDir(process.env), 'ub-wb-'))
+  try {
+    const source = join(root, 'farm', 'repos', 'grafana')
+    mkdirSync(join(source, 'pkg', 'api'), { recursive: true })
+    writeFileSync(join(source, 'pkg', 'api', 'team_members.go'), 'package api\n')
+    symlinkSync('pkg/api/team_members.go', join(source, 'alias.go'))
+    const dataDir = join(root, 'data')
+    const reposDir = projectReposDir(dataDir, 'proj-1')
+    const mounted = attachWhiteboxRepo(reposDir, { sourceDir: source, name: 'grafana', link: true })
+    // Server discovery refuses symlinked mounts, so the attach must be a real directory it lists.
+    assert.equal(lstatSync(mounted).isSymbolicLink(), false)
+    assert.ok(lstatSync(mounted).isDirectory())
+    assert.deepEqual(listMountedRepos(reposDir), ['/repos/bench/grafana'])
+    assert.equal(
+      readFileSync(join(mounted, 'pkg', 'api', 'team_members.go'), 'utf8'),
+      'package api\n',
+    )
+    assert.ok(lstatSync(join(mounted, 'alias.go')).isSymbolicLink())
+    // Copy-on-write: a write inside the run's mount never reaches the farm source tree.
+    writeFileSync(join(mounted, 'pkg', 'api', 'team_members.go'), 'mutated\n')
+    assert.equal(
+      readFileSync(join(source, 'pkg', 'api', 'team_members.go'), 'utf8'),
+      'package api\n',
+    )
+    // Harness teardown (`rmSync(dataDir)`) removes only the mount.
+    rmSync(dataDir, { recursive: true, force: true })
+    assert.equal(
+      readFileSync(join(source, 'pkg', 'api', 'team_members.go'), 'utf8'),
+      'package api\n',
+    )
+    assert.ok(lstatSync(join(source, 'alias.go')).isSymbolicLink())
+    // Default (no `link`) keeps the exact deep-copy behaviour for small fixtures.
+    const copied = attachWhiteboxRepo(reposDir, { sourceDir: source, name: 'fixture' })
+    assert.equal(
+      readFileSync(join(copied, 'pkg', 'api', 'team_members.go'), 'utf8'),
+      'package api\n',
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('resolveFarmTarget auto-attaches <farmDir>/repos/<app> (clean: <app>-clean, falling back to <app>)', async () => {
+  const farmDir = mkdtempSync(join(resolveKovoTmpDir(process.env), 'ub-farm-wb-'))
+  const server = createServer((_req, res) => void res.end('ok'))
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', r))
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  try {
+    const personas = {
+      personas: {
+        org_a_owner: { secret: 's1', authKind: 'bearer', tenantRef: 'a', privilege: 'owner' },
+        org_b_owner: { secret: 's2', authKind: 'bearer', tenantRef: 'b', privilege: 'owner' },
+      },
+    }
+    for (const app of ['grafana', 'grafana-clean', 'twenty', 'twenty-clean']) {
+      const state = join(farmDir, 'state', app)
+      mkdirSync(state, { recursive: true })
+      writeFileSync(join(state, 'farm.json'), JSON.stringify({ origin }))
+      writeFileSync(join(state, 'personas.json'), JSON.stringify(personas))
+    }
+    mkdirSync(join(farmDir, 'repos', 'grafana'), { recursive: true })
+    mkdirSync(join(farmDir, 'repos', 'grafana-clean'), { recursive: true })
+    const spec = (app: string, variant: UpperBoundCaseSpec['variant']) =>
+      ({ ...PILOT_CASES[0]!, app, variant }) as UpperBoundCaseSpec
+    const repo = (name: string) => resolve(farmDir, 'repos', name)
+    assert.equal(resolveFarmRepoDir(spec('grafana', 'vuln'), { farmDir }), repo('grafana'))
+    assert.equal(resolveFarmRepoDir(spec('grafana', 'clean'), { farmDir }), repo('grafana-clean'))
+    assert.equal(resolveFarmRepoDir(spec('twenty', 'vuln'), { farmDir }), null)
+    assert.equal(resolveFarmRepoDir(spec('grafana', 'vuln'), { farmDir, noWhitebox: true }), null)
+    assert.equal(resolveFarmRepoDir(spec('grafana', 'vuln'), {}), null)
+    rmSync(join(farmDir, 'repos', 'grafana-clean'), { recursive: true })
+    assert.equal(resolveFarmRepoDir(spec('grafana', 'clean'), { farmDir }), repo('grafana'))
+
+    const vuln = await resolveFarmTarget(spec('grafana', 'vuln'), { farmDir })
+    assert.ok(!('skip' in vuln))
+    assert.equal(vuln.repoDir, repo('grafana'))
+    assert.equal(vuln.origin, origin)
+    const clean = await resolveFarmTarget(spec('grafana', 'clean'), { farmDir })
+    assert.ok(!('skip' in clean) && clean.repoDir === repo('grafana'))
+    const off = await resolveFarmTarget(spec('grafana', 'vuln'), { farmDir, noWhitebox: true })
+    assert.ok(!('skip' in off) && off.repoDir === undefined)
+    const blackBox = await resolveFarmTarget(spec('twenty', 'vuln'), { farmDir })
+    assert.ok(!('skip' in blackBox) && blackBox.repoDir === undefined)
+  } finally {
+    await new Promise<void>(r => server.close(() => r()))
+    rmSync(farmDir, { recursive: true, force: true })
   }
 })

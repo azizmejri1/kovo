@@ -5,8 +5,8 @@
  * Target specifics (apps, personas, routes) stay in the calling test.
  */
 import { randomUUID } from 'node:crypto'
-import { cpSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
+import { constants as fsConstants, cpSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { type PersonaPrivilege, personaPrivileges } from '../../../src/domain.ts'
 import { getAppRuntime } from '../../../src/server/app-runtime.ts'
@@ -59,8 +59,35 @@ export interface SynthHermeticTarget {
   readonly seeds: readonly string[]
   readonly personas: readonly SynthTargetPersona[]
   readonly endpoints: ReadonlyArray<readonly [origin: string, method: string, pathTemplate: string]>
-  /** Optional white-box source tree copied into the project's repo dir as `bench/<name>`. */
-  readonly whitebox?: { readonly sourceDir: string; readonly name: string }
+  /** Optional white-box source tree attached to the project's repo dir as `bench/<name>`. */
+  readonly whitebox?: SynthWhiteboxRepo
+}
+
+export interface SynthWhiteboxRepo {
+  readonly sourceDir: string
+  readonly name: string
+  /**
+   * Zero-copy attach for large warm-farm repos (default `false`: exact deep copy for small fixtures). Server repo
+   * discovery (`listMountedRepos`) deliberately refuses symlinked mounts, so this clones the tree copy-on-write
+   * (`COPYFILE_FICLONE` reflinks: metadata-only on btrfs / xfs, transparent copy fallback elsewhere). The mount is a
+   * real directory the run can read, writes never reach `sourceDir`, and teardown only removes the clone.
+   */
+  readonly link?: boolean
+}
+
+/** Attach `wb` under `<reposDir>/bench/<name>`; returns the mounted path. */
+export function attachWhiteboxRepo(reposDir: string, wb: SynthWhiteboxRepo): string {
+  const benchDir = join(reposDir, 'bench')
+  mkdirSync(benchDir, { recursive: true })
+  const dest = join(benchDir, wb.name)
+  if (wb.link === true)
+    cpSync(resolve(wb.sourceDir), dest, {
+      recursive: true,
+      mode: fsConstants.COPYFILE_FICLONE,
+      verbatimSymlinks: true,
+    })
+  else cpSync(wb.sourceDir, dest, { recursive: true })
+  return dest
 }
 
 export interface SynthExecutionInput {
@@ -290,11 +317,7 @@ export async function runSynthExecution(input: SynthExecutionInput): Promise<Syn
       personas: input.target.personas.map(toApprovedRunPersona),
     })
     const wb = input.target.whitebox
-    if (wb) {
-      const benchDir = join(projectReposDir(dataDir, setup.projectId), 'bench')
-      mkdirSync(benchDir, { recursive: true })
-      cpSync(wb.sourceDir, join(benchDir, wb.name), { recursive: true })
-    }
+    if (wb) attachWhiteboxRepo(projectReposDir(dataDir, setup.projectId), wb)
     for (const [origin, method, pathTemplate] of input.target.endpoints) {
       storage.upsertEndpoint({
         runId: setup.runId,
