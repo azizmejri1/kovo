@@ -17,6 +17,7 @@ import type {
   IntraTenantRbacInput, IntraTenantRbacVerdict, IntraTenantRolePremise, TenancyCanaryExchange, TenancyCanaryInput,
   TenancyCanaryMode, TenancyCanaryVerdict,
 } from '../../kernel/index.ts'
+import { credKey } from '../../kernel/oracles/intra-tenant-rbac-helpers.ts'
 import { redact } from '../../redact.ts'
 import type { KernelInputSnapshotRow } from '../../store.ts'
 
@@ -364,10 +365,20 @@ function sanitizeValue(v: unknown, canaries: readonly string[], depth = 0): unkn
   }
   return out
 }
+/**
+ * A credential value the kernel ALREADY treats as masked (`credKey` -> no principal key, e.g. a redaction placeholder)
+ * stays verbatim: fingerprinting identical placeholders would mint ONE shared principal key for distinct personas and
+ * break replay fidelity (`same_principal_credential_fingerprint`). Judged by the kernel's own predicate (no drift).
+ */
+const kernelMaskedCredential = (v: string): boolean =>
+  credKey({ requestHeaders: { authorization: v } } as unknown as Parameters<typeof credKey>[0]) === ''
 function sanitizeHeaders(h: Readonly<Record<string, string>> | undefined, canaries: readonly string[]): Record<string, string> | undefined {
   if (!h) return h
   const out: Record<string, string> = {}
-  for (const [k, v] of Object.entries(h)) out[k] = isSensitiveHttpHeaderName(k) ? fingerprint(String(v)) : redactKeepingCanaries(String(v), canaries)
+  for (const [k, raw] of Object.entries(h)) {
+    const v = String(raw)
+    out[k] = !isSensitiveHttpHeaderName(k) ? redactKeepingCanaries(v, canaries) : kernelMaskedCredential(v) ? v : fingerprint(v)
+  }
   return out
 }
 

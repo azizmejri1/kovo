@@ -28,13 +28,18 @@ import type {
 } from '../src/server/storage/repos/verification-leads.ts'
 import type { RecordedRequestExchange } from '../src/server/verify/compiler/trace-proof-compiler-types.ts'
 import { createReviewLeadEscrow } from '../src/server/verify/leads/lead-escrow.ts'
+import { bindHostRolePremise } from '../src/server/verify/leads/premise-substitution.ts'
 import {
   createLeadRejectionTap,
   leadOperationCovers,
   leadOperationKey,
   readbackRoleEffect,
 } from '../src/server/verify/leads/rejection-tap.ts'
-import { captureIntraTenantRbacSnapshot } from '../src/server/verify/replay/kernel-input-snapshot.ts'
+import {
+  captureIntraTenantRbacSnapshot,
+  hydrateIntraTenantRbacInput,
+  sanitizeKernelInputSnapshot,
+} from '../src/server/verify/replay/kernel-input-snapshot.ts'
 
 const ORIGIN = 'http://127.0.0.1:4410'
 const ROTATE = '/api/orgs/org-a/api-keys/rotate'
@@ -466,4 +471,56 @@ test('premise-stripped live shape: with NO host premise the readback-observed ef
     'ambiguous across effect kinds',
   )
   assert.equal(readbackRoleEffect(null), undefined)
+})
+
+test('KIS replay fidelity: redacted credentials never collapse distinct personas into one principal', () => {
+  const masked = (e: IntraTenantRbacExchange): IntraTenantRbacExchange =>
+    e.actorPersona
+      ? { ...e, requestHeaders: { ...e.requestHeaders, authorization: 'Bearer [redacted]' } }
+      : e
+  const input = (premise: IntraTenantRbacInput['premise']): IntraTenantRbacInput => {
+    const priv = masked(kx('owner_rotate', 1, 'POST', ROTATE, 'owner_a', 200))
+    const before = masked(
+      kx('before', 2, 'GET', LIST, 'owner_a', 200, { keys: [{ id: 'k1', label: 'old' }] }),
+    )
+    const denied = kx('denied', 4, 'POST', ROTATE, null, 401)
+    const after = masked(
+      kx('after', 5, 'GET', LIST, 'owner_a', 200, { keys: [{ id: 'k2', label: MARKER }] }),
+    )
+    return {
+      probeExchange: {
+        ...masked(kx('prb', 3, 'POST', ROTATE, 'member_a', 200)),
+        requestBody: { label: MARKER },
+      },
+      premise,
+      privilegedControlExchange: priv,
+      targetTenant: 'tenant-a',
+      beforeReadExchange: before,
+      afterReadExchange: after,
+      readbackMarker: MARKER,
+      readbackField: 'label',
+      anonExchanges: [denied],
+      transcript: [priv, before, denied, after],
+    }
+  }
+  // The premise bound to the kernel's own operation key (the restored-premise twin).
+  const stripped = captureIntraTenantRbacSnapshot(input(null), evaluateIntraTenantRbac(input(null)))
+  const effect = { effectKind: 'api_key_rotation', changedField: 'keys' }
+  const bound = bindHostRolePremise(stripped, () => effect)!.policyPremise
+  assert.equal(
+    evaluateIntraTenantRbac(input(bound)).confirmed,
+    true,
+    'live kernel confirms the restored premise',
+  )
+  for (const premise of [null, bound]) {
+    const live = evaluateIntraTenantRbac(input(premise))
+    const saved = sanitizeKernelInputSnapshot(captureIntraTenantRbacSnapshot(input(premise), live))
+    const replayed = evaluateIntraTenantRbac(hydrateIntraTenantRbacInput(saved))
+    assert.equal(
+      replayed.confirmed,
+      live.confirmed,
+      `replay verdict drifted (premise ${premise ? 'bound' : 'null'})`,
+    )
+    assert.equal(replayed.rejectedBy, live.rejectedBy)
+  }
 })
