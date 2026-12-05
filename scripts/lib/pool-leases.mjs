@@ -12,9 +12,10 @@
  * Schema: { version: 1, leases: [{ id, pid, node, jobKind, cores, ramGb, startedAt, expiresAt }],
  *           lastPlacedAt: { [node]: epochMs } }
  *
- * Concurrency: every read-modify-write runs under an exclusive `<file>.lock` (O_EXCL create; a lock
- * older than LOCK_STALE_MS is broken) and writes go through temp-file + rename, so a reader never
- * sees a torn file. Reads prune expired leases (`expiresAt <= now`) and dead-PID leases (ESRCH).
+ * Concurrency: every access (reads included) runs under an exclusive `<file>.lock` (O_EXCL create; a
+ * lock older than LOCK_STALE_MS is broken) and writes go through temp-file + rename, so a reader
+ * never sees a torn file. Reads prune expired leases (`expiresAt <= now`) and dead-PID leases (ESRCH).
+ * Lock/IO errors propagate: pool-scheduler is the single place that degrades (warn + no lease).
  *
  * Zero dependencies.
  */
@@ -33,15 +34,15 @@ import {
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
-export const LEASES_VERSION = 1
-export const LOCK_STALE_MS = 10_000
-export const LOCK_TIMEOUT_MS = 5_000
+const LEASES_VERSION = 1
+const LOCK_STALE_MS = 10_000
+const LOCK_TIMEOUT_MS = 5_000
 const LOCK_RETRY_MS = 5
 /** Ramp/residual defaults mirror pool-scheduler's INFLIGHT_RAMP_MS / INFLIGHT_RESIDUAL. */
 const RAMP_MS = 60_000
 const RESIDUAL = 0.5
 
-export function leasesPath(env = process.env) {
+function leasesPath(env = process.env) {
   if (env.KOVO_POOL_LEASES_PATH) return env.KOVO_POOL_LEASES_PATH
   return join(
     env.KOVO_STATE_DIR || join(env.HOME || homedir(), '.config', 'kovo'),
@@ -59,7 +60,7 @@ export function leasesDisabled(env = process.env) {
 }
 
 /** true unless `process.kill(pid, 0)` reports ESRCH (EPERM = alive, owned by someone else). */
-export function pidAlive(pid) {
+function pidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false
   try {
     process.kill(pid, 0)
@@ -71,6 +72,14 @@ export function pidAlive(pid) {
 
 const emptyLedger = () => ({ version: LEASES_VERSION, leases: [], lastPlacedAt: {} })
 
+/** Keep only `{ [node]: finite epochMs }` entries so a hand-edited ledger cannot poison LRP ordering. */
+function parseLastPlacedAt(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  return Object.fromEntries(
+    Object.entries(raw).filter(([, ts]) => typeof ts === 'number' && Number.isFinite(ts)),
+  )
+}
+
 function parseLedger(text) {
   try {
     const raw = JSON.parse(text)
@@ -80,8 +89,7 @@ function parseLedger(text) {
       leases: Array.isArray(raw.leases)
         ? raw.leases.filter(l => l && typeof l === 'object' && typeof l.node === 'string')
         : [],
-      lastPlacedAt:
-        raw.lastPlacedAt && typeof raw.lastPlacedAt === 'object' ? { ...raw.lastPlacedAt } : {},
+      lastPlacedAt: parseLastPlacedAt(raw.lastPlacedAt),
     }
   } catch {
     // Corrupt / partial legacy file: start a fresh ledger (leases are advisory, TTL-bounded).
@@ -108,14 +116,10 @@ function writeLedgerFile(path, ledger) {
 const sleepSync = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 
 /** Run `fn()` while holding the ledger's exclusive lock file. */
-export function withLeaseLock(
-  path,
-  fn,
-  { timeoutMs = LOCK_TIMEOUT_MS, staleMs = LOCK_STALE_MS } = {},
-) {
+function withLeaseLock(path, fn) {
   const lock = `${path}.lock`
   mkdirSync(dirname(path), { recursive: true })
-  const deadline = Date.now() + timeoutMs
+  const deadline = Date.now() + LOCK_TIMEOUT_MS
   let fd
   for (;;) {
     try {
@@ -124,12 +128,12 @@ export function withLeaseLock(
     } catch (err) {
       if (err?.code !== 'EEXIST') throw err
       try {
-        if (Date.now() - statSync(lock).mtimeMs > staleMs) rmSync(lock, { force: true })
+        if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) rmSync(lock, { force: true })
       } catch {
         // lock vanished between open and stat: retry immediately
       }
       if (Date.now() > deadline)
-        throw new Error(`pool-leases: lock busy for ${timeoutMs}ms (${lock})`)
+        throw new Error(`pool-leases: lock busy for ${LOCK_TIMEOUT_MS}ms (${lock})`)
       sleepSync(LOCK_RETRY_MS)
     }
   }
@@ -142,8 +146,8 @@ export function withLeaseLock(
   }
 }
 
-function pruneLeases(leases, now, isAlive) {
-  return leases.filter(l => Number(l.expiresAt) > now && isAlive(Number(l.pid)))
+function pruneLeases(leases, now) {
+  return leases.filter(l => Number(l.expiresAt) > now && pidAlive(Number(l.pid)))
 }
 
 function resolveOpts(o = {}) {
@@ -152,10 +156,7 @@ function resolveOpts(o = {}) {
     env,
     path: o.path ?? leasesPath(env),
     now: o.now ?? Date.now(),
-    isAlive: o.isAlive ?? pidAlive,
-    off:
-      o.off ??
-      (o.path ? leasesDisabled({ ...env, KOVO_POOL_LEASES_PATH: o.path }) : leasesDisabled(env)),
+    off: o.path ? leasesDisabled({ ...env, KOVO_POOL_LEASES_PATH: o.path }) : leasesDisabled(env),
   }
 }
 
@@ -164,29 +165,24 @@ function transact(o, mutate) {
   return withLeaseLock(o.path, () => {
     const ledger = readLedgerFile(o.path)
     const before = ledger.leases.length
-    ledger.leases = pruneLeases(ledger.leases, o.now, o.isAlive)
+    ledger.leases = pruneLeases(ledger.leases, o.now)
     const res = mutate(ledger)
     if (res?.dirty || ledger.leases.length !== before) writeLedgerFile(o.path, ledger)
     return res?.value
   })
 }
 
-/** Live leases (pruned on read; the pruned ledger is persisted). */
-export function readActiveLeases(opts = {}) {
+/**
+ * One locked, consistent snapshot: live leases (pruned on read; the pruned ledger is persisted) plus
+ * the `lastPlacedAt` map ({ [node]: epochMs }) for least-recently-placed tie-breaks. Lock/IO errors
+ * propagate to the caller (never silently read as "no leases").
+ */
+export function readLeaseSnapshot(opts = {}) {
   const o = resolveOpts(opts)
-  if (o.off) return []
-  return transact(o, ledger => ({ value: ledger.leases.map(l => ({ ...l })) }))
-}
-
-/** `lastPlacedAt` map ({ [node]: epochMs }) for least-recently-placed tie-breaks. */
-export function readLastPlacedAt(opts = {}) {
-  const o = resolveOpts(opts)
-  if (o.off) return {}
-  try {
-    return readLedgerFile(o.path).lastPlacedAt
-  } catch {
-    return {}
-  }
+  if (o.off) return { leases: [], lastPlacedAt: {} }
+  return transact(o, ledger => ({
+    value: { leases: ledger.leases.map(l => ({ ...l })), lastPlacedAt: { ...ledger.lastPlacedAt } },
+  }))
 }
 
 /** Default ramp weight: full cost for RAMP_MS, then fades to RESIDUAL (same curve as pool-scheduler). */
@@ -209,20 +205,6 @@ export function leasesToInflight(leases, now = Date.now(), { weight = rampWeight
   return out
 }
 
-/** Merge two inflightByNode maps (caller-tracked + cross-process leases). */
-export function mergeInflight(a = {}, b = {}) {
-  const out = {}
-  for (const src of [a, b]) {
-    for (const [node, v] of Object.entries(src ?? {})) {
-      const acc = (out[node] ??= { cores: 0, ramGb: 0, jobs: 0 })
-      acc.cores += v?.cores ?? 0
-      acc.ramGb += v?.ramGb ?? 0
-      acc.jobs += v?.jobs ?? 0
-    }
-  }
-  return out
-}
-
 function newLease(ledger, { node, jobKind, pid, ttlMs, cores = 0, ramGb = 0 }, now) {
   if (!node || typeof node !== 'string') throw new Error('pool-leases: node is required')
   if (!(ttlMs > 0)) throw new Error('pool-leases: ttlMs must be > 0')
@@ -239,16 +221,6 @@ function newLease(ledger, { node, jobKind, pid, ttlMs, cores = 0, ramGb = 0 }, n
   ledger.leases.push(lease)
   ledger.lastPlacedAt[node] = now
   return lease
-}
-
-/** Atomically record one placement lease (and bump lastPlacedAt[node]). Returns the lease, or null when off. */
-export function recordPlacementLease({ node, jobKind, pid, ttlMs, cores, ramGb, ...opts } = {}) {
-  const o = resolveOpts(opts)
-  if (o.off) return null
-  return transact(o, ledger => ({
-    dirty: true,
-    value: newLease(ledger, { node, jobKind, pid, ttlMs, cores, ramGb }, o.now),
-  }))
 }
 
 /** Drop one lease by id. Returns true when it existed. */

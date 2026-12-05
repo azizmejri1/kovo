@@ -60,8 +60,7 @@ import { pathToFileURL } from 'node:url'
 import {
   leasesDisabled,
   leasesToInflight,
-  readActiveLeases,
-  readLastPlacedAt,
+  readLeaseSnapshot,
   releasePlacementLease,
   transactPlacement,
 } from './lib/pool-leases.mjs'
@@ -1444,9 +1443,9 @@ export function formatStatus(state, inflightByNode = {}, { lastPlacedAt = {}, ac
 function readLeaseView() {
   if (leasesDisabled()) return { inflightByNode: {}, activeLeases: 0, lastPlacedAt: {} }
   try {
-    const leases = readActiveLeases()
+    const { leases, lastPlacedAt } = readLeaseSnapshot()
     const inflightByNode = leasesToInflight(leases, Date.now(), { weight: inflightWeight })
-    return { inflightByNode, activeLeases: leases.length, lastPlacedAt: readLastPlacedAt() }
+    return { inflightByNode, activeLeases: leases.length, lastPlacedAt }
   } catch (err) {
     process.stderr.write(`[pool-scheduler] warn: pool-leases unreadable (${err?.message ?? err}); status ignores leases\n`)
     return { inflightByNode: {}, activeLeases: 0, lastPlacedAt: {} }

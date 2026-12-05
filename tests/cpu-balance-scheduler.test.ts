@@ -7,7 +7,7 @@
 import { after, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -52,6 +52,20 @@ function node(name: string, o: Record<string, unknown> = {}) {
 }
 const idlePool = () => [node('local'), node('kovo-worker-1'), node('kovo-worker-2')]
 
+type LeaseSpec = { jobKind: string; pid: number; ttlMs: number; cores: number; ramGb: number }
+/** Record one lease on `node` through the production read+select+record transaction. */
+function seedLease(
+  o: { path?: string; env?: Record<string, string>; now?: number },
+  node: string,
+  spec: LeaseSpec,
+) {
+  return leases.transactPlacement({
+    ...o,
+    select: () => ({ action: 'place', node }),
+    lease: () => spec,
+  }).lease
+}
+
 function deadPid(): number {
   const r = spawnSync(process.execPath, ['-e', ''])
   return r.pid as number
@@ -61,10 +75,7 @@ describe('pool-leases: cross-process ledger', () => {
   it('records, reads, folds into inflightByNode, and releases leases', () => {
     const path = ledgerPath()
     const now = 1_000_000
-    const lease = leases.recordPlacementLease({
-      path,
-      now,
-      node: 'kovo-worker-1',
+    const lease = seedLease({ path, now }, 'kovo-worker-1', {
       jobKind: 'merge-gate',
       pid: process.pid,
       ttlMs: 60_000,
@@ -85,8 +96,9 @@ describe('pool-leases: cross-process ledger', () => {
       'startedAt',
     ])
     assert.deepEqual(disk.lastPlacedAt, { 'kovo-worker-1': now })
-    assert.deepEqual(leases.readLastPlacedAt({ path }), { 'kovo-worker-1': now })
-    const active = leases.readActiveLeases({ path, now: now + 1 })
+    const snap = leases.readLeaseSnapshot({ path, now: now + 1 })
+    assert.deepEqual(snap.lastPlacedAt, { 'kovo-worker-1': now })
+    const active = snap.leases
     assert.equal(active.length, 1)
     assert.deepEqual(leases.leasesToInflight(active, now), {
       'kovo-worker-1': { cores: 14, ramGb: 10, jobs: 1 },
@@ -98,23 +110,18 @@ describe('pool-leases: cross-process ledger', () => {
     assert.deepEqual(faded['kovo-worker-1'], { cores: 7, ramGb: 5, jobs: 1 })
     assert.equal(leases.releasePlacementLease(lease.id, { path, now: now + 2 }), true)
     assert.equal(leases.releasePlacementLease(lease.id, { path, now: now + 3 }), false)
-    assert.deepEqual(leases.readActiveLeases({ path, now: now + 4 }), [])
+    assert.deepEqual(leases.readLeaseSnapshot({ path, now: now + 4 }).leases, [])
     assert.ok(!existsSync(`${path}.lock`))
   })
 
   it('prunes expired and dead-PID leases on read and persists the pruned ledger', () => {
     const path = ledgerPath()
     const now = 2_000_000
-    const base = { path, now, jobKind: 'coding-worker', cores: 4, ramGb: 5 }
-    leases.recordPlacementLease({ ...base, node: 'kovo-worker-1', pid: process.pid, ttlMs: 1_000 })
-    leases.recordPlacementLease({ ...base, node: 'kovo-worker-2', pid: deadPid(), ttlMs: 60_000 })
-    const live = leases.recordPlacementLease({
-      ...base,
-      node: 'local',
-      pid: process.pid,
-      ttlMs: 60_000,
-    })
-    const active = leases.readActiveLeases({ path, now: now + 1_000 })
+    const base = { jobKind: 'coding-worker', cores: 4, ramGb: 5 }
+    seedLease({ path, now }, 'kovo-worker-1', { ...base, pid: process.pid, ttlMs: 1_000 })
+    seedLease({ path, now }, 'kovo-worker-2', { ...base, pid: deadPid(), ttlMs: 60_000 })
+    const live = seedLease({ path, now }, 'local', { ...base, pid: process.pid, ttlMs: 60_000 })
+    const active = leases.readLeaseSnapshot({ path, now: now + 1_000 }).leases
     assert.deepEqual(
       active.map((l: { id: string }) => l.id),
       [live.id],
@@ -125,10 +132,14 @@ describe('pool-leases: cross-process ledger', () => {
   it('a corrupt ledger resets, KOVO_POOL_LEASES_OFF disables, and a stale lock is broken', () => {
     const path = ledgerPath()
     writeFileSync(path, '{not json')
-    assert.deepEqual(leases.readActiveLeases({ path }), [])
+    assert.deepEqual(leases.readLeaseSnapshot({ path }), { leases: [], lastPlacedAt: {} })
+    // Non-numeric lastPlacedAt entries are dropped (they would poison least-recently-placed ordering).
+    writeFileSync(path, JSON.stringify({ leases: [], lastPlacedAt: { a: 5, b: 'x', c: null } }))
+    assert.deepEqual(leases.readLeaseSnapshot({ path }).lastPlacedAt, { a: 5 })
     const env = { KOVO_POOL_LEASES_OFF: '1', KOVO_POOL_LEASES_PATH: path }
-    assert.equal(leases.recordPlacementLease({ env, node: 'local', ttlMs: 1000 }), null)
-    assert.deepEqual(leases.readActiveLeases({ env }), [])
+    const spec = { jobKind: 'generic', pid: process.pid, ttlMs: 60_000, cores: 1, ramGb: 1 }
+    assert.equal(seedLease({ env }, 'local', spec), null)
+    assert.deepEqual(leases.readLeaseSnapshot({ env }), { leases: [], lastPlacedAt: {} })
     // Under the node --test runner the operator's default ledger is never touched.
     assert.equal(leases.leasesDisabled({ NODE_TEST_CONTEXT: 'child-v8' }), true)
     assert.equal(
@@ -136,14 +147,19 @@ describe('pool-leases: cross-process ledger', () => {
       false,
     )
     assert.equal(leases.leasesDisabled({}), false)
-    assert.equal(leases.leasesPath({ KOVO_STATE_DIR: '/s' }), '/s/pool-leases.json')
+    // KOVO_STATE_DIR places the default ledger; KOVO_POOL_LEASES_PATH overrides it.
+    const stateDir = dirname(path)
+    seedLease({ env: { KOVO_STATE_DIR: stateDir }, now: Date.now() }, 'local', spec)
     assert.equal(
-      leases.leasesPath({ KOVO_POOL_LEASES_PATH: '/x.json', KOVO_STATE_DIR: '/s' }),
-      '/x.json',
+      JSON.parse(readFileSync(join(stateDir, 'pool-leases.json'), 'utf8')).leases.length,
+      1,
     )
+    // A lock left behind by a crashed holder (older than LOCK_STALE_MS) is broken, not waited on.
     writeFileSync(`${path}.lock`, '1')
-    const r = leases.withLeaseLock(path, () => 'ok', { staleMs: -1, timeoutMs: 500 })
-    assert.equal(r, 'ok')
+    const old = new Date(Date.now() - 60_000)
+    utimesSync(`${path}.lock`, old, old)
+    assert.equal(leases.readLeaseSnapshot({ path }).leases.length, 1)
+    assert.ok(!existsSync(`${path}.lock`))
   })
 
   it('pick folds live leases into placement so sequential picks do not stack on one worker', () => {
