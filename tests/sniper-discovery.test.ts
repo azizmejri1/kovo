@@ -436,13 +436,13 @@ test('NestJS GraphQL: GraphQLModule.forRoot({ path }) mount replaces the hardcod
   assert.match(w.warnings[0]!, /nest_graphql_mount_scan/)
 })
 
-test('structural policy guards (permission enum / role hierarchy / authorization checker) replace target-app nouns', () => {
+test('structural policy guards (permission enum / role comparison / authorization checker) replace target-app nouns', () => {
   const src = [
     `export const scopeRouter = router({`,
     `  updateScope: authenticatedProcedure`,
     `    .input(z.object({ scopeId: z.string(), name: z.string() }))`,
     `    .mutation(async ({ ctx, input }) => {`,
-    `      if (!isScopeRoleAboveActorHierarchy(ctx.member.role, ScopeRole.ADMIN)) throw new Error('denied')`,
+    `      if (ctx.member.role !== ScopeRole.ADMIN) throw new Error('denied')`,
     `      return updateScope(input)`,
     `    }),`,
     `  rotateScopeKey: authenticatedProcedure`,
@@ -516,6 +516,8 @@ test('structural policy guards (permission enum / role hierarchy / authorization
   const nouns = [
     'WorkspacePermission',
     'isTeamRoleWithinUserHierarchy',
+    'ROLE_PERMISSIONS_MAP',
+    'RoleWithinUser',
     'workspaceAdmin',
     'teamOwner',
     'survid',

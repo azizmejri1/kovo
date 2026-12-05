@@ -140,17 +140,8 @@ const GUARD_RULES: readonly GuardRule[] = [
     const explicit = rankRoles([...rolesInArgs(m[1] ?? ''), ...rolesInName(m[1] ?? '')])
     return { roles: explicit.length ? explicit : ['admin'], action: m[1] }
   }],
-  // Structural role-hierarchy comparison call (`is<Scope>Role<...>Hierarchy(actorRole, MIN_ROLE)`).
-  [/\b(?:is|has|check|assert|ensure)[A-Za-z]{0,32}Role[A-Za-z]{0,32}Hierarch[A-Za-z]{0,8}\s*\(([^)]*)\)/g, 'role_call', L('typescript'), m => args(m[1])],
   [/\b(?:checkAuthori[sz]ation|assertAuthori[sz]ed|requireAuthori[sz]ation)\s*\(\s*(?:['"]([\w:.-]+)['"])?([^)]*)\)/g, 'policy_authorize', L('typescript'),
     m => ({ roles: rolesInArgs(m[2] ?? ''), action: m[1] || 'authorize' })],
-  [/\bminimum(?:Team|Organi[sz]ation|Workspace)Role\s*[:=]\s*([\w.'"-]+)/g, 'role_comparison', L('typescript'), m => args(m[1])],
-  [/\b[A-Z][A-Z0-9_]*_ROLE_PERMISSIONS_MAP\s*(?:\[\s*['"]([\w-]+)['"]\s*\]|\.([A-Z0-9_]+))/g, 'role_comparison', L('typescript'), m => {
-    const key = m[1] ?? m[2] ?? ''
-    if (!key || /^(?:VIEW|READ|GET|LIST)_/i.test(key)) return undefined
-    const explicit = rolesInArgs(key)
-    return { roles: explicit.length ? explicit : ['admin'], action: key }
-  }],
   [/@(?:RequirePermissions?|Permissions|CheckPolicies|CheckAbility)\s*\(\s*['"]?([\w:.-]*)/g, 'permission_decorator', L('typescript'),
     m => ({ action: m[1] || 'permission' })],
   [/@PreAuthorize\(\s*"([^"]*)"/g, 'role_decorator', L('java'), m => args(m[1])],

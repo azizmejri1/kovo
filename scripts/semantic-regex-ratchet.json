@@ -25,7 +25,7 @@
     "discovery/audit/guard-body-liveness.ts": {"NO-SEMANTIC-REGEX": 3},
     "discovery/audit/orm-adapters/php-laravel-eloquent.ts": {"NO-SEMANTIC-REGEX": 1},
     "discovery/audit/policy-callee-guards.ts": {"NO-SEMANTIC-REGEX": 6},
-    "discovery/audit/policy-model-extractor.ts": {"NO-SEMANTIC-REGEX": 27, "NO-SEMANTIC-WORDLIST-MATCHER": 4},
+    "discovery/audit/policy-model-extractor.ts": {"NO-SEMANTIC-REGEX": 22, "NO-SEMANTIC-WORDLIST-MATCHER": 4},
     "discovery/audit/semantic-audit.ts": {"NO-SEMANTIC-REGEX": 6, "NO-SEMANTIC-WORDLIST-MATCHER": 1},
     "discovery/graph/code-graph-port.ts": {"NO-SEMANTIC-REGEX": 2},
     "discovery/graph/nest-graphql-resolvers.ts": {"NO-SEMANTIC-WORDLIST-MATCHER": 1},
