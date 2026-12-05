@@ -716,6 +716,7 @@ describe('run-fast-tests.sh --pool: proportional sharding, fallback guards, and 
       'scripts/runtime-profile.ts',
       'scripts/lib/fast-test-batches.mjs',
       'scripts/lib/pool-leases.mjs',
+      'scripts/lib/kovo-tmpdir.mjs',
     ]) {
       copyFileSync(join(REPO_ROOT, rel), join(localRepo, rel))
     }
