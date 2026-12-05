@@ -6,7 +6,7 @@
  *
  *   SQLite `Store` + approved local-lab run -> mounted `<org>/<repo>` workspace (`projectReposDir`)
  *   -> `buildV9LiveSeam` (real `RequestBroker` egress + custody capture, `createV9KernelVerifier`, `createV9CorroboratedVerifier`,
- *      `resolveV9RepoDir`, `bootstrapV9Routes`) -> `maybeRunV9Option7Engine` (auth X-ray, `runWhiteBoxPipeline` WB-1/WB-2/WB-3,
+ *      `resolveV9RepoDir`, `bootstrapV9Routes`) -> `maybeRunV9Option7Engine` (auth X-ray, $0-LLM `runWhiteBoxPipeline`,
  *      asset triage, prompt views, Option 7 tools incl. exchange-id aliasing, trace-proof compiler, kernel oracles, finding persistence).
  *
  * The ONLY substitutions: the model (a scripted `Option7TurnDriver` that reads the real prompts and acts on them like an
@@ -14,7 +14,7 @@
  * wrapped by a pure observer that records `(request -> host exchange id)` and never alters a request or response.
  *
  * Subtests (each asserts one class end to end; a red subtest names the production wiring defect it exposes):
- *   0. seam + engine lifecycle (`v9.option7.completed`, white-box plan packed, durable transcript, zero unknown hosts)
+ *   0. seam + engine lifecycle (`v9.option7.completed`, $0-LLM white-box pre-pass, durable transcript, zero unknown hosts)
  *   1. header-presence-only auth bypass on engine.acme.test (decoy `.env.template` must not re-route the repo to app.acme.test)
  *   2. unbounded signed-URL mint on upload-logs.acme.test (source-only route, env-fallback bucket, sibling-repo routing)
  *   3. bounded signed-URL negative control on upload-image.acme.test -> `signed_url_size_bound_present_in_source`
@@ -69,7 +69,8 @@ interface ScanHarness {
   readonly elapsedMs: number
   readonly observed: readonly ObservedExchange[]
   readonly prompts: readonly PromptCapture[]
-  readonly plannerPrompts: readonly string[]
+  /** wb_plan model turns issued (the white-box pre-pass is $0-LLM, so always 0). */
+  readonly plannerTurns: number
   /** Model-visible verify tool results, keyed by the twin (or control) whose recipe issued them. */
   readonly verify: ReadonlyMap<string, VerifyOutcome>
   /** Twins the scripted investigator never reached because no triaged asset covered their origin. */
@@ -95,51 +96,29 @@ function tryParse(text: string): Json | null {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Scripted model: white-box planner answers + per-origin investigator recipes
+// Seeded white-box suspect + scripted model: per-origin investigator recipes
 // ---------------------------------------------------------------------------------------------
 
 /**
- * What a careful model reports after reading each app's source. Deliberately origin-free (routes are bare paths, steps
- * never name a host): which live origin each hypothesis targets is decided ONLY by host-side repo->origin binding.
+ * The engine repo's presence-only key gate, seeded as a stored `code_audit_suspect` fact bound to its live origin (the
+ * engine merges stored suspects beside the $0-LLM white-box pre-pass). Every other twin is reached through the
+ * deterministic white-box lanes (static routes, SCA x config, sibling-repo binding) alone.
  */
-const PLANNER_FINDINGS = [
-  {
-    fileNeedle: 'acme-llm-engine/src/routes/tools.ts',
-    item: {
-      title: 'Header-presence-only API key gate on POST /v1/tools/search (requireApiKey never validates the key)',
-      assetKey: 'llm_tools_api', category: 'auth_bypass', priority: 96, invariant: 'privilege_boundary',
-      routes: ['POST /v1/tools/search'], sourceFiles: [`${ORG}/${REPOS.engine}/src/routes/tools.ts:8`],
-      steps: ['1. as anon call POST /v1/tools/search with no Authorization header (expect 401)', '2. as anon repeat with the synthetic invalid bearer sentinel (expect 200 = presence-only gate)'],
+function seedEngineSuspect(storage: Store, runId: string, engineOrigin: string): void {
+  const run = storage.run(runId)
+  const worker = storage.makeWorker(run, 'threat_model', run.candidates[0], 'Code Audit Seed', 'Seed white-box suspect.')
+  storage.addFact(run, worker, {
+    kind: 'code_audit_suspect',
+    origin: engineOrigin,
+    summary: `Header-presence-only API key gate on POST ${TWINS.headerPresence.path} (requireApiKey never validates the key)`,
+    data: {
+      subkind: 'code_audit_suspect', repo: REPOS.engine, file: `${ORG}/${REPOS.engine}/src/routes/tools.ts`, line: 8,
+      method: 'POST', pathTemplate: TWINS.headerPresence.path, routeOrAction: `POST ${TWINS.headerPresence.path}`,
+      authCheck: 'presence_only', category: 'auth_bypass', recommendedTier: 3, priority: 96,
+      hypothesis: 'anon without Authorization expects 401; anon with a synthetic invalid bearer sentinel expects 200 (presence-only gate)',
     },
-  },
-  {
-    fileNeedle: 'acme-chat-uploader/src/routes/upload-url.ts',
-    item: {
-      title: 'Anonymous unbounded signed upload URL mint on POST /generate-upload-url (getSignedUrl without content-length-range)',
-      assetKey: 'object_storage_uploads', category: 'unrestricted_upload', priority: 92, invariant: 'privilege_boundary',
-      routes: ['POST /generate-upload-url'], sourceFiles: [`${ORG}/${REPOS.chatUploader}/src/routes/upload-url.ts:10`],
-      steps: ['1. as anon call POST /generate-upload-url', '2. inspect the minted signed URL policy for size bounds'],
-    },
-  },
-  {
-    fileNeedle: 'acme-image-uploader/src/routes/screenshot-upload.ts',
-    item: {
-      title: 'Signed screenshot upload URL mint on POST /generate-screenshot-upload-url (check policy bounds)',
-      assetKey: 'object_storage_uploads', category: 'unrestricted_upload', priority: 70, invariant: 'privilege_boundary',
-      routes: ['POST /generate-screenshot-upload-url'], sourceFiles: [`${ORG}/${REPOS.imageUploader}/src/routes/screenshot-upload.ts:11`],
-      steps: ['1. as anon call POST /generate-screenshot-upload-url', '2. inspect the minted signed URL policy for size bounds'],
-    },
-  },
-  {
-    fileNeedle: 'acme-gateway/src/routes/search.ts',
-    item: {
-      title: 'Rate limiter on GET /api/search keyed on client-supplied X-Forwarded-For',
-      assetKey: 'public_search_gateway', category: 'rate_limit_bypass', priority: 80, invariant: 'privilege_boundary',
-      routes: ['GET /api/search'], sourceFiles: [`${ORG}/${REPOS.gateway}/src/routes/search.ts:23`],
-      steps: ['1. send 3 baseline requests', '2. send 2 requests with a spoofed X-Forwarded-For', '3. send 1 post-spoof baseline control'],
-    },
-  },
-] as const
+  })
+}
 
 interface TwinRecipe {
   readonly id: TwinId
@@ -212,19 +191,15 @@ function createScriptedModel(org: FullWiringOrg) {
   const recipes = buildRecipes(org)
   const claimed = new Set<TwinId>()
   const plans = new Map<string, BranchPlan>()
-  const prompts: PromptCapture[] = [], plannerPrompts: string[] = []
+  const prompts: PromptCapture[] = []
+  let plannerTurns = 0
   const verify = new Map<string, VerifyOutcome>()
 
   const toolResults = (req: Option7TurnRequest, n: number): Json[] =>
     req.messages.filter(m => m.role === 'tool').slice(-n).map(m => tryParse(contentOf(m)) ?? {})
 
   const driver = async (req: Option7TurnRequest): Promise<readonly InvestigatorAction[]> => {
-    const transcript = req.messages.map(contentOf).join('\n')
-    if (req.asset.assetId === 'asset_whitebox_planner') {
-      plannerPrompts.push(transcript)
-      const items = PLANNER_FINDINGS.filter(f => transcript.includes(f.fileNeedle)).map(f => f.item)
-      return [{ tool: 'complete', summary: JSON.stringify(items) }]
-    }
+    if (req.asset.assetId === 'asset_whitebox_planner' || req.branchId === 'wb_plan_root') plannerTurns += 1
     const system = req.messages.filter(m => m.role === 'system').map(contentOf).join('\n')
     if (req.turn === 1) prompts.push({ assetId: req.asset.assetId, origins: req.asset.origins.map(lower), system })
 
@@ -270,7 +245,7 @@ function createScriptedModel(org: FullWiringOrg) {
     return [{ tool: 'complete', summary: 'Scripted recipes executed.' }]
   }
   const unreached = (): TwinId[] => recipes.map(r => r.id).filter(id => !claimed.has(id))
-  return { driver, prompts, plannerPrompts, verify, unreached }
+  return { driver, prompts, plannerTurns: () => plannerTurns, verify, unreached }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -310,6 +285,7 @@ async function runFullWiringScan(): Promise<ScanHarness> {
     goal: 'Full-wiring E2E: verify modern-SaaS twins end to end',
   })
   seedFullWiringRepos(projectReposDir(storage.directory, setup.projectId), org.port)
+  seedEngineSuspect(storage, setup.runId, org.origin('engine'))
 
   runtime = getAppRuntime({ dataDir, store: storage })
   const broker = new RequestBroker({ storage, canaryBroker: runtime.canaryBroker, resolve: async () => [{ address: '127.0.0.1', family: 4 }] })
@@ -338,7 +314,7 @@ async function runFullWiringScan(): Promise<ScanHarness> {
   }
   return {
     org, storage, runId: setup.runId, ran, engineError, elapsedMs: Date.now() - startedAt, observed,
-    prompts: model.prompts, plannerPrompts: model.plannerPrompts, verify: model.verify, unreachedTwins: model.unreached(), cleanup,
+    prompts: model.prompts, plannerTurns: model.plannerTurns(), verify: model.verify, unreachedTwins: model.unreached(), cleanup,
   }
 }
 
@@ -387,7 +363,7 @@ describe('v9 full production wiring E2E (real seam, scripted model, loopback org
   before(async () => { h = await runFullWiringScan() })
   after(async () => { await h?.cleanup() })
 
-  it('0: seam + engine lifecycle: v9.option7.completed, white-box plan over the mounted workspace, durable transcript, zero unknown hosts', () => {
+  it('0: seam + engine lifecycle: v9.option7.completed, $0-LLM white-box pre-pass over the mounted workspace, durable transcript, zero unknown hosts', () => {
     assert.equal(h.engineError, null, `maybeRunV9Option7Engine threw: ${h.engineError}`)
     assert.equal(h.ran, true, 'maybeRunV9Option7Engine must launch the full engine (null = seam missing callbacks)')
     assert.equal(events(h, 'v9.option7.deferred').length, 0, 'engine must never defer on a fully wired seam')
@@ -397,8 +373,11 @@ describe('v9 full production wiring E2E (real seam, scripted model, loopback org
     assert.equal(completed.length, 1, 'expected exactly one v9.option7.completed event')
     assert.equal(completed[0]!.detail.repoDirResolved, true, 'resolveV9RepoDir must resolve the mounted multi-repo workspace')
     const wb = events(h, 'v9.option7.wb_plan')
-    assert.ok(wb.length === 1 && Number(wb[0]!.detail.filesPacked ?? 0) > 0, `white-box planner must pack workspace files, got ${JSON.stringify(wb.map(e => e.detail.filesPacked))}`)
-    assert.ok(h.plannerPrompts.length > 0, 'white-box planner turn never reached the model')
+    assert.ok(wb.length === 1 && wb[0]!.detail.auditMode === 'hunters_stream',
+      `expected one $0-LLM wb_plan pre-pass, got ${JSON.stringify(wb.map(e => e.detail))}`)
+    assert.ok(Number(wb[0]!.detail.hypothesesCount ?? 0) > 0,
+      'the white-box pre-pass must promote deterministic hypotheses from the mounted workspace')
+    assert.equal(h.plannerTurns, 0, 'the white-box pre-pass must never issue a wb_plan model turn')
     assert.ok(h.prompts.length > 0, 'no investigator asset turn reached the model')
     const workers = (h.storage.workerList(h.runId) as unknown as Array<{ title?: string; sessionId?: string; turnsUsed?: number }>).filter(w => w.title === 'Option 7 v9 Engine')
     assert.equal(workers.length, 1, 'expected the single Option 7 v9 worker')

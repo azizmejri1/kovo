@@ -3,7 +3,7 @@
  *
  * Consolidates former per-ticket m2/p0 files (multi-tenant persona classification and low-priv tie-breaking,
  * revoked/stale persona ranking and race, phase-0 persona-privilege unification, grey-box trace-proof
- * compiler and assignment-brief persona ordering).
+ * compiler).
  * Each former file lives in its own `describe` block with its original cases and assertions unchanged.
  */
 
@@ -18,15 +18,8 @@ import {
   probeSiblingVerbCandidates,
 } from '../src/server/discovery/providers/phase0-sibling-verbs.ts'
 import {
-  buildAssignmentBriefPacket,
-  buildMultiHopProofContract,
-  classifyPersonaPrivilege as classifyFromBrief,
-  classifyPersonaPrivilege,
-  isMultiHopBriefInput,
-} from '../src/server/orchestration/assignments/assignment-brief.ts'
-import {
   classifyPersonaMetadata,
-  classifyPersonaPrivilege as classifyPersonaPrivilegeCanonical,
+  classifyPersonaPrivilege,
 } from '../src/server/persona-privilege.ts'
 import { compileTraceToKovoVerifyScript } from '../src/server/trace-proof-compiler.ts'
 import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
@@ -35,8 +28,6 @@ import { makeLabGrant, makeStore, setupApprovedRun, startHttpFixture, withEnv } 
 
 // Consolidated from tests/m2-r6-persona-cont.test.ts.
 describe('multi-tenant persona classification and low-priv tie-breaking', () => {
-  const API_ORIGIN = 'https://api.m2r6-lab.example'
-
   describe('M2 R6 Fix 1: multi-tenant persona classification', () => {
     test('classifyPersonaPrivilege classifies multi-tenant personas as multi_tenant (elevated: false, multiTenant: true) while keeping single-tenant elevated strictly elevated', () => {
       const membershipsMixed = classifyPersonaPrivilege('alice_cross', 'memberships=admin:org_a,viewer:org_b')
@@ -88,44 +79,6 @@ describe('multi-tenant persona classification and low-priv tie-breaking', () => 
       assert.equal(low.tier, 'standard')
       assert.equal(low.elevated, false)
       assert.equal(low.multiTenant, false)
-    })
-
-    test('assignment-brief preserves long memberships=... role classification before truncating display string', () => {
-      const packet = buildAssignmentBriefPacket({
-        missionKind: 'multihop_chain',
-        origin: API_ORIGIN,
-        routes: [{ method: 'GET', path: '/api/v1/cache/items', riskScore: 80 }],
-        personas: [
-          { handle: 'owner_a', role: 'owner' },
-          { handle: 'shared_actor', role: 'memberships=admin:org_alpha_long,viewer:org_beta_long' },
-          { handle: 'member_a', role: 'member' },
-        ],
-      })
-      const parsed = JSON.parse(packet.text) as {
-        personas: Array<{ handle: string; roleTier: string; multiTenant?: boolean; elevated?: boolean }>
-      }
-      assert.deepEqual(parsed.personas.map(p => p.handle), ['member_a', 'shared_actor', 'owner_a'])
-      assert.equal(parsed.personas[1]!.roleTier, 'multi_tenant')
-      assert.equal(parsed.personas[1]!.multiTenant, true)
-      assert.equal(parsed.personas[1]!.elevated, undefined)
-      assert.equal(parsed.personas[2]!.elevated, true)
-    })
-  })
-
-  describe('M2 R6 Fix 2: configured-order primary low-priv tie-breaking and single-actor continuity', () => {
-    test('assignment-brief preserves configIndex ASC within same tier over alphabetical or harvestedIds/observation frequency', () => {
-      // 1. assignment-brief: member_z configured at index 0 with 0 harvestedIds beats member_a at index 1 with 3 harvestedIds
-      const brief = JSON.parse(buildAssignmentBriefPacket({
-        missionKind: 'multihop_chain',
-        origin: API_ORIGIN,
-        routes: [{ method: 'GET', path: '/api/v1/items', riskScore: 80 }],
-        personas: [
-          { handle: 'owner_a', role: 'owner', harvestedIds: ['o1', 'o2', 'o3', 'o4'] },
-          { handle: 'member_z', role: 'member', harvestedIds: [] },
-          { handle: 'member_a', role: 'member', harvestedIds: ['i1', 'i2', 'i3'] },
-        ],
-      }).text) as { personas: Array<{ handle: string }> }
-      assert.deepEqual(brief.personas.map(p => p.handle), ['member_z', 'member_a', 'owner_a'])
     })
   })
 })
@@ -280,14 +233,8 @@ describe('revoked/stale persona ranking and active low-priv primacy', () => {
 
 // Consolidated from tests/p0-persona-unify.test.ts.
 describe('persona-privilege unification and overfitting cleanup', () => {
-  const classifyPersonaPrivilege = classifyPersonaPrivilegeCanonical
-
-  const API_ORIGIN = 'https://api.saas.example'
-
   describe('Phase 0 persona-privilege unification & overfitting cleanup', () => {
     test('classifyPersonaMetadata prefers explicit structured config fields over handle substrings and never parses _a/_b or dual regexes', () => {
-      assert.equal(classifyFromBrief, classifyPersonaPrivilege)
-
       // Real-world SaaS handles that old regexes misclassified
       const botFreeWithRole = classifyPersonaMetadata({ handle: 'support_bot_free', role: 'member', tenant: 'acme' })
       assert.equal(botFreeWithRole.privilege, 'low')
@@ -349,47 +296,6 @@ describe('persona-privilege unification and overfitting cleanup', () => {
       assert.equal(multiAllAdmin.elevated, true)
       assert.equal(multiAllAdmin.multiTenant, false)
       assert.deepEqual(multiAllAdmin.tenants, ['tenant_alpha', 'tenant_beta'])
-    })
-
-    test('assignment-brief avoids 2-origin DSL flooding, fast_lab, hardenedTwinRule, and signal-regex helperPatterns', () => {
-      // 2-subdomain SaaS running class_scan must NOT auto-trigger multiHopProofContract DSL flooding
-      assert.equal(
-        isMultiHopBriefInput({
-          missionKind: 'class_scan',
-          publicOrigins: ['https://app.saas.example', 'https://api.saas.example'],
-        }),
-        false,
-      )
-      const twoSubdomainBrief = JSON.parse(
-        buildAssignmentBriefPacket({
-          missionKind: 'class_scan',
-          origin: 'https://app.saas.example',
-          publicOrigins: ['https://app.saas.example', 'https://api.saas.example'],
-          routes: [
-            { origin: 'https://app.saas.example', method: 'GET', path: '/dashboard' },
-            { origin: 'https://api.saas.example', method: 'GET', path: '/v1/items' },
-          ],
-        }).text,
-      ) as { multiHopProofContract?: unknown }
-      assert.equal(twoSubdomainBrief.multiHopProofContract, undefined)
-
-      // Explicit multihop_chain contract stays clean without fast_lab, hardenedTwinRule, or helperPatterns
-      const fullContract = buildMultiHopProofContract(false, {
-        missionKind: 'multihop_chain',
-        origin: API_ORIGIN,
-        routes: [{ method: 'POST', path: '/api/webhooks/hmac/jobs/export' }],
-      })
-      const compactContract = buildMultiHopProofContract(true, {
-        missionKind: 'multihop_chain',
-        origin: API_ORIGIN,
-        routes: [{ method: 'POST', path: '/api/webhooks/hmac/jobs/export' }],
-      })
-      assert.equal('hardenedTwinRule' in fullContract, false)
-      assert.equal('helperPatterns' in fullContract, false)
-      assert.equal('hardenedTwinRule' in compactContract, false)
-      assert.equal('helperPatterns' in compactContract, false)
-      assert.equal(JSON.stringify(fullContract).includes('fast_lab'), false)
-      assert.equal(JSON.stringify(compactContract).includes('fast_lab'), false)
     })
 
     test('trace-proof-compiler uses ctx.await_async instead of 400ms setTimeout and avoids benchmark chain aliases / DUAL_PERSONA_RE', () => {
@@ -495,7 +401,7 @@ describe('persona-privilege unification and overfitting cleanup', () => {
 })
 
 // Consolidated from tests/m2-r5-gb-compiler-tools.test.ts.
-describe('grey-box trace-proof compiler and assignment-brief persona ordering', () => {
+describe('grey-box trace-proof compiler', () => {
   const API_ORIGIN = 'https://api.m2r5-lab.example'
   const EDGE_ORIGIN = 'https://files.m2r5-lab.example'
 
@@ -650,40 +556,4 @@ describe('grey-box trace-proof compiler and assignment-brief persona ordering', 
     })
   })
 
-  describe('M2 R5: assignment-brief persona ordering', () => {
-    test('assignment-brief sorts low-priv personas in configured order before multi-tenant and elevated owner/admin/bot/service personas even when elevated personas have more harvestedIds', () => {
-      const packet = buildAssignmentBriefPacket({
-        missionKind: 'multihop_chain',
-        origin: API_ORIGIN,
-        routes: [{ method: 'GET', path: '/api/v1/records', riskScore: 80 }],
-        personas: [
-          { handle: 'owner_a', role: 'owner', harvestedIds: ['id1', 'id2', 'id3', 'id4', 'id5'] },
-          { handle: 'admin_a', role: 'admin', harvestedIds: ['id1', 'id2', 'id3', 'id4'] },
-          { handle: 'dual_member', role: 'member [org_a], member [org_b]', harvestedIds: ['id1', 'id2', 'id3'] },
-          { handle: 'sync_bot', role: 'service', harvestedIds: ['id1', 'id2'] },
-          { handle: 'member_b', role: 'member', harvestedIds: [] },
-          { handle: 'viewer_c', role: 'viewer', harvestedIds: ['id9'] },
-        ],
-      })
-      const parsed = JSON.parse(packet.text) as {
-        personas: Array<{ handle: string; roleTier: string; elevated?: boolean; multiTenant?: boolean; harvestedIds?: string[] }>
-      }
-      const handles = parsed.personas.map(p => p.handle)
-      // Universal ladder (fix-persona-spine): ordinary `member` is `standard` (rank 1), strictly above lowest-tier viewer/guest/outsider (rank 0).
-      assert.deepEqual(handles.slice(0, 2), ['viewer_c', 'member_b'], 'low-priv personas must come first (rank, then configured order) before multi-tenant and elevated personas')
-      assert.equal(parsed.personas[0]!.roleTier, 'low')
-      assert.equal(parsed.personas[1]!.roleTier, 'standard')
-      assert.equal(parsed.personas[0]!.elevated, undefined)
-      assert.equal(parsed.personas[2]!.handle, 'dual_member')
-      assert.equal(parsed.personas[2]!.roleTier, 'multi_tenant')
-      assert.equal(parsed.personas[2]!.multiTenant, true)
-      assert.equal(parsed.personas[2]!.elevated, undefined)
-      for (const elev of parsed.personas.slice(3)) {
-        assert.equal(elev.roleTier, 'elevated', `${elev.handle} must be tagged roleTier=elevated`)
-        assert.equal(elev.elevated, true, `${elev.handle} must be tagged elevated=true`)
-      }
-      assert.equal(classifyPersonaPrivilege('moderator_x', 'moderator').elevated, true)
-      assert.equal(classifyPersonaPrivilege('root_ops', 'superuser').elevated, true)
-    })
-  })
 })

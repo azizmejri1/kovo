@@ -29,10 +29,7 @@ import {
   listEndpointsPaged,
   type PagedReadMetric,
 } from '../src/server/discovery/providers/phase0-recon.ts'
-import {
-  Execution,
-  planMultiTrialExpansion,
-} from '../src/server/execution.ts'
+import { Execution } from '../src/server/execution.ts'
 import { assessAuthorizationImpact, type ImpactStep } from '../src/server/oracle-invariants.ts'
 import {
   buildAgentScriptReceipt,
@@ -1559,23 +1556,5 @@ describe('v7-crawl-paging', () => {
       assert.ok(metric.considered <= full.length,
         'the read snapshot never exceeds the surface visible at the end of the crawl')
     })
-  })
-})
-
-describe('v7-exec-throughput', () => {
-  test('planMultiTrialExpansion subtracts existing queued trial-group steps from surplus slots', () => {
-    const steps = [
-      // Existing queued 2-trial group already occupies 2 of 3 slots.
-      { id: 'g1-0', status: 'ready' as const, priority: 96, trialGroupId: 'grp-1', dependsOnFactIds: [], dependsOnStepIds: [] },
-      { id: 'g1-1', status: 'ready' as const, priority: 96, trialGroupId: 'grp-1', dependsOnFactIds: [], dependsOnStepIds: [] },
-      // One fresh hypothesis takes the 3rd slot -> 0 surplus left!
-      { id: 'fresh-1', status: 'ready' as const, priority: 96, trialGroupId: null, dependsOnFactIds: [], dependsOnStepIds: [] },
-    ]
-    assert.deepEqual(planMultiTrialExpansion({ steps, concurrency: 3 }), [])
-    // With concurrency 5 (2 surplus slots), fresh-1 expands by at most one upfront duplicate (E1 pacing).
-    const expanded = planMultiTrialExpansion({ steps, concurrency: 5 })
-    assert.equal(expanded.length, 1)
-    assert.equal(expanded[0]?.step.id, 'fresh-1')
-    assert.equal(expanded[0]?.fanout, 2)
   })
 })

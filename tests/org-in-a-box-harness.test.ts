@@ -276,7 +276,7 @@ test('seeded AcmeCloud GitHub org: 16 repos, 450-file monolith, vulnerable handl
   }
 })
 
-test('seeded monorepo: WB-1 splits 2 app units + sibling-guard anomaly, WB-2 reads the root lockfile, WB-4 shards the org', async () => {
+test('seeded monorepo: WB-1 splits 2 app units + sibling-guard anomaly, WB-2 reads the root lockfile, WB-4 indexes the org', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orgsim-seed-'))
   try {
     seed.seedAcmeRepos(dir)
@@ -298,51 +298,33 @@ test('seeded monorepo: WB-1 splits 2 app units + sibling-guard anomaly, WB-2 rea
     assert.deepEqual(sca.scan.lockfiles, [MONOREPO.lockfile], 'app SCA falls back to the monorepo root lockfile')
     assert.ok(sca.scan.dependencies.some(d => d.name === 'express' && d.version === '4.21.2' && d.direct))
 
-    // Whole-org WB-4 pipeline with the twin's own planner replies: a multi-repo org containing a workspace monorepo
-    // gets per-app sharded auditing (the twin's gateway is shape-agnostic). Every shard cites the seeded handlers
-    // workspace-relative (`acme-org/portal-web/...`) — those citations must NOT be re-prefixed with the citing
-    // shard's root, and identical (origin, route, vulnClass, file) dossiers from different shards collapse to one.
-    const prompts: string[] = []
-    const driver = async (req: { messages: ReadonlyArray<{ role: string; content: string }> }) => {
-      prompts.push(req.messages.find(m => m.role === 'user')?.content ?? '')
-      return [{ tool: 'submit_whitebox_hypotheses', hypotheses: org.plannerHypotheses() } as never]
-    }
+    // Whole-org WB-4 pipeline ($0-LLM): a multi-repo org containing a workspace monorepo is indexed per app unit.
+    // Every deterministic dossier cites a workspace-relative file (`acme-org/portal-web/...`) — those citations must
+    // NOT be re-prefixed with an app unit's root.
     let stats: WhiteBoxStaticMatrixStats | undefined
     const res = await runWhiteBoxPipeline({
       repoDir: dir, allowedOrigins: org.firstPartyOrigins(), allowedPersonas: ['user-a', 'user-b'], trivy: 'off',
-      turnDriver: driver, onMatrixStats: m => { stats = m },
+      onMatrixStats: m => { stats = m },
     })
-    assert.equal(stats?.mode, 'sharded_app')
-    assert.ok((res.planStats.appShardsTotal ?? 0) >= 3, `app shards: ${res.planStats.appShardsTotal}`)
-    assert.ok(prompts.some(p => p.includes('## Sibling Guard Anomalies') && p.includes(path!)), 'monorepo admin shard sees the anomaly')
+    assert.equal(stats?.mode, 'hunters_stream')
     for (const h of res.hypotheses) {
       if (!h.file) continue
       assert.ok(existsSync(join(dir, h.file)), `dossier file resolves inside the workspace (no double prefix): ${h.file}`)
       assert.ok(!/^acme-org\/[^/]+\/.*acme-org\//.test(h.file), `no nested org prefix: ${h.file}`)
     }
-    for (const h of Object.values(seed.SEEDED_VULN_HANDLERS)) {
-      const ref = seed.seededHandlerRef(h)
-      assert.equal(res.hypotheses.filter(x => x.file === ref && x.pathTemplate === h.route.split(' ')[1]).length, 1, `one deduplicated dossier for ${h.route}`)
-    }
     assert.equal(stats?.appsTotal, 17, '14 single-app repos + 2 monorepo apps + 1 library')
     assert.equal(stats?.libraryApps, 1)
     assert.ok((stats?.siblingAnomalies ?? 0) >= 1, 'monorepo admin anomaly (the unguarded upload export has no guarded siblings)')
-    const packedRepos = new Set((res.planStats.chunkResults ?? []).flatMap(c => c.files).map(f => f.split('/').slice(0, 2).join('/')))
-    assert.ok(packedRepos.size >= 3, `packed repos: ${packedRepos.size}`)
-    assert.ok(packedRepos.has(`acme-org/${MONOREPO.repo}`), 'monorepo source is packed')
-    for (const h of Object.values(seed.SEEDED_VULN_HANDLERS)) {
-      assert.ok(res.hypotheses.some(x => x.file === seed.seededHandlerRef(h)), `dossier for ${h.route}`)
-    }
 
-    // The monorepo on its own (single root): sharded per-app audit with the anomaly in the admin shard's static context.
-    prompts.length = 0
+    // The monorepo on its own (single root): both app units indexed with the anomaly in the static matrix.
     const solo = await runWhiteBoxPipeline({
-      repoDir: hubRoot, allowedOrigins: org.firstPartyOrigins(), allowedPersonas: ['user-a'], trivy: 'off', turnDriver: driver,
+      repoDir: hubRoot, allowedOrigins: org.firstPartyOrigins(), allowedPersonas: ['user-a'], trivy: 'off',
       onMatrixStats: m => { stats = m },
     })
-    assert.equal(stats?.mode, 'sharded_app')
-    assert.equal(solo.planStats.appShardsTotal, 2)
-    assert.ok(prompts.some(p => p.includes('## Sibling Guard Anomalies') && p.includes(path!)), 'admin shard sees the anomaly')
+    assert.equal(stats?.mode, 'hunters_stream')
+    assert.equal(stats?.appsTotal, 2)
+    assert.ok((stats?.siblingAnomalies ?? 0) >= 1, 'admin anomaly detected in the monorepo static matrix')
+    for (const h of solo.hypotheses) if (h.file) assert.ok(existsSync(join(hubRoot, h.file)), `solo dossier file resolves: ${h.file}`)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -356,12 +338,10 @@ test('hunters_stream white-box coverage: $0 pre-pass indexes >= 3 repos; real hu
     const llm = org.createMockLlmGateway().state
     // The default v11 pre-pass: zero LLM calls, yet the WB-1 static matrix indexes routes in every route-bearing repo.
     let matrix: WhiteBoxStaticMatrixStats | undefined
-    let prePassCalls = 0
     const pre = await runWhiteBoxPipeline({
-      repoDir: dir, llmAudit: 'hunters', allowedOrigins: org.firstPartyOrigins(), allowedPersonas: ['user-a', 'user-b'], trivy: 'off',
-      turnDriver: async () => { prePassCalls += 1; return [] }, onMatrixStats: m => { matrix = m },
+      repoDir: dir, allowedOrigins: org.firstPartyOrigins(), allowedPersonas: ['user-a', 'user-b'], trivy: 'off',
+      onMatrixStats: m => { matrix = m },
     })
-    assert.equal(prePassCalls, 0, 'hunters-mode pre-pass makes zero LLM calls')
     assert.equal(matrix?.mode, 'hunters_stream')
     assert.equal(matrix?.reposDetected, seed.ALL_REPOS.length)
     assert.equal(matrix?.reposIndexed, seed.ALL_REPOS.length - 2, 'every repo except the 2 code-only repos has indexed static routes')

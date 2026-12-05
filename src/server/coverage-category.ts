@@ -205,8 +205,7 @@ export interface RecordCoverageStatusRule {
 /**
  * R3-15: Single authoritative `record_coverage` contract shared across:
  *   - `agent-session.ts` (tool JSON schema descriptions + pre-handler validation),
- *   - `store-findings.ts` (`upsertCoverageEntry` fail-closed validation), and
- *   - `assignment-brief.ts` (worker brief & settlement guidance).
+ *   - `store-findings.ts` (`upsertCoverageEntry` fail-closed validation).
  */
 export const RECORD_COVERAGE_CONTRACT: Readonly<Record<CoverageClosureStatus, RecordCoverageStatusRule>> = {
   reported: {
@@ -338,12 +337,6 @@ export function validateRecordCoverageContractInput(
     }
   }
   return { ok: true, rule, candidateExchangeIds }
-}
-
-/** Compact single-line `record_coverage` contract summary for worker assignment briefs (<= 200 bytes). */
-export function buildRecordCoverageBriefGuidance(): string {
-  const req = (status: CoverageClosureStatus) => RECORD_COVERAGE_CONTRACT[status].requiredFields.join('+')
-  return `record_coverage: reported(${req('reported')}); ruled_out(${req('ruled_out')}); no_issue_found(${req('no_issue_found')}); needs_follow_up(${req('needs_follow_up')}+route if no live exchange); not_applicable(summary).`
 }
 
 /**

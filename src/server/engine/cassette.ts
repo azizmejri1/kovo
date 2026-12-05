@@ -1,6 +1,6 @@
 /**
  * V9 Bounded LLM Cassette Record & Replay — zero-network, $0.00 deterministic turn
- * recording and playback for Option 7 (`live-turn-driver.ts` + `whitebox-planner.ts`).
+ * recording and playback for Option 7 (`live-turn-driver.ts`; legacy `wb_plan` entries still replay).
  * Loopback origins normalize to `<origin:k>`, ephemeral exchange IDs normalize to
  * `<exchange:last|k>`, and all recorded strings pass `redact()` + fail-closed secret scan.
  */

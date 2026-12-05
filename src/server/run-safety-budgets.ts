@@ -16,7 +16,6 @@ import {
   DEFAULT_MAX_TUNNEL_LIFETIME_MS,
   parseBoundedBudgetEnv,
   resolveBoundedBudgetCap,
-  selectWithPerKeyFloor,
 } from './core/budgets/run-safety-budgets-bounds.ts'
 import { resolveBranchEconomyBudgetsWith, resolveBranchMaxTurnsWith } from './core/budgets/run-safety-budgets-branch-economy.ts'
 import type { BranchEconomyBudgetInput, BranchEconomyBudgetTables } from './core/budgets/run-safety-budgets-branch-economy.ts'
@@ -32,19 +31,14 @@ import type {
 } from './core/budgets/run-safety-budgets-run-scale.ts'
 import {
   resolveDataAccessObligationScanBudgetsWith,
-  resolveObligationScaledHypothesisCapWith,
   resolvePolicyModelScanBudgetWith,
-  resolveWhiteBoxHypothesisCapWith,
 } from './core/budgets/run-safety-budgets-whitebox.ts'
 import type {
   DataAccessObligationScanBudgets,
   DataAccessObligationScanInput,
-  ObligationScaledHypothesisCap,
-  ObligationScaledHypothesisCapInput,
   PolicyModelScanBudget,
   PolicyModelScanInput,
   WhiteBoxBudgetTables,
-  WhiteBoxHypothesisCapInput,
 } from './core/budgets/run-safety-budgets-whitebox.ts'
 import {
   resolvePrepassRequestCeilingWith,
@@ -72,7 +66,7 @@ import type {
   WorldBuilderWallClockCapInput,
 } from './core/budgets/run-safety-budgets-workload.ts'
 
-export { DEFAULT_MAX_TUNNEL_LIFETIME_MS, parseBoundedBudgetEnv, resolveBoundedBudgetCap, selectWithPerKeyFloor }
+export { DEFAULT_MAX_TUNNEL_LIFETIME_MS, parseBoundedBudgetEnv, resolveBoundedBudgetCap }
 export { runBoundedParallel, runKeyedExclusive, settledValuesOrThrow }
 export type { AsyncPollBudgetLedgerOptions, AsyncPollBudgetUsage } from './core/budgets/run-safety-budgets-async-poll.ts'
 export type { BranchEconomyBudgetInput } from './core/budgets/run-safety-budgets-branch-economy.ts'
@@ -86,7 +80,6 @@ export type {
 } from './core/budgets/run-safety-budgets-run-scale.ts'
 export type {
   DataAccessObligationScanBudgets,
-  ObligationScaledHypothesisCap,
   PolicyModelScanBudget,
   PolicyModelScanOverrides,
 } from './core/budgets/run-safety-budgets-whitebox.ts'
@@ -225,50 +218,6 @@ export const RUN_WALL_CLOCK_BUDGET_HARD_CEILINGS = {
 export const RUN_WALL_CLOCK_BUDGET_ENV_KEYS = {
   maxDurationMs: 'KOVO_MAX_DURATION_MS',
 } as const
-
-// ---------------------------------------------------------------------------
-// C2-B: Multi-repo white-box hypothesis cap (scales with mounted repos, bounded by run budget)
-// ---------------------------------------------------------------------------
-
-export const WHITEBOX_HYPOTHESIS_CAP_DEFAULTS = {
-  /** Single-repo / unknown-repo runs keep the historical 10-hypothesis cap. */
-  base: 10,
-  perRepo: 2,
-  /** USD -> hypotheses bound so a tiny-budget run never fans out 30 Wave-1 leads. */
-  perUsd: 2,
-  /** Multi-app fairness: one app holds at most this share of the total cap while other apps still have leads waiting. */
-  maxAppShare: 0.3,
-} as const
-
-export const WHITEBOX_HYPOTHESIS_CAP_HARD_CEILINGS = {
-  maxHypotheses: 30,
-} as const
-
-export const WHITEBOX_HYPOTHESIS_CAP_ENV_KEYS = {
-  maxHypotheses: 'KOVO_WB_MAX_HYPOTHESES',
-} as const
-
-/**
- * v10/v11 obligation-scaled white-box hypothesis cap: unsatisfied data-access obligations are code-audit work the
- * repo-scaled 10..30 cap would otherwise starve, so the cap grows with them (`base + obligations`) up to the OOM
- * ceiling (150; `KOVO_WB_MAX_OBLIGATION_HYPOTHESES` may lower it). v11 retired the `budgetUsd * 16` bound (`$3.50` ->
- * 56) and the 80 default: run spend is governed at runtime by the operator budget, never by pre-truncating leads. An
- * explicit caller cap or `KOVO_WB_MAX_HYPOTHESES` always wins (operator intent). `truncated` is structured truncation
- * telemetry: obligations existed beyond the resolved cap.
- */
-export const WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_DEFAULTS = { perObligation: 1, ceiling: 150 } as const
-/**
- * v10 balanced white-box evidence quotas (`deduplicateAndSelectDossiers`): when the candidate pool overflows a cap of at
- * least `minCap`, reserve up to `siblingRbacShare * cap` slots for `sibling_diff` / role-premise RBAC policy leads and up
- * to `llmAuditShare * cap` for LLM shard dossiers, so high-volume `data_access_obligation` dossiers can never evict whole
- * evidence classes. Reservations are bounded by the bucket's size: unused capacity always flows back to the other
- * buckets, so single-bucket pools (and pools that fit the cap) lose zero slots.
- */
-export const WHITEBOX_EVIDENCE_QUOTA_DEFAULTS = { minCap: 6, siblingRbacShare: 0.25, llmAuditShare: 0.25 } as const
-// v11: `llmAuditShare` is a FLOOR for untraced model speculation only; code-traced model dossiers (`isCodeTracedDossier`)
-// are reserved alongside host evidence and never compete for this share.
-export const WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_HARD_CEILINGS = { maxHypotheses: 150 } as const
-export const WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_ENV_KEYS = { ceiling: 'KOVO_WB_MAX_OBLIGATION_HYPOTHESES' } as const
 
 // ---------------------------------------------------------------------------
 // v10: Polyglot data-access obligation scan ceilings (repo-root walk; OOM / wall-clock bounded)
@@ -631,9 +580,6 @@ const RUN_SCALE_TABLES: RunScaleBudgetTables = Object.freeze({
 })
 
 const WHITEBOX_TABLES: WhiteBoxBudgetTables = Object.freeze({
-  WHITEBOX_HYPOTHESIS_CAP_DEFAULTS, WHITEBOX_HYPOTHESIS_CAP_HARD_CEILINGS, WHITEBOX_HYPOTHESIS_CAP_ENV_KEYS,
-  WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_DEFAULTS, WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_HARD_CEILINGS,
-  WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_ENV_KEYS,
   DATA_ACCESS_OBLIGATION_SCAN_DEFAULTS, DATA_ACCESS_OBLIGATION_SCAN_HARD_CEILINGS, DATA_ACCESS_OBLIGATION_SCAN_ENV_KEYS,
   POLICY_MODEL_SCAN_DEFAULTS, POLICY_MODEL_SCAN_HARD_CEILINGS, POLICY_MODEL_SCAN_ENV_KEYS,
 })
@@ -673,16 +619,6 @@ export function resolveAssignmentLeaseBudget(
 /** Workload-scaled run wall-clock budget (`resolveRunWallClockBudgetWith`). */
 export function resolveRunWallClockBudget(input: RunWallClockBudgetInput = {}): ResolvedRunWallClockBudget {
   return resolveRunWallClockBudgetWith(WORKLOAD_TABLES, input)
-}
-
-/** Repo- and budget-scaled white-box planner hypothesis cap (`resolveWhiteBoxHypothesisCapWith`). */
-export function resolveWhiteBoxHypothesisCap(input: WhiteBoxHypothesisCapInput = {}): number {
-  return resolveWhiteBoxHypothesisCapWith(WHITEBOX_TABLES, input)
-}
-
-/** Obligation-scaled white-box hypothesis cap with truncation telemetry (`resolveObligationScaledHypothesisCapWith`). */
-export function resolveObligationScaledHypothesisCap(input: ObligationScaledHypothesisCapInput): ObligationScaledHypothesisCap {
-  return resolveObligationScaledHypothesisCapWith(WHITEBOX_TABLES, input)
 }
 
 /** Data-access obligation scan ceilings (`resolveDataAccessObligationScanBudgetsWith`). */

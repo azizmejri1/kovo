@@ -5,8 +5,8 @@
  *
  *   1. `graphql-multiplexed`  `runOption7V9Engine` `http_send` -> Operation IR -> ProxyGrid / negative knowledge,
  *                             against a live loopback GraphQL app (`200 + errors[]` typed denials, op isolation).
- *   2. `monorepo-closure`     the white-box follow-up jail (`fulfillFollowUps`) over a materialized workspace repo with
- *                             workspace detection + dependency closure (`../packages/*` reads, escapes denied).
+ *   2. `monorepo-closure`     the hunters' repo-root source jail (`readJailedSourceWindow`) over a materialized workspace
+ *                             repo with workspace detection + dependency closure (`packages/*` reads, escapes denied).
  *   3. `orm-obligations`      `collectDataAccessObligations` with every production ORM adapter + the sibling scoping
  *                             diff, over TS (Prisma / Zod), Python (Django), and Ruby (ActiveRecord) twins, plus the
  *                             static-route validator vocabulary (PK fetchers are never validation).
@@ -21,7 +21,6 @@
  *
  * Defensive QA framing: signals are control-vs-variant triage labels, never verdicts or probe strings.
  */
-import { join } from 'node:path'
 import { collectDataAccessObligations, type OrmObligationAdapter } from '../../src/server/discovery/audit/data-access-obligations.ts'
 import { POLYGLOT_ORM_ADAPTERS } from '../../src/server/discovery/audit/orm-adapters/polyglot-ruby-go-java.ts'
 import { pythonDjangoSqlaAdapter } from '../../src/server/discovery/audit/orm-adapters/python-django-sqla.ts'
@@ -32,7 +31,7 @@ import type { GridPrincipal } from '../../src/server/engine/proxy-grid.ts'
 import { scanAndCorrelateAppSca, type ScaAdvisoryEntry } from '../../src/server/engine/sca-config-correlator.ts'
 import { diffOrmQueryScoping } from '../../src/server/engine/sibling-guard-diff.ts'
 import { isValidatorCall } from '../../src/server/engine/static-route-vocab.ts'
-import { fulfillFollowUps } from '../../src/server/engine/whitebox-auditor-followups.ts'
+import { readJailedSourceWindow } from '../../src/server/engine/source-tools.ts'
 import { detectWorkspaceApps, workspaceDependencyClosure } from '../../src/server/engine/workspace-apps.ts'
 import {
   ACTION_DELETE_WORKSPACE, ACTION_UPDATE_DISPLAY_NAME, CROSS_TENANT_CANARY, PERSONA_TOKENS, startMultiplexedSaasApp, type FixtureMode,
@@ -85,13 +84,13 @@ export const LEDGER_ROWS: readonly LedgerRow[] = [
   // 2. Monorepo `../packages/*` cross-package audit closure
   {
     id: 'monorepo-closure-reads', scenario: 'monorepo-closure', bugClass: 'monorepo-packages-traversal-false-reject', variant: 'vulnerable', fixture: 'monorepo',
-    mustFind: ['mono:read:../packages/trpc/src/root.ts', 'mono:read:packages/trpc/src/root.ts', 'mono:read:src/server.ts', 'mono:workspace-closure:packages/trpc'],
-    mustNotFind: ['mono:denied:../packages/trpc/src/root.ts', 'mono:denied:packages/trpc/src/root.ts', 'mono:denied:src/server.ts'],
+    mustFind: ['mono:read:packages/trpc/src/root.ts', 'mono:read:apps/web/src/server.ts', 'mono:workspace-closure:packages/trpc'],
+    mustNotFind: ['mono:denied:packages/trpc/src/root.ts', 'mono:denied:apps/web/src/server.ts'],
   },
   {
     id: 'monorepo-jail-controls', scenario: 'monorepo-closure', bugClass: 'monorepo-packages-traversal-false-reject', variant: 'clean', fixture: 'monorepo',
-    mustFind: ['mono:denied:../../../outside-ledger-note.txt', 'mono:denied:../admin/src/admin.ts', 'mono:denied:.env'],
-    mustNotFind: ['mono:read:../../../outside-ledger-note.txt', 'mono:read:../admin/src/admin.ts', 'mono:read:.env', 'mono:workspace-closure:apps/admin'],
+    mustFind: ['mono:denied:../outside-ledger-note.txt', 'mono:denied:apps/web/../../../outside-ledger-note.txt'],
+    mustNotFind: ['mono:read:../outside-ledger-note.txt', 'mono:read:apps/web/../../../outside-ledger-note.txt', 'mono:workspace-closure:apps/admin'],
   },
   // 3. Unguarded ORM primary-key lookup (TS + Python + Ruby) + permissive schema + secondary FK
   {
@@ -257,8 +256,8 @@ async function runEngineScenario(prefix: string, mode: FixtureMode, script: read
 
 // ---- static / repo scenarios (2, 3, 4) ------------------------------------------------------------------------
 
-const MONO_READS = ['../packages/trpc/src/root.ts', 'packages/trpc/src/root.ts', 'src/server.ts'] as const
-const MONO_DENIALS = ['../../../outside-ledger-note.txt', '../admin/src/admin.ts', '.env'] as const
+const MONO_READS = ['packages/trpc/src/root.ts', 'apps/web/src/server.ts'] as const
+const MONO_DENIALS = ['../outside-ledger-note.txt', 'apps/web/../../../outside-ledger-note.txt'] as const
 
 async function runMonorepoScenario(): Promise<Set<string>> {
   return withTempRepo(MONOREPO, repoRoot => {
@@ -269,11 +268,9 @@ async function runMonorepoScenario(): Promise<Set<string>> {
     const relRootOf = new Map(detection.apps.map(a => [a.appId, a.relRoot] as const))
     const closureRoots = workspaceDependencyClosure(detection.apps, web).map(id => relRootOf.get(id)).filter((r): r is string => r !== undefined)
     for (const c of closureRoots) signals.add(`mono:workspace-closure:${c}`)
-    const opts = { workspaceUnitRoots: detection.apps.map(a => a.relRoot), closureRoots }
     for (const path of [...MONO_READS, ...MONO_DENIALS]) {
-      // One request per call so each citation's outcome is attributable.
-      const res = fulfillFollowUps(join(repoRoot, 'apps/web'), 'apps/web', { reads: [{ path }], greps: [] }, 'ledger', opts)
-      signals.add(res.deniedPaths.includes(path) || res.filesRead.length === 0 ? `mono:denied:${path}` : `mono:read:${path}`)
+      // One read per path so each citation's outcome is attributable.
+      signals.add(readJailedSourceWindow(repoRoot, path).ok ? `mono:read:${path}` : `mono:denied:${path}`)
     }
     return signals
   }, MONOREPO_OUTSIDE)

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { classifyPersonaPrivilege } from '../assignments/assignment-brief.ts'
+import { classifyPersonaPrivilege } from '../../persona-privilege.ts'
 import type { BrokerExchangeResult } from '../../boundary/transport/broker.ts'
 import {
   computeDynamicStepBudget,

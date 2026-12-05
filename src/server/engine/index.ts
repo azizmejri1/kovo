@@ -28,9 +28,8 @@ import { registerRunWireCatalog, unregisterRunWireCatalog, WireTemplateCatalog }
 import { createV9CorroboratedVerifier, type CorroboratedVerifyRequest, type HostExchangeCustodyMeta, type Option7CorroboratedResult, type Option7CorroboratedVerifier, type V9CorroboratedVerifierHandle } from './corroborated-verify.ts'
 import type { RepoBashExecutor } from './repo-bash.ts'
 import type { ScaCorrelationResult } from './sca-config-correlator.ts'
-import { planWhiteBoxHypothesesDetailed, type WhiteBoxPlanInput, type WhiteBoxPlanStats } from './whitebox-planner.ts'
 import type { DataAccessObligation } from '../discovery/audit/data-access-obligations.ts'
-import { describeWhiteBoxStaticMatrix, runWhiteBoxPipeline, WB_STATIC_MATRIX_EVENT } from './whitebox-pipeline.ts'
+import { describeWhiteBoxStaticMatrix, runWhiteBoxPipeline, WB_STATIC_MATRIX_EVENT, type WhiteBoxPlanStats } from './whitebox-pipeline.ts'
 import type { WorkflowPlan } from './workflow-synthesizer.ts'
 import { loadRuntimeServerActionsFromStorage, type RuntimeServerAction } from './probing-helpers.ts'
 import type {
@@ -74,8 +73,7 @@ export { buildMatrixSweepPlan, executeMatrixSweep, formatMatrixSweepSummary } fr
 export type { ExecuteMatrixSweepDeps, MatrixSweepAnomaly, MatrixSweepHttpRequest, MatrixSweepHttpResponse, MatrixSweepInput, MatrixSweepOracleId, MatrixSweepPersona, MatrixSweepPlan, MatrixSweepRequest, MatrixSweepResult, MatrixSweepSkip, MatrixSweepSlot, MatrixSweepSlotKind, MatrixSweepTelemetry, MatrixSweepTransport } from './matrix-sweep.ts'
 export { confirmMatrixSweepAnomalies, enrichMatrixSweepRoutes, extractRouteHintsFromObligationFile, resolveMatrixSweepActors } from './matrix-sweep-confirm.ts'
 export type { EnrichMatrixSweepRoutesInput, MatrixSweepConfirmDeps, MatrixSweepConfirmResult } from './matrix-sweep-confirm.ts'
-export { planWhiteBoxHypothesesDetailed }
-export type { WhiteBoxPlanInput, WhiteBoxPlanStats }
+export type { WhiteBoxPlanStats }
 export { SpendController } from './spend-controller.ts'
 export type { SpendControllerInput, SpendControllerTelemetry, SpendFrontierSnapshot, SpendPoolAllocation, SpendPoolKind, SpendStopDecision, SpendStopReason } from './spend-controller.ts'
 export { buildUnmappedEndpointSweepLeads, LeadMarket } from './lead-market.ts'
@@ -377,85 +375,43 @@ async function runNativeWhiteBoxPlan(
   seam: V9Option7ExecutionSeam,
   runId: string,
   repoDir: string,
-  authXRay: AuthXRayReport | null,
   allowedOrigins: readonly string[],
   allowedPersonas: readonly string[],
   routes: Option7EngineDeps['routes'],
   runtimeServerActions: readonly RuntimeServerAction[] | undefined,
-  turnDriver: NonNullable<Option7EngineDeps['turnDriver']>,
-  llmAudit: 'inline' | 'hunters',
 ): Promise<{
   readonly hypotheses: readonly CodeAuditHypothesis[]; readonly workflowPlans: readonly WorkflowPlan[]; readonly obligations: readonly DataAccessObligation[]
   readonly deferredScaResults?: Promise<readonly ScaCorrelationResult[]>
 }> {
-  let stats: WhiteBoxPlanStats = { filesPacked: 0, sourceChars: 0, hypothesesCount: 0, elapsedMs: 0 }
   // Discovered live routes let multi-repo `<owner>/<repo>` roots bind to their live origin by path overlap.
   const liveRoutes = routes
     .filter(r => typeof r.origin === 'string' && (r.origin.startsWith('http://') || r.origin.startsWith('https://')))
     .map(r => ({ origin: r.origin, pathTemplate: r.pathTemplate }))
-  const budgetUsd = positiveNum(seam.budgetUsd) ?? (() => { try { return positiveNum(seam.storage.run(runId).budgetUsd) } catch { return undefined } })()
-  // WB-1 static matrix + WB-2 SCA x config + WB-3 (sharded) auditor: the single white-box pre-pass ($0-LLM in hunters mode).
+  // WB-1 static matrix + WB-2 SCA x config + WB-2b obligations + policy model: the single $0-LLM white-box pre-pass.
   const wbResult = await runWhiteBoxPipeline({
     repoDir,
-    llmAudit,
-    authXRay,
     allowedOrigins,
     allowedPersonas,
     ...(liveRoutes.length > 0 ? { liveRoutes } : {}),
     ...(runtimeServerActions && runtimeServerActions.length > 0 ? { runtimeServerActions } : {}),
-    ...(budgetUsd !== undefined ? { budgetUsd } : {}),
-    turnDriver,
-    ...(seam.repoBash ? { repoBash: seam.repoBash } : {}),
     ...(seam.signal !== undefined ? { signal: seam.signal } : {}),
-    onPlanStats: s => { stats = s },
     onMatrixStats: m => {
       try { seam.storage.event(runId, WB_STATIC_MATRIX_EVENT, describeWhiteBoxStaticMatrix(m), { ...m }) } catch { /* telemetry is additive */ }
     },
   })
-  const planned = wbResult.hypotheses
+  const planned = wbResult.hypotheses, stats: WhiteBoxPlanStats = wbResult.planStats
   injectWhiteBoxScaResults(seam, runId, wbResult)
   try {
     seam.storage.event(
       runId,
       'v9.option7.wb_plan',
-      [
-        stats.auditMode === 'hunters_stream'
-          ? `Option 7 white-box pre-pass ($0-LLM; multi-lens hunters stream LLM leads beside live verification) promoted ${stats.hypothesesCount} deterministic hypothesis(es) in ${stats.elapsedMs}ms`
-          : `Option 7 white-box planner packed ${stats.filesPacked} file(s) (${stats.sourceChars} chars) and planned ${stats.hypothesesCount} hypothesis(es) in ${stats.elapsedMs}ms`,
-        stats.hypothesisCap !== undefined ? ` (cap ${stats.hypothesisCap}, ${stats.candidateHypotheses ?? 0} candidate(s))` : '',
-        stats.reposDetected !== undefined ? `; repos: ${stats.reposPacked ?? 0}/${stats.reposDetected} packed, ${stats.reposWithHypotheses ?? 0} with hypotheses` : '',
-        '.',
-      ].join(''),
+      `Option 7 white-box pre-pass ($0-LLM; multi-lens hunters stream LLM leads beside live verification) promoted ${stats.hypothesesCount} deterministic hypothesis(es) in ${stats.elapsedMs}ms.`,
       {
         filesPacked: stats.filesPacked, sourceChars: stats.sourceChars, hypothesesCount: stats.hypothesesCount, elapsedMs: stats.elapsedMs,
-        ...(stats.auditMode !== undefined ? { auditMode: stats.auditMode } : {}),
-        ...(stats.chunksTotal !== undefined ? { chunksTotal: stats.chunksTotal } : {}),
-        ...(stats.chunksSucceeded !== undefined ? { chunksSucceeded: stats.chunksSucceeded } : {}),
-        ...(stats.parseFailures !== undefined ? { parseFailures: stats.parseFailures } : {}),
-        ...(stats.chunkResults !== undefined ? { chunkResults: stats.chunkResults } : {}),
-        ...(stats.hypothesisCap !== undefined ? { hypothesisCap: stats.hypothesisCap, candidateHypotheses: stats.candidateHypotheses } : {}),
-        ...(stats.reposDetected !== undefined
-          ? {
-              reposDetected: stats.reposDetected, reposPacked: stats.reposPacked, repoOriginBindings: stats.repoOriginBindings,
-              reposWithHypotheses: stats.reposWithHypotheses, hypothesesPerRepo: stats.hypothesesPerRepo, liveRoutes: liveRoutes.length,
-            }
-          : {}),
-        ...(stats.walkTruncated !== undefined ? { walkTruncated: stats.walkTruncated } : {}),
-        ...(stats.error !== undefined ? { error: stats.error } : {}),
+        auditMode: stats.auditMode,
       },
     )
   } catch { /* ignore */ }
-  if (stats.filesPacked > 0) {
-    try {
-      const sample = planned.slice(0, 3).map(h => h.summary).join('; ')
-      seam.onFact?.({
-        kind: 'note',
-        origin: allowedOrigins[0] ?? 'http://127.0.0.1',
-        summary: `White-box planner (${stats.filesPacked} file(s), ${stats.sourceChars} chars, ${stats.elapsedMs}ms): ${stats.hypothesesCount} hypothesis(es)${sample ? ` — ${sample}` : ''}.`,
-        data: { subkind: 'v9_wb_plan', filesPacked: stats.filesPacked, sourceChars: stats.sourceChars, hypothesesCount: stats.hypothesesCount, elapsedMs: stats.elapsedMs },
-      })
-    } catch { /* ignore */ }
-  }
   const obligations = (wbResult as { readonly obligations?: readonly DataAccessObligation[] }).obligations ?? []
   return { hypotheses: planned, workflowPlans: wbResult.workflowPlans ?? [], obligations, ...(wbResult.deferredScaResults ? { deferredScaResults: wbResult.deferredScaResults } : {}) }
 }
@@ -684,15 +640,13 @@ async function runV9EngineWithTranscript(
   let plannedWorkflowPlans: readonly WorkflowPlan[] = []
   let plannedObligations: readonly DataAccessObligation[] = []
   let deferredScaResults: Promise<readonly ScaCorrelationResult[]> | undefined
-  // v11 no-waterfall: with the Lead Market on, the 5 multi-lens hunters are the single LLM white-box path and stream leads
-  // beside live verification, so the pre-pass is $0-LLM (seconds) and never awaits a multi-turn planner ahead of the matrix
-  // sweep. Only the test-composed classic flow (`leadMarketEnabled: false`, no streaming hunters) keeps the inline planner.
-  const llmAudit = seam.leadMarketEnabled !== false ? 'hunters' as const : 'inline' as const
+  // v11 no-waterfall: the 5 multi-lens hunters are the single LLM white-box path and stream leads beside live
+  // verification, so the pre-pass is $0-LLM (seconds) and never awaits a multi-turn planner ahead of the matrix sweep.
   if (repoDir && seam.codeAuditHypotheses === undefined && !seam.signal?.aborted) {
     const wbPlan = await runNativeWhiteBoxPlan(
-      seam, runRef.id, repoDir, precomputedAuthXRay,
+      seam, runRef.id, repoDir,
       resolveAllowedOriginsForPlan(seam, routes), resolveAllowedPersonasForPlan(seam, principals), routes,
-      runtimeServerActions, prePass.driver, llmAudit,
+      runtimeServerActions,
     )
     plannedHypotheses = wbPlan.hypotheses
     plannedWorkflowPlans = wbPlan.workflowPlans

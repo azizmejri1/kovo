@@ -733,8 +733,8 @@ if (( NEED_PREBUILD == 1 )) && [[ -f package.json && -x node_modules/.bin/vite ]
 fi
 
 step "dispatch funnel wiring invariant"
-if grep -q 'evaluateDispatchStop(' src/server/execution.ts \
-   && grep -q 'planMultiTrialExpansion(' src/server/execution.ts; then
+# C17-P3: the multi-trial expansion half was deleted as dead scheduling; the stop guard remains the invariant.
+if grep -q 'evaluateDispatchStop(' src/server/execution.ts; then
   echo "PASS: dispatch funnel wiring present in src/server/execution.ts"
 else
   echo "FAILED: dispatch funnel wiring invariant missing from src/server/execution.ts" >&2

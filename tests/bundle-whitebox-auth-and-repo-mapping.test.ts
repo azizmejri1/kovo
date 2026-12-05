@@ -42,7 +42,7 @@ import { maybeRunV9Option7Engine, runOption7V9Engine } from '../src/server/engin
 import type { V9Option7ExecutionSeam } from '../src/server/engine/index.ts'
 import type { Option7TurnRecord } from '../src/server/engine/live-transcript-writer.ts'
 import { OPTION7_PI_TOOLS } from '../src/server/engine/live-turn-driver.ts'
-import type { InvestigatorAction, Option7TurnDriver, Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
+import type { InvestigatorAction } from '../src/server/engine/option7-coordinator.ts'
 import {
   ATTACKER_PROVENANCE_CONTROLLESS_HINT,
   checkControlLessVerifyCap,
@@ -68,10 +68,9 @@ import {
 } from '../src/server/engine/repo-bash.ts'
 import type { RepoBashExecutor, RepoBashRequest, RepoBashResult } from '../src/server/engine/repo-bash.ts'
 import { MAX_SOURCE_CALLS_PER_ASSET } from '../src/server/engine/source-call-budgets.ts'
-import type { AppAuditUnit, CodeGuidedHypothesis } from '../src/server/engine/whitebox-app-auditor.ts'
-import { bindHypothesisOrigins, runWhiteBoxPipeline } from '../src/server/engine/whitebox-pipeline.ts'
+import type { AppAuditUnit, CodeGuidedHypothesis } from '../src/server/engine/whitebox-dossiers.ts'
+import { bindHypothesisOrigins } from '../src/server/engine/whitebox-pipeline.ts'
 import { liftVerdictGateRejectBudgets } from './helpers/verdict-gate-budgets.ts'
-import { PLANNER_TOOL_NAME } from '../src/server/engine/whitebox-plan-json.ts'
 import { LocalJqBackend } from './helpers/local-jq-backend.ts'
 import { makeLabGrant, makeStore, setupApprovedRun, startHttpFixture, withEnv } from './v4-tier-helpers.ts'
 
@@ -1483,7 +1482,6 @@ describe('sandboxed repo_bash over the read-only repos mount', () => {
    *     rejected before any container starts); valid paths are POSIX single-quoted.
    *  3. Timeouts clamp to [1s, 30s] and combined output caps at 16 KiB.
    *  4. Only `LinuxWorkerBackend` gets the tool; `local-jq` / fake backends do not, and unwired runs never list it.
-   *  5. The sharded white-box auditor runs `repo_bash` follow-ups with paired tool-call / tool-result history.
    *  6. The Option 7 investigator runs `repo_bash`, counts it, and charges the per-asset source budget.
    *  7. `maybeRunV9Option7Engine` forwards `repoBash` and ALWAYS awaits `closeRepoBash()`, even when the run throws.
    *
@@ -1652,85 +1650,6 @@ describe('sandboxed repo_bash over the read-only repos mount', () => {
     assert.match(schema.description, /read-only/)
     assert.match(schema.description, /No network/)
   })
-
-  /** npm-workspaces monorepo with one NestJS/GraphQL server package (0 static REST routes => sharded multi-turn audit). */
-  function buildMonorepo(): string {
-    const root = mkdtempSync(join(tmpdir(), 'kovo-v9-repo-bash-'))
-    put(root, 'package.json', JSON.stringify({ name: 'acme', private: true, workspaces: ['packages/*'] }))
-    put(root, 'packages/acme-server/package.json', JSON.stringify({ name: 'acme-server', dependencies: { '@nestjs/core': '10.3.0', '@nestjs/graphql': '12.0.0', graphql: '16.8.1' } }))
-    put(root, 'packages/acme-server/src/main.ts', `import { NestFactory } from '@nestjs/core'\nexport async function bootstrap() { const app = await NestFactory.create({}); await app.listen(3000) }\n`)
-    put(root, 'packages/acme-server/src/workspace/workspace.resolver.ts', [
-      `export class WorkspaceResolver {`,
-      `  // @UseGuards(WorkspaceAuthGuard)`,
-      `  async workspaceMembers(workspaceId: string) { return { workspaceId } }`,
-      `  async exportWorkspace(workspaceId: string) { return { workspaceId } }`,
-      `}`,
-    ].join('\n'))
-    put(root, 'packages/acme-ui/package.json', JSON.stringify({ name: 'acme-ui', dependencies: { react: '18.2.0' } }))
-    put(root, 'packages/acme-ui/src/Button.tsx', `export const Button = () => null\n`)
-    return root
-  }
-
-  const API = 'https://api.example.test'
-  const resolverHypothesis = {
-    tool: PLANNER_TOOL_NAME,
-    hypotheses: [{
-      title: 'exportWorkspace resolver lacks the workspace guard applied to workspaceMembers',
-      assetKey: 'tenant_isolation', priority: 90, routes: ['POST /graphql'], invariant: 'tenant_isolation',
-      steps: ['1. Control: workspaceMembers for another workspace (expect denial)', '2. Variant: exportWorkspace with the same principal'],
-      sourceFiles: ['src/workspace/workspace.resolver.ts:4'], evidenceSource: 'llm_audit', authState: 'user',
-    }],
-  } as unknown as InvestigatorAction
-
-  test('5: the sharded white-box auditor runs repo_bash follow-ups with paired history and grounded hypotheses', async () => {
-    const root = buildMonorepo()
-    try {
-      const bashCalls: RepoBashRequest[] = []
-      const repoBash: RepoBashExecutor = async req => {
-        bashCalls.push(req)
-        return { ok: true, exitCode: 0, stdout: 'src/workspace/workspace.resolver.ts:2:  // @UseGuards(WorkspaceAuthGuard)\n', stderr: '', truncated: false, timedOut: false }
-      }
-      const requests: Option7TurnRequest[] = []
-      const turnDriver: Option7TurnDriver = async req => {
-        requests.push(req)
-        if (requests.length === 1) {
-          return [
-            { tool: 'repo_bash', command: 'rg -n "UseGuards|@Resolver" src', callId: 'call_b1' },
-            { tool: 'repo_bash', command: 'find . -name "*.guard.ts"', cwd: 'packages', callId: 'call_b2' },
-          ] as unknown as InvestigatorAction[]
-        }
-        return [resolverHypothesis]
-      }
-      const res = await runWhiteBoxPipeline({ repoDir: root, allowedOrigins: [API], allowedPersonas: ['member_a'], turnDriver, repoBash, trivy: 'off', env: {} })
-      const audits = requests.filter(r => r.branchId.startsWith('wb_audit_'))
-      assert.ok(audits.length >= 2, 'the shard took a repo_bash follow-up turn')
-      assert.ok(audits[0]!.toolNames.includes('repo_bash'), `turn 1 must expose repo_bash: ${audits[0]!.toolNames.join(',')}`)
-      assert.ok(audits[0]!.messages[0]!.content.includes('"repo_bash"'), 'system prompt documents repo_bash')
-      assert.deepEqual(bashCalls, [
-        { command: 'rg -n "UseGuards|@Resolver" src', cwd: 'packages/acme-server' },
-        { command: 'find . -name "*.guard.ts"', cwd: 'packages' },
-      ], 'omitted cwd defaults to the app unit root; explicit cwd is kept')
-      const followUp = audits[1]!.messages
-      const toolResults = followUp.filter(m => m.role === 'tool')
-      assert.equal(toolResults.length, 2)
-      for (const t of toolResults) {
-        assert.ok(followUp.some(m => m.role === 'assistant' && m.name === t.name && m.content.includes('"repo_bash"')), `tool result ${t.name} is paired with its repo_bash call`)
-        assert.equal((JSON.parse(t.content) as { exit_code: number }).exit_code, 0)
-      }
-      assert.ok(toolResults[0]!.content.includes('WorkspaceAuthGuard'))
-      assert.equal(res.planStats.shardResults?.[0]?.followUpRepoBash, 2)
-      assert.ok(res.hypotheses.some(h => h.file === 'packages/acme-server/src/workspace/workspace.resolver.ts'), 'hypothesis cites the workspace-relative resolver file')
-
-      // Unwired: the same shard never lists repo_bash and ignores stray repo_bash calls.
-      const unwired: Option7TurnRequest[] = []
-      await runWhiteBoxPipeline({ repoDir: root, allowedOrigins: [API], allowedPersonas: ['member_a'], trivy: 'off', env: {},
-        turnDriver: async req => { unwired.push(req); return [resolverHypothesis] } })
-      assert.ok(unwired.length > 0 && unwired.every(r => !r.toolNames.includes('repo_bash')), 'repo_bash is omitted from toolNames when unavailable')
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
-
   const ORIGIN = 'http://127.0.0.1:42091'
   const principals: GridPrincipal[] = [
     { id: 'anon', tenantId: 'public', role: 'unauthenticated', privilegeTier: 'anon', authState: 'active', multiTenant: false },

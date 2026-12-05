@@ -171,7 +171,7 @@ Typed `ChainHop` artifacts (`extractChainHops`) are mirrored into `CapabilityLed
 settlement hand-off (`wallClockSettlementMs`, `settlementDue` in `agent-prompts.ts`) and its canonical
 **`v8.hop_checkpoint.v1`** brief (`CapabilityLedger` → `finalizeHopCheckpointBrief`, ≤2 KB, opaque
 handles only, `nextGoal`, `targetHop`) are being retired: Purge D2 deleted the v8 assignment-brief
-seeding (`assignmentBriefForStep`) and the frontier dispatcher that consumed them, so these primitives
+seeding (`assignmentBriefForStep`) and the frontier dispatcher that consumed them (C17-P3 deleted the brief builder), so these primitives
 are unwired pending Stage-3 deletion.
 
 **Layer-3 verification: dual clean replay.** The worker writes a `kovo_verify.ts` script
@@ -212,7 +212,7 @@ slices only (see `AGENTS.md`).
 | File | LOC | Role | Key symbols |
 |---|---:|---|---|
 | `src/server/execution.ts` | 4363 | Run lifecycle, phase sequencing, budgets, finalize | `Execution`, `execution`, `ExecutionCheckpoint`, `resolvePhaseAFloorWallClockMs` |
-| `src/server/exec-dispatch.ts` | 3596 | Scheduling policy, probe selection, frontier wave control | `FrontierWaveController`, `evaluateDispatchStop`, `planMultiTrialExpansion`, `resolvePhaseRequestBudgets` |
+| `src/server/exec-dispatch.ts` | 3596 | Scheduling policy, probe selection, frontier wave control | `FrontierWaveController`, `evaluateDispatchStop`, `resolvePhaseRequestBudgets` |
 | `src/server/exec-worker-runner.ts` | 50 | Terminal assignment handoff + persona-clone disposal (v5–v8 worker plumbing deleted in KILL-DEAD-ENGINE Tier A) | `ExecWorkerRunner`, `ExecWorkerHost` |
 | `src/server/exec-verify.ts` | 2769 | Bridges agent submissions to the proof kernel | `ExecVerifier`, `runAgentScriptProof`, `syncVerifyArtifactsToLedger`, `extractAgentProofTarget` |
 | `src/server/exec-recon-planner.ts` | 3730 | Phase 0 recon, origin quarantine, post-confirmation variant sweep (v8 invariant seeding / assignment briefs deleted in Purge D2) | — |

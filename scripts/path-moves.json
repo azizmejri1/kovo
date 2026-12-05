@@ -442,14 +442,6 @@
       "astFingerprint": "6e9a601b985785f1ac92d5e48b658e6fd22c46fe5d6f7a9c7dc3079eca8fb325"
     },
     {
-      "from": "src/server/assignment-brief.ts",
-      "to": "src/server/orchestration/assignments/assignment-brief.ts",
-      "wave": "W3",
-      "shimExpiresWave": "W4-D",
-      "kind": "move",
-      "astFingerprint": "79173c39598f7de762f9340b9083dbe88cc4e4178756cdb8df91cd9a10bda3ba"
-    },
-    {
       "from": "src/server/oob-drain.ts",
       "to": "src/server/orchestration/assignments/oob-drain.ts",
       "wave": "W3",

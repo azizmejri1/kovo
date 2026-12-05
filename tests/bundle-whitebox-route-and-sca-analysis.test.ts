@@ -1,8 +1,8 @@
 /**
  * White-box route discovery and SCA correlation suite.
  *
- * Consolidates former per-ticket v9 white-box files (SCA x config correlator, static route matrix, sharded
- * auditor, SPA discovery). Each former file lives in its own `describe` block with its original cases and
+ * Consolidates former per-ticket v9 white-box files (SCA x config correlator, static route matrix, white-box
+ * dossiers, SPA discovery). Each former file lives in its own `describe` block with its original cases and
  * assertions unchanged.
  */
 
@@ -15,10 +15,8 @@ import type { ScopedBrowser } from '../src/server/boundary/browser/scoped-browse
 import type { BrokerExchangeResult } from '../src/server/boundary/transport/broker.ts'
 import { crawlStateGraph, resolveSpaCrawlMaxPages } from '../src/server/discovery/providers/phase0-recon.ts'
 import type { CrownJewelAsset } from '../src/server/engine/asset-triage.ts'
-import { OPTION7_PI_TOOLS } from '../src/server/engine/live-turn-driver.ts'
 import { buildWorkspaceAuditMatrix, correlateRepoOrigins, detectRepoLayout } from '../src/server/engine/multirepo-layout.ts'
 import type { SiblingGuardAnomaly, StaticRouteEntry, StaticRouteMatrix } from '../src/server/engine/multirepo-layout.ts'
-import type { InvestigatorAction, Option7TurnDriver, Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
 import { renderAssetOwnerSystemPrompt } from '../src/server/engine/prompt-views.ts'
 import { scanAndCorrelateAppSca } from '../src/server/engine/sca-config-correlator.ts'
 import type {
@@ -29,38 +27,20 @@ import type {
 } from '../src/server/engine/sca-config-correlator.ts'
 import { serializeTrivyRunner } from '../src/server/engine/sca-lockfile-scanner.ts'
 import { diffSiblingGuards } from '../src/server/engine/sibling-guard-diff.ts'
-import {
-  MAX_SOURCE_CALLS_PER_ASSET,
-} from '../src/server/engine/source-call-budgets.ts'
 import { executeReadSource, extractAuthXRayCodeSlices } from '../src/server/engine/source-tools.ts'
 import { buildStaticRouteMatrix } from '../src/server/engine/static-route-matrix.ts'
 import {
   discoverAppAuditUnits,
-  hasWorkspaceMonorepoApps,
   promoteDeterministicHypotheses,
-  READ_APP_FILES_TOOL_NAME,
-  resolveShardedAuditBudgets,
-  runShardedAppAudit,
-} from '../src/server/engine/whitebox-app-auditor.ts'
+} from '../src/server/engine/whitebox-dossiers.ts'
 import type {
   AppAuditUnit,
   CodeGuidedHypothesis,
   GuardAnomalySummary,
   ScaLeadSummary,
-  StaticRouteSummary,
-} from '../src/server/engine/whitebox-app-auditor.ts'
-import {
-  AUDITOR_FOLLOWUP_TOOL_NAMES,
-  extractFollowUpRequests,
-  fulfillFollowUps,
-} from '../src/server/engine/whitebox-auditor-followups.ts'
-import { resolveShardedHypothesisCap } from '../src/server/engine/whitebox-hypothesis-selection.ts'
-import { runWhiteBoxPipeline, shouldShard } from '../src/server/engine/whitebox-pipeline.ts'
+} from '../src/server/engine/whitebox-dossiers.ts'
+import { runWhiteBoxPipeline } from '../src/server/engine/whitebox-pipeline.ts'
 import type { WhiteBoxStaticMatrixStats } from '../src/server/engine/whitebox-pipeline.ts'
-import { PLANNER_TOOL_NAME } from '../src/server/engine/whitebox-plan-json.ts'
-import { planWhiteBoxHypothesesDetailed } from '../src/server/engine/whitebox-planner.ts'
-import { resolveShardFilePath } from '../src/server/engine/whitebox-shard-paths.ts'
-import { collectAppUnitSourceFiles, hasServerActionDirective } from '../src/server/engine/whitebox-source-walk.ts'
 import { detectWorkspaceApps } from '../src/server/engine/workspace-apps.ts'
 import { makeLabGrant, makeStore, setupApprovedRun, withEnv } from './v4-tier-helpers.ts'
 
@@ -1210,7 +1190,7 @@ describe('static route matrix over a synthetic monorepo', () => {
 })
 
 // Consolidated from tests/v9-sharded-whitebox-auditor.test.ts.
-describe('sharded white-box auditor', () => {
+describe('white-box deterministic dossiers, prompt-views, and origin binding', () => {
   function put(root: string, rel: string, content: string): void {
     mkdirSync(dirname(join(root, rel)), { recursive: true })
     writeFileSync(join(root, rel), content, 'utf8')
@@ -1294,230 +1274,25 @@ describe('sharded white-box auditor', () => {
     return root
   }
 
-  test('WB-3 monorepo auto-discovery, generous per-app packing (>60 org files), smart priority, and truncation telemetry', async () => {
+  test('WB-3 monorepo auto-discovery binds every workspace app to its name-matched origin', () => {
     const root = buildTurborepoMonorepo()
     try {
-      assert.equal(hasWorkspaceMonorepoApps(root), true)
-      assert.equal(hasServerActionDirective(join(root, 'apps/web/src/actions/inviteMember.ts')), true)
-      assert.equal(hasServerActionDirective(join(root, 'apps/web/src/middleware.ts')), false)
-
       const units = discoverAppAuditUnits({
         repoDir: root,
         allowedOrigins: ['https://web.example.test', 'https://api.example.test', 'https://cms.example.test', 'https://agent.example.test'],
       })
       assert.deepEqual(units.map(u => u.appId), ['agent', 'api', 'cms', 'web'])
       assert.deepEqual(units.find(u => u.appId === 'api')?.origins, ['https://api.example.test'])
-
-      // Smart priority walk inside apps/cms and apps/agent ranks migrations, rules, collections, and skill .md files high
-      const cmsWalk = collectAppUnitSourceFiles(root, 'apps/cms')
-      const topCms = cmsWalk.files.slice(0, 5).map(f => f.relPath)
-      assert.ok(topCms.includes('apps/cms/src/collections/Invoices.ts'), `expected collections in top CMS files: ${topCms.join(', ')}`)
-      assert.ok(topCms.includes('apps/cms/migrations/001_rls.sql'), `expected SQL migration in top CMS files: ${topCms.join(', ')}`)
-      assert.ok(topCms.includes('apps/cms/firestore.rules'), `expected firestore.rules in top CMS files: ${topCms.join(', ')}`)
-
-      const agentWalk = collectAppUnitSourceFiles(root, 'apps/agent')
-      const topAgent = agentWalk.files.slice(0, 5).map(f => f.relPath)
-      assert.ok(topAgent.includes('apps/agent/skills/deploy-agent.md'), `expected skill md in top agent files: ${topAgent.join(', ')}`)
-      assert.ok(topAgent.includes('apps/agent/SKILL.md'), `expected SKILL.md in top agent files: ${topAgent.join(', ')}`)
-
-      // Full sharded audit via planWhiteBoxHypothesesDetailed (auto-enabled by monorepo detection) packs > 60 files across 4 apps!
-      const promptsByApp = new Map<string, string>()
-      let inFlight = 0, maxInFlight = 0
-      const turnDriver: Option7TurnDriver = async req => {
-        inFlight += 1; maxInFlight = Math.max(maxInFlight, inFlight)
-        await new Promise(r => setTimeout(r, 20))
-        inFlight -= 1
-        const user = req.messages.find(m => m.role === 'user')?.content ?? ''
-        const appId = req.branchId.replace('wb_audit_', '')
-        promptsByApp.set(appId, user)
-        return [{
-          tool: 'submit_whitebox_hypotheses',
-          hypotheses: [{
-            title: `${appId} authorization check gap`,
-            assetKey: 'identity_access',
-            priority: 92,
-            routes: [`POST /api/${appId}/action`],
-            steps: [`1. Compare control vs variant on /api/${appId}/action`],
-            invariant: 'privilege_boundary',
-            sourceFiles: [`apps/${appId}/src/index.ts:1`],
-            evidenceSource: 'llm_audit',
-            authState: 'user',
-            verificationHint: {
-              requiredHeaders: ['Authorization'],
-              controlVsVariant: `Compare denied anon control vs active member on /api/${appId}/action`,
-            },
-          }],
-        } as unknown as InvestigatorAction]
-      }
-
-      const res = await planWhiteBoxHypothesesDetailed({
-        repoDir: root,
-        allowedOrigins: ['https://web.example.test', 'https://api.example.test', 'https://cms.example.test', 'https://agent.example.test'],
-        allowedPersonas: ['anon', 'member_a', 'member_b'],
-        turnDriver,
-        maxParallelChunks: 4,
-      })
-
-      assert.equal(res.auditMode, 'sharded_app')
-      assert.equal(res.appShardsTotal, 4)
-      assert.equal(res.appShardsSucceeded, 4)
-      assert.equal(res.followUpTurnsTotal, 0, 'single-turn mock LLM completes in 1 turn per shard')
-      assert.ok(maxInFlight >= 2, `shards must run in parallel (maxInFlight=${maxInFlight})`)
-      assert.ok(res.filesPacked > 60, `per-app sharding must break the flat 60-file org cap (packed ${res.filesPacked} files)`)
-      assert.ok(promptsByApp.get('web')?.includes("'use server'"), 'full server action file must be packed intact')
-      assert.ok(promptsByApp.get('cms')?.includes('CREATE POLICY open_read'), 'SQL migration must be packed intact')
-      assert.ok(promptsByApp.get('agent')?.includes('Deploy Agent Skill'), 'agent skill .md must be packed intact')
-      // v11: guard-level recall dossiers (weakly guarded sensitive handlers, no role premise) ride alongside the shard dossiers.
-      const recall = res.hypotheses.filter(h => h.authCheck?.startsWith('guard strength'))
-      assert.ok(recall.every(h => h.evidenceSource === 'static_matrix' && h.rolePremise === undefined))
-      assert.equal(res.hypotheses.length - recall.length, 4)
-      assert.ok(res.hypotheses.filter(h => !recall.includes(h)).every(h => h.evidenceSource === 'llm_audit' && h.verificationHint?.controlVsVariant))
-
-      // Tight org budget & maxAppShards emit explicit truncation telemetry while fair-sharing remaining apps
-      const tight = await runShardedAppAudit({
-        repoDir: root,
-        allowedOrigins: ['https://web.example.test', 'https://api.example.test', 'https://cms.example.test', 'https://agent.example.test'],
-        allowedPersonas: ['anon', 'member_a'],
-        turnDriver,
-        maxAppShards: 3,
-        env: { KOVO_WB_ORG_MAX_FILES: '12' },
-      })
-      assert.equal(tight.budgetTelemetry.orgBudgetTruncated, true)
-      assert.equal(tight.budgetTelemetry.droppedAppIds.length, 1)
-      assert.ok(tight.budgetTelemetry.appBudgetsTruncated >= 1)
-      assert.ok(tight.filesPacked <= 12)
-      for (const r of tight.shardResults) {
-        assert.ok(r.filesPacked >= 3 && r.filesPacked <= 4, `fair share across 3 apps for 12 files: ${r.appId}=${r.filesPacked}`)
-      }
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
   })
 
-  test('WB-3 iterative read_app_files follow-up turns (up to 2 turns, max 6 files/turn, strictly app-root jailed)', async () => {
-    const root = buildTurborepoMonorepo()
-    const outsideDir = mkdtempSync(join(tmpdir(), 'kovo-v9-wb3-outside-'))
-    try {
-      const outsideSecret = join(outsideDir, 'secret.txt')
-      writeFileSync(outsideSecret, 'OUTSIDE_CANARY_NEVER_READ\n', 'utf8')
-      symlinkSync(outsideSecret, join(root, 'apps/api/src/escape-link.ts'))
-
-      const apiUnit: AppAuditUnit = {
-        appId: 'api',
-        relRoot: 'apps/api',
-        framework: 'express',
-        origins: ['https://api.example.test'],
-        entryFiles: ['apps/api/src/routes/toolsRouter.ts'],
-      }
-
-      const seenToolNamesPerStep: Array<readonly string[]> = []
-      const seenMessagesPerStep: string[] = []
-      let turnCount = 0
-
-      const turnDriver: Option7TurnDriver = async req => {
-        turnCount += 1
-        seenToolNamesPerStep.push(req.toolNames)
-        // Follow-up source now arrives as paired tool-call / tool-result messages (no orphaned tool calls).
-        seenMessagesPerStep.push(req.messages.filter(m => m.role === 'user' || m.role === 'tool').map(m => m.content).join('\n'))
-        if (turnCount === 1) {
-          // Turn 1: request 1 valid imported middleware + 3 hostile escapes + >6 total entries
-          return [{
-            tool: READ_APP_FILES_TOOL_NAME,
-            files: [
-              'src/middleware/requireAuth.ts',
-              '../cms/src/collections/Invoices.ts',
-              outsideSecret,
-              'src/escape-link.ts',
-              'src/routes/item00.ts',
-              'src/routes/item01.ts',
-              'src/routes/item02.ts', // 7th entry: must be dropped by 6-file/turn cap
-            ],
-          } as unknown as InvestigatorAction]
-        }
-        if (turnCount === 2) {
-          // Turn 2: JSON-text follow-up request for the imported sink helper
-          return [{
-            tool: 'complete',
-            summary: JSON.stringify({ read_app_files: ['apps/api/src/lib/fetchHelper.ts'] }),
-          }]
-        }
-        // Turn 3 (final turn): emit rich CodeGuidedHypothesis citing full chain
-        return [{
-          tool: 'submit_whitebox_hypotheses',
-          hypotheses: [{
-            title: 'Dummy Bearer bypasses toolsRouter middleware into fetchRemoteDoc',
-            assetKey: 'compute_deploy',
-            priority: 97,
-            routes: ['POST /api/tools/preview'],
-            steps: ['1. Send control without Authorization (expect 401)', '2. Send variant with benign dummy Bearer token and inspect preview response'],
-            invariant: 'privilege_boundary',
-            sourceFiles: ['src/routes/toolsRouter.ts:4', 'src/middleware/requireAuth.ts:4', 'src/lib/fetchHelper.ts:1'],
-            relatedFiles: ['apps/api/src/middleware/requireAuth.ts', 'apps/api/src/lib/fetchHelper.ts'],
-            evidenceSource: 'llm_audit',
-            authState: 'anon',
-            verificationHint: {
-              requiredHeaders: ['Authorization'],
-              controlVsVariant: 'Compare missing Authorization (401) against unverified dummy Bearer prefix on POST /api/tools/preview',
-              inspectSignal: 'HTTP 200 preview response without valid session',
-            },
-          }],
-        } as unknown as InvestigatorAction]
-      }
-
-      const res = await runShardedAppAudit({
-        repoDir: root,
-        appUnits: [apiUnit],
-        allowedOrigins: ['https://api.example.test'],
-        allowedPersonas: ['anon', 'member_a'],
-        turnDriver,
-        maxFilesPerApp: 1, // Pack only toolsRouter.ts initially so middleware & sink require follow-up reads!
-        maxFollowUpTurns: 2,
-      })
-
-      assert.equal(turnCount, 3, 'shard must execute initial turn + 2 bounded follow-up turns')
-      assert.deepEqual(seenToolNamesPerStep[0], ['submit_whitebox_hypotheses', 'read_app_files', 'read_source', 'grep_source'])
-      assert.deepEqual(seenToolNamesPerStep[1], ['submit_whitebox_hypotheses', 'read_app_files', 'read_source', 'grep_source'])
-      assert.deepEqual(seenToolNamesPerStep[2], ['submit_whitebox_hypotheses'], 'final turn must lock to submit_whitebox_hypotheses')
-
-      const shard = res.shardResults[0]!
-      assert.equal(shard.status, 'ok')
-      assert.equal(shard.followUpTurns, 2)
-      assert.ok(shard.followUpFilesRead.includes('apps/api/src/middleware/requireAuth.ts'))
-      assert.ok(shard.followUpFilesRead.includes('apps/api/src/lib/fetchHelper.ts'))
-      assert.ok(!shard.followUpFilesRead.includes('apps/api/src/routes/item02.ts'), '7th file in one turn must be capped at 6')
-      assert.ok(shard.followUpDeniedPaths.includes('../cms/src/collections/Invoices.ts'), 'sibling app traversal must be denied')
-      assert.ok(shard.followUpDeniedPaths.includes(outsideSecret), 'absolute path outside app root must be denied')
-      assert.ok(shard.followUpDeniedPaths.includes('src/escape-link.ts'), 'escaping symlink must be denied')
-
-      // Verify full follow-up source reached the LLM and zero outside secrets leaked
-      assert.ok(seenMessagesPerStep[1]!.includes("auth.startsWith('Bearer ')"), 'middleware source delivered on follow-up turn 1')
-      assert.ok(seenMessagesPerStep[2]!.includes('fetchRemoteDoc'), 'sink helper source delivered on follow-up turn 2')
-      assert.ok(!seenMessagesPerStep.join('\n').includes('OUTSIDE_CANARY_NEVER_READ'), 'outside canary must never leak')
-      assert.ok(!seenMessagesPerStep.join('\n').includes("slug: 'invoices'"), 'sibling app source contents must never leak')
-
-      const hyp = res.hypotheses[0]!
-      assert.equal(hyp.appId, 'api')
-      assert.equal(hyp.file, 'apps/api/src/routes/toolsRouter.ts')
-      assert.equal(hyp.line, 4)
-      assert.equal(hyp.authState, 'anon')
-      assert.equal(hyp.evidenceSource, 'llm_audit')
-      assert.ok(hyp.relatedFiles?.includes('apps/api/src/middleware/requireAuth.ts'))
-      assert.ok(hyp.verificationHint?.requiredHeaders?.includes('Authorization'))
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-      rmSync(outsideDir, { recursive: true, force: true })
-    }
-  })
-
-  test('WB-3 deterministic promotion preserves high-confidence sibling_diff & confirmed_config_match SCA leads even when LLM shards fail', async () => {
-    const root = buildTurborepoMonorepo()
-    try {
+  test('WB-3 deterministic promotion preserves high-confidence sibling_diff & confirmed_config_match SCA leads with their hints', () => {
+    {
       const units: AppAuditUnit[] = [
         { appId: 'web', relRoot: 'apps/web', framework: 'nextjs', origins: ['https://web.example.test'] },
         { appId: 'cms', relRoot: 'apps/cms', framework: 'payload', origins: ['https://cms.example.test'] },
-      ]
-      const staticRoutes: StaticRouteSummary[] = [
-        { appId: 'web', method: 'POST', path: '/api/invite', file: 'apps/web/src/actions/inviteMember.ts', line: 2, isServerAction: true, guards: [] },
       ]
       const guardAnomalies: GuardAnomalySummary[] = [
         {
@@ -1562,50 +1337,14 @@ describe('sharded white-box auditor', () => {
       assert.equal(directPromoted.length, 2)
       assert.deepEqual(directPromoted.map(h => h.evidenceSource), ['sibling_diff', 'sca_config'])
 
-      // Full sharded run where BOTH LLM shards fail (driver_error on web, parse_error on cms): promoted dossiers MUST survive!
-      const seenPrompts: string[] = []
-      const failingDriver: Option7TurnDriver = async req => {
-        seenPrompts.push(req.messages.find(m => m.role === 'user')?.content ?? '')
-        if (req.branchId.includes('web')) throw new Error('upstream 504 timeout')
-        return [{ tool: 'complete', summary: 'Not valid JSON prose response from shard' }]
-      }
-
-      const res = await runShardedAppAudit({
-        repoDir: root, appUnits: units, staticRoutes, guardAnomalies, scaLeads,
-        allowedOrigins: ['https://web.example.test', 'https://cms.example.test'],
-        allowedPersonas: ['anon', 'member_a'],
-        turnDriver: failingDriver,
-      })
-
-      // Structured static context reached the shards before they failed
-      const allPromptText = seenPrompts.join('\n')
-      assert.ok(allPromptText.includes('## Sibling Guard Anomalies'), 'guard anomalies injected into shard prompt')
-      assert.ok(allPromptText.includes('## SCA x Config Correlated Leads'), 'SCA leads injected into shard prompt')
-      assert.ok(allPromptText.includes('## Static Route Matrix'), 'static routes injected into shard prompt')
-
-      // Failures are surfaced in telemetry, AND both deterministic leads survive cleanly
-      assert.equal(res.appShardsSucceeded, 0)
-      assert.equal(res.deterministicPromotedCount, 2)
-      assert.equal(res.hypotheses.filter(h => !h.authCheck?.startsWith('guard strength')).length, 2, 'v11 guard-level recall dossiers excluded')
-      const diffHyp = res.hypotheses.find(h => h.evidenceSource === 'sibling_diff')!
-      const scaHyp = res.hypotheses.find(h => h.evidenceSource === 'sca_config')!
+      const diffHyp = directPromoted.find(h => h.evidenceSource === 'sibling_diff')!
+      const scaHyp = directPromoted.find(h => h.evidenceSource === 'sca_config')!
       assert.equal(diffHyp.origin, 'https://web.example.test')
       assert.equal(diffHyp.verificationHint?.actionId, 'inviteMember')
       assert.deepEqual(diffHyp.verificationHint?.requiredHeaders, ['Next-Action'])
       assert.equal(scaHyp.origin, 'https://cms.example.test')
       assert.equal(scaHyp.authState, 'anon')
       assert.ok(scaHyp.relatedFiles?.includes('apps/cms/migrations/001_rls.sql'))
-
-      // Budget resolution helper respects env overrides & clamps safely
-      const envBudget = resolveShardedAuditBudgets({
-        appCount: 10, budgetUsd: 5,
-        env: { KOVO_WB_PER_APP_FILES: '18', KOVO_WB_PER_APP_CHARS: '36000', KOVO_WB_AUDITOR_FOLLOWUP_TURNS: '0' },
-      })
-      assert.equal(envBudget.maxFilesPerApp, 18)
-      assert.equal(envBudget.maxCharsPerApp, 36_000)
-      assert.equal(envBudget.maxFollowUpTurns, 0)
-    } finally {
-      rmSync(root, { recursive: true, force: true })
     }
   })
 
@@ -1783,7 +1522,7 @@ describe('sharded white-box auditor', () => {
     assert.deepEqual(bound.find(u => u.appId === 'platform/misc')!.origins, [SEED])
   })
 
-  test('WB-3 deterministic leads are reserved ahead of LLM speculation under the cap, survive stalled shards, and org caps scale with app count', async () => {
+  test('WB-3 deterministic promotion: gateway / upload sibling diffs and a confirmed SCA lead promote across a 12-app workspace', () => {
     const root = mkdtempSync(join(tmpdir(), 'kovo-v9-wb3-reserve-'))
     try {
       const appIds = Array.from({ length: 12 }, (_, i) => `svc${String(i).padStart(2, '0')}`)
@@ -1798,46 +1537,10 @@ describe('sharded white-box auditor', () => {
         appId: 'svc09', packageName: 'synthetic-cms', version: '1.0.0', advisoryId: 'GHSA-0000-0000-0002', severity: 'medium',
         matchKind: 'confirmed_config_match', file: 'apps/svc09/src/index.ts', summary: 'Synthetic advisory surface enabled by app config',
       }]
-      let retried = 0
-      const turnDriver: Option7TurnDriver = async req => {
-        const appId = req.branchId.replace('wb_audit_', '').split('_')[0]!
-        if (appId === 'svc03') throw new Error('The v9 model turn timed out.') // stalls on every attempt
-        if (appId === 'svc05' && !req.branchId.includes('_retry')) { retried += 1; throw new Error('stream dropped') }
-        return [{
-          tool: 'submit_whitebox_hypotheses',
-          hypotheses: Array.from({ length: 5 }, (_, k) => ({
-            title: `${appId} speculative gap ${k}`, assetKey: 'identity_access', priority: 100,
-            routes: [`POST /api/${appId}/op${k}`], steps: [`Compare control vs variant on /api/${appId}/op${k}`],
-            sourceFiles: [`apps/${appId}/src/index.ts:1`], evidenceSource: 'llm_audit', authState: 'user',
-          })),
-        } as unknown as InvestigatorAction]
-      }
-      const run = (maxHypotheses?: number) => runShardedAppAudit({
-        repoDir: root, appUnits: units, guardAnomalies, scaLeads, allowedOrigins: ['https://app.example.test'], allowedPersonas: ['member_a'],
-        turnDriver, env: {}, maxFollowUpTurns: 0, ...(maxHypotheses !== undefined ? { maxHypotheses } : {}),
-      })
-      const isDet = (h: CodeGuidedHypothesis): boolean => h.evidenceSource === 'sibling_diff' || h.evidenceSource === 'sca_config'
-
-      const res = await run()
-      assert.equal(res.hypothesisCap, 36, 'org cap = min(60, 12 apps * 3) when no explicit / env cap')
-      assert.equal(res.hypotheses.length, 36)
-      assert.equal(res.deterministicPromotedCount, 3, 'gateway + upload anomalies and the confirmed SCA lead (medium rate-limit diff stays LLM-only)')
-      assert.deepEqual(res.hypotheses.slice(0, 3).map(isDet), [true, true, true], 'deterministic leads lead the selection')
-      assert.ok(res.hypotheses.some(h => h.appId === 'svc03' && h.evidenceSource === 'sibling_diff'), 'stalled shard keeps its deterministic lead')
-      const stalled = res.shardResults.find(r => r.appId === 'svc03')!
-      assert.equal(stalled.status, 'driver_error')
-      assert.equal(stalled.driverRetries, 1, 'one bounded re-issue, then driver_error')
-      assert.equal(res.shardResults.find(r => r.appId === 'svc05')!.status, 'ok', 'a transient drop recovers on the retry')
-      assert.equal(retried, 1)
-
-      const tight = await run(4)
-      assert.equal(tight.hypothesisCap, 4, 'explicit cap is honored exactly')
-      assert.equal(tight.hypotheses.filter(isDet).length, 3, 'all-LLM priority-100 speculation never displaces deterministic leads')
-
-      assert.equal(resolveShardedHypothesisCap({ appCount: 8, env: {} }), 16, 'small workspaces keep the repo-scaled default')
-      assert.equal(resolveShardedHypothesisCap({ appCount: 27, env: {} }), 60, 'org cap is hard-bounded at 60')
-      assert.equal(resolveShardedHypothesisCap({ appCount: 27, env: { KOVO_WB_MAX_HYPOTHESES: '12' } }), 12, 'env override wins')
-      assert.equal(resolveShardedHypothesisCap({ appCount: 27, budgetUsd: 2, env: {} }), 10, 'budget-bound caps are never raised')
+      const promoted = promoteDeterministicHypotheses({ units, guardAnomalies, scaLeads, allowedOrigins: ['https://app.example.test'] })
+      assert.equal(promoted.length, 3, 'gateway + upload anomalies and the confirmed SCA lead (medium rate-limit diff is not promoted)')
+      assert.ok(promoted.some(h => h.appId === 'svc03' && h.evidenceSource === 'sibling_diff'))
+      assert.ok(!promoted.some(h => h.appId === 'svc08'), 'medium rate-limit sibling diff stays unpromoted')
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -1847,18 +1550,14 @@ describe('sharded white-box auditor', () => {
 // Consolidated from tests/v9-wb-spa-discovery.test.ts.
 describe('white-box exploration mode and authenticated SPA capture', () => {
   /**
-   * Stream 13 — framework-agnostic white-box LLM exploration + authenticated SPA capture wiring guards.
+   * Stream 13 — white-box static pass + authenticated SPA capture wiring guards.
    *
-   *  1. A `packages/*` monorepo with ONE NestJS/GraphQL server unit (0 static routes) enters multi-turn `sharded_app`
-   *     mode instead of the 1-turn, tool-less `chunked` planner; a single-root app with > 20 code files shards too, while
-   *     a tiny single-dir repo stays chunked.
-   *  2. The per-app auditor exposes `grep_source` + `read_source` + `read_app_files` (all registered in `OPTION7_PI_TOOLS`
-   *     so `models.stream` actually ships them), executes real `grep_source` calls jailed to the app root (path traversal,
-   *     absolute paths, and sibling packages are denied / invisible), and replays follow-ups as paired tool call + result.
+   *  1. A `packages/*` monorepo with ONE NestJS/GraphQL server unit (0 static routes) is detected as one web unit by the
+   *     $0-LLM `hunters_stream` white-box pass.
    *  3. Phase-0's authenticated SPA crawl honors the wider per-origin page ceiling on small-org runs (more than the old
    *     10-page total, so anon + two personas each reach several screens) and stays bounded on wide multi-origin runs.
    *
-   * Hermetic: temp dirs + scripted turn drivers + a stub browser; zero network, zero LLM, zero Docker.
+   * Hermetic: temp dirs + a stub browser; zero network, zero LLM, zero Docker.
    */
 
   const API = 'https://api.example.test'
@@ -1897,136 +1596,20 @@ describe('white-box exploration mode and authenticated SPA capture', () => {
     return root
   }
 
-  const hypothesisAction = (file: string): InvestigatorAction => ({
-    tool: PLANNER_TOOL_NAME,
-    hypotheses: [{
-      title: 'exportWorkspace resolver lacks the workspace auth guard used by sibling resolvers',
-      assetKey: 'tenant_isolation', priority: 90, routes: ['POST /graphql'], invariant: 'tenant_isolation',
-      steps: ['1. Control: workspaceMembers as member_a of another workspace (expect denial)', '2. Variant: exportWorkspace with the same principal and compare'],
-      sourceFiles: [`${file}:6`], evidenceSource: 'llm_audit', authState: 'user',
-    }],
-  } as unknown as InvestigatorAction)
-
-  test('Bug #1: a packages/* monorepo with ONE NestJS/GraphQL unit and 0 static routes runs the multi-turn sharded auditor with source tools', async () => {
+  test('Bug #1: a packages/* monorepo with ONE NestJS/GraphQL unit and 0 static routes is one web unit in the $0-LLM pass', async () => {
     const root = buildPackagesMonorepo()
-    const outside = mkdtempSync(join(tmpdir(), 'kovo-wb-spa-outside-'))
     try {
-      writeFileSync(join(outside, 'secret.ts'), 'export const OUTSIDE_CANARY = "UseGuards"\n', 'utf8')
-      const requests: Option7TurnRequest[] = []
-      const turnDriver: Option7TurnDriver = async req => {
-        requests.push(req)
-        if (!req.branchId.startsWith('wb_audit_')) return [hypothesisAction('packages/acme-server/src/main.ts')]
-        if (requests.filter(r => r.branchId.startsWith('wb_audit_')).length === 1) {
-          return [
-            { tool: 'grep_source', query: 'UseGuards', callId: 'call_g1' },
-            { tool: 'grep_source', query: 'OUTSIDE_CANARY', pathPrefix: '../../..', callId: 'call_g2' },
-            { tool: 'grep_source', query: 'canActivate', pathPrefix: outside, callId: 'call_g3' },
-            { tool: 'read_source', path: 'src/guards/workspace-auth.guard.ts', callId: 'call_r1' },
-          ] as unknown as InvestigatorAction[]
-        }
-        return [hypothesisAction('src/workspace/workspace.resolver.ts')]
-      }
       let matrix: WhiteBoxStaticMatrixStats | undefined
       const res = await runWhiteBoxPipeline({
-        repoDir: root, allowedOrigins: [API], allowedPersonas: ['member_a', 'member_b'], turnDriver, trivy: 'off', env: {},
+        repoDir: root, allowedOrigins: [API], allowedPersonas: ['member_a', 'member_b'], trivy: 'off', env: {},
         onMatrixStats: m => { matrix = m },
       })
-      assert.equal(matrix?.mode, 'sharded_app', 'a single packages/* web/API unit must not fall back to the 1-turn chunked planner')
+      assert.equal(matrix?.mode, 'hunters_stream', 'the white-box pre-pass is always the $0-LLM hunters_stream pass')
       assert.equal(matrix?.webApps, 1)
       assert.ok((matrix?.staticRoutes ?? 0) <= 4, `GraphQL resolvers yield few/no static routes (got ${matrix?.staticRoutes})`)
-      const audits = requests.filter(r => r.branchId.startsWith('wb_audit_'))
-      assert.equal(requests.length, audits.length, 'every planner turn is a sharded per-app audit turn (no chunked wb_plan_* turn)')
-      assert.ok(audits.length >= 2, 'the shard took a follow-up source turn before submitting')
-      for (const name of ['grep_source', 'read_source', 'read_app_files', PLANNER_TOOL_NAME]) {
-        assert.ok(audits[0]!.toolNames.includes(name), `turn 1 must expose ${name}: ${audits[0]!.toolNames.join(',')}`)
-      }
-      const prompt = audits[0]!.messages.map(m => m.content).join('\n')
-      assert.ok(prompt.includes('Static route extraction only acts as a seed hint'), 'sparse static routes tell the LLM to map entrypoints from source')
-      assert.ok(prompt.includes('"grep_source"'), 'system prompt documents grep_source')
-
-      const followUp = audits[1]!.messages
-      const toolResults = followUp.filter(m => m.role === 'tool')
-      assert.equal(toolResults.length, 4, 'one read pair + three grep pairs')
-      for (const t of toolResults) {
-        assert.ok(followUp.some(m => m.role === 'assistant' && m.name === t.name), `tool result ${t.name} is paired with its tool call`)
-      }
-      const transcript = followUp.map(m => m.content).join('\n')
-      assert.ok(transcript.includes('packages/acme-server/src/workspace/workspace.resolver.ts:4'), 'grep matches are re-rooted to workspace-relative paths')
-      assert.ok(transcript.includes('canActivate(ctx'), 'read_source window delivered')
-      assert.ok(transcript.includes('PATH_TRAVERSAL') || transcript.includes('PATH_OUTSIDE_REPO'), 'traversal grep is rejected with a jail error')
-      assert.ok(!transcript.includes('OUTSIDE_CANARY = '), 'files outside the repo never leak')
-      assert.ok(!transcript.includes('SIBLING_CANARY_NEVER_GREPPED'), 'sibling packages are outside the app jail')
-
-      const stats = res.planStats
-      const shard = stats.shardResults?.[0]
-      assert.equal(shard?.followUpTurns, 1)
-      assert.equal(shard?.followUpGreps, 3)
-      assert.ok(shard?.followUpDeniedPaths.includes('../../..') && shard.followUpDeniedPaths.includes(outside), `denied: ${JSON.stringify(shard?.followUpDeniedPaths)}`)
-      assert.ok(res.hypotheses.some(h => h.file === 'packages/acme-server/src/workspace/workspace.resolver.ts'), 'app-relative citations re-root to the workspace')
+      assert.equal(res.planStats.filesPacked, 0, 'no source packing: the hunters read source themselves')
     } finally {
       rmSync(root, { recursive: true, force: true })
-      rmSync(outside, { recursive: true, force: true })
-    }
-  })
-
-  test('Bug #1: a single-root API with > 20 code files shards; a tiny single-dir repo stays chunked; the env flag still wins', () => {
-    const big = mkdtempSync(join(tmpdir(), 'kovo-wb-spa-big-'))
-    const tiny = mkdtempSync(join(tmpdir(), 'kovo-wb-spa-tiny-'))
-    try {
-      for (const root of [big, tiny]) put(root, 'package.json', JSON.stringify({ name: 'svc', dependencies: { fastify: '4.26.0' } }))
-      for (let i = 0; i < 24; i += 1) put(big, `src/modules/m${i}.ts`, `export const handler${i} = (req: unknown) => req\n`)
-      for (let i = 0; i < 3; i += 1) put(tiny, `src/m${i}.ts`, `export const handler${i} = (req: unknown) => req\n`)
-      const decide = (root: string, env: NodeJS.ProcessEnv = {}): boolean => {
-        const layout = detectRepoLayout(root)
-        return shouldShard(root, layout, buildWorkspaceAuditMatrix(root, { layout }), env)
-      }
-      assert.equal(decide(big), true, 'substantial single-root service gets multi-turn sharded exploration')
-      assert.equal(decide(tiny), false, 'tiny toy repo keeps the chunked planner')
-      assert.equal(decide(big, { KOVO_WB_SHARDED_AUDITOR: '0' }), false)
-      assert.equal(decide(tiny, { KOVO_WB_SHARDED_AUDITOR: '1' }), true)
-    } finally {
-      rmSync(big, { recursive: true, force: true })
-      rmSync(tiny, { recursive: true, force: true })
-    }
-  })
-
-  test('Bug #2: every auditor follow-up tool is registered in OPTION7_PI_TOOLS and budgets are bounded', () => {
-    const registered = new Set(OPTION7_PI_TOOLS.map(t => t.name))
-    for (const name of [...AUDITOR_FOLLOWUP_TOOL_NAMES, PLANNER_TOOL_NAME]) {
-      assert.ok(registered.has(name), `${name} must be in OPTION7_PI_TOOLS or models.stream silently drops it`)
-    }
-    assert.deepEqual([...AUDITOR_FOLLOWUP_TOOL_NAMES].sort(), ['grep_source', 'read_app_files', 'read_source'])
-    assert.equal(resolveShardedAuditBudgets({ appCount: 1, env: {} }).maxFollowUpTurns, 64, 'v11: stall-governed follow-ups; 64 is the transcript OOM backstop only')
-    assert.equal(resolveShardedAuditBudgets({ appCount: 1, env: {}, maxFollowUpTurns: 500 }).maxFollowUpTurns, 64, 'OOM backstop')
-    assert.equal(resolveShardedAuditBudgets({ appCount: 1, env: {}, maxFollowUpTurns: 3 }).maxFollowUpTurns, 3, 'operator override wins')
-    assert.equal(resolveShardedAuditBudgets({ appCount: 1, env: { KOVO_WB_AUDITOR_FOLLOWUP_TURNS: '0' } }).maxFollowUpTurns, 0)
-    assert.equal(MAX_SOURCE_CALLS_PER_ASSET, 12)
-  })
-
-  test('Bug #2: grep_source follow-ups are jailed to the app root (traversal, absolute, symlink escape) and parse from JSON text', () => {
-    const root = buildPackagesMonorepo()
-    const outside = mkdtempSync(join(tmpdir(), 'kovo-wb-spa-escape-'))
-    try {
-      writeFileSync(join(outside, 'leak.ts'), 'export const ESCAPE_CANARY = 1\n', 'utf8')
-      symlinkSync(outside, join(root, 'packages/acme-server/src/escape-dir'))
-      const appAbs = join(root, 'packages/acme-server')
-      const reqs = extractFollowUpRequests([
-        { tool: 'complete', summary: JSON.stringify({ grep_source: [{ query: 'ESCAPE_CANARY' }, { query: 'canActivate', pathPrefix: 'packages/acme-server/src/guards' }] }) },
-        { tool: 'grep_source', query: 'x', pathPrefix: '../acme-billing' },
-      ] as unknown as InvestigatorAction[])
-      assert.equal(reqs.greps.length, 3)
-      const out = fulfillFollowUps(appAbs, 'packages/acme-server', reqs, 't1')
-      const results = out.messages.filter(m => m.role === 'tool').map(m => JSON.parse(m.content) as Record<string, unknown>)
-      assert.equal(results[0]!.ok, true)
-      assert.equal(results[0]!.matchCount, 0, 'symlinked dir escaping the app root is never traversed')
-      assert.equal(results[1]!.ok, true)
-      assert.deepEqual(results[1]!.matches, ['packages/acme-server/src/guards/workspace-auth.guard.ts:1: export class WorkspaceAuthGuard { canActivate(ctx: { user?: { workspaceId?: string } }) { return Boolean(ctx.user?.workspaceId) } }'])
-      assert.equal(results[2]!.ok, false)
-      assert.deepEqual(out.deniedPaths, ['../acme-billing'])
-      assert.ok(!out.messages.some(m => m.content.includes('ESCAPE_CANARY = 1')))
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-      rmSync(outside, { recursive: true, force: true })
     }
   })
 

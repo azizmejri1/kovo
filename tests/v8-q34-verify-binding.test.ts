@@ -8,7 +8,7 @@
  *     race burst), host-attested `hmac_sign`/`jwt_sign` derivations, derived `actorPersona`,
  *     path-interpolated `valueDigest`, and late `capability.seal` backfill via
  *     `VerifyRpcServer` — while rejecting unbound, out-of-order, or tampered handles.
- *  3. `multihop-chains.md` guide coverage + LOC ceilings & zero-contamination check.
+ *  3. LOC ceilings for composite-receipt.ts / verify-rpc.ts.
  */
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
@@ -636,16 +636,7 @@ test('VerifyRpcServer backfills late capability.seal onto subsequent 6-request r
 // 3. SDK Guide Polish, LOC Ceilings & Zero Contamination
 // ============================================================================
 
-test('multihop-chains.md covers hmac_sign/jwt_sign binding and await_async flat return + artifact URL follow-up, within LOC ceilings & zero contamination', () => {
-  const guide = readFileSync(join(REPO_ROOT, 'src/skills/multihop-chains.md'), 'utf8')
-  assert.match(guide, /ctx\.hmac_sign/)
-  assert.match(guide, /ctx\.jwt_sign/)
-  assert.match(guide, /value_binding/)
-  assert.match(guide, /derived_crypto_binding/)
-  assert.match(guide, /ctx\.await_async/)
-  assert.match(guide, /triggerExchangeId/)
-  assert.match(guide, /correlationId/)
-
+test('composite-receipt.ts and verify-rpc.ts stay within LOC ceilings', () => {
   const compLoc = readFileSync(join(REPO_ROOT, 'src/server/composite-receipt.ts'), 'utf8').trimEnd().split('\n').length
   const rpcLoc = readFileSync(join(REPO_ROOT, 'src/server/verify/rpc/verify-rpc.ts'), 'utf8').trimEnd().split('\n').length
   assert.ok(compLoc <= 1650, `composite-receipt.ts is ${compLoc} LOC (ceiling <= 1650)`)

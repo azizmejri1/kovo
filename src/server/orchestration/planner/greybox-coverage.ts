@@ -12,11 +12,6 @@ import type { Run, Store } from '../../store.ts'
 export interface StructuredChainHopInput { hop?: number; origin?: string; method?: string; endpoint: string; role?: string }
 export interface StructuredMultiHopStepFields { stepKind?: 'single_surface' | 'multi_hop_chain'; chainHops?: readonly StructuredChainHopInput[]; terminalVulnClass?: string }
 
-const HRC_STUB_TITLE_RE = /^High-risk route coverage\b/i
-
-/** True when a chain step is a single-route High-risk route coverage (HRC) stub (or its continuation). */
-export function isSingleRouteHrcStub(step: { title?: string | null }): boolean { return typeof step.title === 'string' && HRC_STUB_TITLE_RE.test(step.title.trim()) }
-
 const CODE_AUDIT_CLOSED_TEXT_RE = /\b(?:closed|ruled[-_\s]?out|refuted|hardened|not[\s-]+vulnerable|false[\s-]+positive|re-?verified|benign|confirmed[\s-]+safe)\b/i
 const CODE_AUDIT_CLOSED_STATUSES = new Set([
   'closed', 'ruled_out', 'ruled-out', 'refuted', 'hardened', 'not_vulnerable', 'not-vulnerable',

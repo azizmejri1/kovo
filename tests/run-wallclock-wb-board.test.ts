@@ -1,12 +1,12 @@
 /**
- * C2 Stream C — run wall-clock scaling, multi-repo white-box hypothesis fair share, and
+ * C2 Stream C — run wall-clock scaling and
  * `working_board_member_idle` false-positive elimination (hermetic, behavioral, <5s).
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import test from 'node:test'
 import { newProject, newRun } from '../src/domain.ts'
 import { WarmSpecialistController } from '../src/server/board-tools.ts'
@@ -23,11 +23,8 @@ import { ExecBoardManager, type ExecBoardHost } from '../src/server/orchestratio
 import {
   RUN_WALL_CLOCK_BUDGET_HARD_CEILINGS,
   resolveRunWallClockBudget,
-  resolveWhiteBoxHypothesisCap,
 } from '../src/server/run-safety-budgets.ts'
 import { Store } from '../src/server/store.ts'
-import type { InvestigatorAction, Option7TurnDriver } from '../src/server/engine/option7-coordinator.ts'
-import { planWhiteBoxHypothesesDetailed } from '../src/server/engine/whitebox-planner.ts'
 import { withEnv } from './helpers/with-env.ts'
 
 const MIN = 60_000
@@ -140,129 +137,7 @@ test('wall-clock: caller maxDurationMs option overrides scaling for a fresh run'
 })
 
 // ---------------------------------------------------------------------------
-// 2. Multi-repo white-box hypothesis cap + per-repo fair-share floor
-// ---------------------------------------------------------------------------
-
-const ORG = 'acme-org'
-const REPOS = Array.from({ length: 15 }, (_, i) => `svc-${String(i + 1).padStart(2, '0')}`)
-const ORIGINS = ['https://app.example.test', 'https://api.example.test']
-
-function put(root: string, rel: string, content: string): void {
-  mkdirSync(dirname(join(root, rel)), { recursive: true })
-  writeFileSync(join(root, rel), content, 'utf8')
-}
-
-function routeModule(name: string): string {
-  return [
-    `import express from 'express'`,
-    `const router = express.Router()`,
-    `router.get('/api/${name}/:id', (req, res) => res.json({ id: req.params.id }))`,
-    `export default router`,
-    '',
-  ].join('\n')
-}
-
-function buildMultiRepo(): string {
-  const root = mkdtempSync(join(tmpdir(), 'kovo-c2-wb-multi-'))
-  for (const repo of REPOS) {
-    put(root, `${ORG}/${repo}/package.json`, JSON.stringify({ name: repo, private: true }))
-    put(root, `${ORG}/${repo}/src/routes/items.ts`, routeModule(repo))
-  }
-  return root
-}
-
-/** 36 candidates: 26 high-priority ones concentrated in 2 repos, 10 low-priority ones spread over the other 13. */
-function starvingCandidates(): unknown[] {
-  const out: unknown[] = []
-  for (let i = 0; i < 26; i += 1) {
-    const repo = REPOS[i % 2]!
-    out.push({ title: `Hot ${repo} lead ${i}`, priority: 99 - (i % 5), routes: [`GET /api/${repo}/${i}`], steps: ['1. a', '2. b'], sourceFiles: [`${ORG}/${repo}/src/routes/items.ts:3`] })
-  }
-  for (let i = 0; i < 10; i += 1) {
-    const repo = REPOS[2 + (i % 13)]!
-    out.push({ title: `Cold ${repo} lead ${i}`, priority: 40, routes: [`GET /api/${repo}/${i}`], steps: ['1. a'], sourceFiles: [`${ORG}/${repo}/src/routes/items.ts:3`] })
-  }
-  // Three more cold repos only appear once each so every one of the 15 repos is represented.
-  for (const repo of REPOS.slice(12)) {
-    out.push({ title: `Tail ${repo} lead`, priority: 30, routes: [`GET /api/${repo}/tail`], steps: ['1. a'], sourceFiles: [`${ORG}/${repo}/src/routes/items.ts:3`] })
-  }
-  return out
-}
-
-const driverReturning = (items: unknown[]): Option7TurnDriver => async () =>
-  [{ tool: 'submit_whitebox_hypotheses', hypotheses: items } as unknown as InvestigatorAction]
-
-const repoOf = (file?: string): string | undefined => (file?.startsWith(`${ORG}/`) ? file.split('/')[1] : undefined)
-
-test('wb_plan: hypothesis cap scales with repo count (1 repo stays 10) and is bounded by budget and 30', () => {
-  assert.equal(resolveWhiteBoxHypothesisCap({ repoCount: 1, env: NO_ENV }), 10)
-  assert.equal(resolveWhiteBoxHypothesisCap({ env: NO_ENV }), 10)
-  assert.equal(resolveWhiteBoxHypothesisCap({ repoCount: 15, env: NO_ENV }), 30)
-  assert.equal(resolveWhiteBoxHypothesisCap({ repoCount: 8, budgetUsd: 25, env: NO_ENV }), 16)
-  assert.equal(resolveWhiteBoxHypothesisCap({ repoCount: 15, budgetUsd: 2, env: NO_ENV }), 10, 'tiny budgets keep the base cap')
-  assert.equal(resolveWhiteBoxHypothesisCap({ repoCount: 500, env: NO_ENV }), 30)
-  assert.equal(resolveWhiteBoxHypothesisCap({ repoCount: 15, env: { KOVO_WB_MAX_HYPOTHESES: '12' } }), 12)
-  assert.equal(resolveWhiteBoxHypothesisCap({ repoCount: 1, explicit: 99, env: NO_ENV }), 30)
-})
-
-test('wb_plan: 15 repos x 36 candidates -> cap > 10 and every repo gets >= 1 hypothesis', async () => {
-  const root = buildMultiRepo()
-  try {
-    const candidates = starvingCandidates()
-    assert.ok(candidates.length >= 36)
-    let statsSeen: Awaited<ReturnType<typeof planWhiteBoxHypothesesDetailed>> | null = null
-    const res = await planWhiteBoxHypothesesDetailed({
-      repoDir: root, allowedOrigins: ORIGINS, allowedPersonas: ['member_a'], turnDriver: driverReturning(candidates), budgetUsd: 25,
-      onStats: s => { statsSeen = s as typeof statsSeen },
-    })
-    assert.equal(res.reposDetected, 15)
-    assert.equal(res.hypothesisCap, 30)
-    assert.ok(res.hypotheses.length > 10 && res.hypotheses.length <= 30, `selected ${res.hypotheses.length}`)
-    const repos = new Set(res.hypotheses.map(h => repoOf(h.file)))
-    for (const repo of REPOS) assert.ok(repos.has(repo), `repo ${repo} starved to 0 hypotheses`)
-    assert.equal(res.reposWithHypotheses, 15)
-    assert.equal(Object.values(res.hypothesesPerRepo ?? {}).reduce((a, b) => a + b, 0), res.hypotheses.length)
-    // Global priority order is preserved and ids are re-sequenced.
-    const priorities = res.hypotheses.map(h => h.priority ?? 0)
-    assert.deepEqual(priorities, [...priorities].sort((a, b) => b - a))
-    assert.deepEqual(res.hypotheses.map(h => h.id), res.hypotheses.map((_, i) => `wb_plan_${i + 1}`))
-    assert.ok(statsSeen !== null && (statsSeen as { reposWithHypotheses?: number }).reposWithHypotheses === 15, 'onStats carries per-repo selection telemetry')
-  } finally {
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('wb_plan: with a forced cap below the repo count, each selected hypothesis comes from a distinct repo first', async () => {
-  const root = buildMultiRepo()
-  try {
-    const res = await planWhiteBoxHypothesesDetailed({
-      repoDir: root, allowedOrigins: ORIGINS, allowedPersonas: ['member_a'], turnDriver: driverReturning(starvingCandidates()), maxHypotheses: 10,
-    })
-    assert.equal(res.hypotheses.length, 10)
-    assert.equal(new Set(res.hypotheses.map(h => repoOf(h.file))).size, 10, 'fair-share floor deals one per repo before priority fill')
-  } finally {
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('wb_plan: a single repo still caps at 10 by priority', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'kovo-c2-wb-single-'))
-  try {
-    put(root, 'package.json', JSON.stringify({ name: 'mono', private: true }))
-    put(root, 'src/routes/items.ts', routeModule('mono'))
-    const items = Array.from({ length: 15 }, (_, i) => ({ title: `Mono lead ${i}`, priority: 50 + i, routes: [`GET /api/mono/${i}`], steps: ['1. a'], sourceFiles: ['src/routes/items.ts:3'] }))
-    const res = await planWhiteBoxHypothesesDetailed({ repoDir: root, allowedOrigins: ORIGINS, allowedPersonas: ['member_a'], turnDriver: driverReturning(items) })
-    assert.equal(res.hypothesisCap, 10)
-    assert.equal(res.hypotheses.length, 10)
-    assert.equal(res.hypotheses[0]?.priority, 64)
-    assert.equal(res.hypothesesPerRepo, undefined)
-  } finally {
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
-// ---------------------------------------------------------------------------
-// 3. working_board_member_idle: live-handle/grace exemption, sticky dedupe, terminal reset
+// 2. working_board_member_idle: live-handle/grace exemption, sticky dedupe, terminal reset
 // ---------------------------------------------------------------------------
 
 const RUN = { id: 'run_board', status: 'running', phase: 'investigation', goalRevision: 1 } as const

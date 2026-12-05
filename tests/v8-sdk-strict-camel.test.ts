@@ -5,7 +5,7 @@
  * (`httpSend`, `http2`, `timing`, `TimingResult`) and legacy dual `snake_case` option-key
  * translators while preserving the canonical RPC wire contract (`http_send`, `seal_capability`,
  * `hmac_sign`, `jwt_sign`, `await_async`, `prove_composite`, `prove_*`) and strict camelCase
- * option interfaces, and that `src/skills/multihop-chains.md` and `src/server/agent-prompts.ts`
+ * option interfaces, and that `src/server/agent-prompts.ts`
  * match the single canonical surface with zero contamination.
  */
 import assert from 'node:assert/strict'
@@ -35,7 +35,6 @@ process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const SDK_PATH = join(REPO_ROOT, 'worker/kovo_verify/kovo_verify.ts')
-const PLAYBOOK_PATH = join(REPO_ROOT, 'src/skills/multihop-chains.md')
 const PROMPTS_PATH = join(REPO_ROOT, resolveCanonicalPath('src/server/agent-prompts.ts', loadRepoMoveLedger(REPO_ROOT)))
 
 const MEMBER_SECRET = 'strict-camel-member-secret-01'
@@ -255,14 +254,9 @@ test('canonical strict camelCase options work end-to-end and legacy snake_case o
   assert.equal(pol.exchange?.status, 200)
 })
 
-test('multihop-chains.md and agent-prompts.ts align with canonical surface, budgets, and zero contamination', () => {
-  const playbook = readFileSync(PLAYBOOK_PATH, 'utf8')
+test('agent-prompts.ts aligns with canonical surface, budgets, and zero contamination', () => {
   const prompts = readFileSync(PROMPTS_PATH, 'utf8')
 
-  assert.equal(playbook.includes('hopId?'), false, 'multihop-chains.md must not advertise removed seal_capability hopId? alias')
-  assert.equal(playbook.includes('ctx.httpSend'), false)
-  assert.equal(playbook.includes('ctx.http2'), false)
-  assert.equal(playbook.includes('ctx.timing'), false)
   assert.equal(prompts.includes('ctx.httpSend'), false)
   assert.equal(prompts.includes('ctx.http2'), false)
   assert.equal(prompts.includes('ctx.timing'), false)
