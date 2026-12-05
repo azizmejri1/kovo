@@ -342,6 +342,8 @@ export async function persistConfirmedScriptProofFinding(input: {
 
 /** One host-settled universal `ctx.prove.*` confirmation the VerifyRpcServer persisted during a script submission. */
 export interface UniversalProveSinkHit {
+  /** The persisted kernel receipt's own verdict (the tap never mints one). */
+  readonly confirmed: boolean
   readonly findingId: string
   readonly created: boolean
   readonly origin: string
@@ -353,7 +355,7 @@ export interface UniversalProveSinkHit {
 
 /** `submit_verify_script` outcome for a host-settled universal `ctx.prove.*` confirmation (already persisted). */
 export interface UniversalProveOutcome {
-  readonly confirmed: true
+  readonly confirmed: boolean
   readonly reason: string
   readonly composite: false
   readonly findingId: string
@@ -382,13 +384,13 @@ export function createUniversalProveSinkTap(
 } {
   const hits: UniversalProveSinkHit[] = []
   const settle = (): UniversalProveOutcome | null => {
-    const hit = hits.at(-1)
+    const hit = hits.findLast(h => h.confirmed)
     if (!hit) return null
-    const { findingId, origin, method, path, vulnClass } = hit
+    const { confirmed, findingId, origin, method, path, vulnClass } = hit
     // kovo-cap: render:model-facing — same 240-char redacted reason contract as every submit_verify_script outcome.
     const reason = redact(hit.reason, secrets).slice(0, 240)
     const outcome: UniversalProveOutcome = {
-      confirmed: true,
+      confirmed,
       reason,
       composite: false,
       findingId,
@@ -407,6 +409,7 @@ export function createUniversalProveSinkTap(
       confirm: outcome => {
         const ref = sink.confirm(outcome)
         hits.push({
+          confirmed: outcome.receipt.verification.confirmed,
           findingId: ref.findingId,
           created: ref.created,
           origin: outcome.origin,
