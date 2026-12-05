@@ -479,7 +479,7 @@
       "wave": "W4",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "4d76a47af1ad82286d18c54f7be2eb8c8457d2cbfbf739a8ef24e8ef7d9f4df3"
+      "astFingerprint": "98ed7c46d59cc7568a8fc8afb4b6b999b964dc327dbd1742b0e702098ed6b4ab"
     },
     {
       "from": "src/server/replay-verifier.ts",

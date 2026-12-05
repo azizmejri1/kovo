@@ -570,3 +570,57 @@ test('ctx.seal mints a cap: handle usable in later calls without returning the r
     await pool.close()
   }
 })
+
+test('REPL-1: a pooled server whose start() fails is closed so its hostDir never leaks', async () => {
+  let closed = 0
+  const failingServer = {
+    hostDir: '/nonexistent-kovo-repl-hostdir',
+    start: async () => {
+      throw new Error('listen EADDRINUSE')
+    },
+    close: async () => {
+      closed++
+    },
+  } as unknown as ExploreRpcServer
+  let opened = 0
+  const pool = createSandboxReplPool({
+    backend: {
+      async openSession() {
+        opened++
+        throw new Error('must not open a session for a server that failed to start')
+      },
+    },
+    assignmentId: 'repl-start-failure',
+    runId: 'run-repl-start-failure',
+    capacity: 1,
+    createServer: () => failingServer,
+  })
+  try {
+    await assert.rejects(pool.acquire(signal()), /EADDRINUSE/)
+    assert.equal(closed, 1)
+    assert.equal(opened, 0)
+  } finally {
+    await pool.close()
+  }
+})
+
+test('REPL-2: the model-supplied purpose is recorded (bounded, single-line, redacted) on the seam event', async () => {
+  const { pool, seam } = harness()
+  try {
+    const purpose = `  map  note\nownership  ${ALICE_SECRET} ${'x'.repeat(600)}`
+    await runSandboxScript(pool, { code: 'async () => 1', purpose }, signal())
+    await runSandboxScript(pool, { code: 'async () => 2', purpose: '   ' }, signal())
+    const events = seam.filter(
+      (e): e is SandboxReplSeamEvent => e.name === SWARM_REPL_SCRIPTS_EXECUTED,
+    )
+    assert.equal(events.length, 2)
+    const recorded = events[0]!.purpose ?? ''
+    assert.match(recorded, /^map note ownership /)
+    assert.equal(recorded.includes('\n'), false)
+    assert.equal(recorded.includes(ALICE_SECRET), false)
+    assert.ok(recorded.length <= 200)
+    assert.equal('purpose' in events[1]!, false)
+  } finally {
+    await pool.close()
+  }
+})
