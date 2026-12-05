@@ -47,7 +47,7 @@ import {
 import { DerivedCapabilityVault } from '../../boundary/custody/derived.ts'
 import { checkCoverage, readComparisons, verificationCommand, type EvidenceReview } from '../../evidence-checks.ts'
 import { executeCompiledVerifyFixPredicate, readCompiledVerifyFixPredicate } from '../../verify-fix-predicate.ts'
-import type { ExecBoardManager } from '../../orchestration/frontier/exec-board.ts'
+import type { InlineVerificationVerdictPost } from '../../core/ports/remediation-and-verify.ts'
 import {
   ExecServiceModule,
   createExchangeRecorder,
@@ -147,7 +147,7 @@ export interface ExecVerifyHost extends ExecCoreServices {
   markEndpointCoverage: (run: Run, origin: string, method: string, pathAndQuery: string, probeClass: string) => void
   markReplaySpecCoverage: (run: Run, spec: DeclarativeReplaySpec, probeClass: string) => void
   waitForTier3Approval: (job: Active, input: ExecTier3ApprovalInput, signal: AbortSignal) => Promise<{ approved: boolean; deniedReason?: string }>
-  postVerificationVerdict: (run: Run, opts: Parameters<ExecBoardManager["postVerificationVerdict"]>[1]) => BoardMessageRow | null
+  postVerificationVerdict: (run: Run, opts: InlineVerificationVerdictPost) => BoardMessageRow | null
   cancelSiblingTrialsOnConfirmation: (run: Run, winningStepId: string | null, findingId?: string) => void
   scheduleVariantSweepForFinding: (run: Run, findingRow: typeof findings.$inferSelect) => void
   completeWorker: (worker: Assignment, run: Run, outcome: string, evidenceIds: string[], checks?: CheckCoverage[], secrets?: readonly NamedSecret[]) => void

@@ -8,7 +8,7 @@
  * byte budget for the single-turn planner.
  */
 import { isTerminalStepStatus } from '../../../step-status.ts'
-import { DEAD_END_STRIKE_LIMIT } from '../../frontier-scheduler.ts'
+import { DEAD_END_STRIKE_LIMIT } from '../../core/ports/discovery-misc.ts'
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
 import type { Run, Store } from '../../store.ts'
 import {

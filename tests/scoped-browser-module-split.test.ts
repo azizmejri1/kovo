@@ -11,8 +11,19 @@ import * as launchGuards from '../src/server/boundary/browser/scoped-browser-lau
 import * as pool from '../src/server/boundary/browser/scoped-browser-pool.ts'
 import * as requestPolicy from '../src/server/boundary/browser/scoped-browser-request-policy.ts'
 import * as wireVault from '../src/server/boundary/browser/scoped-browser-wire-vault.ts'
+import * as sessionBundle from '../src/server/boundary/browser/scoped-browser-session-bundle.ts'
+import * as visitValidation from '../src/server/boundary/browser/scoped-browser-visit-validation.ts'
+import * as interactive from '../src/server/boundary/browser/scoped-browser-interactive.ts'
+import * as probeSnapshot from '../src/server/boundary/browser/scoped-browser-probe-snapshot.ts'
+import * as isolatedVisit from '../src/server/boundary/browser/scoped-browser-isolated-visit.ts'
+import * as isolatedSession from '../src/server/boundary/browser/scoped-browser-isolated-session.ts'
+import * as pooledVisits from '../src/server/boundary/browser/scoped-browser-pooled-visits.ts'
 import type { PlaywrightBrowserLike } from '../src/server/boundary/browser/scoped-browser.ts'
-import type { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type {
+  BrowserXhrRecord,
+  PlaywrightPage,
+} from '../src/server/boundary/browser/scoped-browser-types.ts'
 
 const FACADE_RUNTIME_EXPORTS = [
   'BROWSER_AUTH_HEADER_PLACEHOLDER_PREFIX',
@@ -53,6 +64,13 @@ const SUB_MODULES: ReadonlyArray<Record<string, unknown>> = [
   pool,
   requestPolicy,
   wireVault,
+  sessionBundle,
+  visitValidation,
+  interactive,
+  probeSnapshot,
+  isolatedVisit,
+  isolatedSession,
+  pooledVisits,
 ]
 
 const fakeBroker = {} as RequestBroker
@@ -105,7 +123,7 @@ describe('scoped-browser facade surface', () => {
         reexported += 1
       }
     }
-    assert.equal(reexported, 17)
+    assert.equal(reexported, 18)
   })
 
   test('sub-module helpers keep their pre-split behavior through the facade', () => {
@@ -120,6 +138,7 @@ describe('ScopedBrowser pooled lifecycle via ScopedBrowserPool', () => {
   test('ScopedBrowser extends the pool base and starts with empty telemetry', async () => {
     const browser = new facade.ScopedBrowser(fakeBroker)
     assert.ok(browser instanceof pool.ScopedBrowserPool)
+    assert.ok(browser instanceof pooledVisits.ScopedBrowserPooledVisits)
     assert.deepEqual(browser.getPoolStats(), {
       launches: 0,
       contextsCreated: 0,
@@ -156,5 +175,167 @@ describe('ScopedBrowser pooled lifecycle via ScopedBrowserPool', () => {
     assert.equal(launched[1]!.closed, 1)
     await probe.close()
     assert.equal(launched[1]!.closed, 1)
+  })
+})
+
+function fakeGrant(tier: number, audits: string[] = []): Grant {
+  return {
+    tier,
+    canRead: (origin: string) => origin === 'https://app.example',
+    audit: (decision: string, origin: string) => {
+      audits.push(`${decision}:${origin}`)
+    },
+  } as unknown as Grant
+}
+
+describe('ScopedBrowser entry points validate before any Chromium launch', () => {
+  test('Tier 0 refuses pooled, isolated and session entry points', async () => {
+    const browser = new facade.ScopedBrowser(fakeBroker, {
+      launchBrowser: async () => assert.fail('must not launch in Tier 0'),
+    })
+    const signal = new AbortController().signal
+    const req = { origin: 'https://app.example', pathAndQuery: '/' }
+    const step = {
+      id: 's1',
+      role: 'setup' as const,
+      origin: 'https://app.example',
+      pathAndQuery: '/',
+    }
+    for (const run of [
+      () => browser.visitPages([req], fakeGrant(0), signal),
+      () => browser.visitPage(req, fakeGrant(0), signal),
+      () => browser.runBrowserSession([step], fakeGrant(0), signal),
+    ]) {
+      await assert.rejects(run(), /disabled in Tier 0/)
+    }
+  })
+
+  test('isolated visit and session reject unsafe input with an audit and no launch', async () => {
+    const browser = new facade.ScopedBrowser(fakeBroker, {
+      launchBrowser: async () => assert.fail('must not launch for rejected input'),
+    })
+    const signal = new AbortController().signal
+    const audits: string[] = []
+    await assert.rejects(
+      browser.visitPage(
+        { origin: 'https://app.example', pathAndQuery: '//evil.example/' },
+        fakeGrant(1, audits),
+        signal,
+      ),
+      /Invalid browser visit path/,
+    )
+    await assert.rejects(
+      browser.visitPage(
+        { origin: 'https://other.example', pathAndQuery: '/' },
+        fakeGrant(1, audits),
+        signal,
+      ),
+      /outside the current assignment scope/,
+    )
+    const fetchStep = {
+      id: 's1',
+      role: 'probe' as const,
+      origin: 'https://app.example',
+      pathAndQuery: '/',
+      fetchTarget: {
+        origin: 'https://app.example',
+        pathAndQuery: '/x',
+        method: 'POST' as unknown as 'GET',
+      },
+    }
+    await assert.rejects(
+      browser.runBrowserSession([fetchStep], fakeGrant(1, audits), signal),
+      /read-only GET\/HEAD\/OPTIONS/,
+    )
+    assert.deepEqual(audits, [
+      'denied:https://app.example',
+      'denied:https://other.example',
+      'denied:https://app.example',
+    ])
+    assert.deepEqual(await browser.runBrowserSession([], fakeGrant(1), signal), [])
+  })
+
+  test('session steps expand the legacy single-action shorthand and bound the action list', () => {
+    const [validated] = visitValidation.validateSessionSteps(
+      [
+        {
+          id: 's1',
+          role: 'probe',
+          origin: 'https://app.example',
+          pathAndQuery: '/',
+          action: 'click',
+          selector: '#go',
+          builtinCheck: 'dom_sinks',
+        },
+      ],
+      fakeGrant(1),
+      () => false,
+    )
+    assert.deepEqual(validated!.actions, [
+      { type: 'click', selector: '#go' },
+      { type: 'evaluate_builtin', builtinCheck: 'dom_sinks' },
+    ])
+    const many = Array.from({ length: visitValidation.maxInteractiveActions + 5 }, () => ({
+      type: 'dom_xss_sink_hook' as const,
+    }))
+    assert.equal(
+      visitValidation.boundedVisitActions(many).length,
+      visitValidation.maxInteractiveActions,
+    )
+    assert.equal(visitValidation.resolveVisitTimeoutMs({ timeoutMs: 1 }), 2_000)
+    assert.equal(visitValidation.resolveVisitTimeoutMs({}), visitValidation.maxBrowserTimeoutMs)
+  })
+})
+
+describe('shared interactive action runner', () => {
+  test('falls back to in-page evaluation, matches observed XHRs, and records redacted failures', async () => {
+    const evaluated: unknown[] = []
+    const page = {
+      evaluate: async (_fn: unknown, arg: unknown) => {
+        evaluated.push(arg)
+        return undefined
+      },
+      click: async (selector: string) => {
+        throw new Error(`click failed on ${selector} with sekret-token`)
+      },
+    } as unknown as PlaywrightPage
+    const xhr: BrowserXhrRecord = {
+      method: 'GET',
+      url: 'https://app.example/api/items',
+      origin: 'https://app.example',
+      resourceType: 'xhr',
+      status: 200,
+    }
+    const { actionResults, builtinResults } = await interactive.runInteractiveActions(
+      page,
+      [
+        { type: 'fill', selector: '#q', value: 'hello' },
+        { type: 'wait_for_xhr', urlPattern: '/api/items' },
+        { type: 'click', selector: '#go' },
+        { type: 'dom_xss_sink_hook' },
+      ],
+      {
+        deadline: new AbortController().signal,
+        budgetMs: 10_000,
+        startedAt: Date.now(),
+        xhrRequests: [xhr],
+        xhrWaiters: [],
+        secrets: [{ value: 'sekret-token', placeholder: '[TOKEN]' }],
+        canaryToken: null,
+      },
+    )
+    assert.deepEqual(evaluated, [{ selector: '#q', value: 'hello' }])
+    assert.deepEqual(
+      actionResults.map(r => [r.type, r.ok]),
+      [
+        ['fill', true],
+        ['wait_for_xhr', true],
+        ['click', false],
+        ['dom_xss_sink_hook', true],
+      ],
+    )
+    assert.equal(actionResults[1]!.detail, 'Matched XHR GET https://app.example/api/items')
+    assert.equal(actionResults[2]!.detail?.includes('sekret-token'), false)
+    assert.deepEqual(builtinResults, {})
   })
 })

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { endpointSources, type Candidate } from '../../../domain.ts'
 import { isSensitiveRepoEntry, isSensitiveRepoRelativePath } from '../../safety-primitives.ts'; export { isSensitiveRepoEntry, isSensitiveRepoRelativePath }
-import { routeStepToSpecialist } from '../../runtime/agent/agent-session.ts'
+import { classifyHostTier, routeStepToSpecialist } from '../../runtime/agent/agent-session.ts'
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
 import {
   collectAllPages,
@@ -10,10 +10,14 @@ import {
   type StructuredStepTarget,
 } from '../assignments/exec-dispatch.ts'
 import {
+  isProfileHealthy,
   privateModelProfiles,
   resolveProfilePoolForRole,
   type ResolvedModelProfile,
 } from '../../runtime/llm/model-settings.ts'
+import { providerOptionsFor } from '../../provider-runtime-policy.ts'
+import { providerPool } from '../../runtime/llm/provider.ts'
+import type { SemanticAuditLlmPort } from '../../core/ports/semantic-audit-runtime.ts'
 import { resolveRunPersonas } from '../../boundary/custody/vault.ts'
 import type { findings } from '../../storage/schema.ts'
 import { runVariantSweepForFinding } from '../../discovery/audit/semantic-audit.ts'
@@ -197,7 +201,8 @@ export class ExecReconPlanner extends ExecReconPlannerPhase0 {
           reposDir,
           mountedRepos,
           approvedOrigins: [...approvedOrigins],
-          modelProfiles: resolveProfilePoolForRole('reasoning', profiles),
+          reasoningLlm: semanticAuditReasoningPort(profiles),
+          hostTiers: Object.fromEntries([...approvedOrigins, findingRow.finding.origin].map(o => [o, classifyHostTier(o)])),
           signal: AbortSignal.timeout(15_000),
         }, {
           finding: findingRow.finding,
@@ -265,5 +270,24 @@ export class ExecReconPlanner extends ExecReconPlannerPhase0 {
 
   startCoordinator(run: Run, profiles: readonly ResolvedModelProfile[]) {
     startReconCoordinatorChat(this.host, run, profiles)
+  }
+}
+
+/** Reasoning-role `semantic-audit` adapter for the variant sweep; `undefined` when no reasoning profile routes. */
+function semanticAuditReasoningPort(profiles: readonly ResolvedModelProfile[]): SemanticAuditLlmPort | undefined {
+  const routed = resolveProfilePoolForRole('reasoning', profiles)
+  if (routed.length === 0) return undefined
+  return {
+    openReasoningStream: (request, { runId, ...callbacks }) => {
+      const primary = routed.find(p => isProfileHealthy(p, Date.now())) ?? routed[0]
+      const options = providerOptionsFor(runId, 'reasoning', 'semantic-audit', {
+        profile: primary,
+        ...callbacks,
+        maxCalls: 4,
+        thinkingLevel: primary?.thinkingLevel === 'off' ? 'off' : 'high',
+      })
+      const { models, model } = providerPool(routed, 'semantic-audit', options)
+      return models.stream(model, request)
+    },
   }
 }

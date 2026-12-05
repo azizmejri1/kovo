@@ -3,8 +3,8 @@
  * multi-hop CompositeProofReceipt DAG patch-retest public surface. The stages live in sibling modules
  * (`patch-workflow-*.ts`: types, git, persist, context, replay-state, generate, hop-targets, validate,
  * composite, composite-hops); this module re-exports their public API
- * unchanged and keeps the confirmation-kernel value bindings, which it hands to the stages through the
- * `PatchWorkflowHostPort` bound below.
+ * unchanged and binds the stages' `PatchWorkflowHostPort` below. Confirmation-kernel primitives arrive through
+ * the verify layer (`verify/inline/exec-verify-patch-retest-kernel.ts`): remediation only type-imports the kernel.
  */
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
@@ -13,16 +13,10 @@ import { join } from 'node:path'
 import type { Finding } from '../../domain.ts'
 import type { DeclarativeReplaySpec, ReplayStep } from '../../replay-spec.ts'
 import type { BrokerHttpRequest, Grant } from '../boundary/transport/broker.ts'
-import {
-  compositeProofReceiptSchema, sha256Hex, signHostRecord, verifyCompositeReceipt, verifyHostRecordSignature,
-  type HostTranscriptEntry,
-} from '../composite-receipt.ts'
-import { hasVaultScrubbedToken } from '../host-fact-log.ts'
+import type { HostTranscriptEntry } from '../composite-receipt.ts'
 import { applyUnifiedDiffToDirectory } from '../lab-runner.ts'
-import { resolvePersonaIdentity } from '../oracle-invariants.ts'
 import type { ImpactStep } from '../proof-receipt.ts'
 import { redact, type NamedSecret } from '../redact.ts'
-import { assessRetestHealth } from '../retest-health.ts'
 import type { ResolvedModelProfile } from '../runtime/llm/model-settings.ts'
 import type { UsageCallback } from '../runtime/llm/provider.ts'
 import type { WorkerBackend } from '../runtime/sandbox/worker-backend.ts'
@@ -30,6 +24,7 @@ import type { BrokerExchange } from '../storage/store-session.ts'
 import type { Store } from '../store.ts'
 import { invertUnifiedDiff, parseUnifiedDiff } from '../unified-diff.ts'
 import { isSensitiveRepoEntry } from '../verify/inline/exec-verify.ts'
+import { patchRetestKernel } from '../verify/inline/exec-verify-patch-retest-kernel.ts'
 import { retestReplaySpec } from '../verify/replay/replay-verifier.ts'
 import { extractJsonBlock, makeFreshProviderCall } from './patch-workflow-generate.ts'
 import {
@@ -716,7 +711,7 @@ export async function generateAndReviewPatch(params: PatchWorkflowParams): Promi
         const gate6Trust = deriveGate6EnvelopeTrust(lr, params.finding)
 
         if (resolvedComposite) {
-          labRevision = lr.labRevision ?? `lab:${lr.runId}:${sha256Hex(authorOutput.diff).slice(0, 12)}`
+          labRevision = lr.labRevision ?? `lab:${lr.runId}:${patchRetestKernel.sha256Hex(authorOutput.diff).slice(0, 12)}`
           if (gate6Trust === 'untrusted') {
             dynamicRetestVerdict = 'skipped'; finalStatus = 'withheld'
             compositeVerdict = 'inconclusive'; patchBrokeHopId = null
@@ -1051,7 +1046,7 @@ function buildActorDescriptor(grant: Grant, personaHandle: string | null): Impac
   if (personaHandle) {
     const persona = grant.personas?.get(personaHandle)
     if (persona) {
-      const identity = resolvePersonaIdentity({
+      const identity = patchRetestKernel.resolvePersonaIdentity({
         roleLabel: persona.roleLabel,
         tenantRef: persona.tenantRef ?? null,
         privilege: persona.privilege ?? null,
@@ -1092,6 +1087,5 @@ function detectHttpPreconditionDrift(params: HttpPreconditionDriftInput): string
 }
 
 bindPatchWorkflowHostPort({
-  sha256Hex, signHostRecord, verifyHostRecordSignature, hasVaultScrubbedToken, compositeProofReceiptSchema,
-  verifyCompositeReceipt, assessRetestHealth, detectHttpPreconditionDrift, buildActorDescriptor, entryHasToken,
+  ...patchRetestKernel, detectHttpPreconditionDrift, buildActorDescriptor, entryHasToken,
 })
