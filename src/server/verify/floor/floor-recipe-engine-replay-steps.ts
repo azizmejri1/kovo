@@ -37,59 +37,6 @@ export function interpolateValue(value: unknown, vars: Record<string, string>): 
   return value
 }
 
-function readJsonPath(obj: unknown, path: string): string | null {
-  const clean = path.replace(/^\$\.?/, '')
-  const segments = clean.split('.').filter(Boolean)
-  let cur: unknown = obj
-  for (const seg of segments) {
-    if (cur === null || cur === undefined) return null
-    const arrayMatch = seg.match(/^([a-zA-Z0-9_-]*)\[(\d+)\]$/)
-    if (arrayMatch) {
-      const [, key, idxStr] = arrayMatch
-      if (key) cur = (cur as Record<string, unknown>)[key]
-      if (!Array.isArray(cur)) return null
-      cur = cur[Number(idxStr)]
-    } else if (typeof cur === 'object') {
-      cur = (cur as Record<string, unknown>)[seg]
-    } else {
-      return null
-    }
-  }
-  if (cur === null || cur === undefined) return null
-  return typeof cur === 'string' ? cur : JSON.stringify(cur)
-}
-
-export function extractVariables(
-  step: ReplayStep,
-  exchange: BrokerExchangeResult,
-  vars: Record<string, string>,
-) {
-  for (const rule of step.extract ?? []) {
-    let extracted: string | null = null
-    if (rule.from === 'status') {
-      extracted = String(exchange.status)
-    } else if (rule.from === 'header') {
-      extracted = exchange.respHeaders[rule.selector.toLowerCase()] ?? null
-    } else if (rule.from === 'json') {
-      try {
-        const parsed = JSON.parse(exchange.body) as unknown
-        extracted = readJsonPath(parsed, rule.selector)
-      } catch {
-        extracted = null
-      }
-    } else if (rule.from === 'regex') {
-      try {
-        const re = new RegExp(rule.selector)
-        const m = exchange.body.match(re)
-        extracted = m ? (m[1] ?? m[0] ?? null) : null
-      } catch {
-        extracted = null
-      }
-    }
-    if (extracted !== null) vars[rule.varName] = extracted.slice(0, 512)
-  }
-}
-
 export const RETIRED_LEGACY_SPEC_KINDS: ReadonlySet<string> = new Set([
   'dns_takeover',
   'tls_audit',

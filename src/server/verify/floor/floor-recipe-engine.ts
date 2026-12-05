@@ -39,7 +39,7 @@ import type { ReplayVerificationResult, RetestReplayResult, RetestVerdict } from
 import { CWE_NUMBER_RE, impactStepsFromStepsOut, receiptVulnClassFor, typedRunnerDecision, vulnClassForImpactClass } from '../../kernel/floor/engine-verdicts.ts'
 import type { BuiltReplayReceipt } from '../../kernel/floor/engine-verdicts.ts'
 import { cacheBusterValueRegex, containsDestructivePayload, extractCacheBusterParam } from '../../../replay-spec.ts'
-import type { AuthMutation, DeclarativeReplaySpec, FloorRecipeEnvelope } from '../../../replay-spec.ts'
+import type { AuthMutation, DeclarativeReplaySpec, FloorRecipeEnvelope, ReplayStep } from '../../../replay-spec.ts'
 import type { BrokerExchangeResult, BrokerHttpRequest, RequestBroker, Grant } from '../../boundary/transport/broker.ts'
 import type { CanaryBroker } from '../../boundary/transport/canary-broker.ts'
 import { redactJsonValue } from '../../redact.ts'
@@ -52,7 +52,7 @@ import { recipeRetestResult } from './floor-recipe-engine-results.ts'
 import type { FloorRecipePlan } from './floor-recipe-engine-results.ts'
 import { evaluateRunnerOobReceipt, makeRunnerRecorder, runnerAlphaToken, runnerBase64urlJson, runnerFiveDigitPrime, runnerHandleError, runnerResult, runnerSecrets } from './floor-recipe-engine-runner-support.ts'
 import type { LegacySpecRunnerContext } from './floor-recipe-engine-runner-support.ts'
-import { defaultRequireControlNonError, extractVariables, inconclusiveResult, interpolateValue, isUnexpectedErrorStatus, retiredFloorRecipeResult, stepToBrokerRequest } from './floor-recipe-engine-replay-steps.ts'
+import { defaultRequireControlNonError, inconclusiveResult, interpolateValue, isUnexpectedErrorStatus, retiredFloorRecipeResult, stepToBrokerRequest } from './floor-recipe-engine-replay-steps.ts'
 
 // Stable engine surface re-exported from the confirmation kernel (definitions live in `kernel/floor/*`).
 export { CWE_TO_RECEIPT_CLASS, RECEIPT_EXEMPT_HOST_SPEC_KINDS, impactStepsFromStepsOut, isReceiptExemptHostSpec, receiptVulnClassFor } from '../../kernel/floor/engine-verdicts.ts'
@@ -70,7 +70,7 @@ export type { FloorRecipePlan } from './floor-recipe-engine-results.ts'
 export { runStaticAstProofRecipe } from './floor-recipe-engine-runner-support.ts'
 export type { LegacySpecRunnerContext } from './floor-recipe-engine-runner-support.ts'
 export {
-  RETIRED_LEGACY_SPEC_KINDS, RETIRED_LEGACY_SPEC_REASON, defaultRequireControlNonError, extractVariables, inconclusiveResult,
+  RETIRED_LEGACY_SPEC_KINDS, RETIRED_LEGACY_SPEC_REASON, defaultRequireControlNonError, inconclusiveResult,
   isUnexpectedErrorStatus, retiredFloorRecipeResult, retiredLegacyResult, stepToBrokerRequest,
 } from './floor-recipe-engine-replay-steps.ts'
 
@@ -868,6 +868,55 @@ export async function runAuthProtocolProofRecipe(
     return runnerHandleError(err, ctx, exchanges, exchangeIds, basePayload)
   } finally {
     await canarySession?.close()
+  }
+}
+
+function readJsonPath(obj: unknown, path: string): string | null {
+  const clean = path.replace(/^\$\.?/, '')
+  const segments = clean.split('.').filter(Boolean)
+  let cur: unknown = obj
+  for (const seg of segments) {
+    if (cur === null || cur === undefined) return null
+    const arrayMatch = seg.match(/^([a-zA-Z0-9_-]*)\[(\d+)\]$/)
+    if (arrayMatch) {
+      const [, key, idxStr] = arrayMatch
+      if (key) cur = (cur as Record<string, unknown>)[key]
+      if (!Array.isArray(cur)) return null
+      cur = cur[Number(idxStr)]
+    } else if (typeof cur === 'object') {
+      cur = (cur as Record<string, unknown>)[seg]
+    } else {
+      return null
+    }
+  }
+  if (cur === null || cur === undefined) return null
+  return typeof cur === 'string' ? cur : JSON.stringify(cur)
+}
+
+export function extractVariables(step: ReplayStep, exchange: BrokerExchangeResult, vars: Record<string, string>) {
+  for (const rule of step.extract ?? []) {
+    let extracted: string | null = null
+    if (rule.from === 'status') {
+      extracted = String(exchange.status)
+    } else if (rule.from === 'header') {
+      extracted = exchange.respHeaders[rule.selector.toLowerCase()] ?? null
+    } else if (rule.from === 'json') {
+      try {
+        const parsed = JSON.parse(exchange.body) as unknown
+        extracted = readJsonPath(parsed, rule.selector)
+      } catch {
+        extracted = null
+      }
+    } else if (rule.from === 'regex') {
+      try {
+        const re = new RegExp(rule.selector)
+        const m = exchange.body.match(re)
+        extracted = m ? (m[1] ?? m[0] ?? null) : null
+      } catch {
+        extracted = null
+      }
+    }
+    if (extracted !== null) vars[rule.varName] = extracted.slice(0, 512)
   }
 }
 
