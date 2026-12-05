@@ -179,8 +179,9 @@ export class SwarmCoordinator {
     this.maxTotalTurns = Math.max(1, opts.maxTotalTurns ?? V9_GLOBAL_TURN_BUDGET_DEFAULTS.minTurns)
     // High-signal modules (white-box role-guard leads, Server Actions, tRPC / GraphQL mutations) rank into wave 0.
     this.units = planSwarmWorkUnits(opts.origins, opts.routes, swarmModuleSignals(opts.knowledge))
-    if (opts.signal?.aborted) this.abort.abort()
-    opts.signal?.addEventListener('abort', () => this.abort.abort(), { once: true })
+    // External run abort drains the queue (not just the signal) so `whenIdle()` resolves instead of hanging.
+    if (opts.signal?.aborted) this.stop()
+    else opts.signal?.addEventListener('abort', () => this.externalAbort(), { once: true })
     this.host = {
       blackboard: this.blackboard,
       knowledge: opts.knowledge,
@@ -210,6 +211,7 @@ export class SwarmCoordinator {
       charBudgetHit: briefing.charBudgetHit,
       graphqlMounts: [...this.opts.knowledge.surface.graphqlMounts],
     })
+    if (this.abort.signal.aborted) return this.checkIdle()
     this.startMatrixSweep()
     const brief =
       this.opts.scoutBrief ??
@@ -251,6 +253,16 @@ export class SwarmCoordinator {
     this.pending.length = 0
     this.units.length = 0
     this.checkIdle()
+  }
+
+  private externalAbort(): void {
+    if (!this.abort.signal.aborted) {
+      this.event('swarm.run_aborted', {
+        unitsDropped: this.units.length,
+        pendingDropped: this.pending.length,
+      })
+    }
+    this.stop()
   }
 
   async run(): Promise<SwarmRunResult> {
@@ -428,6 +440,7 @@ export class SwarmCoordinator {
    * A request-scoped (`request_aborted`) termination ends only that worker; the swarm keeps pumping.
    */
   private observeTermination(summary: SwarmWorkerSummary): void {
+    if (summary.stopReason === 'aborted') return this.stop()
     if (summary.stopReason === 'terminated' && summary.terminationReason !== 'request_aborted') {
       if (!this.abort.signal.aborted) {
         this.event('swarm.run_terminated', {

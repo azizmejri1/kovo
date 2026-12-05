@@ -685,6 +685,74 @@ describe('SwarmCoordinator', () => {
     assert.notEqual(terminatedTurn('timed_out'), terminatedTurn('timed_out'))
   })
 
+  it('an external run abort mid-run drains queued units so run() resolves instead of hanging', async () => {
+    const routes = Array.from({ length: 8 }, (_, i) => route(i % 2 ? A : B, 'GET', `/x${i}/items`))
+    const ctl = new AbortController()
+    let calls = 0
+    const driver: SwarmWorkerTurnDriver = async () => {
+      calls += 1
+      if (calls === 2) ctl.abort()
+      return { actions: [{ tool: 'http_send', origin: A }] }
+    }
+    const events: Array<[string, Readonly<Record<string, unknown>>]> = []
+    const result = await withTimeout(
+      runSwarm({
+        runId: 'r-external-abort',
+        origins: [A, B],
+        routes,
+        knowledge: knowledge(routes),
+        driver,
+        executeTool: noTools,
+        transcript: memorySink(),
+        hunterPoolMin: 1,
+        hunterPoolMax: 1,
+        maxTotalTurns: 10_000,
+        maxTurnsPerWorker: 50,
+        signal: ctl.signal,
+        onEvent: (kind, detail) => events.push([kind, detail]),
+      }),
+      2_000,
+      'external abort',
+    )
+    const aborted = events.filter(([kind]) => kind === 'swarm.run_aborted')
+    assert.equal(aborted.length, 1)
+    assert.ok(
+      Number(aborted[0]![1].unitsDropped) >= 3,
+      `unitsDropped=${aborted[0]![1].unitsDropped}`,
+    )
+    assert.ok(result.workers.length <= 2, `workers=${result.workers.length}`)
+    assert.ok(result.workers.every(w => w.stopReason === 'aborted'))
+  })
+
+  it('a pre-aborted external signal resolves run() at once with no workers launched', async () => {
+    const routes = Array.from({ length: 4 }, (_, i) => route(A, 'GET', `/p${i}/items`))
+    const ctl = new AbortController()
+    ctl.abort()
+    let calls = 0
+    const result = await withTimeout(
+      runSwarm({
+        runId: 'r-pre-aborted',
+        origins: [A],
+        routes,
+        knowledge: knowledge(routes),
+        driver: async () => {
+          calls += 1
+          return { actions: [{ tool: 'complete' }] }
+        },
+        executeTool: noTools,
+        transcript: memorySink(),
+        hunterPoolMin: 1,
+        hunterPoolMax: 2,
+        maxTotalTurns: 10_000,
+        signal: ctl.signal,
+      }),
+      2_000,
+      'pre-aborted',
+    )
+    assert.equal(calls, 0)
+    assert.equal(result.workers.length, 0)
+  })
+
   it('opens the stall circuit after 3 consecutive zero-action stalls and drops the remaining queue', async () => {
     const routes = Array.from({ length: 50 }, (_, i) => route(A, 'GET', `/m${i}/items`))
     let driverCalls = 0
