@@ -163,6 +163,7 @@ function harness(repoDir: string, transportGate?: () => Promise<void>): EngineHa
   return {
     events, swarmEvents, timeline, firstTransportMs: () => firstTransportAt, result: () => result,
     seam: over => ({
+      hostRolePremises: [],
       storage: {
         event: (_runId, kind, _message, detail) => { events.push({ kind, ...(detail ? { detail } : {}) }) },
         listEndpoints: () => [],

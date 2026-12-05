@@ -236,6 +236,12 @@ class SwarmEngineSession implements Option7ToolContext {
         ...(this.deps.policyLeads ? { policyLeads: this.deps.policyLeads } : {}),
         ...(this.deps.sdlOperations ? { sdlOperations: this.deps.sdlOperations } : {}),
         ...(this.deps.runtimeServerActions ? { serverActions: this.deps.runtimeServerActions } : {}),
+        // Turn-1 parity with `--no-llm`: the sweep's tenant-header planner merges ledger-observed names, and the kernel
+        // binds the session's full host role premises (not only the missing-guard leads).
+        ...(this.deps.personaLedger
+          ? { observedTenantHeaders: this.deps.personaLedger.listTenantHeaders().map(h => h.headerName) }
+          : {}),
+        hostRolePremises: this.deps.hostRolePremises,
       })
       this.deps.onEvent?.('swarm.knowledge_index.built', `AppKnowledgeIndex built (${knowledge.entries.length} entries)`, {
         entries: knowledge.entries.length,

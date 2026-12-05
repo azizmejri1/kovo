@@ -215,19 +215,39 @@ describe('Turn-1 Action/World Briefing', () => {
     assert.ok(index.entries.some(e => e.kind === 'tenant_header' && e.symbol === 'x-team-id'))
   })
 
-  it('bounds every section and counts each dropped row; an empty surface renders nothing', () => {
+  it('scales with the one-page budget, counts each dropped row, and never crowds out a small section', () => {
     const many = Array.from({ length: 40 }, (_, i) =>
       route('POST', `/api/trpc/proc${String(i).padStart(2, '0')}.run`),
     )
-    const big = buildAppKnowledgeIndex({ routes: many })
-    assert.equal(big.briefingStats.listed.trpc_procedures, 10)
-    assert.equal(big.briefingStats.truncated.trpc_procedures, 30)
-    assert.ok(big.turnOneBriefing.includes('- …+30 more'))
-    const tight = buildAppKnowledgeIndex({ routes: many, maxBriefingChars: 400 })
-    assert.equal(tight.briefingStats.charBudgetHit, true)
-    assert.ok(tight.turnOneBriefing.length <= 400)
-    const { listed, truncated } = tight.briefingStats
-    assert.equal(listed.trpc_procedures + truncated.trpc_procedures, 40)
+    // No fixed row micro-cap: a section renders in full while the page budget remains.
+    const roomy = buildAppKnowledgeIndex({ routes: many })
+    assert.equal(roomy.briefingStats.listed.trpc_procedures, 40)
+    assert.equal(roomy.briefingStats.charBudgetHit, false)
+    for (const maxMapChars of [900, 1_600]) {
+      const tight = buildAppKnowledgeIndex({
+        routes: many,
+        observedTenantHeaders: ['x-org-id'],
+        maxMapChars,
+      })
+      const { listed, truncated, charBudgetHit, chars } = tight.briefingStats
+      assert.equal(charBudgetHit, true, `budget ${maxMapChars}`)
+      assert.ok(tight.turnOneBriefing.length <= maxMapChars, `budget ${maxMapChars}`)
+      assert.equal(chars, tight.turnOneBriefing.length)
+      assert.equal(listed.trpc_procedures + truncated.trpc_procedures, 40)
+      assert.ok(tight.turnOneBriefing.includes(`- …+${truncated.trpc_procedures} more`))
+      // The one-row tenant section after the large tRPC section is still listed (round-robin allocation).
+      assert.equal(listed.tenant_headers, 1, `budget ${maxMapChars}`)
+    }
+    // Below the page floor whole sections drop, still fully counted.
+    const floor = buildAppKnowledgeIndex({
+      routes: many,
+      observedTenantHeaders: ['x-org-id'],
+      maxMapChars: 1,
+    })
+    assert.ok(floor.turnOneBriefing.length <= 400)
+    const f = floor.briefingStats
+    assert.equal(f.listed.trpc_procedures + f.truncated.trpc_procedures, 40)
+    assert.equal(f.listed.tenant_headers + f.truncated.tenant_headers, 1)
     const empty = buildAppKnowledgeIndex({ routes: [route('GET', '/healthz')] })
     assert.equal(empty.turnOneBriefing, '')
     assert.equal(empty.briefingStats.chars, 0)
@@ -318,6 +338,56 @@ describe('agentic vs --no-llm protocol-surface seam parity', () => {
     })
     assert.ok(slots.length > 0, 'floor plans tenant-header swap slots')
     for (const s of slots) assert.ok(names.has(s.tenantHeaderSwap!.headerName), s.slotId)
+  })
+
+  it('ledger-observed tenant headers and the full session host role premises reach the briefing', () => {
+    const sessionPremises = [
+      ...buildHostRolePremisesFromPolicy(
+        bindServerActionsToPolicyLeads(LEADS, mergeServerActions(ACTIONS)).map(l => l.rolePremise),
+      ),
+      {
+        kind: 'role_defining_mutation',
+        hostVerified: true,
+        operationKey: 'POST /api/members/promote',
+        requiredRole: 'owner',
+        effectKind: 'role_change',
+        changedField: 'role',
+      } as const,
+    ]
+    const wired = buildAppKnowledgeIndex({
+      routes: ROUTES,
+      authXRay,
+      policyLeads: LEADS,
+      sdlOperations: SDL,
+      serverActions: ACTIONS,
+      observedTenantHeaders: ['X-Workspace-Id', 'authorization'],
+      hostRolePremises: sessionPremises,
+    })
+    const names = wired.surface.tenantHeaders.map(h => h.headerName)
+    assert.deepEqual(
+      names,
+      ['x-team-id', 'x-workspace-id'],
+      'observed names merge; non-tenant headers drop',
+    )
+    assert.ok(wired.turnOneBriefing.includes('x-workspace-id observed on live persona traffic'))
+    for (const p of sessionPremises) {
+      const row = wired.surface.rolePremises.find(
+        r => r.operationKey === p.operationKey && r.requiredRoles.includes(p.requiredRole),
+      )
+      assert.ok(row, `session premise ${p.operationKey}`)
+    }
+    // Lead-covered premises are not duplicated; the uncovered one is added as a session premise.
+    const extra = wired.surface.rolePremises.filter(r => r.source === 'session_premise')
+    assert.deepEqual(
+      extra.map(r => r.operationKey),
+      ['POST /api/members/promote'],
+    )
+    assert.ok(
+      wired.turnOneBriefing.includes(
+        'host-verified POST /api/members/promote requires owner (role_defining_mutation, high)',
+      ),
+    )
+    assert.ok(wired.entries.some(e => e.kind === 'role_premise' && e.id === extra[0]!.leadId))
   })
 
   it('the session-level surface (recorded by both turn sources) equals the agentic briefing surface', () => {

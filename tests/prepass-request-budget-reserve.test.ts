@@ -186,6 +186,7 @@ async function runEngine(phase0Spent: number) {
   const turns: number[] = [],
     events: string[] = []
   const deps: Option7EngineDeps = {
+    hostRolePremises: [],
     runId: `run_prepass_reserve_${phase0Spent}`,
     routes: ROUTES,
     principals: PRINCIPALS,

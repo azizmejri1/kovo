@@ -73,6 +73,7 @@ test('1+2: Option 7 turns persist to the worker session sqlite and round-trip th
       const observed: Option7TurnRecord[] = []
       let seq = 0
       const ok = await maybeRunV9Option7Engine({
+        hostRolePremises: [],
         storage,
         v9TurnDriver: driver,
         v9Transport: async () => ({ status: 200, exchangeId: `ex_${++seq}`, bodyText: `{"orders":[],"session":"${NAMED_SECRET}"}` }),

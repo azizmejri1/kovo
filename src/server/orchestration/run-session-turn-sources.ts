@@ -121,6 +121,8 @@ function recordSessionProtocolSurface(session: RunSession): void {
     policyLeads: session.policyLeads,
     sdlOperations: session.sdlOperations,
     serverActions: session.runtimeServerActions,
+    observedTenantHeaders: session.personaLedger.listTenantHeaders().map(h => h.headerName),
+    hostRolePremises: session.hostRolePremises,
     repoDir: session.repoDir,
   })
   const detail = {
@@ -235,8 +237,8 @@ async function driveMatrixSweep(session: RunSession): Promise<MatrixNoLlmRunSumm
     elapsedMs: 0,
   }
   let completedCleanly = false
-  recordSessionProtocolSurface(session)
   try {
+    recordSessionProtocolSurface(session)
     if (session.approvedOrigins.length > 0 && !signal.aborted) {
       // ONE authoritative pipeline for BOTH modes (enrich -> seed -> pre-sweep FK confirm -> sweep -> kernel confirm) over the run's registry + breaker.
       const out = await runOption7MatrixSweepPipeline({

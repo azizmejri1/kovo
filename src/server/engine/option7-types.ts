@@ -37,6 +37,7 @@ import type { SwarmQuarantineView, SwarmRunResult } from './swarm-coordinator.ts
 import type { InvestigatorAction, Option7ToolMixCounts } from './tools/index.ts'
 import type { VerifyFindingArgs, VerifyFindingOutcome } from './tools/verify-finding.ts'
 import type { WireTemplateCatalog } from './wire-template-catalog.ts'
+import type { IntraTenantRolePremise } from '../verify/inline/live-tenancy-verifier.ts'
 
 export type { InvestigatorAction, Option7ToolMixCounts }
 
@@ -184,6 +185,8 @@ export interface Option7EngineDeps {
   readonly oracleHandlers?: Option7OracleHandlers | null
   readonly dataAccessObligations?: readonly DataAccessObligation[]
   readonly policyLeads?: readonly MissingRoleGuardLead[]
+  /** The session's full host role premises (Turn-1 briefing parity with the `--no-llm` floor). */
+  readonly hostRolePremises: readonly IntraTenantRolePremise[]
   readonly sdlOperations?: readonly GraphqlSdlOperation[]
   readonly wireCatalog?: WireTemplateCatalog | null
   readonly personaLedger?: PersonaObjectLedger | null
