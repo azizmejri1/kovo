@@ -106,7 +106,7 @@ test('2. Tier-2 synthesis offers exactly submit_verify_script + complete (expand
   assert.equal(seen[0]!.expand, false)
   assert.deepEqual([...seen[0]!.toolNames], [...TIER2_SYNTHESIS_TOOL_NAMES])
   assert.deepEqual(option7ActiveTools(seen[0]!.toolNames, false).map(t => t.name).sort(), ['complete', 'submit_verify_script'])
-  assert.ok(option7ActiveTools(seen[0]!.toolNames).some(t => t.name === 'prove_boundary'), 'default (expand) turns keep the companion surface')
+  assert.ok(option7ActiveTools(seen[0]!.toolNames).some(t => t.name === 'run_experiment'), 'default (expand) turns keep the companion surface')
 })
 
 test('3. Lead Market sweep writes through the durable FrontierStore when frontierStore is passed', async () => {
@@ -132,14 +132,14 @@ test('4. hunters: prove_hypothesis offered only with its host, exact tool set, u
     turnDriver: async (req: Option7TurnRequest) => { requests.push(req); return (req.turn === 1 ? turnOne : [{ tool: 'complete', summary: 'done' }]) as never },
   })
   const send = { tool: 'http_send', callId: 'c2', principalId: 'org_b_owner', origin: ORIGIN, method: 'GET', path: '/api/items/7' }
-  const mixed = await hunt([{ tool: 'prove_boundary', callId: 'c1' }, send])
+  const mixed = await hunt([{ tool: 'prove_hypothesis', callId: 'c1' }, send])
   assert.ok(requests.every(r => r.expand === false), 'hunter turns request their exact executable tool set')
-  assert.ok(!requests[0]!.toolNames.includes('prove_boundary'))
+  assert.ok(!requests[0]!.toolNames.includes('prove_hypothesis'))
   const reply = requests[1]!.messages.find((m: ContextMessage) => m.role === 'tool' && m.name === 'c1')
   assert.ok(reply && JSON.parse(reply.content).errorCode === 'TOOL_NOT_OFFERED', 'an unoffered call in a mixed turn gets a typed refusal, never a silent drop')
   assert.equal(liveCalls, 1, 'the offered sibling call still executes')
   assert.deepEqual({ stop: mixed.summaries[0]!.stopReason, notOffered: mixed.summaries[0]!.notOfferedCalls }, { stop: 'settled', notOffered: 1 })
-  const onlyUnoffered = await hunt([{ tool: 'prove_boundary', callId: 'c3' }])
+  const onlyUnoffered = await hunt([{ tool: 'prove_hypothesis', callId: 'c3' }])
   assert.deepEqual({ stop: onlyUnoffered.summaries[0]!.stopReason, notOffered: onlyUnoffered.summaries[0]!.notOfferedCalls }, { stop: 'no_tool_calls', notOffered: 1 }, 'an all-unoffered turn ends the session (counted) without burning another turn')
 })
 

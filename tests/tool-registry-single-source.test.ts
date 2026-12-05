@@ -57,7 +57,6 @@ test('ONE verdict set feeds the coordinator, the VerdictGate alias, hunters and 
   assert.equal(COORDINATOR_VERDICT_TOOLS, VERDICT_TOOLS)
   assert.equal(VERDICT_TOOL_NAMES, VERDICT_TOOLS)
   assert.deepEqual([...VERDICT_TOOLS].sort(), [
-    'prove_boundary',
     'prove_hypothesis',
     'run_experiment',
     'submit_verify_script',
@@ -128,7 +127,6 @@ test('hunter surfaces derive from the registry audiences', () => {
     'http_send',
     'inspect_exchange',
     'mint_canary',
-    'prove_boundary',
     'prove_hypothesis',
     'race_burst',
     'run_experiment',
@@ -197,7 +195,7 @@ test('toolOutcomeOf reads the structured top-level verdict, never a nested subst
   )
   const nested = JSON.stringify({ verified: false, kernel: { verified: true, confirmed: true } })
   assert.equal(
-    toolOutcomeOf('prove_boundary', nested).verdict,
+    toolOutcomeOf('prove_hypothesis', nested).verdict,
     'rejected',
     'a nested kernel field never confirms a rejected proof',
   )

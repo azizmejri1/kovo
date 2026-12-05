@@ -89,9 +89,12 @@ const OPERATION_KEYS: ReadonlySet<string> = new Set(Object.keys((operationSchema
 const ENVELOPE_KEYS: ReadonlySet<string> = new Set(['tool', 'callId'])
 
 /** Proof-hosting tools and the companions that ride with them (zero-wire inspection, direct adjudication, host experiments). */
-const PROOF_COMPANIONS: Readonly<Record<string, readonly string[]>> = { verify_chain: ['inspect_exchange', 'verify_claim', 'prove_boundary'], submit_verify_script: ['run_experiment', 'prove_boundary'] }
+const PROOF_COMPANIONS: Readonly<Record<string, readonly string[]>> = {
+  verify_chain: ['inspect_exchange', 'verify_claim'], submit_verify_script: ['run_experiment'],
+}
 /** Canonical static proof surface (fixed order): every proof host + every companion + `prove_hypothesis`. */
-const STATIC_PROOF_SURFACE: readonly string[] = ['verify_chain', 'submit_verify_script', 'inspect_exchange', 'verify_claim', 'prove_boundary', 'run_experiment', PROVE_HYPOTHESIS_TOOL]
+const NO_COMPILER_HINT = 'Plan is synthesizable but no proof compiler is wired; use verify_chain or run_experiment.'
+const STATIC_PROOF_SURFACE: readonly string[] = ['verify_chain', 'submit_verify_script', 'inspect_exchange', 'verify_claim', 'run_experiment', PROVE_HYPOTHESIS_TOOL]
 const STATIC_PROOF_SET: ReadonlySet<string> = new Set(STATIC_PROOF_SURFACE)
 
 /**
@@ -326,7 +329,7 @@ export async function runProveHypothesisCall(ctx: ProveHypothesisToolContext, as
   const parsed = parseProveHypothesisArgs(action, ctx)
   if (!parsed.ok) return refuse(parsed.reject.errorCode, parsed.reject.reasonCode, parsed.reject.message, REJECT_HINTS[parsed.reject.reasonCode], { fields: parsed.reject.fields })
   const host = ctx.host, spec = parsed.spec
-  if (!host || (!host.run && !host.factory)) return refuse('PROVE_HYPOTHESIS_UNAVAILABLE', 'compiler_unavailable', 'prove_hypothesis has no proof compiler or entity factory on this run.', 'Use prove_boundary for this authz boundary.')
+  if (!host || (!host.run && !host.factory)) return refuse('PROVE_HYPOTHESIS_UNAVAILABLE', 'compiler_unavailable', 'prove_hypothesis has no proof compiler or entity factory on this run.', 'Use verify_chain or run_experiment for this authz boundary.')
   const planId = nextPlanId(host, spec), plan = buildProofPlan(spec, planId)
   const settle = (out: ProveHypothesisCallOutcome): ProveHypothesisCallOutcome => {
     emitEvent(sink, PROVE_HYPOTHESIS_CALLED_EVENT, `prove_hypothesis ${spec.hypothesisClass}: ${out.status} (${out.reasonCode})`, { caller, hypothesisClass: spec.hypothesisClass, status: out.status, reasonCode: out.reasonCode, verified: out.confirmed, ...(out.findingId ? { findingId: out.findingId } : {}) })
@@ -335,7 +338,15 @@ export async function runProveHypothesisCall(ctx: ProveHypothesisToolContext, as
   if (!host.run) { // standalone: plan + entity-recipe precondition only (zero wire traffic)
     const synthesizable = Boolean(host.factory?.recipeFor(spec.entityKind)) || (spec.worldSeedRefs?.length ?? 0) > 0
     const reasonCode = synthesizable ? 'compiler_unavailable' : 'no_recipe'
-    return settle({ confirmed: false, status: 'dry_run', reasonCode, payload: { ok: true, tool: PROVE_HYPOTHESIS_TOOL, dryRun: true, planId, hypothesisClass: spec.hypothesisClass, status: synthesizable ? 'inconclusive' : 'precondition_unsynthesizable', reasonCode, verified: false, wireSent: false, entityKind: spec.entityKind, steps: plan.steps.map(stepView), hint: synthesizable ? 'Plan is synthesizable but no proof compiler is wired; use prove_boundary.' : `No create recipe is known for entity kind '${spec.entityKind}': record one victim create via http_send (or pass worldSeedRefs) and retry.` } })
+    const hint = synthesizable
+      ? NO_COMPILER_HINT
+      : `No create recipe is known for entity kind '${spec.entityKind}': record one victim create via http_send `
+        + '(or pass worldSeedRefs) and retry.'
+    return settle({ confirmed: false, status: 'dry_run', reasonCode, payload: {
+      ok: true, tool: PROVE_HYPOTHESIS_TOOL, dryRun: true, planId, hypothesisClass: spec.hypothesisClass,
+      status: synthesizable ? 'inconclusive' : 'precondition_unsynthesizable', reasonCode, verified: false, wireSent: false,
+      entityKind: spec.entityKind, steps: plan.steps.map(stepView), hint,
+    } })
   }
   const result = await host.run(spec, { planId, plan, factory: host.factory ?? null, asset })
   if (result.planId !== planId || result.hypothesisClass !== spec.hypothesisClass) return refuse('COMPILER_CONTRACT_VIOLATION', 'plan_mismatch', 'prove_hypothesis compiler returned a verdict for a different plan; it was discarded.', 'Retry once; report if it persists.', { planId })
@@ -425,7 +436,7 @@ const AUTHZ_VERIFY_CHAIN_ORACLES: ReadonlySet<string> = new Set(['tenancy_canary
  * With a wired Proof Compiler, a model-issued single-hop authz `verify_chain` gets a typed `use_prove_hypothesis`
  * redirect (zero wire) instead of hand-stitched transcript adjudication. Returns null when the call must proceed
  * (no compiler, or not a direct authz oracle). Host-internal verify_chain calls
- * (`prove_boundary`, `verify_claim`) never pass through here.
+ * (`verify_claim`) never pass through here.
  */
 export function redirectAuthzVerifyChain(host: ProveHypothesisHost | null | undefined, action: unknown): string | null {
   if (!host?.run || !isPlainRecord(action)) return null

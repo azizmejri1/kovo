@@ -190,29 +190,6 @@ export const RUN_EXPERIMENT_TOOL = {
     ),
   }),
 } satisfies Tool
-export const PROVE_BOUNDARY_TOOL = {
-  name: 'prove_boundary' as const,
-  description:
-    'PREFERRED 1-call authz boundary proof (replaces manual canary/arm/readback choreography and submit_verify_script for bola / bfla / cross_tenant_write / secondary_fk_bola / field_scope_rls). The HOST mints fresh kovo_tc_ canaries, injects persona credentials, runs the ' +
-    'victim create -> attacker probe -> anon control -> victim readback transcript twice (fresh entity + fresh canary on pass 2) and only then asks the confirmation kernel. victimMint creates a victim-owned entity and MUST embed {{canary}} in its body; targetOp (and ' +
-    'optional readbackOp, default = targetOp as the victim) MUST address it via {{entityId}}. dialect: rest | graphql | trpc | rsc (rsc needs a next-action header). Never pass Cookie/Authorization headers. idField / canaryField name the id and canary keys in responses ' +
-    '(defaults id / canary).',
-  parameters: obj({
-    dialect: str(),
-    vulnClass: str(),
-    victimPersona: opt(str()),
-    attackerPersona: opt(str()),
-    anonPersona: opt(str()),
-    origin: opt(str()),
-    victimMint: obj({ method: str(), path: str(), headers: opt(map(str())), body: opt(str()) }),
-    targetOp: obj({ method: str(), path: str(), headers: opt(map(str())), body: opt(str()) }),
-    readbackOp: opt(
-      obj({ method: str(), path: str(), headers: opt(map(str())), body: opt(str()) }),
-    ),
-    idField: opt(str()),
-    canaryField: opt(str()),
-  }),
-} satisfies Tool
 export const CHECK_CANARY_TOOL = {
   name: 'check_canary' as const,
   description:
@@ -426,7 +403,6 @@ const TOOL_SPECS = [
   def(INSPECT_EXCHANGE_TOOL, 'read', LIVE, null, { promptRule: INSPECT_EXCHANGE_RULE }),
   def(VERIFY_CLAIM_TOOL, 'verdict', LIVE, 'lazy', { promptRule: VERIFY_CLAIM_RULE }),
   def(RUN_EXPERIMENT_TOOL, 'verdict', LIVE, 'lazy', { promptRule: RUN_EXPERIMENT_RULE }),
-  def(PROVE_BOUNDARY_TOOL, 'verdict', LIVE, 'lazy'),
   def(PROVE_HYPOTHESIS_PI_TOOL, 'verdict', LIVE, 'lazy'),
   def(READ_APP_FILES_TOOL, 'read', ['auditor'], null),
   def(SUBMIT_WHITEBOX_HYPOTHESES_TOOL, 'control', ['one_shot'], null),

@@ -76,9 +76,8 @@ export const HUNTER_LIVE_TOOL_NAMES = toolNamesFor('hunter_live')
 
 /**
  * Live tools a run can actually execute for full-duplex hunters: the offered investigator tools, `verify_claim` /
- * `run_experiment` only with their host handlers, `prove_boundary` wherever its verdict hosts (`verify_chain` /
- * `submit_verify_script`) are offered (it is their 1-call host-choreographed companion), and `prove_hypothesis` beside a
- * verdict host when its Proof Compiler host is wired. Hunter turns request this
+ * `run_experiment` only with their host handlers, and `prove_hypothesis` (the 1-call host-choreographed boundary proof)
+ * beside a verdict host (`verify_chain` / `submit_verify_script`) when its Proof Compiler host is wired. Hunter turns request this
  * exact set with `expand: false`, so the model never sees a tool the hunter cannot execute.
  */
 export function offeredHunterLiveTools(
@@ -87,7 +86,10 @@ export function offeredHunterLiveTools(
 ): string[] {
   const hostsProof = activeToolNames.includes('verify_chain') || activeToolNames.includes('submit_verify_script')
   const proveHypothesis = hostsProof && handlers.proveHypothesis === true
-  const offered = new Set([...activeToolNames, 'inspect_exchange', ...(handlers.verifyClaim ? ['verify_claim'] : []), ...(handlers.runExperiment ? ['run_experiment'] : []), ...(hostsProof ? ['prove_boundary'] : []), ...(proveHypothesis ? [PROVE_HYPOTHESIS_TOOL] : [])])
+  const offered = new Set([
+    ...activeToolNames, 'inspect_exchange', ...(handlers.verifyClaim ? ['verify_claim'] : []),
+    ...(handlers.runExperiment ? ['run_experiment'] : []), ...(proveHypothesis ? [PROVE_HYPOTHESIS_TOOL] : []),
+  ])
   return HUNTER_LIVE_TOOL_NAMES.filter(t => offered.has(t))
 }
 const HUNTER_CONTROL_TOOL_NAMES = toolNamesFor('hunter_control')
