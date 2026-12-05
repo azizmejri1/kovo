@@ -378,8 +378,8 @@ export function decodeGraphqlRequest(req: ProtocolRequestView): CodecRequestMatc
     for (const [k, v] of Object.entries(vars)) setOwn(args, `${prefix}${k}`, v)
     argSlots.push(...slotsFromRecord(vars, location, prefix))
   })
-  // Truncated/overflowed slots fail closed via `truncated` + opId (never a phantom write); hash-only persisted reads need GET + a well-formed sha256.
-  const isReadOperation = pairs.every(p => (p.op ? p.op.type === 'query' : req.method === 'GET' && SHA256_RE.test(p.env.persistedHash ?? '')))
+  // Overflow is never a read (tail may hide a write; cf. jsonrpc-ws), slots fail closed via `truncated`; hashed reads need GET + sha256.
+  const isReadOperation = !overflow && pairs.every(p => (p.op ? p.op.type === 'query' : req.method === 'GET' && SHA256_RE.test(p.env.persistedHash ?? '')))
   // Position-preserving batch opId so slot swaps (`[getRecord, preview]` vs `[preview, getRecord]`) never collide.
   const opId = isBatch ? `gql:batch:[${subOperations.join('|')}]${overflow ? ':overflow' : ''}` : subOperations[0]!
   return { opId, isReadOperation, ...(isBatch ? { isBatch: true, subOperations } : {}), args, argSlots }

@@ -16,7 +16,7 @@ import {
 } from '../src/server/engine/matrix-sweep-confirm.ts'
 import { planProtocolMatrixSlots } from '../src/server/engine/matrix-sweep-protocol-slots.ts'
 import {
-  extractNextChunkUrlsFromHtml, extractServerActionParamShapesFromRepo, extractServerActionRefsFromJs,
+  extractNextChunkUrlsFromHtml, scanChunkUrlTokens, extractServerActionParamShapesFromRepo, extractServerActionRefsFromJs,
   hydrateServerActionBody, inferPagePathFromChunkUrl, MAX_NEXT_CHUNK_FETCHES,
 } from '../src/server/engine/next-action-hydrate.ts'
 import { PersonaObjectLedger, type PersonaObjectEntry } from '../src/server/engine/persona-object-ledger.ts'
@@ -456,4 +456,26 @@ export async function createApiKeyAction(input: { environmentId: string; label: 
     assert.equal(clean.confirmed.length, 0, `${flow} clean twin must emit 0 confirmed outcomes (0 FP)`)
     assert.equal(clean.anomaliesFound, 0, `${flow} clean twin must yield 0 anomalies (0 FP)`)
   }
+})
+
+test('NAH-1: chunk URL extraction is linear on adversarial marker repetitions and matches the legacy regex semantics', () => {
+  const origin = 'http://127.0.0.1:4321'
+  const adversarial = '/_next/static/chunks/'.repeat(24_000)
+  for (const html of [adversarial, `${adversarial}x.js`, `https://a${adversarial}`]) {
+    const started = performance.now()
+    extractNextChunkUrlsFromHtml(html, origin)
+    const elapsed = performance.now() - started
+    assert.ok(elapsed < 50, `chunk scan took ${elapsed.toFixed(1)}ms on a ${html.length}-char adversarial page`)
+  }
+  // Behavior parity with the retired regex on ordinary markup (relative, absolute, query, case, .json tail).
+  const legacy = /(?:https?:\/\/[^"'`<>\\\s]+)?\/_next\/static\/chunks\/[^"'`<>\\\s]+\.js(?:\?[^"'`<>\\\s]*)?/gi
+  const sample = [
+    '<script src="/_next/static/chunks/app/page-1.js?v=2"></script>',
+    `<link href='${origin}/_next/static/chunks/app/a/layout-9.js'>`,
+    '<script src=/_NEXT/static/chunks/Upper.JS></script>',
+    '"/_next/static/chunks/data.json"',
+    'x=/_next/static/chunks/.js y=/_next/static/chunks/a.jsx',
+    '"https:///_next/static/chunks/b.js"',
+  ].join('\n')
+  assert.deepEqual(scanChunkUrlTokens(sample), sample.match(legacy) ?? [])
 })
