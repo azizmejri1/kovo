@@ -5,317 +5,63 @@
  *     clean-twin readback -> variant write with restricted leaf + unique email rotation -> after
  *     readback) whenever the investigator cites 1 variant exchange or identical-body exchanges.
  *   - `csrf` (`evaluateCsrfBypass`): injects a host-minted high-entropy token (`kovo_csrf_<20hex>`)
- *     into the mutable free-text string leaf when the recorded value lacks sufficient entropy, then
- *     replays the full 5-arm bracket (valid same-origin control, anonymous unauth control, before
- *     readback, cross-origin token-stripped probe, after readback).
+ *     into the free-text leaf of a JSON or form-encoded write, then replays the full 5-arm bracket
+ *     (valid same-origin control, anonymous unauth control, before readback, cross-origin
+ *     token-stripped probe, after readback).
+ *   - `prototype_pollution` (`evaluateAuthorityTwinMassAssign`, PP class): benign twin without the
+ *     prototype segment vs. a variant writing a host-minted `kovo_pp_<20hex>` canary under it.
+ * `csrf` / `prototype_pollution` return a structured `ChoreoOutcome` (never a silent static fallback).
  *
  * Pure structural logic (zero app-specific vocabulary/regexes, depth bounded by
  * `VERIFY_PAYLOAD_MAX_LEAF_DEPTH`); every verdict still comes from the untouched confirmation kernel.
  */
-import { createHash, randomBytes } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import { HostFactLog, type HostExchangeFact } from '../../host-fact-log.ts'
-import { VERIFY_PAYLOAD_MAX_LEAF_DEPTH } from '../../run-safety-budgets.ts'
 import { ANTI_FORGERY_BODY_KEYS } from '../inline/choreograph-primitives.ts'
 import type { NonAuthzCustodyRequest } from '../inline/non-authz-dispatch.ts'
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
 import { parseJsonSafe } from '../inline/verify-prove-handlers-shared.ts'
-
-export type JsonScalar = string | number | boolean
-export type ScalarLeaf = readonly [readonly string[], JsonScalar]
+import {
+  ANTI_FORGERY_HEADERS,
+  buildReplayHeaders,
+  cloneJson,
+  decodeRequestBody,
+  deleteJsonPath,
+  EMAIL_SHAPE_RE,
+  encodeBody,
+  isProtoSeg,
+  makeSender,
+  MUTATING_METHODS,
+  parseJsonObj,
+  pathOnly,
+  readJsonPath,
+  resolveReadbackSpec,
+  rotateUniqueEmails,
+  samePath,
+  scalarLeaves,
+  setJsonPath,
+  substituteQueryValues,
+  toProtocolArm,
+  type ScalarLeaf,
+} from './non-authz-choreo-primitives.ts'
 
 export interface NonAuthzChoreoResult {
   readonly request: NonAuthzCustodyRequest
   readonly facts: readonly Readonly<HostExchangeFact>[]
 }
+/** Choreography verdict: the 5-arm custody request, or a structured reason it could not be built (never a fallback). */
+export type ChoreoOutcome =
+  | ({ readonly ok: true } & NonAuthzChoreoResult)
+  | { readonly ok: false; readonly reason: string; readonly hint: string }
+const unavailable = (reason: string, hint: string): ChoreoOutcome => ({ ok: false, reason, hint })
+const TRANSPORT_HINT = 'A choreography arm got no response: retry once the target origin responds.'
 
-export const CREDENTIAL_HEADERS: ReadonlySet<string> = new Set(
-  'authorization proxy-authorization cookie x-api-key x-auth-token'.split(' '),
-)
-
-const ANON_PRINCIPAL = 'anon'
 const CROSS_ORIGIN_VALUE = 'https://cross-origin.example.invalid'
-const MUTATING_METHODS: ReadonlySet<string> = new Set('POST PUT PATCH DELETE'.split(' '))
-const HOP_HEADERS: ReadonlySet<string> = new Set(
-  'host content-length connection transfer-encoding'.split(' '),
-)
-const ANTI_FORGERY_HEADERS: ReadonlySet<string> = new Set(
-  'x-csrf-token x-xsrf-token csrf-token xsrf-token x-csrftoken x-antiforgery-token'.split(' '),
-)
-const EMAIL_SHAPE_RE = /^([^\s@+]+)(?:\+[^\s@]+)?@([^\s@]+\.[^\s@]+)$/
 const SINGLE_TOKEN_RE = /^(?:[a-z0-9]+(?:[_.:-][a-z0-9]+)*|[A-Z0-9]+(?:[_.:-][A-Z0-9]+)*)$/
 const CSRF_CANARY_MIN_CHARS = 12
 const CSRF_CANARY_MIN_UNIQUE = 8
-const CSRF_CANARY_HEX_BYTES = 10
+const CANARY_HEX_BYTES = 10
 const UNIQUE_SUFFIX_HEX_BYTES = 4
-
-/** A JSON body nested past `VERIFY_PAYLOAD_MAX_LEAF_DEPTH`: projection fails closed instead of dropping fields. */
-export class NonAuthzLeafDepthExceededError extends Error {
-  readonly failureCode = 'payload_leaf_depth_exceeded'
-  readonly maxDepth: number
-  constructor(maxDepth: number) {
-    super(`JSON body nests deeper than the ${maxDepth}-level verify leaf ceiling`)
-    this.name = 'NonAuthzLeafDepthExceededError'
-    this.maxDepth = maxDepth
-  }
-}
-
-/** Own-property scalar leaves of a JSON value (arrays indexed); throws past the registered depth ceiling. */
-export function scalarLeaves(
-  node: unknown,
-  path: readonly string[] = [],
-  out: ScalarLeaf[] = [],
-): ScalarLeaf[] {
-  if (typeof node === 'string' || typeof node === 'number' || typeof node === 'boolean')
-    out.push([path, node])
-  else if (node !== null && typeof node === 'object') {
-    const entries = Object.entries(node as Record<string, unknown>)
-    if (entries.length > 0 && path.length >= VERIFY_PAYLOAD_MAX_LEAF_DEPTH)
-      throw new NonAuthzLeafDepthExceededError(VERIFY_PAYLOAD_MAX_LEAF_DEPTH)
-    for (const [k, v] of entries) scalarLeaves(v, [...path, k], out)
-  }
-  return out
-}
-
-export const samePath = (a: readonly string[], b: readonly string[]): boolean =>
-  a.length === b.length && a.every((seg, i) => seg === b[i])
-
-export const isProtoSeg = (seg: string): boolean =>
-  seg === '__proto__' || seg === 'prototype' || seg === 'constructor'
-
-function credentialFingerprint(fact: Readonly<HostExchangeFact>): string | null {
-  const presented = Object.entries(fact.requestHeaders)
-    .filter(([k, v]) => CREDENTIAL_HEADERS.has(k.toLowerCase()) && v.trim().length > 0)
-    .map(([k, v]) => `${k.toLowerCase()}:${v.trim()}`)
-    .sort()
-    .join('\n')
-  const basis = presented || (fact.actor ? `persona:${fact.actor}` : '')
-  return basis ? createHash('sha256').update(basis).digest('hex') : null
-}
-
-export function toProtocolArm(fact: Readonly<HostExchangeFact>) {
-  return {
-    exchangeId: fact.exchangeId,
-    seq: fact.seq,
-    origin: fact.origin,
-    method: fact.method,
-    pathAndQuery: fact.pathAndQuery,
-    status: fact.status ?? 0,
-    requestJson: parseJsonSafe(fact.rawRequestBody ?? ''),
-    responseJson: parseJsonSafe(fact.rawResponseBody ?? ''),
-    principalId: fact.actor ?? null,
-    credentialFingerprint: credentialFingerprint(fact),
-    requestOrigin: fact.requestHeaders.origin ?? fact.requestHeaders.Origin ?? null,
-    startedAtMs: fact.startedAt ?? fact.timestampMs ?? null,
-    endedAtMs:
-      fact.startedAt !== undefined && fact.durationMs !== undefined
-        ? fact.startedAt + fact.durationMs
-        : null,
-  }
-}
-
-const pathOnly = (p: string): string => {
-  const q = p.indexOf('?')
-  return q >= 0 ? p.slice(0, q) : p
-}
-
-const parseJsonObj = (raw: string | null | undefined): Record<string, unknown> | null => {
-  if (!raw) return null
-  try {
-    const parsed = JSON.parse(raw)
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null
-  } catch {
-    return null
-  }
-}
-
-function cloneJson(node: unknown, depth = 0): unknown {
-  if (node === null || typeof node !== 'object') return node
-  if (depth >= VERIFY_PAYLOAD_MAX_LEAF_DEPTH)
-    throw new NonAuthzLeafDepthExceededError(VERIFY_PAYLOAD_MAX_LEAF_DEPTH)
-  if (Array.isArray(node)) return node.map(item => cloneJson(item, depth + 1))
-  const out: Record<string, unknown> = {}
-  for (const [k, v] of Object.entries(node as Record<string, unknown>))
-    out[k] = cloneJson(v, depth + 1)
-  return out
-}
-
-function readJsonPath(root: unknown, path: readonly string[]): { found: boolean; value: unknown } {
-  let cur: unknown = root
-  for (const seg of path) {
-    if (cur === null || typeof cur !== 'object' || !Object.prototype.hasOwnProperty.call(cur, seg))
-      return { found: false, value: undefined }
-    cur = (cur as Record<string, unknown>)[seg]
-  }
-  return { found: true, value: cur }
-}
-
-function setJsonPath(root: Record<string, unknown>, path: readonly string[], value: JsonScalar) {
-  let cur: Record<string, unknown> = root
-  for (let i = 0; i < path.length - 1; i++) {
-    const seg = path[i]!
-    const next = cur[seg]
-    cur =
-      next && typeof next === 'object' && !Array.isArray(next)
-        ? (next as Record<string, unknown>)
-        : ((cur[seg] = {}) as Record<string, unknown>)
-  }
-  cur[path.at(-1)!] = value
-}
-
-function deleteJsonPath(root: Record<string, unknown>, path: readonly string[]) {
-  const parents: Array<[Record<string, unknown>, string]> = []
-  let cur: unknown = root
-  for (let i = 0; i < path.length - 1; i++) {
-    const seg = path[i]!
-    if (!cur || typeof cur !== 'object' || Array.isArray(cur)) return
-    const rec = cur as Record<string, unknown>
-    if (!Object.prototype.hasOwnProperty.call(rec, seg)) return
-    parents.push([rec, seg])
-    cur = rec[seg]
-  }
-  if (!cur || typeof cur !== 'object' || Array.isArray(cur)) return
-  delete (cur as Record<string, unknown>)[path.at(-1)!]
-  for (let i = parents.length - 1; i >= 0; i--) {
-    const [parent, seg] = parents[i]!
-    const child = parent[seg]
-    if (child && typeof child === 'object' && !Array.isArray(child) && !Object.keys(child).length)
-      delete parent[seg]
-  }
-}
-
-function rotateUniqueEmails(
-  obj: Record<string, unknown>,
-  suffix: string,
-  skipPaths: readonly (readonly string[])[] = [],
-): Map<string, string> {
-  const map = new Map<string, string>()
-  for (const [p, v] of scalarLeaves(obj)) {
-    if (typeof v !== 'string' || skipPaths.some(sp => samePath(sp, p))) continue
-    const m = EMAIL_SHAPE_RE.exec(v)
-    if (!m) continue
-    const rotated = `${m[1]}+kovo_${suffix}@${m[2]}`
-    setJsonPath(obj, p, rotated)
-    map.set(v, rotated)
-  }
-  return map
-}
-
-function substituteQueryValues(
-  pathAndQuery: string,
-  replacements: ReadonlyMap<string, string>,
-): string {
-  const qIdx = pathAndQuery.indexOf('?')
-  if (qIdx < 0 || replacements.size === 0) return pathAndQuery
-  const params = new URLSearchParams(pathAndQuery.slice(qIdx + 1))
-  let changed = false
-  for (const [k, v] of params.entries()) {
-    const next = replacements.get(v)
-    if (next !== undefined) {
-      params.set(k, next)
-      changed = true
-    }
-  }
-  return changed ? `${pathAndQuery.slice(0, qIdx)}?${params.toString()}` : pathAndQuery
-}
-
-function buildReplayHeaders(
-  raw: Readonly<Record<string, string>>,
-  opts: {
-    readonly hasJsonBody: boolean
-    readonly stripAntiForgery?: boolean
-    readonly overrideOrigin?: string
-    readonly sameOriginReferer?: string
-  },
-): Record<string, string> {
-  const out: Record<string, string> = {}
-  let hasContentType = false
-  for (const [k, v] of Object.entries(raw)) {
-    const lc = k.toLowerCase()
-    if (HOP_HEADERS.has(lc) || CREDENTIAL_HEADERS.has(lc)) continue
-    if (opts.stripAntiForgery && ANTI_FORGERY_HEADERS.has(lc)) continue
-    if (opts.overrideOrigin && lc === 'origin') continue
-    if (opts.overrideOrigin && lc === 'referer') {
-      if (opts.sameOriginReferer && v.startsWith(opts.sameOriginReferer)) out[k] = v
-      continue
-    }
-    if (lc === 'content-type') hasContentType = true
-    out[k] = v
-  }
-  if (opts.overrideOrigin) out.origin = opts.overrideOrigin
-  if (opts.hasJsonBody && !hasContentType) out['content-type'] = 'application/json'
-  return out
-}
-
-function makeSender(transport: LiveChoreographTransport, log: HostFactLog, origin: string) {
-  return async (
-    method: string,
-    pathAndQuery: string,
-    headers: Readonly<Record<string, string>>,
-    actor: string | null,
-    body?: string,
-    ambientAuth?: HostExchangeFact['ambientAuth'],
-  ): Promise<Readonly<HostExchangeFact> | null> => {
-    const upper = method.toUpperCase()
-    try {
-      const res = await transport({
-        origin,
-        method: upper,
-        path: pathAndQuery,
-        headers,
-        ...(body !== undefined ? { body } : {}),
-        principalId: actor ?? ANON_PRINCIPAL,
-      })
-      return log.recordExchange({
-        exchangeId: res.exchangeId,
-        origin,
-        method: upper,
-        pathAndQuery,
-        status: res.status,
-        requestHeaders: headers,
-        rawRequestBody: body ?? null,
-        responseHeaders: res.headers ?? {},
-        rawResponseBody: res.bodyText ?? null,
-        actor,
-        ...(ambientAuth ? { ambientAuth } : {}),
-      })
-    } catch {
-      return null
-    }
-  }
-}
-
-function resolveReadbackSpec(
-  target: Readonly<HostExchangeFact>,
-  citedFacts: readonly Readonly<HostExchangeFact>[],
-  sourceLog: HostFactLog,
-) {
-  const targetPath = pathOnly(target.pathAndQuery)
-  const isGet = (f: Readonly<HostExchangeFact>) =>
-    f.method.toUpperCase() === 'GET' && f.origin === target.origin
-  const citedGets = citedFacts.filter(isGet)
-  const pick =
-    citedGets.find(f => pathOnly(f.pathAndQuery) === targetPath) ??
-    citedGets.at(-1) ??
-    sourceLog
-      .orderedExchanges()
-      .filter(
-        f =>
-          isGet(f) &&
-          pathOnly(f.pathAndQuery) === targetPath &&
-          (f.status ?? 0) >= 200 &&
-          (f.status ?? 0) < 300,
-      )
-      .at(-1)
-  return pick
-    ? {
-        pathAndQuery: pick.pathAndQuery,
-        actor: pick.actor ?? target.actor,
-        requestHeaders: pick.requestHeaders,
-      }
-    : { pathAndQuery: target.pathAndQuery, actor: target.actor, requestHeaders: {} }
-}
 
 /** True when cited facts lack a complete 5-arm differential mass-assignment trace (1 write or identical writes). */
 export function needsMassAssignChoreography(facts: readonly Readonly<HostExchangeFact>[]): boolean {
@@ -471,8 +217,8 @@ export async function choreographMassAssignment(
 
   const explicitDiff = findExplicitMassDiff(variantFact, variantLeaves, mutating, sourceLog)
   const readback = resolveReadbackSpec(variantFact, citedFacts, sourceLog)
-  const rbHeaders = buildReplayHeaders(readback.requestHeaders, { hasJsonBody: false })
-  const writeHeaders = buildReplayHeaders(variantFact.requestHeaders, { hasJsonBody: true })
+  const rbHeaders = buildReplayHeaders(readback.requestHeaders, {})
+  const writeHeaders = buildReplayHeaders(variantFact.requestHeaders, { bodyCodec: 'json' })
 
   let send = makeSender(transport, new HostFactLog(), variantFact.origin)
   const runGet = (p: string) => send('GET', p, rbHeaders, readback.actor)
@@ -579,7 +325,7 @@ export async function choreographMassAssignment(
 function hasAntiForgeryArtifact(fact: Readonly<HostExchangeFact>): boolean {
   if (Object.keys(fact.requestHeaders).some(k => ANTI_FORGERY_HEADERS.has(k.toLowerCase())))
     return true
-  const obj = parseJsonObj(fact.rawRequestBody)
+  const obj = decodeRequestBody(fact)?.obj
   return obj ? Object.keys(obj).some(k => ANTI_FORGERY_BODY_KEYS.has(k.toLowerCase())) : false
 }
 
@@ -605,23 +351,39 @@ function hasSufficientCanaryEntropy(value: string): boolean {
   return trimmed.length >= CSRF_CANARY_MIN_CHARS && new Set(trimmed).size >= CSRF_CANARY_MIN_UNIQUE
 }
 
+const mintCanary = (prefix: string): string =>
+  `${prefix}_${randomBytes(CANARY_HEX_BYTES).toString('hex')}`
+
+/** Free-text string leaf for a host-minted value: prefer a key the readback echoes, then a non-email value. */
+function pickFreeTextLeaf(leaves: readonly ScalarLeaf[], readbackJson: unknown): ScalarLeaf | null {
+  const keys = new Set(scalarLeaves(readbackJson).map(([p]) => p.at(-1)!))
+  const str = leaves.filter(([, v]) => typeof v === 'string')
+  const echoed = str.filter(([p]) => keys.has(p.at(-1)!))
+  const notEmail = ([, v]: ScalarLeaf) => !EMAIL_SHAPE_RE.test(String(v))
+  return echoed.find(notEmail) ?? echoed[0] ?? str.find(notEmail) ?? str[0] ?? null
+}
+
 /**
- * Host-minted high-entropy token injection + 5-arm differential replay for `csrf` (`evaluateCsrfBypass`).
- * Injects `kovo_csrf_<20hex>` into the mutable string leaf whenever the recorded value lacks sufficient
- * entropy (or would collide with the control/before state), then runs valid same-origin control,
- * anonymous unauth control, before readback, cross-origin token-stripped probe, and after readback.
+ * Host-minted high-entropy token injection + 5-arm differential replay for `csrf` (`evaluateCsrfBypass`) over JSON
+ * or form-encoded bodies. Injects `kovo_csrf_<20hex>` into the free-text leaf whenever the recorded value lacks
+ * entropy (or would collide with the control/before state), then runs valid same-origin control, anonymous unauth
+ * control, before readback, cross-origin token-stripped probe, and after readback. Never emits an empty canary.
  */
 export async function choreographCsrf(
   citedFacts: readonly Readonly<HostExchangeFact>[],
   sourceLog: HostFactLog,
   transport: LiveChoreographTransport,
-): Promise<NonAuthzChoreoResult | null> {
+): Promise<ChoreoOutcome> {
   const mutating = citedFacts.filter(
-    f => MUTATING_METHODS.has(f.method.toUpperCase()) && parseJsonObj(f.rawRequestBody) !== null,
+    f => MUTATING_METHODS.has(f.method.toUpperCase()) && decodeRequestBody(f) !== null,
   )
   const probeFact = mutating.at(-1)
-  if (!probeFact) return null
-  const probeBodyRaw = parseJsonObj(probeFact.rawRequestBody)!
+  if (!probeFact)
+    return unavailable(
+      'csrf: no cited state-changing exchange carries a JSON or form-encoded body',
+      "Cite the victim's state-changing request (JSON or application/x-www-form-urlencoded body) recorded by http_send.",
+    )
+  const { codec, obj: probeBodyRaw } = decodeRequestBody(probeFact)!
   scalarLeaves(probeBodyRaw) // Fail closed on depth ceiling before any network I/O.
 
   const targetPath = pathOnly(probeFact.pathAndQuery)
@@ -629,7 +391,7 @@ export async function choreographCsrf(
     f.origin === probeFact.origin &&
     f.method.toUpperCase() === probeFact.method.toUpperCase() &&
     pathOnly(f.pathAndQuery) === targetPath &&
-    parseJsonObj(f.rawRequestBody) !== null
+    decodeRequestBody(f) !== null
 
   const validBase =
     mutating.find(f => sameTarget(f) && hasAntiForgeryArtifact(f)) ??
@@ -651,18 +413,18 @@ export async function choreographCsrf(
       ? recordedOrigin
       : CROSS_ORIGIN_VALUE
 
-  const validBody =
-    parseJsonObj(validBase.rawRequestBody) ?? (cloneJson(probeBodyRaw) as Record<string, unknown>)
+  const valid = decodeRequestBody(validBase) ?? { codec, obj: cloneJson(probeBodyRaw) }
+  const validBody = valid.obj as Record<string, unknown>
   const probeBody = stripAntiForgeryBodyFields(probeBodyRaw)
   const readback = resolveReadbackSpec(probeFact, citedFacts, sourceLog)
-  const rbHeaders = buildReplayHeaders(readback.requestHeaders, { hasJsonBody: false })
+  const rbHeaders = buildReplayHeaders(readback.requestHeaders, {})
   const crossHeaders = buildReplayHeaders(probeFact.requestHeaders, {
-    hasJsonBody: true,
+    bodyCodec: codec,
     stripAntiForgery: true,
     overrideOrigin: crossOrigin,
   })
   const validHeaders = buildReplayHeaders(validBase.requestHeaders, {
-    hasJsonBody: true,
+    bodyCodec: valid.codec,
     overrideOrigin: probeFact.origin,
     sameOriginReferer: probeFact.origin,
   })
@@ -671,46 +433,54 @@ export async function choreographCsrf(
   const sendMut = (
     headers: Readonly<Record<string, string>>,
     actor: string | null,
-    body: Record<string, unknown>,
+    body: string,
     auth: HostExchangeFact['ambientAuth'],
-  ) => send(probeFact.method, probeFact.pathAndQuery, headers, actor, JSON.stringify(body), auth)
+  ) => send(probeFact.method, probeFact.pathAndQuery, headers, actor, body, auth)
   const sendRead = () =>
     send('GET', readback.pathAndQuery, rbHeaders, victimActor, undefined, ambientAuth)
 
-  const validFact = await sendMut(validHeaders, victimActor, validBody, ambientAuth)
-  const unauthFact = validFact ? await sendMut(crossHeaders, null, probeBody, 'unknown') : null
-  const beforeFact = unauthFact ? await sendRead() : null
-  if (!validFact || !unauthFact || !beforeFact) return null
-
-  const beforeKeys = new Set(
-    scalarLeaves(parseJsonSafe(beforeFact.rawResponseBody ?? '')).map(([p]) => p.at(-1)!),
+  const validFact = await sendMut(
+    validHeaders,
+    victimActor,
+    encodeBody(valid.codec, validBody),
+    ambientAuth,
   )
+  const unauthFact = validFact
+    ? await sendMut(crossHeaders, null, encodeBody(codec, probeBody), 'unknown')
+    : null
+  const beforeFact = unauthFact ? await sendRead() : null
+  if (!validFact || !unauthFact || !beforeFact)
+    return unavailable('csrf: ' + TRANSPORT_HINT, TRANSPORT_HINT)
+
   const stringLeaves = scalarLeaves(probeBody).filter(
     ([p, v]) => typeof v === 'string' && !ANTI_FORGERY_BODY_KEYS.has(p.at(-1)!.toLowerCase()),
   )
-  if (stringLeaves.length === 0) return null
-
-  const chosen =
-    stringLeaves.find(([p, v]) => beforeKeys.has(p.at(-1)!) && !EMAIL_SHAPE_RE.test(String(v))) ??
-    stringLeaves.find(([p]) => beforeKeys.has(p.at(-1)!)) ??
-    stringLeaves.find(([, v]) => !EMAIL_SHAPE_RE.test(String(v))) ??
-    stringLeaves[0]!
+  const chosen = pickFreeTextLeaf(stringLeaves, parseJsonSafe(beforeFact.rawResponseBody ?? ''))
+  if (!chosen)
+    return unavailable(
+      'csrf: the cited write has no free-text string field to carry a host-minted canary',
+      'Cite a write with a free-text field (name, label, description) so the host can mint a canary into it.',
+    )
   const [targetLeafPath, origVal] = chosen
   const origStr = String(origVal)
   const needsFreshToken =
     !hasSufficientCanaryEntropy(origStr) ||
     (beforeFact.rawResponseBody ?? '').includes(origStr) ||
     JSON.stringify(validBody).includes(origStr)
-  const canary = needsFreshToken
-    ? `kovo_csrf_${randomBytes(CSRF_CANARY_HEX_BYTES).toString('hex')}`
-    : origStr.trim()
+  const canary = needsFreshToken ? mintCanary('kovo_csrf') : origStr.trim()
   if (needsFreshToken) setJsonPath(probeBody, targetLeafPath, canary)
 
-  const crossFact = await sendMut(crossHeaders, victimActor, probeBody, ambientAuth)
+  const crossFact = await sendMut(
+    crossHeaders,
+    victimActor,
+    encodeBody(codec, probeBody),
+    ambientAuth,
+  )
   const afterFact = crossFact ? await sendRead() : null
-  if (!crossFact || !afterFact) return null
+  if (!crossFact || !afterFact) return unavailable('csrf: ' + TRANSPORT_HINT, TRANSPORT_HINT)
 
   return {
+    ok: true,
     request: {
       family: 'protocol_state',
       input: {
@@ -743,5 +513,106 @@ export async function choreographCsrf(
       },
     },
     facts: [validFact, unauthFact, beforeFact, crossFact, afterFact],
+  }
+}
+
+/**
+ * Host differential twin for `prototype_pollution` (`evaluateAuthorityTwinMassAssign`, PP class): before readback,
+ * benign write (prototype subtree stripped, free-text leaf freshened), clean-twin readback, variant write carrying a
+ * host-minted `kovo_pp_<20hex>` canary under the recorded prototype segment, after readback. A server that ignores
+ * the prototype segment never surfaces the canary, so the kernel rejects the clean twin.
+ */
+export async function choreographPrototypePollution(
+  citedFacts: readonly Readonly<HostExchangeFact>[],
+  sourceLog: HostFactLog,
+  transport: LiveChoreographTransport,
+): Promise<ChoreoOutcome> {
+  const protoLeaf = (f: Readonly<HostExchangeFact>) =>
+    MUTATING_METHODS.has(f.method.toUpperCase())
+      ? scalarLeaves(parseJsonObj(f.rawRequestBody)).find(([p]) => p.some(isProtoSeg))
+      : undefined
+  const variantFact = citedFacts.findLast(f => protoLeaf(f) !== undefined)
+  if (!variantFact)
+    return unavailable(
+      'prototype_pollution: no cited JSON write sets a key under __proto__ / constructor.prototype',
+      'Cite the JSON write whose body nests a key under __proto__ (or constructor.prototype); the host mints the canary.',
+    )
+  const [protoPath] = protoLeaf(variantFact)!
+  const writePath = protoPath
+  const ownReadPath = writePath.filter(seg => !isProtoSeg(seg))
+  const benignBody = cloneJson(parseJsonObj(variantFact.rawRequestBody)) as Record<string, unknown>
+  for (const [p] of scalarLeaves(benignBody).filter(([lp]) => lp.some(isProtoSeg)))
+    deleteJsonPath(benignBody, p.slice(0, p.findIndex(isProtoSeg) + 1))
+
+  const readback = resolveReadbackSpec(variantFact, citedFacts, sourceLog)
+  const send = makeSender(transport, new HostFactLog(), variantFact.origin)
+  const rbHeaders = buildReplayHeaders(readback.requestHeaders, {})
+  const writeHeaders = buildReplayHeaders(variantFact.requestHeaders, { bodyCodec: 'json' })
+  const runGet = () => send('GET', readback.pathAndQuery, rbHeaders, readback.actor)
+  const runWrite = (body: Record<string, unknown>) =>
+    send(
+      variantFact.method,
+      variantFact.pathAndQuery,
+      writeHeaders,
+      variantFact.actor,
+      JSON.stringify(body),
+    )
+
+  const beforeFact = await runGet()
+  if (!beforeFact) return unavailable('prototype_pollution: ' + TRANSPORT_HINT, TRANSPORT_HINT)
+  const benignLeaf = pickFreeTextLeaf(
+    scalarLeaves(benignBody).filter(([p]) => !samePath(p, ownReadPath)),
+    parseJsonSafe(beforeFact.rawResponseBody ?? ''),
+  )
+  if (!benignLeaf)
+    return unavailable(
+      'prototype_pollution: the cited write has no free-text field outside the prototype segment for the benign twin',
+      'Cite a write that also sets a free-text field (name, label, description) next to the prototype segment.',
+    )
+  const [benignPath, origBenign] = benignLeaf
+  const benignValue = `${String(origBenign)}_${randomBytes(UNIQUE_SUFFIX_HEX_BYTES).toString('hex')}`
+  const canary = mintCanary('kovo_pp')
+  const variantBody = cloneJson(benignBody) as Record<string, unknown>
+  setJsonPath(benignBody, benignPath, benignValue)
+  setJsonPath(
+    variantBody,
+    benignPath,
+    `${String(origBenign)}_${randomBytes(UNIQUE_SUFFIX_HEX_BYTES).toString('hex')}`,
+  )
+  setJsonPath(variantBody, writePath, canary)
+
+  const benignFact = await runWrite(benignBody)
+  const cleanFact = benignFact ? await runGet() : null
+  const probeFact = cleanFact ? await runWrite(variantBody) : null
+  const afterFact = probeFact ? await runGet() : null
+  if (!benignFact || !cleanFact || !probeFact || !afterFact)
+    return unavailable('prototype_pollution: ' + TRANSPORT_HINT, TRANSPORT_HINT)
+  const readPath =
+    scalarLeaves(parseJsonSafe(afterFact.rawResponseBody ?? '')).find(
+      ([p, v]) => v === canary && !p.some(isProtoSeg),
+    )?.[0] ?? ownReadPath
+
+  return {
+    ok: true,
+    request: {
+      family: 'protocol_state',
+      input: {
+        oracle: 'authority_twin_mass_assign',
+        input: {
+          vulnClass: 'prototype_pollution',
+          restrictedWritePath: [...writePath],
+          restrictedReadPath: [...readPath],
+          attackerValue: canary,
+          benignFieldPath: [...benignPath],
+          benignValue,
+          beforeReadback: toProtocolArm(beforeFact),
+          benignControlWrite: toProtocolArm(benignFact),
+          cleanTwinReadback: toProtocolArm(cleanFact),
+          probeWrite: toProtocolArm(probeFact),
+          afterReadback: toProtocolArm(afterFact),
+        },
+      },
+    },
+    facts: [beforeFact, benignFact, cleanFact, probeFact, afterFact],
   }
 }

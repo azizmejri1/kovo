@@ -658,7 +658,9 @@ test('verify_finding routes all Wave 3 non-AuthZ custody oracles fail-closed via
       { factLog: log, personas: new Map(), transport: noopTransport },
     )
     assert.equal(res.verified, false, `${oracle} must fail closed without custody evidence`)
-    assert.ok(res.rejectedBy.startsWith('kernel:'))
+    // csrf is host-choreographed only: no cited write -> explicit preflight diagnostic, never a kernel `canary: ''` run.
+    if (oracle === 'csrf') assert.equal(res.failureCode, 'csrf_choreography_unavailable')
+    else assert.ok(res.rejectedBy.startsWith('kernel:'))
   }
 
   // Mode D script routing for non-AuthZ

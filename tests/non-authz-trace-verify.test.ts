@@ -120,6 +120,7 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
   const signupsByFam = new Map<string, Map<string, SignupRecord>>()
   const observedSignupEmails: string[] = []
   const observedProfileBios: string[] = []
+  const boards = new Map<string, { title: string; polluted: Record<string, unknown> }>()
 
   const sendJson = (res: ServerResponse, status: number, body: unknown) => {
     res.writeHead(status, { 'content-type': 'application/json' })
@@ -200,6 +201,39 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
         }
         store.set(email, rec)
         return sendJson(res, 201, rec)
+      }
+      if (route === 'fprofile') {
+        if (!authed) return sendJson(res, 401, { error: 'unauthenticated' })
+        const acct = accounts.get(fam!) ?? { name: 'Victim', role: 'user', bio: 'initial' }
+        accounts.set(fam!, acct)
+        if (req.method === 'GET') return sendJson(res, 200, { ...acct })
+        if (fam === 'c-origin' && req.headers.origin !== origin)
+          return sendJson(res, 403, { error: 'origin_mismatch' })
+        const chunks: Buffer[] = []
+        for await (const c of req) chunks.push(c as Buffer)
+        const form = new URLSearchParams(Buffer.concat(chunks).toString('utf8'))
+        const bio = form.get('bio')
+        if (bio !== null) {
+          observedProfileBios.push(bio)
+          acct.bio = bio
+        }
+        return sendJson(res, 200, { ...acct })
+      }
+      if (route === 'board') {
+        if (!authed) return sendJson(res, 401, { error: 'unauthenticated' })
+        const board = boards.get(fam!) ?? { title: 'Roadmap', polluted: {} }
+        boards.set(fam!, board)
+        if (req.method === 'POST') {
+          const body = await readJsonBody(req)
+          if (typeof body.title === 'string') board.title = body.title
+          // Vulnerable family: a naive deep merge lets `__proto__` keys surface on every later read.
+          const proto = Object.prototype.hasOwnProperty.call(body, '__proto__')
+            ? (Object.getOwnPropertyDescriptor(body, '__proto__')!.value as Record<string, unknown>)
+            : null
+          if (fam === 'v' && proto && typeof proto === 'object')
+            Object.assign(board.polluted, proto)
+        }
+        return sendJson(res, 200, { ...board.polluted, title: board.title })
       }
       if (route === 'profile') {
         if (!authed) return sendJson(res, 401, { error: 'unauthenticated' })
@@ -534,5 +568,156 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
     )
     assert.equal(csrfRes.verified, true)
     assert.equal(csrfRes.oracleId, 'csrf_bypass')
+  })
+
+  test('csrf: form-encoded write gets a host-minted canary — confirms on vuln, 0 FP on Origin twin', async () => {
+    const transport = makeTransport()
+    for (const fam of ['v', 'c-origin'] as const) {
+      accounts.set(fam, { name: 'Victim', role: 'user', bio: 'initial' })
+      observedProfileBios.length = 0
+      const log = new HostFactLog()
+      log.recordExchange({
+        exchangeId: `ex-fcsrf-${fam}`,
+        origin,
+        method: 'POST',
+        pathAndQuery: `/${fam}/fprofile`,
+        status: 200,
+        requestHeaders: {
+          'content-type': 'application/x-www-form-urlencoded',
+          cookie: VALID_COOKIE,
+        },
+        responseHeaders: { 'content-type': 'application/json' },
+        rawRequestBody: 'bio=hi',
+        rawResponseBody: JSON.stringify({ name: 'Victim', bio: 'hi' }),
+        actor: 'victim',
+        ambientAuth: 'cookie',
+      })
+      const verdict = await verifyNonAuthzFinding({
+        oracle: 'csrf',
+        factLog: log,
+        exchangeIds: [`ex-fcsrf-${fam}`],
+        transport,
+      })
+      if (fam === 'v') {
+        assert.ok(verdict.verified && verdict.oracleId === 'csrf_bypass', JSON.stringify(verdict))
+        assert.ok(observedProfileBios.some(b => /^kovo_csrf_[0-9a-f]{20}$/.test(b)))
+      } else {
+        assert.ok(
+          !verdict.verified && verdict.failureCode === 'csrf_bypass_probe_rejected',
+          JSON.stringify(verdict),
+        )
+      }
+    }
+  })
+
+  test('csrf: unbuildable choreography fails closed with csrf_choreography_unavailable (never canary:"")', async () => {
+    let sent = 0
+    const base = makeTransport()
+    const spy: LiveChoreographTransport = async req => {
+      sent += 1
+      return base(req)
+    }
+    const log = new HostFactLog()
+    const rec = (exchangeId: string, method: string, body: string | null) =>
+      log.recordExchange({
+        exchangeId,
+        origin,
+        method,
+        pathAndQuery: '/v/profile',
+        status: 200,
+        requestHeaders: { 'content-type': 'application/json', cookie: VALID_COOKIE },
+        responseHeaders: { 'content-type': 'application/json' },
+        rawRequestBody: body,
+        rawResponseBody: JSON.stringify({ name: 'Victim', bio: 'hi' }),
+        actor: 'victim',
+        ambientAuth: 'cookie',
+      })
+    rec('ex-get-only', 'GET', null)
+    rec('ex-numeric', 'POST', JSON.stringify({ count: 3 }))
+    const cases = [
+      { ids: ['ex-get-only'], transport: spy, reason: /no cited state-changing exchange/ },
+      { ids: ['ex-numeric'], transport: spy, reason: /no free-text string field/ },
+      { ids: ['ex-numeric'], transport: undefined, reason: /no live transport/ },
+    ]
+    for (const c of cases) {
+      const v = await verifyNonAuthzFinding({
+        oracle: 'csrf',
+        factLog: log,
+        exchangeIds: c.ids,
+        ...(c.transport ? { transport: c.transport } : {}),
+      })
+      assert.ok(!v.verified, JSON.stringify(v))
+      if (v.verified) continue
+      assert.equal(v.failureCode, 'csrf_choreography_unavailable')
+      assert.equal(v.rejectedBy, 'witness_replay')
+      assert.match(v.reason ?? '', c.reason)
+      assert.ok(v.nextHint.trim().length > 0 && !/weak_canary/.test(v.failureCode))
+    }
+    // The GET-only citation never touched the network; the numeric write stopped before the cross-origin probe.
+    assert.ok(sent <= 3, `sent ${sent}`)
+  })
+
+  test('prototype_pollution: host canary under __proto__ confirms on vuln, clean twin rejects (0 FP)', async () => {
+    const transport = makeTransport()
+    for (const fam of ['v', 'c'] as const) {
+      boards.delete(fam)
+      const log = new HostFactLog()
+      log.recordExchange({
+        exchangeId: `ex-pp-${fam}`,
+        origin,
+        method: 'POST',
+        pathAndQuery: `/${fam}/board`,
+        status: 200,
+        requestHeaders: { 'content-type': 'application/json', cookie: VALID_COOKIE },
+        responseHeaders: { 'content-type': 'application/json' },
+        rawRequestBody: '{"title":"Roadmap","__proto__":{"isAdmin":"yes"}}',
+        rawResponseBody: JSON.stringify({ title: 'Roadmap' }),
+        actor: 'victim',
+      })
+      const verdict = await verifyNonAuthzFinding({
+        oracle: 'prototype_pollution',
+        factLog: log,
+        exchangeIds: [`ex-pp-${fam}`],
+        transport,
+      })
+      if (fam === 'v') {
+        assert.ok(
+          verdict.verified && verdict.oracleId === 'authority_twin_mass_assign',
+          JSON.stringify(verdict),
+        )
+        assert.match(String(boards.get('v')!.polluted.isAdmin), /^kovo_pp_[0-9a-f]{20}$/)
+      } else {
+        assert.ok(
+          !verdict.verified &&
+            verdict.failureCode === 'authority_twin_mass_assign_restricted_not_persisted',
+          JSON.stringify(verdict),
+        )
+      }
+    }
+    // Host-side prototype stays untouched by the own-property JSON-path edits.
+    assert.equal(({} as Record<string, unknown>).isAdmin, undefined)
+    const noProto = new HostFactLog()
+    noProto.recordExchange({
+      exchangeId: 'ex-pp-none',
+      origin,
+      method: 'POST',
+      pathAndQuery: '/v/board',
+      status: 200,
+      requestHeaders: { 'content-type': 'application/json', cookie: VALID_COOKIE },
+      responseHeaders: { 'content-type': 'application/json' },
+      rawRequestBody: JSON.stringify({ title: 'Roadmap' }),
+      rawResponseBody: JSON.stringify({ title: 'Roadmap' }),
+      actor: 'victim',
+    })
+    const none = await verifyNonAuthzFinding({
+      oracle: 'prototype_pollution',
+      factLog: noProto,
+      exchangeIds: ['ex-pp-none'],
+      transport,
+    })
+    assert.ok(
+      !none.verified && none.failureCode === 'prototype_pollution_choreography_unavailable',
+      JSON.stringify(none),
+    )
   })
 })

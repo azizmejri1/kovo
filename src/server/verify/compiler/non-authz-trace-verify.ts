@@ -40,15 +40,19 @@ import {
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
 import { parseJsonSafe } from '../inline/verify-prove-handlers-shared.ts'
 import {
-  choreographCsrf,
-  choreographMassAssignment,
   CREDENTIAL_HEADERS,
   isProtoSeg,
-  needsMassAssignChoreography,
   NonAuthzLeafDepthExceededError,
   samePath,
   scalarLeaves,
   toProtocolArm,
+} from './non-authz-choreo-primitives.ts'
+import {
+  choreographCsrf,
+  choreographMassAssignment,
+  choreographPrototypePollution,
+  needsMassAssignChoreography,
+  type ChoreoOutcome,
 } from './non-authz-protocol-choreo.ts'
 import type { KernelEvaluationsEvent, KernelVerdictSettlement } from './trace-to-kernel.ts'
 
@@ -129,7 +133,7 @@ export interface VerifyNonAuthzInput {
   readonly runId?: string
   /** Optional host-constructed custody request (never worker prose); overrides factLog projection when present. */
   readonly custodyRequest?: NonAuthzCustodyRequest
-  /** Optional broker transport for host differential-probe choreography (`mass_assignment`, `csrf`). */
+  /** Optional broker transport for host differential-probe choreography (`mass_assignment`, `csrf`, `prototype_pollution`). */
   readonly transport?: LiveChoreographTransport
   readonly runScriptProof?: NonAuthzScriptProofRunner
   readonly sink?: FindingSink
@@ -329,25 +333,6 @@ export function buildNonAuthzCustodyFromFactLog(
           },
         }
       }
-      if (oracle === 'csrf') {
-        const [valid, unauth, before, probe, after] = facts
-        const arm = (f?: Readonly<HostExchangeFact>) =>
-          f ? toProtocolArm(f) : ({} as ReturnType<typeof toProtocolArm>)
-        return {
-          family: 'protocol_state',
-          input: {
-            oracle: 'csrf_bypass',
-            input: {
-              canary: '',
-              validCsrfControl: arm(valid),
-              unauthControl: arm(unauth),
-              beforeReadback: arm(before),
-              crossOriginProbe: arm(probe),
-              afterReadback: arm(after),
-            },
-          },
-        }
-      }
       if (oracle === 'race_condition') {
         const arms = facts.map(toProtocolArm)
         const mid = Math.max(1, Math.floor(arms.length / 2))
@@ -411,10 +396,7 @@ export function buildNonAuthzCustodyFromFactLog(
         input: {
           oracle: 'authority_twin_mass_assign',
           input: {
-            vulnClass:
-              oracle === 'prototype_pollution'
-                ? ('prototype_pollution' as const)
-                : ('mass_assignment' as const),
+            vulnClass: 'mass_assignment' as const,
             restrictedWritePath: [...writePath],
             restrictedReadPath: [...readPath],
             attackerValue,
@@ -550,6 +532,26 @@ function nextHintForNonAuthz(oracle: NonAuthzOracleId, outcome: NonAuthzCustodyO
   return `Supply all required control and probe arms (or a script reproducer) for ${outcome.oracle}.${missing}`
 }
 
+const NO_TRANSPORT_HINT =
+  'Host choreography needs live http_send transport in this session; or run verify_finding with a script reproducer.'
+
+/** Host choreography could not build the custody arms: a preflight rejection (the kernel never ran), never a fallback. */
+function choreographyUnavailable(
+  oracle: NonAuthzOracleId,
+  choreo: Extract<ChoreoOutcome, { ok: false }>,
+): KernelVerdictSettlement {
+  return {
+    verified: false,
+    failureCode: `${oracle}_choreography_unavailable`,
+    rejectedBy: 'witness_replay',
+    offendingKey: null,
+    reason: choreo.reason,
+    responsePreview: '',
+    nextHint: choreo.hint,
+    round: null,
+  }
+}
+
 /** Verify one non-AuthZ finding via `runScriptProof` (when `script` given) or `dispatchNonAuthzCustody`. */
 export async function verifyNonAuthzFinding(
   input: VerifyNonAuthzInput,
@@ -623,14 +625,18 @@ export async function verifyNonAuthzFinding(
       } else {
         req = buildNonAuthzCustodyFromFactLog(input.oracle, facts, input.runId)
       }
-    } else if (input.transport && input.oracle === 'csrf') {
-      const choreo = await choreographCsrf(facts, input.factLog, input.transport)
-      if (choreo) {
-        req = choreo.request
-        facts = choreo.facts
-      } else {
-        req = buildNonAuthzCustodyFromFactLog(input.oracle, facts, input.runId)
-      }
+    } else if (input.oracle === 'csrf' || input.oracle === 'prototype_pollution') {
+      const choreograph = input.oracle === 'csrf' ? choreographCsrf : choreographPrototypePollution
+      const choreo: ChoreoOutcome = input.transport
+        ? await choreograph(facts, input.factLog, input.transport)
+        : {
+            ok: false,
+            reason: `${input.oracle}: no live transport for host choreography`,
+            hint: NO_TRANSPORT_HINT,
+          }
+      if (!choreo.ok) return choreographyUnavailable(input.oracle, choreo)
+      req = choreo.request
+      facts = choreo.facts
     } else {
       req = buildNonAuthzCustodyFromFactLog(input.oracle, facts, input.runId)
     }

@@ -130,8 +130,10 @@ export type KernelVerdictSettlement = KernelVerdictConfirmed | KernelVerdictReje
 const NEXT_HINTS: Readonly<Record<string, string>> = Object.freeze({
   trace_not_found:
     'Cite hostExchangeIds returned by http_send in this session (or a scriptRunId / reproducer).',
-  no_attacker_terminal:
-    'The terminal exchange must be sent by an approved attacker persona (not anon).',
+  terminal_not_cited:
+    'terminalExchangeId must be a hostExchangeId recorded by http_send in this session (it need not be repeated in exchangeIds).',
+  terminal_actor_unapproved:
+    'Re-send the terminal request via http_send as an approved attacker persona (anon/unattributed exchanges cannot be the terminal) and cite that hostExchangeId.',
   no_victim_setup:
     'Cite the victim write that created the target object (or run it first via http_send); for a same-tenant role bypass on a create/config action, cite the privileged persona running the same request and use oracle intra_tenant_rbac_bfla.',
   victim_seed_slot_missing:

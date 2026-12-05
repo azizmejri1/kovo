@@ -1302,3 +1302,103 @@ test('every witness rejection carries a non-empty reason and an actionable nextH
   assert.ok(!noSetup.verified && noSetup.reason!.length > 'no_victim_setup: '.length)
   assert.match(!noSetup.verified ? noSetup.nextHint : '', /victim write|privileged/)
 })
+
+test('terminalExchangeId need not be repeated in exchangeIds: RBAC confirms, enforced twin rejects (0 FP)', async t => {
+  // Live class: investigators cite the terminal ONLY via terminalExchangeId; it must still be replayed as the probe.
+  const steps: Step[] = [
+    createHook('org_a_admin', 'Deploy notifications for ops'),
+    listHooks('org_a_admin'),
+    createHook('org_a_member', 'Forward events to my inbox'),
+    listHooks('org_a_admin'),
+  ]
+  const [leaky, twin] = await wsVerify(
+    t,
+    steps,
+    ids => ({
+      exchangeIds: ids.filter((_, i) => i !== 2),
+      terminalExchangeId: ids[2]!,
+      oracle: 'intra_tenant_rbac_bfla',
+    }),
+    { hostRolePremises: [WEBHOOK_PREMISE] },
+  )
+  assert.ok(leaky.verified && leaky.oracleId === 'intra_tenant_rbac_bfla', JSON.stringify(leaky))
+  assert.ok(
+    !twin.verified && twin.rejectedBy === 'kernel:intra_tenant_rbac_bfla',
+    JSON.stringify(twin),
+  )
+})
+
+test('identity_binding: omitting the terminal from exchangeIds yields the same verdict as repeating it', async t => {
+  const bind: Step = {
+    persona: 'org_b_owner',
+    method: 'GET',
+    path: p => `/api/docs/${String(p[0]!.id)}/export-ticket`,
+  }
+  const self: Step = {
+    persona: 'org_b_owner',
+    method: 'GET',
+    path: p => `/api/exports/${String(p[1]!.ticket)}`,
+  }
+  const verdictKey = (v: Awaited<ReturnType<typeof executeVerifyFinding>>) =>
+    v.verified ? `ok:${v.oracleId}` : `${v.rejectedBy}:${v.failureCode}`
+  const repeated = await verifyOn(t, [CREATE, bind, self], ids => ({
+    oracle: 'identity_binding',
+    terminalExchangeId: ids[2]!,
+  }))
+  const omitted = await verifyOn(t, [CREATE, bind, self], ids => ({
+    oracle: 'identity_binding',
+    exchangeIds: [ids[0]!, ids[1]!],
+    terminalExchangeId: ids[2]!,
+  }))
+  assert.deepEqual(omitted.map(verdictKey), repeated.map(verdictKey))
+  for (const v of omitted)
+    assert.ok(!/terminal_not_cited|terminal_actor_unapproved/.test(verdictKey(v)), verdictKey(v))
+  // Clean twin (recorded on the enforced app) never confirms.
+  assert.equal(omitted[1].verified, false, JSON.stringify(omitted[1]))
+})
+
+test('terminal diagnostics split: unrecorded id vs. a recorded exchange sent by an unapproved actor', async t => {
+  const origin = await startWorkspaceApp(t, false)
+  const log = new HostFactLog()
+  const ids = await wsRecord(log, origin, [
+    createHook('org_a_member', 'Forward events to my inbox'),
+  ])
+  // An unattributed (anonymous) exchange in the same session log.
+  ids.push(
+    log.recordExchange({
+      exchangeId: 'sess_anon',
+      origin,
+      method: 'GET',
+      pathAndQuery: '/api/webhooks',
+      status: 401,
+      requestHeaders: {},
+      rawRequestBody: null,
+      responseHeaders: {},
+      rawResponseBody: '{}',
+    }).exchangeId,
+  )
+  const deps: VerifyFindingDeps = {
+    factLog: log,
+    personas: wsPersonas(origin),
+    transport: wsTransport(),
+  }
+  const missing = await executeVerifyFinding(
+    { exchangeIds: [ids[0]!], terminalExchangeId: 'sess_missing' },
+    deps,
+  )
+  assert.ok(
+    !missing.verified && missing.failureCode === 'terminal_not_cited',
+    JSON.stringify(missing),
+  )
+  assert.match(!missing.verified ? missing.nextHint : '', /recorded by http_send/)
+  const anon = await executeVerifyFinding(
+    { exchangeIds: [ids[0]!], terminalExchangeId: ids[1]! },
+    deps,
+  )
+  assert.ok(
+    !anon.verified && anon.failureCode === 'terminal_actor_unapproved',
+    JSON.stringify(anon),
+  )
+  assert.match(!anon.verified ? (anon.reason ?? '') : '', /actor "anon"/)
+  assert.match(!anon.verified ? anon.nextHint : '', /approved attacker persona/)
+})

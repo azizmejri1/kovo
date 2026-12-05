@@ -50,7 +50,8 @@ export type WitnessArm =
   | 'anon_control'
 export type WitnessReplayFailureCode =
   | 'trace_not_found'
-  | 'no_attacker_terminal'
+  | 'terminal_not_cited'
+  | 'terminal_actor_unapproved'
   | 'no_victim_setup'
   | 'victim_seed_slot_missing'
   | 'frame_compile_failed'
@@ -429,6 +430,25 @@ interface PlanSteps {
   readonly hops: readonly TraceStep[]
 }
 
+/** Why no terminal resolved: an id absent from the fact log vs. a recorded exchange sent by an unapproved actor. */
+function terminalFailure(
+  terminalId: string | undefined,
+  facts: readonly Readonly<HostExchangeFact>[],
+  personas: ReadonlyMap<string, ResolvedPersona>,
+): WitnessReplayFailure {
+  const fact = terminalId ? facts.find(f => f.exchangeId === terminalId) : facts.at(-1)
+  if (!fact)
+    return fail(
+      'terminal_not_cited',
+      `terminal ${terminalId} is not a recorded exchange in the host fact log`,
+    )
+  const approved = [...personas.keys()].join(', ') || '(none)'
+  return fail(
+    'terminal_actor_unapproved',
+    `terminal ${fact.exchangeId} was sent by actor "${fact.actor ?? ANON_PRINCIPAL}", not an approved attacker persona (approved: ${approved})`,
+  )
+}
+
 function resolveSteps(input: ReplayTraceInput): PlanSteps | WitnessReplayFailure {
   const allow = input.allowHeaderNames?.length
     ? new Set(input.allowHeaderNames.map(h => h.trim().toLowerCase()).filter(Boolean))
@@ -440,7 +460,9 @@ function resolveSteps(input: ReplayTraceInput): PlanSteps | WitnessReplayFailure
       'attacker_steps_limit_exceeded',
       `${hopIds.length} attackerSteps cited; at most ${MAX_ATTACKER_HOPS} hops are replayed per round`,
     )
-  const cited = [...new Set([...input.exchangeIds, ...hopIds])]
+  // The terminal is always replayed: citing it only via `terminalExchangeId` (not repeated in exchangeIds) is valid.
+  const terminalCite = input.terminalExchangeId ? [input.terminalExchangeId] : []
+  const cited = [...new Set([...input.exchangeIds, ...hopIds, ...terminalCite])]
   if (cited.length > MAX_TRACE_EXCHANGES)
     return fail(
       'trace_exchange_limit_exceeded',
@@ -455,11 +477,7 @@ function resolveSteps(input: ReplayTraceInput): PlanSteps | WitnessReplayFailure
   const byId = (id: string): TraceStep | undefined => steps.find(s => s.fact.exchangeId === id)
   const terminalId = input.terminalExchangeId ?? hopIds.at(-1)
   const terminal = terminalId ? byId(terminalId) : steps.at(-1)
-  if (!terminal)
-    return fail(
-      'no_attacker_terminal',
-      `terminal ${terminalId ?? '(last cited exchange)'} was not sent by an approved persona`,
-    )
+  if (!terminal) return terminalFailure(terminalId, facts, input.personas)
   const key = terminal.tpl.operationKey
   const hops: TraceStep[] = []
   for (const id of hopIds) {
