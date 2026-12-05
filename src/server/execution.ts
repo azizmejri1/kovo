@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
-import { and, eq } from 'drizzle-orm'
 import { getAppRuntime, type AppRuntime, type KillSwitchState } from './app-runtime.ts'
 import {
   defaultWorkerConcurrency,
@@ -9,36 +8,22 @@ import {
   type Finding,
 } from '../domain.ts'
 import {
-  authorizeStateChange,
-  isLocalLabAutoApprovalOrigin,
   StateChangeApprovalLedger,
 } from './boundary/transport/approval-judge.ts'
 import { WarmSpecialistController } from './board-tools.ts'
-import { getRunTokenTelemetrySummary, hasRunTokenTelemetry, type RunTokenTelemetrySummary } from './runtime/llm/token-telemetry.ts'
 import { RunSupervisorRegistry } from './orchestration/index.ts'
 import {
-  BrokerDenied,
   RequestBroker,
-  type BrokerExchangeResult,
   type BrokerOptions,
   type Grant,
 } from './boundary/transport/broker.ts'
 import type { CanaryBroker, SecondOrderStore } from './boundary/transport/canary-broker.ts'
-import { resetRunCustodyBudgets, type DerivedCapabilityVault } from './boundary/custody/derived.ts'
-import { disposePrincipalCustodyStore, getOrCreatePrincipalCustodyStore, mergeRunSecretsWithCustody } from './boundary/custody/principal.ts'
-import { deferRunCleanup, disposeRunScope, settleOrReport, settleOrReportAsync, type RunScopeDisposeResult } from './run-disposers.ts'
-import { recordRunCompletedTelemetry } from './orchestration/telemetry/telemetry-hooks.ts'
-import { clearRunLivenessState, emitRunLivenessViolations } from './orchestration/execution-liveness.ts'
-import { RunWallClockBudgets, settleTerminalBoardMembers, type ExecutionWallClockOptions } from './orchestration/run-wallclock-helper.ts'
-import { AssignmentClaimRegistry, claimAssignment, purgeActiveJobsForRun, reapOrphanedRunningAssignments, type ClaimHandle } from './assignment-claim.ts'
-import { normalizeEndpointTemplate } from './core/dedup/dedupe.ts'
-import {
-  conventionalWordlistEnabled,
-  defaultEngineMaxDurationMs,
-  defaultEngineMaxRequests,
-  deterministicWallMarginMs,
-} from './discovery/detectors/deterministic-engine.ts'
-import { VERIFY_RPC_SDK_VERSION } from './verify/rpc/verify-rpc.ts'
+import { resetRunCustodyBudgets } from './boundary/custody/derived.ts'
+import { getOrCreatePrincipalCustodyStore, mergeRunSecretsWithCustody } from './boundary/custody/principal.ts'
+import { deferRunCleanup, disposeRunScope, settleOrReport, type RunScopeDisposeResult } from './run-disposers.ts'
+import { clearRunLivenessState } from './orchestration/execution-liveness.ts'
+import { RunWallClockBudgets, type ExecutionWallClockOptions } from './orchestration/run-wallclock-helper.ts'
+import { AssignmentClaimRegistry, claimAssignment, purgeActiveJobsForRun, type ClaimHandle } from './assignment-claim.ts'
  import {
   findFindingRow,
   type ExecActiveJob,
@@ -48,49 +33,28 @@ import { VERIFY_RPC_SDK_VERSION } from './verify/rpc/verify-rpc.ts'
 import {
   ExecReconPlanner,
 } from './orchestration/planner/exec-recon-planner.ts'
-import { ExecVerifier, effectiveProofReceiptMode } from './verify/inline/exec-verify.ts'
+import { ExecVerifier } from './verify/inline/exec-verify.ts'
 import { ExecWorkerRunner } from './orchestration/assignments/exec-worker-runner.ts'
 export { agentProofAttribution, probeCanaryClass, runV8AgentScriptProof, syncVerifyArtifactsToLedger } from './verify/inline/exec-verify.ts'
-import { listMountedRepos, projectReposDir } from './remediation/github-connector.ts'
-import { joinScanStartRepoSync, prefetchScanStartRepoSync } from './orchestration/startup-parallel.ts'
-import { seedCodeToRuntimeLeads as seedGraphLeads } from './graph-leads.ts'
-import type { LabRunner, LabTargetHandle } from './lab-runner.ts'
+import { joinScanStartRepoSync } from './orchestration/startup-parallel.ts'
+import type { LabRunner } from './lab-runner.ts'
 import { assertV9ModelConfigured } from './engine/index.ts'
 import { runRunSession } from './orchestration/run-session.ts'
 import { closeUnsettledRun } from './orchestration/run-session-close.ts'
 import { createLlmTurnSource, createNullTurnSource } from './orchestration/run-session-turn-sources.ts'
 import { openV9RunWorldState, releaseV9RunWorldState } from './engine/run-world-state.ts'
 import { privateModelProfiles, type ResolvedModelProfile } from './runtime/llm/model-settings.ts'
-import { drainPendingOob, scheduleFinalReport, type OobDrainOptions, type OobDrainResult } from './orchestration/assignments/oob-drain.ts'
 import { generateAndReviewPatch } from './remediation/patch-workflow.ts'
 import type { PersonaAuthManager, PersonaSessionClone } from './boundary/auth/persona-auth.ts'
 import { personaSecrets, resolveRunPersonas } from './boundary/custody/vault.ts'
 import { ProbePlanRegistry } from './orchestration/frontier/probe-plan.ts'
-import type { CodeDataflowSlice, CodeToRuntimeHypothesis } from './discovery/graph/program-graph.ts'
 import { redact, type NamedSecret } from './redact.ts'
 import {
-  HOST_PLANNER_PRODUCER,
-  PHASE_A_FLOOR_MAX_WALL_CLOCK_MS,
   PhaseRequestBudgetTracker,
   RunActor,
   RunTier3ApprovalCoordinator,
   deriveRunActorState,
-  drainTimedOutRunActor,
-  installRunActorRejectionGuard,
-  isExecutionRunTrackedActive,
-  isTrustedHostControlFact,
   pauseRunsForKillSwitch,
-  recordRunAssignmentMetrics,
-  recordRunFloorMetrics,
-  recordVerificationOrRetestFailure,
-  resolvePhaseAFloorWallClockMs,
-  resolveRunTenantId,
-  rollbackRejectedWorkerSpawn,
-  teardownRunStaging,
-  trackDetLeadFactForRun,
-  type RunActorDisposeOptions,
-  type SpawnTaskOptions,
-  type SupervisedTask,
   type TerminalRunActorState,
 } from './run-actor.ts'
 export {
@@ -102,55 +66,39 @@ export {
   rollbackRejectedWorkerSpawn,
 } from './run-actor.ts'
 import type { RunDrainReport } from './run-context.ts'
-import { findings } from './storage/schema.ts'
 import type { ScopedBrowser } from './boundary/browser/scoped-browser.ts'
 import { bindScopedBrowserToGrant, registerScopedBrowserForRun } from './verify/script/verify-support.ts'
-import { closeOwnedScopedBrowser, releaseScopedBrowserForRun } from './orchestration/browser-lifecycle.ts'
+import { releaseScopedBrowserForRun } from './orchestration/browser-lifecycle.ts'
 import { cloneWorkerPersona } from './session-isolation.ts'
 import {
-  assessmentAssignments,
   dataDirectory,
-  RunDeleteBusyError,
   store,
   type Assignment,
-  type BoardMessageRow,
-  type ChainStep,
-  type Fact,
   type PatchProposal,
   type Run,
   type Store,
 } from './store.ts'
-import { consumeBurstInstance } from './tier3-approval.ts'
-import { LinuxWorkerBackend, type WorkerBackend } from './runtime/sandbox/worker-backend.ts'
+import type { WorkerBackend } from './runtime/sandbox/worker-backend.ts'
 export { DEFAULT_OOB_DRAIN_MS, OOB_DRAIN_POLL_MS, resolveOobDrainMs } from './orchestration/assignments/oob-drain.ts'
 export { type Phase0GraphwireExtras, type Phase0ProbePlanSummary } from './orchestration/frontier/probe-plan.ts'
 export { extractResourceRefsFromExchange as extractPersonaResourcesFromExchange } from './store.ts'
 import {
-  diminishingReturnsDryThreshold,
   resolvePhaseRequestBudgets,
   STRANDED_READY_STOP_REASONS,
-  DISPATCH_FUNNEL_COUNT_KEYS,
-  emptyDispatchFunnel,
   permanentlyBlockedStepIds,
   dispatchableReadySteps,
   planMultiTrialExpansion,
   evaluateDispatchStop,
-  circuitBreakAction,
-  ReinvestigationGuard,
   RunOrchestrationStateStore,
-  isDetLeadDispatchStep,
-  countConsecutiveDrySteps,
-  openChainHoldForRun, 
-  type FrontierWaveController,
   type PhaseRequestBudgets,
   type DispatchStopReason,
-  type DispatchFunnelCounts,
   type AssignmentThroughputMetrics,
   type RunOobDrainSummary,
-  type RunOrchestrationState,
 } from './orchestration/assignments/exec-dispatch.ts'
 export * from './orchestration/assignments/exec-dispatch.ts'
 import { ExecBoardManager } from './orchestration/frontier/exec-board.ts'
+import { getExecutionRegistry } from './orchestration/execution-run-lifecycle.ts'
+import { ExecutionScheduling } from './orchestration/execution-scheduling.ts'
 
 type Active = ExecActiveJob
 type CoordinatorTask = ExecCoordinatorTask
@@ -252,124 +200,125 @@ export interface ExecutionOptions extends ExecutionWallClockOptions {
 
 export type ExecutionCheckpoint = 'phase0' | 'deterministic-lane' | 'post-floor' | 'planner-round'
 
-export class Execution {
-  private readonly storage: Store
+export class Execution extends ExecutionScheduling {
+  protected readonly storage: Store
   readonly broker: RequestBroker
   readonly browser: ScopedBrowser
   /** True when this engine created `browser` itself, so `stop()` must close its Chromium pool + loopback proxy. */
-  private readonly ownsBrowser: boolean
+  protected readonly ownsBrowser: boolean
   readonly canaryBroker: CanaryBroker
   readonly backend: WorkerBackend
   readonly personaAuth: PersonaAuthManager
   readonly labRunner: LabRunner
-  private readonly active = new Map<string, Active>()
+  protected readonly active = new Map<string, Active>()
   /** Unified per-run orchestration state (Move O5: single-call atomic cleanup on run disposal). */
   readonly runState = new RunOrchestrationStateStore()
   readonly shadowRuns = new RunSupervisorRegistry({ onDiff: d => this.traceLifecycle(d.runId, 'checkpoint', { checkpoint: 'shadow_diff', ...d }) }) // W3-A2 shadow-observe FSM; diffs go to the opt-in run trace only
   // Live projection views over `runState` keeping legacy external hosts & test seams intact.
-  private readonly coordinator = this.runState.mapView('coordinatorTask')
-  private readonly threatModeling = this.runState.mapView('threatModelingTask')
-  private readonly plannerTasks = this.runState.mapView('plannerTask')
+  protected readonly coordinator = this.runState.mapView('coordinatorTask')
+  protected readonly threatModeling = this.runState.mapView('threatModelingTask')
+  protected readonly plannerTasks = this.runState.mapView('plannerTask')
   private readonly plannerDoneRound = this.runState.mapView('plannerDoneRound')
-  private readonly dryStreakObserved = this.runState.mapView('dryStreakObserved')
-  private readonly deferredAuditSuspects = this.runState.mapView('deferredAuditSuspects')
+  protected readonly dryStreakObserved = this.runState.mapView('dryStreakObserved')
+  protected readonly deferredAuditSuspects = this.runState.mapView('deferredAuditSuspects')
   /** Phase-0 ranked probe plans (probe breadth hint; the endpoint store stays lossless). */
   private readonly probePlans = new ProbePlanRegistry()
-  private readonly programGraphLeadsSeeded = this.runState.prefixedSetView('programGraphLeadsSeeded', '\0')
-  private readonly dispatchFunnels = this.runState.mapView('dispatchFunnel')
-  private readonly strandedReadyEvents = this.runState.mapView('strandedReadyEvents')
-  private readonly reinvestigationGuards = this.runState.mapView('reinvestigationGuard')
-  private readonly circuitNotified = this.runState.prefixedSetView('circuitNotified', ':')
-  private readonly runAuthStarted = this.runState.mapView('runAuthStarted')
-  private readonly runAuthInFlight = this.runState.mapView('runAuthInFlight')
-  private readonly startedLabRuns = this.runState.setView('startedLabRun')
-  private readonly startedLabHandles = this.runState.mapView('startedLabHandle')
-  private readonly variantSweptFindings = new Set<string>()
-  private readonly variantSweepInFlight = new Set<string>()
+  protected readonly programGraphLeadsSeeded = this.runState.prefixedSetView('programGraphLeadsSeeded', '\0')
+  protected readonly dispatchFunnels = this.runState.mapView('dispatchFunnel')
+  protected readonly strandedReadyEvents = this.runState.mapView('strandedReadyEvents')
+  protected readonly reinvestigationGuards = this.runState.mapView('reinvestigationGuard')
+  protected readonly circuitNotified = this.runState.prefixedSetView('circuitNotified', ':')
+  protected readonly runAuthStarted = this.runState.mapView('runAuthStarted')
+  protected readonly runAuthInFlight = this.runState.mapView('runAuthInFlight')
+  protected readonly startedLabRuns = this.runState.setView('startedLabRun')
+  protected readonly startedLabHandles = this.runState.mapView('startedLabHandle')
+  protected readonly variantSweptFindings = new Set<string>()
+  protected readonly variantSweepInFlight = new Set<string>()
   private readonly pendingTier3ApprovalKeys = new Set<string>()
   /** Exact, single-use Tier-3 approvals consumed by the broker fast path (see authorizeStateChange). */
-  private readonly stateChangeApprovals = new StateChangeApprovalLedger()
-  private readonly burstApprovalInstances = new Map<string, { remaining: number; expiresAt: number }>()
-  private readonly deterministicOnly: boolean
+  protected readonly stateChangeApprovals = new StateChangeApprovalLedger()
+  protected readonly burstApprovalInstances = new Map<string, { remaining: number; expiresAt: number }>()
+  protected readonly deterministicOnly: boolean
   /** Host-level default wall-clock (explicit option > `KOVO_MAX_DURATION_MS` > base); per-run readers use `runMaxDurationMs(run)`. */
   private readonly maxDurationMs: number
   /** C2-B: per-run workload-scaled wall-clock budget, resolved + persisted once (`run.wall_clock_budget`). */
-  private readonly wallClock: RunWallClockBudgets
-  private readonly agenticLaneJobs = this.runState.mapView('agenticLaneJob')
-  private readonly agenticLaneStopping = this.runState.setView('agenticLaneStopping')
-  private readonly agenticLaneAssignmentIds = new Set<string>()
+  protected readonly wallClock: RunWallClockBudgets
+  protected readonly agenticLaneJobs = this.runState.mapView('agenticLaneJob')
+  protected readonly agenticLaneStopping = this.runState.setView('agenticLaneStopping')
+  protected readonly agenticLaneAssignmentIds = new Set<string>()
   /** Floor assignment IDs explicitly launched to overlap Phase A (`threat_model` -> `investigation`). */
-  private readonly verificationDraining = this.runState.setView('verificationDraining')
+  protected readonly verificationDraining = this.runState.setView('verificationDraining')
   /** Post-completion drain/throughput summaries (retained after disposeRun, cleared on deleteRun). */
-  private readonly lastOobDrain = new Map<string, RunOobDrainSummary>()
+  protected readonly lastOobDrain = new Map<string, RunOobDrainSummary>()
   /** assignmentId → per-worker composite persona session clones (v6 credential isolation). */
-  private readonly workerSessionClones = new Map<string, Array<{ handle: string; clone: PersonaSessionClone }>>()
-  private readonly laneStartedAt = this.runState.mapView('laneStartedAt')
-  private readonly laneWallByRun = this.runState.mapView('laneWallMs')
-  private readonly assignmentWallByRun = this.runState.mapView('assignmentWalls')
-  private readonly completedAssignmentWallByRun = this.runState.mapView('completedAssignmentWalls')
-  private readonly turnLatencyByRun = this.runState.mapView('turnLatencies')
-  private readonly earlyExitTurnsSavedByRun = this.runState.mapView('earlyExitTurnsSaved')
-  private readonly proofObligationByRun = this.runState.mapView('proofObligation')
-  private readonly gapValidationByRun = this.runState.mapView('gapValidation')
-  private readonly providerStallTurnsByRun = this.runState.mapView('providerStallTurns')
-  private readonly providerStallRetriesByRun = this.runState.mapView('providerStallRetries')
-  private readonly providerStallTimeoutsByRun = this.runState.mapView('providerStallTimeouts')
-  private readonly providerStallWallSavedByRun = this.runState.mapView('providerStallWallSaved')
-  private readonly wallClockRotationsByRun = this.runState.mapView('wallClockRotations')
-  private readonly warmPoolPolicyRotationsByRun = this.runState.mapView('warmPoolPolicyRotations')
-  private readonly lastAssignmentMetrics = new Map<string, AssignmentThroughputMetrics>()
-  private readonly agenticFloorDispatchedAt = this.runState.mapView('agenticFloorDispatchedAt')
-  private readonly agenticFloorStartedAt = this.runState.mapView('agenticFloorStartedAt')
-  private readonly agenticFloorFinishedAt = this.runState.mapView('agenticFloorFinishedAt')
+  protected readonly workerSessionClones = new Map<string, Array<{ handle: string; clone: PersonaSessionClone }>>()
+  protected readonly laneStartedAt = this.runState.mapView('laneStartedAt')
+  protected readonly laneWallByRun = this.runState.mapView('laneWallMs')
+  protected readonly assignmentWallByRun = this.runState.mapView('assignmentWalls')
+  protected readonly completedAssignmentWallByRun = this.runState.mapView('completedAssignmentWalls')
+  protected readonly turnLatencyByRun = this.runState.mapView('turnLatencies')
+  protected readonly earlyExitTurnsSavedByRun = this.runState.mapView('earlyExitTurnsSaved')
+  protected readonly proofObligationByRun = this.runState.mapView('proofObligation')
+  protected readonly gapValidationByRun = this.runState.mapView('gapValidation')
+  protected readonly providerStallTurnsByRun = this.runState.mapView('providerStallTurns')
+  protected readonly providerStallRetriesByRun = this.runState.mapView('providerStallRetries')
+  protected readonly providerStallTimeoutsByRun = this.runState.mapView('providerStallTimeouts')
+  protected readonly providerStallWallSavedByRun = this.runState.mapView('providerStallWallSaved')
+  protected readonly wallClockRotationsByRun = this.runState.mapView('wallClockRotations')
+  protected readonly warmPoolPolicyRotationsByRun = this.runState.mapView('warmPoolPolicyRotations')
+  protected readonly lastAssignmentMetrics = new Map<string, AssignmentThroughputMetrics>()
+  protected readonly agenticFloorDispatchedAt = this.runState.mapView('agenticFloorDispatchedAt')
+  protected readonly agenticFloorStartedAt = this.runState.mapView('agenticFloorStartedAt')
+  protected readonly agenticFloorFinishedAt = this.runState.mapView('agenticFloorFinishedAt')
   /** v6 budget split: null = legacy single shared budget. */
-  private readonly phaseRequestBudgets: PhaseRequestBudgets | null
-  private readonly budgetTracker: PhaseRequestBudgetTracker
-  private readonly runtime: AppRuntime
-  private readonly ownsLabRunner: boolean
-  private readonly actors = new Map<string, RunActor>()
-  private readonly timedOutActors = new Map<string, RunActor>()
-  private readonly disposingRuns = new Map<string, Promise<RunDrainReport | null>>()
-  private readonly livenessEmittedByRun = new Map<string, Set<string>>()
-  private readonly maintenanceTasks = new Set<Promise<unknown>>()
-  private releaseRejectionGuard: (() => void) | null = null
-  private unregisterRuntimeDisposer: (() => void) | null = null
-  private unsubKillSwitch: (() => void) | null = null
-  private stopPromise: Promise<void> | null = null
-  private activeDetLeadRunId: string | null = null
-  private readonly detLeadConsumed = new Set<string>()
-  private readonly detLeadConsumedByRun = this.runState.mapView('detLeadConsumedIds')
+  protected readonly phaseRequestBudgets: PhaseRequestBudgets | null
+  protected readonly budgetTracker: PhaseRequestBudgetTracker
+  protected readonly runtime: AppRuntime
+  protected readonly ownsLabRunner: boolean
+  protected readonly actors = new Map<string, RunActor>()
+  protected readonly timedOutActors = new Map<string, RunActor>()
+  protected readonly disposingRuns = new Map<string, Promise<RunDrainReport | null>>()
+  protected readonly livenessEmittedByRun = new Map<string, Set<string>>()
+  protected readonly maintenanceTasks = new Set<Promise<unknown>>()
+  protected releaseRejectionGuard: (() => void) | null = null
+  protected unregisterRuntimeDisposer: (() => void) | null = null
+  protected unsubKillSwitch: (() => void) | null = null
+  protected stopPromise: Promise<void> | null = null
+  protected activeDetLeadRunId: string | null = null
+  protected readonly detLeadConsumed = new Set<string>()
+  protected readonly detLeadConsumedByRun = this.runState.mapView('detLeadConsumedIds')
   /** Tier-A Program-Graph facts/steps: seeded first, exempt from the generic lead cap. */
   private readonly tierAStepIds = new Set<string>()
-  private readonly runTraces = this.runState.mapView('runTrace')
-  private readonly onCheckpoint?: (event: { runId: string; checkpoint: ExecutionCheckpoint }) => void
+  protected readonly runTraces = this.runState.mapView('runTrace')
+  protected readonly onCheckpoint?: (event: { runId: string; checkpoint: ExecutionCheckpoint }) => void
   private readonly workerConcurrencyOverride?: number
   /** v5 M5: chain-scoped warm specialist lifecycle (pure in-memory; mirrored to board_members). */
-  private readonly warm = new WarmSpecialistController()
-  private readonly stagingTaggedMutations = this.runState.mapView('stagingTaggedMutations')
-  private readonly stagingUntaggedSkipped = this.runState.mapView('stagingUntaggedSkipped')
-  private readonly stagingCleaned = this.runState.mapView('stagingCleaned')
-  private readonly stagingCreatedEntities = this.runState.mapView('stagingCreatedEntities')
-  private readonly stagingGrants = this.runState.mapView('stagingGrant')
+  protected readonly warm = new WarmSpecialistController()
+  protected readonly stagingTaggedMutations = this.runState.mapView('stagingTaggedMutations')
+  protected readonly stagingUntaggedSkipped = this.runState.mapView('stagingUntaggedSkipped')
+  protected readonly stagingCleaned = this.runState.mapView('stagingCleaned')
+  protected readonly stagingCreatedEntities = this.runState.mapView('stagingCreatedEntities')
+  protected readonly stagingGrants = this.runState.mapView('stagingGrant')
   private readonly boardHandleByAssignment = new Map<string, string>()
-  private readonly claimRegistry = new AssignmentClaimRegistry()
-  private readonly board: ExecBoardManager
-  private readonly verifier: ExecVerifier
-  private readonly reconPlanner: ExecReconPlanner
+  protected readonly claimRegistry = new AssignmentClaimRegistry()
+  protected readonly board: ExecBoardManager
+  protected readonly verifier: ExecVerifier
+  protected readonly reconPlanner: ExecReconPlanner
   private readonly workerRunner: ExecWorkerRunner
-  private readonly tier3Approvals: RunTier3ApprovalCoordinator
-  private readonly capabilityVaults = this.runState.mapView('capabilityVault')
-  private safetyTimer?: NodeJS.Timeout
-  private reclaimTimer?: NodeJS.Timeout
-  private unsubWake?: () => void
-  private wakeScheduled = false
+  protected readonly tier3Approvals: RunTier3ApprovalCoordinator
+  protected readonly capabilityVaults = this.runState.mapView('capabilityVault')
+  protected safetyTimer?: NodeJS.Timeout
+  protected reclaimTimer?: NodeJS.Timeout
+  protected unsubWake?: () => void
+  protected wakeScheduled = false
   /** Set by stop(); prevents queued microtasks/timers from touching a closed store. */
-  private stopped = false
+  protected stopped = false
 
   /** Read-only view of whether `stop()` has been invoked on this Execution instance. */
   get isStopped(): boolean { return this.stopped }
 
   constructor(storage: Store, options: ExecutionOptions = {}) {
+    super()
     this.storage = storage
     this.deterministicOnly = options.deterministicOnly === true
     this.wallClock = new RunWallClockBudgets({ storage, approvedHostCount: run => this.approvedOriginsSet(run).size, mountedRepoCount: projectId => this.projectReposMount(projectId).mountedRepos.length, event: (id, k, m, d) => this.safeEvent(id, k, m, d) }, options.maxDurationMs, options.requestedMaxDurationMs)
@@ -494,68 +443,8 @@ export class Execution {
     })
   }
 
-  private isCanaryDnsConfigured(): boolean {
-    return Boolean(
-      process.env.KOVO_CANARY_DNS_HOST ||
-      process.env.KOVO_CANARY_DNS_PORT ||
-      process.env.KOVO_CANARY_DNS_DOMAIN,
-    )
-  }
-
-  private isCanaryListenerConfigured(): boolean {
-    return Boolean(
-      process.env.KOVO_CANARY_PUBLIC_URL ||
-      process.env.KOVO_CANARY_BASE_URL ||
-      process.env.KOVO_CANARY_PORT ||
-      process.env.KOVO_CANARY_ENABLE === '1' ||
-      this.isCanaryDnsConfigured(),
-    )
-  }
-
-
-  /** Wake-loop liveness: settle terminal-assignment roster members, then run the emit-only checker on the same live set. */
-  private emitRunLiveness(run: Run): void {
-    const live = new Set(this.active.keys()), emit = (id: string, k: string, m: string, d?: Record<string, unknown>) => this.safeEvent(id, k, m, d)
-    settleTerminalBoardMembers(this.board, run, live, emit)
-    emitRunLivenessViolations(this.storage, run, live, this.livenessEmittedByRun, emit)
-  }
-
-  private safeEvent(runId: string, kind: string, message: string, detail?: Record<string, unknown>): void {
-    try { this.storage.event(runId, kind, message, detail) } catch { /* telemetry is best-effort */ }
-  }
-
-  /** Return the active `RunActor` for `runId`, if initialized. */
-  getRunActor(runId: string): RunActor | undefined {
-    return this.actors.get(runId)
-  }
-
-  private runTenantId(run: Pick<Run, 'id' | 'projectId'>): string | null {
-    return resolveRunTenantId(this.storage, run)
-  }
-
-  private trackDetLeadConsumed(factId: string): void {
-    trackDetLeadFactForRun(this.storage, this.detLeadConsumedByRun, this.activeDetLeadRunId, factId)
-  }
-
-  private trackMaintenance(task: Promise<unknown>): void {
-    const tracked = task.catch(() => undefined).finally(() => { this.maintenanceTasks.delete(tracked) })
-    this.maintenanceTasks.add(tracked)
-  }
-
-  private hasActiveRetest(runId: string): boolean {
-    for (const job of this.active.values()) {
-      if (job.assignment.runId === runId && job.assignment.phase === 'retest') return true
-    }
-    return false
-  }
-
-  /** Return the cohesive per-run orchestration state record for `runId`, if tracked. */
-  getRunOrchestrationState(runId: string): RunOrchestrationState | undefined {
-    return this.runState.get(runId)
-  }
-
   /** Clear per-run state; the returned promise settles once the run's `RunScope` (fx-2) is LIFO-disposed. */
-  private cleanupRunState(runId: string, actor?: RunActor): Promise<RunScopeDisposeResult> {
+  protected cleanupRunState(runId: string, actor?: RunActor): Promise<RunScopeDisposeResult> {
     purgeActiveJobsForRun(this.active, runId, this.claimRegistry)
     this.reconPlanner.clearRunState(runId)
     this.runState.disposeRun(runId, { onDetLeadConsumedIds: ids => { for (const factId of ids) this.detLeadConsumed.delete(factId) } })
@@ -572,14 +461,6 @@ export class Execution {
     return disposeRunScope(runId, (id, k, m, d) => this.safeEvent(id, k, m, d))
   }
 
-  private scheduleRunDisposal(runId: string, terminalState: TerminalRunActorState, reason: string): Promise<RunDrainReport | null> {
-    this.shadowRuns.terminate(runId, terminalState, reason)
-    recordRunCompletedTelemetry(this.storage, runId)
-    const p = this.disposeRun(runId, { terminalState, reason })
-    this.trackMaintenance(p)
-    return p
-  }
-
   private handleKillSwitchTripped(state: KillSwitchState): void {
     if (this.stopped) return
     pauseRunsForKillSwitch(
@@ -592,422 +473,6 @@ export class Execution {
       if (state.tenantId === null || actor.context.tenantId === state.tenantId) {
         this.scheduleRunDisposal(runId, 'canceled', 'kill switch tripped')
       }
-    }
-  }
-
-  /**
-   * Ensure a per-run `RunActor` + `RunContext` exists and owns structured resource disposal
-   * (staging cleanup, capability vault RAM+disk eviction, OOB unsubscribe, persona refreshers,
-   * lab target teardown, warm pool eviction, trace close, and timer cancellation).
-   */
-  private ensureRunActor(runOrId: Run | string): RunActor {
-    const runId = typeof runOrId === 'string' ? runOrId : runOrId.id
-    const existing = this.actors.get(runId)
-    if (existing) {
-      if (!existing.isDisposed && !existing.isTerminal && existing.state !== 'stopping' && !existing.signal.aborted) {
-        return existing
-      }
-      if (existing.context.isDisposed) {
-        this.actors.delete(runId)
-      } else {
-        if (!this.disposingRuns.has(runId) && !existing.isDraining) {
-          this.trackMaintenance(
-            this.scheduleRunDisposal(runId, 'canceled', 'dispose stale actor').finally(() => this.scheduleWake()),
-          )
-        }
-        return existing
-      }
-    }
-
-    let run: Run | undefined = typeof runOrId === 'string' ? undefined : runOrId
-    if (!run) {
-      try { run = this.storage.run(runId) } catch { run = undefined }
-    }
-    const tenantId = run ? this.runTenantId(run) : null
-    const initialState = run ? deriveRunActorState(run) : 'queued'
-    const existingCtx = this.runtime.getRunContext(runId)
-    if (existingCtx && (existingCtx.isAborted || existingCtx.isDraining) && !existingCtx.isDisposed) {
-      if (!this.disposingRuns.has(runId)) {
-        this.trackMaintenance(
-          this.scheduleRunDisposal(runId, 'canceled', 'dispose aborted context').finally(() => this.scheduleWake()),
-        )
-      }
-      return new RunActor({ context: existingCtx, initialState })
-    }
-    const context = existingCtx && !existingCtx.isDisposed
-      ? existingCtx
-      : this.runtime.createRunContext(runId, { tenantId })
-    const actor = new RunActor({ context, initialState })
-    deferRunCleanup(runId, 'scoped-browser:release', () => releaseScopedBrowserForRun(this.browser, runId), { parentSignal: actor.signal }) // fx-2/fx-4: actor abort aborts the run scope's signal; ScopedBrowser contexts sit at the base of its LIFO stack
-    actor.registerResource('staging:teardown', () => teardownRunStaging({
-      runId,
-      storage: this.storage,
-      broker: this.broker,
-      stagingGrants: this.stagingGrants,
-      stagingTaggedMutations: this.stagingTaggedMutations,
-      stagingUntaggedSkipped: this.stagingUntaggedSkipped,
-      stagingCleaned: this.stagingCleaned,
-      stagingCreatedEntities: this.stagingCreatedEntities,
-    }))
-    actor.registerResource('capability-vault:evict', () => {
-      this.evictCapabilityVault(runId)
-    })
-    actor.registerResource('persona-auth:stop', () => {
-      this.personaAuth.stopRunRefreshers(runId)
-      this.runAuthStarted.delete(runId)
-      const inflight = this.runAuthInFlight.get(runId)
-      if (inflight) {
-        try { inflight.abort() } catch { /* ignore */ }
-        this.runAuthInFlight.delete(runId)
-      }
-    })
-    actor.registerResource('lab:stop', {
-      holdIn: ['running', 'paused', 'budget_paused', 'waiting'],
-      dispose: async () => {
-        if (!this.startedLabRuns.has(runId) && !this.startedLabHandles.has(runId)) return
-        this.startedLabRuns.delete(runId); this.startedLabHandles.delete(runId)
-        await this.labRunner.stopLabTarget(runId).catch(() => undefined)
-      },
-    })
-    const evictWarmPool = async (kind: string) => { await settleOrReportAsync(runId, kind, async () => { await this.backend.evictRunWarmPool?.(runId) }, (id, k, m, d) => this.safeEvent(id, k, m, d)) }
-    actor.registerResource('warm-pool:evict', { holdIn: ['running'], suspend: () => evictWarmPool('warm_pool.suspend'), dispose: () => evictWarmPool('warm_pool.evict') })
-    actor.registerResource('oob:canary-unsubscribe', { holdIn: ['running', 'paused', 'budget_paused', 'waiting'], dispose: () => { try { this.canaryBroker.unsubscribeRun(runId) } catch { /* ignore */ } } })
-    actor.registerResource('trace:close', () => { const trace = this.runTraces.get(runId); if (trace) { this.runTraces.delete(runId); try { trace.closeTrace() } catch { /* ignore */ } } })
-    actor.registerResource('broker-custody:dispose', () => { this.broker.disposeRun(runId); resetRunCustodyBudgets(runId) })
-    actor.registerResource('run-state:cleanup', async () => { await this.cleanupRunState(runId, actor) })
-
-    this.actors.set(runId, actor)
-    return actor
-  }
-
-  /** Spawn a structured async job bound to the run's `RunActor` + `TaskSupervisor`. */
-  private spawnRunTask<T = void>(
-    runId: string,
-    label: string,
-    fn: (signal: AbortSignal) => Promise<T> | T,
-    options?: SpawnTaskOptions,
-  ): SupervisedTask<T> {
-    return this.ensureRunActor(runId).spawn(label, fn, options)
-  }
-
-  /** Run a background action (e.g. subdomain discovery) supervised by `RunActor` + `TaskSupervisor`. */
-  runSupervisedBackgroundTask(
-    runId: string,
-    label: string,
-    fn: (signal: AbortSignal) => Promise<void>,
-  ): Promise<void> {
-    return this.spawnRunTask(runId, label, fn).promise.then(() => undefined)
-  }
-
-  /** True when `runId` has any tracked in-flight actor task, worker, planner, lane, or drain. */
-  isRunTrackedActive(runId: string): boolean {
-    return isExecutionRunTrackedActive(runId, this as unknown as Parameters<typeof isExecutionRunTrackedActive>[1])
-  }
-
-  private evictCapabilityVault(runId: string): void {
-    this.capabilityVaults.delete(runId)
-    disposePrincipalCustodyStore(runId, this.storage.directory)
-  }
-
-  /**
-   * Deterministically abort + drain all supervised jobs and dispose the run's `RunContext`
-   * (evicting `capabilityVaults` RAM + disk, unsubscribing OOB, and releasing lab/auth resources).
-   */
-  disposeRun(runId: string, options: RunActorDisposeOptions = {}): Promise<RunDrainReport | null> {
-    const inflight = this.disposingRuns.get(runId)
-    if (inflight) return inflight
-    const work = (async () => {
-      const actor = this.actors.get(runId)
-      let report: RunDrainReport | null = null
-      if (actor) {
-        report = await actor.drainAndDispose(options)
-        if (this.actors.get(runId) === actor) this.actors.delete(runId)
-        if (report.tasksTimedOut > 0 && actor.activeTaskCount > 0) this.timedOutActors.set(runId, actor)
-        else this.timedOutActors.delete(runId)
-      } else if (this.timedOutActors.has(runId)) {
-        report = await drainTimedOutRunActor(runId, this.timedOutActors, options.timeoutMs)
-      } else if (this.runtime.getRunContext(runId)) {
-        report = await this.runtime.disposeRunContext(runId, options.timeoutMs)
-      }
-      if (!actor) {
-        await settleOrReportAsync(runId, 'warm_pool.evict', async () => { await this.backend.evictRunWarmPool?.(runId) }, (id, k, m, d) => this.safeEvent(id, k, m, d))
-      }
-      this.evictCapabilityVault(runId)
-      await this.cleanupRunState(runId)
-      try { this.canaryBroker.unsubscribeRun(runId) } catch { /* ignore */ }
-      return report
-    })().finally(() => {
-      if (this.disposingRuns.get(runId) === work) this.disposingRuns.delete(runId)
-    })
-    this.disposingRuns.set(runId, work)
-    return work
-  }
-
-  /**
-   * Drain and dispose all in-flight tasks for `runId` before deleting its SQLite rows and disk files
-   * (`M-16` / `H-26` / `C4`: fail closed if tracked tasks time out instead of deleting under live writers).
-   */
-  async deleteRun(
-    runId: string,
-    options: { timeoutMs?: number } = {},
-  ): Promise<{ deleted: boolean; projectId: string; runId: string; drainReport: RunDrainReport | null }> {
-    const drainReport = await this.disposeRun(runId, {
-      terminalState: 'canceled',
-      reason: 'run deleted',
-      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-    })
-    if (drainReport && drainReport.tasksTimedOut > 0) {
-      throw new RunDeleteBusyError([runId])
-    }
-    this.lastOobDrain.delete(runId)
-    this.lastAssignmentMetrics.delete(runId)
-    const deleted = this.storage.deleteRun(runId)
-    return { ...deleted, drainReport }
-  }
-
-  start() {
-    if (this.safetyTimer) return
-    this.stopped = false
-    this.releaseRejectionGuard ??= installRunActorRejectionGuard()
-    try { this.storage.session.ensureHighConcurrencyPragmas() } catch { /* pragmas are best-effort */ }
-    if (this.isCanaryListenerConfigured()) {
-      void this.canaryBroker.startListener({ enableDns: this.isCanaryDnsConfigured() }).catch(() => undefined)
-    }
-    this.unsubWake = this.storage.onWake(() => this.scheduleWake())
-    this.safetyTimer = setInterval(() => this.wake(), 2_000)
-    this.safetyTimer.unref()
-    const reclaim = () => {
-      void this.runtime.reapStartupLabContainers({ labRunner: this.labRunner }).catch(() => undefined)
-      if (this.backend instanceof LinuxWorkerBackend) {
-        void this.backend.reclaimInactive().catch(() => { /* retry on next cycle */ })
-      }
-    }
-    reclaim()
-    this.reclaimTimer = setInterval(reclaim, 30_000)
-    this.reclaimTimer.unref()
-    this.scheduleWake()
-  }
-
-  stop(): Promise<void> {
-    if (this.stopPromise) return this.stopPromise
-    this.stopPromise = this.performStop()
-    return this.stopPromise
-  }
-
-  private async performStop() {
-    this.stopped = true
-    unregisterExecutionInstance(this.storage.directory, this)
-    this.unregisterRuntimeDisposer?.()
-    this.unregisterRuntimeDisposer = null
-    this.unsubKillSwitch?.()
-    this.unsubKillSwitch = null
-    try {
-      const runIds = new Set<string>([
-        ...[...this.active.values()].map(job => job.assignment.runId),
-        ...this.actors.keys(),
-        ...this.laneStartedAt.keys(),
-        ...this.laneWallByRun.keys(),
-        ...this.agenticFloorDispatchedAt.keys(),
-      ])
-      for (const runId of runIds) {
-        try { this.recordFloorMetrics(runId, 'finalize') } catch { /* metrics are best-effort */ }
-        try { this.recordAssignmentMetrics(runId, 'finalize') } catch { /* metrics are best-effort */ }
-        try { this.recordDispatchFunnelSummary(runId) } catch { /* metrics are best-effort */ }
-      }
-    } catch { /* store may be unavailable during teardown */ }
-
-    this.wakeScheduled = false
-    this.unsubWake?.()
-    this.unsubWake = undefined
-    if (this.safetyTimer) { clearInterval(this.safetyTimer); this.safetyTimer = undefined }
-    if (this.reclaimTimer) { clearInterval(this.reclaimTimer); this.reclaimTimer = undefined }
-
-    // Abort & drain every active RunActor + RunContext deterministically before clearing residual state.
-    const activeActors = [...this.actors.values()]
-    this.actors.clear()
-    await Promise.allSettled([
-      ...activeActors.map(actor => actor.drainAndDispose({ terminalState: 'canceled', reason: 'execution stopped' })),
-      ...this.disposingRuns.values(),
-      ...this.maintenanceTasks,
-    ])
-    this.disposingRuns.clear()
-
-    // Tear down any remaining staging grants not covered by an actor.
-    for (const runId of [...this.stagingGrants.keys()]) {
-      await teardownRunStaging({
-        runId, storage: this.storage, broker: this.broker, stagingGrants: this.stagingGrants, stagingTaggedMutations: this.stagingTaggedMutations,
-        stagingUntaggedSkipped: this.stagingUntaggedSkipped, stagingCleaned: this.stagingCleaned, stagingCreatedEntities: this.stagingCreatedEntities,
-      })
-    }
-
-    for (const job of this.active.values()) job.controller.abort()
-    for (const task of this.coordinator.values()) task.controller.abort()
-    for (const task of this.threatModeling.values()) task.controller.abort()
-    for (const task of this.plannerTasks.values()) task.controller.abort()
-    try { await this.backend.closeWarmPool?.() } catch { /* teardown is best-effort */ }
-    await closeOwnedScopedBrowser(this.browser, this.ownsBrowser) // terminate pooled Chromium + EgressLoopbackProxy so the process can exit
-    for (const [assignmentId, tracked] of this.workerSessionClones) {
-      for (const entry of tracked) entry.clone.dispose()
-      this.workerSessionClones.delete(assignmentId)
-    }
-    for (const trace of this.runTraces.values()) {
-      try { trace.closeTrace() } catch { /* tracing must never break shutdown */ }
-    }
-    for (const runId of [...this.capabilityVaults.keys()]) {
-      this.evictCapabilityVault(runId)
-      try { this.canaryBroker.unsubscribeRun(runId) } catch { /* ignore */ }
-    }
-    const labRunIds = [...new Set([...this.startedLabRuns, ...this.startedLabHandles.keys()])]
-    this.runState.clear({
-      onDetLeadConsumedIds: ids => { for (const factId of ids) this.detLeadConsumed.delete(factId) },
-    })
-    this.detLeadConsumed.clear()
-    this.warm.clear()
-    this.personaAuth.stopAll()
-    if (this.ownsLabRunner) {
-      await this.labRunner.stopAll().catch(() => undefined)
-    } else {
-      await Promise.allSettled(labRunIds.map(runId => this.labRunner.stopLabTarget(runId)))
-    }
-    await this.canaryBroker.stopListener().catch(() => undefined)
-    const releaseGuard = this.releaseRejectionGuard
-    this.releaseRejectionGuard = null
-    try { releaseGuard?.() } catch { /* ignore */ }
-  }
-
-  getLabTargetHandle(runId: string): LabTargetHandle | undefined {
-    return this.startedLabHandles.get(runId)
-  }
-
-  /**
-   * Best-effort checkpoint notification. Checkpoints are boundary-only and must never run inside
-   * an open SQLite transaction (VACUUM INTO), so callers invoke this after their transaction.
-   */
-  private notifyCheckpoint(runId: string, checkpoint: ExecutionCheckpoint) {
-    // When Phase A deterministic floor is still in flight (e.g. overlapped with code_audit), defer
-    // `post-floor` until `startDeterministicLane` settles so snapshots capture completed floor.
-    if (checkpoint === 'post-floor' && this.agenticLaneJobs.has(runId)) return
-    this.traceLifecycle(runId, 'checkpoint', { checkpoint })
-    if (!this.onCheckpoint) return
-    try {
-      this.onCheckpoint({ runId, checkpoint })
-    } catch { /* snapshot capture is best-effort; never disturb the engine */ }
-  }
-
-
-  private traceLifecycle(runId: string, kind: 'lane_start' | 'lane_end' | 'checkpoint' | 'verdict' | 'abort', payload: Record<string, unknown> = {}) {
-    const trace = this.runTraces.get(runId)
-    if (!trace) return
-    try { trace.recordLifecycle(kind, payload) } catch { /* tracing is best-effort */ }
-  }
-
-  private tracePlannerDecision(runId: string, payload: {
-    roundIdx: number
-    factsCount: number
-    detLeadsCount: number
-    alreadyConfirmedCount: number
-    spawnedSteps: number
-    k6DryStreak: number
-    dynamicStepBudget: number
-    durationMs: number
-    costUsd: number
-    inputStateHash?: string
-  }) {
-    const trace = this.runTraces.get(runId)
-    if (!trace) return
-    try {
-      trace.recordPlannerDecision({
-        roundIdx: payload.roundIdx,
-        inputStateHash: payload.inputStateHash ?? '',
-        factsCount: payload.factsCount,
-        detLeadsCount: payload.detLeadsCount,
-        alreadyConfirmedCount: payload.alreadyConfirmedCount,
-        spawnedSteps: payload.spawnedSteps,
-        k6DryStreak: payload.k6DryStreak,
-        dynamicStepBudget: payload.dynamicStepBudget,
-        durationMs: payload.durationMs,
-        costUsd: payload.costUsd,
-      })
-    } catch { /* tracing is best-effort */ }
-  }
-
-  private scheduleWake() {
-    if (this.stopped || this.wakeScheduled) return
-    this.wakeScheduled = true
-    queueMicrotask(() => {
-      this.wakeScheduled = false
-      if (this.stopped) return
-      this.wake()
-    })
-  }
-
-  private permitted(run: Run, origin: string) {
-    return run.candidates.some(asset => asset.origin === origin && run.approved.includes(asset.id))
-  }
-
-  private approvedOriginsSet(run: Run): Set<string> {
-    return new Set(run.candidates.filter(asset => run.approved.includes(asset.id)).map(asset => asset.origin))
-  }
-
-  private projectReposMount(projectId: string): { reposDir?: string; mountedRepos: string[] } {
-    try {
-      const dir = projectReposDir(this.storage.directory, projectId)
-      const mountedRepos = listMountedRepos(dir)
-      return mountedRepos.length > 0 ? { reposDir: dir, mountedRepos } : { mountedRepos: [] }
-    } catch {
-      return { mountedRepos: [] }
-    }
-  }
-
-  /** C2-B single authoritative per-run wall-clock reader (see `RunWallClockBudgets.resolve`). */
-  private runMaxDurationMs(run?: { id: string; maxDurationMs?: number } | null): number { return this.wallClock.resolve(run) }
-
-  private isOverlappedFloorAssignment(runId: string, assignmentId: string): boolean {
-    const lane = this.agenticLaneJobs.get(runId)
-    return Boolean(lane?.allowThreatModelPhase && lane.assignmentId === assignmentId)
-  }
-
-  private authorize(job: Active): boolean {
-    let current: Assignment
-    let run: Run
-    try {
-      current = this.storage.worker(job.assignment.id)
-      run = this.storage.run(current.runId)
-    } catch {
-      return false
-    }
-    if (current.lease !== job.assignment.lease) return false
-    if (!['running', 'waiting_approval'].includes(current.status)) return false
-    if (current.phase === 'retest') {
-      return [...job.origins].every(origin => this.permitted(run, origin))
-    }
-    const phaseAllowed = run.phase === current.phase
-      || (
-        current.phase === 'investigation'
-        && run.phase === 'threat_model'
-        && this.isOverlappedFloorAssignment(run.id, current.id)
-      )
-    return run.status === 'running' &&
-      phaseAllowed &&
-      current.goalRevision === run.goalRevision &&
-      [...job.origins].every(origin => this.permitted(run, origin))
-  }
-
-  private check(job: Active): Run {
-    job.controller.signal.throwIfAborted()
-    if (!this.authorize(job)) throw new BrokerDenied('The assignment is no longer authorized.')
-    return this.storage.run(job.assignment.runId)
-  }
-
-  private currentCoordinator(runId: string, task: CoordinatorTask): boolean {
-    try {
-      const run = this.storage.run(runId)
-      return run.status === 'running' &&
-        run.goalRevision === task.goalRevision &&
-        (task.scopeRevision === undefined || run.scopeRevision === task.scopeRevision) &&
-        !task.controller.signal.aborted
-    } catch {
-      return false
     }
   }
 
@@ -1103,188 +568,14 @@ export class Execution {
         const fresh = this.storage.run(run.id)
         return permittedAtAdmission.has(origin) && this.permitted(fresh, origin)
       },
-      isStateChangeApproved: (origin, method, pathAndQuery, context) => {
-        const fresh = this.storage.run(run.id)
-        const localLabAutoApproval =
-          project.environment === 'local-lab' &&
-          allowLocalLab && process.env.KOVO_ALLOW_LOCAL_LAB === '1' &&
-          fresh.capabilityTier >= 3 &&
-          (fresh.approvalPolicy ?? 'auto_review') !== 'strict' &&
-          isLocalLabAutoApprovalOrigin(origin)
-        // Skip the safety judge only for an active bounded durable lease or an exact single-use
-        // fingerprint (`R3-03`). Durable authorization is owned exclusively by `approval_leases`
-        // (enforcing TTL, maxUses, persona binding, and strict scopeRevision equality — never
-        // unbounded legacy run-level patterns or `scopeRevision === undefined`).
-        const verdict = authorizeStateChange({
-          runId: run.id,
-          origin,
-          method,
-          pathAndQuery,
-          scopeRevision: fresh.scopeRevision,
-          context,
-          leaseAuthorizes: project.environment === 'local-lab'
-            ? undefined
-            : this.storage.approvalLeaseAuthorizer(run.id),
-          ledger: this.stateChangeApprovals,
-          localLabAutoApproval,
-        })
-        if (verdict.via === 'local_lab') {
-          // Persist the zero-trust audit trail BEFORE the state change leaves the broker:
-          // origin-bound local-lab auto-approval is attributed distinctly from rule/judge/yolo.
-          this.storage.recordAutoApprovalDecision(fresh, job.assignment, {
-            origin,
-            method,
-            pathAndQuery,
-            rationale: `Local-lab Tier-3 state change during step "${job.assignment.stepId ?? 'step'}"`,
-            requestPreview: `${method.toUpperCase()} ${origin}${pathAndQuery}`,
-            decision: 'approved',
-            decidedBy: 'auto-review:local-lab',
-            riskLevel: 'medium',
-            policyNote: 'Authorized local-lab loopback/lab-internal origin; broker destructive-payload, webshell, SSRF metadata and RPS invariants enforced.',
-            secrets: currentSecrets(),
-          })
-        }
-        if (verdict.approved) return true
-        // A synchronized burst of identical requests registers one single-use instance per request
-        // under the same exact fingerprint; each retry consumes exactly one, never more.
-        if (context && consumeBurstInstance(this.burstApprovalInstances, {
-          runId: run.id,
-          origin,
-          method,
-          pathAndQuery,
-          scopeRevision: fresh.scopeRevision,
-          personaHandle: context.personaHandle ?? null,
-          bodyHash: context.bodyHash,
-          body: context.body,
-          hasMultipart: context.hasMultipart,
-          isRaceBurst: context.isRaceBurst,
-          isRceProof: context.isRceProof,
-        })) return true
-        return false
-      },
-      audit: (outcome, origin, status, meta) => {
-        if (outcome === 'allowed') job.origins.add(origin)
-        let host = origin
-        try { host = new URL(origin).hostname } catch { /* keep raw origin */ }
-        const auditSecrets = currentSecrets()
-        const scrubMeta = (value: string | undefined, maxLen: number): string | undefined => {
-          if (typeof value !== 'string') return undefined
-          const cleaned = redact(value, auditSecrets).replace(/[\r\n\0]+/g, ' ').trim()
-          if (!cleaned) return undefined
-          return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen)}…` : cleaned
-        }
-        const reason = scrubMeta(meta?.reason, 512)
-        const method = scrubMeta(meta?.method, 32)
-        const path = scrubMeta(meta?.path, 512)
-        const persona = scrubMeta(meta?.persona, 128)
-        let message = `Broker ${outcome} for ${host}${status ? ` (${status})` : ''}.`
-        if (outcome === 'denied' && (reason || method || path)) {
-          const targetPart = method && path
-            ? `${method} ${path} on ${host}`
-            : method
-              ? `${method} on ${host}`
-              : path
-                ? `${path} on ${host}`
-                : `for ${host}`
-          message = reason
-            ? `Broker denied ${targetPart} (${reason})`
-            : `Broker denied ${targetPart}.`
-        }
-        this.storage.event(run.id, 'broker.' + outcome, message, {
-          assignmentId: job.assignment.id,
-          origin,
-          status,
-          ...(reason !== undefined ? { reason } : {}),
-          ...(method !== undefined ? { method } : {}),
-          ...(path !== undefined ? { path } : {}),
-          ...(persona !== undefined ? { persona } : {}),
-        })
-        if (outcome === 'circuit_open') {
-          const fresh = this.storage.run(run.id)
-          // A `circuit_open` audit also fires for *route-scoped* 5xx cooldowns (a single endpoint
-          // returning 5xx, often the target's own response to an approved injection probe). Those
-          // are evidence, not target unavailability: only an origin-wide trip may block traffic or
-          // pause the run. Pausing on a route trip abandoned planned steps for the rest of the wall clock.
-          const originWide = this.broker.isCircuitOpen(origin)
-          const approvedOrigins = [...this.approvedOriginsSet(fresh)]
-          const action = circuitBreakAction({
-            originWide, approvedOrigins, trippedOrigin: origin,
-            isOpen: candidate => this.broker.isCircuitOpen(candidate),
-          })
-          if (fresh.status === 'running' && action === 'continue') {
-            this.storage.event(run.id, 'broker.route_circuit',
-              `Route-level 5xx cooldown on ${new URL(origin).hostname}${status ? ` (${status})` : ''}; dispatch continues.`,
-              { assignmentId: job.assignment.id, origin, status })
-            return
-          }
-          if (fresh.status === 'running' && (action === 'pause_run' || action === 'block_origin')) {
-            if (action === 'pause_run') {
-              this.storage.setStatus(fresh, 'paused')
-            } else {
-              for (const st of this.storage.listChainSteps(run.id, fresh.goalRevision)) {
-                if ((st.status === 'pending' || st.status === 'ready') &&
-                    st.sourceOrigins.length > 0 &&
-                    st.sourceOrigins.every(o => o === origin || this.broker.isCircuitOpen(o))) {
-                  this.storage.updateChainStep(st.id, { status: 'blocked' })
-                }
-              }
-            }
-            const notifyKey = `${run.id}:${origin}`
-            if (!this.circuitNotified.has(notifyKey)) {
-              this.circuitNotified.add(notifyKey)
-              this.storage.message(run.id, fresh.coordinatorId, 'kovo',
-                action === 'pause_run'
-                  ? `Defensive circuit breaker opened for ${origin} due to elevated 5xx/429 responses. Run paused to protect target availability.`
-                  : `Defensive circuit breaker opened for ${origin} due to elevated 5xx/429 responses. Further traffic to ${origin} is blocked while healthy hosts continue.`)
-              this.postBrokerBlocker(fresh, origin, status)
-            }
-          }
-        }
-      },
+      isStateChangeApproved: this.grantStateChangeApprover(job, run, project, allowLocalLab, currentSecrets),
+      audit: this.grantAuditHook(job, run, currentSecrets),
     }
     if (run.capabilityTier >= 1) {
       bindScopedBrowserToGrant(grant, this.browser)
       registerScopedBrowserForRun(run.id, this.browser)
     }
     return { grant, secrets, currentSecrets }
-  }
-
-  /** Log out one worker's clone without touching siblings (used by logout/rotation probes). */
-  logoutWorkerSession(assignmentId: string, handle?: string): number {
-    const tracked = this.workerSessionClones.get(assignmentId) ?? []
-    let loggedOut = 0
-    for (const entry of tracked) {
-      if (handle && entry.handle !== handle) continue
-      if (entry.clone.isLoggedOut()) continue
-      entry.clone.logout()
-      loggedOut += 1
-    }
-    return loggedOut
-  }
-
-  // --- Delegators preserved for tests & source-level wiring assertions ---------
-  private shouldCoordinatorAnswer(content: string): boolean { return this.board.shouldCoordinatorAnswer(content) }
-  private postVerificationVerdict(run: Run, opts: Parameters<ExecBoardManager['postVerificationVerdict']>[1]): BoardMessageRow | null { this.shadowRuns.verdict(run.id, opts); return this.board.postVerificationVerdict(run, opts) }
-  private postBrokerBlocker(run: Run, origin: string, status?: number): BoardMessageRow | null { return this.board.postBrokerBlocker(run, origin, status) }
-  private postApprovalCard(run: Run, assignmentId: string, input: Parameters<ExecBoardManager['postApprovalCard']>[2], secrets: readonly NamedSecret[] = []): BoardMessageRow | null { return this.board.postApprovalCard(run, assignmentId, input, secrets) }
-  private postApprovalResolution(run: Run, assignmentId: string, input: Parameters<ExecBoardManager['postApprovalResolution']>[2]): void { this.board.postApprovalResolution(run, assignmentId, input) }
-  private postCanaryLead(run: Run, input: Parameters<ExecBoardManager['postCanaryLead']>[1]): BoardMessageRow | null { return this.board.postCanaryLead(run, input) }
-  private routeOperatorBoardMessages(run: Run): void { this.board.routeOperatorBoardMessages(run) }
-
-  private verifyReplaySpecJob(...a: Parameters<ExecVerifier['verifyReplaySpecJob']>) { return this.verifier.verifyReplaySpecJob(...a) }
-  private baselineFinding(...a: Parameters<ExecVerifier['baselineFinding']>) { return this.verifier.baselineFinding(...a) }
-
-
-  /** Return (or lazily create) the single run-scoped Layer-1 DerivedCapabilityVault shared across all workers. */
-  capabilityVaultFor(runId: string): DerivedCapabilityVault {
-    const custody = getOrCreatePrincipalCustodyStore(runId, { persistDir: this.storage.directory })
-    if (!this.capabilityVaults.has(runId)) this.capabilityVaults.set(runId, custody.vault)
-    return custody.vault
-  }
-
-  /** Return the run-scoped v8 FrontierWaveController bound to Store's CapabilityLedger. */
-  frontierControllerFor(runId: string): FrontierWaveController {
-    return this.reconPlanner.frontierControllerFor(runId)
   }
 
   /**
@@ -1314,53 +605,6 @@ export class Execution {
       }
     })
     return { endpointParams, apiDependencies }
-  }
-
-  /** Persist real per-endpoint coverage for one exercised request. */
-  private markEndpointCoverage(
-    run: Run,
-    origin: string,
-    method: string,
-    pathAndQuery: string,
-    testedClass: string,
-  ): void {
-    this.storage.noteEndpointProbe({
-      runId: run.id,
-      scopeRevision: run.scopeRevision,
-      origin,
-      method,
-      pathAndQuery,
-      testedClass,
-      source: 'surface_probe',
-    })
-  }
-
-  /** Mark every concrete request embedded in a declarative replay spec as tested. */
-  private markReplaySpecCoverage(run: Run, spec: unknown, testedClass: string): void {
-    const visited = new Set<unknown>()
-    const walk = (node: unknown, depth: number) => {
-      if (depth > 8 || !node || typeof node !== 'object') return
-      if (visited.has(node)) return
-      visited.add(node)
-      const record = node as Record<string, unknown>
-      if (
-        typeof record.origin === 'string' &&
-        typeof record.pathAndQuery === 'string' &&
-        typeof record.method === 'string'
-      ) {
-        this.markEndpointCoverage(run, record.origin, record.method, record.pathAndQuery, testedClass)
-      }
-      for (const value of Object.values(record)) walk(value, depth + 1)
-    }
-    walk(spec, 0)
-  }
-
-  private waitForTier3Approval(...a: Parameters<RunTier3ApprovalCoordinator['waitForTier3Approval']>) {
-    return this.tier3Approvals.waitForTier3Approval(...a)
-  }
-
-  private reconcileSettledApprovalWorkers(run: Run): void {
-    this.tier3Approvals.reconcileSettledApprovalWorkers(run)
   }
 
   // --- Event-Driven Scheduler ---
@@ -1573,156 +817,6 @@ export class Execution {
     }
   }
 
-  private ensureEffectiveConfigRecorded(run: Run, profiles: readonly ResolvedModelProfile[]): void {
-    try {
-      const existing = this.storage.client.prepare(
-        `SELECT 1 FROM events WHERE run_id = ? AND kind = 'run.effective_config' LIMIT 1`,
-      ).get(run.id)
-      if (existing) return
-    } catch {
-      return
-    }
-    const scopePolicy = (() => {
-      try { return this.storage.scopePolicy(run) } catch { return { mode: 'ephemeral_lab' as const } }
-    })()
-    const environment = (() => {
-      try { return this.storage.project(run.projectId).environment } catch { return scopePolicy.mode === 'ephemeral_lab' ? 'local-lab' : 'public' }
-    })()
-    const wordlistOn = conventionalWordlistEnabled()
-    const conventionalEndpointsProbed = (() => {
-      try {
-        const row = this.storage.client.prepare(
-          `SELECT COUNT(*) AS cnt FROM endpoints WHERE run_id = ? AND source = 'conventional'`,
-        ).get(run.id) as { cnt?: number } | undefined
-        return Number(row?.cnt ?? 0)
-      } catch {
-        return 0
-      }
-    })()
-    const resolvedReceiptMode = effectiveProofReceiptMode(process.env)
-    const siblings = /^(?:1|true|on|yes)$/i.test((process.env.KOVO_RECON_SIBLINGS ?? '').trim())
-    const effectiveMaxDurationMs = this.runMaxDurationMs(run)
-    const floorDurationMs = this.deterministicOnly
-      ? defaultEngineMaxDurationMs
-      : this.deterministicLaneDeadlineMs(run)
-    const floorRequestCap = this.phaseRequestBudgets?.floor ?? Math.min(defaultEngineMaxRequests, run.budgetRequests)
-    const floorPolicy = this.deterministicOnly
-      ? 'no_llm_240s'
-      : scopePolicy.mode === 'staging_isolated'
-        ? 'staging_isolated'
-        : 'phase_a_12pct_cap_75s'
-    const modelProfileId = this.deterministicOnly ? null : (profiles[0]?.id ?? null)
-    const workerImageId = this.backend?.workerImageId ?? null
-    const workerSourceHash = this.backend?.workerSourceHash ?? null
-    this.safeEvent(
-      run.id,
-      'run.effective_config',
-      `Effective run config recorded (env=${environment}/${scopePolicy.mode}, tier=${run.capabilityTier}, wordlist=${wordlistOn ? 'on' : 'off'}, floor=${Math.round(floorDurationMs / 1000)}s, sdk=${VERIFY_RPC_SDK_VERSION}).`,
-      {
-        environment,
-        environmentMode: scopePolicy.mode,
-        tier: run.capabilityTier,
-        approvalPolicy: run.approvalPolicy ?? 'auto_review',
-        deterministicOnly: this.deterministicOnly,
-        wordlistOn,
-        conventionalEndpointsProbed,
-        proofReceiptMode: resolvedReceiptMode,
-        siblings,
-        floorDurationMs,
-        floorWallMarginMs: deterministicWallMarginMs,
-        maxDurationMs: effectiveMaxDurationMs,
-        floorRequestCap,
-        floorPolicy,
-        modelProfileId,
-        workerImageId,
-        workerSourceHash,
-        sdkVersion: VERIFY_RPC_SDK_VERSION,
-      },
-    )
-  }
-
-  private runAuthKey(run: Run): string {
-    return `${run.scopeRevision}:${[...run.approvedPersonaIds].sort().join(',')}`
-  }
-
-  private needsLoginPersonaAuth(run: Run): boolean {
-    const key = this.runAuthKey(run)
-    if (this.runAuthStarted.get(run.id) === key) return false
-    try {
-      const resolved = resolveRunPersonas(this.storage, run.projectId, run.approvedPersonaIds)
-      getOrCreatePrincipalCustodyStore(run.id, { persistDir: this.storage.directory }).registerPersonas(resolved)
-      return [...resolved.values()].some(p => p.authKind === 'login')
-    } catch {
-      return false
-    }
-  }
-
-  private ensureRunPersonasAuthenticated(run: Run): void {
-    if (this.runAuthInFlight.has(run.id)) return
-    const key = this.runAuthKey(run), controller = new AbortController()
-    this.runAuthInFlight.set(run.id, controller)
-    if (run.phase === 'threat_model' && !this.threatModeling.has(run.id)) prefetchScanStartRepoSync(this.storage, run, fn => this.spawnRunTask(run.id, 'repo-sync-prefetch', fn).promise) // SPEEDUP-DYAD(d): overlap linked-repo sync with persona auth
-
-    const spawned = this.spawnRunTask(run.id, 'persona-auth', async signal => {
-      try {
-        await this.personaAuth.startRunRefreshers(
-          this.storage,
-          run.id,
-          run.projectId,
-          run.approvedPersonaIds,
-          signal,
-        )
-        try {
-          const current = this.storage.run(run.id)
-          if (current.status === 'running' && this.runAuthKey(current) === key) {
-            this.runAuthStarted.set(run.id, key)
-          } else {
-            this.personaAuth.stopRunRefreshers(run.id)
-          }
-        } catch {
-          this.personaAuth.stopRunRefreshers(run.id)
-        }
-      } catch (error) {
-        this.personaAuth.stopRunRefreshers(run.id)
-        if (signal.aborted) return
-        let secrets: NamedSecret[] = []
-        try {
-          const refreshedPersonas = resolveRunPersonas(this.storage, run.projectId, run.approvedPersonaIds)
-          const custody = getOrCreatePrincipalCustodyStore(run.id, { persistDir: this.storage.directory })
-          custody.registerPersonas(refreshedPersonas)
-          secrets = mergeRunSecretsWithCustody([], personaSecrets(refreshedPersonas), custody)
-        } catch {
-          secrets = []
-        }
-        const msg = redact(error instanceof Error ? error.message : String(error), secrets).slice(0, 320)
-        try {
-          this.storage.transaction(() => {
-            const current = this.storage.run(run.id)
-            if (current.status !== 'running') return
-            this.storage.setStatus(current, 'paused')
-            this.storage.event(run.id, 'persona.auth_failed', `Persona login failed; run paused: ${msg}`, {
-              error: msg,
-            })
-            this.storage.message(
-              run.id,
-              run.coordinatorId,
-              'kovo',
-              `Paused run because Email + Password persona authentication failed: ${msg}`,
-            )
-          })
-        } catch {
-          // Ignore if run/storage closed
-        }
-      } finally {
-        this.runAuthInFlight.delete(run.id)
-        this.scheduleWake()
-      }
-    }, { controller })
-    if (!spawned.started) {
-      this.runAuthInFlight.delete(run.id)
-    }
-  }
-
   // --- Phase 1: Round-0 Threat Model & Initial Baseline Checks ---
 
   /** Composition-root inputs for `composeRun` (app-lifetime collaborators + this engine's scope/claim/quarantine hooks). */
@@ -1847,275 +941,11 @@ export class Execution {
   }
 
   /**
-   * The ONE sibling-trial early stop, shared by declarative replay confirmation and worker
-   * `kovo_verify` full/terminal composite confirmation: cancels queued/running siblings in the
-   * winning step's trial group (never the winning step or the winner assignment) and aborts their
-   * live workers. Steps outside the trial group are untouched. Returns the canceled step ids.
-   */
-  private cancelSiblingTrialsForStep(run: Run, winningStepId: string | null, winnerAssignmentId?: string | null, findingId?: string): string[] {
-    const steps = winningStepId ? this.storage.listChainSteps(run.id, run.goalRevision) : []
-    const winningStep = steps.find(s => s.id === winningStepId)
-    const siblings = winningStep?.trialGroupId
-      ? steps.filter(s =>
-        s.trialGroupId === winningStep.trialGroupId &&
-        s.id !== winningStep.id &&
-        !(winnerAssignmentId && s.assignedWorkerId === winnerAssignmentId) &&
-        ['pending', 'ready', 'running'].includes(s.status))
-      : []
-    const canceledStepIds: string[] = []
-    for (const sib of siblings) {
-      this.storage.updateChainStep(sib.id, { status: 'canceled' })
-      canceledStepIds.push(sib.id)
-      if (!sib.assignedWorkerId) continue
-      this.active.get(sib.assignedWorkerId)?.controller.abort('trial.early_stopped')
-      try {
-        const w = this.storage.worker(sib.assignedWorkerId)
-        if (w.status === 'running' || w.status === 'queued' || w.status === 'waiting_approval') {
-          this.storage.updateWorker(w.id, {
-            status: 'canceled', lease: null, leaseExpiresAt: null, outcome: 'Canceled via multi-trial early stopping after sibling confirmation.',
-          })
-        }
-      } catch { /* sibling worker row already gone */ }
-    }
-    if (canceledStepIds.length > 0 && winningStep) {
-      this.storage.event(
-        run.id,
-        'trial.early_stopped',
-        `Early-stopped ${canceledStepIds.length} sibling trial(s) in group ${winningStep.trialGroupId} after ${winnerAssignmentId ? 'composite proof' : 'Zero-LLM'} confirmation.`,
-        {
-          trialGroupId: winningStep.trialGroupId,
-          winningStepId: winningStep.id,
-          winnerAssignmentId: winnerAssignmentId ?? null,
-          findingId: findingId ?? null,
-          canceledStepIds,
-        },
-      )
-    }
-    return canceledStepIds
-  }
-
-  private ensureVariantSweepsForConfirmedFindings(run: Run) {
-    const { reposDir, mountedRepos } = this.projectReposMount(run.projectId)
-    if (!reposDir || mountedRepos.length === 0) return
-
-    const confirmedRows = this.storage.db.select().from(findings).where(and(
-      eq(findings.runId, run.id),
-      eq(findings.goalRevision, run.goalRevision),
-    )).all().filter(row =>
-      (row.finding.status === 'confirmed' || row.finding.status === 'static_verified') &&
-      (row.finding.codeLocations?.length ?? 0) > 0 &&
-      !this.variantSweptFindings.has(row.id) &&
-      !this.variantSweepInFlight.has(row.id),
-    )
-
-    for (const row of confirmedRows) {
-      this.scheduleVariantSweepForFinding(run, row)
-    }
-  }
-
-  private scheduleVariantSweepForFinding(
-    run: Run,
-    findingRow: typeof findings.$inferSelect,
-  ) {
-    if (this.variantSweptFindings.has(findingRow.id) || this.variantSweepInFlight.has(findingRow.id)) return
-    const { reposDir, mountedRepos } = this.projectReposMount(run.projectId)
-    if (!reposDir || mountedRepos.length === 0) return
-    const locs = findingRow.finding.codeLocations ?? []
-    if (locs.length === 0) return
-
-    this.variantSweepInFlight.add(findingRow.id)
-    const spawned = this.spawnRunTask(run.id, `variant-sweep:${findingRow.id}`, async () => {
-      try {
-        await this.reconPlanner.runPostConfirmationVariantSweep(run, findingRow, reposDir, mountedRepos)
-      } catch {
-        /* best-effort variant sweep */
-      } finally {
-        this.variantSweepInFlight.delete(findingRow.id)
-        this.variantSweptFindings.add(findingRow.id)
-        this.scheduleWake()
-      }
-    })
-    if (!spawned.started) {
-      this.variantSweepInFlight.delete(findingRow.id)
-    }
-  }
-
-  /** `min(75 s, 12% × maxDurationMs)` on agentic runs; `--no-llm` / deterministicOnly stays unrestricted. */
-  private deterministicLaneDeadlineMs(run?: Pick<Run, 'id'>): number {
-    const effectiveMaxDurationMs = this.runMaxDurationMs(run)
-    return resolvePhaseAFloorWallClockMs(effectiveMaxDurationMs, { hasProfiles: true }) ?? PHASE_A_FLOOR_MAX_WALL_CLOCK_MS
-  }
-
-  /**
-   * Abort the lane and wait for a fast settle. Callers gate the Phase-3 transition on the
-   * returned promise so no deterministic work is still running when verification/report starts.
-   */
-  private abortAgenticLane(run: Run, reason: string): Promise<void> {
-    const lane = this.agenticLaneJobs.get(run.id)
-    if (!lane) return Promise.resolve()
-    if (this.agenticLaneStopping.has(run.id)) return lane.promise.then(() => undefined, () => undefined)
-    this.agenticLaneStopping.add(run.id)
-    try {
-      this.storage.event(run.id, 'deterministic_lane.aborting', `Stopping concurrent deterministic lane: ${reason}.`)
-    } catch { /* run may be gone */ }
-    this.traceLifecycle(run.id, 'abort', { reason })
-    try { lane.controller.abort(new Error(reason)) } catch { /* already aborted */ }
-    let timer: NodeJS.Timeout | undefined
-    const settleTimeout = new Promise<void>(resolve => {
-      timer = setTimeout(resolve, 2_000)
-      timer.unref?.()
-    })
-    return Promise.race([lane.promise.then(() => undefined, () => undefined), settleTimeout])
-      .finally(() => { if (timer) clearTimeout(timer) })
-  }
-
-  // --- v6 split request budgets & telemetry (delegated to run-actor.ts) -----------------------
-
-  private beginFloorRequestPhase(run: Run) { return this.budgetTracker.beginPhase(run, 'floor') }
-  private settleFloorRequestPhase(runId: string, reason: string): void { this.budgetTracker.settleFloor(runId, reason) }
-  private phaseRequestRemaining(run: Run): number | null { return this.budgetTracker.remaining(run) }
-
-  private recordFloorMetrics(runId: string, reason: string): void {
-    recordRunFloorMetrics({
-      storage: this.storage,
-      safeEvent: (id, kind, msg, detail) => this.safeEvent(id, kind, msg, detail),
-      laneStartedAt: this.laneStartedAt,
-      laneWallByRun: this.laneWallByRun,
-      agenticFloorStartedAt: this.agenticFloorStartedAt,
-      agenticFloorFinishedAt: this.agenticFloorFinishedAt,
-      agenticFloorDispatchedAt: this.agenticFloorDispatchedAt,
-      detLeadConsumed: this.detLeadConsumed,
-      detLeadConsumedByRun: this.detLeadConsumedByRun,
-      requestBudgetSnapshot: (id, floorReqs) => this.budgetTracker.snapshot(id, floorReqs),
-    }, runId, reason)
-  }
-
-  private recordAssignmentMetrics(runId: string, reason: string): AssignmentThroughputMetrics | null {
-    return recordRunAssignmentMetrics({
-      storage: this.storage,
-      backend: this.backend,
-      safeEvent: (id, kind, msg, detail) => this.safeEvent(id, kind, msg, detail),
-      assignmentWallByRun: this.assignmentWallByRun,
-      completedAssignmentWallByRun: this.completedAssignmentWallByRun,
-      turnLatencyByRun: this.turnLatencyByRun,
-      earlyExitTurnsSavedByRun: this.earlyExitTurnsSavedByRun,
-      providerStallTurnsByRun: this.providerStallTurnsByRun,
-      providerStallRetriesByRun: this.providerStallRetriesByRun,
-      providerStallTimeoutsByRun: this.providerStallTimeoutsByRun,
-      providerStallWallSavedByRun: this.providerStallWallSavedByRun,
-      warmPoolPolicyRotationsByRun: this.warmPoolPolicyRotationsByRun,
-      wallClockRotationsByRun: this.wallClockRotationsByRun,
-      proofObligationByRun: this.proofObligationByRun,
-      gapValidationByRun: this.gapValidationByRun,
-      lastAssignmentMetrics: this.lastAssignmentMetrics,
-    }, runId, reason)
-  }
-
-  /** Last recorded Phase-B throughput metrics for a run (test/benchmark seam). */
-  getAssignmentThroughput(runId: string): AssignmentThroughputMetrics | null {
-    return this.lastAssignmentMetrics.get(runId) ?? null
-  }
-
-  /** Live structured per-run token, prompt-cache, cost, stall, rotation & tool-bloat telemetry snapshot. */
-  getRunTokenTelemetry(runId: string): RunTokenTelemetrySummary | null {
-    if (!hasRunTokenTelemetry(runId)) return null
-    return getRunTokenTelemetrySummary(runId)
-  }
-
-  /**
-   * v6: record the current dry-streak length as telemetry. A productive step resets the streak by
-   * definition, so only increases are emitted. This is deliberately **not** a halt: the planner
-   * keeps scheduling until the budget/round contract ends the investigation phase.
-   */
-  private noteDryStreak(run: Pick<Run, 'id' | 'goalRevision'>): void {
-    const streak = countConsecutiveDrySteps(this.storage, run, this.agenticLaneAssignmentIds)
-    const previous = this.dryStreakObserved.get(run.id) ?? 0
-    if (streak <= previous) return
-    this.dryStreakObserved.set(run.id, streak)
-    this.storage.event(
-      run.id,
-      'planner.dry_streak',
-      `Observed ${streak} consecutive dry step(s); planning continues while budget and work remain.`,
-      {
-        consecutiveDrySteps: streak,
-        threshold: diminishingReturnsDryThreshold,
-        halted: false,
-      },
-    )
-  }
-
-  /** Per-run reinvestigation guard (cap 2 per normalized route+class unless evidence unlocks). */
-  private reinvestigationGuardFor(runId: string): ReinvestigationGuard {
-    let guard = this.reinvestigationGuards.get(runId)
-    if (!guard) {
-      guard = new ReinvestigationGuard()
-      this.reinvestigationGuards.set(runId, guard)
-    }
-    return guard
-  }
-
-  /** True when no ready/pending high-priority step (`det_lead` upgrade / chain-primitive dispatch) remains
-   * and no open chain hypothesis or deferred audit suspect holds the queue within run bounds (Lever 1).
-   */
-  private highPriorityQueueEmpty(run: Pick<Run, 'id' | 'goalRevision'>): boolean {
-    try {
-      const fullRun = this.storage.run(run.id)
-      const unavailableOrigins = this.reconPlanner.unavailableOriginsForRun(fullRun)
-      const steps = this.storage.listChainSteps(run.id, run.goalRevision)
-      if (dispatchableReadySteps(steps, undefined, unavailableOrigins).some(step =>
-        (isDetLeadDispatchStep(step) ||
-          step.skills.some(skill => skill.startsWith('chain:') || skill === 'chain-primitives') ||
-          step.priority >= 88))) return false
-      return !openChainHoldForRun(this.storage, fullRun, { maxDurationMs: this.runMaxDurationMs(fullRun), carried: this.deterministicOnly ? null : this.deferredAuditSuspects.get(run.id) ?? [] }).hold
-    } catch {
-      return true
-    }
-  }
-
-  /** Record a capped reinvestigation attempt as telemetry (one event per run). */
-  private noteCappedReinvestigation(
-    run: Pick<Run, 'id'>,
-    key: string,
-    attempted: number,
-  ): void {
-    const guard = this.reinvestigationGuardFor(run.id)
-    try {
-      this.storage.event(
-        run.id,
-        'planner.capped_reinvestigations',
-        `Capped reinvestigation of ${key.replace('\u0000', ' ')} (attempt ${attempted + 1} > cap ${guard.cap}); no new chain primitive or parent evidence.`,
-        { routeClass: key, attempted: attempted + 1, cap: guard.cap, ...guard.snapshot() },
-      )
-    } catch { /* best-effort */ }
-  }
-
-  /** Persist the latest structured funnel so the final metrics/report can read it directly. */
-  private recordDispatchFunnel(runId: string, funnel: DispatchFunnelCounts): void {
-    const previous = this.dispatchFunnels.get(runId)
-    if (previous && previous.roundNo >= funnel.roundNo) return
-    const cumulative = emptyDispatchFunnel(funnel.roundNo)
-    if (previous) {
-      // Per-round counts are additive; the remaining/dispatched fields are observations, so the
-      // latest round wins for those (the final report wants the end-of-run picture).
-      for (const key of DISPATCH_FUNNEL_COUNT_KEYS) cumulative[key] = previous[key] + funnel[key]
-      cumulative.filteredDep = funnel.filteredDep
-    } else {
-      for (const key of DISPATCH_FUNNEL_COUNT_KEYS) cumulative[key] = funnel[key]
-    }
-    cumulative.dispatched = funnel.dispatched
-    cumulative.dispatchedThisRound = Math.max(0, funnel.dispatched - (previous?.dispatched ?? 0))
-    cumulative.remainingReady = funnel.remainingReady
-    cumulative.remainingReadyAtStop = funnel.remainingReadyAtStop
-    cumulative.stopReason = funnel.stopReason
-    this.dispatchFunnels.set(runId, cumulative)
-  }
-
-  /**
    * Run-meta emission: the structured dispatch funnel for the whole run, plus the stranded-ready
    * invariant verdict. `stopReason` comes from the persisted run status so a wall-clock/budget stop
    * is reported as such (and therefore never counted as a violation).
    */
-  private recordDispatchFunnelSummary(runId: string): void {
+  protected recordDispatchFunnelSummary(runId: string): void {
     const funnel = this.dispatchFunnels.get(runId)
     if (!funnel) return
     let currentRun: Run
@@ -2160,294 +990,6 @@ export class Execution {
         },
       )
     } catch { /* metrics are best-effort */ }
-  }
-
-  /** Loud, counted signal: a terminal planner stop abandoned dispatchable planned work. */
-  private noteStrandedReadySteps(runId: string, detail: {
-    roundNo: number
-    stopReason: DispatchStopReason
-    remainingReady: number
-    dispatched: number
-    planned: number
-  }): void {
-    this.strandedReadyEvents.set(runId, (this.strandedReadyEvents.get(runId) ?? 0) + 1)
-    try {
-      this.storage.event(
-        runId,
-        'planner.ready_steps_stranded',
-        `Planner stopped (${detail.stopReason}) with ${detail.remainingReady} dispatchable step(s) undispatched; planned ${detail.planned}, dispatched ${detail.dispatched}.`,
-        { ...detail, strandedEvents: this.strandedReadyEvents.get(runId) ?? 1 },
-      )
-    } catch { /* best-effort */ }
-  }
-
-  /**
-   * The stored white-box slice for an assignment's route, if any. Parent det_lead facts win; a
-   * fallback scan matches det_lead facts to routes the step explicitly names.
-   */
-  private codeSliceForAssignment(
-    run: Pick<Run, 'id'>,
-    step: Pick<ChainStep, 'title' | 'hypothesis'>,
-    parentFacts: readonly Fact[],
-  ): CodeDataflowSlice | undefined {
-    const mentioned = new Set(this.reconPlanner.stepMentionedRoutes(step).map(route => normalizeEndpointTemplate(route)))
-    const text = `${step.title} ${step.hypothesis}`
-    const candidates = [
-      ...parentFacts.filter(fact => isTrustedHostControlFact(fact, 'det_lead')),
-      ...this.reconPlanner.pageAll((offset, limit) =>
-        this.storage.listFacts(run.id, { includeTainted: false, limit, offset }))
-        .filter(fact => isTrustedHostControlFact(fact, 'det_lead')),
-    ]
-    for (const fact of candidates) {
-      const data = fact.data as Record<string, unknown> | undefined
-      const slice = data?.codeSlice as CodeDataflowSlice | undefined
-      if (!slice || typeof slice !== 'object' || !Array.isArray(slice.hops)) continue
-      const endpoint = typeof data?.endpoint === 'string' ? data.endpoint : ''
-      const route = normalizeEndpointTemplate(endpoint || slice.route)
-      const matched = mentioned.size
-        ? mentioned.has(route)
-        : Boolean(endpoint && text.includes(endpoint))
-      if (!matched) continue
-      return slice
-    }
-    return undefined
-  }
-
-  private seedCodeToRuntimeLeads(
-    run: Run,
-    assignment: Assignment,
-    hypotheses: readonly CodeToRuntimeHypothesis[],
-  ): number {
-    // M-47: Stamp explicit host planner provenance on seeded Program-Graph det_lead facts.
-    const hostLeadStore = {
-      addFact: (r: Run, a: Assignment, input: { kind: 'note'; origin: string; summary: string; data: Record<string, unknown> }) =>
-        this.storage.addFact(r, a, {
-          ...input,
-          data: { ...input.data, producer: HOST_PLANNER_PRODUCER },
-        }),
-      event: (runId: string, kind: string, message: string, detail?: Record<string, unknown>) =>
-        this.storage.event(runId, kind, message, detail),
-    }
-    return seedGraphLeads(
-      hostLeadStore,
-      run,
-      assignment,
-      hypotheses,
-      this.programGraphLeadsSeeded,
-      [...this.approvedOriginsSet(run)].sort()[0] ?? '',
-    )
-  }
-
-  async drainPendingOob(
-    runOrId: Pick<Run, 'id'> | string,
-    options: OobDrainOptions = {},
-  ): Promise<OobDrainResult> {
-    const runId = typeof runOrId === 'string' ? runOrId : runOrId.id
-    // Convert already-delivered callbacks first: they may have landed while verification workers
-    // were finishing, before this drain started. Callbacks that arrive during the bounded wait are
-    // converted by the proxy as the shared drain promotes them (a promotion is claim-once, so a
-    // post-drain call would never see them again).
-    let promotedReceipts = this.verifier.promoteReceiptOob(runId)
-    const convertingRelay = new Proxy(this.canaryBroker, {
-      get: (target, prop, receiver) => {
-        if (prop === 'promoteLate') {
-          return (opts: { runId?: string; now?: number } = {}) => {
-            const promotions = target.promoteLate(opts)
-            try { promotedReceipts += this.verifier.convertOobPromotions(runId, promotions) } catch { /* best-effort */ }
-            return promotions
-          }
-        }
-        const value = Reflect.get(target, prop, receiver)
-        return typeof value === 'function' ? value.bind(target) : value
-      },
-    })
-    const result = await drainPendingOob(convertingRelay, runId, options)
-    this.lastOobDrain.set(runId, result)
-    this.safeEvent(
-      runId, 'oob.drain_complete',
-      `OOB drain finished in ${result.oobDrainMs} ms (${result.promotedLate} late callback(s) promoted, ${promotedReceipts} confirmed by ProofReceipt, ${result.remaining} still pending).`,
-      { ...result, promotedReceipts },
-    )
-    return result
-  }
-
-  /** Read-only access to the last drain result (benchmark/test report meta). */
-  getLastOobDrain(runId: string): { oobDrainMs: number; promotedLate: number; remaining: number } | null {
-    return this.lastOobDrain.get(runId) ?? null
-  }
-
-  private scheduleFinalReport(run: Run): void {
-    scheduleFinalReport({
-      storage: this.storage,
-      relay: this.canaryBroker,
-      draining: this.verificationDraining,
-      lastDrain: this.lastOobDrain,
-      drain: (runId, signal) => this.drainPendingOob(runId, signal ? { signal } : {}),
-      spawn: (label, fn) => this.spawnRunTask(run.id, label, fn),
-      onFinalized: finalizedRunId => {
-        try {
-          const current = this.storage.run(finalizedRunId)
-          if (current.status === 'complete' || current.phase === 'complete') {
-            this.evictCapabilityVault(finalizedRunId)
-            queueMicrotask(() => {
-              this.scheduleRunDisposal(finalizedRunId, 'completed', 'final report written')
-            })
-          }
-        } catch {
-          this.evictCapabilityVault(finalizedRunId)
-          queueMicrotask(() => {
-            this.scheduleRunDisposal(finalizedRunId, 'completed', 'final report written')
-          })
-        }
-      },
-    }, run)
-  }
-
-  private reapOrphanedAssignments(run: Run): number {
-    const activeLeases = new Set<string>(this.claimRegistry.activeLeases())
-    for (const j of this.active.values()) if (j.assignment.lease) activeLeases.add(j.assignment.lease)
-    const hasActiveDet = this.agenticLaneJobs.has(run.id)
-    return reapOrphanedRunningAssignments(this.storage, run, {
-      activeAssignmentIds: new Set(this.active.keys()),
-      activeLeases, claimRegistry: this.claimRegistry, hasActiveDeterministicPass: hasActiveDet,
-      reportError: (id, k, m, d) => this.safeEvent(id, k, m, d),
-      onVerificationOrRetestExpired: (w, reason) => {
-        recordVerificationOrRetestFailure(this.storage, run, w, w.phase === 'retest' ? 'retest' : 'worker',
-          w.phase === 'retest' ? 'Retest lease expired' : 'Verification lease expired', reason)
-      },
-    }).reapedIds.length
-  }
-
-  private driveVerification(run: Run) {
-    settleOrReport(run.id, 'approval.reconcile', () => this.reconcileSettledApprovalWorkers(run), (id, k, m, d) => this.safeEvent(id, k, m, d))
-    const approvedOrigins = this.approvedOriginsSet(run)
-    const workers = this.storage.workerList(run.id)
-    const maxConc = Math.max(1, Math.min(maxWorkerConcurrency, run.workerConcurrency || defaultWorkerConcurrency))
-
-    // 1. Ensure verification workers exist for every pending replay spec in current goalRevision
-    const pendingFindings = this.storage.db.select().from(findings).where(and(
-      eq(findings.runId, run.id),
-      eq(findings.goalRevision, run.goalRevision),
-      eq(findings.findingKind, 'multi_step_chain'),
-    )).all().filter(f =>
-      f.finding.status === 'pending' &&
-      f.replaySpecId &&
-      run.approved.includes(f.assetId) &&
-      f.sourceOrigins.every(o => approvedOrigins.has(o)),
-    )
-
-    for (const row of pendingFindings) {
-      const existing = workers.find(w => w.phase === 'verification' && w.stepId === row.replaySpecId && w.status !== 'canceled')
-      if (!existing) {
-        const asset = run.candidates.find(c => c.id === row.assetId)
-        this.storage.makeWorker(run, 'verification', asset,
-          `Replay verify · ${row.finding.title.slice(0, 80)}`,
-          `Zero-LLM deterministic replay verification of spec ${row.replaySpecId}.`, {
-            stepId: row.replaySpecId,
-            sourceOrigins: row.sourceOrigins,
-          })
-      }
-    }
-
-    // 2. Ensure baseline verification workers exist for every approved asset
-    for (const asset of run.candidates.filter(c => run.approved.includes(c.id))) {
-      const existing = workers.find(w =>
-        w.phase === 'verification' && w.assetId === asset.id && w.stepId === null &&
-        w.goalRevision === run.goalRevision && w.status !== 'canceled')
-      if (!existing) {
-        const { analysis } = assessmentAssignments(workers, asset.id, run.goalRevision)
-        this.storage.makeWorker(run, 'verification', asset,
-          `Baseline verify · ${new URL(asset.origin).hostname}`,
-          'Verify recorded baseline response and access policy evidence inside an air-gapped container.', {
-            input: analysis?.status === 'complete' ? analysis : undefined,
-            sourceOrigins: [asset.origin],
-          })
-      }
-    }
-
-    let updatedWorkers = this.storage.workerList(run.id).filter(w =>
-      w.phase === 'verification' && w.goalRevision === run.goalRevision &&
-      w.sourceOrigins.every(o => approvedOrigins.has(o)))
-
-    // R3-07 phase-agnostic reaper (replaces H-27 verification-only loop).
-    if (this.reapOrphanedAssignments(run) > 0) {
-      updatedWorkers = this.storage.workerList(run.id).filter(w =>
-        w.phase === 'verification' && w.goalRevision === run.goalRevision &&
-        w.sourceOrigins.every(o => approvedOrigins.has(o)))
-    }
-
-    const queued = updatedWorkers.filter(w => w.status === 'queued')
-    const activeCount = [...this.active.values()].filter(j => j.assignment.runId === run.id).length
-
-    if (!queued.length && updatedWorkers.every(w => w.status === 'complete' || w.status === 'canceled' || w.status === 'failed')) {
-      // v6: never finalize while async OOB callbacks can still land. A bounded drain promotes late
-      // callbacks (Fixture #2 delivers 15–30 s after the response) before the report is written.
-      this.scheduleFinalReport(run)
-      return
-    }
-
-    let slots = Math.max(0, maxConc - activeCount)
-    for (const worker of queued) {
-      if (slots <= 0) break
-      if (this.active.has(worker.id)) continue
-      if (this.startVerificationWorker(run, worker)) slots -= 1
-    }
-  }
-
-  private claimAndDispatchWorker(
-    run: Run,
-    worker: Assignment,
-    eventPrefix: 'worker' | 'retest',
-    failureLabel: string,
-    work: (job: Active) => Promise<void>,
-    skipIfUnauthorized: boolean,
-  ): boolean {
-    const claim = claimAssignment(this.storage, {
-      runId: run.id, assignmentId: worker.id,
-      leaseKind: eventPrefix === 'retest' ? 'retest' : 'verification', outcome: null,
-      registry: this.claimRegistry, reportError: (id, k, m, d) => this.safeEvent(id, k, m, d),
-      releaseStatus: 'queued',
-      afterClaimInTx: () => { this.storage.event(run.id, `${eventPrefix}.started`, worker.title + ' started.', { assignmentId: worker.id }) },
-    })
-    if (!claim) return false
-    const claimed = claim.assignment
-    const job: Active = { assignment: claimed, origins: new Set(claimed.sourceOrigins), controller: new AbortController() }
-    this.active.set(claimed.id, job)
-    const runWork = async () => {
-      try {
-        await work(job)
-      } catch (error) {
-        if (skipIfUnauthorized && (!this.authorize(job) || job.controller.signal.aborted)) return
-        const msg = redact(error instanceof Error ? error.message : String(error)).slice(0, 400)
-        recordVerificationOrRetestFailure(this.storage, run, claimed, eventPrefix, failureLabel, msg)
-      } finally {
-        this.active.delete(claimed.id)
-        claim.release()
-        this.scheduleWake()
-      }
-    }
-    const task = this.spawnRunTask(run.id, `${eventPrefix === 'worker' ? 'verification' : 'retest'}:${claimed.id}`, runWork, { controller: job.controller })
-    if (!task.started) {
-      this.active.delete(claimed.id)
-      this.claimRegistry.unregister(claimed.id, claimed.lease ?? undefined)
-      rollbackRejectedWorkerSpawn(this.storage, claimed)
-      const draining = this.disposingRuns.get(run.id)
-      if (draining) this.trackMaintenance(draining.finally(() => this.scheduleWake()))
-      return false
-    }
-    return true
-  }
-
-  private startVerificationWorker(run: Run, worker: Assignment): boolean {
-    return this.claimAndDispatchWorker(
-      run, worker, 'worker', 'Verification failed',
-      job => (job.assignment.stepId ? this.verifyReplaySpecJob(job, job.assignment.stepId) : this.verifier.verifyBaselineJob(job)),
-      true,
-    )
-  }
-
-  private startRetestWorker(run: Run, worker: Assignment): boolean {
-    return this.claimAndDispatchWorker(run, worker, 'retest', 'Verify Fix retest failed', job => this.verifier.runRetestJob(job), false)
   }
 
   // --- On-Demand / Opt-In Air-Gapped Verified Patch Workflow (§4.6) ---
@@ -2607,17 +1149,6 @@ export class Execution {
   ) {
     return this.workerRunner.completeWorker(worker, run, summary, artifactIds, checks, secrets)
   }
-}
-
-const EXECUTION_SINGLETON_SYMBOL = Symbol.for('kovo.execution')
-function getExecutionRegistry(): Map<string, Execution> {
-  const g = globalThis as Record<symbol, Map<string, Execution> | undefined>
-  return (g[EXECUTION_SINGLETON_SYMBOL] ??= new Map<string, Execution>())
-}
-function unregisterExecutionInstance(directory: string, exec: Execution): void {
-  const key = resolve(directory)
-  const reg = getExecutionRegistry()
-  if (reg.get(key) === exec) reg.delete(key)
 }
 export function execution(): Execution {
   const key = resolve(dataDirectory())
