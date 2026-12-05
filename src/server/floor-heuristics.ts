@@ -8,8 +8,8 @@
  * All regular expressions here are static literals (zero dynamic `RegExp` construction).
  */
 import { randomBytes } from 'node:crypto'
-import type { RoleName } from './oracle-invariants.ts'
-import type { DifferentialProbeClass, SurfaceParamLocation } from './surface-engine.ts'
+import type { UniversalParamLocation } from '../replay-spec.ts'
+import type { DifferentialProbeClass } from './core/ports/floor-and-load.ts'
 
 // ---------------------------------------------------------------------------------------------
 // Shared deterministic-floor engine types & copy templates (consolidated from deleted deterministic-specs.ts)
@@ -17,7 +17,7 @@ import type { DifferentialProbeClass, SurfaceParamLocation } from './surface-eng
 
 export interface EngineParam {
   name: string
-  location: SurfaceParamLocation
+  location: UniversalParamLocation
   isObjectId?: boolean
   isCsrf?: boolean
   /** Schema-declared type from an OpenAPI/route map (string, integer, number, boolean, array, object). */
@@ -50,7 +50,7 @@ export interface EngineHypothesis {
   /** Probe/replay path. Object-level authz hypotheses keep a `{{id}}` placeholder. */
   pathAndQuery: string
   param?: EngineParam
-  location?: SurfaceParamLocation
+  location?: UniversalParamLocation
   ownerPersona?: string
   otherPersona?: string
   resourceIds?: string[]
@@ -341,7 +341,7 @@ export const ROLE_PRIVILEGE_RANK: Readonly<Record<string, number>> = {
   anonymous: 0,
 }
 
-export function rolePrivilegeRank(role: RoleName | null | undefined): number | null {
+export function rolePrivilegeRank(role: string | null | undefined): number | null {
   if (!role) return null
   return Object.prototype.hasOwnProperty.call(ROLE_PRIVILEGE_RANK, role) ? ROLE_PRIVILEGE_RANK[role]! : null
 }
