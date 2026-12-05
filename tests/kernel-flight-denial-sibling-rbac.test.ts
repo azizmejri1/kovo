@@ -105,6 +105,8 @@ const FC = 'kovo_fc_3d9a7c1e5b8f2d4a6c0e9b7f'
 function flowInput(
   extra: FlowCanaryFact[] = [],
   seedGrant?: { target: string | null },
+  probeIdentifiers: readonly string[] | null = ['bob@b.test'],
+  inviteEmail = 'carol@a.test',
 ): FlowCanaryInput {
   const base: FlowCanaryFact[] = [
     {
@@ -114,7 +116,7 @@ function flowInput(
       tenantId: 'tenant-a',
       status: 200,
       requestTarget: 'POST /api/trpc/org.member.invite.create',
-      requestBytes: JSON.stringify({ json: { note: FC, email: 'carol@a.test' } }),
+      requestBytes: JSON.stringify({ json: { note: FC, email: inviteEmail } }),
       responseBytes: '{"result":{"data":{"id":"inv_1"}}}',
       ...(seedGrant ? { shareGrant: seedGrant } : {}),
     },
@@ -158,6 +160,7 @@ function flowInput(
     seedExchangeId: 'seed',
     probeExchangeId: 'prb',
     anonControlExchangeId: 'anon',
+    ...(probeIdentifiers ? { probeIdentifiers } : {}),
   }
 }
 
@@ -186,6 +189,16 @@ test('flow_canary: victim seed on an invite route never self-vetoes; post-seed s
     evaluateFlowCanary(flowInput([], { target: 'public' })).reasonCode,
     'intervening_share_grant',
   )
+  // R3-05 clean twins: the seed invite IS the share that reaches the prober (named by email, not persona handle).
+  const share = (ids: readonly string[] | null, email: string) =>
+    evaluateFlowCanary(flowInput([], { target: null }, ids, email)).reasonCode
+  assert.equal(share(['bob@b.test'], 'bob@b.test'), 'intervening_share_grant')
+  assert.equal(share(['bob@b.test'], 'BOB%40b.test'), 'intervening_share_grant')
+  // No host-attested prober identity, or an attested identity without an email: an email grantee is unattributable.
+  assert.equal(share(null, 'carol@a.test'), 'intervening_share_grant')
+  assert.equal(share([], 'carol@a.test'), 'intervening_share_grant')
+  // Seed grant naming the prober tenant still vetoes.
+  assert.equal(share(['bob@b.test'], 'ops@tenant-b.test'), 'intervening_share_grant')
 })
 
 const opKey = (method: string, path: string): string =>
@@ -215,7 +228,12 @@ const rx = (
   actorTenant: who?.actorTenant ?? null,
   actorRole: who?.actorRole ?? null,
 })
-function writeCase(path: string, effectKind: string, targetSubject: string): IntraTenantRbacInput {
+function writeCase(
+  path: string,
+  effectKind: string,
+  targetSubject: string,
+  actorSubject: string | null = 'u_member3',
+): IntraTenantRbacInput {
   const premise = {
     kind: 'whitebox_guard',
     hostVerified: true,
@@ -228,6 +246,7 @@ function writeCase(path: string, effectKind: string, targetSubject: string): Int
     scope: 'sibling',
     effectKind,
     targetSubject,
+    ...(actorSubject !== null ? { actorSubject } : {}),
   } as unknown as IntraTenantRolePremise
   const readPath = path.replace(/\/[a-z-]+$/, '')
   return {
@@ -303,6 +322,16 @@ test('intra_tenant_rbac sibling lattice: non-self api_key_mint / mfa / role_chan
     premise: { ...collab.premise!, effectKind: 'api_key_mint', targetSubject: undefined },
   } as unknown as IntraTenantRbacInput)
   rejects(writeCase('/api/users/u_admin7/api-keys', 'api_key_mint', 'u_other9'))
+  // R3-05 clean twins: self-service on the actor's OWN app id (persona key differs) never admits a sibling premise.
+  rejects(writeCase('/api/users/u_member3/mfa', 'mfa_or_reauth_factor', 'u_member3'))
+  rejects(writeCase('/api/users/u_member3/api-keys', 'api_key_mint', 'u_member3', null))
+  rejects(writeCase('/api/orgs/o_1/members/u_member3/leave', 'user_delete', 'o_1'))
+  // No host-attested actor subject, `me`/`self` aliases, and substring-only / non-id subjects fail closed.
+  rejects(writeCase('/api/users/u_admin7/api-keys', 'api_key_mint', 'u_admin7', null))
+  rejects(writeCase('/api/users/me/mfa', 'mfa_or_reauth_factor', 'me'))
+  rejects(writeCase('/api/users/self/mfa', 'mfa_or_reauth_factor', 'self'))
+  rejects(writeCase('/api/users/u_admin77/role', 'role_change', 'u_admin7'))
+  rejects(writeCase('/api/users/alice/role', 'role_change', 'alice'))
 })
 
 test('graphql codec: POST /metadata decodes identically to POST /graphql', () => {

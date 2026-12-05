@@ -11,8 +11,8 @@ import type { EvidenceFactGraph, FactExchange } from '../fact-graph/types.ts'
 import { isVolatileStateKey } from './effect-typing.ts'
 import {
   ROLE_FIELD_RE, assessCapabilityDominance, buildCapabilityLattice, collectSubjectIds, containsToken, credKey, credPair, evaluateSuperiorTargetMutation,
-  extractBoundRole, extractTargetHint, findFieldValue, intraTenantRoleRank, isBenignFieldOnlyPatch, isGraphqlNullDelete, pathHasSegment, probeRequestedRole,
-  samePathAndQuery, serializedState,
+  extractBoundRole, extractTargetHint, findFieldValue, intraTenantRoleRank, isBenignFieldOnlyPatch, isGraphqlNullDelete,
+  isNonSelfLatticeSubject, pathHasSegment, probeRequestedRole, samePathAndQuery, serializedState,
 } from './intra-tenant-rbac-helpers.ts'
 import {
   buildOracleFactGraph, canonicalBodyText, isAnonExchange, isDeniedOrNotFoundFact, isNamedTenant,
@@ -29,7 +29,7 @@ type PremiseBase = { readonly hostVerified: boolean; readonly operationKey: stri
 export type IntraTenantRolePremise = PremiseBase & (
   | { readonly kind: 'whitebox_guard'; readonly file: string; readonly line: number; readonly symbol: string; readonly guardPattern: string
       readonly scope: 'target' | 'sibling'; readonly routeTemplate?: string
-      readonly effectKind?: RoleDefiningEffectKind | LatticeEffect; readonly targetSubject?: string }
+      readonly effectKind?: RoleDefiningEffectKind | LatticeEffect; readonly targetSubject?: string; readonly actorSubject?: string }
   | { readonly kind: 'schema_role_annotation'; readonly schemaRef: string; readonly operationRef: string; readonly annotation: string }
   | { readonly kind: 'role_defining_mutation'; readonly effectKind: RoleDefiningEffectKind; readonly changedField: string })
 export interface IntraTenantRbacExchange {
@@ -203,8 +203,8 @@ function validatePremise(
   if (!reqRole || !below(reqRole)) return no('actor_role_not_below_required', `actor not below ${reqRole}`)
   if (premise.kind === 'whitebox_guard') {
     // C20-M1: sibling = lattice write on a non-self subject
-    const subj = normStr(premise.targetSubject), sib = premise.scope === 'sibling' && Object.hasOwn(LATTICE, premise.effectKind!)
-      && !pf.isReadOperation && !!subj && requestContainsLiteral(pf, subj) && subj !== pf.canonicalActor
+    const sib = premise.scope === 'sibling' && Object.hasOwn(LATTICE, premise.effectKind!) && !pf.isReadOperation
+      && isNonSelfLatticeSubject(pf, premise.targetSubject, premise.actorSubject)
     if (!premise.file.trim() || !Number.isInteger(premise.line) || premise.line <= 0 || !premise.symbol.trim()
       || (premise.scope !== 'target' && !sib) || !containsToken(premise.guardPattern, reqRole)
       || (!sib && premise.routeTemplate !== undefined && premise.routeTemplate !== pf.pathTemplate)

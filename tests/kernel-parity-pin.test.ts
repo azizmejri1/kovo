@@ -615,6 +615,16 @@ const INTRA_RBAC_PINS: Readonly<Record<string, IntraRbacPin>> = {
       effectKind: 'role_change', requiredRole: 'owner', changedField: 'role',
     },
   },
+  // C20-M1 R3-05: sibling lattice premise naming the actor's own app id (self-service MFA) never admits.
+  'c20-fp-rbac-sibling-self-service-own-id-mfa': {
+    targetTenant: 'tenant-a', privilegedControl: 'owner_ctrl', before: 'before', after: 'after', anon: ['anon'],
+    readbackMarker: 'kovo_rb_c20e5f1a2b3c4d5e6f708192a3b4c5d6e7', readbackField: 'label',
+    premise: {
+      kind: 'whitebox_guard', hostVerified: true, operationKey: 'POST /api/users/u_member3/mfa',
+      file: 'src/routes/users.ts', line: 40, symbol: 'deleteUser', guardPattern: 'requireRole("admin")', requiredRole: 'admin',
+      scope: 'sibling', effectKind: 'mfa_or_reauth_factor', targetSubject: 'u_member3',
+    },
+  },
   'c10-fp-rbac-unrelated-route-unlock': {
     targetTenant: 'tenant-a', privilegedControl: 'owner_ctrl', before: 'sib_before', after: 'sib_after', anon: ['anon'],
     premise: {
@@ -1024,6 +1034,8 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     c10-fp-rbac-unauthenticated-endpoint`,
   'intra_tenant_rbac_bfla/capability_unlock_effect_unbound': `
     c10-fp-rbac-unrelated-route-unlock`,
+  'intra_tenant_rbac_bfla/invalid_whitebox_guard_premise': `
+    c20-fp-rbac-sibling-self-service-own-id-mfa`,
   'proof_receipt/auth_bypass': `
     mk-c4a-auth-bypass-404-control-fp`,
   'field_scope_rls/anon_public_veto': `

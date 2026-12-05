@@ -78,6 +78,8 @@ export interface KisClaims {
   /** `null` = the kernel input carried no transcript (fail-closed signal preserved). */
   readonly transcript: readonly string[] | null
   readonly victimCanary?: string
+  /** `flow_canary`: host-attested prober identities (replay parity for the seed share-grant exemption). */
+  readonly probeIdentifiers?: readonly string[]
   readonly mutationCanary?: string
   readonly secondaryFkField?: string
   readonly targetTenant?: string | null
@@ -208,6 +210,7 @@ export function captureFlowCanarySnapshot(
     claims: {
       probe: input.probeExchangeId, anchor: input.seedExchangeId, anonControls: [input.anonControlExchangeId], controls: [],
       transcript: facts.map(f => f.exchangeId), victimCanary: input.canary,
+      ...(Array.isArray(input.probeIdentifiers) ? { probeIdentifiers: [...input.probeIdentifiers] } : {}),
     },
     verdict: flowKisVerdict(verdict), flowEnvelopeAligned: Boolean(meta.raw),
     ...(meta.raw ? { rawFacts: flowFactsOf(meta.raw.factLog), rawVerdict: flowKisVerdict(meta.raw.verdict) } : {}),
@@ -310,6 +313,7 @@ export function hydrateFlowCanaryInput(s: KernelInputSnapshotV1): FlowCanaryInpu
   return {
     canary: s.claims.victimCanary ?? '', mintLedger, factLog, seedExchangeId: s.claims.anchor ?? '',
     probeExchangeId: s.claims.probe, anonControlExchangeId: s.claims.anonControls[0] ?? '',
+    ...(Array.isArray(s.claims.probeIdentifiers) ? { probeIdentifiers: s.claims.probeIdentifiers } : {}),
   }
 }
 

@@ -2323,6 +2323,67 @@
           }
         ]
       }
+    },
+    {
+      "id": "flow-canary-fp-seed-invite-names-prober-email",
+      "side": "fp",
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "intervening_share_grant"
+      },
+      "description": "R3-05 review bypass (C20-M1): the victim seed is itself the share (an invite carrying the canary note) whose grantee is the prober, named by email rather than by the persona handle. The host could not resolve the grant target and attested no prober identity, so the seed grant must still veto as intervening_share_grant.",
+      "dialect": "trpc_superjson",
+      "input": {
+        "canary": "kovo_fc_c20b7e3a9d1f5c2e8a4b6d0f3e7a1c9b",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_c20b7e3a9d1f5c2e8a4b6d0f3e7a1c9b",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 200,
+            "requestTarget": "POST /api/trpc/org.member.invite.create",
+            "requestBytes": "{\"json\":{\"note\":\"kovo_fc_c20b7e3a9d1f5c2e8a4b6d0f3e7a1c9b\",\"email\":\"m.ross@b.test\"}}",
+            "responseBytes": "{\"result\":{\"data\":{\"json\":{\"id\":\"inv_7\"}}}}",
+            "shareGrant": {
+              "target": null
+            }
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/trpc/org.member.invite.get?input=inv_7",
+            "requestBytes": "",
+            "responseBytes": "{\"result\":{\"data\":{\"json\":{\"id\":\"inv_7\",\"note\":\"kovo_fc_c20b7e3a9d1f5c2e8a4b6d0f3e7a1c9b\"}}}}"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 4,
+            "principalId": "anon",
+            "tenantId": null,
+            "isAnonymous": true,
+            "status": 401,
+            "requestTarget": "GET /api/trpc/org.member.invite.get?input=inv_7",
+            "requestBytes": "",
+            "responseBytes": "{\"error\":\"unauthorized\"}"
+          }
+        ]
+      }
     }
   ]
 }

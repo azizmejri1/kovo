@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 78,
-    "totalBytes": 2494254,
+    "totalBytes": 2496373,
     "over35KB": 11,
     "over160CharLines": 481,
     "is2xxCopies": 0,
@@ -204,7 +204,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/flow-canary.ts": {
-      "bytes": 17815,
+      "bytes": 18319,
       "longLines": 0,
       "maxLineLength": 158,
       "is2xxCopies": 0,
@@ -218,14 +218,14 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/intra-tenant-rbac-helpers.ts": {
-      "bytes": 11817,
+      "bytes": 13414,
       "longLines": 0,
       "maxLineLength": 147,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/intra-tenant-rbac.ts": {
-      "bytes": 35797,
+      "bytes": 35815,
       "longLines": 0,
       "maxLineLength": 159,
       "is2xxCopies": 0,
