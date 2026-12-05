@@ -96,6 +96,8 @@
     "src/server/discovery/surface/subdomain-discovery.ts::extractCtCandidates",
     "src/server/discovery/surface/subdomain-discovery.ts::rankDiscoveredAssets",
     "src/server/engine/live-bootstrap.ts::computeV9MaxTurnsPerBranch",
+    "src/server/engine/probing-helpers.ts::isHeaderPresenceOrGatewayHypothesis",
+    "src/server/engine/probing-helpers.ts::resolveServerActionPagePath",
     "src/server/floor-candidate-planner.ts::anomalyCandidatePairs",
     "src/server/floor-candidate-planner.ts::buildTypedRunnerCandidate",
     "src/server/floor-candidate-planner.ts::probeClassCandidatePairs",
@@ -160,6 +162,8 @@
     "src/server/remediation/patch-workflow.ts::summarizeCompositePatchClosure",
     "src/server/remediation/patch-workflow.ts::verifyCompositePatchRetestProofIntegrity",
     "src/server/replay-feedback.ts::verifyReplaySpecInline",
+    "src/server/run-safety-budgets.ts::DOSSIER_HYPOTHESIS_BODY_MAX_CHARS",
+    "src/server/run-safety-budgets.ts::DOSSIER_HYPOTHESIS_INDEX_SUMMARY_MAX_CHARS",
     "src/server/run-safety-budgets.ts::resolveBranchEconomyBudgets",
     "src/server/run-safety-budgets.ts::resolveBranchMaxTurns",
     "src/server/run-snapshot.ts::readSnapshotDatabase",
@@ -392,6 +396,18 @@
       "expires": "2026-12-19"
     },
     {
+      "key": "src/server/engine/probing-helpers.ts::isHeaderPresenceOrGatewayHypothesis",
+      "owner": "c22-w0c-prompt-budget-purge",
+      "ticket": "C22-W0C-PROMPT-VIEW-PURGE-CASCADE-ORPHANS",
+      "expires": "2026-12-19"
+    },
+    {
+      "key": "src/server/engine/probing-helpers.ts::resolveServerActionPagePath",
+      "owner": "c22-w0c-prompt-budget-purge",
+      "ticket": "C22-W0C-PROMPT-VIEW-PURGE-CASCADE-ORPHANS",
+      "expires": "2026-12-19"
+    },
+    {
       "key": "src/server/floor-candidate-planner.ts::anomalyCandidatePairs",
       "owner": "purge-2-dead-v8-verify",
       "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
@@ -606,6 +622,18 @@
       "owner": "purge-2-dead-v8-verify",
       "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
       "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/run-safety-budgets.ts::DOSSIER_HYPOTHESIS_BODY_MAX_CHARS",
+      "owner": "c22-w0c-prompt-budget-purge",
+      "ticket": "C22-W0C-PROMPT-VIEW-PURGE-CASCADE-ORPHANS",
+      "expires": "2026-12-19"
+    },
+    {
+      "key": "src/server/run-safety-budgets.ts::DOSSIER_HYPOTHESIS_INDEX_SUMMARY_MAX_CHARS",
+      "owner": "c22-w0c-prompt-budget-purge",
+      "ticket": "C22-W0C-PROMPT-VIEW-PURGE-CASCADE-ORPHANS",
+      "expires": "2026-12-19"
     },
     {
       "key": "src/server/run-safety-budgets.ts::resolveBranchEconomyBudgets",

@@ -16,6 +16,8 @@
  * through a `truncated` event (never silent). Listener failures are isolated and reported once.
  */
 import { MAX_SINK_CALL_DEPTH } from '../run-safety-budgets.ts'
+import { allocatePromptBudget, promptLineChars } from './prompt-budget.ts'
+import type { PromptBudgetAllocatedEvent, PromptLane } from './prompt-budget.ts'
 
 export interface SwarmWireRecipe {
   readonly entity: string
@@ -78,6 +80,7 @@ export type SwarmBlackboardEvent =
   | { readonly kind: 'antipattern_recorded'; readonly antipattern: SwarmAntipattern }
   | { readonly kind: 'observation_ingested'; readonly observation: SwarmObservation }
   | { readonly kind: 'truncated'; readonly collection: SwarmTruncationKind; readonly limit: number }
+  | { readonly kind: 'prompt_budget_allocated'; readonly allocation: PromptBudgetAllocatedEvent }
 
 export const DEFAULT_SWARM_BLACKBOARD_LIMITS = Object.freeze({
   maxTenants: 256,
@@ -714,28 +717,44 @@ export class SwarmBlackboard {
     }
   }
 
-  /** Compact model-visible digest (bounded; structured fields only, never raw bodies). */
+  /**
+   * Compact model-visible digest (structured fields only, never raw bodies), fitted to `maxChars` by the priority-ranked
+   * `allocatePromptBudget`: the P0 count line is never trimmed, confirmed findings outrank recipes / claims, and
+   * antipatterns go last; every trimmed or omitted lane is counted in the text and in a `prompt_budget_allocated` event.
+   */
   renderDigest(maxChars = 2_400): string {
-    const lines = [
-      `tenants attested: ${this.tenants.size}; recipes: ${this.recipes.size}; ` +
-        `confirmed: ${this.findings.size}; active claims: ${this.activeClaims().length}`,
+    const claims = this.activeClaims()
+    const op = (o: { method: string; origin: string; pathTemplate: string }): string =>
+      `${o.method} ${o.origin}${o.pathTemplate}`
+    const lanes: PromptLane[] = [
+      {
+        id: 'system',
+        items: [
+          `tenants attested: ${this.tenants.size}; recipes: ${this.recipes.size}; ` +
+            `confirmed: ${this.findings.size}; active claims: ${claims.length}`,
+        ],
+      },
+      {
+        id: 'confirmed',
+        priority: 1,
+        items: this.confirmedFindings().map(f => `confirmed ${f.oracle} ${op(f)}`),
+      },
+      {
+        id: 'recipes',
+        priority: 2,
+        items: this.recipesFor().map(r => `recipe ${r.entity}: ${op(r)}`),
+      },
+      { id: 'claims', priority: 2, items: claims.map(c => `claimed ${c.key} by ${c.workerId}`) },
+      {
+        id: 'antipatterns',
+        priority: 3,
+        items: this.antipatternList().map(a => `avoid (${a.count}x) ${a.key}: ${a.summary}`),
+      },
     ]
-    for (const f of this.findings.values()) {
-      lines.push(`confirmed ${f.oracle} ${f.method} ${f.origin}${f.pathTemplate}`)
-    }
-    for (const r of this.recipes.values()) {
-      lines.push(`recipe ${r.entity}: ${r.method} ${r.origin}${r.pathTemplate}`)
-    }
-    for (const c of this.activeClaims()) lines.push(`claimed ${c.key} by ${c.workerId}`)
-    for (const a of this.antipatternList()) {
-      lines.push(`avoid (${a.count}x) ${a.key}: ${a.summary}`)
-    }
-    let out = ''
-    for (const line of lines) {
-      if (out.length + line.length + 1 > maxChars) return `${out}…[digest truncated]`
-      out += (out ? '\n' : '') + line
-    }
-    return out
+    const onAllocated = (allocation: PromptBudgetAllocatedEvent): void =>
+      this.emit({ kind: 'prompt_budget_allocated', allocation })
+    const opts = { surface: 'blackboard_digest', cost: promptLineChars, onAllocated }
+    return allocatePromptBudget(maxChars, lanes, opts).text
   }
 
   private admit(
