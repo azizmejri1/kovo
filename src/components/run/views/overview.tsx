@@ -3,6 +3,8 @@
 // Waiting runs render the consent sheet.
 import { useEffect, useMemo, useState } from 'react'
 import type { KeyboardEvent, PointerEvent as ReactPointerEvent } from 'react'
+import { ACTIVE_TRIAGE_BUCKETS, projectTriagedFindings, runFindingsScopeContext } from '../../../findings-view.ts'
+import type { FindingTriageBucket } from '../../../findings-view.ts'
 import { runLifecycleMeta, runLifecycleOf, runModeMeta, runModeOf } from '../../run-state.ts'
 import type { LifecycleTone } from '../../run-state.ts'
 import { useRun, useRunModel, useVerdict } from '../data.tsx'
@@ -12,9 +14,9 @@ import { fmtDate, fmtN, fmtTime, host, plural } from '../format.ts'
 import { CovSwatch, LiveDot, SevGlyph, StatusGlyph } from '../glyphs.tsx'
 import { openBudgetPopover } from '../header.tsx'
 import { Icon } from '../icons.tsx'
-import { normFStatus, PHASE_LABEL, SEV, SEV_COL, SEV_LABEL, stLabel } from '../meta.ts'
+import { normFStatus, PHASE_LABEL, SEV, SEV_COL, SEV_LABEL, SEV_ORDER, stLabel } from '../meta.ts'
 import type { ViewId } from '../meta.ts'
-import { buildTrafficSparkline, bySeriousness, coverageCounts, deriveRunHero } from '../model.ts'
+import { buildTrafficSparkline, coverageCounts, deriveRunHero } from '../model.ts'
 import type { HeroActionId, RunHeroModel, TrafficSparkline } from '../model.ts'
 import { AnimatedNumber, Meter } from '../motion.tsx'
 import { useLinks, useNav, useViewState } from '../nav.tsx'
@@ -138,7 +140,8 @@ function RunOverview() {
   const n = v.n
   const rep = model.report
   const [goalOpen, setGoalOpen] = useState(false)
-  const live = r.status !== 'complete'
+  // Lifecycle-derived (same as the hero / traffic panel): stopped and failed runs are settled, never "so far".
+  const live = runLifecycleMeta[runLifecycleOf(detail.activity?.lifecycle ?? r.status)].live
   // Hydration-safe local times: UTC on SSR + the hydrating render, local afterwards (avoids React #418).
   const hydrated = useHydrated()
   const fmtWhen = (ms: number) => localTimeText(ms, fmtDate, hydrated)
@@ -152,7 +155,9 @@ function RunOverview() {
   const done = detail.assignments.filter(a => a.status === 'complete').length
   const totalWorkers = detail.assignments.length
   const runningWorkers = useMemo(() => detail.assignments.filter(a => a.status === 'running'), [detail.assignments])
-  const top = useMemo(() => model.findings.filter(f => f.status !== 'dismissed').slice().sort(bySeriousness).slice(0, 7), [model])
+  const triaged = useMemo(() => topFindingRows(model), [model])
+  const top = triaged.rows.slice(0, 7)
+  const worstRow = v.worst ? triaged.byId.get(v.worst.id) : undefined
   const cov = coverageCounts(detail.coverageEntries)
   const s = q.sections
   const needsAny = s.decide.length + s.review.length + s.follow.length > 0
@@ -214,7 +219,8 @@ function RunOverview() {
       <h1 className="m-0 max-w-[820px] text-pretty text-[18px] font-semibold leading-[26px] tracking-[-0.017em] text-fg">{v.hed}</h1>
       {worst && <p data-ov-worst="" className="m-0 mt-1.5 flex min-w-0 items-center gap-2 text-[13px] leading-5 text-fg-muted">
         <span className="flex-none text-fg-subtle">{live ? 'Most severe so far' : 'Most serious'}</span>
-        <SevGlyph sev={worst.severity} />
+        <SevGlyph sev={worstRow?.effectiveSeverity ?? worst.severity} />
+        {worstRow?.severityOverridden && <OpMarker machine={worstRow.machineSeverity} sev={worstRow.effectiveSeverity} />}
         <a
           className="min-w-[120px] flex-1 cursor-pointer truncate border-b border-line-strong text-fg no-underline hover:border-fg-muted"
           role="link"
@@ -324,19 +330,29 @@ function RunOverview() {
           <div className="pt-4">
             <h4 className="m-0 mb-1.5 flex items-center gap-2 text-[12px] font-medium text-fg-muted">
               Most serious findings
-              {model.findings.length > 0 && <span className="num font-normal text-fg-subtle">{fmtN(top.length)} of {fmtN(model.findings.length)}</span>}
+              {triaged.rows.length > 0 && <span className="num font-normal text-fg-subtle">
+                {fmtN(top.length)} of {fmtN(triaged.rows.length)}
+              </span>}
               <Go to="findings">All findings</Go>
             </h4>
             <div className="border-t border-line">
-              {top.map(f => <div
+              {top.map(({ finding: f, effectiveSeverity, machineSeverity, severityOverridden }) => <div
                 key={f.id}
+                data-ov-finding={f.id}
+                data-sev={effectiveSeverity}
                 className="flex h-[34px] cursor-pointer items-center gap-2.5 border-b border-line pl-0.5 pr-1 transition-colors duration-[var(--d1)] hover:bg-hover"
                 role="button"
                 tabIndex={0}
                 onClick={() => links.finding(f.id)}
                 onKeyDown={e => { if (e.key === 'Enter') links.finding(f.id) }}
               >
-                <span className="inline-flex size-3.5 flex-none items-center justify-center"><SevGlyph sev={f.severity} /></span>
+                <span
+                  className="inline-flex size-3.5 flex-none items-center justify-center"
+                  title={SEV_LABEL[effectiveSeverity] ?? effectiveSeverity}
+                >
+                  <SevGlyph sev={effectiveSeverity} />
+                </span>
+                {severityOverridden && <OpMarker machine={machineSeverity} sev={effectiveSeverity} />}
                 <span className="inline-flex size-3.5 flex-none items-center justify-center" title={stLabel(normFStatus(f.status))}><StatusGlyph status={normFStatus(f.status)} /></span>
                 <span className="min-w-0 flex-1 truncate text-fg" title={f.title || undefined}><FindingTitle title={f.title} /></span>
                 <span className="w-[130px] flex-none truncate text-right font-mono text-[12px] text-fg-subtle max-[1180px]:hidden">
@@ -374,10 +390,7 @@ function RunOverview() {
                 const fl = ws.filter(a => a.status === 'failed').length
                 return <div key={p} data-ov-phase={p} className={cn('grid h-6 items-center gap-2 text-[12px]', WF_SUMMARY_COLS)}>
                   <span className="min-w-0 truncate text-fg-muted">{PHASE_LABEL[p] ?? p}</span>
-                  <span className="relative h-1 overflow-hidden rounded-[2px] bg-line">
-                    <i className="absolute inset-y-0 left-0 block rounded-[2px] bg-fg-subtle" style={{ width: `${ws.length / maxP * 100}%` }} />
-                    {pz > 0 && <i className="absolute inset-y-0 left-0 block rounded-[2px] bg-warn" style={{ width: `${pz / maxP * 100}%` }} />}
-                  </span>
+                  <PhaseStackBar total={ws.length} max={maxP} done={dn} running={run} paused={pz} failed={fl} />
                   <span className="num min-w-[7ch] whitespace-nowrap text-right font-medium text-fg">{fmtN(ws.length)}</span>
                   <PhaseStatusWord total={ws.length} done={dn} paused={pz} running={run} failed={fl} />
                 </div>
@@ -552,7 +565,81 @@ export function TrafficSparklineChart({ spark }: { spark: TrafficSparkline }) {
 }
 
 /** Workflow summary row columns: label / bar (never below 36px) / count / status word. */
-const WF_SUMMARY_COLS = 'grid-cols-[minmax(64px,104px)_minmax(36px,1fr)_auto_minmax(44px,auto)]'
+const WF_SUMMARY_COLS = 'grid-cols-[minmax(56px,104px)_minmax(36px,1fr)_auto_minmax(44px,auto)]'
+
+type PhaseSeg = 'done' | 'running' | 'paused' | 'failed' | 'other'
+const PHASE_SEG: readonly [PhaseSeg, string, string][] = [
+  ['done', 'bg-fg-subtle', 'done'],
+  ['running', 'bg-accent', 'running'],
+  ['paused', 'bg-warn', 'paused'],
+  ['failed', 'bg-danger', 'failed'],
+  ['other', 'bg-fg-faint', 'queued or other'],
+]
+
+/**
+ * Stacked phase bar: overall length is the phase's share of the largest phase, split into done / running /
+ * paused / failed (and queued-or-other) segments so 10 running workers never look like 10 finished ones.
+ */
+function PhaseStackBar({ total, max, done, running, paused, failed }: {
+  total: number
+  max: number
+  done: number
+  running: number
+  paused: number
+  failed: number
+}) {
+  const other = Math.max(0, total - done - running - paused - failed)
+  const counts: Record<PhaseSeg, number> = { done, running, paused, failed, other }
+  const segs = PHASE_SEG.filter(([k]) => counts[k] > 0)
+  const label = segs.map(([k, , l]) => `${fmtN(counts[k])} ${l}`).join(' · ') || 'No workers'
+  return <span
+    data-ov-phase-bar=""
+    className="relative h-1 overflow-hidden rounded-[2px] bg-line"
+    role="img"
+    aria-label={label}
+    title={label}
+  >
+    {total > 0 && <span
+      className="absolute inset-y-0 left-0 flex gap-px overflow-hidden rounded-[2px]"
+      style={{ width: `${total / max * 100}%` }}
+    >
+      {segs.map(([k, bg]) => <i
+        key={k}
+        data-seg={k}
+        data-count={counts[k]}
+        className={cn('block h-full min-w-[2px]', bg)}
+        style={{ flex: counts[k] }}
+      />)}
+    </span>}
+  </span>
+}
+
+/** "(op)" marker beside an operator-overridden severity glyph; the machine severity stays in the tooltip. */
+function OpMarker({ sev, machine }: { sev: string; machine: string }) {
+  return <span
+    data-slot="sev-override"
+    className="-ml-1.5 flex-none text-[11px] leading-4 text-fg-subtle"
+    title={`Operator severity override: ${SEV_LABEL[sev] ?? sev}; machine severity ${SEV_LABEL[machine] ?? machine}`}
+  >(op)</span>
+}
+
+const BUCKET_RANK = Object.fromEntries(ACTIVE_TRIAGE_BUCKETS.map((b, i) => [b, i])) as Partial<Record<FindingTriageBucket, number>>
+/** Buckets that never reach "Most serious findings": operator-suppressed (FP / accepted risk), dismissed, out of scope. */
+const TOP_HIDDEN: ReadonlySet<FindingTriageBucket> = new Set<FindingTriageBucket>(['suppressed', 'dismissed', 'excluded'])
+
+/**
+ * Overview's top list from the same triage projection as the Findings tab and Report: suppressed findings drop
+ * out, rows sort by effective (operator-overridden) severity, then triage bucket, then title — the Findings order.
+ */
+function topFindingRows(model: ReturnType<typeof useRunModel>) {
+  const p = projectTriagedFindings(model.findings, runFindingsScopeContext(model.run, model.detail.facts))
+  const byId = new Map(p.rows.map(r => [r.finding.id, r]))
+  const rows = p.rows.filter(r => !TOP_HIDDEN.has(r.bucket)).sort((a, b) =>
+    ((SEV_ORDER[a.effectiveSeverity] ?? 9) - (SEV_ORDER[b.effectiveSeverity] ?? 9))
+    || ((BUCKET_RANK[a.bucket] ?? 9) - (BUCKET_RANK[b.bucket] ?? 9))
+    || a.finding.title.localeCompare(b.finding.title))
+  return { rows, byId }
+}
 
 /** Phase status word listing every live state ("5 running · 1 paused"), failures in danger. */
 function PhaseStatusWord({ total, done, paused, running, failed }: { total: number; done: number; paused: number; running: number; failed: number }) {

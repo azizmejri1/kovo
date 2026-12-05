@@ -1,9 +1,39 @@
 /**
- * Pure bounded HTML / YAML / JSON parsers shared by host synchronous callers and the untrusted-compute
- * worker isolates. Re-exported verbatim by `untrusted-compute-pool.ts`.
+ * Pure bounded HTML / YAML / JSON surface parsers shared by Phase-0 host synchronous callers and the
+ * discovery untrusted-compute worker entry (`untrusted-task-worker-entry.ts`).
  */
-const POOL_STATIC_ASSET_RE =
-  /\.(?:css|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|eot|mp4|webm|mp3|zip|tar|gz|pdf)(?:\?|$)/i
+const STATIC_ASSET_EXTENSIONS: ReadonlySet<string> = new Set([
+  'css',
+  'png',
+  'jpg',
+  'jpeg',
+  'gif',
+  'svg',
+  'webp',
+  'ico',
+  'woff',
+  'woff2',
+  'ttf',
+  'eot',
+  'mp4',
+  'webm',
+  'mp3',
+  'zip',
+  'tar',
+  'gz',
+  'pdf',
+])
+
+/** True when any `?`-delimited piece of `path` ends in a static-asset extension (`/a.css`, `/a.png?v=1`). */
+function isStaticAssetPath(path: string): boolean {
+  return path
+    .toLowerCase()
+    .split('?')
+    .some(piece => {
+      const dot = piece.lastIndexOf('.')
+      return dot >= 0 && STATIC_ASSET_EXTENSIONS.has(piece.slice(dot + 1))
+    })
+}
 
 /** Keeps SPA hash routes (`#/admin/users`, `#!/admin/users`); bare in-page anchors (`#section`) are still dropped. */
 export function sanitizeSameOriginPath(raw: string, baseOrigin: string): string | null {
@@ -52,7 +82,7 @@ export function extractHtmlLinksAndScripts(html: string, origin: string): Extrac
     /<a\b[^>]{0,1024}\bhref[ \t]{0,8}=[ \t]{0,8}["']([^"'\r\n]{1,1024})["']/gi,
   )) {
     const clean = sanitizeSameOriginPath(m[1] ?? '', origin)
-    if (clean && !POOL_STATIC_ASSET_RE.test(clean)) links.add(clean)
+    if (clean && !isStaticAssetPath(clean)) links.add(clean)
   }
   for (const m of boundedHtml.matchAll(
     /<script\b[^>]{0,1024}\bsrc[ \t]{0,8}=[ \t]{0,8}["']([^"'\r\n]{1,1024})["']/gi,

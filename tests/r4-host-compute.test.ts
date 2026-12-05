@@ -32,12 +32,12 @@ import {
   lineAtOffset,
   mapServicesToOrigins,
 } from '../src/server/discovery/graph/program-graph.ts'
+import { closeSharedUntrustedComputePool } from '../src/server/runtime/sandbox/untrusted-compute-pool.ts'
 import {
-  closeSharedUntrustedComputePool,
   extractStaticFrameworkRoutesInWorker,
   mapServicesToOriginsInWorker,
   synthesizeInvariantsInWorker,
-} from '../src/server/runtime/sandbox/untrusted-compute-pool.ts'
+} from '../src/server/discovery/providers/phase0/untrusted-tasks.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')

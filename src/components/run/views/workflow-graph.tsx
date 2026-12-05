@@ -4,6 +4,7 @@
 // re-render React; React renders only when the layout, focus or filter change.
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, PointerEvent as RPointerEvent } from 'react'
+import { isTerminalRunStatus } from '../../../shared/run-status.ts'
 import { useRun } from '../data.tsx'
 import { clamp, deriveRound0PipelineState, fmtDate, fmtN, fmtRel, firstSentence, host, isRound0ThreatModelWorker, plural } from '../format.ts'
 import { LiveDot, LiveGlyph, SevGlyph, StatusGlyph } from '../glyphs.tsx'
@@ -18,6 +19,7 @@ import { cn, runIconBtn } from '../tw.ts'
 import { fmtTurns, LocalTime } from '../turn-format.ts'
 import { allNodes, bounds, edgePath, hotEdges, isLive, nodeLineage, onCameraRequest, replaySpans, WF } from './workflow-layout.ts'
 import type { WfEdge, WfHead, WfLayout, WfNode } from './workflow-layout.ts'
+import { LastActivity, lastRequestAt } from './workflow.tsx'
 
 interface Cam { x: number; y: number; k: number }
 /** Camera per run, kept across view switches. */
@@ -148,6 +150,8 @@ interface NodeInfo {
   reqs: number
   hosts: number
   hist?: string
+  /** Running worker (live run): newest request time, or its start when it has made none yet. */
+  activity?: { at: number | null; since: number }
   round0?: {
     stageShort: string
     mappedHosts: number
@@ -161,6 +165,7 @@ const titleOf = (n: WfNode) => n.kind === 'worker' ? n.a!.title : n.kind === 'st
 
 function nodeInfo(m: RunModel, L: WfLayout, events: readonly RunEvent[]): Map<string, NodeInfo> {
   const out = new Map<string, NodeInfo>()
+  const runDone = isTerminalRunStatus(m.detail.activity?.lifecycle ?? m.detail.run.status) || m.detail.run.phase === 'complete'
   for (const n of L.nodes) {
     if (n.kind === 'worker') {
       const a = n.a!
@@ -179,6 +184,7 @@ function nodeInfo(m: RunModel, L: WfLayout, events: readonly RunEvent[]): Map<st
         reqs: round0State ? round0State.counts.requests : a.requestsUsed,
         hosts: round0State ? round0State.counts.totalHosts : 1,
         hist: L.history.get(a.id),
+        ...(a.status === 'running' && !runDone ? { activity: { at: lastRequestAt(m, a.id), since: a.createdAt } } : {}),
         ...(round0State ? {
           round0: {
             stageShort: round0State.stageShort,
@@ -397,6 +403,7 @@ const NodeCard = memo(function NodeCard({ n, info, flags, reportSub }: { n: WfNo
         <span className={cn('min-w-0 truncate', turns.over && 'font-medium text-warn')} title={turns.text} data-wf-turns="" data-over={turns.over ? '' : undefined}>{turns.text}</span>
         <span>{fmtN(a.requestsUsed)} req</span>
       </>}
+      {i.activity && <LastActivity at={i.activity.at} since={i.activity.since} />}
       <span className="flex-1" />
       {!i.round0 && i.facts > 0 && <span className={NODE_BADGE}>{plural(i.facts, 'fact')}</span>}
       {badge}

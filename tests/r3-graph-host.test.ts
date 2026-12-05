@@ -16,10 +16,8 @@ import { join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { describe, test } from 'node:test'
 import { extractProgramGraph, mapServicesToOrigins } from '../src/server/discovery/graph/program-graph.ts'
-import {
-  closeSharedUntrustedComputePool,
-  extractProgramGraphInWorker,
-} from '../src/server/runtime/sandbox/untrusted-compute-pool.ts'
+import { closeSharedUntrustedComputePool } from '../src/server/runtime/sandbox/untrusted-compute-pool.ts'
+import { extractProgramGraphInWorker } from '../src/server/discovery/providers/phase0/untrusted-tasks.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')

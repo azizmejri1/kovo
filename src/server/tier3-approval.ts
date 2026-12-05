@@ -21,7 +21,7 @@ import type {
 } from './boundary/transport/approval-judge.ts'
 import { computeApprovalHeadersDigest, normalizeOriginKey } from './approval-pattern.ts'
 import { detectMethodOverride } from './core/scope/policy.ts'
-import type { Run } from './store.ts'
+import type { BoundaryRunRow } from './core/ports/boundary-storage.ts'
 
 /** Upper bound on per-instance grants a single synchronized burst may register (broker caps bursts at 10). */
 const MAX_BURST_APPROVAL_INSTANCES = 10
@@ -168,7 +168,7 @@ export interface BatchApprovalDecisionBinding {
  * benign primary target).
  */
 export function planTier3ApprovalTargets(
-  run: Run,
+  run: Pick<BoundaryRunRow, 'id' | 'scopeRevision'>,
   requests: ReadonlyArray<Tier3ApprovalRequest>,
   options: { isRaceBurst?: boolean; assignmentId?: string } = {},
 ): Tier3ApprovalPlan {
@@ -453,7 +453,7 @@ export type StateChangeApprovalTarget = {
 export function registerStateChangeGrant(
   ledger: StateChangeApprovalLedger,
   burstInstances: BurstApprovalInstances,
-  run: Run,
+  run: Pick<BoundaryRunRow, 'id' | 'scopeRevision'>,
   input: StateChangeApprovalInput,
 ): void {
   const primaryBodyHash = input.bodyHash ?? computeStateChangeBodyHash(input.bodyPreview ?? null)
@@ -491,7 +491,7 @@ export function registerStateChangeGrant(
 export function registerBatchStateChangeGrants(
   ledger: StateChangeApprovalLedger,
   burstInstances: BurstApprovalInstances,
-  run: Run,
+  run: Pick<BoundaryRunRow, 'id' | 'scopeRevision'>,
   targets: ReadonlyArray<Tier3ApprovalPlanTarget>,
   binding: BatchApprovalDecisionBinding,
   options: {

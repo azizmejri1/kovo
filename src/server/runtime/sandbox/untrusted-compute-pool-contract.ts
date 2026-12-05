@@ -4,6 +4,7 @@
  */
 import type { ResourceLimits } from 'node:worker_threads'
 import type { ComposeParseOptions } from '../../compose-parse.ts'
+import type { UntrustedTaskOptions } from '../../core/ports/runtime-discovery.ts'
 
 export type UntrustedComputeIsolation = 'thread' | 'process'
 
@@ -21,23 +22,12 @@ export type UntrustedTaskKind =
   | 'map_services_to_origins'
   | 'extract_static_framework_routes'
 
-export interface WorkerTaskRequest {
-  id: string
-  kind: UntrustedTaskKind | string
-  payload: unknown
-}
-
-export interface WorkerTaskResponse {
-  id: string
-  ok: boolean
-  result?: unknown
-  error?: {
-    name: string
-    message: string
-    lineNumber?: number
-    code?: string
-  }
-}
+export type {
+  ComputeWorkerTaskRequest as WorkerTaskRequest,
+  ComputeWorkerTaskResponse as WorkerTaskResponse,
+  UntrustedTaskOptions,
+} from '../../core/ports/runtime-discovery.ts'
+export { UntrustedComputeAbortedError } from '../../core/ports/runtime-discovery.ts'
 
 export const DEFAULT_WORKER_RESOURCE_LIMITS: Readonly<
   Required<
@@ -92,13 +82,6 @@ export class UntrustedComputeQueueFullError extends Error {
   }
 }
 
-export class UntrustedComputeAbortedError extends Error {
-  constructor(message = 'Untrusted compute task was aborted.') {
-    super(message)
-    this.name = 'UntrustedComputeAbortedError'
-  }
-}
-
 export class UntrustedComputeWorkerError extends Error {
   constructor(message: string) {
     super(message)
@@ -129,12 +112,6 @@ export interface UntrustedComputePoolOptions {
    * - `'process'`: pooled disposable `child_process.fork` IPC worker (full crash/SIGSEGV isolation for native parsers)
    */
   isolation?: UntrustedComputeIsolation
-}
-
-export interface UntrustedTaskOptions {
-  timeoutMs?: number
-  signal?: AbortSignal
-  maxPayloadBytes?: number
 }
 
 export interface ParseComposeInWorkerOptions extends ComposeParseOptions, UntrustedTaskOptions {}

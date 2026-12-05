@@ -304,6 +304,8 @@ test('actions-triage and UI views wire triage bar, list badges, and patch propos
   assert.match(findingsSrc, /Fixed/)
 
   const reportSrc = readRepoFile('src', 'components', 'run', 'views', 'report.tsx')
-  assert.match(reportSrc, /PatchProposalReview/)
-  assert.match(reportSrc, /<PatchProposalReview/)
+  // The report renders the shared PatchProposalCard, which must keep embedding the Approve/Reject review controls.
+  assert.match(reportSrc, /PatchProposalCard,[\s\S]*?from '\.\/findings-inspector\.tsx'/)
+  assert.match(reportSrc, /<PatchProposalCard [^>]*onReviewed=/)
+  assert.match(inspectorSrc, /export function PatchProposalCard\([\s\S]*?<PatchProposalReview /)
 })

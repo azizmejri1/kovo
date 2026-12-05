@@ -907,21 +907,34 @@ if (errors.length > 0) {
   process.exit(1)
 }
 
-// Deterministically partition fast files across N shards when --shard <k>/<N> is set:
-// sort Playwright/UI suites (tests/ux-*.test.ts, tests/fix-*.test.ts) first, then alphabetical
-// for the rest, and assign round-robin (idx % N === k - 1) so heavy Playwright tests spread evenly.
+// --shard <k>/<N>: deterministic greedy longest-first packing (fast-test-batches.mjs `packShards`)
+// over the checked-in timing seed only (or KOVO_FAST_TEST_BATCH_SEED), never host history, so every
+// shard host computes the identical exact disjoint partition. Each shard holds floor/ceil(n/N) files
+// and the ux-/fix- UI-class suites form their own evenly split stratum. Partial script copies without
+// the helper fall back to the legacy alphabetical round-robin.
 const PLAYWRIGHT_UI_RE = /^tests\/(?:ux|fix)-[^/]+\.test\.ts$/
 const skippedSelectedExcluded = onlyFilesActive ? onlyFiles.filter(f => excludedMap.has(f)) : []
+const shardHelperPath = resolve(repoRoot, 'scripts/lib/fast-test-batches.mjs')
+const shardHelperMod = shardActive && !onlyFilesActive && existsSync(shardHelperPath)
+  ? await import(pathToFileURL(shardHelperPath).href)
+  : null
+function shardRunFiles() {
+  const helper = shardHelperMod
+  const stratumOf = f => (PLAYWRIGHT_UI_RE.test(f) ? 0 : 1)
+  if (helper && typeof helper.packShards === 'function') {
+    const seedPath = (process.env.FAST_TEST_BATCH_SEED || '').trim() || resolve(repoRoot, 'scripts/fast-test-timings.json')
+    const expected = helper.seedExpectedMs(readTimingsFile(resolve(seedPath)))
+    return helper.packShards({ files: runFiles, shardTotal, expectedMs: expected, stratumOf })[shardIndex - 1].files
+  }
+  console.error('WARN: scripts/lib/fast-test-batches.mjs packShards unavailable; --shard falls back to round-robin')
+  return [...runFiles]
+    .sort((a, b) => stratumOf(a) - stratumOf(b) || a.localeCompare(b))
+    .filter((_, i) => i % shardTotal === shardIndex - 1)
+}
 const selectedRunFiles = onlyFilesActive
   ? onlyFiles.filter(f => !excludedMap.has(f))
   : shardActive
-    ? [...runFiles]
-        .sort((a, b) => {
-          const pa = PLAYWRIGHT_UI_RE.test(a) ? 0 : 1
-          const pb = PLAYWRIGHT_UI_RE.test(b) ? 0 : 1
-          return pa !== pb ? pa - pb : a.localeCompare(b)
-        })
-        .filter((_, i) => i % shardTotal === shardIndex - 1)
+    ? shardRunFiles()
     : runFiles
 
 if (checkOnly) {
@@ -1251,6 +1264,18 @@ const batchSize = !batchMod || process.env.FAST_TEST_UPDATE_TIMINGS_SEED === '1'
 const batchSeedOverride = (process.env.FAST_TEST_BATCH_SEED || '').trim()
 const seedTimings = readTimingsFile(batchSeedOverride ? resolve(batchSeedOverride) : TIMINGS_SEED_PATH)
 const useSeedForBatching = isDefaultTestsDir || Boolean(batchSeedOverride)
+// Non-failing seed coverage warning: unseeded files are guessed (p90 for LPT order, median for shard
+// packing), so low coverage silently degrades scheduling. Refresh with --update-timings-seed.
+const SEED_COVERAGE_WARN_RATIO = 0.8
+if (useSeedForBatching && process.env.FAST_TEST_UPDATE_TIMINGS_SEED !== '1' && runFiles.length > 0) {
+  const seeded = runFiles.filter(f => seedTimings.has(f)).length
+  if (seeded / runFiles.length < SEED_COVERAGE_WARN_RATIO) {
+    console.error(
+      `WARN: timing seed covers ${seeded}/${runFiles.length} selected-mode files (${Math.round((100 * seeded) / runFiles.length)}% < ` +
+        `${SEED_COVERAGE_WARN_RATIO * 100}%); refresh it with --update-timings-seed (scheduling only, never pass/fail)`,
+    )
+  }
+}
 // Host-side list of files that previously failed in a shared batch but passed isolated (entries
 // expire after BATCH_ISOLATE_TTL_DAYS). Disabled with KOVO_FAST_TEST_TIMINGS=0 and for --tests-dir.
 const BATCH_ISOLATE_TTL_DAYS = 14
@@ -1942,18 +1967,21 @@ if (!timingsDisabled && timingsPath && isDefaultTestsDir && results.length > 0) 
 }
 
 // --update-timings-seed: rewrite the checked-in seed from this full run (100ms granularity keeps
-// diffs small). Only complete, unsharded, unscoped runs may replace it.
+// diffs small). Only complete, unsharded, unscoped runs may replace it. Entries for files outside
+// this run's tier (e.g. tests/ui after a backend run) are kept while the file exists, so the backend
+// and --ui-only refreshes compose; entries for deleted files are dropped.
 if (process.env.FAST_TEST_UPDATE_TIMINGS_SEED === '1') {
   if (!isDefaultTestsDir || shardActive || onlyFilesActive) {
     console.error('WARN: --update-timings-seed ignored (requires a full, unsharded, unscoped run of tests/)')
   } else {
+    const ranFiles = new Set(results.map(r => r.file))
+    const kept = [...readTimingsFile(TIMINGS_SEED_PATH)].filter(([f]) => !ranFiles.has(f) && existsSync(join(repoRoot, f)))
     const seed = Object.fromEntries(
-      results
-        .map(r => [r.file, Math.max(100, Math.round(r.ms / 100) * 100)])
+      [...kept, ...results.map(r => [r.file, Math.max(100, Math.round(r.ms / 100) * 100)])]
         .sort(([a], [b]) => a.localeCompare(b)),
     )
     writeFileSync(TIMINGS_SEED_PATH, `${JSON.stringify({ version: 1, files: seed }, null, 1)}\n`)
-    console.error(`Updated ${relative(repoRoot, TIMINGS_SEED_PATH)} (${results.length} files)`)
+    console.error(`Updated ${relative(repoRoot, TIMINGS_SEED_PATH)} (${results.length} measured, ${kept.length} kept)`)
   }
 }
 

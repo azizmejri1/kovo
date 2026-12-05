@@ -194,7 +194,7 @@ function verifyLabelFor(test: PersonaTestState | undefined): string {
 
 function verifyToneFor(test: PersonaTestState | undefined): string {
   if (test?.status === 'ok') return 'text-ok'
-  if (test?.status === 'warn') return 'text-warn'
+  if (test?.status === 'warn') return 'text-warn-text'
   if (test?.status === 'error') return 'text-danger'
   return 'text-fg-subtle hover:text-fg'
 }
@@ -670,6 +670,8 @@ export function ProjectNewRunSheet({
       <Dialog
         open={open}
         closeOnEscape={!busy && !addPersonaOpen && !quickAddModel.open}
+        // A stray backdrop click must never discard an in-progress setup.
+        disablePointerDismissal={busy || budgetTouched || rateTouched || goal !== '' || addPersonaOpen}
         onOpenChange={nextOpen => {
           if (!nextOpen && !busy && !addPersonaOpen && !quickAddModel.open) onClose()
         }}
@@ -796,7 +798,7 @@ export function ProjectNewRunSheet({
                       const tone = test.status === 'ok'
                         ? 'text-ok'
                         : test.status === 'warn'
-                          ? 'text-warn'
+                          ? 'text-warn-text'
                           : test.status === 'error'
                             ? 'text-danger'
                             : 'text-fg-subtle'
@@ -946,7 +948,11 @@ export function ProjectNewRunSheet({
                   {runAction.error}
                 </p>
               )}
-              <span className="mr-auto min-w-0 font-mono text-[12px] tabular-nums text-fg-subtle" data-slot="new-run-footer-summary">
+              <span
+                className="min-w-0 flex-1 truncate font-mono text-[12px] tabular-nums text-fg-subtle"
+                data-slot="new-run-footer-summary"
+                title={footerSummary}
+              >
                 {footerSummary}
               </span>
               <Button type="button" variant="ghost" disabled={busy} onClick={onClose}>

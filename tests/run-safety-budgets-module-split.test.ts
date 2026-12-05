@@ -9,7 +9,10 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import { RunAsyncPollBudgetLedgerBase } from '../src/server/core/budgets/run-safety-budgets-async-poll.ts'
-import { resolveBoundedBudgetCap as resolveCapPrimitive } from '../src/server/core/budgets/run-safety-budgets-bounds.ts'
+import {
+  DEFAULT_MAX_TUNNEL_LIFETIME_MS as boundsTunnelLifetimeMs,
+  resolveBoundedBudgetCap as resolveCapPrimitive,
+} from '../src/server/core/budgets/run-safety-budgets-bounds.ts'
 import { resolveBranchEconomyBudgetsWith } from '../src/server/core/budgets/run-safety-budgets-branch-economy.ts'
 import { resolveRunSafetyBudgetsWith } from '../src/server/core/budgets/run-safety-budgets-run-scale.ts'
 import { resolveWhiteBoxHypothesisCapWith } from '../src/server/core/budgets/run-safety-budgets-whitebox.ts'
@@ -29,6 +32,7 @@ const FACADE_RUNTIME_EXPORTS = [
   'DEFAULT_MAX_SEALS_PER_ENDPOINT',
   'DEFAULT_MAX_SEALS_PER_RUN',
   'DEFAULT_MAX_SEAL_ATTEMPTS',
+  'DEFAULT_MAX_TUNNEL_LIFETIME_MS',
   'DEFAULT_MAX_VAULT_ENTRIES',
   'HARD_MAX_ASYNC_POLL_ATTEMPTS_PER_RUN',
   'HARD_MAX_ASYNC_POLL_CALLS_PER_RUN',
@@ -140,6 +144,12 @@ function withLiveEnv<T>(vars: Record<string, string>, fn: () => T): T {
 
 test('facade keeps the exact pre-split runtime export surface', () => {
   assert.deepEqual(Object.keys(budgets).sort(), [...FACADE_RUNTIME_EXPORTS].sort())
+})
+
+test('facade re-exports the egress tunnel lifetime ceiling as a finite DoS bound', () => {
+  assert.equal(budgets.DEFAULT_MAX_TUNNEL_LIFETIME_MS, boundsTunnelLifetimeMs)
+  assert.ok(Number.isSafeInteger(budgets.DEFAULT_MAX_TUNNEL_LIFETIME_MS))
+  assert.ok(budgets.DEFAULT_MAX_TUNNEL_LIFETIME_MS > 0)
 })
 
 test('moved resolvers read only the tables they are handed', () => {
