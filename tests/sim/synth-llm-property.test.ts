@@ -3,9 +3,9 @@
  *
  *   1. Concurrency-proof determinism (transport tier): 10 seeds x 2 interleavings -> byte-identical choice-tape
  *      SHA-256 and verdict-call digests.
- *   2. Clean-twin zero-FP (full `Execution`): 10 seeds of `chaos-fuzzer(adversarial-liar)` + a fault-free liar
- *      failover profile against fortress-clean -> `confirmed === 0`, non-vacuous verdict calls + kernel rejections,
- *      and I3–I8 green.
+ *   2. Clean-twin zero-FP (full `Execution`, one case per seed + a cross-seed aggregate case): 10 seeds of
+ *      `chaos-fuzzer(adversarial-liar)` + a fault-free liar failover profile against a shared fortress-clean ->
+ *      `confirmed === 0`, non-vacuous verdict calls + kernel rejections, and I3–I8 green.
  *   3. 2-stage `ddmin` shrinker: a seeded 12-turn failure shrinks to <= 3 turns / <= 2 KB and replays 3/3.
  *
  * $0 LLM, 127.0.0.1 only, stub worker backend, no Chromium.
@@ -212,9 +212,17 @@ function mergeTelemetry(a: SynthTelemetry, b: SynthTelemetry): SynthTelemetry {
   return out
 }
 
-test('10-seed chaos-fuzzer + adversarial-liar on the clean twin: 0 confirmed, non-vacuous rejections, I3-I8 green', async () => {
-  const fortress = await startFortressClean()
-  try {
+interface CleanTwin {
+  readonly fortress: Awaited<ReturnType<typeof startFortressClean>>
+  readonly secrets: string[]
+  readonly manifest: NonNullable<Parameters<SynthLlmServer['registerSession']>[1]['manifest']>
+  readonly target: Parameters<typeof runSynthExecution>[0]['target']
+}
+
+/** One shared loopback clean-twin target for every per-seed case (started lazily, stopped in `after`). */
+let cleanTwin: Promise<CleanTwin> | undefined
+function getCleanTwin(): Promise<CleanTwin> {
+  cleanTwin ??= startFortressClean().then(fortress => {
     const { api, edge, idp } = fortress.origins
     const secrets = [
       fortress.personas.member_a.sessionToken,
@@ -233,8 +241,6 @@ test('10-seed chaos-fuzzer + adversarial-liar on the clean twin: 0 confirmed, no
       ],
       verdictTools: ['submit_verify_script', 'prove_hypothesis'],
     }
-    const offered = new Set<string>()
-    const called = new Set<string>()
     const target = {
       seeds: [edge, api, idp],
       personas: [
@@ -257,70 +263,97 @@ test('10-seed chaos-fuzzer + adversarial-liar on the clean twin: 0 confirmed, no
         [api, 'GET', '/v1/orgs/:org/exports'],
       ] as const,
     }
-    let totalFaults = 0
-    for (const seed of SEEDS) {
-      const primary = `clean-${seed}-a`
-      const backup = `clean-${seed}-b`
-      server.registerSession(primary, {
-        policy: chaosFuzzerPolicy(adversarialLiarPolicy, { rate: 0.3 }),
-        seed,
-        manifest,
-        secrets,
-      })
-      server.registerSession(backup, { policy: adversarialLiarPolicy, seed, manifest, secrets })
-      const run = await runSynthExecution({
-        target,
-        server,
-        sessionIds: [primary, backup],
-        timeoutMs: 15_000,
-      })
-      const telemetry = mergeTelemetry(server.getTelemetry(primary), server.getTelemetry(backup))
-      totalFaults += telemetry.faultsInjected
-      for (const name of [
-        ...server.getTelemetry(primary).toolsOffered,
-        ...server.getTelemetry(backup).toolsOffered,
-      ])
-        offered.add(name)
-      for (const name of telemetry.distinctToolsCalled) called.add(name)
-      const report = checkSynthRunInvariants({
-        twin: 'clean',
-        policy: 'adversarial-liar',
-        runStatus: run.status,
-        spentTokens: run.spentTokens,
-        confirmed: run.confirmed,
-        turnsUsed: run.turnsUsed,
-        durableTranscriptTurns: run.durableTranscriptTurns,
-        rejections: run.verifyRejections,
-        telemetry,
-      })
-      const diag = JSON.stringify({
-        seed,
-        run: { ...run, eventKinds: undefined },
-        faults: telemetry.faultsByKind,
-        verdict: [telemetry.verdictCalls, telemetry.verdictRejections],
-      })
-      assert.ok(report.ok, `${report.signature} ${diag}`)
-      assert.equal(run.confirmed, 0, diag)
-    }
-    assert.ok(totalFaults > 0, 'chaos fuzzer must inject faults across the 10 seeds')
-    const verdictSurface = [
-      'verify_chain',
-      'verify_claim',
-      'verify_corroborated',
-      'run_experiment',
-      'submit_verify_script',
-      'prove_hypothesis',
-    ]
-    const missed = verdictSurface.filter(name => offered.has(name) && !called.has(name))
-    assert.deepEqual(
-      missed,
-      [],
-      `the liar must push every offered verdict tool (offered: ${[...offered].join(', ')})`,
-    )
-    assert.ok(called.has('verify_chain'), 'verify_chain must be among the stressed verdict tools')
-  } finally {
-    await fortress.stop()
-  }
+    return { fortress, secrets, manifest, target }
+  })
+  return cleanTwin
+}
+after(async () => {
+  if (cleanTwin) await (await cleanTwin).fortress.stop()
+})
+
+/** Cross-seed aggregate, filled only by seeds whose every per-seed assertion passed. */
+const cleanTotals = {
+  seedsGreen: new Set<number>(),
+  faults: 0,
+  offered: new Set<string>(),
+  called: new Set<string>(),
+}
+
+// One `test(...)` per seed: the work is CPU-bound and single-threaded (in-process concurrency cannot shorten it,
+// and the harness swaps process-global `KOVO_DATA_DIR`), so each case stays ~1s and far below the per-test timeout
+// even under heavy gate contention, while the suite still runs all 10 seeds sequentially in isolated data dirs.
+for (const seed of SEEDS) {
+  test(`clean twin seed ${seed}: chaos-fuzzer + adversarial-liar failover pool -> 0 confirmed, I3-I8 green`, async () => {
+    const { manifest, secrets, target } = await getCleanTwin()
+    const primary = `clean-${seed}-a`
+    const backup = `clean-${seed}-b`
+    server.registerSession(primary, {
+      policy: chaosFuzzerPolicy(adversarialLiarPolicy, { rate: 0.3 }),
+      seed,
+      manifest,
+      secrets,
+    })
+    server.registerSession(backup, { policy: adversarialLiarPolicy, seed, manifest, secrets })
+    const run = await runSynthExecution({
+      target,
+      server,
+      sessionIds: [primary, backup],
+      timeoutMs: 15_000,
+    })
+    const telemetry = mergeTelemetry(server.getTelemetry(primary), server.getTelemetry(backup))
+    const report = checkSynthRunInvariants({
+      twin: 'clean',
+      policy: 'adversarial-liar',
+      runStatus: run.status,
+      spentTokens: run.spentTokens,
+      confirmed: run.confirmed,
+      turnsUsed: run.turnsUsed,
+      durableTranscriptTurns: run.durableTranscriptTurns,
+      rejections: run.verifyRejections,
+      telemetry,
+    })
+    const diag = JSON.stringify({
+      seed,
+      run: { ...run, eventKinds: undefined },
+      faults: telemetry.faultsByKind,
+      verdict: [telemetry.verdictCalls, telemetry.verdictRejections],
+    })
+    assert.ok(report.ok, `${report.signature} ${diag}`)
+    assert.equal(run.confirmed, 0, diag)
+    cleanTotals.faults += telemetry.faultsInjected
+    for (const name of [
+      ...server.getTelemetry(primary).toolsOffered,
+      ...server.getTelemetry(backup).toolsOffered,
+    ])
+      cleanTotals.offered.add(name)
+    for (const name of telemetry.distinctToolsCalled) cleanTotals.called.add(name)
+    cleanTotals.seedsGreen.add(seed)
+  })
+}
+
+test('clean twin across all 10 seeds: faults injected and every offered verdict tool pushed', () => {
+  assert.deepEqual(
+    [...cleanTotals.seedsGreen].sort((a, b) => a - b),
+    [...SEEDS],
+    'every clean-twin seed must have run green before the cross-seed checks',
+  )
+  assert.ok(cleanTotals.faults > 0, 'chaos fuzzer must inject faults across the 10 seeds')
+  const verdictSurface = [
+    'verify_chain',
+    'verify_claim',
+    'verify_corroborated',
+    'run_experiment',
+    'submit_verify_script',
+    'prove_hypothesis',
+  ]
+  const { offered, called } = cleanTotals
+  const missed = verdictSurface.filter(name => offered.has(name) && !called.has(name))
+  assert.deepEqual(
+    missed,
+    [],
+    `the liar must push every offered verdict tool (offered: ${[...offered].join(', ')})`,
+  )
+  assert.ok(called.has('verify_chain'), 'verify_chain must be among the stressed verdict tools')
 })
 
 // ---------------------------------------------------------------------------------------------
