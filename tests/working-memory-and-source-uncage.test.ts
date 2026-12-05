@@ -252,6 +252,13 @@ describe('whole-file source reads + linear-time regex grep', () => {
       JSON.parse(executeGrepSource(repo, { query: '(a)\\1', regex: true })).errorCode,
       'INVALID_REGEX',
     )
+    const t1 = Date.now()
+    assert.equal(
+      JSON.parse(executeGrepSource(repo, { query: '(){9007199254740991}', regex: true })).errorCode,
+      'INVALID_REGEX',
+      'a huge repetition bound on a zero-width group is refused at parse time',
+    )
+    assert.ok(Date.now() - t1 < 500)
     assert.equal(
       JSON.parse(executeGrepSource(repo, { query: '(get|post)', pathPrefix: 'routes.ts' }))
         .totalMatches,

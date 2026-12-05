@@ -325,6 +325,7 @@ class FlashSeederSession {
             if (!this.claims) this.diag('persona', 'flash_world_seeder:complete', 'seeder_claims_unparseable')
             messages.push({ role: 'tool', name: id, content: JSON.stringify({ ok: true }) })
             done = true // `complete` is always the turn's last call (assistantTurnOf)
+            continue // answered above; never re-dispatched (one tool result per call id)
           }
           messages.push({ role: 'tool', name: id, content: await this.execute(tool, args, signal) })
         }

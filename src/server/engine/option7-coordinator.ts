@@ -18,7 +18,7 @@ import { isAuthInfraRoute, type BrokerSendFn, type CapabilityUnlockEvent } from 
 import { CausalChainAutoCompiler, type BrokerExchangeRecord, type CapabilityNodeRecord, type CausalAutoCompilerOptions, type CausalChainCompileInput, type CompiledReplayDraft, type DerivedCryptoBindingRecord } from './causal-autocompiler.ts'
 import type { NamedSecret } from '../redact.ts'
 import { ContextForkManager, type ContextMessage } from './context-fork.ts'
-import { foldBranchDelta } from './branch-compaction.ts'
+import { assistantTurnOf, encodeAssistantTurn, foldBranchDelta } from './branch-compaction.ts'
 import { assistantOutputOf, createTurnEmitter, deferTurnResults, failedTurnEntry, notOfferedResult, toTurnEntry, type HostTurnOwner, type Option7TurnEntry, type Option7TurnRecord } from './live-transcript-writer.ts'
 import { EvidenceBus, type EvidenceBusStats } from './evidence-bus.ts'
 import { NegativeKnowledgeCache, normalizePathTemplate } from './negative-knowledge.ts'
@@ -472,8 +472,10 @@ class Option7Engine implements Option7ToolContext {
       const assistant = assistantOutputOf(actions), entries: Option7TurnEntry[] = [], base = { assetId: asset.assetId, branchId, turn, turnsExecuted: this.counts.turnsExecuted + this.failedTurns, entries }
       if (actions.length === 0) { this.emitTurn(base, assistant ?? EMPTY_TURN_NOTE); break }
       let progress = false
-      for (const action of actions) {
-        const callId = action.callId ?? `call_${++this.callSeq}`
+      // C17-E2: ONE grouped assistant turn (prose + every call up to a settling `complete`), appended after its results exist
+      const turnOf = assistantTurnOf(actions, () => `call_${++this.callSeq}`), results: ContextMessage[] = []
+      for (const [i, action] of actions.slice(0, turnOf.calls.length).entries()) {
+        const callId = turnOf.calls[i]!.id
         bumpToolCount(this.toolCounts, action.tool)
         if ((action.tool === 'http_send' && MUTATION_VERBS.has(String(action.method ?? '').trim().toUpperCase())) || (action.tool === 'race_burst' && MUTATION_VERBS.has(String(action.method ?? 'POST').trim().toUpperCase()))) act.mutations += 1
         if (VERDICT_TOOLS.has(action.tool)) act.verifyCalls += 1
@@ -490,11 +492,11 @@ class Option7Engine implements Option7ToolContext {
         this.recordSignal(act, action, summary); secondPersonaNudge.observe(action, summary, turn)
         // verdicts and live evidence are progress even when repeated (a cooled verdict carries a pivot hint, never a halt)
         if (!progress && (VERDICT_TOOLS.has(action.tool) || parseToolSummary(summary)?.wireSent === true)) progress = true
-        this.forks.appendDelta(branchId, { role: 'assistant', name: callId, content: JSON.stringify({ tool: action.tool, arguments: cleanArgs }) })
-        this.forks.appendDelta(branchId, { role: 'tool', name: callId, content: summary })
+        results.push({ role: 'tool', name: callId, content: summary })
         entries.push(toTurnEntry(callId, action.tool, cleanArgs, summary))
         if (action.tool === 'complete') settled = true
       }
+      for (const msg of [encodeAssistantTurn(turnOf), ...results]) this.forks.appendDelta(branchId, msg)
       if (entries.every(e => isPolicyOnlySummary(e.result)) && this.policyOnlyTurns < V9_MAX_POLICY_ONLY_TURN_CREDIT) this.policyOnlyTurns += 1
       this.emitTurn(base, assistant)
       const queuedHints = this.pendingBranchHints.get(branchId)

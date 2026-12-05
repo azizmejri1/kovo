@@ -87,6 +87,7 @@ import { evaluateV8OracleFamily } from '../src/server/v8-oracle-families.ts'
 import type { HostSignedRecord } from '../src/server/v8-oracle-families.ts'
 import { hydrateV8OracleInput } from '../src/server/v8-oracle-hydrate.ts'
 import type { HydratableTranscriptIndex } from '../src/server/v8-oracle-hydrate.ts'
+import { decodeAssistantTurn } from '../src/server/engine/branch-compaction.ts'
 import { compileCausalReplayDraft } from '../src/server/engine/causal-autocompiler.ts'
 import type { CausalChainCompileInput, CompiledReplayDraft } from '../src/server/engine/causal-autocompiler.ts'
 import { buildV9LiveSeam, runOption7V9Engine } from '../src/server/engine/index.ts'
@@ -2143,11 +2144,11 @@ describe('Bughunt batch-01: v9 engine guards', () => {
     const toolByCall = new Map<string, string>()
     const out: ToolResult[] = []
     for (const m of messages) {
-      if (m.name === undefined) continue
+      // C17-E2: one grouped assistant turn carries every call id (legacy one-call messages still decode)
+      for (const call of decodeAssistantTurn(m)?.calls ?? []) toolByCall.set(call.id, call.tool)
+      if (m.role !== 'tool' || m.name === undefined) continue
       try {
-        const parsed = JSON.parse(m.content) as Record<string, unknown>
-        if (m.role === 'assistant') toolByCall.set(m.name, String(parsed.tool))
-        else if (m.role === 'tool') out.push({ tool: toolByCall.get(m.name) ?? 'unknown', out: parsed })
+        out.push({ tool: toolByCall.get(m.name) ?? 'unknown', out: JSON.parse(m.content) as Record<string, unknown> })
       } catch { /* non-JSON content is not a tool result */ }
     }
     return out

@@ -1690,7 +1690,9 @@ test('19: V9-B10 asyncNextStepHint suppresses 202/signedUrl verifyHint, query st
 
   // 1) Internal tool/callId metadata stripped from outgoing wire query AND top-level assistant delta arguments
   assert.deepEqual(seenQueries[0], { format: 'csv' }, `expected tool/callId stripped from query, got: ${JSON.stringify(seenQueries[0])}`)
-  const parsedDeltas = seenAssistantDeltas.map(d => JSON.parse(d) as { tool: string; arguments: Record<string, unknown> })
+  // C17-E2 grouped turns: every tool call of a model turn rides in ONE assistant delta's `toolCalls`
+  type GroupedTurn = { toolCalls?: Array<{ tool: string; arguments: Record<string, unknown> }> }
+  const parsedDeltas = seenAssistantDeltas.flatMap(d => (JSON.parse(d) as GroupedTurn).toolCalls ?? [])
   assert.ok(parsedDeltas.length >= 2 && parsedDeltas.every(d => !('callId' in d.arguments) && !('tool' in d.arguments)),
     `assistant delta arguments must not contain top-level callId/tool: ${JSON.stringify(parsedDeltas)}`)
 

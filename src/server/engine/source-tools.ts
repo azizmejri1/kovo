@@ -412,6 +412,9 @@ class RxParser {
     this.i = close + 1
     const min = Number(a), max = b === undefined ? min : b === '' ? Infinity : Number(b)
     if (!Number.isInteger(min) || !(Number.isInteger(max) || max === Infinity)) this.fail('invalid {m,n}')
+    // A zero-width group repeated {m} emits nothing, so the instruction cap alone cannot bound the compile-time loop.
+    const bound = Math.max(min, max === Infinity ? 0 : max)
+    if (bound > MAX_REGEX_PROGRAM_INSTRUCTIONS) this.fail(`{m,n} bound above ${MAX_REGEX_PROGRAM_INSTRUCTIONS}`)
     return [min, max]
   }
   atom(): RxNode {
