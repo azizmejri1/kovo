@@ -52,6 +52,8 @@ export interface UpperBoundPersona {
   readonly secret: string
   readonly tenantRef: string
   readonly privilege: string
+  /** Persona extra headers from `personas.json` (`headers`): credential material, in-process only. */
+  readonly extraHeaders?: Readonly<Record<string, string>>
 }
 
 export interface ResolvedUpperBoundTarget {
@@ -244,7 +246,15 @@ function scrubSeed(value: unknown): unknown {
 
 const AUTH_KINDS: ReadonlySet<string> = new Set(['bearer', 'header', 'cookie'])
 
-/** Parse a warm-farm `personas.json` (`{ personas: { <handle>: { secret, authKind, ... } } }`). */
+function stringHeaders(raw: unknown): Record<string, string> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>))
+    if (k && typeof v === 'string' && v) out[k] = v
+  return Object.keys(out).length ? out : null
+}
+
+/** Parse a warm-farm `personas.json` (`{ personas: { <handle>: { secret, authKind, headers?, ... } } }`). */
 export function parseFarmPersonas(raw: unknown): UpperBoundPersona[] {
   const map = (raw as { personas?: unknown } | null)?.personas
   if (!map || typeof map !== 'object') throw new Error('personas file has no `personas` object')
@@ -252,6 +262,7 @@ export function parseFarmPersonas(raw: unknown): UpperBoundPersona[] {
     const authKind = String(p.authKind ?? 'bearer')
     if (!AUTH_KINDS.has(authKind) || typeof p.secret !== 'string' || !p.secret)
       throw new Error(`persona ${handle}: unsupported authKind or missing secret`)
+    const extraHeaders = stringHeaders(p.headers)
     return {
       handle,
       roleLabel: String(p.roleLabel ?? handle),
@@ -260,9 +271,32 @@ export function parseFarmPersonas(raw: unknown): UpperBoundPersona[] {
       secret: p.secret,
       tenantRef: String(p.tenantRef ?? ''),
       privilege: String(p.privilege ?? ''),
+      ...(extraHeaders ? { extraHeaders } : {}),
     }
   })
 }
+
+/**
+ * Seed the persona's extra header `headerName` (case-insensitive) as its run credential when the case's surface
+ * authenticates only that way (Formbricks management `x-api-key`, XWiki REST Basic); otherwise the persona as-is.
+ */
+export function projectPersonaCredential(
+  persona: UpperBoundPersona,
+  headerName: string | undefined,
+): UpperBoundPersona {
+  if (!headerName) return persona
+  const want = headerName.toLowerCase()
+  const hit = Object.entries(persona.extraHeaders ?? {}).find(([k]) => k.toLowerCase() === want)
+  if (!hit) return persona
+  const { extraHeaders: _h, ...rest } = persona
+  return { ...rest, authKind: 'header', headerName: hit[0], secret: hit[1] }
+}
+
+/** Every credential string a persona carries (redacted from Synth-LLM transcripts). */
+const personaSecrets = (p: UpperBoundPersona): string[] => [
+  p.secret,
+  ...Object.values(p.extraHeaders ?? {}),
+]
 
 const PRIVILEGED = new Set(['owner', 'admin', 'administrator', 'superuser'])
 
@@ -409,12 +443,18 @@ export async function runUpperBoundCase(
     policy: idealOraclePolicy,
     seed: spec.id,
     manifest: { origins: [origin], chain: [...spec.turns(rt)], verdictTools: ['verify_finding'] },
-    secrets: target.personas.map(p => p.secret),
+    secrets: target.personas.flatMap(personaSecrets),
   })
   // `setupApprovedRun` accepts bearer / header / cookie personas (+ `headerName`); the harness spreads each persona.
-  const personas = target.personas.map(
-    ({ tenantRef: _t, privilege: _p, ...p }) => p as unknown as SynthTargetPersona,
-  )
+  const personas = target.personas.map(persona => {
+    const {
+      tenantRef: _t,
+      privilege: _p,
+      extraHeaders: _h,
+      ...p
+    } = projectPersonaCredential(persona, spec.credentialHeader)
+    return p as unknown as SynthTargetPersona
+  })
   const started = Date.now()
   const run = await runSynthExecution({
     target: {
