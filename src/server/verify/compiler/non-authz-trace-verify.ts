@@ -604,7 +604,9 @@ export async function verifyNonAuthzFinding(
       round: null,
     }
   }
-  let facts: readonly Readonly<HostExchangeFact>[] = input.factLog.orderedExchanges(input.exchangeIds)
+  let facts: readonly Readonly<HostExchangeFact>[] = input.factLog.orderedExchanges(
+    input.exchangeIds,
+  )
   let req: NonAuthzCustodyRequest
   try {
     if (input.custodyRequest) {

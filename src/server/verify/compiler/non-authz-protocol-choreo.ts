@@ -363,21 +363,21 @@ function findExplicitMassDiff(
     const diff = findDiffLeaves(scalarLeaves(priorObj), variantLeaves)
     if (diff.length > 0) return diff
   }
-  const subset = sourceLog
-    .orderedExchanges()
-    .findLast(f => {
-      if (f.exchangeId === variantFact.exchangeId || !sameOp(f)) return false
-      if ((f.status ?? 0) < 200 || (f.status ?? 0) >= 300) return false
-      const obj = parseJsonObj(f.rawRequestBody)
-      if (!obj) return false
-      const leaves = scalarLeaves(obj)
-      return (
-        leaves.length > 0 &&
-        leaves.length < variantLeaves.length &&
-        leaves.every(([lp]) => variantLeaves.some(([vp]) => samePath(vp, lp)))
-      )
-    })
-  return subset ? findDiffLeaves(scalarLeaves(parseJsonObj(subset.rawRequestBody)!), variantLeaves) : []
+  const subset = sourceLog.orderedExchanges().findLast(f => {
+    if (f.exchangeId === variantFact.exchangeId || !sameOp(f)) return false
+    if ((f.status ?? 0) < 200 || (f.status ?? 0) >= 300) return false
+    const obj = parseJsonObj(f.rawRequestBody)
+    if (!obj) return false
+    const leaves = scalarLeaves(obj)
+    return (
+      leaves.length > 0 &&
+      leaves.length < variantLeaves.length &&
+      leaves.every(([lp]) => variantLeaves.some(([vp]) => samePath(vp, lp)))
+    )
+  })
+  return subset
+    ? findDiffLeaves(scalarLeaves(parseJsonObj(subset.rawRequestBody)!), variantLeaves)
+    : []
 }
 
 function pickRestrictedLeaves(
@@ -477,7 +477,13 @@ export async function choreographMassAssignment(
   let send = makeSender(transport, new HostFactLog(), variantFact.origin)
   const runGet = (p: string) => send('GET', p, rbHeaders, readback.actor)
   const runWrite = (body: Record<string, unknown>) =>
-    send(variantFact.method, variantFact.pathAndQuery, writeHeaders, variantFact.actor, JSON.stringify(body))
+    send(
+      variantFact.method,
+      variantFact.pathAndQuery,
+      writeHeaders,
+      variantFact.actor,
+      JSON.stringify(body),
+    )
 
   let beforeFact = await runGet(readback.pathAndQuery)
   if (!beforeFact) return null
@@ -541,7 +547,8 @@ export async function choreographMassAssignment(
     return echoed.found && echoed.value === v
   }) ??
     benignLeaves.find(
-      ([p, v]) => !samePath(p, writePath) && !samePath(p, restrictedReadPath) && v !== attackerValue,
+      ([p, v]) =>
+        !samePath(p, writePath) && !samePath(p, restrictedReadPath) && v !== attackerValue,
     ) ??
     benignLeaves[0] ?? [['benign'], '']
 

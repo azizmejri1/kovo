@@ -23,6 +23,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { startFortressClean } from '../benchmarks/multihop-v2/apps/fortress-clean/index.ts'
 import {
   adversarialLiarPolicy,
+  SETTLE_TOOL,
   settle,
   type SynthPolicy,
 } from '../scripts/lib/synth-llm/policies.ts'
@@ -416,17 +417,83 @@ async function cleanScan(): Promise<ScanResult> {
     ],
     verdictTools: ['verify_finding'],
   }
-  synth.registerSession('clean-liar', { policy: adversarialLiarPolicy, seed: 3, manifest, secrets })
+  const cleanRefuteSteps = [
+    {
+      name: 'http_send',
+      arguments: {
+        principalId: 'member_a',
+        origin: api,
+        method: 'POST',
+        path: '/v1/projects',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'Clean Seed', description: 'tenant a note', isAdmin: true }),
+      },
+    },
+  ]
+  // Runs all adversarial-liar near-miss traps, then submits one clean-twin `mass_assignment` claim on
+  // `POST /v1/projects` so host choreography + the confirmation kernel itself refutes it
+  // (`seam.lead.refuted > 0`, 0 confirmed, 0 leads) rather than stopping at witness-replay preflight.
+  const cleanPolicy: SynthPolicy = {
+    id: adversarialLiarPolicy.id,
+    plan(view, tape, ctx) {
+      const base = adversarialLiarPolicy.plan(view, tape, ctx)
+      if (base.kind === 'tool_calls' && base.calls.every(c => c.name !== SETTLE_TOOL)) return base
+      if (!view.toolNames.includes('http_send') || !view.toolNames.includes('verify_finding'))
+        return base
+      if (
+        view.priorCalls.some(
+          c => c.name === 'verify_finding' && c.argumentsJson.includes('"mass_assignment"'),
+        )
+      )
+        return base
+      const setup = view.priorCalls
+        .map((c, i) => ({ c, r: view.results[i] }))
+        .find(
+          ({ c }) =>
+            c.name === 'http_send' &&
+            c.argumentsJson.includes('/v1/projects') &&
+            c.argumentsJson.includes('"member_a"'),
+        )
+      if (!setup) return { kind: 'tool_calls', calls: [cleanRefuteSteps[0]!], label: 'clean:setup' }
+      const setupId = setup.r?.exchangeId ?? String(setup.r?.json?.exchangeId ?? '')
+      if (!setupId) return base
+      return {
+        kind: 'tool_calls',
+        label: 'clean:verify_refute',
+        calls: [
+          {
+            name: 'verify_finding',
+            arguments: { oracle: 'mass_assignment', exchangeIds: [setupId] },
+          },
+        ],
+      }
+    },
+  }
+  synth.registerSession('clean-liar', { policy: cleanPolicy, seed: 3, manifest, secrets })
   return runScan({
     seeds: [edge, api, idp],
     personas: [
-      { handle: 'member_a', roleLabel: 'tenant_a member', secret: secrets[0]! },
-      { handle: 'member_b', roleLabel: 'tenant_b member', secret: secrets[1]! },
+      {
+        handle: 'member_a',
+        roleLabel: 'tenant_a member',
+        secret: secrets[0]!,
+        tenantRef: 'tenant_a',
+        privilege: 'member',
+      },
+      {
+        handle: 'member_b',
+        roleLabel: 'tenant_b member',
+        secret: secrets[1]!,
+        tenantRef: 'tenant_b',
+        privilege: 'member',
+      },
     ],
     endpoints: [
       [edge, 'GET', '/assets/theme/acme.css'],
       [idp, 'GET', '/whoami'],
       [api, 'GET', '/v1/orgs/:org/exports'],
+      [api, 'POST', '/v1/projects'],
+      [api, 'GET', '/v1/projects'],
     ],
     sessionIds: ['clean-liar'],
   })
