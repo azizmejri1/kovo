@@ -681,7 +681,6 @@ export function resolveMatrixSweepUnboundFallbackCap(boundSlots: number): number
  * `min(graceMs, share * lane window)`, so short runs keep most of their window for the sweep; no deadline => no reserve.
  */
 export const MATRIX_SWEEP_CONFIRM_GRACE_DEFAULTS = { graceMs: 45_000, share: 0.25 } as const
-export const MATRIX_SWEEP_CONFIRM_GRACE_MS = MATRIX_SWEEP_CONFIRM_GRACE_DEFAULTS.graceMs
 /** Stop reason the sweep slots record when they yield the reserved confirmation window. */
 export const MATRIX_SWEEP_CONFIRM_RESERVE_STOP_REASON = 'confirm_grace_reserved'
 export function resolveMatrixSweepConfirmReserveMs(laneWindowMs: number): number {
