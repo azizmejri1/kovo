@@ -1,7 +1,8 @@
 // Findings view (A's list inside F's frame), owned by Agent Q.
 //
 // The collapsible verdict strip (B's headline) sits above a toolbar with
-// status tabs, a quiet low-priority fold (Out of scope · Suppressed), a `/` filter and a
+// status tabs (default Confirmed; unverified leads live only in their own Leads tab, never
+// interleaved under confirmed severity headers), a quiet low-priority fold (Out of scope · Suppressed), a `/` filter and a
 // display menu (group by severity / fix status / category / origin / status / none,
 // ordering, Comfortable / Compact density). Tabs, group tallies and rows all come from the
 // single triage-aware projection (`projectTriagedFindings`), so tab totals equal the headline's
@@ -30,17 +31,26 @@ import { usePaletteCommands } from '../palette.tsx'
 import { useToast } from '../toast.tsx'
 import { cn, runBtn, runDdItem, RW } from '../tw.ts'
 import { FindingInspector } from './findings-inspector.tsx'
+import { LeadsView } from './leads.tsx'
 
 type Group = 'severity' | 'fix' | 'category' | 'origin' | 'status' | 'none'
 type Sort = 'severity' | 'status' | 'title'
-type Tab = 'all' | FindingTriageBucket
+/** Lead buckets (needs review / awaiting / inconclusive) render only in the dedicated Leads tab. */
+type LeadBucket = 'needs_review' | 'pending' | 'inconclusive'
+type ListBucket = Exclude<FindingTriageBucket, LeadBucket>
+type Tab = 'leads' | ListBucket
 type Density = 'comfortable' | 'compact'
 const GROUPS: [Group, string][] = [['severity', 'Severity'], ['fix', 'Fix status'], ['category', 'Category'], ['origin', 'Origin'], ['status', 'Status'], ['none', 'None']]
 const SORTS: [Sort, string][] = [['severity', 'Severity'], ['status', 'Status'], ['title', 'Title']]
-const TABS: [Tab, string][] = [['all', 'All'], ['confirmed', 'Confirmed'], ['static_verified', 'Static advisory'], ['needs_review', 'Needs review'], ['pending', 'Awaiting'], ['inconclusive', 'Inconclusive'], ['dismissed', 'Dismissed'], ['excluded', 'Out of scope'], ['suppressed', 'Suppressed']]
+const TABS: [Tab, string][] = [['confirmed', 'Confirmed'], ['static_verified', 'Static advisory'], ['leads', 'Unverified leads'], ['dismissed', 'Dismissed'], ['excluded', 'Out of scope'], ['suppressed', 'Suppressed']]
+const LEAD_BUCKETS: ReadonlySet<FindingTriageBucket> = new Set<FindingTriageBucket>(['needs_review', 'pending', 'inconclusive'])
+const isTab = (t: unknown): t is Tab => TABS.some(x => x[0] === t)
 /** Tabs that live in the quiet low-priority fold unless they are the current tab. */
 const LOW_PRIORITY: ReadonlySet<Tab> = new Set<Tab>(['excluded', 'suppressed'])
-const TAB_LABEL = Object.fromEntries(TABS) as Record<Tab, string>
+const BUCKET_LABEL: Record<FindingTriageBucket, string> = {
+  confirmed: 'Confirmed', static_verified: 'Static advisory', needs_review: 'Needs review', pending: 'Awaiting',
+  inconclusive: 'Inconclusive', dismissed: 'Dismissed', excluded: 'Out of scope', suppressed: 'Suppressed',
+}
 const BUCKET_ORDER = Object.fromEntries([...ACTIVE_TRIAGE_BUCKETS, 'suppressed'].map((b, i) => [b, i])) as Record<FindingTriageBucket, number>
 const FIX_ORDER: Record<FindingFixState, number> = { still_reproducible: 0, verifying: 1, verified_fixed: 2, none: 3 }
 const BUCKET_GLYPH: Partial<Record<FindingTriageBucket, string>> = { excluded: 'not_applicable', suppressed: 'stopped' }
@@ -100,7 +110,7 @@ function groupKey(r: Row, g: Group, suppressedTab: boolean): [string, string, Re
     case 'severity': return [r.effectiveSeverity, SEV_LABEL[r.effectiveSeverity] ?? r.effectiveSeverity, <SevGlyph sev={r.effectiveSeverity} />, SEV_ORDER[r.effectiveSeverity] ?? 9]
     case 'fix': return [r.fix, FIX_STATE_LABEL[r.fix], <StatusGlyph status={r.fix === 'verified_fixed' ? 'fixed' : r.fix === 'still_reproducible' ? 'failed' : r.fix === 'verifying' ? 'running' : 'pending'} />, FIX_ORDER[r.fix]]
     case 'category': { const c = humanizeCategory(r.finding.category); return [c, c, <span className="inline-flex text-fg-subtle"><Icon name="grid" /></span>, c] }
-    case 'status': return [r.bucket, TAB_LABEL[r.bucket], bucketGlyph(r.bucket), BUCKET_ORDER[r.bucket]]
+    case 'status': return [r.bucket, BUCKET_LABEL[r.bucket], bucketGlyph(r.bucket), BUCKET_ORDER[r.bucket]]
     default: { const h = host(r.finding.origin) || '—'; return [h, h, <span className="inline-flex text-fg-subtle"><Icon name="globe" /></span>, h] }
   }
 }
@@ -249,11 +259,10 @@ function FindingRowView({ r, group, showFix, density, cur, onClick, style }: {
     aria-selected={cur}
   >
     <SevCell sev={r.effectiveSeverity} machine={r.severityOverridden ? r.machineSeverity : null} />
-    <span className="inline-flex size-3.5 flex-none items-center justify-center" title={TAB_LABEL[r.bucket]}>{bucketGlyph(r.bucket)}</span>
+    <span className="inline-flex size-3.5 flex-none items-center justify-center" title={BUCKET_LABEL[r.bucket]}>{bucketGlyph(r.bucket)}</span>
     <span data-slot="finding-title" className="min-w-[38%] flex-1 truncate text-fg" title={displayTitle(f.title) || undefined}>
       <FindingTitle title={displayTitle(f.title)} />
     </span>
-    {r.bucket === 'needs_review' && <Tag tone="warn" className="flex-none">Needs review</Tag>}
     <FindingTriageBadges triage={triage} />
     {showFix && <span className="flex w-[124px] flex-none"><FixStatePill state={r.fix} /></span>}
     {f.category && group !== 'category' && <span className={cn('min-w-0 max-w-[155px] shrink truncate text-[12px] text-fg-subtle max-[1360px]:hidden', (badges || showFix) && 'max-[1440px]:hidden')} title={humanizeCategory(f.category)}>{humanizeCategory(f.category)}</span>}
@@ -286,7 +295,8 @@ function GroupHead({ g, group, collapsed, onToggle, style, className }: {
     <span>{g.label}</span>
     <span className="font-normal tabular-nums text-fg-subtle" data-slot="group-count">{g.items.length}</span>
     {group !== 'status' && <span className="ml-auto flex items-center gap-2 font-normal tabular-nums text-fg-subtle">
-      {[...ACTIVE_TRIAGE_BUCKETS, 'suppressed' as const].filter(k => t[k]).map(k => <span key={k} className="inline-flex items-center gap-[5px]" title={TAB_LABEL[k]}>{bucketGlyph(k)}{t[k]}</span>)}
+      {[...ACTIVE_TRIAGE_BUCKETS, 'suppressed' as const].filter(k => t[k]).map(k =>
+        <span key={k} className="inline-flex items-center gap-[5px]" title={BUCKET_LABEL[k]}>{bucketGlyph(k)}{t[k]}</span>)}
     </span>}
   </div>
 }
@@ -304,23 +314,33 @@ function useFindingRows() {
   }, [model])
 }
 
-/** Tabs with items: primary tabs inline, low-priority ones folded unless current. */
-function useTabs(counts: ReturnType<typeof useFindingRows>['counts'], tab: Tab) {
+/**
+ * Tabs with items (Confirmed always shown): primary tabs inline, low-priority ones folded unless
+ * current. The Leads tab counts open leads, never folded into any finding total.
+ */
+function useTabs(counts: ReturnType<typeof useFindingRows>['counts'], openLeads: number, tab: Tab) {
   return useMemo(() => {
-    const withN = TABS.filter(([k]) => counts[k] > 0).map(([k, l]) => [k, l, counts[k]] as [Tab, string, number])
+    const n = (k: Tab) => (k === 'leads' ? openLeads : counts[k])
+    const withN = TABS.filter(([k]) => k === 'confirmed' || n(k) > 0).map(([k, l]) => [k, l, n(k)] as [Tab, string, number])
     return {
       inline: withN.filter(t => !LOW_PRIORITY.has(t[0]) || t[0] === tab),
       folded: withN.filter(t => LOW_PRIORITY.has(t[0]) && t[0] !== tab),
       has: (t: Tab) => withN.some(x => x[0] === t),
     }
-  }, [counts, tab])
+  }, [counts, openLeads, tab])
 }
 
 export function FindingsView() {
   const model = useRunModel()
   const nav = useNav()
   const toast = useToast()
-  const [tab, setTab] = useViewState<Tab>('findings.tab', 'all')
+  const verdict = useVerdict()
+  const projected = useFindingRows()
+  // Deep links (`sel=finding:<id>`) open the tab that holds the selected row; otherwise Confirmed.
+  const deepLinked = nav.sel?.kind === 'finding' ? projected.rows.find(r => r.finding.id === nav.sel?.id) : undefined
+  const initialTab: Tab = !deepLinked ? 'confirmed' : LEAD_BUCKETS.has(deepLinked.bucket) ? 'leads' : (deepLinked.bucket as ListBucket)
+  const [tabRaw, setTab] = useViewState<Tab>('findings.tab', initialTab)
+  const tab: Tab = isTab(tabRaw) ? tabRaw : 'confirmed'
   const [filter, setFilter] = useViewState('findings.filter', '')
   const [group, setGroup] = useViewState<Group>('findings.group', 'severity')
   const [sort, setSort] = useViewState<Sort>('findings.sort', 'severity')
@@ -330,20 +350,22 @@ export function FindingsView() {
   const listRef = useRef<HTMLDivElement>(null)
   const ROW_H = ROW_HEIGHT[density]
 
-  const projected = useFindingRows()
-  const tabSet = useTabs(projected.counts, tab)
-  const activeTab: Tab = tabSet.has(tab) ? tab : 'all'
+  const tabSet = useTabs(projected.counts, verdict.openLeads, tab)
+  const activeTab: Tab = tabSet.has(tab) || (tab === 'leads' && verdict.leads.length > 0) ? tab : 'confirmed'
   const suppressedTab = activeTab === 'suppressed'
+  const leadsTab = activeTab === 'leads'
 
   const items = useMemo(() => {
-    const list = projected.rows.filter(r => (activeTab === 'all' ? r.bucket !== 'suppressed' : r.bucket === activeTab) && matches(r.finding, filter))
+    const list = leadsTab
+      ? []
+      : projected.rows.filter(r => !LEAD_BUCKETS.has(r.bucket) && r.bucket === activeTab && matches(r.finding, filter))
     const sev = (a: Row, b: Row) => (SEV_ORDER[a.effectiveSeverity] ?? 9) - (SEV_ORDER[b.effectiveSeverity] ?? 9)
     const st = (a: Row, b: Row) => BUCKET_ORDER[a.bucket] - BUCKET_ORDER[b.bucket]
     const ti = (a: Row, b: Row) => a.finding.title.localeCompare(b.finding.title)
     return list.sort((a, b) => sort === 'title' ? ti(a, b)
       : sort === 'status' ? st(a, b) || sev(a, b) || ti(a, b)
         : sev(a, b) || st(a, b) || ti(a, b))
-  }, [projected, activeTab, filter, sort])
+  }, [projected, activeTab, leadsTab, filter, sort])
   const groups = useMemo(() => groupOf(items, group, suppressedTab), [items, group, suppressedTab])
   const gk = suppressedTab ? 'suppressed' : group
   const ck = (g: G) => gk + ':' + g.key
@@ -428,7 +450,7 @@ export function FindingsView() {
     group={group} setGroup={setGroup} sort={sort} setSort={setSort} density={density} setDensity={setDensity} />
   const rowProps = { group: suppressedTab ? 'none' as const : group, showFix: projected.showFix, density }
 
-  if (!model.findings.length) {
+  if (!model.findings.length && !verdict.leads.length) {
     // No filter / display controls: there is nothing to filter or group yet.
     return <>
       <VerdictStrip />
@@ -437,9 +459,22 @@ export function FindingsView() {
   }
 
   let body: ReactNode
-  if (!items.length) {
+  if (leadsTab) {
+    body = <LeadsView filter={filter} onClearFilter={() => setFilter('')} />
+  } else if (!items.length && activeTab === 'confirmed' && !filter) {
+    body = <EmptyState icon="findings" title="No confirmed findings"
+      action={verdict.openLeads > 0
+        ? <button type="button" data-slot="open-leads" className={cn(runBtn(), 'h-auto whitespace-normal shadow-none')} onClick={() => setTab('leads')}>
+          Review {plural(verdict.openLeads, 'unverified lead')}
+        </button>
+        : undefined}>
+      {verdict.openLeads > 0
+        ? 'Nothing has been confirmed by automated replay. Unverified leads are listed separately and are not counted as findings.'
+        : 'Nothing has been confirmed by automated replay.'}
+    </EmptyState>
+  } else if (!items.length) {
     body = <EmptyState icon="search" title="Nothing matches"
-      action={<button type="button" className={runBtn()} onClick={() => { setFilter(''); setTab('all') }}>Clear filter</button>}>
+      action={<button type="button" className={runBtn()} onClick={() => { setFilter(''); setTab('confirmed') }}>Clear filter</button>}>
       Try a different filter or switch tabs.
     </EmptyState>
   } else if (virtual) {
@@ -469,7 +504,7 @@ export function FindingsView() {
   return <>
     <VerdictStrip />
     {toolbar}
-    <div className={RW.list} ref={listRef} tabIndex={-1} data-density={density}>{body}</div>
+    <div className={RW.list} ref={listRef} tabIndex={-1} data-density={density} data-findings-tab={activeTab}>{body}</div>
   </>
 }
 

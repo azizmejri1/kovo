@@ -512,10 +512,11 @@ export function projectRunFindings<T extends FindingsViewInputRow>(
       bySeverity[item.effectiveSeverity]++
     } else {
       unverified.push(item)
+      // Unverified leads never inflate the reported severity tallies (`bySeverity` covers
+      // confirmed + advisory only); they are counted by triage bucket instead.
       if (item.finding.status === 'dismissed') dismissed++
       else {
-        bySeverity[item.effectiveSeverity]++
-        if (item.finding.status === 'pending' || item.finding.status === 'proposed') pending++
+        if (item.finding.status === 'pending') pending++
         else if (item.finding.status === 'needs_review') needsReview++
         else inconclusive++
       }
@@ -606,7 +607,7 @@ export function findingTriageBucket(item: Pick<ProjectedFindingItem, 'dispositio
   const s = item.finding.status
   if (s === 'dismissed') return 'dismissed'
   if (s === 'needs_review') return 'needs_review'
-  return s === 'pending' || s === 'proposed' ? 'pending' : 'inconclusive'
+  return s === 'pending' ? 'pending' : 'inconclusive'
 }
 
 export function projectTriagedFindings<T extends FindingsViewInputRow>(

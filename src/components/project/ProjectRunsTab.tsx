@@ -27,6 +27,7 @@ import {
 import { EmptyState } from '../ui/empty-state.tsx'
 import { Input } from '../ui/input.tsx'
 import type { ProjectLoaderData } from './types.ts'
+import { confirmedLeadsLabel, runLeadsCount } from '../../report-summary.ts'
 
 export type RunStatusFilter = 'all' | 'running' | 'completed' | 'stopped' | 'failed'
 
@@ -393,8 +394,7 @@ export function ProjectRunsTab({ data, onNewRun }: Props) {
                       <span>{phaseNames[run.phase]}</span>
                       <span aria-hidden="true">·</span>
                       <span>
-                        {plural(run.findingCount, 'finding')}
-                        {run.confirmedCount > 0 ? ` (${formatCount(run.confirmedCount)} confirmed)` : ''}
+                        {confirmedLeadsLabel(run.confirmedCount, runLeadsCount(run))}
                       </span>
                       <span aria-hidden="true">·</span>
                       <span>{formatCount(run.turnsUsed)} turns</span>
@@ -505,8 +505,7 @@ export function ProjectRunsTab({ data, onNewRun }: Props) {
                   <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
                     <RunLifecycleBadge status={runToDelete.status} />
                     <Badge variant="neutral" className="bg-panel">
-                      {plural(runToDelete.findingCount, 'finding')}
-                      {runToDelete.confirmedCount > 0 ? ` (${formatCount(runToDelete.confirmedCount)} confirmed)` : ''}
+                      {confirmedLeadsLabel(runToDelete.confirmedCount, runLeadsCount(runToDelete))}
                     </Badge>
                     <Badge variant="neutral" className="bg-panel">
                       {formatCount(runToDelete.spentRequests)} req · {formatUsd(runToDelete.spentUsd)}

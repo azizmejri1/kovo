@@ -243,7 +243,7 @@ test('Sidebar Option 1 spacing, section ordering, All runs link, and ProjectRuns
   assert.match(runsTabSrc, /RUN_STATUS_FILTERS/)
   assert.match(runsTabSrc, /scanModeBadgeInfo/)
   assert.match(runsTabSrc, /formatUsd\(run\.spentUsd\)/)
-  assert.match(runsTabSrc, /plural\(run\.findingCount,\s*'finding'\)/)
+  assert.match(runsTabSrc, /confirmedLeadsLabel\(run\.confirmedCount,\s*runLeadsCount\(run\)\)/)
   assert.match(runsTabSrc, /New run/)
   assert.match(runsTabSrc, /to="\/runs\/\$runId"/)
 })

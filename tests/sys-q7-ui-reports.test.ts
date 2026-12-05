@@ -681,7 +681,7 @@ test('Q7.4: UI meta, verdict model, canVerifyFix, CompositeProofDagCard, and exp
   assert.equal(verdict.confirmed, 0, 'static_verified must NOT increment verdict.confirmed')
   assert.match(verdict.hed, /No weakness could be confirmed/)
   assert.match(verdict.dek ?? '', /static advisory/i)
-  assert.match(verdict.conf.text, /0 of 1 standing findings confirmed by automated replay/)
+  assert.match(verdict.conf.text, /0 of 1 reportable findings confirmed by automated replay/)
   assert.match(verdict.conf.text, /1 static advisory/)
   assert.ok(verdict.conf.seg.some(([, , label]) => label === 'Static advisory'))
 

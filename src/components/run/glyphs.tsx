@@ -141,7 +141,7 @@ export function StatusGlyph({ status }: { status: string | null | undefined }) {
     return renderStepStatusGlyph(status as ChainStepStatus)
   }
   switch (status) {
-    case 'confirmed': case 'verified': case 'approved':
+    case 'confirmed': case 'approved':
       return <Ring stroke="var(--fg-3)" glyph={status}><path d="M4.6 7.1 6.3 8.8 9.5 5.4" fill="none" stroke="var(--fg-2)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></Ring>
     case 'fixed':
       return <Ring stroke="var(--ok)" glyph={status}><path d="M4.6 7.1 6.3 8.8 9.5 5.4" fill="none" stroke="var(--ok)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></Ring>
@@ -153,7 +153,7 @@ export function StatusGlyph({ status }: { status: string | null | undefined }) {
       return <Ring stroke="var(--fg-3)" glyph={status}><path d="M7 4.25 9.75 7 7 9.75 4.25 7Z" fill="var(--fg-2)" /></Ring>
     case 'no_issue_found':
       return <Solid fill="var(--fg-4)" glyph={status}>{CHECK}</Solid>
-    case 'proposed': case 'queued': case 'needs_follow_up': {
+    case 'queued': case 'needs_follow_up': {
       const c = status === 'needs_follow_up' ? 'var(--warn)' : 'var(--fg-2)'
       return <Ring stroke={c} glyph={status}><path d="M7 3.5A3.5 3.5 0 0 1 7 10.5Z" fill={c} /></Ring>
     }
@@ -223,7 +223,7 @@ export function CovSwatch({ status, size, className }: { status: CoverageStatus 
 /** Surface map severity pin: shape = severity, solid = confirmed, outline = unverified, slash = dismissed. */
 export function PinGlyph({ sev, status, size = 10 }: { sev: string; status: string; size?: number }) {
   const col = SEV_COL[sev] || 'var(--fg-4)'
-  const solid = status === 'confirmed' || status === 'verified'
+  const solid = status === 'confirmed'
   const dis = status === 'dismissed'
   const s = size, h = s / 2
   let shape: ReactNode

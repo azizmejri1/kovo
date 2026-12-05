@@ -8,10 +8,11 @@ import { DevicesIcon, DevicesSessionModal } from '../settings/DevicesSessionModa
 import { middleTruncate, projectDisambiguators } from '../shell/AppShell.tsx'
 import { Disclosure, DisclosureContent, DisclosureTrigger } from '../ui/disclosure.tsx'
 import { HintTooltip, TooltipProvider, useMouseHoverHighlight } from '../ui/tooltip.tsx'
-import { useRun } from './data.tsx'
+import { confirmedLeadsLabel, runLeadsCount } from '../../report-summary.ts'
+import { useRun, useVerdict } from './data.tsx'
 import { useDecisions } from './decisions.tsx'
 import { KbdGroup } from './display.tsx'
-import { fmtAgo, fmtFullDateTime, fmtN, runLabel, short } from './format.ts'
+import { fmtAgo, fmtFullDateTime, fmtN, plural, runLabel, short } from './format.ts'
 import { StatusGlyph } from './glyphs.tsx'
 import { Icon } from './icons.tsx'
 import { runStatusLabel, VIEWS } from './meta.ts'
@@ -138,6 +139,12 @@ export function QueueRailBadge({
 }
 
 /** Namesake projects among the rail's runs get a short-id suffix (run rows carry no hosts). */
+/** Confirmed count when the run summary carries one (Wave 1); `null` hides the badge rather than show a raw total. */
+function railConfirmedCount(r: object): number | null {
+  const n = (r as { confirmedCount?: unknown }).confirmedCount
+  return typeof n === 'number' && Number.isFinite(n) ? n : null
+}
+
 export function railProjectDisambiguators(runs: readonly { projectId: string; projectName: string }[]): Map<string, string> {
   const seen = new Map<string, { id: string; name: string }>()
   for (const r of runs) if (!seen.has(r.projectId)) seen.set(r.projectId, { id: r.projectId, name: r.projectName })
@@ -213,8 +220,10 @@ export function Rail({ drawer = false, drawerOpen = false, onDrawerClose }: {
     })
   }
 
+  const verdict = useVerdict()
+  // Findings badge counts confirmed only; open unverified leads get their own amber pill (never summed).
   const cnt: Partial<Record<ViewId, string>> = {
-    findings: model.findings.length > 0 ? fmtN(model.findings.length) : '',
+    findings: verdict.confirmed > 0 ? fmtN(verdict.confirmed) : '',
     workflow: detail.assignments.length > 0 ? fmtN(detail.assignments.length) : '',
     surface: model.surface.origins.length > 0 ? fmtN(model.surface.origins.length) : '',
     exchanges: counts.exchanges > 0 ? fmtN(counts.exchanges) : '',
@@ -241,7 +250,12 @@ export function Rail({ drawer = false, drawerOpen = false, onDrawerClose }: {
             activePendingApprovalsCount={q.activePendingApprovals.length}
             pulse={pulse}
           />
-        : (cnt[v.id] ? <span className="num text-[12px] text-fg-subtle">{cnt[v.id]}</span> : null)}
+        : <>
+            {cnt[v.id] ? <span className="num text-[12px] text-fg-subtle"
+              title={v.id === 'findings' ? plural(verdict.confirmed, 'confirmed finding') : undefined}>{cnt[v.id]}</span> : null}
+            {v.id === 'findings' && verdict.openLeads > 0 && <span data-slot="rail-leads" className="num rounded-[5px] bg-warn-soft px-1 text-[11px] text-warn"
+              title={plural(verdict.openLeads, 'unverified lead') + ' (not confirmed, not counted)'}>{fmtN(verdict.openLeads)}</span>}
+          </>}
     </button>
     </HintTooltip>
   }
@@ -277,7 +291,10 @@ export function Rail({ drawer = false, drawerOpen = false, onDrawerClose }: {
         <span className="flex gap-1.5 overflow-hidden whitespace-nowrap text-[11.5px] leading-4 text-fg-subtle">
           <span className="num" suppressHydrationWarning>{fmtAgo(r.createdAt)}</span>
           <span>{runStatusLabel(r.status)}</span>
-          {r.findings > 0 && <span className="num ml-auto">{fmtN(r.findings)}</span>}
+          {/* Confirmed vs leads only when the summary carries them; a raw total would count leads as findings. */}
+          {railConfirmedCount(r) !== null && <span className="num ml-auto truncate">
+            {confirmedLeadsLabel(railConfirmedCount(r) ?? 0, runLeadsCount(r))}
+          </span>}
         </span>
       </span>
     </Link>

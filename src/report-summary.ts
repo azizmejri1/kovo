@@ -305,3 +305,155 @@ export function reportPlanLabel(plan?: SelectedChecks) {
   const label = plan.source === 'standard' ? 'Standard checks' : 'Planned checks'
   return label + ' · ' + plan.checks.map(id => assessmentCheckTitles[id]).join(', ')
 }
+
+// ---------------------------------------------------------------- unverified leads
+
+/*
+ * Unverified-lead projection shared by the run workspace (Findings → Leads tab, Overview, Queue,
+ * rail) and the project run lists. A lead is an observation the confirmation kernel did NOT
+ * confirm: it never carries a severity, never counts toward confirmed totals, and never offers
+ * Verify Fix or patch actions. Wave 1 may add a persisted `leads` array to the run detail and a
+ * `leadsCount` to run summaries; both are read defensively (`leads` optional, `leadsCount ?? 0`).
+ */
+
+export interface RunLead {
+  id: string
+  /** Backing finding row, when the lead came from (or links to) an unverified finding. */
+  findingId: string | null
+  title: string
+  origin: string
+  /** Kernel reject reason code (e.g. a failed oracle stage), when recorded. */
+  rejectCode: string | null
+  /** The premise / fact the kernel still needed to confirm, when recorded. */
+  missingFact: string | null
+  /** Witness kind the lead was observed through (exchange, browser, callback…), when recorded. */
+  witnessKind: string | null
+  /** Human-readable proof gap (why replay could not confirm), when recorded. */
+  gap: string | null
+  /** Observed host exchanges cited by the lead (clickable trace rows). */
+  trace: { exchangeId: string }[]
+  state: 'open' | 'dismissed'
+  createdAt: number | null
+}
+
+/** Minimal finding shape the lead fallback reads (a `RunDetail` finding row satisfies it). */
+export interface LeadFindingInput {
+  id: string
+  title: string
+  origin: string
+  status: string
+  exchangeIds?: readonly string[] | null
+  runtimeProofGap?: string | null
+  verification?: string | null
+}
+
+/** Finding statuses that are unverified leads (not confirmed, not static advisory, not dismissed). */
+const LEAD_FINDING_STATUSES = new Set<string>(['needs_review', 'pending', 'inconclusive'])
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v)
+
+function text(v: unknown): string | null {
+  if (typeof v !== 'string') return null
+  const t = v.trim()
+  return t || null
+}
+
+function traceOf(v: unknown): RunLead['trace'] {
+  if (!Array.isArray(v)) return []
+  const out: RunLead['trace'] = []
+  const seen = new Set<string>()
+  for (const x of v) {
+    const id = text(typeof x === 'string' ? x : isRecord(x) ? x.exchangeId : null)
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    out.push({ exchangeId: id })
+  }
+  return out
+}
+
+/** Normalizes one persisted (Wave 1) lead record; malformed entries are dropped, never guessed. */
+function normalizePersistedLead(raw: unknown): RunLead | null {
+  if (!isRecord(raw)) return null
+  const id = text(raw.id)
+  const title = text(raw.title) ?? text(raw.summary)
+  if (!id || !title) return null
+  const createdAt =
+    typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt) ? raw.createdAt : null
+  return {
+    id,
+    findingId: text(raw.findingId),
+    title,
+    origin: text(raw.origin) ?? '',
+    rejectCode: text(raw.rejectCode) ?? text(raw.reasonCode),
+    missingFact: text(raw.missingFact),
+    witnessKind: text(raw.witnessKind),
+    gap: text(raw.gap) ?? text(raw.reason),
+    trace: traceOf(raw.trace ?? raw.exchangeIds),
+    state: raw.state === 'dismissed' || raw.status === 'dismissed' ? 'dismissed' : 'open',
+    createdAt,
+  }
+}
+
+/** Projects an unverified finding row into a lead (structured codes read only when present). */
+function leadFromFinding(f: LeadFindingInput, dismissed: boolean): RunLead {
+  const extra = f as LeadFindingInput & Record<string, unknown>
+  return {
+    id: 'finding:' + f.id,
+    findingId: f.id,
+    title: text(f.title) ?? 'Untitled lead',
+    origin: f.origin,
+    rejectCode: text(extra.rejectCode) ?? text(extra.reasonCode),
+    missingFact: text(extra.missingFact),
+    witnessKind: text(extra.witnessKind),
+    gap: text(f.runtimeProofGap) ?? text(f.verification),
+    trace: traceOf(f.exchangeIds),
+    state: dismissed ? 'dismissed' : 'open',
+    createdAt: typeof extra.createdAt === 'number' ? extra.createdAt : null,
+  }
+}
+
+/**
+ * Every lead for a run: persisted `detail.leads` (when Wave 1 ships them) plus unverified findings
+ * not already represented, open leads first. `findings` should be the projection's unverified rows
+ * (scope- and dedup-filtered); `dismissedFindingIds` marks rows the operator suppressed (false
+ * positive / accepted risk). Replay-dismissed findings (`status: dismissed`) are never leads.
+ */
+export function projectRunLeads(input: {
+  leads?: unknown
+  findings: readonly LeadFindingInput[]
+  dismissedFindingIds?: ReadonlySet<string>
+}): RunLead[] {
+  const persisted = (Array.isArray(input.leads) ? input.leads : [])
+    .map(normalizePersistedLead)
+    .filter((l): l is RunLead => l !== null)
+  const covered = new Set(persisted.map(l => l.findingId).filter(Boolean))
+  const fromFindings = input.findings
+    .filter(f => LEAD_FINDING_STATUSES.has(f.status) && !covered.has(f.id))
+    .map(f => leadFromFinding(f, input.dismissedFindingIds?.has(f.id) ?? false))
+  return [...persisted, ...fromFindings].sort(
+    (a, b) =>
+      Number(a.state === 'dismissed') - Number(b.state === 'dismissed') ||
+      a.title.localeCompare(b.title),
+  )
+}
+
+/** Open (non-dismissed) lead count. */
+export const openLeadCount = (leads: readonly RunLead[]): number =>
+  leads.filter(l => l.state === 'open').length
+
+/** Run-summary lead count: Wave 1's optional `leadsCount`, else 0 (never inferred from totals). */
+export function runLeadsCount(run: object): number {
+  const n = (run as { leadsCount?: unknown }).leadsCount
+  return typeof n === 'number' && Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
+}
+
+/**
+ * Confirmed-vs-leads label for run lists: "2 confirmed", "0 confirmed · 3 leads",
+ * "2 confirmed · 1 lead". Leads never fold into a "findings" total.
+ */
+export function confirmedLeadsLabel(confirmed: number, leads: number): string {
+  const l = Math.max(0, Math.floor(leads))
+  const leadPart = l > 0 ? ` · ${l.toLocaleString('en-US')} ${l === 1 ? 'lead' : 'leads'}` : ''
+  return `${Math.max(0, Math.floor(confirmed)).toLocaleString('en-US')} confirmed${leadPart}`
+}

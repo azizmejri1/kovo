@@ -635,6 +635,9 @@ describe('Run workbench rendered geometry (Playwright)', () => {
     if (skip || !seeded) { t.skip(skip ?? 'not seeded'); return }
     const { page, ctx } = await open(COMBOS[0]!, `/runs/${seeded.runId}?view=findings`)
     try {
+      // No row here is confirmed (Findings defaults to Confirmed; leads have their own tab): list the dismissed rows.
+      await page.getByRole('tab', { name: /Dismissed/ }).click()
+      await page.locator('main [data-id]').first().waitFor({ state: 'visible' })
       const rowTransition = await page.evaluate(() => {
         const row = document.querySelector<HTMLElement>('main [data-id]')
         return row ? getComputedStyle(row).transitionDuration.split(',').every(d => parseFloat(d) === 0) : null

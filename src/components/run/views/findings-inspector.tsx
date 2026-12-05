@@ -1137,7 +1137,7 @@ function VerdictCard({ f, st, sev, machineSev, fix, triage, replay, noReceipt, v
     <ProofProvenance info={provenance} />
     {st === 'needs_review' && <div data-slot="needs-review-banner" className="mb-2.5 flex items-start gap-2 rounded-[7px] bg-warn-soft px-2.5 py-2 text-[12px] leading-[17px] text-fg-muted shadow-[inset_0_0_0_1px_var(--warn-line)]">
       <Icon name="alert" className="mt-0.5 flex-none text-warn" />
-      <span><b className="font-medium text-fg">Needs review</b> — the policy judge found supporting evidence but could not confirm it by replay. Review the evidence before reporting this finding.</span>
+      <span><b className="font-medium text-fg">Unverified lead — not confirmed</b> — Kovo observed supporting evidence, but automated replay did not confirm it{f.runtimeProofGap ? ': ' + f.runtimeProofGap : '.'} It is not counted as a finding; review the evidence and dismiss or re-verify it from the Leads tab.</span>
     </div>}
     <h2 className="m-0 mb-1.5 break-words text-[15px] font-semibold leading-[22px] tracking-[-0.012em] text-fg"><FindingTitle title={view.title} /></h2>
     {summary && <p data-slot="verdict-summary" className={cn('m-0 break-words text-[12.5px] leading-[19px] text-fg-muted', cv.show && 'mb-2.5')}>{summary}</p>}

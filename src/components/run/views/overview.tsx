@@ -137,7 +137,6 @@ function RunOverview() {
   const nav = useNav()
   const links = useLinks()
   const r = detail.run
-  const n = v.n
   const rep = model.report
   const [goalOpen, setGoalOpen] = useState(false)
   // Lifecycle-derived (same as the hero / traffic panel): stopped and failed runs are settled, never "so far".
@@ -146,7 +145,8 @@ function RunOverview() {
   const hydrated = useHydrated()
   const fmtWhen = (ms: number) => localTimeText(ms, fmtDate, hydrated)
 
-  const tally = SEV.map(s => [s, n[s] ?? 0] as const)
+  // Severity bars are runtime-confirmed only: 0 bars when nothing is confirmed; leads are disclosed apart.
+  const tally = SEV.map(s => [s, v.confirmedBySeverity[s] ?? 0] as const)
   const maxT = Math.max(1, ...tally.map(t => t[1]))
   const segT = v.conf.seg.reduce((a, s) => a + s[0], 0) || 1
   const worst = v.worst
@@ -242,8 +242,8 @@ function RunOverview() {
           {long && <button type="button" className={cn(runBtn({ variant: 'link', size: 'none' }), 'mt-1')} onClick={() => setGoalOpen(!goalOpen)}>{goalOpen ? 'Show less' : 'Show full goal'}</button>}
         </div>
         <div className="min-w-0 border-l border-line px-[18px] pb-3.5 pt-3 max-[1180px]:border-l-0 max-[1180px]:pl-0">
-          <h3 className="m-0 mb-1.5 text-[11.5px] font-medium text-fg-subtle">What Kovo found</h3>
-          <div className="num grid grid-cols-[minmax(68px,max-content)_1fr_26px] items-center gap-x-2 gap-y-[3px] text-[12px]">
+          <h3 className="m-0 mb-1.5 text-[11.5px] font-medium text-fg-subtle">What Kovo confirmed</h3>
+          <div data-ov-confirmed-chart="" data-confirmed-total={v.confirmed} className="num grid grid-cols-[minmax(68px,max-content)_1fr_26px] items-center gap-x-2 gap-y-[3px] text-[12px]">
             {tally.map(([sev, k]) => [
               <span key={sev + 'l'} className={cn('flex items-center gap-1.5 whitespace-nowrap', k ? 'text-fg-muted' : 'text-fg-subtle')}><SevGlyph sev={sev} />{SEV_LABEL[sev]}</span>,
               <span key={sev + 'b'} className="block h-1 overflow-hidden rounded-[3px] bg-line">
@@ -252,6 +252,7 @@ function RunOverview() {
               <span key={sev + 'n'} className={cn('text-right', k ? 'text-fg-muted' : 'text-fg-subtle')}>{fmtN(k)}</span>,
             ])}
           </div>
+          <OverviewLeadsLink count={v.openLeads} />
         </div>
         <div className="min-w-0 border-l border-line pb-3.5 pl-[18px] pt-3">
           <h3 className="m-0 mb-1.5 text-[11.5px] font-medium text-fg-subtle">How confident</h3>
@@ -302,7 +303,7 @@ function RunOverview() {
             </h4>
             {needsAny
               ? <div className="grid grid-cols-3 overflow-hidden rounded-lg border border-line">
-                {([['decide', 'Decide', 'To approve or deny'], ['review', 'Review', 'Unverified findings'], ['follow', 'Follow up', 'Flagged coverage']] as const).map(([k, l, sub], idx) => {
+                {([['decide', 'Decide', 'To approve or deny'], ['review', 'Review', 'Unverified leads'], ['follow', 'Follow up', 'Flagged coverage']] as const).map(([k, l, sub], idx) => {
                   const hot = k === 'decide' && s.decide.length > 0
                   return <button
                     key={k}
@@ -359,7 +360,11 @@ function RunOverview() {
                   <HostLabel host={host(f.origin)} quiet max={22} />
                 </span>
               </div>)}
-              {!top.length && <p className="my-2 text-[12.5px] text-fg-subtle">{live ? 'No findings drafted yet.' : 'No findings.'}</p>}
+              {!top.length && <p className="my-2 text-[12.5px] text-fg-subtle">
+                {v.openLeads > 0
+                  ? `No confirmed findings${live ? ' yet' : ''}; ${plural(v.openLeads, 'unverified lead')} listed separately.`
+                  : live ? 'No findings drafted yet.' : 'No findings.'}
+              </p>}
             </div>
           </div>
         </div>
@@ -624,8 +629,13 @@ function OpMarker({ sev, machine }: { sev: string; machine: string }) {
 }
 
 const BUCKET_RANK = Object.fromEntries(ACTIVE_TRIAGE_BUCKETS.map((b, i) => [b, i])) as Partial<Record<FindingTriageBucket, number>>
-/** Buckets that never reach "Most serious findings": operator-suppressed (FP / accepted risk), dismissed, out of scope. */
-const TOP_HIDDEN: ReadonlySet<FindingTriageBucket> = new Set<FindingTriageBucket>(['suppressed', 'dismissed', 'excluded'])
+/**
+ * Buckets that never reach "Most serious findings": operator-suppressed (FP / accepted risk), dismissed, out of scope,
+ * and unverified leads (needs review / awaiting / inconclusive), which carry no severity and are disclosed apart.
+ */
+const TOP_HIDDEN: ReadonlySet<FindingTriageBucket> = new Set<FindingTriageBucket>([
+  'suppressed', 'dismissed', 'excluded', 'needs_review', 'pending', 'inconclusive',
+])
 
 /**
  * Overview's top list from the same triage projection as the Findings tab and Report: suppressed findings drop
@@ -639,6 +649,21 @@ function topFindingRows(model: ReturnType<typeof useRunModel>) {
     || ((BUCKET_RANK[a.bucket] ?? 9) - (BUCKET_RANK[b.bucket] ?? 9))
     || a.finding.title.localeCompare(b.finding.title))
   return { rows, byId }
+}
+
+/** Unverified leads disclosed beside (never inside) the confirmed severity chart; opens Findings → Unverified leads. */
+function OverviewLeadsLink({ count }: { count: number }) {
+  const nav = useNav()
+  const [, setFindingsTab] = useViewState<string>('findings.tab', 'confirmed')
+  if (count <= 0) return null
+  return <button
+    type="button"
+    data-ov-leads={count}
+    className={cn(runBtn({ variant: 'link', size: 'none' }), 'mt-2 h-auto whitespace-normal text-left text-[12px] shadow-none')}
+    onClick={() => { setFindingsTab('leads'); nav.setView('findings') }}
+  >
+    <StatusGlyph status="needs_review" />{plural(count, 'unverified lead')} · not confirmed, not counted<Icon name="arrowR" />
+  </button>
 }
 
 /** Phase status word listing every live state ("5 running · 1 paused"), failures in danger. */

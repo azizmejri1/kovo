@@ -688,7 +688,8 @@ describe('overview / report consistency: triage-aware top list, stacked phases, 
       const { page, ctx, posts } = await open(COMBOS[2]!, 'report')
       try {
         const rows = page.locator('[data-slot="report-row-toggle"]')
-        assert.ok((await rows.count()) >= 3)
+        // f-fp is suppressed and the needs_review f-med is an unverified lead (its own report section, C19 W0).
+        assert.ok((await rows.count()) >= 2)
         assert.equal(
           await page.locator('tr[aria-expanded]').count(),
           0,

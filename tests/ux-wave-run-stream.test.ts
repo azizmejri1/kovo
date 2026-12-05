@@ -484,7 +484,10 @@ test('B7 + C: Queue holds only real server decisions with progress <= 100%, and 
     } as never],
   })
   const model = buildRunModel(detail)
-  assert.equal(model.queue.review.length, 0, 'Unverified findings must not populate local triage review queue')
+  // C19 W0: open unverified leads land in Review as read-only items (zero local actions, never a fake decision).
+  assert.equal(model.queue.review.length, 1, 'Open unverified leads populate the Review section')
+  assert.equal(model.queue.review[0]?.kind, 'finding')
+  assert.deepEqual(Array.from(actionsFor(model.queue.review[0])), [], 'Lead review items offer no local actions')
   assert.equal(model.queue.follow.length, 0, 'Completed runs must not offer local-only follow-ups')
 })
 

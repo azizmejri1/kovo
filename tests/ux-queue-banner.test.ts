@@ -409,7 +409,8 @@ test('rail, shell, decisions, and queue wiring stay synchronized around activeDe
   // Rail uses activeDecideCount (not openCount) for Queue badge & pulse, and preserves Findings count
   assert.match(railSrc, /usePulse\(detail\.run\.id \+ ':' \+ q\.activeDecideCount\)/)
   assert.match(railSrc, /activeDecideCount=\{q\.activeDecideCount\}/)
-  assert.match(railSrc, /findings:\s*model\.findings\.length > 0 \? fmtN\(model\.findings\.length\) : ''/)
+  // Findings badge counts confirmed only (C19 W0): unverified leads get their own pill, never a merged total.
+  assert.match(railSrc, /findings:\s*verdict\.confirmed > 0 \? fmtN\(verdict\.confirmed\) : ''/)
 
   // Shell RunBanners reads shared useDecisions() state & handlers and hides on view === 'queue'
   assert.match(shellSrc, /activeApprovalCount:\s*q\.activePendingApprovals\.length/)

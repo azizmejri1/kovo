@@ -26,6 +26,7 @@ import { EmptyState } from '../ui/empty-state.tsx'
 import { RunLifecycleBadge } from './ProjectRunsTab.tsx'
 import type { ProjectLoaderData, ProjectTabId } from './types.ts'
 import { formatGithubPatBadge } from './types.ts'
+import { confirmedLeadsLabel, runLeadsCount } from '../../report-summary.ts'
 
 interface Props {
   data: ProjectLoaderData
@@ -530,8 +531,9 @@ export function ProjectOverviewTab({ data, onSelectTab, onNewRun }: Props) {
                     </span>
                     <span className="text-[12px] tabular-nums text-fg-subtle" data-slot="overview-run-meta">
                       {runModeMeta[runModeOf(run)].label} · {phaseNames[run.phase]}
-                      {run.findingCount > 0 ? ` · ${plural(run.findingCount, 'finding')}` : ''}
-                      {run.confirmedCount > 0 ? ` (${formatCount(run.confirmedCount)} confirmed)` : ''}
+                      {run.findingCount > 0 || runLeadsCount(run) > 0
+                        ? ` · ${confirmedLeadsLabel(run.confirmedCount, runLeadsCount(run))}`
+                        : ''}
                       {' '}· {formatCount(run.turnsUsed)} turns · {formatCount(run.spentRequests)} reqs · {formatUsd(run.spentUsd)}
                     </span>
                   </span>
@@ -647,8 +649,7 @@ export function ProjectOverviewTab({ data, onSelectTab, onNewRun }: Props) {
                   <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
                     <RunLifecycleBadge status={runToDelete.status} />
                     <Badge variant="neutral" className="bg-panel">
-                      {plural(runToDelete.findingCount, 'finding')}
-                      {runToDelete.confirmedCount > 0 ? ` (${formatCount(runToDelete.confirmedCount)} confirmed)` : ''}
+                      {confirmedLeadsLabel(runToDelete.confirmedCount, runLeadsCount(runToDelete))}
                     </Badge>
                     <Badge variant="neutral" className="bg-panel">
                       {formatCount(runToDelete.spentRequests)} req · {formatUsd(runToDelete.spentUsd)}
