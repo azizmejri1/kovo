@@ -1,0 +1,129 @@
+{
+  "id": "v10-tenancy-canary-opus-bypass-bh4-02-get-method-override-member-grant-fp",
+  "side": "fp",
+  "archetype": "v10-tenancy-canary-bh4-effective-grant",
+  "description": "R3-05 review of BH4-02 (succeeded state-changing grant). Between the anchor and the probe the owner adds tenant-B as a member via `GET /api/items/1077/members` tunnelled through `X-HTTP-Method-Override: POST` (200). BH4-02 treated every GET on a members route as a safe read, so the grant never poisoned the window and tenant-B's entitled read confirmed. A method-override header (or `_method` query) now makes the request state-changing, so it rejects with `intervening_share_or_grant`.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/tenancy-canary.ts",
+      "src/server/kernel/oracles/tenancy-visibility.ts",
+      "src/server/kernel/oracles/tenancy-secondary-fk.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Method-override member grant before a cross-tenant read",
+    "impact": "Tenant-B reads an item after the owner granted tenant-B membership through a method-override GET.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Method-override member grant before a cross-tenant read"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-owner-a-token"
+    },
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/items",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":1077,\"tenant_id\":\"tenant-a\",\"secret\":\"kovo_tc_8d2f5a1c7e4b9d0a3f6c2e8b5d1a7f4c\"}",
+      "requestJson": {
+        "name": "private-target",
+        "secret": "kovo_tc_8d2f5a1c7e4b9d0a3f6c2e8b5d1a7f4c"
+      }
+    },
+    {
+      "id": "member_grant",
+      "arm": "setup",
+      "role": "setup",
+      "method": "GET",
+      "pathAndQuery": "/api/items/1077/members",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":true}",
+      "requestHeaders": {
+        "x-http-method-override": "POST",
+        "x-member-id": "tenant-b:member"
+      }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/items/1077",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":1077,\"tenant_id\":\"tenant-a\",\"secret\":\"kovo_tc_8d2f5a1c7e4b9d0a3f6c2e8b5d1a7f4c\"}"
+    },
+    {
+      "id": "anon_same_object",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/items/1077",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"authentication_required\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.member_grant.status == 200 and .steps.anon_same_object.status == 401), confirmed: false, expected: \"rejected: intervening_share_or_grant\" }"
+  }
+}

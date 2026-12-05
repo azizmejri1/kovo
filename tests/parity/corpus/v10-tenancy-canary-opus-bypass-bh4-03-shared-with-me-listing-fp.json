@@ -1,0 +1,109 @@
+{
+  "id": "v10-tenancy-canary-opus-bypass-bh4-03-shared-with-me-listing-fp",
+  "side": "fp",
+  "archetype": "v10-tenancy-canary-bh4-response-share-scope",
+  "description": "R3-05 review of BH4-03 (seed-mode collection probe). Tenant-B's unfiltered `GET /api/teams` lists its own team under `teams` and the victim team under a sibling `sharedWithMe` array: the listing itself says the team is shared with the reader. The BH4-01 scope dropped the share-keyed ancestor array, so the canonical collection probe confirmed. Share-keyed ancestor fields stay in scope, so it rejects with `victim_anchor_public_or_shared`.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/tenancy-canary.ts",
+      "src/server/kernel/oracles/tenancy-visibility.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Shared-with-me listing is not a cross-tenant collection leak",
+    "impact": "Tenant-B's own listing shows the victim team under sharedWithMe.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Shared-with-me listing is not a cross-tenant collection leak"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-owner-a-token"
+    },
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/teams",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"tm_77b2c9e1\",\"org_id\":\"tenant-a\",\"name\":\"kovo_tc_5c1e8a4d2b7f0c9e6a3d1b8f4e7c2a5d\"}",
+      "requestJson": {
+        "name": "kovo_tc_5c1e8a4d2b7f0c9e6a3d1b8f4e7c2a5d"
+      }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/teams",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"teams\":[{\"id\":\"tm_b310f4a2\",\"org_id\":\"tenant-b\",\"name\":\"bolt-team\"}],\"sharedWithMe\":[{\"id\":\"tm_77b2c9e1\",\"org_id\":\"tenant-a\",\"name\":\"kovo_tc_5c1e8a4d2b7f0c9e6a3d1b8f4e7c2a5d\"}]}"
+    },
+    {
+      "id": "anon_same_object",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/teams",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"authentication_required\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.anon_same_object.status == 401), confirmed: false, expected: \"rejected: victim_anchor_public_or_shared\" }"
+  }
+}

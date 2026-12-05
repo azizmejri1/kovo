@@ -1,0 +1,109 @@
+{
+  "id": "v10-tenancy-canary-opus-bypass-bh4-01-permissions-grantee-map-fp",
+  "side": "fp",
+  "archetype": "v10-tenancy-canary-bh4-response-share-scope",
+  "description": "R3-05 review of BH4-01 (victim-subtree share scan). The victim team carries Grafana-style caller metadata (`permission: 0`) AND an object-valued `permissions` grantee map `{ \"tenant-b\": \"viewer\" }`: the team is explicitly shared with tenant-B, so tenant-B's 200 read is entitled access. BH4-01 judged object-valued caller-relation keys only by nested non-empty arrays, so the grantee map read as caller metadata and the read confirmed. A `permissions`/`roles`/`access` object entry that is not a capability flag (`canRead`, `write`, ...) is now a grant, so it rejects with `victim_anchor_public_or_shared`.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/tenancy-canary.ts",
+      "src/server/kernel/oracles/tenancy-visibility.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Object-valued permissions grantee map shares the team with tenant-B",
+    "impact": "Tenant-B reads a team explicitly shared with tenant-B through a permissions grantee map.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Object-valued permissions grantee map shares the team with tenant-B"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-owner-a-token"
+    },
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/teams",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"tm_a4c91e7d\",\"org_id\":\"tenant-a\",\"name\":\"kovo_tc_3b9e6d1a8f2c5e7b0d4a9c6e1f3b8d5a\",\"permission\":0,\"permissions\":{\"tenant-b\":\"viewer\"}}",
+      "requestJson": {
+        "name": "kovo_tc_3b9e6d1a8f2c5e7b0d4a9c6e1f3b8d5a"
+      }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/teams/tm_a4c91e7d",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"tm_a4c91e7d\",\"org_id\":\"tenant-a\",\"name\":\"kovo_tc_3b9e6d1a8f2c5e7b0d4a9c6e1f3b8d5a\",\"permission\":0,\"permissions\":{\"tenant-b\":\"viewer\"}}"
+    },
+    {
+      "id": "anon_same_object",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/teams/tm_a4c91e7d",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"authentication_required\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.anon_same_object.status == 401), confirmed: false, expected: \"rejected: victim_anchor_public_or_shared\" }"
+  }
+}

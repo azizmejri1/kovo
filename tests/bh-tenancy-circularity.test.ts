@@ -504,3 +504,120 @@ test('BH4-09 twins: canary absent from the seed or the probe response still reje
     'probe_reflection',
   )
 })
+
+// ------------------------------------------------------------------------------------------------ R3-05 review
+test('R3-05 BH4-01/03 review: grantee maps, wrapper metadata, nested/duplicate ids and share-keyed listings reject', () => {
+  const T = (anchorJson: unknown): string =>
+    verdict(
+      seedRead({
+        anchorJson,
+        probe: ex('probe', 10, ATTACKER, 'GET', '/api/teams/1041', 200, anchorJson),
+      }),
+    )
+  for (const shape of [
+    { ...PLAIN, org: { id: '1041' }, sharedWith: [{ userId: 'b-1' }] },
+    { team: PLAIN, permissions: { 'org-b': 'viewer' } },
+    { team: PLAIN, meta: { visibility: 'public' } },
+    { ...PLAIN, permissions: { anyone: 'read' } },
+    { ...PLAIN, roles: { 'org-b': 'viewer' } },
+    { ...PLAIN, sharingEnabled: true },
+    { a: [PLAIN], b: [{ id: '1041', isPublic: true }] },
+  ]) {
+    assert.equal(T(shape), 'victim_anchor_public_or_shared', JSON.stringify(shape))
+  }
+  assert.equal(
+    T({ ...TEAM, permissions: { canRead: true, canUpdate: false } }),
+    'confirmed',
+    'capability map is caller metadata',
+  )
+  for (const json of [
+    { teams: [LIST[1]], sharedWithMe: [LIST[0]] },
+    { teams: [{ ...LIST[0], permissions: { everyone: 'view' } }, LIST[1]] },
+  ]) {
+    assert.equal(
+      verdict(seedRead({ probe: ex('probe', 10, ATTACKER, 'GET', '/api/teams', 200, json) })),
+      'victim_anchor_public_or_shared',
+    )
+  }
+})
+
+test('R3-05 BH4-02 review: GET action routes, method overrides and GraphQL partial-success grants still poison', () => {
+  const G = (e: Ex): string => verdict(seedRead({ extra: [e] }))
+  for (const path of [
+    '/api/teams/1041/members/add?userId=b-1',
+    '/api/teams/1041/setVisibility?v=public',
+    '/api/teams/1041/permissions?visibility=public',
+    '/api/teams/1041/members?_method=POST',
+  ]) {
+    assert.equal(
+      G(ex('g', 5, VICTIM, 'GET', path, 200, { ok: true })),
+      'intervening_share_or_grant',
+      path,
+    )
+  }
+  const override = ex('g', 5, VICTIM, 'GET', '/api/teams/1041/members', 200, { ok: true })
+  const hdrs = { ...override.requestHeaders, 'x-http-method-override': 'POST' }
+  assert.equal(G({ ...override, requestHeaders: hdrs }), 'intervening_share_or_grant')
+  const partial = ex(
+    'g',
+    5,
+    VICTIM,
+    'POST',
+    '/graphql',
+    200,
+    {
+      data: { shareTeam: { id: 's1' }, other: null },
+      errors: [{ message: 'forbidden', path: ['other'], extensions: { code: 'FORBIDDEN' } }],
+    },
+    {
+      query: 'mutation shareTeam { shareTeam(id: "1041", with: "org-b") { id } other { id } }',
+      operationName: 'shareTeam',
+    },
+  )
+  assert.equal(G(partial), 'intervening_share_or_grant')
+})
+
+test('R3-05 BH4-04/05 review: post-probe parent-collection sighting and slash-alias anon 2xx still reject', () => {
+  const list = ex('crawl', 15, ATTACKER, 'GET', '/api/projects', 200, [
+    { id: PROJ_A, organization_id: 'org-a' },
+  ])
+  assert.equal(verdict(baselineRead([list])), 'baseline_object_in_attacker_collection')
+  const probe = ex('probe', 10, ATTACKER, 'GET', '/api/teams/1041', 200, PLAIN)
+  for (const p of ['/api//teams/1041', '/api/teams//1041', '/api/teams/1041/']) {
+    const alias = ex('anon-x', 15, null, 'GET', p, 200, { name: 'redacted', bio: 'open' })
+    assert.equal(
+      hasPublicAccessVeto(buildOracleFactGraph([probe, alias]), {
+        probeExchangeId: oracleFactId(probe),
+      }).ok,
+      false,
+      p,
+    )
+  }
+})
+
+test('R3-05 BH4-08 review: victim GET share/visibility/verb links, bodies and method overrides still taint the anon window', () => {
+  for (const [target, body, hdr] of [
+    ['GET /api/notes/n1/share?with=public', '', undefined],
+    ['GET /api/notes/n1/unpublish', '', undefined],
+    ['GET /api/notes/n1?visibility=private', '', undefined],
+    ['GET /api/notes/n1?_method=DELETE', '', undefined],
+    ['GET /api/notes/n1', '', 'x-http-method-override: PATCH'],
+    ['GET /api/notes/n1', 'visibility=private', undefined],
+  ] as const) {
+    const f: FlowCanaryFact = {
+      ...victimFact('GET', '/x'),
+      requestTarget: target,
+      requestBytes: body,
+      ...(hdr ? { requestHeaderBytes: hdr } : {}),
+    }
+    assert.equal(flow(flowInput({ extra: [f] })), 'anon_window_tainted', target)
+  }
+  assert.equal(
+    flow(
+      flowInput({
+        extra: [{ ...victimFact('GET', '/x'), requestTarget: 'GET /api/notes?page=2' }],
+      }),
+    ),
+    'confirmed',
+  )
+})

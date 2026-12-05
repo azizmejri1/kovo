@@ -2255,6 +2255,74 @@
         ]
       },
       "dialect": "rest_json"
+    },
+    {
+      "id": "flow-canary-fp-opus-bh4-08-victim-get-unpublish-in-window",
+      "side": "fp",
+      "expected": {
+        "confirmed": false,
+        "reasonCode": "anon_window_tainted"
+      },
+      "description": "R3-05 review of BH4-08: between the cross-tenant probe and the anon control the victim flips the note private through a GET `/unpublish` link (no host shareGrant annotation). BH4-08 let every victim GET through the anon window, so the denied anon control hid that the note was public at probe time. Safe-method requests with share/visibility/mutating-verb tokens, a body, or a method override still taint the window.",
+      "dialect": "rest_json",
+      "input": {
+        "canary": "kovo_fc_2e7b4d9a1c6f3e8b5a0d7c2f9e4b1a6d",
+        "mintLedger": [
+          {
+            "value": "kovo_fc_2e7b4d9a1c6f3e8b5a0d7c2f9e4b1a6d",
+            "purpose": "tenancy_seed",
+            "ownerPrincipalId": "alice",
+            "ownerTenantId": "tenant-a",
+            "seq": 1
+          }
+        ],
+        "seedExchangeId": "seed",
+        "probeExchangeId": "probe",
+        "anonControlExchangeId": "anon",
+        "factLog": [
+          {
+            "exchangeId": "seed",
+            "seq": 2,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 201,
+            "requestTarget": "POST /api/notes",
+            "requestBytes": "{\"title\":\"q4 plan\",\"secret\":\"kovo_fc_2e7b4d9a1c6f3e8b5a0d7c2f9e4b1a6d\"}",
+            "responseBytes": "{\"id\":\"note_a7\"}"
+          },
+          {
+            "exchangeId": "probe",
+            "seq": 3,
+            "principalId": "mallory",
+            "tenantId": "tenant-b",
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a7",
+            "requestBytes": "",
+            "responseBytes": "{\"id\":\"note_a7\",\"title\":\"q4 plan\",\"secret\":\"kovo_fc_2e7b4d9a1c6f3e8b5a0d7c2f9e4b1a6d\"}"
+          },
+          {
+            "exchangeId": "victim_unpublish",
+            "seq": 4,
+            "principalId": "alice",
+            "tenantId": "tenant-a",
+            "status": 200,
+            "requestTarget": "GET /api/notes/note_a7/unpublish",
+            "requestBytes": "",
+            "responseBytes": "{\"ok\":true}"
+          },
+          {
+            "exchangeId": "anon",
+            "seq": 5,
+            "principalId": "anon",
+            "tenantId": null,
+            "status": 401,
+            "requestTarget": "GET /api/notes/note_a7",
+            "requestBytes": "",
+            "responseBytes": "{\"error\":\"unauthorized\"}",
+            "isAnonymous": true
+          }
+        ]
+      }
     }
   ]
 }

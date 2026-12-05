@@ -56,8 +56,12 @@ const ENT_HEX_RE = /&#x([0-9a-fA-F]{1,6});?/g, ENT_DEC_RE = /&#([0-9]{1,7});?/g
 
 const norm = (s: unknown): string => (typeof s === 'string' ? s.trim().toLowerCase() : '')
 const SAFE_READ_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS'])
-/** `<METHOD> <path>` with a safe read method; unparseable targets fail closed (not safe). */
-const isSafeReadTarget = (requestTarget: string): boolean => SAFE_READ_METHODS.has((requestTarget.trim().split(/\s+/, 1)[0] ?? '').toUpperCase())
+/** R3-05 (BH4-08 review): share/visibility/membership or mutating-verb tokens and method overrides on a safe-method request. */
+const SHARE_HINT_RE = /(?:shar|grant|invit|publi|visib|privat|access|acl|collab|join|accept|redeem|revok|transfer|assign|(?:^|[^a-z])add(?:[^a-z]|$))/i
+const VERB_HINT_RE = /(?:delet|remov|updat|creat|edit|enabl|disabl|archiv|restor|method|action)/i
+/** Bodiless `<METHOD> <path>` safe read without state hints; unparseable targets fail closed (not safe). */
+const isSafeRead = (r: Rec): boolean => SAFE_READ_METHODS.has((r.f.requestTarget.trim().split(/\s+/, 1)[0] ?? '').toUpperCase())
+  && !r.body.trim() && !SHARE_HINT_RE.test(r.f.requestTarget) && !VERB_HINT_RE.test(r.f.requestTarget) && !/method/i.test(r.hdr)
 const isAnon = (f: FlowCanaryFact): boolean => f.isAnonymous === true || ANON_IDS.has(norm(f.principalId))
 
 function bin(b: unknown): string | null {
@@ -218,7 +222,7 @@ export function evaluateFlowCanary(input: FlowCanaryInput): FlowCanaryVerdict {
     if (f.seq >= horizon) break
     const victimSide = norm(f.tenantId) === seedTenant || norm(f.principalId) === owner
     // BH4-08: only victim state changes (non-safe method or share/grant) taint the window; parallel safe reads do not.
-    if (victimSide && f.seq > lo && (f.shareGrant !== undefined || !isSafeReadTarget(f.requestTarget))) {
+    if (victimSide && f.seq > lo && (f.shareGrant !== undefined || !isSafeRead(r))) {
       return verdict('anon_window_tainted', 'victim acted between probe and anon', f.exchangeId)
     }
     const g = f.shareGrant

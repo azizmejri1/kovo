@@ -420,9 +420,9 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
     const seen = new Set<string>(), baselines: TenancyCanaryExchange[] = []
     for (const ex of attPool) {
       const ek = oracleFactId(ex); if (seen.has(ek) || ek === probeKey) continue; seen.add(ek)
-      // BH4-04: only pre-probe attacker reads can show prior visibility; a later crawl never retroactively vetoes.
-      if (!(ex.seq! < probe.seq!)) continue
       const ef = graph.exchangesById.get(ek); if (!ef || sameConcreteTarget(ef, probeFact)) continue
+      // BH4-04: a post-probe crawl never retroactively vetoes, except the probe's REST parent collection (a read cannot add to it).
+      if (ex.seq! > probe.seq! && !(ef.transport === 'rest' && ef.pathTemplate === probeFact.pathTemplate.replace(/\/[^/]+\/?$/, ''))) continue
       if (!isAnonExchange(ex) && normStr(ex.actorTenant) === attackerTenant && ef.isReadOperation && isHttp2xx(ef.status)
         && (rawResponseContainsCanary(ex, victimId) || dataPayloadContainsCanary(ex, ef, victimId))) {
         return fail('baseline_object_in_attacker_collection', 'object in attacker collection', { ...ev, antiReflectionPassed: true, publicVetoPassed: false })
