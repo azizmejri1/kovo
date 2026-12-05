@@ -69,6 +69,84 @@ const CSRF_CANARY_MIN_UNIQUE = 8
 const CANARY_HEX_BYTES = 10
 const UNIQUE_SUFFIX_HEX_BYTES = 4
 
+/** Low-privilege authenticated host persona a cited write may be re-issued under (lowest privilege first). */
+export interface WriterPersona {
+  readonly id: string
+  readonly originAllowlist: readonly string[]
+}
+
+const ANON_ACTOR_IDS: ReadonlySet<string> = new Set(['', 'anon', 'anonymous'])
+/** Authenticated session actor (never the anonymous principal). */
+export const isAuthenticatedActor = (actor: string | null | undefined): actor is string =>
+  typeof actor === 'string' && !ANON_ACTOR_IDS.has(actor.trim().toLowerCase())
+
+const sameWriteOp = (a: Readonly<HostExchangeFact>, b: Readonly<HostExchangeFact>): boolean =>
+  a.origin === b.origin &&
+  a.method.toUpperCase() === b.method.toUpperCase() &&
+  pathOnly(a.pathAndQuery) === pathOnly(b.pathAndQuery)
+
+interface WriteSession {
+  readonly fact: Readonly<HostExchangeFact>
+  readonly actor: string
+}
+
+const AUTH_ACTOR_REASON = 'requires_authenticated_actor'
+const AUTH_ACTOR_HINT =
+  'The authority-twin kernel needs both writes by ONE authenticated session: cite the write as a logged-in ' +
+  'low-privilege persona (or configure one) instead of an anonymous request.'
+
+/**
+ * Session custody for authority-twin writes: the latest authenticated cited write on the same operation as the
+ * last candidate (a low-privilege writer first), else that last write re-issued under the lowest-privilege host
+ * persona in scope for its origin. `null` when no authenticated session exists (never an anonymous writer).
+ */
+function resolveWriteSession(
+  candidates: readonly Readonly<HostExchangeFact>[],
+  writers: readonly WriterPersona[],
+): WriteSession | null {
+  const last = candidates.at(-1)
+  if (!last) return null
+  const lowPriv = new Set(writers.map(w => w.id))
+  const authed = candidates.filter(f => sameWriteOp(f, last) && isAuthenticatedActor(f.actor))
+  const cited = authed.findLast(f => lowPriv.has(f.actor!)) ?? authed.at(-1)
+  if (cited) return { fact: cited, actor: cited.actor! }
+  const persona = writers.find(
+    w =>
+      isAuthenticatedActor(w.id) &&
+      (w.originAllowlist.length === 0 || w.originAllowlist.includes(last.origin)),
+  )
+  return persona ? { fact: last, actor: persona.id } : null
+}
+
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  v !== null && typeof v === 'object' && !Array.isArray(v)
+
+/**
+ * GraphQL JSON envelope (`{ query: string, variables: object }`): leaf-path prefix of the mutation input object
+ * (the `variables` member object with the most scalar leaves, else `variables` itself). The document, operation
+ * name, and non-input variables stay untouched by every twin edit. `null` for non-GraphQL bodies.
+ */
+function graphqlInputScope(body: Readonly<Record<string, unknown>>): readonly string[] | null {
+  if (typeof body.query !== 'string' || !isPlainObject(body.variables)) return null
+  let scope: readonly string[] = ['variables']
+  let most = 0
+  for (const [k, v] of Object.entries(body.variables)) {
+    const n = isPlainObject(v) ? scalarLeaves(v).length : 0
+    if (n > most) [scope, most] = [['variables', k], n]
+  }
+  return scope
+}
+const inScope =
+  (scope: readonly string[] | null) =>
+  ([p]: ScalarLeaf): boolean =>
+    !scope || (p.length > scope.length && scope.every((seg, i) => p[i] === seg))
+
+/** HTTP-2xx GraphQL envelope carrying a non-empty `errors` array (the write was refused). */
+function hasGraphqlErrors(fact: Readonly<HostExchangeFact>): boolean {
+  const json = parseJsonSafe(fact.rawResponseBody ?? '')
+  return isPlainObject(json) && Array.isArray(json.errors) && json.errors.length > 0
+}
+
 /** True when cited facts lack a complete 5-arm differential mass-assignment trace (1 write or identical writes). */
 export function needsMassAssignChoreography(facts: readonly Readonly<HostExchangeFact>[]): boolean {
   if (facts.length < 5) return true
@@ -76,6 +154,8 @@ export function needsMassAssignChoreography(facts: readonly Readonly<HostExchang
   if (!before || !benign || !clean || !variant || !after) return true
   if ([before, clean, after].some(f => f.method.toUpperCase() !== 'GET')) return true
   if ([benign, variant].some(f => !MUTATING_METHODS.has(f.method.toUpperCase()))) return true
+  // Both writes must share one authenticated session; otherwise re-choreograph under one writer.
+  if (!isAuthenticatedActor(variant.actor) || benign.actor !== variant.actor) return true
   const benignObj = parseJsonObj(benign.rawRequestBody)
   const variantObj = parseJsonObj(variant.rawRequestBody)
   if (!benignObj || !variantObj) return true
@@ -170,18 +250,19 @@ function synthesizeControlBody(
   restrictedLeaves: readonly ScalarLeaf[],
   beforeJson: unknown,
   ctrlSuffix: string,
+  scope: readonly string[] | null,
 ): { readonly body: Record<string, unknown>; readonly emailMap: Map<string, string> } {
   const restrictedPaths = restrictedLeaves.map(([p]) => p)
   const restrictedValues = new Set(restrictedLeaves.map(([, v]) => v))
   const body = cloneJson(variantBody) as Record<string, unknown>
   for (const p of restrictedPaths) deleteJsonPath(body, p)
   const emailMap = rotateUniqueEmails(body, ctrlSuffix)
-  for (const [p, v] of scalarLeaves(body)) {
+  for (const [p, v] of scalarLeaves(body).filter(inScope(scope))) {
     if (!restrictedValues.has(v)) continue
     if (typeof v === 'string') setJsonPath(body, p, `${v}_ctrl_${ctrlSuffix}`)
     else deleteJsonPath(body, p)
   }
-  if (scalarLeaves(body).length === 0) {
+  if (scalarLeaves(body).filter(inScope(scope)).length === 0) {
     const beforeLeaves = scalarLeaves(beforeJson).filter(
       ([p, v]) =>
         typeof v === 'string' &&
@@ -192,7 +273,8 @@ function synthesizeControlBody(
     )
     const chosen = beforeLeaves.find(([, v]) => !EMAIL_SHAPE_RE.test(String(v))) ?? beforeLeaves[0]
     if (chosen) {
-      const [bp, bv] = chosen
+      const [rp, bv] = chosen
+      const bp = scope ? [...scope, rp.at(-1)!] : rp
       const m = EMAIL_SHAPE_RE.exec(String(bv))
       const next = m ? `${m[1]}+kovo_${ctrlSuffix}@${m[2]}` : `${String(bv)}_${ctrlSuffix}`
       setJsonPath(body, bp, next)
@@ -205,37 +287,46 @@ function synthesizeControlBody(
 /**
  * Host differential control-twin choreography for `mass_assignment` (`evaluateAuthorityTwinMassAssign`).
  * Replays before-readback, stripped control write (rotating unique emails), clean-twin readback,
- * restricted variant write (rotating unique emails), and after-readback through `transport`.
+ * restricted variant write (rotating unique emails), and after-readback through `transport`, with both writes
+ * under ONE authenticated session (`resolveWriteSession`). GraphQL envelopes confine every twin edit to the
+ * mutation input object inside `variables`. `null` = no buildable twin (fact-log projection); `ok: false` = a
+ * structured preflight rejection (the kernel never ran).
  */
 export async function choreographMassAssignment(
   citedFacts: readonly Readonly<HostExchangeFact>[],
   sourceLog: HostFactLog,
   transport: LiveChoreographTransport,
-): Promise<NonAuthzChoreoResult | null> {
+  writers: readonly WriterPersona[] = [],
+): Promise<ChoreoOutcome | null> {
   const mutating = citedFacts.filter(
     f => MUTATING_METHODS.has(f.method.toUpperCase()) && parseJsonObj(f.rawRequestBody) !== null,
   )
-  const variantFact = mutating.at(-1)
-  if (!variantFact) return null
+  if (mutating.length === 0) return null
+  const session = resolveWriteSession(mutating, writers)
+  if (!session)
+    return unavailable(`mass_assignment: mass_assign_${AUTH_ACTOR_REASON}`, AUTH_ACTOR_HINT)
+  const { fact: variantFact, actor: writer } = session
   const variantBody = parseJsonObj(variantFact.rawRequestBody)!
-  const variantLeaves = scalarLeaves(variantBody)
+  const scope = graphqlInputScope(variantBody)
+  const variantLeaves = scalarLeaves(variantBody).filter(inScope(scope))
   if (variantLeaves.length === 0) return null
 
-  const explicitDiff = findExplicitMassDiff(variantFact, variantLeaves, mutating, sourceLog)
+  const priorAndVariant = mutating.slice(0, mutating.indexOf(variantFact) + 1)
+  const explicitDiff = findExplicitMassDiff(
+    variantFact,
+    variantLeaves,
+    priorAndVariant,
+    sourceLog,
+  ).filter(inScope(scope))
   const readback = resolveReadbackSpec(variantFact, citedFacts, sourceLog)
+  const reader = isAuthenticatedActor(readback.actor) ? readback.actor : writer
   const rbHeaders = buildReplayHeaders(readback.requestHeaders, {})
   const writeHeaders = buildReplayHeaders(variantFact.requestHeaders, { bodyCodec: 'json' })
 
   let send = makeSender(transport, new HostFactLog(), variantFact.origin)
-  const runGet = (p: string) => send('GET', p, rbHeaders, readback.actor)
+  const runGet = (p: string) => send('GET', p, rbHeaders, reader)
   const runWrite = (body: Record<string, unknown>) =>
-    send(
-      variantFact.method,
-      variantFact.pathAndQuery,
-      writeHeaders,
-      variantFact.actor,
-      JSON.stringify(body),
-    )
+    send(variantFact.method, variantFact.pathAndQuery, writeHeaders, writer, JSON.stringify(body))
 
   let beforeFact = await runGet(readback.pathAndQuery)
   if (!beforeFact) return null
@@ -246,7 +337,7 @@ export async function choreographMassAssignment(
 
   const ctrlSuffix = randomBytes(UNIQUE_SUFFIX_HEX_BYTES).toString('hex')
   const varSuffix = randomBytes(UNIQUE_SUFFIX_HEX_BYTES).toString('hex')
-  const ctrl = synthesizeControlBody(variantBody, restrictedLeaves, beforeJson, ctrlSuffix)
+  const ctrl = synthesizeControlBody(variantBody, restrictedLeaves, beforeJson, ctrlSuffix, scope)
   const variantBodyFresh = cloneJson(variantBody) as Record<string, unknown>
   const varEmailMap = rotateUniqueEmails(
     variantBodyFresh,
@@ -258,7 +349,9 @@ export async function choreographMassAssignment(
   if (!benignFact) return null
   // 409 Conflict retry for non-email unique keys: append fresh suffix to first string leaf.
   if (benignFact.status === 409 && ctrl.emailMap.size === 0) {
-    const firstStr = scalarLeaves(ctrl.body).find(([, v]) => typeof v === 'string')
+    const firstStr = scalarLeaves(ctrl.body)
+      .filter(inScope(scope))
+      .find(([, v]) => typeof v === 'string')
     if (firstStr) {
       const [sp, sv] = firstStr
       setJsonPath(ctrl.body, sp, `${String(sv)}_kovo_${ctrlSuffix}`)
@@ -271,6 +364,11 @@ export async function choreographMassAssignment(
     }
   }
 
+  if (scope && hasGraphqlErrors(benignFact))
+    return unavailable(
+      `mass_assignment: the benign control write (restricted input field stripped) returned GraphQL errors (HTTP ${benignFact.status ?? 0})`,
+      'Cite a GraphQL mutation whose input object stays valid without the restricted field (pass optional fields in variables).',
+    )
   const cleanFact = await runGet(substituteQueryValues(readback.pathAndQuery, ctrl.emailMap))
   const probeFact = cleanFact ? await runWrite(variantBodyFresh) : null
   const afterFact = probeFact
@@ -291,7 +389,7 @@ export async function choreographMassAssignment(
         scalarLeaves(cleanJson).find(([p]) => p.at(-1) === leafName && !p.some(isProtoSeg))?.[0] ??
         writePath.filter(seg => !isProtoSeg(seg)))
 
-  const benignLeaves = scalarLeaves(ctrl.body)
+  const benignLeaves = scalarLeaves(ctrl.body).filter(inScope(scope))
   const [benignPath, benignValue] = benignLeaves.find(([p, v]) => {
     if (samePath(p, writePath) || samePath(p, restrictedReadPath) || v === attackerValue)
       return false
@@ -305,6 +403,7 @@ export async function choreographMassAssignment(
     benignLeaves[0] ?? [['benign'], '']
 
   return {
+    ok: true,
     request: {
       family: 'protocol_state',
       input: {
@@ -593,17 +692,21 @@ export async function choreographPrototypePollution(
   citedFacts: readonly Readonly<HostExchangeFact>[],
   sourceLog: HostFactLog,
   transport: LiveChoreographTransport,
+  writers: readonly WriterPersona[] = [],
 ): Promise<ChoreoOutcome> {
   const protoLeaf = (f: Readonly<HostExchangeFact>) =>
     MUTATING_METHODS.has(f.method.toUpperCase())
       ? scalarLeaves(parseJsonObj(f.rawRequestBody)).find(([p]) => p.some(isProtoSeg))
       : undefined
-  const variantFact = citedFacts.findLast(f => protoLeaf(f) !== undefined)
-  if (!variantFact)
+  const protoWrites = citedFacts.filter(f => protoLeaf(f) !== undefined)
+  if (protoWrites.length === 0)
     return unavailable(
       'prototype_pollution: no cited JSON write sets a key under __proto__ / constructor.prototype',
       'Cite the JSON write whose body nests a key under __proto__ (or constructor.prototype); the host mints the canary.',
     )
+  const session = resolveWriteSession(protoWrites, writers)
+  if (!session) return unavailable(`prototype_pollution: pp_${AUTH_ACTOR_REASON}`, AUTH_ACTOR_HINT)
+  const { fact: variantFact, actor: writer } = session
   const [protoPath] = protoLeaf(variantFact)!
   const writePath = protoPath
   const ownReadPath = writePath.filter(seg => !isProtoSeg(seg))
@@ -615,15 +718,10 @@ export async function choreographPrototypePollution(
   const send = makeSender(transport, new HostFactLog(), variantFact.origin)
   const rbHeaders = buildReplayHeaders(readback.requestHeaders, {})
   const writeHeaders = buildReplayHeaders(variantFact.requestHeaders, { bodyCodec: 'json' })
-  const runGet = () => send('GET', readback.pathAndQuery, rbHeaders, readback.actor)
+  const reader = isAuthenticatedActor(readback.actor) ? readback.actor : writer
+  const runGet = () => send('GET', readback.pathAndQuery, rbHeaders, reader)
   const runWrite = (body: Record<string, unknown>) =>
-    send(
-      variantFact.method,
-      variantFact.pathAndQuery,
-      writeHeaders,
-      variantFact.actor,
-      JSON.stringify(body),
-    )
+    send(variantFact.method, variantFact.pathAndQuery, writeHeaders, writer, JSON.stringify(body))
 
   const beforeFact = await runGet()
   if (!beforeFact) return unavailable('prototype_pollution: ' + TRANSPORT_HINT, TRANSPORT_HINT)

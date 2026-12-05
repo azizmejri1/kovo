@@ -27,6 +27,7 @@ import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import { attestSiblingRolePremise } from '../../discovery/audit/sibling-role-attestation.ts'
 import type { HostFactLog } from '../../host-fact-log.ts'
 import type { IntraTenantRolePremise } from '../../kernel/index.ts'
+import { isDefaultLowPrivPersona, rankPersonasLowestPrivFirst } from '../../persona-privilege.ts'
 import type { NamedSecret } from '../../redact.ts'
 import {
   isNonAuthzOracle,
@@ -299,6 +300,20 @@ function resolveHostRolePremises(
   return base
 }
 
+/** Low-privilege authenticated personas (lowest first) an anonymous authority-twin write may be re-issued under. */
+function lowPrivWriterPersonas(
+  personas: ReadonlyMap<string, ResolvedPersona>,
+): { id: string; originAllowlist: readonly string[] }[] {
+  return rankPersonasLowestPrivFirst([...personas.entries()], ([handle, p]) => ({
+    handle,
+    roleLabel: p.roleLabel,
+    privilege: p.privilege ?? null,
+    tenantRef: p.tenantRef ?? null,
+  }))
+    .filter(r => isDefaultLowPrivPersona(r.cls) && r.item[0] !== ANON_PRINCIPAL)
+    .map(({ item: [id, p] }) => ({ id, originAllowlist: p.originAllowlist }))
+}
+
 /** Every rejection leaves the tool with a non-empty `reason` (exact detail) and an actionable `nextHint`. */
 function withRejectionDetail(out: VerifyFindingOutcome): VerifyFindingOutcome {
   if (out.verified) return out
@@ -346,6 +361,7 @@ async function dispatchVerifyFinding(
       ...(deps.runId ? { runId: deps.runId } : {}),
       ...(deps.nonAuthzCustodyRequest ? { custodyRequest: deps.nonAuthzCustodyRequest } : {}),
       transport: deps.transport,
+      writerPersonas: lowPrivWriterPersonas(deps.personas),
       ...(deps.runScriptProof ? { runScriptProof: deps.runScriptProof } : {}),
       ...(deps.sink ? { sink: deps.sink } : {}),
       ...(deps.secrets ? { secrets: deps.secrets } : {}),

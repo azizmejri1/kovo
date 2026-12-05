@@ -52,6 +52,7 @@ import {
   choreographMassAssignment,
   choreographPrototypePollution,
   needsMassAssignChoreography,
+  type WriterPersona,
   type ChoreoOutcome,
 } from './non-authz-protocol-choreo.ts'
 import type { KernelEvaluationsEvent, KernelVerdictSettlement } from './trace-to-kernel.ts'
@@ -135,6 +136,8 @@ export interface VerifyNonAuthzInput {
   readonly custodyRequest?: NonAuthzCustodyRequest
   /** Optional broker transport for host differential-probe choreography (`mass_assignment`, `csrf`, `prototype_pollution`). */
   readonly transport?: LiveChoreographTransport
+  /** Low-privilege authenticated personas (lowest first) an anonymous cited authority-twin write is re-issued under. */
+  readonly writerPersonas?: readonly WriterPersona[]
   readonly runScriptProof?: NonAuthzScriptProofRunner
   readonly sink?: FindingSink
   readonly secrets?: readonly NamedSecret[]
@@ -618,7 +621,13 @@ export async function verifyNonAuthzFinding(
       input.oracle === 'mass_assignment' &&
       needsMassAssignChoreography(facts)
     ) {
-      const choreo = await choreographMassAssignment(facts, input.factLog, input.transport)
+      const choreo = await choreographMassAssignment(
+        facts,
+        input.factLog,
+        input.transport,
+        input.writerPersonas,
+      )
+      if (choreo && !choreo.ok) return choreographyUnavailable(input.oracle, choreo)
       if (choreo) {
         req = choreo.request
         facts = choreo.facts
@@ -626,9 +635,15 @@ export async function verifyNonAuthzFinding(
         req = buildNonAuthzCustodyFromFactLog(input.oracle, facts, input.runId)
       }
     } else if (input.oracle === 'csrf' || input.oracle === 'prototype_pollution') {
-      const choreograph = input.oracle === 'csrf' ? choreographCsrf : choreographPrototypePollution
       const choreo: ChoreoOutcome = input.transport
-        ? await choreograph(facts, input.factLog, input.transport)
+        ? input.oracle === 'csrf'
+          ? await choreographCsrf(facts, input.factLog, input.transport)
+          : await choreographPrototypePollution(
+              facts,
+              input.factLog,
+              input.transport,
+              input.writerPersonas,
+            )
         : {
             ok: false,
             reason: `${input.oracle}: no live transport for host choreography`,

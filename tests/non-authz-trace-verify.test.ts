@@ -122,6 +122,9 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
   const observedProfileBios: string[] = []
   const observedProbeContentTypes: string[] = []
   const boards = new Map<string, { title: string; polluted: Record<string, unknown> }>()
+  const GQL_DOC =
+    'mutation UpdateMember($id: ID!, $expectedVersion: Int!, $data: MemberInput!) { ok }'
+  const observedGqlWrites: Record<string, unknown>[] = []
 
   const sendJson = (res: ServerResponse, status: number, body: unknown) => {
     res.writeHead(status, { 'content-type': 'application/json' })
@@ -293,6 +296,27 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
           return sendJson(res, 200, { ...acct })
         }
       }
+      if (route === 'gql') {
+        if (!authed) return sendJson(res, 401, { error: 'unauthenticated' })
+        const acct = accounts.get(fam!) ?? { name: 'Victim', role: 'user', bio: 'initial' }
+        accounts.set(fam!, acct)
+        if (req.method === 'GET') return sendJson(res, 200, { data: { me: { ...acct } } })
+        const body = await readJsonBody(req)
+        observedGqlWrites.push(body)
+        const vars = body.variables as Record<string, unknown> | undefined
+        const data = vars?.data as Record<string, unknown> | undefined
+        // GraphQL validation: document, non-input variables, and the input object must all stay well-formed.
+        const valid =
+          body.query === GQL_DOC &&
+          vars?.id === 'mem-1' &&
+          typeof vars.expectedVersion === 'number' &&
+          typeof data?.name === 'string' &&
+          (fam !== 'gql-strict' || typeof data.role === 'string')
+        if (!valid) return sendJson(res, 200, { errors: [{ message: 'validation failed' }] })
+        acct.name = data!.name as string
+        if (fam === 'v' && typeof data!.role === 'string') acct.role = data!.role
+        return sendJson(res, 200, { data: { updateMember: { ...acct } } })
+      }
       sendJson(res, 404, { error: 'not_found' })
     })
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -451,6 +475,164 @@ describe('non-authz host differential choreography: mass_assignment & csrf loopb
         assert.equal(verdict.failureCode, 'authority_twin_mass_assign_restricted_not_persisted')
       }
     }
+  })
+
+  const writePrincipals =
+    (inner: LiveChoreographTransport, seen: string[]): LiveChoreographTransport =>
+    async req => {
+      if (req.method !== 'GET') seen.push(req.principalId ?? 'anon')
+      return inner(req)
+    }
+
+  test('mass_assignment: anon + authenticated cited writes re-issue both twins under the authenticated writer — TP confirms, 0 FP', async () => {
+    for (const fam of ['v', 'c'] as const) {
+      accounts.set(fam, { name: 'Victim', role: 'user', bio: 'initial' })
+      const seen: string[] = []
+      const log = new HostFactLog()
+      const write = (id: string, actor: string | null) =>
+        log.recordExchange({
+          exchangeId: id,
+          origin,
+          method: 'PATCH',
+          pathAndQuery: `/${fam}/users/me`,
+          status: actor ? 200 : 401,
+          requestHeaders: { 'content-type': 'application/json' },
+          responseHeaders: { 'content-type': 'application/json' },
+          rawRequestBody: JSON.stringify({ name: 'Mallory B', role: 'admin' }),
+          rawResponseBody: JSON.stringify(actor ? { name: 'Mallory B' } : { error: 'x' }),
+          actor,
+        })
+      // Script-run shape: the authenticated member write, then the anonymous write last.
+      write(`ex-ma-member-${fam}`, 'org_a_member')
+      write(`ex-ma-anon-${fam}`, null)
+      const verdict = await verifyNonAuthzFinding({
+        oracle: 'mass_assignment',
+        factLog: log,
+        exchangeIds: [`ex-ma-member-${fam}`, `ex-ma-anon-${fam}`],
+        transport: writePrincipals(makeTransport(), seen),
+      })
+      assert.deepEqual(seen, ['org_a_member', 'org_a_member'])
+      if (fam === 'v') assert.equal(verdict.verified, true, JSON.stringify(verdict))
+      else {
+        assert.equal(verdict.verified, false)
+        assert.equal(verdict.failureCode, 'authority_twin_mass_assign_restricted_not_persisted')
+      }
+    }
+  })
+
+  test('mass_assignment: anon-only cited write uses a low-priv writer persona, else fails closed with a structured preflight', async () => {
+    const anonOnly = (fam: string) => {
+      const log = new HostFactLog()
+      log.recordExchange({
+        exchangeId: `ex-ma-anononly-${fam}`,
+        origin,
+        method: 'PATCH',
+        pathAndQuery: `/${fam}/users/me`,
+        status: 401,
+        requestHeaders: { 'content-type': 'application/json' },
+        responseHeaders: { 'content-type': 'application/json' },
+        rawRequestBody: JSON.stringify({ name: 'Mallory B', role: 'admin' }),
+        rawResponseBody: JSON.stringify({ error: 'unauthenticated' }),
+        actor: null,
+      })
+      return log
+    }
+    const writerPersonas = [{ id: 'org_a_member', originAllowlist: [origin] }]
+    for (const fam of ['v', 'c'] as const) {
+      accounts.set(fam, { name: 'Victim', role: 'user', bio: 'initial' })
+      const seen: string[] = []
+      const verdict = await verifyNonAuthzFinding({
+        oracle: 'mass_assignment',
+        factLog: anonOnly(fam),
+        exchangeIds: [`ex-ma-anononly-${fam}`],
+        transport: writePrincipals(makeTransport(), seen),
+        writerPersonas,
+      })
+      assert.deepEqual(seen, ['org_a_member', 'org_a_member'])
+      if (fam === 'v') assert.equal(verdict.verified, true, JSON.stringify(verdict))
+      else
+        assert.ok(
+          !verdict.verified &&
+            verdict.failureCode === 'authority_twin_mass_assign_restricted_not_persisted',
+        )
+    }
+    const seen: string[] = []
+    const none = await verifyNonAuthzFinding({
+      oracle: 'mass_assignment',
+      factLog: anonOnly('v'),
+      exchangeIds: ['ex-ma-anononly-v'],
+      transport: writePrincipals(makeTransport(), seen),
+      writerPersonas: [{ id: 'org_a_member', originAllowlist: ['https://other.example.invalid'] }],
+    })
+    assert.equal(none.verified, false)
+    assert.equal(none.failureCode, 'mass_assignment_choreography_unavailable')
+    assert.ok(!none.verified && /mass_assign_requires_authenticated_actor/.test(none.reason ?? ''))
+    assert.ok(!none.verified && none.nextHint.length > 0)
+    assert.equal(seen.length, 0)
+  })
+
+  test('mass_assignment: GraphQL benign twin strips only the input-object field, keeping document and variables valid', async () => {
+    const gqlLog = (fam: string) => {
+      const log = new HostFactLog()
+      log.recordExchange({
+        exchangeId: `ex-gql-${fam}`,
+        origin,
+        method: 'POST',
+        pathAndQuery: `/${fam}/gql`,
+        status: 200,
+        requestHeaders: { 'content-type': 'application/json' },
+        responseHeaders: { 'content-type': 'application/json' },
+        rawRequestBody: JSON.stringify({
+          query: GQL_DOC,
+          variables: {
+            id: 'mem-1',
+            expectedVersion: 3,
+            data: { name: 'Mallory B', role: 'ADMIN' },
+          },
+        }),
+        rawResponseBody: JSON.stringify({ data: { updateMember: { name: 'Mallory B' } } }),
+        actor: 'org_a_member',
+      })
+      return log
+    }
+    for (const fam of ['v', 'c'] as const) {
+      accounts.set(fam, { name: 'Victim', role: 'user', bio: 'initial' })
+      observedGqlWrites.length = 0
+      const verdict = await verifyNonAuthzFinding({
+        oracle: 'mass_assignment',
+        factLog: gqlLog(fam),
+        exchangeIds: [`ex-gql-${fam}`],
+        transport: makeTransport(),
+      })
+      assert.equal(observedGqlWrites.length, 2)
+      const [benign, probe] = observedGqlWrites as Array<{
+        query: string
+        variables: { id: string; expectedVersion: number; data: Record<string, unknown> }
+      }>
+      assert.equal(benign!.query, GQL_DOC)
+      assert.equal(benign!.variables.id, 'mem-1')
+      assert.equal(benign!.variables.expectedVersion, 3)
+      assert.equal(typeof benign!.variables.data.name, 'string')
+      assert.equal(benign!.variables.data.role, undefined)
+      assert.equal(probe!.query, GQL_DOC)
+      assert.equal(probe!.variables.data.role, 'ADMIN')
+      // The benign control is now accepted; the twin never confirms on the clean target (0 FP).
+      assert.ok(
+        verdict.verified ||
+          verdict.failureCode !== 'authority_twin_mass_assign_benign_control_failed',
+      )
+      if (fam === 'c') assert.equal(verdict.verified, false)
+    }
+    accounts.set('gql-strict', { name: 'Victim', role: 'user', bio: 'initial' })
+    const strict = await verifyNonAuthzFinding({
+      oracle: 'mass_assignment',
+      factLog: gqlLog('gql-strict'),
+      exchangeIds: ['ex-gql-gql-strict'],
+      transport: makeTransport(),
+    })
+    assert.equal(strict.verified, false)
+    assert.equal(strict.failureCode, 'mass_assignment_choreography_unavailable')
+    assert.ok(!strict.verified && /GraphQL errors/.test(strict.reason ?? ''))
   })
 
   test('csrf: injects host-minted high-entropy token into low-entropy leaf — confirms on vuln, 0 FP on Origin/token/bearer twins', async () => {
