@@ -121,8 +121,11 @@ function resolvePageRoute(chunkRoute: string | undefined, htmlPageRoute: string 
   return t.length === h.length && t.every((seg, i) => seg.startsWith(':') ? Boolean(h[i]) : seg === h[i]) ? htmlPageRoute : chunkRoute
 }
 
-/** C10-A: high-value first-party App Router pages fetched per Next.js origin before the JS pass. */
-export const MAX_NEXT_PAGE_SEEDS_PER_ORIGIN = 12
+/**
+ * C10-A: high-value first-party App Router pages fetched per Next.js origin before the JS pass. Authenticated dashboards
+ * spread their Server Actions over dozens of pages; the per-origin request budget (`shouldStop`) is the physical guard.
+ */
+export const MAX_NEXT_PAGE_SEEDS_PER_ORIGIN = 48
 const MAX_PAGE_WALK_ENTRIES = 8_000, MAX_PAGE_WALK_DEPTH = 14, MAX_PAGE_FILE_BYTES = 96_000, MAX_REPO_PAGE_SEEDS = 400
 const PAGE_WALK_SKIP_DIRS: ReadonlySet<string> = new Set(['node_modules', '.git', '.next', 'dist', 'build', 'out', 'coverage', 'vendor', '.turbo', '.vercel', '.cache'])
 const APP_PAGE_FILE_RE = /^page\.(?:tsx|ts|jsx|js|mdx)$/
@@ -562,17 +565,38 @@ export class NextServerActionLedger {
     const key = input.reposDir ?? ''
     if (!this.repoPageSeeds.has(key)) this.repoPageSeeds.set(key, discoverAppRouterPageSeeds(input.reposDir))
     const repoSeeds = this.repoPageSeeds.get(key)!, max = MAX_NEXT_PAGE_SEEDS_PER_ORIGIN
-    const visitedRoutes = new Set<string>(), concreteUrls: string[] = []
-    // Pass 1 visits what is concrete now; pass 2 visits `:param` templates materialized from URLs learned in pass 1.
-    for (let pass = 0; pass < 2 && visitedRoutes.size < max; pass += 1) {
-      const routes = selectNextPageSeeds({ ...input, repoSeeds, concreteUrls, exclude: visitedRoutes, max: max - visitedRoutes.size })
+    const visitedRoutes = new Set<string>(), excluded = new Set<string>(), concreteUrls: string[] = []
+    const visit = async (route: string): Promise<number> => {
+      visitedRoutes.add(route)
+      excluded.add(route)
+      let added = 0
+      for (const url of (await input.visit(route)) ?? []) {
+        if (!url || concreteUrls.includes(url)) continue
+        concreteUrls.push(url)
+        added += 1
+        // A landed URL (redirect target / final URL) was already fetched by this visit: never re-select it as a seed.
+        const landed = url.split(/[?#]/, 1)[0]!.replace(/\/+$/, '')
+        if (landed) excluded.add(landed)
+      }
+      return added
+    }
+    // Each pass visits what is concrete now; `:param` templates materialize from authenticated URLs learned by earlier
+    // passes (e.g. `/` -> `/<tenant>/<scope>/...`), so passes repeat while new URLs arrive and page budget remains.
+    let rootProbed = false
+    while (visitedRoutes.size < max && !input.shouldStop()) {
+      const routes = selectNextPageSeeds({ ...input, repoSeeds, concreteUrls, exclude: excluded, max: max - visitedRoutes.size })
+      let learned = 0
       for (const route of routes) {
         if (input.shouldStop()) break
-        visitedRoutes.add(route)
-        const learned = await input.visit(route)
-        for (const url of learned ?? []) if (url && !concreteUrls.includes(url)) concreteUrls.push(url)
+        learned += await visit(route)
       }
-      if (input.shouldStop() || concreteUrls.length === 0) break
+      if (learned > 0 || input.shouldStop()) continue
+      // Nothing concrete learned yet while `:param` page templates stay unbound: the authenticated landing page's
+      // redirect target is the canonical source of the session's tenant/scope ids (visited once, then re-select).
+      const unbound = repoSeeds.some(seed => !materializeAppRouterRoute(seed.route, { concreteUrls: [...concreteUrls, ...input.links] }))
+      if (rootProbed || !unbound) break
+      rootProbed = true
+      if ((await visit(liveNextPrefix(input.origin.trim().toLowerCase(), input.scripts) ?? '/')) === 0) break
     }
     this.pageSeedsVisited += visitedRoutes.size
     return visitedRoutes.size
@@ -599,7 +623,8 @@ export class NextServerActionLedger {
           kind: 'note',
           origin,
           summary: `Next.js Server Actions on ${origin} (invoke via the page route + Next-Action header): ${lines.join('; ')}${hints.length > 12 ? `; +${hints.length - 12} more` : ''}`,
-          data: { subkind: 'next_server_actions', origin, actions: hints.slice(0, 40) },
+          // Every ledger hint (already bounded by MAX_NEXT_ACTIONS_PER_ORIGIN; overflow counted as `dropped`).
+          data: { subkind: 'next_server_actions', origin, actions: hints },
           sourceOrigins: [origin],
         })
         facts += 1

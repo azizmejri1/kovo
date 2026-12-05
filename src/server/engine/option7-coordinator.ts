@@ -9,6 +9,7 @@
 import { createHash } from 'node:crypto'
 import type { HostFactLog } from '../host-fact-log.ts'
 import { createHostFactLog } from '../verify/compiler/trace-to-kernel.ts'
+import { extractRouteGuardIR, type RouteGuardIRRecord } from '../discovery/route-ir/index.ts'
 import {
   resolveBranchEconomyBudgets,
   resolveV9GlobalTurnBudget,
@@ -258,6 +259,8 @@ class SwarmEngineSession implements Option7ToolContext {
         ...(this.deps.policyLeads ? { policyLeads: this.deps.policyLeads } : {}),
         ...(this.deps.sdlOperations ? { sdlOperations: this.deps.sdlOperations } : {}),
         ...(this.deps.runtimeServerActions ? { serverActions: this.deps.runtimeServerActions } : {}),
+        // Static App Router route handlers + page-bound `'use server'` actions (paired with live ids by export name).
+        staticRoutes: this.runStaticRouteIR(),
         // Turn-1 parity with `--no-llm`: the sweep's tenant-header planner merges ledger-observed names, and the kernel
         // binds the session's full host role premises (not only the missing-guard leads).
         ...(this.deps.personaLedger
@@ -532,6 +535,33 @@ class SwarmEngineSession implements Option7ToolContext {
       return { report, brief: renderAuthXRayBrief(report) }
     } catch (err) {
       return { report: null, brief: '', error: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
+  /** Bounded, syntax-only route IR over the attached repo (static handlers + `'use server'` actions with `file:line`). */
+  private runStaticRouteIR(): readonly RouteGuardIRRecord[] {
+    const repoDir = (typeof this.deps.repoDir === 'string' ? this.deps.repoDir.trim() : '') || this.authXRayState.report?.repoDir
+    if (!repoDir) return []
+    const startedAt = this.now()
+    try {
+      const ir = extractRouteGuardIR({ root: repoDir, ...(this.deps.signal ? { signal: this.deps.signal } : {}) })
+      this.deps.onEvent?.('swarm.knowledge_index.static_routes', `Route IR indexed ${ir.records.length} static operation(s)`, {
+        records: ir.records.length,
+        http: ir.records.filter(r => r.protocol === 'http').length,
+        serverActions: ir.records.filter(r => r.protocol === 'server_action').length,
+        filesScanned: ir.filesScanned,
+        unboundServerActions: ir.diagnostics.unboundServerActions,
+        parseFailures: ir.diagnostics.parseFailures,
+        truncated: ir.truncated,
+        durationMs: this.now() - startedAt,
+      })
+      return ir.records
+    } catch (err) {
+      this.deps.onEvent?.('swarm.knowledge_index.static_routes_failed', 'Route IR extraction failed; static routes not indexed', {
+        error: (err instanceof Error ? err.name : 'Error'),
+        durationMs: this.now() - startedAt,
+      })
+      return []
     }
   }
 

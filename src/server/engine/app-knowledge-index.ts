@@ -22,6 +22,8 @@ import {
   type MissingRoleGuardLead,
 } from '../discovery/audit/policy-model-extractor.ts'
 import type { CodeGraphStats, RouteHandlerBinding } from '../discovery/graph/code-graph-port.ts'
+import type { RouteGuardIRRecord } from '../discovery/route-ir/index.ts'
+import { pairStaticServerActions, staticHttpRoutes } from './app-knowledge-static-ops.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
 import { resolveGraphqlSurface, type GraphqlOperationAtMount } from './matrix-sweep-graphql-ops.ts'
 import { enrichMatrixSweepRoutes } from './matrix-sweep-route-enrichment.ts'
@@ -72,6 +74,8 @@ export interface AppKnowledgeIndexInput {
   readonly policyLeads?: readonly MissingRoleGuardLead[]
   readonly sdlOperations?: readonly GraphqlSdlOperation[]
   readonly serverActions?: readonly RuntimeServerAction[]
+  /** Static route-IR records (App Router `route.ts` / HTTP handlers + page-bound `'use server'` actions, with `file:line`). */
+  readonly staticRoutes?: readonly RouteGuardIRRecord[]
   readonly codeGraph?: {
     readonly stats: CodeGraphStats
     readonly routeHandlers?: readonly RouteHandlerBinding[]
@@ -160,6 +164,17 @@ function collectDrafts(input: AppKnowledgeIndexInput, surface: ProtocolSurface):
       summary: `${r.service} ${r.method} ${r.path} guards=${guards}`,
     })
   }
+  // Route-IR HTTP handlers (App Router `route.ts`, Pages API, mounted routers) the AuthXRay pass did not already list.
+  for (const r of staticHttpRoutes(input.staticRoutes, input.authXRay?.routes ?? [])) {
+    drafts.push({
+      id: `ir:${r.sourceFile}:${r.line}:${r.opKey}`,
+      kind: 'static_route',
+      method: r.method,
+      pathTemplate: r.pathTemplate,
+      ...at(r.sourceFile, r.line),
+      summary: `${r.framework} ${r.method} ${r.pathTemplate} guards=${r.guardChain.join(',') || 'none'}`,
+    })
+  }
   for (const a of input.authXRay?.asymmetries ?? []) {
     const summary = `${a.severity} ${a.kind}: ${a.method} ${a.path} lacks ${a.expectedGuard} (${a.peerEnforcedCount}/${a.peerTotalCount} peers)`
     drafts.push({
@@ -224,18 +239,22 @@ function collectDrafts(input: AppKnowledgeIndexInput, surface: ProtocolSurface):
       summary: `tenant-context header ${h.headerName} read in ${h.files.length} file(s)${hints}`,
     })
   }
-  for (const a of input.serverActions ?? []) {
+  const actionSources = pairStaticServerActions(input.serverActions ?? [], input.staticRoutes)
+  for (const { action: a, source: src } of actionSources.live) {
     const page = a.pageRoute ?? a.pagePath
+    const name = a.exportName ?? a.actionId.slice(0, 12) // kovo-cap: render:action-id-excerpt
     drafts.push({
       id: `action:${a.actionId}`,
       kind: 'server_action',
       origin: a.origin,
       pathTemplate: page,
       ...(page ? { module: routeModuleOf(`${page}#next-action:${a.actionId}`) } : {}),
+      ...(src ? at(src.file, src.line) : {}),
       symbol: a.exportName,
-      summary: `server action ${a.exportName ?? a.actionId.slice(0, 12) /* kovo-cap: render:action-id-excerpt */}${page ? ` on ${page}` : ''}`,
+      summary: `server action ${name}${page ? ` on ${page}` : ''}${src ? ` (source ${src.file}:${src.line})` : ''}`,
     })
   }
+  for (const d of actionSources.sourceOnly) drafts.push({ ...d, kind: 'server_action' })
   for (const h of input.codeGraph?.routeHandlers ?? []) {
     const summary = `${h.framework} ${h.method} ${h.path} -> ${h.handler} mw=${h.middleware.length}`
     drafts.push({
@@ -342,7 +361,10 @@ function renderArchitectureMap(
   }
   const sdl = stats.byKind.sdl_operation ?? 0
   const actions = stats.byKind.server_action ?? 0
-  if (sdl + actions > 0) lines.push(`graphql operations: ${sdl}; server actions: ${actions}`)
+  const liveActions = entries.filter(e => e.kind === 'server_action' && e.id.startsWith('action:')).length
+  if (sdl + actions > 0) {
+    lines.push(`graphql operations: ${sdl}; server actions: ${actions} (${liveActions} with a live Next-Action id)`)
+  }
   lines.push('Use repo_search for details; static entries are hypotheses until verified live.')
   let out = ''
   for (const line of lines) {

@@ -17,6 +17,11 @@ import { join } from 'node:path'
 import { after, describe, it } from 'node:test'
 import type { GraphqlSdlOperation } from '../src/server/discovery/audit/data-access-obligations.ts'
 import {
+  extractNextChunkMapUrls,
+  NextServerActionLedger,
+} from '../src/server/discovery/nextjs-server-actions.ts'
+import { extractRouteGuardIR } from '../src/server/discovery/route-ir/index.ts'
+import {
   bindServerActionsToPolicyLeads,
   type MissingRoleGuardLead,
 } from '../src/server/discovery/audit/policy-model-extractor.ts'
@@ -464,5 +469,152 @@ describe('Turn-1 briefing tRPC surface (every discovery route form)', () => {
     assert.ok(index.turnOneBriefing.includes('mutation document.deleteDocument -> POST'))
     const session = buildProtocolSurface({ routes, repoDir: trpcRepo })
     assert.deepEqual(session.trpcProcedures, index.surface.trpcProcedures)
+  })
+})
+
+describe('authenticated Next.js Server Action harvest + static route/action knowledge index', () => {
+  const nextRepo = mkdtempSync(join(tmpdir(), 'kovo-next-static-'))
+  const files: Record<string, string> = {
+    'app/(app)/scopes/[scopeId]/settings/actions.ts': [
+      "'use server'",
+      'export async function renameScopeAction(input: { scopeId: string; name: string }) {',
+      '  return input',
+      '}',
+      'export const revokeScopeKeyAction = async (input: { keyId: string }) => input',
+      '',
+    ].join('\n'),
+    'app/(app)/scopes/[scopeId]/settings/page.tsx': [
+      "import { renameScopeAction, revokeScopeKeyAction } from './actions'",
+      'export default function Page() {',
+      '  return <form action={renameScopeAction}><button formAction={revokeScopeKeyAction} /></form>',
+      '}',
+      '',
+    ].join('\n'),
+    'app/api/v1/items/route.ts':
+      'export async function GET() { return Response.json([]) }\nexport async function POST() { return Response.json({}) }\n',
+    'app/api/v1/hooks/[hookId]/route.ts': 'export async function DELETE() { return new Response(null) }\n',
+  }
+  for (const [rel, body] of Object.entries(files)) {
+    mkdirSync(join(nextRepo, rel, '..'), { recursive: true })
+    writeFileSync(join(nextRepo, rel), body)
+  }
+  after(() => rmSync(nextRepo, { recursive: true, force: true }))
+
+  const hex = (n: number) => n.toString(16).padStart(40, '0')
+  const ref = (id: string, name: string) =>
+    `(0,n.createServerReference)("${id}",n.callServer,void 0,n.findSourceMapURL,"${name}")`
+  const PUBLIC_ID = hex(1)
+  const RENAME_ID = hex(2)
+  const LAZY_ID = hex(3)
+
+  it('follows the authenticated landing redirect + webpack chunk map to actions absent from the public page', async () => {
+    // Anonymous landing page: one public action. Authenticated pages and their lazily loaded chunks hold the rest.
+    const chunks: Record<string, string> = {
+      '/_next/static/chunks/app/page-pub.js': ref(PUBLIC_ID, 'subscribeNewsletterAction'),
+      '/_next/static/chunks/app/(app)/scopes/[scopeId]/settings/page-s1.js': ref(RENAME_ID, 'renameScopeAction'),
+      '/_next/static/chunks/812.ab12cd34.js': ref(LAZY_ID, 'revokeScopeKeyAction'),
+    }
+    const runtime =
+      'r.u=e=>"static/chunks/"+({}[e]||e)+"."+{812:"ab12cd34"}[e]+".js"'
+    const pages: Record<string, { redirect?: string; scripts: string[]; body: string }> = {
+      '/': { redirect: '/scopes/sc-7/overview', scripts: [], body: '' },
+      '/scopes/sc-7/settings': {
+        scripts: ['/_next/static/chunks/app/(app)/scopes/[scopeId]/settings/page-s1.js'],
+        body: `<script>${runtime}</script>`,
+      },
+    }
+    const ledger = new NextServerActionLedger()
+    const O2 = 'http://next.local'
+    const publicChunk = '/_next/static/chunks/app/page-pub.js'
+    ledger.add({ origin: O2, pageRoute: '/', chunkPath: publicChunk, code: chunks[publicChunk]! })
+    const visited: string[] = []
+    const n = await ledger.visitPageSeeds({
+      origin: O2,
+      origins: [O2],
+      reposDir: nextRepo,
+      scripts: ['/_next/static/chunks/main-app.js'],
+      links: [],
+      shouldStop: () => false,
+      visit: async route => {
+        visited.push(route)
+        const page = pages[route]
+        if (!page) return []
+        const queued = [...page.scripts, ...extractNextChunkMapUrls(page.body)]
+        for (const chunkPath of queued) {
+          const code = chunks[chunkPath]
+          if (code) ledger.add({ origin: O2, pageRoute: route, chunkPath, code })
+        }
+        return page.redirect ? [page.redirect] : [route]
+      },
+    })
+    // `:scopeId` stayed unbound until the authenticated landing redirect supplied it; then the settings page was visited.
+    assert.deepEqual(visited, ['/', '/scopes/sc-7/settings'])
+    assert.equal(n, 2)
+    const byName = new Map(ledger.hints().map(h => [h.exportName, h]))
+    assert.equal(byName.get('renameScopeAction')?.actionId, RENAME_ID)
+    assert.equal(byName.get('renameScopeAction')?.pageRoute, '/scopes/sc-7/settings')
+    assert.equal(byName.get('revokeScopeKeyAction')?.actionId, LAZY_ID, 'webpack chunk-map chunk harvested')
+    assert.equal(byName.get('revokeScopeKeyAction')?.pageRoute, '/scopes/sc-7/settings')
+    assert.equal(ledger.hints().length, 3)
+  })
+
+  it('persists every ledger action in the fact (no 40-action slice) so the coordinator sees the full harvest', () => {
+    const ledger = new NextServerActionLedger()
+    const code = Array.from({ length: 30 }, (_, i) => ref(hex(100 + i), `act${i}Action`)).join(';')
+    for (let c = 0; c < 2; c += 1) {
+      ledger.add({ origin: O, code: code.replaceAll('"00000000', `"${c}0000000`) })
+    }
+    const facts: Array<{ data: { actions: unknown[] } }> = []
+    const storage = {
+      run: () => ({ id: 'run_1' }),
+      worker: () => ({ id: 'w_1' }),
+      addFact: (_r: unknown, _w: unknown, fact: { data: { actions: unknown[] } }) => facts.push(fact),
+      event: () => undefined,
+    }
+    assert.equal(ledger.flush(storage as never, 'run_1', 'w_1'), 1)
+    assert.equal(facts[0]!.data.actions.length, 60)
+  })
+
+  it('indexes static route handlers + source-only actions even when AuthXRay routes are sparse', () => {
+    const ir = extractRouteGuardIR({ root: nextRepo })
+    const xray = analyzeRepoAuthXRay(nextRepo)
+    assert.equal(xray.routes.length, 0, 'fixture reproduces the sparse AuthXRay route set')
+    const sparse = buildAppKnowledgeIndex({ routes: [route('GET', '/healthz')], authXRay: xray })
+    assert.equal(sparse.stats.byKind.static_route ?? 0, 0)
+    const index = buildAppKnowledgeIndex({ routes: [route('GET', '/healthz')], authXRay: xray, staticRoutes: ir.records })
+    const statics = index.entries
+      .filter(e => e.kind === 'static_route')
+      .map(e => `${e.method} ${e.pathTemplate} ${e.file}:${e.line}`)
+      .sort()
+    assert.deepEqual(statics, [
+      'DELETE /api/v1/hooks/:hookId app/api/v1/hooks/[hookId]/route.ts:1',
+      'GET /api/v1/items app/api/v1/items/route.ts:1',
+      'POST /api/v1/items app/api/v1/items/route.ts:2',
+    ])
+    const actions = index.entries.filter(e => e.kind === 'server_action')
+    assert.deepEqual(actions.map(e => e.symbol).sort(), ['renameScopeAction', 'revokeScopeKeyAction'])
+    assert.ok(actions.every(e => e.pathTemplate === '/scopes/:scopeId/settings' && e.file?.endsWith('settings/actions.ts')))
+    assert.ok(index.architectureMap.includes('server actions: 2 (0 with a live Next-Action id)'), index.architectureMap)
+  })
+
+  it('pairs static `use server` exports with harvested live Next-Action ids by export name', () => {
+    const ir = extractRouteGuardIR({ root: nextRepo })
+    const live: RuntimeServerAction[] = [
+      { origin: O, actionId: RENAME_ID, exportName: 'renameScopeAction', pageRoute: '/scopes/sc-7/settings' },
+      { origin: O, actionId: hex(9) },
+    ]
+    const index = buildAppKnowledgeIndex({ routes: [route('GET', '/healthz')], serverActions: live, staticRoutes: ir.records })
+    const actions = index.entries.filter(e => e.kind === 'server_action')
+    const rename = actions.filter(e => e.symbol === 'renameScopeAction')
+    assert.equal(rename.length, 1, 'a paired static export is not duplicated as a source-only entry')
+    assert.equal(rename[0]!.id, `action:${RENAME_ID}`)
+    assert.equal(rename[0]!.file, 'app/(app)/scopes/[scopeId]/settings/actions.ts')
+    assert.equal(rename[0]!.line, 2)
+    assert.ok(rename[0]!.summary.includes('source app/(app)/scopes/[scopeId]/settings/actions.ts:2'))
+    const revoke = actions.find(e => e.symbol === 'revokeScopeKeyAction')
+    assert.ok(revoke?.id.startsWith('action-src:'), 'unpaired static export stays indexed as source-only')
+    assert.ok(revoke!.summary.includes('source only'))
+    assert.ok(actions.some(e => e.id === `action:${hex(9)}` && !e.file), 'unnamed live id never guesses a source')
+    assert.equal(actions.length, 3)
   })
 })
