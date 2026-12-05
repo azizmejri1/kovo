@@ -284,7 +284,7 @@ describe('7: audit-corroborated coordinator / C12 / discovery seams', () => {
       assert.ok(specs.length >= 1, 'the stuck authz lead was handed to the run compiler (was: compiler_unavailable, never proven)')
       const finding = result.confirmedFindings.find(f => f.findingId === 'f_tier2_seam')
       assert.ok(finding, 'the Tier-2 confirmation is a run finding')
-      assert.equal(finding.draftId, 'tier2_hypothesis_tenancy_read')
+      assert.equal(finding.draftId, 'hypothesis_tenancy_canary', 'recorded by the same recorder as a model prove_hypothesis call')
       assert.equal(finding.invariantKind, 'tenant_isolation')
       assert.deepEqual(finding.terminal, { origin: HTTPS_ORIGIN, method: 'GET', path: '/api/items/{id}', impactTier: 'read_disclosure' })
       assert.ok(toolResults.some(c => parseToolSummary(c)?.alreadyConfirmed === true), 'a later branch is told the endpoint is already confirmed (confirmed-endpoint ledger)')
@@ -329,14 +329,19 @@ describe('7: audit-corroborated coordinator / C12 / discovery seams', () => {
     let reads = 0
     const read = (out: string) => () => { reads += 1; return out }
     assert.equal(parseToolSummary('{"ok":true'), null)
-    rt.sourceToolResult('read_source', { path: 'src/a.ts' }, read('{"ok":true, "truncated'))
-    rt.sourceToolResult('read_source', { path: 'src/a.ts' }, read('{"ok":true}'))
+    rt.sourceToolResult('read_source', { path: 'src/a.ts' }, read('{"ok":true, "truncated'), codeMemoLensOf(undefined))
+    rt.sourceToolResult('read_source', { path: 'src/a.ts' }, read('{"ok":true}'), codeMemoLensOf(undefined))
     assert.equal(reads, 2, 'a malformed summary that merely starts with {"ok":true is never memoized')
     rt.sourceToolResult('read_source', { path: 'src/b.ts' }, read(JSON.stringify({ ok: true, content: 'x' }, null, 2)), codeMemoLensOf('sinks_parsers_injection'))
     const before = rt.snapshot().codeMemo.crossLensHits
     rt.sourceToolResult('read_source', { path: 'src/b.ts' }, read('unused'), codeMemoLensOf('authz_tenancy_sessions'))
     assert.equal(reads, 3, 'pretty-printed ok:true results are memoized')
     assert.equal(rt.snapshot().codeMemo.crossLensHits, before + 1, 'the producer lens is the caller lens (cross-lens reuse is attributed)')
+    const win = () => { reads += 1; return { relPath: 'src/h.ts', startLine: 1, endLine: 9, content: 'handler' } }
+    rt.sourceWindow('src/h.ts', 5, win, codeMemoLensOf('sinks_parsers_injection'))
+    rt.sourceWindow('src/h.ts', 5, win, codeMemoLensOf('wildcard_free_cook'))
+    assert.equal(reads, 4, 'the Tier-2 handler window is read once per run')
+    assert.equal(rt.snapshot().codeMemo.crossLensHits, before + 2, 'a handler window records the lead producer lens, so cross-lens reuse is attributed')
     assert.deepEqual(['authz_tenancy_sessions', 'business_logic_crypto_races', 'sinks_parsers_injection', 'client_browser_edge', 'wildcard_free_cook', undefined].map(codeMemoLensOf),
       ['authz-tenancy', 'authz-tenancy', 'non-authz-sinks', 'non-authz-sinks', 'authz-tenancy', 'authz-tenancy'])
   })

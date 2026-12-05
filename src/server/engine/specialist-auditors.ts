@@ -16,7 +16,7 @@ import { normalizePathTemplate } from './negative-knowledge.ts'
 import { matchObligationRoute, renderWireDossier, routeLeadBinding } from './lead-operation-binding.ts'
 import { applyReachabilitySkeptic, reHuntSiblings, runMultiLensHunters, type DomainTopologyManifest, type HunterLiveExecutor, type HunterSessionSummary, type HunterSourceExecutor, type MultiLensHuntInput } from './multi-lens-hunters.ts'
 import type { Option7TurnDriver } from './option7-coordinator.ts'
-import { proveLeadHypothesis, type ProveHypothesisHost } from './option7-prove-hypothesis.ts'
+import { proveLeadHypothesis, type ProveHypothesisConfirmedHook, type ProveHypothesisHost } from './option7-prove-hypothesis.ts'
 import { escalateStuckLead, isLeadEligibleForEscalation, type FailedTraceEntry, type ProofSynthesisSubmitVerdict } from './proof-synthesizer.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import { SpendController, type SpendControllerTelemetry, type SpendFrontierSnapshot } from './spend-controller.ts'
@@ -436,6 +436,8 @@ export interface LeadMarketSweepInput {
   readonly getRemainingVerifyScriptBudget?: () => number
   /** C11 Proof Compiler host: Tier-2 `use_prove_hypothesis` redirects run here (absent => the lead stays inconclusive, never refuted). */
   readonly proveHypothesis?: ProveHypothesisHost | null
+  /** Run-ledger recorder for a Tier-2 `prove_hypothesis` confirmation on `asset` (the model call's `onConfirmed`). */
+  readonly onProveHypothesisConfirmed?: (asset: CrownJewelAsset) => ProveHypothesisConfirmedHook
   /** C7 durable SQLite `FrontierStore` backing (`{ db, runId }`); absent => the in-memory frontier twin. */
   readonly frontierStore?: LeadMarketOptions['store']
   readonly onNote?: (note: string) => void
@@ -706,7 +708,8 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
                   turnDriver: input.turnDriver, submitVerifyScript: wrappedSubmitVerifyScript, spendController: spend, shouldStop: activeStopReason, ...(input.signal ? { signal: input.signal } : {}),
                 })
                 if (synth.redirect === 'use_prove_hypothesis') { // typed hand-off: only a kernel confirm / refute from the declarative compiler settles the lead
-                  const proof = await proveLeadHypothesis({ host: input.proveHypothesis, lead, asset, allowedOrigins: input.allowedOrigins, personaIds: input.principals.map(p => p.id), ...(targetOrigin ? { fallbackOrigin: targetOrigin } : {}) })
+                  const onConfirmed = input.onProveHypothesisConfirmed?.(asset), personaIds = input.principals.map(p => p.id)
+                  const proof = await proveLeadHypothesis({ host: input.proveHypothesis, lead, asset, allowedOrigins: input.allowedOrigins, personaIds, ...(targetOrigin ? { fallbackOrigin: targetOrigin } : {}), ...(onConfirmed ? { onConfirmed } : {}) })
                   if (proof.verdict === 'inconclusive') market.recordInconclusive(lead.id); else market.resolveEscalation(lead.id, proof.verdict === 'confirmed')
                   input.onNote?.(`tier-2 prove_hypothesis on ${lead.id}: ${proof.verdict} (${proof.reasonCode})`)
                 } else { market.resolveEscalation(lead.id, synth.confirmed); input.onNote?.(`tier-2 proof-synthesizer on ${lead.id}: confirmed=${synth.confirmed} (${synth.reason})`) }

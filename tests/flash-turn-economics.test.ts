@@ -143,7 +143,7 @@ describe('CodeMemo + WorldEscrow + startStartupLanes run together', () => {
     assert.ok(rt.escrow.isReady({ kind: 'tenant', id: 'org-a:t1' }))
     let reads = 0
     const read = () => { reads += 1; return { relPath: 'src/routes/items.ts', startLine: 1, endLine: 3, content: 'handler body' } }
-    const first = rt.sourceWindow('src/routes/items.ts', 2, read), second = rt.sourceWindow('src/routes/items.ts', 2, read)
+    const first = rt.sourceWindow('src/routes/items.ts', 2, read, 'authz-tenancy'), second = rt.sourceWindow('src/routes/items.ts', 2, read, 'authz-tenancy')
     assert.deepEqual(second, first)
     assert.equal(reads, 1, 'the second Lead Market pass reuses the memoized handler window')
     assert.equal(rt.snapshot().codeMemo.hits, 1)

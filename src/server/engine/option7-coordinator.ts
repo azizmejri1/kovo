@@ -37,7 +37,7 @@ import { backfillAttestedAppTenants, type AppTenantPersonaGrant } from './flash-
 import { CredentialProvenanceStore } from '../core/auth/credential-provenance.ts'
 import { isV11WorldBuilderEnabled, materializeDomainState, renderMaterializedWorldDigest, type MaterializedWorld, type WorldCredentialSecret } from './domain-state-materializer.ts'
 import { bindingForTransport, extractMintedCandidates, selectAutoVerifyCandidates, type GridCapabilityTransport } from './option7-helpers.ts'
-import { executeInvestigatorAction, isRunStopError, type AuthXRayState, type Option7ToolContext, type Option7ToolCounts } from './option7-tools.ts'
+import { executeInvestigatorAction, isRunStopError, recordHostAdjudicatedFinding, type AuthXRayState, type Option7ToolContext, type Option7ToolCounts } from './option7-tools.ts'
 
 export interface EngineHttpRequest {
   readonly origin: string; readonly method: string; readonly path: string
@@ -278,7 +278,10 @@ class Option7Engine implements Option7ToolContext {
           ...(this.deps.hasReasoningPool !== undefined ? { hasReasoningPool: this.deps.hasReasoningPool } : {}), ...(this.deps.signal ? { signal: this.deps.signal } : {}),
           ...(this.deps.shouldStop ? { shouldStop: this.deps.shouldStop } : {}), ...(this.deps.oracleHandlers?.submitVerifyScript ? { submitVerifyScript: wrapConfirmedSubmitVerifyScript(this.deps.oracleHandlers.submitVerifyScript, this.confirmedEndpoints, () => `v10_script_${this.confirmed.length + 1}`) } : {}),
           onNote: n => this.notes.push(n), ...(this.hasSourceTools ? { executeSourceTool: (sessionId: string, action: InvestigatorAction) => this.executeHunterTool(sessionId, action), sourceToolNames: this.activeToolNames.filter(t => SOURCE_CALL_TOOLS.has(t)) } : {}), ...((this.deps.fullDuplexHunters ?? isFullDuplexHuntersEnabled()) ? { executeLiveTool: (sessionId: string, action: InvestigatorAction) => this.executeHunterTool(sessionId, action, true), liveToolNames: this.hunterLiveToolNames() } : {}),
-          resolveHandlerSlice: lead => this.handlerSliceFor(lead, this.leadAssetIds.get(lead.id)), proveHypothesis: this.tier2ProveHost(), ...(this.deps.frontierStore ? { frontierStore: this.deps.frontierStore } : {}), // C11 Tier-2 hand-off + C7 durable lead frontier (same run SQLite handle, `lead` lane)
+          resolveHandlerSlice: lead => this.handlerSliceFor(lead, this.leadAssetIds.get(lead.id)), ...(this.deps.frontierStore ? { frontierStore: this.deps.frontierStore } : {}), // C7 durable lead frontier (same run SQLite handle, `lead` lane)
+          // C11 Tier-2 hand-off: the run's compiler, whose confirmations land on the run ledgers through the SAME recorder a model `prove_hypothesis` call uses
+          proveHypothesis: this.deps.oracleHandlers?.proveHypothesis ?? null,
+          onProveHypothesisConfirmed: asset => (outcome, attacker) => recordHostAdjudicatedFinding(this, asset, outcome, `hypothesis_${outcome.oracleId}`, attacker),
           runFocusedAsset: async (focusedAsset, lead) => {
             const cBefore = this.confirmed.length, exBefore = this.exchanges.length; this.leadAssetIds.set(lead.id, focusedAsset.assetId); await this.runAssetOwner(focusedAsset)
             const act = this.assetActivity.get(focusedAsset.assetId)
@@ -429,7 +432,7 @@ class Option7Engine implements Option7ToolContext {
     if (!live) return summary; const gated = this.c12.economy(`hunter_${sessionId}`).observe({ tool: action.tool, args, summary }).summary // C12 VerdictGate: hunter verdicts strike like branch verdicts
     this.recordSignal(act, action, gated); return gated
   }
-  memoSourceTool(tool: string, args: Readonly<Record<string, unknown>>, read: () => string): string { return this.c12.sourceToolResult(tool, args, read) } /* C12 CodeMemo: identical read_source / grep_source across branches + hunters reuse one jailed read */
+  memoSourceTool(tool: string, args: Readonly<Record<string, unknown>>, read: () => string): string { return this.c12.sourceToolResult(tool, args, read, codeMemoLensOf(undefined)) } /* C12 CodeMemo: identical read_source / grep_source across branches + hunters reuse one jailed read */
   mintWatermark(): number { return this.toolCounts.mint_canary } /* direct-oracle verify-cap evidence watermark (C3-P1 S4) */ private bumpTool(tool: string): void { const c = this.toolCounts as Record<string, number>; if (tool in c || VERDICT_TOOLS.has(tool)) c[tool] = (c[tool] ?? 0) + 1 }
 
   /** Attribute structured (JSON) tool outcomes to the asset: EVERY `verified: false` verdict (compiled-draft AND direct-oracle `compiled: false`) is a kernel reject eligible for repair / Tier-2 escalation; live wire sends reset the source-call stall window. */
@@ -560,30 +563,18 @@ class Option7Engine implements Option7ToolContext {
     catch (err) { this.notes.push(`model turn failed: ${err instanceof Error ? err.message : String(err)}`); return [] }
   }
 
-  /** C11 Tier-2 `use_prove_hypothesis` host for the Lead Market: the run's compiler (persisting via the verify_chain seam) whose kernel confirmations also land on this run's finding / confirmed-endpoint / evidence-bus ledgers, as a model `prove_hypothesis` does through `onConfirmed`. */
-  private tier2ProveHost(): Option7OracleHandlers['proveHypothesis'] {
-    const host = this.deps.oracleHandlers?.proveHypothesis, run = host?.run
-    return !host || !run ? host : { ...host, run: async (spec, env) => {
-      const res = await run(spec, env), cls = spec.hypothesisClass, { origin, path } = spec.target, method = spec.target.method.toUpperCase(), { assetId, invariants } = env.asset, principalId = spec.attackerPersona
-      if (res.status !== 'confirmed' || res.planId !== env.planId || res.hypothesisClass !== cls) return res // the adapter discards a plan-mismatched verdict too
-      const kind: SecurityInvariantKind = /^(tenancy_|secondary_fk|field_scope)/.test(cls) ? 'tenant_isolation' : 'privilege_boundary', invariantKind = (invariants.find(i => i.kind === kind) ?? invariants[0])?.kind ?? kind
-      const findingId = res.findingId ?? `v9_finding_${this.confirmed.length + 1}`, draftId = `tier2_hypothesis_${cls}`, summary = `prove_hypothesis ${cls}: ${res.reasonCode}`
-      this.confirmed.push({ findingId, assetId, invariantKind, principalId, draftId, summary, terminal: { origin, method, path, impactTier: MUTATION_VERBS.has(method) ? 'privileged_state_mutation' : 'read_disclosure' }, verifierReason: summary })
-      this.confirmedEndpoints.record({ findingId, origin, method, path, invariantKind, source: 'verify_chain' }); this.bus.publish({ kind: 'invariant_falsified', assetId, invariantKind, principalId, findingId, draftId, summary }); return res
-    } }
-  }
   /** C2-P1: `http_send` `arm: 'setup' | 'control'` runs through a per-call view admitting arm-only (high-privilege) personas and tagging the transport request as a non-probe arm (live seam: never a verify terminal). */
   private dispatchCtx(action: InvestigatorAction, memoLens?: ReturnType<typeof codeMemoLensOf>): Option7ToolContext { // `memoLens`: a hunter session's lens, recorded as the CodeMemo producer of its source reads
     const arm = action.tool === 'http_send' && (action.arm === 'setup' || action.arm === 'control') ? action.arm : undefined, base = this.principalPolicy()
     if (!arm && !memoLens) return this
     const scoped = 'allowedPrincipalIds' in base ? base as ArmScopedPrincipalPolicy : null, policy = scoped ? { ...scoped, allowedPrincipalIds: [...new Set([...scoped.allowedPrincipalIds, ...(scoped.armOnlyPrincipalIds ?? [])])] } : base
-    const deps: Option7EngineDeps = { ...this.deps, transport: req => this.deps.transport({ ...req, arm }) }, memo = (tool: string, args: Readonly<Record<string, unknown>>, read: () => string): string => this.c12.sourceToolResult(tool, args, read, memoLens)
-    return new Proxy(this, { get: (t, k) => (arm && k === 'principalPolicy' ? () => policy : arm && k === 'deps' ? deps : memoLens && k === 'memoSourceTool' ? memo : (v => (typeof v === 'function' ? v.bind(t) : v))(Reflect.get(t, k, t))) })
+    const deps: Option7EngineDeps = { ...this.deps, transport: req => this.deps.transport({ ...req, arm }) }, memo = memoLens ? (tool: string, args: Readonly<Record<string, unknown>>, read: () => string): string => this.c12.sourceToolResult(tool, args, read, memoLens) : undefined
+    return new Proxy(this, { get: (t, k) => (arm && k === 'principalPolicy' ? () => policy : arm && k === 'deps' ? deps : memo && k === 'memoSourceTool' ? memo : (v => (typeof v === 'function' ? v.bind(t) : v))(Reflect.get(t, k, t))) })
   }
   /** C2-P1 `resolveHandlerSlice`: typed `missingFacts` + up to ±60 repo-jailed handler lines centred on the lead's `file:line` (within the 4 KB Tier-2 slice budget); `undefined` without readable source. */
   private handlerSliceFor(lead: ExecutableLead, assetId?: string): string | undefined {
     const loc = lead.handlerFileLine?.trim() ?? '', m = /^(.+?):(\d+)(?::\d+)?$/.exec(loc), file = m?.[1] ?? loc, line = Math.max(1, Number(m?.[2] ?? 1))
-    const read = this.hasSourceTools && file ? this.c12.sourceWindow(file, line, () => { const r = readJailedSourceWindow(this.deps.repoDir!, file, { startLine: Math.max(1, line - 60), endLine: line + 60, maxLines: 121 }); return r.ok ? r : null }) : null // C12 CodeMemo: one jailed read per handler window per run
+    const read = this.hasSourceTools && file ? this.c12.sourceWindow(file, line, () => { const r = readJailedSourceWindow(this.deps.repoDir!, file, { startLine: Math.max(1, line - 60), endLine: line + 60, maxLines: 121 }); return r.ok ? r : null }, codeMemoLensOf(lead.specialistId)) : null // C12 CodeMemo: one jailed read per handler window per run
     if (!read) return undefined
     const facts = [...new Set([...(assetId ? this.assetActivity.get(assetId)?.missingFacts ?? [] : []), ...(lead.missingCheck ? [lead.missingCheck] : [])])], head = `${facts.length ? `missingFacts: ${facts.join(', ')}\n` : ''}// ${read.relPath}:${read.startLine}-${read.endLine}\n`
     const rows = read.content.split('\n'), at = Math.max(0, line - read.startLine)

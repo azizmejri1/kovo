@@ -113,13 +113,18 @@ export type ProveHypothesisEventSink = (kind: string, message: string, detail: R
 export interface ProveHypothesisHost { readonly run?: ProveHypothesisRunner; readonly factory?: RunEntityFactory | null; readonly onEvent?: ProveHypothesisEventSink }
 /** Who issued the call: the live model tool call, or the Lead Market's Tier-2 `use_prove_hypothesis` hand-off. */
 export type ProveHypothesisCaller = 'model' | 'tier2_redirect'
+/**
+ * The ONE confirmation hook of the `prove_hypothesis` path: fired by `runProveHypothesisCall` for a kernel-confirmed,
+ * plan-matching verdict, whichever caller issued it (model tool call or Tier-2 Lead Market hand-off).
+ */
+export type ProveHypothesisConfirmedHook = (outcome: HostAdjudicatedToolOutcome, attackerPersona: string) => void
 export interface ProveHypothesisToolContext {
   readonly allowedOrigins: readonly string[]
   /** Every persona id the run knows (victims may be arm-only); empty => persona ids are not checked. */
   readonly personaIds: readonly string[]
   readonly host: ProveHypothesisHost | null
   readonly env?: Env
-  readonly onConfirmed?: (outcome: HostAdjudicatedToolOutcome, attackerPersona: string) => void
+  readonly onConfirmed?: ProveHypothesisConfirmedHook
   /** Telemetry sink (falls back to `host.onEvent`): one `called` or `rejected` event per call. */
   readonly onEvent?: ProveHypothesisEventSink
   readonly caller?: ProveHypothesisCaller
@@ -331,6 +336,8 @@ export interface LeadProofOutcome { readonly verdict: 'confirmed' | 'refuted' | 
 export async function proveLeadHypothesis(input: {
   readonly host: ProveHypothesisHost | null | undefined; readonly lead: ProvableLead; readonly asset: CrownJewelAsset
   readonly allowedOrigins: readonly string[]; readonly personaIds: readonly string[]; readonly fallbackOrigin?: string; readonly env?: Env
+  /** Lands a confirmation on the run ledgers (same hook a model `prove_hypothesis` call fires). */
+  readonly onConfirmed?: ProveHypothesisConfirmedHook
 }): Promise<LeadProofOutcome> {
   if (!input.host?.run) return { verdict: 'inconclusive', reasonCode: 'compiler_unavailable' }
   const built = proveHypothesisArgsForLead(input.lead, input.personaIds, input.fallbackOrigin)
@@ -338,7 +345,11 @@ export async function proveLeadHypothesis(input: {
     emitEvent(input.host.onEvent, PROVE_HYPOTHESIS_REJECTED_EVENT, `prove_hypothesis rejected: LEAD_NOT_PROVABLE (${built.reasonCode})`, { caller: 'tier2_redirect', errorCode: 'LEAD_NOT_PROVABLE', reasonCode: built.reasonCode, wireSent: false })
     return { verdict: 'inconclusive', reasonCode: built.reasonCode }
   }
-  const out = await runProveHypothesisCall({ allowedOrigins: input.allowedOrigins, personaIds: input.personaIds, host: input.host, caller: 'tier2_redirect', ...(input.env ? { env: input.env } : {}) }, input.asset, built.args)
+  const ctx: ProveHypothesisToolContext = {
+    allowedOrigins: input.allowedOrigins, personaIds: input.personaIds, host: input.host, caller: 'tier2_redirect',
+    ...(input.env ? { env: input.env } : {}), ...(input.onConfirmed ? { onConfirmed: input.onConfirmed } : {}),
+  }
+  const out = await runProveHypothesisCall(ctx, input.asset, built.args)
   const verdict = out.confirmed ? 'confirmed' : out.status === 'refuted' ? 'refuted' : 'inconclusive'
   return { verdict, reasonCode: out.reasonCode, ...(out.findingId ? { findingId: out.findingId } : {}) }
 }

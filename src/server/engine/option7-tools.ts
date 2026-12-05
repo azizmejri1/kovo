@@ -747,7 +747,7 @@ function executeInspectExchange(ctx: Option7ToolContext, action: Readonly<Record
   return outcomeSummary({ ...meta, jsonPath, found: hit.found, valueType, ...(hit.found ? pageText(typeof hit.value === 'string' ? hit.value : JSON.stringify(hit.value) ?? 'null', action) : {}) })
 }
 
-function recordHostAdjudicatedFinding(ctx: Option7ToolContext, asset: CrownJewelAsset, res: HostAdjudicatedToolOutcome, draftId: string, principalId: string): void {
+export function recordHostAdjudicatedFinding(ctx: Option7ToolContext, asset: CrownJewelAsset, res: HostAdjudicatedToolOutcome, draftId: string, principalId: string): void {
   const kind = res.oracleId.includes('tenancy') || res.oracleId === 'field_scope_rls' ? 'tenant_isolation' : 'privilege_boundary', invariant = asset.invariants.find(i => i.kind === kind) ?? asset.invariants[0]
   const origin = res.origin ?? asset.origins[0] ?? ctx.allowedOrigins[0] ?? '', method = (res.method ?? 'GET').toUpperCase(), path = res.path ?? '/', findingId = res.findingId ?? `v9_finding_${ctx.confirmed.length + 1}`, invariantKind = invariant?.kind ?? kind
   ctx.confirmed.push({ findingId, assetId: asset.assetId, invariantKind, principalId, draftId, summary: res.reason, terminal: { origin, method, path, impactTier: MUTATING_METHODS.has(method) ? 'privileged_state_mutation' : 'read_disclosure' }, verifierReason: res.reason })

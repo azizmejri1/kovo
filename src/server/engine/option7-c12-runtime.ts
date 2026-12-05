@@ -348,8 +348,13 @@ export class Option7C12Runtime {
     return this.escrow.awaitOrEscrow(WORLD_READY_REQUIREMENT, undefined, signal)
   }
 
-  /** Memoize a handler source window (`filePath`, `line`) across Lead Market passes and lenses. */
-  sourceWindow<T extends { readonly relPath: string; readonly startLine: number; readonly endLine: number; readonly content: string }>(filePath: string, line: number, read: () => T | null, lens: HunterLens = 'authz-tenancy'): Pick<T, 'relPath' | 'startLine' | 'endLine' | 'content'> | null {
+  /**
+   * Memoize a handler source window (`filePath`, `line`) across Lead Market passes and lenses. `lens` is the lens of the
+   * hunter that produced the lead (`codeMemoLensOf(lead.specialistId)`), recorded as the entry's producer.
+   */
+  sourceWindow<T extends { readonly relPath: string; readonly startLine: number; readonly endLine: number; readonly content: string }>(
+    filePath: string, line: number, read: () => T | null, lens: HunterLens,
+  ): Pick<T, 'relPath' | 'startLine' | 'endLine' | 'content'> | null {
     const key = { filePath, symbolOrRange: `window:${line}` }
     const hit = this.memo.get(key, lens)
     if (hit) return JSON.parse(hit.summary) as Pick<T, 'relPath' | 'startLine' | 'endLine' | 'content'>
@@ -366,7 +371,7 @@ export class Option7C12Runtime {
    * over the memo's per-entry byte bound are served fresh (counted as `rejectedOversize`). `lens` is the caller's lens
    * (`codeMemoLensOf`), recorded as the entry's producer so cross-lens reuse is attributed truthfully.
    */
-  sourceToolResult(tool: string, args: Readonly<Record<string, unknown>>, read: () => string, lens: HunterLens = 'authz-tenancy'): string {
+  sourceToolResult(tool: string, args: Readonly<Record<string, unknown>>, read: () => string, lens: HunterLens): string {
     const key = { filePath: str(tool === 'grep_source' ? args.pathPrefix : args.path) ?? '.', symbolOrRange: sourceCallKey(tool, args) }
     const hit = this.memo.get(key, lens)
     if (hit) return hit.summary
