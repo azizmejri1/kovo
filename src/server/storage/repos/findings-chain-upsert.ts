@@ -21,6 +21,7 @@ import {
   type Run,
 } from '../store-session.ts'
 import { isConfirmedFloorFinding } from './findings-mutations.ts'
+import { isImplicitConfirmedDowngrade } from './findings-upsert.ts'
 import type { FindingsFacadeHost } from './findings-host.ts'
 
 /**
@@ -161,6 +162,16 @@ export function upsertChainFindingWith(
             ],
           )
         : incoming
+      // Fail closed: a canonical-dedupe merge never implicitly downgrades a confirmed row (explicit demotion only).
+      if (
+        targetRow &&
+        isImplicitConfirmedDowngrade(targetRow.finding.status, rawStoredFinding.status)
+      ) {
+        throw new InvariantError(
+          'invariant.confirmed_downgrade',
+          `Invariant: merge would downgrade confirmed finding ${targetRow.id} to ${rawStoredFinding.status}.`,
+        )
+      }
       const targetIsConfirmed = Boolean(targetRow && targetRow.finding.status === 'confirmed')
       const preservesConfirmedIdentity =
         targetIsConfirmed && targetRow!.finding.status === rawStoredFinding.status

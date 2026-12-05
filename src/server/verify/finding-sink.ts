@@ -9,7 +9,9 @@
  *      `fingerprintHash`, clean repo-relative `codeLocations`) — never a concrete minted id, never `endpoint: "/"`;
  *   3. writes the receipt artifact + inline-verified replay spec, then calls `Store.upsertChainFinding` exactly once;
  *   4. reports the route to the run coverage ledger and bumps ONE truthful `confirmedPersisted` counter only when a
- *      NEW confirmed row was created (repeat confirms and canonical-dedupe merges never re-count).
+ *      NEW confirmed row was created (repeat confirms and canonical-dedupe merges never re-count);
+ *   5. supersedes every open C19 `verification_leads` row on the same `(run, origin, operationKey)`.
+ * Confirmed-only: a non-`confirmed` finding copy is a fail-closed `InvariantError` (unverified candidates are leads).
  */
 import { createHash, randomUUID } from 'node:crypto'
 import type { CodeLocation, Finding, HttpMethod } from '../../domain.ts'
@@ -19,13 +21,23 @@ import {
   normalizeEndpointTemplate,
   normalizeOrigin,
 } from '../core/dedup/finding-fingerprint.ts'
+import { mintOperationKey } from '../protocol/operation-key.ts'
 import { redact, type NamedSecret } from '../redact.ts'
 import type { ReplayProofReceiptRow } from '../storage/schema.ts'
-import type { AgentScriptProofRecord, Assignment, Run, Store } from '../store.ts'
+import {
+  InvariantError,
+  type AgentScriptProofRecord,
+  type Assignment,
+  type Run,
+  type Store,
+} from '../store.ts'
 
 export type ConfirmedOutcomeKind = 'kernel' | 'script_proof' | 'matrix_tenancy' | 'corroborated'
 
-/** Producer-owned finding copy; the sink owns id, origin, attribution, spec/evidence binding and scope revision. */
+/**
+ * Producer-owned finding copy; the sink owns id, origin, attribution, spec/evidence binding and scope revision.
+ * `status` is the literal `'confirmed'`: the sink persists kernel-confirmed outcomes only.
+ */
 type ConfirmedFindingCopy = Omit<
   Finding,
   | 'id'
@@ -37,7 +49,8 @@ type ConfirmedFindingCopy = Omit<
   | 'replaySpecId'
   | 'evidenceIds'
   | 'scopeRevision'
->
+  | 'status'
+> & { readonly status: 'confirmed' }
 
 /** Receipt-derived proof identity handed to replay-spec builders that cite the persisted receipt artifact. */
 interface ConfirmedProofBinding {
@@ -104,6 +117,7 @@ type FindingSinkStorage = Pick<
   | 'queryFindings'
   | 'listEndpoints'
   | 'upsertEndpoint'
+  | 'supersedeVerificationLeadByOperation'
 >
 
 interface FindingSinkDeps {
@@ -255,8 +269,12 @@ interface FindingAttribution extends Pick<Finding, 'fingerprintHash' | 'codeLoca
 function resolveFindingAttribution(
   deps: Pick<FindingSinkDeps, 'storage' | 'run' | 'secrets'>,
   outcome: ConfirmedOutcome,
-): FindingAttribution {
+): { readonly attribution: FindingAttribution; readonly operationKey: string } {
   const resolved = resolveFindingEndpoint(deps.storage, deps.run, outcome)
+  const operationKey = mintOperationKey({
+    method: resolved.method,
+    endpoint: resolved.pathTemplate,
+  })
   const endpoint = redact(resolved.pathTemplate, deps.secrets)
   const { cwe, category } = outcome.finding
   const fingerprintHash = computeFindingFingerprint({
@@ -272,13 +290,14 @@ function resolveFindingAttribution(
       ? [resolved.codeLocation]
       : []
   const codeLocations = raw.flatMap(loc => toRepoRelativeCodeLocation(loc) ?? [])
-  return {
+  const attribution: FindingAttribution = {
     endpointId: resolved.endpointId,
     endpoint,
     method: resolved.method,
     fingerprintHash,
     ...(codeLocations.length > 0 ? { codeLocations } : {}),
   }
+  return { attribution, operationKey }
 }
 
 /** Build the run-bound sink every confirmer persists through (one per live seam / `--no-llm` sweep). */
@@ -291,12 +310,20 @@ export function createFindingSink(deps: FindingSinkDeps): FindingSink {
     if (deps.metrics) deps.metrics.confirmedPersisted += 1
   }
   const confirm = (outcome: ConfirmedOutcome): ConfirmedFindingRef => {
+    // Runtime guard for untyped producers: anything but `confirmed` belongs in `verification_leads`, never here.
+    const status: string = outcome.finding.status
+    if (status !== 'confirmed') {
+      throw new InvariantError(
+        'invariant.finding_sink_confirmed_only',
+        `FindingSink.confirm persists confirmed outcomes only (got status "${status}").`,
+      )
+    }
     const findingId = outcome.findingId ?? randomUUID()
     const idempotent = outcome.kind === 'matrix_tenancy' || outcome.kind === 'corroborated'
     if (idempotent && storage.queryFindings(run.id).some(f => f.id === findingId)) {
       return { findingId, created: false }
     }
-    const attribution = resolveFindingAttribution(deps, outcome)
+    const { attribution, operationKey } = resolveFindingAttribution(deps, outcome)
     const artifact = storage.addArtifact(
       run,
       assignment,
@@ -355,8 +382,9 @@ export function createFindingSink(deps: FindingSinkDeps): FindingSink {
       route: `${outcome.method.toUpperCase()} ${outcome.path.split('?')[0]}`,
       exchangeIds: [...(finding.exchangeIds ?? [])],
     })
+    storage.supersedeVerificationLeadByOperation(run.id, outcome.origin, operationKey, persistedId)
     const ref = { findingId: persistedId, created: persistedId === findingId }
-    if (finding.status === 'confirmed') count(ref) // a confirm-veto `needs_review` row is persisted but never counted
+    count(ref)
     return ref
   }
   return {

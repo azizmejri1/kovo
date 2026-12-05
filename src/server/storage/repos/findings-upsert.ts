@@ -20,7 +20,11 @@ import {
   type CompositeChainDedupSignature,
   type OriginPolicy,
 } from '../../core/dedup/composite-chain-dedup.ts'
-import { FindingCodec, type TriagedFinding } from '../../core/dedup/finding-codec.ts'
+import {
+  FindingCodec,
+  type RawFindingRow,
+  type TriagedFinding,
+} from '../../core/dedup/finding-codec.ts'
 import { computeFindingFingerprint, isOriginWideCwe } from '../../core/dedup/finding-fingerprint.ts'
 import * as tables from '../schema.ts'
 import {
@@ -29,6 +33,25 @@ import {
   type Run,
 } from '../store-session.ts'
 import { FindingsMutationsRepository, isConfirmedFloorFinding } from './findings-mutations.ts'
+
+/** Statuses a merge may never implicitly move an existing `confirmed` row to (explicit demotion only). */
+const IMPLICIT_CONFIRMED_DOWNGRADES: ReadonlySet<string> = new Set([
+  'pending',
+  'needs_review',
+  'inconclusive',
+  'static_verified',
+])
+
+/**
+ * True when a write would silently downgrade a `confirmed` row. Upserts/merges are monotone; demoting a confirmed
+ * claim goes only through the explicit, evented `finding.confirmation_conflict` mutation.
+ */
+export function isImplicitConfirmedDowngrade(
+  existingStatus: Finding['status'] | undefined,
+  incomingStatus: Finding['status'] | undefined,
+): boolean {
+  return existingStatus === 'confirmed' && IMPLICIT_CONFIRMED_DOWNGRADES.has(incomingStatus ?? '')
+}
 
 export abstract class FindingsUpsertRepository extends FindingsMutationsRepository {
   updateProposedFinding(
@@ -84,8 +107,14 @@ export abstract class FindingsUpsertRepository extends FindingsMutationsReposito
 
         const isExistingConfirmed = existing.finding.status === 'confirmed'
         const rawIncomingFinding: Partial<Finding> = patch.finding ? { ...patch.finding } : {}
-        if (isExistingConfirmed && rawIncomingFinding.status === 'static_verified') {
-          // Monotonicity: never downgrade a runtime-confirmed finding back to static_verified.
+        if (isImplicitConfirmedDowngrade(existing.finding.status, rawIncomingFinding.status)) {
+          // Monotonicity: never implicitly downgrade a runtime-confirmed finding (static/pending/review/inconclusive).
+          this.session.event(
+            run.id,
+            'finding.downgrade_blocked',
+            `Kept confirmed status of "${existing.finding.title}" (${existing.id}); implicit downgrades are refused.`,
+            { findingId: existing.id, refusedStatus: rawIncomingFinding.status },
+          )
           delete rawIncomingFinding.status
         }
         const staysConfirmed =
@@ -466,6 +495,19 @@ export abstract class FindingsUpsertRepository extends FindingsMutationsReposito
           })
         }
         if (input.existingId) {
+          const priorRaw = this.session.client
+            .prepare('SELECT * FROM findings WHERE run_id = ? AND id = ?')
+            .get(input.runId, input.existingId) as RawFindingRow | undefined
+          const prior = priorRaw ? FindingCodec.fromRow(priorRaw) : undefined
+          if (prior && isImplicitConfirmedDowngrade(prior.status, input.finding.status)) {
+            this.session.event(
+              input.runId,
+              'finding.downgrade_blocked',
+              `Kept confirmed status of "${prior.title}" (${prior.id}); implicit downgrades are refused.`,
+              { findingId: prior.id, refusedStatus: input.finding.status },
+            )
+            return prior
+          }
           const encoded = FindingCodec.toUpdateColumns({
             finding: input.finding,
             verificationTier: input.verificationTier,

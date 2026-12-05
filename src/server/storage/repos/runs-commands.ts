@@ -13,7 +13,7 @@ import {
 import { isProvenanceOriginAllowed } from '../../core/scope/policy.ts'
 import { redact } from '../../redact.ts'
 import * as tables from '../schema.ts'
-import type { Run } from '../store-session.ts'
+import { InvariantError, type Run } from '../store-session.ts'
 import type { RunsFacadeHost } from './runs-host.ts'
 
 type CommandOf<A extends RunCommand['action']> = Extract<RunCommand, { action: A }>
@@ -231,6 +231,13 @@ export function retestFindingCommand(
     .where(and(eq(tables.findings.runId, run.id), eq(tables.findings.id, input.findingId)))
     .get()
   if (!row) throw new Error('Finding not found.')
+  // L2: Verify Fix retests confirmed findings only — never a lead, advisory, or vetoed/pending row with a stray spec.
+  if (row.status !== 'confirmed') {
+    throw new InvariantError(
+      'invariant.retest_confirmed_only',
+      `Only confirmed findings support one-click Verify Fix retest (finding is "${row.status}").`,
+    )
+  }
   if (!row.replaySpecId)
     throw new Error(
       'Only findings with a Declarative Replay Spec support one-click Verify Fix retest.',

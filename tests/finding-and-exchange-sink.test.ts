@@ -4,7 +4,7 @@
  *   1. idempotent kinds (deterministic matrix / corroborated ids) never re-count a repeat confirm;
  *   2. canonical (origin, template, method, cwe) dedupe returns the PERSISTED id and is never counted as created;
  *   3. every kind gets canonical endpoint attribution + repo-relative code locations + coverage report;
- *   4. the counter writes through to live metrics, skips `needs_review` rows, and folds adopted confirms;
+ *   4. the counter writes through to live metrics, refuses non-confirmed copies, and folds adopted confirms;
  *   5. wire exchanges normalize persona fallback, C10 credential fingerprint, final origin, method and latency.
  */
 import assert from 'node:assert/strict'
@@ -49,7 +49,7 @@ type StoredFinding = ReturnType<Store['queryFindings']>[number] & {
 function outcome(
   kind: ConfirmedOutcome['kind'],
   path: string,
-  overrides: { findingId?: string; status?: 'confirmed' | 'needs_review'; method?: string } = {},
+  overrides: { findingId?: string; method?: string } = {},
 ): ConfirmedOutcome {
   const method = overrides.method ?? 'GET'
   const receipt = {
@@ -103,7 +103,7 @@ function outcome(
     } as unknown as ConfirmedOutcome['replaySpec'],
     finding: {
       title: `Cross-tenant read on ${path}`,
-      status: overrides.status ?? 'confirmed',
+      status: 'confirmed',
       severity: 'medium',
       reason: 'r',
       remediation: 'r',
@@ -176,13 +176,19 @@ test('FindingSink: idempotent kinds, canonical attribution, coverage, and ONE wr
     outcome('script_proof', '/api/users/42', { method: 'DELETE', findingId: 'pre-minted-id' }),
   )
   assert.deepEqual(fresh, { findingId: 'pre-minted-id', created: true })
-  const vetoed = sink.confirm(
-    outcome('script_proof', '/api/orgs/7', { method: 'PATCH', status: 'needs_review' }),
+  // Confirmed-only chokepoint: a non-confirmed copy (e.g. a vetoed claim) fails closed and persists nothing.
+  const vetoedBase = outcome('script_proof', '/api/orgs/7', {
+    method: 'PATCH',
+    findingId: 'vetoed-id',
+  })
+  const vetoed = { ...vetoedBase, finding: { ...vetoedBase.finding, status: 'needs_review' } }
+  assert.throws(
+    () => sink.confirm(vetoed as unknown as ConfirmedOutcome),
+    (err: Error & { code?: string }) => err.code === 'invariant.finding_sink_confirmed_only',
   )
-  assert.equal(vetoed.created, true, 'a confirm-veto needs_review row is still a new row')
-  assert.notEqual(
-    storage.queryFindings(run.id).find(f => f.id === vetoed.findingId)?.status,
-    'confirmed',
+  assert.equal(
+    storage.queryFindings(run.id).some(f => f.id === 'vetoed-id'),
+    false,
   )
 
   sink.adoptPersisted({ findingId: 'corr-adopted', created: true })
@@ -190,7 +196,7 @@ test('FindingSink: idempotent kinds, canonical attribution, coverage, and ONE wr
   assert.equal(
     sink.confirmedPersisted,
     3,
-    'matrix + script_proof + adopted corroborated; merges, repeats and needs_review never count',
+    'matrix + script_proof + adopted corroborated; merges and repeats never count',
   )
   assert.equal(
     metrics.confirmedPersisted,
@@ -199,7 +205,7 @@ test('FindingSink: idempotent kinds, canonical attribution, coverage, and ONE wr
   )
   assert.equal(
     reports.length,
-    4,
+    3,
     'every persisted (created or merged) confirm reports its route; repeats do not',
   )
 })
