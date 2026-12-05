@@ -265,7 +265,7 @@ export function extractTargetTenantFromExchange(ex?: { readonly pathAndQuery?: s
 }
 
 /** Expand v9 verify `allowedPersonas` with eligible single-tenant cross-tenant owners ONLY on strict cross-tenant authz classes. */
-export function allowedPersonasForV9Verify(params: {
+function allowedPersonasForV9Verify(params: {
   readonly baseAllowedPersonas: readonly string[]
   readonly grant: Pick<Grant, 'personas'>
   readonly vulnClass: string | null | undefined

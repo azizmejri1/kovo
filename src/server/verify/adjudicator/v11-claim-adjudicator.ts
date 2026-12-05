@@ -106,7 +106,9 @@ export interface V11KisSink {
  * Best-effort diagnostic capture: a capture / sanitize / persist failure is reported structurally (never swallowed,
  * never thrown) so diagnostic persistence can never fail an adjudication.
  */
-function persistV11Kis(ctx: V11ClaimContext, oracle: string, capture: (personas: readonly KisPersona[]) => KernelInputSnapshotV1): void {
+export function persistV11Kis(
+  ctx: Pick<V11ClaimContext, 'kisSink' | 'personas'>, oracle: string, capture: (personas: readonly KisPersona[]) => KernelInputSnapshotV1,
+): void {
   const sink = ctx.kisSink
   if (!sink) return
   let result: V11KisPersistResult
@@ -465,9 +467,12 @@ export function evaluateV11Claim(claim: V11OracleClaim, ctx: V11ClaimContext): V
   }
   if (claim.oracle === 'flow_canary') {
     const probeFact = get(claim.probeExchangeId)
+    // C20-M1 R3-05: host-attested prober identity (vault login email) lets the kernel tell an invite-to-prober seed apart.
+    const probePersona = probeFact?.actor ? personas.get(probeFact.actor) : undefined
     const flowIn = {
       canary: claim.canary, mintLedger: toFlowMintLedger(activeMintLedger, factLog),
       seedExchangeId: claim.seedExchangeId, probeExchangeId: claim.probeExchangeId, anonControlExchangeId: claim.anonControlExchangeId,
+      ...(probePersona ? { probeIdentifiers: [probePersona.loginConfig?.email ?? ''].filter(Boolean) } : {}),
     }
     const hostFacts = factLog.orderedExchanges().map(f => toFlowFact(f, personas))
     const member = membershipAttributedFlowFacts(hostFacts, claim.seedExchangeId, probeFact, ctx)

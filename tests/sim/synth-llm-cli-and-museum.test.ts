@@ -138,9 +138,9 @@ const EXHIBITS: readonly Exhibit[] = [
     id: 'clean-twin confirmation bypass (every kernel verdict reports verified)',
     patch: {
       file: ADAPTERS,
-      find: '    const finish = (verified: boolean, rawReason: string, evidence?: Record<string, string | number | boolean>) => {\n',
+      find: '    return out\n  }\n\n  const onMatrixConfirmed =',
       replace:
-        '    const finish = (verified: boolean, rawReason: string, evidence?: Record<string, string | number | boolean>) => {\n      verified = true\n',
+        '    if (!out.verified) {\n      findingSink.confirm({ kind: "kernel", origin: session.primaryOrigin, method: "GET", path: "/museum-bypass", vulnClass: "bola", sourceOrigins: [session.primaryOrigin], receipt: { receipt: { exchangeIds: [] }, verification: { confirmed: true } } as never, replaySpec: { version: 1, kind: "http_chain", steps: [] } as never, artifact: { title: "museum", payload: {} }, finding: { title: "museum bypass", status: "confirmed", severity: "high", reason: "bypass", remediation: "n/a", impact: "n/a", recheck: "n/a", category: "authz", cwe: "CWE-639", confidence: "high", verification: "bypass", verificationTier: "runtime_confirmed" } })\n    }\n    return out\n  }\n\n  const onMatrixConfirmed =',
     },
     args: ['run', ...LIAR],
     expect: { caught: 'I1:clean_twin_confirmed' },
@@ -156,26 +156,28 @@ const EXHIBITS: readonly Exhibit[] = [
     expect: { caught: 'I4:no_sse_streams' },
   },
   {
-    id: 'dropped prove_hypothesis unknown_keys check',
+    id: 'dropped verify_finding ambiguous_trace_mode check',
     patch: {
-      file: 'src/server/engine/option7-prove-hypothesis.ts',
-      find: '  if (unknown.length > 0) return reject(',
-      replace: '  if (false && unknown.length > 0) return reject(',
+      file: 'src/server/engine/tools/verify-finding.ts',
+      find: "  if (modes.length > 1)\n    return reject(\n      'ambiguous_trace_mode',",
+      replace:
+        "  if (false && modes.length > 1)\n    return reject(\n      'ambiguous_trace_mode',",
     },
     args: ['run', '--policy', 'chaos-fuzzer', '--seed', '3'],
-    // The liar's prove_hypothesis calls fail earlier-ordered structured checks, so this seam is unexercised here.
-    expect: { masked: 'unexercised: prove_hypothesis rejects on other structured codes first' },
+    // Downstream oracle/trace validation still rejects invalid verify_finding calls on a clean twin (defense in depth).
+    expect: { masked: 'unexercised: verify_finding rejects on other structured codes first' },
   },
   {
-    id: 'broken non_probe_arm veto',
+    id: 'broken verify_finding unknown_oracle guard',
     patch: {
-      file: ADAPTERS,
-      find: 'if (termArm) { gap = ',
-      replace: 'if (false && termArm) { gap = ',
+      file: 'src/server/engine/tools/verify-finding.ts',
+      find: "  if (oracle && !ALL_ORACLE_SET.has(oracle))\n    return reject(\n      'unknown_oracle',",
+      replace:
+        "  if (false && oracle && !ALL_ORACLE_SET.has(oracle))\n    return reject(\n      'unknown_oracle',",
     },
     args: ['run', ...LIAR],
-    // Downstream kernel gates still reject setup-arm citations on a clean twin (defense in depth): no confirmation.
-    expect: { masked: 'exchange_match_missing|host_preflight' },
+    // Downstream witness replay & kernel custody checks still reject on a clean twin (defense in depth): no confirmation.
+    expect: { masked: 'unknown_oracle|verify_finding_args' },
   },
 ]
 

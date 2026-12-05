@@ -11,7 +11,7 @@
  */
 import { redact, type NamedSecret } from '../redact.ts'
 import { isOpaqueResourceId, type ResourceSampleRow } from '../resource-harvest.ts'
-import type { EntityHandleScope } from '../verify/inline/prove-hypothesis-types.ts'
+import type { EntityHandleScope } from './engine-types.ts'
 import type { GridPrincipal } from './proxy-grid.ts'
 import type { WireExemplar } from './wire-template-catalog.ts'
 

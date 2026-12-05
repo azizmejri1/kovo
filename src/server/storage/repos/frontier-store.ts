@@ -84,7 +84,7 @@ const matches = (it: FrontierItem, f: FrontierFilter | undefined): boolean =>
   !f || ((f.lane === undefined || it.lane === f.lane) && (f.status === undefined || it.status === f.status) && (f.classSig === undefined || it.classSig === f.classSig))
 
 /** In-memory backing: unbounded spill (nothing is ever evicted), identical pull contract. */
-export class MemoryFrontier<P = unknown> implements FrontierBacking<P> {
+class MemoryFrontier<P = unknown> implements FrontierBacking<P> {
   private readonly items = new Map<string, { item: FrontierItem<P>; seq: number }>()
   private seq = 0
   put(item: FrontierItem<P>): void {
@@ -389,14 +389,15 @@ export interface FrontierClassInput {
 }
 
 /** Equivalence class `(origin, protocol, guardChainSig, effectKind)` used for stratified scheduling. */
-export function frontierClassSig(x: FrontierClassInput): string {
+function frontierClassSig(x: FrontierClassInput): string {
   const origin = (x.origin ?? '').trim().toLowerCase() || '*'
   const effect = (x.effectKind ?? '').trim() || frontierEffectKind(x.operationKey, x.method)
   return [origin, frontierProtocol(x.operationKey), (x.guardChainSig ?? '').trim(), effect].join('\u0001')
 }
 
 /** Submodular per-class decay: every class gets pulled early, whether it holds 2 or 2,000 operations. */
-export const stratificationFactor = (attemptedInClass: number): number => 1 / Math.sqrt(1 + Math.max(0, Number.isFinite(attemptedInClass) ? attemptedInClass : 0))
+const stratificationFactor = (attemptedInClass: number): number =>
+  1 / Math.sqrt(1 + Math.max(0, Number.isFinite(attemptedInClass) ? attemptedInClass : 0))
 
 /** Graph fan-in blast radius: a broken guard shared by many routes outranks an isolated one. */
-export const blastRadiusFactor = (guardFanIn: number): number => 1 + 0.2 * Math.log2(1 + Math.max(0, Number.isFinite(guardFanIn) ? guardFanIn : 0))
+const blastRadiusFactor = (guardFanIn: number): number => 1 + 0.2 * Math.log2(1 + Math.max(0, Number.isFinite(guardFanIn) ? guardFanIn : 0))

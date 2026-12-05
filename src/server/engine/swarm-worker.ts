@@ -1,0 +1,493 @@
+/**
+ * C17 "Discoverer Proves Hot" swarm worker loop (Move 5, seams C17-E11 / C17-E12).
+ *
+ * One worker = one hot conversation: the same context goes from multi-file source reading to a live
+ * sandbox script to `verify_finding`, never handing a discovery to a cold verifier. The loop:
+ *
+ *   - keeps full `{ text, toolCalls }` assistant memory (tool calls are serialized next to the prose);
+ *   - compacts with `WorkingSetMemo`, which folds the oldest turns into a digest in CHUNKS, so the
+ *     prompt prefix stays byte-stable between compactions (KV-cache friendly);
+ *   - sees the T=0 Architecture Map + route catalog in its stable system prompt, and the live
+ *     `SwarmBlackboard` digest as a trailing (never memorized) message each turn;
+ *   - handles the host swarm tools itself (`spawn_worker` — non-blocking, `claim_work`, `repo_search`,
+ *     `record_recipe`, `complete`) and delegates every other tool to the injected executor;
+ *   - relays (never decides) kernel verdicts: an executor outcome carrying `confirmedFinding` is recorded
+ *     on the blackboard, which fans it out to Sibling-Sweep spawning (C17-E12);
+ *   - emits exactly one durable `Option7TurnRecord` per served or failed turn, so
+ *     `turnsUsed > 0 => durableTranscriptTurns > 0` holds for every swarm worker.
+ */
+import { OPTION7_BRANCH_STALL_TURNS } from '../run-safety-budgets.ts'
+import { encodeAssistantTurn } from './branch-compaction.ts'
+import type { ContextMessage } from './context-fork.ts'
+import { repoBashPromptRule } from './repo-bash.ts'
+import { toolPromptRules } from './tools/index.ts'
+import {
+  failedTurnEntry,
+  toTurnEntry,
+  unwoundCallEntry,
+  type Option7TurnEntry,
+  type Option7TurnRecord,
+} from './live-transcript-writer.ts'
+import {
+  queryAppKnowledgeIndex,
+  renderKnowledgeMatches,
+  type AppKnowledgeIndex,
+  type AppKnowledgeKind,
+} from './app-knowledge-index.ts'
+import {
+  swarmErrorText,
+  type SwarmBlackboard,
+  type SwarmConfirmedFinding,
+  type SwarmObservation,
+} from './swarm-blackboard.ts'
+import { VERIFY_FINDING_PROMPT_RULE } from './tools/verify-finding.ts'
+
+export type SwarmWorkerRole = 'scout' | 'hunter' | 'sibling_sweep'
+
+export interface SwarmWorkerFocus {
+  readonly origin: string
+  readonly module: string
+  readonly claimKey?: string
+}
+
+export interface SwarmWorkerSpec {
+  readonly workerId: string
+  readonly role: SwarmWorkerRole
+  readonly brief: string
+  readonly focus?: SwarmWorkerFocus
+  readonly maxTurns: number
+  readonly parentId?: string
+}
+
+export interface SwarmWorkerAction {
+  readonly tool: string
+  readonly callId?: string
+  readonly [arg: string]: unknown
+}
+
+export interface SwarmWorkerTurnRequest {
+  readonly workerId: string
+  readonly role: SwarmWorkerRole
+  readonly turn: number
+  readonly system: string
+  readonly messages: readonly ContextMessage[]
+  readonly signal?: AbortSignal
+}
+
+export interface SwarmWorkerTurnResult {
+  readonly actions: readonly SwarmWorkerAction[]
+  readonly text?: string
+  readonly thinking?: string
+}
+
+export type SwarmWorkerTurnDriver = (req: SwarmWorkerTurnRequest) => Promise<SwarmWorkerTurnResult>
+
+/** Structured executor outcome; host-attested facts ride beside the model-visible `result`. */
+export interface SwarmToolOutcome {
+  readonly result: string
+  readonly confirmedFinding?: Omit<SwarmConfirmedFinding, 'workerId'>
+  readonly attestedTenantIds?: readonly string[]
+  readonly observations?: readonly SwarmObservation[]
+}
+
+export type SwarmToolExecutor = (
+  workerId: string,
+  action: SwarmWorkerAction,
+) => Promise<string | SwarmToolOutcome>
+
+export interface SwarmSpawnRequest {
+  readonly role: SwarmWorkerRole
+  readonly brief: string
+  readonly focus?: SwarmWorkerFocus
+  readonly parentId: string
+}
+
+export interface SwarmSpawnResult {
+  readonly accepted: boolean
+  readonly workerId?: string
+  readonly reason?: string
+}
+
+export interface SwarmWorkerHost {
+  readonly blackboard: SwarmBlackboard
+  readonly knowledge: AppKnowledgeIndex
+  readonly routeCatalog: string
+  /** Optional persona / origin / capability header injected into the shared KV prefix. */
+  readonly environmentContext?: string
+  /** Optional seam-event observer (e.g. C17-E3 `swarm.working_set.turns_guarded`). */
+  readonly onSeamEvent?: (kind: string, detail: Readonly<Record<string, unknown>>) => void
+  /** MUST return synchronously (enqueue only); the spawning worker never waits on its child. */
+  spawnWorker(req: SwarmSpawnRequest): SwarmSpawnResult
+  isOriginQuarantined(origin: string): boolean
+  /** True once the run's shared LLM-turn budget is spent (the worker stops before its next turn). */
+  turnBudgetExhausted(): boolean
+  /** B3: run-stop errors (budget / abort / deadline) unwind the turn instead of being folded into `TOOL_FAILED`. */
+  isRunStop?(err: unknown): boolean
+  readonly signal?: AbortSignal
+}
+
+export type SwarmWorkerStopReason =
+  | 'complete'
+  | 'max_turns'
+  | 'aborted'
+  | 'stalled'
+  | 'driver_error'
+  | 'quarantined'
+  | 'turn_budget'
+
+export interface SwarmWorkerSummary {
+  readonly workerId: string
+  readonly role: SwarmWorkerRole
+  readonly turnsUsed: number
+  readonly actionsExecuted: number
+  readonly confirmedFindings: number
+  readonly spawned: number
+  readonly stopReason: SwarmWorkerStopReason
+}
+
+export interface WorkingSetMemoOptions {
+  /** Most recent turns kept verbatim. */
+  readonly windowTurns?: number
+  /** Turns folded per compaction (prefix changes only once per chunk). */
+  readonly compactChunk?: number
+  /** Digest character budget (oldest digest lines are dropped first). */
+  readonly maxDigestChars?: number
+}
+
+const DEFAULT_WINDOW_TURNS = 24 // kovo-cap: render:working-set-context-window
+const DEFAULT_COMPACT_CHUNK = 4 // kovo-cap: render:working-set-context-window
+const DEFAULT_DIGEST_CHARS = 64 * 1024 // kovo-cap: render:working-set-context-window
+const MAX_RESULT_HEADLINE_CHARS = 120 // kovo-cap: render:working-set-digest-line
+
+interface MemoTurn {
+  readonly assistant: ContextMessage
+  readonly tools: readonly ContextMessage[]
+  readonly headline: string
+}
+
+/** Sliding working set: verbatim recent turns + a chunk-compacted digest of older ones. */
+export class WorkingSetMemo {
+  private readonly window: number
+  private readonly chunk: number
+  private readonly maxDigestChars: number
+  private readonly turns: MemoTurn[] = []
+  private digest: string[] = []
+  private compactions = 0
+
+  constructor(options: WorkingSetMemoOptions = {}) {
+    this.window = Math.max(1, options.windowTurns ?? DEFAULT_WINDOW_TURNS)
+    this.chunk = Math.max(1, options.compactChunk ?? DEFAULT_COMPACT_CHUNK)
+    this.maxDigestChars = Math.max(200, options.maxDigestChars ?? DEFAULT_DIGEST_CHARS)
+  }
+
+  /** Remember one turn: assistant prose + grouped toolCalls (`encodeAssistantTurn`), then paired tool results by callId. */
+  push(turn: number, text: string | undefined, entries: readonly Option7TurnEntry[]): void {
+    const trimmed = text?.trim()
+    const assistant: ContextMessage =
+      entries.length > 0
+        ? encodeAssistantTurn({
+            ...(trimmed ? { text: trimmed } : {}),
+            calls: entries.map(e => ({
+              id: e.callId,
+              tool: e.tool,
+              arguments: (e.arguments && typeof e.arguments === 'object'
+                ? e.arguments
+                : {}) as Record<string, unknown>,
+            })),
+          })
+        : { role: 'assistant', content: trimmed || '(no output)' }
+    const tools = entries.map(e => ({ role: 'tool' as const, name: e.callId, content: e.result }))
+    const outcomes = entries.map(e => `${e.tool}:${e.isError ? 'err' : 'ok'}`).join(',')
+    const head =
+      entries[0]?.result.slice(0, MAX_RESULT_HEADLINE_CHARS) ??
+      text?.slice(0, MAX_RESULT_HEADLINE_CHARS) ??
+      ''
+    this.turns.push({ assistant, tools, headline: `t${turn} [${outcomes || 'none'}] ${head}` })
+    if (this.turns.length >= this.window + this.chunk) this.compact()
+  }
+
+  messages(): ContextMessage[] {
+    const out: ContextMessage[] = []
+    if (this.digest.length > 0) {
+      const content = `Working-set digest of earlier turns:\n${this.digest.join('\n')}`
+      out.push({ role: 'user', content })
+    }
+    for (const t of this.turns) out.push(t.assistant, ...t.tools)
+    return out
+  }
+
+  stats(): { readonly verbatimTurns: number; readonly compactions: number } {
+    return { verbatimTurns: this.turns.length, compactions: this.compactions }
+  }
+
+  private compact(): void {
+    for (const t of this.turns.splice(0, this.chunk)) this.digest.push(t.headline)
+    let size = this.digest.reduce((n, l) => n + l.length + 1, 0)
+    while (size > this.maxDigestChars && this.digest.length > 1)
+      size -= this.digest.shift()!.length + 1
+    this.compactions += 1
+  }
+}
+
+const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v : undefined)
+const ok = (data: Record<string, unknown>): string => JSON.stringify({ ok: true, ...data })
+const fail = (error: string, detail?: string): string =>
+  JSON.stringify({ ok: false, error, ...(detail ? { detail } : {}) })
+
+/** Shared (run-wide, byte-identical) prefix first so every worker reuses one KV-cached prefix. */
+function renderSystemPrompt(host: SwarmWorkerHost): string {
+  return [
+    'You are an autonomous worker in a defensive security QA verification swarm.',
+    'Discover and verify BOTH AuthZ (IDOR/BOLA, BFLA, cross-tenant isolation, RBAC) AND Non-AuthZ (SSTI, SQLi, SSRF, XSS, CMDi, CSRF, Race Condition, Mass Assignment, Prototype Pollution, JWT/OAuth, blind timing) in this SAME hot conversation.',
+    'Sharp primitives: read_source (800L/48KB), grep_source (regex:true), repo_bash, code_graph, repo_search (AppKnowledgeIndex),',
+    '  run_sandbox_script (pooled --network none TS REPL returning scriptRunId + verbatim hostExchangeIds),',
+    '  http_send, inspect_exchange, race_burst, mint_canary, check_canary, browser_verify, verify_finding.',
+    repoBashPromptRule(),
+    ...toolPromptRules(),
+    'Swarm tools: spawn_worker {role,brief,origin,module} (async non-blocking), claim_work {origin,module}, record_recipe {entity,origin,method,pathTemplate,producedIdField}, complete {reason}.',
+    VERIFY_FINDING_PROMPT_RULE,
+    host.environmentContext ?? '',
+    host.knowledge.architectureMap,
+    `Route catalog:\n${host.routeCatalog}`,
+  ]
+    .filter(Boolean)
+    .join('\n')
+}
+
+/** Immutable per-worker kickoff user message (messages[1] — never mutated across turns for KV-cache stability). */
+function renderWorkerKickoff(spec: SwarmWorkerSpec): ContextMessage {
+  const focus = spec.focus ? `Focus: ${spec.focus.module} on ${spec.focus.origin}.` : ''
+  return {
+    role: 'user',
+    content: [`--- Worker ${spec.workerId} (${spec.role}) ---`, focus, spec.brief]
+      .filter(Boolean)
+      .join('\n'),
+  }
+}
+
+interface LoopState {
+  spawned: number
+  confirmed: number
+  completed: boolean
+}
+
+function handleHostTool(
+  spec: SwarmWorkerSpec,
+  host: SwarmWorkerHost,
+  action: SwarmWorkerAction,
+  state: LoopState,
+): string | null {
+  switch (action.tool) {
+    case 'spawn_worker': {
+      const role = action.role === 'sibling_sweep' ? 'sibling_sweep' : 'hunter'
+      const brief = str(action.brief)
+      if (!brief) return fail('INVALID_ARGS', 'spawn_worker needs a brief')
+      const origin = str(action.origin),
+        module = str(action.module)
+      const focus = origin && module ? { origin, module } : undefined
+      const res = host.spawnWorker({ role, brief, focus, parentId: spec.workerId })
+      if (res.accepted) state.spawned += 1
+      return res.accepted
+        ? ok({ workerId: res.workerId, queued: true })
+        : fail('SPAWN_REJECTED', res.reason)
+    }
+    case 'claim_work': {
+      const origin = str(action.origin),
+        module = str(action.module)
+      if (!origin || !module) return fail('INVALID_ARGS', 'claim_work needs origin and module')
+      if (host.isOriginQuarantined(origin)) return fail('HOST_QUARANTINED', origin)
+      const claim = host.blackboard.tryClaim({ origin, module, workerId: spec.workerId })
+      return claim ? ok({ claimed: claim.key }) : fail('ALREADY_CLAIMED', `${origin}::${module}`)
+    }
+    case 'repo_search': {
+      const kinds = Array.isArray(action.kinds)
+        ? (action.kinds.filter(k => typeof k === 'string') as AppKnowledgeKind[])
+        : undefined
+      const query = {
+        text: str(action.text),
+        kinds,
+        origin: str(action.origin),
+        method: str(action.method),
+        pathPrefix: str(action.pathPrefix),
+        file: str(action.file),
+        limit: typeof action.limit === 'number' ? action.limit : undefined,
+      }
+      return renderKnowledgeMatches(queryAppKnowledgeIndex(host.knowledge, query))
+    }
+    case 'record_recipe': {
+      const [entity, origin, method, pathTemplate] = [
+        action.entity,
+        action.origin,
+        action.method,
+        action.pathTemplate,
+      ].map(str)
+      if (!entity || !origin || !method || !pathTemplate)
+        return fail('INVALID_ARGS', 'record_recipe needs entity, origin, method, pathTemplate')
+      const producedIdField = str(action.producedIdField)
+      const recipe = {
+        entity,
+        origin,
+        method,
+        pathTemplate,
+        discoveredBy: spec.workerId,
+        ...(producedIdField ? { producedIdField } : {}),
+      }
+      return ok({ recorded: host.blackboard.recordRecipe(recipe) })
+    }
+    case 'complete':
+      state.completed = true
+      return ok({ completed: true })
+    default:
+      return null
+  }
+}
+
+async function executeAction(
+  spec: SwarmWorkerSpec,
+  host: SwarmWorkerHost,
+  executeTool: SwarmToolExecutor,
+  action: SwarmWorkerAction,
+  state: LoopState,
+): Promise<string> {
+  const hosted = handleHostTool(spec, host, action, state)
+  if (hosted !== null) return hosted
+  let outcome: string | SwarmToolOutcome
+  try {
+    outcome = await executeTool(spec.workerId, action)
+  } catch (err) {
+    if (host.isRunStop?.(err)) throw err
+    return fail('TOOL_FAILED', swarmErrorText(err))
+  }
+  if (typeof outcome === 'string') return outcome
+  for (const id of outcome.attestedTenantIds ?? []) host.blackboard.attestTenant(id)
+  for (const o of outcome.observations ?? []) host.blackboard.ingestObservation(o)
+  if (outcome.confirmedFinding) {
+    const finding = { ...outcome.confirmedFinding, workerId: spec.workerId }
+    if (host.blackboard.recordConfirmedFinding(finding)) state.confirmed += 1
+  }
+  return outcome.result
+}
+
+export interface RunSwarmWorkerOptions {
+  readonly spec: SwarmWorkerSpec
+  readonly driver: SwarmWorkerTurnDriver
+  readonly executeTool: SwarmToolExecutor
+  readonly host: SwarmWorkerHost
+  readonly onTurn: (record: Option7TurnRecord) => void
+  /** Model-driver outcome per turn (`ok: false` = failed, e.g. every profile failed); the coordinator fails the run
+   * when no driver call succeeded all run. */
+  readonly onDriverOutcome?: (
+    outcome: { readonly ok: true } | { readonly ok: false; readonly err: unknown },
+  ) => void
+  readonly memo?: WorkingSetMemoOptions
+  readonly stallTurns?: number
+}
+
+/**
+ * Run one worker to completion. Driver failures end the loop with a durable record; a run stop (or host fault)
+ * unwinding mid-turn rethrows only after the turn is flushed with every unexecuted call as `TURN_UNWOUND` (B3).
+ */
+export async function runSwarmWorkerLoop(opts: RunSwarmWorkerOptions): Promise<SwarmWorkerSummary> {
+  const { spec, host } = opts
+  const memo = new WorkingSetMemo(opts.memo)
+  const system = renderSystemPrompt(host)
+  const kickoff = renderWorkerKickoff(spec)
+  const stallLimit = Math.max(1, opts.stallTurns ?? OPTION7_BRANCH_STALL_TURNS)
+  const state: LoopState = { spawned: 0, confirmed: 0, completed: false }
+  let turnsUsed = 0,
+    actionsExecuted = 0,
+    idle = 0,
+    callSeq = 0
+  const summary = (stopReason: SwarmWorkerStopReason): SwarmWorkerSummary => ({
+    workerId: spec.workerId,
+    role: spec.role,
+    turnsUsed,
+    actionsExecuted,
+    confirmedFindings: state.confirmed,
+    spawned: state.spawned,
+    stopReason,
+  })
+  const emit = (turn: number, entries: Option7TurnEntry[], text?: string, thinking?: string) => {
+    const record = {
+      assetId: `swarm:${spec.role}`,
+      branchId: spec.workerId,
+      turn,
+      turnsExecuted: turnsUsed,
+      entries,
+    }
+    try {
+      opts.onTurn({
+        ...record,
+        ...(text?.trim() ? { text } : {}),
+        ...(thinking?.trim() ? { thinking } : {}),
+      })
+    } catch {
+      /* transcript observers must never break the worker loop */
+    }
+  }
+  for (let turn = 1; turn <= spec.maxTurns; turn += 1) {
+    if (host.signal?.aborted) return summary('aborted')
+    if (host.turnBudgetExhausted()) return summary('turn_budget')
+    if (spec.focus && host.isOriginQuarantined(spec.focus.origin)) return summary('quarantined')
+    const live: ContextMessage = {
+      role: 'user',
+      content: `Live blackboard (turn ${turn}):\n${host.blackboard.renderDigest()}`,
+    }
+    let res: SwarmWorkerTurnResult
+    try {
+      res = await opts.driver({
+        workerId: spec.workerId,
+        role: spec.role,
+        turn,
+        system,
+        messages: [kickoff, ...memo.messages(), live],
+        signal: host.signal,
+      })
+    } catch (err) {
+      turnsUsed += 1
+      emit(turn, [failedTurnEntry(`${spec.workerId}_${++callSeq}`, err)])
+      if (!host.signal?.aborted) opts.onDriverOutcome?.({ ok: false, err })
+      return summary(host.signal?.aborted ? 'aborted' : 'driver_error')
+    }
+    opts.onDriverOutcome?.({ ok: true })
+    turnsUsed += 1
+    const entries: Option7TurnEntry[] = []
+    // B3: a stop / budget / abort unwinding mid-turn still flushes this durable turn (unexecuted calls recorded)
+    let unwound: { readonly err: unknown } | null = null
+    try {
+      for (const action of res.actions) {
+        if (host.signal?.aborted) throw new Error('Run aborted.')
+        const { tool, callId, ...args } = action
+        const result = await executeAction(spec, host, opts.executeTool, action, state)
+        actionsExecuted += 1
+        entries.push(toTurnEntry(callId ?? `${spec.workerId}_${++callSeq}`, tool, args, result))
+      }
+    } catch (err) {
+      unwound = { err }
+      throw err
+    } finally {
+      for (let k = entries.length; unwound && k < res.actions.length; k += 1) {
+        const action = res.actions[k]!
+        entries.push(
+          unwoundCallEntry(action.callId ?? `${spec.workerId}_${++callSeq}`, action, unwound.err),
+        )
+      }
+      emit(
+        turn,
+        entries,
+        res.text ?? (entries.length ? undefined : '[host] turn returned no tool calls.'),
+        res.thinking,
+      )
+    }
+    memo.push(turn, res.text, entries)
+    host.onSeamEvent?.('swarm.working_set.turns_guarded', {
+      workerId: spec.workerId,
+      turn,
+      ...memo.stats(),
+    })
+    if (state.completed) return summary('complete')
+    idle = entries.length === 0 ? idle + 1 : 0
+    if (idle >= stallLimit) return summary('stalled')
+  }
+  return summary('max_turns')
+}

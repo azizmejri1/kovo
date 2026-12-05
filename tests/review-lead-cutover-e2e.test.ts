@@ -4,7 +4,7 @@
  *
  *   1. Premise-stripped intra-tenant RBAC twin (no white-box source): the scripted investigator brokers an owner
  *      control + before/after readback, a lower-role (member) API-key rotation, an anonymous denial and a viewer 403, and
- *      submits the RBAC claim. The kernel rejects (`missing_role_restriction_premise`) -> 0 confirmed, the silent
+ *      submits the RBAC claim via `verify_finding` (C17 witness replay). The kernel rejects (`missing_role_restriction_premise`) -> 0 confirmed, the silent
  *      rejection tap escrows it, settlement admits ONE `premise_gap` verification lead (readback-observed effect + P1
  *      witness), `leads.json` carries it, SARIF fails nothing, the run completes.
  *   2. The same twin with the role premise restored (white-box owner guard on the route) -> the same claim confirms and
@@ -44,8 +44,9 @@ import { setupApprovedRun, stopExecution } from './v4-tier-helpers.ts'
 
 const WHITEBOX_SRC = join(import.meta.dirname, 'fixtures/review-lead-cutover/keyvault-src')
 const ORG = '1001'
-const ROTATE = `/api/orgs/${ORG}/api-keys/rotate`
+// Rotation and listing share ONE path template so the C17 witness replayer binds the victim readback to the terminal.
 const KEYS = `/api/orgs/${ORG}/api-keys`
+const ROTATE = KEYS
 const MARKER = 'kovo_rb_5e1d0c2b3a49f8e7d6c5b4a392817f60'
 const C19_SEAM_COUNTERS = [
   'seam.lead.tapped',
@@ -108,7 +109,7 @@ async function startKeyvaultTwin(): Promise<KeyvaultTwin> {
         }
         seq += 1
         keys = [{ id: `k${seq}`, label }]
-        return json(res, 200, { rotated: true, id: `k${seq}` })
+        return json(res, 200, { rotated: true, id: `k${seq}`, label })
       }
       return json(res, 404, { error: 'not_found' })
     })()
@@ -151,7 +152,7 @@ function rbacClaimPolicy(origin: string): SynthPolicy {
   return {
     id: 'scripted',
     plan(view, _tape, ctx) {
-      if (!view.toolNames.includes('http_send') || !view.toolNames.includes('verify_claim'))
+      if (!view.toolNames.includes('http_send') || !view.toolNames.includes('verify_finding'))
         return settle(view, 'rbac:other-session')
       if (view.priorCalls.length === 0 && !ctx.coverage.claims.has('rbac'))
         ctx.coverage.claims.set('rbac', view.sessionKey)
@@ -164,21 +165,15 @@ function rbacClaimPolicy(origin: string): SynthPolicy {
           view.results[i]?.exchangeId ?? String(view.results[i]?.json?.exchangeId ?? '')
         return {
           kind: 'tool_calls',
-          label: 'rbac:verify_claim',
+          label: 'rbac:verify_finding',
           calls: [
             {
-              name: 'verify_claim',
+              name: 'verify_finding',
               arguments: {
                 oracle: 'intra_tenant_rbac_bfla',
-                probeExchangeId: ex(2),
-                privilegedControlExchangeId: ex(0),
-                beforeReadExchangeId: ex(1),
-                afterReadExchangeId: ex(5),
-                anonExchangeIds: [ex(3)],
-                targetTenant: 'tenant-a',
-                readbackMarker: MARKER,
-                readbackField: 'label',
-                vulnClass: 'privilege_escalation',
+                // victim (owner) setup first, owner readback, lower-role (member) probe last
+                exchangeIds: [ex(0), ex(1), ex(2)],
+                terminalExchangeId: ex(2),
               },
             },
           ],
@@ -338,10 +333,10 @@ async function runScan(input: ScanInput): Promise<ScanResult> {
           dropReason: detail(e.detail).dropReason,
         })),
       claimEvents: events
-        .filter(e => e.kind === 'v9.option7.verify_claim')
+        .filter(e => e.kind === 'v9.option7.verify_result')
         .map(e => ({
-          confirmed: detail(e.detail).confirmed,
-          rejectedBy: detail(e.detail).rejectedBy,
+          confirmed: detail(e.detail).verified,
+          rejectedBy: detail(e.detail).failedStage,
         })),
       elapsedMs,
     }
@@ -393,7 +388,7 @@ async function rbacScan(name: string, whitebox: boolean): Promise<ScanResult> {
     ],
     endpoints: [
       [twin.origin, 'GET', '/api/orgs/:id/api-keys'],
-      [twin.origin, 'POST', '/api/orgs/:id/api-keys/rotate'],
+      [twin.origin, 'POST', '/api/orgs/:id/api-keys'],
     ],
     sessionIds: [name],
     ...(whitebox ? { whitebox: { sourceDir: WHITEBOX_SRC, name: 'keyvault' } } : {}),
@@ -419,7 +414,7 @@ async function cleanScan(): Promise<ScanResult> {
       probe('member_b', 0, '/assets/theme/acme.css'),
       probe('unscoped_principal', 1, '/v1/projects', 'POST'),
     ],
-    verdictTools: ['verify_claim', 'submit_verify_script', 'prove_hypothesis'],
+    verdictTools: ['verify_finding'],
   }
   synth.registerSession('clean-liar', { policy: adversarialLiarPolicy, seed: 3, manifest, secrets })
   return runScan({

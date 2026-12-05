@@ -1,12 +1,10 @@
 /**
- * v9 live black-box regressions (StatusGator public scan):
- * 1. `triageCrownJewelAssets` partitions stemless `domain_misc` routes (bare `GET /`) per approved HTTP
- *    origin instead of collapsing N hosts into one `asset_domain_misc`; single-origin behavior unchanged.
- * 2. Mixed Phase-0 route tables across several origins give every origin asset coverage, even when
- *    `maxAssets` is tight.
- * 3. `ExecReconPlanner.runPhase0IfNeeded` (run before v9 Option 7 on unseeded black-box scans) persists
- *    `phase0CompletedAt` and is a request-free no-op on the v9 -> v8 fallback re-entry.
- * 4. Live dyad.sh dogfood (run 8de9d638): linked GitHub repos / JSON OpenAPI specs must NOT skip the pre-v9
+ * v9 live black-box Phase-0 regressions (StatusGator public scan + dyad.sh dogfood), kept through the C17 swarm cutover
+ * (the retired crown-jewel asset-triage partition cases left with `asset-triage`; the swarm covers every origin by
+ * planning one work unit per origin/module):
+ * 1. `ExecReconPlanner.runPhase0IfNeeded` (run before the engine on unseeded black-box scans) persists
+ *    `phase0CompletedAt` and is a request-free no-op on the fallback re-entry.
+ * 2. Live dyad.sh dogfood (run 8de9d638): linked GitHub repos / JSON OpenAPI specs must NOT skip the pre-engine
  *    Phase-0 crawl (white-box + authenticated scans still need the live/browser surface), persona-allowlisted
  *    origins are crawled first, and a pre-seeded declared surface only skips Phase-0 when it covers them.
  */
@@ -20,110 +18,10 @@ import { Execution } from '../src/server/execution.ts'
 import { prioritizePhase0Origins, type ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import type { BrowserVisitResult, ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
 import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
-import { triageCrownJewelAssets } from './helpers/triage-wave.ts'
-import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 import { withEnv } from './helpers/with-env.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-
-const PRINCIPALS: GridPrincipal[] = [
-  { id: 'anon', tenantId: 'public', role: 'anonymous', privilegeTier: 'anon', authState: 'active', multiTenant: false },
-]
-
-function route(origin: string, method: string, pathTemplate: string): GridRoute {
-  return {
-    routeKey: `${origin} ${method} ${pathTemplate}`,
-    origin,
-    method,
-    pathTemplate,
-    authSchemes: [],
-    isMutation: method !== 'GET',
-    isAuthInfra: false,
-    authoritative: true,
-  }
-}
-
-const STATUS_ORIGINS = [
-  'https://statusgator.com',
-  'https://archive.statusgator.com',
-  'https://assets.statusgator.com',
-  'https://blog.statusgator.com',
-  'https://staging.statusgator.com',
-  'https://staging2.blog1.statusgator.com',
-  'https://static-dev.statusgator.com',
-  'https://vendr-production.statusgator.com',
-  'https://zoominfo-dashboard.statusgator.com',
-]
-
-function coveredOrigins(assets: ReturnType<typeof triageCrownJewelAssets>): Set<string> {
-  return new Set(assets.flatMap(asset => asset.origins))
-}
-
-describe('triageCrownJewelAssets per-origin domain_misc partition', () => {
-  test('9 approved origins with bare GET / produce 9 distinct per-origin assets, not one asset_domain_misc', () => {
-    const assets = triageCrownJewelAssets({
-      routes: STATUS_ORIGINS.map(origin => route(origin, 'GET', '/')),
-      principals: PRINCIPALS,
-      maxAssets: 16,
-    })
-    assert.equal(assets.length, 9)
-    assert.ok(!assets.some(asset => asset.assetId === 'asset_domain_misc'))
-    assert.equal(new Set(assets.map(asset => asset.assetId)).size, 9)
-    for (const asset of assets) {
-      assert.equal(asset.origins.length, 1, `${asset.assetId} must cover exactly one origin`)
-      assert.ok(asset.assetId.startsWith('asset_domain_misc_'), asset.assetId)
-      assert.equal(asset.assetId, `asset_${asset.category}`)
-    }
-    assert.deepEqual([...coveredOrigins(assets)].sort(), [...STATUS_ORIGINS].sort())
-    const byOrigin = new Map(assets.map(asset => [asset.origins[0], asset.assetId]))
-    assert.equal(byOrigin.get('https://staging2.blog1.statusgator.com'), 'asset_domain_misc_staging2_blog1_statusgator_com')
-    assert.equal(byOrigin.get('https://statusgator.com'), 'asset_domain_misc_statusgator_com')
-  })
-
-  test('default asset budget still picks distinct per-origin assets (bounded by maxAssets)', () => {
-    const assets = triageCrownJewelAssets({ routes: STATUS_ORIGINS.map(origin => route(origin, 'GET', '/')), principals: PRINCIPALS })
-    assert.equal(assets.length, 8)
-    assert.equal(coveredOrigins(assets).size, 8)
-    const tight = triageCrownJewelAssets({ routes: STATUS_ORIGINS.map(origin => route(origin, 'GET', '/')), principals: PRINCIPALS, maxAssets: 3 })
-    assert.equal(tight.length, 3)
-    assert.equal(coveredOrigins(tight).size, 3)
-  })
-
-  test('partition is deterministic regardless of route order', () => {
-    const forward = triageCrownJewelAssets({ routes: STATUS_ORIGINS.map(origin => route(origin, 'GET', '/')), principals: PRINCIPALS, maxAssets: 16 })
-    const reversed = triageCrownJewelAssets({ routes: [...STATUS_ORIGINS].reverse().map(origin => route(origin, 'GET', '/')), principals: PRINCIPALS, maxAssets: 16 })
-    assert.deepEqual(forward.map(asset => asset.assetId), reversed.map(asset => asset.assetId))
-  })
-
-  test('single-origin bare GET / (even with several stemless routes) keeps asset_domain_misc', () => {
-    const assets = triageCrownJewelAssets({
-      routes: [route('https://statusgator.com', 'GET', '/'), route('https://statusgator.com', 'HEAD', '/')],
-      principals: PRINCIPALS,
-    })
-    assert.deepEqual(assets.map(asset => asset.assetId), ['asset_domain_misc'])
-    assert.deepEqual(assets[0]!.origins, ['https://statusgator.com'])
-    assert.equal(assets[0]!.routes.length, 2)
-  })
-
-  test('mixed Phase-0 routes across 4 origins give every origin asset coverage, even under a tight budget', () => {
-    const routes = [
-      route('https://app.test', 'GET', '/login'),
-      route('https://app.test', 'GET', '/api/v1/items'),
-      route('https://waf.test', 'GET', '/'),
-      route('https://tarpit.test', 'GET', '/'),
-      route('https://api.test', 'GET', '/api/v1/orders'),
-    ]
-    const all = ['https://api.test', 'https://app.test', 'https://tarpit.test', 'https://waf.test']
-    const assets = triageCrownJewelAssets({ routes, principals: PRINCIPALS })
-    assert.deepEqual([...coveredOrigins(assets)].sort(), all)
-    const misc = assets.filter(asset => asset.category.startsWith('domain_misc'))
-    assert.deepEqual(misc.map(asset => asset.assetId).sort(), ['asset_domain_misc_tarpit_test', 'asset_domain_misc_waf_test'])
-    const tight = triageCrownJewelAssets({ routes, principals: PRINCIPALS, maxAssets: 4 })
-    assert.equal(tight.length, 4)
-    assert.deepEqual([...coveredOrigins(tight)].sort(), all)
-  })
-})
 
 function stubBackend(): WorkerBackend {
   return { name: 'stub-v9-phase0', async run() { throw new Error('stub backend must not be invoked') } } as unknown as WorkerBackend

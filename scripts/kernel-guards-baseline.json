@@ -7,9 +7,9 @@
   },
   "totals": {
     "manifestFiles": 78,
-    "totalBytes": 2492788,
+    "totalBytes": 2511879,
     "over35KB": 11,
-    "over160CharLines": 481,
+    "over160CharLines": 480,
     "is2xxCopies": 0,
     "deniedStatusCopies": 0
   },
@@ -29,7 +29,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/core/http/next-flight.ts": {
-      "bytes": 27691,
+      "bytes": 28337,
       "longLines": 6,
       "maxLineLength": 724,
       "is2xxCopies": 0,
@@ -183,9 +183,9 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/compute-expr.ts": {
-      "bytes": 13054,
+      "bytes": 12759,
       "longLines": 0,
-      "maxLineLength": 115,
+      "maxLineLength": 109,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
@@ -204,7 +204,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/flow-canary.ts": {
-      "bytes": 17510,
+      "bytes": 18319,
       "longLines": 0,
       "maxLineLength": 158,
       "is2xxCopies": 0,
@@ -218,14 +218,14 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/intra-tenant-rbac-helpers.ts": {
-      "bytes": 11817,
+      "bytes": 13414,
       "longLines": 0,
       "maxLineLength": 147,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/intra-tenant-rbac.ts": {
-      "bytes": 35216,
+      "bytes": 35815,
       "longLines": 0,
       "maxLineLength": 159,
       "is2xxCopies": 0,
@@ -253,9 +253,9 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/query-differential.ts": {
-      "bytes": 14613,
+      "bytes": 14830,
       "longLines": 0,
-      "maxLineLength": 125,
+      "maxLineLength": 115,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
@@ -470,49 +470,49 @@
       "deniedStatusCopies": 0
     },
     "src/server/proof-receipt.ts": {
-      "bytes": 226692,
+      "bytes": 226691,
       "longLines": 92,
       "maxLineLength": 630,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
     "src/server/protocol/codecs/graphql.ts": {
-      "bytes": 33426,
+      "bytes": 33438,
       "longLines": 9,
       "maxLineLength": 189,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
     "src/server/protocol/codecs/jsonrpc-ws.ts": {
-      "bytes": 8841,
-      "longLines": 6,
+      "bytes": 13998,
+      "longLines": 5,
       "maxLineLength": 579,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
     "src/server/protocol/codecs/next-action.ts": {
-      "bytes": 2956,
+      "bytes": 3934,
       "longLines": 0,
-      "maxLineLength": 134,
+      "maxLineLength": 156,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
     "src/server/protocol/codecs/rest.ts": {
-      "bytes": 11771,
+      "bytes": 17465,
       "longLines": 4,
       "maxLineLength": 312,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
     "src/server/protocol/codecs/trpc.ts": {
-      "bytes": 5867,
+      "bytes": 7439,
       "longLines": 0,
       "maxLineLength": 155,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
     "src/server/protocol/operation-ir.ts": {
-      "bytes": 26700,
+      "bytes": 28805,
       "longLines": 5,
       "maxLineLength": 244,
       "is2xxCopies": 0,
@@ -554,7 +554,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/verify-claims.ts": {
-      "bytes": 115964,
+      "bytes": 115960,
       "longLines": 3,
       "maxLineLength": 264,
       "is2xxCopies": 0,

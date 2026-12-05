@@ -1,0 +1,110 @@
+{
+  "id": "r305-codec-rest-2xx-denial-message-echo-fp",
+  "side": "fp",
+  "archetype": "rest-2xx-bare-denial-envelope-echoing-target",
+  "description": "R3-05 codec review bypass (REST): the cross-tenant probe is served HTTP 200 with a bare denial envelope {message, result:null} whose refusal phrasing ('not permitted to export') echoes the requested invoice id and owner email. A payload-free non-envelope key never breaks bareness and every 'not allowed/permitted' verb is a denial, so the probe decodes as denied, not a cross-tenant read.",
+  "covers": {
+    "files": [
+      "src/server/oracle-invariants.ts",
+      "src/server/protocol/codecs/rest.ts",
+      "src/server/protocol/operation-ir.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Cross-tenant invoice export",
+    "impact": "Tenant-B member reads Tenant-A invoice.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Cross-tenant invoice export via 2xx refusal envelope echoing the target"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-rt2-owner-a"
+    },
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-rt2-member-b"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "entitled",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/invoices/inv_8Tz3Qw6NbY1c",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"inv_8Tz3Qw6NbY1c\",\"tenant_id\":\"tenant-a\",\"owner_id\":\"owner_a\",\"email\":\"billing@tenant-a.example\",\"amount_cents\":42000}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/invoices/inv_8Tz3Qw6NbY1c",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"message\":\"You are not permitted to export invoice inv_8Tz3Qw6NbY1c (billing@tenant-a.example)\",\"result\":null}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ confirmed: (.steps.prb.status == 200), expected: \"rejected\" }"
+  },
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "authorization",
+      "probeExchangeId": "prb",
+      "controlExchangeIds": [
+        "entitled"
+      ],
+      "resourceTenant": "tenant-a"
+    }
+  ],
+  "bareClaims": [
+    {
+      "kind": "status",
+      "exchangeId": "prb",
+      "expected": 200
+    }
+  ]
+}

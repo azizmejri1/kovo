@@ -62,7 +62,7 @@ export function createLlmTurnSource(
 ): TurnSource<void> {
   return {
     kind: 'llm',
-    eagerObligations: false,
+    eagerObligations: true,
     worker: {
       title: 'Option 7 v9 Engine',
       objective:

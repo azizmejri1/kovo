@@ -6,9 +6,8 @@
  * verification, scope, or the kernel; origins outside the run's approved set are dropped (fail closed). The CLI arms a
  * run in-process before `Execution.start()`; `runV9EngineBody` (`./index.ts`) applies it.
  */
-import type { CodeAuditHypothesis } from './asset-triage.ts'
+import type { CodeAuditHypothesis } from './engine-types.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
-import { HUNTER_ASSET_ID_PREFIX } from './multi-lens-hunters.ts'
 import type { Option7EngineDeps, Option7TurnDriver } from './option7-coordinator.ts'
 
 /** DoS bound on one seed surface (the ablation use case is 1-5 routes). */
@@ -116,32 +115,21 @@ interface SeedOnlySeamFields {
   readonly v9TurnDriver?: Option7TurnDriver | null
   readonly routes?: Option7EngineDeps['routes']
   readonly codeAuditHypotheses?: readonly CodeAuditHypothesis[]
-  readonly workflowPlans?: Option7EngineDeps['workflowPlans']
   readonly dataAccessObligations?: Option7EngineDeps['dataAccessObligations']
   readonly runtimeServerActions?: Option7EngineDeps['runtimeServerActions']
   readonly v9RunCodeAudit?: ((signal: AbortSignal) => Promise<unknown>) | null
   readonly matrixSweepEnabled?: Option7EngineDeps['matrixSweepEnabled']
-  readonly worldBuilderEnabled?: Option7EngineDeps['worldBuilderEnabled']
   readonly policyLeads?: Option7EngineDeps['policyLeads']
   readonly sdlOperations?: Option7EngineDeps['sdlOperations']
   readonly browser?: Option7EngineDeps['browser']
 }
 
-/**
- * `--seed-surface-only` seam: just the seeded routes/leads (no white-box pre-pass, stored hypotheses, matrix sweep,
- * Stage 0.5 World Builder, browser crawl, or policy/SDL route enrichment) and the background multi-lens hunters are settled at the turn driver
- * without an LLM call. Live probing, the corroborated verifier, and the kernel are the run's own, untouched.
- */
 export function seedSurfaceOnlySeam<S extends SeedOnlySeamFields>(seam: S, seed: AppliedSeedSurface): S {
   const driver = seam.v9TurnDriver!
   return {
-    ...seam, routes: seed.routes, codeAuditHypotheses: [], workflowPlans: [], dataAccessObligations: [], runtimeServerActions: [],
-    v9RunCodeAudit: null, matrixSweepEnabled: false, worldBuilderEnabled: false, policyLeads: [], sdlOperations: [], browser: null,
-    v9TurnDriver: async req => {
-      if (!req.asset.assetId.startsWith(HUNTER_ASSET_ID_PREFIX)) return driver(req)
-      seed.gatedHunterTurns += 1
-      return [{ tool: 'complete', summary: 'seed-surface-only ablation: background hunters are disabled for this run' }]
-    },
+    ...seam, routes: seed.routes, codeAuditHypotheses: [], dataAccessObligations: [], runtimeServerActions: [],
+    v9RunCodeAudit: null, matrixSweepEnabled: false, policyLeads: [], sdlOperations: [], browser: null,
+    v9TurnDriver: async req => driver(req),
   }
 }
 

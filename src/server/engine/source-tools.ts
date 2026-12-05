@@ -19,7 +19,7 @@
  */
 import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
-import type { CodeAuditHypothesis, CrownJewelAsset } from './asset-triage.ts'
+import type { CodeAuditHypothesis, CrownJewelAsset } from './engine-types.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import { enumerateWorkspaceFiles, selectWorkspaceFiles, workspaceEnumerationCeiling } from '../discovery/workspace-file-budget.ts'
@@ -459,101 +459,4 @@ function readJailedSliceWindow(
     numbered.push(`${ln}: ${clipped}`)
   }
   return { file: jailed.relPath, startLine, endLine, reason, code: numbered.join('\n') }
-}
-
-/**
- * Pure, generic, strictly `repoDir`-jailed helper that extracts concise code slices around the
- * top flagged Auth X-Ray asymmetries, write/unguarded route handlers, and cross-service secret
- * edges belonging to one Crown-Jewel Asset so white-box runs see exact handler logic on Turn 1.
- */
-export function extractAuthXRayCodeSlices(
-  repoDir: string,
-  asset: Pick<CrownJewelAsset, 'assetId' | 'category' | 'routes' | 'crossServiceSecretFlows'> & { readonly codeAuditHypotheses?: readonly CodeAuditHypothesis[] },
-  authXRayReport: AuthXRayReport | null | undefined,
-  maxSlices = 3,
-  linesPerSlice = 40,
-): AuthXRayCodeSlice[] {
-  const trimmedRepo = typeof repoDir === 'string' ? repoDir.trim() : ''
-  const hasDossiers = (asset.codeAuditHypotheses?.length ?? 0) > 0
-  if (trimmedRepo.length === 0 || (!authXRayReport && !hasDossiers)) return []
-  const clampedMax = Math.min(6, Math.max(1, Number.isFinite(maxSlices) ? Math.floor(maxSlices) : 3))
-  const clampedLines = Math.min(MAX_READ_LINES, Math.max(10, Number.isFinite(linesPerSlice) ? Math.floor(linesPerSlice) : 40))
-
-  const assetPaths = new Set<string>()
-  const assetServices = new Set<string>()
-  for (const r of asset.routes) {
-    assetPaths.add(normalizePathTemplate(r.pathTemplate))
-    if (r.origin.startsWith('service:')) assetServices.add(r.origin.slice('service:'.length).toLowerCase())
-  }
-  const assetFlowIds = new Set(asset.crossServiceSecretFlows.map(f => f.identifier.toLowerCase()))
-
-  const candidates: SliceCandidate[] = []
-  if (authXRayReport) {
-    for (const a of authXRayReport.asymmetries) {
-      if (!assetPaths.has(normalizePathTemplate(a.path))) continue
-      candidates.push({
-        file: a.file, line: a.line, priority: a.severity === 'high' ? 100 : 80,
-        reason: `${a.kind} [${a.severity}] ${a.method} ${a.path} (expected ${a.expectedGuard})`,
-      })
-    }
-    for (const r of authXRayReport.routes) {
-      if (!assetPaths.has(normalizePathTemplate(r.path))) continue
-      const priority = r.methodFamily === 'write' ? (r.guards.length === 0 ? 70 : 60) : (r.guards.length === 0 ? 55 : 40)
-      const guardText = r.guards.length > 0 ? r.guards.map(g => g.name).slice(0, 3).join(',') : 'none'
-      candidates.push({
-        file: r.file, line: r.line, priority,
-        reason: `handler ${r.method} ${r.path} (${r.service}, guards=${guardText})`,
-      })
-    }
-    for (const edge of authXRayReport.secretEdges) {
-      if (!edge.crossService) continue
-      const flowMatch = assetFlowIds.has(edge.identifier.toLowerCase())
-      const svcMatch = edge.services.some(s => assetServices.has(s.toLowerCase()))
-      if (!flowMatch && !svcMatch) continue
-      const ep = edge.consumers[0] ?? edge.producers[0]
-      if (!ep) continue
-      candidates.push({
-        file: ep.file, line: ep.line, priority: flowMatch ? 65 : 50,
-        reason: `cross-service ${edge.kind} '${edge.displayName}' (${edge.services.slice(0, 3).join(' -> ')})`,
-      })
-    }
-  }
-
-  // Code-guided verification dossiers (white-box app auditor): deterministic static/sibling/SCA leads outrank
-  // medium X-ray asymmetries; LLM-audited dossiers rank with unguarded write handlers; related middleware/sink files fill spare slots.
-  for (const h of asset.codeAuditHypotheses ?? []) {
-    const ext = h as { readonly evidenceSource?: unknown; readonly relatedFiles?: unknown }
-    const evidence = typeof ext.evidenceSource === 'string' ? ext.evidenceSource : undefined
-    const route = h.routeOrAction ?? (h.pathTemplate ? `${h.method ?? 'GET'} ${h.pathTemplate}` : '')
-    if (typeof h.file === 'string' && h.file.trim().length > 0 && (evidence !== undefined || !authXRayReport)) {
-      const anchor = typeof h.line === 'number' && h.line > 0 ? h.line : 1
-      candidates.push({
-        file: h.file, line: anchor, priority: evidence && evidence !== 'llm_audit' ? 105 : 72,
-        reason: `code-guided dossier [${evidence ?? 'code_audit'}]${route ? ` ${route}` : ''}`.slice(0, 160),
-      })
-    }
-    if (Array.isArray(ext.relatedFiles)) {
-      for (const rel of ext.relatedFiles.slice(0, 2)) {
-        if (typeof rel !== 'string' || rel.trim().length === 0) continue
-        candidates.push({
-          file: rel.trim(), line: 1, priority: 68,
-          reason: `related middleware/sink for ${route || h.file || h.id}`.slice(0, 160),
-        })
-      }
-    }
-  }
-
-  candidates.sort((a, b) => b.priority - a.priority || a.file.localeCompare(b.file) || a.line - b.line)
-  const overlapRadius = Math.max(10, Math.floor(clampedLines / 2))
-  const chosen: Array<{ file: string; line: number }> = []
-  const slices: AuthXRayCodeSlice[] = []
-  for (const c of candidates) {
-    if (slices.length >= clampedMax) break
-    if (chosen.some(prev => prev.file === c.file && Math.abs(prev.line - c.line) < overlapRadius)) continue
-    const slice = readJailedSliceWindow(trimmedRepo, c.file, c.line, clampedLines, c.reason)
-    if (!slice) continue
-    chosen.push({ file: c.file, line: c.line })
-    slices.push(slice)
-  }
-  return slices
 }

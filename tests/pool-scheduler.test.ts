@@ -72,8 +72,8 @@ describe('pool-scheduler: profiles and reserves', () => {
         return [k, [p.cores, p.burstCores, p.ramGb, p.requiresClaude]]
       })),
       {
-        'coding-worker': [2, 4, 4, true],
-        'merge-gate': [8, 12, 8, false],
+        'coding-worker': [4, 8, 5, true],
+        'merge-gate': [14, 20, 10, false],
         'docker-build': [6, 8, 8, false],
         'bench-scan': [6, 8, 10, false],
         'kvm-cert': [12, 16, 16, false],
@@ -83,17 +83,17 @@ describe('pool-scheduler: profiles and reserves', () => {
     assert.equal(pool.MIN_HEADROOM, 0.15)
   })
 
-  it('interactive local reserves 25% cores + 16 GiB; headless workers reserve 15% + 6 GiB', () => {
+  it('interactive local reserves 40% cores + 16 GiB; headless workers reserve 15% + 6 GiB', () => {
     const local = pool.computeHeadroom(node('local', { memAvailKb: 92 * GB }))
     const worker = pool.computeHeadroom(node('kovo-worker-1', { memAvailKb: 92 * GB }))
-    assert.equal(local.usableCores, 24)
+    assert.equal(local.usableCores, 19.2)
     assert.equal(local.usableRamGb, 76)
     assert.equal(worker.usableCores, 27.2)
     assert.equal(worker.usableRamGb, 86)
     // Same hardware, same live load: the headless node always has more room for batch work.
     const busyLocal = pool.computeHeadroom(node('local', { load1: 12 }))
     const busyWorker = pool.computeHeadroom(node('kovo-worker-1', { load1: 12 }))
-    assert.equal(busyLocal.freeCpuRatio, 0.5)
+    assert.equal(busyLocal.freeCpuRatio, 0.375)
     assert.ok(busyWorker.freeCpuRatio > busyLocal.freeCpuRatio)
     // effectiveFreeRatio = min(cpu, ram)
     const ramBound = pool.computeHeadroom(node('local', { memAvailKb: 30 * GB }))
@@ -143,12 +143,12 @@ describe('pool-scheduler: selectNode', () => {
       { node: 'kovo-worker-1', kind: 'merge-gate' },
       { node: 'kovo-worker-1', kind: 'merge-gate' },
     ])
-    assert.deepEqual(inflight['kovo-worker-1'], { cores: 16, ramGb: 16, jobs: 2 })
+    assert.deepEqual(inflight['kovo-worker-1'], { cores: 28, ramGb: 20, jobs: 2 })
     const d = pool.selectNode(state, 'merge-gate', inflight)
     assert.equal(d.node, 'local')
     const worker = pool.computeHeadroom(state[1], inflight['kovo-worker-1'])
-    assert.equal(worker.freeCores, 27.2 - 16)
-    assert.equal(worker.freeRamGb, 80 - 6 - 16)
+    assert.equal(worker.freeCores, Math.round((27.2 - 28) * 100) / 100)
+    assert.equal(worker.freeRamGb, 80 - 6 - 20)
   })
 
   it('in-flight cost counts in full at launch, then fades to the residual burst reserve', () => {
@@ -176,8 +176,8 @@ describe('pool-scheduler: selectNode', () => {
   })
 
   it('a job must fit in the free cores/RAM (clamped to node capacity for oversized jobs)', () => {
-    // 30% headroom on local = 7.2 free cores: a merge gate (8 cores) waits, a generic job places.
-    const busy = [node('local', { load1: 16.8 })]
+    // 30% headroom on local = 5.76 free cores: a merge gate (14 cores) waits, a generic job places.
+    const busy = [node('local', { load1: 13.44 })]
     assert.equal(pool.selectNode(busy, 'merge-gate').action, 'wait')
     assert.equal(pool.selectNode(busy, 'generic').action, 'place')
     // An 8-core box can never free 12 cores: an idle one still takes the kvm-cert job.
@@ -234,7 +234,7 @@ describe('pool-scheduler: probes and config', () => {
       ].join('\n'),
     })
     assert.deepEqual([s.online, s.load1, s.load5, s.nproc, s.memTotalKb, s.memAvailKb, s.hasClaude, s.hasKvm], [true, 3.5, 2.5, 16, 33554432, 16777216, false, true])
-    assert.deepEqual(s.heavyProcs, { tsc: 1, nodeTest: 1, docker: 1, chromium: 1, claude: 1, total: 5 })
+    assert.deepEqual(s.heavyProcs, { tsc: 1, nodeTest: 1, docker: 1, chromium: 1, claude: 1, tooling: 0, gate: 0, total: 5 })
   })
 
   it('probePool probes every node and keeps pool order', async () => {

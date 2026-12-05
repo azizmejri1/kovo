@@ -3,12 +3,22 @@
  * Pure, synchronous, zero I/O; enforces Invariants I1 (OperationIdentity), I2 (LensFrameIsolation),
  * I4 (ControlHygiene), and I5 (BatchProjectionAtomicity).
  */
-import { resolveEntitySlots, type ResolveEntitySlotsContext } from './entity-slot.ts'
+import {
+  resolveEntitySlots,
+  type EntitySlot,
+  type ResolveEntitySlotsContext,
+} from './entity-slot.ts'
 import { decodeProtocolRequest, type DecodedRequest } from './operation-ir.ts'
-import { isRfcImmutableHeader } from './slot-codec-framings.ts'
+import {
+  decodeComponentSafe,
+  isRfcImmutableHeader,
+  normalizeSlotPath,
+} from './slot-codec-framings.ts'
 import {
   BidirectionalSlotCodec,
+  patchWireSlots,
   projectBatchIndex,
+  type SlotPatch,
   type SlotTree,
   type SlotValue,
   type WireEnvelopeFormat,
@@ -94,6 +104,25 @@ export interface ReadbackRecipeLike {
 const DEFAULT_CONTROL_PLACEHOLDER = 'kovo_anon_control_probe'
 const ID_TOKEN_RE = /\{\{id\}\}|\{id\}/
 const NUMERIC_TEXT_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/
+/** Body-framing headers that must never ride on a bodiless (synthesized) request. */
+const BODY_FRAMING_HEADERS: ReadonlySet<string> = new Set([
+  'content-length',
+  'content-type',
+  'transfer-encoding',
+])
+
+/** Wire text of a scalar leaf: strings verbatim, finite numbers in canonical form, else `null`. */
+const scalarText = (v: SlotValue | undefined): string | null =>
+  typeof v === 'string' ? v : typeof v === 'number' && Number.isFinite(v) ? String(v) : null
+const normFieldKey = (raw: string): string => raw.trim().toLowerCase().replace(/[_-]/g, '')
+
+function withoutBodyFraming(headers?: Readonly<Record<string, string>>): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(headers ?? {})) {
+    if (!BODY_FRAMING_HEADERS.has(k.trim().toLowerCase())) out[k] = v
+  }
+  return out
+}
 
 /**
  * Preserve the wire type of a numeric leaf (tRPC `z.number()`, GraphQL `Int`, JSON-RPC numeric
@@ -117,14 +146,20 @@ function normalizeOperationInput(op: WireOperationInput): {
   const origin = op.origin ?? ''
   const method = op.method.trim().toUpperCase() || 'GET'
   const headers: Record<string, string> = op.headers ? { ...op.headers } : {}
-  if (op.body === undefined) return { origin, method, headers, bodyWasJsonObject: false }
+  // `body: null` is an absent body (never the JSON text `null`).
+  if (op.body === undefined || op.body === null) {
+    return { origin, method, headers, bodyWasJsonObject: false }
+  }
   if (typeof op.body === 'string') {
     return { origin, method, headers, bodyStr: op.body, bodyWasJsonObject: false }
   }
   if (!Object.keys(headers).some(k => k.toLowerCase() === 'content-type')) {
     headers['content-type'] = 'application/json'
   }
-  return { origin, method, headers, bodyStr: JSON.stringify(op.body), bodyWasJsonObject: true }
+  const bodyStr = JSON.stringify(op.body)
+  const clKey = Object.keys(headers).find(k => k.toLowerCase() === 'content-length')
+  if (clKey) headers[clKey] = String(new TextEncoder().encode(bodyStr).byteLength)
+  return { origin, method, headers, bodyStr, bodyWasJsonObject: true }
 }
 
 /**
@@ -160,6 +195,19 @@ export function decodeTemplate(op: WireOperationInput): CompiledRequestTemplate 
     format: tree.format,
     bodyWasJsonObject: norm.bodyWasJsonObject,
   }
+}
+
+/** The slot itself or its nearest ancestor marked `truncated` (over-deep / over-budget subtree), if any. */
+function truncatedAncestor(tree: SlotTree, slotPath: string): string | undefined {
+  for (let i = slotPath.indexOf('.'); i >= 0; i = slotPath.indexOf('.', i + 1)) {
+    if (tree.nodes.get(slotPath.slice(0, i))?.meta?.truncated === true) return slotPath.slice(0, i)
+  }
+  return tree.nodes.get(slotPath)?.meta?.truncated === true ? slotPath : undefined
+}
+
+function hasTruncatedSubtree(tree: SlotTree): boolean {
+  for (const n of tree.nodes.values()) if (n.meta?.truncated === true) return true
+  return false
 }
 
 function isImmutableExplicitSlot(tree: SlotTree, slotPath: string): boolean {
@@ -274,6 +322,7 @@ function enableAttestedHeaderSlot(
     headers: enc.headers,
     ...(enc.body !== undefined ? { body: enc.body } : {}),
     ...(tree.pathTemplate !== undefined ? { pathTemplate: tree.pathTemplate } : {}),
+    ...(tree.framing.transport !== undefined ? { transport: tree.framing.transport } : {}),
     allowHeaderNames: new Set([...(tree.framing.allowHeaderNames ?? []), lower]),
     ...(tree.framing.credentialHeaders
       ? { credentialHeaders: tree.framing.credentialHeaders }
@@ -286,7 +335,12 @@ function resolveBindingPaths(tree: SlotTree, b: VariantBinding): string[] {
   if (resolved.length === 0) return []
   if (!b.patchAllMatches) return [resolved[0]!.slotPath]
   const topPriority = resolved[0]!.priority
-  const atTop = resolved.filter(s => s.priority === topPriority)
+  // Tenant selectors (`orgId` / `teamId` ...) are swept only when explicitly requested via `fieldName`.
+  const want = b.resolve?.fieldName ? normFieldKey(b.resolve.fieldName) : ''
+  const sweepable = (s: EntitySlot): boolean =>
+    !s.tenantSelector || normFieldKey(s.fieldName) === want
+  const atTop = resolved.filter(s => s.priority === topPriority && sweepable(s))
+  if (atTop.length === 0) return [resolved[0]!.slotPath]
   if (topPriority === 2) return atTop.map(s => s.slotPath)
   const seenBatch = new Set<string>()
   const picked: string[] = []
@@ -311,14 +365,31 @@ export function compileVariant(
   const list = Array.isArray(bindings) ? bindings : [bindings]
   let curTree = tpl.tree
   const patchedSlotPaths: string[] = []
+  // Explicit-path bindings are buffered and applied in ONE rebuild pass (never O(N^2) on large envelopes).
+  let pending: SlotPatch[] = []
+  const flush = (): CompileVariantResult | null => {
+    if (pending.length === 0) return null
+    try {
+      curTree = patchWireSlots(curTree, pending)
+      pending = []
+      return null
+    } catch (err) {
+      return patchFailure(err)
+    }
+  }
 
   for (const b of list) {
-    if (b.slotPath && isImmutableExplicitSlot(curTree, b.slotPath)) {
-      return failResult(
-        'immutable_control_slot',
-        `Slot "${b.slotPath}" is an immutable protocol-control node`,
-      )
+    if (b.slotPath) {
+      const slotPath = normalizeSlotPath(b.slotPath)
+      const guard = guardSlot(curTree, slotPath)
+      if (guard) return guard
+      pending.push({ slotPath, value: coerceToLeafKind(curTree, slotPath, b.value) })
+      patchedSlotPaths.push(slotPath)
+      continue
     }
+    // Resolution reads the current tree, so earlier buffered patches land first (sequential semantics).
+    const flushed = flush()
+    if (flushed) return flushed
     const targetPaths = resolveBindingPaths(curTree, b)
     if (targetPaths.length === 0) {
       return failResult(
@@ -327,30 +398,19 @@ export function compileVariant(
       )
     }
     for (const slotPath of targetPaths) {
-      if (!b.slotPath && slotPath.startsWith('header.')) {
+      if (slotPath.startsWith('header.')) {
         curTree = enableAttestedHeaderSlot(curTree, slotPath, b.resolve?.credentialHeaders)
       }
-      if (isImmutableExplicitSlot(curTree, slotPath)) {
-        return failResult(
-          'immutable_control_slot',
-          `Slot "${slotPath}" is an immutable protocol-control node`,
-        )
-      }
-      try {
-        curTree = SLOT_CODEC.patchSlot(
-          curTree,
-          slotPath,
-          coerceToLeafKind(curTree, slotPath, b.value),
-        )
-        patchedSlotPaths.push(slotPath)
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err)
-        const isCtrl =
-          msg.includes('immutable_control_slot') || msg.includes('immutable header slot')
-        return failResult(isCtrl ? 'immutable_control_slot' : 'slot_patch_failed', msg)
-      }
+      const guard = guardSlot(curTree, slotPath)
+      if (guard) return guard
+      pending.push({ slotPath, value: coerceToLeafKind(curTree, slotPath, b.value) })
+      patchedSlotPaths.push(slotPath)
+      const done = flush()
+      if (done) return done
     }
   }
+  const flushed = flush()
+  if (flushed) return flushed
 
   const out = SLOT_CODEC.encode(curTree)
   const idCheck = verifyOperationIdentity(tpl, curTree, out, patchedSlotPaths)
@@ -362,6 +422,46 @@ export function compileVariant(
         patchedSlotPaths,
       }
     : failResult('operation_identity_drift', idCheck.detail)
+}
+
+/** Fail closed on immutable protocol-control nodes and on any slot inside a truncated subtree. */
+function guardSlot(tree: SlotTree, slotPath: string): CompileVariantResult | null {
+  if (isImmutableExplicitSlot(tree, slotPath)) {
+    return failResult(
+      'immutable_control_slot',
+      `Slot "${slotPath}" is an immutable protocol-control node`,
+    )
+  }
+  const cut = truncatedAncestor(tree, slotPath)
+  return cut === undefined
+    ? null
+    : failResult('immutable_control_slot', `Slot "${slotPath}" lies in truncated subtree "${cut}"`)
+}
+
+function patchFailure(err: unknown): CompileVariantResult {
+  const msg = err instanceof Error ? err.message : String(err)
+  const isCtrl = msg.includes('immutable_control_slot') || msg.includes('immutable header slot')
+  return failResult(isCtrl ? 'immutable_control_slot' : 'slot_patch_failed', msg)
+}
+
+/** Where a forbidden canary still rides on the encoded wire request (path / body / any header), if anywhere. */
+function survivingCanaryCarrier(
+  req: WireEnvelopeOutput,
+  canaries: readonly string[],
+  placeholder: string,
+): string | undefined {
+  const scrub = (text: string): string => text.split(placeholder).join('')
+  const carriers: [string, string][] = [
+    ['path', req.path],
+    ['path', decodeComponentSafe(req.path, true)],
+    ['body', req.body ?? ''],
+    ['body', decodeComponentSafe(req.body ?? '', true)],
+    ...Object.entries(req.headers).map(([k, v]): [string, string] => [
+      `header:${k.toLowerCase()}`,
+      v,
+    ]),
+  ]
+  return carriers.find(([, text]) => canaries.some(c => scrub(text).includes(c)))?.[0]
 }
 
 /**
@@ -378,6 +478,10 @@ export function compileControlEnvelope(
   const tenantFrom = opts?.tenantRewrite?.from.trim() ?? ''
   const tenantTo = opts?.tenantRewrite?.to ?? ''
   const bindings: VariantBinding[] = []
+  // A truncated (over-deep / over-budget) subtree cannot be sanitized leaf by leaf: fail closed.
+  if ((canaries.length > 0 || tenantFrom) && hasTruncatedSubtree(tpl.tree)) {
+    return failResult('immutable_control_slot', 'control envelope carries a truncated subtree')
+  }
 
   for (const leaf of tpl.tree.leaves) {
     if (
@@ -389,19 +493,32 @@ export function compileControlEnvelope(
     ) {
       continue
     }
-    if (typeof leaf.value !== 'string') continue
-    let next = leaf.value
+    // Numeric leaves (`{"orgId":42}`) compare by wire text; the compiler restores the number type.
+    const text = scalarText(leaf.value)
+    if (text === null) continue
+    let next = text
     for (const canary of canaries) {
       if (next.includes(canary)) next = next.split(canary).join(placeholder)
     }
     if (tenantFrom && next === tenantFrom) next = tenantTo
-    if (next !== leaf.value) bindings.push({ slotPath: leaf.path, value: next })
+    if (next !== text) bindings.push({ slotPath: leaf.path, value: next })
   }
 
   for (const ov of opts?.overrides ?? []) bindings.push(ov)
-  return bindings.length === 0
-    ? okResult(tpl.origin, tpl.operationKey, tpl.tree, [])
-    : compileVariant(tpl, bindings)
+  const result =
+    bindings.length === 0
+      ? okResult(tpl.origin, tpl.operationKey, tpl.tree, [])
+      : compileVariant(tpl, bindings)
+  // Post-encode hygiene: a canary surviving anywhere on the wire (immutable header, opaque body) fails closed.
+  const carrier = result.ok
+    ? survivingCanaryCarrier(result.request, canaries, placeholder)
+    : undefined
+  return carrier === undefined
+    ? result
+    : failResult(
+        'immutable_control_slot',
+        `forbidden canary survived control sanitization in ${carrier}`,
+      )
 }
 
 /**
@@ -419,15 +536,19 @@ export function compileReadbackEnvelope(
         origin: recipeOrCatalog?.origin ?? targetTpl.origin,
         method: recipeOrCatalog?.method ?? 'GET',
         path: explicitPath,
-        ...(recipeOrCatalog?.headers ? { headers: recipeOrCatalog.headers } : {}),
-        ...(recipeOrCatalog?.body !== undefined ? { body: recipeOrCatalog.body } : {}),
+        ...(recipeOrCatalog?.body !== undefined && recipeOrCatalog.body !== null
+          ? {
+              body: recipeOrCatalog.body,
+              ...(recipeOrCatalog.headers ? { headers: recipeOrCatalog.headers } : {}),
+            }
+          : { headers: withoutBodyFraming(recipeOrCatalog?.headers) }),
       }
     : targetTpl.decoded.transport === 'rest'
       ? {
           origin: targetTpl.origin,
           method: 'GET',
           path: targetTpl.tree.path,
-          headers: targetTpl.tree.headers,
+          headers: withoutBodyFraming(targetTpl.tree.headers),
         }
       : {
           origin: targetTpl.origin,

@@ -319,6 +319,17 @@ function classifyFlightObjectRow(
     }
   }
 
+  // C20-M1: next-safe-action envelopes (HTTP 200) carry `serverError` / validation error maps in-band.
+  const se = obj.serverError
+  if ((typeof se === 'string' && se.trim().length > 0) || se === true || (se && typeof se === 'object')) {
+    hasAnyError = true
+    const seMsg = se && typeof se === 'object' ? (se as Record<string, unknown>).message : se
+    if (isExplicitAuthDenialText(seMsg)) hasExplicitAuthSignal = true
+  }
+  for (const ve of [obj.validationErrors, obj.fieldErrors, obj.formErrors]) {
+    if (Array.isArray(ve) ? ve.length > 0 : Boolean(ve && typeof ve === 'object' && Object.keys(ve).length > 0)) hasAnyError = true
+  }
+
   if (Array.isArray(obj.errors) && obj.errors.length > 0) {
     hasAnyError = true
     const allAuth = obj.errors.every(item => {

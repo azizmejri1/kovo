@@ -290,7 +290,7 @@ const ORG_SIM_CHECKS = [
   'docker-proxy EXEC=0, NO docker.sock on kovo, DOCKER_HOST=docker-proxy, exec denied',
   'run reaches terminal complete',
   'phase0CompletedAt != null',
-  'real kovo-worker containers spawned through docker-proxy (incl. v9 verify)',
+  'real kovo-worker containers spawned through docker-proxy (incl. swarm sandbox REPL)',
   'tarpit origin quarantined without stalling the run',
   'turnsUsed > 0 => durableTranscriptTurns > 0 (on disk)',
   '0 "no durable transcript was recorded" (events + Workflow UI)',

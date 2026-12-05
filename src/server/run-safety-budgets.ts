@@ -46,7 +46,6 @@ import {
   resolveRunWorkerConcurrencyWith,
   resolveV9GlobalTurnBudgetWith,
   resolveVerifyScriptSubmissionCapWith,
-  resolveWorldBuilderWallClockCapWith,
   withPrepassRequestCeilingWith,
 } from './core/budgets/run-safety-budgets-workload.ts'
 import type {
@@ -57,13 +56,11 @@ import type {
   ResolvedRunWorkerConcurrency,
   ResolvedV9GlobalTurnBudget,
   ResolvedVerifyScriptSubmissionCap,
-  ResolvedWorldBuilderWallClockCap,
   RunWallClockBudgetInput,
   RunWorkerConcurrencyInput,
   V9GlobalTurnBudgetInput,
   VerifyScriptSubmissionCapInput,
   WorkloadBudgetTables,
-  WorldBuilderWallClockCapInput,
 } from './core/budgets/run-safety-budgets-workload.ts'
 
 export { DEFAULT_MAX_TUNNEL_LIFETIME_MS, parseBoundedBudgetEnv, resolveBoundedBudgetCap }
@@ -90,7 +87,6 @@ export type {
   ResolvedRunWorkerConcurrency,
   ResolvedV9GlobalTurnBudget,
   ResolvedVerifyScriptSubmissionCap,
-  ResolvedWorldBuilderWallClockCap,
   RunWallClockBudgetInput,
   RunWallClockBudgetSource,
   RunWorkerConcurrencySource,
@@ -447,12 +443,6 @@ export const OPTION7_BRANCH_STALL_TURNS = 3
  * a `verify_chain` rejection. Never silent: a longer body reports the dropped tail as `responsePreviewTruncatedChars`.
  */
 export const OPTION7_REJECT_PREVIEW_CHARS = 1_500
-/**
- * `submit_verify_script` `claims_missing` recorded-transcript adjudication: newest-first adjudicable exchanges scanned
- * for host persona evidence (each scan is O(recorded exchanges), so this bounds the claim to O(n) work, not O(n^2)).
- * Never silent: an unresolved rejection reports the unscanned remainder as `adjudicationCandidatesTruncated`.
- */
-export const OPTION7_RECORDED_ADJUDICATION_MAX_CANDIDATES = 32
 
 // ---------------------------------------------------------------------------
 // C17: Option 7 investigator turn-output & dossier render ceilings (UTF-16 chars)
@@ -555,41 +545,14 @@ export const VERIFY_SCRIPT_CAP_ENV_KEYS = {
  * wall clock, clamped to `[minCapMs, maxCapMs]`; each seeder LLM turn is bounded by `seederTurnTimeoutMs` and the session by
  * `seederMaxTurns`. On cap the stage stops with `stopReason: 'wall_clock_cap'` and keeps whatever it already attested.
  */
-export const WORLD_BUILDER_WALL_CLOCK_DEFAULTS = {
-  minCapMs: 10_000,
-  maxCapMs: 45_000,
-  remainingRunShare: 0.12,
-  seederTurnTimeoutMs: 15_000,
-  seederMaxTurns: 6,
-  /** Post-cap grace for the proposer-sandbox backstop (a body that ignores the cap signal is abandoned after this). */
-  graceMs: 2_000,
-} as const
-
-export const WORLD_BUILDER_WALL_CLOCK_HARD_CEILINGS = {
-  /** Explicit (operator / test) overrides never exceed this. */
-  maxCapMs: 120_000,
-} as const
-
-export const WORLD_BUILDER_WALL_CLOCK_STOP_REASON = 'wall_clock_cap'
-
 // ---------------------------------------------------------------------------
-// Council 12 Wave 1A: branch turn economics (VerdictGate strikes, finite branch turns, proof-compiler ceilings)
+// Council 12 Wave 1A: finite branch turns & proof-compiler ceilings
 // ---------------------------------------------------------------------------
 
-/**
- * Identical verify rejects (same normalized `(opKey, oracleClass, reasonCode)`) a branch may spend before the
- * branch-local `VerdictGate` trips (`src/server/engine/verdict-gate.ts`). Reject #1 returns structured repair
- * guidance; reject #2 halts that line so the branch advances the frontier instead of replaying a 26x loop.
- */
+/** Identical verify rejects per branch ceiling. */
 export const MAX_IDENTICAL_REJECTS_PER_BRANCH = 2
-/** Total verify rejects (any key) a branch may spend before every key cools down, so distinct broken attempts pivot too. */
+/** Total verify rejects per branch ceiling. */
 export const MAX_TOTAL_REJECTS_PER_BRANCH = 6
-/**
- * Run-wide OOM bound on retained VerdictGate cooldown records + their run notes (`Option7C12Runtime`). A cooldown never
- * ends a branch (C17) and each new evidence epoch can cool a key again, so records grow with run evidence: past this
- * ceiling the newest records are kept and every evicted one is counted in `verdictGate.tripsDropped` (never silent).
- */
-export const MAX_VERDICT_GATE_TRIP_RECORDS_PER_RUN = 256
 /** C11 Proof Compiler: request/response exchanges one compiled proof plan may carry. */
 export const MAX_PLAN_EXCHANGES = 64
 /** C11 Proof Compiler: echo/readback leaves one compiled plan may assert. */
@@ -694,7 +657,6 @@ const WORKLOAD_TABLES: WorkloadBudgetTables = Object.freeze({
   RUN_WORKER_CONCURRENCY_DEFAULTS, RUN_WORKER_CONCURRENCY_HARD_CEILINGS, RUN_WORKER_CONCURRENCY_ENV_KEYS,
   V9_GLOBAL_TURN_BUDGET_DEFAULTS, V9_GLOBAL_TURN_BUDGET_HARD_CEILINGS,
   VERIFY_SCRIPT_CAP_DEFAULTS, VERIFY_SCRIPT_CAP_HARD_CEILINGS, VERIFY_SCRIPT_CAP_ENV_KEYS,
-  WORLD_BUILDER_WALL_CLOCK_DEFAULTS, WORLD_BUILDER_WALL_CLOCK_HARD_CEILINGS,
   PREPASS_REQUEST_SHARE_DEFAULTS, PREPASS_REQUEST_CEILING_STOP_REASON,
 })
 
@@ -746,14 +708,9 @@ export function resolveV9GlobalTurnBudget(input: V9GlobalTurnBudgetInput = {}): 
   return resolveV9GlobalTurnBudgetWith(WORKLOAD_TABLES, input)
 }
 
-/** Per-run `submit_verify_script` submission cap (`resolveVerifyScriptSubmissionCapWith`). */
+/** Per-run verify-script submission cap (`resolveVerifyScriptSubmissionCapWith`). */
 export function resolveVerifyScriptSubmissionCap(input: VerifyScriptSubmissionCapInput = {}): ResolvedVerifyScriptSubmissionCap {
   return resolveVerifyScriptSubmissionCapWith(WORKLOAD_TABLES, input)
-}
-
-/** Stage 0.5 World Builder wall-clock cap (`resolveWorldBuilderWallClockCapWith`). */
-export function resolveWorldBuilderWallClockCap(input: WorldBuilderWallClockCapInput = {}): ResolvedWorldBuilderWallClockCap {
-  return resolveWorldBuilderWallClockCapWith(WORKLOAD_TABLES, input)
 }
 
 /** Finite, workload-scaled per-branch turn ceiling (`resolveBranchMaxTurnsWith`). */

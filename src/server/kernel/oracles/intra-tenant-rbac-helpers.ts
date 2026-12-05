@@ -24,6 +24,34 @@ const SAFE_REQ_HDRS: ReadonlySet<string> = new Set((
 ).split(' '))
 const SUBJECT_ID_KEY_RE = /^(?:id|user_?id|member_?id|membership_?id)$/i
 
+/** C20-M1 R3-05: whole path segments, query values and JSON leaves (case-folded); never a header or a raw substring. */
+function requestTokens(pf: FactExchange): Set<string> {
+  const out = new Set<string>(), raw = pf.pathAndQuery.split('#')[0] ?? '', qi = raw.indexOf('?')
+  for (const seg of (qi >= 0 ? raw.slice(0, qi) : raw).split('/')) {
+    let d = seg
+    try { d = decodeURIComponent(seg) } catch { d = seg }
+    out.add(d.toLowerCase())
+  }
+  if (qi >= 0) for (const [, v] of new URLSearchParams(raw.slice(qi + 1))) out.add(v.toLowerCase())
+  const walk = (n: unknown, depth: number): void => {
+    if (depth > 8 || n === null || n === undefined) return
+    if (typeof n === 'string' || typeof n === 'number') out.add(String(n).toLowerCase())
+    else if (typeof n === 'object') for (const v of Object.values(n as Record<string, unknown>)) walk(v, depth + 1)
+  }
+  walk(pf.requestJson, 0)
+  return out
+}
+/**
+ * C20-M1 R3-05: a sibling lattice subject is id-shaped, token-bound in the probe request, and provably not the actor: a
+ * host-attested actor subject must differ and stay unnamed (self-service `/users/<own-id>/...` and `me`/`self` aliases fail).
+ */
+export function isNonSelfLatticeSubject(pf: FactExchange, target: unknown, actor: unknown): boolean {
+  const t = normStr(typeof target === 'string' ? target : null), a = normStr(typeof actor === 'string' ? actor : null)
+  if (t.length < 3 || a.length < 3 || t === a || t === normStr(pf.canonicalActor) || !(/\d/.test(t) || t.length >= 16)) return false
+  const toks = requestTokens(pf)
+  return toks.has(t) && !toks.has(a)
+}
+
 /** Known intra-tenant role rank, else `-1`. */
 export function intraTenantRoleRank(role: string | null | undefined): number {
   const r = normStr(role)

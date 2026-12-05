@@ -10,7 +10,6 @@ import { test } from 'node:test'
 import type { LeadHostExchange } from '../src/lead.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { HostFactLog, type HostExchangeFactInput } from '../src/server/host-fact-log.ts'
-import * as proveHypothesisCompiler from '../src/server/verify/inline/prove-hypothesis-compiler.ts'
 import { createKernel, type HostCanaryMintRecord } from '../src/server/kernel/index.ts'
 import {
   evaluateV11Claim,
@@ -19,9 +18,16 @@ import {
   type V11FlowCanaryClaim,
 } from '../src/server/verify/adjudicator/v11-claim-adjudicator.ts'
 import {
+  executeExperimentPlan,
+  type ExperimentBrokerTransport,
+  type ExperimentPlan,
+} from '../src/server/verify/adjudicator/transcript-adjudicator.ts'
+import {
   canonicalTenantCustodyKeys,
   createTenantCustodyLease,
+  tenantCustodyKeysForActors,
   withTenantCustodyLease,
+  type TenantCustodyLease,
 } from '../src/server/verify/inline/tenant-custody-lease.ts'
 import {
   evaluateLeadAdmission,
@@ -40,20 +46,25 @@ import {
 
 const tick = (): Promise<void> => new Promise(resolve => setImmediate(resolve))
 
+/** Behavioral free-check: true iff every key is grantable right now (the probe releases what it took). */
+async function grantsNow(lease: TenantCustodyLease, keys: readonly string[]): Promise<boolean> {
+  const ac = new AbortController()
+  const probe = lease.acquire(keys, ac.signal).then(
+    release => {
+      release()
+      return true
+    },
+    () => false,
+  )
+  await tick()
+  await tick()
+  ac.abort()
+  return probe
+}
+
 // ------------------------------------------------------------------------------------------------
 // Per-tenant custody lease
 // ------------------------------------------------------------------------------------------------
-
-test('prove_hypothesis compiler exposes no process-wide shared custody lease (one per-run / per-call path)', () => {
-  const leaseExports = Object.entries(proveHypothesisCompiler).filter(
-    ([name, value]) =>
-      /custody/i.test(name) || (typeof value === 'object' && value !== null && 'heldKeys' in value),
-  )
-  assert.deepEqual(
-    leaseExports.map(([name]) => name),
-    [],
-  )
-})
 
 test('custody lease serializes overlapping victim-tenant windows in FIFO order', async () => {
   const lease = createTenantCustodyLease()
@@ -82,7 +93,7 @@ test('custody lease serializes overlapping victim-tenant windows in FIFO order',
     'w3:probe',
     'w3:anon',
   ])
-  assert.deepEqual(lease.heldKeys(), [])
+  assert.equal(await grantsNow(lease, ['tenant-a']), true, 'the last window released tenant-a')
 })
 
 test('custody lease: disjoint tenants run concurrently; key order never deadlocks (["a","b"] vs ["b","a"])', async () => {
@@ -90,10 +101,25 @@ test('custody lease: disjoint tenants run concurrently; key order never deadlock
   const lease = createTenantCustodyLease()
   const relA = await lease.acquire(['tenant-a'])
   const relB = await lease.acquire(['tenant-b'])
-  assert.deepEqual(lease.heldKeys(), ['tenant-a', 'tenant-b'])
+  assert.equal(await grantsNow(lease, ['tenant-a']), false, 'tenant-a is held exclusively')
+  assert.equal(await grantsNow(lease, ['tenant-b']), false, 'tenant-b is held exclusively')
+  assert.equal(await grantsNow(lease, ['tenant-c']), true, 'an unrelated tenant is never blocked')
+  // FIFO hand-off: queued waiters on tenant-a are granted strictly in arrival order.
+  const granted: string[] = []
+  const queued = ['q1', 'q2', 'q3'].map(name =>
+    lease.acquire(['tenant-a']).then(release => {
+      granted.push(name)
+      release()
+    }),
+  )
+  await tick()
+  assert.deepEqual(granted, [], 'no waiter is granted while tenant-a is held')
   relA()
-  relA() // idempotent
+  relA() // idempotent: a second release never hands tenant-a to a second holder
+  await Promise.all(queued)
+  assert.deepEqual(granted, ['q1', 'q2', 'q3'])
   relB()
+  assert.equal(await grantsNow(lease, ['tenant-a', 'tenant-b']), true)
 
   const order: string[] = []
   const runs: Promise<void>[] = []
@@ -115,7 +141,7 @@ test('custody lease: disjoint tenants run concurrently; key order never deadlock
     assert.equal(order[2 * i], `in${i}`, 'FIFO and mutually exclusive')
     assert.equal(order[2 * i + 1], `out${i}`)
   }
-  assert.deepEqual(lease.heldKeys(), [])
+  assert.equal(await grantsNow(lease, ['a', 'b']), true)
 })
 
 test('custody lease releases on throw and on abort (aborted waiter leaves the queue, held keys are freed)', async () => {
@@ -126,14 +152,13 @@ test('custody lease releases on throw and on abort (aborted waiter leaves the qu
     }),
     /boom/,
   )
-  assert.deepEqual(lease.heldKeys(), [])
+  assert.equal(await grantsNow(lease, ['a']), true, 'a throwing window releases its keys')
 
   // Waiter holding `a` and queued on `b` aborts: it releases `a` and never takes `b`.
   const holdB = await lease.acquire(['b'])
   const ac = new AbortController()
   const waiting = lease.acquire(['a', 'b'], ac.signal)
   await tick()
-  assert.deepEqual(lease.heldKeys(), ['a', 'b'])
   const third: string[] = []
   const thirdRun = withTenantCustodyLease(lease, ['a'], async () => {
     third.push('ran')
@@ -142,13 +167,135 @@ test('custody lease releases on throw and on abort (aborted waiter leaves the qu
   await assert.rejects(waiting, (err: unknown) => (err as { name?: string }).name === 'AbortError')
   await thirdRun
   assert.deepEqual(third, ['ran'])
+  assert.equal(await grantsNow(lease, ['b']), false, 'the aborted waiter never took b')
   holdB()
-  assert.deepEqual(lease.heldKeys(), [])
+  assert.equal(await grantsNow(lease, ['a', 'b']), true)
 
   const pre = new AbortController()
   pre.abort()
   await assert.rejects(lease.acquire(['a'], pre.signal))
-  assert.deepEqual(lease.heldKeys(), [])
+  assert.equal(await grantsNow(lease, ['a']), true)
+})
+
+test('custody keys: tenant per origin, persona fallback when untenanted, anonymous holds no custody', () => {
+  const personas = new Map([
+    ['owner', { id: 'owner', handle: 'owner', tenantRef: 'Team-A' }],
+    ['peer', { id: 'peer', handle: 'peer', tenantRef: 'team-a' }],
+    ['solo', { id: 'solo', handle: 'Solo', tenantRef: null }],
+  ])
+  const o = 'http://127.0.0.1:4100'
+  assert.deepEqual(
+    tenantCustodyKeysForActors(
+      [
+        { origin: o, principalId: 'owner' },
+        { origin: o.toUpperCase(), principalId: 'PEER' },
+        { origin: o, principalId: 'solo' },
+        { origin: o, principalId: null },
+        { origin: o, principalId: 'anonymous' },
+        { origin: 'http://other:1', principalId: 'owner' },
+      ],
+      personas,
+    ),
+    [
+      'http://127.0.0.1:4100|persona:solo',
+      'http://127.0.0.1:4100|tenant:team-a',
+      'http://other:1|tenant:team-a',
+    ],
+  )
+})
+
+// ------------------------------------------------------------------------------------------------
+// Production wiring: run_experiment passes hold the run's tenant custody lease
+// ------------------------------------------------------------------------------------------------
+
+const EXP_ORIGIN = 'http://127.0.0.1:4100'
+const expPersonas = (): ReadonlyMap<string, ResolvedPersona> =>
+  new Map([
+    [
+      'victim',
+      { id: 'victim', handle: 'victim', tenantRef: 'team-a' } as unknown as ResolvedPersona,
+    ],
+    [
+      'attacker',
+      { id: 'attacker', handle: 'attacker', tenantRef: 'team-b' } as unknown as ResolvedPersona,
+    ],
+  ])
+const expPlan = (tag: string): ExperimentPlan => ({
+  bugClass: 'authz_tenancy',
+  origin: EXP_ORIGIN,
+  replayCount: 1,
+  arms: [
+    {
+      role: 'victim_setup',
+      origin: EXP_ORIGIN,
+      method: 'POST',
+      path: `/api/docs/${tag}`,
+      principalId: 'victim',
+    },
+    {
+      role: 'probe',
+      origin: EXP_ORIGIN,
+      method: 'GET',
+      path: `/api/docs/${tag}`,
+      principalId: 'attacker',
+    },
+    { role: 'anon_control', origin: EXP_ORIGIN, method: 'GET', path: `/api/docs/${tag}` },
+  ],
+})
+const recordingTransport = (log: string[], tag: string): ExperimentBrokerTransport => {
+  let n = 0
+  return {
+    sendHttp: async arm => {
+      log.push(`${tag}:${arm.role}`)
+      await tick()
+      n += 1
+      return {
+        exchangeId: `${tag}_${n}`,
+        status: arm.role === 'anon_control' ? 401 : 200,
+        body: '{}',
+      }
+    },
+  } as ExperimentBrokerTransport
+}
+
+test('run_experiment passes acquire the run tenant custody lease and never interleave same-tenant windows', async () => {
+  const lease = createTenantCustodyLease()
+  const log: string[] = []
+  const run = (tag: string, autoChoreograph: boolean) =>
+    executeExperimentPlan({
+      plan: expPlan(tag),
+      personas: expPersonas(),
+      transport: recordingTransport(log, tag),
+      autoChoreograph,
+      custodyLease: lease,
+    })
+
+  // A foreign window already holds the victim tenant: the experiment waits for it before its seed arm.
+  const foreign = await lease.acquire([`${EXP_ORIGIN}|tenant:team-a`])
+  const blocked = run('x', false)
+  await tick()
+  await tick()
+  assert.equal(log.length, 0, 'no arm is sent while another worker holds the victim tenant')
+  foreign()
+  await blocked
+  assert.deepEqual([...log], ['x:victim_setup', 'x:probe', 'x:anon_control'])
+
+  // Two concurrent experiments on the same tenants run whole windows back to back (incl. choreography: no re-entry).
+  log.length = 0
+  await Promise.race([
+    Promise.all([run('p', true), run('q', true)]),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('custody deadlock')), 2000)),
+  ])
+  const firstQ = log.findIndex(e => e.startsWith('q:'))
+  assert.ok(firstQ > 0, 'q waited for p')
+  assert.ok(
+    log.slice(firstQ).every(e => e.startsWith('q:')),
+    `windows interleaved: ${log.join(',')}`,
+  )
+  assert.equal(
+    await grantsNow(lease, [`${EXP_ORIGIN}|tenant:team-a`, `${EXP_ORIGIN}|tenant:team-b`]),
+    true,
+  )
 })
 
 // ------------------------------------------------------------------------------------------------

@@ -29,6 +29,8 @@ export interface EntitySlot {
   readonly pathSegmentIndex?: number
   readonly batchIndex?: number
   readonly superjson?: boolean
+  /** Caller-declared tenant-selector key: ranked below entity IDs, never swept by `patchAllMatches`. */
+  readonly tenantSelector?: boolean
 }
 
 export interface ResolveEntitySlotsContext {
@@ -41,6 +43,11 @@ export interface ResolveEntitySlotsContext {
   readonly batchIndex?: number
   /** Caller-declared credential header names excluded from attested header value matching. */
   readonly credentialHeaders?: ReadonlySet<string>
+  /**
+   * Caller-declared tenant-selector field names (from the program / schema model, never a hardcoded vocabulary):
+   * matching ID keys rank below entity IDs and are flagged `tenantSelector`.
+   */
+  readonly tenantSelectorKeys?: Iterable<string>
 }
 
 export interface EnvelopeEntityIdInput extends WireEnvelopeInput {
@@ -51,10 +58,13 @@ const ID_KEY_RE = /^(?:id|_id|uuid|guid|uid|cuid|ulid|[a-z][a-z0-9]*(?:Id|_id|Uu
 const TEMPLATE_TOKEN_RE = /^(?:\{id\}|\{\{id\}\}|\{\{fk\}\}|:[A-Za-z_][A-Za-z0-9_]*)$/
 const DYNAMIC_PARAM_RE = /^:[A-Za-z_][A-Za-z0-9_]*$/
 const VERSION_SEG_RE = /^(?:v\d+|2fa|oauth2)$/i
-const ENTITY_SEG_RE =
-  /^\d+$|(?:^|[-_.])\d|^[0-9a-f]{8,}$|^[a-z]{2,10}_[A-Za-z0-9_-]{4,}$|^[A-Za-z0-9_-]*\d[A-Za-z0-9_-]*$/i
+// Linear-time entity segment shapes (no nested quantifiers); callers bound the input to 256 chars first.
+const ENTITY_SEG_SHAPE_RE = /^\d+$|(?:^|[-_.])\d|^[0-9a-f]{8,}$|^[a-z]{2,10}_[A-Za-z0-9_-]{4,}$/i
+const ID_CHARSET_RE = /^[A-Za-z0-9_-]+$/
+const DIGIT_RE = /\d/
+// ID keys need a word boundary before `id`: `userId` / `user_id` / `USER_ID` / `entityid`, never `paid` / `android` / `grid`.
 const BODY_ID_KEY_RE =
-  /^(?:id|_id|uuid|guid|uid|cuid|ulid|entity_?id|[a-z][a-z0-9_]*(?:_?id|_?uuid))$/i
+  /^(?:id|ID|Id|_id|uuid|UUID|guid|GUID|uid|UID|cuid|ulid|entity_?id|[A-Za-z][A-Za-z0-9_]*(?:_id|_ID|-id|[a-z0-9]Id|[a-z0-9]ID|_uuid|Uuid|UUID))$/
 const FORM_BODY_RE = /^[A-Za-z0-9_%.+-]+=[^&]*(?:&[A-Za-z0-9_%.+-]+=[^&]*)*$/
 const GQL_RAW_PREFIX_RE = /^(?:#[^\n]*\n|\s)*(?:query|mutation|subscription|\{)/i
 
@@ -73,6 +83,11 @@ const leafName = (l: SlotNode): string =>
   l.name
 const scalarText = (v: SlotNode['value']): string | null =>
   typeof v === 'string' ? v : typeof v === 'number' && Number.isFinite(v) ? String(v) : null
+const isEntitySeg = (val: string): boolean =>
+  val.length <= 256 &&
+  (ENTITY_SEG_SHAPE_RE.test(val) || (ID_CHARSET_RE.test(val) && DIGIT_RE.test(val)))
+const isTenantSelector = (l: SlotNode, keys: ReadonlySet<string>): boolean =>
+  keys.size > 0 && (keys.has(normKey(l.name)) || keys.has(normKey(leafName(l))))
 const isRpcFmt = (fmt: SlotTree['format']): boolean =>
   fmt === 'graphql-json' ||
   fmt === 'graphql-raw' ||
@@ -100,6 +115,7 @@ function toEntitySlot(
   tree: SlotTree,
   source: EntitySlotResolutionSource,
   priority: 1 | 2 | 3 | 4 | 5,
+  tenantKeys: ReadonlySet<string>,
 ): EntitySlot {
   const pathIdx = typeof l.meta?.pathSegmentIndex === 'number' ? l.meta.pathSegmentIndex : undefined
   const rb = l.meta?.batchIndex
@@ -121,6 +137,7 @@ function toEntitySlot(
     ...(tree.format.startsWith('trpc-')
       ? { superjson: Boolean(l.meta?.superjson || tree.framing.trpc?.superjson) }
       : {}),
+    ...(isTenantSelector(l, tenantKeys) ? { tenantSelector: true } : {}),
   }
 }
 
@@ -153,10 +170,11 @@ function dynamicPathIndices(tree: SlotTree): Set<number> {
 export function resolveEntitySlots(tree: SlotTree, ctx?: ResolveEntitySlotsContext): EntitySlot[] {
   const out: EntitySlot[] = []
   const seen = new Set<string>()
+  const tenantKeys = new Set([...(ctx?.tenantSelectorKeys ?? [])].map(normKey).filter(Boolean))
   const push = (l: SlotNode, src: EntitySlotResolutionSource, prio: 1 | 2 | 3 | 4 | 5): void => {
     if (seen.has(l.path)) return
     seen.add(l.path)
-    out.push(toEntitySlot(l, tree, src, prio))
+    out.push(toEntitySlot(l, tree, src, prio, tenantKeys))
   }
 
   if (ctx?.explicitSlotPath) {
@@ -211,6 +229,13 @@ export function resolveEntitySlots(tree: SlotTree, ctx?: ResolveEntitySlotsConte
   if (wantNorm)
     for (const l of tplLeaves) if (normKey(leafName(l)) === wantNorm) push(l, 'template_param', 3)
   for (const l of tplLeaves) push(l, 'template_param', 3)
+  // Dynamic REST path segments are template params (priority 3): they rank above every priority-4/5 slot.
+  const dynIdxs = dynamicPathIndices(tree)
+  for (const l of ordered) {
+    const idx = l.meta?.pathSegmentIndex
+    if (l.location === 'path' && typeof idx === 'number' && dynIdxs.has(idx))
+      push(l, 'template_param', 3)
+  }
 
   pushExact(toValueSet(ctx?.attestedValues), 'attested_reflection', 4)
 
@@ -223,16 +248,15 @@ export function resolveEntitySlots(tree: SlotTree, ctx?: ResolveEntitySlotsConte
     if (matched && ((s !== null && s.trim().length > 0) || l.value === null))
       push(l, 'protocol_id_key', 5)
   }
-  for (const l of keyPool) {
+  // Entity IDs first, then caller-declared tenant selectors: a tenant key is never the default target.
+  const idKeyLeaves = keyPool.filter(l => {
     const s = scalarText(l.value)
-    if (
-      (ID_KEY_RE.test(l.name) || ID_KEY_RE.test(leafName(l))) &&
-      s !== null &&
-      s.trim().length > 0
-    ) {
-      push(l, 'protocol_id_key', 5)
-    }
-  }
+    return (
+      (ID_KEY_RE.test(l.name) || ID_KEY_RE.test(leafName(l))) && s !== null && s.trim().length > 0
+    )
+  })
+  for (const l of idKeyLeaves) if (!isTenantSelector(l, tenantKeys)) push(l, 'protocol_id_key', 5)
+  for (const l of idKeyLeaves) push(l, 'protocol_id_key', 5)
   if (tree.format.startsWith('trpc-') || tree.format === 'jsonrpc') {
     for (const l of keyPool) {
       const s = scalarText(l.value)
@@ -240,13 +264,8 @@ export function resolveEntitySlots(tree: SlotTree, ctx?: ResolveEntitySlotsConte
       if (prim && s !== null && s.trim().length > 0) push(l, 'protocol_id_key', 5)
     }
   }
-  const dynIdxs = dynamicPathIndices(tree)
-  for (const l of ordered) {
-    const idx = l.meta?.pathSegmentIndex
-    if (l.location === 'path' && typeof idx === 'number' && dynIdxs.has(idx))
-      push(l, 'template_param', 3)
-  }
-  return out
+  // Stable: push order within a priority is preserved; output is always sorted by priority.
+  return out.sort((a, b) => a.priority - b.priority)
 }
 
 function decodeForExtraction(req: WireEnvelopeInput): SlotTree {
@@ -281,7 +300,7 @@ export function extractEnvelopeEntityIds(req: EnvelopeEntityIdInput): string[] {
     if (val === null || !val.trim()) continue
     if (l.location === 'path') {
       const okSeg = /^\d+$/.test(val) || val.length >= 4 || /^[a-z]\d{1,3}$/i.test(val)
-      if (!isTrpc && !VERSION_SEG_RE.test(val) && ENTITY_SEG_RE.test(val) && okSeg) addId(val)
+      if (!isTrpc && !VERSION_SEG_RE.test(val) && isEntitySeg(val) && okSeg) addId(val)
       continue
     }
     if (l.location === 'header') continue
@@ -290,7 +309,7 @@ export function extractEnvelopeEntityIds(req: EnvelopeEntityIdInput): string[] {
       BODY_ID_KEY_RE.test(l.name) ||
       BODY_ID_KEY_RE.test(logical) ||
       (l.meta?.trpc === true && l.name === 'input') ||
-      (l.meta?.jsonrpc === true && /^\d+$/.test(l.name) && ENTITY_SEG_RE.test(val))
+      (l.meta?.jsonrpc === true && /^\d+$/.test(l.name) && isEntitySeg(val))
     if (isId) addId(val)
   }
   return [...ids]

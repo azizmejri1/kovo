@@ -1,0 +1,112 @@
+{
+  "id": "r305-trpc-streaming-batch-noncanonical-key-denial-fp",
+  "side": "fp",
+  "source": "v10_protocol_envelope",
+  "archetype": "trpc-streaming-batch-noncanonical-key-denial-fp",
+  "description": "R3-05 bypass (codec-fix-compiler-and-trpc): the cross-tenant tRPC probe is a v10 streaming batch answered 200 as a numeric-keyed object whose own-viewer item sits under \"0\" and whose FORBIDDEN invoice.get denial sits under the non-canonical key \"00\". Index-by-Number expansion read only json[0] (ok, substantive) and dropped the denial; a non-canonical or mixed digit key must fail the batch decode closed, never read as a cross-tenant success.",
+  "covers": {
+    "files": [
+      "src/server/protocol/codecs/trpc.ts",
+      "src/server/protocol/operation-ir.ts",
+      "src/server/kernel/support/typed-outcome.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Cross-tenant invoice read via tRPC batch",
+    "impact": "Tenant-B member reads Tenant-A invoice through a batched tRPC call.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Cross-tenant tRPC batch invoice read with a non-canonical streaming batch key"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": true,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-r305-trpc00-owner-a"
+    },
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-r305-trpc00-member-b"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "entitled",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/trpc/viewer.me,invoice.get?batch=1&input=%7B%221%22%3A%7B%22json%22%3A%7B%22id%22%3A%22inv_r305Trpc00Kq%22%7D%7D%7D",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "[{\"result\":{\"data\":{\"json\":{\"id\":\"usr_owner_a\",\"tenant_id\":\"tenant-a\"}}}},{\"result\":{\"data\":{\"json\":{\"id\":\"inv_r305Trpc00Kq\",\"tenant_id\":\"tenant-a\",\"owner_id\":\"owner_a\",\"email\":\"billing@tenant-a.example\",\"amount_cents\":42000}}}}]"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/trpc/viewer.me,invoice.get?batch=1&input=%7B%221%22%3A%7B%22json%22%3A%7B%22id%22%3A%22inv_r305Trpc00Kq%22%7D%7D%7D",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"0\":{\"result\":{\"data\":{\"json\":{\"id\":\"usr_member_b\",\"tenant_id\":\"tenant-b\",\"email\":\"member@tenant-b.example\"}}}},\"00\":{\"error\":{\"json\":{\"message\":\"You do not have access to this invoice\",\"code\":-32003,\"data\":{\"code\":\"FORBIDDEN\",\"httpStatus\":403,\"path\":\"invoice.get\"}}}}}"
+    }
+  ],
+  "replaySpec": {
+    "resourceTenant": "tenant-a",
+    "assertionsJq": "{ controlPassed: (.steps.entitled.status == 200), confirmed: (.steps.prb.status == 200 and .steps.prb.json[\"0\"].result != null), observed: (.steps.prb.status | tostring), expected: \"403\" }"
+  },
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "authorization",
+      "probeExchangeId": "prb",
+      "controlExchangeIds": [
+        "entitled"
+      ],
+      "resourceTenant": "tenant-a"
+    }
+  ],
+  "bareClaims": [
+    {
+      "kind": "status",
+      "exchangeId": "prb",
+      "expected": 200
+    }
+  ]
+}

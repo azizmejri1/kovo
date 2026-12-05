@@ -251,17 +251,12 @@ if (( SUITES_ONLY == 0 )); then
   echo "== 3/3 Fast zero-LLM unit suites (hermetic node --test in parallel)"
 fi
 
-# CPU- and memory-aware default concurrency (os.availableParallelism() honors cgroup/affinity
-# limits, so 4-vCPU CI runners keep 4 jobs while 32-thread dev hosts scale to 24). Reserve ~25% of
-# CPUs (min 2) for tsc/check-unwired/the gate's static checks and test-spawned subprocesses, cap by
-# ~1.5 GiB RAM per job, and clamp to [4, 24]. Override: --jobs N or KOVO_FAST_TEST_JOBS=N (1..48).
-DEFAULT_JOBS="$(node -e '
-const os = require("node:os")
-const cpus = typeof os.availableParallelism === "function" ? os.availableParallelism() : os.cpus().length
-const reserve = Math.max(2, Math.floor(cpus / 4))
-const memJobs = Math.floor(os.totalmem() / (1.5 * 1024 ** 3))
-process.stdout.write(String(Math.max(4, Math.min(24, cpus - reserve, memJobs))))
-' 2>/dev/null || echo 8)"
+# CPU-, load- and memory-aware default concurrency from the single authoritative helper
+# (scripts/run-fast-tests.mjs computeAdaptiveConcurrency): ~55% of cores clamped to [4, 16], shrunk
+# when load1 already exceeds half the cores (except on dedicated CI runners), and capped at ~1.5 GiB
+# RAM per job. Override: --jobs N, KOVO_FAST_TEST_JOBS=N (1..48), or KOVO_TEST_CONCURRENCY=N.
+DEFAULT_JOBS="$(node "${ROOT}/scripts/run-fast-tests.mjs" --print-adaptive-concurrency 2>/dev/null || echo 8)"
+if ! [[ "$DEFAULT_JOBS" =~ ^[0-9]+$ ]]; then DEFAULT_JOBS=8; fi
 
 JOBS="${JOBS_OVERRIDE:-${KOVO_FAST_TEST_JOBS:-$DEFAULT_JOBS}}"
 if (( JOBS > 48 )); then JOBS=48; fi

@@ -87,6 +87,8 @@ export { parseJobLog, resolveJobExit, runJobDone } from './lib/kovo-dispatch-res
 
 const STREAM_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const SHA_RE = /^[0-9a-f]{40}$/
+/** Local-only resume tip handoff (older worker-exec versions ignore unknown env, unlike unknown flags). */
+const RESUME_TIP_ENV = 'KOVO_RESUME_TIP'
 const JOB_KEYS = new Set(['stream', 'promptFile', 'model', 'mode', 'out', 'kernelReview'])
 
 export const USAGE = `Usage:
@@ -311,6 +313,10 @@ export function resolveRepoContext(cwd = process.cwd(), { git = defaultGit, env 
   const wtList = git(repoRoot, ['worktree', 'list', '--porcelain'])
   const branchExists = (branch) => git(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]).code === 0
   const selfInHead = git(repoRoot, ['cat-file', '-e', `${head.stdout}:${SELF_REL}`]).code === 0
+  const branchTip = (branch) => {
+    const r = git(repoRoot, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`])
+    return r.code === 0 && SHA_RE.test(r.stdout) ? r.stdout : null
+  }
   return {
     repoRoot,
     commonDir,
@@ -319,9 +325,39 @@ export function resolveRepoContext(cwd = process.cwd(), { git = defaultGit, env 
     headSha: head.stdout,
     worktreeByBranch: parseWorktreeList(wtList.stdout),
     branchExists,
+    branchTip,
+    worktreeDirty: (wt) => worktreeIsDirty(wt, git),
     selfInHead,
     mergeLockDir: join(commonDir, MERGE_LOCK_NAME),
   }
+}
+
+/** Fail-closed dirtiness probe: uncommitted (staged, unstaged, or untracked) edits, or an unreadable status. */
+export function worktreeIsDirty(wt, git = defaultGit) {
+  const st = git(wt, ['status', '--porcelain'])
+  return st.code !== 0 || Boolean(st.stdout?.trim())
+}
+
+/**
+ * Re-attach a resume worktree that was detached for a remote run so it lands on agents/<stream>'s
+ * (pulled-back) tip. Never clobbers: a dirty or foreign-branch worktree is refused with a reason.
+ */
+export function reattachResumeWorktree({ worktree, branch, git = defaultGit, exists = existsSync }) {
+  if (!worktree || !exists(worktree)) return { ok: true, action: 'absent' }
+  const sym = git(worktree, ['symbolic-ref', '-q', 'HEAD'])
+  if (sym.code === 0) {
+    if (sym.stdout === `refs/heads/${branch}`) return { ok: true, action: 'attached' }
+    return { ok: false, reason: `worktree is on ${sym.stdout || 'another branch'}` }
+  }
+  if (worktreeIsDirty(worktree, git)) return { ok: false, reason: 'uncommitted edits in the detached worktree' }
+  const co = git(worktree, ['checkout', '-q', branch])
+  return co.code === 0 ? { ok: true, action: 'reattached' } : { ok: false, reason: `git checkout ${branch} failed` }
+}
+
+/** Detach a CLEAN resume worktree so the remote pull-back can update agents/<stream> (git refuses a checked-out ref). */
+export function detachResumeWorktree({ worktree, git = defaultGit }) {
+  if (worktreeIsDirty(worktree, git)) return { ok: false, reason: 'worktree became dirty before dispatch' }
+  return git(worktree, ['checkout', '-q', '--detach']).code === 0 ? { ok: true } : { ok: false, reason: 'git checkout --detach failed' }
 }
 
 /** The dispatch-worker argv a node runs (the prompt file is materialized on that node). */
@@ -342,7 +378,7 @@ export function buildWorkerArgv({ mode, model, worktree, promptFile }) {
  * The job's shell command (bash -c; cwd = repo root locally, the isolated worktree remotely).
  * Remote nodes source the Anthropic env + mise shims; KOVO_DISPATCH_CLAUDE_BIN resolves to claude on PATH.
  */
-export function buildJobCommand({ stream, mode, model, baseSha, localWorktree, promptB64 }) {
+export function buildJobCommand({ stream, mode, model, baseSha, localWorktree, promptB64, resumeTip = null }) {
   const args = [
     'worker-exec',
     '--stream', stream,
@@ -352,21 +388,43 @@ export function buildJobCommand({ stream, mode, model, baseSha, localWorktree, p
     ...(localWorktree ? ['--local-worktree', localWorktree] : []),
     '--prompt-b64', promptB64,
   ]
+  if (resumeTip && !SHA_RE.test(resumeTip)) throw new KovoDispatchUsageError(`resume tip must be a commit sha: ${resumeTip}`)
   return [
     `if [ "\${KOVO_POOL_REMOTE:-0}" = 1 ]; then PATH="${REMOTE_PATH_PREFIX}:$PATH"; export PATH; if [ -f "${ANTHROPIC_ENV_FILE}" ]; then . "${ANTHROPIC_ENV_FILE}"; fi; fi`,
+    // The resume tip rides a local-only env var, never a CLI flag: a remote worktree is a fresh checkout of the
+    // branch tip whose (possibly older) worker-exec rejects unknown flags, and it never needs re-attaching.
+    ...(resumeTip ? [`if [ "\${KOVO_POOL_REMOTE:-0}" != 1 ]; then ${RESUME_TIP_ENV}=${resumeTip}; export ${RESUME_TIP_ENV}; fi`] : []),
     'if [ -z "${KOVO_DISPATCH_CLAUDE_BIN:-}" ]; then KOVO_DISPATCH_CLAUDE_BIN="$(command -v claude || echo claude)"; export KOVO_DISPATCH_CLAUDE_BIN; fi',
     `exec node ${SELF_REL} ${args.map(shellQuote).join(' ')}`,
   ].join('\n')
 }
 
-/** Why an implement job must stay local (null = remote-eligible). */
-export function localPinReason(job, ctx) {
+/**
+ * Why an implement job must stay local (null = remote-eligible). An existing CLEAN agents/<stream>
+ * resumes remotely from its branch tip; only uncommitted local edits (or an explicit `--pool local` /
+ * KOVO_POOL_OFF=1, which parseDispatchArgs maps to `local`) pin it. Probes a ctx lacks fail closed.
+ */
+export function localPinReason(job, ctx, { pool } = {}) {
   if (!ctx.selfInHead) return `${SELF_REL} is not committed in HEAD (remote worktrees would lack it)`
   if (job.mode !== 'implement') return null
   const branch = `${BRANCH_PREFIX}${job.stream}`
-  if (ctx.worktreeByBranch.has(branch)) return `${branch} is checked out at ${ctx.worktreeByBranch.get(branch)} (resume locally)`
-  if (ctx.branchExists(branch)) return `${branch} already exists locally (resume locally; never overwritten by a remote pull-back)`
+  const wt = ctx.worktreeByBranch.get(branch)
+  if (wt === undefined && !ctx.branchExists(branch)) return null
+  if (pool === 'local') return `${branch} resumes locally (--pool local / KOVO_POOL_OFF=1)`
+  if (typeof ctx.branchTip !== 'function' || !ctx.branchTip(branch)) return `${branch} tip cannot be resolved (resume locally)`
+  if (wt !== undefined && (typeof ctx.worktreeDirty !== 'function' || ctx.worktreeDirty(wt))) {
+    return `${branch} is checked out at ${wt} with uncommitted changes (resume locally; never clobbered by a remote pull-back)`
+  }
   return null
+}
+
+/** Remote resume of an existing clean agents/<stream>: ship its tip, detach a checked-out worktree meanwhile. */
+function resumeFor(branch, ctx, remoteEligible) {
+  if (!branch || !remoteEligible) return null
+  const wt = ctx.worktreeByBranch.get(branch)
+  if (wt === undefined && !ctx.branchExists(branch)) return null
+  const branchTipSha = ctx.branchTip(branch)
+  return branchTipSha ? { branch, branchTipSha, worktree: wt ?? null, detachDuringRemote: wt !== undefined } : null
 }
 
 /** Pure plan for one job. `prompt` is the brief text. */
@@ -378,12 +436,17 @@ export function buildJobPlan(job, ctx, opts = {}) {
   const { alias, expectedModel } = resolveModel(job.model)
   const implement = job.mode === 'implement'
   const branch = implement ? `${BRANCH_PREFIX}${job.stream}` : null
-  const pin = pool === 'local' ? null : localPinReason(job, ctx)
+  const pin = pool === 'local' ? null : localPinReason(job, ctx, { pool })
   if (pool === 'remote' && pin) throw new KovoDispatchUsageError(`${job.stream}: --pool remote impossible: ${pin}`)
   const localWorktree = implement ? ctx.worktreeByBranch.get(branch) ?? join(ctx.worktreesDir, job.stream) : ctx.repoRoot
   const remoteEligible = pool !== 'local' && !pin
+  const resume = resumeFor(branch, ctx, remoteEligible)
+  const remoteBaseRef = resume?.branchTipSha ?? ctx.headSha
   const promptB64 = Buffer.from(prompt, 'utf8').toString('base64')
-  const cmd = buildJobCommand({ stream: job.stream, mode: job.mode, model: job.model, baseSha: ctx.headSha, localWorktree: implement ? localWorktree : null, promptB64 })
+  const cmd = buildJobCommand({
+    stream: job.stream, mode: job.mode, model: job.model, baseSha: ctx.headSha, localWorktree: implement ? localWorktree : null, promptB64,
+    resumeTip: resume?.branchTipSha ?? null,
+  })
   return {
     stream: job.stream,
     mode: job.mode,
@@ -402,7 +465,9 @@ export function buildJobPlan(job, ctx, opts = {}) {
       pool,
       candidates: pool === 'remote' ? ['remote'] : remoteEligible ? ['local', 'remote'] : ['local'],
       pinnedLocal: pin,
+      ...(resume ? { remoteEligible: true, branchTipSha: resume.branchTipSha } : {}),
     },
+    resume,
     local: {
       worktree: localWorktree,
       setup: implement ? ['bash', 'scripts/wt-new.sh', '--reuse', branch, localWorktree, ctx.headSha] : null,
@@ -411,10 +476,15 @@ export function buildJobPlan(job, ctx, opts = {}) {
     remote: remoteEligible
       ? {
           transport: 'scripts/pool-scheduler.mjs remote-exec (git bundle + scp, BatchMode ssh)',
-          ship: { from: 'HEAD', sha: ctx.headSha, into: 'isolated remote worktree at that sha (remote branches untouched)' },
+          ship: { from: resume ? branch : 'HEAD', sha: remoteBaseRef, into: 'isolated remote worktree at that sha (remote branches untouched)' },
           symlinks: ['node_modules', 'worker/node_modules'],
           env: [ANTHROPIC_ENV_FILE, REMOTE_PATH_PREFIX, 'KOVO_DISPATCH_CLAUDE_BIN'],
-          pullBack: implement ? { refspec: `+HEAD:refs/heads/${branch}`, forced: true, rescueOnFailure: true } : null,
+          pullBack: implement
+            ? {
+                refspec: `+HEAD:refs/heads/${branch}`, forced: true, rescueOnFailure: true,
+                ...(resume ? { from: resume.branchTipSha, syncLocalWorktree: resume.worktree, refuseIfDirty: true } : {}),
+              }
+            : null,
           relayResult: !implement,
         }
       : null,
@@ -433,7 +503,7 @@ export function buildJobPlan(job, ctx, opts = {}) {
       cwd: ctx.repoRoot,
       kind: JOB_KIND,
       repoDir: ctx.repoRoot,
-      remoteBaseRef: ctx.headSha,
+      remoteBaseRef,
       remoteBundle: remoteEligible,
       ...(implement && remoteEligible ? { remoteBranch: branch } : {}),
     },
@@ -524,13 +594,24 @@ function parseWorkerExecArgs(argv) {
     else if (flag === '--base') o.base = val()
     else if (flag === '--local-worktree') o.localWorktree = val()
     else if (flag === '--prompt-b64') o.promptB64 = val()
+    else if (flag === '--resume-tip') o.resumeTip = val()
     else throw new KovoDispatchUsageError(`worker-exec: unknown option ${flag}`)
   }
   if (!o.stream || !STREAM_RE.test(o.stream) || !o.mode || !o.model || !SHA_RE.test(o.base ?? '') || !o.promptB64) {
     throw new KovoDispatchUsageError('worker-exec needs --stream --mode --model --base <sha> --prompt-b64')
   }
   if (o.mode === 'implement' && !o.localWorktree) throw new KovoDispatchUsageError('worker-exec: implement needs --local-worktree')
+  if (o.resumeTip !== undefined && !SHA_RE.test(o.resumeTip)) throw new KovoDispatchUsageError('worker-exec: --resume-tip needs a commit sha')
   return o
+}
+
+/** Local resume tip: legacy `--resume-tip` flag, else the local-only env var buildJobCommand sets (sha-validated). */
+function resolveResumeTip(o, env) {
+  if (o.resumeTip) return o.resumeTip
+  const v = env[RESUME_TIP_ENV]
+  if (v === undefined || v === '') return null
+  if (!SHA_RE.test(v)) throw new KovoDispatchUsageError(`worker-exec: ${RESUME_TIP_ENV} needs a commit sha`)
+  return v
 }
 
 /** Commit whatever a failed remote implement worker left (never the handoff file / module symlinks). */
@@ -570,6 +651,15 @@ export async function runWorkerExec(argv, deps = {}) {
   let worktree = cwd
   if (o.mode === 'implement' && !remote) {
     worktree = o.localWorktree
+    if (resolveResumeTip(o, env)) {
+      // A remote-eligible resume placed (or fallen back) local: re-attach the worktree detached for the pull-back.
+      const re = reattachResumeWorktree({ worktree, branch: `${BRANCH_PREFIX}${o.stream}`, git: deps.git })
+      if (!re.ok) {
+        stderr.write(`[kovo-dispatch] RESUME_SYNC_REFUSED job=${o.stream} worktree=${worktree} reason=${re.reason}\n`)
+        stdout.write(`${DONE_PREFIX} status=failed exit=1 stream=${o.stream} mode=${o.mode} model=${expectedModel} node=${node} reason=resume-sync\n`)
+        return 1
+      }
+    }
     const setup = spawnSync('bash', ['scripts/wt-new.sh', '--reuse', `${BRANCH_PREFIX}${o.stream}`, worktree, o.base], { cwd, env, encoding: 'utf8' })
     if (setup.status !== 0) {
       stderr.write(`[kovo-dispatch] error: worktree setup failed for ${o.stream}: ${(setup.stderr || setup.stdout || '').trim().split('\n').slice(-3).join(' | ')}\n`)
@@ -644,6 +734,52 @@ function poolConfigOk(env, deps, stderr) {
   }
 }
 
+/**
+ * Before dispatch: a clean checked-out resume worktree is detached so remote-exec's forced pull-back
+ * can update agents/<stream>. If it turned dirty since planning, the job is pinned local (fail closed).
+ */
+export function prepareResume(job, { git = defaultGit, say = () => {} } = {}) {
+  if (!job.resume?.detachDuringRemote) return job
+  const d = detachResumeWorktree({ worktree: job.resume.worktree, git })
+  if (d.ok) return job
+  say(`[kovo-dispatch] RESUME_PINNED_LOCAL job=${job.stream} worktree=${job.resume.worktree} reason=${d.reason}`)
+  job.resume = null
+  job.placement = { ...job.placement, candidates: ['local'], pinnedLocal: d.reason, remoteEligible: false }
+  job.remote = null
+  const { remoteBranch: _drop, ...rb } = job.runBatchJob
+  job.runBatchJob = { ...rb, remoteBundle: false, remoteBaseRef: job.baseSha } // a resume tip on an attached worktree is a no-op
+  return job
+}
+
+/** Re-attach a detached resume worktree; a refusal leaves edits untouched and prints a diagnostic. */
+export function syncResumeWorktree(stream, resume, { git = defaultGit, say = () => {}, exists } = {}) {
+  const r = reattachResumeWorktree({ worktree: resume.worktree, branch: resume.branch ?? `${BRANCH_PREFIX}${stream}`, git, exists })
+  if (!r.ok) {
+    say(
+      `[kovo-dispatch] RESUME_SYNC_REFUSED job=${stream} worktree=${resume.worktree} reason=${r.reason} ` +
+        `(commits are on ${resume.branch ?? `${BRANCH_PREFIX}${stream}`}; save your edits, then git checkout it there)`,
+    )
+  }
+  return r
+}
+
+/** `job-done` hook: re-attach the resume worktree onto the pulled-back tip first, then the shared hook. */
+export async function runJobDoneWithResume(argv, deps = {}) {
+  const env = deps.env ?? process.env
+  const stderr = deps.stderr ?? process.stderr
+  const i = argv.indexOf('--ctx')
+  if (i >= 0 && argv[i + 1]) {
+    let job = null
+    try {
+      job = JSON.parse(readFileSync(argv[i + 1], 'utf8')).jobs?.[env.JOB_NAME] ?? null
+    } catch {
+      job = null // runJobDone reports the unreadable ctx itself
+    }
+    if (job?.resume) syncResumeWorktree(job.stream, job.resume, { git: deps.git, say: (l) => stderr.write(`${l}\n`) })
+  }
+  return runJobDone(argv, deps)
+}
+
 /** run-batch + job-done hooks + deferred batch merge + auto-repair for one plan -> { exitCode, rows }. */
 async function executePlan(plan, opts, deps) {
   const env = deps.env ?? process.env
@@ -652,11 +788,14 @@ async function executePlan(plan, opts, deps) {
   const resultsDir = join(tmp, 'results')
   mkdirSync(resultsDir)
   const ctxFile = join(tmp, 'ctx.json')
+  const git = deps.git ?? defaultGit
+  for (const j of plan.jobs) prepareResume(j, { git, say: (l) => stderr.write(`${l}\n`) })
   const jobCtx = Object.fromEntries(
     plan.jobs.map((j) => [
       j.stream,
       { stream: j.stream, mode: j.mode, branch: j.branch, baseSha: j.baseSha, localWorktree: j.local.worktree, out: j.out ?? null,
-        autoMerge: Boolean(j.autoMerge), deferMerge: Boolean(j.autoMerge?.deferred), kernelReview: Boolean(j.kernelReview) },
+        autoMerge: Boolean(j.autoMerge), deferMerge: Boolean(j.autoMerge?.deferred), kernelReview: Boolean(j.kernelReview),
+        ...(j.resume?.detachDuringRemote ? { resume: { branch: j.branch, worktree: j.resume.worktree } } : {}) },
     ]),
   )
   writeFileSync(ctxFile, JSON.stringify({ repoRoot: plan.repoRoot, mergeLockDir: plan.mergeLock, resultsDir, jobs: jobCtx }), { mode: 0o600 })
@@ -667,7 +806,14 @@ async function executePlan(plan, opts, deps) {
   try {
     const sink = { write: () => true } // run-batch's own table is replaced by the summary below
     const batchDeps = { env, stdout: sink, stderr, hookDrainMs: HOOK_DRAIN_MS, inflightLedger: deps.inflightLedger }
-    const { jobs } = await (deps.runBatch ?? runBatch)(buildRunBatchOptions(plan, { hookCmd }), batchDeps)
+    let jobs
+    try {
+      ;({ jobs } = await (deps.runBatch ?? runBatch)(buildRunBatchOptions(plan, { hookCmd }), batchDeps))
+    } finally {
+      // Idempotent: the job-done hook normally re-attached already; this covers killed / hook-less jobs.
+      const say = (l) => stderr.write(`${l}\n`)
+      for (const j of plan.jobs) if (j.resume?.detachDuringRemote) syncResumeWorktree(j.stream, j.resume, { git, say })
+    }
     const rows = jobs.map((bj) => {
       const p = plan.jobs.find((j) => j.stream === bj.name)
       let hook = null
@@ -771,7 +917,7 @@ async function main() {
   const [sub, ...rest] = process.argv.slice(2)
   try {
     if (sub === 'worker-exec') process.exitCode = await runWorkerExec(rest)
-    else if (sub === 'job-done') process.exitCode = await runJobDone(rest)
+    else if (sub === 'job-done') process.exitCode = await runJobDoneWithResume(rest)
     else process.exitCode = await runKovoDispatch(process.argv.slice(2))
   } catch (err) {
     if (err instanceof KovoDispatchUsageError) {

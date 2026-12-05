@@ -1,8 +1,4 @@
-/**
- * V10-P2 / V11 Protocol-Agnostic Multi-Persona Matrix Sweep planner & bounded `$0`-LLM executor.
- * Plans signal-prioritized defensive-QA differential slots across REST, tRPC, GraphQL SDL, and Next.js Server Actions
- * over the 4-persona matrix (`org-a:owner`, `org-a:member`, `org-b:owner`, `anon`), governed by run request + wall-clock budgets.
- */
+/** Protocol-agnostic multi-persona Matrix Sweep planner & bounded `$0`-LLM executor. */
 import { createHash } from 'node:crypto'; import { MATRIX_SWEEP_UNBOUND_FALLBACK_TAG as UNBOUND_TAG, resolveMatrixSweepUnboundFallbackCap } from '../run-safety-budgets.ts'
 import { sendWithTimeout } from './matrix-sweep-transport.ts'
 import { extractNextActionFlightData } from '../core/http/next-flight.ts'
@@ -11,7 +7,7 @@ import { bindServerActionsToPolicyLeads, type MissingRoleGuardLead } from '../di
 import { decodeProtocolRequest, decodeProtocolResponse, type DecodedRequest, type DecodedResponse } from '../protocol/operation-ir.ts'
 import type { TenancyCanaryMode } from '../kernel/oracles/tenancy-canary.ts'
 import { HostQuarantinedError, HostTimeoutBreaker, sendThroughHostBreaker } from './host-timeout-breaker.ts'
-import type { ExecutableLeadInput } from './lead-market.ts'
+import type { ExecutableLeadInput } from './engine-types.ts'
 import { isOrgDeleteSlot, resolveSlotSchemaMeta } from './matrix-sweep-confirm-helpers.ts'
 import { withSuffixGraphqlOperations, buildProtocolSlotWireFallback, findLeafRouteEntry, inferIdSlotFromRequest, isBaselineSeedOnlyExemplar, isEntityBearingRestReadExemplar, isPolicyBackedDomainMutationSlot, isTrpcPath, materializeMultiParamPath, materializeMutatePath, normalizeSecondaryFkField, parseNextActionRouteHint, planProtocolMatrixSlots, PRIVILEGED_ROLE_OP_RE, READABLE_SECONDARY_FK_FIELDS, resolveSecondaryFkValue, secondaryFkWasRejected, slotStratum, stratifiedSlotOrder, structuralSlotScore } from './matrix-sweep-protocol-slots.ts'
 import { buildTenantHeaderBaselineHeaders, harvestExemplarTenantHeaders, planTenantHeaderSwapSlots, type TenantHeaderSwapMeta } from './matrix-sweep-tenant-headers.ts'
@@ -20,8 +16,11 @@ import { buildPrincipalTopologyGraph, SYNTHETIC_FALLBACK_PERSONAS, type Principa
 import type { RuntimeServerAction } from './probing-helpers.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import type { RedactedBodySkeleton, WireExemplar, WireTemplateCatalog } from './wire-template-catalog.ts'
-import { frontierTelemetry, matrixSweepFrontierCoverage } from './option7-frontier-wiring.ts'
 
+const matrixSweepFrontierTelemetry = (r: MatrixSweepResult) => ({
+  total: r.slotsTotal ?? r.slotsPlanned, probed: r.slotsProbed ?? r.slotsExecuted,
+  unreached: r.slotsUnreached ?? 0, stopReason: r.stopReason ?? 'completed',
+})
 
 export type MatrixSweepOracleId = 'tenancy_canary' | 'intra_tenant_rbac_bfla'
 export type MatrixSweepSlotKind = 'cross_tenant_primary_id' | 'cross_tenant_secondary_fk' | 'intra_tenant_role_premise' | 'permissive_mass_assignment'
@@ -786,7 +785,15 @@ export function formatMatrixSweepSummary(result: MatrixSweepResult, origin: stri
         event: 'v10.matrix_sweep.completed', subkind: 'v10.matrix_sweep.completed', sweepId: result.sweepId,
         slotsPlanned: result.slotsPlanned, slotsExecuted: result.slotsExecuted, anomaliesFound: result.anomaliesFound, leadsProduced: result.leadsProduced.length,
         ...(result.confirmedCount !== undefined ? { confirmedCount: result.confirmedCount } : {}), ...(result.seededObjectsCount !== undefined ? { seededObjectsCount: result.seededObjectsCount } : {}),
-        ...(result.enrichedRoutesCount !== undefined ? { enrichedRoutesCount: result.enrichedRoutesCount } : {}), elapsedMs: result.elapsedMs, aborted: result.aborted, ...(result.slotsTotal !== undefined ? { slotsTotal: result.slotsTotal, slotsProbed: result.slotsProbed ?? result.slotsExecuted, slotsUnreached: result.slotsUnreached ?? 0, stopReason: result.stopReason ?? 'completed', frontier: frontierTelemetry(matrixSweepFrontierCoverage(result)) } : {}),
+        ...(result.enrichedRoutesCount !== undefined ? { enrichedRoutesCount: result.enrichedRoutesCount } : {}),
+        elapsedMs: result.elapsedMs, aborted: result.aborted,
+        ...(result.slotsTotal !== undefined
+          ? {
+              slotsTotal: result.slotsTotal, slotsProbed: result.slotsProbed ?? result.slotsExecuted,
+              slotsUnreached: result.slotsUnreached ?? 0, stopReason: result.stopReason ?? 'completed',
+              frontier: matrixSweepFrontierTelemetry(result),
+            }
+          : {}),
       },
     },
   }

@@ -257,15 +257,3 @@ export function renderPolicyDenial(scope: V9PolicyScope, denial: Omit<V9PolicyRe
       ...(sentinelRetryOpen ? { retryWith: { principalId: SYNTHETIC_SENTINEL_RETRY.principalId, headers: { ...SYNTHETIC_SENTINEL_RETRY.headers } } } : {}) },
   }
 }
-
-/** True when a tool summary is a pure policy rejection that sent nothing to the target. */
-export function isPolicyOnlySummary(summary: string): boolean {
-  if (!summary.startsWith('{') || !summary.includes('"errorCode"')) return false
-  try {
-    const parsed = JSON.parse(summary) as { errorCode?: unknown; wireSent?: unknown }
-    return typeof parsed.errorCode === 'string' && POLICY_ONLY_ERROR_CODES.has(parsed.errorCode) && parsed.wireSent !== true
-  } catch { return false }
-}
-
-/** Finite credit for turns whose every tool call was a pure policy rejection (never charged against the turn cap up to this). */
-export const V9_MAX_POLICY_ONLY_TURN_CREDIT = 64

@@ -27,7 +27,6 @@ import {
   evaluateLiveTenancyOrRbac, selectSecondaryTenancyOracle,
   type LiveTenancyOracleId, type LiveTenancyVerifyMode,
 } from '../inline/live-tenancy-verifier.ts'
-import { compileProofPlan, executeProofPlan, type ExecuteProofPlanParams } from '../inline/prove-hypothesis-compiler.ts'
 import { browserExecCustodyRequest, custodyLabel, dispatchNonAuthzCustody } from '../inline/non-authz-dispatch.ts'
 import {
   buildOpaqueRoleRbacClaim, choreographMissingControls, mergePathAndQuery, runChoreographedAdjudication,
@@ -35,6 +34,7 @@ import {
   type ChoreographResponse, type ChoreographSendAsPersona,
 } from '../inline/verify-auto-choreograph.ts'
 import { experimentActorFacts, planForReplayPass, ReplayCreatedObjectBinder } from './experiment-replay-pass.ts'
+import { tenantCustodyKeysForArms, withOptionalTenantCustody, type TenantCustodyLease } from '../inline/tenant-custody-lease.ts'
 import { evaluateV11Claim, hostTenantMembershipsFromFactLog, parseJsonSafe } from './v11-claim-adjudicator.ts'
 import type { V11KisSink, V11OracleClaim } from './v11-claim-adjudicator.ts'
 
@@ -449,8 +449,8 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
   const factLog = hydratedFactLog ?? buildFactLogFromRecordedExchanges(exchanges, personas, input.policyContext?.signingKey)
   const ordered = factLog.orderedExchanges()
   const v11Ctx = { kernel, factLog, personas, hostTenantMemberships: hostTenantMembershipsFromFactLog(factLog), kisSink: input.kisSink,
-    hostMintLedger: input.hostMintLedger, scopedMintLedger: input.scopedMintLedger, hostRolePremises: input.hostRolePremises,
-    vulnClassHint: input.vulnClassHint }
+    hostMintLedger: input.hostMintLedger, ...(input.scopedMintLedger ? { scopedMintLedger: input.scopedMintLedger } : {}),
+    hostRolePremises: input.hostRolePremises, vulnClassHint: input.vulnClassHint }
   // Default terminal = the LAST host-recorded probe-arm exchange (unlabeled exchanges default to `probe`), so a
   // reproducer that closes with a trailing anon/denied control still adjudicates its real attacker probe.
   const termFact = (input.terminalExchangeId ? factLog.getExchange(input.terminalExchangeId) : undefined)
@@ -654,7 +654,7 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
 export interface AdjudicateWithChoreographyInput extends AdjudicateTranscriptInput {
   readonly sendAsPersona?: ChoreographSendAsPersona; readonly privilegedWitnessCandidates?: readonly ExperimentArm[]
   readonly baselineCollectionCandidates?: readonly ExperimentArm[]; readonly victimSeedCandidates?: readonly ExperimentArm[]
-  readonly maxChoreographExchanges?: number
+  readonly maxChoreographExchanges?: number; readonly custodyLease?: TenantCustodyLease; readonly signal?: AbortSignal // C20 run custody
 }
 
 /** Adjudicate a host transcript and auto-choreograph missing differential controls once on typed rejects. */
@@ -668,12 +668,15 @@ export async function adjudicateTranscriptWithChoreography(input: AdjudicateWith
     : (hydratedFactLog ? buildRecordedExchangesFromFactLog(hydratedFactLog, input.credentialProvenance, input.exchangeOrigins) : [])
   const { exchanges, personas } = enrichRecordedExchangesWithProvenance(baseExchanges, input.credentialProvenance, input.personas)
   const factLog = hydratedFactLog ?? buildFactLogFromRecordedExchanges(exchanges, personas, input.policyContext?.signingKey)
-  return runChoreographedAdjudication({
+  const custodyArms = [factLog.orderedExchanges().map(ex => ({ origin: ex.origin, principalId: ex.actor })), // C20 (sends only)
+    input.privilegedWitnessCandidates, input.baselineCollectionCandidates, input.victimSeedCandidates]
+  return withOptionalTenantCustody(input.sendAsPersona ? input.custodyLease : null,
+    () => tenantCustodyKeysForArms(custodyArms, personas, input.credentialProvenance), () => runChoreographedAdjudication({
     baseInput: { ...input, factLog, recordedExchanges: undefined, personas }, factLog, personas, adjudicate: adjudicateTranscript,
     sendAsPersona: input.sendAsPersona, privilegedWitnessCandidates: input.privilegedWitnessCandidates,
     baselineCollectionCandidates: input.baselineCollectionCandidates, victimSeedCandidates: input.victimSeedCandidates,
     maxChoreographExchanges: input.maxChoreographExchanges,
-  })
+  }), input.signal)
 }
 
 /**
@@ -685,20 +688,14 @@ export async function executeExperimentPlan(params: {
   readonly credentialProvenance?: CredentialProvenanceStore | null; readonly policyContext?: TerminalOraclePolicyContext
   readonly kernel?: BoundKernel; readonly autoChoreograph?: boolean; readonly kisSink?: V11KisSink
   readonly privilegedWitnessCandidates?: readonly ExperimentArm[]; readonly baselineCollectionCandidates?: readonly ExperimentArm[]
-  readonly victimSeedCandidates?: readonly ExperimentArm[]; readonly compiledHypothesis?: Omit<ExecuteProofPlanParams, 'personas' | 'kernel' | 'kisSink'>
+  readonly victimSeedCandidates?: readonly ExperimentArm[]; readonly custodyLease?: TenantCustodyLease; readonly signal?: AbortSignal
 }): Promise<TranscriptAdjudicationOutcome> {
-  if (params.compiledHypothesis) {
-    const ch = params.compiledHypothesis, compiled = await executeProofPlan({ ...ch, plan: ch.plan ?? compileProofPlan(ch.spec, ch.options), personas: params.personas, ...(params.kernel ? { kernel: params.kernel } : {}), ...(params.kisSink ? { kisSink: params.kisSink } : {}) })
-    const missingFact = compiled.confirmed ? null : classifyMissingFactSlot(compiled.oracleId, compiled.rejectedBy, compiled.reason)
-    const path = compiled.oracleId === 'tenancy_canary' || compiled.oracleId === 'intra_tenant_rbac_bfla' || compiled.oracleId === 'field_scope_rls' || compiled.oracleId === 'identity_binding' || compiled.oracleId === 'anti_abuse_parity' || compiled.oracleId === 'flow_canary' ? compiled.oracleId : 'none'
-    return { confirmed: compiled.confirmed, adjudicatorPath: path, oracleId: compiled.oracleId, vulnClass: compiled.vulnClass, transport: decodeProtocolRequest({ origin: ch.spec.target.origin, method: ch.spec.target.method, path: ch.spec.target.path }).transport, operationKey: compiled.operationKey, reason: compiled.reason, rejectedBy: compiled.rejectedBy, missingFact, ...(missingFact ? { recoveryHint: describeMissingFactRecovery(missingFact) } : {}), exchangeIds: compiled.exchangeIds, oobEventIds: [], browserTraceIds: [], ...(compiled.receiptRow ? { receiptRow: compiled.receiptRow } : {}), evidence: compiled.evidence, replayVerifiedCount: compiled.replayVerifiedCount }
-  }
   const { transport, personas } = params
   const replayCount = Math.max(1, Math.min(3, Math.floor(params.plan.replayCount ?? 2)))
   const enableChoreo = params.autoChoreograph ?? params.plan.autoChoreograph ?? true
   // Each pass mints + proves its OWN fresh canary on its OWN created object in its OWN fresh fact log (never a pass-1 anchor).
   const createdObjects = new ReplayCreatedObjectBinder()
-  const runOnce = async (passIndex: number): Promise<TranscriptAdjudicationOutcome> => {
+  const runPass = async (passIndex: number): Promise<TranscriptAdjudicationOutcome> => {
     const plan = planForReplayPass({
       ...params.plan, ...(params.privilegedWitnessCandidates ? { privilegedWitnessCandidates: params.privilegedWitnessCandidates } : {}),
       ...(params.baselineCollectionCandidates ? { baselineCollectionCandidates: params.baselineCollectionCandidates } : {}),
@@ -764,6 +761,10 @@ export async function executeExperimentPlan(params: {
     })
   }
 
+  const ep = params.plan, custodyArms = [ep.arms, ep.privilegedWitnessCandidates, ep.baselineCollectionCandidates, ep.victimSeedCandidates,
+    params.privilegedWitnessCandidates, params.baselineCollectionCandidates, params.victimSeedCandidates] // C20: every pass actor's tenant
+  const runOnce = (pass: number) => withOptionalTenantCustody(params.custodyLease,
+    () => tenantCustodyKeysForArms(custodyArms, personas, params.credentialProvenance), () => runPass(pass), params.signal)
   // The receipt stays anchored on pass 1 (the plan's own run-ledger mint); later passes only add independent replays.
   const first = await runOnce(0)
   if (!first.confirmed) return { ...first, replayVerifiedCount: 0 }
@@ -777,7 +778,7 @@ export async function executeExperimentPlan(params: {
 }
 
 /** True when an exchange represents a semantically usable terminal for direct adjudication (supports 2xx, 3xx, and denial-differential terminals). */
-export function isAdjudicableTerminalStatus(input: {
+function isAdjudicableTerminalStatus(input: {
   readonly method: string
   readonly path: string
   readonly headers?: Readonly<Record<string, string>>

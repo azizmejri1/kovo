@@ -13,8 +13,6 @@ export type ReleaseTenantCustody = () => void
 export interface TenantCustodyLease {
   /** Resolves once every key is held (FIFO per key); the returned release is idempotent. */
   acquire(tenantKeys: readonly string[], signal?: AbortSignal): Promise<ReleaseTenantCustody>
-  /** Keys currently held (diagnostics / tests). */
-  heldKeys(): readonly string[]
 }
 
 interface KeySlot {
@@ -30,6 +28,88 @@ export function canonicalTenantCustodyKeys(tenantKeys: readonly string[]): strin
     .map(k => (typeof k === 'string' ? k.trim() : ''))
     .filter(k => k.length > 0)
   return [...new Set(keys)].sort()
+}
+
+/** One actor in a custody window: the origin it acts on and its persona id/handle (`null` / anonymous = no custody). */
+export interface TenantCustodyActor {
+  readonly origin: string
+  readonly principalId: string | null | undefined
+}
+
+/** Persona facts the lease keys on (structural subset of `ResolvedPersona`). */
+export interface TenantCustodyPersona {
+  readonly id?: string
+  readonly handle: string
+  readonly tenantRef?: string | null
+}
+
+const ANON_PRINCIPAL_RE = /^(?:anon|anonymous|none|unauthenticated)$/
+const normKey = (v: string | null | undefined): string => (v ?? '').trim().toLowerCase()
+
+function findCustodyPersona(
+  personas: ReadonlyMap<string, TenantCustodyPersona>,
+  principal: string,
+): TenantCustodyPersona | undefined {
+  const direct = personas.get(principal)
+  if (direct) return direct
+  for (const p of personas.values()) {
+    if (normKey(p.id) === principal || normKey(p.handle) === principal) return p
+  }
+  return undefined
+}
+
+/**
+ * Lease keys for the actors of one custody window: each named actor's tenant (persona handle when untenanted),
+ * scoped by origin. Anonymous actors hold no custody.
+ */
+export function tenantCustodyKeysForActors(
+  actors: readonly TenantCustodyActor[],
+  personas: ReadonlyMap<string, TenantCustodyPersona>,
+): string[] {
+  const keys = actors.flatMap(({ origin, principalId }) => {
+    const principal = normKey(principalId)
+    if (!principal || ANON_PRINCIPAL_RE.test(principal)) return []
+    const p = findCustodyPersona(personas, principal)
+    const tenant = normKey(p?.tenantRef)
+    const scope = normKey(origin)
+    return [
+      tenant ? `${scope}|tenant:${tenant}` : `${scope}|persona:${normKey(p?.handle) || principal}`,
+    ]
+  })
+  return canonicalTenantCustodyKeys(keys)
+}
+
+/** Structural custody arm (an `ExperimentArm` / host exchange subset): who acts on which origin. */
+export interface TenantCustodyArm {
+  readonly origin: string
+  readonly principalId?: string | null
+  readonly derivedCredentialId?: string
+}
+
+/** Resolves a derived credential to its root persona (structural `CredentialProvenanceStore` subset). */
+export interface TenantCustodyLineage {
+  resolveLineage(id: string): { readonly rootPersona: string } | null
+}
+
+/** Lease keys for a window's arm groups: explicit principal, else the derived credential's root persona. */
+export function tenantCustodyKeysForArms(
+  armGroups: ReadonlyArray<readonly TenantCustodyArm[] | undefined>,
+  personas: ReadonlyMap<string, TenantCustodyPersona>,
+  lineage?: TenantCustodyLineage | null,
+): string[] {
+  return tenantCustodyKeysForActors(
+    armGroups
+      .flatMap(arms => arms ?? [])
+      .map(arm => ({
+        origin: arm.origin,
+        principalId:
+          arm.principalId ??
+          (arm.derivedCredentialId
+            ? lineage?.resolveLineage(arm.derivedCredentialId)?.rootPersona
+            : null),
+      })),
+    personas,
+  )
 }
 
 export function createTenantCustodyLease(): TenantCustodyLease {
@@ -86,7 +166,6 @@ export function createTenantCustodyLease(): TenantCustodyLease {
         for (const key of [...held].reverse()) unlockOne(key)
       }
     },
-    heldKeys: () => [...slots.keys()].sort(),
   }
 }
 
@@ -103,4 +182,17 @@ export async function withTenantCustodyLease<T>(
   } finally {
     release()
   }
+}
+
+/**
+ * Run `fn` under the run's custody lease when one is wired (keys derived lazily, only when leased); a window with no
+ * lease (offline adjudication, pure re-adjudication that sends nothing) runs directly.
+ */
+export function withOptionalTenantCustody<T>(
+  lease: TenantCustodyLease | null | undefined,
+  tenantKeys: () => readonly string[],
+  fn: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  return lease ? withTenantCustodyLease(lease, tenantKeys(), fn, signal) : fn()
 }

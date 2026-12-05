@@ -11,7 +11,11 @@ import {
   buildUnverifiedLeadsDocument,
   selectStoredLeads,
 } from '../src/server/app/export/leads-export.ts'
-import { settleV9RejectedVerify, v9RejectCode } from '../src/server/engine/verify-reject-leads.ts'
+import {
+  settleV9RejectedVerify,
+  settleVerifyFindingRejection,
+  v9RejectCode,
+} from '../src/server/engine/verify-reject-leads.ts'
 import {
   evaluateIntraTenantRbac,
   type IntraTenantRbacExchange,
@@ -523,4 +527,61 @@ test('KIS replay fidelity: redacted credentials never collapse distinct personas
     )
     assert.equal(replayed.rejectedBy, live.rejectedBy)
   }
+})
+
+test('verify_finding rejection settles ONE coverage cell + ONE tap; arg-shape / Mode D / confirmed never settle', () => {
+  const cells: Array<Record<string, unknown>> = []
+  const taps: Array<Record<string, unknown>> = []
+  const coverage = { report: (e: Record<string, unknown>) => void cells.push(e) }
+  const tap = { observe: (o: Record<string, unknown>) => void taps.push(o) }
+  const recorded = [
+    {
+      exchangeId: 'ex-term',
+      origin: ORIGIN,
+      method: 'POST',
+      pathAndQuery: `${ROTATE}?x=1`,
+      status: 200,
+    },
+  ] as RecordedRequestExchange[]
+  const rejected = {
+    verified: false,
+    mode: 'A',
+    failureCode: 'missing_role_restriction_premise',
+    rejectedBy: 'kernel:intra_tenant_rbac_bfla',
+  }
+  settleVerifyFindingRejection(
+    coverage as never,
+    tap as never,
+    {},
+    rejected,
+    ['ex-setup', 'ex-term'],
+    recorded,
+  )
+  for (const out of [
+    { verified: true, mode: 'A' },
+    { ...rejected, mode: 'D' },
+    { ...rejected, rejectedBy: 'verify_finding_args' },
+  ])
+    settleVerifyFindingRejection(coverage as never, tap as never, {}, out, ['ex-term'], recorded)
+  assert.deepEqual(
+    cells.map(c => [c.origin, c.category, c.route, c.status, c.proofGapReason ?? null]),
+    [
+      [
+        ORIGIN,
+        'broken-access-control',
+        `POST ${ROTATE}`,
+        'needs_follow_up',
+        'premise_gap:missing_role_restriction_premise',
+      ],
+    ],
+  )
+  assert.equal(taps.length, 1)
+  assert.equal(taps[0]!.oracle, 'intra_tenant_rbac_bfla')
+  assert.equal(taps[0]!.reasonCode, 'missing_role_restriction_premise')
+  assert.equal(taps[0]!.probeExchangeId, 'ex-term')
+
+  // Unresolvable terminal (no recorded exchange, no reproducer): tap only, no origin-less coverage cell.
+  settleVerifyFindingRejection(coverage as never, tap as never, {}, rejected, [], recorded)
+  assert.equal(cells.length, 1)
+  assert.equal(taps.length, 2)
 })

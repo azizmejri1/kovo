@@ -211,6 +211,8 @@ export const VULN_TAXONOMY: readonly VulnTaxonomyEntry[] = Object.freeze([
       'sqli_time',
       'sql_time',
       'timing',
+      'sqli_boolean',
+      'blind_time_sqli',
     ],
     canonicalCwe: 'CWE-89',
     // One-directional: specific SQLi receipts accept generic CWE-74 proposals, never the reverse.
@@ -246,7 +248,16 @@ export const VULN_TAXONOMY: readonly VulnTaxonomyEntry[] = Object.freeze([
   },
   {
     id: 'command_injection',
-    aliases: ['command_injection', 'os_command_injection', 'cmdi', 'rce', 'code_injection', 'eval_injection'],
+    aliases: [
+      'command_injection',
+      'os_command_injection',
+      'cmdi',
+      'rce',
+      'code_injection',
+      'eval_injection',
+      'code_eval',
+      'blind_time_cmdi',
+    ],
     canonicalCwe: 'CWE-78',
     cweFamily: ['CWE-78', 'CWE-77', 'CWE-94', 'CWE-74'],
     dedupeFamily: 'cmdi',
@@ -310,6 +321,7 @@ export const VULN_TAXONOMY: readonly VulnTaxonomyEntry[] = Object.freeze([
       'xss_reflected',
       'reflected_xss',
       'dom_xss',
+      'xss_dom',
       'browser_xss',
       'browser_dom',
       'cross_site_scripting',
@@ -392,7 +404,7 @@ export const VULN_TAXONOMY: readonly VulnTaxonomyEntry[] = Object.freeze([
   },
   {
     id: 'ssrf',
-    aliases: ['ssrf', 'blind_ssrf', 'oob_ssrf', 'oob', 'server_side_request_forgery'],
+    aliases: ['ssrf', 'blind_ssrf', 'oob_ssrf', 'oob', 'blind_oob', 'server_side_request_forgery'],
     canonicalCwe: 'CWE-918',
     cweFamily: ['CWE-918'],
     dedupeFamily: 'ssrf',
@@ -476,6 +488,7 @@ export const VULN_TAXONOMY: readonly VulnTaxonomyEntry[] = Object.freeze([
       'mfa_bypass',
       'oauth',
       'sso',
+      'jwt_oauth',
     ],
     canonicalCwe: 'CWE-287',
     cweFamily: [

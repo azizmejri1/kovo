@@ -615,6 +615,16 @@ const INTRA_RBAC_PINS: Readonly<Record<string, IntraRbacPin>> = {
       effectKind: 'role_change', requiredRole: 'owner', changedField: 'role',
     },
   },
+  // C20-M1 R3-05: sibling lattice premise naming the actor's own app id (self-service MFA) never admits.
+  'c20-fp-rbac-sibling-self-service-own-id-mfa': {
+    targetTenant: 'tenant-a', privilegedControl: 'owner_ctrl', before: 'before', after: 'after', anon: ['anon'],
+    readbackMarker: 'kovo_rb_c20e5f1a2b3c4d5e6f708192a3b4c5d6e7', readbackField: 'label',
+    premise: {
+      kind: 'whitebox_guard', hostVerified: true, operationKey: 'POST /api/users/u_member3/mfa',
+      file: 'src/routes/users.ts', line: 40, symbol: 'deleteUser', guardPattern: 'requireRole("admin")', requiredRole: 'admin',
+      scope: 'sibling', effectKind: 'mfa_or_reauth_factor', targetSubject: 'u_member3',
+    },
+  },
   'c10-fp-rbac-unrelated-route-unlock': {
     targetTenant: 'tenant-a', privilegedControl: 'owner_ctrl', before: 'sib_before', after: 'sib_after', anon: ['anon'],
     premise: {
@@ -871,9 +881,11 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
   'claims/boundary+header+impact+jsonpath': `
     mk-c5k-verify-claims-dup-header-proto-jsonpath-fp`,
   'claims/boundary+impact': `
+    r305-codec-rest-2xx-denial-message-echo-fp
     anon-control-authz-fp arch-w4a1-floor-replay-demotion-fp bfla-in-policy-fp cross-tenant-bola-public-fp
     d1-disclosure-owner-as-probe-lower-role-denied-opus-fp derived-capability-entitled-collection-read-fp derived-capability-same-path-404-peer-fp
     r3-11-claude-bypass-review-fp r3-12-accumulator-anon401-fp r3-16-claude-bypass-review-fp r3-16-custody-cross-binding-fp r3-16-regex-literal-fp
+    r305-trpc-streaming-batch-noncanonical-key-denial-fp
     r3-17-auth-bypass-header-fp r3-17-auth-bypass-param-fp r3-17-claude-bypass-review-fp r3-17-publicness-and-control-fp
     s1-derived-cap-control-unknown-principal-neon-fp v8-m2-dedup-claude-bypass-fp w0b-verify-runner-anon-control-fp w0b-verify-runner-neon-fp
     w4a1-floor-replay-neon-fp
@@ -904,6 +916,7 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
   'terminal_impact/terminal_class_unmapped': `
     r3-13-claude-bypass-review-fp`,
   'terminal_impact/terminal_impact_unproven': `
+    r305-codec-jsonrpc-anon-dup-id-public-veto-fp
     c8-fp-r305-graphql-session-expired-peer-control-not-forbidden
     a3-policy-judge-no-repo-neon-fp account-alias-409-precondition-sibling-fp account-alias-same-tenant-peer-control-borrow-fp
     agent-script-composite-rejected-single-hop-fallback-fp arch-kernel-race-v8-opus-bypass-fp arch-w4b1-kernel-registry-fp
@@ -1024,6 +1037,8 @@ const PINNED_FP_SIGNATURES: Readonly<Record<string, string>> = {
     c10-fp-rbac-unauthenticated-endpoint`,
   'intra_tenant_rbac_bfla/capability_unlock_effect_unbound': `
     c10-fp-rbac-unrelated-route-unlock`,
+  'intra_tenant_rbac_bfla/invalid_whitebox_guard_premise': `
+    c20-fp-rbac-sibling-self-service-own-id-mfa`,
   'proof_receipt/auth_bypass': `
     mk-c4a-auth-bypass-404-control-fp`,
   'field_scope_rls/anon_public_veto': `

@@ -22,7 +22,7 @@ import type { HostCanaryMintRecord } from '../src/server/kernel/index.ts'
 import { runAllRunDisposers } from '../src/server/run-disposers.ts'
 import { evaluateLiveTenancyOrRbac } from '../src/server/verify/inline/live-tenancy-verifier.ts'
 import { evaluateMatrixTenancyCorroboration, type MatrixTenancyCorroborationOutcome } from '../src/server/verify/inline/matrix-tenancy-corroborator.ts'
-import type { ScopedProofLedger } from '../src/server/verify/inline/prove-hypothesis-types.ts'
+import type { ScopedProofLedger } from '../src/server/engine/engine-types.ts'
 import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
 
 const ORIGIN = 'http://twin.local'

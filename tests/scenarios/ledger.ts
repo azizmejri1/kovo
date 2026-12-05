@@ -209,14 +209,13 @@ async function runEngineScenario(prefix: string, mode: FixtureMode, script: read
   const env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
   try {
     const origin = app.origin
-    let scriptedAsset: string | null = null
+    let scriptedBranch: string | null = null
     let step = 0
     let pendingLabel: string | null = null
     let wireSeq = 0
     await runOption7V9Engine({
       runId: `run_ledger_${prefix}_${mode}`, allowedOrigins: [origin], principals: [{ ...BOB, originAllowlist: [origin] }],
-      leadMarketEnabled: false, // the step-indexed script drives the classic investigator flow
-      maxTurnsPerBranch: script.length + 2, assetConcurrency: 1, maxAssets: 1,
+      maxTurnsPerBranch: script.length + 2, assetConcurrency: 1,
       routes: [{ routeKey: `${origin} POST /graphql`, origin, method: 'POST', pathTemplate: '/graphql', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true }],
       transport: async req => {
         const url = new URL(req.path, req.origin)
@@ -232,11 +231,17 @@ async function runEngineScenario(prefix: string, mode: FixtureMode, script: read
       },
       verifier: async () => ({ verified: false, reason: 'ledger: verification not exercised' }),
       turnDriver: async req => {
-        scriptedAsset ??= req.asset.assetId
-        if (req.asset.assetId !== scriptedAsset) return [{ tool: 'complete', summary: 'ledger: unscripted asset' }]
-        const last = req.messages[req.messages.length - 1]
-        if (pendingLabel !== null && last?.role === 'tool') {
-          try { signalsFromToolOutput(prefix, pendingLabel, JSON.parse(last.content) as Record<string, unknown>, signals) } catch { signals.add(`${prefix}:unparseable-tool-output:${pendingLabel}`) }
+        // C17 swarm: every worker shares one asset, so script exactly one worker (the first branch to ask); its
+        // previous call's result is the newest `tool` message (a live blackboard digest trails the turn context).
+        scriptedBranch ??= req.branchId
+        if (req.branchId !== scriptedBranch) return [{ tool: 'complete', summary: 'ledger: unscripted worker' }]
+        const last = req.messages.findLast(m => m.role === 'tool')
+        if (pendingLabel !== null && last) {
+          try {
+            signalsFromToolOutput(prefix, pendingLabel, JSON.parse(last.content) as Record<string, unknown>, signals)
+          } catch {
+            signals.add(`${prefix}:unparseable-tool-output:${pendingLabel}`)
+          }
           pendingLabel = null
         }
         const next = script[step]

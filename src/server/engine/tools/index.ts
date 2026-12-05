@@ -8,8 +8,6 @@ export {
   investigatorToolNames,
   malformedToolArgsSummary,
   parseToolSummary,
-  toolNamesFor,
-  toolOutcomeOf,
   toolPromptRules,
   VERDICT_TOOLS,
   type InvestigatorAction,

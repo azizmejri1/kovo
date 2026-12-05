@@ -6,16 +6,24 @@
       "doodMode": "none",
       "supportsVerifyScript": true,
       "registeredTools": [
+        "browser_verify",
+        "check_canary",
+        "claim_work",
+        "code_graph",
         "complete",
-        "fork_branch",
         "grep_source",
         "hmac_sign",
         "http_send",
+        "inspect_exchange",
+        "mint_canary",
         "race_burst",
         "read_source",
+        "record_recipe",
         "repo_bash",
-        "verify_chain",
-        "verify_corroborated"
+        "repo_search",
+        "run_sandbox_script",
+        "spawn_worker",
+        "verify_finding"
       ],
       "reachableRecipes": {
         "core": [
@@ -100,16 +108,24 @@
       "doodMode": "host_bind",
       "supportsVerifyScript": true,
       "registeredTools": [
+        "browser_verify",
+        "check_canary",
+        "claim_work",
+        "code_graph",
         "complete",
-        "fork_branch",
         "grep_source",
         "hmac_sign",
         "http_send",
+        "inspect_exchange",
+        "mint_canary",
         "race_burst",
         "read_source",
+        "record_recipe",
         "repo_bash",
-        "verify_chain",
-        "verify_corroborated"
+        "repo_search",
+        "run_sandbox_script",
+        "spawn_worker",
+        "verify_finding"
       ],
       "reachableRecipes": {
         "core": [
@@ -194,16 +210,24 @@
       "doodMode": "none",
       "supportsVerifyScript": false,
       "registeredTools": [
+        "browser_verify",
+        "check_canary",
+        "claim_work",
+        "code_graph",
         "complete",
-        "fork_branch",
         "grep_source",
         "hmac_sign",
         "http_send",
+        "inspect_exchange",
+        "mint_canary",
         "race_burst",
         "read_source",
+        "record_recipe",
         "repo_bash",
-        "verify_chain",
-        "verify_corroborated"
+        "repo_search",
+        "run_sandbox_script",
+        "spawn_worker",
+        "verify_finding"
       ],
       "reachableRecipes": {
         "core": [

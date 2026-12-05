@@ -173,7 +173,11 @@ test('composeRun builds one frozen graph per run and fails fast instead of detac
     graph.tenantCustodyLease,
     'each composed run owns its own tenant custody lease',
   )
-  assert.deepEqual(graph.tenantCustodyLease.heldKeys(), [], 'a fresh run holds no tenant custody')
+  const fresh = await Promise.race([
+    graph.tenantCustodyLease.acquire(['tenant-a']).then(release => (release(), true)),
+    new Promise<boolean>(resolve => setImmediate(() => resolve(false))),
+  ])
+  assert.equal(fresh, true, 'a fresh run holds no tenant custody')
 
   const assignment = storage.makeWorker(run, 'investigation', run.candidates[0]!, 'graph', 'test')
   const sink = graph.findingSink.bind({ assignment, secrets: [] })

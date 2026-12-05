@@ -392,7 +392,6 @@ test('agentic runOption7V9Engine confirms deterministic matrix proofs directly, 
       wireCatalog: fx.catalog,
       personaLedger: fx.ledger,
       dataAccessObligations: fx.obligations,
-      leadMarketEnabled: true,
       budgetUsd: 2,
       maxTurnsPerBranch: 1,
       turnDriver: async () => [{ tool: 'complete', summary: 'done' }],
@@ -403,8 +402,7 @@ test('agentic runOption7V9Engine confirms deterministic matrix proofs directly, 
     assert.equal(res.toolCounts.mint_canary, 0)
     assert.equal(res.toolCounts.check_canary, 0)
     assert.equal(res.toolCounts.browser_verify, 0)
-    assert.equal(res.toolCounts.submit_verify_script, 0)
-    assert.equal(res.toolCounts.verify_corroborated, 0)
+    assert.equal(res.toolCounts.verify_finding, 0)
 
     const ran = await maybeRunV9Option7Engine({
       storage: {
@@ -420,14 +418,12 @@ test('agentic runOption7V9Engine confirms deterministic matrix proofs directly, 
       allowedOrigins: [srv.origin],
       wireCatalog: fx.catalog,
       personaLedger: fx.ledger,
-      leadMarketEnabled: true,
       maxTurnsPerBranch: 1,
     }, { id: 'run_v10_completed_tel' })
     assert.equal(ran, true)
     const completed = events.find(e => e.kind === 'v9.option7.completed')
     assert.ok(completed?.detail?.matrixSweep, 'v9.option7.completed must include matrixSweep aggregate counts')
-    assert.ok(completed?.detail?.leadMarket, 'v9.option7.completed must include leadMarket aggregate counts')
-    assert.ok(completed?.detail?.spendController, 'v9.option7.completed must include spendController aggregate counts')
+    assert.ok(completed?.detail?.swarm, 'v9.option7.completed must include swarm aggregate counts')
   }
 })
 

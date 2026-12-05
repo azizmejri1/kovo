@@ -21,7 +21,7 @@
  *    A timeout or error marks the node `offline` and never throws.
  *
  * Placement (`selectNode`):
- *  - reserve: interactive nodes (`local`) keep 25% of cores + 16 GiB RAM for the desktop, IDE,
+ *  - reserve: interactive nodes (`local`) keep 40% of cores + 16 GiB RAM for the desktop, IDE,
  *    browser, and other rooms. Headless nodes keep 15% of cores + 6 GiB (up to 85% utilization).
  *  - effectiveFreeRatio = min(freeCpuRatio, freeRamRatio) after subtracting BOTH the live load1 /
  *    used RAM AND the predicted cost of jobs already in flight on that node. Probed heavy processes
@@ -30,12 +30,22 @@
  *    (e.g. 20 `claude` sessions waiting on the API at load ~0) still count against the node.
  *  - filter: online + capabilities (requiresClaude / requiresDocker / requiresKvm) + the job fits in
  *    the free cores/RAM (clamped to node capacity, so an oversized job still runs on an idle node).
- *  - pick the highest effectiveFreeRatio (ties -> fewest active slots, then fewest in-flight cores). If every capable node is below MIN_HEADROOM (15%), return
+ *  - headless-first: while any eligible headless node keeps >= HEADLESS_FIRST_MIN_RATIO (30%) headroom,
+ *    interactive nodes (`local`) are only picked after every such headless node.
+ *  - pick the highest effectiveFreeRatio; near-ties (within NEAR_TIE_RATIO) -> fewest active slots, then
+ *    least-recently-placed (`lastPlacedAt`, so workers alternate), then fewest in-flight cores, then pool
+ *    order. If every capable node is below MIN_HEADROOM (15%), return
  *    { action: 'wait', reason: 'pool_saturated', bestHeadroom }. That is admission backpressure.
+ *
+ * Cross-process leases (`scripts/lib/pool-leases.mjs`): `pick` folds every live lease into the
+ *    in-flight load and records its own placement lease (`leaseId`) in one locked transaction, so
+ *    concurrent picks from separate processes never stampede the same node.
  *
  * CLI:
  *   node scripts/pool-scheduler.mjs status [--json] [--ssh-timeout-ms <ms>]
- *   node scripts/pool-scheduler.mjs pick --job <kind> [--json] [--ssh-timeout-ms <ms>]
+ *   node scripts/pool-scheduler.mjs pick --job <kind> [--json] [--ssh-timeout-ms <ms>] [--no-lease] [--dry-run]
+ *        [--lease-pid <pid>] [--lease-ttl-ms <ms>]
+ *   node scripts/pool-scheduler.mjs release --lease-id <id>
  *     (exit 0 = placed, 3 = wait / no eligible node, 2 = usage error)
  *
  * Zero dependencies.
@@ -47,6 +57,13 @@ import { accessSync, constants as fsConstants, existsSync, mkdtempSync, readFile
 import { cpus, freemem, homedir, loadavg, tmpdir, totalmem } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import {
+  leasesDisabled,
+  leasesToInflight,
+  readLeaseSnapshot,
+  releasePlacementLease,
+  transactPlacement,
+} from './lib/pool-leases.mjs'
 
 export const USAGE_EXIT_CODE = 2
 export const WAIT_EXIT_CODE = 3
@@ -71,7 +88,7 @@ export const INFLIGHT_RESIDUAL = 0.5
 const KB_PER_GB = 1024 * 1024
 
 export const RESERVES = Object.freeze({
-  interactive: Object.freeze({ coresRatio: 0.25, ramGb: 16 }),
+  interactive: Object.freeze({ coresRatio: 0.4, ramGb: 16 }),
   headless: Object.freeze({ coresRatio: 0.15, ramGb: 6 }),
 })
 
@@ -80,9 +97,9 @@ const profile = (cores, burstCores, ramGb, caps = {}) =>
 
 /** Predicted per-job cost. `cores` is the sustained reservation; `burstCores` is informational. */
 export const JOB_PROFILES = Object.freeze({
-  'coding-worker': profile(2, 4, 4, { requiresClaude: true }),
-  'merge-gate': profile(8, 12, 8),
-  'worker-gate': profile(8, 12, 8),
+  'coding-worker': profile(4, 8, 5, { requiresClaude: true }),
+  'merge-gate': profile(14, 20, 10),
+  'worker-gate': profile(14, 20, 10),
   tsc: profile(2, 4, 8),
   'docker-build': profile(6, 8, 8, { requiresDocker: true }),
   'bench-scan': profile(6, 8, 10, { requiresDocker: true }),
@@ -91,6 +108,12 @@ export const JOB_PROFILES = Object.freeze({
   generic: profile(1, 2, 1),
 })
 export const DEFAULT_JOB_KIND = 'generic'
+/** Cross-process placement lease TTL per job kind (pool-leases.json; dead caller PIDs are pruned sooner). */
+export const LEASE_TTL_MS = Object.freeze({ 'coding-worker': 15 * 60_000, 'merge-gate': 5 * 60_000, 'worker-gate': 5 * 60_000 })
+export const DEFAULT_LEASE_TTL_MS = 10 * 60_000
+export function leaseTtlMs(jobKind) {
+  return LEASE_TTL_MS[jobKind] ?? DEFAULT_LEASE_TTL_MS
+}
 /** Burst cores reserved per probed heavy process not tracked in flight (a settled coding worker's residual). */
 export const HEAVY_PROC_BURST_CORES = JOB_PROFILES['coding-worker'].cores * INFLIGHT_RESIDUAL
 
@@ -221,11 +244,13 @@ const HEAVY_PATTERNS = Object.freeze({
   docker: /(?:^|\/)(?:docker|docker-compose|buildkitd)(?:\s|$)/,
   chromium: /(?:^|\/)(?:chromium|chrome|headless_shell)(?:\s|$)/,
   claude: /(?:^|\/)claude(?:\s|$)/,
+  tooling: /(?:^|[/\s])(?:tsx|oxfmt|esbuild)(?:\.(?:sh|mjs|cjs|js|ts))?(?:\s|$)/,
+  gate: /(?:^|[/\s])(?:worker-gate|run-fast-tests|run-static-checks)(?:\.(?:sh|mjs|cjs|js|ts))?(?:\s|$)/,
 })
 
 /** Count active heavy processes from `ps -eo args=` output (chromium helpers with --type= skipped). */
 export function countHeavyProcesses(psText) {
-  const counts = { tsc: 0, nodeTest: 0, docker: 0, chromium: 0, claude: 0, total: 0 }
+  const counts = { tsc: 0, nodeTest: 0, docker: 0, chromium: 0, claude: 0, tooling: 0, gate: 0, total: 0 }
   for (const line of String(psText).split('\n')) {
     const args = line.trim()
     if (!args) continue
@@ -311,7 +336,8 @@ export async function probeLocal(node = DEFAULT_POOL[0], deps = {}) {
 export const REMOTE_HEAVY_PROC_AWK =
   '/KOVO_POOL_PROBE/{next} ' +
   '/(^|\\/)(chromium|chrome|headless_shell)( |$)/ && /--type=/{next} ' +
-  '/(^|\\/)(tsc|docker|docker-compose|buildkitd|chromium|chrome|headless_shell|claude)( |$)|--test( |$)/{n++} ' +
+  '/(^|\\/)(tsc|docker|docker-compose|buildkitd|chromium|chrome|headless_shell|claude)( |$)|--test( |$)|' +
+  '(^|[\\/ ])(tsx|oxfmt|esbuild|worker-gate|run-fast-tests|run-static-checks)(\\.(sh|mjs|cjs|js|ts))?( |$)/{n++} ' +
   'END{print n+0}'
 
 export const REMOTE_PROBE_SCRIPT = [
@@ -465,12 +491,23 @@ function capable(node, prof) {
   return null
 }
 
+/** Headless nodes at or above this headroom are preferred over interactive nodes (desktop protection). */
+export const HEADLESS_FIRST_MIN_RATIO = 0.3
+/** Candidates whose effectiveFreeRatio is within this of the best are tie-broken (slots, then LRP). */
+export const NEAR_TIE_RATIO = 0.05
+
 /**
  * Pick the node for one job. `poolState` is probePool()'s result (or its `nodes` array);
- * `inflightByNode` maps node name -> { cores, ramGb } already scheduled there (see inflightLoad).
+ * `inflightByNode` maps node name -> { cores, ramGb, jobs } already scheduled there (see inflightLoad /
+ * leasesToInflight). `lastPlacedAt` maps node name -> epoch ms of its last placement (LRP tie-break).
  * Returns { action: 'place', node, ... } or { action: 'wait', reason, bestHeadroom, bestNode, ... }.
  */
-export function selectNode(poolState, jobKind = DEFAULT_JOB_KIND, inflightByNode = {}, { minHeadroom = MIN_HEADROOM } = {}) {
+export function selectNode(
+  poolState,
+  jobKind = DEFAULT_JOB_KIND,
+  inflightByNode = {},
+  { minHeadroom = MIN_HEADROOM, lastPlacedAt = {} } = {},
+) {
   const prof = resolveProfile(jobKind)
   const nodes = Array.isArray(poolState) ? poolState : poolState?.nodes ?? []
   const rejected = []
@@ -481,22 +518,23 @@ export function selectNode(poolState, jobKind = DEFAULT_JOB_KIND, inflightByNode
       rejected.push({ node: node.name, reason: why })
       return
     }
-    const h = computeHeadroom(node, inflightByNode[node.name])
+    const h = computeHeadroom(node, inflightByNode?.[node.name])
     const fits = h.freeCores >= Math.min(prof.cores, h.usableCores) && h.freeRamGb >= Math.min(prof.ramGb, h.usableRamGb)
-    rows.push({ node, order, h, eligible: fits && h.effectiveFreeRatio >= minHeadroom })
+    const placedAt = Number(lastPlacedAt?.[node.name]) || 0
+    rows.push({ node, order, h, placedAt, eligible: fits && h.effectiveFreeRatio >= minHeadroom })
   })
   if (rows.length === 0) return { action: 'wait', reason: 'no_eligible_node', bestHeadroom: null, bestNode: null, rejected }
-  rows.sort(
-    (a, b) =>
-      b.h.effectiveFreeRatio - a.h.effectiveFreeRatio ||
-      a.h.activeSlots - b.h.activeSlots ||
-      a.h.inflightCores - b.h.inflightCores ||
-      a.order - b.order,
-  )
-  const best = rows.find((r) => r.eligible)
-  if (!best) {
+  const tieBreak = (a, b) =>
+    a.h.activeSlots - b.h.activeSlots || a.placedAt - b.placedAt || a.h.inflightCores - b.h.inflightCores || a.order - b.order
+  rows.sort((a, b) => b.h.effectiveFreeRatio - a.h.effectiveFreeRatio || tieBreak(a, b))
+  let pool = rows.filter((r) => r.eligible)
+  if (pool.length === 0) {
     return { action: 'wait', reason: 'pool_saturated', bestHeadroom: rows[0].h.effectiveFreeRatio, bestNode: rows[0].node.name, rejected }
   }
+  const headlessFirst = pool.filter((r) => !r.node.interactive && r.h.effectiveFreeRatio >= HEADLESS_FIRST_MIN_RATIO)
+  if (headlessFirst.length > 0) pool = headlessFirst
+  const top = pool[0].h.effectiveFreeRatio
+  const best = pool.filter((r) => top - r.h.effectiveFreeRatio <= NEAR_TIE_RATIO + 1e-9).sort(tieBreak)[0]
   return {
     action: 'place',
     node: best.node.name,
@@ -1262,7 +1300,9 @@ export async function runRemoteJob({
 
 export const USAGE = `Usage:
   node scripts/pool-scheduler.mjs status [--json] [--ssh-timeout-ms <ms>]
-  node scripts/pool-scheduler.mjs pick --job <kind> [--json] [--ssh-timeout-ms <ms>]
+  node scripts/pool-scheduler.mjs pick --job <kind> [--json] [--ssh-timeout-ms <ms>] [--no-lease] [--dry-run]
+      [--lease-pid <pid>] [--lease-ttl-ms <ms>]
+  node scripts/pool-scheduler.mjs release --lease-id <id> [--json]
   node scripts/pool-scheduler.mjs remote-gate --host <host> [--repo <dir>] [--remote-repo <dir>]
       [--branch <ref>] [--sha <sha>] [--base-sha <sha>] [--base-ref <ref>] [--gate-cmd <cmd>] [--full] [--json]
   node scripts/pool-scheduler.mjs remote-exec --host <host> --cmd <cmd> [--repo <dir>] [--remote-repo <dir>]
@@ -1271,11 +1311,13 @@ export const USAGE = `Usage:
 Load-aware placement across the compute pool (KOVO_COMPUTE_POOL, else
 \${KOVO_STATE_DIR:-~/.config/kovo}/compute-pool.json, else local + kovo-worker-1).
 Job kinds: ${Object.keys(JOB_PROFILES).join(', ')}.
+pick records a cross-process placement lease (leaseId) in \${KOVO_STATE_DIR:-~/.config/kovo}/pool-leases.json
+(KOVO_POOL_LEASES_PATH overrides, KOVO_POOL_LEASES_OFF=1 disables); the lease pid defaults to the caller (ppid).
 pick exit: 0 placed, ${WAIT_EXIT_CODE} wait (pool saturated / no eligible node), ${USAGE_EXIT_CODE} usage error.
 remote-gate / remote-exec exit: 0 pass, ${REMOTE_UNREACHABLE_EXIT_CODE} ssh/repo unreachable (fallback), non-zero fail-closed.
 `
 
-const CLI_CMDS = new Set(['status', 'pick', 'remote-gate', 'remote-exec'])
+const CLI_CMDS = new Set(['status', 'pick', 'release', 'remote-gate', 'remote-exec'])
 
 export function parseCliArgs(argv) {
   const opts = {
@@ -1297,6 +1339,11 @@ export function parseCliArgs(argv) {
     jobName: undefined,
     jobKind: undefined,
     nodeName: undefined,
+    noLease: false,
+    dryRun: false,
+    leasePid: undefined,
+    leaseTtlMs: undefined,
+    leaseId: undefined,
   }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
@@ -1309,6 +1356,15 @@ export function parseCliArgs(argv) {
     if (flag === '-h' || flag === '--help') opts.help = true
     else if (flag === '--json') opts.json = true
     else if (flag === '--full') opts.forceFullGate = true
+    else if (flag === '--no-lease') opts.noLease = true
+    else if (flag === '--dry-run') opts.dryRun = true
+    else if (flag === '--lease-id') opts.leaseId = take()
+    else if (flag === '--lease-pid' || flag === '--lease-ttl-ms') {
+      const v = take()
+      if (!/^[1-9]\d{0,9}$/.test(v)) throw new PoolConfigError(`${flag} must be a positive integer (got "${v}")`)
+      if (flag === '--lease-pid') opts.leasePid = Number(v)
+      else opts.leaseTtlMs = Number(v)
+    }
     else if (flag === '--job') opts.job = take()
     else if (flag === '--host') opts.host = take()
     else if (flag === '--repo') opts.repoDir = take()
@@ -1330,10 +1386,12 @@ export function parseCliArgs(argv) {
     else throw new PoolConfigError(flag.startsWith('-') ? `unknown option ${flag}` : `unexpected argument "${flag}"`)
   }
   if (opts.help) return opts
-  if (!opts.cmd) throw new PoolConfigError('expected a command: status | pick | remote-gate | remote-exec')
+  if (!opts.cmd) throw new PoolConfigError('expected a command: status | pick | release | remote-gate | remote-exec')
   if (opts.cmd === 'pick') {
     if (!opts.job) throw new PoolConfigError('pick requires --job <kind>')
     resolveProfile(opts.job)
+  } else if (opts.cmd === 'release') {
+    if (!opts.leaseId || !/^[\w.-]{1,80}$/.test(opts.leaseId)) throw new PoolConfigError('release requires a valid --lease-id <id>')
   } else if (opts.cmd === 'remote-gate') {
     if (!opts.host || !NODE_NAME_RE.test(opts.host)) throw new PoolConfigError(`remote-gate requires a valid --host (got ${JSON.stringify(opts.host)})`)
     if (opts.remoteRepoDir) validateRemoteRepoDir(opts.remoteRepoDir)
@@ -1353,11 +1411,11 @@ export function parseCliArgs(argv) {
 const pct = (r) => (r == null ? '-' : `${Math.round(r * 100)}%`)
 
 /** Text status table + per-job-kind recommendation. */
-export function formatStatus(state) {
+export function formatStatus(state, inflightByNode = {}, { lastPlacedAt = {}, activeLeases } = {}) {
   const head = ['NODE', 'STATE', 'LOAD1/5', 'CORES', 'FREE_RAM', 'HEADROOM', 'HEAVY', 'CAPS']
   const rows = state.nodes.map((n) => {
     if (!n.online) return [n.name, `offline(${n.offlineReason ?? '?'})`, '-', '-', '-', '-', '-', '-']
-    const h = computeHeadroom(n)
+    const h = computeHeadroom(n, inflightByNode[n.name])
     const caps = [n.hasClaude && 'claude', n.hasDocker && 'docker', n.hasKvm && 'kvm'].filter(Boolean).join(',') || '-'
     return [
       n.name,
@@ -1372,12 +1430,45 @@ export function formatStatus(state) {
   })
   const widths = head.map((h, c) => Math.max(h.length, ...rows.map((r) => r[c].length)))
   const fmt = (r) => r.map((cell, c) => cell.padEnd(widths[c])).join('  ').trimEnd()
-  const out = [fmt(head), ...rows.map(fmt), '', 'next placement per job kind:']
+  const leaseLine = activeLeases == null ? [] : [`active cross-process leases: ${activeLeases}`]
+  const out = [fmt(head), ...rows.map(fmt), ...leaseLine, '', 'next placement per job kind:']
   for (const kind of Object.keys(JOB_PROFILES)) {
-    const d = selectNode(state, kind)
+    const d = selectNode(state, kind, inflightByNode, { lastPlacedAt })
     out.push(`  ${kind.padEnd(14)} ${d.action === 'place' ? `${d.node} (headroom ${pct(d.effectiveFreeRatio)})` : `wait ${d.reason}${d.bestNode ? ` best=${d.bestNode}:${pct(d.bestHeadroom)}` : ''}`}`)
   }
   return `${out.join('\n')}\n`
+}
+
+/** Live cross-process leases folded into inflightByNode (empty when disabled or the ledger is unreadable). */
+function readLeaseView() {
+  if (leasesDisabled()) return { inflightByNode: {}, activeLeases: 0, lastPlacedAt: {} }
+  try {
+    const { leases, lastPlacedAt } = readLeaseSnapshot()
+    const inflightByNode = leasesToInflight(leases, Date.now(), { weight: inflightWeight })
+    return { inflightByNode, activeLeases: leases.length, lastPlacedAt }
+  } catch (err) {
+    process.stderr.write(`[pool-scheduler] warn: pool-leases unreadable (${err?.message ?? err}); status ignores leases\n`)
+    return { inflightByNode: {}, activeLeases: 0, lastPlacedAt: {} }
+  }
+}
+
+/**
+ * `pick`: fold live cross-process leases into in-flight load, select, and record this placement's
+ * lease in ONE locked transaction. `--dry-run` / `--no-lease` select against leases without recording.
+ */
+export function pickWithLeases(state, { job, dryRun = false, noLease = false, leasePid, leaseTtlMs: ttlOverride } = {}, leaseOpts = {}) {
+  const prof = resolveProfile(job)
+  const select = ({ inflightByNode, lastPlacedAt }) => selectNode(state, job, inflightByNode, { lastPlacedAt })
+  const lease = dryRun || noLease
+    ? null
+    : () => ({ jobKind: job, pid: leasePid ?? process.ppid, ttlMs: ttlOverride ?? leaseTtlMs(job), cores: prof.cores, ramGb: prof.ramGb })
+  try {
+    return transactPlacement({ select, lease, weight: inflightWeight, ...leaseOpts })
+  } catch (err) {
+    // The ledger is advisory: a busy/unwritable lock never blocks placement.
+    process.stderr.write(`[pool-scheduler] warn: pool-leases unavailable (${err?.message ?? err}); placing without a lease\n`)
+    return { decision: selectNode(state, job), lease: null, activeLeases: 0 }
+  }
 }
 
 async function main() {
@@ -1438,19 +1529,29 @@ async function main() {
     process.exitCode = res.exitCode
     return
   }
+  if (opts.cmd === 'release') {
+    const released = releasePlacementLease(opts.leaseId)
+    const text = opts.json ? JSON.stringify({ leaseId: opts.leaseId, released }) : released ? 'released' : 'not_found'
+    process.stdout.write(`${text}\n`)
+    return
+  }
   const state = await probePool({ nodes, sshTimeoutMs: opts.sshTimeoutMs })
   if (opts.cmd === 'status') {
+    const { inflightByNode, activeLeases, lastPlacedAt } = readLeaseView()
     if (opts.json) {
-      const recommendations = Object.fromEntries(Object.keys(JOB_PROFILES).map((k) => [k, selectNode(state, k)]))
-      const nodesOut = state.nodes.map((n) => (n.online ? { ...n, headroom: computeHeadroom(n) } : n))
-      process.stdout.write(`${JSON.stringify({ probedAt: state.probedAt, minHeadroom: MIN_HEADROOM, nodes: nodesOut, recommendations })}\n`)
+      const recommend = (k) => [k, selectNode(state, k, inflightByNode, { lastPlacedAt })]
+      const recommendations = Object.fromEntries(Object.keys(JOB_PROFILES).map(recommend))
+      const nodesOut = state.nodes.map((n) => (n.online ? { ...n, headroom: computeHeadroom(n, inflightByNode[n.name]) } : n))
+      process.stdout.write(
+        `${JSON.stringify({ probedAt: state.probedAt, minHeadroom: MIN_HEADROOM, activeLeases, nodes: nodesOut, recommendations })}\n`,
+      )
     } else {
-      process.stdout.write(formatStatus(state))
+      process.stdout.write(formatStatus(state, inflightByNode, { lastPlacedAt, activeLeases }))
     }
     return
   }
-  const d = selectNode(state, opts.job)
-  if (opts.json) process.stdout.write(`${JSON.stringify({ job: opts.job, ...d })}\n`)
+  const { decision: d, lease } = pickWithLeases(state, opts)
+  if (opts.json) process.stdout.write(`${JSON.stringify({ job: opts.job, ...d, ...(lease ? { leaseId: lease.id } : {}) })}\n`)
   else process.stdout.write(d.action === 'place' ? `${d.node}\n` : `wait ${d.reason}${d.bestNode ? ` best=${d.bestNode}:${pct(d.bestHeadroom)}` : ''}\n`)
   if (d.action !== 'place') process.exitCode = WAIT_EXIT_CODE
 }

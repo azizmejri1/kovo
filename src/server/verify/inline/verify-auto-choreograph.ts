@@ -730,7 +730,7 @@ export function selectLiveWitnessCandidates(routes: readonly LiveChoreographRout
   return (terminalPath ? orderByEntityFitness(out, terminalPath, a => a.path) : out).slice(0, Math.max(0, Math.floor(limit)))
 }
 /** Live `RequestBroker` persona sender + route-catalog K3 witness candidates for `adjudicateTranscriptWithChoreography`. */
-export function createLiveChoreographySeam(params: LiveChoreographySeamParams): LiveChoreographySeam {
+function createLiveChoreographySeam(params: LiveChoreographySeamParams): LiveChoreographySeam {
   const done = new Set<string>()
   const sendAsPersona: ChoreographSendAsPersona = async (persona, req) => {
     let res: Awaited<ReturnType<LiveChoreographTransport>>

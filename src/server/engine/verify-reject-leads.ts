@@ -10,8 +10,9 @@
 import { classifyKernelRejectCode, isClassifiedRejectCode } from '../verify/leads/reject-lattice.ts'
 import type { RecordedRequestExchange } from '../verify/compiler/trace-proof-compiler-types.ts'
 import { createLeadRejectionTap, type LeadRejectionTap } from '../verify/leads/rejection-tap.ts'
-import type { LiveRunSession } from './live-adapters.ts'
-import type { V9CoverageLedger } from './live-seam-helpers.ts'
+import type { LiveRunSession } from './live-bootstrap.ts'
+import { V9_SWEEP_COVERAGE_CATEGORY, type V9CoverageLedger } from './live-seam-helpers.ts'
+import { isAuthzVerifyFindingOracle } from './tools/verify-finding.ts'
 
 export interface V9RejectedVerify {
   readonly origin: string
@@ -30,6 +31,8 @@ export interface V9RejectedVerify {
   /** The terminal exchange was host-recorded on the draft's origin. */
   readonly terminalRecorded: boolean
   readonly exchangeIds: readonly string[]
+  /** Host replay probe that keyed the rejecting kernel input snapshot (witness-replayed verify); tap-only. */
+  readonly tapProbeExchangeId?: string
 }
 
 /** Structural reject code of one attempt: the first lattice-classified kernel code, else the kernel reason / gap. */
@@ -68,7 +71,7 @@ export function settleV9RejectedVerify(
     origin: r.origin,
     method: r.method,
     path: r.path,
-    probeExchangeId: r.terminalExchangeId,
+    probeExchangeId: r.tapProbeExchangeId ?? r.terminalExchangeId,
     exchangeIds: r.exchangeIds,
   })
 }
@@ -96,6 +99,76 @@ export function tapAdjudicatedRejection(
     reasonCode: codes.find(isClassifiedRejectCode) ?? codes[0] ?? null,
     ...(op ? { method: op[1]!, path: op[2]! } : {}),
     exchangeIds: r.exchangeIds,
+  })
+}
+
+/**
+ * C17 `verify_finding` kernel rejection (Modes A/B/C) -> the ONE settlement (`settleV9RejectedVerify`: coverage cell +
+ * silent tap) when the terminal resolves to an origin, else a bare tap. Mode D rides on `submit_verify_script`, which
+ * taps itself; argument-shape rejections (`verify_finding_args`) carry no kernel evidence and are never settled.
+ */
+export function settleVerifyFindingRejection(
+  coverage: Pick<V9CoverageLedger, 'report'>,
+  tap: LeadRejectionTap | null | undefined,
+  args: {
+    readonly oracle?: string
+    readonly terminalExchangeId?: string
+    readonly reproducer?: ReadonlyArray<{
+      readonly origin: string
+      readonly method: string
+      readonly path: string
+    }>
+  },
+  out: {
+    readonly verified: boolean
+    readonly mode: string | null
+    readonly failureCode?: string
+    readonly rejectedBy?: string
+    readonly nextHint?: string
+    readonly probeExchangeId?: string
+  },
+  exchangeIds: readonly string[],
+  recordedExchanges: readonly RecordedRequestExchange[],
+): void {
+  if (out.verified || out.mode === 'D' || out.rejectedBy === 'verify_finding_args') return
+  const oracle = out.rejectedBy?.startsWith('kernel:')
+    ? out.rejectedBy.slice('kernel:'.length)
+    : (args.oracle?.trim() ?? 'verify_finding')
+  const probeExchangeId = args.terminalExchangeId ?? exchangeIds.at(-1) ?? null
+  const termEx = probeExchangeId
+    ? recordedExchanges.find(ex => ex.exchangeId === probeExchangeId)
+    : undefined
+  const last = args.reproducer?.at(-1)
+  const target = termEx
+    ? { origin: termEx.origin, method: termEx.method, path: termEx.pathAndQuery }
+    : last
+  if (!target) {
+    tap?.observe({
+      family: oracle,
+      oracle,
+      reasonCode: out.failureCode ?? out.rejectedBy ?? null,
+      probeExchangeId,
+      exchangeIds,
+    })
+    return
+  }
+  settleV9RejectedVerify(coverage, tap, {
+    origin: target.origin,
+    method: target.method,
+    path: target.path,
+    vulnClass: oracle,
+    // AuthZ oracles cover the access-control cell; non-AuthZ oracle ids are class names the coverage recorder maps.
+    category: isAuthzVerifyFindingOracle(oracle) ? V9_SWEEP_COVERAGE_CATEGORY : oracle,
+    cleanReason: `verify_finding ${out.failureCode ?? out.rejectedBy ?? 'rejected'}`,
+    gap: 'v9_kernel_rejected',
+    kernelRan: true,
+    kernelReason: out.failureCode ?? null,
+    kernelRejectedBy: out.rejectedBy ?? null,
+    oracle,
+    terminalExchangeId: termEx?.exchangeId ?? probeExchangeId ?? '',
+    terminalRecorded: !!termEx,
+    exchangeIds,
+    ...(out.probeExchangeId ? { tapProbeExchangeId: out.probeExchangeId } : {}),
   })
 }
 
