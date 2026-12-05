@@ -10,6 +10,7 @@ import { test } from 'node:test'
 import type { LeadHostExchange } from '../src/lead.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { HostFactLog, type HostExchangeFactInput } from '../src/server/host-fact-log.ts'
+import * as proveHypothesisCompiler from '../src/server/verify/inline/prove-hypothesis-compiler.ts'
 import { createKernel, type HostCanaryMintRecord } from '../src/server/kernel/index.ts'
 import {
   evaluateV11Claim,
@@ -42,6 +43,17 @@ const tick = (): Promise<void> => new Promise(resolve => setImmediate(resolve))
 // ------------------------------------------------------------------------------------------------
 // Per-tenant custody lease
 // ------------------------------------------------------------------------------------------------
+
+test('prove_hypothesis compiler exposes no process-wide shared custody lease (one per-run / per-call path)', () => {
+  const leaseExports = Object.entries(proveHypothesisCompiler).filter(
+    ([name, value]) =>
+      /custody/i.test(name) || (typeof value === 'object' && value !== null && 'heldKeys' in value),
+  )
+  assert.deepEqual(
+    leaseExports.map(([name]) => name),
+    [],
+  )
+})
 
 test('custody lease serializes overlapping victim-tenant windows in FIFO order', async () => {
   const lease = createTenantCustodyLease()
