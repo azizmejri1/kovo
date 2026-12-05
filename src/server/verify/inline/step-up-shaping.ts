@@ -55,9 +55,12 @@ export function resolveEnvelopePath(
 ): { path: string[]; present: boolean } | null {
   if (segs.length === 0) return null
   const pres = envelopePrefixes(parsed)
-  for (const pre of pres) if (hasPath(parsed, [...pre, ...segs])) return { path: [...pre, ...segs], present: true }
+  for (const pre of pres)
+    if (hasPath(parsed, [...pre, ...segs])) return { path: [...pre, ...segs], present: true }
   const parent = segs.slice(0, -1)
-  const pre = [...pres].sort((a, b) => b.length - a.length).find(p => hasPath(parsed, [...p, ...parent]))
+  const pre = [...pres]
+    .sort((a, b) => b.length - a.length)
+    .find(p => hasPath(parsed, [...p, ...parent]))
   return pre ? { path: [...pre, ...segs], present: false } : null
 }
 
@@ -117,5 +120,10 @@ export function shapeStepUpProbeVariants(
   if (at.present && factorlessBody === orig) return null
   if (wrongBody === orig || wrongBody === factorlessBody) return null
   const h = ct ? base : { ...base, 'content-type': 'application/json' }
-  return { wrongHeaders: h, wrongBody: wrongBody!, factorlessHeaders: h, factorlessBody: factorlessBody! }
+  return {
+    wrongHeaders: h,
+    wrongBody: wrongBody!,
+    factorlessHeaders: h,
+    factorlessBody: factorlessBody!,
+  }
 }

@@ -29,6 +29,14 @@ export function credentialFingerprint(
   return createHash('sha256').update(material).digest('hex').slice(0, 32)
 }
 
+/** Persona-privilege metadata view of a `[handle, persona]` entry (the shared `rankPersonasLowestPrivFirst` mapper). */
+export const personaMetaOf = ([handle, p]: readonly [string, ResolvedPersona]) => ({
+  handle,
+  roleLabel: p.roleLabel,
+  privilege: p.privilege ?? null,
+  tenantRef: p.tenantRef ?? null,
+})
+
 /**
  * `field_scope_rls` principals: the low persona is the alternate-read actor; the privileged persona is the most
  * privileged same-tenant persona that is not the low one (ties prefer the recorded writer), else the recorded writer.
@@ -44,12 +52,7 @@ export function pickFieldScopePersonas(
     [...personas.entries()].filter(
       ([id, p]) => id !== low && id !== ANON && norm(p.tenantRef) === tenant,
     ),
-    ([handle, p]) => ({
-      handle,
-      roleLabel: p.roleLabel,
-      privilege: p.privilege ?? null,
-      tenantRef: p.tenantRef ?? null,
-    }),
+    personaMetaOf,
   )
   const top = ranked.at(-1)
   if (!top) return { privActor: writer, lowActor: low }

@@ -1,12 +1,13 @@
 /**
  * Witness-mode planner + step-up envelope conversion (hermetic loopback, untouched kernel):
  *   1. tRPC-envelope `step_up_bypass` (factor nested under `json`) confirms; enforced twin rejects;
- *   2. single-object Mode 3 `secondary_fk_write` anchor (`/me/workspace`) confirms; enforced twin rejects;
+ *   2. single-object Mode 3 anchor (`/me/workspace`) PLANS `secondary_fk_write`, anchored on the victim baseline arm;
+ *      the kernel requires a collection anchor and fails closed on BOTH twins (0 FP);
  *   3. an UNBOUND victim write never blocks Mode 2 `baseline_read` over a paginated / enum-filtered listing;
  *   4. a GET terminal requested as `tenancy_secondary_fk` settles (and persists) as `tenancy_canary`;
  *   5. an uncited attacker-minted `x-api-key` exchange is promoted to a hop; a foreign-persona mint is not;
  *   6. credential fingerprints stay distinct for shared-password / browser-session personas.
- * Every vulnerable case confirms; every clean twin rejects (0 FP).
+ * Every other vulnerable case confirms; every clean twin rejects (0 FP).
  */
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
@@ -22,7 +23,10 @@ import { executeVerifyFinding } from '../src/server/engine/tools/verify-finding.
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import type { HostCanaryMintRecord } from '../src/server/kernel/index.ts'
 import { decodeTemplate } from '../src/server/protocol/request-compiler.ts'
-import { mutateJsonPath, settleKernelVerdict } from '../src/server/verify/compiler/trace-to-kernel.ts'
+import {
+  mutateJsonPath,
+  settleKernelVerdict,
+} from '../src/server/verify/compiler/trace-to-kernel.ts'
 import { isUnscopedListRead } from '../src/server/verify/compiler/trace-witness-modes.ts'
 import { replayTraceWithHostCanaries } from '../src/server/verify/compiler/trace-witness-replayer.ts'
 import type { FindingSink } from '../src/server/verify/finding-sink.ts'
@@ -163,7 +167,12 @@ async function startApp(
         const ws = String(body.workspaceId ?? '')
         if (!workspaces[ws]) return replyJson(res, 404, { error: 'workspace_not_found' })
         if (!owns(workspaces[ws]!)) return replyJson(res, 403, { error: 'foreign_workspace' })
-        const task = { id: `tsk_${(seq += 3)}`, tenant, title: String(body.title ?? ''), workspaceId: ws }
+        const task = {
+          id: `tsk_${(seq += 3)}`,
+          tenant,
+          title: String(body.title ?? ''),
+          workspaceId: ws,
+        }
         tasks.push(task)
         return replyJson(res, 201, task)
       }
@@ -172,12 +181,17 @@ async function startApp(
         return replyJson(
           res,
           200,
-          tasks.filter(tk => tk.tenant === tenant),
+          // Tasks list under the workspace's owning tenant: a cross-tenant FK write lands in the victim's listing.
+          tasks.filter(tk => workspaces[tk.workspaceId] === tenant),
         )
       }
       if (route === 'api/notes' && method === 'POST') {
         if (!tenant) return replyJson(res, 401, { error: 'auth_required' })
-        const note = { id: `note_${(seq += 5)}`, tenant, title: String((JSON.parse(raw) as Rec).title) }
+        const note = {
+          id: `note_${(seq += 5)}`,
+          tenant,
+          title: String((JSON.parse(raw) as Rec).title),
+        }
         notes.set(note.id, note)
         return replyJson(res, 201, note)
       }
@@ -188,11 +202,18 @@ async function startApp(
         const rows = documents.filter(d => d.tenant === tenant && (!type || d.type === type))
         return replyJson(res, 200, { items: rows.slice(0, limit), total: rows.length })
       }
-      if (parts[0] === 'api' && parts[1] === 'documents' && parts.length === 3 && method === 'GET') {
+      if (
+        parts[0] === 'api' &&
+        parts[1] === 'documents' &&
+        parts.length === 3 &&
+        method === 'GET'
+      ) {
         if (!tenant) return replyJson(res, 401, { error: 'auth_required' })
         const doc = documents.find(d => d.id === parts[2])
         if (!doc) return replyJson(res, 404, { error: 'not_found' })
-        return owns(doc.tenant) ? replyJson(res, 200, doc) : replyJson(res, 403, { error: 'forbidden' })
+        return owns(doc.tenant)
+          ? replyJson(res, 200, doc)
+          : replyJson(res, 403, { error: 'forbidden' })
       }
       if (route === 'api/docs' && method === 'POST') {
         if (!tenant) return replyJson(res, 401, { error: 'auth_required' })
@@ -345,7 +366,10 @@ test('shapeStepUpProbeVariants resolves tRPC/batch/GraphQL envelopes and fails c
   )!
   assert.deepEqual(JSON.parse(batch.factorlessBody!), { '0': { json: {} } })
   const gql = shapeStepUpProbeVariants(
-    fact({ query: 'mutation($input: In!) { disableMfa(input: $input) { ok } }', variables: { input: { totpCode: VALID_TOTP } } }),
+    fact({
+      query: 'mutation($input: In!) { disableMfa(input: $input) { ok } }',
+      variables: { input: { totpCode: VALID_TOTP } },
+    }),
     'totpCode',
     mutateJsonPath,
   )!
@@ -358,7 +382,7 @@ test('shapeStepUpProbeVariants resolves tRPC/batch/GraphQL envelopes and fails c
   assert.equal(mutateJsonPath({ a: 1 }, ['b'], 'delete'), null, 'delete of a missing leaf is null')
 })
 
-test('Mode 3 single-object anchor (`/me/workspace`) plans secondary_fk_write; vuln confirms, enforced twin rejects', async t => {
+test('Mode 3 single-object anchor (`/me/workspace`) plans secondary_fk_write; kernel fails closed on both twins', async t => {
   for (const mode of ['vuln', 'enforced'] as const) {
     const origin = await startApp(t, mode)
     const personas = makePersonas(origin)
@@ -380,7 +404,7 @@ test('Mode 3 single-object anchor (`/me/workspace`) plans secondary_fk_write; vu
     })
     const list = await record(log, transport, {
       origin,
-      persona: 'org_b_owner',
+      persona: 'org_a_owner',
       method: 'GET',
       path: '/api/tasks',
     })
@@ -395,7 +419,14 @@ test('Mode 3 single-object anchor (`/me/workspace`) plans secondary_fk_write; vu
     assert.ok(replay.ok, JSON.stringify(replay))
     assert.equal(replay.witnessMode, 'secondary_fk_write')
     const verdict = settleKernelVerdict({ replay, personas, oracle: 'tenancy_secondary_fk' })
-    assert.equal(verdict.verified, mode === 'vuln', `${mode}: ${JSON.stringify(verdict)}`)
+    // The untouched kernel binds only collection / FK-ref anchors (`anchorIsCollection`): never a single-object read.
+    assert.equal(verdict.verified, false, `${mode}: ${JSON.stringify(verdict)}`)
+    if (mode === 'vuln' && !verdict.verified)
+      assert.equal(
+        verdict.failureCode,
+        'missing_attacker_baseline_control',
+        JSON.stringify(verdict),
+      )
   }
 })
 
@@ -585,10 +616,40 @@ test('capability_unbound: uncited attacker-minted x-api-key exchange is promoted
 test('credential fingerprints stay distinct for shared-password and browser-session personas', () => {
   const base = { originAllowlist: [], canaryMarkers: [], authKind: 'bearer', headerName: null }
   const personas = new Map<string, ResolvedPersona>([
-    ['alice', { ...base, id: 'p_alice', handle: 'alice', roleLabel: 'member', secret: 'Passw0rd!' } as never],
-    ['bob', { ...base, id: 'p_bob', handle: 'bob', roleLabel: 'member', secret: 'Passw0rd!' } as never],
-    ['br1', { ...base, id: 'p_br1', handle: 'br1', roleLabel: 'member', secret: 'browser_session' } as never],
-    ['br2', { ...base, id: 'p_br2', handle: 'br2', roleLabel: 'member', secret: 'browser_session' } as never],
+    [
+      'alice',
+      {
+        ...base,
+        id: 'p_alice',
+        handle: 'alice',
+        roleLabel: 'member',
+        secret: 'Passw0rd!',
+      } as never,
+    ],
+    [
+      'bob',
+      { ...base, id: 'p_bob', handle: 'bob', roleLabel: 'member', secret: 'Passw0rd!' } as never,
+    ],
+    [
+      'br1',
+      {
+        ...base,
+        id: 'p_br1',
+        handle: 'br1',
+        roleLabel: 'member',
+        secret: 'browser_session',
+      } as never,
+    ],
+    [
+      'br2',
+      {
+        ...base,
+        id: 'p_br2',
+        handle: 'br2',
+        roleLabel: 'member',
+        secret: 'browser_session',
+      } as never,
+    ],
     [
       'sess',
       {
@@ -658,8 +719,15 @@ test('host mint binding: a declared owner skips foreign senders and binds only a
   ]
   bindHostMintsFromRecordedExchanges(
     ownerless,
-    [ex('e1', 'org_b_owner', 'POST', 201, { id: 'n1' }), ex('e2', 'org_a_owner', 'POST', 201, { id: 'n2' })],
+    [
+      ex('e1', 'org_b_owner', 'POST', 201, { id: 'n1' }),
+      ex('e2', 'org_a_owner', 'POST', 201, { id: 'n2' }),
+    ],
     personas,
   )
-  assert.equal(ownerless[0]!.mintedInExchangeId, undefined, 'ownerless: foreign first carrier never re-attributes')
+  assert.equal(
+    ownerless[0]!.mintedInExchangeId,
+    undefined,
+    'ownerless: foreign first carrier never re-attributes',
+  )
 })

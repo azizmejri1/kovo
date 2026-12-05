@@ -83,6 +83,7 @@ import { shapeStepUpProbeVariants } from '../../verify/inline/step-up-shaping.ts
 import {
   credentialFingerprint,
   decodedStateValue,
+  personaMetaOf,
   pickFieldScopePersonas,
 } from './verify-finding-arms.ts'
 import type { LiveChoreographTransport } from '../../verify/inline/verify-auto-choreograph.ts'
@@ -361,12 +362,7 @@ function resolveHostRolePremises(
 function lowPrivWriterPersonas(
   personas: ReadonlyMap<string, ResolvedPersona>,
 ): { id: string; originAllowlist: readonly string[] }[] {
-  return rankPersonasLowestPrivFirst([...personas.entries()], ([handle, p]) => ({
-    handle,
-    roleLabel: p.roleLabel,
-    privilege: p.privilege ?? null,
-    tenantRef: p.tenantRef ?? null,
-  }))
+  return rankPersonasLowestPrivFirst([...personas.entries()], personaMetaOf)
     .filter(r => isDefaultLowPrivPersona(r.cls) && r.item[0] !== ANON_PRINCIPAL)
     .map(({ item: [id, p] }) => ({ id, originAllowlist: p.originAllowlist }))
 }
@@ -683,7 +679,11 @@ async function verifyFieldScopeClaim(
   if (cited.length < 3)
     return reject('field_scope_trace_incomplete', 'Cite [write, canonicalRead, alternateRead].')
   const [writeFact, canonFact, altFact] = [cited[0]!, cited[1]!, cited[2]!]
-  const { privActor, lowActor } = pickFieldScopePersonas(writeFact.actor, altFact.actor, deps.personas)
+  const { privActor, lowActor } = pickFieldScopePersonas(
+    writeFact.actor,
+    altFact.actor,
+    deps.personas,
+  )
   if (!privActor || !lowActor || privActor === lowActor)
     return reject('principal_not_distinct', 'Need distinct actors.')
   if (!deps.personas.has(privActor) || !deps.personas.has(lowActor))

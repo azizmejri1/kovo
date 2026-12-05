@@ -523,6 +523,17 @@ function compileStrippedBaseline(
   return { ...c, request: { ...c.request, headers } }
 }
 
+/**
+ * Canonical unfiltered form of a planner-vetted REST baseline listing (`isUnscopedListRead`: pagination / enum filters
+ * only): the query is dropped so the victim anchor and attacker baseline are the empty-query collection reads the
+ * kernel's canonical-collection check binds. Non-REST envelopes (tRPC / GraphQL input) are sent as recorded.
+ */
+function canonicalBaseline(c: CompileVariantResult, tpl: CompiledRequestTemplate): CompileVariantResult {
+  if (!c.ok || tpl.decoded.transport !== 'rest' || !tpl.decoded.isReadOperation) return c
+  const q = c.request.path.indexOf('?')
+  return q < 0 ? c : { ...c, request: { ...c.request, path: c.request.path.slice(0, q) || '/' } }
+}
+
 function parseJson(raw: string | null | undefined): unknown {
   if (!raw) return undefined
   try {
@@ -542,7 +553,8 @@ async function runBaselinePrelude(
 ): Promise<{ victimCanary: string; hopIds: string[] } | WitnessReplayFailure> {
   const secFk = plan.secondaryFk
   const base = secFk ?? plan.baselineRead!
-  const vFact = await send(ctx, compileControlEnvelope(base.victimBaseline.tpl), plan.victimPersona)
+  const vTpl = base.victimBaseline.tpl
+  const vFact = await send(ctx, canonicalBaseline(compileControlEnvelope(vTpl), vTpl), plan.victimPersona)
   if (isFailure(vFact)) return vFact
   const recId = secFk ? secFk.victimFkId : plan.baselineRead!.baselineId
   const idPath = secFk ? secFk.victimFkPath : plan.baselineRead!.baselineIdPath
@@ -572,8 +584,11 @@ async function runBaselinePrelude(
   })
   arms.victim_baseline_read = arms.victim_setup = vFact.exchangeId
   const attFrame = base.attackerBaseline
-    ? compileControlEnvelope(base.attackerBaseline.tpl)
-    : compileStrippedBaseline(base.victimBaseline, base.attBindings, base.stripHeaders)
+    ? canonicalBaseline(compileControlEnvelope(base.attackerBaseline.tpl), base.attackerBaseline.tpl)
+    : canonicalBaseline(
+        compileStrippedBaseline(base.victimBaseline, base.attBindings, base.stripHeaders),
+        vTpl,
+      )
   const attBaseFact = await send(ctx, attFrame, plan.terminal.persona)
   if (isFailure(attBaseFact)) return attBaseFact
   arms.attacker_baseline_read = attBaseFact.exchangeId

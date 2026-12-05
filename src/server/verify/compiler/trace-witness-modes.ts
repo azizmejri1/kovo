@@ -370,7 +370,8 @@ export function planSecondaryFkWriteArms(ctx: ModePlanContext): SecondaryFkWrite
   const termPath = ctx.terminal.tpl.decoded.key.pathTemplate
   const termSeq = ctx.terminal.fact.seq
   for (const cand of candidates) {
-    // Single-object anchors (`/me`, `{id}` reads) qualify like listings (`tenancy-secondary-fk.ts` parity).
+    // Single-object anchors (`/me`, `{id}` reads) are PLANNED like listings; the kernel still requires a collection /
+    // FK-ref anchor (`anchorIsCollection`) and fails closed on a single-object one.
     const json = parseJsonOrFlight(cand.fact.rawResponseBody, cand.fact.responseHeaders)
     const baseIds = new Set(extractBaselineObjectIds(json))
     for (const leaf of fkLeaves) {
