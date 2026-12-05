@@ -129,6 +129,9 @@ const FACADE_RUNTIME_EXPORTS = [
   'SINK_REACH_FANOUT_MAX',
   'APP_KNOWLEDGE_BRIEFING_MAX_CHARS',
   'OPENAPI_DECLARED_OPERATIONS_MAX',
+  // C21 W1-A session SCA x config pass ceilings
+  'SESSION_SCA_APPS_MAX',
+  'SESSION_SCA_CONCURRENCY',
   'resolvePolicyModelScanBudget',
   'resolvePrepassRequestCeiling',
   'resolveRepoBashPoolSize',
