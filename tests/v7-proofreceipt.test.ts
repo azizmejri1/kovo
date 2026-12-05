@@ -39,6 +39,7 @@ import type { ImpactStep, ReceiptTranscript, ReceiptTranscriptEntry } from '../s
 import { Store } from '../src/server/store.ts'
 import { LocalJqBackend } from './helpers/local-jq-backend.ts'
 import { makeLabGrant, setupApprovedRun } from './v4-tier-helpers.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
 const executionSource = readFileSync(join(repoRoot, 'src/server/execution.ts'), 'utf8')
@@ -632,8 +633,7 @@ test('M0: legacy http_chain replay is retired; verifyReplaySpec and retestReplay
   assert.equal(verified.receipt!.receipt.exchangeIds.length, 3)
 
   // A recipe-owned receipt is always strict: the legacy-DSL shadow override cannot relax it.
-  const priorMode = process.env.KOVO_PROOF_RECEIPT
-  process.env.KOVO_PROOF_RECEIPT = 'shadow'
+  const env = withEnv({ KOVO_PROOF_RECEIPT: 'shadow' })
   try {
     resetState()
     const shadow = await verifyReplaySpec(params)
@@ -641,8 +641,7 @@ test('M0: legacy http_chain replay is retired; verifyReplaySpec and retestReplay
     assert.equal(shadow.receipt?.mode, 'strict')
     assert.equal(shadow.receipt?.verification.confirmed, true)
   } finally {
-    if (priorMode === undefined) delete process.env.KOVO_PROOF_RECEIPT
-    else process.env.KOVO_PROOF_RECEIPT = priorMode
+    env[Symbol.dispose]()
   }
 
   resetState()

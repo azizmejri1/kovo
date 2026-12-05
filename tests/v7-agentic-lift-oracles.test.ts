@@ -71,30 +71,23 @@ import { evaluateClaims } from '../src/server/verify-claims.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import { VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
 import { makeLabGrant } from './v4-tier-helpers.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 const SDK_DIR = join(dirname(fileURLToPath(import.meta.url)), '../worker/kovo_verify')
 const ORIGIN = 'https://app.example.invalid'
 
 function bindRpcEnv(server: VerifyRpcServer): () => void {
-  const prev = {
-    KOVO_RPC_SOCKET: process.env.KOVO_RPC_SOCKET,
-    KOVO_RPC_TOKEN_FILE: process.env.KOVO_RPC_TOKEN_FILE,
-    KOVO_RPC_CONTEXT_FILE: process.env.KOVO_RPC_CONTEXT_FILE,
-    KOVO_VERIFY_NONCE: process.env.KOVO_VERIFY_NONCE,
-    KOVO_PROOF_RESULT_FILE: process.env.KOVO_PROOF_RESULT_FILE,
-  }
-  process.env.KOVO_RPC_SOCKET = server.socketPath
-  process.env.KOVO_RPC_TOKEN_FILE = join(server.hostDir, VERIFY_RPC_TOKEN_NAME)
-  process.env.KOVO_RPC_CONTEXT_FILE = join(server.hostDir, VERIFY_RPC_CONTEXT_NAME)
-  process.env.KOVO_VERIFY_NONCE = server.nonce
   const tmpDir = mkdtempSync(join(tmpdir(), 'kovo-v7-oracles-'))
-  process.env.KOVO_PROOF_RESULT_FILE = join(tmpDir, 'result.json')
+  const env = withEnv({
+    KOVO_RPC_SOCKET: server.socketPath,
+    KOVO_RPC_TOKEN_FILE: join(server.hostDir, VERIFY_RPC_TOKEN_NAME),
+    KOVO_RPC_CONTEXT_FILE: join(server.hostDir, VERIFY_RPC_CONTEXT_NAME),
+    KOVO_VERIFY_NONCE: server.nonce,
+    KOVO_PROOF_RESULT_FILE: join(tmpDir, 'result.json'),
+  })
   return () => {
-    for (const [k, v] of Object.entries(prev)) {
-      if (v === undefined) delete process.env[k]
-      else process.env[k] = v
-    }
+    env[Symbol.dispose]()
     rmSync(tmpDir, { recursive: true, force: true })
   }
 }

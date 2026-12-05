@@ -48,13 +48,6 @@ const baseDeps = (runId: string, over: Partial<Option7EngineDeps> = {}): Option7
   transport: async () => ({ status: 200, exchangeId: 'h1', bodyText: '{}' }), verifier: async () => ({ verified: false, reason: 'not reproduced' }),
   turnDriver: async () => [act({ tool: 'complete', summary: 'done' })], ...over,
 })
-async function withEnv<T>(vars: Readonly<Record<string, string | undefined>>, run: () => Promise<T>): Promise<T> {
-  const saved = Object.fromEntries(Object.keys(vars).map(k => [k, process.env[k]]))
-  for (const [k, v] of Object.entries(vars)) { if (v === undefined) delete process.env[k]; else process.env[k] = v }
-  try { return await run() } finally {
-    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v }
-  }
-}
 const REJECT = (op: string): string => JSON.stringify({ verified: false, compiled: false, directOracle: 'tenancy_canary', reason: `victim_anchor_public_or_shared: ${op}` })
 const REDIRECT = JSON.stringify({ ok: false, tool: 'verify_chain', errorCode: 'USE_PROVE_HYPOTHESIS', reasonCode: 'use_prove_hypothesis', compiled: false, verified: false, wireSent: false })
 
