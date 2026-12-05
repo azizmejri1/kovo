@@ -1,0 +1,281 @@
+/**
+ * C21 sink call-graph binder: a syntax-only (`ts.createSourceFile`, never a type checker) bounded walk from one
+ * entrypoint handler through 0-2 import / call hops into the service functions that reach ORM / HTTP / auth sinks.
+ *
+ * Module resolution reuses the route-IR `ImportGraph` (relative specifiers, `tsconfig` / `jsconfig` `paths`, barrels)
+ * and adds workspace-package specifiers (`@scope/lib`, `@scope/lib/sub`) from every `package.json` under the repo root,
+ * so a monorepo app reaches its shared packages without an app-boundary block. Caller taint is carried positionally
+ * across hops (entry params -> callee params, object-literal args -> destructured params). Also hosts the
+ * privilege-tier lattice shared by the policy extractor and the sink compiler. No eval, no network, bounded fan-out.
+ */
+import { existsSync, readFileSync } from 'node:fs'
+import { join, posix } from 'node:path'
+import ts from 'typescript'
+import { MAX_SINK_CALL_DEPTH } from '../../run-safety-budgets.ts'
+import { buildImportGraph, type ImportGraph } from '../route-ir/import-graph.ts'
+import type { RouteIRSourceFile } from '../route-ir/types.ts'
+
+// ---- privilege-tier lattice -------------------------------------------------------------------------------------
+
+/** Ordered privilege tiers (weakest first): `public < authenticated < tenant_member < tenant_admin_or_owner < step_up_mfa`. */
+export const PRIVILEGE_TIERS = ['public', 'authenticated', 'tenant_member', 'tenant_admin_or_owner', 'step_up_mfa'] as const
+export type PrivilegeTier = (typeof PRIVILEGE_TIERS)[number]
+export const tierRank = (t: PrivilegeTier): number => PRIVILEGE_TIERS.indexOf(t)
+
+const STEP_UP_TOKENS: readonly string[] = ['totp', 'otp', 'mfa', '2fa', 'twofactor', 'stepup', 'reauthenticat', 'webauthn']
+const ADMIN_TOKENS: readonly string[] = ['admin', 'owner', 'superuser', 'superadmin', 'isstaff']
+const MEMBER_TOKENS: readonly string[] = ['member', 'membership', 'manager', 'maintainer', 'teamaccess', 'orgaccess', 'tenantaccess', 'belongsto']
+const AUTHN_TOKENS: readonly string[] = ['protected', 'authenticated', 'requireauth', 'requireuser', 'getsession', 'getserversession', 'currentuser', 'withauth', 'authed', 'session', 'requirelogin', 'loginrequired', 'jwt']
+const norm = (s: string): string => s.toLowerCase().split('_').join('').split('-').join('')
+
+/** Strongest privilege tier evidenced by guard identifiers / guard call text (lexical, vocabulary of the guard grammar only). */
+export function privilegeTierOf(guardTexts: readonly string[]): PrivilegeTier {
+  let best: PrivilegeTier = 'public'
+  const raise = (t: PrivilegeTier): void => { if (tierRank(t) > tierRank(best)) best = t }
+  for (const raw of guardTexts) {
+    const t = norm(raw)
+    if (STEP_UP_TOKENS.some(k => t.includes(k)) && (t.includes('verify') || t.includes('require') || t.includes('assert') || t.includes('check'))) raise('step_up_mfa')
+    else if (ADMIN_TOKENS.some(k => t.includes(k))) raise('tenant_admin_or_owner')
+    else if (MEMBER_TOKENS.some(k => t.includes(k))) raise('tenant_member')
+    else if (AUTHN_TOKENS.some(k => t.includes(k))) raise('authenticated')
+  }
+  return best
+}
+
+// ---- repo files + resolution --------------------------------------------------------------------------------------
+
+export const isTsLike = (rel: string): boolean => /\.(?:[cm]?[jt]sx?)$/.test(rel) && !rel.endsWith('.d.ts')
+export interface SinkRepoFile { readonly rel: string; readonly text: string }
+export interface ReachedFn {
+  readonly file: string; readonly name: string; readonly node: ts.FunctionLikeDeclaration; readonly depth: number
+  /** Local names carrying caller-controlled data inside this function. */
+  readonly tainted: ReadonlySet<string>
+}
+export interface SinkCallGraph {
+  readonly files: ReadonlyMap<string, string>
+  sourceFile(rel: string): ts.SourceFile | undefined
+  /** The handler function declared at `line` (builder chains unwrap to their final function argument). */
+  entryFunctionAt(rel: string, line: number): { readonly node: ts.FunctionLikeDeclaration; readonly name: string } | undefined
+  /** Entry + callee functions within {@link MAX_SINK_CALL_DEPTH} levels, with positional caller taint. */
+  reach(rel: string, entry: ts.FunctionLikeDeclaration, name: string): ReachedFn[]
+}
+
+const NON_CALLER_PARAMS: ReadonlySet<string> = new Set(['ctx', 'context', 'res', 'reply', 'response', 'next', 'session', 'info', 'h', 'c'])
+// kovo-cap: physical:SINK_REACH_FANOUT
+const REACH_FANOUT_PER_ENTRY = 64
+
+const lineOf = (sf: ts.SourceFile, pos: number): number => sf.getLineAndCharacterOfPosition(pos).line + 1
+const isFn = (n: ts.Node): n is ts.FunctionLikeDeclaration =>
+  ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isArrowFunction(n) || ts.isMethodDeclaration(n)
+
+/** Binding names in a parameter / destructuring pattern. */
+export function bindingNames(n: ts.BindingName): string[] {
+  if (ts.isIdentifier(n)) return [n.text]
+  return n.elements.flatMap(e => (ts.isOmittedExpression(e) ? [] : bindingNames(e.name)))
+}
+
+/** Last function argument of a call / builder chain (`client.schema(s).action(async () => ...)` -> the arrow). */
+export function unwrapHandler(e: ts.Node | undefined): ts.FunctionLikeDeclaration | undefined {
+  let cur: ts.Node | undefined = e
+  for (let guard = 0; cur && guard < 32; guard += 1) {
+    if (isFn(cur)) return cur
+    if (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur) || ts.isAwaitExpression(cur)) { cur = cur.expression; continue }
+    if (!ts.isCallExpression(cur)) return undefined
+    const fnArg = [...cur.arguments].reverse().find((a): a is ts.ArrowFunction | ts.FunctionExpression => ts.isArrowFunction(a) || ts.isFunctionExpression(a))
+    if (fnArg) return fnArg
+    const last = cur.arguments[cur.arguments.length - 1]
+    if (last && ts.isCallExpression(last)) { cur = last; continue }
+    cur = ts.isPropertyAccessExpression(cur.expression) ? cur.expression.expression : undefined
+  }
+  return undefined
+}
+
+function stripJsonComments(text: string): string {
+  return text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:"'])\/\/.*$/gm, '$1')
+}
+
+function readJson(abs: string): Record<string, unknown> | undefined {
+  if (!existsSync(abs)) return undefined
+  try { return JSON.parse(stripJsonComments(readFileSync(abs, 'utf8'))) as Record<string, unknown> } catch (err) {
+    void err // malformed manifests are skipped, never fatal (counted by callers through `undefined`)
+    return undefined
+  }
+}
+
+/** Build the bounded call graph over the repo TS/JS files (callers pass the already-walked source set). */
+export function buildSinkCallGraph(repoDir: string, files: readonly SinkRepoFile[]): SinkCallGraph {
+  const texts = new Map(files.map(f => [f.rel, f.text] as const))
+  const sfCache = new Map<string, ts.SourceFile>()
+  const sourceFile = (rel: string): ts.SourceFile | undefined => {
+    let sf = sfCache.get(rel)
+    const text = texts.get(rel)
+    if (!sf && text !== undefined && isTsLike(rel)) { sf = ts.createSourceFile(rel, text, ts.ScriptTarget.Latest, true); sfCache.set(rel, sf) }
+    return sf
+  }
+  const dirs = new Set<string>([''])
+  for (const f of files) { const segs = f.rel.split('/'); for (let i = 1; i < segs.length && i <= 4; i += 1) dirs.add(segs.slice(0, i).join('/')) }
+  const configs: RouteIRSourceFile[] = [], packages = new Map<string, string>()
+  for (const d of dirs) {
+    for (const name of ['tsconfig.json', 'jsconfig.json']) {
+      const abs = join(repoDir, d, name)
+      if (existsSync(abs)) configs.push({ path: d ? `${d}/${name}` : name, content: readFileSync(abs, 'utf8') })
+    }
+    const pkgName = readJson(join(repoDir, d, 'package.json'))?.name
+    if (typeof pkgName === 'string' && pkgName) packages.set(pkgName, d)
+  }
+  const tsRels = files.filter(f => isTsLike(f.rel)).map(f => f.rel)
+  const graph: ImportGraph = buildImportGraph(tsRels.map(rel => ({ path: rel, sf: sourceFile(rel)! })), configs)
+  const probe = (base: string): string | undefined => {
+    for (const cand of [base, `${base}.ts`, `${base}.tsx`, `${base}.js`, `${base}/index.ts`, `${base}/index.tsx`, `${base}/index.js`]) if (texts.has(cand)) return cand
+    return undefined
+  }
+  const resolveSpec = (from: string, spec: string): string | undefined => {
+    const hit = graph.resolveModule(from, spec)
+    if (hit) return hit
+    for (const [pkg, dir] of packages) {
+      if (spec !== pkg && !spec.startsWith(`${pkg}/`)) continue
+      const sub = spec.slice(pkg.length + 1)
+      const bases = sub ? [posix.join(dir, 'src', sub), posix.join(dir, sub)] : [posix.join(dir, 'src', 'index'), posix.join(dir, 'index'), posix.join(dir, 'src')]
+      for (const b of bases) { const p = probe(b); if (p) return p }
+    }
+    return undefined
+  }
+  const importsCache = new Map<string, Map<string, { readonly spec: string; readonly imported: string }>>()
+  const importsOf = (rel: string): Map<string, { readonly spec: string; readonly imported: string }> => {
+    let m = importsCache.get(rel)
+    if (m) return m
+    m = new Map()
+    for (const st of sourceFile(rel)?.statements ?? []) {
+      if (!ts.isImportDeclaration(st) || !ts.isStringLiteral(st.moduleSpecifier) || !st.importClause) continue
+      const spec = st.moduleSpecifier.text, c = st.importClause
+      if (c.name) m.set(c.name.text, { spec, imported: 'default' })
+      if (c.namedBindings && ts.isNamespaceImport(c.namedBindings)) m.set(c.namedBindings.name.text, { spec, imported: '*' })
+      else if (c.namedBindings) for (const el of c.namedBindings.elements) m.set(el.name.text, { spec, imported: (el.propertyName ?? el.name).text })
+    }
+    importsCache.set(rel, m)
+    return m
+  }
+  /** Function-like declarations named `name` in `rel` (top-level fn / const, class methods, object-literal members). */
+  const declsNamed = (rel: string, name: string): ts.FunctionLikeDeclaration[] => {
+    const sf = sourceFile(rel), out: ts.FunctionLikeDeclaration[] = []
+    if (!sf) return out
+    const visit = (n: ts.Node): void => {
+      if (ts.isFunctionDeclaration(n) && n.name?.text === name && n.body) out.push(n)
+      else if (ts.isMethodDeclaration(n) && n.name.getText(sf) === name && n.body) out.push(n)
+      else if ((ts.isVariableDeclaration(n) || ts.isPropertyAssignment(n)) && n.name.getText(sf) === name) { const fn = unwrapHandler(n.initializer); if (fn) out.push(fn) }
+      ts.forEachChild(n, visit)
+    }
+    visit(sf)
+    return out
+  }
+  /** Resolve the file declaring local identifier `ident` of `rel` (itself when not imported). */
+  const fileOfIdent = (rel: string, ident: string): { readonly file: string; readonly name: string } | undefined => {
+    const imp = importsOf(rel).get(ident)
+    if (!imp) return { file: rel, name: ident }
+    const target = resolveSpec(rel, imp.spec)
+    if (!target) return undefined
+    if (imp.imported === '*') return { file: target, name: '*' }
+    return graph.resolveExport(target, imp.imported) ?? { file: target, name: imp.imported }
+  }
+  /** `constructor(private readonly svc: Service)` -> `svc` -> `Service` (NestJS-style injected collaborators). */
+  const ctorTypes = (cls: ts.ClassLikeDeclaration | undefined): Map<string, string> => {
+    const out = new Map<string, string>()
+    for (const m of cls?.members ?? []) {
+      if (ts.isConstructorDeclaration(m)) for (const p of m.parameters) if (ts.isIdentifier(p.name) && p.type && ts.isTypeReferenceNode(p.type) && ts.isIdentifier(p.type.typeName)) out.set(p.name.text, p.type.typeName.text)
+      if (ts.isPropertyDeclaration(m) && ts.isIdentifier(m.name) && m.type && ts.isTypeReferenceNode(m.type) && ts.isIdentifier(m.type.typeName)) out.set(m.name.text, m.type.typeName.text)
+    }
+    return out
+  }
+  const calleeTargets = (rel: string, call: ts.CallExpression, cls: ts.ClassLikeDeclaration | undefined): Array<{ file: string; fn: ts.FunctionLikeDeclaration; name: string }> => {
+    const e = call.expression
+    let file: string | undefined, member: string | undefined
+    if (ts.isIdentifier(e)) { const t = fileOfIdent(rel, e.text); if (t && t.name !== '*') { file = t.file; member = t.name } } else if (ts.isPropertyAccessExpression(e)) {
+      member = e.name.text
+      const recv = e.expression
+      if (ts.isIdentifier(recv)) file = fileOfIdent(rel, recv.text)?.file
+      else if (ts.isPropertyAccessExpression(recv) && recv.expression.kind === ts.SyntaxKind.ThisKeyword) {
+        const typeName = ctorTypes(cls).get(recv.name.text)
+        file = typeName ? fileOfIdent(rel, typeName)?.file : undefined
+      }
+    }
+    if (!file || !member || (file === rel && ts.isPropertyAccessExpression(e) && !ts.isIdentifier(e.expression))) return []
+    return declsNamed(file, member).map(fn => ({ file: file!, fn, name: member! }))
+  }
+  const taintOf = (expr: ts.Expression, tainted: ReadonlySet<string>): boolean => {
+    let hit = false
+    const visit = (n: ts.Node): void => {
+      if (hit) return
+      if (ts.isIdentifier(n) && tainted.has(n.text)) {
+        const p = n.parent
+        if (!(ts.isPropertyAccessExpression(p) && p.name === n) && !(ts.isPropertyAssignment(p) && p.name === n)) hit = true
+      }
+      ts.forEachChild(n, visit)
+    }
+    visit(expr)
+    return hit
+  }
+  /** Forward taint through `const x = <tainted>` / `const { a } = <tainted>` declarations in source order. */
+  const propagate = (fn: ts.FunctionLikeDeclaration, seed: Set<string>): Set<string> => {
+    const visit = (n: ts.Node): void => {
+      if (ts.isVariableDeclaration(n) && n.initializer && taintOf(n.initializer, seed)) for (const b of bindingNames(n.name)) seed.add(b)
+      ts.forEachChild(n, visit)
+    }
+    if (fn.body) visit(fn.body)
+    return seed
+  }
+  const entryFunctionAt = (rel: string, line: number): { node: ts.FunctionLikeDeclaration; name: string } | undefined => {
+    const sf = sourceFile(rel)
+    if (!sf) return undefined
+    let found: { node: ts.FunctionLikeDeclaration; name: string } | undefined
+    const visit = (n: ts.Node): void => {
+      if (found) return
+      if (lineOf(sf, n.getStart(sf)) === line && !ts.isSourceFile(n)) {
+        const named = ts.isVariableDeclaration(n) || ts.isPropertyAssignment(n) ? n : ts.isVariableStatement(n) ? n.declarationList.declarations[0] : undefined
+        const fn = isFn(n) ? n : unwrapHandler(named ? named.initializer : ts.isExpressionStatement(n) ? n.expression : ts.isCallExpression(n) ? n : undefined)
+        if (fn?.body) { found = { node: fn, name: named ? named.name.getText(sf) : fn.name?.getText(sf) ?? 'handler' }; return }
+      }
+      ts.forEachChild(n, visit)
+    }
+    visit(sf)
+    return found
+  }
+  const reach = (rel: string, entry: ts.FunctionLikeDeclaration, name: string): ReachedFn[] => {
+    const sf0 = sourceFile(rel)
+    if (!sf0) return []
+    const seed = new Set(entry.parameters.flatMap(p => bindingNames(p.name)).filter(n => !NON_CALLER_PARAMS.has(n)))
+    for (const p of entry.parameters) if (ts.isObjectBindingPattern(p.name)) for (const el of p.name.elements) if (ts.isIdentifier(el.name) && NON_CALLER_PARAMS.has(el.name.text)) seed.delete(el.name.text)
+    const out: ReachedFn[] = [{ file: rel, name, node: entry, depth: 0, tainted: propagate(entry, seed) }]
+    const seen = new Set<ts.Node>([entry])
+    for (let i = 0; i < out.length && out.length < REACH_FANOUT_PER_ENTRY; i += 1) {
+      const cur = out[i]!
+      if (cur.depth >= MAX_SINK_CALL_DEPTH - 1 || !cur.node.body) continue
+      const sf = sourceFile(cur.file)!, cls = ts.findAncestor(cur.node, ts.isClassLike)
+      const visit = (n: ts.Node): void => {
+        if (ts.isCallExpression(n)) {
+          for (const t of calleeTargets(cur.file, n, cls)) {
+            if (seen.has(t.fn) || out.length >= REACH_FANOUT_PER_ENTRY) continue
+            seen.add(t.fn)
+            const tsf = sourceFile(t.file)!, taint = new Set<string>()
+            t.fn.parameters.forEach((p, k) => {
+              const arg = n.arguments[k]
+              if (!arg) return
+              if (ts.isObjectBindingPattern(p.name) && ts.isObjectLiteralExpression(arg)) {
+                for (const el of p.name.elements) {
+                  const key = (el.propertyName ?? el.name).getText(tsf)
+                  const prop = arg.properties.find(q => q.name?.getText(sf) === key)
+                  const val = prop && ts.isPropertyAssignment(prop) ? prop.initializer : prop && ts.isShorthandPropertyAssignment(prop) ? prop.name : undefined
+                  if (val && taintOf(val, cur.tainted)) for (const b of bindingNames(el.name)) taint.add(b)
+                }
+              } else if (taintOf(arg, cur.tainted)) for (const b of bindingNames(p.name)) taint.add(b)
+            })
+            out.push({ file: t.file, name: t.name, node: t.fn, depth: cur.depth + 1, tainted: propagate(t.fn, taint) })
+          }
+        }
+        ts.forEachChild(n, visit)
+      }
+      visit(cur.node.body)
+    }
+    return out
+  }
+  return { files: texts, sourceFile, entryFunctionAt, reach }
+}

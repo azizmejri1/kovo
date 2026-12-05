@@ -16,7 +16,7 @@ const ROUTE_HINT_RE = /^(?:GET|POST)\s+(\/\S+)$/i
 const MUTATION_VERB_RE = /^(?:create|update|upsert|delete|remove|destroy|add|set|insert|invite|revoke|rotate|reset|enable|disable|activate|deactivate|archive|restore|transfer|assign|unassign)(?=[A-Z0-9_]|$)/
 const MUTATION_VERB_B_RE = /^(?:accept|approve|reject|generate|initiate|verify|validate|change|edit|save|submit|import|merge|move|duplicate|publish|unpublish|send|cancel|renew|link|unlink|grant|toggle|mark|upload|sync|connect|disconnect)(?=[A-Z0-9_]|$)/
 /** Upper bound on ops lifted from one route table (hostile / huge schemas stay bounded; SDL ops always win dedup). */
-export const MAX_SUFFIX_GRAPHQL_OPERATIONS = 512
+export const MAX_SUFFIX_GRAPHQL_OPERATIONS = 5_000
 
 const isMutationName = (name: string): boolean => MUTATION_VERB_RE.test(name) || MUTATION_VERB_B_RE.test(name)
 

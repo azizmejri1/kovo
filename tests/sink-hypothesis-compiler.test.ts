@@ -1,0 +1,313 @@
+/**
+ * Single-pass 2-hop SinkHypothesisCompiler: synthetic multi-package TS + polyglot fixtures for all six structural sink
+ * families, each paired with a clean twin (properly guarded / scoped) that must yield zero hypotheses.
+ */
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { after, describe, it } from 'node:test'
+import { compileSinkHypotheses, type CompiledSinkHypothesis } from '../src/server/discovery/audit/sink-hypothesis-compiler.ts'
+import { privilegeTierOf } from '../src/server/discovery/audit/sink-callgraph-binder.ts'
+import { extractRouteGuardIR } from '../src/server/discovery/route-ir/index.ts'
+
+const roots: string[] = []
+after(() => { for (const r of roots) rmSync(r, { recursive: true, force: true }) })
+
+function repo(files: Readonly<Record<string, string>>): string {
+  const root = mkdtempSync(join(tmpdir(), 'sink-compiler-'))
+  roots.push(root)
+  for (const [rel, text] of Object.entries(files)) { mkdirSync(dirname(join(root, rel)), { recursive: true }); writeFileSync(join(root, rel), text) }
+  return root
+}
+function compile(root: string, allowedRelRoots?: readonly string[]): readonly CompiledSinkHypothesis[] {
+  const ir = extractRouteGuardIR({ root })
+  return compileSinkHypotheses({ repoDir: root, routeIr: ir.records, ...(allowedRelRoots ? { allowedRelRoots } : {}) }).hypotheses
+}
+const kinds = (hs: readonly CompiledSinkHypothesis[]): string[] => [...new Set(hs.map(h => h.kind))].sort()
+
+const SHARED: Readonly<Record<string, string>> = {
+  'package.json': JSON.stringify({ name: 'mono', private: true, workspaces: ['apps/*', 'packages/*'] }),
+  'packages/lib/package.json': JSON.stringify({ name: '@mono/lib' }),
+  'packages/lib/src/db.ts': 'export const prisma: any = {}\n',
+  'apps/web/package.json': JSON.stringify({ name: 'web', dependencies: { '@mono/lib': '*' } }),
+  'apps/web/src/lib/safe-action.ts': 'export const authActionClient: any = {}\nexport const prisma: any = {}\n',
+}
+
+const VULN: Readonly<Record<string, string>> = {
+  ...SHARED,
+  'packages/lib/src/document-service.ts': `import { prisma } from './db'
+export async function updateDocument(documentId: string, input: { title: string; projectId: string }) {
+  return prisma.document.update({
+    where: { id: documentId },
+    data: { title: input.title, project: { connect: { id: input.projectId } } },
+  })
+}
+export async function createItem(dto: { name: string; folderId: string }) {
+  const record = { ...dto }
+  return prisma.item.create({ data: record })
+}
+`,
+  'apps/web/src/actions/document-actions.ts': `'use server'
+import { z } from 'zod'
+import { authActionClient } from '../lib/safe-action'
+import { updateDocument, createItem } from '@mono/lib/document-service'
+
+export const updateDocumentAction = authActionClient
+  .schema(z.object({ documentId: z.string(), projectId: z.string(), title: z.string() }))
+  .action(async ({ parsedInput, ctx }) => {
+    return updateDocument(parsedInput.documentId, parsedInput)
+  })
+
+export const createItemAction = authActionClient
+  .schema(z.object({ name: z.string(), folderId: z.string() }))
+  .action(async ({ parsedInput }) => createItem(parsedInput))
+`,
+  'apps/web/src/actions/member-actions.ts': `'use server'
+import { z } from 'zod'
+import { authActionClient, prisma } from '../lib/safe-action'
+declare function requireTeamRole(userId: string, roles: string[]): Promise<void>
+
+export const updateMemberRole = authActionClient
+  .schema(z.object({ memberId: z.string(), role: z.string() }))
+  .action(async ({ parsedInput, ctx }) => {
+    await requireTeamRole(ctx.user.id, ['MANAGER'])
+    return prisma.member.update({ where: { id: parsedInput.memberId, teamId: ctx.teamId }, data: { role: parsedInput.role } })
+  })
+export const removeMember = authActionClient
+  .schema(z.object({ memberId: z.string() }))
+  .action(async ({ parsedInput, ctx }) => {
+    await requireTeamRole(ctx.user.id, ['ADMIN', 'OWNER'])
+    return prisma.member.delete({ where: { id: parsedInput.memberId, teamId: ctx.teamId } })
+  })
+export const inviteMember = authActionClient
+  .schema(z.object({ email: z.string() }))
+  .action(async ({ parsedInput, ctx }) => {
+    await requireTeamRole(ctx.user.id, ['ADMIN'])
+    return prisma.invite.create({ data: { email: parsedInput.email, teamId: ctx.teamId } })
+  })
+`,
+  'apps/web/src/actions/security-actions.ts': `'use server'
+import { authActionClient, prisma } from '../lib/safe-action'
+export const disableTwoFactor = authActionClient.action(async ({ ctx }) => {
+  await prisma.user.update({ where: { id: ctx.user.id }, data: { twoFactorEnabled: false, twoFactorSecret: null } })
+})
+`,
+  'apps/web/src/app/api/auth/callback/route.ts': `import { prisma } from '../../../../lib/safe-action'
+export async function POST(req: Request) {
+  const profile = await req.json()
+  const existing = await prisma.user.findUnique({ where: { email: profile.email } })
+  if (existing) {
+    await prisma.account.create({ data: { userId: existing.id, provider: profile.provider, providerAccountId: profile.sub } })
+  }
+  return new Response('ok')
+}
+`,
+  'apps/api/src/server.ts': `import express from 'express'
+import { prisma } from '@mono/lib/db'
+declare const requireAuth: any
+const app = express()
+app.get('/reports', requireAuth, async (req, res) => {
+  const teamId = req.headers['x-team-id'] as string
+  res.json(await prisma.report.findMany({ where: { teamId } }))
+})
+app.post('/preview', requireAuth, async (req, res) => {
+  const { url } = req.body
+  const r = await fetch(url)
+  res.send(await r.text())
+})
+`,
+  'apps/api/src/widget.controller.ts': `import { Controller, Delete, Param } from '@nestjs/common'
+import { WidgetService } from './widget.service'
+@Controller('widgets')
+export class WidgetController {
+  constructor(private readonly widgetService: WidgetService) {}
+  @Delete(':id')
+  remove(@Param('id') id: string) { return this.widgetService.remove(id) }
+}
+`,
+  'apps/api/src/widget.service.ts': `export class WidgetService {
+  constructor(private readonly globalOrmManager: any) {}
+  async remove(id: string) {
+    const repo = await this.globalOrmManager.getRepository('widget')
+    return repo.findOneBy({ id })
+  }
+}
+`,
+  'services/py/app.py': `from flask import Flask, request
+import requests
+app = Flask(__name__)
+
+@app.route("/fetch", methods=["POST"])
+def fetch_preview():
+    target = request.json["url"]
+    resp = requests.get(target)
+    return resp.text
+`,
+  'services/go/main.go': `package main
+
+import "github.com/gin-gonic/gin"
+
+func main() {
+	r := gin.Default()
+	r.GET("/reports", func(c *gin.Context) {
+		teamID := c.GetHeader("X-Team-Id")
+		c.JSON(200, loadReports(teamID))
+	})
+}
+`,
+}
+
+const CLEAN: Readonly<Record<string, string>> = {
+  ...SHARED,
+  'packages/lib/src/document-service.ts': `import { prisma } from './db'
+declare function assertProjectAccess(projectId: string, orgId: string): Promise<void>
+declare function assertFolderInTenant(folderId: string, orgId: string): Promise<void>
+export async function updateDocument(documentId: string, input: { title: string; projectId: string }, orgId: string) {
+  await assertProjectAccess(input.projectId, orgId)
+  return prisma.document.update({
+    where: { id: documentId, organizationId: orgId },
+    data: { title: input.title, project: { connect: { id: input.projectId } } },
+  })
+}
+export async function createItem(dto: { name: string; folderId: string }, orgId: string) {
+  await assertFolderInTenant(dto.folderId, orgId)
+  const record = { ...dto }
+  return prisma.item.create({ data: record })
+}
+`,
+  'apps/web/src/actions/document-actions.ts': `'use server'
+import { z } from 'zod'
+import { authActionClient } from '../lib/safe-action'
+import { updateDocument, createItem } from '@mono/lib/document-service'
+
+export const updateDocumentAction = authActionClient
+  .schema(z.object({ documentId: z.string(), projectId: z.string(), title: z.string() }))
+  .action(async ({ parsedInput, ctx }) => {
+    return updateDocument(parsedInput.documentId, parsedInput, ctx.orgId)
+  })
+
+export const createItemAction = authActionClient
+  .schema(z.object({ name: z.string(), folderId: z.string() }))
+  .action(async ({ parsedInput, ctx }) => createItem(parsedInput, ctx.orgId))
+`,
+  'apps/web/src/actions/member-actions.ts': VULN['apps/web/src/actions/member-actions.ts']!.replace("['MANAGER']", "['ADMIN']"),
+  'apps/web/src/actions/security-actions.ts': `'use server'
+import { authActionClient, prisma } from '../lib/safe-action'
+declare function verifyTotpCode(userId: string, code: string): Promise<void>
+export const disableTwoFactor = authActionClient.action(async ({ parsedInput, ctx }) => {
+  await verifyTotpCode(ctx.user.id, parsedInput.code)
+  await prisma.user.update({ where: { id: ctx.user.id }, data: { twoFactorEnabled: false, twoFactorSecret: null } })
+})
+`,
+  'apps/web/src/app/api/auth/callback/route.ts': VULN['apps/web/src/app/api/auth/callback/route.ts']!.replace('if (existing) {', 'if (existing && profile.email_verified === true) {'),
+  'apps/api/src/server.ts': `import express from 'express'
+import { prisma } from '@mono/lib/db'
+declare const requireAuth: any
+declare function assertTeamMembership(userId: string, teamId: string): Promise<void>
+declare function isAllowedHost(host: string): boolean
+const app = express()
+app.get('/reports', requireAuth, async (req, res) => {
+  const teamId = req.headers['x-team-id'] as string
+  await assertTeamMembership(req.user.id, teamId)
+  res.json(await prisma.report.findMany({ where: { teamId } }))
+})
+app.post('/preview', requireAuth, async (req, res) => {
+  const { url } = req.body
+  if (!isAllowedHost(new URL(url).hostname)) return res.status(400).end()
+  const r = await fetch(url)
+  res.send(await r.text())
+})
+`,
+  'apps/api/src/widget.controller.ts': VULN['apps/api/src/widget.controller.ts']!.replace("remove(@Param('id') id: string) { return this.widgetService.remove(id) }",
+    "remove(@Param('id') id: string, @Req() req: any) { return this.widgetService.remove(id, req.workspaceId) }"),
+  'apps/api/src/widget.service.ts': `export class WidgetService {
+  constructor(private readonly globalOrmManager: any) {}
+  async remove(id: string, workspaceId: string) {
+    const repo = await this.globalOrmManager.getRepository(workspaceId, 'widget')
+    return repo.findOneBy({ id })
+  }
+}
+`,
+  'services/py/app.py': VULN['services/py/app.py']!.replace('    resp = requests.get(target)', '    if not is_allowed_host(urlparse(target).hostname):\n        abort(400)\n    resp = requests.get(target)'),
+  'services/go/main.go': VULN['services/go/main.go']!.replace('\t\tc.JSON(200', '\t\tif !isTeamMember(c, teamID) {\n\t\t\tc.AbortWithStatus(403)\n\t\t\treturn\n\t\t}\n\t\tc.JSON(200'),
+}
+
+describe('sink hypothesis compiler', () => {
+  const vuln = compile(repo(VULN))
+  const find = (kind: string, pred: (h: CompiledSinkHypothesis) => boolean = () => true): CompiledSinkHypothesis | undefined =>
+    vuln.find(h => h.kind === kind && pred(h))
+
+  it('emits every structural sink family on the vulnerable fixture', () => {
+    assert.deepEqual(kinds(vuln), [
+      'outbound_ssrf_sink', 'secondary_fk_binding', 'step_up_factor_omission', 'unchecked_tenant_header', 'unscoped_orm_access',
+      'unverified_identity_merge', 'weak_or_missing_role_guard',
+    ])
+  })
+
+  it('links a multiline builder-chain action across a workspace package to an unscoped Prisma write and a nested connect', () => {
+    const unscoped = find('unscoped_orm_access', h => h.file === 'packages/lib/src/document-service.ts')
+    assert.ok(unscoped, JSON.stringify(vuln.map(h => [h.kind, h.file, h.line])))
+    assert.equal(unscoped.entrypointKind, 'server_action')
+    assert.equal(unscoped.entrypointFile, 'apps/web/src/actions/document-actions.ts')
+    assert.equal(unscoped.hops, 1)
+    assert.deepEqual(unscoped.unboundParams, ['documentId'])
+    assert.equal(unscoped.suggestedOracle, 'tenancy-visibility')
+    assert.ok(unscoped.operationKey.includes('#action:updateDocumentAction'), unscoped.operationKey)
+    assert.ok(unscoped.codeSlice.includes('prisma.document.update') && unscoped.codeSlice.split('\n').length <= 30)
+    const connect = find('secondary_fk_binding', h => h.unboundParams.includes('project.connect'))
+    assert.ok(connect)
+    assert.equal(connect.suggestedOracle, 'tenancy-secondary-fk')
+  })
+
+  it('flags a variable DTO spread carrying a secondary FK from the action schema', () => {
+    const spread = find('secondary_fk_binding', h => h.unboundParams.includes('folderId'))
+    assert.ok(spread, JSON.stringify(vuln.filter(h => h.kind === 'secondary_fk_binding')))
+    assert.ok(spread.operationKey.includes('createItemAction'))
+  })
+
+  it('flags an unscoped custom ORM-manager repository reached from a NestJS controller', () => {
+    const repoHit = find('unscoped_orm_access', h => h.file === 'apps/api/src/widget.service.ts')
+    assert.ok(repoHit)
+    assert.equal(repoHit.entrypointFile, 'apps/api/src/widget.controller.ts')
+    assert.equal(repoHit.hops, 1)
+  })
+
+  it('flags a MANAGER-only mutation whose sibling mutations enforce ADMIN / OWNER', () => {
+    const weak = vuln.filter(h => h.kind === 'weak_or_missing_role_guard')
+    assert.equal(weak.length, 1)
+    assert.ok(weak[0]!.operationKey.includes('updateMemberRole'), weak[0]!.operationKey)
+    assert.deepEqual(weak[0]!.unboundParams, ['tenant_member'])
+  })
+
+  it('flags the tenant header, outbound fetch, 2FA disable and unverified email link (TS + polyglot)', () => {
+    assert.ok(find('unchecked_tenant_header', h => h.file === 'apps/api/src/server.ts' && h.unboundParams[0] === 'x-team-id'))
+    assert.ok(find('unchecked_tenant_header', h => h.file === 'services/go/main.go' && h.entrypointKind === 'polyglot_controller'))
+    assert.ok(find('outbound_ssrf_sink', h => h.file === 'apps/api/src/server.ts' && h.unboundParams.includes('url')))
+    assert.ok(find('outbound_ssrf_sink', h => h.file === 'services/py/app.py' && h.unboundParams.includes('target')))
+    assert.ok(find('step_up_factor_omission', h => h.operationKey.includes('disableTwoFactor')))
+    const merge = find('unverified_identity_merge')
+    assert.ok(merge)
+    assert.equal(merge.entrypointKind, 'http')
+    assert.equal(merge.suggestedOracle, 'identity-binding')
+  })
+
+  it('emits zero hypotheses on the guarded / scoped clean twin', () => {
+    const clean = compile(repo(CLEAN))
+    assert.deepEqual(clean.map(h => `${h.kind} ${h.file}:${h.line} ${h.summary}`), [])
+  })
+
+  it('honours allowedRelRoots', () => {
+    const scoped = compile(repo(VULN), ['services'])
+    assert.ok(scoped.length > 0)
+    assert.ok(scoped.every(h => h.entrypointFile.startsWith('services/')))
+  })
+
+  it('classifies guards into the privilege-tier lattice', () => {
+    assert.equal(privilegeTierOf([]), 'public')
+    assert.equal(privilegeTierOf(['requireAuth']), 'authenticated')
+    assert.equal(privilegeTierOf(['MANAGER']), 'tenant_member')
+    assert.equal(privilegeTierOf(['requireAuth', 'OWNER']), 'tenant_admin_or_owner')
+    assert.equal(privilegeTierOf(['verifyTotpCode']), 'step_up_mfa')
+  })
+})

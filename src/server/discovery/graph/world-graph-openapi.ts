@@ -51,9 +51,9 @@ const HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', '
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const MAX_PARAMS_PER_OP = 8
 const MAX_BODY_KEYS_PER_OP = 10
-const DEFAULT_MAX_OPERATIONS = 200
+const DEFAULT_MAX_OPERATIONS = 2_000
 const MIN_PER_ORIGIN_CAP = 48
-const MAX_AUTO_OPERATIONS = 240
+const MAX_AUTO_OPERATIONS = 2_000
 const MAX_OPERATION_NAMES_PER_OP = 12
 /** Minimum share of each origin's quota reserved for read/discovery (GET/HEAD/OPTIONS) operations. */
 const READ_DISCOVERY_QUOTA_RATIO = 0.45

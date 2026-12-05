@@ -15,7 +15,7 @@ import { lstatSync, readdirSync, realpathSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import type { Store } from '../store.ts'
 import { readBoundedText } from './bounded-read.ts'
-import { DISCOVERY_PARSE_CEILINGS } from '../run-safety-budgets.ts'
+import { DISCOVERY_PARSE_CEILINGS, NEXT_ACTIONS_PER_CHUNK_MAX, NEXT_ACTIONS_PER_ORIGIN_MAX } from '../run-safety-budgets.ts'
 import { matchAppToOrigins, sharedNameTokens } from '../core/url/app-origin-match.ts'
 
 const MARKER = 'createServerReference'
@@ -28,8 +28,9 @@ const MAX_ARGS = 8
 /** Minified bindings (`a`, `n`, `eR`) are not export names; only trust longer binding names. */
 const MIN_BINDING_NAME_LEN = 4
 
-export const MAX_NEXT_ACTIONS_PER_CHUNK = 40
-export const MAX_NEXT_ACTIONS_PER_ORIGIN = 100
+/** Physical per-chunk / per-origin action ceilings live in `run-safety-budgets.ts` (re-exported for existing importers). */
+export const MAX_NEXT_ACTIONS_PER_CHUNK = NEXT_ACTIONS_PER_CHUNK_MAX
+export const MAX_NEXT_ACTIONS_PER_ORIGIN = NEXT_ACTIONS_PER_ORIGIN_MAX
 
 export interface NextServerActionRef {
   /** Live `Next-Action` header value. */
@@ -317,6 +318,8 @@ export function selectNextPageSeeds(input: {
   readonly concreteUrls?: readonly string[]
   /** Routes already visited (excluded from the selection). */
   readonly exclude?: ReadonlySet<string>
+  /** Discovered seed / persona object ids that bind multi-param `:param` templates by field / entity stem. */
+  readonly ids?: readonly RouteParamIdSource[]
 }): string[] {
   if (!input.scripts.some(isNextScript)) return []
   const origin = input.origin.trim().toLowerCase(), livePrefix = liveNextPrefix(origin, input.scripts)
@@ -338,7 +341,7 @@ export function selectNextPageSeeds(input: {
   for (const seed of repoSeeds) {
     const bind = appBinding.get(seed.appName) ?? 0
     if (bind < 0) continue
-    const route = materializeAppRouterRoute(seed.route, { concreteUrls })
+    const route = materializeAppRouterRoute(seed.route, { concreteUrls, ...(input.ids ? { ids: input.ids } : {}) })
     if (route) add(withPrefix(seed.basePath ?? livePrefix, route), seed.score + bind)
   }
   for (const raw of input.links) {
@@ -560,6 +563,8 @@ export class NextServerActionLedger {
     readonly scripts: readonly string[]; readonly links: readonly string[]
     /** Visit one route; may return concrete authenticated URLs it landed on (redirect targets / final URL). */
     readonly visit: (route: string) => Promise<readonly string[] | void>; readonly shouldStop: () => boolean
+    /** Seed / persona object ids forwarded to {@link materializeAppRouterRoute} for multi-param page templates. */
+    readonly ids?: readonly RouteParamIdSource[]
   }): Promise<number> {
     if (!input.scripts.some(isNextScript)) return 0
     const key = input.reposDir ?? ''
@@ -593,7 +598,9 @@ export class NextServerActionLedger {
       if (learned > 0 || input.shouldStop()) continue
       // Nothing concrete learned yet while `:param` page templates stay unbound: the authenticated landing page's
       // redirect target is the canonical source of the session's tenant/scope ids (visited once, then re-select).
-      const unbound = repoSeeds.some(seed => !materializeAppRouterRoute(seed.route, { concreteUrls: [...concreteUrls, ...input.links] }))
+      const unbound = repoSeeds.some(seed => !materializeAppRouterRoute(seed.route, {
+        concreteUrls: [...concreteUrls, ...input.links], ...(input.ids ? { ids: input.ids } : {}),
+      }))
       if (rootProbed || !unbound) break
       rootProbed = true
       if ((await visit(liveNextPrefix(input.origin.trim().toLowerCase(), input.scripts) ?? '/')) === 0) break
