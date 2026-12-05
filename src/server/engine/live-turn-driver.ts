@@ -10,7 +10,6 @@
  * stall trip preempts sibling attempts still waiting on the same profile without any streamed content.
  */
 import type { JsonObject, Message, Tool } from '@earendil-works/pi-ai'
-import { arr, map, num, obj, opt, str, unknown } from '@earendil-works/pi-schema'
 import {
   FAILOVER_FIRST_EVENT_SWITCH_MS, FAILOVER_IDLE_SWITCH_MS, FAILOVER_PLANNER_FIRST_EVENT_SWITCH_MS,
   providerOptionsFor, resolveProviderRuntimePolicy,
@@ -28,6 +27,14 @@ import type { InvestigatorAction, Option7TurnDriver, Option7TurnRequest } from '
 import { expandOption7ToolSurface, PROVE_HYPOTHESIS_PI_TOOL } from './option7-prove-hypothesis.ts'
 import type { ProviderCircuitFailureKind } from './provider-circuit-breaker.ts'
 import { runProviderCircuit } from './run-provider-circuit.ts'
+import {
+  HTTP_SEND_TOOL, HMAC_SIGN_TOOL, RACE_BURST_TOOL, FORK_BRANCH_TOOL, VERIFY_CHAIN_TOOL, VERIFY_CORROBORATED_TOOL,
+  MINT_CANARY_TOOL, INSPECT_EXCHANGE_TOOL, VERIFY_CLAIM_TOOL, RUN_EXPERIMENT_TOOL, PROVE_BOUNDARY_TOOL,
+  CHECK_CANARY_TOOL, BROWSER_VERIFY_TOOL, SUBMIT_VERIFY_SCRIPT_TOOL, SUBMIT_SPECIALIST_LEADS_TOOL, READ_SOURCE_TOOL,
+  GREP_SOURCE_TOOL, REPO_BASH_TOOL, CODE_GRAPH_TOOL, READ_APP_FILES_TOOL, SUBMIT_WHITEBOX_HYPOTHESES_TOOL,
+  COMPLETE_TOOL,
+} from './tools/registry.ts'
+import { toolNamesFor } from './tools/index.ts'
 
 export interface V9TurnTimeoutOverrides {
   readonly firstEventTimeoutMs?: number
@@ -73,7 +80,7 @@ export function isOneShotPlannerRequest(req: Pick<Option7TurnRequest, 'asset' | 
   return req.asset.assetId === 'asset_whitebox_planner'
     || req.asset.assetId.startsWith('asset_specialist_')
     || req.toolNames.length === 0
-    || (req.toolNames.length === 1 && (req.toolNames[0] === 'submit_whitebox_hypotheses' || req.toolNames[0] === 'submit_specialist_leads'))
+    || (req.toolNames.length === 1 && toolNamesFor('one_shot').includes(req.toolNames[0]!))
 }
 
 /**
@@ -87,64 +94,12 @@ export function computeV9MaxGlobalTurns(maxDurationMs?: number, budgetUsd?: numb
   }).maxTurns
 }
 
+/** Provider tool schemas (declared once in the tool registry; a static list so the seam guard resolves every name). */
 export const OPTION7_PI_TOOLS: readonly Tool[] = [
-  { name: 'http_send', description: 'Send one scoped HTTP probe as an approved principal or minted capability. Supports opaque cap:cap<N> handle substitution in path/query/headers/body and duplicateKeyEntries for JSON duplicate-key serialization. NEVER pass Cookie or Authorization in headers — the broker enforces header ownership; authenticate via principalId (persona, e.g. user-a / user-b / anon). A persona is valid ONLY on its listed origins; use principalId="anon" elsewhere. arm: "setup" | "control" marks a non-probe victim-setup / privileged-control request — REQUIRED for [SETUP_CONTROL_ONLY] personas (never a verify terminal); omit it on attacker probes.', parameters: obj({ principalId: str(), origin: str(), method: str(), path: str(), headers: opt(map(str())), query: opt(map(str())), body: opt(str()), duplicateKeyEntries: opt(arr(arr(unknown()))), capabilityId: opt(str()), arm: opt(str()) }) },
-  { name: 'hmac_sign', description: 'Compute a host-side HMAC digest (sha256/sha512, hex/base64) using a vaulted signing_key capabilityId without exposing raw key material.', parameters: obj({ capabilityId: str(), message: str(), algorithm: opt(str()), encoding: opt(str()) }) },
-  { name: 'race_burst', description: 'Send a synchronized concurrent HTTP burst (broker-scoped) against one target URL as an approved principal or minted capability. NEVER pass Cookie or Authorization in headers; authenticate via principalId on an origin that persona is valid for.', parameters: obj({ principalId: str(), url: str(), method: opt(str()), headers: opt(map(str())), body: opt(str()), count: opt(num()), duplicateKeyEntries: opt(arr(arr(unknown()))), capabilityId: opt(str()) }) },
-  { name: 'fork_branch', description: 'Fork the current context prefix to explore a focused verification branch.', parameters: obj({ reason: str(), directive: opt(str()) }) },
-  { name: 'verify_chain', description: 'Validate a candidate single-hop or multi-hop finding through the confirmation kernel. Pass terminalExchangeId (from http_send) and optional invariant/hypothesis; for direct host-transcript oracles pass oracle ("tenancy_canary" | "intra_tenant_rbac_bfla" | "capability_lattice"), mode ("read" | "write"), ownerExchangeId, and controlExchangeId. field_scope_rls / identity_binding / anti_abuse_parity need their typed exchange ids: use verify_claim.', parameters: obj({ terminalExchangeId: opt(str()), invariant: opt(str()), hypothesis: opt(str()), oracle: opt(str()), mode: opt(str()), ownerExchangeId: opt(str()), controlExchangeId: opt(str()) }) },
-  { name: 'verify_corroborated', description: 'Verify a modern-SaaS corroborated finding strictly on the host via the confirmation kernel. Kinds: sca_corroborated_cve (advisoryId, packageName, liveExchangeId, negativeControlExchangeId), signed_url_upload_policy (handlerFile, handlerSymbol, liveExchangeId), or xff_ratelimit_bypass (baselineExchangeIds[>=3], spoofedExchangeId, spoofedFollowUpExchangeId, postSpoofControlExchangeId).', parameters: obj({ kind: str(), advisoryId: opt(str()), packageName: opt(str()), expectedRoutePattern: opt(str()), handlerFile: opt(str()), handlerSymbol: opt(str()), liveExchangeId: opt(str()), negativeControlExchangeId: opt(str()), baselineExchangeIds: opt(arr(str())), spoofedExchangeId: opt(str()), spoofedFollowUpExchangeId: opt(str()), postSpoofControlExchangeId: opt(str()) }) },
-  { name: 'mint_canary', description: 'Mint a host canary. Default: a unique out-of-band (OOB) HTTP + DNS canary URL (host CanaryBroker) for webhook, URL-fetcher, or PDF renderer SSRF verification. purpose "victim_seed" (or "attacker_mutation") with principalId = the owning persona instead returns a tenancy canary `token` (no URL) bound to that persona in the host mint ledger.', parameters: obj({ label: opt(str()), purpose: opt(str()), origin: opt(str()), principalId: opt(str()) }) },
-  { name: 'inspect_exchange', description: 'Read the FULL redacted response body of a recorded exchange (zero wire traffic). Pass jsonPath ($-rooted dot/bracket, e.g. "$.data.createNote.id" or "$[0].result.data.json.id") for one exact value, or page the raw body with offset/limit (default 4096, max 16384 chars).', parameters: obj({ exchangeId: str(), jsonPath: opt(str()), offset: opt(num()), limit: opt(num()) }) },
-  { name: 'verify_claim', description: 'Point the host transcript adjudicator directly at recorded exchange ids (ex_N). oracle "tenancy_canary": probeExchangeId (+ ownerExchangeId, controlExchangeId, mode). "intra_tenant_rbac_bfla": probeExchangeId (+ privilegedControlExchangeId, beforeReadExchangeId, afterReadExchangeId, controlExchangeIds, anonExchangeIds, readbackField). "capability_lattice": probeExchangeId, capabilityUnlockBeforeExchangeId, capabilityUnlockAfterExchangeId. "field_scope_rls": canary, objectId, fieldPath, privilegedExchangeId, witnessExchangeId. "identity_binding": canary, attackerPrincipal, victimPrincipal, bindingExchangeId, selfReadExchangeId. "anti_abuse_parity": invalidBurstExchangeIds, validControlExchangeId. "flow_canary" (dialect-free cross-tenant read): canary (mint_canary victim_seed token), seedExchangeId (victim create carrying it), probeExchangeId (other-tenant read returning it), anonControlExchangeId (the probe request replayed as anon). Rejections return typed missingFacts + nextActionHint.', parameters: obj({ oracle: str(), seedExchangeId: opt(str()), anonControlExchangeId: opt(str()), probeExchangeId: opt(str()), ownerExchangeId: opt(str()), controlExchangeId: opt(str()), mode: opt(str()), privilegedControlExchangeId: opt(str()), beforeReadExchangeId: opt(str()), afterReadExchangeId: opt(str()), capabilityUnlockBeforeExchangeId: opt(str()), capabilityUnlockAfterExchangeId: opt(str()), controlExchangeIds: opt(arr(str())), anonExchangeIds: opt(arr(str())), targetTenant: opt(str()), readbackMarker: opt(str()), readbackField: opt(str()), canary: opt(str()), objectId: opt(str()), fieldPath: opt(str()), privilegedExchangeId: opt(str()), witnessExchangeId: opt(str()), attackerPrincipal: opt(str()), victimPrincipal: opt(str()), bindingExchangeId: opt(str()), selfReadExchangeId: opt(str()), victimIdentifiers: opt(arr(str())), invalidBurstExchangeIds: opt(arr(str())), validControlExchangeId: opt(str()), vulnClass: opt(str()) }) },
-  { name: 'run_experiment', description: 'Execute one dialect-native multi-arm experiment on the host (fresh per-persona credentials + CSRF binding per arm), adjudicate it and replay it cleanly. oracle: "tenancy_canary" | "intra_tenant_rbac_bfla" | "capability_lattice" | "flow_canary" (needs canary; an anon_control replaying the probe is added when omitted). arms[].role: victim_setup | privileged_control | attacker_baseline | before_readback | probe | after_readback | anon_control | denied_control (at least one probe). canary: a FRESH unused mint_canary victim_seed token written by the victim_setup arm. seedExchangeId: replay a recorded victim create as the victim_setup arm (its single host canary is swapped for canary).', parameters: obj({ oracle: str(), canary: opt(str()), seedExchangeId: opt(str()), mode: opt(str()), vulnClass: opt(str()), arms: arr(obj({ role: str(), principalId: str(), method: str(), path: str(), origin: opt(str()), headers: opt(map(str())), body: opt(str()) })) }) },
-  { name: 'prove_boundary', description: 'PREFERRED 1-call authz boundary proof (replaces manual canary/arm/readback choreography and submit_verify_script for bola / bfla / cross_tenant_write / secondary_fk_bola / field_scope_rls). The HOST mints fresh kovo_tc_ canaries, injects persona credentials, runs the victim create -> attacker probe -> anon control -> victim readback transcript twice (fresh entity + fresh canary on pass 2) and only then asks the confirmation kernel. victimMint creates a victim-owned entity and MUST embed {{canary}} in its body; targetOp (and optional readbackOp, default = targetOp as the victim) MUST address it via {{entityId}}. dialect: rest | graphql | trpc | rsc (rsc needs a next-action header). Never pass Cookie/Authorization headers. idField / canaryField name the id and canary keys in responses (defaults id / canary).', parameters: obj({ dialect: str(), vulnClass: str(), victimPersona: opt(str()), attackerPersona: opt(str()), anonPersona: opt(str()), origin: opt(str()), victimMint: obj({ method: str(), path: str(), headers: opt(map(str())), body: opt(str()) }), targetOp: obj({ method: str(), path: str(), headers: opt(map(str())), body: opt(str()) }), readbackOp: opt(obj({ method: str(), path: str(), headers: opt(map(str())), body: opt(str()) })), idField: opt(str()), canaryField: opt(str()) }) },
-  { name: 'check_canary', description: 'Check the host CanaryBroker for recorded HTTP or DNS callbacks on a token previously returned by mint_canary.', parameters: obj({ token: str() }) },
-  { name: 'browser_verify', description: 'Navigate an approved target URL in the host-scoped Playwright browser to verify DOM execution sentinels (stored/reflected XSS, CSRF) or off-origin redirect behavior.', parameters: obj({ url: opt(str()), origin: opt(str()), path: opt(str()), principalId: opt(str()), waitForSelector: opt(str()), expectedSentinel: opt(str()), timeoutMs: opt(num()) }) },
-  { name: 'submit_verify_script', description: 'Submit a plain 5-primitive TypeScript reproducer (`export default async function (ctx) { ... }`, no imports) using only `ctx.http`, `ctx.browser`, `ctx.canary`, `ctx.race`, `ctx.oast` (+ `ctx.deriveCredential`); zero claim DSL. The host HostTranscriptAdjudicator judges the host-recorded transcript fail-closed and rejects with typed `missingFacts` + `recoveryHint`.', parameters: obj({ script: str(), title: opt(str()), vulnClass: opt(str()), leadId: opt(str()), timeoutMs: opt(num()) }) },
-  {
-    name: 'submit_specialist_leads',
-    description: 'Submit structured ExecutableLead items bound to concrete operationKeys discovered by a reasoning specialist auditor.',
-    parameters: obj({
-      leads: arr(obj({
-        operationKey: opt(str()),
-        origin: opt(str()),
-        vulnClass: str(),
-        targetOracle: opt(str()),
-        handlerFileLine: opt(str()),
-        obligationKind: opt(str()),
-        missingCheck: opt(str()),
-        requiredPersonas: opt(arr(str())),
-        confidence: opt(num()),
-        summary: opt(str()),
-        // C5-P1: hunter source-to-wire hand-off (`parseWireDossier`); wireExemplar may be a string or a request-shape object.
-        wireDossier: opt(obj({ handlerFileLine: opt(str()), wireExemplar: opt(unknown()), setupSteps: opt(arr(str())), suspectedOracle: opt(str()) })),
-      })),
-    }),
-  },
-  { name: 'read_source', description: 'Read up to 120 numbered lines of a white-box repository source file (repoDir-jailed) by default; maxLines widens the window up to 250 lines (12 KB); a startLine-only read extends to the end of the enclosing block. A directory path returns a cursor-paged sibling-file listing (offset / cursor from nextCursor, pageSize; default 120 per page).', parameters: obj({ path: str(), startLine: opt(num()), endLine: opt(num()), maxLines: opt(num()), offset: opt(num()), cursor: opt(str()), pageSize: opt(num()) }) },
-  { name: 'grep_source', description: 'Literal case-insensitive substring search across white-box repository source files, cursor-paged: default 25 hits per page, pageSize up to 60 (maxMatches is a legacy alias); every hit stays reachable by passing the previous nextCursor as cursor (or offset). Returns { matches, nextCursor, hasMore, totalMatches }.', parameters: obj({ query: str(), pathPrefix: opt(str()), maxMatches: opt(num()), offset: opt(num()), cursor: opt(str()), pageSize: opt(num()) }) },
-  { name: 'repo_bash', description: 'Run one read-only bash command in the sandboxed white-box repository at /repos (cwd is relative to /repos). Builtins: rg, grep, find, jq, awk, sed, head, tail, wc, sort, uniq, cut, tr, xargs, ls, cat, tree, pipes, loops, variables. No network, no repo writes, no python/node; output capped at 16 KiB, timeoutMs clamped to 1000-30000 (default 15000).', parameters: obj({ command: str(), cwd: opt(str()), timeoutMs: opt(num()) }) },
-  { name: 'code_graph', description: 'Bounded zero-shell code-graph query over the white-box repository (repo root is host-bound; never chosen by you). action: definitions (symbol, optional language) | callers (symbol) | route_handler (routeHint, e.g. "GET /api/orders/:id") | middleware_chain (file, symbol) | stats. Returns at most 25 repo-relative rows; prefer it over repeated grep_source/repo_bash scans.', parameters: obj({ action: str(), symbol: opt(str()), language: opt(str()), routeHint: opt(str()), file: opt(str()), maxResults: opt(num()) }) },
-  { name: 'read_app_files', description: 'White-box auditor follow-up: read up to 6 whole source files (app-relative paths) strictly inside the current app unit root (app-root jailed).', parameters: obj({ files: arr(str()) }) },
-  {
-    name: 'submit_whitebox_hypotheses',
-    description: 'Submit structured multi-step defensive security verification hypotheses discovered from the packed source chunk.',
-    parameters: obj({
-      hypotheses: arr(obj({
-        title: str(),
-        assetKey: opt(str()),
-        category: opt(str()),
-        priority: opt(num()),
-        routes: opt(arr(str())),
-        steps: opt(arr(str())),
-        invariant: opt(str()),
-        sourceFiles: opt(arr(str())),
-      })),
-    }),
-  },
-  PROVE_HYPOTHESIS_PI_TOOL, // C11 declarative authz proof; offered only via expandOption7ToolSurface (static proof surface)
-  { name: 'complete', description: 'Finish the current asset or branch verification sweep.', parameters: obj({ summary: opt(str()) }) },
+  HTTP_SEND_TOOL, HMAC_SIGN_TOOL, RACE_BURST_TOOL, FORK_BRANCH_TOOL, VERIFY_CHAIN_TOOL, VERIFY_CORROBORATED_TOOL, MINT_CANARY_TOOL,
+  INSPECT_EXCHANGE_TOOL, VERIFY_CLAIM_TOOL, RUN_EXPERIMENT_TOOL, PROVE_BOUNDARY_TOOL, CHECK_CANARY_TOOL, BROWSER_VERIFY_TOOL,
+  SUBMIT_VERIFY_SCRIPT_TOOL, SUBMIT_SPECIALIST_LEADS_TOOL, READ_SOURCE_TOOL, GREP_SOURCE_TOOL, REPO_BASH_TOOL, CODE_GRAPH_TOOL,
+  READ_APP_FILES_TOOL, SUBMIT_WHITEBOX_HYPOTHESES_TOOL, PROVE_HYPOTHESIS_PI_TOOL, COMPLETE_TOOL,
 ]
 
 /**
