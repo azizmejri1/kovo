@@ -323,8 +323,15 @@ describe('opus-diff-review prompt budget', () => {
   })
 
   test('planDiffShards packs balanced file-boundary shards and never drops a file', () => {
-    const fd = (file: string, kb: number) => ({ file, diff: `diff --git a/${file} b/${file}\n${'+x\n'.repeat(Math.floor((kb * 1024 - 40) / 3))}`, bytes: 0 })
-    const input = [fd('src/a.ts', 30), fd('src/b.ts', 30), fd('src/c.ts', 30), fd('src/d.ts', 5), fd('src/e.ts', 5)].map((x) => ({ ...x, bytes: Buffer.byteLength(x.diff) }))
+    const fd = (file: string, kb: number) => ({
+      file,
+      diff: `diff --git a/${file} b/${file}\n${'+x\n'.repeat(Math.floor((kb * 1024 - 40) / 3))}`,
+      bytes: 0,
+    })
+    const input = [fd('src/a.ts', 30), fd('src/b.ts', 30), fd('src/c.ts', 30), fd('src/d.ts', 5), fd('src/e.ts', 5)].map((x) => ({
+      ...x,
+      bytes: Buffer.byteLength(x.diff),
+    }))
     const shards = odr.planDiffShards(input)
     assert.equal(shards.length, 3)
     assert.deepEqual(shards.flatMap((s: { files: string[] }) => s.files).sort(), input.map((x) => x.file))
@@ -360,7 +367,15 @@ describe('opus-diff-review prompt budget', () => {
 
   test('> 48 KB multi-file diff fans out shards in parallel and merges every finding into one verdict', (t) => {
     const env = setup(t)
-    env.commit({ 'src/a-p0.ts': bigFile('a', 1000), 'src/b-ok.ts': bigFile('b', 1000), 'src/c-p0.ts': bigFile('c', 1000), 'src/d-ok.ts': bigFile('d', 1000) }, 'wide')
+    env.commit(
+      {
+        'src/a-p0.ts': bigFile('a', 1000),
+        'src/b-ok.ts': bigFile('b', 1000),
+        'src/c-p0.ts': bigFile('c', 1000),
+        'src/d-ok.ts': bigFile('d', 1000),
+      },
+      'wide',
+    )
     const r = env.run('shard')
     assert.equal(r.code, 1, r.stderr)
     assert.equal(r.out.verdict, 'BLOCK')
@@ -370,7 +385,13 @@ describe('opus-diff-review prompt budget', () => {
     const key = (f: { severity: string; ruleId: string; file: string }) => `${f.severity} ${f.ruleId} ${f.file}`
     assert.deepEqual(r.out.findings.map(key).sort(), ['P0 R1 src/a-p0.ts', 'P0 R1 src/c-p0.ts', 'P1 R7 src/shared.ts', 'P1 R8 src/b-ok.ts', 'P1 R8 src/d-ok.ts'])
     assert.deepEqual(r.out.blocking.map(key).sort(), ['P0 R1 src/a-p0.ts', 'P0 R1 src/c-p0.ts'])
-    assert.deepEqual(env.queue().map((e: { type: string; file: string }) => `${e.type} ${e.file}`).sort(), ['P1_FINDING src/b-ok.ts', 'P1_FINDING src/d-ok.ts', 'P1_FINDING src/shared.ts'])
+    assert.deepEqual(
+      env
+        .queue()
+        .map((e: { type: string; file: string }) => `${e.type} ${e.file}`)
+        .sort(),
+      ['P1_FINDING src/b-ok.ts', 'P1_FINDING src/d-ok.ts', 'P1_FINDING src/shared.ts'],
+    )
   })
 
   test('a failed shard degrades only its files; surviving shard findings are kept and P0 still blocks', (t) => {
@@ -390,11 +411,23 @@ describe('opus-diff-review prompt budget', () => {
     assert.equal(r2.code, 1, 'a confirmed P0 in a healthy shard blocks despite the failed shard')
     assert.equal(r2.out.verdict, 'BLOCK')
     assert.deepEqual(r2.out.blocking.map((f: { file: string }) => f.file), ['src/a-p0.ts'])
-    assert.deepEqual(env2.queue().filter((e: { type: string }) => e.type === 'DEGRADED_ASYNC').map((e: { files: string[] }) => e.files), [['src/b-ok.ts']])
+    assert.deepEqual(
+      env2
+        .queue()
+        .filter((e: { type: string }) => e.type === 'DEGRADED_ASYNC')
+        .map((e: { files: string[] }) => e.files),
+      [['src/b-ok.ts']],
+    )
   })
 
   test('mergeShardFindings dedupes across shards and keeps the stronger severity', () => {
-    const f = (severity: string, ruleId: string, file: string, line: number | null, proof = 'p') => ({ severity, ruleId, file, line, proof })
+    const f = (severity: string, ruleId: string, file: string, line: number | null, proof = 'p') => ({
+      severity,
+      ruleId,
+      file,
+      line,
+      proof,
+    })
     const merged = odr.mergeShardFindings([
       [f('P1', 'R7', 'src/a.ts', 3), f('P0', 'R1', 'src/b.ts', null, 'orphan x')],
       [f('P0', 'R7', 'src/a.ts', 3), f('P0', 'R1', 'src/b.ts', null, 'orphan y'), f('P0', 'R1', 'src/b.ts', null, 'orphan x')],

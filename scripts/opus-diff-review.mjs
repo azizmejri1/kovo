@@ -428,7 +428,14 @@ export function claudeReviewArgs() {
 /** Run the reviewer (claude or the KOVO_OPUS_REVIEW_CMD stub) with a hard timeout that kills the process group. */
 export function runReviewer({ cwd, prompt, promptFile, base, head, timeoutSec, env = process.env, shard = '1/1' }) {
   const stub = env.KOVO_OPUS_REVIEW_CMD || ''
-  const childEnv = { ...env, ...CLAUDE_KILL_SWITCH_ENV, KOVO_REVIEW_PROMPT_FILE: promptFile, KOVO_REVIEW_BASE: base, KOVO_REVIEW_HEAD: head, KOVO_REVIEW_SHARD: shard }
+  const childEnv = {
+    ...env,
+    ...CLAUDE_KILL_SWITCH_ENV,
+    KOVO_REVIEW_PROMPT_FILE: promptFile,
+    KOVO_REVIEW_BASE: base,
+    KOVO_REVIEW_HEAD: head,
+    KOVO_REVIEW_SHARD: shard,
+  }
   const [cmd, args] = stub
     ? ['bash', ['-c', stub]]
     : ['claude', claudeReviewArgs()]
@@ -476,7 +483,15 @@ export async function runReview({ base, head = 'HEAD', cwd = process.cwd(), time
       const remainingSec = (deadline - Date.now()) / 1000
       if (remainingSec <= 0) return { shard, label, parsed: null, reason: `timeout after ${timeoutSec}s (shard not started)` }
       const promptFile = join(tmp, `prompt-${i + 1}.md`)
-      const prompt = buildPrompt({ base: baseSha, head: headSha, allFiles: files, diffStat, shardIndex: i + 1, shardCount: shards.length, ...shard })
+      const prompt = buildPrompt({
+        base: baseSha,
+        head: headSha,
+        allFiles: files,
+        diffStat,
+        shardIndex: i + 1,
+        shardCount: shards.length,
+        ...shard,
+      })
       writeFileSync(promptFile, prompt, { mode: 0o600 })
       const rr = await runReviewer({ cwd, prompt, promptFile, base: baseSha, head: headSha, timeoutSec: remainingSec, env, shard: label })
       if (!rr.ok) return { shard, label, parsed: null, reason: rr.reason }
@@ -488,8 +503,13 @@ export async function runReview({ base, head = 'HEAD', cwd = process.cwd(), time
     })
     const ok = results.filter((r) => r.parsed)
     const failed = results.filter((r) => !r.parsed)
-    const reason = shards.length === 1 ? failed.map((r) => r.reason).join('') : failed.map((r) => `shard ${r.label} (${r.shard.files.join(', ')}): ${r.reason}`).join('; ')
-    const degradedEntries = failed.length ? [{ type: 'DEGRADED_ASYNC', base: baseSha, head: headSha, reason, files: failed.flatMap((r) => r.shard.files), ts }] : []
+    const reason =
+      shards.length === 1
+        ? failed.map((r) => r.reason).join('')
+        : failed.map((r) => `shard ${r.label} (${r.shard.files.join(', ')}): ${r.reason}`).join('; ')
+    const degradedEntries = failed.length
+      ? [{ type: 'DEGRADED_ASYNC', base: baseSha, head: headSha, reason, files: failed.flatMap((r) => r.shard.files), ts }]
+      : []
     if (!ok.length) {
       appendQueue(queueFile, degradedEntries)
       return done({ verdict: 'DEGRADED_ASYNC', reason, findings: [], overrides, shards: shards.length })
@@ -540,7 +560,10 @@ export function parseArgs(argv) {
 }
 
 export function formatText(r) {
-  const head = `opus-diff-review: ${r.verdict}${r.skipped ? ` (skipped: ${r.reason})` : r.reason ? ` (${r.reason})` : ''} ${r.base.slice(0, 8)}..${r.head.slice(0, 8)} files=${r.files.length}${r.shards > 1 ? ` shards=${r.shards}` : ''} in ${(r.elapsedMs / 1000).toFixed(1)}s`
+  const status = `${r.verdict}${r.skipped ? ` (skipped: ${r.reason})` : r.reason ? ` (${r.reason})` : ''}`
+  const range = `${r.base.slice(0, 8)}..${r.head.slice(0, 8)}`
+  const shardNote = r.shards > 1 ? ` shards=${r.shards}` : ''
+  const head = `opus-diff-review: ${status} ${range} files=${r.files.length}${shardNote} in ${(r.elapsedMs / 1000).toFixed(1)}s`
   const lines = r.findings.map((f) => `  ${f.overridden ? 'OVERRIDDEN ' : ''}${f.severity} ${f.ruleId} ${f.file}${f.line ? `:${f.line}` : ''} — ${f.proof}`)
   return `${[head, ...lines].join('\n')}\n`
 }
