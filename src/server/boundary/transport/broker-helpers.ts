@@ -8,6 +8,7 @@
 import { randomBytes } from 'node:crypto'
 import type { IncomingHttpHeaders } from 'node:http'
 import { referrerPolicies } from '../../../domain.ts'
+import { CREDENTIAL_HEADERS } from '../../core/http/credential-headers.ts'
 import { containsWebshellSignature } from '../../../replay-spec.ts'
 import { isBehavioralIdentityCookie } from '../identity/cookie-ablation.ts'
 import {
@@ -26,15 +27,7 @@ import {
 const maxMultipartBytes = 256 * 1024
 const maxMultipartParts = 16
 
-export const crossOriginSensitiveHeaders = new Set([
-  'authorization',
-  'proxy-authorization',
-  'cookie',
-  'x-api-key',
-  'x-auth-token',
-  'x-access-token',
-  'x-session-token',
-])
+export const crossOriginSensitiveHeaders: ReadonlySet<string> = CREDENTIAL_HEADERS
 const postToGetContentHeaders = new Set(['content-type', 'content-encoding', 'content-length'])
 
 export function encodeMultipartParts(parts: readonly BrokerMultipartPart[]): {

@@ -153,6 +153,64 @@ export async function executeRunSandboxScript(
   })
 }
 
+/** Host-confirmed terminal endpoint of a script-proof verdict (the `submit_verify_script` persisted finding). */
+export interface VerifyFindingConfirmedEndpoint {
+  readonly origin: string
+  readonly method: string
+  readonly path: string
+}
+/** Optional seam field the live adapter attaches to a confirmed script-proof `verify_finding` verdict. */
+export interface ConfirmedEndpointHint {
+  readonly confirmedEndpoint?: VerifyFindingConfirmedEndpoint
+}
+
+function confirmedEndpointOf(verdict: object): VerifyFindingConfirmedEndpoint | null {
+  const ep = (verdict as ConfirmedEndpointHint).confirmedEndpoint
+  return ep &&
+    typeof ep === 'object' &&
+    typeof ep.origin === 'string' &&
+    ep.origin.trim() &&
+    typeof ep.method === 'string' &&
+    ep.method.trim() &&
+    typeof ep.path === 'string' &&
+    ep.path.startsWith('/')
+    ? { origin: ep.origin, method: ep.method, path: ep.path }
+    : null
+}
+
+/**
+ * P0 #3: remembers each confirmed script proof's persisted endpoint by `findingId` (`note`, on the `runScriptProof`
+ * result) and re-attaches it to the matching `verify_finding` verdict (`attach`), which otherwise drops it.
+ */
+export function createScriptProofEndpointTracker(): {
+  readonly note: (res: {
+    readonly confirmed: boolean
+    readonly findingId?: string
+    readonly origin?: string
+    readonly method?: string
+    readonly path?: string
+  }) => VerifyFindingConfirmedEndpoint | null
+  readonly attach: <T extends VerifyFindingOutcome>(out: T) => T & ConfirmedEndpointHint
+} {
+  const byFindingId = new Map<string, VerifyFindingConfirmedEndpoint>()
+  return {
+    note: res => {
+      const endpoint = confirmedEndpointOf({
+        confirmedEndpoint: res.confirmed
+          ? { origin: res.origin, method: res.method, path: res.path }
+          : undefined,
+      })
+      if (endpoint && res.findingId) byFindingId.set(res.findingId, endpoint)
+      return endpoint
+    },
+    attach: out => {
+      const confirmedEndpoint =
+        out.verified && out.findingId ? byFindingId.get(out.findingId) : undefined
+      return confirmedEndpoint ? { ...out, confirmedEndpoint } : out
+    },
+  }
+}
+
 function recordConfirmedVerifyFinding(
   ctx: Option7ToolContext,
   asset: CrownJewelAsset,
@@ -164,22 +222,28 @@ function recordConfirmedVerifyFinding(
   readonly method: string
   readonly path: string
 } {
+  // A script proof carries its own confirmed endpoint: never attribute it to an unrelated last-recorded exchange.
+  const confirmedEndpoint = confirmedEndpointOf(verdict)
   const lastFact =
     verdict.exchangeIds.length > 0
       ? ctx.factLog.orderedExchanges(verdict.exchangeIds).at(-1)
-      : ctx.exchanges.at(-1)
+      : confirmedEndpoint
+        ? undefined
+        : ctx.exchanges.at(-1)
   const origin =
+    confirmedEndpoint?.origin ??
     (lastFact && 'origin' in lastFact ? lastFact.origin : undefined) ??
     asset.origins[0] ??
     ctx.allowedOrigins[0] ??
     ''
-  const method = (lastFact?.method ?? 'GET').toUpperCase()
+  const method = (confirmedEndpoint?.method ?? lastFact?.method ?? 'GET').toUpperCase()
   const path =
-    lastFact && 'pathAndQuery' in lastFact
+    confirmedEndpoint?.path ??
+    (lastFact && 'pathAndQuery' in lastFact
       ? lastFact.pathAndQuery
       : lastFact && 'path' in lastFact
         ? lastFact.path
-        : '/'
+        : '/')
   const findingId = verdict.findingId ?? `vf_${ctx.confirmed.length + 1}`
   const invariantKind: SecurityInvariantKind =
     verdict.oracleId === 'tenancy_canary'

@@ -5,6 +5,7 @@
  * bounded by `VERIFY_PAYLOAD_MAX_LEAF_DEPTH`.
  */
 import { createHash } from 'node:crypto'
+import { BROKER_OWNED_HEADERS, CREDENTIAL_HEADERS } from '../../core/http/credential-headers.ts'
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
 import { VERIFY_PAYLOAD_MAX_LEAF_DEPTH } from '../../run-safety-budgets.ts'
 import { ANTI_FORGERY_BODY_KEYS } from '../inline/choreograph-primitives.ts'
@@ -14,15 +15,12 @@ import { parseJsonSafe } from '../inline/verify-prove-handlers-shared.ts'
 export type JsonScalar = string | number | boolean
 export type ScalarLeaf = readonly [readonly string[], JsonScalar]
 
-export const CREDENTIAL_HEADERS: ReadonlySet<string> = new Set(
-  'authorization proxy-authorization cookie x-api-key x-auth-token'.split(' '),
-)
+export { CREDENTIAL_HEADERS }
 
 const ANON_PRINCIPAL = 'anon'
 export const MUTATING_METHODS: ReadonlySet<string> = new Set('POST PUT PATCH DELETE'.split(' '))
-const HOP_HEADERS: ReadonlySet<string> = new Set(
-  'host content-length connection transfer-encoding'.split(' '),
-)
+/** Hop-by-hop framing headers; `host` / `content-length` ride `BROKER_OWNED_HEADERS`. */
+const HOP_HEADERS: ReadonlySet<string> = new Set(['connection', 'transfer-encoding'])
 export const ANTI_FORGERY_HEADERS: ReadonlySet<string> = new Set(
   'x-csrf-token x-xsrf-token csrf-token xsrf-token x-csrftoken x-antiforgery-token'.split(' '),
 )
@@ -264,7 +262,7 @@ export function buildReplayHeaders(
   let hasContentType = false
   for (const [k, v] of Object.entries(raw)) {
     const lc = k.toLowerCase()
-    if (HOP_HEADERS.has(lc) || CREDENTIAL_HEADERS.has(lc)) continue
+    if (BROKER_OWNED_HEADERS.has(lc) || HOP_HEADERS.has(lc)) continue
     if (opts.stripAntiForgery && ANTI_FORGERY_HEADERS.has(lc)) continue
     if (opts.overrideOrigin && lc === 'origin') continue
     if (opts.overrideOrigin && lc === 'referer') {

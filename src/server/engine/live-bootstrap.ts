@@ -14,6 +14,7 @@ import type {
   GraphqlSdlOperation,
 } from '../discovery/audit/data-access-obligations.ts'
 import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
+import { normalizeAuthScheme } from '../boundary/transport/route-binding.ts'
 import { classifyPersonaMetadata } from '../persona-privilege.ts'
 import type { NamedSecret } from '../redact.ts'
 import type { ResolvedModelProfile } from '../runtime/llm/model-settings.ts'
@@ -152,6 +153,19 @@ export interface Phase0RuntimeCatalogs {
   readonly openApiOperations: readonly Phase0RuntimeOpenApiOp[]
   readonly apiDependencies: readonly Phase0RuntimeApiDep[]
   readonly graphqlEndpoints: ReadonlyArray<{ readonly origin: string; readonly endpoint: string }>
+  /** API calls the Phase-0 SPA crawl observed per page (`runtime_spa_routes` facts), as live route candidates. */
+  readonly spaApiCalls?: ReadonlyArray<{
+    readonly origin: string
+    readonly method: string
+    readonly path: string
+  }>
+}
+
+/** Bootstrap route carrying the persisted Phase-0 static metadata (a structural `GridRoute` superset). */
+export type V9BootstrapRoute = GridRoute & {
+  readonly ownershipGuard?: string
+  readonly sinkKinds?: readonly string[]
+  readonly codeLocation?: { readonly file: string; readonly line: number }
 }
 
 const VALID_METHODS: ReadonlySet<string> = new Set([
@@ -285,10 +299,16 @@ export function loadPhase0RuntimeCatalogsFromStorage(
     openApiOperations: Phase0RuntimeOpenApiOp[] = []
   const apiDependencies: Phase0RuntimeApiDep[] = [],
     graphqlEndpoints: Array<{ readonly origin: string; readonly endpoint: string }> = []
+  const spaApiCalls: Array<{
+    readonly origin: string
+    readonly method: string
+    readonly path: string
+  }> = []
   const seenSdl = new Set<string>(),
     seenEp = new Set<string>(),
     seenOa = new Set<string>(),
-    seenDep = new Set<string>()
+    seenDep = new Set<string>(),
+    seenSpa = new Set<string>()
   try {
     for (const fact of storage.listFacts?.(runId, {
       includeTainted: false,
@@ -345,6 +365,24 @@ export function loadPhase0RuntimeCatalogsFromStorage(
             })
           }
         }
+      } else if (data.subkind === 'runtime_spa_routes' && Array.isArray(data.spaRoutes)) {
+        for (const rawRoute of data.spaRoutes) {
+          if (!rawRoute || typeof rawRoute !== 'object') continue
+          const route = rawRoute as Record<string, unknown>
+          const routeOrigin = strTrim(route.serviceOrigin).toLowerCase() || fbOrigin
+          for (const rawCall of Array.isArray(route.apiCalls) ? route.apiCalls : []) {
+            if (!rawCall || typeof rawCall !== 'object') continue
+            const call = rawCall as Record<string, unknown>,
+              method = strTrim(call.method).toUpperCase(),
+              path = strTrim(call.path)
+            const origin = strTrim(call.serviceOrigin).toLowerCase() || routeOrigin
+            const k = `${origin}|${method}|${path}`
+            if (origin && VALID_METHODS.has(method) && path.startsWith('/') && !seenSpa.has(k)) {
+              seenSpa.add(k)
+              spaApiCalls.push({ origin, method, path })
+            }
+          }
+        }
       } else if (
         data.subkind === 'runtime_api_dependencies' &&
         Array.isArray(data.apiDependencies)
@@ -374,7 +412,7 @@ export function loadPhase0RuntimeCatalogsFromStorage(
   } catch {
     /* additive */
   }
-  return { sdlOperations, openApiOperations, apiDependencies, graphqlEndpoints }
+  return { sdlOperations, openApiOperations, apiDependencies, graphqlEndpoints, spaApiCalls }
 }
 
 export function mergePhase0CatalogRoutes(
@@ -412,6 +450,7 @@ export function mergePhase0CatalogRoutes(
   }
   for (const ep of catalogs.graphqlEndpoints) addOp(ep.origin, 'POST', ep.endpoint)
   for (const op of catalogs.openApiOperations) addOp(op.serviceOrigin, op.method, op.path)
+  for (const call of catalogs.spaApiCalls ?? []) addOp(call.origin, call.method, call.path)
   for (const dep of catalogs.apiDependencies) {
     for (const [spec, origin] of [
       [dep.producer, dep.producerOrigin],
@@ -424,11 +463,36 @@ export function mergePhase0CatalogRoutes(
   return out
 }
 
-export function bootstrapV9Routes(storage: Store, run: Run): GridRoute[] {
+/** Persisted endpoint row -> bootstrap route: Phase-0 auth requirement, ownership guard, sinks, and code location. */
+function endpointRouteMetadata(ep: {
+  readonly authRequirement: string | null
+  readonly ownershipGuard: string | null
+  readonly sinkKinds: readonly string[] | null
+  readonly codeLocation: { readonly file: string; readonly startLine: number } | null
+}): Pick<V9BootstrapRoute, 'authSchemes' | 'ownershipGuard' | 'sinkKinds' | 'codeLocation'> {
+  const authSchemes = normalizeAuthScheme(ep.authRequirement)?.split('|') ?? []
+  const ownershipGuard = ep.ownershipGuard?.trim()
+  const sinkKinds = (Array.isArray(ep.sinkKinds) ? ep.sinkKinds : []).filter(
+    (k): k is string => typeof k === 'string' && k.trim().length > 0,
+  )
+  const loc = ep.codeLocation
+  const codeLocation =
+    loc && typeof loc.file === 'string' && loc.file.trim() && Number.isFinite(loc.startLine)
+      ? { file: loc.file, line: loc.startLine }
+      : undefined
+  return {
+    authSchemes,
+    ...(ownershipGuard ? { ownershipGuard } : {}),
+    ...(sinkKinds.length > 0 ? { sinkKinds } : {}),
+    ...(codeLocation ? { codeLocation } : {}),
+  }
+}
+
+export function bootstrapV9Routes(storage: Store, run: Run): V9BootstrapRoute[] {
   const approvedOrigins = run.candidates.filter(c => run.approved.includes(c.id)).map(c => c.origin)
   const seen = new Set<string>(),
-    routes: GridRoute[] = []
-  const add = (r: GridRoute): void => {
+    routes: V9BootstrapRoute[] = []
+  const add = (r: V9BootstrapRoute): void => {
     if (!seen.has(r.routeKey)) {
       seen.add(r.routeKey)
       routes.push(r)
@@ -451,7 +515,7 @@ export function bootstrapV9Routes(storage: Store, run: Run): GridRoute[] {
         origin,
         method,
         pathTemplate: ep.pathTemplate,
-        authSchemes: [],
+        ...endpointRouteMetadata(ep),
         isMutation: MUTATION_METHODS.has(method),
         isAuthInfra: false,
         authoritative: true,

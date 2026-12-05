@@ -89,6 +89,7 @@ import type {
   Option7RunResult,
   Option7TurnDriver,
 } from './option7-coordinator.ts'
+import { createScriptProofEndpointTracker, type ConfirmedEndpointHint } from './option7-tool-executors.ts'
 import { createV9LiveOracleHandlers } from './oracle-tool-handlers.ts'
 import type { GridPrincipal } from './proxy-grid.ts'
 import { buildV9LiveRepoBashAndBrowserSeam, resolveV9RepoDir } from './repo-bash.ts'
@@ -306,6 +307,7 @@ export function buildV9LiveSeam(session: LiveRunSession): V9Option7ExecutionSeam
             broker: host.broker, grant, runId: run.id, assignmentId: `${assignment.id}-repl-${slot}`,
             targetOrigins: [...approvedOrigins], canary: host.canaryBroker, capabilityVault: custody.vault,
             factLog, homeTenant, ownerPersonas, ...(v9RepoDir ? { reposDir: v9RepoDir } : {}),
+            hostMintLedger, // exploration canary mints share the run's authoritative ledger (as `submit_verify_script` does)
             onSeamEvent: ev => onEvent(ev.name, `ExploreRpcServer recorded ${ev.count} exchange(s) via ${ev.op}`, { ...ev }),
           })
         },
@@ -326,8 +328,12 @@ export function buildV9LiveSeam(session: LiveRunSession): V9Option7ExecutionSeam
       ...factLog.orderedExchanges(cited).map(ex => ({ origin: ex.origin, principalId: ex.actor })),
     ], grant.personas ?? new Map())
   }
-  const verifyFinding = async (args: VerifyFindingArgs): Promise<VerifyFindingOutcome> => {
-    const out = await withTenantCustodyLease(host.tenantCustodyLease, verifyFindingCustodyKeys(args), () => executeVerifyFinding(args, {
+  // P0 #3: a script proof's persisted terminal endpoint (keyed by findingId) re-attached to the verify_finding verdict,
+  // so attribution never falls back to whichever exchange happened to be recorded last.
+  const scriptProofEndpoints = createScriptProofEndpointTracker()
+  const verifyFinding = async (args: VerifyFindingArgs): Promise<VerifyFindingOutcome & ConfirmedEndpointHint> => {
+    const out = scriptProofEndpoints.attach(await withTenantCustodyLease(
+      host.tenantCustodyLease, verifyFindingCustodyKeys(args), () => executeVerifyFinding(args, {
       factLog, personas: grant.personas ?? new Map(), runId: run.id, repoRoot: v9RepoDir,
       resolveScriptRun: id => scriptRunExchanges.get(id),
       ...(v9OracleHandlers.submitVerifyScript
@@ -339,6 +345,7 @@ export function buildV9LiveSeam(session: LiveRunSession): V9Option7ExecutionSeam
                 ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
               })
               return {
+                ...(scriptProofEndpoints.note(res) ?? {}),
                 confirmed: res.confirmed, reason: res.reason,
                 ...(res.vulnClass ? { vulnClass: res.vulnClass } : {}),
                 ...(res.findingId ? { findingId: res.findingId } : {}),
@@ -360,7 +367,7 @@ export function buildV9LiveSeam(session: LiveRunSession): V9Option7ExecutionSeam
       sink: findingSink, secrets, hostRolePremises: [...hostRolePremises],
       ...(victimOwner?.id ? { privilegedPersona: victimOwner.id } : {}),
       emit: ev => onEvent(ev.type, ev.type, { ...ev }), kisSink: () => liveKisSink(host.storage, run.id),
-    }), host.signal)
+    }), host.signal))
     const citedIds = args.exchangeIds ?? (args.scriptRunId ? scriptRunExchanges.get(args.scriptRunId.trim()) : undefined) ?? []
     const settled = settleVerifyFindingRejection(session.coverage, leadTap, args, out, citedIds, recordedExchanges) // C19 coverage + tap
     onEvent('v9.option7.verify_result', `verify_finding ${out.verified ? 'confirmed' : 'rejected'}`, {

@@ -209,12 +209,13 @@ export async function runCoordinatorMatrixSweep(
     ...(deps.onEvent ? { onEvent: deps.onEvent } : {}),
     onConfirmed: outcome => recordMatrixSweepConfirmed(host, outcome),
   })
-  const { result, confirm } = out
+  // Unconfirmed sweep leads ride the stage result (never dropped) so the coordinator can brief/route them.
+  const { result, confirm, remainingLeads = [] } = out
   const stopReason = result.stopReason ?? (result.aborted ? 'aborted' : 'completed')
   deps.onEvent?.(
     'v10.matrix_sweep.lane_summary',
     `Matrix sweep lane: ${result.anomaliesFound} anomaly(ies), ${confirm.attempted} kernel attempt(s), ` +
-      `${confirm.confirmed.length} confirmed (${stopReason})`,
+      `${confirm.confirmed.length} confirmed, ${remainingLeads.length} unconfirmed lead(s) (${stopReason})`,
     {
       slotsPlanned: result.slotsPlanned,
       slotsExecuted: result.slotsExecuted,
@@ -230,7 +231,8 @@ export async function runCoordinatorMatrixSweep(
       confirmed: confirm.confirmed.length,
       rejectedReasons: countReasons(confirm.rejectedReasons),
       helperFaults: confirm.helperFaults?.length ?? 0,
+      remainingLeads: remainingLeads.length,
     },
   )
-  return out
+  return { ...out, remainingLeads }
 }

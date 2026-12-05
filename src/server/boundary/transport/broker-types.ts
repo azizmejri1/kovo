@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto'
 import type { IncomingHttpHeaders } from 'node:http'
 import type { HttpMethod, PreparedObservation } from '../../../domain.ts'
 import type { CsrfBind } from '../../../replay-spec.ts'
+import { CREDENTIAL_HEADERS } from '../../core/http/credential-headers.ts'
 import {
   isSafeMetadataPath,
   type NamedSecret,
@@ -539,19 +540,13 @@ export function normalizeHeaders(
   return out
 }
 
-const WIRE_AUTH_HEADER_NAMES = new Set([
-  'authorization',
-  'proxy-authorization',
-  'cookie',
-  'x-api-key',
-  'x-auth-token',
-  'x-access-token',
-  'x-session-token',
+const WIRE_AUTH_HEADER_NAMES: ReadonlySet<string> = new Set([
+  ...CREDENTIAL_HEADERS,
   'x-csrf-token',
   'x-xsrf-token',
 ])
 
-const WIRE_CRED_FP_KEYS = [
+const WIRE_CRED_FP_KEYS: readonly string[] = [
   'authorization',
   'cookie',
   'proxy-authorization',
@@ -561,7 +556,8 @@ const WIRE_CRED_FP_KEYS = [
   'x-session-token',
   'x-csrf-token',
   'x-xsrf-token',
-]
+  ...CREDENTIAL_HEADERS, // fingerprint-stable order above; any credential header missing from it is appended
+].filter((k, i, all) => all.indexOf(k) === i)
 export const computeWireCredentialFingerprint = (
   headers: Record<string, string>,
   persona: string | null,
