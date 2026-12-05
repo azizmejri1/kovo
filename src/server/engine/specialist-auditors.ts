@@ -11,11 +11,12 @@ import type { DataAccessObligation, DataAccessObligationKind } from '../discover
 import { resolveProfilePoolForRole, type ResolvedModelProfile } from '../runtime/llm/model-settings.ts'
 import type { CodeAuditHypothesis, CrownJewelAsset } from './asset-triage.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
-import { HIGH_CONFIDENCE_LEAD_EVIDENCE, LeadMarket, leadEscalationRejectThreshold, obligationVulnClass, type CodeObservation, type ExecutableLead, type ExecutableLeadInput, type LeadMarketSnapshot, type LeadOracleKind } from './lead-market.ts'
+import { HIGH_CONFIDENCE_LEAD_EVIDENCE, LeadMarket, leadEscalationRejectThreshold, obligationVulnClass, type CodeObservation, type ExecutableLead, type ExecutableLeadInput, type LeadMarketOptions, type LeadMarketSnapshot, type LeadOracleKind } from './lead-market.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import { matchObligationRoute, renderWireDossier, routeLeadBinding } from './lead-operation-binding.ts'
 import { applyReachabilitySkeptic, reHuntSiblings, runMultiLensHunters, type DomainTopologyManifest, type HunterLiveExecutor, type HunterSessionSummary, type HunterSourceExecutor, type MultiLensHuntInput } from './multi-lens-hunters.ts'
 import type { Option7TurnDriver } from './option7-coordinator.ts'
+import { proveLeadHypothesis, type ProveHypothesisHost } from './option7-prove-hypothesis.ts'
 import { escalateStuckLead, isLeadEligibleForEscalation, type FailedTraceEntry, type ProofSynthesisSubmitVerdict } from './proof-synthesizer.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import { SpendController, type SpendControllerTelemetry, type SpendFrontierSnapshot } from './spend-controller.ts'
@@ -433,6 +434,10 @@ export interface LeadMarketSweepInput {
     readonly getScriptBudget?: () => { readonly cap: number; readonly used: number; readonly remaining: number; readonly source?: string }
   }
   readonly getRemainingVerifyScriptBudget?: () => number
+  /** C11 Proof Compiler host: Tier-2 `use_prove_hypothesis` redirects run here (absent => the lead stays inconclusive, never refuted). */
+  readonly proveHypothesis?: ProveHypothesisHost | null
+  /** C7 durable SQLite `FrontierStore` backing (`{ db, runId }`); absent => the in-memory frontier twin. */
+  readonly frontierStore?: LeadMarketOptions['store']
   readonly onNote?: (note: string) => void
   /** Host-side repo-jailed source executor + offered source tools for hunters and the sibling re-hunter. */
   readonly executeSourceTool?: HunterSourceExecutor | null
@@ -550,7 +555,7 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
     ...(input.requestBudget !== undefined ? { requestBudget: input.requestBudget } : {}),
     ...(input.hasReasoningPool !== undefined ? { hasReasoningPool: input.hasReasoningPool } : {}),
   })
-  const market = new LeadMarket()
+  const market = new LeadMarket(input.frontierStore ? { store: input.frontierStore } : {})
   const specInput: SpecialistAuditorRunInput = {
     routes: input.routes,
     principals: input.principals,
@@ -700,8 +705,11 @@ export async function executeLeadMarketSweep(input: LeadMarketSweepInput): Promi
                   lead, asset, failedTrace: outcome.failedTrace, ...(targetOrigin ? { targetOrigin } : {}), availablePersonas: input.principals, ...(handlerSlice ? { handlerSlice } : {}),
                   turnDriver: input.turnDriver, submitVerifyScript: wrappedSubmitVerifyScript, spendController: spend, shouldStop: activeStopReason, ...(input.signal ? { signal: input.signal } : {}),
                 })
-                market.resolveEscalation(lead.id, synth.confirmed)
-                input.onNote?.(`tier-2 proof-synthesizer on ${lead.id}: confirmed=${synth.confirmed} (${synth.reason})`)
+                if (synth.redirect === 'use_prove_hypothesis') { // typed hand-off: only a kernel confirm / refute from the declarative compiler settles the lead
+                  const proof = await proveLeadHypothesis({ host: input.proveHypothesis, lead, asset, allowedOrigins: input.allowedOrigins, personaIds: input.principals.map(p => p.id), ...(targetOrigin ? { fallbackOrigin: targetOrigin } : {}) })
+                  if (proof.verdict === 'inconclusive') market.recordInconclusive(lead.id); else market.resolveEscalation(lead.id, proof.verdict === 'confirmed')
+                  input.onNote?.(`tier-2 prove_hypothesis on ${lead.id}: ${proof.verdict} (${proof.reasonCode})`)
+                } else { market.resolveEscalation(lead.id, synth.confirmed); input.onNote?.(`tier-2 proof-synthesizer on ${lead.id}: confirmed=${synth.confirmed} (${synth.reason})`) }
               } finally { inFlightEscalations -= 1 }
             }
           } else if (!escalateNow && requeuedAfterReject) {

@@ -11,11 +11,14 @@ import type { CrownJewelAsset } from './asset-triage.ts'
 import type { ContextMessage } from './context-fork.ts'
 import { LEAD_ESCALATION_REJECT_THRESHOLD, type ExecutableLead } from './lead-market.ts'
 import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinator.ts'
+import type { Option7SurfaceTurnRequest } from './live-turn-driver.ts'
 import { isProveHypothesisOffered } from './option7-prove-hypothesis.ts'
 import type { SpendController } from './spend-controller.ts'
 
 export const MAX_SYNTHESIZED_SCRIPT_BYTES = 32_768
 export const MAX_PROOF_SYNTHESIS_TURNS = 2
+/** The closed Tier-2 tool set: offered verbatim (`expand: false`), never widened by the proof-host companion expansion. */
+export const TIER2_SYNTHESIS_TOOL_NAMES: readonly string[] = ['submit_verify_script', 'complete']
 
 export interface FailedTraceEntry {
   readonly exchangeId: string
@@ -455,14 +458,18 @@ export async function escalateStuckLead(input: ProofSynthesisInput): Promise<Pro
       if (input.spendController && !input.spendController.canSpendFromPool('reasoning', 0.02)) break
     }
 
-    const actions = await input.turnDriver({
+    // expand: false => the reasoning model sees EXACTLY the two tools this loop executes (never the proof-host companions
+    // `prove_boundary` / `run_experiment` / `prove_hypothesis`, whose calls this synthesizer would silently drop).
+    const turnRequest: Option7SurfaceTurnRequest = {
       asset: input.asset,
       branchId: `tier2_synth_${input.lead.id}`,
       turn,
       messages,
-      toolNames: ['submit_verify_script', 'complete'],
+      toolNames: TIER2_SYNTHESIS_TOOL_NAMES,
       role: 'reasoning',
-    })
+      expand: false,
+    }
+    const actions = await input.turnDriver(turnRequest)
     turnsUsed = turn
 
     const submitAction = findSubmittedScriptAction(actions)
