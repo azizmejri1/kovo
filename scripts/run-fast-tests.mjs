@@ -22,7 +22,7 @@
 
 import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-import { availableParallelism, cpus, loadavg } from 'node:os'
+import { availableParallelism, cpus, loadavg, totalmem } from 'node:os'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -206,13 +206,17 @@ export function evaluateSlowTestBudget({
  * unchanged. Otherwise the base is 55% of cores clamped to [4, 16] (never 24/32 jobs on a shared box),
  * and when load1 already exceeds half the cores the default shrinks to 60% of the cores still free
  * (min 4), so two concurrent gates on a 32-core host cannot spike load1 into timing flakes. CI runners
- * are dedicated (their own load is the suite), so `isCi` keeps the base default.
+ * are dedicated (their own load is the suite), so `isCi` keeps the base default. `totalMemBytes`
+ * bounds the result at ~1.5 GiB RAM per job (floor 4), so small-RAM hosts never OOM.
  */
+export const MEM_BYTES_PER_JOB = 1.5 * 1024 ** 3
+
 export function computeAdaptiveConcurrency({
   nproc,
   load1 = 0,
   envConcurrency,
   isCi = false,
+  totalMemBytes,
 } = {}) {
   const explicit = typeof envConcurrency === 'string' ? envConcurrency.trim() : envConcurrency
   if (explicit !== undefined && explicit !== null && explicit !== '') {
@@ -222,8 +226,12 @@ export function computeAdaptiveConcurrency({
   const cores = Number.isFinite(nproc) && nproc > 0 ? Math.floor(nproc) : 4
   const base = Math.min(16, Math.max(4, Math.floor(cores * 0.55)))
   const load = Number.isFinite(load1) && load1 > 0 ? load1 : 0
-  if (isCi || load <= cores * 0.5) return base
-  return Math.min(base, Math.max(4, Math.floor(Math.max(4, cores - load) * 0.6)))
+  const cpuJobs =
+    isCi || load <= cores * 0.5
+      ? base
+      : Math.min(base, Math.max(4, Math.floor(Math.max(4, cores - load) * 0.6)))
+  if (!Number.isFinite(totalMemBytes) || totalMemBytes <= 0) return cpuJobs
+  return Math.max(4, Math.min(cpuJobs, Math.floor(totalMemBytes / MEM_BYTES_PER_JOB)))
 }
 
 /** computeAdaptiveConcurrency for this host and environment. */
@@ -233,6 +241,7 @@ export function hostAdaptiveConcurrency(env = process.env) {
     load1: loadavg()[0],
     envConcurrency: env.KOVO_TEST_CONCURRENCY,
     isCi: /^(1|true)$/i.test(String(env.CI ?? '')),
+    totalMemBytes: totalmem(),
   })
 }
 

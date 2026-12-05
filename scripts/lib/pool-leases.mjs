@@ -91,8 +91,13 @@ function parseLedger(text) {
         : [],
       lastPlacedAt: parseLastPlacedAt(raw.lastPlacedAt),
     }
-  } catch {
-    // Corrupt / partial legacy file: start a fresh ledger (leases are advisory, TTL-bounded).
+  } catch (err) {
+    // Corrupt / partial legacy file: start a fresh ledger (leases are advisory, TTL-bounded), but
+    // never silently: surface the reset so a recurring writer bug stays visible.
+    const reason = err instanceof Error ? err.name : 'Error'
+    process.stderr.write(
+      `[pool-leases] corrupt ledger (${reason}, ${String(text ?? '').length} bytes); resetting to an empty ledger\n`,
+    )
     return emptyLedger()
   }
 }

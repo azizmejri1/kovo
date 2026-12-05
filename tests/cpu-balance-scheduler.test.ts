@@ -132,7 +132,21 @@ describe('pool-leases: cross-process ledger', () => {
   it('a corrupt ledger resets, KOVO_POOL_LEASES_OFF disables, and a stale lock is broken', () => {
     const path = ledgerPath()
     writeFileSync(path, '{not json')
-    assert.deepEqual(leases.readLeaseSnapshot({ path }), { leases: [], lastPlacedAt: {} })
+    const origWrite = process.stderr.write
+    const warned: string[] = []
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      warned.push(String(chunk))
+      return true
+    }) as typeof process.stderr.write
+    try {
+      assert.deepEqual(leases.readLeaseSnapshot({ path }), { leases: [], lastPlacedAt: {} })
+    } finally {
+      process.stderr.write = origWrite
+    }
+    // The reset is never silent: a structured, content-free warning names the corrupt ledger.
+    assert.equal(warned.length, 1)
+    assert.match(warned[0], /^\[pool-leases\] corrupt ledger \(SyntaxError, 9 bytes\)/)
+    assert.doesNotMatch(warned[0], /not json/)
     // Non-numeric lastPlacedAt entries are dropped (they would poison least-recently-placed ordering).
     writeFileSync(path, JSON.stringify({ leases: [], lastPlacedAt: { a: 5, b: 'x', c: null } }))
     assert.deepEqual(leases.readLeaseSnapshot({ path }).lastPlacedAt, { a: 5 })
@@ -342,6 +356,29 @@ describe('run-fast-tests: load-aware default concurrency', () => {
     assert.equal(f({ nproc: 32, load1: 20 }), 7)
     assert.equal(f({ nproc: 32, load1: 55 }), 4)
     assert.equal(f({ nproc: 32, load1: 55, isCi: true }), 16)
+  })
+
+  it('caps jobs at ~1.5 GiB RAM each (floor 4)', () => {
+    const GiB = 1024 ** 3
+    assert.equal(f({ nproc: 32, load1: 0, totalMemBytes: 64 * GiB }), 16)
+    assert.equal(f({ nproc: 32, load1: 0, totalMemBytes: 12 * GiB }), 8)
+    assert.equal(f({ nproc: 32, load1: 0, totalMemBytes: 2 * GiB }), 4)
+    assert.equal(f({ nproc: 32, load1: 0, totalMemBytes: 12 * GiB, envConcurrency: '24' }), 24)
+  })
+
+  it('run-fast-tests.sh takes its default jobs from --print-adaptive-concurrency', () => {
+    const sh = readFileSync(join(REPO_ROOT, 'scripts', 'run-fast-tests.sh'), 'utf8')
+    assert.match(
+      sh,
+      /DEFAULT_JOBS="\$\(node "\$\{ROOT\}\/scripts\/run-fast-tests\.mjs" --print-adaptive-concurrency/,
+    )
+    const r = spawnSync(
+      process.execPath,
+      [join(REPO_ROOT, 'scripts', 'run-fast-tests.mjs'), '--print-adaptive-concurrency'],
+      { encoding: 'utf8', env: { ...process.env, KOVO_TEST_CONCURRENCY: '7' } },
+    )
+    assert.equal(r.status, 0)
+    assert.equal(r.stdout.trim(), '7')
   })
 
   it('honors an explicit KOVO_TEST_CONCURRENCY unchanged', () => {
