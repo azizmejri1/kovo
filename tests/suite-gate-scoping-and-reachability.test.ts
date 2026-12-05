@@ -295,6 +295,8 @@ describe('R3 gate speedups (narrow-diff scoping, seeded incremental tsc)', () =>
     git('add', '.')
     git('commit', '-m', 'initial mini repo')
     const baseSha = git('rev-parse', 'HEAD')
+    // BH7: merge-stream reuses the root build/ only when its stamp proves which commit built it.
+    writeFileSync(join(repo, 'build/.kovo-build-sha'), `${baseSha}\n`)
     return { repo, baseSha }
   }
 
