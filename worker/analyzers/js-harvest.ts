@@ -12,6 +12,7 @@ import {
   buildLineOffsets,
   extractBodyKeysFromExpr,
   extractJsxStringAttr,
+  extractNextDataScriptBody,
   getCallArgs,
   getCalleeParts,
   getObjectProps,
@@ -120,35 +121,6 @@ function mergeJsAstApiSurface(
         ...binding,
       })
   }
-}
-
-/** Linear-time `<script id="__NEXT_DATA__">...</script>` body extraction (zero regex backtracking). */
-function extractNextDataScriptBody(content: string): string | null {
-  let searchFrom = 0
-  while (searchFrom < content.length) {
-    const markerIdx = content.indexOf('__NEXT_DATA__', searchFrom)
-    if (markerIdx < 0) return null
-    searchFrom = markerIdx + 13
-    const lookbackStart = Math.max(0, markerIdx - 256)
-    const before = content.slice(lookbackStart, markerIdx)
-    const lowerBefore = before.toLowerCase()
-    const scriptRel = lowerBefore.lastIndexOf('<script')
-    if (scriptRel < 0) continue
-    // Ensure there is no closing '>' between '<script' and '__NEXT_DATA__'.
-    if (before.indexOf('>', scriptRel) >= 0) continue
-    const attrStart = lookbackStart + scriptRel
-    const openEnd = content.indexOf('>', markerIdx)
-    if (openEnd < 0 || openEnd - attrStart > 512) continue
-    const openTag = content.slice(attrStart, openEnd + 1)
-    if (!/\bid[ \t]{0,8}=[ \t]{0,8}["']__NEXT_DATA__["']/i.test(openTag)) continue
-    const bodyStart = openEnd + 1
-    const bodyLimit = Math.min(content.length, bodyStart + MAX_JS_HARVEST_REGEX_BYTES)
-    const bodyWindow = content.slice(bodyStart, bodyLimit)
-    const closeRel = bodyWindow.toLowerCase().indexOf('</script>')
-    if (closeRel < 0) return null
-    return bodyWindow.slice(0, closeRel)
-  }
-  return null
 }
 
 export function jsHarvest(
