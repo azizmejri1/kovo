@@ -250,8 +250,9 @@ async function inspect() {
       coverage: { exchangeOrigins: exOrigins.map(r => ({ origin: r.origin, n: Number(r.n) })), endpointOrigins: epOrigins, quarantined },
       wbPlan: { present: Boolean(wb), auditMode: wb?.detail?.auditMode ?? null, packedFiles: packed.length, packedRepos: packedRepos.length, parseSources: (wb?.detail?.chunkResults ?? []).map(c => c.source ?? c.parseSource ?? null) },
       staticSurface: staticSurface ? {
-        reposDetected: staticSurface.reposDetected ?? null, reposIndexed: staticSurface.reposIndexed ?? null, routeIrRecords: staticSurface.routeIrRecords ?? null,
-        staticRoutes: staticSurface.staticRoutes ?? null, sinkHypotheses: staticSurface.sinkHypotheses ?? null, policyLeads: staticSurface.policyLeads ?? null,
+        reposDetected: staticSurface.reposDetected ?? null, reposIndexed: staticSurface.reposIndexed ?? null,
+        routeIrRecords: staticSurface.routeIrRecords ?? null, staticRoutes: staticSurface.staticRoutes ?? null,
+        sinkHypotheses: staticSurface.sinkHypotheses ?? null, policyLeads: staticSurface.policyLeads ?? null,
         deployedApps: workspaceScope?.deployedApps ?? null, quarantinedApps: workspaceScope?.quarantinedApps ?? null,
       } : null,
       v9: v9Done ? {

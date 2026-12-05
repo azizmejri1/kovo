@@ -187,7 +187,10 @@ test('white-box grader fails closed on missing index, planner packing, or < 3 di
     ['no static index', { wbPlan: { packedFiles: 0 } }, FULL_LLM],
     [
       'index < 3 repos',
-      { ...FULL_INSPECT, staticSurface: { reposIndexed: 2, reposDetected: 16, routeIrRecords: 40 } },
+      {
+        ...FULL_INSPECT,
+        staticSurface: { reposIndexed: 2, reposDetected: 16, routeIrRecords: 40 },
+      },
       FULL_LLM,
     ],
     ['retired planner packing', { ...FULL_INSPECT, wbPlan: { packedFiles: 4 } }, FULL_LLM],
