@@ -41,12 +41,12 @@ import {
   VERIFY_RPC_TOKEN_NAME,
 } from '../src/server/verify/rpc/verify-rpc.ts'
 import {
-  UNIVERSAL_PROVE_RPC_OPS,
   UNIVERSAL_PROVE_SDK_METHODS,
   VERIFY_FINDING_MODE_D_PROVE_GUIDE,
 } from '../src/server/verify/script/plain-reproducer-shim.ts'
 import { prepareVerifyScript } from '../src/server/verify/script/verify-runner.ts'
 import { runVerifyScript } from '../worker/bridge.ts'
+import { UNIVERSAL_PROVE_OPS } from '../worker/kovo_verify/kovo_verify.ts'
 import { createReproducerContext, REPRODUCER_PROVE_OPS } from '../worker/kovo_verify/reproducer.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 
@@ -447,13 +447,13 @@ test(
 )
 
 test('SDK surface parity: the staged-SDK bridge, the plain reproducer runtime and the Mode D prompt teach the same ctx.prove.* methods', async () => {
+  assert.equal(
+    REPRODUCER_PROVE_OPS,
+    UNIVERSAL_PROVE_OPS,
+    'the reproducer reuses the staged SDK op table',
+  )
   for (const m of UNIVERSAL_PROVE_SDK_METHODS) {
-    assert.equal(
-      UNIVERSAL_PROVE_RPC_OPS[m][0],
-      `prove.${m}`,
-      `bridged ctx.prove.${m} forwards to prove.${m}`,
-    )
-    assert.equal(REPRODUCER_PROVE_OPS[m], `prove.${m}`)
+    assert.equal(UNIVERSAL_PROVE_OPS[m], `prove.${m}`, `ctx.prove.${m} forwards to prove.${m}`)
     assert.ok(
       VERIFY_FINDING_MODE_D_PROVE_GUIDE.includes(`ctx.prove.${m}(`),
       `Mode D guide teaches ctx.prove.${m}`,
@@ -482,4 +482,62 @@ test('SDK surface parity: the staged-SDK bridge, the plain reproducer runtime an
   )
   assert.equal(calls.at(-1)!.args.exchangeId, 'ex-1')
   assert.equal('exchange' in calls.at(-1)!.args, false)
+})
+
+test('reproducer ctx.prove.isolation / mutation share the staged SDK claim-recording contract (normalize, hydrate, keep-on-ok)', async () => {
+  const claim = (id: string) => ({ kind: 'status', exchangeId: id, expected: [200] }) as never
+  let verdict = true
+  const calls: Array<{ op: string; args: Record<string, unknown> }> = []
+  const { ctx, collectOutput } = createReproducerContext({
+    context: { runId: 'run-claims', targetOrigins: ['http://127.0.0.1:9'] },
+    rpc: async (op, args) => {
+      calls.push({ op, args })
+      const n = calls.length
+      return op === 'prove.mutation'
+        ? {
+            ok: verdict,
+            claim: claim(`ex-m${n}`),
+            delta: { before: 1, after: 2 },
+            missingEvidence: [],
+          }
+        : {
+            ok: verdict,
+            control: { exchangeId: `ex-c${n}`, body: '{"a":1}' },
+            claims: [claim(`ex-i${n}`)],
+          }
+    },
+  })
+  verdict = false
+  await ctx.prove.isolation({ route: '/a', probePersona: 'bob' })
+  assert.deepEqual(
+    collectOutput().proofClaims?.map(c => (c as { exchangeId?: string }).exchangeId),
+    ['ex-i1'],
+    'a rejected proof only explains itself',
+  )
+  verdict = true
+  const iso = await ctx.prove.isolation({
+    route: '/a',
+    probePersona: 'bob',
+    probe: { capability: { handle: ' cap:h1 ' } },
+  })
+  assert.equal(
+    (iso.control as { json?: unknown }).json !== undefined,
+    true,
+    'control/probe arms are hydrated',
+  )
+  assert.equal(
+    (calls[1]!.args.probe as { capability: unknown }).capability,
+    'cap:h1',
+    'capabilities are normalized',
+  )
+  await ctx.prove.mutation({ read: '/r', mutate: { method: 'POST', path: '/w' }, fieldPath: 'x' })
+  assert.equal(calls[2]!.op, 'prove.mutation')
+  assert.equal(calls[2]!.args.readRoute, '/r', 'persisted-mutation route aliases apply')
+  assert.deepEqual(calls[2]!.args.mutation, { method: 'POST', path: '/w' })
+  assert.deepEqual(
+    collectOutput().proofClaims?.map(c => (c as { exchangeId?: string }).exchangeId),
+    ['ex-i2', 'ex-m3'],
+    'accepted proofs record their claims',
+  )
+  await assert.rejects(() => ctx.prove.isolation([] as never), /requires an argument object/)
 })

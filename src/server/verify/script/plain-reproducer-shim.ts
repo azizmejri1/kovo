@@ -13,9 +13,9 @@
  * records claims, so every exchange stays host-recorded and host-adjudicated.
  *
  * Universal host-settled proofs: `ctx.prove.{isolation,mutation,headerContract,revocation,conservation}` and
- * `ctx.promoteCapability` forward to the matching `VerifyRpcServer` ops (`UNIVERSAL_PROVE_RPC_OPS`). The host runs every
- * arm, the kernel settles twice, and confirmations persist through the run `FindingSink` (see `oracle-tool-handlers.ts`);
- * `isolation` / `mutation` reuse the SDK's claim-recording `prove.accessBoundary` / `prove.persistedMutation` paths.
+ * `ctx.promoteCapability` are native `VerifyContext` members of the staged SDK (`createUniversalProveApi` in
+ * `kovo_verify.ts`, shared verbatim with the plain reproducer runtime), so this bridge never re-implements them. The host
+ * runs every arm, the kernel settles twice, and confirmations persist through the run `FindingSink`.
  *
  * `ctx.canary.mint({ purpose: 'victim_seed' | 'attacker_mutation', principalId })` mints a REAL `kovo_tc_` tenancy
  * canary into the host mint ledger via the `mint_tenancy_canary` host RPC op (the tenancy oracle's provenance source).
@@ -52,21 +52,17 @@ export function defaultCanaryMintPurpose(vulnClass: string | null | undefined): 
   if (!authz) return null
   return SECONDARY_FK_HINT_RE.test(hint) || bug === 'authz_rbac' || WRITE_HINT_RE.test(hint) ? 'attacker_mutation' : 'victim_seed'
 }
-/** Universal `ctx.prove.<method>` -> `[VerifyRpcServer op, client timeout ms]` (single source for shim + prompt). */
-export const UNIVERSAL_PROVE_RPC_OPS = Object.freeze({
-  isolation: ['prove.isolation', 70_000],
-  mutation: ['prove.mutation', 70_000],
-  headerContract: ['prove.headerContract', 90_000],
-  revocation: ['prove.revocation', 90_000],
-  conservation: ['prove.conservation', 120_000],
-} as const)
-export type UniversalProveMethod = keyof typeof UNIVERSAL_PROVE_RPC_OPS
-/** Host RPC op behind `ctx.promoteCapability` (served by `verify-rpc.ts`; raw caller strings fail closed). */
-export const PROMOTE_CAPABILITY_RPC_OP = 'promoteCapability'
-/** Universal `ctx.prove.*` SDK methods taught in Mode D (each maps 1:1 to a `prove.<method>` host RPC op). */
-export const UNIVERSAL_PROVE_SDK_METHODS: readonly UniversalProveMethod[] = Object.freeze(
-  Object.keys(UNIVERSAL_PROVE_RPC_OPS) as UniversalProveMethod[],
-)
+/**
+ * Universal `ctx.prove.*` SDK methods taught in Mode D (each maps 1:1 to a `prove.<method>` host RPC op). Mirrors the
+ * staged SDK's `UNIVERSAL_PROVE_OPS` keys (src/** may not import worker/** at runtime); sys-contract-canary pins parity.
+ */
+export const UNIVERSAL_PROVE_SDK_METHODS = Object.freeze([
+  'isolation',
+  'mutation',
+  'headerContract',
+  'revocation',
+  'conservation',
+] as const)
 /** Concise 6-line Mode D guide (rendered inside `VERIFY_FINDING_PROMPT_RULE`): when to hand choreography to the host. */
 export const VERIFY_FINDING_MODE_D_PROVE_GUIDE =
   '- Mode D universal proofs: verify_finding({"script":"export default async function (ctx) { await ctx.prove.<method>({...}) }"}) (oracle optional); the host runs every arm, the kernel settles 2x and persists the finding, so never self-report a verdict.\n' +
@@ -81,7 +77,7 @@ export const TENANCY_CANARY_RPC_OP = 'mint_tenancy_canary'
 function reproducerVerifyContextShim(defaultPurpose: TenancyCanaryMintPurpose | null): string {
   return [
     ';',
-    "import { VerifyContext as __KovoReproducerCtx, normalizeProofCapabilities as __kovoNormCaps } from './kovo_verify.ts'",
+    "import { VerifyContext as __KovoReproducerCtx } from './kovo_verify.ts'",
     ';(() => {',
     '  const P = __KovoReproducerCtx.prototype',
     `  if (P.${REPRODUCER_SHIM_MARKER}) return`,
@@ -114,21 +110,6 @@ function reproducerVerifyContextShim(defaultPurpose: TenancyCanaryMintPurpose | 
     '      const principalId = obj.principalId || obj.persona || obj.as',
     `      return ctx.callRpc('${TENANCY_CANARY_RPC_OP}', { purpose, ...(principalId ? { principalId: String(principalId) } : {}) }, 30000)`,
     '    } })',
-    '  }',
-    `  const PROVE = ${JSON.stringify(UNIVERSAL_PROVE_RPC_OPS)}`,
-    '  const proveApi = ctx => Object.freeze(Object.fromEntries(Object.entries(PROVE).map(([m, [op, ms]]) => [m, i => {',
-    "    if (!i || typeof i !== 'object' || Array.isArray(i)) throw new Error(`ctx.prove.${m} requires an argument object.`)",
-    // isolation / mutation keep the SDK's claim-recording proof paths (same host handlers as the legacy names).
-    "    if (m === 'mutation') return ctx.prove_persisted_mutation(i)",
-    "    if (m === 'isolation') return ctx.callProof(op, i, 'ctx.prove.isolation requires { route, probePersona|probeArm }.', ms, ['control', 'probe'])",
-    '    return ctx.callRpc(op, __kovoNormCaps(i), ms)',
-    '  }])))',
-    "  if (!('prove' in P)) Object.defineProperty(P, 'prove', { configurable: true, get() { return proveApi(this) } })",
-    "  if (typeof P.promoteCapability !== 'function') P.promoteCapability = function (input) {",
-    "    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('ctx.promoteCapability requires { exchangeId, leafPath }.')",
-    '    const { exchange, ...rest } = input',
-    "    const exchangeId = rest.exchangeId ?? (typeof exchange === 'string' ? exchange : exchange && exchange.exchangeId)",
-    `    return this.callRpc('${PROMOTE_CAPABILITY_RPC_OP}', { ...rest, ...(exchangeId ? { exchangeId } : {}) }, 30000)`,
     '  }',
     "  if (!('canary' in P)) Object.defineProperty(P, 'canary', { configurable: true, get() { return canaryApi(this) } })",
     "  if (!('oast' in P)) Object.defineProperty(P, 'oast', { configurable: true, get() { return oobApi(this) } })",

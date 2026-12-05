@@ -341,11 +341,10 @@ export async function persistConfirmedScriptProofFinding(input: {
 }
 
 /** One host-settled universal `ctx.prove.*` confirmation the VerifyRpcServer persisted during a script submission. */
-export interface UniversalProveSinkHit {
+interface UniversalProveSinkHit {
   /** The persisted kernel receipt's own verdict (the tap never mints one). */
   readonly confirmed: boolean
   readonly findingId: string
-  readonly created: boolean
   readonly origin: string
   readonly method: string
   readonly path: string
@@ -379,7 +378,6 @@ export function createUniversalProveSinkTap(
   ) => void,
 ): {
   readonly sink: FindingSink
-  readonly hits: readonly UniversalProveSinkHit[]
   readonly settle: () => UniversalProveOutcome | null
 } {
   const hits: UniversalProveSinkHit[] = []
@@ -403,7 +401,6 @@ export function createUniversalProveSinkTap(
     return outcome
   }
   return {
-    hits,
     settle,
     sink: {
       confirm: outcome => {
@@ -411,7 +408,6 @@ export function createUniversalProveSinkTap(
         hits.push({
           confirmed: outcome.receipt.verification.confirmed,
           findingId: ref.findingId,
-          created: ref.created,
           origin: outcome.origin,
           method: outcome.method,
           path: outcome.path,

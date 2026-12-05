@@ -6,12 +6,21 @@
  * `ctx.race`, `ctx.oast`) plus derived credential provenance (`ctx.deriveCredential`), while the
  * host's `HostTranscriptAdjudicator` reads the HMAC-signed `HostFactLog` and adjudicates fail-closed
  * through the pure confirmation kernel. Universal host-settled proofs (`ctx.prove.{isolation,mutation,headerContract,
- * revocation,conservation}`) and `ctx.promoteCapability` are thin RPC forwards: the host runs every arm, the kernel
- * settles twice, and the worker only receives the scrubbed verdict.
+ * revocation,conservation}`) and `ctx.promoteCapability` reuse the staged SDK's ONE claim-recording implementation
+ * (`createUniversalProveApi` / `promoteCapabilityVia` in `kovo_verify.ts`), so they behave exactly as in `VerifyContext`.
  */
 import { readFileSync, writeFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
-import type { BrowserExchange, HttpExchange, HttpOptions, HttpTarget, OobCheck, OobHandle, RaceBurstHopResult, RpcContext, RpcEnvelope, SealedCapabilityResult } from '../rpc-contract.ts'
+import type { BrowserExchange, HttpExchange, HttpOptions, HttpTarget, OobCheck, OobHandle, RaceBurstHopResult, RpcContext, RpcEnvelope, SealedCapabilityResult, VerifyClaim } from '../rpc-contract.ts'
+import {
+  createUniversalProveApi,
+  promoteCapabilityVia,
+  UNIVERSAL_PROVE_OPS,
+  type PromoteCapabilityInput,
+  type PromotedArm,
+  type ProofHost,
+  type UniversalProveApi,
+} from './kovo_verify.ts'
 
 export const REPRODUCER_RUNTIME_VERSION = 'kovo_reproducer/v11'
 export const KOVO_VERIFY_COMPAT_SDK_VERSION = 'kovo_verify/v8'
@@ -66,21 +75,6 @@ export interface ReproducerOastApi {
   wait(tokenOrHandle: string | OobHandle, opts?: { readonly timeoutMs?: number }): Promise<OobCheck>
 }
 
-export type ReproducerProveInput = Record<string, unknown>
-export interface ReproducerProveApi {
-  isolation(input: ReproducerProveInput): Promise<Record<string, unknown>>
-  mutation(input: ReproducerProveInput): Promise<Record<string, unknown>>
-  headerContract(input: ReproducerProveInput): Promise<Record<string, unknown>>
-  revocation(input: ReproducerProveInput): Promise<Record<string, unknown>>
-  conservation(input: ReproducerProveInput): Promise<Record<string, unknown>>
-}
-export interface ReproducerPromotedArm {
-  readonly arm: string
-  readonly target: string
-  readonly sourceExchangeId: string
-  readonly leafPath: string
-}
-
 export interface ReproducerSummaryInput {
   readonly title?: string
   readonly vulnClass?: string
@@ -102,25 +96,13 @@ export interface ReproducerContext {
     selector: string | { readonly jsonPath?: string; readonly header?: string; readonly setCookie?: string; readonly locationQuery?: string },
     opts?: { readonly kind?: string; readonly headerName?: string; readonly parentPersona?: string; readonly allowedOrigins?: string[] },
   ) => Promise<DerivedCredentialHandle>
-  readonly prove: ReproducerProveApi
-  readonly promoteCapability: (input: {
-    readonly exchangeId?: string
-    readonly exchange?: HttpExchange | string
-    readonly leafPath: string
-    readonly target?: 'bearer' | 'header' | 'cookie'
-    readonly name?: string
-  }) => Promise<ReproducerPromotedArm>
+  readonly prove: UniversalProveApi
+  readonly promoteCapability: (input: PromoteCapabilityInput) => Promise<PromotedArm>
   readonly summary: (meta: ReproducerSummaryInput) => ReproducerRunOutput
 }
 
-/** Universal `ctx.prove.*` method -> host RPC op (served by `VerifyRpcServer`). */
-export const REPRODUCER_PROVE_OPS = Object.freeze({
-  isolation: 'prove.isolation',
-  mutation: 'prove.mutation',
-  headerContract: 'prove.headerContract',
-  revocation: 'prove.revocation',
-  conservation: 'prove.conservation',
-} as const)
+/** Universal `ctx.prove.*` method -> host RPC op: the staged SDK's table (one source, never re-declared). */
+export const REPRODUCER_PROVE_OPS = UNIVERSAL_PROVE_OPS
 
 export interface ReproducerRunOutput {
   readonly mode: 'plain_reproducer'
@@ -139,6 +121,8 @@ export interface ReproducerRunOutput {
     readonly parentPersona: string | null
     readonly kind: string
   }>
+  /** Claims recorded by claim-recording `ctx.prove.*` calls (same keep-on-ok / explain-on-fail rule as `VerifyContext`). */
+  readonly proofClaims?: readonly VerifyClaim[]
 }
 
 export type ReproducerRpcCaller = (op: string, args: Record<string, unknown>, timeoutMs?: number) => Promise<unknown>
@@ -365,22 +349,22 @@ export function createReproducerContext(opts?: {
     }
   }
 
-  const proveVia = (op: string, timeoutMs: number) => async (input: ReproducerProveInput): Promise<Record<string, unknown>> => {
-    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error(`ctx.${op} requires an argument object.`)
-    return await callRpc(op, { ...input }, timeoutMs) as Record<string, unknown>
+  // Same ProofHost contract as VerifyContext: accepted claims are kept; a failed proof's claims only explain the rejection.
+  const proofClaims: VerifyClaim[] = []
+  let lastFailedClaims: VerifyClaim[] = []
+  const proofHost: ProofHost = {
+    callRpc: (op, args, timeoutMs) => callRpc(op, args, timeoutMs),
+    recordProofClaims: (ok, claims) => {
+      if (!claims.length) return
+      if (ok) {
+        lastFailedClaims = []
+        proofClaims.push(...claims)
+      } else lastFailedClaims = [...claims]
+    },
   }
-  const prove: ReproducerProveApi = Object.freeze({
-    isolation: proveVia(REPRODUCER_PROVE_OPS.isolation, 70_000),
-    mutation: proveVia(REPRODUCER_PROVE_OPS.mutation, 70_000),
-    headerContract: proveVia(REPRODUCER_PROVE_OPS.headerContract, 90_000),
-    revocation: proveVia(REPRODUCER_PROVE_OPS.revocation, 90_000),
-    conservation: proveVia(REPRODUCER_PROVE_OPS.conservation, 120_000),
-  })
-  const promoteCapability: ReproducerContext['promoteCapability'] = async input => {
-    const { exchange, ...rest } = input
-    const exchangeId = rest.exchangeId ?? (typeof exchange === 'string' ? exchange : exchange?.exchangeId)
-    return await callRpc('promoteCapability', { ...rest, ...(exchangeId ? { exchangeId } : {}) }, 30_000) as ReproducerPromotedArm
-  }
+  const prove = createUniversalProveApi(proofHost)
+  const promoteCapability: ReproducerContext['promoteCapability'] = input => promoteCapabilityVia(proofHost, input)
+  const effectiveProofClaims = (): VerifyClaim[] => (proofClaims.length > 0 ? [...proofClaims] : [...lastFailedClaims])
 
   const collectOutput = (meta: ReproducerSummaryInput = {}): ReproducerRunOutput => ({
     mode: 'plain_reproducer',
@@ -394,6 +378,7 @@ export function createReproducerContext(opts?: {
     oobTokens: [...oobTokens],
     raceBatchIds: [...raceBatchIds],
     derivedCredentials: [...derivedCredentials],
+    ...(effectiveProofClaims().length > 0 ? { proofClaims: effectiveProofClaims() } : {}),
   })
 
   const ctx: ReproducerContext = Object.freeze({

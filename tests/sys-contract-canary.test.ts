@@ -121,9 +121,8 @@ import {
   VERIFY_FINDING_PROMPT_RULE,
 } from '../src/server/engine/tools/verify-finding.ts'
 import { REPRODUCER_PROVE_OPS } from '../worker/kovo_verify/reproducer.ts'
+import { PROMOTE_CAPABILITY_RPC_OP, UNIVERSAL_PROVE_OPS, VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
 import {
-  PROMOTE_CAPABILITY_RPC_OP,
-  UNIVERSAL_PROVE_RPC_OPS,
   UNIVERSAL_PROVE_SDK_METHODS,
   VERIFY_FINDING_MODE_D_PROVE_GUIDE,
   withReproducerPrimitives,
@@ -1746,8 +1745,11 @@ test('Check 13: C22 — worker live tail <-> provider KV breakpoint contract: ki
 
 test('Check 14: C23 — Mode D ctx.prove.* / ctx.promoteCapability: prompt guide <-> staged-SDK bridge <-> plain runtime <-> VerifyRpcServer dispatch never drift', async () => {
   const bridged = withReproducerPrimitives('export default async function (ctx) { return ctx.summary({ title: "t" }) }')
-  assert.ok(bridged.includes(`const PROVE = ${JSON.stringify(UNIVERSAL_PROVE_RPC_OPS)}`), 'the staged-SDK bridge binds every ctx.prove.* op')
-  assert.ok(bridged.includes(`callRpc('${PROMOTE_CAPABILITY_RPC_OP}'`), 'the staged-SDK bridge binds ctx.promoteCapability')
+  // One SDK implementation: ctx.prove.* / ctx.promoteCapability are native VerifyContext members (shared with reproducer.ts).
+  assert.ok(!bridged.includes('prove.') && !bridged.includes(PROMOTE_CAPABILITY_RPC_OP), 'the bridge never re-implements ctx.prove.*')
+  assert.ok(Object.getOwnPropertyDescriptor(VerifyContext.prototype, 'prove')?.get, 'the staged SDK serves ctx.prove natively')
+  assert.equal(typeof VerifyContext.prototype.promoteCapability, 'function', 'the staged SDK serves ctx.promoteCapability natively')
+  assert.deepEqual([...UNIVERSAL_PROVE_SDK_METHODS], Object.keys(UNIVERSAL_PROVE_OPS), 'prompt methods mirror the SDK op table')
   const rpc = new VerifyRpcServer({
     broker: new RequestBroker({ transportConfig: { http2: false } }),
     grant: makeGrant('http://127.0.0.1:9'),
@@ -1762,7 +1764,7 @@ test('Check 14: C23 — Mode D ctx.prove.* / ctx.promoteCapability: prompt guide
     for (const m of UNIVERSAL_PROVE_SDK_METHODS) {
       const op = `prove.${m}`
       assert.ok(VERIFY_FINDING_MODE_D_PROVE_GUIDE.includes(`ctx.prove.${m}(`), `Mode D guide must teach ctx.prove.${m}`)
-      assert.equal(UNIVERSAL_PROVE_RPC_OPS[m][0], op, `bridged ctx.prove.${m} must send ${op}`)
+      assert.equal(UNIVERSAL_PROVE_OPS[m], op, `staged-SDK ctx.prove.${m} must send ${op}`)
       assert.equal(REPRODUCER_PROVE_OPS[m], op, `plain reproducer ctx.prove.${m} must send ${op}`)
       assert.equal(unsupported(await rpcCall(rpc, op, {})), false, `VerifyRpcServer must dispatch ${op}`)
     }
