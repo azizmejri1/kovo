@@ -13,6 +13,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const SCRIPT = join(REPO_ROOT, 'scripts', 'wave-post-review.mjs')
+const OPUS_SCRIPT = join(REPO_ROOT, 'scripts', 'opus-diff-review.mjs')
 type Fn = (...args: any[]) => any
 const wave = (await import(pathToFileURL(SCRIPT).href)) as Record<string, any>
 const heal = (await import(pathToFileURL(join(REPO_ROOT, 'scripts', 'ci-auto-heal.mjs')).href)) as Record<string, any> & { main: Fn }
@@ -70,11 +71,35 @@ describe('wave-post-review queue persistence', () => {
     writeFileSync(q, 'not json')
     assert.throws(() => wave.appendToQueue(q, { wave: 'x' }), /refusing to overwrite/)
     assert.equal(readFileSync(q, 'utf8'), 'not json')
+    for (const bad of ['null', '"str"', '{"waves":{}}']) {
+      writeFileSync(q, bad)
+      assert.throws(() => wave.appendToQueue(q, { wave: 'x' }), /refusing to overwrite/)
+      assert.equal(readFileSync(q, 'utf8'), bad)
+    }
+  })
+
+  it('never refuses a queue the Tier 1 gate created: preserves entries and normalizes legacy/partial shapes', () => {
+    const dir = tmp('wave-queue-shared-')
+    const q = join(dir, 'review-queue.json')
+    writeFileSync(q, JSON.stringify({ version: 1, entries: [{ type: 'P1_FINDING', ruleId: 'R8' }] }))
+    wave.appendToQueue(q, { wave: 'w1' })
+    assert.deepEqual(JSON.parse(readFileSync(q, 'utf8')), { version: 1, entries: [{ type: 'P1_FINDING', ruleId: 'R8' }], waves: [{ wave: 'w1' }] })
+    writeFileSync(q, JSON.stringify([{ type: 'DEGRADED_ASYNC' }]))
+    wave.appendToQueue(q, { wave: 'w2' })
+    assert.deepEqual(JSON.parse(readFileSync(q, 'utf8')), { version: 1, entries: [{ type: 'DEGRADED_ASYNC' }], waves: [{ wave: 'w2' }] })
+    writeFileSync(q, JSON.stringify({ waves: Array.from({ length: 250 }, (_, i) => ({ wave: `old${i}` })) }))
+    wave.appendToQueue(q, { wave: 'new' })
+    const saved = JSON.parse(readFileSync(q, 'utf8'))
+    assert.equal(wave.MAX_QUEUE_WAVES, 200)
+    assert.equal(saved.waves.length, 200)
+    assert.equal(saved.waves.at(-1).wave, 'new')
+    assert.deepEqual(saved.entries, [])
+    assert.deepEqual(readdirSync(dir), ['review-queue.json'], 'no lock/tmp files left behind')
   })
 })
 
 /** Temp repo with two commits + a kernel manifest; a stub dispatcher answers per seat and logs every call. */
-function waveSandbox(seatOutputs: Record<string, unknown>, { stdoutSeats = [] as string[] } = {}) {
+function waveSandbox(seatOutputs: Record<string, unknown>, { stdoutSeats = [] as string[], prodFile = false } = {}) {
   const dir = tmp('wave-review-')
   const repo = join(dir, 'repo')
   mkdirSync(join(repo, 'scripts'), { recursive: true })
@@ -85,6 +110,10 @@ function waveSandbox(seatOutputs: Record<string, unknown>, { stdoutSeats = [] as
   g('commit', '-qm', 'base')
   const base = g('rev-parse', 'HEAD').stdout.trim()
   writeFileSync(join(repo, 'feature.ts'), 'export const x = 1\n')
+  if (prodFile) {
+    mkdirSync(join(repo, 'src'), { recursive: true })
+    writeFileSync(join(repo, 'src', 'feature.ts'), 'export const y = 1\n')
+  }
   g('add', '.')
   g('commit', '-qm', 'wave')
   const calls = join(dir, 'calls.jsonl')
@@ -113,7 +142,7 @@ if (bi >= 0) {
     const callList = existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []
     return { code: r.status, stderr: r.stderr, json: r.stdout.trim() ? JSON.parse(r.stdout.trim()) : null, calls: callList }
   }
-  return { dir, run, queue }
+  return { dir, repo, base, run, queue }
 }
 
 describe('wave-post-review CLI (stub dispatcher)', () => {
@@ -172,6 +201,36 @@ describe('wave-post-review CLI (stub dispatcher)', () => {
     assert.equal(JSON.parse(readFileSync(sb.queue, 'utf8')).waves[0].status, 'CLEAN')
     assert.equal(spawnSync(process.execPath, [SCRIPT, '--head', 'HEAD'], { encoding: 'utf8' }).status, 1)
     assert.equal(spawnSync(process.execPath, [SCRIPT, '--base', '-x'], { encoding: 'utf8' }).status, 1)
+  })
+})
+
+describe('wave-post-review + opus-diff-review shared queue', () => {
+  it('opus-diff-review -> wave-post-review -> opus-diff-review share one --queue-file and keep both histories', () => {
+    const sb = waveSandbox({ opus: { findings: [f('P1', 'R1', EXEC_FILE, 3)] }, fable: { findings: [] } }, { prodFile: true })
+    const reviewer = join(sb.dir, 'reviewer.mjs')
+    writeFileSync(reviewer, `console.log(JSON.stringify({ verdict: 'PASS', findings: [{ severity: 'P1', ruleId: 'R8', file: 'src/feature.ts', line: 1, proof: 'stub' }] }))\n`)
+    const opus = () => {
+      const r = spawnSync(process.execPath, [OPUS_SCRIPT, '--base', sb.base, '--cwd', sb.repo, '--queue-file', sb.queue, '--json'], {
+        encoding: 'utf8', env: { ...process.env, KOVO_OPUS_REVIEW_CMD: `${process.execPath} ${reviewer}` },
+      })
+      assert.equal(r.status, 0, r.stderr)
+      assert.doesNotMatch(r.stderr, /refusing/)
+      return JSON.parse(r.stdout.trim())
+    }
+    assert.equal(opus().verdict, 'PASS')
+    assert.equal(JSON.parse(readFileSync(sb.queue, 'utf8')).entries.length, 1)
+    const w = sb.run([])
+    assert.equal(w.code, 0, w.stderr)
+    assert.equal(w.json.status, 'QUEUED')
+    let q = JSON.parse(readFileSync(sb.queue, 'utf8'))
+    assert.equal(q.version, 1)
+    assert.equal(q.entries.length, 1, 'wave-post-review preserved the gate entry written first')
+    assert.equal(q.waves.length, 1)
+    opus()
+    q = JSON.parse(readFileSync(sb.queue, 'utf8'))
+    assert.equal(q.entries.length, 2)
+    assert.equal(q.waves.length, 1, 'opus-diff-review preserved the wave')
+    assert.equal(q.waves[0].findings[0].ruleId, 'R1')
   })
 })
 

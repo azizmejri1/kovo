@@ -8,7 +8,8 @@
  *   - fable — Architecture, Dual-Path & Multi-Stream Omission Auditor (independent model family).
  * Both seats answer strict JSON `{ findings: [{ severity, ruleId, file, line, edge, proof }] }`. Findings are
  * merged + deduplicated by `(ruleId, file, floor(line / 5))` (`corroboratedBy` lists every seat that flagged the
- * same location), appended atomically to the review queue (bounded history), and — with `--dispatch-fix` —
+ * same location), appended to the review queue's `waves` through opus-diff-review's shared updateReviewQueue
+ * (lock + atomic rename, bounded history, preserves the Tier 1 gate's `entries`), and — with `--dispatch-fix` —
  * open non-kernel P0s become one Opus fix stream (`kovo-dispatch.mjs --pool auto --auto-merge`). Findings in
  * confirmation-kernel files (scripts/kernel-manifest.json) are tagged NEEDS_R305_LANE and never auto-dispatched.
  *
@@ -17,11 +18,12 @@
  */
 
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { extractFinalResult, parseJobLog } from './kovo-dispatch.mjs'
+import { QUEUE_MAX_WAVES, ReviewQueueFormatError, updateReviewQueue } from './opus-diff-review.mjs'
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
 export const SEATS = Object.freeze(['opus', 'fable'])
@@ -45,7 +47,7 @@ export const ENTRYPOINTS = Object.freeze([
   'src/server/orchestration/v9-cutover-helper.ts',
 ])
 export const NEEDS_R305_LANE = 'NEEDS_R305_LANE'
-export const MAX_QUEUE_ENTRIES = 500
+export const MAX_QUEUE_WAVES = QUEUE_MAX_WAVES
 export const MAX_FINDINGS_PER_WAVE = 200
 const MAX_TEXT = 600
 const MAX_DIFF_STAT_CHARS = 16 * 1024
@@ -62,9 +64,9 @@ export const USAGE = `Usage:
       [--out <path>] [--root <dir>] [--dispatch-fix] [--dry-run] [--json]
 
 Tier 2 async post-merge wave audit: 2 read-only seats (opus + fable) via scripts/kovo-dispatch.mjs over
-<base>..<head>; deduplicated findings append to --queue-file (default ~/.config/kovo/review-queue.json, last
-${MAX_QUEUE_ENTRIES} waves). --dispatch-fix launches one Opus fix stream for open non-kernel P0 findings
-(kernel-manifest files are tagged ${NEEDS_R305_LANE}). --dry-run prints the plan and spawns nothing.
+<base>..<head>; deduplicated findings append to the \`waves\` of --queue-file (default ~/.config/kovo/review-queue.json,
+last ${MAX_QUEUE_WAVES} waves; opus-diff-review \`entries\` are preserved). --dispatch-fix launches one Opus fix stream
+for open non-kernel P0 findings (kernel-manifest files are tagged ${NEEDS_R305_LANE}). --dry-run prints the plan and spawns nothing.
 KOVO_WAVE_REVIEW_DISPATCH_CMD overrides the dispatcher command (hermetic tests).
 Exit: 0 clean/queued/dry-run; 1 invalid args or crash.
 `
@@ -218,25 +220,20 @@ export function buildFixPrompt({ waveName, base, head, findings }) {
   ].join('\n')
 }
 
-/** Atomic append (tmp + rename) of one wave entry; history keeps the newest MAX_QUEUE_ENTRIES waves. */
-export function appendToQueue(queueFile, entry, maxEntries = MAX_QUEUE_ENTRIES) {
-  let queue = { version: 1, waves: [] }
-  if (existsSync(queueFile)) {
-    try {
-      const prev = JSON.parse(readFileSync(queueFile, 'utf8'))
-      if (prev && Array.isArray(prev.waves)) queue = { version: 1, waves: prev.waves }
-      else throw new Error('missing waves[]')
-    } catch (err) {
-      throw new Error(`review queue ${queueFile} is not a valid queue file (${err.message}); refusing to overwrite`)
-    }
+/**
+ * Append one wave entry to the shared review queue (`{ version: 1, entries, waves }`) via updateReviewQueue:
+ * keeps the newest `maxWaves` waves, preserves opus-diff-review `entries`, refuses to overwrite a corrupt file.
+ */
+export function appendToQueue(queueFile, entry, maxWaves = MAX_QUEUE_WAVES) {
+  try {
+    return updateReviewQueue(queueFile, (q) => {
+      q.waves.push(entry)
+      q.waves = q.waves.slice(-maxWaves)
+    })
+  } catch (err) {
+    if (err instanceof ReviewQueueFormatError) throw new Error(`review queue ${queueFile} is not a valid queue file (${err.message}); refusing to overwrite`)
+    throw err
   }
-  queue.waves.push(entry)
-  if (queue.waves.length > maxEntries) queue.waves = queue.waves.slice(-maxEntries)
-  mkdirSync(dirname(queueFile), { recursive: true })
-  const tmp = `${queueFile}.${process.pid}.${Date.now()}.tmp`
-  writeFileSync(tmp, `${JSON.stringify(queue, null, 2)}\n`, { mode: 0o600 })
-  renameSync(tmp, queueFile)
-  return queue
 }
 
 /** Run the dispatcher (or the hermetic stub) with argv; stdout captured, stderr passed through. */

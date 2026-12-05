@@ -12,6 +12,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const SCRIPT = join(REPO_ROOT, 'scripts', 'opus-diff-review.mjs')
+const WAVE_SCRIPT = join(REPO_ROOT, 'scripts', 'wave-post-review.mjs')
 const odr = await import(pathToFileURL(SCRIPT).href)
 const mb = await import(pathToFileURL(join(REPO_ROOT, 'scripts', 'merge-batch.mjs')).href)
 
@@ -196,6 +197,115 @@ describe('opus-diff-review helpers', () => {
     assert.equal(entries.at(-1).i, 599)
     assert.equal(entries[0].i, 600 - odr.QUEUE_MAX_ENTRIES)
     assert.equal(existsSync(`${file}.lock`), false)
+  })
+})
+
+/** Parse a JSON artifact (queue file) written by the scripts under test. */
+const readJson = (path: string) => JSON.parse(readFileSync(path, 'utf8'))
+
+describe('opus-diff-review shared review queue', () => {
+  const qdir = (t: TestContext) => {
+    const dir = mkdtempSync(join(tmpdir(), 'kovo-odr-sq-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    return dir
+  }
+
+  test('normalizeReviewQueue canonicalizes legacy and partial shapes and rejects non-queues', () => {
+    assert.deepEqual(odr.normalizeReviewQueue([{ a: 1 }]), { version: 1, entries: [{ a: 1 }], waves: [] })
+    assert.deepEqual(odr.normalizeReviewQueue({ entries: [{ a: 1 }] }), { version: 1, entries: [{ a: 1 }], waves: [] })
+    assert.deepEqual(odr.normalizeReviewQueue({ version: 1, waves: [{ w: 1 }] }), { version: 1, entries: [], waves: [{ w: 1 }] })
+    assert.deepEqual(odr.normalizeReviewQueue({}), { version: 1, entries: [], waves: [] })
+    for (const bad of [null, 'x', 3, true, { entries: {} }, { waves: 'w' }]) assert.throws(() => odr.normalizeReviewQueue(bad), odr.ReviewQueueFormatError)
+  })
+
+  test('appendQueue preserves waves, upgrades a legacy bare array, and bounds waves', (t) => {
+    const dir = qdir(t)
+    const file = join(dir, 'q.json')
+    writeFileSync(file, JSON.stringify({ version: 1, waves: Array.from({ length: odr.QUEUE_MAX_WAVES + 5 }, (_, i) => ({ wave: `w${i}` })) }))
+    odr.appendQueue(file, [{ type: 'P1_FINDING', i: 1 }])
+    let q = JSON.parse(readFileSync(file, 'utf8'))
+    assert.deepEqual(Object.keys(q).sort(), ['entries', 'version', 'waves'])
+    assert.deepEqual(q.entries, [{ type: 'P1_FINDING', i: 1 }])
+    assert.equal(q.waves.length, odr.QUEUE_MAX_WAVES)
+    assert.equal(q.waves.at(-1).wave, `w${odr.QUEUE_MAX_WAVES + 4}`)
+    writeFileSync(file, JSON.stringify([{ type: 'DEGRADED_ASYNC', legacy: true }]))
+    odr.appendQueue(file, [{ type: 'OVERRIDE' }])
+    q = JSON.parse(readFileSync(file, 'utf8'))
+    assert.deepEqual(q, { version: 1, entries: [{ type: 'DEGRADED_ASYNC', legacy: true }, { type: 'OVERRIDE' }], waves: [] })
+  })
+
+  test('appendQueue refuses a corrupt queue without throwing or clobbering it', (t) => {
+    const dir = qdir(t)
+    for (const raw of ['not json', '"a string"', '{"entries":{}}']) {
+      const file = join(dir, 'q.json')
+      writeFileSync(file, raw)
+      const r = spawnSync(process.execPath, ['--input-type=module', '-e', `import(${JSON.stringify(pathToFileURL(SCRIPT).href)}).then((m) => { m.appendQueue(${JSON.stringify(file)}, [{ type: 'P1_FINDING' }]) })`], { encoding: 'utf8' })
+      assert.equal(r.status, 0, r.stderr)
+      assert.match(r.stderr, /not a valid queue file .*refusing to overwrite, 1 audit entry not recorded/)
+      assert.equal(readFileSync(file, 'utf8'), raw)
+      assert.equal(existsSync(`${file}.lock`), false)
+    }
+  })
+
+  test('wave-post-review -> opus-diff-review -> wave-post-review share one --queue-file and keep both histories', (t) => {
+    const env = setup(t)
+    env.commit({ 'scripts/kernel-manifest.json': '{"version":1,"files":[]}\n', 'src/feature.ts': 'export const f = 1\n' }, 'feature')
+    const wave = () => {
+      const r = spawnSync(process.execPath, [WAVE_SCRIPT, '--base', env.base, '--root', env.repo, '--queue-file', env.queueFile, '--json'], {
+        encoding: 'utf8', env: { ...GIT_ENV, KOVO_WAVE_REVIEW_DISPATCH_CMD: 'true', KOVO_WAVE_REVIEW_WORK_DIR: env.aux },
+      })
+      assert.equal(r.status, 0, r.stderr)
+      return JSON.parse(r.stdout.trim())
+    }
+    assert.equal(wave().status, 'INCOMPLETE')
+    const r = env.run('p1')
+    assert.equal(r.code, 0, r.stderr)
+    assert.equal(r.out.verdict, 'PASS')
+    assert.doesNotMatch(r.stderr, /refusing/)
+    let q = readJson(env.queueFile)
+    assert.equal(q.version, 1)
+    assert.equal(q.waves.length, 1, 'opus-diff-review preserved the wave written first')
+    assert.deepEqual(q.entries.map((e: { type: string }) => e.type), ['P1_FINDING', 'P1_FINDING'])
+    wave()
+    q = readJson(env.queueFile)
+    assert.equal(q.waves.length, 2)
+    assert.equal(q.entries.length, 2, 'wave-post-review preserved the gate entries')
+  })
+})
+
+describe('opus-diff-review prompt budget', () => {
+  test('reviewer runs turn-capped with the raised default timeout', () => {
+    assert.equal(odr.DEFAULT_TIMEOUT_SEC, 120)
+    assert.equal(odr.parseArgs(['--base', 'x']).timeoutSec, 120)
+    const args: string[] = odr.claudeReviewArgs()
+    assert.equal(args[args.indexOf('--max-turns') + 1], String(odr.REVIEWER_MAX_TURNS))
+    assert.equal(odr.REVIEWER_MAX_TURNS, 4)
+    assert.ok(args.includes('-p') && args.includes('--safe-mode'))
+  })
+
+  test('inline -U2 diff is capped at 28 KB on a line boundary with an explicit truncation notice', (t) => {
+    const env = setup(t)
+    const big = Array.from({ length: 3000 }, (_, i) => `export const v${i} = ${i}`).join('\n') + '\n'
+    const head = env.commit({ 'src/a-small.ts': 'export const s = 1\n', 'src/b-big.ts': big, 'src/c-after.ts': 'export const c = 1\n', 'tests/t.test.ts': 'x\n' }, 'wide')
+    const files: string[] = odr.changedProdFiles(env.repo, env.base, head)
+    assert.deepEqual(files, ['src/a-small.ts', 'src/b-big.ts', 'src/c-after.ts'])
+    const d = odr.collectDiff(env.repo, env.base, head, files)
+    assert.ok(d.diffBytes <= odr.MAX_PROMPT_DIFF_BYTES && odr.MAX_PROMPT_DIFF_BYTES === 28 * 1024, `diff ${d.diffBytes}B`)
+    assert.ok(d.totalDiffBytes > d.diffBytes)
+    assert.deepEqual(d.truncatedFiles, ['src/b-big.ts', 'src/c-after.ts'])
+    assert.match(d.diff, /^\+export const s = 1$/m, 'small file shown whole')
+    assert.match(d.diff, /\n\[\.\.\. src\/b-big\.ts: diff truncated \.\.\.\]\n$/, 'cut on a line boundary with a marker')
+    assert.doesNotMatch(d.diff, /c-after/)
+    const prompt: string = odr.buildPrompt({ base: env.base, head, files, diffStat: odr.collectDiffStat(env.repo, env.base, head), ...d })
+    assert.match(prompt, /DIFF TRUNCATED: showing \d+ of \d+ bytes/)
+    assert.match(prompt, /- src\/c-after\.ts/)
+    assert.match(prompt, /tests\/t\.test\.ts/, 'diff stat covers the whole range')
+    assert.match(prompt, /hard limit: 4 turns/)
+    assert.match(prompt, /emit your JSON verdict IMMEDIATELY/)
+    assert.match(prompt, /Production diff \(-U2\)/)
+    const small = odr.collectDiff(env.repo, env.base, head, ['src/a-small.ts'])
+    assert.deepEqual(small.truncatedFiles, [])
+    assert.doesNotMatch(odr.buildPrompt({ base: env.base, head, files: ['src/a-small.ts'], ...small }), /DIFF TRUNCATED/)
   })
 })
 

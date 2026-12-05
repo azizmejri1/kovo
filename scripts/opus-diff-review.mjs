@@ -7,7 +7,15 @@
  * wall-clock. Never deadlocks: a timeout, crash, model downgrade, or malformed output degrades to
  * `DEGRADED_ASYNC` (exit 0) and is logged to the review queue for Tier 2 async post-merge review.
  *
- * Usage: node scripts/opus-diff-review.mjs --base <sha> [--head HEAD] [--cwd <dir>] [--timeout-sec 90]
+ * Speed: the prompt carries a compact `git diff --stat` plus a bounded `-U2` production diff (<= 28 KB, explicit
+ * truncation notice), the reviewer verifies ONLY newly introduced exports/options/fields, and `claude` runs with
+ * `--max-turns 4` so even 20-file batches answer well inside the timeout.
+ *
+ * Review queue (shared with scripts/wave-post-review.mjs): `{ version: 1, entries: [...], waves: [...] }`. Both
+ * tools read, normalize, and preserve BOTH arrays through updateReviewQueue (lock + atomic rename + bounded
+ * history); legacy bare arrays and partial objects are normalized, corrupt files are never overwritten.
+ *
+ * Usage: node scripts/opus-diff-review.mjs --base <sha> [--head HEAD] [--cwd <dir>] [--timeout-sec 120]
  *          [--queue-file <path>] [--json]
  * Env:   KOVO_OPUS_REVIEW_CMD     hermetic stub run via `bash -c` instead of `claude` (gets
  *                                KOVO_REVIEW_PROMPT_FILE / KOVO_REVIEW_BASE / KOVO_REVIEW_HEAD)
@@ -22,15 +30,23 @@ import { pathToFileURL } from 'node:url'
 import { CLAUDE_KILL_SWITCH_ENV, DEFAULT_EXPECTED_MODEL, REVIEW_TOOLS, isExpectedModel } from './dispatch-worker.mjs'
 import { writeFileAtomic } from './sync-priorities.mjs'
 
-export const DEFAULT_TIMEOUT_SEC = 90
+export const DEFAULT_TIMEOUT_SEC = 120
+/** Hard turn ceiling passed to `claude --print --max-turns`: diff is inline, so a few targeted Greps suffice. */
+export const REVIEWER_MAX_TURNS = 4
 export const REVIEW_MODEL = DEFAULT_EXPECTED_MODEL
 export const RULE_IDS = Object.freeze(['R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7', 'R8'])
 /** R8 (layer / god-file creep) is advisory: always P1, never blocks a merge. */
 export const ADVISORY_RULES = Object.freeze(['R8'])
-/** Bounded audit history kept in the queue file. */
+/** Bounded audit history kept in the queue file (`entries` from this gate, `waves` from wave-post-review). */
 export const QUEUE_MAX_ENTRIES = 500
-/** Inline diff ceiling in the prompt; beyond it the reviewer is told which files to Read itself. */
-export const MAX_PROMPT_DIFF_BYTES = 300_000
+export const QUEUE_MAX_WAVES = 200
+export const QUEUE_VERSION = 1
+/** Inline production-diff ceiling in the prompt; overflow is cut at a line boundary with an explicit notice. */
+export const MAX_PROMPT_DIFF_BYTES = 28 * 1024
+/** Unified-diff context lines for the inline production diff. */
+export const PROMPT_DIFF_CONTEXT_LINES = 2
+/** `git diff --stat` ceiling in the prompt. */
+export const MAX_PROMPT_DIFF_STAT_BYTES = 6 * 1024
 /** Reviewer stdout ceiling (claude json envelope is a few KB; anything larger is malformed). */
 export const MAX_REVIEW_STDOUT_BYTES = 4 << 20
 export const MIN_OVERRIDE_REASON_CHARS = 8
@@ -88,12 +104,18 @@ export function parseOverrides(cwd, base, head = 'HEAD') {
   return { overrides, rejected }
 }
 
-export function buildPrompt({ base, head, files, diff, truncatedFiles = [] }) {
+export function buildPrompt({ base, head, files, diff, diffStat = '', truncatedFiles = [], diffBytes = Buffer.byteLength(diff), totalDiffBytes = diffBytes }) {
+  const truncated = truncatedFiles.length > 0
   return `You are the Kovo pre-merge Architecture & Seam Gate (defensive security scanner codebase).
 Review ONLY the production diff below (${base}..${head}). Report real architecture/seam defects; ZERO style
-nitpicks, naming opinions, or speculative concerns. For every candidate finding, use Read/Grep/Glob in this
-checkout to TRACE CALLERS in src/ and worker/ and confirm it before reporting. Never quote raw probe/exploit
-strings in proofs; refer to them by class.
+nitpicks, naming opinions, or speculative concerns. Never quote raw probe/exploit strings in proofs; refer to
+them by class.
+
+SPEED CONTRACT (hard limit: ${REVIEWER_MAX_TURNS} turns, then you are cut off and the review is lost):
+- The diff is inline below; do NOT re-read changed files that are already shown in full.
+- Verify ONLY symbols NEWLY introduced by this diff (exports, tools, options, return fields): at most one or two
+  targeted Grep calls for their callers in src/ and worker/. Do not wander into unrelated files or modules.
+- Then emit your JSON verdict IMMEDIATELY. A candidate you could not confirm within budget is NOT reported.
 
 Rules (report a finding only when the rule is clearly violated AND not covered by its allowlist):
 R1 (P0) Hollow wiring & orphan exports: a new export/tool/option/return field with no live production caller in
@@ -122,26 +144,58 @@ Reply with STRICT JSON ONLY (no prose, no markdown fences), exactly this shape:
 {"verdict":"PASS"|"BLOCK","findings":[{"severity":"P0"|"P1","ruleId":"R1".."R8","file":"repo/relative/path","line":123,"edge":"optional caller->callee edge","proof":"concise proof"}]}
 Use "verdict":"PASS" with "findings":[] when nothing qualifies.
 
-Changed production files:
+Changed production files (${files.length}):
 ${files.map((f) => `- ${f}`).join('\n')}
-${truncatedFiles.length ? `\nDiff omitted for size (Read these files yourself):\n${truncatedFiles.map((f) => `- ${f}`).join('\n')}\n` : ''}
-Diff:
+
+Diff stat (whole range):
+${diffStat.trim() || '(empty)'}
+${truncated ? `
+DIFF TRUNCATED: showing ${diffBytes} of ${totalDiffBytes} bytes (cap ${MAX_PROMPT_DIFF_BYTES}). These files are partially
+shown or omitted; Grep them ONLY for the newly introduced symbols named in the stat/diff, never Read them whole:
+${truncatedFiles.map((f) => `- ${f}`).join('\n')}
+` : ''}
+Production diff (-U${PROMPT_DIFF_CONTEXT_LINES}):
 ${diff}
 `
 }
 
-/** Per-file diff, bounded by MAX_PROMPT_DIFF_BYTES; overflow files are listed for the reviewer to Read. */
-export function collectDiff(cwd, base, head, files) {
+/** Cut `text` to at most `maxBytes` UTF-8 bytes, ending on a line boundary. */
+function cutAtLine(text, maxBytes) {
+  if (maxBytes <= 0) return ''
+  const head = Buffer.from(text, 'utf8').subarray(0, maxBytes).toString('utf8')
+  const nl = head.lastIndexOf('\n')
+  return nl >= 0 ? head.slice(0, nl + 1) : ''
+}
+
+/** Compact `git diff --stat` over the whole range, bounded by MAX_PROMPT_DIFF_STAT_BYTES. */
+export function collectDiffStat(cwd, base, head) {
+  const stat = git(cwd, ['diff', '--no-color', '--no-renames', '--stat=120,80', base, head])
+  if (Buffer.byteLength(stat) <= MAX_PROMPT_DIFF_STAT_BYTES) return stat
+  return `${cutAtLine(stat, MAX_PROMPT_DIFF_STAT_BYTES)}[diff stat truncated at ${MAX_PROMPT_DIFF_STAT_BYTES} bytes]\n`
+}
+
+/**
+ * Per-file `-U2` production diff bounded by MAX_PROMPT_DIFF_BYTES. Files are included whole while they fit; the
+ * first overflowing file is cut at a line boundary into the remaining budget, and every partially shown or
+ * omitted file is returned in `truncatedFiles` (rendered as an explicit truncation notice in the prompt).
+ */
+export function collectDiff(cwd, base, head, files, maxBytes = MAX_PROMPT_DIFF_BYTES) {
   const parts = []
   const truncatedFiles = []
   let bytes = 0
+  let totalDiffBytes = 0
   for (const f of files) {
-    const d = git(cwd, ['diff', '--no-color', '--no-renames', '-U5', base, head, '--', f])
-    if (bytes + d.length > MAX_PROMPT_DIFF_BYTES) { truncatedFiles.push(f); continue }
-    bytes += d.length
-    parts.push(d)
+    const d = git(cwd, ['diff', '--no-color', '--no-renames', `-U${PROMPT_DIFF_CONTEXT_LINES}`, base, head, '--', f])
+    const len = Buffer.byteLength(d)
+    totalDiffBytes += len
+    if (!truncatedFiles.length && bytes + len <= maxBytes) { parts.push(d); bytes += len; continue }
+    truncatedFiles.push(f)
+    const marker = `[... ${f}: diff truncated ...]\n`
+    const partial = cutAtLine(d, maxBytes - bytes - Buffer.byteLength(marker))
+    if (partial) parts.push(`${partial}${marker}`)
+    bytes = maxBytes
   }
-  return { diff: parts.join(''), truncatedFiles }
+  return { diff: parts.join(''), truncatedFiles, diffBytes: Buffer.byteLength(parts.join('')), totalDiffBytes }
 }
 
 function extractJson(text) {
@@ -193,33 +247,85 @@ export function applyOverrides(findings, overrides) {
 
 function sleepMs(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) }
 
-/** Append entries to the queue file under a short O_EXCL lock; atomic rename; keep the last QUEUE_MAX_ENTRIES. */
-export function appendQueue(queueFile, entries) {
-  if (!entries.length) return
-  const lock = `${queueFile}.lock`
+/** A review queue file that is not JSON / not a queue object: callers must refuse to overwrite it. */
+export class ReviewQueueFormatError extends Error {}
+
+/**
+ * Normalize any on-disk review-queue value to the canonical `{ version: 1, entries, waves }` shape shared by
+ * opus-diff-review (`entries`) and wave-post-review (`waves`). Legacy bare arrays are `entries`; a partial
+ * `{ entries }` / `{ waves }` gains the missing array. Throws ReviewQueueFormatError for non-object values or
+ * non-array `entries` / `waves` (never guessed into an empty history).
+ */
+export function normalizeReviewQueue(value) {
+  if (Array.isArray(value)) return { version: QUEUE_VERSION, entries: value, waves: [] }
+  if (!value || typeof value !== 'object') throw new ReviewQueueFormatError(`expected a JSON object, got ${value === null ? 'null' : typeof value}`)
+  const { entries = [], waves = [] } = value
+  if (!Array.isArray(entries)) throw new ReviewQueueFormatError('"entries" is not an array')
+  if (!Array.isArray(waves)) throw new ReviewQueueFormatError('"waves" is not an array')
+  return { ...value, version: QUEUE_VERSION, entries, waves }
+}
+
+/** Read + normalize a queue file; a missing or blank file is an empty queue. */
+export function readReviewQueue(queueFile) {
+  let raw = ''
+  try { raw = readFileSync(queueFile, 'utf8') } catch (err) { if (err?.code !== 'ENOENT') throw err }
+  if (!raw.trim()) return normalizeReviewQueue({})
+  let value
+  try { value = JSON.parse(raw) } catch (err) { throw new ReviewQueueFormatError(`not valid JSON (${err.message})`) }
+  return normalizeReviewQueue(value)
+}
+
+function acquireQueueLock(lock) {
   const deadline = Date.now() + QUEUE_LOCK_WAIT_MS
-  let fd = -1
-  mkdirSync(dirname(queueFile), { recursive: true, mode: 0o700 })
-  while (fd < 0) {
-    try { fd = openSync(lock, 'wx') } catch (err) {
+  for (;;) {
+    try { return openSync(lock, 'wx') } catch (err) {
       if (err?.code !== 'EEXIST') throw err
       try { if (Date.now() - statSync(lock).mtimeMs > QUEUE_LOCK_STALE_MS) rmSync(lock, { force: true }) } catch { /* lock released concurrently; retry */ }
-      if (Date.now() > deadline) { process.stderr.write(`opus-diff-review: queue lock busy (${lock}); writing unlocked\n`); break }
+      if (Date.now() > deadline) { process.stderr.write(`review-queue: lock busy (${lock}); writing unlocked\n`); return -1 }
       sleepMs(25)
     }
   }
+}
+
+/**
+ * The ONE read-modify-write path for the shared review queue: short O_EXCL lock, read + normalize (preserving
+ * BOTH `entries` and `waves`), `mutate(queue)` in place, bound history (QUEUE_MAX_ENTRIES / QUEUE_MAX_WAVES),
+ * atomic rename. Throws ReviewQueueFormatError (file untouched) when the existing file is corrupt.
+ */
+export function updateReviewQueue(queueFile, mutate) {
+  mkdirSync(dirname(queueFile), { recursive: true, mode: 0o700 })
+  const lock = `${queueFile}.lock`
+  const fd = acquireQueueLock(lock)
   try {
-    let prior = []
-    let raw = ''
-    try { raw = readFileSync(queueFile, 'utf8') } catch (err) { if (err?.code !== 'ENOENT') throw err }
-    if (raw.trim()) {
-      try { prior = JSON.parse(raw).entries } catch (err) { process.stderr.write(`opus-diff-review: queue file unreadable (${err.message}); starting a fresh history\n`) }
-    }
-    const all = [...(Array.isArray(prior) ? prior : []), ...entries].slice(-QUEUE_MAX_ENTRIES)
-    writeFileAtomic(queueFile, `${JSON.stringify({ version: 1, entries: all }, null, 2)}\n`)
+    const queue = readReviewQueue(queueFile)
+    mutate(queue)
+    queue.entries = queue.entries.slice(-QUEUE_MAX_ENTRIES)
+    queue.waves = queue.waves.slice(-QUEUE_MAX_WAVES)
+    writeFileAtomic(queueFile, `${JSON.stringify(queue, null, 2)}\n`)
+    return queue
   } finally {
     if (fd >= 0) { closeSync(fd); rmSync(lock, { force: true }) }
   }
+}
+
+/**
+ * Append gate entries (keeps the last QUEUE_MAX_ENTRIES, preserves `waves`). Never throws for a corrupt queue
+ * file (the merge path must not crash on audit bookkeeping): it refuses to overwrite and warns on stderr.
+ */
+export function appendQueue(queueFile, entries) {
+  if (!entries.length) return null
+  try {
+    return updateReviewQueue(queueFile, (q) => { q.entries.push(...entries) })
+  } catch (err) {
+    if (!(err instanceof ReviewQueueFormatError)) throw err
+    process.stderr.write(`opus-diff-review: review queue ${queueFile} is not a valid queue file (${err.message}); refusing to overwrite, ${entries.length} audit entr${entries.length === 1 ? 'y' : 'ies'} not recorded\n`)
+    return null
+  }
+}
+
+/** Read-only, pinned-model, turn-capped `claude --print` argv for the reviewer. */
+export function claudeReviewArgs() {
+  return ['-p', '--safe-mode', '--tools', REVIEW_TOOLS, '--no-session-persistence', '--model', REVIEW_MODEL, '--max-turns', String(REVIEWER_MAX_TURNS), '--output-format', 'json']
 }
 
 /** Run the reviewer (claude or the KOVO_OPUS_REVIEW_CMD stub) with a hard timeout that kills the process group. */
@@ -228,7 +334,7 @@ export function runReviewer({ cwd, prompt, promptFile, base, head, timeoutSec, e
   const childEnv = { ...env, ...CLAUDE_KILL_SWITCH_ENV, KOVO_REVIEW_PROMPT_FILE: promptFile, KOVO_REVIEW_BASE: base, KOVO_REVIEW_HEAD: head }
   const [cmd, args] = stub
     ? ['bash', ['-c', stub]]
-    : ['claude', ['-p', '--safe-mode', '--tools', REVIEW_TOOLS, '--no-session-persistence', '--model', REVIEW_MODEL, '--output-format', 'json']]
+    : ['claude', claudeReviewArgs()]
   return new Promise((done) => {
     let settled = false
     let out = ''
@@ -265,7 +371,7 @@ export async function runReview({ base, head = 'HEAD', cwd = process.cwd(), time
   const tmp = mkdtempSync(join(tmpdir(), 'kovo-opus-review-'))
   try {
     const promptFile = join(tmp, 'prompt.md')
-    const prompt = buildPrompt({ base: baseSha, head: headSha, files, ...collectDiff(cwd, baseSha, headSha, files) })
+    const prompt = buildPrompt({ base: baseSha, head: headSha, files, diffStat: collectDiffStat(cwd, baseSha, headSha), ...collectDiff(cwd, baseSha, headSha, files) })
     writeFileSync(promptFile, prompt, { mode: 0o600 })
     const rr = await runReviewer({ cwd, prompt, promptFile, base: baseSha, head: headSha, timeoutSec, env })
     let parsed = null
