@@ -73,6 +73,12 @@ function matches(m: BoardMessage, f: Filter) {
   return m.authorHandle === f || m.mentions.includes(f)
 }
 
+/** How close (px) to the bottom the timeline must sit to keep following new posts. */
+export const BOARD_STICK_THRESHOLD_PX = 48
+export function isPinnedToBottom(el: { scrollHeight: number; scrollTop: number; clientHeight: number }): boolean {
+  return el.scrollHeight - el.scrollTop - el.clientHeight <= BOARD_STICK_THRESHOLD_PX
+}
+
 // ---------------------------------------------------------------- unread (Board button badge)
 
 const seen = new Map<string, number>()
@@ -453,11 +459,18 @@ export function BoardPane() {
   const hydrated = useHydrated()
   useEffect(() => { setNow(Date.now()) }, [])
   const scroller = useRef<HTMLDivElement>(null)
+  // Follow-the-tail only while the reader is pinned near the bottom; otherwise count
+  // arrivals into a "N new" pill so live ticks never yank the timeline out from under them.
+  const stickToBottomRef = useRef(true)
+  const forceScrollRef = useRef(false)
+  const lastTailRef = useRef<{ total: number; workerMsgs: boolean; filter: Filter } | null>(null)
+  const [unseen, setUnseen] = useState(0)
   const composer = useRef<HTMLTextAreaElement>(null)
   const board = detail.boardMessages
   const latestSeq = board.reduce((n, m) => Math.max(n, m.seq), 0)
   useEffect(() => { markSeen(r.id, latestSeq) }, [r.id, latestSeq])
-  useEffect(() => { setGoalDraft(r.goal) }, [r.goal])
+  // Live ticks must never clobber an in-progress goal edit.
+  useEffect(() => { if (!editingGoal) setGoalDraft(r.goal) }, [r.goal, editingGoal])
   const hasPendingApprovals = detail.approvals.some(a => a.status === 'pending')
   useEffect(() => {
     if (!hasPendingApprovals) return
@@ -500,9 +513,31 @@ export function BoardPane() {
   }, [board, model.coordinatorMessages])
   const total = items.length + outbox.length
 
-  useLayoutEffect(() => {
+  const scrollToBottom = () => {
     const el = scroller.current
     if (el) el.scrollTop = el.scrollHeight
+    stickToBottomRef.current = true
+    setUnseen(0)
+  }
+  const onTimelineScroll = () => {
+    const el = scroller.current
+    if (!el) return
+    const pinned = isPinnedToBottom(el)
+    stickToBottomRef.current = pinned
+    if (pinned) setUnseen(0)
+  }
+  useLayoutEffect(() => {
+    const prev = lastTailRef.current
+    lastTailRef.current = { total, workerMsgs, filter }
+    // First paint, a filter/toggle the user chose, their own outbox message, or a pinned reader: follow the tail.
+    const viewChanged = !prev || prev.workerMsgs !== workerMsgs || prev.filter !== filter
+    if (viewChanged || forceScrollRef.current || stickToBottomRef.current) {
+      forceScrollRef.current = false
+      scrollToBottom()
+      return
+    }
+    const delta = total - prev.total
+    if (delta !== 0) setUnseen(n => Math.max(0, n + delta))
   }, [total, workerMsgs, filter])
   useEffect(() => { if (nav.chat) composer.current?.focus() }, [nav.chat, nav.chatContext])
   useEffect(() => { setHi(0) }, [mention?.query])
@@ -536,6 +571,7 @@ export function BoardPane() {
     if (!text) return
     const content = ctx ? `[About: ${ctx.label}]\n${text}` : text
     const id = crypto.randomUUID()
+    forceScrollRef.current = true
     setOutbox(o => [...o, { id, content, at: Date.now(), ctx: ctx?.label }])
     setDraft('')
     setMention(null)
@@ -626,7 +662,7 @@ export function BoardPane() {
       <AgentsDropdown members={members} filter={filter} setFilter={setFilter} />
     </div>
     <div className="relative flex min-h-0 flex-1 flex-col before:pointer-events-none before:absolute before:left-0 before:right-2.5 before:top-0 before:z-[1] before:h-[18px] before:bg-gradient-to-b before:from-panel before:to-transparent before:content-['']">
-      <div className="min-h-0 flex-1 overflow-auto" ref={scroller}>
+      <div className="min-h-0 flex-1 overflow-auto" ref={scroller} onScroll={onTimelineScroll} data-testid="board-scroller">
         {model.workerMessages.length > 0 && filter === 'all' && <button
           type="button"
           className="flex h-auto w-full cursor-pointer items-center gap-2 rounded-none border-0 border-b border-line bg-transparent px-4 py-2 text-left font-sans text-[12px] font-normal text-fg-subtle shadow-none hover:bg-hover hover:text-fg"
@@ -673,6 +709,18 @@ export function BoardPane() {
           </div>}
         </div>
       </div>
+      {unseen > 0 && <button
+        type="button"
+        data-testid="board-new-pill"
+        aria-label={`Jump to ${plural(unseen, 'new message')}`}
+        className={cn(
+          'absolute bottom-2.5 left-1/2 z-[2] inline-flex h-auto -translate-x-1/2 items-center gap-1 whitespace-nowrap rounded-full',
+          'border-0 bg-fg px-3 py-1 font-sans text-[11.5px] font-medium leading-4 text-panel shadow-popover hover:bg-fg hover:opacity-90',
+        )}
+        onClick={scrollToBottom}
+      >
+        <span className="num">{`${unseen} new`}</span><span aria-hidden="true">↓</span>
+      </button>}
     </div>
     <div className="relative flex-none border-t border-line px-3 pb-3 pt-2.5" data-testid="board-composer">
       {r.status === 'waiting' ? (
