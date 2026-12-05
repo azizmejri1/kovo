@@ -381,116 +381,22 @@ export class ChainBuilder {
   }
   get lastOrphanHint(): string | undefined { return this._orphanHint }; async prove(opts: ChainProveOptions = {}): Promise<CompositeVerificationResult> { const built = this.build(opts, true), pre = this.ctx._preflightComposite(built); if (pre) return pre; const res = await this.ctx.prove_composite(built); return !res.confirmed && this._orphanHint && !res.reason.includes('disconnected hop') ? { ...res, reason: `${res.reason} | ${this._orphanHint}` } : res }
 }
-/* ── Universal host-settled proofs: ONE claim-recording implementation shared by `VerifyContext` (this staged SDK) and
- * the plain reproducer runtime (`reproducer.ts`), so `ctx.prove.*` / `ctx.promoteCapability` behave identically. ── */
-/** `ctx.prove.<method>` -> `VerifyRpcServer` op (host runs every arm, kernel settles 2x, confirmations persist via `FindingSink`). */
-export const UNIVERSAL_PROVE_OPS = Object.freeze({
-  isolation: 'prove.isolation',
-  mutation: 'prove.mutation',
-  headerContract: 'prove.headerContract',
-  revocation: 'prove.revocation',
-  conservation: 'prove.conservation',
-} as const)
-export type UniversalProveMethod = keyof typeof UNIVERSAL_PROVE_OPS
-export type UniversalProveApi = {
-  readonly [M in UniversalProveMethod]: (input: Record<string, unknown>) => Promise<Record<string, unknown>>
-}
-const UNIVERSAL_PROVE_TIMEOUT_MS: Readonly<Record<UniversalProveMethod, number>> = {
-  isolation: 70_000,
-  mutation: 70_000,
-  headerContract: 90_000,
-  revocation: 90_000,
-  conservation: 120_000,
-}
-/** Host RPC op behind `ctx.promoteCapability` (raw caller-supplied credential strings fail closed host-side). */
-export const PROMOTE_CAPABILITY_RPC_OP = 'promoteCapability'
-export interface PromoteCapabilityInput {
-  exchangeId?: string
-  exchange?: string | { exchangeId?: string } | null
-  leafPath: string
-  target?: 'bearer' | 'header' | 'cookie'
-  name?: string
-  [key: string]: unknown
-}
+/* ── Universal host-settled proofs: ONE claim-recording implementation shared by `VerifyContext` (this staged SDK) and the plain reproducer runtime (`reproducer.ts`), so `ctx.prove.*` / `ctx.promoteCapability` behave identically. ── */ /** `ctx.prove.<method>` -> `VerifyRpcServer` op (host runs every arm, kernel settles 2x, confirmations persist via `FindingSink`). */ export const UNIVERSAL_PROVE_OPS = Object.freeze({ isolation: 'prove.isolation', mutation: 'prove.mutation', headerContract: 'prove.headerContract', revocation: 'prove.revocation', conservation: 'prove.conservation' } as const)
+export type UniversalProveMethod = keyof typeof UNIVERSAL_PROVE_OPS; export type UniversalProveApi = { readonly [M in UniversalProveMethod]: (input: Record<string, unknown>) => Promise<Record<string, unknown>> }; const UNIVERSAL_PROVE_TIMEOUT_MS: Readonly<Record<UniversalProveMethod, number>> = { isolation: 70_000, mutation: 70_000, headerContract: 90_000, revocation: 90_000, conservation: 120_000 }
+/** Host RPC op behind `ctx.promoteCapability` (raw caller-supplied credential strings fail closed host-side). */ export const PROMOTE_CAPABILITY_RPC_OP = 'promoteCapability'
+export interface PromoteCapabilityInput { exchangeId?: string; exchange?: string | { exchangeId?: string } | null; leafPath: string; target?: 'bearer' | 'header' | 'cookie'; name?: string; [key: string]: unknown }
 export interface PromotedArm { readonly arm: string; readonly target: string; readonly sourceExchangeId: string; readonly leafPath: string }
-/** What a proof runtime supplies: its brokered RPC caller and its claim recorder (ok claims kept; failed ones explain the rejection). */
-export interface ProofHost {
-  callRpc(op: string, args: Record<string, unknown>, timeoutMs: number): Promise<unknown>
-  recordProofClaims(ok: boolean, claims: readonly VerifyClaim[]): void
-}
-type ProofResultShape = { ok?: boolean; confirmed?: boolean; claim?: VerifyClaim; claims?: VerifyClaim[] }
-/** Claim-recording proof call: capability-normalized args, hydrated exchange arms, returned claims recorded against the verdict. */
-export async function callProofVia<T extends ProofResultShape>(
-  host: ProofHost, op: string, input: unknown, errMsg: string, timeoutMs: number, hydrateKeys?: readonly string[],
-): Promise<T> {
-  if (!input || typeof input !== 'object') throw new Error(errMsg)
-  const raw = await host.callRpc(op, normalizeProofCapabilities(input) as Record<string, unknown>, timeoutMs) as Record<string, unknown>
-  const res = (hydrateKeys ? hydrateFields(raw, hydrateKeys) : raw) as unknown as T
-  host.recordProofClaims(res.ok !== false && res.confirmed !== false, Array.isArray(res.claims) ? res.claims : res.claim ? [res.claim] : [])
-  return res
-}
-/** Persisted-mutation proof (`prove_persisted_mutation` / `ctx.prove.mutation`): route aliases, client `expectDelta` fn, claim recording. */
-export async function provePersistedMutationVia(
-  host: ProofHost,
-  input: PersistedMutationInput | Record<string, unknown>,
-  op = 'prove.persistedMutation',
-  errMsg = 'prove_persisted_mutation requires { readRoute, mutation, fieldPath, expectDelta }.',
-): Promise<PersistedMutationProof> {
-  if (!input || typeof input !== 'object') throw new Error(errMsg)
-  const raw = input as Record<string, unknown>, expectFn = typeof raw.expectDelta === 'function' ? raw.expectDelta : null
-  const payload: Record<string, unknown> = { ...raw }
-  if (payload.mutation === undefined && payload.write === undefined) {
-    const m = raw.mutate ?? raw.mutationRoute ?? raw.writeRoute ?? raw.mutationTarget; if (m !== undefined) payload.mutation = m
-  }
-  if (payload.readRoute === undefined && payload.read_route === undefined) {
-    const hasWrite = payload.mutation !== undefined || payload.write !== undefined
-    const rr = raw.read ?? raw.beforeRoute ?? raw.readTarget ?? (hasWrite ? raw.route : undefined)
-    if (rr !== undefined) payload.readRoute = rr
-  }
-  if (expectFn) { delete payload.expectDelta; payload.hasCustomExpectFn = true }
-  const wire = await host.callRpc(op, normalizeProofCapabilities(payload) as Record<string, unknown>, 70_000) as Record<string, unknown>
-  const res = hydrateFields(wire, ['before', 'mutation', 'after']) as unknown as PersistedMutationProof
-  if (expectFn && !Boolean(expectFn(res.delta.before, res.delta.after, res.delta))) {
-    if (res.claim) host.recordProofClaims(false, [res.claim])
-    const missingEvidence = [...new Set([...res.missingEvidence, 'expected_delta'])]
-    return { ...res, ok: false, confirmed: false, expectationMatched: false, rejectedBy: res.rejectedBy ?? 'impact', missingEvidence }
-  }
-  if (res.claim) host.recordProofClaims(res.ok !== false && res.confirmed !== false, [res.claim])
-  return res
-}
-/** `ctx.prove.*`: `isolation` / `mutation` take the claim-recording proof paths; the rest forward capability-normalized args. */
-export function createUniversalProveApi(host: ProofHost): UniversalProveApi {
-  const argObject = (m: UniversalProveMethod, i: unknown): Record<string, unknown> => {
-    if (!i || typeof i !== 'object' || Array.isArray(i)) throw new Error(`ctx.prove.${m} requires an argument object.`)
-    return i as Record<string, unknown>
-  }
-  const forward = (m: UniversalProveMethod) => async (i: Record<string, unknown>): Promise<Record<string, unknown>> => {
-    const args = normalizeProofCapabilities(argObject(m, i)) as Record<string, unknown>
-    return await host.callRpc(UNIVERSAL_PROVE_OPS[m], args, UNIVERSAL_PROVE_TIMEOUT_MS[m]) as Record<string, unknown>
-  }
-  return Object.freeze({
-    isolation: async i => await callProofVia<Record<string, unknown>>(host, UNIVERSAL_PROVE_OPS.isolation, argObject('isolation', i),
-      'ctx.prove.isolation requires { route, probePersona|probeArm }.', UNIVERSAL_PROVE_TIMEOUT_MS.isolation, ['control', 'probe']),
-    mutation: async i => await provePersistedMutationVia(host, argObject('mutation', i), UNIVERSAL_PROVE_OPS.mutation,
-      'ctx.prove.mutation requires { readRoute, mutation, fieldPath }.') as unknown as Record<string, unknown>,
-    headerContract: forward('headerContract'),
-    revocation: forward('revocation'),
-    conservation: forward('conservation'),
-  })
-}
-/** `ctx.promoteCapability`: bind a credential leaf from a host-recorded exchange as a promoted arm (`exchangeId` or `exchange`). */
-export async function promoteCapabilityVia(host: ProofHost, input: PromoteCapabilityInput): Promise<PromotedArm> {
-  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('ctx.promoteCapability requires { exchangeId, leafPath }.')
-  const { exchange, ...rest } = input, exchangeId = rest.exchangeId ?? (typeof exchange === 'string' ? exchange : exchange?.exchangeId)
-  return await host.callRpc(PROMOTE_CAPABILITY_RPC_OP, { ...rest, ...(exchangeId ? { exchangeId } : {}) }, 30_000) as PromotedArm
-}
+/** What a proof runtime supplies: its brokered RPC caller and its claim recorder (ok claims kept; failed ones explain the rejection). */ export interface ProofHost { callRpc(op: string, args: Record<string, unknown>, timeoutMs: number): Promise<unknown>; recordProofClaims(ok: boolean, claims: readonly VerifyClaim[]): void }; type ProofResultShape = { ok?: boolean; confirmed?: boolean; claim?: VerifyClaim; claims?: VerifyClaim[] }
+/** Claim-recording proof call: capability-normalized args, hydrated exchange arms, returned claims recorded against the verdict. */ export async function callProofVia<T extends ProofResultShape>(host: ProofHost, op: string, input: unknown, errMsg: string, timeoutMs: number, hydrateKeys?: readonly string[]): Promise<T> { if (!input || typeof input !== 'object') throw new Error(errMsg); const raw = await host.callRpc(op, normalizeProofCapabilities(input) as Record<string, unknown>, timeoutMs) as Record<string, unknown>, res = (hydrateKeys ? hydrateFields(raw, hydrateKeys) : raw) as unknown as T; host.recordProofClaims(res.ok !== false && res.confirmed !== false, Array.isArray(res.claims) ? res.claims : res.claim ? [res.claim] : []); return res }
+/** Persisted-mutation proof (`prove_persisted_mutation` / `ctx.prove.mutation`): route aliases, client `expectDelta` fn, claim recording. */ export async function provePersistedMutationVia(host: ProofHost, input: PersistedMutationInput | Record<string, unknown>, op = 'prove.persistedMutation', errMsg = 'prove_persisted_mutation requires { readRoute, mutation, fieldPath, expectDelta }.'): Promise<PersistedMutationProof> { if (!input || typeof input !== 'object') throw new Error(errMsg); const raw = input as Record<string, unknown>, expectFn = typeof raw.expectDelta === 'function' ? raw.expectDelta : null, payload: Record<string, unknown> = { ...raw }; if (payload.mutation === undefined && payload.write === undefined) { const m = raw.mutate ?? raw.mutationRoute ?? raw.writeRoute ?? raw.mutationTarget; if (m !== undefined) payload.mutation = m }; if (payload.readRoute === undefined && payload.read_route === undefined) { const rr = raw.read ?? raw.beforeRoute ?? raw.readTarget ?? (payload.mutation !== undefined || payload.write !== undefined ? raw.route : undefined); if (rr !== undefined) payload.readRoute = rr }; if (expectFn) { delete payload.expectDelta; payload.hasCustomExpectFn = true }; const res = hydrateFields(await host.callRpc(op, normalizeProofCapabilities(payload) as Record<string, unknown>, 70_000) as Record<string, unknown>, ['before', 'mutation', 'after']) as unknown as PersistedMutationProof; if (expectFn && !Boolean(expectFn(res.delta.before, res.delta.after, res.delta))) { if (res.claim) host.recordProofClaims(false, [res.claim]); return { ...res, ok: false, confirmed: false, expectationMatched: false, rejectedBy: res.rejectedBy ?? 'impact', missingEvidence: [...new Set([...res.missingEvidence, 'expected_delta'])] } }; if (res.claim) host.recordProofClaims(res.ok !== false && res.confirmed !== false, [res.claim]); return res }
+/** `ctx.prove.*`: `isolation` / `mutation` take the claim-recording proof paths; the rest forward capability-normalized args. */ export function createUniversalProveApi(host: ProofHost): UniversalProveApi { const argObject = (m: UniversalProveMethod, i: unknown): Record<string, unknown> => { if (!i || typeof i !== 'object' || Array.isArray(i)) throw new Error(`ctx.prove.${m} requires an argument object.`); return i as Record<string, unknown> }; const forward = (m: UniversalProveMethod) => async (i: Record<string, unknown>): Promise<Record<string, unknown>> => await host.callRpc(UNIVERSAL_PROVE_OPS[m], normalizeProofCapabilities(argObject(m, i)) as Record<string, unknown>, UNIVERSAL_PROVE_TIMEOUT_MS[m]) as Record<string, unknown>; return Object.freeze({ isolation: async i => await callProofVia<Record<string, unknown>>(host, UNIVERSAL_PROVE_OPS.isolation, argObject('isolation', i), 'ctx.prove.isolation requires { route, probePersona|probeArm }.', UNIVERSAL_PROVE_TIMEOUT_MS.isolation, ['control', 'probe']), mutation: async i => await provePersistedMutationVia(host, argObject('mutation', i), UNIVERSAL_PROVE_OPS.mutation, 'ctx.prove.mutation requires { readRoute, mutation, fieldPath }.') as unknown as Record<string, unknown>, headerContract: forward('headerContract'), revocation: forward('revocation'), conservation: forward('conservation'), }) }
+/** `ctx.promoteCapability`: bind a credential leaf from a host-recorded exchange as a promoted arm (`exchangeId` or `exchange`). */ export async function promoteCapabilityVia(host: ProofHost, input: PromoteCapabilityInput): Promise<PromotedArm> { if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('ctx.promoteCapability requires { exchangeId, leafPath }.'); const { exchange, ...rest } = input, exchangeId = rest.exchangeId ?? (typeof exchange === 'string' ? exchange : exchange?.exchangeId); return await host.callRpc(PROMOTE_CAPABILITY_RPC_OP, { ...rest, ...(exchangeId ? { exchangeId } : {}) }, 30_000) as PromotedArm }
 export class VerifyContext {
   readonly nonce: string; readonly runId: string; readonly targetOrigins: string[]; readonly targetOrigin: string; readonly sdkVersion: string
   readonly claims: VerifyClaim[] = []; readonly expect: Expectations; readonly assert: Expectations
   private readonly defaultOrigin: string | undefined; private readonly transport: RpcTransport
   /** `ctx.http(target, opts)` + `.request/.send/.get/.post/.put/.patch/.delete/.head/.options` (see `HttpApi`); every form funnels through `httpCall`. */ readonly http: HttpApi = makeHttpApi((input, options) => this.httpCall(input, options))
-  private _prove: UniversalProveApi | undefined
-  private _lastRpcOp: string | null = null; private _lastFailedClaims: VerifyClaim[] = []; private _lastPreflightError: { rejectedBy: string; reason: string; evidence?: Record<string, unknown> } | null = null
+  private _prove: UniversalProveApi | undefined; private _lastRpcOp: string | null = null; private _lastFailedClaims: VerifyClaim[] = []; private _lastPreflightError: { rejectedBy: string; reason: string; evidence?: Record<string, unknown> } | null = null
   private readonly _setupLog: SetupMutation[] = []; private _setupSeq = 0; private readonly _sdkPreflight: SdkPreflightRecord[] = []; private readonly _hopStack: HopRecorder[] = []; private readonly _capOrigins = new Map<string, string>(); private readonly _capNoDefaultHeader = new Set<string>(); private readonly _exMeta = new Map<string, ExSealDiag>(); private readonly _exCarryover = new Map<string, string>()
   constructor() {
     const context = readContext()
@@ -691,21 +597,10 @@ export class VerifyContext {
   }
   oob_create(label = 'oob', origin?: string): Promise<OobHandle> { return this.oob.mint(label, origin) }; oob_mint(label = 'oob', origin?: string): Promise<OobHandle> { return this.oob.mint(label, origin) }
   oob_poll(handle: OobHandle | string, opts?: number | { timeoutMs?: number; immediateMs?: number }): Promise<OobCheck> { return this.oob.wait(handle, opts) }; oob_check(handle: OobHandle | string): Promise<OobCheck> { return this.oob.check(handle) }
-  private get proofHost(): ProofHost {
-    return {
-      callRpc: (op, args, timeoutMs) => this.callRpc(op, args, timeoutMs),
-      recordProofClaims: (ok, claims) => this.recordProofClaims(ok, claims),
-    }
-  }
-  private callProof<T extends ProofResultShape>(
-    op: string, input: unknown, errMsg: string, timeoutMs: number, hydrateKeys?: readonly string[],
-  ): Promise<T> {
-    return callProofVia<T>(this.proofHost, op, input, errMsg, timeoutMs, hydrateKeys)
-  }
+  private get proofHost(): ProofHost { return { callRpc: (op, args, timeoutMs) => this.callRpc(op, args, timeoutMs), recordProofClaims: (ok, claims) => this.recordProofClaims(ok, claims) } }
+  private callProof<T extends ProofResultShape>(op: string, input: unknown, errMsg: string, timeoutMs: number, hydrateKeys?: readonly string[]): Promise<T> { return callProofVia<T>(this.proofHost, op, input, errMsg, timeoutMs, hydrateKeys) }
   prove_access_boundary(input: AccessBoundaryInput | Record<string, unknown>): Promise<AccessBoundaryProof> { return this.callProof<AccessBoundaryProof>('prove.accessBoundary', input, 'prove_access_boundary requires { controlPersona?, probePersona?, route, method?, boundaryClass?, vulnClass?, expectControlDenied? }.', 70_000, ['control', 'probe']) }
-  prove_persisted_mutation(input: PersistedMutationInput | Record<string, unknown>): Promise<PersistedMutationProof> {
-    return provePersistedMutationVia(this.proofHost, input)
-  }
+  prove_persisted_mutation(input: PersistedMutationInput | Record<string, unknown>): Promise<PersistedMutationProof> { return provePersistedMutationVia(this.proofHost, input) }
   /** Universal host-settled `ctx.prove.*` + `ctx.promoteCapability` (same implementation as the plain reproducer runtime). */
   get prove(): UniversalProveApi { return this._prove ??= createUniversalProveApi(this.proofHost) }
   promoteCapability(input: PromoteCapabilityInput): Promise<PromotedArm> { return promoteCapabilityVia(this.proofHost, input) }
