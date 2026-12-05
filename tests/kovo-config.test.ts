@@ -50,6 +50,7 @@ describe('KovoConfig schema', () => {
       allowLocalLab: true,
       allowedPorts: [8443, 3000],
       dataDir: '/data',
+      dockerHost: null,
     })
     assert.deepEqual(config.operational.targetLoad, {
       externalIpMaxRps: 12,
@@ -96,6 +97,7 @@ describe('KovoConfig schema', () => {
     assert.equal(config.safety.allowLocalLab, false)
     assert.deepEqual(config.safety.allowedPorts, [])
     assert.equal(config.safety.dataDir, '.kovo')
+    assert.equal(config.safety.dockerHost, null)
     assert.deepEqual(config.operational.targetLoad, {})
   })
 
