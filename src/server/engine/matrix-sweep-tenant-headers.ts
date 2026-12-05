@@ -40,7 +40,9 @@ const SKIP_DIRS: ReadonlySet<string> = new Set([
   'tmp', '__pycache__', '.venv', 'test', 'tests', '__tests__', 'spec', 'fixtures',
 ])
 const SCAN_EXTS: ReadonlySet<string> = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.rb', '.py'])
-// Wall-clock / OOM bound on the bounded tenant-header source scan (monorepos exceed the old 400-file micro-cap).
+// Physical DoS/OOM ceiling on the tenant-header source walk, not a recall knob: bounds the resident path list
+// (<= 10k strings) and the sequential stat+read work (<= 10k files x MAX_FILE_BYTES scanned, one file resident at a
+// time) on hostile/vendored trees. Monorepos fit comfortably (the old 400-file micro-cap is retired).
 // kovo-cap: physical:TENANT_HEADER_SCAN_OOM_GUARD
 const MAX_SCAN_FILES = 10_000
 const MAX_SCAN_DEPTH = 8

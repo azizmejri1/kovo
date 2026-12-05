@@ -75,8 +75,12 @@ const RUNTIME_MARKERS = words(`/_next/=nextjs-app+nextjs-pages __NEXT_DATA__=nex
 })
 const REPO_MARKERS = words('.git package.json pnpm-workspace.yaml go.mod pyproject.toml Cargo.toml')
 const MIN_DEPLOY_SCORE = 2
+// Physical readdir/stat ceiling per unit for the route-token walk (hostile/vendored trees); tokens only score a unit,
+// so exhausting it never drops a unit from scope.
 // kovo-cap: physical:WORKSPACE_SCOPE_READDIR_GUARD
 const MAX_ROUTE_DIR_ENTRIES = 2_000
+/** `app/<group>/<segment>`: deeper levels are params / leaf files that never discriminate one unit from another. */
+const MAX_ROUTE_TOKEN_DEPTH = 2
 // kovo-cap: physical:WORKSPACE_SCOPE_DEPLOY_CONFIG_READ_GUARD
 const MAX_DEPLOY_CONFIG_BYTES = 256 * 1024
 
@@ -116,6 +120,7 @@ function unitRouteTokens(absRoot: string): Set<string> {
   let budget = MAX_ROUTE_DIR_ENTRIES
   const visit = (dir: string, depth: number): void => {
     for (const entry of listDir(dir)) {
+      // kovo-cap: physical:WORKSPACE_SCOPE_READDIR_GUARD
       if (--budget < 0) return
       if (entry.name.startsWith('.') || entry.name === 'node_modules') continue
       const stem = entry.name
@@ -123,7 +128,8 @@ function unitRouteTokens(absRoot: string): Set<string> {
         .replace(/^[[$_@(]+|[\])]+$/g, '')
         .toLowerCase()
       if (!GENERIC_SEGMENTS.has(stem)) tokens.add(stem)
-      if (depth < 2 && entry.isDirectory()) visit(join(dir, entry.name), depth + 1)
+      if (depth < MAX_ROUTE_TOKEN_DEPTH && entry.isDirectory())
+        visit(join(dir, entry.name), depth + 1)
     }
   }
   for (const rel of ROUTE_DIRS) visit(join(absRoot, rel), 0)
