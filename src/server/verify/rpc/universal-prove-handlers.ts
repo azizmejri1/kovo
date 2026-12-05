@@ -606,14 +606,22 @@ async function settleRounds(
   const last = rounds.at(-1)!.verdict
   const sink = confirmed ? host.findingSink : undefined
   // A sink-bound confirmation cites persisted `broker_exchanges` ids; script-only verdicts keep transcript ids.
-  const idMap = sink ? persistCitedExchanges(host, rounds.flatMap(r => r.exchangeIds)) : null
+  const idMap = sink
+    ? persistCitedExchanges(
+        host,
+        rounds.flatMap(r => r.exchangeIds),
+      )
+    : null
   const cite = (ids: readonly string[]): string[] =>
     idMap ? [...new Set(ids.flatMap(id => idMap.get(id) ?? []))] : [...ids]
   const receipt: UniversalReceipt | null = confirmed
     ? {
         oracleId: last.oracleId,
         subRule: last.subRule,
-        rounds: rounds.map(r => ({ exchangeIds: cite(r.exchangeIds), evidence: r.verdict.evidence })),
+        rounds: rounds.map(r => ({
+          exchangeIds: cite(r.exchangeIds),
+          evidence: r.verdict.evidence,
+        })),
       }
     : null
   const receiptSha256 = receipt

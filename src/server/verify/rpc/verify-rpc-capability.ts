@@ -127,7 +127,9 @@ export abstract class VerifyRpcCapabilityBase extends VerifyRpcAsyncPollBase {
     if (!recorder || !wire) return null
     const record = this.transcript.get(exchangeId)
     const respHeaders = this.rawResponseHeaders.get(exchangeId) ?? {}
-    const mediaType = Object.entries(respHeaders).find(([k]) => k.toLowerCase() === 'content-type')?.[1]
+    const mediaType = Object.entries(respHeaders).find(
+      ([k]) => k.toLowerCase() === 'content-type',
+    )?.[1]
     return recorder.record({
       origin: wire.origin,
       method: wire.method,

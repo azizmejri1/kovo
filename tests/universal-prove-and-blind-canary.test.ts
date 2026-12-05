@@ -581,7 +581,12 @@ test('prove.headerContract: a sink-persisted finding cites only persisted broker
     findingSink: sink,
     exchangeRecorder: {
       record: exchange =>
-        recordWireExchange(storage, { run, assignmentId: 'a-universal-persist', exchange, secrets: [] }),
+        recordWireExchange(storage, {
+          run,
+          assignmentId: 'a-universal-persist',
+          exchange,
+          secrets: [],
+        }),
     },
   })
   await s.start()
@@ -595,10 +600,7 @@ test('prove.headerContract: a sink-persisted finding cites only persisted broker
     assert.equal(res.result?.confirmed, true, String(res.result?.rejectedBy))
     assert.equal(sinkCalls.length, before + 1)
     const outcome = sinkCalls.at(-1)!
-    const cited = [
-      ...(outcome.finding.exchangeIds ?? []),
-      ...outcome.receipt.receipt.exchangeIds,
-    ]
+    const cited = [...(outcome.finding.exchangeIds ?? []), ...outcome.receipt.receipt.exchangeIds]
     assert.ok(cited.length >= 2, 'control + variant exchanges cited across both rounds')
     for (const id of cited) {
       assert.ok(stored.has(id), `exchange ${id} must resolve to a persisted broker exchange`)
