@@ -30,7 +30,7 @@ import { injectUniversalParam, type ProbeDifferentialRequest } from '../src/serv
 import { type DifferentialResult, probeDifferential } from '../src/server/surface-engine.ts'
 import { brokerFloorRecipeDeps, floorRecipe, runFloorRecipe, wiredRecipeForSpecKind } from '../src/server/verify/floor/floor-recipes.ts'
 import type { BooleanOrTimingArgs } from '../src/server/verify/floor/floor-recipes.ts'
-import { floorTimingTokens } from '../src/server/verify/floor/floor-timing-construct.ts'
+import { floorTimingTokens, isFloorTimingDialect } from '../src/server/verify/floor/floor-timing-construct.ts'
 import { withEnv } from './helpers/with-env.ts'
 
 describe('capability misses and their general primitives (formerly v7-capability-misses)', () => {
@@ -68,9 +68,10 @@ describe('capability misses and their general primitives (formerly v7-capability
   })
 
   describe('capability-misses: blind SQLi timing follow-up', () => {
-    test('sql_time_diff is wired to the timing recipe and the sqlite delay token is a heavy query', () => {
+    test('sql_time_diff is wired to the timing recipe and only linear sleep dialects mint delay tokens', () => {
       assert.equal(wiredRecipeForSpecKind('sql_time_diff', 'sqli'), 'boolean_or_timing')
-      assert.ok(floorTimingTokens('sqlite', 2500)!.delayToken.startsWith('RANDOMBLOB('))
+      assert.ok(floorTimingTokens('postgres', 2500)!.delayToken.startsWith('pg_sleep('))
+      assert.equal(isFloorTimingDialect('sqlite'), false, 'C13 timing-dose bans the non-linear SQLite busy-wait')
     })
   })
 

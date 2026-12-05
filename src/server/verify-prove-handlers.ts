@@ -39,6 +39,16 @@ import {
   paramMapFromArmArgs,
   checkArmIdentityParity,
 } from './verify/inline/verify-prove-handlers-shared.ts'
+import {
+  computeExprCustodyRequest,
+  computeExprVulnClassOf,
+  custodyExchangeOf,
+  custodyMissingEvidence,
+  dispatchNonAuthzCustody,
+  queryDiffCustodyRequest,
+  queryDiffVulnClassOf,
+  timingDoseCustodyRequest,
+} from './verify/inline/non-authz-dispatch.ts'
 
 export type { ProveHandlerHost, ProveHttpExchangeResult, ProveHttpExchangeStamps } from './verify/inline/verify-prove-handlers-shared.ts'
 export { handleProveAccessBoundary, handleProvePersistedMutation } from './verify/inline/verify-prove-handlers-boundary.ts'
@@ -269,51 +279,90 @@ export async function handleProveDifferential(host: ProveHandlerHost, args: Reco
   const controlIds = controlExchanges.map(ex => ex.exchangeId)
   const variantIds = variantExchanges.map(ex => ex.exchangeId)
 
-  if (mode === 'timing') {
-    const maxPValue = Number(args.maxPValue ?? args.max_p_value ?? 0.05)
-    const statusSet = new Set([...controlExchanges, ...variantExchanges].map(ex => ex.status))
-    const statusParity = statusSet.size === 1
-    const claim: Extract<VerifyClaim, { kind: 'timing' }> & {
-      hostMintedTimingChallengeId?: string
-      vulnClass?: string
-    } = {
-      kind: 'timing',
-      controlIds,
-      variantIds,
-      minPairs: rounds,
-      maxPValue,
-      ...(timingChallenge ? {
-        hostMintedTimingChallengeId: timingChallenge.challengeId,
-        vulnClass: derivedTimingVulnClassForFamily(timingChallenge.family),
-      } : {}),
-      ...(message ? { message } : {}),
-    }
-    const check = evaluateClaim(host.transcript, claim, { factLog: HostFactLog.fromTranscriptStore(host.transcript, { runId: host.runId }) })
-    const missing = new Set<string>(check.passed ? [] : describeMissingEvidence(check))
-    if (!statusParity) missing.add('timing_status_parity')
-    if (!timingChallenge) missing.add('host_minted_timing_challenge')
-    const missingEvidence = [...missing]
-    const ok = check.passed && statusParity && Boolean(timingChallenge) && missingEvidence.length === 0
-    return host.scrubRecord({
-      ok,
-      confirmed: ok,
-      mode: 'timing',
-      endpoint: variantExchanges[0]?.pathAndQuery ?? null,
-      controlIds,
-      variantIds,
-      claim,
-      ...(timingChallenge ? { hostTimingChallenge: timingChallenge, derivedVulnClass: derivedTimingVulnClassForFamily(timingChallenge.family) } : {}),
-      stats: { ...(check.observed ?? {}), statusParity, differingParam: parity.differingParam },
-      exchanges: { control: controlExchanges, variant: variantExchanges },
-      rejectedBy: ok ? null : 'timing',
-      missingEvidence,
-      transcriptSummary: [
-        ...controlExchanges.map(ex => proofEntry('control', ex, `timing ${ex.durationMs}ms`)),
-        ...variantExchanges.map(ex => proofEntry('probe', ex, `timing ${ex.durationMs}ms`)),
-      ],
-    })
+  const arms: DifferentialArms = {
+    host, args, rounds, message, differingParam: parity.differingParam,
+    controlExchanges, variantExchanges, baselineExchanges, controlIds, variantIds,
   }
+  if (mode === 'timing') return finishTimingDifferential(arms, timingChallenge)
+  return finishBooleanDifferential(arms, boolParity, booleanPair)
+}
 
+interface DifferentialArms {
+  readonly host: ProveHandlerHost
+  readonly args: Record<string, unknown>
+  readonly rounds: number
+  readonly message: string | undefined
+  readonly differingParam: string
+  readonly controlExchanges: readonly ProveHttpExchangeResult[]
+  readonly variantExchanges: readonly ProveHttpExchangeResult[]
+  readonly baselineExchanges: readonly ProveHttpExchangeResult[]
+  readonly controlIds: string[]
+  readonly variantIds: string[]
+}
+
+/** `prove.boolean_or_timing_diff` timing verdict over the host-timed control/variant arms. */
+function finishTimingDifferential(a: DifferentialArms, timingChallenge: HostMintedTimingChallenge | null): unknown {
+  const { host, args, rounds, message, controlExchanges, variantExchanges, controlIds, variantIds } = a
+
+  const maxPValue = Number(args.maxPValue ?? args.max_p_value ?? 0.05)
+  const statusSet = new Set([...controlExchanges, ...variantExchanges].map(ex => ex.status))
+  const statusParity = statusSet.size === 1
+  const claim: Extract<VerifyClaim, { kind: 'timing' }> & {
+    hostMintedTimingChallengeId?: string
+    vulnClass?: string
+  } = {
+    kind: 'timing',
+    controlIds,
+    variantIds,
+    minPairs: rounds,
+    maxPValue,
+    ...(timingChallenge ? {
+      hostMintedTimingChallengeId: timingChallenge.challengeId,
+      vulnClass: derivedTimingVulnClassForFamily(timingChallenge.family),
+    } : {}),
+    ...(message ? { message } : {}),
+  }
+  const check = evaluateClaim(host.transcript, claim, { factLog: HostFactLog.fromTranscriptStore(host.transcript, { runId: host.runId }) })
+  const missing = new Set<string>(check.passed ? [] : describeMissingEvidence(check))
+  if (!statusParity) missing.add('timing_status_parity')
+  if (!timingChallenge) missing.add('host_minted_timing_challenge')
+  const missingEvidence = [...missing]
+  const ok = check.passed && statusParity && Boolean(timingChallenge) && missingEvidence.length === 0
+  // C13 S5 shadow: relay the multi-dose kernel verdict over the host-timed arms (non-gating until the seam
+  // collects >= 3 interleaved doses); its `missingEvidence` names the dose-response facts still absent.
+  const doseOf = (s: number) => (ex: ProveHttpExchangeResult) =>
+    ({ doseSeconds: s, exchangeId: ex.exchangeId, durationMs: ex.durationMs })
+  const kernelCustody = timingChallenge ? dispatchNonAuthzCustody(timingDoseCustodyRequest(host.transcript, timingChallenge.family, [
+    ...controlExchanges.map(doseOf(0)), ...variantExchanges.map(doseOf(timingChallenge.delayMs / 1000)),
+  ])) : null
+  return host.scrubRecord({
+    ok,
+    confirmed: ok,
+    ...(kernelCustody ? { kernelCustody } : {}),
+    mode: 'timing',
+    endpoint: variantExchanges[0]?.pathAndQuery ?? null,
+    controlIds,
+    variantIds,
+    claim,
+    ...(timingChallenge ? { hostTimingChallenge: timingChallenge, derivedVulnClass: derivedTimingVulnClassForFamily(timingChallenge.family) } : {}),
+    stats: { ...(check.observed ?? {}), statusParity, differingParam: a.differingParam },
+    exchanges: { control: controlExchanges, variant: variantExchanges },
+    rejectedBy: ok ? null : 'timing',
+    missingEvidence,
+    transcriptSummary: [
+      ...controlExchanges.map(ex => proofEntry('control', ex, `timing ${ex.durationMs}ms`)),
+      ...variantExchanges.map(ex => proofEntry('probe', ex, `timing ${ex.durationMs}ms`)),
+    ],
+  })
+}
+
+/** `prove.boolean_or_timing_diff` boolean verdict (structural diff + baseline + query-differential custody). */
+function finishBooleanDifferential(
+  a: DifferentialArms,
+  boolParity: ReturnType<typeof verifyBooleanArmBaseParity> | null,
+  booleanPair: HostMintedBooleanPairChallenge | null,
+): unknown {
+  const { host, args, rounds, message, controlExchanges, variantExchanges, baselineExchanges, controlIds, variantIds } = a
   const minDeltaTokens = Number(args.minDeltaTokens ?? args.min_delta_tokens ?? args.minSimilarityDelta ?? args.min_similarity_delta ?? 1)
   const maxSimilarity = Number(args.maxSimilarity ?? args.max_similarity ?? 1)
   const claim: Extract<VerifyClaim, { kind: 'structural_diff' }> = {
@@ -341,12 +390,23 @@ export async function handleProveDifferential(host: ProveHandlerHost, args: Reco
     const trueMatchesBase = stableBase && structuralDiffNormalized(normBase[0]!, trueBodies[0]!).normalizedEqual
     baselineOk = trueMatchesBase
   }
+  // C13 S5: with a host-minted pair AND a baseline arm, the pure query-differential kernel oracle must also confirm.
+  const custodyEx = (ex: ProveHttpExchangeResult) => custodyExchangeOf(host.transcript, ex)
+  const controlIsTrue = boolParity?.ok === true && boolParity.controlTruth === true
+  const queryCustody = booleanPair && baselineExchanges[0] ? queryDiffCustodyRequest({
+    vulnClass: queryDiffVulnClassOf(typeof args.vulnClass === 'string' ? args.vulnClass : undefined),
+    baseline: custodyEx(baselineExchanges[0]),
+    trueArms: (controlIsTrue ? controlExchanges : variantExchanges).map(custodyEx),
+    falseArms: (controlIsTrue ? variantExchanges : controlExchanges).map(custodyEx),
+  }) : null
+  const kernelCustody = queryCustody ? dispatchNonAuthzCustody(queryCustody) : null
   const check = evaluateClaim(host.transcript, claim, { factLog: HostFactLog.fromTranscriptStore(host.transcript, { runId: host.runId }) })
   const obs = check.observed ?? {}
-  const ok = workerDiff.passed && check.passed && baselineOk
+  const ok = workerDiff.passed && check.passed && baselineOk && kernelCustody?.confirmed !== false
   const missing = new Set<string>(check.passed ? [] : describeMissingEvidence(check))
   if (!workerDiff.passed) missing.add(workerDiff.stableDeltaCount === 0 ? 'stable_variant_delta' : 'arm_differential')
   if (!baselineOk) missing.add('boolean_true_matches_baseline')
+  if (kernelCustody && !kernelCustody.confirmed) missing.add(custodyMissingEvidence(kernelCustody))
   const missingEvidence = ok ? [] : [...missing]
   return host.scrubRecord({
     ok,
@@ -357,6 +417,7 @@ export async function handleProveDifferential(host: ProveHandlerHost, args: Reco
     variantIds,
     ...(baselineExchanges.length > 0 ? { baselineIds: baselineExchanges.map(ex => ex.exchangeId) } : {}),
     ...(booleanPair ? { hostBooleanPair: booleanPair } : {}),
+    ...(kernelCustody ? { kernelCustody } : {}),
     claim,
     stats: {
       stableDeltaCount: workerDiff.stableDeltaCount,
@@ -365,7 +426,7 @@ export async function handleProveDifferential(host: ProveHandlerHost, args: Reco
       rounds,
       stableControl: workerDiff.stableControl,
       stableVariant: workerDiff.stableVariant,
-      differingParam: parity.differingParam,
+      differingParam: a.differingParam,
       ...(boolParity?.ok && boolParity.sharedBase !== null ? { sharedBase: boolParity.sharedBase } : {}),
       ...(baselineExchanges.length > 0 ? { baselineMatchesTrue: baselineOk } : {}),
     },
@@ -383,7 +444,6 @@ export async function handleProveDifferential(host: ProveHandlerHost, args: Reco
     ],
   })
 }
-
 
 export async function handleProveInjection(host: ProveHandlerHost, args: Record<string, unknown>, nonce: string): Promise<unknown> {
   const baseRoute = args.url ?? args.path ?? args.pathAndQuery ?? args.endpoint ?? args.route
@@ -500,9 +560,18 @@ export async function handleProveInjection(host: ProveHandlerHost, args: Record<
     const crossIsolated = !rawProbe1.includes(ch2.expectedOutput) && !rawProbe2.includes(ch1.expectedOutput)
     const varying = ch1.expectedOutput !== ch2.expectedOutput
     const all2xx = [control, control2, probe1, probe2].every(ex => ex.status >= 200 && ex.status < 300)
+    // C13 S5: the pure compute-expr kernel oracle is the confirming authority (benign literal = control's slot value).
+    const custodyEx = (ex: ProveHttpExchangeResult) => custodyExchangeOf(host.transcript, ex)
+    const kernelCustody = dispatchNonAuthzCustody(computeExprCustodyRequest({
+      vulnClass: computeExprVulnClassOf(family),
+      benignLiteral: paramMapFromArmArgs(controlArgs)[parity1.differingParam] ?? '',
+      control: custodyEx(control),
+      challenges: [{ ...ch1, exchange: custodyEx(probe1) }, { ...ch2, exchange: custodyEx(probe2) }],
+    }))
     const missing = new Set<string>()
     if (!all2xx) missing.add('control_and_probe_2xx')
     if (!varying) missing.add('varying_host_operands')
+    if (!kernelCustody.confirmed) missing.add(custodyMissingEvidence(kernelCustody))
     if (!check1.ok || !check2.ok || !crossIsolated) {
       const reasons = `${check1.reason} ${check2.reason}`
       if (/malformed escape/i.test(reasons)) missing.add('clean_request_carrier')
@@ -534,6 +603,7 @@ export async function handleProveInjection(host: ProveHandlerHost, args: Record<
       probe2,
       control2,
       hostMintedChallenges: publicChallenges,
+      kernelCustody,
       claim: hostClaim,
       claims: [hostClaim],
       evaluated: ok,

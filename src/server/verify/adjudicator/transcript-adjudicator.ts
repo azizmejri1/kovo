@@ -28,6 +28,7 @@ import {
   type LiveTenancyOracleId, type LiveTenancyVerifyMode,
 } from '../inline/live-tenancy-verifier.ts'
 import { compileProofPlan, executeProofPlan, type ExecuteProofPlanParams } from '../inline/prove-hypothesis-compiler.ts'
+import { browserExecCustodyRequest, custodyLabel, dispatchNonAuthzCustody } from '../inline/non-authz-dispatch.ts'
 import {
   buildOpaqueRoleRbacClaim, choreographMissingControls, mergePathAndQuery, runChoreographedAdjudication,
   type ChoreographMissingControlsInput, type ChoreographMissingControlsResult, type ChoreographRequest,
@@ -572,7 +573,8 @@ export function adjudicateTranscript(input: AdjudicateTranscriptInput): Transcri
       missingFact: res.confirmed ? null : 'browser_execution_witness',
       exchangeIds: receipt.exchangeIds, oobEventIds: [], browserTraceIds: [trace.id],
       ...(row ? { receiptRow: row } : {}),
-      evidence: { adjudicator: 'host_transcript_adjudicator', browserTraceId: trace.id },
+      evidence: { adjudicator: 'host_transcript_adjudicator', browserTraceId: trace.id, kernelCustody: custodyLabel(dispatchNonAuthzCustody(
+        browserExecCustodyRequest({ runId: input.runId ?? '', vulnClass: rawHint, targetOrigin: origin, pathAndQuery, trace }))) },
     }
   }
 
