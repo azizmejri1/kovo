@@ -35,7 +35,7 @@ import type { CrownJewelAsset } from './asset-triage.ts'
 import { createCodeGraphToolSession, type CodeGraphToolAction, type CodeGraphToolSession } from './code-graph-tool.ts'
 import { judgeLiveKernelConfirm, liveClaimOpId, liveKisSink, type LiveConfirmVetoSeam, type LiveKernelConfirmInput } from './live-confirm-veto.ts'
 import { brokerExchangeRowInput, composeKernelFindingNarrative, kernelFindingVulnClass, kernelReceiptShape, linkReceiptExchangeIds, replayTranscriptExchangesOf, type ReplayTranscriptExchange } from './finding-narrative.ts'
-import type { V9LiveMetrics, V9LiveSeamHost } from './live-adapters.ts'
+import type { V9LiveMetrics, LiveRunGraph } from './live-adapters.ts'
 import type { InvestigatorAction, Option7ConfirmedFinding } from './option7-coordinator.ts'
 import type { ProveHypothesisHost } from './option7-prove-hypothesis.ts'
 import { validateSynthesizedVerifyScript } from './proof-synthesizer.ts'
@@ -185,7 +185,7 @@ function buildScriptProofReplaySpec(input: {
 }
 
 async function persistConfirmedScriptProofFinding(input: {
-  readonly host: V9LiveSeamHost; readonly run: Run; readonly assignment: Assignment
+  readonly host: LiveRunGraph; readonly run: Run; readonly assignment: Assignment
   /** Absent for host-adjudicated `verify_claim` / `run_experiment` verdicts: `adjudicatedReceiptRow` cites already-persisted broker exchanges described by `hostSteps`. */
   readonly proof?: AgentScriptProofResult; readonly script: string | null; readonly vulnClassHint?: string; readonly hostSteps?: readonly ReplayTranscriptExchange[]
   readonly reason: string; readonly approvedOrigins: readonly string[]; readonly secrets: readonly NamedSecret[]
@@ -352,7 +352,9 @@ function normalizeTargetUrl(
 
 /** Shared `run_experiment` / `verify_claim` choreography broker: every arm is a fresh brokered request as its persona (host credentials + CSRF bound), persisted and captured as a replay step. */
 function buildLiveExperimentTransport(deps: {
-  readonly host: V9LiveSeamHost; readonly run: Run; readonly assignment: Assignment; readonly grant: Grant; readonly secrets: readonly NamedSecret[]; readonly metrics: V9LiveMetrics
+  readonly host: LiveRunGraph
+  readonly run: Run; readonly assignment: Assignment; readonly grant: Grant; readonly secrets: readonly NamedSecret[]
+  readonly metrics: V9LiveMetrics
 }): (steps: ReplayTranscriptExchange[], recorded?: RecordedRequestExchange[]) => ExperimentBrokerTransport {
   const { host, run, assignment, grant, secrets, metrics } = deps
   return (steps, recorded) => ({
@@ -394,7 +396,7 @@ function buildLiveExperimentRunner(deps: Parameters<typeof buildLiveExperimentTr
 
 /** Build the live host-backed oracle tool handlers wired to `host.canaryBroker`, scoped browser, and `runAgentScriptProof`. */
 export function createV9LiveOracleHandlers(deps: {
-  readonly host: V9LiveSeamHost
+  readonly host: LiveRunGraph
   readonly run: Run
   readonly assignment: Assignment
   readonly grant: Grant

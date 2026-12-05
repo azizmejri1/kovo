@@ -8,7 +8,7 @@ import { test } from 'node:test'
 import type { BrokerExchangeResult } from '../src/server/boundary/transport/broker.ts'
 import { compileCausalReplayDraft, type BrokerExchangeRecord } from '../src/server/engine/causal-autocompiler.ts'
 import { HostTimeoutBreaker } from '../src/server/engine/host-timeout-breaker.ts'
-import { createV9BrokerTransport, type V9EgressCtx, type V9LiveSeamHost } from '../src/server/engine/live-adapters.ts'
+import { createV9BrokerTransport, type V9EgressCtx, type LiveRunGraph } from '../src/server/engine/live-adapters.ts'
 import { buildDerivedCryptoVerifyScript, matchHostExchangeIds } from '../src/server/engine/option7-helpers.ts'
 import { PersonaObjectLedger } from '../src/server/engine/persona-object-ledger.ts'
 import { WireTemplateCatalog } from '../src/server/engine/wire-template-catalog.ts'
@@ -114,7 +114,8 @@ function egressWith(result: Partial<BrokerExchangeResult>): { ctx: V9EgressCtx; 
   const host = {
     storage: { recordExchange: () => ({ id: `hx-live-${++n}` }), noteEndpointProbe: () => undefined, event: () => undefined },
     broker: { executeHttp: async () => full }, signal: new AbortController().signal,
-  } as unknown as V9LiveSeamHost
+    exchangeRecorder: { record: () => ({ id: `hx-live-${++n}` }) },
+  } as unknown as LiveRunGraph
   const ledger = new PersonaObjectLedger(), catalog = new WireTemplateCatalog()
   const ctx: V9EgressCtx = {
     host, run: { id: 'run-1', scopeRevision: 1 } as V9EgressCtx['run'], assignmentId: 'asg-1', grant: { personas: new Map() } as unknown as V9EgressCtx['grant'], secrets: [],

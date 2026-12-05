@@ -12,6 +12,8 @@
  *   4. A Next.js `text/x-component` Flight response is decoded ONCE at record time, so the recorded `responseJson` and
  *      the tenancy baseline-id registry see structured JSON; error/denial frames and non-Flight bodies stay undecoded.
  */
+import { composeRun, type RunComposeDeps } from '../src/server/app/compose/compose-run.ts'
+import { buildLiveTestSeam } from './helpers/live-run-graph.ts'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -24,7 +26,7 @@ import { CredentialProvenanceStore, digestCredentialValue } from '../src/server/
 import { decodeRecordedResponseJson, type V9RecordedExchange } from '../src/server/engine/corroborated-verify-helpers.ts'
 import { materializeDomainState } from '../src/server/engine/domain-state-materializer.ts'
 import { HostTimeoutBreaker } from '../src/server/engine/host-timeout-breaker.ts'
-import { buildV9LiveSeam, createV9BrokerTransport, type V9EgressCtx, type V9LiveMetrics, type V9LiveSeamHost } from '../src/server/engine/live-adapters.ts'
+import { createV9BrokerTransport, type V9EgressCtx, type V9LiveMetrics } from '../src/server/engine/live-adapters.ts'
 import { buildDomainTopologyManifest } from '../src/server/engine/multi-lens-hunters.ts'
 import { runOption7V9Engine, type InvestigatorAction, type Option7Verifier, type Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
@@ -117,22 +119,20 @@ async function runWorldEngine(opts: { verifierStore?: CredentialProvenanceStore;
   return { prompts, caps }
 }
 
-test('coordinator adopts the verifier-attached run store: World Builder credentials resolve by `cap:capN` in the verifier store', async () => {
-  const verifierStore = new CredentialProvenanceStore()
-  const { caps } = await runWorldEngine({ verifierStore })
-  assert.ok(verifierStore.size >= 2, 'World Builder registered into the verifier/adjudicator store (not a private second store)')
+test('coordinator uses the RunGraph store from deps.credentialProvenance: World Builder credentials resolve by `cap:capN` there', async () => {
+  const runStore = new CredentialProvenanceStore(), smuggled = new CredentialProvenanceStore()
+  const { caps } = await runWorldEngine({ verifierStore: smuggled, depsStore: runStore })
+  assert.ok(runStore.size >= 2, 'World Builder registered into the run store (not a private second store)')
   assert.ok(caps.length >= 2, 'derived credentials adopted as capabilities')
   for (const cap of caps) {
-    const ctx = verifierStore.resolveByCapabilityHandle(cap)
+    const ctx = runStore.resolveByCapabilityHandle(cap)
     assert.ok(ctx, `${cap} resolves in the shared store`)
     assert.ok(ctx.parentPersona === 'alice' || ctx.parentPersona === 'bob')
   }
-
-  // Explicit deps.credentialProvenance keeps precedence; the verifier store then stays untouched.
-  const explicit = new CredentialProvenanceStore(), ignored = new CredentialProvenanceStore()
-  const second = await runWorldEngine({ verifierStore: ignored, depsStore: explicit })
-  assert.ok(explicit.size >= 2 && second.caps.every(c => explicit.resolveByCapabilityHandle(c) !== null))
-  assert.equal(ignored.size, 0)
+  // The retired verifier-attached smuggling path is never read, even when it is the only store offered.
+  assert.equal(smuggled.size, 0)
+  await runWorldEngine({ verifierStore: smuggled })
+  assert.equal(smuggled.size, 0, 'a store attached to the verifier function is ignored (one authoritative RunGraph path)')
 })
 
 test('live seam: v9Verifier exposes the run CredentialProvenanceStore (the one the live transport stamps lineage from)', async () => {
@@ -147,13 +147,13 @@ test('live seam: v9Verifier exposes the run CredentialProvenanceStore (the one t
     const api = 'https://api.example.test', setup = await setupApprovedRun(storage, { environment: 'public', seeds: [api], tier: 2, budgetRequests: 500 })
     storage.updateRun(setup.runId, { status: 'running', phase: 'threat_model' })
     const broker = { executeHttp: async (req: BrokerHttpRequest) => ({ origin: req.origin, finalOrigin: req.origin, redirectOrigins: [], method: req.method, pathAndQuery: req.pathAndQuery, personaHandle: null, status: 200, mediaType: 'application/json', reqHeaders: {}, respHeaders: { 'content-type': 'application/json' }, body: '{"ok":true}', durationMs: 1 }) }
-    const host: V9LiveSeamHost = {
+    const host: RunComposeDeps = {
       storage, broker: broker as never, canaryBroker: {} as never, maxDurationMs: 600_000, profiles: privateModelProfiles(storage), signal: new AbortController().signal, permitted: () => true,
       personaAuth: { cloneSession: () => null, sessions: { session: () => null }, stopRunRefreshers: () => undefined } as never,
     }
-    const seam = buildV9LiveSeam(host, storage.run(setup.runId))
-    const store = (seam.v9Verifier as Option7Verifier).credentialProvenance
-    assert.ok(store instanceof CredentialProvenanceStore, 'live seam exposes its run store on the verifier for the coordinator to adopt')
+    const seam = buildLiveTestSeam(host, storage.run(setup.runId))
+    const store = seam.credentialProvenance
+    assert.ok(store instanceof CredentialProvenanceStore, 'live seam carries the RunGraph credential-provenance store for the coordinator (never smuggled on the verifier)')
     const ctx = store.registerDerived({ parentPersona: 'org_a_owner', mintedExchangeId: 'ex_mint', mintedSeq: 1, kind: 'api_key', transport: 'header', origin: api, rawSecret: `ak_${randomBytes(12).toString('hex')}`, capabilityHandle: 'cap:cap1' })
     assert.equal((await seam.v9Transport!({ origin: api, method: 'GET', path: '/v1/me', headers: {}, capabilityId: 'cap1' })).status, 200, 'capability send admitted through the live seam')
     assert.equal(store.resolveByCapabilityHandle('cap1')?.contextId, ctx.contextId)
@@ -191,7 +191,8 @@ async function setupEgress(t: { after: (fn: () => void) => void }, respond: (req
     },
   }
   const ac = new AbortController()
-  const host = { storage, broker, signal: ac.signal, maxDurationMs: 60_000, profiles: [], permitted: () => true } as unknown as V9LiveSeamHost
+  const deps = { storage, broker, signal: ac.signal, maxDurationMs: 60_000, profiles: [], permitted: () => true }
+  const host = composeRun(deps as unknown as RunComposeDeps, run)
   const metrics: V9LiveMetrics = { probesSent: 0, costUsd: 0, tokens: 0, confirmedPersisted: 0, startedAt: Date.now(), terminationReason: 'completed' }
   const recordedExchanges: RecordedRequestExchange[] = [], hostMintLedger: HostCanaryMintRecord[] = [], credentialProvenance = new CredentialProvenanceStore()
   const egress: V9EgressCtx = {

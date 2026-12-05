@@ -8,7 +8,7 @@ import test from 'node:test'
 import { PersonaAuthManager } from '../src/server/boundary/auth/persona-auth.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
-import { runV10MatrixSweepNoLlm } from '../src/server/orchestration/v9-cutover-helper.ts'
+import { runNullTestSession } from './helpers/live-run-graph.ts'
 import { projectReposDir } from '../src/server/remediation/github-connector.ts'
 import { Store } from '../src/server/store.ts'
 import {
@@ -345,7 +345,7 @@ test('4: seededObjectsCount & enrichedRoutesCount emitted as non-null numbers in
   assert.equal(pipe.telemetry.fact.data.enrichedRoutesCount, routes.length)
 })
 
-test('5: --no-llm v9-cutover-helper forwards runtimeServerActions into extractPolicyModel + executeMatrixSweep and emits non-null seededObjectsCount/enrichedRoutesCount', async t => {
+test('5: --no-llm run session forwards runtimeServerActions into extractPolicyModel + executeMatrixSweep and emits non-null seededObjectsCount/enrichedRoutesCount', async t => {
   const prevLab = process.env.KOVO_ALLOW_LOCAL_LAB
   process.env.KOVO_ALLOW_LOCAL_LAB = '1'
   t.after(() => {
@@ -433,14 +433,13 @@ test('5: --no-llm v9-cutover-helper forwards runtimeServerActions into extractPo
   const events: Array<{ kind: string; detail?: Record<string, unknown> }> = []
   storage.onRunEvent(approved.id, ev => { events.push({ kind: ev.kind, ...(ev.detail ? { detail: ev.detail } : {}) }) })
 
-  const summary = await runV10MatrixSweepNoLlm(
+  const summary = await runNullTestSession(
     {
       storage, broker, personaAuth, canaryBroker,
       maxDurationMs: 15_000, profiles: [], signal: new AbortController().signal,
       permitted: () => true,
     },
     approved,
-    {},
   )
 
   assert.equal(typeof summary.sweep.seededObjectsCount, 'number')

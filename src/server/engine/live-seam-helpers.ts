@@ -14,7 +14,7 @@ import type { RecordedRequestExchange } from '../trace-proof-compiler.ts'
 import type { CrownJewelAsset } from './asset-triage.ts'
 import { findDeterministicHeaderViolation, normalizeOriginAllowlist, personaAllowsOrigin, V9BrokerPolicyRejection } from './broker-policy.ts'
 import { hostCoverageOutcome, normalizeBreakerOrigin, type HostTimeoutBreaker } from './host-timeout-breaker.ts'
-import type { V9LiveSeamHost } from './live-adapters.ts'
+import type { LiveRunGraph } from './live-adapters.ts'
 
 /** Stable, actionable denial code for an unapproved public-target state change (kept in audit meta + events). */
 export const V9_STATE_CHANGE_DENIAL_CODE = 'state_change_requires_approval'
@@ -30,7 +30,7 @@ function auditMetaDetail(meta: BrokerAuditMeta | undefined, secrets: readonly Na
 
 /** Public Tier-3 state change: active operator lease (shared `authorizeStateChange`, as v8), else Tier-3 `yolo` (never `prod_readonly`
  * or race/RCE/compressed/method-override shapes). Denials emit an explicit `state_change_requires_approval` event; never silent. */
-function authorizePublicStateChange(host: V9LiveSeamHost, f: Run, assignmentId: string, secrets: readonly NamedSecret[], denied: Set<string>,
+function authorizePublicStateChange(host: LiveRunGraph, f: Run, assignmentId: string, secrets: readonly NamedSecret[], denied: Set<string>,
   origin: string, method: string, pathAndQuery: string, c?: StateChangeApprovalContext): boolean {
   if (authorizeStateChange({ runId: f.id, origin, method, pathAndQuery, scopeRevision: f.scopeRevision, context: c ?? null, leaseAuthorizes: host.storage.approvalLeaseAuthorizer(f.id) }).approved) return true
   const preview = redact(`${method.toUpperCase()} ${origin}${pathAndQuery}`, secrets).slice(0, 400), readOnlyEnv = f.environmentMode === 'prod_readonly'
@@ -48,7 +48,9 @@ function authorizePublicStateChange(host: V9LiveSeamHost, f: Run, assignmentId: 
   return false
 }
 
-export function buildV9Grant(host: V9LiveSeamHost, run: Run, assignmentId: string, personas: Map<string, ResolvedPersona>, secrets: NamedSecret[]): Grant {
+export function buildV9Grant(
+  host: LiveRunGraph, run: Run, assignmentId: string, personas: Map<string, ResolvedPersona>, secrets: NamedSecret[],
+): Grant {
   const project = host.storage.project(run.projectId)
   const allowLocalLab = project.environment === 'local-lab'
   const permittedAtAdmission = new Set(run.candidates.filter(c => run.approved.includes(c.id)).map(c => c.origin))
@@ -93,7 +95,7 @@ export function v9OriginSweepTitle(origin: string): string {
 const PRE_INVESTIGATION_PHASES: ReadonlySet<string> = new Set(['discovery', 'review', 'threat_model'])
 
 /** v9 starts executing: advance a running run's phase to `investigation` (as v8 does) so the Workflow top bar shows 3/5, never regressing. */
-export function markV9InvestigationPhase(host: Pick<V9LiveSeamHost, 'storage'>, run: Run): void {
+export function markV9InvestigationPhase(host: Pick<LiveRunGraph, 'storage'>, run: Run): void {
   try {
     const fresh = host.storage.run(run.id)
     if (fresh.status === 'running' && PRE_INVESTIGATION_PHASES.has(fresh.phase)) host.storage.updateRun(run.id, { phase: 'investigation' })
@@ -120,7 +122,9 @@ export function assertV9BrokerAdmissible(personas: ReadonlyMap<string, Pick<Reso
 }
 
 /** Per-origin coverage at finalize: fact per probed/quarantined approved origin + closed per-asset investigation (`failed` if quarantined). */
-export function recordV9OriginCoverage(host: V9LiveSeamHost, run: Run, primary: Assignment, breaker: HostTimeoutBreaker, secrets: readonly NamedSecret[]): void {
+export function recordV9OriginCoverage(
+  host: LiveRunGraph, run: Run, primary: Assignment, breaker: HostTimeoutBreaker, secrets: readonly NamedSecret[],
+): void {
   const stats = new Map(breaker.originStats().map(st => [st.origin, st]))
   for (const asset of run.candidates.filter(c => run.approved.includes(c.id))) {
     const st = stats.get(normalizeBreakerOrigin(asset.origin)), outcome = st ? hostCoverageOutcome(st) : ''
@@ -185,7 +189,9 @@ export interface V9CoverageLedger {
   closeSweep(approvedOrigins: readonly string[], exchanges: readonly RecordedRequestExchange[], outcome: { completed: boolean; terminationReason: string }): number
 }
 
-export function createV9CoverageLedger(host: Pick<V9LiveSeamHost, 'storage' | 'recordCoverage'>, run: Run, assignmentId: string): V9CoverageLedger {
+export function createV9CoverageLedger(
+  host: Pick<LiveRunGraph, 'storage' | 'recordCoverage'>, run: Run, assignmentId: string,
+): V9CoverageLedger {
   const touchedOrigins = new Set<string>()
   const report = (entry: V9CoverageEntry): void => {
     if (!host.recordCoverage) return

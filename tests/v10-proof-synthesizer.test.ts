@@ -33,7 +33,7 @@ import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend
 import { Store } from '../src/server/store.ts'
 import type { CrownJewelAsset } from '../src/server/engine/asset-triage.ts'
 import { LeadMarket, type ExecutableLead } from '../src/server/engine/lead-market.ts'
-import { buildV9Grant, type V9LiveMetrics, type V9LiveSeamHost } from '../src/server/engine/live-adapters.ts'
+import { buildV9Grant, type V9LiveMetrics, type LiveRunGraph } from '../src/server/engine/live-adapters.ts'
 import { createV9LiveOracleHandlers } from '../src/server/engine/oracle-tool-handlers.ts'
 import {
   buildProofSynthesisUserBrief,
@@ -347,7 +347,7 @@ test('4: submit_verify_script surfaces redacted stderrPreview/usageHint on rejec
       canaryBroker,
       signal: new AbortController().signal,
       permitted: () => true,
-    } as unknown as V9LiveSeamHost
+    } as unknown as LiveRunGraph
     const secrets = [
       { value: SECRET_TOKEN, placeholder: '[secret:test]' },
       { value: memberPersona.secret, placeholder: '[persona:org_a_member]' },
@@ -577,7 +577,7 @@ test('7: createV9LiveOracleHandlers enforces operator run budget + identical-scr
       broker: {},
       canaryBroker: {},
       signal: new AbortController().signal,
-    } as unknown as V9LiveSeamHost
+    } as unknown as LiveRunGraph
     const failingBackend = {
       openSession: async () => { throw new Error('offline') },
     } as unknown as WorkerBackend

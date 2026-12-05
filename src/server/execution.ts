@@ -23,7 +23,7 @@ import {
   type BrokerOptions,
   type Grant,
 } from './boundary/transport/broker.ts'
-import { CanaryBroker, type SecondOrderStore } from './boundary/transport/canary-broker.ts'
+import type { CanaryBroker, SecondOrderStore } from './boundary/transport/canary-broker.ts'
 import { resetRunCustodyBudgets, type DerivedCapabilityVault } from './boundary/custody/derived.ts'
 import { disposePrincipalCustodyStore, getOrCreatePrincipalCustodyStore, mergeRunSecretsWithCustody } from './boundary/custody/principal.ts'
 import { deferRunCleanup, disposeRunScope, settleOrReport, settleOrReportAsync, type RunScopeDisposeResult } from './run-disposers.ts'
@@ -55,13 +55,16 @@ export { agentProofAttribution, probeCanaryClass, runV8AgentScriptProof, syncVer
 import { listMountedRepos, projectReposDir } from './remediation/github-connector.ts'
 import { joinScanStartRepoSync, prefetchScanStartRepoSync } from './orchestration/startup-parallel.ts'
 import { seedCodeToRuntimeLeads as seedGraphLeads } from './graph-leads.ts'
-import { getSharedLabRunner, type LabRunner, type LabTargetHandle } from './lab-runner.ts'
-import { assertV9ModelConfigured, closeUnsettledV9Run, runV10MatrixNoLlmCutover, runV9Cutover } from './orchestration/v9-cutover-helper.ts'
+import type { LabRunner, LabTargetHandle } from './lab-runner.ts'
+import { assertV9ModelConfigured } from './engine/index.ts'
+import { runRunSession } from './orchestration/run-session.ts'
+import { closeUnsettledRun } from './orchestration/run-session-close.ts'
+import { createLlmTurnSource, createNullTurnSource } from './orchestration/run-session-turn-sources.ts'
 import { openV9RunWorldState, releaseV9RunWorldState } from './engine/run-world-state.ts'
 import { privateModelProfiles, type ResolvedModelProfile } from './runtime/llm/model-settings.ts'
 import { drainPendingOob, scheduleFinalReport, type OobDrainOptions, type OobDrainResult } from './orchestration/assignments/oob-drain.ts'
 import { generateAndReviewPatch } from './remediation/patch-workflow.ts'
-import { PersonaAuthManager, type PersonaSessionClone } from './boundary/auth/persona-auth.ts'
+import type { PersonaAuthManager, PersonaSessionClone } from './boundary/auth/persona-auth.ts'
 import { personaSecrets, resolveRunPersonas } from './boundary/custody/vault.ts'
 import { ProbePlanRegistry } from './orchestration/frontier/probe-plan.ts'
 import type { CodeDataflowSlice, CodeToRuntimeHypothesis } from './discovery/graph/program-graph.ts'
@@ -101,7 +104,7 @@ export {
 } from './run-actor.ts'
 import type { RunDrainReport } from './run-context.ts'
 import { findings } from './storage/schema.ts'
-import { ScopedBrowser } from './boundary/browser/scoped-browser.ts'
+import type { ScopedBrowser } from './boundary/browser/scoped-browser.ts'
 import { bindScopedBrowserToGrant, registerScopedBrowserForRun } from './verify/script/verify-support.ts'
 import { closeOwnedScopedBrowser, releaseScopedBrowserForRun } from './orchestration/browser-lifecycle.ts'
 import { cloneWorkerPersona } from './session-isolation.ts'
@@ -396,19 +399,9 @@ export class Execution {
       dataDir: storage.directory,
       store: storage,
     })
-    if (options.canaryBroker) {
-      this.canaryBroker = options.canaryBroker
-      if (!this.runtime.isDisposed && !this.runtime.hasCanaryBroker()) {
-        this.runtime.attachCanaryBroker(this.canaryBroker)
-      }
-    } else if (!this.runtime.isDisposed && this.runtime.hasCanaryBroker()) {
-      this.canaryBroker = this.runtime.canaryBroker
-    } else {
-      this.canaryBroker = new CanaryBroker({ storage })
-      if (!this.runtime.isDisposed) {
-        this.runtime.attachCanaryBroker(this.canaryBroker)
-      }
-    }
+    // Composition root (`app/compose/compose-app.ts`): every collaborator default is resolved once, never `?? new X()` here.
+    const services = this.runtime.composeExecutionServices(storage, options, createBroker)
+    this.canaryBroker = services.canaryBroker
     this.unregisterRuntimeDisposer = this.runtime.registerDisposer(
       `execution:${randomUUID()}`,
       () => this.stop(),
@@ -417,30 +410,13 @@ export class Execution {
       if (state.active) this.handleKillSwitchTripped(state)
       else if (!this.stopped) this.scheduleWake()
     })
-    this.personaAuth = options.personaAuth ?? new PersonaAuthManager()
-    this.broker = options.broker ?? createBroker({ storage, canaryBroker: this.canaryBroker })
-    if (!options.broker) {
-      this.broker.setReauth(async (personaHandle, runId) => {
-        if (!runId) return this.personaAuth.requestReauth(personaHandle)
-        if (this.personaAuth.sessions.has(personaHandle, runId)) return this.personaAuth.requestReauth(personaHandle, undefined, runId)
-        if (await this.personaAuth.requestReauth(personaHandle, undefined, runId)) return true
-        const probe = this.personaAuth.cloneSession(personaHandle)
-        if (!probe) return false
-        const isUnscoped = !probe.runId
-        probe.dispose()
-        return isUnscoped ? this.personaAuth.requestReauth(personaHandle) : false
-      })
-      this.broker.setMintIsolatedSession(({ personaHandle, runId, origin }) =>
-        this.personaAuth.mintIsolatedPersonaSession(personaHandle, runId, { storage: this.storage, origin }))
-    }
-    // `storage` activates second-order canary scanning inside the browser context too.
-    this.ownsBrowser = !options.browser
-    this.browser = options.browser ?? new ScopedBrowser(this.broker, { storage })
-    this.backend = options.backend ?? new LinuxWorkerBackend({
-      workspace: { id: storage.workspace.id, directory: storage.directory },
-    })
-    this.ownsLabRunner = Boolean(options.labRunner)
-    this.labRunner = options.labRunner ?? getSharedLabRunner()
+    this.personaAuth = services.personaAuth
+    this.broker = services.broker
+    this.ownsBrowser = services.ownsBrowser
+    this.browser = services.browser
+    this.backend = services.backend
+    this.ownsLabRunner = services.ownsLabRunner
+    this.labRunner = services.labRunner
     const core: ExecCoreServices = {
       storage: this.storage, broker: this.broker, browser: this.browser,
       canaryBroker: this.canaryBroker, backend: this.backend,
@@ -1752,6 +1728,21 @@ export class Execution {
 
   // --- Phase 1: Round-0 Threat Model & Initial Baseline Checks ---
 
+  /** Composition-root inputs for `composeRun` (app-lifetime collaborators + this engine's scope/claim/quarantine hooks). */
+  private runComposeDeps(
+    run: Run, profiles: readonly ResolvedModelProfile[], signal: AbortSignal): Parameters<AppRuntime['composeRun']>[0] {
+    return {
+      storage: this.storage, broker: this.broker, personaAuth: this.personaAuth, canaryBroker: this.canaryBroker, backend: this.backend,
+      maxDurationMs: this.runMaxDurationMs(run), profiles, signal, permitted: (r, o) => this.permitted(r, o),
+      claimLiveAssignment: a => {
+        const registry = this.claimRegistry, reportError: typeof this.safeEvent = (id, k, m, d) => this.safeEvent(id, k, m, d)
+        const h = claimAssignment(this.storage, { runId: a.runId, assignmentId: a.id, leaseKind: 'investigation', registry, reportError })
+        return h ? () => { this.claimRegistry.unregister(a.id, h.lease) } : null
+      },
+      priorQuarantine: r => [...this.reconPlanner.getQuarantinedOriginRecords(r).values()],
+    }
+  }
+
   private startThreatModel(run: Run, profiles: readonly ResolvedModelProfile[]) {
     const useV9 = !this.deterministicOnly, controller = new AbortController() // pure v9 owns live runs; `--no-llm` always runs the Recall v10 matrix sweep (the sole `--no-llm` path)
     const task: CoordinatorTask = { controller, goalRevision: run.goalRevision, scopeRevision: run.scopeRevision }
@@ -1759,7 +1750,16 @@ export class Execution {
     const spawned = this.spawnRunTask(run.id, useV9 ? 'v9-option7' : 'v10-matrix-nollm', async signal => {
       const worldState = openV9RunWorldState(run.id) // run's WireTemplateCatalog registered BEFORE Phase-0 (prepareRunForV9) and adopted by the v9 seam; released on every exit path below
       try { if (useV9) assertV9ModelConfigured(this.storage, run, profiles); await joinScanStartRepoSync(this.storage, run, signal) // fail fast without a model on live runs; REPO-SYNC-DESIGN(a): refresh linked repos + pin scanned HEAD SHAs before discovery
-        await (useV9 ? runV9Cutover : runV10MatrixNoLlmCutover)({ storage: this.storage, broker: this.broker, personaAuth: this.personaAuth, canaryBroker: this.canaryBroker, backend: this.backend, maxDurationMs: this.runMaxDurationMs(run), profiles, signal, permitted: (r, o) => this.permitted(r, o), claimLiveAssignment: a => { const h = claimAssignment(this.storage, { runId: a.runId, assignmentId: a.id, leaseKind: 'investigation', registry: this.claimRegistry, reportError: (id, k, m, d) => this.safeEvent(id, k, m, d) }); return h ? () => { this.claimRegistry.unregister(a.id, h.lease) } : null }, priorQuarantine: r => [...this.reconPlanner.getQuarantinedOriginRecords(r).values()] }, await this.reconPlanner.prepareRunForV9(run, task), { approvedHosts: () => this.approvedOriginsSet(run).size, mountedRepos: () => this.projectReposMount(run.projectId).mountedRepos.length, explicitOverride: this.workerConcurrencyOverride })
+        const prepared = await this.reconPlanner.prepareRunForV9(run, task)
+        const concurrency = {
+          approvedHosts: () => this.approvedOriginsSet(run).size,
+          mountedRepos: () => this.projectReposMount(run.projectId).mountedRepos.length,
+          explicitOverride: this.workerConcurrencyOverride,
+        }
+        // ONE composition root per run (`RunGraph`) + ONE shared `RunSession`; the mode is only the `TurnSource`.
+        const graph = this.runtime.composeRun(this.runComposeDeps(run, profiles, signal), prepared)
+        if (useV9) await runRunSession(graph, prepared, createLlmTurnSource(concurrency))
+        else await runRunSession(graph, prepared, createNullTurnSource())
       } catch (error) {
         if (!this.currentCoordinator(run.id, task)) return
         const msg = redact(error instanceof Error ? error.message : String(error)).slice(0, 300)
@@ -1772,7 +1772,7 @@ export class Execution {
       } finally {
         this.threatModeling.delete(run.id)
         releaseV9RunWorldState(run.id, worldState)
-        closeUnsettledV9Run(this.storage, run.id, controller.signal.aborted || signal.aborted)
+        closeUnsettledRun(this.storage, run.id, controller.signal.aborted || signal.aborted)
         this.scheduleWake()
       }
     }, { controller })

@@ -11,6 +11,7 @@
  *      evidence labeled as an authentication bypass still confirms), and never re-judges a rejected composite with Tier-2.
  * Synthetic benign fixtures only.
  */
+import { composeRun } from '../src/server/app/compose/compose-run.ts'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
@@ -28,7 +29,7 @@ import { signHostRecord, type CompositeProofReceipt, type HostTranscriptEntry } 
 import { SYNTHETIC_INVALID_BEARER_SENTINEL } from '../src/server/engine/broker-policy.ts'
 import { compileCausalReplayDraft, type BrokerExchangeRecord } from '../src/server/engine/causal-autocompiler.ts'
 import type { CrownJewelAsset } from '../src/server/engine/asset-triage.ts'
-import { createV9KernelVerifier, type V9LiveMetrics, type V9LiveSeamHost } from '../src/server/engine/live-adapters.ts'
+import { createV9KernelVerifier, type V9LiveMetrics } from '../src/server/engine/live-adapters.ts'
 import { createV9CoverageLedger } from '../src/server/engine/live-seam-helpers.ts'
 import { isGenuineMultiHopDraft } from '../src/server/engine/option7-tools.ts'
 import { isVictimSetupDraft } from '../src/server/engine/verify-persona-scope.ts'
@@ -125,10 +126,10 @@ async function setupHarness(t: TestContext, origin: string) {
     audit: () => undefined, allowLocalLab: true, maxRpsPerOrigin: 100, tier: 3, isStateChangeApproved: () => true, personas, secrets,
   }
   const ac = new AbortController()
-  const host: V9LiveSeamHost = {
+  const host = composeRun({
     storage, broker, personaAuth: new PersonaAuthManager(), canaryBroker: new CanaryBroker({ storage }),
     maxDurationMs: 60_000, profiles: [], signal: ac.signal, permitted: () => true,
-  }
+  }, run)
   const metrics: V9LiveMetrics = { probesSent: 0, costUsd: 0, tokens: 0, confirmedPersisted: 0, startedAt: Date.now(), terminationReason: 'completed' }
   const coverage = createV9CoverageLedger(host, run, assignment.id)
   const recordedExchanges: RecordedRequestExchange[] = [], brokerRecords: BrokerExchangeRecord[] = []

@@ -49,11 +49,9 @@ import {
 } from '../src/server/core/dedup/index.ts'
 import type { RootMintSubject, RootViolationEdge } from '../src/server/core/dedup/index.ts'
 import { Execution } from '../src/server/execution.ts'
-import {
-  closeUnsettledV9Run,
-  createV9CoverageRecorder,
-  resolveV9AssetConcurrency,
-} from '../src/server/orchestration/v9-cutover-helper.ts'
+import { composeRun, type RunComposeDeps } from '../src/server/app/compose/compose-run.ts'
+import { closeUnsettledRun } from '../src/server/orchestration/run-session-close.ts'
+import { resolveV9AssetConcurrency } from '../src/server/orchestration/run-session-turn-sources.ts'
 import { saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
 import type { CrownJewelAsset } from '../src/server/engine/asset-triage.ts'
@@ -1766,7 +1764,9 @@ describe('pure-v9 runs never touch v8 machinery', () => {
 
       // Coverage recorder: taxonomy -> OWASP cell, canonical approved-origin casing, unmapped categories skipped.
       const approvedOrigin = run.candidates.find(c => run.approved.includes(c.id))!.origin
-      const record = createV9CoverageRecorder(storage, () => true)
+      const coverageRecorderOf = (permitted: () => boolean) =>
+        composeRun({ storage, permitted } as unknown as RunComposeDeps, run).recordCoverage
+      const record = coverageRecorderOf(() => true)
       record(run, worker.id, { origin: approvedOrigin.toLowerCase(), category: 'broken-access-control', status: 'needs_follow_up', summary: 'v9 kernel did not run', proofGapReason: 'v9_no_verify_backend', route: 'GET /v1/x' })
       record(run, worker.id, { origin: approvedOrigin, category: 'not-a-real-category', status: 'needs_follow_up', summary: 'skip', proofGapReason: 'skip_me' })
       const cells = storage.runDetail(run.id).coverageEntries
@@ -1774,7 +1774,7 @@ describe('pure-v9 runs never touch v8 machinery', () => {
       assert.equal(cells[0]!.origin, approvedOrigin)
       assert.equal(cells[0]!.category, 'broken-access-control')
       assert.equal(cells[0]!.status, 'needs_follow_up')
-      const denied = createV9CoverageRecorder(storage, () => false)
+      const denied = coverageRecorderOf(() => false)
       denied(run, worker.id, { origin: approvedOrigin, category: 'injection-input', status: 'needs_follow_up', summary: 'out of scope', proofGapReason: 'scope' })
       assert.equal(storage.runDetail(run.id).coverageEntries.length, 1, 'out-of-scope origins are never recorded')
 
@@ -1787,9 +1787,9 @@ describe('pure-v9 runs never touch v8 machinery', () => {
 
       // Unsettled close: an un-aborted v9 task that left the run running in investigation fails it (no re-entry loop).
       storage.updateRun(run.id, { phase: 'investigation' })
-      closeUnsettledV9Run(storage, run.id, true)
+      closeUnsettledRun(storage, run.id, true)
       assert.equal(storage.run(run.id).status, 'running', 'aborted tasks (pause/stop/goal change) are left for the operator flow')
-      closeUnsettledV9Run(storage, run.id, false)
+      closeUnsettledRun(storage, run.id, false)
       assert.equal(storage.run(run.id).status, 'failed')
       assert.ok(events(storage, run.id).some(e => e.kind === 'v9.option7.unsettled'))
     } finally {

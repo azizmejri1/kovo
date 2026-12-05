@@ -6,6 +6,8 @@
  *      released instance-safely on every exit path (no cross-run / superseded-task leaks).
  * The OSS dogfood target-plugin persona seeding checks live with those plugins in the external benchmark repo.
  */
+import type { RunComposeDeps } from '../src/server/app/compose/compose-run.ts'
+import { buildLiveTestSeam } from './helpers/live-run-graph.ts'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -19,7 +21,6 @@ import { resolveDataAccessObligationScanBudgets } from '../src/server/run-safety
 import { privateModelProfiles, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
 import { Execution } from '../src/server/execution.ts'
-import { buildV9LiveSeam, type V9LiveSeamHost } from '../src/server/engine/live-adapters.ts'
 import { hydrateWireCatalogFromStoredExchanges, openV9RunWorldState, releaseV9RunWorldState } from '../src/server/engine/run-world-state.ts'
 import type { Option7RunResult } from '../src/server/engine/option7-coordinator.ts'
 import { classifyV9VerifyRejection, toVerifyRejectCode, type V9VerifyGap } from '../src/server/engine/verify-reject-telemetry.ts'
@@ -192,12 +193,12 @@ test('live v9 seam adopts the pre-Phase-0 catalog, backfills Phase-0 exchanges i
       method: 'GET', pathAndQuery: `/api/documents/${entityId}`, personaHandle: null, status: 200, mediaType: 'application/json',
       reqHeaders: { accept: 'application/json' }, respHeaders: { 'content-type': 'application/json' }, body: JSON.stringify({ document: { id: entityId } }), durationMs: 3,
     })
-    const host: V9LiveSeamHost = {
+    const host: RunComposeDeps = {
       storage, broker: new RequestBroker(), canaryBroker: {} as never, maxDurationMs: 600_000, profiles: privateModelProfiles(storage),
       signal: ac.signal, permitted: () => true,
       personaAuth: { cloneSession: () => null, sessions: { session: () => null }, stopRunRefreshers: () => undefined } as never,
     }
-    const seam = buildV9LiveSeam(host, storage.run(runId))
+    const seam = buildLiveTestSeam(host, storage.run(runId))
     assert.equal(seam.wireCatalog, preCatalog, 'the seam adopts the catalog registered before Phase 0')
     assert.equal(getRunWireCatalog(runId), preCatalog)
     const exemplar = preCatalog.list().find(e => e.path.startsWith('/api/documents/'))

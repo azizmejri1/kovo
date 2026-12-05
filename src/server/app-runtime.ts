@@ -14,6 +14,14 @@
  */
 import { resolve } from 'node:path'
 import { loadKovoConfig } from './app/config/index.ts'
+import {
+  composeExecutionServices,
+  type BrokerFactory,
+  type ExecutionServiceOverrides,
+  type ExecutionServices,
+} from './app/compose/compose-app.ts'
+import { composeRun, type RunComposeDeps } from './app/compose/compose-run.ts'
+import type { LiveRunGraph } from './engine/live-adapters.ts'
 import type { KovoConfig } from './app/config/index.ts'
 import { CanaryBroker } from './boundary/transport/canary-broker.ts'
 import {
@@ -38,7 +46,7 @@ import { assertValidRunId, InvalidRunIdError, RunContext } from './run-context.t
 import type { RunContextOptions, RunDrainReport } from './run-context.ts'
 import { resolveStorageMaintenancePolicy, StorageMaintenanceController } from './storage/storage-maintenance.ts'
 import type { StorageMaintenanceOptions } from './storage/storage-maintenance.ts'
-import { dataDirectory, Store, store as legacyStore, type RecoveryReport } from './store.ts'
+import { dataDirectory, Store, store as legacyStore, type RecoveryReport, type Run } from './store.ts'
 
 export interface AppRuntimeOptions {
   /** Resolved data directory for SQLite store, OOB relay, and kill-switch backing file. */
@@ -442,6 +450,16 @@ export class AppRuntime {
     this.assertNotDisposed()
     this.canaryBrokerInstance = broker
     this.oobRelayInstance = broker.oob
+  }
+
+  /** Compose `Execution`'s long-lived services (composition root: `app/compose/compose-app.ts`). */
+  composeExecutionServices(storage: Store, overrides: ExecutionServiceOverrides, createBroker: BrokerFactory): ExecutionServices {
+    return composeExecutionServices(storage, this, overrides, createBroker)
+  }
+
+  /** Compose a run's ONE frozen `RunGraph` (composition root: `app/compose/compose-run.ts`). */
+  composeRun(deps: RunComposeDeps, run: Run): LiveRunGraph {
+    return composeRun(deps, run)
   }
 
   /** Register an SSE revocation callback fired synchronously when `killSwitch` trips. */

@@ -30,7 +30,6 @@
     "src/server/execution.ts": 4,
     "src/server/orchestration/assignments/exec-dispatch.ts": 1,
     "src/server/orchestration/startup-parallel.ts": 2,
-    "src/server/orchestration/v9-cutover-helper.ts": 2,
     "src/server/runtime/llm/retry-backoff.ts": 1,
     "src/server/runtime/llm/token-telemetry.ts": 1,
     "src/server/runtime/sandbox/run-container-pool.ts": 1,
@@ -38,7 +37,7 @@
   },
   "optionalDeps": {
     "Option7EngineDeps": 55,
-    "V9LiveSeamHost": 7,
+    "RunGraph": 0,
     "V9Option7ExecutionSeam": 46
   },
   "toolNameSets": {
@@ -98,7 +97,6 @@
     "src/server/orchestration/assignments/oob-drain.ts": 1,
     "src/server/orchestration/startup-parallel.ts": 1,
     "src/server/orchestration/telemetry/telemetry.ts": 6,
-    "src/server/orchestration/v9-cutover-helper.ts": 2,
     "src/server/provider-runtime-policy.ts": 1,
     "src/server/qa-anomalies.ts": 1,
     "src/server/receipt-export.ts": 1,
@@ -138,7 +136,6 @@
     "src/server/orchestration/assignments/exec-dispatch.ts": 2,
     "src/server/orchestration/assignments/oob-drain.ts": 1,
     "src/server/orchestration/telemetry/telemetry.ts": 2,
-    "src/server/orchestration/v9-cutover-helper.ts": 2,
     "src/server/qa-anomalies.ts": 1,
     "src/server/redact.ts": 1,
     "src/server/run-safety-budgets.ts": 2,
@@ -231,7 +228,6 @@
     "src/server/orchestration/assignments/exec-dispatch.ts": 3,
     "src/server/orchestration/planner/exec-recon-planner.ts": 1,
     "src/server/orchestration/planner/greybox-multihop.ts": 5,
-    "src/server/orchestration/v9-cutover-helper.ts": 6,
     "src/server/probes/workflow.ts": 1,
     "src/server/proof-kernel/reflection.ts": 1,
     "src/server/proof-receipt.ts": 16,

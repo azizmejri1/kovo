@@ -48,7 +48,7 @@ export const ROOT_SERVICES: readonly string[] = Object.freeze([
   'RequestBroker', 'CanaryBroker', 'OobRelay', 'HostTimeoutBreaker', 'CredentialProvenanceStore', 'PersonaObjectLedger',
   'WireTemplateCatalog', 'Option7C12Runtime', 'AssetFrontier', 'EvidenceBus', 'ProxyGrid',
 ])
-export const TRACKED_DEP_INTERFACES: readonly string[] = Object.freeze(['Option7EngineDeps', 'V9Option7ExecutionSeam', 'V9LiveSeamHost'])
+export const TRACKED_DEP_INTERFACES: readonly string[] = Object.freeze(['Option7EngineDeps', 'V9Option7ExecutionSeam', 'RunGraph'])
 
 export const METRICS = ['compositionRoot', 'optionalDeps', 'toolNameSets', 'envReads', 'envDefaults', 'packedLines', 'effectiveLines'] as const
 export type Metric = (typeof METRICS)[number]

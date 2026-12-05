@@ -7,6 +7,8 @@
  * file lives in its own `describe` block with its original cases and assertions unchanged.
  */
 
+import { composeRun, type RunComposeDeps } from '../src/server/app/compose/compose-run.ts'
+import { buildLiveTestSeam } from './helpers/live-run-graph.ts'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
@@ -67,8 +69,7 @@ import {
   sendThroughHostBreaker,
 } from '../src/server/engine/host-timeout-breaker.ts'
 import { runOption7V9Engine } from '../src/server/engine/index.ts'
-import { buildV9Grant, buildV9LiveSeam } from '../src/server/engine/live-adapters.ts'
-import type { V9LiveSeamHost } from '../src/server/engine/live-adapters.ts'
+import { buildV9Grant } from '../src/server/engine/live-adapters.ts'
 import { v9EdgeProtectedOrigins } from '../src/server/engine/live-seam-helpers.ts'
 import { NegativeKnowledgeCache, normalizePathTemplate } from '../src/server/engine/negative-knowledge.ts'
 import type { InvestigatorAction, Option7RunResult, Option7TurnDriver } from '../src/server/engine/option7-coordinator.ts'
@@ -1152,7 +1153,7 @@ describe('proxy grid, negative-knowledge cache, and capability prober', () => {
 describe('host timeout breaker and live broker adapters', () => {
   /**
    * V9 live-adapter hardening (behavioral):
-   *   1. `HostTimeoutBreaker` + `buildV9LiveSeam().v9Transport` against a REAL hanging TCP server
+   *   1. `HostTimeoutBreaker` + `buildLiveTestSeam().v9Transport` against a REAL hanging TCP server
    *      (`tarpit.test`): 2 consecutive per-request timeouts quarantine the origin, emit ONE
    *      `host.quarantined` event, and the next 10 probes fail fast with zero network. A healthy
    *      origin (`app.test`) resets its counter and is never quarantined. The v9 worker is `running`
@@ -1180,7 +1181,8 @@ describe('host timeout breaker and live broker adapters', () => {
     return rows.map(r => ({ message: r.message, detail: r.detail ? JSON.parse(r.detail) as Record<string, unknown> : {} }))
   }
 
-  async function withPublicRun<T>(tier: 2 | 3, fn: (ctx: { storage: Store; runId: string; host: (overrides?: Partial<V9LiveSeamHost>) => V9LiveSeamHost }) => Promise<T>): Promise<T> {
+  type HostFactory = (overrides?: Partial<RunComposeDeps>) => RunComposeDeps
+  async function withPublicRun<T>(tier: 2 | 3, fn: (ctx: { storage: Store; runId: string; host: HostFactory }) => Promise<T>): Promise<T> {
     const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-breaker-'))
     const restoreEnv = applyEnv({ KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: undefined, KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined })
     const storage = new Store(dataDir)
@@ -1194,7 +1196,7 @@ describe('host timeout breaker and live broker adapters', () => {
       const setup = await setupApprovedRun(storage, { environment: 'public', seeds: [APP, TARPIT], tier, budgetRequests: 500 })
       const profiles = privateModelProfiles(storage)
       const ac = new AbortController()
-      const host = (overrides: Partial<V9LiveSeamHost> = {}): V9LiveSeamHost => ({
+      const host = (overrides: Partial<RunComposeDeps> = {}): RunComposeDeps => ({
         storage, broker: {} as never, canaryBroker: {} as never, maxDurationMs: 600_000, profiles, signal: ac.signal, permitted: () => true,
         personaAuth: { cloneSession: () => null, sessions: { session: () => null }, stopRunRefreshers: () => undefined } as never,
         ...overrides,
@@ -1234,10 +1236,10 @@ describe('host timeout breaker and live broker adapters', () => {
     try {
       await withPublicRun(2, async ({ storage, runId, host }) => {
         // Without a live-owner hook the worker stays queued (an unowned running row would be reaped as orphaned).
-        buildV9LiveSeam(host(), storage.run(runId))
+        buildLiveTestSeam(host(), storage.run(runId))
         assert.equal(storage.runDetail(runId).assignments.find(a => a.title === 'Option 7 v9 Engine')?.status, 'queued')
         const claims: string[] = [], releases: string[] = []
-        const seam = buildV9LiveSeam(host({
+        const seam = buildLiveTestSeam(host({
           broker: broker as never, hostTimeouts: { requestTimeoutMs: 1_000, maxConsecutiveTimeouts: 2 },
           claimLiveAssignment: a => { claims.push(a.id); return () => { releases.push(a.id) } },
         }), storage.run(runId))
@@ -1318,7 +1320,7 @@ describe('host timeout breaker and live broker adapters', () => {
     await withPublicRun(2, async ({ storage, runId, host }) => {
       const run = storage.run(runId)
       const worker = storage.makeWorker(run, 'investigation', run.candidates[0], 'grant-test', 'grant-test')
-      const grant = buildV9Grant(host(), run, worker.id, new Map(), [])
+      const grant = buildV9Grant(composeRun(host(), run), run, worker.id, new Map(), [])
       grant.audit('denied', APP, undefined, { reason: 'out_of_scope', method: 'POST', path: '/api/pay', persona: 'alice' })
       const denied = events(storage, runId, 'broker.denied')
       assert.equal(denied.length, 1)
@@ -1339,7 +1341,7 @@ describe('host timeout breaker and live broker adapters', () => {
       let run = storage.run(runId)
       const worker = storage.makeWorker(run, 'investigation', run.candidates[0], 'grant-test', 'grant-test')
       const ctx = { personaHandle: null, body: '{"amount":1}', headers: { 'content-type': 'application/json' }, effectiveMethod: 'POST' }
-      const autonomous = buildV9Grant(host(), run, worker.id, new Map(), [])
+      const autonomous = buildV9Grant(composeRun(host(), run), run, worker.id, new Map(), [])
       assert.equal(autonomous.isStateChangeApproved?.(APP, 'POST', '/api/pay', ctx), true, 'autonomous public run allows in-scope state change')
       assert.equal(autonomous.isStateChangeApproved?.('https://evil.test', 'POST', '/api/pay', ctx), false, 'never out of scope')
       assert.equal(autonomous.isStateChangeApproved?.(APP, 'POST', '/api/pay', { ...ctx, isRaceBurst: true }), false, 'non-overridable shapes still need a human')
@@ -1350,7 +1352,7 @@ describe('host timeout breaker and live broker adapters', () => {
 
       storage.updateRun(runId, { approvalPolicy: 'auto_review' })
       run = storage.run(runId)
-      const supervised = buildV9Grant(host(), run, worker.id, new Map(), [])
+      const supervised = buildV9Grant(composeRun(host(), run), run, worker.id, new Map(), [])
       assert.equal(supervised.isStateChangeApproved?.(APP, 'POST', '/api/pay', ctx), false)
       const denial = events(storage, runId, 'v9.state_change_denied').at(-1)
       assert.equal(denial?.detail.reason, 'state_change_requires_approval')

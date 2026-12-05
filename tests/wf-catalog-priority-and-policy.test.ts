@@ -10,6 +10,7 @@
  *   4. `hasPostFetchTenantCheck` in `data-access-obligations.ts` scans strictly after `callLine` (`i + 1 > callLine`)
  *      and rejects comparisons against `null`/`undefined`/`None`/`nil`/booleans/literals across ORM adapters.
  */
+import { buildLiveTestSeam } from './helpers/live-run-graph.ts'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -309,7 +310,7 @@ test('2b: buildV9LiveSeam merges Phase-0 persisted runtime_graphql_catalog with 
     })
 
     // Black-box (no mounted repoDir): Phase-0 runtime catalogs must STILL hydrate sdlOperations + routes
-    const bbSeam = buildV9LiveSeam(makeHost(), storage.run(setup.runId))
+    const bbSeam = buildLiveTestSeam(makeHost(), storage.run(setup.runId))
     assert.deepEqual(
       (bbSeam.sdlOperations ?? []).map(o => `${o.type}:${o.field}`),
       ['Query:orgInvoices', 'Mutation:deleteWorkspace'],
@@ -324,7 +325,7 @@ test('2b: buildV9LiveSeam merges Phase-0 persisted runtime_graphql_catalog with 
     const appDir = join(projectReposDir(dataDir, setup.projectId), 'acme', 'gql-app')
     mkdirSync(appDir, { recursive: true })
     writeFileSync(join(appDir, 'schema.graphql'), 'type Query {\n  orgInvoices: [String!]!\n  viewer: String!\n}\n', 'utf8')
-    const wbSeam = buildV9LiveSeam(makeHost(), storage.run(setup.runId))
+    const wbSeam = buildLiveTestSeam(makeHost(), storage.run(setup.runId))
     assert.deepEqual(
       (wbSeam.sdlOperations ?? []).map(o => `${o.type}:${o.field}`),
       ['Query:orgInvoices', 'Query:viewer', 'Mutation:deleteWorkspace'],

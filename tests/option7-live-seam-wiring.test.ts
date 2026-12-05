@@ -14,6 +14,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { buildLiveTestSeam } from './helpers/live-run-graph.ts'
 import { startPaygrid } from './fixtures/multihop-compat/apps/paygrid/index.ts'
 import { getAppRuntime } from '../src/server/app-runtime.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
@@ -26,7 +27,6 @@ import {
   resolveV9RepoDir,
   runOption7V9Engine,
   computeV9DeadlineMs,
-  buildV9LiveSeam,
   loadCodeAuditHypothesesFromStorage,
   type WhiteBoxPlanStats,
 } from '../src/server/engine/index.ts'
@@ -659,7 +659,7 @@ test('9: computeV9DeadlineMs reserves 15s shutdown margin when maxDurationMs >= 
     const run = storage.run(setup.runId)
     const profiles = privateModelProfiles(storage)
     const ac = new AbortController()
-    const seam = buildV9LiveSeam(
+    const seam = buildLiveTestSeam(
       {
         storage,
         broker: {} as never,
@@ -859,17 +859,17 @@ test('10: V9-B4 buildV9LiveSeam wires maxTurnsPerBranch (>=24), allows low-priv/
     })
 
     // 1. maxTurnsPerBranch is the operator's run workerMaxTurns, passed through UNCLAMPED (C2-P1: no hidden [18, 28] micro-cap)
-    const defaultSeam = buildV9LiveSeam(makeHost(), baseRun)
+    const defaultSeam = buildLiveTestSeam(makeHost(), baseRun)
     assert.equal(
       defaultSeam.maxTurnsPerBranch,
       baseRun.workerMaxTurns,
       'default seam carries the run workerMaxTurns budget',
     )
-    const lowSeam = buildV9LiveSeam(makeHost(), { ...baseRun, workerMaxTurns: 10 })
+    const lowSeam = buildLiveTestSeam(makeHost(), { ...baseRun, workerMaxTurns: 10 })
     assert.equal(lowSeam.maxTurnsPerBranch, 10, 'workerMaxTurns=10 must pass through unclamped')
-    const midSeam = buildV9LiveSeam(makeHost(), { ...baseRun, workerMaxTurns: 22 })
+    const midSeam = buildLiveTestSeam(makeHost(), { ...baseRun, workerMaxTurns: 22 })
     assert.equal(midSeam.maxTurnsPerBranch, 22, 'workerMaxTurns=22 must pass through unclamped')
-    const highSeam = buildV9LiveSeam(makeHost(), { ...baseRun, workerMaxTurns: 180 })
+    const highSeam = buildLiveTestSeam(makeHost(), { ...baseRun, workerMaxTurns: 180 })
     assert.equal(highSeam.maxTurnsPerBranch, 180, 'workerMaxTurns=180 must pass through unclamped')
 
     // 2. PrincipalScopePolicy allows low-priv & anon personas on admin/cross-tenant routes, blocks pre-seeded owner control shortcut
@@ -1179,7 +1179,7 @@ test('11: V9-B6 scales global turn budget by duration (>240 for 10m/30m), retain
         },
       ],
     })
-    const seam = buildV9LiveSeam(
+    const seam = buildLiveTestSeam(
       {
         storage,
         broker: {} as never,
@@ -1280,7 +1280,7 @@ test('11: V9-B6 scales global turn budget by duration (>240 for 10m/30m), retain
         },
       ],
     })
-    const revokedSeam = buildV9LiveSeam(
+    const revokedSeam = buildLiveTestSeam(
       {
         storage,
         broker: {} as never,
@@ -1316,7 +1316,7 @@ test('11: V9-B6 scales global turn budget by duration (>240 for 10m/30m), retain
   }
 })
 
-test('12: V9-B7 loadCodeAuditHypothesesFromStorage bridges Store suspects into Wave 1 + system prompt and skips cleanly when codeAudit fails', async () => {
+test('12: V9-B7 loadCodeAuditHypothesesFromStorage bridges Store suspects into Wave 1 + system prompt (no repo pre-pass hook: stored suspects alone rank Wave 1)', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b7-bridge-'))
   const restoreEnv = applyEnv({
     KOVO_DATA_DIR: dataDir,
@@ -1381,10 +1381,6 @@ test('12: V9-B7 loadCodeAuditHypothesesFromStorage bridges Store suspects into W
         leadMarketEnabled: false,
         worldBuilderEnabled: false,
         storage,
-        v9RepoDir: dataDir,
-        v9RunCodeAudit: async () => {
-          throw new Error('simulated transient code-audit timeout')
-        },
         allowedOrigins: [apiOrigin],
         assetConcurrency: 1,
         routes: [
@@ -1440,12 +1436,8 @@ test('12: V9-B7 loadCodeAuditHypothesesFromStorage bridges Store suspects into W
       { id: setup.runId },
     )
 
-    assert.equal(ok, true, 'Option 7 must still run cleanly when v9RunCodeAudit fails')
+    assert.equal(ok, true, 'Option 7 runs cleanly on stored code-audit suspects')
     const events = listEventKinds(storage, setup.runId)
-    assert.ok(
-      events.some(e => e.kind === 'v9.option7.code_audit_skipped'),
-      'expected v9.option7.code_audit_skipped event on codeAudit failure',
-    )
     assert.equal(
       seenOrder[0],
       'asset_documents_storage',
@@ -1523,7 +1515,7 @@ test('13: V9-B8 records v9.option7.verify_result in SQLite on verify_chain (with
       ],
     })
     const run = storage.run(setup.runId)
-    const seam = buildV9LiveSeam(
+    const seam = buildLiveTestSeam(
       {
         storage,
         broker: {} as never,
@@ -1872,7 +1864,7 @@ test('14: V9-B9/D1 v9.option7.verify_result logs primary scriptReason cleanly wi
       },
     }
 
-    const seam = buildV9LiveSeam(
+    const seam = buildLiveTestSeam(
       {
         storage,
         broker: fakeBroker as never,
@@ -2272,7 +2264,7 @@ test('15: V9-B9/C1 createV9TurnDriver sends only the submit_whitebox_hypotheses 
       budgetUsd: 5,
       budgetRequests: 100,
     })
-    const seam = buildV9LiveSeam(
+    const seam = buildLiveTestSeam(
       {
         storage,
         broker: {} as never,

@@ -14,6 +14,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { buildLiveTestSeam } from './helpers/live-run-graph.ts'
 import { startPaygrid } from './fixtures/multihop-compat/apps/paygrid/index.ts'
 import { getAppRuntime } from '../src/server/app-runtime.ts'
 import { PersonaAuthManager } from '../src/server/boundary/auth/persona-auth.ts'
@@ -25,11 +26,7 @@ import {
   saveModelProfile,
 } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
-import {
-  runOption7V9Engine,
-  buildV9LiveSeam,
-  type WhiteBoxPlanStats,
-} from '../src/server/engine/index.ts'
+import { runOption7V9Engine, type WhiteBoxPlanStats } from '../src/server/engine/index.ts'
 import { DEFAULT_WB_PLAN_CONCURRENCY } from '../src/server/engine/whitebox-planner.ts'
 
 import { compileCausalReplayDraft } from '../src/server/engine/causal-autocompiler.ts'
@@ -2146,7 +2143,7 @@ test('23: V9-D1 createV9KernelVerifier fails closed with 0 findings when runAgen
       },
     }
 
-    const seam = buildV9LiveSeam(
+    const seam = buildLiveTestSeam(
       {
         storage,
         broker: fakeBroker as never,
@@ -3117,7 +3114,7 @@ test('26: V9-D2 live loopback confirmation — non-adjacent 4-hop value_binding 
     runtime = getAppRuntime({ dataDir, store: storage })
     const personaAuth = new PersonaAuthManager()
     const broker = new RequestBroker({ storage, canaryBroker: runtime.canaryBroker })
-    const seam = buildV9LiveSeam(
+    const seam = buildLiveTestSeam(
       {
         storage,
         broker,

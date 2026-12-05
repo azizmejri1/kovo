@@ -22,7 +22,7 @@ import { recordPhase0ExchangeInRunCatalog } from '../src/server/orchestration/pl
 import { privateModelProfiles, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { Store, type Assignment, type Run } from '../src/server/store.ts'
-import type { V9LiveMetrics, V9LiveSeamHost } from '../src/server/engine/live-adapters.ts'
+import type { V9LiveMetrics, LiveRunGraph } from '../src/server/engine/live-adapters.ts'
 import { createV9LiveOracleHandlers, executeOracleToolAction, type Option7OracleHandlers } from '../src/server/engine/oracle-tool-handlers.ts'
 import type { CrownJewelAsset } from '../src/server/engine/asset-triage.ts'
 import { openV9RunWorldState, releaseV9RunWorldState } from '../src/server/engine/run-world-state.ts'
@@ -51,7 +51,7 @@ function makeHarness(opts: { backend: WorkerBackend | null; hostError?: string }
       event: (_runId: string, kind: string, message: string, detail: Record<string, unknown>) => { events.push({ kind, message, detail }) },
     },
     broker: {}, canaryBroker: {}, signal: new AbortController().signal,
-  } as unknown as V9LiveSeamHost
+  } as unknown as LiveRunGraph
   const run = { id: `run-${Math.random().toString(36).slice(2)}` } as Run
   const assignment = { id: 'asg-1' } as Assignment
   const grant = { canRead: () => true, secrets: [{ value: SECRET, placeholder: '[api_key]' }] } as unknown as Grant

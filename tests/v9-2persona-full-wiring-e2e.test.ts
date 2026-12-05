@@ -23,6 +23,7 @@
  * concern: `matchHostExchangeIds` must not drop that observed anon denial and synthesize a `user-b` control that 200s.
  * All identifiers/tokens are synthetic fixture strings (no real tenants, hosts, or credentials).
  */
+import { buildLiveTestSeam } from './helpers/live-run-graph.ts'
 import assert from 'node:assert/strict'
 import { createHmac, randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -359,7 +360,7 @@ async function runTwoPersonaScan(): Promise<ScanHarness> {
 
   runtime = getAppRuntime({ dataDir, store: storage })
   const broker = new RequestBroker({ storage, canaryBroker: runtime.canaryBroker, resolve: async () => [{ address: '127.0.0.1', family: 4 }] })
-  const seam = buildV9LiveSeam({
+  const seam = buildLiveTestSeam({
     storage, broker, personaAuth: new PersonaAuthManager(), canaryBroker: runtime.canaryBroker,
     maxDurationMs: 120_000, profiles: privateModelProfiles(storage), signal: abort.signal, permitted: () => true,
   }, storage.run(setup.runId))
