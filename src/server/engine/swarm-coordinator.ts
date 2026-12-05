@@ -22,6 +22,7 @@ import type { GridRoute } from './proxy-grid.ts'
 import {
   resolveBranchMaxTurns,
   RUN_WORKER_CONCURRENCY_HARD_CEILINGS,
+  SWARM_ZERO_ACTION_STALL_CIRCUIT_WORKERS,
   V9_GLOBAL_TURN_BUDGET_DEFAULTS,
 } from '../run-safety-budgets.ts'
 import {
@@ -113,8 +114,6 @@ export interface SwarmRunResult {
 const DEFAULT_SWARM_HUNTER_MIN_CONCURRENCY = 8
 const DEFAULT_SWARM_HUNTER_MAX_CONCURRENCY =
   RUN_WORKER_CONCURRENCY_HARD_CEILINGS.maxWorkerConcurrency
-/** Consecutive workers ending `stalled` with zero executed actions that open the stall circuit (pool stops). */
-const SWARM_ZERO_ACTION_STALL_CIRCUIT_WORKERS = 3
 const MAX_CATALOG_LINES = 160 // kovo-cap: render:route-catalog-prompt (tail counted, repo_search pages it)
 
 interface PendingWorker {
