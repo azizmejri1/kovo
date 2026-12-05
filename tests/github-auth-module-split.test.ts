@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, test } from 'node:test'
 import * as facade from '../src/server/github-auth.ts'
 import * as deviceFlow from '../src/server/remediation/github-auth-device-flow.ts'
 import * as vault from '../src/server/remediation/github-auth-vault.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const FACADE_RUNTIME_EXPORTS = [
   'DEFAULT_GITHUB_API_BASE_URL',
@@ -181,18 +182,13 @@ describe('github-auth module split', () => {
   })
 
   test('unconnected workspace fails closed without falling back to the fixture PAT', async () => {
-    const prior = process.env.KOVO_ALLOW_FIXTURE_GITHUB_PAT
-    delete process.env.KOVO_ALLOW_FIXTURE_GITHUB_PAT
-    try {
-      const { fetchImpl, calls } = fakeFetch(() => json({}))
-      await assert.rejects(
-        facade.listAccessibleGithubRepos({ dataDir, apiBaseUrl: API, fetchImpl }),
-        /GitHub is not connected for this workspace/,
-      )
-      assert.deepEqual(calls, [])
-      assert.equal(facade.hasGithubPat({ dataDir }), false)
-    } finally {
-      if (prior !== undefined) process.env.KOVO_ALLOW_FIXTURE_GITHUB_PAT = prior
-    }
+    using _env = withEnv({ KOVO_ALLOW_FIXTURE_GITHUB_PAT: undefined })
+    const { fetchImpl, calls } = fakeFetch(() => json({}))
+    await assert.rejects(
+      facade.listAccessibleGithubRepos({ dataDir, apiBaseUrl: API, fetchImpl }),
+      /GitHub is not connected for this workspace/,
+    )
+    assert.deepEqual(calls, [])
+    assert.equal(facade.hasGithubPat({ dataDir }), false)
   })
 })

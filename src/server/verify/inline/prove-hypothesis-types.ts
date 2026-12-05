@@ -9,17 +9,10 @@
  * world-builder seeds carry `scope: 'world_seed'` and are visible to a plan ONLY when the plan explicitly references them,
  * so a seed can never shadow a plan's own `victim_baseline_id` read.
  */
+import type { ProveHypothesisClass } from '../../protocol/hypothesis-registry.ts'
 
-/** Hypothesis families the compiler can prove (control vs. variant differential probes). */
-export type ProveHypothesisClass =
-  | 'tenancy_read'
-  | 'tenancy_write'
-  | 'tenancy_delete'
-  | 'secondary_fk_write'
-  | 'intra_tenant_rbac'
-  | 'field_scope_rls'
-  | 'identity_binding'
-  | 'anti_abuse_parity'
+/** Hypothesis families the compiler can prove: owned by the core `HypothesisClassRegistry` (single authoritative list). */
+export type { ProveHypothesisClass } from '../../protocol/hypothesis-registry.ts'
 
 /** Role a minted entity plays inside a proof plan. */
 export type EntityPurpose = 'victim_seed' | 'attacker_mutation' | 'control' | 'parent_fk'
@@ -30,11 +23,25 @@ export type EntityHandleScope = 'proof_plan' | 'world_seed'
 /** Where an entity recipe came from; `flash_mint_spec` is cached only after live 2xx/3xx echo attestation. */
 export type EntityRecipeSource = 'wire_exemplar' | 'observed_create' | 'flash_mint_spec' | 'explicit'
 
-/** One literal operation (concrete path, never a probe string). */
+/**
+ * One literal operation (concrete path, never a probe string). `{ origin, method, path }` is the backward-compatible core;
+ * the optional wire envelope carries non-REST framing (GraphQL / tRPC / JSON-RPC bodies, protocol headers) so the host can
+ * replay the exact operation instead of a body-less `POST /graphql`.
+ */
 export interface ProofOperationRef {
   readonly origin: string
   readonly method: string
   readonly path: string
+  /** Protocol headers (never credentials: persona auth is attached by the host). */
+  readonly headers?: Readonly<Record<string, string>>
+  /** Structured request body template (`{id}` / `{{canary}}` placeholders are host-substituted). */
+  readonly body?: unknown
+  /** Wire-envelope query input; `parseProveHypothesisArgs` folds it into `path` (percent-encoded) before planning. */
+  readonly query?: Readonly<Record<string, string>>
+  /** JSON pointer of the class-specific body slot (RBAC unique key, anti-abuse varying leaf, field-scope field). */
+  readonly slotPath?: string
+  /** Canonical `OperationKey` the caller observed (catalog / ledger join key; informational, never trusted for routing). */
+  readonly operationKey?: string
 }
 
 /** Declarative create recipe: a structural body template plus host-attested canary / parent-FK slots (JSON pointers). */

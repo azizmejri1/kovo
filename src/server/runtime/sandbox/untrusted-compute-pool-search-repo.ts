@@ -2,7 +2,15 @@
  * Bounded off-host repository scanner backing the `search_repo` untrusted-compute task (`R4-H-15`).
  * Re-exported verbatim by `untrusted-compute-pool.ts`.
  */
-import { lstatSync, readdirSync, readFileSync } from 'node:fs'
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readSync,
+} from 'node:fs'
 import { join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { resolveRunSafetyBudgets } from '../../run-safety-budgets.ts'
@@ -105,6 +113,37 @@ function isSensitiveWorkerRepoSegment(
   return false
 }
 
+/**
+ * Open `absPath` with `O_NOFOLLOW` and validate the opened descriptor via `fstat` (no `lstat` →
+ * `readFile` TOCTOU window): symlinks (ELOOP), non-regular files, empty and oversize files are
+ * rejected fail-closed with `null`. `budgetExceeded` is invoked with the size before any read.
+ */
+export function readRegularFileNoFollow(
+  absPath: string,
+  maxFileBytes: number,
+  budgetExceeded: (size: number) => boolean = () => false,
+): Buffer | null {
+  let fd: number | undefined
+  try {
+    fd = openSync(absPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK)
+    const st = fstatSync(fd)
+    if (!st.isFile() || st.size === 0 || st.size > maxFileBytes) return null
+    if (budgetExceeded(st.size)) return null
+    const buf = Buffer.alloc(st.size)
+    let read = 0
+    while (read < buf.length) {
+      const n = readSync(fd, buf, read, buf.length - read, read)
+      if (n <= 0) break
+      read += n
+    }
+    return buf.subarray(0, read)
+  } catch {
+    return null
+  } finally {
+    if (fd !== undefined) closeSync(fd)
+  }
+}
+
 function isWorkerBinaryBuffer(buf: Buffer): boolean {
   const probeLen = Math.min(buf.length, 8_192)
   for (let i = 0; i < probeLen; i += 1) {
@@ -193,24 +232,15 @@ export function executeSearchRepoScan(request: SearchRepoWorkerRequest): SearchR
       truncationReason = 'max_bytes'
       return
     }
-    let st
-    try {
-      st = lstatSync(absPath)
-    } catch {
-      return
-    }
-    if (!st.isFile() || st.isSymbolicLink() || st.size === 0 || st.size > maxFileBytes) return
-    if (totalBytesScanned > 0 && totalBytesScanned + st.size > maxBytes) {
-      truncated = true
-      truncationReason = 'max_bytes'
-      return
-    }
-    let buf: Buffer
-    try {
-      buf = readFileSync(absPath)
-    } catch {
-      return
-    }
+    const buf = readRegularFileNoFollow(absPath, maxFileBytes, size => {
+      if (totalBytesScanned > 0 && totalBytesScanned + size > maxBytes) {
+        truncated = true
+        truncationReason = 'max_bytes'
+        return true
+      }
+      return false
+    })
+    if (!buf) return
     if (isWorkerBinaryBuffer(buf)) return
     filesScanned += 1
     totalBytesScanned += buf.length

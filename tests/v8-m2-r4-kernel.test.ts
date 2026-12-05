@@ -54,6 +54,7 @@ import {
 import { TranscriptStore, evaluateClaims } from '../src/server/verify-claims.ts'
 import { parseCapabilityArg } from '../src/server/verify/script/verify-support.ts'
 import { VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -147,29 +148,13 @@ function callVerifyRpc(rpc: VerifyRpcServer, op: string, args: Record<string, un
 }
 
 async function withSdkContext<T>(rpc: VerifyRpcServer, fn: (ctx: VerifyContext) => Promise<T>): Promise<T> {
-  const saved = {
-    sock: process.env[VERIFY_RPC_SOCKET_ENV],
-    tok: process.env[VERIFY_RPC_TOKEN_ENV],
-    nonce: process.env[VERIFY_NONCE_ENV],
-    ctx: process.env[VERIFY_RPC_CONTEXT_ENV],
-  }
-  process.env[VERIFY_RPC_SOCKET_ENV] = rpc.socketPath
-  process.env[VERIFY_RPC_TOKEN_ENV] = join(rpc.hostDir, 'token')
-  process.env[VERIFY_RPC_CONTEXT_ENV] = join(rpc.hostDir, 'context.json')
-  process.env[VERIFY_NONCE_ENV] = rpc.nonce
-  try {
-    return await fn(new VerifyContext())
-  } finally {
-    for (const [k, v] of [
-      [VERIFY_RPC_SOCKET_ENV, saved.sock],
-      [VERIFY_RPC_TOKEN_ENV, saved.tok],
-      [VERIFY_NONCE_ENV, saved.nonce],
-      [VERIFY_RPC_CONTEXT_ENV, saved.ctx],
-    ] as const) {
-      if (v === undefined) delete process.env[k]
-      else process.env[k] = v
-    }
-  }
+  using _env = withEnv({
+    [VERIFY_RPC_SOCKET_ENV]: rpc.socketPath,
+    [VERIFY_RPC_TOKEN_ENV]: join(rpc.hostDir, 'token'),
+    [VERIFY_RPC_CONTEXT_ENV]: join(rpc.hostDir, 'context.json'),
+    [VERIFY_NONCE_ENV]: rpc.nonce,
+  })
+  return await fn(new VerifyContext())
 }
 
 // ============================================================================

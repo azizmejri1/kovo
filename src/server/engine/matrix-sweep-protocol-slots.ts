@@ -4,8 +4,9 @@
  */
 import type { DataAccessObligation, GraphqlSdlOperation } from '../discovery/audit/data-access-obligations.ts'
 import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
+import { resolveEntitySlots } from '../protocol/entity-slot.ts'
 import { decodeProtocolRequest, type DecodedRequest } from '../protocol/operation-ir.ts'
-import { BidirectionalSlotCodec, type SlotNode, type SlotTree } from '../protocol/slot-codec.ts'
+import { compileVariant, decodeTemplate } from '../protocol/request-compiler.ts'
 import type { MatrixSweepHttpResponse, MatrixSweepIdSlot, MatrixSweepPersona, MatrixSweepRequest, MatrixSweepSlot } from './matrix-sweep.ts'
 import { getDiscoveredServerActions, getServerActionShapes, hydrateServerActionBody, isMutatingActionName, mergeServerActions, resolveNextActionPagePath, synthesizeBlackBoxActionShape, type ServerActionParamShape } from './next-action-hydrate.ts'
 import type { PersonaObjectEntry, PersonaObjectLedger } from './persona-object-ledger.ts'
@@ -584,181 +585,147 @@ export function collectBaselineSeedCandidates(
   candidates.sort((a, b) => a.prio - b.prio || a.path.localeCompare(b.path) || a.origin.localeCompare(b.origin))
   return { candidates, seen }
 }
-// V11/C8-S3 Protocol-Aware ID Slot Inference & Victim-ID Substitution via Bidirectional SlotTree Codec
-const PROTOCOL_SLOT_CODEC = new BidirectionalSlotCodec()
-const ID_SLOT_KEY_RE = /^(?:id|_id|uuid|guid|uid|cuid|ulid|[a-z][a-z0-9]*(?:Id|_id|Uuid|_uuid))$/
+// C16-E4/E5: Protocol-Agnostic ID Slot Inference & Victim-ID Substitution via EntitySlot + RequestCompiler
 const isPlainObj = (v: unknown): v is Record<string, unknown> => Boolean(v && typeof v === 'object' && !Array.isArray(v))
 const parseJsonSafe = (raw?: string): unknown => { if (!raw) return undefined; const t = raw.trim(); if (!t) return undefined; try { return JSON.parse(t) } catch { return undefined } }
-const leafLogicalName = (leaf: SlotNode): string => (typeof leaf.meta?.logicalFieldName === 'string' && leaf.meta.logicalFieldName ? leaf.meta.logicalFieldName : leaf.name)
-const isPatchableIdLeaf = (leaf: SlotNode): boolean => leaf.mutable && leaf.kind === 'scalar' && !leaf.meta?.flightSentinel && !leaf.meta?.flightControlPart
-const isScalarTextVal = (v: SlotNode['value']): v is string | number => typeof v === 'string' || typeof v === 'number'
-function findFirstIdLeafInSlots(leaves: readonly SlotNode[], opts: { wantVal?: string; wantKey?: string; ledgerIds?: ReadonlySet<string> }): { fieldName: string; value: string } | undefined {
-  if (opts.wantVal) for (const l of leaves) if (isScalarTextVal(l.value) && String(l.value) === opts.wantVal) return { fieldName: leafLogicalName(l), value: String(l.value) }
-  if (opts.ledgerIds?.size) for (const l of leaves) if (isScalarTextVal(l.value) && opts.ledgerIds.has(String(l.value))) return { fieldName: leafLogicalName(l), value: String(l.value) }
-  if (opts.wantKey) {
-    const wantNorm = normKey(opts.wantKey)
-    for (const l of leaves) if ((normKey(l.name) === wantNorm || normKey(leafLogicalName(l)) === wantNorm) && isScalarTextVal(l.value) && String(l.value).trim()) return { fieldName: leafLogicalName(l), value: String(l.value) }
-  }
-  for (const l of leaves) {
-    const logical = leafLogicalName(l)
-    if ((ID_SLOT_KEY_RE.test(l.name) || ID_SLOT_KEY_RE.test(logical)) && isScalarTextVal(l.value) && String(l.value).trim()) return { fieldName: logical, value: String(l.value) }
-  }
-  return undefined
+const toMatrixSlotTransport = (raw: string): MatrixSweepIdSlot['transport'] =>
+  raw === 'trpc' || raw === 'graphql' || raw === 'next-action' || raw === 'rest' ? raw : 'other'
+const isGqlPath = (p: string): boolean => GQL_PATH_RE.test(p) || GQL_METADATA_PATH_RE.test(p)
+const okSub = (path: string, body: string | undefined, origBody: string | undefined): SubstituteVictimIdResult => {
+  const b = body !== undefined ? body : origBody
+  return { ok: true, path, ...(b !== undefined ? { body: b } : {}), substituted: true }
 }
-function selectPatchSlotPaths(leaves: readonly SlotNode[], fieldName: string, origVal: string): string[] {
-  if (origVal) {
-    const exact = leaves.filter(l => isScalarTextVal(l.value) && String(l.value) === origVal).map(l => l.path)
-    if (exact.length > 0) return exact
-  }
-  const pickPerGroup = (predicate: (l: SlotNode) => boolean): string[] => {
-    const picked: string[] = [], seenGroups = new Set<string>()
-    for (const l of leaves) {
-      if (!(isScalarTextVal(l.value) || l.value === null) || !predicate(l)) continue
-      const g = l.meta?.batchIndex !== undefined ? `batch:${String(l.meta.batchIndex)}` : 'single'
-      if (seenGroups.has(g)) continue
-      seenGroups.add(g); picked.push(l.path)
-    }
-    return picked
-  }
-  if (fieldName) {
-    const wantNorm = normKey(fieldName)
-    const byKey = pickPerGroup(l => normKey(l.name) === wantNorm || normKey(leafLogicalName(l)) === wantNorm)
-    if (byKey.length > 0) return byKey
-  }
-  return pickPerGroup(l => ID_SLOT_KEY_RE.test(l.name) || ID_SLOT_KEY_RE.test(leafLogicalName(l)))
-}
-const applySlotPatches = (tree: SlotTree, slotPaths: readonly string[], victimId: string): SlotTree => slotPaths.reduce((next, p) => PROTOCOL_SLOT_CODEC.patchSlot(next, p, victimId), tree)
-function encodePatchedSub(tree: SlotTree, origBody: string | undefined): SubstituteVictimIdResult {
-  const encoded = PROTOCOL_SLOT_CODEC.encode(tree)
-  const body = encoded.body !== undefined ? encoded.body : origBody
-  return { ok: true, path: encoded.path, ...(body !== undefined ? { body } : {}), substituted: true }
-}
-/** Infer typed `MatrixSweepIdSlot` from protocol request metadata (`argSlots`, pathTemplate, tRPC/GraphQL/REST/form/multipart/Next-Action). */
+
+/** Infer typed `MatrixSweepIdSlot` via shared `EntitySlot` resolver across all wire formats. */
 export function inferIdSlotFromRequest(input: {
   readonly transport?: string; readonly method: string; readonly path: string; readonly pathTemplate?: string
-  readonly headers?: Readonly<Record<string, string>>; readonly body?: string; readonly decoded?: DecodedRequest; readonly originalValue?: string; readonly fieldName?: string
-  readonly victimEntries?: readonly PersonaObjectEntry[]
+  readonly headers?: Readonly<Record<string, string>>; readonly body?: string; readonly decoded?: DecodedRequest
+  readonly originalValue?: string; readonly fieldName?: string; readonly victimEntries?: readonly PersonaObjectEntry[]
 }): MatrixSweepIdSlot | undefined {
   const [pathOnly = '/'] = input.path.split('?'), method = input.method.toUpperCase()
-  const transport = input.transport ?? input.decoded?.transport ?? (isTrpcPath(pathOnly) ? 'trpc' : (GQL_PATH_RE.test(pathOnly) || GQL_METADATA_PATH_RE.test(pathOnly)) ? 'graphql' : (headerCI(input.headers, 'next-action') ? 'next-action' : 'rest'))
-  const ledgerIds = input.victimEntries?.length ? new Set(input.victimEntries.map(e => e.resourceId)) : undefined
-  const want = { ...(input.originalValue ? { wantVal: input.originalValue } : {}), ...(input.fieldName ? { wantKey: input.fieldName } : {}), ...(ledgerIds ? { ledgerIds } : {}) }
-  const tree = PROTOCOL_SLOT_CODEC.decode({ method, path: input.path, ...(input.headers ? { headers: input.headers } : {}), ...(input.body !== undefined ? { body: input.body } : {}), transport, ...(input.pathTemplate ? { pathTemplate: input.pathTemplate } : {}) })
-  if (transport === 'trpc' || isTrpcPath(pathOnly)) {
-    const loc = method === 'GET' ? 'query' : 'body', superjson = Boolean(tree.framing.trpc?.superjson)
-    const trpcLeaves = tree.leaves.filter(l => isPatchableIdLeaf(l) && l.location === loc && l.meta?.trpc === true && (l.meta?.batchIndex === undefined || String(l.meta.batchIndex) === '0'))
-    const hit = findFirstIdLeafInSlots(trpcLeaves, want) ?? (() => { const prim = trpcLeaves.find(l => l.name === 'input' && typeof l.value === 'string' && l.value.trim()); return prim ? { fieldName: 'input', value: String(prim.value) } : undefined })()
-    if (hit) return { transport: 'trpc', location: loc, fieldName: hit.fieldName, originalValue: hit.value, superjson }
-    return input.originalValue ? { transport: 'trpc', location: loc, fieldName: input.fieldName || 'id', originalValue: input.originalValue, superjson } : undefined
-  }
-  if (transport === 'graphql' || GQL_PATH_RE.test(pathOnly) || GQL_METADATA_PATH_RE.test(pathOnly)) {
-    const varLeaves = tree.leaves.filter(l => isPatchableIdLeaf(l) && l.meta?.graphqlVariable === true && (l.meta?.batchIndex === undefined || Number(l.meta.batchIndex) === 0))
-    const inlineLeaves = tree.leaves.filter(l => isPatchableIdLeaf(l) && l.meta?.graphqlInlineArg === true && (l.meta?.batchIndex === undefined || Number(l.meta.batchIndex) === 0))
-    const hit = findFirstIdLeafInSlots(varLeaves, want) ?? findFirstIdLeafInSlots(inlineLeaves, want)
-    if (hit) return { transport: 'graphql', location: method === 'GET' ? 'query' : 'body', fieldName: hit.fieldName, originalValue: hit.value }
-    return input.originalValue ? { transport: 'graphql', location: 'body', fieldName: input.fieldName || 'id', originalValue: input.originalValue } : undefined
-  }
-  const pathLeaves = tree.leaves.filter(l => l.location === 'path')
-  if (input.originalValue) {
-    for (let i = pathLeaves.length - 1; i >= 0; i -= 1) {
-      const leaf = pathLeaves[i]!
-      if (String(leaf.value ?? '') === input.originalValue) {
-        const paramName = typeof leaf.meta?.paramName === 'string' ? leaf.meta.paramName : undefined
-        return { transport: 'rest', location: 'path', fieldName: paramName ?? input.fieldName ?? 'id', originalValue: input.originalValue, pathSegmentIndex: i }
-      }
+  const isTrpc = input.transport === 'trpc' || input.decoded?.transport === 'trpc' || isTrpcPath(pathOnly)
+  const isGql = input.transport === 'graphql' || input.decoded?.transport === 'graphql' || isGqlPath(pathOnly)
+  const inferredTr = isTrpc ? 'trpc' : isGql ? 'graphql' : headerCI(input.headers, 'next-action') ? 'next-action' : undefined
+  const explicitTransport = input.transport ?? input.decoded?.transport ?? inferredTr
+  const tpl = decodeTemplate({
+    method, path: input.path, ...(input.headers ? { headers: input.headers } : {}),
+    ...(input.body !== undefined ? { body: input.body } : {}),
+    ...(explicitTransport ? { transport: explicitTransport } : {}),
+    ...(input.pathTemplate ? { pathTemplate: input.pathTemplate } : {}),
+  })
+  const effTransport = explicitTransport ?? tpl.decoded.transport
+  const ledgerValues = input.victimEntries?.map(e => e.resourceId)
+  const loc = method === 'GET' ? 'query' : 'body'
+  const prefLoc = isTrpc || isGql ? loc : effTransport === 'next-action' || effTransport === 'jsonrpc' ? 'body' : undefined
+  const slots = resolveEntitySlots(tpl.tree, {
+    ...(input.originalValue ? { originalValue: input.originalValue } : {}),
+    ...(ledgerValues?.length ? { ledgerValues } : {}),
+    ...(input.fieldName ? { fieldName: input.fieldName } : {}),
+    ...(prefLoc ? { preferredLocation: prefLoc } : {}),
+    batchIndex: 0,
+  }).filter(s => s.location !== 'header')
+  const hit = (isTrpc ? slots.filter(s => s.location === loc) : isGql ? slots.filter(s => s.location !== 'path') : slots)[0]
+  if (hit) {
+    return {
+      transport: toMatrixSlotTransport(effTransport),
+      location: hit.location as 'path' | 'query' | 'body',
+      fieldName: hit.fieldName,
+      originalValue: hit.value,
+      ...(hit.pathSegmentIndex !== undefined ? { pathSegmentIndex: hit.pathSegmentIndex } : {}),
+      ...(isTrpc ? { superjson: Boolean(tpl.tree.framing.trpc?.superjson) } : {}),
     }
   }
-  for (let i = pathLeaves.length - 1; i >= 0; i -= 1) {
-    const leaf = pathLeaves[i]!
-    if (leaf.meta?.isTemplateParam === true) {
-      return { transport: 'rest', location: 'path', fieldName: typeof leaf.meta.paramName === 'string' ? leaf.meta.paramName : 'id', originalValue: String(leaf.value ?? ''), pathSegmentIndex: i }
+  if (isTrpc && input.originalValue) {
+    return {
+      transport: 'trpc', location: loc, fieldName: input.fieldName || 'id',
+      originalValue: input.originalValue, superjson: Boolean(tpl.tree.framing.trpc?.superjson),
     }
   }
-  const queryLeaves = tree.leaves.filter(l => isPatchableIdLeaf(l) && l.location === 'query')
-  if (queryLeaves.length > 0) {
-    const hit = findFirstIdLeafInSlots(queryLeaves, want)
-    if (hit) return { transport: 'rest', location: 'query', fieldName: hit.fieldName, originalValue: hit.value }
+  if (isGql && input.originalValue) {
+    return { transport: 'graphql', location: 'body', fieldName: input.fieldName || 'id', originalValue: input.originalValue }
   }
-  const bodyLeaves = tree.leaves.filter(l => isPatchableIdLeaf(l) && l.location === 'body')
-  const bHit = findFirstIdLeafInSlots(bodyLeaves, want)
-  if (bHit) return { transport: transport === 'next-action' ? 'next-action' : 'rest', location: 'body', fieldName: bHit.fieldName, originalValue: bHit.value }
   return undefined
 }
 export interface SubstituteVictimIdInput {
   readonly method: string; readonly path: string; readonly headers?: Readonly<Record<string, string>>; readonly body?: string
   readonly transport?: string; readonly pathTemplate?: string; readonly idSlot?: MatrixSweepIdSlot; readonly victimId: string
 }
-export interface SubstituteVictimIdResult { readonly ok: boolean; readonly path: string; readonly body?: string; readonly substituted: boolean; readonly reason?: string }
-/** Protocol-aware victim ID substitution routed through `BidirectionalSlotCodec` across tRPC (GET/POST + SuperJSON/batch), GraphQL (JSON/raw), Next-Action (Flight array/multipart), and REST (path/query/JSON/form-urlencoded/multipart). */
+export interface SubstituteVictimIdResult {
+  readonly ok: boolean; readonly path: string; readonly body?: string; readonly substituted: boolean; readonly reason?: string
+}
+/** Protocol-aware victim ID substitution routed through shared `EntitySlot` + `RequestCompiler`. */
 export function substituteVictimIdInRequest(input: SubstituteVictimIdInput): SubstituteVictimIdResult {
-  const qIdx = input.path.indexOf('?'), pathOnly = qIdx >= 0 ? input.path.slice(0, qIdx) : input.path
-  const method = input.method.toUpperCase(), slot = input.idSlot, fieldName = slot?.fieldName ?? '', origVal = slot?.originalValue ?? ''
-  const transport = input.transport ?? slot?.transport ?? (isTrpcPath(pathOnly) ? 'trpc' : (GQL_PATH_RE.test(pathOnly) || GQL_METADATA_PATH_RE.test(pathOnly)) ? 'graphql' : (headerCI(input.headers, 'next-action') ? 'next-action' : 'rest'))
-  const fail = (reason: string): SubstituteVictimIdResult => ({ ok: false, path: input.path, ...(input.body !== undefined ? { body: input.body } : {}), substituted: false, reason })
-  const tree = PROTOCOL_SLOT_CODEC.decode({ method, path: input.path, ...(input.headers ? { headers: input.headers } : {}), ...(input.body !== undefined ? { body: input.body } : {}), transport, ...(input.pathTemplate ? { pathTemplate: input.pathTemplate } : {}) })
-  if (transport === 'trpc' || isTrpcPath(pathOnly)) {
+  const [pathOnly = '/'] = input.path.split('?'), method = input.method.toUpperCase(), slot = input.idSlot
+  const fieldName = slot?.fieldName ?? '', origVal = slot?.originalValue ?? ''
+  const isTrpc = input.transport === 'trpc' || slot?.transport === 'trpc' || isTrpcPath(pathOnly)
+  const isGql = input.transport === 'graphql' || slot?.transport === 'graphql' || isGqlPath(pathOnly)
+  const inferredTr = isTrpc ? 'trpc' : isGql ? 'graphql' : headerCI(input.headers, 'next-action') ? 'next-action' : undefined
+  const explicitTransport = input.transport ?? slot?.transport ?? inferredTr
+  const fail = (reason: string): SubstituteVictimIdResult => ({
+    ok: false, path: input.path, ...(input.body !== undefined ? { body: input.body } : {}), substituted: false, reason,
+  })
+  const tpl = decodeTemplate({
+    method, path: input.path, ...(input.headers ? { headers: input.headers } : {}),
+    ...(input.body !== undefined ? { body: input.body } : {}),
+    ...(explicitTransport ? { transport: explicitTransport } : {}),
+    ...(input.pathTemplate ? { pathTemplate: input.pathTemplate } : {}),
+  })
+  const effTransport = explicitTransport ?? tpl.decoded.transport
+  const baseCtx = { ...(origVal ? { originalValue: origVal } : {}), ...(fieldName ? { fieldName } : {}) }
+  if (isTrpc) {
     const loc = method === 'GET' ? 'query' : 'body'
-    if (method === 'GET' && !tree.framing.queryEntries.some(e => e.key === 'input' && e.jsonKind === 'trpc')) return fail('trpc_get_missing_input')
-    if (method !== 'GET' && tree.framing.jsonRoot === undefined) return fail('trpc_post_missing_body')
-    const trpcLeaves = tree.leaves.filter(l => isPatchableIdLeaf(l) && l.location === loc && l.meta?.trpc === true)
-    let paths = selectPatchSlotPaths(trpcLeaves, fieldName, origVal)
-    if (paths.length === 0) {
-      const primLeaves = trpcLeaves.filter(l => l.name === 'input' && isScalarTextVal(l.value) && (origVal ? String(l.value) === origVal : (fieldName === 'input' || Boolean(slot))))
-      if (primLeaves.length > 0) paths = primLeaves.map(l => l.path)
+    if (method === 'GET' && !tpl.tree.framing.queryEntries.some(e => e.key === 'input' && e.jsonKind === 'trpc')) {
+      return fail('trpc_get_missing_input')
     }
-    if (paths.length === 0 && Boolean(slot) && fieldName) {
-      const injectTargets: string[] = []
-      for (const n of tree.nodes.values()) {
-        if (n.location === loc && n.kind === 'object' && (n.children?.length ?? 0) === 0 && n.meta?.trpc === true && !n.meta?.batch) injectTargets.push(`${n.path}.${fieldName}`)
+    if (method !== 'GET' && tpl.tree.framing.jsonRoot === undefined) return fail('trpc_post_missing_body')
+    const res = compileVariant(tpl, { value: input.victimId, patchAllMatches: true, resolve: { ...baseCtx, preferredLocation: loc } })
+    if (res.ok) return okSub(res.request.path, res.request.body, input.body)
+    if (slot && fieldName) {
+      const targets = [...tpl.tree.nodes.values()]
+        .filter(n => n.location === loc && n.kind === 'object' && !n.children?.length && n.meta?.trpc && !n.meta?.batch)
+        .map(n => ({ slotPath: `${n.path}.${fieldName}`, value: input.victimId }))
+      if (targets.length > 0) {
+        const inj = compileVariant(tpl, targets)
+        if (inj.ok) return okSub(inj.request.path, inj.request.body, input.body)
       }
-      if (injectTargets.length > 0) paths = injectTargets
     }
-    return paths.length > 0 ? encodePatchedSub(applySlotPatches(tree, paths, input.victimId), input.body) : fail(method === 'GET' ? 'trpc_get_no_id_field' : 'trpc_post_no_id_field')
+    return fail(method === 'GET' ? 'trpc_get_no_id_field' : 'trpc_post_no_id_field')
   }
-  if (transport === 'graphql' || GQL_PATH_RE.test(pathOnly) || GQL_METADATA_PATH_RE.test(pathOnly)) {
-    const hasBody = tree.format === 'graphql-raw' ? Boolean(input.body?.trim()) : tree.framing.jsonRoot !== undefined
-    const hasGetGql = method === 'GET' && tree.leaves.some(l => l.location === 'query' && l.meta?.graphql === true)
+  if (isGql) {
+    const hasBody = tpl.tree.format === 'graphql-raw' ? Boolean(input.body?.trim()) : tpl.tree.framing.jsonRoot !== undefined
+    const hasGetGql = method === 'GET' && tpl.tree.leaves.some(l => l.location === 'query' && l.meta?.graphql === true)
     if (!hasBody && !hasGetGql) return fail('graphql_missing_body')
-    const varLeaves = tree.leaves.filter(l => isPatchableIdLeaf(l) && l.meta?.graphqlVariable === true)
-    const inlineLeaves = tree.leaves.filter(l => isPatchableIdLeaf(l) && l.meta?.graphqlInlineArg === true)
-    let paths = selectPatchSlotPaths(varLeaves, fieldName, origVal)
-    if (paths.length === 0) paths = selectPatchSlotPaths(inlineLeaves, fieldName, origVal)
-    return paths.length > 0 ? encodePatchedSub(applySlotPatches(tree, paths, input.victimId), input.body) : fail('graphql_no_id_variable')
+    const loc = method === 'GET' ? 'query' : 'body'
+    const res = compileVariant(tpl, { value: input.victimId, patchAllMatches: true, resolve: { ...baseCtx, preferredLocation: loc } })
+    return res.ok ? okSub(res.request.path, res.request.body, input.body) : fail('graphql_no_id_variable')
   }
-  if (transport === 'next-action') {
-    const naLeaves = tree.leaves.filter(l => isPatchableIdLeaf(l) && l.location === 'body')
-    let paths = selectPatchSlotPaths(naLeaves, fieldName, origVal)
-    if (paths.length === 0 && Boolean(slot)) {
-      const firstStr = naLeaves.find(l => typeof l.value === 'string' && l.value.trim().length > 0)
-      if (firstStr) paths = [firstStr.path]
+  if (effTransport === 'next-action') {
+    const res = compileVariant(tpl, { value: input.victimId, patchAllMatches: true, resolve: { ...baseCtx, preferredLocation: 'body' } })
+    if (res.ok) return okSub(res.request.path, res.request.body, input.body)
+    if (slot) {
+      const firstStr = tpl.tree.leaves.find(
+        l => l.mutable && l.location === 'body' && !l.meta?.flightSentinel && !l.meta?.flightControlPart &&
+          typeof l.value === 'string' && l.value.trim().length > 0,
+      )
+      if (firstStr) {
+        const fb = compileVariant(tpl, { slotPath: firstStr.path, value: input.victimId })
+        if (fb.ok) return okSub(fb.request.path, fb.request.body, input.body)
+      }
     }
-    return paths.length > 0 ? encodePatchedSub(applySlotPatches(tree, paths, input.victimId), input.body) : fail('next_action_no_id_slot')
+    return fail('next_action_no_id_slot')
   }
-  const pathLeaves = tree.leaves.filter(l => l.location === 'path')
-  const patchPathIdx = (idx: number): SubstituteVictimIdResult => encodePatchedSub(PROTOCOL_SLOT_CODEC.patchSlot(tree, `path.${idx}`, input.victimId), input.body)
-  if (slot?.location === 'path' && slot.pathSegmentIndex !== undefined && slot.pathSegmentIndex >= 0 && slot.pathSegmentIndex < pathLeaves.length) {
-    const leaf = pathLeaves[slot.pathSegmentIndex]!
-    if (!origVal || String(leaf.value ?? '') === origVal || leaf.meta?.isTemplateParam === true) return patchPathIdx(slot.pathSegmentIndex)
-  }
-  if (origVal) for (let i = pathLeaves.length - 1; i >= 0; i -= 1) if (String(pathLeaves[i]!.value ?? '') === origVal) return patchPathIdx(i)
-  const tplParamIdxs = pathLeaves.filter(l => l.meta?.isTemplateParam === true).map(l => Number(l.meta!.pathSegmentIndex))
-  if (tplParamIdxs.length > 0) {
-    const named = fieldName ? tplParamIdxs.find(i => normKey(String(pathLeaves[i]!.meta?.paramName ?? '')) === normKey(fieldName)) : undefined
-    return patchPathIdx(named ?? tplParamIdxs[tplParamIdxs.length - 1]!)
-  }
-  const queryLeaves = tree.leaves.filter(l => isPatchableIdLeaf(l) && l.location === 'query')
-  if (queryLeaves.length > 0) {
-    const qPaths = selectPatchSlotPaths(queryLeaves, fieldName, origVal)
-    if (qPaths.length > 0) return encodePatchedSub(PROTOCOL_SLOT_CODEC.patchSlot(tree, qPaths[0]!, input.victimId), input.body)
-  }
-  const bodyLeaves = tree.leaves.filter(l => isPatchableIdLeaf(l) && l.location === 'body')
-  if (bodyLeaves.length > 0) {
-    const bPaths = selectPatchSlotPaths(bodyLeaves, fieldName, origVal)
-    if (bPaths.length > 0) return encodePatchedSub(applySlotPatches(tree, bPaths, input.victimId), input.body)
-  }
-  const normSegs = decodeProtocolRequest({ method, path: input.path }).key.pathTemplate.split('/').filter(Boolean)
-  if (normSegs.length === pathLeaves.length) for (let i = normSegs.length - 1; i >= 0; i -= 1) if (PARAM_TOKEN_RE.test(normSegs[i]!)) return patchPathIdx(i)
-  return fail('rest_no_id_slot')
+  const explicitPathSlot =
+    slot?.location === 'path' && slot.pathSegmentIndex !== undefined && tpl.tree.nodes.has(`path.${slot.pathSegmentIndex}`)
+      ? `path.${slot.pathSegmentIndex}` : undefined
+  const res = compileVariant(tpl, {
+    ...(explicitPathSlot ? { slotPath: explicitPathSlot } : {}),
+    value: input.victimId,
+    patchAllMatches: !explicitPathSlot,
+    resolve: { ...baseCtx, ...(slot?.location ? { preferredLocation: slot.location } : {}) },
+  })
+  return res.ok
+    ? okSub(res.request.path, res.request.body, input.body)
+    : fail(effTransport === 'jsonrpc' ? 'jsonrpc_no_id_slot' : 'rest_no_id_slot')
 }
 export function extractGraphqlRootAndSelection(query: string): { readonly rootField: string; readonly selection: string; readonly rawSelection: string } | null {
   const m = /\{\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*:\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^)]*\))?\s*\{([^{}]+)\}/.exec(query)

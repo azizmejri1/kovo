@@ -7,6 +7,7 @@ import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinato
 import { resolveObligationScaledHypothesisCap, resolveWhiteBoxHypothesisCap, selectWithPerKeyFloor, WHITEBOX_EVIDENCE_QUOTA_DEFAULTS, WHITEBOX_HYPOTHESIS_CAP_DEFAULTS, WHITEBOX_HYPOTHESIS_CAP_ENV_KEYS } from '../run-safety-budgets.ts'
 import type { CodeGuidedHypothesis, HypothesisEvidenceSource, VerificationHint } from './whitebox-app-auditor.ts'
 import { dossierLocationKey } from './whitebox-shard-paths.ts'
+import { runtimeConfigEnv } from '../core/config/index.ts'
 
 /** Org-scale hypothesis ceiling (> 10 app units, no explicit / env cap): `min(60, units * 3)`, deterministic leads reserved first. */
 const ORG_HYPOTHESIS_APP_THRESHOLD = 10, ORG_HYPOTHESES_PER_APP = 3, HARD_ORG_MAX_HYPOTHESES = 60
@@ -206,7 +207,7 @@ function resolveOrgHypothesisCap(input: {
 }): number {
   const repoCount = Math.max(1, input.appCount)
   const base = resolveWhiteBoxHypothesisCap({ repoCount, budgetUsd: input.budgetUsd, explicit: input.explicit, env: input.env })
-  const envSet = (input.env ?? process.env)[WHITEBOX_HYPOTHESIS_CAP_ENV_KEYS.maxHypotheses]?.trim()
+  const envSet = (input.env ?? runtimeConfigEnv())[WHITEBOX_HYPOTHESIS_CAP_ENV_KEYS.maxHypotheses]?.trim()
   if (input.explicit !== undefined || envSet || input.appCount <= ORG_HYPOTHESIS_APP_THRESHOLD) return base
   if (input.budgetUsd !== undefined && base < resolveWhiteBoxHypothesisCap({ repoCount, env: input.env })) return base
   return Math.max(base, Math.min(HARD_ORG_MAX_HYPOTHESES, Math.floor(input.appCount) * ORG_HYPOTHESES_PER_APP))

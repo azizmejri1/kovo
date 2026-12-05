@@ -28,6 +28,7 @@ import type { HostTimeoutBreaker, sendThroughHostBreaker } from './host-timeout-
 import { resolveMatrixSweepActors } from './matrix-sweep-confirm.ts'
 import type { Option7BrowserLaunch } from './option7-coordinator.ts'
 import type { GridPrincipal } from './proxy-grid.ts'
+import { runtimeConfigEnv } from '../core/config/index.ts'
 
 export const REPO_BASH_TOOL_NAME = 'repo_bash'
 export const REPO_BASH_MAX_OUTPUT_BYTES = 16 * 1024
@@ -436,7 +437,8 @@ export function buildV9LiveRepoBashAndBrowserSeam(input: {
   const out: { repoBash?: RepoBashExecutor; closeRepoBash?: () => Promise<void>; browser?: Option7BrowserLaunch } = browser ? { browser } : {}
   if (!input.repoDir || !input.backend || !isRepoBashSupportedBackend(input.backend)) return out
   const handle = createWorkerRepoBashHandle({
-    backend: input.backend, reposDir: input.repoDir, runId: input.runId, poolSize: resolveRepoBashPoolSize({ env: input.env ?? process.env }),
+    backend: input.backend, reposDir: input.repoDir, runId: input.runId,
+    poolSize: resolveRepoBashPoolSize({ env: input.env ?? runtimeConfigEnv() }),
     ...(input.signal ? { signal: input.signal } : {}), ...(input.scope ? { scope: input.scope } : {}), ...(input.onError ? { onError: input.onError } : {}),
   })
   return { ...out, repoBash: handle.exec, closeRepoBash: handle.close }

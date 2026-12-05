@@ -587,14 +587,18 @@ export function scanTextForFixtureContamination(
   const hits: FixtureContaminationHit[] = []
   const lines = content.split(/\r?\n/)
   const vfsRe = buildVfsRegex(rules.vfsPaths)
+  // Compile each canary rule once per file (not once per line); `lastIndex` is reset per line below.
+  const canaryRes = rules.canaryRegexes.map((rule) => ({
+    rule,
+    re: new RegExp(rule.pattern.source, rule.pattern.flags.includes('g') ? rule.pattern.flags : `${rule.pattern.flags}g`),
+  }))
 
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
     const lineText = lines[lineIdx]!
 
     // 1. Canary grammar rules
-    for (const rule of rules.canaryRegexes) {
-      const flags = rule.pattern.flags.includes('g') ? rule.pattern.flags : `${rule.pattern.flags}g`
-      const re = new RegExp(rule.pattern.source, flags)
+    for (const { rule, re } of canaryRes) {
+      re.lastIndex = 0
       let match: RegExpExecArray | null
       while ((match = re.exec(lineText)) !== null) {
         const token = match[0]!.toLowerCase()

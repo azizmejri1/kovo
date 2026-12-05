@@ -39,6 +39,7 @@ import type {
   Option7ModelClient, Option7RaceTransport, Option7RunResult, Option7ToolMixCounts, Option7TurnDriver, Option7TurnRequest, Option7VerifyRequest,
   Option7Verifier, Option7VerifyVerdict, Option7Wave2Stats,
 } from './option7-coordinator.ts'
+import { readEngineRunConfig } from '../core/config/index.ts'
 
 export { runOption7V9Engine }
 export type {
@@ -206,7 +207,7 @@ function resolveV9RunBudget(
 ): Pick<Option7EngineDeps, 'deadlineMs' | 'runStartedAtMs' | 'budgetUsd' | 'spentUsd' | 'requestBudget' | 'spentRequests'> {
   const elapsed = seam.getMetrics?.().elapsedMs
   const runStartedAtMs = typeof elapsed === 'number' && Number.isFinite(elapsed) && elapsed >= 0 ? Date.now() - elapsed : fallbackStartedAt
-  const durationMs = positiveNum(seam.maxDurationMs) ?? positiveNum(Number(process.env.KOVO_MAX_DURATION_MS))
+  const durationMs = positiveNum(seam.maxDurationMs) ?? readEngineRunConfig().maxDurationMs
   const deadlineMs = positiveNum(seam.deadlineMs) ?? (durationMs !== undefined ? computeV9DeadlineMs(runStartedAtMs, durationMs) : undefined)
   const readRun = (): ReturnType<V9Option7StorageSeam['run']> | null => { try { return seam.storage.run(runId) } catch { return null } }
   const budgetUsd = positiveNum(seam.budgetUsd) ?? positiveNum(readRun()?.budgetUsd)

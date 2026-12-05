@@ -36,6 +36,7 @@ import {
 } from '../src/server/receipt-export.ts'
 import { findings as findingsTable, replaySpecs } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -265,12 +266,8 @@ test('R3-H-7: buildCommandHint eliminates double quotes, blocks command substitu
 // ============================================================================
 
 test('R3-H-7: exportRunReceiptBundle emits a shell-safe commandHint for adversarial recorded exchanges', (t) => {
-  const prevLocalLab = process.env.KOVO_ALLOW_LOCAL_LAB
-  process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-  t.after(() => {
-    if (prevLocalLab === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-    else process.env.KOVO_ALLOW_LOCAL_LAB = prevLocalLab
-  })
+  const env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
+  t.after(() => env[Symbol.dispose]())
 
   const harness = createStubCurlHarness(t)
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-r3-curl-store-'))

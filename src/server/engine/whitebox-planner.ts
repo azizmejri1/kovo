@@ -28,6 +28,8 @@ import {
 import { resolveWhiteBoxHypothesisCap, runBoundedParallel, selectWithPerKeyFloor } from '../run-safety-budgets.ts'
 import { driveTurnWithRetry } from './whitebox-hypothesis-selection.ts'
 import type { RepoBashExecutor } from './repo-bash.ts'
+import { runtimeConfigEnv } from '../core/config/index.ts'
+import type { ConfigEnv } from '../core/config/index.ts'
 
 export type WhiteBoxPlanChunkStatus = 'ok' | 'recovered_truncated' | 'parse_error' | 'driver_error' | 'aborted'
 export type {
@@ -540,12 +542,12 @@ function buildChunkPrompts(metadataHeader: string, chunk: PlannerChunk, totalChu
  * Chunk-planning concurrency: explicit `maxParallelChunks` > `KOVO_WB_PLAN_CONCURRENCY` > default 4, clamped
  * `1..8`. Malformed values fall back to the default (never a silent serial run).
  */
-export function resolveWbPlanConcurrency(explicit?: number, env: NodeJS.ProcessEnv = process.env): number {
+export function resolveWbPlanConcurrency(explicit?: number, env: ConfigEnv = runtimeConfigEnv()): number {
   const raw = typeof explicit === 'number' && Number.isFinite(explicit) ? explicit : Number(env.KOVO_WB_PLAN_CONCURRENCY?.trim() || Number.NaN)
   return Number.isFinite(raw) ? Math.max(1, Math.min(WB_PLAN_CONCURRENCY_CEILING, Math.floor(raw))) : DEFAULT_WB_PLAN_CONCURRENCY
 }
 
-function shouldUseShardedAudit(input: WhiteBoxPlanInput, env: NodeJS.ProcessEnv = process.env): boolean {
+function shouldUseShardedAudit(input: WhiteBoxPlanInput, env: ConfigEnv = runtimeConfigEnv()): boolean {
   if (input.shardedAudit === false) return false
   if (input.shardedAudit === true) return true
   if ((input.appUnits?.length ?? 0) > 0 || (input.staticRoutes?.length ?? 0) > 0 || (input.guardAnomalies?.length ?? 0) > 0 || (input.scaLeads?.length ?? 0) > 0) return true

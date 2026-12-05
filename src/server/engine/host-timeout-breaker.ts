@@ -12,6 +12,9 @@
  * deferrals (`BrokerThrottled`, 429 Retry-After admission waits) are never counted as timeouts.
  */
 
+import { runtimeConfigEnv } from '../core/config/index.ts'
+import type { ConfigEnv } from '../core/config/index.ts'
+
 export const DEFAULT_V9_MAX_CONSECUTIVE_TIMEOUTS = 2
 export const DEFAULT_V9_REQUEST_TIMEOUT_MS = 12_000
 export const DEFAULT_V9_QUARANTINE_COOLDOWN_MS = 30_000
@@ -105,7 +108,10 @@ function clampInt(raw: unknown, fallback: number, min: number, max: number): num
 }
 
 /** Resolve breaker options: explicit option > `KOVO_V9_HTTP_TIMEOUT_MS` / `KOVO_V9_MAX_CONSECUTIVE_TIMEOUTS` > defaults. */
-export function resolveHostTimeoutBreakerOptions(opts: HostTimeoutBreakerOptions = {}, env: NodeJS.ProcessEnv = process.env): Required<Omit<HostTimeoutBreakerOptions, 'now'>> {
+export function resolveHostTimeoutBreakerOptions(
+  opts: HostTimeoutBreakerOptions = {},
+  env: ConfigEnv = runtimeConfigEnv(),
+): Required<Omit<HostTimeoutBreakerOptions, 'now'>> {
   return {
     requestTimeoutMs: clampInt(opts.requestTimeoutMs ?? env.KOVO_V9_HTTP_TIMEOUT_MS, DEFAULT_V9_REQUEST_TIMEOUT_MS, MIN_REQUEST_TIMEOUT_MS, MAX_REQUEST_TIMEOUT_MS),
     maxConsecutiveTimeouts: clampInt(opts.maxConsecutiveTimeouts ?? env.KOVO_V9_MAX_CONSECUTIVE_TIMEOUTS, DEFAULT_V9_MAX_CONSECUTIVE_TIMEOUTS, 1, MAX_CONSECUTIVE_TIMEOUTS_CAP),
@@ -120,7 +126,7 @@ export class HostTimeoutBreaker {
   private readonly now: () => number
   private readonly origins = new Map<string, OriginState>()
 
-  constructor(opts: HostTimeoutBreakerOptions = {}, env: NodeJS.ProcessEnv = process.env) {
+  constructor(opts: HostTimeoutBreakerOptions = {}, env: ConfigEnv = runtimeConfigEnv()) {
     const resolved = resolveHostTimeoutBreakerOptions(opts, env)
     this.requestTimeoutMs = resolved.requestTimeoutMs
     this.maxConsecutiveTimeouts = resolved.maxConsecutiveTimeouts

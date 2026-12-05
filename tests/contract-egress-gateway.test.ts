@@ -55,6 +55,7 @@ import {
 } from '../src/server/boundary/browser/scoped-browser.ts'
 import type { PlaywrightBrowserLike } from '../src/server/boundary/browser/scoped-browser.ts'
 import { VERIFY_NONCE_HEADER, VERIFY_RPC_HEADER, VerifyRpcServer } from '../src/server/verify/rpc/verify-rpc.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const repoRoot = resolve(new URL('..', import.meta.url).pathname)
 
@@ -583,12 +584,8 @@ describe('EgressGateway: createLoopbackProxy HTTP + CONNECT enforcement', () => 
 
 describe('ScopedBrowser: EgressGateway loopback proxy & origin-locked storage hydration', () => {
   test('wires EgressGateway loopback proxy into Playwright contexts and origin-locks storage hydration', async t => {
-    const prevLab = process.env.KOVO_ALLOW_LOCAL_LAB
-    process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-    t.after(() => {
-      if (prevLab === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-      else process.env.KOVO_ALLOW_LOCAL_LAB = prevLab
-    })
+    const labEnv = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
+    t.after(() => labEnv[Symbol.dispose]())
 
     const launchArgs = chromiumLaunchArgs()
     assert.ok(launchArgs.includes('--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'))
@@ -785,12 +782,8 @@ describe('RequestBroker & VerifyRpcServer: migrated to EgressGateway', () => {
   })
 
   test('RequestBroker routes HTTP/1.1 through EgressGateway and blocks cloud metadata even in localLab', async t => {
-    const prevLab = process.env.KOVO_ALLOW_LOCAL_LAB
-    process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-    t.after(() => {
-      if (prevLab === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-      else process.env.KOVO_ALLOW_LOCAL_LAB = prevLab
-    })
+    const labEnv = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
+    t.after(() => labEnv[Symbol.dispose]())
 
     const srv = await startLocalHttpServer(t, (req, res) => {
       const gz = gzipSync(Buffer.from(JSON.stringify({ host: req.headers.host, path: req.url }), 'utf8'))
@@ -832,12 +825,8 @@ describe('RequestBroker & VerifyRpcServer: migrated to EgressGateway', () => {
   })
 
   test('VerifyRpcServer HTTP/2 routes through EgressGateway.egressHttp2 and enforces SSRF/metadata refusal', async t => {
-    const prevLab = process.env.KOVO_ALLOW_LOCAL_LAB
-    process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-    t.after(() => {
-      if (prevLab === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-      else process.env.KOVO_ALLOW_LOCAL_LAB = prevLab
-    })
+    const labEnv = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
+    t.after(() => labEnv[Symbol.dispose]())
 
     const seenAuthorities: string[] = []
     const sessions = new Set<import('node:http2').ServerHttp2Session>()

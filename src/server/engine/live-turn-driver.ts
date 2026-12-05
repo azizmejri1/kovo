@@ -20,7 +20,7 @@ import { recordProfileFailure, recordProfileSuccess, type ResolvedModelProfile }
 import { BudgetExceededError, classifyProviderFailure, ProviderFailureError, providerPool } from '../runtime/llm/provider.ts'
 import type { Run, Store } from '../store.ts'
 import { createKvPrefixGuard, type KvPrefixTelemetry } from './branch-compaction.ts'
-import { CASSETTE_PLAYBACK_ENV, CASSETTE_RECORD_ENV, createCassettePlayer, createCassetteRecorder } from './cassette.ts'
+import { createCassettePlayer, createCassetteRecorder } from './cassette.ts'
 import type { ContextMessage } from './context-fork.ts'
 import { attachAssistantOutput } from './live-transcript-writer.ts'
 import type { InvestigatorAction, Option7TurnDriver, Option7TurnRequest } from './option7-coordinator.ts'
@@ -35,6 +35,7 @@ import {
   COMPLETE_TOOL,
 } from './tools/registry.ts'
 import { toolNamesFor } from './tools/index.ts'
+import { readEngineRunConfig } from '../core/config/index.ts'
 
 export interface V9TurnTimeoutOverrides {
   readonly firstEventTimeoutMs?: number
@@ -367,8 +368,7 @@ function resolveCassetteOrigins(deps: V9TurnDriverDeps): string[] {
 
 /** Build the resilient Option 7 turn driver with circuit-breaker failover and bounded turn timeouts. */
 export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
-  const playbackPath = process.env[CASSETTE_PLAYBACK_ENV]?.trim() || ''
-  const recordPath = !playbackPath ? (process.env[CASSETTE_RECORD_ENV]?.trim() || '') : ''
+  const { llmCassettePlaybackPath: playbackPath, llmCassetteRecordPath: recordPath } = readEngineRunConfig()
   const cassetteOrigins = (playbackPath || recordPath) ? resolveCassetteOrigins(deps) : []
   const player = playbackPath ? createCassettePlayer(playbackPath, cassetteOrigins) : null
   const recorder = recordPath ? createCassetteRecorder(recordPath, { knownOrigins: cassetteOrigins, secrets: deps.secrets }) : null

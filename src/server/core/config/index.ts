@@ -8,15 +8,35 @@
  * `readRuntimeConfig()` is rebuilt from the LIVE env on every call (no memoization), so tests that
  * flip `process.env.KOVO_ALLOW_LOCAL_LAB` between cases keep their exact semantics.
  */
-import { buildKovoConfig, buildSafetyConfig } from './schema.ts'
-import type { ConfigEnv, KovoConfig, SafetyConfig } from './schema.ts'
+import { buildEngineRunConfig, buildKovoConfig, buildSafetyConfig } from './schema.ts'
+import type { ConfigEnv, EngineRunConfig, KovoConfig, SafetyConfig } from './schema.ts'
 
 export { buildKovoConfig, TARGET_LOAD_ENV_KEYS } from './schema.ts'
-export type { ConfigEnv, KovoConfig, TargetLoadKnob, TargetLoadOverrides } from './schema.ts'
+export type {
+  ConfigEnv,
+  EngineRunConfig,
+  KovoConfig,
+  TargetLoadKnob,
+  TargetLoadOverrides,
+} from './schema.ts'
 
 /** The live process env, typed read-only. The single sanctioned `process.env` access in core. */
 function runtimeEnv(): ConfigEnv {
   return process.env
+}
+
+/**
+ * The live env snapshot for lower-layer resolvers that take an injectable `env` map (many keys, one
+ * parser each, already unit-tested with plain records). Callers default to this instead of touching
+ * `process.env` themselves; it returns the LIVE env (not a copy) so per-test env flips keep working.
+ */
+export function runtimeConfigEnv(): ConfigEnv {
+  return runtimeEnv()
+}
+
+/** Engine run-control slice from `env`, else the live env (rebuilt per call; no memoization). */
+export function readEngineRunConfig(env?: ConfigEnv): Readonly<EngineRunConfig> {
+  return buildEngineRunConfig(env ?? runtimeEnv())
 }
 
 /** A fresh frozen `KovoConfig` built from the live runtime env. */

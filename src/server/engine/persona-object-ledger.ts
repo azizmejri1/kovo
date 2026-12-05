@@ -203,38 +203,46 @@ function singularizeEntity(raw: string): string {
 function entityKindFromKey(key: string): string | null {
   const trimmed = key.trim()
   if (!trimmed || WRAPPER_OBJECT_KEYS.has(trimmed.toLowerCase())) return null
-  if (trimmed.toLowerCase().endsWith('_id') && trimmed.length > 3) {
-    return singularizeEntity(trimmed.slice(0, -3))
-  }
-  if (trimmed.endsWith('Id') && trimmed.length > 2) {
-    return singularizeEntity(trimmed.slice(0, -2))
-  }
+  if (trimmed.toLowerCase().endsWith('_id') && trimmed.length > 3) return singularizeEntity(trimmed.slice(0, -3))
+  if (trimmed.endsWith('Id') && trimmed.length > 2) return singularizeEntity(trimmed.slice(0, -2))
   const verbMatch = MUTATION_VERB_PREFIX_RE.exec(trimmed)
   if (verbMatch?.[1]) return singularizeEntity(verbMatch[1])
   if (/^[a-zA-Z][a-zA-Z0-9_-]{1,36}$/.test(trimmed)) return singularizeEntity(trimmed)
   return null
 }
 
-function entityKindFromPath(path?: string): string | null {
-  if (!path) return null
-  const bare = path.split('?')[0]?.split('#')[0] ?? ''
-  const segs = bare.split('/').filter(Boolean)
-  for (let i = segs.length - 1; i >= 0; i -= 1) {
-    const seg = segs[i]!
-    const dotParts = seg.split('.')
-    for (const part of dotParts) {
-      const lower = part.toLowerCase()
-      if (!part || GENERIC_PATH_SEGMENTS.has(lower) || part.startsWith(':') || isOpaqueResourceId(part)) continue
-      const fromKey = entityKindFromKey(part)
-      if (fromKey && !GENERIC_PATH_SEGMENTS.has(fromKey)) return fromKey
-    }
+/** First non-generic entity kind among name parts (in order); `skip` drops parts that can never name an entity. */
+function firstEntityKind(parts: readonly string[], skip: (part: string) => boolean): string | null {
+  for (const part of parts) {
+    if (!part || GENERIC_PATH_SEGMENTS.has(part.toLowerCase()) || skip(part)) continue
+    const fromKey = entityKindFromKey(part)
+    if (fromKey && !GENERIC_PATH_SEGMENTS.has(fromKey)) return fromKey
   }
   return null
 }
+function entityKindFromPath(path?: string): string | null {
+  const segs = (path?.split('?')[0]?.split('#')[0] ?? '').split('/').filter(Boolean)
+  for (let i = segs.length - 1; i >= 0; i -= 1) {
+    const kind = firstEntityKind(segs[i]!.split('.'), part => part.startsWith(':') || isOpaqueResourceId(part))
+    if (kind) return kind
+  }
+  return null
+}
+/** Multiplexed opId prefix (`gql:mutation:`, `graphql:`, `trpc:`, `jsonrpc:`, `msg:`) + operation-type words naming no entity. */
+const OP_ID_PREFIX_RE = /^(?:gql|graphql|trpc|jsonrpc|msg|next-action)(?::(?:query|mutation|subscription))?:/i
+const OP_TYPE_WORDS: ReadonlySet<string> = new Set(['query', 'mutation', 'subscription', 'batch', 'persisted', 'truncated', 'anonymous'])
+/** Entity named by an operation id (`gql:mutation:createInvoice`, `graphql:Mutation.createInvoice`, `trpc:invoice.get` -> `invoice`). */
+function entityKindFromOpId(opId?: string): string | null {
+  const bare = opId?.trim().replace(OP_ID_PREFIX_RE, '') ?? ''
+  if (!bare || /^(?:batch|persisted|truncated)\b/i.test(bare)) return null
+  // Innermost name first; operation names are never opaque ids (only bare hashes are skipped).
+  const parts = (bare.split(/[,|]/)[0] ?? '').split(/[./:]/).reverse()
+  return firstEntityKind(parts, part => OP_TYPE_WORDS.has(part.toLowerCase()) || /^[0-9a-f]{16,}$/i.test(part))
+}
 
-/** Singular entity kind for a concrete path or template (`/api/projects/42/tasks` -> `task`; none => `resource`). */
-export function inferEntityKindFromPath(path: string): string {
-  return entityKindFromPath(path) ?? 'resource'
+/** Singular entity kind (`/api/projects/42/tasks` -> `task`; none => `resource`); a multiplexed endpoint's `opId` wins over its path. */
+export function inferEntityKindFromPath(path: string, opId?: string): string {
+  return entityKindFromOpId(opId) ?? entityKindFromPath(path) ?? 'resource'
 }
 
 function entityKindFromIdPrefix(resourceId: string): string | null {

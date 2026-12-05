@@ -18,6 +18,7 @@ import {
   type MatrixTenancyCorroborationOutcome,
 } from '../src/server/verify/inline/matrix-tenancy-corroborator.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const ORIGIN = 'http://127.0.0.1:4400'
 const SURVEY_ID = 'cmx9evm9u000gnx0175nj4i4s'
@@ -60,14 +61,12 @@ function confirmedOutcome(): MatrixTenancyCorroborationOutcome {
 }
 
 async function approvedRun(t: TestContext) {
-  const prevLocalLab = process.env.KOVO_ALLOW_LOCAL_LAB
-  process.env.KOVO_ALLOW_LOCAL_LAB = '1' // loopback fixture origin must pass the replay-spec origin schema
+  const labEnv = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }) // loopback fixture origin must pass the replay-spec origin schema
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-mxs-endpoint-'))
   const storage = new Store(dataDir)
   t.after(() => {
     storage.close(); rmSync(dataDir, { recursive: true, force: true })
-    if (prevLocalLab === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-    else process.env.KOVO_ALLOW_LOCAL_LAB = prevLocalLab
+    labEnv[Symbol.dispose]()
   })
   const { run } = await setupApprovedRun(storage, { seeds: [ORIGIN] })
   const assignment = storage.makeWorker(run, 'investigation', run.candidates[0]!, 'matrix sweep', 'test')

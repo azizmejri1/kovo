@@ -31,6 +31,7 @@ import {
   redactWithMatcher,
   type NamedSecret,
 } from '../../redact.ts'
+import { extractEnvelopeEntityIds } from '../../protocol/entity-slot.ts'
 import { compileSafeClaimRegex } from '../../safe-regex.ts'
 
 export { SENSITIVE_HTTP_HEADER_RE, buildSecretEncodingVariants }
@@ -648,32 +649,33 @@ const DERIVED_SECRET_KINDS = new Set([
   'bearer_token', 'api_token', 'cookie', 'signed_url', 'oidc_assertion',
   'signing_salt', 'hmac_key', 'jwt', 'header_secret', 'generic_secret',
 ] as const)
-const STATIC_PATH_SEG_RE = /^(?:api|rest|v\d+|read|public|admin|me|settings|login|logout|auth|token|refresh|verify|mfa|2fa|otp|session)$/i
-const ENTITY_PATH_SEG_RE = /^\d+$|(?:^|[-_.])\d|^[0-9a-f]{8,}$|^[a-z]{2,10}_[A-Za-z0-9_-]{4,}$|^[A-Za-z0-9_-]*\d[A-Za-z0-9_-]*$/i
-const BODY_ENTITY_KEY_RE = /^(?:id|entity_?id|[a-z]+_?id)$/i
-const BODY_SCOPE_KEY_RE = /^(?:tenant|org|organization|workspace|project|user|actor|session|client)_?id$/i
 
-export function extractRequestEntityIds(args: Record<string, unknown>, pathAndQuery: string, rawBody?: string): string[] {
-  const ids = new Set<string>()
-  if (typeof args.entityId === 'string' && args.entityId.trim()) ids.add(args.entityId.trim().slice(0, 256))
-  for (const rawSeg of (pathAndQuery.split(/[?#]/, 1)[0] ?? '').split('/')) {
-    if (!rawSeg) continue
-    let seg = rawSeg; try { seg = decodeURIComponent(rawSeg) } catch { /* keep raw */ }
-    if (!STATIC_PATH_SEG_RE.test(seg) && ENTITY_PATH_SEG_RE.test(seg) && (/^\d+$/.test(seg) || seg.length >= 4 || /^[a-z]\d{1,3}$/i.test(seg))) ids.add(seg.slice(0, 256))
-  }
-  if (ids.size === 0 && rawBody && rawBody.trim().startsWith('{')) {
-    try {
-      const parsed = JSON.parse(rawBody) as Record<string, unknown>
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        for (const [k, v] of Object.entries(parsed)) {
-          if (!BODY_ENTITY_KEY_RE.test(k) || BODY_SCOPE_KEY_RE.test(k)) continue
-          if (typeof v === 'string' && v.trim()) ids.add(v.trim().slice(0, 256))
-          else if (typeof v === 'number' && Number.isFinite(v)) ids.add(String(v))
-        }
-      }
-    } catch { /* non-JSON body */ }
-  }
-  return [...ids]
+export function extractRequestEntityIds(
+  args: Record<string, unknown>,
+  pathAndQuery: string,
+  rawBody?: string,
+  headers?: Readonly<Record<string, string>>,
+): string[] {
+  const method =
+    typeof args.method === 'string' && args.method.trim()
+      ? args.method.trim().toUpperCase()
+      : rawBody
+        ? 'POST'
+        : 'GET'
+  const effHeaders =
+    headers ??
+    (args.headers && typeof args.headers === 'object' && !Array.isArray(args.headers)
+      ? (args.headers as Readonly<Record<string, string>>)
+      : undefined)
+  return extractEnvelopeEntityIds({
+    method,
+    path: pathAndQuery,
+    ...(effHeaders ? { headers: effHeaders } : {}),
+    ...(rawBody !== undefined ? { body: rawBody } : {}),
+    ...(typeof args.entityId === 'string' && args.entityId.trim()
+      ? { explicitEntityId: args.entityId.trim() }
+      : {}),
+  })
 }
 
 export function resolveSealJsonPath(

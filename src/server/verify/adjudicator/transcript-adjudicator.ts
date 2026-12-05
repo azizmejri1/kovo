@@ -18,6 +18,7 @@ import type { HostSignedTranscript } from '../../composite-receipt.ts'
 import { createKernel, type BoundKernel, type HostCanaryMintRecord, type IntraTenantRolePremise } from '../../kernel/index.ts'
 import type { ImpactStep } from '../../oracle-invariants.ts'
 import type { ProofReceipt } from '../../proof-receipt.ts'
+import { resolveHypothesisClass } from '../../protocol/hypothesis-registry.ts'
 import { decodeProtocolRequest, decodeProtocolResponse, type ProtocolTransport } from '../../protocol/operation-ir.ts'
 import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
 import type { TerminalOraclePolicyContext, TerminalOracleResult } from '../../terminal-oracle-registry.ts'
@@ -398,6 +399,8 @@ export function bugClassFromVulnClassHint(vulnClassHint: string | null | undefin
   if (hint.includes('race') || hint.includes('economic') || hint.includes('double_spend') || hint.includes('conservation')) return 'race_state'
   if (hint.includes('sqli') || hint.includes('ssti') || hint.includes('cmdi') || hint.includes('traversal') || hint.includes('lfi') || hint.includes('injection')) return 'injection_file_read'
   if (hint.includes('missing_auth') || hint.includes('unauth')) return 'authz_anon'
+  const registered = resolveHypothesisClass(hint) // authoritative authz alias table (taxonomy + Lead Market + oracle ids)
+  if (registered && !registered.umbrella) return registered.bugClass
   if (hint.includes('bfla') || hint.includes('rbac') || hint.includes('privilege')) return 'authz_rbac'
   if (hint.includes('tenant') || hint.includes('bola') || hint.includes('idor')) return 'authz_tenancy'
   return null
