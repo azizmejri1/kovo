@@ -139,9 +139,11 @@ export interface KernelFindingNarrative {
 const samePath = (a: string, b: string): boolean => (a.split('?')[0] ?? a).replace(/\/+$/, '') === (b.split('?')[0] ?? b).replace(/\/+$/, '')
 const statusText = (s: number | null | undefined): string | null => (typeof s === 'number' && s >= 100 && s <= 599 ? `HTTP ${s}` : null)
 
-const isNamedPersona = (p: string | null | undefined): p is string => typeof p === 'string' && !isAnonReplayPersona(p) && !isUnauthenticatedActor(p)
+const isNamedPersona = (p: string | null | undefined): p is string =>
+  typeof p === 'string' && !isAnonReplayPersona(p) && !isUnauthenticatedActor(p)
 /** An anonymous request the server rejected (401/403) is always a control arm, never the confirmed probe. */
-const isRejectedAnonymous = (persona: string | null | undefined, status: number | null | undefined): boolean => !isNamedPersona(persona) && (status === 401 || status === 403)
+const isRejectedAnonymous = (persona: string | null | undefined, status: number | null | undefined): boolean =>
+  !isNamedPersona(persona) && (status === 401 || status === 403)
 const ok2xx = (s: number | null | undefined): boolean => typeof s === 'number' && s >= 200 && s < 300
 
 /** Classify who performed the terminal request: no credentials at all, one account against another's object, or one actor. */
@@ -155,16 +157,29 @@ export function classifyKernelActors(hopActors: readonly (string | null | undefi
   return { mode: 'single_actor', attacker, victim: null }
 }
 
-/** The replayed terminal (probe) exchange on the finding's route, if the host recorded one (rejected anonymous controls never qualify). */
+/** The replayed terminal (probe) exchange on the finding's route, if the host recorded one
+ *  (rejected anonymous controls never qualify). */
 function terminalExchangeOf(exchanges: readonly ReplayTranscriptExchange[], method: string, path: string): ReplayTranscriptExchange | null {
   const onRoute = exchanges.filter(ex => ex.method.toUpperCase() === method.toUpperCase() && samePath(ex.pathAndQuery, path))
   const cands = onRoute.filter(ex => !isRejectedAnonymous(ex.personaHandle, ex.status)).reverse()
-  return cands.find(ex => ex.sessionRole === 'probe') ?? cands.find(ex => ex.sessionRole !== 'control') ?? cands.find(ex => isNamedPersona(ex.personaHandle) && ok2xx(ex.status)) ?? null
+  return (
+    cands.find(ex => ex.sessionRole === 'probe') ??
+    cands.find(ex => ex.sessionRole !== 'control') ??
+    cands.find(ex => isNamedPersona(ex.personaHandle) && ok2xx(ex.status)) ??
+    null
+  )
 }
 
 /** The control exchange quoted next to the probe: an on-route control (or rejected anonymous arm) first, else the last control. */
-function controlExchangeOf(exchanges: readonly ReplayTranscriptExchange[], terminalEx: ReplayTranscriptExchange | null, method: string, path: string): ReplayTranscriptExchange | null {
-  const controls = exchanges.filter(ex => ex !== terminalEx && (ex.sessionRole === 'control' || isRejectedAnonymous(ex.personaHandle, ex.status))).reverse()
+function controlExchangeOf(
+  exchanges: readonly ReplayTranscriptExchange[],
+  terminalEx: ReplayTranscriptExchange | null,
+  method: string,
+  path: string,
+): ReplayTranscriptExchange | null {
+  const controls = exchanges
+    .filter(ex => ex !== terminalEx && (ex.sessionRole === 'control' || isRejectedAnonymous(ex.personaHandle, ex.status)))
+    .reverse()
   return controls.find(ex => ex.method.toUpperCase() === method.toUpperCase() && samePath(ex.pathAndQuery, path)) ?? controls[0] ?? null
 }
 
@@ -189,9 +204,13 @@ export function claimProbeExchangeId(claim: object): string | null {
  * (a same-path anonymous control recorded AFTER the cross-tenant probe must never become the probe); without one, the
  * last exchange on the receipt target that is not a rejected anonymous control is the probe. Everything else is a control.
  */
-export function roleTaggedClaimSteps(cited: readonly CitedClaimExchange[], opts: { readonly probeExchangeId?: string | null; readonly targetPathAndQuery?: string | null }): ReplayTranscriptExchange[] {
+export function roleTaggedClaimSteps(
+  cited: readonly CitedClaimExchange[],
+  opts: { readonly probeExchangeId?: string | null; readonly targetPathAndQuery?: string | null },
+): ReplayTranscriptExchange[] {
   const explicit = opts.probeExchangeId && cited.some(ex => ex.exchangeId === opts.probeExchangeId) ? opts.probeExchangeId : null
-  const probeId = explicit ?? cited.findLast(ex => ex.pathAndQuery === opts.targetPathAndQuery && !isRejectedAnonymous(ex.persona, ex.status))?.exchangeId
+  const probeId =
+    explicit ?? cited.findLast(ex => ex.pathAndQuery === opts.targetPathAndQuery && !isRejectedAnonymous(ex.persona, ex.status))?.exchangeId
   return cited.map(ex => ({
     exchangeId: ex.exchangeId, origin: ex.origin, method: ex.method, pathAndQuery: ex.pathAndQuery, status: ex.status,
     personaHandle: ex.persona ?? null, sessionRole: ex.exchangeId === probeId ? 'probe' : 'control',

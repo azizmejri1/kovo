@@ -384,7 +384,9 @@ function buildLiveExperimentRunner(deps: Parameters<typeof buildLiveExperimentTr
         kisSink: liveKisSink(deps.host.storage, deps.run.id, liveClaimOpId(claim, recorded)), ...(vulnClassHint ? { vulnClassHint } : {}),
         ...hostHints, credentialProvenance, sendAsPersona: (persona, req) => broker.sendHttp({ ...req, principalId: persona }) })
       const all = [...recorded, ...choreoRecorded], cited = all.filter(ex => out.exchangeIds.includes(ex.exchangeId))
-      const hostSteps = roleTaggedClaimSteps(cited, { probeExchangeId: claimProbeExchangeId(claim), targetPathAndQuery: out.receiptRow?.receipt.target.pathAndQuery ?? null })
+      const hostSteps = roleTaggedClaimSteps(cited, {
+        probeExchangeId: claimProbeExchangeId(claim), targetPathAndQuery: out.receiptRow?.receipt.target.pathAndQuery ?? null,
+      })
       return { out, hostSteps, recorded: all }
     },
   }
