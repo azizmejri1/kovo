@@ -388,7 +388,8 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
   // victim_seed), or C21 baseline mode only behind the tenant-context swapped baseline gate (`tenantContextSwap`).
   const swap = mode === 'read' && isBaseline ? tenantContextSwap({ graph, baseline: input.attackerBaselineExchange, probe, pf: probeFact,
     pool: [...(input.controlExchanges ?? []), ...input.transcript], anon: [...(input.anonExchanges ?? []), ...input.transcript],
-    victimT: victimTenant, attackerT: attackerTenant, victimId, argSwap: tenantArgSwap }) : null
+    victimT: victimTenant, attackerT: attackerTenant, victimId, argSwap: tenantArgSwap,
+    anchorSeq: anchorFact.seq }) : null
   const seedCollection = mode === 'read' && (!isBaseline || swap === 'ok')
     && isSeedCollectionProbe(probe, probeFact, victimId, input.victimCanary, gqlPartial)
   if (!seedCollection && !targetsExactObject(probe, victimId, probeFact, true)) {

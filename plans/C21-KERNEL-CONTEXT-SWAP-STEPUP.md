@@ -19,8 +19,21 @@
 `c21-tenancy-baseline-public-list-fp`, `c21-tenancy-baseline-no-context-diff-fp`, `c21-tenancy-baseline-anon-200-fp`,
 `c21-stepup-no-mfa-active-fp`, `c21-stepup-wrong-factor-not-denied-fp`, `c21-stepup-not-persisted-fp`,
 `c21-rbac-tenant-admin-self-pref-fp`, `c21-rbac-tenant-admin-no-sibling-guard-fp`,
-`c21-mass-assign-graphql-mutation-readback-fp`.
+`c21-mass-assign-graphql-mutation-readback-fp`; review: `c21-r305-tenancy-baseline-pre-anchor-fp`,
+`c21-r305-stepup-graphql-cross-op-fp`.
 
 ## Review
 
-Pending the R3-05 independent fresh-session review lane (`Reviewed-by:` + reviewer-authored bypass case).
+Independent fresh-session R3-05 review (`claude-opus-5-5`, did not author the diff), raw diff + oracle spec. Two
+clean-twin FP bypasses found and fixed minimally in the touched kernel files:
+
+| ID | Oracle / seam | Bypass (class only) | Fix | Rejecting pin |
+|----|---------------|---------------------|-----|---------------|
+| C21-W0F-R1 | `tenancy_canary` swap gate (`tenancy-context-swap.ts`) | The swapped attacker baseline was pushed into the baseline set without the `anchor < baseline` order that `isBoundAttackerBaseline` enforces, so a baseline captured before the victim anchor (object not yet created or listed, creation outside the recorded transcript) still confirmed. | `tenantContextSwap` takes `anchorSeq` and requires `anchor < baseline < probe` (`tenant_context_operation_mismatch`). | `c21-r305-tenancy-baseline-pre-anchor-fp` |
+| C21-W0F-R2 | `step_up_bypass` (`protocol-state.ts`) | Controls bound the probe only by origin + method + path. On a shared `/graphql` route, a denied wrong-factor deletion control plus an accepted, legitimately factor-less session-end probe confirmed `resource_deletion` through the same-credential 401 after-readback, and a different-op flag flip confirmed `factor_removal`. | Wrong-factor and unauth controls must decode to the probe's protocol `operationKey` (non-batch) (`step_up_bypass_target_mismatch`). | `c21-r305-stepup-graphql-cross-op-fp` |
+
+Residuals (accepted, not new to C21): the tenancy swap gate trusts host `actorTenant` (an attacker who is a legitimate
+member of the victim tenant is undetectable, as in exact-object mode). `tenant_resource_admin` trusts the
+host-verified whitebox guard (a handler-level owner exemption beneath an admin router guard cannot be seen).
+`benignReadPath` is caller-chosen, but the FP-bearing invariants (value absent before and in the clean twin, present after) are
+unchanged. `step_up_bypass` has no production caller yet.

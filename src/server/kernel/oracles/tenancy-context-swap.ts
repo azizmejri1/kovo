@@ -72,6 +72,8 @@ export interface TenantContextSwapInput {
   readonly baseline: OracleExchangeLike | undefined; readonly probe: OracleExchangeLike; readonly pf: FactExchange
   readonly pool: readonly OracleExchangeLike[]; readonly anon: readonly OracleExchangeLike[]
   readonly victimT: string; readonly attackerT: string; readonly victimId: string; readonly argSwap: TenantArgSwap
+  /** Victim anchor fact seq: the baseline must postdate it (a pre-anchor omission proves nothing). */
+  readonly anchorSeq: number
 }
 
 /** `x` requests exactly `ref`'s tenant context modulo credentials (header and arg leaves identical). */
@@ -82,8 +84,8 @@ const sameContext = (w: TenantContextSwapInput, ref: FactExchange, x: FactExchan
  * C21 tenant-context swapped collection disclosure (`victim_baseline_id`). `null` = not engaged (no same-operation
  * attacker baseline), `'ok'` = invariants 1, 2 and 4 hold (invariant 3, non-reflected victim attribution, stays with the
  * caller's `verifyBaselineAttribution`), else the fail-closed reject code:
- *  1. baseline + probe: same operation / route / origin / attacker persona, differing ONLY in tenant-context header(s)
- *     or tenant arg leaves (attacker tenant in the baseline, victim tenant in the probe);
+ *  1. anchor < baseline < probe, and baseline + probe: same operation / route / origin / attacker persona, differing
+ *     ONLY in tenant-context header(s) or tenant arg leaves (attacker tenant in the baseline, victim tenant in the probe);
  *  2. the baseline succeeds (2xx ok) and omits `victimId`, and no attacker own-context read of the operation lists it;
  *  4. an anonymous replay of the probe's exact tenant context is denied and leak-free (none may leak).
  */
@@ -95,7 +97,8 @@ export function tenantContextSwap(w: TenantContextSwapInput): string | null {
     return 'tenant_context_actor_mismatch'
   }
   if (bf.opId !== pf.opId || bf.origin !== pf.origin || bf.method !== pf.method || bf.pathTemplate !== pf.pathTemplate
-    || !bf.isReadOperation || (pf.transport === 'rest' && bf.pathAndQuery !== pf.pathAndQuery) || !(bf.seq < pf.seq)) {
+    || !bf.isReadOperation || (pf.transport === 'rest' && bf.pathAndQuery !== pf.pathAndQuery)
+    || !(w.anchorSeq < bf.seq && bf.seq < pf.seq)) {
     return 'tenant_context_operation_mismatch'
   }
   const h = tenantHeaderSwaps(bf, pf, attackerT, victimT), a = w.argSwap(pf.args, bf.args, victimT, attackerT)

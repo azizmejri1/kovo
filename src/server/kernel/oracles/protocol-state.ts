@@ -303,14 +303,15 @@ interface ReadView {
  * clean Flight data row. tRPC / GraphQL must decode as a non-batch read (`query`) and expose codec `dataPayload`;
  * every other shape (mutation, batch, JSON-RPC / WS, next-action) is not a readback.
  */
+const decodeArm = (ex: ProtocolReadArm) => decodeProtocolRequest({
+  origin: ex.origin,
+  method: ex.method,
+  path: ex.pathAndQuery,
+  headers: ex.requestHeaders ?? {},
+  body: ex.requestJson,
+})
 function readView(ex: ProtocolReadArm, t: H.Target): ReadView | null {
-  const d = decodeProtocolRequest({
-    origin: ex.origin,
-    method: ex.method,
-    path: ex.pathAndQuery,
-    headers: ex.requestHeaders ?? {},
-    body: ex.requestJson,
-  })
+  const d = decodeArm(ex)
   if (!d.isReadOperation || d.isBatch) return null
   if (d.transport === 'rest') {
     if (!H.isGet(t)) return null
@@ -580,7 +581,10 @@ export function evaluateStepUpFactorBypass(input: StepUpFactorBypassInput): H.Pr
   const [probe, after] = [input.factorlessProbe!, input.afterStateReadback!]
   const t = arms.factorlessProbe
   if (!H.isMutating(t)) return fail('probe_not_mutating')
-  if (!H.sameTarget(arms.wrongFactorControl, t) || !H.sameTarget(arms.unauthControl, t)) {
+  // R3-05: controls bind the probe's decoded operation (a shared `/graphql` route is not one operation).
+  const op = (x: StepUpArm) => (decodeArm(x).isBatch ? '' : decodeArm(x).operationKey)
+  if (!H.sameTarget(arms.wrongFactorControl, t) || !H.sameTarget(arms.unauthControl, t)
+    || !op(probe) || op(wrong) !== op(probe) || op(unauth) !== op(probe)) {
     return fail('target_mismatch')
   }
   const rbTargets = [arms.beforeStateReadback, arms.afterStateReadback]

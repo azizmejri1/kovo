@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 79,
-    "totalBytes": 2539489,
+    "totalBytes": 2540022,
     "over35KB": 11,
     "over160CharLines": 480,
     "is2xxCopies": 0,
@@ -246,7 +246,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/protocol-state.ts": {
-      "bytes": 35499,
+      "bytes": 35810,
       "longLines": 0,
       "maxLineLength": 116,
       "is2xxCopies": 0,
@@ -274,14 +274,14 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/tenancy-canary.ts": {
-      "bytes": 34891,
+      "bytes": 34922,
       "longLines": 0,
       "maxLineLength": 159,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/tenancy-context-swap.ts": {
-      "bytes": 7956,
+      "bytes": 8147,
       "longLines": 0,
       "maxLineLength": 151,
       "is2xxCopies": 0,
