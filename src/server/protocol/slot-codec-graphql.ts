@@ -58,22 +58,7 @@ const GQL_NUM_CHAR_RE = /[0-9eE.+\-]/
  * and `$variable` references.
  */
 export function scanGraphqlInlineLiteralSpans(doc: string): GraphqlLiteralSpan[] {
-  const scanner = new GraphqlLiteralScanner(doc)
-  const spans = scanner.scan()
-  if (scanner.truncated) TRUNCATED_SCANS.add(spans)
-  return spans
-}
-
-/** Span arrays whose scan skipped an over-deep (`> MAX_JSON_DEPTH`) argument value. */
-const TRUNCATED_SCANS = new WeakSet<readonly GraphqlLiteralSpan[]>()
-
-function isTruncatedScan(spans: readonly GraphqlLiteralSpan[] | undefined): boolean {
-  return spans !== undefined && TRUNCATED_SCANS.has(spans)
-}
-
-/** Slot meta flag surfaced when a document's literal scan was depth-truncated. */
-function truncationMeta(spans: readonly GraphqlLiteralSpan[] | undefined): Record<string, unknown> {
-  return isTruncatedScan(spans) ? { graphqlTruncated: true } : {}
+  return new GraphqlLiteralScanner(doc).scan()
 }
 
 class GraphqlLiteralScanner {
@@ -82,7 +67,6 @@ class GraphqlLiteralScanner {
   private readonly doc: string
   private readonly len: number
   private i = 0
-  truncated = false
 
   constructor(doc: string) {
     this.doc = doc
@@ -223,7 +207,6 @@ class GraphqlLiteralScanner {
 
   private parseValue(keyStack: readonly string[], depth: number): void {
     if (depth > MAX_JSON_DEPTH) {
-      this.truncated = true
       this.skipValue()
       return
     }
@@ -431,12 +414,12 @@ export function computeGraphqlJsonInlineSpans(jsonRoot: unknown): Map<number, re
     jsonRoot.forEach((item, idx) => {
       if (isPlainObj(item) && typeof item.query === 'string') {
         const spans = scanGraphqlInlineLiteralSpans(item.query)
-        if (spans.length > 0 || isTruncatedScan(spans)) map.set(idx, spans)
+        if (spans.length > 0) map.set(idx, spans)
       }
     })
   } else if (isPlainObj(jsonRoot) && typeof jsonRoot.query === 'string') {
     const spans = scanGraphqlInlineLiteralSpans(jsonRoot.query)
-    if (spans.length > 0 || isTruncatedScan(spans)) map.set(0, spans)
+    if (spans.length > 0) map.set(0, spans)
   }
   return map
 }
@@ -542,7 +525,7 @@ export function decodeGraphqlJsonFraming(
   const qParamIdx = queryEntries.findIndex(e => e.key === 'query')
   if (qParamIdx >= 0 && queryEntries[qParamIdx]!.value.trim()) {
     const spans = scanGraphqlInlineLiteralSpans(queryEntries[qParamIdx]!.value)
-    if (spans.length > 0 || isTruncatedScan(spans)) {
+    if (spans.length > 0) {
       queryEntries[qParamIdx] = { ...queryEntries[qParamIdx]!, graphqlQueryText: queryEntries[qParamIdx]!.value, graphqlSpans: spans }
     }
   }
@@ -566,7 +549,6 @@ function buildGraphqlOpNode(
   const baseMeta: Record<string, unknown> = {
     graphql: true,
     ...(batchIndex !== null ? { batchIndex } : {}),
-    ...truncationMeta(inlineSpans),
   }
   if (isPlainObj(env.variables)) {
     children.push(
@@ -653,7 +635,7 @@ export function buildGraphqlRawBody(graphqlRaw: NonNullable<FramingInput['graphq
       meta: { graphql: true, graphqlRaw: true, graphqlInlineArg: true },
     }, { kind: 'body_graphql_raw_arg', spanIndex: spanIdx }),
   )
-  const meta = { graphql: true, graphqlRaw: true, ...truncationMeta(graphqlRaw.spans) }
+  const meta = { graphql: true, graphqlRaw: true }
   const group = { location: 'body', kind: 'object', mutable: false } as const
   const argsNode = registerGroup(ctx, { ...group, path: 'body.args', name: 'args', children: argChildren, meta })
   return registerGroup(ctx, { ...group, path: 'body', name: 'body', children: [argsNode], meta: { ...meta } })
@@ -678,7 +660,7 @@ export function buildGraphqlQueryArgsNode(
       meta: { graphql: true, graphqlInlineArg: true },
     }, { kind: 'query_graphql_inline_arg', entryIndex, spanIndex: spanIdx }),
   )
-  const meta = { graphql: true, ...truncationMeta(spans) }
+  const meta = { graphql: true }
   const name = entry.key
   return registerGroup(ctx, { path: slotPath, name, location: 'query', kind: 'object', mutable: false, children: argChildren, meta })
 }

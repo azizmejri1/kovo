@@ -173,7 +173,7 @@ test('GQL-10: non-finite numbers are refused instead of emitting bare NaN / Infi
   )
 })
 
-test('GQL-13: over-deep argument values are skipped whole and the scan is marked truncated', () => {
+test('GQL-13: over-deep argument values are skipped whole without dropping sibling slots', () => {
   const deep = `${'{k: '.repeat(20)}"}]{ ignored"${' }'.repeat(20)}`
   const doc = `query { a(deep: ${deep}, after: 7) { id } b(x: 9) { id } }`
   const spans = scanGraphqlInlineLiteralSpans(doc)
@@ -185,10 +185,6 @@ test('GQL-13: over-deep argument values are skipped whole and the scan is marked
     ],
   )
   const tree = decodeWireEnvelope(post('/graphql', { query: doc }))
-  assert.equal(tree.nodes.get('body.query.arg')?.meta?.graphqlTruncated, true)
-  assert.equal(tree.nodes.get('body')?.meta?.graphqlTruncated, true)
   const patched = JSON.parse(encodeWireEnvelope(patchWireSlot(tree, 'body.query.arg.x', 10)).body!)
   assert.equal(patched.query, doc.replace('b(x: 9)', 'b(x: 10)'))
-  const shallow = decodeWireEnvelope(post('/graphql', { query: DOC }))
-  assert.equal(shallow.nodes.get('body.query.arg')?.meta?.graphqlTruncated, undefined)
 })
