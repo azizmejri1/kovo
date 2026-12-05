@@ -104,6 +104,7 @@ describe('dispatch / merge / gate scripts stay off /tmp', () => {
       'scripts/lib/kovo-dispatch-dag.mjs',
       'scripts/lib/kovo-dispatch-kernel-review.mjs',
       'scripts/lib/kovo-dispatch-results.mjs',
+      'scripts/pool-scheduler.mjs',
     ]
     for (const f of files) {
       const src = readFileSync(join(REPO_ROOT, f), 'utf8')
@@ -113,5 +114,26 @@ describe('dispatch / merge / gate scripts stay off /tmp', () => {
     assert.ok(!gate.includes('${TMPDIR:-/tmp}'), 'worker-gate.sh must not default scratch to /tmp')
     assert.match(gate, /KOVO_TMPDIR="\$\{KOVO_TMPDIR:-\$HOME\/\.cache\/kovo\/tmp\}"/)
     assert.match(gate, /export KOVO_TMPDIR TMPDIR/)
+  })
+
+  it('the remote pool preflight allocates its worktree root under KOVO_TMPDIR, never ${TMPDIR:-/tmp}', async () => {
+    const pool = (await import(
+      pathToFileURL(join(REPO_ROOT, 'scripts/pool-scheduler.mjs')).href
+    )) as Record<string, any>
+    const script: string = pool.buildRemotePreflightScript({
+      sha: 'a'.repeat(40),
+      baseSha: 'b'.repeat(40),
+    })
+    assert.ok(
+      !script.includes('${TMPDIR:-/tmp}'),
+      'remote preflight must not default scratch to /tmp',
+    )
+    assert.ok(!script.includes('/tmp/'), 'remote preflight must not hardcode /tmp')
+    const kt = script.indexOf('kt="${KOVO_TMPDIR:-$HOME/.cache/kovo/tmp}"; mkdir -p "$kt"')
+    const td = script.indexOf('mktemp -d "$kt/kovo-remote-XXXXXX"')
+    assert.ok(
+      kt >= 0 && td > kt,
+      'remote preflight must mkdir -p the KOVO_TMPDIR root before mktemp',
+    )
   })
 })

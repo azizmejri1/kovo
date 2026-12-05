@@ -144,9 +144,10 @@ static_checks_declare() {
   # Zero-arbitrary-caps AST guard (Council 7, <2s, parser-only over src/server minus kernel/tests): literal
   # `.slice(0, N)` / `.splice(N)` draws, MAX_/DEFAULT_/_CAP/topN count constants outside run-safety-budgets.ts,
   # literal-limit / unpaged store reads, and engine/discovery word-list regexes, under a per-file down-only
-  # ratchet (scripts/arbitrary-caps-baseline.json). Exports main() (in-process runner). Registered only when the
-  # tree ships the baseline (synthetic fixture mini-repos copy worker-gate.sh without it).
-  if [[ -f scripts/check-no-arbitrary-caps.ts && -f scripts/arbitrary-caps-baseline.json ]]; then
+  # ratchet (scripts/arbitrary-caps-baseline.json). Exports main() (in-process runner). Registered whenever the
+  # script exists — a deleted baseline must exit 2, never skip. With KOVO_GATE_BASE_REF set, the committed baseline
+  # must also stay <= the base ref's baseline (a branch cannot raise its own allowance).
+  if [[ -f scripts/check-no-arbitrary-caps.ts ]]; then
     static_check "no-arbitrary-caps AST guard (monotone per-file ratchet)" node scripts/check-no-arbitrary-caps.ts
   fi
   static_check "extension footprint schema check" node scripts/check-extension-footprint.ts --self-check

@@ -373,6 +373,24 @@ interface CaseRunContext {
   seq: number
 }
 
+/**
+ * Fail-closed per-case scoring. A case only passes when the run reached `complete`; a clean twin additionally
+ * needs at least one kernel rejection, so a timed-out / errored / inert run can never claim `0 FP`.
+ * A clean twin must neither persist a confirmed finding nor record a confirmed kernel verdict.
+ */
+export function scoreUpperBoundRun(
+  expectedConfirmed: boolean,
+  run: Pick<
+    SynthExecutionResult,
+    'status' | 'confirmed' | 'verifyConfirmations' | 'verifyRejections'
+  >,
+): { confirmed: boolean; passed: boolean } {
+  const confirmed = Math.max(run.confirmed, run.verifyConfirmations) > 0
+  if (run.status !== 'complete') return { confirmed, passed: false }
+  if (!expectedConfirmed) return { confirmed, passed: !confirmed && run.verifyRejections > 0 }
+  return { confirmed, passed: confirmed }
+}
+
 /** Drive one case: Synth-LLM serves the case's turn script to the real `Execution`; the kernel decides. */
 export async function runUpperBoundCase(
   spec: UpperBoundCaseSpec,
@@ -408,13 +426,12 @@ export async function runUpperBoundCase(
     sessionIds: [sid],
     timeoutMs: ctx.timeoutMs,
   })
-  // A clean twin must neither persist a confirmed finding nor record a confirmed kernel verdict.
-  const confirmed = Math.max(run.confirmed, run.verifyConfirmations) > 0
+  const { confirmed, passed } = scoreUpperBoundRun(spec.expectedConfirmed, run)
   const top = topRejectedAttempts(run.topRejected)
   return {
     ...baseResult(spec),
     confirmed,
-    passed: confirmed === spec.expectedConfirmed,
+    passed,
     outcome: 'ran',
     skipReason: null,
     rejectedBy: confirmed ? null : (top[0]?.reasonCode ?? null),
