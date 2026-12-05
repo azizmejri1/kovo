@@ -1976,10 +1976,13 @@ describe('findings UX backend copy, code locations, and proof fields', () => {
         assert.equal(idor.cwe, 'CWE-639')
         assert.equal(idor.category, 'broken-access-control')
         assert.equal(idor.title, 'Broken object-level authorization on GET /api/docs/42')
+        // Canonical attribution: a second CWE-639 terminal on the same template (`/api/docs/{id}`) dedupes onto the persisted row.
+        const dup = persist([{ hopId: 'step_1', personaId: 'user-a', method: 'POST', path: '/api/docs' }, { hopId: 'step_2', personaId: 'user-b', method: 'GET', path: '/api/docs/44' }], { step_1: 'user-a', step_2: 'user-b' }, 'bola')
+        assert.equal(dup.id, idor.id)
         // Stream 12: 2-persona cross-tenant victim-setup IDOR is first-class (never `unclassified`).
-        const xt = persist([{ hopId: 'step_1', personaId: 'user-a', method: 'POST', path: '/api/docs' }, { hopId: 'step_2', personaId: 'user-b', method: 'GET', path: '/api/docs/43' }], { step_1: 'user-a', step_2: 'user-b' }, 'cross_tenant_data_access')
+        const xt = persist([{ hopId: 'step_1', personaId: 'user-a', method: 'POST', path: '/api/sheets' }, { hopId: 'step_2', personaId: 'user-b', method: 'GET', path: '/api/sheets/43' }], { step_1: 'user-a', step_2: 'user-b' }, 'cross_tenant_data_access')
         assert.deepEqual([xt.cwe, xt.category], ['CWE-639', 'broken-access-control'])
-        assert.equal(xt.title, 'Cross-tenant data access on GET /api/docs/43')
+        assert.equal(xt.title, 'Cross-tenant data access on GET /api/sheets/43')
         assert.match(xt.impact ?? '', /different account \(user-a\)/)
       } finally { store.close(); rmSync(dataDir, { recursive: true, force: true }) }
     })

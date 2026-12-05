@@ -286,6 +286,8 @@ export const brokerExchanges = sqliteTable('broker_exchanges', {
   bodyArtifactId: text('body_artifact_id'),
   /** C3-P1 S6: redacted, capped request-body artifact (`Store.recordExchangeRequestBody`). */
   reqBodyArtifactId: text('req_body_artifact_id'),
+  /** C10: broker-attested, alias-invariant principal credential fingerprint (broker `principalCredentialFingerprint`, the kernel's `credentialFingerprint`; 16-byte hex or `anon`). Never a secret. */
+  credentialFingerprint: text('credential_fingerprint'),
   bodySha256: text('body_sha256').notNull(),
   /** Redacted structural evidence from the pre-scrub response (fingerprints only). */
   secretMatches: text('secret_matches', { mode: 'json' }).$type<SecretMatch[]>().default([]).notNull(),

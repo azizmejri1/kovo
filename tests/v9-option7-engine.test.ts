@@ -1291,7 +1291,7 @@ test('15: V9-B7 white-box hypothesis Wave-1 triage & prompt view, duplicate 200 
   assert.ok((triaged[0]!.codeAuditHypotheses ?? []).some(h => h.id === 'hyp_unmapped'), 'unmapped hypothesis must attach to top-ranked asset')
 
   // 2. End-to-end Option 7: duplicate 200 GET short-circuit, post-mutation invalidation, and 401/403 write-persona retryHint
-  const wireCalls: Array<{ principalId?: string; method: string; path: string }> = []
+  const wireCalls: Array<{ principalId?: string; method: string; path: string; turn: number }> = []
   const toolOutputs: Array<Record<string, unknown>> = []
   let seenTopSystemPrompt = ''
   let turn = 0
@@ -1306,7 +1306,7 @@ test('15: V9-B7 white-box hypothesis Wave-1 triage & prompt view, duplicate 200 
     assetConcurrency: 1,
     maxAssets: 1,
     transport: async req => {
-      wireCalls.push({ principalId: req.principalId, method: req.method, path: req.path })
+      wireCalls.push({ principalId: req.principalId, method: req.method, path: req.path, turn })
       if (req.method === 'PATCH' && req.principalId === 'viewer_a') {
         return { status: 403, exchangeId: `wire_${wireCalls.length}`, bodyText: '{"error":"viewer read-only"}' }
       }
@@ -1351,8 +1351,11 @@ test('15: V9-B7 white-box hypothesis Wave-1 triage & prompt view, duplicate 200 
   assert.ok(seenTopSystemPrompt.includes('GET /v1/exports/:id') && seenTopSystemPrompt.includes('Unmapped cross-service hypothesis'), 'system prompt must include both matched and unmapped hypotheses')
   assert.ok(seenTopSystemPrompt.includes('dual_member:') && seenTopSystemPrompt.includes('WRITE-CAPABLE MULTI-TENANT MEMBER'), 'system prompt must label dual_member as write-capable multi-tenant member')
 
-  // Duplicate 200 GET short-circuited on Turn 1, then hit wire again on Turn 3 after PATCH succeeded
-  const getWireCalls = wireCalls.filter(c => c.method === 'GET' && c.path === '/v1/payouts' && c.principalId === 'member_a')
+  // The host matrix sweep (awaited before Turn 1) probes the collection once per topology pair (both directions), never the agent dedup cache.
+  const sweepGets = wireCalls.filter(c => c.turn === 0 && c.method === 'GET' && c.path === '/v1/payouts' && c.principalId !== 'anon').map(c => c.principalId).sort()
+  assert.deepEqual(sweepGets, ['dual_member', 'member_a'], 'matrix sweep must probe GET /v1/payouts once per (victim, attacker) tenant pair')
+  // Duplicate 200 GET short-circuited on Turn 1, then hit wire again on Turn 3 after PATCH succeeded (agent traffic only)
+  const getWireCalls = wireCalls.filter(c => c.turn > 0 && c.method === 'GET' && c.path === '/v1/payouts' && c.principalId === 'member_a')
   assert.equal(getWireCalls.length, 2, `expected exactly 2 wire GET /v1/payouts calls (initial + post-PATCH readback), got ${getWireCalls.length}`)
   const cachedDup = toolOutputs.find(o => o.cachedDuplicateGet === true)
   assert.ok(cachedDup, 'expected cachedDuplicateGet: true on repeated 200 GET with no intervening mutation')

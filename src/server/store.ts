@@ -358,7 +358,7 @@ function repairKnownSchemaDrift(client: DatabaseSync, jsonSupported: boolean): v
     ctx.ensureColumn('personas', 'privilege', 'TEXT')
   }
   if (ctx.tableExists('runs')) ctx.ensureColumn('runs', 'allow_web_search', 'INTEGER NOT NULL DEFAULT 1')
-  if (ctx.tableExists('broker_exchanges')) ctx.ensureColumn('broker_exchanges', 'req_body_artifact_id', 'TEXT') // C3-P1 S6/KIS (additive)
+  if (ctx.tableExists('broker_exchanges')) { ctx.ensureColumn('broker_exchanges', 'req_body_artifact_id', 'TEXT'); ctx.ensureColumn('broker_exchanges', 'credential_fingerprint', 'TEXT') } // C3-P1 S6/KIS + C10 principal fingerprint (additive)
   if (ctx.tableExists('runs')) client.exec(KERNEL_INPUT_SNAPSHOTS_DDL)
   // Always ensure confirmation triggers match the current strict R2-12 SQL definition.
   installConfirmationGuards(ctx, jsonSupported)

@@ -62,7 +62,8 @@ export function resolveMatrixSweepActors(principals: readonly GridPrincipal[]) {
   const byId = new Map<string, ActorProfile>(personas.map(p => [p.persona, toActor(p)])), frame = topology.primary
   const actorOf = (p: MatrixSweepPersona | null | undefined): ActorProfile | null => (p ? byId.get(p.persona) ?? null : null)
   const anon = actorOf(topology.anon) ?? { id: 'anon', tenant: 'public', role: 'anon', rank: -1, anonymous: true }
-  return { byId, victimOwner: actorOf(frame?.victimOwner), intraActor: actorOf(frame?.intraActor), crossAttacker: actorOf(frame?.crossAttacker), anon }
+  return { byId, victimOwner: actorOf(frame?.victimOwner), intraActor: actorOf(frame?.intraActor), crossAttacker: actorOf(frame?.crossAttacker), anon, // `pairs`: every (victim, attacker) tenant pair, [0] = primary
+    pairs: topology.pairs().flatMap(p => { const victim = actorOf(p.victim), attacker = actorOf(p.attacker); return victim && attacker ? [{ victim, attacker }] : [] }) }
 }
 
 export interface SeedAuthenticatedBaselinesInput {
@@ -690,7 +691,6 @@ async function confirmIntraTenantRbac(
     }
   }
 }
-
 /** Submit deterministic matrix-sweep anomalies & obligations directly through the confirmation kernel at `$0.00` LLM. */
 export async function confirmMatrixSweepAnomalies(rawDeps: MatrixSweepConfirmDeps): Promise<MatrixSweepConfirmResult> {
   const deps = withSuffixGraphqlOperations(rawDeps), now = deps.now ?? (() => Date.now()), startedAt = now(), actors = resolveMatrixSweepActors(deps.principals)
@@ -699,7 +699,6 @@ export async function confirmMatrixSweepAnomalies(rawDeps: MatrixSweepConfirmDep
   const stopped = (): boolean => Boolean(deps.signal?.aborted || (deps.shouldStop?.() ?? null) !== null)
   const defaultOrigin = deps.allowedOrigins[0]?.trim().toLowerCase() ?? deps.routes[0]?.origin.trim().toLowerCase() ?? ''
   if (!defaultOrigin) return { confirmed, findingIds, remainingLeads: deps.leadsProduced ?? [], attempted: 0, rejected: 0, rejectedReasons, elapsedMs: 0, helperFaults }
-
   const recordOutcome = (outcome: MatrixTenancyCorroborationOutcome, opKey?: string): void => {
     attempted += 1
     if (outcome.confirmed) {
@@ -710,10 +709,13 @@ export async function confirmMatrixSweepAnomalies(rawDeps: MatrixSweepConfirmDep
   }
   const sandbox = createProposerSandbox({ proposer: 'matrix-sweep-confirm', isEmpty: () => false, onTakeoverLead: deps.onTakeoverLead, onHelperFault: (f: HelperFaultEvent): void => {
     helperFaults.push(f); deps.onHelperFault?.(f); deps.onEvent?.('c2.matrix_sweep.helper_fault', `Matrix sweep ${f.stage} fault (${f.reasonCode}) on ${f.opKey}`, { ...f }) } })
-  const { victimOwner, crossAttacker, intraActor, anon } = actors
-  if (victimOwner && crossAttacker && !stopped()) {
-    await sandbox('*', 'cross_tenant_reads', () => confirmCrossTenantReads(rec, deps, defaultOrigin, victimOwner, crossAttacker, anon, stopped, recordOutcome, sandbox))
-    await sandbox('*', 'cross_tenant_writes', () => confirmCrossTenantWrites(rec, deps, victimOwner, crossAttacker, anon, stopped, recordOutcome))
+  const { victimOwner, crossAttacker, intraActor, anon, pairs } = actors
+  const pairOf = (a: MatrixSweepAnomaly) => pairs.find(p => p.attacker.id === a.slot.attackerPersona && p.victim.tenant === normTenant(a.slot.victimTenant)) ?? pairs[0] // unrouted -> primary
+  const routed = pairs.map(pair => (deps.anomalies ?? []).filter(a => pairOf(a) === pair)), anyRouted = routed.some(r => r.length > 0), oblReads = (deps.obligations ?? []).some(o => o.kind === 'unscoped_entity_lookup')
+  for (const [idx, pair] of pairs.entries()) { // each pair confirms ONLY the anomalies planned for it (non-primary: minus op keys already confirmed); primary keeps obligation reads / the no-anomaly legacy pass
+    const anomalies = idx === 0 ? routed[0]! : routed[idx]!.filter(a => !confirmedOpKeys.has(a.slot.request.operationKey)), legacy = idx === 0 && !anyRouted, pairDeps = { ...deps, anomalies }; if (stopped()) break
+    if (anomalies.length > 0 || legacy || (idx === 0 && oblReads)) await sandbox('*', 'cross_tenant_reads', () => confirmCrossTenantReads(rec, pairDeps, defaultOrigin, pair.victim, pair.attacker, anon, stopped, recordOutcome, sandbox))
+    if (anomalies.length > 0 || legacy) await sandbox('*', 'cross_tenant_writes', () => confirmCrossTenantWrites(rec, pairDeps, pair.victim, pair.attacker, anon, stopped, recordOutcome))
   }
   if (victimOwner && intraActor && !stopped()) await sandbox('*', 'intra_tenant_rbac', () => confirmIntraTenantRbac(rec, deps, defaultOrigin, victimOwner, intraActor, crossAttacker, anon, stopped, recordOutcome))
   const remainingLeads = (deps.leadsProduced ?? []).filter(l => !(l.operationKey && confirmedOpKeys.has(l.operationKey)) && !(l.method && l.pathTemplate && confirmedOpKeys.has(`${l.method.toUpperCase()} ${l.pathTemplate}`)))
@@ -749,10 +751,10 @@ export interface Option7MatrixSweepPipelineDeps {
   readonly allowedOrigins: readonly string[]; readonly routes: readonly GridRoute[]; readonly principals: readonly GridPrincipal[]; readonly transport: MatrixSweepTransport
   readonly wireCatalog?: WireTemplateCatalog | null; readonly personaLedger?: PersonaObjectLedger | null; readonly obligations?: readonly DataAccessObligation[]; readonly policyLeads?: readonly MissingRoleGuardLead[]
   readonly sdlOperations?: readonly GraphqlSdlOperation[]; readonly runtimeServerActions?: readonly RuntimeServerAction[]; readonly precomputedAuthXRay?: AuthXRayReport | null; readonly repoDir?: string | null
-  readonly signal?: AbortSignal; readonly shouldStop?: () => string | null; readonly now?: () => number
+  readonly signal?: AbortSignal; readonly shouldStop?: () => string | null; readonly now?: () => number; readonly hostBreaker?: HostTimeoutBreaker | null; readonly canaryRunId?: string // run-scoped breaker + `RunCanaryRegistry` (BOTH modes)
   readonly onConfirmed?: (outcome: MatrixTenancyCorroborationOutcome) => { readonly findingId: string; readonly created: boolean } | void; readonly onEvent?: MatrixSweepConfirmDeps['onEvent']
 }
-export async function confirmPreSweepSecondaryFkObligations(deps: Pick<MatrixSweepConfirmDeps, 'transport' | 'principals' | 'allowedOrigins' | 'routes' | 'wireCatalog' | 'personaLedger' | 'obligations' | 'runtimeServerActions' | 'repoDir' | 'hostBreaker' | 'signal' | 'shouldStop' | 'now' | 'onConfirmed' | 'onEvent'>): Promise<{ readonly confirmed: readonly MatrixTenancyCorroborationOutcome[]; readonly confirmedOpKeys: ReadonlySet<string>; readonly attempted: number; readonly rejected: number }> {
+export async function confirmPreSweepSecondaryFkObligations(deps: Pick<MatrixSweepConfirmDeps, 'transport' | 'principals' | 'allowedOrigins' | 'routes' | 'wireCatalog' | 'personaLedger' | 'obligations' | 'runtimeServerActions' | 'repoDir' | 'hostBreaker' | 'signal' | 'shouldStop' | 'now' | 'onConfirmed' | 'onEvent' | 'canaryRunId'>): Promise<{ readonly confirmed: readonly MatrixTenancyCorroborationOutcome[]; readonly confirmedOpKeys: ReadonlySet<string>; readonly attempted: number; readonly rejected: number }> {
   deps = withSuffixGraphqlOperations(deps); const actors = resolveMatrixSweepActors(deps.principals), defaultOrigin = (deps.allowedOrigins[0] ?? deps.routes[0]?.origin ?? '').trim().toLowerCase()
   const confirmed: MatrixTenancyCorroborationOutcome[] = []; let attempted = 0, rejected = 0
   const hasSecFkObl = (deps.obligations ?? []).some(o => o.kind === 'unverified_secondary_fk_binding'), mergedActions = mergeServerActions(deps.runtimeServerActions, getDiscoveredServerActions(deps.routes))
@@ -779,22 +781,20 @@ export async function confirmPreSweepSecondaryFkObligations(deps: Pick<MatrixSwe
   }
   return { confirmed, confirmedOpKeys, attempted, rejected }
 }
-
 /** Shared live Option 7 matrix-sweep pipeline: enrich static routes -> seed `victimOwner` baselines -> execute deterministic sweep -> confirm via kernel. */
 export async function runOption7MatrixSweepPipeline(rawDeps: Option7MatrixSweepPipelineDeps): Promise<{
-  readonly result: MatrixSweepResult; readonly remainingLeads: readonly ExecutableLeadInput[]; readonly telemetry: MatrixSweepTelemetry
+  readonly result: MatrixSweepResult; readonly remainingLeads: readonly ExecutableLeadInput[]; readonly telemetry: MatrixSweepTelemetry; readonly confirm: MatrixSweepConfirmResult // pre-sweep + post-sweep kernel attempts
 }> {
   const deps = withSuffixGraphqlOperations(rawDeps), initialBoundLeads = deps.policyLeads ? bindServerActionsToPolicyLeads(deps.policyLeads, deps.runtimeServerActions) : undefined
   const routes = enrichMatrixSweepRoutes({ baseRoutes: deps.routes, primaryOrigin: deps.allowedOrigins[0] ?? deps.routes[0]?.origin, ...(deps.repoDir !== undefined ? { repoDir: deps.repoDir } : {}), ...(deps.obligations ? { obligations: deps.obligations } : {}), ...(initialBoundLeads ? { policyLeads: initialBoundLeads } : {}), ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}), ...(deps.precomputedAuthXRay !== undefined ? { precomputedAuthXRay: deps.precomputedAuthXRay } : {}) })
-  const shared = { transport: deps.transport, principals: deps.principals, allowedOrigins: deps.allowedOrigins, routes, wireCatalog: deps.wireCatalog, personaLedger: deps.personaLedger, ...(deps.signal ? { signal: deps.signal } : {}), ...(deps.shouldStop ? { shouldStop: deps.shouldStop } : {}), ...(deps.now ? { now: deps.now } : {}) }
+  const shared = { transport: deps.transport, principals: deps.principals, allowedOrigins: deps.allowedOrigins, routes, wireCatalog: deps.wireCatalog, personaLedger: deps.personaLedger, ...(deps.signal ? { signal: deps.signal } : {}), ...(deps.shouldStop ? { shouldStop: deps.shouldStop } : {}), ...(deps.now ? { now: deps.now } : {}), ...(deps.hostBreaker ? { hostBreaker: deps.hostBreaker } : {}), ...(deps.canaryRunId ? { canaryRunId: deps.canaryRunId } : {}) }
   const seedRes = await seedAuthenticatedBaselines({ ...shared, ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}) })
-  const mergedServerActions = mergeServerActions(deps.runtimeServerActions, seedRes.discoveredServerActions)
-  const boundLeads = deps.policyLeads ? bindServerActionsToPolicyLeads(deps.policyLeads, mergedServerActions) : undefined
+  const mergedServerActions = mergeServerActions(deps.runtimeServerActions, seedRes.discoveredServerActions), boundLeads = deps.policyLeads ? bindServerActionsToPolicyLeads(deps.policyLeads, mergedServerActions) : undefined
   const commonOpt = { ...(deps.obligations ? { obligations: deps.obligations } : {}), ...(mergedServerActions.length > 0 ? { runtimeServerActions: mergedServerActions } : {}), ...(deps.repoDir ? { repoDir: deps.repoDir } : {}), ...(deps.onConfirmed ? { onConfirmed: deps.onConfirmed } : {}), ...(deps.onEvent ? { onEvent: deps.onEvent } : {}) }
   const preConf = await confirmPreSweepSecondaryFkObligations({ ...shared, ...commonOpt })
   const res = await executeMatrixSweep({ enabled: true, ...shared, ...(deps.repoDir !== undefined ? { repoDir: deps.repoDir } : {}), ...(deps.obligations ? { obligations: deps.obligations } : {}), ...(boundLeads ? { policyLeads: boundLeads } : {}), ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}), ...(mergedServerActions.length > 0 ? { runtimeServerActions: mergedServerActions } : {}) })
   const hasConfirmInputs = Boolean(res.anomalies?.length || deps.obligations?.length || boundLeads?.length || deps.sdlOperations?.length || mergedServerActions.length)
   const conf = hasConfirmInputs ? await confirmMatrixSweepAnomalies({ ...shared, ...commonOpt, anomalies: res.anomalies ?? [], leadsProduced: res.leadsProduced, ...(boundLeads ? { policyLeads: boundLeads } : {}), ...(deps.sdlOperations ? { sdlOperations: deps.sdlOperations } : {}), ...(preConf.confirmedOpKeys.size > 0 ? { preConfirmedOpKeys: preConf.confirmedOpKeys } : {}) }) : null
-  const merged: MatrixSweepResult = { ...res, ...((conf || preConf.confirmed.length > 0) ? { confirmedCount: preConf.confirmed.length + (conf?.confirmed.length ?? 0) } : {}), seededObjectsCount: deps.personaLedger?.list().length ?? seedRes.succeeded, enrichedRoutesCount: routes.length }
-  return { result: merged, remainingLeads: conf ? conf.remainingLeads : res.leadsProduced, telemetry: formatMatrixSweepSummary(merged, deps.allowedOrigins[0] ?? 'http://127.0.0.1') }
+  const merged: MatrixSweepResult = { ...res, ...((conf || preConf.confirmed.length > 0) ? { confirmedCount: preConf.confirmed.length + (conf?.confirmed.length ?? 0) } : {}), seededObjectsCount: deps.personaLedger?.list().length ?? seedRes.succeeded, enrichedRoutesCount: routes.length }, remainingLeads = conf ? conf.remainingLeads : res.leadsProduced // `confirm`: pre + post-sweep kernel attempts
+  return { result: merged, remainingLeads, telemetry: formatMatrixSweepSummary(merged, deps.allowedOrigins[0] ?? 'http://127.0.0.1'), confirm: { confirmed: [...preConf.confirmed, ...(conf?.confirmed ?? [])], findingIds: conf?.findingIds ?? [], remainingLeads, attempted: preConf.attempted + (conf?.attempted ?? 0), rejected: preConf.rejected + (conf?.rejected ?? 0), rejectedReasons: conf?.rejectedReasons ?? [], elapsedMs: conf?.elapsedMs ?? 0, ...(conf?.helperFaults ? { helperFaults: conf.helperFaults } : {}) } }
 }

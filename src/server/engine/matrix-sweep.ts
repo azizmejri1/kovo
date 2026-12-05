@@ -230,7 +230,6 @@ function planExpandedProtocolSlots(args: {
     const dec = decodeProtocolRequest({ method: 'POST', path, headers: { 'content-type': 'application/json' }, body: bodyObj })
     return { transport: dec.transport, method: 'POST', path, pathTemplate: dec.key.pathTemplate, operationKey: dec.operationKey, ...(mutationFields?.length ? { mutationFields } : {}), body: JSON.stringify(bodyObj), ...(idSlot ? { idSlot } : {}) }
   }
-
   let primaryGql: string | null = null, metaGql: string | null = null
   for (const r of routes) { if (r.isAuthInfra) continue; const c = r.pathTemplate.split('?')[0]?.trim() ?? ''; if (!primaryGql && GQL_PATH_RE.test(c)) primaryGql = c; if (!metaGql && GQL_META_PATH_RE.test(c)) metaGql = c }
   const seenSdl = new Set<string>()
@@ -262,7 +261,6 @@ function planExpandedProtocolSlots(args: {
       pushNew(makeIntraSlot(`intra_tenant_role_premise:gql:${op.field}`, intraActor, victimTenant, postJsonReq(gqlPath, bodyObj), 'owner', `GraphQL SDL privileged Mutation ${op.field} on ${gqlPath}`))
     }
   }
-
   for (const r of [...routes].sort((a, b) => a.pathTemplate.localeCompare(b.pathTemplate) || a.method.localeCompare(b.method))) {
     if (r.isAuthInfra) continue
     const clean = (r.pathTemplate.split('?')[0] ?? '').split('#')[0]?.trim() ?? '', tm = TRPC_ROUTE_RE.exec(clean)
@@ -383,19 +381,12 @@ function slotPriority(slot: MatrixSweepSlot): number {
   return 3
 }
 
-/** Build a deterministic probe matrix from catalog + ledger + data-access obligations + hydrated routes. */
-export function buildMatrixSweepPlan(rawInput: MatrixSweepInput): MatrixSweepPlan {
-  const input = withSuffixGraphqlOperations(rawInput), personas = (input.personas && input.personas.length > 0 ? input.personas : SYNTHETIC_FALLBACK_PERSONAS)
-    .map(p => ({ ...p, tenant: normTenant(p.tenant), role: p.anonymous ? 'anon' : normalizeCanonicalRole(p.role, parsePersonaIdentity(p.persona).role) }))
-  const exemplars = input.catalog ? input.catalog.list() : []
-  harvestExemplarTenantHeaders(input.ledger, exemplars)
-  const entries = ledgerEntries(input.ledger), obligations = [...(input.obligations ?? [])].sort((a, b) => a.id.localeCompare(b.id)), routes = input.routes ?? []
-  // C8-S6: the N-tenant x M-role PrincipalTopologyGraph is the only victim/attacker resolver (no tenant-label preference).
-  const frame = buildMatrixSweepTopology(personas).primary
-  const victimTenant = frame?.victimTenant ?? '', victimEntries = entries.filter(e => normTenant(e.tenant) === victimTenant)
-  const victimOwner = frame?.victimOwner ?? undefined, intraActor = frame?.intraActor ?? undefined, crossAttacker = frame?.crossAttacker ?? undefined
+/** ONE victim frame (victim tenant + owner, optional intra-tenant actor, ONE cross-tenant attacker) -> every slot incl. tenant-header swaps; the caller dedups + orders across frames. */
+interface SweepFrameActors { readonly victimTenant: string; readonly victimOwner?: MatrixSweepPersona; readonly intraActor?: MatrixSweepPersona; readonly crossAttacker?: MatrixSweepPersona }
+interface SweepPlanCtx { readonly input: MatrixSweepInput; readonly exemplars: readonly WireExemplar[]; readonly entries: readonly PersonaObjectEntry[]; readonly obligations: readonly DataAccessObligation[]; readonly routes: NonNullable<MatrixSweepInput['routes']>; readonly maxSlots: number }
+function planFrameSlots(ctx: SweepPlanCtx, frame: SweepFrameActors): { readonly slots: MatrixSweepSlot[]; readonly skipped: MatrixSweepSkip[]; readonly slotScores: Map<string, number> } {
+  const { input, exemplars, entries, obligations, routes, maxSlots } = ctx, { victimTenant, victimOwner, intraActor, crossAttacker } = frame, victimEntries = entries.filter(e => normTenant(e.tenant) === victimTenant)
   const slots: MatrixSweepSlot[] = [], skipped: MatrixSweepSkip[] = [], slotScores = new Map<string, number>()
-
   for (const entry of victimEntries) {
     const victimPersona = entry.ownerPersona.trim() || null
     const readEx = findExemplar(exemplars, victimTenant, entry.entityKind, false), mutEx = findExemplar(exemplars, victimTenant, entry.entityKind, true)
@@ -458,9 +449,7 @@ export function buildMatrixSweepPlan(rawInput: MatrixSweepInput): MatrixSweepPla
       slots.push(makeIntraSlot(makeSlotId('permissive_mass_assignment', [obligation.id, fields.join('+')]), intraActor, victimTenant, requestFor(ex?.method ?? hMut?.method ?? 'PATCH', path, fields, ex), 'owner', `permissive mass assignment on ${obligation.model} requires an explicit role premise (${obligation.file}:${obligation.line})`, { massAssignmentFields: fields }))
     }
   }
-
-  const seenIntra = new Set<string>(), seenMultiRead = new Set<string>()
-  let victimExemplarCount = 0
+  const seenIntra = new Set<string>(), seenMultiRead = new Set<string>(); let victimExemplarCount = 0
   for (const exemplar of exemplars) {
     const id = parseExemplarPersona(exemplar)
     if (id.tenant !== victimTenant || id.anonymous) continue
@@ -482,12 +471,30 @@ export function buildMatrixSweepPlan(rawInput: MatrixSweepInput): MatrixSweepPla
   planHydratedFallbacks(routes, boundLeads, victimEntries, victimExemplarCount, victimTenant, victimOwner, crossAttacker, intraActor, slots)
   planProtocolMatrixSlots({ sdlOperations: input.sdlOperations ?? [], routes, victimEntries, victimTenant, crossAttacker, intraActor, policyLeads: boundLeads, obligations, exemplars, ...(input.runtimeServerActions ? { runtimeServerActions: input.runtimeServerActions } : {}), slots, slotScores })
   planExpandedProtocolSlots({ routes, sdlOperations: input.sdlOperations ?? [], exemplars, victimEntries, victimTenant, victimOwner, crossAttacker, intraActor, policyLeads: boundLeads, runtimeServerActions: input.runtimeServerActions ?? [], slots })
-  const maxSlots = input.maxSlots !== undefined ? Math.max(1, Math.floor(input.maxSlots)) : Number.POSITIVE_INFINITY, seenKeys = new Set<string>()
-  const takeUnique = (list: readonly MatrixSweepSlot[]) => list.filter(slot => { const key = slotKey(slot); if (seenKeys.has(key)) return false; seenKeys.add(key); return true })
-  const tenantHdrSlots = planTenantHeaderSwapSlots({ ledger: input.ledger ?? null, exemplars, routes, victimOwner, attackerOwner: crossAttacker, victimEntries, ...(input.repoDir !== undefined ? { repoDir: input.repoDir } : {}), ...(input.staticTenantHeaders ? { staticHeaders: input.staticTenantHeaders } : {}), maxSlots: Math.min(12, maxSlots) })
-  const unique = takeUnique([...slots, ...tenantHdrSlots].sort((a, b) => slotPriority(a) - slotPriority(b) || a.slotId.localeCompare(b.slotId))) // deterministic dedup winner only
-  const ordered = [...stratifiedSlotOrder(unique, s => ({ tier: slotPriority(s), stratum: slotStratum(s), score: slotScores.get(s.slotId) ?? structuralSlotScore(s), tieKey: `${s.request.operationKey}\u0000${s.slotId}` }))].slice(0, maxSlots)
-  const counts: Record<MatrixSweepSlotKind, number> = { cross_tenant_primary_id: 0, cross_tenant_secondary_fk: 0, intra_tenant_role_premise: 0, permissive_mass_assignment: 0 }
+  slots.push(...planTenantHeaderSwapSlots({ ledger: input.ledger ?? null, exemplars, routes, victimOwner, attackerOwner: crossAttacker, victimEntries, ...(input.repoDir !== undefined ? { repoDir: input.repoDir } : {}), ...(input.staticTenantHeaders ? { staticHeaders: input.staticTenantHeaders } : {}), maxSlots: Math.min(12, maxSlots) }))
+  return { slots, skipped, slotScores }
+}
+
+/** Build a deterministic probe matrix from catalog + ledger + data-access obligations + hydrated routes. */
+export function buildMatrixSweepPlan(rawInput: MatrixSweepInput): MatrixSweepPlan {
+  const input = withSuffixGraphqlOperations(rawInput), personas = (input.personas && input.personas.length > 0 ? input.personas : SYNTHETIC_FALLBACK_PERSONAS)
+    .map(p => ({ ...p, tenant: normTenant(p.tenant), role: p.anonymous ? 'anon' : normalizeCanonicalRole(p.role, parsePersonaIdentity(p.persona).role) }))
+  const exemplars = input.catalog ? input.catalog.list() : []
+  harvestExemplarTenantHeaders(input.ledger, exemplars)
+  const entries = ledgerEntries(input.ledger), obligations = [...(input.obligations ?? [])].sort((a, b) => a.id.localeCompare(b.id)), routes = input.routes ?? []
+  // C8-S6 topology (no tenant-label preference): the primary frame (with its intra actor) plus every further `topology.pairs()` cross-tenant pair (count
+  // <= tenants x (tenants - 1), bounded by personas). ONE stratified order over every frame's slots keeps tier semantics (destructive last) global; primary wins ties.
+  const topology = buildMatrixSweepTopology(personas), primary = topology.primary, maxSlots = input.maxSlots !== undefined ? Math.max(1, Math.floor(input.maxSlots)) : Number.POSITIVE_INFINITY
+  const ctx: SweepPlanCtx = { input, exemplars, entries, obligations, routes, maxSlots }, frames: SweepFrameActors[] = [
+    { victimTenant: primary?.victimTenant ?? '', victimOwner: primary?.victimOwner ?? undefined, intraActor: primary?.intraActor ?? undefined, crossAttacker: primary?.crossAttacker ?? undefined },
+    ...topology.pairs().filter(p => !(p.victimTenant === primary?.victimTenant && p.attacker === primary.crossAttacker)).map(p => ({ victimTenant: p.victimTenant, victimOwner: p.victim, crossAttacker: p.attacker }))]
+  const seenKeys = new Set<string>(), seenSkips = new Set<string>(), skipped: MatrixSweepSkip[] = [], pool: MatrixSweepSlot[] = [], scoreOf = new Map<MatrixSweepSlot, number>(), frameOf = new Map<MatrixSweepSlot, number>()
+  for (const [idx, frame] of frames.entries()) {
+    const out = planFrameSlots(ctx, frame); pool.push(...out.slots); for (const slot of out.slots) { const sc = out.slotScores.get(slot.slotId); frameOf.set(slot, idx); if (sc !== undefined) scoreOf.set(slot, sc) }
+    for (const s of out.skipped) { const k = `${s.kind}|${s.subject}|${s.reason}`; if (idx === 0 || !seenSkips.has(k)) skipped.push(s); seenSkips.add(k) } // primary skips verbatim, later frames add only new ones
+  }
+  const unique = pool.sort((a, b) => slotPriority(a) - slotPriority(b) || a.slotId.localeCompare(b.slotId)).filter(slot => { const key = slotKey(slot); if (seenKeys.has(key)) return false; seenKeys.add(key); return true }) // deterministic dedup winner only (stable: primary frame wins ties)
+  const ordered = [...stratifiedSlotOrder(unique, s => ({ tier: slotPriority(s), stratum: slotStratum(s), score: scoreOf.get(s) ?? structuralSlotScore(s), tieKey: `${s.request.operationKey}\u0000${frameOf.get(s) ?? 0}\u0000${s.slotId}` }))].slice(0, maxSlots), counts: Record<MatrixSweepSlotKind, number> = { cross_tenant_primary_id: 0, cross_tenant_secondary_fk: 0, intra_tenant_role_premise: 0, permissive_mass_assignment: 0 }
   for (const slot of ordered) counts[slot.kind] += 1
   const digest = createHash('sha256').update(JSON.stringify({ personas: personas.map(p => `${p.persona}@${p.tenant}:${p.role}`), slots: ordered.map(slotKey) })).digest('hex').slice(0, 16)
   return Object.freeze({
