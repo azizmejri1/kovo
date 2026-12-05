@@ -99,7 +99,9 @@ export interface SubmitVerifyScriptOutcome {
 }
 
 const SUBMIT_SCRIPT_USAGE_HINT =
-  'Export `export default async function (ctx) { ... }` (no imports) using the 5 plain brokered primitives (`ctx.http`, `ctx.browser`, `ctx.canary`, `ctx.race`, `ctx.oast`, `ctx.deriveCredential`); zero claim DSL — the host adjudicates your transcript directly from HostFactLog.'
+  'Export `export default async function (ctx) { await ctx.prove.isolation({...}) }` (no imports): settle via ctx.prove.' +
+  '{isolation,mutation,headerContract,revocation,conservation}; ctx.http / ctx.browser / ctx.canary(label) / ctx.oast(label) ' +
+  '/ ctx.race only gather host-recorded context.'
 
 /** Host-preflight rejections that never reach the kernel (fixed codes, never derived from script or reason text). */
 const SUBMIT_PREFLIGHT_REJECT_CODES = {

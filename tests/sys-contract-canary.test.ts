@@ -1773,6 +1773,12 @@ test('Check 14: C23 — Mode D ctx.prove.* / ctx.promoteCapability: prompt guide
     await rpc.close()
   }
   assert.ok(VERIFY_FINDING_PROMPT_RULE.includes(VERIFY_FINDING_MODE_D_PROVE_GUIDE), 'the rendered verify_finding rule carries the Mode D guide')
+  const idiom = /- Mode D idiom: EVERY script must call >=1 ctx\.prove\.\*[^\n]*\n {2}export default async function \(ctx\) \{\n {4}await ctx\.prove\.isolation\(\{[^\n]*\n {2}\}\n/
+  const idiomAt = VERIFY_FINDING_PROMPT_RULE.search(idiom)
+  assert.ok(idiomAt >= 0, 'verify_finding rule renders the crisp 3-line Mode D ctx.prove.* idiom')
+  assert.ok(idiomAt < VERIFY_FINDING_PROMPT_RULE.indexOf(VERIFY_FINDING_MODE_D_PROVE_GUIDE), 'the idiom leads the Mode D guide')
+  const idiomLine = VERIFY_FINDING_PROMPT_RULE.slice(idiomAt).split('\n').slice(0, 4).join('\n')
+  for (const m of UNIVERSAL_PROVE_SDK_METHODS) assert.ok(idiomLine.includes(m), `Mode D idiom names ctx.prove.${m}`)
   assert.ok(VERIFY_FINDING_PI_TOOL.description.includes('ctx.promoteCapability'), 'verify_finding schema description names ctx.promoteCapability')
   assert.equal(VERIFY_FINDING_MODE_D_PROVE_GUIDE.split('\n').length, 6, 'Mode D guide stays a concise 6-line rule')
 })

@@ -86,6 +86,7 @@ import {
   personaMetaOf,
   pickFieldScopePersonas,
 } from './verify-finding-arms.ts'
+import { SCRIPT_MODE_D_PROVE_IDIOM } from '../../verify/adjudicator/script-proof-adjudication.ts'
 import type { LiveChoreographTransport } from '../../verify/inline/verify-auto-choreograph.ts'
 import {
   UNIVERSAL_PROVE_SDK_METHODS,
@@ -116,6 +117,7 @@ export const VERIFY_FINDING_PROMPT_RULE =
   'anti_abuse_parity (exchangeIds [...invalidBurst, validControl]). ' +
   'Non-AuthZ: ssti, cmdi, code_eval, sqli_boolean, sqli_error, nosqli, ssrf, xxe, blind_oob, xss_stored, xss_reflected, xss_dom, jwt_oauth, csrf, race_condition, mass_assignment, prototype_pollution, blind_time_sqli, blind_time_cmdi). ' +
   'Send plain realistic data: the host mints canaries, controls, readbacks and 2x witness replays itself. A rejection is non-fatal: read failureCode + nextHint.\n' +
+  SCRIPT_MODE_D_PROVE_IDIOM +
   VERIFY_FINDING_MODE_D_PROVE_GUIDE
 
 export const VERIFY_FINDING_PI_TOOL = {
