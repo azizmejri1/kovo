@@ -109,19 +109,25 @@ function ghTimeoutStallMin(since) {
 
 function slowTests(timingsFile, repoRoot) {
   if (!timingsFile || !existsSync(timingsFile))
-    return { sampleCount: 0, maxSec: 0, top: [], excluded: 0 }
+    return { sampleCount: 0, maxSec: 0, top: [], excluded: 0, stale: 0 }
   let parsed
   try {
     parsed = JSON.parse(readText(timingsFile))
   } catch {
-    return { sampleCount: 0, maxSec: 0, top: [], excluded: 0, error: 'unparseable timings file' }
+    return { sampleCount: 0, maxSec: 0, top: [], excluded: 0, stale: 0, error: 'unparseable timings file' }
   }
   const files = parsed && typeof parsed.files === 'object' && parsed.files ? parsed.files : {}
   const allow = new Set(Array.isArray(parsed?.allowSlow) ? parsed.allowSlow : [])
   const rows = []
   let excluded = 0
+  let stale = 0
   for (const [file, ms] of Object.entries(files)) {
     if (typeof ms !== 'number' || !Number.isFinite(ms)) continue
+    // A timing entry for a deleted test file is stale data, not a slow test.
+    if (!existsSync(resolve(repoRoot, file))) {
+      stale++
+      continue
+    }
     const sec = ms / 1000
     if (sec > THRESHOLDS.slow_fast_test_sec) {
       const head = readText(resolve(repoRoot, file)).slice(0, 2048)
@@ -138,6 +144,7 @@ function slowTests(timingsFile, repoRoot) {
     maxSec: rows[0]?.sec ?? 0,
     top: rows.filter(r => r.sec > THRESHOLDS.slow_fast_test_sec).slice(0, 3),
     excluded,
+    stale,
   }
 }
 

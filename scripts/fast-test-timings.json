@@ -106,7 +106,6 @@
   "tests/domain-storage-retention-and-oob.test.ts": 3400,
   "tests/e1-provider-pool.test.ts": 600,
   "tests/e2e-org-in-a-box-docker.test.ts": 200,
-  "tests/e2e-v9-org-whitebox-auth.test.ts": 17500,
   "tests/eff-provider-affinity.test.ts": 1500,
   "tests/egress-gateway-split-facade.test.ts": 600,
   "tests/entity-factory.test.ts": 400,

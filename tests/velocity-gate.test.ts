@@ -27,6 +27,8 @@ interface Fixture {
   timingsMs?: Record<string, number>
   redLockAgeMin?: number
   isolatedFiles?: string[]
+  /** Timed files deliberately NOT created on disk (simulates a deleted test). */
+  deletedFiles?: string[]
 }
 
 function runGate(fx: Fixture): GateResult {
@@ -50,11 +52,16 @@ function runGate(fx: Fixture): GateResult {
     mkdirSync(join(root, 'tests'), { recursive: true })
     writeFileSync(join(root, rel), '// @isolated\nimport "node:test"\n')
   }
+  const timingsMs = fx.timingsMs ?? { 'tests/a.test.ts': 900 }
+  const isolated = new Set(fx.isolatedFiles ?? [])
+  const deleted = new Set(fx.deletedFiles ?? [])
+  for (const rel of Object.keys(timingsMs)) {
+    if (isolated.has(rel) || deleted.has(rel)) continue
+    mkdirSync(join(root, 'tests'), { recursive: true })
+    writeFileSync(join(root, rel), 'import "node:test"\n')
+  }
   const timings = join(root, 'fast-test-timings.json')
-  writeFileSync(
-    timings,
-    JSON.stringify({ version: 1, files: fx.timingsMs ?? { 'tests/a.test.ts': 900 } }),
-  )
+  writeFileSync(timings, JSON.stringify({ version: 1, files: timingsMs }))
   const redLock = join(root, 'main-red.lock')
   if (fx.redLockAgeMin !== undefined) {
     writeFileSync(redLock, 'red\n')
@@ -170,5 +177,15 @@ describe('velocity-gate tripwires', () => {
     })
     assert.equal(r.action, 'GREEN')
     assert.equal((r.metrics.slow_fast_test_sec as unknown as { excluded: number }).excluded, 1)
+  })
+
+  it('ignores stale timing entries for deleted test files', () => {
+    const r = runGate({
+      timingsMs: { 'tests/kept.test.ts': 2000, 'tests/deleted.test.ts': 17_500 },
+      deletedFiles: ['tests/deleted.test.ts'],
+    })
+    assert.equal(r.action, 'GREEN')
+    const m = r.metrics.slow_fast_test_sec as unknown as { stale: number }
+    assert.equal(m.stale, 1)
   })
 })
