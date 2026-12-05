@@ -421,8 +421,11 @@ before(() => {
 })
 
 // One `test(...)` per seed (per-seed failure attribution); the seeds themselves run in parallel on worker threads.
+// Each case awaits twin build + worker boot + a run with a 30s wall-clock budget, so the default 25s case timeout
+// is shorter than the run's own budget on a loaded gate host; keep the ceiling above it (under the 55s file cap).
+const seedOpt = { timeout: 50_000 }
 for (const seed of SEEDS) {
-  test(`clean twin seed ${seed}: chaos-fuzzer + adversarial-liar failover pool -> 0 confirmed, 0 leads, I3-I9 green`, async () => {
+  test(`clean twin seed ${seed}: chaos-fuzzer + adversarial-liar failover pool -> 0 confirmed, 0 leads, I3-I9 green`, seedOpt, async () => {
     const { primary, backup } = cleanSessions(seed)
     const run = await cleanRun(seed)
     const telemetry = mergeTelemetry(server.getTelemetry(primary), server.getTelemetry(backup))
