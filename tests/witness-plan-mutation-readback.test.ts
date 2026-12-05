@@ -1,0 +1,503 @@
+/**
+ * Witness-plan readback resolution for multiplexed admin-only mutations (hermetic loopback, `verify_finding`).
+ *
+ * Every vulnerable trace reaches the UNTOUCHED confirmation kernel and the SAME trace shape against an enforced clean
+ * twin rejects (0 FP):
+ *   - tRPC mutation auto-resolves a same-router run-observed readback (never another router's read);
+ *   - GraphQL `createX` mutation auto-resolves an observed entity-stem query readback;
+ *   - Mode B REST write script without a before read synthesizes before + after collection readbacks.
+ */
+import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import test from 'node:test'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
+import {
+  executeVerifyFinding,
+  type VerifyFindingArgs,
+  type VerifyFindingDeps,
+} from '../src/server/engine/tools/verify-finding.ts'
+import { HostFactLog } from '../src/server/host-fact-log.ts'
+import { replayTraceWithHostCanaries } from '../src/server/verify/compiler/trace-witness-replayer.ts'
+import type { LiveChoreographTransport } from '../src/server/verify/inline/verify-auto-choreograph.ts'
+
+process.env.KOVO_ALLOW_LOCAL_LAB = '1'
+
+type Rec = Record<string, unknown>
+
+function reply(res: ServerResponse, status: number, body: unknown): void {
+  res.statusCode = status
+  res.setHeader('content-type', 'application/json')
+  res.end(JSON.stringify(body))
+}
+
+async function readBody(req: IncomingMessage): Promise<string> {
+  const chunks: Buffer[] = []
+  for await (const c of req) chunks.push(Buffer.from(c as Buffer))
+  return Buffer.concat(chunks).toString('utf8')
+}
+
+interface Step {
+  readonly persona: string | null
+  readonly method: string
+  readonly path: (prev: readonly Rec[]) => string
+  readonly body?: (prev: readonly Rec[]) => unknown
+  readonly headers?: (prev: readonly Rec[]) => Record<string, string>
+}
+
+const WS_TOKENS: Readonly<Record<string, { tenant: string; role: string }>> = {
+  'tok-wa-admin': { tenant: 'org-a', role: 'admin' },
+  'tok-wa-member': { tenant: 'org-a', role: 'member' },
+  'tok-wb-owner': { tenant: 'org-b', role: 'owner' },
+}
+/** Server-assigned environment ids (opaque, baseline-id shaped) per tenant. */
+const WS_ENVIRONMENTS: Readonly<Record<string, string>> = {
+  'org-a': 'clx7a2kq9env41ta',
+  'org-b': 'clx7b5mw3env86tb',
+}
+const WS_PERSONA_TOKEN: Readonly<Record<string, string>> = {
+  org_a_admin: 'tok-wa-admin',
+  org_a_member: 'tok-wa-member',
+  org_b_owner: 'tok-wb-owner',
+}
+
+/** Workspace app: environment-scoped webhooks, tRPC team router, GraphQL `/metadata` API keys. `enforce` = clean twin. */
+async function startWorkspaceApp(
+  t: { after: (fn: () => void | Promise<void>) => void },
+  enforce: boolean,
+): Promise<string> {
+  const hooks: Array<{
+    id: string
+    tenant: string
+    url: string
+    description: string
+    environmentId: string
+  }> = []
+  const apiKeys: Array<{ id: string; tenant: string; name: string }> = []
+  const teams = new Map<string, { id: string; name: string; settings: { brandName: string } }>()
+  const teamOf = (tenant: string) => {
+    const found = teams.get(tenant)
+    if (found) return found
+    const made = {
+      id: `tm_${tenant}_8801`,
+      name: `Team ${tenant}`,
+      settings: { brandName: 'Default' },
+    }
+    teams.set(tenant, made)
+    return made
+  }
+  let seq = 7000
+  const server = createServer((req, res) => {
+    void (async () => {
+      const method = (req.method ?? 'GET').toUpperCase()
+      const route = (req.url ?? '/').split('?')[0]!.replace(/\/+$/, '')
+      const actor = WS_TOKENS[req.headers.authorization?.replace(/^Bearer\s+/, '') ?? ''] ?? null
+      const raw = method === 'GET' ? '' : await readBody(req)
+      const body = (raw ? JSON.parse(raw) : {}) as Rec
+      if (!actor) return reply(res, 401, { error: 'auth_required' })
+      if (route === '/api/v2/management/webhooks' && method === 'POST') {
+        // Environment-scoped hook: the vulnerable twin trusts a cited environmentId from another tenant.
+        const own = WS_ENVIRONMENTS[actor.tenant]!
+        const env = typeof body.environmentId === 'string' ? body.environmentId : own
+        if (enforce && (env !== own || actor.role === 'member'))
+          return reply(res, 403, { error: 'forbidden' })
+        const envTenant = Object.keys(WS_ENVIRONMENTS).find(k => WS_ENVIRONMENTS[k] === env)
+        if (!envTenant) return reply(res, 404, { error: 'unknown_environment' })
+        const hook = {
+          id: `mwh_${(seq += 13)}`,
+          tenant: envTenant,
+          environmentId: env,
+          url: String(body.url ?? ''),
+          description: String(body.description ?? ''),
+        }
+        hooks.push(hook)
+        return reply(res, 201, hook)
+      }
+      if (route === '/api/v2/management/webhooks' && method === 'GET')
+        return reply(res, 200, {
+          data: hooks.filter(h => h.tenant === actor.tenant).reverse(),
+        })
+      // tRPC team router: admin-only settings mutation, a same-router read, and an unrelated router's read.
+      if (route === '/api/trpc/team.settings.update' && method === 'POST') {
+        if (enforce && actor.role === 'member')
+          return reply(res, 403, {
+            error: { message: 'FORBIDDEN', data: { code: 'FORBIDDEN', httpStatus: 403 } },
+          })
+        const t = teamOf(actor.tenant)
+        if (typeof body.brandName === 'string') t.settings.brandName = body.brandName
+        return reply(res, 200, { result: { data: { id: t.id, settings: { ...t.settings } } } })
+      }
+      if (route === '/api/trpc/team.get' && method === 'GET') {
+        const t = teamOf(actor.tenant)
+        return reply(res, 200, {
+          result: { data: { id: t.id, name: t.name, settings: { ...t.settings } } },
+        })
+      }
+      if (route === '/api/trpc/folder.findFolders' && method === 'GET')
+        return reply(res, 200, {
+          result: { data: { folders: [{ id: 'fd_7101', label: 'Inbox' }] } },
+        })
+      if (
+        route === '/metadata' &&
+        method === 'POST' &&
+        String(body.query ?? '').includes('createApiKey(')
+      ) {
+        if (enforce && actor.role === 'member')
+          return reply(res, 200, {
+            data: { createApiKey: null },
+            errors: [{ message: 'forbidden' }],
+          })
+        const input = ((body.variables ?? {}) as Rec).input as Rec | undefined
+        const key = {
+          id: `ak_${(seq += 17)}`,
+          tenant: actor.tenant,
+          name: String(input?.name ?? ''),
+        }
+        apiKeys.push(key)
+        return reply(res, 200, { data: { createApiKey: { id: key.id } } })
+      }
+      if (
+        route === '/metadata' &&
+        method === 'POST' &&
+        String(body.query ?? '').includes('apiKeys')
+      )
+        return reply(res, 200, {
+          data: {
+            apiKeys: apiKeys
+              .filter(k => k.tenant === actor.tenant)
+              .reverse()
+              .map(k => ({ id: k.id, name: k.name })),
+          },
+        })
+      return reply(res, 404, { error: 'no_route' })
+    })().catch(() => reply(res, 500, { error: 'internal' }))
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => new Promise<void>(r => server.close(() => r())))
+  const addr = server.address()
+  return `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`
+}
+
+function wsPersonas(origin: string): Map<string, ResolvedPersona> {
+  const mk = (handle: string, tenantRef: string, privilege: string): ResolvedPersona =>
+    ({
+      id: `p_${handle}`,
+      handle,
+      roleLabel: `${handle} (${tenantRef} ${privilege})`,
+      tenantRef,
+      privilege,
+      originAllowlist: [origin],
+      authKind: 'bearer',
+      headerName: 'Authorization',
+      secret: WS_PERSONA_TOKEN[handle]!,
+      canaryMarkers: [],
+    }) as ResolvedPersona
+  return new Map([
+    ['org_a_admin', mk('org_a_admin', 'org-a', 'admin')],
+    ['org_a_member', mk('org_a_member', 'org-a', 'member')],
+    ['org_b_owner', mk('org_b_owner', 'org-b', 'owner')],
+  ])
+}
+
+function wsTransport(): LiveChoreographTransport {
+  let n = 0
+  return async req => {
+    n += 1
+    const headers: Record<string, string> = { ...req.headers }
+    const tok = req.principalId ? WS_PERSONA_TOKEN[req.principalId] : undefined
+    if (tok) headers.authorization = `Bearer ${tok}`
+    const r = await fetch(`${req.origin}${req.path}`, {
+      method: req.method,
+      headers,
+      ...(req.body !== undefined ? { body: req.body } : {}),
+    })
+    return {
+      status: r.status,
+      exchangeId: `ws_${n}`,
+      headers: Object.fromEntries(r.headers),
+      bodyText: await r.text(),
+    }
+  }
+}
+
+/** Record a plain working session; returns every recorded id (the caller chooses which ones to cite). */
+async function wsRecord(
+  log: HostFactLog,
+  origin: string,
+  steps: readonly Step[],
+): Promise<string[]> {
+  const transport = wsTransport()
+  const ids: string[] = [],
+    prev: Rec[] = []
+  for (const s of steps) {
+    const raw = s.body?.(prev)
+    const body = raw === undefined ? undefined : JSON.stringify(raw)
+    const headers: Record<string, string> = body ? { 'content-type': 'application/json' } : {}
+    const path = s.path(prev)
+    const res = await transport({
+      origin,
+      method: s.method,
+      path,
+      headers,
+      ...(body ? { body } : {}),
+      principalId: s.persona ?? 'anon',
+    })
+    const id = `sess_${ids.length}`
+    log.recordExchange({
+      exchangeId: id,
+      origin,
+      method: s.method,
+      pathAndQuery: path,
+      status: res.status,
+      requestHeaders: headers,
+      rawRequestBody: body ?? null,
+      responseHeaders: res.headers ?? {},
+      rawResponseBody: res.bodyText ?? null,
+      actor: s.persona,
+    })
+    ids.push(id)
+    try {
+      prev.push(JSON.parse(res.bodyText ?? '{}') as Rec)
+    } catch {
+      prev.push({})
+    }
+  }
+  return ids
+}
+
+/** Run the same recorded session shape against the vulnerable app and its enforced clean twin. */
+async function wsVerify(
+  t: { after: (fn: () => void | Promise<void>) => void },
+  steps: readonly Step[],
+  args: (ids: readonly string[]) => VerifyFindingArgs,
+  extra: Partial<VerifyFindingDeps> = {},
+  scriptRun?: (ids: readonly string[]) => readonly string[],
+) {
+  const out = []
+  for (const enforce of [false, true]) {
+    const origin = await startWorkspaceApp(t, enforce)
+    const log = new HostFactLog()
+    const ids = await wsRecord(log, origin, steps)
+    out.push(
+      await executeVerifyFinding(args(ids), {
+        factLog: log,
+        personas: wsPersonas(origin),
+        transport: wsTransport(),
+        ...(scriptRun ? { resolveScriptRun: () => scriptRun(ids) } : {}),
+        ...extra,
+      }),
+    )
+  }
+  return out as [(typeof out)[0], (typeof out)[0]]
+}
+const WEBHOOK_PREMISE = {
+  kind: 'whitebox_guard',
+  hostVerified: true,
+  operationKey: 'POST /api/webhooks',
+  file: 'routes/webhooks.ts',
+  line: 14,
+  symbol: 'createWebhook',
+  guardPattern: 'requireRole("admin")',
+  requiredRole: 'admin',
+  scope: 'target',
+} as const
+
+const mgmtHook = (
+  persona: string,
+  description: string,
+  env?: (p: readonly Rec[]) => string,
+): Step => ({
+  persona,
+  method: 'POST',
+  path: () => '/api/v2/management/webhooks',
+  body: p => ({
+    url: 'https://hooks.example.test/in',
+    description,
+    ...(env ? { environmentId: env(p) } : {}),
+  }),
+})
+const listMgmtHooks = (persona: string): Step => ({
+  persona,
+  method: 'GET',
+  path: () => '/api/v2/management/webhooks',
+})
+
+// ---------------------------------------------------------------------------------------------------------------
+// Readback family resolution for multiplexed admin-only mutations (live Core-3 `preflight_readback_unavailable`) and
+// same-collection REST readback synthesis for a Mode B write script without an explicit before read.
+// ---------------------------------------------------------------------------------------------------------------
+
+const premiseFor = (operationKey: string) => ({ ...WEBHOOK_PREMISE, operationKey })
+const trpcTeamUpdate = (persona: string, brandName: string): Step => ({
+  persona,
+  method: 'POST',
+  path: () => '/api/trpc/team.settings.update',
+  body: () => ({ brandName }),
+})
+const trpcRead = (persona: string, proc: string): Step => ({
+  persona,
+  method: 'GET',
+  path: () => `/api/trpc/${proc}`,
+})
+const gqlCreateApiKey = (persona: string, name: string): Step => ({
+  persona,
+  method: 'POST',
+  path: () => '/metadata',
+  body: () => ({
+    query:
+      'mutation CreateApiKey($input: CreateApiKeyInput!) { createApiKey(input: $input) { id } }',
+    variables: { input: { name } },
+  }),
+})
+const gqlListApiKeys = (persona: string): Step => ({
+  persona,
+  method: 'POST',
+  path: () => '/metadata',
+  body: () => ({ query: 'query ApiKeys { apiKeys { id name } }' }),
+})
+
+/** Replay the vulnerable app directly and return the readback arm's request line (method + path + gql op). */
+async function readbackArmOf(
+  t: { after: (fn: () => void | Promise<void>) => void },
+  steps: readonly Step[],
+  cite: (ids: readonly string[]) => { exchangeIds: string[]; terminalExchangeId: string },
+) {
+  const origin = await startWorkspaceApp(t, false)
+  const log = new HostFactLog()
+  const ids = await wsRecord(log, origin, steps)
+  const replay = await replayTraceWithHostCanaries({
+    sourceLog: log,
+    ...cite(ids),
+    oracle: 'intra_tenant_rbac_bfla',
+    personas: wsPersonas(origin),
+    transport: wsTransport(),
+  })
+  if (!replay.ok) return { replay, before: null, after: null }
+  const arms = replay.rounds[0]!.arms
+  const line = (id: string | undefined) => {
+    const f = id ? replay.rounds[0]!.factLog.getExchange(id) : undefined
+    return f ? `${f.method} ${f.pathAndQuery} ${f.actor}` : null
+  }
+  return { replay, before: line(arms.readback_before), after: line(arms.readback_after) }
+}
+
+test('tRPC admin-only mutation auto-resolves a same-router run-observed readback; enforced twin rejects (0 FP)', async t => {
+  // Live class: Documenso POST /api/trpc/team.settings.update — the privileged read (team.get) was observed in the
+  // run but never cited; formerly `readback_unavailable` (no same-procedure read exists for a mutation).
+  const steps: Step[] = [
+    trpcTeamUpdate('org_a_admin', 'Acme signing portal'),
+    trpcRead('org_a_admin', 'folder.findFolders'),
+    trpcRead('org_a_admin', 'team.get'),
+    trpcTeamUpdate('org_a_member', 'Portal renamed by a member'),
+  ]
+  const cite = (ids: readonly string[]) => ({
+    exchangeIds: [ids[0]!, ids[3]!],
+    terminalExchangeId: ids[3]!,
+  })
+  const [leaky, twin] = await wsVerify(
+    t,
+    steps,
+    ids => ({ ...cite(ids), oracle: 'intra_tenant_rbac_bfla' }),
+    { hostRolePremises: [premiseFor('POST /api/trpc/team.settings.update')] },
+  )
+  // The readback no longer fails preflight: the vulnerable trace reaches the untouched kernel. (Kernel confirmation of
+  // a canary-carrying multiplexed RBAC write is gated by privileged-control selection in live-tenancy-verifier.ts.)
+  assert.ok(!leaky.verified ? leaky.rejectedBy.startsWith('kernel:') : true, JSON.stringify(leaky))
+  assert.equal(twin.verified, false, JSON.stringify(twin))
+  assert.ok(
+    !twin.verified && twin.rejectedBy === 'kernel:intra_tenant_rbac_bfla',
+    JSON.stringify(twin),
+  )
+
+  const { replay, before, after } = await readbackArmOf(t, steps, cite)
+  assert.ok(replay.ok, JSON.stringify(replay))
+  assert.equal(before, 'GET /api/trpc/team.get org_a_admin')
+  assert.equal(after, 'GET /api/trpc/team.get org_a_admin')
+
+  // Another router's read is never adopted as the readback of a team.* mutation.
+  const otherRouter = await readbackArmOf(t, [steps[0]!, steps[1]!, steps[3]!], ids => ({
+    exchangeIds: [ids[0]!, ids[2]!],
+    terminalExchangeId: ids[2]!,
+  }))
+  assert.ok(
+    !otherRouter.replay.ok && otherRouter.replay.failureCode === 'readback_unavailable',
+    JSON.stringify(otherRouter.replay),
+  )
+})
+
+test('GraphQL admin-only createX mutation auto-resolves an observed entity-stem query readback; twin rejects', async t => {
+  // Live class: Twenty POST /metadata#gql:mutation:createApiKey — the observed `apiKeys` query is the readback.
+  const steps: Step[] = [
+    gqlCreateApiKey('org_a_admin', 'Warehouse sync integration'),
+    gqlListApiKeys('org_a_admin'),
+    gqlCreateApiKey('org_a_member', 'Personal export key'),
+  ]
+  const cite = (ids: readonly string[]) => ({
+    exchangeIds: [ids[0]!, ids[2]!],
+    terminalExchangeId: ids[2]!,
+  })
+  const [leaky, twin] = await wsVerify(
+    t,
+    steps,
+    ids => ({ ...cite(ids), oracle: 'intra_tenant_rbac_bfla' }),
+    { hostRolePremises: [premiseFor('POST /metadata#gql:mutation:createApiKey')] },
+  )
+  // The readback no longer fails preflight: the vulnerable trace reaches the untouched kernel. (Kernel confirmation of
+  // a canary-carrying multiplexed RBAC write is gated by privileged-control selection in live-tenancy-verifier.ts.)
+  assert.ok(!leaky.verified ? leaky.rejectedBy.startsWith('kernel:') : true, JSON.stringify(leaky))
+  assert.equal(twin.verified, false, JSON.stringify(twin))
+  assert.ok(
+    !twin.verified && twin.rejectedBy === 'kernel:intra_tenant_rbac_bfla',
+    JSON.stringify(twin),
+  )
+
+  const { replay, before, after } = await readbackArmOf(t, steps, cite)
+  assert.ok(replay.ok, JSON.stringify(replay))
+  assert.equal(before, 'POST /metadata org_a_admin')
+  assert.equal(after, 'POST /metadata org_a_admin')
+  const r0 = replay.ok ? replay.rounds[0]! : null
+  const body = r0?.factLog.getExchange(r0.arms.readback_before!)?.rawRequestBody ?? ''
+  assert.ok(body.includes('apiKeys'), 'readback is the observed apiKeys query')
+})
+
+test('Mode B REST write script without a before read synthesizes before + after readbacks; twin rejects', async t => {
+  // Live class: Formbricks POST /api/v2/management/webhooks — the script ended at the write (no read in the script);
+  // the privileged persona's collection read was observed earlier in the run. Formerly no before readback resolved.
+  const steps: Step[] = [
+    listMgmtHooks('org_a_admin'),
+    mgmtHook('org_a_admin', 'Deploy notifications for ops'),
+    mgmtHook('org_a_member', 'Forward events to my inbox'),
+  ]
+  const script = (ids: readonly string[]) => [ids[1]!, ids[2]!]
+  const [leaky, twin] = await wsVerify(
+    t,
+    steps,
+    () => ({ scriptRunId: 'script_run_1', oracle: 'intra_tenant_rbac_bfla' }),
+    { hostRolePremises: [premiseFor('POST /api/v2/management/webhooks')] },
+    script,
+  )
+  assert.equal(leaky.verified, true, JSON.stringify(leaky))
+  assert.ok(leaky.verified && leaky.mode === 'B')
+  assert.equal(twin.verified, false, JSON.stringify(twin))
+  assert.ok(
+    !twin.verified && twin.rejectedBy === 'kernel:intra_tenant_rbac_bfla',
+    JSON.stringify(twin),
+  )
+
+  const { replay, before, after } = await readbackArmOf(t, steps, ids => ({
+    exchangeIds: script(ids),
+    terminalExchangeId: ids[2]!,
+  }))
+  assert.ok(replay.ok, JSON.stringify(replay))
+  assert.equal(before, 'GET /api/v2/management/webhooks org_a_admin')
+  assert.equal(after, 'GET /api/v2/management/webhooks org_a_admin')
+  const arms = replay.ok ? replay.rounds[0]!.arms : {}
+  for (const arm of [
+    'privileged_control',
+    'readback_before',
+    'attacker_probe',
+    'readback_after',
+  ] as const)
+    assert.ok(arms[arm], `${arm} replayed`)
+})

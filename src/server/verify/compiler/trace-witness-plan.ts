@@ -344,11 +344,92 @@ function backResolveSetup(
   return null
 }
 
+/** Lower-cased camelCase words of an identifier (`createApiKey` -> create, api, key); structural, no lexicon. */
+function identWords(ident: string): string[] {
+  const out: string[] = []
+  let cur = ''
+  for (const ch of ident) {
+    const upper = ch !== ch.toLowerCase()
+    const sep = !/[A-Za-z0-9]/.test(ch)
+    if ((upper || sep) && cur) out.push(cur)
+    if (upper || sep) cur = sep ? '' : ch.toLowerCase()
+    else cur += ch
+  }
+  if (cur) out.push(cur)
+  return out
+}
+
+/** GraphQL entity stem: a root field minus its leading verb word (`createApiKey` -> `apikey`; one word stays whole). */
+const gqlStem = (field: string): string => {
+  const w = identWords(field)
+  return (w.length > 1 ? w.slice(1) : w).join('')
+}
+const opParts = (tpl: CompiledRequestTemplate): { kind: string; names: string[] } => {
+  const [, kind = '', names = ''] = tpl.decoded.opId.split(':')
+  return { kind, names: names.split(',').filter(Boolean) }
+}
+const mountOf = (pathTemplate: string): string =>
+  pathTemplate.slice(0, pathTemplate.lastIndexOf('/'))
+
+/**
+ * Same-resource read family of a multiplexed write (the replayer re-issues it before AND after the probe):
+ *   - tRPC `<mount>/<router>.<proc>` -> a single-procedure read query on the same mount and router prefix;
+ *   - GraphQL mutation -> a query on the same endpoint whose root field shares the mutation's entity stem;
+ *   - Next.js Server Action `POST /<page>#next-action:<id>` -> a REST read of the same page.
+ */
+function sameFamilyRead(terminal: TraceStep, s: TraceStep): boolean {
+  const t = terminal.tpl.decoded
+  const r = s.tpl.decoded
+  if (t.key.origin !== r.key.origin) return false
+  if (t.transport === 'trpc') {
+    if (r.transport !== 'trpc' || r.isBatch || t.isBatch) return false
+    if (mountOf(r.key.pathTemplate) !== mountOf(t.key.pathTemplate)) return false
+    const router = (opParts(terminal.tpl).kind || '').split('.')[0]
+    return Boolean(router) && (opParts(s.tpl).kind || '').split('.')[0] === router
+  }
+  if (t.transport === 'graphql') {
+    if (r.transport !== 'graphql' || r.key.pathTemplate !== t.key.pathTemplate) return false
+    const stems = opParts(terminal.tpl).names.map(gqlStem).filter(Boolean)
+    const read = opParts(s.tpl)
+    if (read.kind !== 'query') return false
+    return read.names.some(n => stems.some(st => n.toLowerCase().includes(st)))
+  }
+  if (t.transport === 'next-action')
+    return r.transport === 'rest' && r.key.pathTemplate === t.key.pathTemplate
+  return false
+}
+
+/** Mutated-field overlap: request body leaf keys of the write that the read's response also returns. */
+function fieldOverlap(terminal: TraceStep, s: TraceStep): number {
+  const sent = new Set(stringBodyLeaves(terminal.tpl).map(l => leafKey(l.path)))
+  const seen = new Set([...jsonLeaves(s.fact.rawResponseBody).leaves.keys()].map(leafKey))
+  return [...sent].filter(k => seen.has(k)).length
+}
+
+const isOkRead = (s: TraceStep): boolean =>
+  s.fact.status !== null && s.fact.status >= 200 && s.fact.status < 300
+
+/** Best same-family read: highest mutated-field overlap, then the latest recorded. */
+function bestFamilyRead(terminal: TraceStep, pool: readonly TraceStep[]): TraceStep | null {
+  let best: TraceStep | null = null
+  let bestScore = -1
+  for (const s of pool) {
+    if (!isOkRead(s) || !sameFamilyRead(terminal, s)) continue
+    const score = fieldOverlap(terminal, s)
+    if (score >= bestScore) {
+      best = s
+      bestScore = score
+    }
+  }
+  return best
+}
+
 /**
  * Victim readback: same-template REST read (or same GraphQL / RPC operation), else a victim read binding the terminal's
  * victim-created entity (request carries a setup-minted value), else a read recorded after the terminal whose response
- * returns a value the terminal minted (cross-operation GraphQL query of a created object). Cited reads first, then the
- * source log for the bound shapes only; a GraphQL endpoint falls back to any cited same-endpoint victim query.
+ * returns a value the terminal minted (cross-operation GraphQL query of a created object), else a same-family read of a
+ * multiplexed write (`sameFamilyRead`). Cited reads first, then the run-observed source log (bound shapes, same-family
+ * reads, and a same-template REST collection read); a GraphQL endpoint falls back to any cited same-endpoint query.
  */
 function pickReadback(
   input: ReplayTraceInput,
@@ -382,13 +463,27 @@ function pickReadback(
   if (cited) return cited
   const sameEndpoint = (s: TraceStep): boolean =>
     s.tpl.decoded.key.pathTemplate === terminal.tpl.decoded.key.pathTemplate
+  const citedFamily = bestFamilyRead(terminal, reads)
+  if (citedFamily) return citedFamily
   if (!rest) {
     const endpoint = reads.find(sameEndpoint)
     if (endpoint) return endpoint
   }
+  // A Server Action carries no read operation of its own: any cited victim read of the trace is its readback.
+  if (terminal.tpl.decoded.transport === 'next-action' && reads.length > 0) return reads.at(-1)!
   const citedIds = new Set(steps.map(s => s.fact.exchangeId))
-  const logged = uncitedSteps(input, terminal, citedIds, allow, f => f.actor === victimPersona)
-  return logged.filter(isVictimRead).find(s => binds(s) && (rest || sameEndpoint(s))) ?? null
+  const logged = uncitedSteps(
+    input,
+    terminal,
+    citedIds,
+    allow,
+    f => f.actor === victimPersona,
+  ).filter(isVictimRead)
+  const loggedBound = logged.find(s => binds(s) && (rest || sameEndpoint(s)))
+  if (loggedBound) return loggedBound
+  if (!rest) return bestFamilyRead(terminal, logged)
+  // REST write without a cited read: the victim's run-observed 2xx read of the same collection template.
+  return [...logged].reverse().find(s => isOkRead(s) && sameEndpoint(s)) ?? null
 }
 
 function seedSlotsOf(
