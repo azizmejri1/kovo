@@ -130,7 +130,22 @@ release_merge_lock() {
   MERGE_LOCK_STATE=""
   return 0
 }
-trap release_merge_lock EXIT
+# release_merge_gate_lease: release the merge-gate placement lease recorded by resolve_remote_gate_host
+# (the $(...) subshell cannot set globals, so the leaseId round-trips via MERGE_GATE_LEASE_FILE).
+# Idempotent; a missed release is still pruned by pool-leases once this PID ($$) exits.
+release_merge_gate_lease() {
+  [[ -n "${MERGE_GATE_LEASE_FILE:-}" && -f "$MERGE_GATE_LEASE_FILE" ]] || return 0
+  local id=""
+  id="$(head -n1 "$MERGE_GATE_LEASE_FILE" 2>/dev/null || true)"
+  rm -f -- "$MERGE_GATE_LEASE_FILE" >/dev/null 2>&1 || true
+  if [[ -n "$id" && -f "${POOL_SCHEDULER:-}" ]] && command -v node >/dev/null 2>&1; then
+    node "$POOL_SCHEDULER" release --lease-id "$id" >/dev/null 2>&1 || true
+  fi
+  return 0
+}
+# merge-gate placement lease handoff (see resolve_remote_gate_host); fixed before TMPDIR is rebound.
+MERGE_GATE_LEASE_FILE="${TMPDIR:-/tmp}/kovo-merge-gate-lease.$$"
+trap 'release_merge_gate_lease; release_merge_lock' EXIT
 DEFAULT_GATE_CMD="bash scripts/worker-gate.sh"
 BASE_REF="main"
 STREAM_REF=""
@@ -576,7 +591,7 @@ cleanup() {
     rm -rf "$RUN_TMPDIR" >/dev/null 2>&1 || true
   fi
 }
-trap 'cleanup; release_merge_lock' EXIT
+trap 'cleanup; release_merge_gate_lease; release_merge_lock' EXIT
 
 if [[ -z "${TMPDIR:-}" ]]; then
   _kovo_tmp_base="${KOVO_TMPDIR:-${HOME:+${HOME}/guardian-bench-tmp}}"
@@ -847,11 +862,22 @@ resolve_remote_gate_host() {
     echo "local"
     return 0
   fi
-  local pick_json="" host=""
+  local pick_json="" host="" lease_id=""
+  # Callers run this inside $(...): bind the merge-gate lease to THIS script's PID ($$ is the main shell
+  # even in a subshell), never pool-scheduler's default process.ppid (the transient $(...) subshell,
+  # which exits on echo and lets pool-leases prune the lease before the gate even starts).
+  release_merge_gate_lease
   set +e
-  pick_json="$(node "$POOL_SCHEDULER" pick --job merge-gate --json 2>/dev/null)"
+  pick_json="$(node "$POOL_SCHEDULER" pick --job merge-gate --lease-pid "$$" --json 2>/dev/null)"
   set -e
   if [[ -n "$pick_json" ]]; then
+    lease_id="$(PICK_JSON="$pick_json" node -e '
+      try {
+        const d = JSON.parse(process.env.PICK_JSON || "")
+        if (d && typeof d.leaseId === "string" && /^[\w.-]{1,80}$/.test(d.leaseId)) process.stdout.write(d.leaseId)
+      } catch {}
+    ' 2>/dev/null || true)"
+    [[ -n "$lease_id" ]] && printf '%s\n' "$lease_id" >"$MERGE_GATE_LEASE_FILE" 2>/dev/null || true
     host="$(PICK_JSON="$pick_json" node -e '
       try {
         const d = JSON.parse(process.env.PICK_JSON || "")
@@ -1226,6 +1252,7 @@ retry_on_base_moved() {
   note="merge-stream: notice — ${FF_REASON}; BASE_MOVED retry $(( MAX_BASE_MOVED_RETRIES - BASE_MOVED_RETRIES + 1 ))/${MAX_BASE_MOVED_RETRIES}: re-merging '${STREAM_REF}' onto the new '${BASE_REF}' and re-gating"
   log_status_line "$note"
   cleanup
+  release_merge_gate_lease
   trap - EXIT
   if [[ -n "$SLOT_FD" ]]; then exec {SLOT_FD}>&-; fi
   [[ -n "$RUN_TMPDIR" ]] && unset TMPDIR
@@ -1403,6 +1430,7 @@ if (( TRAIN == 1 )); then
         return 1
       fi
     fi
+    release_merge_gate_lease
     if [[ "$SKIP_KERNEL_REVIEW" != "1" ]] && ! JSON_OUT=1 run_kernel_review "$WORKTREE_DIR" "$CUR_BASE"; then
       echo "TRAIN_GATE FAIL [${label}] (kernel review lane on merged range)" >&2
       return 1
@@ -1636,6 +1664,9 @@ if (( gate_ran_remote == 0 )); then
     exit "$gate_rc"
   fi
 fi
+
+# Gate finished: free the merge-gate placement lease now (EXIT trap covers the early-exit paths).
+release_merge_gate_lease
 
 # 4.5 Independent kernel review lane check (R3-05).
 #     Fast no-op (<50ms) on non-kernel streams; blocks unreviewed confirmation-kernel diffs

@@ -698,4 +698,45 @@ describe('pool-scheduler: remote PATH probe and remote-gate execution', () => {
     assert.equal(rBad.status, 2)
     assert.notEqual(mainSha, okSha)
   })
+
+  it('merge-gate pick from a short-lived $(...) subshell binds its lease to the live parent via --lease-pid', () => {
+    const ledger = join(tmp(), 'pool-leases.json')
+    const { sshPath } = createFakeSshShims(tmp(), { probeLine: '0.00 0.00 64 268435456 268435456 1 1 1 0' })
+    // Mirrors merge-stream.sh: `gate_target="$(resolve_remote_gate_host)"` where the function itself runs
+    // `$(node pool-scheduler.mjs pick ...)`, so node's process.ppid is the transient function subshell.
+    const script = `
+      set -euo pipefail
+      pick() { local out; out="$(node "$SCHED" pick --job merge-gate $1 --json)"; echo "$out"; }
+      live() { node --input-type=module -e "
+        const l = await import(process.env.LEASES_URL)
+        process.stdout.write(String(l.readLeaseSnapshot({ path: process.env.KOVO_POOL_LEASES_PATH }).leases.length))"; }
+      bound="$(pick "--lease-pid $$")"
+      echo "bound=$(live)"
+      rm -f "$KOVO_POOL_LEASES_PATH"
+      unbound="$(pick "")"
+      echo "unbound=$(live)"
+      echo "ids=$(printf '%s\\n%s' "$bound" "$unbound" | grep -c '"leaseId"')"
+    `
+    const r = spawnSync('bash', ['-c', script], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        SCHED: join(REPO_ROOT, 'scripts', 'pool-scheduler.mjs'),
+        LEASES_URL: pathToFileURL(join(REPO_ROOT, 'scripts', 'lib', 'pool-leases.mjs')).href,
+        KOVO_POOL_LEASES_PATH: ledger,
+        KOVO_STATE_DIR: tmp(),
+        KOVO_COMPUTE_POOL: 'kovo-worker-1',
+        KOVO_SSH_BIN: sshPath,
+      },
+    })
+    assert.equal(r.status, 0, r.stdout + r.stderr)
+    assert.match(r.stdout, /^ids=2$/m, 'both picks recorded a lease')
+    assert.match(r.stdout, /^bound=1$/m, '--lease-pid $$ keeps the lease alive after the subshell exits')
+    assert.match(r.stdout, /^unbound=0$/m, 'default process.ppid (dead subshell) lease is pruned immediately')
+    // merge-stream.sh must pass the live parent PID and release the recorded lease after the gate.
+    const src = readFileSync(MERGE_STREAM_SH, 'utf8')
+    assert.match(src, /pick --job merge-gate --lease-pid "\$\$" --json/)
+    assert.match(src, /release --lease-id "\$id"/)
+    assert.match(src, /trap 'cleanup; release_merge_gate_lease; release_merge_lock' EXIT/)
+  })
 })
