@@ -238,6 +238,32 @@ card names the workers (never their briefs) and recommends re-routing each
 still-live stream to `scripts/dispatch-worker.mjs --tier standard --fallback
 handoff`.
 
+### A2b. `$0` 5-tripwire velocity gate (daily 06:00 retro + 6h Velocity Kaizen cron)
+
+Run `node scripts/velocity-gate.mjs --json` (default `--window-hours 6`; use
+`--window-hours 24` inside the daily retro) both in Playbook A and in the
+6-hour Velocity Kaizen cron (`0 */6 * * *`). It reads only structured
+telemetry (merge-log status lines, `main-red.lock` age, worker-log
+`POOL_WAIT`/`POOL_FLOOR` markers, `scripts/fast-test-timings.json`), never
+raw bodies. Missing telemetry is `sampleCount: 0`, which is green.
+
+| Tripwire | Trips when |
+| :--- | :--- |
+| `merge_median_sec` | `>= 3` merges and median `elapsed` `> 75s` |
+| `merge_bounce_rate` | `>= 4` merges and `GATE_FAILED`/`BASE_MOVED`/`CONFLICT` share `> 0.20` |
+| `red_lock_stall_min` | `main-red.lock` held (+ GHA `timed_out` minutes unless `--skip-gh`) `> 10m` |
+| `pool_saturation_rate` | `>= 4` worker logs and `POOL_WAIT`/`POOL_FLOOR` share `> 0.30` |
+| `slow_fast_test_sec` | slowest fast-test file `> 15s` (excludes `// @isolated`, `tests/ui/`, `allowSlow`) |
+
+- **`action === "GREEN"`:** stay **100% silent**. Spend `$0` LLM and make
+  ZERO edits to `scripts/`.
+- **`action === "TRIPPED"`:** yield (log only) while a P0 release cut or an
+  active big-bang cutover is in flight. Otherwise dispatch **ONE** targeted
+  Opus fix (`scripts/dispatch-worker.mjs --tier standard`) scoped strictly to
+  the exact tripped metric `id` and its `detail`. If the fix would change core
+  merge/CI policy (merge-stream gating, red-lock rules, pool sizing), surface
+  one `<pino-action>` proposal card instead of dispatching.
+
 ### A3. Green night (ALL of A–H green): silent
 
 Append exactly **6 lines** to `~/.config/kovo/priorities.md` under a
