@@ -33,7 +33,8 @@ import {
 import { buildEvidenceFactGraph, evaluateFactGraphPredicate } from '../../kernel/fact-graph/index.ts'
 import { redact, type NamedSecret } from '../../redact.ts'
 import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
-import type { AgentScriptProofRecord, Assignment, Run, Store } from '../../store.ts'
+import type { Assignment, Run, Store } from '../../store.ts'
+import { createFindingSink, type ConfirmedFindingRef } from '../finding-sink.ts'
 import { resolveVulnTaxonomy } from '../../../vuln-taxonomy.ts'
 
 export interface HostRecordedExchange {
@@ -604,7 +605,7 @@ function buildCorroboratedFactGraphShadow(pair: ModernSaasCorroborationOutcome['
 }
 
 /**
- * Persist a kernel-confirmed modern-SaaS corroborated finding + durable receipt artifact into `Store`.
+ * Persist a kernel-confirmed modern-SaaS corroborated finding + durable receipt artifact through a `FindingSink`.
  * D5: `created === false` when the finding already exists (a repeat confirmed call), so callers never re-count it.
  */
 export function persistCorroboratedModernSaasFinding(input: {
@@ -615,49 +616,40 @@ export function persistCorroboratedModernSaasFinding(input: {
   readonly secrets: readonly NamedSecret[]
   /** Host-composed oracle-specific copy, structured proof fields, and white-box code locations (v9 layer). */
   readonly copy?: CorroboratedFindingCopyOverride
-}): { readonly findingId: string; readonly created: boolean } {
-  const { storage, run, assignment, outcome, secrets, copy } = input
+}): ConfirmedFindingRef {
+  const { run, outcome, secrets, copy } = input
   if (!outcome.confirmed || !outcome.receiptRow) throw new Error('persistCorroboratedModernSaasFinding: cannot persist unconfirmed outcome.')
-  const asset = run.candidates.find(c => c.origin.toLowerCase() === outcome.origin.toLowerCase())
-    ?? run.candidates.find(c => run.approved.includes(c.id))
-    ?? run.candidates[0]
-  const assetId = asset?.id ?? outcome.origin
-  const findingId = corroboratedFindingId(run.id, outcome)
-  const existing = storage.queryFindings(run.id).find(f => f.id === findingId)
-  if (existing) return { findingId: existing.id, created: false }
   const factGraphShadow = buildCorroboratedFactGraphShadow(outcome.replayPair)
-  const artifact = storage.addArtifact(
-    run, assignment, 'replay', `v9 corroborated kernel · ${outcome.oracleId} · ${outcome.method} ${outcome.path.split('?')[0]}`,
-    JSON.stringify({ oracleId: outcome.oracleId, findingOrigin: outcome.findingOrigin, verdict: outcome.verdict, receipt: outcome.receiptRow, exchangeIds: outcome.exchangeIds, ...(factGraphShadow ? { factGraphShadow } : {}) }, null, 2),
-    `v9-corroborated:${findingId}`, secrets,
-  )
-  const confirmedAt = Date.now()
   const receiptRow: CorroboratedReceiptRow = {
     ...outcome.receiptRow,
     verification: { ...outcome.receiptRow.verification, ...(copy?.observed ? { observed: redact(copy.observed, secrets) } : {}) },
     ...(copy?.proofFields ? { oracleEvidence: copy.proofFields } : {}),
   }
-  const receiptSha256 = sha256Hex(JSON.stringify(receiptRow))
-  const proofRecord: AgentScriptProofRecord = {
-    replaySpecId: '', findingId, verdict: 'confirmed', runtime: 'ts',
-    scriptSha256: receiptSha256, artifactId: artifact.id, receipt: receiptRow, createdAt: confirmedAt,
-  }
-  const spec = buildCorroboratedReplaySpec(outcome, { receiptSha256, receiptArtifactId: artifact.id, confirmedAt, secrets, ...(copy ? { copy } : {}) })
-  const specRow = storage.createReplaySpec(
-    run, assignment, findingId, spec, [outcome.origin],
-    { initialAttemptCount: 1, verifiedInline: true, proof: proofRecord },
-  )
-  const finding: Finding = {
-    id: findingId, origin: outcome.origin, title: outcome.title.slice(0, 200), status: 'confirmed',
-    severity: outcome.severity, reason: redact(outcome.verdict.reason, secrets),
-    remediation: redact(copy?.remediation ?? fallbackRemediation(outcome), secrets),
-    impact: redact(copy?.impact ?? fallbackImpact(outcome), secrets), recheck: redact(copy?.recheck ?? fallbackRecheck(outcome), secrets),
-    category: outcome.category, cwe: outcome.cwe, confidence: 'high',
-    verification: redact(copy?.verification ?? `Confirmed against host-recorded requests: ${outcome.verdict.reason}`, secrets),
-    ...(copy?.codeLocations?.length ? { codeLocations: [...copy.codeLocations] } : {}),
-    verificationTier: 'runtime_confirmed', replaySpecId: specRow.id,
-    exchangeIds: [...new Set(outcome.exchangeIds)].slice(0, 16), evidenceIds: [artifact.id], scopeRevision: run.scopeRevision,
-  }
-  storage.upsertChainFinding(run, assetId, finding, specRow.id, [outcome.origin])
-  return { findingId, created: true }
+  const route = `${outcome.method} ${outcome.path.split('?')[0]}`
+  return createFindingSink(input).confirm({
+    kind: 'corroborated', findingId: corroboratedFindingId(run.id, outcome),
+    origin: outcome.origin, method: outcome.method, path: outcome.path, vulnClass: outcome.vulnClass, sourceOrigins: [outcome.origin],
+    artifact: {
+      title: `v9 corroborated kernel · ${outcome.oracleId} · ${route}`,
+      payload: {
+        oracleId: outcome.oracleId, findingOrigin: outcome.findingOrigin, verdict: outcome.verdict, receipt: outcome.receiptRow,
+        exchangeIds: outcome.exchangeIds, ...(factGraphShadow ? { factGraphShadow } : {}),
+      },
+    },
+    receipt: receiptRow,
+    replaySpec: ({ artifactId, receiptSha256, confirmedAt }) =>
+      buildCorroboratedReplaySpec(outcome, {
+        receiptSha256, receiptArtifactId: artifactId, confirmedAt, secrets, ...(copy ? { copy } : {}),
+      }),
+    finding: {
+      title: outcome.title.slice(0, 200), status: 'confirmed',
+      severity: outcome.severity, reason: redact(outcome.verdict.reason, secrets),
+      remediation: redact(copy?.remediation ?? fallbackRemediation(outcome), secrets),
+      impact: redact(copy?.impact ?? fallbackImpact(outcome), secrets), recheck: redact(copy?.recheck ?? fallbackRecheck(outcome), secrets),
+      category: outcome.category, cwe: outcome.cwe, confidence: 'high',
+      verification: redact(copy?.verification ?? `Confirmed against host-recorded requests: ${outcome.verdict.reason}`, secrets),
+      ...(copy?.codeLocations?.length ? { codeLocations: [...copy.codeLocations] } : {}),
+      verificationTier: 'runtime_confirmed', exchangeIds: [...new Set(outcome.exchangeIds)].slice(0, 16),
+    },
+  })
 }

@@ -8,203 +8,55 @@
  * 3. Causal DAG integrity: 4 typed bindings, cycle rejection, monotonic timestamps.
  * 4. Attacker-origin lineage: `traceProvenanceToAttacker` rejects privileged shortcuts.
  * 5. Negative-edge 2-strike branch pruning & bounded `<= 2 KB` hop-checkpoint briefs.
+ *
+ * Facade over `storage/capability-ledger-*.ts` (vocabulary + types, brief helpers, row codecs, and
+ * the read-side layer); this file keeps the connection, every SQLite write, and the brief finalizer.
  */
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { scrubProofDraftPersonaCarryover } from './core/proof-draft-sanitize.ts'; import { redact, scanSecrets } from './redact.ts'
+import { scrubProofDraftPersonaCarryover } from './core/proof-draft-sanitize.ts'; import { scanSecrets } from './redact.ts'
+import {
+  ALWAYS_QUARANTINED_KINDS, BINDING_SET, canonicalPreconditionKey, DERIVED_CAPABILITY_HANDLE_RE,
+  DERIVED_HANDLE_GLOBAL_RE, fail, KIND_SET, NEGATIVE_REASON_SET, PROMOTION_SET, PROVENANCE_SET, SURFACE_SET,
+  TEMPORAL_SET,
+} from './storage/capability-ledger-types.ts'
+import type {
+  AddCapabilityInput, AddCausalEdgeInput, CapabilityKind, CapabilityLedgerOptions, CapabilityNode,
+  CapabilityProvenance, CapabilitySurface, CapabilityTemporalState, CausalActorContext, CausalEdge,
+  CausalEdgeBindingKind, CompactCheckpointHop, HopCheckpointBrief, HopCheckpointBriefOptions, HopProofDraft,
+  NegativeEdge, NegativeEdgeReason, PromotionStatus, RecordNegativeEdgeInput,
+} from './storage/capability-ledger-types.ts'
+import {
+  BRIEF_TRIM_STAGES, compactBriefScalars, compactSpineHops, EXTRA_SECRET_PATTERNS, primaryHopSpine,
+  sanitizeCheckpointHandleRef, sanitizeCheckpointText, sanitizeWorkflowNotebook, scrubNotebookItem,
+  truncateBriefText, truncateUtf8Bytes,
+} from './storage/capability-ledger-brief.ts'
+import { dedupeStrings, reqEnum, reqSha256, reqStr, reqTimestamp, rowToNode } from './storage/capability-ledger-rows.ts'
+import type { DbRow } from './storage/capability-ledger-rows.ts'
+import { CapabilityLedgerReadLayer } from './storage/capability-ledger-read-layer.ts'
 
-export const CAPABILITY_KINDS = ['identity_session', 'scoped_token', 'signing_material', 'signed_artifact_or_url', 'opaque_object_ref', 'state_handle', 'write_sink_handle', 'internal_reach_handle', 'parser_or_cache_primitive', 'policy_asymmetry'] as const
-export type CapabilityKind = (typeof CAPABILITY_KINDS)[number]
-export const CAPABILITY_SURFACES = ['http', 'graphql', 'ws', 'sse', 'browser', 'webhook', 'async_job', 'idp', 'cdn', 'storage'] as const
-export type CapabilitySurface = (typeof CAPABILITY_SURFACES)[number]
-export const CAPABILITY_TEMPORAL_STATES = ['active', 'pending', 'revoked', 'demoted', 'expired', 'primed_cache'] as const
-export type CapabilityTemporalState = (typeof CAPABILITY_TEMPORAL_STATES)[number]
-export const PROMOTION_STATUSES = ['capability_only', 'terminal_eligible'] as const
-export type PromotionStatus = (typeof PROMOTION_STATUSES)[number]
-export const CAPABILITY_PROVENANCES = ['attacker_seed', 'derived_hop', 'floor_observation', 'static_analysis', 'runtime_discovery', 'oob_callback', 'async_poll', 'browser_trace'] as const
-export type CapabilityProvenance = (typeof CAPABILITY_PROVENANCES)[number]
-export const CAUSAL_EDGE_BINDING_KINDS = ['value_binding', 'derived_crypto_binding', 'state_transition_binding', 'async_pivot_binding'] as const
-export type CausalEdgeBindingKind = (typeof CAUSAL_EDGE_BINDING_KINDS)[number]
-export const NEGATIVE_EDGE_REASONS = ['invariant_enforced_hardened', 'control_blocked_cleanly', 'decoy_guard_verified'] as const
-export type NegativeEdgeReason = (typeof NEGATIVE_EDGE_REASONS)[number]
+export {
+  ALWAYS_QUARANTINED_KINDS, CAPABILITY_KINDS, CAPABILITY_PROVENANCES, CAPABILITY_SURFACES, CAPABILITY_TEMPORAL_STATES,
+  CapabilityLedgerError, canonicalPreconditionKey, CAUSAL_EDGE_BINDING_KINDS, computeArtifactDigest,
+  DERIVED_CAPABILITY_HANDLE_RE, formatDerivedCapabilityHandle, NEGATIVE_EDGE_REASONS, PROMOTION_STATUSES,
+} from './storage/capability-ledger-types.ts'
+export type {
+  AddCapabilityInput, AddCausalEdgeInput, AttackerProvenanceResult, AttackerProvenanceViolation, CapabilityKind,
+  CapabilityLedgerErrorCode, CapabilityLedgerOptions, CapabilityLedgerStats, CapabilityNode, CapabilityProvenance,
+  CapabilitySurface, CapabilityTemporalState, CausalActorContext, CausalEdge, CausalEdgeBindingKind,
+  CompactCheckpointHop, ContinuationParentContext, ContinuationParentContextInput, HopCheckpointBrief,
+  HopCheckpointBriefOptions, HopCheckpointNextGoal, HopProofDraft, HopWorkflowNotebook, NearMissProofInput,
+  NegativeEdge, NegativeEdgeReason, PredictedHopRef, PromotionStatus, RecordNegativeEdgeInput,
+} from './storage/capability-ledger-types.ts'
+export {
+  sanitizeCheckpointHandleRef, sanitizeCheckpointText, sanitizeWorkflowNotebook, truncateBriefText,
+} from './storage/capability-ledger-brief.ts'
 
-export const ALWAYS_QUARANTINED_KINDS: ReadonlySet<CapabilityKind> = new Set(['opaque_object_ref', 'policy_asymmetry', 'write_sink_handle'])
-const AUTHORITY_GRANTING_KINDS: ReadonlySet<CapabilityKind> = new Set(['identity_session', 'scoped_token', 'signing_material', 'signed_artifact_or_url'])
-const KIND_SET: ReadonlySet<string> = new Set(CAPABILITY_KINDS)
-const SURFACE_SET: ReadonlySet<string> = new Set(CAPABILITY_SURFACES)
-const TEMPORAL_SET: ReadonlySet<string> = new Set(CAPABILITY_TEMPORAL_STATES)
-const PROMOTION_SET: ReadonlySet<string> = new Set(PROMOTION_STATUSES)
-const PROVENANCE_SET: ReadonlySet<string> = new Set(CAPABILITY_PROVENANCES)
-const BINDING_SET: ReadonlySet<string> = new Set(CAUSAL_EDGE_BINDING_KINDS)
-const NEGATIVE_REASON_SET: ReadonlySet<string> = new Set(NEGATIVE_EDGE_REASONS)
-
-export const DERIVED_CAPABILITY_HANDLE_RE = /^cap:hop_[A-Za-z0-9][A-Za-z0-9._-]{0,63}:[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
-const DERIVED_HANDLE_GLOBAL_RE = /cap:hop_[A-Za-z0-9][A-Za-z0-9._-]{0,63}:[A-Za-z0-9][A-Za-z0-9._-]{0,63}/g
-const SHA256_HEX_RE = /^[a-f0-9]{64}$/i
 export const DEFAULT_PRUNE_STRIKE_THRESHOLD = 2
 export const DEFAULT_CHECKPOINT_BRIEF_MAX_BYTES = 2048
 const MIN_CHECKPOINT_BRIEF_MAX_BYTES = 512
-
-export type CapabilityLedgerErrorCode =
-  | 'INVALID_ARGUMENT' | 'INVALID_HANDLE' | 'INVALID_DIGEST' | 'RAW_SECRET_REJECTED'
-  | 'QUARANTINED_KIND' | 'UNVERIFIED_TERMINAL_PROMOTION' | 'CAPABILITY_QUARANTINED'
-  | 'DUPLICATE_CAPABILITY' | 'DUPLICATE_EDGE' | 'CAPABILITY_NOT_FOUND'
-  | 'NON_MONOTONIC_TIMESTAMP' | 'CYCLE_DETECTED'
-
-export class CapabilityLedgerError extends Error {
-  readonly code: CapabilityLedgerErrorCode
-  constructor(code: CapabilityLedgerErrorCode, message: string) {
-    super(message)
-    this.name = 'CapabilityLedgerError'
-    this.code = code
-  }
-}
-
-export interface CapabilityNode {
-  capId: string; runId: string; kind: CapabilityKind; promotionStatus: PromotionStatus
-  terminalImpactOracleVerified: boolean; provenance: CapabilityProvenance
-  tenantScope: string; actorPersona: string; serviceOrigin: string
-  surface: CapabilitySurface; temporalState: CapabilityTemporalState
-  validityTtlMs: number | null; parentHopReceiptIds: string[]; artifactDigest: string
-  artifactSummary: string; metadata: Record<string, unknown>; createdAtMs: number; updatedAtMs: number
-}
-
-export interface AddCapabilityInput {
-  capId: string; kind: CapabilityKind; promotionStatus?: PromotionStatus
-  terminalImpactOracleVerified?: boolean; provenance: CapabilityProvenance
-  tenantScope: string; actorPersona: string; serviceOrigin: string
-  surface: CapabilitySurface; temporalState?: CapabilityTemporalState
-  validityTtlMs?: number | null; parentHopReceiptIds?: readonly string[]
-  artifactDigest: string; artifactSummary?: string
-  metadata?: Record<string, unknown>; createdAtMs?: number
-}
-
-export interface CausalActorContext {
-  persona: string; tenantScope?: string; roleLabel?: string; serviceOrigin?: string
-}
-
-export interface CausalEdge {
-  edgeId: string; runId: string; preconditionCapIds: string[]; actorContext: CausalActorContext
-  hopReceiptId: string; edgeBindingKind: CausalEdgeBindingKind; postconditionCapId: string | null
-  terminalImpact: string | null; sourceTimestampMs: number; targetTimestampMs: number
-  bindingDigest: string | null; metadata: Record<string, unknown>; createdAtMs: number
-}
-
-export interface AddCausalEdgeInput {
-  edgeId?: string; preconditionCapIds: readonly string[]; actorContext: CausalActorContext
-  hopReceiptId: string; edgeBindingKind: CausalEdgeBindingKind
-  postconditionCapId?: string | null; terminalImpact?: string | null
-  sourceTimestampMs: number; targetTimestampMs: number
-  bindingDigest?: string | null; metadata?: Record<string, unknown>; createdAtMs?: number
-}
-
-export interface NegativeEdge {
-  runId: string; preconditionKey: string; preconditionCapIds: string[]
-  targetSurfaceKey: string; hypothesisClass: string; falsifiedByExchangeIds: string[]
-  reason: NegativeEdgeReason; attemptCount: number; pruned: boolean
-  notes: string; createdAtMs: number; updatedAtMs: number
-}
-
-export interface RecordNegativeEdgeInput {
-  preconditionCapIds: readonly string[]; targetSurfaceKey: string; hypothesisClass: string
-  falsifiedByExchangeIds: readonly string[]; reason: NegativeEdgeReason
-  forcePrune?: boolean; notes?: string; timestampMs?: number
-}
-
-export interface AttackerProvenanceViolation {
-  code: 'capability_not_found' | 'preseeded_privileged_root' | 'privileged_actor_shortcut'
-  capId?: string; edgeId?: string; persona?: string; detail: string
-}
-
-export interface AttackerProvenanceResult {
-  valid: boolean; capId: string; hopDepth: number; rootCapIds: string[]
-  attackerRootPersonas: string[]; pathCapIds: string[]; pathEdgeIds: string[]
-  violations: AttackerProvenanceViolation[]
-}
-
-export interface CompactCheckpointHop {
-  hop: number; receiptId: string; capId: string; kind: CapabilityKind; surface: CapabilitySurface
-  service: string; tenant: string; actor: string; role?: string; at?: string; binding?: CausalEdgeBindingKind
-  /** Set on ancestor hops that sit on a side branch, not on the primary root-to-terminal spine. */
-  offSpine?: true
-}
-export interface HopCheckpointNextGoal {
-  targetSurfaceKey: string; surface: CapabilitySurface; service: string; endpoint: string; method?: string
-  hypothesisClass: string; expectedBinding?: CausalEdgeBindingKind; targetTenant?: string; targetRole?: string; goal: string
-}
-export interface HopWorkflowNotebook { discoveredRoutes?: string[]; verifiedHypotheses?: string[]; triedRecipes?: string[]; openHypotheses?: string[] }
-/**
- * Proof-carrying handoff draft: the last near-miss verification attempt, sanitized so a rotated
- * worker can repair the proof instead of restarting. Never carries raw credentials.
- */
-export interface HopProofDraft {
-  /** Oracle / verifier stage (and optional failed sub-stage) that rejected the last attempt. */
-  rejectedBy?: string
-  /** Unmet oracle requirements reported by the verifier. */
-  missingEvidence?: string[]
-  /** Ordered root-to-terminal hop spine (`METHOD /path`) exercised by the last attempt. */
-  orderedHops?: string[]
-  /** Redacted structural outline of the last attempted verification script. */
-  scriptSkeleton?: string
-}
-export interface HopCheckpointBrief {
-  schema: 'v8.hop_checkpoint.v1'; branchKey: string; depth: number; targetHop: number
-  mode: 'pivot' | 'fuse' | 'discover' | 'sweep'; evi: number
-  verifiedHops: CompactCheckpointHop[]; omittedEarlierHops?: number
-  capabilityHandles: string[]; fuseWithBranchKey?: string; nextGoal: HopCheckpointNextGoal
-  prunedBranches?: Array<{ surface: string; hypothesis: string; reason: NegativeEdgeReason }>
-  workflowNotebook?: HopWorkflowNotebook; proofDraft?: HopProofDraft; truncated?: boolean; doNotRediscover: true
-}
-export interface HopCheckpointBriefOptions {
-  branchKey?: string; evi?: number; mode?: 'pivot' | 'fuse' | 'discover' | 'sweep'
-  fuseWithBranchKey?: string; nextGoal?: Partial<HopCheckpointNextGoal>; workflowNotebook?: HopWorkflowNotebook
-  proofDraft?: HopProofDraft
-}
-
-const OPAQUE_BRIEF_HANDLE_RE = /^(?:cap|state|ref|hop|handle|secret|artifact|id):[A-Za-z0-9:._/-]{1,96}$/
-const RAW_BRIEF_SECRET_RE = /(?:eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|Bearer\s+\S+|\b(?:sk|pk|pat|ghp|tok|api)[_-][A-Za-z0-9_-]{12,}\b|[A-Fa-f0-9]{32,}|[A-Za-z0-9+/]{36,}={0,2})/g
-
-export function truncateBriefText(text: string, maxLen: number): string {
-  const t = text.trim()
-  return t.length <= maxLen ? t : maxLen <= 1 ? t.slice(0, maxLen) : `${t.slice(0, maxLen - 1)}…`
-}
-function truncateUtf8Bytes(text: string, maxBytes: number): string {
-  let out = text.trim()
-  while (out.length > 0 && Buffer.byteLength(out, 'utf8') > maxBytes) out = [...out].slice(0, -1).join('')
-  return out
-}
-export function sanitizeCheckpointHandleRef(raw: string, fallback: string): string {
-  const t = raw.trim()
-  if (!t) return fallback
-  if (OPAQUE_BRIEF_HANDLE_RE.test(t)) return t
-  if (RAW_BRIEF_SECRET_RE.test(t)) { RAW_BRIEF_SECRET_RE.lastIndex = 0; return fallback }
-  return t.slice(0, 80)
-}
-export const sanitizeCheckpointText = (text: string, maxLen: number): string => truncateBriefText(text.replace(RAW_BRIEF_SECRET_RE, '[redacted-handle]'), maxLen)
-
-function scrubNotebookItem(raw: string, maxLen: number): string {
-  const handles: string[] = []
-  let s = raw.replace(DERIVED_HANDLE_GLOBAL_RE, h => { handles.push(h); return `__CAP_H_${handles.length - 1}__` })
-  s = redact(s).replace(RAW_BRIEF_SECRET_RE, '[redacted-handle]')
-  for (const { replacePattern } of EXTRA_SECRET_PATTERNS) {
-    s = s.replace(replacePattern, '[redacted-handle]')
-  }
-  if (scanSecrets(s, { jsonPaths: false, maxMatches: 1 }).length > 0) s = '[redacted-handle]'
-  s = s.replace(/__CAP_H_(\d+)__/g, (_, i) => handles[Number(i)] ?? '[cap_handle]')
-  return truncateBriefText(s, maxLen)
-}
-
-export function sanitizeWorkflowNotebook(nb?: HopWorkflowNotebook): HopWorkflowNotebook | undefined {
-  if (!nb) return undefined
-  const clean = (items: readonly string[] | undefined, maxItems: number, maxLen: number): string[] =>
-    [...new Set((items ?? []).map(v => scrubNotebookItem(String(v ?? ''), maxLen)).filter(Boolean))].slice(0, maxItems)
-  const discoveredRoutes = clean(nb.discoveredRoutes, 10, 88), verifiedHypotheses = clean(nb.verifiedHypotheses, 6, 110)
-  const triedRecipes = clean(nb.triedRecipes, 10, 110), openHypotheses = clean(nb.openHypotheses, 6, 110)
-  if (!discoveredRoutes.length && !verifiedHypotheses.length && !triedRecipes.length && !openHypotheses.length) return undefined
-  return { ...(discoveredRoutes.length ? { discoveredRoutes } : {}), ...(verifiedHypotheses.length ? { verifiedHypotheses } : {}), ...(triedRecipes.length ? { triedRecipes } : {}), ...(openHypotheses.length ? { openHypotheses } : {}) }
-}
 
 /** Sanitize + bound a `HopProofDraft`; returns `undefined` when nothing actionable remains. */
 export function sanitizeProofDraft(draft?: HopProofDraft | null, options: { stripPersonaBindings?: boolean } = {}): HopProofDraft | undefined {
@@ -218,78 +70,6 @@ export function sanitizeProofDraft(draft?: HopProofDraft | null, options: { stri
   const scriptSkeleton = typeof draft.scriptSkeleton === 'string' ? draft.scriptSkeleton.split('\n').map(l => cleanText(l, 100)).filter(Boolean).join('\n').slice(0, 560) : ''
   if (!rejectedBy && !missingEvidence.length && !orderedHops.length && !scriptSkeleton) return undefined
   return { ...(rejectedBy ? { rejectedBy } : {}), ...(missingEvidence.length ? { missingEvidence } : {}), ...(orderedHops.length ? { orderedHops } : {}), ...(scriptSkeleton ? { scriptSkeleton } : {}) }
-}
-
-export interface NearMissProofInput {
-  script?: string; rejectedBy?: string | null; failedStage?: string | null; reason?: string | null
-  missingEvidence?: readonly string[]
-  transcript?: ReadonlyArray<{ seq?: number; method?: string | null; pathAndQuery?: string | null; status?: number | null }>
-}
-
-type BriefTrimStage = (brief: HopCheckpointBrief) => boolean
-const NOTEBOOK_TRIM_ORDER: ReadonlyArray<keyof HopWorkflowNotebook> = ['triedRecipes', 'discoveredRoutes', 'openHypotheses', 'verifiedHypotheses']
-const noteOmittedHop = (brief: HopCheckpointBrief, idx: number): boolean => {
-  brief.verifiedHops.splice(idx, 1); brief.omittedEarlierHops = (brief.omittedEarlierHops ?? 0) + 1; return true
-}
-const dropMiddle = (items: unknown[] | undefined): boolean => Boolean(items && items.length > 2 && items.splice(Math.floor(items.length / 2), 1))
-
-/**
- * Ordered byte-budget trim stages. Secondary chatter (pruned branches, notebook, verbose draft
- * snippets) goes first; off-spine / redundant hops next; the contiguous root-to-terminal spine is
- * only thinned from the middle as a last resort, so the root hop and terminal hop always survive.
- */
-const BRIEF_TRIM_STAGES: readonly BriefTrimStage[] = [
-  b => { if (!b.prunedBranches?.length) return false; b.prunedBranches.pop(); if (!b.prunedBranches.length) delete b.prunedBranches; return true },
-  b => {
-    const nb = b.workflowNotebook, k = nb && NOTEBOOK_TRIM_ORDER.find(key => nb[key]?.length)
-    if (!nb || !k) { delete b.workflowNotebook; return false }
-    nb[k]!.pop(); if (!nb[k]!.length) delete nb[k]
-    if (!Object.keys(nb).length) delete b.workflowNotebook
-    return true
-  },
-  b => {
-    const d = b.proofDraft
-    if (!d?.scriptSkeleton) return false
-    const lines = d.scriptSkeleton.split('\n'); lines.pop()
-    if (lines.length) d.scriptSkeleton = lines.join('\n'); else delete d.scriptSkeleton
-    return true
-  },
-  b => Boolean(b.proofDraft?.missingEvidence && b.proofDraft.missingEvidence.length > 1 && b.proofDraft.missingEvidence.pop()),
-  b => { const idx = b.verifiedHops.map(h => Boolean(h.offSpine)).lastIndexOf(true); return idx >= 0 && noteOmittedHop(b, idx) },
-  b => { const seen = new Set<string>(); const idx = b.verifiedHops.findIndex(h => seen.has(h.capId) || !seen.add(h.capId)); return idx > 0 && noteOmittedHop(b, idx) },
-  b => {
-    if (b.capabilityHandles.length <= 1) return false
-    const hopCaps = new Set(b.verifiedHops.map(h => h.capId)), last = b.capabilityHandles.length - 1
-    const idx = b.capabilityHandles.findIndex((h, i) => i > 0 && i < last && hopCaps.has(h))
-    if (idx > 0) { b.capabilityHandles.splice(idx, 1); return true }
-    return dropMiddle(b.capabilityHandles)
-  },
-  b => dropMiddle(b.proofDraft?.orderedHops),
-  b => { if (!b.proofDraft) return false; delete b.proofDraft; return true },
-  b => b.verifiedHops.length > 2 && noteOmittedHop(b, Math.floor(b.verifiedHops.length / 2)),
-]
-
-function compactBriefScalars(brief: HopCheckpointBrief): void {
-  brief.branchKey = truncateUtf8Bytes(brief.branchKey, 24)
-  brief.capabilityHandles = brief.capabilityHandles.slice(-1).map(h => truncateUtf8Bytes(h, 32))
-  brief.nextGoal = {
-    targetSurfaceKey: truncateUtf8Bytes(brief.nextGoal.targetSurfaceKey, 32), surface: brief.nextGoal.surface,
-    service: truncateUtf8Bytes(brief.nextGoal.service, 24), endpoint: truncateUtf8Bytes(brief.nextGoal.endpoint, 24),
-    hypothesisClass: truncateUtf8Bytes(brief.nextGoal.hypothesisClass, 24), goal: truncateUtf8Bytes(brief.nextGoal.goal, 24),
-  }
-  delete brief.fuseWithBranchKey
-}
-
-/**
- * Last-resort hop compaction: shrink per-hop strings, then thin toward the root hop. The root hop is
- * dropped only if even a lone compacted root cannot fit the hard byte cap (degenerate budgets).
- */
-function compactSpineHops(brief: HopCheckpointBrief, overBudget: () => boolean): void {
-  brief.verifiedHops = brief.verifiedHops.map(h => {
-    const { role: _role, at: _at, ...rest } = h
-    return { ...rest, receiptId: truncateUtf8Bytes(h.receiptId, 24), capId: truncateUtf8Bytes(h.capId, 40), service: truncateUtf8Bytes(h.service, 16), tenant: truncateUtf8Bytes(h.tenant, 12), actor: truncateUtf8Bytes(h.actor, 12) }
-  })
-  while (overBudget() && brief.verifiedHops.length > 0) noteOmittedHop(brief, brief.verifiedHops.length > 2 ? 1 : brief.verifiedHops.length - 1)
 }
 
 /**
@@ -322,59 +102,7 @@ export function finalizeHopCheckpointBrief(rawBrief: HopCheckpointBrief, maxByte
   return { brief, checkpointJson: m.json, checkpointBytes: m.bytes }
 }
 
-/**
- * Primary root-to-terminal spine: walk back from the terminal cap, always through the precondition
- * with the longest path to an attacker root (ties broken lexically), so side branches are off-spine.
- */
-function primaryHopSpine(terminalCapId: string, incomingEdgeByCap: ReadonlyMap<string, CausalEdge>): Set<string> {
-  const height = new Map<string, number>()
-  const heightOf = (capId: string, visiting: Set<string>): number => {
-    const known = height.get(capId)
-    if (known !== undefined) return known
-    if (visiting.has(capId)) return 0
-    visiting.add(capId)
-    const pre = incomingEdgeByCap.get(capId)?.preconditionCapIds ?? []
-    const h = pre.length ? 1 + Math.max(...pre.map(id => heightOf(id, visiting))) : 0
-    visiting.delete(capId); height.set(capId, h)
-    return h
-  }
-  const spine = new Set<string>([terminalCapId])
-  let cur: string | undefined = terminalCapId
-  while (cur) {
-    const pre: string[] = incomingEdgeByCap.get(cur)?.preconditionCapIds ?? []
-    const next: string | undefined = [...pre].filter(id => !spine.has(id))
-      .sort((a, b) => heightOf(b, new Set()) - heightOf(a, new Set()) || a.localeCompare(b))[0]
-    if (next) spine.add(next)
-    cur = next
-  }
-  return spine
-}
-
-export interface CapabilityLedgerStats { totalNodes: number; quarantinedNodes: number; terminalEligibleNodes: number; positiveEdges: number; negativeEdges: number; prunedBranches: number }
-export interface CapabilityLedgerOptions { runId?: string; pruneStrikeThreshold?: number }
-function fail(code: CapabilityLedgerErrorCode, message: string): never { throw new CapabilityLedgerError(code, message) }
 export const isDerivedCapabilityHandle = (value: string): boolean => DERIVED_CAPABILITY_HANDLE_RE.test(value)
-
-export function formatDerivedCapabilityHandle(hopId: string, slot: string): string {
-  const handle = `cap:hop_${hopId.trim()}:${slot.trim()}`
-  if (!DERIVED_CAPABILITY_HANDLE_RE.test(handle)) fail('INVALID_HANDLE', `Invalid DerivedCapabilityHandle (hopId='${hopId}', slot='${slot}').`)
-  return handle
-}
-
-export const computeArtifactDigest = (input: string | Uint8Array): string => createHash('sha256').update(input).digest('hex')
-
-export const canonicalPreconditionKey = (capIds: readonly string[]): string =>
-  JSON.stringify([...new Set(capIds.map(id => id.trim()).filter(Boolean))].sort())
-
-const EXTRA_SECRET_PATTERNS: ReadonlyArray<{ kind: string; pattern: RegExp; replacePattern: RegExp }> = [
-  { kind: 'basic_auth', pattern: /\bBasic\s+[A-Za-z0-9+/=]{8,}/i, replacePattern: /\bBasic\s+[A-Za-z0-9+/=]{8,}/gi },
-  { kind: 'private_key', pattern: /-----BEGIN\s+[A-Z0-9 ]*(?:PRIVATE|RSA|EC|OPENSSH|PGP|SECRET)\s+KEY-----/i, replacePattern: /-----BEGIN\s+[A-Z0-9 ]*(?:PRIVATE|RSA|EC|OPENSSH|PGP|SECRET)\s+KEY-----/gi },
-  { kind: 'api_key', pattern: /\b(?:AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b/, replacePattern: /\b(?:AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g },
-  { kind: 'cookie_pair', pattern: /\b(?:session(?:id|_id|_token)?|sid|connect\.sid|jsessionid|auth_token|csrf_?token)\s*=\s*[A-Za-z0-9._~%+/=-]{6,}/i, replacePattern: /\b(?:session(?:id|_id|_token)?|sid|connect\.sid|jsessionid|auth_token|csrf_?token)\s*=\s*[A-Za-z0-9._~%+/=-]{6,}/gi },
-  { kind: 'cookie_attributes', pattern: /\b[A-Za-z0-9_.-]{2,32}=[^;\s]{6,}\s*;\s*(?:HttpOnly|Secure|SameSite|Path=)/i, replacePattern: /\b[A-Za-z0-9_.-]{2,32}=[^;\s]{6,}\s*;\s*(?:HttpOnly|Secure|SameSite|Path=)/gi },
-  { kind: 'credential_header', pattern: /\b(?:x-api-key|x-auth-token|x-session-token)\s*:\s*\S{4,}/i, replacePattern: /\b(?:x-api-key|x-auth-token|x-session-token)\s*:\s*\S{4,}/gi },
-  { kind: 'key_value', pattern: /\b(?:signing[_-]?(?:key|salt)|hmac[_-]?(?:key|secret)|access[_-]?token|refresh[_-]?token|id[_-]?token|private[_-]?key|passwd)\s*[:=]\s*(?:"[^"]{4,}"|'[^']{4,}'|[^\s&,;]{4,})/i, replacePattern: /\b(?:signing[_-]?(?:key|salt)|hmac[_-]?(?:key|secret)|access[_-]?token|refresh[_-]?token|id[_-]?token|private[_-]?key|passwd)\s*[:=]\s*(?:"[^"]{4,}"|'[^']{4,}'|[^\s&,;]{4,})/gi },
-]
 
 const SENSITIVE_KEY_RE =
   /^(?:raw[_-].*|password|passwd|secret|signing[_-]?(?:key|salt)|hmac[_-]?(?:key|secret)|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|bearer|jwt|cookie|set[_-]?cookie|authorization|auth[_-]?header|session[_-]?(?:id|token|cookie|value)|client[_-]?secret|token|credential)$/i
@@ -410,18 +138,6 @@ function assertNoRawSecretsInMetadata(value: unknown, fieldPath: string, depth =
     assertNoRawSecretsInMetadata(entry, childPath, depth + 1)
   }
 }
-
-const reqStr = (value: string, field: string): string =>
-  typeof value === 'string' && value.trim() ? value.trim() : fail('INVALID_ARGUMENT', `${field} must be a non-empty string.`)
-const reqSha256 = (digest: string, field: string): string =>
-  typeof digest === 'string' && SHA256_HEX_RE.test(digest.trim()) ? digest.trim().toLowerCase() : fail('INVALID_DIGEST', `${field} must be a 64-character hex SHA-256 digest.`)
-const reqEnum = <T extends string>(value: string, allowed: ReadonlySet<string>, field: string): T =>
-  allowed.has(value) ? (value as T) : fail('INVALID_ARGUMENT', `Invalid ${field}: '${value}'.`)
-const reqTimestamp = (value: number, field: string): number =>
-  Number.isInteger(value) && value >= 0 ? value : fail('INVALID_ARGUMENT', `${field} must be a non-negative integer.`)
-
-const dedupeStrings = (values: readonly string[] | undefined, field: string): string[] =>
-  values ? [...new Set(values.map(v => reqStr(v, field)))] : []
 
 /** Idempotently initializes the v8 CapabilityLedger SQLite tables and indexes. */
 export function initCapabilityLedgerSchema(db: DatabaseSync): void {
@@ -475,64 +191,14 @@ export function initCapabilityLedgerSchema(db: DatabaseSync): void {
   `)
 }
 
-type DbRow = Record<string, unknown>
-
-const rowToNode = (r: DbRow): CapabilityNode => ({
-  capId: r.cap_id as string, runId: r.run_id as string, kind: r.kind as CapabilityKind,
-  promotionStatus: r.promotion_status as PromotionStatus,
-  terminalImpactOracleVerified: r.terminal_impact_oracle_verified === 1,
-  provenance: r.provenance as CapabilityProvenance, tenantScope: r.tenant_scope as string,
-  actorPersona: r.actor_persona as string, serviceOrigin: r.service_origin as string,
-  surface: r.surface as CapabilitySurface, temporalState: r.temporal_state as CapabilityTemporalState,
-  validityTtlMs: (r.validity_ttl_ms as number | null) ?? null,
-  parentHopReceiptIds: JSON.parse(r.parent_hop_receipt_ids_json as string) as string[],
-  artifactDigest: r.artifact_digest as string, artifactSummary: r.artifact_summary as string,
-  metadata: JSON.parse(r.metadata_json as string) as Record<string, unknown>,
-  createdAtMs: r.created_at_ms as number, updatedAtMs: r.updated_at_ms as number,
-})
-
-const rowToEdge = (r: DbRow): CausalEdge => ({
-  edgeId: r.edge_id as string, runId: r.run_id as string,
-  preconditionCapIds: JSON.parse(r.precondition_cap_ids_json as string) as string[],
-  actorContext: JSON.parse(r.actor_context_json as string) as CausalActorContext,
-  hopReceiptId: r.hop_receipt_id as string, edgeBindingKind: r.edge_binding_kind as CausalEdgeBindingKind,
-  postconditionCapId: (r.postcondition_cap_id as string | null) ?? null,
-  terminalImpact: (r.terminal_impact as string | null) ?? null,
-  sourceTimestampMs: r.source_timestamp_ms as number, targetTimestampMs: r.target_timestamp_ms as number,
-  bindingDigest: (r.binding_digest as string | null) ?? null,
-  metadata: JSON.parse(r.metadata_json as string) as Record<string, unknown>,
-  createdAtMs: r.created_at_ms as number,
-})
-
-const rowToNegativeEdge = (r: DbRow): NegativeEdge => ({
-  runId: r.run_id as string, preconditionKey: r.precondition_key as string,
-  preconditionCapIds: JSON.parse(r.precondition_cap_ids_json as string) as string[],
-  targetSurfaceKey: r.target_surface_key as string, hypothesisClass: r.hypothesis_class as string,
-  falsifiedByExchangeIds: JSON.parse(r.falsified_by_exchange_ids_json as string) as string[],
-  reason: r.reason as NegativeEdgeReason, attemptCount: r.attempt_count as number,
-  pruned: r.pruned === 1, notes: r.notes as string,
-  createdAtMs: r.created_at_ms as number, updatedAtMs: r.updated_at_ms as number,
-})
-
-interface ProofMemo {
-  valid: boolean; hopDepth: number; rootCapIds: Set<string>; attackerRootPersonas: Set<string>
-  derivedPersonas: Set<string>; pathCapIds: string[]; pathEdgeIds: string[]
-  violations: AttackerProvenanceViolation[]
-}
-
-const failedProof = (violations: AttackerProvenanceViolation[], capId?: string): ProofMemo => ({
-  valid: false, hopDepth: 0, rootCapIds: new Set(capId ? [capId] : []),
-  attackerRootPersonas: new Set(), derivedPersonas: new Set(),
-  pathCapIds: capId ? [capId] : [], pathEdgeIds: [], violations,
-})
-
-export class CapabilityLedger {
+export class CapabilityLedger extends CapabilityLedgerReadLayer {
   readonly db: DatabaseSync
   readonly runId: string
   readonly pruneStrikeThreshold: number
   private readonly ownsClient: boolean
 
   constructor(dbOrPath: DatabaseSync | string, options: CapabilityLedgerOptions = {}) {
+    super()
     this.runId = reqStr(options.runId ?? 'default', 'runId')
     const threshold = options.pruneStrikeThreshold ?? DEFAULT_PRUNE_STRIKE_THRESHOLD
     if (!Number.isInteger(threshold) || threshold < 1) fail('INVALID_ARGUMENT', 'pruneStrikeThreshold must be an integer >= 1.')
@@ -613,22 +279,6 @@ export class CapabilityLedger {
     return this.getCapability(capId)!
   }
 
-  getCapability(capId: string): CapabilityNode | null {
-    const row = this.db.prepare('SELECT * FROM capability_nodes WHERE run_id = ? AND cap_id = ?').get(this.runId, capId) as DbRow | undefined
-    return row ? rowToNode(row) : null
-  }
-
-  listCapabilities(filter: {
-    kind?: CapabilityKind; promotionStatus?: PromotionStatus; temporalState?: CapabilityTemporalState
-    tenantScope?: string; actorPersona?: string; surface?: CapabilitySurface
-  } = {}): CapabilityNode[] {
-    return this.queryFiltered('capability_nodes', [
-      ['kind', filter.kind], ['promotion_status', filter.promotionStatus],
-      ['temporal_state', filter.temporalState], ['tenant_scope', filter.tenantScope],
-      ['actor_persona', filter.actorPersona], ['surface', filter.surface],
-    ], 'created_at_ms ASC, cap_id ASC').map(rowToNode)
-  }
-
   updateTemporalState(capId: string, temporalState: CapabilityTemporalState, updatedAtMs = Date.now()): CapabilityNode {
     const state = reqEnum<CapabilityTemporalState>(temporalState, TEMPORAL_SET, 'temporalState')
     const ts = reqTimestamp(updatedAtMs, 'updatedAtMs')
@@ -649,16 +299,6 @@ export class CapabilityLedger {
       WHERE run_id = ? AND cap_id = ?
     `).run(JSON.stringify({ ...existing.metadata, terminalOracleRef: ref }), ts, this.runId, capId)
     return this.getCapability(capId)!
-  }
-
-  assertPromotable(capId: string, hasVerifiedCompositeReceipt = false, options: { terminalImpactOracleVerified?: boolean } = {}): CapabilityNode {
-    const node = this.getCapability(capId) ?? fail('CAPABILITY_NOT_FOUND', `Capability '${capId}' not found.`)
-    if (hasVerifiedCompositeReceipt === true) return node
-    if (
-      !ALWAYS_QUARANTINED_KINDS.has(node.kind)
-      && ((node.promotionStatus === 'terminal_eligible' && node.terminalImpactOracleVerified) || options.terminalImpactOracleVerified === true)
-    ) return node
-    fail('CAPABILITY_QUARANTINED', `Capability '${capId}' (${node.kind}, ${node.promotionStatus}) requires a verified CompositeProofReceipt or terminal impact oracle.`)
   }
 
   addCausalEdge(input: AddCausalEdgeInput): CausalEdge {
@@ -737,131 +377,6 @@ export class CapabilityLedger {
     return this.getCausalEdge(edgeId)!
   }
 
-  getCausalEdge(edgeId: string): CausalEdge | null {
-    const row = this.db.prepare('SELECT * FROM capability_causal_edges WHERE run_id = ? AND edge_id = ?').get(this.runId, edgeId) as DbRow | undefined
-    return row ? rowToEdge(row) : null
-  }
-
-  getIncomingEdges(capId: string): CausalEdge[] {
-    return (this.db.prepare(
-      'SELECT * FROM capability_causal_edges WHERE run_id = ? AND postcondition_cap_id = ? ORDER BY target_timestamp_ms ASC, edge_id ASC',
-    ).all(this.runId, capId) as DbRow[]).map(rowToEdge)
-  }
-
-  getOutgoingEdges(capId: string): CausalEdge[] {
-    return this.listCausalEdges().filter(edge => edge.preconditionCapIds.includes(capId))
-  }
-
-  listCausalEdges(filter: { edgeBindingKind?: CausalEdgeBindingKind; terminalOnly?: boolean } = {}): CausalEdge[] {
-    const clauses = ['run_id = ?']
-    const params: Array<string | number> = [this.runId]
-    if (filter.edgeBindingKind) { clauses.push('edge_binding_kind = ?'); params.push(filter.edgeBindingKind) }
-    if (filter.terminalOnly) clauses.push('terminal_impact IS NOT NULL')
-    return (this.db.prepare(
-      `SELECT * FROM capability_causal_edges WHERE ${clauses.join(' AND ')} ORDER BY source_timestamp_ms ASC, target_timestamp_ms ASC, edge_id ASC`,
-    ).all(...params) as DbRow[]).map(rowToEdge)
-  }
-
-  /** Verifies an unbroken causal lineage from `attackerPersonas` without privileged-persona shortcuts. */
-  traceProvenanceToAttacker(capId: string, attackerPersonas: ReadonlySet<string> | readonly string[]): AttackerProvenanceResult {
-    const attackerSet = new Set([...attackerPersonas].map(p => p.trim()).filter(Boolean))
-    const nodes = new Map(this.listCapabilities().map(n => [n.capId, n]))
-    if (!nodes.has(capId)) {
-      return {
-        valid: false, capId, hopDepth: 0, rootCapIds: [], attackerRootPersonas: [], pathCapIds: [], pathEdgeIds: [],
-        violations: [{ code: 'capability_not_found', capId, detail: `Capability '${capId}' does not exist.` }],
-      }
-    }
-
-    const incomingMap = new Map<string, CausalEdge[]>()
-    for (const edge of this.listCausalEdges()) {
-      if (!edge.postconditionCapId) continue
-      const bucket = incomingMap.get(edge.postconditionCapId) ?? []
-      bucket.push(edge)
-      incomingMap.set(edge.postconditionCapId, bucket)
-    }
-
-    const memo = new Map<string, ProofMemo>()
-    const visiting = new Set<string>()
-    const solve = (targetId: string): ProofMemo => {
-      const cached = memo.get(targetId)
-      if (cached) return cached
-      const node = nodes.get(targetId)
-      if (!node || visiting.has(targetId)) {
-        return failedProof([{ code: 'capability_not_found', capId: targetId, detail: `Unresolvable node '${targetId}'.` }])
-      }
-      visiting.add(targetId)
-      const incoming = incomingMap.get(targetId) ?? []
-      if (incoming.length === 0) {
-        visiting.delete(targetId)
-        const rootMemo = attackerSet.has(node.actorPersona)
-          ? {
-              valid: true, hopDepth: 0, rootCapIds: new Set([targetId]),
-              attackerRootPersonas: new Set([node.actorPersona]), derivedPersonas: new Set([node.actorPersona]),
-              pathCapIds: [targetId], pathEdgeIds: [], violations: [],
-            }
-          : failedProof([{
-              code: 'preseeded_privileged_root', capId: targetId, persona: node.actorPersona,
-              detail: `Root '${targetId}' belongs to non-attacker persona '${node.actorPersona}'.`,
-            }], targetId)
-        memo.set(targetId, rootMemo)
-        return rootMemo
-      }
-
-      let best: ProofMemo | null = null
-      const violations: AttackerProvenanceViolation[] = []
-      for (const edge of incoming) {
-        const preProofs = edge.preconditionCapIds.map(solve)
-        const failed = preProofs.filter(p => !p.valid)
-        if (failed.length > 0) { failed.forEach(f => violations.push(...f.violations)); continue }
-        const available = new Set<string>(attackerSet)
-        preProofs.forEach(p => p.derivedPersonas.forEach(persona => available.add(persona)))
-        if (!available.has(edge.actorContext.persona) && edge.edgeBindingKind !== 'async_pivot_binding') {
-          violations.push({
-            code: 'privileged_actor_shortcut', capId: targetId, edgeId: edge.edgeId, persona: edge.actorContext.persona,
-            detail: `Edge '${edge.edgeId}' (${edge.edgeBindingKind}) executed by '${edge.actorContext.persona}' without derived authority.`,
-          })
-          continue
-        }
-
-        const rootCapIds = new Set<string>()
-        const attackerRootPersonas = new Set<string>()
-        const derivedPersonas = new Set<string>(available)
-        const pathCapIds: string[] = []
-        const pathEdgeIds: string[] = []
-        let maxPreDepth = 0
-        for (const p of preProofs) {
-          maxPreDepth = Math.max(maxPreDepth, p.hopDepth)
-          p.rootCapIds.forEach(r => rootCapIds.add(r))
-          p.attackerRootPersonas.forEach(a => attackerRootPersonas.add(a))
-          p.pathCapIds.forEach(c => { if (!pathCapIds.includes(c)) pathCapIds.push(c) })
-          p.pathEdgeIds.forEach(e => { if (!pathEdgeIds.includes(e)) pathEdgeIds.push(e) })
-        }
-        if (AUTHORITY_GRANTING_KINDS.has(node.kind)) derivedPersonas.add(node.actorPersona)
-        if (!pathCapIds.includes(targetId)) pathCapIds.push(targetId)
-        if (!pathEdgeIds.includes(edge.edgeId)) pathEdgeIds.push(edge.edgeId)
-
-        const candidate: ProofMemo = {
-          valid: true, hopDepth: maxPreDepth + 1, rootCapIds, attackerRootPersonas,
-          derivedPersonas, pathCapIds, pathEdgeIds, violations: [],
-        }
-        if (!best || candidate.hopDepth < best.hopDepth) best = candidate
-      }
-
-      visiting.delete(targetId)
-      const outcome = best ?? failedProof(violations)
-      memo.set(targetId, outcome)
-      return outcome
-    }
-
-    const res = solve(capId)
-    return {
-      valid: res.valid, capId, hopDepth: res.hopDepth,
-      rootCapIds: [...res.rootCapIds].sort(), attackerRootPersonas: [...res.attackerRootPersonas].sort(),
-      pathCapIds: res.pathCapIds, pathEdgeIds: res.pathEdgeIds, violations: res.violations,
-    }
-  }
-
   recordNegativeEdge(input: RecordNegativeEdgeInput): NegativeEdge {
     const preconditionCapIds = dedupeStrings(input.preconditionCapIds, 'preconditionCapIds').sort()
     const preconditionKey = canonicalPreconditionKey(preconditionCapIds)
@@ -903,27 +418,6 @@ export class CapabilityLedger {
       )
     }
     return this.getNegativeEdge(preconditionCapIds, targetSurfaceKey, hypothesisClass)!
-  }
-
-  getNegativeEdge(preconditionCapIds: readonly string[], targetSurfaceKey: string, hypothesisClass: string): NegativeEdge | null {
-    const row = this.db.prepare(`
-      SELECT * FROM capability_negative_edges
-      WHERE run_id = ? AND precondition_key = ? AND target_surface_key = ? AND hypothesis_class = ?
-    `).get(this.runId, canonicalPreconditionKey(preconditionCapIds), targetSurfaceKey.trim(), hypothesisClass.trim()) as DbRow | undefined
-    return row ? rowToNegativeEdge(row) : null
-  }
-
-  isBranchPruned(preconditionCapIds: readonly string[], targetSurfaceKey: string, hypothesisClass: string): boolean {
-    const record = this.getNegativeEdge(preconditionCapIds, targetSurfaceKey, hypothesisClass)
-    return record !== null && (record.pruned || record.attemptCount >= this.pruneStrikeThreshold)
-  }
-
-  listNegativeEdges(filter: { prunedOnly?: boolean; targetSurfaceKey?: string; hypothesisClass?: string } = {}): NegativeEdge[] {
-    return this.queryFiltered('capability_negative_edges', [
-      ['pruned', filter.prunedOnly ? 1 : undefined],
-      ['target_surface_key', filter.targetSurfaceKey?.trim()],
-      ['hypothesis_class', filter.hypothesisClass?.trim()],
-    ], 'updated_at_ms DESC, target_surface_key ASC').map(rowToNegativeEdge)
   }
 
   /** Exports the canonical `v8.hop_checkpoint.v1` brief (`<= maxBytes`, default 2048 B) from SQLite. */
@@ -986,21 +480,6 @@ export class CapabilityLedger {
       truncated: false, doNotRediscover: true,
     }, maxBytes).brief
   }
-
-  getStats(): CapabilityLedgerStats {
-    const nodes = this.db.prepare(
-      `SELECT COUNT(*) AS total, SUM(CASE WHEN promotion_status = 'capability_only' THEN 1 ELSE 0 END) AS quarantined, SUM(CASE WHEN promotion_status = 'terminal_eligible' THEN 1 ELSE 0 END) AS terminal_eligible FROM capability_nodes WHERE run_id = ?`,
-    ).get(this.runId) as { total: number; quarantined: number | null; terminal_eligible: number | null }
-    const edges = this.db.prepare('SELECT COUNT(*) AS total FROM capability_causal_edges WHERE run_id = ?').get(this.runId) as { total: number }
-    const negs = this.db.prepare('SELECT COUNT(*) AS total, SUM(CASE WHEN pruned = 1 THEN 1 ELSE 0 END) AS pruned FROM capability_negative_edges WHERE run_id = ?').get(this.runId) as { total: number; pruned: number | null }
-    return { totalNodes: nodes.total, quarantinedNodes: nodes.quarantined ?? 0, terminalEligibleNodes: nodes.terminal_eligible ?? 0, positiveEdges: edges.total, negativeEdges: negs.total, prunedBranches: negs.pruned ?? 0 }
-  }
-
-  private queryFiltered(table: string, filters: ReadonlyArray<[string, string | number | undefined]>, orderBy: string): DbRow[] {
-    const clauses = ['run_id = ?'], params: Array<string | number> = [this.runId]
-    for (const [col, val] of filters) if (val !== undefined) { clauses.push(`${col} = ?`); params.push(val) }
-    return this.db.prepare(`SELECT * FROM ${table} WHERE ${clauses.join(' AND ')} ORDER BY ${orderBy}`).all(...params) as DbRow[]
-  }
 }
 
 /** Parse a persisted `v8.hop_checkpoint.v1` brief (object or JSON string); `null` when malformed. */
@@ -1017,29 +496,3 @@ export function parseHopCheckpointBriefJson(raw: unknown): HopCheckpointBrief | 
   if (rec.schema !== 'v8.hop_checkpoint.v1' || typeof rec.branchKey !== 'string' || !rec.nextGoal || typeof rec.nextGoal !== 'object') return null
   return rec as unknown as HopCheckpointBrief
 }
-
-/** One hop of the parent hypothesis's ordered hop sequence (structurally compatible with `ChainHop`). */
-export interface PredictedHopRef { hopIndex: number; endpoint?: string; method?: string; verified: boolean }
-
-
-export interface ContinuationParentContextInput {
-  parentBriefs: readonly HopCheckpointBrief[]
-  predictedHops: readonly PredictedHopRef[]
-  /** Hop count of the largest composite actually persisted as a confirmed finding this assignment. */
-  confirmedCompositeHopCount?: number
-  /** Near-miss draft captured during this assignment (takes precedence over inherited drafts). */
-  proofDraft?: HopProofDraft
-}
-
-export interface ContinuationParentContext {
-  declaredHopCount: number
-  confirmedCompositeHopCount: number
-  /** Confirmed composite stopped short of the parent's declared hop chain (or a predicted hop remains). */
-  partialComposite: boolean
-  nextHop: PredictedHopRef | null
-  proofDraft?: HopProofDraft
-  /** `+1` extra continuation for an active near-miss repair handoff, else `0`. */
-  repairBonus: 0 | 1
-  notebooks: HopWorkflowNotebook[]
-}
-

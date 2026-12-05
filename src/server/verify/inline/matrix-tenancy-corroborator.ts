@@ -3,15 +3,14 @@
  *
  * Bridges `src/server/engine/matrix-sweep-confirm.ts` (layer `v9`, which cannot value-import `kernel`) to the
  * ONE authoritative confirmation kernel (`createKernel().evaluateTenancyCanary` / `evaluateIntraTenantRbac`)
- * and persists kernel-confirmed verdicts strictly through `Store.createReplaySpec` + `Store.upsertChainFinding`
+ * and persists kernel-confirmed verdicts strictly through the run `FindingSink` (`Store.createReplaySpec` + `Store.upsertChainFinding`)
  * (zero direct DB writes, zero kernel bypasses). Every exchange cited in a receipt must come from real
  * host-brokered traffic.
  */
 import { createHash } from 'node:crypto'
-import { personaHandle, type CodeLocation, type Finding, type HttpMethod } from '../../../domain.ts'
+import { personaHandle, type HttpMethod } from '../../../domain.ts'
 import { httpChainReplaySpecSchema, type DeclarativeReplaySpec } from '../../../replay-spec.ts'
 import { resolveVulnTaxonomy } from '../../../vuln-taxonomy.ts'
-import { normalizeEndpointTemplate, normalizeOrigin } from '../../core/dedup/finding-fingerprint.ts'
 import {
   createKernel,
   type IntraTenantRbacExchange,
@@ -23,7 +22,8 @@ import {
 } from '../../kernel/index.ts'
 import { redact, type NamedSecret } from '../../redact.ts'
 import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
-import type { AgentScriptProofRecord, Assignment, Run, Store } from '../../store.ts'
+import type { Assignment, Run, Store } from '../../store.ts'
+import { createFindingSink, type ConfirmedFindingRef, type FindingSink } from '../finding-sink.ts'
 
 export type MatrixTenancyOracleId = 'tenancy_canary' | 'intra_tenant_rbac_bfla'
 
@@ -281,44 +281,6 @@ export function matrixTenancyFindingId(
   return `mxs-${sha256Hex(`${runId}|${outcome.oracleId}|${outcome.origin.toLowerCase()}|${outcome.method.toUpperCase()}|${cleanPath}`).slice(0, 24)}`
 }
 
-/** Page size for the run endpoint-inventory scan; the scan pages until exhausted (no silent truncation). */
-const ENDPOINT_SCAN_PAGE = 500
-
-/**
- * Resolve the run's endpoint-inventory row for a confirmed matrix finding: an exact `(origin, method, pathTemplate)`
- * row first, then any row whose template shape matches the concrete path (`/surveys/:surveyId` ≡ `/surveys/<cuid>`),
- * else register a `surface_probe` row under the normalized template. Never returns without an endpoint id.
- * Returns the row's canonical `pathTemplate` and static `codeLocation` (when recon recorded one) next to the concrete path.
- */
-export function resolveMatrixTenancyEndpoint(
-  storage: Pick<Store, 'listEndpoints' | 'upsertEndpoint'>,
-  run: Pick<Run, 'id' | 'scopeRevision'>,
-  outcome: Pick<MatrixTenancyCorroborationOutcome, 'origin' | 'method' | 'path' | 'vulnClass'>,
-): { readonly endpointId: string; readonly method: HttpMethod; readonly path: string; readonly pathTemplate: string; readonly codeLocation: CodeLocation | null } {
-  const method = safeMethod(outcome.method)
-  const rawPath = (outcome.path.split(/[?#]/, 1)[0] ?? '') || '/'
-  const path = rawPath.startsWith('/') ? rawPath : `/${rawPath}`
-  const origin = normalizeOrigin(outcome.origin)
-  const shape = normalizeEndpointTemplate(path)
-  let shapeMatch: { readonly id: string; readonly pathTemplate: string; readonly codeLocation: CodeLocation | null } | undefined
-  for (let offset = 0; ; offset += ENDPOINT_SCAN_PAGE) {
-    const page = storage.listEndpoints(run.id, { method, orderBy: 'updated', limit: ENDPOINT_SCAN_PAGE, offset })
-    for (const ep of page) {
-      if (normalizeOrigin(ep.origin) !== origin) continue
-      if (ep.pathTemplate === path) return { endpointId: ep.id, method, path, pathTemplate: ep.pathTemplate, codeLocation: ep.codeLocation ?? null }
-      if (!shapeMatch && normalizeEndpointTemplate(ep.pathTemplate) === shape) shapeMatch = ep
-    }
-    if (page.length < ENDPOINT_SCAN_PAGE) break
-  }
-  if (shapeMatch) return { endpointId: shapeMatch.id, method, path, pathTemplate: shapeMatch.pathTemplate, codeLocation: shapeMatch.codeLocation ?? null }
-  const row = storage.upsertEndpoint({
-    runId: run.id, scopeRevision: run.scopeRevision, origin: outcome.origin, method,
-    pathTemplate: normalizeEndpointTemplate(path, { preserveCase: true }), source: 'surface_probe',
-    testedClasses: [outcome.vulnClass],
-  })
-  return { endpointId: row.id, method, path, pathTemplate: row.pathTemplate, codeLocation: row.codeLocation ?? null }
-}
-
 function buildMatrixTenancyReplaySpec(
   outcome: MatrixTenancyCorroborationOutcome,
   secrets: readonly NamedSecret[],
@@ -361,8 +323,9 @@ function buildMatrixTenancyReplaySpec(
 }
 
 /**
- * Persist a kernel-confirmed matrix-sweep finding + durable receipt artifact through the standard
- * `Store.createReplaySpec` + `Store.upsertChainFinding` pipeline. Fails closed on unconfirmed verdicts.
+ * Persist a kernel-confirmed matrix-sweep finding + durable receipt artifact through the run's `FindingSink`
+ * (canonical endpoint attribution, one `Store.upsertChainFinding`, one truthful counter). Fails closed on unconfirmed
+ * verdicts; a repeat confirm of the same deterministic id is `created: false`.
  */
 export function persistMatrixTenancyFinding(opts: {
   readonly storage: Store
@@ -370,73 +333,33 @@ export function persistMatrixTenancyFinding(opts: {
   readonly assignment: Assignment
   readonly outcome: MatrixTenancyCorroborationOutcome
   readonly secrets: readonly NamedSecret[]
-  readonly coverage?: {
-    report(entry: {
-      origin: string; category: string; status: 'reported'; summary: string
-      linkedFindingId: string; route: string; exchangeIds: string[]
-    }): void
-  }
-}): { readonly findingId: string; readonly created: boolean } {
-  const { storage, run, assignment, outcome, secrets } = opts
-  if (!outcome.confirmed || !outcome.receiptRow) {
+  readonly coverage?: Parameters<typeof createFindingSink>[0]['coverage']
+  /** Run-bound sink (live seam / `--no-llm` sweep); a one-shot sink otherwise. */
+  readonly sink?: FindingSink
+}): ConfirmedFindingRef {
+  const { run, outcome, secrets } = opts
+  const receiptRow = outcome.receiptRow
+  if (!outcome.confirmed || !receiptRow) {
     throw new Error('persistMatrixTenancyFinding: cannot persist unconfirmed kernel outcome.')
   }
-  const asset = run.candidates.find(c => c.origin.toLowerCase() === outcome.origin.toLowerCase())
-    ?? run.candidates.find(c => run.approved.includes(c.id))
-    ?? run.candidates[0]
-  const assetId = asset?.id ?? outcome.origin
-  const findingId = matrixTenancyFindingId(run.id, outcome)
-  const existing = storage.queryFindings(run.id).find(f => f.id === findingId)
-  if (existing) return { findingId: existing.id, created: false }
-
   const endpoint = `${outcome.method.toUpperCase()} ${outcome.path}`
-  const artifact = storage.addArtifact(
-    run, assignment, 'replay', `v10 matrix kernel · ${outcome.oracleId} · ${endpoint}`,
-    JSON.stringify({ oracleId: outcome.oracleId, verdict: outcome.verdict, receipt: outcome.receiptRow, exchangeIds: outcome.exchangeIds }, null, 2),
-    `v10-matrix:${findingId}`, secrets,
-  )
-  const receiptSha256 = sha256Hex(JSON.stringify(outcome.receiptRow))
-  const proofRecord: AgentScriptProofRecord = {
-    replaySpecId: '', findingId, verdict: 'confirmed', runtime: 'ts',
-    scriptSha256: receiptSha256, artifactId: artifact.id, receipt: outcome.receiptRow, createdAt: Date.now(),
-  }
   const spec = buildMatrixTenancyReplaySpec(outcome, secrets)
-  const specRow = storage.createReplaySpec(
-    run, assignment, findingId, spec, [outcome.origin],
-    { initialAttemptCount: 1, verifiedInline: true, proof: proofRecord },
-  )
-  // Bind the confirmed finding to its endpoint-inventory row so exports never serialize `endpoint: null`: `endpoint` is the
-  // canonical template (not a minted object id), the concrete probed path stays in the artifact title + verification text.
-  const resolved = resolveMatrixTenancyEndpoint(storage, run, outcome)
-  const finding: Finding & { readonly endpointId: string; readonly endpoint: string; readonly method: HttpMethod } = {
-    id: findingId,
-    origin: outcome.origin,
-    endpointId: resolved.endpointId,
-    endpoint: redact(resolved.pathTemplate, secrets),
-    method: resolved.method,
-    title: outcome.title.slice(0, 200),
-    status: 'confirmed',
-    severity: outcome.severity,
-    reason: redact(outcome.reason, secrets),
-    remediation: redact(spec.remediation, secrets),
-    impact: redact(spec.impact, secrets),
-    recheck: redact(spec.recheckInstructions, secrets),
-    category: outcome.category,
-    cwe: outcome.cwe,
-    confidence: 'high',
-    verification: redact(`Confirmed by host confirmation kernel (${outcome.oracleId}) on ${endpoint}: ${outcome.reason}`, secrets),
-    verificationTier: 'runtime_confirmed',
-    replaySpecId: specRow.id,
-    exchangeIds: [...new Set(outcome.exchangeIds)].slice(0, 16),
-    evidenceIds: [artifact.id],
-    scopeRevision: run.scopeRevision,
-    ...(resolved.codeLocation ? { codeLocations: [resolved.codeLocation] } : {}),
-  }
-  storage.upsertChainFinding(run, assetId, finding, specRow.id, [outcome.origin])
-  opts.coverage?.report({
-    origin: outcome.origin, category: outcome.category, status: 'reported',
-    summary: outcome.title, linkedFindingId: findingId, route: endpoint,
-    exchangeIds: finding.exchangeIds ?? [],
+  return (opts.sink ?? createFindingSink(opts)).confirm({
+    kind: 'matrix_tenancy', findingId: matrixTenancyFindingId(run.id, outcome),
+    origin: outcome.origin, method: outcome.method, path: outcome.path, vulnClass: outcome.vulnClass, sourceOrigins: [outcome.origin],
+    artifact: {
+      title: `v10 matrix kernel · ${outcome.oracleId} · ${endpoint}`,
+      payload: { oracleId: outcome.oracleId, verdict: outcome.verdict, receipt: receiptRow, exchangeIds: outcome.exchangeIds },
+    },
+    receipt: receiptRow, replaySpec: spec,
+    // `endpoint` is the canonical template (sink attribution); the concrete probed path stays in the artifact title + verification.
+    finding: {
+      title: outcome.title.slice(0, 200), status: 'confirmed', severity: outcome.severity, reason: redact(outcome.reason, secrets),
+      remediation: redact(spec.remediation, secrets), impact: redact(spec.impact, secrets),
+      recheck: redact(spec.recheckInstructions, secrets),
+      category: outcome.category, cwe: outcome.cwe, confidence: 'high',
+      verification: redact(`Confirmed by host confirmation kernel (${outcome.oracleId}) on ${endpoint}: ${outcome.reason}`, secrets),
+      verificationTier: 'runtime_confirmed', exchangeIds: [...new Set(outcome.exchangeIds)].slice(0, 16),
+    },
   })
-  return { findingId, created: true }
 }

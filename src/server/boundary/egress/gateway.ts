@@ -33,6 +33,7 @@ import { connect as http2Connect } from 'node:http2'
 import type { TLSSocket } from 'node:tls'
 import { globalKillSwitch } from '../../kill-switch.ts'
 import type { GlobalKillSwitch } from '../../kill-switch.ts'
+import { isLoopbackLiteral } from '../../core/ports/floor-and-load.ts'
 import type { ScopePolicy } from '../../core/scope/policy.ts'
 import { constantTimeStringEqual } from '../../safety-primitives.ts'
 import {
@@ -41,7 +42,6 @@ import {
   createPinnedLookup,
   defaultResolveHost,
   denyWithAudit,
-  isLoopbackLiteral,
   isMetadataOrLinkLocalAddress,
   isPublicIpAddress,
   resolveAndValidateHost,

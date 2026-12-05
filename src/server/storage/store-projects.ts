@@ -10,7 +10,7 @@ import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { and, eq } from 'drizzle-orm'
 import { operatorConfirmedFindingPredicateSql } from '../core/dedup/finding-codec.ts'
-import { deletePersonaCredentialFiles } from '../boundary/custody/vault.ts'
+import { deletePersonaCredentialFiles } from '../core/ports/storage-upward.ts'
 import * as tables from './schema.ts'
 import {
   TenantIsolationError,
