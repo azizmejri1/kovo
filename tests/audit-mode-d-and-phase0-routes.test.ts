@@ -181,7 +181,7 @@ describe('P0 #3: Mode-D script verdict endpoint attribution', () => {
 })
 
 describe('P1 #12/#13: Phase-0 route metadata survives the v9 bootstrap', () => {
-  test('projects authRequirement / ownershipGuard / sinkKinds / codeLocation from persisted endpoints', async () => {
+  test('projects the persisted authRequirement into bootstrap route auth schemes', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'kovo-audit-bootstrap-'))
     const storage = new Store(dataDir)
     try {
@@ -212,13 +212,9 @@ describe('P1 #12/#13: Phase-0 route metadata survives the v9 bootstrap', () => {
       const guarded = routes.find(r => r.pathTemplate === '/api/projects/:id')
       assert.ok(guarded, 'persisted endpoint bootstrapped')
       assert.deepEqual(guarded.authSchemes, ['bearer'])
-      assert.equal(guarded.ownershipGuard, 'tenantId')
-      assert.deepEqual(guarded.sinkKinds, ['db_query'])
-      assert.deepEqual(guarded.codeLocation, { file: 'src/routes/projects.ts', line: 42 })
       const open = routes.find(r => r.pathTemplate === '/api/public')
       assert.ok(open)
       assert.deepEqual(open.authSchemes, [], 'no persisted requirement -> no invented scheme')
-      assert.equal(open.ownershipGuard, undefined)
     } finally {
       storage.close()
       rmSync(dataDir, { recursive: true, force: true })

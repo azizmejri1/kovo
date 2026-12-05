@@ -161,13 +161,6 @@ export interface Phase0RuntimeCatalogs {
   }>
 }
 
-/** Bootstrap route carrying the persisted Phase-0 static metadata (a structural `GridRoute` superset). */
-export type V9BootstrapRoute = GridRoute & {
-  readonly ownershipGuard?: string
-  readonly sinkKinds?: readonly string[]
-  readonly codeLocation?: { readonly file: string; readonly line: number }
-}
-
 const VALID_METHODS: ReadonlySet<string> = new Set([
   'GET',
   'HEAD',
@@ -463,36 +456,11 @@ export function mergePhase0CatalogRoutes(
   return out
 }
 
-/** Persisted endpoint row -> bootstrap route: Phase-0 auth requirement, ownership guard, sinks, and code location. */
-function endpointRouteMetadata(ep: {
-  readonly authRequirement: string | null
-  readonly ownershipGuard: string | null
-  readonly sinkKinds: readonly string[] | null
-  readonly codeLocation: { readonly file: string; readonly startLine: number } | null
-}): Pick<V9BootstrapRoute, 'authSchemes' | 'ownershipGuard' | 'sinkKinds' | 'codeLocation'> {
-  const authSchemes = normalizeAuthScheme(ep.authRequirement)?.split('|') ?? []
-  const ownershipGuard = ep.ownershipGuard?.trim()
-  const sinkKinds = (Array.isArray(ep.sinkKinds) ? ep.sinkKinds : []).filter(
-    (k): k is string => typeof k === 'string' && k.trim().length > 0,
-  )
-  const loc = ep.codeLocation
-  const codeLocation =
-    loc && typeof loc.file === 'string' && loc.file.trim() && Number.isFinite(loc.startLine)
-      ? { file: loc.file, line: loc.startLine }
-      : undefined
-  return {
-    authSchemes,
-    ...(ownershipGuard ? { ownershipGuard } : {}),
-    ...(sinkKinds.length > 0 ? { sinkKinds } : {}),
-    ...(codeLocation ? { codeLocation } : {}),
-  }
-}
-
-export function bootstrapV9Routes(storage: Store, run: Run): V9BootstrapRoute[] {
+export function bootstrapV9Routes(storage: Store, run: Run): GridRoute[] {
   const approvedOrigins = run.candidates.filter(c => run.approved.includes(c.id)).map(c => c.origin)
   const seen = new Set<string>(),
-    routes: V9BootstrapRoute[] = []
-  const add = (r: V9BootstrapRoute): void => {
+    routes: GridRoute[] = []
+  const add = (r: GridRoute): void => {
     if (!seen.has(r.routeKey)) {
       seen.add(r.routeKey)
       routes.push(r)
@@ -515,7 +483,8 @@ export function bootstrapV9Routes(storage: Store, run: Run): V9BootstrapRoute[] 
         origin,
         method,
         pathTemplate: ep.pathTemplate,
-        ...endpointRouteMetadata(ep),
+        // Phase-0 auth requirement -> grid auth schemes (none persisted -> none invented).
+        authSchemes: normalizeAuthScheme(ep.authRequirement)?.split('|') ?? [],
         isMutation: MUTATION_METHODS.has(method),
         isAuthInfra: false,
         authoritative: true,
