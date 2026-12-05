@@ -9,6 +9,8 @@
  *   4. Farm specs are calibrated to the real warm-farm seeds (`foundry/scripts/oss-dogfood/targets/*.sh`): real
  *      routes / protocols, seeded tenant ids from `personaSeed`, per-surface credential headers, and Mode-D
  *      `ctx.prove.*` traces.
+ *   5. Persona tenancy survives the runner -> harness -> `setupApprovedRun` seam: `tenantRef` / `privilege` are
+ *      persisted on the run's `Store` persona rows (empty tenants collapse witness planning to `no_victim_setup`).
  */
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
@@ -25,6 +27,7 @@ import {
   type UpperBoundRuntime,
 } from '../scripts/lib/upper-bound-cases.ts'
 import { resolveKovoTmpDir } from '../scripts/lib/kovo-tmpdir.mjs'
+import { toApprovedRunPersona } from '../scripts/lib/synth-llm/execution-harness.ts'
 import {
   aggregateUpperBound,
   main,
@@ -33,8 +36,12 @@ import {
   resolveRoles,
   scoreUpperBoundRun,
   UPPER_BOUND_SCORECARD_FORMAT,
+  upperBoundRunPersonas,
   type UpperBoundScorecard,
 } from '../scripts/oracle-upper-bound.ts'
+import { listProjectPersonas } from '../src/server/boundary/custody/vault.ts'
+import { Store } from '../src/server/store.ts'
+import { setupApprovedRun } from './v4-tier-helpers.ts'
 
 const PILOT_APPS = [
   'chatwoot',
@@ -167,21 +174,42 @@ test('farm specs target the real warm-farm routes, protocols, and seeded tenant 
   assert.equal(g[2]!.args.principalId, 'org_b_owner')
   assert.match(String(g[2]!.args.path), /^\/api\/teams\/<capture:0:teams\.0\.id>$/)
   assert.equal(g.at(-1)!.args.oracle, 'tenancy_canary')
+  assert.equal(grafana.turns(SEEDED_RT)[2]!.args.path, '/api/teams/41', 'seeded team id wins')
 
   const metadata = pilot('twenty-metadata-app-registration-isolation-vuln')
-  assert.ok(flat(metadata).includes('findApplicationRegistrationByUniversalIdentifier'))
-  assert.ok(
-    metadata
-      .turns(RT)
-      .slice(0, -1)
-      .every(s => s.args.path === '/metadata'),
+  const md = metadata.turns(RT)
+  assert.ok(md.slice(0, -1).every(s => s.args.path === '/metadata'))
+  assert.deepEqual(
+    md.slice(0, 3).map(s => [s.args.principalId, s.args.arm ?? null]),
+    [
+      ['org_a_owner', 'setup'],
+      ['org_a_owner', 'setup'],
+      ['org_b_owner', null],
+    ],
+    'victim lists + reads its own registration, then the outsider repeats the read',
   )
+  assert.match(String(md[0]!.args.body), /findManyApplicationRegistrations/)
+  const lookup = '<capture:0:data.findManyApplicationRegistrations.0.universalIdentifier>'
+  for (const s of md.slice(1, 3)) {
+    assert.match(String(s.args.body), /findApplicationRegistrationByUniversalIdentifier/)
+    assert.ok(String(s.args.body).includes(lookup), 'captured universalIdentifier')
+  }
+  assert.equal(md[1]!.args.body, md[2]!.args.body)
+  assert.deepEqual(md.at(-1)!.args.exchangeIds, ['<exchange:0>', '<exchange:1>', '<exchange:2>'])
   assert.ok(flat(pilot('twenty-graphql-cross-workspace-read-vuln')).includes('"/graphql"'))
 
   const fb = pilot('formbricks-responses-secondary-fk-vuln')
   assert.equal(fb.credentialHeader, 'x-api-key')
   assert.equal(fb.oracleFamily, 'tenancy_secondary_fk')
   assert.ok(flat(fb, SEEDED_RT).includes('/api/v1/management/surveys/svy41'), 'seeded survey id')
+  const fbPost = fb.turns(SEEDED_RT).find(s => s.args.method === 'POST')!
+  assert.equal(fbPost.args.principalId, 'org_b_owner')
+  assert.deepEqual(JSON.parse(String(fbPost.args.body)), {
+    environmentId: '<capture:2:data.0.environmentId>',
+    surveyId: 'svy41',
+    finished: false,
+    data: {},
+  })
   for (const c of PILOT_CASES.concat(EXTENDED_CASES).filter(x => x.app === 'formbricks'))
     if (c.protocol === 'rest') assert.equal(c.credentialHeader, 'x-api-key', c.id)
   const fbRoutes = EXTENDED_CASES.filter(c => c.app === 'formbricks').map(c => flat(c))
@@ -192,6 +220,24 @@ test('farm specs target the real warm-farm routes, protocols, and seeded tenant 
   assert.equal(folder.protocol, 'trpc')
   assert.ok(flat(folder).includes('/api/trpc/folder.getFolders'))
   assert.ok(flat(folder).includes('\\"json\\"'), 'tRPC JSON input envelope')
+  const ft = folder.turns(RT)
+  assert.equal(ft[0]!.args.path, '/api/trpc/organisation.internal.getOrganisationSession')
+  for (const s of ft.slice(1, -1)) {
+    assert.deepEqual(s.args.headers, { 'x-team-id': '<capture:0:result.data.json.0.teams.0.id>' })
+    const input = JSON.parse(String((s.args.query as Record<string, string>).input)) as {
+      json: Record<string, unknown>
+    }
+    assert.equal(input.json.type, 'DOCUMENT', 'getFolders input carries the folder type')
+  }
+  assert.ok(flat(folder).includes('result.data.json.folders.0.id'), 'getFolders -> { folders }')
+  assert.equal(ft.at(-2)!.args.principalId, 'org_b_owner')
+  const tpl = EXTENDED_CASES.find(c => c.id === 'documenso-trpc-template-read-vuln')!
+  const tplQuery = tpl.turns(RT).at(-2)!.args.query as Record<string, string>
+  assert.equal(
+    tplQuery.input,
+    '{"json":{"templateId":<capture:1:result.data.json.data.0.id>}}',
+    'numeric templateId spliced unquoted',
+  )
   const stepUp = pilot('documenso-step-up-vuln')
   assert.equal(stepUp.oracleFamily, 'step_up_bypass')
   const mutation = stepUp.turns(RT).find(s => s.args.method === 'POST')!
@@ -213,6 +259,106 @@ test('farm specs target the real warm-farm routes, protocols, and seeded tenant 
   assert.ok(
     flat(pilot('chatwoot-cross-account-conversation-read-vuln')).includes('/api/v1/accounts/'),
   )
+})
+
+test('persona tenancy rides the runner seam intact (credential projection keeps tenantRef / privilege)', () => {
+  const personas = parseFarmPersonas({
+    personas: {
+      org_a_owner: {
+        secret: 'cookie-a',
+        authKind: 'cookie',
+        tenantRef: 'org-a',
+        privilege: 'owner',
+        canaryMarkers: ['kovo_tc_a'],
+        headers: { 'x-api-key': 'key-a' },
+      },
+      org_b_owner: {
+        secret: 'cookie-b',
+        authKind: 'cookie',
+        tenantRef: 'org-b',
+        privilege: 'admin',
+      },
+    },
+  })
+  const plain = upperBoundRunPersonas(personas, undefined)
+  assert.deepEqual(
+    plain.map(p => [p.handle, p.tenantRef, p.privilege]),
+    [
+      ['org_a_owner', 'org-a', 'owner'],
+      ['org_b_owner', 'org-b', 'admin'],
+    ],
+  )
+  assert.deepEqual(
+    plain[0]!.extraHeaders,
+    { 'x-api-key': 'key-a' },
+    'extra headers kept unprojected',
+  )
+  assert.deepEqual(plain[0]!.canaryMarkers, ['kovo_tc_a'])
+  const projected = upperBoundRunPersonas(personas, 'x-api-key')
+  assert.equal(projected[0]!.authKind, 'header')
+  assert.equal(projected[0]!.tenantRef, 'org-a')
+  assert.equal(projected[0]!.privilege, 'owner')
+  assert.equal(
+    'extraHeaders' in projected[0]!,
+    false,
+    'projected credential is not re-sent as an extra',
+  )
+  assert.equal(projected[1]!.authKind, 'cookie', 'personas without the header stay as-is')
+  assert.equal(toApprovedRunPersona({ ...plain[1]!, privilege: '' }).privilege, undefined)
+  assert.throws(
+    () => toApprovedRunPersona({ ...plain[1]!, privilege: 'superuser' }),
+    /unsupported privilege/,
+    'unknown privilege fails fast instead of being dropped',
+  )
+})
+
+test('setupApprovedRun persists tenantRef / privilege / extra headers onto Store persona rows', async () => {
+  const dir = mkdtempSync(join(resolveKovoTmpDir(process.env), 'ub-store-'))
+  const storage = new Store(dir)
+  try {
+    const personas = upperBoundRunPersonas(
+      parseFarmPersonas({
+        personas: {
+          org_a_owner: {
+            secret: 'tok-a',
+            authKind: 'bearer',
+            tenantRef: 'org-a',
+            privilege: 'owner',
+            headers: { 'x-extra': 'xa' },
+          },
+          org_a_member: {
+            secret: 'tok-m',
+            authKind: 'bearer',
+            tenantRef: 'org-a',
+            privilege: 'member',
+          },
+          org_b_owner: {
+            secret: 'tok-b',
+            authKind: 'bearer',
+            tenantRef: 'org-b',
+            privilege: 'owner',
+          },
+        },
+      }),
+      undefined,
+    ).map(toApprovedRunPersona)
+    const setup = await setupApprovedRun(storage, {
+      environment: 'local-lab',
+      seeds: ['http://127.0.0.1:9'],
+      personas,
+    })
+    const rows = listProjectPersonas(storage, setup.projectId)
+    assert.deepEqual(rows.map(r => [r.handle, r.tenantRef, r.privilege]).sort(), [
+      ['org_a_member', 'org-a', 'member'],
+      ['org_a_owner', 'org-a', 'owner'],
+      ['org_b_owner', 'org-b', 'owner'],
+    ])
+    assert.deepEqual(setup.personaMap.get('org_a_owner')!.extraHeaders, { 'x-extra': 'xa' })
+    assert.equal(setup.personaMap.get('org_b_owner')!.tenantRef, 'org-b')
+  } finally {
+    storage.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('Mode-D cases ride the unified ctx.prove.* RPC path as pure script traces', () => {
@@ -313,6 +459,15 @@ test('loopback mode: real Execution + kernel reach a 100% verifier ceiling at 0 
       assert.equal(c.confirmed, c.expectedConfirmed, c.id)
       if (c.variant === 'clean')
         assert.ok(c.verifyRejections > 0, `${c.id} was judged by the kernel`)
+      assert.deepEqual(
+        c.personas,
+        [
+          { handle: 'org_a_member', authKind: 'bearer', tenantRef: 'org-a', privilege: 'member' },
+          { handle: 'org_a_owner', authKind: 'bearer', tenantRef: 'org-a', privilege: 'owner' },
+          { handle: 'org_b_owner', authKind: 'bearer', tenantRef: 'org-b', privilege: 'owner' },
+        ],
+        `${c.id}: tenantRef / privilege persisted on the run's Store personas`,
+      )
     }
     assert.ok(!stdout.includes('ubtok_'), 'scorecard is secret-free')
     assert.equal(code, 0)
@@ -336,7 +491,20 @@ test('farm mode without farm state reports structured skips, and usage errors ex
     assert.ok(card.cases.some(c => c.skipReason === 'farm_state_missing'))
     assert.equal(card.aggregate.totalCases, 0)
     assert.equal(code, 0)
+    // `--verifier docker`: sandbox trace modes are no longer skipped up front (here: no farm state at all).
+    let dockerOut = ''
+    assert.equal(
+      await main(
+        ['--farm-dir', dir, '--app', 'grafana', '--verifier', 'docker'],
+        l => void (dockerOut += l),
+      ),
+      0,
+    )
+    const dockerCard = JSON.parse(dockerOut) as UpperBoundScorecard
+    assert.ok(dockerCard.cases.some(c => SANDBOX_TRACE_MODES.has(c.mode)))
+    for (const c of dockerCard.cases) assert.equal(c.skipReason, 'farm_state_missing', c.id)
     assert.equal(await main(['--mode', 'bogus'], () => undefined), 2)
+    assert.equal(await main(['--mode', 'loopback', '--verifier', 'bogus'], () => undefined), 2)
     assert.equal(await main([], () => undefined), 2)
   } finally {
     rmSync(dir, { recursive: true, force: true })

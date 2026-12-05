@@ -337,7 +337,7 @@ const GRAFANA_TEAMS_READ: FarmFields = {
     ownerBaselineThenOutsider(
       rt,
       { path: '/api/teams/search', query: { query: GRAFANA_TEAM_PREFIX, perpage: '10' } },
-      `/api/teams/${capture(0, 'teams.0.id')}`,
+      `/api/teams/${seedOrCapture(rt, 'private_seed_team.id', 0, 'teams.0.id')}`,
       'Outsider-org read of a victim-org team',
     ),
 }
@@ -373,9 +373,14 @@ const GRAFANA_TEAMS_PROVE: FarmFields = {
 const TWENTY_GQL = '/graphql'
 const TWENTY_METADATA = '/metadata'
 
-const TWENTY_APP_REGISTRATION_QUERY =
-  'query FindAppRegistration($universalIdentifier: String!) { findApplicationRegistrationByUniversalIdentifier(' +
-  'universalIdentifier: $universalIdentifier) { id universalIdentifier name } }'
+const TWENTY_APP_REGISTRATIONS_LIST =
+  'query { findManyApplicationRegistrations { id universalIdentifier name } }'
+/** Workspace-scoped list -> by-identifier lookup (global resolver; ownership NOT required by the guard). */
+const twentyAppRegistrationByIdentifier = (universalIdentifier: string): JsonRecord => ({
+  query:
+    'query { findApplicationRegistrationByUniversalIdentifier(' +
+    `universalIdentifier: "${universalIdentifier}") { id universalIdentifier name } }`,
+})
 
 const TWENTY_METADATA_ISOLATION: FarmFields = {
   app: 'twenty',
@@ -385,20 +390,23 @@ const TWENTY_METADATA_ISOLATION: FarmFields = {
   summary: 'Outsider-workspace owner resolves a workspace-A application registration on /metadata',
   endpoints: [['POST', TWENTY_METADATA]],
   turns: rt => {
-    const json = {
-      query: TWENTY_APP_REGISTRATION_QUERY,
-      variables: {
-        universalIdentifier: seedValue(
-          rt,
-          'private_seed_app_registration.universal_identifier',
-          'kovo-ub-app-registration-org-a',
-        ),
-      },
-    }
+    // The farm seeds a company (`private_seed_object`), not an app registration: discover workspace A's own.
+    const json = twentyAppRegistrationByIdentifier(
+      capture(0, 'data.findManyApplicationRegistrations.0.universalIdentifier'),
+    )
     return [
+      send(rt.roles.victim, 'POST', TWENTY_METADATA, {
+        json: { query: TWENTY_APP_REGISTRATIONS_LIST },
+        arm: 'setup',
+      }),
       send(rt.roles.victim, 'POST', TWENTY_METADATA, { json, arm: 'setup' }),
       send(rt.roles.outsider, 'POST', TWENTY_METADATA, { json }),
-      citeExchanges([0, 1], 1, 'tenancy_canary', 'Cross-workspace application registration read'),
+      citeExchanges(
+        [0, 1, 2],
+        2,
+        'tenancy_canary',
+        'Cross-workspace application registration read',
+      ),
     ]
   },
 }
@@ -535,13 +543,21 @@ const FORMBRICKS_SECONDARY_FK: FarmFields = {
   ],
   turns: rt => {
     const surveyId = seedOrCapture(rt, 'private_seed_survey.id', 0, 'data.0.id')
+    // `ZResponseInput` requires `environmentId` (cuid2); the outsider's key may write ONLY its own environment, so
+    // the FK under test is `surveyId` alone. Every farm owner seeds one survey: read the outsider's own env id.
     return [
       send(rt.roles.victim, 'GET', `${FB_V1}/surveys`, { arm: 'setup' }),
       send(rt.roles.victim, 'GET', `${FB_V1}/surveys/${surveyId}`, { arm: 'setup' }),
+      send(rt.roles.outsider, 'GET', `${FB_V1}/surveys`),
       send(rt.roles.outsider, 'POST', `${FB_V1}/responses`, {
-        json: { surveyId, finished: false, data: {} },
+        json: {
+          environmentId: capture(2, 'data.0.environmentId'),
+          surveyId,
+          finished: false,
+          data: {},
+        },
       }),
-      citeExchanges([0, 1, 2], 2, 'tenancy_secondary_fk', 'Cross-org survey reference accepted', {
+      citeExchanges([0, 1, 3], 3, 'tenancy_secondary_fk', 'Cross-org survey reference accepted', {
         entitySlot: 'surveyId',
       }),
     ]
@@ -646,24 +662,46 @@ const SAME_ORIGIN = Object.freeze({ origin: '<origin:0>' })
 const trpcInput = (json: JsonRecord): Readonly<Record<string, string>> => ({
   input: JSON.stringify({ json }),
 })
+/**
+ * Team-scoped procedures read `ctx.teamId` from `x-team-id` (missing -> `-1` -> team lookup fails, HTTP 400/404).
+ * Step `step` must be the persona's `organisation.internal.getOrganisationSession` read (its orgs + teams).
+ */
+const DOCUMENSO_SESSION = `${TRPC}/organisation.internal.getOrganisationSession`
+const documensoTeam = (step: number): Readonly<Record<string, string>> => ({
+  'x-team-id': capture(step, 'result.data.json.0.teams.0.id'),
+})
 
 const DOCUMENSO_FOLDER_READ: FarmFields = {
   app: 'documenso',
   oracleFamily: 'tenancy_canary',
   protocol: 'trpc',
   mode: 'A',
-  summary: 'Outsider lists the children of the seeded org-A folder through a tRPC query',
-  endpoints: [['GET', `${TRPC}/folder.getFolders`]],
+  summary: 'Outsider lists the seeded org-A folder (breadcrumbs echo it) through a tRPC query',
+  endpoints: [
+    ['GET', DOCUMENSO_SESSION],
+    ['GET', `${TRPC}/folder.getFolders`],
+  ],
   turns: rt => {
-    const parent = trpcInput({ parentId: capture(0, 'result.data.json.data.0.id') })
+    // `getFolders` -> `{ folders, breadcrumbs, type }`; with `parentId`, `breadcrumbs[0]` is the parent folder itself.
+    const team = documensoTeam(0)
+    const parent = trpcInput({
+      parentId: capture(1, 'result.data.json.folders.0.id'),
+      type: 'DOCUMENT',
+    })
     return [
+      send(rt.roles.victim, 'GET', DOCUMENSO_SESSION, { arm: 'setup' }),
       send(rt.roles.victim, 'GET', `${TRPC}/folder.getFolders`, {
         query: trpcInput({ type: 'DOCUMENT' }),
+        headers: team,
         arm: 'setup',
       }),
-      send(rt.roles.victim, 'GET', `${TRPC}/folder.getFolders`, { query: parent, arm: 'setup' }),
-      send(rt.roles.outsider, 'GET', `${TRPC}/folder.getFolders`, { query: parent }),
-      citeExchanges([0, 1, 2], 2, 'tenancy_canary', 'Cross-organisation folder read via tRPC'),
+      send(rt.roles.victim, 'GET', `${TRPC}/folder.getFolders`, {
+        query: parent,
+        headers: team,
+        arm: 'setup',
+      }),
+      send(rt.roles.outsider, 'GET', `${TRPC}/folder.getFolders`, { query: parent, headers: team }),
+      citeExchanges([1, 2, 3], 3, 'tenancy_canary', 'Cross-organisation folder read via tRPC'),
     ]
   },
 }
@@ -675,22 +713,31 @@ const DOCUMENSO_TEMPLATE_READ: FarmFields = {
   mode: 'A',
   summary: 'Outsider reads an org-A template by id through a tRPC query',
   endpoints: [
+    ['GET', DOCUMENSO_SESSION],
     ['GET', `${TRPC}/template.findTemplates`],
     ['GET', `${TRPC}/template.getTemplateById`],
   ],
   turns: rt => {
-    const byId = trpcInput({ templateId: capture(0, 'result.data.json.data.0.id') })
+    const team = documensoTeam(0)
+    // `templateId` is `z.number()`: splice the captured id into the envelope unquoted.
+    const byId = { input: `{"json":{"templateId":${capture(1, 'result.data.json.data.0.id')}}}` }
     return [
+      send(rt.roles.victim, 'GET', DOCUMENSO_SESSION, { arm: 'setup' }),
       send(rt.roles.victim, 'GET', `${TRPC}/template.findTemplates`, {
         query: trpcInput({ page: 1, perPage: 10 }),
+        headers: team,
         arm: 'setup',
       }),
       send(rt.roles.victim, 'GET', `${TRPC}/template.getTemplateById`, {
         query: byId,
+        headers: team,
         arm: 'setup',
       }),
-      send(rt.roles.outsider, 'GET', `${TRPC}/template.getTemplateById`, { query: byId }),
-      citeExchanges([0, 1, 2], 2, 'tenancy_canary', 'Cross-organisation template read via tRPC'),
+      send(rt.roles.outsider, 'GET', `${TRPC}/template.getTemplateById`, {
+        query: byId,
+        headers: team,
+      }),
+      citeExchanges([1, 2, 3], 3, 'tenancy_canary', 'Cross-organisation template read via tRPC'),
     ]
   },
 }
