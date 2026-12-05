@@ -11,11 +11,8 @@ import {
   normalizeOriginKey,
 } from '../../approval-pattern.ts'
 import type { LeaseMatchContext } from '../../approval-pattern.ts'
-import { resolveProfilePoolForRole } from '../../runtime/llm/model-settings.ts'
-import type { ResolvedModelProfile } from '../../runtime/llm/model-settings.ts'
-import { providerOptionsFor } from '../../provider-runtime-policy.ts'
-import { classifyProviderFailure, providerPool } from '../../runtime/llm/provider.ts'
-import type { ProviderFailureKind, TelemetryCallback, UsageCallback } from '../../runtime/llm/provider.ts'
+import { llmJudgePort } from '../../core/ports/llm-judge.ts'
+import type { LlmJudgeProfile, LlmJudgeStreamOptions, ProviderFailureKind, UsageCallback } from '../../core/ports/llm-judge.ts'
 import { redact } from '../../redact.ts'
 import type { NamedSecret } from '../../redact.ts'
 import {
@@ -134,7 +131,7 @@ export interface Tier3ApprovalInput {
   leaseAuthorizes?: ApprovalLeaseAuthorizer
   approvedPatterns?: readonly ApprovedEndpointPattern[]
   llmCall?: SafetyJudgeLlmCall
-  profiles?: readonly ResolvedModelProfile[]
+  profiles?: readonly LlmJudgeProfile[]
   signal?: AbortSignal
   secrets?: readonly NamedSecret[]
   onUsage?: UsageCallback
@@ -962,37 +959,22 @@ function detectRouteStructuralEscalationReason(input: {
 }
 
 export function createSafetyJudgeLlmCall(
-  profiles: readonly ResolvedModelProfile[],
-  options: {
-    runId?: string
-    signal?: AbortSignal
-    secrets?: readonly NamedSecret[]
-    onUsage?: UsageCallback
-    onTelemetry?: TelemetryCallback
-    fetch?: typeof fetch
-  } = {},
+  profiles: readonly LlmJudgeProfile[],
+  options: LlmJudgeStreamOptions = {},
 ): SafetyJudgeLlmCall {
   return async ({ systemPrompt, userPrompt }) => {
-    const routed = resolveProfilePoolForRole('fast', profiles)
-    const { models, model } = providerPool(
-      routed,
-      'approval-safety-judge',
-      providerOptionsFor(options.runId, 'fast', 'approval-safety-judge', {
-        profile: routed[0],
-        signal: options.signal,
-        secrets: options.secrets,
-        onUsage: options.onUsage,
-        onTelemetry: options.onTelemetry,
-        ...(options.fetch ? { fetch: options.fetch } : {}),
-        maxCalls: 1,
-        maxTransportRetries: 0,
-        thinkingLevel: 'off',
-      }),
-    )
-    const stream = models.stream(model, {
+    const port = llmJudgePort()
+    const stream = await port.openFastStream(profiles, 'approval-safety-judge', {
       systemPrompt: redact(systemPrompt, options.secrets),
       messages: [{ role: 'user', content: redact(userPrompt, options.secrets), timestamp: Date.now() }],
       tools: [],
+    }, {
+      runId: options.runId,
+      signal: options.signal,
+      secrets: options.secrets,
+      onUsage: options.onUsage,
+      onTelemetry: options.onTelemetry,
+      ...(options.fetch ? { fetch: options.fetch } : {}),
     })
     let text = ''
     for await (const event of stream) {
@@ -1003,7 +985,7 @@ export function createSafetyJudgeLlmCall(
     const result = await stream.result()
     if (result.stopReason === 'error') {
       const msg = result.errorMessage ?? 'Safety Judge provider stream failed.'
-      const typed = classifyProviderFailure(msg, { emitted: text.length > 0 })
+      const typed = port.classifyFailure(msg, { emitted: text.length > 0 })
       throw typed ?? new Error(msg)
     }
     if (!text && Array.isArray(result.content)) {
@@ -1622,7 +1604,7 @@ export async function evaluateTier3Approval(
       }
     } catch (err) {
       lastJudgeError = err
-      const providerErr = classifyProviderFailure(err)
+      const providerErr = llmJudgePort().classifyFailure(err)
       const elapsedMs = Date.now() - judgeStartedAt
       const canRetryTransient =
         attempt <= maxJudgeTransientRetries
@@ -1650,7 +1632,7 @@ export async function evaluateTier3Approval(
   }
 
   if (!parsed) {
-    const providerErr = lastWasInvalidResponse ? null : classifyProviderFailure(lastJudgeError)
+    const providerErr = lastWasInvalidResponse ? null : llmJudgePort().classifyFailure(lastJudgeError)
     const failSafeReason: ApprovalFailSafeReason = lastWasInvalidResponse
       ? 'judge_invalid_response'
       : providerErr
