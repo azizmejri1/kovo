@@ -201,6 +201,57 @@ test('10-seed concurrency-proof determinism: same seed -> byte-identical tape SH
   assert.equal(distinct.size, SEEDS.length, 'different seeds must explore different tapes')
 })
 
+/** Fixed one-call base policy (chaos wraps it); `verify_finding` is a verdict tool, `http_send` is not. */
+function oneCallPolicy(name: string): SynthPolicy {
+  return {
+    id: 'scripted',
+    plan: () => ({ kind: 'tool_calls', calls: [{ name, arguments: {} }], label: `one:${name}` }),
+  }
+}
+
+test('chaos-fuzzer at rate 1: a verdict retry is transport-delivered; verdictCalls counts only delivered calls', async () => {
+  const httpFaults = (t: SynthTelemetry) =>
+    Object.entries(t.faultsByKind)
+      .filter(([k]) => k.startsWith('http:'))
+      .reduce((n, [, v]) => n + v, 0)
+  for (let seed = 1; seed <= 16; seed += 1) {
+    const sid = `verdict-retry-${seed}`
+    server.registerSession(sid, {
+      seed,
+      policy: chaosFuzzerPolicy(oneCallPolicy('verify_finding'), { rate: 1 }),
+    })
+    const url = `${server.baseUrlFor(sid)}/responses`
+    const input = [{ role: 'user', content: 'synthetic defensive QA conversation' }]
+    // Attempt 0: rate 1 always draws an L1 fault, so no verdict call reaches the product and none may be counted.
+    assert.equal(await streamTurn(url, `kovo:run_${sid}:v9:a`, input, OFFERED_TOOLS), null)
+    const first = server.getTelemetry(sid)
+    assert.equal(first.verdictCalls, 0, `seed ${seed}: an L1-faulted verdict reply is not activity`)
+    // Attempt 1 (the product's single-profile retry hop): delivered end to end, L3 arg faults still allowed.
+    const delivered = await streamTurn(url, `kovo:run_${sid}:v9:a`, input, OFFERED_TOOLS)
+    assert.ok(delivered, `seed ${seed}: a verdict retry must complete its stream`)
+    const second = server.getTelemetry(sid)
+    assert.equal(
+      httpFaults(second),
+      httpFaults(first),
+      `seed ${seed}: no L1 fault on a verdict retry`,
+    )
+    assert.equal(
+      second.verdictCalls,
+      delivered.filter(c => c.name === 'verify_finding').length,
+      `seed ${seed}: verdictCalls must equal the verdict calls actually delivered`,
+    )
+    // Control: non-verdict turns keep full chaos on every attempt (failover / no-SSE regressions still surface).
+    const ctl = `verdict-retry-ctl-${seed}`
+    server.registerSession(ctl, {
+      seed,
+      policy: chaosFuzzerPolicy(oneCallPolicy('http_send'), { rate: 1 }),
+    })
+    const ctlUrl = `${server.baseUrlFor(ctl)}/responses`
+    for (let attempt = 0; attempt < 2; attempt += 1)
+      assert.equal(await streamTurn(ctlUrl, `kovo:run_${ctl}:v9:a`, input, OFFERED_TOOLS), null)
+  }
+})
+
 // ---------------------------------------------------------------------------------------------
 // Clean-twin zero-FP suite (full Execution, 2-profile failover pool)
 // ---------------------------------------------------------------------------------------------

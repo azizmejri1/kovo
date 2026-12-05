@@ -36,6 +36,8 @@ export interface CoverageLedger {
 export interface PolicyContext {
   readonly manifest?: SynthTargetManifest
   readonly coverage: CoverageLedger
+  /** Retry index of this exact request (`0` = first delivery; the server bumps it when the product re-sends it). */
+  readonly attempt?: number
 }
 
 export interface SynthPolicy {
@@ -401,22 +403,50 @@ function weightsFor(rate: number, n: number): number[] {
   return [Math.max(0, 1 - rate), ...Array.from({ length: n }, () => rate / n)]
 }
 
-/** Chaos fuzzer: wraps a base policy and layers seeded L1 HTTP, L2 SSE framing, and L3 argument faults. */
+/** L2 faults whose stream never reaches `response.completed` (the product must retry the turn). */
+const DELIVERY_BREAKING_SSE = new Set<SseFault['kind']>([
+  'incomplete_truncated',
+  'midstream_failed',
+  'midstream_error',
+  'tcp_reset',
+  'idle_stall',
+])
+
+function carriesVerdict(reply: PlannedSynthReply, view: SynthRequestView, ctx: PolicyContext) {
+  if (reply.kind !== 'tool_calls') return false
+  return reply.calls.some(c => {
+    const offered = view.tools.find(t => t.name === c.name)
+    return offered !== undefined && isVerdictTool(offered, ctx.manifest)
+  })
+}
+
+/**
+ * Chaos fuzzer: wraps a base policy and layers seeded L1 HTTP, L2 SSE framing, and L3 argument faults.
+ *
+ * Verdict delivery guarantee: the first delivery of a verdict-bearing turn may take any fault, but its retry
+ * (`ctx.attempt > 0`) draws no L1 fault and only L2 framing faults that still complete the stream. Otherwise a
+ * seed that faults both single-profile hops of every verdict turn never reaches the kernel, and the clean-twin
+ * stress is vacuous (I1) through the fuzzer's own doing. Non-verdict turns keep full chaos on every attempt (so
+ * failover / no-SSE regressions still surface), and L3 argument faults still apply to verdict retries.
+ */
 export function chaosFuzzerPolicy(base: SynthPolicy, options: ChaosOptions = {}): SynthPolicy {
   const rate = Math.min(1, Math.max(0, options.rate ?? 0.25))
   const http = httpFaults(options)
   const sse = sseFaults(options)
+  const deliveringSse = sse.filter(f => !DELIVERY_BREAKING_SSE.has(f.kind))
   return {
     id: 'chaos-fuzzer',
     plan(view, tape, ctx) {
       const reply = base.plan(view, tape, ctx)
-      const h = tape.weighted('fault.http', weightsFor(rate, http.length))
-      const s = h === 0 ? tape.weighted('fault.sse', weightsFor(rate, sse.length)) : 0
+      const verdictRetry = (ctx.attempt ?? 0) > 0 && carriesVerdict(reply, view, ctx)
+      const sseKinds = verdictRetry ? deliveringSse : sse
+      const h = verdictRetry ? 0 : tape.weighted('fault.http', weightsFor(rate, http.length))
+      const s = h === 0 ? tape.weighted('fault.sse', weightsFor(rate, sseKinds.length)) : 0
       const hasCalls = reply.kind === 'tool_calls' && reply.calls.some(c => c.name !== SETTLE_TOOL)
       const a = hasCalls ? tape.weighted('fault.arg', weightsFor(rate, ARG_FAULT_KINDS.length)) : 0
       const faults: FaultPlan = {
         ...(h > 0 ? { http: http[h - 1] } : {}),
-        ...(s > 0 ? { sse: sse[s - 1] } : {}),
+        ...(s > 0 ? { sse: sseKinds[s - 1] } : {}),
         ...(a > 0 ? { arg: ARG_FAULT_KINDS[a - 1] } : {}),
       }
       return Object.keys(faults).length > 0

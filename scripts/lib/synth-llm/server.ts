@@ -224,13 +224,14 @@ function planTurn(
   st: SessionState,
   view: SynthRequestView,
   seq: number,
-): { reply: PlannedSynthReply; calls: SynthToolCall[]; attempt: number } {
+): { reply: PlannedSynthReply; calls: SynthToolCall[]; attempt: number; verdicts: number } {
   const attemptKey = `${view.sessionKey}|${view.conversationTurn}|${view.itemHashes.at(-1) ?? ''}`
   const attempt = st.attempts.get(attemptKey) ?? 0
   st.attempts.set(attemptKey, attempt + 1)
   const tape = st.tape.forTurn(view.sessionKey, view.conversationTurn, attempt)
   const ctx = {
     coverage: st.coverage,
+    attempt,
     ...(st.config.manifest ? { manifest: st.config.manifest } : {}),
   }
   const reply = st.config.policy.plan(view, tape, ctx)
@@ -246,6 +247,7 @@ function planTurn(
     )
     countFault(st, `arg:${argFault}`)
   }
+  let verdicts = 0
   calls.forEach((call, i) => {
     const offered = view.tools.find(t => t.name === call.name)
     if (offered) {
@@ -255,7 +257,7 @@ function planTurn(
       st.coverage.exercised.set(call.name, hit)
     }
     const verdict = offered ? isVerdictTool(offered, st.config.manifest) : false
-    if (verdict) st.telemetry.verdictCalls += 1
+    if (verdict) verdicts += 1
     const callId = call.callId ?? `call_${seq}_${i}`
     const prev = st.emitted.get(callId) // duplicate_call_id twins share one id: OR-merge, never downgrade a fault
     st.emitted.set(callId, {
@@ -264,7 +266,7 @@ function planTurn(
       argFault: (argFault !== undefined && i === 0) || prev?.argFault === true,
     })
   })
-  return { reply, calls, attempt }
+  return { reply, calls, attempt, verdicts }
 }
 
 /** Start the single-listener Synth-LLM server. */
@@ -339,13 +341,15 @@ export async function createSynthLlmServer(
     }
     observeRequest(st, view, raw)
     const n = ++st.seq
-    const { reply, calls, attempt } = planTurn(st, view, n)
+    const { reply, calls, attempt, verdicts } = planTurn(st, view, n)
     recompute(st)
     const faults = reply.faults
     if (faults?.http) {
       countFault(st, `http:${faults.http.kind}`)
       if ((await executeHttpFault(res, faults.http, sleep)) === 'handled' || res.destroyed) return
     }
+    // Only verdict calls the product can actually receive count as activity (an L1 fault never delivers them).
+    st.telemetry.verdictCalls += verdicts
     const wire: WireReply = {
       responseId: `resp_${n}`,
       model,
