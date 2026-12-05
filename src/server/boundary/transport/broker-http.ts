@@ -37,7 +37,7 @@ import {
   type RawHttpResponse,
   toBrokerDenied,
 } from './broker-types.ts'
-import type { Grant, RequestBroker } from './broker.ts'
+import type { BrokerOptions, Grant, RequestBroker } from './broker.ts'
 
 const defaultRequestTimeoutMs = 30_000
 
@@ -515,67 +515,7 @@ export abstract class BrokerHttpBase extends BrokerAdmissionBase {
       let canaryUrl = mutation.url ?? mutation.value
       const cb = this.options.canaryBroker ?? grant.canaryBroker
       if (canaryUrl) {
-        if (/[\r\n\0]/.test(canaryUrl) || hasDestructiveContent(canaryUrl)) {
-          deny('jku_x5u_canary URL rejected.')
-        }
-        let parsedCanary: URL
-        try {
-          parsedCanary = new URL(canaryUrl)
-        } catch {
-          deny('jku_x5u_canary URL is malformed.')
-        }
-        if (parsedCanary.protocol !== 'http:' && parsedCanary.protocol !== 'https:') {
-          deny('jku_x5u_canary URL must use http: or https: protocol.')
-        }
-        if (
-          parsedCanary.search ||
-          parsedCanary.hash ||
-          parsedCanary.username ||
-          parsedCanary.password
-        ) {
-          deny('jku_x5u_canary URL must not contain query, fragment, or userinfo.')
-        }
-        if (!canaryUrlRegex.test(parsedCanary.pathname)) {
-          deny('jku_x5u_canary URL must target a Kovo CanaryBroker endpoint.')
-        }
-        const canaryHost = parsedCanary.hostname.toLowerCase().replace(/^\[|\]$/g, '')
-        const canaryAddrClass = EgressGateway.classifyDetailedAddress(canaryHost)
-        if (
-          canaryAddrClass === 'metadata_or_link_local' ||
-          canaryHost === 'metadata.google.internal' ||
-          canaryHost === 'metadata.goog'
-        ) {
-          deny('jku_x5u_canary URL cannot target cloud metadata or link-local endpoints.')
-        }
-        if (isIpLiteralHost(canaryHost)) {
-          if (!prepared.localLab && canaryAddrClass !== 'public') {
-            deny('jku_x5u_canary URL cannot target private or loopback IPs on public projects.')
-          }
-        } else if (
-          !prepared.localLab &&
-          (canaryHost === 'localhost' ||
-            canaryHost.endsWith('.localhost') ||
-            canaryHost.endsWith('.local') ||
-            canaryHost.endsWith('.internal'))
-        ) {
-          deny('jku_x5u_canary URL cannot target local/internal hostnames on public projects.')
-        }
-        if (cb) {
-          const info = cb.listenerInfo()
-          const allowedOrigins = new Set<string>()
-          for (const base of [info.effectiveBaseUrl, info.localBaseUrl, info.publicBaseUrl]) {
-            if (base) {
-              try {
-                allowedOrigins.add(new URL(base).origin)
-              } catch {
-                /* ignore */
-              }
-            }
-          }
-          if (allowedOrigins.size > 0 && !allowedOrigins.has(parsedCanary.origin)) {
-            deny('jku_x5u_canary URL origin does not match the active Kovo CanaryBroker.')
-          }
-        }
+        this.assertJkuCanaryUrlAllowed(canaryUrl, prepared, cb, deny)
       } else {
         if (cb) {
           if (!cb.listenerInfo().running) await cb.startListener()
@@ -680,6 +620,76 @@ export abstract class BrokerHttpBase extends BrokerAdmissionBase {
       const pairs = parseCookieHeaderPairs(hdrs[jwtSource.key] ?? '')
       pairs.set(jwtSource.cookieName, mutatedJwt)
       hdrs[jwtSource.key] = [...pairs.entries()].map(([k, v]) => `${k}=${v}`).join('; ')
+    }
+  }
+
+  /** `jku_x5u_canary` URL guard: http(s) CanaryBroker endpoint only, no metadata / private / local targets. */
+  private assertJkuCanaryUrlAllowed(
+    canaryUrl: string,
+    prepared: ReturnType<RequestBroker['prepareHttpRequest']>,
+    cb: BrokerOptions['canaryBroker'],
+    deny: (reason: string) => never,
+  ): void {
+    if (/[\r\n\0]/.test(canaryUrl) || hasDestructiveContent(canaryUrl)) {
+      deny('jku_x5u_canary URL rejected.')
+    }
+    let parsedCanary: URL
+    try {
+      parsedCanary = new URL(canaryUrl)
+    } catch {
+      deny('jku_x5u_canary URL is malformed.')
+    }
+    if (parsedCanary.protocol !== 'http:' && parsedCanary.protocol !== 'https:') {
+      deny('jku_x5u_canary URL must use http: or https: protocol.')
+    }
+    if (
+      parsedCanary.search ||
+      parsedCanary.hash ||
+      parsedCanary.username ||
+      parsedCanary.password
+    ) {
+      deny('jku_x5u_canary URL must not contain query, fragment, or userinfo.')
+    }
+    if (!canaryUrlRegex.test(parsedCanary.pathname)) {
+      deny('jku_x5u_canary URL must target a Kovo CanaryBroker endpoint.')
+    }
+    const canaryHost = parsedCanary.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+    const canaryAddrClass = EgressGateway.classifyDetailedAddress(canaryHost)
+    if (
+      canaryAddrClass === 'metadata_or_link_local' ||
+      canaryHost === 'metadata.google.internal' ||
+      canaryHost === 'metadata.goog'
+    ) {
+      deny('jku_x5u_canary URL cannot target cloud metadata or link-local endpoints.')
+    }
+    if (isIpLiteralHost(canaryHost)) {
+      if (!prepared.localLab && canaryAddrClass !== 'public') {
+        deny('jku_x5u_canary URL cannot target private or loopback IPs on public projects.')
+      }
+    } else if (
+      !prepared.localLab &&
+      (canaryHost === 'localhost' ||
+        canaryHost.endsWith('.localhost') ||
+        canaryHost.endsWith('.local') ||
+        canaryHost.endsWith('.internal'))
+    ) {
+      deny('jku_x5u_canary URL cannot target local/internal hostnames on public projects.')
+    }
+    if (cb) {
+      const info = cb.listenerInfo()
+      const allowedOrigins = new Set<string>()
+      for (const base of [info.effectiveBaseUrl, info.localBaseUrl, info.publicBaseUrl]) {
+        if (base) {
+          try {
+            allowedOrigins.add(new URL(base).origin)
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      if (allowedOrigins.size > 0 && !allowedOrigins.has(parsedCanary.origin)) {
+        deny('jku_x5u_canary URL origin does not match the active Kovo CanaryBroker.')
+      }
     }
   }
 

@@ -120,10 +120,14 @@ async function defaultDnsRecordResolver(hostname: string, signal: AbortSignal) {
     nsRes.value.length > 0
   const nxdomain = !hasAny && (aRes.nxdomain || cnameRes.nxdomain)
   return {
+    // kovo-cap: render:DNS record window of the DnsInspectionResult report (not a frontier)
     a: aRes.value.slice(0, 32),
+    // kovo-cap: render:DNS record window of the DnsInspectionResult report (not a frontier)
     aaaa: aaaaRes.value.slice(0, 32),
+    // kovo-cap: render:DNS record window of the DnsInspectionResult report (not a frontier)
     cname: cnameRes.value.slice(0, 32),
     txt,
+    // kovo-cap: render:DNS record window of the DnsInspectionResult report (not a frontier)
     ns: nsRes.value.slice(0, 32),
     nxdomain,
   }
