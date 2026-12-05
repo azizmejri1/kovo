@@ -1,20 +1,24 @@
 /**
- * C17 Move 1 — structured `WorkingSetMemo` pinned across branch compaction folds (Seam Edge C17-E3).
+ * C17 Move 1 / C22 — structured `WorkingSetMemo` pinned across context folds (Seam Edge C17-E3).
  *
- * Branch tail compaction (`branch-compaction.ts`) folds older assistant(toolCall)/tool(toolResult) turns into one summary
- * message. Before this memo, a fold kept only the recorded exchange index, so Flash forgot which files/lines it had already
- * audited, the response shapes it had mapped, the tenant/entity IDs it had discovered, and its own prose deductions. The
- * memo extracts those facts STRUCTURALLY (tool names, argument keys, and parsed result JSON — zero semantic regexes or
- * wordlists), merges them with the memo carried by an earlier summary, and renders one bounded marker line that the next
- * fold re-parses, so the working set survives any number of compactions.
+ * The context fold (`context-compactor.ts`) replaces older assistant(toolCall)/tool(toolResult) turns with one summary
+ * message. Without this memo a fold kept only a lossy headline, so Flash forgot which files/lines it had already audited,
+ * the response shapes it had mapped, the tenant/entity IDs it had discovered, the `scriptRunId -> hostExchangeIds` runs it
+ * could cite, and its own prose deductions. The memo extracts those facts STRUCTURALLY from EVERY (parallel) tool result of
+ * a folded turn (tool names, argument keys, and parsed result JSON — zero semantic regexes or wordlists) and merges them
+ * into the memo carried from earlier folds, so the working set survives any number of compactions.
  *
  * Bounded by construction: every section keeps its most recent entries under `WORKING_SET_MEMO_BUDGET` (run-safety
- * budgets; each entry clipped with a `...` marker), so the rendered line stays a few KB regardless of branch length. Entries
- * aged out or skipped by a bound are tallied in `omitted`, which renders with the memo (never a silent drop). Values come only from model-visible tool results (already redacted by the
- * tool layer) and the model's own prose; nothing new is exposed.
+ * budgets; each entry clipped with a `...` marker), and `renderWorkingSetSummary` fits the whole summary into ONE
+ * priority-ordered `maxChars` budget (pinned receipts -> anomaly receipts -> scriptRuns -> exchange index -> entityIds ->
+ * schemaShapes -> deductions -> sourceNotes). Entries aged out or skipped by a bound are tallied in `omitted`, which
+ * renders with the summary (never a silent drop). Values come only from model-visible tool results (already redacted by
+ * the tool layer) and the model's own prose; nothing new is exposed.
  */
 import { safeJsonParse } from '../core/ports/store-primitives.ts'
 import { WORKING_SET_MEMO_BUDGET as B } from '../run-safety-budgets.ts'
+import { cleanUrl, decodeAssistantTurn, type AssistantToolCall } from './branch-compaction.ts'
+import type { ContextMessage } from './context-fork.ts'
 import { isSourceCallTool } from './source-call-budgets.ts'
 
 /** One paired tool call (+ parsed result) or one assistant prose block observed in the folded delta. */
@@ -29,12 +33,13 @@ export type WorkingSetObservation =
     }
   | { readonly kind: 'text'; readonly text: string }
 
-type WorkingSetSection = 'sourceNotes' | 'deductions' | 'schemaShapes' | 'entityIds'
+type WorkingSetSection = 'sourceNotes' | 'deductions' | 'schemaShapes' | 'entityIds' | 'scriptRuns'
 const SECTIONS: readonly WorkingSetSection[] = [
   'sourceNotes',
   'deductions',
   'schemaShapes',
   'entityIds',
+  'scriptRuns',
 ]
 
 export interface WorkingSetMemo {
@@ -46,18 +51,20 @@ export interface WorkingSetMemo {
   readonly schemaShapes: readonly string[]
   /** Discovered tenant/entity identifiers (`key=value`) from response bodies. */
   readonly entityIds: readonly string[]
+  /** Recorded sandbox runs (`scriptRunId -> [hostExchangeId,...]`), citable in `verify_finding` after the fold. */
+  readonly scriptRuns: readonly string[]
   /** Cumulative entries aged out of / skipped by a `WORKING_SET_MEMO_BUDGET` bound, per section (rendered when non-zero). */
   readonly omitted: Readonly<Record<WorkingSetSection, number>>
 }
 
-const MEMO_MARKER =
-  'Working-set memo (audited source, deductions, response shapes, entity IDs; pinned across compactions): '
 const SECTION_CAPS: Readonly<Record<WorkingSetSection, readonly [entries: number, chars: number]>> =
   {
     sourceNotes: [B.sourceNotes, B.noteChars],
     deductions: [B.deductions, B.deductionChars],
     schemaShapes: [B.schemaShapes, B.noteChars],
     entityIds: [B.entityIds, B.noteChars],
+    // A run line lists its host exchange IDs, so it gets the long-entry clip (IDs also stay pinned in the exchange index).
+    scriptRuns: [B.entityIds, B.deductionChars],
   }
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
@@ -171,6 +178,16 @@ function wireFactsOf(
   }
 }
 
+/** `run_sandbox_script` result -> `scriptRunId -> [hostExchangeIds]` (null when the result carries no run id). */
+function scriptRunOf(result: unknown): string | null {
+  if (!isRecord(result) || typeof result.scriptRunId !== 'string' || !result.scriptRunId.trim())
+    return null
+  const ids = Array.isArray(result.hostExchangeIds)
+    ? result.hostExchangeIds.filter((x): x is string => typeof x === 'string')
+    : []
+  return clip(`${result.scriptRunId.trim()} -> [${ids.join(',')}]`, B.deductionChars)
+}
+
 /** Recency-ordered merge: re-sighted entries move to the end; the oldest overflow ages out (and is counted). */
 function mergeRecent(
   prior: readonly string[],
@@ -196,6 +213,7 @@ export function buildWorkingSetMemo(
     deductions: [],
     schemaShapes: [],
     entityIds: [],
+    scriptRuns: [],
   }
   let idsSkipped = 0
   for (const o of observations) {
@@ -205,6 +223,8 @@ export function buildWorkingSetMemo(
       continue
     }
     const wire = wireFactsOf(o.args, o.result, o.url)
+    const run = scriptRunOf(o.result)
+    if (run) fresh.scriptRuns.push(run)
     if (wire.shape) fresh.schemaShapes.push(wire.shape)
     fresh.entityIds.push(...wire.ids)
     idsSkipped += wire.idsSkipped
@@ -223,50 +243,132 @@ export function buildWorkingSetMemo(
   return { ...sections, omitted }
 }
 
-const stringList = (
-  v: unknown,
-  [max, chars]: readonly [number, number],
-): { list: string[]; dropped: number } => {
-  const all = Array.isArray(v)
-    ? v.filter((x): x is string => typeof x === 'string' && x.length > 0).map(x => clip(x, chars))
-    : []
-  return { list: all.slice(-max), dropped: Math.max(0, all.length - max) }
-}
-const countOf = (v: unknown): number =>
-  typeof v === 'number' && Number.isSafeInteger(v) && v > 0 ? v : 0
-
-/** Re-parse the memo marker line of an earlier compaction summary (undefined when absent or malformed). */
-export function parseWorkingSetMemo(content: string): WorkingSetMemo | undefined {
-  const at = content.indexOf(MEMO_MARKER)
-  if (at < 0) return undefined
-  const parsed = safeJsonParse<unknown>(
-    content.slice(at + MEMO_MARKER.length).split('\n', 1)[0] ?? '',
-    undefined,
-  )
-  if (!isRecord(parsed)) return undefined
-  const priorOmitted = isRecord(parsed.omitted) ? parsed.omitted : {}
-  const sections = {} as Record<WorkingSetSection, string[]>
-  const omitted = {} as Record<WorkingSetSection, number>
-  for (const key of SECTIONS) {
-    const { list, dropped } = stringList(parsed[key], SECTION_CAPS[key])
-    sections[key] = list
-    omitted[key] = countOf(priorOmitted[key]) + dropped
+/**
+ * Paired tool calls (+ parsed results) and assistant prose of a folded message run, in order — EVERY parallel tool
+ * result of a turn (not just the first), and the prose of turns that also issued tool calls.
+ */
+export function workingSetObservationsOf(
+  messages: readonly ContextMessage[],
+): WorkingSetObservation[] {
+  const calls = new Map<string, AssistantToolCall>()
+  const out: WorkingSetObservation[] = []
+  for (const msg of messages) {
+    const turn = decodeAssistantTurn(msg)
+    if (turn) {
+      if (turn.text) out.push({ kind: 'text', text: turn.text })
+      for (const c of turn.calls) calls.set(c.id, c)
+      continue
+    }
+    const call = msg.role === 'tool' && msg.name ? calls.get(msg.name) : undefined
+    if (!call) continue
+    const url = cleanUrl(call.arguments.origin, call.arguments.path ?? call.arguments.url)
+    const result = safeJsonParse<unknown>(msg.content, undefined)
+    out.push({
+      kind: 'call',
+      tool: call.tool,
+      args: call.arguments,
+      result,
+      ...(url ? { url } : {}),
+    })
   }
-  return { ...sections, omitted }
+  return out
 }
 
-/** One marker line for the compaction summary (with the non-zero `omitted` tallies); undefined when the memo is empty. */
-export function renderWorkingSetMemo(memo: WorkingSetMemo): string | undefined {
-  const sections = SECTIONS.filter(key => memo[key].length > 0).map(
-    key => [key, memo[key]] as const,
-  )
-  if (sections.length === 0) return undefined
-  const omitted = SECTIONS.filter(key => memo.omitted[key] > 0).map(
-    key => [key, memo.omitted[key]] as const,
-  )
-  const payload = {
-    ...Object.fromEntries(sections),
-    ...(omitted.length > 0 ? { omitted: Object.fromEntries(omitted) } : {}),
-  }
-  return `${MEMO_MARKER}${JSON.stringify(payload)}`
+/** Summary sections in budget priority order (highest first). */
+export const SUMMARY_PRIORITY = [
+  'pinnedExchanges',
+  'anomalyReceipts',
+  'scriptRuns',
+  'exchanges',
+  'entityIds',
+  'schemaShapes',
+  'deductions',
+  'sourceNotes',
+] as const
+export type SummarySection = (typeof SUMMARY_PRIORITY)[number]
+
+const SUMMARY_LABELS: Readonly<Record<SummarySection, string>> = {
+  pinnedExchanges: 'Pinned evidence receipts (verdict-cited or scriptRun-recorded; cite verbatim)',
+  anomalyReceipts: 'Anomaly receipts (5xx or 2xx on a mutating method; cite verbatim)',
+  scriptRuns:
+    'Recorded sandbox runs (scriptRunId -> hostExchangeIds; cite verbatim in verify_finding)',
+  exchanges: 'Recorded exchange index (oldest->newest; cite these exchangeIds verbatim)',
+  entityIds: 'Discovered entity IDs',
+  schemaShapes: 'Mapped response shapes',
+  deductions: 'Your earlier deductions',
+  sourceNotes: 'Audited source locations (do not re-read unless needed)',
 }
+const OMITTED_LABEL = 'Omitted entries (counted, not shown; re-run to recover)'
+/** Upper bound of the omitted-tally payload (every section at the largest count). */
+const OMITTED_LINE_MAX_PAYLOAD = JSON.stringify(
+  Object.fromEntries(SUMMARY_PRIORITY.map(k => [k, Number.MAX_SAFE_INTEGER])),
+)
+
+export interface WorkingSetSummaryInput {
+  readonly memo: WorkingSetMemo
+  /** Rendered exchange-index rows, chronological. */
+  readonly pinnedExchanges: readonly string[]
+  readonly anomalyReceipts: readonly string[]
+  readonly exchanges: readonly string[]
+}
+
+export interface WorkingSetSummary {
+  readonly lines: readonly string[]
+  /** Entries that fit the budget, per section (chronological). */
+  readonly kept: Readonly<Record<SummarySection, readonly string[]>>
+  /** Cumulative aged-out tallies plus entries this render's budget skipped, per section. */
+  readonly omitted: Readonly<Partial<Record<SummarySection, number>>>
+}
+
+/**
+ * Fit the whole fold summary into ONE `maxChars` budget in {@link SUMMARY_PRIORITY} order. Within a section the newest
+ * entries win (oldest skipped first); every skipped entry is counted in `omitted` and rendered on its own line.
+ */
+export function renderWorkingSetSummary(
+  input: WorkingSetSummaryInput,
+  maxChars: number,
+): WorkingSetSummary {
+  const source: Record<SummarySection, readonly string[]> = {
+    pinnedExchanges: input.pinnedExchanges,
+    anomalyReceipts: input.anomalyReceipts,
+    scriptRuns: input.memo.scriptRuns,
+    exchanges: input.exchanges,
+    entityIds: input.memo.entityIds,
+    schemaShapes: input.memo.schemaShapes,
+    deductions: input.memo.deductions,
+    sourceNotes: input.memo.sourceNotes,
+  }
+  // Reserve room for the omitted-tally line so the summary never overruns its budget.
+  const reserve = OMITTED_LABEL.length + OMITTED_LINE_MAX_PAYLOAD.length + 2
+  let remaining = Math.max(0, Math.floor(maxChars) - reserve)
+  const kept = {} as Record<SummarySection, readonly string[]>
+  const omitted: Partial<Record<SummarySection, number>> = {}
+  const lines: string[] = []
+  for (const key of SUMMARY_PRIORITY) {
+    const all = source[key]
+    const header = SUMMARY_LABELS[key].length + 4
+    let take = 0
+    let used = header
+    for (let i = all.length - 1; i >= 0; i -= 1) {
+      const cost = JSON.stringify(all[i]).length + 1
+      if (used + cost > remaining) break
+      used += cost
+      take += 1
+    }
+    const list = all.slice(all.length - take)
+    kept[key] = list
+    const aged = isMemoSection(key) ? input.memo.omitted[key] : 0
+    if (all.length - take + aged > 0) omitted[key] = all.length - take + aged
+    if (list.length === 0) continue
+    remaining -= used
+    lines.push(`${SUMMARY_LABELS[key]}: ${JSON.stringify(list)}`)
+  }
+  if (Object.keys(omitted).length > 0) lines.push(`${OMITTED_LABEL}: ${JSON.stringify(omitted)}`)
+  return { lines, kept, omitted }
+}
+
+const isMemoSection = (key: SummarySection): key is WorkingSetSection =>
+  (SECTIONS as readonly string[]).includes(key)
+
+/** Empty memo (first fold). */
+export const emptyWorkingSetMemo = (): WorkingSetMemo => buildWorkingSetMemo(undefined, [])
