@@ -1520,6 +1520,71 @@ describe('R3-10b repeat-patch tripwire, deletion-debt audit and broker load poli
     assert.ok(repoParsed.netServerLoc.streams.length >= 1)
   })
 
+  test('R3-10b.2b: parallel-pulse.sh survives >128 KiB R3-10 payloads and excludes shallow-clone boundary commits', (t) => {
+    // Class guard for CI depth-1 checkouts: the grafted HEAD "diff" is the whole tree, which used to
+    // escalate every source file and overflow the per-argv-string cap (E2BIG -> empty stdout, exit 0).
+    const repo = makeTempDir(t, 'kovo-r3-10b-shallow-')
+    initTempGitRepo(repo)
+    mkdirSync(join(repo, 'src', 'server'), { recursive: true })
+    const moduleCount = 600
+    const modulePath = (i: number) =>
+      join(repo, 'src', 'server', `pulse-payload-module-${String(i).padStart(4, '0')}-padding-name.ts`)
+    for (let i = 0; i < moduleCount; i += 1) writeFileSync(modulePath(i), `export const v${i} = ${i}\n`)
+    git(repo, ['add', '-A'])
+    git(repo, ['commit', '-q', '-m', 'feat: seed server modules'])
+    for (let i = 0; i < moduleCount; i += 1) {
+      writeFileSync(modulePath(i), `export const v${i} = ${i + 1}\nexport const w${i} = ${i}\n`)
+    }
+    git(repo, ['add', '-A'])
+    git(repo, ['commit', '-q', '-m', 'fix: patch every server module\n\nFixes: R3-01, R3-02'])
+    const fixSha = git(repo, ['rev-parse', '--short=7', 'HEAD'])
+
+    // Full history: every module legitimately escalates (2 cross-round IDs) and the payload exceeds 128 KiB.
+    const full = runPulse(repo, ['--json'])
+    assert.equal(full.status, 0, full.stderr)
+    assert.ok(full.stdout.length > 128 * 1024, `payload must exceed the argv cap, got ${full.stdout.length} bytes`)
+    const fullParsed = JSON.parse(full.stdout) as PulseJsonOutput
+    assert.equal(fullParsed.repeatPatchEscalations.length, moduleCount)
+    assert.equal(fullParsed.netServerLoc.streams.length, 2)
+    assert.equal(fullParsed.netServerLoc.totalAdded, moduleCount * 3)
+    const fullText = runPulse(repo, [])
+    assert.equal(fullText.status, 0, fullText.stderr)
+    assert.equal(fullText.stdout.match(/^ESCALATE ARCHITECTURE MOVE: /gm)?.length, moduleCount)
+
+    const shallowClone = (depth: number): string => {
+      const dir = join(makeTempDir(t, `kovo-r3-10b-depth${depth}-`), 'clone')
+      execFileSync('git', ['clone', '-q', '--depth', String(depth), '--branch', 'main', `file://${repo}`, dir], {
+        stdio: 'ignore',
+      })
+      return dir
+    }
+
+    // Depth 1: HEAD is the grafted boundary -> no patch history to attribute, nothing escalates.
+    const depth1 = shallowClone(1)
+    const d1 = runPulse(depth1, ['--json'])
+    assert.equal(d1.status, 0, d1.stderr)
+    const d1Parsed = JSON.parse(d1.stdout) as PulseJsonOutput & {
+      shallowHistory: { shallow: boolean; skippedBoundaryCommits: string[] }
+    }
+    assert.equal(d1Parsed.repeatPatchEscalations.length, 0)
+    assert.equal(d1Parsed.netServerLoc.streams.length, 0)
+    assert.equal(d1Parsed.netServerLoc.totalAdded, 0)
+    assert.deepEqual(d1Parsed.shallowHistory, { shallow: true, skippedBoundaryCommits: [fixSha] })
+    const d1Text = runPulse(depth1, [])
+    assert.equal(d1Text.status, 0, d1Text.stderr)
+    assert.match(d1Text.stdout, /WARN shallow clone: 1 grafted boundary commit\(s\) excluded/)
+    assert.doesNotMatch(d1Text.stdout, /ESCALATE ARCHITECTURE MOVE/)
+
+    // Depth 2: only the seed commit is grafted; the real fix commit keeps its true diff and escalations.
+    const d2 = runPulse(shallowClone(2), ['--json'])
+    assert.equal(d2.status, 0, d2.stderr)
+    const d2Parsed = JSON.parse(d2.stdout) as PulseJsonOutput
+    assert.equal(d2Parsed.repeatPatchEscalations.length, moduleCount)
+    assert.deepEqual(d2Parsed.netServerLoc.streams.map(s => s.sha), [fixSha])
+    assert.equal(d2Parsed.netServerLoc.totalAdded, moduleCount * 2)
+    assert.equal(d2Parsed.netServerLoc.totalDeleted, moduleCount)
+  })
+
   // ---------------------------------------------------------------------------
   // 3. Stage-2 broker.ts legacy bucket retirement behavioral guard
   // ---------------------------------------------------------------------------
