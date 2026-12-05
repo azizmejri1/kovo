@@ -24,10 +24,13 @@
  *  - reserve: interactive nodes (`local`) keep 25% of cores + 16 GiB RAM for the desktop, IDE,
  *    browser, and other rooms. Headless nodes keep 15% of cores + 6 GiB (up to 85% utilization).
  *  - effectiveFreeRatio = min(freeCpuRatio, freeRamRatio) after subtracting BOTH the live load1 /
- *    used RAM AND the predicted cost of jobs already in flight on that node.
+ *    used RAM AND the predicted cost of jobs already in flight on that node. Probed heavy processes
+ *    the caller does not track as in-flight jobs (other rooms / batches) each reserve
+ *    HEAVY_PROC_BURST_CORES; CPU uses max(load1, that burst reserve), so idle-but-active workers
+ *    (e.g. 20 `claude` sessions waiting on the API at load ~0) still count against the node.
  *  - filter: online + capabilities (requiresClaude / requiresDocker / requiresKvm) + the job fits in
  *    the free cores/RAM (clamped to node capacity, so an oversized job still runs on an idle node).
- *  - pick the highest effectiveFreeRatio. If every capable node is below MIN_HEADROOM (15%), return
+ *  - pick the highest effectiveFreeRatio (ties -> fewest active slots, then fewest in-flight cores). If every capable node is below MIN_HEADROOM (15%), return
  *    { action: 'wait', reason: 'pool_saturated', bestHeadroom }. That is admission backpressure.
  *
  * CLI:
@@ -84,6 +87,8 @@ export const JOB_PROFILES = Object.freeze({
   generic: profile(1, 2, 1),
 })
 export const DEFAULT_JOB_KIND = 'generic'
+/** Burst cores reserved per probed heavy process not tracked in flight (a settled coding worker's residual). */
+export const HEAVY_PROC_BURST_CORES = JOB_PROFILES['coding-worker'].cores * INFLIGHT_RESIDUAL
 
 export const DEFAULT_POOL = Object.freeze([
   Object.freeze({ name: 'local', local: true, interactive: true }),
@@ -402,13 +407,19 @@ function reserveFor(node) {
 const clamp01 = (v) => (Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0)
 const round = (v, d = 3) => Math.round(v * 10 ** d) / 10 ** d
 
-/** Headroom of one node after its reserve, live load, and predicted in-flight cost ({ cores, ramGb }). */
+/**
+ * Headroom of one node after its reserve, live load, predicted in-flight cost ({ cores, ramGb, jobs }),
+ * and the burst reserve of probed heavy processes beyond the `jobs` already tracked in flight.
+ */
 export function computeHeadroom(node, inflight = {}) {
   const reserve = reserveFor(node)
   const inflightCores = inflight.cores ?? 0
   const inflightRamGb = inflight.ramGb ?? 0
+  const heavyProcs = Number.isFinite(node.heavyProcs?.total) ? node.heavyProcs.total : 0
+  const untrackedHeavy = Math.max(0, heavyProcs - (inflight.jobs ?? 0))
+  const heavyBurstCores = untrackedHeavy * HEAVY_PROC_BURST_CORES
   const usableCores = node.nproc * (1 - reserve.coresRatio)
-  const freeCores = usableCores - (node.load1 ?? 0) - inflightCores
+  const freeCores = usableCores - Math.max(node.load1 ?? 0, heavyBurstCores) - inflightCores
   const usableRamGb = node.memTotalKb / KB_PER_GB - reserve.ramGb
   const freeRamGb = node.memAvailKb / KB_PER_GB - reserve.ramGb - inflightRamGb
   const freeCpuRatio = usableCores > 0 ? clamp01(freeCores / usableCores) : 0
@@ -422,6 +433,9 @@ export function computeHeadroom(node, inflight = {}) {
     freeRamGb: round(freeRamGb, 2),
     inflightCores: round(inflightCores, 2),
     inflightRamGb: round(inflightRamGb, 2),
+    heavyProcs,
+    heavyBurstCores: round(heavyBurstCores, 2),
+    activeSlots: untrackedHeavy + (inflight.jobs ?? 0),
     freeCpuRatio: round(freeCpuRatio),
     freeRamRatio: round(freeRamRatio),
     effectiveFreeRatio: round(Math.min(freeCpuRatio, freeRamRatio)),
@@ -457,7 +471,13 @@ export function selectNode(poolState, jobKind = DEFAULT_JOB_KIND, inflightByNode
     rows.push({ node, order, h, eligible: fits && h.effectiveFreeRatio >= minHeadroom })
   })
   if (rows.length === 0) return { action: 'wait', reason: 'no_eligible_node', bestHeadroom: null, bestNode: null, rejected }
-  rows.sort((a, b) => b.h.effectiveFreeRatio - a.h.effectiveFreeRatio || a.h.inflightCores - b.h.inflightCores || a.order - b.order)
+  rows.sort(
+    (a, b) =>
+      b.h.effectiveFreeRatio - a.h.effectiveFreeRatio ||
+      a.h.activeSlots - b.h.activeSlots ||
+      a.h.inflightCores - b.h.inflightCores ||
+      a.order - b.order,
+  )
   const best = rows.find((r) => r.eligible)
   if (!best) {
     return { action: 'wait', reason: 'pool_saturated', bestHeadroom: rows[0].h.effectiveFreeRatio, bestNode: rows[0].node.name, rejected }
