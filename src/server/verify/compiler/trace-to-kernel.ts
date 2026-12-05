@@ -294,8 +294,8 @@ function persistConfirmed(
     method,
     pathAndQuery,
     persona: replay.attackerPersona,
-    oracle:
-      outcome.oracleId === 'intra_tenant_rbac_bfla' ? 'intra_tenant_rbac_bfla' : 'tenancy_canary',
+    // The persisted spec names the ACTUAL confirming oracle (never relabeled to tenancy_canary).
+    oracle: outcome.oracleId,
     reason: outcome.reason,
   })
   const ref = input.sink.confirm({

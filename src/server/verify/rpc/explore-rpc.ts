@@ -154,6 +154,20 @@ interface ObservedRequest {
   readonly body: string | null
 }
 
+/** Newest-last decode window plus explicit truncation facts (a `MAX_OBSERVED_SCAN` hit is never silent). */
+interface ObservedScan {
+  readonly items: readonly ObservedRequest[]
+  readonly totalObserved: number
+  readonly truncated: boolean
+}
+
+/** Structured scan-cap telemetry echoed by `ctx.world()` / `ctx.actions()`. */
+const observedScanTelemetry = (scan: ObservedScan) => ({
+  totalObservedExchanges: scan.totalObserved,
+  scannedObservedExchanges: scan.items.length,
+  truncatedObservedExchanges: scan.truncated ? scan.totalObserved - scan.items.length : 0,
+})
+
 const nonEmpty = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
 
 /** Merge protocol defaults < caller `opts.headers` (lower-cased) < protocol-mandatory headers. */
@@ -376,7 +390,7 @@ export class ExploreRpcServer extends VerifyRpcServer {
   }
 
   /** Newest-last request plane: the run `HostFactLog` (superset of this server's exchanges) else own transcript. */
-  private observedRequests(): ObservedRequest[] {
+  private observedRequests(): ObservedScan {
     const log = this.explore.factLog
     const all: ObservedRequest[] = log
       ? log.orderedExchanges().map(f => ({
@@ -405,7 +419,10 @@ export class ExploreRpcServer extends VerifyRpcServer {
               ]
             : [],
         )
-    return all.slice(-MAX_OBSERVED_SCAN)
+    const totalObserved = all.length
+    const truncated = totalObserved > MAX_OBSERVED_SCAN
+    // Scan-cap hits are surfaced (never silent): callers echo totalObserved / truncatedObservedExchanges.
+    return { items: truncated ? all.slice(-MAX_OBSERVED_SCAN) : all, totalObserved, truncated }
   }
 
   private decodeObserved(req: ObservedRequest) {
@@ -420,7 +437,8 @@ export class ExploreRpcServer extends VerifyRpcServer {
 
   /** Compact, caller-redacted map of what the run has observed so far (no bodies, no credentials). */
   private describeWorld(): unknown {
-    const observed = this.observedRequests()
+    const scan = this.observedRequests()
+    const observed = scan.items
     const origins = new Set<string>(this.options.targetOrigins ?? [])
     const routes = new Set<string>()
     let routesTruncated = false
@@ -443,7 +461,8 @@ export class ExploreRpcServer extends VerifyRpcServer {
       targetOrigins: this.options.targetOrigins ?? [],
       origins: [...origins],
       personas: this.listPersonas().map(p => p.handle),
-      exchangeCount: observed.length,
+      exchangeCount: scan.totalObserved,
+      ...observedScanTelemetry(scan),
       routes: [...routes].map(r => this.redactForCaller(r)),
       routesTruncated,
       recentExchanges,
@@ -454,7 +473,8 @@ export class ExploreRpcServer extends VerifyRpcServer {
   private listActions(): unknown {
     const seen = new Map<string, ExploreActionSummary>()
     let truncated = false
-    for (const req of this.observedRequests()) {
+    const scan = this.observedRequests()
+    for (const req of scan.items) {
       const decoded = this.decodeObserved(req)
       if (!ACTION_TRANSPORTS.has(decoded.transport) || seen.has(decoded.operationKey)) continue
       if (seen.size >= MAX_WORLD_ROUTES) {
@@ -469,7 +489,11 @@ export class ExploreRpcServer extends VerifyRpcServer {
         path: this.redactForCaller(req.pathAndQuery.split('?')[0] ?? '/'),
       })
     }
-    return this.scrubRecord({ actions: [...seen.values()], truncated })
+    return this.scrubRecord({
+      actions: [...seen.values()],
+      truncated,
+      ...observedScanTelemetry(scan),
+    })
   }
 
   /** `ctx.seal(exchangeId, jsonPath)` → host-sealed `cap:` handle via `handleCapabilitySeal`; never the raw value. */

@@ -28,6 +28,8 @@ import {
   MAX_TRACE_EXCHANGES,
   replayTraceWithHostCanaries,
 } from '../src/server/verify/compiler/trace-witness-replayer.ts'
+import type { ConfirmedOutcome, FindingSink } from '../src/server/verify/finding-sink.ts'
+import { buildMinimalTenancyReplaySpec } from '../src/server/verify/inline/live-tenancy-baseline-helpers.ts'
 import type { LiveChoreographTransport } from '../src/server/verify/inline/verify-auto-choreograph.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
@@ -326,8 +328,40 @@ async function recordTrace(
   return ids
 }
 
-function depsFor(origin: string, log: HostFactLog, retarget?: string): VerifyFindingDeps {
-  return { factLog: log, personas: makePersonas(origin), transport: makeTransport(retarget) }
+/** Recording sink: every confirm the verify path persists (witness kernel or non-authz custody). */
+function recordingSink(into: ConfirmedOutcome[]): FindingSink {
+  return {
+    confirm: outcome => {
+      into.push(outcome)
+      return { findingId: `f_${into.length}`, created: true }
+    },
+    adoptPersisted: () => {},
+    get confirmedPersisted() {
+      return into.length
+    },
+  }
+}
+
+/** The kernel oracle id a persisted confirm was recorded under (witness payload `oracleId` / custody `oracle`). */
+function persistedOracleIds(outcomes: readonly ConfirmedOutcome[]): string[] {
+  return outcomes.map(o => {
+    const payload = o.artifact.payload as Rec
+    return String(payload.oracleId ?? payload.oracle)
+  })
+}
+
+function depsFor(
+  origin: string,
+  log: HostFactLog,
+  retarget?: string,
+  persisted?: ConfirmedOutcome[],
+): VerifyFindingDeps {
+  return {
+    factLog: log,
+    personas: makePersonas(origin),
+    transport: makeTransport(retarget),
+    ...(persisted ? { sink: recordingSink(persisted) } : {}),
+  }
 }
 
 async function verifyOn(
@@ -336,6 +370,8 @@ async function verifyOn(
   args: (ids: readonly string[]) => Omit<VerifyFindingArgs, 'exchangeIds'> & {
     exchangeIds?: string[]
   },
+  /** Collects the confirms persisted by the vulnerable (first) run only. */
+  persisted?: ConfirmedOutcome[],
 ) {
   const leakyOrigin = await startApp(t, false)
   const twinOrigin = await startApp(t, true)
@@ -351,7 +387,7 @@ async function verifyOn(
     out.push(
       await executeVerifyFinding(
         { exchangeIds: [...ids], ...a } as VerifyFindingArgs,
-        depsFor(origin, log, retarget),
+        depsFor(origin, log, retarget, out.length === 0 ? persisted : undefined),
       ),
     )
   }
@@ -573,9 +609,11 @@ test('jwt_oauth dispatches to evaluateJwtOauthBypass end-to-end; clean twin reje
       headers: () => ({ authorization: `Bearer ${compactToken({ sub: 'user@org-a' })}` }),
     },
   ]
-  const [leaky, twin] = await verifyOn(t, steps, () => ({ oracle: 'jwt_oauth' }))
+  const persisted: ConfirmedOutcome[] = []
+  const [leaky, twin] = await verifyOn(t, steps, () => ({ oracle: 'jwt_oauth' }), persisted)
   assert.equal(leaky.verified, true, JSON.stringify(leaky))
   assert.ok(leaky.verified && leaky.oracleId === 'jwt_oauth_bypass')
+  assert.deepEqual(persistedOracleIds(persisted), ['jwt_oauth_bypass'])
   assert.equal(twin.verified, false, JSON.stringify(twin))
   assert.ok(!twin.verified && twin.rejectedBy === 'kernel:jwt_oauth_bypass', JSON.stringify(twin))
 })
@@ -589,9 +627,11 @@ test('mass_assignment dispatches to evaluateAuthorityTwinMassAssign end-to-end; 
     body: () => body,
   })
   const steps = [read, patch({ displayName: 'Dana Reyes' }), read, patch({ role: 'admin' }), read]
-  const [leaky, twin] = await verifyOn(t, steps, () => ({ oracle: 'mass_assignment' }))
+  const persisted: ConfirmedOutcome[] = []
+  const [leaky, twin] = await verifyOn(t, steps, () => ({ oracle: 'mass_assignment' }), persisted)
   assert.equal(leaky.verified, true, JSON.stringify(leaky))
   assert.ok(leaky.verified && leaky.oracleId === 'authority_twin_mass_assign')
+  assert.deepEqual(persistedOracleIds(persisted), ['authority_twin_mass_assign'])
   assert.equal(twin.verified, false, JSON.stringify(twin))
   assert.ok(
     !twin.verified && twin.failureCode.endsWith('restricted_not_persisted'),
@@ -609,9 +649,24 @@ test('flow_canary, tenancy_secondary_fk and identity_binding dispatch through th
     method: 'GET',
     path: p => `/api/docs/get?id=${String(p[0]!.id)}`,
   }
-  const [leaky, twin] = await verifyOn(t, [CREATE, read], () => ({ oracle: 'flow_canary' }))
+  const persisted: ConfirmedOutcome[] = []
+  const [leaky, twin] = await verifyOn(
+    t,
+    [CREATE, read],
+    () => ({ oracle: 'flow_canary' }),
+    persisted,
+  )
   assert.equal(leaky.verified, true, JSON.stringify(leaky))
   assert.ok(leaky.verified && leaky.oracleId === 'flow_canary')
+  // The witness-kernel persist path records the ACTUAL oracle on the artifact AND the replay spec (never tenancy_canary).
+  assert.deepEqual(persistedOracleIds(persisted), ['flow_canary'])
+  const spec = persisted[0]!.replaySpec
+  assert.ok(spec && typeof spec !== 'function' && spec.kind === 'http_chain')
+  assert.match(spec.severityRationale, /oracle flow_canary:/)
+  assert.doesNotMatch(
+    `${spec.title} ${spec.severityRationale} ${spec.recheckInstructions}`,
+    /tenancy_canary/,
+  )
   assert.equal(twin.verified, false, JSON.stringify(twin))
   assert.ok(!twin.verified && twin.rejectedBy === 'kernel:flow_canary', JSON.stringify(twin))
   const update: Step = {
@@ -641,6 +696,44 @@ test('flow_canary, tenancy_secondary_fk and identity_binding dispatch through th
     attackerSteps: [ids[1]!, ids[2]!],
   }))
   assert.equal(idTwin.verified, false, JSON.stringify(idTwin))
+})
+
+test('persisted witness replay specs record the exact confirming oracle id (no tenancy_canary relabel)', () => {
+  const oracles = [
+    'tenancy_canary',
+    'intra_tenant_rbac_bfla',
+    'tenancy_secondary_fk',
+    'flow_canary',
+    'identity_binding',
+    'authority_twin_mass_assign',
+    'jwt_oauth_bypass',
+    'field_scope_rls',
+  ]
+  const cwes = new Map<string, string>()
+  for (const oracle of oracles) {
+    const spec = buildMinimalTenancyReplaySpec({
+      origin: 'http://127.0.0.1:4000',
+      method: 'GET',
+      pathAndQuery: '/api/docs/1',
+      persona: 'org_b_owner',
+      oracle,
+      reason: 'host kernel confirmed',
+    })
+    assert.match(spec.severityRationale, new RegExp(`oracle ${oracle}:`))
+    assert.match(spec.recheckInstructions, new RegExp(`differential ${oracle} verification`))
+    assert.match(spec.steps[1]!.description, new RegExp(`Authenticated ${oracle} probe`))
+    if (oracle !== 'tenancy_canary')
+      assert.doesNotMatch(
+        `${spec.severityRationale} ${spec.recheckInstructions} ${spec.steps[1]!.description}`,
+        /tenancy_canary/,
+        oracle,
+      )
+    cwes.set(oracle, spec.cwe)
+  }
+  assert.equal(cwes.get('tenancy_canary'), 'CWE-639')
+  assert.equal(cwes.get('intra_tenant_rbac_bfla'), 'CWE-862')
+  assert.equal(cwes.get('authority_twin_mass_assign'), 'CWE-915')
+  assert.equal(cwes.get('jwt_oauth_bypass'), 'CWE-287')
 })
 
 test('over-cap attackerSteps / cited exchanges fail explicitly instead of silently truncating the chain', async () => {

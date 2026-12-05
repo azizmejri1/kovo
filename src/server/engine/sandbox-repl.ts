@@ -13,8 +13,10 @@
  *
  * Helper SDK on `ctx` (every call is a host op on `ExploreRpcServer`; protocol framing is shaped host-side):
  * - `ctx.personas()` -> `[{ handle, roleLabel, tenantRef, privilege }]` (no secrets)
- * - `ctx.world()` -> `{ targetOrigins, origins, personas, exchangeCount, routes, routesTruncated, recentExchanges }`
- * - `ctx.actions()` -> `{ actions: [{ transport, operationKey, opId, method, path }], truncated }`
+ * - `ctx.world()` -> `{ targetOrigins, origins, personas, exchangeCount, totalObservedExchanges,
+ *   scannedObservedExchanges, truncatedObservedExchanges, routes, routesTruncated, recentExchanges }`
+ * - `ctx.actions()` -> `{ actions: [{ transport, operationKey, opId, method, path }], truncated,
+ *   totalObservedExchanges, scannedObservedExchanges, truncatedObservedExchanges }`
  * - `ctx.nextAction(persona, path, actionId, args, opts?)` -> Next.js Server Action POST (`next-action` header)
  * - `ctx.trpc(persona, procedure, input, opts?)` -> GET `?input=` query, or POST when `opts.mutation`/`opts.method: 'POST'`
  *   (`opts.base` defaults to `/api/trpc`; `opts.superjson` wraps input as `{ json }`)

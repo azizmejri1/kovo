@@ -410,6 +410,10 @@ test('helper SDK: personas, protocol-shaped nextAction/trpc/gql, actions + world
       a2: Record<string, unknown>
       actions: Array<{ transport: string; opId: string; method: string; path: string }>
       world: {
+        exchangeCount: number
+        totalObservedExchanges: number
+        scannedObservedExchanges: number
+        truncatedObservedExchanges: number
         origins: string[]
         personas: string[]
         routes: string[]
@@ -457,6 +461,16 @@ test('helper SDK: personas, protocol-shaped nextAction/trpc/gql, actions + world
     assert.ok(r.actions.some(x => x.opId === 'next-action:a1b2c3d4e5f6'))
 
     assert.deepEqual(r.world.origins, [origin])
+    // Under the scan cap: every observed exchange decoded, zero truncation surfaced.
+    assert.deepEqual(
+      [
+        r.world.exchangeCount,
+        r.world.totalObservedExchanges,
+        r.world.scannedObservedExchanges,
+        r.world.truncatedObservedExchanges,
+      ],
+      [5, 5, 5, 0],
+    )
     assert.deepEqual(r.world.personas, ['alice', 'bob'])
     assert.ok(r.world.routes.includes('GET /api/trpc/notes.list'))
     assert.ok(r.world.routes.includes('POST /settings'))
@@ -482,6 +496,41 @@ test('helper SDK: personas, protocol-shaped nextAction/trpc/gql, actions + world
     }
     const returned = JSON.stringify(out)
     for (const secret of [ALICE_SECRET, BOB_SECRET]) assert.equal(returned.includes(secret), false)
+  } finally {
+    await pool.close()
+  }
+})
+
+test('ctx.world / ctx.actions surface the observed-exchange scan cap instead of silently slicing', async () => {
+  const { pool, factLog } = harness()
+  const seeded = 2_005
+  for (let i = 0; i < seeded; i++)
+    factLog.recordExchange({
+      exchangeId: `seed_${i}`,
+      origin,
+      method: 'GET',
+      pathAndQuery: `/api/items/${i}`,
+      status: 200,
+      requestHeaders: {},
+      rawRequestBody: null,
+      responseHeaders: {},
+      rawResponseBody: null,
+      actor: 'alice',
+    })
+  try {
+    const code = `async function (ctx) {
+      const w = await ctx.world()
+      const a = await ctx.actions()
+      return {
+        world: [w.exchangeCount, w.totalObservedExchanges, w.scannedObservedExchanges, w.truncatedObservedExchanges],
+        actions: [a.totalObservedExchanges, a.scannedObservedExchanges, a.truncatedObservedExchanges],
+      }
+    }`
+    const out = await runSandboxScript(pool, { code }, signal())
+    assert.equal(out.ok, true, out.error ?? out.stderr)
+    const r = out.result as { world: number[]; actions: number[] }
+    assert.deepEqual(r.world, [seeded, seeded, 2_000, seeded - 2_000])
+    assert.deepEqual(r.actions, [seeded, 2_000, seeded - 2_000])
   } finally {
     await pool.close()
   }

@@ -709,11 +709,57 @@ export function resolveSecondaryFkWritePlan(params: {
 const SPEC_HTTP_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])
 const SPEC_FORBIDDEN_HDR_RE = /^(?:authorization|proxy-authorization|cookie)$/i
 
-/** Build a schema-valid minimal `http_chain` ReplaySpec for a kernel-confirmed direct tenancy/RBAC finding. */
+/** Per-oracle finding wording; the spec always records the ACTUAL confirming kernel oracle id (never a relabel). */
+interface KernelReplayOracleProfile { readonly label: string; readonly cwe: string; readonly impact: string; readonly remediation: string }
+const TENANCY_REMEDIATION =
+  'Scope every lookup and foreign-key binding to the authenticated caller tenant/organization derived from the verified server session.'
+const TENANCY_PROFILE: KernelReplayOracleProfile = {
+  label: 'Cross-tenant isolation bypass', cwe: 'CWE-639', remediation: TENANCY_REMEDIATION,
+  impact: 'Cross-tenant isolation boundary violated on {op}; a foreign tenant accessed or modified victim-tenant data'
+    + ' proven via host-minted canary.',
+}
+const KERNEL_REPLAY_ORACLE_PROFILES: Readonly<Record<string, KernelReplayOracleProfile>> = Object.freeze({
+  tenancy_canary: TENANCY_PROFILE,
+  tenancy_secondary_fk: { ...TENANCY_PROFILE, label: 'Cross-tenant foreign-key binding bypass' },
+  field_scope_rls: { ...TENANCY_PROFILE, label: 'Row/field-scope isolation bypass' },
+  flow_canary: {
+    ...TENANCY_PROFILE, label: 'Cross-principal data flow exposure',
+    impact: 'A victim-principal host-minted canary flowed to an unauthorized principal on {op}.',
+  },
+  intra_tenant_rbac_bfla: {
+    label: 'Intra-tenant RBAC/BFLA bypass', cwe: 'CWE-862',
+    impact: 'Intra-tenant authorization boundary violated on {op}; a lower-privilege tenant member executed a role-restricted operation.',
+    remediation: 'Enforce explicit server-side role checks and strict allowlisted input schemas on privileged tenant operations.',
+  },
+  identity_binding: {
+    label: 'Identity binding bypass', cwe: 'CWE-287',
+    impact: 'An attacker principal bound or assumed a victim-principal identity on {op}, proven via host-minted canary.',
+    remediation: 'Bind identity links and account associations to the verified session principal'
+      + ' and require re-authentication for linking.',
+  },
+  authority_twin_mass_assign: {
+    label: 'Authority-field mass assignment', cwe: 'CWE-915',
+    impact: 'A caller set a server-owned authority field on {op} that its twin request without the field could not.',
+    remediation: 'Allowlist writable fields server-side and derive authority/ownership fields only from the verified session.',
+  },
+  jwt_oauth_bypass: {
+    label: 'Token/OAuth authentication bypass', cwe: 'CWE-287',
+    impact: 'A forged or unbound token/OAuth artifact was accepted as an authenticated principal on {op}.',
+    remediation: 'Verify token signature, algorithm, audience, issuer, and expiry server-side,'
+      + ' and bind OAuth state/code to the initiating session.',
+  },
+})
+const GENERIC_KERNEL_PROFILE: KernelReplayOracleProfile = {
+  label: 'Kernel-confirmed access-control bypass', cwe: 'CWE-284',
+  impact: 'An authorization boundary was violated on {op}, proven by the host confirmation kernel.',
+  remediation: 'Enforce server-side authorization on this operation using the verified session principal.',
+}
+
+/** Build a schema-valid minimal `http_chain` ReplaySpec for a kernel-confirmed finding (records the exact `oracle` id). */
 export function buildMinimalTenancyReplaySpec(params: {
   readonly origin: string; readonly method: string; readonly pathAndQuery: string; readonly persona?: string | null
   readonly headers?: Readonly<Record<string, string>>; readonly body?: unknown
-  readonly oracle: 'tenancy_canary' | 'intra_tenant_rbac_bfla'; readonly reason: string
+  readonly oracle: string; readonly reason: string
 }): z.output<typeof httpChainReplaySpecSchema> {
   const method = (SPEC_HTTP_METHODS.has(params.method.trim().toUpperCase()) ? params.method.trim().toUpperCase() : 'GET') as HttpMethod
   const rawPq = params.pathAndQuery.startsWith('/') && !params.pathAndQuery.startsWith('//') ? params.pathAndQuery : `/${params.pathAndQuery.replace(/^\/+/, '')}`
@@ -727,19 +773,17 @@ export function buildMinimalTenancyReplaySpec(params: {
   const persona = parsedPersona?.success ? parsedPersona.data : undefined
   const bodyFields = params.body === undefined || params.body === null ? {}
     : typeof params.body === 'string' ? { textBody: params.body.slice(0, 32_768) } : { jsonBody: params.body }
-  const cleanPath = (pathAndQuery.split('?')[0] ?? '/').slice(0, 140), isTenancy = params.oracle === 'tenancy_canary'
+  const cleanPath = (pathAndQuery.split('?')[0] ?? '/').slice(0, 140)
+  const profile = Object.hasOwn(KERNEL_REPLAY_ORACLE_PROFILES, params.oracle)
+    ? KERNEL_REPLAY_ORACLE_PROFILES[params.oracle]! : GENERIC_KERNEL_PROFILE
   const baseReq = { origin: params.origin, method, pathAndQuery, ...(Object.keys(headers).length > 0 ? { headers } : {}), ...bodyFields, followRedirects: false }
   const spec = {
     version: 1 as const, kind: 'http_chain' as const, origin: params.origin,
-    title: `${isTenancy ? 'Cross-tenant isolation bypass' : 'Intra-tenant RBAC/BFLA bypass'} on ${method} ${cleanPath}`.slice(0, 200),
-    category: 'broken-access-control', cwe: isTenancy ? 'CWE-639' : 'CWE-862', severity: 'high' as const,
+    title: `${profile.label} on ${method} ${cleanPath}`.slice(0, 200),
+    category: 'broken-access-control', cwe: profile.cwe, severity: 'high' as const,
     severityRationale: `Confirmed by confirmation-kernel oracle ${params.oracle}: ${params.reason}`.slice(0, 800),
-    impact: (isTenancy
-      ? `Cross-tenant isolation boundary violated on ${method} ${cleanPath}; a foreign tenant accessed or modified victim-tenant data proven via host-minted canary.`
-      : `Intra-tenant authorization boundary violated on ${method} ${cleanPath}; a lower-privilege tenant member executed a role-restricted operation.`).slice(0, 1200),
-    remediation: (isTenancy
-      ? 'Scope every lookup and foreign-key binding to the authenticated caller tenant/organization derived from the verified server session.'
-      : 'Enforce explicit server-side role checks and strict allowlisted input schemas on privileged tenant operations.').slice(0, 1500),
+    impact: profile.impact.replace('{op}', `${method} ${cleanPath}`).slice(0, 1200),
+    remediation: profile.remediation.slice(0, 1500),
     recheckInstructions: `Re-run the differential ${params.oracle} verification on ${method} ${cleanPath} and confirm unauthorized personas receive denial.`.slice(0, 1000),
     expectControlDenied: true, spaCatchallControl: false,
     steps: [
