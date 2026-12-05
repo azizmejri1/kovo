@@ -67,6 +67,11 @@ const KOVO_CONFIG_KEYS = Object.freeze({
     kind: 'safety',
     summary: 'Kovo data directory (credentials, sqlite); defaults to ".kovo".',
   },
+  dockerHost: {
+    env: 'DOCKER_HOST',
+    kind: 'safety',
+    summary: 'Docker daemon endpoint; tcp/http(s) endpoints are unconditionally egress-denied.',
+  },
   ...TARGET_LOAD_DESCRIPTORS,
 } as const satisfies Record<string, ConfigKeyDescriptor>)
 
@@ -74,6 +79,8 @@ export interface SafetyConfig {
   readonly allowLocalLab: boolean
   readonly allowedPorts: readonly number[]
   readonly dataDir: string
+  /** Trimmed `DOCKER_HOST`, `null` when unset/blank (egress denylist input). */
+  readonly dockerHost: string | null
 }
 
 /**
@@ -133,12 +140,13 @@ function parseTargetLoadKnob(knob: TargetLoadKnob, raw: string): number | null {
 // Builders
 // ---------------------------------------------------------------------------
 
-/** Parse only the safety slice (hot-path friendly: touches three keys). */
+/** Parse only the safety slice (hot-path friendly: touches four keys). */
 export function buildSafetyConfig(env: ConfigEnv): Readonly<SafetyConfig> {
   return Object.freeze({
     allowLocalLab: parseSafetyFlag(env[KOVO_CONFIG_KEYS.allowLocalLab.env]),
     allowedPorts: Object.freeze(parsePortList(env[KOVO_CONFIG_KEYS.allowedPorts.env])),
     dataDir: env[KOVO_CONFIG_KEYS.dataDir.env] ?? '.kovo',
+    dockerHost: env[KOVO_CONFIG_KEYS.dockerHost.env]?.trim() || null,
   })
 }
 
