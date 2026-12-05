@@ -404,12 +404,11 @@ describe('dispatch-worker: claude invocation builder', () => {
     assert.ok(!args.includes('--permission-mode'))
   })
 
-  it('research mode: identical read-only flags to review (--safe-mode + Read,Grep,Glob; no write/Bash tools)', () => {
+  it('research mode: --safe-mode + Read,Grep,Glob + read-only Agent subagents; no write/Bash tools', () => {
     const research = mod.buildClaudeInvocation({ mode: 'research', worktree: wt, prompt: 'p' })
-    const review = mod.buildClaudeInvocation({ mode: 'review', worktree: wt, prompt: 'p' })
-    assert.deepEqual(research.args, review.args)
+    assert.ok(research.args.includes('--safe-mode'))
     const tools = research.args[research.args.indexOf('--tools') + 1].split(',')
-    assert.deepEqual(tools, ['Read', 'Grep', 'Glob'])
+    assert.deepEqual(tools, ['Read', 'Grep', 'Glob', 'Agent'])
     for (const banned of ['Bash', 'Edit', 'Write', 'NotebookEdit']) assert.ok(!tools.includes(banned), banned)
     assert.ok(!research.args.includes('bypassPermissions'))
     assert.ok(!research.args.includes('--permission-mode'))

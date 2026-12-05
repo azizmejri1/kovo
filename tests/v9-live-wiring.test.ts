@@ -33,6 +33,7 @@ import { projectReposDir } from '../src/server/remediation/github-connector.ts'
 import { privateModelProfiles, resolveProfilePoolForRole, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
 import { maybeRunV9Option7Engine, planWhiteBoxHypothesesDetailed, resolveV9RepoDir, runOption7V9Engine, computeV9DeadlineMs, buildV9LiveSeam, loadCodeAuditHypothesesFromStorage, type WhiteBoxPlanInput, type WhiteBoxPlanStats } from '../src/server/engine/index.ts'
+import { DEFAULT_WB_PLAN_CONCURRENCY } from '../src/server/engine/whitebox-planner.ts'
 
 // Hypotheses-only view over the single planner entry point (the thin wrapper export was retired in WB-4).
 const planWhiteBoxHypotheses = async (input: WhiteBoxPlanInput) => [...(await planWhiteBoxHypothesesDetailed(input)).hypotheses]
@@ -2351,7 +2352,7 @@ test('19: V9-B12 live PayGrid consumed-entity replay (directory -> invites/resol
   }
 })
 
-test('20: V9-B13/B14/C1 parallel <=28K wb_plan chunk stalls fail over fast (35s/75s) without poisoning primary, whitebox-planner preserves <=120K untruncated & compacts >120K, and temporal_revocation matcher extracts revocation+control', async () => {
+test('20: V9-B13/B14/C1 parallel <=28K wb_plan chunk stalls fail over fast (35s/75s) and trip the primary circuit, whitebox-planner preserves <=120K untruncated & compacts >120K, and temporal_revocation matcher extracts revocation+control', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b13-wb-isolation-'))
   const repoDir = join(dataDir, 'repo')
   const restoreEnv = applyEnv({
@@ -2462,8 +2463,8 @@ test('20: V9-B13/B14/C1 parallel <=28K wb_plan chunk stalls fail over fast (35s/
     const wbStats = statsBox.current as WhiteBoxPlanStats | null
     assert.ok(wbStats !== null && wbStats.sourceChars > 56_000 && wbStats.sourceChars <= 120_000,
       `expected untruncated 56K..120K whitebox packing under restored 120K budget, got: ${JSON.stringify(wbStats)}`)
-    // V9-C1: the ~75KB repo is split into parallel <=28K planner chunks; every chunk's primary attempt stalls,
-    // fails over to backup in isolation, and backup completes ALL chunks.
+    // V9-C1: the ~75KB repo is split into parallel <=28K planner chunks; the in-flight primary attempts stall and
+    // fail over, the stall trips the shared primary circuit, and backup completes ALL chunks.
     const chunksTotal = wbStats?.chunksTotal ?? 0
     assert.ok(chunksTotal >= 2, `expected >=2 parallel <=28K planner chunks for a ~75KB repo, got: ${chunksTotal}`)
     for (const cr of wbStats?.chunkResults ?? []) {
@@ -2473,8 +2474,9 @@ test('20: V9-B13/B14/C1 parallel <=28K wb_plan chunk stalls fail over fast (35s/
     assert.equal(wbStats?.chunksSucceeded, chunksTotal, `backup must complete every stalled planner chunk, got: ${JSON.stringify(wbStats?.chunkResults?.map(c => c.status))}`)
     assert.equal(wbStats?.parseFailures, 0)
     assert.equal(planned.length, 1, 'identical backup hypotheses across chunks must dedupe to one')
-    assert.equal(primaryPlannerCalls, chunksTotal, 'primary should be attempted exactly once per wb_plan chunk')
-    assert.equal(backupCalls, chunksTotal, 'backup should serve every wb_plan chunk after its primary stall')
+    assert.ok(primaryPlannerCalls >= 1 && primaryPlannerCalls <= Math.min(chunksTotal, DEFAULT_WB_PLAN_CONCURRENCY),
+      `only chunks already in flight before the stall trip may hit primary, got ${primaryPlannerCalls}/${chunksTotal}`)
+    assert.equal(backupCalls, chunksTotal, 'backup should serve every wb_plan chunk (failover or tripped-circuit routing)')
     assert.equal(primaryNormalCalls, 0, 'no normal exploration turn has run yet')
 
     // Adding enough extra boilerplate to push raw source >120K triggers compaction and stays <=120,000 chars.
@@ -2497,19 +2499,18 @@ test('20: V9-B13/B14/C1 parallel <=28K wb_plan chunk stalls fail over fast (35s/
     assert.ok(compactPrompt.includes('/api/v1/payouts/:id/approve_0'), 'compaction must preserve route handler lines')
 
     const failoverEvs = listEventKinds(storage, setup.runId).filter(e => e.kind === 'v9.option7.provider_failover')
-    assert.equal(failoverEvs.length, chunksTotal, 'each stalled wb_plan chunk must record exactly one failover')
-    assert.ok(failoverEvs.every(e => e.detail?.oneShotPlannerIsolated === true), 'every wb_plan chunk failover must be flagged as isolated')
+    assert.equal(failoverEvs.length, primaryPlannerCalls, 'each stalled wb_plan chunk must record exactly one failover')
+    assert.ok(failoverEvs.every(e => e.detail?.oneShotPlannerIsolated !== true), 'a planner stall is provider-health evidence, never isolated')
 
-    // 3) Next normal exploration turn MUST route directly to PRIMARY (primary circuit NOT poisoned!).
+    // 3) The planner stall tripped the shared circuit: the next normal exploration turn routes straight to BACKUP.
     const normActions = await driver({
       asset: { assetId: 'asset_financial_ledger', title: 'Financial Ledger', score: 100, routes: [], invariants: [], signals: [] } as never,
       branchId: 'b_norm', turn: 1, toolNames: ['http_send', 'complete'],
       messages: [{ role: 'system', content: 'Verify.' }, { role: 'user', content: 'Go.' }],
     })
     assert.equal(normActions[0]?.tool, 'complete')
-    assert.equal(primaryNormalCalls, 1, 'primary MUST remain healthy and serve subsequent normal exploration turns')
-    assert.equal(primaryPlannerCalls, chunksTotal, 'normal exploration turn must not be routed as a planner turn')
-    assert.equal(backupCalls, chunksTotal, 'backup MUST NOT hijack subsequent normal exploration turns after isolated wb_plan stalls')
+    assert.equal(primaryNormalCalls, 0, 'a stalled (OPEN) primary must not receive the next normal exploration turn')
+    assert.equal(backupCalls, chunksTotal + 1, 'backup serves the normal exploration turn while the stalled primary cools down')
 
     // 4) matchHostExchangeIds extracts revocationExchangeId + post-revocation distinct-route controlExchangeId when present.
     const matchedRev = matchHostExchangeIds(
