@@ -42,7 +42,7 @@ import { createV9CoverageLedger } from '../src/server/engine/live-seam-helpers.t
 import { runOption7V9Engine, type EngineHttpRequest, type EngineHttpResponse, type InvestigatorAction } from '../src/server/engine/option7-coordinator.ts'
 import { renderAssetOwnerSystemPrompt } from '../src/server/engine/prompt-views.ts'
 import type { ScaAdvisoryEntry, ScaCorrelationResult } from '../src/server/engine/sca-config-correlator.ts'
-import type { CodeGuidedHypothesis } from '../src/server/engine/whitebox-app-auditor.ts'
+import type { CodeGuidedHypothesis } from '../src/server/engine/whitebox-dossiers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 

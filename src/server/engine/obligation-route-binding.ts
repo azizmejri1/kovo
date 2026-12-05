@@ -9,11 +9,11 @@
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import { normWorkspaceRel } from './whitebox-shard-paths.ts'
 
-/** Structural subset of `ObligationLeadSummary` (whitebox-app-auditor) needed for binding. */
+/** Structural subset of `ObligationLeadSummary` (whitebox-dossiers) needed for binding. */
 export interface BindableObligation {
   readonly appId?: string; readonly kind: string; readonly file: string; readonly line: number; readonly enclosingSymbol: string
 }
-/** Structural subset of `StaticRouteSummary` (whitebox-app-auditor) needed for binding. */
+/** Structural subset of `StaticRouteSummary` (whitebox-dossiers) needed for binding. */
 export interface BindableRoute {
   readonly appId?: string; readonly method: string; readonly path: string; readonly file: string; readonly line?: number
   readonly handler?: string; readonly isServerAction?: boolean; readonly actionId?: string; readonly pagePath?: string

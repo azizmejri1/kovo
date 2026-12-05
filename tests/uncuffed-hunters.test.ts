@@ -7,10 +7,9 @@
  *   - SpendController halts only on operator budgets / provable frontier exhaustion and records `stopReason`;
  *   - 5 parallel class-agnostic hunters on the tactical pool, ending on settle / stall / budget (no turn cap);
  *   - reachability skeptic, live-feedback sibling re-hunter, deterministic domain topology manifest;
- *   - code-traced model dossiers are reserved (never buried) and the obligation cap has no USD bound;
+ *   - code-traced model dossiers rank above static_matrix evidence;
  *   - the policy extractor tiers every handler (`guardStrengthTier`) and emits privileged-read recall leads without
- *     changing the kernel role premises;
- *   - the white-box app auditor ends follow-ups on a zero-progress repeat, not on a 4-turn cap.
+ *     changing the kernel role premises.
  */
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -36,9 +35,8 @@ import {
   sourceCallSignature,
 } from '../src/server/engine/source-call-budgets.ts'
 import { SpendController } from '../src/server/engine/spend-controller.ts'
-import { guardLevelRecallDossiers, runShardedAppAudit, type CodeGuidedHypothesis } from '../src/server/engine/whitebox-app-auditor.ts'
-import { deduplicateAndSelectDossiers, dossierEvidenceTier, isCodeTracedDossier } from '../src/server/engine/whitebox-hypothesis-selection.ts'
-import { resolveObligationScaledHypothesisCap } from '../src/server/run-safety-budgets.ts'
+import { guardLevelRecallDossiers, type CodeGuidedHypothesis } from '../src/server/engine/whitebox-dossiers.ts'
+import { dossierEvidenceTier, isCodeTracedDossier } from '../src/server/engine/whitebox-hypothesis-selection.ts'
 
 const ORIGIN = 'http://127.0.0.1:4520'
 const PRINCIPALS: GridPrincipal[] = [
@@ -249,30 +247,13 @@ const dossier = (over: Partial<CodeGuidedHypothesis> & { summary: string }): Cod
   priority: 60, evidenceSource: 'llm_audit', ...over,
 } as CodeGuidedHypothesis)
 
-test('code-traced model dossiers rank above static_matrix and are reserved, never buried by the untraced LLM share', () => {
+test('code-traced model dossiers rank above static_matrix and below host-derived sibling_diff evidence', () => {
   const traced = dossier({ summary: 'traced bola', method: 'GET', pathTemplate: '/api/a/:id', file: 'src/a.ts', line: 12, priority: 50 })
   assert.equal(isCodeTracedDossier(traced), true)
   assert.equal(isCodeTracedDossier({ ...traced, line: undefined }), false)
   assert.equal(isCodeTracedDossier({ ...traced, method: undefined }), false)
   assert.ok(dossierEvidenceTier(traced) > dossierEvidenceTier(dossier({ summary: 's', evidenceSource: 'static_matrix' })))
   assert.ok(dossierEvidenceTier(traced) < dossierEvidenceTier(dossier({ summary: 'o', evidenceSource: 'sibling_diff' })))
-  const untraced = Array.from({ length: 20 }, (_, i) => dossier({ summary: `speculative ${i}`, method: 'GET', pathTemplate: `/api/s${i}`, priority: 99 }))
-  const obligations = Array.from({ length: 20 }, (_, i) => dossier({ summary: `obligation ${i}`, evidenceSource: 'data_access_obligation', method: 'GET', pathTemplate: `/api/o${i}`, priority: 90 }))
-  const tracedSet = Array.from({ length: 4 }, (_, i) => dossier({ summary: `traced ${i}`, method: 'POST', pathTemplate: `/api/t${i}`, file: `src/t${i}.ts`, line: 3, priority: 40 }))
-  const sel = deduplicateAndSelectDossiers([...untraced, ...obligations, ...tracedSet], 12, false, 0)
-  const picked = new Set(sel.hypotheses.map(h => h.summary))
-  for (const t of tracedSet) assert.ok(picked.has(t.summary), `code-traced dossier '${t.summary}' must survive selection: ${[...picked].join(', ')}`)
-})
-
-test('obligation-scaled hypothesis cap has no USD bound: $0.50 and $50 runs resolve the same cap (OOM ceiling only)', () => {
-  const cheap = resolveObligationScaledHypothesisCap({ baseCap: 20, obligationCount: 100, budgetUsd: 0.5, env: {} })
-  const rich = resolveObligationScaledHypothesisCap({ baseCap: 20, obligationCount: 100, budgetUsd: 50, env: {} })
-  assert.equal(cheap.cap, 120)
-  assert.equal(rich.cap, 120)
-  assert.equal(cheap.truncated, false)
-  const huge = resolveObligationScaledHypothesisCap({ baseCap: 20, obligationCount: 500, env: {} })
-  assert.equal(huge.cap, 150, 'finite OOM ceiling')
-  assert.equal(huge.truncated, true, 'structured truncation telemetry')
 })
 
 function policyModelOf(files: Readonly<Record<string, string>>): PolicyModel {
@@ -325,31 +306,6 @@ test('policy extractor: every handler gets a guardStrengthTier; weakly guarded p
   assert.ok(dossiers.every(d => d.evidenceSource === 'static_matrix' && !(d as { rolePremise?: unknown }).rolePremise), 'recall dossiers never carry a kernel role premise')
 })
 
-test('white-box app auditor: follow-ups are uncapped by default and end on an identical zero-progress repeat', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'kovo-m3a-wb-'))
-  try {
-    mkdirSync(join(root, 'app/src'), { recursive: true })
-    writeFileSync(join(root, 'app/src/index.ts'), `import { helper } from './helper'\nexport const handler = (req: unknown) => helper(req)\n`, 'utf8')
-    writeFileSync(join(root, 'app/src/helper.ts'), `export const helper = (x: unknown) => x\n`, 'utf8')
-    const toolNamesPerTurn: string[][] = []
-    const res = await runShardedAppAudit({
-      repoDir: root,
-      appUnits: [{ appId: 'app', relRoot: 'app', framework: 'express', origins: [ORIGIN], entryFiles: ['app/src/index.ts'] }],
-      allowedOrigins: [ORIGIN],
-      allowedPersonas: ['anon', 'member_a'],
-      maxFilesPerApp: 1,
-      turnDriver: async req => {
-        toolNamesPerTurn.push([...req.toolNames])
-        if (req.toolNames.length > 1) return [act({ tool: 'read_app_files', files: ['src/helper.ts'] })]
-        return [act({ tool: 'submit_whitebox_hypotheses', hypotheses: [] })]
-      },
-    })
-    assert.equal(toolNamesPerTurn.length, 3, 'initial turn answered + one identical repeat (stall) + forced finalize')
-    assert.ok(toolNamesPerTurn[0]!.length > 1 && toolNamesPerTurn[1]!.length > 1, 'follow-up tools stay offered (no 4-turn default cap)')
-    assert.deepEqual(toolNamesPerTurn[2], ['submit_whitebox_hypotheses'])
-    assert.equal(res.shardResults[0]!.followUpTurns, 1)
-  } finally { rmSync(root, { recursive: true, force: true }) }
-})
 
 // Origin-coverage frontier exhaustion (classic path). Regression class: with Wave-2 retired, a sibling-vhost asset got ONE
 // root branch, so vhosts 2..N went unprobed whenever no browser-discovered per-origin card happened to exist.

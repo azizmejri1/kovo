@@ -2,7 +2,7 @@
  * Move 3 class-level guardrails:
  *  1. Cross-round secret-free `workflowNotebook` in `HopCheckpointBrief` (`<= 2 KB` cap,
  *     secret scrubbing, `triedRecipes -> discoveredRoutes -> openHypotheses` trimming before
- *     dropping `verifiedHops` / `capabilityHandles`), `buildAssignmentBriefPacket` (`<= 4 KB`).
+ *     dropping `verifiedHops` / `capabilityHandles`).
  *  2. Low-privilege-first persona ordering (`SF-C3`) across `sortPersonasLowPrivFirst`,
  *     `personasPub`, and prompt directives.
  *  3. Anti-premature-`ruled_out` / `no_issue_found` guardrail (`SF-C2`, `SF-C4`) backed by
@@ -13,12 +13,6 @@ import { test } from 'node:test'
 
 import { scenarioInstructions } from '../src/server/runtime/agent/agent-prompts.ts'
 import {
-  ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE,
-  buildAssignmentBriefPacket,
-  classifyPersonaPrivilege,
-  fitHopCheckpointForBrief,
-} from '../src/server/orchestration/assignments/assignment-brief.ts'
-import {
   DEFAULT_CHECKPOINT_BRIEF_MAX_BYTES,
   finalizeHopCheckpointBrief,
   type HopCheckpointBrief,
@@ -26,6 +20,7 @@ import {
 import {
   sortPersonasLowPrivFirst,
 } from '../src/server/orchestration/planner/exec-recon-planner.ts'
+import { classifyPersonaPrivilege } from '../src/server/persona-privilege.ts'
 import { FindingsRepository } from '../src/server/storage/repos/findings.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
@@ -67,7 +62,7 @@ function seedExchange(
 }
 
 // ============================================================================
-// 1. Workflow Notebook scrubbing, 2 KB cap, trimming order & 4 KB brief fit
+// 1. Workflow Notebook scrubbing, 2 KB cap & trimming order
 // ============================================================================
 
 test('Move3.1: finalizeHopCheckpointBrief scrubs secrets, keeps cap:hop_* handles, and trims notebook before verifiedHops/capabilityHandles', () => {
@@ -150,21 +145,6 @@ test('Move3.1: finalizeHopCheckpointBrief scrubs secrets, keeps cap:hop_* handle
     (tight.brief.workflowNotebook?.triedRecipes?.length ?? 0) < rawBrief.workflowNotebook!.triedRecipes!.length,
     'triedRecipes must trim first under tight budget',
   )
-
-  // (c) Assignment brief surfaces workflowNotebook cleanly inside 4 KB cap.
-  const fitted = fitHopCheckpointForBrief(full.brief, DEFAULT_CHECKPOINT_BRIEF_MAX_BYTES)
-  assert.ok(fitted.checkpoint.workflowNotebook?.discoveredRoutes?.includes('POST /api/drafts'))
-  const packet = buildAssignmentBriefPacket({
-    missionKind: 'workflow_skip',
-    origin: ORIGIN,
-    routes: [{ method: 'POST', path: '/api/approvals/finalize', params: ['draftId'] }],
-    personas: [{ handle: 'member_b', role: 'member' }],
-    hopCheckpoint: full.brief,
-  })
-  assert.ok(packet.bytes <= ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE)
-  const parsed = JSON.parse(packet.text) as { hopCheckpoint?: { workflowNotebook?: { discoveredRoutes?: string[]; triedRecipes?: string[] } } }
-  assert.ok(parsed.hopCheckpoint?.workflowNotebook?.discoveredRoutes?.includes('POST /api/drafts'))
-  assert.ok(parsed.hopCheckpoint?.workflowNotebook?.triedRecipes?.includes('POST /api/drafts [member_b] -> 201'))
 })
 
 // ============================================================================

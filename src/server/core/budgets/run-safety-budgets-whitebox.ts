@@ -1,25 +1,14 @@
 /**
- * White-box planner hypothesis caps and polyglot repo-walk ceilings (C2-B / v10 / v10 P3), split from
+ * White-box polyglot repo-walk ceilings (v10 / v10 P3), split from
  * `run-safety-budgets.ts`. Every default, hard ceiling, and env key is read from the tables that file owns.
  */
 import type * as Policy from '../../run-safety-budgets.ts'
-import {
-  clampBoundedInt,
-  finiteNonNegative,
-  parseBoundedBudgetEnv,
-  resolveBoundedBudgetCap,
-} from './run-safety-budgets-bounds.ts'
+import { clampBoundedInt, resolveBoundedBudgetCap } from './run-safety-budgets-bounds.ts'
 import { defaultRuntimeEnv } from '../fx/runtime-env.ts'
 
 /** White-box / repo-walk budget tables owned by `run-safety-budgets.ts`. */
 export type WhiteBoxBudgetTables = Pick<
   typeof Policy,
-  | 'WHITEBOX_HYPOTHESIS_CAP_DEFAULTS'
-  | 'WHITEBOX_HYPOTHESIS_CAP_HARD_CEILINGS'
-  | 'WHITEBOX_HYPOTHESIS_CAP_ENV_KEYS'
-  | 'WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_DEFAULTS'
-  | 'WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_HARD_CEILINGS'
-  | 'WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_ENV_KEYS'
   | 'DATA_ACCESS_OBLIGATION_SCAN_DEFAULTS'
   | 'DATA_ACCESS_OBLIGATION_SCAN_HARD_CEILINGS'
   | 'DATA_ACCESS_OBLIGATION_SCAN_ENV_KEYS'
@@ -30,21 +19,6 @@ export type WhiteBoxBudgetTables = Pick<
 
 type BudgetEnv = Readonly<Record<string, string | undefined>>
 
-export type WhiteBoxHypothesisCapInput = {
-  repoCount?: number
-  budgetUsd?: number
-  explicit?: number
-  env?: BudgetEnv
-}
-
-export type ObligationScaledHypothesisCapInput = {
-  readonly baseCap: number
-  readonly obligationCount: number
-  readonly budgetUsd?: number
-  readonly explicit?: number
-  readonly env?: BudgetEnv
-}
-
 export type DataAccessObligationScanInput = {
   readonly overrides?: Partial<DataAccessObligationScanBudgets>
   readonly env?: BudgetEnv
@@ -53,72 +27,6 @@ export type DataAccessObligationScanInput = {
 export type PolicyModelScanInput = {
   readonly overrides?: PolicyModelScanOverrides
   readonly env?: BudgetEnv
-}
-
-/**
- * Resolve the white-box planner hypothesis cap: `max(10, repoCount * 2)`, bounded by
- * `max(10, budgetUsd * 2)` when a run budget is known, and hard-capped at 30. Explicit caller
- * values and `KOVO_WB_MAX_HYPOTHESES` take precedence (still clamped to `[1, 30]`).
- */
-export function resolveWhiteBoxHypothesisCapWith(
-  tables: WhiteBoxBudgetTables,
-  input: WhiteBoxHypothesisCapInput = {},
-): number {
-  const {
-    WHITEBOX_HYPOTHESIS_CAP_DEFAULTS,
-    WHITEBOX_HYPOTHESIS_CAP_ENV_KEYS,
-    WHITEBOX_HYPOTHESIS_CAP_HARD_CEILINGS,
-  } = tables
-  const d = WHITEBOX_HYPOTHESIS_CAP_DEFAULTS
-  const repos = Math.max(1, Math.floor(finiteNonNegative(input.repoCount)))
-  const usd = finiteNonNegative(input.budgetUsd)
-  const repoScaled = Math.max(d.base, repos * d.perRepo)
-  const budgetBound =
-    usd > 0 ? Math.max(d.base, Math.floor(usd * d.perUsd)) : Number.POSITIVE_INFINITY
-  return resolveBoundedBudgetCap(
-    input.explicit,
-    WHITEBOX_HYPOTHESIS_CAP_ENV_KEYS.maxHypotheses,
-    Math.min(repoScaled, budgetBound),
-    WHITEBOX_HYPOTHESIS_CAP_HARD_CEILINGS.maxHypotheses,
-    input.env ?? defaultRuntimeEnv().env,
-  )
-}
-
-export interface ObligationScaledHypothesisCap {
-  readonly cap: number
-  readonly requested: number
-  readonly truncated: boolean
-  readonly source: 'base' | 'obligation_scaled'
-}
-
-export function resolveObligationScaledHypothesisCapWith(
-  tables: WhiteBoxBudgetTables,
-  input: ObligationScaledHypothesisCapInput,
-): ObligationScaledHypothesisCap {
-  const { WHITEBOX_HYPOTHESIS_CAP_ENV_KEYS, WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_DEFAULTS } = tables
-  const {
-    WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_ENV_KEYS,
-    WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_HARD_CEILINGS,
-  } = tables
-  const env = input.env ?? defaultRuntimeEnv().env,
-    d = WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_DEFAULTS
-  const base = Math.max(1, Math.floor(finiteNonNegative(input.baseCap)))
-  const obligations = Math.floor(finiteNonNegative(input.obligationCount))
-  const requested = base + obligations * d.perObligation
-  const operatorCap =
-    input.explicit !== undefined ||
-    parseBoundedBudgetEnv(WHITEBOX_HYPOTHESIS_CAP_ENV_KEYS.maxHypotheses, env) !== undefined
-  if (obligations === 0 || operatorCap)
-    return { cap: base, requested, truncated: obligations > 0 && requested > base, source: 'base' }
-  const ceiling = resolveBoundedBudgetCap(
-    undefined,
-    WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_ENV_KEYS.ceiling,
-    d.ceiling,
-    WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_HARD_CEILINGS.maxHypotheses,
-    env,
-  )
-  const cap = Math.max(base, Math.min(requested, ceiling))
-  return { cap, requested, truncated: requested > cap, source: 'obligation_scaled' }
 }
 
 export interface DataAccessObligationScanBudgets {

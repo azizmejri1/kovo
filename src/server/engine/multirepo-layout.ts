@@ -1,6 +1,6 @@
 /**
  * Multi-repo white-box workspace layout (`<owner>/<repo>/...` parent dirs produced when a project links
- * several GitHub repos). Shared by `whitebox-planner.ts`, `whitebox-source-walk.ts` and `auth-xray.ts` so
+ * several GitHub repos). Shared by `whitebox-pipeline.ts`, `whitebox-dossiers.ts` and `auth-xray.ts` so
  * every white-box consumer agrees on: (1) which directories are independent repo roots, (2) a distinct
  * per-repo service key (never collapsing every repo under its `<owner>`), (3) fair-share per-repo walk /
  * pack budgets so no alphabetically-early repo starves the rest, and (4) generic repo -> live origin
@@ -57,7 +57,6 @@ export interface FairShareWalkBudget { readonly perRepo: number; readonly scanPe
 // Multi-repo ceilings (bounded for OOM / wall-clock; scaled by repo count, never below a per-repo floor).
 const MULTI_REPO_MAX_TOTAL_WALK_FILES = 1_600, MULTI_REPO_MAX_PER_REPO_WALK_FILES = 250, MULTI_REPO_MIN_PER_REPO_WALK_FILES = 8
 const MULTI_REPO_SCAN_FACTOR = 4, MULTI_REPO_MAX_SCAN_PER_REPO = 1_000
-const MULTI_REPO_MAX_PACKED_FILES = 64, MULTI_REPO_PACKED_FILES_PER_REPO = 4, MULTI_REPO_SOURCE_CHARS_PER_EXTRA_REPO = 6_000
 const MAX_LAYOUT_REPOS = 256, MAX_CONFIG_FILE_BYTES = 64 * 1024, MIN_BINDING_SCORE = 3, MAX_CONFIG_SCORE_PER_ORIGIN = 20
 /**
  * CA-W1 two-pass repo -> origin binding: pass 1 locks strong bindings (>= {@link STRONG_BINDING_SCORE}, e.g. exact subdomain
@@ -219,60 +218,6 @@ export function multiRepoWalkBudget(repoCount: number, totalOverride?: number): 
   const floorPer = totalOverride !== undefined ? 1 : MULTI_REPO_MIN_PER_REPO_WALK_FILES
   const perRepo = Math.max(floorPer, Math.min(MULTI_REPO_MAX_PER_REPO_WALK_FILES, Math.floor(total / n)))
   return { perRepo, scanPerRepo: Math.min(MULTI_REPO_MAX_SCAN_PER_REPO, Math.max(perRepo, perRepo * MULTI_REPO_SCAN_FACTOR)), total }
-}
-
-/** Fair-share packing budget (file count + source chars) scaled with the number of repos holding candidates. */
-export function multiRepoPackBudget(repoCount: number, baseFiles: number, baseChars: number, charsCap: number): { maxFiles: number; maxChars: number } {
-  const n = Math.max(1, Math.floor(repoCount))
-  if (n <= 1) return { maxFiles: baseFiles, maxChars: baseChars }
-  return {
-    maxFiles: Math.min(MULTI_REPO_MAX_PACKED_FILES, Math.max(baseFiles, n * MULTI_REPO_PACKED_FILES_PER_REPO)),
-    maxChars: Math.min(charsCap, baseChars + (n - 1) * MULTI_REPO_SOURCE_CHARS_PER_EXTRA_REPO),
-  }
-}
-
-/** Basename stems of conventional entry/bootstrap files (preferred as a repo's round-1 floor file on score ties). */
-const ENTRY_FILE_STEMS: ReadonlySet<string> = new Set(['index', 'main', 'server', 'app', 'worker', 'handler', 'handlers', 'routes', 'router', 'api', 'mod', 'lib', 'cli'])
-const FLOOR_SOURCE_EXT: readonly string[] = ['.ts', '.tsx', '.js', '.mjs', '.cjs', '.py', '.go']
-
-/** Round-1 floor rank bonus for a repo's best file: conventional entry files and primary-language sources beat leaf helpers. */
-export function entryFileFloorBonus(relPath: string): number {
-  const lower = relPath.toLowerCase(), base = lower.slice(lower.lastIndexOf('/') + 1), dot = base.lastIndexOf('.')
-  const stem = dot > 0 ? base.slice(0, dot) : base, ext = dot > 0 ? base.slice(dot) : ''
-  return (ENTRY_FILE_STEMS.has(stem) ? 5 : 0) + (FLOOR_SOURCE_EXT.includes(ext) ? 2 : 0) - Math.min(4, lower.split('/').length - 1)
-}
-
-/**
- * Round-robin interleave of per-repo groups. Round 1 is a per-repo FLOOR: every group's single best item
- * (by `scoreOf`, ties broken by `floorTieBreak`, e.g. {@link entryFileFloorBonus}) is dealt first regardless of
- * sign, so a code-only repo with zero route-scored files is never starved by route-heavy siblings under a global
- * cap. The remaining items follow tiered: every repo's positive-signal items before any repo's zero/negative
- * tail. Groups are ordered by `groupPriority` (e.g. live-origin binding strength), then best item score, then key.
- */
-export function interleaveFairShare<T>(
-  items: readonly T[], groupOf: (item: T) => string, scoreOf: (item: T) => number,
-  groupPriority?: ReadonlyMap<string, number>, floorTieBreak?: (item: T) => number,
-): T[] {
-  const groups = new Map<string, T[]>()
-  for (const it of items) { const k = groupOf(it); const arr = groups.get(k); if (arr) arr.push(it); else groups.set(k, [it]) }
-  if (groups.size <= 1) return [...items]
-  const ordered = [...groups.entries()]
-    .map(([key, arr]) => ({ key, arr, top: arr.reduce((m, it) => Math.max(m, scoreOf(it)), -Infinity), prio: groupPriority?.get(key) ?? 0 }))
-    .sort((a, b) => b.prio - a.prio || b.top - a.top || lowerCmp(a.key, b.key))
-  const out: T[] = [], floorIdx = ordered.map(g => {
-    let bestIdx = 0
-    for (let i = 1; i < g.arr.length; i += 1) {
-      const it = g.arr[i]!, best = g.arr[bestIdx]!, d = scoreOf(it) - scoreOf(best)
-      if (d > 0 || (d === 0 && floorTieBreak !== undefined && floorTieBreak(it) > floorTieBreak(best))) bestIdx = i
-    }
-    out.push(g.arr[bestIdx]!)
-    return bestIdx
-  })
-  for (const tier of [(s: number) => s > 0, (s: number) => s <= 0]) {
-    const queues = ordered.map((g, gi) => g.arr.filter((it, i) => i !== floorIdx[gi] && tier(scoreOf(it))))
-    for (let round = 0; queues.some(q => round < q.length); round += 1) for (const q of queues) if (round < q.length) out.push(q[round]!)
-  }
-  return out
 }
 
 /** Case-insensitive hostname occurrence with label boundaries (so `x.example.test` never matches `ax.example.test`). */
@@ -517,30 +462,4 @@ function bindTwoPass(scored: readonly RankedRepoScores[], originCount: number): 
     byRepo.set(repo.key, toBinding(repo, winners))
   }
   return scored.map(s => byRepo.get(s.repo.key)).filter((b): b is RepoOriginBinding => b !== undefined)
-}
-
-type ScaLeadRef = { readonly packageName: string; readonly advisoryId?: string; readonly file: string; readonly relatedFiles?: readonly string[] }
-type ScaBackfillable = { readonly evidenceSource?: string; readonly packageName?: string; readonly advisoryId?: string; readonly file?: string; readonly summary: string; readonly detail?: string }
-
-/**
- * CA-W1: backfill `packageName` / `advisoryId` on LLM `sca_config` hypotheses from the app unit's own SCA leads so
- * `verify_corroborated` always gets exact args. Narrowing: declared package, else package / advisory id named in the
- * hypothesis text, else the cited file, else the unit's sole lead. A field is filled only when the narrowed set agrees on it.
- */
-export function backfillScaLeadMetadata<H extends ScaBackfillable>(hyps: readonly H[], leads: readonly ScaLeadRef[]): H[] {
-  if (leads.length === 0) return [...hyps]
-  return hyps.map(h => {
-    if (h.evidenceSource !== 'sca_config' || (h.packageName && h.advisoryId)) return h
-    const text = `${h.summary} ${h.detail ?? ''}`.toLowerCase(), declared = h.packageName?.trim().toLowerCase()
-    const narrow = (pred: (l: ScaLeadRef) => boolean, pool: readonly ScaLeadRef[]): readonly ScaLeadRef[] => { const hit = pool.filter(pred); return hit.length > 0 ? hit : pool }
-    let pool: readonly ScaLeadRef[] = declared ? leads.filter(l => l.packageName.toLowerCase() === declared) : leads.filter(l => text.includes(l.packageName.toLowerCase()))
-    if (pool.length === 0 && !declared && h.file) pool = leads.filter(l => l.file === h.file || (l.relatedFiles ?? []).includes(h.file!))
-    if (pool.length === 0 && !declared && leads.length === 1) pool = leads
-    if (pool.length === 0) return h
-    pool = narrow(l => !!l.advisoryId && text.includes(l.advisoryId.toLowerCase()), pool)
-    const pkgs = new Set(pool.map(l => l.packageName)), advs = new Set(pool.map(l => l.advisoryId ?? ''))
-    const packageName = h.packageName ?? (pkgs.size === 1 ? [...pkgs][0] : undefined)
-    const advisoryId = h.advisoryId ?? (advs.size === 1 && [...advs][0] ? [...advs][0] : undefined)
-    return { ...h, ...(packageName ? { packageName } : {}), ...(advisoryId ? { advisoryId } : {}) }
-  })
 }

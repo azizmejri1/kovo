@@ -91,17 +91,18 @@ test('1: hunters mode — the white-box pre-pass makes zero LLM calls, keeps eve
   const root = buildWorkspace()
   const trivy = gatedTrivy()
   try {
-    let driverCalls = 0
-    const turnDriver = async (): Promise<InvestigatorAction[]> => { driverCalls += 1; return [] }
     const started = Date.now()
     const res = await Promise.race([
-      runWhiteBoxPipeline({ repoDir: root, allowedOrigins: [ORIGIN], allowedPersonas: PRINCIPALS.map(p => p.id), turnDriver, llmAudit: 'hunters', trivyRunner: trivy.runner, env: { ...process.env, KOVO_SCA_TRIVY: '1' } }),
+      runWhiteBoxPipeline({
+        repoDir: root, allowedOrigins: [ORIGIN], allowedPersonas: PRINCIPALS.map(p => p.id), trivyRunner: trivy.runner,
+        env: { ...process.env, KOVO_SCA_TRIVY: '1' },
+      }),
       new Promise<never>((_, reject) => setTimeout(() => reject(new Error('pre-pass blocked on the gated Trivy scan')), 2_500).unref()),
     ])
-    assert.equal(driverCalls, 0, 'zero LLM turns in the pre-pass')
     assert.ok(Date.now() - started < 2_500, 'the pre-pass returns in seconds')
     assert.equal(res.matrixStats.mode, 'hunters_stream')
     assert.equal(res.planStats.auditMode, 'hunters_stream')
+    assert.equal(res.planStats.filesPacked, 0, 'no source packed for an LLM planner (the input has no turn driver at all)')
     assert.equal(res.planStats.hypothesesCount, res.hypotheses.length, 'wb_plan counts the promoted deterministic hypotheses (never 0 when dossiers exist)')
     assert.ok(res.hypotheses.some(h => h.evidenceSource === 'sibling_diff' && /\/invoices\/export$/.test(h.pathTemplate ?? '')), 'sibling-diff dossier promoted at T=0')
     assert.ok((res.obligations?.length ?? 0) > 0, 'data-access obligations ready for the matrix sweep + Lead Market seeds')
@@ -109,11 +110,6 @@ test('1: hunters mode — the white-box pre-pass makes zero LLM calls, keeps eve
     trivy.release()
     const deferred = await res.deferredScaResults!
     assert.ok(trivy.calls() >= 1 && deferred.length >= 1, 'the background pass runs Trivy and resolves with app results')
-
-    // Contrast: the classic inline mode (Lead Market OFF) still drives the LLM planner — the switch is what removed it.
-    let inlineCalls = 0
-    await runWhiteBoxPipeline({ repoDir: root, allowedOrigins: [ORIGIN], allowedPersonas: ['org_a_member'], trivy: 'off', turnDriver: async () => { inlineCalls += 1; return [] } })
-    assert.ok(inlineCalls >= 1, 'inline mode keeps the planner')
   } finally { trivy.release(); rmSync(root, { recursive: true, force: true }) }
 })
 

@@ -19,13 +19,6 @@ import {
   renderCodeDataflowSliceText,
 } from '../src/server/discovery/graph/program-graph.ts'
 import { baseFields } from '../src/server/floor-heuristics.ts'
-import {
-  ASSIGNMENT_BRIEF_CODE_MAX_BYTES,
-  ASSIGNMENT_BRIEF_MAX_BYTES,
-  ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE,
-  buildAssignmentBriefPacket,
-  measureAssignmentBriefBytes,
-} from '../src/server/orchestration/assignments/assignment-brief.ts'
 import { injectUniversalParam, type ProbeDifferentialRequest } from '../src/server/probes/context.ts'
 import { type DifferentialResult, probeDifferential } from '../src/server/surface-engine.ts'
 import { brokerFloorRecipeDeps, floorRecipe, runFloorRecipe, wiredRecipeForSpecKind } from '../src/server/verify/floor/floor-recipes.ts'
@@ -369,14 +362,12 @@ describe('white-box code evidence in agent briefs (formerly v7-whitebox)', () =>
    * Covers the five brief-evidence deliverables against synthetic monorepo sources only
    * (no benchmark app, seed, route or challenge identifier is consulted):
    *
-   *   1. a 4-hop route -> controller -> service -> repository sink produces a <= 600 B slice that
-   *      the assignment brief renders;
+   *   1. a 4-hop route -> controller -> service -> repository sink produces a <= 600 B slice;
    *   2. a sibling route carrying `requireAdmin` yields explicit `missing_guard` evidence with the
    *      sibling file:line, both on the hypothesis and inside the slice;
    *   3. module secret-shaped literals become value-free `code_hint`s (the literal is never rendered);
-   *   4. briefs stay under the 4 KB hard ceiling, even with an expanded slice and adversarial inputs;
-   *   5. output is deterministic and building slices/briefs never edits repository sources;
-   *   6. `resolveSuspectEntrypoint` returns the full chain (depth >= 6) plus guards and sink.
+   *   4. output is deterministic and building slices never edits repository sources;
+   *   5. `resolveSuspectEntrypoint` returns the full chain (depth >= 6) plus guards and sink.
    */
 
   const ADMIN_USERS_ROUTE = ['PATCH', '/v3/admin/users/:id'] as const
@@ -604,24 +595,6 @@ describe('white-box code evidence in agent briefs (formerly v7-whitebox)', () =>
       assert.ok(Buffer.byteLength(JSON.stringify(slice), 'utf8') <= CODE_DATAFLOW_SLICE_MAX_BYTES)
     })
 
-    test('brief renders the slice and keeps it inside the slice budget', (t) => {
-      const repo = writeTree(t, MONOREPO)
-      const slice = findSlice(repo, ...BILLING_ROUTE)
-      const packet = buildAssignmentBriefPacket({
-        missionKind: 'class_scan',
-        origin: 'https://mono.local',
-        routes: [{ method: 'GET', path: '/v2/billing/invoices/:id', params: ['id'], riskScore: 80 }],
-        personas: [{ handle: 'mono-alice', role: 'member', harvestedIds: ['inv-alpha-1'] }],
-        codeSlice: slice,
-      })
-      const parsed = JSON.parse(packet.text) as { code?: CodeDataflowSlice; routes: unknown[] }
-      assert.ok(parsed.code, 'brief must render the code slice')
-      assert.equal(parsed.code?.sink?.kind, 'db_query')
-      assert.ok((parsed.code?.hops.length ?? 0) >= 4)
-      assert.ok(Buffer.byteLength(JSON.stringify(parsed.code), 'utf8') <= ASSIGNMENT_BRIEF_CODE_MAX_BYTES)
-      assert.ok(packet.bytes <= ASSIGNMENT_BRIEF_MAX_BYTES)
-    })
-
     test('Nest input schema (query names) and guard chain survive into the slice', (t) => {
       const repo = writeTree(t, MONOREPO)
       const slice = findSlice(repo, 'GET', '/reports/export')
@@ -743,17 +716,6 @@ describe('white-box code evidence in agent briefs (formerly v7-whitebox)', () =>
       assert.ok(!text.includes(SECRET_VALUE), 'slice text must not contain the secret value')
       assert.ok(!text.includes('hunter2'), 'slice text must not contain connection-string credentials')
 
-      const packet = buildAssignmentBriefPacket({
-        missionKind: 'class_scan',
-        origin: 'https://mono.local',
-        routes: [{ method: 'GET', path: '/v2/billing/invoices/:id', params: ['id'], riskScore: 80 }],
-        codeSlice: slice,
-        codeExpansion: 'full',
-      })
-      assert.ok(!packet.text.includes(SECRET_VALUE))
-      assert.ok(!packet.text.includes('hunter2'))
-      assert.match(packet.text, /"kind":"secret"/)
-
       // Hints are also attached to the program graph at extraction time, so a caller without
       // repository sources still gets them (values stay redacted).
       const graph = graphFor(repo)
@@ -763,65 +725,18 @@ describe('white-box code evidence in agent briefs (formerly v7-whitebox)', () =>
     })
   })
 
-  describe('v7 whitebox: brief size and determinism', () => {
-    test('brief stays under the 4 KB ceiling with an expanded slice and adversarial input', (t) => {
-      const repo = writeTree(t, MONOREPO)
-      const slice = findSlice(repo, ...BILLING_ROUTE)
-      const routes = Array.from({ length: 40 }, (_, i) => ({
-        method: i % 2 ? 'POST' : 'GET',
-        path: `/api/tenant/${i}/resource-with-a-long-name/${'x'.repeat(60)}`,
-        params: Array.from({ length: 10 }, (_, p) => `parameter_${p}_with_a_long_name`),
-        riskScore: i % 100,
-      }))
-      const packet = buildAssignmentBriefPacket({
-        missionKind: 'class_scan',
-        origin: 'https://mono.local',
-        routes,
-        linkedRoutes: routes.slice(0, 20),
-        personas: Array.from({ length: 20 }, (_, i) => ({
-          handle: `persona_${i}`,
-          role: 'tenant_member',
-          harvestedIds: [`resource-${i}`],
-        })),
-        baseline: {
-          status: 200,
-          topLevelKeys: Array.from({ length: 40 }, (_, i) => `top_level_key_${i}`),
-          sampleNumericOrStateFields: Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`field_${i}`, i])),
-        },
-        alreadyConfirmedOnOrigin: Array.from({ length: 20 }, (_, i) => ({ method: 'GET', path: `/api/confirmed/${i}` })),
-        codeSlice: slice,
-        codeExpansion: 'full',
-      })
-      assert.ok(packet.bytes <= ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE, `bytes=${packet.bytes}`)
-      assert.ok(packet.bytes <= 4096)
-      assert.equal(measureAssignmentBriefBytes(packet.text), packet.bytes)
-      assert.equal(JSON.parse(packet.text).mission, 'class_scan')
+  describe('v7 whitebox: slice determinism', () => {
 
-      const compact = buildAssignmentBriefPacket({ missionKind: 'class_scan', origin: 'https://mono.local', codeSlice: slice })
-      assert.ok(compact.bytes <= ASSIGNMENT_BRIEF_MAX_BYTES)
-    })
-
-    test('repeated slice and brief builds are byte-identical', (t) => {
+    test('repeated slice builds are byte-identical', (t) => {
       const repo = writeTree(t, MONOREPO)
       const first = findSlice(repo, ...BILLING_ROUTE)
       const second = findSlice(repo, ...BILLING_ROUTE)
       assert.deepEqual(first, second)
-      const briefInput = {
-        missionKind: 'class_scan' as const,
-        origin: 'https://mono.local',
-        routes: [{ method: 'GET', path: '/v2/billing/invoices/:id', params: ['id'], riskScore: 80 }],
-        personas: [{ handle: 'mono-alice', role: 'member', harvestedIds: ['inv-alpha-1'] }],
-        codeSlice: first,
-      }
-      const a = buildAssignmentBriefPacket(briefInput)
-      const b = buildAssignmentBriefPacket({ ...briefInput, codeSlice: second })
-      assert.equal(a.text, b.text)
-      assert.equal(a.bytes, b.bytes)
     })
   })
 
   describe('v7 whitebox: runtime purity and multi-hop binding', () => {
-    test('building slices and briefs never edits repository sources', (t) => {
+    test('building slices never edits repository sources', (t) => {
       const repo = writeTree(t, MONOREPO)
       const relative = Object.keys(MONOREPO)
       const snapshot = () => relative.map(path => {
@@ -837,10 +752,7 @@ describe('white-box code evidence in agent briefs (formerly v7-whitebox)', () =>
       const before = snapshot()
       const graph = graphFor(repo)
       for (const [method, path] of [BILLING_ROUTE, ADMIN_USERS_ROUTE, DEEP_ROUTE]) {
-        const slice = buildCodeDataflowSlice(graph, `${method} ${path}`, { files: repo.files })
-        if (slice) {
-          buildAssignmentBriefPacket({ missionKind: 'class_scan', origin: 'https://mono.local', codeSlice: slice })
-        }
+        buildCodeDataflowSlice(graph, `${method} ${path}`, { files: repo.files })
       }
       deriveCodeToRuntimeHypotheses(graph)
       resolveSuspectEntrypoint(undefined, { file: 'services/deep/src/levels.ts', line: 7 }, undefined, { programGraph: graph })

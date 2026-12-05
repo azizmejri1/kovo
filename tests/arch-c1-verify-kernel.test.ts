@@ -6,7 +6,7 @@
  *     duplicated in `agent-session.ts` (file size is governed by `scripts/size-baseline.json`,
  *     not by a brittle hard-coded LOC pin here).
  *  2. Full re-export identity parity between `agent-prompts.ts` and `agent-session.ts` (zero
- *     broken external imports), preserving `v8-sdk-adoption`'s 4 KB multi-hop brief cap.
+ *     broken external imports).
  *  3. `replay-feedback.ts` short-circuits retired legacy DSL payloads cleanly with
  *     `retriesRemaining: 0` and redacted `assertionSummary`, with zero v8 contamination.
  */
@@ -18,7 +18,6 @@ import { fileURLToPath } from 'node:url'
 
 import * as agentPrompts from '../src/server/runtime/agent/agent-prompts.ts'
 import * as agentSession from '../src/server/runtime/agent/agent-session.ts'
-import { buildAssignmentBriefPacket, ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE } from '../src/server/orchestration/assignments/assignment-brief.ts'
 import { buildInlineVerifyFeedback } from '../src/server/replay-feedback.ts'
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
@@ -47,7 +46,7 @@ test('C1.1: agent-prompts.ts owns prompt builders and agent-session.ts does not 
   }
 })
 
-test('C1.2: agent-session.ts maintains strict re-export identity parity with agent-prompts.ts and preserves v8 prompt contracts', () => {
+test('C1.2: agent-session.ts maintains strict re-export identity parity with agent-prompts.ts', () => {
   const sharedSymbols = [
     'coordinatorPrompt',
     'workerInput',
@@ -63,29 +62,6 @@ test('C1.2: agent-session.ts maintains strict re-export identity parity with age
       `agent-session.ts must re-export ${name} directly from agent-prompts.ts`,
     )
   }
-
-  // Expanded 4 KB multi-hop brief preservation stays intact.
-  const packet = buildAssignmentBriefPacket({
-    missionKind: 'multihop_chain',
-    origin: 'https://api.example.invalid',
-    routes: [
-      { method: 'GET', path: '/api/v1/hop1', riskScore: 80 },
-      { method: 'POST', path: '/api/v1/target', riskScore: 95 },
-    ],
-    personas: [
-      { handle: 'member_b', role: 'member (org_b)' },
-      { handle: 'owner_a', role: 'owner (org_a)' },
-    ],
-    hopCheckpoint: {
-      branchKey: 'branch-c1',
-      depth: 2,
-      verifiedHops: [{ hop: 1, receiptId: 'h1', capId: 'cap:hop_1:tok', surface: 'http', actor: 'member_b' }],
-      capabilityHandles: ['cap:hop_1:tok'],
-      nextGoal: { endpoint: 'POST /api/v1/target', goal: 'Pivot via cap:hop_1:tok' },
-      doNotRediscover: true,
-    },
-  })
-  assert.ok(packet.bytes <= ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE)
 })
 
 test('C1.5: replay-feedback.ts short-circuits retired DSL payloads with retriesRemaining=0 and zero v8 contamination', () => {

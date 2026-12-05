@@ -4,7 +4,7 @@
  * Prevents runtime ↔ prompt/skill ↔ tool-schema drift and hardcoded micro-cap regressions:
  *   1. Prompt ↔ Skill ↔ Runtime Contract Lint:
  *      - Extracts every fenced ts/typescript/js snippet mentioning `kovo_verify`, `ctx.`, or
- *        `seal_capability` from `src/server/agent-prompts.ts` and `src/skills/*.md`.
+ *        `seal_capability` from `src/server/agent-prompts.ts`.
  *      - Asserts zero retired selectors (`regex` in `seal_capability`/`seal`), zero metadata-only
  *        `kovo_verify` calls missing `script`/`scriptPath`, zero v8 benchmark literals, and
  *        clean strict TypeScript typecheck against `worker/kovo_verify/kovo_verify.ts` (including
@@ -51,14 +51,9 @@ import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
 
 import { workerSessionInstructions } from '../src/server/runtime/agent/agent-prompts.ts'
-import {
-  RECORD_COVERAGE_BRIEF_GUIDANCE,
-  buildAssignmentBrief,
-} from '../src/server/orchestration/assignments/assignment-brief.ts'
 import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   RECORD_COVERAGE_CONTRACT,
-  buildRecordCoverageBriefGuidance,
   coverageStatusRank,
 } from '../src/server/coverage-category.ts'
 import { coverageClosureStatuses } from '../src/domain.ts'
@@ -208,18 +203,10 @@ test('Check 1: Prompt & skill fenced snippets obey SDK contract, strict TS types
     { source: 'src/server/agent-prompts.ts#workerSessionInstructions(code-auditor)', text: workerSessionInstructions('code-auditor') },
   ]
 
-  const skillsDir = join(REPO_ROOT, 'src/skills')
-  const skillFiles = readdirSync(skillsDir).filter(f => f.endsWith('.md')).sort()
-  const skillSurfaces = skillFiles.map(file => ({
-    source: `src/skills/${file}`,
-    text: readFileSync(join(skillsDir, file), 'utf8'),
-  }))
-
   // Also inspect raw agent-prompts.ts for any template-literal fenced blocks not yet rendered above.
   const rawPromptsSrc = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/agent-prompts.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
   const rawSurfaces = [
     ...promptSurfaces,
-    ...skillSurfaces,
     { source: 'src/server/agent-prompts.ts#raw', text: rawPromptsSrc },
   ]
 
@@ -242,7 +229,8 @@ test('Check 1: Prompt & skill fenced snippets obey SDK contract, strict TS types
     }
   }
 
-  assert.ok(snippets.length >= 2, `Expected >= 2 relevant fenced snippets across prompts/skills, found ${snippets.length}`)
+  // Fenced-snippet floor retired with src/skills/ (c17-p3): prompts carry no fenced snippets today, so every snippet
+  // that appears later is still linted/typechecked below.
 
   // 1a) AST + textual checks: zero retired `regex` selectors, zero metadata-only `kovo_verify` calls, zero benchmark literals.
   const BENCHMARK_ARCHETYPE_RE = /\b(?:paygrid|shipforge|nexusiam|connecthub)\b/i
@@ -299,7 +287,7 @@ test('Check 1: Prompt & skill fenced snippets obey SDK contract, strict TS types
     walk(sf)
   }
 
-  // 1b) Full repo anti-contamination sweep across src/server/ and src/skills/.
+  // 1b) Full repo anti-contamination sweep across src/server/.
   const contamination = scanSourceTreeForContamination(REPO_ROOT)
   assert.equal(contamination.ok, true, `v8 contamination detected: ${JSON.stringify(contamination.hits)}`)
 
@@ -1475,7 +1463,7 @@ test('Check 6: R4-C-1 & R4-C-2 — every host-minted oracle enforces per-exchang
 // ---------------------------------------------------------------------------
 // Check 7 — R3-15 Single Authoritative RecordCoverageContract Parity Lock-In
 // ---------------------------------------------------------------------------
-test('Check 7: R3-15 — store-findings validation and worker brief share ONE RECORD_COVERAGE_CONTRACT across all 5 statuses', () => {
+test('Check 7: R3-15 — store-findings validation shares ONE RECORD_COVERAGE_CONTRACT across all 5 statuses', () => {
   // 7a) Contract statuses cover every CoverageClosureStatus value.
   const contractStatuses = [...Object.keys(RECORD_COVERAGE_CONTRACT)].sort()
   assert.deepEqual(contractStatuses, [...coverageClosureStatuses].sort(), 'RECORD_COVERAGE_CONTRACT keys must cover all CoverageClosureStatus values')
@@ -1492,9 +1480,8 @@ test('Check 7: R3-15 — store-findings validation and worker brief share ONE RE
     }
   }
 
-  // 7c) Zero store/brief drift: verify live wiring in store-findings.ts and assignment-brief.ts.
+  // 7c) Zero store drift: verify live wiring in store-findings.ts.
   const storeFindingsSrc = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/store-findings.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
-  const briefSrc = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/assignment-brief.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
 
   assert.match(storeFindingsSrc, /\bRECORD_COVERAGE_CONTRACT\b/, 'store-findings.ts must consume RECORD_COVERAGE_CONTRACT')
   assert.match(storeFindingsSrc, /\bvalidateRecordCoverageContractInput\s*\(/, 'store-findings.ts must validate via validateRecordCoverageContractInput')
@@ -1504,16 +1491,6 @@ test('Check 7: R3-15 — store-findings validation and worker brief share ONE RE
     /input\.status === 'no_issue_found' \|\| input\.status === 'ruled_out'/,
     'store-findings.ts must derive exchange requirement from RECORD_COVERAGE_CONTRACT, not a hardcoded status check',
   )
-
-  assert.match(briefSrc, /\bbuildRecordCoverageBriefGuidance\s*\(/, 'assignment-brief.ts must derive coverage guidance from RECORD_COVERAGE_CONTRACT')
-  const expectedGuidance = buildRecordCoverageBriefGuidance()
-  assert.equal(RECORD_COVERAGE_BRIEF_GUIDANCE, expectedGuidance)
-  const briefJson = buildAssignmentBrief({
-    missionKind: 'class_scan',
-    origin: 'https://canary-coverage.example.invalid',
-    routes: [{ method: 'GET', path: '/api/items' }],
-  })
-  assert.ok(briefJson.includes(expectedGuidance), 'rendered assignment brief must surface RECORD_COVERAGE_CONTRACT guidance')
 
   // 7d) Interim route-safe precedence invariant: reported > needs_follow_up > negative closures > unprobed.
   assert.ok(coverageStatusRank('reported') > coverageStatusRank('needs_follow_up'))
@@ -1526,11 +1503,9 @@ test('Check 7: R3-15 — store-findings validation and worker brief share ONE RE
 // ---------------------------------------------------------------------------
 // Check 8 — Prompt/Brief/Playbook Terminal Class <-> TERMINAL_CLASS_CONTRACT Canary
 // ---------------------------------------------------------------------------
-test('Check 8: All terminalVulnClass/vulnClass examples in assignment-brief, agent-prompts, and multihop-chains resolve in TERMINAL_CLASS_CONTRACT', () => {
+test('Check 8: All terminalVulnClass/vulnClass examples in agent-prompts resolve in TERMINAL_CLASS_CONTRACT', () => {
   const targetFiles = [
-    resolveCanonicalPath('src/server/assignment-brief.ts', loadRepoMoveLedger(REPO_ROOT)),
     resolveCanonicalPath('src/server/agent-prompts.ts', loadRepoMoveLedger(REPO_ROOT)),
-    'src/skills/multihop-chains.md',
   ] as const
 
   const checkedClasses = new Set<string>()
@@ -1589,11 +1564,8 @@ test('Check 8: All terminalVulnClass/vulnClass examples in assignment-brief, age
     [],
     `Unmapped terminalVulnClass/vulnClass example(s) not in TERMINAL_CLASS_CONTRACT: ${invalidCitations.join(', ')}`,
   )
-  assert.ok(
-    checkedClasses.size >= 1,
-    `Expected >= 1 canonical terminal class validated, got ${checkedClasses.size}: ${[...checkedClasses].join(', ')}`,
-  )
-
+  // Floor of >= 1 validated class retired with assignment-brief.ts + multihop-chains.md (c17-p3); agent-prompts.ts is
+  // still swept so any future terminalVulnClass example must resolve.
 })
 
 test('Check 9: C5-P1 — http_send exposes arm, submit_specialist_leads exposes wireDossier, and the persona prompt renders arm-only principals with setup/control tags', () => {

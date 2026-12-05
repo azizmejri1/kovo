@@ -12,14 +12,14 @@ import { buildLiveTestSeam } from './helpers/live-run-graph.ts'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer as createHttpServer, createServer, request } from 'node:http'
 import type { Server as HttpServer, IncomingMessage, Server, ServerResponse } from 'node:http'
 import { createServer as createH2cServer } from 'node:http2'
 import { createServer as createNetServer, createServer as createTcpServer } from 'node:net'
 import type { AddressInfo, Server as NetServer, Socket } from 'node:net'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { after, before, describe, test } from 'node:test'
 import type { TestContext } from 'node:test'
 import { egressHttp2 } from '../src/server/boundary/egress/gateway.ts'
@@ -72,21 +72,13 @@ import { runOption7V9Engine } from '../src/server/engine/index.ts'
 import { buildV9Grant } from '../src/server/engine/live-adapters.ts'
 import { v9EdgeProtectedOrigins } from '../src/server/engine/live-seam-helpers.ts'
 import { NegativeKnowledgeCache, normalizePathTemplate } from '../src/server/engine/negative-knowledge.ts'
-import type { InvestigatorAction, Option7RunResult, Option7TurnDriver } from '../src/server/engine/option7-coordinator.ts'
+import type { Option7RunResult } from '../src/server/engine/option7-coordinator.ts'
 import { applyBasePath } from '../src/server/engine/probing-helpers.ts'
 import { renderAssetOwnerSystemPrompt } from '../src/server/engine/prompt-views.ts'
 import { ProviderCircuitBreakerRouter } from '../src/server/engine/provider-circuit-breaker.ts'
 import type { ProviderCircuitFailureInput } from '../src/server/engine/provider-circuit-breaker.ts'
 import { assertPrincipalAllowed, PrincipalScopeDeniedError, ProxyGrid } from '../src/server/engine/proxy-grid.ts'
 import type { GridCapability, GridPrincipal, GridRoute, PrincipalScopePolicy } from '../src/server/engine/proxy-grid.ts'
-import { runShardedAppAudit } from '../src/server/engine/whitebox-app-auditor.ts'
-import type { AppAuditUnit, GuardAnomalySummary, ScaLeadSummary } from '../src/server/engine/whitebox-app-auditor.ts'
-import {
-  coerceHypothesisList,
-  extractHypothesesFromActions,
-  salvageHypothesisItem,
-  salvageHypothesisItems,
-} from '../src/server/engine/whitebox-plan-json.ts'
 import { withEnv } from './helpers/with-env.ts'
 import { pinToWaveAsset } from './helpers/wave-asset-driver.ts'
 import {
@@ -1624,8 +1616,6 @@ describe('wave-2 prioritization, route-group salvage, and circuits', () => {
    *     high-signal origins split out of ANY multi-origin card family under a small per-card cap.
    *  2. Next.js App Router route groups `(group)` and parallel slots `@slot` are stripped from filesystem-derived routes
    *     (basePath preserved; non-App-Router literals untouched).
-   *  3. Per-item tolerant salvage of `submit_whitebox_hypotheses` (stringified / wrapped / partially malformed payloads)
-   *     keeps every valid hypothesis, counts dropped items, and deterministic leads survive a failed LLM shard.
    *  4. Anon `Authorization` denials carry the exact synthetic sentinel hint; POST + `Next-Action` HTTP 500s never trip
    *     `broker.circuit_open` while 502s and regular 500s still do.
    */
@@ -1722,73 +1712,6 @@ describe('wave-2 prioritization, route-group salvage, and circuits', () => {
 
     assert.equal(normalizeReconRoute('src/app/(shop)/@cart/checkout/[id]/route.ts'.replace(/\/route\.ts$/, '')), '/checkout/:id')
     assert.equal(normalizeReconRoute('/users/@me'), '/users/@me', 'a non-App-Router literal `@me` segment is a real URL segment')
-  })
-
-  // ---------------------------------------------------------------------------------------------------------------
-  // Fix 3: per-item tolerant salvage of submit_whitebox_hypotheses
-  // ---------------------------------------------------------------------------------------------------------------
-
-  const goodItem = { title: 'Role update skips ownership check', routes: ['POST /api/users/:id/role'], priority: 90, assetKey: 'identity_access' }
-
-  test('C11-A Fix 3a: stringified, wrapped, and single-object hypotheses payloads are unwrapped', () => {
-    const stringified = extractHypothesesFromActions([{ tool: 'submit_whitebox_hypotheses', hypotheses: JSON.stringify([goodItem]) } as unknown as InvestigatorAction])
-    assert.equal(stringified.source, 'tool_call'); assert.equal(stringified.items.length, 1)
-    const doubleEncoded = extractHypothesesFromActions([{ tool: 'submit_whitebox_hypotheses', hypotheses: JSON.stringify(JSON.stringify({ items: [goodItem, goodItem] })) } as unknown as InvestigatorAction])
-    assert.equal(doubleEncoded.items.length, 2)
-    const nested = extractHypothesesFromActions([{ tool: 'submit_whitebox_hypotheses', hypotheses: { items: [goodItem] } } as unknown as InvestigatorAction])
-    assert.equal(nested.source, 'tool_call'); assert.equal(nested.items.length, 1)
-    const single = extractHypothesesFromActions([{ tool: 'submit_whitebox_hypotheses', hypotheses: goodItem } as unknown as InvestigatorAction])
-    assert.equal(single.items.length, 1)
-    assert.equal(coerceHypothesisList({ dossiers: { results: [goodItem] } })?.length, 1)
-    assert.equal(coerceHypothesisList('not json at all'), null)
-    // Truncated text still falls through to the truncation recovery (both complete objects kept).
-    const truncated = extractHypothesesFromActions([{ tool: 'submit_whitebox_hypotheses', hypotheses: `[${JSON.stringify(goodItem)},${JSON.stringify(goodItem)},{"title":"cut` } as unknown as InvestigatorAction])
-    assert.equal(truncated.source, 'recovered_truncated_json'); assert.equal(truncated.items.length, 2)
-  })
-
-  test('C11-A Fix 3b: each item is normalized independently and malformed items are only counted', () => {
-    const fixed = salvageHypothesisItem({
-      summary: '  Tenant export lacks scoping  ', routes: 'GET /api/exports/:id', steps: '["control","variant"]', sourceFiles: [{ file: 'src/export.ts', line: 12 }],
-      relatedFiles: 7, priority: '85', evidenceSource: 'LLM-Audit', authState: 'Cross Tenant', assetKey: ['bad'],
-    })!
-    assert.equal(fixed.title, 'Tenant export lacks scoping')
-    assert.deepEqual(fixed.routes, ['GET /api/exports/:id'])
-    assert.deepEqual(fixed.steps, ['control', 'variant'])
-    assert.deepEqual(fixed.sourceFiles, ['src/export.ts:12'])
-    assert.equal(fixed.relatedFiles, undefined, 'wrong-typed optional field dropped, not the whole item')
-    assert.equal(fixed.priority, 85)
-    assert.equal(fixed.evidenceSource, 'llm_audit'); assert.equal(fixed.authState, 'cross_tenant')
-    assert.equal(fixed.assetKey, undefined)
-    assert.equal(salvageHypothesisItem(JSON.stringify(goodItem))?.title, goodItem.title, 'a JSON-stringified item is parsed')
-    const { items, dropped } = salvageHypothesisItems([goodItem, 42, null, { routes: ['GET /x'] }, 'garbage', { name: 'Fallback title' }])
-    assert.equal(items.length, 2); assert.equal(dropped, 4)
-  })
-
-  test('C11-A Fix 3b/3c: a partially malformed shard keeps valid items, and deterministic leads survive a failed shard', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'kovo-c11-salvage-'))
-    const put = (rel: string, content: string): void => { mkdirSync(dirname(join(root, rel)), { recursive: true }); writeFileSync(join(root, rel), content, 'utf8') }
-    try {
-      for (const id of ['web', 'api']) put(`apps/${id}/src/index.ts`, 'export function handler(req: any) { return req.body }\n')
-      const units: AppAuditUnit[] = [{ appId: 'web', relRoot: 'apps/web', name: 'web' }, { appId: 'api', relRoot: 'apps/api', name: 'api' }]
-      const guardAnomalies: GuardAnomalySummary[] = [{ appId: 'api', kind: 'missing_gateway_vs_siblings', severity: 'high', method: 'POST', path: '/internal/jobs', file: 'apps/api/src/index.ts', line: 1, missingGuards: ['gatewayGuard'] }]
-      const scaLeads: ScaLeadSummary[] = [{ appId: 'api', packageName: 'synthetic-cms', version: '1.0.0', severity: 'high', matchKind: 'confirmed_config_match', file: 'apps/api/src/index.ts', summary: 'Synthetic advisory surface enabled by config' }]
-      const turnDriver: Option7TurnDriver = async req => {
-        if (req.branchId.includes('_api')) return [{ tool: 'complete', summary: 'prose only, no JSON' }]
-        return [{ tool: 'submit_whitebox_hypotheses', hypotheses: JSON.stringify([
-          { title: 'Web form action trusts client role', routes: 'POST /api/profile', priority: '88', authState: 'USER' },
-          { routes: ['GET /x'] }, 'not-an-object',
-          { title: 'Web export missing owner filter', routes: ['GET /api/exports/:id'], sourceFiles: 'apps/web/src/index.ts:1' },
-        ]) } as unknown as InvestigatorAction]
-      }
-      const res = await runShardedAppAudit({ repoDir: root, appUnits: units, guardAnomalies, scaLeads, allowedOrigins: [LIVE], allowedPersonas: ['member_a'], turnDriver, env: {}, maxFollowUpTurns: 0 })
-      const web = res.shardResults.find(r => r.appId === 'web')!
-      assert.equal(web.status, 'ok'); assert.equal(web.hypothesesCount, 2); assert.equal(web.droppedItems, 2)
-      assert.equal(res.droppedItems, 2)
-      assert.ok(res.hypotheses.some(h => h.summary.startsWith('Web form action') && h.routeOrAction === 'POST /api/profile' && h.authState === 'user' && h.priority === 88))
-      assert.equal(res.shardResults.find(r => r.appId === 'api')!.status, 'parse_error')
-      assert.ok(res.hypotheses.some(h => h.appId === 'api' && h.evidenceSource === 'sibling_diff'), 'sibling_diff lead retained despite the failed shard')
-      assert.ok(res.hypotheses.some(h => h.appId === 'api' && h.evidenceSource === 'sca_config'), 'sca_config lead retained despite the failed shard')
-    } finally { rmSync(root, { recursive: true, force: true }) }
   })
 
   // ---------------------------------------------------------------------------------------------------------------

@@ -47,7 +47,6 @@ import {
 import type { RootMintSubject, RootViolationEdge } from '../src/server/core/dedup/root-violation-edge.ts'
 import { DEFAULT_DEDUP_POLICY } from '../src/server/core/dedup/spi.ts'
 import { extractDeclaredOperations } from '../src/server/discovery/graph/world-graph-openapi.ts'
-import { planMultiTrialExpansion } from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import { classifyPersonaMetadata } from '../src/server/persona-privilege.ts'
 import { retestCompositeChainPatch } from '../src/server/remediation/patch-workflow.ts'
 import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
@@ -596,21 +595,6 @@ describe('planner 400 fallback and HRC flood cap', () => {
     assert.ok(!(errRes.errorMessage ?? '').includes(opencodeProfile.key), 'provider API key must stay redacted in 400 diagnostic')
   })
 
-  test('Fix 2a: single-route HRC stubs are blocked from multi-trial expansion', () => {
-    // Multi-trial expansion skips single-route HRC stubs while expanding genuine high-priority chain steps
-    const expansions = planMultiTrialExpansion({
-      steps: [
-        { id: 'hrc-1', title: 'High-risk route coverage · POST /v1/orders', status: 'ready', priority: 95, dependsOnFactIds: [], dependsOnStepIds: [] },
-        { id: 'chain-1', title: 'Cross-origin token pivot -> admin write', status: 'ready', priority: 95, dependsOnFactIds: ['f1'], dependsOnStepIds: [] },
-      ],
-      concurrency: 6,
-      activeAssignments: 0,
-      multiTrialEnabled: true,
-      highSignalFactIds: new Set(['f1']),
-    })
-    assert.equal(expansions.some(e => e.step.id === 'hrc-1'), false, 'HRC stub must never fan out into duplicate trials')
-    assert.equal(expansions.some(e => e.step.id === 'chain-1'), true, 'non-HRC high-priority chain still expands')
-  })
 })
 
 // Consolidated from tests/fix-gb-unblind-and-escalation.test.ts.

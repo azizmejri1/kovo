@@ -69,7 +69,7 @@ export type {
   DetectQuarantinedOriginsInput, DetectQuarantinedOriginsResult, DispatchFunnelCountKey, DispatchFunnelCounts,
   DispatchFunnelStep, DispatchLane, DispatchLaneStep, DispatchStopEvaluation, DispatchStopReason,
   EffectivePhaseBConcurrencyInput, HighRiskEndpointCandidate, LlmPlannerGateDecision, LlmPlannerGateInput,
-  LlmPlannerGateReason, MultiTrialExpansion, OriginQuarantineReason, PassOneCoverage, PassOneCoverageStep,
+  LlmPlannerGateReason, OriginQuarantineReason, PassOneCoverage, PassOneCoverageStep,
   PerOriginFairnessOptions, PhaseBConcurrencyControllerOptions, PhaseBConcurrencySnapshot, PhaseBPressureKind,
   PhaseRequestBudgets, ProbeSelection, QuarantineObservedExchange, QuarantinedOriginRecord,
   ReconcileUnavailableOriginStepsInput, ReconcileUnavailableOriginStepsResult, ReinvestigationVerdict,
@@ -78,9 +78,8 @@ export type {
 } from './exec-dispatch-types.ts'
 export {
   DISPATCH_FUNNEL_COUNT_KEYS, FrontierWaveController, STRANDED_READY_STOP_REASONS, circuitBreakAction,
-  computeMultiTrialFanout, dispatchableReadySteps, emptyDispatchFunnel, evaluateDispatchStop,
-  isStepOriginUnavailable, multiTrialSurplusSlots, normalizeDispatchStopReason, permanentlyBlockedStepIds,
-  planMultiTrialExpansion,
+  dispatchableReadySteps, emptyDispatchFunnel, evaluateDispatchStop,
+  isStepOriginUnavailable, normalizeDispatchStopReason, permanentlyBlockedStepIds,
 } from './exec-dispatch-plan.ts'
 export type {
   FrontierDispatchOptions, FrontierDispatchPlan, FrontierWaveControllerOptions, RoundRobinDispatchOptions,

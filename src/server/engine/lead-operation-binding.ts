@@ -13,7 +13,7 @@ import type { DataAccessObligation } from '../discovery/audit/data-access-obliga
 import type { LeadOracleKind, LeadWireDossier } from './lead-market.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { GridRoute } from './proxy-grid.ts'
-import type { VerificationHint } from './whitebox-app-auditor.ts'
+import type { VerificationHint } from './whitebox-dossiers.ts'
 
 export const VALID_LEAD_ORACLES: ReadonlySet<string> = new Set(['authz', 'oob', 'browser', 'redirect', 'state_conservation', 'crypto', 'injection', 'script_proof'])
 export const trimmedStr = (v: unknown): string | undefined => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined)

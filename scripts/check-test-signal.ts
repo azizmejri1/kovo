@@ -94,9 +94,9 @@ export const BUG_MUSEUM_FAULTS: readonly BugMuseumFault[] = [
   },
   {
     id: 'monorepo-packages-traversal-false-reject', bugClass: 'monorepo-packages-traversal-false-reject',
-    file: 'src/server/engine/whitebox-auditor-followups.ts',
-    find: "const hasDotDot = rel.split('/').includes('..')",
-    replace: "const hasDotDot = rel.split('/').includes('..'); if (hasDotDot) return { deny: { code: 'PATH_TRAVERSAL', message: 'bug-museum fault' } }",
+    file: 'src/server/engine/source-tools.ts',
+    find: "  const segments = normalized.split('/')",
+    replace: "  const segments = normalized.split('/'); if (segments[0] === 'packages') return { ok: false, errorCode: 'PATH_TRAVERSAL', message: 'bug-museum fault', hint: '' }",
     expectedRows: ['monorepo-closure-reads'],
   },
   {

@@ -1,5 +1,5 @@
 /**
- * Deterministic white-box dossier promotion (split out of `whitebox-app-auditor.ts` to keep it under its line cap).
+ * Deterministic white-box dossier promotion (shared dossier types live in `whitebox-dossiers.ts`).
  *
  * Turns static leads into code-guided dossiers without an LLM. Sources: high-severity sibling-guard anomalies,
  * confirmed SCA config matches, v10 data-access obligations (route-bound when the static matrix knows the handler),
@@ -13,7 +13,7 @@ import { obligationRouteFields } from './obligation-route-binding.ts'
 import { applyBasePath, applyBasePathToRouteToken, normalizeBasePath } from './probing-helpers.ts'
 import type {
   AppAuditUnit, CodeGuidedAuthState, CodeGuidedHypothesis, GuardAnomalySummary, ObligationLeadSummary, ScaLeadSummary, StaticRouteSummary, VerificationHint,
-} from './whitebox-app-auditor.ts'
+} from './whitebox-dossiers.ts'
 import { XFF_RATE_LIMIT_ANOMALY_KIND, xffRateLimitVerificationHint } from './whitebox-hypothesis-selection.ts'
 import { normWorkspaceRel as normRel } from './whitebox-shard-paths.ts'
 

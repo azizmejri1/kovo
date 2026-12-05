@@ -4,7 +4,7 @@
  * Defensive QA: loopback fixture + real `VerifyRpcServer` exercising the TypeScript
  * `kovo_verify` SDK across positional, single-object, snake_case, camelCase, and flat-arg
  * calling conventions, result aliases (`.handle`/`.token`/
- * `.derivedHandle`/`.cap_id`), and documented recipe accuracy in `multihop-chains.md` and
+ * `.derivedHandle`/`.cap_id`), and documented recipe accuracy in
  * `agent-prompts.ts`.
  */
 import assert from 'node:assert/strict'
@@ -266,26 +266,14 @@ test('TS SDK hmac_sign, jwt_sign, and await_async support options objects, posit
 })
 
 test('Documented recipes use valid DERIVED_SECRET_KINDS, stay within LOC/byte budgets, and have zero contamination', () => {
-  const playbook = readFileSync(join(REPO_ROOT, 'src/skills/multihop-chains.md'), 'utf8')
   const prompts = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/agent-prompts.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
   const tsSdk = readFileSync(join(SDK_DIR, 'kovo_verify.ts'), 'utf8')
 
   const loc = (text: string) => text.trimEnd().split('\n').length
   assert.ok(loc(tsSdk) <= 900, `kovo_verify.ts is ${loc(tsSdk)} LOC (> 900)`)
 
-  // Invalid 'signing_material' must not appear; valid DerivedSecretKind must be used in multihop-chains.md
-  assert.equal(playbook.includes('signing_material'), false, 'multihop-chains.md must not reference invalid kind signing_material')
-  assert.ok(playbook.includes("kind: 'bearer_token'"), 'multihop-chains.md recipe must use valid DerivedSecretKind')
+  // Invalid 'signing_material' must not appear in agent prompts.
   assert.equal(prompts.includes('signing_material'), false, 'agent-prompts.ts must not reference invalid kind signing_material')
   assert.equal(prompts.includes('prove_composite(replayMode='), false, 'agent-prompts.ts must pass object to prove_composite')
-
-  // Every seal_capability kind mentioned in multihop-chains.md must be a valid DERIVED_SECRET_KINDS member
-  const validKinds = new Set([
-    'bearer_token', 'api_token', 'cookie', 'signed_url', 'oidc_assertion',
-    'signing_salt', 'hmac_key', 'jwt', 'header_secret', 'generic_secret',
-  ])
-  for (const match of playbook.matchAll(/seal_capability\([^)]*kind:\s*['"]([^'"]+)['"]/g)) {
-    assert.ok(validKinds.has(match[1]!), `invalid seal_capability kind "${match[1]}" in multihop-chains.md`)
-  }
   // Real-repo v8 contamination scan: asserted once in tests/v8-contamination.test.ts and by scripts/check-v8-contamination.ts (worker-gate + CI).
 })

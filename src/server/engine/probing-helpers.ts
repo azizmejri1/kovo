@@ -18,7 +18,7 @@ import { normalizePathTemplate } from './negative-knowledge.ts'
 import { extractNextActionHeader } from '../core/http/next-flight.ts'
 import { decodeProtocolRequest, decodeProtocolResponse, isSemanticDenial, type DecodedResponse } from '../protocol/index.ts'
 import { redact, type NamedSecret } from '../redact.ts'
-import type { CodeGuidedHypothesis, VerificationHint } from './whitebox-app-auditor.ts'
+import type { CodeGuidedHypothesis, VerificationHint } from './whitebox-dossiers.ts'
 
 /** Live Next.js App Router Server Action extracted during Phase-0 client-bundle analysis. */
 export interface RuntimeServerAction {

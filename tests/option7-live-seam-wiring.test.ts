@@ -50,7 +50,6 @@ import {
   waitForRunTerminal,
   listEventKinds,
   lastToolResultJson,
-  planWhiteBoxHypotheses,
 } from './helpers/option7-live-harness.ts'
 
 test('6: messy-LLM malformed path + BrokerDenied on Turn 1 returns structured tool error, self-corrects on Turn 2, confirms via kernel, and records endpoints + direct white-box repoDir', async () => {
@@ -1465,7 +1464,7 @@ test('12: V9-B7 loadCodeAuditHypothesesFromStorage bridges Store suspects into W
   }
 })
 
-test('13: V9-B8 records v9.option7.verify_result in SQLite on verify_chain (with redacted reason) and emits v9.option7.wb_plan + fact in white-box mode', async () => {
+test('13: V9-B8 records v9.option7.verify_result in SQLite on verify_chain (with redacted reason) and emits v9.option7.wb_plan in white-box mode', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b8-telemetry-'))
   const repoDir = join(dataDir, 'wb-repo')
   const restoreEnv = applyEnv({
@@ -1616,10 +1615,11 @@ test('13: V9-B8 records v9.option7.verify_result in SQLite on verify_chain (with
       'v9.option7.verify_result must never contain raw persona secrets',
     )
 
-    // Run maybeRunV9Option7Engine with v9RepoDir + onFact -> emits v9.option7.wb_plan and persists concise fact
+    let wbPlanCalled = false
+    // Run maybeRunV9Option7Engine with v9RepoDir -> emits v9.option7.wb_plan from the $0-LLM white-box pre-pass
     const ok = await maybeRunV9Option7Engine(
       {
-        leadMarketEnabled: false, // inline planner telemetry (Lead Market ON = $0-LLM hunters_stream pre-pass, see v11-no-prepass-waterfall)
+        leadMarketEnabled: false,
         storage,
         v9RepoDir: repoDir,
         allowedOrigins: [apiOrigin],
@@ -1645,24 +1645,8 @@ test('13: V9-B8 records v9.option7.verify_result in SQLite on verify_chain (with
         }),
         v9Verifier: async () => ({ verified: false, reason: 'none' }),
         v9TurnDriver: async req => {
-          if (req.asset.assetId === 'asset_whitebox_planner') {
-            return [
-              {
-                tool: 'complete',
-                summary: JSON.stringify([
-                  {
-                    title: 'Unchecked payout creation on POST /v1/payouts',
-                    assetKey: 'financial_ledger',
-                    priority: 95,
-                    routes: ['POST /v1/payouts'],
-                    steps: [`1. as member_a call POST ${apiOrigin}/v1/payouts`],
-                    invariant: 'privilege_boundary',
-                    sourceFiles: ['services/api/payouts.ts:1'],
-                  },
-                ]),
-              },
-            ]
-          }
+          if (req.asset.assetId === 'asset_whitebox_planner' || req.branchId === 'wb_plan_root')
+            wbPlanCalled = true
           return [{ tool: 'complete', summary: 'settled' }]
         },
       },
@@ -1672,27 +1656,18 @@ test('13: V9-B8 records v9.option7.verify_result in SQLite on verify_chain (with
 
     const wbPlanEv = listEventKinds(storage, setup.runId).find(e => e.kind === 'v9.option7.wb_plan')
     assert.ok(wbPlanEv, 'expected v9.option7.wb_plan event in SQLite')
-    assert.equal(wbPlanEv.detail?.filesPacked, 1)
-    assert.equal(wbPlanEv.detail?.hypothesesCount, 1)
+    // The white-box pre-pass is $0-LLM (hunters_stream): no planner turn, nothing packed into a prompt.
+    assert.equal(
+      wbPlanCalled,
+      false,
+      'the white-box pre-pass must never issue a wb_plan model turn',
+    )
+    assert.equal(wbPlanEv.detail?.auditMode, 'hunters_stream')
+    assert.equal(wbPlanEv.detail?.filesPacked, 0)
+    assert.equal(wbPlanEv.detail?.sourceChars, 0)
     assert.ok(
-      Number(wbPlanEv.detail?.sourceChars ?? 0) > 0 &&
+      typeof wbPlanEv.detail?.hypothesesCount === 'number' &&
         typeof wbPlanEv.detail?.elapsedMs === 'number',
-    )
-    // V9-C1 chunk telemetry is forwarded from WhiteBoxPlanStats onto the wb_plan event.
-    assert.equal(wbPlanEv.detail?.chunksTotal, 1)
-    assert.equal(wbPlanEv.detail?.chunksSucceeded, 1)
-    assert.equal(wbPlanEv.detail?.parseFailures, 0)
-    assert.ok(
-      Array.isArray(wbPlanEv.detail?.chunkResults) &&
-        (wbPlanEv.detail.chunkResults as unknown[]).length === 1,
-      `expected 1 chunkResult on wb_plan event, got: ${JSON.stringify(wbPlanEv.detail?.chunkResults)}`,
-    )
-    const facts = storage.runDetail(setup.runId).facts
-    assert.ok(
-      facts.some(
-        f => f.summary.includes('White-box planner') && f.summary.includes('1 hypothesis(es)'),
-      ),
-      `expected persisted concise white-box planner fact in Store, got: ${facts.map(f => f.summary).join(' | ')}`,
     )
   } finally {
     try {
@@ -2100,7 +2075,6 @@ test('14: V9-B9/D1 v9.option7.verify_result logs primary scriptReason cleanly wi
 
 test('15: V9-B9/C1 createV9TurnDriver sends only the submit_whitebox_hypotheses schema and preserves full >1KB pure-text JSON fallback for whitebox-planner', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b9-wb-text-'))
-  const repoDir = join(dataDir, 'repo')
   const restoreEnv = applyEnv({
     KOVO_DATA_DIR: dataDir,
     KOVO_ALLOW_LOCAL_LAB: '1',
@@ -2226,17 +2200,6 @@ test('15: V9-B9/C1 createV9TurnDriver sends only the submit_whitebox_hypotheses 
   const llmOrigin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
 
   try {
-    mkdirSync(join(repoDir, 'services', 'api'), { recursive: true })
-    writeFileSync(
-      join(repoDir, 'services', 'api', 'exports.ts'),
-      'app.get("/v1/exports/:id", handler)\n',
-      'utf8',
-    )
-    writeFileSync(
-      join(repoDir, 'services', 'api', 'invoices.ts'),
-      'app.post("/v1/webhooks/settlement", handler)\n',
-      'utf8',
-    )
     await saveModelProfile(
       {
         name: 'V9-B9-WB-Text',
@@ -2292,16 +2255,33 @@ test('15: V9-B9/C1 createV9TurnDriver sends only the submit_whitebox_hypotheses 
       `buildV9LiveSeam must return a finite deadlineMs within the 600s run window, got: ${String(seam.deadlineMs)}`,
     )
 
-    const planned = await planWhiteBoxHypotheses({
-      repoDir,
-      allowedOrigins: [apiOrigin],
-      allowedPersonas: ['member_a', 'dual_member'],
-      turnDriver: seam.v9TurnDriver!,
+    // One-shot white-box hypotheses turn driven straight through the live turn driver.
+    const actions = await seam.v9TurnDriver!({
+      asset: {
+        assetId: 'asset_whitebox_planner',
+        category: 'whitebox_planner',
+        title: 'White-box multi-step verification planner',
+        origins: [apiOrigin],
+        routes: [],
+        principals: [],
+        invariants: [],
+        crossServiceSecretFlows: [],
+        asymmetryCount: 0,
+        score: 0,
+      },
+      branchId: 'wb_plan_root',
+      turn: 0,
+      messages: [
+        { role: 'system', content: 'Return white-box hypotheses as JSON.' },
+        { role: 'user', content: 'Plan hypotheses for the mounted repo.' },
+      ],
+      toolNames: ['submit_whitebox_hypotheses'],
     })
+    const textAction = actions.find(a => a.tool === 'complete') as { summary?: unknown } | undefined
     assert.equal(
-      planned.length,
-      2,
-      `expected both hypotheses parsed from >600-char pure text JSON response, got: ${JSON.stringify(planned)}`,
+      textAction?.summary,
+      largeJsonPayload,
+      `expected the full >600-char pure text JSON response preserved untruncated, got: ${JSON.stringify(actions)}`,
     )
     const sentTools = (seenRequestBody as { tools?: unknown[] } | null)?.tools
     const sentToolNames = (sentTools ?? []).map(t => {

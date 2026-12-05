@@ -269,7 +269,6 @@ export const BASELINE_SOURCE_TEXT_PROBES: Readonly<Record<string, number>> = Obj
   'tests/v8-derived-custody.test.ts': 2,
   'tests/v8-frontier-scheduler.test.ts': 1,
   'tests/v8-invariant-synthesizer.test.ts': 1,
-  'tests/v8-multihop-skills.test.ts': 2,
   'tests/v8-patch-retest.test.ts': 1,
   'tests/v8-q27-fix-sdk-ergo.test.ts': 5,
   'tests/v8-sdk-adoption.test.ts': 1,
