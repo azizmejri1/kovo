@@ -12,20 +12,17 @@
 //
 // Screenshots: set UX_C_SHOT_DIR=<dir> to capture 1280×720 and 390×844 in light and dark.
 import assert from 'node:assert/strict'
-import { execFileSync, spawn } from 'node:child_process'
-import type { ChildProcess } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { once } from 'node:events'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
-import { createServer as createNetServer } from 'node:net'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { Browser, BrowserContext, Page } from '@playwright/test'
 import { Store } from '../../src/server/store.ts'
-import { HARDENED_NODE_FLAGS } from '../app.ts'
+import { spawnKovoServer } from '../helpers/kovo-server.ts'
 import { seedEnabledModelProfile } from '../helpers/seed-model-profile.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../..')
@@ -71,15 +68,6 @@ async function loadPlaywright(): Promise<{ pw: PlaywrightModule; executablePath:
     if (existsSync(candidate)) return { pw, executablePath: candidate }
   }
   return null
-}
-
-async function findFreePort(): Promise<number> {
-  const srv = createNetServer().listen(0, '127.0.0.1')
-  await once(srv, 'listening')
-  const addr = srv.address()
-  if (!addr || typeof addr === 'string') throw new Error('Could not allocate an ephemeral port.')
-  await new Promise<void>(done => srv.close(() => done()))
-  return addr.port
 }
 
 function ensureBuilt(): void {
@@ -157,57 +145,14 @@ interface KovoServer {
 }
 
 async function startKovo(dataDir: string): Promise<KovoServer> {
-  const port = await findFreePort()
-  const origin = `http://127.0.0.1:${port}`
-  let output = ''
-  const child: ChildProcess = spawn(process.execPath, [...HARDENED_NODE_FLAGS, 'scripts/serve.ts'], {
+  const server = await spawnKovoServer({
+    dataDir,
     cwd: REPO_ROOT,
-    env: {
-      ...process.env,
-      PORT: String(port),
-      KOVO_DATA_DIR: dataDir,
-      KOVO_ALLOW_LOCAL_MODEL: '1',
-      KOVO_OFFLINE: '',
-      KOVO_PUBLIC_ORIGIN: '',
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_OFFLINE: '', KOVO_PUBLIC_ORIGIN: '' },
   })
-  child.stdout?.on('data', chunk => { output += String(chunk) })
-  child.stderr?.on('data', chunk => { output += String(chunk) })
-  const stop = async () => {
-    if (child.exitCode === null && child.signalCode === null) {
-      const exited = once(child, 'exit')
-      child.kill('SIGTERM')
-      if (await Promise.race([exited.then(() => false), delay(3_000, undefined, { ref: false }).then(() => true)])) {
-        child.kill('SIGKILL')
-        await once(child, 'exit')
-      }
-    }
-  }
-  let healthy = false
-  for (let attempt = 0; attempt < 250 && child.exitCode === null; attempt += 1) {
-    try {
-      if ((await fetch(`${origin}/health`, { signal: AbortSignal.timeout(300) })).ok) {
-        healthy = true
-        break
-      }
-    } catch {
-      // Not bound yet.
-    }
-    await delay(70)
-  }
-  if (!healthy) {
-    await stop()
-    throw new Error(`serve.ts failed to start on ${origin}.\n${output.slice(-2000)}`)
-  }
-  let secret = ''
-  for (let i = 0; i < 40 && !secret; i += 1) {
-    try {
-      secret = (await readFile(join(dataDir, 'bootstrap'), 'utf8')).trim()
-    } catch {
-      await delay(50)
-    }
-  }
+  const origin = server.origin
+  const stop = () => server.stop()
+  const secret = await server.readBootstrapSecret().catch(() => '')
   if (!secret) {
     await stop()
     throw new Error('bootstrap secret was not written')

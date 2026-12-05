@@ -338,6 +338,7 @@ test('KOVO_WORKER_AUTO_PULL=1 inspects first, deduplicates concurrent pulls, and
   let pullCount = 0
   let releasePull!: () => void
   const pullGate = new Promise<void>(resolve => { releasePull = resolve })
+  const pullStarted = Promise.withResolvers<void>()
   const sharedRunner = async (args: string[]) => {
     if (args[0] === 'image' && args[1] === 'inspect') {
       inspectCount += 1
@@ -345,6 +346,7 @@ test('KOVO_WORKER_AUTO_PULL=1 inspects first, deduplicates concurrent pulls, and
     }
     if (args[0] === 'pull') {
       pullCount += 1
+      pullStarted.resolve()
       await pullGate
       return 'Pulled'
     }
@@ -356,12 +358,17 @@ test('KOVO_WORKER_AUTO_PULL=1 inspects first, deduplicates concurrent pulls, and
       env: { KOVO_WORKER_AUTO_PULL: '1' },
     }),
   )
-  // Let all 5 enter the shared task before completing the pull.
-  await new Promise(resolve => setTimeout(resolve, 20))
+  // All 5 callers join (or bypass) the shared task synchronously on call; wait for the single pull
+  // to be in flight (held by the gate) before completing it.
+  // (Racing the callers: if they all settle without pulling, the assertions fail instead of hanging.)
+  await Promise.race([pullStarted.promise, Promise.allSettled(waiters)])
   assert.equal(inspectCount, 1)
   assert.equal(pullCount, 1)
   releasePull()
   await Promise.all(waiters)
+  // Final counts: any caller that bypassed the shared task would have run its own inspect + pull.
+  assert.equal(inspectCount, 1)
+  assert.equal(pullCount, 1)
 
   // 4. Failed pull reports clear error and allows retry after recovery.
   let shouldFail = true
@@ -395,6 +402,8 @@ test('LinuxWorkerBackend uses KOVO_WORKER_IMAGE env and deduplicates auto-pull a
   const imagesSeen: string[] = []
   let inspectCount = 0
   let pullCount = 0
+  // Holds the shared pull in flight until both concurrent runs have entered the image check.
+  const pullGate = Promise.withResolvers<void>()
   const backend = new LinuxWorkerBackend({
     dockerRunner: async args => {
       if (args[0] === 'image' && args[1] === 'inspect') {
@@ -403,7 +412,7 @@ test('LinuxWorkerBackend uses KOVO_WORKER_IMAGE env and deduplicates auto-pull a
       }
       if (args[0] === 'pull') {
         pullCount += 1
-        await new Promise(resolve => setTimeout(resolve, 20))
+        await pullGate.promise
         return 'Pulled'
       }
       if (args[0] === 'container' && args[1] === 'create') {
@@ -416,10 +425,13 @@ test('LinuxWorkerBackend uses KOVO_WORKER_IMAGE env and deduplicates auto-pull a
       return ''
     },
   })
-  await Promise.all([
+  const runs = Promise.all([
     backend.run({ assignmentId: randomUUID(), files: [], command: 'true', outputs: [] }, AbortSignal.timeout(5_000)),
     backend.run({ assignmentId: randomUUID(), files: [], command: 'true', outputs: [] }, AbortSignal.timeout(5_000)),
   ])
+  // Both runs have now entered the image check (synchronously on call); let the shared pull finish.
+  pullGate.resolve()
+  await runs
   assert.equal(inspectCount, 1)
   assert.equal(pullCount, 1)
   assert.deepEqual(imagesSeen, [

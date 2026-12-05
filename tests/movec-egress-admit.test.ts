@@ -619,6 +619,8 @@ test('R2-H-19: hung transport respects withAbort(deadline) and batchLock owner T
   const stalledResolvers: Array<() => void> = []
   const releaseFirstBatch = (): void => { for (const resolve of stalledResolvers.splice(0)) resolve() }
   let callIndex = 0
+  const hungTransportEntered = Promise.withResolvers<void>()
+  const firstBatchCallStalled = Promise.withResolvers<void>()
 
   const broker = new RequestBroker({
     now: () => fakeNow,
@@ -628,12 +630,14 @@ test('R2-H-19: hung transport respects withAbort(deadline) and batchLock owner T
       callIndex += 1
       if (callIndex === 1) {
         // Deliberately ignore signal to prove broker wraps transport in withAbort(deadline)
+        hungTransportEntered.resolve()
         return await new Promise(() => {})
       }
       if (callIndex === 2 || callIndex === 3) {
         await new Promise<void>(resolve => {
           stalledResolvers.push(resolve)
           signal.addEventListener('abort', () => resolve(), { once: true })
+          firstBatchCallStalled.resolve()
         })
         return { status: 200, headers: { 'content-type': 'text/plain' }, body: 'slow' }
       }
@@ -645,7 +649,8 @@ test('R2-H-19: hung transport respects withAbort(deadline) and batchLock owner T
 
   // 1. Hung transport settles at abort deadline and releases slot
   const ctrl = new AbortController()
-  setTimeout(() => ctrl.abort(new Error('deadline-fired')), 50)
+  // Fire the deadline only once the (signal-ignoring) transport is actually hung.
+  void hungTransportEntered.promise.then(() => ctrl.abort(new Error('deadline-fired')))
   await assert.rejects(
     broker.executeHttp({ origin: APP_ORIGIN, method: 'GET', pathAndQuery: '/hang', timeoutMs: 1_000 }, grant, ctrl.signal),
     /deadline-fired/,
@@ -662,7 +667,9 @@ test('R2-H-19: hung transport respects withAbort(deadline) and batchLock owner T
     grant,
     AbortSignal.timeout(5_000),
   )
-  await new Promise(r => setTimeout(r, 20))
+  // The stalled owner holds the lock once its first request is parked inside the transport.
+  // (Racing the batch itself: a batch that settles without ever stalling fails the assertion, never hangs.)
+  await Promise.race([firstBatchCallStalled.promise, stalledPromise.then(() => {}, () => {})])
   assert.equal(broker.isOriginBatchLocked(APP_ORIGIN), true)
 
   await assert.rejects(
