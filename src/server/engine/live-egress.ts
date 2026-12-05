@@ -4,6 +4,12 @@
  */
 import type { ResolvedPersona } from '../boundary/custody/vault.ts'
 import {
+  assertNoCrossTenantSelfGrant,
+  CROSS_TENANT_SELF_GRANT_BLOCKED_EVENT,
+  CrossTenantSelfGrantBlocked,
+  selfGrantGuardIndexFor,
+} from '../boundary/cross-tenant-self-grant-guard.ts'
+import {
   BrokerDenied,
   type BrokerExchangeResult,
   type BrokerHttpRequest,
@@ -181,6 +187,14 @@ export function toBrokerRequest(
     usePersona ? req.principalId : undefined,
     headers,
   )
+  const pathAndQuery = buildPathAndQuery(req.path, req.query)
+  // Zero-FP: a persona naming another tenant's scan persona in a create/replace write is refused (0 egress).
+  assertNoCrossTenantSelfGrant(selfGrantGuardIndexFor(e.grant.personas), {
+    personaHandle: usePersona ? req.principalId : null,
+    method,
+    url: pathAndQuery,
+    bodyText: req.body ?? null,
+  })
   const omitCsrf = req.csrfMode === 'omit'
   const isAuthMutation = usePersona && MUTATION_METHODS.has(method)
   if (isAuthMutation && !omitCsrf) {
@@ -195,7 +209,7 @@ export function toBrokerRequest(
     brokerReq: {
       origin: req.origin,
       method,
-      pathAndQuery: buildPathAndQuery(req.path, req.query),
+      pathAndQuery,
       headers,
       ...(req.body !== undefined ? { body: req.body } : {}),
       ...(usePersona && req.principalId ? { persona: req.principalId } : {}),
@@ -443,18 +457,39 @@ function recordV9Exchange(
   )
 }
 
+/** Emit `broker.cross_tenant_self_grant_blocked` (secret-free) for a host-refused self-grant, then rethrow. */
+function buildGuarded<T>(e: V9EgressCtx, build: () => T): T {
+  try {
+    return build()
+  } catch (err) {
+    if (err instanceof CrossTenantSelfGrantBlocked) {
+      try {
+        e.host.storage.event(e.run.id, CROSS_TENANT_SELF_GRANT_BLOCKED_EVENT, err.code, {
+          assignmentId: e.assignmentId,
+          ...err.telemetry(),
+        })
+      } catch {
+        /* storage closed: the refusal itself still propagates */
+      }
+    }
+    throw err
+  }
+}
+
 export const createV9BrokerTransport =
   (e: V9EgressCtx): Option7HttpTransport =>
   async (req: EngineHttpRequest): Promise<EngineHttpResponse> => {
     assertRunLimit(e.host, e.run.id, e.metrics, e.deadlineMs)
     let raw: RawResponseCapture | null = null
-    const { brokerReq, usePersona } = toBrokerRequest(
-      e,
-      req,
-      r => {
-        raw = r
-      },
-      e.breaker.requestTimeoutMs,
+    const { brokerReq, usePersona } = buildGuarded(e, () =>
+      toBrokerRequest(
+        e,
+        req,
+        r => {
+          raw = r
+        },
+        e.breaker.requestTimeoutMs,
+      ),
     )
     const res = await viaHostBreaker(e, req.origin, () =>
       e.host.broker.executeHttp(brokerReq, e.grant, e.host.signal),
@@ -477,14 +512,16 @@ export const createV9BrokerRaceTransport =
       rejection => new BrokerDenied(rejection.message),
     )
     const raws: Array<RawResponseCapture | null> = Array.from({ length: req.count }, () => null)
-    const built = raws.map((_, i) =>
-      toBrokerRequest(
-        e,
-        req,
-        r => {
-          raws[i] = r
-        },
-        req.timeoutMs ?? e.breaker.requestTimeoutMs,
+    const built = buildGuarded(e, () =>
+      raws.map((_, i) =>
+        toBrokerRequest(
+          e,
+          req,
+          r => {
+            raws[i] = r
+          },
+          req.timeoutMs ?? e.breaker.requestTimeoutMs,
+        ),
       ),
     )
     const { results } = await viaHostBreaker(e, req.origin, () =>

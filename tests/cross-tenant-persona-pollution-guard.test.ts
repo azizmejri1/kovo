@@ -10,6 +10,7 @@ import assert from 'node:assert/strict'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import test from 'node:test'
+import { CROSS_PERSONA_MEMBERSHIP_GRANT_BLOCKED } from '../src/server/boundary/cross-tenant-self-grant-guard.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
@@ -205,21 +206,24 @@ test('Layer A: privileged org_b_owner adding org_a_owner is refused with 0 targe
   assert.equal(factLog.size, 0)
 })
 
-test('Layer A: attacker org_a_member membership probe, same-tenant adds and PATCH by email are allowed', async t => {
+test('Layer A: any tenant persona (incl. org_a_member) naming a foreign persona is refused; same-tenant adds and PATCH by email are allowed', async t => {
   const app = await startApp(t)
   const { pool, factLog } = exploreHarness(app.origin, app.port)
   t.after(() => pool.close())
   const code = `async function (ctx) {
-    const probe = await ctx.http({ method: 'POST', path: '/api/org/users', persona: 'org_a_member', json: { loginOrEmail: 'org_b_owner' } })
+    let probe
+    try {
+      probe = (await ctx.http({ method: 'POST', path: '/api/org/users', persona: 'org_a_member', json: { loginOrEmail: 'org_b_owner' } })).status
+    } catch (e) { probe = String(e && e.message || e).includes('${CROSS_PERSONA_MEMBERSHIP_GRANT_BLOCKED}') ? 'refused' : String(e) }
     const self = await ctx.http({ method: 'POST', path: '/api/org/users', persona: 'org_a_owner', json: { loginOrEmail: 'amy@a.test' } })
     const patch = await ctx.http({ method: 'PATCH', path: '/api/v2/users', persona: 'org_b_owner', json: { email: 'alice@a.test', name: 'x' } })
-    return [probe.status, self.status, patch.status]
+    return [probe, self.status, patch.status]
   }`
   const res = await runSandboxScript(pool, { code }, signal())
   assert.equal(res.ok, true, res.error ?? res.stderr)
-  assert.deepEqual(res.result, [403, 200, 404])
-  assert.equal(app.hits(), 3)
-  assert.equal(factLog.size, 3)
+  assert.deepEqual(res.result, ['refused', 200, 404])
+  assert.equal(app.hits(), 2, 'refused probe never reaches the target')
+  assert.equal(factLog.size, 2)
   assert.equal(tenantPairTaintSource(factLog, 'org-a', 'org-b') !== null, false)
   assert.equal(tenantPairTaintSource(factLog, 'org-b', 'org-a') !== null, false)
 })
