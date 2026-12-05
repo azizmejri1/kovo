@@ -192,7 +192,7 @@
     "src/server/boundary/browser/scoped-browser.ts": 1,
     "src/server/boundary/custody/derived.ts": 8,
     "src/server/boundary/custody/principal.ts": 1,
-    "src/server/boundary/custody/vault.ts": 2,
+    "src/server/boundary/custody/vault-secret-needles.ts": 2,
     "src/server/boundary/transport/approval-judge.ts": 2,
     "src/server/boundary/transport/broker.ts": 2,
     "src/server/boundary/transport/request-admission.ts": 1,

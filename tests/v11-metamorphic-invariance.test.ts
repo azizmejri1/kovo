@@ -85,7 +85,7 @@ const PLATFORM_INTEGRATION_CEILINGS: Readonly<Record<string, Readonly<Record<str
   'src/server/boundary/auth/persona-auth.ts': { supabase: 139 },
   'src/server/boundary/auth/registry.ts': { supabase: 3 },
   'src/server/boundary/auth/spi.ts': { supabase: 2 },
-  'src/server/boundary/custody/vault.ts': { supabase: 1 },
+  'src/server/boundary/custody/vault-secret-needles.ts': { supabase: 1 },
   'src/server/engine/static-route-vocab.ts': { supabase: 3 },
   'src/server/public-suffix-list.ts': { supabase: 5 },
   'src/server/worker-session-reader.ts': { supabase: 2 },
