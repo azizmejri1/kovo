@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import test from 'node:test'
 import { jsHarvest } from '../worker/analyzers.ts'
 import { extractJsAstApiSurface } from '../worker/js-ast-api-explorer.ts'
-import { sanitizeSameOriginPath } from '../src/server/runtime/sandbox/untrusted-compute-pool.ts'
+import { sanitizeSameOriginPath } from '../src/server/discovery/providers/phase0/surface-parsers.ts'
 
 const ORIGIN = 'https://app.lab.invalid'
 
