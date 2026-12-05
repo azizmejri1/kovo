@@ -14,11 +14,9 @@
  *   timing_dose         blind_time_sqli / blind_time_cmdi (interleaved multi-dose trials, linear sleeps only)
  *   signed_url_policy   signed_url_upload_policy          (host-claim only: AST handler witness + 2xx JSON mint)
  */
-import { randomBytes } from 'node:crypto'
 import { readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import ts from 'typescript'
-import { BROKER_OWNED_HEADERS } from '../../core/http/credential-headers.ts'
 import type { HostExchangeFact } from '../../host-fact-log.ts'
 import { evaluateBrowserExec, type BrowserExecInput } from '../../kernel/oracles/browser-exec.ts'
 import {
@@ -548,68 +546,6 @@ function stepUpArmOf(
     responseHeaders: f.responseHeaders,
     responseBody: f.rawResponseBody ?? '',
     ...(stepUpFactor ? { stepUpFactor } : {}),
-  }
-}
-
-/** Shape wrong-factor and factor-less request variants for `step_up_bypass` choreography. */
-export function shapeStepUpProbeVariants(
-  probe: Readonly<HostExchangeFact>,
-  factorField: string,
-  mutate: (
-    r: Record<string, unknown>,
-    s: readonly string[],
-    op: 'set' | 'delete',
-    v?: unknown,
-  ) => Record<string, unknown> | null,
-) {
-  const base = Object.fromEntries(
-    Object.entries(probe.requestHeaders).filter(
-      ([k]) => !BROKER_OWNED_HEADERS.has(k.trim().toLowerCase()),
-    ),
-  )
-  const raw = factorField.trim(),
-    forcedHdr = raw.toLowerCase().startsWith('header:')
-  const hdrTarget = (forcedHdr ? raw.slice(7) : raw).trim()
-  const existingHdr = Object.keys(base).find(k => k.toLowerCase() === hdrTarget.toLowerCase())
-  const wrongTok = `invalid-factor-${randomBytes(6).toString('hex')}`
-  if (forcedHdr || existingHdr) {
-    const name = existingHdr ?? hdrTarget
-    if (!name || BROKER_OWNED_HEADERS.has(name.toLowerCase())) return null
-    const factorlessHeaders = { ...base }
-    delete factorlessHeaders[name]
-    const b = probe.rawRequestBody ?? undefined
-    return {
-      wrongHeaders: { ...base, [name]: wrongTok },
-      factorlessHeaders,
-      ...(b !== undefined ? { wrongBody: b, factorlessBody: b } : {}),
-    }
-  }
-  const ct = Object.entries(base).find(([k]) => k.toLowerCase() === 'content-type')?.[1] ?? ''
-  if (ct.toLowerCase().includes('application/x-www-form-urlencoded')) {
-    const [w, c] = [
-      new URLSearchParams(probe.rawRequestBody ?? ''),
-      new URLSearchParams(probe.rawRequestBody ?? ''),
-    ]
-    w.set(raw, wrongTok)
-    c.delete(raw)
-    return {
-      wrongHeaders: base,
-      wrongBody: w.toString(),
-      factorlessHeaders: base,
-      factorlessBody: c.toString(),
-    }
-  }
-  const parsed = probe.rawRequestBody?.trim() ? asObj(parseJsonSafe(probe.rawRequestBody)) : {}
-  if (!parsed) return null
-  const segs = raw.split('.').filter(Boolean)
-  const [w, c] = [mutate(parsed, segs, 'set', wrongTok), mutate(parsed, segs, 'delete')]
-  if (!w || !c) return null
-  const h = ct ? base : { ...base, 'content-type': 'application/json' }
-  return {
-    wrongHeaders: h,
-    wrongBody: JSON.stringify(w),
-    factorlessHeaders: h,
-    factorlessBody: JSON.stringify(c),
   }
 }
 

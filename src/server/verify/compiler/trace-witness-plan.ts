@@ -15,6 +15,7 @@ import { BROKER_OWNED_HEADERS, CREDENTIAL_HEADERS } from '../../core/http/creden
 import {
   detectHopMintedCredentialRef,
   extractFlightAwareJsonLeaves,
+  findUncitedMintHop,
   NON_TENANT_HEADERS,
   planAuthzWitnessMode,
   type AuthzWitnessMode,
@@ -606,7 +607,8 @@ function isSetupFreeAdminMutation(
 export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFailure {
   const resolved = resolveSteps(input)
   if (isFailure(resolved)) return resolved
-  const { allow, tenantHeadersByTenant, cited, steps, terminal, hops } = resolved
+  const { allow, tenantHeadersByTenant, cited, steps, terminal } = resolved
+  const hops = [...resolved.hops]
   const key = terminal.tpl.operationKey
   const overLimit = (frames: readonly TraceStep[]): WitnessReplayFailure | null => {
     for (const s of frames) {
@@ -621,18 +623,33 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
   }
   const chainErr = overLimit([terminal, ...hops])
   if (chainErr) return chainErr
-  const hopCreds = [
+  const credsOf = (): HopCredentialBinding[] => [
     ...hops.flatMap((h, i) => detectHopMintedCredentialRef(hops.slice(0, i), h)),
     ...detectHopMintedCredentialRef(hops, terminal),
   ]
-  for (const s of [...hops, terminal]) {
-    const bad = findStaticCredHeader(s, hopCreds, input.personas)
-    if (bad)
+  let hopCreds = credsOf()
+  // An unbound credential minted by an UNCITED earlier exchange of the same persona is promoted to a hop (bounded by
+  // MAX_ATTACKER_HOPS, terminal included) before failing closed; promoted hops re-mint every round like cited ones.
+  for (;;) {
+    const s = [...hops, terminal].find(x => findStaticCredHeader(x, hopCreds, input.personas))
+    if (!s) break
+    const bad = findStaticCredHeader(s, hopCreds, input.personas)!
+    const excluded = new Set([...cited, ...hops.map(h => h.fact.exchangeId)])
+    const mint =
+      hops.length + 2 <= MAX_ATTACKER_HOPS
+        ? findUncitedMintHop(input.sourceLog, f => templateOf(f, allow), s, bad, excluded)
+        : null
+    if (!mint)
       return fail(
         'capability_unbound',
         `static or unminted credential in header ${bad} is not bound to an earlier hop in this round`,
         key,
       )
+    const mintErr = overLimit([mint])
+    if (mintErr) return mintErr
+    hops.push(mint)
+    hops.sort((a, b) => a.fact.seq - b.fact.seq)
+    hopCreds = credsOf()
   }
   const before = steps.filter(
     s => s.fact.seq < terminal.fact.seq && s.persona !== terminal.persona && !hops.includes(s),
@@ -659,6 +676,16 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
   const allSeeds = victim
     ? seedSlotsOf(setup, carried, terminal.fact.rawResponseBody ?? '')
     : new Map<TraceStep, string[]>()
+  const termVals = carriedValues([terminal])
+  const pin = input.entitySlot ? jsonPointer(input.entitySlot) : ''
+  const binds = (s: TraceStep) =>
+    pin
+      ? termVals.has(
+          jsonLeaves(s.fact.rawResponseBody, s.fact.responseHeaders).leaves.get(pin) ?? '\u0000',
+        )
+      : mintedValues(s).some(v => termVals.has(v))
+  // An unbound victim write (no setup response emits a value the terminal carries) never blocks Mode 2/3 planning.
+  const seedBound = setup.some(binds)
   const samePriv = Boolean(priv && sameTenant(input, priv, terminal.persona))
   const hasSetupFreeRbac =
     samePriv &&
@@ -672,7 +699,7 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
       terminal,
       hops,
       ...(input.oracle ? { oracle: input.oracle } : {}),
-      hasVictimSeedSetup: Boolean(victim && allSeeds.size > 0),
+      hasVictimSeedSetup: Boolean(victim && allSeeds.size > 0 && seedBound),
       hasSetupFreeRbac,
       allowedTenantHeaders: allow ?? new Set(),
       tenantHeadersByTenant,
@@ -726,14 +753,6 @@ export function planTrace(input: ReplayTraceInput): TracePlan | WitnessReplayFai
       key,
     )
   }
-  const termVals = carriedValues([terminal])
-  const pin = input.entitySlot ? jsonPointer(input.entitySlot) : ''
-  const binds = (s: TraceStep) =>
-    pin
-      ? termVals.has(
-          jsonLeaves(s.fact.rawResponseBody, s.fact.responseHeaders).leaves.get(pin) ?? '\u0000',
-        )
-      : mintedValues(s).some(v => termVals.has(v))
   const bound = [...setup].reverse().find(binds)
   const anchor = bound && allSeeds.has(bound) ? bound : setup.find(s => allSeeds.has(s))!
   const seedSlots = anchor === bound ? new Map([[anchor, allSeeds.get(anchor)!]]) : allSeeds

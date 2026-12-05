@@ -22,6 +22,7 @@ import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
 import type { RecordedRequestExchange } from '../../trace-proof-compiler.ts'
 import type { HostSignedTranscript } from '../../composite-receipt.ts'
 import { HostFactLog } from '../../host-fact-log.ts'
+import { isOkMutationCarrier } from './host-mint-carrier.ts'
 import {
   attributeOwnerlessMutationMint, buildMinimalTenancyReplaySpec, extractBaselineObjectIds, findAttackerBaselineExchange, findCapabilityUnlockPair,
   findMarkerField, hasSecondaryFkWriteSignal, isBenignFieldOnlyPatchExchange, isBindableCreateResponse, isCleanEmptyQueryGet, isValidBaselineId,
@@ -102,12 +103,10 @@ export const DEFAULT_EFFECT_FIELD: Readonly<Record<RoleDefiningEffectKind, strin
   org_delete: 'deleted', owner_invite_or_remove: 'membership', api_key_rotation: 'keys',
   role_change: 'role', billing_change: 'plan', sso_config_change: 'sso_config',
 })
-
 export interface PolicyRolePremiseInput {
   readonly kind: 'whitebox_guard_premise' | 'sibling_handler_premise'; readonly resource: string; readonly operationHint: string
   readonly requiredRoles: readonly string[]; readonly file: string; readonly line: number; readonly evidenceSummary: string
 }
-
 const norm = (s: string | null | undefined): string => (typeof s === 'string' ? s.trim().toLowerCase() : '')
 const isNamedTenant = (t: string | null | undefined): t is string => { const v = norm(t); return v.length > 0 && !PUBLIC_TENANTS.has(v) }
 const pathOnly = (raw: string): string => ((raw.split('?')[0] ?? '/').replace(/\/+$/, '') || '/')
@@ -138,13 +137,11 @@ function sameBodyModuloMarker(probeV: unknown, ctrlV: unknown, marker: string): 
   const p = probeV as Record<string, unknown>, c = ctrlV as Record<string, unknown>, pk = Object.keys(p).sort(), ck = Object.keys(c).sort()
   return pk.length === ck.length && pk.every((k, i) => k === ck[i] && sameBodyModuloMarker(p[k], c[k], marker))
 }
-
 function normalizeTemplatePath(rawPath: string): string {
   const base = decodeProtocolRequest({ method: 'GET', path: rawPath }).key.pathTemplate
   const segs = base.split('/').filter(Boolean).map(s => (DYNAMIC_PARAM_SEG_RE.test(s) ? ':id' : s))
   return segs.length > 0 ? `/${segs.join('/')}` : '/'
 }
-
 function canonicalizePremiseOpKey(rawHint: string): string {
   const m = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|ANY)\s+(\/[^\s]*)$/i.exec(rawHint.trim())
   if (!m) return rawHint.trim()
@@ -152,7 +149,6 @@ function canonicalizePremiseOpKey(rawHint: string): string {
   return hashIdx >= 0
     ? `${method} ${normalizeTemplatePath(rest.slice(0, hashIdx))}#${rest.slice(hashIdx + 1)}` : `${method} ${normalizeTemplatePath(rest)}`
 }
-
 function inferEffectKindFromText(text: string): RoleDefiningEffectKind | null {
   for (const [effectKind, pathRe] of EFFECT_FIELD_PATTERNS) {
     if (!pathRe.test(text)) continue
@@ -161,7 +157,6 @@ function inferEffectKindFromText(text: string): RoleDefiningEffectKind | null {
   }
   return null
 }
-
 /** Convert policy-model premises into kernel-valid `IntraTenantRolePremise` entries. C4-P1: only an explicit privileged role literally in the
  * target handler's own guard evidence binds a `scope: 'target'` guard; sibling evidence yields the target's own role-defining mutation and (C21)
  * a `scope: 'sibling'` lattice guard whose host-attested subjects are bound per probe (`bindSiblingSubjects`). Roles never default. */
@@ -188,7 +183,6 @@ export function buildHostRolePremisesFromPolicy(rolePremises: readonly PolicyRol
   }
   return out
 }
-
 /** Mint a 128-bit `kovo_tc_<32hex>` tenancy canary for `victim_seed`/`attacker_mutation` purposes; returns null for OOB SSRF mints. */
 export function mintTenancyCanaryIntoLedger(
   args: { readonly purpose?: string; readonly label?: string; readonly principalId?: string; readonly persona?: string },
@@ -203,7 +197,6 @@ export function mintTenancyCanaryIntoLedger(
   ledger.push({ canary: token, ownerPersona: ident?.tenant ? ident.handle : '', ownerTenant: ident?.tenant ?? '', purpose })
   return { token, httpUrl: '', url: '', dnsHost: '', listenerActive: false, dnsListenerActive: false, synthetic: false }
 }
-
 function inferHostRole(p: ResolvedPersona): { role: string | null; roleRank: number } {
   const priv = norm(p.privilege)
   if (priv && Object.prototype.hasOwnProperty.call(ROLE_RANK, priv)) return { role: priv, roleRank: ROLE_RANK[priv]! }
@@ -211,7 +204,6 @@ function inferHostRole(p: ResolvedPersona): { role: string | null; roleRank: num
   const r = ROLE_ORDER.find(x => tokens.has(x))
   return r ? { role: r, roleRank: ROLE_RANK[r]! } : { role: null, roleRank: -1 }
 }
-
 function buildPersonaDirectory(personas: ReadonlyMap<string, ResolvedPersona>): Map<string, HostPersonaIdentity> {
   const map = new Map<string, HostPersonaIdentity>()
   for (const [key, p] of personas) {
@@ -225,7 +217,6 @@ function buildPersonaDirectory(personas: ReadonlyMap<string, ResolvedPersona>): 
   }
   return map
 }
-
 function toKernelExchange(ex: RecordedRequestExchange, seq: number, dir: ReadonlyMap<string, HostPersonaIdentity>): TenancyCanaryExchange & IntraTenantRbacExchange {
   const pKey = norm(ex.persona), ident = pKey && pKey !== 'anon' && pKey !== 'anonymous' ? dir.get(pKey) ?? null : null
   const { path, query } = parsePathAndQuery(ex.pathAndQuery), reqBody = ex.requestJson !== undefined ? ex.requestJson : ex.requestBody
@@ -786,8 +777,16 @@ export function bindHostMintsFromRecordedExchanges(ledger: HostCanaryMintRecord[
     for (const [idx, ex] of exchanges.entries()) {
       if (!`${ex.pathAndQuery}\n${ex.requestBody ?? ''}\n${safeSerialize(ex.requestJson)}`.includes(m.canary)) continue
       const id = dir.get(norm(ex.persona)), tenant = id?.tenant
-      if (!id || !tenant || (m.ownerPersona ? norm(m.ownerPersona) !== norm(id.handle) : isNamedTenant(m.ownerTenant) && norm(m.ownerTenant) !== tenant)) return // foreign / anon carrier first: never re-attribute custody
-      if (isBindableCreateResponse(ex.status, ex.responseHeaders)) { ledger[i] = { ...m, ownerPersona: m.ownerPersona || id.handle, ownerTenant: isNamedTenant(m.ownerTenant) ? m.ownerTenant : tenant, mintedInExchangeId: ex.exchangeId, mintedSeq: idx + 1 }; bound += 1; return }
+      // A declared owner skips other senders (an attacker echo never blocks the owner's later create).
+      if (m.ownerPersona && norm(m.ownerPersona) !== norm(id?.handle)) continue
+      const foreignTenant = !m.ownerPersona && isNamedTenant(m.ownerTenant) && norm(m.ownerTenant) !== tenant
+      if (!id || !tenant || foreignTenant) return // ownerless: foreign / anon carrier first never re-attributes custody
+      if (!isBindableCreateResponse(ex.status, ex.responseHeaders) || !isOkMutationCarrier(ex)) continue
+      const ownerTenant = isNamedTenant(m.ownerTenant) ? m.ownerTenant : tenant
+      const ownerPersona = m.ownerPersona || id.handle
+      ledger[i] = { ...m, ownerPersona, ownerTenant, mintedInExchangeId: ex.exchangeId, mintedSeq: idx + 1 }
+      bound += 1
+      return
     }
   })
   return bound

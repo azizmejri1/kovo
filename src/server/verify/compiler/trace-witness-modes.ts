@@ -6,6 +6,7 @@ import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import { extractNextActionFlightData } from '../../core/http/next-flight.ts'
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
 import type { CompiledRequestTemplate, VariantBinding } from '../../protocol/request-compiler.ts'
+import type { SlotNode } from '../../protocol/slot-codec.ts'
 import { VERIFY_PAYLOAD_MAX_LEAF_DEPTH } from '../../run-safety-budgets.ts'
 import {
   extractBaselineObjectIds,
@@ -210,14 +211,58 @@ export function detectHopMintedCredentialRef(
   return out
 }
 
-const isCleanBase = (f: Readonly<HostExchangeFact>) =>
-  isOk(f) &&
+const isCleanEmptyGet = (f: Readonly<HostExchangeFact>) =>
   isCleanEmptyQueryGet({
     method: f.method,
     path: f.pathAndQuery,
     requestHeaders: f.requestHeaders,
     ...(f.rawRequestBody !== null ? { requestBody: f.rawRequestBody } : {}),
   })
+const isArgLeaf = (l: SlotNode) =>
+  l.mutable &&
+  l.kind === 'scalar' &&
+  (l.location === 'query' || l.location === 'body') &&
+  l.meta?.protocolControl !== true &&
+  l.meta?.flightSentinel !== true &&
+  l.meta?.flightControlPart !== true &&
+  l.value !== null &&
+  l.value !== undefined
+
+/**
+ * Clean victim/attacker baseline for the witness planner: a 2xx read that is either an empty-query GET or whose query /
+ * tRPC / GraphQL arguments carry NO baseline-shaped id and NO value the terminal carries (pagination `?limit=`, enum
+ * filters such as `type:"DOCUMENT"`), so the listing is not scoped to the record under test.
+ */
+export function isUnscopedListRead(s: TraceStep, terminalCarried: ReadonlySet<string>): boolean {
+  if (!isOk(s.fact) || !s.tpl.decoded.isReadOperation) return false
+  if (isCleanEmptyGet(s.fact)) return true
+  if (Object.keys(s.fact.requestHeaders).some(k => norm(k) === 'range')) return false
+  return s.tpl.tree.leaves.every(l => {
+    if (!isArgLeaf(l)) return true
+    const v = String(l.value)
+    return !isValidBaselineId(v.trim()) && !terminalCarried.has(v) && !terminalCarried.has(v.trim())
+  })
+}
+
+/** Terminal request text plus the values of attested tenant headers it sent (header-carried ids). */
+function terminalReqBlob(ctx: ModePlanContext): string {
+  const hdrs = Object.entries(ctx.terminal.fact.requestHeaders)
+    .filter(([k, v]) => ctx.allowedTenantHeaders.has(norm(k)) && isValidBaselineId(v.trim()))
+    .map(([, v]) => v.trim())
+  return [reqBlob(ctx.terminal.fact), ...hdrs].join('\n')
+}
+
+/** Values the terminal carries in its patchable query/body/path slots and attested tenant headers. */
+function terminalCarried(ctx: ModePlanContext): Set<string> {
+  const out = new Set<string>()
+  for (const l of ctx.terminal.tpl.tree.leaves) {
+    const v = l.value
+    if (l.mutable && l.kind === 'scalar' && v !== null && v !== undefined) out.add(String(v))
+  }
+  for (const [k, v] of Object.entries(ctx.terminal.fact.requestHeaders))
+    if (ctx.allowedTenantHeaders.has(norm(k)) && v.trim()) out.add(v.trim())
+  return out
+}
 
 function collectPool(ctx: ModePlanContext) {
   const cited = new Set(ctx.steps.map(s => s.fact.exchangeId))
@@ -227,6 +272,7 @@ function collectPool(ctx: ModePlanContext) {
       pool.push({ fact: f, persona: f.actor, tpl: ctx.templateOf(f) })
   }
   const attT = tOf(ctx.personas, ctx.terminal.persona)
+  const carried = terminalCarried(ctx)
   const seen = new Set<string>()
   const candidates = [...pool].reverse().filter(s => {
     const id = s.fact.exchangeId
@@ -234,10 +280,11 @@ function collectPool(ctx: ModePlanContext) {
     if (seen.has(id) || s.fact.seq >= ctx.terminal.fact.seq || s.persona === ctx.terminal.persona)
       return false
     return (
-      !ctx.hops.includes(s) && Boolean(vt && vt !== attT && isCleanBase(s.fact) && seen.add(id))
+      !ctx.hops.includes(s) &&
+      Boolean(vt && vt !== attT && isUnscopedListRead(s, carried) && seen.add(id))
     )
   })
-  return { pool, candidates }
+  return { pool, candidates, carried }
 }
 
 function attBaseSetup(
@@ -245,14 +292,19 @@ function attBaseSetup(
   pool: readonly TraceStep[],
   vBase: TraceStep,
   id: string,
+  carried: ReadonlySet<string>,
 ) {
   const attT = tOf(ctx.personas, ctx.terminal.persona)
   const vicT = tOf(ctx.personas, vBase.persona)
   const existing = [...pool].reverse().find(s => {
-    const same = s.tpl.operationKey === vBase.tpl.operationKey && !reqBlob(s.fact).includes(id)
+    const sentHdrs = Object.values(s.fact.requestHeaders).join('\n')
+    const same =
+      s.tpl.operationKey === vBase.tpl.operationKey &&
+      !reqBlob(s.fact).includes(id) &&
+      !sentHdrs.includes(id)
     return (
       s.fact.exchangeId !== ctx.terminal.fact.exchangeId &&
-      isCleanBase(s.fact) &&
+      isUnscopedListRead(s, carried) &&
       tOf(ctx.personas, s.persona) === attT &&
       same
     )
@@ -290,25 +342,20 @@ function findLeafPath(f: Readonly<HostExchangeFact>, val: string): string | null
 /** Mode 2 planner: 4-arm `victim_baseline_read` round for pre-existing tenant records. */
 export function planBaselineReadArms(ctx: ModePlanContext): BaselineReadPlan | null {
   if (!ctx.terminal.tpl.decoded.isReadOperation) return null
-  const termReq = reqBlob(ctx.terminal.fact)
+  const termReq = terminalReqBlob(ctx)
   const termRes = ctx.terminal.fact.rawResponseBody ?? ''
-  const { pool, candidates } = collectPool(ctx)
+  const { pool, candidates, carried: termCarried } = collectPool(ctx)
   for (const cand of candidates) {
     const json = parseJsonOrFlight(cand.fact.rawResponseBody, cand.fact.responseHeaders)
     const carried = extractBaselineObjectIds(json).filter(id => termReq.includes(id))
     const baselineId = carried.find(id => termRes.includes(id)) ?? carried[0]
     if (!baselineId) continue
-    const att = attBaseSetup(ctx, pool, cand, baselineId)
+    const att = attBaseSetup(ctx, pool, cand, baselineId, termCarried)
     const baselineIdPath = findLeafPath(cand.fact, baselineId)
     return { victimBaseline: cand, ...att, baselineId, baselineIdPath }
   }
   return null
 }
-
-const hasArray = (n: unknown, d = 0): boolean =>
-  d <= 6 &&
-  Boolean(n && typeof n === 'object') &&
-  (Array.isArray(n) || Object.values(n as object).some(v => hasArray(v, d + 1)))
 
 /** Mode 3 planner: 5-arm `secondary_fk_write` round for `tenancy_secondary_fk`. */
 export function planSecondaryFkWriteArms(ctx: ModePlanContext): SecondaryFkWriteModePlan | null {
@@ -318,20 +365,21 @@ export function planSecondaryFkWriteArms(ctx: ModePlanContext): SecondaryFkWrite
     return ok && !NON_FK_KEY_RE.test(leafKey(l.path)) && isValidBaselineId(String(l.value).trim())
   })
   if (fkLeaves.length === 0) return null
-  const { pool, candidates } = collectPool(ctx)
+  const { pool, candidates, carried } = collectPool(ctx)
   const reads = pool.filter(s => s.tpl.decoded.isReadOperation && isOk(s.fact)).reverse()
   const termPath = ctx.terminal.tpl.decoded.key.pathTemplate
   const termSeq = ctx.terminal.fact.seq
   for (const cand of candidates) {
+    // Single-object anchors (`/me`, `{id}` reads) are PLANNED like listings; the kernel still requires a collection /
+    // FK-ref anchor (`anchorIsCollection`) and fails closed on a single-object one.
     const json = parseJsonOrFlight(cand.fact.rawResponseBody, cand.fact.responseHeaders)
-    if (!hasArray(json)) continue
     const baseIds = new Set(extractBaselineObjectIds(json))
     for (const leaf of fkLeaves) {
       const victimFkId = String(leaf.value).trim()
       const fkField = leafKey(leaf.path)
       if (!baseIds.has(victimFkId) && !extractChildFkRefValues(json, fkField).includes(victimFkId))
         continue
-      const att = attBaseSetup(ctx, pool, cand, victimFkId)
+      const att = attBaseSetup(ctx, pool, cand, victimFkId, carried)
       const cid = cand.fact.exchangeId
       const aid = att.attackerBaseline?.fact.exchangeId
       const isAtt = (s: TraceStep) => {
@@ -376,4 +424,25 @@ export function planAuthzWitnessMode(
   else if (baselineRead) witnessMode = hopCreds.length > 0 ? 'hop_cap_auth' : 'baseline_read'
   else if (!ctx.hasVictimSeedSetup && ctx.hasSetupFreeRbac) witnessMode = 'rbac_setup_free'
   return { witnessMode, baselineRead, secondaryFk }
+}
+
+/**
+ * `capability_unbound` repair: the attacker persona's latest UNCITED 2xx exchange recorded before `consumer` whose
+ * response minted the credential `consumer` sends in `headerName` (promoted to an `attackerSteps` hop and re-minted
+ * fail-closed every round by the replayer). `null` when no recorded exchange of that persona minted it.
+ */
+export function findUncitedMintHop(
+  sourceLog: HostFactLog,
+  templateOf: (fact: Readonly<HostExchangeFact>) => CompiledRequestTemplate,
+  consumer: TraceStep,
+  headerName: string,
+  excluded: ReadonlySet<string>,
+): TraceStep | null {
+  const pool: TraceStep[] = []
+  for (const f of sourceLog.orderedExchanges()) {
+    if (f.actor !== consumer.persona || f.seq >= consumer.fact.seq || !isOk(f)) continue
+    if (!excluded.has(f.exchangeId)) pool.push({ fact: f, persona: f.actor, tpl: templateOf(f) })
+  }
+  const hit = detectHopMintedCredentialRef(pool, consumer).find(b => b.headerName === headerName)
+  return hit ? (pool[hit.hopIndex - 1] ?? null) : null
 }

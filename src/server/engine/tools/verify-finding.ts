@@ -25,7 +25,6 @@
  *   - Mode D `script`: a self-contained TS reproducer for non-authz / multi-primitive `ctx.prove.*` verification.
  * Rejections are structured and non-fatal (`failureCode`, `rejectedBy`, `offendingKey`, `responsePreview`, `nextHint`).
  */
-import { createHash } from 'node:crypto'
 import type { Tool } from '@earendil-works/pi-ai'
 import { arr, map, num, obj, opt, str, type Static } from '@earendil-works/pi-schema'
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
@@ -53,7 +52,6 @@ import {
   isHostClaimOracle,
   mutateJsonPath,
   nextHintFor,
-  readDottedJson,
   rejectionReason,
   settleHostClaimVerdict,
   settleKernelVerdict,
@@ -77,11 +75,17 @@ import type { FindingSink } from '../../verify/finding-sink.ts'
 import { mintTenancyCanaryIntoLedger } from '../../verify/inline/live-tenancy-verifier.ts'
 import {
   attestSignedUrlHandler,
-  shapeStepUpProbeVariants,
   signedUrlUploadPolicyCustodyRequest,
   stepUpBypassCustodyRequest,
   type NonAuthzCustodyRequest,
 } from '../../verify/inline/non-authz-dispatch.ts'
+import { shapeStepUpProbeVariants } from '../../verify/inline/step-up-shaping.ts'
+import {
+  credentialFingerprint,
+  decodedStateValue,
+  personaMetaOf,
+  pickFieldScopePersonas,
+} from './verify-finding-arms.ts'
 import type { LiveChoreographTransport } from '../../verify/inline/verify-auto-choreograph.ts'
 
 // kovo-cap: physical:VERIFY_FINDING_REPRODUCER_EGRESS_GUARD — reproducer requests executed per call.
@@ -358,12 +362,7 @@ function resolveHostRolePremises(
 function lowPrivWriterPersonas(
   personas: ReadonlyMap<string, ResolvedPersona>,
 ): { id: string; originAllowlist: readonly string[] }[] {
-  return rankPersonasLowestPrivFirst([...personas.entries()], ([handle, p]) => ({
-    handle,
-    roleLabel: p.roleLabel,
-    privilege: p.privilege ?? null,
-    tenantRef: p.tenantRef ?? null,
-  }))
+  return rankPersonasLowestPrivFirst([...personas.entries()], personaMetaOf)
     .filter(r => isDefaultLowPrivPersona(r.cls) && r.item[0] !== ANON_PRINCIPAL)
     .map(({ item: [id, p] }) => ({ id, originAllowlist: p.originAllowlist }))
 }
@@ -538,14 +537,6 @@ const stripHdrs = (h: Readonly<Record<string, string>>, credsOnly = false) =>
     ),
   )
 
-const credFp = (p: string | null, ps: ReadonlyMap<string, ResolvedPersona>): string | null =>
-  !p || p === ANON_PRINCIPAL
-    ? null
-    : createHash('sha256')
-        .update(ps.get(p)?.secret?.trim() || p)
-        .digest('hex')
-        .slice(0, 32)
-
 const rebindId = (s: string | null, a: string | null, b: string | null) =>
   s && a && b && a !== b ? s.split(a).join(b) : s
 
@@ -570,7 +561,7 @@ async function sendArm(
       ...(body !== undefined ? { body } : {}),
       principalId: persona ?? ANON_PRINCIPAL,
     })
-    const fp = credFp(persona, deps.personas)
+    const fp = credentialFingerprint(persona, deps.personas)
     return log.recordExchange({
       exchangeId: res.exchangeId,
       origin: fact.origin,
@@ -633,6 +624,9 @@ async function verifyStepUpClaim(
     return reject('terminal_actor_unapproved', 'Need approved authenticated actor.')
   if (rbFact.actor !== actor)
     return reject('step_up_bypass_session_custody', 'Readback and probe must share persona.')
+  const cited = decodedStateValue(rbFact, segs)
+  if (typeof cited === 'boolean' && cited !== true)
+    return reject('step_up_factor_inactive', 'Cited readback shows the factor flag is not active.')
   const v = shapeStepUpProbeVariants(probeFact, factorField, mutateJsonPath)
   if (!v) return reject('step_up_factor_unshapeable', 'Could not shape factor variants.')
   const log = createHostFactLog()
@@ -654,8 +648,9 @@ async function verifyStepUpClaim(
   const after = await sendArm(log, deps, rbFact, actor)
   if (!wrong || !unauth || !before || !probe || !after)
     return reject('transport_error', 'Target unreachable.')
-  const bVal = readDottedJson(before.rawResponseBody, segs)
-  const aVal = readDottedJson(after.rawResponseBody, segs)
+  const [bVal, aVal] = [decodedStateValue(before, segs), decodedStateValue(after, segs)]
+  if (typeof bVal === 'boolean' && bVal !== true)
+    return reject('step_up_factor_inactive', 'Before readback shows the factor flag is not active.')
   const gone = after.status === 404 || after.status === 410 || after.status === 401 || aVal === null
   const effect = bVal === true && (aVal === false || !gone) ? 'factor_removal' : 'resource_deletion'
   const request = stepUpBypassCustodyRequest({
@@ -667,7 +662,7 @@ async function verifyStepUpClaim(
     factorlessProbe: probe,
     afterStateReadback: after,
     transcript: log.orderedExchanges(),
-    credentialFingerprintOf: p => credFp(p, deps.personas),
+    credentialFingerprintOf: p => credentialFingerprint(p, deps.personas),
   })
   return settleHost(deps, args, { oracle: 'step_up_bypass', request }, log, probe.exchangeId)
 }
@@ -684,7 +679,11 @@ async function verifyFieldScopeClaim(
   if (cited.length < 3)
     return reject('field_scope_trace_incomplete', 'Cite [write, canonicalRead, alternateRead].')
   const [writeFact, canonFact, altFact] = [cited[0]!, cited[1]!, cited[2]!]
-  const [privActor, lowActor] = [writeFact.actor, altFact.actor]
+  const { privActor, lowActor } = pickFieldScopePersonas(
+    writeFact.actor,
+    altFact.actor,
+    deps.personas,
+  )
   if (!privActor || !lowActor || privActor === lowActor)
     return reject('principal_not_distinct', 'Need distinct actors.')
   if (!deps.personas.has(privActor) || !deps.personas.has(lowActor))
