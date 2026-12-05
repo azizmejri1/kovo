@@ -70,7 +70,12 @@ export interface CallGraphTaintPathOut {
   sinkFile: string
   sinkLine: number
   sinkKind: CallGraphSinkKind
-  callChain: Array<{ file: string; line: number; symbol: string; role: 'entrypoint' | 'intermediate' | 'guard' | 'sanitizer' | 'sink' }>
+  callChain: Array<{
+    file: string
+    line: number
+    symbol: string
+    role: 'entrypoint' | 'intermediate' | 'guard' | 'sanitizer' | 'sink'
+  }>
   dominatingGuards: string[]
   partialGuards: string[]
   dominatingSanitizers: string[]
@@ -102,25 +107,66 @@ const DEFAULT_GUARD_ALTERNATIVES: readonly string[] = [
   String.raw`assert(?:Authorized|Tenant|Owner)`,
   'isAuthenticated|authenticate|authorize|withAuth|authMiddleware',
 ]
-export const DEFAULT_GUARD_RE = new RegExp(String.raw`\b(?:${DEFAULT_GUARD_ALTERNATIVES.join('|')})\b`)
-export const DEFAULT_OWNERSHIP_GUARD_RE = /\b(?:require(?:Tenant|Org|OrgMembership|Ownership)|checkOwnership|assert(?:Tenant|Owner)|orgId|tenantId|userId\s*===|ownerId\s*===)\b/
-export const DEFAULT_SANITIZER_RE = /\b(?:parseInt|Number|Boolean|DOMPurify\.sanitize|escapeHtml|sanitizeHtml|path\.basename|encodeURIComponent|zod|safeParse|parameterize)\b/
+export const DEFAULT_GUARD_RE = new RegExp(
+  String.raw`\b(?:${DEFAULT_GUARD_ALTERNATIVES.join('|')})\b`,
+)
+export const DEFAULT_OWNERSHIP_GUARD_RE =
+  /\b(?:require(?:Tenant|Org|OrgMembership|Ownership)|checkOwnership|assert(?:Tenant|Owner)|orgId|tenantId|userId\s*===|ownerId\s*===)\b/
+export const DEFAULT_SANITIZER_RE =
+  /\b(?:parseInt|Number|Boolean|DOMPurify\.sanitize|escapeHtml|sanitizeHtml|path\.basename|encodeURIComponent|zod|safeParse|parameterize)\b/
 
-export const BUILTIN_SINK_PATTERNS: Array<{ re: RegExp; sinkKind: CallGraphSinkKind; label: string }> = [
-  { re: /\b(?:db|pool|client|knex|prisma|sql|sequelize|conn|cursor|stmt|repository|repo|manager)\s*\.\s*(?:query|execute|raw|\$queryRawUnsafe|\$executeRawUnsafe|\$queryRaw|\$executeRaw|executeQuery|executeUpdate|whereRaw|havingRaw|createQueryBuilder)\b/i, sinkKind: 'db_query', label: 'sql_query' },
+export const BUILTIN_SINK_PATTERNS: Array<{
+  re: RegExp
+  sinkKind: CallGraphSinkKind
+  label: string
+}> = [
+  {
+    re: /\b(?:db|pool|client|knex|prisma|sql|sequelize|conn|cursor|stmt|repository|repo|manager)\s*\.\s*(?:query|execute|raw|\$queryRawUnsafe|\$executeRawUnsafe|\$queryRaw|\$executeRaw|executeQuery|executeUpdate|whereRaw|havingRaw|createQueryBuilder)\b/i,
+    sinkKind: 'db_query',
+    label: 'sql_query',
+  },
   // SQLAlchemy `text(...)` / `from_statement(...)` and Drizzle `sql.raw(...)` templates.
-  { re: /\b(?:sql\s*\.\s*raw|text|from_statement)\s*\(/, sinkKind: 'db_query', label: 'sql_text_raw' },
-  { re: /\b(?:exec|execSync|spawn|spawnSync|os\.system|subprocess\.(?:run|Popen|call|check_output))\b/, sinkKind: 'other', label: 'cmd_exec' },
-  { re: /\b(?:fetch|axios\.(?:get|post|put|patch|delete)|requests\.(?:get|post)|http\.(?:Get|NewRequest)|got)\s*\(/, sinkKind: 'outbound_fetch', label: 'outbound_fetch' },
-  { re: /\b(?:res\.redirect|NextResponse\.redirect|redirect)\s*\(/, sinkKind: 'redirect', label: 'http_redirect' },
-  { re: /\b(?:fs\.readFile(?:Sync)?|fs\.writeFile(?:Sync)?|res\.sendFile|send_from_directory|readFile|writeFile)\s*\(/, sinkKind: 'upload_storage', label: 'fs_path' },
-  { re: /\b(?:render_template_string|ejs\.render|pug\.render|nunjucks\.renderString|innerHTML|dangerouslySetInnerHTML)\b/, sinkKind: 'postmessage_iframe', label: 'template_or_dom' },
+  {
+    re: /\b(?:sql\s*\.\s*raw|text|from_statement)\s*\(/,
+    sinkKind: 'db_query',
+    label: 'sql_text_raw',
+  },
+  {
+    re: /\b(?:exec|execSync|spawn|spawnSync|os\.system|subprocess\.(?:run|Popen|call|check_output))\b/,
+    sinkKind: 'other',
+    label: 'cmd_exec',
+  },
+  {
+    re: /\b(?:fetch|axios\.(?:get|post|put|patch|delete)|requests\.(?:get|post)|http\.(?:Get|NewRequest)|got)\s*\(/,
+    sinkKind: 'outbound_fetch',
+    label: 'outbound_fetch',
+  },
+  {
+    re: /\b(?:res\.redirect|NextResponse\.redirect|redirect)\s*\(/,
+    sinkKind: 'redirect',
+    label: 'http_redirect',
+  },
+  {
+    re: /\b(?:fs\.readFile(?:Sync)?|fs\.writeFile(?:Sync)?|res\.sendFile|send_from_directory|readFile|writeFile)\s*\(/,
+    sinkKind: 'upload_storage',
+    label: 'fs_path',
+  },
+  {
+    re: /\b(?:render_template_string|ejs\.render|pug\.render|nunjucks\.renderString|innerHTML|dangerouslySetInnerHTML)\b/,
+    sinkKind: 'postmessage_iframe',
+    label: 'template_or_dom',
+  },
 ]
 
 /** Sink kinds where a missing tenant/org/user predicate indicates cross-tenant data exposure. */
-export const TENANT_SCOPE_RE = /\b(?:tenantId|tenant_id|orgId|org_id|organizationId|accountId|account_id|ownerId|owner_id|userId|user_id|workspaceId|workspace_id|membership)\b/i
+export const TENANT_SCOPE_RE =
+  /\b(?:tenantId|tenant_id|orgId|org_id|organizationId|accountId|account_id|ownerId|owner_id|userId|user_id|workspaceId|workspace_id|membership)\b/i
 
-function resolveRelativeImportPath(fromFile: string, spec: string, allFiles: Set<string>): string | null {
+function resolveRelativeImportPath(
+  fromFile: string,
+  spec: string,
+  allFiles: Set<string>,
+): string | null {
   if (!spec.startsWith('.')) return null
   const dirParts = fromFile.split('/').slice(0, -1)
   for (const seg of spec.split('/')) {
@@ -133,10 +179,25 @@ function resolveRelativeImportPath(fromFile: string, spec: string, allFiles: Set
   const stem = base.replace(/\.(?:jsx?|mjs|cjs)$/i, '')
   const candidates = [
     base,
-    `${base}.ts`, `${base}.tsx`, `${base}.js`, `${base}.jsx`, `${base}.mjs`, `${base}.cjs`,
-    `${stem}.ts`, `${stem}.tsx`, `${stem}.js`, `${stem}.jsx`, `${stem}.mjs`, `${stem}.cjs`,
-    `${base}/index.ts`, `${base}/index.tsx`, `${base}/index.js`, `${base}/index.jsx`,
-    `${stem}/index.ts`, `${stem}/index.tsx`, `${stem}/index.js`,
+    `${base}.ts`,
+    `${base}.tsx`,
+    `${base}.js`,
+    `${base}.jsx`,
+    `${base}.mjs`,
+    `${base}.cjs`,
+    `${stem}.ts`,
+    `${stem}.tsx`,
+    `${stem}.js`,
+    `${stem}.jsx`,
+    `${stem}.mjs`,
+    `${stem}.cjs`,
+    `${base}/index.ts`,
+    `${base}/index.tsx`,
+    `${base}/index.js`,
+    `${base}/index.jsx`,
+    `${stem}/index.ts`,
+    `${stem}/index.tsx`,
+    `${stem}/index.js`,
   ]
   for (const c of candidates) {
     if (allFiles.has(c)) return c
@@ -180,12 +241,23 @@ export function resolveImportSpec(
     if (!spec.startsWith(alias.prefix) || !spec.endsWith(alias.suffix)) continue
     const middle = spec.slice(alias.prefix.length, spec.length - alias.suffix.length)
     for (const target of alias.targets) {
-      const raw = [tsPaths.baseUrl, `${target}${middle}`].filter(Boolean).join('/').replace(/\/+/g, '/')
+      const raw = [tsPaths.baseUrl, `${target}${middle}`]
+        .filter(Boolean)
+        .join('/')
+        .replace(/\/+/g, '/')
       const base = raw.replace(/^\.?\//, '')
       const candidates = [
         base,
-        `${base}.ts`, `${base}.tsx`, `${base}.js`, `${base}.jsx`, `${base}.mjs`, `${base}.cjs`,
-        `${base}/index.ts`, `${base}/index.tsx`, `${base}/index.js`, `${base}/index.jsx`,
+        `${base}.ts`,
+        `${base}.tsx`,
+        `${base}.js`,
+        `${base}.jsx`,
+        `${base}.mjs`,
+        `${base}.cjs`,
+        `${base}/index.ts`,
+        `${base}/index.tsx`,
+        `${base}/index.js`,
+        `${base}/index.jsx`,
       ]
       for (const candidate of candidates) {
         if (allFiles.has(candidate)) return candidate
@@ -219,7 +291,10 @@ export function collectRouteGuardNames(args: ReadonlyArray<unknown>): string[] {
   const guards: string[] = []
   const visit = (node: unknown, depth = 0): void => {
     if (depth > 6) return
-    if (Array.isArray(node)) { for (const item of node) visit(item, depth + 1); return }
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item, depth + 1)
+      return
+    }
     if (!isAstNode(node)) return
     if (node.type === 'Identifier' || node.type === 'MemberExpression') {
       const parts = getCalleeParts(node)
@@ -230,7 +305,8 @@ export function collectRouteGuardNames(args: ReadonlyArray<unknown>): string[] {
     if (node.type === 'CallExpression') {
       const parts = getCalleeParts(node.callee)
       const name = parts[parts.length - 1] ?? ''
-      if (name && (isGuardLikeName(name) || /^with[A-Z]/.test(name)) && !guards.includes(name)) guards.push(name)
+      if (name && (isGuardLikeName(name) || /^with[A-Z]/.test(name)) && !guards.includes(name))
+        guards.push(name)
       for (const arg of getCallArgs(node)) visit(arg, depth + 1)
       return
     }
@@ -244,13 +320,18 @@ export function collectRouteGuardNames(args: ReadonlyArray<unknown>): string[] {
 }
 
 function decoratorNodes(node: AstNode): AstNode[] {
-  const direct = Array.isArray(node.decorators) ? node.decorators as unknown[] : []
-  const fn = node.function && typeof node.function === 'object' ? node.function as Record<string, unknown> : null
-  const fnDecorators = fn && Array.isArray(fn.decorators) ? fn.decorators as unknown[] : []
+  const direct = Array.isArray(node.decorators) ? (node.decorators as unknown[]) : []
+  const fn =
+    node.function && typeof node.function === 'object'
+      ? (node.function as Record<string, unknown>)
+      : null
+  const fnDecorators = fn && Array.isArray(fn.decorators) ? (fn.decorators as unknown[]) : []
   return [...direct, ...fnDecorators].filter(isAstNode)
 }
 
-export function decoratorInfo(node: AstNode): Array<{ name: string; args: unknown[]; argStrings: string[] }> {
+export function decoratorInfo(
+  node: AstNode,
+): Array<{ name: string; args: unknown[]; argStrings: string[] }> {
   const out: Array<{ name: string; args: unknown[]; argStrings: string[] }> = []
   for (const dec of decoratorNodes(node)) {
     const expr = dec.expression ?? dec.callee ?? dec
@@ -269,11 +350,20 @@ export function decoratorInfo(node: AstNode): Array<{ name: string; args: unknow
 }
 
 export const NEST_ROUTE_DECORATORS: Record<string, string> = {
-  Get: 'GET', Post: 'POST', Put: 'PUT', Patch: 'PATCH', Delete: 'DELETE',
-  Options: 'OPTIONS', Head: 'HEAD', All: 'ALL', RequestMapping: 'GET',
+  Get: 'GET',
+  Post: 'POST',
+  Put: 'PUT',
+  Patch: 'PATCH',
+  Delete: 'DELETE',
+  Options: 'OPTIONS',
+  Head: 'HEAD',
+  All: 'ALL',
+  RequestMapping: 'GET',
 }
 
-export function nextRoutePathFromFile(file: string): { routePath: string; kind: 'app' | 'pages' } | null {
+export function nextRoutePathFromFile(
+  file: string,
+): { routePath: string; kind: 'app' | 'pages' } | null {
   const normalized = file.replaceAll('\\', '/')
   const appIdx = normalized.search(/(?:^|\/)app\//)
   if (appIdx >= 0 && /\/(?:route|page)\.[jt]sx?$/i.test(normalized)) {
@@ -288,9 +378,17 @@ export function nextRoutePathFromFile(file: string): { routePath: string; kind: 
   }
   const pagesIdx = normalized.search(/(?:^|\/)pages\//)
   if (pagesIdx >= 0) {
-    const rel = normalized.slice(pagesIdx).replace(/^\/?pages\//, '').replace(/\.[jt]sx?$/i, '')
+    const rel = normalized
+      .slice(pagesIdx)
+      .replace(/^\/?pages\//, '')
+      .replace(/\.[jt]sx?$/i, '')
     if (!rel.startsWith('api/')) return null
-    const routePath = '/' + rel.split('/').map(seg => seg.replace(/^\[\[?(?:\.\.\.)?([^\]]+)\]\]?$/, ':$1')).join('/')
+    const routePath =
+      '/' +
+      rel
+        .split('/')
+        .map(seg => seg.replace(/^\[\[?(?:\.\.\.)?([^\]]+)\]\]?$/, ':$1'))
+        .join('/')
     return { routePath, kind: 'pages' }
   }
   return null

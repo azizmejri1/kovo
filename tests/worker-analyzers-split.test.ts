@@ -20,25 +20,57 @@ import * as inspectors from '../worker/analyzers/inspectors.ts'
 import * as jsHarvestModule from '../worker/analyzers/js-harvest.ts'
 
 const WORKER_ROOT = resolve(import.meta.dirname, '..', 'worker')
-const SUB_MODULES = readdirSync(join(WORKER_ROOT, 'analyzers')).filter(name => name.endsWith('.ts')).sort()
+const SUB_MODULES = readdirSync(join(WORKER_ROOT, 'analyzers'))
+  .filter(name => name.endsWith('.ts'))
+  .sort()
 
 test('facade keeps the exact runtime export surface, re-exporting each sub-module binding by identity', () => {
   assert.deepEqual(Object.keys(facade).sort(), [
-    'ANALYZERS', 'ANALYZER_NAMES', 'buildCallGraphFromFiles', 'diffResponse', 'dnsTakeoverAnalyze',
-    'exceedsJsAstNestingDepth', 'graphqlParse', 'isAnalyzerName', 'jsHarvest', 'jwtInspect', 'openapiParse',
-    'runAnalyzer', 'secretScan', 'techFingerprint',
+    'ANALYZERS',
+    'ANALYZER_NAMES',
+    'buildCallGraphFromFiles',
+    'diffResponse',
+    'dnsTakeoverAnalyze',
+    'exceedsJsAstNestingDepth',
+    'graphqlParse',
+    'isAnalyzerName',
+    'jsHarvest',
+    'jwtInspect',
+    'openapiParse',
+    'runAnalyzer',
+    'secretScan',
+    'techFingerprint',
   ])
   assert.equal(facade.exceedsJsAstNestingDepth, astUtils.exceedsJsAstNestingDepth)
   assert.equal(facade.jsHarvest, jsHarvestModule.jsHarvest)
   assert.equal(facade.buildCallGraphFromFiles, callGraph.buildCallGraphFromFiles)
-  for (const name of ['secretScan', 'jwtInspect', 'graphqlParse', 'openapiParse', 'diffResponse', 'dnsTakeoverAnalyze', 'techFingerprint'] as const) {
+  for (const name of [
+    'secretScan',
+    'jwtInspect',
+    'graphqlParse',
+    'openapiParse',
+    'diffResponse',
+    'dnsTakeoverAnalyze',
+    'techFingerprint',
+  ] as const) {
     assert.equal(facade[name], inspectors[name], name)
   }
   assert.deepEqual(facade.ANALYZER_NAMES, [
-    'js-harvest', 'jwt-inspect', 'graphql-parse', 'openapi-parse', 'diff-response', 'dns-takeover', 'secret-scan',
-    'tech-fingerprint', 'call-graph',
+    'js-harvest',
+    'jwt-inspect',
+    'graphql-parse',
+    'openapi-parse',
+    'diff-response',
+    'dns-takeover',
+    'secret-scan',
+    'tech-fingerprint',
+    'call-graph',
   ])
-  const viaTable = facade.runAnalyzer('secret-scan', { text: 'no credentials here', sourceName: 'inline.txt' }, () => '')
+  const viaTable = facade.runAnalyzer(
+    'secret-scan',
+    { text: 'no credentials here', sourceName: 'inline.txt' },
+    () => '',
+  )
   assert.deepEqual(viaTable, inspectors.secretScan('no credentials here', 'inline.txt'))
 })
 
@@ -52,8 +84,13 @@ test('every sub-module ships in the worker image closure and never imports the f
     assert.ok(inClosure.has(rel), `${rel} must be reachable from bridge.ts (no orphan sub-modules)`)
     assert.equal(ignored(rel), null, `${rel} must be un-ignored by worker/.dockerignore`)
   }
-  const backEdges = closure.localImports.filter(edge => edge.from.startsWith('analyzers/') && edge.target === 'analyzers.ts')
-  assert.deepEqual(backEdges.map(edge => edge.from), [])
+  const backEdges = closure.localImports.filter(
+    edge => edge.from.startsWith('analyzers/') && edge.target === 'analyzers.ts',
+  )
+  assert.deepEqual(
+    backEdges.map(edge => edge.from),
+    [],
+  )
 })
 
 test('each analyzer sub-module and the facade stay within the 800-line module budget', () => {
@@ -65,12 +102,30 @@ test('each analyzer sub-module and the facade stay within the 800-line module bu
 
 test('guard-name regexes rebuilt from alternation lists keep their matching behaviour', () => {
   assert.equal(DEFAULT_GUARD_RE.flags, '')
-  for (const name of ['requireAuth', 'requireOrgMembership', 'verifyWebhook', 'checkTenant', 'assertOwner', 'isAuthenticated', 'authMiddleware']) {
+  for (const name of [
+    'requireAuth',
+    'requireOrgMembership',
+    'verifyWebhook',
+    'checkTenant',
+    'assertOwner',
+    'isAuthenticated',
+    'authMiddleware',
+  ]) {
     assert.ok(DEFAULT_GUARD_RE.test(name), name)
   }
-  for (const name of ['requireFoo', 'RequireAuth', 'xrequireAuth', 'requireAuthz']) assert.ok(!DEFAULT_GUARD_RE.test(name), name)
-  for (const name of ['authorizeUser', 'AUTHENTICATED', 'withGuard', 'isAdmin', 'checkX', 'enforceRequireLogin', 'rbacPolicy']) {
+  for (const name of ['requireFoo', 'RequireAuth', 'xrequireAuth', 'requireAuthz'])
+    assert.ok(!DEFAULT_GUARD_RE.test(name), name)
+  for (const name of [
+    'authorizeUser',
+    'AUTHENTICATED',
+    'withGuard',
+    'isAdmin',
+    'checkX',
+    'enforceRequireLogin',
+    'rbacPolicy',
+  ]) {
     assert.ok(isGuardLikeName(name), name)
   }
-  for (const name of ['render', 'inventory', 'handler', 'formatDate']) assert.ok(!isGuardLikeName(name), name)
+  for (const name of ['render', 'inventory', 'handler', 'formatDate'])
+    assert.ok(!isGuardLikeName(name), name)
 })

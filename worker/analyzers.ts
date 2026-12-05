@@ -91,28 +91,43 @@ type ResponseSnapshot = { status?: number; body?: string; mediaType?: string }
 
 function resolveJsHarvestSourceMap(ctx: AnalyzerContext): string | undefined {
   const { args, content, readEvidence } = ctx
-  let sourceMapContent = typeof args.sourceMapContent === 'string' ? args.sourceMapContent : undefined
+  let sourceMapContent =
+    typeof args.sourceMapContent === 'string' ? args.sourceMapContent : undefined
   if (!sourceMapContent && typeof args.sourceMapFile === 'string') {
-    try { sourceMapContent = readEvidence(args.sourceMapFile) } catch { /* ignore */ }
+    try {
+      sourceMapContent = readEvidence(args.sourceMapFile)
+    } catch {
+      /* ignore */
+    }
   }
   if (!sourceMapContent) {
-    const inlineMatch = content.match(/\/\/[#@]\s*sourceMappingURL=data:application\/json[^,]*;base64,([A-Za-z0-9+/=]+)/)
+    const inlineMatch = content.match(
+      /\/\/[#@]\s*sourceMappingURL=data:application\/json[^,]*;base64,([A-Za-z0-9+/=]+)/,
+    )
     if (inlineMatch) {
-      try { sourceMapContent = Buffer.from(inlineMatch[1], 'base64').toString('utf8') } catch { /* ignore */ }
+      try {
+        sourceMapContent = Buffer.from(inlineMatch[1], 'base64').toString('utf8')
+      } catch {
+        /* ignore */
+      }
     }
   }
   return sourceMapContent
 }
 
-function resolveResponseSnapshot(ctx: AnalyzerContext, fileKey: 'controlFile' | 'probeFile', inlineKey: 'control' | 'probe'): ResponseSnapshot {
+function resolveResponseSnapshot(
+  ctx: AnalyzerContext,
+  fileKey: 'controlFile' | 'probeFile',
+  inlineKey: 'control' | 'probe',
+): ResponseSnapshot {
   const staged = ctx.args[fileKey]
   return typeof staged === 'string'
-    ? JSON.parse(ctx.readEvidence(staged)) as ResponseSnapshot
-    : (ctx.args[inlineKey] as ResponseSnapshot) ?? {}
+    ? (JSON.parse(ctx.readEvidence(staged)) as ResponseSnapshot)
+    : ((ctx.args[inlineKey] as ResponseSnapshot) ?? {})
 }
 
 function jsonPayload<T>(ctx: AnalyzerContext): T {
-  return ctx.file ? JSON.parse(ctx.content) as T : ctx.args as T
+  return ctx.file ? (JSON.parse(ctx.content) as T) : (ctx.args as T)
 }
 
 const TEXT_ARGS = ['file', 'text'] as const
@@ -125,12 +140,17 @@ function analyzerSpec(spec: AnalyzerSpec): AnalyzerSpec {
 export const ANALYZERS: Readonly<Record<AnalyzerName, AnalyzerSpec>> = Object.freeze({
   'js-harvest': analyzerSpec({
     id: 'js-harvest',
-    description: 'Harvest endpoints, routes, sinks and config from JS/TS bundles (optional source map).',
+    description:
+      'Harvest endpoints, routes, sinks and config from JS/TS bundles (optional source map).',
     input: 'text',
     args: [...TEXT_ARGS, 'sourceName', 'sourceMapContent', 'sourceMapFile'],
     run: ctx => {
       const sourceMapContent = resolveJsHarvestSourceMap(ctx)
-      return jsHarvest(ctx.content, ctx.sourceName, sourceMapContent ? { sourceMapContent } : undefined)
+      return jsHarvest(
+        ctx.content,
+        ctx.sourceName,
+        sourceMapContent ? { sourceMapContent } : undefined,
+      )
     },
   }),
   'jwt-inspect': analyzerSpec({
@@ -159,10 +179,11 @@ export const ANALYZERS: Readonly<Record<AnalyzerName, AnalyzerSpec>> = Object.fr
     description: 'Differential comparison of a control vs. variant HTTP response snapshot.',
     input: 'response-pair',
     args: ['controlFile', 'control', 'probeFile', 'probe'],
-    run: ctx => diffResponse(
-      resolveResponseSnapshot(ctx, 'controlFile', 'control'),
-      resolveResponseSnapshot(ctx, 'probeFile', 'probe'),
-    ),
+    run: ctx =>
+      diffResponse(
+        resolveResponseSnapshot(ctx, 'controlFile', 'control'),
+        resolveResponseSnapshot(ctx, 'probeFile', 'probe'),
+      ),
   }),
   'dns-takeover': analyzerSpec({
     id: 'dns-takeover',
@@ -180,7 +201,8 @@ export const ANALYZERS: Readonly<Record<AnalyzerName, AnalyzerSpec>> = Object.fr
   }),
   'tech-fingerprint': analyzerSpec({
     id: 'tech-fingerprint',
-    description: 'Fingerprint technologies/versions from headers, body markers and package manifests.',
+    description:
+      'Fingerprint technologies/versions from headers, body markers and package manifests.',
     input: 'json-payload',
     args: ['file'],
     run: ctx => techFingerprint(jsonPayload<Parameters<typeof techFingerprint>[0]>(ctx)),
@@ -192,13 +214,18 @@ export const ANALYZERS: Readonly<Record<AnalyzerName, AnalyzerSpec>> = Object.fr
     args: ['files'],
     run: ctx => {
       const files = Array.isArray(ctx.args.files) ? (ctx.args.files as CallGraphFileInput[]) : []
-      return buildCallGraphFromFiles(files, ctx.args as CallGraphBuildOptions) as unknown as Record<string, unknown>
+      return buildCallGraphFromFiles(files, ctx.args as CallGraphBuildOptions) as unknown as Record<
+        string,
+        unknown
+      >
     },
   }),
 })
 
 /** Every analyzer id, in registry order. */
-export const ANALYZER_NAMES: readonly AnalyzerName[] = Object.freeze(Object.keys(ANALYZERS) as AnalyzerName[])
+export const ANALYZER_NAMES: readonly AnalyzerName[] = Object.freeze(
+  Object.keys(ANALYZERS) as AnalyzerName[],
+)
 
 const ANALYZER_NAME_SET: ReadonlySet<string> = new Set<string>(ANALYZER_NAMES)
 
@@ -211,7 +238,11 @@ export function isAnalyzerName(value: unknown): value is AnalyzerName {
  * Dispatch one offline analyzer. Evidence (`args.file`) is read eagerly before lookup, so a
  * missing staged file throws for every tool; unknown tools return `undefined` (no throw).
  */
-export function runAnalyzer(tool: AnalyzerName, args: Record<string, unknown>, readEvidence: (name: string) => string): Record<string, unknown> {
+export function runAnalyzer(
+  tool: AnalyzerName,
+  args: Record<string, unknown>,
+  readEvidence: (name: string) => string,
+): Record<string, unknown> {
   const file = typeof args.file === 'string' ? args.file : undefined
   const content = file ? readEvidence(file) : typeof args.text === 'string' ? args.text : ''
   const sourceName = typeof args.sourceName === 'string' ? args.sourceName : (file ?? 'inline')

@@ -43,7 +43,9 @@ export function maskSecretsInText(input: string): string {
   if (!input) return input
   let out = input
   for (const re of ANALYZER_SECRET_PATTERNS) {
-    out = out.replace(re, match => (match.startsWith('-----BEGIN') ? '[masked:private-key]' : maskToken(match)))
+    out = out.replace(re, match =>
+      match.startsWith('-----BEGIN') ? '[masked:private-key]' : maskToken(match),
+    )
   }
   out = out.replace(
     /(\b(?:SERVICE_ROLE_KEY|SUPABASE_SERVICE_ROLE|OPENAI_API_KEY|ANTHROPIC_API_KEY|DATABASE_URL|POSTGRES_URL|JWT_SECRET|NEXTAUTH_SECRET|API_KEY|API_SECRET|SECRET_KEY|PRIVATE_KEY|STRIPE_SECRET|WEBHOOK_SECRET)[ \t]{0,16}[:=][ \t]{0,16}["'`])([^"'`\r\n]{6,256})(["'`])/gi,
@@ -60,8 +62,15 @@ export function uniq(items: string[], limit = 200): string[] {
 // Optional Synchronous AST Parsers (@swc/core -> acorn -> typescript -> null)
 // ============================================================================
 
-export interface SwcSpan { start?: number; end?: number }
-interface SwcModule { type: string; body?: unknown[]; span?: SwcSpan }
+export interface SwcSpan {
+  start?: number
+  end?: number
+}
+interface SwcModule {
+  type: string
+  body?: unknown[]
+  span?: SwcSpan
+}
 
 interface SwcModuleApi {
   parseSync: (code: string, opts: Record<string, unknown>) => SwcModule
@@ -104,7 +113,10 @@ export type AstParserKind = 'swc' | 'acorn' | 'regex'
  * Tracks delimiter nesting both outside strings and inside any single unclosed quote so
  * regex literals containing quotes (e.g. `/'/`) cannot blind the guard.
  */
-export function exceedsJsAstNestingDepth(content: string, maxDepth = MAX_JS_AST_NESTING_DEPTH): boolean {
+export function exceedsJsAstNestingDepth(
+  content: string,
+  maxDepth = MAX_JS_AST_NESTING_DEPTH,
+): boolean {
   let depth = 0
   let angleDepth = 0
   let jsxDepth = 0
@@ -121,7 +133,8 @@ export function exceedsJsAstNestingDepth(content: string, maxDepth = MAX_JS_AST_
   for (let i = 0; i < len; i += 1) {
     const ch = content.charCodeAt(i)
     if (quote !== 0) {
-      if (ch === 92) { // '\\'
+      if (ch === 92) {
+        // '\\'
         i += 1
         continue
       }
@@ -130,29 +143,35 @@ export function exceedsJsAstNestingDepth(content: string, maxDepth = MAX_JS_AST_
         inQuoteDepth = 0
         continue
       }
-      if (ch === 40 || ch === 91 || ch === 123) { // ( [ {
+      if (ch === 40 || ch === 91 || ch === 123) {
+        // ( [ {
         inQuoteDepth += 1
         if (depth + inQuoteDepth > maxDepth) return true
-      } else if (ch === 41 || ch === 93 || ch === 125) { // ) ] }
+      } else if (ch === 41 || ch === 93 || ch === 125) {
+        // ) ] }
         if (inQuoteDepth > 0) inQuoteDepth -= 1
       }
       continue
     }
-    if (ch === 47) { // '/'
+    if (ch === 47) {
+      // '/'
       const next = i + 1 < len ? content.charCodeAt(i + 1) : 0
-      if (next === 47) { // '//'
+      if (next === 47) {
+        // '//'
         const nl = content.indexOf('\n', i + 2)
         if (nl < 0) break
         i = nl
         continue
       }
-      if (next === 42) { // '/*'
+      if (next === 42) {
+        // '/*'
         const end = content.indexOf('*/', i + 2)
         if (end < 0) break
         i = end + 1
         continue
       }
-      if (next === 62) { // '/>' self-closing JSX
+      if (next === 62) {
+        // '/>' self-closing JSX
         if (jsxDepth > 0) jsxDepth -= 1
         if (angleDepth > 0) angleDepth -= 1
         i += 1
@@ -160,24 +179,36 @@ export function exceedsJsAstNestingDepth(content: string, maxDepth = MAX_JS_AST_
         continue
       }
     }
-    if (ch === 34 || ch === 39 || ch === 96) { // " ' `
+    if (ch === 34 || ch === 39 || ch === 96) {
+      // " ' `
       quote = ch
       inQuoteDepth = 0
       unaryRun = 0
       continue
     }
-    if (ch === 59 || ch === 44) { // ';' or ','
+    if (ch === 59 || ch === 44) {
+      // ';' or ','
       unaryRun = 0
       exprOpChain = 0
       continue
     }
-    if (ch === 33 || ch === 126 || ch === 43 || ch === 45) { // ! ~ + -
+    if (ch === 33 || ch === 126 || ch === 43 || ch === 45) {
+      // ! ~ + -
       unaryRun += 1
       exprOpChain += 1
       if (unaryRun > maxDepth || exprOpChain > maxDepth) return true
       continue
     }
-    if (ch === 42 || ch === 37 || ch === 38 || ch === 124 || ch === 94 || ch === 63 || ch === 61 || ch === 46) {
+    if (
+      ch === 42 ||
+      ch === 37 ||
+      ch === 38 ||
+      ch === 124 ||
+      ch === 94 ||
+      ch === 63 ||
+      ch === 61 ||
+      ch === 46
+    ) {
       // * % & | ^ ? = . (recursive binary/ternary/assignment/member chains in SWC)
       unaryRun = 0
       exprOpChain += 1
@@ -187,16 +218,20 @@ export function exceedsJsAstNestingDepth(content: string, maxDepth = MAX_JS_AST_
     if (ch !== 32 && ch !== 9 && ch !== 10 && ch !== 13) {
       unaryRun = 0
     }
-    if (ch === 40 || ch === 91 || ch === 123) { // ( [ {
+    if (ch === 40 || ch === 91 || ch === 123) {
+      // ( [ {
       if (ch === 123) exprOpChain = 0
       depth += 1
       if (depth > maxDepth) return true
-    } else if (ch === 41 || ch === 93 || ch === 125) { // ) ] }
+    } else if (ch === 41 || ch === 93 || ch === 125) {
+      // ) ] }
       if (ch === 125) exprOpChain = 0
       if (depth > 0) depth -= 1
-    } else if (ch === 60) { // '<'
+    } else if (ch === 60) {
+      // '<'
       const next = i + 1 < len ? content.charCodeAt(i + 1) : 0
-      if (next === 47) { // '</' closing JSX tag
+      if (next === 47) {
+        // '</' closing JSX tag
         if (jsxDepth > 0) jsxDepth -= 1
         i += 1
       } else if (isTagStart(next)) {
@@ -208,7 +243,8 @@ export function exceedsJsAstNestingDepth(content: string, maxDepth = MAX_JS_AST_
           if (jsxDepth > maxDepth) return true
         }
       }
-    } else if (ch === 62) { // '>'
+    } else if (ch === 62) {
+      // '>'
       if (angleDepth > 0) angleDepth -= 1
     }
   }
@@ -218,9 +254,9 @@ export function exceedsJsAstNestingDepth(content: string, maxDepth = MAX_JS_AST_
 export function parseJsTsAst(content: string): { ast: unknown; kind: AstParserKind } {
   // Skip AST parsing on massive (> 2 MiB), HTML-only, or deeply nested (> 512) documents
   if (
-    content.length > 2 * 1024 * 1024
-    || /^\s*<!doctype\s+html|^\s*<html/i.test(content.slice(0, 256))
-    || exceedsJsAstNestingDepth(content, MAX_JS_AST_NESTING_DEPTH)
+    content.length > 2 * 1024 * 1024 ||
+    /^\s*<!doctype\s+html|^\s*<html/i.test(content.slice(0, 256)) ||
+    exceedsJsAstNestingDepth(content, MAX_JS_AST_NESTING_DEPTH)
   ) {
     return { ast: null, kind: 'regex' }
   }
@@ -284,7 +320,9 @@ export function parseJsTsAst(content: string): { ast: unknown; kind: AstParserKi
 export type AstNode = Record<string, unknown>
 
 export function isAstNode(v: unknown): v is AstNode {
-  return Boolean(v && typeof v === 'object' && !Array.isArray(v) && typeof (v as AstNode).type === 'string')
+  return Boolean(
+    v && typeof v === 'object' && !Array.isArray(v) && typeof (v as AstNode).type === 'string',
+  )
 }
 
 const AST_EXIT_SENTINEL = Symbol('ast_exit')
@@ -383,11 +421,11 @@ function unwrapExpr(node: unknown): unknown {
   while (isAstNode(cur) && steps < 64) {
     steps += 1
     if (
-      cur.type === 'ParenthesisExpression'
-      || cur.type === 'ChainExpression'
-      || cur.type === 'TsAsExpression'
-      || cur.type === 'TsTypeAssertion'
-      || cur.type === 'TsNonNullExpression'
+      cur.type === 'ParenthesisExpression' ||
+      cur.type === 'ChainExpression' ||
+      cur.type === 'TsAsExpression' ||
+      cur.type === 'TsTypeAssertion' ||
+      cur.type === 'TsNonNullExpression'
     ) {
       cur = cur.expression
       continue
@@ -397,7 +435,11 @@ function unwrapExpr(node: unknown): unknown {
   return cur
 }
 
-export function resolveStringValue(rawNode: unknown, envConsts?: Map<string, string>, depth = 0): string | null {
+export function resolveStringValue(
+  rawNode: unknown,
+  envConsts?: Map<string, string>,
+  depth = 0,
+): string | null {
   if (depth > 6) return null
   const node = unwrapExpr(rawNode)
   if (!isAstNode(node)) return null
@@ -421,15 +463,16 @@ export function resolveStringValue(rawNode: unknown, envConsts?: Map<string, str
     let out = ''
     for (let i = 0; i < quasis.length; i += 1) {
       const q = quasis[i]
-      const raw = typeof q.cooked === 'string'
-        ? q.cooked
-        : typeof q.raw === 'string'
-          ? q.raw
-          : isAstNode(q.value) && typeof q.value.cooked === 'string'
-            ? q.value.cooked
-            : isAstNode(q.value) && typeof q.value.raw === 'string'
-              ? q.value.raw
-              : ''
+      const raw =
+        typeof q.cooked === 'string'
+          ? q.cooked
+          : typeof q.raw === 'string'
+            ? q.raw
+            : isAstNode(q.value) && typeof q.value.cooked === 'string'
+              ? q.value.cooked
+              : isAstNode(q.value) && typeof q.value.raw === 'string'
+                ? q.value.raw
+                : ''
       out += raw
       if (i < exprs.length) {
         const resolved = resolveStringValue(exprs[i], envConsts, depth + 1)
@@ -443,12 +486,20 @@ export function resolveStringValue(rawNode: unknown, envConsts?: Map<string, str
 
 export function getCallArgs(node: AstNode): unknown[] {
   if (!Array.isArray(node.arguments)) return []
-  return node.arguments.map(a => (a && typeof a === 'object' && (a as AstNode).expression !== undefined ? (a as AstNode).expression : a))
+  return node.arguments.map(a =>
+    a && typeof a === 'object' && (a as AstNode).expression !== undefined
+      ? (a as AstNode).expression
+      : a,
+  )
 }
 
 export function getObjectProps(objNode: unknown): Array<{ key: string; value: unknown }> {
   const unwrapped = unwrapExpr(objNode)
-  if (!isAstNode(unwrapped) || unwrapped.type !== 'ObjectExpression' || !Array.isArray(unwrapped.properties)) {
+  if (
+    !isAstNode(unwrapped) ||
+    unwrapped.type !== 'ObjectExpression' ||
+    !Array.isArray(unwrapped.properties)
+  ) {
     return []
   }
   const out: Array<{ key: string; value: unknown }> = []
@@ -470,7 +521,9 @@ export function extractBodyKeysFromExpr(expr: unknown, depth = 0): string[] {
   const unwrapped = unwrapExpr(expr)
   if (!isAstNode(unwrapped)) return []
   if (unwrapped.type === 'ObjectExpression') {
-    return getObjectProps(unwrapped).map(p => p.key).slice(0, 30)
+    return getObjectProps(unwrapped)
+      .map(p => p.key)
+      .slice(0, 30)
   }
   if (unwrapped.type === 'CallExpression') {
     const parts = getCalleeParts(unwrapped.callee)
@@ -509,7 +562,11 @@ export function buildLineOffsets(content: string): number[] {
   return offsets
 }
 
-export function lineNumberAtOffset(content: string, offset?: number, lineOffsets?: readonly number[]): number | undefined {
+export function lineNumberAtOffset(
+  content: string,
+  offset?: number,
+  lineOffsets?: readonly number[],
+): number | undefined {
   if (typeof offset !== 'number' || offset < 0) return undefined
   const end = Math.min(offset, content.length)
   if (lineOffsets) {
@@ -529,7 +586,11 @@ export function lineNumberAtOffset(content: string, offset?: number, lineOffsets
   return line
 }
 
-export function nodeLine(node: AstNode, content: string, lineOffsets?: readonly number[]): number | undefined {
+export function nodeLine(
+  node: AstNode,
+  content: string,
+  lineOffsets?: readonly number[],
+): number | undefined {
   const loc = node.loc as { start?: { line?: number } } | undefined
   if (typeof loc?.start?.line === 'number') return loc.start.line
   const span = node.span as SwcSpan | undefined
@@ -552,7 +613,12 @@ export function subtreeHasOriginCheck(fnNode: unknown): boolean {
   return hasOriginAccess
 }
 
-export function parseGraphqlDocText(raw: string): { kind: 'query' | 'mutation' | 'subscription' | 'fragment'; name: string; fields: string[]; preview: string } | null {
+export function parseGraphqlDocText(raw: string): {
+  kind: 'query' | 'mutation' | 'subscription' | 'fragment'
+  name: string
+  fields: string[]
+  preview: string
+} | null {
   const m = raw.match(/\b(query|mutation|subscription|fragment)\s+([A-Za-z0-9_]{1,64})/)
   if (!m) return null
   const kind = m[1] as 'query' | 'mutation' | 'subscription' | 'fragment'

@@ -6,7 +6,12 @@
  * worker image boots under Node type stripping.
  */
 import { maskSecretsInText, uniq } from './ast-utils.ts'
-import { DEFAULT_GUARD_RE, DEFAULT_OWNERSHIP_GUARD_RE, DEFAULT_SANITIZER_RE, TENANT_SCOPE_RE } from './call-graph-model.ts'
+import {
+  DEFAULT_GUARD_RE,
+  DEFAULT_OWNERSHIP_GUARD_RE,
+  DEFAULT_SANITIZER_RE,
+  TENANT_SCOPE_RE,
+} from './call-graph-model.ts'
 import type {
   CallGraphBuildOptions,
   CallGraphEdgeOut,
@@ -37,7 +42,11 @@ export function computeTaintPaths(
   }
 
   // Backward traversal from every sink node
-  const rawPaths: Array<{ ep: CallGraphNodeOut; sink: CallGraphNodeOut; chain: CallGraphNodeOut[] }> = []
+  const rawPaths: Array<{
+    ep: CallGraphNodeOut
+    sink: CallGraphNodeOut
+    chain: CallGraphNodeOut[]
+  }> = []
   const sinkNodes = nodes.filter(n => n.kind === 'sink' || n.sinkKind !== undefined)
 
   for (const sink of sinkNodes) {
@@ -64,7 +73,10 @@ export function computeTaintPaths(
   }
 
   // Group by (ep.id, sink.id) to compute path dominance intersection
-  const grouped = new Map<string, Array<{ ep: CallGraphNodeOut; sink: CallGraphNodeOut; chain: CallGraphNodeOut[] }>>()
+  const grouped = new Map<
+    string,
+    Array<{ ep: CallGraphNodeOut; sink: CallGraphNodeOut; chain: CallGraphNodeOut[] }>
+  >()
   for (const p of rawPaths) {
     const key = `${p.ep.id}::${p.sink.id}`
     const arr = grouped.get(key) ?? []
@@ -82,9 +94,10 @@ export function computeTaintPaths(
     if (cached !== undefined) return cached
     const lines = fileLineTexts.get(node.file) ?? []
     const startIndex = Math.max(0, node.line - 1)
-    const endIndex = typeof node.endLine === 'number'
-      ? Math.min(lines.length, node.endLine)
-      : Math.min(lines.length, startIndex + 25)
+    const endIndex =
+      typeof node.endLine === 'number'
+        ? Math.min(lines.length, node.endLine)
+        : Math.min(lines.length, startIndex + 25)
     const text = lines.slice(startIndex, endIndex).join('\n')
     nodeTextCache.set(node.id, text)
     return text
@@ -92,14 +105,22 @@ export function computeTaintPaths(
   const guardOccurrencesFor = (node: CallGraphNodeOut): PatternOccurrence[] => {
     const cached = guardOccurrenceCache.get(node.id)
     if (cached) return cached
-    const occurrences = findOccurrences(nodeTextFor(node), DEFAULT_GUARD_RE.source, options.customGuardPatterns)
+    const occurrences = findOccurrences(
+      nodeTextFor(node),
+      DEFAULT_GUARD_RE.source,
+      options.customGuardPatterns,
+    )
     guardOccurrenceCache.set(node.id, occurrences)
     return occurrences
   }
   const sanitizerOccurrencesFor = (node: CallGraphNodeOut): PatternOccurrence[] => {
     const cached = sanitizerOccurrenceCache.get(node.id)
     if (cached) return cached
-    const occurrences = findOccurrences(nodeTextFor(node), DEFAULT_SANITIZER_RE.source, options.customSanitizerPatterns)
+    const occurrences = findOccurrences(
+      nodeTextFor(node),
+      DEFAULT_SANITIZER_RE.source,
+      options.customSanitizerPatterns,
+    )
     sanitizerOccurrenceCache.set(node.id, occurrences)
     return occurrences
   }
@@ -146,42 +167,65 @@ export function computeTaintPaths(
     const dominatingSetFor = (
       occurrencesFor: (node: CallGraphNodeOut) => PatternOccurrence[],
       includeInheritedGuards: boolean,
-    ): Array<Set<string>> => group.map(g => {
-      const set = new Set<string>()
-      for (let i = 0; i < g.chain.length; i += 1) {
-        const node = g.chain[i]
-        // Framework-inherited guards (Express mount middleware, NestJS @UseGuards,
-        // FastAPI Depends, middleware.ts matchers) are pre-handler by construction,
-        // so they dominate the sink even though their text lives in another file.
-        if (includeInheritedGuards && (node.kind === 'entrypoint' || node.kind === 'middleware')) {
-          // Guards recorded as framework metadata (mount middleware, decorators, Depends) have no
-          // textual occurrence in this node and dominate by construction. Textual guards still go
-          // through the statement-order check below, so a post-sink check cannot count.
-          const textual = occurrencesFor(node)
-          for (const guard of node.guards) {
-            if (!textual.some(occurrence => occurrence.name === guard)) set.add(guard)
+    ): Array<Set<string>> =>
+      group.map(g => {
+        const set = new Set<string>()
+        for (let i = 0; i < g.chain.length; i += 1) {
+          const node = g.chain[i]
+          // Framework-inherited guards (Express mount middleware, NestJS @UseGuards,
+          // FastAPI Depends, middleware.ts matchers) are pre-handler by construction,
+          // so they dominate the sink even though their text lives in another file.
+          if (
+            includeInheritedGuards &&
+            (node.kind === 'entrypoint' || node.kind === 'middleware')
+          ) {
+            // Guards recorded as framework metadata (mount middleware, decorators, Depends) have no
+            // textual occurrence in this node and dominate by construction. Textual guards still go
+            // through the statement-order check below, so a post-sink check cannot count.
+            const textual = occurrencesFor(node)
+            for (const guard of node.guards) {
+              if (!textual.some(occurrence => occurrence.name === guard)) set.add(guard)
+            }
+          }
+          if (!includeInheritedGuards) {
+            for (const sanitizer of node.sanitizers) set.add(sanitizer)
+          }
+          const limit = dominanceLimitOffset(g.chain, i, g.sink, sinkKind)
+          for (const occurrence of occurrencesFor(node)) {
+            if (limit === null || occurrence.offset < limit) set.add(occurrence.name)
           }
         }
-        if (!includeInheritedGuards) {
-          for (const sanitizer of node.sanitizers) set.add(sanitizer)
-        }
-        const limit = dominanceLimitOffset(g.chain, i, g.sink, sinkKind)
-        for (const occurrence of occurrencesFor(node)) {
-          if (limit === null || occurrence.offset < limit) set.add(occurrence.name)
-        }
-      }
-      return set
-    })
+        return set
+      })
     const guardSets = dominatingSetFor(guardOccurrencesFor, true)
     const sanSets = dominatingSetFor(sanitizerOccurrencesFor, false)
-    const allGuards = uniq(guardSets.flatMap(s => [...s]), 20)
+    const allGuards = uniq(
+      guardSets.flatMap(s => [...s]),
+      20,
+    )
     const dominatingGuards = allGuards.filter(g => guardSets.every(s => s.has(g)))
     const partialGuards = allGuards.filter(g => !dominatingGuards.includes(g))
-    const allSans = uniq(sanSets.flatMap(s => [...s]), 20)
+    const allSans = uniq(
+      sanSets.flatMap(s => [...s]),
+      20,
+    )
     const dominatingSanitizers = allSans.filter(sn => sanSets.every(s => s.has(sn)))
 
-    const isAuthSensitive = ['api_route', 'server_action', 'webhook', 'auth_config', 'db_query'].includes(sinkKind)
-    const isInjectionSink = ['db_query', 'outbound_fetch', 'redirect', 'postmessage_iframe', 'upload_storage', 'other'].includes(sinkKind)
+    const isAuthSensitive = [
+      'api_route',
+      'server_action',
+      'webhook',
+      'auth_config',
+      'db_query',
+    ].includes(sinkKind)
+    const isInjectionSink = [
+      'db_query',
+      'outbound_fetch',
+      'redirect',
+      'postmessage_iframe',
+      'upload_storage',
+      'other',
+    ].includes(sinkKind)
     const hasDomGuard = dominatingGuards.length > 0
     const hasDomSanitizer = dominatingSanitizers.length > 0
     // Guards and sanitizers are distinct controls: a sanitizer never satisfies
@@ -191,16 +235,31 @@ export function computeTaintPaths(
     const isUnguardedPath = isAuthUnguarded || isInjectionUnsanitized
 
     const hasOwnershipGuard = dominatingGuards.some(g => DEFAULT_OWNERSHIP_GUARD_RE.test(g))
-    const authCheck = hasDomGuard ? `present (${dominatingGuards.join(', ')})` : partialGuards.length > 0 ? `partial (${partialGuards.join(', ')})` : 'missing'
-    const ownershipCheck = hasOwnershipGuard ? `present (${dominatingGuards.filter(g => DEFAULT_OWNERSHIP_GUARD_RE.test(g)).join(', ')})` : 'missing'
+    const authCheck = hasDomGuard
+      ? `present (${dominatingGuards.join(', ')})`
+      : partialGuards.length > 0
+        ? `partial (${partialGuards.join(', ')})`
+        : 'missing'
+    const ownershipCheck = hasOwnershipGuard
+      ? `present (${dominatingGuards.filter(g => DEFAULT_OWNERSHIP_GUARD_RE.test(g)).join(', ')})`
+      : 'missing'
     const severity: 'critical' | 'high' | 'medium' | 'low' = isUnguardedPath
-      ? (sinkKind === 'db_query' || sinkKind === 'other' ? 'critical' : 'high')
+      ? sinkKind === 'db_query' || sinkKind === 'other'
+        ? 'critical'
+        : 'high'
       : partialGuards.length > 0
         ? 'medium'
         : 'low'
 
     const lines = fileLineTexts.get(sink.file) ?? []
-    const snippet = maskSecretsInText(lines.slice(Math.max(0, sink.line - 1), sink.line + 2).join(' ').replace(/\s+/g, ' ').trim().slice(0, 240))
+    const snippet = maskSecretsInText(
+      lines
+        .slice(Math.max(0, sink.line - 1), sink.line + 2)
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 240),
+    )
 
     taintPaths.push({
       entrypointId: ep.id,
@@ -218,7 +277,16 @@ export function computeTaintPaths(
         file: n.file,
         line: n.line,
         symbol: n.symbol,
-        role: i === 0 ? 'entrypoint' : i === chain.length - 1 ? 'sink' : n.guards.length > 0 ? 'guard' : n.sanitizers.length > 0 ? 'sanitizer' : 'intermediate',
+        role:
+          i === 0
+            ? 'entrypoint'
+            : i === chain.length - 1
+              ? 'sink'
+              : n.guards.length > 0
+                ? 'guard'
+                : n.sanitizers.length > 0
+                  ? 'sanitizer'
+                  : 'intermediate',
       })),
       dominatingGuards,
       partialGuards,

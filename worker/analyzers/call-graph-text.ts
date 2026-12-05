@@ -15,7 +15,11 @@ import {
   isGuardLikeName,
   joinRoutePath,
 } from './call-graph-model.ts'
-import type { CallGraphBuildOptions, CallGraphSinkKind, ExtractedRoute } from './call-graph-model.ts'
+import type {
+  CallGraphBuildOptions,
+  CallGraphSinkKind,
+  ExtractedRoute,
+} from './call-graph-model.ts'
 
 /**
  * Blank out comments and string/template literals while preserving offsets and
@@ -42,13 +46,28 @@ export function maskCommentsAndStrings(text: string): string {
         i += 1
         continue
       }
-      if (ch === "'") { out[i] = ' '; mode = 'single'; continue }
-      if (ch === '"') { out[i] = ' '; mode = 'double'; continue }
-      if (ch === '`') { out[i] = ' '; mode = 'template'; continue }
+      if (ch === "'") {
+        out[i] = ' '
+        mode = 'single'
+        continue
+      }
+      if (ch === '"') {
+        out[i] = ' '
+        mode = 'double'
+        continue
+      }
+      if (ch === '`') {
+        out[i] = ' '
+        mode = 'template'
+        continue
+      }
       continue
     }
     if (mode === 'line') {
-      if (ch === '\n') { mode = 'code'; continue }
+      if (ch === '\n') {
+        mode = 'code'
+        continue
+      }
       out[i] = ' '
       continue
     }
@@ -118,7 +137,10 @@ export function findSinkOccurrences(
   const masked = maskCommentsAndStrings(text)
   const hits: Array<{ sinkKind: CallGraphSinkKind; label: string; offset: number }> = []
   for (const builtin of BUILTIN_SINK_PATTERNS) {
-    const re = new RegExp(builtin.re.source, builtin.re.flags.includes('g') ? builtin.re.flags : `${builtin.re.flags}g`)
+    const re = new RegExp(
+      builtin.re.source,
+      builtin.re.flags.includes('g') ? builtin.re.flags : `${builtin.re.flags}g`,
+    )
     for (const match of masked.matchAll(re)) {
       if (typeof match.index === 'number') {
         hits.push({ sinkKind: builtin.sinkKind, label: builtin.label, offset: match.index })
@@ -157,8 +179,14 @@ export function detectGuardsAndSanitizers(
   customGuards?: readonly string[],
   customSanitizers?: readonly string[],
 ): { guards: string[]; sanitizers: string[] } {
-  const guards = uniq(findOccurrences(text, DEFAULT_GUARD_RE.source, customGuards).map(o => o.name), 20)
-  const sanitizers = uniq(findOccurrences(text, DEFAULT_SANITIZER_RE.source, customSanitizers).map(o => o.name), 20)
+  const guards = uniq(
+    findOccurrences(text, DEFAULT_GUARD_RE.source, customGuards).map(o => o.name),
+    20,
+  )
+  const sanitizers = uniq(
+    findOccurrences(text, DEFAULT_SANITIZER_RE.source, customSanitizers).map(o => o.name),
+    20,
+  )
   return { guards, sanitizers }
 }
 
@@ -194,31 +222,46 @@ function extractJsFallbackRoutes(
 
   // Mounts must be known before routes are emitted.
   for (const [index, line] of lines.entries()) {
-    const use = line.match(/\b([A-Za-z_$][A-Za-z0-9_$]*)\.use\s*\(\s*(["'])([^"']+)\2\s*,?\s*([^)]*)/)
+    const use = line.match(
+      /\b([A-Za-z_$][A-Za-z0-9_$]*)\.use\s*\(\s*(["'])([^"']+)\2\s*,?\s*([^)]*)/,
+    )
     if (use) {
       const guards = collectTextGuardNames(use[4])
       const routerVar = use[4].match(/([A-Za-z_$][A-Za-z0-9_$]*)\s*$/)?.[1]
       if (routerVar) localPrefix.set(routerVar, { prefix: use[3], guards })
       continue
     }
-    const pathless = line.match(/\b[A-Za-z_$][A-Za-z0-9_$]*\.use\s*\(\s*([A-Za-z_$][A-Za-z0-9_$.]*)\s*(?:,\s*([A-Za-z_$][A-Za-z0-9_$.]*))?\s*\)/)
+    const pathless = line.match(
+      /\b[A-Za-z_$][A-Za-z0-9_$]*\.use\s*\(\s*([A-Za-z_$][A-Za-z0-9_$.]*)\s*(?:,\s*([A-Za-z_$][A-Za-z0-9_$.]*))?\s*\)/,
+    )
     if (pathless) globals.push(...collectTextGuardNames(pathless[1]))
     void index
   }
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]
-    const call = line.match(/\b([A-Za-z_$][A-Za-z0-9_$]*)\.(get|post|put|patch|delete|all)\s*\(\s*(["'])([^"']+)\3\s*,?\s*(.*)$/)
+    const call = line.match(
+      /\b([A-Za-z_$][A-Za-z0-9_$]*)\.(get|post|put|patch|delete|all)\s*\(\s*(["'])([^"']+)\3\s*,?\s*(.*)$/,
+    )
     if (call) {
       const owner = call[1]
       const method = call[2].toUpperCase()
       const mount = localPrefix.get(owner)
       const routePath = mount ? joinRoutePath(mount.prefix, call[4]) : call[4]
       const block = blockFrom(i)
-      const guards = uniq([...(mount?.guards ?? []), ...globals, ...collectTextGuardNames(call[5])], 20)
+      const guards = uniq(
+        [...(mount?.guards ?? []), ...globals, ...collectTextGuardNames(call[5])],
+        20,
+      )
       push({
-        file, line: i + 1, endLine: block.endLine, text: block.text,
-        method, routePath, symbol: `${method} ${routePath}`, kind: 'entrypoint',
+        file,
+        line: i + 1,
+        endLine: block.endLine,
+        text: block.text,
+        method,
+        routePath,
+        symbol: `${method} ${routePath}`,
+        kind: 'entrypoint',
         guards,
         sinks: detectSinksInText(block.text, options.customSinkPatterns),
         calls: textCalls(block.text),
@@ -232,15 +275,23 @@ function extractJsFallbackRoutes(
     if (controller) {
       const prefix = controller[1] ?? ''
       for (let j = i + 1; j < Math.min(lines.length, i + 80); j += 1) {
-        const deco = lines[j].match(/@(Get|Post|Put|Patch|Delete|Options|Head|All|RequestMapping)\s*\(\s*["']?([^"')]*)["']?\s*\)/)
+        const deco = lines[j].match(
+          /@(Get|Post|Put|Patch|Delete|Options|Head|All|RequestMapping)\s*\(\s*["']?([^"')]*)["']?\s*\)/,
+        )
         if (!deco) continue
         const method = NEST_ROUTE_DECORATORS[deco[1]] ?? 'GET'
         const routePath = joinRoutePath(prefix, deco[2] ?? '')
         const guardText = lines.slice(Math.max(0, i - 2), Math.min(lines.length, j + 6)).join('\n')
         const block = blockFrom(j, 22)
         push({
-          file, line: j + 1, endLine: block.endLine, text: `${guardText}\n${block.text}`,
-          method, routePath, symbol: `${method} ${routePath}`, kind: 'entrypoint',
+          file,
+          line: j + 1,
+          endLine: block.endLine,
+          text: `${guardText}\n${block.text}`,
+          method,
+          routePath,
+          symbol: `${method} ${routePath}`,
+          kind: 'entrypoint',
           guards: collectTextGuardNames(guardText),
           sinks: detectSinksInText(block.text, options.customSinkPatterns),
           calls: textCalls(block.text),
@@ -248,15 +299,28 @@ function extractJsFallbackRoutes(
       }
     }
 
-    const fn = line.match(/^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]*)\)/)
-      ?? line.match(/^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?\(?[^=]*?\)?\s*=>/)
+    const fn =
+      line.match(
+        /^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]*)\)/,
+      ) ??
+      line.match(
+        /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?\(?[^=]*?\)?\s*=>/,
+      )
     if (fn) {
       const block = blockFrom(i, 30)
-      const gs = detectGuardsAndSanitizers(block.text, options.customGuardPatterns, options.customSanitizerPatterns)
+      const gs = detectGuardsAndSanitizers(
+        block.text,
+        options.customGuardPatterns,
+        options.customSanitizerPatterns,
+      )
       const sinks = detectSinksInText(block.text, options.customSinkPatterns)
       push({
-        file, line: i + 1, endLine: block.endLine, text: block.text,
-        routePath: fn[1], symbol: fn[1],
+        file,
+        line: i + 1,
+        endLine: block.endLine,
+        text: block.text,
+        routePath: fn[1],
+        symbol: fn[1],
         kind: sinks.length > 0 ? 'sink' : 'function',
         guards: gs.guards,
         sinks,
@@ -282,7 +346,13 @@ function pythonBlock(lines: string[], defIndex: number, maxLines = 60): string {
   const out: string[] = []
   for (let i = defIndex; i < Math.min(lines.length, defIndex + maxLines); i += 1) {
     const line = lines[i]
-    if (i > defIndex && line.trim() !== '' && pythonIndent(line) <= defIndent && !/^\s*[)\]}]/.test(line)) break
+    if (
+      i > defIndex &&
+      line.trim() !== '' &&
+      pythonIndent(line) <= defIndent &&
+      !/^\s*[)\]}]/.test(line)
+    )
+      break
     out.push(line)
   }
   return out.join('\n')
@@ -315,7 +385,11 @@ export function extractNonJsRoutes(
     sinkText?: string
   }) => {
     const text = input.text
-    const gs = detectGuardsAndSanitizers(text, options.customGuardPatterns, options.customSanitizerPatterns)
+    const gs = detectGuardsAndSanitizers(
+      text,
+      options.customGuardPatterns,
+      options.customSanitizerPatterns,
+    )
     const calls: string[] = []
     for (const match of text.matchAll(/\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g)) calls.push(match[1])
     routes.push({
@@ -347,7 +421,9 @@ export function extractNonJsRoutes(
     }
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i]
-      const deco = line.match(/^\s*@([A-Za-z_][A-Za-z0-9_]*)\.(get|post|put|patch|delete|route|api_route)\s*\((.*)$/)
+      const deco = line.match(
+        /^\s*@([A-Za-z_][A-Za-z0-9_]*)\.(get|post|put|patch|delete|route|api_route)\s*\((.*)$/,
+      )
       if (deco) {
         let argText = deco[3]
         let lookahead = 1
@@ -359,20 +435,36 @@ export function extractNonJsRoutes(
         if (!path) continue
         let defIndex = -1
         for (let j = i + 1; j < Math.min(lines.length, i + 8); j += 1) {
-          if (/^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/.test(lines[j])) { defIndex = j; break }
+          if (/^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/.test(lines[j])) {
+            defIndex = j
+            break
+          }
         }
         if (defIndex < 0) continue
-        const fnName = lines[defIndex].match(/def\s+([A-Za-z_][A-Za-z0-9_]*)/)?.[1] ?? `handler_${i}`
+        const fnName =
+          lines[defIndex].match(/def\s+([A-Za-z_][A-Za-z0-9_]*)/)?.[1] ?? `handler_${i}`
         const block = pythonBlock(lines, defIndex)
         const prefix = prefixes.get(deco[1]) ?? ''
-        const methods = deco[2].toLowerCase() === 'route'
-          ? (argText.match(/methods\s*=\s*\[([^\]]+)\]/)?.[1].match(/["']([A-Za-z]+)["']/g) ?? ['GET'])
-            .map(s => s.replace(/["']/g, '').toUpperCase())
-          : [deco[2].toUpperCase()]
+        const methods =
+          deco[2].toLowerCase() === 'route'
+            ? (
+                argText.match(/methods\s*=\s*\[([^\]]+)\]/)?.[1].match(/["']([A-Za-z]+)["']/g) ?? [
+                  'GET',
+                ]
+              ).map(s => s.replace(/["']/g, '').toUpperCase())
+            : [deco[2].toUpperCase()]
         const guardNames = [
-          ...(argText.match(/Depends\(\s*([A-Za-z_][A-Za-z0-9_.]*)/g) ?? []).map(s => s.replace(/Depends\(\s*/, '')),
-          ...(block.match(/Depends\(\s*([A-Za-z_][A-Za-z0-9_.]*)/g) ?? []).map(s => s.replace(/Depends\(\s*/, '')),
-          ...(/login_required|permission_required|requires_auth|authenticated/i.test(argText + block) ? ['auth-decorator'] : []),
+          ...(argText.match(/Depends\(\s*([A-Za-z_][A-Za-z0-9_.]*)/g) ?? []).map(s =>
+            s.replace(/Depends\(\s*/, ''),
+          ),
+          ...(block.match(/Depends\(\s*([A-Za-z_][A-Za-z0-9_.]*)/g) ?? []).map(s =>
+            s.replace(/Depends\(\s*/, ''),
+          ),
+          ...(/login_required|permission_required|requires_auth|authenticated/i.test(
+            argText + block,
+          )
+            ? ['auth-decorator']
+            : []),
         ]
         const fullPath = joinRoutePath(prefix, path)
         for (const method of methods) {
@@ -388,25 +480,71 @@ export function extractNonJsRoutes(
         continue
       }
       if (base === 'urls.py' || /urlpatterns/.test(line)) {
-        const dj = line.match(/(?:path|re_path)\s*\(\s*r?["']([^"']+)["']\s*,\s*([A-Za-z_][A-Za-z0-9_.]*)/)
+        const dj = line.match(
+          /(?:path|re_path)\s*\(\s*r?["']([^"']+)["']\s*,\s*([A-Za-z_][A-Za-z0-9_.]*)/,
+        )
         if (dj) {
           const routePath = dj[1].startsWith('/') ? dj[1] : `/${dj[1]}`
-          push({ line: i + 1, routePath, symbol: `ANY ${routePath}`, text: lines.slice(i, i + 8).join('\n'), guards: [] })
+          push({
+            line: i + 1,
+            routePath,
+            symbol: `ANY ${routePath}`,
+            text: lines.slice(i, i + 8).join('\n'),
+            guards: [],
+          })
         }
       }
-      const drf = line.match(/router\.register\s*\(\s*r?["']([^"']+)["']\s*,\s*([A-Za-z_][A-Za-z0-9_]*)/)
+      const drf = line.match(
+        /router\.register\s*\(\s*r?["']([^"']+)["']\s*,\s*([A-Za-z_][A-Za-z0-9_]*)/,
+      )
       if (drf) {
         const collection = `/${drf[1].replace(/^\/+/, '')}`
-        push({ line: i + 1, method: 'GET', routePath: collection, symbol: `GET ${collection}`, text: line, guards: [] })
-        push({ line: i + 1, method: 'POST', routePath: collection, symbol: `POST ${collection}`, text: line, guards: [] })
-        push({ line: i + 1, method: 'GET', routePath: `${collection}/:id`, symbol: `GET ${collection}/:id`, text: line, guards: [] })
-        push({ line: i + 1, method: 'PATCH', routePath: `${collection}/:id`, symbol: `PATCH ${collection}/:id`, text: line, guards: [] })
+        push({
+          line: i + 1,
+          method: 'GET',
+          routePath: collection,
+          symbol: `GET ${collection}`,
+          text: line,
+          guards: [],
+        })
+        push({
+          line: i + 1,
+          method: 'POST',
+          routePath: collection,
+          symbol: `POST ${collection}`,
+          text: line,
+          guards: [],
+        })
+        push({
+          line: i + 1,
+          method: 'GET',
+          routePath: `${collection}/:id`,
+          symbol: `GET ${collection}/:id`,
+          text: line,
+          guards: [],
+        })
+        push({
+          line: i + 1,
+          method: 'PATCH',
+          routePath: `${collection}/:id`,
+          symbol: `PATCH ${collection}/:id`,
+          text: line,
+          guards: [],
+        })
       }
-      const djRest = line.match(/(?:path|re_path)\s*\(\s*r?["']([^"']+)["'][\s\S]*?\.as_view\s*\(\s*\{([^}]*)\}/)
+      const djRest = line.match(
+        /(?:path|re_path)\s*\(\s*r?["']([^"']+)["'][\s\S]*?\.as_view\s*\(\s*\{([^}]*)\}/,
+      )
       if (djRest) {
         const routePath = djRest[1].startsWith('/') ? djRest[1] : `/${djRest[1]}`
         for (const m of djRest[2].matchAll(/["'](get|post|put|patch|delete)["']/g)) {
-          push({ line: i + 1, method: m[1].toUpperCase(), routePath, symbol: `${m[1].toUpperCase()} ${routePath}`, text: lines.slice(i, i + 6).join('\n') })
+          push({
+            line: i + 1,
+            method: m[1].toUpperCase(),
+            routePath,
+            symbol: `${m[1].toUpperCase()} ${routePath}`,
+            text: lines.slice(i, i + 6).join('\n'),
+          })
         }
       }
     }
@@ -414,14 +552,21 @@ export function extractNonJsRoutes(
   }
 
   if (ext === 'java' || ext === 'kt') {
-    const classPrefix = content.match(/@RequestMapping\s*\(\s*(?:value\s*=\s*)?["']([^"']+)["']/)?.[1] ?? ''
+    const classPrefix =
+      content.match(/@RequestMapping\s*\(\s*(?:value\s*=\s*)?["']([^"']+)["']/)?.[1] ?? ''
     const classGuards = [
       ...(content.match(/@PreAuthorize\s*\(([^)]*)\)/g) ?? []).map(s => s),
-      ...(content.match(/@(?:Secured|RolesAllowed)\s*\(([^)]*)\)/g) ?? []).map(s => s.replace(/@(?:Secured|RolesAllowed)\s*\(/, '')),
+      ...(content.match(/@(?:Secured|RolesAllowed)\s*\(([^)]*)\)/g) ?? []).map(s =>
+        s.replace(/@(?:Secured|RolesAllowed)\s*\(/, ''),
+      ),
     ]
     const mappingMethods: Record<string, string> = {
-      GetMapping: 'GET', PostMapping: 'POST', PutMapping: 'PUT', PatchMapping: 'PATCH',
-      DeleteMapping: 'DELETE', RequestMapping: 'ANY',
+      GetMapping: 'GET',
+      PostMapping: 'POST',
+      PutMapping: 'PUT',
+      PatchMapping: 'PATCH',
+      DeleteMapping: 'DELETE',
+      RequestMapping: 'ANY',
     }
     for (let i = 0; i < lines.length; i += 1) {
       const deco = lines[i].match(/@(Get|Post|Put|Patch|Delete|Request)Mapping\s*(?:\(([^)]*)\))?/)
@@ -430,19 +575,39 @@ export function extractNonJsRoutes(
       const path = quotedStrings(argText)[0] ?? ''
       let methodIndex = -1
       for (let j = i + 1; j < Math.min(lines.length, i + 8); j += 1) {
-        if (/\b(?:public|private|protected)\b[\w<>\[\], .?]*\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/.test(lines[j])) { methodIndex = j; break }
+        if (
+          /\b(?:public|private|protected)\b[\w<>\[\], .?]*\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/.test(
+            lines[j],
+          )
+        ) {
+          methodIndex = j
+          break
+        }
       }
       if (methodIndex < 0) continue
-      const methodName = lines[methodIndex].match(/\s([A-Za-z_][A-Za-z0-9_]*)\s*\(/)?.[1] ?? `handler_${i}`
-      const text = lines.slice(Math.max(0, i - 3), Math.min(lines.length, methodIndex + 30)).join('\n')
+      const methodName =
+        lines[methodIndex].match(/\s([A-Za-z_][A-Za-z0-9_]*)\s*\(/)?.[1] ?? `handler_${i}`
+      const text = lines
+        .slice(Math.max(0, i - 3), Math.min(lines.length, methodIndex + 30))
+        .join('\n')
       const methodGuards = [
-        ...(lines.slice(Math.max(0, i - 3), i).join('\n').match(/@(?:PreAuthorize|Secured|RolesAllowed)\s*\(([^)]*)\)/g) ?? []),
+        ...(lines
+          .slice(Math.max(0, i - 3), i)
+          .join('\n')
+          .match(/@(?:PreAuthorize|Secured|RolesAllowed)\s*\(([^)]*)\)/g) ?? []),
         ...classGuards,
       ]
       const methods = deco[1] === 'Request' ? ['ANY'] : [mappingMethods[`${deco[1]}Mapping`]]
       for (const method of methods) {
         const fullPath = joinRoutePath(classPrefix, path)
-        push({ line: methodIndex + 1, method, routePath: fullPath, symbol: `${method} ${fullPath}`, text, guards: methodGuards })
+        push({
+          line: methodIndex + 1,
+          method,
+          routePath: fullPath,
+          symbol: `${method} ${fullPath}`,
+          text,
+          guards: methodGuards,
+        })
       }
     }
     return routes
@@ -451,18 +616,30 @@ export function extractNonJsRoutes(
   if (ext === 'go') {
     const groups = new Map<string, { prefix: string; guards: string[] }>()
     for (const line of lines) {
-      const g = line.match(/([A-Za-z_][A-Za-z0-9_]*)\s*:?=\s*([A-Za-z_][A-Za-z0-9_]*)\.(?:Group|Route)\s*\(\s*["']([^"']+)["']\s*,?\s*([^)]*)/)
+      const g = line.match(
+        /([A-Za-z_][A-Za-z0-9_]*)\s*:?=\s*([A-Za-z_][A-Za-z0-9_]*)\.(?:Group|Route)\s*\(\s*["']([^"']+)["']\s*,?\s*([^)]*)/,
+      )
       if (g) groups.set(g[1], { prefix: g[3], guards: collectTextGuardNames(g[4]) })
     }
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i]
-      const httpRoute = line.match(/http\.(?:HandleFunc|Handle)\s*\(\s*["']([^"']+)["']\s*,\s*([A-Za-z_][A-Za-z0-9_.]*)/)
+      const httpRoute = line.match(
+        /http\.(?:HandleFunc|Handle)\s*\(\s*["']([^"']+)["']\s*,\s*([A-Za-z_][A-Za-z0-9_.]*)/,
+      )
       if (httpRoute) {
         const routePath = httpRoute[1]
-        push({ line: i + 1, routePath, symbol: `ANY ${routePath}`, text: lines.slice(i, Math.min(lines.length, i + 12)).join('\n'), guards: [] })
+        push({
+          line: i + 1,
+          routePath,
+          symbol: `ANY ${routePath}`,
+          text: lines.slice(i, Math.min(lines.length, i + 12)).join('\n'),
+          guards: [],
+        })
         continue
       }
-      const call = line.match(/\b([A-Za-z_][A-Za-z0-9_]*)\.(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|Get|Post|Put|Patch|Delete|HandleFunc|Handle)\s*\(\s*["']([^"']+)["']\s*,?\s*([^)]*)/)
+      const call = line.match(
+        /\b([A-Za-z_][A-Za-z0-9_]*)\.(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|Get|Post|Put|Patch|Delete|HandleFunc|Handle)\s*\(\s*["']([^"']+)["']\s*,?\s*([^)]*)/,
+      )
       if (!call) continue
       const group = groups.get(call[1])
       const prefix = group?.prefix ?? ''
@@ -489,30 +666,55 @@ export function extractNonJsRoutes(
     // routes.rb -> controller#action lookup table
     const routeTable = new Map<string, { path: string; method: string }>()
     for (const line of lines) {
-      const r = line.match(/^\s*(get|post|put|patch|delete)\s+["']([^"']+)["'](?:[\s\S]*?to:\s*["']([A-Za-z0-9_]+)#([A-Za-z0-9_]+)["'])?/)
+      const r = line.match(
+        /^\s*(get|post|put|patch|delete)\s+["']([^"']+)["'](?:[\s\S]*?to:\s*["']([A-Za-z0-9_]+)#([A-Za-z0-9_]+)["'])?/,
+      )
       if (r) {
         const path = r[2].startsWith('/') ? r[2] : `/${r[2]}`
         if (r[3] && r[4]) routeTable.set(`${r[3]}#${r[4]}`, { path, method: r[1].toUpperCase() })
         routes.push({
-          file, line: 1, text: line, method: r[1].toUpperCase(), routePath: path,
-          symbol: `${r[1].toUpperCase()} ${path}`, kind: 'entrypoint', guards: [],
-          sinks: detectSinksInText(line, options.customSinkPatterns), calls: textCalls(line),
+          file,
+          line: 1,
+          text: line,
+          method: r[1].toUpperCase(),
+          routePath: path,
+          symbol: `${r[1].toUpperCase()} ${path}`,
+          kind: 'entrypoint',
+          guards: [],
+          sinks: detectSinksInText(line, options.customSinkPatterns),
+          calls: textCalls(line),
         })
       }
       const res = line.match(/^\s*resources?\s+:([A-Za-z0-9_]+)/)
       if (res) {
         const collection = `/${res[1]}`
-        for (const [method, p] of [['GET', collection], ['POST', collection], ['GET', `${collection}/:id`], ['PATCH', `${collection}/:id`], ['DELETE', `${collection}/:id`]] as Array<[string, string]>) {
+        for (const [method, p] of [
+          ['GET', collection],
+          ['POST', collection],
+          ['GET', `${collection}/:id`],
+          ['PATCH', `${collection}/:id`],
+          ['DELETE', `${collection}/:id`],
+        ] as Array<[string, string]>) {
           routes.push({
-            file, line: 1, text: line, method, routePath: p, symbol: `${method} ${p}`,
-            kind: 'entrypoint', guards: [], sinks: [], calls: [],
+            file,
+            line: 1,
+            text: line,
+            method,
+            routePath: p,
+            symbol: `${method} ${p}`,
+            kind: 'entrypoint',
+            guards: [],
+            sinks: [],
+            calls: [],
           })
         }
       }
     }
     const controllerName = base.replace(/_controller\.rb$/i, '')
     if (controllerName !== base) {
-      const beforeActions = [...content.matchAll(/before_action\s+:([A-Za-z0-9_!?]+)/g)].map(m => m[1])
+      const beforeActions = [...content.matchAll(/before_action\s+:([A-Za-z0-9_!?]+)/g)].map(
+        m => m[1],
+      )
       for (let i = 0; i < lines.length; i += 1) {
         const def = lines[i].match(/^\s*def\s+([A-Za-z0-9_!?]+)/)
         if (!def) continue
@@ -522,11 +724,29 @@ export function extractNonJsRoutes(
         const method = mapped?.method ?? 'ANY'
         const text = lines.slice(i, Math.min(lines.length, i + 25)).join('\n')
         routes.push({
-          file, line: i + 1, text, ...(method !== 'ANY' ? { method } : {}), routePath,
-          symbol: `${method} ${routePath}`, kind: 'entrypoint',
-          guards: uniq([...beforeActions, ...detectGuardsAndSanitizers(text, options.customGuardPatterns, options.customSanitizerPatterns).guards], 12),
+          file,
+          line: i + 1,
+          text,
+          ...(method !== 'ANY' ? { method } : {}),
+          routePath,
+          symbol: `${method} ${routePath}`,
+          kind: 'entrypoint',
+          guards: uniq(
+            [
+              ...beforeActions,
+              ...detectGuardsAndSanitizers(
+                text,
+                options.customGuardPatterns,
+                options.customSanitizerPatterns,
+              ).guards,
+            ],
+            12,
+          ),
           sinks: detectSinksInText(text, options.customSinkPatterns),
-          calls: uniq([...text.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)].map(m => m[1]), 40),
+          calls: uniq(
+            [...text.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)].map(m => m[1]),
+            40,
+          ),
         })
       }
       return routes
@@ -536,10 +756,19 @@ export function extractNonJsRoutes(
 
   if (ext === 'php') {
     for (let i = 0; i < lines.length; i += 1) {
-      const r = lines[i].match(/Route::(get|post|put|patch|delete|any)\s*\(\s*["']([^"']+)["']\s*,\s*([^)]*)/)
+      const r = lines[i].match(
+        /Route::(get|post|put|patch|delete|any)\s*\(\s*["']([^"']+)["']\s*,\s*([^)]*)/,
+      )
       if (!r) continue
       const routePath = r[2].startsWith('/') ? r[2] : `/${r[2]}`
-      push({ line: i + 1, method: r[1].toUpperCase(), routePath, symbol: `${r[1].toUpperCase()} ${routePath}`, text: lines.slice(i, i + 15).join('\n'), guards: collectTextGuardNames(r[3]) })
+      push({
+        line: i + 1,
+        method: r[1].toUpperCase(),
+        routePath,
+        symbol: `${r[1].toUpperCase()} ${routePath}`,
+        text: lines.slice(i, i + 15).join('\n'),
+        guards: collectTextGuardNames(r[3]),
+      })
     }
     return routes
   }
