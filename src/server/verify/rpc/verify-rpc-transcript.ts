@@ -374,11 +374,8 @@ export abstract class VerifyRpcTranscriptBase extends VerifyRpcCryptoBase {
       ?.toUpperCase()
     const hopCount = typeof verdict.hopCount === 'number' ? verdict.hopCount : hops.length
     // R2-C-3: Return coarse confirmed/rejected diagnostics to the worker (NEVER raw leaf/stage/edge oracle feedback).
-    const workerReason = verdict.confirmed
-      ? 'composite_verification_confirmed'
-      : verdict.verdict === 'needs_review'
-        ? 'composite_verification_needs_review'
-        : 'composite_verification_rejected'
+    // C19: the worker never sees an intermediate settling status; anything not confirmed is rejected.
+    const workerReason = verdict.confirmed ? 'composite_verification_confirmed' : 'composite_verification_rejected'
     const workerRejectedBy = verdict.confirmed ? null : 'composite_receipt'
     const workerMissing = verdict.confirmed ? [] : ['composite_receipt']
     const claim: Extract<VerifyClaim, { kind: 'composite_receipt' }> = {
@@ -401,11 +398,7 @@ export abstract class VerifyRpcTranscriptBase extends VerifyRpcCryptoBase {
       confirmed: verdict.confirmed,
       ok: verdict.confirmed,
       verified: verdict.confirmed,
-      status: verdict.confirmed
-        ? 'confirmed'
-        : verdict.verdict === 'needs_review'
-          ? 'needs_review'
-          : 'rejected',
+      status: verdict.confirmed ? 'confirmed' : 'rejected',
       chainId,
       terminalVulnClass,
       ...(transcriptReplayMode ? { replayMode: transcriptReplayMode } : {}),

@@ -82,7 +82,6 @@
   "tests/code-graph-port.test.ts": 1300,
   "tests/compose-parse-module-split.test.ts": 300,
   "tests/composite-chain-dedup-module-split.test.ts": 300,
-  "tests/confirm-veto-judge.test.ts": 800,
   "tests/confirmation-gate-parity.test.ts": 400,
   "tests/container-supervisor-module-split.test.ts": 500,
   "tests/contract-change-range.test.ts": 2500,

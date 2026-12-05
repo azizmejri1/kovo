@@ -89,7 +89,6 @@
     "src/server/engine/lead-market.ts": { "COUNT-CAP-CONST": 2 },
     "src/server/engine/lead-operation-binding.ts": { "COUNT-CAP-CONST": 3, "WORDLIST-REGEX": 3 },
     "src/server/engine/live-adapters.ts": { "ARBITRARY-SLICE": 2, "COUNT-CAP-CONST": 1, "UNPAGED-STORE-READ": 1 },
-    "src/server/engine/live-confirm-veto.ts": { "COUNT-CAP-CONST": 1 },
     "src/server/engine/live-seam-helpers.ts": { "ARBITRARY-SLICE": 4, "COUNT-CAP-CONST": 2 },
     "src/server/engine/live-transcript-writer.ts": { "COUNT-CAP-CONST": 1 },
     "src/server/engine/live-turn-driver.ts": { "ARBITRARY-SLICE": 1 },
@@ -107,7 +106,6 @@
     "src/server/engine/option7-coordinator.ts": { "ARBITRARY-SLICE": 3, "COUNT-CAP-CONST": 1 },
     "src/server/engine/option7-helpers.ts": { "ARBITRARY-SLICE": 2 },
     "src/server/engine/option7-tools.ts": { "ARBITRARY-SLICE": 2 },
-    "src/server/engine/oracle-tool-handlers.ts": { "ARBITRARY-SLICE": 4 },
     "src/server/engine/persona-object-ledger.ts": { "COUNT-CAP-CONST": 5, "WORDLIST-REGEX": 5 },
     "src/server/engine/probing-helpers.ts": { "ARBITRARY-SLICE": 2, "COUNT-CAP-CONST": 6, "UNPAGED-STORE-READ": 1 },
     "src/server/engine/prompt-views.ts": { "ARBITRARY-SLICE": 16, "COUNT-CAP-CONST": 10 },
@@ -120,6 +118,7 @@
     "src/server/engine/sca-config-correlator.ts": { "ARBITRARY-SLICE": 3, "COUNT-CAP-CONST": 4, "WORDLIST-REGEX": 1 },
     "src/server/engine/sca-lockfile-parsers.ts": { "ARBITRARY-SLICE": 3 },
     "src/server/engine/sca-lockfile-scanner.ts": { "ARBITRARY-SLICE": 2 },
+    "src/server/engine/script-proof-finding.ts": { "ARBITRARY-SLICE": 4 },
     "src/server/engine/seed-surface.ts": { "ARBITRARY-SLICE": 1, "COUNT-CAP-CONST": 1 },
     "src/server/engine/sibling-guard-diff.ts": { "ARBITRARY-SLICE": 5, "COUNT-CAP-CONST": 2 },
     "src/server/engine/source-call-budgets.ts": { "COUNT-CAP-CONST": 2 },
@@ -220,7 +219,6 @@
     "src/server/verify/adjudicator/experiment-replay-pass.ts": { "COUNT-CAP-CONST": 1 },
     "src/server/verify/adjudicator/transcript-adjudicator.ts": { "ARBITRARY-SLICE": 1 },
     "src/server/verify/adjudicator/v11-claim-adjudicator.ts": { "COUNT-CAP-CONST": 1 },
-    "src/server/verify/confirm-veto-judge.ts": { "COUNT-CAP-CONST": 5 },
     "src/server/verify/floor/floor-recipe-engine.ts": { "ARBITRARY-SLICE": 6 },
     "src/server/verify/floor/floor-recipes.ts": { "ARBITRARY-SLICE": 3, "COUNT-CAP-CONST": 3 },
     "src/server/verify/inline/exec-verify.ts": { "ARBITRARY-SLICE": 5 },
@@ -232,10 +230,10 @@
     "src/server/verify/inline/verify-prove-handlers-signed-url.ts": { "ARBITRARY-SLICE": 2 },
     "src/server/verify/policy-loader.ts": { "COUNT-CAP-CONST": 1 },
     "src/server/verify/rpc/verify-rpc.ts": { "ARBITRARY-SLICE": 9, "COUNT-CAP-CONST": 3 },
+    "src/server/verify/replay/live-kis-sink.ts": { "COUNT-CAP-CONST": 1 },
     "src/server/verify/script/agent-script-proof.ts": { "ARBITRARY-SLICE": 1 },
     "src/server/verify/script/verify-runner.ts": { "ARBITRARY-SLICE": 3 },
     "src/server/verify/script/verify-support.ts": { "COUNT-CAP-CONST": 2 },
-    "src/server/verify/spa-catchall-fingerprint.ts": { "COUNT-CAP-CONST": 1 },
     "src/server/worker-session-reader.ts": { "ARBITRARY-SLICE": 1 }
   }
 }

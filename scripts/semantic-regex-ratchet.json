@@ -116,7 +116,6 @@
     "verify-claims.ts": {"NO-SEMANTIC-REGEX": 1},
     "verify-fix-predicate.ts": {"NO-SEMANTIC-REGEX": 1},
     "verify/adjudicator/v11-claim-adjudicator.ts": {"NO-SEMANTIC-REGEX": 1},
-    "verify/confirm-veto-judge.ts": {"NO-SEMANTIC-WORDLIST-MATCHER": 3},
     "verify/diagnostics/counterfactual-diff.ts": {"NO-SEMANTIC-REGEX": 2, "NO-SEMANTIC-WORDLIST-MATCHER": 1},
     "verify/floor/floor-recipe-engine.ts": {"NO-SEMANTIC-REGEX": 1, "NO-SEMANTIC-WORDLIST-MATCHER": 1},
     "verify/inline/live-tenancy-baseline-helpers.ts": {"NO-SEMANTIC-REGEX": 3},
