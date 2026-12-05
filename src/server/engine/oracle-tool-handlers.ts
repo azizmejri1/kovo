@@ -367,11 +367,13 @@ export function createV9LiveOracleHandlers(deps: {
           ...(compositeOpts ? { compositeVerifyOptions: compositeOpts } : {}),
           findingSink: universal.sink, // universal ctx.prove.* verdicts persist exactly once, from the script's VerifyRpcServer
         })
-        const persistBase = { host, run, assignment, proof, script: executedScript, ...(args.vulnClass ? { vulnClassHint: args.vulnClass } : {}), approvedOrigins, secrets, sink }
-        const universalOutcome = universal.settle() // persisted: never re-adjudicate (co-confirmed receipts still persist)
-        if (universalOutcome) return settleUniversalWithScriptReceipt(universalOutcome, proof, secrets, async (reason, composite) => {
-          const p = await persistConfirmedScriptProofFinding({ ...persistBase, reason }); emit(true, reason, composite, null, null, p.findingId); return p
-        })
+        const persistBase = { host, run, assignment, proof, script: executedScript, approvedOrigins, secrets, sink,
+          ...(args.vulnClass ? { vulnClassHint: args.vulnClass } : {}) }
+        const persistAndEmit = async (reason: string, composite: boolean, r?: ReplayProofReceiptRow) => {
+          const p = await persistConfirmedScriptProofFinding({ ...persistBase, ...(r ? { adjudicatedReceiptRow: r } : {}), reason })
+          emit(true, reason, composite, null, null, p.findingId); return p
+        }
+        const settled = universal.settle(); if (settled) return settleUniversalWithScriptReceipt(settled, proof, secrets, persistAndEmit)
         const comp = proof.compositeReceipt?.verification.confirmed === true ? proof.compositeReceipt : null
         const single = proof.receipt?.verification.confirmed === true ? proof.receipt : null
         let confirmed = Boolean(proof.verdict.confirmed && (comp || single))
@@ -396,8 +398,7 @@ export function createV9LiveOracleHandlers(deps: {
           return reject(null, rawReason, codes, extractRedactedScriptDiagnostics(proof, secrets), undefined, adj)
         }
         const reason = redact(rawReason, secrets).slice(0, 240)
-        const persisted = await persistConfirmedScriptProofFinding({ ...persistBase, ...(adjudicatedReceiptRow ? { adjudicatedReceiptRow } : {}), reason })
-        emit(true, reason, Boolean(comp), null, null, persisted.findingId)
+        const persisted = await persistAndEmit(reason, Boolean(comp), adjudicatedReceiptRow)
         return { confirmed, reason, composite: Boolean(comp), findingId: persisted.findingId, origin: persisted.origin, method: persisted.method, path: persisted.path, vulnClass: persisted.vulnClass }
       } catch (err) {
         if (err instanceof BudgetExceededError || host.signal.aborted) throw err
