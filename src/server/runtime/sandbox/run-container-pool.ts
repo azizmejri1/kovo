@@ -6,7 +6,7 @@ import { createConnection, createServer, type Server, type Socket } from 'node:n
 import { join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 import { registerRunDisposer } from '../../run-disposers.ts'
-import { VERIFY_RPC_CONTEXT_NAME, VERIFY_RPC_SOCKET_NAME, VERIFY_RPC_TOKEN_NAME } from '../../verify-claims.ts'
+import { VERIFY_RPC_CONTEXT_NAME, VERIFY_RPC_SOCKET_NAME, VERIFY_RPC_TOKEN_NAME } from '../../core/ports/runtime-and-boundary.ts'
 
 /** Container mount point for per-run warm `kovo_verify` RPC roots (readonly bind mount). */
 export const VERIFY_ROOT_CONTAINER_DIR = '/kovo-verify-root'
