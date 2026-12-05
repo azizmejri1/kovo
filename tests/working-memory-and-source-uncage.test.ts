@@ -39,6 +39,7 @@ import { parseWorkingSetMemo } from '../src/server/engine/working-set-memo.ts'
 import {
   ASSISTANT_TURN_TEXT_MAX_CHARS,
   BRANCH_COMPACTION_BUDGET,
+  WORKING_SET_MEMO_BUDGET,
   ASSISTANT_TURN_THINKING_MAX_CHARS,
   TOOL_ARGUMENTS_ERROR_MAX_CHARS,
 } from '../src/server/run-safety-budgets.ts'
@@ -376,6 +377,28 @@ describe('C17-E3 compaction: sliding tail, WorkingSetMemo, evicted source signat
     assert.deepEqual(memo.entityIds, ['id=f1'])
   })
 
+  test('memo bounds never drop silently: aged-out notes are tallied in omitted and re-parsed', () => {
+    const reads = Array.from({ length: WORKING_SET_MEMO_BUDGET.sourceNotes + 3 }, (_, i) =>
+      readTurn(`o${i}`, `src/o${i}.ts`),
+    ).flat()
+    const out = compactBranchDeltaMessages(
+      'br',
+      [...reads, ...readTurn('t1', 'src/t1.ts'), ...readTurn('t2', 'src/t2.ts')],
+      2,
+      {
+        windowMessages: 0,
+      },
+    )
+    const memo = parseWorkingSetMemo(out[0]!.content)!
+    assert.equal(memo.sourceNotes.length, WORKING_SET_MEMO_BUDGET.sourceNotes)
+    assert.equal(
+      memo.omitted.sourceNotes,
+      4,
+      'the 4 oldest audited reads (51 + t1 folded) are counted, not silently lost',
+    )
+    assert.ok(out[0]!.content.includes('"omitted":{"sourceNotes":4}'))
+  })
+
   test('evicted source calls are re-allowed by the stall guard; still-visible ones stay counted', () => {
     const budget = createSourceCallBudgetState()
     const sigA = sourceCallSignature('read_source', { path: 'src/a.ts' }),
@@ -468,22 +491,17 @@ describe('VerdictGate soft cooldown', () => {
     assert.equal(reject().diagnostic.nextValidAction, 'repair_then_retry')
     for (let i = 0; i < 30; i += 1) {
       const d = reject(`reason_${i % 9}`)
-      assert.equal(d.tripped, false)
-      assert.equal(d.allowed, true)
+      assert.ok(
+        ['repair_then_retry', 'pivot_to_new_evidence'].includes(d.diagnostic.nextValidAction),
+        'never a halt',
+      )
     }
     const cooled = reject()
-    assert.equal(cooled.tripped, false)
-    assert.ok(
-      cooled.allowed &&
-        cooled.cooldown &&
-        cooled.diagnostic.nextValidAction === 'pivot_to_new_evidence',
-    )
+    assert.ok(cooled.cooldown && cooled.diagnostic.nextValidAction === 'pivot_to_new_evidence')
     assert.ok(records.includes('key_cooldown') || records.includes('branch_reject_budget_cooldown'))
     const lifted = reject('victim_anchor_public_or_shared', 1)
     assert.ok(
-      lifted.allowed &&
-        !lifted.cooldown &&
-        lifted.diagnostic.nextValidAction === 'repair_then_retry',
+      !lifted.cooldown && lifted.diagnostic.nextValidAction === 'repair_then_retry',
       'new evidence lifts the cooldown',
     )
   })

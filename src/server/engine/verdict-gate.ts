@@ -18,15 +18,16 @@
  * Evidence epochs (Wave 1B): callers pass `evidenceEpoch` (model-issued wire exchanges / canary mints so far). A reject in
  * a NEWER epoch lifts every cooldown and refills the branch budget (the retry is a repair attempt, not a duplicate).
  *
- * Every decision is `allowed: true, tripped: false`; the `VerdictTrippedDecision` shape survives only as the consumer
- * contract of `option7-c12-runtime.ts`. The gate never inspects request/response bodies (keys are normalized operation
+ * There is ONE decision shape (no halt path): a cooled-down verdict is surfaced to the model (`cooldown` +
+ * `pivot_to_new_evidence` on the result's `verdictGate` diagnostic) and the branch runs on to its finite turn cap.
+ * The gate never inspects request/response bodies (keys are normalized operation
  * templates, oracle classes and reason codes), and memory is bounded: a branch holds at most `maxTotalRejects` keys of
  * its current epoch, and `releaseBranch` drops a finished branch's state.
  */
 import { resolveBranchEconomyBudgets } from '../run-safety-budgets.ts'
 import type { BranchEconomyBudgetInput, BranchEconomyBudgets } from '../run-safety-budgets.ts'
 
-export type VerdictNextAction = 'repair_then_retry' | 'pivot_to_new_evidence' | 'advance_frontier' | 'await_world_ready'
+export type VerdictNextAction = 'repair_then_retry' | 'pivot_to_new_evidence' | 'await_world_ready'
 /** Cooldown scope: one `(opKey, claim)` key, or the whole branch after its total reject budget. */
 export type VerdictHaltCode = 'key_cooldown' | 'branch_reject_budget_cooldown'
 
@@ -50,9 +51,8 @@ export interface VerdictDiagnostic {
   readonly nextValidAction: VerdictNextAction
 }
 
-export interface VerdictAllowedDecision {
-  readonly allowed: true
-  readonly tripped: false
+/** The gate's single (always non-fatal) decision shape. */
+export interface VerdictGateDecision {
   /** True for a zero-penalty escrow wait (nothing counted). */
   readonly escrow: boolean
   /** True while this `(opKey, claim)` key (or the whole branch budget) is cooling down until new evidence arrives. */
@@ -64,24 +64,6 @@ export interface VerdictAllowedDecision {
   readonly totalRejects: number
   readonly diagnostic: VerdictDiagnostic
 }
-
-/** Legacy halt shape kept only as the `option7-c12-runtime.ts` consumer contract; the C17 gate never emits it. */
-export interface VerdictTrippedDecision {
-  readonly allowed: false
-  readonly tripped: true
-  readonly haltCode: VerdictHaltCode
-  readonly opKey: string
-  readonly oracleClass: string
-  readonly reasonCode: string
-  /** Strike count at the moment the circuit tripped (frozen for later repeats). */
-  readonly attempt: number
-  readonly totalRejects: number
-  /** True when this reject hit an already-tripped key / halted branch (no telemetry re-emitted). */
-  readonly repeat: boolean
-  readonly diagnostic: VerdictDiagnostic
-}
-
-export type VerdictGateDecision = VerdictAllowedDecision | VerdictTrippedDecision
 
 /** Structured, secret-free cooldown telemetry (one record per cooled key / spent branch budget per epoch). */
 export interface VerdictGateTripRecord {
@@ -176,7 +158,7 @@ export class VerdictGate {
   }
 
   /** Record one verify reject on a branch and return the structured (always non-fatal) gate decision. */
-  recordReject(input: VerdictRejectInput): VerdictAllowedDecision {
+  recordReject(input: VerdictRejectInput): VerdictGateDecision {
     const r = normalizeReject(input)
     const branch = this.#branch(r.branchId)
     if (isZeroPenaltyEscrow(r.reasonCode)) {
@@ -239,7 +221,7 @@ export class VerdictGate {
     return state
   }
 
-  #cooldown(r: NormalizedReject, attempt: number, totalRejects: number): VerdictAllowedDecision {
+  #cooldown(r: NormalizedReject, attempt: number, totalRejects: number): VerdictGateDecision {
     return allowed(r, { attempt, strikesRemaining: 0, totalRejects, escrow: false, cooldown: true })
   }
 
@@ -268,7 +250,7 @@ interface AllowedShape {
   readonly escrow: boolean; readonly cooldown: boolean
 }
 
-function allowed(r: NormalizedReject, d: AllowedShape): VerdictAllowedDecision {
+function allowed(r: NormalizedReject, d: AllowedShape): VerdictGateDecision {
   const nextValidAction: VerdictNextAction = d.escrow ? 'await_world_ready' : d.cooldown ? 'pivot_to_new_evidence' : 'repair_then_retry'
-  return { allowed: true, tripped: false, ...d, diagnostic: { failedStage: r.failedStage, reasonCode: r.reasonCode, nextValidAction } }
+  return { ...d, diagnostic: { failedStage: r.failedStage, reasonCode: r.reasonCode, nextValidAction } }
 }

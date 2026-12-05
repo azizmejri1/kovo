@@ -31,18 +31,18 @@ describe('VerdictGate soft per-(opKey, claim) cooldown (C17: never fatal)', () =
     const trips: VerdictGateTripRecord[] = []
     const g = gate((r) => trips.push(r))
     const first = g.recordReject(REJECT)
-    assert.equal(first.allowed, true)
+    assert.equal(first.cooldown, false)
     assert.equal(first.attempt, 1)
     assert.deepEqual(first.diagnostic, { failedStage: 'oracle', reasonCode: 'victim_anchor_public_or_shared', nextValidAction: 'repair_then_retry' })
     const second = g.recordReject(REJECT)
-    assert.ok(second.allowed && !second.tripped && second.cooldown)
+    assert.ok(second.cooldown)
     assert.equal(second.attempt, 2)
-    assert.equal(second.allowed && second.strikesRemaining, 0)
+    assert.equal(second.strikesRemaining, 0)
     assert.equal(second.diagnostic.nextValidAction, 'pivot_to_new_evidence')
     for (let i = 3; i <= 26; i++) {
       const d = g.recordReject(REJECT)
-      assert.equal(d.tripped, false, `attempt ${i} never halts the branch`)
-      assert.ok(d.allowed && d.cooldown && d.attempt === 2)
+      assert.equal(d.cooldown, true, `attempt ${i} stays a non-fatal cooldown`)
+      assert.ok(d.cooldown && d.attempt === 2)
     }
     assert.equal(trips.length, 1)
     assert.deepEqual(trips[0], {
@@ -58,23 +58,23 @@ describe('VerdictGate soft per-(opKey, claim) cooldown (C17: never fatal)', () =
 
   it('new evidence (a newer epoch) lifts the cooldown and refills the budget; stale epochs keep the current state', () => {
     const g = gate()
-    assert.equal(g.recordReject({ ...REJECT, evidenceEpoch: 0 }).allowed, true)
+    assert.equal(g.recordReject({ ...REJECT, evidenceEpoch: 0 }).cooldown, false)
     assert.ok(g.recordReject({ ...REJECT, evidenceEpoch: 0 }).cooldown)
     const repaired = g.recordReject({ ...REJECT, evidenceEpoch: 1 })
-    assert.ok(repaired.allowed && !repaired.cooldown)
+    assert.ok(!repaired.cooldown)
     assert.equal(repaired.attempt, 1, 'fresh identical-strike budget after new evidence')
     assert.equal(repaired.totalRejects, 1, 'the branch budget refills with new evidence')
     const identical = g.recordReject({ ...REJECT, evidenceEpoch: 1 })
-    assert.ok(identical.allowed && identical.cooldown && identical.attempt === 2)
+    assert.ok(identical.cooldown && identical.attempt === 2)
     const stale = g.recordReject({ ...REJECT, evidenceEpoch: Number.NaN })
-    assert.ok(stale.allowed && stale.cooldown, 'non-finite epoch normalizes to 0 (not newer): the current cooldown holds')
+    assert.ok(stale.cooldown, 'non-finite epoch normalizes to 0 (not newer): the current cooldown holds')
   })
 
   it('treats concrete-ID / casing / query variants of one operation as the same key', () => {
     const g = gate()
     g.recordReject({ ...REJECT, opKey: 'get /api/Surveys/42?expand=1' })
     const d = g.recordReject({ ...REJECT, opKey: 'GET /api/surveys/7f3e2a10-1b2c-4d5e-8f90-a1b2c3d4e5f6', reasonCode: ' Victim_Anchor_Public_Or_Shared ' })
-    assert.ok(d.allowed && d.cooldown)
+    assert.ok(d.cooldown)
     assert.equal(normalizeVerdictOpKey('get /api/Surveys/42?expand=1'), 'GET /api/surveys/{id}')
     assert.equal(normalizeVerdictOpKey('POST /graphql#UpdateSurvey'), 'POST /graphql#updatesurvey')
     assert.equal(normalizeVerdictOpKey('  '), 'unknown')
@@ -82,7 +82,7 @@ describe('VerdictGate soft per-(opKey, claim) cooldown (C17: never fatal)', () =
 
   it('gives a different opKey, oracleClass, reasonCode, or branch its own independent 2-strike budget', () => {
     const g = gate()
-    assert.ok(g.recordReject(REJECT).allowed)
+    assert.ok(!g.recordReject(REJECT).cooldown)
     const variants = [
       { ...REJECT, opKey: 'GET /api/responses/{id}' },
       { ...REJECT, oracleClass: 'tenancy_secondary_fk' },
@@ -91,13 +91,13 @@ describe('VerdictGate soft per-(opKey, claim) cooldown (C17: never fatal)', () =
     ]
     for (const v of variants) {
       const d = g.recordReject(v)
-      assert.ok(d.allowed && !d.cooldown)
+      assert.ok(!d.cooldown)
       assert.equal(d.attempt, 1)
-      assert.equal(d.allowed && d.strikesRemaining, 1)
+      assert.equal(d.strikesRemaining, 1)
     }
     assert.ok(g.recordReject(REJECT).cooldown)
     const fresh = g.recordReject({ ...REJECT, branchId: 'b2', opKey: 'GET /api/other' })
-    assert.ok(fresh.allowed && !fresh.cooldown)
+    assert.ok(!fresh.cooldown)
   })
 
   it('never counts world_not_ready escrow waits toward strikes or the branch total', () => {
@@ -105,7 +105,7 @@ describe('VerdictGate soft per-(opKey, claim) cooldown (C17: never fatal)', () =
     const g = gate((r) => trips.push(r))
     for (let i = 0; i < 50; i++) {
       const d = g.recordReject({ ...REJECT, reasonCode: i % 2 ? 'world_not_ready' : 'WORLD_NOT_READY:seed_pending' })
-      assert.ok(d.allowed && d.escrow && !d.cooldown)
+      assert.ok(d.escrow && !d.cooldown)
       assert.equal(d.attempt, 0)
       assert.equal(d.diagnostic.nextValidAction, 'await_world_ready')
       assert.equal(d.totalRejects, 0)
@@ -123,15 +123,15 @@ describe('VerdictGate soft per-(opKey, claim) cooldown (C17: never fatal)', () =
     const g = gate((r) => trips.push(r))
     let last
     for (let i = 1; i <= MAX_TOTAL_REJECTS_PER_BRANCH; i++) last = g.recordReject({ ...REJECT, opKey: `GET /api/op${'abcdefgh'[i]}` })
-    assert.ok(last?.allowed && last.cooldown && !last.tripped)
+    assert.ok(last?.cooldown)
     assert.equal(trips.length, 1)
     assert.equal(trips[0]?.haltCode, 'branch_reject_budget_cooldown')
     const unseen = g.recordReject({ ...REJECT, opKey: 'GET /api/never-seen' })
-    assert.ok(unseen.allowed && unseen.cooldown, 'a spent branch budget cools every key in this epoch')
-    assert.ok(g.recordReject({ ...REJECT, opKey: 'GET /api/never-seen', reasonCode: 'world_not_ready' }).allowed, 'escrow is never cooled')
+    assert.ok(unseen.cooldown, 'a spent branch budget cools every key in this epoch')
+    assert.ok(g.recordReject({ ...REJECT, opKey: 'GET /api/never-seen', reasonCode: 'world_not_ready' }).cooldown === false, 'escrow is never cooled')
     assert.ok(!g.recordReject({ ...REJECT, branchId: 'b2' }).cooldown, 'other branches are unaffected')
     const repaired = g.recordReject({ ...REJECT, opKey: 'GET /api/never-seen', evidenceEpoch: 1 })
-    assert.ok(repaired.allowed && !repaired.cooldown && repaired.totalRejects === 1, 'new evidence lifts the branch cooldown')
+    assert.ok(!repaired.cooldown && repaired.totalRejects === 1, 'new evidence lifts the branch cooldown')
     g.releaseBranch('b1')
     assert.equal(g.stats().branches, 1)
   })

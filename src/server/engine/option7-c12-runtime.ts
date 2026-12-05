@@ -6,9 +6,9 @@
  *   - {@link VerdictGate}: every `verified: false` verdict on an investigator branch is keyed by the normalized
  *     `(opKey, oracleClass, reasonCode)` triple within the branch's evidence epoch (model-issued wire exchanges /
  *     canary mints so far, so a retry after new evidence is a repair, never an identical duplicate). Strike #1 returns
- *     structured repair guidance inside the tool result; strike #2 on the same key (`branch_circuit_tripped`) or the
- *     branch's total reject budget (`branch_reject_budget_exhausted`) trips the circuit. A tripped verdict never counts
- *     as branch progress and ends the branch AT the trip (immediate frontier advance).
+ *     structured repair guidance inside the tool result; strike #2 on the same key (`key_cooldown`) or the branch's
+ *     total reject budget (`branch_reject_budget_cooldown`) cools the key down until new evidence (C17: never fatal).
+ *     The cooldown rides on the result's `verdictGate` diagnostic (`cooldown`, `pivot_to_new_evidence`); nothing halts.
  *     The gated set is the tool registry's `VERDICT_TOOLS` (`VERDICT_TOOL_NAMES` here is the same constant); typed
  *     `use_prove_hypothesis` redirects are never strikes; full-duplex hunter sessions get the same per-session economy; a
  *     wire exchange on an already-rejected operation does not open a new evidence epoch.
@@ -108,15 +108,14 @@ export interface BranchVerdictOutcome {
   /** Tool summary to record (the original JSON plus a structured `verdictGate` diagnostic). */
   readonly summary: string
   readonly decision: VerdictGateDecision
-  /** The key's circuit (or the branch reject budget) is tripped: this verdict is never branch progress. */
-  readonly tripped: boolean
 }
 
 function annotateSummary(summary: string, decision: VerdictGateDecision): string {
   const d = decision.diagnostic
-  const gate = decision.tripped
-    ? { haltCode: decision.haltCode, attempt: decision.attempt, totalRejects: decision.totalRejects, failedStage: d.failedStage, reasonCode: d.reasonCode, nextValidAction: d.nextValidAction }
-    : { attempt: decision.attempt, strikesRemaining: decision.strikesRemaining, totalRejects: decision.totalRejects, failedStage: d.failedStage, reasonCode: d.reasonCode, nextValidAction: d.nextValidAction }
+  const gate = {
+    attempt: decision.attempt, strikesRemaining: decision.strikesRemaining, totalRejects: decision.totalRejects,
+    cooldown: decision.cooldown, failedStage: d.failedStage, reasonCode: d.reasonCode, nextValidAction: d.nextValidAction,
+  }
   const parsed = JSON.parse(summary) as Record<string, unknown>
   return JSON.stringify({ ...parsed, verdictGate: gate })
 }
@@ -127,9 +126,7 @@ export interface BranchEconomy {
    * Gate a tool outcome: verdict rejects go through the VerdictGate; canary mints and wire exchanges on an operation that
    * has NOT been rejected on this branch advance the evidence epoch (re-sending the rejected operation is no new evidence).
    */
-  observe(input: Omit<VerdictSignalInput, 'evidenceEpoch'>): { readonly summary: string; readonly tripped: boolean }
-  /** True once a trip ended the branch (the coordinator advances the frontier). */
-  readonly halted: boolean
+  observe(input: Omit<VerdictSignalInput, 'evidenceEpoch'>): { readonly summary: string }
 }
 
 export interface StartupLaneBWorld {
@@ -199,7 +196,7 @@ export class Option7C12Runtime {
   readonly #resolveExchangeOp: ((exchangeId: string) => string | undefined) | undefined
   /** One economy per live branch / hunter session (released with the branch; bounded by concurrent branches + hunters). */
   readonly #economies = new Map<string, BranchEconomy>()
-  /** One record per tripped key / exhausted branch; bounded by the gate itself (each record ends a branch). */
+  /** One record per cooled key / spent branch budget per evidence epoch (each needs fresh model-issued evidence). */
   readonly #trips: VerdictGateTripRecord[] = []
   #startup: StartupLanesHandle<number, number, number, StartupLaneBWorld | undefined> | null = null
 
@@ -225,7 +222,7 @@ export class Option7C12Runtime {
     if (!signal) return null
     const decision = this.gate.recordReject({ branchId, ...signal, ...(input.evidenceEpoch !== undefined ? { evidenceEpoch: input.evidenceEpoch } : {}) })
     return {
-      opKey: normalizeVerdictOpKey(signal.opKey), summary: annotateSummary(input.summary, decision), decision, tripped: decision.tripped,
+      opKey: normalizeVerdictOpKey(signal.opKey), summary: annotateSummary(input.summary, decision), decision,
     }
   }
 
@@ -243,21 +240,19 @@ export class Option7C12Runtime {
   economy(branchId: string): BranchEconomy {
     const existing = this.#economies.get(branchId)
     if (existing) return existing
-    let evidenceEpoch = 0, halted = false
+    let evidenceEpoch = 0
     const rejectedOps = new Set<string>()
     const economy: BranchEconomy = {
-      get halted() { return halted },
       observe: raw => {
         const input = raw.resolveExchangeOp || !this.#resolveExchangeOp ? raw : { ...raw, resolveExchangeOp: this.#resolveExchangeOp }
         if (!VERDICT_TOOLS.has(input.tool)) {
           if (input.tool === 'mint_canary') evidenceEpoch += 1
           else { const out = parseToolSummary(input.summary), op = out?.wireSent === true ? wireOpOf(input, out) : null; if (op !== null && (op === undefined || !rejectedOps.has(normalizeVerdictOpKey(op)))) evidenceEpoch += 1 } // structured wire evidence only (never substring sniffing)
-          return { summary: input.summary, tripped: false }
+          return { summary: input.summary }
         }
         const gated = this.gateVerdict(branchId, { ...input, evidenceEpoch })
-        if (gated && !(gated.decision.allowed && gated.decision.escrow)) rejectedOps.add(gated.opKey)
-        if (gated?.tripped) halted = true
-        return { summary: gated?.summary ?? input.summary, tripped: gated?.tripped ?? false }
+        if (gated && !gated.decision.escrow) rejectedOps.add(gated.opKey)
+        return { summary: gated?.summary ?? input.summary }
       },
     }
     this.#economies.set(branchId, economy)
@@ -369,6 +364,6 @@ export class Option7C12Runtime {
     this.#trips.push(record)
     this.#onNote(`verdict gate: branch ${record.branchId} ${record.haltCode} on ${record.opKey}`
       + ` [${record.oracleClass}/${record.reasonCode}] after ${record.attempt} identical / ${record.totalRejects} total reject(s)`
-      + ` (evidence epoch ${record.evidenceEpoch}); advancing frontier`)
+      + ` (evidence epoch ${record.evidenceEpoch}); cooling down until new evidence`)
   }
 }

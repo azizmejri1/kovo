@@ -486,9 +486,10 @@ class Option7Engine implements Option7ToolContext {
           : malformedToolArgsSummary(action) ?? (isOracleToolAction(action)
             ? await executeOracleToolAction({ allowedOrigins: this.allowedOrigins, oracleHandlers: this.deps.oracleHandlers, confirmed: this.confirmed, confirmedEndpoints: this.confirmedEndpoints, notes: this.notes, onWireProgress: () => { recordSourceBudgetWireProgress(act.sourceBudget) } }, asset, action)
             : await executeInvestigatorAction(this.dispatchCtx(action), branchId, asset, action))
-        const { summary, tripped } = econ.observe({ tool: action.tool, args: cleanArgs, summary: rawSummary }) // C12 VerdictGate: identical strike #2 trips
+        const { summary } = econ.observe({ tool: action.tool, args: cleanArgs, summary: rawSummary }) // C12 VerdictGate (never halts)
         this.recordSignal(act, action, summary); secondPersonaNudge.observe(action, summary, turn)
-        if (!progress && !tripped && (VERDICT_TOOLS.has(action.tool) || parseToolSummary(summary)?.wireSent === true)) progress = true // live evidence is progress even when repeated; a tripped verdict (even one reporting wireSent) never is
+        // verdicts and live evidence are progress even when repeated (a cooled verdict carries a pivot hint, never a halt)
+        if (!progress && (VERDICT_TOOLS.has(action.tool) || parseToolSummary(summary)?.wireSent === true)) progress = true
         this.forks.appendDelta(branchId, { role: 'assistant', name: callId, content: JSON.stringify({ tool: action.tool, arguments: cleanArgs }) })
         this.forks.appendDelta(branchId, { role: 'tool', name: callId, content: summary })
         entries.push(toTurnEntry(callId, action.tool, cleanArgs, summary))
@@ -507,7 +508,7 @@ class Option7Engine implements Option7ToolContext {
       }
       const crossAcctNudge = !settled && this.confirmed.length === confirmedBefore ? secondPersonaNudge.consumeNudge(turn) : undefined
       if (crossAcctNudge) this.forks.appendDelta(branchId, { role: 'user', content: crossAcctNudge })
-      if (settled || econ.halted) break // econ.halted: VerdictGate trip ends the branch and advances the frontier
+      if (settled) break
       // Identical-action stall guard: consecutive turns that only repeat already-answered calls make zero progress.
       stallTurns = progress ? 0 : stallTurns + 1
       if (stallTurns >= OPTION7_BRANCH_STALL_TURNS) { this.notes.push(`branch ${branchId} ended: ${stallTurns} consecutive identical-action turn(s) (stall guard)`); break }

@@ -66,11 +66,12 @@ describe('VerdictGate wired into the Option 7 branch loop', () => {
     const rt = new Option7C12Runtime({ runId: 'run_c12_epoch', env: EMPTY_ENV })
     const summary = JSON.stringify({ verified: false, directOracle: 'intra_tenant_rbac_bfla', reason: 'missing_privileged_control: honest control required' })
     const input = { tool: 'verify_chain', args: { terminalExchangeId: 'ex_1' }, summary, resolveExchangeOp: () => 'POST /api/teams/7' }
-    assert.equal(rt.gateVerdict('b', { ...input, evidenceEpoch: 1 })?.tripped, false)
-    assert.equal(rt.gateVerdict('b', { ...input, evidenceEpoch: 2 })?.tripped, false, 'new exchange between retries')
+    assert.equal(rt.gateVerdict('b', { ...input, evidenceEpoch: 1 })?.decision.cooldown, false)
+    assert.equal(rt.gateVerdict('b', { ...input, evidenceEpoch: 2 })?.decision.cooldown, false, 'new exchange between retries')
     const trip = rt.gateVerdict('b', { ...input, evidenceEpoch: 2 })
-    assert.equal(trip?.tripped, false, 'the gate never halts (C17 soft cooldown)')
+    assert.equal(trip?.decision.cooldown, true, 'a zero-evidence identical retry is a non-fatal cooldown (C17), never a halt')
     assert.equal(JSON.parse(trip!.summary).verdictGate.nextValidAction, 'pivot_to_new_evidence', 'zero-evidence identical retry cools down')
+    assert.equal(JSON.parse(trip!.summary).verdictGate.cooldown, true, 'the model sees the cooldown on the result')
   })
 
   it('extracts a stable secret-free key: snake-case reason head, templated operation, oracle class', () => {

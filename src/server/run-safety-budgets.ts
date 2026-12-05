@@ -422,8 +422,8 @@ export const V9_GLOBAL_TURN_BUDGET_HARD_CEILINGS = {
 /**
  * Consecutive zero-progress turns that end a branch as stalled. A turn makes progress when it issues any new distinct
  * call, sends a live request on the wire (identical live probes are legitimate rate-limit / race evidence), or runs a
- * verifier whose reject has not tripped the branch's VerdictGate; turns that only repeat already-answered source calls,
- * refused requests, or tripped identical verify rejects count toward the stall.
+ * verifier (a VerdictGate cooldown is a pivot hint, never a halt: C17); turns that only repeat already-answered source
+ * calls or refused requests count toward the stall.
  */
 export const OPTION7_BRANCH_STALL_TURNS = 3
 
@@ -453,6 +453,16 @@ export const DOSSIER_HYPOTHESIS_INDEX_SUMMARY_MAX_CHARS = 400
  * + WorkingSetMemo; evicted source calls are re-allowed in the stall guard and reported as a run note (never silent).
  */
 export const BRANCH_COMPACTION_BUDGET = { foldThreshold: 48, keepRecentFloor: 8, windowMessages: 24, windowBytes: 64 * 1024 } as const
+/**
+ * C17-E3 `WorkingSetMemo` render bounds (one compact marker line per compaction summary). Section caps keep the newest
+ * entries; everything aged out or skipped by a per-entry / per-body bound is counted in the memo's `omitted` tallies,
+ * which render with the memo (never a silent drop). Chars are UTF-16; `walkDepth` / `idSampleElements` bound the
+ * entity-ID walk over one response body.
+ */
+export const WORKING_SET_MEMO_BUDGET = {
+  sourceNotes: 48, deductions: 12, schemaShapes: 24, entityIds: 48,
+  noteChars: 240, deductionChars: 600, shapeKeys: 16, idValueChars: 40, grepLocations: 4, walkDepth: 3, idSampleElements: 8,
+} as const
 
 // ---------------------------------------------------------------------------
 // v10 Wave 5: Budget-scaled Tier-2 `submit_verify_script` per-run submission cap
