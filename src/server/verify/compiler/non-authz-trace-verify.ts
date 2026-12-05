@@ -18,7 +18,13 @@
  *   2. Script reproducer path: when the caller passes a `script` for a non-AuthZ oracle (e.g. using host-minted
  *      `ctx.prove.*`, `ctx.http`, `ctx.browser`, `ctx.race`, `ctx.oast`), delegates to the host `runScriptProof`
  *      seam (`runAgentScriptProof` + `VerifyRpcServer` `prove.*` handlers).
+ *
+ * C20-W1: protocol-state arms carry a host-computed `credentialFingerprint` (digest of the presented credential
+ * headers, else of the broker-injected persona binding) and the JWT tamper kind is read from the probe's presented
+ * token header, so `evaluateJwtOauthBypass` is reachable end-to-end; `evaluateAuthorityTwinMassAssign` gets leaf-level
+ * write / benign paths and a restricted READ path located in the after-readback (nested / prototype writes).
  */
+import { createHash } from 'node:crypto'
 import type { HttpMethod } from '../../../domain.ts'
 import type { DeclarativeReplaySpec } from '../../../replay-spec.ts'
 import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
@@ -39,6 +45,15 @@ import type { KernelEvaluationsEvent, KernelVerdictSettlement } from './trace-to
 const RESPONSE_PREVIEW_CHARS = 240
 // kovo-cap: render:exchange ids listed on the persisted finding row
 const MAX_FINDING_EXCHANGE_IDS = 16
+/** Presented credential headers (fingerprinted host-side; the raw value never leaves this module). */
+const CREDENTIAL_HEADERS: ReadonlySet<string> = new Set([
+  'authorization',
+  'cookie',
+  'x-api-key',
+  'x-auth-token',
+])
+const COMPACT_JWT_RE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$/
+const MAX_LEAF_DEPTH = 8
 const VALID_METHODS: ReadonlySet<string> = new Set([
   'GET',
   'HEAD',
@@ -141,6 +156,55 @@ function toOutcomeExchange(fact: Readonly<HostExchangeFact>) {
   }
 }
 
+/** Host digest of the credential an exchange presented: explicit credential headers, else the broker persona. */
+function credentialFingerprint(fact: Readonly<HostExchangeFact>): string | null {
+  const presented = Object.entries(fact.requestHeaders)
+    .filter(([k, v]) => CREDENTIAL_HEADERS.has(k.toLowerCase()) && v.trim().length > 0)
+    .map(([k, v]) => `${k.toLowerCase()}:${v.trim()}`)
+    .sort()
+    .join('\n')
+  const basis = presented || (fact.actor ? `persona:${fact.actor}` : '')
+  return basis ? createHash('sha256').update(basis).digest('hex') : null
+}
+
+/** Tamper kind declared by the probe's own presented compact JWT header (`alg: none`), else an unverified signature. */
+function jwtTamperKind(
+  fact: Readonly<HostExchangeFact> | undefined,
+): 'alg_none' | 'unverified_signature' {
+  for (const [k, v] of Object.entries(fact?.requestHeaders ?? {})) {
+    if (!CREDENTIAL_HEADERS.has(k.toLowerCase())) continue
+    const token = v.trim().split(/\s+/).at(-1) ?? ''
+    if (!COMPACT_JWT_RE.test(token)) continue
+    try {
+      const header = JSON.parse(Buffer.from(token.split('.')[0]!, 'base64url').toString('utf8'))
+      if (String((header as { alg?: unknown }).alg ?? '').toLowerCase() === 'none')
+        return 'alg_none'
+    } catch {
+      /* malformed header segment: the kernel judges the arms */
+    }
+  }
+  return 'unverified_signature'
+}
+
+type ScalarLeaf = readonly [readonly string[], string | number | boolean]
+/** Own-property scalar leaves of a JSON value (bounded depth; arrays indexed). */
+function scalarLeaves(
+  node: unknown,
+  path: readonly string[] = [],
+  out: ScalarLeaf[] = [],
+): ScalarLeaf[] {
+  if (typeof node === 'string' || typeof node === 'number' || typeof node === 'boolean')
+    out.push([path, node])
+  else if (node !== null && typeof node === 'object' && path.length < MAX_LEAF_DEPTH)
+    for (const [k, v] of Object.entries(node as Record<string, unknown>))
+      scalarLeaves(v, [...path, k], out)
+  return out
+}
+const samePath = (a: readonly string[], b: readonly string[]): boolean =>
+  a.length === b.length && a.every((seg, i) => seg === b[i])
+const isProtoSeg = (seg: string): boolean =>
+  seg === '__proto__' || seg === 'prototype' || seg === 'constructor'
+
 function toProtocolArm(fact: Readonly<HostExchangeFact>) {
   return {
     exchangeId: fact.exchangeId,
@@ -152,6 +216,7 @@ function toProtocolArm(fact: Readonly<HostExchangeFact>) {
     requestJson: parseJsonSafe(fact.rawRequestBody ?? ''),
     responseJson: parseJsonSafe(fact.rawResponseBody ?? ''),
     principalId: fact.actor ?? null,
+    credentialFingerprint: credentialFingerprint(fact),
     requestOrigin: fact.requestHeaders.origin ?? fact.requestHeaders.Origin ?? null,
     startedAtMs: fact.startedAt ?? fact.timestampMs ?? null,
     endedAtMs:
@@ -296,7 +361,7 @@ export function buildNonAuthzCustodyFromFactLog(
           input: {
             oracle: 'jwt_oauth_bypass',
             input: {
-              tamperKind: 'unverified_signature',
+              tamperKind: jwtTamperKind(probe),
               validBaseline: valid
                 ? toProtocolArm(valid)
                 : ({} as ReturnType<typeof toProtocolArm>),
@@ -370,14 +435,23 @@ export function buildNonAuthzCustodyFromFactLog(
           return {}
         }
       }
-      const benignObj = parseJsonObj(benign?.rawRequestBody)
-      const probeObj = parseJsonObj(restricted?.rawRequestBody)
-      const benignKeys = Object.keys(benignObj)
-      const restrictedKeys = Object.keys(probeObj).filter(k => !(k in benignObj))
-      const benignKey = benignKeys[0] ?? 'benign'
-      const restrictedKey = restrictedKeys[0] ?? Object.keys(probeObj)[0] ?? 'restricted'
-      const scalarOf = (v: unknown): string | number | boolean =>
-        typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' ? v : ''
+      const benignLeaves = scalarLeaves(parseJsonObj(benign?.rawRequestBody))
+      const probeLeaves = scalarLeaves(parseJsonObj(restricted?.rawRequestBody))
+      // Restricted = a probe leaf the benign twin never writes; benign = a distinct benign-control leaf.
+      const [writePath, attackerValue] = probeLeaves.find(
+        ([p]) => !benignLeaves.some(([bp]) => samePath(bp, p)),
+      ) ??
+        probeLeaves[0] ?? [['restricted'], '']
+      const [benignPath, benignValue] = benignLeaves.find(
+        ([p, v]) => !samePath(p, writePath) && v !== attackerValue,
+      ) ??
+        benignLeaves[0] ?? [['benign'], '']
+      // Restricted READ path: where the after-readback holds the attacker value under the written leaf key.
+      const leafName = writePath.at(-1)
+      const readPath =
+        scalarLeaves(parseJsonSafe(after?.rawResponseBody ?? '')).find(
+          ([p, v]) => v === attackerValue && p.at(-1) === leafName && !p.some(isProtoSeg),
+        )?.[0] ?? writePath.filter(seg => !isProtoSeg(seg))
       return {
         family: 'protocol_state',
         input: {
@@ -387,11 +461,11 @@ export function buildNonAuthzCustodyFromFactLog(
               oracle === 'prototype_pollution'
                 ? ('prototype_pollution' as const)
                 : ('mass_assignment' as const),
-            restrictedWritePath: [restrictedKey],
-            restrictedReadPath: [restrictedKey],
-            attackerValue: scalarOf(probeObj[restrictedKey]),
-            benignFieldPath: [benignKey],
-            benignValue: scalarOf(benignObj[benignKey]),
+            restrictedWritePath: [...writePath],
+            restrictedReadPath: [...readPath],
+            attackerValue,
+            benignFieldPath: [...benignPath],
+            benignValue,
             beforeReadback: arm(before),
             benignControlWrite: arm(benign),
             cleanTwinReadback: arm(clean),

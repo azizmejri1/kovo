@@ -4,8 +4,11 @@
  * The investigator cites WHAT it observed; the host owns every verification ceremony (canaries, controls,
  * readbacks, fresh entities, AST sibling-guard attestation, non-authz custody dispatch) and the UNTOUCHED
  * confirmation kernel (`src/server/kernel/**`) decides every verdict:
- *   - AuthZ (`tenancy_canary`, `intra_tenant_rbac_bfla` — default when `oracle` omitted): 2x isolated
- *     `replayTraceWithHostCanaries` -> `settleKernelVerdict`, plus optional on-demand AST `attestSiblingRolePremise`.
+ *   - AuthZ (`tenancy_canary`, `intra_tenant_rbac_bfla` — default when `oracle` omitted — plus
+ *     `tenancy_secondary_fk`, `flow_canary`, `identity_binding`): 2x isolated `replayTraceWithHostCanaries` ->
+ *     `settleKernelVerdict`, plus optional on-demand AST `attestSiblingRolePremise`. Multi-step chains cite ordered
+ *     `attackerSteps` (+ optional `seals` jsonPaths, e.g. from the REPL's `ctx.seal`); `allowHeaderNames` forwards
+ *     attested tenant-context headers; `entitySlot` pins the victim entity when fresh setup slots compete.
  *   - Non-AuthZ (`ssti`, `cmdi`, `code_eval`, `sqli_boolean`, `sqli_error`, `nosqli`, `ssrf`, `xxe`, `blind_oob`,
  *     `xss_stored`, `xss_reflected`, `xss_dom`, `jwt_oauth`, `csrf`, `race_condition`, `mass_assignment`,
  *     `prototype_pollution`, `blind_time_sqli`, `blind_time_cmdi`): routed through `verifyNonAuthzFinding` ->
@@ -33,9 +36,11 @@ import {
 } from '../../verify/compiler/non-authz-trace-verify.ts'
 import {
   settleKernelVerdict,
+  WITNESS_KERNEL_ORACLES,
   type KernelEvaluationsEvent,
   type KernelVerdictRejected,
   type KernelVerdictSettlement,
+  type WitnessKernelOracleId,
 } from '../../verify/compiler/trace-to-kernel.ts'
 import {
   ANON_PRINCIPAL,
@@ -44,29 +49,26 @@ import {
 } from '../../verify/compiler/trace-witness-replayer.ts'
 import type { V11KisSink } from '../../verify/adjudicator/v11-claim-adjudicator.ts'
 import type { FindingSink } from '../../verify/finding-sink.ts'
-import type { LiveTenancyOracleId } from '../../verify/inline/live-tenancy-verifier.ts'
 import type { NonAuthzCustodyRequest } from '../../verify/inline/non-authz-dispatch.ts'
 import type { LiveChoreographTransport } from '../../verify/inline/verify-auto-choreograph.ts'
 
 // kovo-cap: physical:VERIFY_FINDING_REPRODUCER_EGRESS_GUARD — reproducer requests executed per call.
 const MAX_REPRODUCER_STEPS = 12
 const STEP_REF_RE = /\{\{step(\d+)\.([A-Za-z0-9_.]+)\}\}/g
-const AUTHZ_ORACLE_IDS: ReadonlySet<string> = new Set<LiveTenancyOracleId>([
-  'tenancy_canary',
-  'intra_tenant_rbac_bfla',
-])
+const AUTHZ_ORACLE_IDS: ReadonlySet<string> = new Set<string>(WITNESS_KERNEL_ORACLES)
 export const ALL_VERIFY_FINDING_ORACLES: readonly string[] = Object.freeze([
   ...AUTHZ_ORACLE_IDS,
   ...NON_AUTHZ_ORACLE_IDS,
 ])
 const ALL_ORACLE_SET: ReadonlySet<string> = new Set(ALL_VERIFY_FINDING_ORACLES)
-/** AuthZ (tenancy / intra-tenant RBAC) oracle: the kernel verdict covers the `broken-access-control` cell. */
+/** Witness-replayed AuthZ oracle: the kernel verdict covers the `broken-access-control` cell. */
 export const isAuthzVerifyFindingOracle = (oracle: string): boolean => AUTHZ_ORACLE_IDS.has(oracle)
 
 /** Byte-stable operating rule rendered in system prompts (`check-seam-reachability.ts` C3a contract). */
 export const VERIFY_FINDING_PROMPT_RULE =
   '- Single verdict tool: verify_finding({"exchangeIds":[...]} | {"scriptRunId":"..."} | {"reproducer":[...]} | {"oracle":"...","script":"..."}). ' +
-  'Cite EXACTLY ONE trace mode (AuthZ: tenancy_canary, intra_tenant_rbac_bfla — omit oracle to auto-select; pass handlerRef + siblingRef for AST role-guard attestation. ' +
+  'Cite EXACTLY ONE trace mode (AuthZ: tenancy_canary, intra_tenant_rbac_bfla — omit oracle to auto-select; pass handlerRef + siblingRef for AST role-guard attestation; also tenancy_secondary_fk, flow_canary, identity_binding. ' +
+  'Multi-step chains: attackerSteps (ordered attacker exchange ids, <=4, last = terminal) + optional seals [{exchangeId,jsonPath}] from ctx.seal; allowHeaderNames forwards recorded tenant-context headers; entitySlot pins the victim id slot when ambiguous. ' +
   'Non-AuthZ: ssti, cmdi, code_eval, sqli_boolean, sqli_error, nosqli, ssrf, xxe, blind_oob, xss_stored, xss_reflected, xss_dom, jwt_oauth, csrf, race_condition, mass_assignment, prototype_pollution, blind_time_sqli, blind_time_cmdi). ' +
   'Send plain realistic data: the host mints canaries, controls, readbacks and 2x witness replays itself. A rejection is non-fatal: read failureCode + nextHint.'
 
@@ -77,7 +79,9 @@ export const VERIFY_FINDING_PI_TOOL = {
     'exchangeIds (verbatim hostExchangeIds from http_send, victim setup first and attacker probe last), scriptRunId ' +
     '(from run_sandbox_script), reproducer (self-contained steps; {{stepN.field}} reads step N JSON), or script ' +
     '(TS reproducer for non-AuthZ ctx.prove.* / ctx.browser / ctx.oast / ctx.race). Oracles: tenancy_canary, ' +
-    'intra_tenant_rbac_bfla (auto-selected if omitted; pass handlerRef + siblingRef for AST role attestation), ssti, ' +
+    'intra_tenant_rbac_bfla (auto-selected if omitted; pass handlerRef + siblingRef for AST role attestation), ' +
+    'tenancy_secondary_fk, flow_canary, identity_binding (multi-step: attackerSteps ordered ids <=4 + optional seals ' +
+    '[{exchangeId,jsonPath}] from ctx.seal; allowHeaderNames for recorded tenant headers; entitySlot pins the victim id), ssti, ' +
     'cmdi, code_eval, sqli_boolean, sqli_error, nosqli, ssrf, xxe, blind_oob, xss_stored, xss_reflected, xss_dom, ' +
     'jwt_oauth, csrf, race_condition, mass_assignment, prototype_pollution, blind_time_sqli, blind_time_cmdi. ' +
     'Rejections are non-fatal: read failureCode + nextHint.',
@@ -98,6 +102,10 @@ export const VERIFY_FINDING_PI_TOOL = {
     ),
     script: opt(str()),
     terminalExchangeId: opt(str()),
+    attackerSteps: opt(arr(str())),
+    seals: opt(arr(obj({ exchangeId: str(), jsonPath: str() }))),
+    allowHeaderNames: opt(arr(str())),
+    entitySlot: opt(str()),
     oracle: opt(str()),
     title: opt(str()),
     handlerRef: opt(str()),
@@ -380,6 +388,10 @@ export async function executeVerifyFinding(
     personas: deps.personas,
     transport: deps.transport,
     ...(args.terminalExchangeId ? { terminalExchangeId: args.terminalExchangeId } : {}),
+    ...(args.attackerSteps?.length ? { attackerSteps: args.attackerSteps } : {}),
+    ...(args.seals?.length ? { seals: args.seals } : {}),
+    ...(args.allowHeaderNames?.length ? { allowHeaderNames: args.allowHeaderNames } : {}),
+    ...(args.entitySlot?.trim() ? { entitySlot: args.entitySlot.trim() } : {}),
     ...(deps.privilegedPersona ? { privilegedPersona: deps.privilegedPersona } : {}),
     ...(deps.emit ? { emit: ev => deps.emit?.(ev) } : {}),
   })
@@ -389,7 +401,7 @@ export async function executeVerifyFinding(
   const verdict = settleKernelVerdict({
     replay,
     personas: deps.personas,
-    ...(oracle ? { oracle: oracle as LiveTenancyOracleId } : {}),
+    ...(oracle ? { oracle: oracle as WitnessKernelOracleId } : {}),
     ...(hostRolePremises && hostRolePremises.length > 0 ? { hostRolePremises } : {}),
     ...(deps.sink ? { sink: deps.sink } : {}),
     ...(deps.secrets ? { secrets: deps.secrets } : {}),

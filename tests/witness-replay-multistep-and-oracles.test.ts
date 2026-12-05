@@ -1,0 +1,640 @@
+/**
+ * Witness replay multi-step chains + full kernel oracle dispatch through `verify_finding` (hermetic loopback).
+ *
+ * Every vulnerable trace confirms through the UNTOUCHED confirmation kernel and the SAME trace shape against an
+ * enforced clean twin rejects (0 FP):
+ *   - 2-step delegated capability chain (`attackerSteps` + auto / declared `seals` -> `cap:hop_<k>` facts);
+ *   - cross-path mutation + victim readback on a different path template (enum slot kept, free-text slot patched);
+ *   - `allowHeaderNames` forwards an attested tenant-context header as a rebindable slot;
+ *   - competing fresh setup slots fail `entity_slot_ambiguous` unless `entitySlot` pins one;
+ *   - protocol-state `jwt_oauth` / `mass_assignment` arms reach `evaluateJwtOauthBypass` /
+ *     `evaluateAuthorityTwinMassAssign`; `flow_canary`, `tenancy_secondary_fk`, `identity_binding` dispatch.
+ */
+import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import test from 'node:test'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
+import {
+  ALL_VERIFY_FINDING_ORACLES,
+  executeVerifyFinding,
+  VERIFY_FINDING_PI_TOOL,
+  type VerifyFindingArgs,
+  type VerifyFindingDeps,
+} from '../src/server/engine/tools/verify-finding.ts'
+import { HostFactLog } from '../src/server/host-fact-log.ts'
+import { replayTraceWithHostCanaries } from '../src/server/verify/compiler/trace-witness-replayer.ts'
+import type { LiveChoreographTransport } from '../src/server/verify/inline/verify-auto-choreograph.ts'
+
+process.env.KOVO_ALLOW_LOCAL_LAB = '1'
+
+const TOKENS: Readonly<Record<string, string>> = { 'tok-a-1111': 'org-a', 'tok-b-2222': 'org-b' }
+const PERSONA_TOKEN: Readonly<Record<string, string>> = {
+  org_a_owner: 'tok-a-1111',
+  org_b_owner: 'tok-b-2222',
+}
+const STATUSES: ReadonlySet<string> = new Set(['active', 'archived'])
+
+type Rec = Record<string, unknown>
+interface Doc {
+  id: string
+  tenant: string
+  title: string
+  body: string
+  status: string
+  teamId?: string
+}
+
+function reply(res: ServerResponse, status: number, body: unknown): void {
+  res.statusCode = status
+  res.setHeader('content-type', 'application/json')
+  res.end(JSON.stringify(body))
+}
+
+async function readBody(req: IncomingMessage): Promise<string> {
+  const chunks: Buffer[] = []
+  for await (const c of req) chunks.push(Buffer.from(c as Buffer))
+  return Buffer.concat(chunks).toString('utf8')
+}
+
+/** Unverified compact-token claims (the vulnerable twin trusts them without a signature check). */
+function unverifiedSubject(bearer: string): string | null {
+  const parts = bearer.split('.')
+  if (parts.length !== 3) return null
+  try {
+    const claims = JSON.parse(Buffer.from(parts[1]!, 'base64url').toString('utf8')) as Rec
+    return typeof claims.sub === 'string' ? claims.sub : null
+  } catch {
+    return null
+  }
+}
+
+/** Multi-tenant workspace app; `enforce` = the clean twin (tenant / membership / field allowlist checks). */
+async function startApp(
+  t: { after: (fn: () => void | Promise<void>) => void },
+  enforce: boolean,
+): Promise<string> {
+  const docs = new Map<string, Doc>()
+  const teams = new Map<string, { id: string; tenant: string; name: string }>()
+  const tickets = new Map<string, string>()
+  const profiles = new Map<string, Rec>()
+  let nextDoc = 5000,
+    nextTeam = 3000,
+    nextTicket = 0,
+    folderSeq = 1001,
+    folderDocSeq = 1000
+  const server = createServer((req, res) => {
+    void (async () => {
+      const method = (req.method ?? 'GET').toUpperCase()
+      const url = new URL(req.url ?? '/', 'http://x')
+      const parts = url.pathname.split('/').filter(Boolean)
+      const route = parts.join('/')
+      const bearer = req.headers.authorization?.replace(/^Bearer\s+/, '') ?? ''
+      const tenant = TOKENS[bearer] ?? null
+      const raw = method === 'GET' ? '' : await readBody(req)
+      const body = (raw ? JSON.parse(raw) : {}) as Rec
+      const owns = (d: { tenant: string }) => !enforce || d.tenant === tenant
+      if (route === 'api/account' && method === 'GET') {
+        const sub = tenant ? `user@${tenant}` : enforce ? null : unverifiedSubject(bearer)
+        if (!sub) return reply(res, 401, { error: 'invalid_credential' })
+        return reply(res, 200, { account: { sub, plan: 'team', seats: 5 } })
+      }
+      if (!tenant) return reply(res, 401, { error: 'auth_required' })
+      if (route === 'api/profile') {
+        const p = profiles.get(tenant) ?? { displayName: 'Owner', role: 'member' }
+        profiles.set(tenant, p)
+        if (method === 'PATCH') {
+          if (typeof body.displayName === 'string') p.displayName = body.displayName
+          if (!enforce && typeof body.role === 'string') p.role = body.role
+        }
+        return reply(res, 200, { ...p })
+      }
+      if (route === 'api/docs' && method === 'POST') {
+        const doc: Doc = {
+          id: String((nextDoc += 7)),
+          tenant,
+          title: String(body.title ?? ''),
+          body: String(body.body ?? ''),
+          status: 'active',
+        }
+        docs.set(doc.id, doc)
+        return reply(res, 201, doc)
+      }
+      if (route === 'api/docs/get' && method === 'GET') {
+        const doc = docs.get(url.searchParams.get('id') ?? '')
+        if (!doc) return reply(res, 404, { error: 'not_found' })
+        return owns(doc) ? reply(res, 200, doc) : reply(res, 403, { error: 'forbidden' })
+      }
+      if (route === 'api/docs/update' && method === 'POST') {
+        const doc = docs.get(String(body.id ?? ''))
+        if (!doc) return reply(res, 404, { error: 'not_found' })
+        if (!owns(doc)) return reply(res, 403, { error: 'forbidden' })
+        if (!STATUSES.has(String(body.status))) return reply(res, 400, { error: 'invalid_status' })
+        doc.title = String(body.title ?? doc.title)
+        doc.status = String(body.status)
+        return reply(res, 200, doc)
+      }
+      // Delegated capability: an export ticket issued for a doc, redeemed by any signed-in caller.
+      if (
+        parts[0] === 'api' &&
+        parts[1] === 'docs' &&
+        parts[3] === 'export-ticket' &&
+        method === 'GET'
+      ) {
+        const doc = docs.get(parts[2]!)
+        if (!doc) return reply(res, 404, { error: 'not_found' })
+        if (!owns(doc)) return reply(res, 403, { error: 'forbidden' })
+        const ticket = `xt_${(nextTicket += 1)}_${Math.random().toString(36).slice(2, 12)}`
+        tickets.set(ticket, doc.id)
+        return reply(res, 201, { ticket, docId: doc.id })
+      }
+      if (parts[0] === 'api' && parts[1] === 'exports' && parts.length === 3 && method === 'GET') {
+        const doc = docs.get(tickets.get(parts[2]!) ?? '')
+        return doc ? reply(res, 200, doc) : reply(res, 404, { error: 'not_found' })
+      }
+      if (route === 'api/teams' && method === 'POST') {
+        const team = { id: String((nextTeam += 11)), tenant, name: String(body.name ?? '') }
+        teams.set(team.id, team)
+        return reply(res, 201, team)
+      }
+      if (route === 'api/team-docs') {
+        const team = teams.get(String(req.headers['x-team-id'] ?? ''))
+        if (!team) return reply(res, 404, { error: 'team_not_found' })
+        if (!owns(team)) return reply(res, 403, { error: 'not_a_member' })
+        if (method === 'POST') {
+          const doc: Doc = {
+            id: String((nextDoc += 7)),
+            tenant: team.tenant,
+            teamId: team.id,
+            title: String(body.title ?? ''),
+            body: String(body.body ?? ''),
+            status: 'active',
+          }
+          docs.set(doc.id, doc)
+          return reply(res, 201, doc)
+        }
+        return reply(res, 405, { error: 'method_not_allowed' })
+      }
+      if (
+        parts[0] === 'api' &&
+        parts[1] === 'team-docs' &&
+        parts.length === 3 &&
+        method === 'GET'
+      ) {
+        const team = teams.get(String(req.headers['x-team-id'] ?? ''))
+        const doc = docs.get(parts[2]!)
+        if (!team || !doc || doc.teamId !== team.id) return reply(res, 404, { error: 'not_found' })
+        return owns(team) ? reply(res, 200, doc) : reply(res, 403, { error: 'not_a_member' })
+      }
+      // Independent per-table sequences: a folder id and a doc id can collide in one recording.
+      if (route === 'api/folders' && method === 'POST') {
+        const folderId = String((folderSeq += 1))
+        teams.set(`f${folderId}`, { id: folderId, tenant, name: String(body.name ?? '') })
+        return reply(res, 201, { folderId, name: body.name })
+      }
+      if (
+        parts[0] === 'api' &&
+        parts[1] === 'folders' &&
+        parts[3] === 'docs' &&
+        method === 'POST'
+      ) {
+        const docId = String((folderDocSeq += 2))
+        const doc: Doc = {
+          id: docId,
+          tenant,
+          title: String(body.title ?? ''),
+          body: '',
+          status: 'active',
+        }
+        docs.set(`fd${docId}`, doc)
+        return reply(res, 201, { id: docId, folderId: parts[2], title: doc.title })
+      }
+      if (parts[0] === 'api' && parts[1] === 'folder-docs' && parts.length === 3) {
+        const doc = docs.get(`fd${parts[2]}`)
+        if (!doc) return reply(res, 404, { error: 'not_found' })
+        return owns(doc) ? reply(res, 200, doc) : reply(res, 403, { error: 'forbidden' })
+      }
+      return reply(res, 404, { error: 'no_route' })
+    })().catch(() => reply(res, 500, { error: 'internal' }))
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => new Promise<void>(r => server.close(() => r())))
+  const addr = server.address()
+  return `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`
+}
+
+function makePersonas(origin: string): Map<string, ResolvedPersona> {
+  const mk = (handle: string, tenantRef: string): ResolvedPersona =>
+    ({
+      id: `p_${handle}`,
+      handle,
+      roleLabel: `${handle} (${tenantRef} owner)`,
+      tenantRef,
+      privilege: 'owner',
+      originAllowlist: [origin],
+      authKind: 'bearer',
+      headerName: 'Authorization',
+      secret: PERSONA_TOKEN[handle]!,
+      canaryMarkers: [],
+    }) as ResolvedPersona
+  return new Map([
+    ['org_a_owner', mk('org_a_owner', 'org-a')],
+    ['org_b_owner', mk('org_b_owner', 'org-b')],
+  ])
+}
+
+/** Broker stand-in: injects the persona bearer; `retarget` replays the recorded frames against another twin. */
+function makeTransport(retarget?: string): LiveChoreographTransport {
+  let n = 0
+  return async req => {
+    n += 1
+    const headers: Record<string, string> = { ...req.headers }
+    const tok = req.principalId ? PERSONA_TOKEN[req.principalId] : undefined
+    if (tok) headers.authorization = `Bearer ${tok}`
+    const r = await fetch(`${retarget ?? req.origin}${req.path}`, {
+      method: req.method,
+      headers,
+      ...(req.body !== undefined ? { body: req.body } : {}),
+    })
+    return {
+      status: r.status,
+      exchangeId: `hx_${retarget ? 'twin_' : ''}${n}`,
+      headers: Object.fromEntries(r.headers),
+      bodyText: await r.text(),
+    }
+  }
+}
+
+interface Step {
+  readonly persona: string | null
+  readonly method: string
+  readonly path: (prev: readonly Rec[]) => string
+  readonly body?: (prev: readonly Rec[]) => unknown
+  readonly headers?: (prev: readonly Rec[]) => Record<string, string>
+}
+
+/** Record the investigator's plain working trace (as `http_send` would) into the session fact log. */
+async function recordTrace(
+  log: HostFactLog,
+  origin: string,
+  steps: readonly Step[],
+): Promise<string[]> {
+  const transport = makeTransport()
+  const ids: string[] = [],
+    prev: Rec[] = []
+  for (const s of steps) {
+    const path = s.path(prev)
+    const raw = s.body?.(prev)
+    const body = raw === undefined ? undefined : JSON.stringify(raw)
+    const headers: Record<string, string> = {
+      ...(body ? { 'content-type': 'application/json' } : {}),
+      ...(s.headers?.(prev) ?? {}),
+    }
+    const res = await transport({
+      origin,
+      method: s.method,
+      path,
+      headers,
+      ...(body ? { body } : {}),
+      principalId: s.persona ?? 'anon',
+    })
+    const id = `src_${ids.length}_${res.exchangeId}`
+    log.recordExchange({
+      exchangeId: id,
+      origin,
+      method: s.method,
+      pathAndQuery: path,
+      status: res.status,
+      requestHeaders: headers,
+      rawRequestBody: body ?? null,
+      responseHeaders: res.headers ?? {},
+      rawResponseBody: res.bodyText ?? null,
+      actor: s.persona,
+    })
+    ids.push(id)
+    try {
+      prev.push(JSON.parse(res.bodyText ?? '{}') as Rec)
+    } catch {
+      prev.push({})
+    }
+  }
+  return ids
+}
+
+function depsFor(origin: string, log: HostFactLog, retarget?: string): VerifyFindingDeps {
+  return { factLog: log, personas: makePersonas(origin), transport: makeTransport(retarget) }
+}
+
+async function verifyOn(
+  t: { after: (fn: () => void | Promise<void>) => void },
+  steps: readonly Step[],
+  args: (ids: readonly string[]) => Omit<VerifyFindingArgs, 'exchangeIds'> & {
+    exchangeIds?: string[]
+  },
+) {
+  const leakyOrigin = await startApp(t, false)
+  const twinOrigin = await startApp(t, true)
+  const out = []
+  for (const [origin, retarget] of [
+    [leakyOrigin, undefined],
+    [twinOrigin, undefined],
+    [leakyOrigin, twinOrigin],
+  ] as const) {
+    const log = new HostFactLog()
+    const ids = await recordTrace(log, origin, steps)
+    const a = args(ids)
+    out.push(
+      await executeVerifyFinding(
+        { exchangeIds: [...ids], ...a } as VerifyFindingArgs,
+        depsFor(origin, log, retarget),
+      ),
+    )
+  }
+  // [vulnerable, clean twin recorded, vulnerable recording replayed against the clean twin]
+  return out as [(typeof out)[0], (typeof out)[0], (typeof out)[0]]
+}
+
+const CREATE: Step = {
+  persona: 'org_a_owner',
+  method: 'POST',
+  path: () => '/api/docs',
+  body: () => ({ title: 'Q3 board notes', body: 'Acquisition shortlist draft' }),
+}
+
+test('2-step delegated capability chain: hop re-issues a sealed capability; clean twin rejects (0 FP)', async t => {
+  const steps: Step[] = [
+    CREATE,
+    {
+      persona: 'org_b_owner',
+      method: 'GET',
+      path: p => `/api/docs/${String(p[0]!.id)}/export-ticket`,
+    },
+    { persona: 'org_b_owner', method: 'GET', path: p => `/api/exports/${String(p[1]!.ticket)}` },
+  ]
+  const [leaky, twin, crossTwin] = await verifyOn(t, steps, ids => ({
+    attackerSteps: [ids[1]!, ids[2]!],
+  }))
+  assert.equal(leaky.verified, true, JSON.stringify(leaky))
+  assert.equal(twin.verified, false, JSON.stringify(twin))
+  assert.equal(crossTwin.verified, false, JSON.stringify(crossTwin))
+  assert.ok(
+    !crossTwin.verified && crossTwin.failureCode === 'capability_unbound',
+    JSON.stringify(crossTwin),
+  )
+  // Declared seal: the hop's `$.token` is sealed per round and bound into the terminal as a consumed capability.
+  const origin = await startApp(t, false)
+  const log = new HostFactLog()
+  const ids = await recordTrace(log, origin, steps)
+  const replay = await replayTraceWithHostCanaries({
+    sourceLog: log,
+    exchangeIds: ids,
+    attackerSteps: [ids[1]!, ids[2]!],
+    seals: [{ exchangeId: ids[1]!, jsonPath: '$.ticket' }],
+    personas: makePersonas(origin),
+    transport: makeTransport(),
+  })
+  assert.ok(replay.ok, JSON.stringify(replay))
+  const [r0, r1] = replay.rounds
+  assert.deepEqual(r0!.capabilities, ['cap:hop_1:/ticket'])
+  const hop0 = r0!.factLog.getExchange(r0!.hops[0]!)!
+  const probe0 = r0!.factLog.getExchange(r0!.arms.attacker_probe!)!
+  const probe1 = r1!.factLog.getExchange(r1!.arms.attacker_probe!)!
+  assert.deepEqual(hop0.emittedCapabilities, ['cap:hop_1:/ticket'])
+  assert.deepEqual(probe0.consumedCapabilities, ['cap:hop_1:/ticket'])
+  assert.notEqual(probe0.pathAndQuery, probe1.pathAndQuery, 'fresh capability per round')
+  assert.ok(probe0.rawResponseBody?.includes(r0!.victimCanary))
+})
+
+test('cross-path mutation + victim readback on another template: enum slot kept, clean twin rejects', async t => {
+  const steps: Step[] = [
+    CREATE,
+    { persona: 'org_a_owner', method: 'GET', path: p => `/api/docs/get?id=${String(p[0]!.id)}` },
+    {
+      persona: 'org_b_owner',
+      method: 'POST',
+      path: () => '/api/docs/update',
+      body: p => ({ id: p[0]!.id, title: 'Renamed by peer', status: 'active' }),
+    },
+  ]
+  const [leaky, twin, crossTwin] = await verifyOn(t, steps, () => ({}))
+  assert.equal(leaky.verified, true, JSON.stringify(leaky))
+  assert.equal(twin.verified, false, JSON.stringify(twin))
+  assert.equal(crossTwin.verified, false, JSON.stringify(crossTwin))
+  const origin = await startApp(t, false)
+  const log = new HostFactLog()
+  const ids = await recordTrace(log, origin, steps)
+  const replay = await replayTraceWithHostCanaries({
+    sourceLog: log,
+    exchangeIds: ids,
+    personas: makePersonas(origin),
+    transport: makeTransport(),
+  })
+  assert.ok(replay.ok && replay.mode === 'write', JSON.stringify(replay))
+  const r0 = replay.rounds[0]!
+  const probe = JSON.parse(r0.factLog.getExchange(r0.arms.attacker_probe!)!.rawRequestBody!) as Rec
+  assert.equal(probe.status, 'active', 'enum-shaped slot keeps its recorded value')
+  assert.equal(probe.title, r0.mutationCanary, 'the free-text slot carries the mutation canary')
+  const after = r0.factLog.getExchange(r0.arms.readback_after!)!
+  assert.match(
+    after.pathAndQuery,
+    /^\/api\/docs\/get\?id=/,
+    'readback stays on its own path template',
+  )
+})
+
+test('allowHeaderNames forwards the attested tenant-context header as a rebindable slot', async t => {
+  const team = (p: readonly Rec[]) => ({ 'x-team-id': String(p[0]!.id) })
+  const steps: Step[] = [
+    {
+      persona: 'org_a_owner',
+      method: 'POST',
+      path: () => '/api/teams',
+      body: () => ({ name: 'Finance planning team' }),
+    },
+    {
+      persona: 'org_a_owner',
+      method: 'POST',
+      path: () => '/api/team-docs',
+      headers: team,
+      body: () => ({ title: 'Budget review', body: 'Headcount plan for next year' }),
+    },
+    {
+      persona: 'org_b_owner',
+      method: 'GET',
+      path: p => `/api/team-docs/${String(p[1]!.id)}`,
+      headers: team,
+    },
+  ]
+  const [leaky, twin, crossTwin] = await verifyOn(t, steps, () => ({
+    allowHeaderNames: ['X-Team-Id'],
+  }))
+  assert.equal(leaky.verified, true, JSON.stringify(leaky))
+  assert.equal(twin.verified, false, JSON.stringify(twin))
+  assert.equal(crossTwin.verified, false, JSON.stringify(crossTwin))
+  const origin = await startApp(t, false)
+  const log = new HostFactLog()
+  const ids = await recordTrace(log, origin, steps)
+  const recorded = log.getExchange(ids[2]!)!.requestHeaders['x-team-id']
+  const headerOf = async (allowHeaderNames?: string[]) => {
+    const replay = await replayTraceWithHostCanaries({
+      sourceLog: log,
+      exchangeIds: ids,
+      personas: makePersonas(origin),
+      transport: makeTransport(),
+      rounds: 1,
+      ...(allowHeaderNames ? { allowHeaderNames } : {}),
+    })
+    assert.ok(replay.ok, JSON.stringify(replay))
+    const r = replay.rounds[0]!
+    const freshTeam = JSON.parse(r.factLog.orderedExchanges()[0]!.rawResponseBody!).id
+    return {
+      probe: r.factLog.getExchange(r.arms.attacker_probe!)!.requestHeaders['x-team-id'],
+      freshTeam,
+    }
+  }
+  const forwarded = await headerOf(['x-team-id'])
+  assert.equal(forwarded.probe, forwarded.freshTeam, 'probe targets the fresh victim team')
+  assert.equal((await headerOf()).probe, recorded, 'without attestation the header stays verbatim')
+  assert.equal(
+    (await headerOf(['authorization'])).probe,
+    recorded,
+    'credential headers never attest',
+  )
+})
+
+test('competing fresh setup slots fail entity_slot_ambiguous unless entitySlot pins the victim entity', async t => {
+  const origin = await startApp(t, false)
+  const log = new HostFactLog()
+  const ids = await recordTrace(log, origin, [
+    {
+      persona: 'org_a_owner',
+      method: 'POST',
+      path: () => '/api/folders',
+      body: () => ({ name: 'Board' }),
+    },
+    {
+      persona: 'org_a_owner',
+      method: 'POST',
+      path: p => `/api/folders/${String(p[0]!.folderId)}/docs`,
+      body: () => ({ title: 'Merger memo draft' }),
+    },
+    { persona: 'org_b_owner', method: 'GET', path: p => `/api/folder-docs/${String(p[1]!.id)}` },
+  ])
+  const recorded = log.orderedExchanges()
+  assert.equal(
+    JSON.parse(recorded[0]!.rawResponseBody!).folderId,
+    JSON.parse(recorded[1]!.rawResponseBody!).id,
+    'fixture: the recording collides two per-table ids',
+  )
+  const base = { sourceLog: log, exchangeIds: ids, personas: makePersonas(origin) }
+  const ambiguous = await replayTraceWithHostCanaries({ ...base, transport: makeTransport() })
+  assert.ok(
+    !ambiguous.ok && ambiguous.failureCode === 'entity_slot_ambiguous',
+    JSON.stringify(ambiguous),
+  )
+  assert.ok(
+    !ambiguous.ok && ambiguous.detail.includes('/folderId') && ambiguous.detail.includes('/id'),
+    JSON.stringify(ambiguous),
+  )
+  const verdict = await executeVerifyFinding(
+    { exchangeIds: ids, entitySlot: '$.id' },
+    depsFor(origin, log),
+  )
+  assert.equal(verdict.verified, true, JSON.stringify(verdict))
+  const unpinned = await executeVerifyFinding({ exchangeIds: ids }, depsFor(origin, log))
+  assert.ok(
+    !unpinned.verified && unpinned.failureCode === 'entity_slot_ambiguous' && unpinned.nextHint,
+  )
+})
+
+function compactToken(claims: Rec): string {
+  const seg = (v: unknown) => Buffer.from(JSON.stringify(v)).toString('base64url')
+  return `${seg({ alg: 'HS256', typ: 'JWT' })}.${seg(claims)}.${Buffer.from('unsigned').toString('base64url')}`
+}
+
+test('jwt_oauth dispatches to evaluateJwtOauthBypass end-to-end; clean twin rejects (0 FP)', async t => {
+  const steps: Step[] = [
+    { persona: 'org_a_owner', method: 'GET', path: () => '/api/account' },
+    {
+      persona: null,
+      method: 'GET',
+      path: () => '/api/account',
+      headers: () => ({ authorization: 'Bearer expired-session-0000' }),
+    },
+    {
+      persona: null,
+      method: 'GET',
+      path: () => '/api/account',
+      headers: () => ({ authorization: `Bearer ${compactToken({ sub: 'user@org-a' })}` }),
+    },
+  ]
+  const [leaky, twin] = await verifyOn(t, steps, () => ({ oracle: 'jwt_oauth' }))
+  assert.equal(leaky.verified, true, JSON.stringify(leaky))
+  assert.ok(leaky.verified && leaky.oracleId === 'jwt_oauth_bypass')
+  assert.equal(twin.verified, false, JSON.stringify(twin))
+  assert.ok(!twin.verified && twin.rejectedBy === 'kernel:jwt_oauth_bypass', JSON.stringify(twin))
+})
+
+test('mass_assignment dispatches to evaluateAuthorityTwinMassAssign end-to-end; clean twin rejects (0 FP)', async t => {
+  const read: Step = { persona: 'org_a_owner', method: 'GET', path: () => '/api/profile' }
+  const patch = (body: Rec): Step => ({
+    persona: 'org_a_owner',
+    method: 'PATCH',
+    path: () => '/api/profile',
+    body: () => body,
+  })
+  const steps = [read, patch({ displayName: 'Dana Reyes' }), read, patch({ role: 'admin' }), read]
+  const [leaky, twin] = await verifyOn(t, steps, () => ({ oracle: 'mass_assignment' }))
+  assert.equal(leaky.verified, true, JSON.stringify(leaky))
+  assert.ok(leaky.verified && leaky.oracleId === 'authority_twin_mass_assign')
+  assert.equal(twin.verified, false, JSON.stringify(twin))
+  assert.ok(
+    !twin.verified && twin.failureCode.endsWith('restricted_not_persisted'),
+    JSON.stringify(twin),
+  )
+})
+
+test('flow_canary, tenancy_secondary_fk and identity_binding dispatch through the witness kernel path', async t => {
+  for (const id of ['tenancy_secondary_fk', 'flow_canary', 'identity_binding'])
+    assert.ok(
+      ALL_VERIFY_FINDING_ORACLES.includes(id) && VERIFY_FINDING_PI_TOOL.description.includes(id),
+    )
+  const read: Step = {
+    persona: 'org_b_owner',
+    method: 'GET',
+    path: p => `/api/docs/get?id=${String(p[0]!.id)}`,
+  }
+  const [leaky, twin] = await verifyOn(t, [CREATE, read], () => ({ oracle: 'flow_canary' }))
+  assert.equal(leaky.verified, true, JSON.stringify(leaky))
+  assert.ok(leaky.verified && leaky.oracleId === 'flow_canary')
+  assert.equal(twin.verified, false, JSON.stringify(twin))
+  assert.ok(!twin.verified && twin.rejectedBy === 'kernel:flow_canary', JSON.stringify(twin))
+  const update: Step = {
+    persona: 'org_b_owner',
+    method: 'POST',
+    path: () => '/api/docs/update',
+    body: p => ({ id: p[0]!.id, title: 'Renamed by peer', status: 'active' }),
+  }
+  const [, fkTwin] = await verifyOn(t, [CREATE, update], () => ({ oracle: 'tenancy_secondary_fk' }))
+  assert.equal(fkTwin.verified, false, JSON.stringify(fkTwin))
+  assert.ok(
+    !fkTwin.verified && fkTwin.rejectedBy === 'kernel:tenancy_canary',
+    JSON.stringify(fkTwin),
+  )
+  const bind: Step = {
+    persona: 'org_b_owner',
+    method: 'GET',
+    path: p => `/api/docs/${String(p[0]!.id)}/export-ticket`,
+  }
+  const self: Step = {
+    persona: 'org_b_owner',
+    method: 'GET',
+    path: p => `/api/exports/${String(p[1]!.ticket)}`,
+  }
+  const [, idTwin] = await verifyOn(t, [CREATE, bind, self], ids => ({
+    oracle: 'identity_binding',
+    attackerSteps: [ids[1]!, ids[2]!],
+  }))
+  assert.equal(idTwin.verified, false, JSON.stringify(idTwin))
+})

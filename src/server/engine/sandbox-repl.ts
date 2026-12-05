@@ -11,6 +11,17 @@
  * stdout, and every broker exchange (exact `hostExchangeId`, full worker-redacted response preview), all
  * passed through the session's worker-plane redaction. Each run emits `swarm.repl.scripts_executed` (C17-E4).
  *
+ * Helper SDK on `ctx` (every call is a host op on `ExploreRpcServer`; protocol framing is shaped host-side):
+ * - `ctx.personas()` -> `[{ handle, roleLabel, tenantRef, privilege }]` (no secrets)
+ * - `ctx.world()` -> `{ targetOrigins, origins, personas, exchangeCount, routes, routesTruncated, recentExchanges }`
+ * - `ctx.actions()` -> `{ actions: [{ transport, operationKey, opId, method, path }], truncated }`
+ * - `ctx.nextAction(persona, path, actionId, args, opts?)` -> Next.js Server Action POST (`next-action` header)
+ * - `ctx.trpc(persona, procedure, input, opts?)` -> GET `?input=` query, or POST when `opts.mutation`/`opts.method: 'POST'`
+ *   (`opts.base` defaults to `/api/trpc`; `opts.superjson` wraps input as `{ json }`)
+ * - `ctx.gql(persona, endpoint, query, variables?, opts?)` -> POST JSON `{ query, variables }` (`opts.method: 'GET'` supported)
+ * - `ctx.seal(exchangeId, jsonPath)` -> `{ handle, exchangeId, jsonPath }` (sealed `cap:` handle, never the raw value)
+ * `opts` may carry `headers`, `origin`, `arm`, `method`; `persona` may be `null` for an anonymous call.
+ *
  * The backend port is structural (`WorkerBackend` satisfies it); `createLocalLoopbackReplBackend` is the
  * hermetic host-process adapter for unit tests and local-lab runs only.
  */
@@ -43,7 +54,11 @@ export const RUN_SANDBOX_SCRIPT_PI_TOOL = {
     'Run an exploratory TypeScript snippet `async function (ctx) { ... }` in a pooled --network none sandbox. ' +
     'ctx.http({ method, path, persona, json, headers, query }), ctx.race({ requests }), ctx.browser({ path, persona }), ' +
     'ctx.oast({ label }), ctx.canary({ purpose }), ctx.deriveCredential({ kind, ... }), ctx.repos.read(path), ' +
-    'ctx.repos.list(path). Credentials are injected host-side. Returns the snippet result, stdout, and every ' +
+    'ctx.repos.list(path). Helpers: ctx.personas(), ctx.world(), ctx.actions(), ' +
+    'ctx.nextAction(persona, path, actionId, args, opts?), ctx.trpc(persona, procedure, input, opts?), ' +
+    'ctx.gql(persona, endpoint, query, variables?, opts?), ctx.seal(exchangeId, jsonPath) -> { handle } ' +
+    '(pass the cap:... handle inline in a later ctx.http header/path/body). ' +
+    'Credentials are injected host-side. Returns the snippet result, stdout, and every ' +
     'broker exchange with its hostExchangeId. Exploration only: it never confirms a finding and costs no verify budget.',
   parameters: obj({
     code: str(),
@@ -269,6 +284,16 @@ const ctx = Object.freeze({
     read: path => __kovoRpc('ctx.repos.read', { path }),
     list: path => __kovoRpc('ctx.repos.list', { path: path ?? '' }),
   }),
+  personas: () => __kovoRpc('ctx.personas'),
+  world: () => __kovoRpc('ctx.world'),
+  actions: () => __kovoRpc('ctx.actions'),
+  nextAction: (persona, path, actionId, actionArgs, opts) =>
+    __kovoRpc('ctx.nextAction', { persona, path, actionId, actionArgs, opts }).then(__kovoJson),
+  trpc: (persona, procedure, input, opts) =>
+    __kovoRpc('ctx.trpc', { persona, procedure, input, opts }).then(__kovoJson),
+  gql: (persona, endpoint, query, variables, opts) =>
+    __kovoRpc('ctx.gql', { persona, endpoint, query, variables, opts }).then(__kovoJson),
+  seal: (exchangeId, jsonPath) => __kovoRpc('ctx.seal', { exchangeId, jsonPath }),
   log: (...a) => console.log(...a),
 })
 `

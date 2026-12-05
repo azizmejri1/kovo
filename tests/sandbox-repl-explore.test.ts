@@ -7,6 +7,7 @@
  * containment, pool reuse, seam events, and the `--network none --read-only` container contract.
  */
 import assert from 'node:assert/strict'
+import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, request as httpRequest } from 'node:http'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -47,10 +48,10 @@ const users = new Map([
 ])
 const notes = new Map<string, { id: string; owner: string; text: string }>()
 
-function json(res: ServerResponse, status: number, body: unknown): void {
+function json(res: ServerResponse, status: number, body: unknown, type = 'application/json'): void {
   const text = JSON.stringify(body)
   res.writeHead(status, {
-    'content-type': 'application/json',
+    'content-type': type,
     'content-length': Buffer.byteLength(text),
   })
   res.end(text)
@@ -62,7 +63,50 @@ async function readBody(req: IncomingMessage): Promise<string> {
   return body
 }
 
+const SESSION_TOKEN = randomBytes(20).toString('hex')
+
+/** Protocol-helper endpoints: each echoes the framing it received so tests can assert host-side shaping. */
+async function protocolHelperRoutes(
+  req: IncomingMessage,
+  url: string,
+  who: string,
+): Promise<{ status: number; body: unknown; type?: string } | null> {
+  const [pathname = '/', search = ''] = url.split('?')
+  if (pathname.startsWith('/api/trpc/')) {
+    const procedure = pathname.slice('/api/trpc/'.length)
+    const input =
+      req.method === 'GET'
+        ? JSON.parse(new URLSearchParams(search).get('input') ?? 'null')
+        : JSON.parse((await readBody(req)) || 'null')
+    return {
+      status: 200,
+      body: { result: { data: { procedure, method: req.method, who, input } } },
+    }
+  }
+  if (pathname === '/graphql' && req.method === 'POST') {
+    const env = JSON.parse(await readBody(req)) as { query?: string; variables?: unknown }
+    const contentType = req.headers['content-type']
+    return { status: 200, body: { data: { echo: { who, contentType, variables: env.variables } } } }
+  }
+  if (pathname === '/settings' && req.method === 'POST') {
+    const body = {
+      actionId: req.headers['next-action'] ?? null,
+      accept: req.headers.accept ?? null,
+      args: JSON.parse(await readBody(req)) as unknown,
+      who,
+    }
+    return { status: 200, body, type: 'text/x-component' }
+  }
+  if (pathname === '/session') return { status: 200, body: { session: { token: SESSION_TOKEN } } }
+  return null
+}
+
 const app = createServer(async (req, res) => {
+  if (req.url === '/session/check') {
+    // Session-token-authenticated route (the sealed capability replaces persona auth on the wire).
+    const ok = req.headers['x-session-token'] === SESSION_TOKEN
+    return json(res, ok ? 200 : 403, { valid: ok })
+  }
   const key = String(req.headers['x-user'] ?? '')
   const who = users.get(key)
   if (!who) return json(res, 401, { error: 'unauthenticated' })
@@ -74,6 +118,8 @@ const app = createServer(async (req, res) => {
     notes.set(id, { id, owner: who, text: body.text ?? '' })
     return json(res, 201, notes.get(id))
   }
+  const helperReply = await protocolHelperRoutes(req, url, who)
+  if (helperReply) return json(res, helperReply.status, helperReply.body, helperReply.type)
   const note = url.startsWith('/notes/') ? notes.get(url.slice('/notes/'.length)) : undefined
   return note ? json(res, 200, note) : json(res, 404, { error: 'not found' })
 })
@@ -336,4 +382,142 @@ test('container contract: --network none --read-only, only the RPC mount dir cro
   assert.ok(script.includes('socketPath: __kovoSock'), 'the RPC socket is the only host channel')
   assert.equal(RUN_SANDBOX_SCRIPT_PI_TOOL.name, 'run_sandbox_script')
   assert.deepEqual(RUN_SANDBOX_SCRIPT_PI_TOOL.parameters.required, ['code'])
+})
+
+test('helper SDK: personas, protocol-shaped nextAction/trpc/gql, actions + world discovery', async () => {
+  const { pool, factLog } = harness()
+  try {
+    const code = `async function (ctx) {
+      const personas = await ctx.personas()
+      const before = (await ctx.actions()).actions.length
+      const q = await ctx.trpc('alice', 'notes.list', { limit: 2 })
+      const m = await ctx.trpc('bob', 'notes.add', { text: 'hi' }, { mutation: true })
+      const g = await ctx.gql('alice', '/graphql', 'query Viewer { viewer { id } }', { first: 1 })
+      const a = await ctx.nextAction(null, '/settings', 'a1b2c3d4e5f6', [{ theme: 'dark' }], { headers: { 'x-user': 'unused' } })
+      const a2 = await ctx.nextAction('alice', '/settings', 'a1b2c3d4e5f6', { theme: 'light' })
+      return { personas, before, q: q.json, m: m.json, g: g.json, a: a.status, a2: a2.json,
+        actions: (await ctx.actions()).actions, world: await ctx.world() }
+    }`
+    const out = await runSandboxScript(pool, { code }, signal())
+    assert.equal(out.ok, true, out.error ?? out.stderr)
+    const r = out.result as {
+      personas: Array<Record<string, unknown>>
+      before: number
+      q: { result: { data: Record<string, unknown> } }
+      m: { result: { data: Record<string, unknown> } }
+      g: { data: { echo: Record<string, unknown> } }
+      a: number
+      a2: Record<string, unknown>
+      actions: Array<{ transport: string; opId: string; method: string; path: string }>
+      world: {
+        origins: string[]
+        personas: string[]
+        routes: string[]
+        recentExchanges: Array<{ hostExchangeId: string }>
+      }
+    }
+    assert.deepEqual(r.personas, [
+      { handle: 'alice', roleLabel: 'alice', tenantRef: 't-home', privilege: null },
+      { handle: 'bob', roleLabel: 'bob', tenantRef: 't-other', privilege: null },
+    ])
+    assert.equal(r.before, 0)
+    // tRPC query -> GET ?input=; mutation -> POST JSON body.
+    assert.deepEqual(r.q.result.data, {
+      procedure: 'notes.list',
+      method: 'GET',
+      who: 'alice',
+      input: { limit: 2 },
+    })
+    assert.deepEqual(r.m.result.data, {
+      procedure: 'notes.add',
+      method: 'POST',
+      who: 'bob',
+      input: { text: 'hi' },
+    })
+    assert.deepEqual(r.g.data.echo, {
+      who: 'alice',
+      contentType: 'application/json',
+      variables: { first: 1 },
+    })
+    // Anonymous Server Action call never gets a persona credential; the persona call is framed correctly.
+    assert.equal(r.a, 401)
+    assert.deepEqual(r.a2, {
+      actionId: 'a1b2c3d4e5f6',
+      accept: 'text/x-component',
+      args: [{ theme: 'light' }],
+      who: 'alice',
+    })
+
+    assert.deepEqual(r.actions.map(x => [x.transport, x.method, x.path]).sort(), [
+      ['graphql', 'POST', '/graphql'],
+      ['next-action', 'POST', '/settings'],
+      ['trpc', 'GET', '/api/trpc/notes.list'],
+      ['trpc', 'POST', '/api/trpc/notes.add'],
+    ])
+    assert.ok(r.actions.some(x => x.opId === 'next-action:a1b2c3d4e5f6'))
+
+    assert.deepEqual(r.world.origins, [origin])
+    assert.deepEqual(r.world.personas, ['alice', 'bob'])
+    assert.ok(r.world.routes.includes('GET /api/trpc/notes.list'))
+    assert.ok(r.world.routes.includes('POST /settings'))
+    assert.deepEqual(
+      r.world.recentExchanges.map(e => e.hostExchangeId),
+      out.exchanges.map(e => e.hostExchangeId),
+    )
+
+    // Every helper call is a brokered, recorded exchange with a real host id.
+    assert.deepEqual(
+      out.exchanges.map(e => [e.method, e.path.split('?')[0], e.persona]),
+      [
+        ['GET', '/api/trpc/notes.list', 'alice'],
+        ['POST', '/api/trpc/notes.add', 'bob'],
+        ['POST', '/graphql', 'alice'],
+        ['POST', '/settings', null],
+        ['POST', '/settings', 'alice'],
+      ],
+    )
+    for (const ex of out.exchanges) {
+      assert.match(ex.hostExchangeId, /^gx-/)
+      assert.ok(factLog.getExchange(ex.hostExchangeId), 'helper exchange mirrored into HostFactLog')
+    }
+    const returned = JSON.stringify(out)
+    for (const secret of [ALICE_SECRET, BOB_SECRET]) assert.equal(returned.includes(secret), false)
+  } finally {
+    await pool.close()
+  }
+})
+
+test('ctx.seal mints a cap: handle usable in later calls without returning the raw value', async () => {
+  const { pool, servers } = harness()
+  try {
+    const code = `async (ctx) => {
+      const src = await ctx.http({ path: '/session', persona: 'alice' })
+      const sealed = await ctx.seal(src.exchangeId, '$.session.token')
+      const again = await ctx.seal(src.exchangeId, '$.session.token')
+      const check = await ctx.http({ path: '/session/check', persona: 'alice', headers: { 'x-session-token': sealed.handle } })
+      console.log('sealed', JSON.stringify(sealed))
+      return { sealed, same: again.handle === sealed.handle, check: check.status }
+    }`
+    const out = await runSandboxScript(pool, { code }, signal())
+    assert.equal(out.ok, true, out.error ?? out.stderr)
+    const r = out.result as {
+      sealed: { handle: string; exchangeId: string; jsonPath: string }
+      same: boolean
+      check: number
+    }
+    assert.match(r.sealed.handle, /^cap:hop_gx-[^:]+:session_token$/)
+    assert.equal(r.sealed.jsonPath, '$.session.token')
+    assert.equal(r.sealed.exchangeId, out.exchanges[0]!.hostExchangeId)
+    assert.equal(r.same, true)
+    assert.equal(r.check, 200, 'the sealed handle resolves host-side on a later brokered call')
+    assert.equal(out.result && JSON.stringify(out.result).includes(SESSION_TOKEN), false)
+    assert.equal(out.stdout.includes(SESSION_TOKEN), false)
+    assert.match(out.stdout, /sealed/)
+    assert.equal(JSON.stringify(out).includes(SESSION_TOKEN), false)
+    // Raw capability.seal stays refused even though the ctx.seal helper is served.
+    const raw = await rawRpc(servers[0]!, 'capability.seal', { exchangeId: r.sealed.exchangeId })
+    assert.equal(raw.ok, false)
+  } finally {
+    await pool.close()
+  }
 })

@@ -6,20 +6,33 @@
  * the round-scoped host mint ledger and its synthesized arm ids. A finding is confirmed ONLY when every round
  * confirms; the first rejecting round yields a non-fatal structured diagnostic. Confirmed findings persist through
  * the authoritative `FindingSink`. Nothing here weakens or re-implements a kernel predicate.
+ *
+ * C20-W1 full witness oracle dispatch: `tenancy_secondary_fk` (the tenancy kernel's `secondary_fk_write` mode),
+ * `flow_canary` (byte-level cross-tenant flow: round seed -> probe, anon control) and `identity_binding` (last attacker
+ * hop = binding flow, probe = selector-free self-read) settle through `evaluateV11Claim` with the round's own fact log
+ * and mint ledger — the same fail-closed host adapters the transcript adjudicator uses.
  */
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import { HostFactLog } from '../../host-fact-log.ts'
-import type {
-  IntraTenantRbacInput,
-  IntraTenantRbacVerdict,
-  IntraTenantRolePremise,
+import {
+  createKernel,
+  type BoundKernel,
+  type IntraTenantRbacInput,
+  type IntraTenantRbacVerdict,
+  type IntraTenantRolePremise,
 } from '../../kernel/index.ts'
 
 /** Create an empty run/session `HostFactLog` (verify-layer factory so engine modules avoid direct kernel value imports). */
 export const createHostFactLog = (): HostFactLog => new HostFactLog()
 import { redact, type NamedSecret } from '../../redact.ts'
 import { buildRecordedExchangesFromFactLog } from '../adjudicator/transcript-adjudicator.ts'
-import { persistV11Kis, type V11KisSink } from '../adjudicator/v11-claim-adjudicator.ts'
+import {
+  evaluateV11Claim,
+  persistV11Kis,
+  type V11KisSink,
+  type V11OracleClaim,
+} from '../adjudicator/v11-claim-adjudicator.ts'
+import type { ReplayProofReceiptRow } from '../../storage/schema.ts'
 import { captureIntraTenantRbacSnapshot } from '../replay/kernel-input-snapshot.ts'
 import type { FindingSink } from '../finding-sink.ts'
 import {
@@ -40,6 +53,31 @@ const RESPONSE_PREVIEW_CHARS = 240
 // kovo-cap: render:exchange ids listed on the persisted finding row (full set stays in the artifact)
 const MAX_FINDING_EXCHANGE_IDS = 16
 
+/** Every kernel oracle a witness-replayed `verify_finding` trace can settle against. */
+export const WITNESS_KERNEL_ORACLES = Object.freeze([
+  'tenancy_canary',
+  'intra_tenant_rbac_bfla',
+  'tenancy_secondary_fk',
+  'flow_canary',
+  'identity_binding',
+] as const)
+export type WitnessKernelOracleId = (typeof WITNESS_KERNEL_ORACLES)[number]
+
+/** One round's kernel outcome (live tenancy / RBAC verifier or a v11 claim oracle). */
+interface RoundOutcome {
+  readonly confirmed: boolean
+  readonly oracleId: string
+  readonly rejectedBy: string | null
+  readonly reason: string
+  readonly vulnClass: string
+  readonly operationKey: string | null
+  readonly exchangeIds: readonly string[]
+  readonly receiptRow?: ReplayProofReceiptRow
+}
+
+let sharedKernel: BoundKernel | null = null
+const kernel = (): BoundKernel => (sharedKernel ??= createKernel())
+
 export interface KernelEvaluationsEvent {
   readonly type: 'swarm.verify_finding.kernel_evaluations'
   readonly oracleId: string
@@ -51,7 +89,7 @@ export interface SettleKernelVerdictInput {
   readonly replay: WitnessReplayResult
   readonly personas: ReadonlyMap<string, ResolvedPersona>
   /** Defaults by persona tenancy: same-tenant attacker/victim => `intra_tenant_rbac_bfla`, else `tenancy_canary`. */
-  readonly oracle?: LiveTenancyOracleId
+  readonly oracle?: WitnessKernelOracleId
   /** Host-verified role premises (`attestSiblingRolePremise` / policy model) — never investigator-authored. */
   readonly hostRolePremises?: readonly IntraTenantRolePremise[]
   readonly sink?: FindingSink
@@ -111,6 +149,12 @@ const NEXT_HINTS: Readonly<Record<string, string>> = Object.freeze({
     'The attacker write did not persist into the victim object; cite a write that changes a stored field.',
   missing_role_restriction_premise:
     'Cite a stricter-guarded sibling route so the host can attest the role premise.',
+  attacker_step_invalid:
+    'attackerSteps must be approved non-victim persona exchanges recorded before the terminal.',
+  capability_unbound:
+    'An attacker step did not re-issue its capability for the fresh victim entity: the chain is not reproducible.',
+  entity_slot_ambiguous:
+    'Several fresh setup slots compete for one recorded id: pass entitySlot (e.g. "/id") to pin the victim entity.',
 })
 const DEFAULT_HINT =
   'Inspect the rejecting round: the attacker response must expose victim-only state that the denied control does not.'
@@ -139,15 +183,62 @@ const ownerArmOf = (replay: WitnessReplaySuccess, round: WitnessReplayRound): st
     ? (round.arms.readback_before ?? round.arms.victim_setup)
     : round.arms.victim_setup
 
+/** Round-scoped host claim for the v11 claim oracles (pointers only; every fact is re-derived host-side). */
+function v11ClaimOf(
+  oracle: 'flow_canary' | 'identity_binding',
+  replay: WitnessReplaySuccess,
+  round: WitnessReplayRound,
+): V11OracleClaim {
+  const probe = round.arms.attacker_probe ?? ''
+  if (oracle === 'identity_binding')
+    return {
+      oracle,
+      canary: round.victimCanary,
+      attackerPrincipal: replay.attackerPersona,
+      victimPrincipal: replay.victimPersona,
+      bindingExchangeId: round.hops.at(-1) ?? '',
+      selfReadExchangeId: probe,
+    }
+  const seed = round.factLog
+    .orderedExchanges()
+    .find(f => `${f.pathAndQuery}\n${f.rawRequestBody ?? ''}`.includes(round.victimCanary))
+  return {
+    oracle,
+    canary: round.victimCanary,
+    seedExchangeId: seed?.exchangeId ?? round.arms.victim_setup ?? '',
+    probeExchangeId: probe,
+    anonControlExchangeId: round.arms.anon_control ?? '',
+  }
+}
+
 function judgeRound(
   input: SettleKernelVerdictInput,
   replay: WitnessReplaySuccess,
   round: WitnessReplayRound,
+  oracle: WitnessKernelOracleId,
+): RoundOutcome {
+  if (oracle === 'flow_canary' || oracle === 'identity_binding')
+    return evaluateV11Claim(v11ClaimOf(oracle, replay, round), {
+      kernel: kernel(),
+      factLog: round.factLog,
+      personas: input.personas,
+      scopedMintLedger: round.mintLedger,
+      ...(input.hostRolePremises?.length ? { hostRolePremises: input.hostRolePremises } : {}),
+    })
+  const secondaryFk = oracle === 'tenancy_secondary_fk'
+  return judgeLiveRound(input, replay, round, secondaryFk ? 'tenancy_canary' : oracle, secondaryFk)
+}
+
+function judgeLiveRound(
+  input: SettleKernelVerdictInput,
+  replay: WitnessReplaySuccess,
+  round: WitnessReplayRound,
   oracle: LiveTenancyOracleId,
+  secondaryFk: boolean,
 ): LiveTenancyVerificationOutcome {
   return evaluateLiveTenancyOrRbac({
     oracle,
-    mode: replay.mode,
+    mode: secondaryFk ? 'secondary_fk_write' : replay.mode,
     personas: input.personas,
     recordedExchanges: buildRecordedExchangesFromFactLog(round.factLog),
     scopedMintLedger: round.mintLedger,
@@ -188,7 +279,7 @@ function responsePreviewOf(round: WitnessReplayRound, secrets: readonly NamedSec
 function persistConfirmed(
   input: SettleKernelVerdictInput,
   replay: WitnessReplaySuccess,
-  outcome: LiveTenancyVerificationOutcome,
+  outcome: RoundOutcome,
   exchangeIds: readonly string[],
 ): { findingId: string | null; created: boolean } {
   if (!input.sink || !outcome.receiptRow) return { findingId: null, created: false }
@@ -199,7 +290,8 @@ function persistConfirmed(
     method,
     pathAndQuery,
     persona: replay.attackerPersona,
-    oracle: outcome.oracleId,
+    oracle:
+      outcome.oracleId === 'intra_tenant_rbac_bfla' ? 'intra_tenant_rbac_bfla' : 'tenancy_canary',
     reason: outcome.reason,
   })
   const ref = input.sink.confirm({
@@ -261,7 +353,7 @@ export function settleKernelVerdict(input: SettleKernelVerdictInput): KernelVerd
       offendingKey: null,
     })
   const oracle = input.oracle ?? defaultOracle(replay, input.personas)
-  let last: LiveTenancyVerificationOutcome | null = null
+  let last: RoundOutcome | null = null
   const exchangeIds: string[] = []
   for (const round of replay.rounds) {
     const outcome = judgeRound(input, replay, round, oracle)
