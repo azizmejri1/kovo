@@ -177,6 +177,47 @@ export interface ComputeExprChallengeArm {
   readonly expressionSyntax: string
   readonly expectedOutput: string
   readonly exchange: CustodyExchange
+  /** Rendered expression carrier actually sent (custom-dialect templates); defaults to `expressionSyntax`. */
+  readonly expressionCarrier?: string
+}
+
+const EXPR_PLACEHOLDERS: readonly string[] = ['{{expr}}', '{{operandA}}', '{{operandB}}']
+
+function templateLeaves(v: unknown, into: string[]): string[] {
+  if (typeof v === 'string') into.push(v)
+  else if (Array.isArray(v)) for (const x of v) templateLeaves(x, into)
+  else if (v && typeof v === 'object') for (const x of Object.values(v)) templateLeaves(x, into)
+  return into
+}
+
+/**
+ * The expression carrier a probe template actually sends: the span of the first template string from its first to its
+ * last expression placeholder, rendered with the challenge (`{{expr}}` / `{{operandA}}` / `{{operandB}}`). Falls back
+ * to `expressionSyntax` when no single span carries both operands (an oversize span fails closed in the kernel).
+ */
+export function renderedExpressionCarrier(
+  probeTemplate: unknown,
+  ch: { readonly operandA: number; readonly operandB: number; readonly expressionSyntax: string },
+): string {
+  const [a, b] = [String(ch.operandA), String(ch.operandB)]
+  const values: Readonly<Record<string, string>> = {
+    '{{expr}}': ch.expressionSyntax,
+    '{{operandA}}': a,
+    '{{operandB}}': b,
+  }
+  for (const leaf of templateLeaves(probeTemplate, [])) {
+    const hits = EXPR_PLACEHOLDERS.flatMap(p => {
+      const at = leaf.indexOf(p)
+      return at < 0 ? [] : [[at, leaf.lastIndexOf(p) + p.length] as const]
+    })
+    if (hits.length === 0) continue
+    const start = Math.min(...hits.map(h => h[0]))
+    const end = Math.max(...hits.map(h => h[1]))
+    let span = leaf.slice(start, end)
+    for (const [needle, value] of Object.entries(values)) span = span.split(needle).join(value)
+    if (span.includes(a) && span.includes(b)) return span
+  }
+  return ch.expressionSyntax
 }
 
 /** Expression construct family (`prove.injection`) -> compute-expr vuln class (`expression` / `sqli` evaluate code). */
@@ -192,7 +233,7 @@ export function computeExprCustodyRequest(args: {
   readonly challenges: readonly [ComputeExprChallengeArm, ComputeExprChallengeArm]
 }): NonAuthzCustodyRequest {
   const arm = (c: ComputeExprChallengeArm) => ({
-    expr: c.expressionSyntax,
+    expr: c.expressionCarrier ?? c.expressionSyntax,
     factors: [String(c.operandA), String(c.operandB)] as const,
     expected: c.expectedOutput,
     exchange: c.exchange,
@@ -229,9 +270,13 @@ export function queryDiffCustodyRequest(args: {
   }
 }
 
-/** Boolean-differential vuln class hint -> query-differential vuln class (SQL boolean unless NoSQL is named). */
+/**
+ * Boolean-differential vuln class hint -> query-differential vuln class. `sqli_error` stays error-class (its false arm
+ * must surface an error outcome); NoSQL names map to `nosqli`; everything else is SQL boolean.
+ */
 export function queryDiffVulnClassOf(hint: string | undefined): QueryDiffVulnClass {
   const h = (hint ?? '').trim().toLowerCase()
+  if (h === 'sqli_error') return 'sqli_error'
   return h === 'nosqli' || h === 'nosql_injection' ? 'nosqli' : 'sqli_boolean'
 }
 

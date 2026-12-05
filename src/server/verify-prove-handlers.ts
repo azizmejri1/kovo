@@ -47,6 +47,7 @@ import {
   dispatchNonAuthzCustody,
   queryDiffCustodyRequest,
   queryDiffVulnClassOf,
+  renderedExpressionCarrier,
   timingDoseCustodyRequest,
 } from './verify/inline/non-authz-dispatch.ts'
 
@@ -566,7 +567,10 @@ export async function handleProveInjection(host: ProveHandlerHost, args: Record<
       vulnClass: computeExprVulnClassOf(family),
       benignLiteral: paramMapFromArmArgs(controlArgs)[parity1.differingParam] ?? '',
       control: custodyEx(control),
-      challenges: [{ ...ch1, exchange: custodyEx(probe1) }, { ...ch2, exchange: custodyEx(probe2) }],
+      challenges: [
+        { ...ch1, expressionCarrier: renderedExpressionCarrier(rawProbe, ch1), exchange: custodyEx(probe1) },
+        { ...ch2, expressionCarrier: renderedExpressionCarrier(rawProbe, ch2), exchange: custodyEx(probe2) },
+      ],
     }))
     const missing = new Set<string>()
     if (!all2xx) missing.add('control_and_probe_2xx')
