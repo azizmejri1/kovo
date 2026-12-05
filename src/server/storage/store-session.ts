@@ -1,47 +1,33 @@
 /**
- * Shared SQLite `DbSession` infrastructure, domain row types, pagination/retry/JSON helpers,
- * disk artifact layout helpers, and cascade-aware run cleanup primitives shared across
- * `store-projects.ts`, `store-runs.ts`, `store-findings.ts`, and the `Store` facade.
+ * Store-owned session facade. Re-exports the shared `DbSession` row/DTO types, disk artifact
+ * layout, tenant isolation helpers, and row helpers from the cohesive `store-session-*.ts`
+ * leaves, and owns every raw SQLite write path: schema migrations, the connection factory, and
+ * the concrete `StoreSession` (exchange batch inserts, idempotent operations, messages, run row
+ * deletion) atop the `StoreSessionCore` -> `StoreSessionArtifacts` class chain. Also owns the
+ * FTS/retention tunables, secret-metadata sanitization, and untested-coverage synthesis.
  *
  * Strictly leaf-level within the store layer: never imports `store.ts` or any domain repository.
  */
 import { createHash, randomUUID } from 'node:crypto'
-import type { EventEmitter } from 'node:events'
-import {
-  chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, rmdirSync, unlinkSync, writeFileSync,
-} from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { chmodSync, existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { and, eq } from 'drizzle-orm'
-import type { drizzle } from 'drizzle-orm/node-sqlite'
-import type {
-  Candidate,
-  CheckCoverage,
-  EvidenceSummary,
-  Finding,
-  PublicPersona,
-  SelectedChecks,
-} from '../../domain.ts'
-import type { DeclarativeReplaySpec } from '../../replay-spec.ts'
-import { suppliedResponseLabel } from '../../report-summary.ts'
-import type {
-  FindingProvenance,
-  FindingVerificationClass,
-} from '../../report-summary.ts'
+import type { Candidate, CheckCoverage, SelectedChecks } from '../../domain.ts'
 import { accessPolicyReviews } from '../access-policy-checks.ts'
-import { resolveSafetyConfig } from '../core/config/index.ts'
-import {
-  collectDirectArtifactIdsForRun,
-  filterUnreferencedDirectArtifactIds,
-} from '../evidence-citations.ts'
 import { isSafeMetadataPath, redact, secretMatchKinds } from '../redact.ts'
 import type { NamedSecret, SecretMatch } from '../redact.ts'
 import { responseReview } from '../response-checks.ts'
-import type { RunEventDto } from '../../shared/run-events.ts'
-import { DbContext, withBusyRetry } from './db-context.ts'
-import { RunEventSink } from './run-events.ts'
-import type { ReplayProofReceiptRow } from './schema.ts'
+import { withBusyRetry } from './db-context.ts'
 import * as tables from './schema.ts'
+import { StoreSessionArtifacts } from './store-session-artifacts.ts'
+import type {
+  DbSession,
+  FtsMode,
+  PendingExchangeWrite,
+  ProjectSpec,
+  ProjectSpecSummary,
+} from './store-session-types.ts'
 
 export {
   assertConfirmedVerificationClass,
@@ -50,6 +36,108 @@ export {
   safeJsonParse,
   verificationClassForFinding,
 } from '../core/ports/store-primitives.ts'
+export type {
+  AgentScriptProofRecord,
+  ApiDependencyRow,
+  AppendTenantAuditLogInput,
+  ApprovalLeaseRow,
+  ApprovalRequest,
+  Assignment,
+  BenchmarkRunRow,
+  BoardMemberRow,
+  BoardMessageRow,
+  BrokerExchange,
+  CanaryRow,
+  ChainStep,
+  ConfirmationBackingKind,
+  ConfirmationEvidence,
+  CoverageEntry,
+  DbSession,
+  EndpointParamRow,
+  EndpointRow,
+  Evidence,
+  ExchangeSummary,
+  Fact,
+  FactKind,
+  FindingProvenanceOptions,
+  FtsMode,
+  GraphDigest,
+  GraphEdge,
+  JsonValue,
+  LabContainerRow,
+  LabTelemetryRow,
+  MessageRow,
+  PaginationOptions,
+  PatchProposal,
+  PendingExchangeWrite,
+  Project,
+  ProjectSpec,
+  ProjectSpecSummary,
+  PruneExchangesOptions,
+  PruneExchangesResult,
+  PruneOptions,
+  PruneResult,
+  RawTenantAuditRow,
+  RecoveryReport,
+  ReplaySpecRow,
+  ReportRow,
+  ResourceSampleTableRow,
+  RetestRun,
+  Run,
+  RunDetailOptions,
+  RunEventPayload,
+  RunShellIndexEntry,
+  RunShellSummary,
+  SastRun,
+  SecondOrderCanaryRow,
+  SerializableFact,
+  SerializableReplaySpecRow,
+  StoreDb,
+  StoreFootprint,
+  StoreSessionConfig,
+  SurfaceProbe,
+  TenantAuditLogEntry,
+  TenantAuditOutcome,
+  ThreatModel,
+  WorkspaceProjectLatestRun,
+  WorkspaceProjectSummary,
+  WorkspaceRecentRunSummary,
+  WorkspaceRow,
+  WorkspaceSummary,
+} from './store-session-types.ts'
+export {
+  TenantIsolationError,
+  TenantScopedSession,
+  computeTenantAuditHash,
+  normalizeTenantId,
+} from './store-session-tenant.ts'
+export {
+  assessmentAssignments,
+  dataDirectory,
+  evidenceTitle,
+  inconclusiveReasons,
+  inventoryTitle,
+  normalizeFactKind,
+  proofColumns,
+  proofRecordOf,
+  reportAccessOperation,
+} from './store-session-rows.ts'
+export {
+  artifactBucket,
+  artifactShardFile,
+  boundedArtifactSize,
+  capUtf8Bytes,
+  cleanupRunFilesOnDisk,
+  isSafePathSegment,
+  readArtifactFileOnDisk,
+  safeFileSize,
+  tenantBlobFile,
+  tenantBlobSegment,
+  writeArtifactFileOnDisk,
+} from './store-session-files.ts'
+export {
+  isDeadRunFkError,
+} from './store-session-core.ts'
 
 /** Local SQLite schema stamp (`PRAGMA user_version`), independent of Drizzle migrations. */
 export const STORE_SCHEMA_VERSION = 13
@@ -192,48 +280,6 @@ export function replayVerdictConfirmsRuntime(verdict: string | null | undefined)
   return verdict === 'confirmed'
 }
 
-/** Where a runtime_confirmed finding's persisted proof currently lives. */
-export interface ConfirmationEvidence {
-  /** True only when the persisted evidence satisfies the oracle for the claimed class. */
-  backed: boolean
-  /** True when a persisted spec verdict explicitly contradicts the confirmed claim. */
-  contradicted: boolean
-  kind: 'spec' | 'receipt' | 'baseline' | 'floor_artifact' | 'none'
-  verdict: string | null
-  replaySpecId: string | null
-}
-
-/** Authorized host/verifier backing kinds that may establish `verifiedInline` / `runtime_confirmed`. */
-export type ConfirmationBackingKind =
-  | 'inline_verifier'
-  | 'floor_engine'
-  | 'oob_receipt'
-  | 'baseline'
-  | 'verifier_receipt'
-  | 'harness_assisted'
-
-export interface FindingProvenanceOptions {
-  /** Explicit attribution. `floor` is reserved for the deterministic floor's own confirmations. */
-  provenance?: FindingProvenance
-  /** Findings/primitives this chain was derived from; enables `chain_from_floor` attribution. */
-  parentFindingIds?: readonly string[]
-  /** Explicit verification class; confirmed + non-runtime is rejected by the store. */
-  verificationClass?: FindingVerificationClass
-  /** Explicit host/verifier backing kind (`harness_assisted` is always refused for confirmed writes). */
-  backingKind?: ConfirmationBackingKind
-  /** When true, require a verifier-issued receipt or authorized host backing kind (no bare diff). */
-  requireReceiptOrBackingKind?: boolean
-}
-
-/**
- * Full-body FTS5 indexing modes (v6.2):
- * - `off`     — no FTS rows are written; `searchExchanges` uses the bounded LIKE fallback.
- * - `preview` — default. Index the stored redacted preview (<= 8 KiB/column) and cap the indexed
- *               body text at `ftsMaxBodyBytes`, preserving pre-v6 search behaviour.
- * - `full`    — index the whole redacted body up to `ftsMaxBodyBytes` (operator opt-in; refused
- *               above `maxFullFtsDbBytes` unless explicitly forced).
- */
-export type FtsMode = 'off' | 'preview' | 'full'
 
 export const ftsModes: readonly FtsMode[] = ['off', 'preview', 'full']
 export const DEFAULT_FTS_MODE: FtsMode = 'preview'
@@ -273,432 +319,7 @@ export class FtsModeRefusedError extends Error {
   }
 }
 
-export interface PruneExchangesOptions {
-  runId: string
-  /** Delete exchanges older than this many milliseconds (relative to `now`). */
-  olderThanMs?: number
-  /** Always keep the newest N exchanges of the run, regardless of age. */
-  keepLatest?: number
-  /** Rows deleted per IMMEDIATE transaction batch. Default 500 (max 5,000). */
-  batchSize?: number
-  now?: number
-  /** Emit the structured `retention.pruned` note (default true; `prune()` aggregates instead). */
-  emitEvent?: boolean
-}
-
-export interface PruneExchangesResult {
-  runId: string
-  /** Exchange rows deleted. */
-  exchanges: number
-  /** FTS5 rows deleted (0 when the index was never created). */
-  ftsRows: number
-  /** Content-addressed blob files deleted (unreferenced after the row delete). */
-  blobs: number
-  /** Bytes reclaimed from deleted blob files. */
-  blobBytes: number
-  /** Number of bounded delete batches committed. */
-  batches: number
-  /** Created-at cutoff actually applied (`now - olderThanMs`), or null when age was unbounded. */
-  cutoff: number | null
-  keepLatest: number
-}
-
-export interface PruneOptions {
-  /** Age window in days applied per run. Default 14; `<= 0` disables pruning. */
-  retentionDays?: number
-  /** Always keep the newest N exchanges of every run. Default 0. */
-  keepLatest?: number
-  /** Restrict pruning to one run (default: every run). */
-  runId?: string
-  /** Skip runs that are actively executing (default true). */
-  skipActiveRuns?: boolean
-  batchSize?: number
-  now?: number
-}
-
-export interface PruneResult {
-  runs: number
-  exchanges: number
-  ftsRows: number
-  blobs: number
-  blobBytes: number
-  batches: number
-  retentionDays: number
-  keepLatest: number
-  perRun: Array<{ runId: string; exchanges: number; ftsRows: number; blobs: number; blobBytes: number }>
-}
-
-export interface StoreFootprint {
-  directory: string
-  /** `kovo.sqlite` main file size. */
-  mainDbBytes: number
-  walBytes: number
-  shmBytes: number
-  /** main + WAL + SHM. */
-  dbBytes: number
-  /** Every file under `artifacts/` (evidence + exchange blobs). */
-  artifactBytes: number
-  /** Content-addressed exchange body blobs only. */
-  blobBytes: number
-  ftsRows: number
-  exchangeRows: number
-  ftsMode: FtsMode
-  ftsMaxBodyBytes: number
-  maxFullFtsDbBytes: number
-}
-
-export type WorkspaceRow = typeof tables.workspaces.$inferSelect
-export type Run = typeof tables.runs.$inferSelect
-export type Assignment = typeof tables.assignments.$inferSelect
-export type Project = typeof tables.projects.$inferSelect
-export type ProjectSpec = typeof tables.projectSpecs.$inferSelect
-export type Evidence = typeof tables.evidence.$inferSelect
-export type ThreatModel = typeof tables.threatModels.$inferSelect
-export type ChainStep = typeof tables.chainSteps.$inferSelect
-export type Fact = typeof tables.facts.$inferSelect
-export type GraphEdge = typeof tables.graphEdges.$inferSelect
-export type GraphDigest = typeof tables.graphDigests.$inferSelect
-export type BrokerExchange = typeof tables.brokerExchanges.$inferSelect
-export type ApprovalRequest = typeof tables.approvalRequests.$inferSelect
-export type ApprovalLeaseRow = typeof tables.approvalLeases.$inferSelect
-export type ReplaySpecRow = typeof tables.replaySpecs.$inferSelect
-
-/**
- * Persisted agent-script proof (v7 M5). The receipt is the confirmation primitive: `verifyReceipt()`
- * re-derives the claim from the cited host exchanges, so a re-validation never trusts this row.
- */
-export interface AgentScriptProofRecord {
-  replaySpecId: string
-  findingId: string
-  verdict: 'confirmed' | 'dismissed' | 'inconclusive' | 'needs_review'
-  runtime: 'ts' | 'python'
-  scriptSha256: string
-  artifactId?: string | null
-  /** `{ receipt, verification }` exactly as validated at confirmation time. */
-  receipt?: ReplayProofReceiptRow | null
-  createdAt: number
-}
-
-/** Columns written for an agent-script proof (kept in one place so accessors cannot drift). */
-export function proofColumns(proof: AgentScriptProofRecord | null | undefined) {
-  if (!proof) {
-    return {
-      proofKind: null, proofVerdict: null, proofRuntime: null,
-      proofScriptSha256: null, proofArtifactId: null, proofReceipt: null,
-    }
-  }
-  return {
-    proofKind: 'agent_script' as const,
-    proofVerdict: proof.verdict,
-    proofRuntime: proof.runtime,
-    proofScriptSha256: proof.scriptSha256,
-    proofArtifactId: proof.artifactId ?? null,
-    proofReceipt: proof.receipt ?? null,
-  }
-}
-
-export function proofRecordOf(row: ReplaySpecRow): AgentScriptProofRecord | null {
-  if (row.proofKind !== 'agent_script' || !row.proofVerdict || !row.proofRuntime || !row.proofScriptSha256) return null
-  return {
-    replaySpecId: row.id,
-    findingId: row.findingId,
-    verdict: row.proofVerdict,
-    runtime: row.proofRuntime,
-    scriptSha256: row.proofScriptSha256,
-    artifactId: row.proofArtifactId ?? null,
-    receipt: row.proofReceipt ?? null,
-    createdAt: row.createdAt,
-  }
-}
-
-export type RetestRun = typeof tables.retestRuns.$inferSelect
-export type CoverageEntry = typeof tables.coverageEntries.$inferSelect
-export type CanaryRow = typeof tables.canaries.$inferSelect
-export type SastRun = typeof tables.sastRuns.$inferSelect
-export type SurfaceProbe = typeof tables.surfaceProbes.$inferSelect
-export type PatchProposal = typeof tables.patchProposals.$inferSelect
-export type ReportRow = typeof tables.reports.$inferSelect
-export type MessageRow = typeof tables.messages.$inferSelect
-export type BoardMemberRow = typeof tables.boardMembers.$inferSelect
-export type BoardMessageRow = typeof tables.boardMessages.$inferSelect
-export type EndpointRow = typeof tables.endpoints.$inferSelect
-export type EndpointParamRow = typeof tables.endpointParams.$inferSelect
-export type ApiDependencyRow = typeof tables.apiDependencies.$inferSelect
-export type SecondOrderCanaryRow = typeof tables.secondOrderCanaries.$inferSelect
-export type LabTelemetryRow = typeof tables.labTelemetry.$inferSelect
-export type LabContainerRow = typeof tables.labContainers.$inferSelect
-export type ResourceSampleTableRow = typeof tables.resourceSamples.$inferSelect
-export type BenchmarkRunRow = typeof tables.benchmarkRuns.$inferSelect
-
-export type FactKind =
-  | Fact['kind']
-  | 'tech_fingerprint'
-  | 'cve_hypothesis'
-  | 'code_audit_suspect'
-  | 'persona_resource'
-
-export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue }
-export type SerializableFact = Omit<Fact, 'data'> & { data: Record<string, JsonValue> }
-export type SerializableReplaySpecRow = Omit<ReplaySpecRow, 'spec'> & {
-  spec: {
-    version: 1
-    kind: DeclarativeReplaySpec['kind']
-    origin: string
-    title: string
-    category: string
-    cwe: string
-    severity: Finding['severity']
-    severityRationale: string
-    impact: string
-    remediation: string
-    recheckInstructions: string
-    assertionsJq: string
-    [key: string]: JsonValue
-  }
-}
-
-export interface ExchangeSummary {
-  id: string
-  assignmentId: string
-  scopeRevision: number
-  origin: string
-  finalOrigin: string
-  redirectOrigins: string[]
-  method: string
-  pathAndQuery: string
-  personaHandle: string | null
-  status: number
-  mediaType: string
-  bodyPreview: string
-  bodyArtifactId: string | null
-  bodySha256: string
-  durationMs: number
-  createdAt: number
-}
-
-export interface ProjectSpecSummary {
-  id: string
-  projectId: string
-  name: string
-  kind: ProjectSpec['kind']
-  origin: string | null
-  bytes: number
-  preview: string
-  createdAt: number
-}
-
-export interface WorkspaceProjectLatestRun {
-  id: string
-  goal: string
-  status: string
-  phase: string
-  startedAt: number
-  confirmedCount: number
-  findingCount: number
-}
-
-export interface WorkspaceProjectSummary extends Project {
-  runCount: number
-  hostCount: number
-  latestRun: WorkspaceProjectLatestRun | null
-}
-
-export interface WorkspaceRecentRunSummary {
-  id: string
-  projectId: string
-  projectName: string
-  goal: string
-  status: string
-  phase: string
-  startedAt: number
-  confirmedCount: number
-  findings: number
-}
-
-export interface WorkspaceSummary {
-  workspace: { id: string; name: string }
-  projects: WorkspaceProjectSummary[]
-  recentRuns: WorkspaceRecentRunSummary[]
-}
-
-export interface RunShellIndexEntry {
-  id: string
-  goal: string
-  status: string
-  phase: string
-  createdAt: number
-  projectId: string
-  projectName: string
-  findings: number
-}
-
-export interface RunShellSummary {
-  runs: RunShellIndexEntry[]
-  counts: {
-    exchanges: number
-    events: number
-  }
-}
-
-/** v6 pagination contract: `limit` is explicit (never silently capped); offset is stable. */
-export interface PaginationOptions {
-  limit?: number
-  offset?: number
-}
-
-export interface RunDetailOptions extends PaginationOptions {
-  /** Per-collection overrides; omitted collections inherit `limit`/`offset`. */
-  facts?: PaginationOptions
-  endpoints?: PaginationOptions
-  endpointParams?: PaginationOptions
-  exchanges?: PaginationOptions
-  evidence?: PaginationOptions
-  messages?: PaginationOptions
-  boardMessages?: PaginationOptions
-  /** Include exact SQL COUNT(*) totals for paginated collections (default: true when paging). */
-  includeTotals?: boolean
-}
-
-/** Summary returned by `Store.recover()`; persisted so startup recovery is idempotent. */
-export interface RecoveryReport {
-  pausedRuns: number
-  requeuedAssignments: number
-  resetBoardMembers: number
-  expiredApprovals: number
-  reclaimedContainers: Array<{ runId: string; containerName: string }>
-  changed: boolean
-}
-
-export interface RunEventPayload {
-  id: number
-  kind: string
-  message: string
-  detail: Record<string, unknown>
-  createdAt: number
-}
-
-export type TenantAuditOutcome = 'allowed' | 'denied' | 'tripped' | 'purged' | 'exported'
-
-export interface AppendTenantAuditLogInput {
-  tenantId: string
-  runId?: string | null
-  actor: string
-  action: string
-  resourceKind: string
-  resourceId?: string | null
-  outcome: TenantAuditOutcome
-  detail?: Record<string, unknown>
-  now?: number
-}
-
-export interface TenantAuditLogEntry {
-  seq: number
-  id: string
-  tenantId: string
-  runId: string | null
-  actor: string
-  action: string
-  resourceKind: string
-  resourceId: string | null
-  outcome: TenantAuditOutcome
-  detail: Record<string, unknown>
-  prevHash: string
-  entryHash: string
-  createdAt: number
-}
-
-export interface RawTenantAuditRow {
-  seq: number
-  id: string
-  tenant_id: string
-  run_id: string | null
-  actor: string
-  action: string
-  resource_kind: string
-  resource_id: string | null
-  outcome: string
-  detail: string
-  prev_hash: string
-  entry_hash: string
-  created_at: number
-}
-
-export class TenantIsolationError extends Error {
-  readonly code = 'TENANT_ISOLATION_DENIED'
-  readonly requestedTenant: string
-  readonly resourceTenant: string
-  readonly resourceId: string
-
-  constructor(requestedTenant: string, resourceTenant: string, resourceId: string) {
-    super(`Tenant "${requestedTenant}" is not authorized to access resource "${resourceId}".`)
-    this.name = 'TenantIsolationError'
-    this.requestedTenant = requestedTenant
-    this.resourceTenant = resourceTenant
-    this.resourceId = resourceId
-  }
-}
-
-export function computeTenantAuditHash(fields: {
-  id: string
-  tenantId: string
-  runId: string | null
-  actor: string
-  action: string
-  resourceKind: string
-  resourceId: string | null
-  outcome: string
-  detailJson: string
-  prevHash: string
-  createdAt: number
-}): string {
-  return createHash('sha256')
-    .update(
-      [
-        'kovo.tenant-audit.v1',
-        fields.prevHash,
-        fields.id,
-        fields.tenantId,
-        fields.runId ?? '',
-        fields.actor,
-        fields.action,
-        fields.resourceKind,
-        fields.resourceId ?? '',
-        fields.outcome,
-        fields.detailJson,
-        String(fields.createdAt),
-      ].join('\0'),
-      'utf8',
-    )
-    .digest('hex')
-}
-
-export function normalizeTenantId(tenantId: string): string {
-  const trimmed = tenantId.trim()
-  if (!trimmed || trimmed.length > 128 || /[\r\n\0]/.test(trimmed)) {
-    throw new Error('Invalid tenantId: must be a non-empty identifier <= 128 characters.')
-  }
-  return trimmed
-}
-
-export const inventoryTitle = 'Supplied asset inventory'
-export const reportAccessOperation = 'report-access:'
 export const untestedReason = 'Verification had no saved result when this report was created.'
-
-export function evidenceTitle(run: Run, kind: EvidenceSummary['kind'], title: string) {
-  return run.sourceMode === 'prepared' && kind === 'observation' && title === 'Observed public response'
-    ? suppliedResponseLabel : title
-}
-
-export const dataDirectory = () => resolve(resolveSafetyConfig().dataDir)
-
-export function assessmentAssignments(assignments: readonly Assignment[], assetId: string, goalRevision: number) {
-  const ordered = assignments.filter(worker => worker.assetId === assetId && worker.goalRevision === goalRevision)
-    .sort((a, b) => b.scopeRevision - a.scopeRevision || b.createdAt - a.createdAt)
-  const analysis = ordered.find(worker => worker.phase === 'threat_model' || worker.phase === 'investigation')
-  const verification = ordered.find(worker => worker.phase === 'verification' && worker.status !== 'canceled' &&
-    worker.scopeRevision >= (analysis?.scopeRevision ?? 0))
-  return { analysis, verification }
-}
 
 export function untestedCoverage(asset: Candidate, selection: SelectedChecks): CheckCoverage[] {
   const reviews = responseReview(null, undefined, selection.checks.filter(id => id !== 'access-policy'))
@@ -709,18 +330,6 @@ export function untestedCoverage(asset: Candidate, selection: SelectedChecks): C
     ...coverage, observed: null, status: 'untested',
     reason: untestedReason,
   }))
-}
-
-export function inconclusiveReasons(checks: readonly CheckCoverage[]) {
-  return new Set(checks.filter(check => check.status === 'inconclusive').map(check => check.reason))
-}
-
-export function normalizeFactKind(kind: FactKind): Fact['kind'] {
-  if (kind === 'tech_fingerprint') return 'config'
-  if (kind === 'cve_hypothesis') return 'note'
-  if (kind === 'code_audit_suspect') return 'policy_gap'
-  if (kind === 'persona_resource') return 'object_ref'
-  return kind
 }
 
 export function toSpecSummary(spec: ProjectSpec): ProjectSpecSummary {
@@ -770,35 +379,9 @@ export function sanitizeSecretMatches(
   return out
 }
 
-/** One queued exchange write; `row` is fully redacted and safe to persist at flush time. */
-export interface PendingExchangeWrite {
-  row: typeof tables.brokerExchanges.$inferInsert
-  /** Bounded body text for the FTS row (`preview` body or capped full body); null when FTS is off. */
-  ftsBody: string | null
-  eventMessage: string
-  eventDetail: Record<string, unknown>
-}
-
-/** Best-effort file size (0 when absent). */
-export function safeFileSize(path: string): number {
-  try {
-    const info = lstatSync(path)
-    return info.isFile() ? info.size : 0
-  } catch {
-    return 0
-  }
-}
-
 export function clampInteger(value: number, min: number, max: number): number {
   const numeric = Number.isFinite(value) ? value : min
   return Math.round(Math.min(max, Math.max(min, numeric)))
-}
-
-/** Cap a string at `maxBytes` of UTF-8 without splitting a code point mid-sequence. */
-export function capUtf8Bytes(text: string, maxBytes: number): string {
-  if (text.length === 0) return text
-  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
-  return Buffer.from(text, 'utf8').subarray(0, Math.max(0, maxBytes)).toString('utf8')
 }
 
 /** Default SQLite `busy_timeout` (ms) enforced across all Store and auxiliary SQLite connections. */
@@ -877,83 +460,6 @@ export function openSqliteDatabase(
   }
 }
 
-/** Safe single filesystem segment for a tenant's partitioned blob namespace. */
-export function tenantBlobSegment(tenantId: string): string {
-  const normalized = normalizeTenantId(tenantId)
-  if (/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(normalized) && !normalized.includes('..')) {
-    return normalized
-  }
-  return `t_${createHash('sha256').update(normalized, 'utf8').digest('hex').slice(0, 32)}`
-}
-
-/** Partitioned content-addressed blob path: `artifacts/<tenantId>/blobs/<bucket>/<blobId>.txt`. */
-export function tenantBlobFile(directory: string, tenantId: string, blobId: string): string {
-  return join(directory, 'artifacts', tenantBlobSegment(tenantId), 'blobs', artifactBucket(blobId), blobId + '.txt')
-}
-
-/** True when a single path segment contains no traversal or separator characters. */
-export function isSafePathSegment(segment: string): boolean {
-  return Boolean(segment) && !segment.includes('..') && !/[\\/\0]/.test(segment)
-}
-
-/** Deterministic 2-hex shard for artifact paths: `artifacts/<runId>/<bucket>/<id>.txt`. */
-export function artifactBucket(id: string): string {
-  return createHash('sha256').update(id).digest('hex').slice(0, 2)
-}
-
-export function artifactShardFile(directory: string, runId: string, id: string, group?: string): string {
-  const parts = [directory, 'artifacts', runId]
-  if (group) parts.push(group)
-  parts.push(artifactBucket(id), id + '.txt')
-  return join(...parts)
-}
-
-export function writeArtifactFileOnDisk(
-  directory: string,
-  runId: string,
-  id: string,
-  content: string,
-  group?: string,
-  durable = true,
-): void {
-  const file = artifactShardFile(directory, runId, id, group)
-  mkdirSync(join(file, '..'), { recursive: true, mode: 0o700 })
-  try {
-    writeFileSync(file, content, { flag: 'wx', mode: 0o600, flush: durable })
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-  }
-}
-
-/** Read a sharded artifact, falling back to the legacy flat `artifacts/<id>.txt` layout. */
-export function readArtifactFileOnDisk(
-  directory: string,
-  runId: string,
-  id: string,
-  group?: string,
-): string | null {
-  const flat = join(directory, 'artifacts', id + '.txt')
-  if (existsSync(flat)) return readFileSync(flat, 'utf8')
-  const direct = artifactShardFile(directory, runId, id, group)
-  if (existsSync(direct)) return readFileSync(direct, 'utf8')
-  const runDir = join(directory, 'artifacts', runId)
-  const buckets = [artifactBucket(id)]
-  try {
-    for (const entry of readdirSync(runDir, { withFileTypes: true })) {
-      if (entry.isDirectory() && entry.name !== buckets[0]) buckets.push(entry.name)
-    }
-  } catch { /* no sharded artifacts yet */ }
-  for (const bucket of buckets) {
-    for (const prefix of group ? [group] : []) {
-      const candidate = join(runDir, prefix, bucket, id + '.txt')
-      if (existsSync(candidate)) return readFileSync(candidate, 'utf8')
-    }
-    const candidate = join(runDir, bucket, id + '.txt')
-    if (existsSync(candidate)) return readFileSync(candidate, 'utf8')
-  }
-  return null
-}
-
 /** Directory names directly under `artifacts/` (sharded run dirs), bounded and symlink-free. */
 export function uniqueArtifactRunDirs(directory: string): string[] {
   const out: string[] = []
@@ -966,340 +472,9 @@ export function uniqueArtifactRunDirs(directory: string): string[] {
   return out
 }
 
-/** Bounded recursive size of `artifacts/`, split into all files vs content-addressed blobs. */
-export function boundedArtifactSize(root: string): { total: number; blobs: number } {
-  const maxEntries = 50_000
-  let total = 0
-  let blobs = 0
-  let seen = 0
-  const stack: Array<{ path: string; relative: string }> = [{ path: root, relative: '' }]
-  while (stack.length > 0 && seen < maxEntries) {
-    const current = stack.pop()!
-    let entries
-    try {
-      entries = readdirSync(current.path, { withFileTypes: true })
-    } catch {
-      continue
-    }
-    for (const entry of entries) {
-      seen += 1
-      if (seen >= maxEntries) break
-      const full = join(current.path, entry.name)
-      const relative = current.relative ? `${current.relative}/${entry.name}` : entry.name
-      try {
-        const info = lstatSync(full)
-        if (info.isSymbolicLink()) continue
-        if (info.isDirectory()) {
-          stack.push({ path: full, relative })
-        } else if (info.isFile()) {
-          total += info.size
-          if (relative.includes('/blobs/') || entry.name.startsWith('blob-')) blobs += info.size
-        }
-      } catch {
-        // Best-effort accounting.
-      }
-    }
-  }
-  return { total, blobs }
-}
-
-/**
- * Identify SQLite foreign-key / deleted-run errors raised when a run (or its assignment) is
- * deleted concurrently while queued exchange writes are flushing. Genuine I/O or corruption
- * errors return false so they are never silently dropped.
- */
-export function isDeadRunFkError(error: unknown): boolean {
-  if (!error || typeof error !== 'object') return false
-  const err = error as { message?: unknown; code?: unknown; errstr?: unknown; errcode?: unknown; cause?: unknown }
-  const message = typeof err.message === 'string' ? err.message : ''
-  const errstr = typeof err.errstr === 'string' ? err.errstr : ''
-  const code = typeof err.code === 'string' ? err.code : ''
-  const errcode = typeof err.errcode === 'number' ? err.errcode : undefined
-  if (code === 'SQLITE_CONSTRAINT_FOREIGNKEY' || errcode === 787) return true
-  if (/FOREIGN KEY constraint failed/i.test(message) || /FOREIGN KEY constraint failed/i.test(errstr)) return true
-  if (/\brun not found\b/i.test(message)) return true
-  if (err.cause && err.cause !== error) return isDeadRunFkError(err.cause)
-  return false
-}
-
-export function cleanupRunFilesOnDisk(
-  directory: string,
-  runId: string,
-  sessionIds: readonly string[],
-  flatArtifactIds: readonly string[],
-  tenantBlobFiles: readonly string[] = [],
-): void {
-  if (isSafePathSegment(runId)) {
-    for (const dir of [
-      join(directory, 'artifacts', runId),
-      join(directory, 'runs', runId),
-      join(directory, 'agent-sessions', runId),
-    ]) {
-      try { rmSync(dir, { recursive: true, force: true }) } catch { /* ignore */ }
-    }
-    const safeVaultRunId = /^[A-Za-z0-9._-]{1,128}$/.test(runId)
-      ? runId
-      : runId.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 128) || 'run'
-    for (const vaultFile of new Set([`${runId}.json`, `${safeVaultRunId}.json`])) {
-      if (!isSafePathSegment(vaultFile)) continue
-      try { unlinkSync(join(directory, 'capability-vaults', vaultFile)) } catch { /* ignore */ }
-    }
-  }
-  for (const sessionId of sessionIds) {
-    if (!isSafePathSegment(sessionId)) continue
-    const base = join(directory, 'agent-sessions', `${sessionId}.sqlite`)
-    for (const file of [base, `${base}-wal`, `${base}-shm`]) {
-      try { unlinkSync(file) } catch { /* ignore */ }
-    }
-  }
-  for (const artifactId of flatArtifactIds) {
-    if (!isSafePathSegment(artifactId)) continue
-    try { unlinkSync(join(directory, 'artifacts', `${artifactId}.txt`)) } catch { /* ignore */ }
-  }
-  for (const blobPath of tenantBlobFiles) {
-    try {
-      unlinkSync(blobPath)
-      try { rmdirSync(dirname(blobPath)) } catch { /* non-empty */ }
-    } catch { /* missing or already removed */ }
-  }
-}
-
-export type StoreDb = ReturnType<typeof drizzle>
-
-/**
- * Shared persistence session passed to every domain repository (`ProjectsRepository`,
- * `RunsRepository`, `FindingsRepository`). Owns SQLite transaction nesting, queued exchange
- * flushing, event emission, workspace-scoped lookups, artifact I/O, and cascade-aware cleanup.
- */
-export interface DbSession {
-  readonly db: StoreDb
-  readonly client: DatabaseSync
-  readonly workspace: WorkspaceRow
-  readonly directory: string
-  readonly ftsMode: FtsMode
-  readonly ftsMaxBodyBytes: number
-  readonly maxFullFtsDbBytes: number
-  readonly ftsAvailable: boolean
-  readonly ftsTableExists: boolean
-  readonly txDepth: number
-  readonly isFlushing: boolean
-  /** Authoritative transaction context (BEGIN/SAVEPOINT/COMMIT + post-commit hooks). */
-  readonly dbContext: DbContext
-  /** Optional tenant boundary enforced on every project/run/blob read and write when set. */
-  readonly tenantId?: string
-  transaction<T>(fn: () => T, options?: { behavior?: 'deferred' | 'immediate' | 'exclusive' }): T
-  /**
-   * Register a post-commit side-effect (such as disk file deletion) that runs strictly AFTER
-   * the outermost SQLite `COMMIT` succeeds. Discarded automatically if the transaction or
-   * enclosing savepoint rolls back. When called outside a transaction, executes immediately.
-   */
-  afterCommit(fn: () => void): void
-  operate<Result extends { id: string }>(input: { requestId: string }, apply: () => Result): Result
-  ensureHighConcurrencyPragmas(minBusyTimeoutMs?: number): { journalMode: string; busyTimeoutMs: number }
-  flushNow(): void
-  enqueueExchange(item: PendingExchangeWrite): void
-  tableExists(table: string): boolean
-  hasCascadeSchema(): boolean
-  countRunRows(table: string, runId: string): number
-  effectiveRunTenant(runId: string): string | null
-  requireProject(projectId: string): Project
-  requireRun(runId: string): Run
-  listProjectPersonas(projectId: string): PublicPersona[]
-  event(
-    runId: string | null,
-    kind: string,
-    message: string,
-    detail?: Record<string, unknown>,
-  ): typeof tables.events.$inferSelect
-  message(
-    runId: string,
-    threadId: string,
-    role: typeof tables.messages.$inferSelect.role,
-    content: string,
-    replyTo?: string,
-    evidenceIds?: string[],
-    secrets?: readonly NamedSecret[],
-  ): string
-  onRunEvent(runId: string, fn: (event: RunEventDto) => void): () => void
-  onWake(fn: () => void): () => void
-  emitWake(): void
-  writeArtifactFile(runId: string, id: string, content: string, group?: string, durable?: boolean): void
-  readArtifactFile(runId: string, id: string, group?: string): string | null
-  writeBlob(
-    content: string,
-    secrets?: readonly NamedSecret[],
-    runId?: string,
-    durable?: boolean,
-    tenantId?: string,
-  ): { id: string; sha256: string }
-  readBlob(blobId: string, runId?: string, tenantId?: string): string
-  collectRunCleanupFiles(runId: string): { sessionIds: string[]; artifactIds: Set<string> }
-  filterUnreferencedFlatArtifacts(artifactIds: ReadonlySet<string>): string[]
-  filterUnreferencedTenantBlobs(tenantId: string, artifactIds: ReadonlySet<string>): string[]
-  deleteRunRowsInTx(runId: string, cascade?: boolean): {
-    sessionIds: string[]
-    flatArtifactIds: string[]
-    tenantBlobFiles: string[]
-  }
-  cleanupRunFilesOnDisk(
-    runId: string,
-    sessionIds: readonly string[],
-    flatArtifactIds: readonly string[],
-    tenantBlobFiles?: readonly string[],
-  ): void
-}
-
-export interface StoreSessionConfig {
-  db: StoreDb
-  client: DatabaseSync
-  /** Optional unwrapped SQLite handle for internal non-exchange lookups that must not flush queued exchanges. */
-  rawClient?: DatabaseSync
-  workspace: WorkspaceRow
-  directory: string
-  emitter: EventEmitter
-  ftsMode: FtsMode
-  ftsMaxBodyBytes: number
-  maxFullFtsDbBytes: number
-  ftsAvailable: boolean
-  ftsTableExists: boolean
-  listProjectPersonas: (projectId: string) => PublicPersona[]
-}
-
 /** Concrete `DbSession` implementation backing a single `Store` instance. */
-export class StoreSession implements DbSession {
-  readonly db: StoreDb
-  readonly client: DatabaseSync
-  private readonly rawClient: DatabaseSync
-  readonly workspace: WorkspaceRow
-  readonly directory: string
-  readonly ftsMode: FtsMode
-  readonly ftsMaxBodyBytes: number
-  readonly maxFullFtsDbBytes: number
-  readonly ftsAvailable: boolean
-  readonly ftsTableExists: boolean
-  readonly dbContext: DbContext
-  /** Authoritative run-event persistence + post-commit `RunEventDto` fan-out (unscoped; never handed to tenant sessions). */
-  readonly runEvents: RunEventSink
-  private readonly listPersonasFn: (projectId: string) => PublicPersona[]
+export class StoreSession extends StoreSessionArtifacts implements DbSession {
   private operationsHasCreatedAt: boolean | null = null
-  /** Bounded async write queue for broker exchanges (flushed by microtask/size boundary). */
-  private pendingExchanges: PendingExchangeWrite[] = []
-  private readonly exchangeAttempts = new WeakMap<PendingExchangeWrite, number>()
-  private readonly deadLetterExchanges: Array<{ item: PendingExchangeWrite; error: string; at: number }> = []
-  private flushScheduled = false
-  private _flushing = false
-  private flushError: unknown = null
-  private static readonly maxPendingExchanges = 128
-  private static readonly maxPoisonItemAttempts = 2
-  private static readonly maxDeadLetterExchanges = 256
-
-  constructor(config: StoreSessionConfig) {
-    this.db = config.db
-    this.client = config.client
-    this.rawClient = config.rawClient ?? config.client
-    this.workspace = config.workspace
-    this.directory = config.directory
-    // Preserve write ordering: never open a transaction while exchange writes are pending.
-    this.dbContext = new DbContext(this.client, { beforeOuterBegin: () => this.flushNow() })
-    this.runEvents = new RunEventSink({
-      db: this.db, workspaceId: this.workspace.id, context: this.dbContext, emitter: config.emitter,
-    })
-    this.ftsMode = config.ftsMode
-    this.ftsMaxBodyBytes = config.ftsMaxBodyBytes
-    this.maxFullFtsDbBytes = config.maxFullFtsDbBytes
-    this.ftsAvailable = config.ftsAvailable
-    this.ftsTableExists = config.ftsTableExists
-    this.listPersonasFn = config.listProjectPersonas
-  }
-
-  get txDepth(): number {
-    return this.dbContext.depth
-  }
-
-  get isFlushing(): boolean {
-    return this._flushing
-  }
-
-  listProjectPersonas(projectId: string): PublicPersona[] {
-    return this.listPersonasFn(projectId)
-  }
-
-  tableExists(table: string): boolean {
-    const row = this.client.prepare(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
-    ).get(table) as { name?: string } | undefined
-    return Boolean(row?.name)
-  }
-
-  /**
-   * Returns true when every child FK referencing `projects`, `runs`, `assignments`,
-   * `replay_specs`, or `endpoints` in the opened SQLite DB declares `ON DELETE CASCADE`
-   * (and the non-FK cascade triggers are installed). Legacy pre-cascade DBs return false and
-   * automatically use the explicit topological child-before-parent delete fallback.
-   */
-  hasCascadeSchema(): boolean {
-    const fkParents = new Set(['projects', 'runs', 'assignments', 'replay_specs', 'endpoints'])
-    const childTables = [
-      'project_assets', 'project_specs', 'personas', 'runs', 'threat_models', 'chain_steps',
-      'assignments', 'facts', 'graph_edges', 'graph_digests', 'broker_exchanges',
-      'approval_requests', 'approval_leases', 'replay_specs', 'retest_runs', 'coverage_entries',
-      'canaries', 'evidence', 'findings', 'sast_runs', 'surface_probes', 'patch_proposals',
-      'reports', 'messages', 'events', 'endpoints', 'endpoint_params', 'api_dependencies',
-      'second_order_canaries', 'lab_telemetry', 'board_members', 'board_messages',
-      'resource_samples', 'lab_containers',
-    ] as const
-    for (const table of childTables) {
-      if (!this.tableExists(table)) continue
-      const fks = this.client.prepare(`PRAGMA foreign_key_list(${table})`).all() as Array<{
-        table: string
-        on_delete: string
-      }>
-      const relevant = fks.filter(fk => fkParents.has(fk.table))
-      if (!relevant.length || relevant.some(fk => fk.on_delete.toUpperCase() !== 'CASCADE')) {
-        return false
-      }
-    }
-    const triggerNames = new Set(
-      (this.client.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'").all() as Array<{ name: string }>)
-        .map(row => row.name),
-    )
-    if (!triggerNames.has('runs_after_delete_capability_ledger')) return false
-    if (this.ftsTableExists && !triggerNames.has('runs_after_delete_fts')) return false
-    return true
-  }
-
-  /** Exact pagination totals (indexed run_id COUNT); used by `runDetail` instead of hydration. */
-  countRunRows(table: string, runId: string): number {
-    const row = this.client.prepare(`SELECT count(*) AS c FROM ${table} WHERE run_id = ?`).get(runId) as { c?: number } | undefined
-    return Number(row?.c ?? 0)
-  }
-
-  effectiveRunTenant(runId: string): string | null {
-    const row = this.rawClient.prepare(
-      `SELECT COALESCE(NULLIF(r.tenant_id, 'default'), p.tenant_id, 'default') AS effective_tenant
-       FROM runs r
-       LEFT JOIN projects p ON p.id = r.project_id
-       WHERE r.id = ? AND r.workspace_id = ?`,
-    ).get(runId, this.workspace.id) as { effective_tenant?: string | null } | undefined
-    if (!row) return null
-    return row.effective_tenant || 'default'
-  }
-
-  requireProject(projectId: string): Project {
-    const project = this.db.select().from(tables.projects).where(and(
-      eq(tables.projects.id, projectId), eq(tables.projects.workspaceId, this.workspace.id),
-    )).get()
-    if (!project) throw new Error('Project not found.')
-    return project
-  }
-
-  requireRun(runId: string): Run {
-    const run = this.db.select().from(tables.runs).where(and(
-      eq(tables.runs.id, runId), eq(tables.runs.workspaceId, this.workspace.id),
-    )).get()
-    if (!run) throw new Error('Run not found.')
-    return run
-  }
 
   /**
    * Ensure SQLite WAL mode and a `busy_timeout >= minBusyTimeoutMs` (default 15s) are active
@@ -1327,118 +502,11 @@ export class StoreSession implements DbSession {
     return { journalMode, busyTimeoutMs }
   }
 
-  /** Inspect dead-lettered poison exchange writes (diagnostics & tests). */
-  getDeadLetterExchanges(): ReadonlyArray<{ item: PendingExchangeWrite; error: string; at: number }> {
-    return this.deadLetterExchanges
-  }
-
-  private recordDeadLetter(item: PendingExchangeWrite, error: unknown): void {
-    const base = error instanceof Error ? error.message : String(error)
-    const cause = error && typeof error === 'object' && 'cause' in error
-      ? (error as { cause?: unknown }).cause
-      : undefined
-    const causeMsg = cause instanceof Error ? cause.message : typeof cause === 'string' ? cause : ''
-    const message = causeMsg && !base.includes(causeMsg) ? `${base}: ${causeMsg}` : base
-    this.deadLetterExchanges.push({ item, error: message, at: Date.now() })
-    if (this.deadLetterExchanges.length > StoreSession.maxDeadLetterExchanges) {
-      this.deadLetterExchanges.shift()
-    }
-  }
-
-  /**
-   * Durably flush every queued exchange write. Called by tests, teardown, snapshot capture and
-   * every read-after-write path (`getExchange`, `runDetail`, `searchExchanges`, report authoring).
-   * Safe to call repeatedly; a no-op when the queue is empty.
-   */
-  flushNow(): void {
-    if (this.txDepth > 0) return
-    if (this._flushing) return
-    const priorError = this.flushError
-    this.flushError = null
-    if (!this.pendingExchanges.length) {
-      if (priorError) throw priorError
-      return
-    }
-    const batch = this.pendingExchanges.splice(0, this.pendingExchanges.length)
-    this._flushing = true
-    try {
-      let begun = false
-      try {
-        // Successful flush recovers cleanly; clear any stale priorError. Events publish after COMMIT.
-        this.dbContext.write(() => { begun = true; this.applyExchangeBatch(batch) })
-      } catch (error) {
-        if (!begun) {
-          this.pendingExchanges.unshift(...batch)
-          throw error
-        }
-        // M-16 & M1: isolate per item on BOTH dead-run FK errors and non-FK poison rows so one
-        // bad row never head-of-line blocks healthy sibling writes or wedges unrelated readers.
-        const requeuedItems: PendingExchangeWrite[] = []
-        let firstError: unknown = null
-        for (const item of batch) {
-          try {
-            this.dbContext.write(() => { this.applyExchangeBatch([item]) })
-          } catch (itemError) {
-            if (isDeadRunFkError(itemError)) {
-              // Dead run / deleted assignment: drop this stale write cleanly.
-              continue
-            }
-            const msg = itemError instanceof Error ? itemError.message : String(itemError)
-            const isTransientLock = /SQLITE_BUSY|database is locked/i.test(msg)
-            const attempts = (this.exchangeAttempts.get(item) ?? 0) + 1
-            this.exchangeAttempts.set(item, attempts)
-            if (isTransientLock || attempts < StoreSession.maxPoisonItemAttempts) {
-              requeuedItems.push(item)
-              firstError ??= itemError
-            } else {
-              // Repeated non-FK poison row: dead-letter it instead of infinite head-of-line blocking.
-              this.recordDeadLetter(item, itemError)
-            }
-          }
-        }
-        if (requeuedItems.length > 0) {
-          this.pendingExchanges.unshift(...requeuedItems)
-          throw firstError ?? error
-        }
-      }
-    } finally {
-      this._flushing = false
-    }
-  }
-
-  /** Queue one fully-redacted exchange row, flushing synchronously at the bounded size boundary. */
-  enqueueExchange(item: PendingExchangeWrite): void {
-    if (this.txDepth > 0) {
-      this.applyExchangeBatch([item])
-      return
-    }
-    this.pendingExchanges.push(item)
-    if (this.pendingExchanges.length >= StoreSession.maxPendingExchanges) {
-      this.flushNow()
-      return
-    }
-    this.scheduleFlush()
-  }
-
-  private scheduleFlush(): void {
-    if (this.flushScheduled || this._flushing || this.txDepth > 0) return
-    this.flushScheduled = true
-    queueMicrotask(() => {
-      this.flushScheduled = false
-      if (!this.pendingExchanges.length || this._flushing || this.txDepth > 0) return
-      try {
-        this.flushNow()
-      } catch (error) {
-        this.flushError ??= error
-      }
-    })
-  }
-
   /**
    * Insert a batch of exchanges, their FTS rows, run/assignment request counters and audit events
    * inside one IMMEDIATE transaction. Bulk values keep a 128-exchange flush well under 50 ms.
    */
-  private applyExchangeBatch(batch: readonly PendingExchangeWrite[]): void {
+  protected applyExchangeBatch(batch: readonly PendingExchangeWrite[]): void {
     if (!batch.length) return
     const rows = batch.map(item => item.row)
     this.db.insert(tables.brokerExchanges).values(rows as typeof tables.brokerExchanges.$inferInsert[]).run()
@@ -1475,10 +543,6 @@ export class StoreSession implements DbSession {
     })))
   }
 
-  afterCommit(fn: () => void): void {
-    this.dbContext.afterCommit(fn)
-  }
-
   private hasOperationsCreatedAt(): boolean {
     if (this.operationsHasCreatedAt !== null) return this.operationsHasCreatedAt
     try {
@@ -1488,10 +552,6 @@ export class StoreSession implements DbSession {
       this.operationsHasCreatedAt = false
     }
     return this.operationsHasCreatedAt
-  }
-
-  transaction<T>(fn: () => T, options?: { behavior?: 'deferred' | 'immediate' | 'exclusive' }): T {
-    return this.dbContext.write(() => fn(), options)
   }
 
   operate<Result extends { id: string }>(input: { requestId: string }, apply: () => Result): Result {
@@ -1519,22 +579,6 @@ export class StoreSession implements DbSession {
     }, { behavior: 'immediate' })
   }
 
-  onRunEvent(runId: string, fn: (event: RunEventDto) => void): () => void {
-    return this.runEvents.subscribe(runId, fn)
-  }
-
-  onWake(fn: () => void): () => void {
-    return this.runEvents.onWake(fn)
-  }
-
-  emitWake(): void {
-    this.runEvents.wake()
-  }
-
-  event(runId: string | null, kind: string, message: string, detail: Record<string, unknown> = {}) {
-    return this.runEvents.append(runId, kind, message, detail)
-  }
-
   message(
     runId: string,
     threadId: string,
@@ -1550,157 +594,6 @@ export class StoreSession implements DbSession {
     }).onConflictDoNothing().run()
     this.runEvents.notifyMessage(runId, threadId, role)
     return id
-  }
-
-  writeArtifactFile(runId: string, id: string, content: string, group?: string, durable = true): void {
-    writeArtifactFileOnDisk(this.directory, runId, id, content, group, durable)
-  }
-
-  readArtifactFile(runId: string, id: string, group?: string): string | null {
-    return readArtifactFileOnDisk(this.directory, runId, id, group)
-  }
-
-  writeBlob(
-    content: string,
-    secrets: readonly NamedSecret[] = [],
-    runId?: string,
-    durable = true,
-    tenantId?: string,
-  ): { id: string; sha256: string } {
-    const clean = redact(content, secrets)
-    const sha256 = createHash('sha256').update(clean, 'utf8').digest('hex')
-    const id = 'blob-' + sha256
-    const resolvedTenant = tenantId !== undefined
-      ? normalizeTenantId(tenantId)
-      : (runId ? (this.effectiveRunTenant(runId) ?? 'default') : 'default')
-
-    if (resolvedTenant !== 'default' || !runId) {
-      const file = tenantBlobFile(this.directory, resolvedTenant, id)
-      mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
-      try {
-        writeFileSync(file, clean, { flag: 'wx', mode: 0o600, flush: durable })
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-      }
-    } else {
-      this.writeArtifactFile(runId, id, clean, 'blobs', durable)
-    }
-    return { id, sha256 }
-  }
-
-  readBlob(blobId: string, runId?: string, tenantId?: string): string {
-    if (!/^blob-[a-f0-9]{64}$/.test(blobId)) throw new Error('Invalid blob ID.')
-    let resolvedTenant: string
-    if (tenantId !== undefined) {
-      resolvedTenant = normalizeTenantId(tenantId)
-      if (runId) {
-        const runOwner = this.effectiveRunTenant(runId)
-        if (runOwner !== null && runOwner !== resolvedTenant) {
-          throw new TenantIsolationError(resolvedTenant, runOwner, runId)
-        }
-      }
-    } else if (runId) {
-      resolvedTenant = this.effectiveRunTenant(runId) ?? 'default'
-    } else {
-      resolvedTenant = 'default'
-    }
-
-    // 1. Tenant-partitioned content-addressed layout: artifacts/<tenantId>/blobs/<bucket>/<blobId>.txt
-    const partitioned = tenantBlobFile(this.directory, resolvedTenant, blobId)
-    if (existsSync(partitioned)) return readFileSync(partitioned, 'utf8')
-
-    // 2. Run-sharded layout for the authorized run (default tenant or legacy pre-migration run).
-    if (runId && isSafePathSegment(runId)) {
-      const runScoped = artifactShardFile(this.directory, runId, blobId, 'blobs')
-      if (existsSync(runScoped)) return readFileSync(runScoped, 'utf8')
-    }
-
-    // 3. DB-indexed same-tenant run lookup (never scans other tenants' directories via readdirSync).
-    const sameTenantRuns = this.client.prepare(
-      `SELECT DISTINCT e.run_id AS runId
-       FROM broker_exchanges e
-       JOIN runs r ON r.id = e.run_id
-       LEFT JOIN projects p ON p.id = r.project_id
-       WHERE e.body_artifact_id = ?
-         AND r.workspace_id = ?
-         AND COALESCE(NULLIF(r.tenant_id, 'default'), p.tenant_id, 'default') = ?
-       LIMIT 16`,
-    ).all(blobId, this.workspace.id, resolvedTenant) as Array<{ runId: string }>
-    for (const row of sameTenantRuns) {
-      if (!isSafePathSegment(row.runId)) continue
-      const candidate = artifactShardFile(this.directory, row.runId, blobId, 'blobs')
-      if (existsSync(candidate)) return readFileSync(candidate, 'utf8')
-    }
-
-    // 4. Legacy flat path fallback during migration (only when owned by this tenant or unowned in default).
-    const flat = join(this.directory, 'artifacts', blobId + '.txt')
-    if (existsSync(flat)) {
-      if (sameTenantRuns.length > 0) {
-        return readFileSync(flat, 'utf8')
-      }
-      if (resolvedTenant === 'default') {
-        const otherTenantRef = this.client.prepare(
-          `SELECT 1 AS hit
-           FROM broker_exchanges e
-           JOIN runs r ON r.id = e.run_id
-           LEFT JOIN projects p ON p.id = r.project_id
-           WHERE e.body_artifact_id = ?
-             AND r.workspace_id = ?
-             AND COALESCE(NULLIF(r.tenant_id, 'default'), p.tenant_id, 'default') <> 'default'
-           LIMIT 1`,
-        ).get(blobId, this.workspace.id) as { hit?: number } | undefined
-        if (!otherTenantRef?.hit) {
-          return readFileSync(flat, 'utf8')
-        }
-      }
-    }
-    throw new Error('Artifact not found.')
-  }
-
-  collectRunCleanupFiles(runId: string): { sessionIds: string[]; artifactIds: Set<string> } {
-    const assignmentSessions = this.client.prepare(
-      `SELECT DISTINCT session_id AS sid FROM assignments WHERE run_id = ?`,
-    ).all(runId) as { sid: string | null }[]
-    const boardSessions = this.client.prepare(
-      `SELECT DISTINCT session_id AS sid FROM board_members WHERE run_id = ?`,
-    ).all(runId) as { sid: string | null }[]
-    const sessionIds = [...new Set(
-      [...assignmentSessions, ...boardSessions]
-        .map(row => row.sid)
-        .filter((sid): sid is string => typeof sid === 'string' && sid.length > 0),
-    )]
-
-    const artifactIds = collectDirectArtifactIdsForRun(this.client, runId)
-    return { sessionIds, artifactIds }
-  }
-
-  /** Keep any legacy flat artifact/blob still referenced by any surviving table across runs. */
-  filterUnreferencedFlatArtifacts(artifactIds: ReadonlySet<string>): string[] {
-    return filterUnreferencedDirectArtifactIds(this.client, artifactIds, table => this.tableExists(table))
-  }
-
-  /** Return tenant-partitioned blob paths no longer referenced by any surviving run of `tenantId`. */
-  filterUnreferencedTenantBlobs(tenantId: string, artifactIds: ReadonlySet<string>): string[] {
-    if (artifactIds.size === 0) return []
-    const normalized = normalizeTenantId(tenantId)
-    const checkTenantRef = this.client.prepare(
-      `SELECT 1 AS hit
-       FROM broker_exchanges e
-       JOIN runs r ON r.id = e.run_id
-       LEFT JOIN projects p ON p.id = r.project_id
-       WHERE e.body_artifact_id = ?
-         AND r.workspace_id = ?
-         AND COALESCE(NULLIF(r.tenant_id, 'default'), p.tenant_id, 'default') = ?
-       LIMIT 1`,
-    )
-    const out: string[] = []
-    for (const aid of artifactIds) {
-      if (!/^blob-[a-f0-9]{64}$/.test(aid)) continue
-      if (!checkTenantRef.get(aid, this.workspace.id, normalized)) {
-        out.push(tenantBlobFile(this.directory, normalized, aid))
-      }
-    }
-    return out
   }
 
   deleteRunRowsInTx(runId: string, cascade = this.hasCascadeSchema()): {
@@ -1763,168 +656,5 @@ export class StoreSession implements DbSession {
       flatArtifactIds: this.filterUnreferencedFlatArtifacts(artifactIds),
       tenantBlobFiles: this.filterUnreferencedTenantBlobs(runTenant, artifactIds),
     }
-  }
-
-  cleanupRunFilesOnDisk(
-    runId: string,
-    sessionIds: readonly string[],
-    flatArtifactIds: readonly string[],
-    tenantBlobFiles: readonly string[] = [],
-  ): void {
-    cleanupRunFilesOnDisk(this.directory, runId, sessionIds, flatArtifactIds, tenantBlobFiles)
-  }
-}
-
-/**
- * Tenant-scoped `DbSession` wrapper enforcing strict tenant isolation across every
- * project, run, child-entity, and blob access while delegating transactions, exchange
- * batching, and events to the backing `StoreSession`.
- */
-export class TenantScopedSession implements DbSession {
-  private readonly inner: DbSession
-  readonly tenantId: string
-
-  constructor(inner: DbSession, tenantId: string) {
-    this.inner = inner
-    this.tenantId = normalizeTenantId(tenantId)
-  }
-
-  get db() { return this.inner.db }
-  get client() { return this.inner.client }
-  get workspace() { return this.inner.workspace }
-  get directory() { return this.inner.directory }
-  get ftsMode() { return this.inner.ftsMode }
-  get ftsMaxBodyBytes() { return this.inner.ftsMaxBodyBytes }
-  get maxFullFtsDbBytes() { return this.inner.maxFullFtsDbBytes }
-  get ftsAvailable() { return this.inner.ftsAvailable }
-  get ftsTableExists() { return this.inner.ftsTableExists }
-  get txDepth() { return this.inner.txDepth }
-  get isFlushing() { return this.inner.isFlushing }
-  get dbContext() { return this.inner.dbContext }
-
-  transaction<T>(fn: () => T, options?: { behavior?: 'deferred' | 'immediate' | 'exclusive' }): T {
-    return this.inner.transaction(fn, options)
-  }
-  afterCommit(fn: () => void): void {
-    this.inner.afterCommit(fn)
-  }
-  operate<Result extends { id: string }>(input: { requestId: string }, apply: () => Result): Result {
-    return this.inner.operate(input, apply)
-  }
-  ensureHighConcurrencyPragmas(minBusyTimeoutMs?: number) {
-    return this.inner.ensureHighConcurrencyPragmas(minBusyTimeoutMs)
-  }
-  flushNow() { return this.inner.flushNow() }
-  enqueueExchange(item: PendingExchangeWrite) { return this.inner.enqueueExchange(item) }
-  tableExists(table: string) { return this.inner.tableExists(table) }
-  hasCascadeSchema() { return this.inner.hasCascadeSchema() }
-  countRunRows(table: string, runId: string) {
-    this.requireRun(runId)
-    return this.inner.countRunRows(table, runId)
-  }
-
-  effectiveRunTenant(runId: string): string | null {
-    return this.inner.effectiveRunTenant(runId)
-  }
-
-  requireProject(projectId: string): Project {
-    const project = this.inner.requireProject(projectId)
-    const owner = project.tenantId || 'default'
-    if (owner !== this.tenantId) {
-      throw new TenantIsolationError(this.tenantId, owner, projectId)
-    }
-    return project
-  }
-
-  requireRun(runId: string): Run {
-    const run = this.inner.requireRun(runId)
-    const owner = this.inner.effectiveRunTenant(runId) ?? 'default'
-    if (owner !== this.tenantId) {
-      throw new TenantIsolationError(this.tenantId, owner, runId)
-    }
-    return run
-  }
-
-  listProjectPersonas(projectId: string): PublicPersona[] {
-    this.requireProject(projectId)
-    return this.inner.listProjectPersonas(projectId)
-  }
-
-  event(runId: string | null, kind: string, message: string, detail?: Record<string, unknown>) {
-    return this.inner.event(runId, kind, message, detail)
-  }
-
-  message(
-    runId: string,
-    threadId: string,
-    role: typeof tables.messages.$inferSelect.role,
-    content: string,
-    replyTo?: string,
-    evidenceIds?: string[],
-    secrets?: readonly NamedSecret[],
-  ): string {
-    return this.inner.message(runId, threadId, role, content, replyTo, evidenceIds, secrets)
-  }
-
-  onRunEvent(runId: string, fn: (event: RunEventDto) => void) {
-    this.requireRun(runId)
-    return this.inner.onRunEvent(runId, fn)
-  }
-  onWake(fn: () => void) { return this.inner.onWake(fn) }
-  emitWake() { return this.inner.emitWake() }
-
-  writeArtifactFile(runId: string, id: string, content: string, group?: string, durable?: boolean): void {
-    this.requireRun(runId)
-    this.inner.writeArtifactFile(runId, id, content, group, durable)
-  }
-
-  readArtifactFile(runId: string, id: string, group?: string): string | null {
-    this.requireRun(runId)
-    return this.inner.readArtifactFile(runId, id, group)
-  }
-
-  writeBlob(
-    content: string,
-    secrets: readonly NamedSecret[] = [],
-    runId?: string,
-    durable = true,
-    tenantId?: string,
-  ): { id: string; sha256: string } {
-    if (tenantId !== undefined && normalizeTenantId(tenantId) !== this.tenantId) {
-      throw new TenantIsolationError(this.tenantId, normalizeTenantId(tenantId), 'blob')
-    }
-    if (runId) this.requireRun(runId)
-    return this.inner.writeBlob(content, secrets, runId, durable, this.tenantId)
-  }
-
-  readBlob(blobId: string, runId?: string, tenantId?: string): string {
-    if (tenantId !== undefined && normalizeTenantId(tenantId) !== this.tenantId) {
-      throw new TenantIsolationError(this.tenantId, normalizeTenantId(tenantId), blobId)
-    }
-    if (runId) this.requireRun(runId)
-    return this.inner.readBlob(blobId, runId, this.tenantId)
-  }
-
-  collectRunCleanupFiles(runId: string) {
-    this.requireRun(runId)
-    return this.inner.collectRunCleanupFiles(runId)
-  }
-  filterUnreferencedFlatArtifacts(artifactIds: ReadonlySet<string>) {
-    return this.inner.filterUnreferencedFlatArtifacts(artifactIds)
-  }
-  filterUnreferencedTenantBlobs(tenantId: string, artifactIds: ReadonlySet<string>) {
-    return this.inner.filterUnreferencedTenantBlobs(tenantId, artifactIds)
-  }
-  deleteRunRowsInTx(runId: string, cascade?: boolean) {
-    this.requireRun(runId)
-    return this.inner.deleteRunRowsInTx(runId, cascade)
-  }
-  cleanupRunFilesOnDisk(
-    runId: string,
-    sessionIds: readonly string[],
-    flatArtifactIds: readonly string[],
-    tenantBlobFiles?: readonly string[],
-  ) {
-    this.inner.cleanupRunFilesOnDisk(runId, sessionIds, flatArtifactIds, tenantBlobFiles)
   }
 }
