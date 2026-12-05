@@ -5,20 +5,17 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { loadKovoConfig } from '../src/server/app/config/index.ts'
 import { createAppRuntime } from '../src/server/app-runtime.ts'
-import { assertLocalLabAllowed } from '../src/server/lab-runner.ts'
 import {
-  bindRuntimeConfig,
   grantAllowsLocalLab,
   isLocalLabAllowed,
   readRuntimeConfig,
   resolveSafetyConfig,
   TARGET_LOAD_ENV_KEYS,
 } from '../src/server/core/config/index.ts'
-import type { ConfigKeyKind } from '../src/server/core/config/index.ts'
+import type { ConfigKeyKind } from '../src/server/core/config/schema.ts'
 import {
   isLocalLabEnabled,
   isPortAllowed,
-  operatorApprovedPorts,
   RequestAdmissionEngine,
 } from '../src/server/boundary/transport/request-admission.ts'
 import {
@@ -29,12 +26,15 @@ import {
 
 const ORIGINAL_LOCAL_LAB = process.env.KOVO_ALLOW_LOCAL_LAB
 const ORIGINAL_APEX = process.env.KOVO_EXTERNAL_APEX_MAX_RPS
+const ORIGINAL_DATA_DIR = process.env.KOVO_DATA_DIR
 
 afterEach(() => {
   if (ORIGINAL_LOCAL_LAB === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
   else process.env.KOVO_ALLOW_LOCAL_LAB = ORIGINAL_LOCAL_LAB
   if (ORIGINAL_APEX === undefined) delete process.env.KOVO_EXTERNAL_APEX_MAX_RPS
   else process.env.KOVO_EXTERNAL_APEX_MAX_RPS = ORIGINAL_APEX
+  if (ORIGINAL_DATA_DIR === undefined) delete process.env.KOVO_DATA_DIR
+  else process.env.KOVO_DATA_DIR = ORIGINAL_DATA_DIR
 })
 
 describe('KovoConfig schema', () => {
@@ -126,22 +126,21 @@ describe('KovoConfig schema', () => {
     assert.equal(TARGET_LOAD_POLICY_ENV_KEYS, TARGET_LOAD_ENV_KEYS)
   })
 
-  it('AppRuntime loads the frozen config once at the composition root (or accepts an injected one)', async () => {
+  it('AppRuntime loads the frozen config once at the composition root', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'kovo-config-rt-'))
     process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-    const runtime = createAppRuntime({ dataDir, maintenance: false })
-    const injected = loadKovoConfig({ KOVO_DATA_DIR: dataDir })
-    const injectedRuntime = createAppRuntime({ maintenance: false, config: injected })
+    process.env.KOVO_DATA_DIR = dataDir
+    const runtime = createAppRuntime({ maintenance: false })
     try {
       assert.equal(runtime.config.safety.allowLocalLab, true)
       assert.ok(Object.isFrozen(runtime.config) && Object.isFrozen(runtime.config.safety))
+      assert.equal(runtime.config.safety.dataDir, dataDir)
+      assert.equal(runtime.dataDir, dataDir, 'dataDir defaults to config.safety.dataDir')
       delete process.env.KOVO_ALLOW_LOCAL_LAB
       assert.equal(runtime.config.safety.allowLocalLab, true, 'config is a boot-time snapshot')
-      assert.equal(injectedRuntime.config, injected)
-      assert.equal(injectedRuntime.dataDir, dataDir, 'dataDir is read from the injected config')
+      assert.equal(isLocalLabAllowed(), false, 'lower layers keep reading the live env')
     } finally {
       await runtime.dispose()
-      await injectedRuntime.dispose()
       rmSync(dataDir, { recursive: true, force: true })
     }
   })
@@ -193,19 +192,19 @@ describe('local-lab gate routes through core/config', () => {
     assert.equal(grantAllowsLocalLab(labGrant), false)
   })
 
-  it('injected config / env wins over the live process env', () => {
+  it('an injected env snapshot wins over the live process env', () => {
     process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-    assert.equal(grantAllowsLocalLab(labGrant, loadKovoConfig({})), false)
+    assert.equal(grantAllowsLocalLab(labGrant, {}), false)
     assert.equal(isLocalLabEnabled(labGrant, {}), false)
     delete process.env.KOVO_ALLOW_LOCAL_LAB
-    assert.equal(grantAllowsLocalLab(labGrant, loadKovoConfig({ KOVO_ALLOW_LOCAL_LAB: '1' })), true)
+    assert.equal(grantAllowsLocalLab(labGrant, { KOVO_ALLOW_LOCAL_LAB: '1' }), true)
     assert.equal(resolveSafetyConfig({ KOVO_ALLOW_LOCAL_LAB: '1' }).allowLocalLab, true)
   })
 
   it('requires the grant to request local-lab even when the operator opted in', () => {
-    const config = loadKovoConfig({ KOVO_ALLOW_LOCAL_LAB: '1' })
-    assert.equal(grantAllowsLocalLab({ allowLocalLab: false }, config), false)
-    assert.equal(grantAllowsLocalLab(undefined, config), false)
+    const env = { KOVO_ALLOW_LOCAL_LAB: '1' }
+    assert.equal(grantAllowsLocalLab({ allowLocalLab: false }, env), false)
+    assert.equal(grantAllowsLocalLab(undefined, env), false)
   })
 
   it('RequestAdmissionEngine honours its injected env for loopback admission', () => {
@@ -247,67 +246,20 @@ describe('target-load policy reads knobs through core/config', () => {
   })
 })
 
-describe('AppRuntime-bound config flows into lower layers', () => {
-  it('an injected AppRuntime config drives local-lab, ports, and target-load until dispose', async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), 'kovo-config-bind-'))
-    delete process.env.KOVO_ALLOW_LOCAL_LAB
-    process.env.KOVO_EXTERNAL_APEX_MAX_RPS = '9'
-    const config = loadKovoConfig({
-      KOVO_ALLOW_LOCAL_LAB: '1',
-      KOVO_ALLOWED_PORTS: '8443',
-      KOVO_DATA_DIR: dataDir,
-      KOVO_EXTERNAL_APEX_MAX_RPS: '17',
-    })
-    const runtime = createAppRuntime({ maintenance: false, config })
-    try {
-      assert.equal(readRuntimeConfig(), config)
-      assert.equal(isLocalLabAllowed(), true)
-      assert.equal(isLocalLabEnabled({ allowLocalLab: true }), true)
-      assert.doesNotThrow(() => assertLocalLabAllowed('local-lab'))
-      assert.deepEqual(operatorApprovedPorts(), [8443])
-      assert.equal(isPortAllowed('8443', 'https:'), true)
-      assert.equal(resolveExternalApexRpsCap(), 17)
-      assert.equal(resolveTargetLoadPolicy().broker.externalApexMaxRps, 17)
-      assert.equal(
-        resolveTargetLoadPolicy({ env: {} }).broker.externalApexMaxRps,
-        45,
-        'an explicit env snapshot still wins over the bound config',
-      )
-    } finally {
-      await runtime.dispose()
-      rmSync(dataDir, { recursive: true, force: true })
-    }
-    assert.equal(isLocalLabAllowed(), false, 'dispose unbinds; live env is read again')
-    assert.throws(() => assertLocalLabAllowed('local-lab'), /KOVO_ALLOW_LOCAL_LAB=1/)
-    assert.deepEqual(operatorApprovedPorts(), [])
-    assert.equal(resolveExternalApexRpsCap(), 9)
-  })
-
-  it('a default (env-loaded) AppRuntime binds nothing, so live env mutations keep working', async () => {
+describe('AppRuntime config does not leak into lower layers', () => {
+  it('a running AppRuntime leaves live env mutations visible to lower layers', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'kovo-config-nobind-'))
     const runtime = createAppRuntime({ dataDir, maintenance: false })
     try {
       process.env.KOVO_ALLOW_LOCAL_LAB = '1'
       assert.equal(isLocalLabAllowed(), true)
+      assert.equal(readRuntimeConfig().safety.allowLocalLab, true)
       delete process.env.KOVO_ALLOW_LOCAL_LAB
       assert.equal(isLocalLabAllowed(), false)
+      assert.equal(readRuntimeConfig().safety.allowLocalLab, false)
     } finally {
       await runtime.dispose()
       rmSync(dataDir, { recursive: true, force: true })
     }
-  })
-
-  it('a stale release never clobbers a later binding', () => {
-    const first = loadKovoConfig({})
-    const second = loadKovoConfig({ KOVO_ALLOW_LOCAL_LAB: '1' })
-    const releaseFirst = bindRuntimeConfig(first)
-    const releaseSecond = bindRuntimeConfig(second)
-    try {
-      releaseFirst()
-      assert.equal(readRuntimeConfig(), second)
-    } finally {
-      releaseSecond()
-    }
-    assert.notEqual(readRuntimeConfig(), second)
   })
 })

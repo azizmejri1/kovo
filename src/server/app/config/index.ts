@@ -1,9 +1,3 @@
-/** App-layer config entrypoint: `loadKovoConfig` plus the shared typed `KovoConfig` surface. */
+/** App-layer config entrypoint: `loadKovoConfig` plus the typed `KovoConfig` it returns. */
 export { loadKovoConfig } from './load-config.ts'
-export type {
-  ConfigEnv,
-  ConfigKeyKind,
-  KovoConfig,
-  OperationalConfig,
-  SafetyConfig,
-} from '../../core/config/index.ts'
+export type { KovoConfig } from '../../core/config/index.ts'

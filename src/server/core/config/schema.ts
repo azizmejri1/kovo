@@ -84,7 +84,7 @@ export interface SafetyConfig {
  */
 export type TargetLoadOverrides = Readonly<Partial<Record<TargetLoadKnob, number | null>>>
 
-export interface OperationalConfig {
+interface OperationalConfig {
   readonly targetLoad: TargetLoadOverrides
 }
 
