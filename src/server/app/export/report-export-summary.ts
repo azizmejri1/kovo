@@ -3,6 +3,7 @@ import { capabilityTierLabel, reportEvidenceSource } from '../../../report-summa
 import type { ReportExportContext, ReportFindingsView } from './report-export-context.ts'
 import type { ReportEvidenceRegistry } from './report-export-evidence.ts'
 import { appendFindingMarkdown } from './report-export-finding.ts'
+import { buildUnverifiedLeadsAppendix } from './leads-export.ts'
 import { inline } from './report-export-markdown.ts'
 
 /** Title block, executive summary, Fix first, approved scope, and threat-model prioritization. */
@@ -111,7 +112,7 @@ export function appendReportFindingSections(
   const { secrets } = ctx
   const { evidenceLinks } = evidence
   const { findings, confirmedProminent, confirmedHeaderPosture, staticAdvisoryProminent } = view
-  const { unverifiedProminent, otherHeaderPosture, suppressedItems } = view
+  const { unverifiedProminent, unverifiedLeadItems, otherHeaderPosture, suppressedItems } = view
   lines.push('## Findings', '')
   if (!findings.length) {
     lines.push('No findings recorded.', '')
@@ -123,7 +124,7 @@ export function appendReportFindingSections(
       )
     } else if (!otherHeaderPosture.length) {
       lines.push(
-        'No runtime-confirmed findings were recorded. Unverified leads and observations are listed separately below.',
+        'No runtime-confirmed findings were recorded. Unverified leads (not confirmed findings) are listed separately below.',
         '',
       )
     } else {
@@ -176,11 +177,13 @@ export function appendReportFindingSections(
     }
   }
 
+  lines.push(...buildUnverifiedLeadsAppendix(unverifiedLeadItems, secrets))
+
   if (unverifiedProminent.length || otherHeaderPosture.length) {
     lines.push(
-      '## Unverified Leads & Other Observations',
+      '## Other Observations (Not Confirmed Findings)',
       '',
-      'Pending, inconclusive, or dismissed observations retained for audit completeness (not confirmed findings).',
+      'Dismissed observations and non-confirmed header posture retained for audit completeness (not confirmed findings).',
       '',
     )
     for (const finding of unverifiedProminent) {

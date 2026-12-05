@@ -24,9 +24,10 @@ import type { NamedSecret } from './redact.ts'
 import { brokerExchanges, facts as factsTable, findings as findingsTable, replaySpecs, reports, retestRuns } from './storage/schema.ts'
 import type { Store } from './store.ts'
 import { buildCompositeCodeFlows } from './app/export/sarif-export-code-flows.ts'
+import { selectUnverifiedLeads } from './app/export/leads-export.ts'
 import { buildCoverageSarifResult } from './app/export/sarif-export-coverage.ts'
 import { redactDeep } from './app/export/sarif-export-redact.ts'
-import { buildFindingSarifResult } from './app/export/sarif-export-results.ts'
+import { buildFindingSarifResult, buildReviewLeadSarifResult } from './app/export/sarif-export-results.ts'
 import type { SarifResultContext } from './app/export/sarif-export-results.ts'
 import {
   hydrateFindingsForSarif,
@@ -186,6 +187,13 @@ export function buildSarifLog(input: SarifBuildInput): SarifLog {
     results.push(buildFindingSarifResult(resultContext, projected, suppressed, isStaticVerified))
   }
 
+  // Unverified leads never become `fail` rows. Default: metadata count only (results are
+  // byte-identical regardless of lead volume); opt-in emits disjoint `review`/`none` rows.
+  const unverifiedLeads = selectUnverifiedLeads(view.unverified)
+  if (input.includeLeads === true) {
+    for (const lead of unverifiedLeads) results.push(buildReviewLeadSarifResult(resultContext, lead))
+  }
+
   // Emit coverage_entries as non-failing SARIF rows (pass / notApplicable / open for needs_follow_up).
   for (const cov of input.coverageEntries ?? []) {
     if (!approved.has(cov.origin)) continue
@@ -227,6 +235,8 @@ export function buildSarifLog(input: SarifBuildInput): SarifLog {
           suppressedCount,
           supersededExcludedCount,
           excludedCount: view.counts.excluded,
+          unverifiedLeadsCount: unverifiedLeads.length,
+          ...(input.includeLeads === true ? { unverifiedLeadsIncluded: true } : {}),
         },
       },
     ],
@@ -342,6 +352,7 @@ export function exportReportSarif(
     generatedAtIso: new Date(report ? report.createdAt : Date.now()).toISOString(),
     secrets: allSecrets,
     ...(options.zdr !== undefined ? { zdr: options.zdr } : {}),
+    ...(options.includeLeads === true ? { includeLeads: true } : {}),
   })
 
   // Final defense-in-depth redaction pass on the serialized SARIF JSON string.

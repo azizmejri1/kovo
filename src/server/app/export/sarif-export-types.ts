@@ -223,9 +223,15 @@ export interface SarifBuildInput {
   generatedAtIso?: string
   secrets?: readonly NamedSecret[]
   zdr?: boolean
+  /**
+   * Opt-in: also emit unverified leads as `kind: 'review'`, `level: 'none'` rows under disjoint
+   * `KOVO-LEAD-*` rules. Default `false` — leads only appear as `runs[0].properties.unverifiedLeadsCount`.
+   */
+  includeLeads?: boolean
 }
 
 export interface ExportReportSarifOptions {
   compositeReceipts?: readonly SarifCompositeReceiptInput[]
   zdr?: boolean
+  includeLeads?: boolean
 }

@@ -10,6 +10,7 @@ import { computeFindingFingerprint } from '../../core/dedup/dedupe.ts'
 import type { PortableCompositeReceiptRecord } from '../../receipt-export.ts'
 import { redact, redactForExport } from '../../redact.ts'
 import type { NamedSecret } from '../../redact.ts'
+import { buildUnverifiedLeadRecord } from './leads-export.ts'
 import { parseArtifactChangesFromPatch } from './sarif-export-redact.ts'
 import { SEVERITY_TO_SCORE, canonicalRuleId, severityToSarifLevel } from './sarif-export-rules.ts'
 import type {
@@ -261,6 +262,12 @@ export function buildFindingSarifResult(
     ? ctx.replaySpecShaById?.get(finding.replaySpecId)
     : undefined
 
+  // Fail closed: only projector-confirmed (or static advisory) rows reach a `fail` result. An
+  // unknown/unverified disposition must never be labelled "Runtime Confirmed".
+  const baseDisposition = projected.preSuppressionDisposition
+  if (baseDisposition !== 'confirmed' && baseDisposition !== 'advisory') {
+    throw new Error(`SARIF finding result requires a confirmed or advisory disposition, got ${baseDisposition}`)
+  }
   const verificationTier = isStaticVerified
     ? 'static_verified'
     : finding.verificationTier === 'baseline_confirmed' || finding.findingKind === 'baseline_check'
@@ -338,6 +345,79 @@ export function buildFindingSarifResult(
           ? { severityChangeConditions: finding.severityChangeConditions }
           : {}),
         remediation: finding.remediation,
+      },
+    },
+  }
+}
+
+function leadRuleSlug(oracle: string | null): string {
+  const slug = (oracle ?? 'unclassified').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+  return slug.slice(0, 64) || 'unclassified'
+}
+
+/**
+ * Opt-in (`includeLeads`) SARIF row for one unverified lead: a disjoint `KOVO-LEAD-<class>` rule,
+ * `kind: 'review'` and `level: 'none'` (OASIS SARIF 2.1.0 §3.27.9/§3.27.10), so code-scanning
+ * consumers never surface it as an error/warning or count it as a confirmed finding.
+ */
+export function buildReviewLeadSarifResult(
+  ctx: SarifResultContext,
+  projected: ProjectedFindingItem<SarifFindingInput>,
+): SarifResult {
+  if (projected.disposition !== 'unverified') {
+    throw new Error(`SARIF review lead requires an unverified disposition, got ${projected.disposition}`)
+  }
+  const { secrets } = ctx
+  const lead = buildUnverifiedLeadRecord(projected)
+  const ruleId = `KOVO-LEAD-${leadRuleSlug(lead.oracle)}`
+  const ruleIndex = ctx.ensureRule(ruleId, () => ({
+    id: ruleId,
+    name: `UnverifiedLead/${leadRuleSlug(lead.oracle)}`,
+    shortDescription: { text: 'Unverified lead (not a confirmed finding)' },
+    fullDescription: {
+      text: 'An observation Kovo did not confirm. Listed for manual review only; it is not a vulnerability finding.',
+    },
+    help: {
+      text: 'Reproduce the lead before acting on it. Kovo did not confirm this observation.',
+      markdown: '**Unverified lead.** Reproduce before acting; Kovo did not confirm this observation.',
+    },
+    defaultConfiguration: { level: 'none' },
+    properties: { tags: ['security', 'kovo-unverified-lead'], precision: 'low' },
+  }))
+  const exchangeIds = lead.exchangeIds.filter(id => !ctx.approvedExchangeIds || ctx.approvedExchangeIds.has(id))
+  const finding = projected.finding
+  return {
+    ruleId,
+    ruleIndex,
+    kind: 'review',
+    level: 'none',
+    message: { text: redact(`[Unverified Lead — not confirmed] ${lead.title} (${finding.origin})`, secrets) },
+    locations: [
+      {
+        logicalLocations: [
+          {
+            name: lead.pathTemplate ?? '/',
+            fullyQualifiedName: `${finding.origin}${lead.pathTemplate ?? '/'}`,
+            kind: 'resource',
+          },
+        ],
+      },
+    ],
+    properties: {
+      kovo: {
+        findingId: lead.findingId,
+        origin: finding.origin,
+        status: lead.status,
+        disposition: 'unverified',
+        runtimeConfirmed: false,
+        tierSection: 'unverified_lead',
+        method: lead.method,
+        pathTemplate: lead.pathTemplate,
+        oracle: lead.oracle,
+        rejectCode: lead.rejectCode,
+        missingFact: lead.missingFact,
+        witnessKind: lead.witnessKind,
+        exchangeIds,
       },
     },
   }

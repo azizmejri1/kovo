@@ -48,7 +48,7 @@ export const TOOLS = Object.freeze([
         runId: uuidProp('Run id. Omit to use the latest run of projectId, or the most recent run overall.'),
         projectId: uuidProp('Project id; its latest run is used when runId is omitted.'),
         severity: { type: 'string', enum: [...SEVERITY_FILTERS], description: 'Minimum severity to include (after operator overrides).' },
-        status: { type: 'string', enum: ['confirmed', 'all'], default: 'confirmed', description: '"confirmed" = runtime- or statically-verified findings only; "all" includes unverified candidates.' },
+        status: { type: 'string', enum: ['confirmed', 'all'], default: 'confirmed', description: '"confirmed" = runtime- or statically-verified findings only; "all" also includes unverified leads (never confirmed).' },
         limit: { type: 'integer', minimum: 1, maximum: 500, default: 50 },
       },
       additionalProperties: false,
@@ -183,8 +183,12 @@ async function loadFinding(ctx, conn, findingId, runId) {
     return { runId, data, finding }
   }
   const ws = await listWorkspace(ctx, conn)
-  for (const run of ws.recentRuns.slice(0, FIND_RUN_SEARCH_LIMIT)) {
-    if (!run?.id || !(Number(run.findings ?? run.confirmedCount ?? 1) > 0)) continue
+  // Default run selection keys on `confirmedCount` (runs with confirmed findings first); `findings`
+  // also counts unverified leads, so it only orders the fallback pass and never implies confirmation.
+  const recent = ws.recentRuns.slice(0, FIND_RUN_SEARCH_LIMIT).filter(run => run?.id)
+  const confirmedRuns = recent.filter(run => Number(run.confirmedCount ?? 0) > 0)
+  const leadRuns = recent.filter(run => !(Number(run.confirmedCount ?? 0) > 0) && Number(run.findings ?? 1) > 0)
+  for (const run of [...confirmedRuns, ...leadRuns]) {
     const data = await getRunData(ctx, conn, run.id)
     const finding = (data?.findings ?? []).find(f => f?.id === findingId)
     if (finding) return { runId: run.id, data, finding }

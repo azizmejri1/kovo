@@ -18,6 +18,7 @@ import {
   retestRuns,
 } from '../../storage/schema.ts'
 import type { Store } from '../../store.ts'
+import { selectUnverifiedLeads } from './leads-export.ts'
 
 export type ReportExportRun = ReturnType<Store['run']>
 export type ReportExportRow = typeof reports.$inferSelect
@@ -164,8 +165,13 @@ export function projectReportFindingsView(ctx: ReportExportContext) {
   const staticAdvisoryProminent = staticVerifiedFindings.filter(
     item => !isConsolidatedHeaderPostureFinding(item),
   )
+  // Unverified leads (non-dismissed) render only in the dedicated "Unverified Leads (Not Confirmed
+  // Findings)" appendix; dismissed observations stay in "Other Observations".
+  const unverifiedLeadItems = selectUnverifiedLeads(projected.unverified).filter(
+    item => !isConsolidatedHeaderPostureFinding(item.finding),
+  )
   const unverifiedProminent = unverifiedFindings.filter(
-    item => !isConsolidatedHeaderPostureFinding(item),
+    item => !isConsolidatedHeaderPostureFinding(item) && item.status === 'dismissed',
   )
   const confirmedHeaderPosture = confirmedFindings.filter(item =>
     isConsolidatedHeaderPostureFinding(item),
@@ -202,6 +208,7 @@ export function projectReportFindingsView(ctx: ReportExportContext) {
     confirmedProminent,
     staticAdvisoryProminent,
     unverifiedProminent,
+    unverifiedLeadItems,
     confirmedHeaderPosture,
     otherHeaderPosture,
     severityCounts,

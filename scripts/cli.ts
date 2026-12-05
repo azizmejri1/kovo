@@ -7,6 +7,8 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { assetOriginForEnvironment, personaHandle } from '../src/domain.ts'
 import type { CapabilityTier, Finding, PersonaPrivilege } from '../src/domain.ts'
+import { projectRunFindings } from '../src/findings-view.ts'
+import { formatUnverifiedLeadsJson, selectUnverifiedLeads } from '../src/server/app/export/leads-export.ts'
 import { getAppRuntime } from '../src/server/app-runtime.ts'
 import { armRunSeedSurface, disarmRunSeedSurface, parseSeedSurfaceLeads, type SeedSurfaceLead } from '../src/server/engine/index.ts'
 import { Execution } from '../src/server/execution.ts'
@@ -480,17 +482,37 @@ export function loadPersonaFile(
   }
 }
 
+type ExitCodeFindingRow = {
+  id?: string
+  origin?: string
+  status: string
+  severity: Finding['severity'] | string
+  verificationTier?: string | null
+  verificationStatus?: string | null
+  supersededByFindingId?: string | null
+}
+
+/**
+ * One authoritative classifier for CLI exit codes and summary counts: every row goes through
+ * `projectRunFindings`, so unverified leads (needs_review / pending / inconclusive / dismissed, or
+ * `confirmed` rows whose verification class is not runtime-confirmed) can never fail CI.
+ */
+export function projectCliFindings(findings: ReadonlyArray<ExitCodeFindingRow>, approvedOrigins?: readonly string[]) {
+  return projectRunFindings(
+    findings.map((f, i) => ({ ...f, id: f.id ?? `cli-row-${i}`, origin: f.origin ?? '', severity: String(f.severity) })),
+    approvedOrigins ? { approvedOrigins } : {},
+  )
+}
+
 export function determineExitCode(
-  findings: ReadonlyArray<{ status: string; severity: Finding['severity']; verificationTier?: string }>,
+  findings: ReadonlyArray<ExitCodeFindingRow>,
   failOn: FailOnSeverity,
   runStatus?: string,
+  approvedOrigins?: readonly string[],
 ): 0 | 1 | 2 {
   const threshold = SEVERITY_ORDER[failOn] ?? SEVERITY_ORDER.high
-  const triggered = findings.some(f => {
-    const verified = f.status === 'confirmed' || f.status === 'static_verified' || f.verificationTier === 'static_verified'
-    if (!verified) return false
-    return (SEVERITY_ORDER[f.severity] ?? 0) >= threshold
-  })
+  const view = projectCliFindings(findings, approvedOrigins)
+  const triggered = view.reportable.some(item => (SEVERITY_ORDER[item.effectiveSeverity] ?? 0) >= threshold)
   if (triggered) return 2
   // Per SPEC-v3 §4.7A: exit 0 ONLY on complete runs; incomplete/stopped/paused/budget_paused/failed runs exit 1.
   if (runStatus && runStatus !== 'complete') {
@@ -934,15 +956,26 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
     mkdirSync(resolve(sarifOut, '..'), { recursive: true })
     writeFileSync(sarifOut, sarif.content, { mode: 0o600 })
 
-    const exitCode = determineExitCode(detail.findings, opts.failOn, finalRun.status)
+    // Same scope SARIF uses; an empty approval set (never expected) falls back to unscoped so CI fails closed.
+    const scopedOrigins = finalRun.candidates.filter(c => finalRun.approved.includes(c.id)).map(c => c.origin)
+    const approvedOrigins = scopedOrigins.length ? scopedOrigins : undefined
+    const findingsView = projectCliFindings(detail.findings, approvedOrigins)
+    const exitCode = determineExitCode(detail.findings, opts.failOn, finalRun.status, approvedOrigins)
+    const unverifiedLeads = selectUnverifiedLeads(findingsView.unverified)
+    // Leads live in their own file, never in the SARIF failing results or the confirmed counts.
+    const leadsPath = join(opts.outputDir, 'leads.json')
+    writeFileSync(leadsPath, formatUnverifiedLeadsJson(runId, unverifiedLeads), { mode: 0o600 })
     const summary = {
       runId,
       status: finalRun.status,
       phase: finalRun.phase,
       failOn: opts.failOn,
       exitCode,
-      findingsTotal: detail.findings.length,
-      confirmedCount: detail.findings.filter(f => f.status === 'confirmed').length,
+      // Reportable = runtime-confirmed + static-verified; unverified leads are counted separately.
+      findingsTotal: findingsView.counts.reportable,
+      confirmedCount: findingsView.counts.confirmed,
+      unverifiedLeadsCount: unverifiedLeads.length,
+      leadsPath,
       spentUsd: cliSummarySpentUsd(finalRun),
       sarifPath: sarifOut,
       diffScopes,

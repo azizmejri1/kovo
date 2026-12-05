@@ -223,12 +223,13 @@ export function exportRunReceiptBundle(
   const records: PortableReceiptRecord[] = []
   for (const item of view.items) {
     if (item.excludedReason !== undefined) continue
-    if (item.disposition === 'suppressed') continue
+    // Only runtime-confirmed rows may be signed into a ProofReceipt bundle; a persisted
+    // receipt on a needs_review/unverified row never promotes it into the confirmed export.
+    if (item.disposition !== 'confirmed') continue
     const { row, finding: f, specRow } = item.finding
     const persistedReceipt = specRow?.proofReceipt && 'receipt' in (specRow.proofReceipt as object)
       ? specRow.proofReceipt
       : undefined
-    if (item.disposition !== 'confirmed' && !persistedReceipt) continue
 
     const rawExchangeIds = persistedReceipt?.receipt.exchangeIds?.length
       ? persistedReceipt.receipt.exchangeIds

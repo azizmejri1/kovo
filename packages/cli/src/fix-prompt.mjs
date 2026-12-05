@@ -136,8 +136,20 @@ export function redactHeaders(headers) {
 
 // --- Finding facts --------------------------------------------------------------------------------
 
+/**
+ * Mirrors `projectRunFindings` (src/findings-view.ts): `confirmed` only for runtime-confirmed rows
+ * (status `confirmed` with no or a `runtime_confirmed` verification class), `advisory` for
+ * static-verified rows, and `unverified` for every lead (needs_review, pending, inconclusive, ...).
+ */
+export function findingDisposition(f) {
+  const isStatic = f?.status === 'static_verified' || f?.verificationTier === 'static_verified' || f?.verificationStatus === 'static_advisory'
+  if (isStatic) return 'advisory'
+  const runtimeClass = f?.verificationStatus == null || f.verificationStatus === 'runtime_confirmed'
+  return f?.status === 'confirmed' && runtimeClass ? 'confirmed' : 'unverified'
+}
+
 export function isVerifiedFinding(f) {
-  return f?.status === 'confirmed' || f?.status === 'static_verified' || f?.verificationTier === 'static_verified'
+  return findingDisposition(f) !== 'unverified'
 }
 
 /** Severity after any operator override (`info` alias -> `informational`). */
@@ -390,6 +402,8 @@ export function findingDetail(finding, runData, runId) {
   const retests = retestHistory(runData, finding.id)
   return {
     ...summarizeFinding(finding, runData, runId),
+    verificationStatus: finding.verificationStatus ?? null,
+    disposition: findingDisposition(finding),
     project: runData?.project?.name ?? null,
     confidence: finding.confidence ?? null,
     findingKind: finding.findingKind ?? null,
@@ -484,8 +498,15 @@ export function formatFixPrompt(detail) {
     `**Kovo finding:** ${code(detail.id)} in run ${code(detail.runId)}`,
   ]))
 
-  const confirmed = [detail.reason, detail.impact ? `**Impact:** ${detail.impact}` : null, detail.verification ? `**How it was verified:** ${detail.verification}` : null]
-  sections.push(`## What Kovo confirmed\n\n${confirmed.filter(Boolean).join('\n\n')}`)
+  const observed = [detail.reason, detail.impact ? `**Impact:** ${detail.impact}` : null, detail.verification ? `**How it was verified:** ${detail.verification}` : null]
+  // Only runtime-confirmed rows may claim confirmation; leads and static advisories say what they are.
+  const disposition = detail.disposition ?? findingDisposition(detail)
+  const observedHeading = disposition === 'confirmed'
+    ? '## What Kovo confirmed'
+    : disposition === 'advisory'
+      ? '## What Kovo verified statically (not runtime-confirmed)'
+      : '## Unverified lead (not confirmed by Kovo)\n\nKovo did not confirm this observation; reproduce it before changing code.'
+  sections.push(`${observedHeading}\n\n${observed.filter(Boolean).join('\n\n')}`)
 
   if (detail.codeLocations?.length) {
     sections.push(`## Source locations\n\n${detail.codeLocations.map(loc => {
