@@ -83,6 +83,8 @@ cd "$ROOT"
 # `scripts/run-static-checks.ts` process. `--print-static-checks` dumps it for the standalone runner.
 STATIC_LABELS=()
 STATIC_SPECS=()
+PROD_DEPS_LABEL="production dependency reachability (npm ci --omit=dev)"
+PROD_DEPS_CMD=(node scripts/check-prod-deps.ts)
 static_check() {
   local label="$1"; shift
   local IFS=$'\t'
@@ -189,7 +191,11 @@ static_checks_declare() {
   # Every static bare-package import reachable at runtime (scripts/serve.ts closure + src/server/**, plus
   # bundler externals in build/server/** whenever it exists, e.g. on merge-stream's merged tree) must
   # survive `npm ci --omit=dev` (v0.0.3 container boot crash: ERR_MODULE_NOT_FOUND 'typescript').
-  static_check "production dependency reachability (npm ci --omit=dev)" node scripts/check-prod-deps.ts
+  # While a background `vite build` is in flight (PREBUILD_BG=1) it is NOT dropped: it is pulled out of
+  # the shared runner and launched on its own the moment the build finishes (see `prebuild_harvest`).
+  if (( ${PREBUILD_BG:-0} == 0 )); then
+    static_check "$PROD_DEPS_LABEL" "${PROD_DEPS_CMD[@]}"
+  fi
   local contract_base="${KOVO_CONTRACT_BASE:-${KOVO_GATE_BASE_REF:-}}"
   if [[ -n "$contract_base" ]]; then
     static_check "contract-change trailer lint" node scripts/check-contract-change.ts --base "$contract_base"
@@ -675,15 +681,18 @@ static_checks_report() {
   fi
 }
 
-# The SSR/client bundle must exist before anything runs in parallel: check-prod-deps scans
-# build/server/** and UI suites would otherwise race their own lazy `npm run build`s into build/.
+# Build-artifact consumers: suites that read build/server|build/client (or lazily `npm run build`
+# themselves). Only these, plus check-prod-deps (scans build/server/**), need the SSR/client bundle.
+test_needs_build() {
+  case "$1" in tests/ux-*|tests/ui-*|tests/e2e-*) return 0;; esac
+  grep -Eq "build/(server|client)|npm run build|['\"]build['\"]" "$1" 2>/dev/null
+}
 # Scoped (narrow) runs only prebuild when a scoped suite actually consumes the bundle; narrow
 # non-code diffs (FAST_TEST_MODE=skip) and `--preflight` never run `vite build`.
 scoped_needs_build() {
   local tf
   for tf in "${SCOPED_TEST_FILES[@]}"; do
-    case "$tf" in tests/ux-*|tests/ui-*|tests/e2e-*) return 0;; esac
-    if grep -Eq "build/(server|client)|npm run build|['\"]build['\"]" "$tf" 2>/dev/null; then return 0; fi
+    if test_needs_build "$tf"; then return 0; fi
   done
   return 1
 }
@@ -692,14 +701,34 @@ if [[ "$FAST_TEST_MODE" == "full" ]] || { [[ "$FAST_TEST_MODE" == "scoped" ]] &&
 else
   NEED_PREBUILD=0
 fi
+# Prebuild overlap: when build/ is missing, `vite build` runs in the BACKGROUND (own process group)
+# alongside tsc, static checks, and every fast suite that does not consume build/. Only
+# check-prod-deps and the build-consumer suites (`test_needs_build`) are held back until it finishes,
+# so they see exactly the complete bundle they saw when the build blocked everything upfront.
+# 2-box pool runs (KOVO_FAST_TESTS_POOL) keep the blocking prebuild: pool sharding is unscoped-only.
+PREBUILD_BG=0
+PREBUILD_STATE="none"   # none | running | done
+PREBUILD_RC=""
+PREBUILD_PID=""
+PREBUILD_T0=0
 if (( NEED_PREBUILD == 1 )) && [[ -f package.json && -x node_modules/.bin/vite ]] \
   && [[ ! -f build/server/server.js || ! -d build/client ]]; then
-  step "prebuild (build/ missing)"
-  if npm run build >"$GATE_LOG_DIR/build.log" 2>&1; then
-    echo "PASS: npm run build"
+  if [[ "${KOVO_FAST_TESTS_POOL:-0}" == "1" || "${KOVO_FAST_TESTS_POOL:-}" == "true" ]]; then
+    step "prebuild (build/ missing; blocking for --pool)"
+    if npm run build >"$GATE_LOG_DIR/build.log" 2>&1; then
+      echo "PASS: npm run build"
+    else
+      tail -20 "$GATE_LOG_DIR/build.log"
+      echo "WARN: npm run build failed; UI suites will report it" >&2
+    fi
   else
-    tail -20 "$GATE_LOG_DIR/build.log"
-    echo "WARN: npm run build failed; UI suites will report it" >&2
+    step "prebuild (build/ missing; background)"
+    PREBUILD_BG=1
+    PREBUILD_STATE="running"
+    PREBUILD_T0="$(date +%s)"
+    bg_launch "$GATE_LOG_DIR/build.log" "$GATE_LOG_DIR/build.rc" npm run build
+    PREBUILD_PID=$BG_LAST_PID
+    echo "started: npm run build (pgid ${PREBUILD_PID}); check-prod-deps + build-consumer suites wait for it"
   fi
 fi
 
@@ -837,21 +866,104 @@ if (( RUN_UNWIRED == 1 )); then
   watch_check unwired "unwired-export ratchet" "$unwired_pid" "$GATE_LOG_DIR/unwired.rc"
 fi
 
+# Fast-suite plan: one run launched now (`fast`), plus — only while a background prebuild is in
+# flight — a second run of the build-consumer suites launched the moment the build finishes
+# (`fast-late`, see `prebuild_harvest`). Without a background prebuild everything runs in `fast`.
+FAST_CMD=(bash scripts/run-fast-tests.sh --suites-only --quarantine tests/QUARANTINE.json)
+FAST_SEL_ARGS=()
+FAST_LATE_ARGS=()
+fast_late_pid=""
+if [[ "$FAST_TEST_MODE" == "scoped" ]]; then
+  for tf in "${SCOPED_TEST_FILES[@]}"; do
+    FAST_SEL_ARGS+=(--file "$tf")
+  done
+fi
+FAST_NOW_ARGS=("${FAST_SEL_ARGS[@]}")
+FAST_RUN_NOW=0
+FAST_RUN_LATE=0
+if [[ "$FAST_TEST_MODE" == "full" ]] || [[ "$FAST_TEST_MODE" == "scoped" && ${#SCOPED_TEST_FILES[@]} -gt 0 ]]; then
+  FAST_RUN_NOW=1
+fi
+
+# Partition the selected suites into build consumers (late) and everything else (now). A full
+# run first takes the whole-corpus inventory (`--check-only --shard 1/1`): that pass performs the
+# same quarantine validation + orphan/accounting checks as an unscoped run, which the two
+# `--files-from` runs would otherwise skip. Any inventory failure falls back to the unsplit run,
+# simply launched after the build (it then reports the inventory errors itself).
+fast_partition_for_prebuild() {
+  local list="$GATE_LOG_DIR/fast-selected.files" tf
+  local early="$GATE_LOG_DIR/fast-now.files" late="$GATE_LOG_DIR/fast-late.files"
+  if [[ "$FAST_TEST_MODE" == "full" ]]; then
+    bash scripts/run-fast-tests.sh --check-only --json --shard 1/1 --quarantine tests/QUARANTINE.json \
+      >"$GATE_LOG_DIR/fast-inventory.json" 2>"$GATE_LOG_DIR/fast-inventory.err" || return 1
+    node -e '
+      const j = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"))
+      if (!j || j.ok !== true || !Array.isArray(j.shardFiles) || j.shardFiles.length === 0) process.exit(1)
+      process.stdout.write(j.shardFiles.join("\n") + "\n")
+    ' "$GATE_LOG_DIR/fast-inventory.json" >"$list" 2>>"$GATE_LOG_DIR/fast-inventory.err" || return 1
+  else
+    printf '%s\n' "${SCOPED_TEST_FILES[@]}" >"$list"
+  fi
+  : >"$early"
+  : >"$late"
+  while IFS= read -r tf; do
+    [[ -n "$tf" ]] || continue
+    if test_needs_build "$tf"; then echo "$tf" >>"$late"; else echo "$tf" >>"$early"; fi
+  done <"$list"
+  FAST_RUN_NOW=0
+  FAST_NOW_ARGS=()
+  if [[ -s "$early" ]]; then FAST_RUN_NOW=1; FAST_NOW_ARGS=(--files-from "$early"); fi
+  if [[ -s "$late" ]]; then FAST_RUN_LATE=1; FAST_LATE_ARGS=(--files-from "$late"); fi
+  echo "fast suites: $(wc -l <"$early") start now, $(wc -l <"$late") build consumer(s) wait for the background prebuild"
+}
+
 if [[ -n "$FAILFAST_REASON" && "$FAST_TEST_MODE" != "skip" ]]; then
   FAST_KILLED=1
-elif [[ "$FAST_TEST_MODE" == "full" ]]; then
-  bg_launch "$GATE_LOG_DIR/fast.log" "$GATE_LOG_DIR/fast.rc" \
-    bash scripts/run-fast-tests.sh --suites-only --quarantine tests/QUARANTINE.json
-  fast_pid=$BG_LAST_PID
-elif [[ "$FAST_TEST_MODE" == "scoped" && ${#SCOPED_TEST_FILES[@]} -gt 0 ]]; then
-  scoped_flags=()
-  for tf in "${SCOPED_TEST_FILES[@]}"; do
-    scoped_flags+=(--file "$tf")
-  done
-  bg_launch "$GATE_LOG_DIR/fast.log" "$GATE_LOG_DIR/fast.rc" \
-    bash scripts/run-fast-tests.sh --suites-only --quarantine tests/QUARANTINE.json "${scoped_flags[@]}"
+  FAST_RUN_NOW=0
+elif (( FAST_RUN_NOW == 1 && PREBUILD_BG == 1 )); then
+  step "fast-suite split (background prebuild)"
+  if ! fast_partition_for_prebuild; then
+    echo "WARN: fast-suite inventory failed; running the unsplit fast suites after the prebuild" >&2
+    FAST_RUN_NOW=0
+    FAST_RUN_LATE=1
+    FAST_LATE_ARGS=("${FAST_SEL_ARGS[@]}")
+  fi
+fi
+if (( FAST_RUN_NOW == 1 )); then
+  bg_launch "$GATE_LOG_DIR/fast.log" "$GATE_LOG_DIR/fast.rc" "${FAST_CMD[@]}" "${FAST_NOW_ARGS[@]}"
   fast_pid=$BG_LAST_PID
 fi
+
+# Background-prebuild supervisor hook (called from the fail-fast loop below). On completion (pass
+# or fail — a failed build stays a WARN, exactly like the blocking prebuild) it launches the
+# deferred check-prod-deps check and the build-consumer suites. On fail-fast it kills the build and
+# removes its completion sentinel so the next gate run rebuilds instead of trusting a partial bundle.
+prebuild_harvest() {
+  [[ "$PREBUILD_STATE" == "running" ]] || return 0
+  if [[ -n "$FAILFAST_REASON" ]]; then
+    kill_group "$PREBUILD_PID"
+    wait "$PREBUILD_PID" 2>/dev/null
+    PREBUILD_STATE="done"
+    PREBUILD_RC="KILLED"
+    [[ -L build ]] || rm -f -- build/server/server.js
+    if (( FAST_RUN_LATE == 1 )); then FAST_KILLED=1; fi
+    return 0
+  fi
+  if [[ ! -s "$GATE_LOG_DIR/build.rc" ]] && kill -0 "$PREBUILD_PID" 2>/dev/null; then
+    return 0
+  fi
+  wait "$PREBUILD_PID" 2>/dev/null
+  if [[ -s "$GATE_LOG_DIR/build.rc" ]]; then PREBUILD_RC="$(<"$GATE_LOG_DIR/build.rc")"; else PREBUILD_RC="125"; fi
+  PREBUILD_STATE="done"
+  PREBUILD_DONE_S="$(date +%s)"
+  bg_launch "$GATE_LOG_DIR/prod-deps.log" "$GATE_LOG_DIR/prod-deps.rc" "${PROD_DEPS_CMD[@]}"
+  watch_check prod-deps "$PROD_DEPS_LABEL" "$BG_LAST_PID" "$GATE_LOG_DIR/prod-deps.rc"
+  if (( FAST_RUN_LATE == 1 )); then
+    bg_launch "$GATE_LOG_DIR/fast-late.log" "$GATE_LOG_DIR/fast-late.rc" "${FAST_CMD[@]}" "${FAST_LATE_ARGS[@]}"
+    fast_late_pid=$BG_LAST_PID
+  fi
+  pending=1
+}
 
 # Static checks start after the fast suites so the longest (LPT-first) suites claim CPUs at t=0.
 static_checks_launch
@@ -883,18 +995,26 @@ while :; do
     failfast_t0="$(now_ms)"
   fi
 
+  prebuild_harvest
+
   fast_alive=0
+  fast_alive_pgids=()
   if [[ -n "$fast_pid" && ! -s "$GATE_LOG_DIR/fast.rc" ]] && kill -0 "$fast_pid" 2>/dev/null; then
     fast_alive=1
+    fast_alive_pgids+=("$fast_pid")
+  fi
+  if [[ -n "$fast_late_pid" && ! -s "$GATE_LOG_DIR/fast-late.rc" ]] && kill -0 "$fast_late_pid" 2>/dev/null; then
+    fast_alive=1
+    fast_alive_pgids+=("$fast_late_pid")
   fi
   if [[ -n "$FAILFAST_REASON" && $fast_alive -eq 1 && $FAST_KILLED -eq 0 ]]; then
-    echo "worker-gate: FAIL-FAST — '${FAILFAST_REASON}' failed; killing fast suites (pgid ${fast_pid})" >&2
-    kill_group "$fast_pid"
+    echo "worker-gate: FAIL-FAST — '${FAILFAST_REASON}' failed; killing fast suites (pgid ${fast_alive_pgids[*]})" >&2
+    for pgid in "${fast_alive_pgids[@]}"; do kill_group "$pgid"; done
     FAST_KILLED=1
     fast_alive=0
   fi
 
-  if (( pending == 0 && fast_alive == 0 )); then
+  if (( pending == 0 && fast_alive == 0 )) && [[ "$PREBUILD_STATE" != "running" ]]; then
     break
   fi
   if (( pending == 1 && PREFLIGHT == 0 )) && [[ -n "$FAILFAST_REASON" ]] \
@@ -920,11 +1040,43 @@ if [[ -n "$fast_pid" ]]; then
 fi
 # Normalise rc strings: anything non-numeric (ABORTED) is a failure, never an arithmetic 0.
 rc_num() { if [[ "$1" =~ ^[0-9]+$ ]]; then echo "$1"; else echo 125; fi; }
+fast_rc="$(rc_num "$fast_rc")"
+if [[ -n "$fast_late_pid" ]]; then
+  wait "$fast_late_pid" 2>/dev/null
+  fast_late_rc=143
+  if [[ -s "$GATE_LOG_DIR/fast-late.rc" ]]; then fast_late_rc="$(rc_num "$(<"$GATE_LOG_DIR/fast-late.rc")")"; fi
+  if (( fast_rc == 0 )); then fast_rc="$fast_late_rc"; fi
+fi
 if [[ -n "$tsc_pid" ]]; then tsc_rc="$(rc_num "${CHK_RC[tsc]:-ABORTED}")"; fi
 if [[ -n "$unwired_pid" ]]; then unwired_rc="$(rc_num "${CHK_RC[unwired]:-ABORTED}")"; fi
-fast_rc="$(rc_num "$fast_rc")"
+
+if (( PREBUILD_BG == 1 )); then
+  step "prebuild (background npm run build)"
+  if [[ "$PREBUILD_RC" == "0" ]]; then
+    echo "PASS: npm run build (background, finished $(( ${PREBUILD_DONE_S:-$(date +%s)} - PREBUILD_T0 ))s after start)"
+  elif [[ "$PREBUILD_RC" == "KILLED" ]]; then
+    echo "prebuild: KILLED (fail-fast after '${FAILFAST_REASON}' failed; partial build/ invalidated)" >&2
+  else
+    tail -20 "$GATE_LOG_DIR/build.log"
+    echo "WARN: npm run build failed; UI suites will report it" >&2
+  fi
+fi
 
 static_checks_report
+
+# check-prod-deps deferred behind the background prebuild (registered via watch_check on launch).
+if (( PREBUILD_BG == 1 )); then
+  prod_deps_rc="${CHK_RC[prod-deps]:-ABORTED}"
+  step "$PROD_DEPS_LABEL"
+  [[ -f "$GATE_LOG_DIR/prod-deps.log" ]] && cat "$GATE_LOG_DIR/prod-deps.log"
+  if [[ "$prod_deps_rc" == "ABORTED" ]]; then
+    echo "ABORTED (fail-fast): ${PROD_DEPS_LABEL} (deferred until the background prebuild finished) did not run to completion after the first failure (${FAILFAST_REASON}); re-run after fixing it" >&2
+    fail=1
+  elif (( $(rc_num "$prod_deps_rc") != 0 )); then
+    echo "FAILED: ${PROD_DEPS_LABEL}" >&2
+    fail=1
+  fi
+fi
 
 step "typecheck"
 if (( RUN_TSC == 0 )); then
@@ -983,7 +1135,11 @@ elif (( FAST_KILLED == 1 )); then
   echo "fast-tests: KILLED (fail-fast after '${FAILFAST_REASON}' failed; fix the static failure and re-run)" >&2
   fail=1
 else
-  cat "$GATE_LOG_DIR/fast.log"
+  [[ -f "$GATE_LOG_DIR/fast.log" ]] && cat "$GATE_LOG_DIR/fast.log"
+  if [[ -f "$GATE_LOG_DIR/fast-late.log" ]]; then
+    printf '\n-- build-consumer suites (after background prebuild)\n'
+    cat "$GATE_LOG_DIR/fast-late.log"
+  fi
   if (( fast_rc != 0 )); then
     echo "FAILED: fast behavioral suites / quarantine / orphan check" >&2
     fail=1

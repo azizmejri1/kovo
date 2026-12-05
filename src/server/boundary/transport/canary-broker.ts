@@ -42,7 +42,7 @@ import type { StageFailure, StageResult } from '../../core/result/stage-result.t
 import { cancelOobDrainForRun } from '../../core/ports/oob-drain.ts'
 import { assertValidRunId } from '../../run-context.ts'
 import { canaries } from '../../storage/schema.ts'
-import type { Store } from '../../store.ts'
+import type { BoundaryStore } from '../../core/ports/boundary-storage.ts'
 import {
   detailToCanaryHit,
   formatHostForUrl,
@@ -112,6 +112,9 @@ export interface CanaryDnsListenerOptions {
   dnsSinkIp?: string
   dnsProvider?: OobDnsProvider
 }
+
+/** Full storage facade: boundary slice plus the second-order canary ledger (`Store` satisfies both). */
+type Store = BoundaryStore & SecondOrderStore
 
 const defaultDnsDomain = 'canary.kovo.invalid'
 

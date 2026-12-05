@@ -5,15 +5,17 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
+import type { TestContext } from 'node:test'
 import { newRun } from '../src/domain.ts'
 import {
   bucketDurationSec,
   bucketRepoCount,
+  bucketRunCount,
   captureTelemetryEvent,
   classifyModelProvider,
   getTelemetryState,
@@ -24,6 +26,7 @@ import {
   sanitizeTelemetryProperties,
   setTelemetryConsent,
   TELEMETRY_TIMEOUT_MS,
+  telemetryEnvDisabled,
   trackOnboardingMilestone,
 } from '../src/server/orchestration/telemetry/telemetry.ts'
 import type { TelemetryEnv } from '../src/server/orchestration/telemetry/telemetry.ts'
@@ -49,8 +52,8 @@ function recorder() {
   return { calls, fetchImpl }
 }
 
-/** Bare in-memory DB with only the columns the telemetry module/hook read (fast, hermetic). */
-function memStore() {
+/** Bare in-memory DB with only the columns the telemetry module/hook read (fast, hermetic, zero-leak). */
+function memStore(t: TestContext) {
   const client = new DatabaseSync(':memory:')
   client.exec(`
     CREATE TABLE store_settings (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
@@ -59,15 +62,20 @@ function memStore() {
     CREATE TABLE findings (id TEXT PRIMARY KEY, run_id TEXT, status TEXT, severity TEXT,
       superseded_by_finding_id TEXT, triage_status TEXT DEFAULT 'open', title TEXT, cwe TEXT, origin TEXT);
   `)
-  return { client, directory: mkdtempSync(join(tmpdir(), 'kovo-telemetry-')) }
+  const directory = mkdtempSync(join(tmpdir(), 'kovo-telemetry-'))
+  t.after(() => {
+    client.close()
+    rmSync(directory, { recursive: true, force: true })
+  })
+  return { client, directory }
 }
 
 async function settle() {
   for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve))
 }
 
-test('default consent is unset and nothing is sent', async () => {
-  const store = memStore()
+test('default consent is unset and nothing is sent', async t => {
+  const store = memStore(t)
   const { calls, fetchImpl } = recorder()
   assert.equal(readTelemetryConsent(store), 'unset')
   assert.equal(isTelemetryActive(store, { env: ENV, fetchImpl }), false)
@@ -77,8 +85,8 @@ test('default consent is unset and nothing is sent', async () => {
   assert.equal(calls.length, 0)
 })
 
-test('empty KOVO_POSTHOG_KEY → configured:false and zero requests even with consent enabled', async () => {
-  const store = memStore()
+test('empty KOVO_POSTHOG_KEY → configured:false and zero requests even with consent enabled', async t => {
+  const store = memStore(t)
   const { calls, fetchImpl } = recorder()
   for (const key of [undefined, '', '   ']) {
     const env = { KOVO_POSTHOG_KEY: key }
@@ -91,12 +99,16 @@ test('empty KOVO_POSTHOG_KEY → configured:false and zero requests even with co
   assert.equal(getTelemetryState(store, { env: { KOVO_TELEMETRY_PREVIEW: '1' } }).configured, true, 'UI preview flag only shows the banner')
 })
 
-test('KOVO_TELEMETRY=0|false, DO_NOT_TRACK=1, and NODE_ENV=test are hard kill-switches', async () => {
-  const store = memStore()
+test('KOVO_TELEMETRY=0|false|off|no, DO_NOT_TRACK=1|true|yes|on, and NODE_ENV=test are hard kill-switches', async t => {
+  const store = memStore(t)
   const { calls, fetchImpl } = recorder()
   await setTelemetryConsent(store, 'enabled', { env: { ...ENV, DO_NOT_TRACK: '1' }, fetchImpl })
   assert.equal(readTelemetryConsent(store), 'enabled')
-  for (const extra of [{ KOVO_TELEMETRY: '0' }, { KOVO_TELEMETRY: 'false' }, { KOVO_TELEMETRY: 'FALSE' }, { DO_NOT_TRACK: '1' }]) {
+  const killSwitches = [
+    ...['0', 'false', 'FALSE', 'off', ' Off ', 'no'].map(KOVO_TELEMETRY => ({ KOVO_TELEMETRY })),
+    ...['1', 'true', 'TRUE', 'yes', 'on', ' 1 '].map(DO_NOT_TRACK => ({ DO_NOT_TRACK })),
+  ]
+  for (const extra of killSwitches) {
     const env = { ...ENV, ...extra }
     assert.equal(isTelemetryActive(store, { env, fetchImpl }), false, JSON.stringify(extra))
     assert.equal(getTelemetryState(store, { env }).envDisabled, true)
@@ -107,8 +119,8 @@ test('KOVO_TELEMETRY=0|false, DO_NOT_TRACK=1, and NODE_ENV=test are hard kill-sw
   assert.equal(calls.length, 0)
 })
 
-test('opt-in + key → exact allowlisted /capture/ payload with $ip:null, geoip disabled, random UUID distinct_id', async () => {
-  const store = memStore()
+test('opt-in + key → exact allowlisted /capture/ payload with $ip:null, geoip disabled, random UUID distinct_id', async t => {
+  const store = memStore(t)
   const { calls, fetchImpl } = recorder()
   const env = { ...ENV, KOVO_VERSION: 'v0.9.1' }
   await setTelemetryConsent(store, 'enabled', { env, fetchImpl })
@@ -144,8 +156,8 @@ test('opt-in + key → exact allowlisted /capture/ payload with $ip:null, geoip 
   assert.equal(calls.length, 3)
 })
 
-test('adversarial leak attempts are stripped or normalized and never appear in the HTTP body', async () => {
-  const store = memStore()
+test('adversarial leak attempts are stripped or normalized and never appear in the HTTP body', async t => {
+  const store = memStore(t)
   const { calls, fetchImpl } = recorder()
   await setTelemetryConsent(store, 'enabled', { env: ENV, fetchImpl })
   const leaks = [
@@ -184,7 +196,7 @@ test('adversarial leak attempts are stripped or normalized and never appear in t
   assert.ok(!allBodies.includes('acme'), 'no customer-identifying fragment')
 })
 
-test('model IDs: public providers keep safe preset IDs, custom endpoints and unsafe IDs normalize to "custom"', async () => {
+test('model IDs: public providers keep safe preset IDs, custom endpoints and unsafe IDs normalize to "custom"', async t => {
   assert.equal(classifyModelProvider('https://openrouter.ai/api/v1'), 'openrouter')
   assert.equal(classifyModelProvider('https://api.anthropic.com/v1'), 'anthropic')
   assert.equal(classifyModelProvider('https://api.openai.com/v1'), 'openai')
@@ -194,16 +206,54 @@ test('model IDs: public providers keep safe preset IDs, custom endpoints and uns
   assert.equal(classifyModelProvider('not a url'), 'custom')
   const norm = (model_provider_class: string, model_id: string) =>
     sanitizeTelemetryProperties('kovo_onboarding_milestone', { milestone: 'model_configured', model_provider_class, model_id })?.model_id
-  assert.equal(norm('openrouter', 'deepseek/deepseek-v4.1-flash-1017'), 'deepseek/deepseek-v4.1-flash-1017')
-  assert.equal(norm('anthropic', 'claude-opus-5-5'), 'claude-opus-5-5')
+  const publicIds: Array<[string, string, string?]> = [
+    ['openrouter', 'deepseek/deepseek-v4.1-flash-1017'],
+    ['openrouter', 'anthropic/claude-sonnet-5-5'],
+    ['openrouter', 'openai/gpt-4o-mini'],
+    ['openrouter', 'google/gemini-2.5-flash-preview-05-20'],
+    ['openrouter', 'meta-llama/llama-4-maverick-17b-128e-instruct'],
+    ['openrouter', 'mistralai/mixtral-8x7b-instruct'],
+    ['openrouter', 'qwen/qwen3-235b-a22b-2507'],
+    ['openrouter', 'moonshotai/kimi-k2:free'],
+    ['openrouter', 'Z-AI/GLM-4.6', 'z-ai/glm-4.6'],
+    ['anthropic', 'claude-opus-5-5'],
+    ['anthropic', 'claude-3-5-sonnet-20241022'],
+    ['openai', 'gpt-4.1-mini'],
+    ['openai', 'o4-mini'],
+    ['openai', 'gpt-5-chat-latest'],
+    ['gemini', 'gemini-2.5-pro'],
+    ['gemini', 'models/gemini-2.0-flash', 'gemini-2.0-flash'],
+  ]
+  for (const [provider, id, expected] of publicIds) assert.equal(norm(provider, id), expected ?? id, `${provider} ${id}`)
   assert.equal(norm('ollama', 'llama3:8b'), 'custom', 'self-hosted providers never send the model name')
   assert.equal(norm('custom', 'gpt-5'), 'custom')
   for (const unsafe of ['https://x.acme.com/m', 'a//b', 'alice@acme.com', '10.1.2.3', 'sk-ant-0123456789abcdef0123', 'x'.repeat(81), '/etc/passwd']) {
     assert.equal(norm('openrouter', unsafe), 'custom', unsafe)
   }
+  // Rule 3: fine-tunes, tuned models, and private org slugs carry customer identity → never sent.
+  const orgLeaks: Array<[string, string]> = [
+    ['openai', 'ft:gpt-4o-mini-2024-07-18:acme-corp:billing:9xYz'],
+    ['openai', 'ft:gpt-4o-mini-2024-07-18:acme-corp::9xYz'],
+    ['openrouter', 'openai/ft:gpt-4o-mini-2024-07-18:acme-corp:billing:9xYz'],
+    ['openrouter', 'acme-corp/private-router'],
+    ['openrouter', 'acme-corp/gpt-4o'],
+    ['openrouter', 'openai/gpt-4o-acme-corp'],
+    ['openrouter', 'anthropic/claude-opus-5-5:acme'],
+    ['openrouter', 'openai/gpt-4o/acme'],
+    ['openrouter', 'deepseek/acme-deepseek'],
+    ['gemini', 'tunedModels/acme-bot'],
+    ['gemini', 'tunedmodels/acme-bot'],
+    ['gemini', 'models/acme-bot'],
+    ['gemini', 'gemini-2.5-pro-acme1'],
+    ['anthropic', 'claude-acme-billing'],
+    ['anthropic', 'acme-corp/claude-opus-5-5'],
+    ['openai', 'gpt-4o:acme'],
+    ['openai', 'acme-llm'],
+  ]
+  for (const [provider, leak] of orgLeaks) assert.equal(norm(provider, leak), 'custom', `${provider} ${leak}`)
 
   // The hook classifies server-side: the endpoint URL never reaches the body.
-  const store = memStore()
+  const store = memStore(t)
   const { calls, fetchImpl } = recorder()
   await setTelemetryConsent(store, 'enabled', { env: ENV, fetchImpl })
   recordModelConfiguredTelemetry(store, { endpoint: 'https://llm.internal.acme.com/v1', model: 'acme-secret-model' }, { env: ENV, fetchImpl })
@@ -212,10 +262,27 @@ test('model IDs: public providers keep safe preset IDs, custom endpoints and uns
   assert.equal(calls[1]!.json.properties.model_provider_class, 'custom')
   assert.equal(calls[1]!.json.properties.model_id, 'custom')
   assert.ok(!calls[1]!.body.includes('acme'))
+
+  // Public endpoints with an org-scoped model ID: the hook body still carries no org slug.
+  const publicLeaks: Array<[string, string]> = [
+    ['https://api.openai.com/v1', 'ft:gpt-4o-mini-2024-07-18:acme-corp:billing:9xYz'],
+    ['https://openrouter.ai/api/v1', 'acme-corp/private-router'],
+    ['https://generativelanguage.googleapis.com/v1beta', 'tunedModels/acme-bot'],
+  ]
+  for (const [endpoint, model] of publicLeaks) {
+    resetTelemetryInstallId(store) // milestones are once per install ID
+    const before: number = calls.length
+    recordModelConfiguredTelemetry(store, { endpoint, model }, { env: ENV, fetchImpl })
+    await settle()
+    assert.equal(calls.length, before + 1, model)
+    assert.notEqual(calls.at(-1)!.json.properties.model_provider_class, 'custom', endpoint)
+    assert.equal(calls.at(-1)!.json.properties.model_id, 'custom', model)
+    assert.ok(!calls.at(-1)!.body.toLowerCase().includes('acme'), model)
+  }
 })
 
-test('resetTelemetryInstallId rotates to a fresh random UUID; disabling forgets the ID', async () => {
-  const store = memStore()
+test('resetTelemetryInstallId rotates to a fresh random UUID; disabling forgets the ID', async t => {
+  const store = memStore(t)
   const { calls, fetchImpl } = recorder()
   await setTelemetryConsent(store, 'enabled', { env: ENV, fetchImpl })
   const first = readTelemetryInstallId(store)
@@ -239,8 +306,8 @@ test('resetTelemetryInstallId rotates to a fresh random UUID; disabling forgets 
   assert.equal(calls.length, before)
 })
 
-test('getTelemetryState preview events are exactly what would be sent (allowlisted, no identifiers)', () => {
-  const store = memStore()
+test('getTelemetryState preview events are exactly what would be sent (allowlisted, no identifiers)', t => {
+  const store = memStore(t)
   const state = getTelemetryState(store, { env: ENV })
   assert.equal(state.configured, true)
   assert.equal(state.consent, 'unset')
@@ -253,8 +320,8 @@ test('getTelemetryState preview events are exactly what would be sent (allowlist
   assert.ok(!JSON.stringify(state).includes(TEST_KEY), 'the project key is never exposed to the UI')
 })
 
-test('transport failures, non-2xx, and hung requests are bounded and swallowed (never break a user flow)', async () => {
-  const store = memStore()
+test('transport failures, non-2xx, and hung requests are bounded and swallowed (never break a user flow)', async t => {
+  const store = memStore(t)
   const throwing = (async () => { throw new Error('ECONNREFUSED https://telemetry.invalid') }) as typeof fetch
   await setTelemetryConsent(store, 'enabled', { env: ENV, fetchImpl: throwing })
   assert.equal(await captureTelemetryEvent(store, 'kovo_onboarding_milestone', { milestone: 'github_connected' }, { env: ENV, fetchImpl: throwing }), false)
@@ -276,8 +343,8 @@ test('transport failures, non-2xx, and hung requests are bounded and swallowed (
   assert.deepEqual(deps.filter(dep => dep.includes('posthog')), [], 'no third-party PostHog SDK')
 })
 
-test('kovo_run_completed carries only outcome/mode/duration bucket and aggregate severity counts', async () => {
-  const store = memStore()
+test('kovo_run_completed carries only outcome/mode/duration bucket and aggregate severity counts', async t => {
+  const store = memStore(t)
   const { calls, fetchImpl } = recorder()
   await setTelemetryConsent(store, 'enabled', { env: ENV, fetchImpl })
   const now = Date.now()
@@ -300,7 +367,7 @@ test('kovo_run_completed carries only outcome/mode/duration bucket and aggregate
   assert.equal(calls.length, 2)
   assert.equal(calls[1]!.json.event, 'kovo_run_completed')
   assert.deepEqual(calls[1]!.json.properties, {
-    outcome: 'completed', run_mode: 'blackbox', duration_sec_bucket: '5-15m', total_runs_count: 2,
+    outcome: 'completed', run_mode: 'blackbox', duration_sec_bucket: '5-15m', total_runs_count: '2-5',
     findings_critical: 1, findings_high: 1, findings_medium: 1, findings_low: 0, findings_confirmed_total: 3,
     kovo_version: 'dev', $ip: null, $geoip_disable: true, $process_person_profile: false,
   })
@@ -316,6 +383,8 @@ test('kovo_run_completed carries only outcome/mode/duration bucket and aggregate
   assert.equal(bucketDurationSec(3600), '30m+')
   assert.equal(bucketRepoCount(0), '0')
   assert.equal(bucketRepoCount(21), '20+')
+  assert.deepEqual([0, 1, 2, 5, 6, 20, 21, 100, 101, 5000].map(bucketRunCount),
+    ['1', '1', '2-5', '2-5', '6-20', '6-20', '21-100', '21-100', '100+', '100+'])
 })
 
 test('run-completed hook SQL runs against the real Store schema', async () => {
@@ -335,13 +404,93 @@ test('run-completed hook SQL runs against the real Store schema', async () => {
     await settle()
     assert.equal(calls.length, 2, 'opt-in + run_completed')
     assert.equal(calls[1]!.json.properties.outcome, 'cancelled')
-    assert.equal(calls[1]!.json.properties.total_runs_count, 1)
+    assert.equal(calls[1]!.json.properties.total_runs_count, '1')
     assert.equal(getTelemetryState(store, { env: ENV }).completedRunsCount, 1)
     assert.ok(!calls[1]!.body.includes('telemetry-target'))
   } finally {
     store.close()
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('kill-switch inertness: empty / unset values never disable, never enable, and never send without consent', async t => {
+  const inertEnvs = [{}, { KOVO_TELEMETRY: '' }, { DO_NOT_TRACK: '' }, { KOVO_TELEMETRY: '', DO_NOT_TRACK: '' }, { KOVO_TELEMETRY: '  ' }]
+  for (const env of inertEnvs) {
+    assert.equal(telemetryEnvDisabled(env), false, JSON.stringify(env))
+  }
+  for (const env of [{ KOVO_TELEMETRY: '1' }, { KOVO_TELEMETRY: 'true' }, { DO_NOT_TRACK: '0' }, { DO_NOT_TRACK: 'false' }]) {
+    assert.equal(telemetryEnvDisabled(env), false, `opt-out values only: ${JSON.stringify(env)}`)
+  }
+  const store = memStore(t)
+  const { calls, fetchImpl } = recorder()
+  const composeEnv = { ...ENV, KOVO_TELEMETRY: '', DO_NOT_TRACK: '' }
+  // Empty pass-through does not enable anything: consent is still `unset` → zero requests.
+  assert.equal(isTelemetryActive(store, { env: composeEnv, fetchImpl }), false)
+  assert.equal(await trackOnboardingMilestone(store, 'github_connected', {}, { env: composeEnv, fetchImpl }), false)
+  assert.equal(calls.length, 0)
+  // ...and does not disable an explicit opt-in either.
+  await setTelemetryConsent(store, 'enabled', { env: composeEnv, fetchImpl })
+  assert.equal(isTelemetryActive(store, { env: composeEnv, fetchImpl }), true)
+  assert.equal(calls.length, 1)
+})
+
+test('docker-compose passes the KOVO_TELEMETRY / DO_NOT_TRACK kill-switches through to the kovo service', () => {
+  const compose = readFileSync(join(REPO_ROOT, 'docker-compose.yml'), 'utf8')
+  const kovoService = /\n  kovo:\n([\s\S]*?)(?=\n {2}[a-z][\w-]*:\n|\nvolumes:)/.exec(compose)?.[1] ?? ''
+  const environment = /\n {4}environment:\n((?: {6}.*\n|\s*\n)+)/.exec(`\n${kovoService}\n`)?.[1] ?? ''
+  assert.ok(environment.length > 0, 'kovo service environment block')
+  const live = environment.split('\n').filter(line => !line.trim().startsWith('#'))
+  assert.ok(live.includes('      KOVO_TELEMETRY: "${KOVO_TELEMETRY:-}"'), 'KOVO_TELEMETRY pass-through')
+  assert.ok(live.includes('      DO_NOT_TRACK: "${DO_NOT_TRACK:-}"'), 'DO_NOT_TRACK pass-through')
+  // The compose default (`:-` → empty string) must stay inert; a set value must reach the gate.
+  assert.equal(telemetryEnvDisabled({ KOVO_TELEMETRY: '', DO_NOT_TRACK: '' }), false)
+  assert.equal(telemetryEnvDisabled({ KOVO_TELEMETRY: 'off', DO_NOT_TRACK: '' }), true)
+  assert.equal(telemetryEnvDisabled({ KOVO_TELEMETRY: '', DO_NOT_TRACK: 'true' }), true)
+})
+
+test('kovo_version is strict semver/sha/dev and KOVO_POSTHOG_HOST must be a bare https origin', async t => {
+  const store = memStore(t)
+  const { calls, fetchImpl } = recorder()
+  await setTelemetryConsent(store, 'enabled', { env: ENV, fetchImpl })
+  const versions: Array<[string, string]> = [
+    ['v0.0.5', 'v0.0.5'], ['1.2.3', '1.2.3'], ['v1.2.3-rc.1', 'v1.2.3-rc.1'], ['v1.2.3-beta', 'v1.2.3-beta'],
+    ['sha-abc1234', 'sha-abc1234'], ['dev', 'dev'],
+    ['v1.2.3-acme-corp-build', 'v1.2.3'], ['v1.2.3+acme.billing', 'v1.2.3'], ['v1.2.3-rc.1.acme', 'v1.2.3'],
+    ['acme-corp', 'dev'], ['', 'dev'], ['/home/alice/kovo', 'dev'],
+  ]
+  for (const [KOVO_VERSION, expected] of versions) {
+    const env = { ...ENV, KOVO_VERSION }
+    await captureTelemetryEvent(store, 'kovo_onboarding_milestone', { milestone: 'github_connected' }, { env, fetchImpl })
+    assert.equal(calls.at(-1)!.json.properties.kovo_version, expected, KOVO_VERSION)
+  }
+  const hosts: Array<[string, string]> = [
+    ['https://eu.i.posthog.com', 'https://eu.i.posthog.com/capture/'],
+    ['https://eu.i.posthog.com/', 'https://eu.i.posthog.com/capture/'],
+    ['https://user:pass@evil.invalid', 'https://us.i.posthog.com/capture/'],
+    ['https://token@evil.invalid', 'https://us.i.posthog.com/capture/'],
+    ['https://evil.invalid/collect?acme=1', 'https://us.i.posthog.com/capture/'],
+    ['https://evil.invalid/path', 'https://us.i.posthog.com/capture/'],
+    ['https://evil.invalid?x', 'https://us.i.posthog.com/capture/'],
+    ['https://evil.invalid#frag', 'https://us.i.posthog.com/capture/'],
+    ['http://plain.invalid', 'https://us.i.posthog.com/capture/'],
+    ['', 'https://us.i.posthog.com/capture/'],
+  ]
+  for (const [KOVO_POSTHOG_HOST, expected] of hosts) {
+    const env = { ...ENV, KOVO_POSTHOG_HOST }
+    await captureTelemetryEvent(store, 'kovo_onboarding_milestone', { milestone: 'github_connected' }, { env, fetchImpl })
+    assert.equal(calls.at(-1)!.url, expected, KOVO_POSTHOG_HOST)
+  }
+  assert.ok(!calls.map(c => c.body).join('\n').includes('acme'))
+})
+
+test('memStore temp dirs and DB handles are cleaned up after each test (zero leak)', async t => {
+  let directory = ''
+  await t.test('inner', st => {
+    directory = memStore(st).directory
+    assert.ok(existsSync(directory))
+  })
+  assert.ok(directory.startsWith(join(tmpdir(), 'kovo-telemetry-')))
+  assert.equal(existsSync(directory), false, 'temp dir removed after the test that created it')
 })
 
 test('repo hygiene: Dockerfile ARG has an empty default and no PostHog key is tracked in git', () => {

@@ -395,7 +395,6 @@ function makeFetch(
               },
               {
                 allowLocalLab: false,
-                allowHttp: allowLocalModel,
                 allowedLoopbackOnlyHosts: allowLocalModel ? ['127.0.0.1', 'localhost'] : undefined,
                 timeoutMs: totalTimeoutMs,
                 maxResponseBytes: Math.max(responseLimit * 2, 4 * 1024 * 1024),

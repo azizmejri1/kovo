@@ -12,7 +12,12 @@
  */
 import { RunAsyncPollBudgetLedgerBase } from './core/budgets/run-safety-budgets-async-poll.ts'
 import type { AsyncPollBudgetLedgerOptions, AsyncPollLedgerTables } from './core/budgets/run-safety-budgets-async-poll.ts'
-import { parseBoundedBudgetEnv, resolveBoundedBudgetCap, selectWithPerKeyFloor } from './core/budgets/run-safety-budgets-bounds.ts'
+import {
+  DEFAULT_MAX_TUNNEL_LIFETIME_MS,
+  parseBoundedBudgetEnv,
+  resolveBoundedBudgetCap,
+  selectWithPerKeyFloor,
+} from './core/budgets/run-safety-budgets-bounds.ts'
 import { resolveBranchEconomyBudgetsWith, resolveBranchMaxTurnsWith } from './core/budgets/run-safety-budgets-branch-economy.ts'
 import type { BranchEconomyBudgetInput, BranchEconomyBudgetTables } from './core/budgets/run-safety-budgets-branch-economy.ts'
 import { runBoundedParallel, runKeyedExclusive, settledValuesOrThrow } from './core/budgets/run-safety-budgets-parallel.ts'
@@ -67,7 +72,7 @@ import type {
   WorldBuilderWallClockCapInput,
 } from './core/budgets/run-safety-budgets-workload.ts'
 
-export { parseBoundedBudgetEnv, resolveBoundedBudgetCap, selectWithPerKeyFloor }
+export { DEFAULT_MAX_TUNNEL_LIFETIME_MS, parseBoundedBudgetEnv, resolveBoundedBudgetCap, selectWithPerKeyFloor }
 export { runBoundedParallel, runKeyedExclusive, settledValuesOrThrow }
 export type { AsyncPollBudgetLedgerOptions, AsyncPollBudgetUsage } from './core/budgets/run-safety-budgets-async-poll.ts'
 export type { BranchEconomyBudgetInput } from './core/budgets/run-safety-budgets-branch-economy.ts'
