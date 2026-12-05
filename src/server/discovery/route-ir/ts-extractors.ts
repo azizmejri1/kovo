@@ -625,7 +625,9 @@ function nextFileRoutes(w: FileWalker, sf: ts.SourceFile, file: string): void {
       w.facts.local.push({ framework: 'next-app', protocol: 'http', method: ex.name, path: appRoute, line, guardChain: guards, slots: w.slots(fn), proven: true })
     } else if (pagesApi !== null && ex.name === 'default') {
       for (const method of pagesMethods(fn ?? sf)) w.facts.local.push({ framework: 'next-pages', protocol: 'http', method, path: pagesApi, line, guardChain: guards, slots: w.slots(fn), proven: true })
-    } else if (fileLevelServer && (fn || ex.value)) w.facts.exportedActions.push({ name: ex.name, line, slots: w.slots(fn), guardChain: guards })
+    } else if (fileLevelServer && (fn || ex.value)) {
+      w.facts.exportedActions.push({ name: ex.name, line, slots: w.slots(fn), guardChain: guards })
+    }
   }
   w.facts.pageRoute = nextAppPath(file, 'page')
 }

@@ -55,7 +55,8 @@ describe('C7-B extractNextServerActionRefs', () => {
   })
 
   it('stays bounded on large bundles', () => {
-    const many = Array.from({ length: MAX_NEXT_ACTIONS_PER_CHUNK + 20 }, (_, i) => `createServerReference("${i.toString(16).padStart(40, '0')}",a.callServer,void 0,a.f,"act${i}")`).join(';')
+    const ref = (i: number): string => `createServerReference("${i.toString(16).padStart(40, '0')}",a.callServer,void 0,a.f,"act${i}")`
+    const many = Array.from({ length: MAX_NEXT_ACTIONS_PER_CHUNK + 20 }, (_, i) => ref(i)).join(';')
     const started = Date.now()
     assert.equal(extractNextServerActionRefs(many).length, MAX_NEXT_ACTIONS_PER_CHUNK)
     assert.equal(extractNextServerActionRefs(`createServerReference(${'('.repeat(50_000)}`).length, 0)
@@ -99,7 +100,8 @@ describe('C7-B NextServerActionLedger', () => {
     assert.equal(ledger.flush(storage as never, 'run_1', undefined), 0)
     for (let c = 0; c <= Math.ceil(MAX_NEXT_ACTIONS_PER_ORIGIN / MAX_NEXT_ACTIONS_PER_CHUNK); c += 1) {
       const n = MAX_NEXT_ACTIONS_PER_CHUNK
-      const code = Array.from({ length: n }, (_, i) => `createServerReference("${(c * n + i).toString(16).padStart(40, '0')}",a.callServer)`).join(';')
+      const id = (i: number): string => (c * n + i).toString(16).padStart(40, '0')
+      const code = Array.from({ length: n }, (_, i) => `createServerReference("${id(i)}",a.callServer)`).join(';')
       ledger.add({ origin: 'https://o.example.test', code })
     }
     assert.equal(ledger.hints().length, MAX_NEXT_ACTIONS_PER_ORIGIN)

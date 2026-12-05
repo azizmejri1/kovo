@@ -346,7 +346,6 @@ export type {
 // ---------------------------------------------------------------------------
 // SPEEDUP-DYAD(d): parallel run startup + workload-scaled worker concurrency
 // ---------------------------------------------------------------------------
-
 const DEFAULT_AUTH_CONCURRENCY = 4
 const DEFAULT_REPO_SYNC_CONCURRENCY = 5
 
@@ -355,17 +354,14 @@ export const STARTUP_CONCURRENCY_DEFAULTS = {
   authConcurrency: DEFAULT_AUTH_CONCURRENCY,
   repoSyncConcurrency: DEFAULT_REPO_SYNC_CONCURRENCY,
 } as const
-
 export const STARTUP_CONCURRENCY_HARD_CEILINGS = {
   authConcurrency: 8,
   repoSyncConcurrency: 10,
 } as const
-
 export const STARTUP_CONCURRENCY_ENV_KEYS = {
   authConcurrency: 'KOVO_AUTH_CONCURRENCY',
   repoSyncConcurrency: 'KOVO_REPO_SYNC_CONCURRENCY',
 } as const
-
 export type StartupConcurrencyKind = keyof typeof STARTUP_CONCURRENCY_DEFAULTS
 
 /** Resolve a startup fan-out width: explicit > positive integer env > default, clamped to `[1, hardCeiling]`. */
@@ -608,29 +604,17 @@ export const DISCOVERY_PARSE_CEILINGS = {
 const NEXT_CHUNK_FETCH_BUDGET = { default: 64, hardMax: 512, envKey: 'KOVO_NEXT_CHUNK_FETCH_MAX' } as const
 export const resolveNextChunkFetchBudget = (chunkMapSize = 0, explicit?: number): number => resolveBoundedBudgetCap(
   explicit, NEXT_CHUNK_FETCH_BUDGET.envKey, Math.max(NEXT_CHUNK_FETCH_BUDGET.default, chunkMapSize), NEXT_CHUNK_FETCH_BUDGET.hardMax)
-
-// ---- C21 static sink compiler + knowledge / working-set physical ceilings (OOM guards, never semantic micro-caps) ----
-/** Next.js Server Action refs harvested from one client chunk (`next_actions_per_chunk`). */
+// C21 physical OOM ceilings: Next action refs per chunk / origin, entrypoint->sink call levels (entry + 2 hops), KV-cached briefing chars, working-set compaction chars (`KOVO_WORKING_SET_COMPACT_CHARS`, max 4M), REPL pool.
 export const NEXT_ACTIONS_PER_CHUNK_MAX = 500
-/** Distinct Next.js Server Actions retained per origin; overflow is counted as `dropped` (`next_actions_per_origin`). */
 export const NEXT_ACTIONS_PER_ORIGIN_MAX = 2_000
-/** Import / call hops walked from an entrypoint to an ORM / HTTP / auth sink (entrypoint + 2 hops + sink file). */
 export const MAX_SINK_CALL_DEPTH = 3
-/** Single priority-ranked, KV-cached app knowledge briefing ceiling (chars) shared by every worker. */
 export const APP_KNOWLEDGE_BRIEFING_MAX_CHARS = 64_000
-/** Context-size-triggered working-set compaction threshold (chars); `KOVO_WORKING_SET_COMPACT_CHARS` overrides. */
 export const WORKING_SET_COMPACT_CHARS_DEFAULT = 500_000
-const WORKING_SET_COMPACT_CHARS_HARD_MAX = 4_000_000
-export const resolveWorkingSetCompactChars = (explicit?: number, env?: Readonly<Record<string, string | undefined>>): number =>
-  resolveBoundedBudgetCap(explicit, 'KOVO_WORKING_SET_COMPACT_CHARS', WORKING_SET_COMPACT_CHARS_DEFAULT, WORKING_SET_COMPACT_CHARS_HARD_MAX, env)
-/** Physical ceiling on concurrently pooled sandbox REPL sessions (each one is a live interpreter process). */
 export const SANDBOX_REPL_POOL_HARD_MAX = 16
-/** One pooled REPL per concurrent worker, floored at 1 and bounded by {@link SANDBOX_REPL_POOL_HARD_MAX}. */
-export function resolveSandboxReplPoolCapacity(workerConcurrency: number): number {
-  const n = Number.isFinite(workerConcurrency) ? Math.floor(workerConcurrency) : 1
-  return Math.min(SANDBOX_REPL_POOL_HARD_MAX, Math.max(1, n))
-}
-
+export const resolveWorkingSetCompactChars = (explicit?: number, env?: Readonly<Record<string, string | undefined>>): number =>
+  resolveBoundedBudgetCap(explicit, 'KOVO_WORKING_SET_COMPACT_CHARS', WORKING_SET_COMPACT_CHARS_DEFAULT, 4_000_000, env)
+export const resolveSandboxReplPoolCapacity = (workers: number): number =>
+  Math.min(SANDBOX_REPL_POOL_HARD_MAX, Math.max(1, Number.isFinite(workers) ? Math.floor(workers) : 1))
 export const BRANCH_ECONOMY_DEFAULTS = {
   /** Finite branch turn curve: `baseTurns + turnsPerWorkloadUnit * workload`, clamped to the hard ceiling. */
   baseTurns: 24,

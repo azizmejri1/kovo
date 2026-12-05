@@ -278,7 +278,9 @@ export type SymbolStyle = 'js' | 'py' | 'rb' | 'go' | 'java' | 'php'
 const JS_DECL_PREFIXES = ['function ', 'async function ', 'export function ', 'export async function ', 'export default async function ', 'export default function ']
 
 /** One JS/TS declaration whose value is (or builds) a function: true exported symbol, full body span, Zod input keys. */
-export interface JsDeclaration { readonly name: string; readonly line: number; readonly endLine: number; readonly inputKeys: readonly string[] }
+export interface JsDeclaration {
+  readonly name: string; readonly line: number; readonly endLine: number; readonly inputKeys: readonly string[]
+}
 const jsDeclCache = new WeakMap<readonly string[], readonly JsDeclaration[]>()
 
 /**
@@ -295,9 +297,11 @@ function jsDeclarations(lines: readonly string[]): readonly JsDeclaration[] {
   const schemaKeys = (init: ts.Node): string[] => {
     const keys: string[] = []
     const visit = (n: ts.Node): void => {
-      if (keys.length === 0 && ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text.endsWith('bject')) {
+      const callee = ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) ? n.expression.name.text : ''
+      if (keys.length === 0 && ts.isCallExpression(n) && callee.endsWith('bject')) {
         const arg = n.arguments[0]
-        if (arg && ts.isObjectLiteralExpression(arg)) for (const p of arg.properties) if (p.name) keys.push(p.name.getText(sf).replace(/['"]/g, ''))
+        const props = arg && ts.isObjectLiteralExpression(arg) ? arg.properties : []
+        for (const p of props) if (p.name) keys.push(p.name.getText(sf).replace(/['"]/g, ''))
       }
       if (!ts.isArrowFunction(n) && !ts.isFunctionExpression(n)) ts.forEachChild(n, visit)
     }
@@ -307,7 +311,9 @@ function jsDeclarations(lines: readonly string[]): readonly JsDeclaration[] {
   const visit = (n: ts.Node): void => {
     let name: string | undefined, init: ts.Node | undefined
     if ((ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n)) && n.name && n.body) name = n.name.getText(sf)
-    else if ((ts.isVariableDeclaration(n) || ts.isPropertyAssignment(n)) && n.initializer && unwrapHandler(n.initializer)) { name = n.name.getText(sf); init = n.initializer }
+    else if ((ts.isVariableDeclaration(n) || ts.isPropertyAssignment(n)) && n.initializer && unwrapHandler(n.initializer)) {
+      name = n.name.getText(sf); init = n.initializer
+    }
     if (name) out.push({ name, line: lineOf(n.getStart(sf)), endLine: lineOf(n.getEnd()), inputKeys: init ? schemaKeys(init) : [] })
     ts.forEachChild(n, visit)
   }
@@ -319,7 +325,9 @@ function jsDeclarations(lines: readonly string[]): readonly JsDeclaration[] {
 /** Innermost JS/TS declaration whose span contains `line` (AST), or undefined (module-level code). */
 export function enclosingJsDeclaration(lines: readonly string[], line: number): JsDeclaration | undefined {
   let best: JsDeclaration | undefined
-  for (const d of jsDeclarations(lines)) if (d.line <= line && line <= d.endLine && (!best || d.endLine - d.line < best.endLine - best.line)) best = d
+  for (const d of jsDeclarations(lines)) {
+    if (d.line <= line && line <= d.endLine && (!best || d.endLine - d.line < best.endLine - best.line)) best = d
+  }
   return best
 }
 
@@ -515,7 +523,9 @@ export function verifiedSecondaryReference(windowText: string, stem: string, fkN
       if (!args.includes(fkLower) && !identifiersIn(args).some(id => fieldStem(id) === stem)) continue
       if (tenantStemsIn(args).some(s => s !== stem)) return true
       const row = /(?:const|let|var)\s+([a-z_$][\w$]*)\s*=\s*(?:await\s+)?[\w$.]*$/.exec(lower.slice(Math.max(0, lower.lastIndexOf('\n', at)), at))?.[1]
-      if (row && lower.slice(at).split('\n').slice(1).some(l => identifiersIn(l).includes(row) && (AUTH_CHECK_TOKENS.some(t => l.includes(t)) || hasLiveTenantComparison(l)))) return true
+      const rowChecked = (l: string): boolean =>
+        identifiersIn(l).includes(row ?? '') && (AUTH_CHECK_TOKENS.some(t => l.includes(t)) || hasLiveTenantComparison(l))
+      if (row && lower.slice(at).split('\n').slice(1).some(rowChecked)) return true
     }
   }
   for (const line of lower.split('\n')) if (line.includes(fkLower) && AUTH_CHECK_TOKENS.some(t => line.includes(t))) return true

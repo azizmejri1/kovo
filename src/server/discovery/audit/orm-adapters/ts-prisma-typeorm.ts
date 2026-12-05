@@ -6,7 +6,8 @@
  */
 import type { DataAccessObligationScanBudgets } from '../../../run-safety-budgets.ts'
 import {
-  balancedSlice, enclosingJsDeclaration, enclosingSymbolAt, fieldStem, identifiersIn, hasIdPredicate, hasPostFetchTenantCheck, isFkLikeField, isRawRequestPayload,
+  balancedSlice, enclosingJsDeclaration, enclosingSymbolAt, fieldStem, identifiersIn,
+  hasIdPredicate, hasPostFetchTenantCheck, isFkLikeField, isRawRequestPayload,
   isSecondaryFkStem, lineIndexer, memberNamesOf, obligationId, tenantFieldNames, tenantStemOf, tenantStemsOfNames,
   verifiedSecondaryReference, type AdapterObligationResult, type DataAccessObligation, type OrmAccessSite,
   type OrmObligationAdapter, type RepoSourceFile, type RepoSourceIndex, type SchemaTenantKeys, type TenantModelInfo
@@ -173,9 +174,11 @@ function emitAccess(ctx: FileCtx, model: string, op: string, opKind: Op, callIdx
     const names = objectLiteralKeys(whereText), stems = tenantStemsOfNames(names)
     ctx.sites.push({ model: info?.model ?? model, file: ctx.f.rel, line, enclosingSymbol: sym.name, op: opKind, language: 'typescript', tenantPredicates: stems })
     // Parameter-bound dominance: only a check consuming the looked-up id value(s) or the fetched row satisfies the access.
-    const rowVar = /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?[\w$.]*$/.exec(ctx.f.text.slice(Math.max(0, ctx.f.text.lastIndexOf('\n', callIdx)), callIdx))?.[1]
+    const lineHead = ctx.f.text.slice(Math.max(0, ctx.f.text.lastIndexOf('\n', callIdx)), callIdx)
+    const rowVar = /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?[\w$.]*$/.exec(lineHead)?.[1]
     const bound = [...identifiersIn(whereText.replace(/[A-Za-z_$][\w$]*\s*:(?!:)/g, ' ')), ...(rowVar ? [rowVar] : [])]
-    if (info && info.tenantKeys.length > 0 && PK_OPS.has(op) && stems.length === 0 && hasIdPredicate(names) && !hasPostFetchTenantCheck(ctx.lines, sym.line, line, undefined, bound)) {
+    if (info && info.tenantKeys.length > 0 && PK_OPS.has(op) && stems.length === 0 && hasIdPredicate(names)
+      && !hasPostFetchTenantCheck(ctx.lines, sym.line, line, undefined, bound)) {
       ctx.obligations.push({
         id: obligationId('unscoped_entity_lookup', ctx.f.rel, line, info.model), language: 'typescript', kind: 'unscoped_entity_lookup', model: info.model,
         file: ctx.f.rel, line, enclosingSymbol: sym.name, missingPredicates: tenantFieldNames(info), secondaryFkFields: [], severityHint: opKind === 'read' ? 'medium' : 'high',
@@ -217,14 +220,20 @@ function callerDerived(expr: string, windowText: string): boolean {
   return false
 }
 
-function secondaryFkBindings(ctx: FileCtx, model: string, dataText: string, line: number, symbol: string, windowText: string, dtoKeys: readonly string[] = []): void {
+function secondaryFkBindings(
+  ctx: FileCtx, model: string, dataText: string, line: number, symbol: string, windowText: string, dtoKeys: readonly string[] = [],
+): void {
   const flagged: string[] = []
   for (const key of dtoKeys) {
     const stem = fieldStem(key)
     if (isFkLikeField(key) && isSecondaryFkStem(stem, ctx.keys) && !verifiedSecondaryReference(windowText, stem, key)) flagged.push(key)
   }
-  // Nested relation writes: `rel: { connect: { id } }`, `connect: [{ id }]`, `set: [...]`, `connectOrCreate: {...}`.
-  for (const m of dataText.matchAll(/([A-Za-z_$][\w$]*)\s*:\s*\{\s*(?:connect|set|connectOrCreate)\s*:\s*\[?\s*\{([^}]{0,200})\}/g)) {
+  // Nested relation writes: `rel: { connect: { id } }` plus `connect: [{ id }]`, `set: [...]`, `connectOrCreate: {...}`.
+  const nested = [
+    ...dataText.matchAll(/([A-Za-z_$][\w$]*)\s*:\s*\{\s*connect\s*:\s*\{([^}]{0,200})\}/g),
+    ...dataText.matchAll(/([A-Za-z_$][\w$]*)\s*:\s*\{\s*(?:connect\s*:\s*\[|set\s*:\s*\[?|connectOrCreate\s*:)\s*\{([^}]{0,200})\}/g),
+  ]
+  for (const m of nested) {
     const stem = fieldStem(m[1]!), value = m[2]!.toLowerCase()
     if (!isSecondaryFkStem(stem, ctx.keys) || SESSION_VALUE_TOKENS.some(t => value.includes(t))) continue
     if (!flagged.includes(m[1]!) && !verifiedSecondaryReference(windowText, stem, `${m[1]}Id`)) flagged.push(m[1]!)
@@ -293,8 +302,10 @@ function scanTypeorm(ctx: FileCtx): void {
         const where = op === 'findOne' || op === 'findOneOrFail' || op === 'find' ? propValue(argText, 'where')
           : first.startsWith('{') ? { kind: 'object' as const, text: balancedSlice(first, 0) } : op === 'save' ? undefined : { kind: 'object' as const, text: 'id' }
         const patch = op === 'update' ? argText.slice(argText.indexOf(',') + 1) : argText
-        const scope = scopeOf.get(repoVar), whereText = where?.kind === 'object' ? (scope ? `${where.text}, ${scope}` : where.text) : undefined
-        emitAccess(ctx, entity, op === 'save' ? 'save' : op, TYPEORM_OPS[op]!, idx, op === 'update' ? `data: ${patch.trim()}` : argText, whereText)
+        const scope = scopeOf.get(repoVar)
+        const whereText = where?.kind === 'object' ? (scope ? `${where.text}, ${scope}` : where.text) : undefined
+        const accessArg = op === 'update' ? `data: ${patch.trim()}` : argText
+        emitAccess(ctx, entity, op === 'save' ? 'save' : op, TYPEORM_OPS[op]!, idx, accessArg, whereText)
       }
     }
   }

@@ -185,7 +185,10 @@ function bindServerActions(facts: readonly FileFacts[], graph: ImportGraph, sink
     for (const a of f.exportedActions) {
       if (bound.has(`${f.file}#${a.name}`)) continue
       unbound++
-      sink.add({ protocol: 'server_action', framework: 'next-server-action', method: 'POST', path: '/', file: f.file, line: a.line, guardChain: a.guardChain ?? [], slots: a.slots, proven: false, action: a.name })
+      sink.add({
+        protocol: 'server_action', framework: 'next-server-action', method: 'POST', path: '/', file: f.file, line: a.line,
+        guardChain: a.guardChain ?? [], slots: a.slots, proven: false, action: a.name,
+      })
     }
   }
   return unbound
