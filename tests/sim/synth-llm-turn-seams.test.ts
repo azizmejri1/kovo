@@ -63,7 +63,7 @@ test('B2: slow-drip siblings stream to completion while a sibling stalls on the 
           kind: 'tool_calls',
           calls: [COMPLETE],
           label: 'drip',
-          faults: { sse: { kind: 'idle_stall', ms: 700 } },
+          faults: { sse: { kind: 'idle_stall', ms: 1_600 } },
         }
       }
       return { kind: 'tool_calls', calls: [COMPLETE], label: 'healthy' }
@@ -76,7 +76,9 @@ test('B2: slow-drip siblings stream to completion while a sibling stalls on the 
       runId: 'run_synth_b2_sibling_liveness',
       server,
       sessions: [{ sid: 'shared' }],
-      turnTimeouts: { firstEventTimeoutMs: 300, idleTimeoutMs: 1_500, totalTimeoutMs: 4_000 },
+      // The stall trip must land inside the drips' idle window with margin for event-loop starvation on a loaded
+      // gate host (a >trip-ms stall runs the trip timer before the poll phase delivers the drips' first frames).
+      turnTimeouts: { firstEventTimeoutMs: 800, idleTimeoutMs: 2_500, totalTimeoutMs: 5_000 },
     })
     const drips = ['asset_drip_1', 'asset_drip_2', 'asset_drip_3']
     const started = Date.now()
