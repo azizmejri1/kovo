@@ -23,7 +23,7 @@ import { parseBoundedBudgetEnv, runBoundedParallel } from '../run-safety-budgets
 import { applyBasePath, applyBasePathToRouteToken, normalizeBasePath } from './probing-helpers.ts'
 import { deduplicateAndSelectDossiers, driveTurnWithRetry, resolveShardedHypothesisCap } from './whitebox-hypothesis-selection.ts'
 
-import { belongsToApp, normalizeOrigins, parseRouteToken, policyLeadsEnabled, promoteDeterministicHypotheses } from './whitebox-deterministic-promotion.ts'
+import { belongsToApp, normalizeOrigins, parseRouteToken, promoteDeterministicHypotheses } from './whitebox-deterministic-promotion.ts'
 import { extractPolicyModel, type ExtractedRolePremise, type GuardLevelLead, type MissingRoleGuardLead, type NextServerActionBinding } from '../discovery/audit/policy-model-extractor.ts'
 
 export { READ_APP_FILES_TOOL_NAME }
@@ -612,8 +612,8 @@ export async function runShardedAppAudit(input: ShardedAppAuditInput): Promise<S
   }
   const rankedUnits = [...allUnits].sort((a, b) => unitSignalScore(b) - unitSignalScore(a) || (a.appId < b.appId ? -1 : a.appId > b.appId ? 1 : 0))
   const selectedUnits = rankedUnits.slice(0, budgets.maxAppShards), droppedAppIds = rankedUnits.slice(budgets.maxAppShards).map(u => u.appId)
-  // v10 P3 (default OFF behind KOVO_V10_POLICY_LEADS): whole-app policy model -> sibling RBAC divergence leads with explicit role premises.
-  const policy = policyLeadsEnabled(input.env ?? process.env) ? extractPolicyLeadsFailSafe(repoRoot, input.env ?? process.env, input.runtimeServerActions) : { leads: [], guardLevelLeads: [] }
+  // v10 P3: whole-app policy model -> sibling RBAC divergence leads with explicit role premises.
+  const policy = extractPolicyLeadsFailSafe(repoRoot, input.env ?? process.env, input.runtimeServerActions)
   const policyLeads = policy.leads, guardLevelDossiers = guardLevelRecallDossiers(policy.guardLevelLeads, normOrigins)
   const deterministicHypotheses = promoteDeterministicHypotheses({
     units: allUnits, guardAnomalies: input.guardAnomalies, scaLeads: input.scaLeads, obligations: input.obligations, staticRoutes: input.staticRoutes, allowedOrigins: normOrigins, policyLeads,

@@ -9,8 +9,8 @@
  * precondition against the run's `RunEntityFactory` with zero wire traffic.
  *
  * Messy / malformed model args are NEVER coerced (no `{}` fallback, no path repair): every defect is a typed reject
- * (`errorCode` + secret-free `reasonCode` + the offending field names). Default-OFF behind `KOVO_PROVE_HYPOTHESIS_V1`;
- * `KOVO_STATIC_TOOL_SURFACE` pins one run-constant proof-tool surface so companion tools never appear / vanish
+ * (`errorCode` + secret-free `reasonCode` + the offending field names). The proof-tool surface is static: every turn that
+ * hosts a proof tool gets one run-constant surface (incl. `prove_hypothesis`) so companion tools never appear / vanish
  * mid-branch (zero `TOOL_NOT_OFFERED`, byte-stable tool prefix for KV caching).
  */
 import { createHash } from 'node:crypto'
@@ -35,9 +35,6 @@ import { inferEntityKindFromPath, type PersonaObjectLedger } from './persona-obj
 import type { WireTemplateCatalog } from './wire-template-catalog.ts'
 
 export const PROVE_HYPOTHESIS_TOOL = 'prove_hypothesis'
-export const KOVO_PROVE_HYPOTHESIS_V1_ENV = 'KOVO_PROVE_HYPOTHESIS_V1'
-export const KOVO_STATIC_TOOL_SURFACE_ENV = 'KOVO_STATIC_TOOL_SURFACE'
-type Env = Readonly<Record<string, string | undefined>>
 
 export const PROVE_HYPOTHESIS_CLASSES: readonly ProveHypothesisClass[] = ['tenancy_read', 'tenancy_write', 'tenancy_delete', 'secondary_fk_write', 'intra_tenant_rbac', 'field_scope_rls', 'identity_binding', 'anti_abuse_parity']
 const CLASS_SET: ReadonlySet<string> = new Set(PROVE_HYPOTHESIS_CLASSES)
@@ -76,32 +73,22 @@ const OPERATION_KEYS: ReadonlySet<string> = new Set(['origin', 'method', 'path']
 /** Dispatcher envelope keys (never model arguments). */
 const ENVELOPE_KEYS: ReadonlySet<string> = new Set(['tool', 'callId'])
 
-const flagOn = (env: Env, key: string): boolean => ['1', 'true', 'on', 'yes'].includes((env[key] ?? '').trim().toLowerCase())
-export const isProveHypothesisV1Enabled = (env: Env = process.env): boolean => flagOn(env, KOVO_PROVE_HYPOTHESIS_V1_ENV)
-export const isStaticToolSurfaceEnabled = (env: Env = process.env): boolean => flagOn(env, KOVO_STATIC_TOOL_SURFACE_ENV)
-
 /** Proof-hosting tools and the companions that ride with them (zero-wire inspection, direct adjudication, host experiments). */
 const PROOF_COMPANIONS: Readonly<Record<string, readonly string[]>> = { verify_chain: ['inspect_exchange', 'verify_claim', 'prove_boundary'], submit_verify_script: ['run_experiment', 'prove_boundary'] }
-/** Canonical static proof surface (fixed order): every proof host + every companion. */
-const STATIC_PROOF_SURFACE: readonly string[] = ['verify_chain', 'submit_verify_script', 'inspect_exchange', 'verify_claim', 'prove_boundary', 'run_experiment']
+/** Canonical static proof surface (fixed order): every proof host + every companion + `prove_hypothesis`. */
+const STATIC_PROOF_SURFACE: readonly string[] = ['verify_chain', 'submit_verify_script', 'inspect_exchange', 'verify_claim', 'prove_boundary', 'run_experiment', PROVE_HYPOTHESIS_TOOL]
+const STATIC_PROOF_SET: ReadonlySet<string> = new Set(STATIC_PROOF_SURFACE)
 
 /**
- * Model-visible Option-7 tool names for one turn. Default mode: the requested tools plus each proof host's companions
- * (plus `prove_hypothesis` beside a proof host when `KOVO_PROVE_HYPOTHESIS_V1` is on). `KOVO_STATIC_TOOL_SURFACE`: any
- * turn that hosts a proof tool gets the SAME canonical proof surface regardless of which proof host the turn requested,
- * so a branch never sees companions appear / vanish between turns. Turns with no proof host (one-shot planners,
- * host-handled seeder / lead-market turns) are returned unchanged in both modes.
+ * Model-visible Option-7 tool names for one turn: any turn that hosts a proof tool gets the SAME canonical proof surface
+ * regardless of which proof host the turn requested, so a branch never sees companions appear / vanish between turns.
+ * Turns with no proof host (one-shot planners, host-handled seeder / lead-market turns) are returned unchanged. A run
+ * without a wired Proof Compiler still sees `prove_hypothesis`; the handler answers it with a typed `compiler_unavailable`.
  */
-export function expandOption7ToolSurface(toolNames: readonly string[], env: Env = process.env): string[] {
-  const hostsProof = toolNames.some(t => t in PROOF_COMPANIONS), v1 = hostsProof && isProveHypothesisV1Enabled(env)
-  if (hostsProof && isStaticToolSurfaceEnabled(env)) {
-    const proof = new Set([...STATIC_PROOF_SURFACE, ...(v1 ? [PROVE_HYPOTHESIS_TOOL] : [])])
-    return [...new Set(toolNames.filter(t => !proof.has(t))), ...proof]
-  }
-  return [...new Set([...toolNames, ...toolNames.flatMap(t => PROOF_COMPANIONS[t] ?? []), ...(v1 ? [PROVE_HYPOTHESIS_TOOL] : [])])]
+export function expandOption7ToolSurface(toolNames: readonly string[]): string[] {
+  if (!toolNames.some(t => t in PROOF_COMPANIONS)) return [...new Set(toolNames)]
+  return [...new Set(toolNames.filter(t => !STATIC_PROOF_SET.has(t))), ...STATIC_PROOF_SURFACE]
 }
-/** `prove_hypothesis` is offered iff it rides on the proof surface (single gate for the handler and the verify_chain redirect). */
-export const isProveHypothesisOffered = (env: Env = process.env): boolean => expandOption7ToolSurface(['verify_chain'], env).includes(PROVE_HYPOTHESIS_TOOL)
 
 /** Run environment handed to the injected Proof Compiler for ONE plan. */
 export interface ProveHypothesisRunEnv { readonly planId: string; readonly plan: ProofPlan; readonly factory: RunEntityFactory | null; readonly asset: CrownJewelAsset }
@@ -123,7 +110,6 @@ export interface ProveHypothesisToolContext {
   /** Every persona id the run knows (victims may be arm-only); empty => persona ids are not checked. */
   readonly personaIds: readonly string[]
   readonly host: ProveHypothesisHost | null
-  readonly env?: Env
   readonly onConfirmed?: ProveHypothesisConfirmedHook
   /** Telemetry sink (falls back to `host.onEvent`): one `called` or `rejected` event per call. */
   readonly onEvent?: ProveHypothesisEventSink
@@ -249,14 +235,13 @@ export interface ProveHypothesisCallOutcome {
   readonly payload: Readonly<Record<string, unknown>>
 }
 
-/** Single authoritative `prove_hypothesis` path (flag gate -> strict parse -> plan -> injected compiler or standalone precondition check). */
+/** Single authoritative `prove_hypothesis` path (strict parse -> plan -> injected compiler or standalone precondition check). */
 export async function runProveHypothesisCall(ctx: ProveHypothesisToolContext, asset: CrownJewelAsset, action: unknown): Promise<ProveHypothesisCallOutcome> {
-  const env = ctx.env ?? process.env, sink = ctx.onEvent ?? ctx.host?.onEvent, caller = ctx.caller ?? 'model'
+  const sink = ctx.onEvent ?? ctx.host?.onEvent, caller = ctx.caller ?? 'model'
   const refuse = (errorCode: string, reasonCode: string, message: string, hint: string, extra: Readonly<Record<string, unknown>> = {}): ProveHypothesisCallOutcome => {
     emitEvent(sink, PROVE_HYPOTHESIS_REJECTED_EVENT, `prove_hypothesis rejected: ${errorCode} (${reasonCode})`, { caller, errorCode, reasonCode, wireSent: false })
     return { confirmed: false, status: 'rejected', reasonCode, payload: errorPayload(errorCode, reasonCode, message, hint, extra) }
   }
-  if (!isProveHypothesisOffered(env)) return refuse('TOOL_DISABLED', 'prove_hypothesis_disabled', 'prove_hypothesis is not enabled for this run.', 'Use prove_boundary, verify_claim or run_experiment.')
   const parsed = parseProveHypothesisArgs(action, ctx)
   if (!parsed.ok) return refuse(parsed.reject.errorCode, parsed.reject.reasonCode, parsed.reject.message, REJECT_HINTS[parsed.reject.reasonCode], { fields: parsed.reject.fields })
   const host = ctx.host, spec = parsed.spec
@@ -335,7 +320,7 @@ export interface LeadProofOutcome { readonly verdict: 'confirmed' | 'refuted' | 
 /** Run one stuck authz lead through the SAME `prove_hypothesis` path a model call takes (strict parse, plan, compiler, kernel). */
 export async function proveLeadHypothesis(input: {
   readonly host: ProveHypothesisHost | null | undefined; readonly lead: ProvableLead; readonly asset: CrownJewelAsset
-  readonly allowedOrigins: readonly string[]; readonly personaIds: readonly string[]; readonly fallbackOrigin?: string; readonly env?: Env
+  readonly allowedOrigins: readonly string[]; readonly personaIds: readonly string[]; readonly fallbackOrigin?: string
   /** Lands a confirmation on the run ledgers (same hook a model `prove_hypothesis` call fires). */
   readonly onConfirmed?: ProveHypothesisConfirmedHook
 }): Promise<LeadProofOutcome> {
@@ -347,7 +332,7 @@ export async function proveLeadHypothesis(input: {
   }
   const ctx: ProveHypothesisToolContext = {
     allowedOrigins: input.allowedOrigins, personaIds: input.personaIds, host: input.host, caller: 'tier2_redirect',
-    ...(input.env ? { env: input.env } : {}), ...(input.onConfirmed ? { onConfirmed: input.onConfirmed } : {}),
+    ...(input.onConfirmed ? { onConfirmed: input.onConfirmed } : {}),
   }
   const out = await runProveHypothesisCall(ctx, input.asset, built.args)
   const verdict = out.confirmed ? 'confirmed' : out.status === 'refuted' ? 'refuted' : 'inconclusive'
@@ -357,13 +342,13 @@ export async function proveLeadHypothesis(input: {
 /** Direct single-hop authz oracles that `prove_hypothesis` supersedes on `verify_chain`. */
 const AUTHZ_VERIFY_CHAIN_ORACLES: ReadonlySet<string> = new Set(['tenancy_canary', 'intra_tenant_rbac_bfla', 'capability_lattice'])
 /**
- * `KOVO_PROVE_HYPOTHESIS_V1` (+ a wired compiler): a model-issued single-hop authz `verify_chain` gets a typed
- * `use_prove_hypothesis` redirect (zero wire) instead of hand-stitched transcript adjudication. Returns null when the
- * call must proceed (flag off, no compiler, or not a direct authz oracle). Host-internal verify_chain calls
+ * With a wired Proof Compiler, a model-issued single-hop authz `verify_chain` gets a typed `use_prove_hypothesis`
+ * redirect (zero wire) instead of hand-stitched transcript adjudication. Returns null when the call must proceed
+ * (no compiler, or not a direct authz oracle). Host-internal verify_chain calls
  * (`prove_boundary`, `verify_claim`) never pass through here.
  */
-export function redirectAuthzVerifyChain(host: ProveHypothesisHost | null | undefined, action: unknown, env: Env = process.env): string | null {
-  if (!host?.run || !isProveHypothesisOffered(env) || !isPlainRecord(action)) return null
+export function redirectAuthzVerifyChain(host: ProveHypothesisHost | null | undefined, action: unknown): string | null {
+  if (!host?.run || !isPlainRecord(action)) return null
   const oracle = typeof action.oracle === 'string' ? action.oracle.trim() : ''
   if (!AUTHZ_VERIFY_CHAIN_ORACLES.has(oracle)) return null
   const mode = typeof action.mode === 'string' ? action.mode.trim() : ''
@@ -393,7 +378,6 @@ export interface LiveProveHypothesisDeps {
   /** Same persistence seam as `verify_chain` direct-oracle confirmations; returns the persisted finding id. */
   readonly persistFinding: (input: ProveHypothesisPersistInput) => string
   readonly onEvent?: ProveHypothesisEventSink
-  readonly env?: Env
 }
 
 const TENANCY_FAMILY_ORACLES: ReadonlySet<string> = new Set(['tenancy_canary', 'flow_canary', 'field_scope_rls'])
@@ -426,13 +410,12 @@ const liveCompilerTransport = (transport: Option7HttpTransport): ProofCompilerTr
 }
 
 /**
- * Live `prove_hypothesis` host (`KOVO_PROVE_HYPOTHESIS_V1`; null when off): a run-scoped `RunEntityFactory` joined over the
+ * Live `prove_hypothesis` host: a run-scoped `RunEntityFactory` joined over the
  * persona ledger, wire catalog and the run's `RunCanaryRegistry` (Stage 0.5 seeds), running the 2-pass Proof Compiler over
  * the live broker + untouched kernel. Confirmations persist through the `verify_chain` seam; a confirmed verdict without a
  * kernel receipt (or whose attacker variant is not in the host transcript) fails closed as `inconclusive`.
  */
-export function createLiveProveHypothesisHost(deps: LiveProveHypothesisDeps): ProveHypothesisHost | null {
-  if (!isProveHypothesisV1Enabled(deps.env ?? process.env)) return null
+export function createLiveProveHypothesisHost(deps: LiveProveHypothesisDeps): ProveHypothesisHost {
   const registry = getRunCanaryRegistry(deps.runId), send = liveCompilerTransport(deps.transport)
   const factory = registry.createFactory({
     ledger: deps.personaLedger, allowedOrigins: deps.allowedOrigins, ...(deps.wireCatalog ? { catalog: deps.wireCatalog } : {}),

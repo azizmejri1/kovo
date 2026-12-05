@@ -39,7 +39,7 @@ import { normalizePathTemplate } from './negative-knowledge.ts'
 import { canonicalOperationTemplate } from '../core/url/operation-suffix.ts'
 import type { Option7SurfaceTurnRequest } from './live-turn-driver.ts'
 import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinator.ts'
-import { isProveHypothesisOffered, PROVE_HYPOTHESIS_TOOL } from './option7-prove-hypothesis.ts'
+import { PROVE_HYPOTHESIS_TOOL } from './option7-prove-hypothesis.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import { consumeSourceCallSlot, createSourceCallBudgetState, isSourceCallTool, recordSourceBudgetWireProgress, sourceCallSignature } from './source-call-budgets.ts'
 import type { SpendController } from './spend-controller.ts'
@@ -66,18 +66,18 @@ export interface HunterLensConfig {
 /** Source tools a hunter may call (intersected with what the run actually offers). */
 export const HUNTER_SOURCE_TOOL_NAMES: readonly string[] = ['read_source', 'grep_source', 'repo_bash', 'code_graph']
 /**
+ * Full-duplex hunters (C3-P1 S5) are unconditional: hunters get the run's live executor and may probe + verify while the
+ * code is hot, concurrently with the investigator drain (the pipeline flag is retired; zero env read). Kept only so the
+ * coordinator compiles until it drops the check.
+ * @deprecated always `true`; delete the call site.
+ */
+export function isFullDuplexHuntersEnabled(): boolean {
+  return true
+}
+/**
  * Full-duplex live wire / verification tools a hunter may call alongside source tools (intersected with what the run's
  * live executor offers), so a hunter that traces a high-confidence handler can probe + verify it while the code is hot.
  */
-/**
- * Full-duplex hunters (C3-P1 S5): `KOVO_V11_FULL_DUPLEX_HUNTERS=1` (or the engine's `fullDuplexHunters` dep) hands hunters
- * the run's live executor. Default-OFF until the Layer 1 + Layer 2 flip gates pass on the merged tree (AGENTS.md "Live
- * Public + UI Dogfood Gate"): it makes hunters send live wire traffic concurrently with the investigator drain.
- */
-export const KOVO_V11_FULL_DUPLEX_HUNTERS_ENV = 'KOVO_V11_FULL_DUPLEX_HUNTERS'
-export function isFullDuplexHuntersEnabled(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
-  return ['1', 'true', 'on', 'yes'].includes((env[KOVO_V11_FULL_DUPLEX_HUNTERS_ENV] ?? '').trim().toLowerCase())
-}
 export const HUNTER_LIVE_TOOL_NAMES: readonly string[] = ['http_send', 'inspect_exchange', 'mint_canary', 'check_canary', 'run_experiment', 'verify_claim', 'verify_chain', 'prove_boundary', PROVE_HYPOTHESIS_TOOL, 'race_burst', 'browser_verify']
 const HUNTER_LIVE_VERDICT_TOOLS: ReadonlySet<string> = new Set(['verify_claim', 'verify_chain', 'prove_boundary', PROVE_HYPOTHESIS_TOOL])
 
@@ -85,12 +85,12 @@ const HUNTER_LIVE_VERDICT_TOOLS: ReadonlySet<string> = new Set(['verify_claim', 
  * Live tools a run can actually execute for full-duplex hunters: the offered investigator tools, `verify_claim` /
  * `run_experiment` only with their host handlers, `prove_boundary` wherever its verdict hosts (`verify_chain` /
  * `submit_verify_script`) are offered (it is their 1-call host-choreographed companion), and `prove_hypothesis` beside a
- * verdict host when its Proof Compiler host is wired and `KOVO_PROVE_HYPOTHESIS_V1` offers it. Hunter turns request this
+ * verdict host when its Proof Compiler host is wired. Hunter turns request this
  * exact set with `expand: false`, so the model never sees a tool the hunter cannot execute.
  */
-export function offeredHunterLiveTools(activeToolNames: readonly string[], handlers: { readonly verifyClaim?: boolean; readonly runExperiment?: boolean; readonly proveHypothesis?: boolean } = {}, env: Readonly<Record<string, string | undefined>> = process.env): string[] {
+export function offeredHunterLiveTools(activeToolNames: readonly string[], handlers: { readonly verifyClaim?: boolean; readonly runExperiment?: boolean; readonly proveHypothesis?: boolean } = {}): string[] {
   const hostsProof = activeToolNames.includes('verify_chain') || activeToolNames.includes('submit_verify_script')
-  const proveHypothesis = hostsProof && handlers.proveHypothesis === true && isProveHypothesisOffered(env)
+  const proveHypothesis = hostsProof && handlers.proveHypothesis === true
   const offered = new Set([...activeToolNames, 'inspect_exchange', ...(handlers.verifyClaim ? ['verify_claim'] : []), ...(handlers.runExperiment ? ['run_experiment'] : []), ...(hostsProof ? ['prove_boundary'] : []), ...(proveHypothesis ? [PROVE_HYPOTHESIS_TOOL] : [])])
   return HUNTER_LIVE_TOOL_NAMES.filter(t => offered.has(t))
 }

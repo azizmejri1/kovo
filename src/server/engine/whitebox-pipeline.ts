@@ -40,7 +40,6 @@ import {
   type AppAuditUnit, type ObligationLeadSummary, type ShardedAppAuditResult, type CodeGuidedAuthState, type CodeGuidedHypothesis, type GuardAnomalySummary, type ScaLeadSummary, type StaticRouteSummary, type VerificationHint,
   guardLevelRecallDossiers,
 } from './whitebox-app-auditor.ts'
-import { policyLeadsEnabled } from './whitebox-deterministic-promotion.ts'
 import { dossierEvidenceTier } from './whitebox-hypothesis-selection.ts'
 import { planWhiteBoxHypothesesDetailed, type WhiteBoxPlanInput, type WhiteBoxPlanStats } from './whitebox-planner.ts'
 import type { WireExemplar } from './wire-template-catalog.ts'
@@ -79,9 +78,9 @@ export interface WhiteBoxStaticMatrixStats {
   /** v10 obligation graph: obligations found / forwarded, scan truncation, shared-package shards, logical ops, unmapped routers. */
   readonly dataAccessObligations?: number; readonly obligationsTruncated?: boolean; readonly closureLibraries?: number
   readonly logicalOperations?: number; readonly unmappedRouterApps?: number
-  /** v10 P3 chunked mode only (present only when `KOVO_V10_POLICY_LEADS` is on): sibling RBAC divergence leads found / model truncation. */
+  /** v10 P3 chunked mode only: sibling RBAC divergence leads found / model truncation. */
   readonly policyLeads?: number; readonly policyModelTruncated?: boolean
-  /** v10 P3, both modes (present only when `KOVO_V10_POLICY_LEADS` is on): role-premise dossiers in the output / synthesized workflow plans. */
+  /** v10 P3, both modes: role-premise dossiers in the output / synthesized workflow plans. */
   readonly policyDossiers?: number; readonly workflowPlans?: number
 }
 
@@ -120,7 +119,7 @@ export interface WhiteBoxPipelineResult {
   /** Raw per-app SCA x config correlation results (Trivy + lockfile + config evidence) for host-side corroborated verification. */
   readonly scaResults?: readonly ScaCorrelationResult[]
   /**
-   * v10 P3 (present only when `KOVO_V10_POLICY_LEADS` is on): evidence-backed multi-actor workflow plans for
+   * v10 P3: evidence-backed multi-actor workflow plans for
    * `LeadMarket.ingestWorkflowPlans` (it supersedes the raw dossier lead on the same operation instead of duplicating it).
    */
   readonly workflowPlans?: readonly WorkflowPlan[]
@@ -680,10 +679,10 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
   }
   const bindings = correlateRepoOrigins({ rootDir: input.repoDir, layout, allowedOrigins: input.allowedOrigins, repoRoutePaths, ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}) })
   const units = discoverAppAuditUnits({ repoDir: input.repoDir, allowedOrigins: input.allowedOrigins, appUnits: rawUnits, layout, bindings, ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}) })
-  // v10 P3 (default OFF behind KOVO_V10_POLICY_LEADS): the sharded auditor runs the policy extractor itself; chunked mode runs it here.
+  // v10 P3: the sharded auditor runs the policy extractor itself; chunked mode runs it here.
   let policyLeads: readonly MissingRoleGuardLead[] = [], guardLevelLeads: readonly GuardLevelLead[] = [], policyModelTruncated: boolean | undefined
-  const policyOn = !withInputs && policyLeadsEnabled(env)
-  if (policyOn && !input.signal?.aborted) {
+  const chunkedPolicy = !withInputs // the sharded auditor (WB inputs) runs the policy extractor itself
+  if (chunkedPolicy && !input.signal?.aborted) {
     try {
       const model = extractPolicyModel({ repoRoot: input.repoDir, env, ...(input.runtimeServerActions?.length ? { runtimeServerActions: input.runtimeServerActions } : {}) })
       policyLeads = model.missingGuardLeads; guardLevelLeads = model.guardLevelLeads; policyModelTruncated = model.truncated
@@ -736,10 +735,9 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
     })
   }
   hypotheses = enrichHypothesesWithServerActions(bindHypothesisOrigins(hypotheses, units, input.allowedOrigins, input.liveRoutes), input.runtimeServerActions)
-  // v10 P3 (default OFF behind KOVO_V10_POLICY_LEADS): evidence-backed workflow plans from the final output (both modes).
-  const p3On = policyLeadsEnabled(env)
+  // v10 P3: evidence-backed workflow plans from the final output (both modes).
   let workflowPlans: WorkflowPlan[] = []
-  if (p3On && !input.signal?.aborted) {
+  if (!input.signal?.aborted) {
     try {
       workflowPlans = synthesizeWhiteBoxWorkflows({
         hypotheses, obligations: obligationLeads, staticRoutes, allowedOrigins: input.allowedOrigins, allowedPersonas: input.allowedPersonas, originsOf,
@@ -765,15 +763,15 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
       logicalOperations: allRoutes.filter(r => isLogicalOp(r.path)).length + sdlRoutes.length,
     } : {}),
     closureLibraries: closureLibs.length, unmappedRouterApps: rawUnits.filter(u => (u.unmappedRouters?.length ?? 0) > 0).length,
-    ...(policyOn ? { policyLeads: policyLeads.length, ...(policyModelTruncated !== undefined ? { policyModelTruncated } : {}) } : {}),
-    ...(p3On ? { policyDossiers: hypotheses.filter(h => h.rolePremise !== undefined).length, workflowPlans: workflowPlans.length } : {}),
+    ...(chunkedPolicy ? { policyLeads: policyLeads.length, ...(policyModelTruncated !== undefined ? { policyModelTruncated } : {}) } : {}),
+    policyDossiers: hypotheses.filter(h => h.rolePremise !== undefined).length, workflowPlans: workflowPlans.length,
   }
   if (hunters) planStats = { ...planStats, hypothesesCount: hypotheses.length, elapsedMs: Date.now() - startedAt, auditMode: 'hunters_stream', deterministicPromotedCount: hypotheses.length }
   try { input.onPlanStats?.(planStats) } catch { /* observer only */ }
   try { input.onMatrixStats?.(matrixStats) } catch { /* observer only */ }
   const obligations = obligationReport?.obligations ?? []
   return {
-    hypotheses, planStats, matrixStats, ...(sca.results.length > 0 ? { scaResults: sca.results } : {}), ...(p3On ? { workflowPlans } : {}),
+    hypotheses, planStats, matrixStats, ...(sca.results.length > 0 ? { scaResults: sca.results } : {}), workflowPlans,
     ...(obligations.length > 0 ? { obligations } : {}), ...(deferredScaResults ? { deferredScaResults } : {}),
   }
 }

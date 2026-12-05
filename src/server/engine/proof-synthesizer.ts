@@ -12,7 +12,6 @@ import type { ContextMessage } from './context-fork.ts'
 import { LEAD_ESCALATION_REJECT_THRESHOLD, type ExecutableLead } from './lead-market.ts'
 import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinator.ts'
 import type { Option7SurfaceTurnRequest } from './live-turn-driver.ts'
-import { isProveHypothesisOffered } from './option7-prove-hypothesis.ts'
 import type { SpendController } from './spend-controller.ts'
 
 export const MAX_SYNTHESIZED_SCRIPT_BYTES = 32_768
@@ -69,8 +68,6 @@ export interface ProofSynthesisInput {
   readonly signal?: AbortSignal
   /** Bounded turn ceiling for synthesis + repair (default & hard ceiling: 2). */
   readonly maxTurns?: number
-  /** Env override for feature flags (defaults to `process.env`). */
-  readonly env?: Readonly<Record<string, string | undefined>>
 }
 
 export interface ProofSynthesisOutcome {
@@ -423,9 +420,9 @@ export async function escalateStuckLead(input: ProofSynthesisInput): Promise<Pro
   if (input.spendController && !input.spendController.canSpendFromPool('reasoning', 0.02)) {
     return { escalated: false, submitted: false, confirmed: false, reason: 'reasoning spend pool exhausted' }
   }
-  // C11 (KOVO_PROVE_HYPOTHESIS_V1): authz leads are compiled by `prove_hypothesis` (host-minted entities + kernel); never
-  // spend a reasoning turn stitching an authz control/probe/readback transcript into a script.
-  if (input.lead.targetOracle === 'authz' && isProveHypothesisOffered(input.env ?? process.env)) {
+  // C11: authz leads are compiled by `prove_hypothesis` (host-minted entities + kernel); never spend a reasoning turn
+  // stitching an authz control/probe/readback transcript into a script.
+  if (input.lead.targetOracle === 'authz') {
     return { escalated: false, submitted: false, confirmed: false, redirect: 'use_prove_hypothesis', reason: 'use_prove_hypothesis: authz leads are proven by the declarative prove_hypothesis compiler' }
   }
 

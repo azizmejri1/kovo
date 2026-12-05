@@ -9,10 +9,9 @@
  *     `FrontierLedger` (`asset` / `operation` lanes, keyed `lane x protocol x source`);
  *   - wave assets are queued on a `FrontierBacking` (`MemoryFrontier`, or the durable SQLite `FrontierStore` when a run
  *     database is supplied) and pulled best-first by `selectNext()`; the scores reproduce the triage wave order exactly,
- *     so the default (flag-off) run is behavior-identical to the legacy cursor;
- *   - the omitted tail is `droppedByArbitraryCap[TRIAGE_DEFAULT_MAX_ASSETS]` by default (visible, attributable, never
- *     silent) and stays QUEUED under `KOVO_FRONTIER_V2=1`, where the frontier drains it after the wave until a physical
- *     run envelope (deadline / USD / requests / abort) stops the run;
+ *     so the wave runs in the legacy cursor order;
+ *   - the omitted tail stays QUEUED behind the wave: the frontier drains it until a physical run envelope (deadline /
+ *     USD / requests / abort) stops the run, which leaves the remainder visible under that stop reason (never silent);
  *   - an asset whose dossier holds exactly one code-audit hypothesis is selected as a FOCUSED 1-item dossier
  *     (`renderAssetOwnerSystemPrompt` renders the complete local context for it).
  *
@@ -27,20 +26,10 @@ import type { MatrixSweepResult } from './matrix-sweep.ts'
 import type { GridRoute } from './proxy-grid.ts'
 import { frontierProtocol, FrontierStore, MemoryFrontier, type FrontierBacking } from '../storage/repos/frontier-store.ts'
 
-export const KOVO_FRONTIER_V2_ENV = 'KOVO_FRONTIER_V2'
-
-/** `KOVO_FRONTIER_V2=1|true|on` drains the omitted triage tail (default OFF until the Layer-1/Layer-2 flip gate passes). */
-export function isFrontierV2Enabled(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
-  const raw = (env[KOVO_FRONTIER_V2_ENV] ?? '').trim().toLowerCase()
-  return raw === '1' || raw === 'true' || raw === 'on' || raw === 'yes'
-}
-
 export const ASSET_FRONTIER_LANE = 'asset'
 export const OPERATION_FRONTIER_LANE = 'operation'
-/** Legacy count cap (`asset-triage.ts` `DEFAULT_MAX_ASSETS` wave size) that drops the omitted tail while V2 is off. */
-export const TRIAGE_WAVE_CAP_ID = 'TRIAGE_DEFAULT_MAX_ASSETS'
 const TRIAGE_SOURCE = 'triage'
-const QUEUED = 'queued', IN_FLIGHT = 'in_flight', DONE = 'done', DROPPED = 'dropped'
+const QUEUED = 'queued', IN_FLIGHT = 'in_flight', DONE = 'done'
 
 /** Canonical operation key of a route (Operation IR key when known, else `METHOD /path`). */
 export function routeOperationKey(route: Pick<GridRoute, 'operationKey' | 'method' | 'pathTemplate'>): string {
@@ -67,8 +56,6 @@ function withoutCarriedHypotheses(asset: CrownJewelAsset): CrownJewelAsset {
 
 export interface AssetFrontierOptions {
   readonly triage: Pick<AssetTriageResult, 'assets' | 'omittedAssetCards'>
-  /** Drain the omitted tail instead of dropping it at the legacy wave cap (default `isFrontierV2Enabled()`). */
-  readonly frontierV2?: boolean
   /** Explicit backing (wins over `store`); default: the unbounded in-memory twin. */
   readonly backing?: FrontierBacking<AssetFrontierPayload>
   /** Durable SQLite frontier (`node:sqlite` handle or path + run id). */
@@ -88,7 +75,6 @@ export interface AssetFrontierSelection {
 export interface AssetFrontierSnapshot {
   readonly assets: FrontierCoverageSnapshot
   readonly operations: FrontierCoverageSnapshot
-  readonly frontierV2: boolean
   readonly focusedSelections: number
 }
 
@@ -97,7 +83,6 @@ export interface AssetFrontierSnapshot {
  * asset workers pull distinct assets exactly like the legacy shared cursor.
  */
 export class AssetFrontier {
-  readonly frontierV2: boolean
   /** One conservation law per lane: assets and the operations they carry. */
   readonly assetLedger = new FrontierLedger()
   readonly operationLedger = new FrontierLedger()
@@ -107,15 +92,13 @@ export class AssetFrontier {
   private focusedSelections = 0
 
   constructor(options: AssetFrontierOptions) {
-    this.frontierV2 = options.frontierV2 ?? isFrontierV2Enabled()
     this.backing = options.backing
       ?? (options.store ? new FrontierStore<AssetFrontierPayload>({ db: options.store.db, runId: options.store.runId, pullLane: ASSET_FRONTIER_LANE }) : new MemoryFrontier<AssetFrontierPayload>())
     const wave = options.triage.assets, waveIds = new Set(wave.map(a => a.assetId))
     const tail = (options.triage.omittedAssetCards ?? []).filter(a => !waveIds.has(a.assetId)).map(withoutCarriedHypotheses)
     const ordered = [...wave, ...tail]
-    const waveOps = new Set<string>()
     this.backing.transaction(() => ordered.forEach((asset, index) => {
-      const inWave = index < wave.length, queued = inWave || this.frontierV2, protocol = assetProtocol(asset)
+      const inWave = index < wave.length, protocol = assetProtocol(asset)
       this.assets.set(asset.assetId, asset)
       this.assetLedger.discover(assetFrontierId(asset.assetId), { lane: ASSET_FRONTIER_LANE, protocol, source: TRIAGE_SOURCE })
       const ops: string[] = []
@@ -123,21 +106,15 @@ export class AssetFrontier {
         const id = operationFrontierId(route)
         this.operationLedger.discover(id, { lane: OPERATION_FRONTIER_LANE, protocol: frontierProtocol(routeOperationKey(route)), source: TRIAGE_SOURCE })
         ops.push(id)
-        if (inWave) waveOps.add(id)
       }
       this.opsByAsset.set(asset.assetId, ops)
       // Score = reverse rank: pulling best-first reproduces the triage wave order (then the score-ordered tail) exactly.
       this.backing.put({
-        itemKey: assetFrontierId(asset.assetId), lane: ASSET_FRONTIER_LANE, protocol, origin: '*', classSig: '', status: queued ? QUEUED : DROPPED,
+        itemKey: assetFrontierId(asset.assetId), lane: ASSET_FRONTIER_LANE, protocol, origin: '*', classSig: '', status: QUEUED,
         score: ordered.length - index, tieKey: String(index).padStart(8, '0'), features: { wave: inWave },
         payload: { assetId: asset.assetId, focused: (asset.codeAuditHypotheses?.length ?? 0) === 1 }, attempts: 0,
       })
-      if (!queued) this.assetLedger.dropByArbitraryCap(assetFrontierId(asset.assetId), TRIAGE_WAVE_CAP_ID)
     }))
-    if (this.frontierV2) return
-    for (const asset of tail) {
-      for (const id of this.opsByAsset.get(asset.assetId)!) if (!waveOps.has(id) && this.operationLedger.stateOf(id) === 'queued') this.operationLedger.dropByArbitraryCap(id, TRIAGE_WAVE_CAP_ID)
-    }
   }
 
   /** Every asset the frontier holds (selected wave first, then the omitted tail). */
@@ -179,7 +156,7 @@ export class AssetFrontier {
     if (totals.queued !== queuedBacking || totals.inFlight !== inFlightBacking) {
       throw new FrontierConservationError(`asset frontier drift: backing queued ${queuedBacking} / inFlight ${inFlightBacking}, ledger queued ${totals.queued} / inFlight ${totals.inFlight}`)
     }
-    return { assets: this.assetLedger.getCoverageSnapshot(), operations: this.operationLedger.getCoverageSnapshot(), frontierV2: this.frontierV2, focusedSelections: this.focusedSelections }
+    return { assets: this.assetLedger.getCoverageSnapshot(), operations: this.operationLedger.getCoverageSnapshot(), focusedSelections: this.focusedSelections }
   }
 
   /** Assets still waiting to be pulled. */
@@ -239,24 +216,22 @@ export interface AssetFrontierPhaseOptions extends DrainAssetFrontierOptions {
   readonly triage: AssetFrontierOptions['triage']
   /**
    * The Lead Market owns the triage wave: the frontier then holds ONLY the omitted tail, so the tail (and every operation
-   * it carries) is never silently skipped by the Lead Market return: it is dropped visibly at the legacy wave cap by
-   * default and drained through the asset-owner loop under `KOVO_FRONTIER_V2`.
+   * it carries) is never silently skipped by the Lead Market return: it is drained through the asset-owner loop.
    */
   readonly leadMarketOwnsWave?: boolean
-  readonly frontierV2?: boolean
   readonly store?: AssetFrontierStoreOptions
   readonly onEvent?: (kind: string, message: string, detail: Record<string, unknown>) => void
 }
 
 export interface AssetFrontierPhaseResult {
   readonly snapshot: AssetFrontierSnapshot
-  /** Assets this phase accounts for in the run result (classic: wave, + tail under V2; Lead Market: the drained tail). */
+  /** Assets this phase accounts for in the run result (classic: wave + tail; Lead Market: the drained tail). */
   readonly assets: readonly CrownJewelAsset[]
 }
 
 /** Secret-free `v9.option7.asset_frontier` detail (counters only: no asset ids, origins, or paths). */
 export function assetFrontierEventDetail(snapshot: AssetFrontierSnapshot, owner: 'asset_owner' | 'lead_market'): Record<string, unknown> {
-  return { owner, frontierV2: snapshot.frontierV2, focusedSelections: snapshot.focusedSelections, assets: frontierTelemetry(snapshot.assets), operations: frontierTelemetry(snapshot.operations) }
+  return { owner, focusedSelections: snapshot.focusedSelections, assets: frontierTelemetry(snapshot.assets), operations: frontierTelemetry(snapshot.operations) }
 }
 
 /** Build the run's asset frontier (durable `store` when wired), drain it, and emit `v9.option7.asset_frontier`. */
@@ -264,11 +239,11 @@ export async function runAssetFrontierPhase(options: AssetFrontierPhaseOptions):
   const leadMarket = options.leadMarketOwnsWave === true
   const frontier = new AssetFrontier({
     triage: leadMarket ? { assets: [], omittedAssetCards: options.triage.omittedAssetCards } : options.triage,
-    ...(options.frontierV2 !== undefined ? { frontierV2: options.frontierV2 } : {}), ...(options.store ? { store: options.store } : {}),
+    ...(options.store ? { store: options.store } : {}),
   })
   const snapshot = await drainAssetFrontier(frontier, options), t = snapshot.assets.totals
   options.onEvent?.(ASSET_FRONTIER_EVENT, `Asset frontier (${leadMarket ? 'lead_market tail' : 'asset_owner'}): ${t.probed}/${t.discovered} probed, ${t.queued} queued, ${t.droppedByArbitraryCap} dropped by cap`, assetFrontierEventDetail(snapshot, leadMarket ? 'lead_market' : 'asset_owner'))
-  return { snapshot, assets: frontier.frontierV2 ? frontier.allAssets() : leadMarket ? [] : options.triage.assets }
+  return { snapshot, assets: frontier.allAssets() }
 }
 
 /** Legacy `maxSlots` count cap of the matrix planner (tail beyond the planned slots). */
