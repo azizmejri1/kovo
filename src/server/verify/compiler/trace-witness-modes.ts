@@ -1,0 +1,379 @@
+/**
+ * C21-W0e 4-mode witness replay helpers (pure, zero transport): Flight-aware leaf walk,
+ * Mode 2 `victim_baseline_read`, Mode 3 `secondary_fk_write`, and Mode 4 same-round `cap:hop_k`.
+ */
+import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
+import { extractNextActionFlightData } from '../../core/http/next-flight.ts'
+import type { HostExchangeFact, HostFactLog } from '../../host-fact-log.ts'
+import type { CompiledRequestTemplate, VariantBinding } from '../../protocol/request-compiler.ts'
+import { VERIFY_PAYLOAD_MAX_LEAF_DEPTH } from '../../run-safety-budgets.ts'
+import {
+  extractBaselineObjectIds,
+  extractChildFkRefValues,
+  isCleanEmptyQueryGet,
+  isValidBaselineId,
+} from '../inline/live-tenancy-baseline-helpers.ts'
+import type { JsonLeafWalk, TraceStep } from './trace-witness-plan.ts'
+
+export type AuthzWitnessMode =
+  | 'victim_seed'
+  | 'baseline_read'
+  | 'secondary_fk_write'
+  | 'hop_cap_auth'
+  | 'rbac_setup_free'
+export interface HopCredentialBinding {
+  readonly hopIndex: number
+  readonly consumerExchangeId: string
+  readonly headerName: string
+  readonly rawHeaderName: string
+  readonly prefix: string
+  readonly suffix: string
+  readonly jsonPath: string
+  readonly handle: string
+}
+interface AnchorPlan {
+  readonly victimBaseline: TraceStep
+  readonly attackerBaseline: TraceStep | null
+  readonly attBindings: readonly VariantBinding[]
+  readonly stripHeaders: readonly string[]
+}
+export interface BaselineReadPlan extends AnchorPlan {
+  readonly baselineId: string
+  readonly baselineIdPath: string | null
+}
+export interface SecondaryFkWriteModePlan extends AnchorPlan {
+  readonly victimFkId: string
+  readonly victimFkPath: string | null
+  readonly fkField: string
+  readonly ownFkSlotPath: string | null
+  readonly readback: TraceStep | null
+}
+export interface ModePlanContext {
+  readonly sourceLog: HostFactLog
+  readonly personas: ReadonlyMap<string, ResolvedPersona>
+  readonly steps: readonly TraceStep[]
+  readonly terminal: TraceStep
+  readonly hops: readonly TraceStep[]
+  readonly oracle?: string
+  readonly hasVictimSeedSetup: boolean
+  readonly hasSetupFreeRbac: boolean
+  readonly allowedTenantHeaders: ReadonlySet<string>
+  readonly tenantHeadersByTenant: ReadonlyMap<string, ReadonlyMap<string, string>>
+  readonly templateOf: (fact: Readonly<HostExchangeFact>) => CompiledRequestTemplate
+}
+
+const FLIGHT_ROW_RE = /^[0-9a-f]{1,8}:/i
+const FLIGHT_MEDIA = Object.freeze({ 'content-type': 'text/x-component' })
+const NON_FK_KEY_RE =
+  /^(?:id|uuid|ok|status|type|kind|message|error|errors|data|result|json|title|name|description|note|body|content|text|query|operationName)$/i
+export const CREDENTIAL_HEADERS: ReadonlySet<string> = new Set(
+  'authorization proxy-authorization cookie x-api-key x-auth-token'.split(' '),
+)
+export const NON_TENANT_HEADERS: ReadonlySet<string> = new Set([
+  ...CREDENTIAL_HEADERS,
+  ...'host accept accept-encoding accept-language content-type content-length user-agent'.split(
+    ' ',
+  ),
+  ...'origin referer connection cache-control pragma next-action next-router-state-tree rsc'.split(
+    ' ',
+  ),
+  ...'x-requested-with x-forwarded-for x-forwarded-host x-forwarded-proto x-request-id'.split(' '),
+  ...'x-correlation-id x-trace-id traceparent tracestate idempotency-key x-csrf-token x-xsrf-token'.split(
+    ' ',
+  ),
+])
+const AUTH_SCHEME_RE = /^([A-Za-z][A-Za-z0-9_-]{1,23}\s+)(.+)$/
+export const SET_COOKIE_CAP_PREFIX = '/__set_cookie/'
+const norm = (s: string | null | undefined) => (s ?? '').trim().toLowerCase()
+const tOf = (ps: ReadonlyMap<string, ResolvedPersona>, p: string) => norm(ps.get(p)?.tenantRef)
+const isOk = (f: Readonly<HostExchangeFact>) =>
+  f.status !== null && f.status >= 200 && f.status < 300
+const reqBlob = (f: Readonly<HostExchangeFact>) => `${f.pathAndQuery}\n${f.rawRequestBody ?? ''}`
+const leafKey = (p: string) => p.split(/[./[\]]+/).pop() ?? p
+
+function isFlight(raw: string, hdrs?: Readonly<Record<string, string>> | null): boolean {
+  for (const [k, v] of Object.entries(hdrs ?? {})) {
+    if (norm(k) === 'content-type' && v.toLowerCase().startsWith('text/x-component')) return true
+  }
+  const rows = raw.split(/\r?\n/).filter(Boolean)
+  return rows.length > 0 && rows.every(l => FLIGHT_ROW_RE.test(l))
+}
+
+function parseJsonOrFlight(
+  raw: string | null | undefined,
+  hdrs?: Readonly<Record<string, string>> | null,
+) {
+  const t = raw?.trim()
+  if (!t) return undefined
+  try {
+    return JSON.parse(t) as unknown
+  } catch {
+    return isFlight(t, hdrs) ? extractNextActionFlightData(FLIGHT_MEDIA, t) : undefined
+  }
+}
+
+/** Flight-aware bounded JSON leaf walker (`text/x-component` + plain JSON), failing closed past caps. */
+export function extractFlightAwareJsonLeaves(
+  raw: string | null | undefined,
+  hdrs?: Readonly<Record<string, string>> | null,
+  maxLeaves = 4096,
+): JsonLeafWalk {
+  const leaves = new Map<string, string>()
+  let truncated = false
+  const primary = parseJsonOrFlight(raw, hdrs)
+  if (primary === undefined) return { leaves, truncated }
+  const walk = (node: unknown, path: string, depth: number, ow: boolean): void => {
+    if (truncated) return
+    if (node && typeof node === 'object') {
+      const entries = Object.entries(node as Record<string, unknown>)
+      if (depth >= VERIFY_PAYLOAD_MAX_LEAF_DEPTH) return void (truncated = entries.length > 0)
+      for (const [k, v] of entries) walk(v, `${path}/${k}`, depth + 1, ow)
+    } else if (
+      (typeof node === 'string' || typeof node === 'number') &&
+      (ow || !leaves.has(path))
+    ) {
+      if (leaves.size >= maxLeaves) truncated = true
+      else leaves.set(path, String(node))
+    }
+  }
+  walk(primary, '', 0, true)
+  if (raw && isFlight(raw.trim(), hdrs)) {
+    for (const line of raw.split(/\r?\n/)) {
+      const m = FLIGHT_ROW_RE.exec(line)
+      const body = m ? line.slice(m[0].length).trim() : ''
+      if (body[0] !== '{' && body[0] !== '[') continue
+      try {
+        const v = JSON.parse(body) as Record<string, unknown>
+        if (m![0] !== '0:' || Array.isArray(v) || !String(v?.a ?? '').startsWith('$@'))
+          walk(v, '', 0, false)
+      } catch {
+        continue
+      }
+    }
+  }
+  return { leaves, truncated }
+}
+
+/** Detect credentials minted by earlier `attackerSteps` (`hop_k`) consumed in `consumer`'s auth headers. */
+export function detectHopMintedCredentialRef(
+  hops: readonly TraceStep[],
+  consumer: TraceStep,
+): HopCredentialBinding[] {
+  const out: HopCredentialBinding[] = []
+  const earlier = hops.filter(h => h.fact.seq < consumer.fact.seq)
+  if (earlier.length === 0) return out
+  const match = (tok: string, cName?: string) => {
+    if (tok.length < 6) return null
+    for (let i = earlier.length - 1; i >= 0; i -= 1) {
+      const hop = earlier[i]!
+      const hopIndex = hops.indexOf(hop) + 1
+      if (cName) {
+        const sc = Object.entries(hop.fact.responseHeaders)
+        if (sc.some(([k, v]) => norm(k) === 'set-cookie' && v.includes(`${cName}=${tok}`)))
+          return { hopIndex, jsonPath: `${SET_COOKIE_CAP_PREFIX}${cName}` }
+      }
+      const sent = reqBlob(hop.fact)
+      const walk = extractFlightAwareJsonLeaves(hop.fact.rawResponseBody, hop.fact.responseHeaders)
+      for (const [p, v] of walk.leaves)
+        if (v === tok && !sent.includes(v)) return { hopIndex, jsonPath: p }
+    }
+    return null
+  }
+  for (const [rawHeaderName, rawVal] of Object.entries(consumer.fact.requestHeaders)) {
+    const headerName = norm(rawHeaderName)
+    const val = rawVal.trim()
+    if (!val || !CREDENTIAL_HEADERS.has(headerName)) continue
+    const add = (hit: { hopIndex: number; jsonPath: string }, prefix: string, suffix: string) => {
+      const handle = `cap:hop_${hit.hopIndex}:${hit.jsonPath}`
+      const consumerExchangeId = consumer.fact.exchangeId
+      out.push({ ...hit, consumerExchangeId, headerName, rawHeaderName, prefix, suffix, handle })
+    }
+    if (headerName !== 'cookie') {
+      const m = AUTH_SCHEME_RE.exec(val)
+      const hit = match(m ? m[2]!.trim() : val)
+      if (hit) add(hit, m ? m[1]! : '', '')
+      continue
+    }
+    const pairs = val.split(';').map(s => s.trim())
+    for (let i = 0; i < pairs.length; i += 1) {
+      const eq = pairs[i]!.indexOf('=')
+      if (eq <= 0) continue
+      const cName = pairs[i]!.slice(0, eq).trim()
+      const hit = match(pairs[i]!.slice(eq + 1).trim(), cName)
+      if (!hit) continue
+      const b = pairs.slice(0, i).join('; ')
+      const a = pairs.slice(i + 1).join('; ')
+      add(hit, `${b ? `${b}; ` : ''}${cName}=`, a ? `; ${a}` : '')
+      break
+    }
+  }
+  return out
+}
+
+const isCleanBase = (f: Readonly<HostExchangeFact>) =>
+  isOk(f) &&
+  isCleanEmptyQueryGet({
+    method: f.method,
+    path: f.pathAndQuery,
+    requestHeaders: f.requestHeaders,
+    ...(f.rawRequestBody !== null ? { requestBody: f.rawRequestBody } : {}),
+  })
+
+function collectPool(ctx: ModePlanContext) {
+  const cited = new Set(ctx.steps.map(s => s.fact.exchangeId))
+  const pool = [...ctx.steps]
+  for (const f of ctx.sourceLog.orderedExchanges()) {
+    if (f.actor && ctx.personas.has(f.actor) && !cited.has(f.exchangeId))
+      pool.push({ fact: f, persona: f.actor, tpl: ctx.templateOf(f) })
+  }
+  const attT = tOf(ctx.personas, ctx.terminal.persona)
+  const seen = new Set<string>()
+  const candidates = [...pool].reverse().filter(s => {
+    const id = s.fact.exchangeId
+    const vt = tOf(ctx.personas, s.persona)
+    if (seen.has(id) || s.fact.seq >= ctx.terminal.fact.seq || s.persona === ctx.terminal.persona)
+      return false
+    return (
+      !ctx.hops.includes(s) && Boolean(vt && vt !== attT && isCleanBase(s.fact) && seen.add(id))
+    )
+  })
+  return { pool, candidates }
+}
+
+function attBaseSetup(
+  ctx: ModePlanContext,
+  pool: readonly TraceStep[],
+  vBase: TraceStep,
+  id: string,
+) {
+  const attT = tOf(ctx.personas, ctx.terminal.persona)
+  const vicT = tOf(ctx.personas, vBase.persona)
+  const existing = [...pool].reverse().find(s => {
+    const same = s.tpl.operationKey === vBase.tpl.operationKey && !reqBlob(s.fact).includes(id)
+    return (
+      s.fact.exchangeId !== ctx.terminal.fact.exchangeId &&
+      isCleanBase(s.fact) &&
+      tOf(ctx.personas, s.persona) === attT &&
+      same
+    )
+  })
+  if (existing) return { attackerBaseline: existing, attBindings: [], stripHeaders: [] }
+  const attBindings: VariantBinding[] = []
+  const stripHeaders: string[] = []
+  const attHdrs = ctx.tenantHeadersByTenant.get(attT)
+  const vicHdrs = ctx.tenantHeadersByTenant.get(vicT)
+  for (const k of Object.keys(vBase.fact.requestHeaders)) {
+    const lc = norm(k)
+    if (!ctx.allowedTenantHeaders.has(lc) && !attHdrs?.has(lc) && !vicHdrs?.has(lc)) continue
+    const attVal = attHdrs?.get(lc)
+    const slot = vBase.tpl.tree.leaves.find(
+      l => l.location === 'header' && norm(l.name) === lc && l.mutable,
+    )
+    if (attVal && slot) attBindings.push({ slotPath: slot.path, value: attVal })
+    else if (!attVal) stripHeaders.push(lc)
+  }
+  for (const l of vBase.tpl.tree.leaves) {
+    if (!l.mutable || typeof l.value !== 'string' || vicT.length < 2 || norm(l.value) !== vicT)
+      continue
+    if (!attBindings.some(b => b.slotPath === l.path))
+      attBindings.push({ slotPath: l.path, value: attT })
+  }
+  return { attackerBaseline: null, attBindings, stripHeaders }
+}
+
+function findLeafPath(f: Readonly<HostExchangeFact>, val: string): string | null {
+  const walk = extractFlightAwareJsonLeaves(f.rawResponseBody, f.responseHeaders)
+  for (const [p, v] of walk.leaves) if (v === val) return p
+  return null
+}
+
+/** Mode 2 planner: 4-arm `victim_baseline_read` round for pre-existing tenant records. */
+export function planBaselineReadArms(ctx: ModePlanContext): BaselineReadPlan | null {
+  if (!ctx.terminal.tpl.decoded.isReadOperation) return null
+  const termReq = reqBlob(ctx.terminal.fact)
+  const termRes = ctx.terminal.fact.rawResponseBody ?? ''
+  const { pool, candidates } = collectPool(ctx)
+  for (const cand of candidates) {
+    const json = parseJsonOrFlight(cand.fact.rawResponseBody, cand.fact.responseHeaders)
+    const carried = extractBaselineObjectIds(json).filter(id => termReq.includes(id))
+    const baselineId = carried.find(id => termRes.includes(id)) ?? carried[0]
+    if (!baselineId) continue
+    const att = attBaseSetup(ctx, pool, cand, baselineId)
+    const baselineIdPath = findLeafPath(cand.fact, baselineId)
+    return { victimBaseline: cand, ...att, baselineId, baselineIdPath }
+  }
+  return null
+}
+
+const hasArray = (n: unknown, d = 0): boolean =>
+  d <= 6 &&
+  Boolean(n && typeof n === 'object') &&
+  (Array.isArray(n) || Object.values(n as object).some(v => hasArray(v, d + 1)))
+
+/** Mode 3 planner: 5-arm `secondary_fk_write` round for `tenancy_secondary_fk`. */
+export function planSecondaryFkWriteArms(ctx: ModePlanContext): SecondaryFkWriteModePlan | null {
+  if (ctx.terminal.tpl.decoded.isReadOperation) return null
+  const fkLeaves = ctx.terminal.tpl.tree.leaves.filter(l => {
+    const ok = l.mutable && l.location === 'body' && typeof l.value === 'string'
+    return ok && !NON_FK_KEY_RE.test(leafKey(l.path)) && isValidBaselineId(String(l.value).trim())
+  })
+  if (fkLeaves.length === 0) return null
+  const { pool, candidates } = collectPool(ctx)
+  const reads = pool.filter(s => s.tpl.decoded.isReadOperation && isOk(s.fact)).reverse()
+  const termPath = ctx.terminal.tpl.decoded.key.pathTemplate
+  const termSeq = ctx.terminal.fact.seq
+  for (const cand of candidates) {
+    const json = parseJsonOrFlight(cand.fact.rawResponseBody, cand.fact.responseHeaders)
+    if (!hasArray(json)) continue
+    const baseIds = new Set(extractBaselineObjectIds(json))
+    for (const leaf of fkLeaves) {
+      const victimFkId = String(leaf.value).trim()
+      const fkField = leafKey(leaf.path)
+      if (!baseIds.has(victimFkId) && !extractChildFkRefValues(json, fkField).includes(victimFkId))
+        continue
+      const att = attBaseSetup(ctx, pool, cand, victimFkId)
+      const cid = cand.fact.exchangeId
+      const aid = att.attackerBaseline?.fact.exchangeId
+      const isAtt = (s: TraceStep) => {
+        if (s.fact.exchangeId === cid || s.persona !== ctx.terminal.persona) return false
+        const hit = s.fact.seq > termSeq && (s.fact.rawResponseBody ?? '').includes(victimFkId)
+        return s.tpl.decoded.key.pathTemplate === termPath || hit
+      }
+      const isVic = (s: TraceStep) =>
+        s.fact.exchangeId !== cid && s.persona === cand.persona && s.fact.seq > termSeq
+      const readback =
+        reads.find(s => s.fact.exchangeId !== aid && isAtt(s)) ??
+        reads.find(isAtt) ??
+        reads.find(isVic) ??
+        null
+      const victimFkPath = findLeafPath(cand.fact, victimFkId)
+      return {
+        victimBaseline: cand,
+        ...att,
+        victimFkId,
+        victimFkPath,
+        fkField,
+        ownFkSlotPath: leaf.path,
+        readback,
+      }
+    }
+  }
+  return null
+}
+
+/** Unified pure AuthZ witness mode selector across all 4 modes. */
+export function planAuthzWitnessMode(
+  ctx: ModePlanContext,
+  hopCreds: readonly HopCredentialBinding[],
+) {
+  const isRead = ctx.terminal.tpl.decoded.isReadOperation
+  const wantFk = ctx.oracle === 'tenancy_secondary_fk' || (!ctx.hasVictimSeedSetup && !isRead)
+  const secondaryFk = wantFk ? planSecondaryFkWriteArms(ctx) : null
+  const baselineRead =
+    !secondaryFk && !ctx.hasVictimSeedSetup && isRead ? planBaselineReadArms(ctx) : null
+  let witnessMode: AuthzWitnessMode = hopCreds.length > 0 ? 'hop_cap_auth' : 'victim_seed'
+  if (secondaryFk) witnessMode = 'secondary_fk_write'
+  else if (baselineRead) witnessMode = hopCreds.length > 0 ? 'hop_cap_auth' : 'baseline_read'
+  else if (!ctx.hasVictimSeedSetup && ctx.hasSetupFreeRbac) witnessMode = 'rbac_setup_free'
+  return { witnessMode, baselineRead, secondaryFk }
+}
