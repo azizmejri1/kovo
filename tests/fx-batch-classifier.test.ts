@@ -10,6 +10,8 @@
  *     dispose, after a callback throws, and after an async callback settles — the property that makes
  *     sequential shared-process batching of `withEnv` files leak-free.
  *  5. Census CLI reports the same classification the runner uses.
+ *  6. Path isolation anchors on the file basename (`ui-`/`ux-` leading segment, `e2e`/`perf` whole
+ *     segments), and test-context `t.mock.*` mocks batch while bare `mock.*` / module mocks isolate.
  */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
@@ -46,6 +48,8 @@ const B = (await import(pathToFileURL(HELPER_PATH).href)) as BatchHelper
 // env-write scanner (it must itself classify as batchable).
 const PENV = ['process', 'env'].join('.')
 const PURE_SRC = "import { test } from 'node:test'\ntest('x', () => {})\n"
+// Assembled like PENV so this suite's own text never trips the mock scanner.
+const MOCK = ['mo', 'ck'].join('')
 const WITH_ENV_SRC = [
   "import { test } from 'node:test'",
   "import { withEnv } from './helpers/with-env.ts'",
@@ -155,6 +159,47 @@ test('withEnv: restores exact prior env on dispose, on throw, and after async se
     outer[Symbol.dispose]()
   }
   assert.equal(Object.hasOwn(process.env, KEY_SET), false)
+})
+
+test('classify: path isolation anchors on the file basename, not substrings', () => {
+  const pure = (file: string) => B.classifyFastTestFile({ file, source: PURE_SRC, seedMs: 100 })
+  for (const file of [
+    'tests/broker-aux-cookie-isolation.test.ts',
+    'tests/telemetry-ui-model.test.ts',
+    'tests/tenancy-visibility-ui-hidden.test.ts',
+    'tests/qa-ui-crawler-unit.test.ts',
+    'tests/sys-q7-ui-reports.test.ts',
+    'tests/arch-u1u4-ui-scale.test.ts',
+    'tests/superperformance-budget.test.ts',
+    'tests/de2e-lookalike.test.ts',
+  ])
+    assert.deepEqual(pure(file), { mode: 'batch', reason: 'pure', envProfile: '' }, file)
+  const expected: Array<[string, string]> = [
+    ['tests/ux-shell.test.ts', 'path:ux-'],
+    ['tests/ui-modal.test.ts', 'path:ui-'],
+    ['tests/ui/ui-polish-projects.test.ts', 'path:ui-'],
+    ['tests/perf-broker-rps.test.ts', 'path:perf'],
+    ['tests/e2e-org-in-a-box-docker.test.ts', 'path:e2e'],
+    ['tests/v9-full-wiring-e2e.test.ts', 'path:e2e'],
+    ['tests/suite-v6-auth-paging-and-verify.test.ts', 'path:v6-auth'],
+    ['tests/r3-gate-speedups.test.ts', 'path:r3-gate'],
+    ['tests/drive-playwright-flow.test.ts', 'path:playwright'],
+    ['tests/sim/harness-smoke.test.ts', 'path:/sim/'],
+  ]
+  for (const [file, reason] of expected) assert.deepEqual(pure(file), { mode: 'isolated', reason, envProfile: '' })
+})
+
+test('classify: test-context t.mock.* batches; bare mock.* and module mocks isolate', () => {
+  const src = (body: string) => `import { test } from 'node:test'\ntest('x', t => {\n  ${body}\n})\n`
+  for (const body of [
+    `t.${MOCK}.method(globalThis, 'fetch')`,
+    `t.${MOCK}.timers.enable({ apis: ['Date'] })`,
+    `context . ${MOCK} . getter(obj, 'x')`,
+    `t.${MOCK}.fn()`,
+  ])
+    assert.equal(B.classifyFastTestFile({ file: 'tests/m.test.ts', source: src(body), seedMs: 100 }).mode, 'batch', body)
+  for (const body of [`${MOCK}.method(globalThis, 'fetch')`, `${MOCK}.timers.enable()`, `t.${MOCK}.module('node:fs', {})`])
+    assert.equal(B.classifyFastTestFile({ file: 'tests/m.test.ts', source: src(body), seedMs: 100 }).reason, 'global:global-mock', body)
 })
 
 test('census CLI: classifies the real corpus and reports isolated/batched counts', () => {

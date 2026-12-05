@@ -67,8 +67,24 @@ export function parseIsolatedHeader(source) {
   return m ? { reason: (m[1] || '').trim() } : null
 }
 
-/** Path fragments that always run process-isolated (UI/browser/sim/perf/gate-heavy suites). */
-export const ISOLATE_PATH_RE = /(?:e2e|playwright|(?:^|\/)sim\/|perf|ux-|ui-|r3-gate|r3-10|v4-m4|v6-auth)/
+/** Directory fragments that always run process-isolated (replay sims). */
+export const ISOLATE_DIR_RE = /(?:^|\/)sim\//
+/**
+ * File-basename fragments that always run process-isolated (UI/browser/perf/gate-heavy suites).
+ * Anchored on the basename at name-segment boundaries: `ui-`/`ux-` only as the leading segment and
+ * `e2e`/`perf` only as whole `-`-delimited segments, so `broker-aux-cookie-isolation`,
+ * `telemetry-ui-model`, or `tenancy-visibility-ui-hidden` are judged on their source like any other file.
+ */
+export const ISOLATE_BASENAME_RE = /^(?:ui|ux)-|(?:^|-)(?:e2e|perf)(?=[-.])|playwright|(?:^|-)(?:r3-gate|r3-10|v4-m4|v6-auth)/
+
+/** Matched isolation path fragment (`sim/`, `ux-`, `e2e`, ...) or null. */
+export function isolatePathMatch(file) {
+  const path = String(file ?? '').replace(/\\/g, '/')
+  const dir = ISOLATE_DIR_RE.exec(path)
+  if (dir) return dir[0]
+  const m = ISOLATE_BASENAME_RE.exec(basename(path))
+  return m ? m[0].replace(/^-/, '') : null
+}
 
 /**
  * Static process-global mutation detectors. Any hit keeps the file isolated. Deliberately
@@ -93,7 +109,9 @@ export const GLOBAL_MUTATION_PATTERNS = Object.freeze([
   { id: 'console-assign', re: /\bconsole\s*\.\s*[\w$]+\s*=(?!=)/ },
   { id: 'builtin-static-assign', re: /\b(?:Date|Math|JSON|Promise|Error|Reflect|Intl|Atomics|Buffer|URL|EventEmitter|Symbol)\s*\.\s*[\w$]+\s*=(?!=)/ },
   { id: 'prototype-assign', re: /\b[A-Z][\w$]*\.prototype\.[\w$]+\s*=(?!=)/ },
-  { id: 'global-mock', re: /\bmock\s*\.\s*(?:method|module|timers|property|getter|setter)\b/ },
+  // Bare `mock.*` (the process-wide tracker) isolates; test-context `t.mock.*` mocks are restored when
+  // their test ends, so only `t.mock.module` (shared ESM module cache) still isolates.
+  { id: 'global-mock', re: /(?<!\.\s*)\bmock\s*\.\s*(?:method|module|timers|property|getter|setter)\b|\bmock\s*\.\s*module\b/ },
   { id: 'global-dispatcher', re: /\b(?:setGlobalDispatcher|registerHooks|setDefaultResultOrder|setDefaultAutoSelectFamily|setServers)\s*\(|\bmodule\.register\s*\(|\bglobalAgent\s*=(?!=)/ },
   { id: 'test-only', re: /\b(?:test|it|describe|suite)\.only\s*\(|\bonly\s*:\s*true\b/ },
   // High-resolution micro-benchmark assertions are sensitive to the larger shared heap / GC pauses.
@@ -197,8 +215,8 @@ export function classifyFastTestFile({ file, source, quarantined = false, quaran
   const header = source === null || source === undefined ? null : parseIsolatedHeader(source)
   if (header) return isolated(header.reason ? `header:@isolated: ${header.reason}` : 'header:@isolated')
   if (quarantined) return isolated('quarantined')
-  const pathMatch = ISOLATE_PATH_RE.exec(file)
-  if (pathMatch) return isolated(`path:${pathMatch[0]}`)
+  const pathMatch = isolatePathMatch(file)
+  if (pathMatch) return isolated(`path:${pathMatch}`)
   // Unseeded (new) files are judged on source alone; only a measured slow seed isolates on timing.
   const seeded = typeof seedMs === 'number' && Number.isFinite(seedMs)
   if (seeded && seedMs > slowMs) return isolated(`slow:${seedMs}ms`)
@@ -323,6 +341,88 @@ export function planFastTestUnits({ files, classOf, expectedMs, batchSize, budge
       Number(b.affected) - Number(a.affected) ||
       b.expectedMs - a.expectedMs ||
       a.files[0].localeCompare(b.files[0]),
+  )
+}
+
+/**
+ * Seed-only expected duration for shard packing. Every CI shard computes its own partition on a
+ * different host, so only the checked-in seed (never host timing history) may feed it; files the seed
+ * does not know yet are estimated at the seed median (100ms granularity), or 1s with no seed at all.
+ * @param {Map<string, number>} seed
+ */
+export function seedExpectedMs(seed) {
+  const values = [...seed.values()].filter(ms => Number.isFinite(ms) && ms >= 0).sort((a, b) => a - b)
+  const fallback = values.length > 0 ? values[Math.floor((values.length - 1) / 2)] : 1000
+  return file => {
+    const ms = seed.get(file)
+    return typeof ms === 'number' && Number.isFinite(ms) && ms >= 0 ? ms : fallback
+  }
+}
+
+/**
+ * Cardinality slot rule for spreading `total` items over `bins` bins so that every bin ends with
+ * floor(total/bins) or ceil(total/bins) items: a bin below the floor may always take one more, and a
+ * bin at the floor may take one more only while fewer than `total % bins` bins already hold the ceil.
+ */
+function slotRule(total, bins) {
+  const floor = Math.floor(total / bins)
+  const extra = total % bins
+  return (count, atCeil) => count < floor || (extra > 0 && count === floor && atCeil < extra)
+}
+
+/**
+ * Deterministic greedy longest-first (LPT) shard packing for `run-fast-tests.sh --shard k/N`.
+ * Files are placed slowest-first onto the shard with the least expected work so far, so heavy suites
+ * spread across shards instead of clustering by name. Constraints (both hard): every shard holds
+ * floor(n/N) or ceil(n/N) files, and each `stratumOf` class (packed in ascending stratum order) is
+ * spread the same way, so e.g. the UI-class suites stay evenly split. Ties break on fewer files, then
+ * lower shard index; inputs are de-duplicated and sorted first, so the partition depends only on the
+ * file set and `expectedMs`, never on discovery order: every shard computes the identical partition.
+ * Shards are returned heaviest-first, so the LAST shard is always the lightest (CI pins extra
+ * one-shard steps, e.g. e2e-ui build-artifact contracts, to shard N).
+ * @param {{ files: string[], shardTotal: number, expectedMs: (file: string) => number, stratumOf?: (file: string) => number }} input
+ * @returns {Array<{ files: string[], expectedMs: number }>} one entry per shard (index k-1), files sorted
+ */
+export function packShards({ files, shardTotal, expectedMs, stratumOf = () => 0 }) {
+  const total = Math.floor(Number(shardTotal))
+  if (!Number.isInteger(total) || total < 1) throw new Error(`packShards: invalid shardTotal ${shardTotal}`)
+  const unique = [...new Set(files)].sort()
+  const msOf = new Map(unique.map(f => [f, Math.max(0, Number(expectedMs(f)) || 0)]))
+  const shards = Array.from({ length: total }, () => ({ files: [], expectedMs: 0 }))
+  const globalOk = slotRule(unique.length, total)
+  const strata = new Map()
+  for (const f of unique) {
+    const key = Number(stratumOf(f)) || 0
+    if (!strata.has(key)) strata.set(key, [])
+    strata.get(key).push(f)
+  }
+  for (const key of [...strata.keys()].sort((a, b) => a - b)) {
+    const items = strata.get(key).sort((a, b) => msOf.get(b) - msOf.get(a) || a.localeCompare(b))
+    const stratumOk = slotRule(items.length, total)
+    const inStratum = new Array(total).fill(0)
+    for (const f of items) {
+      const atCeilGlobal = shards.filter(s => s.files.length > Math.floor(unique.length / total)).length
+      const atCeilStratum = inStratum.filter(c => c > Math.floor(items.length / total)).length
+      const open = shards.map((_, k) => k).filter(k => globalOk(shards[k].files.length, atCeilGlobal))
+      const both = open.filter(k => stratumOk(inStratum[k], atCeilStratum))
+      let best = -1
+      for (const k of both.length > 0 ? both : open) {
+        if (best < 0) best = k
+        else {
+          const a = shards[k]
+          const b = shards[best]
+          if (a.expectedMs < b.expectedMs || (a.expectedMs === b.expectedMs && a.files.length < b.files.length)) best = k
+        }
+      }
+      shards[best].files.push(f)
+      shards[best].expectedMs += msOf.get(f)
+      inStratum[best] += 1
+    }
+  }
+  for (const s of shards) s.files.sort()
+  const firstFile = s => s.files[0] ?? ''
+  return shards.sort(
+    (a, b) => b.expectedMs - a.expectedMs || b.files.length - a.files.length || firstFile(a).localeCompare(firstFile(b)),
   )
 }
 
