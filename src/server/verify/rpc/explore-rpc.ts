@@ -20,8 +20,15 @@
  * host transcript id (`hostExchangeId`), mirrored into the run's `HostFactLog`, and counted on the
  * `swarm.repl.broker_exchanges_recorded` seam edge (C17-E5).
  *
- * Owner calls from the home tenant are auto-tagged `arm: 'setup'` (seeding the caller's own data is setup,
- * not a probe) unless the script set an explicit arm.
+ * Catalog-seeded Turn 1: optional `surface` (static + live Server Actions, tRPC procedures, GraphQL operations,
+ * resolved tRPC mount + SuperJSON flag) hydrates `ctx.actions()` / `ctx.nextAction(exportNameOrId, ...)` /
+ * `ctx.trpc` framing, and an optional secret-free `personaLedger` backs `ctx.ids(persona?)`. Host OAST custody
+ * (`ctx.oast` mints, carrying exchanges, collector callbacks) is exported via `listOastCustodyRecords()` for
+ * `verifyNonAuthzFinding` (`oob_custody`); the HMAC key never reaches the container.
+ *
+ * Owner calls are auto-tagged `arm: 'setup'` (seeding the caller's own data is setup, not a probe) unless the
+ * script set an explicit arm: explicit `ownerPersonas` only; with no owner set, home-tenant personas that are not
+ * a declared lower role (never a home-tenant member probing intra-tenant RBAC).
  *
  * Cross-tenant persona-grant guard: a privileged (owner/admin) persona of tenant X may not send a create/replace write
  * naming another tenant's scan persona (`cross_tenant_persona_invite_blocked`): that legitimately grants tenant Y a
@@ -31,6 +38,11 @@
 import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { relative, resolve, sep } from 'node:path'
 import type { HostFactLog } from '../../host-fact-log.ts'
+import {
+  OastCustodyLedger,
+  type OastCarrierRole,
+  type OastCustodySnapshot,
+} from '../compiler/oast-custody.ts'
 import { decodeProtocolRequest } from '../../protocol/operation-ir.ts'
 import type { ProtocolTransport } from '../../protocol/operation-ir.ts'
 import { redact } from '../../redact.ts'
@@ -43,6 +55,18 @@ import {
   type ScanPersonaIdentityIndex,
 } from '../compiler/trace-witness-replayer.ts'
 import type { VerifyTranscriptRecord } from '../../verify-claims.ts'
+import {
+  assertAuthChannel,
+  catalogActionSummaries,
+  personaIdsView,
+  resolveNextActionArgs,
+  shapeGql,
+  shapeNextAction,
+  shapeTrpc,
+  type ExploreActionSummary,
+  type ExplorePersonaLedgerPort,
+  type ExploreProtocolSurface,
+} from './explore-rpc-protocol.ts'
 import { VerifyRpcServer } from './verify-rpc.ts'
 import type { VerifyRpcSessionOptions, RpcPayload } from './verify-rpc-types.ts'
 
@@ -68,6 +92,7 @@ const EXPLORE_RPC_OPS = [
   'ctx.trpc',
   'ctx.gql',
   'ctx.seal',
+  'ctx.ids',
 ] as const
 export type ExploreRpcOp = (typeof EXPLORE_RPC_OPS)[number]
 
@@ -87,23 +112,14 @@ const MAX_OBSERVED_SCAN = 2000
 const MAX_WORLD_ROUTES = 200
 // kovo-cap: render:newest exchange ids listed by ctx.world()
 const MAX_RECENT_EXCHANGES = 25
+// kovo-cap: render:host-known resource ids listed per persona by ctx.ids()
+const MAX_IDS_PER_PERSONA = 200
 const ACTION_TRANSPORTS: ReadonlySet<ProtocolTransport> = new Set([
   'next-action',
   'trpc',
   'graphql',
 ])
-/** Opaque Server Action id shape (URL-safe token); structural only. */
-const ACTION_ID_SHAPE = /^[0-9a-z_-]{1,128}$/i
-const TRPC_PROCEDURE_SHAPE = /^[A-Za-z_$][\w$-]*(?:\.[A-Za-z_$][\w$-]*)*$/
-const DEFAULT_TRPC_BASE = '/api/trpc'
-const DEFAULT_GRAPHQL_ENDPOINT = '/graphql'
-const PASSTHROUGH_OPT_KEYS = [
-  'origin',
-  'arm',
-  'sessionGroupRole',
-  'session',
-  'followRedirects',
-] as const
+const NEXT_ACTION_OP_PREFIX = 'next-action:'
 
 export interface ExploreSeamEvent {
   readonly name: typeof SWARM_REPL_BROKER_EXCHANGES_RECORDED
@@ -120,6 +136,10 @@ export interface ExploreRpcServerOptions extends VerifyRpcSessionOptions {
   readonly ownerPersonas?: readonly string[]
   /** Host directory served read-only via `ctx.repos.*` (path-contained; never writable). */
   readonly reposDir?: string
+  /** Static + live protocol catalog (Server Actions, tRPC procedures, GraphQL ops, tRPC mount + SuperJSON). */
+  readonly surface?: ExploreProtocolSurface
+  /** Secret-free run `PersonaObjectLedger` view (resource ids + observed tenant headers) behind `ctx.ids()`. */
+  readonly personaLedger?: ExplorePersonaLedgerPort
   readonly onSeamEvent?: (event: ExploreSeamEvent) => void
 }
 
@@ -144,15 +164,6 @@ interface ExplorePersonaSummary {
   readonly roleLabel: string | null
   readonly tenantRef: string | null
   readonly privilege: string | null
-}
-
-/** `ctx.actions()` entry: one protocol operation decoded from a recorded exchange. */
-interface ExploreActionSummary {
-  readonly transport: ProtocolTransport
-  readonly operationKey: string
-  readonly opId: string
-  readonly method: string
-  readonly path: string
 }
 
 /** Host-recorded request plane needed to describe the observed world (fact log or own transcript). */
@@ -183,109 +194,6 @@ const observedScanTelemetry = (scan: ObservedScan) => ({
 
 const nonEmpty = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
 
-/** Merge protocol defaults < caller `opts.headers` (lower-cased) < protocol-mandatory headers. */
-function shapedRequest(
-  args: Record<string, unknown>,
-  req: { method: string; path: string; body?: string },
-  defaults: Record<string, string>,
-  mandatory: Record<string, string> = {},
-): Record<string, unknown> {
-  const opts = asRecord(args.opts) ?? {}
-  const callerHeaders = Object.fromEntries(
-    Object.entries(asRecord(opts.headers) ?? {}).map(([k, v]) => [k.toLowerCase(), v]),
-  )
-  const out: Record<string, unknown> = {
-    ...req,
-    headers: { ...defaults, ...callerHeaders, ...mandatory },
-  }
-  const persona = nonEmpty(args.persona)
-  if (persona) out.persona = persona
-  for (const k of PASSTHROUGH_OPT_KEYS) if (opts[k] !== undefined) out[k] = opts[k]
-  return out
-}
-
-/** Next.js Server Action: POST to the page path with the `next-action` id and a JSON-array argument body. */
-function shapeNextAction(args: Record<string, unknown>): Record<string, unknown> {
-  const actionId = nonEmpty(args.actionId)
-  if (!ACTION_ID_SHAPE.test(actionId))
-    throw new Error(
-      'ctx.nextAction requires an opaque actionId (1-128 URL-safe chars; see ctx.actions()).',
-    )
-  const list =
-    args.actionArgs === undefined
-      ? []
-      : Array.isArray(args.actionArgs)
-        ? args.actionArgs
-        : [args.actionArgs]
-  return shapedRequest(
-    args,
-    { method: 'POST', path: nonEmpty(args.path) || '/', body: JSON.stringify(list) },
-    { accept: 'text/x-component', 'content-type': 'text/plain;charset=UTF-8' },
-    { 'next-action': actionId },
-  )
-}
-
-/** tRPC: queries are GET `<base>/<proc>?input=<json>`; mutations (`opts.mutation` or `opts.method: 'POST'`) POST JSON. */
-function shapeTrpc(args: Record<string, unknown>): Record<string, unknown> {
-  const opts = asRecord(args.opts) ?? {}
-  const procedure = nonEmpty(args.procedure)
-  const fullPath = procedure.startsWith('/')
-  if (!fullPath && !TRPC_PROCEDURE_SHAPE.test(procedure))
-    throw new Error(
-      'ctx.trpc requires a procedure name (e.g. "router.proc") or a full /.../trpc/<proc> path.',
-    )
-  const base = (nonEmpty(opts.base) || DEFAULT_TRPC_BASE).replace(/\/+$/, '')
-  const path = fullPath ? procedure : `${base}/${procedure}`
-  const input =
-    args.input === undefined
-      ? undefined
-      : opts.superjson === true
-        ? { json: args.input }
-        : args.input
-  const mutation = opts.mutation === true || nonEmpty(opts.method).toUpperCase() === 'POST'
-  if (mutation) {
-    const body = input === undefined ? undefined : JSON.stringify(input)
-    return shapedRequest(
-      args,
-      { method: 'POST', path, ...(body !== undefined ? { body } : {}) },
-      { 'content-type': 'application/json' },
-    )
-  }
-  const sep = path.includes('?') ? '&' : '?'
-  const query =
-    input === undefined ? '' : `${sep}input=${encodeURIComponent(JSON.stringify(input))}`
-  return shapedRequest(args, { method: 'GET', path: path + query }, { accept: 'application/json' })
-}
-
-/** GraphQL: POST JSON `{ query, variables, operationName }` (or GET query params with `opts.method: 'GET'`). */
-function shapeGql(args: Record<string, unknown>): Record<string, unknown> {
-  const opts = asRecord(args.opts) ?? {}
-  const query = typeof args.query === 'string' ? args.query : ''
-  if (!query.trim()) throw new Error('ctx.gql requires a GraphQL document string.')
-  const path = nonEmpty(args.endpoint) || DEFAULT_GRAPHQL_ENDPOINT
-  const variables =
-    args.variables === undefined || args.variables === null ? undefined : args.variables
-  const operationName = nonEmpty(opts.operationName) || undefined
-  const accept = { accept: 'application/graphql-response+json, application/json' }
-  if (nonEmpty(opts.method).toUpperCase() === 'GET') {
-    const params = new URLSearchParams({ query })
-    if (variables !== undefined) params.set('variables', JSON.stringify(variables))
-    if (operationName) params.set('operationName', operationName)
-    const sep = path.includes('?') ? '&' : '?'
-    return shapedRequest(args, { method: 'GET', path: `${path}${sep}${params}` }, accept)
-  }
-  const body = JSON.stringify({
-    query,
-    ...(variables !== undefined ? { variables } : {}),
-    ...(operationName ? { operationName } : {}),
-  })
-  return shapedRequest(
-    args,
-    { method: 'POST', path, body },
-    { ...accept, 'content-type': 'application/json' },
-  )
-}
-
 /** Deterministic capability slot name from a selector path (handle-safe charset). */
 function sealSlotOf(jsonPath: string): string {
   const slot = jsonPath
@@ -303,12 +211,14 @@ export class ExploreRpcServer extends VerifyRpcServer {
   private readonly sealedSelectors = new Map<string, string>()
   private readonly ownerSet: ReadonlySet<string>
   private readonly identities: ScanPersonaIdentityIndex
+  private readonly oastLedger: OastCustodyLedger
 
   constructor(options: ExploreRpcServerOptions) {
     super(options)
     this.explore = options
     this.ownerSet = new Set(options.ownerPersonas ?? [])
     this.identities = scanPersonaIdentityIndex(options.grant.personas?.values())
+    this.oastLedger = new OastCustodyLedger(options.runId)
   }
 
   /** Monotonic position in the exchange log (pass to `exchangesSince` to slice one script run). */
@@ -358,6 +268,7 @@ export class ExploreRpcServer extends VerifyRpcServer {
           ops: EXPLORE_RPC_OPS,
         }
       case 'ctx.http':
+        assertAuthChannel(args, this.options.grant.personas?.get(nonEmpty(args.persona)))
         this.guardPersonaGrant(args)
         return args.http2 === true
           ? this.handleHttp2(this.withAutoArm(args), nonce)
@@ -371,7 +282,7 @@ export class ExploreRpcServer extends VerifyRpcServer {
         return this.handleRace({ ...args, requests: tagged }, nonce)
       }
       case 'ctx.oast':
-        return this.handleOob(args)
+        return this.mintOast(args)
       case 'ctx.canary':
         return this.handleMintTenancyCanary(args)
       case 'ctx.deriveCredential':
@@ -386,14 +297,34 @@ export class ExploreRpcServer extends VerifyRpcServer {
         return this.describeWorld()
       case 'ctx.actions':
         return this.listActions()
-      case 'ctx.nextAction':
-        return this.handleHttp(this.guarded(shapeNextAction(args)), nonce, 'http')
+      case 'ctx.nextAction': {
+        const resolved = resolveNextActionArgs(
+          args,
+          this.explore.surface?.serverActions ?? [],
+          this.observedServerActions(),
+        )
+        return this.handleHttp(this.guarded(shapeNextAction(resolved), args), nonce, 'http')
+      }
       case 'ctx.trpc':
-        return this.handleHttp(this.guarded(shapeTrpc(args)), nonce, 'http')
+        return this.handleHttp(
+          this.guarded(shapeTrpc(args, this.explore.surface), args),
+          nonce,
+          'http',
+        )
       case 'ctx.gql':
-        return this.handleHttp(this.guarded(shapeGql(args)), nonce, 'http')
+        return this.handleHttp(this.guarded(shapeGql(args), args), nonce, 'http')
       case 'ctx.seal':
         return this.sealSelector(args, nonce)
+      case 'ctx.ids': {
+        const handles = this.listPersonas().map(p => p.handle)
+        const view = personaIdsView(
+          this.explore.personaLedger,
+          handles,
+          nonEmpty(args.persona),
+          MAX_IDS_PER_PERSONA,
+        )
+        return this.scrubRecord(JSON.parse(this.redactForCaller(JSON.stringify(view))))
+      }
     }
   }
 
@@ -486,14 +417,31 @@ export class ExploreRpcServer extends VerifyRpcServer {
     })
   }
 
-  /** Server Actions / tRPC procedures / GraphQL operations decoded from recorded exchanges (deduped by key). */
+  /** Server Action ids invoked by recorded exchanges, with the page path each was POSTed to (newest last). */
+  private observedServerActions(): { actionId: string; path: string }[] {
+    return this.observedRequests().items.flatMap(req => {
+      const { transport, opId } = this.decodeObserved(req)
+      if (transport !== 'next-action' || !opId.startsWith(NEXT_ACTION_OP_PREFIX)) return []
+      const path = req.pathAndQuery.split('?')[0] ?? '/'
+      return [{ actionId: opId.slice(NEXT_ACTION_OP_PREFIX.length), path }]
+    })
+  }
+
+  /** Host catalog (`surface`) merged with operations decoded from recorded exchanges (deduped by key). */
   private listActions(): unknown {
     const seen = new Map<string, ExploreActionSummary>()
     let truncated = false
+    for (const row of this.explore.surface ? catalogActionSummaries(this.explore.surface) : []) {
+      if (seen.has(row.operationKey)) continue
+      if (seen.size >= MAX_WORLD_ROUTES) truncated = true
+      else seen.set(row.operationKey, row)
+    }
+    const catalogIds = new Set([...seen.values()].map(a => a.opId))
     const scan = this.observedRequests()
     for (const req of scan.items) {
       const decoded = this.decodeObserved(req)
-      if (!ACTION_TRANSPORTS.has(decoded.transport) || seen.has(decoded.operationKey)) continue
+      const known = seen.has(decoded.operationKey) || catalogIds.has(decoded.opId)
+      if (!ACTION_TRANSPORTS.has(decoded.transport) || known) continue
       if (seen.size >= MAX_WORLD_ROUTES) {
         truncated = true
         continue
@@ -504,6 +452,7 @@ export class ExploreRpcServer extends VerifyRpcServer {
         opId: this.redactForCaller(decoded.opId),
         method: decoded.key.method,
         path: this.redactForCaller(req.pathAndQuery.split('?')[0] ?? '/'),
+        source: 'observed',
       })
     }
     return this.scrubRecord({
@@ -541,9 +490,53 @@ export class ExploreRpcServer extends VerifyRpcServer {
     throw new Error('ctx.deriveCredential kind must be "hmac", "hash", or "jwt".')
   }
 
-  private guarded(args: Record<string, unknown>): Record<string, unknown> {
-    this.guardPersonaGrant(args)
-    return this.withAutoArm(args)
+  /** Persona-grant guard + auth-channel check + auto-arm for a host-shaped protocol request. */
+  private guarded(
+    shaped: Record<string, unknown>,
+    raw: Record<string, unknown>,
+  ): Record<string, unknown> {
+    const handle = nonEmpty(shaped.persona)
+    assertAuthChannel(raw, handle ? this.options.grant.personas?.get(handle) : undefined)
+    this.guardPersonaGrant(shaped)
+    return this.withAutoArm(shaped)
+  }
+
+  /** `ctx.oast({ label, carrier?: 'live' | 'inert' })`: broker canary mint recorded into host OAST custody. */
+  private async mintOast(args: Record<string, unknown>): Promise<unknown> {
+    const action = typeof args.action === 'string' ? args.action : 'mint'
+    if (action !== 'mint') return this.handleOob(args)
+    const role: OastCarrierRole = args.carrier === 'inert' ? 'inert' : 'live'
+    const mintedAtMs = Date.now()
+    const minted = asRecord(await this.handleOob(args)) ?? {}
+    if (typeof minted.token === 'string') this.oastLedger.recordMint(minted.token, role, mintedAtMs)
+    return { ...minted, carrierRole: role }
+  }
+
+  /**
+   * Host-only OAST custody for `verifyNonAuthzFinding` (`oob_custody`): the session HMAC key, every minted carrier
+   * bound (kernel-format token) to the recorded exchanges that carried it, and the collector callbacks observed.
+   */
+  listOastCustodyRecords(): OastCustodySnapshot {
+    const canary = this.options.canary
+    const exchanges = this.transcript.list().flatMap(rec =>
+      RECORDED_OPS.has(rec.op) && rec.request
+        ? [
+            {
+              exchangeId: rec.exchangeId,
+              origin: rec.request.origin,
+              method: rec.request.method,
+              pathAndQuery: rec.request.pathAndQuery,
+              headers: rec.request.headers,
+              body: this.exchangeProvenance.get(rec.exchangeId)?.rawRequestBody ?? null,
+              startedAtMs: rec.startedAt,
+              durationMs: rec.durationMs,
+            },
+          ]
+        : [],
+    )
+    const callbacksOf = (carrier: string) =>
+      canary ? canary.checkCanary(carrier, { runId: this.options.runId }).hits : []
+    return this.oastLedger.snapshot(exchanges, callbacksOf, Date.now())
   }
 
   /** Caller persona's tenant + grantor privilege (typed privilege, explicit owner set, or home-tenant owner). */
@@ -605,7 +598,10 @@ export class ExploreRpcServer extends VerifyRpcServer {
     if (grant) markTenantPairTainted(log, grant.grantorTenant, grant.granteeTenant, rec.exchangeId)
   }
 
-  /** Home-tenant owner calls default to `arm: 'setup'`; an explicit arm/sessionGroupRole always wins. */
+  /**
+   * Owner calls default to `arm: 'setup'`; an explicit arm/sessionGroupRole always wins. A non-empty `ownerPersonas`
+   * set is authoritative; without one, only home-tenant personas with no declared lower privilege qualify.
+   */
   private withAutoArm(args: Record<string, unknown>): Record<string, unknown> {
     if (EXPLICIT_ARM_KEYS.some(k => args[k] !== undefined)) return args
     const handle =
@@ -616,9 +612,12 @@ export class ExploreRpcServer extends VerifyRpcServer {
     const persona = this.options.grant.personas?.get(handle)
     if (!persona) return args
     const home = this.explore.homeTenant ?? null
-    const isHomeOwner =
-      this.ownerSet.has(handle) || (home !== null && (persona.tenantRef ?? null) === home)
-    return isHomeOwner ? { ...args, arm: 'setup' } : args
+    const ownerByTenant =
+      this.ownerSet.size === 0 &&
+      home !== null &&
+      (persona.tenantRef ?? null) === home &&
+      (!persona.privilege || isGrantorPrivilege(persona.privilege))
+    return this.ownerSet.has(handle) || ownerByTenant ? { ...args, arm: 'setup' } : args
   }
 
   /** Sweep new transcript records into the exchange log + `HostFactLog`, then emit the C17-E5 seam edge. */

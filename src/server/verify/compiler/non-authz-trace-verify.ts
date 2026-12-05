@@ -38,11 +38,11 @@ import {
   type NonAuthzOracleFamily,
 } from '../inline/non-authz-dispatch.ts'
 import type { LiveChoreographTransport } from '../inline/verify-auto-choreograph.ts'
-import { parseJsonSafe } from '../inline/verify-prove-handlers-shared.ts'
 import {
   CREDENTIAL_HEADERS,
   isProtoSeg,
   NonAuthzLeafDepthExceededError,
+  readJsonPath,
   samePath,
   scalarLeaves,
   toProtocolArm,
@@ -55,6 +55,12 @@ import {
   type WriterPersona,
   type ChoreoOutcome,
 } from './non-authz-protocol-choreo.ts'
+import { oobCustodyFromOast, type OastCustodySnapshot } from './oast-custody.ts'
+import {
+  decodeResponseJson,
+  extractProtocolInputScope,
+  protocolArmOf,
+} from './protocol-input-scope.ts'
 import type { KernelEvaluationsEvent, KernelVerdictSettlement } from './trace-to-kernel.ts'
 
 // kovo-cap: render:investigator-facing rejection preview
@@ -138,6 +144,8 @@ export interface VerifyNonAuthzInput {
   readonly transport?: LiveChoreographTransport
   /** Low-privilege authenticated personas (lowest first) an anonymous cited authority-twin write is re-issued under. */
   readonly writerPersonas?: readonly WriterPersona[]
+  /** Host OAST custody (`ExploreRpcServer.listOastCustodyRecords()`): HMAC key, minted carriers, observed callbacks. */
+  readonly oastCustody?: OastCustodySnapshot
   readonly runScriptProof?: NonAuthzScriptProofRunner
   readonly sink?: FindingSink
   readonly secrets?: readonly NamedSecret[]
@@ -190,11 +198,13 @@ function jwtTamperKind(
 /**
  * Project host-recorded `HostFactLog` exchanges into a typed `NonAuthzCustodyRequest` without synthesizing
  * any missing host custody facts (the pure kernel oracle rejects fail-closed and names `missingEvidence`).
+ * `oob_custody` binds the cited carrier exchange to host OAST custody (`oastCustody`) when one carried a mint.
  */
 export function buildNonAuthzCustodyFromFactLog(
   oracle: NonAuthzOracleId,
   facts: readonly Readonly<HostExchangeFact>[],
   runId = 'verify_finding',
+  oastCustody?: OastCustodySnapshot,
 ): NonAuthzCustodyRequest {
   const family = NON_AUTHZ_ORACLE_FAMILY[oracle]!
   const last = facts.at(-1)
@@ -264,6 +274,8 @@ export function buildNonAuthzCustodyFromFactLog(
       return { family: 'timing_dose', input: { mechanism, trials } }
     }
     case 'oob_custody': {
+      const custody = oastCustody ? oobCustodyFromOast(oracle, facts, oastCustody) : null
+      if (custody) return custody
       const started = last?.startedAt ?? last?.timestampMs ?? Number.NaN
       return {
         family: 'oob_custody',
@@ -364,21 +376,18 @@ export function buildNonAuthzCustodyFromFactLog(
         }
       }
       const [before, benign, clean, restricted, after] = facts
+      // DTO-relative leaves of any envelope (object, GraphQL, tRPC `{ json }`, root JSON array frames).
+      const probeInput = extractProtocolInputScope(restricted?.rawRequestBody)
+      const rpc = probeInput?.kind === 'trpc'
       const arm = (f?: Readonly<HostExchangeFact>) =>
-        f ? toProtocolArm(f) : ({} as ReturnType<typeof toProtocolArm>)
-      const parseJsonObj = (raw: string | null | undefined): Record<string, unknown> => {
-        if (!raw) return {}
-        try {
-          const parsed = JSON.parse(raw)
-          return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-            ? (parsed as Record<string, unknown>)
-            : {}
-        } catch {
-          return {}
-        }
+        f ? protocolArmOf(f, rpc) : ({} as ReturnType<typeof protocolArmOf>)
+      const dtoLeaves = (f?: Readonly<HostExchangeFact>) => {
+        const input = extractProtocolInputScope(f?.rawRequestBody)
+        const framed = input && input.frame.length > 0
+        return scalarLeaves(framed ? readJsonPath(input.root, input.frame).value : input?.root)
       }
-      const benignLeaves = scalarLeaves(parseJsonObj(benign?.rawRequestBody))
-      const probeLeaves = scalarLeaves(parseJsonObj(restricted?.rawRequestBody))
+      const benignLeaves = dtoLeaves(benign)
+      const probeLeaves = dtoLeaves(restricted)
       // Restricted = a probe leaf the benign twin never writes; benign = a distinct benign-control leaf.
       const [writePath, attackerValue] = probeLeaves.find(
         ([p]) => !benignLeaves.some(([bp]) => samePath(bp, p)),
@@ -391,7 +400,7 @@ export function buildNonAuthzCustodyFromFactLog(
       // Restricted READ path: where the after-readback holds the attacker value under the written leaf key.
       const leafName = writePath.at(-1)
       const readPath =
-        scalarLeaves(parseJsonSafe(after?.rawResponseBody ?? '')).find(
+        scalarLeaves(after ? decodeResponseJson(after, rpc) : undefined).find(
           ([p, v]) => v === attackerValue && p.at(-1) === leafName && !p.some(isProtoSeg),
         )?.[0] ?? writePath.filter(seg => !isProtoSeg(seg))
       return {
@@ -653,7 +662,7 @@ export async function verifyNonAuthzFinding(
       req = choreo.request
       facts = choreo.facts
     } else {
-      req = buildNonAuthzCustodyFromFactLog(input.oracle, facts, input.runId)
+      req = buildNonAuthzCustodyFromFactLog(input.oracle, facts, input.runId, input.oastCustody)
     }
   } catch (err) {
     if (!(err instanceof NonAuthzLeafDepthExceededError)) throw err

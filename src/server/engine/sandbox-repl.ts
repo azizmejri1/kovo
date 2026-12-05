@@ -15,14 +15,20 @@
  * - `ctx.personas()` -> `[{ handle, roleLabel, tenantRef, privilege }]` (no secrets)
  * - `ctx.world()` -> `{ targetOrigins, origins, personas, exchangeCount, totalObservedExchanges,
  *   scannedObservedExchanges, truncatedObservedExchanges, routes, routesTruncated, recentExchanges }`
- * - `ctx.actions()` -> `{ actions: [{ transport, operationKey, opId, method, path }], truncated,
- *   totalObservedExchanges, scannedObservedExchanges, truncatedObservedExchanges }`
- * - `ctx.nextAction(persona, path, actionId, args, opts?)` -> Next.js Server Action POST (`next-action` header)
+ * - `ctx.actions()` -> `{ actions: [{ transport, operationKey, opId, method, path, source, actionId?, exportName?,
+ *   page?, paramShape? }], truncated, totalObservedExchanges, scannedObservedExchanges, truncatedObservedExchanges }`
+ *   (host catalog of static + live Server Actions / tRPC procedures / GraphQL ops on Turn 1, plus observed ones)
+ * - `ctx.nextAction(exportNameOrId, args, opts?)` -> Next.js Server Action POST to its bound page with the
+ *   `Next-Action` header (`opts.persona`, `opts.path`); legacy `(persona, path, actionId, args, opts?)` still works
+ * - `ctx.ids(persona?)` -> secret-free host-known resource ids + observed tenant headers per persona
  * - `ctx.trpc(persona, procedure, input, opts?)` -> GET `?input=` query, or POST when `opts.mutation`/`opts.method: 'POST'`
- *   (`opts.base` defaults to `/api/trpc`; `opts.superjson` wraps input as `{ json }`)
+ *   (`opts.base` / `opts.superjson` default to the target's resolved tRPC mount and SuperJSON convention)
  * - `ctx.gql(persona, endpoint, query, variables?, opts?)` -> POST JSON `{ query, variables }` (`opts.method: 'GET'` supported)
  * - `ctx.seal(exchangeId, jsonPath)` -> `{ handle, exchangeId, jsonPath }` (sealed `cap:` handle, never the raw value)
- * `opts` may carry `headers`, `origin`, `arm`, `method`; `persona` may be `null` for an anonymous call.
+ * `opts` may carry `headers`, `origin`, `arm`, `method`, `authChannel` (`cookie` | `apiKey` | `bearer`); `persona`
+ * may be `null` for an anonymous call. Every exchange-returning helper adds `json` (JSON, `application/*+json`, or
+ * the decoded data row of a Next.js Flight `text/x-component` stream) and `data` (tRPC result / SuperJSON
+ * `{ json, meta }` / next-safe-action `{ data }` unwrapped; the action envelope rides as `action`).
  *
  * The backend port is structural (`WorkerBackend` satisfies it); `createLocalLoopbackReplBackend` is the
  * hermetic host-process adapter for unit tests and local-lab runs only.
@@ -58,10 +64,11 @@ export const RUN_SANDBOX_SCRIPT_PI_TOOL = {
     'Run an exploratory TypeScript snippet `async function (ctx) { ... }` in a pooled --network none sandbox. ' +
     'ctx.http({ method, path, persona, json, headers, query }), ctx.race({ requests }), ctx.browser({ path, persona }), ' +
     'ctx.oast({ label }), ctx.canary({ purpose }), ctx.deriveCredential({ kind, ... }), ctx.repos.read(path), ' +
-    'ctx.repos.list(path). Helpers: ctx.personas(), ctx.world(), ctx.actions(), ' +
-    'ctx.nextAction(persona, path, actionId, args, opts?), ctx.trpc(persona, procedure, input, opts?), ' +
+    'ctx.repos.list(path). Helpers: ctx.personas(), ctx.world(), ctx.actions(), ctx.ids(persona?), ' +
+    'ctx.nextAction(exportNameOrId, args, { persona, path }?), ctx.trpc(persona, procedure, input, opts?), ' +
     'ctx.gql(persona, endpoint, query, variables?, opts?), ctx.seal(exchangeId, jsonPath) -> { handle } ' +
     '(pass the cap:... handle inline in a later ctx.http header/path/body). ' +
+    'Responses carry .json (JSON or decoded Next.js Flight) and .data (tRPC/SuperJSON/next-safe-action unwrapped). ' +
     'Credentials are injected host-side. Returns the snippet result, stdout, and every ' +
     'broker exchange with its hostExchangeId. Exploration only: it never confirms a finding and costs no verify budget.',
   parameters: obj({
@@ -271,11 +278,65 @@ function __kovoRpc(op, args) {
     req.end(payload)
   })
 }
+function __kovoParse(text) {
+  try { return { ok: true, value: JSON.parse(text) } } catch { return { ok: false, value: null } }
+}
+const __kovoIsObj = v => v !== null && typeof v === 'object' && !Array.isArray(v)
+function __kovoFlight(body) {
+  const rows = new Map()
+  let error = null
+  for (const line of body.split('\\n')) {
+    const m = /^([0-9a-fA-F]{1,8}):([A-Z]?)([[{"].*|-?\\d.*|true|false|null)$/.exec(line.trim())
+    if (!m) continue
+    const parsed = __kovoParse(m[3])
+    if (!parsed.ok) continue
+    if (m[2] === 'E') error = parsed.value
+    else if (!m[2]) rows.set(m[1].toLowerCase(), parsed.value)
+  }
+  if (rows.size === 0 && error === null) return null
+  const seen = new Set()
+  const resolve = (v, depth) => {
+    if (depth > 32) return v
+    if (typeof v === 'string' && /^[$]@?[0-9a-f]+$/i.test(v) && !v.startsWith('$$')) {
+      const id = v.replace(/^[$]@?/, '').toLowerCase()
+      if (!rows.has(id) || seen.has(id)) return v
+      seen.add(id)
+      const out = resolve(rows.get(id), depth + 1)
+      seen.delete(id)
+      return out
+    }
+    if (Array.isArray(v)) return v.map(x => resolve(x, depth + 1))
+    if (__kovoIsObj(v)) return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, resolve(x, depth + 1)]))
+    return v
+  }
+  const root = rows.get('0')
+  const ref = __kovoIsObj(root) && typeof root.a === 'string' ? root.a : Array.isArray(root) ? root[0] : null
+  const first = [...rows.entries()].find(([id]) => id !== '0')
+  const data = typeof ref === 'string' && ref.startsWith('$@') ? resolve(ref, 0) : first ? resolve(first[1], 0) : resolve(root, 0)
+  return { json: data === undefined ? null : data, flight: { rows: rows.size, error } }
+}
+function __kovoUnwrap(json) {
+  let v = Array.isArray(json) && json.length === 1 && __kovoIsObj(json[0]) && 'result' in json[0] ? json[0] : json
+  if (__kovoIsObj(v) && __kovoIsObj(v.result) && 'data' in v.result) v = v.result.data
+  if (__kovoIsObj(v) && __kovoIsObj(v.json) && Object.keys(v).every(k => k === 'json' || k === 'meta')) v = v.json
+  const keys = __kovoIsObj(v) ? Object.keys(v) : []
+  const envelope = keys.length > 0 && keys.every(k => ['data', 'serverError', 'validationErrors', 'fetchError'].includes(k))
+  if (envelope && keys.length === 1 && keys[0] === 'data') return { data: v.data }
+  if (!envelope) return { data: v }
+  const action = { data: v.data ?? null, serverError: v.serverError ?? null, validationErrors: v.validationErrors ?? null }
+  return { data: action.data, action }
+}
 function __kovoJson(ex) {
   if (!ex || typeof ex !== 'object' || typeof ex.body !== 'string') return ex
-  let json = null
-  try { json = JSON.parse(ex.body) } catch {}
-  return { ...ex, json }
+  const ct = String(ex.mediaType || Object.entries(ex.headers || {}).find(([k]) => k.toLowerCase() === 'content-type')?.[1] || '').toLowerCase()
+  const parsed = __kovoParse(ex.body)
+  let json = parsed.ok ? parsed.value : null
+  let flight
+  if (!parsed.ok && (ct.includes('text/x-component') || /^0:/.test(ex.body))) {
+    const decoded = __kovoFlight(ex.body)
+    if (decoded) { json = decoded.json; flight = decoded.flight }
+  }
+  return { ...ex, json, ...__kovoUnwrap(json), ...(flight ? { flight } : {}) }
 }
 const ctx = Object.freeze({
   targetOrigins: __kovoCtx.targetOrigins ?? [],
@@ -294,8 +355,10 @@ const ctx = Object.freeze({
   personas: () => __kovoRpc('ctx.personas'),
   world: () => __kovoRpc('ctx.world'),
   actions: () => __kovoRpc('ctx.actions'),
-  nextAction: (persona, path, actionId, actionArgs, opts) =>
-    __kovoRpc('ctx.nextAction', { persona, path, actionId, actionArgs, opts }).then(__kovoJson),
+  ids: persona => __kovoRpc('ctx.ids', { persona: persona ?? null }),
+  nextAction: (...a) => __kovoRpc('ctx.nextAction', typeof a[1] === 'string' && a[1].startsWith('/')
+    ? { persona: a[0], path: a[1], actionId: a[2], actionArgs: a[3], opts: a[4] }
+    : { action: a[0], actionArgs: a[1], opts: a[2] ?? {} }).then(__kovoJson),
   trpc: (persona, procedure, input, opts) =>
     __kovoRpc('ctx.trpc', { persona, procedure, input, opts }).then(__kovoJson),
   gql: (persona, endpoint, query, variables, opts) =>
