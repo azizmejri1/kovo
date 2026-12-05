@@ -1,43 +1,30 @@
 /**
- * Class-level contract for the remaining certified default-ON feature flags (`KOVO_V9_BROWSER_DISCOVERY`; policy leads,
- * the Lead Market, matrix sweep, World Builder and control choreography are unconditional pipeline stages with no env
- * read): every reader shares ONE parser, so unset/empty/any value is ON and only an explicit `0|false|off|no`
- * (case/whitespace-insensitive) opts out for A/B arms and rollback.
+ * Class-level contract for the retired certified default-ON feature flags (Plan M1-M3): the v10 Lead Market, matrix
+ * sweep, policy leads and browser discovery, and the v11 control choreography and World Builder, are unconditional
+ * pipeline stages. No `src/server` / `worker` source reads any of them (zero env read), and the shared default-ON
+ * parser is gone with them. The pipeline-flag ratchet (`scripts/check-seam-reachability.ts`) is at `[]`, so a
+ * re-introduced flag read fails closed.
  */
 import assert from 'node:assert/strict'
+import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { isBrowserDiscoveryEnabled, V9_BROWSER_DISCOVERY_ENV } from '../src/server/engine/repo-bash.ts'
-import { DEFAULT_ON_FLAG_OPT_OUT_VALUES, isDefaultOnFlagEnabled } from '../src/server/core/fx/runtime-env.ts'
+import { fileURLToPath } from 'node:url'
+import { BASELINE_REL, checkSeamReachability, isPipelineFlag, readBaseline } from '../scripts/check-seam-reachability.ts'
 
-type Env = Readonly<Record<string, string | undefined>>
-const FLAGS: ReadonlyArray<{ readonly name: string; readonly read: (env: Env) => boolean }> = [
-  { name: V9_BROWSER_DISCOVERY_ENV, read: isBrowserDiscoveryEnabled },
-]
-const ON_VALUES = [undefined, '', '  ', '1', 'true', 'TRUE', 'on', 'yes', 'enabled']
-const OFF_VALUES = ['0', 'false', 'off', 'no', ' 0 ', 'FALSE', 'Off', ' No']
+const REPO = join(dirname(fileURLToPath(import.meta.url)), '..')
 
-test('the remaining default-ON flag env names are the documented ones', () => {
-  assert.deepEqual(FLAGS.map(f => f.name), ['KOVO_V9_BROWSER_DISCOVERY'])
-  assert.deepEqual([...DEFAULT_ON_FLAG_OPT_OUT_VALUES].sort(), ['0', 'false', 'no', 'off'])
+const RETIRED_DEFAULT_ON_FLAGS = [
+  'KOVO_V10_LEAD_MARKET', 'KOVO_V10_MATRIX_SWEEP', 'KOVO_V10_POLICY_LEADS', 'KOVO_V9_BROWSER_DISCOVERY',
+  'KOVO_V11_CONTROL_CHOREOGRAPHY', 'KOVO_V11_WORLD_BUILDER',
+] as const
+
+test('every retired default-ON flag is a pipeline flag the seam ratchet guards', () => {
+  for (const name of RETIRED_DEFAULT_ON_FLAGS) assert.equal(isPipelineFlag(name), true, name)
 })
 
-test('every default-ON flag defaults ON (unset / empty / any non-opt-out value)', () => {
-  for (const { name, read } of FLAGS) {
-    assert.equal(read({}), true, `${name} unset => ON`)
-    for (const v of ON_VALUES) assert.equal(read({ [name]: v }), true, `${name}=${JSON.stringify(v)} => ON`)
-  }
-})
-
-test('every default-ON flag honours the explicit opt-out 0|false|off|no (case/whitespace-insensitive)', () => {
-  for (const { name, read } of FLAGS) {
-    for (const v of OFF_VALUES) assert.equal(read({ [name]: v }), false, `${name}=${JSON.stringify(v)} => OFF`)
-    // Opting one flag out never affects the others (independent A/B arms).
-    for (const other of FLAGS.filter(f => f.name !== name)) assert.equal(other.read({ [name]: '0' }), true, `${name}=0 leaves ${other.name} ON`)
-  }
-})
-
-test('all default-ON readers agree with the shared parser on every value (one authoritative path)', () => {
-  for (const v of [...ON_VALUES, ...OFF_VALUES]) {
-    for (const { name, read } of FLAGS) assert.equal(read({ [name]: v }), isDefaultOnFlagEnabled(v), `${name}=${JSON.stringify(v)}`)
-  }
+test('zero pipeline flags remain: no source reads one and the committed baseline is empty', () => {
+  const report = checkSeamReachability(REPO)
+  assert.deepEqual(report.violations, [])
+  assert.deepEqual(report.current.pipelineFlags, [], 'no src/server or worker source reads a pipeline flag')
+  assert.deepEqual(readBaseline(join(REPO, BASELINE_REL)).pipelineFlags, [], 'the down-only ratchet is at []')
 })

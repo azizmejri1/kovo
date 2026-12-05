@@ -303,11 +303,10 @@ describe('walker, budgets, provider', () => {
     }
   })
 
-  test('code-routes provider is absent unless KOVO_ROUTE_IR_V2=1 and projects HTTP records when on', async () => {
+  test('code-routes provider is absent without a repository source and projects HTTP records when one is attached', async () => {
     const files = new Map([['src/app/api/items/[id]/route.ts', 'export async function GET() { return new Response() }']])
-    assert.deepEqual(codeRoutesProviders({ files }, {}), [])
-    assert.deepEqual(codeRoutesProviders({}, { KOVO_ROUTE_IR_V2: '1' }), [])
-    const [provider] = codeRoutesProviders({ files }, { KOVO_ROUTE_IR_V2: '1' })
+    assert.deepEqual(codeRoutesProviders({}), [])
+    const [provider] = codeRoutesProviders({ files })
     assert.ok(provider)
     const graph = { filesScanned: 1, frameworks: [], routes: [], nodes: [], edges: [], globalMiddleware: [], warnings: [] }
     const env = { signal: new AbortController().signal, graph: createGraphView(graph) } as unknown as DiscoveryEnv

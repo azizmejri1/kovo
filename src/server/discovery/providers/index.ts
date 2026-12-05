@@ -173,7 +173,7 @@ export interface Phase0DiscoverySpiInput {
   readonly personas?: readonly string[]
   readonly assignmentId?: string
   readonly requestTimeoutMs?: number
-  /** Repository root + in-memory sources for the route IR (`code-routes`, only when `KOVO_ROUTE_IR_V2` is on); either satisfies `repo`. */
+  /** Repository root + in-memory sources for the route IR (`code-routes`); either satisfies `repo`. */
   readonly repoRoot?: string
   readonly sourceFiles?: ReadonlyMap<string, string>
 }

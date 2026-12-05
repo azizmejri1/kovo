@@ -17,13 +17,6 @@ import type {
 import { XFF_RATE_LIMIT_ANOMALY_KIND, xffRateLimitVerificationHint } from './whitebox-hypothesis-selection.ts'
 import { normWorkspaceRel as normRel } from './whitebox-shard-paths.ts'
 
-/**
- * v10 P3 policy leads are unconditional (the pipeline flag is retired; zero env read). Kept only so out-of-stream callers
- * (`v9-cutover-helper.ts`) compile until they drop the check.
- * @deprecated always `true`; delete the call site.
- */
-export const policyLeadsEnabled = (_env?: Readonly<Record<string, string | undefined>>): boolean => true
-
 /** Sibling-diff anomaly kinds always promoted deterministically (even at medium severity / no LLM corroboration). */
 const ALWAYS_PROMOTE_ANOMALY_KINDS: ReadonlySet<string> = new Set([
   'missing_auth_vs_siblings', 'missing_gateway_vs_siblings', 'unbounded_upload', 'public_cms_self_registration', 'missing_webhook_signature', XFF_RATE_LIMIT_ANOMALY_KIND,

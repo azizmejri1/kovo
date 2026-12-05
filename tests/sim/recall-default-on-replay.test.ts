@@ -1,11 +1,11 @@
 /**
  * Default-ON Recall v10 `$0`-LLM replay gate (auto-run by `scripts/sim-gate.sh`).
  *
- * cf62a8cf flipped the Recall v10 stages default-ON; Plan M1/M2 made policy leads, the Lead Market and the matrix sweep
- * unconditional (no env read). This suite guards the REAL production default with the remaining Recall env flag
- * (`KOVO_V9_BROWSER_DISCOVERY`) UNSET:
+ * cf62a8cf flipped the Recall v10 stages default-ON; Plan M1-M3 retired every Recall env flag (policy leads, the Lead
+ * Market, the matrix sweep and browser discovery are unconditional stages with no env read). This suite guards the
+ * REAL production default:
  *
- *   1. Seam defaults: every remaining flag resolves ON from an empty env and the live browser-discovery seam is built.
+ *   1. Seam defaults: no Recall env flag remains (retired opt-outs are inert) and the live browser-discovery seam is built.
  *   2. Engine flow (deterministic stub turn driver, in-process): matrix sweep -> specialist lead-market auditors
  *      -> focused-lead investigator, with confirmed-endpoint-ledger dedup and the non-recoverable reject cache.
  *   3. Execution end-to-end: every `recallProfile: 'v10-default-on'` cassette replays through the real
@@ -22,7 +22,7 @@ import {
   type Option7TurnRequest,
 } from '../../src/server/engine/option7-coordinator.ts'
 import type { GridPrincipal, GridRoute } from '../../src/server/engine/proxy-grid.ts'
-import { buildV9LiveRepoBashAndBrowserSeam, isBrowserDiscoveryEnabled } from '../../src/server/engine/repo-bash.ts'
+import { buildV9LiveRepoBashAndBrowserSeam } from '../../src/server/engine/repo-bash.ts'
 import { FOCUSED_LEAD_ASSET_ID_PREFIX } from '../../src/server/engine/source-call-budgets.ts'
 import type { VerifyChainPreflightRejectEvent, VerifyChainPreflightSink } from '../../src/server/verify/inline/live-tenancy-verifier.ts'
 import {
@@ -30,18 +30,14 @@ import {
   DEFAULT_ON_RECALL_PROFILE,
   discoverCassettes,
   RECALL_PROFILE_ENV,
-  RECALL_V10_FLAGS,
   replayCassetteThroughExecution,
+  RETIRED_RECALL_FLAGS,
 } from './cassette-replay-harness.ts'
 
-/** Every test runs with the remaining Recall env flags explicitly UNSET (restored afterwards). */
+/** Every test runs under the production default profile (no Recall env flag exists to pin; restored afterwards). */
 function withDefaultOnEnv<T>(fn: () => Promise<T> | T): Promise<T> {
   const restore = applyEnv(RECALL_PROFILE_ENV[DEFAULT_ON_RECALL_PROFILE])
   return Promise.resolve().then(fn).finally(restore)
-}
-
-function assertAllRecallFlagsUnset(): void {
-  for (const flag of RECALL_V10_FLAGS) assert.equal(process.env[flag], undefined, `${flag} must be UNSET on the default-ON path`)
 }
 
 /** Durable-transcript previews are capped (1200 chars): parse JSON when whole, else read the scalar verdict fields. */
@@ -60,20 +56,18 @@ function parseVerifyPreview(preview: string): Record<string, unknown> {
 const verifyOutputsOf = (entries: ReadonlyArray<{ tool: string; result: string }>): Array<Record<string, unknown>> =>
   entries.filter(e => e.tool === 'verify_chain').map(e => JSON.parse(e.result) as Record<string, unknown>)
 
-test('default-ON profile: the remaining Recall env flags resolve ON from an unset env, and opt-outs still work', () => withDefaultOnEnv(() => {
-  assertAllRecallFlagsUnset()
-  assert.deepEqual(Object.keys(RECALL_PROFILE_ENV[DEFAULT_ON_RECALL_PROFILE]).sort(), [...RECALL_V10_FLAGS].sort(), 'default-ON profile must pin exactly the remaining Recall env flags')
-  assert.ok(Object.values(RECALL_PROFILE_ENV[DEFAULT_ON_RECALL_PROFILE]).every(v => v === undefined), 'default-ON profile must UNSET (not set) every flag')
-
-  assert.equal(isBrowserDiscoveryEnabled(), true, 'browser discovery must default ON')
+test('default profile: zero Recall env flags remain, and the retired opt-outs are inert', () => withDefaultOnEnv(() => {
+  assert.deepEqual(RECALL_PROFILE_ENV[DEFAULT_ON_RECALL_PROFILE], {}, 'the default profile pins no Recall env flag')
   for (const optOut of ['0', 'false', 'off', 'no']) {
-    const env = Object.fromEntries(RECALL_V10_FLAGS.map(f => [f, optOut]))
-    assert.equal(isBrowserDiscoveryEnabled(env), false, `'${optOut}' must opt out of every flag`)
+    // A retired opt-out never skips a stage: the live browser-discovery seam is still built.
+    const env = Object.fromEntries(RETIRED_RECALL_FLAGS.map(f => [f, optOut]))
+    const seam = buildV9LiveRepoBashAndBrowserSeam({ repoDir: null, runId: 'run_sim_retired_opt_out', allowedOrigins: ['http://127.0.0.1:4701'], env })
+    assert.ok(seam.browser, `'${optOut}' on a retired Recall flag must not skip browser discovery`)
   }
 
   // The live seam `Execution` uses builds the browser-discovery launch with no explicit host override.
   const seam = buildV9LiveRepoBashAndBrowserSeam({ repoDir: null, runId: 'run_sim_default_on_seam', allowedOrigins: ['http://127.0.0.1:4701'] })
-  assert.ok(seam.browser, 'default-ON browser discovery launch must be built from an unset env')
+  assert.ok(seam.browser, 'unconditional browser discovery launch must be built')
   assert.deepEqual(seam.browser.entryUrls, ['http://127.0.0.1:4701/'])
 }))
 
@@ -93,7 +87,6 @@ const FOCUSED_ASSET = `${FOCUSED_LEAD_ASSET_ID_PREFIX}hunt_authz_tenancy_session
 const PERMANENT_REJECT = 'Confirmation kernel rejected candidate draft (missing_role_restriction_premise: explicit role premise required).'
 
 test('default-ON engine flow: matrix sweep -> lead-market specialists -> focused investigator, ledger dedup + non-recoverable reject cache', () => withDefaultOnEnv(async () => {
-  assertAllRecallFlagsUnset()
   const timeline: string[] = []
   const roleByPersona = new Map<string, string>([['org_a_owner', 'owner'], ['org_a_member', 'member']])
   let exSeq = 0
@@ -252,7 +245,6 @@ for (const cassette of defaultOnCassettes) {
   const { manifest, label } = cassette
   test(`default-ON cassette replay: ${label} (${manifest?.app ?? 'unknown'}) through real Execution with all v10 flags unset`, () => withDefaultOnEnv(async () => {
     assert.ok(manifest, `missing manifest in ${label}`)
-    assertAllRecallFlagsUnset()
     const out = await replayCassetteThroughExecution(cassette.path, manifest, cassette.profile)
 
     const leadMarket = out.completed.leadMarket as { totalConfirmed?: number; totalRefuted?: number } | undefined

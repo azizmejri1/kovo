@@ -1634,9 +1634,6 @@ describe('sandboxed repo_bash over the read-only repos mount', () => {
     assert.equal(jq.repoBash, undefined)
     assert.equal(jq.closeRepoBash, undefined)
     assert.deepEqual(jq.browser, { allowedOrigins: ['https://app.example.test'], entryUrls: ['https://app.example.test/'] }, 'browser discovery is ON by default')
-    for (const optOut of ['0', 'false', 'off']) {
-      assert.equal(buildV9LiveRepoBashAndBrowserSeam({ ...base, backend: undefined, env: { KOVO_V9_BROWSER_DISCOVERY: optOut } }).browser, undefined, `env opt-out ${optOut}`)
-    }
     assert.equal(buildV9LiveRepoBashAndBrowserSeam({ ...base, backend: linux, repoDir: null }).repoBash, undefined, 'black-box runs get no repo_bash')
     const wired = buildV9LiveRepoBashAndBrowserSeam({ ...base, backend: linux })
     assert.equal(typeof wired.repoBash, 'function')
@@ -1644,8 +1641,7 @@ describe('sandboxed repo_bash over the read-only repos mount', () => {
 
     const optIn = buildV9LiveRepoBashAndBrowserSeam({ ...base, backend: undefined, browserDiscovery: true })
     assert.deepEqual(optIn.browser, { allowedOrigins: ['https://app.example.test'], entryUrls: ['https://app.example.test/'] })
-    assert.ok(buildV9LiveRepoBashAndBrowserSeam({ ...base, backend: undefined, env: { KOVO_V9_BROWSER_DISCOVERY: '1' } }).browser)
-    assert.equal(buildV9LiveRepoBashAndBrowserSeam({ ...base, backend: undefined, browserDiscovery: false, env: { KOVO_V9_BROWSER_DISCOVERY: '1' } }).browser, undefined, 'explicit host opt-out wins')
+    assert.equal(buildV9LiveRepoBashAndBrowserSeam({ ...base, backend: undefined, browserDiscovery: false }).browser, undefined, 'explicit host opt-out wins')
 
     const schema = OPTION7_PI_TOOLS.find(t => t.name === 'repo_bash')
     assert.ok(schema, 'repo_bash must be registered in OPTION7_PI_TOOLS or models.stream silently drops it')

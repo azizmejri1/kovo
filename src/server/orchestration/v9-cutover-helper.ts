@@ -38,7 +38,6 @@ import { loadRuntimeServerActionsFromStorage, type RuntimeServerAction } from '.
 import type { GridPersonaPrincipal, GridPrincipal } from '../engine/proxy-grid.ts'
 import { adoptV9RunWorldState, releaseV9RunWorldState } from '../engine/run-world-state.ts'
 import { diffOrmQueryScoping } from '../engine/sibling-guard-diff.ts'
-import { policyLeadsEnabled } from '../engine/whitebox-deterministic-promotion.ts'
 import type { WireTemplateCatalog } from '../engine/wire-template-catalog.ts'
 import { parseEnvPhaseBConcurrencyOverride } from './assignments/exec-dispatch.ts'
 import { scaleRunWorkerConcurrency, type ScaleRunWorkerConcurrencyInput } from './startup-parallel.ts'
@@ -185,9 +184,9 @@ export async function runV10MatrixSweepNoLlm(host: V9LiveSeamHost, run: Run, env
     if (repoDir && !host.signal.aborted) {
       const obligationStage = degradeTo(attempt('v10.data_access_obligations', () => collectDataAccessObligations(repoDir, { adapters: NOLLM_ORM_ADAPTERS, scopingDiff: diffOrmQueryScoping, env, signal: host.signal })), null)
       if (obligationStage.value) { obligations = obligationStage.value.obligations; diskSdlOperations = obligationStage.value.sdlOperations }
-      const policyStage = policyLeadsEnabled(env) ? degradeTo(attempt('v10.policy_model', () => extractPolicyModel({ repoRoot: repoDir, env, ...(runtimeServerActions.length > 0 ? { runtimeServerActions } : {}) }).missingGuardLeads), []) : null
-      if (policyStage) policyLeads = policyStage.value
-      reportDegradedStages(policyStage ? [obligationStage, policyStage] : [obligationStage], (message, detail) => host.storage.event(run.id, 'v10.advisory_stage.degraded', message, { assignmentId: assignment.id, ...detail }))
+      const policyStage = degradeTo(attempt('v10.policy_model', () => extractPolicyModel({ repoRoot: repoDir, env, ...(runtimeServerActions.length > 0 ? { runtimeServerActions } : {}) }).missingGuardLeads), [])
+      policyLeads = policyStage.value
+      reportDegradedStages([obligationStage, policyStage], (message, detail) => host.storage.event(run.id, 'v10.advisory_stage.degraded', message, { assignmentId: assignment.id, ...detail }))
     }
     // Seam parity with the agentic seam (`buildV9LiveSeam`): Phase-0 runtime GraphQL/OpenAPI/API-dependency catalogs feed routes + SDL operations.
     const runtimeCatalogs = loadPhase0RuntimeCatalogsFromStorage(host.storage, run.id), sdlOperations = mergeGraphqlSdlOperations(diskSdlOperations, runtimeCatalogs.sdlOperations)
