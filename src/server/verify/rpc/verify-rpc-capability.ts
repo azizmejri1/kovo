@@ -109,9 +109,39 @@ export abstract class VerifyRpcCapabilityBase extends VerifyRpcAsyncPollBase {
               ),
           }
         : {}),
+      ...(this.options.exchangeRecorder
+        ? { persistWireExchange: (id: string) => this.persistUniversalWireExchange(id) }
+        : {}),
       bump: counter => this.bumpSeamCounter(counter),
       scrubRecord: value => this.scrubPlane2View(this.scrubRecord(value)),
     }
+  }
+
+  /**
+   * Persist one Plane-1 exchange through the run exchange recorder (masked credential headers from the host wire record,
+   * raw response for write-time redaction by the store) and return its `broker_exchanges` id.
+   */
+  private persistUniversalWireExchange(exchangeId: string): string | null {
+    const recorder = this.options.exchangeRecorder
+    const wire = this.hostWireRecords.get(exchangeId)
+    if (!recorder || !wire) return null
+    const record = this.transcript.get(exchangeId)
+    const respHeaders = this.rawResponseHeaders.get(exchangeId) ?? {}
+    const mediaType = Object.entries(respHeaders).find(
+      ([k]) => k.toLowerCase() === 'content-type',
+    )?.[1]
+    return recorder.record({
+      origin: wire.origin,
+      method: wire.method,
+      pathAndQuery: wire.pathAndQuery,
+      status: wire.status,
+      body: this.rawBodies.get(exchangeId) ?? '',
+      reqHeaders: { ...wire.requestHeaders },
+      respHeaders: { ...respHeaders },
+      ...(record?.request?.personaHandle ? { personaHandle: record.request.personaHandle } : {}),
+      ...(mediaType ? { mediaType } : {}),
+      ...(record ? { durationMs: record.durationMs } : {}),
+    }).id
   }
 
   /**
