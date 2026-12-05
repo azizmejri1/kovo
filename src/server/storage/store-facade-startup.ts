@@ -5,7 +5,10 @@
  */
 import type { DatabaseSync } from 'node:sqlite'
 import { FindingCodec } from '../core/dedup/finding-codec.ts'
-import { installPromotedFindingSyncTriggers } from './store-facade-schema.ts'
+import {
+  installPromotedFindingSyncTriggers,
+  repairStalePromotedFindingSync,
+} from './store-facade-schema.ts'
 import { sqliteMigrationContext, type FtsMode, type MigrationContext } from './store-session.ts'
 
 /** C3-P1 KIS: diagnostic-only, secret-free kernel-input snapshots (read offline by `scripts/kovo-why.ts`). */
@@ -58,7 +61,7 @@ export function repairKnownSchemaDrift(
           ON findings (run_id, origin, cwe);
       `)
       installPromotedFindingSyncTriggers(ctx, jsonSupported)
-    }
+    } else repairStalePromotedFindingSync(ctx, jsonSupported)
   }
   if (ctx.tableExists('approval_leases')) {
     ctx.ensureColumn(

@@ -21,6 +21,8 @@ import {
   type RawFindingRow,
   type TriagedFinding,
 } from '../../core/dedup/finding-codec.ts'
+import { safeJsonParse } from '../../core/ports/store-primitives.ts'
+import { normalizeFindingSeverityOverride } from '../../../findings-view.ts'
 import { redact, type NamedSecret } from '../../redact.ts'
 import * as tables from '../schema.ts'
 import type { PatchProposal, RetestRun, Run, SastRun, SurfaceProbe } from '../store-session.ts'
@@ -317,7 +319,7 @@ export abstract class FindingsRemediationRepository extends FindingsUpsertReposi
 
   /**
    * Persist operator approval/rejection and review notes on a patch proposal.
-   * Maps `'pending'` to the domain `'draft'` status so report/UI status labels stay consistent.
+   * Maps `'pending'` to the domain `'draft'` status (a Gate-6 `'withheld'` patch stays `'withheld'`).
    */
   updatePatchProposalReview(
     proposalId: string,
@@ -340,7 +342,13 @@ export abstract class FindingsRemediationRepository extends FindingsUpsertReposi
         if (!existing) throw new Error('Patch proposal not found.')
         this.session.requireRun(existing.runId)
 
-        const nextStatus: PatchProposalStatus = input.status === 'pending' ? 'draft' : input.status
+        // BH1-11: a notes-only save (`pending`) never promotes a Gate-6 `withheld` patch to `draft`.
+        const nextStatus: PatchProposalStatus =
+          input.status !== 'pending'
+            ? input.status
+            : existing.status === 'withheld'
+              ? 'withheld'
+              : 'draft'
         const nextNotes =
           input.reviewNotes !== undefined
             ? redact(input.reviewNotes.trim().slice(0, 4000))
@@ -413,10 +421,11 @@ export abstract class FindingsRemediationRepository extends FindingsUpsertReposi
         const prevTriage = existingFinding.operatorTriage ?? null
         const nextTriage: OperatorTriage = {
           status: input.status ?? prevTriage?.status ?? 'open',
-          severityOverride:
+          severityOverride: normalizeFindingSeverityOverride(
             input.severityOverride !== undefined
               ? input.severityOverride
-              : (prevTriage?.severityOverride ?? null),
+              : prevTriage?.severityOverride,
+          ),
           notes:
             input.notes !== undefined
               ? redact(input.notes.trim().slice(0, 4000))
@@ -424,30 +433,20 @@ export abstract class FindingsRemediationRepository extends FindingsUpsertReposi
           updatedAt: Date.now(),
         }
 
-        const nextFinding: TriagedFinding = {
-          ...existingFinding,
-          operatorTriage: nextTriage,
-        }
-        const encoded = FindingCodec.toUpdateColumns({
-          finding: nextFinding,
-          verificationClass: existingRaw.verification_class,
-        })
-
+        // BH1-01: merge ONLY `operatorTriage` into the raw stored JSON. Re-encoding the decoded
+        // finding would re-derive (and could rewrite) the machine verdict `status`/severity/class.
+        const rawJson =
+          typeof existingRaw.finding === 'string'
+            ? safeJsonParse<Record<string, unknown>>(existingRaw.finding, {})
+            : { ...existingRaw.finding }
+        const mergedJson = JSON.stringify({ ...rawJson, operatorTriage: nextTriage })
         this.session.client
-          .prepare(`
-        UPDATE findings
-        SET status = ?, severity = ?, cwe = ?, origin = ?, triage_status = ?, finding = ?
-        WHERE id = ?
-      `)
-          .run(
-            encoded.status,
-            encoded.severity,
-            encoded.cwe,
-            encoded.origin,
-            encoded.triage_status,
-            encoded.finding,
-            existingRaw.id,
-          )
+          .prepare('UPDATE findings SET triage_status = ?, finding = ? WHERE id = ?')
+          .run(nextTriage.status, mergedJson, existingRaw.id)
+        const updatedRaw = this.session.client
+          .prepare('SELECT * FROM findings WHERE id = ?')
+          .get(existingRaw.id) as unknown as RawFindingRow
+        const triaged = FindingCodec.fromRow(updatedRaw)
 
         this.session.event(
           existingRaw.run_id,
@@ -461,7 +460,7 @@ export abstract class FindingsRemediationRepository extends FindingsUpsertReposi
           },
         )
 
-        return encoded.canonical
+        return triaged
       },
       { behavior: 'immediate' },
     )

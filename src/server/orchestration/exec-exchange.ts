@@ -6,6 +6,7 @@ export {
   ExecServiceModule,
   createExchangeRecorder,
   findFindingRow,
+  findPatchableFindingRow,
   recordBrokerExchange,
   recordReportedFindingCoverage,
   type ExecActiveJob,

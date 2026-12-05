@@ -152,6 +152,23 @@ export function isVerifiedFinding(f) {
   return findingDisposition(f) !== 'unverified'
 }
 
+/**
+ * Row-level bucket mirroring `projectRunFindings`: superseded duplicates are `excluded` and
+ * operator `false_positive` / `accepted_risk` triage is `suppressed`, before the machine disposition.
+ */
+export function findingBucket(f) {
+  if (f?.supersededByFindingId) return 'excluded'
+  const triage = f?.operatorTriage?.status
+  if (triage === 'false_positive' || triage === 'accepted_risk') return 'suppressed'
+  return findingDisposition(f)
+}
+
+/** Reportable = confirmed + static advisory, never superseded or operator-suppressed (the run headline set). */
+export function isReportableFinding(f) {
+  const bucket = findingBucket(f)
+  return bucket === 'confirmed' || bucket === 'advisory'
+}
+
 /** Severity after any operator override (`info` alias -> `informational`). */
 export function effectiveSeverity(f) {
   const override = f?.operatorTriage?.severityOverride

@@ -635,6 +635,17 @@ test('kovo runs list / inspect / export over Web-RPC', async t => {
   assert.ok(!err.stderr.includes(TOKEN))
 })
 
+/** Fake server SARIF: one Kovo result per verified finding (the CLI gates CI on exactly these results). */
+function fakeSarif(findings: unknown[]) {
+  const results = (findings as Array<{ id: string; severity: string; status: string }>)
+    .filter(f => f.status === 'confirmed' || f.status === 'static_verified')
+    .map(f => {
+      const tierSection = f.status === 'confirmed' ? 'confirmed' : 'static_advisory'
+      return { kind: 'fail', properties: { kovo: { findingId: f.id, effectiveSeverity: f.severity, tierSection } } }
+    })
+  return JSON.stringify({ version: '2.1.0', runs: [{ results }] })
+}
+
 function scanServer(t: { after: (fn: () => void) => void }, findings: unknown[], finalStatus = 'complete') {
   let scoped = false
   let polls = 0
@@ -676,7 +687,7 @@ function scanServer(t: { after: (fn: () => void) => void }, findings: unknown[],
       }
       return { ok: true }
     },
-    exportSarifAction: () => ({ filename: 'kovo.sarif', content: '{"runs":[]}' }),
+    exportSarifAction: () => ({ filename: 'kovo.sarif', content: fakeSarif(findings) }),
     downloadReportMarkdown: () => ({ filename: 'r.md', content: '# r\n' }),
   })
 }
@@ -694,7 +705,7 @@ test('kovo scan: creates project + run, approves scope, waits, writes SARIF/Mark
   assert.equal(out.exitCode, 2)
   assert.equal(out.failOn, 'high')
   assert.equal(out.url, `${fake.url}/runs/${RUN_ID}`)
-  assert.equal(readFileSync(sarif, 'utf8'), '{"runs":[]}')
+  assert.equal(readFileSync(sarif, 'utf8'), fakeSarif([HIGH_CONFIRMED, HIGH_CANDIDATE]))
   assert.equal(readFileSync(markdown, 'utf8'), '# r\n')
   const names = fake.calls.map(c => c.name)
   assert.deepEqual(names.slice(0, 2), ['createProject', 'createRun'])

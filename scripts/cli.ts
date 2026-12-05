@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { assetOriginForEnvironment, personaHandle } from '../src/domain.ts'
 import type { CapabilityTier, Finding, PersonaPrivilege } from '../src/domain.ts'
-import { projectRunFindings } from '../src/findings-view.ts'
+import { projectRunFindings, type OperatorTriageOverlay } from '../src/findings-view.ts'
 import { formatUnverifiedLeadsJson, selectStoredLeads, selectUnverifiedLeads } from '../src/server/app/export/leads-export.ts'
 import { getAppRuntime } from '../src/server/app-runtime.ts'
 import { armRunSeedSurface, disarmRunSeedSurface, parseSeedSurfaceLeads, type SeedSurfaceLead } from '../src/server/engine/index.ts'
@@ -18,7 +18,7 @@ import { normalizeRole } from '../src/server/oracle-invariants.ts'
 import { createProjectPersona } from '../src/server/boundary/custody/vault.ts'
 import { normalizePersonaExtraHeaders } from '../src/server/boundary/custody/persona-extra-headers.ts'
 import { exportReportMarkdown } from '../src/server/report-export.ts'
-import { exportReportSarif } from '../src/server/sarif-export.ts'
+import { exportReportSarif, type SarifLog } from '../src/server/sarif-export.ts'
 import { Store } from '../src/server/store.ts'
 
 export type FailOnSeverity = 'critical' | 'high' | 'medium' | 'low'
@@ -490,6 +490,10 @@ type ExitCodeFindingRow = {
   verificationTier?: string | null
   verificationStatus?: string | null
   supersededByFindingId?: string | null
+  operatorTriage?: OperatorTriageOverlay | null
+  sourceOrigins?: readonly string[] | null
+  assetId?: string | null
+  chainFactIds?: readonly string[] | null
 }
 
 /**
@@ -510,10 +514,32 @@ export function determineExitCode(
   runStatus?: string,
   approvedOrigins?: readonly string[],
 ): 0 | 1 | 2 {
-  const threshold = SEVERITY_ORDER[failOn] ?? SEVERITY_ORDER.high
   const view = projectCliFindings(findings, approvedOrigins)
-  const triggered = view.reportable.some(item => (SEVERITY_ORDER[item.effectiveSeverity] ?? 0) >= threshold)
-  if (triggered) return 2
+  return exitCodeForReportable(view.reportable.map(item => item.effectiveSeverity), failOn, runStatus)
+}
+
+/** Reportable (confirmed + static advisory, never suppressed/superseded/out-of-scope) results of an emitted SARIF log. */
+export function sarifReportableFindings(log: SarifLog): Array<{ id: string; severity: string; runtimeConfirmed: boolean }> {
+  return log.runs.flatMap(run => (run.results ?? []).flatMap(result => {
+    const kovo = result.properties?.kovo
+    const section = kovo?.tierSection
+    if (result.suppressions?.length || (section !== 'confirmed' && section !== 'static_advisory')) return []
+    const severity = String(kovo?.effectiveSeverity ?? 'medium')
+    return [{ id: String(kovo?.findingId ?? ''), severity, runtimeConfirmed: section === 'confirmed' }]
+  }))
+}
+
+/**
+ * BH1-02: CI exit code from the SARIF log the scan emits, so the exit code and `summary.json` can
+ * never disagree with SARIF (operator triage, superseded rows, scope/goalRevision, severityOverride).
+ */
+export function determineExitCodeFromSarif(log: SarifLog, failOn: FailOnSeverity, runStatus?: string): 0 | 1 | 2 {
+  return exitCodeForReportable(sarifReportableFindings(log).map(f => f.severity), failOn, runStatus)
+}
+
+function exitCodeForReportable(severities: readonly string[], failOn: FailOnSeverity, runStatus?: string): 0 | 1 | 2 {
+  const threshold = SEVERITY_ORDER[failOn] ?? SEVERITY_ORDER.high
+  if (severities.some(sev => (SEVERITY_ORDER[sev] ?? 0) >= threshold)) return 2
   // Per SPEC-v3 §4.7A: exit 0 ONLY on complete runs; incomplete/stopped/paused/budget_paused/failed runs exit 1.
   if (runStatus && runStatus !== 'complete') {
     return 1
@@ -961,7 +987,8 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
     const scopedOrigins = finalRun.candidates.filter(c => finalRun.approved.includes(c.id)).map(c => c.origin)
     const approvedOrigins = scopedOrigins.length ? scopedOrigins : undefined
     const findingsView = projectCliFindings(detail.findings, approvedOrigins)
-    const exitCode = determineExitCode(detail.findings, opts.failOn, finalRun.status, approvedOrigins)
+    const exitCode = determineExitCodeFromSarif(sarif.log, opts.failOn, finalRun.status)
+    const sarifReportable = sarifReportableFindings(sarif.log)
     const unverifiedLeads = selectUnverifiedLeads(findingsView.unverified)
     // C19: kernel-rejected verification leads (finding-free store) join the same leads file.
     const storedLeads = selectStoredLeads(storage.listVerificationLeadsForRun(runId))
@@ -975,8 +1002,8 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
       failOn: opts.failOn,
       exitCode,
       // Reportable = runtime-confirmed + static-verified; unverified leads are counted separately.
-      findingsTotal: findingsView.counts.reportable,
-      confirmedCount: findingsView.counts.confirmed,
+      findingsTotal: sarifReportable.length,
+      confirmedCount: sarifReportable.filter(f => f.runtimeConfirmed).length,
       unverifiedLeadsCount: unverifiedLeads.length + storedLeads.length,
       leadsPath,
       spentUsd: cliSummarySpentUsd(finalRun),

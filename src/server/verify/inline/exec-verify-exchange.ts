@@ -177,3 +177,20 @@ export function findFindingRow(storage: Store, runId: string, findingId: string)
     .where(and(eq(findings.runId, runId), eq(findings.id, findingId)))
     .get()
 }
+
+/**
+ * BH1-12: the finding a verified-patch run may target — exists, is not a superseded duplicate, and
+ * is not operator-suppressed (`false_positive` / `accepted_risk`). Throws an actionable error otherwise.
+ */
+export function findPatchableFindingRow(storage: Store, runId: string, findingId: string) {
+  const row = findFindingRow(storage, runId, findingId)
+  if (!row) throw new Error('Finding not found.')
+  if (row.supersededByFindingId)
+    throw new Error('Verified patch generation requires a non-superseded finding.')
+  if (row.triageStatus === 'false_positive' || row.triageStatus === 'accepted_risk') {
+    throw new Error(
+      `Verified patch generation is disabled for findings triaged as ${row.triageStatus}.`,
+    )
+  }
+  return row
+}

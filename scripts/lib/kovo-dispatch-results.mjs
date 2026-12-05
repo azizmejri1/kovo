@@ -5,7 +5,8 @@
  *   - repo-wide mkdir-atomic merge lock (stale-owner reclaim) serializing merges across jobs AND runs;
  *   - `merge-stream.sh` / `merge-batch.mjs` runners + merge-batch `--json` verdict parsing;
  *   - `extractMergeErrorSummary()`: concise (<= 60 lines), secret-redacted failure excerpt of a merge log;
- *   - `classifyMergeFailure()`: mechanical (auto-repairable) bounces vs. hard stops (red main, R3-05).
+ *   - `classifyMergeFailure()`: mechanical (auto-repairable) bounces vs. hard stops (red main, R3-05);
+ *   - `runPreGateOxfmt()`: zero-LLM pre-merge oxfmt auto-fix commit on a clean exit-0 implement branch.
  */
 
 import { spawnSync as nodeSpawnSync } from 'node:child_process'
@@ -14,6 +15,7 @@ import { hostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import { HANDOFF_EXIT_CODE, HANDOFF_FILENAME } from '../dispatch-worker.mjs'
 import { POOL_UNAVAILABLE_EXIT_CODE, TIMEOUT_EXIT_CODE } from '../run-batch.mjs'
+import { runKernelReviewChain } from './kovo-dispatch-kernel-review.mjs'
 
 export const OOM_EXIT_CODE = 137
 export const ABORT_EXIT_CODE = 130
@@ -406,6 +408,82 @@ export function finalExitCode(exits) {
   return bad.find(e => e !== HANDOFF_EXIT_CODE)
 }
 
+export const PRE_GATE_OXFMT_MSG = 'style: auto-oxfmt before merge gate'
+const OXFMT_CHECK = ['scripts/check-oxfmt-changed.mjs', '--base', 'main']
+
+/**
+ * Zero-LLM mechanical pre-gate: on a CLEAN implement worktree checked out on `job.branch`, a
+ * check-oxfmt-changed failure made solely of canonical-format misses (no legacy >140-char lines) is
+ * fixed with `--write`, re-checked, and committed as `style: auto-oxfmt before merge gate` before the
+ * merge gate sees the branch. Anything else (dirty tree, other failures, still failing) is left untouched.
+ * Returns `{ fixed, reason }`; never throws and never fails the job (the merge gate stays authoritative).
+ */
+export function runPreGateOxfmt(
+  job,
+  {
+    env = process.env,
+    say = () => {},
+    spawnSync = nodeSpawnSync,
+    git = defaultGit,
+    exists = existsSync,
+  } = {},
+) {
+  const wt = job.localWorktree
+  const done = (fixed, reason) => {
+    say(
+      `[kovo-dispatch] PRE_GATE_OXFMT job=${job.stream} fixed=${fixed ? 1 : 0}${reason ? ` reason=${reason}` : ''}`,
+    )
+    return { fixed, reason }
+  }
+  if (job.mode !== 'implement' || !job.branch || !wt || !exists(wt))
+    return done(false, 'no-worktree')
+  if (git(wt, ['rev-parse', '--abbrev-ref', 'HEAD']).stdout !== job.branch)
+    return done(false, 'not-on-branch')
+  if (git(wt, ['diff', '--quiet', 'HEAD']).code !== 0) return done(false, 'dirty')
+  const check = extra => {
+    const r = spawnSync(process.execPath, [...OXFMT_CHECK, ...extra], {
+      cwd: wt,
+      env,
+      encoding: 'utf8',
+      maxBuffer: 16 << 20,
+    })
+    let json = null
+    try {
+      json = JSON.parse(r.stdout ?? '')
+    } catch {
+      json = null
+    }
+    return { code: r.status ?? 1, json }
+  }
+  const first = check(['--json'])
+  if (first.code === 0) return done(false, 'clean')
+  const failures = first.json?.failures
+  if (
+    first.code !== 1 ||
+    !Array.isArray(failures) ||
+    failures.length === 0 ||
+    failures.some(f => f.line)
+  ) {
+    return done(false, 'not-format-only')
+  }
+  check(['--write'])
+  const restore = reason => {
+    git(wt, ['checkout', '--', '.'])
+    return done(false, reason)
+  }
+  if (git(wt, ['diff', '--quiet']).code === 0) return done(false, 'write-noop')
+  if (check([]).code !== 0) return restore('still-failing')
+  const ident = git(wt, ['config', 'user.email']).stdout
+    ? []
+    : ['-c', 'user.name=kovo-dispatch', '-c', 'user.email=kovo-dispatch@localhost']
+  if (git(wt, ['add', '-u']).code !== 0) return restore('add-failed')
+  if (git(wt, [...ident, 'commit', '--no-verify', '-q', '-m', PRE_GATE_OXFMT_MSG]).code !== 0) {
+    git(wt, ['reset', '-q'])
+    return restore('commit-failed')
+  }
+  return done(true, null)
+}
+
 export async function runJobDone(argv, deps = {}) {
   const env = deps.env ?? process.env
   const stderr = deps.stderr ?? process.stderr
@@ -492,6 +570,26 @@ export async function runJobDone(argv, deps = {}) {
       `refs/heads/${job.branch}`,
     ]).code !== 0
   if (branchMissing) result.detail = 'no-commits'
+
+  // Pre-merge gates on a clean exit-0 implement branch: R3-05 kernel review (fail closed), then oxfmt.
+  if (result.exit === 0 && job.mode === 'implement' && job.branch && !branchMissing) {
+    const gateDeps = {
+      repoRoot: ctx.repoRoot,
+      env,
+      say,
+      spawnSync: deps.spawnSync,
+      exists: deps.exists,
+    }
+    const review = job.kernelReview
+      ? (deps.runKernelReview ?? runKernelReviewChain)(job, gateDeps)
+      : null
+    if (review && !review.ok) {
+      result.exit = 1
+      result.detail = review.detail
+    } else if (job.autoMerge) {
+      ;(deps.preGateOxfmt ?? runPreGateOxfmt)(job, { ...gateDeps, git: deps.git ?? defaultGit })
+    }
+  }
 
   if (result.exit === 0 && job.autoMerge && !branchMissing && job.deferMerge) {
     result.mergePending = true

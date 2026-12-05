@@ -4,7 +4,7 @@
  */
 import { eq } from 'drizzle-orm'
 import type { Finding } from '../../../domain.ts'
-import type { OperatorTriageOverlay } from '../../../findings-view.ts'
+import { resolveSavedReportTriage, type OperatorTriageOverlay } from '../../../findings-view.ts'
 import { FindingCodec } from '../../core/dedup/finding-codec.ts'
 import { findings as findingsTable, replaySpecs } from '../../storage/schema.ts'
 import type { Store } from '../../store.ts'
@@ -58,10 +58,10 @@ export function hydrateFindingsForSarif(
       provenance: decoded?.provenance ?? row?.provenance ?? undefined,
       sourceOrigins: row?.sourceOrigins ?? undefined,
       assetId: row?.assetId ?? undefined,
-      operatorTriage:
-        (f as { operatorTriage?: OperatorTriageOverlay | null }).operatorTriage ??
-        decoded?.operatorTriage ??
-        undefined,
+      operatorTriage: resolveSavedReportTriage<OperatorTriageOverlay>(
+        (f as { operatorTriage?: OperatorTriageOverlay | null }).operatorTriage,
+        decoded?.operatorTriage,
+      ),
       hasReceipt,
       hasCompositeReceipt,
       hasOobBacking,

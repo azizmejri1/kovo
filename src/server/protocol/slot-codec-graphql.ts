@@ -32,7 +32,20 @@ import {
   setJsonAtPath,
 } from './slot-codec-framings.ts'
 
-const GQL_PATH_RE = /^\/(?:api\/)?(?:graphql|gql|graphiql|graphql-api|metadata)$/i
+/** Path segments that mark a GraphQL endpoint anywhere in the path (parity with `codecs/graphql.ts`). */
+const GQL_PATH_SEGMENTS: ReadonlySet<string> = new Set(['graphql', 'gql', 'graphiql', 'graphql-api'])
+/** Hasura-style `/metadata` endpoints only count when every preceding segment is an `api` / `v<n>` prefix. */
+const GQL_METADATA_PREFIX_SEG_RE = /^(?:api|v\d+)$/
+const GQL_RAW_MEDIA_TYPE = 'application/graphql'
+const GQL_JSON_MEDIA_TYPES: ReadonlySet<string> = new Set(['application/graphql+json', 'application/graphql-response+json'])
+/** GraphQL-over-HTTP GET params are form-encoded (`+` = space). */
+const GQL_FORM_DECODED_PARAMS: ReadonlySet<string> = new Set(['query', 'variables', 'operationName', 'extensions'])
+const GQL_OPERATION_KEYWORDS: ReadonlySet<string> = new Set(['query', 'mutation', 'subscription'])
+const GQL_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
+const GQL_INT_LEXEME_RE = /^-?(?:0|[1-9]\d*)$/
+const GQL_TOKEN_RE = /#[^\n\r]*|[\s,\uFEFF]+|"""(?:\\"""|(?!""")[\s\S])*"""|"(?:\\.|[^"\\\n\r])*"|\.\.\.|[A-Za-z_]\w*|-?\d[\w.+-]*|[\s\S]/g
+const GQL_SIMPLE_ESCAPES: ReadonlyMap<string, string> = new Map(Object.entries({ b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' }))
+const GQL_ESCAPE_RE = /\\(?:u\{([0-9A-Fa-f]{1,6})\}|u([0-9A-Fa-f]{4})|(["\\/bfnrt]))/g
 const GQL_RAW_START_RE = /^(?:#[^\n]*\n|\s)*(?:query|mutation|subscription|fragment|\{)/i
 const GQL_IDENT_CHAR_RE = /[A-Za-z0-9_]/
 const GQL_IDENT_START_RE = /[A-Za-z_]/
@@ -62,7 +75,6 @@ class GraphqlLiteralScanner {
 
   scan(): GraphqlLiteralSpan[] {
     const { doc, len } = this
-    let inSelection = false
     let braceDepth = 0
     while (this.i < len) {
       const ch = doc[this.i]!
@@ -72,14 +84,14 @@ class GraphqlLiteralScanner {
         this.readStringSpan()
       } else if (ch === '{') {
         braceDepth += 1
-        inSelection = true
         this.i += 1
       } else if (ch === '}') {
         braceDepth = Math.max(0, braceDepth - 1)
         this.i += 1
       } else if (ch === '(') {
         this.i += 1
-        if (!inSelection && braceDepth === 0) this.skipVariableDefinitions()
+        // Every `(` outside a selection set (each operation / fragment header) opens variable definitions.
+        if (braceDepth === 0) this.skipVariableDefinitions()
         else this.parseArgumentList()
       } else {
         this.i += 1
@@ -128,7 +140,7 @@ class GraphqlLiteralScanner {
         if (doc.startsWith('"""', this.i)) {
           const rawInner = doc.slice(start + 3, this.i)
           this.i += 3
-          return { start, end: this.i, value: rawInner }
+          return { start, end: this.i, value: decodeGraphqlBlockString(rawInner) }
         }
         this.i += 1
       }
@@ -143,12 +155,7 @@ class GraphqlLiteralScanner {
       }
       if (ch === '"') {
         this.i += 1
-        const rawLit = doc.slice(start, this.i)
-        try {
-          return { start, end: this.i, value: String(JSON.parse(rawLit)) }
-        } catch {
-          return { start, end: this.i, value: rawLit.slice(1, -1) }
-        }
+        return { start, end: this.i, value: decodeGraphqlStringBody(doc.slice(start + 1, this.i - 1)) }
       }
       if (ch === '\n' || ch === '\r') return null
       this.i += 1
@@ -199,7 +206,10 @@ class GraphqlLiteralScanner {
   }
 
   private parseValue(keyStack: readonly string[], depth: number): void {
-    if (depth > MAX_JSON_DEPTH) return
+    if (depth > MAX_JSON_DEPTH) {
+      this.skipValue()
+      return
+    }
     this.skipWsAndComments()
     if (this.i >= this.len) return
     const ch = this.doc[this.i]!
@@ -255,13 +265,33 @@ class GraphqlLiteralScanner {
     }
   }
 
+  /** Over-deep value: consume a whole `{...}` / `[...]` (string/comment-aware) or string so the scanner stays in sync. */
+  private skipValue(): void {
+    this.skipWsAndComments()
+    if (this.doc[this.i] === '"') return void this.readStringSpan()
+    if (this.doc[this.i] !== '{' && this.doc[this.i] !== '[') return
+    let depth = 0
+    while (this.i < this.len) {
+      const ch = this.doc[this.i]!
+      if (ch === '"') { this.readStringSpan(); continue }
+      if (ch === '#') { this.skipComment(); continue }
+      this.i += 1
+      if (ch === '{' || ch === '[') depth += 1
+      else if ((ch === '}' || ch === ']') && --depth <= 0) return
+    }
+  }
+
   private parseScalarValue(keyStack: readonly string[], ch: string): void {
     const start = this.i
     if (ch === '-' || (ch >= '0' && ch <= '9')) {
       this.i += 1
       while (this.i < this.len && GQL_NUM_CHAR_RE.test(this.doc[this.i]!)) this.i += 1
-      const parsed = Number(this.doc.slice(start, this.i))
-      if (!Number.isNaN(parsed)) this.recordSpan(keyStack, start, this.i, parsed, 'number')
+      const lexeme = this.doc.slice(start, this.i)
+      const parsed = Number(lexeme)
+      if (Number.isNaN(parsed)) return
+      // Unsafe integers (> 2^53) and overflowing floats keep their exact lexeme instead of silently rounding.
+      const exact = GQL_INT_LEXEME_RE.test(lexeme) ? Number.isSafeInteger(parsed) : Number.isFinite(parsed)
+      this.recordSpan(keyStack, start, this.i, exact ? parsed : lexeme, 'number')
       return
     }
     const ident = this.readIdent()
@@ -273,16 +303,102 @@ class GraphqlLiteralScanner {
   }
 }
 
-const GQL_NUMERIC_TEXT_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/
+/** Decode a GraphQL `"..."` string body: standard escapes, `\\uXXXX`, `\\u{...}`; raw tabs kept; bad escapes verbatim. */
+function decodeGraphqlStringBody(inner: string): string {
+  return inner.replace(GQL_ESCAPE_RE, (match, braced: string | undefined, hex: string | undefined, simple: string | undefined) => {
+    if (simple !== undefined) return GQL_SIMPLE_ESCAPES.get(simple) ?? simple
+    if (hex !== undefined) return String.fromCharCode(Number.parseInt(hex, 16))
+    const codePoint = Number.parseInt(braced!, 16)
+    return codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : match
+  })
+}
 
-/** Numeric literal slots (`Int`/`Float`) keep a bare literal when the replacement text is a clean finite number. */
+function leadingWhitespace(line: string): number {
+  let n = 0
+  while (n < line.length && (line[n] === ' ' || line[n] === '\t')) n += 1
+  return n
+}
+
+/** GraphQL `BlockStringValue`: unescape `\\"""`, strip common indent (lines 2+), trim blank head/tail lines. */
+function decodeGraphqlBlockString(rawInner: string): string {
+  const lines = rawInner.replace(/\\"""/g, '"""').split(/\r\n|[\n\r]/)
+  let common: number | null = null
+  for (const line of lines.slice(1)) {
+    const indent = leadingWhitespace(line)
+    if (indent < line.length && (common === null || indent < common)) common = indent
+  }
+  const dedented = lines.map((line, idx) => (idx > 0 && common ? line.slice(common) : line))
+  const isBlank = (line: string | undefined): boolean => line !== undefined && leadingWhitespace(line) === line.length
+  while (dedented.length > 0 && isBlank(dedented[0])) dedented.shift()
+  while (dedented.length > 0 && isBlank(dedented[dedented.length - 1])) dedented.pop()
+  return dedented.join('\n')
+}
+
+/** Significant GraphQL tokens (names, punctuators, `...`; strings -> `"`, numbers -> `0`); `null` on an unterminated string. */
+function lexGraphqlTokens(doc: string): string[] | null {
+  const tokens: string[] = []
+  for (const [tok] of doc.matchAll(GQL_TOKEN_RE)) {
+    if (tok === '"') return null
+    if (tok.startsWith('"')) tokens.push('"')
+    else if (/^-?\d/.test(tok)) tokens.push('0')
+    else if (!/^[#\s,\uFEFF]/.test(tok)) tokens.push(tok)
+  }
+  return tokens
+}
+
+/** Index just past the `)` matching the `(` at `idx`, or -1 when unbalanced. */
+function skipParenTokens(tokens: readonly string[], idx: number): number {
+  let depth = 0
+  for (let k = idx; k < tokens.length; k += 1) {
+    if (tokens[k] === '(') depth += 1
+    else if (tokens[k] === ')' && --depth === 0) return k + 1
+  }
+  return -1
+}
+
+/**
+ * True when `text` is a plausible executable GraphQL document: balanced selection sets and a first
+ * definition that is a shorthand `{ field }`, an operation header, or a fragment header whose
+ * selection set opens with a field or spread. Plain search strings never qualify.
+ */
+function looksLikeGraphqlDocument(text: string): boolean {
+  const tokens = lexGraphqlTokens(text)
+  let depth = 0
+  for (const tok of tokens ?? []) if ((depth += tok === '{' ? 1 : tok === '}' ? -1 : 0) < 0) return false
+  if (!tokens || tokens.length < 3 || depth !== 0) return false
+  const head = tokens[0]!
+  let i = 1
+  if (head === 'fragment') {
+    if (!GQL_NAME_RE.test(tokens[1] ?? '') || tokens[2] !== 'on' || !GQL_NAME_RE.test(tokens[3] ?? '')) return false
+    i = 4
+  } else if (GQL_OPERATION_KEYWORDS.has(head)) {
+    if (GQL_NAME_RE.test(tokens[i] ?? '')) i += 1
+    if (tokens[i] === '(') i = skipParenTokens(tokens, i)
+  } else if (head === '{') i = 0
+  else return false
+  while (i > 0 && tokens[i] === '@' && GQL_NAME_RE.test(tokens[i + 1] ?? '')) {
+    i += 2
+    if (tokens[i] === '(') i = skipParenTokens(tokens, i)
+  }
+  if (i < 0 || tokens[i] !== '{') return false
+  const first = tokens[i + 1] ?? ''
+  return first === '...' || GQL_NAME_RE.test(first)
+}
+
+const GQL_NUMERIC_TEXT_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/
+
+/** Numeric literal slots (`Int`/`Float`) keep a bare literal when the replacement text is a valid GraphQL number lexeme. */
 function formatGraphqlLiteral(nextValue: SlotValue, originalKind: GraphqlLiteralSpan['valueKind']): string {
   if (typeof nextValue === 'string') {
     const text = nextValue.trim()
-    if (originalKind === 'number' && GQL_NUMERIC_TEXT_RE.test(text) && Number.isFinite(Number(text))) return text
+    if (originalKind === 'number' && GQL_NUMERIC_TEXT_RE.test(text)) return text
     return JSON.stringify(nextValue)
   }
-  if (typeof nextValue === 'number') return originalKind === 'string' ? JSON.stringify(String(nextValue)) : String(nextValue)
+  if (typeof nextValue === 'number') {
+    // A bare `NaN` / `Infinity` would re-parse as an enum name; there is no GraphQL literal for them.
+    if (!Number.isFinite(nextValue)) throw new Error(`slot-codec: non-finite number ${String(nextValue)} has no GraphQL literal form`)
+    return originalKind === 'string' ? JSON.stringify(String(nextValue)) : String(nextValue)
+  }
   if (typeof nextValue === 'boolean') return originalKind === 'string' ? JSON.stringify(String(nextValue)) : (nextValue ? 'true' : 'false')
   return 'null'
 }
@@ -322,18 +438,60 @@ export function detectGraphqlFormat(
   pathOnly: string,
   parsedBody: { ok: true; value: unknown } | { ok: false },
 ): WireEnvelopeFormat | null {
-  const isGqlHint = input.transport === 'graphql' || GQL_PATH_RE.test(pathOnly)
-  const bodyLooksGqlJson = parsedBody.ok && (
-    (isPlainObj(parsedBody.value) && typeof parsedBody.value.query === 'string') ||
-    (Array.isArray(parsedBody.value) && parsedBody.value.length > 0 && isPlainObj(parsedBody.value[0]) && typeof parsedBody.value[0].query === 'string')
-  )
-  if (ct.includes('application/graphql')) return 'graphql-raw'
-  if (bodyLooksGqlJson) return 'graphql-json'
+  // Exact media type: `application/graphql+json` / `application/graphql-response+json` are JSON envelopes, not raw documents.
+  const mediaType = ct.split(';')[0]!.trim()
+  if (mediaType === GQL_RAW_MEDIA_TYPE) return 'graphql-raw'
+  const isGqlHint = input.transport === 'graphql' || GQL_JSON_MEDIA_TYPES.has(mediaType) || isGraphqlPath(pathOnly)
   if (isGqlHint) {
     if (input.body?.trim() && !parsedBody.ok && GQL_RAW_START_RE.test(input.body)) return 'graphql-raw'
     return 'graphql-json'
   }
+  // No endpoint hint: a JSON `{ query }` body only counts when `query` really is a GraphQL document (REST search bodies don't).
+  if (parsedBody.ok && isGraphqlJsonEnvelopeBody(parsedBody.value)) return 'graphql-json'
+  if (input.method.toUpperCase() === 'GET' && !input.body?.trim() && getParamsLookGraphql(input.path)) return 'graphql-json'
   return null
+}
+
+/** GraphQL endpoint by path segment (`/v1/graphql`, `/api/v1/graphql`, `/graphql/`, `/metadata`, `/api/graphql`). */
+function isGraphqlPath(pathOnly: string): boolean {
+  const segs = pathOnly.toLowerCase().split('/').filter(Boolean)
+  if (segs.some(seg => GQL_PATH_SEGMENTS.has(seg))) return true
+  return segs[segs.length - 1] === 'metadata' && segs.slice(0, -1).every(seg => GQL_METADATA_PREFIX_SEG_RE.test(seg))
+}
+
+function isPersistedQueryExtensions(extensions: unknown): boolean {
+  return isPlainObj(extensions) && isPlainObj(extensions.persistedQuery) && typeof extensions.persistedQuery.sha256Hash === 'string'
+}
+
+function isGraphqlEnvelope(item: unknown): boolean {
+  if (!isPlainObj(item)) return false
+  if (typeof item.query === 'string') return looksLikeGraphqlDocument(item.query)
+  return item.query === undefined && isPersistedQueryExtensions(item.extensions)
+}
+
+function isGraphqlJsonEnvelopeBody(value: unknown): boolean {
+  if (Array.isArray(value)) return value.length > 0 && isGraphqlEnvelope(value[0])
+  return isGraphqlEnvelope(value)
+}
+
+/** GET `?query=<document>` or `?extensions=<persisted query>` (form-decoded) without an endpoint hint. */
+function getParamsLookGraphql(path: string): boolean {
+  const qIdx = path.indexOf('?')
+  if (qIdx < 0) return false
+  const params = new URLSearchParams(path.slice(qIdx + 1))
+  const query = params.get('query')
+  if (query !== null) return looksLikeGraphqlDocument(query)
+  const extensions = parseJsonSafe(params.get('extensions') ?? undefined)
+  return extensions.ok && isPersistedQueryExtensions(extensions.value)
+}
+
+/** Percent-decode a form-encoded GET param value (`+` = space); malformed escapes keep the raw text. */
+function decodeFormValue(raw: string): string {
+  try {
+    return decodeURIComponent(raw.replace(/\+/g, ' '))
+  } catch {
+    return raw
+  }
 }
 
 /**
@@ -352,6 +510,11 @@ export function decodeGraphqlJsonFraming(
     out.graphqlJsonInlineSpans = computeGraphqlJsonInlineSpans(parsed.value)
   }
   if (method !== 'GET') return out
+  queryEntries.forEach((entry, idx) => {
+    if (GQL_FORM_DECODED_PARAMS.has(entry.key) && entry.rawValue.includes('+')) {
+      queryEntries[idx] = { ...entry, value: decodeFormValue(entry.rawValue) }
+    }
+  })
   const varIdx = queryEntries.findIndex(e => e.key === 'variables')
   if (varIdx >= 0) {
     const parsedVars = parseJsonSafe(queryEntries[varIdx]!.value)
@@ -383,7 +546,10 @@ function buildGraphqlOpNode(
   ctx: BuildIndexCtx,
 ): SlotNode {
   const children: SlotNode[] = []
-  const baseMeta: Record<string, unknown> = { graphql: true, ...(batchIndex !== null ? { batchIndex } : {}) }
+  const baseMeta: Record<string, unknown> = {
+    graphql: true,
+    ...(batchIndex !== null ? { batchIndex } : {}),
+  }
   if (isPlainObj(env.variables)) {
     children.push(
       buildJsonSubtree(
@@ -469,8 +635,10 @@ export function buildGraphqlRawBody(graphqlRaw: NonNullable<FramingInput['graphq
       meta: { graphql: true, graphqlRaw: true, graphqlInlineArg: true },
     }, { kind: 'body_graphql_raw_arg', spanIndex: spanIdx }),
   )
-  const argsNode = registerGroup(ctx, { path: 'body.args', name: 'args', location: 'body', kind: 'object', mutable: false, children: argChildren, meta: { graphql: true, graphqlRaw: true } })
-  return registerGroup(ctx, { path: 'body', name: 'body', location: 'body', kind: 'object', mutable: false, children: [argsNode], meta: { graphql: true, graphqlRaw: true } })
+  const meta = { graphql: true, graphqlRaw: true }
+  const group = { location: 'body', kind: 'object', mutable: false } as const
+  const argsNode = registerGroup(ctx, { ...group, path: 'body.args', name: 'args', children: argChildren, meta })
+  return registerGroup(ctx, { ...group, path: 'body', name: 'body', children: [argsNode], meta: { ...meta } })
 }
 
 /** GET `?query=` document entry: one mutable slot per inline argument literal. */
@@ -492,7 +660,9 @@ export function buildGraphqlQueryArgsNode(
       meta: { graphql: true, graphqlInlineArg: true },
     }, { kind: 'query_graphql_inline_arg', entryIndex, spanIndex: spanIdx }),
   )
-  return registerGroup(ctx, { path: slotPath, name: entry.key, location: 'query', kind: 'object', mutable: false, children: argChildren, meta: { graphql: true } })
+  const meta = { graphql: true }
+  const name = entry.key
+  return registerGroup(ctx, { path: slotPath, name, location: 'query', kind: 'object', mutable: false, children: argChildren, meta })
 }
 
 // ---------------------------------------------------------------------------
@@ -527,7 +697,12 @@ export function patchGraphqlFraming(f: WireFramingState, target: SlotTarget, slo
     }
     const nextDoc = spliceGraphqlLiteral(orig.graphqlQueryText, span, nextValue)
     const nextSpans = scanGraphqlInlineLiteralSpans(nextDoc)
-    return patchQueryEntry(f, target.entryIndex, e => ({ ...e, graphqlQueryText: nextDoc, graphqlSpans: nextSpans, value: nextDoc, rawValue: encodeURIComponent(nextDoc) }))
+    // Keep the request's form style: a `+`-encoded document re-encodes spaces as `+` (never a literal `%2B`).
+    const encoded = encodeURIComponent(nextDoc)
+    const rawValue = orig.rawValue.includes('+') ? encoded.replace(/%20/g, '+') : encoded
+    return patchQueryEntry(f, target.entryIndex, e => ({
+      ...e, graphqlQueryText: nextDoc, graphqlSpans: nextSpans, value: nextDoc, rawValue,
+    }))
   }
   if (target.kind === 'body_graphql_raw_arg') {
     const raw = f.graphqlRaw

@@ -12,6 +12,7 @@
 //   5. builds a self-contained, secret-redacted Markdown fix prompt for coding agents.
 import { DISPLAY_ACRONYMS, humanizeCategoryLabel, lookupVulnTaxonomy, resolveVulnTaxonomy } from '../../../vuln-taxonomy.ts'
 import { fmtN, host } from '../format.ts'
+import type { Detail } from '../model.ts'
 import { isSensitiveHttpHeaderName, redactCredentialText, REDACTED } from '../../../secret-redaction.ts'
 
 // ---------------------------------------------------------------- tiny shape guards
@@ -769,4 +770,17 @@ export function buildFindingFixPrompt(f: FixPromptFinding, opts: FixPromptOption
   if (view.recheck && !/Verify Fix/i.test(view.recheck)) criteria.push(withPeriod(view.recheck))
   out.push(...criteria.map(c => `- [ ] ${c}`))
   return redactPromptText(out.join('\n')) + '\n'
+}
+
+// ---------------------------------------------------------------- patch approval risk
+
+type PatchRiskInput = Pick<Detail['patchProposals'][number], 'callerCompatibility' | 'dynamicRetestVerdict'>
+/** Why approving this patch needs an explicit second click (`null` = safe to approve directly). */
+export function patchApprovalRisk(p: PatchRiskInput & Partial<Pick<Detail['patchProposals'][number], 'status'>>): string | null {
+  const risks = [
+    p.status === 'withheld' ? 'Gate 6 withheld it as unverified' : '',
+    p.callerCompatibility === 'breaks_callers' ? 'it breaks legitimate callers' : '',
+    p.dynamicRetestVerdict === 'reproduced' ? 'the dynamic retest still reproduces the finding' : '',
+  ].filter(Boolean)
+  return risks.length ? `Kovo flagged this patch: ${risks.join(' and ')}.` : null
 }

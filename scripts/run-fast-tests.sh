@@ -74,6 +74,7 @@ ONLY_FILES=()
 FILES_FROM=""
 UI_MODE="exclude"
 POOL_MODE=0
+PRINT_TIMEOUTS=0
 if [[ "${KOVO_FAST_TESTS_POOL:-0}" == "1" || "${KOVO_FAST_TESTS_POOL:-}" == "true" ]]; then
   POOL_MODE=1
 fi
@@ -102,6 +103,7 @@ while [[ $# -gt 0 ]]; do
     --skip-git-cap-check) SKIP_GIT_CAP_CHECK=1; shift;;
     --ui-only) UI_MODE="only"; shift;;
     --include-ui) UI_MODE="include"; shift;;
+    --print-timeouts) PRINT_TIMEOUTS=1; SUITES_ONLY=1; shift;;
     -h|--help) sed -n '2,/^set -uo pipefail$/{/^set -uo pipefail$/!p}' "$0"; exit 0;;
     *) echo "unknown option: $1" >&2; exit 2;;
   esac
@@ -321,6 +323,7 @@ export FAST_TEST_UI_MODE="$UI_MODE"
 export FAST_TEST_UI_JOBS="${KOVO_UI_TEST_JOBS:-4}"
 export FAST_TEST_ALLOW_CHROMIUM="${KOVO_FAST_TEST_ALLOW_CHROMIUM:-0}"
 export FAST_TEST_POOL="$POOL_MODE"
+export FAST_TEST_PRINT_TIMEOUTS="$PRINT_TIMEOUTS"
 UI_PINNED_JOINED="$(printf '%s\n' "${UI_TIER_PINNED[@]}")"
 export UI_PINNED_JOINED
 
@@ -375,9 +378,24 @@ const uiJobs = Math.max(1, Math.min(jobs, Number(process.env.FAST_TEST_UI_JOBS) 
 // (parity with CI fast-tests, which installs no browser). UI-tier suites keep the real browsers.
 const allowBackendChromium = process.env.FAST_TEST_ALLOW_CHROMIUM === '1'
 const NO_CHROMIUM_SENTINEL = '/nonexistent/kovo-backend-fast-gate-has-no-chromium--move-real-browser-suites-to-tests-ui'
+// GHA runners are ~2x slower than dev hosts: CI gets 2x per-case and per-file test timeouts so a
+// slow shared runner never red-locks main on a test that passes locally. Local runs keep the fast
+// 25000ms / 55s budgets so local slow-test warnings still fire early.
+const IS_CI = process.env.CI === 'true' || process.env.GITHUB_ACTIONS === 'true'
+const CI_TIMEOUT_SCALE = IS_CI ? 2 : 1
+const CASE_TEST_TIMEOUT_MS = 25_000 * CI_TIMEOUT_SCALE
+const FILE_TIMEOUT_MS = 55_000 * CI_TIMEOUT_SCALE
 // UI suites drive real Chromium (20-80s per file): longer per-test and per-file ceilings.
-const UI_TEST_TIMEOUT_MS = 180_000
+const UI_TEST_TIMEOUT_MS = 180_000 * CI_TIMEOUT_SCALE
 const UI_FILE_TIMEOUT_MS = 600_000
+// Shared-process batch kill ceiling (scaled with the per-file budget on CI).
+const BATCH_TIMEOUT_CAP_MS = 180_000 * CI_TIMEOUT_SCALE
+if (process.env.FAST_TEST_PRINT_TIMEOUTS === '1') {
+  const budgets = { isCi: IS_CI, caseTimeoutMs: CASE_TEST_TIMEOUT_MS, fileTimeoutMs: FILE_TIMEOUT_MS }
+  Object.assign(budgets, { uiCaseTimeoutMs: UI_TEST_TIMEOUT_MS, uiFileTimeoutMs: UI_FILE_TIMEOUT_MS })
+  console.log(JSON.stringify({ ...budgets, batchTimeoutCapMs: BATCH_TIMEOUT_CAP_MS }))
+  process.exit(0)
+}
 const skipGitCapCheck = process.env.FAST_TEST_SKIP_GIT_CAP === '1' || !isDefaultTestsDir
 const shardIndexRaw = (process.env.FAST_TEST_SHARD_INDEX || '').trim()
 const shardTotalRaw = (process.env.FAST_TEST_SHARD_TOTAL || '').trim()
@@ -1571,6 +1589,7 @@ function enrichTapFailureErrors(parsed, tapText) {
 function evaluateFileExecution(file, execRes) {
   const qMap = quarantinedByFile.get(file) || new Map()
   const { parsed, err, ms, timedOut, stderrSnippet } = execRes
+  const fileTimeoutSec = Math.round((isUiTierFile(file) ? UI_FILE_TIMEOUT_MS : FILE_TIMEOUT_MS) / 1000)
   const failingCases = parsed.cases.filter(c => c.status === 'fail')
   const passingCases = parsed.cases.filter(c => c.status === 'pass')
   const skippedCases = parsed.cases.filter(c => c.status === 'skipped' || c.status === 'todo')
@@ -1595,7 +1614,7 @@ function evaluateFileExecution(file, execRes) {
       status: 'fail',
       failureType: timedOut ? 'timeout' : 'processError',
       location: file,
-      error: timedOut ? 'TIMEOUT (>55s)' : stderrSnippet || `exit ${err.code ?? 1}`,
+      error: timedOut ? `TIMEOUT (>${fileTimeoutSec}s)` : stderrSnippet || `exit ${err.code ?? 1}`,
     })
   } else if (err && unlistedFailures.length === 0 && quarantinedFailures.length === 0) {
     unlistedFailures.push({
@@ -1676,7 +1695,7 @@ function runOneRaw(file) {
   if (uiFile && process.env.PLAYWRIGHT_BROWSERS_PATH === NO_CHROMIUM_SENTINEL) extraEnv.PLAYWRIGHT_BROWSERS_PATH = undefined
   const env = buildHermeticTestEnv(sandboxDir, { extraEnv })
   const args = buildHermeticNodeTestArgs(absFile, [
-    `--test-timeout=${uiFile ? UI_TEST_TIMEOUT_MS : 25000}`,
+    `--test-timeout=${uiFile ? UI_TEST_TIMEOUT_MS : CASE_TEST_TIMEOUT_MS}`,
     '--test-force-exit',
     `--test-reporter-destination=${tapPath}`,
   ])
@@ -1685,7 +1704,7 @@ function runOneRaw(file) {
     execFile(
       process.execPath,
       args,
-      { env, timeout: uiFile ? UI_FILE_TIMEOUT_MS : 55_000, maxBuffer: 8 * 1024 * 1024 },
+      { env, timeout: uiFile ? UI_FILE_TIMEOUT_MS : FILE_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 },
       (err, stdout, stderr) => {
         const ms = Date.now() - t0
         const tapText = existsSync(tapPath) ? readFileSync(tapPath, 'utf8') : ''
@@ -1730,7 +1749,7 @@ function runBatchRaw(files, expectedTotalMs, envProfile = '') {
   const absFiles = files.map(f => resolve(testFileAbs(f)))
   const args = [
     ...buildHermeticNodeTestArgs(absFiles[0], [
-      '--test-timeout=25000',
+      `--test-timeout=${CASE_TEST_TIMEOUT_MS}`,
       '--test-force-exit',
       `--test-reporter-destination=${tapPath}`,
       `--test-reporter=${BATCH_REPORTER_PATH}`,
@@ -1738,7 +1757,7 @@ function runBatchRaw(files, expectedTotalMs, envProfile = '') {
     ]),
     ...absFiles.slice(1),
   ]
-  const timeoutMs = Math.min(180_000, 55_000 + 2 * Math.max(0, expectedTotalMs))
+  const timeoutMs = Math.min(BATCH_TIMEOUT_CAP_MS, FILE_TIMEOUT_MS + 2 * Math.max(0, expectedTotalMs))
   const t0 = Date.now()
   return new Promise(res => {
     execFile(process.execPath, args, { env, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {

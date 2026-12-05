@@ -34,7 +34,7 @@ import {
 } from './finding-proof-cards.tsx'
 import {
   buildFindingFixPrompt, classifyProofFamily, decideControlVariant, extractRateLimitProof, extractUploadPolicyProof, hopStatus, humanizeCategory,
-  KOVO_MCP_CONFIG_SNIPPET, presentFinding, reproExchangeIdFor, reproTargetOf,
+  KOVO_MCP_CONFIG_SNIPPET, patchApprovalRisk, presentFinding, reproExchangeIdFor, reproTargetOf,
 } from './finding-proof-model.ts'
 import type {
   FindingPresentation, FixPromptStep, ProofFamily, ProofPairDecision, RateLimitProof, ReproTarget, UploadPolicyProof,
@@ -440,15 +440,6 @@ const SEVERITY_OVERRIDE_OPTIONS: readonly { value: OperatorSeverityOverride; lab
 ]
 
 export type PatchProposalItem = Detail['patchProposals'][number]
-
-/** Why approving this patch needs an explicit second click (`null` = safe to approve directly). */
-export function patchApprovalRisk(p: Pick<PatchProposalItem, 'callerCompatibility' | 'dynamicRetestVerdict'>): string | null {
-  const risks = [
-    p.callerCompatibility === 'breaks_callers' ? 'it breaks legitimate callers' : '',
-    p.dynamicRetestVerdict === 'reproduced' ? 'the dynamic retest still reproduces the finding' : '',
-  ].filter(Boolean)
-  return risks.length ? `Kovo flagged this patch: ${risks.join(' and ')}.` : null
-}
 
 type PatchTagTone = 'danger' | 'warn' | 'ok' | 'neutral'
 const PATCH_TAG_CLS: Record<PatchTagTone, string> = {

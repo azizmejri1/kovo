@@ -642,7 +642,7 @@ const TOP_HIDDEN: ReadonlySet<FindingTriageBucket> = new Set<FindingTriageBucket
  * out, rows sort by effective (operator-overridden) severity, then triage bucket, then title — the Findings order.
  */
 function topFindingRows(model: ReturnType<typeof useRunModel>) {
-  const p = projectTriagedFindings(model.findings, runFindingsScopeContext(model.run, model.detail.facts))
+  const p = projectTriagedFindings(model.findings, runFindingsScopeContext(model.run, model.detail))
   const byId = new Map(p.rows.map(r => [r.finding.id, r]))
   const rows = p.rows.filter(r => !TOP_HIDDEN.has(r.bucket)).sort((a, b) =>
     ((SEV_ORDER[a.effectiveSeverity] ?? 9) - (SEV_ORDER[b.effectiveSeverity] ?? 9))

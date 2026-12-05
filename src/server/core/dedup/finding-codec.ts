@@ -7,7 +7,7 @@
  * `Finding` / `TriagedFinding` return interface for all UI and API consumers.
  */
 import type { DatabaseSync } from 'node:sqlite'
-import { findingStatuses } from '../../../domain.ts'
+import { findingSeverities, findingStatuses } from '../../../domain.ts'
 import type { CodeLocation, Finding, FindingStatus, VerificationTier } from '../../../domain.ts'
 import { normalizeFindingSeverity, normalizeFindingSeverityOverride } from '../../../findings-view.ts'
 import type {
@@ -70,6 +70,35 @@ export function operatorConfirmedFindingPredicateSql(alias?: string): string {
 }
 
 export const OPERATOR_CONFIRMED_FINDING_PREDICATE_SQL = operatorConfirmedFindingPredicateSql()
+
+const sqlList = (values: readonly string[]) => values.map(v => `'${v.replace(/'/g, "''")}'`).join(', ')
+const sqlEnumCase = (expr: string, values: readonly string[], fallback: string) =>
+  `CASE WHEN ${expr} IN (${sqlList(values)}) THEN ${expr} ELSE '${fallback}' END`
+
+/**
+ * BH1-01 — single authoritative SQL for the promoted `findings` columns, derived from the domain
+ * enums (`findingStatuses` incl. `needs_review`, `findingSeverities`, `operatorTriageStatuses`).
+ * Shared by `backfillPromotedColumns` and the `findings_sync_promoted_*` triggers so a new enum
+ * member can never be silently rewritten to the fallback by a stale hardcoded `IN (...)` list.
+ */
+export function promotedFindingColumnSql(json: string): Record<(typeof PROMOTED_FINDING_COLUMNS)[number], string> {
+  const sev = `json_extract(${json}, '$.severity')`
+  return {
+    status: sqlEnumCase(`json_extract(${json}, '$.status')`, findingStatuses, 'pending'),
+    severity: `CASE WHEN ${sev} = 'info' THEN 'informational' WHEN ${sev} IN (${sqlList(findingSeverities)}) THEN ${sev} ELSE 'medium' END`,
+    cwe: `NULLIF(trim(coalesce(json_extract(${json}, '$.cwe'), '')), '')`,
+    origin: `trim(coalesce(json_extract(${json}, '$.origin'), ''))`,
+    triage_status: sqlEnumCase(`json_extract(${json}, '$.operatorTriage.status')`, operatorTriageStatuses, 'open'),
+  }
+}
+
+/** SQL predicate: true when any promoted column of `alias` drifts from its `finding` JSON source. */
+export function promotedFindingDriftSql(alias: string, json: string): string {
+  const sql = promotedFindingColumnSql(json)
+  return PROMOTED_FINDING_COLUMNS.map(c =>
+    c === 'cwe' ? `coalesce(${alias}cwe, '') <> coalesce((${sql.cwe}), '')` : `${alias}${c} IS NULL OR ${alias}${c} <> (${sql[c]})`,
+  ).join('\n      OR ')
+}
 
 const findingStatusSet = new Set<string>(findingStatuses)
 const operatorTriageStatusSet = new Set<string>(operatorTriageStatuses)
@@ -230,6 +259,8 @@ export interface EncodedFindingUpdate {
 }
 
 export interface FindingQueryFilter {
+  /** Exact finding id(s); indexed point lookup that is never truncated by the default page cap. */
+  id?: string | readonly string[]
   status?: FindingStatus | readonly FindingStatus[]
   severity?: Finding['severity'] | readonly Finding['severity'][]
   cwe?: string
@@ -594,51 +625,9 @@ export const FindingCodec = {
    * `triage_status`) from `findings.finding` JSON for legacy pre-v10 databases.
    */
   backfillPromotedColumns(client: DatabaseSync): number {
-    const info = client.prepare(`
-      UPDATE findings
-      SET
-        status = CASE
-          WHEN json_extract(finding, '$.status') IN ('pending', 'confirmed', 'static_verified', 'dismissed', 'inconclusive')
-            THEN json_extract(finding, '$.status')
-          ELSE 'pending'
-        END,
-        severity = CASE
-          WHEN json_extract(finding, '$.severity') = 'info' THEN 'informational'
-          WHEN json_extract(finding, '$.severity') IN ('critical', 'high', 'medium', 'low', 'informational')
-            THEN json_extract(finding, '$.severity')
-          ELSE 'medium'
-        END,
-        cwe = NULLIF(trim(coalesce(json_extract(finding, '$.cwe'), '')), ''),
-        origin = trim(coalesce(json_extract(finding, '$.origin'), '')),
-        triage_status = CASE
-          WHEN json_extract(finding, '$.operatorTriage.status') IN ('open', 'confirmed_by_operator', 'accepted_risk', 'false_positive', 'fixed')
-            THEN json_extract(finding, '$.operatorTriage.status')
-          ELSE 'open'
-        END
-      WHERE
-        status IS NULL
-        OR status <> CASE
-          WHEN json_extract(finding, '$.status') IN ('pending', 'confirmed', 'static_verified', 'dismissed', 'inconclusive')
-            THEN json_extract(finding, '$.status')
-          ELSE 'pending'
-        END
-        OR severity IS NULL
-        OR severity <> CASE
-          WHEN json_extract(finding, '$.severity') = 'info' THEN 'informational'
-          WHEN json_extract(finding, '$.severity') IN ('critical', 'high', 'medium', 'low', 'informational')
-            THEN json_extract(finding, '$.severity')
-          ELSE 'medium'
-        END
-        OR coalesce(cwe, '') <> coalesce(NULLIF(trim(coalesce(json_extract(finding, '$.cwe'), '')), ''), '')
-        OR origin IS NULL
-        OR origin <> trim(coalesce(json_extract(finding, '$.origin'), ''))
-        OR triage_status IS NULL
-        OR triage_status <> CASE
-          WHEN json_extract(finding, '$.operatorTriage.status') IN ('open', 'confirmed_by_operator', 'accepted_risk', 'false_positive', 'fixed')
-            THEN json_extract(finding, '$.operatorTriage.status')
-          ELSE 'open'
-        END
-    `).run()
+    const sql = promotedFindingColumnSql('finding')
+    const sets = PROMOTED_FINDING_COLUMNS.map(c => `${c} = (${sql[c]})`).join(',\n        ')
+    const info = client.prepare(`UPDATE findings SET ${sets} WHERE ${promotedFindingDriftSql('', 'finding')}`).run()
     return Number(info.changes ?? 0)
   },
 
@@ -725,6 +714,7 @@ export const FindingCodec = {
       conditions.push(`${column} IN (${values.map(() => '?').join(', ')})`)
       params.push(...values)
     }
+    pushIn('id', filter.id)
     pushIn('status', filter.status)
     pushIn('severity', filter.severity)
     pushIn('triage_status', filter.triageStatus)

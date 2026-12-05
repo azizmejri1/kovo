@@ -322,7 +322,11 @@ export function createFindingSink(deps: FindingSinkDeps): FindingSink {
     }
     const findingId = outcome.findingId ?? randomUUID()
     const idempotent = outcome.kind === 'matrix_tenancy' || outcome.kind === 'corroborated'
-    if (idempotent && storage.queryFindings(run.id).some(f => f.id === findingId)) {
+    // BH1-13: direct `(run_id, id)` lookup incl. superseded rows (never the 500-row default page).
+    if (
+      idempotent &&
+      storage.queryFindings(run.id, { id: findingId, includeSuperseded: true, limit: 1 }).length > 0
+    ) {
       return { findingId, created: false }
     }
     const { attribution, operationKey } = resolveFindingAttribution(deps, outcome)

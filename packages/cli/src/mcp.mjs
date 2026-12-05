@@ -12,7 +12,7 @@ import {
   findReplaySpec,
   findingDetail,
   formatFixPrompt,
-  isVerifiedFinding,
+  isReportableFinding,
   redactText,
   retestHistory,
   summarizeFinding,
@@ -208,7 +208,8 @@ async function toolListFindings(ctx, conn, raw) {
   const all = Array.isArray(data?.findings) ? data.findings.filter(Boolean) : []
   const threshold = minSeverity ? SEVERITY_RANK[minSeverity] : -1
   const matching = all
-    .filter(f => status === 'all' || (isVerifiedFinding(f) && !f.supersededByFindingId))
+    // BH1-03: superseded duplicates never list; default mode also drops operator-suppressed rows (run headline set).
+    .filter(f => (status === 'all' ? !f.supersededByFindingId : isReportableFinding(f)))
     .filter(f => SEVERITY_RANK[effectiveSeverity(f)] >= threshold)
     .sort((x, y) => SEVERITY_RANK[effectiveSeverity(y)] - SEVERITY_RANK[effectiveSeverity(x)])
   const findings = matching.slice(0, limit).map(f => summarizeFinding(f, data, runId))

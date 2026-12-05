@@ -2,7 +2,7 @@
 // snapshot (memoised in `useRunModel()`). Views read from here instead of
 // re-deriving. Everything is real data; no links are invented.
 import type { RunDetail } from '../run-state.ts'
-import { normalizeFindingSeverity, projectRunFindings, runFindingsScopeContext } from '../../findings-view.ts'
+import { isCurrentGoalRevisionFinding, normalizeFindingSeverity, projectRunFindings, runFindingsScopeContext } from '../../findings-view.ts'
 import type { CanonicalSeverity, FindingsView } from '../../findings-view.ts'
 import { openLeadCount, projectRunLeads } from '../../report-summary.ts'
 import type { RunLead } from '../../report-summary.ts'
@@ -70,16 +70,8 @@ export interface Verdict {
 
 export function buildVerdict(d: Detail, findings: readonly FindingRow[], interrupted: boolean): Verdict {
   const r = d.run
-  const approvedSet = new Set(r.approved ?? [])
-  const approvedOrigins = (r.candidates ?? []).filter(c => approvedSet.has(c.id)).map(c => c.origin)
-  const hasScope = approvedOrigins.length > 0 || (r.scopeRevision ?? 0) > 0
-  const runExt = r as Run & { authOrigins?: string[]; assetOrigins?: string[] }
-  const provenanceAllowedOrigins = [...(runExt.authOrigins ?? []), ...(runExt.assetOrigins ?? [])]
-  const taintedFactIds = (d.facts ?? []).filter(f => f.tainted).map(f => f.id)
-  const view = projectRunFindings(findings, {
-    ...(hasScope ? { approvedOrigins, approvedAssetIds: approvedSet, provenanceAllowedOrigins } : {}),
-    ...(taintedFactIds.length ? { taintedFactIds } : {}),
-  })
+  // Same scope context as every other run surface (uncapped `taintedFactIds`, BH1-06).
+  const view = projectRunFindings(findings, runFindingsScopeContext(r, d))
   const c = view.counts
   const leads = buildRunLeads(d, view)
   const openLeads = openLeadCount(leads)
@@ -234,7 +226,7 @@ function buildQueue(
   }
   // Open unverified leads backed by a finding row land in Review (same projection as every count).
   const findingById = new Map(findings.map(f => [f.id, f]))
-  for (const lead of buildRunLeads(d, projectRunFindings(findings, runFindingsScopeContext(d.run, d.facts)))) {
+  for (const lead of buildRunLeads(d, projectRunFindings(findings, runFindingsScopeContext(d.run, d)))) {
     const f = lead.state === 'open' && lead.findingId ? findingById.get(lead.findingId) : undefined
     if (!f) continue
     base.review.push({
@@ -533,7 +525,7 @@ export function buildRunModel(d: Detail, now = Date.now()): RunModel {
   const byId = <T extends { id: string }>(xs: readonly T[]) => new Map(xs.map(x => [x.id, x]))
   const push = <K, V>(m: Map<K, V[]>, k: K, v: V) => { const a = m.get(k); if (a) a.push(v); else m.set(k, [v]) }
   const allFindings = d.findings
-  const findings = allFindings.filter(f => !f.supersededByFindingId)
+  const findings = allFindings.filter(f => !f.supersededByFindingId && isCurrentGoalRevisionFinding(f, d.run.goalRevision))
   const findingById = byId(allFindings)
   const workerById = byId(d.assignments)
   const stepById = byId(d.chainSteps)
