@@ -1641,43 +1641,28 @@ test('Check 10: C11/C12 — prove_hypothesis schema <-> prompt rule parity and t
   assert.deepEqual(registered, PROVE_HYPOTHESIS_PI_TOOL, 'OPTION7_PI_TOOLS must register the adapter-owned prove_hypothesis declaration verbatim')
   const declared = new Set(OPTION7_PI_TOOLS.map(t => t.name))
   const proofTurn = ['http_send', 'verify_chain', 'submit_verify_script', 'complete']
-  for (const env of [{}, { KOVO_STATIC_TOOL_SURFACE: '1' }]) {
-    for (const t of expandOption7ToolSurface(proofTurn, env)) assert.ok(declared.has(t), `surface tool ${t} must be declared in OPTION7_PI_TOOLS`)
+  for (const t of expandOption7ToolSurface(proofTurn)) assert.ok(declared.has(t), `surface tool ${t} must be declared in OPTION7_PI_TOOLS (else models.stream silently drops it)`)
+  for (const t of [[], ['complete'], proofTurn, ['verify_chain'], ['submit_verify_script', 'complete']]) {
+    assert.deepEqual(expandOption7ToolSurface(t), expandOption7ToolNames(t), 'surface == live-turn-driver expansion')
   }
-  for (const t of expandOption7ToolSurface(proofTurn, { KOVO_STATIC_TOOL_SURFACE: '1', KOVO_PROVE_HYPOTHESIS_V1: '1' })) {
-    assert.ok(declared.has(t), `flagged surface tool ${t} must be declared in OPTION7_PI_TOOLS (else models.stream silently drops it)`)
-  }
-  for (const t of [[], ['complete'], proofTurn, ['verify_chain'], ['submit_verify_script', 'complete']]) assert.deepEqual(expandOption7ToolSurface(t, {}), expandOption7ToolNames(t), 'default surface == live-turn-driver companion expansion')
 })
 
-test('Check 11: C11 — end-to-end prove_hypothesis exposure: live-turn-driver tool schemas AND the asset-owner system prompt follow KOVO_PROVE_HYPOTHESIS_V1 (default-OFF)', () => {
+test('Check 11: C11 — end-to-end prove_hypothesis exposure: live-turn-driver tool schemas AND the asset-owner system prompt both carry prove_hypothesis on one static proof surface', () => {
   const proofTurn = ['http_send', 'verify_chain', 'mint_canary', 'submit_verify_script', 'complete']
   const asset = { assetId: 'asset_c11', category: 'tenancy', title: 't', origins: ['http://127.0.0.1:47001'], routes: [], principals: [], invariants: [], crossServiceSecretFlows: [], asymmetryCount: 0, score: 1 }
   const render = (): string => renderAssetOwnerSystemPrompt({ asset, principals: [], allowedOrigins: ['http://127.0.0.1:47001'] } as unknown as Parameters<typeof renderAssetOwnerSystemPrompt>[0])
-  const keys = ['KOVO_PROVE_HYPOTHESIS_V1', 'KOVO_STATIC_TOOL_SURFACE'] as const
-  const saved = keys.map(k => process.env[k])
-  const withEnv = <T>(env: Partial<Record<(typeof keys)[number], string>>, fn: () => T): T => {
-    for (const k of keys) { if (env[k] === undefined) delete process.env[k]; else process.env[k] = env[k] }
-    try { return fn() } finally { keys.forEach((k, i) => { if (saved[i] === undefined) delete process.env[k]; else process.env[k] = saved[i] }) }
-  }
-  for (const env of [{ KOVO_PROVE_HYPOTHESIS_V1: '1' }, { KOVO_PROVE_HYPOTHESIS_V1: '1', KOVO_STATIC_TOOL_SURFACE: '1' }]) {
-    withEnv(env, () => {
-      const offered = option7ActiveTools(proofTurn)
-      assert.deepEqual(offered.find(t => t.name === PROVE_HYPOTHESIS_TOOL), PROVE_HYPOTHESIS_PI_TOOL, `(a) ${JSON.stringify(env)}: live-turn-driver must send the prove_hypothesis schema`)
-      assert.ok(render().includes(PROVE_HYPOTHESIS_PROMPT_RULE), `(b) ${JSON.stringify(env)}: system prompt must carry the prove_hypothesis rule`)
-      assert.equal(render(), render(), 'messages[0] stays byte-stable across renders')
-      assert.deepEqual(option7ActiveTools(['submit_whitebox_hypotheses']).map(t => t.name), ['submit_whitebox_hypotheses'], 'one-shot planner turns never gain proof tools')
-      assert.deepEqual(option7ActiveTools([]), [], 'empty tool turns offer no schemas')
-    })
-  }
-  withEnv({ KOVO_STATIC_TOOL_SURFACE: '1' }, () => {
-    const perTurn = [['http_send', 'verify_chain'], ['http_send', 'submit_verify_script'], proofTurn].map(t => option7ActiveTools(t).map(x => x.name).filter(n => !['http_send', 'mint_canary', 'complete'].includes(n)).sort())
-    for (const s of perTurn) assert.deepEqual(s, perTurn[0], 'static surface: proof tools never churn between turns')
-    assert.ok(!perTurn[0]!.includes(PROVE_HYPOTHESIS_TOOL), 'static surface alone never offers prove_hypothesis')
-  })
-  withEnv({}, () => {
-    assert.ok(!option7ActiveTools(proofTurn).some(t => t.name === PROVE_HYPOTHESIS_TOOL), '(c) default-OFF: no prove_hypothesis schema')
-    assert.ok(!render().includes(PROVE_HYPOTHESIS_TOOL), '(c) default-OFF: no prove_hypothesis prompt mention')
-    assert.deepEqual(option7ActiveTools(proofTurn).map(t => t.name), OPTION7_PI_TOOLS.filter(t => [...proofTurn, 'inspect_exchange', 'verify_claim', 'prove_boundary', 'run_experiment'].includes(t.name)).map(t => t.name), 'default-OFF surface unchanged')
-  })
+  const offered = option7ActiveTools(proofTurn)
+  const offeredProve = offered.find(t => t.name === PROVE_HYPOTHESIS_TOOL)
+  assert.deepEqual(offeredProve, PROVE_HYPOTHESIS_PI_TOOL, '(a) live-turn-driver must send the prove_hypothesis schema')
+  assert.ok(render().includes(PROVE_HYPOTHESIS_PROMPT_RULE), '(b) system prompt must carry the prove_hypothesis rule')
+  assert.equal(render(), render(), 'messages[0] stays byte-stable across renders')
+  assert.deepEqual(option7ActiveTools(['submit_whitebox_hypotheses']).map(t => t.name), ['submit_whitebox_hypotheses'], 'one-shot planner turns never gain proof tools')
+  assert.deepEqual(option7ActiveTools([]), [], 'empty tool turns offer no schemas')
+  const perTurn = [['http_send', 'verify_chain'], ['http_send', 'submit_verify_script'], proofTurn].map(t => option7ActiveTools(t).map(x => x.name).filter(n => !['http_send', 'mint_canary', 'complete'].includes(n)).sort())
+  for (const s of perTurn) assert.deepEqual(s, perTurn[0], 'static surface: proof tools never churn between turns')
+  const proofSurface = [...proofTurn, 'inspect_exchange', 'verify_claim', 'prove_boundary', 'run_experiment', PROVE_HYPOTHESIS_TOOL]
+  assert.deepEqual(
+    option7ActiveTools(proofTurn).map(t => t.name), OPTION7_PI_TOOLS.filter(t => proofSurface.includes(t.name)).map(t => t.name),
+    'static surface = requested tools + every proof companion + prove_hypothesis',
+  )
 })

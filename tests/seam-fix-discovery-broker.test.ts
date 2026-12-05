@@ -87,10 +87,10 @@ function recordLedger(runId: string, url: string, method: string, disposition: '
 }
 
 describe('discovery/broker seam wiring', () => {
-  test('KOVO_ROUTE_IR_V2 accepts 1/true/on/yes and repo-relative code locations never double the mount prefix', () => {
-    for (const on of ['1', 'true', 'TRUE', 'on', 'yes', ' Yes ']) assert.equal(codeRoutesProviders({ root: '/r' }, { KOVO_ROUTE_IR_V2: on }).length, 1, on)
-    for (const off of ['0', 'off', 'no', '', 'enabled']) assert.equal(codeRoutesProviders({ root: '/r' }, { KOVO_ROUTE_IR_V2: off }).length, 0, off)
-    assert.equal(codeRoutesProviders({}, { KOVO_ROUTE_IR_V2: '1' }).length, 0, 'no repository source -> no provider')
+  test('code-routes registers whenever a repository source exists and repo-relative code locations never double the mount prefix', () => {
+    assert.equal(codeRoutesProviders({ root: '/r' }).length, 1, 'repo root -> provider')
+    assert.equal(codeRoutesProviders({ files: new Map() }).length, 1, 'in-memory sources -> provider')
+    assert.equal(codeRoutesProviders({}).length, 0, 'no repository source -> no provider')
 
     const loc = repoRelativeCodeLocation(`${MOUNT}/apps/web/app/api/route.ts`, ['acme/api', MOUNT])
     assert.deepEqual(loc, { repo: MOUNT, file: 'apps/web/app/api/route.ts' })
@@ -100,8 +100,7 @@ describe('discovery/broker seam wiring', () => {
     assert.equal(repoQualifiedPath(unmounted), 'packages/server/main.ts')
   })
 
-  test('in-memory sourceFiles satisfy the repo requirement and the SPI returns its merged delta', async t => {
-    withEnv(t, 'KOVO_ROUTE_IR_V2', 'true')
+  test('in-memory sourceFiles satisfy the repo requirement and the SPI returns its merged delta', async () => {
     const summary = await runPhase0DiscoverySpi({
       runId: 'seam-spi', origins: [ORIGIN], broker: new RequestBroker({ resolve: async () => [] }), grant: grantFor([ORIGIN]),
       signal: new AbortController().signal, maxRequests: 0, sourceFiles: new Map([[`${MOUNT}/cmd/server/main.go`, GIN_MAIN]]),
@@ -145,7 +144,6 @@ describe('discovery/broker seam wiring', () => {
   })
 
   test('Phase-0 persists RouteGuardIR + ledger surface BEFORE completion, repo-relative codeLocations, AST tRPC bases + APQ hashes', async t => {
-    withEnv(t, 'KOVO_ROUTE_IR_V2', 'on')
     const reposDir = makeTempDir(t, 'seam-repos-')
     writeTree(reposDir, {
       [`${MOUNT}/cmd/server/main.go`]: GIN_MAIN,

@@ -148,17 +148,13 @@ test('cassette unit: record -> playback round-trip, origin port normalization, s
   }
 })
 
-// Pre-flip cassettes (no manifest `recallProfile`) replay on the classic investigator flow (`KOVO_V10_LEAD_MARKET=0`);
-// `recallProfile: 'v10-default-on'` cassettes replay with every Recall v10 flag unset in `recall-default-on-replay.test.ts`.
+// Pre-flip cassettes (no manifest `recallProfile`) replay through the production pipeline (the classic-investigator
+// opt-out is retired: the Lead Market is unconditional), asserting the shared confirmed / FP floors only;
+// `recallProfile: 'v10-default-on'` cassettes replay with every Recall env flag unset in `recall-default-on-replay.test.ts`.
 for (const cassette of discoverCassettes().filter(c => c.profile === 'legacy-investigator')) {
   const { manifest, label } = cassette
   test(`cassette replay: ${label} (${manifest?.app ?? 'unknown'})`, async () => {
     assert.ok(manifest, `missing manifest in ${label}`)
-    const out = await replayCassetteThroughExecution(cassette.path, manifest, cassette.profile)
-    if (manifest.app === 'paygrid' && manifest.mode === 'white-box') {
-      const wbPlanEv = out.events.find(e => e.kind === 'v9.option7.wb_plan')
-      assert.ok(wbPlanEv && Number(wbPlanEv.detail?.hypothesesCount ?? 0) >= 1, 'expected wb_plan cassette replay to emit >=1 hypothesis')
-      assert.ok(out.inlineKernelConfirmedSpecs >= 1, 'expected kernel-verified CompositeProofReceipt in ReplaySpecs')
-    }
+    await replayCassetteThroughExecution(cassette.path, manifest, cassette.profile)
   })
 }

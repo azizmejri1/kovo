@@ -30,6 +30,7 @@ import { buildV9LiveSeam, createV9KernelVerifier, type V9LiveMetrics, type V9Liv
 import { createV9CoverageLedger } from '../src/server/engine/live-seam-helpers.ts'
 import { runOption7V9Engine, type InvestigatorAction } from '../src/server/engine/option7-coordinator.ts'
 import { executeInvestigatorAction, type Option7ToolContext } from '../src/server/engine/option7-tools.ts'
+import { PROVE_HYPOTHESIS_PROMPT_RULE } from '../src/server/engine/option7-prove-hypothesis.ts'
 import { renderAssetOwnerSystemPrompt } from '../src/server/engine/prompt-views.ts'
 import { buildProofSynthesisUserBrief, isLeadEligibleForEscalation } from '../src/server/engine/proof-synthesizer.ts'
 import { seedHostMintLedgerFromGrant } from '../src/server/verify/inline/live-tenancy-verifier.ts'
@@ -415,7 +416,7 @@ test('128-bit kovo_tc_ canaries seed the host mint ledger, prompts require termi
     principals: [], allowedPrincipalIds: ['anon', 'org_b_owner'], allowedOrigins: ['http://127.0.0.1:3000'],
   })
   assert.ok(sysPrompt.includes('"terminalExchangeId":"ex_N"') && sysPrompt.includes('never anon'))
-  assert.ok(sysPrompt.includes('"oracle":"tenancy_canary"') && sysPrompt.includes('"oracle":"intra_tenant_rbac_bfla"'))
+  assert.ok(sysPrompt.includes(PROVE_HYPOTHESIS_PROMPT_RULE) && !sysPrompt.includes('"oracle":"tenancy_canary"'), 'authz differentials route to prove_hypothesis, never a hand-stitched verify_chain recipe')
 
   const brief = buildProofSynthesisUserBrief({
     lead: {

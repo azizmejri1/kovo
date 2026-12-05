@@ -1,5 +1,5 @@
 /**
- * `code-routes` discovery provider (stage `static`, Council 9 Wave 2A) — default OFF behind `KOVO_ROUTE_IR_V2=1`.
+ * `code-routes` discovery provider (stage `static`, Council 9 Wave 2A) — always registered when a repository is attached.
  *
  * Thin hook over `extractRouteGuardIR` (`../route-ir/index.ts`): projects the unified `RouteGuardIR` records of
  * the run's repository (in-memory `StaticWorkspaceSnapshot` sources when available, else a bounded walk of the
@@ -9,8 +9,8 @@
  *
  * Origin attribution mirrors `program-graph`: records are attributed only to a single approved origin; multi- or
  * zero-origin targets report the unattributed count as truncation telemetry. Extraction ceilings are forwarded
- * as structured truncation records. With the flag off, `codeRoutesProviders` returns no provider, so default
- * Phase-0 discovery is byte-for-byte unchanged. `1|true|on|yes` (case-insensitive) enable the flag.
+ * as structured truncation records. Without a repository source (black-box scans), `codeRoutesProviders` returns
+ * no provider.
  */
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
 import type { SurfaceParamLocation } from '../../probes/context.ts'
@@ -29,8 +29,6 @@ import type {
 import { canonicalHttpOrigin } from './env.ts'
 
 const CODE_ROUTES_PROVIDER_ID = 'code-routes'
-const ROUTE_IR_V2_FLAG = 'KOVO_ROUTE_IR_V2'
-const ROUTE_IR_V2_ON_RE = /^(?:1|true|on|yes)$/i
 
 const SLOT_LOCATION: Readonly<Record<RouteIRParamLocation, SurfaceParamLocation>> = { path: 'path', query: 'query', body: 'json', input: 'json' }
 
@@ -85,11 +83,11 @@ function createCodeRoutesProvider(source: CodeRoutesSource): DiscoveryProvider {
 }
 
 /**
- * Extra discovery providers contributed by the route IR: `[code-routes]` only when `KOVO_ROUTE_IR_V2` is on and a
- * repository source is attached, else `[]` (default behavior unchanged).
+ * Extra discovery providers contributed by the route IR: `[code-routes]` whenever a repository source is attached,
+ * else `[]` (no repo mounted → nothing to extract).
  */
-export function codeRoutesProviders(source: CodeRoutesSource, env: Readonly<Record<string, string | undefined>> = process.env): DiscoveryProvider[] {
-  if (!ROUTE_IR_V2_ON_RE.test((env[ROUTE_IR_V2_FLAG] ?? '').trim()) || (!source.files && !source.root)) return []
+export function codeRoutesProviders(source: CodeRoutesSource): DiscoveryProvider[] {
+  if (!source.files && !source.root) return []
   return [createCodeRoutesProvider(source)]
 }
 

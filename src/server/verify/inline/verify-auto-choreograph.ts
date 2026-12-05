@@ -3,7 +3,6 @@
  * Protocol-agnostic (REST, tRPC, GraphQL, Next.js Server Actions, JSON-RPC) choreography invoked by `HostTranscriptAdjudicator`.
  */
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
-import { isDefaultOnFlagEnabled } from '../../core/fx/runtime-env.ts'
 import { resolveCanonicalArm, type HostExchangeFact, type HostFactLog } from '../../host-fact-log.ts'
 import { buildEvidenceFactGraph, type HostCanaryMintRecord, type IntraTenantRolePremise, type RawFactExchangeInput } from '../../kernel/index.ts'
 import { assessCapabilityDominance, buildCapabilityLattice } from '../../kernel/support/capability-lattice.ts'
@@ -14,10 +13,6 @@ import { parseJsonSafe, type V11IntraTenantRbacClaim, type V11OracleClaim } from
 import { isCleanEmptyQueryGet, mintHostTenancyCanary, orderByEntityFitness, walkJsonBfs } from './live-tenancy-baseline-helpers.ts'
 import { findReusablePrivilegedControl, privilegedReplayWithConflictRetry } from './priv-control-reuse.ts'
 import { probeBoundaryOverSender, type ProbeBoundaryOverSenderResult, type ProbeBoundarySpec } from './probe-boundary-macro.ts'
-
-export const KOVO_V11_CONTROL_CHOREOGRAPHY_ENV = 'KOVO_V11_CONTROL_CHOREOGRAPHY'
-/** Default-ON (Layer 1 + Layer 2 certified); `KOVO_V11_CONTROL_CHOREOGRAPHY=0|false|off|no` opts out. */
-export function isV11ControlChoreographyEnabled(env: Readonly<Record<string, string | undefined>> = process.env): boolean { return isDefaultOnFlagEnabled(env[KOVO_V11_CONTROL_CHOREOGRAPHY_ENV]) }
 
 export interface ChoreographRequest {
   readonly role: ExperimentArmRole; readonly origin: string; readonly method: string; readonly path: string
@@ -757,7 +752,10 @@ export async function runChoreographedAdjudication(params: RunChoreographedAdjud
 export type LiveChoreographTransport = (req: { readonly origin: string; readonly method: string; readonly path: string; readonly headers: Readonly<Record<string, string>>; readonly body?: string; readonly principalId?: string }) => Promise<{ readonly status: number; readonly exchangeId: string; readonly headers?: Readonly<Record<string, string>>; readonly bodyText?: string }>
 export interface LiveChoreographRoute { readonly origin: string; readonly method: string; readonly pathTemplate: string; readonly isMutation?: boolean; readonly isAuthInfra?: boolean }
 export interface LiveChoreographRecordedExchange { readonly exchangeId: string; readonly responseHeaders?: Readonly<Record<string, string>>; readonly responseBody?: string; readonly responseJson?: unknown }
-export interface LiveChoreographySeamParams { readonly transport: LiveChoreographTransport; readonly recordedExchanges: readonly LiveChoreographRecordedExchange[]; readonly routes?: readonly LiveChoreographRoute[]; readonly isRunStop: (err: unknown) => boolean; readonly env?: Readonly<Record<string, string | undefined>> }
+export interface LiveChoreographySeamParams {
+  readonly transport: LiveChoreographTransport; readonly recordedExchanges: readonly LiveChoreographRecordedExchange[]
+  readonly routes?: readonly LiveChoreographRoute[]; readonly isRunStop: (err: unknown) => boolean
+}
 export interface LiveChoreographyArgs { readonly sendAsPersona: ChoreographSendAsPersona; readonly privilegedWitnessCandidates: readonly ExperimentArm[]; readonly probeBoundary: (spec: ProbeBoundarySpec) => Promise<ProbeBoundaryOverSenderResult> }
 export interface LiveChoreographySeam { argsFor(terminalExchangeId: string, origin: string, oracleId: string, terminalPath?: string): LiveChoreographyArgs | null }
 
@@ -788,7 +786,6 @@ export function createLiveChoreographySeam(params: LiveChoreographySeamParams): 
   }
   return {
     argsFor(terminalExchangeId, origin, oracleId, terminalPath) {
-      if (!isV11ControlChoreographyEnabled(params.env ?? process.env)) return null
       const key = `${terminalExchangeId}|${oracleId}`; if (done.has(key)) return null; done.add(key)
       return { sendAsPersona, privilegedWitnessCandidates: selectLiveWitnessCandidates(params.routes, origin, terminalPath), probeBoundary: spec => probeBoundaryOverSender(spec, sendAsPersona, err => !(err instanceof ChoreographStepUnsent)) }
     },

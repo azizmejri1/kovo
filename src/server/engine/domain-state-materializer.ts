@@ -26,7 +26,6 @@
 import { createHash } from 'node:crypto'
 import { withAbort } from '../boundary/transport/wire-helpers.ts'
 import type { CredentialProvenanceStore, DerivedCredentialKind, DerivedCredentialTransport } from '../core/auth/credential-provenance.ts'
-import { isDefaultOnFlagEnabled } from '../core/fx/runtime-env.ts'
 import { resolveWorldBuilderWallClockCap, WORLD_BUILDER_WALL_CLOCK_STOP_REASON, type ResolvedWorldBuilderWallClockCap } from '../run-safety-budgets.ts'
 import { mintHostTenancyCanary } from '../verify/inline/live-tenancy-baseline-helpers.ts'
 import { getRunCanaryRegistry } from './entity-factory.ts'
@@ -36,12 +35,6 @@ import { normalizePathTemplate } from './negative-knowledge.ts'
 import { extractMintedCandidates, isPlainRecord, type GridCapabilityTransport, type MintedCandidate } from './option7-helpers.ts'
 import type { PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
-
-export const KOVO_V11_WORLD_BUILDER_ENV = 'KOVO_V11_WORLD_BUILDER'
-/** Default-ON (Layer 1 + Layer 2 certified): Stage 0.5 live setup traffic runs unless `KOVO_V11_WORLD_BUILDER=0|false|off|no` opts out. */
-export function isV11WorldBuilderEnabled(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
-  return isDefaultOnFlagEnabled(env[KOVO_V11_WORLD_BUILDER_ENV])
-}
 
 export interface WorldSetupRequest {
   readonly origin: string; readonly method: string; readonly path: string; readonly headers: Readonly<Record<string, string>>

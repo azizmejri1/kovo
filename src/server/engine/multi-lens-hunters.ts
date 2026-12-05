@@ -37,9 +37,10 @@ import type { CodeObservation, ExecutableLeadInput, LeadOracleKind } from './lea
 import { NON_HTTP_OPERATION_RE, normalizeHunterOperation, PARAM_SEGMENT_RE, paramAgnosticPath, parseWireDossier, trimmedStr as str, VALID_LEAD_ORACLES as VALID_ORACLES } from './lead-operation-binding.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import { canonicalOperationTemplate } from '../core/url/operation-suffix.ts'
+import { settleTurnResults } from './live-transcript-writer.ts'
 import type { Option7SurfaceTurnRequest } from './live-turn-driver.ts'
 import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinator.ts'
-import { isProveHypothesisOffered, PROVE_HYPOTHESIS_TOOL } from './option7-prove-hypothesis.ts'
+import { PROVE_HYPOTHESIS_TOOL } from './option7-prove-hypothesis.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import { consumeSourceCallSlot, createSourceCallBudgetState, isSourceCallTool, recordSourceBudgetWireProgress, sourceCallSignature } from './source-call-budgets.ts'
 import type { SpendController } from './spend-controller.ts'
@@ -69,15 +70,6 @@ export const HUNTER_SOURCE_TOOL_NAMES: readonly string[] = ['read_source', 'grep
  * Full-duplex live wire / verification tools a hunter may call alongside source tools (intersected with what the run's
  * live executor offers), so a hunter that traces a high-confidence handler can probe + verify it while the code is hot.
  */
-/**
- * Full-duplex hunters (C3-P1 S5): `KOVO_V11_FULL_DUPLEX_HUNTERS=1` (or the engine's `fullDuplexHunters` dep) hands hunters
- * the run's live executor. Default-OFF until the Layer 1 + Layer 2 flip gates pass on the merged tree (AGENTS.md "Live
- * Public + UI Dogfood Gate"): it makes hunters send live wire traffic concurrently with the investigator drain.
- */
-export const KOVO_V11_FULL_DUPLEX_HUNTERS_ENV = 'KOVO_V11_FULL_DUPLEX_HUNTERS'
-export function isFullDuplexHuntersEnabled(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
-  return ['1', 'true', 'on', 'yes'].includes((env[KOVO_V11_FULL_DUPLEX_HUNTERS_ENV] ?? '').trim().toLowerCase())
-}
 export const HUNTER_LIVE_TOOL_NAMES: readonly string[] = ['http_send', 'inspect_exchange', 'mint_canary', 'check_canary', 'run_experiment', 'verify_claim', 'verify_chain', 'prove_boundary', PROVE_HYPOTHESIS_TOOL, 'race_burst', 'browser_verify']
 const HUNTER_LIVE_VERDICT_TOOLS: ReadonlySet<string> = new Set(['verify_claim', 'verify_chain', 'prove_boundary', PROVE_HYPOTHESIS_TOOL])
 
@@ -85,12 +77,15 @@ const HUNTER_LIVE_VERDICT_TOOLS: ReadonlySet<string> = new Set(['verify_claim', 
  * Live tools a run can actually execute for full-duplex hunters: the offered investigator tools, `verify_claim` /
  * `run_experiment` only with their host handlers, `prove_boundary` wherever its verdict hosts (`verify_chain` /
  * `submit_verify_script`) are offered (it is their 1-call host-choreographed companion), and `prove_hypothesis` beside a
- * verdict host when its Proof Compiler host is wired and `KOVO_PROVE_HYPOTHESIS_V1` offers it. Hunter turns request this
+ * verdict host when its Proof Compiler host is wired. Hunter turns request this
  * exact set with `expand: false`, so the model never sees a tool the hunter cannot execute.
  */
-export function offeredHunterLiveTools(activeToolNames: readonly string[], handlers: { readonly verifyClaim?: boolean; readonly runExperiment?: boolean; readonly proveHypothesis?: boolean } = {}, env: Readonly<Record<string, string | undefined>> = process.env): string[] {
+export function offeredHunterLiveTools(
+  activeToolNames: readonly string[],
+  handlers: { readonly verifyClaim?: boolean; readonly runExperiment?: boolean; readonly proveHypothesis?: boolean } = {},
+): string[] {
   const hostsProof = activeToolNames.includes('verify_chain') || activeToolNames.includes('submit_verify_script')
-  const proveHypothesis = hostsProof && handlers.proveHypothesis === true && isProveHypothesisOffered(env)
+  const proveHypothesis = hostsProof && handlers.proveHypothesis === true
   const offered = new Set([...activeToolNames, 'inspect_exchange', ...(handlers.verifyClaim ? ['verify_claim'] : []), ...(handlers.runExperiment ? ['run_experiment'] : []), ...(hostsProof ? ['prove_boundary'] : []), ...(proveHypothesis ? [PROVE_HYPOTHESIS_TOOL] : [])])
   return HUNTER_LIVE_TOOL_NAMES.filter(t => offered.has(t))
 }
@@ -486,6 +481,13 @@ interface HunterSessionLimits {
   readonly quietBase: number
 }
 
+/** Default durable-transcript result for a turn action that never ran (run stopped, or the tool was not offered). */
+function notExecutedResult(tool: string, toolNames: readonly string[]): string {
+  return toolNames.includes(tool)
+    ? JSON.stringify({ ok: false, errorCode: 'NOT_EXECUTED', tool, message: 'The hunter session stopped before this call ran.' })
+    : JSON.stringify({ ok: false, errorCode: 'TOOL_NOT_OFFERED', tool, offeredTools: toolNames })
+}
+
 /** Run one uncuffed multi-turn hunter session until it settles, stalls, or the run budget stops it. */
 async function runHunterSession(spec: SessionSpec, input: MultiLensHuntInput, toolNames: readonly string[], limits: HunterSessionLimits): Promise<{ leads: ExecutableLeadInput[]; observations: CodeObservation[]; summary: HunterSessionSummary }> {
   const leads: ExecutableLeadInput[] = [], observations: CodeObservation[] = []
@@ -503,25 +505,31 @@ async function runHunterSession(spec: SessionSpec, input: MultiLensHuntInput, to
     if (stop !== null) { stopReason = stop; break }
     let actions: readonly InvestigatorAction[]
     try {
-      const turnRequest: Option7SurfaceTurnRequest = { asset: spec.asset, branchId: `hunter_${spec.sessionId}`, turn: turns + 1, messages: [...messages], toolNames, role: 'tactical', expand: false } // exact executable set
+      // Exact executable set; this session executes the returned actions and settles their real (durable) results.
+      const turnRequest: Option7SurfaceTurnRequest = {
+        asset: spec.asset, branchId: `hunter_${spec.sessionId}`, turn: turns + 1, messages: [...messages], toolNames,
+        role: 'tactical', expand: false, settlesResults: true,
+      }
       actions = await input.turnDriver(turnRequest)
     } catch (err) { stopReason = 'driver_error'; error = errText(err, 180); break }
     turns += 1
+    // Durable transcript: every action of this turn is recorded with the result it actually produced (default: not executed).
+    const turnResults: string[] = actions.map(a => notExecutedResult(a.tool, toolNames))
     // Cancelled / budget-stopped while the turn was in flight: never execute its actions against a finished run.
     const postTurnStop = stopReasonOf(input, limits.phase)
-    if (postTurnStop !== null) { stopReason = postTurnStop; break }
+    if (postTurnStop !== null) { stopReason = postTurnStop; settleTurnResults(actions, turnResults); break }
     const unoffered = actions.filter(a => !toolNames.includes(a.tool)).length
     notOfferedCalls += unoffered
     // A turn with zero offered calls settles the session (counted, never silent); mixed turns answer each unoffered call.
-    if (actions.length === unoffered) { stopReason = 'no_tool_calls'; break }
+    if (actions.length === unoffered) { stopReason = 'no_tool_calls'; settleTurnResults(actions, turnResults); break }
     let progress = false, settled = false
-    for (const action of actions) {
+    for (const [index, action] of actions.entries()) {
       const callId = action.callId ?? `${spec.sessionId}_${turns}_${seq.n + 1}`
       const { tool: _t, callId: _c, ...args } = action as unknown as Record<string, unknown>
       let result: string
       if (!toolNames.includes(action.tool)) {
         // Never silently drop a call: a typed refusal (zero progress) the model can act on; repeats end via the stall guard.
-        result = JSON.stringify({ ok: false, errorCode: 'TOOL_NOT_OFFERED', tool: action.tool, offeredTools: toolNames })
+        result = notExecutedResult(action.tool, toolNames)
       } else if (action.tool === 'submit_specialist_leads') {
         const parsed = parseHunterLeadActions(spec.sessionId, spec.defaults, [action], personas, input.allowedOrigins[0], seq, input.routes)
         let fresh = 0, freshObs = 0
@@ -556,7 +564,9 @@ async function runHunterSession(spec: SessionSpec, input: MultiLensHuntInput, to
       if (!nudged && (isSourceCallTool(action.tool) || liveTools.has(action.tool)) && quiet * 2 >= quietWindow) { nudged = true; content += quietNudge(quiet, quietWindow) }
       messages.push({ role: 'assistant', name: callId, content: JSON.stringify({ tool: action.tool, arguments: args }) })
       messages.push({ role: 'tool', name: callId, content })
+      turnResults[index] = result
     }
+    settleTurnResults(actions, turnResults)
     if (settled) { stopReason = 'settled'; break }
     stallTurns = progress ? 0 : stallTurns + 1
     if (stallTurns >= HUNTER_STALL_TURNS) { stopReason = 'identical_call_stall'; break }

@@ -15,7 +15,6 @@ import { decodeProtocolRequest } from '../src/server/protocol/operation-ir.ts'
 import { buildHostRolePremisesFromPolicy } from '../src/server/verify/inline/live-tenancy-verifier.ts'
 import type { InvestigatorAction, Option7TurnDriver } from '../src/server/engine/option7-coordinator.ts'
 import { promoteDeterministicHypotheses, runShardedAppAudit } from '../src/server/engine/whitebox-app-auditor.ts'
-import { POLICY_LEADS_ENV } from '../src/server/engine/whitebox-deterministic-promotion.ts'
 
 type Twin = 'vulnerable' | 'clean'
 type Files = Readonly<Record<string, string>>
@@ -440,26 +439,20 @@ test('promoteDeterministicHypotheses surfaces high-confidence leads as intra_ten
   assert.ok(h.verificationHint?.controlVsVariant?.includes('SAME tenant'))
 })
 
-test('runShardedAppAudit runs the policy extractor behind KOVO_V10_POLICY_LEADS (default ON, explicit opt-out)', async () => {
+test('runShardedAppAudit always runs the policy extractor (sibling RBAC dossier with the role premise)', async () => {
   const turnDriver: Option7TurnDriver = async () => [{ tool: 'submit_whitebox_hypotheses', hypotheses: [] } as unknown as InvestigatorAction]
-  const run = (env: Record<string, string>) => runShardedAppAudit({
-    repoDir: join(KIT, 'laradesk', 'vulnerable'), allowedOrigins: ['http://127.0.0.1:4200'], allowedPersonas: ['org_a_member'], turnDriver, env, maxFollowUpTurns: 0,
+  const res = await runShardedAppAudit({
+    repoDir: join(KIT, 'laradesk', 'vulnerable'), allowedOrigins: ['http://127.0.0.1:4200'], allowedPersonas: ['org_a_member'], turnDriver, env: {}, maxFollowUpTurns: 0,
   })
-  const rbac = (hs: readonly { anomalyKind?: string }[]) => hs.filter(h => h.anomalyKind === 'intra_tenant_rbac_bfla')
-  for (const optOut of ['0', 'false', 'off']) {
-    assert.equal(rbac((await run({ [POLICY_LEADS_ENV]: optOut })).hypotheses).length, 0, `flag OFF (${optOut}): no policy-derived dossiers`)
-  }
-  for (const env of [{}, { [POLICY_LEADS_ENV]: '1' }] as Record<string, string>[]) {
-    const on = rbac((await run(env)).hypotheses)
-    assert.equal(on.length, 1)
-    assert.equal((on[0] as { routeOrAction?: string }).routeOrAction, 'POST /members/{member}/promote')
-  }
+  const on = res.hypotheses.filter(h => h.anomalyKind === 'intra_tenant_rbac_bfla')
+  assert.equal(on.length, 1)
+  assert.equal((on[0] as { routeOrAction?: string }).routeOrAction, 'POST /members/{member}/promote')
 })
 
 test('runShardedAppAudit is fail-safe when the static policy-model pass throws (structured diagnostic, audit continues)', async () => {
   const turnDriver: Option7TurnDriver = async () => [{ tool: 'submit_whitebox_hypotheses', hypotheses: [] } as unknown as InvestigatorAction]
   // Fault injected inside `extractPolicyModel` itself: its scan-budget resolution reads this key from the env.
-  const env = new Proxy({ [POLICY_LEADS_ENV]: '1' } as Record<string, string | undefined>, {
+  const env = new Proxy({} as Record<string, string | undefined>, {
     get: (t, k) => { if (k === 'KOVO_POLICY_MAX_RULES') throw new Error('simulated policy model fault'); return t[k as string] },
   })
   const res = await runShardedAppAudit({

@@ -44,6 +44,7 @@ import {
   mintTenancyCanaryIntoLedger, seedHostMintLedgerFromGrant, type HostCanaryMintRecord, type IntraTenantRolePremise,
 } from '../src/server/verify/inline/live-tenancy-verifier.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
+import { pinToWaveAsset } from './helpers/wave-asset-driver.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -301,10 +302,10 @@ async function setupEngineHarness(
           }
         }
       },
-      turnDriver: async () => {
+      turnDriver: pinToWaveAsset(async () => {
         const next = actions[idx++]
         return next ? [next as InvestigatorAction] : [{ tool: 'complete', summary: 'done' }]
-      },
+      }),
       maxAssets: 1, maxTurnsPerBranch: 8, leadMarketEnabled: false, matrixSweepEnabled: false,
     })
   }
@@ -510,7 +511,10 @@ test('6) Missing state readback recovery (<= 4 exchanges) & strict 1-pass bounde
       onTurn: rec => {
         for (const e of rec.entries) if (e.tool === 'verify_chain') verifyResults.push(JSON.parse(e.result) as Record<string, unknown>)
       },
-      turnDriver: async () => { const next = actions[idx++]; return next ? [next as InvestigatorAction] : [{ tool: 'complete', summary: 'done' }] },
+      turnDriver: pinToWaveAsset(async () => {
+        const next = actions[idx++]
+        return next ? [next as InvestigatorAction] : [{ tool: 'complete', summary: 'done' }]
+      }),
       maxAssets: 1, maxTurnsPerBranch: 6, leadMarketEnabled: false, matrixSweepEnabled: false,
     })
     assert.equal(verifierCalls, 2, 'must run at most 1 auto-choreography retry pass per verify_chain call')

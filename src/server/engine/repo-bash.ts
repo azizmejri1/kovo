@@ -28,7 +28,6 @@ import type { HostTimeoutBreaker, sendThroughHostBreaker } from './host-timeout-
 import { resolveMatrixSweepActors } from './matrix-sweep-confirm.ts'
 import type { Option7BrowserLaunch } from './option7-coordinator.ts'
 import type { GridPrincipal } from './proxy-grid.ts'
-import { isDefaultOnFlagEnabled } from '../core/fx/runtime-env.ts'
 
 export const REPO_BASH_TOOL_NAME = 'repo_bash'
 export const REPO_BASH_MAX_OUTPUT_BYTES = 16 * 1024
@@ -39,8 +38,6 @@ export const REPO_BASH_DEFAULT_TIMEOUT_MS = 15_000
 export const REPO_BASH_MAX_CWD_CHARS = 256
 export const REPO_BASH_ASSIGNMENT_ID = 'v9-repo-bash'
 export const REPO_BASH_TRUNCATION_MARKER = '\n...[output truncated at 16 KiB]'
-/** Option 7 browser discovery seam on live runs (default-ON; `=0|false|off|no` opts out). */
-export const V9_BROWSER_DISCOVERY_ENV = 'KOVO_V9_BROWSER_DISCOVERY'
 
 const REPOS_ROOT = '/repos'
 const INVALID_CWD_ERROR = 'invalid_cwd: must be a relative path inside /repos'
@@ -332,10 +329,6 @@ export function resolveV9RepoDir(storage: Store, projectId: string): string | nu
   } catch { return null }
 }
 
-/** Default-ON (certified); `KOVO_V9_BROWSER_DISCOVERY=0|false|off|no` opts out. */
-export const isBrowserDiscoveryEnabled = (env: Readonly<Record<string, string | undefined>> = process.env): boolean =>
-  isDefaultOnFlagEnabled(env[V9_BROWSER_DISCOVERY_ENV])
-
 function resolveBrowserPersonaAuth(input: {
   readonly browsable: readonly string[]; readonly tier?: number
   readonly personas?: ReadonlyMap<string, ResolvedPersona>; readonly principals?: readonly GridPrincipal[]
@@ -414,7 +407,8 @@ export function buildLiveOption7BrowserLaunch(input: {
 }
 
 /**
- * Live seam extras: `repo_bash` (white-box repo + real worker backend only) and the opt-in browser discovery launch.
+ * Live seam extras: `repo_bash` (white-box repo + real worker backend only) and the browser discovery launch (always on;
+ * only an explicit host `browserDiscovery: false` skips it).
  * Building the handle is free: no container starts until the first `repo_bash` call.
  */
 export function buildV9LiveRepoBashAndBrowserSeam(input: {
@@ -432,7 +426,7 @@ export function buildV9LiveRepoBashAndBrowserSeam(input: {
 }): { repoBash?: RepoBashExecutor; closeRepoBash?: () => Promise<void>; browser?: Option7BrowserLaunch } {
   const originGuard = input.hostBreaker ? createBreakerBrowserOriginGuard(input.hostBreaker.breaker, input.hostBreaker.hooks) : undefined
   const browser = buildLiveOption7BrowserLaunch({
-    enabled: input.browserDiscovery ?? isBrowserDiscoveryEnabled(input.env ?? process.env), allowedOrigins: input.allowedOrigins,
+    enabled: input.browserDiscovery ?? true, allowedOrigins: input.allowedOrigins,
     ...(originGuard ? { originGuard } : {}), ...(input.edgeProtectedOrigins?.length ? { edgeProtectedOrigins: input.edgeProtectedOrigins } : {}),
     ...(input.tier !== undefined ? { tier: input.tier } : {}),
     ...(input.personas ? { personas: input.personas } : {}), ...(input.principals ? { principals: input.principals } : {}),

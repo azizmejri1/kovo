@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'; import { resolvePrepassRequestCeiling } from '../../run-safety-budgets.ts'
 import { closeSync, constants as fsConstants, existsSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { extname, isAbsolute, join, relative, sep } from 'node:path'
 import type { CapabilityTier, CodeLocation, EndpointSource, ParamLocation } from '../../../domain.ts'
@@ -30,7 +30,7 @@ import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
 import { operationLedgerForRun } from '../../boundary/ledger/operation-ledger.ts'
 import { accessKey, privilegeReasons } from '../explorer/access-verdict.ts'
 import { persistLedgerFold } from '../explorer/ledger-fold.ts'
-import { SpaStateExplorer, spaExplorerEnabled } from '../explorer/spa-state-explorer.ts'
+import { SpaStateExplorer } from '../explorer/spa-state-explorer.ts'
 import { operationSuffixOf, transportPathOf } from '../graph/nest-graphql-resolvers.ts'; import { operationSuffixOfTemplate } from '../../core/url/operation-suffix.ts'; import { collectVacuousGuardNames, isVacuousGuardLabel } from '../audit/guard-body-liveness.ts'
 import { enumerateWorkspaceFiles, selectWorkspaceFiles, workspaceEnumerationCeiling } from '../workspace-file-budget.ts'
 import { resolvePhase0RequestTimeoutMs } from './phase0-timeout.ts'
@@ -281,7 +281,7 @@ export interface CrawlStateGraphResult {
   crawlPaged?: PagedReadMetric
   /** Structured SPA route summaries (route -> intercepted API calls + persona role gating). */
   spaRoutes?: RuntimeSpaRoute[]
-  /** C14 (`KOVO_V12_SPA_EXPLORER`): paired-differential `role_restricted` keys + novelty-explorer termination telemetry. */
+  /** C14 SPA state explorer: paired-differential `role_restricted` keys + novelty-explorer termination telemetry. */
   roleRestrictedKeys?: string[]
   spaExplorer?: { statesExplored: number; starvedPersonas: number }
 }
@@ -4370,6 +4370,10 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
   // Navigation gets a small overflow lane, but only when the cap is large enough that 16 extra
   // requests cannot violate a deliberately tight budget.
   const navOverflow = perOriginCap >= 40 ? 16 : 0
+  // Run-total share for pre-investigator stages (unlimited / unknown budgets => no ceiling; per-origin caps still apply).
+  const knownBudget = params.budgetRequests ?? (() => { try { return storage.run(runId).budgetRequests } catch { return 0 } })()
+  const prepassCeiling = resolvePrepassRequestCeiling({ runBudgetRequests: knownBudget })?.ceiling ?? Number.POSITIVE_INFINITY
+  let prepassBlocked = 0
   const requestTimeoutMs = resolvePhase0RequestTimeoutMs(params.requestTimeoutMs)
 
   let requestsUsed = 0
@@ -5151,6 +5155,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
       if (originHalted || signal.aborted) return null
       const effectiveCap = opts?.exceedCap ? perOriginCap + navOverflow : perOriginCap
       if (originUsed >= effectiveCap) return null
+      if (requestsUsed >= prepassCeiling) { prepassBlocked += 1; return null }
       if (!grant.canRead(origin)) {
         originHalted = true
         stoppedReason = 'scope_revoked'
@@ -5261,7 +5266,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
     }
 
     /** Track which role personas can reach an endpoint (merged after all passes). */
-    const phase0Visibility = new Map<string, Set<string>>(), pairedRoleKeys = spaExplorerEnabled() ? new Set<string>() : null
+    const phase0Visibility = new Map<string, Set<string>>(), pairedRoleKeys = new Set<string>()
     const tagVisibility = (method: string, rawPath: string, who: string): void => {
       const key = accessKey(method, rawPath)
       const set = phase0Visibility.get(key) ?? new Set<string>()
@@ -6486,7 +6491,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
             endpointsDiscovered += crawlRes.endpointsDiscovered
             paramsDiscovered += crawlRes.paramsDiscovered
             routeMapEndpoints += crawlRes.routeMapEndpoints ?? 0
-            for (const key of crawlRes.roleRestrictedKeys ?? []) pairedRoleKeys?.add(key)
+            for (const key of crawlRes.roleRestrictedKeys ?? []) pairedRoleKeys.add(key)
             for (const [key, personas] of Object.entries(crawlRes.visibleToPersonas ?? {})) {
               const set = phase0Visibility.get(key) ?? new Set<string>()
               for (const handle of personas) set.add(handle)
@@ -6989,6 +6994,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
   nextActionLedger.flush(storage, runId, params.assignmentId)
   noteTruncation('dynamic_wordlist_paths', 500, dynamicPaths.size)
   noteTruncation('dynamic_wordlist_params', 250, dynamicParams.size)
+  if (prepassBlocked > 0) noteTruncation('prepass_request_ceiling', prepassCeiling, requestsUsed + prepassBlocked)
   if (truncations.length > 0) {
     storage.event(runId, 'phase0.truncation', `Phase-0 hit ${truncations.length} finite discovery cap(s).`, { truncations })
   }
@@ -7237,7 +7243,7 @@ export async function crawlStateGraph(params: CrawlStateGraphParams): Promise<Cr
   }
 
   const explorer = new SpaStateExplorer({
-    origin: normalizedOrigin, enabled: spaExplorerEnabled(), maxDepth, ledgerRows: () => operationLedgerForRun(runId).snapshot().rows,
+    origin: normalizedOrigin, maxDepth, ledgerRows: () => operationLedgerForRun(runId).snapshot().rows,
     clean: raw => { const clean = sanitizePathCandidate(raw, normalizedOrigin); return clean && !STATIC_ASSET_RE.test(clean) ? clean : null },
   })
   for (let personaIndex = 0; personaIndex < personaList.length; personaIndex += 1) {
@@ -7573,9 +7579,10 @@ export async function crawlStateGraph(params: CrawlStateGraphParams): Promise<Cr
     }
   }
 
-  // C14 (flag ON): SPA operations fold onto their TRUE origin (API-only origins included); `role_restricted` needs a paired proof.
+  // C14: SPA operations fold onto their TRUE origin (API-only origins included); `role_restricted` needs a paired proof.
   const ledgerFold = explorer.ledgerFold(), pairedRoleKeys = explorer.roleRestrictedKeys()
-  if (ledgerFold) endpointsDiscovered += persistLedgerFold(ledgerFold, { storage, runId, scopeRevision, source: 'spa_crawl', canRead: o => grant.canRead(o), riskScore: scoreEndpointRisk }).endpoints
+  endpointsDiscovered += persistLedgerFold(ledgerFold, {
+    storage, runId, scopeRevision, source: 'spa_crawl', canRead: o => grant.canRead(o), riskScore: scoreEndpointRisk }).endpoints
   const visibleToPersonas: Record<string, string[]> = {}
   for (const [key, set] of visibility) {
     const spaceAt = key.indexOf(' ')
@@ -7655,7 +7662,7 @@ export async function crawlStateGraph(params: CrawlStateGraphParams): Promise<Cr
     ...(crawlPagedMetric.reads > 0 ? { crawlPaged: { ...crawlPagedMetric } } : {}),
     ...(privilegedEndpoints.length > 0 ? { privilegedEndpoints } : {}),
     ...(spaRoutes.length > 0 ? { spaRoutes } : {}),
-    ...(pairedRoleKeys ? { roleRestrictedKeys: [...pairedRoleKeys].sort(), spaExplorer: explorer.summary() } : {}),
+    roleRestrictedKeys: [...pairedRoleKeys].sort(), spaExplorer: explorer.summary(),
     ...(stoppedReason ? { stoppedReason } : {}),
   }
 }

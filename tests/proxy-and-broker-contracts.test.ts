@@ -74,6 +74,7 @@ import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.t
 import { ResourceIsolationLedger } from '../src/server/engine/resource-isolation.ts'
 import { buildDuplicateKeyJsonBody } from '../src/server/engine/duplicate-key-json.ts'
 import { withEnv } from './helpers/with-env.ts'
+import { pinToWaveAsset } from './helpers/wave-asset-driver.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 
 // Consolidated from tests/v9-broker-allowlist-and-turns.test.ts.
@@ -129,11 +130,11 @@ describe('broker-policy allowlist, header-ownership hints, and turn budget', () 
       transport: async req => { wire.push(`${req.origin} ${req.method} ${req.path}`); return s.transport ? s.transport(req) : { status: 200, exchangeId: `ex_${wire.length}`, bodyText: '{"ok":true}' } },
       verifier: async () => ({ verified: false, reason: 'missing cross-principal differential control' }),
       onTurn: rec => { records.push(rec) },
-      turnDriver: async req => {
+      turnDriver: pinToWaveAsset(async req => {
         const sys = req.messages.find(m => m.role === 'system')?.content
         if (sys && req.turn === 1) systemPrompts.push(sys)
         return req.messages.some(m => m.role === 'user' && m.content.startsWith('Wave-2 deep-dive continuation')) ? [{ tool: 'complete', summary: 'w2' }] : s.turnDriver(req.turn)
-      },
+      }),
     })
     return { result, records, wire, systemPrompts }
   }
@@ -1005,6 +1006,9 @@ describe('rate-limit header visibility, cache-key isolation, and verify gating',
 
       let wirePlain = 0
       await withLocalLab(() => runOption7V9Engine({
+        // Same classic investigator flow as the three non-dedup cases above: with the Lead Market, the always-live
+        // full-duplex hunters and drained lead branches each replay this script on their own branch.
+        leadMarketEnabled: false,
         runId: 'run_get_dedup_plain_preserved',
         allowedOrigins: [ORIGIN_A],
         routes: [makeRoute(ORIGIN_A, 'GET', '/api/static')],
@@ -1016,9 +1020,9 @@ describe('rate-limit header visibility, cache-key isolation, and verify gating',
           return { status: 200, exchangeId: `pl_${wirePlain}`, bodyText: '{"ok":true}' }
         },
         verifier: async () => ({ verified: false, reason: 'unused' }),
-        turnDriver: async req => req.turn <= 2
+        turnDriver: pinToWaveAsset(async req => req.turn <= 2 // full-duplex hunters (Lead Market default) never replay the investigator script
           ? [{ tool: 'http_send', principalId: 'anon', origin: ORIGIN_A, method: 'GET', path: '/api/static' }]
-          : [{ tool: 'complete', summary: 'done' }],
+          : [{ tool: 'complete', summary: 'done' }]),
       }))
       assert.equal(wirePlain, 1, 'ordinary passive GET without RateLimit headers, XFF header, or XFF lead still deduplicates')
     })

@@ -1,11 +1,11 @@
 /**
  * Default-ON Recall v10 `$0`-LLM replay gate (auto-run by `scripts/sim-gate.sh`).
  *
- * cf62a8cf flipped `KOVO_V10_LEAD_MARKET`, `KOVO_V10_MATRIX_SWEEP`, `KOVO_V10_POLICY_LEADS`, and
- * `KOVO_V9_BROWSER_DISCOVERY` default-ON. The pre-flip cassettes in `v9-cassette-replay.test.ts` pin
- * `KOVO_V10_LEAD_MARKET=0`; this suite guards the REAL production default instead, with all 4 flags UNSET:
+ * cf62a8cf flipped the Recall v10 stages default-ON; Plan M1-M3 retired every Recall env flag (policy leads, the Lead
+ * Market, the matrix sweep and browser discovery are unconditional stages with no env read). This suite guards the
+ * REAL production default:
  *
- *   1. Seam defaults: every flag resolves ON from an empty env and the live browser-discovery seam is built.
+ *   1. Seam defaults: no Recall env flag remains (retired opt-outs are inert) and the live browser-discovery seam is built.
  *   2. Engine flow (deterministic stub turn driver, in-process): matrix sweep -> specialist lead-market auditors
  *      -> focused-lead investigator, with confirmed-endpoint-ledger dedup and the non-recoverable reject cache.
  *   3. Execution end-to-end: every `recallProfile: 'v10-default-on'` cassette replays through the real
@@ -13,7 +13,6 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { isV10MatrixSweepEnabled } from '../../src/server/engine/matrix-sweep.ts'
 import {
   runOption7V9Engine,
   type EngineHttpRequest,
@@ -23,28 +22,22 @@ import {
   type Option7TurnRequest,
 } from '../../src/server/engine/option7-coordinator.ts'
 import type { GridPrincipal, GridRoute } from '../../src/server/engine/proxy-grid.ts'
-import { buildV9LiveRepoBashAndBrowserSeam, isBrowserDiscoveryEnabled } from '../../src/server/engine/repo-bash.ts'
+import { buildV9LiveRepoBashAndBrowserSeam } from '../../src/server/engine/repo-bash.ts'
 import { FOCUSED_LEAD_ASSET_ID_PREFIX } from '../../src/server/engine/source-call-budgets.ts'
-import { isV10LeadMarketEnabled } from '../../src/server/engine/spend-controller.ts'
-import { policyLeadsEnabled } from '../../src/server/engine/whitebox-deterministic-promotion.ts'
 import type { VerifyChainPreflightRejectEvent, VerifyChainPreflightSink } from '../../src/server/verify/inline/live-tenancy-verifier.ts'
 import {
   applyEnv,
   DEFAULT_ON_RECALL_PROFILE,
   discoverCassettes,
   RECALL_PROFILE_ENV,
-  RECALL_V10_FLAGS,
   replayCassetteThroughExecution,
+  RETIRED_RECALL_FLAGS,
 } from './cassette-replay-harness.ts'
 
-/** Every test runs with the 4 Recall v10 flags explicitly UNSET (restored afterwards). */
+/** Every test runs under the production default profile (no Recall env flag exists to pin; restored afterwards). */
 function withDefaultOnEnv<T>(fn: () => Promise<T> | T): Promise<T> {
   const restore = applyEnv(RECALL_PROFILE_ENV[DEFAULT_ON_RECALL_PROFILE])
   return Promise.resolve().then(fn).finally(restore)
-}
-
-function assertAllRecallFlagsUnset(): void {
-  for (const flag of RECALL_V10_FLAGS) assert.equal(process.env[flag], undefined, `${flag} must be UNSET on the default-ON path`)
 }
 
 /** Durable-transcript previews are capped (1200 chars): parse JSON when whole, else read the scalar verdict fields. */
@@ -63,23 +56,18 @@ function parseVerifyPreview(preview: string): Record<string, unknown> {
 const verifyOutputsOf = (entries: ReadonlyArray<{ tool: string; result: string }>): Array<Record<string, unknown>> =>
   entries.filter(e => e.tool === 'verify_chain').map(e => JSON.parse(e.result) as Record<string, unknown>)
 
-test('default-ON profile: all 4 Recall v10 flags resolve ON from an unset env, and opt-outs still work', () => withDefaultOnEnv(() => {
-  assertAllRecallFlagsUnset()
-  assert.deepEqual(Object.keys(RECALL_PROFILE_ENV[DEFAULT_ON_RECALL_PROFILE]).sort(), [...RECALL_V10_FLAGS].sort(), 'default-ON profile must pin exactly the 4 Recall v10 flags')
-  assert.ok(Object.values(RECALL_PROFILE_ENV[DEFAULT_ON_RECALL_PROFILE]).every(v => v === undefined), 'default-ON profile must UNSET (not set) every flag')
-
-  assert.equal(isV10LeadMarketEnabled(), true, 'lead market must default ON')
-  assert.equal(isV10MatrixSweepEnabled(), true, 'matrix sweep must default ON')
-  assert.equal(policyLeadsEnabled(process.env), true, 'policy leads must default ON')
-  assert.equal(isBrowserDiscoveryEnabled(), true, 'browser discovery must default ON')
+test('default profile: zero Recall env flags remain, and the retired opt-outs are inert', () => withDefaultOnEnv(() => {
+  assert.deepEqual(RECALL_PROFILE_ENV[DEFAULT_ON_RECALL_PROFILE], {}, 'the default profile pins no Recall env flag')
   for (const optOut of ['0', 'false', 'off', 'no']) {
-    const env = Object.fromEntries(RECALL_V10_FLAGS.map(f => [f, optOut]))
-    assert.equal(isV10LeadMarketEnabled(env) || isV10MatrixSweepEnabled(env) || policyLeadsEnabled(env) || isBrowserDiscoveryEnabled(env), false, `'${optOut}' must opt out of every flag`)
+    // A retired opt-out never skips a stage: the live browser-discovery seam is still built.
+    const env = Object.fromEntries(RETIRED_RECALL_FLAGS.map(f => [f, optOut]))
+    const seam = buildV9LiveRepoBashAndBrowserSeam({ repoDir: null, runId: 'run_sim_retired_opt_out', allowedOrigins: ['http://127.0.0.1:4701'], env })
+    assert.ok(seam.browser, `'${optOut}' on a retired Recall flag must not skip browser discovery`)
   }
 
   // The live seam `Execution` uses builds the browser-discovery launch with no explicit host override.
   const seam = buildV9LiveRepoBashAndBrowserSeam({ repoDir: null, runId: 'run_sim_default_on_seam', allowedOrigins: ['http://127.0.0.1:4701'] })
-  assert.ok(seam.browser, 'default-ON browser discovery launch must be built from an unset env')
+  assert.ok(seam.browser, 'unconditional browser discovery launch must be built')
   assert.deepEqual(seam.browser.entryUrls, ['http://127.0.0.1:4701/'])
 }))
 
@@ -99,7 +87,6 @@ const FOCUSED_ASSET = `${FOCUSED_LEAD_ASSET_ID_PREFIX}hunt_authz_tenancy_session
 const PERMANENT_REJECT = 'Confirmation kernel rejected candidate draft (missing_role_restriction_premise: explicit role premise required).'
 
 test('default-ON engine flow: matrix sweep -> lead-market specialists -> focused investigator, ledger dedup + non-recoverable reject cache', () => withDefaultOnEnv(async () => {
-  assertAllRecallFlagsUnset()
   const timeline: string[] = []
   const roleByPersona = new Map<string, string>([['org_a_owner', 'owner'], ['org_a_member', 'member']])
   let exSeq = 0
@@ -180,13 +167,14 @@ test('default-ON engine flow: matrix sweep -> lead-market specialists -> focused
         ]
         // 1st attempt hits the kernel and records the PERMANENT non-recoverable reject.
         case 2: return [{ tool: 'verify_chain', terminalExchangeId: 'ex_1', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction]
-        // Retries on the same route + oracle must short-circuit from the cache (no verifier call).
-        case 3: return [
+        // The matrix sweep already confirmed PATCH /membership: the ledger must dedup without a verifier call.
+        case 3: return [{ tool: 'verify_chain', terminalExchangeId: 'ex_2', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction]
+        // Retries on the same route + oracle must short-circuit from the cache (no verifier call); the 2nd identical
+        // zero-evidence reject trips the VerdictGate, which ends the branch and advances the frontier.
+        case 4: return [
           { tool: 'verify_chain', terminalExchangeId: 'ex_1', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
           { tool: 'verify_chain', terminalExchangeId: 'ex_1', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
         ]
-        // The matrix sweep already confirmed PATCH /membership: the ledger must dedup without a verifier call.
-        case 4: return [{ tool: 'verify_chain', terminalExchangeId: 'ex_2', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction]
         default: return [{ tool: 'complete', summary: 'default-ON lead settled' }]
       }
     },
@@ -205,7 +193,7 @@ test('default-ON engine flow: matrix sweep -> lead-market specialists -> focused
     assert.ok(r.toolNames.includes('submit_specialist_leads'))
   }
   assert.equal(result.hunters?.summaries.find(h => h.lensId === 'authz_tenancy_sessions')?.stopReason, 'identical_call_stall', 'a hunter repeating the same lead set stalls out')
-  assert.ok(focusedReqs.length >= 5, `focused lead investigator must run all replayed turns, got ${focusedReqs.length}`)
+  assert.ok(focusedReqs.length >= 4, `focused lead investigator must run all 4 replayed turns (the gate trip ends the branch), got ${focusedReqs.length}`)
   const firstSpecialist = timeline.indexOf('specialist'), firstFocused = timeline.indexOf('focused_turn_1')
   assert.ok(timeline.indexOf('matrix_confirmed') >= 0 && timeline.indexOf('matrix_confirmed') < firstSpecialist, `matrix sweep must precede specialists: ${timeline.join(' > ')}`)
   assert.ok(firstSpecialist < firstFocused, `specialists must precede the focused investigator: ${timeline.join(' > ')}`)
@@ -257,7 +245,6 @@ for (const cassette of defaultOnCassettes) {
   const { manifest, label } = cassette
   test(`default-ON cassette replay: ${label} (${manifest?.app ?? 'unknown'}) through real Execution with all v10 flags unset`, () => withDefaultOnEnv(async () => {
     assert.ok(manifest, `missing manifest in ${label}`)
-    assertAllRecallFlagsUnset()
     const out = await replayCassetteThroughExecution(cassette.path, manifest, cassette.profile)
 
     const leadMarket = out.completed.leadMarket as { totalConfirmed?: number; totalRefuted?: number } | undefined
@@ -271,7 +258,7 @@ for (const cassette of defaultOnCassettes) {
     assert.ok(tools.some(t => t.name === 'submit_specialist_leads'), 'specialist auditor turn must reach the durable transcript')
     if (manifest.mode === 'white-box') {
       const wb = out.events.find(e => e.kind === 'v9.option7.wb_static_matrix')
-      assert.ok(wb?.detail && 'policyDossiers' in wb.detail && 'workflowPlans' in wb.detail, 'white-box policy-lead telemetry (present only when KOVO_V10_POLICY_LEADS is on) must be emitted')
+      assert.ok(wb?.detail && 'policyDossiers' in wb.detail && 'workflowPlans' in wb.detail, 'white-box policy-lead telemetry must be emitted')
     }
 
     if ((manifest.expectedMinConfirmed ?? 0) > 0) {

@@ -79,6 +79,7 @@ import {
 } from '../src/server/engine/whitebox-hypothesis-selection.ts'
 import { detectWorkspaceApps } from '../src/server/engine/workspace-apps.ts'
 import { withEnv } from './helpers/with-env.ts'
+import { liftVerdictGateRejectBudgets } from './helpers/verdict-gate-budgets.ts'
 
 // Consolidated from tests/v9-c12-sentinel-flight-refresh-split.test.ts.
 describe('sentinel redaction, Flight dossier, refresh lockout, and origin split ranking', () => {
@@ -359,6 +360,7 @@ describe('static route sealing, Server Action page routes, and shared-origin lea
   })
 
   test('C9-A Bug 1: identical structural verify_chain rejections are capped even when the placeholder suffix rotates', async () => {
+    using _gate = liftVerdictGateRejectBudgets() // exercise the inner cap layer the VerdictGate trip shadows
     let verifierCalls = 0, turn = 0, exSeq = 0
     const outputs: Array<Record<string, unknown>> = []
     await runOption7V9Engine({
@@ -379,12 +381,17 @@ describe('static route sealing, Server Action page routes, and shared-origin lea
       turnDriver: async () => {
         turn += 1
         if (turn === 1) return [{ tool: 'http_send', principalId: 'user-a', origin: APP_ORIGIN, method: 'POST', path: '/hub/api/graphql', body: '{"query":"mutation { promote { ok } }"}' }]
-        if (turn >= 2 && turn <= 5) return [{ tool: 'verify_chain', terminalExchangeId: 'ex_1' }]
+        // A canary mint before every retry advances the VerdictGate evidence epoch, so the branch is not halted by the
+        // gate's identical-strike circuit and the engine's own structural cap is what stops the verifier.
+        if (turn >= 2 && turn <= 5) {
+          const mints = turn > 2 ? [{ tool: 'mint_canary' as const, purpose: 'victim_seed' }] : []
+          return [...mints, { tool: 'verify_chain', terminalExchangeId: 'ex_1' }]
+        }
         return [{ tool: 'complete', summary: 'done' }]
       },
       onTurn: rec => { for (const e of rec.entries) if (e.tool === 'verify_chain') { try { outputs.push(JSON.parse(e.result)) } catch { /* ignore */ } } },
     })
-    assert.equal(verifierCalls, MAX_IDENTICAL_STRUCTURAL_VERIFY_REJECTS, 'verifier runs only until the identical structural cap is reached')
+    assert.equal(verifierCalls, MAX_IDENTICAL_STRUCTURAL_VERIFY_REJECTS, 'verifier runs only until the identical structural cap is reached (even across fresh evidence epochs)')
     const rejected = outputs.filter(o => o.compiled === true && o.verified === false)
     assert.equal(rejected.length, 4)
     assert.equal(rejected[1]!.nextActionHint, STRUCTURAL_VERIFY_REJECT_HINT, 'second identical rejection already pivots')

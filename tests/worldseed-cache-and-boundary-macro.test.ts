@@ -781,9 +781,11 @@ function seamTransport(): LiveChoreographTransport {
 test('live choreography seam exposes probe_boundary over the broker sender; exchanges carry ids for the kernel', async () => {
   for (const [behavior, reproduced] of [['tp', true], ['denied', false]] as const) {
     await withFixture('rest', behavior, async (fixture) => {
-      const seam = createLiveChoreographySeam({ transport: seamTransport(), recordedExchanges: [], routes: [], isRunStop: err => err instanceof RunStopForTest, env: { KOVO_V11_CONTROL_CHOREOGRAPHY: '1' } })
+      const seam = createLiveChoreographySeam({
+        transport: seamTransport(), recordedExchanges: [], routes: [], isRunStop: err => err instanceof RunStopForTest,
+      })
       const args = seam.argsFor('term_1', fixture.origin, 'tenancy_canary')
-      assert.ok(args, 'seam args are available when control choreography is enabled')
+      assert.ok(args, 'seam args are always available (unconditional control choreography)')
       const out = await args!.probeBoundary(specFor('rest', fixture.origin, canaryQueue().mint))
       assert.equal(out.screen.reproduced, reproduced)
       assert.equal(out.exchanges.length, out.screen.exchangeCount)
@@ -791,8 +793,6 @@ test('live choreography seam exposes probe_boundary over the broker sender; exch
       assert.deepEqual(fixture.requests.map(r => r.persona).slice(0, 3), ['victim', 'victim', 'attacker'])
     })
   }
-  const offSeam = createLiveChoreographySeam({ transport: seamTransport(), recordedExchanges: [], routes: [], isRunStop: () => false, env: { KOVO_V11_CONTROL_CHOREOGRAPHY: '0' } })
-  assert.equal(offSeam.argsFor('term_1', 'http://x.test', 'tenancy_canary'), null, 'explicit opt-out: no seam args with KOVO_V11_CONTROL_CHOREOGRAPHY=0')
 })
 
 test('probeBoundaryOverSender re-throws run stops instead of folding them into a transport_error screen', async () => {

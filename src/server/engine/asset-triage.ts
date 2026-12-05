@@ -636,7 +636,7 @@ function bucketUnmappedHighSignalByOrigin(
 export interface AssetTriageResult {
   readonly assets: CrownJewelAsset[]; readonly totalAssets: number; readonly carriedHypotheses: number; readonly nextCursor: number | null
   readonly omittedAssets: ReadonlyArray<{ readonly assetId: string; readonly category: string; readonly routeCount: number; readonly hypothesisCount: number; readonly score: number }>
-  readonly omittedAssetCards: readonly CrownJewelAsset[] // full score-ordered omitted cards: the Option-7 AssetFrontier accounts (KOVO_FRONTIER_V2: drains) the tail
+  readonly omittedAssetCards: readonly CrownJewelAsset[] // full score-ordered omitted cards: the Option-7 AssetFrontier accounts for and drains the tail
 }
 /**
  * Cluster the merged route table into Crown-Jewel Assets with typed falsifiable invariants.

@@ -24,7 +24,7 @@ import {
 import {
   detectLeadSetupWall, EMPTY_BRANCH_EXHAUSTION_STREAK, executeLeadMarketSweep, resolveSpecialistModelPool, runSpecialistAuditors, SPECIALIST_AUDITORS,
 } from '../src/server/engine/specialist-auditors.ts'
-import { isV10LeadMarketEnabled, SpendController } from '../src/server/engine/spend-controller.ts'
+import { SpendController } from '../src/server/engine/spend-controller.ts'
 
 const ORIGIN = 'http://127.0.0.1:44100'
 const PRINCIPALS: GridPrincipal[] = [
@@ -54,11 +54,6 @@ function makeProfile(overrides: Partial<ResolvedModelProfile> & { id: string; na
 }
 
 test('1: SpendController enforces 35/55/10 pool allocation, Flash-only concurrency widening (8-12), and >=65% spend vs provably-empty-frontier stop conditions', () => {
-  assert.equal(isV10LeadMarketEnabled({}), true, 'KOVO_V10_LEAD_MARKET defaults ON (certified by Layer 1 + Layer 2 + OSS KVM)')
-  assert.equal(isV10LeadMarketEnabled({ KOVO_V10_LEAD_MARKET: '1' }), true)
-  assert.equal(isV10LeadMarketEnabled({ KOVO_V10_LEAD_MARKET: 'true' }), true)
-  for (const optOut of ['0', 'false', 'off']) assert.equal(isV10LeadMarketEnabled({ KOVO_V10_LEAD_MARKET: optOut }), false, `explicit opt-out ${optOut}`)
-
   let nowMs = 1_000_000
   const hybrid = new SpendController({
     budgetUsd: 20,
@@ -578,8 +573,9 @@ test('W3-4: Tier-2 ProofSynthesizer is reachable from the sweep via a detected s
   const sweep = await executeLeadMarketSweep({
     routes: [W3_ROUTE('POST', '/api/w3/invites'), W3_ROUTE('PATCH', '/api/w3/roles/:id')], principals: PRINCIPALS, allowedOrigins: [ORIGIN],
     seedLeads: [
-      { operationKey: 'POST /api/w3/invites', vulnClass: 'w3_setup_wall', targetOracle: 'authz', evidenceStrength: 0.9 },
-      { operationKey: 'PATCH /api/w3/roles/:id', vulnClass: 'w3_single_reject', targetOracle: 'authz', evidenceStrength: 0.8 },
+      // script_proof: authz leads hand off to prove_hypothesis; Tier-2 script synthesis reachability is oracle-agnostic.
+      { operationKey: 'POST /api/w3/invites', vulnClass: 'w3_setup_wall', targetOracle: 'script_proof', evidenceStrength: 0.9 },
+      { operationKey: 'PATCH /api/w3/roles/:id', vulnClass: 'w3_single_reject', targetOracle: 'script_proof', evidenceStrength: 0.8 },
     ],
     turnDriver: async req => {
       if (req.toolNames.includes('submit_verify_script')) return [{ tool: 'submit_verify_script', script: W3_VALID_SCRIPT, vulnClass: 'authz', leadId: req.asset.assetId }]

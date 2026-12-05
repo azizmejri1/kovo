@@ -19,14 +19,13 @@ import { extractPolicyModel, type MissingRoleGuardLead } from '../src/server/dis
 import type { InvestigatorAction, Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
 import type { RuntimeServerAction } from '../src/server/engine/probing-helpers.ts'
 import { runShardedAppAudit } from '../src/server/engine/whitebox-app-auditor.ts'
-import { POLICY_LEADS_ENV, promoteDeterministicHypotheses } from '../src/server/engine/whitebox-deterministic-promotion.ts'
+import { promoteDeterministicHypotheses } from '../src/server/engine/whitebox-deterministic-promotion.ts'
 import { describeWhiteBoxStaticMatrix, runWhiteBoxPipeline } from '../src/server/engine/whitebox-pipeline.ts'
 
 const KIT = join(import.meta.dirname, 'fixtures', 'mechanism-kit-twins')
 const ORIGIN = 'http://127.0.0.1:4310'
 const PERSONAS = ['anon', 'org_a_owner', 'org_a_member', 'org_b_owner'] as const
 const PLANNER_TOOL = 'submit_whitebox_hypotheses'
-const ON = { [POLICY_LEADS_ENV]: '1' }
 
 const DELETE_ORG_ACTION_ID = 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2'
 const CHANGE_ROLE_ACTION_ID = 'b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3'
@@ -100,7 +99,7 @@ test('Fix 2: edgekit runtimeServerActions bind use-server RBAC dossier + next-ac
       runtimeServerActions: EDGEKIT_ACTIONS,
       turnDriver: emptyDriver,
       trivy: 'off',
-      env: { ...ON, KOVO_WB_SHARDED_AUDITOR: modeFlag },
+      env: { KOVO_WB_SHARDED_AUDITOR: modeFlag },
     })
     assert.equal(res.matrixStats.mode, modeFlag === '0' ? 'chunked' : 'sharded_app')
     assert.equal(res.matrixStats.policyDossiers, 1, `mode=${modeFlag}: 1 role-premise dossier`)
@@ -130,7 +129,7 @@ test('Fix 2: edgekit runtimeServerActions bind use-server RBAC dossier + next-ac
       runtimeServerActions: EDGEKIT_ACTIONS,
       turnDriver: emptyDriver,
       trivy: 'off',
-      env: { ...ON, KOVO_WB_SHARDED_AUDITOR: modeFlag },
+      env: { KOVO_WB_SHARDED_AUDITOR: modeFlag },
     })
     assert.equal(clean.matrixStats.policyDossiers, 0, `mode=${modeFlag} clean: 0 dossiers`)
     assert.equal(clean.hypotheses.filter(h => h.rolePremise !== undefined).length, 0)
@@ -145,7 +144,7 @@ test('Fix 2: edgekit runtimeServerActions bind use-server RBAC dossier + next-ac
     runtimeServerActions: EDGEKIT_ACTIONS,
     turnDriver: emptyDriver,
     maxFollowUpTurns: 0,
-    env: ON,
+    env: {},
   })
   const directRbac = direct.hypotheses.filter(h => h.rolePremise !== undefined)
   assert.equal(directRbac.length, 1)
@@ -171,7 +170,7 @@ test('Fix 3: chunked mode merges rolePremise onto colliding LLM hypotheses (both
         steps: ['Send PATCH as org_a_member'],
       }]),
       trivy: 'off',
-      env: { ...ON, KOVO_WB_SHARDED_AUDITOR: '0' },
+      env: { KOVO_WB_SHARDED_AUDITOR: '0' },
     })
     assert.equal(res.matrixStats.mode, 'chunked')
     assert.equal(res.matrixStats.policyLeads, 1)
@@ -211,7 +210,7 @@ test('Fix 3: chunked mode merges rolePremise onto colliding LLM hypotheses (both
       priority: 85,
     }]),
     trivy: 'off',
-    env: { ...ON, KOVO_WB_SHARDED_AUDITOR: '0' },
+    env: { KOVO_WB_SHARDED_AUDITOR: '0' },
   })
   assert.equal(clean.matrixStats.policyLeads, 0)
   assert.equal(clean.matrixStats.policyDossiers, 0)
@@ -250,7 +249,7 @@ test('Fix 3 edge case: two distinct Next.js Server Actions on the same page rout
       runtimeServerActions: actions,
       turnDriver: emptyDriver,
       trivy: 'off',
-      env: { ...ON, KOVO_WB_SHARDED_AUDITOR: '0' },
+      env: { KOVO_WB_SHARDED_AUDITOR: '0' },
     })
     assert.equal(res.matrixStats.mode, 'chunked')
     assert.equal(res.matrixStats.policyDossiers, 2, 'both distinct server actions on /settings survive without colliding')

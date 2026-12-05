@@ -20,7 +20,7 @@ import { BudgetExceededError } from '../runtime/llm/provider.ts'
 import type { WorkerBackend } from '../runtime/sandbox/worker-backend.ts'
 import type { ReplayProofReceiptRow } from '../storage/schema.ts'
 import type { AgentScriptProofRecord, Assignment, Run } from '../store.ts'
-import { adjudicateTranscriptWithChoreography, executeExperimentPlan, isV11ControlChoreographyEnabled, mergePathAndQuery, type ExperimentBrokerTransport, type ExperimentPlan, type MissingFactSlot, type TranscriptAdjudicationOutcome, type V11OracleClaim } from '../verify/adjudicator/transcript-adjudicator.ts'
+import { adjudicateTranscriptWithChoreography, executeExperimentPlan, mergePathAndQuery, type ExperimentBrokerTransport, type ExperimentPlan, type MissingFactSlot, type TranscriptAdjudicationOutcome, type V11OracleClaim } from '../verify/adjudicator/transcript-adjudicator.ts'
 import type { RecordedRequestExchange } from '../trace-proof-compiler.ts'
 import { adjudicateScriptProofTranscript, scriptAdjudicationRejectCodes, type ScriptProofAdjudication } from '../verify/adjudicator/script-proof-adjudication.ts'
 import { withReproducerPrimitives } from '../verify/script/plain-reproducer-shim.ts'
@@ -395,7 +395,9 @@ function buildLiveExperimentRunner(deps: Parameters<typeof buildLiveExperimentTr
     async adjudicateLiveClaim(claim: V11OracleClaim, recorded: readonly RecordedRequestExchange[], vulnClassHint?: string): Promise<{ readonly out: TranscriptAdjudicationOutcome; readonly hostSteps: ReplayTranscriptExchange[]; readonly recorded: readonly RecordedRequestExchange[] }> { // LIVE transcript; choreographed controls are brokered, persisted + cited like arms
       bindHostMintsFromRecordedExchanges(deps.hostMintLedger, recorded, personas)
       const choreoRecorded: RecordedRequestExchange[] = [], broker = brokerFor([], choreoRecorded)
-      const out = await adjudicateTranscriptWithChoreography({ v11Claim: claim, recordedExchanges: recorded, personas, kisSink: liveKisSink(deps.host.storage, deps.run.id, liveClaimOpId(claim, recorded)), ...(vulnClassHint ? { vulnClassHint } : {}), ...hostHints, credentialProvenance, ...(isV11ControlChoreographyEnabled() ? { sendAsPersona: (persona, req) => broker.sendHttp({ ...req, principalId: persona }) } : {}) })
+      const out = await adjudicateTranscriptWithChoreography({ v11Claim: claim, recordedExchanges: recorded, personas,
+        kisSink: liveKisSink(deps.host.storage, deps.run.id, liveClaimOpId(claim, recorded)), ...(vulnClassHint ? { vulnClassHint } : {}),
+        ...hostHints, credentialProvenance, sendAsPersona: (persona, req) => broker.sendHttp({ ...req, principalId: persona }) })
       const all = [...recorded, ...choreoRecorded], cited = all.filter(ex => out.exchangeIds.includes(ex.exchangeId))
       const probeId = out.receiptRow ? cited.findLast(ex => ex.pathAndQuery === out.receiptRow!.receipt.target.pathAndQuery)?.exchangeId : undefined
       return { out, hostSteps: cited.map(ex => toHostStep(ex, probeId)), recorded: all }
@@ -424,7 +426,7 @@ export function createV9LiveOracleHandlers(deps: {
   readonly budgetUsd?: number
   /** Optional env map (kept for call-site compatibility). */
   readonly env?: Readonly<Record<string, string | undefined>>
-  /** Optional C11 Proof Compiler host for `prove_hypothesis` (default-OFF behind `KOVO_PROVE_HYPOTHESIS_V1`). */ readonly proveHypothesis?: ProveHypothesisHost | null
+  /** Optional C11 Proof Compiler host for `prove_hypothesis` (absent => typed `compiler_unavailable`). */ readonly proveHypothesis?: ProveHypothesisHost | null
 }): Option7OracleHandlers {
   const { host, run, assignment, grant, secrets, metrics, approvedOrigins, verifyBackend } = deps
   const compositeOpts = buildCompositeVerifyOptionsFromGrant(grant)

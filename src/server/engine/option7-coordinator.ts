@@ -5,21 +5,21 @@ import { analyzeRepoAuthXRay, renderAuthXRayBrief, type AuthXRayReport } from '.
 import { buildBrowserDiscoverySessionOptions, createProxyWiredBrowserSession, type BrowserAuthCookie, type BrowserCaptureSnapshot } from './browser-proxy-bridge.ts'
 import { isPolicyOnlySummary, V9_MAX_POLICY_ONLY_TURN_CREDIT, V9BrokerPolicyRejection } from './broker-policy.ts'
 import type { DataAccessObligation, GraphqlSdlOperation } from '../discovery/audit/data-access-obligations.ts'
-import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'; import { isParallelStaticAuditorEnabled, runStaticAuditPipeline, staticAuditTextOf } from '../discovery/audit/parallel-static-auditor.ts'
-import { isV10MatrixSweepEnabled, type MatrixSweepResult } from './matrix-sweep.ts'
-import { resolveMatrixSweepActors, runOption7MatrixSweepPipeline } from './matrix-sweep-confirm.ts'
+import type { MissingRoleGuardLead } from '../discovery/audit/policy-model-extractor.ts'
+import type { MatrixSweepResult } from './matrix-sweep.ts'
+import { resolveMatrixSweepActors } from './matrix-sweep-confirm.ts'; import { runCoordinatorMatrixSweep } from './option7-matrix-sweep-stage.ts'
 import { renderOriginRouteDirectory, type ExecutableLead, type ExecutableLeadInput, type LeadMarketSnapshot } from './lead-market.ts'
 import { applyLiveWorldStateAndDigest, ConfirmedEndpointLedger, renderConfirmedStatusDigest, wrapConfirmedSubmitVerifyScript } from './confirmed-endpoint-ledger.ts'
 import { executeOracleToolAction, isOracleToolAction, type Option7OracleHandlers } from './oracle-tool-handlers.ts'
 import { executeLeadMarketSweep } from './specialist-auditors.ts'
 import { runAssetFrontierPhase, type AssetFrontierSnapshot, type AssetFrontierStoreOptions } from './option7-frontier-wiring.ts'
-import { isV10LeadMarketEnabled, type SpendControllerTelemetry } from './spend-controller.ts'
+import type { SpendControllerTelemetry } from './spend-controller.ts'
 import { isAuthInfraRoute, type BrokerSendFn, type CapabilityUnlockEvent } from './capability-matrix-prober.ts'
 import { CausalChainAutoCompiler, type BrokerExchangeRecord, type CapabilityNodeRecord, type CausalAutoCompilerOptions, type CausalChainCompileInput, type CompiledReplayDraft, type DerivedCryptoBindingRecord } from './causal-autocompiler.ts'
 import type { NamedSecret } from '../redact.ts'
 import { ContextForkManager, type ContextMessage } from './context-fork.ts'
 import { compactBranchDeltaMessages } from './branch-compaction.ts'
-import { assistantOutputOf, createTurnEmitter, failedTurnEntry, toTurnEntry, type Option7TurnEntry, type Option7TurnRecord } from './live-transcript-writer.ts'
+import { assistantOutputOf, createTurnEmitter, deferTurnResults, failedTurnEntry, notOfferedResult, toTurnEntry, type HostTurnOwner, type Option7TurnEntry, type Option7TurnRecord } from './live-transcript-writer.ts'
 import { EvidenceBus, type EvidenceBusStats } from './evidence-bus.ts'
 import { NegativeKnowledgeCache, normalizePathTemplate } from './negative-knowledge.ts'
 import { createBranchSecondPersonaTracker } from './idor-prompt-helpers.ts'
@@ -32,10 +32,10 @@ import { ResourceIsolationLedger } from './resource-isolation.ts'
 import { extractAuthXRayCodeSlices, readJailedSourceWindow } from './source-tools.ts'
 import { consumeSourceCallSlot, createSourceCallBudgetState, IDENTICAL_SOURCE_CALL_REPEAT_LIMIT, recordSourceBudgetWireProgress, renderSourceCapNudge, SOURCE_CALL_TOOLS, sourceCallSignature, type SourceCallBudgetState } from './source-call-budgets.ts'
 import { OPTION7_BRANCH_STALL_TURNS } from '../run-safety-budgets.ts'; import { codeMemoLensOf, isVerdictRedirect, Option7C12Runtime, parseToolSummary, VERDICT_TOOL_NAMES, withTrailingLiveContext, type Option7TurnEconomicsSnapshot } from './option7-c12-runtime.ts'
-import { buildDomainTopologyManifest, buildHunterAsset, isFullDuplexHuntersEnabled, offeredHunterLiveTools, type DomainTopologyManifest, type HunterSessionSummary } from './multi-lens-hunters.ts'
+import { buildDomainTopologyManifest, buildHunterAsset, offeredHunterLiveTools, type DomainTopologyManifest, type HunterSessionSummary } from './multi-lens-hunters.ts'
 import { backfillAttestedAppTenants, type AppTenantPersonaGrant } from './flash-world-seeder.ts'
 import { CredentialProvenanceStore } from '../core/auth/credential-provenance.ts'
-import { isV11WorldBuilderEnabled, materializeDomainState, renderMaterializedWorldDigest, type MaterializedWorld, type WorldCredentialSecret } from './domain-state-materializer.ts'
+import { materializeDomainState, renderMaterializedWorldDigest, type MaterializedWorld, type WorldCredentialSecret } from './domain-state-materializer.ts'
 import { bindingForTransport, extractMintedCandidates, selectAutoVerifyCandidates, type GridCapabilityTransport } from './option7-helpers.ts'
 import { executeInvestigatorAction, isRunStopError, recordHostAdjudicatedFinding, type AuthXRayState, type Option7ToolContext, type Option7ToolCounts } from './option7-tools.ts'
 
@@ -99,6 +99,7 @@ export interface Option7FactRecord {
 export interface Option7TurnRequest {
   readonly asset: CrownJewelAsset; readonly branchId: string; readonly turn: number
   readonly messages: readonly ContextMessage[]; readonly toolNames: readonly string[]; readonly role?: 'tactical' | 'reasoning'; /** Stage-scoped abort (e.g. Stage 0.5 wall-clock cap): drivers cancel the in-flight call and resolve `[]`. */ readonly signal?: AbortSignal
+  /** The caller executes the returned actions and settles their real results (`settleTurnResults`). */ readonly settlesResults?: boolean
 }
 export type Option7TurnDriver = (request: Option7TurnRequest) => Promise<readonly InvestigatorAction[]>
 export interface Option7VerifyRequest { readonly draft: CompiledReplayDraft; readonly asset: CrownJewelAsset; readonly invariant: SecurityInvariant; readonly replay: Option7HttpTransport }
@@ -119,20 +120,25 @@ export interface Option7EngineDeps {
   readonly precomputedAuthXRay?: AuthXRayReport | null
   readonly codeAuditHypotheses?: readonly CodeAuditHypothesis[]; readonly runtimeServerActions?: readonly RuntimeServerAction[]
   readonly negativeCache?: NegativeKnowledgeCache | null; readonly principalScopePolicy?: PrincipalScopePolicy | readonly string[]
-  readonly maxAssets?: number; readonly frontierV2?: boolean; readonly frontierStore?: AssetFrontierStoreOptions; /* C7: drain the omitted triage tail (default KOVO_FRONTIER_V2, OFF) / durable backing */ readonly assetConcurrency?: number; readonly maxTurnsPerBranch?: number
+  readonly maxAssets?: number; readonly assetConcurrency?: number; readonly maxTurnsPerBranch?: number
+  readonly frontierStore?: AssetFrontierStoreOptions // C7: durable frontier backing (the omitted triage tail always drains)
   readonly maxConcurrentBranches?: number; readonly maxForkDepth?: number; readonly compileMaxDepth?: number
   readonly draftCompiler?: (input: CausalChainCompileInput, options?: CausalAutoCompilerOptions) => CompiledReplayDraft
-  readonly raceBurstCount?: number; readonly raceTimeoutMs?: number; readonly raceTransport?: Option7RaceTransport | null
+  readonly raceTimeoutMs?: number; readonly raceTransport?: Option7RaceTransport | null
   readonly signal?: AbortSignal; readonly shouldStop?: () => string | null; readonly now?: () => number
   readonly onFact?: (fact: Option7FactRecord) => void; readonly onTurn?: (record: Option7TurnRecord) => void; readonly onEvent?: (kind: string, message: string, detail: Record<string, unknown>) => void
   readonly deadlineMs?: number; readonly runStartedAtMs?: number; readonly budgetUsd?: number; readonly spentUsd?: () => number; readonly maxTotalTurns?: number
+  /** Live run-total request counter; with `requestBudget` it arms the pre-investigator request ceiling on the matrix sweep. */
+  readonly spentRequests?: () => number
   readonly edgeProtectedOrigins?: readonly string[]; readonly oracleHandlers?: Option7OracleHandlers | null
   readonly dataAccessObligations?: readonly DataAccessObligation[]; readonly policyLeads?: readonly MissingRoleGuardLead[]; readonly sdlOperations?: readonly GraphqlSdlOperation[]; readonly leadMarketEnabled?: boolean; readonly hasReasoningPool?: boolean; readonly requestBudget?: number
-  /** V10-P2 (default-OFF `KOVO_V10_MATRIX_SWEEP`) deterministic path/ID matrix inputs; absent keeps the engine byte-identical. */
+  /** V10-P2 deterministic path/ID matrix inputs (unconditional stage; `matrixSweepEnabled: false` only for seed-surface-only composition). */
   readonly wireCatalog?: import('./wire-template-catalog.ts').WireTemplateCatalog | null; readonly personaLedger?: import('./persona-object-ledger.ts').PersonaObjectLedger | null; readonly workflowPlans?: readonly import('./workflow-synthesizer.ts').WorkflowPlan[]; readonly matrixSweepEnabled?: boolean; readonly onMatrixConfirmed?: (outcome: import('../verify/inline/matrix-tenancy-corroborator.ts').MatrixTenancyCorroborationOutcome) => { readonly findingId: string; readonly created: boolean } | void
   readonly initialWorldState?: string; readonly renderWorldState?: (() => string) | null // live Persona World State, re-read every turn
-  /** v11 Stage 0.5 World Builder (default-ON; `KOVO_V11_WORLD_BUILDER=0` opts out); `credentialProvenance` receives derived-credential lineage (run-scoped store when absent). */
-  readonly worldBuilderEnabled?: boolean; readonly credentialProvenance?: CredentialProvenanceStore | null; readonly personaGrants?: ReadonlyMap<string, AppTenantPersonaGrant> | null; readonly fullDuplexHunters?: boolean; readonly staticAuditorEnabled?: boolean // staticAuditorEnabled: default `KOVO_V11_STATIC_AUDITOR` (OFF); fullDuplexHunters: default `KOVO_V11_FULL_DUPLEX_HUNTERS` (OFF); personaGrants: live `grant.personas` (or ride on `verifier.personaGrants`): attested app tenants backfill missing `tenantRef`s
+  /** v11 Stage 0.5 World Builder (unconditional stage; `worldBuilderEnabled: false` only for seed-surface-only composition); `credentialProvenance` receives derived-credential lineage (run-scoped store when absent). */
+  readonly worldBuilderEnabled?: boolean; readonly credentialProvenance?: CredentialProvenanceStore | null
+  /** Live `grant.personas` (or ride on `verifier.personaGrants`): attested app tenants backfill missing `tenantRef`s. */
+  readonly personaGrants?: ReadonlyMap<string, AppTenantPersonaGrant> | null
 }
 
 /** Retired Wave-2 continuation stats (kept for result-shape compatibility; Lead Market owns continuation). */
@@ -170,8 +176,6 @@ const ORACLE_TOOL_NAMES: readonly string[] = ['mint_canary', 'check_canary', 'br
 const WHITEBOX_TOOL_NAMES: readonly string[] = [...BASE_TOOL_NAMES, 'read_source', 'grep_source'], REPO_BASH_TOOL_NAMES: readonly string[] = [...WHITEBOX_TOOL_NAMES, 'repo_bash']
 const DEFAULT_ASSET_CONCURRENCY = 4, MAX_TRACE_BYTES = 16 * 1024, DELTA_COMPACT_THRESHOLD = 48 // 48 deltas (~24 turns) before folding: 16 caused source-read amnesia within ~4 reads
 const WAVE2_RETIRED_REASON = 'retired: Lead Market closed loop owns continuation', WORLD_STATE_HEADER = '## Persona World State', EMPTY_TURN_NOTE = { text: '[host] model turn returned no tool calls.' }
-/** Tools outside a host-handled (lead-market / world-seeder) turn's offered vocabulary are never executed; the durable transcript must say so, never a fabricated success. */
-const notOfferedResult = (tool: string, handledBy: HostTurnOwner): string => JSON.stringify({ ok: false, error: 'TOOL_NOT_OFFERED', handledBy, detail: `${tool.slice(0, 64)} is not offered on this ${handledBy.replace('_', '-')} turn; it was ignored and not executed` }); type HostTurnOwner = 'lead_market' | 'world_seeder' | 'static_auditor'
 /** Per-asset live activity; `origins` = canonical HTTP origins any of the asset's branches recorded an exchange on (origin-coverage frontier). */
 type AssetActivity = { sourceBudget: SourceCallBudgetState; mutations: number; verifyCalls: number; nudged: boolean; verifyRejects: string[]; missingFacts: string[]; origins: Set<string> }
 const canonicalOrigin = (raw: unknown): string | null => { if (typeof raw !== 'string') return null; try { const o = new URL(raw.trim()).origin.toLowerCase(); return o.startsWith('http://') || o.startsWith('https://') ? o : null } catch { return null } }
@@ -250,7 +254,7 @@ class Option7Engine implements Option7ToolContext {
     try {
       this.startedAtMs = this.now()
       this.seedGrid()
-      this.authXRayState = this.runAuthXRay(); const staticAudit = this.runStaticAudit() // B1: overlaps browser discovery / World Builder / matrix sweep
+      this.authXRayState = this.runAuthXRay()
       const browserSnapshot = await this.runBrowserDiscovery()
       this.browserEndpointCount = browserSnapshot?.endpoints.length ?? 0
       const browserRoutes: GridRoute[] = (browserSnapshot?.endpoints ?? []).map(ep => ({
@@ -260,15 +264,19 @@ class Option7Engine implements Option7ToolContext {
       }))
       this.liveRoutes = [...this.deps.routes, ...browserRoutes]; this.confirmedEndpoints.setKnownRoutes(this.liveRoutes)
       this.serviceOriginMap = correlateServiceOrigins({ allowedOrigins: this.allowedOrigins, liveRoutes: this.liveRoutes, authXRay: this.authXRayState.report })
-      await this.c12.startup({ ...(this.deps.signal ? { signal: this.deps.signal } : {}), readiness: { origins: this.allowedOrigins.length, principals: this.deps.principals.length, seedOps: this.liveRoutes.length }, laneB: () => this.runWorldBuilder().then(() => this.worldResult) }) // Lane A host-known readiness || Lane B World Builder (awaited unless KOVO_V12_TWO_LANE_STARTUP)
-      const matrixLeads = await this.runMatrixSweep(); await staticAudit // Top-10 static-audit leads land in codeAuditHypotheses before triage + Lead Market seeding (Turn 1)
+      // Lane A host-known readiness || Lane B World Builder (2-lane: Turn 1 proceeds, branches park on the WorldEscrow)
+      await this.c12.startup({
+        ...(this.deps.signal ? { signal: this.deps.signal } : {}), laneB: () => this.runWorldBuilder().then(() => this.worldResult),
+        readiness: { origins: this.allowedOrigins.length, principals: this.deps.principals.length, seedOps: this.liveRoutes.length },
+      })
+      const matrixLeads = await this.runMatrixSweep()
       const triage = triageCrownJewelAssetsDetailed({
         routes: this.deps.routes, authXRay: this.authXRayState.report, browserSnapshot,
         ...(this.deps.codeAuditHypotheses?.length ? { codeAuditHypotheses: this.deps.codeAuditHypotheses } : {}),
         principals: this.deps.principals, ...(this.deps.maxAssets !== undefined ? { maxAssets: this.deps.maxAssets } : {}),
         ...(this.deps.edgeProtectedOrigins?.length ? { edgeProtectedOrigins: this.deps.edgeProtectedOrigins } : {}), ...(this.deps.runtimeServerActions?.length ? { runtimeServerActions: this.deps.runtimeServerActions } : {}),
       }), assets = triage.assets
-      if (this.deps.leadMarketEnabled ?? isV10LeadMarketEnabled()) {
+      if (this.deps.leadMarketEnabled !== false) {
         const sweep = await executeLeadMarketSweep({
           routes: this.liveRoutes, principals: this.deps.principals, allowedOrigins: this.allowedOrigins, authXRay: this.authXRayState.report,
           ...(this.deps.dataAccessObligations ? { obligations: this.deps.dataAccessObligations } : {}), ...(this.deps.codeAuditHypotheses ? { codeAuditHypotheses: this.deps.codeAuditHypotheses } : {}), ...(this.deps.workflowPlans?.length ? { workflowPlans: this.deps.workflowPlans } : {}), ...(matrixLeads.length > 0 ? { seedLeads: matrixLeads } : {}),
@@ -277,7 +285,11 @@ class Option7Engine implements Option7ToolContext {
           startedAtMs: finiteNum(this.deps.runStartedAtMs) ?? this.startedAtMs, now: this.now, ...(this.deps.requestBudget !== undefined ? { requestBudget: this.deps.requestBudget } : {}),
           ...(this.deps.hasReasoningPool !== undefined ? { hasReasoningPool: this.deps.hasReasoningPool } : {}), ...(this.deps.signal ? { signal: this.deps.signal } : {}),
           ...(this.deps.shouldStop ? { shouldStop: this.deps.shouldStop } : {}), ...(this.deps.oracleHandlers?.submitVerifyScript ? { submitVerifyScript: wrapConfirmedSubmitVerifyScript(this.deps.oracleHandlers.submitVerifyScript, this.confirmedEndpoints, () => `v10_script_${this.confirmed.length + 1}`) } : {}),
-          onNote: n => this.notes.push(n), ...(this.hasSourceTools ? { executeSourceTool: (sessionId: string, action: InvestigatorAction) => this.executeHunterTool(sessionId, action), sourceToolNames: this.activeToolNames.filter(t => SOURCE_CALL_TOOLS.has(t)) } : {}), ...((this.deps.fullDuplexHunters ?? isFullDuplexHuntersEnabled()) ? { executeLiveTool: (sessionId: string, action: InvestigatorAction) => this.executeHunterTool(sessionId, action, true), liveToolNames: this.hunterLiveToolNames() } : {}),
+          onNote: n => this.notes.push(n), ...(this.hasSourceTools ? {
+            executeSourceTool: (sessionId: string, action: InvestigatorAction) => this.executeHunterTool(sessionId, action),
+            sourceToolNames: this.activeToolNames.filter(t => SOURCE_CALL_TOOLS.has(t)) } : {}),
+          executeLiveTool: (sessionId: string, action: InvestigatorAction) => this.executeHunterTool(sessionId, action, true),
+          liveToolNames: this.hunterLiveToolNames(), // full-duplex hunters
           resolveHandlerSlice: lead => this.handlerSliceFor(lead, this.leadAssetIds.get(lead.id)), ...(this.deps.frontierStore ? { frontierStore: this.deps.frontierStore } : {}), // C7 durable lead frontier (same run SQLite handle, `lead` lane)
           // C11 Tier-2 hand-off: the run's compiler, whose confirmations land on the run ledgers through the SAME recorder a model `prove_hypothesis` call uses
           proveHypothesis: this.deps.oracleHandlers?.proveHypothesis ?? null,
@@ -290,7 +302,8 @@ class Option7Engine implements Option7ToolContext {
         })
         this.leadMarketResult = sweep.market; this.spendResult = sweep.spend
         this.huntersResult = { summaries: sweep.hunterSummaries, topology: sweep.topology, skepticDropped: sweep.skepticDropped, siblingLeadsEnqueued: sweep.siblingLeadsEnqueued, closedLoopPasses: sweep.closedLoopPasses, leadsStreamed: sweep.hunterLeadsStreamed, ...(sweep.firstHunterLeadMs !== undefined ? { firstLeadMs: sweep.firstHunterLeadMs } : {}) }
-        return this.buildResult([...(sweep.assets.length > 0 ? sweep.assets : assets), ...await this.drainAssetFrontier(triage, true)], browserSnapshot) // C7: the omitted triage tail stays ledger-visible under the Lead Market (drained under KOVO_FRONTIER_V2)
+        const tail = await this.drainAssetFrontier(triage, true) // C7: the omitted triage tail drains through the asset-owner loop under the Lead Market
+        return this.buildResult([...(sweep.assets.length > 0 ? sweep.assets : assets), ...tail], browserSnapshot)
       }
       return this.buildResult(await this.drainAssetFrontier(triage, false), browserSnapshot)
     } finally {
@@ -300,10 +313,13 @@ class Option7Engine implements Option7ToolContext {
     }
   }
 
-  /** C7 asset frontier (durable `frontierStore` when wired; emits `v9.option7.asset_frontier`): the triage wave best-first (+ omitted tail under KOVO_FRONTIER_V2), or only the tail when the Lead Market owns the wave. */
+  /** C7 asset frontier (durable `frontierStore` when wired; emits `v9.option7.asset_frontier`): the triage wave best-first + the omitted tail, or only the tail when the Lead Market owns the wave. */
   private async drainAssetFrontier(triage: AssetTriageResult, leadMarketOwnsWave: boolean): Promise<readonly CrownJewelAsset[]> {
     let assetsSucceeded = 0; const assetErrors: unknown[] = []
-    const phase = await runAssetFrontierPhase({ triage, leadMarketOwnsWave, ...(this.deps.frontierV2 !== undefined ? { frontierV2: this.deps.frontierV2 } : {}), ...(this.deps.frontierStore ? { store: this.deps.frontierStore } : {}), ...(this.deps.onEvent ? { onEvent: this.deps.onEvent } : {}), concurrency: this.assetConcurrency(), stopReason: () => this.checkStopReason(), runAsset: async ({ asset }) => {
+    const phase = await runAssetFrontierPhase({
+      triage, leadMarketOwnsWave, ...(this.deps.frontierStore ? { store: this.deps.frontierStore } : {}),
+      ...(this.deps.onEvent ? { onEvent: this.deps.onEvent } : {}),
+      concurrency: this.assetConcurrency(), stopReason: () => this.checkStopReason(), runAsset: async ({ asset }) => {
       try {
         await this.runAssetOwner(asset); await this.runOriginCoverage(asset); assetsSucceeded += 1
         this.emitFact({ kind: 'note', origin: this.preferredOriginForAsset(asset), summary: `Asset '${asset.assetId}' (${asset.category}) sweep completed (${this.confirmed.length} confirmed finding(s) run-wide).`, data: { assetId: asset.assetId, category: asset.category, turnsExecuted: this.counts.turnsExecuted } })
@@ -509,7 +525,7 @@ class Option7Engine implements Option7ToolContext {
       }
       const crossAcctNudge = !settled && this.confirmed.length === confirmedBefore ? secondPersonaNudge.consumeNudge(turn) : undefined
       if (crossAcctNudge) this.forks.appendDelta(branchId, { role: 'user', content: crossAcctNudge })
-      if (settled || econ.halted) break // econ.halted only under KOVO_V12_VERDICT_GATE_HALT
+      if (settled || econ.halted) break // econ.halted: VerdictGate trip ends the branch and advances the frontier
       // Identical-action stall guard: consecutive turns that only repeat already-answered calls make zero progress.
       stallTurns = progress ? 0 : stallTurns + 1
       if (stallTurns >= OPTION7_BRANCH_STALL_TURNS) { this.notes.push(`branch ${branchId} ended: ${stallTurns} consecutive identical-action turn(s) (stall guard)`); break }
@@ -540,20 +556,17 @@ class Option7Engine implements Option7ToolContext {
     }
     if (settled) this.forks.completeBranch(branchId, 'investigator settled the asset sweep')
   }
-
   /** Explicit operator turn budget (`maxTotalTurns`); pure policy-rejection turns are credited back (bounded). */
   private totalTurnBudgetReached(): boolean {
     const cap = finiteNum(this.deps.maxTotalTurns)
     return cap !== undefined && cap > 0 && this.counts.turnsExecuted - this.policyOnlyTurns >= Math.floor(cap)
   }
-
   enqueueBranchHint(branchId: string, content: string): void {
     if (!content) return
     const list = this.pendingBranchHints.get(branchId)
     if (list) list.push(content)
     else this.pendingBranchHints.set(branchId, [content])
   }
-
   private renderRouteDirectory(asset: CrownJewelAsset): string {
     return renderOriginRouteDirectory({ asset, allowedOrigins: this.allowedOrigins, liveRoutes: this.liveRoutes, authXRay: this.authXRayState.report, serviceOriginMap: this.serviceOriginMap })
   }
@@ -697,16 +710,8 @@ class Option7Engine implements Option7ToolContext {
   private preferredOriginForAsset(asset: CrownJewelAsset): string { return asset.origins.find(o => o.startsWith('http://') || o.startsWith('https://')) ?? this.allowedOrigins[0] ?? 'http://127.0.0.1' }
   private emitFact(fact: Option7FactRecord): void { try { this.deps.onFact?.(fact) } catch { /* ignore */ } }
   private async runMatrixSweep() {
-    if (!(this.deps.matrixSweepEnabled ?? isV10MatrixSweepEnabled())) return []
-    const out = await runOption7MatrixSweepPipeline({
-      allowedOrigins: this.allowedOrigins, routes: this.liveRoutes, principals: this.deps.principals, transport: this.deps.transport, wireCatalog: this.deps.wireCatalog, personaLedger: this.deps.personaLedger,
-      ...(this.deps.dataAccessObligations ? { obligations: this.deps.dataAccessObligations } : {}), ...(this.deps.policyLeads ? { policyLeads: this.deps.policyLeads } : {}),
-      ...(this.deps.sdlOperations ? { sdlOperations: this.deps.sdlOperations } : {}), ...(this.deps.runtimeServerActions ? { runtimeServerActions: this.deps.runtimeServerActions } : {}),
-      ...(this.authXRayState.report ? { precomputedAuthXRay: this.authXRayState.report } : this.deps.precomputedAuthXRay ? { precomputedAuthXRay: this.deps.precomputedAuthXRay } : {}),
-      ...(this.deps.repoDir ? { repoDir: this.deps.repoDir } : {}), ...(this.deps.signal ? { signal: this.deps.signal } : {}), ...(this.deps.shouldStop ? { shouldStop: this.deps.shouldStop } : {}), now: this.now, canaryRunId: this.deps.runId,
-      ...(this.deps.onEvent ? { onEvent: this.deps.onEvent } : {}),
-      onConfirmed: outcome => { const persisted = this.deps.onMatrixConfirmed?.(outcome); const fid = persisted?.findingId ?? `mxs_${this.confirmed.length + 1}`; const inv: SecurityInvariantKind = outcome.oracleId === 'tenancy_canary' ? 'tenant_isolation' : 'privilege_boundary'; this.confirmedEndpoints.record({ findingId: fid, origin: outcome.origin, method: outcome.method, path: outcome.path, ...(outcome.verdict?.operationKey ? { operationKey: outcome.verdict.operationKey } : {}), oracleId: outcome.oracleId, vulnClass: outcome.vulnClass, invariantKind: inv, source: 'matrix_sweep' }); if (!this.confirmed.some(f => f.findingId === fid)) { this.confirmed.push({ findingId: fid, assetId: 'asset_matrix_sweep', invariantKind: inv, principalId: 'host_verified', draftId: `matrix_${outcome.oracleId}`, summary: outcome.title, terminal: { origin: outcome.origin, method: outcome.method, path: outcome.path, impactTier: 'matrix_kernel_confirmed' }, verifierReason: outcome.reason }); this.bus.publish({ kind: 'invariant_falsified', assetId: 'asset_matrix_sweep', invariantKind: inv, principalId: 'host_verified', findingId: fid, draftId: `matrix_${outcome.oracleId}`, summary: outcome.reason }) } return persisted },
-    })
+    if (this.deps.matrixSweepEnabled === false) return []
+    const out = await runCoordinatorMatrixSweep(this, this.liveRoutes, this.authXRayState.report)
     this.matrixSweepResult = out.result; this.matrixRemainingLeads = out.remainingLeads; this.notes.push(out.telemetry.note); this.emitFact(out.telemetry.fact); return out.remainingLeads
   }
   private renderConfirmedDigest(asset?: CrownJewelAsset): string {
@@ -724,20 +729,20 @@ class Option7Engine implements Option7ToolContext {
   /** Lead-market hunter / specialist / proof-synthesizer and Stage 0.5 Flash world-seeder LLM turns count in `turnsExecuted` and reach `onTurn`, so turnsUsed > 0 => durable transcript turns > 0. */
   private recordedLeadMarketDriver(driver: Option7TurnDriver, handledBy: HostTurnOwner = 'lead_market'): Option7TurnDriver {
     return async req => {
-      const actions = await this.durableTurn({ assetId: req.asset.assetId, branchId: req.branchId, turn: req.turn }, () => driver({ ...req, messages: handledBy === 'static_auditor' ? req.messages : this.withLiveWorldState(req.messages, 'user', req.branchId, req.asset) })), turnsExecuted = ++this.counts.turnsExecuted + this.failedTurns, entries = actions.map(a => { const { tool, callId, ...args } = a as { tool: string; callId?: string } & Record<string, unknown>; return toTurnEntry(callId ?? `call_${++this.callSeq}`, tool, args, req.toolNames.includes(tool) ? JSON.stringify({ ok: true, handledBy }) : notOfferedResult(tool, handledBy)) })
-      this.emitTurn({ assetId: req.asset.assetId, branchId: req.branchId, turn: req.turn, turnsExecuted, entries }, assistantOutputOf(actions) ?? EMPTY_TURN_NOTE); return actions
+      const at = { assetId: req.asset.assetId, branchId: req.branchId, turn: req.turn }, handled = JSON.stringify({ ok: true, handledBy })
+      const messages = this.withLiveWorldState(req.messages, 'user', req.branchId, req.asset)
+      const actions = await this.durableTurn(at, () => driver({ ...req, messages })), n = ++this.counts.turnsExecuted + this.failedTurns
+      const emit = (rs: readonly (string | undefined)[]): void => this.emitTurn({ ...at, turnsExecuted: n, entries: actions.map((a, i) => {
+        const { tool, callId, ...args } = a as { tool: string; callId?: string } & Record<string, unknown>
+        const result = rs[i] ?? (req.toolNames.includes(tool) ? handled : notOfferedResult(tool, handledBy))
+        return toTurnEntry(callId ?? `call_${++this.callSeq}`, tool, args, result)
+      }) }, assistantOutputOf(actions) ?? EMPTY_TURN_NOTE)
+      return req.settlesResults && actions.length > 0 ? deferTurnResults(actions, emit) : (emit([]), actions) // executors settle results
     }
-  }
-  /** B1 (default-OFF `KOVO_V11_STATIC_AUDITOR`): parallel map-reduce static audit — Stage A guard / authz-helper bodies first, then every AST route (Program Graph `#gql:` / tRPC / Next.js / REST handlers + Auth X-Ray, live-matched first; never gated on Auth X-Ray finding routes). White-box + LLM only (`--no-llm` never runs this engine, `--seed-surface-only` settles hunter-prefixed turns without an LLM call); guard leads (priority 99) then Top-10 route leads are prepended as Turn-1 hypotheses; emits `v9.option7.parallel_static_audit`. Never throws. */
-  private async runStaticAudit(): Promise<void> {
-    if (!(this.deps.staticAuditorEnabled ?? isParallelStaticAuditorEnabled())) return // live routes = seeded `deps.routes` (browser routes carry no source and land later; reading them here would be order-dependent)
-    const base = this.deps.turnDriver ?? ((req: Option7TurnRequest) => this.modelTurn(systemOf(req.messages), req.messages)), driver = this.recordedLeadMarketDriver(req => base({ ...req, toolNames: [] }), 'static_auditor'), asset = buildHunterAsset('static_auditor', 'Parallel static guard-anomaly audit', { allowedOrigins: this.allowedOrigins, routes: [], principals: [] }) // toolNames [] => one-shot text turn per batch (own session key); recorded as `complete`
-    try { const out = await runStaticAuditPipeline({ repoDir: this.hasSourceTools ? this.deps.repoDir! : null, liveRoutes: this.deps.routes, authXRayRoutes: this.authXRayState.report?.routes ?? null, llmCall: async c => staticAuditTextOf(await driver({ asset, branchId: `static_audit_b${c.batchIndex + 1}`, turn: c.batchIndex + 1, messages: [{ role: 'system', content: c.system }, { role: 'user', content: c.user }], toolNames: ['complete'], role: 'tactical' })), ...(this.deps.signal ? { signal: this.deps.signal } : {}), ...(this.deps.onEvent ? { onEvent: this.deps.onEvent } : {}) })
-      this.notes.push(out.note); if (out.hypotheses.length > 0) this.deps = { ...this.deps, codeAuditHypotheses: [...out.hypotheses, ...(this.deps.codeAuditHypotheses ?? [])] } } catch (err) { this.notes.push(`static auditor failed closed: ${(err instanceof Error ? err.message : String(err)).slice(0, 160)}`) }
   }
   /** Stage 0.5 World Builder: materialize personas / canary child DAGs / derived credentials from the domain topology (white-box only). */
   private async runWorldBuilder(): Promise<void> {
-    if (!(this.deps.worldBuilderEnabled ?? isV11WorldBuilderEnabled())) return
+    if (this.deps.worldBuilderEnabled === false) return
     const manifest = this.hasSourceTools ? buildDomainTopologyManifest({ routes: this.liveRoutes, principals: this.deps.principals }) : null, adopted: string[] = []
     try {
       this.worldResult = await materializeDomainState({

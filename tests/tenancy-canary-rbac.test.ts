@@ -23,7 +23,7 @@ import { decodeProtocolRequest } from '../src/server/protocol/operation-ir.ts'
 import { PersonaObjectLedger, type PersonaObjectEntry } from '../src/server/engine/persona-object-ledger.ts'
 import { WireTemplateCatalog } from '../src/server/engine/wire-template-catalog.ts'
 import {
-  buildMatrixSweepPlan, isV10MatrixSweepEnabled, KOVO_V10_MATRIX_SWEEP_ENV,
+  buildMatrixSweepPlan,
 } from '../src/server/engine/matrix-sweep.ts'
 import type { DataAccessObligation } from '../src/server/discovery/audit/data-access-obligations.ts'
 
@@ -930,10 +930,7 @@ function ledgerEntry(entry: Omit<PersonaObjectEntry, 'mintSource'>): PersonaObje
   return { ...entry, mintSource: 'live_create' }
 }
 
-test('v10 matrix-sweep: default-ON deterministic plan feeds the live tenancy oracle', async t => {
-  assert.equal(isV10MatrixSweepEnabled({}), true)
-  assert.equal(isV10MatrixSweepEnabled({ [KOVO_V10_MATRIX_SWEEP_ENV]: '1' }), true)
-  assert.equal(isV10MatrixSweepEnabled({ [KOVO_V10_MATRIX_SWEEP_ENV]: '0' }), false)
+test('v10 matrix-sweep: unconditional deterministic plan feeds the live tenancy oracle', async t => {
   const origin = await startServer(t, { items: new Map(), keys: new Map(), nextKey: 0 })
 
   const setup = await call(origin, 'POST', '/api/items', owner, { secret: READ_CANARY, name: 'matrix-target' })

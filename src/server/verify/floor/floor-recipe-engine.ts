@@ -14,32 +14,45 @@
  * Confirmation itself is the recipe's `ProofReceipt` verified by `verifyReceipt` — never a
  * declarative-spec assertion. A wired pair must not fall back to `verifyReplaySpec`; the verifier
  * throws if it is called for one (`assertRecipeWiredKind`).
+ *
+ * Module layout: this file is the public facade and owns the recipe dispatch, Tier-1 gate, retest,
+ * and the rce/cache/auth typed runners; cohesive helpers live in `floor-recipe-engine-*.ts` siblings
+ * (`-tier1`, `-results`, `-runner-support`, `-replay-steps`), which never import this facade.
  */
-import { createHash, createHmac, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { diffResponse } from '../../../../worker/analyzers.ts'
 import type { StateChangeApprovalContext } from '../../boundary/transport/approval-judge.ts'
-import type { Severity } from '../../floor-heuristics.ts'
-import { POSTURE_CATEGORY_RE, POSTURE_CWES, rolePrivilegeRank } from '../../floor-heuristics.ts'
-import { ScopedBrowser } from '../../boundary/browser/scoped-browser.ts'
-import type { BrowserSessionStep } from '../../boundary/browser/scoped-browser.ts'
+import { rolePrivilegeRank } from '../../floor-heuristics.ts'
 import { CUT3_FLOOR_RECIPE_IDS, RETIRED_FLOOR_RECIPE_ID_SET, brokerFloorRecipeDeps, cut3FloorRecipe, floorRecipe, runCut3Recipe, runFloorRecipe } from './floor-recipes.ts'
-import type {
-  Cut3FloorRecipeArgs, Cut3FloorRecipeArgsMap, Cut3FloorRecipeId, DisclosureArgs, FloorRecipeArgs, FloorRecipeArgsMap,
-  FloorRecipeDeps, FloorRecipeExecution, FloorRecipeId, OobCallbackArgs, PersistedMutationArgs,
-} from './floor-recipes.ts'
+import type { Cut3FloorRecipeArgsMap, Cut3FloorRecipeId, FloorRecipeArgsMap, FloorRecipeDeps, FloorRecipeExecution } from './floor-recipes.ts'
 import { assessBoundary, assessMfaBypass, classifyBoundaryClaim } from '../../oracle-invariants.ts'
-import type { ImpactStep, RoleName } from '../../oracle-invariants.ts'
+import type { RoleName } from '../../oracle-invariants.ts'
 import { classifyRetestHealth } from '../../retest-health.ts'
 import type { RetestHealthAssessment } from '../../retest-health.ts'
 import { HostFactLog } from '../../host-fact-log.ts'
 import { proofReceiptMode } from '../../proof-receipt.ts'
 import type { ProofReceipt, ReceiptTranscript, ReceiptTranscriptEntry, ReceiptVerification } from '../../proof-receipt.ts'
 import { defaultTerminalOracleRegistry } from '../../terminal-oracle-registry.ts'
-import { evaluateUniversalPrimitive, resolveUniversalPrimitive } from '../../v8-oracle-families.ts'
-import type { HostSignedRecord, SignatureVerifier, UniversalEvidencePrimitive, UniversalPrimitiveDecision } from '../../v8-oracle-families.ts'
-import type { ReplayReceiptCheck, ReplayVerdict, ReplayVerificationResult, RetestReplayResult, RetestVerdict } from '../replay/replay-verifier.ts'
-import { CWE_NUMBER_RE, floorRecipeVerdictDecision, impactStepsFromStepsOut, receiptVulnClassFor, staticAstProofDecision, typedRunnerDecision, vulnClassForImpactClass } from '../../kernel/floor/engine-verdicts.ts'
+import { evaluateUniversalPrimitive } from '../../v8-oracle-families.ts'
+import type { HostSignedRecord, UniversalPrimitiveDecision } from '../../v8-oracle-families.ts'
+import type { ReplayVerificationResult, RetestReplayResult, RetestVerdict } from '../replay/replay-verifier.ts'
+import { CWE_NUMBER_RE, impactStepsFromStepsOut, receiptVulnClassFor, typedRunnerDecision, vulnClassForImpactClass } from '../../kernel/floor/engine-verdicts.ts'
 import type { BuiltReplayReceipt } from '../../kernel/floor/engine-verdicts.ts'
+import { cacheBusterValueRegex, containsDestructivePayload, extractCacheBusterParam } from '../../../replay-spec.ts'
+import type { AuthMutation, DeclarativeReplaySpec, FloorRecipeEnvelope, ReplayStep } from '../../../replay-spec.ts'
+import type { BrokerExchangeResult, BrokerHttpRequest, RequestBroker, Grant } from '../../boundary/transport/broker.ts'
+import type { CanaryBroker } from '../../boundary/transport/canary-broker.ts'
+import { redactJsonValue } from '../../redact.ts'
+import type { Store } from '../../store.ts'
+import { normalizeStructuralTokens, openCanarySession, structuralDiffNormalized } from '../script/verify-support.ts'
+import type { EphemeralCanarySession } from '../script/verify-support.ts'
+import { cacheDifferentialDecision, digestText, exchangeRecord, rceWitnessDecision, tier1Decision, tier1HostSigner, tier1PrimitiveForRecipe } from './floor-recipe-engine-tier1.ts'
+import type { PersistedFloorRecipeArgs, PersistedFloorRecipeId } from './floor-recipe-engine-tier1.ts'
+import { recipeRetestResult } from './floor-recipe-engine-results.ts'
+import type { FloorRecipePlan } from './floor-recipe-engine-results.ts'
+import { evaluateRunnerOobReceipt, makeRunnerRecorder, runnerAlphaToken, runnerBase64urlJson, runnerFiveDigitPrime, runnerHandleError, runnerResult, runnerSecrets } from './floor-recipe-engine-runner-support.ts'
+import type { LegacySpecRunnerContext } from './floor-recipe-engine-runner-support.ts'
+import { defaultRequireControlNonError, inconclusiveResult, interpolateValue, isUnexpectedErrorStatus, retiredFloorRecipeResult, stepToBrokerRequest } from './floor-recipe-engine-replay-steps.ts'
 
 // Stable engine surface re-exported from the confirmation kernel (definitions live in `kernel/floor/*`).
 export { CWE_TO_RECEIPT_CLASS, RECEIPT_EXEMPT_HOST_SPEC_KINDS, impactStepsFromStepsOut, isReceiptExemptHostSpec, receiptVulnClassFor } from '../../kernel/floor/engine-verdicts.ts'
@@ -48,21 +61,18 @@ export { classifyHttpChainAssertion, isSuccessStatus } from '../../kernel/floor/
 export type { HttpChainAssertionEvidence, HttpChainDifferential, HttpChainProofStrength } from '../../kernel/floor/recipe-verdicts.ts'
 
 export { proofReceiptMode }
-import { cacheBusterValueRegex, containsDestructivePayload, extractCacheBusterParam } from '../../../replay-spec.ts'
-import type { AuthMutation, DeclarativeReplaySpec, FloorRecipeEnvelope, ReplayStep } from '../../../replay-spec.ts'
-import { BrokerApprovalRequired, BrokerCircuitOpen, BrokerDenied } from '../../boundary/transport/broker.ts'
-import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../../boundary/transport/broker.ts'
-import type { CanaryBroker } from '../../boundary/transport/canary-broker.ts'
-import { personaSecrets } from '../../boundary/custody/vault.ts'
-import { redact, redactJsonValue } from '../../redact.ts'
-import type { NamedSecret } from '../../redact.ts'
-import type { Store } from '../../store.ts'
-import { normalizeStructuralTokens, openCanarySession, structuralDiffNormalized } from '../script/verify-support.ts'
-import type { EphemeralCanarySession } from '../script/verify-support.ts'
-import type { WorkerBackend } from '../../runtime/sandbox/worker-backend.ts'
 
-export type PersistedFloorRecipeId = FloorRecipeId | Cut3FloorRecipeId
-export type PersistedFloorRecipeArgs = FloorRecipeArgs | Cut3FloorRecipeArgs
+// Public surface of the split sibling modules (same symbols the pre-split engine exported).
+export { cacheDifferentialDecision, mutationBindingError, rceWitnessDecision, tier1HostSigner, tier1PrimitiveForRecipe, tier1TranscriptRecords } from './floor-recipe-engine-tier1.ts'
+export type { PersistedFloorRecipeArgs, PersistedFloorRecipeId } from './floor-recipe-engine-tier1.ts'
+export { SEVERITY_BY_CLASS, browserSessionSeam, recipeRetestResult } from './floor-recipe-engine-results.ts'
+export type { FloorRecipePlan } from './floor-recipe-engine-results.ts'
+export { runStaticAstProofRecipe } from './floor-recipe-engine-runner-support.ts'
+export type { LegacySpecRunnerContext } from './floor-recipe-engine-runner-support.ts'
+export {
+  RETIRED_LEGACY_SPEC_KINDS, RETIRED_LEGACY_SPEC_REASON, defaultRequireControlNonError, inconclusiveResult,
+  isUnexpectedErrorStatus, retiredFloorRecipeResult, retiredLegacyResult, stepToBrokerRequest,
+} from './floor-recipe-engine-replay-steps.ts'
 
 const CUT3_RECIPE_ID_SET: ReadonlySet<string> = new Set(CUT3_FLOOR_RECIPE_IDS)
 
@@ -112,96 +122,6 @@ export async function executeFloorRecipeById(
   }
 }
 
-/** The exact target a wired recipe confirmed; the record spec re-uses it. */
-// ---------------------------------------------------------------------------------------------
-// Track D Cut 1 — Track A2 Tier-1 universal primitive gate (receipt -> terminal oracle -> primitive)
-// ---------------------------------------------------------------------------------------------
-
-const TIER1_MUTATION_CLASSES: ReadonlySet<string> = new Set(['mass_assignment', 'workflow_bypass', 'business_logic', 'price_tampering', 'csrf'])
-type Tier1Rec = { role: string; record: HostSignedRecord }
-type Tier1Signer = { sign: (r: Omit<HostSignedRecord, 'hostSignature'>) => HostSignedRecord; verify: SignatureVerifier }
-
-/** Tier-1 primitive that must also confirm a recipe execution (null = the receipt rule alone gates it). */
-export function tier1PrimitiveForRecipe(recipeId: PersistedFloorRecipeId, vulnClass: string): UniversalEvidencePrimitive | null {
-  if (recipeId === 'disclosure') return 'access_differential'
-  if (recipeId === 'oob_callback') return 'oob_and_execution_witness'
-  return recipeId === 'persisted_mutation' && TIER1_MUTATION_CLASSES.has(vulnClass) ? 'state_delta_and_conservation' : null
-}
-
-const stableJson = (v: unknown): string => v === null || typeof v !== 'object' ? JSON.stringify(v) ?? 'null'
-  : Array.isArray(v) ? `[${v.map(stableJson).join(',')}]`
-    : `{${Object.entries(v as Record<string, unknown>).filter(([, x]) => x !== undefined).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, x]) => `${JSON.stringify(k)}:${stableJson(x)}`).join(',')}}`
-
-/** Per-evaluation host signer: every primitive input record is HMAC-bound to the host transcript and re-verified. */
-export function tier1HostSigner(): Tier1Signer {
-  const key = randomBytes(32), mac = (r: Omit<HostSignedRecord, 'hostSignature'>): Buffer => createHmac('sha256', key).update(stableJson(r)).digest()
-  return {
-    sign: r => ({ ...r, hostSignature: mac(r).toString('hex') }),
-    verify: ({ hostSignature, ...rest }) => /^[0-9a-f]{64}$/.test(hostSignature) && timingSafeEqual(Buffer.from(hostSignature, 'hex'), mac(rest)),
-  }
-}
-
-/** Host transcript entries as signed records; timestamps are the host transcript order (never worker-supplied). */
-export function tier1TranscriptRecords(transcript: ReceiptTranscript, signer: Tier1Signer): Tier1Rec[] {
-  return (transcript.entries ?? []).map((e, i) => ({
-    role: e.evidenceRole ?? e.step.evidenceRole ?? '',
-    record: signer.sign({ id: e.exchangeId, timestampMs: i + 1, status: e.step.status, method: e.step.method, route: e.step.route ?? e.step.pathAndQuery, pathAndQuery: e.step.pathAndQuery, actorId: e.step.actor.handle ?? null, tenantId: e.step.actor.tenant ?? null, body: e.step.body, json: e.step.json, requestHeaders: e.step.requestHeaders ?? null, responseHeaders: e.step.responseHeaders ?? null }),
-  }))
-}
-
-const roleRec = (recs: readonly Tier1Rec[], role: string): HostSignedRecord => recs.find(r => r.role === role)?.record as HostSignedRecord
-const isScalar = (v: unknown): v is string | number | boolean => typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean'
-function jsonHasField(node: unknown, key: string, value: string | number | boolean, depth = 0): boolean {
-  if (!node || typeof node !== 'object' || depth > 6) return false
-  if (Array.isArray(node)) return node.some(n => jsonHasField(n, key, value, depth + 1))
-  const rec = node as Record<string, unknown>
-  return (Object.hasOwn(rec, key) && isScalar(rec[key]) && String(rec[key]) === String(value)) || Object.values(rec).some(v => jsonHasField(v, key, value, depth + 1))
-}
-
-/** Field binding: a probe-only body value must be newly persisted, and no control-write-only value may appear. */
-export function mutationBindingError(args: Pick<PersistedMutationArgs, 'body' | 'baselineWrite'>, before: unknown, after: unknown): string | null {
-  const control = args.baselineWrite?.body ?? {}, newly = (k: string, v: unknown) => isScalar(v) && jsonHasField(after, k, v) && !jsonHasField(before, k, v)
-  if (Object.entries(control).some(([k, v]) => args.body[k] !== v && newly(k, v))) return 'control_write_value_leaked_into_readback'
-  return Object.entries(args.body).some(([k, v]) => control[k] !== v && newly(k, v)) ? null : 'probe_value_not_newly_persisted'
-}
-
-function tier1Decision(primitive: UniversalEvidencePrimitive, args: PersistedFloorRecipeArgs, transcript: ReceiptTranscript): UniversalPrimitiveDecision {
-  const signer = tier1HostSigner(), recs = tier1TranscriptRecords(transcript, signer), verifySignature = signer.verify
-  if (primitive === 'access_differential') {
-    const a = args as DisclosureArgs, control = roleRec(recs, 'denied_control'), variant = roleRec(recs, 'probe_request'), entitled = roleRec(recs, 'entitled_read')
-    if (control && !control.actorId) return { primitive, required: true, satisfied: false, reason: 'anonymous_denied_control' }
-    if ((a.owner.handle && a.probe.handle && a.owner.handle === a.probe.handle) || (entitled?.actorId && variant?.actorId && entitled.actorId === variant.actorId)) {
-      return { primitive, required: true, satisfied: false, reason: 'probe_reuses_entitled_owner_actor' }
-    }
-    const deniedRank = rolePrivilegeRank(a.denied?.role), probeRank = rolePrivilegeRank(a.probe.role)
-    const sameScope = (a.denied?.tenant && a.probe.tenant && a.denied.tenant === a.probe.tenant) || (!a.denied?.tenant && !a.probe.tenant) || (a.owner.tenant && a.probe.tenant && a.owner.tenant === a.probe.tenant)
-    if (sameScope && deniedRank !== null && probeRank !== null && deniedRank < probeRank) {
-      return { primitive, required: true, satisfied: false, reason: 'denied_control_lower_privilege_than_probe' }
-    }
-    return evaluateUniversalPrimitive(primitive, { control, variant, bindRoute: true, requireChronology: true, controlPrincipal: 'any', ownTenants: a.probe.tenant ? [a.probe.tenant] : [], verifySignature })
-  }
-  if (primitive === 'oob_and_execution_witness') {
-    const a = args as OobCallbackArgs, events = transcript.oobEvents ?? [], controlRec = recs.find(r => r.role === 'benign_control')?.record, triggerRec = roleRec(recs, 'injection_exchange')
-    const hit = events.find(e => e.token === a.token && e.delivered), ctl = a.controlToken ? events.find(e => e.token === a.controlToken && e.delivered) : undefined
-    if (hit && (typeof hit.receivedAtMs !== 'number' || !Number.isFinite(hit.receivedAtMs) || typeof hit.injectedAtMs !== 'number' || !Number.isFinite(hit.injectedAtMs))) {
-      return { primitive, required: true, satisfied: false, reason: 'missing_oob_host_timestamps' }
-    }
-    const resignTs = (r: HostSignedRecord | undefined, timestampMs: number): HostSignedRecord | undefined => {
-      if (!r) return undefined
-      const { hostSignature: _sig, ...rest } = r
-      return signer.sign({ ...rest, timestampMs })
-    }
-    const trigger = hit && triggerRec ? resignTs(triggerRec, hit.injectedAtMs!)! : triggerRec
-    const control = hit && controlRec ? resignTs(controlRec, hit.injectedAtMs! - 1) : controlRec
-    const witness = hit ? signer.sign({ id: hit.id, timestampMs: hit.receivedAtMs, status: 200, surface: 'webhook' }) : undefined
-    return evaluateUniversalPrimitive(primitive, { kind: 'oob_callback', trigger, witness: witness as HostSignedRecord, hostCanary: a.token, observedCanary: hit?.token ?? null, ...(control ? { control, controlObservedCanary: ctl ? a.token : null } : {}), verifySignature })
-  }
-  const a = args as PersistedMutationArgs, baselineReadback = roleRec(recs, 'baseline_read'), finalReadback = roleRec(recs, 'post_mutation_read')
-  const decision = evaluateUniversalPrimitive('state_delta_and_conservation', { baselineReadback, finalReadback, actions: recs.filter(r => r.role === 'mutation_probe').map(r => r.record), structuralOnly: true, verifySignature })
-  const bindErr = decision.satisfied ? mutationBindingError(a, baselineReadback.json, finalReadback.json) : null
-  return bindErr ? { ...decision, satisfied: false, reason: bindErr } : decision
-}
-
 /** Gate a receipt-confirmed execution through its Tier-1 primitive; a primitive denial is a fail-closed rejection. */
 export function applyTier1Gate(recipeId: PersistedFloorRecipeId, args: PersistedFloorRecipeArgs, exec: FloorRecipeExecution): FloorRecipeExecution {
   const primitive = tier1PrimitiveForRecipe(recipeId, args.vulnClass)
@@ -210,167 +130,6 @@ export function applyTier1Gate(recipeId: PersistedFloorRecipeId, args: Persisted
   if (decision.satisfied) return { ...exec, primitive: decision }
   const reason = `tier1_primitive_rejected: ${primitive} ${decision.reason}`
   return { ...exec, primitive: decision, result: { ...exec.result, confirmed: false, verification: { ...exec.result.verification, confirmed: false, reason } }, failure: { code: 'receipt_rejected', message: reason, missingRoles: ['tier1_primitive'] } }
-}
-
-export interface FloorRecipePlan {
-  recipeId: PersistedFloorRecipeId
-  /** Legacy spec kind this plan replaces (used for attribution and the no-fallback assertion). */
-  specKind: string
-  vulnClass: string
-  endpoint: string
-  args: PersistedFloorRecipeArgs
-  /** Injection location of the parameter the recipe drives (record-spec metadata). */
-  paramLocation?: string
-  /** Machine-readable reason the plan could not be expressed, when `args` is absent. */
-  skipReason?: string
-}
-
-const ANONYMOUS_HANDLE = 'anon'
-
-// ---------------------------------------------------------------------------------------------
-// Recipe execution through the broker
-// ---------------------------------------------------------------------------------------------
-
-/**
- * Host seam for browser recipes: run an ordered navigate/fill/click session through `ScopedBrowser`;
- * `traces` holds only visits whose canary executed (citable). A 2xx visit with no execution effect is
- * a `cleanTraces` entry (`sinks: []`, disjoint `browser-clean-*` ids, never cited) proving the host
- * drove the page for retest health. The recipe still owns the confirmation rule; this records evidence.
- */
-export function browserSessionSeam(input: {
-  browser: ScopedBrowser
-  grant: Grant
-  signal: AbortSignal
-  origin: string
-  runId?: string
-  assignmentId?: string
-  recordExchange?: (exchange: BrokerExchangeResult) => string | void
-}): NonNullable<FloorRecipeDeps['browserSession']> {
-  let sessionSeq = 0
-  return async session => {
-    if (typeof input.browser.runBrowserSession !== 'function') return null
-    const defaultPersona = session.actor?.handle &&
-      session.actor.handle !== 'anonymous' &&
-      session.actor.handle !== ANONYMOUS_HANDLE
-      ? session.actor.handle
-      : undefined
-    const sessionSteps: BrowserSessionStep[] = session.steps.map((step, index) => {
-      const persona = step.persona ?? defaultPersona
-      return {
-        id: `b${index + 1}`,
-        role: step.role,
-        origin: input.origin,
-        ...(step.pathAndQuery !== undefined ? { pathAndQuery: step.pathAndQuery } : {}),
-        ...(step.reusePage ? { reusePage: true } : {}),
-        ...(persona ? { persona } : {}),
-        action: step.action,
-        ...(step.selector !== undefined ? { selector: step.selector } : {}),
-        ...(step.value !== undefined ? { value: step.value } : {}),
-        ...(step.waitAfterLoadMs !== undefined ? { waitAfterLoadMs: step.waitAfterLoadMs } : {}),
-        canaryToken: session.canaryToken,
-        checkKind: 'dom_xss' as const,
-        enableSinkHook: true,
-        ...(input.runId ? { runId: input.runId } : {}),
-        ...(input.assignmentId ? { assignmentId: input.assignmentId } : {}),
-        ...(input.recordExchange ? { onExchange: input.recordExchange } : {}),
-      }
-    })
-    const visits = await input.browser.runBrowserSession(sessionSteps, input.grant, input.signal)
-    const traces: Array<{ id: string; origin: string; sinks: string[] }> = [], cleanTraces: typeof traces = [], seq = ++sessionSeq
-    let sinkHit = false
-    visits.forEach((visit, index) => {
-      if (!visit) return
-      const hits = visit.domSinkTraces.filter(trace => trace.containsCanary)
-      // A sink trace proves only that a canary-bearing value reached a setter; the value itself may
-      // be inert. Likewise, the driver's generic canary flag also fires for a surviving marker
-      // attribute. Require an execution effect: the verifier-owned window flag, or a title change
-      // that was not already rendered by the server. Else a 2xx visit is only a clean, uncited load.
-      const globalFlag = visit.canaryCheck.triggered === true &&
-        visit.canaryCheck.token === session.canaryToken &&
-        visit.canaryCheck.detail === 'DOM execution canary flag observed on window.'
-      const serverRenderedTitle = (visit.exchanges ?? []).some(exchange =>
-        [...String(exchange.body ?? '').matchAll(/<title\b[^>]*>([\s\S]*?)<\/title>/gi)]
-          .some(match => match[1]!.trim() === session.canaryToken))
-      const titleHit = visit.title === session.canaryToken && !serverRenderedTitle
-      if (!globalFlag && !titleHit) {
-        if (typeof visit.status === 'number' && visit.status >= 200 && visit.status < 300) cleanTraces.push({ id: `browser-clean-${seq}-${index + 1}`, origin: input.origin, sinks: [] })
-        return
-      }
-      sinkHit = true
-      const sinks = [
-        ...new Set(hits.map(trace => `dom_xss:${trace.sink}`)),
-        ...(titleHit ? ['canary:title'] : []),
-        ...(globalFlag ? ['canary:executed'] : []),
-      ]
-      traces.push({ id: `browser-${index + 1}`, origin: input.origin, sinks })
-    })
-    return { traces, sinkHit, cleanTraces }
-  }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Persisted record spec + verification result
-// ---------------------------------------------------------------------------------------------
-
-export const SEVERITY_BY_CLASS: Readonly<Record<string, Severity>> = {
-  bola: 'high',
-  idor: 'high',
-  bfla: 'high',
-  cross_tenant_read: 'high',
-  cross_tenant_write: 'critical',
-  mass_assignment: 'high',
-  workflow_bypass: 'high',
-  business_logic: 'high',
-  price_tampering: 'high',
-  csrf: 'high',
-  info_disclosure: 'high',
-  secret_disclosure: 'high',
-  xxe: 'high',
-  ssrf: 'high',
-  webhook_forgery: 'high',
-  sqli: 'high',
-  race_double_spend: 'critical',
-  open_redirect: 'medium',
-  url_redirect: 'medium',
-  dom_xss: 'high',
-  xss: 'high',
-  xss_reflected: 'high',
-  xss_stored: 'high',
-  injection: 'high',
-}
-
-function recordSteps(
-  origin: string,
-  execution: FloorRecipeExecution,
-): Array<{ id: string; role: 'setup' | 'control' | 'probe' | 'cleanup'; description: string; request: Record<string, unknown> }> {
-  const entries = execution.result.transcript.entries ?? []
-  return entries.map((entry, index) => {
-    const step: ImpactStep = entry.step
-    const persona = step.actor.handle && step.actor.handle !== ANONYMOUS_HANDLE ? step.actor.handle : null
-    return {
-      id: `s${index + 1}`,
-      role: step.arm,
-      description: execution.result.steps[index]?.role ?? step.arm,
-      request: {
-        origin,
-        method: step.method,
-        pathAndQuery: step.pathAndQuery ?? step.route ?? '/',
-        ...(persona ? { persona } : {}),
-        ...(step.requestJson !== undefined ? { jsonBody: step.requestJson } : {}),
-        ...(step.requestHeaders ? { headers: step.requestHeaders } : {}),
-        followRedirects: false,
-      },
-    }
-  })
-}
-
-/** Retest projection: `reproduced` keeps the confirmation shape, a rejected receipt is `dismissed`. */
-export function recipeRetestResult(
-  plan: FloorRecipePlan,
-  execution: FloorRecipeExecution,
-  exchangeIds: readonly string[],
-): ReplayVerificationResult {
-  return recipeResult(plan, execution, exchangeIds)
 }
 
 export { classifyRetestHealth } from '../../retest-health.ts'
@@ -479,128 +238,6 @@ export async function retestPersistedRecipe(input: {
   return { verdict, execution, replay }
 }
 
-function recipeResult(
-  plan: FloorRecipePlan,
-  execution: FloorRecipeExecution,
-  exchangeIds: readonly string[],
-): ReplayVerificationResult {
-  const verification = execution.result.verification
-  // Kernel verdict: never trust a caller-forced boolean; derive confirmation fail-closed from settlement + receipt + primitive.
-  const decision = floorRecipeVerdictDecision({
-    confirmed: execution.result.confirmed,
-    verification,
-    failure: execution.failure,
-    primitive: execution.primitive,
-  })
-  const steps = recordSteps(plan.args.origin, execution)
-  const burstResults = plan.specKind === 'race_burst'
-    ? execution.result.steps
-      .filter(step => step.role.startsWith('burst_'))
-      .map(step => ({ status: step.status, method: step.method, pathAndQuery: step.pathAndQuery, durationMs: step.durationMs }))
-    : null
-  const evidencePayload: Record<string, unknown> = {
-    kind: plan.specKind,
-    origin: plan.args.origin,
-    replayedAt: null,
-    confirmation: 'proof_receipt',
-    recipe: plan.recipeId,
-    tier1Primitive: execution.primitive
-      ? { primitive: execution.primitive.primitive, subRule: execution.primitive.subRule, satisfied: execution.primitive.satisfied, reason: execution.primitive.reason }
-      : { primitive: resolveUniversalPrimitive(plan.vulnClass), satisfied: decision.confirmed, rule: verification.rule },
-    receipt: execution.receipt,
-    verification,
-    ...(burstResults && burstResults.length > 0 ? { burst: { results: burstResults } } : {}),
-    steps: Object.fromEntries(steps.map((step, index) => [step.id, {
-      role: step.role,
-      status: execution.result.steps[index]?.status ?? null,
-      method: step.request.method,
-      pathAndQuery: step.request.pathAndQuery,
-    }])),
-    exchangeIds: [...execution.result.exchangeIds],
-  }
-  const evidenceSha256 = createHash('sha256').update(JSON.stringify(evidencePayload)).digest('hex')
-  return {
-    verdict: decision.verdict,
-    ...(decision.verificationTier ? { verificationTier: decision.verificationTier } : {}),
-    outcome: decision.outcome,
-    exchangeIds: [...exchangeIds],
-    exchanges: [],
-    evidencePayload,
-    evidenceSha256,
-    receipt: { receipt: execution.receipt, verification, mode: 'strict' },
-  }
-}
-
-
-// ---------------------------------------------------------------------------------------------
-// Cut 3e: Typed runners retiring legacy VM branches from replay-verifier.ts
-// ---------------------------------------------------------------------------------------------
-
-export interface LegacySpecRunnerContext {
-  broker: RequestBroker
-  canaryBroker?: CanaryBroker
-  backend: WorkerBackend
-  reposDir?: string
-  grant: Grant
-  signal: AbortSignal
-  storage?: Store
-  runId?: string
-  assignmentId: string
-  onExchange?: (exchange: BrokerExchangeResult) => string | void
-}
-
-function runnerSecrets(grant: Grant, broker: RequestBroker): NamedSecret[] {
-  return [
-    ...(grant.secrets ?? []),
-    ...(grant.personas ? personaSecrets(grant.personas) : []),
-    ...(broker.getRegisteredSecrets?.() ?? []),
-  ]
-}
-
-function makeRunnerRecorder(ctx: LegacySpecRunnerContext, fallbackPrefix: string) {
-  const exchanges: BrokerExchangeResult[] = []
-  const exchangeIds: string[] = []
-  const recordExchange = (ex: BrokerExchangeResult): string => {
-    exchanges.push(ex)
-    const id = ctx.onExchange?.(ex)
-    if (typeof id === 'string' && id) {
-      exchangeIds.push(id)
-      return id
-    }
-    return `${fallbackPrefix}-${exchanges.length}`
-  }
-  return { exchanges, exchangeIds, recordExchange }
-}
-
-function runnerIsPrime(n: number): boolean {
-  if (n < 2) return false
-  if (n % 2 === 0) return n === 2
-  const limit = Math.floor(Math.sqrt(n))
-  for (let i = 3; i <= limit; i += 2) {
-    if (n % i === 0) return false
-  }
-  return true
-}
-
-function runnerFiveDigitPrime(exclude?: number): number {
-  for (;;) {
-    const candidate = randomInt(10_007, 99_991) | 1
-    if (candidate !== exclude && runnerIsPrime(candidate)) return candidate
-  }
-}
-
-function runnerAlphaToken(len = 7): string {
-  const alphabet = 'abcdefghjkmnpqrstuvwxyz23456789'
-  const bytes = randomBytes(len)
-  let out = ''
-  for (let i = 0; i < len; i += 1) out += alphabet[bytes[i] % alphabet.length]
-  return out
-}
-
-function runnerBase64urlJson(value: unknown): string {
-  return Buffer.from(JSON.stringify(value), 'utf8').toString('base64url')
-}
-
 async function runnerSleepAbortable(ms: number, signal: AbortSignal) {
   if (signal.aborted) throw signal.reason
   await new Promise<void>((resolve, reject) => {
@@ -614,66 +251,6 @@ async function runnerSleepAbortable(ms: number, signal: AbortSignal) {
     }
     signal.addEventListener('abort', onAbort, { once: true })
   })
-}
-
-function evaluateRunnerOobReceipt(input: {
-  origin: string
-  stepId: string
-  exchange: BrokerExchangeResult
-  exchangeId: string
-  request: BrokerHttpRequest
-  oobEventId: string
-  callbackPrefix: string
-  token: string
-  probeWait: { triggered: boolean; stage?: string; subscriptionId?: string | null }
-  controlTriggered: boolean
-  claimedDelta: string
-  injectedAtMs: number
-  carrierExtra?: string
-}): ReplayReceiptCheck {
-  const receipt: ProofReceipt = {
-    vulnClass: 'oob',
-    target: { origin: input.origin, method: input.exchange.method.toUpperCase(), pathAndQuery: input.exchange.pathAndQuery },
-    exchangeIds: [input.exchangeId],
-    oobEventIds: [input.oobEventId],
-    browserTraceIds: [],
-    claimedDelta: input.claimedDelta,
-    injectedAtMs: input.injectedAtMs,
-  }
-  const carrierBase = `${input.request.pathAndQuery}\n${JSON.stringify(input.request.headers ?? {})}\n${input.request.body ?? ''}`
-  const transcript: ReceiptTranscript = {
-    entries: [{
-      exchangeId: input.exchangeId,
-      step: {
-        id: input.stepId,
-        arm: 'probe',
-        method: input.exchange.method.toUpperCase(),
-        route: input.exchange.pathAndQuery.split('?')[0] || '/',
-        pathAndQuery: input.exchange.pathAndQuery,
-        status: input.exchange.status,
-        actor: { handle: input.exchange.personaHandle, role: null, tenant: null, auth: 'unknown', sameSite: null },
-        json: null,
-        body: input.exchange.body,
-      },
-      carrierText: input.carrierExtra ? `${carrierBase}\n${input.carrierExtra}` : carrierBase,
-    }],
-    oobEvents: [{
-      id: input.oobEventId,
-      callbackId: input.probeWait.subscriptionId ?? `${input.callbackPrefix}:${input.exchangeId}`,
-      token: input.token,
-      targetOrigin: input.origin,
-      delivered: input.probeWait.triggered && !input.controlTriggered,
-      stage: input.probeWait.stage === 'late' ? 'late' : 'immediate',
-      receivedAtMs: Date.now(),
-      injectedAtMs: input.injectedAtMs,
-    }],
-  }
-  const verification = defaultTerminalOracleRegistry.evaluate(
-    HostFactLog.fromTranscript(transcript),
-    { kind: 'single_hop', receipt },
-    { strictHostDerivation: true },
-  ).singleHop!
-  return { receipt, verification, mode: 'strict' }
 }
 
 async function runRunnerSpaCatchall(input: {
@@ -704,105 +281,6 @@ async function runRunnerSpaCatchall(input: {
     summary: { path: catchallPath, ...summarizeExchange(catchallEx), comparisons, allProbesMatchedCatchall },
     allProbesMatchedCatchall,
   }
-}
-
-function runnerHandleError(
-  err: unknown,
-  ctx: LegacySpecRunnerContext,
-  exchanges: BrokerExchangeResult[],
-  exchangeIds: string[],
-  evidencePayload: Record<string, unknown>,
-): ReplayVerificationResult {
-  const secrets = runnerSecrets(ctx.grant, ctx.broker)
-  const safePayload = redactJsonValue(evidencePayload, secrets)
-  if (err instanceof BrokerDenied || err instanceof BrokerCircuitOpen || err instanceof BrokerApprovalRequired) {
-    return inconclusiveResult(redact(err.message, secrets), exchanges, exchangeIds, safePayload)
-  }
-  const message = redact(err instanceof Error ? err.message : String(err), secrets)
-  return inconclusiveResult(`Replay execution failed: ${message}`, exchanges, exchangeIds, safePayload)
-}
-
-/**
- * Cut 3e typed runner for `static_ast_proof` (zero-jq).
- * Enforces strict tier separation: can only ever emit `static_verified`, `dismissed`, or `inconclusive`.
- */
-export async function runStaticAstProofRecipe(
-  spec: Extract<DeclarativeReplaySpec, { kind: 'static_ast_proof' }>,
-  ctx: LegacySpecRunnerContext,
-): Promise<ReplayVerificationResult> {
-  if (!ctx.reposDir) {
-    return inconclusiveResult('static_ast_proof requires the read-only /repos mount (reposDir).', [], [], { kind: spec.kind })
-  }
-  const basePayload: Record<string, unknown> = {
-    kind: spec.kind,
-    origin: spec.origin,
-    replayedAt: new Date().toISOString(),
-  }
-  try {
-    const astResult = await ctx.backend.verifyStaticAst(ctx.assignmentId, {
-      repo: spec.repo,
-      file: spec.file,
-      startLine: spec.startLine,
-      endLine: spec.endLine,
-      engine: spec.engine,
-      ruleOrPattern: spec.ruleOrPattern,
-    }, ctx.signal, { reposDir: ctx.reposDir, ...(ctx.runId ? { runId: ctx.runId } : {}) })
-    const evidencePayload = redactJsonValue({
-      ...basePayload,
-      repo: spec.repo,
-      file: spec.file,
-      startLine: spec.startLine,
-      endLine: spec.endLine,
-      engine: spec.engine,
-      ruleOrPattern: spec.ruleOrPattern,
-      sourceToSinkTrace: spec.sourceToSinkTrace ?? null,
-      runtimeProofGap: spec.runtimeProofGap,
-      verificationTier: 'static_verified',
-      astVerify: astResult,
-      static: {
-        verified: astResult.verified,
-        matchCount: astResult.matchCount,
-        matchedLines: astResult.matchedLines,
-        controlPassed: astResult.verified,
-      },
-    }, runnerSecrets(ctx.grant, ctx.broker))
-    const evidenceSha256 = createHash('sha256').update(JSON.stringify(evidencePayload)).digest('hex')
-    // Kernel verdict (strict static tier separation); the runner only relays it.
-    const decision = staticAstProofDecision({
-      verified: astResult.verified,
-      matchCount: astResult.matchCount,
-      repo: spec.repo,
-      file: spec.file,
-      startLine: spec.startLine,
-      endLine: spec.endLine,
-      ruleOrPattern: spec.ruleOrPattern,
-      failureReason: astResult.reason,
-    })
-    return { ...decision, exchangeIds: [], exchanges: [], evidencePayload, evidenceSha256 }
-  } catch (err) {
-    return runnerHandleError(err, ctx, [], [], basePayload)
-  }
-}
-
-/** Shared runner verdict projection (confirmed results carry the runtime tier). */
-function runnerResult(verdict: ReplayVerdict, outcome: ReplayVerificationResult['outcome'], exchanges: BrokerExchangeResult[], exchangeIds: string[], evidencePayload: Record<string, unknown>, evidenceSha256: string, extra: Partial<ReplayVerificationResult> = {}): ReplayVerificationResult {
-  return { verdict, ...(verdict === 'confirmed' ? { verificationTier: 'runtime_confirmed' as const } : {}), outcome, exchangeIds, exchanges, evidencePayload, evidenceSha256, ...extra }
-}
-
-const jsonOfExchange = (ex: BrokerExchangeResult): unknown => { if (!ex.mediaType.includes('json')) return undefined; try { return JSON.parse(ex.body) } catch { return undefined } }
-/** Host-signed Tier-1 record for a runner exchange; the timestamp is the host call order. */
-function exchangeRecord(signer: Tier1Signer, id: string, ordinal: number, ex: BrokerExchangeResult, artifactDigest?: string): HostSignedRecord {
-  return signer.sign({ id, timestampMs: ordinal, status: ex.status, method: ex.method.toUpperCase(), route: ex.pathAndQuery.split('?')[0] || '/', pathAndQuery: ex.pathAndQuery, actorId: ex.personaHandle, body: ex.body, json: jsonOfExchange(ex), requestHeaders: ex.reqHeaders, responseHeaders: ex.respHeaders, ...(artifactDigest ? { artifactDigest } : {}) })
-}
-
-/** rce_proof Tier-1 verdict: host-evaluated expression (math/split) or OOB canary witness, with the benign control. */
-export function rceWitnessDecision(input: { controlEx: BrokerExchangeResult; probeEx: BrokerExchangeResult; controlId: string; probeId: string; hostCanary: string; expected?: string; oob?: { triggered: boolean; controlTriggered: boolean; token: string } }): UniversalPrimitiveDecision {
-  const signer = tier1HostSigner(), control = exchangeRecord(signer, input.controlId, 1, input.controlEx), trigger = exchangeRecord(signer, input.probeId, 2, input.probeEx), oob = input.oob
-  if (oob) {
-    const witness = oob.triggered ? signer.sign({ id: `${input.probeId}:oob`, timestampMs: 3, status: 200, surface: 'webhook' }) : undefined
-    return evaluateUniversalPrimitive('oob_and_execution_witness', { kind: 'oob_callback', trigger, witness: witness as HostSignedRecord, hostCanary: oob.token, observedCanary: oob.triggered ? oob.token : null, control, controlObservedCanary: oob.controlTriggered ? oob.token : null, verifySignature: signer.verify })
-  }
-  return evaluateUniversalPrimitive('oob_and_execution_witness', { kind: 'host_evaluated_expression', trigger, witness: trigger, hostCanary: input.hostCanary, ...(input.expected ? { expectedValue: input.expected } : {}), control, verifySignature: signer.verify })
 }
 
 /**
@@ -985,30 +463,6 @@ export async function runRceProofRecipe(
   } finally {
     await canarySession?.close()
   }
-}
-
-const digestText = (text: string): string => createHash('sha256').update(text).digest('hex').slice(0, 32)
-const cacheExchangeRecord = (signer: Tier1Signer, id: string, ordinal: number, ex: BrokerExchangeResult, artifactDigest: string): HostSignedRecord => {
-  const json = jsonOfExchange(ex)
-  return signer.sign({ id, timestampMs: ordinal, status: ex.status, method: ex.method.toUpperCase(), route: ex.pathAndQuery.split('?')[0] || '/', pathAndQuery: ex.pathAndQuery, actorId: ex.personaHandle, ...(json !== undefined ? { json, body: ex.body } : {}), requestHeaders: ex.reqHeaders, responseHeaders: ex.respHeaders, artifactDigest })
-}
-
-/** cache_differential Tier-1 verdict: host-signed wire_framing_and_cache_differential (cache_priming). */
-export function cacheDifferentialDecision(input: {
-  controlEx: BrokerExchangeResult; probeEx: BrokerExchangeResult; verifyEx: BrokerExchangeResult
-  controlId: string; probeId: string; verifyId: string
-  victimDigest: string; controlDigest: string; verifyDigest: string
-  controlContainsVictimData: boolean; requireDistinctPrincipals?: boolean
-}): UniversalPrimitiveDecision {
-  const signer = tier1HostSigner()
-  const control = cacheExchangeRecord(signer, input.controlId, 1, input.controlEx, input.controlDigest)
-  const prime = cacheExchangeRecord(signer, input.probeId, 2, input.probeEx, input.victimDigest)
-  const variant = cacheExchangeRecord(signer, input.verifyId, 3, input.verifyEx, input.verifyDigest)
-  return evaluateUniversalPrimitive('wire_framing_and_cache_differential', {
-    property: 'cache_priming', control, prime, variant,
-    victimDigest: input.victimDigest, controlContainsVictimData: input.controlContainsVictimData,
-    ...(input.requireDistinctPrincipals ? { requireDistinctPrincipals: true } : {}), verifySignature: signer.verify,
-  })
 }
 
 /**
@@ -1417,32 +871,6 @@ export async function runAuthProtocolProofRecipe(
   }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Verification assessment + receipt helpers (moved from replay-verifier.ts, Cut 3f)
-//
-// These helpers implement the legacy declarative VM's impact/proof-strength gates and the receipt
-// gate. They live with the recipe engine so `replay-verifier.ts` stays a thin validation/dispatch
-// module; every public symbol is re-exported from the verifier.
-// ---------------------------------------------------------------------------------------------
-
-function interpolateString(template: string, vars: Record<string, string>): string {
-  return template.replace(/\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}/g, (full, name: string) =>
-    Object.prototype.hasOwnProperty.call(vars, name) ? vars[name] : full)
-}
-
-function interpolateValue(value: unknown, vars: Record<string, string>): unknown {
-  if (typeof value === 'string') return interpolateString(value, vars)
-  if (Array.isArray(value)) return value.map(v => interpolateValue(v, vars))
-  if (value && typeof value === 'object') {
-    const out: Record<string, unknown> = {}
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = interpolateValue(v, vars)
-    }
-    return out
-  }
-  return value
-}
-
 function readJsonPath(obj: unknown, path: string): string | null {
   const clean = path.replace(/^\$\.?/, '')
   const segments = clean.split('.').filter(Boolean)
@@ -1492,7 +920,6 @@ export function extractVariables(step: ReplayStep, exchange: BrokerExchangeResul
   }
 }
 
-
 export function summarizeExchange(ex: BrokerExchangeResult) {  let json: unknown = null
   if (ex.mediaType.includes('json')) {
     try { json = JSON.parse(ex.body) } catch { json = null }
@@ -1508,6 +935,7 @@ export function summarizeExchange(ex: BrokerExchangeResult) {  let json: unknown
     mediaType: ex.mediaType,
     headers: ex.respHeaders,
     setCookies: ex.setCookies,
+    // kovo-cap: render:evidence body preview window; the full exchange is persisted via recordExchange (bodyBytes/bodySha256 kept)
     body: ex.body.slice(0, 64 * 1024),
     bodyPreview: ex.bodyPreview,
     bodyBytes: ex.bodyBytes,
@@ -1539,190 +967,6 @@ export function hasDestructiveContent(text: string): boolean {
     if (plusDecoded !== text && containsDestructivePayload(plusDecoded)) return true
   }
   return false
-}
-
-export const RETIRED_LEGACY_SPEC_KINDS: ReadonlySet<string> = new Set([
-  'dns_takeover', 'tls_audit', 'browser_dom', 'ws_chain', 'upload_probe',
-  'sql_boolean_diff', 'sql_time_diff', 'race_burst', 'browser_chain',
-])
-export const RETIRED_LEGACY_SPEC_REASON = 'retired_legacy_spec_kind: use kovo_verify'
-
-export function retiredLegacyResult(
-  kind: string,
-  exchanges: BrokerExchangeResult[],
-  exchangeIds: string[],
-): ReplayVerificationResult {
-  const evidencePayload = { kind, retired: true, reason: RETIRED_LEGACY_SPEC_REASON }
-  const evidenceSha256 = createHash('sha256').update(JSON.stringify(evidencePayload)).digest('hex')
-  return {
-    verdict: 'dismissed',
-    outcome: {
-      confirmed: false,
-      controlPassed: false,
-      observed: RETIRED_LEGACY_SPEC_REASON,
-      expected: 'Proof submitted via kovo_verify or a wired floor recipe.',
-      reason: RETIRED_LEGACY_SPEC_REASON,
-    },
-    exchangeIds,
-    exchanges,
-    evidencePayload,
-    evidenceSha256,
-  }
-}
-
-export function retiredFloorRecipeResult(kind: string, recipeId: string, includeRetestHealth = false): ReplayVerificationResult {
-  const retestHealth: RetestHealthAssessment = { healthy: false, code: 'receipt_unbuildable', failureReason: 'receipt_unbuildable', reason: RETIRED_LEGACY_SPEC_REASON }
-  return inconclusiveResult(RETIRED_LEGACY_SPEC_REASON, [], [], { kind, recipeId, retired: true, reason: RETIRED_LEGACY_SPEC_REASON, ...(includeRetestHealth ? { retestHealth } : {}) })
-}
-
-export function inconclusiveResult(
-  reason: string,
-  exchanges: BrokerExchangeResult[],
-  exchangeIds: string[],
-  evidencePayload: Record<string, unknown>,
-): ReplayVerificationResult {
-  const payload = { ...evidencePayload, error: reason }
-  const evidenceSha256 = createHash('sha256').update(JSON.stringify(payload)).digest('hex')
-  return {
-    verdict: 'inconclusive',
-    outcome: {
-      confirmed: false,
-      controlPassed: false,
-      observed: reason.slice(0, 1200),
-      expected: 'Clean replay execution passing control and deterministic assertions.',
-      reason: reason.slice(0, 1200),
-    },
-    exchangeIds,
-    exchanges,
-    evidencePayload: payload,
-    evidenceSha256,
-  }
-}
-
-/**
- * Mint a throw-away signing key and a fresh timestamp, then compute the HMAC over the documented
- * canonical form. Used only for self-signed webhook proof (no real secret ever enters the spec).
- */
-
-function applyBodySignature(interpolated: unknown, signable: NonNullable<ReplayStep['request']['bodySignature']>): unknown {
-  const input = interpolated && typeof interpolated === 'object' && !Array.isArray(interpolated)
-    ? { ...(interpolated as Record<string, unknown>) }
-    : {}
-  const key = `kovo_whk_${randomBytes(8).toString('hex')}`
-  const ts = String(Math.floor(Date.now() / 1000))
-  if (signable.timestampField) input[signable.timestampField] = ts
-  input[signable.keyField] = key
-  const withoutSig = { ...input }
-  delete withoutSig[signable.signatureField]
-  const event = signable.eventField
-    ? withoutSig[signable.eventField]
-    : (withoutSig.event ?? withoutSig.payload ?? withoutSig.data ?? withoutSig)
-  const asText = (value: unknown): string => (typeof value === 'string' ? value : JSON.stringify(value))
-  const canonical = signable.canonical === 'ts_event'
-    ? `${ts}.${asText(event)}`
-    : signable.canonical === 'ts_body'
-      ? `${ts}.${JSON.stringify(withoutSig)}`
-      : signable.canonical === 'event'
-        ? asText(event)
-        : JSON.stringify(withoutSig)
-  input[signable.signatureField] = createHmac('sha256', key).update(canonical).digest(signable.encoding)
-  return input
-}
-
-function requestShapeToBrokerRequest(
-  req: ReplayStep['request'],
-  vars: Record<string, string>,
-  opts?: {
-    sessionId?: string
-    sessionGroupRole?: 'setup' | 'control' | 'probe' | 'cleanup'
-    runId?: string
-    assignmentId?: string
-  },
-): BrokerHttpRequest {
-  const pathAndQuery = interpolateString(req.pathAndQuery, vars)
-  const headers: Record<string, string> = {}
-  for (const [k, v] of Object.entries(req.headers ?? {})) {
-    headers[k] = interpolateString(v, vars)
-  }
-  let body: string | undefined
-  if (req.textBody !== undefined) {
-    body = interpolateString(req.textBody, vars)
-  } else if (req.jsonBody !== undefined) {
-    const interpolated = interpolateValue(req.jsonBody, vars)
-    const signable = (req as ReplayStep['request']).bodySignature
-    const signed = signable ? applyBodySignature(interpolated, signable) : interpolated
-    body = JSON.stringify(signed)
-    if (!headers['Content-Type'] && !headers['content-type']) {
-      headers['Content-Type'] = 'application/json'
-    }
-  }
-  const maybeReq = req as ReplayStep['request']
-  let authMutation: AuthMutation | undefined = maybeReq.authMutation
-  if (authMutation && authMutation.kind === 'jku_x5u_canary') {
-    const rawUrl = authMutation.url ?? authMutation.value
-    const interpUrl = rawUrl !== undefined ? interpolateString(rawUrl, vars) : undefined
-    authMutation = {
-      ...authMutation,
-      ...(authMutation.url !== undefined && interpUrl !== undefined ? { url: interpUrl } : {}),
-      ...(authMutation.value !== undefined && interpUrl !== undefined ? { value: interpUrl } : {}),
-    }
-  }
-  return {
-    origin: req.origin,
-    method: req.method,
-    pathAndQuery,
-    headers,
-    body,
-    persona: req.persona,
-    ...(opts?.sessionId ?? req.session ? { session: opts?.sessionId ?? req.session } : {}),
-    ...(opts?.sessionGroupRole ? { sessionGroupRole: opts.sessionGroupRole } : {}),
-    ...(req.csrfBind !== undefined ? { csrfBind: req.csrfBind } : {}),
-    ...(authMutation ? { authMutation } : {}),
-    ...(maybeReq.traceId ? { traceId: maybeReq.traceId } : {}),
-    ...(opts?.runId ? { runId: opts.runId } : {}),
-    ...(opts?.assignmentId ? { assignmentId: opts.assignmentId } : {}),
-    followRedirects: req.followRedirects,
-  }
-}
-
-export function stepToBrokerRequest(
-  step: ReplayStep,
-  vars: Record<string, string>,
-  opts?: { replayJarPrefix?: string; runId?: string; assignmentId?: string },
-): BrokerHttpRequest {
-  let sessionId: string | undefined
-  if (step.request.session) {
-    if (opts?.replayJarPrefix) {
-      const candidate = `rv-${opts.replayJarPrefix}-${step.request.session}`
-      sessionId = candidate.length <= 32
-        ? candidate
-        : `rv-${opts.replayJarPrefix}-${createHash('sha256').update(step.request.session).digest('hex').slice(0, 12)}`.slice(0, 32)
-    } else {
-      sessionId = step.request.session
-    }
-  }
-  return requestShapeToBrokerRequest(step.request, vars, {
-    sessionId,
-    sessionGroupRole: step.role,
-    runId: opts?.runId,
-    assignmentId: opts?.assignmentId,
-  })
-}
-
-/** requireControlNonError defaults to true for posture / auth-bypass style specs. */
-export function defaultRequireControlNonError(spec: DeclarativeReplaySpec): boolean {
-  if (spec.kind === 'static_ast_proof') return false
-  return POSTURE_CWES.has(spec.cwe) || POSTURE_CATEGORY_RE.test(spec.category)
-}
-
-function statusMatchesExpected(expected: number | number[] | undefined, status: number): boolean {
-  if (expected === undefined) return false
-  return Array.isArray(expected) ? expected.includes(status) : expected === status
-}
-
-export function isUnexpectedErrorStatus(status: number, ...expected: Array<number | number[] | undefined>): boolean {
-  if (status !== 404 && status < 500) return false
-  return !expected.some(e => statusMatchesExpected(e, status))
 }
 
 const replayCanaryTokenRe = /kovo-canary-[a-f0-9]{24}/i

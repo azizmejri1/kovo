@@ -22,7 +22,6 @@ import { WireTemplateCatalog } from '../src/server/engine/wire-template-catalog.
 import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
 
 const ORIGIN = 'https://notes.kovo-fixture.test' // in-memory loopback (no network); public-shaped so the persisted replay spec validates without KOVO_ALLOW_LOCAL_LAB
-const ON = { KOVO_PROVE_HYPOTHESIS_V1: '1' } as const
 const asset: CrownJewelAsset = {
   assetId: 'asset_live_ph', category: 'tenancy', title: 'Notes', origins: [ORIGIN], routes: [], principals: [],
   invariants: [{ id: 'inv_t', kind: 'tenant_isolation', targetRouteKeys: [], requiredEvidence: [], priority: 100 }],
@@ -75,7 +74,7 @@ function createLiveHarness(twin: 'permissive' | 'strict') {
   wireCatalog.record({ origin: ORIGIN, method: 'POST', path: '/api/notes', requestHeaders: { 'content-type': 'application/json' }, requestBody: JSON.stringify({ memo: 'quarterly plan' }), responseStatus: 201, responseHeaders: { 'content-type': 'application/json' }, responseBody: JSON.stringify({ id: 'note_0a1b2c3d4e5f', memo: 'quarterly plan' }), personaLabel: 'org_a_owner' })
   const host = createLiveProveHypothesisHost({
     runId: `run_c11_live_${twin}_${randomBytes(4).toString('hex')}`, allowedOrigins: [ORIGIN], personaLedger, wireCatalog, personas,
-    armOnlyPrincipalIds: ['org_a_admin'], transport, getRecordedExchanges: () => recorded, env: ON,
+    armOnlyPrincipalIds: ['org_a_admin'], transport, getRecordedExchanges: () => recorded,
     persistFinding: input => { persisted.push(input); return `finding_${persisted.length}` },
     onEvent: (kind, message, detail) => { events.push({ kind, message, ...detail }) },
   })
@@ -88,16 +87,24 @@ const readArgs = (): Record<string, unknown> => ({
   target: { origin: ORIGIN, method: 'GET', path: '/api/notes/{id}' },
 })
 
-test('live prove_hypothesis host is default-OFF (no host, no registry footprint)', () => {
-  const h = createLiveProveHypothesisHost({ runId: 'run_off', allowedOrigins: [ORIGIN], personaLedger: new PersonaObjectLedger({ principals: [] }), personas: new Map(), transport: async () => assert.fail('no wire when off'), getRecordedExchanges: () => [], persistFinding: () => assert.fail('no persist when off'), env: {} })
-  assert.equal(h, null)
+test('live prove_hypothesis host is always built and constructing it is zero-wire / zero-persist', () => {
+  const h = createLiveProveHypothesisHost({
+    runId: 'run_build_only', allowedOrigins: [ORIGIN], personaLedger: new PersonaObjectLedger({ principals: [] }), personas: new Map(),
+    transport: async () => assert.fail('no wire at construction'), getRecordedExchanges: () => [],
+    persistFinding: () => assert.fail('no persist at construction'),
+  })
+  assert.equal(typeof h.run, 'function')
+  assert.ok(h.factory, 'run-scoped entity factory is wired')
 })
 
 test('vulnerable twin: live wiring confirms via the untouched kernel over exact host exchange ids and persists once', async () => {
   const h = createLiveHarness('permissive')
   assert.ok(h.host?.run && h.host.factory, 'live host carries the compiler runner + RunEntityFactory')
   const confirmed: string[] = []
-  const out = parse(await executeProveHypothesis({ allowedOrigins: [ORIGIN], personaIds: h.personaIds, host: h.host, env: ON, onConfirmed: (o, attacker) => confirmed.push(`${o.oracleId}:${attacker}:${o.findingId ?? ''}`) }, asset, readArgs()))
+  const out = parse(await executeProveHypothesis({
+    allowedOrigins: [ORIGIN], personaIds: h.personaIds, host: h.host,
+    onConfirmed: (o, attacker) => confirmed.push(`${o.oracleId}:${attacker}:${o.findingId ?? ''}`),
+  }, asset, readArgs()))
   assert.equal(out.status, 'confirmed', String(out.reasonCode))
   assert.equal(out.verified, true)
   assert.equal(out.oracle, 'tenancy_canary')
@@ -119,7 +126,9 @@ test('vulnerable twin: live wiring confirms via the untouched kernel over exact 
 
 test('clean twin: live wiring yields 0 FP and never persists', async () => {
   const h = createLiveHarness('strict')
-  const out = parse(await executeProveHypothesis({ allowedOrigins: [ORIGIN], personaIds: h.personaIds, host: h.host, env: ON, onConfirmed: () => assert.fail('clean twin must not confirm') }, asset, readArgs()))
+  const out = parse(await executeProveHypothesis({
+    allowedOrigins: [ORIGIN], personaIds: h.personaIds, host: h.host, onConfirmed: () => assert.fail('clean twin must not confirm'),
+  }, asset, readArgs()))
   assert.equal(out.verified, false)
   assert.equal(out.status, 'refuted', 'clean twin reaches the kernel and is refuted (not a precondition skip)')
   assert.equal(h.persisted.length, 0)
@@ -128,7 +137,8 @@ test('clean twin: live wiring yields 0 FP and never persists', async () => {
 
 test('arm-only (high-privilege) personas are never a prove_hypothesis attacker (zero wire)', async () => {
   const h = createLiveHarness('permissive')
-  const out = parse(await executeProveHypothesis({ allowedOrigins: [ORIGIN], personaIds: h.personaIds, host: h.host, env: ON }, asset, { ...readArgs(), attackerPersona: 'org_a_admin', victimPersona: 'org_b_owner' }))
+  const crossTenant = { ...readArgs(), attackerPersona: 'org_a_admin', victimPersona: 'org_b_owner' }
+  const out = parse(await executeProveHypothesis({ allowedOrigins: [ORIGIN], personaIds: h.personaIds, host: h.host }, asset, crossTenant))
   assert.equal(out.status, 'precondition_unsynthesizable')
   assert.equal(out.reasonCode, 'attacker_persona_arm_only')
   assert.equal(h.recorded.length, 0)
@@ -137,7 +147,7 @@ test('arm-only (high-privilege) personas are never a prove_hypothesis attacker (
 
 test('wired live host turns single-hop authz verify_chain into a typed prove_hypothesis redirect', () => {
   const h = createLiveHarness('permissive')
-  const redirect = redirectAuthzVerifyChain(h.host, { oracle: 'tenancy_canary', mode: 'read', terminalExchangeId: 'bx_1' }, ON)
+  const redirect = redirectAuthzVerifyChain(h.host, { oracle: 'tenancy_canary', mode: 'read', terminalExchangeId: 'bx_1' })
   assert.ok(redirect)
   assert.equal(parse(redirect).redirectTo, 'prove_hypothesis')
   assert.equal(h.recorded.length, 0)

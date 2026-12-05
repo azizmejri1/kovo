@@ -89,6 +89,8 @@ import { createStubWorkerBackend } from './sim/flight-sim.ts'
 import { createMockResponsesServer } from './sim/mock-provider.ts'
 import type { MockReply } from './sim/mock-provider.ts'
 import { setupApprovedRun, stopExecution } from './v4-tier-helpers.ts'
+import { liftVerdictGateRejectBudgets } from './helpers/verdict-gate-budgets.ts'
+import { pinToWaveAsset } from './helpers/wave-asset-driver.ts'
 
 // Consolidated from tests/v9-replay-harness.test.ts.
 describe('sanitized trajectory and seam replay harness', () => {
@@ -1112,11 +1114,13 @@ describe('option 7 probing fixes', () => {
   }))
 
   test('Fix 3: repeated control-less attacker_provenance verify_chain calls are capped at 2 with clear pivot guidance', async () => {
+    using _gate = liftVerdictGateRejectBudgets() // exercise the inner cap layer the VerdictGate trip shadows
     let verifierCalls = 0
     let turn = 0
     const toolOutputs: Array<Record<string, unknown>> = []
 
     let exSeq = 0
+    const mint = { tool: 'mint_canary', purpose: 'victim_seed' } as const
     const result = await runOption7V9Engine({
       leadMarketEnabled: false,
       runId: 'run-c8a-dedup',
@@ -1157,10 +1161,17 @@ describe('option 7 probing fixes', () => {
         turn += 1
         if (turn === 1) return [{ tool: 'http_send', principalId: 'anon', origin: API_ORIGIN, method: 'POST', path: '/api/uploads/101', body: '{}' }]
         if (turn === 2) return [{ tool: 'verify_chain', terminalExchangeId: 'ex_1' }]
-        if (turn === 3) return [{ tool: 'http_send', principalId: 'anon', origin: API_ORIGIN, method: 'POST', path: '/api/uploads/102', body: '{}' }]
+        // Re-sending the rejected route is not new evidence for the VerdictGate; the canary mints before each retry advance
+        // its evidence epoch so the branch is not halted and the engine's own control-less cap is what is exercised.
+        if (turn === 3) {
+          return [
+            { tool: 'http_send', principalId: 'anon', origin: API_ORIGIN, method: 'POST', path: '/api/uploads/102', body: '{}' },
+            mint,
+          ]
+        }
         if (turn === 4) return [{ tool: 'verify_chain', terminalExchangeId: 'ex_2' }]
-        if (turn === 5) return [{ tool: 'verify_chain', terminalExchangeId: 'ex_2' }]
-        if (turn === 6) return [{ tool: 'verify_chain', terminalExchangeId: 'ex_1' }]
+        if (turn === 5) return [mint, { tool: 'verify_chain', terminalExchangeId: 'ex_2' }]
+        if (turn === 6) return [mint, { tool: 'verify_chain', terminalExchangeId: 'ex_1' }]
         // Now supply a real 401 denied control on the same normalized route -> cap must NOT block a real differential!
         if (turn === 7) return [{ tool: 'http_send', principalId: 'anon', origin: API_ORIGIN, method: 'POST', path: '/api/uploads/103', body: '{}' }]
         if (turn === 8) return [{ tool: 'http_send', principalId: 'user-a', origin: API_ORIGIN, method: 'POST', path: '/api/uploads/103', body: '{}' }]
@@ -1458,6 +1469,7 @@ describe('branch delta-tail compaction keeps exchange citations', () => {
     const routes: GridRoute[] = [{ routeKey: `${origin} GET /api/items/{id}`, origin, method: 'GET', pathTemplate: '/api/items/{id}', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true }]
     const TURNS = 30 // > DELTA_COMPACT_THRESHOLD (48) / 2 deltas per turn, so the tail folds before the final turn
     let lastSeen: readonly ContextMessage[] = []
+    let owner: string | undefined
     await runOption7V9Engine({
       runId: 'run_gap2_compaction', allowedOrigins: [origin], routes,
       principals: [{ id: 'p1', tenantId: 't1', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false }],
@@ -1465,12 +1477,17 @@ describe('branch delta-tail compaction keeps exchange citations', () => {
       transport: async req => ({ status: 200, exchangeId: `host_${req.path}`, bodyText: JSON.stringify({ secret: BODY_CANARY }) }),
       verifier: async () => ({ verified: false, reason: 'capture only' }),
       maxAssets: 1, assetConcurrency: 1, maxTurnsPerBranch: TURNS + 1,
-      turnDriver: async req => {
+      turnDriver: pinToWaveAsset(async req => {
         if (req.messages.some(m => m.role === 'user' && m.content.startsWith('Wave-2 deep-dive continuation'))) return [{ tool: 'complete', summary: 'w2' }]
+        // Only the first investigator branch is scripted: lead-market hunter sessions and the frontier tail-drain branch
+        // complete at once so their wire exchanges never take the early exchangeIds this test tracks.
+        if (req.branchId.startsWith('hunter_') || (owner ??= req.branchId) !== req.branchId) {
+          return [{ tool: 'complete', summary: 'scripted branch only' }]
+        }
         if (req.turn > TURNS) return [{ tool: 'complete', summary: 'done' }]
         lastSeen = req.messages
         return [{ tool: 'http_send', origin, method: 'GET', path: `/api/items/${req.turn}`, principalId: 'p1' }]
-      },
+      }),
     })
     const summary = lastSeen.find(m => m.role === 'user' && m.content.startsWith('Context tail compaction'))
     assert.ok(summary, 'branch tail was compacted before the final turn')

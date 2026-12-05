@@ -18,6 +18,7 @@ import { OPTION7_VERIFY_TOOL_RULES, renderAssetOwnerSystemPrompt } from '../src/
 import { adjudicateTranscript, type V11OracleClaim } from '../src/server/verify/adjudicator/transcript-adjudicator.ts'
 import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
 import type { CrownJewelAsset } from '../src/server/engine/asset-triage.ts'
+import { pinToWaveAsset } from './helpers/wave-asset-driver.ts'
 
 const ORIGIN = 'http://127.0.0.1:47011'
 const PRINCIPALS = [
@@ -54,14 +55,14 @@ async function runScripted(actions: ReadonlyArray<readonly InvestigatorAction[]>
     principals: [...PRINCIPALS], allowedOrigins: [ORIGIN], transport: makeTransport(sent),
     verifier: async () => ({ verified: false, reason: 'spy verifier' }),
     draftCompiler: input => { compiled.push(input); throw new Error('draft compiler spy') },
-    turnDriver: async req => {
+    turnDriver: pinToWaveAsset(async req => {
       toolNames.push([...req.toolNames])
       // Key on the tool-call id: branch tail compaction may drop older messages, so positional slicing would skip results.
       for (const m of req.messages) if (m.role === 'tool' && m.name && !seen.has(m.name)) { seen.add(m.name); results.push(m.content) }
       const next = actions[turn]
       turn += 1
       return next ? [...next] : [{ tool: 'complete', summary: 'done' }]
-    },
+    }),
     maxAssets: 1, maxTurnsPerBranch: actions.length + 2,
     ...extra,
   } as Option7EngineDeps)

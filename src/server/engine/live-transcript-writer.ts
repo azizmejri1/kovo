@@ -53,6 +53,39 @@ export function attachAssistantOutput<T extends readonly object[]>(actions: T, o
 
 export const assistantOutputOf = (actions: readonly object[]): Option7AssistantOutput | undefined => ASSISTANT_OUTPUTS.get(actions)
 
+/**
+ * Executor-settled turns: a durable recorder wrapping a driver whose caller executes the returned actions afterwards
+ * (lead-market hunter / specialist sessions) cannot see the real tool outcomes. It parks the turn's emit here, and the
+ * executor settles it with one result per action (by index), so a quarantined-host `http_send` is recorded as the
+ * error it was, never as a placeholder success.
+ */
+const RESULT_SETTLERS = new WeakMap<readonly object[], (results: readonly (string | undefined)[]) => void>()
+
+export function deferTurnResults<T extends readonly object[]>(actions: T, settle: (results: readonly (string | undefined)[]) => void): T {
+  RESULT_SETTLERS.set(actions, settle)
+  return actions
+}
+
+/** Host-handled turn owners whose drivers are recorded outside the engine branch loop. */
+export type HostTurnOwner = 'lead_market' | 'world_seeder'
+
+/**
+ * Tools outside a host-handled (lead-market / world-seeder) turn's offered vocabulary are never executed; the durable
+ * transcript must say so, never a fabricated success.
+ */
+export function notOfferedResult(tool: string, handledBy: HostTurnOwner): string {
+  const detail = `${tool.slice(0, 64)} is not offered on this ${handledBy.replace('_', '-')} turn; it was ignored and not executed`
+  return JSON.stringify({ ok: false, error: 'TOOL_NOT_OFFERED', handledBy, detail })
+}
+
+/** Settle a deferred turn exactly once (no-op when the driver was not durably recorded). */
+export function settleTurnResults(actions: readonly object[], results: readonly (string | undefined)[]): void {
+  const settle = RESULT_SETTLERS.get(actions)
+  if (!settle) return
+  RESULT_SETTLERS.delete(actions)
+  settle(results)
+}
+
 /** Build a turn entry; structured `{"ok":false,...}` tool summaries are flagged as errors. */
 export function toTurnEntry(callId: string, tool: string, args: Record<string, unknown>, result: string): Option7TurnEntry {
   let isError = false

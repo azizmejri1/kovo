@@ -680,7 +680,18 @@ describe('acyclic store graph and leaf module isolation', () => {
 
     const LEAF_ALLOWED_CLOSURE: Record<string, readonly string[]> = {
       'server/core/dedup/finding-fingerprint.ts': ['finding-keys.ts', 'server/protocol/operation-key.ts'],
-      'server/approval-pattern.ts': ['domain.ts', 'server/core/scope/policy.ts'],
+      // policy.ts is a facade over its pure, leaf-only `policy-*.ts` sub-modules.
+      'server/approval-pattern.ts': [
+        'domain.ts',
+        'server/core/scope/policy.ts',
+        'server/core/scope/policy-graphql.ts',
+        'server/core/scope/policy-manifest.ts',
+        'server/core/scope/policy-method-override.ts',
+        'server/core/scope/policy-origins.ts',
+        'server/core/scope/policy-override-body-scan.ts',
+        'server/core/scope/policy-request-guards.ts',
+        'server/core/scope/policy-text-scan.ts',
+      ],
     }
     for (const [leaf, allowed] of Object.entries(LEAF_ALLOWED_CLOSURE)) {
       const leafPath = join(SRC_DIR, leaf)

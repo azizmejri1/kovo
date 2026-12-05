@@ -16,7 +16,6 @@ import type { CodeAuditHypothesis } from './asset-triage.ts'
 import { resolveLeadMarketBreadth } from './deep-run-breadth.ts'
 import { analyzeRepoAuthXRay, type AuthXRayReport } from './auth-xray.ts'
 import type { Option7OracleHandlers } from './oracle-tool-handlers.ts'
-import { isV10LeadMarketEnabled } from './spend-controller.ts'
 import type { NamedSecret } from '../redact.ts'
 import type { ResourceSampleRow } from '../resource-harvest.ts'
 import { computeV9DeadlineMs, type V9WebSocketTransport } from './live-adapters.ts'
@@ -70,13 +69,13 @@ export { extractDeepEntityIds, hydratePersonaLedgerFromStorage, parsePersonaIden
 export type { DeepExtractedEntityId, LiveResponseIngestInput, PersonaHint, PersonaObjectEntry, PersonaObjectMintSource, PersonaObjectQuery, PersonaRoleKind, RedirectOrPathIngestInput } from './persona-object-ledger.ts'
 export { buildRedactedBodySkeleton, extractSafeProtocolHeaders, getRunWireCatalog, registerRunWireCatalog, unregisterRunWireCatalog, WireTemplateCatalog } from './wire-template-catalog.ts'
 export type { RedactedBodySkeleton, WireBodyKind, WireExemplar, WireExemplarCaptureInput, WireProtocolHeaders } from './wire-template-catalog.ts'
-export { buildMatrixSweepPlan, executeMatrixSweep, formatMatrixSweepSummary, isV10MatrixSweepEnabled, KOVO_V10_MATRIX_SWEEP_ENV } from './matrix-sweep.ts'
+export { buildMatrixSweepPlan, executeMatrixSweep, formatMatrixSweepSummary } from './matrix-sweep.ts'
 export type { ExecuteMatrixSweepDeps, MatrixSweepAnomaly, MatrixSweepHttpRequest, MatrixSweepHttpResponse, MatrixSweepInput, MatrixSweepOracleId, MatrixSweepPersona, MatrixSweepPlan, MatrixSweepRequest, MatrixSweepResult, MatrixSweepSkip, MatrixSweepSlot, MatrixSweepSlotKind, MatrixSweepTelemetry, MatrixSweepTransport } from './matrix-sweep.ts'
 export { confirmMatrixSweepAnomalies, enrichMatrixSweepRoutes, extractRouteHintsFromObligationFile, resolveMatrixSweepActors } from './matrix-sweep-confirm.ts'
 export type { EnrichMatrixSweepRoutesInput, MatrixSweepConfirmDeps, MatrixSweepConfirmResult } from './matrix-sweep-confirm.ts'
 export { planWhiteBoxHypothesesDetailed }
 export type { WhiteBoxPlanInput, WhiteBoxPlanStats }
-export { isV10LeadMarketEnabled, KOVO_V10_LEAD_MARKET_ENV, SpendController } from './spend-controller.ts'
+export { SpendController } from './spend-controller.ts'
 export type { SpendControllerInput, SpendControllerTelemetry, SpendFrontierSnapshot, SpendPoolAllocation, SpendPoolKind, SpendStopDecision, SpendStopReason } from './spend-controller.ts'
 export { buildUnmappedEndpointSweepLeads, LeadMarket } from './lead-market.ts'
 export type { BetaPosterior, CodeObservation, ExecutableLead, ExecutableLeadInput, LeadMarketSnapshot, LeadOracleKind } from './lead-market.ts'
@@ -96,7 +95,10 @@ export interface V9Option7RunRef {
 export interface V9Option7StorageSeam {
   event(runId: string | null, kind: string, message: string, detail?: Record<string, unknown>): unknown
   listEndpoints(runId: string, filter?: { limit?: number }): ReadonlyArray<{ origin: string; method: string; pathTemplate: string }>
-  run(runId: string): { id: string; approvedPersonaIds: readonly string[]; goalRevision?: number; budgetUsd?: number; spentUsd?: number; budgetRequests?: number }
+  run(runId: string): {
+    id: string; approvedPersonaIds: readonly string[]; goalRevision?: number; budgetUsd?: number; spentUsd?: number
+    budgetRequests?: number; spentRequests?: number
+  }
   listFacts?(runId: string, filter?: { includeTainted?: boolean; kind?: string; limit?: number }): ReadonlyArray<{
     id: string; kind: string; origin?: string | null; summary: string; data?: Record<string, unknown> | null; tainted?: boolean
   }>
@@ -204,7 +206,7 @@ const positiveNum = (v: unknown): number | undefined => (typeof v === 'number' &
  */
 function resolveV9RunBudget(
   seam: V9Option7ExecutionSeam, runId: string, fallbackStartedAt: number,
-): Pick<Option7EngineDeps, 'deadlineMs' | 'runStartedAtMs' | 'budgetUsd' | 'spentUsd' | 'requestBudget'> {
+): Pick<Option7EngineDeps, 'deadlineMs' | 'runStartedAtMs' | 'budgetUsd' | 'spentUsd' | 'requestBudget' | 'spentRequests'> {
   const elapsed = seam.getMetrics?.().elapsedMs
   const runStartedAtMs = typeof elapsed === 'number' && Number.isFinite(elapsed) && elapsed >= 0 ? Date.now() - elapsed : fallbackStartedAt
   const durationMs = positiveNum(seam.maxDurationMs) ?? positiveNum(Number(process.env.KOVO_MAX_DURATION_MS))
@@ -217,7 +219,10 @@ function resolveV9RunBudget(
   return {
     ...(deadlineMs !== undefined ? { deadlineMs, runStartedAtMs } : {}),
     ...(budgetUsd !== undefined ? { budgetUsd, spentUsd } : {}),
-    ...(requestBudget !== undefined ? { requestBudget: Math.floor(requestBudget) } : {}),
+    // Live run-total counter (Phase-0 + every earlier stage): arms the pre-investigator request ceiling on the sweep.
+    ...(requestBudget !== undefined
+      ? { requestBudget: Math.floor(requestBudget), spentRequests: () => readRun()?.spentRequests ?? 0 }
+      : {}),
   }
 }
 
@@ -246,7 +251,7 @@ function deepRunMaxAssets(
   const maxAssets = resolveLeadMarketBreadth({
     endpoints: routes.length, origins, ...(budget.budgetUsd !== undefined ? { budgetUsd: budget.budgetUsd } : {}),
     ...(deadlineMinutes !== undefined ? { deadlineMinutes } : {}), leadCount,
-    leadMarketEnabled: seam.leadMarketEnabled ?? isV10LeadMarketEnabled(),
+    leadMarketEnabled: seam.leadMarketEnabled !== false,
   })
   return maxAssets !== undefined ? { maxAssets } : {}
 }
@@ -705,8 +710,8 @@ async function runV9EngineWithTranscript(
   let deferredScaResults: Promise<readonly ScaCorrelationResult[]> | undefined
   // v11 no-waterfall: with the Lead Market on, the 5 multi-lens hunters are the single LLM white-box path and stream leads
   // beside live verification, so the pre-pass is $0-LLM (seconds) and never awaits a multi-turn planner ahead of the matrix
-  // sweep. Only the classic (Lead Market OFF) flow, which has no streaming hunters, keeps the inline planner.
-  const llmAudit = (seam.leadMarketEnabled ?? isV10LeadMarketEnabled()) ? 'hunters' as const : 'inline' as const
+  // sweep. Only the test-composed classic flow (`leadMarketEnabled: false`, no streaming hunters) keeps the inline planner.
+  const llmAudit = seam.leadMarketEnabled !== false ? 'hunters' as const : 'inline' as const
   if (repoDir && seam.v9RunCodeAudit) {
     await runCappedV9CodeAudit(seam, runRef.id)
   } else if (repoDir && seam.codeAuditHypotheses === undefined && !seam.signal?.aborted) {

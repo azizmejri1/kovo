@@ -185,7 +185,7 @@ test('1: removes slot micro-caps across large tRPC + GraphQL + REST + Next-Actio
   // Verify execution is governed by run request budget (`maxRequests`).
   let reqCount = 0
   const budgeted = await executeMatrixSweep({
-    enabled: true, allowedOrigins: [origin], routes, principals: PRINCIPALS,
+    allowedOrigins: [origin], routes, principals: PRINCIPALS,
     wireCatalog: catalog, personaLedger: ledger, sdlOperations, runtimeServerActions, policyLeads, obligations,
     maxRequests: 12,
     transport: async () => { reqCount += 1; return { status: 403, exchangeId: `ex_b_${reqCount}`, bodyText: '{"error":"forbidden"}' } },
@@ -269,7 +269,7 @@ test('2: loopback tRPC (batch ?batch=1 + non-batch SuperJSON) across 4 personas 
     ]
 
     const res = await executeMatrixSweep({
-      enabled: true, allowedOrigins: [origin], routes, principals: PRINCIPALS,
+      allowedOrigins: [origin], routes, principals: PRINCIPALS,
       transport: makeLoopbackTransport(), personaLedger: ledger,
     })
 
@@ -371,7 +371,7 @@ test('3: loopback GraphQL SDL (by-ID + Relay collection + field-scope/read-BFLA)
     const routes: GridRoute[] = [makeRoute(origin, 'POST', '/graphql')]
 
     const res = await executeMatrixSweep({
-      enabled: true, allowedOrigins: [origin], routes, principals: PRINCIPALS,
+      allowedOrigins: [origin], routes, principals: PRINCIPALS,
       transport: makeLoopbackTransport(), wireCatalog: catalog, personaLedger: ledger, sdlOperations,
     })
 
@@ -459,7 +459,7 @@ test('4: unified 3-transport loopback (tRPC + GraphQL + parameterized/query-boun
     const sdlOperations: GraphqlSdlOperation[] = [{ type: 'Query', field: 'project', file: 'src/gql/project.graphql', line: 1 }]
 
     const res = await executeMatrixSweep({
-      enabled: true, allowedOrigins: [origin], routes, principals: PRINCIPALS,
+      allowedOrigins: [origin], routes, principals: PRINCIPALS,
       transport: makeLoopbackTransport(), personaLedger: ledger, sdlOperations,
     })
 
