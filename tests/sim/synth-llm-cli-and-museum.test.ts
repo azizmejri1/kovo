@@ -13,7 +13,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { availableParallelism, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { after, test } from 'node:test'
@@ -55,7 +55,7 @@ function childEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Bug museum: in-memory seam patches via `module.registerHooks` (started first; children run in parallel)
+// Bug museum: in-memory seam patches via `module.registerHooks` (children start with the first exhibit, CPU-bounded pool)
 // ---------------------------------------------------------------------------------------------
 
 const HOOKS = `
@@ -198,9 +198,23 @@ function runChild(args: readonly string[], env: Record<string, string>): Promise
   })
 }
 
-const museum = EXHIBITS.map(ex =>
-  runChild(ex.args, { KOVO_MUSEUM_PATCH: JSON.stringify([ex.patch]) }).then(r => ({ ex, ...r })),
-)
+/**
+ * Each patched CLI child drives a full Execution run, and every kernel-reaching verdict spawns its own verifier
+ * child. Starting all exhibits at module load starved the in-process `--verify-determinism 3` case (K full runs)
+ * on small CI runners, so exhibits start only when the first museum case runs and share a CPU-bounded pool;
+ * in-order slots keep each case's wait to about one child run.
+ */
+const MUSEUM_POOL = Math.max(1, Math.min(EXHIBITS.length, Math.floor(availableParallelism() / 2)))
+let museum: Array<Promise<ChildResult>> | undefined
+function startMuseum(): Array<Promise<ChildResult>> {
+  if (museum) return museum
+  const runs: Array<Promise<ChildResult>> = []
+  for (const [i, ex] of EXHIBITS.entries()) {
+    const slot = runs[i - MUSEUM_POOL]?.catch(() => undefined) ?? Promise.resolve()
+    runs.push(slot.then(() => runChild(ex.args, { KOVO_MUSEUM_PATCH: JSON.stringify([ex.patch]) })))
+  }
+  return (museum = runs)
+}
 
 // ---------------------------------------------------------------------------------------------
 // CLI subcommands (in-process; one Execution module graph)
@@ -373,7 +387,7 @@ test('failover control: the fault-free failover hop keeps a 100%-fault primary g
 
 for (const [i, ex] of EXHIBITS.entries()) {
   test(`museum exhibit: ${ex.id}`, async () => {
-    const r = await museum[i]!
+    const r = await startMuseum()[i]!
     const tail = r.stderr.split('\n').slice(-4).join(' | ')
     assert.ok(r.stderr.includes('museum-applied:1/1'), `patch must apply exactly once: ${tail}`)
     const card = JSON.parse(r.stdout.trim().split('\n').at(-1) ?? '{}') as Scorecard
