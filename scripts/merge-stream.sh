@@ -81,6 +81,7 @@
 #   KOVO_MERGE_LOCK_DIR      Override --merge-lock (dir | off)
 #   KOVO_MERGE_LOCK_WAIT_SEC Max wait for the merge lock after a PASSing pre-gate (default: 3600)
 #   KOVO_MERGE_LOCK_HELD     Set to 1 when the caller already holds the merge lock (never re-acquired)
+#   KOVO_DEFER_RED_LOCK_CLEAR With --clear-red-lock: bypass main-red.lock but leave it on disk (caller clears after push)
 #   KOVO_NO_REMOTE_SYNC      Set to 1 to skip the post-landing scripts/sync-remote-main.mjs --async hook
 #
 # Concurrency (speculative pre-gate): the gate runs WITHOUT any serial lock (parallel merge-stream /
@@ -450,7 +451,7 @@ fi
 if [[ "$CLEAR_RED_LOCK" -eq 0 && "$SKIP_CI_CHECK" != "1" ]]; then
   if command -v "$GH_BIN" >/dev/null 2>&1 || [[ -x "$GH_BIN" ]]; then
     set +e
-    ci_raw="$("$GH_BIN" run list --workflow verify.yml --branch "$BASE_REF" --limit 10 --json conclusion,status,databaseId,headSha,createdAt 2>/dev/null)"
+    ci_raw="$("$GH_BIN" run list --workflow verify.yml --branch "$BASE_REF" --event push --limit 10 --json conclusion,status,databaseId,headSha,createdAt 2>/dev/null)"
     ci_rc=$?
     set -e
     if (( ci_rc == 0 )) && [[ -n "$ci_raw" ]]; then
@@ -464,17 +465,30 @@ if [[ "$CLEAR_RED_LOCK" -eq 0 && "$SKIP_CI_CHECK" != "1" ]]; then
             const live = runs.filter((r) => r && r.conclusion !== "cancelled" && r.conclusion !== "skipped");
             live.sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
             const r = live.find((x) => x.headSha && x.headSha === process.argv[2]) || live[0];
-            if (r) console.log(`${r.status === "completed" ? r.conclusion || "" : ""}|${r.status || ""}|${r.databaseId || ""}`);
+            if (r) console.log(`${r.status === "completed" ? r.conclusion || "" : ""}|${r.status || ""}|${r.databaseId || ""}|${r.headSha || ""}`);
           }
         } catch {}
       ' "$ci_raw" "$BASE_SHA" 2>/dev/null || true)"
       if [[ -n "$ci_parsed" ]]; then
-        IFS='|' read -r ci_conclusion ci_status ci_run_id <<< "$ci_parsed"
-        if [[ "$ci_conclusion" == "failure" ]]; then
+        IFS='|' read -r ci_conclusion ci_status ci_run_id ci_head_sha <<< "$ci_parsed"
+        # Never stamp the current BASE_SHA from an older failed run: when the failed run's headSha is a
+        # strict ancestor of BASE_SHA (a newer commit has no run yet / fixed it), do not lock. The lock
+        # records the failed run's own headSha (fallback BASE_SHA when gh omits it) and is written
+        # atomically (tmp + mv) so concurrent readers never see a partial file.
+        ci_stale=0
+        if [[ -n "$ci_head_sha" && "$ci_head_sha" != "$BASE_SHA" ]] \
+          && git -C "$REPO_ROOT" merge-base --is-ancestor "$ci_head_sha" "$BASE_SHA" 2>/dev/null; then
+          ci_stale=1
+        fi
+        if [[ "$ci_conclusion" == "failure" ]] && (( ci_stale == 0 )); then
           mkdir -p "$STATE_DIR"
           ci_reason="CI verify.yml run #${ci_run_id:-unknown} concluded failure on ${BASE_REF}"
+          ci_lock_tmp="${LOCK_FILE}.tmp.$$"
           printf 'locked_at=%s\nbase=%s\nsha=%s\nreason=%s\nsource=ci_check\n' \
-            "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$BASE_REF" "$BASE_SHA" "$ci_reason" >"$LOCK_FILE"
+            "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$BASE_REF" "${ci_head_sha:-$BASE_SHA}" "$ci_reason" >"$ci_lock_tmp"
+          mv -f -- "$ci_lock_tmp" "$LOCK_FILE"
+        elif [[ "$ci_conclusion" == "failure" ]]; then
+          echo "merge-stream: notice — ignoring failed CI run #${ci_run_id:-unknown} on older commit ${ci_head_sha:0:8} (ancestor of ${BASE_SHA:0:8})" >&2
         fi
       fi
     else
@@ -485,9 +499,13 @@ if [[ "$CLEAR_RED_LOCK" -eq 0 && "$SKIP_CI_CHECK" != "1" ]]; then
   fi
 fi
 
+# red_lock_present: main-red.lock blocks this run (never under --clear-red-lock, which heals it).
+red_lock_present() { [[ -f "$LOCK_FILE" && "$CLEAR_RED_LOCK" -eq 0 ]]; }
+red_lock_summary() { tr '\n' '; ' <"$LOCK_FILE" 2>/dev/null | sed 's/; $//'; }
+
 # 1. External red-main lock check (blocks ALL merges until resolved and re-verified with --clear-red-lock).
-if [[ -f "$LOCK_FILE" && "$CLEAR_RED_LOCK" -eq 0 ]]; then
-  lock_summary="$(tr '\n' '; ' <"$LOCK_FILE" | sed 's/; $//')"
+if red_lock_present; then
+  lock_summary="$(red_lock_summary)"
   elapsed=$(( $(date +%s) - t0 ))
   if (( TRAIN == 1 )); then
     STREAM_REF="$(join_csv "${TRAIN_REFS[@]}")"
@@ -729,13 +747,31 @@ UI_BUILD_INPUT_RE='^src/(components|routes|styles|root\.tsx|app\.css|entry\.|fin
 #   - otherwise symlink REPO_ROOT/build when it exists;
 #   - when REPO_ROOT/build is missing, build only if the gate will actually run suites
 #     (fastTestMode full/scoped) — narrow non-code diffs (fastTestMode=skip) NEVER run `vite build`.
-# Returns the build exit code.
+# REPO_ROOT/build is reused only when its build/.kovo-build-sha stamp matches base_sha (equal, or an
+# ancestor with no UI/SSR build inputs changed since); an unstamped/stale root build is never linked.
+# A fresh worktree build is stamped with merged_sha. Returns the build exit code.
+BUILD_STAMP_NAME=".kovo-build-sha"
+
+# build_stamp_matches <build_dir> <sha>: the bundle in <build_dir> is valid for <sha>.
+build_stamp_matches() {
+  local dir="$1" sha="$2" stamp=""
+  stamp="$(head -n1 -- "${dir}/${BUILD_STAMP_NAME}" 2>/dev/null | tr -d '[:space:]' || true)"
+  [[ "$stamp" =~ ^[0-9a-f]{40}$ ]] || return 1
+  [[ "$stamp" == "$sha" ]] && return 0
+  git -C "$REPO_ROOT" merge-base --is-ancestor "$stamp" "$sha" 2>/dev/null || return 1
+  ! git -C "$REPO_ROOT" diff --name-only "${stamp}..${sha}" 2>/dev/null | grep -Eq "$UI_BUILD_INPUT_RE"
+}
+
 prepare_build() {
   local base_sha="$1" merged_sha="$2" need_build=0 build_rc=0 build_target fast_mode="full" have_root_build=0
   if [[ -f "${WORKTREE_DIR}/package.json" && -e "${WORKTREE_DIR}/node_modules" && ! -e "${WORKTREE_DIR}/build" ]]; then
     fast_mode="$(gate_scope_fast_test_mode "$base_sha")"
     if [[ -f "${REPO_ROOT}/build/server/server.js" && -d "${REPO_ROOT}/build/client" ]]; then
-      have_root_build=1
+      if build_stamp_matches "${REPO_ROOT}/build" "$base_sha"; then
+        have_root_build=1
+      elif (( JSON_OUT == 0 )); then
+        echo "== merge-stream: not reusing ${REPO_ROOT}/build (${BUILD_STAMP_NAME} missing or stale vs ${base_sha:0:8})"
+      fi
     fi
     if [[ "$merged_sha" != "$base_sha" ]] \
       && git -C "$WORKTREE_DIR" diff --name-only "$base_sha..$merged_sha" | grep -Eq "$UI_BUILD_INPUT_RE"; then
@@ -754,6 +790,9 @@ prepare_build() {
         build_rc=$?
       fi
       set -e
+      if (( build_rc == 0 )) && [[ -d "${WORKTREE_DIR}/build" && ! -L "${WORKTREE_DIR}/build" ]]; then
+        printf '%s\n' "$merged_sha" >"${WORKTREE_DIR}/build/${BUILD_STAMP_NAME}" 2>/dev/null || true
+      fi
     elif (( have_root_build == 1 )); then
       build_target="$(readlink -f "${REPO_ROOT}/build" 2>/dev/null || echo "${REPO_ROOT}/build")"
       ln -s "$build_target" "${WORKTREE_DIR}/build"
@@ -941,6 +980,13 @@ fast_forward_base_locked() {
     FF_STATUS="BASE_MOVED"; FF_REASON="'${BASE_REF}' moved from ${old_sha:0:8} to ${current:0:8} while gate ran; re-run merge-stream.sh"
     return 1
   fi
+  # Stamp refs/notes/merge-gate on the merged SHA BEFORE the ref update (the reference-transaction
+  # hook verifies it) and only AFTER the CAS check, under the same ref-update lock, so a concurrent
+  # lander can never interleave its note write with ours.
+  if ! stamp_merge_gate_note "$old_sha" "$new_sha"; then
+    FF_STATUS="FAIL"; FF_REASON="could not stamp refs/notes/merge-gate on ${new_sha:0:8}; '${BASE_REF}' untouched"
+    return 1
+  fi
 
   # Find if refs/heads/$BASE_REF is checked out in any worktree.
   while IFS= read -r line; do
@@ -1044,6 +1090,11 @@ acquire_merge_lock() {
     if [[ ! -d "$MERGE_LOCK_PATH" ]]; then
       # mkdir failed for a reason other than EEXIST (missing parent / permissions): fail closed.
       [[ -d "$(dirname -- "$MERGE_LOCK_PATH")" ]] || { MERGE_LOCK_WAIT_S=$(( $(date +%s) - start )); return 1; }
+      # A non-directory squatting on the lock path (stray file) must still honor the timeout.
+      if (( $(date +%s) - start >= timeout )); then
+        MERGE_LOCK_WAIT_S=$(( $(date +%s) - start ))
+        return 1
+      fi
       sleep 0.2
       continue
     fi
@@ -1335,13 +1386,29 @@ if (( TRAIN == 1 )); then
     local label
     label="$(join_csv "$@")"
     if (( DRY_RUN == 0 )); then
-      stamp_merge_gate_note "$CUR_BASE" "$BUILT_TIP"
+      # Serialize the landing with kovo-dispatch / merge-batch / single-branch merge-stream on the
+      # repo-wide merge lock (held only for red re-check + stamp + fast-forward, never across a gate).
+      resolve_merge_lock_path
+      if ! acquire_merge_lock; then
+        TRAIN_ABORT_STATUS="LOCK_TIMEOUT"
+        TRAIN_ABORT_REASON="merge lock ${MERGE_LOCK_PATH} not acquired after ${MERGE_LOCK_WAIT_S}s; '${BASE_REF}' left at ${CUR_BASE:0:8}"
+        return 1
+      fi
+      if red_lock_present; then
+        release_merge_lock
+        TRAIN_ABORT_STATUS="BLOCKED_RED_MAIN"
+        TRAIN_ABORT_REASON="main became locked red while the train gated (${LOCK_FILE}: $(red_lock_summary)); '${BASE_REF}' left at ${CUR_BASE:0:8}"
+        return 1
+      fi
       # JSON_OUT=1 keeps `git merge --ff-only` chatter off stdout (train stdout = summary only).
+      # fast_forward_base stamps refs/notes/merge-gate under the ref-update lock before the CAS update.
       if ! JSON_OUT=1 fast_forward_base "$CUR_BASE" "$BUILT_TIP" "train [${label}]"; then
+        release_merge_lock
         TRAIN_ABORT_STATUS="$FF_STATUS"
         TRAIN_ABORT_REASON="$FF_REASON"
         return 1
       fi
+      release_merge_lock
       refresh_tsc_seed
     fi
     echo "TRAIN_LANDED ${BUILT_TIP} [${label}]" >&2
@@ -1402,7 +1469,7 @@ if (( TRAIN == 1 )); then
   fi
 
   LOCK_CLEARED="false"
-  if [[ -z "$TRAIN_ABORT_STATUS" ]] && (( CLEAR_RED_LOCK == 1 && DRY_RUN == 0 && ${#TRAIN_LANDINGS[@]} > 0 )) && [[ -f "$LOCK_FILE" ]]; then
+  if [[ -z "$TRAIN_ABORT_STATUS" && "${KOVO_DEFER_RED_LOCK_CLEAR:-0}" != "1" ]] && (( CLEAR_RED_LOCK == 1 && DRY_RUN == 0 && ${#TRAIN_LANDINGS[@]} > 0 )) && [[ -f "$LOCK_FILE" ]]; then
     rm -f "$LOCK_FILE"
     LOCK_CLEARED="true"
   fi
@@ -1583,11 +1650,18 @@ if [[ "$MERGED_SHA" != "$SPEC_BASE" ]]; then
   say "== merge-stream: speculative gate base ${SPEC_BASE:0:8} still current (merge lock: ${MERGE_LOCK_STATE:-disabled}, waited ${MERGE_LOCK_WAIT_S}s); stamping + fast-forwarding"
 fi
 
-# 5.5 Stamp refs/notes/merge-gate on MERGED_SHA BEFORE fast-forwarding BASE_REF so
-#     .githooks/reference-transaction verifies the merged tree passed the gate.
-stamp_merge_gate_note "$BASE_SHA" "$MERGED_SHA"
+# 5.3 Re-check main-red.lock AFTER the merge lock: main may have been locked red (CI failure,
+#     ci-auto-heal, --set-red-lock) while this branch gated lock-free. Never land onto red main.
+if red_lock_present; then
+  release_merge_lock
+  elapsed=$(( $(date +%s) - t0 ))
+  emit_result "BLOCKED_RED_MAIN" "false" "main became locked red while the gate ran (${LOCK_FILE}: $(red_lock_summary)); fix base and re-run with --clear-red-lock" "$BASE_SHA" "$MERGED_SHA" "$elapsed" "false"
+  exit 1
+fi
 
-# 6. Fast-forward BASE_REF ONLY on PASS (with CAS check against concurrent base movement).
+# 5.5 + 6. Fast-forward BASE_REF ONLY on PASS (CAS check against concurrent base movement). The
+#     refs/notes/merge-gate stamp (.githooks/reference-transaction verifies it) is written inside
+#     fast_forward_base_locked, after the CAS check and before the ref update.
 if ! fast_forward_base "$BASE_SHA" "$MERGED_SHA" "${STREAM_REF:-$BASE_REF}"; then
   retry_on_base_moved
   elapsed=$(( $(date +%s) - t0 ))
@@ -1599,9 +1673,10 @@ fi
 #     so subsequent worktrees and merge-stream runs start warm from latest base.
 refresh_tsc_seed
 
-# 7. Clear red-main lock ONLY after verifying green.
+# 7. Clear red-main lock ONLY after verifying green (KOVO_DEFER_RED_LOCK_CLEAR=1: the caller, e.g.
+#    ci-auto-heal, clears it itself only after its `git push` succeeds).
 LOCK_CLEARED="false"
-if (( CLEAR_RED_LOCK == 1 )) && [[ -f "$LOCK_FILE" ]]; then
+if (( CLEAR_RED_LOCK == 1 )) && [[ "${KOVO_DEFER_RED_LOCK_CLEAR:-0}" != "1" && -f "$LOCK_FILE" ]]; then
   rm -f "$LOCK_FILE"
   LOCK_CLEARED="true"
 fi

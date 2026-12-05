@@ -317,7 +317,7 @@ describe('kovo-dispatch pure helpers', () => {
     assert.equal(v, 'ran')
   })
 
-  it('job-done hook: writes --out from the RESULT marker and runs the merge command under the lock', async () => {
+  it('job-done hook: writes --out from the RESULT marker and runs merge-stream.sh WITHOUT an outer lock (it locks only to land)', async () => {
     const { repo } = makeRepo()
     git(repo, 'branch', 'agents/m')
     const dir = tmp()
@@ -349,7 +349,7 @@ describe('kovo-dispatch pure helpers', () => {
       stderr: sink,
       spawnSync: (cmd: string, args: string[]) => {
         calls.push([cmd, ...args])
-        assert.ok(existsSync(ctx.mergeLockDir), 'merge runs while holding the lock')
+        assert.ok(!existsSync(ctx.mergeLockDir), 'merge-stream.sh pre-gates speculatively; no outer lock (BH7-06)')
         return { status: 0, stdout: 'merge-stream: PASS (agents/m)\n', stderr: '' }
       },
     })
@@ -400,7 +400,8 @@ describe('kovo-dispatch pure helpers', () => {
     })
     const spawnSync = (cmd: string, args: string[]) => {
       calls.push([cmd, ...args])
-      assert.ok(existsSync(lockDir), 'merges run while holding the repo-wide merge lock')
+      // merge-batch.mjs runs under the repo-wide lock; merge-stream.sh takes it itself only to land (BH7-06)
+      assert.equal(existsSync(lockDir), args[0] === 'scripts/merge-batch.mjs', 'outer lock only around merge-batch.mjs')
       if (args[0] === 'scripts/merge-batch.mjs') return { status: 1, stdout: `${batchJson}\n`, stderr: '' }
       return { status: 0, stdout: `merge-stream: PASS (${args[1]})\n`, stderr: '' }
     }

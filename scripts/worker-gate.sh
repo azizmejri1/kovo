@@ -724,10 +724,18 @@ bg_launch() {
   set +m
   BG_PGIDS+=("$BG_LAST_PID")
 }
+# SIGTERM the process group, then escalate to SIGKILL if anything in it survives a short grace
+# (a test runner that traps/ignores TERM must never outlive the gate or keep CPUs busy).
+KILL_GROUP_GRACE_DS="${KOVO_GATE_KILL_GRACE_DS:-30}"
 kill_group() {
-  local pgid="$1"
+  local pgid="$1" i
   [[ -n "$pgid" ]] || return 0
-  kill -TERM -- "-$pgid" 2>/dev/null || kill -TERM "$pgid" 2>/dev/null || true
+  kill -TERM -- "-$pgid" 2>/dev/null || kill -TERM "$pgid" 2>/dev/null || return 0
+  for ((i = 0; i < KILL_GROUP_GRACE_DS; i++)); do
+    kill -0 -- "-$pgid" 2>/dev/null || kill -0 "$pgid" 2>/dev/null || return 0
+    sleep 0.1
+  done
+  kill -KILL -- "-$pgid" 2>/dev/null || kill -KILL "$pgid" 2>/dev/null || true
 }
 gate_kill_all() {
   local pgid
@@ -989,6 +997,9 @@ fast_rc=0
 FAILFAST_GRACE_S="${KOVO_GATE_FAILFAST_GRACE_S:-8}"
 FAILFAST_REASON=""
 FAST_KILLED=0
+# Build-consumer suites never launched because fail-fast killed the prebuild. Distinct from
+# FAST_KILLED so a still-running early `fast` group is still killed by the supervisor (BH7-05).
+FAST_LATE_SKIPPED=0
 declare -A CHK_RC=() CHK_PID=() CHK_RCFILE=() CHK_LABEL=()
 CHK_KEYS=()
 watch_check() {
@@ -1100,7 +1111,7 @@ prebuild_harvest() {
     PREBUILD_STATE="done"
     PREBUILD_RC="KILLED"
     [[ -L build ]] || rm -f -- build/server/server.js
-    if (( FAST_RUN_LATE == 1 )); then FAST_KILLED=1; fi
+    if (( FAST_RUN_LATE == 1 )); then FAST_LATE_SKIPPED=1; fi
     return 0
   fi
   if [[ ! -s "$GATE_LOG_DIR/build.rc" ]] && kill -0 "$PREBUILD_PID" 2>/dev/null; then
@@ -1302,7 +1313,7 @@ if (( PREFLIGHT == 1 )); then
 elif [[ "$FAST_TEST_MODE" == "skip" ]]; then
   echo "fast-tests: SKIPPED (narrow non-code diff)"
   phase_record SKIPPED "fast behavioral suites (narrow non-code diff)"
-elif (( FAST_KILLED == 1 )); then
+elif (( FAST_KILLED == 1 || FAST_LATE_SKIPPED == 1 )); then
   [[ -f "$GATE_LOG_DIR/fast.log" ]] && tail -5 "$GATE_LOG_DIR/fast.log"
   echo "fast-tests: KILLED (fail-fast after '${FAILFAST_REASON}' failed; fix the static failure and re-run)" >&2
   fail=1

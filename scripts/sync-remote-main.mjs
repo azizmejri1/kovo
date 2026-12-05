@@ -33,6 +33,11 @@ export const DEFAULT_CONNECT_TIMEOUT_SEC = 4
 export const STALE_LOCK_MS = 10 * 60_000
 export const MAX_COALESCE_ROUNDS = 5
 export const LOCK_FILES = Object.freeze(['package-lock.json', 'worker/package-lock.json'])
+/** Bundle stamp (`build/.kovo-build-sha`: full sha the remote build/ was produced from; pool-scheduler reads it). */
+export const BUILD_SHA_STAMP = 'build/.kovo-build-sha'
+/** Frontend/SSR bundle inputs (mirrors merge-stream.sh UI_BUILD_INPUT_RE): touching one invalidates build/. */
+export const UI_BUILD_INPUT_RE_SRC =
+  '^src/(components|routes|styles|root\\.tsx|app\\.css|entry\\.|findings-view)|^(vite|react-router|tsconfig)\\.config|^package\\.json'
 const HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/
 const SCRIPT_PATH = fileURLToPath(import.meta.url)
 const USAGE = `usage: node scripts/sync-remote-main.mjs [--sha <sha>] [--branch main] [--host <host>] [--remote-repo <path>] [--async] [--dry-run] [--force] [--json]\n`
@@ -151,6 +156,17 @@ export function buildApplyScript({ repoDir, branch, remoteBundle, bundleRef, old
       : `git update-ref ${br} ${syncRef}${oldSha ? ` ${shellQuote(oldSha)}` : ''}`,
     'G="$(git rev-parse --git-dir)"',
   ]
+  if (checkedOut === `refs/heads/${branch}` && oldSha) {
+    // BH7-11: the checkout moved under build/. Carry the stamp forward ONLY when it proves build/ came
+    // from the old tip and no UI/SSR build input changed; otherwise it stays stale (never re-linked).
+    const old = shellQuote(oldSha)
+    const stampFile = shellQuote(BUILD_SHA_STAMP)
+    lines.push(
+      `if [ -f ${stampFile} ] && [ "$(head -n1 ${stampFile} 2>/dev/null | tr -d '[:space:]')" = ${old} ] && ` +
+        `! git diff --name-only ${old} ${shellQuote(targetSha)} | grep -Eq ${shellQuote(UI_BUILD_INPUT_RE_SRC)}; then ` +
+        `printf '%s\\n' ${shellQuote(targetSha)} > ${stampFile}; fi`,
+    )
+  }
   const stampCmd = `printf '%s\\n' ${shellQuote(stamp.join(','))} > "$G/kovo-sync-deps"`
   if (!drift.some(Boolean)) return [...lines, stampCmd, 'echo NPM=skipped'].join('\n')
   const ci = LOCK_FILES.map((f, i) => (drift[i] ? `(cd ${shellQuote(f.includes('/') ? f.slice(0, f.lastIndexOf('/')) : '.')} && npm ci --no-audit --no-fund)` : null)).filter(Boolean)

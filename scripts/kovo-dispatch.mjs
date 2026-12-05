@@ -51,13 +51,14 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { buildClaudeInvocation, HANDOFF_EXIT_CODE, HANDOFF_FILENAME } from './dispatch-worker.mjs'
 import { registerWorkerExit, registerWorkerStart, runDispatch } from './dispatch-worker.mjs'
 import { DEFAULT_AUTO_REPAIR, MAX_AUTO_REPAIR, parseDagManifest, repairMergeFailedRow, runDagDispatch } from './lib/kovo-dispatch-dag.mjs'
+import { DEFAULT_RED_LOCK_WAIT_SEC, MAX_RED_LOCK_WAIT_SEC } from './lib/kovo-dispatch-dag.mjs'
 import { MERGE_BATCH_SCRIPT, MERGE_LOCK_NAME, MERGE_LOCK_TIMEOUT_MS, MERGE_REMOTE_GATE } from './lib/kovo-dispatch-results.mjs'
 import { buildMergeBatchCommand, buildMergeCommand, runDeferredMerges } from './lib/kovo-dispatch-results.mjs'
 import { ABORT_EXIT_CODE, DONE_PREFIX, KovoDispatchUsageError, RESCUE_MARKER, RESULT_MARKER } from './lib/kovo-dispatch-results.mjs'
 import { defaultGit, extractFinalResult, finalExitCode, formatSummary, parseJobLog, readOr } from './lib/kovo-dispatch-results.mjs'
-import { resolveJobExit, runJobDone, statusForExit } from './lib/kovo-dispatch-results.mjs'
+import { mergeFailureDetail, resolveJobExit, runJobDone, statusForExit } from './lib/kovo-dispatch-results.mjs'
 import { PoolConfigError, REMOTE_PATH_PREFIX, loadPoolConfig, shellQuote, validateBranchName } from './pool-scheduler.mjs'
-import { MAX_JOB_TIMEOUT_SEC, TIMEOUT_EXIT_CODE, poolOffByEnv, runBatch } from './run-batch.mjs'
+import { MAX_JOB_TIMEOUT_SEC, TIMEOUT_EXIT_CODE, createInflightLedger, poolOffByEnv, runBatch } from './run-batch.mjs'
 
 export const SELF = fileURLToPath(import.meta.url)
 export const SELF_REL = 'scripts/kovo-dispatch.mjs'
@@ -92,7 +93,7 @@ export const USAGE = `Usage:
       [--mode implement|research|review] [--out <path>] [--pool auto|local|remote] [--auto-merge]
       [--timeout-sec <n>] [--dry-run]
   node scripts/kovo-dispatch.mjs --batch <jobs.json> | --dag <dag.json> [--pool auto|local|remote]
-      [--auto-merge] [--auto-repair <n>] [--timeout-sec <n>] [--dry-run]
+      [--auto-merge] [--auto-repair <n>] [--timeout-sec <n>] [--red-lock-wait-sec <n>] [--dry-run]
 
 One declarative Claude Code dispatcher for the compute pool (local + kovo-worker-1). Every job (a
 single job too) is placed by scripts/pool-scheduler.mjs on the node with the most headroom and runs
@@ -121,7 +122,10 @@ scripts/dispatch-worker.mjs (pinned-model watchdog, 12G MemoryMax, exit-42 hando
                          fast tests, conflict / moved main) rebase agents/<stream> onto main and re-dispatch a
                          focused repair worker on the same local worktree, then re-merge, up to n times
                          (default ${DEFAULT_AUTO_REPAIR} with --auto-merge; 0 disables). Red main / R3-05 kernel review never repair.
-  --timeout-sec <n>      Kill a job still running after n seconds (exit ${TIMEOUT_EXIT_CODE}).
+  --timeout-sec <n>      Kill a job (or --dag cmd job) still running after n seconds (exit ${TIMEOUT_EXIT_CODE}).
+  --red-lock-wait-sec <n> --dag: a job whose merge is blocked by main-red.lock waits up to n seconds
+                         (default ${DEFAULT_RED_LOCK_WAIT_SEC}; DAG_WAIT_RED_MAIN) for the lock to clear, then
+                         re-merges before its dependents are skipped.
   --dry-run              Print the JSON plan (placement candidates, worker argv, remote bundle
                          transport, pull-back refspec, merge wiring); spawn nothing, probe nothing.
   -h, --help             Show this help.
@@ -196,7 +200,8 @@ function readManifest(flag, file, { readFile, cwd }) {
 /** Parse dispatcher argv. `readFile` and `env` are injectable (env only picks the default pool). */
 export function parseDispatchArgs(argv, { readFile = (p) => readFileSync(p, 'utf8'), env = {}, cwd = process.cwd() } = {}) {
   const opts = {
-    jobs: [], dag: null, pool: undefined, autoMerge: false, autoRepair: undefined, timeoutSec: undefined, dryRun: false, help: false,
+    jobs: [], dag: null, pool: undefined, autoMerge: false, autoRepair: undefined,
+    timeoutSec: undefined, redLockWaitSec: undefined, dryRun: false, help: false,
   }
   const single = {}
   let batch
@@ -222,6 +227,7 @@ export function parseDispatchArgs(argv, { readFile = (p) => readFileSync(p, 'utf
     else if (flag === '--pool') opts.pool = choice('--pool', take(), POOL_CHOICES)
     else if (flag === '--timeout-sec') opts.timeoutSec = intFlag('--timeout-sec', take(), 1, MAX_JOB_TIMEOUT_SEC)
     else if (flag === '--auto-repair') opts.autoRepair = intFlag('--auto-repair', take(), 0, MAX_AUTO_REPAIR)
+    else if (flag === '--red-lock-wait-sec') opts.redLockWaitSec = intFlag('--red-lock-wait-sec', take(), 0, MAX_RED_LOCK_WAIT_SEC)
     else throw new KovoDispatchUsageError(flag.startsWith('-') ? `unknown option ${flag}` : `unexpected argument ${JSON.stringify(flag)}`)
   }
   if (opts.help) return opts
@@ -636,12 +642,29 @@ async function executePlan(plan, opts, deps) {
   stderr.write(`[kovo-dispatch] start ${head} ${jobsLine}\n`)
   try {
     const sink = { write: () => true } // run-batch's own table is replaced by the summary below
-    const { jobs } = await (deps.runBatch ?? runBatch)(buildRunBatchOptions(plan, { hookCmd }), { env, stdout: sink, stderr, hookDrainMs: HOOK_DRAIN_MS })
+    const batchDeps = { env, stdout: sink, stderr, hookDrainMs: HOOK_DRAIN_MS, inflightLedger: deps.inflightLedger }
+    const { jobs } = await (deps.runBatch ?? runBatch)(buildRunBatchOptions(plan, { hookCmd }), batchDeps)
     const rows = jobs.map((bj) => {
       const p = plan.jobs.find((j) => j.stream === bj.name)
-      const hook = JSON.parse(readOr(join(resultsDir, `${bj.name}.json`), 'null'))
-      const exit = hook ? hook.exit : resolveJobExit(bj.exit ?? 1, parseJobLog(readOr(bj.logPath, '')))
-      return { stream: bj.name, mode: p.mode, model: p.model, branch: p.branch, mergePending: Boolean(hook?.mergePending), node: bj.node ?? hook?.node, exit, detail: hook?.detail ?? null, merge: hook?.merge ?? null, out: hook?.out ?? null, worktree: hook?.worktree ?? null, log: bj.logPath, tail: bj.tail ?? '' }
+      let hook = null
+      try {
+        hook = JSON.parse(readOr(join(resultsDir, `${bj.name}.json`), 'null'))
+      } catch {
+        hook = null // torn / partial result file == the hook never finished
+      }
+      let exit = hook ? hook.exit : resolveJobExit(bj.exit ?? 1, parseJobLog(readOr(bj.logPath, '')))
+      let detail = hook?.detail ?? null
+      // BH7-07: a clean job whose job-done hook crashed (no result file) never merged / wrote --out: fail closed.
+      if (!hook && exit === 0 && (p.autoMerge || p.out)) {
+        exit = 1
+        detail = 'job-done-hook-failed'
+        stderr.write(`[kovo-dispatch] JOB_DONE_HOOK_FAILED job=${bj.name} (no result; ${p.autoMerge ? 'merge' : '--out'} did not run)\n`)
+      }
+      return {
+        stream: bj.name, mode: p.mode, model: p.model, branch: p.branch, mergePending: Boolean(hook?.mergePending),
+        node: bj.node ?? hook?.node, exit, detail, merge: hook?.merge ?? null, out: hook?.out ?? null,
+        worktree: hook?.worktree ?? null, log: bj.logPath, tail: bj.tail ?? '',
+      }
     })
     const pending = rows.filter((r) => r.mergePending && r.exit === 0)
     if (pending.length > 0) {
@@ -654,7 +677,7 @@ async function executePlan(plan, opts, deps) {
         stderr.write(`[kovo-dispatch] MERGE_DONE job=${r.stream} exit=${r.merge.exit} ${r.merge.line}\n`)
         if (r.merge.exit !== 0) {
           r.exit = r.merge.exit
-          r.detail = 'merge-failed'
+          r.detail = mergeFailureDetail(r.merge)
         }
       }
     }
@@ -696,9 +719,19 @@ export async function runKovoDispatch(argv, deps = {}) {
   }
   if (opts.dag) {
     const planFor = (o) => buildDispatchPlan(o, resolveRepoContext(cwd, { env, git: deps.git }))
-    const executor = (p, o) => executePlan(p, o, deps)
+    // BH7-03: every eager DAG node shares ONE inflight ledger (cross-node load + a single POOL_FLOOR token).
+    const dagDeps = { ...deps, inflightLedger: deps.inflightLedger ?? createInflightLedger() }
+    const executor = (p, o) => executePlan(p, o, dagDeps)
     const poolOk = () => poolConfigOk(env, deps, stderr)
-    return runDagDispatch(opts, { planFor, executePlan: executor, poolOk, env, stdout, stderr, cmdSpawn: deps.cmdSpawn })
+    const say = (l) => stderr.write(`${l}\n`)
+    const remerge = async (branch) => {
+      const { repoRoot, mergeLockDir } = resolveRepoContext(cwd, { env, git: deps.git })
+      const mergeDeps = { repoRoot, lockDir: mergeLockDir, env, spawnSync: deps.mergeSpawnSync, exists: deps.mergeScriptExists, say }
+      return (await runDeferredMerges([branch], mergeDeps))[branch] ?? { exit: 1, line: 'merge: no result' }
+    }
+    const host = { planFor, executePlan: executor, poolOk, env, stdout, stderr, cmdSpawn: deps.cmdSpawn, remerge }
+    for (const k of ['signalTarget', 'redLockFile', 'redLockPollMs', 'sleep', 'now', 'exists']) if (deps[k] !== undefined) host[k] = deps[k]
+    return runDagDispatch(opts, host)
   }
   if (opts.dryRun) {
     stdout.write(`${JSON.stringify(plan, null, 2)}\n`)

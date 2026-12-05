@@ -28,7 +28,7 @@
  */
 
 import { spawnSync } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -227,11 +227,25 @@ export function loadState(paths) {
   return { version: 1, consecutive: 0, runs: {}, lastGreen: null }
 }
 
-function saveState(paths, state) {
+/** Atomic write: temp file in the same dir + rename, so a crash/concurrent reader never sees a torn file. */
+export function writeFileAtomic(file, text, mode = 0o600) {
+  mkdirSync(dirname(file), { recursive: true })
+  const tmp = `${file}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 10)}`
+  try {
+    writeFileSync(tmp, text, { mode })
+    renameSync(tmp, file)
+  } catch (err) {
+    rmSync(tmp, { force: true })
+    throw err
+  }
+}
+
+/** Persist ci-heal-state.json atomically (keeps the newest 50 runs). */
+export function saveState(paths, state) {
   mkdirSync(paths.stateDir, { recursive: true })
   const ids = Object.keys(state.runs)
   for (const id of ids.slice(0, Math.max(0, ids.length - 50))) delete state.runs[id]
-  writeFileSync(paths.stateFile, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 })
+  writeFileAtomic(paths.stateFile, `${JSON.stringify(state, null, 2)}\n`)
 }
 
 function appendEvent(paths, now, event) {
@@ -331,14 +345,44 @@ function logMentionsVerdictFlip(logPath) {
   } catch { return false }
 }
 
-function acquirePidLock(paths) {
-  mkdirSync(paths.stateDir, { recursive: true })
-  if (existsSync(paths.pidFile)) {
-    const pid = Number(readFileSync(paths.pidFile, 'utf8').trim())
-    try { if (pid > 0 && pid !== process.pid) { process.kill(pid, 0); return false } } catch {}
+/** `kill(pid, 0)` liveness: EPERM means the process exists under another uid (alive). */
+export function pidAlive(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return err?.code === 'EPERM'
   }
-  writeFileSync(paths.pidFile, `${process.pid}\n`)
-  return true
+}
+
+/**
+ * Single-healer lock: atomic `openSync(pidFile, 'wx')`. A live foreign holder -> false; a dead or
+ * unreadable holder is reclaimed once (then `wx` again, so two reclaimers cannot both win).
+ */
+export function acquirePidLock(paths, { pid = process.pid, isAlive = pidAlive } = {}) {
+  mkdirSync(paths.stateDir, { recursive: true })
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = openSync(paths.pidFile, 'wx', 0o600)
+      try { writeFileSync(fd, `${pid}\n`) } finally { closeSync(fd) }
+      return true
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err
+    }
+    let holder = NaN
+    try { holder = Number(readFileSync(paths.pidFile, 'utf8').trim()) } catch (err) { if (err?.code !== 'ENOENT') throw err }
+    if (holder === pid) return true
+    if (Number.isInteger(holder) && holder > 0 && isAlive(holder)) return false
+    rmSync(paths.pidFile, { force: true }) // dead / torn holder: reclaim once
+  }
+  return false
+}
+
+/** Release the single-healer lock only when `pid` still owns it. */
+export function releasePidLock(paths, { pid = process.pid } = {}) {
+  try {
+    if (Number(readFileSync(paths.pidFile, 'utf8').trim()) === pid) rmSync(paths.pidFile, { force: true })
+  } catch {}
 }
 
 /**
@@ -390,8 +434,9 @@ export function runCiAutoHeal(opts, deps = {}) {
   state.runs[runId] = rs
   const summary = (d) => ({ failedJobs: d.failedJobs.map((j) => j.jobName), failingTests: d.failingTests })
   if (!dry && !existsSync(paths.lockFile)) {
-    mkdirSync(dirname(paths.lockFile), { recursive: true })
-    writeFileSync(paths.lockFile, `locked_at=${now()}\nbase=${opts.branch}\nsha=${run.headSha}\nreason=CI ${opts.workflow} run #${runId} concluded ${run.conclusion} on ${opts.branch}\nsource=ci_auto_heal\n`)
+    const reason = `CI ${opts.workflow} run #${runId} concluded ${run.conclusion} on ${opts.branch}`
+    const lockBody = `locked_at=${now()}\nbase=${opts.branch}\nsha=${run.headSha}\nreason=${reason}\nsource=ci_auto_heal\n`
+    writeFileAtomic(paths.lockFile, lockBody, 0o644)
   }
   const persist = () => { if (!dry) saveState(paths, state) }
   if (opts.mode === 'check') {
@@ -463,7 +508,10 @@ export function runCiAutoHeal(opts, deps = {}) {
         const rv = exec('node', ['scripts/kovo-dispatch.mjs', '--stream', stream, '--prompt-file', reviewFile, '--model', 'opus', '--mode', 'implement', '--pool', 'auto'], { cwd: root, inheritStderr: true, maxBuffer: 64 * 1024 * 1024 })
         if (rv.code !== 0) { finish('kernel_review_failed', { exit: rv.code, kernelFiles: kernel.files }); continue }
       }
-      const m = exec('bash', mergeArgv, { cwd: root, maxBuffer: 8 * 1024 * 1024 })
+      // KOVO_DEFER_RED_LOCK_CLEAR: merge-stream bypasses main-red.lock but leaves it in place; it is
+      // cleared below ONLY after `git push` succeeds (a failed push keeps main locked red).
+      const mergeEnv = { ...process.env, ...env, KOVO_DEFER_RED_LOCK_CLEAR: '1' }
+      const m = exec('bash', mergeArgv, { cwd: root, maxBuffer: 8 * 1024 * 1024, env: mergeEnv })
       if (m.code !== 0) {
         let mj = {}
         try { mj = JSON.parse(m.stdout.trim().split('\n').pop() || '{}') } catch {}
@@ -474,12 +522,13 @@ export function runCiAutoHeal(opts, deps = {}) {
       }
       const p = exec('git', pushArgv, { cwd: root })
       if (p.code !== 0) { finish('push_failed'); return escalate('push_failed_after_local_merge') }
-      finish('merged', { kernelFiles: kernel.files })
+      rmSync(paths.lockFile, { force: true })
+      finish('merged', { kernelFiles: kernel.files, lockCleared: true })
       return { code: EXIT.OK, result: { status: 'HEALED', ...base, attempt, branch: healBranch, kernelReviewed: kernel.files.length > 0 } }
     }
     return escalate(`max_attempts_exhausted(${opts.maxAttempts})`)
   } finally {
-    if (!dry) rmSync(paths.pidFile, { force: true })
+    if (!dry) releasePidLock(paths)
   }
 }
 

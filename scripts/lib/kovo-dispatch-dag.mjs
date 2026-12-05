@@ -7,6 +7,11 @@
  * node the moment its upstreams succeed (no wave barriers); a failure skips only its transitive
  * dependents (`skipped-upstream-failed`) while independent branches finish.
  *
+ * Red main: a node whose worker exited 0 but whose merge hit `blocked-red-main` waits (bounded by
+ * `--red-lock-wait-sec`, `DAG_WAIT_RED_MAIN`) for `main-red.lock` to clear, then re-merges, instead of
+ * failing and skipping every dependent. `cmd` nodes honor `--timeout-sec`; SIGINT/SIGTERM aborts the DAG
+ * (running cmds killed, unstarted nodes `skipped-aborted`).
+ *
  * Auto-repair: a mechanical merge bounce (see `classifyMergeFailure`) rebases `agents/<stream>` onto
  * `main`, then either re-merges (clean rebase of a conflict / moved base) or re-dispatches a focused
  * repair worker on the same local worktree, up to N attempts. Red main and R3-05 kernel-review blocks
@@ -14,17 +19,27 @@
  */
 
 import { spawn as nodeSpawn, spawnSync as nodeSpawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  ABORT_EXIT_CODE,
+  BLOCKED_RED_MAIN,
   KovoDispatchUsageError,
   classifyMergeFailure,
   extractMergeErrorSummary,
+  mergeFailureDetail,
 } from './kovo-dispatch-results.mjs'
 import { finalExitCode, formatSummary, runDeferredMerges } from './kovo-dispatch-results.mjs'
+import { TIMEOUT_EXIT_CODE } from '../run-batch.mjs'
 
 export const DAG_SKIPPED = 'skipped-upstream-failed'
+export const DAG_ABORTED = 'skipped-aborted'
+/** Default bound on how long a DAG node waits for `main-red.lock` to clear before re-merging. */
+export const DEFAULT_RED_LOCK_WAIT_SEC = 900
+export const MAX_RED_LOCK_WAIT_SEC = 24 * 3600
+export const RED_LOCK_POLL_MS = 15_000
+const CMD_KILL_GRACE_MS = 3000
 export const DEFAULT_AUTO_REPAIR = 2
 export const MAX_AUTO_REPAIR = 10
 export const REPAIR_BASE_REF = 'main'
@@ -152,12 +167,19 @@ export function formatDagPlan(nodes, { autoMerge = false } = {}) {
  * Eager DAG execution. `runNode(node)` resolves `{ exit, ... }` (exit 0 = success, i.e. merged when
  * auto-merge applies). Resolves `Map<id, { status: ok|failed|skipped-upstream-failed, exit, ... }>`.
  */
-export function runDag(nodes, { runNode, say = () => {} }) {
+export function runDag(nodes, { runNode, say = () => {}, isAborted = () => false }) {
   const results = new Map()
   const started = new Set()
   let running = 0
   return new Promise(resolveAll => {
     const pump = () => {
+      if (isAborted()) {
+        for (const n of nodes) {
+          if (started.has(n.id) || results.has(n.id)) continue
+          results.set(n.id, { status: DAG_ABORTED, exit: null, detail: 'aborted' })
+          say(`[kovo-dispatch] DAG_SKIP id=${n.id} reason=aborted`)
+        }
+      }
       for (let changed = true; changed;) {
         changed = false
         for (const n of nodes) {
@@ -194,7 +216,11 @@ export function runDag(nodes, { runNode, say = () => {} }) {
       if (running > 0) return
       for (const n of nodes) {
         if (!results.has(n.id))
-          results.set(n.id, { status: DAG_SKIPPED, exit: null, detail: 'unreachable' })
+          results.set(n.id, {
+            status: isAborted() ? DAG_ABORTED : DAG_SKIPPED,
+            exit: null,
+            detail: isAborted() ? 'aborted' : 'unreachable',
+          })
       }
       resolveAll(results)
     }
@@ -207,7 +233,7 @@ export function formatDagSummary(nodes, results, exitCode) {
   const count = s => rows.filter(x => x.r.status === s).length
   const lines = [
     `[kovo-dispatch] DAG_DONE exit=${exitCode} jobs=${nodes.length} ok=${count('ok')} ` +
-      `failed=${count('failed')} skipped=${count(DAG_SKIPPED)}`,
+      `failed=${count('failed')} skipped=${count(DAG_SKIPPED) + count(DAG_ABORTED)}`,
     'ID | KIND | STATUS | EXIT | REPAIRED | DETAIL',
   ]
   for (const { n, r } of rows) {
@@ -372,28 +398,119 @@ export async function repairMergeFailedRow(row, deps) {
   }
 }
 
-/** One `cmd` DAG node: `bash -c <cmd>` at the repo root; output forwarded to stderr. */
-function runDagCmd(node, { repoRoot, env, stderr, spawnImpl = nodeSpawn }) {
+function killCmdGroup(child, signal) {
+  try {
+    if (child.pid) process.kill(-child.pid, signal)
+    else child.kill?.(signal)
+  } catch {
+    try {
+      child.kill?.(signal)
+    } catch {
+      // already gone
+    }
+  }
+}
+
+/**
+ * One `cmd` DAG node: `bash -c <cmd>` at the repo root (own process group); output forwarded to stderr.
+ * `timeoutSec` kills the group (SIGTERM, SIGKILL after a grace) -> exit 124 `cmd-timeout`; `abort`
+ * ({ aborted, children }) refuses to start after an abort and lets the DAG kill a running cmd.
+ */
+export function runDagCmd(node, deps) {
+  const { repoRoot, env, stderr, spawnImpl = nodeSpawn, timeoutSec, abort } = deps
+  const killGraceMs = deps.killGraceMs ?? CMD_KILL_GRACE_MS
+  if (abort?.aborted) return Promise.resolve({ exit: ABORT_EXIT_CODE, detail: 'aborted' })
   return new Promise(resolveExit => {
     const stdio = ['ignore', 'pipe', 'pipe']
-    const child = spawnImpl('bash', ['-c', node.cmd], { cwd: repoRoot, env, stdio })
+    const child = spawnImpl('bash', ['-c', node.cmd], { cwd: repoRoot, env, stdio, detached: true })
+    abort?.children.add(child)
+    let timedOut = false
+    let timer
+    let killTimer
+    if (timeoutSec) {
+      timer = setTimeout(() => {
+        timedOut = true
+        stderr.write(`[kovo-dispatch] DAG_CMD_TIMEOUT id=${node.id} after=${timeoutSec}s\n`)
+        killCmdGroup(child, 'SIGTERM')
+        killTimer = setTimeout(() => killCmdGroup(child, 'SIGKILL'), killGraceMs)
+        killTimer.unref?.()
+      }, timeoutSec * 1000)
+      timer.unref?.()
+    }
+    const settle = r => {
+      clearTimeout(timer)
+      clearTimeout(killTimer)
+      abort?.children.delete(child)
+      resolveExit(r)
+    }
     child.stdout?.on('data', c => stderr.write(c))
     child.stderr?.on('data', c => stderr.write(c))
-    child.on('error', () => resolveExit({ exit: 1, detail: 'cmd-spawn-failed' }))
-    child.on('close', code =>
-      resolveExit({ exit: code ?? 1, detail: code === 0 ? null : 'cmd-failed' }),
-    )
+    child.on('error', () => settle({ exit: 1, detail: 'cmd-spawn-failed' }))
+    child.on('close', code => {
+      if (timedOut) settle({ exit: TIMEOUT_EXIT_CODE, detail: 'cmd-timeout' })
+      else if (abort?.aborted && code !== 0) settle({ exit: ABORT_EXIT_CODE, detail: 'aborted' })
+      else settle({ exit: code ?? 1, detail: code === 0 ? null : 'cmd-failed' })
+    })
   })
+}
+
+/** `main-red.lock` path shared with merge-stream.sh / merge-batch.mjs / ci-auto-heal.mjs. */
+export function redLockPath(env = process.env, home = process.env.HOME ?? '') {
+  return join(env.KOVO_GATE_STATE_DIR || join(home, '.config', 'kovo'), 'main-red.lock')
+}
+
+const defaultSleep = ms => new Promise(r => setTimeout(r, ms))
+
+/**
+ * BH7-01: an implement node whose worker exited 0 but whose merge hit `blocked-red-main` waits (bounded)
+ * for `main-red.lock` to clear and re-merges, instead of failing and DAG_SKIP-ing every dependent.
+ * Returns the (possibly updated) row. deps: { lockFile, waitSec, remerge(branch), exists, sleep, now,
+ * pollMs, isAborted, say }.
+ */
+export async function waitRedMainThenRemerge(row, deps) {
+  const { lockFile, waitSec = DEFAULT_RED_LOCK_WAIT_SEC, remerge, say = () => {} } = deps
+  const { exists = existsSync, sleep = defaultSleep, now = Date.now } = deps
+  const { pollMs = RED_LOCK_POLL_MS, isAborted = () => false } = deps
+  const deadline = now() + waitSec * 1000
+  let current = row
+  while (current?.detail === BLOCKED_RED_MAIN && current.branch && !isAborted()) {
+    const why = (() => {
+      try {
+        return readFileSync(lockFile, 'utf8').trim().split('\n')[0].slice(0, 120)
+      } catch {
+        return '-'
+      }
+    })()
+    say(
+      `[kovo-dispatch] DAG_WAIT_RED_MAIN job=${current.stream} lock=${lockFile} max=${waitSec}s ` +
+        `reason=${JSON.stringify(why)}`,
+    )
+    while (exists(lockFile) && now() < deadline && !isAborted()) await sleep(pollMs)
+    if (exists(lockFile) || isAborted()) {
+      say(`[kovo-dispatch] DAG_WAIT_RED_MAIN_TIMEOUT job=${current.stream} after=${waitSec}s`)
+      return current
+    }
+    say(`[kovo-dispatch] DAG_RED_MAIN_CLEARED job=${current.stream}; re-merging ${current.branch}`)
+    const m = await remerge(current.branch)
+    say(`[kovo-dispatch] MERGE_DONE job=${current.stream} exit=${m.exit} ${m.line ?? ''}`)
+    current = {
+      ...current,
+      merge: m,
+      exit: m.exit,
+      detail: m.exit === 0 ? null : mergeFailureDetail(m),
+    }
+    if (now() >= deadline) break
+  }
+  return current
 }
 
 /**
  * `--dag` CLI body. Host callbacks: `planFor(opts)` -> dispatch plan at the CURRENT HEAD (so downstream
  * jobs start from the merged upstream), `executePlan(plan, opts)` -> `{ exitCode, rows }`, `poolOk()`.
  */
-export async function runDagDispatch(
-  opts,
-  { planFor, executePlan, poolOk, env, stdout, stderr, cmdSpawn },
-) {
+export async function runDagDispatch(opts, host) {
+  const { planFor, executePlan, poolOk, env, stdout, stderr, cmdSpawn, remerge } = host
+  const signalTarget = host.signalTarget ?? process
   if (opts.dryRun) {
     stdout.write(formatDagPlan(opts.dag, { autoMerge: opts.autoMerge }))
     return 0
@@ -407,16 +524,55 @@ export async function runDagDispatch(
     return 2
   }
   if (opts.jobs.length && !poolOk()) return 2
+  const say = l => stderr.write(`${l}\n`)
+  const abort = { aborted: false, children: new Set() }
+  const onSignal = sig => {
+    if (abort.aborted) return
+    abort.aborted = true
+    say(`[kovo-dispatch] DAG_ABORT signal=${sig}; no new nodes start`)
+    for (const c of abort.children) killCmdGroup(c, 'SIGTERM')
+  }
+  const onSigterm = () => onSignal('SIGTERM')
+  const onSigint = () => onSignal('SIGINT')
+  signalTarget.on?.('SIGTERM', onSigterm)
+  signalTarget.on?.('SIGINT', onSigint)
+  const redWait = {
+    lockFile: host.redLockFile ?? redLockPath(env),
+    waitSec: opts.redLockWaitSec ?? DEFAULT_RED_LOCK_WAIT_SEC,
+    remerge,
+    exists: host.exists,
+    sleep: host.sleep,
+    now: host.now,
+    pollMs: host.redLockPollMs,
+    isAborted: () => abort.aborted,
+    say,
+  }
   const runNode = async node => {
-    if (node.kind === 'cmd') return runDagCmd(node, { repoRoot, env, stderr, spawnImpl: cmdSpawn })
+    if (node.kind === 'cmd') {
+      const timeoutSec = opts.timeoutSec
+      return runDagCmd(node, { repoRoot, env, stderr, spawnImpl: cmdSpawn, timeoutSec, abort })
+    }
+    if (abort.aborted) return { exit: ABORT_EXIT_CODE, detail: 'aborted' }
     const nodeOpts = { ...opts, jobs: [node.job], autoMerge: node.autoMerge ?? opts.autoMerge }
-    const { exitCode, rows } = await executePlan(planFor(nodeOpts), nodeOpts)
+    let { exitCode, rows } = await executePlan(planFor(nodeOpts), nodeOpts)
+    if (rows[0]?.detail === BLOCKED_RED_MAIN && remerge) {
+      const row = await waitRedMainThenRemerge(rows[0], redWait)
+      rows = [row, ...rows.slice(1)]
+      exitCode = finalExitCode(rows.map(r => r.exit))
+    }
     stdout.write(formatSummary(rows, exitCode))
     return { exit: exitCode, repaired: rows[0]?.repaired ?? 0, detail: rows[0]?.detail ?? null }
   }
-  const results = await runDag(opts.dag, { runNode, say: l => stderr.write(`${l}\n`) })
+  let results
+  try {
+    results = await runDag(opts.dag, { runNode, say, isAborted: () => abort.aborted })
+  } finally {
+    signalTarget.off?.('SIGTERM', onSigterm)
+    signalTarget.off?.('SIGINT', onSigint)
+  }
   const exits = [...results.values()].filter(r => r.exit !== null).map(r => r.exit)
-  const exitCode = finalExitCode(exits)
+  let exitCode = finalExitCode(exits)
+  if (abort.aborted && exitCode === 0) exitCode = ABORT_EXIT_CODE
   stdout.write(formatDagSummary(opts.dag, results, exitCode))
   return exitCode
 }
