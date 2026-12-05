@@ -19,6 +19,7 @@
 import type { Option7TurnRecord } from './live-transcript-writer.ts'
 import type { AppKnowledgeIndex, AppKnowledgeKind } from './app-knowledge-index.ts'
 import type { GridRoute } from './proxy-grid.ts'
+import { armedRunSeedSurface } from './seed-surface.ts'
 import {
   resolveBranchMaxTurns,
   RUN_WORKER_CONCURRENCY_HARD_CEILINGS,
@@ -196,9 +197,10 @@ export class SwarmCoordinator {
     )
     this.maxTotalTurns = Math.max(1, opts.maxTotalTurns ?? V9_GLOBAL_TURN_BUDGET_DEFAULTS.minTurns)
     // High-signal modules (white-box role-guard leads, Server Actions, tRPC / GraphQL mutations) rank into wave 0;
-    // a mounted repo prepends the source-first `wb-audit/*` units; observed all-404 modules rank last.
+    // a mounted repo prepends the source-first `wb-audit/*` units (never on a `--seed-surface-only` ablation run,
+    // which scopes the swarm to the seeded lead); observed all-404 modules rank last.
     this.units = planSwarmWorkUnits(opts.origins, opts.routes, swarmModuleSignals(opts.knowledge), {
-      whiteBox: hasMountedSource(opts.knowledge),
+      whiteBox: hasMountedSource(opts.knowledge) && armedRunSeedSurface(opts.runId)?.only !== true,
       observations: this.blackboard.observationsFor(),
     })
     // External run abort drains the queue (not just the signal) so `whenIdle()` resolves instead of hanging.
