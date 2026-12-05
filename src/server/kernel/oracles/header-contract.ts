@@ -7,7 +7,7 @@
  *     (never `*` / `null` / another origin) with `Access-Control-Allow-Credentials: true`, AND the authenticated
  *     response carries victim-private leaves absent from an anonymous control on the same surface. A browser only
  *     replays ambient credentials cross-origin, and `SameSite` can block cookies even when the headers look
- *     permissive, so unless the only credential is an ambient HTTP-auth scheme the verdict also needs an isolated
+ *     permissive, so unless the only credential is an ambient HTTP-auth scheme on a GET/HEAD read the verdict also needs an isolated
  *     Chromium witness that read one of those private leaves cross-origin from the same canary origin.
  *   - `open_redirect`: a 3xx whose `Location` resolves to the host-minted external canary origin, where the canary was
  *     supplied by the variant probe and is absent from a benign control on the same path (which must not reach it).
@@ -50,6 +50,8 @@ const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]
 /** HTTP authentication schemes a browser re-sends ambiently on cross-origin credentialed requests (RFC 7617/7616/4559). */
 const AMBIENT_AUTH_SCHEMES: ReadonlySet<string> = new Set(['basic', 'digest', 'negotiate', 'ntlm'])
 const DIGEST_HEX_RE = /^[0-9a-f]{64}$/
+/** Only a no-preflight GET/HEAD read can skip the browser witness: other methods need an (unwitnessed) CORS preflight. */
+const AMBIENT_READ_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD'])
 
 const verdict = (confirmed: boolean, subRule: string | null, rejectedBy: string | null, reason: string,
   evidence: Record<string, unknown> = {}): HeaderContractVerdict =>
@@ -70,7 +72,7 @@ function canaryFor(raw: unknown, target: WitnessedWireExchange): string | null {
 }
 
 function ambientCredentialOnly(ex: WitnessedWireExchange): boolean {
-  if (requestHeaderValues(ex, 'cookie').length > 0) return false
+  if (requestHeaderValues(ex, 'cookie').length > 0 || !AMBIENT_READ_METHODS.has(ex.method)) return false
   const auth = requestHeaderValues(ex, 'authorization')
   return auth.length === 1 && AMBIENT_AUTH_SCHEMES.has((auth[0]!.split(' ', 1)[0] ?? '').toLowerCase())
 }

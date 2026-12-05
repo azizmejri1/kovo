@@ -1,7 +1,7 @@
 // @kernel
 /**
  * Canonical protocol-agnostic `extractWireLeaves()` codec + the three universal impact oracles (header contract,
- * temporal revocation, economic conservation). Runs every `tests/parity/corpus/c23-*.json` `c23Pins` entry (rejecting FP
+ * temporal revocation, economic conservation). Runs every `tests/parity/corpus/{,r305-}c23-*.json` `c23Pins` entry (rejecting FP
  * variants + confirming clean twins) through `evaluateUniversalImpact`, the `evaluateV8OracleFamily` production seam, and
  * the `createKernel()` facade, plus codec parity / adversarial-payload guards.
  */
@@ -84,7 +84,7 @@ interface C23Case {
   c23Pins: C23Pin[]
 }
 const cases: C23Case[] = readdirSync(CORPUS_DIR)
-  .filter(f => /^c23-.*\.json$/.test(f))
+  .filter(f => /^(?:r305-)?c23-.*\.json$/.test(f))
   .sort()
   .map(f => JSON.parse(readFileSync(join(CORPUS_DIR, f), 'utf8')) as C23Case)
 
@@ -702,5 +702,31 @@ describe('universal impact dispatcher & V8 seam', () => {
       evaluateV8OracleFamily('cross_surface_pivot', { universalImpact: req }).satisfied,
       false,
     )
+  })
+
+  it('reads the oracle discriminant once: a flipping getter cannot confirm under another family', () => {
+    const twin = cases
+      .flatMap(c => c.c23Pins)
+      .find(p => p.side === 'tp' && p.oracle === 'header_contract')!
+    const real = brand(twin.request)
+    assert.equal(evaluateUniversalImpact(real).confirmed, true)
+    for (const family of ['temporal_revocation', 'economic_conservation'] as const) {
+      const ids = [family, 'header_contract']
+      let reads = 0
+      const flipping = {
+        get oracle() {
+          return ids[Math.min(reads++, 1)]
+        },
+        input: real.input,
+      } as unknown as UniversalImpactInput
+      const fam = evaluateV8OracleFamily(family, { universalImpact: flipping })
+      assert.equal(fam.satisfied, false, `${family}: ${fam.reason}`)
+    }
+    const throwing = {
+      get oracle(): never {
+        throw new Error('boom')
+      },
+    } as unknown as UniversalImpactInput
+    assert.equal(evaluateUniversalImpact(throwing).rejectedBy, 'unknown_universal_impact_oracle')
   })
 })

@@ -9,13 +9,13 @@
  *     exactly the credential binding later replayed (self-service `logout` / `token_revoke` must come from that binding);
  *   - `postRevokeReplay` re-sends the exact pre-revocation credential binding (fingerprint + credential headers) on the
  *     same surface and STILL returns at least one identical (path, value) victim-private leaf absent from the control;
- *   - `role_downgrade` also needs a post-revocation fresh credential of the downgraded role on the same surface that
+ *   - `role_downgrade` also needs a post-revocation fresh credential of the SAME principal (now downgraded) on the same surface that
  *     no longer sees that leaf (otherwise the lower role may legitimately read it).
  */
 import type { UniversalImpactVerdict } from './universal-impact.ts'
 import {
-  exchangeSurface, isAnonymousExchange, exchangeSucceeded, isReadMethod, privateWireLeaves, requestHeaderValues, responseWireLeaves,
-  witnessedExchangesError, type WireLeaf, type WitnessedWireExchange,
+  exchangeSurface, isAnonymousExchange, exchangeSucceeded, isReadMethod, normalizeWireOrigin, privateWireLeaves, requestHeaderValues,
+  responseWireLeaves, wireOriginsRelated, witnessedExchangesError, type WireLeaf, type WitnessedWireExchange,
 } from '../wire-leaves.ts'
 
 export type RevocationKind = 'logout' | 'password_reset' | 'token_revoke' | 'role_downgrade'
@@ -71,6 +71,9 @@ export function evaluateTemporalRevocation(input: TemporalRevocationInput): Temp
   if (!acknowledgedStatus(rev)) return reject('revocation_event_not_confirmed', 'the revocation action was not acknowledged with 2xx/3xx')
   if (isReadMethod(rev.method)) return reject('revocation_event_not_mutating', 'a read-only request cannot revoke a credential')
   if (exchangeSurface(rev) === exchangeSurface(base)) return reject('revocation_event_is_read_surface', 'the revocation hit the read surface itself')
+  if (!wireOriginsRelated(normalizeWireOrigin(rev.origin)!, normalizeWireOrigin(base.origin)!)) {
+    return reject('revocation_event_unrelated_origin', 'the revocation targeted an origin unrelated to the replayed surface')
+  }
   if (SELF_REVOCATION_KINDS.has(input.revocationKind) && fp(rev) !== revoked) {
     return reject('revocation_event_not_bound_to_credential', 'self-service revocation must be issued with the revoked credential')
   }
@@ -89,7 +92,9 @@ export function evaluateTemporalRevocation(input: TemporalRevocationInput): Temp
   if (downgrade) {
     const ctl = input.downgradedRoleControl!
     const ctlLeaves = responseWireLeaves(ctl)
-    if (exchangeSurface(ctl) !== exchangeSurface(base) || ctl.seq <= rev.seq || !fp(ctl) || fp(ctl) === revoked || ctlLeaves.truncated) {
+    // Same principal, fresh binding: another persona never seeing the victim's own leaves proves nothing (self-data surfaces).
+    if (exchangeSurface(ctl) !== exchangeSurface(base) || ctl.seq <= rev.seq || ctl.principal !== base.principal || !fp(ctl)
+      || fp(ctl) === revoked || ctlLeaves.truncated) {
       return reject('downgraded_role_control_invalid', 'role_downgrade needs a fresh post-revocation credential read of the same surface')
     }
     const seen = new Set(ctlLeaves.leaves.map(leafKey)), raw = typeof ctl.responseBody === 'string' ? ctl.responseBody : ''

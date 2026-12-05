@@ -6,16 +6,18 @@
  * one numeric leaf per read, else reject). Requires:
  *   - host-asserted `zeroInterveningMutations === true` and monotonic host sequence numbers
  *     (`before < every mutation < after` per twin; the two twins' windows never interleave);
- *   - a SERIAL control twin and a CONCURRENT burst issuing the same mutation multiset against the same read surface from
- *     the same starting leaf value; the serial twin establishes the per-unit delta `d = Δserial / serialSuccesses`
- *     (non-zero); async `202` acknowledgements are never counted as settled;
+ *   - a SERIAL control twin and a CONCURRENT burst issuing the same mutation multiset (surface, principal, credential
+ *     fingerprint, request headers and body) against the same read surface from the same starting leaf value; the
+ *     serial twin establishes the per-unit delta `d = Δserial / serialSuccesses` (non-zero); async `202`
+ *     acknowledgements are never counted as settled;
  *   - a burst with `concurrency >= 2` and `>= 2` successful (200/201/204) mutations whose observed delta is a whole
  *     multiple `k·d` with `k ≠ min(burstSuccesses, serialSuccesses)` and `0 <= k <= burstSuccesses`:
  *     `k < min` is a lost update, `k > serialSuccesses` is over-admission. Non-multiples (unexplained drift) reject.
  */
 import type { UniversalImpactVerdict } from './universal-impact.ts'
 import {
-  exchangeSurface, exchangeSucceeded, responseWireLeaves, wireLeafNumberAt, witnessedExchangesError, type WitnessedWireExchange,
+  exchangeSurface, exchangeSucceeded, responseWireLeaves, wireHeaderValues, wireLeafNumberAt, witnessedExchangesError,
+  type WitnessedWireExchange,
 } from '../wire-leaves.ts'
 
 export interface ConservationTwin {
@@ -51,7 +53,17 @@ const reject = (rejectedBy: string, reason: string, evidence?: Record<string, un
 
 const isTwin = (t: unknown): t is ConservationTwin =>
   Boolean(t && typeof t === 'object' && Array.isArray((t as ConservationTwin).mutations))
-const mutationMultiset = (t: ConservationTwin): string => t.mutations.map(exchangeSurface).sort().join('\n')
+/**
+ * Full request identity of one mutation: surface + acting binding + request headers + body. Comparing surfaces alone let
+ * a burst split across personas (per-principal quotas), resend different amounts, or share one idempotency key while the
+ * serial twin used distinct ones, any of which fakes a lost update / over-admission (R3-05 review, r305-c23-*).
+ */
+const mutationIdentity = (m: WitnessedWireExchange): string => JSON.stringify([
+  exchangeSurface(m), m.principal.trim(), typeof m.credentialFingerprint === 'string' ? m.credentialFingerprint.trim() : '',
+  [...wireHeaderValues(m.requestHeaders).values].map(([k, v]) => [k, [...v].map(x => x.trim()).sort()]),
+  typeof m.requestBody === 'string' ? m.requestBody : '',
+])
+const mutationMultiset = (t: ConservationTwin): string => t.mutations.map(mutationIdentity).sort().join('\n')
 const windowOf = (t: ConservationTwin): [number, number] => [t.before.seq, t.after.seq]
 
 function twinOrderError(t: ConservationTwin, label: string): string | null {
@@ -92,7 +104,7 @@ export function evaluateEconomicConservation(input: EconomicConservationInput): 
     return reject('read_surface_mismatch', 'all four reads must be successful reads of one surface')
   }
   if (s.mutations.length !== b.mutations.length || mutationMultiset(s) !== mutationMultiset(b)) {
-    return reject('twin_workload_mismatch', 'the serial twin and the burst must issue the same mutation multiset')
+    return reject('twin_workload_mismatch', 'serial twin and burst must issue identical request multisets')
   }
   if (s.mutations.some(m => exchangeSurface(m) === readSurface)) return reject('mutation_is_read_surface', 'a mutation hit the read surface')
   if ([...s.mutations, ...b.mutations].some(m => m.status === 202)) return reject('async_mutation_unsettled', '202 Accepted is not a settled effect')

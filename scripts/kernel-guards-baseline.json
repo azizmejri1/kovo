@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 84,
-    "totalBytes": 2607399,
+    "totalBytes": 2609757,
     "over35KB": 11,
     "over160CharLines": 480,
     "is2xxCopies": 0,
@@ -190,7 +190,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/conservation.ts": {
-      "bytes": 8816,
+      "bytes": 9644,
       "longLines": 0,
       "maxLineLength": 151,
       "is2xxCopies": 0,
@@ -218,7 +218,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/header-contract.ts": {
-      "bytes": 11985,
+      "bytes": 12242,
       "longLines": 0,
       "maxLineLength": 153,
       "is2xxCopies": 0,
@@ -288,7 +288,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/temporal-revocation.ts": {
-      "bytes": 8447,
+      "bytes": 8902,
       "longLines": 0,
       "maxLineLength": 158,
       "is2xxCopies": 0,
@@ -330,7 +330,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/universal-impact.ts": {
-      "bytes": 4188,
+      "bytes": 5006,
       "longLines": 0,
       "maxLineLength": 138,
       "is2xxCopies": 0,
