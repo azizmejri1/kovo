@@ -118,10 +118,11 @@
     "src/server/kernel/floor/engine-verdicts.ts::assessBflaImpact",
     "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
     "src/server/kernel/floor/recipe-verdicts.ts::assessHttpChainProofStrength",
-    "src/server/kernel/oracles/sca-corroborated-cve.ts::createHostVerifiedExchangeWitness",
     "src/server/kernel/oracles/sca-corroborated-cve.ts::getHeaderCI",
+    "src/server/kernel/oracles/temporal-revocation.ts::createHostRevocationWitness",
     "src/server/kernel/receipts/composite-host.ts::inspectCompositeHostOrigin",
     "src/server/kernel/receipts/composite-host.ts::resolveAgentProofPersistenceGate",
+    "src/server/kernel/wire-leaves.ts::sealWitnessedWireExchange",
     "src/server/lab-telemetry.ts::ingestLabTelemetry",
     "src/server/oracle-invariants.ts::ROLE_NAMES",
     "src/server/oracle-invariants.ts::booleanPredicateTruth",
@@ -492,16 +493,16 @@
       "expires": "2026-12-12"
     },
     {
-      "key": "src/server/kernel/oracles/sca-corroborated-cve.ts::createHostVerifiedExchangeWitness",
+      "key": "src/server/kernel/oracles/sca-corroborated-cve.ts::getHeaderCI",
       "owner": "c23-w0-dead-corroborator-purge",
       "ticket": "C23-W0-CORROBORATOR-CASCADE-ORPHANS",
       "expires": "2026-12-19"
     },
     {
-      "key": "src/server/kernel/oracles/sca-corroborated-cve.ts::getHeaderCI",
-      "owner": "c23-w0-dead-corroborator-purge",
-      "ticket": "C23-W0-CORROBORATOR-CASCADE-ORPHANS",
-      "expires": "2026-12-19"
+      "key": "src/server/kernel/oracles/temporal-revocation.ts::createHostRevocationWitness",
+      "owner": "bh6-fix-c23-kernel-hardening",
+      "ticket": "BH6-C23-HOST-SEAL-PRODUCER",
+      "expires": "2027-01-05"
     },
     {
       "key": "src/server/kernel/receipts/composite-host.ts::inspectCompositeHostOrigin",
@@ -514,6 +515,12 @@
       "owner": "purge-2-dead-v8-verify",
       "ticket": "PURGE-D1B-V8-VERIFY-CASCADE-ORPHANS",
       "expires": "2026-12-17"
+    },
+    {
+      "key": "src/server/kernel/wire-leaves.ts::sealWitnessedWireExchange",
+      "owner": "bh6-fix-c23-kernel-hardening",
+      "ticket": "BH6-C23-HOST-SEAL-PRODUCER",
+      "expires": "2027-01-05"
     },
     {
       "key": "src/server/oracle-spec.ts::citedProofExchangeIds",

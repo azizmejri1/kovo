@@ -123,7 +123,11 @@
             "responseHeaders": {
               "content-type": "application/json"
             },
-            "responseBody": "{\"error\":\"login required\"}"
+            "responseBody": "{\"error\":\"login required\"}",
+            "requestBody": "{\"query\":\"me\"}",
+            "requestHeaders": {
+              "content-type": "application/json"
+            }
           }
         }
       },
@@ -175,7 +179,11 @@
             "responseHeaders": {
               "content-type": "application/json"
             },
-            "responseBody": "{\"error\":\"login required\"}"
+            "responseBody": "{\"error\":\"login required\"}",
+            "requestBody": "{\"query\":\"me\"}",
+            "requestHeaders": {
+              "content-type": "application/json"
+            }
           }
         }
       },

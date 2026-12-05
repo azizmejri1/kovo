@@ -5,7 +5,8 @@
  * header and body value read through the canonical `extractWireLeaves` codec:
  *   - `cors_credentialed_read`: the host-minted canary `Origin` is echoed byte-exactly in `Access-Control-Allow-Origin`
  *     (never `*` / `null` / another origin) with `Access-Control-Allow-Credentials: true`, AND the authenticated
- *     response carries victim-private leaves absent from an anonymous control on the same surface. A browser only
+ *     response carries victim-private leaves absent from a decisive (2xx / 401 / 403 / same-site 3xx) anonymous control on the
+ *     same surface (same decoded operation). A browser only
  *     replays ambient credentials cross-origin, and `SameSite` can block cookies even when the headers look
  *     permissive, so unless the only credential is an ambient HTTP-auth scheme on a GET/HEAD read the verdict also needs an isolated
  *     Chromium witness that read one of those private leaves cross-origin from the same canary origin.
@@ -14,8 +15,8 @@
  */
 import type { UniversalImpactVerdict } from './universal-impact.ts'
 import {
-  exchangePathname, exchangeSurface, isAnonymousExchange, exchangeSucceeded, normalizeWireOrigin, privateWireLeaves,
-  requestHeaderValues, responseWireLeaves, wireLeafValueDigest, wireLeafValuesAt, wireOriginsRelated, witnessedExchangesError,
+  anonControlInconclusive, exchangeLocationOrigin, exchangePathname, exchangeSurface, isAnonymousExchange, exchangeSucceeded, normalizeWireOrigin,
+  privateWireLeaves, requestHeaderValues, responseWireLeaves, wireLeafValueDigest, wireLeafValuesAt, wireOriginsRelated, witnessedExchangesError,
   type WitnessedWireExchange,
 } from '../wire-leaves.ts'
 import { isHostVerifiedExchangeWitness, type HostVerifiedExchangeWitness } from './sca-corroborated-cve.ts'
@@ -115,6 +116,7 @@ function evaluateCorsCredentialedRead(input: CorsCredentialedReadInput): HeaderC
     return reject(sub, 'cors_victim_read_unauthenticated', 'the victim read carries no credential binding')
   }
   if (!isAnonymousExchange(anon)) return reject(sub, 'cors_anon_control_not_anonymous', 'the control carries credentials')
+  if (anonControlInconclusive(anon)) return reject(sub, 'anon_control_inconclusive', 'a null / 404 / 429 / 5xx anonymous control proves nothing')
   const diff = privateWireLeaves(v, anon)
   if (diff.reason) return reject(sub, `cors_${diff.reason}`, 'no victim-private leaf beyond the anonymous control (public endpoint)')
   const digests = new Set(diff.leaves.map(l => wireLeafValueDigest(l.value)))
@@ -133,16 +135,6 @@ function evaluateCorsCredentialedRead(input: CorsCredentialedReadInput): HeaderC
   })
 }
 
-function locationTarget(ex: WitnessedWireExchange): string | null {
-  const loc = singleResponseHeader(ex, 'location')
-  if (loc === null || !loc.trim()) return null
-  try {
-    const u = new URL(loc.trim(), `${normalizeWireOrigin(ex.origin)}${ex.path}`)
-    return u.protocol === 'http:' || u.protocol === 'https:' ? u.origin.toLowerCase() : null
-  } catch {
-    return null
-  }
-}
 const requestCarries = (ex: WitnessedWireExchange, host: string): boolean => {
   let decoded = ex.path
   try { decoded = decodeURIComponent(ex.path) } catch { /* undecodable path: match the raw form only */ }
@@ -161,13 +153,13 @@ function evaluateOpenRedirect(input: OpenRedirectInput): HeaderContractVerdict {
     return reject(sub, 'redirect_control_surface_mismatch', 'control and variant target different endpoints')
   }
   if (v.status === null || !REDIRECT_STATUSES.has(v.status)) return reject(sub, 'redirect_variant_not_3xx', 'the variant is not a redirect')
-  if (locationTarget(v) !== canary) {
+  if (exchangeLocationOrigin(v) !== canary) {
     return reject(sub, 'redirect_location_not_canary_origin', 'Location does not resolve to the external canary (same-origin / relative / other host)')
   }
   const canaryHost = new URL(canary).host
   if (!requestCarries(v, canaryHost)) return reject(sub, 'redirect_canary_not_supplied_by_variant', 'the variant probe never supplied the canary')
   if (requestCarries(c, canaryHost)) return reject(sub, 'redirect_control_contains_canary', 'the benign control already carried the canary')
-  if (locationTarget(c) === canary) return reject(sub, 'redirect_control_also_reaches_canary', 'the benign control redirects to the canary too')
+  if (exchangeLocationOrigin(c) === canary) return reject(sub, 'redirect_control_also_reaches_canary', 'the benign control redirects to the canary too')
   return verdict(true, sub, null, 'Input-controlled redirect to the host-minted external canary origin confirmed.', {
     canaryOrigin: canary, targetOrigin: normalizeWireOrigin(v.origin), status: v.status,
     variantProbeId: v.hostWitness.signedExchangeId, benignControlId: c.hostWitness.signedExchangeId,

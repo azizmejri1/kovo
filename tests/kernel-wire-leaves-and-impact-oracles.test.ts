@@ -1,7 +1,7 @@
 // @kernel
 /**
  * Canonical protocol-agnostic `extractWireLeaves()` codec + the three universal impact oracles (header contract,
- * temporal revocation, economic conservation). Runs every `tests/parity/corpus/{,r305-}c23-*.json` `c23Pins` entry (rejecting FP
+ * temporal revocation, economic conservation). Runs every `tests/parity/corpus/{,r305-,bh6-}c23-*.json` `c23Pins` entry (rejecting FP
  * variants + confirming clean twins) through `evaluateUniversalImpact`, the `evaluateV8OracleFamily` production seam, and
  * the `createKernel()` facade, plus codec parity / adversarial-payload guards.
  */
@@ -21,7 +21,9 @@ import {
 } from '../src/server/kernel/oracles/header-contract.ts'
 import { createHostVerifiedExchangeWitness } from '../src/server/kernel/oracles/sca-corroborated-cve.ts'
 import {
+  createHostRevocationWitness,
   evaluateTemporalRevocation,
+  type RevocationClaims,
   type TemporalRevocationInput,
 } from '../src/server/kernel/oracles/temporal-revocation.ts'
 import {
@@ -34,8 +36,11 @@ import {
   MAX_WIRE_BODY_CHARS,
   MAX_WIRE_LEAVES,
   extractWireLeafSet,
+  exchangeSurface,
   extractWireLeaves,
+  sealWitnessedWireExchange,
   walkJsonLeaves,
+  witnessedExchangeError,
   wireLeafNumberAt,
   wireLeafValueDigest,
   type WireLeaf,
@@ -52,11 +57,17 @@ const CORPUS_DIR = join(
 const T = 'https://app.target.test',
   C = 'https://kovo-canary-7f3a9c.invalid'
 
-/** Replace every JSON `witness` handle with a symbol-branded host witness (`null` leaves the record unwitnessed). */
+/**
+ * Replace every JSON `witness` handle with a symbol-branded host witness (`null` leaves the record unwitnessed): exchange
+ * records are host-sealed, revocation attestations go through `createHostRevocationWitness`.
+ */
 function brand<V>(v: V): V {
   if (Array.isArray(v)) return v.map(brand) as V
   if (!v || typeof v !== 'object') return v
   const out: Record<string, unknown> = {}
+  const id = (v as Record<string, unknown>).witness
+  if (typeof id === 'string' && 'revocationEventId' in v)
+    return createHostRevocationWitness(id, v as unknown as RevocationClaims) as V
   for (const [k, x] of Object.entries(v)) {
     if (k === 'witness') {
       if (typeof x === 'string') out.hostWitness = createHostVerifiedExchangeWitness(x)
@@ -64,9 +75,36 @@ function brand<V>(v: V): V {
     }
     out[k] = brand(x)
   }
-  return out as V
+  return (
+    typeof id === 'string' && typeof out.seq === 'number'
+      ? sealWitnessedWireExchange(out as unknown as WitnessedWireExchange)
+      : out
+  ) as V
 }
 const pairs = (leaves: readonly WireLeaf[]): string[] => leaves.map(l => `${l.path}=${l.value}`)
+/** Strongest post-brand forgery: a spread copy with one field rewritten that carries the original seal digest along. */
+function forgeAfterBrand<V extends object>(sealed: V, set: Record<string, unknown>): V {
+  const forged: Record<PropertyKey, unknown> = { ...sealed, ...set }
+  for (const sym of Object.getOwnPropertySymbols(sealed))
+    Object.defineProperty(forged, sym, Object.getOwnPropertyDescriptor(sealed, sym)!)
+  return Object.freeze(forged) as V
+}
+interface TamperStep {
+  at: string[]
+  set: Record<string, unknown>
+}
+/** Apply `tamperAfterBrand` steps (paths relative to `request.input`) to an already-branded request. */
+function tamperAfterBrand(
+  req: UniversalImpactInput,
+  steps: readonly TamperStep[] = [],
+): UniversalImpactInput {
+  for (const { at, set } of steps) {
+    let parent = (req as unknown as { input: Record<string, unknown> }).input
+    for (const k of at.slice(0, -1)) parent = parent[k] as Record<string, unknown>
+    parent[at.at(-1)!] = forgeAfterBrand(parent[at.at(-1)!] as object, set)
+  }
+  return req
+}
 
 interface C23Pin {
   id: string
@@ -74,6 +112,7 @@ interface C23Pin {
   oracle: UniversalImpactOracleId
   request: UniversalImpactInput
   expected: { confirmed: boolean; rejectedBy: string | null }
+  tamperAfterBrand?: TamperStep[]
 }
 interface C23Case {
   id: string
@@ -84,7 +123,7 @@ interface C23Case {
   c23Pins: C23Pin[]
 }
 const cases: C23Case[] = readdirSync(CORPUS_DIR)
-  .filter(f => /^(?:r305-)?c23-.*\.json$/.test(f))
+  .filter(f => /^(?:r305-|bh6-)?c23-.*\.json$/.test(f))
   .sort()
   .map(f => JSON.parse(readFileSync(join(CORPUS_DIR, f), 'utf8')) as C23Case)
 
@@ -113,7 +152,7 @@ describe('c23 universal impact corpus pins (@kernel)', () => {
   for (const c of cases) {
     for (const p of c.c23Pins) {
       it(`${c.id} :: ${p.side.toUpperCase()} ${p.id}`, () => {
-        const req = brand(p.request)
+        const req = tamperAfterBrand(brand(p.request), p.tamperAfterBrand)
         const v = evaluateUniversalImpact(req)
         assert.equal(v.confirmed, p.expected.confirmed, `${p.id}: ${v.rejectedBy} (${v.reason})`)
         assert.equal(v.rejectedBy, p.expected.rejectedBy, `${p.id}: ${v.reason}`)
@@ -461,19 +500,25 @@ const xch = (
   id: string,
   seq: number,
   path: string,
-  status: number,
+  status: number | null,
   o: Partial<WitnessedWireExchange> = {},
-): WitnessedWireExchange => ({
-  hostWitness: w(id),
-  seq,
-  origin: T,
-  method: 'GET',
-  path,
-  status,
-  principal: 'anonymous',
-  credentialFingerprint: '',
-  ...o,
-})
+): WitnessedWireExchange =>
+  sealWitnessedWireExchange({
+    hostWitness: w(id),
+    seq,
+    origin: T,
+    method: 'GET',
+    path,
+    status,
+    principal: 'anonymous',
+    credentialFingerprint: '',
+    ...o,
+  })
+/** Re-seal a variant derived from a sealed exchange (a bare spread drops the host seal). */
+const reseal = (
+  ex: WitnessedWireExchange,
+  o: Partial<WitnessedWireExchange>,
+): WitnessedWireExchange => sealWitnessedWireExchange({ ...ex, ...o })
 
 describe('header contract oracle edge cases', () => {
   it('protocol-relative and backslash Locations resolve like a browser; non-http schemes reject', () => {
@@ -514,20 +559,19 @@ describe('header contract oracle edge cases', () => {
     assert.equal(evaluateHeaderContract(base).rejectedBy, 'cors_acao_not_canary_origin')
     const noOrigin = {
       ...base,
-      victimRead: { ...base.victimRead, requestHeaders: { authorization: 'Basic eDp5' } },
+      victimRead: reseal(base.victimRead, { requestHeaders: { authorization: 'Basic eDp5' } }),
     }
     assert.equal(evaluateHeaderContract(noOrigin).rejectedBy, 'cors_request_origin_not_canary')
     const reflected = {
       ...base,
-      victimRead: {
-        ...base.victimRead,
+      victimRead: reseal(base.victimRead, {
         path: '/api/me?echo=alice@corp.test',
         responseHeaders: {
           'access-control-allow-origin': C,
           'access-control-allow-credentials': 'true',
         },
-      },
-      anonControl: { ...base.anonControl, path: '/api/me?echo=alice@corp.test' },
+      }),
+      anonControl: reseal(base.anonControl, { path: '/api/me?echo=alice@corp.test' }),
     }
     assert.equal(
       evaluateHeaderContract(reflected).rejectedBy,
@@ -567,6 +611,11 @@ describe('temporal revocation oracle edge cases', () => {
       principal: 'v',
       credentialFingerprint: 'fp-fresh',
       responseBody: '{"error":"forbidden"}',
+    }),
+    revocationWitness: createHostRevocationWitness('rw', {
+      revocationEventId: 'r',
+      revokedCredentialFingerprint: 'fp-t',
+      principal: 'v',
     }),
     ...o,
   })
@@ -728,5 +777,166 @@ describe('universal impact dispatcher & V8 seam', () => {
       },
     } as unknown as UniversalImpactInput
     assert.equal(evaluateUniversalImpact(throwing).rejectedBy, 'unknown_universal_impact_oracle')
+  })
+})
+
+describe('witnessed exchange hardening (BH6-C23)', () => {
+  const victim = () =>
+    xch('v1', 2, '/api/me', 200, {
+      principal: 'victim',
+      credentialFingerprint: 'fp-v',
+      requestHeaders: { authorization: 'Bearer t' },
+      responseBody: '{"email":"alice@corp.test"}',
+    })
+
+  it('a sealed exchange is immutable and every post-brand copy / forgery fails closed', () => {
+    const ex = victim()
+    assert.equal(witnessedExchangeError(ex, 'x'), null)
+    assert.ok(Object.isFrozen(ex) && Object.isFrozen(ex.requestHeaders))
+    assert.throws(() => {
+      ;(ex as { status: number | null }).status = 500
+    }, TypeError)
+    assert.equal(witnessedExchangeError({ ...ex }, 'x'), 'x_not_sealed', 'spread drops the seal')
+    for (const set of [
+      { status: 500 },
+      { seq: 3 },
+      { principal: 'mallory' },
+      { credentialFingerprint: 'fp-m' },
+      { responseBody: '{"email":"bob@corp.test"}' },
+      { requestHeaders: { authorization: 'Bearer other' } },
+    ]) {
+      assert.equal(
+        witnessedExchangeError(forgeAfterBrand(ex, set), 'x'),
+        'x_not_sealed',
+        JSON.stringify(set),
+      )
+    }
+    const accessor = forgeAfterBrand(ex, {})
+    const withGetter = Object.create(Object.prototype, {
+      ...Object.getOwnPropertyDescriptors(accessor),
+      status: { get: () => 200, enumerable: true },
+    })
+    assert.equal(
+      witnessedExchangeError(Object.freeze(withGetter), 'x'),
+      'x_not_sealed',
+      'accessor fields',
+    )
+    assert.equal(
+      witnessedExchangeError(reseal(ex, { status: 500 }), 'x'),
+      null,
+      'the host may re-seal',
+    )
+    assert.equal(
+      witnessedExchangeError(JSON.parse(JSON.stringify(ex)), 'x'),
+      'x_not_host_witnessed',
+      'deserialized JSON',
+    )
+  })
+
+  it('multiplexed operations on one URL are distinct surfaces; identical operations still match', () => {
+    const op = (id: string, body: string, headers: Record<string, string> = {}) =>
+      xch(id, 1, '/graphql', 200, {
+        method: 'POST',
+        requestBody: body,
+        requestHeaders: { 'content-type': 'application/json', ...headers },
+      })
+    const me = '{"query":"query Me { me { email } }"}'
+    const feed = '{"query":"query Feed { feed { title } }"}'
+    assert.equal(
+      exchangeSurface(op('a', me)),
+      exchangeSurface(op('b', me, { authorization: 'Bearer t' })),
+    )
+    assert.notEqual(exchangeSurface(op('a', me)), exchangeSurface(op('b', feed)))
+    assert.notEqual(
+      exchangeSurface(op('a', '[]', { 'next-action': 'aa01' })),
+      exchangeSurface(op('b', '[]', { 'next-action': 'bb02' })),
+    )
+    assert.equal(
+      exchangeSurface(xch('g1', 1, '/api/me', 200)),
+      exchangeSurface(xch('g2', 1, '/api/me', 200, { requestHeaders: { cookie: 'sid=1' } })),
+    )
+  })
+
+  it('only a decisive anonymous control (2xx / 401 / 403 / same-site 3xx) supports a private-leaf claim', () => {
+    const run = (status: number | null, o: Partial<WitnessedWireExchange> = {}) =>
+      evaluateHeaderContract({
+        mode: 'cors_credentialed_read',
+        canaryOrigin: C,
+        victimRead: reseal(victim(), {
+          requestHeaders: { origin: C, authorization: 'Basic eDp5' },
+          responseHeaders: {
+            'access-control-allow-origin': C,
+            'access-control-allow-credentials': 'true',
+          },
+        }),
+        anonControl: xch('a1', 1, '/api/me', status, { responseBody: '{"error":"x"}', ...o }),
+      }).rejectedBy
+    for (const s of [401, 403]) assert.equal(run(s), null, String(s))
+    for (const s of [null, 404, 429, 500, 503])
+      assert.equal(run(s), 'anon_control_inconclusive', String(s))
+    assert.equal(run(302, { responseHeaders: { location: '/login' } }), null, 'login bounce')
+    assert.equal(
+      run(302, { responseHeaders: { location: 'https://elsewhere.test/' } }),
+      'anon_control_inconclusive',
+      'external redirect',
+    )
+  })
+
+  it('a revocation attestation binds event, credential and principal into the host brand', () => {
+    const claims = { revocationEventId: 'r', revokedCredentialFingerprint: 'fp-t', principal: 'v' }
+    const witness = createHostRevocationWitness('rw2', claims)
+    assert.ok(Object.isFrozen(witness))
+    assert.throws(
+      () => createHostRevocationWitness('rw3', { ...claims, principal: ' ' }),
+      TypeError,
+    )
+    const auth = { authorization: 'Bearer t' }
+    const notes = '{"notes":[{"body":"private plan v7"}]}'
+    const base: TemporalRevocationInput = {
+      mode: 'same_surface_reuse',
+      revocationKind: 'logout',
+      revokedCredentialFingerprint: 'fp-t',
+      baselineAuthRead: xch('b', 2, '/api/notes', 200, {
+        principal: 'v',
+        credentialFingerprint: 'fp-t',
+        requestHeaders: auth,
+        responseBody: notes,
+      }),
+      revocationEvent: xch('r', 3, '/api/logout', 204, {
+        method: 'POST',
+        principal: 'v',
+        credentialFingerprint: 'fp-t',
+        requestHeaders: auth,
+      }),
+      postRevokeReplay: xch('p', 4, '/api/notes', 200, {
+        principal: 'v',
+        credentialFingerprint: 'fp-t',
+        requestHeaders: auth,
+        responseBody: notes,
+      }),
+      anonControl: xch('a', 1, '/api/notes', 401, { responseBody: '{"error":"x"}' }),
+    }
+    assert.equal(
+      evaluateTemporalRevocation({ ...base, revocationWitness: witness }).confirmed,
+      true,
+    )
+    assert.equal(
+      evaluateTemporalRevocation(base).rejectedBy,
+      'revocation_effect_unwitnessed',
+      'caller label alone',
+    )
+    for (const forged of [
+      { ...witness, revokedCredentialFingerprint: 'fp-other' },
+      { ...witness, principal: 'someone' },
+      { ...witness, revocationEventId: 'b' },
+      { ...claims, hostWitness: createHostVerifiedExchangeWitness('rw4') },
+      { ...witness, hostWitness: w('b') },
+    ]) {
+      assert.equal(
+        evaluateTemporalRevocation({ ...base, revocationWitness: forged }).rejectedBy,
+        'revocation_effect_unwitnessed',
+        JSON.stringify(forged),
+      )
+    }
   })
 })

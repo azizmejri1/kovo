@@ -6,6 +6,8 @@
  * one numeric leaf per read, else reject). Requires:
  *   - host-asserted `zeroInterveningMutations === true` and monotonic host sequence numbers
  *     (`before < every mutation < after` per twin; the two twins' windows never interleave);
+ *   - four GET/HEAD reads with one principal, credential fingerprint and `authorization` / `cookie` binding, shared by
+ *     every mutation's principal + fingerprint (`read_binding_mismatch`);
  *   - a SERIAL control twin and a CONCURRENT burst issuing the same mutation multiset (surface, principal, credential
  *     fingerprint, request headers and body) against the same read surface from the same starting leaf value; the
  *     serial twin establishes the per-unit delta `d = Δserial / serialSuccesses` (non-zero); async `202`
@@ -16,8 +18,8 @@
  */
 import type { UniversalImpactVerdict } from './universal-impact.ts'
 import {
-  exchangeSurface, exchangeSucceeded, responseWireLeaves, wireHeaderValues, wireLeafNumberAt, witnessedExchangesError,
-  type WitnessedWireExchange,
+  exchangeSurface, exchangeSucceeded, isReadMethod, requestHeaderValues, responseWireLeaves, wireHeaderValues, wireLeafNumberAt,
+  witnessedExchangesError, type WitnessedWireExchange,
 } from '../wire-leaves.ts'
 
 export interface ConservationTwin {
@@ -58,8 +60,13 @@ const isTwin = (t: unknown): t is ConservationTwin =>
  * a burst split across personas (per-principal quotas), resend different amounts, or share one idempotency key while the
  * serial twin used distinct ones, any of which fakes a lost update / over-admission (R3-05 review, r305-c23-*).
  */
+const fpOf = (m: WitnessedWireExchange): string => (typeof m.credentialFingerprint === 'string' ? m.credentialFingerprint.trim() : '')
+const actor = (m: WitnessedWireExchange): string => JSON.stringify([m.principal.trim(), fpOf(m)])
+/** Acting binding + credential headers of a read: all four reads must be the SAME persona's view (BH6-C23). */
+const readBinding = (r: WitnessedWireExchange): string =>
+  JSON.stringify([actor(r), requestHeaderValues(r, 'authorization').sort(), requestHeaderValues(r, 'cookie').sort()])
 const mutationIdentity = (m: WitnessedWireExchange): string => JSON.stringify([
-  exchangeSurface(m), m.principal.trim(), typeof m.credentialFingerprint === 'string' ? m.credentialFingerprint.trim() : '',
+  exchangeSurface(m), m.principal.trim(), fpOf(m),
   [...wireHeaderValues(m.requestHeaders).values].map(([k, v]) => [k, [...v].map(x => x.trim()).sort()]),
   typeof m.requestBody === 'string' ? m.requestBody : '',
 ])
@@ -105,6 +112,11 @@ export function evaluateEconomicConservation(input: EconomicConservationInput): 
   }
   if (s.mutations.length !== b.mutations.length || mutationMultiset(s) !== mutationMultiset(b)) {
     return reject('twin_workload_mismatch', 'serial twin and burst must issue identical request multisets')
+  }
+  // Persona A's serial view vs persona B's burst view (per-user quotas) fakes a lost update / over-admission.
+  const reads = [s.before, s.after, b.before, b.after], bind = readBinding(s.before)
+  if (!reads.every(r => isReadMethod(r.method) && readBinding(r) === bind) || ![...s.mutations, ...b.mutations].every(m => actor(m) === actor(s.before))) {
+    return reject('read_binding_mismatch', 'all four reads and every mutation must use one principal / credential binding')
   }
   if (s.mutations.some(m => exchangeSurface(m) === readSurface)) return reject('mutation_is_read_surface', 'a mutation hit the read surface')
   if ([...s.mutations, ...b.mutations].some(m => m.status === 202)) return reject('async_mutation_unsettled', '202 Accepted is not a settled effect')

@@ -95,6 +95,8 @@ const KERNEL_CODE_CLASS: Readonly<Record<string, C>> = Object.freeze({
   twin_windows_interleave: F,
   anon_control_invalid: F,
   downgraded_role_control_invalid: F,
+  // BH6-C23: a caller-labelled logout / token revocation without a host revocation witness or witnessed effect is suppliable.
+  revocation_effect_unwitnessed: F,
   graph_integrity: I,
   transcript_integrity_failed: I,
   missing_host_transcript: I,
@@ -143,6 +145,9 @@ const KERNEL_CODE_CLASS: Readonly<Record<string, C>> = Object.freeze({
   unknown_temporal_revocation_mode: I,
   unknown_revocation_kind: I,
   non_monotonic_revocation_sequence: I,
+  // BH6-C23: cross-persona conservation reads / a revocation event not bound to the replayed principal are mis-bound evidence.
+  read_binding_mismatch: I,
+  revocation_event_not_bound_to_principal: I,
 })
 
 /**
