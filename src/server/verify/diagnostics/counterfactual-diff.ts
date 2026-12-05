@@ -15,11 +15,11 @@
  */
 import { createKernel } from '../../kernel/index.ts'
 import { intraTenantRoleRank } from '../../kernel/oracles/intra-tenant-rbac-helpers.ts'
-import { buildOracleFactGraph, oracleFactId } from '../../kernel/oracles/tenancy-visibility.ts'
 import {
   hydrateFlowCanaryInput, hydrateIntraTenantRbacInput, hydrateTenancyCanaryInput, kernelFamilyOf,
   type KernelInputSnapshotV1, type KisCanary, type KisClaims, type KisFact, type KisKernelResult,
 } from '../replay/kernel-input-snapshot.ts'
+import { bindHostRolePremise } from '../leads/premise-substitution.ts'
 
 export const COUNTERFACTUAL_EDITS = [
   'backfillTenantRef', 'stripEnvelopeHeaders', 'freshPass2Canary', 'bindHostRolePremise', 'supplyPrivilegedControl',
@@ -207,11 +207,6 @@ function freshPass2Canary(s: KernelInputSnapshotV1): KernelInputSnapshotV1 | nul
   return withClaims({ ...s, canaries }, claims)
 }
 
-/** Probe operation key exactly as the kernel derives it (`buildOracleFactGraph`). */
-function kernelOperationKey(s: KernelInputSnapshotV1): string | null {
-  const probe = hydrateIntraTenantRbacInput(s).probeExchange
-  return buildOracleFactGraph([probe]).exchangesById.get(oracleFactId(probe))?.operationKey ?? null
-}
 function inferEffect(probe: KisFact): { effectKind: RoleDefiningEffect; changedField: string } | null {
   const fields = [...(probe.requestBody && typeof probe.requestBody === 'object' ? Object.keys(probe.requestBody as object) : []),
     ...(probe.path.split(/[?#]/)[0] ?? '').split('/').filter(Boolean)]
@@ -220,21 +215,6 @@ function inferEffect(probe: KisFact): { effectKind: RoleDefiningEffect; changedF
     if (hit) return { effectKind, changedField: hit }
   }
   return null
-}
-
-/** Attach a host-attested, operation-bound `role_defining_mutation` premise when the attempt lacked a verified one. */
-function bindHostRolePremise(s: KernelInputSnapshotV1): KernelInputSnapshotV1 | null {
-  const probe = factOf(s, s.claims.probe)
-  if (kernelFamilyOf(s.oracle) !== 'access_control' || !probe || /^(?:GET|HEAD|OPTIONS)$/i.test(probe.method)) return null
-  const operationKey = kernelOperationKey(s), prior = s.policyPremise
-  if (!operationKey || (prior && prior.hostVerified === true && prior.operationKey === operationKey)) return null
-  const actorRank = intraTenantRoleRank(probe.actorRole), tenant = norm(probe.actorTenant)
-  const superior = [...s.facts.filter(f => norm(f.actorTenant) === tenant).map(f => f.actorRole ?? ''), ...s.personas.map(p => p.role ?? '')]
-    .filter(r => intraTenantRoleRank(r) > actorRank).sort((a, b) => intraTenantRoleRank(b) - intraTenantRoleRank(a))[0]
-  const requiredRole = prior?.requiredRole ?? superior
-  const effect = inferEffect(probe)
-  if (!requiredRole || !effect) return null
-  return { ...s, policyPremise: { kind: 'role_defining_mutation', hostVerified: true, operationKey, requiredRole, ...effect } }
 }
 
 /** Pair an existing pre-probe, same-target, higher-role same-tenant 2xx exchange as the privileged control. */
@@ -255,7 +235,8 @@ function supplyPrivilegedControl(s: KernelInputSnapshotV1): KernelInputSnapshotV
 }
 
 const EDIT_FNS: Readonly<Record<CounterfactualEdit, (s: KernelInputSnapshotV1) => KernelInputSnapshotV1 | null>> = {
-  backfillTenantRef, stripEnvelopeHeaders, freshPass2Canary, bindHostRolePremise, supplyPrivilegedControl,
+  backfillTenantRef, stripEnvelopeHeaders, freshPass2Canary, supplyPrivilegedControl,
+  bindHostRolePremise: s => bindHostRolePremise(s, inferEffect),
 }
 
 /** Apply edits in canonical lattice order; `null` when ANY edit is inapplicable (the set is then not a real variant). */

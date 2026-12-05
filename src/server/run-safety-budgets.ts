@@ -275,6 +275,21 @@ export function resolveRepoBashPoolSize(input: { readonly explicit?: number; rea
   return resolveBoundedBudgetCap(input.explicit, REPO_BASH_POOL_ENV_KEYS.poolSize, REPO_BASH_POOL_DEFAULTS.poolSize, REPO_BASH_POOL_HARD_CEILINGS.poolSize, input.env ?? process.env)
 }
 
+// C19 W0: post-settlement review-lead escrow. `maxLeads = explicit > env > max(floor, workload * perWorkload)` clamped
+// to the hard ceiling; `maxObserved` bounds the rejected candidates held in memory before `flush`.
+export const REVIEW_LEAD_RUN_BUDGET_DEFAULTS = { maxLeads: 16, perWorkload: 2, maxObserved: 512 } as const
+export const REVIEW_LEAD_RUN_BUDGET_HARD_CEILINGS = { maxLeads: 128, maxObserved: 4_096 } as const
+export const REVIEW_LEAD_RUN_BUDGET_ENV_KEYS = { maxLeads: 'KOVO_REVIEW_LEAD_MAX_LEADS' } as const
+export interface ReviewLeadRunBudget { readonly maxLeads: number; readonly maxObserved: number }
+export function resolveReviewLeadRunBudget(input: { readonly explicit?: number; readonly runWorkload?: number } = {},
+  env?: Readonly<Record<string, string | undefined>>): ReviewLeadRunBudget {
+  const d = REVIEW_LEAD_RUN_BUDGET_DEFAULTS, h = REVIEW_LEAD_RUN_BUDGET_HARD_CEILINGS
+  const workload = Number.isFinite(input.runWorkload) ? Math.max(0, Math.floor(input.runWorkload!)) : 0
+  const scaled = Math.min(h.maxLeads, Math.max(d.maxLeads, workload * d.perWorkload))
+  const maxLeads = resolveBoundedBudgetCap(input.explicit, REVIEW_LEAD_RUN_BUDGET_ENV_KEYS.maxLeads, scaled, h.maxLeads, env)
+  return { maxLeads, maxObserved: Math.min(h.maxObserved, Math.max(d.maxObserved, maxLeads * 32)) }
+}
+
 // ---------------------------------------------------------------------------
 // R2-08: Fail-closed per-run async-poll safety budget policy & ledger
 // ---------------------------------------------------------------------------
