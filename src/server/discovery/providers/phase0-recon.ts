@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { join } from 'node:path'
 import type { EndpointSource } from '../../../domain.ts'
 import type { ScopedBrowser } from '../../boundary/browser/scoped-browser.ts'
@@ -108,83 +109,208 @@ export type {
 } from './phase0/types.ts'
 
 /**
+ * Explicit physical Phase-0 discovery parse ceilings (DoS / OOM guards on attacker-controlled HTML, JS, JSON,
+ * OpenAPI and repo inputs). One table replaces the scattered item-count windows: every list window applied
+ * through `phase0ParseCeiling` reports `noteTruncation(category, cap, observed)` to the active run when it trims, so
+ * no tail is dropped silently and the run's `truncations` ledger names each ceiling that bit.
+ */
+// kovo-cap: physical:PHASE0_DISCOVERY_PARSE_CEILING
+const PHASE0_DISCOVERY_PARSE_CEILINGS = Object.freeze({
+  ranked_repo_routes: 24,
+  js_request_params: 40,
+  json_link_walk_items: 80,
+  xhr_shape_params: 24,
+  allow_methods: 6,
+  validation_walk_items: 12,
+  validation_field_hints: 8,
+  query_param_names: 12,
+  route_map_entry_params: 20,
+  route_map_walk_items: 100,
+  route_map_hint_walk_items: 80,
+  route_map_param_hints: 60,
+  route_map_hint_param_list: 40,
+  route_map_doc_entries: 120,
+  route_map_ranked_hints: 4,
+  open_api_scopes: 4,
+  open_api_roles: 4,
+  spa_js_request_specs: 24,
+  spa_js_route_table: 24,
+  spa_attached_calls: 6,
+  spa_route_actions: 8,
+  graphql_js_field_names: 12,
+  graphql_js_field_args: 12,
+  graphql_schema_fields: 64,
+  graphql_schema_field_args: 16,
+  open_api_tags: 8,
+  open_api_declared_params: 24,
+  merged_spa_actions: 12,
+  merged_spa_roles: 8,
+  merged_graphql_args: 16,
+  probe_plan_sample: 40,
+  static_extraction_warnings: 8,
+  recorded_params: 64,
+  root_html_links: 160,
+  spec_route_map_entries: 120,
+  seed_route_map_entries: 120,
+  js_body_keys: 48,
+  next_server_actions: 10,
+  unique_json_docs: 16,
+  json_doc_list_items: 64,
+  json_doc_route_map_entries: 120,
+  template_protected_paths: 24,
+  template_api_paths: 24,
+  candidate_json_links: 8,
+  candidate_form_inputs: 8,
+  nav_seed_paths: 96,
+  candidate_targets: 64,
+  nav_queue: 96,
+  field_attach_targets: 24,
+  attached_field_names: 4,
+  nav_collection_ids: 2,
+  template_probe_ids: 2,
+  xml_candidates: 3,
+  graphql_root_args: 24,
+  stateful_html_links: 60,
+  async_consumers: 4,
+  webhook_consumers: 4,
+  storage_consumers: 4,
+  lifecycle_subs: 2,
+  param_probe_names: 6,
+  privileged_surface_event: 20,
+  runtime_spa_routes: 250,
+  runtime_graphql_fields: 250,
+  runtime_open_api_ops: 1000,
+  result_dynamic_paths: 500,
+  result_dynamic_params: 250,
+  static_dynamic_paths: 500,
+  static_dynamic_params: 250,
+  stage_event_frameworks: 12,
+  crawl_route_map_entries: 120,
+  crawl_doc_links: 8,
+  crawl_collection_ids: 2,
+  repo_graph_files: 10_000,
+  repo_dockerfiles: 128,
+  repo_manifests: 256,
+  repo_compose_files: 64,
+  repo_ingress_files: 64,
+  repo_graph_services: 128,
+  param_discovery_active_probes: 6,
+  tolerant_openapi_operations: 300,
+  declared_specs_per_origin: 128,
+  protected_paths: 48,
+  json_docs: 24,
+  candidate_paths: 160,
+  discovered_templates: 96,
+  js_queue: 128,
+  js_chunks_fetch: 96,
+  js_routes_per_chunk: 400,
+  js_req_params_per_chunk: 120,
+  js_route_table_per_chunk: 120,
+  trpc_procs_per_chunk: 120,
+})
+type Phase0ParseCeilingId = keyof typeof PHASE0_DISCOVERY_PARSE_CEILINGS
+type Phase0TruncationSink = (category: string, cap: number, observed: number) => void
+
+/** Per-run truncation sink: async-context scoped so concurrently running recon runs never cross-attribute. */
+const phase0TruncationScope = new AsyncLocalStorage<Phase0TruncationSink>()
+
+/** Runs `fn` with `sink` receiving every parse-ceiling truncation raised inside it (sync or async). */
+function runWithPhase0TruncationSink<R>(sink: Phase0TruncationSink, fn: () => R): R {
+  return phase0TruncationScope.run(sink, fn)
+}
+
+/** List window bound to one named ceiling; trimming is reported to the active run's truncation sink. */
+function phase0ParseCeiling(id: Phase0ParseCeilingId): <T>(xs: readonly T[]) => T[] {
+  const cap = PHASE0_DISCOVERY_PARSE_CEILINGS[id]
+  return <T>(xs: readonly T[]): T[] => {
+    if (xs.length <= cap) return [...xs]
+    phase0TruncationScope.getStore()?.(id, cap, xs.length)
+    return xs.slice(0, cap)
+  }
+}
+
+/**
  * Ratchet-tracked item-count windows and word-list patterns (`arbitrary-caps-baseline.json`,
  * `semantic-regex-ratchet.json`) applied by the extracted `phase0/*` modules. They are declared
  * here so the per-file ledgers keep counting every site; the modules reach them via `PHASE0_HOST`.
  */
-const capRankedRepoRoutes = <T>(xs: readonly T[]): T[] => xs.slice(0, 24)
-const capJsRequestParams = <T>(xs: readonly T[]): T[] => xs.slice(0, 40)
-const capJsonLinkWalkItems = <T>(xs: readonly T[]): T[] => xs.slice(0, 80)
-const capXhrShapeParams = <T>(xs: readonly T[]): T[] => xs.slice(0, 24)
-const capAllowMethods = <T>(xs: readonly T[]): T[] => xs.slice(0, 6)
-const capValidationWalkItems = <T>(xs: readonly T[]): T[] => xs.slice(0, 12)
-const capValidationFieldHints = <T>(xs: readonly T[]): T[] => xs.slice(0, 8)
-const capQueryParamNames = <T>(xs: readonly T[]): T[] => xs.slice(0, 12)
-const capRouteMapEntryParams = <T>(xs: readonly T[]): T[] => xs.slice(0, 20)
-const capRouteMapWalkItems = <T>(xs: readonly T[]): T[] => xs.slice(0, 100)
-const capRouteMapHintWalkItems = <T>(xs: readonly T[]): T[] => xs.slice(0, 80)
-const capRouteMapParamHints = <T>(xs: readonly T[]): T[] => xs.slice(0, 60)
-const capRouteMapHintParamList = <T>(xs: readonly T[]): T[] => xs.slice(0, 40)
-const capRouteMapDocEntries = <T>(xs: readonly T[]): T[] => xs.slice(0, 120)
-const capRouteMapRankedHints = <T>(xs: readonly T[]): T[] => xs.slice(0, 4)
-const capOpenApiScopes = <T>(xs: readonly T[]): T[] => xs.slice(0, 4)
-const capOpenApiRoles = <T>(xs: readonly T[]): T[] => xs.slice(0, 4)
-const capSpaJsRequestSpecs = <T>(xs: readonly T[]): T[] => xs.slice(0, 24)
-const capSpaJsRouteTable = <T>(xs: readonly T[]): T[] => xs.slice(0, 24)
-const capSpaAttachedCalls = <T>(xs: readonly T[]): T[] => xs.slice(0, 6)
-const capSpaRouteActions = <T>(xs: readonly T[]): T[] => xs.slice(0, 8)
-const capGraphqlJsFieldNames = <T>(xs: readonly T[]): T[] => xs.slice(0, 12)
-const capGraphqlJsFieldArgs = <T>(xs: readonly T[]): T[] => xs.slice(0, 12)
-const capGraphqlSchemaFields = <T>(xs: readonly T[]): T[] => xs.slice(0, 64)
-const capGraphqlSchemaFieldArgs = <T>(xs: readonly T[]): T[] => xs.slice(0, 16)
-const capOpenApiTags = <T>(xs: readonly T[]): T[] => xs.slice(0, 8)
-const capOpenApiDeclaredParams = <T>(xs: readonly T[]): T[] => xs.slice(0, 24)
+const capRankedRepoRoutes = phase0ParseCeiling('ranked_repo_routes')
+const capJsRequestParams = phase0ParseCeiling('js_request_params')
+const capJsonLinkWalkItems = phase0ParseCeiling('json_link_walk_items')
+const capXhrShapeParams = phase0ParseCeiling('xhr_shape_params')
+const capAllowMethods = phase0ParseCeiling('allow_methods')
+const capValidationWalkItems = phase0ParseCeiling('validation_walk_items')
+const capValidationFieldHints = phase0ParseCeiling('validation_field_hints')
+const capQueryParamNames = phase0ParseCeiling('query_param_names')
+const capRouteMapEntryParams = phase0ParseCeiling('route_map_entry_params')
+const capRouteMapWalkItems = phase0ParseCeiling('route_map_walk_items')
+const capRouteMapHintWalkItems = phase0ParseCeiling('route_map_hint_walk_items')
+const capRouteMapParamHints = phase0ParseCeiling('route_map_param_hints')
+const capRouteMapHintParamList = phase0ParseCeiling('route_map_hint_param_list')
+const capRouteMapDocEntries = phase0ParseCeiling('route_map_doc_entries')
+const capRouteMapRankedHints = phase0ParseCeiling('route_map_ranked_hints')
+const capOpenApiScopes = phase0ParseCeiling('open_api_scopes')
+const capOpenApiRoles = phase0ParseCeiling('open_api_roles')
+const capSpaJsRequestSpecs = phase0ParseCeiling('spa_js_request_specs')
+const capSpaJsRouteTable = phase0ParseCeiling('spa_js_route_table')
+const capSpaAttachedCalls = phase0ParseCeiling('spa_attached_calls')
+const capSpaRouteActions = phase0ParseCeiling('spa_route_actions')
+const capGraphqlJsFieldNames = phase0ParseCeiling('graphql_js_field_names')
+const capGraphqlJsFieldArgs = phase0ParseCeiling('graphql_js_field_args')
+const capGraphqlSchemaFields = phase0ParseCeiling('graphql_schema_fields')
+const capGraphqlSchemaFieldArgs = phase0ParseCeiling('graphql_schema_field_args')
+const capOpenApiTags = phase0ParseCeiling('open_api_tags')
+const capOpenApiDeclaredParams = phase0ParseCeiling('open_api_declared_params')
 const capCfRayHeader = (s: string): string => s.slice(0, 48)
 const capVercelIdHeader = (s: string): string => s.slice(0, 48)
 const capAwsWafActionHeader = (s: string): string => s.slice(0, 48)
 const capEdgeAuthHeader = (s: string): string => s.slice(0, 48)
-const capMergedSpaActions = <T>(xs: readonly T[]): T[] => xs.slice(0, 12)
-const capMergedSpaRoles = <T>(xs: readonly T[]): T[] => xs.slice(0, 8)
-const capMergedGraphqlArgs = <T>(xs: readonly T[]): T[] => xs.slice(0, 16)
-const capProbePlanSample = <T>(xs: readonly T[]): T[] => xs.slice(0, 40)
-const capStaticExtractionWarnings = <T>(xs: readonly T[]): T[] => xs.slice(0, 8)
-const capRecordedParams = <T>(xs: readonly T[]): T[] => xs.slice(0, 64)
-const capRootHtmlLinks = <T>(xs: readonly T[]): T[] => xs.slice(0, 160)
-const capSpecRouteMapEntries = <T>(xs: readonly T[]): T[] => xs.slice(0, 120)
-const capSeedRouteMapEntries = <T>(xs: readonly T[]): T[] => xs.slice(0, 120)
-const capJsBodyKeys = <T>(xs: readonly T[]): T[] => xs.slice(0, 48)
-const capNextServerActions = <T>(xs: readonly T[]): T[] => xs.slice(0, 10)
+const capMergedSpaActions = phase0ParseCeiling('merged_spa_actions')
+const capMergedSpaRoles = phase0ParseCeiling('merged_spa_roles')
+const capMergedGraphqlArgs = phase0ParseCeiling('merged_graphql_args')
+const capProbePlanSample = phase0ParseCeiling('probe_plan_sample')
+const capStaticExtractionWarnings = phase0ParseCeiling('static_extraction_warnings')
+const capRecordedParams = phase0ParseCeiling('recorded_params')
+const capRootHtmlLinks = phase0ParseCeiling('root_html_links')
+const capSpecRouteMapEntries = phase0ParseCeiling('spec_route_map_entries')
+const capSeedRouteMapEntries = phase0ParseCeiling('seed_route_map_entries')
+const capJsBodyKeys = phase0ParseCeiling('js_body_keys')
+const capNextServerActions = phase0ParseCeiling('next_server_actions')
 const capNextActionId = (s: string): string => s.slice(0, 40)
-const capUniqueJsonDocs = <T>(xs: readonly T[]): T[] => xs.slice(0, 16)
-const capJsonDocListItems = <T>(xs: readonly T[]): T[] => xs.slice(0, 64)
-const capJsonDocRouteMapEntries = <T>(xs: readonly T[]): T[] => xs.slice(0, 120)
-const capTemplateProtectedPaths = <T>(xs: readonly T[]): T[] => xs.slice(0, 24)
-const capTemplateApiPaths = <T>(xs: readonly T[]): T[] => xs.slice(0, 24)
-const capCandidateJsonLinks = <T>(xs: readonly T[]): T[] => xs.slice(0, 8)
-const capCandidateFormInputs = <T>(xs: readonly T[]): T[] => xs.slice(0, 8)
-const capNavSeedPaths = <T>(xs: readonly T[]): T[] => xs.slice(0, 96)
-const capCandidateTargets = <T>(xs: readonly T[]): T[] => xs.slice(0, 64)
-const capNavQueue = <T>(xs: readonly T[]): T[] => xs.slice(0, 96)
-const capFieldAttachTargets = <T>(xs: readonly T[]): T[] => xs.slice(0, 24)
-const capAttachedFieldNames = <T>(xs: readonly T[]): T[] => xs.slice(0, 4)
-const capNavCollectionIds = <T>(xs: readonly T[]): T[] => xs.slice(0, 2)
-const capTemplateProbeIds = <T>(xs: readonly T[]): T[] => xs.slice(0, 2)
-const capXmlCandidates = <T>(xs: readonly T[]): T[] => xs.slice(0, 3)
-const capGraphqlRootArgs = <T>(xs: readonly T[]): T[] => xs.slice(0, 24)
-const capStatefulHtmlLinks = <T>(xs: readonly T[]): T[] => xs.slice(0, 60)
-const capAsyncConsumers = <T>(xs: readonly T[]): T[] => xs.slice(0, 4)
-const capWebhookConsumers = <T>(xs: readonly T[]): T[] => xs.slice(0, 4)
-const capStorageConsumers = <T>(xs: readonly T[]): T[] => xs.slice(0, 4)
-const capLifecycleSubs = <T>(xs: readonly T[]): T[] => xs.slice(0, 2)
-const capParamProbeNames = <T>(xs: readonly T[]): T[] => xs.slice(0, 6)
-const capPrivilegedSurfaceEvent = <T>(xs: readonly T[]): T[] => xs.slice(0, 20)
-const capRuntimeSpaRoutes = <T>(xs: readonly T[]): T[] => xs.slice(0, 250)
-const capRuntimeGraphqlFields = <T>(xs: readonly T[]): T[] => xs.slice(0, 250)
-const capRuntimeOpenApiOps = <T>(xs: readonly T[]): T[] => xs.slice(0, 1000)
-const capResultDynamicPaths = <T>(xs: readonly T[]): T[] => xs.slice(0, 500)
-const capResultDynamicParams = <T>(xs: readonly T[]): T[] => xs.slice(0, 250)
-const capStaticDynamicPaths = <T>(xs: readonly T[]): T[] => xs.slice(0, 500)
-const capStaticDynamicParams = <T>(xs: readonly T[]): T[] => xs.slice(0, 250)
+const capUniqueJsonDocs = phase0ParseCeiling('unique_json_docs')
+const capJsonDocListItems = phase0ParseCeiling('json_doc_list_items')
+const capJsonDocRouteMapEntries = phase0ParseCeiling('json_doc_route_map_entries')
+const capTemplateProtectedPaths = phase0ParseCeiling('template_protected_paths')
+const capTemplateApiPaths = phase0ParseCeiling('template_api_paths')
+const capCandidateJsonLinks = phase0ParseCeiling('candidate_json_links')
+const capCandidateFormInputs = phase0ParseCeiling('candidate_form_inputs')
+const capNavSeedPaths = phase0ParseCeiling('nav_seed_paths')
+const capCandidateTargets = phase0ParseCeiling('candidate_targets')
+const capNavQueue = phase0ParseCeiling('nav_queue')
+const capFieldAttachTargets = phase0ParseCeiling('field_attach_targets')
+const capAttachedFieldNames = phase0ParseCeiling('attached_field_names')
+const capNavCollectionIds = phase0ParseCeiling('nav_collection_ids')
+const capTemplateProbeIds = phase0ParseCeiling('template_probe_ids')
+const capXmlCandidates = phase0ParseCeiling('xml_candidates')
+const capGraphqlRootArgs = phase0ParseCeiling('graphql_root_args')
+const capStatefulHtmlLinks = phase0ParseCeiling('stateful_html_links')
+const capAsyncConsumers = phase0ParseCeiling('async_consumers')
+const capWebhookConsumers = phase0ParseCeiling('webhook_consumers')
+const capStorageConsumers = phase0ParseCeiling('storage_consumers')
+const capLifecycleSubs = phase0ParseCeiling('lifecycle_subs')
+const capParamProbeNames = phase0ParseCeiling('param_probe_names')
+const capPrivilegedSurfaceEvent = phase0ParseCeiling('privileged_surface_event')
+const capRuntimeSpaRoutes = phase0ParseCeiling('runtime_spa_routes')
+const capRuntimeGraphqlFields = phase0ParseCeiling('runtime_graphql_fields')
+const capRuntimeOpenApiOps = phase0ParseCeiling('runtime_open_api_ops')
+const capResultDynamicPaths = phase0ParseCeiling('result_dynamic_paths')
+const capResultDynamicParams = phase0ParseCeiling('result_dynamic_params')
+const capStaticDynamicPaths = phase0ParseCeiling('static_dynamic_paths')
+const capStaticDynamicParams = phase0ParseCeiling('static_dynamic_params')
+const capStageEventFrameworks = phase0ParseCeiling('stage_event_frameworks')
+const capCrawlRouteMapEntries = phase0ParseCeiling('crawl_route_map_entries')
+const capCrawlDocLinks = phase0ParseCeiling('crawl_doc_links')
+const capCrawlCollectionIds = phase0ParseCeiling('crawl_collection_ids')
 const GLOBAL_AUTH_GUARD_RE = /\b(?:auth|session|jwt|guard|login|authorize)/i
 const XML_HINT_NOISE_TAG_RE = /^(?:error|errors|html|body|head|request|response|root|result|results|message|status|code|detail|details)$/i
 const trpcClientCallRe = (): RegExp => /\btrpc[ \t]{0,8}\.[ \t]{0,8}([A-Za-z_$][\w$]{0,63})[ \t]{0,8}\.[ \t]{0,8}([A-Za-z_$][\w$]{0,63})[ \t]{0,8}\.[ \t]{0,8}(?:useQuery|useMutation|useInfiniteQuery|query|mutation|fetch|mutate)\b/g
@@ -197,9 +323,9 @@ const JSON_COLLECTION_BODY_RE = /"(?:items|data|results|rows|records|list|values
 const XMLISH_PATH_RE = /(?:xml|soap|wsdl|saml|rss|atom|svg|import|upload|feed|sitemap)/i
 const ASYNC_JOB_PATH_RE = /\/(?:status|poll|result|progress|export|job|task)(?:\/|$)/i
 const configBindingUsageRe = (escaped: string): RegExp => new RegExp(`\\[[ \\t]{0,16}${escaped}[ \\t]{0,16}\\][ \\t]{0,16}=`)
-const listParamSummaryEndpoints = (storage: Store, runId: string): EndpointRow[] => storage.listEndpoints(runId, { limit: 20_000 })
+const listParamSummaryEndpoints = (storage: Store, runId: string): EndpointRow[] => listEndpointsPaged(storage, runId)
 const siblingDerivationRequestedByEnv = (): boolean => /^(?:1|true|on|yes)$/i.test((process.env.KOVO_RECON_SIBLINGS ?? '').trim())
-const PARAM_DISCOVERY_ACTIVE_CAP = 6
+const PARAM_DISCOVERY_ACTIVE_CAP = PHASE0_DISCOVERY_PARSE_CEILINGS.param_discovery_active_probes
 /** Removes a dead inferred parameter (the sensitivity differential showed the target never reads it). */
 const deleteDeadInferredParam = (
   storage: Store, runId: string, endpointId: string, param: { name: string; location: string },
@@ -310,7 +436,7 @@ function buildServerActionPageRouteInferer(
   }
   const inferServerActionPageRoute = (actionRel: string, actionName: string): string | undefined => {
     const fileStem = (actionRel.split('/').pop() ?? '').replace(/\.(?:ts|tsx|js|jsx|mjs|cjs)$/i, '')
-    const repoPrefix = actionRel.split('/').slice(0, 2).join('/')
+    const repoPrefix = actionRel.split('/', 2).join('/')
     const actionRepoRoot = actionRel.split('/')[0] ?? ''
     const actionPages = pagesByToken.get(actionName)
     if (actionPages && actionPages.length > 0) {
@@ -343,12 +469,12 @@ function buildServerActionPageRouteInferer(
 const ADMIN_CHAIN_RE = /\b(?:admin\w*|isAdmin|requireAdmin\w*|superuser\w*|staff\w*|role\w*|rbac|permission\w*|privilege\w*|policy\w*|hasRole|hasAuthority)/i
 const TENANT_CHAIN_RE = /(?:tenant|organization|organisation|orgId|org_id|account|workspace|membership|ownership|ownerId|owner_id|scopeCheck|belongsTo)/i
 
-const MAX_REPO_GRAPH_FILES = 10_000
-const MAX_REPO_DOCKERFILES = 128
-const MAX_REPO_MANIFESTS = 256
-const MAX_REPO_COMPOSE_FILES = 64
-const MAX_REPO_INGRESS_FILES = 64
-const MAX_REPO_GRAPH_SERVICES = 128
+const MAX_REPO_GRAPH_FILES = PHASE0_DISCOVERY_PARSE_CEILINGS.repo_graph_files
+const MAX_REPO_DOCKERFILES = PHASE0_DISCOVERY_PARSE_CEILINGS.repo_dockerfiles
+const MAX_REPO_MANIFESTS = PHASE0_DISCOVERY_PARSE_CEILINGS.repo_manifests
+const MAX_REPO_COMPOSE_FILES = PHASE0_DISCOVERY_PARSE_CEILINGS.repo_compose_files
+const MAX_REPO_INGRESS_FILES = PHASE0_DISCOVERY_PARSE_CEILINGS.repo_ingress_files
+const MAX_REPO_GRAPH_SERVICES = PHASE0_DISCOVERY_PARSE_CEILINGS.repo_graph_services
 
 /**
  * Structural clustering signature. The first path segment (API root) is preserved; deeper
@@ -402,10 +528,10 @@ const SPA_ROLE_GUARD_PATTERNS: readonly RegExp[] = [
 const GQL_PRIVILEGED_FIELD_RE = /(?:admin|internal|role|grant|revoke|impersonat|secret|key|config|billing|export|audit|delete|mutat|transfer|approve)/i
 
 /** Cap for malformed/truncated references only; the lossless JSON/YAML path stays uncapped. */
-export const DEFAULT_TOLERANT_OP_CAP = 300
+export const DEFAULT_TOLERANT_OP_CAP: number = PHASE0_DISCOVERY_PARSE_CEILINGS.tolerant_openapi_operations
 
 /** Generous DoS ceiling on stored project API specs per origin (replaces hard 6-spec drop). */
-const MAX_DECLARED_SPECS = 128
+const MAX_DECLARED_SPECS = PHASE0_DISCOVERY_PARSE_CEILINGS.declared_specs_per_origin
 
 /**
  * Offline ingestion of the grey-box API reference (OpenAPI/Swagger) that the harness imported for
@@ -455,7 +581,7 @@ function createPhase0StageEmitter(run: Phase0RunCtx): Phase0RunCtx['emitPhase0St
     if (!opts?.force && !stageAdvanced && now - lastStageEmitAt < 1000) return
     if (stageAdvanced) maxStageRankSeen = rank
     lastStageEmitAt = now
-    const frameworks = [...frameworksDetected].slice(0, 12)
+    const frameworks = capStageEventFrameworks([...frameworksDetected])
     storage.event(runId, 'phase0.stage', label, {
       stage,
       label,
@@ -486,27 +612,17 @@ function emitStaticPhase0DiscoveryCounts(run: Phase0RunCtx): void {
   })
 }
 
-function phase0OriginDiscoveryCaps(run: Phase0RunCtx, oc: Phase0OriginCtx): void {
-  const MAX_PROTECTED_PATHS = 48
-  oc.MAX_PROTECTED_PATHS = MAX_PROTECTED_PATHS
-  const MAX_JSON_DOCS = 24
-  oc.MAX_JSON_DOCS = MAX_JSON_DOCS
-  const MAX_CANDIDATE_PATHS = 160
-  oc.MAX_CANDIDATE_PATHS = MAX_CANDIDATE_PATHS
-  const MAX_DISCOVERED_TEMPLATES = 96
-  oc.MAX_DISCOVERED_TEMPLATES = MAX_DISCOVERED_TEMPLATES
-  const MAX_JS_QUEUE = 128
-  oc.MAX_JS_QUEUE = MAX_JS_QUEUE
-  const MAX_JS_CHUNKS_FETCH = 96
-  oc.MAX_JS_CHUNKS_FETCH = MAX_JS_CHUNKS_FETCH
-  const MAX_JS_ROUTES_PER_CHUNK = 400
-  oc.MAX_JS_ROUTES_PER_CHUNK = MAX_JS_ROUTES_PER_CHUNK
-  const MAX_JS_REQ_PARAMS_PER_CHUNK = 120
-  oc.MAX_JS_REQ_PARAMS_PER_CHUNK = MAX_JS_REQ_PARAMS_PER_CHUNK
-  const MAX_JS_ROUTE_TABLE_PER_CHUNK = 120
-  oc.MAX_JS_ROUTE_TABLE_PER_CHUNK = MAX_JS_ROUTE_TABLE_PER_CHUNK
-  const MAX_TRPC_PROCS_PER_CHUNK = 120
-  oc.MAX_TRPC_PROCS_PER_CHUNK = MAX_TRPC_PROCS_PER_CHUNK
+function phase0OriginDiscoveryCaps(_run: Phase0RunCtx, oc: Phase0OriginCtx): void {
+  oc.MAX_PROTECTED_PATHS = PHASE0_DISCOVERY_PARSE_CEILINGS.protected_paths
+  oc.MAX_JSON_DOCS = PHASE0_DISCOVERY_PARSE_CEILINGS.json_docs
+  oc.MAX_CANDIDATE_PATHS = PHASE0_DISCOVERY_PARSE_CEILINGS.candidate_paths
+  oc.MAX_DISCOVERED_TEMPLATES = PHASE0_DISCOVERY_PARSE_CEILINGS.discovered_templates
+  oc.MAX_JS_QUEUE = PHASE0_DISCOVERY_PARSE_CEILINGS.js_queue
+  oc.MAX_JS_CHUNKS_FETCH = PHASE0_DISCOVERY_PARSE_CEILINGS.js_chunks_fetch
+  oc.MAX_JS_ROUTES_PER_CHUNK = PHASE0_DISCOVERY_PARSE_CEILINGS.js_routes_per_chunk
+  oc.MAX_JS_REQ_PARAMS_PER_CHUNK = PHASE0_DISCOVERY_PARSE_CEILINGS.js_req_params_per_chunk
+  oc.MAX_JS_ROUTE_TABLE_PER_CHUNK = PHASE0_DISCOVERY_PARSE_CEILINGS.js_route_table_per_chunk
+  oc.MAX_TRPC_PROCS_PER_CHUNK = PHASE0_DISCOVERY_PARSE_CEILINGS.trpc_procs_per_chunk
 }
 
 /**
@@ -515,7 +631,7 @@ function phase0OriginDiscoveryCaps(run: Phase0RunCtx, oc: Phase0OriginCtx): void
  * keeps the stage modules free of a runtime import cycle back to the facade.
  */
 const PHASE0_HOST = Object.freeze({
-  astRouteClusterSignature, deleteDeadInferredParam,
+  astRouteClusterSignature, deleteDeadInferredParam, runWithPhase0TruncationSink,
   ADMIN_CHAIN_RE, ASYNC_JOB_PATH_RE, buildServerActionPageRouteInferer, capAllowMethods, capAsyncConsumers,
   capAttachedFieldNames, capAwsWafActionHeader, capCandidateFormInputs, capCandidateJsonLinks, capCandidateTargets,
   capCfRayHeader, capEdgeAuthHeader, capFieldAttachTargets, capGraphqlJsFieldArgs, capGraphqlJsFieldNames,
@@ -578,6 +694,11 @@ async function runPhase0OriginStages(run: Phase0RunCtx, origin: string, originIn
  */
 export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0ReconResult> {
   const run = { params, host: PHASE0_HOST } as Phase0RunCtx
+  const sink: Phase0TruncationSink = (category, cap, observed) => run.noteTruncation?.(category, cap, observed)
+  return await runWithPhase0TruncationSink(sink, () => runPhase0ReconStages(run))
+}
+
+async function runPhase0ReconStages(run: Phase0RunCtx): Promise<Phase0ReconResult> {
   phase0PrepareRun(run)
   phase0DefineCatalogMergers(run)
   await phase0PrepareRunTelemetry(run)
@@ -965,7 +1086,7 @@ export async function crawlStateGraph(params: CrawlStateGraphParams): Promise<Cr
               paramsDiscovered += expanded.params
               routeMapEndpoints += expanded.endpoints
               const ids = extractJsonRecordIds(bodyPreview)
-              const entries = harvestRouteMapDocument(doc).slice(0, 120)
+              const entries = capCrawlRouteMapEntries(harvestRouteMapDocument(doc))
               const isCollection = /"(?:items|data|results|rows|records|list|values)"\s*:\s*\[/.test(bodyPreview)
               pageDocs.push({
                 entries,
@@ -1077,7 +1198,7 @@ export async function crawlStateGraph(params: CrawlStateGraphParams): Promise<Cr
         // JSON navigation/detail responses: follow HATEOAS links and walk collection ids into the
         // templated detail routes the same documents advertise.
         for (const doc of pageDocs) {
-          for (const link of doc.links.slice(0, 8)) enqueuePath(link)
+          for (const link of capCrawlDocLinks(doc.links)) enqueuePath(link)
           for (const detailPath of doc.detailPaths) enqueuePath(detailPath)
           for (const entry of doc.entries) {
             if (entry.method !== 'GET' && entry.method !== 'HEAD') continue
@@ -1090,7 +1211,7 @@ export async function crawlStateGraph(params: CrawlStateGraphParams): Promise<Cr
           const templateMatch = /^(.*?)\/:[A-Za-z_][A-Za-z0-9_-]*(.*)$/.exec(tmpl)
           if (!templateMatch) continue
           const [, base = '', rest = ''] = templateMatch
-          for (const id of (idsByCollection.get(normalizeDiscoveryTemplate(base)) ?? []).slice(0, 2)) {
+          for (const id of capCrawlCollectionIds(idsByCollection.get(normalizeDiscoveryTemplate(base)) ?? [])) {
             enqueuePath(`${base}/${encodeURIComponent(id)}${rest}`)
           }
         }
@@ -1138,7 +1259,7 @@ export async function crawlStateGraph(params: CrawlStateGraphParams): Promise<Cr
   if (privilegedEndpoints.length > 0) {
     storage.event(runId, 'phase0.privileged_surface',
       `Persona union surfaced ${privilegedEndpoints.length} privileged/role-restricted route(s).`,
-      { origin: normalizedOrigin, routes: privilegedEndpoints.slice(0, 20) })
+      { origin: normalizedOrigin, routes: capPrivilegedSurfaceEvent(privilegedEndpoints) })
   }
   // Crawl-read accounting: `considered` is every stored row the index paged through, `used` is the
   // distinct route keys a lookup resolved from it, and `truncated` is always false because the read
