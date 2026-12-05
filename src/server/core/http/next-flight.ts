@@ -1,24 +1,12 @@
 /**
- * Pure, zero-dependency Next.js App Router Flight / Server Action wire classifier.
- *
- * Deterministic, bounded-scan, regex-literal-only (no dynamic `RegExp`, Node/IO imports, or module-level
- * mutable state); shared by confirmation-kernel enforcement (K1/K2/K3) and transport/compiler consumers.
- *
- * Fail-closed invariants:
- *  - Generic HTTP 200 HTML/JSON without `text/x-component` or `x-action-redirect` is NEVER
- *    classified as a Next.js Server Action denial (`not_next_action`).
- *  - HTTP 500 crashes without `Next-Action` + explicit structured auth-denial digest/message are
- *    NEVER classified as `rsc_auth_denial` (`rsc_error` or `not_next_action`).
- *  - `x-nextjs-action-not-found` and `NEXT_NOT_FOUND` are ALWAYS `rsc_error` (never an auth denial).
- *  - Duplicate/conflicting case-variant `Next-Action` headers or control-char values fail closed.
- *  - Cross-origin absolute `x-action-redirect` URLs and non-leading auth segments (e.g. `/products/sso`)
- *    never classify as `auth_redirect`.
- *  - Every Flight row (including bare string rows, `message`/`errorMessage`/`detail`/`reason`, string
- *    `status` `"error"|"401"|"403"`, and `redirect`/`redirectTo`/`location` auth paths) is checked so
- *    in-band error/denial probes never pass as `'success'`.
- *  - Rows are read by a cursor (never a blind `\n` split): length-prefixed `<id>:T<hexlen>,` rows consume
- *    exactly `hexlen` UTF-8 bytes, so embedded newlines / U+2028 never forge or drop rows. A stream cut
- *    mid-chunk, over the byte ceiling, or with a cyclic/over-deep `$@<id>` outlined ref fails closed.
+ * Pure Next.js App Router Flight / Server Action wire classifier: deterministic, bounded-scan, regex-literal-only, no IO
+ * or module state; shared by confirmation-kernel enforcement (K1/K2/K3) and transport/compiler consumers. Fail-closed:
+ *  - HTML/JSON without `text/x-component` / `x-action-redirect` is `not_next_action`, never a denial; a 500 crash without
+ *    `Next-Action` + a structured auth digest/message is never `rsc_auth_denial`; action-not-found is `rsc_error`.
+ *  - Conflicting / control-char `Next-Action` headers, cross-origin redirects, and non-leading auth segments fail closed.
+ *  - Every row (bare strings, message/status/redirect keys) is checked, so in-band error/denial never reads as `success`.
+ *  - Cursor row reader: `<id>:T<hexlen>,` rows consume exact UTF-8 bytes (embedded newlines never forge rows); a cut,
+ *    oversized, cyclic, over-deep, or ref-amplified stream fails closed.
  */
 
 export const NEXT_ACTION_HEADER = 'next-action'
@@ -443,23 +431,27 @@ function readFlightRows(body: string): { rows: FlightRow[]; truncated: boolean }
   return { rows, truncated: false }
 }
 
-interface FlightRefState { bad: boolean; readonly active: Set<string>; readonly memo: Map<string, unknown> }
+interface FlightRefState { bad: boolean; n: number; readonly active: Set<string>; readonly memo: Map<string, [unknown, number]> }
 
-/** NF-03: memoized, cycle-safe, depth-bounded `$@<id>`/`$<id>` outlined-row resolution (`$undefined`, `$$`); `__proto__`-safe. */
+/**
+ * NF-03: memoized, cycle-safe, depth-bounded `$@<id>`/`$<id>` resolution (`$undefined`, `$$`); `__proto__`-safe.
+ * Expanded size (memo hits add subtree size) is capped at the body ceiling, so shared-ref DAGs never amplify.
+ */
 function resolveFlightValue(v: unknown, rows: ReadonlyMap<string, unknown>, st: FlightRefState, depth: number): unknown {
-  if (depth > MAX_FLIGHT_REF_DEPTH) return void (st.bad = true)
+  if (depth > MAX_FLIGHT_REF_DEPTH || ++st.n > MAX_FLIGHT_BODY_CHARS) return void (st.bad = true)
   if (typeof v === 'string') {
     if (v === '$undefined') return undefined
     if (v.startsWith('$$')) return v.slice(1)
     const ref = FLIGHT_REF_RE.exec(v)
     const id = ref ? ref[1]!.toLowerCase() : ''
     if (!ref || !rows.has(id)) return v
-    if (st.memo.has(id)) return st.memo.get(id)
+    const hit = st.memo.get(id)
+    if (hit) return (st.n += hit[1]) > MAX_FLIGHT_BODY_CHARS ? void (st.bad = true) : hit[0]
     if (st.active.has(id)) return void (st.bad = true)
     st.active.add(id)
-    const out = resolveFlightValue(rows.get(id), rows, st, depth + 1)
+    const n0 = st.n, out = resolveFlightValue(rows.get(id), rows, st, depth + 1)
     st.active.delete(id)
-    st.memo.set(id, out)
+    st.memo.set(id, [out, st.n - n0])
     return out
   }
   if (Array.isArray(v)) return v.map(x => resolveFlightValue(x, rows, st, depth + 1))
@@ -502,15 +494,19 @@ function scanFlightBody(rawBody: string | null | undefined, requestOrigin?: stri
     firstDataValue: undefined,
   }
   if (typeof rawBody !== 'string' || rawBody.trim().length === 0) return res
-  // Never classify a silently clipped prefix as if it were the whole stream.
+  // A clipped prefix is never classified as the whole stream.
   if (rawBody.length > MAX_FLIGHT_BODY_CHARS) return { ...res, failClosed: true }
   const { rows, truncated } = readFlightRows(rawBody)
   res.failClosed = truncated
   const values = new Map<string, unknown>()
+  let dup = false
 
   for (const { id: rowId, payload, text } of rows) {
     res.flightRowCount += 1
-    if (text !== undefined) values.set(rowId, text)
+    if (text !== undefined) {
+      dup = values.has(rowId) || dup
+      values.set(rowId, text)
+    }
     if (!payload || text !== undefined) continue
 
     // Debug / hint / module / console / timing / binary rows never carry the action result (NF-08/09/10).
@@ -531,15 +527,20 @@ function scanFlightBody(rawBody: string | null | undefined, requestOrigin?: stri
     if (firstCh === '{' || firstCh === '[' || firstCh === '"' || firstCh === '-' || (firstCh! >= '0' && firstCh! <= '9') || payload === 'true' || payload === 'false' || payload === 'null') {
       try {
         const parsed = JSON.parse(payload) as unknown
+        dup = values.has(rowId) || dup
         values.set(rowId, parsed)
         classifyFlightJsonRow(rowId, parsed, res, requestOrigin)
       } catch {
-        // Ignore unparseable non-error auxiliary Flight framing line.
+        // Unparseable auxiliary framing line.
       }
     }
   }
+  // Result = the envelope-named row (else first data row); duplicate value-row ids are ambiguous.
+  const env = values.get('0'), ref = isFlightRootEnvelope('0', env) ? String(Array.isArray(env) ? env[0] : (env as { a: string }).a) : ''
+  if (dup) res.firstDataValue = undefined
+  else if (ref) res.firstDataValue = values.get(ref.slice(2).toLowerCase())
   if (res.firstDataValue !== undefined) {
-    const st: FlightRefState = { bad: false, active: new Set(), memo: new Map() }
+    const st: FlightRefState = { bad: false, n: 0, active: new Set(), memo: new Map() }
     res.firstDataValue = resolveFlightValue(res.firstDataValue, values, st, 0)
     if (st.bad) Object.assign(res, { failClosed: true, firstDataValue: undefined })
   }
@@ -547,8 +548,8 @@ function scanFlightBody(rawBody: string | null | undefined, requestOrigin?: stri
 }
 
 /**
- * Clean Flight stream (`0:{..}\n1:{"data":..}`) -> first non-envelope data row, outlined refs resolved; `undefined` for a
- * non-Flight `contentType` or a truncated / error / denial / redirect stream. Raw bytes are never rewritten.
+ * Clean Flight stream (`0:{"a":"$@1",..}\n1:{..}`) -> the envelope-named (else first) data row, refs resolved; `undefined` for
+ * non-Flight `contentType`, duplicate row ids, or a truncated / error / denial / redirect stream. Raw bytes never rewritten.
  */
 export function decodeNextFlightPayload(rawBody: string, contentType?: string, requestOrigin?: string | null): unknown {
   if (contentType !== undefined && !isFlightMediaType({ 'content-type': contentType })) return undefined
@@ -658,7 +659,7 @@ function comparableRequestHeadersMap(headers: Readonly<Record<string, string>> |
   return out
 }
 
-/** Control vs terminal carry a real wire differential (normalized path or non-hop-by-hop header), so identical flaky requests never confirm. */
+/** Real control-vs-terminal wire differential (normalized path or non-hop-by-hop header): identical flaky requests never confirm. */
 export function hasNextActionRequestDifferential(
   ctrlRawPath: string | null | undefined,
   ctrlHeaders: Readonly<Record<string, string>> | null | undefined,
@@ -677,9 +678,7 @@ export function hasNextActionRequestDifferential(
   return false
 }
 
-/**
- * Strict, fail-closed Next.js Server Action response classifier.
- */
+/** Strict, fail-closed Next.js Server Action response classifier. */
 export function classifyNextActionResponse(input: NextActionResponseInput): NextActionResponseClass {
   const status = typeof input.status === 'number' ? input.status : null
   const reqAction = extractNextActionHeader(input.requestHeaders)
@@ -703,7 +702,7 @@ export function classifyNextActionResponse(input: NextActionResponseInput): Next
 
   if (flightCt) {
     const scan = scanFlightBody(input.body, input.requestOrigin)
-    // Truncated / malformed streams are never a denial (FP-unsafe for controls) nor a success.
+    // Truncated / malformed: never a denial (FP-unsafe for controls) nor success.
     if (scan.failClosed) return 'rsc_error'
     if (scan.sawAuthRedirect) {
       return status !== null && REDIRECT_ELIGIBLE_STATUSES.has(status) ? 'auth_redirect' : 'rsc_error'

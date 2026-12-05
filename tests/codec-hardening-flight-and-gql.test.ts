@@ -87,15 +87,18 @@ test('flight: $@<id> outlined rows resolve; $undefined / $$ handled; cycles term
     assert.equal(cls(cyc), 'rsc_error')
     assert.ok(performance.now() - t0 < 50)
   }
-  // Diamond ref DAG (30 refs x 8 levels) resolves in linear time via memoization.
-  const rows = Array.from(
-    { length: 8 },
-    (_, i) => `${i + 1}:[${Array.from({ length: 30 }, () => `"$${i + 2}"`).join(',')}]\n`,
-  ).join('')
+  // Diamond ref DAG: memoized resolution stays linear, and the EXPANDED size is capped at the body ceiling, so a
+  // 30 refs x 8 levels diamond (~6.6e11 leaves for any consumer walk) fails closed fast while a modest one resolves.
+  const diamond = (width: number, levels: number): string =>
+    Array.from({ length: levels }, (_, i) => `${i + 1}:[${Array.from({ length: width }, () => `"$${i + 2}"`).join(',')}]\n`).join('')
+    + `${levels + 1}:{"leaf":true}\n`
   const t0 = performance.now()
-  const dag = extract(`${ROOT}${rows}9:{"leaf":true}\n`) as unknown[]
+  assert.equal(extract(`${ROOT}${diamond(30, 8)}`), undefined)
+  assert.equal(cls(`${ROOT}${diamond(30, 8)}`), 'rsc_error')
   assert.ok(performance.now() - t0 < 50)
-  assert.equal(dag.length, 30)
+  const dag = extract(`${ROOT}${diamond(3, 4)}`) as unknown[]
+  assert.equal(dag.length, 3)
+  assert.equal(JSON.stringify(dag).match(/leaf/g)?.length, 81)
   // Unknown ref ids stay raw strings (never invented data).
   assert.deepEqual(extract(`${ROOT}1:{"el":"$L7"}\n`), { el: '$L7' })
 })
