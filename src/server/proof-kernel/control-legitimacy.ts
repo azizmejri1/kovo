@@ -418,6 +418,12 @@ function checkControlContractParity(
     if (ctlRoute && prbRoute && !routeMatches) {
       return r317(`denied control route "${ctlRoute}" does not match probe route "${prbRoute}" (outside contract.differsOnlyIn: ${differsStr}).`)
     }
+    // RT-authz #3: one principal denied on an object and served a sibling differs only in the object: nothing was crossed.
+    const ctlPath = normalizeRoutePath(control.pathAndQuery ?? control.route), prbPath = normalizeRoutePath(probe.pathAndQuery ?? probe.route)
+    const who = normalizedAuthHandle(control.actorHandle)
+    if (who && who === normalizedAuthHandle(probe.actorHandle) && ctlRoute === prbRoute && ctlPath !== prbPath) {
+      return r317(`same principal denied on "${ctlPath}" was served sibling object "${prbPath}"; a denial on a different object is not crossed.`)
+    }
   }
 
   const prbQueryKeys = extractRawQueryKeys(probe.pathAndQuery ?? probe.route)

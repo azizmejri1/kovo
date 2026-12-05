@@ -106,6 +106,7 @@ export interface PublicnessStageResult {
 }
 
 const SAFE_PUBLICNESS_REPLAY_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD'])
+/** Ownership ids bind a principal; `author`/`subject` are display attribution unless email-, canary- or reference-bound. */
 const PRINCIPAL_IDENTITY_FIELD_RE = /^(?:[a-z0-9]+[_-])*(?:owner(?:_?id)?|tenant(?:_?id)?|user(?:_?id)?|email|username|created_?by)$/i
 const ATTRIBUTION_FIELD_RE = /^(?:[a-z0-9]+[_-])*(?:author|subject)$/i
 const EMAIL_VALUE_RE = /^[^\s@]{1,64}@[^\s@]{1,128}\.[a-z]{2,24}$/i
@@ -222,7 +223,7 @@ function matchesLocalCanary(value: string, extra?: ReadonlyArray<string | Regist
   return false
 }
 
-function isOwnerBoundIdentityLocal(
+export function isOwnerBoundIdentityLocal(
   leaf: string,
   value: string,
   reference: ImpactStep | null | undefined,
@@ -272,6 +273,36 @@ function listingLeaves(steps: readonly ImpactStep[]): Set<string> {
 function hasPayload(step: ImpactStep): boolean {
   if (step.json !== undefined && step.json !== null) return true
   return typeof step.body === 'string' && step.body.trim().length > 0
+}
+
+const leafOf = (path: string): string => path.replace(/\[\d+\]/g, '').split('.').pop() ?? ''
+const OWNER_LEAF_RE = /^(?:[a-z0-9]+[_-])*(?:owner|user|created_?by|author|email|username)(?:_?id)?$/i
+const ID_OR_SCOPE_LEAF_RE = /^(?:[a-z0-9]+[_-])*(?:slug|tenant|org|__typename)$|(?:id|uuid)$/i
+const DENIAL_PHRASE_RE = /\b(?:not found|forbidden|denied|unauthori[sz]ed|not (?:allowed|permitted)|no access)\b/i
+
+/** RT-authz #6: every owner/user/author leaf of the served record names the probe actor (an owner self-read). */
+export function probeOwnsServedRecord(probe: Pick<ImpactStep, 'json' | 'actor'>): boolean {
+  const me = isAnonymousActor(probe.actor) ? '' : (probe.actor.handle ?? '').toLowerCase()
+  const owners = probe.json && typeof probe.json === 'object' ? [...flattenJson(probe.json)].filter(([p, v]) =>
+    /^(?:[a-z0-9]+[_-])*(?:owner|user|created_?by|author)(?:_?id)?$/i.test(leafOf(p)) && !/^(?:|null)$/.test(v.trim())) : []
+  return me !== '' && owners.length > 0 && owners.every(([, v]) => deRedactIdentityValue(v.trim()) === me)
+}
+
+/**
+ * RT-authz #2: a cross-tenant 2xx discloses a record only as a semantic success carrying >= 1 content value (another
+ * principal's identity counts; ids / tenant scope, denial phrases, the probe's own identity and request echoes do not).
+ */
+export function crossTenantReadBindsVictimRecord(probe: ImpactStep): { bound: boolean; reason: string } {
+  if (!isStepSemanticSuccess(probe)) return { bound: false, reason: 'the probe 2xx is a semantic denial/error envelope, not a served record' }
+  const echo = normalizeRequestCarrier({ pathAndQuery: probe.pathAndQuery ?? probe.route ?? null, requestJson: probe.requestJson,
+    requestBody: probe.requestBody ?? null }, { strictJson: false }).combinedDecoded.toLowerCase()
+  const own = new Set([probe.actor.handle, ...stepActorTenants(probe.actor)].map(v => (v ?? '').toLowerCase()))
+  const served = probe.json && typeof probe.json === 'object' ? [...flattenJson(probe.json)].some(([path, raw]) => {
+    const v = raw.trim().toLowerCase()
+    return (OWNER_LEAF_RE.test(leafOf(path)) || !ID_OR_SCOPE_LEAF_RE.test(leafOf(path))) && !/^(?:0|null|true|false|undefined)?$/.test(v) &&
+      !own.has(v) && !echo.includes(v) && !DENIAL_PHRASE_RE.test(v)
+  }) : !/^\s*$/.test(probe.body ?? '') && !DENIAL_PHRASE_RE.test(probe.body ?? '')
+  return { bound: served, reason: 'the probe 2xx carries no record content (only ids, attribution, a denial phrase or request echoes)' }
 }
 
 export function isAnonymousActor(actor: ActorIdentity): boolean {
@@ -331,7 +362,6 @@ export function assessPublicness(args: {
   const probeFlat = probe.json !== undefined && probe.json !== null && typeof probe.json === 'object' ? flattenJson(probe.json) : null
   for (const reference of references) {
     if (stepActorsShareTenant(probe.actor, reference.actor)) continue
-    if (stepActorTenants(probe.actor).size === 0 && stepActorTenants(reference.actor).size === 0) continue
     const same = payloadKey(reference) === probeKey
     let differingOnlyPublic = false
     if (!same) {
@@ -360,8 +390,8 @@ export function assessPublicness(args: {
       public: true,
       referenceId: reference.id,
       reason: differingOnlyPublic
-        ? `the ${probe.actor.tenant ? 'non-owner' : 'anonymous'} response matches the owner reference ${reference.id} on the same route except for fields the public listing already exposes, so the resource is publicly readable (publicness), not an access-control crossing`
-        : `the ${probe.actor.tenant ? 'non-owner' : 'anonymous'} response is identical to the owner reference ${reference.id} on the same route, so the resource is publicly readable (publicness), not an access-control crossing`,
+        ? `the ${probe.actor.handle ? 'non-owner' : 'anonymous'} response matches the owner reference ${reference.id} on the same route except for fields the public listing already exposes, so the resource is publicly readable (publicness), not an access-control crossing`
+        : `the ${probe.actor.handle ? 'non-owner' : 'anonymous'} response is identical to the owner reference ${reference.id} on the same route, so the resource is publicly readable (publicness), not an access-control crossing`,
     }
   }
   return { public: false, reason: '' }
