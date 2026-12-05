@@ -16,6 +16,7 @@ import { dirname, join } from 'node:path'
 import { HANDOFF_EXIT_CODE, HANDOFF_FILENAME } from '../dispatch-worker.mjs'
 import { POOL_UNAVAILABLE_EXIT_CODE, TIMEOUT_EXIT_CODE } from '../run-batch.mjs'
 import { runKernelReviewChain } from './kovo-dispatch-kernel-review.mjs'
+import { ensureKovoTmpEnv } from './kovo-tmpdir.mjs'
 
 export const OOM_EXIT_CODE = 137
 export const ABORT_EXIT_CODE = 130
@@ -223,7 +224,7 @@ export function runMergeStream(
   say(`[kovo-dispatch] MERGE_START ${label ?? `branch=${branch}`} cmd=${cmd.join(' ')}`)
   const r = spawnSync(cmd[0], cmd.slice(1), {
     cwd: repoRoot,
-    env,
+    env: ensureKovoTmpEnv(env),
     encoding: 'utf8',
     maxBuffer: 64 << 20,
   })
@@ -321,7 +322,7 @@ export async function runDeferredMerges(branches, deps = {}) {
       say(`[kovo-dispatch] MERGE_BATCH_START branches=${branches.length} cmd=${cmd.join(' ')}`)
       const r = spawn(cmd[0], cmd.slice(1), {
         cwd: repoRoot,
-        env,
+        env: ensureKovoTmpEnv(env),
         encoding: 'utf8',
         maxBuffer: 64 << 20,
       })
@@ -443,7 +444,7 @@ export function runPreGateOxfmt(
   const check = extra => {
     const r = spawnSync(process.execPath, [...OXFMT_CHECK, ...extra], {
       cwd: wt,
-      env,
+      env: ensureKovoTmpEnv(env),
       encoding: 'utf8',
       maxBuffer: 16 << 20,
     })

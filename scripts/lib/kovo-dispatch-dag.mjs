@@ -20,7 +20,7 @@
 
 import { spawn as nodeSpawn, spawnSync as nodeSpawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { ensureKovoTmpEnv, resolveKovoTmpDir } from './kovo-tmpdir.mjs'
 import { join } from 'node:path'
 import {
   ABORT_EXIT_CODE,
@@ -257,7 +257,11 @@ export function rebaseStreamOntoMain({
 }) {
   if (!existsSync(worktree)) {
     const args = ['scripts/wt-new.sh', '--reuse', branch, worktree, baseSha]
-    const r = spawnSync('bash', args, { cwd: repoRoot, env, encoding: 'utf8' })
+    const r = spawnSync('bash', args, {
+      cwd: repoRoot,
+      env: ensureKovoTmpEnv(env),
+      encoding: 'utf8',
+    })
     if (r.status !== 0)
       return { ok: false, conflict: false, note: 'local worktree re-create failed' }
   }
@@ -373,7 +377,7 @@ export async function repairMergeFailedRow(row, deps) {
     dispatchRepair,
   } = deps
   const job = plan.jobs.find(j => j.stream === row.stream)
-  const tmp = mkdtempSync(join(tmpdir(), 'kovo-dispatch-repair-'))
+  const tmp = mkdtempSync(join(resolveKovoTmpDir(env), 'kovo-dispatch-repair-'))
   const { repoRoot, baseSha } = plan
   let lastRebase = null
   const rebase = async () => {

@@ -45,7 +45,7 @@
 import { spawn as nodeSpawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { ensureKovoTmpEnv, KOVO_TMPDIR_SHELL_PRELUDE, resolveKovoTmpDir } from './lib/kovo-tmpdir.mjs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { buildClaudeInvocation, HANDOFF_EXIT_CODE, HANDOFF_FILENAME } from './dispatch-worker.mjs'
@@ -377,6 +377,7 @@ export function buildWorkerArgv({ mode, model, worktree, promptFile }) {
 /**
  * The job's shell command (bash -c; cwd = repo root locally, the isolated worktree remotely).
  * Remote nodes source the Anthropic env + mise shims; KOVO_DISPATCH_CLAUDE_BIN resolves to claude on PATH.
+ * TMPDIR / KOVO_TMPDIR default to `$HOME/.cache/kovo/tmp` on whichever node runs it.
  */
 export function buildJobCommand({ stream, mode, model, baseSha, localWorktree, promptB64, resumeTip = null }) {
   const args = [
@@ -390,6 +391,8 @@ export function buildJobCommand({ stream, mode, model, baseSha, localWorktree, p
   ]
   if (resumeTip && !SHA_RE.test(resumeTip)) throw new KovoDispatchUsageError(`resume tip must be a commit sha: ${resumeTip}`)
   return [
+    // Scratch on the executing node's $HOME (remote nodes too), never the inode-capped /tmp tmpfs.
+    KOVO_TMPDIR_SHELL_PRELUDE,
     `if [ "\${KOVO_POOL_REMOTE:-0}" = 1 ]; then PATH="${REMOTE_PATH_PREFIX}:$PATH"; export PATH; if [ -f "${ANTHROPIC_ENV_FILE}" ]; then . "${ANTHROPIC_ENV_FILE}"; fi; fi`,
     // The resume tip rides a local-only env var, never a CLI flag: a remote worktree is a fresh checkout of the
     // branch tip whose (possibly older) worker-exec rejects unknown flags, and it never needs re-attaching.
@@ -666,7 +669,7 @@ export function preGateOxfmtWithScratch(job, deps = {}) {
     return runPreGateOxfmt(job, deps)
   }
   const git = deps.git ?? defaultGit
-  const dir = mkdtempSync(join(tmpdir(), 'kovo-pregate-oxfmt-'))
+  const dir = mkdtempSync(join(resolveKovoTmpDir(deps.env ?? process.env), 'kovo-pregate-oxfmt-'))
   const wt = join(dir, 'wt')
   try {
     if (git(deps.repoRoot, ['worktree', 'add', '--quiet', wt, job.branch]).code !== 0) {
@@ -686,7 +689,7 @@ export function preGateOxfmtWithScratch(job, deps = {}) {
 }
 
 export async function runWorkerExec(argv, deps = {}) {
-  const env = deps.env ?? process.env
+  const env = ensureKovoTmpEnv(deps.env ?? process.env) // worker + tsx/test children stay off /tmp tmpfs
   const stdout = deps.stdout ?? process.stdout
   const stderr = deps.stderr ?? process.stderr
   const cwd = deps.cwd ?? process.cwd()
@@ -724,7 +727,7 @@ export async function runWorkerExec(argv, deps = {}) {
     }
   }
 
-  const tmp = mkdtempSync(join(tmpdir(), 'kovo-dispatch-prompt-'))
+  const tmp = mkdtempSync(join(resolveKovoTmpDir(env), 'kovo-dispatch-prompt-'))
   const promptFile = join(tmp, 'prompt.md')
   writeFileSync(promptFile, Buffer.from(o.promptB64, 'base64').toString('utf8'), { mode: 0o600 })
   const controller = new AbortController()
@@ -843,9 +846,9 @@ export async function runJobDoneWithResume(argv, deps = {}) {
 
 /** run-batch + job-done hooks + deferred batch merge + auto-repair for one plan -> { exitCode, rows }. */
 async function executePlan(plan, opts, deps) {
-  const env = deps.env ?? process.env
+  const env = ensureKovoTmpEnv(deps.env ?? process.env) // run-batch, hooks, remote-exec stay off /tmp tmpfs
   const stderr = deps.stderr ?? process.stderr
-  const tmp = mkdtempSync(join(tmpdir(), 'kovo-dispatch-run-'))
+  const tmp = mkdtempSync(join(resolveKovoTmpDir(env), 'kovo-dispatch-run-'))
   const resultsDir = join(tmp, 'results')
   mkdirSync(resultsDir)
   const ctxFile = join(tmp, 'ctx.json')

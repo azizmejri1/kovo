@@ -30,7 +30,8 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync } from 'node:fs'
-import { homedir, tmpdir } from 'node:os'
+import { homedir } from 'node:os'
+import { ensureKovoTmpEnv, resolveKovoTmpDir } from './lib/kovo-tmpdir.mjs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { DEFAULT_TIMEOUT_SEC as OPUS_TIMEOUT_SEC, appendQueue, changedProdFiles } from './opus-diff-review.mjs'
@@ -63,7 +64,8 @@ Statuses: MERGED WOULD_MERGE NOOP MISSING BLOCKED_RED_MAIN BLOCKED_KERNEL_REVIEW
 `
 
 function git(cwd, args, { env, allowFail = false } = {}) {
-  const r = spawnSync('git', args, { cwd, encoding: 'utf8', env: env ? { ...process.env, ...env } : process.env, maxBuffer: 64 << 20 })
+  const childEnv = ensureKovoTmpEnv(env ? { ...process.env, ...env } : process.env)
+  const r = spawnSync('git', args, { cwd, encoding: 'utf8', env: childEnv, maxBuffer: 64 << 20 })
   if (r.status !== 0 && !allowFail) throw new Error(`git ${args.join(' ')} failed (${r.status}): ${(r.stderr || '').trim().split('\n').slice(-3).join(' | ')}`)
   return { ok: r.status === 0, status: r.status, out: (r.stdout || '').trim(), err: (r.stderr || '').trim() }
 }
@@ -99,7 +101,8 @@ function defaultKernelReview({ worktree, base }) {
   const script = join(SCRIPT_DIR, 'check-kernel-review.ts')
   if (!existsSync(script)) return { ok: true, note: 'kernel review script absent' }
   // Trusted copy from this checkout (never the candidate branch's own copy) over pre-merge..merge.
-  const r = spawnSync(process.execPath, [script, '--root', worktree, '--base', base], { encoding: 'utf8', maxBuffer: 16 << 20 })
+  const argv = [script, '--root', worktree, '--base', base]
+  const r = spawnSync(process.execPath, argv, { env: ensureKovoTmpEnv(), encoding: 'utf8', maxBuffer: 16 << 20 })
   const tail = `${r.stdout || ''}\n${r.stderr || ''}`.trim().split('\n').filter(Boolean).slice(-1)[0] || ''
   return { ok: r.status === 0, note: r.status === 0 ? '' : `kernel review rc=${r.status}: ${tail.slice(0, 160)}` }
 }
@@ -114,7 +117,7 @@ function linkInto(repo, wt, rel) {
 function runLogged(cmd, args, { cwd, env, logPath }) {
   return new Promise((resolveP) => {
     const fd = openSync(logPath, 'a')
-    const child = spawn(cmd, args, { cwd, env: { ...process.env, ...env }, stdio: ['ignore', fd, fd] })
+    const child = spawn(cmd, args, { cwd, env: ensureKovoTmpEnv({ ...process.env, ...env }), stdio: ['ignore', fd, fd] })
     child.on('error', () => { closeSync(fd); resolveP(127) })
     child.on('close', (code) => { closeSync(fd); resolveP(code ?? 1) })
   })
@@ -123,7 +126,8 @@ function runLogged(cmd, args, { cwd, env, logPath }) {
 function pickPoolHost(repo) {
   const sched = join(SCRIPT_DIR, 'pool-scheduler.mjs')
   if (!existsSync(sched)) return ''
-  const r = spawnSync(process.execPath, [sched, 'pick', '--job', 'merge-gate', '--json'], { cwd: repo, encoding: 'utf8', timeout: 20_000 })
+  const argv = [sched, 'pick', '--job', 'merge-gate', '--json']
+  const r = spawnSync(process.execPath, argv, { cwd: repo, env: ensureKovoTmpEnv(), encoding: 'utf8', timeout: 20_000 })
   try { const d = JSON.parse(r.stdout || ''); return d?.action === 'place' && d.local === false && typeof d.host === 'string' ? d.host : '' } catch { return '' }
 }
 
@@ -174,7 +178,7 @@ function makeDefaultGate(opts) {
   const remoteHost = process.env.KOVO_MERGE_BATCH_REMOTE_HOST || 'kovo-worker-1'
   const logDir = join(opts.stateDir, 'merge-logs')
   async function local({ baseSha, tipSha, logPath }) {
-    const wt = mkdtempSync(join(tmpdir(), 'kovo-merge-batch-gate-'))
+    const wt = mkdtempSync(join(resolveKovoTmpDir(), 'kovo-merge-batch-gate-'))
     rmSync(wt, { recursive: true, force: true })
     try {
       git(opts.repo, ['worktree', 'add', '--quiet', '--detach', wt, tipSha])
@@ -213,14 +217,14 @@ function makeDefaultGate(opts) {
  */
 async function defaultOpusReview({ repo, baseSha, tipSha, queueFile }) {
   if (!changedProdFiles(repo, baseSha, tipSha).length) return { verdict: 'PASS', skipped: true, reason: 'no_prod_files', findings: [] }
-  const wt = mkdtempSync(join(tmpdir(), 'kovo-merge-batch-opus-'))
+  const wt = mkdtempSync(join(resolveKovoTmpDir(), 'kovo-merge-batch-opus-'))
   rmSync(wt, { recursive: true, force: true })
   try {
     git(repo, ['worktree', 'add', '--quiet', '--detach', wt, tipSha])
     const args = [join(SCRIPT_DIR, 'opus-diff-review.mjs'), '--base', baseSha, '--head', 'HEAD', '--cwd', wt, '--queue-file', queueFile, '--json']
     const r = await new Promise((done) => {
       let out = ''
-      const child = spawn(process.execPath, args, { cwd: wt, env: process.env, stdio: ['ignore', 'pipe', 'inherit'] })
+      const child = spawn(process.execPath, args, { cwd: wt, env: ensureKovoTmpEnv(), stdio: ['ignore', 'pipe', 'inherit'] })
       const guard = setTimeout(() => { child.kill('SIGKILL'); done({ code: null, out: '', reason: 'review process exceeded its timeout grace' }) }, (OPUS_TIMEOUT_SEC + 30) * 1000)
       child.stdout.on('data', (c) => { out += c })
       child.on('error', (err) => { clearTimeout(guard); done({ code: null, out: '', reason: `spawn-error: ${err.code || err.message}` }) })
@@ -351,7 +355,7 @@ export async function runMergeBatch(rawOpts, deps = {}) {
   }
   const candidates = []
   if (pending.length) {
-    const wt = mkdtempSync(join(tmpdir(), 'kovo-merge-batch-pre-'))
+    const wt = mkdtempSync(join(resolveKovoTmpDir(), 'kovo-merge-batch-pre-'))
     rmSync(wt, { recursive: true, force: true })
     try {
       git(repo, ['worktree', 'add', '--quiet', '--detach', wt, startBase])

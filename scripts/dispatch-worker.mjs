@@ -80,6 +80,7 @@ import { StringDecoder } from 'node:string_decoder'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { kovoStateDir, readJson, reconcileRegistry, writeFileAtomic } from './sync-priorities.mjs'
 import { buildScopeArgs, createMemCap, memCapToken, MEM_TIERS, OOM_EXIT_CODE, resolveMemCapConfig, WORKERS_SLICE } from './lib/worker-memcap.mjs'
+import { resolveKovoTmpDir } from './lib/kovo-tmpdir.mjs'
 
 export const HANDOFF_EXIT_CODE = 42
 export const USAGE_EXIT_CODE = 2
@@ -1606,6 +1607,11 @@ export function registerWorkerExit(handle, exitCode, { stderr = process.stderr, 
 }
 
 async function main() {
+  // CLI entry: point TMPDIR (read live by os.tmpdir(): research handoffs, hermetic logs) and every worker /
+  // tsx / test child at ~/.cache/kovo/tmp, never the inode-capped /tmp tmpfs.
+  const scratch = resolveKovoTmpDir(process.env)
+  process.env.TMPDIR = scratch
+  process.env.KOVO_TMPDIR = scratch
   const controller = new AbortController()
   const onSignal = () => controller.abort()
   process.once('SIGINT', onSignal)
