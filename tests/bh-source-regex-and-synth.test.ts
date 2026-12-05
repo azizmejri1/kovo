@@ -37,11 +37,17 @@ function grep(
 }
 
 test('BH6-03: nested {m} repeats of a zero-width group fail closed without freezing the event loop', () => {
-  const started = performance.now()
-  const out = grep('((((){2048}){2048}){2048}){2048}', 'words.ts')
-  const elapsed = performance.now() - started
-  assert.equal(out.ok, false)
-  assert.equal(out.errorCode, 'INVALID_REGEX')
+  // Warm the path jail / error path first so the bound measures the compile-time reject, not first-call JIT, fs cache,
+  // or import-time GC on a shared CI runner. Best-of-N filters scheduler noise; the original freeze took seconds.
+  assert.equal(grep('(a{0}){1}', 'words.ts').errorCode, 'INVALID_REGEX')
+  let elapsed = Infinity
+  for (let i = 0; i < 5; i += 1) {
+    const started = performance.now()
+    const out = grep('((((){2048}){2048}){2048}){2048}', 'words.ts')
+    elapsed = Math.min(elapsed, performance.now() - started)
+    assert.equal(out.ok, false)
+    assert.equal(out.errorCode, 'INVALID_REGEX')
+  }
   assert.ok(elapsed < 10, `compile must reject in < 10ms, took ${elapsed.toFixed(2)}ms`)
   assert.equal(
     grep('(a{0}){5}', 'words.ts').errorCode,
