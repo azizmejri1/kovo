@@ -25,6 +25,8 @@ import {
   type SwarmBlackboardEvent,
 } from '../src/server/engine/swarm-blackboard.ts'
 import { runSwarm, type SwarmTranscriptSink } from '../src/server/engine/swarm-coordinator.ts'
+import { createV9TurnDriver } from '../src/server/engine/live-turn-driver.ts'
+import { terminatedTurn, turnTerminationOf } from '../src/server/engine/option7-coordinator.ts'
 import {
   WorkingSetMemo,
   type SwarmWorkerTurnDriver,
@@ -466,5 +468,207 @@ describe('SwarmCoordinator', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  it('a driver-terminated turn (deadline) stops the swarm: no post-deadline spawns, no synthetic stalls', async () => {
+    const routes = Array.from({ length: 50 }, (_, i) => route(i % 2 ? A : B, 'GET', `/m${i}/items`))
+    let deadlinePassed = false
+    let callsAfterDeadline = 0
+    const startedAfterDeadline: string[] = []
+    const driver: SwarmWorkerTurnDriver = async () => {
+      if (deadlinePassed) callsAfterDeadline += 1
+      await Promise.resolve() // the T=0 wave (scout + hunter floor) is already launched when the deadline hits
+      deadlinePassed = true
+      return { actions: [], terminated: 'timed_out' }
+    }
+    const events: Array<[string, Readonly<Record<string, unknown>>]> = []
+    const sink = memorySink()
+    const result = await withTimeout(
+      runSwarm({
+        runId: 'r-deadline',
+        origins: [A, B],
+        routes,
+        knowledge: knowledge(routes),
+        driver,
+        executeTool: noTools,
+        transcript: sink,
+        hunterPoolMin: 1,
+        hunterPoolMax: 4,
+        maxTotalTurns: 10_000,
+        maxTurnsPerWorker: 10,
+        onEvent: (kind, detail) => {
+          events.push([kind, detail])
+          if (kind === 'worker_started' && deadlinePassed)
+            startedAfterDeadline.push(String(detail.workerId))
+        },
+      }),
+      2_000,
+      'deadline stop',
+    )
+    // T=0 launched the scout + the 1-slot hunter floor; the deadline stop leaves the 49 queued units unlaunched.
+    assert.ok(result.workers.length <= 2, `workers=${result.workers.length}`)
+    assert.deepEqual(startedAfterDeadline, [])
+    assert.equal(callsAfterDeadline, 0)
+    assert.equal(result.turnsUsed, 0)
+    assert.equal(sink.records.length, 0)
+    assert.ok(
+      result.workers.every(w => w.stopReason === 'terminated' || w.stopReason === 'aborted'),
+    )
+    assert.ok(!result.workers.some(w => w.stopReason === 'stalled'))
+    const stop = events.find(([kind]) => kind === 'swarm.run_terminated')
+    assert.ok(stop, 'expected swarm.run_terminated')
+    assert.equal(stop[1].terminationReason, 'timed_out')
+    assert.equal(events.filter(([kind]) => kind === 'swarm.run_terminated').length, 1)
+    const terminated = result.workers.filter(w => w.stopReason === 'terminated')
+    assert.ok(terminated.length > 0)
+    assert.ok(terminated.every(w => w.terminationReason === 'timed_out'))
+    const finished = events.filter(
+      ([kind, d]) => kind === 'worker_finished' && d.stopReason === 'terminated',
+    )
+    assert.ok(finished.every(([, d]) => d.terminationReason === 'timed_out'))
+  })
+
+  it('a request-scoped (request_aborted) termination ends only that worker: the swarm keeps pumping', async () => {
+    const routes = Array.from({ length: 6 }, (_, i) => route(A, 'GET', `/r${i}/items`))
+    let calls = 0
+    const driver: SwarmWorkerTurnDriver = async () => {
+      calls += 1
+      return calls === 1
+        ? { actions: [], terminated: 'request_aborted' }
+        : { actions: [{ tool: 'complete' }] }
+    }
+    const events: string[] = []
+    const result = await withTimeout(
+      runSwarm({
+        runId: 'r-request-abort',
+        origins: [A],
+        routes,
+        knowledge: knowledge(routes),
+        driver,
+        executeTool: noTools,
+        transcript: memorySink(),
+        hunterPoolMin: 1,
+        hunterPoolMax: 2,
+        maxTotalTurns: 10_000,
+        maxTurnsPerWorker: 3,
+        onEvent: kind => events.push(kind),
+      }),
+      2_000,
+      'request abort',
+    )
+    const aborted = result.workers.filter(w => w.terminationReason === 'request_aborted')
+    assert.equal(aborted.length, 1)
+    assert.equal(aborted[0]?.stopReason, 'terminated')
+    assert.ok(!events.includes('swarm.run_terminated'))
+    assert.ok(result.workers.length > 1, `workers=${result.workers.length}`)
+  })
+
+  it('the live v9 turn driver tags deadline / budget stops so they never read as an idle model turn', async () => {
+    const make = (reason: 'timed_out' | 'budget_exhausted' | 'aborted' | null) =>
+      createV9TurnDriver({
+        storage: {} as never,
+        signal: new AbortController().signal,
+        run: { id: `r-tag-${reason}`, budgetUsd: 1 } as never,
+        pool: [],
+        secrets: [],
+        metrics: { costUsd: 0, tokens: 0, terminationReason: 'completed' },
+        deadlineMs: Date.now() + 60_000,
+        checkRunLimit: () => reason,
+        assertRunLimit: () => undefined,
+      })
+    const req = {
+      asset: { assetId: 'asset_swarm' } as never,
+      branchId: 'hunter-1',
+      turn: 1,
+      toolNames: ['complete'],
+      messages: [],
+    }
+    for (const reason of ['timed_out', 'budget_exhausted', 'aborted'] as const) {
+      const actions = await make(reason)(req)
+      assert.equal(actions.length, 0)
+      assert.equal(turnTerminationOf(actions), reason)
+    }
+    const aborted = new AbortController()
+    aborted.abort()
+    const stageCut = await make(null)({ ...req, signal: aborted.signal })
+    assert.equal(turnTerminationOf(stageCut), 'request_aborted')
+    // An untagged empty list (a real model turn with no tool calls) is never a termination.
+    assert.equal(turnTerminationOf([]), null)
+    assert.notEqual(terminatedTurn('timed_out'), terminatedTurn('timed_out'))
+  })
+
+  it('opens the stall circuit after 3 consecutive zero-action stalls and drops the remaining queue', async () => {
+    const routes = Array.from({ length: 50 }, (_, i) => route(A, 'GET', `/m${i}/items`))
+    let driverCalls = 0
+    const driver: SwarmWorkerTurnDriver = async req => {
+      driverCalls += 1
+      // The scout acts once (proving a non-stall worker does not mask a hunter stall streak), then idles.
+      if (req.role === 'scout' && req.turn === 1)
+        return { actions: [{ tool: 'http_send', origin: A }] }
+      return { actions: [] }
+    }
+    const events: Array<[string, Readonly<Record<string, unknown>>]> = []
+    const result = await withTimeout(
+      runSwarm({
+        runId: 'r-stall-circuit',
+        origins: [A],
+        routes,
+        knowledge: knowledge(routes),
+        driver,
+        executeTool: noTools,
+        transcript: memorySink(),
+        hunterPoolMin: 1,
+        hunterPoolMax: 1,
+        maxTotalTurns: 10_000,
+        maxTurnsPerWorker: 10,
+        onEvent: (kind, detail) => events.push([kind, detail]),
+      }),
+      2_000,
+      'stall circuit',
+    )
+    const circuit = events.filter(([kind]) => kind === 'swarm.stall_circuit_open')
+    assert.equal(circuit.length, 1)
+    assert.equal(circuit[0]![1].consecutiveZeroActionStalls, 3)
+    assert.ok(
+      Number(circuit[0]![1].unitsDropped) > 40,
+      `unitsDropped=${circuit[0]![1].unitsDropped}`,
+    )
+    const hunters = result.workers.filter(w => w.role === 'hunter')
+    assert.ok(hunters.length <= 4, `hunters=${hunters.length}`)
+    assert.ok(driverCalls < 20, `driverCalls=${driverCalls}`)
+  })
+
+  it('a worker that executes actions resets the zero-action stall streak', async () => {
+    const routes = Array.from({ length: 6 }, (_, i) => route(A, 'GET', `/m${i}/items`))
+    let hunterSeq = 0
+    const actingHunter = new Set<string>()
+    const driver: SwarmWorkerTurnDriver = async req => {
+      if (req.role === 'scout') return { actions: [{ tool: 'complete', reason: 'mapped' }] }
+      if (req.turn === 1 && ++hunterSeq % 2 === 0) actingHunter.add(req.workerId)
+      if (actingHunter.has(req.workerId) && req.turn === 1)
+        return { actions: [{ tool: 'http_send', origin: A }] }
+      return { actions: [] }
+    }
+    const events: string[] = []
+    const result = await withTimeout(
+      runSwarm({
+        runId: 'r-stall-reset',
+        origins: [A],
+        routes,
+        knowledge: knowledge(routes),
+        driver,
+        executeTool: noTools,
+        transcript: memorySink(),
+        hunterPoolMin: 1,
+        hunterPoolMax: 1,
+        maxTotalTurns: 10_000,
+        maxTurnsPerWorker: 10,
+        onEvent: kind => events.push(kind),
+      }),
+      2_000,
+      'stall reset',
+    )
+    assert.ok(!events.includes('swarm.stall_circuit_open'))
+    assert.equal(result.workers.filter(w => w.role === 'hunter').length, 6)
   })
 })

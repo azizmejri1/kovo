@@ -439,6 +439,13 @@ export const V9_GLOBAL_TURN_BUDGET_HARD_CEILINGS = {
 export const OPTION7_BRANCH_STALL_TURNS = 3
 
 /**
+ * Swarm pool stall circuit: consecutive hunter workers that end `stalled` with zero executed actions before the
+ * coordinator opens the circuit and stops spawning (a dead model / broken tool seam would otherwise burn the whole
+ * worker budget on inert sessions).
+ */
+export const SWARM_ZERO_ACTION_STALL_CIRCUIT_WORKERS = 3
+
+/**
  * C17 exact kernel rejection feedback: ceiling (chars) on the engine-redacted terminal `responsePreview` returned with
  * a `verify_chain` rejection. Never silent: a longer body reports the dropped tail as `responsePreviewTruncatedChars`.
  */

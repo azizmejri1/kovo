@@ -22,6 +22,7 @@ import type { GridRoute } from './proxy-grid.ts'
 import {
   resolveBranchMaxTurns,
   RUN_WORKER_CONCURRENCY_HARD_CEILINGS,
+  SWARM_ZERO_ACTION_STALL_CIRCUIT_WORKERS,
   V9_GLOBAL_TURN_BUDGET_DEFAULTS,
 } from '../run-safety-budgets.ts'
 import {
@@ -160,6 +161,9 @@ export class SwarmCoordinator {
   /** First model-driver failure; rethrown when no driver call succeeded all run (unusable pool fails, never inert). */
   private firstDriverError: { readonly err: unknown } | null = null
   private driverOk = 0
+  /** Consecutive finished workers that stalled with 0 actions executed (reset by any worker that acted). */
+  private zeroActionStalls = 0
+  private stallCircuitOpen = false
 
   private readonly opts: SwarmCoordinatorOptions
 
@@ -408,9 +412,46 @@ export class SwarmCoordinator {
     this.event('worker_finished', {
       workerId: summary.workerId,
       stopReason: summary.stopReason,
+      ...(summary.terminationReason !== undefined
+        ? { terminationReason: summary.terminationReason }
+        : {}),
       turns: summary.turnsUsed,
     })
+    this.observeTermination(summary)
     this.pump()
+  }
+
+  /**
+   * Run deadline / abort / budget surfaced by the turn driver, or a zero-action stall streak: stop pumping.
+   * A request-scoped (`request_aborted`) termination ends only that worker; the swarm keeps pumping.
+   */
+  private observeTermination(summary: SwarmWorkerSummary): void {
+    if (summary.stopReason === 'terminated' && summary.terminationReason !== 'request_aborted') {
+      if (!this.abort.signal.aborted) {
+        this.event('swarm.run_terminated', {
+          workerId: summary.workerId,
+          terminationReason: summary.terminationReason ?? null,
+          unitsDropped: this.units.length,
+          pendingDropped: this.pending.length,
+        })
+      }
+      this.stop()
+      return
+    }
+    if (summary.actionsExecuted > 0) this.zeroActionStalls = 0
+    else if (summary.stopReason === 'stalled') this.zeroActionStalls += 1
+    if (this.stallCircuitOpen || this.zeroActionStalls < SWARM_ZERO_ACTION_STALL_CIRCUIT_WORKERS)
+      return
+    this.stallCircuitOpen = true
+    this.event('swarm.stall_circuit_open', {
+      consecutiveZeroActionStalls: this.zeroActionStalls,
+      threshold: SWARM_ZERO_ACTION_STALL_CIRCUIT_WORKERS,
+      lastWorkerId: summary.workerId,
+      unitsDropped: this.units.length,
+      pendingDropped: this.pending.length,
+      workersFinished: this.summaries.length,
+    })
+    this.stop()
   }
 
   private recordTurn(record: Option7TurnRecord): void {

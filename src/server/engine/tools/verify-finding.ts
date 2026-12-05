@@ -35,6 +35,8 @@ import {
   type NonAuthzScriptProofRunner,
 } from '../../verify/compiler/non-authz-trace-verify.ts'
 import {
+  nextHintFor,
+  rejectionReason,
   settleKernelVerdict,
   WITNESS_KERNEL_ORACLES,
   type KernelEvaluationsEvent,
@@ -163,6 +165,7 @@ const reject = (
   failureCode,
   rejectedBy: 'verify_finding_args',
   offendingKey: null,
+  reason: rejectionReason(failureCode, nextHint),
   responsePreview: '',
   nextHint,
   round: null,
@@ -296,8 +299,23 @@ function resolveHostRolePremises(
   return base
 }
 
+/** Every rejection leaves the tool with a non-empty `reason` (exact detail) and an actionable `nextHint`. */
+function withRejectionDetail(out: VerifyFindingOutcome): VerifyFindingOutcome {
+  if (out.verified) return out
+  const nextHint = out.nextHint?.trim() || nextHintFor(out.failureCode)
+  const reason = rejectionReason(out.failureCode, out.reason ?? '')
+  return { ...out, reason, nextHint }
+}
+
 /** Execute one `verify_finding` call: route AuthZ to 2x witness replay or Non-AuthZ to `dispatchNonAuthzCustody`. */
 export async function executeVerifyFinding(
+  args: VerifyFindingArgs,
+  deps: VerifyFindingDeps,
+): Promise<VerifyFindingOutcome> {
+  return withRejectionDetail(await dispatchVerifyFinding(args, deps))
+}
+
+async function dispatchVerifyFinding(
   args: VerifyFindingArgs,
   deps: VerifyFindingDeps,
 ): Promise<VerifyFindingOutcome> {
@@ -370,8 +388,9 @@ export async function executeVerifyFinding(
           failureCode: res.failedStage ?? 'kernel_rejected',
           rejectedBy: res.rejectedBy ?? 'kernel:script',
           offendingKey: null,
+          reason: rejectionReason(res.failedStage ?? 'kernel_rejected', res.reason),
           responsePreview: res.stderrPreview ?? '',
-          nextHint: res.usageHint ?? res.reason,
+          nextHint: res.usageHint?.trim() || nextHintFor(res.failedStage ?? 'kernel_rejected'),
           round: null,
           mode: 'D',
         }
@@ -393,6 +412,7 @@ export async function executeVerifyFinding(
     ...(args.allowHeaderNames?.length ? { allowHeaderNames: args.allowHeaderNames } : {}),
     ...(args.entitySlot?.trim() ? { entitySlot: args.entitySlot.trim() } : {}),
     ...(deps.privilegedPersona ? { privilegedPersona: deps.privilegedPersona } : {}),
+    ...(oracle ? { oracle } : {}),
     ...(deps.emit ? { emit: ev => deps.emit?.(ev) } : {}),
   })
   const hostRolePremises = replay.ok
