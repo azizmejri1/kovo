@@ -384,7 +384,7 @@ test('real repo worker/Dockerfile: the worker image carries bridge.ts and its lo
   assert.match(dockerignore, reIncludeLine)
   const broken = checkDockerfileCopies({ ...input, dockerignore: dockerignore.replace(reIncludeLine, '') })
   assert.deepEqual(broken.violations.map(v => [v.file, v.reason, v.importedBy]), [
-    ['js-ast-api-explorer.ts', 'dockerignored', 'analyzers.ts'],
+    ['js-ast-api-explorer.ts', 'dockerignored', 'analyzers/js-harvest.ts'],
   ])
 })
 

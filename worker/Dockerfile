@@ -133,7 +133,16 @@ RUN chmod -R a+rX /opt/kovo-rules \
   && rm -rf /tmp/rule-check /tmp/.config /tmp/.cache
 
 COPY analyzers.ts js-ast-api-explorer.ts bridge.ts ./
-RUN chmod 0644 /opt/kovo-worker/analyzers.ts /opt/kovo-worker/js-ast-api-explorer.ts /opt/kovo-worker/bridge.ts /opt/kovo-worker/package.json /opt/kovo-worker/package-lock.json \
+COPY \
+  analyzers/ast-utils.ts \
+  analyzers/call-graph-model.ts \
+  analyzers/call-graph-taint.ts \
+  analyzers/call-graph-text.ts \
+  analyzers/call-graph.ts \
+  analyzers/inspectors.ts \
+  analyzers/js-harvest.ts \
+  ./analyzers/
+RUN chmod 0644 /opt/kovo-worker/analyzers.ts /opt/kovo-worker/analyzers/*.ts /opt/kovo-worker/js-ast-api-explorer.ts /opt/kovo-worker/bridge.ts /opt/kovo-worker/package.json /opt/kovo-worker/package-lock.json \
   && chmod -R a+rX /opt/kovo-worker /opt/kovo-rules
 
 ARG KOVO_WORKER_SOURCE_HASH=unknown
