@@ -31,12 +31,13 @@ import { ProviderCircuitBreakerRouter, type ProviderCircuitRouterSnapshot } from
 import { ResourceIsolationLedger } from './resource-isolation.ts'
 import { extractAuthXRayCodeSlices, readJailedSourceWindow } from './source-tools.ts'
 import { consumeSourceCallSlot, createSourceCallBudgetState, IDENTICAL_SOURCE_CALL_REPEAT_LIMIT, recordSourceBudgetWireProgress, renderSourceCapNudge, SOURCE_CALL_TOOLS, sourceCallSignature, type SourceCallBudgetState } from './source-call-budgets.ts'
-import { OPTION7_BRANCH_STALL_TURNS } from '../run-safety-budgets.ts'; import { codeMemoLensOf, isVerdictRedirect, Option7C12Runtime, parseToolSummary, VERDICT_TOOL_NAMES, withTrailingLiveContext, type Option7TurnEconomicsSnapshot } from './option7-c12-runtime.ts'
+import { OPTION7_BRANCH_STALL_TURNS } from '../run-safety-budgets.ts'; import { codeMemoLensOf, isVerdictRedirect, Option7C12Runtime, withTrailingLiveContext, type Option7TurnEconomicsSnapshot } from './option7-c12-runtime.ts'
 import { buildDomainTopologyManifest, buildHunterAsset, offeredHunterLiveTools, type DomainTopologyManifest, type HunterSessionSummary } from './multi-lens-hunters.ts'
 import { backfillAttestedAppTenants, type AppTenantPersonaGrant } from './flash-world-seeder.ts'
 import { CredentialProvenanceStore } from '../core/auth/credential-provenance.ts'
 import { materializeDomainState, renderMaterializedWorldDigest, type MaterializedWorld, type WorldCredentialSecret } from './domain-state-materializer.ts'
 import { bindingForTransport, extractMintedCandidates, selectAutoVerifyCandidates, type GridCapabilityTransport } from './option7-helpers.ts'
+import { bumpToolCount, initialToolCounts, investigatorToolNames, parseToolSummary, VERDICT_TOOLS, type InvestigatorAction, type Option7ToolMixCounts } from './tools/index.ts'
 import { executeInvestigatorAction, isRunStopError, recordHostAdjudicatedFinding, type AuthXRayState, type Option7ToolContext, type Option7ToolCounts } from './option7-tools.ts'
 
 export interface EngineHttpRequest {
@@ -62,37 +63,8 @@ export type RawResponseCapture = { readonly body: string; readonly headers: Read
 const RAW_CAPTURES = new WeakMap<EngineHttpResponse, RawResponseCapture>()
 export function attachRawCapture(res: EngineHttpResponse, raw: RawResponseCapture | null): EngineHttpResponse { if (raw) RAW_CAPTURES.set(res, raw); return res }
 
-export type InvestigatorAction =
-  | ({ readonly tool: 'http_send'; readonly callId?: string } & HttpSendArgs)
-  | ({ readonly tool: 'hmac_sign'; readonly callId?: string } & HmacSignArgs)
-  | ({ readonly tool: 'race_burst'; readonly callId?: string } & RaceBurstArgs)
-  | { readonly tool: 'fork_branch'; readonly callId?: string; readonly reason: string; readonly directive?: string }
-  | { readonly tool: 'verify_chain'; readonly callId?: string; readonly terminalExchangeId?: string; readonly invariant?: string; readonly hypothesis?: string }
-  | { readonly tool: 'verify_corroborated'; readonly callId?: string; readonly kind: 'sca_corroborated_cve' | 'signed_url_upload_policy' | 'xff_ratelimit_bypass'; readonly advisoryId?: string; readonly packageName?: string; readonly expectedRoutePattern?: string; readonly handlerFile?: string; readonly handlerSymbol?: string; readonly liveExchangeId?: string; readonly negativeControlExchangeId?: string; readonly baselineExchangeIds?: readonly string[]; readonly spoofedExchangeId?: string; readonly spoofedFollowUpExchangeId?: string; readonly postSpoofControlExchangeId?: string }
-  | { readonly tool: 'read_source'; readonly callId?: string; readonly path: string; readonly startLine?: number; readonly endLine?: number }
-  | { readonly tool: 'grep_source'; readonly callId?: string; readonly query: string; readonly pathPrefix?: string; readonly maxMatches?: number }
-  | { readonly tool: 'repo_bash'; readonly callId?: string; readonly command: string; readonly cwd?: string; readonly timeoutMs?: number }
-  | { readonly tool: 'mint_canary'; readonly callId?: string; readonly label?: string; readonly purpose?: string; readonly origin?: string }
-  | { readonly tool: 'check_canary'; readonly callId?: string; readonly token: string }
-  | { readonly tool: 'browser_verify'; readonly callId?: string; readonly url?: string; readonly origin?: string; readonly path?: string; readonly principalId?: string; readonly waitForSelector?: string; readonly expectedSentinel?: string; readonly timeoutMs?: number }
-  | { readonly tool: 'submit_verify_script'; readonly callId?: string; readonly script: string; readonly title?: string; readonly vulnClass?: string; readonly leadId?: string; readonly timeoutMs?: number }
-  | { readonly tool: 'submit_specialist_leads'; readonly callId?: string; readonly leads: ReadonlyArray<Readonly<Record<string, unknown>>> }
-  | { readonly tool: 'complete'; readonly callId?: string; readonly summary?: string }
-
-interface HttpSendArgs {
-  readonly principalId: string; readonly origin: string; readonly method: string; readonly path: string
-  readonly headers?: Readonly<Record<string, string>>; readonly query?: Readonly<Record<string, string>>
-  readonly body?: string; readonly duplicateKeyEntries?: ReadonlyArray<readonly [string, unknown]>; readonly capabilityId?: string; readonly arm?: NonProbeArm
-}
-interface HmacSignArgs {
-  readonly capabilityId: string; readonly message: string
-  readonly algorithm?: 'sha256' | 'sha512'; readonly encoding?: 'hex' | 'base64'
-}
-interface RaceBurstArgs {
-  readonly principalId: string; readonly url: string; readonly method?: string
-  readonly headers?: Readonly<Record<string, string>>; readonly body?: string; readonly capabilityId?: string
-  readonly count?: number; readonly duplicateKeyEntries?: ReadonlyArray<readonly [string, unknown]>
-}
+/** Typed model tool call + per-run tool mix: both derived from the single tool registry (`tools/registry.ts`). */
+export type { InvestigatorAction, Option7ToolMixCounts } from './tools/index.ts'
 export interface Option7FactRecord {
   readonly kind: 'auth' | 'endpoint' | 'note' | 'policy_gap'; readonly origin: string; readonly summary: string; readonly data?: Record<string, unknown>
 }
@@ -151,11 +123,6 @@ export interface Option7ConfirmedFinding {
   readonly verifierReason: string
 }
 
-export interface Option7ToolMixCounts {
-  readonly http_send: number; readonly hmac_sign: number; readonly read_source: number; readonly grep_source: number; readonly repo_bash: number; readonly verify_chain: number; readonly fork_branch: number; readonly race_burst: number
-  readonly code_graph?: number; readonly mint_canary?: number; readonly check_canary?: number; readonly browser_verify?: number; readonly submit_verify_script?: number; readonly verify_corroborated?: number; readonly verify_claim?: number; readonly run_experiment?: number; readonly prove_boundary?: number; readonly prove_hypothesis?: number
-}
-
 export interface Option7RunResult {
   readonly runId: string; readonly assets: readonly CrownJewelAsset[]
   readonly forksCreated: number; readonly prefixCachePreservedCount: number; readonly negativeCacheHits: number
@@ -171,9 +138,6 @@ export interface Option7RunResult {
   readonly world?: MaterializedWorld; readonly assetFrontier?: AssetFrontierSnapshot; readonly turnEconomics?: Option7TurnEconomicsSnapshot // C12: VerdictGate trips, CodeMemo, WorldEscrow, startup lanes // C7 conservation-asserted asset + operation coverage (asset-owner path)
 }
 
-const BASE_TOOL_NAMES: readonly string[] = ['http_send', 'hmac_sign', 'race_burst', 'fork_branch', 'verify_chain', 'verify_corroborated', 'complete']
-const ORACLE_TOOL_NAMES: readonly string[] = ['mint_canary', 'check_canary', 'browser_verify', 'submit_verify_script', 'code_graph']
-const WHITEBOX_TOOL_NAMES: readonly string[] = [...BASE_TOOL_NAMES, 'read_source', 'grep_source'], REPO_BASH_TOOL_NAMES: readonly string[] = [...WHITEBOX_TOOL_NAMES, 'repo_bash']
 const DEFAULT_ASSET_CONCURRENCY = 4, MAX_TRACE_BYTES = 16 * 1024, DELTA_COMPACT_THRESHOLD = 48 // 48 deltas (~24 turns) before folding: 16 caused source-read amnesia within ~4 reads
 const WAVE2_RETIRED_REASON = 'retired: Lead Market closed loop owns continuation', WORLD_STATE_HEADER = '## Persona World State', EMPTY_TURN_NOTE = { text: '[host] model turn returned no tool calls.' }
 /** Per-asset live activity; `origins` = canonical HTTP origins any of the asset's branches recorded an exchange on (origin-coverage frontier). */
@@ -182,8 +146,9 @@ const canonicalOrigin = (raw: unknown): string | null => { if (typeof raw !== 's
 const finiteNum = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
 const pushBounded = (list: string[], item: string, max: number): void => { list.push(item); if (list.length > max) list.splice(0, list.length - max) }
 const MUTATION_VERBS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
-/** Verdict-bearing tools whose `verified: false` outcomes are kernel rejects (compiled drafts, direct oracles, `prove_hypothesis`): THE VerdictGate set. */
-export const VERDICT_TOOLS: ReadonlySet<string> = VERDICT_TOOL_NAMES, MAX_RECORDED_REJECTS = 8
+/** Verdict-bearing tools whose `verified: false` outcomes are kernel rejects: THE registry set (also the VerdictGate set). */
+export { VERDICT_TOOLS }
+const MAX_RECORDED_REJECTS = 8
 const valueDigest = (value: string): string => `sha256:${createHash('sha256').update(value, 'utf8').digest('hex').slice(0, 12)}`
 
 function normalizeApprovedOrigins(deps: Option7EngineDeps): readonly string[] {
@@ -206,7 +171,7 @@ class Option7Engine implements Option7ToolContext {
   /** C10-A: one `verify_chain` dedup ledger & v10 confirmed-endpoint ledger per run (never per wave/branch). */
   readonly verifyDedup = createVerifyDedupLedger(); readonly confirmedEndpoints = new ConfirmedEndpointLedger()
   readonly counts: Option7ToolCounts = { forksCreated: 0, prefixCachePreservedCount: 0, negativeCacheHits: 0, capabilityUnlocks: 0, raceBurstsExecuted: 0, autoCompiledDrafts: 0, policyDenials: 0, turnsExecuted: 0 }
-  private readonly toolCounts = { http_send: 0, hmac_sign: 0, read_source: 0, grep_source: 0, repo_bash: 0, verify_chain: 0, fork_branch: 0, race_burst: 0, code_graph: 0, mint_canary: 0, check_canary: 0, browser_verify: 0, submit_verify_script: 0, verify_corroborated: 0 } as { -readonly [K in keyof Option7ToolMixCounts]-?: number } & Pick<Option7ToolMixCounts, 'verify_claim' | 'run_experiment' | 'prove_boundary' | 'prove_hypothesis'> // companion verdict tools counted lazily (result shape unchanged when unused)
+  private readonly toolCounts = initialToolCounts() // registry-derived slots (`core` / `eager` at zero; `lazy` verdict companions counted on first use)
   private readonly modelClient: Option7ModelClient | null; private readonly hasSourceTools: boolean
   private readonly activeToolNames: readonly string[]; private readonly pendingBranchHints = new Map<string, string[]>()
   private readonly assetActivity = new Map<string, AssetActivity>(); private readonly policyBlockedCaps = new Set<string>()
@@ -227,8 +192,9 @@ class Option7Engine implements Option7ToolContext {
     if (deps.negativeCache !== undefined && deps.negativeCache !== null && !(deps.negativeCache instanceof NegativeKnowledgeCache)) throw new TypeError('Option 7 deps.negativeCache must be a NegativeKnowledgeCache instance (fail-closed).')
     this.allowedOrigins = normalizeApprovedOrigins(deps); this.credentialProvenance = deps.credentialProvenance ?? deps.verifier?.credentialProvenance ?? new CredentialProvenanceStore() // share the verifier/adjudicator store
     this.hasSourceTools = typeof deps.repoDir === 'string' && deps.repoDir.trim().length > 0
-    const baseTools = !this.hasSourceTools ? BASE_TOOL_NAMES : deps.repoBash ? REPO_BASH_TOOL_NAMES : WHITEBOX_TOOL_NAMES
-    this.activeToolNames = deps.oracleHandlers ? [...baseTools, ...ORACLE_TOOL_NAMES.filter(n => n !== 'code_graph' || (this.hasSourceTools && deps.oracleHandlers?.codeGraph))] : baseTools
+    const source = this.hasSourceTools, oracle = deps.oracleHandlers
+    this.activeToolNames = investigatorToolNames({
+      source, repo_bash: source && Boolean(deps.repoBash), oracle_host: Boolean(oracle), code_graph: source && Boolean(oracle?.codeGraph) })
     this.bus = new EvidenceBus({ runId: deps.runId }); this.grid = new ProxyGrid({ runId: deps.runId })
     this.forks = new ContextForkManager({
       runId: deps.runId, maxConcurrentBranches: deps.maxConcurrentBranches ?? Math.max(16, this.assetConcurrency() * 2), // >= 8-12 concurrent Flash workers
@@ -443,13 +409,13 @@ class Option7Engine implements Option7ToolContext {
     const asset = this.hunterAssets.get(sessionId) ?? this.hunterAssets.set(sessionId, buildHunterAsset(sessionId, `Hunter ${sessionId}`, { allowedOrigins: this.allowedOrigins, routes: [], principals: this.deps.principals })).get(sessionId)!
     const act = this.activityFor(asset.assetId), { tool: _t, callId: _c, ...args } = action as unknown as Record<string, unknown>, signature = sourceCallSignature(action.tool, args)
     if (!live && !consumeSourceCallSlot(act.sourceBudget, action.tool, signature).allowed) return renderSourceCapNudge(action.tool, act.sourceBudget, signature)
-    this.bumpTool(action.tool); if (live && VERDICT_TOOLS.has(action.tool)) act.verifyCalls += 1
+    bumpToolCount(this.toolCounts, action.tool); if (live && VERDICT_TOOLS.has(action.tool)) act.verifyCalls += 1
     const summary: string = isOracleToolAction(action) ? await executeOracleToolAction({ allowedOrigins: this.allowedOrigins, oracleHandlers: this.deps.oracleHandlers, confirmed: this.confirmed, confirmedEndpoints: this.confirmedEndpoints, notes: this.notes }, asset, action) : await executeInvestigatorAction(this.dispatchCtx(action, codeMemoLensOf(sessionId)), `hunter_${sessionId}`, asset, action)
     if (!live) return summary; const gated = this.c12.economy(`hunter_${sessionId}`).observe({ tool: action.tool, args, summary }).summary // C12 VerdictGate: hunter verdicts strike like branch verdicts
     this.recordSignal(act, action, gated); return gated
   }
   memoSourceTool(tool: string, args: Readonly<Record<string, unknown>>, read: () => string): string { return this.c12.sourceToolResult(tool, args, read, codeMemoLensOf(undefined)) } /* C12 CodeMemo: identical read_source / grep_source across branches + hunters reuse one jailed read */
-  mintWatermark(): number { return this.toolCounts.mint_canary } /* direct-oracle verify-cap evidence watermark (C3-P1 S4) */ private bumpTool(tool: string): void { const c = this.toolCounts as Record<string, number>; if (tool in c || VERDICT_TOOLS.has(tool)) c[tool] = (c[tool] ?? 0) + 1 }
+  mintWatermark(): number { return this.toolCounts.mint_canary } // direct-oracle verify-cap evidence watermark (C3-P1 S4)
 
   /** Attribute structured (JSON) tool outcomes to the asset: EVERY `verified: false` verdict (compiled-draft AND direct-oracle `compiled: false`) is a kernel reject eligible for repair / Tier-2 escalation; live wire sends reset the source-call stall window. */
   private recordSignal(act: AssetActivity, action: InvestigatorAction, summary: string): void {
@@ -492,7 +458,7 @@ class Option7Engine implements Option7ToolContext {
       let progress = false
       for (const action of actions) {
         const callId = action.callId ?? `call_${++this.callSeq}`
-        this.bumpTool(action.tool)
+        bumpToolCount(this.toolCounts, action.tool)
         if ((action.tool === 'http_send' && MUTATION_VERBS.has(String(action.method ?? '').trim().toUpperCase())) || (action.tool === 'race_burst' && MUTATION_VERBS.has(String(action.method ?? 'POST').trim().toUpperCase()))) act.mutations += 1
         if (VERDICT_TOOLS.has(action.tool)) act.verifyCalls += 1
         const { tool: _t, callId: _c, ...cleanArgs } = action as Record<string, unknown>

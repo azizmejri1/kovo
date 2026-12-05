@@ -6,6 +6,7 @@ import { BrokerDenied } from '../boundary/transport/broker.ts'
 import type { BrokerExchangeResult, BrokerHttpRequest } from '../boundary/transport/broker.ts'
 import { universalParamLocations } from '../../replay-spec.ts'
 import type { CsrfBind, UniversalParamLocation } from '../../replay-spec.ts'
+import type { DifferentialProbeClass } from '../core/ports/floor-and-load.ts'
 import type { Store } from '../store.ts'
 
 /** Structural view of the probe runner used by family modules (ProbeRunner implements it). */
@@ -441,11 +442,7 @@ export function injectUniversalParam(input: UniversalInjectInput): InjectedReque
 
 // probe_differential: benign, non-destructive control-vs-probe matrices
 
-export type DifferentialProbeClass =
-  | 'sqli_boolean' | 'sqli_time_diff' | 'ssti_math' | 'ssrf_canary' | 'nosqli_type'
-  | 'path_traversal_benign' | 'graphql_audit' | 'authz_matrix' | 'workflow_invariant'
-  | 'xss_context' | 'auth_protocol_audit' | 'xxe_canary' | 'cache_poison_deception' | 'mass_assignment'
-  | 'command_injection' | 'csrf_state_change' | 'webhook_signature_bypass' | 'open_redirect_differential'
+export type { DifferentialProbeClass }
 
 
 

@@ -9,6 +9,7 @@ import type { NamedSecret, SecretMatch } from '../redact.ts'
 import { findings } from '../storage/schema.ts'
 import type { ScopedBrowser } from '../boundary/browser/scoped-browser.ts'
 import type { Assignment, Run, Store } from '../store.ts'
+import { recordWireExchange } from '../verify/exchange-recorder.ts'
 import type { WorkerBackend } from '../runtime/sandbox/worker-backend.ts'
 
 export interface ExecCoreServices {
@@ -99,25 +100,7 @@ export function recordBrokerExchange(
   secrets: readonly NamedSecret[],
   options: RecordBrokerExchangeOptions = {},
 ): { id: string } {
-  const saved = storage.recordExchange({
-    runId: run.id,
-    assignmentId,
-    scopeRevision: run.scopeRevision,
-    origin: ex.origin,
-    finalOrigin: ex.finalOrigin,
-    redirectOrigins: ex.redirectOrigins,
-    method: ex.method,
-    pathAndQuery: ex.pathAndQuery,
-    personaHandle: ex.personaHandle,
-    status: ex.status,
-    mediaType: ex.mediaType,
-    reqHeaders: ex.reqHeaders,
-    respHeaders: ex.respHeaders,
-    body: ex.body,
-    durationMs: ex.durationMs,
-    secretMatches: ex.secretMatches,
-    secrets,
-  })
+  const saved = recordWireExchange(storage, { run, assignmentId, exchange: ex, secrets })
   if (options.trackResources) {
     storage.trackExchangeResources({
       runId: run.id,

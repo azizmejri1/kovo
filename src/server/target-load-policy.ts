@@ -10,9 +10,9 @@
  */
 import ipaddr from 'ipaddr.js'
 import { defaultMaxRpsPerOrigin, maxWorkerConcurrency } from '../domain.ts'
-import { EgressGateway } from './boundary/egress/gateway.ts'
 import { buildKovoConfig, readRuntimeConfig, TARGET_LOAD_ENV_KEYS } from './core/config/index.ts'
 import type { ConfigEnv, TargetLoadKnob, TargetLoadOverrides } from './core/config/index.ts'
+import { isLoopbackLiteral } from './core/ports/floor-and-load.ts'
 import { isIpLiteralHost, registrableApex } from './public-suffix.ts'
 
 export type TargetClass = 'external' | 'loopback' | 'local_lab'
@@ -131,7 +131,7 @@ export const EXTERNAL_APEX_MAX_RPS_CAP = TARGET_LOAD_POLICY_DEFAULTS.externalApe
 /** True strictly for loopback origins (`localhost`, `127.0.0.0/8`, `::1`). */
 export function isLoopbackOrigin(origin: string): boolean {
   try {
-    return EgressGateway.isLoopbackLiteral(new URL(origin).hostname)
+    return isLoopbackLiteral(new URL(origin).hostname)
   } catch { /* invalid origin */ }
   return false
 }

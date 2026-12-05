@@ -1,30 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { ParsedComposeDocument } from './compose-parse.ts'
-import {
-  chmodSync,
-  closeSync,
-  constants as fsConstants,
-  copyFileSync,
-  existsSync,
-  fchmodSync,
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  renameSync,
-  statSync,
-  unlinkSync,
-  writeSync,
-} from 'node:fs'
-import type { Stats } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import type { Server as TcpServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { parseUnifiedDiff } from './unified-diff.ts'
-import { isLocalLabAllowed } from './core/config/index.ts'
+import { join } from 'node:path'
 import {
   ContainerSupervisor,
   LAB_OWNER_PID_LABEL,
@@ -64,7 +43,6 @@ import {
   deriveHealthPathFromHealthcheck,
   detectLabDatabaseKind,
   labProxySocketMode,
-  parseSeededPersonasFromStdout,
   resolveLabContainerUser,
   resolveLabServiceContainerUser,
   resolveLabStackServices,
@@ -77,11 +55,17 @@ import {
   waitForLabProxySocket,
   writeLabProxyTarget,
 } from './lab-proxy.ts'
-import type { DockerRunner, LabConfig, LabServiceSpec, LabWritableOverlay } from './lab-proxy.ts'
+import type { LabConfig, LabServiceSpec, LabWritableOverlay } from './lab-proxy.ts'
 import { buildIastContainerWiring, provisionRunTelemetryDir } from './lab-telemetry.ts'
-import { createProjectPersona, listProjectPersonas } from './boundary/custody/vault.ts'
-import type { Store } from './store.ts'
 import { parseComposeInWorker } from './runtime/sandbox/untrusted-compute-pool.ts'
+import { LabRunnerBase, assertLocalLabAllowed } from './runtime/lab/lab-runner-base.ts'
+import { applyUnifiedDiffToDirectory, copySanitizedRepo, safeResolveUnderRoot } from './runtime/lab/lab-runner-repo-sandbox.ts'
+import type {
+  LabTargetHandle,
+  LaunchedLabService,
+  LaunchLabServiceParams,
+  StartLabTargetParams,
+} from './runtime/lab/lab-runner-types.ts'
 
 // Re-export ContainerSupervisor and extracted proxy, network, compose, overlay, and IAST telemetry modules.
 export {
@@ -157,55 +141,14 @@ export {
   pruneLabTelemetryDirs,
 } from './lab-telemetry.ts'
 export type { IngestLabTelemetryInput, IngestLabTelemetryResult } from './lab-telemetry.ts'
-
-export interface SeededPersonaSummary {
-  handle: string
-  roleLabel: string
-  authKind: 'cookie' | 'bearer' | 'header'
-  headerName?: string
-  personaId?: string
-}
-
-export interface StartLabTargetParams {
-  runId: string
-  environment: 'public' | 'local-lab'
-  repoDir: string
-  labConfig?: LabConfig
-  signal?: AbortSignal
-  telemetryDir?: string
-  storage?: Store
-  projectId?: string
-}
-
-export interface LabTargetHandle {
-  targetId: string
-  runId: string
-  networkName: string
-  containerName: string
-  containerNames: string[]
-  containerIp: string
-  imageName: string
-  origin: string
-  baseUrls: Record<string, string>
-  hostPort: number
-  internalPort: number
-  healthPath: string
-  sanitizedRepoDir: string
-  seededPersonas: SeededPersonaSummary[]
-  telemetryDir?: string
-  startedAt: number
-  stop: () => Promise<void>
-}
-
-const EXCLUDED_DIR_NAMES = new Set(['.git', '.aws', '.ssh', '.gnupg', '.kube'])
-
-const EXCLUDED_FILE_PATTERNS = [
-  /^\.env(?:\..+)?$/i,
-  /\.(?:pem|key|p12|pfx|jks|keystore)$/i,
-  /^id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?$/i,
-  /^\.(?:npmrc|netrc|pypirc|dockercfg)$/i,
-  /^(?:secrets|credentials)\.(?:json|ya?ml|toml|env|txt)$/i,
-]
+// Re-export the extracted lab-runner base, repo-sandbox, and type sub-modules (runtime/lab/lab-runner-*.ts).
+export { applyUnifiedDiffToDirectory, assertLocalLabAllowed, safeResolveUnderRoot }
+export type {
+  LabRunnerOptions,
+  LabTargetHandle,
+  SeededPersonaSummary,
+  StartLabTargetParams,
+} from './runtime/lab/lab-runner-types.ts'
 
 /** Default and bounded resource limits for local-lab target containers so 12 concurrent worker containers fit comfortably in host RAM. */
 export const DEFAULT_LAB_MEMORY_LIMIT = '512m'
@@ -254,388 +197,12 @@ export function resolveLabServiceResourceLimits(
   return { memoryLimit, cpus, pidsLimit }
 }
 
-export function assertLocalLabAllowed(environment: string): void {
-  if (environment !== 'local-lab') {
-    throw new Error(
-      `Local-lab app runner is forbidden on "${environment}" projects. Requires project.environment === 'local-lab'.`,
-    )
-  }
-  if (!isLocalLabAllowed()) {
-    throw new Error('Local-lab app runner requires KOVO_ALLOW_LOCAL_LAB=1.')
-  }
-}
-
 // ===========================================================================
-// Repository sanitization & confinement-checked unified diff patching
+// LabRunner lifecycle orchestrator (service launch + target start; shared state lives in LabRunnerBase)
 // ===========================================================================
 
-function shouldSkipCopy(name: string, isDir: boolean): boolean {
-  if (isDir) return EXCLUDED_DIR_NAMES.has(name)
-  return EXCLUDED_FILE_PATTERNS.some(pattern => pattern.test(name))
-}
-
-function copySanitizedRepo(srcDir: string, destDir: string, rootReal: string): void {
-  mkdirSync(destDir, { recursive: true, mode: 0o755 })
-  // Ensure world-readable directory traversal so --cap-drop ALL (no CAP_DAC_OVERRIDE) containers can read /app.
-  chmodSync(destDir, 0o755)
-  for (const entry of readdirSync(srcDir)) {
-    const srcPath = join(srcDir, entry)
-    const dstPath = join(destDir, entry)
-    const st = lstatSync(srcPath)
-    if (st.isSymbolicLink()) {
-      try {
-        const targetReal = realpathSync(srcPath)
-        const rel = relative(rootReal, targetReal)
-        if (rel.startsWith('..') || rel.includes(`${sep}..${sep}`)) continue
-      } catch {
-        continue
-      }
-      continue
-    }
-    if (st.isDirectory()) {
-      if (shouldSkipCopy(entry, true)) continue
-      copySanitizedRepo(srcPath, dstPath, rootReal)
-    } else if (st.isFile()) {
-      if (shouldSkipCopy(entry, false)) continue
-      copyFileSync(srcPath, dstPath)
-      chmodSync(dstPath, (st.mode & 0o111) ? 0o755 : 0o644)
-    }
-  }
-}
-
-/** lstat that treats a missing entry as absent but surfaces every other failure as unsafe. */
-function lstatOrNull(fullPath: string, relPath: string): Stats | null {
-  try {
-    return lstatSync(fullPath)
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code
-    if (code === 'ENOENT') return null
-    throw new Error(`Unsafe file path rejected: "${relPath}" (${code ?? 'lstat failed'})`)
-  }
-}
-
-export function safeResolveUnderRoot(rootDir: string, relPath: string): string {
-  const clean = relPath.replace(/^[ab]\//, '').replace(/\\/g, '/')
-  if (!clean || clean.includes('\0') || clean.startsWith('/') || clean.split('/').some(seg => seg === '..')) {
-    throw new Error(`Unsafe file path rejected: "${relPath}"`)
-  }
-  const rootReal = realpathSync(rootDir)
-  const full = resolve(rootReal, clean)
-  const rel = relative(rootReal, full)
-  if (rel.startsWith('..') || rel === '' || isAbsolute(rel)) {
-    throw new Error(`Path escapes repository root: "${relPath}"`)
-  }
-
-  // Walk every component with lstat (not existsSync) and reject any symlink unconditionally.
-  let deepestExisting = rootReal
-  let cursor = rootReal
-  for (const segment of rel.split(sep)) {
-    cursor = join(cursor, segment)
-    const st = lstatOrNull(cursor, relPath)
-    if (!st) break
-    if (st.isSymbolicLink()) {
-      throw new Error(`Symlinked path rejected inside repository: "${relPath}"`)
-    }
-    deepestExisting = cursor
-  }
-
-  let existingReal: string
-  try {
-    existingReal = realpathSync(deepestExisting)
-  } catch {
-    throw new Error(`Path escapes repository root: "${relPath}"`)
-  }
-  const existingRel = relative(rootReal, existingReal)
-  if (existingRel.startsWith('..') || isAbsolute(existingRel)) {
-    throw new Error(`Path escapes repository root: "${relPath}"`)
-  }
-  return full
-}
-
-function ensureSafeParentChain(rootDir: string, fullPath: string, relPath: string): void {
-  const rootReal = realpathSync(rootDir)
-  const rel = relative(rootReal, fullPath)
-  const segments = rel.split(sep).slice(0, -1)
-  let cursor = rootReal
-  for (const segment of segments) {
-    cursor = join(cursor, segment)
-    let st = lstatOrNull(cursor, relPath)
-    if (!st) {
-      try {
-        mkdirSync(cursor, { mode: 0o755 })
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
-      }
-      st = lstatOrNull(cursor, relPath)
-      if (!st) throw new Error(`Failed to create patch directory for: "${relPath}"`)
-    }
-    if (st.isSymbolicLink()) {
-      throw new Error(`Symlinked path rejected inside repository: "${relPath}"`)
-    }
-    if (!st.isDirectory()) {
-      throw new Error(`Patch parent path is not a directory: "${relPath}"`)
-    }
-  }
-
-  const parentReal = realpathSync(dirname(fullPath))
-  const parentRel = relative(rootReal, parentReal)
-  if (parentRel.startsWith('..') || isAbsolute(parentRel)) {
-    throw new Error(`Path escapes repository root: "${relPath}"`)
-  }
-}
-
-function readFileNoFollow(fullPath: string): string {
-  const fd = openSync(fullPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW)
-  try {
-    return readFileSync(fd, 'utf8')
-  } finally {
-    closeSync(fd)
-  }
-}
-
-function writeFileNoFollow(fullPath: string, content: string, createOnly: boolean): void {
-  if (createOnly) {
-    let fd: number | undefined
-    try {
-      fd = openSync(
-        fullPath,
-        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
-        0o644,
-      )
-      writeSync(fd, content, null, 'utf8')
-      fchmodSync(fd, 0o644)
-    } finally {
-      if (fd !== undefined) closeSync(fd)
-    }
-    return
-  }
-
-  const parent = dirname(fullPath)
-  const tmpPath = join(parent, `.kovo-patch-${randomUUID()}.tmp`)
-  let fd: number | undefined
-  try {
-    fd = openSync(
-      tmpPath,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
-      0o644,
-    )
-    writeSync(fd, content, null, 'utf8')
-    fchmodSync(fd, 0o644)
-    closeSync(fd)
-    fd = undefined
-
-    const leaf = lstatOrNull(fullPath, fullPath)
-    if (leaf?.isSymbolicLink()) {
-      throw new Error(`Symlinked path rejected inside repository: "${fullPath}"`)
-    }
-    if (leaf && !leaf.isFile()) {
-      throw new Error(`Patch target is not a regular file: "${fullPath}"`)
-    }
-    renameSync(tmpPath, fullPath)
-  } catch (err) {
-    if (fd !== undefined) {
-      try { closeSync(fd) } catch { /* ignore */ }
-    }
-    try { unlinkSync(tmpPath) } catch { /* ignore */ }
-    throw err
-  }
-}
-
-export function applyUnifiedDiffToDirectory(rootDir: string, diffText: string): { filesModified: string[] } {
-  const patches = parseUnifiedDiff(diffText)
-  if (!patches.length) {
-    throw new Error('Unified diff contains no valid file hunks.')
-  }
-
-  const backups = new Map<string, string | null>()
-  const filesModified: string[] = []
-
-  try {
-    for (const patch of patches) {
-      const isDelete = patch.newPath === '/dev/null'
-      const isCreate = patch.oldPath === '/dev/null'
-      const relTarget = isDelete ? patch.oldPath : patch.newPath
-      const fullPath = safeResolveUnderRoot(rootDir, relTarget)
-      const normalizedRel = relTarget.replace(/^[ab]\//, '')
-
-      const leaf = lstatOrNull(fullPath, relTarget)
-      const existed = leaf !== null
-      if (existed && !leaf.isFile()) {
-        throw new Error(`Patch target is not a regular file: ${normalizedRel}`)
-      }
-      if (!backups.has(fullPath)) {
-        backups.set(fullPath, existed ? readFileNoFollow(fullPath) : null)
-      }
-
-      if (!existed && !isCreate) {
-        throw new Error(`Target file does not exist for patch: ${normalizedRel}`)
-      }
-      if (isCreate && existed) {
-        throw new Error(`Create-file patch target already exists: ${normalizedRel}`)
-      }
-
-      const originalContent = existed ? readFileNoFollow(fullPath) : ''
-      const hadTrailingNewline = originalContent.endsWith('\n')
-      const lines = originalContent === ''
-        ? []
-        : (hadTrailingNewline ? originalContent.slice(0, -1).split('\n') : originalContent.split('\n'))
-
-      let lineOffset = 0
-      for (const hunk of patch.hunks) {
-        const expectedOld = hunk.lines
-          .filter(l => l.startsWith(' ') || l.startsWith('-'))
-          .map(l => l.slice(1))
-        const replacement = hunk.lines
-          .filter(l => l.startsWith(' ') || l.startsWith('+'))
-          .map(l => l.slice(1))
-
-        const nominalIdx = Math.max(0, hunk.oldStart - 1 + lineOffset)
-        const matchesAt = (idx: number) => {
-          if (idx < 0 || idx + expectedOld.length > lines.length) return false
-          for (let k = 0; k < expectedOld.length; k++) {
-            if (lines[idx + k] !== expectedOld[k]) return false
-          }
-          return true
-        }
-
-        let matchIdx = -1
-        if (expectedOld.length === 0) {
-          matchIdx = Math.min(nominalIdx, lines.length)
-        } else if (matchesAt(nominalIdx)) {
-          matchIdx = nominalIdx
-        } else {
-          for (let delta = 1; delta <= 15; delta++) {
-            if (matchesAt(nominalIdx + delta)) {
-              matchIdx = nominalIdx + delta
-              break
-            }
-            if (matchesAt(nominalIdx - delta)) {
-              matchIdx = nominalIdx - delta
-              break
-            }
-          }
-        }
-
-        if (matchIdx === -1) {
-          throw new Error(`Patch hunk failed to apply cleanly to ${normalizedRel} near line ${hunk.oldStart}.`)
-        }
-
-        lines.splice(matchIdx, expectedOld.length, ...replacement)
-        lineOffset += replacement.length - expectedOld.length
-      }
-
-      if (isDelete) {
-        const current = lstatOrNull(fullPath, relTarget)
-        if (current) {
-          if (current.isSymbolicLink()) {
-            throw new Error(`Symlinked path rejected inside repository: "${relTarget}"`)
-          }
-          unlinkSync(fullPath)
-        }
-      } else {
-        ensureSafeParentChain(rootDir, fullPath, relTarget)
-        const latestLeaf = lstatOrNull(fullPath, relTarget)
-        if (latestLeaf?.isSymbolicLink()) {
-          throw new Error(`Symlinked path rejected inside repository: "${relTarget}"`)
-        }
-        if (isCreate && latestLeaf) {
-          throw new Error(`Create-file patch target already exists: ${normalizedRel}`)
-        }
-        if (!isCreate && !latestLeaf) {
-          throw new Error(`Target file does not exist for patch: ${normalizedRel}`)
-        }
-        const out = lines.length > 0 ? lines.join('\n') + '\n' : ''
-        writeFileNoFollow(fullPath, out, isCreate)
-      }
-      filesModified.push(normalizedRel)
-    }
-
-    return { filesModified }
-  } catch (err) {
-    for (const [filePath, prev] of backups.entries()) {
-      try {
-        const relRestore = relative(realpathSync(rootDir), filePath)
-        if (prev === null) {
-          const current = lstatOrNull(filePath, relRestore)
-          if (current && !current.isSymbolicLink()) unlinkSync(filePath)
-        } else {
-          ensureSafeParentChain(rootDir, filePath, relRestore)
-          writeFileNoFollow(filePath, prev, false)
-        }
-      } catch {
-        // Best-effort rollback
-      }
-    }
-    throw err
-  }
-}
-
-// ===========================================================================
-// LabRunner lifecycle orchestrator
-// ===========================================================================
-
-export interface LabRunnerOptions {
-  /** Where crash-recovery records live. Defaults to KOVO_LAB_STATE_DIR or <tmp>/kovo-lab-state. */
-  stateDir?: string
-  /** Injectable Docker CLI runner (tests use a deterministic fake). */
-  docker?: DockerRunner
-  env?: NodeJS.ProcessEnv
-  /** Shared ContainerSupervisor instance (defaults to process-wide singleton when no overrides are given). */
-  supervisor?: ContainerSupervisor
-  /** Owner process PID override for deterministic supervisor tests. */
-  ownerPid?: number
-}
-
-export class LabRunner {
-  readonly supervisor: ContainerSupervisor
-  private readonly docker: DockerRunner
-  private readonly stateDir: string
-  private readonly env: NodeJS.ProcessEnv
-
-  constructor(options: LabRunnerOptions = {}) {
-    if (options.supervisor) {
-      this.supervisor = options.supervisor
-    } else if (options.docker || options.stateDir || options.env || options.ownerPid !== undefined) {
-      this.supervisor = new ContainerSupervisor({
-        docker: options.docker,
-        stateDir: options.stateDir,
-        env: options.env,
-        ownerPid: options.ownerPid,
-      })
-    } else {
-      this.supervisor = getSharedContainerSupervisor()
-    }
-    this.docker = options.docker ?? this.supervisor.docker
-    this.env = options.env ?? this.supervisor.env
-    this.stateDir = options.stateDir ?? this.supervisor.stateDir
-  }
-
-  getTarget(runId: string): LabTargetHandle | undefined {
-    return this.supervisor.getActiveRun(runId)?.handle as LabTargetHandle | undefined
-  }
-
-  listTargets(): LabTargetHandle[] {
-    return this.supervisor.listActiveRuns().map(s => s.handle as LabTargetHandle)
-  }
-
-  private async launchServiceContainer(params: {
-    runId: string
-    networkName: string
-    sanitizedRepoDir: string
-    service: LabServiceSpec
-    labConfig: LabConfig
-    isPrimary: boolean
-    telemetryDir?: string
-    storage?: LabContainerStore
-    signal?: AbortSignal
-  }): Promise<{
-    containerName: string
-    containerId: string
-    containerIp: string
-    imageName: string
-    builtImage: boolean
-    volumes: string[]
-  }> {
+export class LabRunner extends LabRunnerBase {
+  protected async launchServiceContainer(params: LaunchLabServiceParams): Promise<LaunchedLabService> {
     const { runId, networkName, sanitizedRepoDir, service, labConfig, isPrimary, telemetryDir, storage, signal } = params
     const needsHostWritableMount = Boolean(isPrimary && telemetryDir && labConfig.iastEnabled)
     const containerUser = resolveLabServiceContainerUser(this.env, { needsHostWritableMount })
@@ -1025,170 +592,6 @@ export class LabRunner {
     } finally {
       this.supervisor.clearBooting(params.runId)
     }
-  }
-
-  private async runSeedCommand(params: {
-    seedCommand?: string
-    containerName: string
-    origin: string
-    storage?: Store
-    projectId?: string
-    signal?: AbortSignal
-  }): Promise<SeededPersonaSummary[]> {
-    const seededPersonas: SeededPersonaSummary[] = []
-    if (!params.seedCommand?.trim()) return seededPersonas
-    const seedSignal = AbortSignal.any([
-      AbortSignal.timeout(30_000),
-      ...(params.signal ? [params.signal] : []),
-    ])
-    const seedStdout = await this.docker(
-      ['exec', params.containerName, 'sh', '-c', params.seedCommand.trim()],
-      seedSignal,
-    )
-    const parsedPersonas = parseSeededPersonasFromStdout(seedStdout)
-    const existingHandles = params.storage && params.projectId
-      ? new Set(listProjectPersonas(params.storage, params.projectId).map(p => p.handle))
-      : new Set<string>()
-
-    for (const p of parsedPersonas) {
-      let personaId: string | undefined
-      if (params.storage && params.projectId && !existingHandles.has(p.handle)) {
-        const created = createProjectPersona(params.storage, {
-          requestId: randomUUID(),
-          projectId: params.projectId,
-          handle: p.handle,
-          roleLabel: p.roleLabel,
-          originAllowlist: [params.origin],
-          authKind: p.authKind,
-          headerName: p.headerName,
-          secret: p.secret,
-          canaryMarkers: p.canaryMarkers,
-        })
-        personaId = created.id
-        existingHandles.add(p.handle)
-      }
-      seededPersonas.push({
-        handle: p.handle,
-        roleLabel: p.roleLabel,
-        authKind: p.authKind,
-        ...(p.headerName ? { headerName: p.headerName } : {}),
-        ...(personaId ? { personaId } : {}),
-      })
-    }
-    return seededPersonas
-  }
-
-  async rebuildWithPatch(runId: string, patchDiff: string, signal?: AbortSignal): Promise<LabTargetHandle> {
-    assertLocalLabAllowed('local-lab')
-    validateLabRunId(runId)
-    const state = this.supervisor.getActiveRun(runId)
-    if (!state) {
-      throw new Error(`No active local-lab target found for run ${runId}.`)
-    }
-
-    applyUnifiedDiffToDirectory(state.handle.sanitizedRepoDir, patchDiff)
-
-    const prevContainer = state.handle.containerName
-    const prevContainerId = state.containerIds[state.containerNames.indexOf(prevContainer)]
-    const prevBuiltImage = state.builtImages.includes(state.handle.imageName) ? state.handle.imageName : undefined
-
-    const launched = await this.launchServiceContainer({
-      runId,
-      networkName: state.handle.networkName,
-      sanitizedRepoDir: state.handle.sanitizedRepoDir,
-      service: state.primaryService,
-      labConfig: state.labConfig,
-      isPrimary: true,
-      telemetryDir: state.handle.telemetryDir,
-      storage: state.storage,
-      signal,
-    })
-
-    writeLabProxyTarget(state.proxyDir, launched.containerName, state.handle.internalPort)
-
-    try {
-      await waitForHealthCheck(
-        state.handle.origin,
-        state.handle.healthPath,
-        state.labConfig.healthTimeoutMs ?? 30_000,
-        signal,
-      )
-    } catch (err) {
-      writeLabProxyTarget(state.proxyDir, prevContainer, state.handle.internalPort)
-      this.supervisor.markContainerOrphaned(state.storage, runId, launched.containerName)
-      await this.supervisor.removeContainerAndRow(state.storage, runId, launched.containerName)
-      await this.supervisor.cleanupDockerArtifacts({
-        volumes: launched.volumes,
-        images: launched.builtImage ? [launched.imageName] : [],
-      })
-      throw err
-    }
-
-    const prevIndex = state.containerNames.indexOf(prevContainer)
-    state.containerNames = state.containerNames.filter(c => c !== prevContainer)
-    state.containerNames.push(launched.containerName)
-    if (prevIndex >= 0) state.containerIds.splice(prevIndex, 1)
-    state.containerIds.push(launched.containerId)
-    state.volumes.push(...launched.volumes)
-    if (launched.builtImage) state.builtImages.push(launched.imageName)
-
-    state.handle = {
-      ...state.handle,
-      targetId: `${runId}:${launched.containerName}`,
-      containerName: launched.containerName,
-      containerNames: [...state.containerNames],
-      containerIp: launched.containerIp,
-      imageName: launched.imageName,
-      startedAt: Date.now(),
-    }
-
-    await this.supervisor.removeContainerAndRow(state.storage, runId, prevContainer)
-    if (prevBuiltImage && prevBuiltImage !== launched.imageName) {
-      state.builtImages = state.builtImages.filter(i => i !== prevBuiltImage)
-      await this.docker(['image', 'rm', '--force', prevBuiltImage], AbortSignal.timeout(5_000)).catch(() => undefined)
-    }
-    state.containerIds = state.containerIds.filter(id => id !== prevContainerId)
-    this.supervisor.persistState(runId)
-
-    return state.handle as LabTargetHandle
-  }
-
-  reclaimPersisted(
-    containers: ReadonlyArray<PersistedLabContainerRef>,
-    storage?: LabContainerStore,
-  ): Promise<LabReclaimResult> {
-    return this.supervisor.reclaimPersisted(containers, storage)
-  }
-
-  recover(runId: string, storage?: LabContainerStore): Promise<LabRecoveryResult> {
-    return this.supervisor.recover(runId, storage)
-  }
-
-  recoverAll(
-    storage?: LabContainerStore,
-    options?: { includeLiveOwners?: boolean; persistedContainers?: ReadonlyArray<PersistedLabContainerRef> },
-  ): Promise<LabRecoveryResult[]> {
-    return this.supervisor.recoverAll(storage, options)
-  }
-
-  /** Clean idempotent startup hook for server boot: reaps orphaned containers before resuming runs. */
-  recoverOnStartup(
-    storage?: LabContainerStore,
-    options?: { includeLiveOwners?: boolean; persistedContainers?: ReadonlyArray<PersistedLabContainerRef> },
-  ): Promise<LabRecoveryResult[]> {
-    return this.supervisor.ensureStartupRecovery(storage, options)
-  }
-
-  reapSyncAll(): void {
-    this.supervisor.reapSyncAll()
-  }
-
-  stopLabTarget(runId: string): Promise<void> {
-    return this.supervisor.stopRun(runId)
-  }
-
-  stopAll(): Promise<void> {
-    return this.supervisor.stopAll()
   }
 }
 
