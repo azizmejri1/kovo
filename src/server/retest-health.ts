@@ -501,6 +501,11 @@ function extractTypedOracleFailureCode(execution: FloorRecipeExecution): {
   return { rule: ver.rule, reason: ver.reason, failureCode, compositeFailedStage }
 }
 
+/** LENS-C-02: `oob_callback` (or any retest missing its `delivered_callback` role) can never establish `fixed`. */
+export function isUnconfirmedOobRetest(recipeId: string, missingRoles: readonly string[]): boolean {
+  return recipeId === 'oob_callback' || missingRoles.includes('delivered_callback')
+}
+
 export function classifyRetestHealth(execution: FloorRecipeExecution): RetestHealthAssessment {
   if (execution.result.confirmed) {
     return { healthy: true, code: 'healthy', failureReason: 'claim_not_reproduced', reason: null }
@@ -510,6 +515,18 @@ export function classifyRetestHealth(execution: FloorRecipeExecution): RetestHea
   const missingRoles = failure?.missingRoles ?? []
   const reqFailures = failure?.requireFailures ?? []
   const oracleMeta = extractTypedOracleFailureCode(execution)
+
+  // LENS-C-02: an unconfirmed out-of-band retest only shows that no callback was observed — never that the
+  // sink was remediated (the retest may have no live OOB channel at all). It is ALWAYS inconclusive.
+  if (isUnconfirmedOobRetest(recipeId, missingRoles)) {
+    return assessRetestHealth({ controlArms: [] }, { arms: [] }, {
+      harnessFailed: true,
+      harnessCode: 'harness_require_failed',
+      failureDetail: failure?.message
+        ? `Out-of-band retest delivered no callback (${failure.message}); absence of a callback cannot prove a fix.`
+        : 'Out-of-band retest delivered no callback; absence of a callback cannot prove a fix.',
+    })
+  }
 
   if (failure?.code === 'recipe_error') {
     const isUnbuildable = !execution.receipt

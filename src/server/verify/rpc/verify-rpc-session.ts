@@ -287,7 +287,19 @@ export abstract class VerifyRpcSessionBase {
       server.once('listening', onListening)
       server.listen(this.socketPathValue)
     })
-    chmodSync(this.socketPathValue, sockMode)
+    try {
+      chmodSync(this.socketPathValue, sockMode)
+    } catch (error) {
+      // REPL-1: never leave a listening socket or the token/context hostDir behind on a post-listen failure.
+      server.closeAllConnections?.()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+      try {
+        rmSync(this.hostDirValue, { recursive: true, force: true })
+      } catch {
+        /* best-effort cleanup; the original error is rethrown */
+      }
+      throw error
+    }
     if (hostUid === 0) {
       try {
         chownSync(this.socketPathValue, 10001, 10001)

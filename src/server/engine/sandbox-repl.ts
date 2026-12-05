@@ -48,6 +48,8 @@ const MIN_TIMEOUT_MS = 1_000
 const MAX_TIMEOUT_MS = 120_000
 // kovo-cap: render:model-facing stdout/stderr preview of one exploration snippet
 const MAX_STDOUT_CHARS = 64 * 1024
+// kovo-cap: render:model-supplied run_sandbox_script purpose label recorded on the seam event
+const MAX_PURPOSE_CHARS = 200
 
 /** Tool schema for the Phase 2 cutover (`OPTION7_PI_TOOLS` registration). */
 export const RUN_SANDBOX_SCRIPT_PI_TOOL = {
@@ -105,6 +107,8 @@ export interface SandboxReplSeamEvent {
   readonly ok: boolean
   readonly exchangeCount: number
   readonly durationMs: number
+  /** Model-supplied intent label (trimmed, whitespace-collapsed, redacted, bounded); absent when none was given. */
+  readonly purpose?: string
 }
 
 export interface SandboxReplPoolOptions {
@@ -148,8 +152,9 @@ export function createSandboxReplPool(options: SandboxReplPoolOptions): SandboxR
   const open = async (signal: AbortSignal): Promise<PoolEntry> => {
     const slot = created++
     const server = options.createServer(slot)
-    await server.start()
     try {
+      // REPL-1: start() inside the try so a listen/chmod failure still removes hostDir (token + context.json).
+      await server.start()
       const { reposDir, runId } = options
       const mount = { rpcMountDir: server.hostDir, runId, ...(reposDir ? { reposDir } : {}) }
       const session = await options.backend.openSession(
@@ -345,6 +350,15 @@ function redactJson(server: ExploreRpcServer, value: unknown): unknown {
   }
 }
 
+/** REPL-2: bounded, single-line, caller-redacted copy of the model's `purpose` (or `undefined` when blank). */
+function normalizeReplPurpose(server: ExploreRpcServer, purpose: unknown): string | undefined {
+  if (typeof purpose !== 'string') return undefined
+  const flat = purpose.replace(/\s+/g, ' ').trim()
+  if (!flat) return undefined
+  const redacted = server.redactForCaller(flat.slice(0, MAX_PURPOSE_CHARS * 2))
+  return redacted.slice(0, MAX_PURPOSE_CHARS)
+}
+
 function clampTimeout(ms: number | undefined): number {
   const n = typeof ms === 'number' && Number.isFinite(ms) ? Math.floor(ms) : DEFAULT_TIMEOUT_MS
   return Math.max(MIN_TIMEOUT_MS, Math.min(MAX_TIMEOUT_MS, n))
@@ -394,11 +408,13 @@ export async function runSandboxScript(
       durationMs: Date.now() - started,
       exchanges: server.exchangesSince(cursor),
     }
+    const purpose = normalizeReplPurpose(server, input.purpose)
     pool.options.onSeamEvent?.({
       name: SWARM_REPL_SCRIPTS_EXECUTED,
       ok,
       exchangeCount: out.exchanges.length,
       durationMs: out.durationMs,
+      ...(purpose ? { purpose } : {}),
     })
     return out
   } finally {
