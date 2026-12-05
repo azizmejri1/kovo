@@ -570,7 +570,15 @@ describe('R3-08 entry guard: host-minted-oracle-stamps', () => {
     const oracle = new HostMintedOracle()
     // BH2-01: host_evaluated_expression needs >=2 distinct host-minted challenges, so stamp two probes.
     const mint = (exchangeId: string) =>
-      oracle.mintExpressionChallenge('ssti', '*', { runId, origin, method: 'GET', route: '/render', param: 'q', armRole: 'probe', exchangeId })
+      oracle.mintExpressionChallenge('ssti', '*', {
+        runId,
+        origin,
+        method: 'GET',
+        route: '/render',
+        param: 'q',
+        armRole: 'probe',
+        exchangeId,
+      })
     const ch = mint('p1')
     const ch2 = mint('p2')
     const stampedProbe = (id: string, c: typeof ch) => ({
