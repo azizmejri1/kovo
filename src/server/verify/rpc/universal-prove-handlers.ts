@@ -447,7 +447,7 @@ function persistConfirmed(
       claimedDelta: reason,
     },
     verification: {
-      confirmed: true,
+      confirmed: rounds.every(r => r.verdict.confirmed),
       vulnClass,
       rule: `${last.verdict.oracleId}:${sub}`,
       reason,
