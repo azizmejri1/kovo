@@ -20,90 +20,61 @@
  * This module intentionally does not import replay-verifier, execution, store or broker internals
  * beyond the public `RequestBroker` / `Grant` seam. Impact semantics are shared with the replay
  * path through the pure `oracle-invariants` module, so both paths dismiss the same over-claims.
+ *
+ * Layout: `VerifyRpcServer` is the most-derived class of a base-first chain, one layer per module:
+ * `verify-rpc-session.ts` (state, socket lifecycle, framing, scrubbing) -> `verify-rpc-exchange.ts`
+ * (broker-routed http/http2/race) -> `verify-rpc-browser-oob.ts` (browser, OOB / tenancy canaries) ->
+ * `verify-rpc-crypto.ts` (hmac/hash/jwt derivations) -> `verify-rpc-transcript.ts` (host-signed
+ * transcript, verdict relays, prove host) -> this facade (op dispatch, request parsing, capability
+ * injection & seal, async polling, composite verify). Shared types live in `verify-rpc-types.ts`.
  */
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { chmodSync, chownSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { createServer } from 'node:http'
-import type { IncomingMessage, ServerResponse } from 'node:http'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { createHash, randomUUID } from 'node:crypto'
 import { BrokerApprovalRequired, BrokerDenied } from '../../boundary/transport/broker.ts'
-import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker, WireCredentialProvenance } from '../../boundary/transport/broker.ts'
+import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../../boundary/transport/broker.ts'
 import { EgressDeniedError } from '../../boundary/egress/gateway.ts'
-import { buildPersonaHeader, buildPersonaSecretNeedles } from '../../boundary/custody/vault.ts'
+import { buildPersonaSecretNeedles } from '../../boundary/custody/vault.ts'
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
-import { redact, type NamedSecret } from '../../redact.ts'
+import { redact } from '../../redact.ts'
+import type { NamedSecret } from '../../redact.ts'
 import {
-  EgressSanitizer, checkSealRateLimit, extractRequestEntityIds, normalizeDerivedSecretKind, resolveSealJsonPath, toPublicCapabilityMeta, validateCapabilitySealValue,
+  checkSealRateLimit, normalizeDerivedSecretKind, resolveSealJsonPath, toPublicCapabilityMeta,
+  validateCapabilitySealValue,
 } from '../../boundary/egress/sanitizer.ts'
-import { defaultRequestAdmissionEngine, type RequestAdmissionEngine } from '../../boundary/transport/request-admission.ts'
 import {
-  DerivedCapabilityVault, REDACTION_SENTINEL_RE, SEAL_FIELD_NOT_FOUND_ERROR, SEAL_REGEX_RETIRED_ERROR, awaitAsyncConvergence,
-  computeNonSecretLiteralHmac, consumeRunCompositeVerifyBudget, consumeRunSealBudget, formatDerivedHandle, hostHashDerive, isDerivedCapabilityHandle, resolveVerifyRpcScratchRoot,
+  SEAL_FIELD_NOT_FOUND_ERROR, SEAL_REGEX_RETIRED_ERROR, awaitAsyncConvergence, consumeRunCompositeVerifyBudget,
+  consumeRunSealBudget, formatDerivedHandle, isDerivedCapabilityHandle,
 } from '../../boundary/custody/derived.ts'
-import { resolveRunSafetyBudgets, type RunSafetyBudgets } from '../../run-safety-budgets.ts'
 import type {
-  AsyncPollProfile, CapabilityConsumptionAttestation, CapabilitySourceProvenance, HostHashAlg, HostHmacAlg, HostHmacEncoding, HostJwtAlg, InjectCapabilityTarget,
+  AsyncPollProfile, CapabilityConsumptionAttestation, CapabilitySourceProvenance, InjectCapabilityTarget,
 } from '../../boundary/custody/derived.ts'
-import {
-  resolveTranscriptReplayMode, signHostRecord, verifyHostRecordSignature, type CompositeReceiptVerification, type CompositeVerifyOptions, type HostAsyncPollRecord, type HostBrowserTrace,
-  type HostCryptoAttestation, type HostOobEvent, type HostSignableRecord, type HostSignedTranscript, type HostTranscriptEntry,
-} from '../../composite-receipt.ts'
-import { augmentCompositeReceiptWithAutoDag } from '../../composite-autodag.ts'; import { evaluatePolicyJudge } from '../../policy-judge.ts'; import { compileVerifyFixPredicate } from '../../verify-fix-predicate.ts'; import { HostFactLog, deriveAmbientAuthFromHeaders } from '../../host-fact-log.ts'
-import { defaultTerminalOracleRegistry, evaluateSingleHopProductionEnvelope, type TerminalOracleResult } from '../../terminal-oracle-registry.ts'
-import { isReadMethod, resolvePersonaIdentity, routeFamily } from '../../oracle-invariants.ts'
+import { resolveTranscriptReplayMode } from '../../composite-receipt.ts'
+import type { HostAsyncPollRecord, HostCryptoAttestation } from '../../composite-receipt.ts'
+import { isReadMethod, resolvePersonaIdentity } from '../../oracle-invariants.ts'
 import { extractSealMetadataHeaders } from '../../own-org-terminal-guard.ts'
 import { serverBoundGrantTenant } from '../../v8-oracle-families.ts'
-import type { ImpactStep, RoleName } from '../../oracle-invariants.ts'
 import {
-  buildHostAuthPlacement, compileAsyncMatchPredicate,
-  consumeRunAsyncPollAttemptBudget, consumeRunAsyncPollCallBudget, evaluateAsyncMatchPredicate,
-  parseCapabilityArg, parseVerifyAuthMutation, resolvePersonaAuthKind, resolveScopedBrowserDriverForVerify,
-  sanitizeWorkerFacingObject, type HostAuthPlacement, type ParsedCapabilityArg,
+  compileAsyncMatchPredicate, consumeRunAsyncPollAttemptBudget, consumeRunAsyncPollCallBudget,
+  evaluateAsyncMatchPredicate, parseCapabilityArg, parseVerifyAuthMutation, resolvePersonaAuthKind,
 } from '../script/verify-support.ts'
-import { computeWorkerVisibleBodyDigest } from '../../kernel/support/structural-diff.ts'
-
-declare module '../../verify-claims.ts' {
-  interface VerifyTranscriptRequest {
-    /** R3-H-5: Explicit host-derived wire credential placement stamped from injection + wire provenance. */
-    credentialPlacement?: HostAuthPlacement
-    /** H-14 / R3-H-5: Broker-observed non-secret wire credential provenance. */
-    wireCredentialProvenance?: WireCredentialProvenance
-  }
-}
-import {
-  VERIFY_RPC_CONTAINER_DIR,
-  VERIFY_RPC_SOCKET_NAME,
-  VERIFY_RPC_TOKEN_NAME,
-  VERIFY_RPC_CONTEXT_NAME,
-  VERIFY_RPC_SOCKET_ENV,
-  VERIFY_RPC_TOKEN_ENV,
-  VERIFY_RPC_CONTEXT_ENV,
-  VERIFY_RPC_HEADER,
-  VERIFY_NONCE_HEADER,
-  TranscriptStore,
-  asRecord,
-  evaluateJsonPath,
-  sameSiteFromRecord,
-} from '../../verify-claims.ts'
+import type { ParsedCapabilityArg } from '../script/verify-support.ts'
+import { asRecord, evaluateJsonPath } from '../../verify-claims.ts'
 import type {
-  VerifyTranscriptRequest,
-  VerifyTranscriptRecord,
-  VerifyClaim,
-  VerifyCanaryBroker,
-  VerifyOobPromotionView,
+  TranscriptStore, VerifyTranscriptRequest, VerifyTranscriptRecord, VerifyClaim,
 } from '../../verify-claims.ts'
 import {
-  handleProveAccessBoundary, handleProvePersistedMutation, handleProveDifferential,
-  handleProveOob, handleProveRace, handleProveInjection, handleProveSignedUrlMint,
+  handleProveAccessBoundary, handleProvePersistedMutation, handleProveDifferential, handleProveOob, handleProveRace,
+  handleProveInjection, handleProveSignedUrlMint,
 } from '../../verify-prove-handlers.ts'
-import type { ProveHandlerHost, ProveHttpExchangeResult, ProveHttpExchangeStamps } from '../../verify-prove-handlers.ts'
-import { buildLocalAttemptFactory } from '../script/verify-runner.ts'; import { mintTenancyCanaryIntoLedger } from '../inline/live-tenancy-verifier.ts'
+import type { ProveHttpExchangeResult } from '../../verify-prove-handlers.ts'
+import { buildLocalAttemptFactory } from '../script/verify-runner.ts'
 import type { LocalAttemptFactoryBaseOptions } from '../script/verify-runner.ts'
 import { normalizeSessionGroupRole, SESSION_GROUP_ROLE_HINT } from './session-group-role.ts'
+import type { VerifyRpcSessionOptions, RpcPayload, AuthCapabilityActor } from './verify-rpc-types.ts'
+import { VERIFY_RPC_SDK_VERSION } from './verify-rpc-session.ts'
+import { CAP_BODY_KEY_RE, CAP_BODY_FORBIDDEN_KEYS, isJsonObject } from './verify-rpc-exchange.ts'
+import { VerifyRpcTranscriptBase } from './verify-rpc-transcript.ts'
 
-export const VERIFY_RPC_SDK_VERSION = 'kovo_verify/v8'
-export const VERIFY_SDK_HEADER = 'x-kovo-sdk-version'
+export { VERIFY_RPC_SDK_VERSION, VERIFY_SDK_HEADER } from './verify-rpc-session.ts'
 export {
   VERIFY_RPC_CONTAINER_DIR,
   VERIFY_RPC_SOCKET_NAME,
@@ -164,116 +135,11 @@ export type {
   RunCandidateLocallyOptions,
 } from '../script/verify-runner.ts'
 
-const MAX_RPC_BODY_BYTES = 4 * 1024 * 1024
 const MAX_PATH_LENGTH = 8192
 const MAX_HEADERS = 64
 const MAX_HEADER_VALUE = 4096
 
-// ---------------------------------------------------------------------------
-// RPC server
-// ---------------------------------------------------------------------------
-
-export interface VerifyBrowserRequest {
-  url: string
-  origin: string
-  personaHandle: string | null
-  /** Injected host-side; never echoed to the script. */
-  headers: Record<string, string>
-  waitForSelector?: string
-  timeoutMs: number
-}
-
-export interface VerifyBrowserResult {
-  status: number
-  url: string
-  html: string
-  title?: string
-  /** Sentinels the *host-controlled* browser observed (e.g. an executed `alert`). */
-  executedSentinels?: string[]
-}
-
-export interface VerifyBrowserDriver {
-  open(request: VerifyBrowserRequest, signal: AbortSignal): Promise<VerifyBrowserResult>
-}
-
-export interface VerifyRpcSessionOptions {
-  /** RequestBroker is used for the HTTP path (scope, approvals, credentials, redaction). */
-  broker: RequestBroker
-  grant: Grant
-  runId: string
-  assignmentId: string
-  /** Fresh per attempt; echoed by the SDK and required on every RPC call. */
-  nonce?: string
-  /** Origins advertised to the script (absolute URLs are still re-checked by the grant). */
-  targetOrigins?: string[]
-  browser?: VerifyBrowserDriver
-  canary?: VerifyCanaryBroker
-  hostMintLedger?: Parameters<typeof mintTenancyCanaryIntoLedger>[2] // run-scoped `kovo_tc_` tenancy-canary mint ledger (`mint_tenancy_canary`); session-local when omitted
-  /** Host directory holding the socket, token and context. Created when omitted. */
-  hostDir?: string
-  maxRpcBodyBytes?: number
-  /** Optional timeout for a single HTTP/h2/browser call. */
-  callTimeoutMs?: number
-  /** Optional shared per-run DerivedCapabilityVault; a fresh run-scoped vault is created when omitted. */
-  capabilityVault?: DerivedCapabilityVault
-  /** Optional 0600 file path for DerivedCapabilityVault persistence when capabilityVault is omitted. */
-  capabilityPersistPath?: string
-  /** Host-enforced CompositeProofReceipt verification options (never overridable by RPC callers). */
-  compositeVerifyOptions?: Omit<CompositeVerifyOptions, 'signingKey'>
-  /** Maximum `capability.seal` attempts allowed per exchangeId (default 12, C-3 anti-oracle cap). */
-  maxSealsPerExchange?: number
-  /** Maximum `capability.seal` / crypto derivation calls allowed across the entire run (default 4096). */
-  maxSealsPerRun?: number
-  /** Maximum `capability.seal` calls allowed per (origin+path+persona) endpoint per run (default 256). */
-  maxSealsPerEndpoint?: number
-  /** Maximum `composite.verify` RPC calls allowed across the entire run (default from RunSafetyBudgets). */
-  maxCompositeVerifiesPerRun?: number
-  /** Maximum `async.awaitResult` RPC calls allowed across the entire run (R3-H-2). */
-  maxAsyncPollCallsPerRun?: number
-  /** Maximum `async.awaitResult` individual poll attempts allowed across the entire run (R3-H-2). */
-  maxAsyncPollAttemptsPerRun?: number
-  /** Optional unified RunSafetyBudgets policy overrides resolved via `resolveRunSafetyBudgets`. */
-  safetyBudgets?: Partial<RunSafetyBudgets>
-  /** Canonical request admission engine (defaults to the broker's engine). */
-  admissionEngine?: RequestAdmissionEngine
-}
-
-interface RpcPayload {
-  op?: string
-  args?: Record<string, unknown>
-}
-
-interface AuthCapabilityActor {
-  handle: string
-  roleLabel: string | null
-  role: RoleName | null
-  tenant: string | null
-}
-
-interface HostExchangeProvenance {
-  timestampMs: number
-  emittedCapabilities: Set<string>
-  observedResponseDigests: Set<string>
-  consumedCapabilities: Set<string>
-  injectedRequestDigests: Set<string>
-  cryptoAttestations: HostCryptoAttestation[]
-  entityId?: string
-  correlationIds: Set<string>
-  evidenceRole?: string
-  cleanSession?: boolean
-  replayAttempt?: 'mode_a' | 'ablation_control' | 'primary'
-  rawRequestBody?: string
-  rawRequestOrigin?: string
-  rawRequestParts?: string[]
-  kernelPathAndQuery?: string
-  kernelRequestHeaders?: Record<string, string>
-  kernelRequestBody?: string
-  authCapabilityActor?: AuthCapabilityActor
-  wireCredentialProvenance?: WireCredentialProvenance
-  authPlacement?: HostAuthPlacement
-  carrierText?: string
-  raceBatchId?: string
-}
+export type { VerifyBrowserRequest, VerifyBrowserResult, VerifyBrowserDriver, VerifyRpcSessionOptions } from './verify-rpc-types.ts'
 
 const BROKER_FORBIDDEN_CALLER_HEADER_RE = /^(?:authorization|proxy-authorization|cookie)$/i
 const AUTH_CAP_HEADER_RE = /^(?:authorization|proxy-authorization|cookie|x-api-key|x-auth-token|x-access-token|x-session-token|api-key|x-token|x-scim-token)$/i
@@ -289,8 +155,7 @@ function setHeaderCI(map: Record<string, string>, name: string, value: string): 
   }
   map[name] = value
 }
-const hasInlineCapCandidate = (text: string): boolean => text.includes('cap:') || /cap%3a/i.test(text), cryptoCapArg = (v: unknown): string => typeof v === 'string' ? v.trim() : isJsonObject(v) && typeof v.handle === 'string' ? v.handle.trim() : '', cryptoArgKeys = (a: Record<string, unknown>): string => Object.keys(a).slice(0, 16).map(k => k.replace(/[^\w.-]/g, '').slice(0, 32)).filter(Boolean).join(', ') || 'none'
-const CAP_BODY_KEY_RE = /^[A-Za-z0-9_-]{1,64}$/, CAP_BODY_FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']), isJsonObject = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === 'object' && !Array.isArray(v)
+const hasInlineCapCandidate = (text: string): boolean => text.includes('cap:') || /cap%3a/i.test(text)
 /** `target: 'json' | 'body'` field path: `token`, `$.token`, `a.b`, `$.a.b` → validated object-key segments (no brackets/wildcards/empty segments/prototype keys). */
 function parseCapBodyPath(raw: unknown): string[] {
   const s = typeof raw === 'string' ? raw.trim() : '', segs = (s.startsWith('$.') ? s.slice(2) : s).split('.')
@@ -301,18 +166,6 @@ function parseCapBodyPath(raw: unknown): string[] {
   if (query === undefined || query === null || typeof path !== 'string' || isDerivedCapabilityHandle(path.trim())) return path; if (!isJsonObject(query)) throw new Error('query must be a plain object of string/number/boolean values (or arrays of them).')
   const qs = new URLSearchParams(); for (const [k, v] of Object.entries(query)) for (const item of Array.isArray(v) ? v : [v]) { if (!['string', 'number', 'boolean'].includes(typeof item)) throw new Error('query values must be strings, numbers, booleans, or arrays of them.'); qs.append(k, String(item)) }; const enc = qs.toString(); return enc ? `${path}${path.includes('?') ? '&' : '?'}${enc}` : path
 }
-/** Locate a literal host redaction sentinel the worker copied into its own request (json field / body / header / query / path); null when absent. */ function findRedactedSentinel(args: Record<string, unknown>): { location: string; target: 'json' | 'header' | 'url' | null; field: string | null } | null {
-  const walk = (n: unknown, at: string[], d: number): string[] | null => { if (typeof n === 'string') return REDACTION_SENTINEL_RE.test(n) ? at : null; if (d > 16 || !n || typeof n !== 'object') return null; for (const [k, v] of Object.entries(n)) { const hit = walk(v, [...at, k], d + 1); if (hit) return hit } return null }
-  let doc: unknown = args.json; if (doc === undefined && typeof args.body === 'string' && /^\s*[[{]/.test(args.body)) try { doc = JSON.parse(args.body) } catch { doc = undefined }
-  const jsonHit = doc !== null && typeof doc === 'object' ? walk(doc, [], 0) : null, objPath = (segs: string[]) => (segs.length > 0 && segs.every(g => CAP_BODY_KEY_RE.test(g) && !CAP_BODY_FORBIDDEN_KEYS.has(g)) ? segs.join('.') : null)
-  if (jsonHit) return { location: ['json', ...jsonHit].join('.'), target: 'json', field: Array.isArray(doc) ? null : objPath(jsonHit) }; if (typeof args.body === 'string' && REDACTION_SENTINEL_RE.test(args.body)) return { location: 'body', target: null, field: null }
-  for (const [loc, target, v] of [['headers', 'header', args.headers], ['query', 'url', args.query]] as const) { const hit = walk(v, [], 0); if (hit) return { location: [loc, ...hit].join('.'), target, field: hit[0] ?? null } }
-  const path = [args.path, args.pathAndQuery, args.url].find((v): v is string => typeof v === 'string') ?? ''; return REDACTION_SENTINEL_RE.test(path.replace(/%5B/gi, '[').replace(/%5D/gi, ']').replace(/%3A/gi, ':')) ? { location: 'path', target: null, field: null } : null
-}
-/** Actionable, non-breaking `redactedSentinelWarning` for an http.send whose request carried a redaction placeholder instead of the real value. */ function formatRedactedSentinelWarning(hit: { location: string; target: 'json' | 'header' | 'url' | null; field: string | null }): string {
-  const safe = (v: string) => v.replace(/[^\w.$-]/g, '_').slice(0, 96), f = safe(hit.field ?? '<field>'), carrier = hit.target === 'header' ? `{ capability: { handle, target: 'header', headerName: '${f}' } }` : hit.target === 'url' ? `{ capability: { handle, target: 'url', queryParam: '${f}' } }` : `{ capability: { handle, target: 'json', bodyField: '${f}' } }`
-  return `Request contained a redacted response placeholder ([redacted:...]) at ${safe(hit.location)}; the target received the placeholder text, not the real value. Seal the field from the prior hop with ctx.seal_capability({ exchangeId: <prior exchange>, jsonPath: '$.<field>', slot: '<name>' }) and pass ${carrier} (or interpolate the cap:... handle).`
-}
 /** Whole-body JSON → `[doc]`; otherwise SSE (`text/event-stream`, or empty mediaType with `data:` lines) → bounded JSON `data:` frames in order (non-SSE content-types rejected; comments/event/id/retry/`[DONE]` ignored). */
 function parseJsonOrSseFrames(body: string, mediaType: string): unknown[] {
   const c = body.replace(/^\uFEFF/, ''), mt = mediaType.split(';', 1)[0]?.trim() ?? '', out: unknown[] = []
@@ -321,232 +174,27 @@ function parseJsonOrSseFrames(body: string, mediaType: string): unknown[] {
   return out
 }
 
-export class VerifyRpcServer {
-  readonly nonce: string
-  readonly transcript: TranscriptStore
-  readonly capabilityVault: DerivedCapabilityVault
-  readonly safetyBudgets: RunSafetyBudgets
-  private readonly options: VerifyRpcSessionOptions
-  private readonly admissionEngine: RequestAdmissionEngine
-  private readonly compositeSigningKey: string
-  private readonly egress: EgressSanitizer
-  private readonly kernelSanitizer: EgressSanitizer
-  private readonly rawBodies = new Map<string, string>()
-  private readonly rawResponseHeaders = new Map<string, Record<string, string>>()
-  private readonly exchangeProvenance = new Map<string, HostExchangeProvenance>()
-  private readonly hmacDerivations = new Map<string, HostCryptoAttestation>()
-  private readonly jwtDerivations = new Map<string, HostCryptoAttestation>()
-  private readonly asyncPollRecords = new Map<string, HostAsyncPollRecord>()
-  private readonly mutatedSessions = new Set<string>()
-  private readonly mutatedSessionEntities = new Set<string>()
-  private readonly mutatedSessionRoutes = new Set<string>()
-  private readonly mintedCanaries = new Map<string, { token: string; canaryId: string; runId: string; attemptId: string; mintedAtMs: number }>(); private readonly sessionMintLedger: NonNullable<VerifyRpcSessionOptions['hostMintLedger']> = []
-  private readonly sessionOobSubscriptions = new Map<string, { token: string; canaryId: string }>()
-  private readonly bufferedOobPromotions: VerifyOobPromotionView[] = []
-  private readonly sealAttemptsByExchange = new Map<string, number>()
-  private readonly sessionSealedHandles = new Set<string>()
-  private readonly pendingHandlers = new Set<Promise<void>>()
-  private readonly sessionAbort = new AbortController()
-  private totalSealAttempts = 0
-  private lastHostTsMs = 0
-  private server: ReturnType<typeof createServer> | null = null
-  private hostDirValue = ''
-  private socketPathValue = ''
-  private tokenValue = ''
-  private started = false
-  private closePromise: Promise<void> | null = null
+// ---------------------------------------------------------------------------
+// RPC server
+// ---------------------------------------------------------------------------
 
+export class VerifyRpcServer extends VerifyRpcTranscriptBase {
   constructor(options: VerifyRpcSessionOptions) {
-    this.options = options
-    this.admissionEngine = options.admissionEngine
-      ?? (typeof options.broker?.getAdmissionEngine === 'function' ? options.broker.getAdmissionEngine() : defaultRequestAdmissionEngine)
-    this.nonce = options.nonce ?? randomBytes(12).toString('hex')
-    this.transcript = new TranscriptStore(undefined, { runId: options.runId })
-    this.compositeSigningKey = randomBytes(32).toString('hex')
-    const safeRunId = /^[A-Za-z0-9._-]{1,128}$/.test(options.runId)
-      ? options.runId
-      : options.runId.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 128) || 'run'
-    this.safetyBudgets = resolveRunSafetyBudgets({
-      overrides: {
-        ...options.safetyBudgets,
-        ...(options.maxSealsPerRun !== undefined ? { maxSealsPerRun: options.maxSealsPerRun } : {}),
-        ...(options.maxSealsPerEndpoint !== undefined ? { maxSealsPerEndpoint: options.maxSealsPerEndpoint } : {}),
-        ...(options.maxCompositeVerifiesPerRun !== undefined ? { maxCompositeVerifiesPerRun: options.maxCompositeVerifiesPerRun } : {}),
-      },
-    })
-    this.capabilityVault = options.capabilityVault ?? new DerivedCapabilityVault({
-      runId: safeRunId,
-      maxEntries: this.safetyBudgets.maxVaultEntries,
-      maxSealAttempts: this.safetyBudgets.maxSealAttempts,
-      ...(options.capabilityPersistPath ? { persistPath: options.capabilityPersistPath } : {}),
-    })
     const getKernelSecrets = (): NamedSecret[] => {
       const out: NamedSecret[] = []
-      if (this.options.grant.personas) {
-        out.push(...buildPersonaSecretNeedles(this.options.grant.personas, {
+      if (options.grant.personas) {
+        out.push(...buildPersonaSecretNeedles(options.grant.personas, {
           placeholderFor: persona => `[redacted:${persona.handle}]`,
         }))
       }
-      if (this.options.grant.secrets) out.push(...this.options.grant.secrets)
-      if (typeof this.options.broker.getRegisteredSecrets === 'function') out.push(...this.options.broker.getRegisteredSecrets())
+      if (options.grant.secrets) out.push(...options.grant.secrets)
+      if (typeof options.broker.getRegisteredSecrets === 'function') out.push(...options.broker.getRegisteredSecrets())
       return out
     }
-    this.kernelSanitizer = new EgressSanitizer({ secrets: getKernelSecrets })
-    this.egress = new EgressSanitizer({ secrets: getKernelSecrets, capabilityVaults: [this.capabilityVault] })
+    super(options, getKernelSecrets)
   }
 
-  private nextHostTimestampMs(): number {
-    const now = Date.now()
-    this.lastHostTsMs = now >= this.lastHostTsMs ? now : this.lastHostTsMs
-    return this.lastHostTsMs
-  }
-
-  private getOrCreateProvenance(exchangeId: string, timestampMs?: number): HostExchangeProvenance {
-    let prov = this.exchangeProvenance.get(exchangeId)
-    if (!prov) {
-      prov = {
-        timestampMs: timestampMs ?? this.nextHostTimestampMs(),
-        emittedCapabilities: new Set<string>(),
-        observedResponseDigests: new Set<string>(),
-        consumedCapabilities: new Set<string>(),
-        injectedRequestDigests: new Set<string>(),
-        cryptoAttestations: [],
-        correlationIds: new Set<string>(),
-      }
-      this.exchangeProvenance.set(exchangeId, prov)
-    }
-    return prov
-  }
-
-  get hostDir(): string { return this.hostDirValue }
-  get socketPath(): string { return this.socketPathValue }
-  get token(): string { return this.tokenValue }
-
-  /** Environment + mount descriptor handed to the worker container. */
-  mount(): { hostDir: string; socketPath: string; containerDir: string; socketEnv: string; tokenEnv: string; contextEnv: string } {
-    return {
-      hostDir: this.hostDirValue,
-      socketPath: this.socketPathValue,
-      containerDir: VERIFY_RPC_CONTAINER_DIR,
-      socketEnv: `${VERIFY_RPC_SOCKET_ENV}=${VERIFY_RPC_CONTAINER_DIR}/${VERIFY_RPC_SOCKET_NAME}`,
-      tokenEnv: `${VERIFY_RPC_TOKEN_ENV}=${VERIFY_RPC_CONTAINER_DIR}/${VERIFY_RPC_TOKEN_NAME}`,
-      contextEnv: `${VERIFY_RPC_CONTEXT_ENV}=${VERIFY_RPC_CONTAINER_DIR}/${VERIFY_RPC_CONTEXT_NAME}`,
-    }
-  }
-
-  async start(): Promise<this> {
-    if (this.started) return this
-    const hostUid = typeof process.getuid === 'function' ? process.getuid() : -1
-    const ownerOnly = hostUid === 10001 || hostUid === 0
-    const dirMode = ownerOnly ? 0o700 : 0o750
-    const fileMode = ownerOnly ? 0o600 : 0o640
-    const sockMode = ownerOnly ? 0o600 : 0o660
-    const configured = this.options.hostDir
-    if (configured) {
-      mkdirSync(configured, { recursive: true, mode: dirMode })
-      this.hostDirValue = configured
-    } else {
-      const scratchRaw = resolveVerifyRpcScratchRoot()
-      if (scratchRaw) {
-        const scratchRoot = resolve(scratchRaw)
-        if (scratchRoot === '/') throw new Error('KOVO_CONTAINER_SCRATCH_DIR must not be root "/".')
-        mkdirSync(scratchRoot, { recursive: true, mode: dirMode })
-        this.hostDirValue = mkdtempSync(join(scratchRoot, 'kovo-verify-rpc-'))
-      } else {
-        const tmpfsBase = existsSync('/dev/shm') ? '/dev/shm' : tmpdir()
-        try { this.hostDirValue = mkdtempSync(join(tmpfsBase, 'kovo-verify-rpc-')) } catch { this.hostDirValue = mkdtempSync(join(tmpdir(), 'kovo-verify-rpc-')) }
-      }
-    }
-    // Group-scoped (0750/0640/0660 paired with container --group-add <hostGid>) or owner-only
-    // (0700/0600 when UID 10001/0): eliminates world-readable/writable modes while bypassing umask 0077.
-    chmodSync(this.hostDirValue, dirMode)
-    if (hostUid === 0) { try { chownSync(this.hostDirValue, 10001, 10001) } catch { /* non-fatal */ } }
-    this.socketPathValue = join(this.hostDirValue, VERIFY_RPC_SOCKET_NAME)
-    this.tokenValue = randomBytes(24).toString('hex')
-    const tokenPath = join(this.hostDirValue, VERIFY_RPC_TOKEN_NAME)
-    writeFileSync(tokenPath, this.tokenValue + '\n', { mode: fileMode })
-    chmodSync(tokenPath, fileMode)
-    if (hostUid === 0) { try { chownSync(tokenPath, 10001, 10001) } catch { /* non-fatal */ } }
-    const context = {
-      nonce: this.nonce,
-      runId: this.options.runId,
-      assignmentId: this.options.assignmentId,
-      targetOrigins: this.options.targetOrigins ?? [],
-      sdkVersion: VERIFY_RPC_SDK_VERSION,
-    }
-    const contextPath = join(this.hostDirValue, VERIFY_RPC_CONTEXT_NAME)
-    writeFileSync(contextPath, JSON.stringify(context, null, 2), { mode: fileMode })
-    chmodSync(contextPath, fileMode)
-    if (hostUid === 0) { try { chownSync(contextPath, 10001, 10001) } catch { /* non-fatal */ } }
-
-    const server = createServer((req, res) => { const p = this.handle(req, res).finally(() => { this.pendingHandlers.delete(p) }); this.pendingHandlers.add(p) })
-    server.on('clientError', (_err, socket) => { try { socket.destroy() } catch { /* ignore */ } })
-    await new Promise<void>((resolve, reject) => {
-      const onError = (err: Error) => { server.off('listening', onListening); reject(err) }
-      const onListening = () => { server.off('error', onError); resolve() }
-      server.once('error', onError); server.once('listening', onListening); server.listen(this.socketPathValue)
-    })
-    chmodSync(this.socketPathValue, sockMode)
-    if (hostUid === 0) { try { chownSync(this.socketPathValue, 10001, 10001) } catch { /* non-fatal */ } }
-    this.server = server; this.started = true; return this
-  }
-
-  async drainPending(timeoutMs = 500): Promise<number> {
-    if (this.pendingHandlers.size === 0) return 0
-    await Promise.race([Promise.allSettled([...this.pendingHandlers]), new Promise<void>(r => setTimeout(r, timeoutMs))])
-    return this.pendingHandlers.size
-  }
-
-  close(): Promise<void> {
-    if (this.closePromise) return this.closePromise
-    this.sessionAbort.abort(new Error('Verification RPC session closed.'))
-    const server = this.server; this.server = null
-    return (this.closePromise = (async () => {
-      if (server) { server.closeAllConnections?.(); await new Promise<void>(resolve => server.close(() => resolve())) }
-      if (this.pendingHandlers.size > 0) await Promise.allSettled([...this.pendingHandlers])
-      try { rmSync(this.hostDirValue, { recursive: true, force: true }) } catch { /* ignore */ }
-    })())
-  }
-
-  private async handle(req: IncomingMessage, res: ServerResponse) {
-    const reply = (status: number, body: unknown) => {
-      if (res.writableEnded || res.destroyed) return
-      const text = JSON.stringify(body)
-      res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(text) }); res.end(text)
-    }
-    if (this.sessionAbort.signal.aborted) return reply(503, { ok: false, error: 'Verification RPC session closed.' })
-    if (req.method !== 'POST' || (req.url ?? '') !== '/rpc') return reply(404, { ok: false, error: 'Unknown verification RPC endpoint.' })
-    const expectedToken = Buffer.from(this.tokenValue), providedBuf = Buffer.from(String(req.headers[VERIFY_RPC_HEADER] ?? ''))
-    if (providedBuf.length !== expectedToken.length || !timingSafeEqual(providedBuf, expectedToken)) {
-      return reply(403, { ok: false, error: 'Invalid verification RPC capability.' })
-    }
-    const nonce = String(req.headers[VERIFY_NONCE_HEADER] ?? '')
-    if (nonce !== this.nonce) {
-      return reply(403, { ok: false, error: 'Stale verification nonce; scripts must run inside a fresh attempt session.' })
-    }
-    const providedSdk = req.headers[VERIFY_SDK_HEADER]
-    if (providedSdk !== undefined && String(providedSdk).trim() !== VERIFY_RPC_SDK_VERSION) return reply(403, { ok: false, error: `Verification SDK version mismatch: expected ${VERIFY_RPC_SDK_VERSION}, got ${String(providedSdk).trim() || '<empty>'}.` })
-    const limit = this.options.maxRpcBodyBytes ?? MAX_RPC_BODY_BYTES
-    let body = ''
-    try {
-      for await (const chunk of req) {
-        body += chunk
-        if (Buffer.byteLength(body) > limit) return reply(413, { ok: false, error: 'Verification RPC payload exceeds the limit.' })
-      }
-    } catch {
-      return reply(400, { ok: false, error: 'Verification RPC payload could not be read.' })
-    }
-    let payload: RpcPayload
-    try { payload = JSON.parse(body) as RpcPayload } catch { return reply(400, { ok: false, error: 'Invalid JSON RPC payload.' }) }
-    try {
-      const result = await this.dispatch(payload, nonce)
-      return reply(200, { ok: true, result })
-    } catch (error) {
-      return reply(200, { ok: false, error: this.scrub(error instanceof Error ? error.message : 'Verification RPC failed.').slice(0, 600) })
-    }
-  }
-
-  private async dispatch(payload: RpcPayload, nonce: string): Promise<unknown> {
+  protected async dispatch(payload: RpcPayload, nonce: string): Promise<unknown> {
     const op = payload.op
     const args = asRecord(payload.args) ?? {}
     if (op === 'hello') {
@@ -576,52 +224,9 @@ export class VerifyRpcServer {
     throw new Error(`Unsupported verification RPC operation: ${safeOp}`)
   }
 
-  private handleTranscript(args: Record<string, unknown>): unknown {
-    const action = typeof args.action === 'string' ? args.action : 'list'
-    if (action === 'get') {
-      const id = typeof args.exchangeId === 'string' ? args.exchangeId : ''
-      const record = this.transcript.get(id)
-      if (!record) throw new Error('Unknown exchange id.')
-      const rawBody = this.rawBodies.get(id) ?? this.transcript.body(id)
-      const respDig = rawBody !== undefined ? this.workerBodyDigest(rawBody) : null
-      const rawReqBody = this.exchangeProvenance.get(id)?.rawRequestBody ?? this.transcript.requestBody(id)
-      const reqDig = rawReqBody !== undefined ? this.workerBodyDigest(rawReqBody) : null
-      // R3-H-2 / R4-H-4: Worker-facing request & response bodySha256/bodyBytes reflect ONLY worker-visible scrubbed bodies.
-      const safeRecord = {
-        ...record,
-        ...(record.request && reqDig ? { request: { ...record.request, bodySha256: reqDig.bodySha256, bodyBytes: reqDig.bodyBytes } } : {}),
-        ...(record.response && respDig ? { response: { ...record.response, bodySha256: respDig.bodySha256, bodyBytes: respDig.bodyBytes } } : {}),
-      }
-      return this.scrubRecord({
-        record: safeRecord,
-        body: respDig ? respDig.scrubbedBody : null,
-        digest: this.transcript.digest(),
-        signaturesValid: this.transcript.verifySignatures(),
-      })
-    }
-    if (action === 'digest') {
-      return { digest: this.transcript.digest(), signaturesValid: this.transcript.verifySignatures(), count: this.transcript.size }
-    }
-    return this.scrubRecord({
-      exchanges: this.transcript.summaries(),
-      digest: this.transcript.digest(),
-      signaturesValid: this.transcript.verifySignatures(),
-      nonce: this.nonce,
-      runId: this.options.runId,
-    })
-  }
-
-  private scopeOrigin(raw: unknown): { origin: string; url: URL } {
-    const requested = typeof raw === 'string' && raw.length > 0
-      ? raw
-      : this.options.targetOrigins?.[0]
-    if (!requested) throw new Error('No target origin is configured for this verification session.')
-    const decision = this.admissionEngine.admitOrigin(requested, this.options.grant)
-    if (!decision.allowed || !decision.normalizedOrigin || !decision.parsedUrl) throw new Error(decision.reason)
-    return { origin: decision.normalizedOrigin, url: decision.parsedUrl }
-  }
-
-  private parseHttpArgs(args: Record<string, unknown>): { brokerRequest: BrokerHttpRequest; requestMeta: VerifyTranscriptRequest; liftedCap: ParsedCapabilityArg | null } {
+  protected parseHttpArgs(args: Record<string, unknown>): {
+    brokerRequest: BrokerHttpRequest; requestMeta: VerifyTranscriptRequest; liftedCap: ParsedCapabilityArg | null
+  } {
     let originArg = args.origin
     let rawPathInput = args.path ?? args.pathAndQuery ?? args.endpoint
     if (rawPathInput === undefined && typeof args.url === 'string' && args.url.trim()) {
@@ -697,29 +302,6 @@ export class VerifyRpcServer {
     }
   }
 
-  private scrub(text: string): string { return this.egress.redactText(text, 'worker_rpc') }
-  private workerBodyDigest(rawBody: string | null | undefined) { return computeWorkerVisibleBodyDigest(rawBody, text => redact(this.scrub(text))) }
-  private scrubRecord<T>(value: T): T { return sanitizeWorkerFacingObject(this.egress.sanitizeValue(value, 'worker_rpc'), this.compositeSigningKey) }
-
-  // R3-C-3: Kernel request plane uses exact host/persona/grant secret scrubbing ONLY — zero heuristic key-name redaction so secret-named query/body echoes cannot bypass anti-reflection.
-  private scrubKernel(text: string): string { return this.kernelSanitizer.redactSecrets(text) }
-  private scrubKernelHeaderMap(headers: Record<string, string>): Record<string, string> { return Object.fromEntries(Object.entries(headers).map(([k, v]) => [k, this.scrubKernel(v)])) }
-
-  private resolveImmutableSlot(hopReceiptId: string, requestedSlot: string): string {
-    const baseHandle = `cap:hop_${hopReceiptId}:${requestedSlot}`
-    if (this.sessionSealedHandles.has(baseHandle)) {
-      throw new Error(`Capability handle "${baseHandle}" is immutable and already sealed in this session; choose a distinct hopReceiptId or slot.`)
-    }
-    if (!this.capabilityVault.hasEverSealed(baseHandle)) return requestedSlot
-    const suffix = this.nonce.replace(/[^A-Za-z0-9]/g, '').slice(0, 6) || randomBytes(3).toString('hex')
-    let candidate = `${requestedSlot.slice(0, 56)}_${suffix}`
-    let attempt = 2
-    while (this.capabilityVault.hasEverSealed(`cap:hop_${hopReceiptId}:${candidate}`)) {
-      candidate = `${requestedSlot.slice(0, 52)}_${suffix}_${attempt++}`
-    }
-    return candidate
-  }
-
   private inferCapabilityTarget(cap: ParsedCapabilityArg): InjectCapabilityTarget {
     if (cap.target) return cap.target
     if (cap.headerName) return 'header'
@@ -733,7 +315,7 @@ export class VerifyRpcServer {
   }
 
   /** Capability arg → `ParsedCapabilityArg`; `target: 'json' | 'body'` validated here; raw control chars and blank/missing `header` names fail closed. */
-  private parseCapArg(args: Record<string, unknown>): (ParsedCapabilityArg & { bodyPath?: string[] }) | null {
+  protected parseCapArg(args: Record<string, unknown>): (ParsedCapabilityArg & { bodyPath?: string[] }) | null {
     const obj = asRecord(args.capability), t = obj?.target ?? args.capabilityTarget ?? args.capability_target, isBody = t === 'json' || t === 'body', hnRaw = obj?.headerName ?? obj?.header_name ?? args.capabilityHeaderName ?? args.capability_header_name; if ([obj?.headerName, obj?.header_name, args.capabilityHeaderName, args.capability_header_name].some(v => typeof v === 'string' && /[\x00-\x1f\x7f]/.test(v))) throw new Error('Invalid capability headerName: control characters are forbidden.')
     const bodyPath = isBody && args.capability != null ? parseCapBodyPath(obj?.bodyField ?? obj?.jsonPath ?? args.capabilityBodyField ?? args.capabilityJsonPath) : undefined, { target: _t, ...rest } = obj ?? {}, cap = parseCapabilityArg(isBody ? { ...args, capability: obj ? rest : args.capability, capabilityTarget: undefined, capability_target: undefined } : args)
     if (cap && !bodyPath && this.inferCapabilityTarget(cap) === 'header' && ((typeof hnRaw === 'string' && !hnRaw.trim()) || (!cap.headerName && !this.capabilityVault.getMeta(cap.handle)?.defaultHeaderName))) throw new Error('capability target "header" requires headerName (an HTTP header token, e.g. "X-Api-Key"): pass { handle, target: "header", headerName } or capabilityHeaderName, or seal with defaultHeaderName.')
@@ -762,7 +344,7 @@ export class VerifyRpcServer {
     return { rawValue, attestation: injected.attestation }
   }
 
-  private applyCapabilityInjection(
+  protected applyCapabilityInjection(
     brokerRequest: BrokerHttpRequest, requestMeta: VerifyTranscriptRequest, cap: (ParsedCapabilityArg & { bodyPath?: string[] }) | null,
   ): {
     brokerRequest: BrokerHttpRequest; grant: Grant; requestMeta: VerifyTranscriptRequest
@@ -1060,103 +642,7 @@ export class VerifyRpcServer {
     }
   }
 
-  private detectCryptoAttestationsForRequest(
-    brokerRequest: BrokerHttpRequest,
-    consumedCapabilityIds: readonly string[],
-    injectedHeaders: Record<string, string>,
-  ): HostCryptoAttestation[] {
-    const matched: HostCryptoAttestation[] = []
-    const seen = new Set<string>()
-    const add = (att: HostCryptoAttestation) => {
-      const key = `${att.derivedFromCapabilityId}:${att.derivedCapabilityId ?? ''}:${att.artifactDigest}`
-      if (seen.has(key)) return
-      seen.add(key)
-      matched.push({ ...att })
-    }
-    for (const capId of consumedCapabilityIds) {
-      const jwtAtt = this.jwtDerivations.get(capId)
-      if (jwtAtt) add(jwtAtt)
-    }
-    if (this.hmacDerivations.size > 0) {
-      const searchParts: string[] = [
-        brokerRequest.pathAndQuery,
-        brokerRequest.body ?? '',
-        ...Object.values(brokerRequest.headers ?? {}),
-        ...Object.values(injectedHeaders),
-      ]
-      const hay = searchParts.join('\n')
-      for (const [signature, att] of this.hmacDerivations.entries()) {
-        if (signature.length >= 8 && (hay.includes(signature) || hay.includes(encodeURIComponent(signature)))) add(att)
-      }
-    }
-    return matched
-  }
-
-  private recordRequestProvenance(
-    exchangeId: string,
-    startedAt: number,
-    args: Record<string, unknown>,
-    brokerRequest: BrokerHttpRequest,
-    requestMeta: VerifyTranscriptRequest,
-    result: { body: string; respHeaders: Record<string, string> },
-    attestations: readonly CapabilityConsumptionAttestation[],
-    cryptoAttestations: HostCryptoAttestation[],
-    cleanSession: boolean,
-    authCapabilityActor: AuthCapabilityActor | null = null,
-    wireCredentialProvenance?: WireCredentialProvenance,
-    authPlacement?: HostAuthPlacement,
-  ): void {
-    this.rawBodies.set(exchangeId, result.body)
-    this.rawResponseHeaders.set(exchangeId, { ...result.respHeaders })
-    const prov = this.getOrCreateProvenance(exchangeId, startedAt)
-    prov.timestampMs = startedAt
-    prov.cleanSession = cleanSession
-    prov.rawRequestBody = brokerRequest.body
-    prov.rawRequestOrigin = brokerRequest.origin
-    prov.rawRequestParts = [brokerRequest.pathAndQuery, ...Object.values(brokerRequest.headers ?? {}), ...(brokerRequest.body ? [brokerRequest.body] : [])]
-    // R2-C-9 / R3-C-3: Kernel request plane uses exact host-secret redaction only (zero heuristics, zero vault placeholders).
-    const kernelPath = this.scrubKernel(brokerRequest.pathAndQuery)
-    const kernelReqHeaders = this.scrubKernelHeaderMap(requestMeta.headers)
-    const kernelReqBody = brokerRequest.body !== undefined ? this.scrubKernel(brokerRequest.body) : undefined
-    prov.kernelPathAndQuery = kernelPath
-    prov.kernelRequestHeaders = kernelReqHeaders
-    prov.kernelRequestBody = kernelReqBody
-    if (authCapabilityActor) prov.authCapabilityActor = authCapabilityActor
-    if (wireCredentialProvenance) prov.wireCredentialProvenance = wireCredentialProvenance
-    if (authPlacement) prov.authPlacement = authPlacement
-    prov.carrierText = this.scrubKernel([kernelPath, ...Object.entries(kernelReqHeaders).map(([k, v]) => `${k}: ${v}`), kernelReqBody ?? ''].join('\n'))
-    for (const attestation of attestations) {
-      prov.consumedCapabilities.add(attestation.consumedCapabilityId)
-      prov.injectedRequestDigests.add(attestation.digest)
-    }
-    for (const att of cryptoAttestations) {
-      prov.cryptoAttestations.push(att)
-      prov.injectedRequestDigests.add(att.artifactDigest)
-    }
-    if (typeof args.evidenceRole === 'string' && args.evidenceRole.trim()) prov.evidenceRole = args.evidenceRole.trim().slice(0, 64)
-    // Host-only replayAttempt stamping (workers can never spoof mode_a or ablation_control).
-    prov.replayAttempt = requestMeta.sessionRole === 'control' && cleanSession ? 'ablation_control' : 'primary'
-    // R2-C-3: Bind worker-supplied entityId / correlationIds ONLY against worker-visible scrubbed text (never raw hidden bytes).
-    const visibleCombined = `${this.scrub(brokerRequest.pathAndQuery)}\n${this.scrub(brokerRequest.body ?? '')}\n${this.scrub(result.body)}`
-    if (typeof args.entityId === 'string' && args.entityId.trim()) {
-      const entity = args.entityId.trim().slice(0, 256)
-      if (visibleCombined.toLowerCase().includes(entity.toLowerCase())) prov.entityId = entity
-    }
-    const rawCorr = Array.isArray(args.correlationIds)
-      ? args.correlationIds
-      : typeof args.correlationId === 'string'
-        ? [args.correlationId]
-        : []
-    for (const item of rawCorr) {
-      if (typeof item === 'string' && item.trim()) {
-        const token = item.trim().slice(0, 256)
-        const isMintedCanary = this.mintedCanaries.has(token.toLowerCase())
-        if ((isMintedCanary || token.length >= 4) && visibleCombined.includes(token)) prov.correlationIds.add(token)
-      }
-    }
-  }
-
-  private exchangeView(record: VerifyTranscriptRecord, result: BrokerExchangeResult, extra?: {
+  protected exchangeView(record: VerifyTranscriptRecord, result: BrokerExchangeResult, extra?: {
     consumedCapabilityId?: string | null
     consumedCapabilities?: string[]
     derivedFromCapabilityIds?: string[]
@@ -1187,54 +673,7 @@ export class VerifyRpcServer {
     })
   }
 
-  private computeControlCleanSession(sessionKey: string, args: Record<string, unknown>, req: BrokerHttpRequest, role?: string | null): { isControlOrAblation: boolean; cleanSession: boolean; entityIds: string[] } {
-    const isControlOrAblation = role === 'control'
-    const entityIds = extractRequestEntityIds(args, req.pathAndQuery, req.body)
-    const routeKey = `${sessionKey}::${routeFamily(req.pathAndQuery)}`
-    const cleanSession = entityIds.length > 0
-      ? entityIds.every(eid => !this.mutatedSessionEntities.has(`${sessionKey}::${eid}`))
-      : (isControlOrAblation ? !this.mutatedSessions.has(sessionKey) : !this.mutatedSessionRoutes.has(routeKey))
-    return { isControlOrAblation, cleanSession, entityIds }
-  }
-
-  private recordSessionMutation(sessionKey: string, method: string, entityIds: readonly string[], isControlOrAblation: boolean, status: number, pathAndQuery?: string): void {
-    if (isReadMethod(method) || (isControlOrAblation && status >= 400)) return
-    this.mutatedSessions.add(sessionKey)
-    if (pathAndQuery) this.mutatedSessionRoutes.add(`${sessionKey}::${routeFamily(pathAndQuery)}`)
-    for (const eid of entityIds) this.mutatedSessionEntities.add(`${sessionKey}::${eid}`)
-  }
-
-  private stampPlacement(
-    applied: ReturnType<VerifyRpcServer['applyCapabilityInjection']>,
-    requestMeta: VerifyTranscriptRequest,
-    wireProvenance?: WireCredentialProvenance,
-  ): { authPlacement: HostAuthPlacement; stampedReqMeta: VerifyTranscriptRequest } {
-    const authPlacement = buildHostAuthPlacement({
-      wireProvenance, injectedAuthHeaders: applied.injectedAuthHeaders, capabilityTargets: applied.capabilityTargets,
-      basePersonaAuthKind: applied.basePersonaAuthKind, basePersonaDropped: applied.basePersonaDropped, requestHeaders: requestMeta.headers,
-    })
-    return { authPlacement, stampedReqMeta: { ...requestMeta, credentialPlacement: authPlacement, ...(wireProvenance ? { wireCredentialProvenance: wireProvenance } : {}) } }
-  }
-
-  private prepareCapRequest(args: Record<string, unknown>, nonce: string) {
-    const parsed = this.parseHttpArgs(args)
-    const applied = this.applyCapabilityInjection(parsed.brokerRequest, parsed.requestMeta, this.parseCapArg(args) ?? parsed.liftedCap)
-    const consumedIds = applied.attestations.map(a => a.consumedCapabilityId)
-    const cryptoAttestations = this.detectCryptoAttestationsForRequest(applied.brokerRequest, consumedIds, applied.injectedHeaders)
-    const derivedFromCapabilityIds = [...new Set(cryptoAttestations.map(a => a.derivedFromCapabilityId))]
-    const requestMeta: VerifyTranscriptRequest = {
-      ...applied.requestMeta,
-      pathAndQuery: this.scrubKernel(applied.requestMeta.pathAndQuery),
-      headers: this.scrubKernelHeaderMap(applied.requestMeta.headers),
-      ...(cryptoAttestations.length > 0 ? { derivedFromCapabilityId: cryptoAttestations[0]!.derivedFromCapabilityId } : {}),
-      nonce,
-    }
-    const sessionKey = applied.brokerRequest.session ?? '__default__'
-    const control = this.computeControlCleanSession(sessionKey, args, applied.brokerRequest, requestMeta.sessionRole)
-    return { applied, consumedIds, cryptoAttestations, derivedFromCapabilityIds, requestMeta, sessionKey, ...control }
-  }
-
-  private exchangeViewFromTranscript(exchangeId: string): ProveHttpExchangeResult | null {
+  protected exchangeViewFromTranscript(exchangeId: string): ProveHttpExchangeResult | null {
     const rec = this.transcript.get(exchangeId)
     if (!rec?.request) return null
     const rawBody = this.rawBodies.get(exchangeId) ?? this.transcript.body(exchangeId) ?? ''
@@ -1249,7 +688,7 @@ export class VerifyRpcServer {
   }
 
   /** Single tracked broker gateway: every broker.execute* call routes here so in-flight & transcript recording cannot be bypassed. */
-  private async executeTrackedBroker<T>(
+  protected async executeTrackedBroker<T>(
     entries: ReadonlyArray<{ method: string; pathAndQuery?: string; origin?: string; startedAt: number }>,
     spec: { kind: 'http' | 'http2'; req: BrokerHttpRequest; grant: Grant; signal: AbortSignal } | { kind: 'race'; reqs: BrokerHttpRequest[]; grant: Grant; signal: AbortSignal },
     onSuccess: (res: BrokerExchangeResult | Awaited<ReturnType<RequestBroker['executeRaceBurst']>>) => T,
@@ -1263,344 +702,6 @@ export class VerifyRpcServer {
           : await this.options.broker.executeHttp(spec.req, spec.grant, sig)
       return onSuccess(res)
     } catch (error) { return onError(error) } finally { for (const id of ids) this.transcript.endInFlight(id) }
-  }
-
-  private async handleHttp(args: Record<string, unknown>, nonce: string, proto: 'http' | 'http2', hostStamps?: ProveHttpExchangeStamps): Promise<unknown> {
-    const prep = this.prepareCapRequest(args, nonce), started = this.nextHostTimestampMs()
-    const signal = AbortSignal.timeout(this.options.callTimeoutMs ?? 30_000)
-    const rawBox: { value: { body: string; headers: Record<string, string> } | null } = { value: null }
-    const reqWithRaw: BrokerHttpRequest = { ...prep.applied.brokerRequest, onRawResponse: raw => { rawBox.value = raw } }
-    // C-1: Route both HTTP/1.1 and HTTP/2 strictly through RequestBroker via executeTrackedBroker.
-    return this.executeTrackedBroker(
-      [{ method: prep.requestMeta.method, pathAndQuery: prep.requestMeta.pathAndQuery, origin: prep.requestMeta.origin, startedAt: started }],
-      { kind: proto, req: reqWithRaw, grant: prep.applied.grant, signal },
-      (rawRes) => {
-        const result = rawRes as BrokerExchangeResult
-        this.recordSessionMutation(prep.sessionKey, prep.applied.brokerRequest.method, prep.entityIds, prep.isControlOrAblation, result.status, prep.applied.brokerRequest.pathAndQuery)
-        // H-9 / R2-C-9 / R3-H-5: Stamp authoritative host auth placement from injection + wire provenance.
-        const { authPlacement, stampedReqMeta } = this.stampPlacement(prep.applied, prep.requestMeta, result.wireCredentialProvenance)
-        const kernelHeaders = this.kernelSanitizer.sanitizeHttpHeaders(result.respHeaders, 'storage_log')
-        const record = this.transcript.record({
-          op: proto, startedAt: started, durationMs: result.durationMs, request: stampedReqMeta, body: result.body,
-          ...(prep.applied.brokerRequest.body !== undefined ? { rawRequestBody: this.scrubKernel(prep.applied.brokerRequest.body) } : {}),
-          ...(hostStamps?.hostExpressionChallenge ? { hostExpressionChallenge: hostStamps.hostExpressionChallenge } : {}), ...(hostStamps?.timingChallenge ? { hostTimingStamp: hostStamps.timingChallenge } : {}),
-          ...(hostStamps?.hostBooleanPair ? { hostBooleanPair: hostStamps.hostBooleanPair } : {}), ...(hostStamps?.redirectCanaryHost !== undefined ? { hostRedirectHost: hostStamps.redirectCanaryHost } : {}), ...(hostStamps?.redirectCanary ? { hostRedirectCanary: hostStamps.redirectCanary } : {}),
-          response: {
-            status: result.status, headers: kernelHeaders, bodyBytes: result.bodyBytes,
-            bodySha256: result.bodySha256, mediaType: result.mediaType, redirectOrigins: result.redirectOrigins,
-            ...(result.finalPathAndQuery ? { finalPathAndQuery: this.scrubKernel(result.finalPathAndQuery) } : {}),
-          },
-        })
-        const rawProv = rawBox.value ? { body: rawBox.value.body, respHeaders: rawBox.value.headers } : { body: result.body, respHeaders: result.respHeaders }
-        this.recordRequestProvenance(
-          record.exchangeId, started, args, prep.applied.brokerRequest, stampedReqMeta, rawProv,
-          prep.applied.attestations, prep.cryptoAttestations, prep.cleanSession, prep.applied.authCapabilityActor,
-          result.wireCredentialProvenance, authPlacement,
-        )
-        const view = this.exchangeView(record, result, {
-          consumedCapabilityId: prep.applied.attestation?.consumedCapabilityId ?? null,
-          consumedCapabilities: prep.consumedIds,
-          derivedFromCapabilityIds: prep.derivedFromCapabilityIds,
-          ...(proto === 'http2' ? { protocol: 'h2' as const } : {}),
-        }), sentinel = findRedactedSentinel(args)
-        return sentinel ? { ...view, redactedSentinelWarning: formatRedactedSentinelWarning(sentinel) } : view
-      },
-      (error) => {
-        const msg = this.scrub(error instanceof Error ? error.message : (proto === 'http2' ? 'HTTP/2 exchange failed.' : 'HTTP exchange failed.'))
-        const isPolicyDeny = error instanceof BrokerDenied || error instanceof BrokerApprovalRequired
-          || (error instanceof EgressDeniedError && error.code !== 'response_too_large')
-          || /scope|denied|approval|forbidden|outside|header|kill.?switch/i.test(msg)
-        const record = this.transcript.record({ op: proto, startedAt: started, durationMs: Math.max(0, this.nextHostTimestampMs() - started), request: prep.requestMeta, error: msg, errorCode: isPolicyDeny ? 'denied' : 'failed' })
-        throw new Error(`${record.exchangeId}: ${msg}`)
-      },
-    )
-  }
-
-  /** C-1: HTTP/2 RPC routes exclusively through RequestBroker.executeHttp2Exchange. */
-  private handleHttp2(args: Record<string, unknown>, nonce: string): Promise<unknown> { return this.handleHttp(args, nonce, 'http2') }
-
-  private resolvePersonaHeaders(grant: Grant, personaHandle: string, origin: string): Record<string, string> {
-    const persona = grant.personas?.get(personaHandle)
-    if (!persona) throw new Error(`Persona "${personaHandle}" is not approved for this run.`)
-    const injected = buildPersonaHeader(persona, origin)
-    if (!injected) throw new Error(`Persona "${personaHandle}" does not have an active authenticated session.`)
-    return injected
-  }
-
-  get browserDriver(): VerifyBrowserDriver | undefined { return resolveScopedBrowserDriverForVerify({ explicitDriver: this.options.browser, grant: this.options.grant, runId: this.options.runId, assignmentId: this.options.assignmentId }) }
-
-  private async handleBrowser(args: Record<string, unknown>, nonce: string): Promise<unknown> {
-    const requestedOrigin = typeof args.origin === 'string' && args.origin.length > 0 ? args.origin : this.options.targetOrigins?.[0]
-    if (!requestedOrigin) throw new Error('No target origin is configured for this verification session.')
-    const rawPath = typeof args.path === 'string' ? args.path : '/'
-    const personaHandle = typeof args.persona === 'string' ? args.persona : typeof args.as === 'string' ? args.as : null
-    const decision = this.admissionEngine.admit({ kind: 'browser', origin: requestedOrigin, method: 'GET', pathAndQuery: rawPath, personaHandle, surface: 'browser', checkCallerHeaders: false, runId: this.options.runId, assignmentId: this.options.assignmentId }, this.options.grant)
-    if (!decision.allowed || !decision.normalizedOrigin || !decision.parsedUrl) throw new Error(decision.reason)
-    const origin = decision.normalizedOrigin
-    const url = decision.parsedUrl
-    const driver = this.browserDriver
-    if (!driver) throw new Error('Browser verification is not available for this run.')
-    const headers: Record<string, string> = personaHandle ? { ...this.resolvePersonaHeaders(this.options.grant, personaHandle, url.origin) } : {}
-    if (this.sessionAbort.signal.aborted) throw new Error('Verification RPC session closed.')
-    const started = this.nextHostTimestampMs()
-    const inFlightId = this.transcript.beginInFlight({ method: 'BROWSER', pathAndQuery: rawPath, origin, startedAt: started })
-    const recordedHeaders = Object.fromEntries(Object.keys(headers).map(key => [key, '[injected]'])), emptySha = createHash('sha256').update('').digest('hex')
-    try {
-      const timeoutMs = this.options.callTimeoutMs ?? 30_000
-      const result = await driver.open({
-        url: url.href, origin, personaHandle, headers, timeoutMs,
-        ...(typeof args.waitForSelector === 'string' ? { waitForSelector: args.waitForSelector } : {}),
-      }, AbortSignal.any([this.sessionAbort.signal, AbortSignal.timeout(timeoutMs)]))
-      const kernelHtml = this.scrubKernel(result.html)
-      const htmlSha = createHash('sha256').update(kernelHtml).digest('hex')
-      const record = this.transcript.record({
-        op: 'browser', startedAt: started, durationMs: Math.max(0, this.nextHostTimestampMs() - started),
-        request: { origin, method: 'GET', pathAndQuery: this.scrubKernel(rawPath), headers: recordedHeaders, bodyBytes: 0, bodySha256: emptySha, personaHandle, nonce: this.nonce },
-        response: { status: result.status, headers: {}, bodyBytes: Buffer.byteLength(kernelHtml), bodySha256: htmlSha, mediaType: 'text/html' },
-        artifact: { kind: 'browser', ...(result.executedSentinels?.length ? { executedSentinels: this.kernelSanitizer.sanitizeValue(result.executedSentinels, 'storage_log') } : {}), domHtmlSha256: htmlSha },
-        body: kernelHtml,
-      })
-      this.rawBodies.set(record.exchangeId, result.html)
-      this.getOrCreateProvenance(record.exchangeId, started).timestampMs = started
-      return this.egress.sanitizeBrowserResult({
-        exchangeId: record.exchangeId, status: result.status, url: result.url, html: redact(this.scrub(result.html)).slice(0, 512 * 1024),
-        title: result.title, executedSentinels: result.executedSentinels ?? [], durationMs: record.durationMs,
-      })
-    } catch (error) {
-      const msg = this.scrub(error instanceof Error ? error.message : 'Browser verification failed.')
-      const record = this.transcript.record({
-        op: 'browser', startedAt: started, durationMs: Math.max(0, this.nextHostTimestampMs() - started),
-        request: { origin, method: 'GET', pathAndQuery: this.scrubKernel(rawPath), headers: recordedHeaders, bodyBytes: 0, bodySha256: emptySha, personaHandle, nonce },
-        error: msg,
-      })
-      throw new Error(`${record.exchangeId}: ${msg}`)
-    } finally { this.transcript.endInFlight(inFlightId) }
-  }
-
-  private async handleRace(args: Record<string, unknown>, nonce: string): Promise<unknown> {
-    const rawRequests = args.requests
-    if (!Array.isArray(rawRequests) || rawRequests.length < 2 || rawRequests.length > 10) {
-      throw new Error('race requires between 2 and 10 request objects.')
-    }
-    const items = rawRequests.map((item, index) => {
-      const record = asRecord(item)
-      if (!record) throw new Error(`race request ${index + 1} must be an object.`)
-      const itemArgs = { sessionGroupRole: 'probe', ...(typeof record.as === 'string' && !record.persona ? { persona: record.as } : {}), ...record }
-      return { itemArgs, prep: this.prepareCapRequest(itemArgs, nonce) }
-    })
-    let burstGrant: Grant = this.options.grant
-    if (items.some(i => i.prep.applied.grant !== this.options.grant)) {
-      const mergedPersonas = new Map(this.options.grant.personas ?? [])
-      for (const i of items) for (const [k, v] of i.prep.applied.grant.personas ?? []) mergedPersonas.set(k, v)
-      burstGrant = { ...this.options.grant, personas: mergedPersonas }
-    }
-    const summary = this.options.broker.getTransportSummary()
-    const mode = summary.http2 && !summary.proxy
-      ? { mode: 'h2-single-packet' as const, fallbackReason: null as string | null }
-      : { mode: 'http1-fallback' as const, fallbackReason: summary.proxy ? 'proxy transport disables the HTTP/2 single-packet barrier' : 'HTTP/2 transport is unavailable; the burst runs on the HTTP/1.1 fallback' }
-    const started = this.nextHostTimestampMs(), raceBatchId = `race_${randomUUID()}`
-    const rawCaptures: Array<{ body: string; headers: Record<string, string> } | null> = items.map(() => null)
-    return this.executeTrackedBroker(
-      items.map(i => ({ method: i.prep.requestMeta.method, pathAndQuery: i.prep.requestMeta.pathAndQuery, origin: i.prep.requestMeta.origin, startedAt: started })),
-      { kind: 'race', reqs: items.map((i, idx) => ({ ...i.prep.applied.brokerRequest, onRawResponse: raw => { rawCaptures[idx] = raw } })), grant: burstGrant, signal: AbortSignal.timeout(this.options.callTimeoutMs ?? 30_000) },
-      (rawBurst) => {
-        const burst = rawBurst as Awaited<ReturnType<RequestBroker['executeRaceBurst']>>
-        const results = burst.results.map((result, index) => {
-          const { itemArgs, prep } = items[index]!
-          this.recordSessionMutation(prep.sessionKey, prep.applied.brokerRequest.method, prep.entityIds, prep.isControlOrAblation, result.status, prep.applied.brokerRequest.pathAndQuery)
-          const { authPlacement, stampedReqMeta } = this.stampPlacement(prep.applied, prep.requestMeta, result.wireCredentialProvenance)
-          const batchedReqMeta = { ...stampedReqMeta, raceBatchId } as typeof stampedReqMeta
-          const record = this.transcript.record({
-            op: 'race', raceTransport: mode.mode, startedAt: started, durationMs: result.durationMs, request: batchedReqMeta, body: result.body,
-            ...(prep.applied.brokerRequest.body !== undefined ? { rawRequestBody: this.scrubKernel(prep.applied.brokerRequest.body) } : {}),
-            response: { status: result.status, headers: this.kernelSanitizer.sanitizeHttpHeaders(result.respHeaders, 'storage_log'), bodyBytes: result.bodyBytes, bodySha256: result.bodySha256, mediaType: result.mediaType },
-          })
-          const capRaw = rawCaptures[index]
-          this.recordRequestProvenance(
-            record.exchangeId, started, itemArgs, prep.applied.brokerRequest, batchedReqMeta,
-            capRaw ? { body: capRaw.body, respHeaders: capRaw.headers } : { body: result.body, respHeaders: result.respHeaders },
-            prep.applied.attestations, prep.cryptoAttestations, prep.cleanSession, prep.applied.authCapabilityActor,
-            result.wireCredentialProvenance, authPlacement,
-          )
-          this.getOrCreateProvenance(record.exchangeId, started).raceBatchId = raceBatchId
-          return {
-            ...this.exchangeView(record, result, { consumedCapabilityId: prep.applied.attestation?.consumedCapabilityId ?? null, consumedCapabilities: prep.consumedIds, derivedFromCapabilityIds: prep.derivedFromCapabilityIds }),
-            raceBatchId,
-          }
-        })
-        return this.scrubRecord({ mode: mode.mode, fallbackReason: mode.fallbackReason, raceBatchId, summary: burst.summary, results })
-      },
-      (error) => {
-        const msg = this.scrub(error instanceof Error ? error.message : 'Race burst failed.'), dur = Math.max(0, this.nextHostTimestampMs() - started)
-        const errorCode = /scope|denied|approval|forbidden|outside|header|tier/i.test(msg) ? 'denied' as const : 'failed' as const
-        const records = items.map(i => this.transcript.record({ op: 'race', startedAt: started, durationMs: dur, request: i.prep.requestMeta, error: msg, errorCode }))
-        throw new Error(`${records[0]!.exchangeId}: ${msg}`)
-      },
-    )
-  }
-
-  /** Fail-closed lookup ensuring OOB tokens/ids belong to this session, run, and attempt. */
-  private requireSessionCanary(args: Record<string, unknown>, action: string) {
-    const raw = typeof args.token === 'string' ? args.token.trim().toLowerCase() : ''
-    if (!raw) throw new Error(`oob ${action} requires a canary token.`)
-    const entry = this.mintedCanaries.get(raw)
-    if (!entry) throw new Error(`oob ${action} rejected: canary token was not minted in this verification session.`)
-    if (entry.runId !== this.options.runId || entry.attemptId !== this.nonce) {
-      throw new Error(`oob ${action} rejected: canary token does not belong to this run/attempt.`)
-    }
-    for (const [field, expected] of [['runId', entry.runId], ['attemptId', entry.attemptId], ['canaryId', entry.canaryId]] as const) {
-      const provided = typeof args[field] === 'string' ? args[field].trim() : ''
-      if (provided && provided !== expected) throw new Error(`oob ${action} rejected: ${field} mismatch.`)
-    }
-    return entry
-  }
-
-  /** Consume only the requested canary's promotion; buffer sibling session promotions instead of discarding them. */
-  private takeOobPromotion(canary: VerifyCanaryBroker, normalizedToken: string, subscriptionId: string | null, canPromote: boolean): VerifyOobPromotionView | undefined {
-    const matches = (item: VerifyOobPromotionView): boolean => {
-      const itemToken = typeof item.subscription.token === 'string' ? item.subscription.token.trim().toLowerCase() : ''
-      if (itemToken) return itemToken === normalizedToken && (!subscriptionId || !item.subscription.id || item.subscription.id === subscriptionId)
-      return Boolean(subscriptionId && item.subscription.id === subscriptionId)
-    }
-    const bufferedIdx = this.bufferedOobPromotions.findIndex(matches)
-    if (bufferedIdx >= 0) return this.bufferedOobPromotions.splice(bufferedIdx, 1)[0]
-    if (!canPromote || !canary.promoteLate) return undefined
-    let promotions: VerifyOobPromotionView[] = []
-    try { promotions = canary.promoteLate({ runId: this.options.runId }) ?? [] } catch { return undefined }
-    let matched: VerifyOobPromotionView | undefined
-    for (const item of promotions) {
-      if (!matched && matches(item)) { matched = item; continue }
-      const itemToken = typeof item.subscription.token === 'string' ? item.subscription.token.trim().toLowerCase() : ''
-      const owned = itemToken ? this.mintedCanaries.has(itemToken) : Boolean(item.subscription.id && this.sessionOobSubscriptions.has(item.subscription.id))
-      if (owned && !this.bufferedOobPromotions.some(p => p.subscription.id === item.subscription.id)) this.bufferedOobPromotions.push(item)
-    }
-    return matched
-  }
-
-  /** C2-P1: mint a real `kovo_tc_` tenancy canary (`victim_seed` / `attacker_mutation`, owner = `principalId`) into the host mint ledger; OOB SSRF stays on `oob`. */
-  private handleMintTenancyCanary(args: Record<string, unknown>): unknown {
-    const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 128) : undefined), purpose = str(args.purpose), principalId = str(args.principalId) ?? str(args.persona)
-    const minted = mintTenancyCanaryIntoLedger({ ...(purpose ? { purpose } : {}), ...(principalId ? { principalId } : {}) }, this.options.grant.personas, this.options.hostMintLedger ?? this.sessionMintLedger)
-    if (!minted) throw new Error("mint_tenancy_canary requires purpose 'victim_seed' or 'attacker_mutation' (use ctx.oob.mint / ctx.oast.mint for OOB SSRF).")
-    return { token: minted.token, kind: 'tenancy_canary', purpose, ...(principalId ? { principalId } : {}), hostLedgerBound: this.options.hostMintLedger !== undefined }
-  }
-  private async handleOob(args: Record<string, unknown>): Promise<unknown> {
-    const canary = this.options.canary ?? (this.options.grant as Grant & { canaryBroker?: VerifyCanaryBroker }).canaryBroker
-    if (!canary) throw new Error('OOB canaries are not available for this run.')
-    const action = typeof args.action === 'string' ? args.action : 'mint'
-    if (action === 'mint') {
-      const label = typeof args.label === 'string' ? args.label.slice(0, 80) : 'verify', origin = typeof args.origin === 'string' && args.origin ? args.origin : this.options.targetOrigins?.[0], started = Date.now()
-      const minted = canary.mintCanary(this.options.runId, label, origin, { assignmentId: this.options.assignmentId }) as ReturnType<VerifyCanaryBroker['mintCanary']> & { id?: string }
-      const normalizedToken = minted.token.trim().toLowerCase()
-      if (!normalizedToken) throw new Error('OOB canary broker returned an empty token.')
-      const canaryId = typeof minted.id === 'string' && minted.id ? minted.id : normalizedToken
-      this.mintedCanaries.set(normalizedToken, { token: minted.token, canaryId, runId: this.options.runId, attemptId: this.nonce, mintedAtMs: started })
-      const record = this.transcript.record({ op: 'oob', startedAt: started, durationMs: Date.now() - started,
-        request: { origin: origin ?? '', method: 'MINT', pathAndQuery: '/', headers: {}, bodyBytes: 0, bodySha256: createHash('sha256').update('').digest('hex'), nonce: this.nonce },
-        artifact: { kind: 'oob-mint', token: minted.token, url: minted.httpUrl, dnsHost: minted.dnsHost, hit: false } })
-      return this.scrubRecord({ exchangeId: record.exchangeId, token: minted.token, url: minted.httpUrl, dnsHost: minted.dnsHost, ...(minted.id ? { canaryId: minted.id } : {}) })
-    }
-    if (action === 'subscribe') {
-      const entry = this.requireSessionCanary(args, 'subscribe')
-      const token = entry.token.trim().toLowerCase()
-      if (!canary.subscribe) throw new Error('OOB relay does not expose durable pending_oob subscriptions; a late callback cannot be promoted.')
-      const artifact = typeof args.artifact === 'string' ? args.artifact : ''
-      const immediateMs = typeof args.immediateMs === 'number' ? Math.max(0, Math.min(args.immediateMs, 30_000)) : undefined
-      const windowMs = typeof args.windowMs === 'number' ? Math.max(1_000, Math.min(args.windowMs, 30 * 60_000)) : undefined
-      const started = Date.now()
-      const subscription = canary.subscribe({
-        runId: this.options.runId,
-        assignmentId: this.options.assignmentId,
-        canaryId: entry.canaryId,
-        token: entry.token,
-        artifact,
-        ...(immediateMs !== undefined ? { immediateMs } : {}),
-        ...(windowMs !== undefined ? { windowMs } : {}),
-      })
-      this.sessionOobSubscriptions.set(subscription.id, { token, canaryId: entry.canaryId })
-      this.transcript.record({
-        op: 'oob',
-        startedAt: started,
-        durationMs: Date.now() - started,
-        request: { origin: '', method: 'SUBSCRIBE', pathAndQuery: `/oob/pending/${subscription.id}`, headers: {}, bodyBytes: 0, bodySha256: createHash('sha256').update(subscription.id).digest('hex'), nonce: this.nonce },
-        artifact: { kind: 'oob-mint', token: entry.token, hit: false },
-      })
-      return this.scrubRecord({
-        subscriptionId: subscription.id, token: entry.token, status: subscription.status ?? 'pending',
-        createdAt: subscription.createdAt ?? started, expiresAt: subscription.expiresAt ?? null,
-        immediateMs: subscription.immediateMs ?? immediateMs ?? null, windowMs: subscription.windowMs ?? windowMs ?? null,
-      })
-    }
-    if (action === 'wait') {
-      const entry = this.requireSessionCanary(args, 'wait')
-      const token = entry.token.trim().toLowerCase()
-      const subscriptionId = typeof args.subscriptionId === 'string' && args.subscriptionId.trim() ? args.subscriptionId.trim() : null
-      if (subscriptionId && this.sessionOobSubscriptions.get(subscriptionId)?.token !== token) {
-        throw new Error('oob wait rejected: subscriptionId does not belong to this session canary.')
-      }
-      const subscriptionCreatedAt = typeof args.subscriptionCreatedAt === 'number' ? args.subscriptionCreatedAt : null
-      const immediateMs = typeof args.immediateMs === 'number' ? Math.max(0, Math.min(args.immediateMs, 30_000)) : 3_000
-      const timeoutMs = typeof args.timeoutMs === 'number' ? Math.max(0, Math.min(args.timeoutMs, 60_000)) : immediateMs
-      const immediateDeadline = (subscriptionCreatedAt ?? Date.now()) + immediateMs
-      const t0 = Date.now()
-      let check = canary.checkCanary(entry.token, { runId: this.options.runId })
-      let callbackReceivedAt: number | null = null
-      let promoted = false
-      let matched = check.hit
-      if (!matched && canary.awaitAny) {
-        try {
-          const awaited = await canary.awaitAny({ token: entry.token, runId: this.options.runId }, { timeoutMs, pollMs: 100 })
-          matched = awaited.matched
-          callbackReceivedAt = awaited.callback?.receivedAt ?? null
-        } catch { /* fall through to the recorded in-memory check */ }
-      }
-      const promotion = this.takeOobPromotion(canary, token, subscriptionId, matched || !canary.awaitAny)
-      if (promotion) {
-        promoted = true
-        matched = true
-        callbackReceivedAt = callbackReceivedAt ?? promotion.callback.receivedAt ?? null
-      }
-      check = canary.checkCanary(entry.token, { runId: this.options.runId })
-      const hit = Boolean(matched || check.hit)
-      const receivedAt = callbackReceivedAt ?? (typeof check.detail?.timestamp === 'number' ? check.detail.timestamp : null)
-      const stage: 'immediate' | 'late' | 'pending' | 'none' = hit
-        ? (receivedAt !== null && receivedAt > immediateDeadline ? 'late' : 'immediate')
-        : (subscriptionId ? 'pending' : 'none')
-      const record = this.transcript.record({
-        op: 'oob',
-        startedAt: t0,
-        durationMs: Date.now() - t0,
-        request: { origin: '', method: 'WAIT', pathAndQuery: subscriptionId ? `/oob/pending/${subscriptionId}` : '/oob/wait', headers: {}, bodyBytes: 0, bodySha256: createHash('sha256').update(token).digest('hex'), nonce: this.nonce },
-        artifact: { kind: 'oob-mint', token: entry.token, hit },
-      })
-      return this.scrubRecord({
-        exchangeId: record.exchangeId, checkExchangeId: record.exchangeId,
-        subscriptionId: promotion?.subscription.id ?? subscriptionId, token: entry.token,
-        hit, stage, promoted, receivedAt, hits: check.hits.slice(-5),
-      })
-    }
-    if (action === 'check') {
-      const entry = this.requireSessionCanary(args, 'check')
-      const token = entry.token
-      const id = typeof args.exchangeId === 'string' ? args.exchangeId : ''
-      const record = id ? this.transcript.get(id) : undefined
-      const result = canary.checkCanary(token, { runId: this.options.runId })
-      if (record && record.op === 'oob' && record.artifact?.token === token) {
-        // The mint record is signed before the hit is known; a check appends a correlated
-        // record so the transcript remains append-only and tamper-evident.
-        const started = Date.now()
-        const check = this.transcript.record({
-          op: 'oob',
-          startedAt: started,
-          durationMs: 0,
-          request: { origin: '', method: 'CHECK', pathAndQuery: '/', headers: {}, bodyBytes: 0, bodySha256: createHash('sha256').update('').digest('hex'), nonce: this.nonce },
-          artifact: { kind: 'oob-mint', token, hit: result.hit },
-        })
-        return this.scrubRecord({ exchangeId: record.exchangeId, checkExchangeId: check.exchangeId, token, hit: result.hit, hits: result.hits.slice(-5) })
-      }
-      return this.scrubRecord({ token, hit: result.hit, hits: result.hits.slice(-5) })
-    }
-    throw new Error('Unsupported oob action.')
   }
 
   private extractSecretFromExchange(exchangeId: string, args: Record<string, unknown>): { rawValue: string; selector: 'jsonPath' | 'header' | 'cookie' | 'value'; defaultCookieName?: string; isLocationQuery?: boolean } {
@@ -1739,146 +840,6 @@ export class VerifyRpcServer {
     // R2-H-4: Redact FULL raw text BEFORE slicing so secrets crossing byte 1024 never leak prefixes.
     const scrubbedPreview = redact(this.scrub(this.rawBodies.get(exchangeId) ?? '')).slice(0, 1024)
     return this.scrubRecord({ handle: meta.handle, meta: toPublicCapabilityMeta(meta), exchangeId, sealExchangeId: sealRecord.exchangeId, scrubbedPreview })
-  }
-
-  private handleCryptoHmacSign(args: Record<string, unknown>, nonce: string): unknown {
-    const secretHandle = cryptoCapArg(args.secretHandle ?? args.handle ?? args.capability ?? args.keyHandle ?? args.secret ?? args.key ?? args.secret_handle) // aliases; sealed result objects `{ handle }` unwrap
-    const literalKey = typeof args.literalKey === 'string' ? args.literalKey : ''
-    if (secretHandle && literalKey) throw new Error('crypto.hmacSign accepts either secretHandle or literalKey, not both.')
-    if (!secretHandle && !literalKey) throw new Error(`crypto.hmacSign requires secretHandle (or explicit non-secret literalKey); expected { secretHandle: cap.handle, payload: bodyStr, alg: 'sha256', encoding: 'hex' } (aliases handle/capability/keyHandle/secret/key); received keys: [${cryptoArgKeys(args)}].`)
-    const rawPayload = args.payload ?? args.data ?? args.body ?? args.message ?? args.input, payload = typeof rawPayload === 'string' ? rawPayload : rawPayload && typeof rawPayload === 'object' ? JSON.stringify(rawPayload) : null // strings keep exact bytes; JSON objects/arrays auto-stringify
-    if (payload === null) throw new Error(`crypto.hmacSign requires a string payload (or a JSON object/array to stringify; aliases data/body/message/input); received keys: [${cryptoArgKeys(args)}].`)
-    const algArg = args.alg ?? args.algorithm ?? args.hash, alg = (typeof algArg === 'string' ? algArg.trim().toLowerCase() : 'sha256') as HostHmacAlg
-    const encoding = (typeof args.encoding === 'string' ? args.encoding.trim().toLowerCase() : 'hex') as HostHmacEncoding
-    if (alg !== 'sha256' && alg !== 'sha384' && alg !== 'sha512') throw new Error(`Unsupported HMAC alg "${String(alg)}".`)
-    if (encoding !== 'hex' && encoding !== 'base64' && encoding !== 'base64url') throw new Error(`Unsupported HMAC encoding "${String(encoding)}".`)
-    // R2-C-4: Charge run-scoped seal budget for every HMAC signing request.
-    consumeRunSealBudget(this.options.runId, undefined, { maxPerRun: this.options.maxSealsPerRun ?? this.options.safetyBudgets?.maxSealsPerRun })
-
-    if (!secretHandle) {
-      const lit = computeNonSecretLiteralHmac({ literalKey, payload, alg, encoding, isRedacted: v => this.scrub(v) !== v, vault: this.capabilityVault })
-      const ts = this.nextHostTimestampMs()
-      const record = this.transcript.record({
-        op: 'crypto', startedAt: ts, durationMs: 0,
-        request: { origin: this.options.targetOrigins?.[0] ?? '', method: 'HMAC_SIGN', pathAndQuery: `/crypto/hmac/${alg}`, headers: {}, bodyBytes: Buffer.byteLength(payload), bodySha256: lit.payloadDigest, personaHandle: null, sessionRole: 'probe', actorRoleLabel: null, nonce },
-        artifact: { kind: 'crypto', alg, artifactDigest: lit.signatureDigest },
-      })
-      return this.scrubRecord({
-        exchangeId: record.exchangeId, signature: lit.signature, literalKeyUsed: true,
-        attestation: { alg, encoding, payloadDigest: lit.payloadDigest, runId: this.capabilityVault.runId, timestampMs: ts },
-      })
-    }
-
-    // R2-C-4: Sealed capability custody path — enforce key entropy floor and return ONLY an opaque derived handle (NEVER raw HMAC output!).
-    const slotArgs = this.resolveDerivedSlotArgs(args, secretHandle, 'hmac'), signed = this.capabilityVault.hostHmacSign({ secretHandle, payload, alg, encoding, runId: this.capabilityVault.runId, ...slotArgs.sealArgs, sealOutput: true, enforceKeyEntropy: true })
-    const derivedHandle = signed.derivedHandle!, { exchangeId, ts } = this.recordDerivedCrypto({
-      method: 'HMAC_SIGN', pathAndQuery: `/crypto/hmac/${alg}`, derivedFromCapabilityId: signed.attestation.derivedFromCapabilityId, derivedHandle, alg: signed.attestation.alg,
-      artifactDigest: signed.attestation.signatureDigest, wireLiteral: signed.signature, bodyBytes: Buffer.byteLength(payload), bodySha256: signed.attestation.payloadDigest, nonce, reservedHandle: slotArgs.reservedHandle,
-    })
-    const { sourceSecretDigest: _omitSrc, signatureDigest: _omitSig, ...publicAtt } = signed.attestation
-    return this.scrubRecord({ exchangeId, derivedHandle, handle: derivedHandle, attestation: { ...publicAtt, derivedCapabilityId: derivedHandle, timestampMs: ts } })
-  }
-
-  /** `crypto.hash`: digest a sealed capability host-side (fail-closed on redaction placeholders/literals/unknown handles), seal it, and attest it exactly like `crypto.hmacSign`. */ private handleCryptoHash(args: Record<string, unknown>, nonce: string): unknown {
-    const algArg = args.alg ?? args.algorithm, inputHandle = cryptoCapArg(args.inputHandle ?? args.handle ?? args.capability ?? args.secretHandle ?? args.sourceHandle), alg = (typeof algArg === 'string' ? algArg.trim().toLowerCase() : 'sha256') as HostHashAlg, encoding = (typeof args.encoding === 'string' ? args.encoding.trim().toLowerCase() : 'hex') as HostHmacEncoding; if (!inputHandle) throw new Error(`crypto.hash requires inputHandle (a sealed cap:... handle from ctx.seal_capability); expected { inputHandle: cap.handle, alg: 'sha256', encoding: 'hex' } (aliases handle/capability/secretHandle/sourceHandle); received keys: [${cryptoArgKeys(args)}].`)
-    if ((args.prefix !== undefined && typeof args.prefix !== 'string') || (args.suffix !== undefined && typeof args.suffix !== 'string')) throw new Error('crypto.hash prefix/suffix must be strings.'); const affixes = { ...(typeof args.prefix === 'string' ? { prefix: args.prefix } : {}), ...(typeof args.suffix === 'string' ? { suffix: args.suffix } : {}) }
-    // R2-C-4: Charge the run-scoped seal budget only for live sealed inputs (rejected placeholders/literals/unknown handles fail closed without burning budget).
-    if (this.capabilityVault.hasActive(inputHandle)) consumeRunSealBudget(this.options.runId, undefined, { maxPerRun: this.options.maxSealsPerRun ?? this.options.safetyBudgets?.maxSealsPerRun })
-    const slotArgs = this.resolveDerivedSlotArgs(args, inputHandle, 'hash'), derived = hostHashDerive({ inputHandle, alg, encoding, ...affixes, runId: this.capabilityVault.runId, ...slotArgs.sealArgs }, this.capabilityVault)
-    const { derivedHandle, attestation: att } = derived, { exchangeId, ts } = this.recordDerivedCrypto({
-      method: 'HASH', pathAndQuery: `/crypto/hash/${att.alg}`, derivedFromCapabilityId: att.derivedFromCapabilityId, derivedHandle, alg: att.alg,
-      artifactDigest: att.digestSha256, wireLiteral: derived.digest, bodyBytes: 0, bodySha256: att.affixDigest, nonce, reservedHandle: slotArgs.reservedHandle,
-    })
-    const out = this.scrubRecord({ exchangeId, attestationId: exchangeId, handle: derivedHandle, derivedHandle, alg: att.alg, encoding: att.encoding, derivedFromCapabilityId: att.derivedFromCapabilityId, attestation: { derivedFromCapabilityId: att.derivedFromCapabilityId, derivedCapabilityId: derivedHandle, alg: att.alg, encoding: att.encoding, runId: att.runId, timestampMs: ts } })
-    return { ...out, digest: derived.digest } // one-way digest returned verbatim (also sealed, so echoes elsewhere stay redacted); the cap:... handle is the custody-preserving carrier
-  }
-
-  /** Shared hop/slot/ttl/origin seal args for sealed crypto derivations (hmac/hash); callers charge the seal budget. */ private resolveDerivedSlotArgs(args: Record<string, unknown>, sourceHandle: string, slotPrefix: string): { sealArgs: { hopReceiptId?: string; slot: string; ttlMs?: number | null; allowedOrigins?: string[] }; reservedHandle: string | null } {
-    const ttlMs = args.ttlMs === null ? null : typeof args.ttlMs === 'number' ? args.ttlMs : undefined, allowedOrigins = Array.isArray(args.allowedOrigins) ? args.allowedOrigins.filter((v): v is string => typeof v === 'string' && v.trim().length > 0) : undefined
-    const requestedHopId = typeof args.hopReceiptId === 'string' && args.hopReceiptId.trim() ? args.hopReceiptId.trim() : undefined, requestedSlot = typeof args.slot === 'string' && args.slot.trim() ? args.slot.trim() : undefined
-    const effectiveHopId = requestedHopId ?? this.capabilityVault.getMeta(sourceHandle)?.hopReceiptId, slot = requestedSlot && effectiveHopId ? this.resolveImmutableSlot(effectiveHopId, requestedSlot) : (requestedSlot ?? `${slotPrefix}_${randomBytes(6).toString('hex')}`)
-    return { sealArgs: { ...(requestedHopId ? { hopReceiptId: requestedHopId } : {}), slot, ...(ttlMs !== undefined ? { ttlMs } : {}), ...(allowedOrigins?.length ? { allowedOrigins } : {}) }, reservedHandle: requestedSlot && effectiveHopId ? `cap:hop_${effectiveHopId}:${requestedSlot}` : null }
-  }
-
-  /** Shared host bookkeeping for sealed crypto derivations: attestation maps (handle + wire literal), signed transcript record, and provenance. */ private recordDerivedCrypto(i: { method: string; pathAndQuery: string; derivedFromCapabilityId: string; derivedHandle: string; alg: string; artifactDigest: string; wireLiteral: string; bodyBytes: number; bodySha256: string; nonce: string; reservedHandle: string | null }): { exchangeId: string; ts: number } {
-    if (i.reservedHandle) this.sessionSealedHandles.add(i.reservedHandle); this.sessionSealedHandles.add(i.derivedHandle)
-    const ts = this.nextHostTimestampMs(), hostAttestation: HostCryptoAttestation = { derivedFromCapabilityId: i.derivedFromCapabilityId, derivedCapabilityId: i.derivedHandle, alg: i.alg, artifactDigest: i.artifactDigest, timestampMs: ts }
-    this.jwtDerivations.set(i.derivedHandle, hostAttestation); this.hmacDerivations.set(i.wireLiteral, hostAttestation)
-    const opaqueHandleDigest = createHash('sha256').update(`${this.compositeSigningKey}:${i.derivedHandle}`).digest('hex'), record = this.transcript.record({ op: 'crypto', startedAt: ts, durationMs: 0,
-      request: { origin: this.options.targetOrigins?.[0] ?? '', method: i.method, pathAndQuery: i.pathAndQuery, headers: {}, bodyBytes: i.bodyBytes, bodySha256: i.bodySha256, personaHandle: null, sessionRole: 'probe', actorRoleLabel: null, derivedFromCapabilityId: i.derivedFromCapabilityId, nonce: i.nonce },
-      artifact: { kind: 'crypto', derivedFromCapabilityId: i.derivedFromCapabilityId, derivedCapabilityId: i.derivedHandle, alg: i.alg, artifactDigest: opaqueHandleDigest },
-    })
-    const prov = this.getOrCreateProvenance(record.exchangeId, ts); prov.emittedCapabilities.add(i.derivedHandle); prov.cryptoAttestations.push(hostAttestation); prov.observedResponseDigests.add(i.artifactDigest); prov.cleanSession = true
-    return { exchangeId: record.exchangeId, ts }
-  }
-
-  private handleCryptoJwtSign(args: Record<string, unknown>, nonce: string): unknown {
-    const secretHandle = typeof args.secretHandle === 'string' ? args.secretHandle.trim() : ''
-    if (!secretHandle) throw new Error('crypto.jwtSign requires secretHandle.')
-    const claims = asRecord(args.claims)
-    if (!claims) throw new Error('crypto.jwtSign requires a plain claims object.')
-    const header = args.header !== undefined ? asRecord(args.header) : undefined
-    if (args.header !== undefined && !header) throw new Error('crypto.jwtSign header must be a plain object.')
-    const alg = (typeof args.alg === 'string' ? args.alg.trim().toUpperCase() : 'HS256') as HostJwtAlg
-    if (alg !== 'HS256' && alg !== 'HS384' && alg !== 'HS512') throw new Error(`Unsupported JWT HMAC alg "${String(alg)}".`)
-    if (header?.alg !== undefined && header.alg !== alg) throw new Error('JWT header.alg must match options.alg.')
-    const ttlMs = args.ttlMs === null ? null : typeof args.ttlMs === 'number' ? args.ttlMs : undefined
-    const allowedOrigins = Array.isArray(args.allowedOrigins)
-      ? args.allowedOrigins.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
-      : undefined
-    const requestedHopId = typeof args.hopReceiptId === 'string' && args.hopReceiptId.trim() ? args.hopReceiptId.trim() : undefined
-    const requestedSlot = typeof args.slot === 'string' && args.slot.trim() ? args.slot.trim() : undefined
-    consumeRunSealBudget(this.options.runId, undefined, { maxPerRun: this.options.maxSealsPerRun ?? this.options.safetyBudgets?.maxSealsPerRun })
-    const sourceMeta = this.capabilityVault.getMeta(secretHandle)
-    const effectiveHopId = requestedHopId ?? sourceMeta?.hopReceiptId
-    const effectiveSlot = requestedSlot && effectiveHopId
-      ? this.resolveImmutableSlot(effectiveHopId, requestedSlot)
-      : (requestedSlot ?? `jwt_${randomBytes(6).toString('hex')}`)
-
-    const minted = this.capabilityVault.hostJwtSign({
-      secretHandle, claims, ...(header ? { header } : {}), alg,
-      ...(requestedHopId ? { hopReceiptId: requestedHopId } : {}), slot: effectiveSlot,
-      ...(ttlMs !== undefined ? { ttlMs } : {}), ...(allowedOrigins?.length ? { allowedOrigins } : {}),
-      runId: this.capabilityVault.runId, enforceKeyEntropy: true,
-    })
-    if (requestedSlot && effectiveHopId) this.sessionSealedHandles.add(`cap:hop_${effectiveHopId}:${requestedSlot}`)
-    this.sessionSealedHandles.add(minted.derivedHandle)
-    const ts = this.nextHostTimestampMs()
-    const hostAttestation: HostCryptoAttestation = {
-      derivedFromCapabilityId: minted.attestation.derivedFromCapabilityId,
-      derivedCapabilityId: minted.derivedHandle,
-      alg: minted.attestation.alg,
-      artifactDigest: minted.attestation.tokenDigest,
-      timestampMs: ts,
-    }
-    this.jwtDerivations.set(minted.derivedHandle, hostAttestation)
-    const opaqueHandleDigest = createHash('sha256').update(`${this.compositeSigningKey}:${minted.derivedHandle}`).digest('hex')
-
-    const record = this.transcript.record({
-      op: 'crypto', startedAt: ts, durationMs: 0,
-      request: {
-        origin: this.options.targetOrigins?.[0] ?? '', method: 'JWT_SIGN', pathAndQuery: `/crypto/jwt/${alg}`,
-        headers: {}, bodyBytes: 0, bodySha256: minted.attestation.claimsDigest,
-        personaHandle: null, sessionRole: 'probe', actorRoleLabel: null,
-        derivedFromCapabilityId: minted.attestation.derivedFromCapabilityId, nonce,
-      },
-      artifact: {
-        kind: 'crypto', derivedFromCapabilityId: minted.attestation.derivedFromCapabilityId,
-        derivedCapabilityId: minted.derivedHandle, alg: minted.attestation.alg, artifactDigest: opaqueHandleDigest,
-      },
-    })
-    const prov = this.getOrCreateProvenance(record.exchangeId, ts)
-    prov.emittedCapabilities.add(minted.derivedHandle)
-    prov.observedResponseDigests.add(minted.attestation.tokenDigest)
-    prov.cryptoAttestations.push(hostAttestation)
-    prov.cleanSession = true
-
-    const { sourceSecretDigest: _omitJwtSrc, tokenDigest: _omitJwtTok, ...publicJwtAttestation } = minted.attestation
-    return this.scrubRecord({
-      exchangeId: record.exchangeId,
-      derivedHandle: minted.derivedHandle,
-      attestation: { ...publicJwtAttestation, timestampMs: ts },
-    })
   }
 
   private async handleAsyncAwaitResult(args: Record<string, unknown>, nonce: string): Promise<unknown> {
@@ -2034,167 +995,6 @@ export class VerifyRpcServer {
     })
   }
 
-  /** Construct a host-signed HostSignedTranscript over all recorded exchanges, OOB events, browser traces, and async polls. */
-  buildHostSignedTranscript(): HostSignedTranscript {
-    const entries: HostTranscriptEntry[] = []
-    const oobEvents: HostOobEvent[] = []
-    const browserTraces: HostBrowserTrace[] = []
-    const asyncPollRecords: HostAsyncPollRecord[] = []
-
-    const sign = <T extends HostTranscriptEntry | HostOobEvent | HostBrowserTrace | HostAsyncPollRecord>(rec: T): T => ({
-      ...rec,
-      hostSignature: signHostRecord(rec, this.compositeSigningKey),
-    })
-
-    for (const record of this.transcript.list()) {
-      const prov = this.exchangeProvenance.get(record.exchangeId)
-      const ts = prov?.timestampMs ?? record.startedAt
-
-      if (record.op === 'oob') {
-        const oobRec: HostOobEvent = {
-          id: record.exchangeId,
-          ...(record.artifact?.token ? { token: record.artifact.token } : {}),
-          ...(record.request?.origin ? { targetOrigin: record.request.origin } : {}),
-          delivered: Boolean(record.artifact?.hit),
-          receivedAtMs: ts,
-          ...(prov && prov.emittedCapabilities.size > 0 ? { emittedCapabilities: [...prov.emittedCapabilities] } : {}),
-          ...(prov && prov.observedResponseDigests.size > 0 ? { observedValueDigests: [...prov.observedResponseDigests] } : {}),
-          ...(prov && prov.correlationIds.size > 0 ? { correlationIds: [...prov.correlationIds] } : {}),
-        }
-        oobEvents.push(sign(oobRec))
-        continue
-      }
-
-      if (record.op === 'browser') {
-        const traceRec: HostBrowserTrace = {
-          id: record.exchangeId,
-          origin: record.request?.origin ?? '',
-          sinks: record.artifact?.executedSentinels ?? [],
-          timestampMs: ts,
-          actorPersona: record.request?.personaHandle ?? null,
-          ...(prov && prov.emittedCapabilities.size > 0 ? { emittedCapabilities: [...prov.emittedCapabilities] } : {}),
-          ...(prov && prov.observedResponseDigests.size > 0 ? { observedValueDigests: [...prov.observedResponseDigests] } : {}),
-          ...(prov && prov.correlationIds.size > 0 ? { correlationIds: [...prov.correlationIds] } : {}),
-        }
-        browserTraces.push(sign(traceRec))
-        continue
-      }
-
-      if (record.op === 'async_poll') continue
-
-      // H-9 / R2-C-9: Kernel plane uses unmodified response bytes and kernel-only sanitized request fields (never vault-scrubbed).
-      const kernelBody = this.rawBodies.get(record.exchangeId) ?? this.transcript.body(record.exchangeId) ?? ''
-      let parsedJson: unknown
-      if (kernelBody.trim()) {
-        try { parsedJson = JSON.parse(kernelBody) } catch { parsedJson = undefined }
-      }
-      const kernelReqBody = prov?.kernelRequestBody ?? prov?.rawRequestBody
-      let parsedReqJson: unknown
-      if (kernelReqBody?.trim()) {
-        try { parsedReqJson = JSON.parse(kernelReqBody) } catch { parsedReqJson = undefined }
-      }
-      // R2-H-8: Prefer capability-injected actor provenance when Authorization/Cookie was supplied by a capability.
-      const capActor = prov?.authCapabilityActor ?? null, req = record.request
-      const handle = capActor ? capActor.handle : (req?.personaHandle ?? null)
-      const signedLabel = capActor ? capActor.roleLabel : (req?.actorRoleLabel ?? null)
-      const typedTenant = capActor ? capActor.tenant : req?.actorTenant
-      const typedPriv = capActor ? capActor.role : req?.actorPrivilege
-      const idn = resolvePersonaIdentity({ roleLabel: signedLabel, tenantRef: typedTenant ?? null, privilege: typedPriv ?? null, handle })
-      const hIdn = !capActor && handle && ((idn.role === null && typedPriv === undefined) || (idn.tenant === null && typedTenant === undefined)) ? resolvePersonaIdentity({ roleLabel: handle, handle }) : null
-      const role = idn.role ?? (!capActor && typedPriv === undefined ? hIdn?.role ?? null : null)
-      const tenant = capActor ? (capActor.tenant ?? null) : (idn.tenant ?? (typedTenant === undefined ? hIdn?.tenant ?? null : null)) // B1: capability tenant is server-bound only
-      const rawRole = record.request?.sessionRole
-      const arm: ImpactStep['arm'] = rawRole === 'control' || rawRole === 'setup' || rawRole === 'cleanup' || rawRole === 'probe'
-        ? rawRole
-        : 'probe'
-      const pathAndQuery = prov?.kernelPathAndQuery ?? this.scrubKernel(record.request?.pathAndQuery ?? '/')
-      const kernelReqHeaders = prov?.kernelRequestHeaders ?? (record.request?.headers ? this.scrubKernelHeaderMap(record.request.headers) : null)
-      const route = pathAndQuery.split('?')[0].replace(/\/+$/, '').toLowerCase() || '/'
-      const status = record.response?.status != null && Number.isFinite(Number(record.response.status))
-        ? Number(record.response.status)
-        : (record.op === 'crypto' || record.op === 'capability' ? 200 : null)
-
-      const wireProv = prov?.wireCredentialProvenance ?? record.request?.wireCredentialProvenance
-      const explicitPlacement = prov?.authPlacement
-        ?? record.request?.credentialPlacement
-        ?? (wireProv ? buildHostAuthPlacement({ wireProvenance: wireProv, requestHeaders: kernelReqHeaders }) : undefined)
-      const entry: HostTranscriptEntry = {
-        exchangeId: record.exchangeId, seq: record.seq, op: record.op, ...(record.raceTransport ? { raceTransport: record.raceTransport } : {}),
-        startedAt: record.startedAt, endedAt: record.startedAt + Math.max(0, record.durationMs), durationMs: record.durationMs,
-        ...(prov?.carrierText ? { carrierText: prov.carrierText } : {}),
-        ...(prov?.evidenceRole ? { evidenceRole: prov.evidenceRole } : (record.op === 'crypto' || record.op === 'capability' ? { evidenceRole: `host_${record.op}_op` } : {})),
-        ...(explicitPlacement ? { credentialPlacement: explicitPlacement } : {}),
-        ...(wireProv ? { wireCredentialProvenance: wireProv } : {}),
-        step: {
-          id: record.exchangeId,
-          arm,
-          method: (record.request?.method ?? 'GET').toUpperCase(),
-          route,
-          pathAndQuery,
-          status,
-          actor: {
-            handle,
-            role,
-            tenant,
-            auth: deriveAmbientAuthFromHeaders(kernelReqHeaders, undefined, explicitPlacement),
-            sameSite: sameSiteFromRecord(record),
-          },
-          ...(parsedJson !== undefined ? { json: parsedJson } : {}),
-          body: kernelBody,
-          ...(parsedReqJson !== undefined ? { requestJson: parsedReqJson } : {}),
-          requestHeaders: kernelReqHeaders,
-          responseHeaders: record.response?.headers ?? null,
-          durationMs: record.durationMs,
-          ...(prov?.evidenceRole ? { evidenceRole: prov.evidenceRole } : {}),
-        },
-        timestampMs: ts,
-        actorPersona: handle,
-        actorRoleLabel: signedLabel,
-        ...(typedTenant !== undefined ? { actorTenant: typedTenant } : {}),
-        ...(typedPriv !== undefined ? { actorPrivilege: typedPriv } : {}),
-        ...(prov && prov.emittedCapabilities.size > 0 ? { emittedCapabilities: [...prov.emittedCapabilities] } : {}),
-        ...(prov && prov.observedResponseDigests.size > 0 ? { observedResponseDigests: [...prov.observedResponseDigests] } : {}),
-        ...(prov && prov.consumedCapabilities.size > 0 ? { consumedCapabilities: [...prov.consumedCapabilities] } : {}),
-        ...(prov && prov.injectedRequestDigests.size > 0 ? { injectedRequestDigests: [...prov.injectedRequestDigests] } : {}),
-        ...(prov && prov.cryptoAttestations.length > 0 ? { cryptoAttestations: prov.cryptoAttestations.map(a => ({ ...a })) } : {}),
-        ...(prov?.entityId ? { entityId: prov.entityId } : {}),
-        ...(prov && prov.correlationIds.size > 0 ? { correlationIds: [...prov.correlationIds] } : {}),
-        ...(prov?.cleanSession !== undefined ? { cleanSession: prov.cleanSession } : {}),
-        ...(prov?.replayAttempt ? { replayAttempt: prov.replayAttempt } : {}),
-        ...(prov?.raceBatchId ? { raceBatchId: prov.raceBatchId } : {}),
-        ...(record.hostExpressionChallenge ? { hostExpressionChallenge: record.hostExpressionChallenge } : {}), ...(record.hostTimingStamp ? { hostTimingChallenge: record.hostTimingStamp } : {}),
-        ...(record.hostBooleanPair ? { hostBooleanPair: record.hostBooleanPair } : {}), ...((record.hostRedirectHost ?? record.hostRedirectCanary?.host) !== undefined ? { hostRedirectCanaryHost: record.hostRedirectHost ?? record.hostRedirectCanary?.host } : {}), ...(record.hostRedirectCanary ? { hostRedirectCanary: record.hostRedirectCanary } : {}),
-      }
-      entries.push(sign(entry))
-    }
-
-    for (const poll of this.asyncPollRecords.values()) {
-      asyncPollRecords.push(sign(poll))
-    }
-
-    return { entries, oobEvents, browserTraces, asyncPollRecords, runId: this.options.runId }
-  }
-
-  /** Verify a host-signed transcript record against this session's private HMAC key without exposing the key. */
-  verifyHostSignature(record: HostSignableRecord): boolean { return verifyHostRecordSignature(record, this.compositeSigningKey) }
-
-  /** Build a read-only kernel-plane HostFactLog from this session's host-signed transcript. */
-  buildHostFactLog(): HostFactLog { return HostFactLog.fromTranscript(this.buildHostSignedTranscript()) }
-
-  /** A2: evaluate a host-built single-hop agent-script receipt through the production 1-node composite envelope (this session's private signing key + host persona policy); `factLog` must carry entries signed by this session. */
-  evaluateSingleHopReceipt(factLog: HostFactLog, built: Parameters<typeof evaluateSingleHopProductionEnvelope>[1]): TerminalOracleResult {
-    const personaRoleLabels = hostPersonaRoleLabels(this.options.grant)
-    return evaluateSingleHopProductionEnvelope(factLog, built, { signingKey: this.compositeSigningKey, compositeOptions: { ...(personaRoleLabels ? { personaRoleLabels } : {}), ...this.options.compositeVerifyOptions } })
-  }
-
-  /** Host-side verification of a CompositeProofReceipt against this session's signed transcript & capability vault. */
-  verifyComposite(rawReceipt: unknown, options?: Omit<CompositeVerifyOptions, 'signingKey'>): CompositeReceiptVerification {
-    const factLog = HostFactLog.fromTranscript(this.buildHostSignedTranscript()), personaRoleLabels = hostPersonaRoleLabels(this.options.grant)
-    const res = defaultTerminalOracleRegistry.evaluate(factLog, { kind: 'composite', receipt: rawReceipt },
-      { compositeOptions: { autoDagAugmenter: augmentCompositeReceiptWithAutoDag, ...(personaRoleLabels ? { personaRoleLabels } : {}), ...this.options.compositeVerifyOptions, ...options }, signingKey: this.compositeSigningKey, strictHostDerivation: true, policyJudgeEvaluator: evaluatePolicyJudge, compileFixPredicate: compileVerifyFixPredicate })
-    return res.composite!
-  }
-
   private handleCompositeVerify(args: Record<string, unknown>): unknown {
     const rawReceipt = args.receipt !== undefined ? args.receipt : args
     const rawObj = asRecord(rawReceipt)
@@ -2250,21 +1050,7 @@ export class VerifyRpcServer {
       verificationId: recorded.verificationId, reason: workerReason, rejectedBy: workerRejectedBy, missingEvidence: workerMissing, claim,
     })
   }
-
-  private proveHost(): ProveHandlerHost {
-    return {
-      runId: this.options.runId, transcript: this.transcript, defaultOrigin: this.options.targetOrigins?.[0],
-      canaryBroker: this.options.canary ?? (this.options.grant as Grant & { canaryBroker?: VerifyCanaryBroker }).canaryBroker,
-      diffDigestKey: this.compositeSigningKey,
-      runHttpExchange: async (args, nonce, stamps) => await this.handleHttp(args, nonce, 'http', stamps) as ProveHttpExchangeResult,
-      exchangeViewFromTranscript: id => this.exchangeViewFromTranscript(id), exchangeCleanSession: id => this.exchangeProvenance.get(id)?.cleanSession,
-      runOob: args => this.handleOob(args), runRace: (args, nonce) => this.handleRace(args, nonce),
-      scrubRecord: value => this.scrubRecord(value),
-    }
-  }
 }
-
-function hostPersonaRoleLabels(grant: Pick<Grant, 'personas'> | undefined): Record<string, string> | undefined { return grant?.personas?.size ? Object.fromEntries([...grant.personas.entries()].filter(([, p]) => Boolean(p.roleLabel)).map(([h, p]) => [h, p.roleLabel])) : undefined }
 
 export interface LocalAttemptFactoryOptions extends LocalAttemptFactoryBaseOptions {
   createRpcOptions: (nonce: string, attempt: 1 | 2) => Omit<VerifyRpcSessionOptions, 'nonce'>
