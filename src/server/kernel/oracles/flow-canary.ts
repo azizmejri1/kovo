@@ -227,8 +227,10 @@ export function evaluateFlowCanary(input: FlowCanaryInput): FlowCanaryVerdict {
     }
     const g = f.shareGrant
     if (victimSide && g !== undefined) {
-      const t = norm(g?.target)
-      if (!t || t === probeTenant || t === probePrincipal || PUBLIC_TARGETS.has(t)) {
+      const t = norm(g?.target), reaches = t === probeTenant || t === probePrincipal || PUBLIC_TARGETS.has(t)
+      // C20-M1: an unresolved grant on the seed itself (e.g. invite route) is not intervening unless it names the prober.
+      const seedNamesProber = r === seedR && probePrincipal.length >= 3 && view(r.req).includes(probePrincipal)
+      if (r === seedR ? reaches || (!t && seedNamesProber) : !t || reaches) {
         return verdict('intervening_share_grant', 'victim share reaches prober or public', f.exchangeId)
       }
     }
