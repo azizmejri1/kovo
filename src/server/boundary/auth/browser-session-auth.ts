@@ -644,16 +644,6 @@ async function newRefreshBrowserContext(
   })
 }
 
-const BROWSER_SESSION_REFRESH_HOST: BrowserSessionRefreshHost = Object.freeze({
-  resolveBrowserSessionEgressPolicy,
-  createBrowserSessionProxy,
-  installBrowserSessionContextGuards,
-  launchDefaultBrowserSessionChromium,
-  newRefreshBrowserContext,
-  DEFAULT_REFRESH_SETTLE_MS,
-  DEFAULT_REFRESH_TIMEOUT_MS,
-})
-
 /**
  * Load a persisted Playwright `storageState` into a fresh headless Chromium context routed
  * through `EgressGateway.createLoopbackProxy`, navigate to `targetOrigin + verifyPath`, wait
@@ -664,5 +654,16 @@ const BROWSER_SESSION_REFRESH_HOST: BrowserSessionRefreshHost = Object.freeze({
 export async function refreshBrowserSession(
   options: RefreshBrowserSessionOptions,
 ): Promise<RefreshedBrowserSession> {
-  return await refreshBrowserSessionWith(BROWSER_SESSION_REFRESH_HOST, options)
+  // R3-08: the host is built here (not a module const) so the strict egress/scope guards stay directly
+  // AST-reachable from this production entry (`evaluateBrowserSessionProxyOrigin` via `createBrowserSessionProxy`).
+  const host: BrowserSessionRefreshHost = Object.freeze({
+    resolveBrowserSessionEgressPolicy,
+    createBrowserSessionProxy,
+    installBrowserSessionContextGuards,
+    launchDefaultBrowserSessionChromium,
+    newRefreshBrowserContext,
+    DEFAULT_REFRESH_SETTLE_MS,
+    DEFAULT_REFRESH_TIMEOUT_MS,
+  })
+  return await refreshBrowserSessionWith(host, options)
 }
