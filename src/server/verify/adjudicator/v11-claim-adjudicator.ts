@@ -404,9 +404,12 @@ export function evaluateV11Claim(claim: V11OracleClaim, ctx: V11ClaimContext): V
   }
   if (claim.oracle === 'flow_canary') {
     const probeFact = get(claim.probeExchangeId)
+    // C20-M1 R3-05: host-attested prober identity (vault login email) lets the kernel tell an invite-to-prober seed apart.
+    const probePersona = probeFact?.actor ? personas.get(probeFact.actor) : undefined
     const flowIn = {
       canary: claim.canary, mintLedger: toFlowMintLedger(activeMintLedger, factLog),
       seedExchangeId: claim.seedExchangeId, probeExchangeId: claim.probeExchangeId, anonControlExchangeId: claim.anonControlExchangeId,
+      ...(probePersona ? { probeIdentifiers: [probePersona.loginConfig?.email ?? ''].filter(Boolean) } : {}),
     }
     const facts = factLog.orderedExchanges().map(f => toFlowFact(f, personas))
     const raw = kernel.evaluateFlowCanary({ ...flowIn, factLog: facts })
