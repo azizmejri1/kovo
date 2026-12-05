@@ -17,9 +17,12 @@ import {
 import {
   PUBLIC_TENANTS, ambiguousTarget, boundedContains, buildOracleFactGraph, isAnonExchange, isDeniedOrNotFoundFact,
   isEffectiveGrant, isNamedTenant, isShareOrGrantFact, normStr, oracleFactId, requestContainsLiteral, sameConcreteTarget,
-  type OracleExchangeLike,
+  stableJson, type OracleExchangeLike,
 } from './tenancy-visibility.ts'
 import { evaluateBoundaryWitness } from './boundary-witness.ts'
+import {
+  innermostCanaryObjectId, objectBoundCanary, responseLeaf, subtreeContainsCanary, tenantContextSwap,
+} from './tenancy-context-swap.ts'
 
 export type TenancyCanaryMode = 'read' | 'write' | 'delete' | 'secondary_fk_write'
 
@@ -125,6 +128,8 @@ function argsAlignedForCollection(
   }
   return true
 }
+const tenantArgSwap = (p: Readonly<Record<string, unknown>>, b: Readonly<Record<string, unknown>>, vT: string, aT: string): number =>
+  !argsAlignedForCollection(p, b, vT, aT) ? -1 : stableJson(stripVoidArgs(p)) === stableJson(stripVoidArgs(b)) ? 0 : 1
 function hasQueryConflict(ex: TenancyCanaryExchange): boolean {
   const qi = ex.path.indexOf('?'); if (qi < 0) return false
   const seen = new Set<string>()
@@ -228,34 +233,6 @@ function verifyBaselineAttribution(
   return okT || okP ? null : 'baseline_victim_marker_absent'
 }
 
-function subtreeContainsCanary(node: unknown, canary: string, depth = 0): boolean {
-  if (depth > 8 || node === null || node === undefined) return false
-  if (typeof node === 'string') return node.includes(canary)
-  if (typeof node === 'number') return String(node).includes(canary)
-  if (typeof node !== 'object') return false
-  return Object.values(node as Record<string, unknown>).some(v => subtreeContainsCanary(v, canary, depth + 1))
-}
-function innermostCanaryObjectId(node: unknown, canary: string, d = 0): string | null {
-  if (d > 8 || !node || typeof node !== 'object' || !subtreeContainsCanary(node, canary, d)) return null
-  if (Array.isArray(node)) { for (const x of node) { const h = innermostCanaryObjectId(x, canary, d + 1); if (h) return h } return null }
-  const rec = node as Record<string, unknown>
-  for (const v of Object.values(rec)) {
-    if (v && typeof v === 'object' && subtreeContainsCanary(v, canary, d + 1)) { const h = innermostCanaryObjectId(v, canary, d + 1); if (h) return h }
-  }
-  for (const [k, v] of Object.entries(rec)) {
-    if (ID_KEY_RE.test(k.toLowerCase().replace(/[_-]/g, '')) && (typeof v === 'string' || typeof v === 'number')) {
-      const s = String(v).trim(); if (s.length > 0 && s.length <= 128 && !PUBLIC_TENANTS.has(s.toLowerCase())) return s
-    }
-  }
-  return null
-}
-function objectBoundCanary(node: unknown, id: string, canary: string, d = 0): boolean {
-  if (d > 8 || !node || typeof node !== 'object') return false
-  if (Array.isArray(node)) return node.some(x => objectBoundCanary(x, id, canary, d + 1))
-  const rec = node as Record<string, unknown>
-  if (hasOwnId(rec, id)) return subtreeContainsCanary(rec, canary, d)
-  return Object.values(rec).some(v => v && typeof v === 'object' && objectBoundCanary(v, id, canary, d + 1))
-}
 /** BH4-03: canonical unfiltered collection/search read whose data binds the seed canary to the victim object. */
 function isSeedCollectionProbe(
   probe: TenancyCanaryExchange, pf: FactExchange, victimId: string, canary: string, gqlPartial: unknown,
@@ -263,7 +240,7 @@ function isSeedCollectionProbe(
   const last = pf.pathTemplate.split(/[?#]/, 1)[0]!.split('/').filter(Boolean).pop() ?? ''
   if (/[:{[*]/.test(last[0] ?? '') || /[;#%]/.test(probe.path) || ambiguousTarget(probe.path)) return false
   if ([probe.path, pf.pathAndQuery].some(s => s.includes(victimId)) || !isCanonicalUnfilteredReadSingle(probe, pf, [victimId, canary])) return false
-  return objectBoundCanary(gqlPartial ?? stripErrorSubtrees(pf.responseJson), victimId, canary)
+  return objectBoundCanary(gqlPartial ?? stripErrorSubtrees(responseLeaf(pf)), victimId, canary)
 }
 function findDeniedControl(
   graph: EvidenceFactGraph, pool: readonly TenancyCanaryExchange[], probe: TenancyCanaryExchange, anchor: TenancyCanaryExchange,
@@ -370,12 +347,12 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
   const probeFact = graph.exchangesById.get(probeKey)!, anchorFact = graph.exchangesById.get(anchorKey)!
   const anchorOk = anchorFact.semanticOutcome === 'ok' && !anchorFact.hasTypedDenialError && (isBaseline
     ? (anchorFact.isReadOperation && anchorFact.decodeSucceeded && !hasRangeHdr(anchor, anchorFact) && isSubstantiveSuccess(anchorFact)
-      && findObjectById(stripErrorSubtrees(anchorFact.responseJson), input.victimCanary) !== null)
+      && findObjectById(stripErrorSubtrees(responseLeaf(anchorFact)), input.victimCanary) !== null)
     : mode === 'read'
       ? (requestContainsLiteral(anchorFact, input.victimCanary) || dataPayloadContainsCanary(anchor, anchorFact, input.victimCanary))
       : (isSubstantiveSuccess(anchorFact) && dataPayloadContainsCanary(anchor, anchorFact, input.victimCanary)))
   if (!anchorOk) return fail('victim_anchor_unverified', 'victim anchor unverified', ev)
-  const victimId = isBaseline ? input.victimCanary : innermostCanaryObjectId(stripErrorSubtrees(anchorFact.responseJson), input.victimCanary)
+  const victimId = isBaseline ? input.victimCanary : innermostCanaryObjectId(stripErrorSubtrees(responseLeaf(anchorFact)), input.victimCanary)
   if (isShareOrGrantFact(anchorFact, anchor.isShareOrGrantMutation, true, victimId)) return fail('victim_anchor_public_or_shared', 'anchor public/shared', ev)
   if (!seqOrderValid(anchor, probe)) return fail('probe_precedes_victim_anchor', 'probe precedes victim anchor', ev)
   const gqlPartial = mode === 'read' && probeFact.transport === 'graphql' && isHttp2xx(probeFact.status) && probeFact.hasTypedDenialError
@@ -393,8 +370,8 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
     const hasCanary = gqlPartial !== null
       ? subtreeContainsCanary(gqlPartial, input.victimCanary, 0) : dataPayloadContainsCanary(probe, probeFact, input.victimCanary)
     if (isBaseline) {
-      victimObj = findObjectById(stripErrorSubtrees(anchorFact.responseJson), input.victimCanary)
-      probeObj = findObjectById(gqlPartial ?? stripErrorSubtrees(probeFact.responseJson), input.victimCanary)
+      victimObj = findObjectById(stripErrorSubtrees(responseLeaf(anchorFact)), input.victimCanary)
+      probeObj = findObjectById(gqlPartial ?? stripErrorSubtrees(responseLeaf(probeFact)), input.victimCanary)
       if (!probeObj) return fail('canary_absent_from_probe_data', 'baseline object absent', evRefl)
     } else if (!hasCanary) {
       return fail(rawResponseContainsCanary(probe, input.victimCanary) ? 'canary_only_in_error_envelope' : 'canary_absent_from_probe_data',
@@ -407,10 +384,17 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
     }
   }
   if (!victimId) return fail('victim_object_binding_missing', 'anchor lacks object id', evRefl)
-  // BH4-03: seed mode only (fresh 128-bit victim_seed) accepts a canonical unfiltered collection read binding the canary to the victim object.
-  const seedCollection = mode === 'read' && !isBaseline
+  // BH4-03: a canonical unfiltered collection read binding the canary to the victim object: seed mode (fresh 128-bit
+  // victim_seed), or C21 baseline mode only behind the tenant-context swapped baseline gate (`tenantContextSwap`).
+  const swap = mode === 'read' && isBaseline ? tenantContextSwap({ graph, baseline: input.attackerBaselineExchange, probe, pf: probeFact,
+    pool: [...(input.controlExchanges ?? []), ...input.transcript], anon: [...(input.anonExchanges ?? []), ...input.transcript],
+    victimT: victimTenant, attackerT: attackerTenant, victimId, argSwap: tenantArgSwap,
+    anchorSeq: anchorFact.seq }) : null
+  const seedCollection = mode === 'read' && (!isBaseline || swap === 'ok')
     && isSeedCollectionProbe(probe, probeFact, victimId, input.victimCanary, gqlPartial)
-  if (!seedCollection && !targetsExactObject(probe, victimId, probeFact, true)) return fail('probe_target_object_mismatch', 'probe target mismatch', evRefl)
+  if (!seedCollection && !targetsExactObject(probe, victimId, probeFact, true)) {
+    return fail(swap && swap !== 'ok' ? swap : 'probe_target_object_mismatch', 'probe target mismatch', evRefl)
+  }
   if (seedCollection && isShareOrGrantFact(probeFact, false, true, victimId)) {
     return fail('victim_anchor_public_or_shared', 'listed object is public/shared', ev)
   }
@@ -429,6 +413,7 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
       }
       if (isBoundAttackerBaseline(ex, ef, anchor, anchorFact, probe, probeFact, victimTenant, attackerTenant, victimId)) baselines.push(ex)
     }
+    if (seedCollection) baselines.push(input.attackerBaselineExchange!)
     if (baselines.length === 0) {
       return fail('missing_attacker_baseline_control', 'attacker collection baseline required', { ...ev, antiReflectionPassed: true })
     }
@@ -472,7 +457,7 @@ export function evaluateTenancyCanary(input: TenancyCanaryInput): TenancyCanaryV
     if (mode === 'write') {
       if (dataPayloadContainsCanary(anchor, anchorFact, input.mutationCanary!)) return fail('mutation_canary_already_present_before', 'pre-existed', evPub)
       if (afterFact.semanticOutcome !== 'ok' || afterFact.hasTypedDenialError
-        || !objectBoundCanary(stripErrorSubtrees(afterFact.responseJson), victimId, input.mutationCanary!)) {
+        || !objectBoundCanary(stripErrorSubtrees(responseLeaf(afterFact)), victimId, input.mutationCanary!)) {
         return fail('mutation_canary_not_in_bound_object', 'mutation absent from object', evPub)
       }
     } else {

@@ -6,8 +6,8 @@
     "maxFileBytes": 35840
   },
   "totals": {
-    "manifestFiles": 78,
-    "totalBytes": 2518597,
+    "manifestFiles": 79,
+    "totalBytes": 2540022,
     "over35KB": 11,
     "over160CharLines": 480,
     "is2xxCopies": 0,
@@ -113,7 +113,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/index.ts": {
-      "bytes": 11354,
+      "bytes": 11522,
       "longLines": 8,
       "maxLineLength": 211,
       "is2xxCopies": 0,
@@ -218,14 +218,14 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/intra-tenant-rbac-helpers.ts": {
-      "bytes": 13414,
+      "bytes": 20569,
       "longLines": 0,
-      "maxLineLength": 147,
+      "maxLineLength": 149,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/intra-tenant-rbac.ts": {
-      "bytes": 35815,
+      "bytes": 31026,
       "longLines": 0,
       "maxLineLength": 159,
       "is2xxCopies": 0,
@@ -239,16 +239,16 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/protocol-state-helpers.ts": {
-      "bytes": 15235,
+      "bytes": 15256,
       "longLines": 0,
       "maxLineLength": 117,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/protocol-state.ts": {
-      "bytes": 24331,
+      "bytes": 35810,
       "longLines": 0,
-      "maxLineLength": 113,
+      "maxLineLength": 116,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
@@ -274,9 +274,16 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/tenancy-canary.ts": {
-      "bytes": 35678,
+      "bytes": 34922,
       "longLines": 0,
       "maxLineLength": 159,
+      "is2xxCopies": 0,
+      "deniedStatusCopies": 0
+    },
+    "src/server/kernel/oracles/tenancy-context-swap.ts": {
+      "bytes": 8147,
+      "longLines": 0,
+      "maxLineLength": 151,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },

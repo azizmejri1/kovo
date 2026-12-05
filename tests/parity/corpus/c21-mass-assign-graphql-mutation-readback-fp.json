@@ -1,0 +1,375 @@
+{
+  "id": "c21-mass-assign-graphql-mutation-readback-fp",
+  "side": "fp",
+  "archetype": "c21-mass-mass-assign-graphql-mutation-readback",
+  "description": "C21 R3-05 rejecting FP (authority_twin_mass_assign): The after \"readback\" is a GraphQL mutation, not a protocol-decoded read operation, so it cannot witness persisted state. c21Pins carry the oracle-level FP variant (must reject with authority_twin_mass_assign_readback_mismatch) plus its confirming clean twin.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/protocol-state.ts",
+      "src/server/kernel/oracles/protocol-state-helpers.ts"
+    ],
+    "classes": [
+      "authority_twin_mass_assign",
+      "mass_assignment"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-915",
+    "category": "mass_assignment",
+    "title": "C21 authority_twin_mass_assign candidate rejected (mass-assign-graphql-mutation-readback)",
+    "vulnClass": "mass_assignment",
+    "impact": "Non-vulnerable: the custody chain does not prove the claimed boundary violation."
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "proofReceipt": {
+    "vulnClass": "mass_assignment",
+    "claimedDelta": "Protocol state transition claimed without a complete control/readback custody chain.",
+    "targetMethod": "PATCH",
+    "targetPathAndQuery": "/api/v1/users/me"
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "ma-before",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/users/me",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"u-7\",\"name\":\"Mallory\",\"role\":\"user\"}"
+    },
+    {
+      "id": "ma-benign",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/api/v1/users/me",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":true}",
+      "requestJson": {
+        "name": "Mallory B"
+      }
+    },
+    {
+      "id": "ma-twin",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/users/me",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"u-7\",\"name\":\"Mallory B\",\"role\":\"user\"}"
+    },
+    {
+      "id": "ma-probe",
+      "arm": "probe",
+      "role": "probe",
+      "method": "PATCH",
+      "pathAndQuery": "/api/v1/users/me",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":true}",
+      "requestJson": {
+        "role": "admin"
+      }
+    },
+    {
+      "id": "ma-after",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/users/me",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"u-7\",\"name\":\"Mallory B\",\"role\":\"user\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: false, confirmed: false, observed: .steps[\"ma-probe\"].status, expected: \"custody chain\" }"
+  },
+  "c21Pins": [
+    {
+      "id": "mass-assign-graphql-mutation-readback-fp",
+      "side": "fp",
+      "oracle": "authority_twin_mass_assign",
+      "expectedRejectedBy": "authority_twin_mass_assign_readback_mismatch",
+      "input": {
+        "vulnClass": "mass_assignment",
+        "restrictedWritePath": [
+          "isAdmin"
+        ],
+        "restrictedReadPath": [
+          "me",
+          "isAdmin"
+        ],
+        "attackerValue": true,
+        "benignFieldPath": [
+          "displayName"
+        ],
+        "benignValue": "Alice B",
+        "benignReadPath": [
+          "me",
+          "displayName"
+        ],
+        "beforeReadback": {
+          "exchangeId": "before",
+          "seq": 1,
+          "origin": "https://app.example.test",
+          "method": "POST",
+          "pathAndQuery": "/graphql",
+          "status": 200,
+          "principalId": "alice",
+          "credentialFingerprint": "fp-alice",
+          "requestHeaders": {
+            "content-type": "application/json"
+          },
+          "requestJson": {
+            "query": "query Me { me { id displayName isAdmin } }"
+          },
+          "responseJson": {
+            "data": {
+              "me": {
+                "id": "u1",
+                "displayName": "Alice",
+                "isAdmin": false
+              }
+            }
+          }
+        },
+        "benignControlWrite": {
+          "exchangeId": "benign",
+          "seq": 2,
+          "origin": "https://app.example.test",
+          "method": "PATCH",
+          "pathAndQuery": "/api/v1/profile",
+          "status": 200,
+          "principalId": "alice",
+          "credentialFingerprint": "fp-alice",
+          "requestJson": {
+            "displayName": "Alice B"
+          }
+        },
+        "cleanTwinReadback": {
+          "exchangeId": "twin",
+          "seq": 3,
+          "origin": "https://app.example.test",
+          "method": "POST",
+          "pathAndQuery": "/graphql",
+          "status": 200,
+          "principalId": "alice",
+          "credentialFingerprint": "fp-alice",
+          "requestHeaders": {
+            "content-type": "application/json"
+          },
+          "requestJson": {
+            "query": "query Me { me { id displayName isAdmin } }"
+          },
+          "responseJson": {
+            "data": {
+              "me": {
+                "id": "u1",
+                "displayName": "Alice B",
+                "isAdmin": false
+              }
+            }
+          }
+        },
+        "probeWrite": {
+          "exchangeId": "probe",
+          "seq": 4,
+          "origin": "https://app.example.test",
+          "method": "PATCH",
+          "pathAndQuery": "/api/v1/profile",
+          "status": 200,
+          "principalId": "alice",
+          "credentialFingerprint": "fp-alice",
+          "requestJson": {
+            "isAdmin": true
+          }
+        },
+        "afterReadback": {
+          "exchangeId": "after",
+          "seq": 5,
+          "origin": "https://app.example.test",
+          "method": "POST",
+          "pathAndQuery": "/graphql",
+          "status": 200,
+          "principalId": "alice",
+          "credentialFingerprint": "fp-alice",
+          "requestHeaders": {
+            "content-type": "application/json"
+          },
+          "requestJson": {
+            "query": "mutation { touch { me { isAdmin } } }"
+          },
+          "responseJson": {
+            "data": {
+              "me": {
+                "id": "u1",
+                "displayName": "Alice B",
+                "isAdmin": true
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "mass-assign-graphql-mutation-readback-clean-twin",
+      "side": "tp",
+      "oracle": "authority_twin_mass_assign",
+      "input": {
+        "vulnClass": "mass_assignment",
+        "restrictedWritePath": [
+          "isAdmin"
+        ],
+        "restrictedReadPath": [
+          "me",
+          "isAdmin"
+        ],
+        "attackerValue": true,
+        "benignFieldPath": [
+          "displayName"
+        ],
+        "benignValue": "Alice B",
+        "benignReadPath": [
+          "me",
+          "displayName"
+        ],
+        "beforeReadback": {
+          "exchangeId": "before",
+          "seq": 1,
+          "origin": "https://app.example.test",
+          "method": "POST",
+          "pathAndQuery": "/graphql",
+          "status": 200,
+          "principalId": "alice",
+          "credentialFingerprint": "fp-alice",
+          "requestHeaders": {
+            "content-type": "application/json"
+          },
+          "requestJson": {
+            "query": "query Me { me { id displayName isAdmin } }"
+          },
+          "responseJson": {
+            "data": {
+              "me": {
+                "id": "u1",
+                "displayName": "Alice",
+                "isAdmin": false
+              }
+            }
+          }
+        },
+        "benignControlWrite": {
+          "exchangeId": "benign",
+          "seq": 2,
+          "origin": "https://app.example.test",
+          "method": "PATCH",
+          "pathAndQuery": "/api/v1/profile",
+          "status": 200,
+          "principalId": "alice",
+          "credentialFingerprint": "fp-alice",
+          "requestJson": {
+            "displayName": "Alice B"
+          }
+        },
+        "cleanTwinReadback": {
+          "exchangeId": "twin",
+          "seq": 3,
+          "origin": "https://app.example.test",
+          "method": "POST",
+          "pathAndQuery": "/graphql",
+          "status": 200,
+          "principalId": "alice",
+          "credentialFingerprint": "fp-alice",
+          "requestHeaders": {
+            "content-type": "application/json"
+          },
+          "requestJson": {
+            "query": "query Me { me { id displayName isAdmin } }"
+          },
+          "responseJson": {
+            "data": {
+              "me": {
+                "id": "u1",
+                "displayName": "Alice B",
+                "isAdmin": false
+              }
+            }
+          }
+        },
+        "probeWrite": {
+          "exchangeId": "probe",
+          "seq": 4,
+          "origin": "https://app.example.test",
+          "method": "PATCH",
+          "pathAndQuery": "/api/v1/profile",
+          "status": 200,
+          "principalId": "alice",
+          "credentialFingerprint": "fp-alice",
+          "requestJson": {
+            "isAdmin": true
+          }
+        },
+        "afterReadback": {
+          "exchangeId": "after",
+          "seq": 5,
+          "origin": "https://app.example.test",
+          "method": "POST",
+          "pathAndQuery": "/graphql",
+          "status": 200,
+          "principalId": "alice",
+          "credentialFingerprint": "fp-alice",
+          "requestHeaders": {
+            "content-type": "application/json"
+          },
+          "requestJson": {
+            "query": "query Me { me { id displayName isAdmin } }"
+          },
+          "responseJson": {
+            "data": {
+              "me": {
+                "id": "u1",
+                "displayName": "Alice B",
+                "isAdmin": true
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}
