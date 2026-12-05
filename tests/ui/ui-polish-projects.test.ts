@@ -911,6 +911,20 @@ function defineSuite(): void {
       }))
     })
 
+    it('relative run times hydrate cleanly when the browser clock straddles a minute past SSR', async t => {
+      if (skipReason) return t.skip(skipReason)
+      // Seeded runs sit 30s/60s/120s in the past, so a 90s skew flips "just now" / "N minutes ago"
+      // between the server render and hydration (slow CI runners hit this naturally). Any useNow()
+      // label rendered without suppressHydrationWarning surfaces as React #418 in pageErrors.
+      await withPage(main!, desktop, 'light', async page => {
+        await page.clock.install({ time: Date.now() + 90_000 })
+        await page.goto(main!.origin + '/', { waitUntil: 'domcontentloaded' })
+        await page.getByRole('heading', { name: 'Projects', level: 1 }).waitFor()
+        await settle(page)
+        for (const tab of [undefined, 'runs']) await openProject(page, main!, ids!.workbench, tab)
+      })
+    })
+
     it('no uncaught page errors', t => {
       if (skipReason) return t.skip(skipReason)
       assert.deepEqual(pageErrors, [])

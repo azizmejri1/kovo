@@ -391,7 +391,8 @@ export function ProjectOverviewTab({ data, onSelectTab, onNewRun }: Props) {
               {posture.title}
               {project.environment === 'local-lab' && <Badge variant="warn">Local Lab</Badge>}
             </div>
-            <div className="text-[12px] leading-[18px] text-fg-subtle">{postureSub}</div>
+            {/* postureSub embeds a useNow() relative time; SSR and hydration clocks can straddle a minute. */}
+            <div className="text-[12px] leading-[18px] text-fg-subtle" suppressHydrationWarning>{postureSub}</div>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1.5 text-[12px] tabular-nums text-fg-subtle">
