@@ -37,3 +37,13 @@ member of the victim tenant is undetectable, as in exact-object mode). `tenant_r
 host-verified whitebox guard (a handler-level owner exemption beneath an admin router guard cannot be seen).
 `benignReadPath` is caller-chosen, but the FP-bearing invariants (value absent before and in the clean twin, present after) are
 unchanged. `step_up_bypass` has no production caller yet.
+
+## C21 W0B: non-REST RBAC Flight premise (audit ID ledger)
+
+- Branch: `agents/c21-w0b-rbac-flight-premise`
+- Scope: protocol codec `next-flight.ts` (kernel manifest) plus the Next-Action codec; verifier seams in
+  `live-tenancy-verifier` / `sibling-role-attestation` (non-kernel).
+
+| ID | Oracle / seam | Gap | Fail-closed invariants kept |
+|----|---------------|-----|-----------------------------|
+| C21-W0B | Next-Action / Flight codec `dataPayload`; non-REST RBAC control selection and premises | Flight decoding lived only inside `extractNextActionFlightData`, so marked tRPC / GraphQL / Next-Action RBAC probes had no decoded payload to bind controls, Next-Action premises or `victim_baseline_id` harvest against. | Single shared `decodeNextFlightPayload` (undefined for non-Flight content types and truncated / error / auth-denial / redirect streams; raw bytes never rewritten). `success` Next-Action responses expose the decoded payload as `dataPayload` only; outcome and `hasSubstantiveData` unchanged, and no kernel oracle or fact-graph path reads `dataPayload`, so no verdict moves. Kernel-manifest bytes stay flat. |
