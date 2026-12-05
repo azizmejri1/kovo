@@ -28,15 +28,14 @@ import {
 } from '../inline/live-tenancy-verifier.ts'
 import { compileProofPlan, executeProofPlan, type ExecuteProofPlanParams } from '../inline/prove-hypothesis-compiler.ts'
 import {
-  buildOpaqueRoleRbacClaim, choreographMissingControls, isV11ControlChoreographyEnabled,
-  KOVO_V11_CONTROL_CHOREOGRAPHY_ENV, mergePathAndQuery, runChoreographedAdjudication,
+  buildOpaqueRoleRbacClaim, choreographMissingControls, mergePathAndQuery, runChoreographedAdjudication,
   type ChoreographMissingControlsInput, type ChoreographMissingControlsResult, type ChoreographRequest,
   type ChoreographResponse, type ChoreographSendAsPersona,
 } from '../inline/verify-auto-choreograph.ts'
 import { experimentActorFacts, planForReplayPass, ReplayCreatedObjectBinder } from './experiment-replay-pass.ts'
 import { evaluateV11Claim, parseJsonSafe, type V11KisSink, type V11OracleClaim } from './v11-claim-adjudicator.ts'
 
-export { choreographMissingControls, isV11ControlChoreographyEnabled, KOVO_V11_CONTROL_CHOREOGRAPHY_ENV, mergePathAndQuery }
+export { choreographMissingControls, mergePathAndQuery }
 export type {
   ChoreographMissingControlsInput, ChoreographMissingControlsResult, ChoreographRequest, ChoreographResponse, ChoreographSendAsPersona,
 }
@@ -689,7 +688,7 @@ export async function executeExperimentPlan(params: {
   }
   const { transport, personas } = params
   const replayCount = Math.max(1, Math.min(3, Math.floor(params.plan.replayCount ?? 2)))
-  const enableChoreo = params.autoChoreograph ?? params.plan.autoChoreograph ?? isV11ControlChoreographyEnabled()
+  const enableChoreo = params.autoChoreograph ?? params.plan.autoChoreograph ?? true
   // Each pass mints + proves its OWN fresh canary on its OWN created object in its OWN fresh fact log (never a pass-1 anchor).
   const createdObjects = new ReplayCreatedObjectBinder()
   const runOnce = async (passIndex: number): Promise<TranscriptAdjudicationOutcome> => {

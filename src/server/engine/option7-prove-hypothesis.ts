@@ -393,7 +393,6 @@ export interface LiveProveHypothesisDeps {
   /** Same persistence seam as `verify_chain` direct-oracle confirmations; returns the persisted finding id. */
   readonly persistFinding: (input: ProveHypothesisPersistInput) => string
   readonly onEvent?: ProveHypothesisEventSink
-  readonly env?: Env
 }
 
 const TENANCY_FAMILY_ORACLES: ReadonlySet<string> = new Set(['tenancy_canary', 'flow_canary', 'field_scope_rls'])
@@ -426,13 +425,12 @@ const liveCompilerTransport = (transport: Option7HttpTransport): ProofCompilerTr
 }
 
 /**
- * Live `prove_hypothesis` host (`KOVO_PROVE_HYPOTHESIS_V1`; null when off): a run-scoped `RunEntityFactory` joined over the
+ * Live `prove_hypothesis` host (always wired by the live adapters; model exposure stays on `isProveHypothesisOffered`): a run-scoped `RunEntityFactory` joined over the
  * persona ledger, wire catalog and the run's `RunCanaryRegistry` (Stage 0.5 seeds), running the 2-pass Proof Compiler over
  * the live broker + untouched kernel. Confirmations persist through the `verify_chain` seam; a confirmed verdict without a
  * kernel receipt (or whose attacker variant is not in the host transcript) fails closed as `inconclusive`.
  */
-export function createLiveProveHypothesisHost(deps: LiveProveHypothesisDeps): ProveHypothesisHost | null {
-  if (!isProveHypothesisV1Enabled(deps.env ?? process.env)) return null
+export function createLiveProveHypothesisHost(deps: LiveProveHypothesisDeps): ProveHypothesisHost {
   const registry = getRunCanaryRegistry(deps.runId), send = liveCompilerTransport(deps.transport)
   const factory = registry.createFactory({
     ledger: deps.personaLedger, allowedOrigins: deps.allowedOrigins, ...(deps.wireCatalog ? { catalog: deps.wireCatalog } : {}),

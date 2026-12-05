@@ -147,8 +147,8 @@ function closeMatrixNoLlmRun(host: V9LiveSeamHost, run: Run, assignmentId: strin
 
 /**
  * Full `$0`-LLM runner for `--no-llm` (`deterministicOnly`; zero LLM profiles required). The Recall v10 matrix sweep is
- * the sole `--no-llm` path (the legacy deterministic floor lane is retired), so `KOVO_V10_MATRIX_SWEEP` does not gate it;
- * that flag only controls the agentic Option-7 matrix sweep.
+ * the sole `--no-llm` path (the legacy deterministic floor lane is retired); the agentic Option-7 engine runs the same
+ * sweep unconditionally.
  */
 export async function runV10MatrixSweepNoLlm(host: V9LiveSeamHost, run: Run, env: Readonly<Record<string, string | undefined>> = process.env): Promise<MatrixNoLlmRunSummary> {
   const startedAt = Date.now(), deadlineMs = computeV9DeadlineMs(startedAt, host.maxDurationMs)

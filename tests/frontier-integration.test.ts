@@ -99,27 +99,20 @@ test('KOVO_FRONTIER_V2 drains the omitted tail through the durable SQLite Fronti
   assert.ok(t.queued > 0)
 })
 
-test('Option-7 asset-owner path reports the conserved asset frontier end-to-end (flag off: exact wave; V2: the tail drains)', async () => {
+test('Option-7 asset-owner path reports the conserved asset frontier end-to-end (the omitted tail always drains)', async () => {
   const { routes } = surface300()
-  const run = (frontierV2: boolean) => runOption7V9Engine({
-    runId: `run_frontier_${frontierV2 ? 'v2' : 'v1'}`, leadMarketEnabled: false, matrixSweepEnabled: false, routes, principals: [...PRINCIPALS], maxAssets: 3, assetConcurrency: 2, frontierV2,
+  const on = await runOption7V9Engine({
+    runId: 'run_frontier_v2', leadMarketEnabled: false, matrixSweepEnabled: false, routes, principals: [...PRINCIPALS], maxAssets: 3, assetConcurrency: 2,
     transport: async () => ({ status: 404, exchangeId: 'ex_none', bodyText: '{}' }), verifier: async () => ({ verified: false, reason: 'none' }),
     turnDriver: async () => [{ tool: 'complete', summary: 'done' }],
   })
-  const off = await run(false)
-  assert.equal(off.assets.length, 3, 'flag-off keeps the exact triage wave')
-  const f = off.assetFrontier!
+  const f = on.assetFrontier!
+  assert.equal(f.frontierV2, true, 'the coordinator always drains the omitted triage tail')
   assert.equal(f.operations.discoveredTotal, 300, 'every operation of the triaged surface is discovered in the ledger')
-  const t = f.operations.totals
-  assert.equal(t.probed + t.droppedByArbitraryCap + t.physicallyTruncated + t.queued + t.inFlight, 300)
-  assert.equal(t.queued + t.inFlight, 0)
-  assert.equal(f.assets.totals.probed, 3)
-  assert.ok(f.operations.droppedByArbitraryCapById[TRIAGE_WAVE_CAP_ID]! > 0)
-
-  const on = await run(true)
-  assert.equal(on.assets.length, f.assets.discoveredTotal, 'V2 runs every triaged asset')
-  assert.equal(on.assetFrontier!.operations.totals.probed, 300)
-  assert.equal(on.assetFrontier!.operations.droppedByArbitraryCap, 0)
+  assert.ok(f.assets.discoveredTotal > 3, 'the triage wave (maxAssets 3) omits a tail')
+  assert.equal(on.assets.length, f.assets.discoveredTotal, 'every triaged asset runs')
+  assert.equal(f.operations.totals.probed, 300)
+  assert.equal(f.operations.droppedByArbitraryCap, 0)
 })
 
 test('matrixSweepFrontierCoverage conserves slots across completion, the planner cap, and run-envelope stops', () => {
@@ -140,7 +133,7 @@ test('seam parity: --no-llm and agentic share the same slot planner + slot-front
   const ledger = new PersonaObjectLedger({ principals: PRINCIPALS }), catalog = new WireTemplateCatalog()
   const enriched = enrichMatrixSweepRoutes({ baseRoutes: routes, primaryOrigin: ORIGIN, obligations: [], policyLeads: [], sdlOperations: [] })
   await seedAuthenticatedBaselines({ transport, routes: enriched, principals: PRINCIPALS, allowedOrigins: [ORIGIN], wireCatalog: catalog, personaLedger: ledger, sdlOperations: [] })
-  const noLlmSweep = await executeMatrixSweep({ enabled: true, allowedOrigins: [ORIGIN], routes: enriched, principals: PRINCIPALS, transport, wireCatalog: catalog, personaLedger: ledger, obligations: [], policyLeads: [], sdlOperations: [], repoDir: undefined })
+  const noLlmSweep = await executeMatrixSweep({ allowedOrigins: [ORIGIN], routes: enriched, principals: PRINCIPALS, transport, wireCatalog: catalog, personaLedger: ledger, obligations: [], policyLeads: [], sdlOperations: [], repoDir: undefined })
   const noLlmTel = formatMatrixSweepSummary(noLlmSweep, ORIGIN).fact.data
 
   assert.ok((agenticRun.result.slotsTotal ?? 0) > 0, 'the surface plans matrix slots')

@@ -12,7 +12,7 @@ import { runV10MatrixSweepNoLlm } from '../src/server/orchestration/v9-cutover-h
 import { projectReposDir } from '../src/server/remediation/github-connector.ts'
 import { Store } from '../src/server/store.ts'
 import {
-  buildMatrixSweepPlan, executeMatrixSweep, formatMatrixSweepSummary, KOVO_V10_MATRIX_SWEEP_ENV,
+  buildMatrixSweepPlan, executeMatrixSweep, formatMatrixSweepSummary,
   type MatrixSweepHttpResponse, type MatrixSweepTransport,
 } from '../src/server/engine/matrix-sweep.ts'
 import { runOption7MatrixSweepPipeline, seedAuthenticatedBaselines } from '../src/server/engine/matrix-sweep-confirm.ts'
@@ -281,7 +281,6 @@ test('3: Next.js App Router nested routes plan > 20 slots (DELETE, /invite, REST
 
   // Clean twin execution: every cross-tenant & low-priv request denied with 403 -> 0 anomalies (0 FP)
   const cleanRes = await executeMatrixSweep({
-    enabled: true,
     allowedOrigins: [ORIGIN],
     routes,
     principals: PRINCIPALS,
@@ -441,7 +440,7 @@ test('5: --no-llm v9-cutover-helper forwards runtimeServerActions into extractPo
       permitted: () => true,
     },
     approved,
-    { [KOVO_V10_MATRIX_SWEEP_ENV]: '1', KOVO_V10_POLICY_LEADS: '1' },
+    { KOVO_V10_POLICY_LEADS: '1' },
   )
 
   assert.equal(typeof summary.sweep.seededObjectsCount, 'number')

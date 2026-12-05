@@ -11,8 +11,7 @@
  *   2. Clean twins (redacted member read, public route, enforced 403) reject with 0 FP under the same wiring.
  *   3. `submit_verify_script` empty-transcript `claims_missing` re-judgement goes through the same choreography seam:
  *      vulnerable confirms, clean twin rejects (0 FP).
- *   4. `KOVO_V11_CONTROL_CHOREOGRAPHY` is default-ON; the explicit `0` opt-out sends no v11 traffic.
- *   5. Seam primitives: route-catalog witness filtering, per-terminal dedupe, fail-closed broker refusals, run-stop propagation.
+ *   4. Seam primitives: route-catalog witness filtering, per-terminal dedupe, fail-closed broker refusals, run-stop propagation.
  */
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
@@ -36,8 +35,8 @@ import type { IntraTenantRolePremise } from '../src/server/kernel/index.ts'
 import { Store } from '../src/server/store.ts'
 import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
 import {
-  ChoreographStepUnsent, choreographMissingControls, createLiveChoreographySeam, isV11ControlChoreographyEnabled,
-  KOVO_V11_CONTROL_CHOREOGRAPHY_ENV, selectLiveWitnessCandidates,
+  ChoreographStepUnsent, choreographMissingControls, createLiveChoreographySeam,
+  selectLiveWitnessCandidates,
 } from '../src/server/verify/inline/verify-auto-choreograph.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
@@ -165,25 +164,24 @@ async function setupHarness(t: { after: (fn: () => void | Promise<void>) => void
   const runActions = async (actions: readonly InvestigatorAction[]) => {
     const outputs: Array<Record<string, unknown>> = []
     let idx = 0
+    let owner: string | undefined
     const res = await runOption7V9Engine({
       runId: run.id, routes, principals, allowedOrigins: [origin],
       principalScopePolicy: { allowedPrincipalIds: ['anon', 'org_a_owner', 'org_a_member', 'org_b_owner'], policyName: 'test-scope', stage: 'option7' },
       transport, verifier,
       onEvent: (kind, message, detail) => storage.event(run.id, kind, message, detail),
       onTurn: rec => { for (const e of rec.entries) if (e.tool === 'verify_chain') { try { outputs.push(JSON.parse(e.result) as Record<string, unknown>) } catch { /* ignore */ } } },
-      turnDriver: async () => { const next = actions[idx++]; return next ? [next] : [{ tool: 'complete', summary: 'done' }] },
+      // `maxAssets: 1` is only the first triage wave: the Frontier tail drain also runs every other catalog route's
+      // asset, so the scripted steps are pinned to the first branch that asks (drained branches complete at once).
+      turnDriver: async req => {
+        if ((owner ??= req.branchId) !== req.branchId) return [{ tool: 'complete', summary: 'scripted branch only' }]
+        const next = actions[idx++]; return next ? [next] : [{ tool: 'complete', summary: 'done' }]
+      },
       maxAssets: 1, maxTurnsPerBranch: 6, leadMarketEnabled: false, matrixSweepEnabled: false,
     })
     return { res, outputs }
   }
   return { storage, run, personas, recordedExchanges, transport, verifier, verifyEvents, runActions }
-}
-
-function withChoreographyFlag(t: { after: (fn: () => void) => void }, value: string | undefined): void {
-  const prev = process.env[KOVO_V11_CONTROL_CHOREOGRAPHY_ENV]
-  if (value === undefined) delete process.env[KOVO_V11_CONTROL_CHOREOGRAPHY_ENV]
-  else process.env[KOVO_V11_CONTROL_CHOREOGRAPHY_ENV] = value
-  t.after(() => { if (prev === undefined) delete process.env[KOVO_V11_CONTROL_CHOREOGRAPHY_ENV]; else process.env[KOVO_V11_CONTROL_CHOREOGRAPHY_ENV] = prev })
 }
 
 const probeThenVerify = (origin: string): InvestigatorAction[] => [
@@ -192,7 +190,6 @@ const probeThenVerify = (origin: string): InvestigatorAction[] => [
 ]
 
 test('1: vulnerable tRPC BFLA — verify_chain auto-choreographs a route-catalog K3 witness + controls through the live broker and the kernel CONFIRMS', async t => {
-  withChoreographyFlag(t, '1')
   const app = await startApp(t, 'vulnerable')
   const h = await setupHarness(t, app.origin)
   const { res, outputs } = await h.runActions(probeThenVerify(app.origin))
@@ -221,7 +218,6 @@ test('1: vulnerable tRPC BFLA — verify_chain auto-choreographs a route-catalog
 })
 
 test('2: clean twins (redacted member read, public route, enforced 403) reject under the same live choreography wiring (0 FP)', async t => {
-  withChoreographyFlag(t, '1')
   for (const mode of ['redacted', 'public', 'enforced'] as const) {
     const app = await startApp(t, mode)
     const h = await setupHarness(t, app.origin)
@@ -246,7 +242,6 @@ const claimsMissing: SubmitVerifyScriptOutcome = { confirmed: false, reason: 'cl
 const emptyTranscriptHandler = (): SubmitVerifyScriptHandler => Object.assign(async () => claimsMissing, { getScriptBudget: () => ({ cap: 1, used: 0, remaining: 1, source: 'operator_run_budget' as const }) })
 
 test('3: submit_verify_script empty-transcript re-judgement routes through the same choreography seam: vulnerable confirms, clean twin rejects (0 FP)', async t => {
-  withChoreographyFlag(t, '1')
   for (const mode of ['vulnerable', 'redacted'] as const) {
     const app = await startApp(t, mode)
     const h = await setupHarness(t, app.origin)
@@ -264,21 +259,7 @@ test('3: submit_verify_script empty-transcript re-judgement routes through the s
   }
 })
 
-test('4: KOVO_V11_CONTROL_CHOREOGRAPHY defaults ON; the explicit 0 opt-out makes the live seam send zero v11 choreography traffic', async t => {
-  withChoreographyFlag(t, '0')
-  assert.equal(isV11ControlChoreographyEnabled({}), true)
-  assert.equal(isV11ControlChoreographyEnabled({ [KOVO_V11_CONTROL_CHOREOGRAPHY_ENV]: '0' }), false)
-  assert.equal(isV11ControlChoreographyEnabled({ [KOVO_V11_CONTROL_CHOREOGRAPHY_ENV]: '1' }), true)
-  const app = await startApp(t, 'vulnerable')
-  const h = await setupHarness(t, app.origin)
-  const { outputs } = await h.runActions(probeThenVerify(app.origin))
-  const steps = (outputs[0]?.choreographedSteps as string[] | undefined) ?? []
-  assert.ok(!steps.some(s => s.startsWith('k3_witness')), `no v11 K3 witness traffic when OFF: ${steps.join(', ')}`)
-  assert.equal(app.hits.get(WITNESS_PATH) ?? 0, 0, 'route-catalog witness never probed when OFF')
-  assert.equal(h.verifyEvents().some(e => e.kind === 'v9.option7.verify_result' && e.autoChoreographed === true), false)
-})
-
-test('5: seam primitives — catalog witness filtering, per-terminal dedupe, fail-closed broker refusals, run-stop propagation', async () => {
+test('4: seam primitives — catalog witness filtering, per-terminal dedupe, fail-closed broker refusals, run-stop propagation', async () => {
   const origin = 'http://app.test'
   const picked = selectLiveWitnessCandidates([
     ...makeRoutes(origin),
@@ -292,9 +273,7 @@ test('5: seam primitives — catalog witness filtering, per-terminal dedupe, fai
   assert.deepEqual(picked.map(a => a.path), [WITNESS_PATH, '/api/team/members', '/api/roles'], 'terminal route, unsafe, mutating, param, cross-origin and auth-infra routes excluded')
   assert.ok(picked.every(a => a.method === 'GET' && a.role === 'privileged_control'))
 
-  const env = { [KOVO_V11_CONTROL_CHOREOGRAPHY_ENV]: '1' }
-  const failing = (err: Error) => createLiveChoreographySeam({ transport: async () => { throw err }, recordedExchanges: [], env, isRunStop: e => e instanceof Error && e.name === 'BudgetExceededError' })
-  assert.equal(createLiveChoreographySeam({ transport: async () => { throw new Error('x') }, recordedExchanges: [], env: { [KOVO_V11_CONTROL_CHOREOGRAPHY_ENV]: '0' }, isRunStop: () => false }).argsFor('ex_1', origin, 'intra_tenant_rbac_bfla'), null)
+  const failing = (err: Error) => createLiveChoreographySeam({ transport: async () => { throw err }, recordedExchanges: [], isRunStop: e => e instanceof Error && e.name === 'BudgetExceededError' })
   const seam = failing(Object.assign(new Error('origin_not_in_persona_allowlist'), { name: 'V9BrokerPolicyRejection' }))
   const args = seam.argsFor('ex_1', origin, 'intra_tenant_rbac_bfla')
   assert.ok(args)

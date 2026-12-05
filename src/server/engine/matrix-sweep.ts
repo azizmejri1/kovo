@@ -17,12 +17,10 @@ import { buildTenantHeaderBaselineHeaders, harvestExemplarTenantHeaders, planTen
 import { parsePersonaIdentity, SECONDARY_FK_SLOTS, type PersonaObjectEntry, type PersonaObjectLedger } from './persona-object-ledger.ts'
 import { buildPrincipalTopologyGraph, SYNTHETIC_FALLBACK_PERSONAS, type PrincipalTopologyGraph } from './principal-topology.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
-import { isDefaultOnFlagEnabled } from '../core/fx/runtime-env.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import type { RedactedBodySkeleton, WireExemplar, WireTemplateCatalog } from './wire-template-catalog.ts'
 import { frontierTelemetry, matrixSweepFrontierCoverage } from './option7-frontier-wiring.ts'
 
-export const KOVO_V10_MATRIX_SWEEP_ENV = 'KOVO_V10_MATRIX_SWEEP'
 
 export type MatrixSweepOracleId = 'tenancy_canary' | 'intra_tenant_rbac_bfla'
 export type MatrixSweepSlotKind = 'cross_tenant_primary_id' | 'cross_tenant_secondary_fk' | 'intra_tenant_role_premise' | 'permissive_mass_assignment'
@@ -66,14 +64,14 @@ export interface MatrixSweepHttpResponse {
 }
 export type MatrixSweepTransport = (req: MatrixSweepHttpRequest) => Promise<MatrixSweepHttpResponse>
 export interface ExecuteMatrixSweepDeps {
-  readonly enabled?: boolean; readonly allowedOrigins?: readonly string[]; readonly routes?: readonly GridRoute[]
+  readonly allowedOrigins?: readonly string[]; readonly routes?: readonly GridRoute[]
   readonly principals?: readonly GridPrincipal[]; readonly transport: MatrixSweepTransport
   readonly wireCatalog?: WireTemplateCatalog | null; readonly personaLedger?: PersonaObjectLedger | null
   readonly obligations?: readonly DataAccessObligation[]; readonly policyLeads?: readonly MissingRoleGuardLead[]
   readonly sdlOperations?: readonly GraphqlSdlOperation[]; readonly runtimeServerActions?: readonly RuntimeServerAction[]
   readonly repoDir?: string | null; readonly maxSlots?: number; readonly maxRequests?: number; readonly slotTimeoutMs?: number
   readonly maxDurationMs?: number; readonly hostBreaker?: HostTimeoutBreaker | null; readonly signal?: AbortSignal
-  readonly shouldStop?: () => string | null; readonly now?: () => number; readonly env?: Readonly<Record<string, string | undefined>>
+  readonly shouldStop?: () => string | null; readonly now?: () => number
 }
 export interface MatrixSweepAnomaly {
   readonly slot: MatrixSweepSlot; readonly origin: string; readonly method: string; readonly path: string; readonly headers: Readonly<Record<string, string>>
@@ -115,7 +113,6 @@ const ROLE_TIERS: readonly (readonly string[])[] = [['superadmin'], ['owner'], [
 const CANONICAL_ROLE_TOKENS: readonly string[] = [...ROLE_TIERS.flat(), 'anon', 'anonymous']
 const DEFAULT_MAX_REQUESTS = 1_500, DEFAULT_SLOT_TIMEOUT_MS = 4_000 // per-request + per-sweep request envelopes; wall time = caller deadline / shouldStop
 
-export function isV10MatrixSweepEnabled(env: Readonly<Record<string, string | undefined>> = process.env): boolean { return isDefaultOnFlagEnabled(env[KOVO_V10_MATRIX_SWEEP_ENV]) }
 export function normalizeCanonicalRole(rawRole: string | null | undefined, fallback = 'member'): string { return extractRoleToken(rawRole ?? '') ?? extractRoleToken(fallback) ?? 'member' }
 const normKey = (raw: string): string => raw.trim().toLowerCase().replace(/[_-]/g, ''), normTenant = (raw: string): string => raw.trim().toLowerCase().replace(/_/g, '-')
 const isPrimaryIdField = (field: string): boolean => PRIMARY_ID_FIELDS.has(normKey(field)), isSecondaryFkField = (field: string): boolean => SECONDARY_FK_SLOTS.has(normKey(field))
@@ -505,7 +502,7 @@ export function buildMatrixSweepPlan(rawInput: MatrixSweepInput): MatrixSweepPla
 }
 
 // ---------------------------------------------------------------------------
-// Bounded $0-LLM live execution (default-ON; KOVO_V10_MATRIX_SWEEP=0 opts out)
+// Bounded $0-LLM live execution (unconditional pipeline stage)
 // ---------------------------------------------------------------------------
 
 export function personasFromGridPrincipals(principals: readonly GridPrincipal[] | undefined): MatrixSweepPersona[] {
@@ -673,11 +670,8 @@ function recordWorldState2xx(deps: ExecuteMatrixSweepDeps, origin: string, req: 
   deps.wireCatalog?.record({ origin, method: req.method, path: req.path, requestHeaders: req.headers, ...(req.body !== undefined ? { requestBody: req.body } : {}), responseStatus: res.status, ...(res.headers ? { responseHeaders: res.headers } : {}), ...(res.bodyText !== undefined ? { responseBody: res.bodyText } : {}), personaLabel: personaId })
 }
 
-/** V10-P2 / V11 Bounded `$0`-LLM deterministic differential sweep (default-ON; `KOVO_V10_MATRIX_SWEEP=0` opts out). */
+/** V10-P2 / V11 Bounded `$0`-LLM deterministic differential sweep (unconditional pipeline stage). */
 export async function executeMatrixSweep(deps: ExecuteMatrixSweepDeps): Promise<MatrixSweepResult> {
-  if (!(deps.enabled ?? isV10MatrixSweepEnabled(deps.env ?? process.env))) {
-    return Object.freeze({ sweepId: 'v10-matrix-sweep:disabled', slotsPlanned: 0, slotsExecuted: 0, anomaliesFound: 0, leadsProduced: Object.freeze([]), anomalies: Object.freeze([]), elapsedMs: 0, aborted: false })
-  }
   const now = deps.now ?? (() => Date.now()), startedAt = now()
   const slotTimeoutMs = Math.max(250, Math.floor(deps.slotTimeoutMs ?? DEFAULT_SLOT_TIMEOUT_MS))
   const maxDurationMs = deps.maxDurationMs !== undefined ? Math.max(500, Math.floor(deps.maxDurationMs)) : Number.POSITIVE_INFINITY

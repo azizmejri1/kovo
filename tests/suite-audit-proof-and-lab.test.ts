@@ -2154,6 +2154,7 @@ describe('Bughunt batch-01: v9 engine guards', () => {
     raceTransport?: Option7RaceTransport; extra?: Partial<Option7EngineDeps>
   }): Promise<{ results: ToolResult[]; raceBurstsExecuted: number }> {
     let seen: readonly ContextMessage[] = []
+    let owner: string | undefined
     const result = await runOption7V9Engine({
       leadMarketEnabled: false,
       runId: `run_bh01_${randomUUID().slice(0, 8)}`, allowedOrigins: [opts.origin], routes: opts.routes,
@@ -2161,7 +2162,12 @@ describe('Bughunt batch-01: v9 engine guards', () => {
       ...(opts.raceTransport ? { raceTransport: opts.raceTransport } : {}),
       verifier: async () => ({ verified: false, reason: 'capture only' }),
       maxAssets: 1, assetConcurrency: 1, maxTurnsPerBranch: opts.turns.length + 1,
-      turnDriver: async req => { seen = req.messages; return opts.turns[req.turn - 1] ?? [{ tool: 'complete', summary: 'done' }] },
+      // `maxAssets: 1` is only the first triage wave; the Frontier tail drain also runs every other route's asset.
+      // The scripted turns (and the captured transcript) belong to the first branch only.
+      turnDriver: async req => {
+        if ((owner ??= req.branchId) !== req.branchId) return [{ tool: 'complete', summary: 'scripted branch only' }]
+        seen = req.messages; return opts.turns[req.turn - 1] ?? [{ tool: 'complete', summary: 'done' }]
+      },
       ...(opts.extra ?? {}),
     })
     return { results: toolResults(seen), raceBurstsExecuted: result.raceBurstsExecuted }

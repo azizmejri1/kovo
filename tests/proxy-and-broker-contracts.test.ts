@@ -117,6 +117,7 @@ describe('broker-policy allowlist, header-ownership hints, and turn budget', () 
     const records: Option7TurnRecord[] = [], wire: string[] = [], systemPrompts: string[] = []
     const startedAt = 1_700_000_000_000
     const origins = s.origins ?? [ACADEMY, APEX, API]
+    let owner: string | undefined
     const result = await runOption7V9Engine({
       leadMarketEnabled: false,
       runId: `run_v9_policy_${randomUUID().slice(0, 8)}`,
@@ -130,6 +131,9 @@ describe('broker-policy allowlist, header-ownership hints, and turn budget', () 
       verifier: async () => ({ verified: false, reason: 'missing cross-principal differential control' }),
       onTurn: rec => { records.push(rec) },
       turnDriver: async req => {
+        // `maxAssets: 1` is only the first triage wave: the Frontier tail drain also runs the other route's asset.
+        // The per-turn script belongs to the first branch only (drained branches complete at once).
+        if ((owner ??= req.branchId) !== req.branchId) return [{ tool: 'complete', summary: 'scripted branch only' }]
         const sys = req.messages.find(m => m.role === 'system')?.content
         if (sys && req.turn === 1) systemPrompts.push(sys)
         return req.messages.some(m => m.role === 'user' && m.content.startsWith('Wave-2 deep-dive continuation')) ? [{ tool: 'complete', summary: 'w2' }] : s.turnDriver(req.turn)
@@ -1005,6 +1009,9 @@ describe('rate-limit header visibility, cache-key isolation, and verify gating',
 
       let wirePlain = 0
       await withLocalLab(() => runOption7V9Engine({
+        // Same classic investigator flow as the three non-dedup cases above: with the Lead Market, the always-live
+        // full-duplex hunters and drained lead branches each replay this script on their own branch.
+        leadMarketEnabled: false,
         runId: 'run_get_dedup_plain_preserved',
         allowedOrigins: [ORIGIN_A],
         routes: [makeRoute(ORIGIN_A, 'GET', '/api/static')],

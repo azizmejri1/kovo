@@ -69,15 +69,7 @@ export const HUNTER_SOURCE_TOOL_NAMES: readonly string[] = ['read_source', 'grep
  * Full-duplex live wire / verification tools a hunter may call alongside source tools (intersected with what the run's
  * live executor offers), so a hunter that traces a high-confidence handler can probe + verify it while the code is hot.
  */
-/**
- * Full-duplex hunters (C3-P1 S5): `KOVO_V11_FULL_DUPLEX_HUNTERS=1` (or the engine's `fullDuplexHunters` dep) hands hunters
- * the run's live executor. Default-OFF until the Layer 1 + Layer 2 flip gates pass on the merged tree (AGENTS.md "Live
- * Public + UI Dogfood Gate"): it makes hunters send live wire traffic concurrently with the investigator drain.
- */
-export const KOVO_V11_FULL_DUPLEX_HUNTERS_ENV = 'KOVO_V11_FULL_DUPLEX_HUNTERS'
-export function isFullDuplexHuntersEnabled(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
-  return ['1', 'true', 'on', 'yes'].includes((env[KOVO_V11_FULL_DUPLEX_HUNTERS_ENV] ?? '').trim().toLowerCase())
-}
+/** Full-duplex hunters (C3-P1 S5): the coordinator always hands hunters the run's live executor (unconditional stage). */
 export const HUNTER_LIVE_TOOL_NAMES: readonly string[] = ['http_send', 'inspect_exchange', 'mint_canary', 'check_canary', 'run_experiment', 'verify_claim', 'verify_chain', 'prove_boundary', PROVE_HYPOTHESIS_TOOL, 'race_burst', 'browser_verify']
 const HUNTER_LIVE_VERDICT_TOOLS: ReadonlySet<string> = new Set(['verify_claim', 'verify_chain', 'prove_boundary', PROVE_HYPOTHESIS_TOOL])
 

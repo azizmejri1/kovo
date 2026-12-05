@@ -44,6 +44,7 @@ function makeTransport(sent: EngineHttpRequest[]): Option7EngineDeps['transport'
 async function runScripted(actions: ReadonlyArray<readonly InvestigatorAction[]>, extra: Partial<Option7EngineDeps> = {}): Promise<{ results: string[]; sent: EngineHttpRequest[]; compiled: unknown[]; toolNames: string[][]; confirmed: number }> {
   const results: string[] = [], sent: EngineHttpRequest[] = [], compiled: unknown[] = [], toolNames: string[][] = []
   let turn = 0
+  let owner: string | undefined
   const seen = new Set<string>()
   const out = await runOption7V9Engine({
     leadMarketEnabled: false, matrixSweepEnabled: false, runId: `run_c2p1_${Math.random().toString(36).slice(2, 8)}`,
@@ -55,6 +56,9 @@ async function runScripted(actions: ReadonlyArray<readonly InvestigatorAction[]>
     verifier: async () => ({ verified: false, reason: 'spy verifier' }),
     draftCompiler: input => { compiled.push(input); throw new Error('draft compiler spy') },
     turnDriver: async req => {
+      // `maxAssets: 1` is only the first triage wave; the Frontier tail drain also runs the other route's asset.
+      // Pin the scripted steps (and the observed tool results) to the first branch that asks.
+      if ((owner ??= req.branchId) !== req.branchId) return [{ tool: 'complete', summary: 'scripted branch only' }]
       toolNames.push([...req.toolNames])
       // Key on the tool-call id: branch tail compaction may drop older messages, so positional slicing would skip results.
       for (const m of req.messages) if (m.role === 'tool' && m.name && !seen.has(m.name)) { seen.add(m.name); results.push(m.content) }

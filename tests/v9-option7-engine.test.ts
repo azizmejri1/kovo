@@ -1545,6 +1545,7 @@ test('17: V9-B9 end-to-end 4xx/5xx diagnostic capability extraction -> cap:capN 
   const toolOutputs: Array<Record<string, unknown>> = []
   const seenToolCallIds = new Set<string>()
   let signedSignature = ''
+  let owner: string | undefined
 
   const result = await runOption7V9Engine({
     leadMarketEnabled: false,
@@ -1601,6 +1602,10 @@ test('17: V9-B9 end-to-end 4xx/5xx diagnostic capability extraction -> cap:capN 
     },
     turnDriver: async req => {
       seenTranscript += JSON.stringify(req.messages)
+      // `maxAssets: 1` is only the first triage wave: the Frontier tail drain also runs the other triaged assets.
+      // The multi-hop chain is ONE scripted investigation, so it stays on the first branch (drained branches
+      // complete at once instead of replaying the identical chain and re-confirming the same terminal).
+      if ((owner ??= req.branchId) !== req.branchId) return [{ tool: 'complete', summary: 'scripted branch only' }]
       for (const m of req.messages) {
         if (m.role === 'tool' && m.name && !seenToolCallIds.has(m.name)) {
           seenToolCallIds.add(m.name)

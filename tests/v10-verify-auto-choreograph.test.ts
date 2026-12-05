@@ -282,6 +282,7 @@ async function setupEngineHarness(
 
   const runActions = async (actions: ReadonlyArray<Record<string, unknown>>) => {
     let idx = 0
+    let owner: string | undefined
     return runOption7V9Engine({
       runId: run.id, routes, principals: makePrincipals(origin), allowedOrigins: [origin],
       principalScopePolicy: { allowedPrincipalIds: ['anon', 'org_a_owner', 'org_a_member', 'org_b_owner'], policyName: 'test-scope', stage: 'option7' },
@@ -301,7 +302,11 @@ async function setupEngineHarness(
           }
         }
       },
-      turnDriver: async () => {
+      // The scripted steps belong to ONE branch: `maxAssets: 1` is only the first triage wave, so the
+      // Frontier tail drain runs the other route's asset afterwards/concurrently. Without an owner, the
+      // drained branch would consume (and split) the scripted steps.
+      turnDriver: async req => {
+        if ((owner ??= req.branchId) !== req.branchId) return [{ tool: 'complete', summary: 'scripted branch only' }]
         const next = actions[idx++]
         return next ? [next as InvestigatorAction] : [{ tool: 'complete', summary: 'done' }]
       },

@@ -1451,7 +1451,9 @@ describe('program-graph origin binding, asset triage, and dedup', () => {
         if (turn === 1) return [{ tool: 'http_send', principalId: 'anon', origin: API, method: 'POST', path: '/api/uploads/1', body: '{}' }]
         if (turn === 2) return [{ tool: 'verify_chain', terminalExchangeId: 'ex_1' }]
         if (turn === 3) return [{ tool: 'http_send', principalId: 'anon', origin: API, method: 'POST', path: '/api/uploads/2', body: '{}' }]
-        if (turn >= 4 && turn <= 6) return [{ tool: 'verify_chain', terminalExchangeId: 'ex_2' }]
+        // A canary mint before each cached retry advances the VerdictGate evidence epoch, so the gate's identical-strike
+        // halt does not end the branch before the engine's own control-less cap answers both retries.
+        if (turn >= 4 && turn <= 6) return [...(turn > 4 ? [{ tool: 'mint_canary' as const, purpose: 'victim_seed' }] : []), { tool: 'verify_chain', terminalExchangeId: 'ex_2' }]
         return [{ tool: 'complete', summary: 'done' }]
       },
       onTurn: rec => { for (const e of rec.entries) if (e.tool === 'verify_chain') { try { outputs.push(JSON.parse(e.result)) } catch { /* ignore */ } } },

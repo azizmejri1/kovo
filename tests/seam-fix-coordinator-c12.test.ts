@@ -4,8 +4,8 @@
  *   1. ONE verdict tool set (`VERDICT_TOOL_NAMES`, incl. `prove_hypothesis`) feeds both the coordinator's `VERDICT_TOOLS`
  *      accounting and the VerdictGate; typed `use_prove_hypothesis` redirects are never strikes; a tripped verdict that
  *      reports `"wireSent":true` is never branch progress (the identical loop ends at the stall guard).
- *   2. The asset frontier runs under the Lead Market too (omitted triage tail ledger-visible, drained under
- *      `KOVO_FRONTIER_V2`), on a durable SQLite `FrontierStore`, and emits `v9.option7.asset_frontier`.
+ *   2. The asset frontier runs under the Lead Market too (the omitted triage tail always drains through the
+ *      asset-owner loop), on a durable SQLite `FrontierStore`, and emits `v9.option7.asset_frontier`.
  *   3. Stage 0.5 world seeds land in the run canary registry (`canaryRunId`), so `worldSeedRefs` resolve.
  *   4. `read_source` / `grep_source` go through the run CodeMemo (identical reads across branches hit the memo).
  *   5. Full-duplex hunter verdicts are gated like branch verdicts; re-sending the rejected operation is no new evidence.
@@ -93,23 +93,23 @@ describe('1 + 5: one verdict tool set, redirects are not strikes, evidence epoch
     assert.notEqual(rt.economy('same_op'), same)
   })
 
-  it('a tripped prove_hypothesis reporting wireSent:true is never progress: the identical loop ends at the stall guard', async () => {
+  it('a tripped prove_hypothesis reporting wireSent:true is never progress: the branch halts at the trip', async () => {
     const requests: Option7TurnRequest[] = []
-    const result = await withEnv({ KOVO_PROVE_HYPOTHESIS_V1: '1', KOVO_V12_VERDICT_GATE_HALT: undefined }, () => runOption7V9Engine(baseDeps('run_c12_seam_wire_trip', {
+    const result = await withEnv({ KOVO_PROVE_HYPOTHESIS_V1: '1' }, () => runOption7V9Engine(baseDeps('run_c12_seam_wire_trip', {
       maxTurnsPerBranch: 20,
       oracleHandlers: { proveHypothesis: { run: async (spec: { readonly hypothesisClass: string }, ctx: { readonly planId: string }) => ({ planId: ctx.planId, hypothesisClass: spec.hypothesisClass, status: 'refuted', reasonCode: 'variant_denied', steps: [{ stepId: `${ctx.planId}:variant`, kind: 'variant', persona: 'bob', refs: [], exchangeId: 'w1' }], ledger: { planId: ctx.planId, handles: [], baselines: [], referencedWorldSeeds: [] } }) } } as unknown as Option7EngineDeps['oracleHandlers'],
       turnDriver: async req => { requests.push(req); return [act({ tool: 'prove_hypothesis', hypothesisClass: 'tenancy_read', attackerPersona: 'bob', victimPersona: 'alice', target: { origin: ORIGIN, method: 'GET', path: '/api/items/7' } })] },
     })))
-    assert.equal(requests.length, 4, 'reject #1 (progress), #2 trips, then 2 more zero-progress turns hit the 3-turn stall guard (was: all 20 turns)')
-    assert.equal(result.toolCounts.prove_hypothesis, 4, 'prove_hypothesis is counted as a verdict tool')
+    assert.equal(requests.length, 2, 'reject #1 (progress), #2 trips and the VerdictGate ends the branch (was: all 20 turns)')
+    assert.equal(result.toolCounts.prove_hypothesis, 2, 'prove_hypothesis is counted as a verdict tool')
     assert.equal(result.turnEconomics?.verdictGate.trips[0]?.reasonCode, 'variant_denied')
   })
 })
 
 describe('2 + 5: Lead Market keeps the asset frontier and gates hunter verdicts', () => {
-  const leadMarketRun = (runId: string, frontierV2: boolean, db: DatabaseSync, events: Array<{ kind: string; detail: Record<string, unknown> }>, hunterReqs: Option7TurnRequest[]) =>
+  const leadMarketRun = (runId: string, db: DatabaseSync, events: Array<{ kind: string; detail: Record<string, unknown> }>, hunterReqs: Option7TurnRequest[]) =>
     runOption7V9Engine(baseDeps(runId, {
-      leadMarketEnabled: true, fullDuplexHunters: true, frontierV2, routes: MULTI_DOMAIN_ROUTES, frontierStore: { db, runId },
+      leadMarketEnabled: true, routes: MULTI_DOMAIN_ROUTES, frontierStore: { db, runId },
       onEvent: (kind, _message, detail) => { events.push({ kind, detail }) },
       turnDriver: async req => {
         if (!req.branchId.startsWith('hunter_')) return [act({ tool: 'complete', summary: 'done' })]
@@ -119,35 +119,26 @@ describe('2 + 5: Lead Market keeps the asset frontier and gates hunter verdicts'
       },
     }))
 
-  it('flag off: the omitted tail is ledger-visible (dropped by cap, not skipped) on the durable store; hunter identical rejects trip', async () => {
+  it('the Lead Market run drains the omitted tail through the asset-owner loop on the durable store; hunter identical rejects trip', async () => {
     const db = new DatabaseSync(':memory:'), events: Array<{ kind: string; detail: Record<string, unknown> }> = [], hunterReqs: Option7TurnRequest[] = []
     try {
-      const result = await leadMarketRun('run_c12_seam_lm_off', false, db, events, hunterReqs)
+      const result = await leadMarketRun('run_c12_seam_lm_v2', db, events, hunterReqs)
       const frontier = result.assetFrontier
       assert.ok(frontier, 'the Lead Market return no longer skips the asset frontier')
-      assert.ok(frontier.assets.totals.droppedByArbitraryCap >= 1 && frontier.assets.totals.probed === 0, 'tail dropped visibly at the wave cap')
-      const event = events.find(e => e.kind === ASSET_FRONTIER_EVENT)
-      assert.equal(event?.detail.owner, 'lead_market')
-      assert.deepEqual((event?.detail.assets as { droppedByArbitraryCap: number }).droppedByArbitraryCap, frontier.assets.totals.droppedByArbitraryCap)
-      const rows = db.prepare(`SELECT count(*) AS n FROM ${FRONTIER_ITEMS_TABLE} WHERE run_id = ? AND lane = ?`).get('run_c12_seam_lm_off', ASSET_FRONTIER_LANE) as { n: number }
-      assert.equal(rows.n, frontier.assets.discoveredTotal, 'every tail asset row lives in the run DB (durable FrontierStore; the Lead Market shares it on its own `lead` lane)')
-      assert.ok(hunterReqs.length > 0, 'full-duplex hunters ran')
-      const hunterTrips = result.turnEconomics?.verdictGate.trips.filter(t => t.branchId.startsWith('hunter_')) ?? []
-      assert.ok(hunterTrips.length >= 1, 'identical hunter verify rejects strike + trip like branch verdicts')
-      const annotated = hunterReqs.filter(r => r.turn === 3).flatMap(r => r.messages.filter(m => m.role === 'tool').map(m => m.content)).find(c => c.includes('"verdictGate"'))
-      assert.ok(annotated, 'hunter verdict tool results carry the structured verdictGate diagnostic')
-    } finally { db.close() }
-  })
-
-  it('KOVO_FRONTIER_V2: the Lead Market run drains the omitted tail through the asset-owner loop', async () => {
-    const db = new DatabaseSync(':memory:'), events: Array<{ kind: string; detail: Record<string, unknown> }> = []
-    try {
-      const result = await leadMarketRun('run_c12_seam_lm_v2', true, db, events, [])
-      const t = result.assetFrontier!.assets.totals
+      const t = frontier.assets.totals
       assert.ok(t.probed >= 1, 'tail assets probed')
       assert.equal(t.droppedByArbitraryCap, 0)
       assert.equal(t.queued + t.inFlight, 0)
-      assert.equal(events.find(e => e.kind === ASSET_FRONTIER_EVENT)?.detail.frontierV2, true)
+      const event = events.find(e => e.kind === ASSET_FRONTIER_EVENT)
+      assert.equal(event?.detail.owner, 'lead_market')
+      assert.equal(event?.detail.frontierV2, true)
+      const rows = db.prepare(`SELECT count(*) AS n FROM ${FRONTIER_ITEMS_TABLE} WHERE run_id = ? AND lane = ?`).get('run_c12_seam_lm_v2', ASSET_FRONTIER_LANE) as { n: number }
+      assert.equal(rows.n, frontier.assets.discoveredTotal, 'every tail asset row lives in the run DB (durable FrontierStore; the Lead Market shares it on its own `lead` lane)')
+      assert.ok(hunterReqs.length > 0, 'full-duplex hunters ran')
+      const hunterTrips = result.turnEconomics?.verdictGate.trips.filter(tr => tr.branchId.startsWith('hunter_')) ?? []
+      assert.ok(hunterTrips.length >= 1, 'identical hunter verify rejects strike + trip like branch verdicts')
+      const annotated = hunterReqs.flatMap(r => r.messages.filter(m => m.role === 'tool').map(m => m.content)).find(c => c.includes('"verdictGate"'))
+      assert.ok(annotated, 'hunter verdict tool results carry the structured verdictGate diagnostic')
     } finally { db.close() }
   })
 
@@ -210,7 +201,8 @@ describe('4: read_source / grep_source go through the run CodeMemo', () => {
       const memo = result.turnEconomics!.codeMemo
       assert.ok(memo.hits >= 2, `second asset's read_source + grep_source hit the memo (hits=${memo.hits})`)
       assert.ok(memo.stores >= 2)
-      assert.equal(result.toolCounts.read_source, 2, 'both branches still issued (and were credited for) the call')
+      assert.ok(result.assets.length >= 2, 'the wave plus the drained tail run at least two asset branches')
+      assert.equal(result.toolCounts.read_source, result.assets.length, 'every branch still issued (and was credited for) the call')
     } finally { rmSync(repoDir, { recursive: true, force: true }) }
   })
 })
@@ -303,7 +295,7 @@ describe('7: audit-corroborated coordinator / C12 / discovery seams', () => {
     const hunterTools = async (runId: string, withHost: boolean): Promise<readonly string[]> => {
       const seen = new Set<string>()
       await withEnv({ KOVO_PROVE_HYPOTHESIS_V1: '1' }, () => runOption7V9Engine(baseDeps(runId, {
-        leadMarketEnabled: true, fullDuplexHunters: true,
+        leadMarketEnabled: true,
         ...(withHost ? { oracleHandlers: { proveHypothesis: proveHost('refuted', []) } as unknown as Option7EngineDeps['oracleHandlers'] } : {}),
         turnDriver: async req => { if (req.branchId.startsWith('hunter_')) for (const t of req.toolNames) seen.add(t); return [act({ tool: 'complete', summary: 'done' })] },
       })))

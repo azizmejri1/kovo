@@ -601,7 +601,6 @@ test('6: loopback — Next.js Server Action RSC Flight (text/x-component) decode
       })
       const sweepLedger = new PersonaObjectLedger()
       const sweepRes = await executeMatrixSweep({
-        enabled: true,
         allowedOrigins: [origin],
         routes,
         principals: PRINCIPALS,

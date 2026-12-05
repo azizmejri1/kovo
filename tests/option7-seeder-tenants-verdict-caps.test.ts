@@ -8,7 +8,7 @@
  *   S4  direct-oracle `verify_chain` cap: semantic rejects never brick an operation (any new exchange / canary mint
  *       between retries clears them); structural rejects keep their evidence-shape cap.
  *   S5  `verify_claim` / `run_experiment` are verdict tools (tool mix + Turn-10 nudge accounting); full-duplex hunters get
- *       live tools through `executeLeadMarketSweep` (default-OFF flag `KOVO_V11_FULL_DUPLEX_HUNTERS` until the flip gates pass); hunter budget share 0.25; hunter assets carry default authz invariants.
+ *       live tools through `executeLeadMarketSweep` (unconditional); hunter budget share 0.25; hunter assets carry default authz invariants.
  */
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -22,7 +22,7 @@ import {
   backfillAttestedAppTenants, FLASH_WORLD_SEEDER_MAX_TURNS, FLASH_WORLD_SEEDER_STALL_TURNS, runFlashWorldSeeder, type AppTenantPersonaGrant,
 } from '../src/server/engine/flash-world-seeder.ts'
 import {
-  buildHunterAsset, defaultHunterInvariants, HUNTER_DEFAULT_RUN_BUDGET_SHARE, isFullDuplexHuntersEnabled, resolveHunterBudgetShare,
+  buildHunterAsset, defaultHunterInvariants, HUNTER_DEFAULT_RUN_BUDGET_SHARE, resolveHunterBudgetShare,
 } from '../src/server/engine/multi-lens-hunters.ts'
 import { runOption7V9Engine, type EngineHttpRequest, type InvestigatorAction, type Option7TurnRequest } from '../src/server/engine/option7-coordinator.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
@@ -184,7 +184,7 @@ test('S1 coordinator wiring: Stage 0.5 attested appTenants backfill the live per
 
 // ---- S4: direct-oracle structural cap vs semantic rejects ----------------------------------------------------------------
 async function runDirectOracleLoop(reason: string, actions: readonly InvestigatorAction[]): Promise<{ verifierCalls: number; capEvents: number; outputs: string[] }> {
-  let verifierCalls = 0, capEvents = 0, idx = 0, n = 0
+  let verifierCalls = 0, capEvents = 0, idx = 0, n = 0, owner: string | undefined
   const outputs: string[] = []
   const verifier = Object.assign(async () => { verifierCalls += 1; return { verified: false, reason } }, {
     onPreflightReject: (ev: { failedStage: string }) => { if (ev.failedStage === 'preflight_structural_verify_cap') capEvents += 1 },
@@ -196,6 +196,7 @@ async function runDirectOracleLoop(reason: string, actions: readonly Investigato
     transport: async () => ({ status: 200, exchangeId: `host_${++n}`, bodyText: '{"ok":true}' }), verifier,
     oracleHandlers: { mintCanary: async () => ({ token: `kovo_tc_${String(++n).padStart(32, '0')}`, httpUrl: '', url: '', dnsHost: '', listenerActive: false, dnsListenerActive: false, synthetic: true }) },
     turnDriver: async req => {
+      if ((owner ??= req.branchId) !== req.branchId) return [act({ tool: 'complete', summary: 'scripted branch only' })] // drained tail assets idle
       for (const m of req.messages) if (m.role === 'tool') outputs.push(m.content)
       const next = actions[idx++]
       return next ? [next] : [act({ tool: 'complete', summary: 'done' })]
@@ -219,12 +220,13 @@ test('S4: semantic rejects never brick an operation — new evidence (exchange o
   }
 })
 
-test('S4: a canary mint alone resets the identical-retry key (mint watermark), identical zero-evidence retries are still deduped', async () => {
+test('S4: a canary mint alone resets the identical-retry key (mint watermark); an identical zero-evidence retry trips the VerdictGate', async () => {
   const semantic = 'victim_mint_unbound: no host-minted victim_seed canary bound'
-  // verify x2 (no new evidence) -> 3rd blocked; mint_canary -> retry reaches the kernel again.
-  const r = await runDirectOracleLoop(semantic, [del(), verify(), verify(), verify(), mint(), verify()])
-  assert.equal(r.verifierCalls, 3, 'identical zero-evidence retry is deduped; the post-mint retry is not')
-  assert.equal(r.capEvents, 1)
+  // verify -> mint_canary -> retry reaches the kernel again (fresh evidence epoch); the identical zero-evidence retry is
+  // strike #2 in that epoch and the VerdictGate ends the branch, so the trailing verify never runs.
+  const r = await runDirectOracleLoop(semantic, [del(), verify(), mint(), verify(), verify(), verify()])
+  assert.equal(r.verifierCalls, 3, 'the post-mint retry reaches the kernel; the branch halts at the identical-retry trip')
+  assert.equal(r.capEvents, 0)
 })
 
 test('S4: structural rejects keep their evidence-shape cap even across unrelated new exchanges', async () => {
@@ -268,7 +270,7 @@ test('S5: verify_claim / run_experiment count as verdict tools (tool mix + verif
 test('S5: executeLeadMarketSweep hands hunters a live executor — full-duplex hunters probe the live app, not source-only', async () => {
   const hunterReqs: Option7TurnRequest[] = [], wire: EngineHttpRequest[] = []
   const result = await runOption7V9Engine({
-    runId: 'run_c3p1_full_duplex', leadMarketEnabled: true, fullDuplexHunters: true, matrixSweepEnabled: false, worldBuilderEnabled: false,
+    runId: 'run_c3p1_full_duplex', leadMarketEnabled: true, matrixSweepEnabled: false, worldBuilderEnabled: false,
     routes: [route('GET', '/api/items/{id}')], principals: [principal('alice', 'org-a'), principal('bob', 'org-b')], allowedOrigins: [ORIGIN],
     transport: async req => { wire.push(req); return { status: 200, exchangeId: `w_${wire.length}`, bodyText: '{"id":"1"}' } },
     verifier: async () => ({ verified: false, reason: 'not reproduced' }),
@@ -289,30 +291,6 @@ test('S5: executeLeadMarketSweep hands hunters a live executor — full-duplex h
   assert.ok((result.toolCounts.http_send ?? 0) >= 1, 'hunter live calls are counted in the run tool mix')
   const hunterToolResults = hunterReqs.filter(r => r.turn === 2).flatMap(r => r.messages.filter(m => m.role === 'tool').map(m => m.content))
   assert.ok(hunterToolResults.some(c => !c.includes('TOOL_NOT_OFFERED') && !c.includes('LIVE_TOOL_ERROR')), 'live hunter call executed host-side')
-})
-
-test('S5 flip gate: full-duplex hunters stay default-OFF (KOVO_V11_FULL_DUPLEX_HUNTERS unset => source-only hunters, zero hunter wire traffic)', async () => {
-  assert.equal(isFullDuplexHuntersEnabled({}), false)
-  assert.equal(isFullDuplexHuntersEnabled({ KOVO_V11_FULL_DUPLEX_HUNTERS: '1' }), true)
-  const prior = process.env.KOVO_V11_FULL_DUPLEX_HUNTERS
-  delete process.env.KOVO_V11_FULL_DUPLEX_HUNTERS
-  try {
-    const hunterReqs: Option7TurnRequest[] = [], wire: EngineHttpRequest[] = []
-    await runOption7V9Engine({
-      runId: 'run_c3p1_full_duplex_off', leadMarketEnabled: true, matrixSweepEnabled: false, worldBuilderEnabled: false,
-      routes: [route('GET', '/api/items/{id}')], principals: [principal('alice', 'org-a'), principal('bob', 'org-b')], allowedOrigins: [ORIGIN],
-      transport: async req => { wire.push(req); return { status: 200, exchangeId: `w_${wire.length}`, bodyText: '{}' } },
-      verifier: async () => ({ verified: false, reason: 'not reproduced' }),
-      turnDriver: async req => {
-        if (!req.branchId.startsWith('hunter_')) return [act({ tool: 'complete', summary: 'done' })]
-        hunterReqs.push(req)
-        return [act({ tool: 'http_send', principalId: 'bob', origin: ORIGIN, method: 'GET', path: `/api/items/1?probe=${req.branchId}` })]
-      },
-      maxAssets: 1, maxTurnsPerBranch: 1,
-    })
-    assert.ok(hunterReqs.length > 0 && hunterReqs.every(r => !r.toolNames.includes('http_send')), 'hunters are offered no live tools')
-    assert.equal(wire.filter(r => r.path.includes('probe=hunter_')).length, 0)
-  } finally { if (prior !== undefined) process.env.KOVO_V11_FULL_DUPLEX_HUNTERS = prior }
 })
 
 test('S5: hunter budget share is 0.25 by default (env still overrides); hunter assets always carry authz invariants', () => {

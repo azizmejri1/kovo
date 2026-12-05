@@ -506,6 +506,7 @@ test('all 6 verify_chain preflight reject paths emit structured v9.option7.verif
     return fn
   }
 
+  const mint: InvestigatorAction = { tool: 'mint_canary', purpose: 'victim_seed' }
   const runScenario = async (actions: InvestigatorAction[], rejectReason: string, opts: { forceNoInvariants?: boolean; failCompile?: boolean } = {}) => {
     let idx = 0
     await runOption7V9Engine({
@@ -525,7 +526,7 @@ test('all 6 verify_chain preflight reject paths emit structured v9.option7.verif
         return next ? [next] : [{ tool: 'complete', summary: 'done' }]
       },
       maxAssets: 1,
-      maxTurnsPerBranch: 8,
+      maxTurnsPerBranch: 10, // room for the epoch-advancing canary mints between identical retries
     })
   }
 
@@ -536,7 +537,11 @@ test('all 6 verify_chain preflight reject paths emit structured v9.option7.verif
     { tool: 'verify_chain', terminalExchangeId: 'ex_1' },
     { tool: 'http_send', principalId: 'anon', origin, method: 'GET', path: '/api/items' },
     { tool: 'verify_chain', terminalExchangeId: 'ex_2' },
+    // Canary mints advance the VerdictGate evidence epoch so its identical-strike halt does not end the branch before
+    // the engine's own preflight caps answer the retry.
+    mint,
     { tool: 'verify_chain', terminalExchangeId: 'ex_2' },
+    mint,
     { tool: 'verify_chain', terminalExchangeId: 'ex_2' },
     { tool: 'complete', summary: 'done' },
   ], 'attacker_provenance_rejected: missing denied control')
@@ -545,7 +550,9 @@ test('all 6 verify_chain preflight reject paths emit structured v9.option7.verif
   await runScenario([
     { tool: 'http_send', principalId: 'org_b_owner', origin, method: 'GET', path: '/api/items' },
     { tool: 'verify_chain', terminalExchangeId: 'ex_1' },
+    mint,
     { tool: 'verify_chain', terminalExchangeId: 'ex_1' },
+    mint,
     { tool: 'verify_chain', terminalExchangeId: 'ex_1' },
     { tool: 'complete', summary: 'done' },
   ], 'hop route disagrees with signed exchange "gx-1"')
@@ -939,45 +946,56 @@ test('Wave 5: buildVerifyRecoveryHint covers RBAC/tenancy rejects & direct-oracl
     },
     { onPreflightReject: realVerifier.onPreflightReject },
   )
-  const actions: InvestigatorAction[] = [
-    { tool: 'http_send', principalId: 'org_a_member', origin, method: 'POST', path: '/api/trpc/team.delete', headers: { 'content-type': 'application/json' }, body: '{"teamId":1}' },
-    { tool: 'verify_chain', terminalExchangeId: 'ex_1', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
-    { tool: 'verify_chain', terminalExchangeId: 'ex_1', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
-    // 3rd identical call without missing HTTP step -> MUST be blocked by structural cap!
-    { tool: 'verify_chain', terminalExchangeId: 'ex_1', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
-    // Distinct GraphQL operations on POST /graphql must NOT share a cap bucket
-    { tool: 'http_send', principalId: 'org_a_member', origin, method: 'POST', path: '/graphql', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query: 'mutation DeleteWs { deleteWorkspace(id: "1") { id } }' }) },
-    { tool: 'verify_chain', terminalExchangeId: 'ex_2', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
-    { tool: 'verify_chain', terminalExchangeId: 'ex_2', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
-    { tool: 'verify_chain', terminalExchangeId: 'ex_2', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
-    { tool: 'http_send', principalId: 'org_a_member', origin, method: 'POST', path: '/graphql', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query: 'mutation RotateKey { rotateApiKey { id } }' }) },
-    { tool: 'verify_chain', terminalExchangeId: 'ex_3', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
-    // Now follow hint on /api/trpc/team.delete: send org_a_owner control -> evidence changes -> MUST unblock!
-    { tool: 'http_send', principalId: 'org_a_owner', origin, method: 'POST', path: '/api/trpc/team.delete', headers: { 'content-type': 'application/json' }, body: '{"teamId":1}' },
-    { tool: 'verify_chain', terminalExchangeId: 'ex_1', ownerExchangeId: 'ex_4', oracle: 'intra_tenant_rbac_bfla' } as InvestigatorAction,
-    { tool: 'complete', summary: 'done' },
+  // The VerdictGate ends a branch at the end of the turn that holds the 2nd identical reject with no new evidence, so each
+  // identical-retry loop is issued as one batched turn (the 3rd call still reaches the direct-oracle cap), and each loop
+  // gets its own run so the halt of one loop never hides the next.
+  const rbac = { oracle: 'intra_tenant_rbac_bfla' } as const
+  const teamDelete: InvestigatorAction[][] = [
+    [{ tool: 'http_send', principalId: 'org_a_member', origin, method: 'POST', path: '/api/trpc/team.delete', headers: { 'content-type': 'application/json' }, body: '{"teamId":1}' }],
+    [
+      { tool: 'verify_chain', terminalExchangeId: 'ex_1', ...rbac } as InvestigatorAction,
+      { tool: 'verify_chain', terminalExchangeId: 'ex_1', ...rbac } as InvestigatorAction,
+      // 3rd identical call without missing HTTP step -> MUST be blocked by structural cap!
+      { tool: 'verify_chain', terminalExchangeId: 'ex_1', ...rbac } as InvestigatorAction,
+      // Now follow hint on /api/trpc/team.delete: send org_a_owner control -> evidence changes -> MUST unblock!
+      { tool: 'http_send', principalId: 'org_a_owner', origin, method: 'POST', path: '/api/trpc/team.delete', headers: { 'content-type': 'application/json' }, body: '{"teamId":1}' },
+      { tool: 'verify_chain', terminalExchangeId: 'ex_1', ownerExchangeId: 'ex_2', ...rbac } as InvestigatorAction,
+    ],
+  ]
+  // Distinct GraphQL operations on POST /graphql must NOT share a cap bucket
+  const graphqlOps: InvestigatorAction[][] = [
+    [{ tool: 'http_send', principalId: 'org_a_member', origin, method: 'POST', path: '/graphql', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query: 'mutation DeleteWs { deleteWorkspace(id: "1") { id } }' }) }],
+    [
+      { tool: 'verify_chain', terminalExchangeId: 'ex_1', ...rbac } as InvestigatorAction,
+      { tool: 'verify_chain', terminalExchangeId: 'ex_1', ...rbac } as InvestigatorAction,
+      { tool: 'verify_chain', terminalExchangeId: 'ex_1', ...rbac } as InvestigatorAction,
+      { tool: 'http_send', principalId: 'org_a_member', origin, method: 'POST', path: '/graphql', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query: 'mutation RotateKey { rotateApiKey { id } }' }) },
+      { tool: 'verify_chain', terminalExchangeId: 'ex_2', ...rbac } as InvestigatorAction,
+    ],
   ]
   const toolOutputs: string[] = []
-  let idx = 0
-  await runOption7V9Engine({
-    leadMarketEnabled: false,
-    runId: h.run.id,
-    routes: [{ routeKey: `${origin} POST /api/trpc/team.delete`, origin, method: 'POST', pathTemplate: '/api/trpc/team.delete', authSchemes: [], isMutation: true, isAuthInfra: false, authoritative: true }],
-    principals: [
-      { id: 'org_a_owner', tenantId: 'org-a', role: 'owner', privilegeTier: 'low', authState: 'active', multiTenant: false },
-      { id: 'org_a_member', tenantId: 'org-a', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false },
-    ],
-    allowedOrigins: [origin],
-    transport: async () => ({ status: 200, exchangeId: `host_${Date.now()}_${Math.random()}`, bodyText: '{"ok":true}' }),
-    verifier: spyVerifier,
-    turnDriver: async req => {
-      for (const m of req.messages) if (m.role === 'tool') toolOutputs.push(m.content)
-      const next = actions[idx++]
-      return next ? [next] : [{ tool: 'complete', summary: 'done' }]
-    },
-    maxAssets: 1,
-    maxTurnsPerBranch: 16,
-  })
+  for (const turns of [teamDelete, graphqlOps]) {
+    let idx = 0
+    await runOption7V9Engine({
+      leadMarketEnabled: false,
+      runId: h.run.id,
+      routes: [{ routeKey: `${origin} POST /api/trpc/team.delete`, origin, method: 'POST', pathTemplate: '/api/trpc/team.delete', authSchemes: [], isMutation: true, isAuthInfra: false, authoritative: true }],
+      principals: [
+        { id: 'org_a_owner', tenantId: 'org-a', role: 'owner', privilegeTier: 'low', authState: 'active', multiTenant: false },
+        { id: 'org_a_member', tenantId: 'org-a', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false },
+      ],
+      allowedOrigins: [origin],
+      transport: async () => ({ status: 200, exchangeId: `host_${Date.now()}_${Math.random()}`, bodyText: '{"ok":true}' }),
+      verifier: spyVerifier,
+      turnDriver: async req => {
+        for (const m of req.messages) if (m.role === 'tool') toolOutputs.push(m.content)
+        return turns[idx++] ?? [{ tool: 'complete', summary: 'done' }]
+      },
+      onTurn: rec => { for (const e of rec.entries) if (e.tool === 'verify_chain') toolOutputs.push(e.result) },
+      maxAssets: 1,
+      maxTurnsPerBranch: 16,
+    })
+  }
   // Expected verifier calls: 2 (team.delete) + 2 (DeleteWs) + 1 (RotateKey) + 1 (team.delete after owner control) = 6 (NOT 8!)
   assert.equal(verifierCalls, 6, `expected 6 verifier calls (2 blocked by direct-oracle cap), got ${verifierCalls}`)
   const capEvents = h.verifyEvents().filter(e => e.failedStage === 'preflight_structural_verify_cap' && e.oracleId === 'intra_tenant_rbac_bfla')

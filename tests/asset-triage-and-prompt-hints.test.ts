@@ -379,12 +379,14 @@ describe('static route sealing, Server Action page routes, and shared-origin lea
       turnDriver: async () => {
         turn += 1
         if (turn === 1) return [{ tool: 'http_send', principalId: 'user-a', origin: APP_ORIGIN, method: 'POST', path: '/hub/api/graphql', body: '{"query":"mutation { promote { ok } }"}' }]
-        if (turn >= 2 && turn <= 5) return [{ tool: 'verify_chain', terminalExchangeId: 'ex_1' }]
+        // A canary mint before every retry advances the VerdictGate evidence epoch, so the branch is not halted by the
+        // gate's identical-strike circuit and the engine's own structural cap is what stops the verifier.
+        if (turn >= 2 && turn <= 5) return [...(turn > 2 ? [{ tool: 'mint_canary' as const, purpose: 'victim_seed' }] : []), { tool: 'verify_chain', terminalExchangeId: 'ex_1' }]
         return [{ tool: 'complete', summary: 'done' }]
       },
       onTurn: rec => { for (const e of rec.entries) if (e.tool === 'verify_chain') { try { outputs.push(JSON.parse(e.result)) } catch { /* ignore */ } } },
     })
-    assert.equal(verifierCalls, MAX_IDENTICAL_STRUCTURAL_VERIFY_REJECTS, 'verifier runs only until the identical structural cap is reached')
+    assert.equal(verifierCalls, MAX_IDENTICAL_STRUCTURAL_VERIFY_REJECTS, 'verifier runs only until the identical structural cap is reached (even across fresh evidence epochs)')
     const rejected = outputs.filter(o => o.compiled === true && o.verified === false)
     assert.equal(rejected.length, 4)
     assert.equal(rejected[1]!.nextActionHint, STRUCTURAL_VERIFY_REJECT_HINT, 'second identical rejection already pivots')

@@ -75,7 +75,7 @@ function createLiveHarness(twin: 'permissive' | 'strict') {
   wireCatalog.record({ origin: ORIGIN, method: 'POST', path: '/api/notes', requestHeaders: { 'content-type': 'application/json' }, requestBody: JSON.stringify({ memo: 'quarterly plan' }), responseStatus: 201, responseHeaders: { 'content-type': 'application/json' }, responseBody: JSON.stringify({ id: 'note_0a1b2c3d4e5f', memo: 'quarterly plan' }), personaLabel: 'org_a_owner' })
   const host = createLiveProveHypothesisHost({
     runId: `run_c11_live_${twin}_${randomBytes(4).toString('hex')}`, allowedOrigins: [ORIGIN], personaLedger, wireCatalog, personas,
-    armOnlyPrincipalIds: ['org_a_admin'], transport, getRecordedExchanges: () => recorded, env: ON,
+    armOnlyPrincipalIds: ['org_a_admin'], transport, getRecordedExchanges: () => recorded,
     persistFinding: input => { persisted.push(input); return `finding_${persisted.length}` },
     onEvent: (kind, message, detail) => { events.push({ kind, message, ...detail }) },
   })
@@ -86,11 +86,6 @@ const parse = (raw: string): Record<string, unknown> => JSON.parse(raw) as Recor
 const readArgs = (): Record<string, unknown> => ({
   hypothesisClass: 'tenancy_read', attackerPersona: 'org_b_owner', victimPersona: 'org_a_owner', entityKind: 'note',
   target: { origin: ORIGIN, method: 'GET', path: '/api/notes/{id}' },
-})
-
-test('live prove_hypothesis host is default-OFF (no host, no registry footprint)', () => {
-  const h = createLiveProveHypothesisHost({ runId: 'run_off', allowedOrigins: [ORIGIN], personaLedger: new PersonaObjectLedger({ principals: [] }), personas: new Map(), transport: async () => assert.fail('no wire when off'), getRecordedExchanges: () => [], persistFinding: () => assert.fail('no persist when off'), env: {} })
-  assert.equal(h, null)
 })
 
 test('vulnerable twin: live wiring confirms via the untouched kernel over exact host exchange ids and persists once', async () => {

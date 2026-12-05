@@ -25,17 +25,10 @@ const baseDeps = (runId: string) => ({
   routes: [route('GET', '/api/items/{id}')], principals: [principal('alice', 'org-a'), principal('bob', 'org-b')], allowedOrigins: [ORIGIN],
   verifier: async () => ({ verified: false, reason: 'not reproduced' }),
 })
-async function withEnv<T>(vars: Readonly<Record<string, string | undefined>>, run: () => Promise<T>): Promise<T> {
-  const saved = Object.fromEntries(Object.keys(vars).map(k => [k, process.env[k]]))
-  for (const [k, v] of Object.entries(vars)) { if (v === undefined) delete process.env[k]; else process.env[k] = v }
-  try { return await run() } finally {
-    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v }
-  }
-}
 /** Turn 1 records one exchange; every turn then replays an identical `verified: false` verify (UNKNOWN_EXCHANGE_ID). */
-async function identicalRejectLoop(runId: string, halt: string | undefined) {
+async function identicalRejectLoop(runId: string) {
   const requests: Option7TurnRequest[] = []
-  const result = await withEnv({ KOVO_V12_VERDICT_GATE_HALT: halt }, () => runOption7V9Engine({
+  const result = await runOption7V9Engine({
     ...baseDeps(runId), maxTurnsPerBranch: 20,
     transport: async () => ({ status: 200, exchangeId: 'h1', bodyText: '{}' }),
     turnDriver: async req => {
@@ -43,14 +36,14 @@ async function identicalRejectLoop(runId: string, halt: string | undefined) {
       const verify = act({ tool: 'verify_chain', terminalExchangeId: 'ex_never_recorded' })
       return requests.length === 1 ? [act({ tool: 'http_send', principalId: 'alice', origin: ORIGIN, method: 'GET', path: '/api/items/1' }), verify] : [verify]
     },
-  }))
+  })
   return { requests, result }
 }
 const deferred = <T>() => { let resolve!: (v: T) => void; const promise = new Promise<T>(r => { resolve = r }); return { promise, resolve } }
 
 describe('VerdictGate wired into the Option 7 branch loop', () => {
-  it('KOVO_V12_VERDICT_GATE_HALT: halts an identical verify-reject loop at reject #2 and advances (no 26x replay)', async () => {
-    const { requests, result } = await identicalRejectLoop('run_c12_verdict_gate_halt', '1')
+  it('the coordinator halts an identical verify-reject loop at reject #2 and advances (no 26x replay)', async () => {
+    const { requests, result } = await identicalRejectLoop('run_c12_verdict_gate_halt')
     assert.equal(requests.length, 2, 'the branch ends right after the second identical reject')
     const trips = result.turnEconomics?.verdictGate.trips ?? []
     assert.equal(trips.length, 1)
@@ -63,13 +56,6 @@ describe('VerdictGate wired into the Option 7 branch loop', () => {
     assert.equal(annotated.verified, false)
     assert.deepEqual([annotated.verdictGate.attempt, annotated.verdictGate.strikesRemaining, annotated.verdictGate.nextValidAction], [1, 1, 'repair_then_retry'])
     assert.ok(result.notes.some(n => n.includes('branch_circuit_tripped')), 'trip is surfaced as a structured note')
-  })
-
-  it('default: a tripped verdict never resets the stall guard, so the identical loop ends within the stall window', async () => {
-    const { requests, result } = await identicalRejectLoop('run_c12_verdict_gate_default', undefined)
-    assert.equal(requests.length, 4, 'reject #1 (progress), #2 trips, then 2 more zero-progress turns hit the 3-turn stall guard (was: all 20 turns)')
-    assert.equal(result.turnEconomics?.verdictGate.trips.length, 1)
-    assert.ok(result.notes.some(n => n.includes('stall guard')))
   })
 
   it('a retry after new evidence is a repair (fresh evidence epoch), not an identical strike', () => {
@@ -151,7 +137,7 @@ describe('CodeMemo + WorldEscrow + startStartupLanes run together', () => {
     assert.equal(rt.escrow.stats().state, 'disposed')
   })
 
-  it('sequential startup (default) awaits Lane B and rethrows its error; the engine reports startup metrics', async () => {
+  it('sequential runtime startup awaits Lane B and rethrows its error; the engine always runs 2-lane startup and reports its metrics', async () => {
     const rt = new Option7C12Runtime({ runId: 'run_c12_sequential', env: EMPTY_ENV })
     assert.equal(rt.twoLaneStartup, false)
     await assert.rejects(rt.startup({ readiness: { origins: 1, principals: 1, seedOps: 1 }, laneB: async () => { throw new Error('run stop') } }), /run stop/)
@@ -164,7 +150,7 @@ describe('CodeMemo + WorldEscrow + startStartupLanes run together', () => {
       turnDriver: async () => [act({ tool: 'complete', summary: 'done' })],
     })
     assert.equal(result.turnEconomics?.startup?.laneBStatus, 'completed')
-    assert.equal(result.turnEconomics?.startup?.twoLane, false)
+    assert.equal(result.turnEconomics?.startup?.twoLane, true)
     assert.notEqual(result.turnEconomics?.startup?.timeToFirstTurnReadyMs, null)
   })
 })

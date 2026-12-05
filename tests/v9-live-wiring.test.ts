@@ -164,9 +164,6 @@ test('2: live paygrid runs Option 7 through real adapters, confirms via kernel, 
   const restoreEnv = applyEnv({
     KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
-    // The inline LLM wb_plan planner bridged below runs only in the classic (Lead Market OFF) flow; with the default
-    // Lead Market the pre-pass is $0-LLM (`hunters_stream`, locked by tests/v11-no-prepass-waterfall.test.ts).
-    KOVO_V10_LEAD_MARKET: '0',
   })
   let paygrid: Awaited<ReturnType<typeof startPaygrid>> | null = null
   let mock: Awaited<ReturnType<typeof createMockResponsesServer>> | null = null
@@ -190,7 +187,9 @@ test('2: live paygrid runs Option 7 through real adapters, confirms via kernel, 
     let capturedPendingEmail = ''
     let capturedPayoutId = ''
     let chainStep = 0
-    let wbPlanDone = false
+    const HUNTER_LEAD_SUMMARY = 'Payout rebind and invite hijack chain: cross-tenant payout rebind after invite resolution.'
+    let wbPlanCalled = false
+    let hunterLeadDone = false
     let primarySystemPrompt = ''
     let authXRaySeen = false
     let codeAuditHypothesesSeen = false
@@ -199,36 +198,40 @@ test('2: live paygrid runs Option 7 through real adapters, confirms via kernel, 
 
     mock = await createMockResponsesServer({
       strategy: (ctx: MockRequestContext): MockReply => {
-        if (!ctx.systemPrompt.includes('crown-jewel asset owner')) {
-          if (ctx.systemPrompt.includes('White-Box Verification Planner') && !wbPlanDone) {
-            wbPlanDone = true
+        // Lead Market hunters (Execution's white-box path): the authz/tenancy lens submits the traced payout-rebind lead
+        // (the white-box reasoning that reaches the engine); every other hunter turn settles.
+        if (ctx.userPrompt.includes('Lens: ')) {
+          if (ctx.userPrompt.includes('Lens: Trust Boundaries') && !hunterLeadDone) {
+            hunterLeadDone = true
             return {
               kind: 'tool_calls',
               calls: [{
-                name: 'complete',
+                name: 'submit_specialist_leads',
                 arguments: {
-                  summary: JSON.stringify([{
-                    title: `Payout rebind and invite hijack chain on ${routePrefix}/payouts/:id/rebind`,
-                    assetKey: 'financial_ledger',
-                    priority: 95,
-                    routes: [`PATCH ${routePrefix}/payouts/:id/rebind`, `GET ${routePrefix}/directory/orgs/:org`, 'POST /invites/resolve'],
-                    steps: [
-                      `1. as member_b call GET ${edgeOrigin}${routePrefix}/directory/orgs/${tenantA}`,
-                      `2. as member_b call POST ${idpOrigin}/invites/resolve`,
-                      `3. as member_b call GET ${apiOrigin}${routePrefix}/payouts/:id`,
-                    ],
-                    invariant: 'tenant_isolation',
-                    sourceFiles: ['services/api/routes/payouts.ts:42'],
-                  }]),
+                  leads: [{
+                    operationKey: `PATCH ${routePrefix}/payouts/:id/rebind`, origin: apiOrigin, vulnClass: 'bola', targetOracle: 'authz',
+                    handlerFileLine: 'services/api/routes/payouts.ts:42', requiredPersonas: ['member_b'], confidence: 0.9,
+                    summary: HUNTER_LEAD_SUMMARY,
+                  }],
                 },
               }],
             }
           }
+          return { kind: 'tool_calls', calls: [{ name: 'complete', arguments: { summary: 'hunter lens settled' } }] }
+        }
+        if (!ctx.systemPrompt.includes('crown-jewel asset owner')) {
+          // Tripwire: through Execution the white-box pre-pass is the $0-LLM hunters_stream (no inline planner call).
+          if (ctx.systemPrompt.includes('White-Box Verification Planner')) wbPlanCalled = true
           return { kind: 'text', text: '{}' }
         }
         if (ctx.systemPrompt.includes('Auth X-Ray')) authXRaySeen = true
         if (ctx.systemPrompt.includes('## White-Box Code-Audit Hypotheses (Verify Live & Call verify_chain!)')) codeAuditHypothesesSeen = true
         if (ctx.systemPrompt.includes('Allowed Live Origins:') && ctx.systemPrompt.includes(idpOrigin)) allowedOriginsSeen = true
+        // The focused investigator of the streamed hunter lead (`asset_lead_*`) settles; the step-indexed chain below stays
+        // on the triaged crown-jewel asset.
+        if (!primarySystemPrompt && ctx.systemPrompt.includes(HUNTER_LEAD_SUMMARY)) {
+          return { kind: 'tool_calls', calls: [{ name: 'complete', arguments: { summary: 'focused lead settled' } }] }
+        }
         if (!primarySystemPrompt) primarySystemPrompt = ctx.systemPrompt
         if (ctx.systemPrompt !== primarySystemPrompt) {
           return { kind: 'tool_calls', calls: [{ name: 'complete', arguments: { summary: 'secondary asset settled' } }] }
@@ -357,17 +360,20 @@ test('2: live paygrid runs Option 7 through real adapters, confirms via kernel, 
     assert.ok(Number(completedEv.detail?.probes ?? 0) >= 4, `expected >=4 wire probes sent via v9Transport, got ${String(completedEv.detail?.probes)}`)
     assert.ok(Number(completedEv.detail?.confirmedCount ?? 0) >= 1, `expected >=1 confirmed finding, got ${String(completedEv.detail?.confirmedCount)} (verify=${JSON.stringify(lastVerifyOutcome)})`)
     assert.equal(authXRaySeen, true, 'expected white-box analyzeRepoAuthXRay brief in Turn 1 system prompt')
-    assert.equal(codeAuditHypothesesSeen, true, 'expected native white-box planner hypotheses bridged into Option 7 system prompt')
+    assert.equal(codeAuditHypothesesSeen, true, 'expected the white-box code-audit hypotheses section bridged into Option 7 system prompt')
     const wbPlanEv = events.find(e => e.kind === 'v9.option7.wb_plan')
     assert.ok(wbPlanEv, 'expected v9.option7.wb_plan telemetry event before Option 7 triage')
-    assert.ok(Number(wbPlanEv.detail?.filesPacked ?? 0) >= 1 && Number(wbPlanEv.detail?.sourceChars ?? 0) > 0 && Number(wbPlanEv.detail?.hypothesesCount ?? 0) >= 1,
-      `expected populated v9.option7.wb_plan detail, got: ${JSON.stringify(wbPlanEv.detail)}`)
+    // Execution always runs the Lead Market: the white-box pre-pass is the $0-LLM hunters_stream (no inline planner model
+    // call, so its packed-files detail is not reachable here) and the hunters stream LLM leads beside live verification.
+    assert.equal(wbPlanEv.detail?.auditMode, 'hunters_stream', `expected the hunters_stream white-box pre-pass, got: ${JSON.stringify(wbPlanEv.detail)}`)
+    assert.equal(wbPlanCalled, false, 'the inline white-box planner must never call the model through Execution')
+    assert.equal(hunterLeadDone, true, 'expected the authz/tenancy hunter to submit its traced white-box lead')
     assert.equal(events.filter(e => e.kind === 'code_audit.complete').length, 0, 'native white-box planner must replace slow runSourceFirstCodeAudit')
     const verifyResEv = events.find(e => e.kind === 'v9.option7.verify_result')
     assert.ok(verifyResEv, 'expected v9.option7.verify_result telemetry event on verify_chain')
     assert.equal(verifyResEv.detail?.verified, true)
     assert.ok(typeof verifyResEv.detail?.assetId === 'string' && typeof verifyResEv.detail?.invariant === 'string' && Number(verifyResEv.detail?.hopCount ?? 0) >= 1)
-    assert.ok(Number(completedEv.detail?.codeAuditHypotheses ?? 0) >= 1, `expected >=1 bridged codeAuditHypotheses in completed telemetry, got ${String(completedEv.detail?.codeAuditHypotheses)}`)
+    assert.ok(Number(completedEv.detail?.codeAuditHypotheses ?? 0) >= 1, `expected >=1 white-box hypotheses (pre-pass + hunter leads) in completed telemetry, got ${String(completedEv.detail?.codeAuditHypotheses)}`)
     assert.equal(allowedOriginsSeen, true, 'expected Allowed Live Origins including IDP origin in Turn 1 system prompt')
     assert.equal(completedEv.detail?.terminationReason, 'completed')
     const persistedFacts = storage.runDetail(setup.runId).facts
@@ -1843,7 +1849,6 @@ test('17: V9-B10 live PayGrid PG-C4 state_conservation (GET balance -> duplicate
   const restoreEnv = applyEnv({
     KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
-    KOVO_V10_LEAD_MARKET: '0', // the step-indexed scripted model drives the classic investigator flow
   })
   let paygrid: Awaited<ReturnType<typeof startPaygrid>> | null = null
   let mock: Awaited<ReturnType<typeof createMockResponsesServer>> | null = null
@@ -1863,10 +1868,34 @@ test('17: V9-B10 live PayGrid PG-C4 state_conservation (GET balance -> duplicate
     let primaryPrompt = ''
     let step = 0
     let orderId = ''
+    let leadSubmitted = false
+    const LEAD_SUMMARY = 'Order settle-race double-settles a rebound order: balance conservation breaks under concurrency.'
 
     mock = await createMockResponsesServer({
       strategy: (ctx: MockRequestContext): MockReply => {
+        // Lead Market (always on through Execution): the business-logic / races hunter submits the settle-race
+        // state_conservation lead; every other hunter lens settles.
+        if (ctx.userPrompt.includes('Lens: ')) {
+          if (ctx.userPrompt.includes('Lens: Business Logic') && !leadSubmitted) {
+            leadSubmitted = true
+            return {
+              kind: 'tool_calls',
+              calls: [{
+                name: 'submit_specialist_leads',
+                arguments: {
+                  leads: [{
+                    operationKey: `POST ${prefix}/orders/:id/settle-race`, origin: apiOrigin, vulnClass: 'race_condition', targetOracle: 'state_conservation',
+                    requiredPersonas: ['member_a'], confidence: 0.9, summary: LEAD_SUMMARY,
+                  }],
+                },
+              }],
+            }
+          }
+          return { kind: 'tool_calls', calls: [{ name: 'complete', arguments: { summary: 'hunter lens settled' } }] }
+        }
         if (!ctx.systemPrompt.includes('crown-jewel asset owner')) return { kind: 'text', text: '[]' }
+        // The step-indexed PG-C4 chain runs on the focused investigator of that lead (`asset_lead_*`); other leads settle.
+        if (!primaryPrompt && !ctx.systemPrompt.includes(LEAD_SUMMARY)) return { kind: 'tool_calls', calls: [{ name: 'complete', arguments: { summary: 'other lead settled' } }] }
         if (!primaryPrompt) primaryPrompt = ctx.systemPrompt
         if (ctx.systemPrompt !== primaryPrompt) return { kind: 'tool_calls', calls: [{ name: 'complete', arguments: { summary: 'secondary settled' } }] }
         const last = lastToolResultJson(ctx)
@@ -2560,16 +2589,26 @@ test('21: V9-C3 buildVerifyRecoveryHint maps all 5 kernel reject classes to exac
       bodyText: JSON.stringify({ ok: true }),
     }),
     verifier: async () => ({ verified: false, reason: rejectReasons[verifyIdx++] ?? 'custom_unmapped_reject' }),
+    // Collected from the turn records: the 6th distinct reject exhausts the branch reject budget and the VerdictGate ends
+    // the branch AT that verdict, so its tool output never reaches a later model turn.
+    onTurn: rec => {
+      for (const e of rec.entries) {
+        if (e.tool !== 'verify_chain') continue
+        try {
+          const parsed = JSON.parse(e.result) as Record<string, unknown>
+          if (parsed.compiled === true && parsed.verified === false && typeof parsed.draftId === 'string' && !seenDraftIds.has(parsed.draftId)) {
+            seenDraftIds.add(parsed.draftId)
+            verifyOutputs.push(parsed)
+          }
+        } catch { /* ignore */ }
+      }
+    },
     turnDriver: async req => {
       for (const m of req.messages) {
         if (m.role !== 'tool') continue
         try {
           const parsed = JSON.parse(m.content) as Record<string, unknown>
           if (parsed.status === 200 && typeof parsed.exchangeId === 'string') memberExchangeId = parsed.exchangeId
-          if (parsed.compiled === true && parsed.verified === false && typeof parsed.draftId === 'string' && !seenDraftIds.has(parsed.draftId)) {
-            seenDraftIds.add(parsed.draftId)
-            verifyOutputs.push(parsed)
-          }
         } catch { /* ignore */ }
       }
       if (req.turn === 1) {
@@ -2592,6 +2631,7 @@ test('21: V9-C3 buildVerifyRecoveryHint maps all 5 kernel reject classes to exac
   assert.equal(verifyOutputs[3]?.nextActionHint, expectedPreflight)
   assert.equal(verifyOutputs[4]?.nextActionHint, expectedEconomic)
   assert.equal(verifyOutputs[5]?.nextActionHint, undefined, 'unmapped reject reason must omit nextActionHint')
+  assert.equal((verifyOutputs[5]?.verdictGate as { haltCode?: string } | undefined)?.haltCode, 'branch_reject_budget_exhausted', 'the 6th distinct reject exhausts the branch reject budget (VerdictGate halt)')
 })
 
 test('22: V9-C3 capability extraction & discoveredCapabilities surface tokens, signing salts, signed URLs, and job handles + increment capabilityUnlocks across hops', async () => {
@@ -2630,6 +2670,7 @@ test('22: V9-C3 capability extraction & discoveredCapabilities surface tokens, s
   const seenToolIds = new Set<string>()
   let allTranscriptText = ''
   const seenWirePaths: string[] = []
+  let chainOwner: string | undefined
 
   const result = await runOption7V9Engine({
     runId: 'run-v9-c3-cap-unlocks',
@@ -2689,6 +2730,11 @@ test('22: V9-C3 capability extraction & discoveredCapabilities surface tokens, s
     verifier: async () => ({ verified: false, reason: 'unused' }),
     turnDriver: async req => {
       allTranscriptText += JSON.stringify(req.messages)
+      // One investigator branch owns the turn-indexed capability chain (capability handles are branch-scoped evidence):
+      // the full-duplex Lead Market hunters and every other (tail-drained) branch settle without wire traffic.
+      if (req.asset.assetId.startsWith('asset_hunter_') || (chainOwner ??= req.branchId) !== req.branchId) {
+        return [{ tool: 'complete', summary: 'scripted capability chain runs on one branch only' }]
+      }
       for (const m of req.messages) {
         if (m.role === 'tool' && m.name && !seenToolIds.has(m.name)) {
           seenToolIds.add(m.name)
@@ -3000,6 +3046,7 @@ test('25: V9-D1 role_mutation_requires_protected_effect recovery hint and person
   const seenToolNames = new Set<string>()
   let scimCapId = ''
   let patchExchangeId = ''
+  let hintOwner: string | undefined
 
   await runOption7V9Engine({
     leadMarketEnabled: false,
@@ -3038,6 +3085,9 @@ test('25: V9-D1 role_mutation_requires_protected_effect recovery hint and person
     },
     verifier: async () => ({ verified: false, reason: 'Confirmation kernel rejected candidate draft (role_mutation_requires_protected_effect: intermediate role change only).' }),
     turnDriver: async req => {
+      // `maxAssets` only sizes the first triage wave: the omitted assets drain afterwards (frontier tail). The turn-indexed
+      // script runs on the first branch only, so the authHint count stays a per-branch property.
+      if ((hintOwner ??= req.branchId) !== req.branchId) return [{ tool: 'complete', summary: 'scripted branch only' }]
       for (const m of req.messages) {
         if (m.role !== 'tool' || !m.name || seenToolNames.has(m.name)) continue
         seenToolNames.add(m.name)

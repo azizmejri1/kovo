@@ -1108,6 +1108,7 @@ describe('proxy grid, negative-knowledge cache, and capability prober', () => {
     const anon: GridPrincipal = { id: 'anon', tenantId: 'public', role: 'unauthenticated', privilegeTier: 'anon', authState: 'active', multiTenant: false }
     const wireHeaders: Array<Record<string, string>> = []
     const outputs: Array<{ wireSent?: boolean; negativeCacheHit?: boolean }> = []
+    let owner: string | undefined
     const prior = process.env.KOVO_ALLOW_LOCAL_LAB
     process.env.KOVO_ALLOW_LOCAL_LAB = '1'
     try {
@@ -1125,6 +1126,9 @@ describe('proxy grid, negative-knowledge cache, and capability prober', () => {
         },
         verifier: async () => ({ verified: false, reason: 'unused' }),
         turnDriver: async req => {
+          // Only the first investigator branch is scripted: lead-market hunter sessions and the frontier tail-drain branch
+          // settle at once so their sends never interleave with the scripted control / variant sequence.
+          if (req.branchId.startsWith('hunter_') || (owner ??= req.branchId) !== req.branchId) return [{ tool: 'complete', summary: 'scripted branch only' }]
           const last = req.messages[req.messages.length - 1]
           if (last?.role === 'tool') outputs.push(JSON.parse(last.content))
           if (req.turn === 1) return send()
