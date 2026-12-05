@@ -24,14 +24,18 @@ export const PLAIN_TRPC_MOUNT = '/trpc'
 const TRPC_SEGMENT = 'trpc'
 const TRPC_SCHEME = 'trpc:'
 
-export type TrpcMountSource = 'observed' | 'repo_layout' | 'repo_literal' | 'framework' | 'fallback'
-
 export interface TrpcMountResolution {
   /** Mount used to project `trpc:<proc>` procedures (`<mount>/<proc>`). */
   readonly primary: string
   /** Every mount with evidence at the winning tier, primary first (observed traffic may legitimately show >1). */
   readonly mounts: readonly string[]
-  readonly source: TrpcMountSource
+}
+
+/** Expected filesystem misses (absent, not-a-dir, unreadable); anything else is a real fault and propagates. */
+const FS_MISS_CODES: ReadonlySet<string> = new Set(['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'])
+function rethrowUnlessFsMiss(err: unknown): void {
+  const code = (err as NodeJS.ErrnoException | null)?.code
+  if (!code || !FS_MISS_CODES.has(code)) throw err
 }
 
 /** `/api/trpc/a.b` -> `/api/trpc`; `/trpc/x` -> `/trpc`; `trpc:<proc>` and non-tRPC paths -> null. */
@@ -83,7 +87,8 @@ function layoutMounts(appRoots: readonly string[]): string[] {
       let names: string[]
       try {
         names = readdirSync(join(root, rel))
-      } catch {
+      } catch (err) {
+        rethrowUnlessFsMiss(err)
         continue
       }
       for (const name of names) {
@@ -112,7 +117,8 @@ function literalMounts(files: readonly string[]): string[] {
       // The static route matrix already admitted these files under its own walk budget.
       if (!statSync(file).isFile()) continue
       text = readFileSync(file, 'utf8')
-    } catch {
+    } catch (err) {
+      rethrowUnlessFsMiss(err)
       continue
     }
     for (const m of text.matchAll(MOUNT_LITERAL_RE)) bump(counts, trpcMountOfPath(m[1]!))
@@ -133,17 +139,11 @@ function repoEvidence(
   repoDir: string,
   audit: WorkspaceAuditMatrix | undefined,
 ): TrpcMountResolution | null {
-  let matrix = audit
-  if (!matrix) {
-    try {
-      matrix = buildWorkspaceAuditMatrix(repoDir)
-    } catch {
-      return null
-    }
-  }
+  if (!audit && !existsSync(repoDir)) return null
+  const matrix = audit ?? buildWorkspaceAuditMatrix(repoDir)
   const roots = matrix.apps.map(a => a.unit.absRoot)
   const layout = layoutMounts(roots)
-  if (layout.length > 0) return { primary: layout[0]!, mounts: layout, source: 'repo_layout' }
+  if (layout.length > 0) return { primary: layout[0]!, mounts: layout }
   const rootByApp = new Map(matrix.apps.map(a => [a.unit.appId, a.unit.absRoot]))
   const files = new Set<string>()
   for (const r of matrix.routes) {
@@ -157,9 +157,9 @@ function repoEvidence(
     }
   }
   const literal = literalMounts([...files].sort())
-  if (literal.length > 0) return { primary: literal[0]!, mounts: literal, source: 'repo_literal' }
+  if (literal.length > 0) return { primary: literal[0]!, mounts: literal }
   if (matrix.apps.some(a => a.unit.frameworks.some(f => API_LAYOUT_FRAMEWORKS.has(f)))) {
-    return { primary: API_TRPC_MOUNT, mounts: [API_TRPC_MOUNT], source: 'framework' }
+    return { primary: API_TRPC_MOUNT, mounts: [API_TRPC_MOUNT] }
   }
   return null
 }
@@ -174,7 +174,7 @@ export function resolveTrpcMountPrefix(
   audit?: WorkspaceAuditMatrix,
 ): TrpcMountResolution {
   const observed = observedMounts(routes)
-  if (observed.length > 0) return { primary: observed[0]!, mounts: observed, source: 'observed' }
+  if (observed.length > 0) return { primary: observed[0]!, mounts: observed }
   const repo = repoDir ? repoEvidence(repoDir, audit) : null
-  return repo ?? { primary: PLAIN_TRPC_MOUNT, mounts: [PLAIN_TRPC_MOUNT], source: 'fallback' }
+  return repo ?? { primary: PLAIN_TRPC_MOUNT, mounts: [PLAIN_TRPC_MOUNT] }
 }
