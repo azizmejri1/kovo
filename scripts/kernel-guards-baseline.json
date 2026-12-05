@@ -7,7 +7,7 @@
   },
   "totals": {
     "manifestFiles": 78,
-    "totalBytes": 2511879,
+    "totalBytes": 2518597,
     "over35KB": 11,
     "over160CharLines": 480,
     "is2xxCopies": 0,
@@ -29,7 +29,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/core/http/next-flight.ts": {
-      "bytes": 28337,
+      "bytes": 32813,
       "longLines": 6,
       "maxLineLength": 724,
       "is2xxCopies": 0,
@@ -477,7 +477,7 @@
       "deniedStatusCopies": 0
     },
     "src/server/protocol/codecs/graphql.ts": {
-      "bytes": 33438,
+      "bytes": 35680,
       "longLines": 9,
       "maxLineLength": 189,
       "is2xxCopies": 0,
