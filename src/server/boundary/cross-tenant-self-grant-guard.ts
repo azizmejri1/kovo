@@ -15,7 +15,8 @@
  *
  * `detectCrossTenantSelfGrant` is the single authoritative detector for both the pre-egress refusal and the post-egress
  * tenant-pair taint. A persona caller whose tenant cannot be resolved yields `grantorTenant: null`: the egress guard
- * only refuses attributed grants (zero-FP refusal), while the taint ledger fails closed on unattributed ones.
+ * only refuses attributed grants (zero-FP refusal), while the taint ledger fails closed on unattributed ones. A
+ * caller's own identifiers never match, whether or not its tenant is resolved.
  */
 import type { ResolvedPersona } from './custody/vault-types.ts'
 import { BrokerDenied } from './transport/broker-types.ts'
@@ -203,16 +204,34 @@ function frameValues(method: string, url: string, body: string | null | undefine
   for (const v of new URLSearchParams(query).values()) addText(v)
   if (!body) return out
   const parsed = parseJson(body)
-  if (parsed.ok) collectJsonLeaves(parsed.value, addText)
-  else if (!body.trimStart().startsWith('{') && body.includes('=') && !body.includes(' '))
+  if (parsed.ok) {
+    collectJsonLeaves(parsed.value, addText)
+    return out
+  }
+  // Not JSON (or malformed JSON): scan the whole text (quoted tokens survive truncation) AND, when form-shaped, every
+  // form value — a union, so no candidate is lost to a wrong body-kind guess.
+  addText(body)
+  if (body.includes('=') && !body.includes(' '))
     for (const v of new URLSearchParams(body).values()) addText(v)
-  else addText(body)
   return out
+}
+
+/** Caller persona by handle (exact, then case-insensitive: identities are matched case-insensitively). */
+function callerPersona(index: SelfGrantGuardIndex, handle: string): SelfGrantPersona | undefined {
+  const exact = index.personas.get(handle)
+  if (exact) return exact
+  const h = norm(handle)
+  for (const p of index.personas.values()) if (norm(p.handle) === h) return p
+  return undefined
 }
 
 /**
  * Classify a request; `null` = no cross-tenant persona grant. Anonymous requests (no persona handle) never grant.
- * A persona caller with an unresolved tenant matches ANY tenant's scan-persona identifier (`grantorTenant: null`).
+ * A persona caller with an unresolved tenant matches any OTHER persona's identifier (`grantorTenant: null`), but never
+ * its own: the caller's handle, email, and login values are excluded for every caller (resolved or not), even when an
+ * identifier is also claimed by a tenant persona. Both `assertNoCrossTenantSelfGrant` (refuses attributed grants
+ * only) and the post-egress taint ledger (fails closed on unattributed grants) consume this one result, so they can
+ * never disagree on whether a request is a self-grant.
  */
 export function detectCrossTenantSelfGrant(
   index: SelfGrantGuardIndex | null,
@@ -223,10 +242,15 @@ export function detectCrossTenantSelfGrant(
   if (!GRANT_METHODS.has(method)) return null
   const handle = (req.personaHandle ?? '').trim()
   if (!handle) return null
-  const grantorTenant = norm(index.personas.get(handle)?.tenantId) || null
+  const caller = callerPersona(index, handle)
+  const grantorTenant = norm(caller?.tenantId) || null
+  const own = new Set(
+    [handle, caller?.handle, caller?.email, ...(caller?.loginValues ?? [])].map(norm),
+  )
   for (const v of frameValues(method, req.url, req.bodyText)) {
+    if (own.has(v)) continue
     const hit = index.identities.get(v)
-    if (hit && hit.tenant !== grantorTenant)
+    if (hit && !own.has(norm(hit.handle)) && hit.tenant !== grantorTenant)
       return {
         grantorHandle: handle,
         grantorTenant,

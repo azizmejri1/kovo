@@ -256,6 +256,57 @@ test('classifier: login body values are identities only when unique to one perso
   assert.equal(post('globex-only')?.granteeHandle, 'b_own')
 })
 
+test('classifier: a tenant-unresolved persona sending its OWN identity is never flagged (guard and taint agree)', () => {
+  const index = buildSelfGrantGuardIndex([
+    { handle: 'a_own', tenantId: 't-one', email: 'ann@one.test' },
+    { handle: 'b_own', tenantId: 't-two', email: 'ben@two.test' },
+    // Unresolved tenant; its email is also claimed by tenant persona `b_twin` (so it IS in the identity index).
+    { handle: 'nomad', tenantId: null, email: 'nomad@x.test', loginValues: ['nomad-login'] },
+    { handle: 'b_twin', tenantId: 't-two', email: 'nomad@x.test' },
+  ])
+  const req = (personaHandle: string, v: string) => ({
+    personaHandle,
+    method: 'POST',
+    url: '/api/org/users',
+    bodyText: JSON.stringify({ loginOrEmail: v }),
+  })
+  for (const caller of ['nomad', 'NOMAD'])
+    for (const v of ['nomad', 'NOMAD@x.test', 'nomad-login']) {
+      assert.equal(detectCrossTenantSelfGrant(index, req(caller, v)), null, `${caller} -> ${v}`)
+      assert.doesNotThrow(() => assertNoCrossTenantSelfGrant(index, req(caller, v)))
+    }
+  // A foreign identity from the same unresolved caller is still an unattributed grant (taint fails closed) that the
+  // egress guard does not refuse — one detector result, consumed consistently.
+  assert.deepEqual(detectCrossTenantSelfGrant(index, req('nomad', 'ben@two.test')), {
+    grantorHandle: 'nomad',
+    grantorTenant: null,
+    granteeHandle: 'b_own',
+    granteeTenant: 't-two',
+  })
+  assert.doesNotThrow(() => assertNoCrossTenantSelfGrant(index, req('nomad', 'ben@two.test')))
+  // Case-insensitive caller lookup resolves the tenant (own identity never flagged; foreign one is attributed).
+  assert.equal(detectCrossTenantSelfGrant(index, req('A_OWN', 'ann@one.test')), null)
+  assert.throws(
+    () => assertNoCrossTenantSelfGrant(index, req('A_OWN', 'ben@two.test')),
+    CrossTenantSelfGrantBlocked,
+  )
+})
+
+test('classifier: malformed JSON bodies and percent-escapes never silently drop candidates', () => {
+  const index = buildSelfGrantGuardIndex([
+    { handle: 'a_own', tenantId: 't-one' },
+    { handle: 'b_own', tenantId: 't-two', email: 'ben@two.test' },
+  ])
+  const send = (method: string, url: string, bodyText: string | null) =>
+    detectCrossTenantSelfGrant(index, { personaHandle: 'a_own', method, url, bodyText })
+  // Truncated JSON object / array (also form-shaped: contains `=` and no spaces).
+  assert.equal(send('POST', '/m', '{"email":"ben@two.test",')?.granteeHandle, 'b_own')
+  assert.equal(send('POST', '/m', '["ben@two.test",{"a=b"')?.granteeHandle, 'b_own')
+  // Malformed percent-escape in a PUT path: no throw; well-formed sibling segments still match.
+  assert.equal(send('PUT', '/teams/%E0%A4%A/members/b_own', null)?.granteeHandle, 'b_own')
+  assert.equal(send('PUT', '/teams/%zz/members/ben%40two.test', null)?.granteeHandle, 'b_own')
+})
+
 test('broker egress: org_a_owner adding org_b_owner is refused before the broker with structured telemetry', async () => {
   const origin = 'http://127.0.0.1:9'
   const grant = grantFor(origin, 9)
