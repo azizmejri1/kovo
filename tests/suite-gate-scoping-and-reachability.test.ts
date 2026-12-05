@@ -810,9 +810,8 @@ describe('R3 gate speedups (narrow-diff scoping, seeded incremental tsc)', () =>
         `console.log('PASS: check-prod-deps.ts')\n`,
     )
     writeFileSync(
-      join(repo, 'src/node-ambient.d.ts'),
-      readFileSync(join(repo, 'src/node-ambient.d.ts'), 'utf8') +
-        `declare module 'node:fs' {\n` +
+      join(repo, 'src/node-ambient-probe.d.ts'),
+      `declare module 'node:fs' {\n` +
         `  export function appendFileSync(path: unknown, data: string): void\n` +
         `}\n` +
         `declare class URL {\n` +
@@ -863,7 +862,10 @@ describe('R3 gate speedups (narrow-diff scoping, seeded incremental tsc)', () =>
     })
     assert.equal(res.status, 0, `background-prebuild gate failed:\n${res.stdout}\n${res.stderr}`)
     assert.ok(res.stdout.includes('prebuild (build/ missing; background)'), `expected background prebuild:\n${res.stdout}`)
-    assert.match(res.stdout, /fast suites: [1-9]\d* start now, [1-9]\d* build consumer\(s\) wait for the background prebuild/)
+    assert.ok(
+      /fast suites: [1-9]\d* start now, [1-9]\d* build consumer\(s\) wait for the background prebuild/.test(res.stdout),
+      `expected a now/late fast-suite split:\n${res.stdout}`,
+    )
     assert.ok(res.stdout.includes('PASS: npm run build (background'), `expected build PASS report:\n${res.stdout}`)
     assert.ok(res.stdout.includes('build-consumer suites (after background prebuild)'), `expected late suite run:\n${res.stdout}`)
     const events = readFileSync(eventsLog, 'utf8').trim().split('\n')
@@ -888,7 +890,10 @@ describe('R3 gate speedups (narrow-diff scoping, seeded incremental tsc)', () =>
     assert.notEqual(failRes.status, 0, 'a failing static check must fail the gate')
     assert.ok(Date.now() - started < 45_000, 'fail-fast must not wait for the hung build')
     assert.ok(failRes.stderr.includes('prebuild: KILLED'), `expected killed prebuild:\n${failRes.stdout}\n${failRes.stderr}`)
-    assert.match(failRes.stderr, /ABORTED \(fail-fast\): production dependency reachability/)
+    assert.ok(
+      failRes.stderr.includes('ABORTED (fail-fast): production dependency reachability'),
+      `deferred prod-deps must be reported ABORTED:\n${failRes.stderr}`,
+    )
     assert.equal(existsSync(join(failRepo, 'build/server/server.js')), false, 'killed build must invalidate its sentinel')
     const failLog = readFileSync(failEvents, 'utf8')
     assert.ok(!failLog.includes('consumer:'), `build consumer must not run after fail-fast: ${failLog}`)
