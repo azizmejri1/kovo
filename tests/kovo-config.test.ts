@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict'
 import { afterEach, describe, it } from 'node:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { loadKovoConfig } from '../src/server/app/config/index.ts'
+import { createAppRuntime } from '../src/server/app-runtime.ts'
 import {
   grantAllowsLocalLab,
   isLocalLabAllowed,
@@ -13,7 +17,11 @@ import {
   TARGET_LOAD_ENV_KEYS,
 } from '../src/server/core/config/index.ts'
 import type { ConfigKeyKind } from '../src/server/core/config/index.ts'
-import { isLocalLabEnabled, isPortAllowed, RequestAdmissionEngine } from '../src/server/boundary/transport/request-admission.ts'
+import {
+  isLocalLabEnabled,
+  isPortAllowed,
+  RequestAdmissionEngine,
+} from '../src/server/boundary/transport/request-admission.ts'
 import {
   resolveExternalApexRpsCap,
   resolveTargetLoadPolicy,
@@ -66,11 +74,22 @@ describe('KovoConfig schema', () => {
 
   it('is deeply frozen', () => {
     const config = loadKovoConfig({ KOVO_ALLOWED_PORTS: '8080' })
-    for (const node of [config, config.safety, config.safety.allowedPorts, config.operational, config.operational.targetLoad, config.testOnly]) {
+    for (const node of [
+      config,
+      config.safety,
+      config.safety.allowedPorts,
+      config.operational,
+      config.operational.targetLoad,
+      config.testOnly,
+    ]) {
       assert.ok(Object.isFrozen(node))
     }
-    assert.throws(() => { (config.safety as { allowLocalLab: boolean }).allowLocalLab = true }, TypeError)
-    assert.throws(() => { (config.safety.allowedPorts as number[]).push(1) }, TypeError)
+    assert.throws(() => {
+      ;(config.safety as { allowLocalLab: boolean }).allowLocalLab = true
+    }, TypeError)
+    assert.throws(() => {
+      ;(config.safety.allowedPorts as number[]).push(1)
+    }, TypeError)
   })
 
   it('registers only operational / safety / test-only keys (no pipeline flags)', () => {
@@ -83,12 +102,32 @@ describe('KovoConfig schema', () => {
     }
     assert.equal(TARGET_LOAD_POLICY_ENV_KEYS, TARGET_LOAD_ENV_KEYS)
   })
+
+  it('AppRuntime loads the frozen config once at the composition root (or accepts an injected one)', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'kovo-config-rt-'))
+    process.env.KOVO_ALLOW_LOCAL_LAB = '1'
+    const runtime = createAppRuntime({ dataDir, maintenance: false })
+    const injected = loadKovoConfig({ KOVO_OFFLINE: '1' })
+    const injectedRuntime = createAppRuntime({ dataDir, maintenance: false, config: injected })
+    try {
+      assert.equal(runtime.config.safety.allowLocalLab, true)
+      assert.ok(Object.isFrozen(runtime.config) && Object.isFrozen(runtime.config.safety))
+      delete process.env.KOVO_ALLOW_LOCAL_LAB
+      assert.equal(runtime.config.safety.allowLocalLab, true, 'config is a boot-time snapshot')
+      assert.equal(injectedRuntime.config, injected)
+    } finally {
+      await runtime.dispose()
+      await injectedRuntime.dispose()
+      rmSync(dataDir, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('canonical parsers', () => {
   it('safety flags accept exactly "1"', () => {
     assert.equal(parseSafetyFlag('1'), true)
-    for (const raw of [undefined, '', '0', 'true', 'yes', 'on', ' 1', '1 ']) assert.equal(parseSafetyFlag(raw), false, String(raw))
+    for (const raw of [undefined, '', '0', 'true', 'yes', 'on', ' 1', '1 '])
+      assert.equal(parseSafetyFlag(raw), false, String(raw))
   })
 
   it('clamped ints keep the fallback on blank / invalid / below-min input', () => {
@@ -146,9 +185,18 @@ describe('local-lab gate routes through core/config', () => {
   it('RequestAdmissionEngine honours its injected env for loopback admission', () => {
     process.env.KOVO_ALLOW_LOCAL_LAB = '1'
     const origin = 'http://127.0.0.1:3000'
-    const grant = { origin, tier: 3 as const, allowLocalLab: true, canRead: (o: string) => o === origin }
+    const grant = {
+      origin,
+      tier: 3 as const,
+      allowLocalLab: true,
+      canRead: (o: string) => o === origin,
+    }
     const request = { origin, method: 'GET', pathAndQuery: '/health' }
-    assert.equal(new RequestAdmissionEngine({ env: { KOVO_ALLOW_LOCAL_LAB: '1' } }).admit(request, grant).allowed, true)
+    assert.equal(
+      new RequestAdmissionEngine({ env: { KOVO_ALLOW_LOCAL_LAB: '1' } }).admit(request, grant)
+        .allowed,
+      true,
+    )
     assert.equal(new RequestAdmissionEngine({ env: {} }).admit(request, grant).allowed, false)
   })
 
@@ -163,7 +211,11 @@ describe('target-load policy reads knobs through core/config', () => {
     process.env.KOVO_EXTERNAL_APEX_MAX_RPS = '9'
     assert.equal(resolveExternalApexRpsCap(), 9)
     assert.equal(resolveTargetLoadPolicy().broker.externalApexMaxRps, 9)
-    assert.equal(resolveTargetLoadPolicy({ env: { KOVO_EXTERNAL_APEX_MAX_RPS: '11' } }).broker.externalApexMaxRps, 11)
+    assert.equal(
+      resolveTargetLoadPolicy({ env: { KOVO_EXTERNAL_APEX_MAX_RPS: '11' } }).broker
+        .externalApexMaxRps,
+      11,
+    )
     delete process.env.KOVO_EXTERNAL_APEX_MAX_RPS
     assert.equal(resolveExternalApexRpsCap(), 45)
   })

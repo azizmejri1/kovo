@@ -41,7 +41,11 @@ export type TargetLoadKnob = keyof typeof TARGET_LOAD_ENV_KEYS
 const TARGET_LOAD_DESCRIPTORS = Object.fromEntries(
   Object.entries(TARGET_LOAD_ENV_KEYS).map(([knob, env]) => [
     knob,
-    { env, kind: 'operational', summary: `Target-load knob \`${knob}\` (clamped by target-load-policy).` },
+    {
+      env,
+      kind: 'operational',
+      summary: `Target-load knob \`${knob}\` (clamped by target-load-policy).`,
+    },
   ]),
 ) as { readonly [K in TargetLoadKnob]: ConfigKeyDescriptor }
 
@@ -50,16 +54,45 @@ export const KOVO_CONFIG_KEYS = Object.freeze({
   allowLocalLab: {
     env: 'KOVO_ALLOW_LOCAL_LAB',
     kind: 'safety',
-    summary: 'Operator opt-in for http / loopback / private local-lab targets (exactly "1"; fail-closed).',
+    summary:
+      'Operator opt-in for http / loopback / private local-lab targets (exactly "1"; fail-closed).',
   },
-  offline: { env: 'KOVO_OFFLINE', kind: 'safety', summary: 'Air-gapped mode: no non-loopback egress (exactly "1").' },
-  allowLocalModel: { env: 'KOVO_ALLOW_LOCAL_MODEL', kind: 'safety', summary: 'Permit loopback model endpoints (exactly "1").' },
-  allowedPorts: { env: 'KOVO_ALLOWED_PORTS', kind: 'safety', summary: 'Comma-separated operator-approved non-default ports.' },
-  dataDir: { env: 'KOVO_DATA_DIR', kind: 'safety', summary: 'Kovo data directory (credentials, sqlite); defaults to ".kovo".' },
-  telemetry: { env: 'KOVO_TELEMETRY', kind: 'operational', summary: 'Telemetry kill-switch when "0" / "false".' },
-  doNotTrack: { env: 'DO_NOT_TRACK', kind: 'operational', summary: 'Telemetry kill-switch when "1".' },
+  offline: {
+    env: 'KOVO_OFFLINE',
+    kind: 'safety',
+    summary: 'Air-gapped mode: no non-loopback egress (exactly "1").',
+  },
+  allowLocalModel: {
+    env: 'KOVO_ALLOW_LOCAL_MODEL',
+    kind: 'safety',
+    summary: 'Permit loopback model endpoints (exactly "1").',
+  },
+  allowedPorts: {
+    env: 'KOVO_ALLOWED_PORTS',
+    kind: 'safety',
+    summary: 'Comma-separated operator-approved non-default ports.',
+  },
+  dataDir: {
+    env: 'KOVO_DATA_DIR',
+    kind: 'safety',
+    summary: 'Kovo data directory (credentials, sqlite); defaults to ".kovo".',
+  },
+  telemetry: {
+    env: 'KOVO_TELEMETRY',
+    kind: 'operational',
+    summary: 'Telemetry kill-switch when "0" / "false".',
+  },
+  doNotTrack: {
+    env: 'DO_NOT_TRACK',
+    kind: 'operational',
+    summary: 'Telemetry kill-switch when "1".',
+  },
   ...TARGET_LOAD_DESCRIPTORS,
-  nodeEnv: { env: 'NODE_ENV', kind: 'test-only', summary: '"test" marks a test process (telemetry kill-switch).' },
+  nodeEnv: {
+    env: 'NODE_ENV',
+    kind: 'test-only',
+    summary: '"test" marks a test process (telemetry kill-switch).',
+  },
 } as const satisfies Record<string, ConfigKeyDescriptor>)
 
 export type KovoConfigKey = keyof typeof KOVO_CONFIG_KEYS
@@ -99,7 +132,12 @@ export function parseSafetyFlag(raw: string | undefined): boolean {
 }
 
 /** Blank / non-finite / below-`min` keeps `fallback`; otherwise floored and clamped to `[min, max]`. */
-export function parseClampedInt(raw: string | undefined, fallback: number, min: number, max: number): number {
+export function parseClampedInt(
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
   if (raw === undefined || raw.trim() === '') return fallback
   const parsed = Number(raw.trim())
   if (!Number.isFinite(parsed) || parsed < min) return fallback
@@ -138,7 +176,9 @@ export function buildSafetyConfig(env: ConfigEnv): Readonly<SafetyConfig> {
   })
 }
 
-function buildTargetLoadOverrides(env: ConfigEnv): Readonly<Partial<Record<TargetLoadKnob, number>>> {
+function buildTargetLoadOverrides(
+  env: ConfigEnv,
+): Readonly<Partial<Record<TargetLoadKnob, number>>> {
   const out: Partial<Record<TargetLoadKnob, number>> = {}
   for (const knob of Object.keys(TARGET_LOAD_ENV_KEYS) as TargetLoadKnob[]) {
     const value = parseFiniteNumber(env[TARGET_LOAD_ENV_KEYS[knob]])
@@ -155,8 +195,9 @@ export function buildKovoConfig(env: ConfigEnv): Readonly<KovoConfig> {
   return Object.freeze({
     safety: buildSafetyConfig(env),
     operational: Object.freeze({
-      telemetryKillSwitch: TELEMETRY_OFF.has((env[KOVO_CONFIG_KEYS.telemetry.env] ?? '').trim().toLowerCase())
-        || parseSafetyFlag(env[KOVO_CONFIG_KEYS.doNotTrack.env]?.trim()),
+      telemetryKillSwitch:
+        TELEMETRY_OFF.has((env[KOVO_CONFIG_KEYS.telemetry.env] ?? '').trim().toLowerCase()) ||
+        parseSafetyFlag(env[KOVO_CONFIG_KEYS.doNotTrack.env]?.trim()),
       targetLoad: buildTargetLoadOverrides(env),
     }),
     testOnly: Object.freeze({ nodeEnvTest: env[KOVO_CONFIG_KEYS.nodeEnv.env] === 'test' }),
