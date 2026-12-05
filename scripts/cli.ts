@@ -9,7 +9,7 @@ import { assetOriginForEnvironment, personaHandle } from '../src/domain.ts'
 import type { CapabilityTier, Finding, PersonaPrivilege } from '../src/domain.ts'
 import { getAppRuntime } from '../src/server/app-runtime.ts'
 import { armRunSeedSurface, disarmRunSeedSurface, parseSeedSurfaceLeads, type SeedSurfaceLead } from '../src/server/engine/index.ts'
-import { Execution } from '../src/server/execution.ts'
+import { Execution, productionTurnTimeouts } from '../src/server/execution.ts'
 import { projectReposDir } from '../src/server/remediation/github-connector.ts'
 import { assertLocalLabAllowed, getSharedLabRunner, LabRunner } from '../src/server/lab-runner.ts'
 import { normalizeRole } from '../src/server/oracle-invariants.ts'
@@ -765,6 +765,7 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
   }
   const engine = new Execution(storage, {
     labRunner, deterministicOnly: opts.noLlm, runtime: cliRuntime, ...cliExecutionDurationOptions(opts),
+    turnTimeouts: productionTurnTimeouts(),
   })
   let seededRunId: string | null = null
 

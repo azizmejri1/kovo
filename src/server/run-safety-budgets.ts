@@ -453,6 +453,41 @@ export const ASSISTANT_TURN_THINKING_MAX_CHARS = 32_000
 /** Provider repair hint kept on a malformed streamed tool call (`argumentsError` → `TOOL_ARGS_MALFORMED`); marker-clipped. */
 export const TOOL_ARGUMENTS_ERROR_MAX_CHARS = 400
 /**
+ * Error reason kept on a durable `TURN_FAILED` / `TURN_UNWOUND` transcript row (driver throw, run stop / budget / abort
+ * unwind). Never silent: an over-ceiling reason carries structured `truncated: true`, `detailChars` (original length) and
+ * `detailBudget: 'TURN_ERROR_REASON_MAX_CHARS'` beside the clipped `detail`.
+ */
+export const TURN_ERROR_REASON_MAX_CHARS = 200
+
+// ---------------------------------------------------------------------------
+// C18: Live per-turn LLM provider timeout budget (production producer of `ExecutionOptions.turnTimeouts`)
+// ---------------------------------------------------------------------------
+
+/**
+ * Finite bounds on an operator `KOVO_LLM_TURN_TIMEOUT_MS` total per-turn ceiling (read via `readEngineRunConfig`). The
+ * floor keeps a typo from starving every turn; the cap keeps one silent provider from holding a run for >10 min.
+ */
+export const LLM_TURN_TIMEOUT_BOUNDS = { minTotalTimeoutMs: 1_000, maxTotalTimeoutMs: 600_000 } as const
+
+/** Per-turn provider timeout overrides (structurally `V9TurnTimeoutOverrides`; absent fields keep the per-candidate policy). */
+export interface LlmTurnTimeoutBudgets {
+  readonly firstEventTimeoutMs?: number
+  readonly idleTimeoutMs?: number
+  readonly totalTimeoutMs?: number
+}
+
+/**
+ * Authoritative production `turnTimeouts` for `new Execution(...)`: the operator total-turn ceiling clamped to
+ * `LLM_TURN_TIMEOUT_BOUNDS`, else `{}` so `resolveV9TurnTimeouts` keeps the per-candidate provider policy (including
+ * the fast failover switch windows, which explicit overrides would otherwise pin).
+ */
+export function resolveLlmTurnTimeoutBudgets(config: { readonly llmTurnTimeoutMs: number | undefined }): LlmTurnTimeoutBudgets {
+  const raw = config.llmTurnTimeoutMs
+  if (raw === undefined || !Number.isFinite(raw) || raw <= 0) return {}
+  const { minTotalTimeoutMs, maxTotalTimeoutMs } = LLM_TURN_TIMEOUT_BOUNDS
+  return { totalTimeoutMs: Math.min(maxTotalTimeoutMs, Math.max(minTotalTimeoutMs, Math.floor(raw))) }
+}
+/**
  * Multi-hypothesis dossier render clips (focused 1-item dossiers render the full detail). Over-ceiling bodies keep an
  * explicit `…[+N chars]` marker so the omission is visible to the model; the full text stays on the hypothesis record.
  */

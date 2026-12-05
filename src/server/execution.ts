@@ -22,6 +22,8 @@ import { getOrCreatePrincipalCustodyStore, mergeRunSecretsWithCustody } from './
 import { deferRunCleanup, disposeRunScope, settleOrReport, type RunScopeDisposeResult } from './run-disposers.ts'
 import { clearRunLivenessState } from './orchestration/execution-liveness.ts'
 import { RunWallClockBudgets, type ExecutionWallClockOptions } from './orchestration/run-wallclock-helper.ts'
+import { readEngineRunConfig } from './core/config/index.ts'
+import { resolveLlmTurnTimeoutBudgets } from './run-safety-budgets.ts'
 import { AssignmentClaimRegistry, claimAssignment, purgeActiveJobsForRun, type ClaimHandle } from './assignment-claim.ts'
  import {
   findFindingRow,
@@ -193,7 +195,10 @@ export interface ExecutionOptions extends ExecutionWallClockOptions {
   agentRequestBudget?: number
   /** Optional explicit Phase-B worker concurrency override (takes precedence over dynamic AIMD). */
   workerConcurrencyOverride?: number
-  /** Live v9 per-turn provider timeout overrides threaded to `composeRun` (constructor option; never an env flag). */
+  /**
+   * Live v9 per-turn provider timeout overrides threaded to `composeRun`. Production factories (`execution()`, the CLI)
+   * always pass `productionTurnTimeouts()`; tests pass explicit short windows.
+   */
   turnTimeouts?: V9TurnTimeoutOverrides
   /** Optional AppRuntime composition root (defaults to `getAppRuntime()`). */
   runtime?: AppRuntime
@@ -1086,12 +1091,17 @@ export class Execution extends ExecutionScheduling {
     return this.workerRunner.completeWorker(worker, run, summary, artifactIds, checks, secrets)
   }
 }
+/** Authoritative production `ExecutionOptions.turnTimeouts` (`KOVO_LLM_TURN_TIMEOUT_MS` bounded by run-safety budgets). */
+export function productionTurnTimeouts(): V9TurnTimeoutOverrides {
+  return resolveLlmTurnTimeoutBudgets(readEngineRunConfig())
+}
+
 export function execution(): Execution {
   const key = resolve(dataDirectory())
   const reg = getExecutionRegistry()
   let existing = reg.get(key)
   if (!existing) {
-    existing = new Execution(store())
+    existing = new Execution(store(), { turnTimeouts: productionTurnTimeouts() })
     reg.set(key, existing)
   }
   return existing
