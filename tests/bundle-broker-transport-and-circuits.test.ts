@@ -1110,9 +1110,8 @@ describe('proxy grid, negative-knowledge cache, and capability prober', () => {
     const anon: GridPrincipal = { id: 'anon', tenantId: 'public', role: 'unauthenticated', privilegeTier: 'anon', authState: 'active', multiTenant: false }
     const wireHeaders: Array<Record<string, string>> = []
     const outputs: Array<{ wireSent?: boolean; negativeCacheHit?: boolean }> = []
-    const prior = process.env.KOVO_ALLOW_LOCAL_LAB
-    process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-    try {
+    {
+      using _env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
       const send = (headers?: Record<string, string>) => [{ tool: 'http_send' as const, principalId: 'anon', origin: ORIGIN, method: 'GET', path: '/api/projects/2002/secret-notes', ...(headers ? { headers } : {}) }]
       await runOption7V9Engine({
         runId: 'run_neg_cache_header_variants',
@@ -1137,9 +1136,6 @@ describe('proxy grid, negative-knowledge cache, and capability prober', () => {
           return [{ tool: 'complete', summary: 'done' }]
         }),
       })
-    } finally {
-      if (prior === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-      else process.env.KOVO_ALLOW_LOCAL_LAB = prior
     }
     assert.equal(wireHeaders.length, 3, 'control + tenant variant + origin variant reach the wire; volatile-only and identical retries dedup')
     assert.deepEqual(outputs.slice(0, 5).map(o => o.wireSent), [true, false, true, true, false])
@@ -1166,16 +1162,6 @@ describe('host timeout breaker and live broker adapters', () => {
   const TARPIT = 'https://tarpit.test'
   const APP = 'https://app.test'
 
-  function applyEnv(vars: Readonly<Record<string, string | undefined>>): () => void {
-    const prev = new Map<string, string | undefined>()
-    for (const [k, v] of Object.entries(vars)) {
-      prev.set(k, process.env[k])
-      if (v === undefined) delete process.env[k]
-      else process.env[k] = v
-    }
-    return () => { for (const [k, v] of prev) { if (v === undefined) delete process.env[k]; else process.env[k] = v } }
-  }
-
   function events(storage: Store, runId: string, kind: string): Array<{ message: string; detail: Record<string, unknown> }> {
     const rows = storage.client.prepare('SELECT message, detail FROM events WHERE run_id = ? AND kind = ? ORDER BY id ASC').all(runId, kind) as Array<{ message: string; detail: string | null }>
     return rows.map(r => ({ message: r.message, detail: r.detail ? JSON.parse(r.detail) as Record<string, unknown> : {} }))
@@ -1184,7 +1170,12 @@ describe('host timeout breaker and live broker adapters', () => {
   type HostFactory = (overrides?: Partial<RunComposeDeps>) => RunComposeDeps
   async function withPublicRun<T>(tier: 2 | 3, fn: (ctx: { storage: Store; runId: string; host: HostFactory }) => Promise<T>): Promise<T> {
     const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-breaker-'))
-    const restoreEnv = applyEnv({ KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: undefined, KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined })
+    const env = withEnv({
+      KOVO_DATA_DIR: dataDir,
+      KOVO_ALLOW_LOCAL_LAB: undefined,
+      KOVO_OFFLINE: undefined,
+      KOVO_NETWORK_FIXTURE: undefined,
+    })
     const storage = new Store(dataDir)
     try {
       await saveModelProfile({
@@ -1204,7 +1195,7 @@ describe('host timeout breaker and live broker adapters', () => {
       return await fn({ storage, runId: setup.runId, host })
     } finally {
       try { storage.close() } catch { /* ignore */ }
-      restoreEnv()
+      env[Symbol.dispose]()
       rmSync(dataDir, { recursive: true, force: true })
     }
   }

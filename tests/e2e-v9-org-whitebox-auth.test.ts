@@ -60,6 +60,7 @@ import { V9_ORIGIN_NOT_IN_PERSONA_ALLOWLIST, v9PersonaOriginScopesFromGrant } fr
 import { readWorkerSession } from '../src/server/worker-session-reader.ts'
 import { createStubWorkerBackend } from './sim/flight-sim.ts'
 import { stopExecution } from './v4-tier-helpers.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 type Json = Record<string, unknown>
 
@@ -81,16 +82,6 @@ const PHASE0_DEFAULT_REQUEST_TIMEOUT_MS = 8_000
 /** Max tarpit hold: 5x the configured timeout (CPU-contention jitter), still 3s below the 8s default it must never reach. */
 const TARPIT_TEARDOWN_CEILING_MS = 5_000
 const AUTONOMOUS_GOAL = [...DEFAULT_SCAN_MODE_GOAL_TITLES].find(([, title]) => title === 'Autonomous Scan')?.[0] ?? ''
-
-function applyEnv(vars: Readonly<Record<string, string | undefined>>): () => void {
-  const prev = new Map<string, string | undefined>()
-  for (const [k, v] of Object.entries(vars)) {
-    prev.set(k, process.env[k])
-    if (v === undefined) delete process.env[k]
-    else process.env[k] = v
-  }
-  return () => { for (const [k, v] of prev) { if (v === undefined) delete process.env[k]; else process.env[k] = v } }
-}
 
 async function listen(server: HttpServer | NetServer): Promise<string> {
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -496,7 +487,7 @@ test('org-scale white-box + authenticated multi-origin v9 run: Phase-0 first, fa
   assert.ok(AUTONOMOUS_GOAL.length > 0, 'built-in Autonomous Scan goal preset must exist')
   const baselineHandles = liveHandles()
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-org-wb-'))
-  const restoreEnv = applyEnv({
+  const env = withEnv({
     KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_V9_ENGINE: undefined, // default-ON
     KOVO_V9_HTTP_TIMEOUT_MS: '1000', KOVO_V9_MAX_CONSECUTIVE_TIMEOUTS: '2',
@@ -573,7 +564,7 @@ test('org-scale white-box + authenticated multi-origin v9 run: Phase-0 first, fa
     storage = null
     await mock.close().catch(() => undefined)
     await org.close().catch(() => undefined)
-    restoreEnv()
+    env[Symbol.dispose]()
     if (!process.env.KOVO_ORG_E2E_KEEP_DIR) rmSync(dataDir, { recursive: true, force: true })
   }
   t.after(teardown)
@@ -944,11 +935,16 @@ async function runVerifyScriptOnOrg(script: string, runOrigin: string, personas:
 
 test('verify_chain on the org: user-a (allowlisted on auth only) is never bound to apiOrigin, still used on authOrigin, fails fast when apiOrigin needs it', { timeout: 10_000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'kovo-org-verify-'))
-  const restoreEnv = applyEnv({ KOVO_DATA_DIR: dir, KOVO_ALLOW_LOCAL_LAB: '1' })
+  const env = withEnv({ KOVO_DATA_DIR: dir, KOVO_ALLOW_LOCAL_LAB: '1' })
   const db = new Store(dir)
   const tokenA = `sess-a-${randomUUID()}`
   const org = await startOrg(new Map([[tokenA, 'user-a']]))
-  t.after(async () => { try { db.close() } catch { /* closed */ } await org.close(); restoreEnv(); rmSync(dir, { recursive: true, force: true }) })
+  t.after(async () => {
+    try { db.close() } catch { /* closed */ }
+    await org.close()
+    env[Symbol.dispose]()
+    rmSync(dir, { recursive: true, force: true })
+  })
   const { auth, api } = org
 
   const project = db.createProject({ requestId: randomUUID(), name: `${ORG}-verify`, seeds: [auth, api], environment: 'local-lab' } as Parameters<Store['createProject']>[0])
@@ -1108,12 +1104,18 @@ test('discovery reconciles stale persisted 3P/1P project assets (Clerk auth host
 
 test('persona refresh aborted mid-flight by run teardown is silent (0 persona.refresh_failed); a genuine refresh failure still warns once', { timeout: 10_000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'kovo-org-refresh-'))
-  const restoreEnv = applyEnv({ KOVO_DATA_DIR: dir, KOVO_ALLOW_LOCAL_LAB: '1' })
+  const env = withEnv({ KOVO_DATA_DIR: dir, KOVO_ALLOW_LOCAL_LAB: '1' })
   const db = new Store(dir)
   const org = await startOrg(new Map(), { loginUser: 'user-a' })
   const login = org.login!
   const mgr = new PersonaAuthManager({ resolveHost: async () => ['127.0.0.1'], killSwitch: new GlobalKillSwitch(), sessionPoolOptions: { minRefreshIntervalMs: 0, failureBackoffBaseMs: 0 } })
-  t.after(async () => { mgr.stopAll(); try { db.close() } catch { /* closed */ } await org.close(); restoreEnv(); rmSync(dir, { recursive: true, force: true }) })
+  t.after(async () => {
+    mgr.stopAll()
+    try { db.close() } catch { /* closed */ }
+    await org.close()
+    env[Symbol.dispose]()
+    rmSync(dir, { recursive: true, force: true })
+  })
 
   const project = db.createProject({ requestId: randomUUID(), name: `${ORG}-refresh`, seeds: [org.auth], environment: 'local-lab' } as Parameters<Store['createProject']>[0])
   const persona = createProjectPersona(db, {

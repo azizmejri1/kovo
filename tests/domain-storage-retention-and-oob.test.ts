@@ -35,6 +35,7 @@ import {
   STORE_SCHEMA_VERSION,
   type StoreOptions,
 } from '../src/server/store.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 describe('store scale and data integrity (formerly v6-store-scale)', () => {
   /**
@@ -1094,8 +1095,7 @@ describe('async public OOB relay (formerly v6-oob)', () => {
     })
 
     test('public profile refuses to activate without explicit operator config', async () => {
-      const previous = process.env.KOVO_OOB_PUBLIC
-      delete process.env.KOVO_OOB_PUBLIC
+      const env = withEnv({ KOVO_OOB_PUBLIC: undefined })
       const broker = new CanaryBroker()
       try {
         const defaults = resolveOobRelayProfile({}, {})
@@ -1127,8 +1127,7 @@ describe('async public OOB relay (formerly v6-oob)', () => {
         assert.equal(complete.dns.authoritative, true)
         assert.doesNotThrow(() => assertPublicProfileStartable(complete))
       } finally {
-        if (previous === undefined) delete process.env.KOVO_OOB_PUBLIC
-        else process.env.KOVO_OOB_PUBLIC = previous
+        env[Symbol.dispose]()
         await broker.stopListener()
         broker.closeOob()
       }

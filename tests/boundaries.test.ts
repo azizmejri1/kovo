@@ -40,6 +40,7 @@ import { exportReportMarkdown } from '../src/server/report-export.ts'
 import { ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
 import { Store } from '../src/server/store.ts'
 import { LinuxWorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const exec = promisify(execFile)
 
@@ -106,14 +107,14 @@ test('enforces DNS public-IP check, 8-hop redirect scope, abort-before-dial, and
   assert.equal(attempted.length, 0)
 
   // local-lab requires BOTH grant.allowLocalLab=true AND KOVO_ALLOW_LOCAL_LAB=1
-  const prevEnv = process.env.KOVO_ALLOW_LOCAL_LAB
-  try {
-    delete process.env.KOVO_ALLOW_LOCAL_LAB
-    await assert.rejects(
+  await withEnv({ KOVO_ALLOW_LOCAL_LAB: undefined }, () =>
+    assert.rejects(
       privateBroker.executeHttp({ origin: northstar, method: 'GET', pathAndQuery: '/' }, makeGrant({ allowLocalLab: true }), AbortSignal.timeout(5_000)),
       /public addresses/,
-    )
-    process.env.KOVO_ALLOW_LOCAL_LAB = '1'
+    ),
+  )
+  {
+    using _env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
     await assert.rejects(
       privateBroker.executeHttp({ origin: northstar, method: 'GET', pathAndQuery: '/' }, makeGrant({ allowLocalLab: false }), AbortSignal.timeout(5_000)),
       /public addresses/,
@@ -129,9 +130,6 @@ test('enforces DNS public-IP check, 8-hop redirect scope, abort-before-dial, and
     )
     assert.equal(labRes.status, 200)
     assert.equal(labRes.body, 'local-lab-ok')
-  } finally {
-    if (prevEnv === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-    else process.env.KOVO_ALLOW_LOCAL_LAB = prevEnv
   }
 
   // Abort while DNS is unresolved must never dial
@@ -534,17 +532,12 @@ test('opens defensive circuit breaker on 5xx and 429 spikes and blocks further t
 
 test('enforces --network none intent container, NDJSON staging, all offline analyzers, instant abort kill, and orphan cleanup', { timeout: 30_000 }, async t => {
   // Reject non-Unix DOCKER_HOST
-  const prevDockerHost = process.env.DOCKER_HOST
-  try {
-    process.env.DOCKER_HOST = 'tcp://docker.example:2376'
-    await assert.rejects(
+  await withEnv({ DOCKER_HOST: 'tcp://docker.example:2376' }, () =>
+    assert.rejects(
       new LinuxWorkerBackend().run({ assignmentId: randomUUID(), files: [], command: 'true', outputs: [] }, AbortSignal.timeout(5_000)),
       /local Docker Unix socket/,
-    )
-  } finally {
-    if (prevDockerHost === undefined) delete process.env.DOCKER_HOST
-    else process.env.DOCKER_HOST = prevDockerHost
-  }
+    ),
+  )
 
   const wsDirA = mkdtempSync(join(tmpdir(), 'kovo-ws-a-'))
   const wsDirB = mkdtempSync(join(tmpdir(), 'kovo-ws-b-'))
@@ -553,18 +546,14 @@ test('enforces --network none intent container, NDJSON staging, all offline anal
     rmSync(wsDirB, { recursive: true, force: true })
   })
 
-  const prevWarm = process.env.KOVO_WARM_WORKERS
-  process.env.KOVO_WARM_WORKERS = '0'
   let backendA: LinuxWorkerBackend
   let session: Awaited<ReturnType<LinuxWorkerBackend['openSession']>>
   const assignmentId = randomUUID()
   const sessionAbort = new AbortController()
-  try {
+  {
+    using _env = withEnv({ KOVO_WARM_WORKERS: '0' })
     backendA = new LinuxWorkerBackend({ workspace: { id: 'ws-a', directory: wsDirA } })
     session = await backendA.openSession(assignmentId, sessionAbort.signal)
-  } finally {
-    if (prevWarm === undefined) delete process.env.KOVO_WARM_WORKERS
-    else process.env.KOVO_WARM_WORKERS = prevWarm
   }
   t.after(() => session.close())
 
