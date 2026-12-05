@@ -67,6 +67,7 @@ import {
 import { buildSarifLog, exportReportSarif } from '../src/server/sarif-export.ts'
 import { StorageMaintenanceController } from '../src/server/storage/storage-maintenance.ts'
 import { Store } from '../src/server/store.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 const SERVER_DIR = join(REPO_ROOT, 'src', 'server')
@@ -291,12 +292,8 @@ async function startLocalHttpServer(
 }
 
 function enableLocalLabEnv(t: TestContext): void {
-  const prev = process.env.KOVO_ALLOW_LOCAL_LAB
-  process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-  t.after(() => {
-    if (prev === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB
-    else process.env.KOVO_ALLOW_LOCAL_LAB = prev
-  })
+  const env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
+  t.after(() => env[Symbol.dispose]())
 }
 
 function makeBrokerGrant(

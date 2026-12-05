@@ -57,6 +57,7 @@ import {
   RecipeWiredLegacyCallError,
 } from '../src/server/verify/replay/replay-verifier.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 describe('execution prep: live SSE activity and watchdog thresholds (formerly v7-exec-prep)', () => {
   /**
@@ -137,8 +138,7 @@ describe('execution prep: live SSE activity and watchdog thresholds (formerly v7
 
     // Loopback model endpoints require the explicit local-model opt-in (plaintext HTTP egress
     // to 127.0.0.1 is otherwise refused by the provider egress policy).
-    const prevAllowLocalModel = process.env.KOVO_ALLOW_LOCAL_MODEL
-    process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
+    const env = withEnv({ KOVO_ALLOW_LOCAL_MODEL: '1' })
     try {
       let activities = 0
       // idleTimeoutMs (120 ms) is shorter than total stream duration (~225 ms), proving upstream
@@ -158,8 +158,7 @@ describe('execution prep: live SSE activity and watchdog thresholds (formerly v7
       for await (const _ev of stream) { /* consume */ }
       assert.ok(activities >= 5, `expected >= 5 upstream SSE activity pings, got ${activities}`)
     } finally {
-      if (prevAllowLocalModel === undefined) delete process.env.KOVO_ALLOW_LOCAL_MODEL
-      else process.env.KOVO_ALLOW_LOCAL_MODEL = prevAllowLocalModel
+      env[Symbol.dispose]()
       await new Promise<void>(resolve => { server.closeAllConnections(); server.close(() => resolve()) })
     }
   })

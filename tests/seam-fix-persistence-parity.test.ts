@@ -38,6 +38,7 @@ import { WireTemplateCatalog } from '../src/server/engine/wire-template-catalog.
 import { runNullTestSession } from './helpers/live-run-graph.ts'
 import { Store } from '../src/server/store.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const ORIGIN = 'http://127.0.0.1:4402'
 const TENANTS = ['org-a', 'org-b', 'org-c'] as const
@@ -49,10 +50,9 @@ const route = (method: string, pathTemplate: string): GridRoute => ({ routeKey: 
 const ROUTES: readonly GridRoute[] = [route('GET', '/api/notes'), route('GET', '/api/notes/:noteId'), route('POST', '/api/notes')]
 
 async function withStore(t: TestContext, seeds: string[] = [ORIGIN]) {
-  const prev = process.env.KOVO_ALLOW_LOCAL_LAB
-  process.env.KOVO_ALLOW_LOCAL_LAB = '1'
+  const env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
   const dir = mkdtempSync(join(tmpdir(), 'kovo-seam-parity-')), storage = new Store(dir)
-  t.after(() => { storage.close(); rmSync(dir, { recursive: true, force: true }); if (prev === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB; else process.env.KOVO_ALLOW_LOCAL_LAB = prev })
+  t.after(() => { storage.close(); rmSync(dir, { recursive: true, force: true }); env[Symbol.dispose]() })
   return { storage, ...(await setupApprovedRun(storage, { seeds })) }
 }
 
@@ -157,10 +157,9 @@ test('--no-llm runner: Phase-0 runtime catalog routes reach the shared pipeline;
   await new Promise<void>(r => server.listen(0, '127.0.0.1', r)); t.after(() => server.close())
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
   for (const aborted of [false, true]) {
-    const prev = process.env.KOVO_ALLOW_LOCAL_LAB
-    process.env.KOVO_ALLOW_LOCAL_LAB = '1'
+    const env = withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' })
     const dir = mkdtempSync(join(tmpdir(), 'kovo-seam-nollm-')), storage = new Store(dir)
-    t.after(() => { storage.close(); rmSync(dir, { recursive: true, force: true }); if (prev === undefined) delete process.env.KOVO_ALLOW_LOCAL_LAB; else process.env.KOVO_ALLOW_LOCAL_LAB = prev })
+    t.after(() => { storage.close(); rmSync(dir, { recursive: true, force: true }); env[Symbol.dispose]() })
     const { run } = await setupApprovedRun(storage, { environment: 'local-lab', seeds: [origin], tier: 3, personas: [
       { handle: 'org_a_owner', roleLabel: 'owner', authKind: 'bearer', secret: 'tok-a-0123456789abcdef' }, { handle: 'org_b_owner', roleLabel: 'owner', authKind: 'bearer', secret: 'tok-b-0123456789abcdef' }] })
     const phase0 = storage.makeWorker(run, 'discovery', run.candidates[0]!, 'phase0', 'test')

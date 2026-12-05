@@ -35,6 +35,7 @@ import { confirmMatrixSweepAnomalies, type MatrixSweepConfirmDeps } from '../src
 import type { MatrixSweepAnomaly, MatrixSweepHttpRequest, MatrixSweepTransport } from '../src/server/engine/matrix-sweep.ts'
 import type { PersonaObjectLedger } from '../src/server/engine/persona-object-ledger.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
+import { withEnv } from './helpers/with-env.ts'
 
 const unhandled: unknown[] = []
 const recordUnhandled = (reason: unknown) => { unhandled.push(reason) }
@@ -246,12 +247,7 @@ async function runSweep(extra: Partial<MatrixSweepConfirmDeps> = {}) {
 }
 
 async function withChaos<T>(value: string, fn: () => Promise<T>): Promise<T> {
-  const prev = process.env.KOVO_CHAOS_FAIL_PROPOSERS
-  process.env.KOVO_CHAOS_FAIL_PROPOSERS = value
-  try { return await fn() } finally {
-    if (prev === undefined) delete process.env.KOVO_CHAOS_FAIL_PROPOSERS
-    else process.env.KOVO_CHAOS_FAIL_PROPOSERS = prev
-  }
+  return withEnv({ KOVO_CHAOS_FAIL_PROPOSERS: value }, fn)
 }
 
 describe('matrix-sweep-confirm runs inside the ProposerSandbox', () => {
