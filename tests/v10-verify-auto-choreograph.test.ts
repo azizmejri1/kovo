@@ -1,23 +1,19 @@
 /**
- * V10 Accelerator #1 — Host-Driven 1-Call Auto-Choreography inside `verify_chain`.
+ * Host-driven 1-call auto-choreography inside `verify_chain` — served ONLY by the authoritative v11 verifier-side seam
+ * (`verify/inline/verify-auto-choreograph.ts` via `createLiveChoreographySeam`); the retired v10 tool-side pass is gone.
  *
- * Proves end-to-end against a real local loopback HTTP server + real `RequestBroker` + real `Store`
- * + real `createV9KernelVerifier` (`evaluateIntraTenantRbac` & `evaluateTenancyCanary`) + real
- * `runOption7V9Engine` with ZERO kernel weakening:
- *   1. Vulnerable intra-tenant RBAC mutation (`POST /api/org/settings`): agent sends ONLY 1
- *      `org_a_member` probe and calls `verify_chain(oracle='intra_tenant_rbac_bfla')` ->
- *      auto-choreography runs `priv_control` + `before_readback` + `probe_replay` + `after_readback`
- *      + `anon_control` -> REAL KERNEL CONFIRMS (`verified: true`, `autoChoreographed: true`)!
- *   2. Clean-twin intra-tenant RBAC (`403` for `org_a_member`, plus silent-no-op `200` twin):
- *      exact same call -> REAL KERNEL REJECTS (`verified: false`, 0 FP, 0 findings persisted)!
- *   3. Vulnerable cross-tenant read (`GET /api/projects/:id` with pre-seeded `kovo_tc_` canary):
- *      agent sends ONLY 1 `org_b_owner` probe and calls `verify_chain(oracle='tenancy_canary')` ->
- *      auto-choreography runs `victim_readback` + `probe_replay` + `anon_control` ->
- *      REAL KERNEL CONFIRMS (`verified: true`, `autoChoreographed: true`)!
- *   4. Clean-twin cross-tenant read (`403` for `org_b_owner`, plus public-route `200` anon twin):
- *      exact same call -> REAL KERNEL REJECTS (`verified: false`, 0 FP, 0 findings persisted)!
- *   5. Single-step missing-anon recovery (1 extra exchange), non-recoverable reject skip (0 extra
- *      exchanges), and strict 1-pass bounded budget (never loops).
+ * Proves end-to-end against a real local loopback HTTP server + real `RequestBroker` + real `Store` + real
+ * `createV9KernelVerifier` (`evaluateIntraTenantRbac` & `evaluateTenancyCanary`) + real `runOption7V9Engine` with ZERO
+ * kernel weakening:
+ *   1. Vulnerable intra-tenant RBAC mutation (`POST /api/org/settings`): ONE `org_a_member` probe + `verify_chain` ->
+ *      `priv_control` + `before_readback` + marked `probe_replay` + `after_readback` + `anon_control` -> kernel CONFIRMS.
+ *   2. Clean twins (`403` for the member, silent no-op `200`) -> kernel REJECTS (0 FP, 0 findings persisted).
+ *   3. Vulnerable cross-tenant read (`GET /api/projects/:id`, pre-seeded `kovo_tc_` canary): the unreadable baseline
+ *      collection falls back to the direct same-object victim anchor -> probe replay -> anon -> kernel CONFIRMS.
+ *   4. Clean twins (`403` for `org_b_owner`, public-route anon `200`) -> kernel REJECTS (0 FP).
+ *   5. Single-step missing-anon recovery (1 exchange) and non-recoverable reject skip (0 exchanges).
+ *   6. Missing state readback recovery (<= 4 exchanges) and the single-pass guardrail: `verify_chain` never adds a
+ *      tool-side retry pass on top of the verifier (exactly 1 verifier call, 0 legacy choreography events).
  */
 import { composeRun } from '../src/server/app/compose/compose-run.ts'
 import assert from 'node:assert/strict'
@@ -40,10 +36,10 @@ import {
   type EngineHttpRequest, type EngineHttpResponse, type InvestigatorAction,
 } from '../src/server/engine/option7-coordinator.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/engine/proxy-grid.ts'
-import { MAX_AUTO_CHOREOGRAPH_EXCHANGES } from '../src/server/engine/verify-auto-choreograph.ts'
 import {
   mintTenancyCanaryIntoLedger, seedHostMintLedgerFromGrant, type HostCanaryMintRecord, type IntraTenantRolePremise,
 } from '../src/server/verify/inline/live-tenancy-verifier.ts'
+import { createLiveChoreographySeam, MAX_CONTROL_CHOREOGRAPHY_EXCHANGES } from '../src/server/verify/inline/verify-auto-choreograph.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 import { pinToWaveAsset } from './helpers/wave-asset-driver.ts'
 
@@ -211,7 +207,7 @@ async function setupEngineHarness(
   origin: string,
   opts: { hostRolePremises?: readonly IntraTenantRolePremise[] } = {},
 ) {
-  const dir = mkdtempSync(join(tmpdir(), 'kovo-v10-auto-choreo-'))
+  const dir = mkdtempSync(join(tmpdir(), 'kovo-v11-auto-choreo-'))
   const storage = new Store(dir)
   t.after(() => { storage.close(); rmSync(dir, { recursive: true, force: true }) })
   const setup = await setupApprovedRun(storage, { environment: 'local-lab', seeds: [origin], tier: 3, budgetUsd: 5, budgetRequests: 500 })
@@ -272,14 +268,20 @@ async function setupEngineHarness(
     return attachRawCapture({ status: res.status, exchangeId: saved.id, headers: res.respHeaders, bodyText: res.body, durationMs: res.durationMs }, { body: traceBody, headers: rawHeaders, secrets })
   }
 
-  const verifier = createV9KernelVerifier(host, run, assignment, grant, secrets, metrics, recordedExchanges, coverage, {
-    hostMintLedger, ...(opts.hostRolePremises ? { hostRolePremises: opts.hostRolePremises } : {}),
-  })
   const routes: GridRoute[] = [
     { routeKey: `${origin} POST /api/org/settings`, origin, method: 'POST', pathTemplate: '/api/org/settings', authSchemes: [], isMutation: true, isAuthInfra: false, authoritative: true },
     { routeKey: `${origin} GET /api/projects/:id`, origin, method: 'GET', pathTemplate: '/api/projects/:id', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true },
   ]
-  const choreoEvents: Array<Record<string, unknown>> = []
+  const choreography = createLiveChoreographySeam({ transport, recordedExchanges, routes, isRunStop: () => ac.signal.aborted })
+  const verifier = createV9KernelVerifier(host, run, assignment, grant, secrets, metrics, recordedExchanges, coverage, {
+    hostMintLedger, choreography, ...(opts.hostRolePremises ? { hostRolePremises: opts.hostRolePremises } : {}),
+  })
+  const legacyChoreoEvents: Array<Record<string, unknown>> = []
+  const verifyResultEvents = (): Array<Record<string, unknown>> => (
+    storage.client.prepare(
+      `SELECT detail FROM events WHERE run_id = ? AND kind = 'v9.option7.verify_result' ORDER BY id ASC`,
+    ).all(run.id) as Array<{ detail: string | null }>
+  ).map(r => (r.detail ? JSON.parse(r.detail) as Record<string, unknown> : {}))
   const verifyToolOutputs: Array<Record<string, unknown>> = []
 
   const runActions = async (actions: ReadonlyArray<Record<string, unknown>>) => {
@@ -294,7 +296,7 @@ async function setupEngineHarness(
       },
       onEvent: (kind, message, detail) => {
         storage.event(run.id, kind, message, detail)
-        if (kind === 'v9.option7.verify_auto_choreograph') choreoEvents.push(detail)
+        if (kind === 'v9.option7.verify_auto_choreograph') legacyChoreoEvents.push(detail)
       },
       onTurn: rec => {
         for (const e of rec.entries) {
@@ -311,7 +313,7 @@ async function setupEngineHarness(
     })
   }
 
-  return { storage, run, recordedExchanges, choreoEvents, verifyToolOutputs, runActions, metrics }
+  return { storage, run, recordedExchanges, legacyChoreoEvents, verifyResultEvents, verifyToolOutputs, runActions, metrics }
 }
 
 test('1) Vulnerable intra-tenant RBAC mutation (POST /api/org/settings): 1 member probe + verify_chain -> auto-choreography -> REAL KERNEL CONFIRMS', async t => {
@@ -335,16 +337,18 @@ test('1) Vulnerable intra-tenant RBAC mutation (POST /api/org/settings): 1 membe
   assert.ok(steps.some(s => s.startsWith('probe_replay:org_a_member:POST:200')), `missing probe_replay: ${steps.join(', ')}`)
   assert.ok(steps.some(s => s.startsWith('after_readback:org_a_owner:GET:200')), `missing after_readback: ${steps.join(', ')}`)
   assert.ok(steps.some(s => s.startsWith('anon_control:anon:POST:401')), `missing anon_control: ${steps.join(', ')}`)
-  assert.ok(steps.length <= MAX_AUTO_CHOREOGRAPH_EXCHANGES)
+  assert.ok(steps.length <= MAX_CONTROL_CHOREOGRAPHY_EXCHANGES)
 
   const findings = h.storage.queryFindings(h.run.id)
   assert.equal(findings.length, 1)
   assert.equal(findings[0]!.status, 'confirmed')
   assert.equal(findings[0]!.verificationTier, 'runtime_confirmed')
   h.storage.assertConfirmationEvidence(h.run.id, { findingId: findings[0]!.id, replaySpecId: findings[0]!.replaySpecId, status: 'confirmed' })
-  assert.equal(h.choreoEvents.length, 1)
-  assert.equal(h.choreoEvents[0]!.verified, true)
-  assert.equal(h.choreoEvents[0]!.autoChoreographed, true)
+  assert.equal(h.legacyChoreoEvents.length, 0, 'the retired v10 tool-side pass never runs')
+  const verifyEvents = h.verifyResultEvents()
+  assert.equal(verifyEvents.length, 1)
+  assert.equal(verifyEvents[0]!.verified, true)
+  assert.equal(verifyEvents[0]!.autoChoreographed, true)
 })
 
 test('2) Clean-twin intra-tenant RBAC (403 for member & silent-no-op 200): exact same call -> REAL KERNEL REJECTS (0 FP)', async t => {
@@ -392,18 +396,16 @@ test('3) Vulnerable cross-tenant read (GET /api/projects/:id with pre-seeded can
   assert.equal(toolOut.verified, true, JSON.stringify(toolOut))
   assert.equal(toolOut.autoChoreographed, true)
   const steps = toolOut.choreographedSteps as string[]
-  assert.equal(steps.length, 3, `expected exactly 3 choreographed exchanges, got: ${steps.join(', ')}`)
-  assert.ok(steps[0]!.startsWith('victim_readback:org_a_owner:GET:200'))
-  assert.ok(steps[1]!.startsWith('probe_replay:org_b_owner:GET:200'))
-  assert.ok(steps[2]!.startsWith('anon_control:anon:GET:401'))
+  // The parent collection is not readable (404), so the victim anchors on the probed object itself.
+  assert.deepEqual(steps, ['victim_baseline_anchor:org_a_owner:GET:404', 'victim_anchor:org_a_owner:GET:200', 'probe_replay:org_b_owner:GET:200', 'anon_control:anon:GET:401'])
 
   const findings = h.storage.queryFindings(h.run.id)
   assert.equal(findings.length, 1)
   assert.equal(findings[0]!.status, 'confirmed')
   assert.equal(findings[0]!.verificationTier, 'runtime_confirmed')
   h.storage.assertConfirmationEvidence(h.run.id, { findingId: findings[0]!.id, replaySpecId: findings[0]!.replaySpecId, status: 'confirmed' })
-  assert.equal(h.choreoEvents.length, 1)
-  assert.equal(h.choreoEvents[0]!.verified, true)
+  assert.equal(h.legacyChoreoEvents.length, 0)
+  assert.equal(h.verifyResultEvents()[0]!.verified, true)
 })
 
 test('4) Clean-twin cross-tenant read (403 for org_b_owner & public-route 200 anon twin): exact same call -> REAL KERNEL REJECTS (0 FP)', async t => {
@@ -492,7 +494,7 @@ test('6) Missing state readback recovery (<= 4 exchanges) & strict 1-pass bounde
     assert.ok(steps.some(s => s.startsWith('after_readback:')))
   }
 
-  // 6b) Strict 1-pass guardrail: verifier always rejects with recoverable reason -> exactly 2 verifier calls (initial + 1 retry) & <= MAX exchanges!
+  // 6b) Single-pass guardrail: a verifier rejecting with a recoverable reason is called exactly once; verify_chain adds no tool-side retry or traffic.
   {
     let verifierCalls = 0
     let transportCalls = 0
@@ -518,9 +520,9 @@ test('6) Missing state readback recovery (<= 4 exchanges) & strict 1-pass bounde
       }),
       maxAssets: 1, maxTurnsPerBranch: 6, leadMarketEnabled: false, matrixSweepEnabled: false,
     })
-    assert.equal(verifierCalls, 2, 'must run at most 1 auto-choreography retry pass per verify_chain call')
-    assert.ok(transportCalls - 1 <= MAX_AUTO_CHOREOGRAPH_EXCHANGES, `choreography sent ${transportCalls - 1} > ${MAX_AUTO_CHOREOGRAPH_EXCHANGES}`)
+    assert.equal(verifierCalls, 1, 'verify_chain never stacks a tool-side retry pass on the verifier-side choreography')
+    assert.equal(transportCalls, 1, 'no tool-side choreography traffic beyond the agent probe')
     assert.equal(verifyResults[0]?.verified, false)
-    assert.equal(verifyResults[0]?.autoChoreographed, true)
+    assert.equal(verifyResults[0]?.autoChoreographed, undefined)
   }
 })

@@ -5,178 +5,63 @@
 import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import { resolveCanonicalArm, type HostExchangeFact, type HostFactLog } from '../../host-fact-log.ts'
 import { buildEvidenceFactGraph, type HostCanaryMintRecord, type IntraTenantRolePremise, type RawFactExchangeInput } from '../../kernel/index.ts'
+import { intraTenantRoleRank } from '../../kernel/oracles/intra-tenant-rbac-helpers.ts'
 import { assessCapabilityDominance, buildCapabilityLattice } from '../../kernel/support/capability-lattice.ts'
-import { classifyPersonaMetadata } from '../../persona-privilege.ts'
 import { decodeProtocolRequest, decodeProtocolResponse, type DecodedRequest } from '../../protocol/operation-ir.ts'
+import { BidirectionalSlotCodec, type SlotNode, type SlotTree } from '../../protocol/slot-codec.ts'
 import type { AdjudicateTranscriptInput, ExperimentArm, ExperimentArmRole, MissingFactSlot, TranscriptAdjudicationOutcome } from '../adjudicator/transcript-adjudicator.ts'
 import { parseJsonSafe, type V11IntraTenantRbacClaim, type V11OracleClaim } from '../adjudicator/v11-claim-adjudicator.ts'
 import { isCleanEmptyQueryGet, mintHostTenancyCanary, orderByEntityFitness, walkJsonBfs } from './live-tenancy-baseline-helpers.ts'
 import { findReusablePrivilegedControl, privilegedReplayWithConflictRetry } from './priv-control-reuse.ts'
 import { probeBoundaryOverSender, type ProbeBoundaryOverSenderResult, type ProbeBoundarySpec } from './probe-boundary-macro.ts'
+import {
+  basePathOf, buildPersonaRoleContext, ChoreographStepUnsent, decodeFact, findCrossTenantVictim, findSameTenantPeers,
+  isAnonHandle, isNamedTenant, lookupPersona, mergePathAndQuery, norm, parentPathOf, rankOf,
+  requestFromArm as rawArmReq, requestFromFact as rawFactReq, roleOf, sanitizeReplayHeaders as rawSanitizeHeaders,
+  stripAntiForgeryBody, tenantOf, TENANCY_CANARY_RE,
+  type ChoreographRequest, type ChoreographResponse, type ChoreographSendAsPersona, type PersonaTenantContext,
+} from './choreograph-primitives.ts'
+import {
+  bindFreshMarker, hasCallerRoleBody, hasReadbackBracket, isEnumRoleBody, isSelfScopedEnumPath,
+  needsAnonBeforeProbe, planReadbackStrategies, resolveMutationReadbackPlan, withEnumRole, type ReadbackStrategy,
+} from './choreograph-readback.ts'
 
-export interface ChoreographRequest {
-  readonly role: ExperimentArmRole; readonly origin: string; readonly method: string; readonly path: string
-  readonly query?: Readonly<Record<string, string>>; readonly headers?: Readonly<Record<string, string>>; readonly body?: string
-}
-export interface ChoreographResponse {
-  readonly exchangeId: string; readonly status: number; readonly headers?: Readonly<Record<string, string>>; readonly body?: string; readonly json?: unknown
-}
-export type ChoreographSendAsPersona = (persona: string, req: ChoreographRequest) => Promise<ChoreographResponse>
-export class ChoreographStepUnsent extends Error {
-  readonly code: string; constructor(code: string) { super(`choreography step unsent: ${code}`); this.name = 'ChoreographStepUnsent'; this.code = code }
-}
-export interface PersonaTenantContext {
-  readonly hostTenant: string; readonly primary: string | null; readonly byKind: ReadonlyMap<string, string>; readonly allIds: readonly string[]
-}
-export interface ChoreographMissingControlsInput {
-  readonly slot: MissingFactSlot; readonly oracleId: string; readonly rejectedBy?: string | null
-  readonly factLog: HostFactLog; readonly personas: ReadonlyMap<string, ResolvedPersona>
-  readonly terminalExchangeId: string; readonly ownerExchangeId?: string; readonly controlExchangeId?: string
-  readonly sendAsPersona: ChoreographSendAsPersona; readonly hostMintLedger?: readonly HostCanaryMintRecord[]
-  readonly hostRolePremises?: readonly IntraTenantRolePremise[]; readonly privilegedWitnessCandidates?: readonly ExperimentArm[]
-  readonly baselineCollectionCandidates?: readonly ExperimentArm[]; readonly victimSeedCandidates?: readonly ExperimentArm[]
-  readonly appTenantByPersona?: ReadonlyMap<string, string | readonly string[]>; readonly maxExchanges?: number
-}
-export interface ChoreographMissingControlsResult {
-  readonly choreographed: boolean; readonly steps: readonly string[]; readonly exchangesSent: number; readonly skipReason: string | null
-  readonly terminalExchangeId?: string; readonly ownerExchangeId?: string; readonly controlExchangeId?: string
-  readonly witnessExchangeIds: readonly string[]; readonly latticeDominanceObserved: boolean; readonly observedDominantPersona?: string
-  readonly mintedRecords?: readonly HostCanaryMintRecord[]
-}
+export {
+  ChoreographStepUnsent, mergePathAndQuery,
+  type ChoreographRequest, type ChoreographResponse, type ChoreographSendAsPersona, type PersonaTenantContext,
+} from './choreograph-primitives.ts'
 
-const MAX_CONTROL_CHOREOGRAPHY_EXCHANGES = 16
-/** K3 witnesses are entity-fitness-ordered and consumed until the request budget runs out (3 exchanges each, after the tail reserve). */
-const WITNESS_EXCHANGE_COST = 3, WITNESS_TAIL_RESERVE = 3, PRIVILEGED_REPLAY_RESERVE = 4
-export const witnessAffordance = (budget = MAX_CONTROL_CHOREOGRAPHY_EXCHANGES): number => Math.max(1, Math.floor((Math.floor(budget) - WITNESS_TAIL_RESERVE - PRIVILEGED_REPLAY_RESERVE) / WITNESS_EXCHANGE_COST))
-const ROLE_RANK: Readonly<Record<string, number>> = Object.freeze({ guest: 0, readonly: 0, viewer: 0, member: 1, user: 1, editor: 2, manager: 2, billing: 2, admin: 3, owner: 4, superadmin: 5 })
-const ROLE_ORDER: readonly string[] = ['superadmin', 'owner', 'admin', 'billing', 'manager', 'editor', 'member', 'user', 'viewer', 'readonly', 'guest']
-const PUBLIC_TENANTS: ReadonlySet<string> = new Set(['', 'anon', 'anonymous', 'public', 'unauthenticated', 'unresolved', 'unknown', 'none', 'null'])
-const NON_TENANT_TOKENS: ReadonlySet<string> = new Set([...PUBLIC_TENANTS, 'me', 'self', 'default', 'new', 'create', 'list', 'all', 'true', 'false', 'api', 'v1', 'v2', 'v3', 'trpc', 'graphql'])
-const STRIPPED_REPLAY_HEADERS: ReadonlySet<string> = new Set([
-  'authorization', 'proxy-authorization', 'cookie', 'content-length', 'host', 'x-api-key', 'x-csrf-token', 'x-xsrf-token',
-  'csrf-token', 'x-csrftoken', 'xsrf-token', 'x-csrf', 'x-xsrf', 'anti-forgery-token', 'x-anti-forgery-token', 'requestverificationtoken', '__requestverificationtoken',
+const NON_TENANT_TOKENS: ReadonlySet<string> = new Set([
+  'me', 'self', 'default', 'new', 'create', 'list', 'all', 'true', 'false', 'api', 'v1', 'v2', 'v3', 'trpc', 'graphql',
 ])
 const TENANT_CONTEXT_HEADERS: ReadonlySet<string> = new Set([
-  'x-tenant-id', 'x-org-id', 'x-organization-id', 'x-team-id', 'x-workspace-id', 'x-project-id', 'x-environment-id', 'x-account-id',
-  'x-tenant', 'x-org', 'x-workspace', 'x-team', 'x-project', 'x-environment',
+  'x-tenant-id', 'x-org-id', 'x-organization-id', 'x-team-id', 'x-workspace-id', 'x-project-id', 'x-environment-id',
+  'x-account-id', 'x-tenant', 'x-org', 'x-workspace', 'x-team', 'x-project', 'x-environment',
 ])
-const ANTI_FORGERY_BODY_KEYS: ReadonlySet<string> = new Set([
-  '_csrf', 'csrftoken', 'csrf_token', 'xsrftoken', 'xsrf_token', 'authenticity_token', 'csrfmiddlewaretoken', '__requestverificationtoken', 'antiforgerytoken',
-])
-const TENANT_ARG_KEY_RE = /^(?:org|org_?id|org_?slug|organization|organization_?id|organization_?slug|tenant|tenant_?id|tenant_?slug|workspace|workspace_?id|workspace_?slug|team|team_?id|team_?slug|project|project_?id|project_?slug|environment|environment_?id|environment_?slug|env|env_?id|account|account_?id|account_?slug)$/i
+const sanitizeReplayHeaders = (raw: Readonly<Record<string, string>> | undefined, method: string, hasBody: boolean, stripTenant = false) =>
+  rawSanitizeHeaders(raw, method, hasBody, stripTenant ? TENANT_CONTEXT_HEADERS : undefined)
+const requestFromFact = (f: HostExchangeFact, role: ExperimentArmRole, stripMarkers = false, crossPersona = false) =>
+  rawFactReq(f, role, stripMarkers, crossPersona, TENANT_CONTEXT_HEADERS)
+const requestFromArm = (arm: ExperimentArm, role: ExperimentArmRole, crossPersona = false) =>
+  rawArmReq(arm, role, crossPersona, TENANT_CONTEXT_HEADERS)
+
 const TENANT_CONTAINER_SEG_RE = /^(?:orgs?|organizations?|tenants?|workspaces?|teams?|projects?|environments?|envs?|accounts?)$/i
 const TENANT_CONTAINER_OBJ_RE = /^(?:orgs?|organizations?|tenants?|workspaces?|teams?|projects?|environments?|envs?|accounts?|memberships?)$/i
-const TENANCY_CANARY_RE = /^(?:kovo_tc_|kovo_canary_)[A-Za-z0-9_-]{22,128}$/
-const HOST_MARKER_GLOBAL_RE = /\b(?:kovo_rb_|kovo_tc_)[A-Za-z0-9_-]{16,128}\b/g
-const ID_KEY_RE = /^(?:id|uuid|resourceid|objectid|recordid|entityid|itemid)$/i
-const TEXT_FIELD_RE = /^(?:title|name|text|body|content|description|label|note|summary|value)$/i
-const DELETE_OP_RE = /(?:^|[._/-])(?:delete|remove|destroy|purge)(?:$|[._/-])/i
-const TOKEN_BOUNDARY_RE = /[^a-z0-9]+/
-const SUPPORTED_SLOTS: ReadonlySet<MissingFactSlot> = new Set(['privileged_control', 'victim_anchor', 'attacker_baseline', 'victim_seed', 'role_restriction_premise', 'anon_denied_control'])
 
-const norm = (s: string | null | undefined): string => (typeof s === 'string' ? s.trim().toLowerCase() : '')
-const isAnonHandle = (s: string | null | undefined): boolean => { const v = norm(s); return v === '' || v === 'anon' || v === 'anonymous' }
-const isNamedTenant = (t: string | null | undefined): boolean => { const v = norm(t); return v.length > 0 && !PUBLIC_TENANTS.has(v) }
-const basePathOf = (raw: string): string => ((raw.split(/[?#]/)[0] ?? '/').replace(/\/+$/, '') || '/')
-const normKey = (s: string): string => s.trim().toLowerCase().replace(/[_-]/g, '')
-
-function lookupPersona(personas: ReadonlyMap<string, ResolvedPersona>, handle: string | null | undefined): ResolvedPersona | undefined {
-  if (!handle) return undefined
-  const direct = personas.get(handle); if (direct) return direct
-  const want = norm(handle)
-  for (const [k, v] of personas) if (norm(k) === want || norm(v.handle) === want) return v
-  return undefined
-}
-function tenantOf(p: ResolvedPersona | undefined): string {
-  if (!p) return ''
-  const direct = norm(p.tenantRef); if (isNamedTenant(direct)) return direct
-  const first = norm(classifyPersonaMetadata({ handle: p.handle, roleLabel: p.roleLabel, privilege: p.privilege, tenantRef: p.tenantRef }).tenants[0])
-  return isNamedTenant(first) ? first : ''
-}
-function roleInfoOf(p: ResolvedPersona | undefined): { role: string | null; rank: number } {
-  if (!p) return { role: null, rank: -1 }
-  const priv = norm(p.privilege); if (priv) return Object.hasOwn(ROLE_RANK, priv) ? { role: priv, rank: ROLE_RANK[priv]! } : { role: priv, rank: -1 }
-  const labelTokens = new Set(norm(p.roleLabel).split(TOKEN_BOUNDARY_RE).filter(Boolean))
-  for (const r of ROLE_ORDER) if (labelTokens.has(r)) return { role: r, rank: ROLE_RANK[r]! }
-  const cls = classifyPersonaMetadata({ handle: p.handle, roleLabel: p.roleLabel, privilege: p.privilege, tenantRef: p.tenantRef })
-  if (cls.elevated) return { role: cls.rank >= 5 ? 'owner' : 'admin', rank: cls.rank >= 5 ? 4 : 3 }
-  return cls.tier === 'low' ? { role: 'viewer', rank: 0 } : { role: null, rank: -1 }
-}
-const rankOf = (p: ResolvedPersona | undefined): number => roleInfoOf(p).rank
-const roleOf = (p: ResolvedPersona | undefined): string | null => roleInfoOf(p).role
-
-/** Combine `path` and optional `query` map into a single `pathAndQuery` string without duplicating `?`. */
-export function mergePathAndQuery(path: string, query?: Readonly<Record<string, string>>): string {
-  if (!query || Object.keys(query).length === 0) return path
-  const hashIdx = path.indexOf('#'), hash = hashIdx >= 0 ? path.slice(hashIdx) : '', noHash = hashIdx >= 0 ? path.slice(0, hashIdx) : path
-  const qIdx = noHash.indexOf('?'), base = qIdx >= 0 ? noHash.slice(0, qIdx) : noHash
-  const params = new URLSearchParams(qIdx >= 0 ? noHash.slice(qIdx + 1) : '')
-  for (const [k, v] of Object.entries(query)) params.set(k, v)
-  const qs = params.toString()
-  return `${base}${qs ? `?${qs}` : ''}${hash}`
-}
-function parentPathOf(rawPath: string): string | null {
-  const segs = basePathOf(rawPath).split('/').filter(Boolean)
-  return segs.length > 1 ? `/${segs.slice(0, -1).join('/')}` : null
-}
-function sanitizeReplayHeaders(raw: Readonly<Record<string, string>> | undefined, method: string, hasBody: boolean, stripTenantHeaders = false): Record<string, string> {
-  const out: Record<string, string> = {}, isGet = method.toUpperCase() === 'GET' || method.toUpperCase() === 'HEAD'
-  for (const [k, v] of Object.entries(raw ?? {})) {
-    const kl = k.trim().toLowerCase()
-    if (!kl || STRIPPED_REPLAY_HEADERS.has(kl) || (stripTenantHeaders && TENANT_CONTEXT_HEADERS.has(kl)) || (isGet && (kl === 'content-type' || kl === 'range'))) continue
-    out[k] = v
-  }
-  if (!isGet && hasBody && !Object.keys(out).some(k => k.toLowerCase() === 'content-type')) out['content-type'] = 'application/json'
-  return out
-}
-function stripCsrfFromJson(node: unknown, depth = 0): unknown {
-  if (depth > 8 || node === null || node === undefined || typeof node !== 'object') return node
-  if (Array.isArray(node)) return node.map(item => stripCsrfFromJson(item, depth + 1))
-  const out: Record<string, unknown> = {}
-  for (const [k, v] of Object.entries(node as Record<string, unknown>)) if (!ANTI_FORGERY_BODY_KEYS.has(k.trim().toLowerCase())) out[k] = stripCsrfFromJson(v, depth + 1)
-  return out
-}
-function stripAntiForgeryBody(rawBody: string | undefined, headers?: Readonly<Record<string, string>>): string | undefined {
-  if (rawBody === undefined) return undefined
-  const parsed = parseJsonSafe(rawBody)
-  if (parsed !== undefined) return JSON.stringify(stripCsrfFromJson(parsed))
-  const ct = Object.entries(headers ?? {}).find(([k]) => k.toLowerCase() === 'content-type')?.[1]?.toLowerCase() ?? ''
-  if (ct.includes('application/x-www-form-urlencoded') || (!rawBody.includes('\n') && rawBody.includes('='))) {
-    const params = new URLSearchParams(rawBody)
-    let changed = false
-    for (const k of [...params.keys()]) if (ANTI_FORGERY_BODY_KEYS.has(k.trim().toLowerCase())) { params.delete(k); changed = true }
-    if (changed) return params.toString()
-  }
-  return rawBody
-}
-function decodeFact(f: HostExchangeFact): DecodedRequest {
-  return decodeProtocolRequest({ origin: f.origin, method: f.method, path: f.pathAndQuery, headers: f.requestHeaders, ...(f.rawRequestBody !== null ? { body: f.rawRequestBody } : {}) })
-}
-function requestFromFact(f: HostExchangeFact, role: ExperimentArmRole, stripMarkers = false, crossPersona = false): ChoreographRequest {
-  const method = f.method.toUpperCase()
-  let rawBody = f.rawRequestBody !== null ? (stripMarkers ? f.rawRequestBody.replace(HOST_MARKER_GLOBAL_RE, 'kovo-ctrl-baseline') : f.rawRequestBody) : undefined
-  if (crossPersona && rawBody !== undefined) rawBody = stripAntiForgeryBody(rawBody, f.requestHeaders)
-  return {
-    role, origin: f.origin, method, path: f.pathAndQuery,
-    headers: sanitizeReplayHeaders(f.requestHeaders, method, rawBody !== undefined && rawBody.trim().startsWith('{'), crossPersona),
-    ...(rawBody !== undefined ? { body: rawBody } : {}),
-  }
-}
-function requestFromArm(arm: ExperimentArm, role: ExperimentArmRole, crossPersona = false): ChoreographRequest {
-  const method = arm.method.toUpperCase(), path = mergePathAndQuery(arm.path, arm.query)
-  const body = crossPersona ? stripAntiForgeryBody(arm.body, arm.headers) : arm.body
-  return { role, origin: arm.origin, method, path, headers: sanitizeReplayHeaders(arm.headers, method, body !== undefined && body.trim().startsWith('{'), crossPersona), ...(body !== undefined ? { body } : {}) }
-}
 function tenantKindOfKey(rawKey: string): string | null {
   const k = rawKey.trim().toLowerCase().replace(/^x-/, '').replace(/[-_]?(?:id|slug)$/, '').replace(/s$/, '')
   if (k === 'org' || k === 'organization') return 'org'
   if (k === 'tenant' || k === 'workspace' || k === 'team' || k === 'project' || k === 'account') return k
   return k === 'environment' || k === 'env' ? 'environment' : null
 }
+function isTenantArgKey(rawKey: string): boolean {
+  const k = rawKey.trim().toLowerCase()
+  return !k.startsWith('x-') && !k.includes('-') && !k.endsWith('s') && tenantKindOfKey(k) !== null
+}
 function isUsableTenantVal(raw: unknown): raw is string {
   if (typeof raw !== 'string') return false
   const t = raw.trim()
-  return t.length >= 2 && t.length <= 128 && !NON_TENANT_TOKENS.has(t.toLowerCase()) && !/\s/.test(t)
+  return t.length >= 2 && t.length <= 128 && isNamedTenant(t) && !NON_TENANT_TOKENS.has(t.toLowerCase()) && !/\s/.test(t)
 }
 
 /** Resolve a persona's real observed app tenant IDs (UUIDs/slugs) from metadata, World Builder `appTenant`, and prior 2xx readback facts. */
@@ -203,7 +88,7 @@ export function resolvePersonaAppTenantIds(
     const rec = node as Record<string, unknown>
     if (parentKind) for (const k of ['id', 'uuid', 'slug']) if (isUsableTenantVal(rec[k])) add(rec[k], parentKind)
     for (const [k, v] of Object.entries(rec)) {
-      if (TENANT_ARG_KEY_RE.test(k) && (typeof v === 'string' || typeof v === 'number')) add(v, tenantKindOfKey(k))
+      if (isTenantArgKey(k) && (typeof v === 'string' || typeof v === 'number')) add(v, tenantKindOfKey(k))
       if (v && typeof v === 'object') walkObj(v, TENANT_CONTAINER_OBJ_RE.test(k) ? (tenantKindOfKey(k) ?? 'org') : null, depth + 1)
     }
   }
@@ -216,7 +101,7 @@ export function resolvePersonaAppTenantIds(
     }
     const qIdx = f.pathAndQuery.indexOf('?')
     if (qIdx >= 0) for (const [k, v] of new URLSearchParams(f.pathAndQuery.slice(qIdx + 1)).entries()) {
-      if (k === 'input') walkObj(parseJsonSafe(v), null, 0); else if (TENANT_ARG_KEY_RE.test(k)) add(v, tenantKindOfKey(k))
+      if (k === 'input') walkObj(parseJsonSafe(v), null, 0); else if (isTenantArgKey(k)) add(v, tenantKindOfKey(k))
     }
     for (const [k, v] of Object.entries(f.requestHeaders ?? {})) if (TENANT_CONTEXT_HEADERS.has(k.trim().toLowerCase())) add(v, tenantKindOfKey(k))
     walkObj(parseJsonSafe(f.rawRequestBody), null, 0); walkObj(parseJsonSafe(f.rawResponseBody), null, 0)
@@ -257,68 +142,51 @@ function lookupTenantReplacement(val: string, key: string | null, valMap: Readon
   const kind = key ? tenantKindOfKey(key) : null
   return (kind && toByKind.has(kind)) ? toByKind.get(kind)! : (valMap.get(vLc) ?? null)
 }
-function rewriteTenantInValue(node: unknown, valMap: ReadonlyMap<string, string>, toByKind: ReadonlyMap<string, string>, depth = 0): unknown {
-  if (depth > 6 || node === null || node === undefined || typeof node !== 'object') return node
-  if (Array.isArray(node)) return node.map(item => rewriteTenantInValue(item, valMap, toByKind, depth + 1))
-  const out: Record<string, unknown> = {}
-  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-    out[k] = typeof v === 'string'
-      ? ((TENANT_ARG_KEY_RE.test(k) ? lookupTenantReplacement(v, k, valMap, toByKind) : (valMap.get(norm(v)) ?? null)) ?? v)
-      : rewriteTenantInValue(v, valMap, toByKind, depth + 1)
+const SLOT_CODEC = new BidirectionalSlotCodec()
+
+/** Tenant replacement for one decoded SlotTree leaf: path segments by container position, args by tenant key or value. */
+function tenantSlotReplacement(
+  tree: SlotTree, leaf: SlotNode, valMap: ReadonlyMap<string, string>, toByKind: ReadonlyMap<string, string>,
+): string | null {
+  if (!leaf.mutable || typeof leaf.value !== 'string') return null
+  const val = leaf.value
+  if (leaf.location === 'path') {
+    const idx = typeof leaf.meta?.pathSegmentIndex === 'number' ? leaf.meta.pathSegmentIndex : -1
+    const prev = idx > 0 ? (tree.framing.pathSegments[idx - 1] ?? '') : '', isChild = TENANT_CONTAINER_SEG_RE.test(prev)
+    if (!isChild && (val.length < 3 || NON_TENANT_TOKENS.has(val.toLowerCase()))) return null
+    return lookupTenantReplacement(val, isChild ? prev : null, valMap, toByKind)
   }
-  return out
+  return isTenantArgKey(leaf.name) ? lookupTenantReplacement(val, leaf.name, valMap, toByKind) : (valMap.get(norm(val)) ?? null)
 }
 
-/** Rewrite tenant-scoped path segments, query/body args (GraphQL, tRPC `?input=`, REST), and tenant headers by observed app tenant ID. */
+/** Rewrite tenant-scoped SlotTree leaves (path, query, tRPC/GraphQL args, JSON/form/multipart bodies) and tenant headers by observed app tenant ID. */
 export function rewriteTenantContext(
   req: ChoreographRequest, fromTenant: string | PersonaTenantContext, toTenant: string | PersonaTenantContext,
   opts?: { readonly stripUnmatchedTenantHeaders?: boolean },
 ): ChoreographRequest {
   const { valMap, toByKind } = buildTenantValueMap(toTenantCtx(fromTenant), toTenantCtx(toTenant))
-  const hashIdx = req.path.indexOf('#'), hash = hashIdx >= 0 ? req.path.slice(hashIdx) : '', noHash = hashIdx >= 0 ? req.path.slice(0, hashIdx) : req.path
-  const qIdx = noHash.indexOf('?'), rawBase = qIdx >= 0 ? noHash.slice(0, qIdx) : noHash
-  let nextBase = rawBase
-  if (valMap.size > 0 && rawBase.includes('/')) {
-    const segs = rawBase.split('/')
-    let pathChanged = false
-    for (let i = 1; i < segs.length; i += 1) {
-      const rawSeg = segs[i]!
-      if (!rawSeg) continue
-      let dec = rawSeg; try { dec = decodeURIComponent(rawSeg) } catch { /* raw */ }
-      const prev = segs[i - 1] ?? '', isChild = TENANT_CONTAINER_SEG_RE.test(prev)
-      if (!isChild && (dec.length < 3 || NON_TENANT_TOKENS.has(dec.toLowerCase()))) continue
-      const rep = lookupTenantReplacement(dec, isChild ? prev : null, valMap, toByKind)
-      if (rep) { segs[i] = encodeURIComponent(rep); pathChanged = true }
+  let nextPath = req.path, nextBody = req.body, nextQuery = req.query
+  if (valMap.size > 0) {
+    const hashIdx = req.path.indexOf('#'), hash = hashIdx >= 0 ? req.path.slice(hashIdx) : ''
+    const original = SLOT_CODEC.decode({
+      method: req.method, path: hashIdx >= 0 ? req.path.slice(0, hashIdx) : req.path,
+      ...(req.headers ? { headers: req.headers } : {}), ...(req.body !== undefined ? { body: req.body } : {}),
+    })
+    let tree = original
+    for (const leaf of original.leaves) {
+      const rep = tenantSlotReplacement(original, leaf, valMap, toByKind)
+      if (rep !== null && rep !== leaf.value) tree = SLOT_CODEC.patchSlot(tree, leaf.path, rep)
     }
-    if (pathChanged) nextBase = segs.join('/')
-  }
-  let nextQueryStr = qIdx >= 0 ? noHash.slice(qIdx + 1) : ''
-  if (valMap.size > 0 && qIdx >= 0) {
-    const params = new URLSearchParams(nextQueryStr)
-    let changed = false
-    for (const [k, v] of [...params.entries()]) {
-      if (k === 'input') {
-        const parsed = parseJsonSafe(v)
-        if (parsed !== undefined) { const rw = JSON.stringify(rewriteTenantInValue(parsed, valMap, toByKind)); if (rw !== v) { params.set(k, rw); changed = true } }
-      } else {
-        const rep = TENANT_ARG_KEY_RE.test(k) ? lookupTenantReplacement(v, k, valMap, toByKind) : (valMap.get(norm(v)) ?? null)
-        if (rep) { params.set(k, rep); changed = true }
+    if (tree !== original) { const enc = SLOT_CODEC.encode(tree); nextPath = `${enc.path}${hash}`; nextBody = enc.body }
+    if (req.query) {
+      const qOut: Record<string, string> = {}; let qChanged = false
+      for (const [k, v] of Object.entries(req.query)) {
+        const rep = isTenantArgKey(k) ? lookupTenantReplacement(v, k, valMap, toByKind) : (valMap.get(norm(v)) ?? null)
+        qOut[k] = rep ?? v; if (rep) qChanged = true
       }
+      if (qChanged) nextQuery = qOut
     }
-    if (changed) nextQueryStr = params.toString()
   }
-  const nextPath = `${nextBase}${qIdx >= 0 && nextQueryStr ? `?${nextQueryStr}` : ''}${hash}`
-  let nextQuery = req.query
-  if (valMap.size > 0 && req.query) {
-    const qOut: Record<string, string> = {}; let qChanged = false
-    for (const [k, v] of Object.entries(req.query)) {
-      const rep = TENANT_ARG_KEY_RE.test(k) ? lookupTenantReplacement(v, k, valMap, toByKind) : (valMap.get(norm(v)) ?? null)
-      qOut[k] = rep ?? v; if (rep) qChanged = true
-    }
-    if (qChanged) nextQuery = qOut
-  }
-  let nextBody = req.body
-  if (valMap.size > 0 && req.body !== undefined) { const parsed = parseJsonSafe(req.body); if (parsed !== undefined) nextBody = JSON.stringify(rewriteTenantInValue(parsed, valMap, toByKind)) }
   let nextHeaders = req.headers
   if (req.headers) {
     const hOut: Record<string, string> = {}; let hChanged = false
@@ -333,35 +201,32 @@ export function rewriteTenantContext(
   return { ...req, path: nextPath, ...(nextQuery ? { query: nextQuery } : {}), ...(nextHeaders ? { headers: nextHeaders } : {}), ...(nextBody !== undefined ? { body: nextBody } : {}) }
 }
 
-function findSameTenantPeers(personas: ReadonlyMap<string, ResolvedPersona>, probePersona: string): ResolvedPersona[] {
-  const probe = lookupPersona(personas, probePersona), pTenant = tenantOf(probe), pRank = rankOf(probe)
-  if (!isNamedTenant(pTenant)) return []
-  const peers: ResolvedPersona[] = [], seen = new Set<string>()
-  for (const [handle, rec] of personas) {
-    const key = norm(rec.handle || handle)
-    if (seen.has(key) || isAnonHandle(key) || key === norm(probePersona)) continue
-    seen.add(key); if (tenantOf(rec) !== pTenant) continue
-    const r = rankOf(rec); if (pRank >= 0 && r >= 0 && r <= pRank) continue
-    peers.push(rec)
-  }
-  return peers.sort((a, b) => rankOf(b) - rankOf(a))
+export interface ChoreographMissingControlsInput {
+  readonly slot: MissingFactSlot; readonly oracleId: string; readonly rejectedBy?: string | null
+  readonly factLog: HostFactLog; readonly personas: ReadonlyMap<string, ResolvedPersona>
+  readonly terminalExchangeId: string; readonly ownerExchangeId?: string; readonly controlExchangeId?: string
+  readonly sendAsPersona: ChoreographSendAsPersona; readonly hostMintLedger?: readonly HostCanaryMintRecord[]
+  readonly hostRolePremises?: readonly IntraTenantRolePremise[]; readonly privilegedWitnessCandidates?: readonly ExperimentArm[]
+  readonly baselineCollectionCandidates?: readonly ExperimentArm[]; readonly victimSeedCandidates?: readonly ExperimentArm[]
+  readonly appTenantByPersona?: ReadonlyMap<string, string | readonly string[]>; readonly maxExchanges?: number
 }
-function findCrossTenantVictim(
-  personas: ReadonlyMap<string, ResolvedPersona>, probePersona: string,
-  hostMintLedger?: readonly HostCanaryMintRecord[], factLog?: HostFactLog, ownerExchangeId?: string,
-): ResolvedPersona | null {
-  const probeTenant = tenantOf(lookupPersona(personas, probePersona))
-  if (ownerExchangeId && factLog) {
-    const rec = factLog.getExchange(ownerExchangeId)?.actor ? lookupPersona(personas, factLog.getExchange(ownerExchangeId)!.actor) : undefined
-    if (rec && !isAnonHandle(rec.handle) && isNamedTenant(tenantOf(rec)) && tenantOf(rec) !== probeTenant) return rec
-  }
-  for (const m of hostMintLedger ?? []) if ((m.purpose === 'victim_seed' || m.purpose === 'victim_baseline_id') && isNamedTenant(m.ownerTenant) && norm(m.ownerTenant) !== probeTenant) {
-    const rec = lookupPersona(personas, m.ownerPersona); if (rec && !isAnonHandle(rec.handle)) return rec
-  }
-  const cands: ResolvedPersona[] = []
-  for (const rec of personas.values()) if (!isAnonHandle(rec.handle) && norm(rec.handle) !== norm(probePersona) && isNamedTenant(tenantOf(rec)) && (!probeTenant || tenantOf(rec) !== probeTenant)) cands.push(rec)
-  return cands.sort((a, b) => rankOf(b) - rankOf(a))[0] ?? null
+export interface ChoreographMissingControlsResult {
+  readonly choreographed: boolean; readonly steps: readonly string[]; readonly exchangesSent: number; readonly skipReason: string | null
+  readonly terminalExchangeId?: string; readonly ownerExchangeId?: string; readonly controlExchangeId?: string
+  readonly witnessExchangeIds: readonly string[]; readonly latticeDominanceObserved: boolean; readonly observedDominantPersona?: string
+  readonly mintedRecords?: readonly HostCanaryMintRecord[]
 }
+
+export const MAX_CONTROL_CHOREOGRAPHY_EXCHANGES = 16
+/** K3 witnesses are entity-fitness-ordered and consumed until the request budget runs out (3 exchanges each, after the tail reserve). */
+const WITNESS_EXCHANGE_COST = 3, WITNESS_TAIL_RESERVE = 3, PRIVILEGED_REPLAY_RESERVE = 4
+export const witnessAffordance = (budget = MAX_CONTROL_CHOREOGRAPHY_EXCHANGES): number => Math.max(1, Math.floor((Math.floor(budget) - WITNESS_TAIL_RESERVE - PRIVILEGED_REPLAY_RESERVE) / WITNESS_EXCHANGE_COST))
+const ID_KEY_RE = /^(?:id|uuid|resourceid|objectid|recordid|entityid|itemid)$/i
+const TEXT_FIELD_RE = /^(?:title|name|text|body|content|description|label|note|summary|value)$/i
+const DELETE_OP_RE = /(?:^|[._/-])(?:delete|remove|destroy|purge)(?:$|[._/-])/i
+const SUPPORTED_SLOTS: ReadonlySet<MissingFactSlot> = new Set(['privileged_control', 'victim_anchor', 'attacker_baseline', 'victim_seed', 'role_restriction_premise', 'anon_denied_control', 'before_after_readback', 'after_readback'])
+
+const normKey = (s: string): string => s.trim().toLowerCase().replace(/[_-]/g, '')
 
 /** True ONLY when a `TENANCY_CANARY_RE` victim canary is bound to a non-anon victim exchange recorded in `factLog`. */
 export function hasBoundVictimSeedInFactLog(
@@ -454,7 +319,7 @@ function replaceObjectIdInJson(node: unknown, victimId: string, mutationCanary?:
   if (depth > 6 || !node || typeof node !== 'object' || Array.isArray(node)) return { out: node, injectedCanary: false }
   const out: Record<string, unknown> = {}; let injectedCanary = false
   for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-    if (typeof v === 'string' && !TENANT_ARG_KEY_RE.test(k) && (ID_KEY_RE.test(normKey(k)) || /(?:id|uuid)$/i.test(k))) out[k] = victimId
+    if (typeof v === 'string' && !isTenantArgKey(k) && (ID_KEY_RE.test(normKey(k)) || /(?:id|uuid)$/i.test(k))) out[k] = victimId
     else if (mutationCanary && !injectedCanary && typeof v === 'string' && TEXT_FIELD_RE.test(k)) { out[k] = mutationCanary; injectedCanary = true }
     else if (v && typeof v === 'object' && !Array.isArray(v)) { const sub = replaceObjectIdInJson(v, victimId, injectedCanary ? undefined : mutationCanary, depth + 1); out[k] = sub.out; injectedCanary ||= sub.injectedCanary }
     else out[k] = v
@@ -471,7 +336,9 @@ function retargetMutationProbe(termFact: HostExchangeFact, termDecoded: DecodedR
   const qIdx = nextPath.indexOf('?')
   if (qIdx >= 0) {
     const params = new URLSearchParams(nextPath.slice(qIdx + 1)); let changed = false
-    for (const [k] of [...params.entries()]) if (!TENANT_ARG_KEY_RE.test(k) && ID_KEY_RE.test(normKey(k))) { params.set(k, victimId); changed = true }
+    for (const [k] of [...params.entries()]) {
+      if (!isTenantArgKey(k) && ID_KEY_RE.test(normKey(k))) { params.set(k, victimId); changed = true }
+    }
     if (changed) nextPath = `${nextPath.slice(0, qIdx)}?${params.toString()}`
   }
   let nextBody = base.body
@@ -497,6 +364,7 @@ export async function choreographMissingControls(input: ChoreographMissingContro
 
   const probePersona = termFact.actor!, probeRec = lookupPersona(input.personas, probePersona)
   const probeTenant = tenantOf(probeRec) || norm(termFact.actorTenant), termDecoded = decodeFact(termFact)
+  const roleCtx = buildPersonaRoleContext(input.personas, probePersona)
   const budget = Math.max(1, Math.min(MAX_CONTROL_CHOREOGRAPHY_EXCHANGES, Math.floor(input.maxExchanges ?? MAX_CONTROL_CHOREOGRAPHY_EXCHANGES)))
   const allHostTenants = new Set<string>([...input.personas.values()].map(tenantOf).filter(isNamedTenant))
   const steps: string[] = [], witnessExchangeIds: string[] = [], mintedRecords: HostCanaryMintRecord[] = []
@@ -544,15 +412,79 @@ export async function choreographMissingControls(input: ChoreographMissingContro
       if (hasDominanceInFactLog(input.factLog, input.personas, probeTenant, probePersona, peer.handle)) { latticeDominanceObserved = true; observedDominantPersona = peer.handle; return }
     }
   }
+  /** Mutation probe bracketed by same-tenant before/after readbacks or a capability unlock (REST state readbacks carry a fresh host marker); false when no bracket opens. */
+  const runReadbackBracket = async (rbActor: string, probeBase: ChoreographRequest): Promise<boolean> => {
+    const enumRole = isEnumRoleBody(probeBase, roleCtx), selfPath = isSelfScopedEnumPath(probeBase.path)
+    if (enumRole && selfPath && roleCtx.callerRole) {
+      await dispatch('reset_role', probePersona, withEnumRole(probeBase, roleCtx, roleCtx.callerRole)) // reset prior promotion
+    }
+    let opened: { readonly strategy: ReadbackStrategy; readonly actor: string; readonly json?: unknown } | null = null
+    const strategies = planReadbackStrategies({
+      factLog: input.factLog, termFact, termDecoded, probe: probeBase, roleCtx, stripHeaders: TENANT_CONTEXT_HEADERS,
+      ...(input.privilegedWitnessCandidates ? { witnessCandidates: input.privilegedWitnessCandidates } : {}),
+    })
+    for (const strategy of strategies) {
+      const actor = strategy.actor === 'probe' ? probePersona : rbActor, res = await dispatch(strategy.label, actor, strategy.req)
+      if (res && (strategy.expect === 'ok' ? res.ok : res.denied)) {
+        opened = { strategy, actor, ...(res.json !== undefined ? { json: res.json } : {}) }; break
+      }
+    }
+    if (!opened) return false
+    const isDelete = termFact.method.toUpperCase() === 'DELETE' || DELETE_OP_RE.test(termDecoded.operationKey)
+    const marker = termDecoded.transport === 'rest' && !enumRole && !opened.strategy.unlock && !isDelete
+      ? mintHostTenancyCanary(probePersona, 'attacker_mutation') : null
+    const anonReq = requestFromFact(termFact, 'anon_control', true, true)
+    const protectedValues = new Set<string>([
+      ...allHostTenants, ...roleCtx.privilegedRoles, ...(roleCtx.callerRole ? [roleCtx.callerRole] : []),
+    ])
+    let probeReq = marker
+      ? bindFreshMarker(probeBase, marker, {
+          ...(termFact.rawRequestBody !== null ? { originalBody: termFact.rawRequestBody } : {}),
+          ...(opened.json !== undefined ? { beforeReadbackJson: opened.json } : {}),
+          protectedValues,
+        })
+      : probeBase
+    if (!enumRole && !opened.strategy.unlock && needsAnonBeforeProbe(probeReq, roleCtx)) {
+      const a = await dispatch('anon_control', 'anon', anonReq); if (a) nextControlId = a.exchangeId
+    }
+    let probeRes = await dispatch('probe_replay', probePersona, probeReq)
+    if (
+      probeRes && (probeRes.status === 400 || probeRes.status === 422) && !enumRole && roleCtx.primaryPrivilegedRole
+      && hasCallerRoleBody(probeBase, roleCtx)
+    ) {
+      probeReq = withEnumRole(probeReq, roleCtx, roleCtx.primaryPrivilegedRole)
+      probeRes = await dispatch('probe_replay_enum', probePersona, probeReq)
+    }
+    if (!probeRes || probeRes.status < 200 || probeRes.status >= 300 || probeRes.denied) return true
+    nextTerminalId = probeRes.exchangeId
+    if (marker && probeReq.body?.includes(marker)) {
+      mintedRecords.push({
+        canary: marker, ownerPersona: probePersona, ownerTenant: probeTenant,
+        purpose: 'attacker_mutation', mintedInExchangeId: probeRes.exchangeId, mintedSeq: probeRes.seq,
+      })
+    }
+    await dispatch(opened.strategy.afterLabel, opened.actor, { ...opened.strategy.req, role: 'after_readback' })
+    const anonRes = await dispatch('anon_control', 'anon', anonReq); if (anonRes) nextControlId = anonRes.exchangeId
+    return true
+  }
+  const needsBracket = (): boolean => !termDecoded.isReadOperation && !hasReadbackBracket(input.factLog, termFact)
   const replayPrivilegedProbeAnon = async (privHandle: string): Promise<void> => {
     const handleOf = (actor: string | null): string => norm(lookupPersona(input.personas, actor)?.handle ?? actor), peerHandles = new Set(findSameTenantPeers(input.personas, probePersona).map(p => norm(p.handle)))
     const reused = findReusablePrivilegedControl({ factLog: input.factLog, termFact, termDecoded, peerHandles, handleOf, probeTenant, preferHandle: privHandle })
     if (reused) { // The honest privileged control already precedes the probe: cite it and keep the original probe as terminal.
       reusedPrivilegedControl = true; nextOwnerId = reused.exchangeId; nextTerminalId = termFact.exchangeId; steps.push(`priv_control_reused:${reused.actor}:${reused.method}:${reused.status}`)
     } else {
-      const leg = await privilegedReplayWithConflictRetry({ termDecoded, method: termFact.method, privReq: requestFromFact(termFact, 'privileged_control', true, true), probeReq: requestFromFact(termFact, 'probe', false, false), send: (label, req) => dispatch(label, privHandle, req) })
+      const privBase = requestFromFact(termFact, 'privileged_control', true, true) // REST enum-role control demotes instead of promoting (the probe persona must stay below the required role)
+      const privReq = termDecoded.transport === 'rest' && roleCtx.callerRole && isEnumRoleBody(privBase, roleCtx)
+        && !isSelfScopedEnumPath(privBase.path) ? withEnumRole(privBase, roleCtx, roleCtx.callerRole) : privBase
+      const leg = await privilegedReplayWithConflictRetry({
+        termDecoded, method: termFact.method, privReq,
+        probeReq: requestFromFact(termFact, 'probe', false, false), send: (label, req) => dispatch(label, privHandle, req),
+      })
       if (!leg.privRes || !leg.privRes.ok) return
       nextOwnerId = leg.privRes.exchangeId
+      // A fresh privileged control needs a readback window after it.
+      if (!termDecoded.isReadOperation && await runReadbackBracket(privHandle, leg.probeReq)) return
       const probeRes = await dispatch('probe_replay', probePersona, leg.probeReq)
       if (!probeRes || probeRes.status < 200 || probeRes.status >= 300 || probeRes.denied) return
       nextTerminalId = probeRes.exchangeId
@@ -560,21 +492,22 @@ export async function choreographMissingControls(input: ChoreographMissingContro
     const anonRes = await dispatch('anon_control', 'anon', requestFromFact(termFact, 'anon_control', true, true))
     if (anonRes) nextControlId = anonRes.exchangeId
   }
-  const replayBaselineSequence = async (victim: ResolvedPersona, baseReq: ChoreographRequest): Promise<void> => {
+  const replayBaselineSequence = async (victim: ResolvedPersona, baseReq: ChoreographRequest): Promise<boolean> => {
     const tOpts = { excludeExchangeId: termFact.exchangeId, foreignHostTenants: allHostTenants }
     const attCtx = resolvePersonaAppTenantIds(probeRec, input.factLog, input.appTenantByPersona?.get(probePersona), tOpts)
     const vicCtx = resolvePersonaAppTenantIds(victim, input.factLog, input.appTenantByPersona?.get(victim.handle), tOpts)
     const cleanBase: ChoreographRequest = { ...baseReq, ...(baseReq.body !== undefined ? { body: stripAntiForgeryBody(baseReq.body, baseReq.headers) } : {}) }
     const vicRes = await dispatch('victim_baseline_anchor', victim.handle, { ...rewriteTenantContext(cleanBase, attCtx, vicCtx, { stripUnmatchedTenantHeaders: true }), role: 'victim_setup' })
-    if (!vicRes || !vicRes.ok) return
+    if (!vicRes || !vicRes.ok) return false
     nextOwnerId = vicRes.exchangeId
     const attRes = await dispatch('attacker_baseline', probePersona, { ...rewriteTenantContext(cleanBase, vicCtx, attCtx, { stripUnmatchedTenantHeaders: true }), role: 'attacker_baseline' })
-    if (!attRes || !attRes.ok || !termDecoded.isReadOperation) return
+    if (!attRes || !attRes.ok || !termDecoded.isReadOperation) return true
     const probeRes = await dispatch('probe_replay', probePersona, requestFromFact(termFact, 'probe', false, false))
-    if (!probeRes || probeRes.status < 200 || probeRes.status >= 300 || probeRes.denied) return
+    if (!probeRes || probeRes.status < 200 || probeRes.status >= 300 || probeRes.denied) return true
     nextTerminalId = probeRes.exchangeId
     const anonRes = await dispatch('anon_control', 'anon', requestFromFact(termFact, 'anon_control', true, true))
     if (anonRes) nextControlId = anonRes.exchangeId
+    return true
   }
   const runVictimSeedSequence = async (victim: ResolvedPersona): Promise<void> => {
     const victimTenant = tenantOf(victim), tOpts = { excludeExchangeId: termFact.exchangeId, foreignHostTenants: allHostTenants }
@@ -651,24 +584,40 @@ export async function choreographMissingControls(input: ChoreographMissingContro
     if (!victim) return empty('no_cross_tenant_victim')
     const baseReq = !hasBoundVictimSeedInFactLog(input.factLog, probeTenant, input.hostMintLedger, victim)
       ? resolveCanonicalBaselineArm(input.factLog, termFact, termDecoded, probePersona, input.baselineCollectionCandidates) : null
-    if (baseReq) await replayBaselineSequence(victim, baseReq)
-    else {
+    const anchorDirect = async (): Promise<void> => {
       const vicRes = await dispatch('victim_anchor', victim.handle, requestFromFact(termFact, 'victim_setup', true, true))
-      if (vicRes && vicRes.ok) {
-        nextOwnerId = vicRes.exchangeId
-        const probeRes = await dispatch('probe_replay', probePersona, requestFromFact(termFact, 'probe', false, false))
-        if (probeRes && probeRes.status >= 200 && probeRes.status < 300 && !probeRes.denied) {
-          nextTerminalId = probeRes.exchangeId
-          const anonRes = await dispatch('anon_control', 'anon', requestFromFact(termFact, 'anon_control', true, true))
-          if (anonRes) nextControlId = anonRes.exchangeId
-        }
-      }
+      if (!vicRes || !vicRes.ok) return
+      nextOwnerId = vicRes.exchangeId
+      const probeRes = await dispatch('probe_replay', probePersona, requestFromFact(termFact, 'probe', false, false))
+      if (!probeRes || probeRes.status < 200 || probeRes.status >= 300 || probeRes.denied) return
+      nextTerminalId = probeRes.exchangeId
+      const anonRes = await dispatch('anon_control', 'anon', requestFromFact(termFact, 'anon_control', true, true))
+      if (anonRes) nextControlId = anonRes.exchangeId
     }
+    // A read probe whose baseline-collection anchor is unreadable for the victim falls back to the direct same-object anchor.
+    if (!baseReq || (!(await replayBaselineSequence(victim, baseReq)) && termDecoded.isReadOperation)) await anchorDirect()
+  } else if (input.slot === 'after_readback') {
+    const victim = findCrossTenantVictim(input.personas, probePersona, input.hostMintLedger, input.factLog, input.ownerExchangeId)
+    if (!victim) return empty('no_cross_tenant_victim')
+    const owner = input.ownerExchangeId ? input.factLog.getExchange(input.ownerExchangeId) : undefined
+    const rbReq = owner && decodeFact(owner).isReadOperation && (owner.status ?? 0) >= 200 && (owner.status ?? 0) < 300
+      ? requestFromFact(owner, 'after_readback', true, true)
+      : resolveMutationReadbackPlan(input.factLog, termFact, termDecoded, TENANT_CONTEXT_HEADERS)?.primary
+    if (!rbReq) return empty('no_readback_operation')
+    await dispatch('after_readback', victim.handle, { ...rbReq, role: 'after_readback' })
   } else if (input.slot === 'attacker_baseline') {
     const victim = findCrossTenantVictim(input.personas, probePersona, input.hostMintLedger, input.factLog, input.ownerExchangeId)
     const baseReq = resolveCanonicalBaselineArm(input.factLog, termFact, termDecoded, probePersona, input.baselineCollectionCandidates)
     if (!victim || !baseReq) return empty(!victim ? 'no_cross_tenant_victim' : 'no_baseline_collection_arm')
     await replayBaselineSequence(victim, baseReq)
+  } else if (input.slot === 'before_after_readback' || (input.slot === 'anon_denied_control' && input.oracleId === 'intra_tenant_rbac_bfla' && needsBracket())) {
+    if (termDecoded.isReadOperation) return empty('read_operation_has_no_readback')
+    const owner = input.ownerExchangeId ? input.factLog.getExchange(input.ownerExchangeId) : undefined
+    const ownerTenant = owner?.actor ? norm(owner.actorTenant ?? tenantOf(lookupPersona(input.personas, owner.actor))) : ''
+    const rbActor = (
+      owner?.actor && ownerTenant === probeTenant ? owner.actor : findSameTenantPeers(input.personas, probePersona)[0]?.handle
+    ) ?? probePersona
+    await runReadbackBracket(rbActor, requestFromFact(termFact, 'probe', false, false))
   } else if (input.slot === 'anon_denied_control') {
     const anonRes = await dispatch('anon_control', 'anon', requestFromFact(termFact, 'anon_control', true, true))
     if (anonRes) nextControlId = anonRes.exchangeId
@@ -694,15 +643,16 @@ export function buildOpaqueRoleRbacClaim(params: {
 }): V11IntraTenantRbacClaim | null {
   const { factLog, ordered, termFact, operationKey, personas, ownerExchangeId, hostRolePremises } = params
   if (!termFact || isAnonHandle(termFact.actor)) return null
-  const pRec = lookupPersona(personas, termFact.actor), probeRole = norm(roleOf(pRec) ?? termFact.actorRole), probeRank = probeRole && Object.hasOwn(ROLE_RANK, probeRole) ? ROLE_RANK[probeRole]! : -1
+  const pRec = lookupPersona(personas, termFact.actor), probeRole = norm(roleOf(pRec) ?? termFact.actorRole)
+  const probeRank = intraTenantRoleRank(probeRole)
   const premise = operationKey ? hostRolePremises?.find(p => p.hostVerified === true && p.operationKey === operationKey) : undefined
-  const reqRole = norm(premise?.requiredRole), reqRank = reqRole && Object.hasOwn(ROLE_RANK, reqRole) ? ROLE_RANK[reqRole]! : -1
-  if (!((probeRole !== '' && !Object.hasOwn(ROLE_RANK, probeRole)) || (reqRole !== '' && !Object.hasOwn(ROLE_RANK, reqRole)))) return null
+  const reqRole = norm(premise?.requiredRole), reqRank = intraTenantRoleRank(reqRole)
+  if (!((probeRole !== '' && probeRank < 0) || (reqRole !== '' && reqRank < 0))) return null
   const probeTenant = norm(termFact.actorTenant) || tenantOf(pRec), termDecoded = decodeFact(termFact)
   const termBodyCanon = termDecoded.transport === 'rest' ? '' : canonicalizeFactBody(termFact.rawRequestBody)
   const tenantOfFact = (f: HostExchangeFact): string => norm(f.actorTenant) || tenantOf(f.actor ? lookupPersona(personas, f.actor) : undefined)
   const roleOfFact = (f: HostExchangeFact): string => norm(roleOf(f.actor ? lookupPersona(personas, f.actor) : undefined) ?? f.actorRole)
-  const rankOfFact = (f: HostExchangeFact): number => { const r = roleOfFact(f); return r && Object.hasOwn(ROLE_RANK, r) ? ROLE_RANK[r]! : -1 }
+  const rankOfFact = (f: HostExchangeFact): number => intraTenantRoleRank(roleOfFact(f))
   const matchesPriv = (f: HostExchangeFact): boolean => {
     if (f.exchangeId === termFact.exchangeId || f.seq >= termFact.seq || isAnonHandle(f.actor) || norm(f.actor) === norm(termFact.actor) || tenantOfFact(f) !== probeTenant) return false
     if ((f.status ?? 0) < 200 || (f.status ?? 0) >= 300 || !sameFactPathAndQuery(f, termFact)) return false
