@@ -11,7 +11,10 @@
  */
 import type { JsonObject, Message, Tool } from '@earendil-works/pi-ai'
 import { arr, map, num, obj, opt, str, unknown } from '@earendil-works/pi-schema'
-import { providerOptionsFor, resolveProviderRuntimePolicy } from '../provider-runtime-policy.ts'
+import {
+  FAILOVER_FIRST_EVENT_SWITCH_MS, FAILOVER_IDLE_SWITCH_MS, FAILOVER_PLANNER_FIRST_EVENT_SWITCH_MS,
+  providerOptionsFor, resolveProviderRuntimePolicy,
+} from '../provider-runtime-policy.ts'
 import { redact, type NamedSecret } from '../redact.ts'
 import { resolveV9GlobalTurnBudget } from '../run-safety-budgets.ts'
 import { recordProfileFailure, recordProfileSuccess, type ResolvedModelProfile } from '../runtime/llm/model-settings.ts'
@@ -171,22 +174,31 @@ function clampTimeoutMs(raw: number, remainingMs: number): number {
   return Math.max(50, Math.floor(Math.min(Math.max(50, remainingMs), raw)))
 }
 
-/** Resolve bounded per-turn timeouts for a v9 candidate from `resolveProviderRuntimePolicy`. */
+/**
+ * Resolve bounded per-turn timeouts for a v9 candidate from `resolveProviderRuntimePolicy`.
+ * `hasBackup` (a fallback profile is still queued for this turn) caps the DEFAULT first-event / idle windows to
+ * the fast switch windows so a silent provider fails over in seconds; the last candidate keeps the full policy
+ * window. Explicit `overrides` always win.
+ */
 export function resolveV9TurnTimeouts(
   candidate: ResolvedModelProfile,
   remainingMs: number,
   overrides?: V9TurnTimeoutOverrides,
-  opts?: { readonly isOneShotPlanner?: boolean; readonly role?: 'tactical' | 'reasoning' },
+  opts?: { readonly isOneShotPlanner?: boolean; readonly role?: 'tactical' | 'reasoning'; readonly hasBackup?: boolean },
 ): { firstEventTimeoutMs: number; idleTimeoutMs: number; totalTimeoutMs: number } {
   const policy = resolveProviderRuntimePolicy(candidate, { role: opts?.role ?? 'tactical', purpose: 'worker' })
   const isPlanner = opts?.isOneShotPlanner === true
-  const baseFirst = isPlanner ? PLANNER_FIRST_EVENT_MS : policy.noTokenWatchdogMs
-  const baseIdle = isPlanner
+  const policyFirst = isPlanner ? PLANNER_FIRST_EVENT_MS : policy.noTokenWatchdogMs
+  const policyIdle = isPlanner
     ? PLANNER_IDLE_MS
-    : (policy.reasoningCapable ? baseFirst : Math.min(MAX_NON_REASONING_IDLE_MS, baseFirst))
+    : (policy.reasoningCapable ? policyFirst : Math.min(MAX_NON_REASONING_IDLE_MS, policyFirst))
   const baseTotal = isPlanner
     ? PLANNER_TOTAL_MS
-    : Math.min(MAX_TURN_TOTAL_MS, Math.max(baseFirst * 2, 90_000))
+    : Math.min(MAX_TURN_TOTAL_MS, Math.max(policyFirst * 2, 90_000))
+  const fastSwitch = opts?.hasBackup === true
+  const switchFirst = isPlanner ? FAILOVER_PLANNER_FIRST_EVENT_SWITCH_MS : FAILOVER_FIRST_EVENT_SWITCH_MS
+  const baseFirst = fastSwitch ? Math.min(policyFirst, switchFirst) : policyFirst
+  const baseIdle = fastSwitch ? Math.min(policyIdle, FAILOVER_IDLE_SWITCH_MS) : policyIdle
   const firstRaw = typeof overrides?.firstEventTimeoutMs === 'number' && overrides.firstEventTimeoutMs > 0 ? overrides.firstEventTimeoutMs : baseFirst
   const idleRaw = typeof overrides?.idleTimeoutMs === 'number' && overrides.idleTimeoutMs > 0 ? overrides.idleTimeoutMs : baseIdle
   const totalRaw = typeof overrides?.totalTimeoutMs === 'number' && overrides.totalTimeoutMs > 0 ? overrides.totalTimeoutMs : baseTotal
@@ -297,11 +309,14 @@ async function runCandidateAttempt(
   remainingMs: number,
   assertTurnBudget: () => void,
   attempt: InFlightAttempt,
+  hasBackup: boolean,
 ): Promise<CandidateAttemptOutcome> {
   const attemptStartMs = attempt.startedAtMs
   const oneShotPlanner = isOneShotPlannerRequest(req)
   const effectiveRole = req.role === 'reasoning' ? 'reasoning' : 'tactical'
-  const timeouts = resolveV9TurnTimeouts(candidate, remainingMs, deps.turnTimeouts, { isOneShotPlanner: oneShotPlanner, role: effectiveRole })
+  const timeouts = resolveV9TurnTimeouts(candidate, remainingMs, deps.turnTimeouts, {
+    isOneShotPlanner: oneShotPlanner, role: effectiveRole, hasBackup,
+  })
   const turnController = attempt.controller
   const preemptedOutcome = (elapsedMs: number): CandidateAttemptOutcome => ({
     ok: false, terminated: false, failureKind: 'stall_timeout', failureMessage: PREEMPTED_MESSAGE, retryable: true, hard: false, preempted: true, elapsedMs,
@@ -508,7 +523,8 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
       inFlight.set(candidate.id, siblings.add(attempt))
       let outcome: CandidateAttemptOutcome
       try {
-        outcome = await runCandidateAttempt(deps, candidate, sendReq, sessionKey, remainingMs, assertTurnBudget, attempt)
+        const hasBackup = !single && i + 1 < plan.length
+        outcome = await runCandidateAttempt(deps, candidate, sendReq, sessionKey, remainingMs, assertTurnBudget, attempt, hasBackup)
       } finally {
         siblings.delete(attempt)
         if (siblings.size === 0 && inFlight.get(candidate.id) === siblings) inFlight.delete(candidate.id)
@@ -521,9 +537,9 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
       }
       const kind = outcome.failureKind ?? 'other'
       const cleanMsg = redact(outcome.failureMessage ?? 'v9 provider turn failed', deps.secrets).slice(0, 180)
-      // A single stall/timeout on a large one-shot white-box planner turn must fail over for that call ONLY
-      // without tripping the shared circuit breaker or degrading the primary provider for normal exploration turns.
-      const isolatePlannerFailure = oneShotPlanner && (!outcome.hard || kind === 'stall_timeout' || kind === 'stall' || kind === 'stream_drop' || kind === 'context_overflow')
+      // Only a prompt-size failure (`context_overflow`) on a large one-shot planner turn is isolated from the shared
+      // circuit: stalls, rate limits, stream drops and 5xx are provider-health evidence and MUST trip the breaker.
+      const isolatePlannerFailure = oneShotPlanner && kind === 'context_overflow'
       // A preempted attempt is the sibling's stall evidence, already recorded: never double-count it.
       let siblingsPreempted = 0
       if (!isolatePlannerFailure && !outcome.preempted) {
