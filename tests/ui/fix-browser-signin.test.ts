@@ -842,17 +842,24 @@ fetch(${JSON.stringify(`${idpOrigin}/token`)}, { method: 'POST', credentials: 'i
     await dialog.getByRole('button', { name: 'Save test account', exact: true }).click()
     await dialog.waitFor({ state: 'hidden', timeout: 10_000 })
 
-    // Click Verify sign-in -> must succeed cleanly!
-    const verifyBtn = page.getByRole('button', { name: 'Verify sign-in' })
+    // Click Verify sign-in -> must succeed cleanly! The label stays "Verify sign-in"; the
+    // data-verify-status attribute and the "Verified" badge carry the verdict.
+    const verifyBtn = page.getByRole('button', { name: 'Verify sign-in', exact: true })
     await verifyBtn.waitFor({ state: 'visible', timeout: 10_000 })
     await verifyBtn.click()
     const okOrCallout = await Promise.race([
-      page.getByRole('button', { name: 'Verify sign-in ✓' }).waitFor({ state: 'visible', timeout: 25_000 }).then(() => ({ ok: true as const })),
+      page
+        .locator('[data-slot="persona-verify"][data-verify-status="ok"]')
+        .waitFor({ state: 'visible', timeout: 25_000 })
+        .then(() => ({ ok: true as const })),
       page.locator('[data-slot="persona-error-callout"]').waitFor({ state: 'visible', timeout: 25_000 }).then(async () => ({
         ok: false as const,
         text: await page.locator('[data-slot="persona-error-callout"]').innerText(),
       })),
     ])
     assert.equal(okOrCallout.ok, true, `Verify sign-in failed with callout: ${okOrCallout.ok ? '' : okOrCallout.text}`)
+    await page.getByText('Verified', { exact: true }).waitFor({ state: 'visible', timeout: 5_000 })
+    assert.equal(await verifyBtn.innerText(), 'Verify sign-in', 'Verify button label must stay stable after success')
+    assert.equal(await verifyBtn.getAttribute('aria-busy'), null, 'Verify button must not stay busy after success')
   })
 })
